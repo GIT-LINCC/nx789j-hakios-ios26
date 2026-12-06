@@ -434,6 +434,7 @@ iris_hfi_enc_session_open(struct iris_session *s)
 	uint32_t out_crop[2] = { 0u, ((coded_w - s->width) << 16) | (coded_h - s->height) };
 	uint32_t profile = s->enc_profile ? s->enc_profile : (is_hevc ? (s->is_10bit ? IRIS_HEVC_PROFILE_MAIN10 : IRIS_HEVC_PROFILE_MAIN) : IRIS_H264_PROFILE_HIGH);
 	uint32_t level = s->enc_level ? s->enc_level : iris_enc_auto_level(s->codec_type, s->width, s->height, s->enc_fps);
+	uint32_t tier = (is_hevc && (s->enc_bitrate > 40000000u || level >= 8u)) ? HFI_TIER_HIGH : HFI_TIER_MAIN;
 	uint32_t bit_depth = s->is_10bit ? HFI_BIT_DEPTH_10 : HFI_BIT_DEPTH_8;
 	uint32_t rc_hfi = s->enc_rc_mode == IRIS_RC_MODE_CBR ? HFI_RC_CBR_CFR : HFI_RC_VBR_CFR;
 
@@ -443,6 +444,8 @@ iris_hfi_enc_session_open(struct iris_session *s)
 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_Q16, HFI_PORT_BITSTREAM, s->enc_fps << 16) ||
 	    !pkt_add_u32(&b, HFI_PROP_PROFILE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, profile) ||
 	    !pkt_add_u32(&b, HFI_PROP_LEVEL, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, level) ||
+	    (is_hevc &&
+	     !pkt_add_u32(&b, HFI_PROP_TIER, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, tier)) ||
 	    !pkt_add_u32(&b, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, bit_depth) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32, HFI_PORT_NONE, s->enc_stage) ||
 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, HFI_HOST_FLAGS_NONE, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME) ||

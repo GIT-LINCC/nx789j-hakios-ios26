@@ -527,21 +527,21 @@ grep -qa "warm-start" "$BIN_OUT/libredwood-torch26.dylib"
 ! grep -qia "annibale" "$BIN_OUT/libredwood-torch26.dylib"
 echo "  [3/12] libredwood-torch26.dylib (10-TU arm64e M3+V3+N4+v12+IrisVDEC 25/25 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
-# 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
+# 2.4 3-TU arm64e iris_enc_test (pure VT client: verifies native HEVCH9.videoencoder auto-load + 4K/P010/Main10)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -Os -fblocks -Wall -Wextra -Werror \
   -I"$SYS_INC" -I"$USR" -I"$VK_INC" \
   -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
   -lm \
   "$USR/iris_enc_test.c" \
-  "$USR/iris_vt_encoder.c" \
   "$USR/camera_isp.c" \
   "$USR/camera_isp_gpu.c" \
   -o "$BIN_OUT/iris_enc_test"
 "$CODESIGN" -f -s - "$BIN_OUT/iris_enc_test"
 "$CODESIGN" -v "$BIN_OUT/iris_enc_test"
 file "$BIN_OUT/iris_enc_test" | grep -q "arm64e (caps: PAC00)"
-echo "  [4/9] iris_enc_test (4-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_enc_test") B)"
+! grep -qia "annibale" "$BIN_OUT/iris_enc_test"
+echo "  [4/9] iris_enc_test (3-TU arm64e native VT auto-load + 4K/P010/Main10) OK ($(stat -c%s "$BIN_OUT/iris_enc_test") B)"
 
 # 2.4b 1-TU arm64e iris_dec_test (pure system-framework client: verifies native VT auto-load + 720p/1080p-P010/4K decode)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \

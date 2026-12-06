@@ -1,12 +1,16 @@
 /*
  * Standalone verification tool for SM8750 Iris VPU v3.5 hardware encoder (/dev/redwood-iris)
- * and VideoToolbox hardware encoder plugin (iris_vt_encoder.c).
+ * and system-wide native VideoToolbox hardware encoder plugin auto-loading
+ * (/System/Library/VideoEncoders/HEVCH9.videoencoder -> /redwood/lib/libredwood-vt.dylib).
  *
  * Usage:
- *   /redwood/bin/iris_enc_test            # runs Phase 1 (ioctl) + Phase 2 (VideoToolbox)
+ *   /redwood/bin/iris_enc_test            # runs Phase 1 (ioctl) + Phase 2 (VideoToolbox) + GPU-ISP
  *   /redwood/bin/iris_enc_test --ioctl    # ioctl-only bring-up test
- *   /redwood/bin/iris_enc_test --vt       # VideoToolbox-only test
+ *   /redwood/bin/iris_enc_test --vt       # VideoToolbox-only native auto-load test
+ *   /redwood/bin/iris_enc_test --p010     # VideoToolbox 10-bit P010/Main10 (1080p/4K60/CVBuf) only
+ *   /redwood/bin/iris_enc_test --direct   # fallback dlopen(/redwood/lib/libredwood-vt.dylib)
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -26,8 +30,6 @@
 #include "../patches/xnu-12377/added/bsd/sys/nx789j_iris.h"
 #include "camera_isp.h"
 #include "camera_isp_gpu.h"
-
-extern void nx789j_register_iris_video_encoders(void);
 
 static uint64_t
 now_us(void)
@@ -342,6 +344,11 @@ struct vt_cb_state {
 	OSStatus first_err;
 	uint64_t total_bytes;
 	bool     fmt_ok;
+	bool     fmt_bt2020;
+	bool     fmt_hlg;
+	bool     fmt_pq;
+	bool     fmt_mdcv;
+	bool     fmt_clli;
 };
 
 static void
@@ -364,8 +371,32 @@ vt_output_cb(void *outputCallbackRefCon, void *sourceFrameRefCon, OSStatus statu
 		st->errors++;
 		return;
 	}
-	if (CMSampleBufferGetFormatDescription(sampleBuffer) != NULL) {
+	CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(sampleBuffer);
+	if (fd != NULL) {
 		st->fmt_ok = true;
+		CFPropertyListRef cp = CMFormatDescriptionGetExtension(fd, CFSTR("CVImageBufferColorPrimaries"));
+		if (cp != NULL && CFGetTypeID(cp) == CFStringGetTypeID() &&
+		    CFEqual(cp, CFSTR("ITU_R_2020"))) {
+			st->fmt_bt2020 = true;
+		}
+		CFPropertyListRef tf = CMFormatDescriptionGetExtension(fd, CFSTR("CVImageBufferTransferFunction"));
+		if (tf != NULL && CFGetTypeID(tf) == CFStringGetTypeID()) {
+			if (CFEqual(tf, CFSTR("ITU_R_2100_HLG"))) {
+				st->fmt_hlg = true;
+			} else if (CFEqual(tf, CFSTR("SMPTE_ST_2084_PQ"))) {
+				st->fmt_pq = true;
+			}
+		}
+		CFPropertyListRef md = CMFormatDescriptionGetExtension(fd, CFSTR("MasteringDisplayColorVolume"));
+		if (md != NULL && CFGetTypeID(md) == CFDataGetTypeID() &&
+		    CFDataGetLength((CFDataRef)md) >= 24) {
+			st->fmt_mdcv = true;
+		}
+		CFPropertyListRef cl = CMFormatDescriptionGetExtension(fd, CFSTR("ContentLightLevelInfo"));
+		if (cl != NULL && CFGetTypeID(cl) == CFDataGetTypeID() &&
+		    CFDataGetLength((CFDataRef)cl) >= 4) {
+			st->fmt_clli = true;
+		}
 	}
 	st->frames++;
 	st->total_bytes += blen;
@@ -481,7 +512,7 @@ run_vt_case(const char *label, CMVideoCodecType codec, int32_t w, int32_t h,
 
 static int
 run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t bitrate,
-    uint32_t nframes, bool use_pq)
+    uint32_t nframes, bool use_pq, bool attach_on_pixelbuf, bool test_mid_flush_and_fkf)
 {
 	struct vt_cb_state cb = { 0 };
 	VTCompressionSessionRef sess = NULL;
@@ -514,10 +545,12 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 	CFNumberRef cf_br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &bitrate);
 	CFNumberRef cf_fps = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fps);
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, CFSTR("HEVC_Main10_AutoLevel"));
-	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ColorPrimaries, CFSTR("ITU_R_2020"));
-	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_YCbCrMatrix, CFSTR("ITU_R_2020"));
-	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_TransferFunction,
-	    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"));
+	if (!attach_on_pixelbuf) {
+		(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ColorPrimaries, CFSTR("ITU_R_2020"));
+		(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_YCbCrMatrix, CFSTR("ITU_R_2020"));
+		(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_TransferFunction,
+		    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"));
+	}
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_AverageBitRate, cf_br);
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_ExpectedFrameRate, cf_fps);
 	(void)VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -525,12 +558,23 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 	CFRelease(cf_br);
 	CFRelease(cf_fps);
 
-	st = VTCompressionSessionPrepareToEncodeFrames(sess);
-	if (st != noErr) {
-		printf("FAIL [VT %s]: Prepare(Main10) failed (%d)\n", label, (int)st);
-		VTCompressionSessionInvalidate(sess);
-		CFRelease(sess);
-		return 1;
+	CFStringRef cf_pl = NULL;
+	char pl_buf[64] = "<none>";
+	(void)VTSessionCopyProperty(sess, kVTCompressionPropertyKey_ProfileLevel, kCFAllocatorDefault, &cf_pl);
+	if (cf_pl != NULL && CFGetTypeID(cf_pl) == CFStringGetTypeID()) {
+		(void)CFStringGetCString(cf_pl, pl_buf, sizeof(pl_buf), kCFStringEncodingUTF8);
+	}
+	if (cf_pl) CFRelease(cf_pl);
+	bool pl_ok = (strstr(pl_buf, "Main10") != NULL);
+
+	if (!attach_on_pixelbuf) {
+		st = VTCompressionSessionPrepareToEncodeFrames(sess);
+		if (st != noErr) {
+			printf("FAIL [VT %s]: Prepare(Main10) failed (%d)\n", label, (int)st);
+			VTCompressionSessionInvalidate(sess);
+			CFRelease(sess);
+			return 1;
+		}
 	}
 
 	CVPixelBufferRef pb = NULL;
@@ -542,7 +586,43 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 		CFRelease(sess);
 		return 1;
 	}
+	if (attach_on_pixelbuf) {
+		static const uint8_t mdcv_bt2020[24] = {
+			0x33, 0xc2, 0x86, 0xc4, 0x1d, 0x4c, 0x0b, 0xb8,
+			0x84, 0xd0, 0x3e, 0x80, 0x3d, 0x13, 0x40, 0x42,
+			0x00, 0x98, 0x96, 0x80, 0x00, 0x00, 0x00, 0x32
+		};
+		static const uint8_t clli_1000[4] = { 0x03, 0xe8, 0x01, 0x90 };
+		CFDataRef cf_md = CFDataCreate(kCFAllocatorDefault, mdcv_bt2020, sizeof(mdcv_bt2020));
+		CFDataRef cf_cl = CFDataCreate(kCFAllocatorDefault, clli_1000, sizeof(clli_1000));
+		CVBufferSetAttachment(pb, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"),
+		    kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(pb, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"),
+		    kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(pb, CFSTR("CVImageBufferTransferFunction"),
+		    use_pq ? CFSTR("SMPTE_ST_2084_PQ") : CFSTR("ITU_R_2100_HLG"),
+		    kCVAttachmentMode_ShouldPropagate);
+		if (cf_md != NULL) {
+			CVBufferSetAttachment(pb, CFSTR("MasteringDisplayColorVolume"), cf_md,
+			    kCVAttachmentMode_ShouldPropagate);
+			CFRelease(cf_md);
+		}
+		if (cf_cl != NULL) {
+			CVBufferSetAttachment(pb, CFSTR("ContentLightLevelInfo"), cf_cl,
+			    kCVAttachmentMode_ShouldPropagate);
+			CFRelease(cf_cl);
+		}
+	}
 
+	CFDictionaryRef fkf_dict = NULL;
+	if (test_mid_flush_and_fkf) {
+		const void *k = kVTEncodeFrameOptionKey_ForceKeyFrame;
+		const void *v = kCFBooleanTrue;
+		fkf_dict = CFDictionaryCreate(kCFAllocatorDefault, &k, &v, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+
+	uint32_t mid = nframes / 2u;
 	uint64_t t0 = now_us();
 	for (uint32_t i = 0; i < nframes; i++) {
 		CVPixelBufferLockBaseAddress(pb, 0);
@@ -554,11 +634,20 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 
 		CMTime pts = CMTimeMake((int64_t)i, fps);
 		CMTime dur = CMTimeMake(1, fps);
-		st = VTCompressionSessionEncodeFrame(sess, pb, pts, dur, NULL, NULL, NULL);
+		CFDictionaryRef fp = (test_mid_flush_and_fkf && i == mid) ? fkf_dict : NULL;
+		st = VTCompressionSessionEncodeFrame(sess, pb, pts, dur, fp, NULL, NULL);
 		if (st != noErr) {
 			printf("FAIL [VT %s]: EncodeFrame(P010) #%u failed (%d)\n", label, i, (int)st);
 			cb.errors++;
 			break;
+		}
+		if (test_mid_flush_and_fkf && i + 1u == mid) {
+			st = VTCompressionSessionCompleteFrames(sess, kCMTimeInvalid);
+			if (st != noErr) {
+				printf("FAIL [VT %s]: mid CompleteFrames failed (%d)\n", label, (int)st);
+				cb.errors++;
+				break;
+			}
 		}
 	}
 	uint64_t t_drain0 = now_us();
@@ -566,14 +655,24 @@ run_vt_p010_case(const char *label, int32_t w, int32_t h, int32_t fps, int32_t b
 	uint64_t drain_us = now_us() - t_drain0;
 	uint64_t total_us = now_us() - t0;
 
+	if (fkf_dict != NULL) CFRelease(fkf_dict);
 	CVPixelBufferRelease(pb);
 	VTCompressionSessionInvalidate(sess);
 	CFRelease(sess);
 
-	int fail = (st != noErr || cb.errors > 0 || cb.frames < nframes || cb.keyframes == 0 || !cb.fmt_ok || !hw_flag);
-	printf("%s [VT %s]: hw=%d eid=%s P010/Main10 frames=%u/%u kf=%u bytes=%llu fmt=%d err=%u(st=%d) total=%.1fms drain=%.1fms fps=%.1f\n",
-	    fail ? "FAIL" : "PASS", label, hw_flag ? 1 : 0, eid_buf, cb.frames, nframes, cb.keyframes,
-	    (unsigned long long)cb.total_bytes, cb.fmt_ok ? 1 : 0, cb.errors, (int)cb.first_err,
+	bool hdr_meta_ok = cb.fmt_bt2020 && (use_pq ? cb.fmt_pq : cb.fmt_hlg) &&
+	    (!attach_on_pixelbuf || (cb.fmt_mdcv && cb.fmt_clli));
+	uint32_t min_kf = test_mid_flush_and_fkf ? 2u : 1u;
+	int fail = (st != noErr || cb.errors > 0 || cb.frames < nframes || cb.keyframes < min_kf ||
+	    !cb.fmt_ok || !hw_flag || !pl_ok || !hdr_meta_ok);
+	printf("%s [VT %s]: hw=%d eid=%s pl=%s P010/Main10 frames=%u/%u kf=%u/%u bytes=%llu "
+	    "fmt(ok=%d 2020=%d hlg=%d pq=%d mdcv=%d clli=%d) err=%u(st=%d) total=%.1fms drain=%.1fms fps=%.1f\n",
+	    fail ? "FAIL" : "PASS", label, hw_flag ? 1 : 0, eid_buf, pl_buf,
+	    cb.frames, nframes, cb.keyframes, min_kf,
+	    (unsigned long long)cb.total_bytes, cb.fmt_ok ? 1 : 0,
+	    cb.fmt_bt2020 ? 1 : 0, cb.fmt_hlg ? 1 : 0, cb.fmt_pq ? 1 : 0,
+	    cb.fmt_mdcv ? 1 : 0, cb.fmt_clli ? 1 : 0,
+	    cb.errors, (int)cb.first_err,
 	    (double)total_us / 1000.0, (double)drain_us / 1000.0,
 	    total_us > 0 ? (double)cb.frames * 1e6 / (double)total_us : 0.0);
 	return fail;
@@ -698,10 +797,14 @@ run_gpu_isp_case(const char *label, uint32_t raw_w, uint32_t raw_h,
 int
 main(int argc, char **argv)
 {
-	bool do_ioctl = true, do_vt = true, do_gpu = true;
-	if (argc > 1 && strcmp(argv[1], "--ioctl") == 0) { do_vt = false; do_gpu = false; }
-	if (argc > 1 && strcmp(argv[1], "--vt") == 0) { do_ioctl = false; do_gpu = false; }
-	if (argc > 1 && strcmp(argv[1], "--gpu-isp") == 0) { do_ioctl = false; do_vt = false; }
+	bool do_ioctl = true, do_vt = true, do_p010_only = false, do_gpu = true, allow_direct = false;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--ioctl") == 0) { do_vt = false; do_gpu = false; }
+		else if (strcmp(argv[i], "--vt") == 0) { do_ioctl = false; do_gpu = false; }
+		else if (strcmp(argv[i], "--p010") == 0) { do_ioctl = false; do_gpu = false; do_p010_only = true; }
+		else if (strcmp(argv[i], "--gpu-isp") == 0) { do_ioctl = false; do_vt = false; }
+		else if (strcmp(argv[i], "--direct") == 0) { allow_direct = true; }
+	}
 
 	int failures = 0;
 
@@ -737,6 +840,8 @@ main(int argc, char **argv)
 		if ((info.flags & IRIS_INFO_HEVC_MAIN10) != 0u) {
 			failures += run_ioctl_case_p010(fd, "HEVC-Main10-1080p60-HLG", 1920, 1080, 60, 22500000, 20,
 			    IRIS_COLOR_SPACE_BT2020_HLG);
+			failures += run_ioctl_case_p010(fd, "HEVC-Main10-4K60-HLG",    3840, 2160, 60, 60000000, 15,
+			    IRIS_COLOR_SPACE_BT2020_HLG);
 			failures += run_ioctl_case_p010(fd, "HEVC-Main10-4K30-PQ",     3840, 2160, 30, 52000000, 15,
 			    IRIS_COLOR_SPACE_BT2020_PQ);
 		}
@@ -744,14 +849,27 @@ main(int argc, char **argv)
 	}
 
 	if (do_vt) {
-		nx789j_register_iris_video_encoders();
-		failures += run_vt_case("HEVC-1080p60",  kCMVideoCodecType_HEVC, 1920, 1080, 60,  18000000, 30);
-		failures += run_vt_case("HEVC-4K60",     kCMVideoCodecType_HEVC, 3840, 2160, 60,  48000000, 15);
-		failures += run_vt_case("HEVC-1080p240", kCMVideoCodecType_HEVC, 1920, 1080, 240, 50000000, 24);
-		failures += run_vt_case("H264-1080p60",  kCMVideoCodecType_H264, 1920, 1080, 60,  20000000, 20);
-		failures += run_vt_case("H264-4K60",     kCMVideoCodecType_H264, 3840, 2160, 60,  65000000, 12);
-		failures += run_vt_p010_case("HEVC-Main10-1080p60-HLG", 1920, 1080, 60, 22500000, 16, false);
-		failures += run_vt_p010_case("HEVC-Main10-4K30-PQ",     3840, 2160, 30, 52000000, 12, true);
+		if (allow_direct) {
+			void *h = dlopen("/redwood/lib/libredwood-vt.dylib", RTLD_LOCAL);
+			if (h != NULL) {
+				void (*reg_enc)(void) = (void (*)(void))dlsym(h, "HEVCH9EncoderRegister");
+				if (reg_enc != NULL) {
+					reg_enc();
+				}
+			}
+		}
+		if (!do_p010_only) {
+			failures += run_vt_case("HEVC-1080p60",       kCMVideoCodecType_HEVC, 1920, 1080, 60,  18000000, 30);
+			failures += run_vt_case("HEVC-4K60",          kCMVideoCodecType_HEVC, 3840, 2160, 60,  48000000, 15);
+			failures += run_vt_case("HEVC-1080p240",      kCMVideoCodecType_HEVC, 1920, 1080, 240, 50000000, 24);
+			failures += run_vt_case("HEVC-Portrait-1216", kCMVideoCodecType_HEVC, 1216, 2688, 60,  22000000, 12);
+			failures += run_vt_case("H264-1080p60",       kCMVideoCodecType_H264, 1920, 1080, 60,  20000000, 20);
+			failures += run_vt_case("H264-4K60",          kCMVideoCodecType_H264, 3840, 2160, 60,  65000000, 12);
+		}
+		failures += run_vt_p010_case("HEVC-Main10-1080p60-HLG",    1920, 1080, 60, 22500000, 16, false, false, false);
+		failures += run_vt_p010_case("HEVC-Main10-4K60-HLG",       3840, 2160, 60, 60000000, 12, false, false, false);
+		failures += run_vt_p010_case("HEVC-Main10-4K30-PQ",        3840, 2160, 30, 52000000, 12, true,  false, false);
+		failures += run_vt_p010_case("HEVC-Main10-1080p60-PQ-CVB", 1920, 1080, 60, 24000000, 12, true,  true,  true);
 	}
 
 	if (do_gpu) {

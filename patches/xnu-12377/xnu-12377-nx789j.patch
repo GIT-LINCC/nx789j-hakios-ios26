@@ -5410,3 +5410,24 @@ diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
  	if (error) {
  		if (error == EDATALESS) {
  			/*
+@@ -11093,7 +11124,18 @@
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
+-	if ((user_ssize_t)bufsize == uio_resid(auio) &&
++	if (vp->v_mount != NULL && (vp->v_mount->mnt_flag & MNT_UNION) &&
++	    (user_ssize_t)bufsize > uio_resid(auio)) {
++		/*
++		 * Mirror getdirentriesattr(): clear eofflag after reading entries
++		 * from a union layer so getdirentries64() does not stamp
++		 * GETDIRENTRIES64_EOF before the next call traverses underneath.
++		 */
++		if (eofflag != NULL) {
++			*eofflag = 0;
++		}
++	} else if ((user_ssize_t)bufsize == uio_resid(auio) &&
++	    vp->v_mount != NULL &&
+ 	    (vp->v_mount->mnt_flag & MNT_UNION)) {
+ 		vnode_t uvp;
+ 
+

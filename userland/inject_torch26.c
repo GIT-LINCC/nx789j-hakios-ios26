@@ -253,6 +253,8 @@ in_cameracaptured(void)
  * inside cameracaptured keeps SDR recordings 8-bit ('420v'), accelerating software
  * VCPHEVC encoding and cutting Photos playback/thumbnail IOSurface memory in half.
  */
+static bool hdr10_video_enabled(void);
+
 static bool
 is_hevc_main10_value(CFTypeRef val)
 {
@@ -263,7 +265,7 @@ is_hevc_main10_value(CFTypeRef val)
 static OSStatus
 redwood_VTSessionSetProperty(CFTypeRef session, CFStringRef propertyKey, CFTypeRef propertyValue)
 {
-	if (in_cameracaptured() && propertyKey != NULL &&
+	if (in_cameracaptured() && !hdr10_video_enabled() && propertyKey != NULL &&
 	    CFEqual(propertyKey, CFSTR("ProfileLevel")) && is_hevc_main10_value(propertyValue)) {
 		static unsigned log_cnt;
 		if (log_cnt++ < 8) {
@@ -277,7 +279,7 @@ redwood_VTSessionSetProperty(CFTypeRef session, CFStringRef propertyKey, CFTypeR
 static OSStatus
 redwood_VTSessionSetProperties(CFTypeRef session, CFDictionaryRef propertyDictionary)
 {
-	if (in_cameracaptured() && propertyDictionary != NULL) {
+	if (in_cameracaptured() && !hdr10_video_enabled() && propertyDictionary != NULL) {
 		CFTypeRef pv = CFDictionaryGetValue(propertyDictionary, CFSTR("ProfileLevel"));
 		if (is_hevc_main10_value(pv)) {
 			CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, propertyDictionary);

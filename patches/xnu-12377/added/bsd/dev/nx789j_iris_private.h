@@ -320,6 +320,9 @@ typedef uintptr_t vm_offset_t;
 #define HFI_RC_VBR_CFR                   0u
 #define HFI_RC_CBR_CFR                   1u
 
+#define HFI_TIER_MAIN                    0u
+#define HFI_TIER_HIGH                    1u
+
 #define HFI_SEQ_HEADER_JOINED_WITH_1ST_FRAME   2u
 #define HFI_SEQ_HEADER_PREFIX_WITH_SYNC_FRAME  4u
 

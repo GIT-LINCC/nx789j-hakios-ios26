@@ -30,7 +30,10 @@
 #include "../patches/xnu-12377/added/bsd/sys/nx789j_iris.h"
 #endif
 
-#if defined(__has_feature) && __has_feature(ptrauth_calls)
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #define IRIS_PAC_DA(disc) __ptrauth(ptrauth_key_asda, 1, disc)
 #define IRIS_PAC_IA(disc) __ptrauth(ptrauth_key_asia, 1, disc)
@@ -126,13 +129,15 @@ iris_enc_log(const char *fmt, ...)
 	va_end(ap);
 	if (n > 0) {
 		size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1u;
-		(void)write(STDERR_FILENO, line, len);
+		ssize_t nw = write(STDERR_FILENO, line, len);
+		(void)nw;
 	}
 }
 
 /*
  * Check whether dimensions are supported by SM8750 Iris video encoder.
- * Rejects 12.2MP HEIC stills (4032x3024) so VideoToolbox automatically falls back to VCPHEVC.
+ * Accepts landscape & portrait video up to 4K DCI pixel budget (e.g. 3840x2160, 2160x3840,
+ * 1216x2688 replayd) while rejecting 12.2MP HEIC stills (4032x3024 / 3024x4032) -> VCPHEVC.
  */
 static bool
 iris_enc_dims_supported(int32_t width, int32_t height)
@@ -143,7 +148,7 @@ iris_enc_dims_supported(int32_t width, int32_t height)
 	if ((width & 1) != 0 || (height & 1) != 0) {
 		return false;
 	}
-	if (width > 4096 || height > 2160) {
+	if (width > 4096 || height > 4096) {
 		return false;
 	}
 	if ((uint64_t)width * (uint64_t)height > 4096ULL * 2160ULL) {
@@ -402,7 +407,7 @@ iris_enc_compute_gop_frames(uint32_t explicit_gop, double gop_duration_sec, uint
 	return gop;
 }
 
-#ifndef IRIS_VT_HOST_TEST
+#if !defined(IRIS_VT_HOST_TEST) || defined(IRIS_VT_ENC_LIFECYCLE_HOST_TEST)
 
 /*
  * Verified against live iOS 26.6.2 (23G90) VCPHEVC.videocodec & AppleVideoEncoder __DATA_CONST:
@@ -495,6 +500,7 @@ struct iris_vt_encoder {
 	bool             ioctl_err_logged;
 	VTEncoderSessionRef session;
 	CMFormatDescriptionRef fmt_desc;
+	CFStringRef      profile_level;
 	CFStringRef      color_primaries;
 	CFStringRef      transfer_function;
 	CFStringRef      ycbcr_matrix;
@@ -668,6 +674,7 @@ iris_enc_ensure_hw_open_locked(struct iris_vt_encoder *enc)
 	if (enc->is_10bit && eff_cs == IRIS_COLOR_SPACE_BT709 &&
 	    enc->color_primaries == NULL && enc->transfer_function == NULL) {
 		eff_cs = IRIS_COLOR_SPACE_BT2020_HLG;
+		enc->color_space = eff_cs;
 	}
 
 	struct iris_session_params sp;
@@ -924,6 +931,10 @@ iris_vt_enc_finalize(CFTypeRef obj)
 			CFRelease(enc->fmt_desc);
 			enc->fmt_desc = NULL;
 		}
+		if (enc->profile_level != NULL) {
+			CFRelease(enc->profile_level);
+			enc->profile_level = NULL;
+		}
 		if (enc->color_primaries != NULL) {
 			CFRelease(enc->color_primaries);
 			enc->color_primaries = NULL;
@@ -1051,7 +1062,14 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		return noErr;
 	}
 	if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
-		if (val != NULL && CFGetTypeID(val) == CFStringGetTypeID()) {
+		if (val == NULL) {
+			if (enc->profile_level != NULL) {
+				CFRelease(enc->profile_level);
+				enc->profile_level = NULL;
+			}
+			return noErr;
+		}
+		if (CFGetTypeID(val) == CFStringGetTypeID()) {
 			CFStringRef ps = (CFStringRef)val;
 			/* Always reject 4:2:2 10-bit profiles so callers needing 4:2:2 fall back cleanly */
 			if (CFStringFind(ps, CFSTR("Main42210"), 0).location != kCFNotFound) {
@@ -1066,7 +1084,17 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 					iris_enc_close_hw_locked(enc);
 				}
 				enc->is_10bit = true;
+			} else if (enc->iris_codec == IRIS_CODEC_HEVC &&
+			    CFStringFind(ps, CFSTR("HEVC_Main"), 0).location != kCFNotFound) {
+				if (enc->hw_opened && enc->frames_in == 0 && enc->is_10bit) {
+					iris_enc_close_hw_locked(enc);
+				}
+				enc->is_10bit = false;
 			}
+			if (enc->profile_level != NULL) {
+				CFRelease(enc->profile_level);
+			}
+			enc->profile_level = (CFStringRef)CFRetain(ps);
 		}
 		return noErr;
 	}
@@ -1218,10 +1246,26 @@ iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocat
 		*(CFTypeRef *)out_val = CFRetain(rt ? kCFBooleanTrue : kCFBooleanFalse);
 		return noErr;
 	}
+	if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+		pthread_mutex_lock(&enc->lock);
+		CFStringRef out_pl = enc->profile_level;
+		if (out_pl == NULL) {
+			if (enc->iris_codec == IRIS_CODEC_HEVC) {
+				out_pl = enc->is_10bit ?
+				    CFSTR("HEVC_Main10_AutoLevel") : CFSTR("HEVC_Main_AutoLevel");
+			} else {
+				out_pl = CFSTR("H264_High_AutoLevel");
+			}
+		}
+		*(CFTypeRef *)out_val = CFRetain(out_pl);
+		pthread_mutex_unlock(&enc->lock);
+		return noErr;
+	}
 	if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
 		pthread_mutex_lock(&enc->lock);
 		int32_t br = (int32_t)(enc->bitrate_bps != 0 ? enc->bitrate_bps :
-		    iris_enc_default_bitrate(enc->width, enc->height, enc->fps ? enc->fps : 30u, enc->iris_codec));
+		    iris_enc_default_bitrate_ex(enc->width, enc->height, enc->fps ? enc->fps : 30u,
+		    enc->iris_codec, enc->is_10bit));
 		pthread_mutex_unlock(&enc->lock);
 		*(CFTypeRef *)out_val = CFNumberCreate(allocator, kCFNumberSInt32Type, &br);
 		return noErr;
@@ -1419,6 +1463,69 @@ iris_vt_enc_prepare_to_encode_frames(CFTypeRef encoder)
 	return st;
 }
 
+static void
+iris_vt_adopt_pixel_buffer_attachments_locked(struct iris_vt_encoder *enc,
+    CVImageBufferRef image_buffer)
+{
+	bool color_changed = false;
+	if (enc->color_primaries == NULL) {
+		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("CVImageBufferColorPrimaries"), NULL);
+		if (v != NULL) {
+			if (CFGetTypeID(v) == CFStringGetTypeID()) {
+				enc->color_primaries = (CFStringRef)v;
+				color_changed = true;
+			} else {
+				CFRelease(v);
+			}
+		}
+	}
+	if (enc->transfer_function == NULL) {
+		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("CVImageBufferTransferFunction"), NULL);
+		if (v != NULL) {
+			if (CFGetTypeID(v) == CFStringGetTypeID()) {
+				enc->transfer_function = (CFStringRef)v;
+				color_changed = true;
+			} else {
+				CFRelease(v);
+			}
+		}
+	}
+	if (enc->ycbcr_matrix == NULL) {
+		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("CVImageBufferYCbCrMatrix"), NULL);
+		if (v != NULL) {
+			if (CFGetTypeID(v) == CFStringGetTypeID()) {
+				enc->ycbcr_matrix = (CFStringRef)v;
+				color_changed = true;
+			} else {
+				CFRelease(v);
+			}
+		}
+	}
+	if (enc->mastering_display == NULL) {
+		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("MasteringDisplayColorVolume"), NULL);
+		if (v != NULL) {
+			if (CFGetTypeID(v) == CFDataGetTypeID()) {
+				enc->mastering_display = (CFDataRef)v;
+			} else {
+				CFRelease(v);
+			}
+		}
+	}
+	if (enc->content_light_level == NULL) {
+		CFTypeRef v = CVBufferCopyAttachment(image_buffer, CFSTR("ContentLightLevelInfo"), NULL);
+		if (v != NULL) {
+			if (CFGetTypeID(v) == CFDataGetTypeID()) {
+				enc->content_light_level = (CFDataRef)v;
+			} else {
+				CFRelease(v);
+			}
+		}
+	}
+	if (color_changed) {
+		iris_vt_refresh_color_space_locked(enc);
+	}
+}
+
 static OSStatus
 iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
     CVImageBufferRef image_buffer, const CMTime *pts, const CMTime *duration,
@@ -1449,12 +1556,19 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	uint32_t want_full_range = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
 	    pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 1u : 0u;
 	bool want_10bit = is_p010_10;
+	if (enc->frames_in == 0) {
+		iris_vt_adopt_pixel_buffer_attachments_locked(enc, image_buffer);
+	}
 	if (enc->hw_opened && enc->frames_in == 0 &&
 	    (enc->color_full_range != want_full_range || enc->is_10bit != want_10bit)) {
 		iris_enc_close_hw_locked(enc);
 	}
 	if (!enc->hw_opened) {
 		enc->color_full_range = want_full_range;
+		if (enc->is_10bit != want_10bit && enc->profile_level != NULL) {
+			CFRelease(enc->profile_level);
+			enc->profile_level = NULL;
+		}
 		enc->is_10bit = want_10bit;
 		status = iris_enc_ensure_hw_open_locked(enc);
 		if (status != noErr) {
@@ -1479,7 +1593,8 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	void *uv_ptr = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1);
 	size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
 	size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
-	if (y_ptr == NULL || uv_ptr == NULL || y_stride < enc->width || uv_stride < enc->width) {
+	size_t min_stride = is_p010_10 ? (size_t)enc->width * 2u : (size_t)enc->width;
+	if (y_ptr == NULL || uv_ptr == NULL || y_stride < min_stride || uv_stride < min_stride) {
 		CVPixelBufferUnlockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly);
 		status = paramErr;
 		goto failed_emit;
@@ -1598,7 +1713,7 @@ iris_vt_enc_complete_frames(CFTypeRef encoder, const CMTime *until_pts)
 					break;
 				}
 			}
-			if ((ef.flags & IRIS_ENC_OUT_EOS) != 0 || !iris_enc_pending_any(enc)) {
+			if ((ef.flags & IRIS_ENC_OUT_EOS) != 0) {
 				break;
 			}
 		}
@@ -1692,6 +1807,7 @@ iris_enc_boot_arg_disabled(void)
 	if (env != NULL && strcmp(env, "0") == 0) {
 		return true;
 	}
+#ifndef IRIS_VT_HOST_TEST
 	char args[512];
 	size_t len = sizeof(args) - 1u;
 	if (sysctlbyname("kern.bootargs", args, &len, NULL, 0) == 0 && len < sizeof(args)) {
@@ -1700,6 +1816,7 @@ iris_enc_boot_arg_disabled(void)
 			return true;
 		}
 	}
+#endif
 	return false;
 }
 
@@ -1728,6 +1845,16 @@ iris_register_encoders_once(void)
 		return;
 	}
 
+	CFStringRef *k_id = NULL;
+	CFStringRef *k_name = NULL;
+	CFStringRef *k_list_hw = NULL;
+	CFStringRef *k_hw = NULL;
+	CFStringRef *k_pv = NULL;
+	CFStringRef *k_sbx = NULL;
+	CFStringRef *k_rating = NULL;
+	CFStringRef *k_qrating = NULL;
+	CFStringRef *k_profs = NULL;
+#ifndef IRIS_VT_HOST_TEST
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
 	    RTLD_LAZY | RTLD_NOLOAD);
 	if (vt == NULL) {
@@ -1738,15 +1865,16 @@ iris_register_encoders_once(void)
 		iris_enc_log("iris_vt_enc[%d]: VideoToolbox dlopen failed\n", getpid());
 		return;
 	}
-	CFStringRef *k_id = dlsym(vt, "kVTVideoEncoderList_EncoderID");
-	CFStringRef *k_name = dlsym(vt, "kVTVideoEncoderList_EncoderName");
-	CFStringRef *k_list_hw = dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated");
-	CFStringRef *k_hw = dlsym(vt, "kVTVideoEncoder_IsHardwareAccelerated");
-	CFStringRef *k_pv = dlsym(vt, "kVTVideoEncoder_IsParavirtualizationAware");
-	CFStringRef *k_sbx = dlsym(vt, "kVTVideoEncoder_AllowSandboxedEncode");
-	CFStringRef *k_rating = dlsym(vt, "kVTVideoEncoder_Rating");
-	CFStringRef *k_qrating = dlsym(vt, "kVTVideoEncoder_QualityRating");
-	CFStringRef *k_profs = dlsym(vt, "kVTVideoEncoderInfo_SupportedProfileArray");
+	k_id = dlsym(vt, "kVTVideoEncoderList_EncoderID");
+	k_name = dlsym(vt, "kVTVideoEncoderList_EncoderName");
+	k_list_hw = dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated");
+	k_hw = dlsym(vt, "kVTVideoEncoder_IsHardwareAccelerated");
+	k_pv = dlsym(vt, "kVTVideoEncoder_IsParavirtualizationAware");
+	k_sbx = dlsym(vt, "kVTVideoEncoder_AllowSandboxedEncode");
+	k_rating = dlsym(vt, "kVTVideoEncoder_Rating");
+	k_qrating = dlsym(vt, "kVTVideoEncoder_QualityRating");
+	k_profs = dlsym(vt, "kVTVideoEncoderInfo_SupportedProfileArray");
+#endif
 
 	int32_t rating = 500;
 	int32_t qrating = 100;
@@ -1802,7 +1930,11 @@ iris_register_encoders_once(void)
 	if (cf_hevc_prof) CFRelease(cf_hevc_prof);
 	if (cf_qrating) CFRelease(cf_qrating);
 	if (cf_rating) CFRelease(cf_rating);
+#ifdef IRIS_VT_HOST_TEST
+	const char *pname = "host-test";
+#else
 	const char *pname = getprogname();
+#endif
 	iris_enc_log("iris_vt_enc[%s:%d]: registered SM8750 Iris VPU v3.5 HW encoders (hvc1=%d avc1=%d main10=%u rating=500 fw=%uB)\n",
 	    (pname != NULL && pname[0] != '\0') ? pname : "?", getpid(),
 	    (int)s_hevc, (int)s_avc, (info.flags & IRIS_INFO_HEVC_MAIN10) != 0 ? 1u : 0u, info.fw_size);
@@ -1813,7 +1945,12 @@ void
 nx789j_vt_register_encoders(void)
 {
 	static pthread_once_t once = PTHREAD_ONCE_INIT;
+#ifdef IRIS_VT_HOST_TEST
+	(void)once;
+	iris_register_encoders_once();
+#else
 	pthread_once(&once, iris_register_encoders_once);
+#endif
 }
 
 #ifndef IRIS_VT_PLUGIN_BUILD
@@ -1825,4 +1962,4 @@ nx789j_register_iris_video_encoders(void)
 }
 #endif
 
-#endif /* !IRIS_VT_HOST_TEST */
+#endif /* !IRIS_VT_HOST_TEST || IRIS_VT_ENC_LIFECYCLE_HOST_TEST */

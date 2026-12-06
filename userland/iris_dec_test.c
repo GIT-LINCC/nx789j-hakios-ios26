@@ -19,6 +19,7 @@
  *   /redwood/bin/iris_dec_test --software    # force software VT decoder baseline comparison
  *   /redwood/bin/iris_dec_test --direct      # allow fallback dlopen(/redwood/lib/libredwood-vt.dylib)
  */
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <mach/mach_time.h>
@@ -186,10 +188,31 @@ run_autoload_check(bool allow_direct_fallback)
 {
 	Boolean h264_hw = VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
 	Boolean hevc_hw = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
-	bool ok = (h264_hw && hevc_hw);
-	printf("%s [autoload]: VTIsHardwareDecodeSupported(avc1=%d hvc1=%d) via /System/Library/VideoDecoders/H8.videodecoder\n",
+	struct stat av1_st;
+	bool av1_stat_ok = (stat("/System/Library/VideoDecoders/AV1SW.metallib", &av1_st) == 0 &&
+	    av1_st.st_size > 0);
+	bool dir_has_h8 = false;
+	bool dir_has_av1 = false;
+	DIR *vd = opendir("/System/Library/VideoDecoders");
+	if (vd != NULL) {
+		struct dirent *de;
+		while ((de = readdir(vd)) != NULL) {
+			if (strcmp(de->d_name, "H8.videodecoder") == 0) {
+				dir_has_h8 = true;
+			} else if (strcmp(de->d_name, "AV1SW.metallib") == 0) {
+				dir_has_av1 = true;
+			}
+		}
+		closedir(vd);
+	}
+	bool union_ok = (!av1_stat_ok || (dir_has_h8 && dir_has_av1));
+	bool ok = (h264_hw && hevc_hw && union_ok);
+	printf("%s [autoload]: VTIsHardwareDecodeSupported(avc1=%d hvc1=%d) union(H8=%d AV1SW_stat=%d/%lldB AV1SW_dir=%d)\n",
 	    ok ? "PASS" : (allow_direct_fallback ? "WARN" : "FAIL"),
-	    h264_hw ? 1 : 0, hevc_hw ? 1 : 0);
+	    h264_hw ? 1 : 0, hevc_hw ? 1 : 0,
+	    dir_has_h8 ? 1 : 0, av1_stat_ok ? 1 : 0,
+	    av1_stat_ok ? (long long)av1_st.st_size : 0LL,
+	    dir_has_av1 ? 1 : 0);
 	if (!ok && allow_direct_fallback) {
 		void *h = dlopen("/redwood/lib/libredwood-vt.dylib", RTLD_LOCAL);
 		if (h != NULL) {
