@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
 """
-Cross-baseband zero-PII, rmtfs crash/restart isolation, and zero-LUN-5-write
-static + runtime regression gate (Track #17 / Wave 6).
+Cross-baseband zero-PII, rmtfs crash/restart isolation, zero-LUN-5-write,
+and live readonly verifier contract regression gate (Track #17 / Wave 6-7).
 
 Gates:
-  [1/4] Pure LF (CR=0), clean-room hygiene, and strictly read-only sysctl checks.
-  [2/4] Multi-line balanced-parenthesis zero-PII static audit across all 11
+  [1/5] Pure LF (CR=0), clean-room hygiene, and strictly read-only sysctl checks.
+  [2/5] Multi-line balanced-parenthesis zero-PII static audit across all 12
         baseband / UFS / loader / userland sources + volatile scrubbing checks.
-  [3/4] Whole-stack zero-LUN-5-write static gate across baseband, EFS, UFS,
+  [3/5] Whole-stack zero-LUN-5-write static gate across baseband, EFS, UFS,
         UFSHC, and UEFI loader (including D1-2a ceiling block-count & 0x9E SA=0x10 parity).
-  [4/4] Host telemetry redaction gate (auto_flash_bb_m3.py) + combined ASan+LSan+UBSan
+  [4/5] Host telemetry redaction gate (auto_flash_bb_m3.py) + combined ASan+LSan+UBSan
         runtime harness linking real hakios_bb_efs.c + hakios_bb_qmux.c.
+  [5/5] verify_efsgate_live.py py_compile, source-backed readonly sysctl whitelist audit,
+        offline positive+negative fixtures, real C->Python 4-scenario E2E & mock --com7 guard.
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import py_compile
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+VERIFY_LIVE_PY = REPO / "scripts/kernel/verify_efsgate_live.py"
 
 OWNED_FILES = [
     REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h",
@@ -31,6 +37,7 @@ OWNED_FILES = [
     REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c",
     REPO / "loader/loader.c",
     REPO / "scripts/kernel/test_bb_efs_host.py",
+    VERIFY_LIVE_PY,
     Path(__file__).resolve(),
 ]
 
@@ -233,7 +240,7 @@ def extract_balanced_calls(code_no_comments: str, func_names: tuple[str, ...]) -
 
 
 def gate1_lf_cleanroom_and_sysctls() -> None:
-    print("[1/4] Pure LF (CR=0), clean-room & strictly read-only sysctl gate...")
+    print("[1/5] Pure LF (CR=0), clean-room & strictly read-only sysctl gate...")
     for p in OWNED_FILES:
         assert p.exists(), f"Missing owned file: {p}"
         raw = p.read_bytes()
@@ -276,7 +283,7 @@ def gate1_lf_cleanroom_and_sysctls() -> None:
 
 
 def gate2_multiline_zero_pii() -> None:
-    print("[2/4] Multi-line balanced-parenthesis zero-PII static audit (12 sources)...")
+    print("[2/5] Multi-line balanced-parenthesis zero-PII static audit (12 sources)...")
     total_calls = 0
     violations: list[str] = []
 
@@ -329,7 +336,7 @@ def gate2_multiline_zero_pii() -> None:
 
 
 def gate3_zero_lun5_write_static() -> None:
-    print("[3/4] Whole-stack zero-LUN-5-write static regression gate...")
+    print("[3/5] Whole-stack zero-LUN-5-write static regression gate...")
 
     # 3a. Non-UFS baseband sources must NEVER touch any UFS write/raw-LUN API
     forbidden_ufs_apis = (
@@ -590,6 +597,38 @@ sim_lun_read(uint8_t lun, uint64_t offset, void *buf, uint64_t len, void *ctx)
 }
 
 static void
+emit_e2e_bundle(const char *tag)
+{
+	struct hakios_efs_status st;
+	char status_buf[256];
+	size_t slen = hakios_bb_efs_format_status(status_buf, sizeof(status_buf));
+	assert(slen > 20u && slen < sizeof(status_buf));
+	hakios_bb_efs_get_status(&st);
+
+	printf("E2E_BEGIN:%s\n", tag);
+	printf("kern.hakios_bb_efs.status: %s\n", status_buf);
+	printf("kern.hakios_bb_efs.enabled: %u\n", (unsigned)st.enabled);
+	printf("kern.hakios_bb_efs.ready: %u\n", (unsigned)st.ready);
+	printf("kern.hakios_bb_efs.epoch: %u\n", (unsigned)st.epoch);
+	printf("kern.hakios_bb_efs.dirty_mask: %u\n", (unsigned)st.dirty_mask);
+	printf("kern.hakios_bb_efs.tamper_latched: %u\n", (unsigned)st.tamper_latched);
+	printf("kern.hakios_bb_efs.denied: %llu\n", (unsigned long long)st.denied);
+	printf("kern.hakios_bb_efs.verify_ok: %llu\n", (unsigned long long)st.verify_ok);
+	printf("kern.hakios_bb_efs.verify_fail: %llu\n", (unsigned long long)st.verify_fail);
+	printf("kern.hakios_bb_efs.rollbacks: %llu\n", (unsigned long long)st.rollbacks);
+	printf("kern.hakios_bb_efs.rollback_errs: %llu\n", (unsigned long long)st.rollback_errs);
+	printf("kern.hakios_bb_efs.iovec_rejected: %llu\n", (unsigned long long)st.iovec_rejected);
+	printf("kern.hakios_bb_efs.fsg_ro_blocked: %llu\n", (unsigned long long)st.fsg_ro_blocked);
+	printf("kern.hakios_bb_efs.shadow_reads: %llu\n", (unsigned long long)st.shadow_reads);
+	printf("kern.hakios_bb_efs.shadow_writes: %llu\n", (unsigned long long)st.shadow_writes);
+	printf("kern.redwood.ufs_write_refused: %llu\n", (unsigned long long)st.denied);
+	printf("kern.redwood.ufs_write_errors: 0\n");
+	printf("kern.redwood.ufs_var_ready: 1\n");
+	printf("kern.redwood.ufs_var_errors: 0\n");
+	printf("E2E_END:%s\n", tag);
+}
+
+static void
 test_rmtfs_5cycle_crash_restart_isolation(void)
 {
 	g_lun5 = (uint8_t *)malloc(SIM_IMG_BYTES);
@@ -604,6 +643,8 @@ test_rmtfs_5cycle_crash_restart_isolation(void)
 	assert(hakios_bb_efs_epoch() == 0u);
 	assert(hakios_bb_efs_dirty_mask() == 0u);
 	assert(!hakios_bb_efs_tamper_latched());
+	assert(hakios_bb_efs_verify() == 0);
+	emit_e2e_bundle("E2E_BOOT_CLEAN");
 
 	/* Lock golden FSG read-only */
 	hakios_bb_efs_set_fsg_readonly(true);
@@ -664,12 +705,19 @@ test_rmtfs_5cycle_crash_restart_isolation(void)
 		assert(hakios_bb_efs_verify() == 0);
 	}
 
-	/* Tamper LUN 5 modemst1 (LBA 32) during rollback -> fail-closed & sticky tamper latch */
+	/* Emit real C SSR-recovered clean snapshot before tamper injection */
+	emit_e2e_bundle("E2E_SSR_RECOVERED");
+
+	/* Dirty FS1 while FSG remains protected by fsg_ro=1 -> emit real C FSG-RO-guarded snapshot */
 	uint8_t dirty_byte = 0x77u;
 	assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 4096u, &dirty_byte, 1u) == 0);
+	emit_e2e_bundle("E2E_FSG_RO_GUARDED");
+
+	/* Tamper LUN 5 modemst1 (LBA 32) during rollback -> fail-closed & sticky tamper latch */
 	g_lun5[32ULL * SIM_BSZ + 123u] ^= 0x80u;
 	assert(hakios_bb_efs_reset_shadow(0u) == -1);
 	assert(hakios_bb_efs_tamper_latched());
+	emit_e2e_bundle("E2E_TAMPER_LATCHED");
 	/* Live shadow preserved intact on failed rollback */
 	uint8_t still_dirty = 0;
 	assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 4096u, &still_dirty, 1u) == 0);
@@ -866,8 +914,25 @@ main(void)
 """
 
 
-def gate4_runtime_redaction_and_asan() -> None:
-    print("[4/4] Host telemetry redaction + combined ASan+LSan+UBSan runtime gate...")
+def _extract_e2e_bundles(stdout: str) -> dict[str, str]:
+    bundles: dict[str, str] = {}
+    cur_tag: str | None = None
+    cur_lines: list[str] = []
+    for ln in stdout.splitlines():
+        if ln.startswith("E2E_BEGIN:"):
+            cur_tag = ln.split(":", 1)[1].strip()
+            cur_lines = []
+        elif ln.startswith("E2E_END:") and cur_tag is not None:
+            bundles[cur_tag] = "\n".join(cur_lines) + "\n"
+            cur_tag = None
+            cur_lines = []
+        elif cur_tag is not None:
+            cur_lines.append(ln)
+    return bundles
+
+
+def gate4_runtime_redaction_and_asan() -> dict[str, str]:
+    print("[4/5] Host telemetry redaction + combined ASan+LSan+UBSan runtime gate...")
 
     # 4a. Load scripts/host/auto_flash_bb_m3.py redaction helpers dynamically
     auto_flash_py = REPO / "scripts/host/auto_flash_bb_m3.py"
@@ -944,16 +1009,176 @@ def gate4_runtime_redaction_and_asan() -> None:
         run = subprocess.run([str(harness_bin)], capture_output=True, text=True, env=env)
         assert run.returncode == 0, f"Combined ASan harness failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
         assert "COMBINED_EFSGATE_AUDIT_HARNESS_PASS" in run.stdout
+        bundles = _extract_e2e_bundles(run.stdout)
+
+    expected_tags = ("E2E_BOOT_CLEAN", "E2E_SSR_RECOVERED", "E2E_FSG_RO_GUARDED", "E2E_TAMPER_LATCHED")
+    for t in expected_tags:
+        assert t in bundles, f"Missing C E2E bundle '{t}'"
 
     print("  PASS: auto_flash_bb_m3 redaction (4/4 PII classes scrubbed) + combined EFS+QMUX ASan+LSan+UBSan PASS")
+    return bundles
+
+
+def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
+    print("[5/5] verify_efsgate_live.py py_compile, RO whitelist audit, offline fixtures, C->Py E2E & mock COM7...")
+    assert VERIFY_LIVE_PY.is_file(), f"Missing {VERIFY_LIVE_PY}"
+    py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
+
+    # 5a. Source-backed verification that EVERY whitelisted sysctl is strictly CTLFLAG_RD in kernel C
+    spec = importlib.util.spec_from_file_location("verify_efsgate_live", VERIFY_LIVE_PY)
+    assert spec is not None and spec.loader is not None
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+
+    efs_c = (REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c").read_text(encoding="utf-8")
+    ufs_c = (REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c").read_text(encoding="utf-8")
+
+    def _assert_kernel_sysctl_rd(src: str, parent_macro: str, leaf: str) -> None:
+        m = re.search(
+            rf"SYSCTL_(?:QUAD|UINT|INT|PROC)\s*\(\s*{re.escape(parent_macro)}\s*,\s*OID_AUTO\s*,\s*{re.escape(leaf)}\b[^;]*\);",
+            src,
+            flags=re.DOTALL,
+        )
+        assert m is not None, f"Whitelisted sysctl {parent_macro}.{leaf} not found in kernel source"
+        decl = m.group(0)
+        assert "CTLFLAG_RD" in decl and "CTLFLAG_RW" not in decl and "CTLFLAG_WR" not in decl, (
+            f"Whitelisted sysctl {parent_macro}.{leaf} is NOT strictly CTLFLAG_RD: {decl}"
+        )
+
+    for full_key in sorted(vmod.READONLY_ALLOWED_SYSCTLS):
+        if full_key.startswith("kern.hakios_bb_efs."):
+            _assert_kernel_sysctl_rd(efs_c, "_kern_hakios_bb_efs", full_key.split(".", 2)[2])
+        elif full_key.startswith("kern.redwood."):
+            _assert_kernel_sysctl_rd(ufs_c, "_kern_redwood", full_key.split(".", 2)[2])
+        else:
+            raise AssertionError(f"Unexpected sysctl prefix in READONLY_ALLOWED_SYSCTLS: {full_key}")
+
+    # 5b. Full offline fixture suite (--offline-fixture all)
+    p_all = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_all.returncode == 0, f"verify_efsgate_live --offline-fixture all failed:\n{p_all.stdout}\n{p_all.stderr}"
+    obj_all = json.loads(p_all.stdout)
+    assert obj_all["schema"] == "nx789j.efsgate.verify.v1"
+    assert obj_all["readonly"] is True
+    assert obj_all["verdict"] == "PASS"
+    assert obj_all["zero_pii_ok"] is True
+    assert obj_all["lun5_touched"] is False
+    assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 125
+    assert obj_all["readonly_guard_checks"] >= 8
+    neg = obj_all["negative_guards"]
+    assert len(neg) >= 10 and all(v == "CAUGHT" for v in neg.values()), f"Negative guard missed: {neg}"
+
+    # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin E2E (3 positive + 1 tamper negative)
+    e2e_matrix = (
+        ("E2E_BOOT_CLEAN", "boot-clean", 0, "PASS", False),
+        ("E2E_SSR_RECOVERED", "ssr-recovered", 0, "PASS", False),
+        ("E2E_FSG_RO_GUARDED", "fsg-ro-guarded", 0, "PASS", False),
+        ("E2E_TAMPER_LATCHED", "any", 1, "FAIL", True),
+    )
+    for tag, prof, exp_rc, exp_verdict, exp_lun5 in e2e_matrix:
+        p = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", prof],
+            input=c_bundles[tag],
+            capture_output=True,
+            text=True,
+        )
+        assert p.returncode == exp_rc, (
+            f"C->Py E2E {tag} ({prof}): expected rc={exp_rc}, got {p.returncode}\n{p.stdout}\n{p.stderr}"
+        )
+        res = json.loads(p.stdout)
+        assert res["schema"] == "nx789j.efsgate.verify.v1"
+        assert res["readonly"] is True
+        assert res["verdict"] == exp_verdict, f"C->Py E2E {tag}: expected {exp_verdict}, got {res}"
+        assert res["zero_pii_ok"] is True
+        assert res["lun5_touched"] is exp_lun5, f"C->Py E2E {tag}: lun5_touched={res['lun5_touched']}"
+        if exp_verdict == "FAIL":
+            joined = " ".join(res["failures"])
+            assert "lun5_tamper_latched_zero" in joined and "efs_rollback_errs_zero" in joined, (
+                f"C->Py tamper E2E missing expected failure codes: {res['failures']}"
+            )
+
+    # 5d. Deterministic mock --com7 readonly subprocess transport test + --json-out LF check
+    with tempfile.TemporaryDirectory(prefix="efsgate_mock_com7_") as td:
+        td_p = Path(td)
+        log_path = td_p / "hot_calls.jsonl"
+        out_json = td_p / "verdict.json"
+        mock_hot = td_p / "mock_hot.py"
+        mock_hot.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"LOG = {str(log_path)!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "assert len(args) == 4 and args[0] == '--port' and args[2] == 'sysctl', f'bad args: {args}'\n"
+            "key = args[3]\n"
+            "VALS = {\n"
+            "  'kern.hakios_bb_efs.status': 'en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=1 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0',\n"
+            "  'kern.hakios_bb_efs.denied': '0',\n"
+            "  'kern.hakios_bb_efs.verify_ok': '1',\n"
+            "  'kern.hakios_bb_efs.verify_fail': '0',\n"
+            "  'kern.hakios_bb_efs.tamper_latched': '0',\n"
+            "  'kern.hakios_bb_efs.dirty_mask': '0',\n"
+            "  'kern.hakios_bb_efs.epoch': '0',\n"
+            "  'kern.hakios_bb_efs.rollbacks': '0',\n"
+            "  'kern.hakios_bb_efs.rollback_errs': '0',\n"
+            "  'kern.hakios_bb_efs.iovec_rejected': '0',\n"
+            "  'kern.hakios_bb_efs.fsg_ro_blocked': '0',\n"
+            "  'kern.redwood.ufs_write_refused': '0',\n"
+            "  'kern.redwood.ufs_write_errors': '0',\n"
+            "  'kern.redwood.ufs_var_ready': '1',\n"
+            "  'kern.redwood.ufs_var_errors': '0',\n"
+            "}\n"
+            "print(f'status=0: {VALS[key]}')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_c7 = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_LIVE_PY),
+                "--com7",
+                "MOCK_COM7",
+                "--hot-py",
+                str(mock_hot),
+                "--expect-profile",
+                "boot-clean",
+                "--json-out",
+                str(out_json),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p_c7.returncode == 0, f"mock --com7 failed:\n{p_c7.stdout}\n{p_c7.stderr}"
+        c7_obj = json.loads(p_c7.stdout)
+        assert c7_obj["verdict"] == "PASS" and c7_obj["readonly"] is True
+        raw_out = out_json.read_bytes()
+        assert raw_out.count(b"\r") == 0, "--json-out must be pure LF"
+        assert json.loads(raw_out.decode("utf-8"))["verdict"] == "PASS"
+
+        recorded = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(recorded) == len(vmod.COM7_QUERY_ORDER)
+        for call_args in recorded:
+            assert len(call_args) == 4 and call_args[0] == "--port" and call_args[1] == "MOCK_COM7"
+            assert call_args[2] == "sysctl" and call_args[3] in vmod.READONLY_ALLOWED_SYSCTLS
+
+    print(
+        f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD verified, "
+        f"{obj_all['checks_passed']}/{obj_all['checks_passed']} offline + {len(neg)}/{len(neg)} neg CAUGHT, "
+        f"4/4 real C->Py E2E, {len(vmod.COM7_QUERY_ORDER)}/15 mock --com7 RO calls)"
+    )
 
 
 def main() -> int:
     gate1_lf_cleanroom_and_sysctls()
     gate2_multiline_zero_pii()
     gate3_zero_lun5_write_static()
-    gate4_runtime_redaction_and_asan()
-    print("\nALL 4/4 BB-EFSGATE AUDIT GATES PASSED.")
+    c_bundles = gate4_runtime_redaction_and_asan()
+    gate5_verify_efsgate_live_contract(c_bundles)
+    print("\nALL 5/5 BB-EFSGATE AUDIT GATES PASSED.")
     return 0
 
 
