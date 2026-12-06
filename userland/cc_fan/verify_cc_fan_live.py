@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-10).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-12).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl diag`, and optional raw
 `hw.nx789j_fan_stats` output to validate:
   - RFC 8259 `nx789j.fan.v1` JSON schema & strict field types/ranges
   - Boot-idle zero-write invariant (starts=0, stops=0, duty=0, spmi_errors=0, g210=0/0)
-  - Wave-6/7/8/9 state-machine invariants (low-batt <=65% auto cap + overheat bypass,
-    active stall fail-closed power cut, non-fatal low-RPM degradation, wear/thrash telemetry)
+  - Wave-6..11 state-machine invariants (mode-aware acoustic slew slopes, low-batt <=65%
+    auto cap + overheat bypass, active stall fail-closed power cut, non-fatal low-RPM
+    degradation, wear/thrash telemetry)
   - 100% parity between `rw-fanctl json` and `rw-fanctl diag` outputs
+  - Multi-sample time-series invariants (--series / --series-stdin / --com7-series)
 
 Modes:
-  --offline-fixture <all|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
+  --offline-fixture <all|series|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
   --stdin [--diag-file PATH] [--raw-stats STR] [--expect-profile PROFILE]
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
+  --series PATH [--interval-ms MS] [--assume-unplugged]
+  --series-stdin [--interval-ms MS] [--assume-unplugged]
   --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE]
+  --com7-series N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
 """
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +85,11 @@ READONLY_DIAG_CMD = (
     "else /var/jb/usr/libexec/rw-fanctl diag; fi"
 )
 READONLY_STATS_CMD = "sysctl -n hw.nx789j_fan_stats"
+ALLOWED_READONLY_COM7_CMDS = frozenset({
+    READONLY_JSON_CMD,
+    READONLY_DIAG_CMD,
+    READONLY_STATS_CMD,
+})
 
 
 def _is_strict_int(v: Any) -> bool:
@@ -568,6 +579,7 @@ def verify_series(
 
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
+    transitions = sum(1 for i in range(1, len(parsed)) if parsed[i]["status"] != parsed[i - 1]["status"])
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if failed == 0 and passed > 0 else "FAIL",
@@ -579,8 +591,13 @@ def verify_series(
         "checks_failed": failed,
         "checks": checks,
         "summary": {
+            "duty_min": min(s["duty"] for s in parsed),
+            "duty_max": max(s["duty"] for s in parsed),
+            "rpm_min": min(s["rpm"] for s in parsed),
+            "rpm_max": max(s["rpm"] for s in parsed),
             "max_up_delta": max_up_seen,
             "max_down_delta": max_dn_seen,
+            "status_transitions": transitions,
             "final_status": parsed[-1]["status"],
             "final_spin_min": parsed[-1]["spin_min"],
         },
@@ -906,9 +923,9 @@ def _find_hot_py(explicit: str | None) -> Path:
 
 
 def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int) -> str:
-    """Execute a strictly read-only command via hot.py over COM7 (no writes ever)."""
-    if any(forbidden in cmd for forbidden in ("sysctl -w", "duty ", " off", " auto", " max", " mid", " low")):
-        raise RuntimeError(f"Refusing non-readonly command: {cmd}")
+    """Execute a strictly allowlisted read-only command via hot.py over COM7 (zero writes ever)."""
+    if cmd not in ALLOWED_READONLY_COM7_CMDS:
+        raise RuntimeError(f"Refusing non-allowlisted / non-readonly command: {cmd}")
     proc = subprocess.run(
         [sys.executable, str(hot_py), "--port", port, "exec", cmd],
         capture_output=True,
@@ -920,6 +937,14 @@ def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int) ->
     return proc.stdout
 
 
+def _extract_first_json_line(text: str) -> str | None:
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            return s
+    return None
+
+
 def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeout_s: int) -> dict[str, Any]:
     """Read-only live capture over COM7 for Coordinator's post-flash harness."""
     hot_py = _find_hot_py(hot_py_arg)
@@ -927,12 +952,7 @@ def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeou
     diag_out = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_CMD, timeout_s)
     stats_out = _run_readonly_com7_cmd(hot_py, port, READONLY_STATS_CMD, timeout_s)
 
-    jline = None
-    for line in json_out.splitlines():
-        s = line.strip()
-        if s.startswith("{") and s.endswith("}"):
-            jline = s
-            break
+    jline = _extract_first_json_line(json_out)
     if jline is None:
         return _finalize_verdict(
             expect_profile,
@@ -948,8 +968,68 @@ def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeou
     return verify_telemetry(jline, diag_out, raw_stats, expect_profile=expect_profile)
 
 
+def run_com7_series_live(
+    count: int,
+    port: str,
+    interval_ms: int,
+    hot_py_arg: str | None,
+    timeout_s: int,
+    assume_unplugged: bool = False,
+    series_out: str | None = None,
+) -> dict[str, Any]:
+    """Read-only live multi-sample time-series capture over COM7 (Wave 12)."""
+    if count < 2 or count > 60:
+        raise ValueError(f"--com7-series count must be in 2..60, got {count}")
+    if interval_ms < 10 or interval_ms > 30000:
+        raise ValueError(f"--interval-ms must be in 10..30000, got {interval_ms}")
+
+    hot_py = _find_hot_py(hot_py_arg)
+    samples: list[str] = []
+    for i in range(count):
+        t0 = time.monotonic()
+        raw_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
+        jline = _extract_first_json_line(raw_out)
+        if jline is None:
+            return {
+                "schema": VERIFY_SCHEMA,
+                "verdict": "FAIL",
+                "readonly": True,
+                "mode": "com7-series",
+                "port": port,
+                "requested_samples": count,
+                "captured_samples": len(samples),
+                "interval_ms": interval_ms,
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks": [
+                    {
+                        "name": "com7_series_capture",
+                        "ok": False,
+                        "detail": f"Sample #{i} contained no JSON: {raw_out[:160]!r}",
+                    }
+                ],
+            }
+        samples.append(jline)
+        if i + 1 < count:
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            rem_s = (interval_ms - elapsed_ms) / 1000.0
+            if rem_s > 0.0:
+                time.sleep(rem_s)
+
+    if series_out:
+        Path(series_out).write_text("\n".join(samples) + "\n", encoding="utf-8", newline="\n")
+
+    verdict = verify_series(samples, sample_interval_ms=interval_ms, assume_unplugged=assume_unplugged)
+    verdict["mode"] = "com7-series"
+    verdict["port"] = port
+    verdict["requested_samples"] = count
+    verdict["captured_samples"] = len(samples)
+    verdict["interval_ms"] = interval_ms
+    return verdict
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-11).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-12).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -961,14 +1041,29 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--series", metavar="PATH", help="Path to NDJSON or JSON-array time-series capture of `rw-fanctl json`.")
     src.add_argument("--series-stdin", action="store_true", help="Read NDJSON or JSON-array time-series capture from stdin.")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
+    src.add_argument(
+        "--com7-series",
+        type=int,
+        metavar="N",
+        help="Collect N strictly read-only live JSON samples via COM7 and run time-series invariant checks (2..60).",
+    )
 
+    ap.add_argument("--port", default="COM7", help="Serial port for --com7-series mode (default: COM7).")
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
-    ap.add_argument("--sample-interval-ms", type=int, default=500, help="Nominal polling interval in ms for --series slew scaling.")
-    ap.add_argument("--assume-unplugged", action="store_true", help="Enforce strict unplugged 15%%..18%% low-batt hysteresis in --series.")
-    ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 mode).")
-    ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
+    ap.add_argument(
+        "--interval-ms",
+        "--sample-interval-ms",
+        dest="interval_ms",
+        type=int,
+        default=500,
+        help="Sampling interval in ms for --series / --com7-series slew scaling (default: 500).",
+    )
+    ap.add_argument("--assume-unplugged", action="store_true", help="Enforce strict unplugged 15%%..18%% low-batt hysteresis in series modes.")
+    ap.add_argument("--series-out", help="Optional path to save captured NDJSON stream in --com7-series mode.")
+    ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 / --com7-series mode).")
+    ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for COM7 modes.")
     ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
@@ -981,12 +1076,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
+        elif args.com7_series is not None:
+            verdict = run_com7_series_live(
+                count=args.com7_series,
+                port=args.port,
+                interval_ms=args.interval_ms,
+                hot_py_arg=args.hot_py,
+                timeout_s=args.timeout,
+                assume_unplugged=args.assume_unplugged,
+                series_out=args.series_out,
+            )
         elif args.series:
             lines = parse_series_stream(Path(args.series).read_text(encoding="utf-8"))
-            verdict = verify_series(lines, sample_interval_ms=args.sample_interval_ms, assume_unplugged=args.assume_unplugged)
+            verdict = verify_series(lines, sample_interval_ms=args.interval_ms, assume_unplugged=args.assume_unplugged)
         elif args.series_stdin:
             lines = parse_series_stream(sys.stdin.read())
-            verdict = verify_series(lines, sample_interval_ms=args.sample_interval_ms, assume_unplugged=args.assume_unplugged)
+            verdict = verify_series(lines, sample_interval_ms=args.interval_ms, assume_unplugged=args.assume_unplugged)
         elif args.stdin:
             stream = sys.stdin.read()
             jline, diag_inline, stats_inline = extract_json_and_diag_from_stream(stream)

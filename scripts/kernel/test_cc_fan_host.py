@@ -717,6 +717,113 @@ static void test_wave11_mode_aware_acoustic_ramp(void) {
     printf("SERIES_E2E_END\n");
 }
 
+static void test_wave12_combined_alarms_multisize_and_lifecycle(void) {
+    rw_fan_telemetry_t t;
+    char compact[96];
+    char expanded[160];
+
+    /* 1. Combined alarm precedence: FAULT > STALLED > DEGRADED > OK (low_batt_cap non-fatal) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=1 duty=0 target=75 auto=0 running=0 rpm=0 batt_dc=400 soc_dc=750 "
+        "stall=1 kicks=2 degraded=1 lowbatt=1 batt_soc=12", &t));
+    assert(strcmp(rw_fan_health_label(&t), "FAULT") == 0);
+    rw_fan_format_compact_value(&t, true, compact, sizeof(compact));
+    assert(strstr(compact, "硬件保护") != NULL && strlen(compact) < 40u);
+    rw_fan_format_expanded_subtitle(&t, false, expanded, sizeof(expanded));
+    assert(strstr(expanded, "Fail-closed") != NULL);
+
+    /* STALLED + DEGRADED + LOW_BATT: STALLED wins cleanly, no suffix collision, live temps preserved */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=0 target=0 auto=2 running=0 rpm=0 batt_dc=395 soc_dc=720 "
+        "stall=1 kicks=2 degraded=1 lowbatt=1 batt_soc=13", &t));
+    assert(strcmp(rw_fan_health_label(&t), "STALLED") == 0);
+    rw_fan_format_compact_value(&t, true, compact, sizeof(compact));
+    assert(strstr(compact, "堵转保护") != NULL && strlen(compact) < 40u);
+    rw_fan_format_expanded_subtitle(&t, true, expanded, sizeof(expanded));
+    assert(strstr(expanded, "堵转断电") != NULL && strstr(expanded, "72.0") != NULL);
+    assert(strstr(expanded, "建议清灰") == NULL && strstr(expanded, "低电限幅") == NULL);
+
+    /* DEGRADED + LOW_BATT + OVERHEAT BYPASS (100% duty, soc_dc=880): keeps cooling & flags duct */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=100 want=100 target=0 auto=2 auto_duty=100 running=1 rpm=8900 "
+        "batt_dc=430 soc_dc=880 stall=0 degraded=1 lowbatt=1 batt_soc=11", &t));
+    assert(strcmp(rw_fan_health_label(&t), "DEGRADED") == 0);
+    assert(strcmp(rw_fan_health_advice(&t), "low_rpm_at_high_duty_inspect_intake_dust") == 0);
+    rw_fan_format_expanded_subtitle(&t, true, expanded, sizeof(expanded));
+    assert(strstr(expanded, "8900 RPM") != NULL && strstr(expanded, "建议清灰") != NULL);
+    assert(strstr(expanded, "低电限幅") == NULL && strstr(expanded, "88.0") != NULL);
+
+    /* 2. Multi-size (1x1 / 2x1 / 2x2) compact & expanded buffer bounds across all modes (zh + en) */
+    const char *all_mode_stats[] = {
+        "ready=1 broken=0 duty=0 target=0 auto=0 running=0 rpm=0 batt_dc=310 soc_dc=420",
+        "ready=1 broken=0 duty=45 target=0 auto=1 running=1 rpm=9600 batt_dc=385 soc_dc=690",
+        "ready=1 broken=0 duty=65 want=65 target=0 auto=2 running=1 rpm=14200 batt_dc=395 soc_dc=720 lowbatt=1 batt_soc=14",
+        "ready=1 broken=0 duty=45 target=45 auto=0 running=1 rpm=9800 batt_dc=330 soc_dc=510",
+        "ready=1 broken=0 duty=75 target=75 auto=0 running=1 rpm=15800 batt_dc=350 soc_dc=580",
+        "ready=1 broken=0 duty=100 target=100 auto=0 running=1 rpm=22500 batt_dc=410 soc_dc=780",
+        "ready=1 broken=0 duty=60 target=60 auto=0 running=1 rpm=13100 batt_dc=340 soc_dc=540",
+        "ready=0 broken=0 duty=0 target=0 auto=0 running=0 rpm=0",
+    };
+    for (size_t i = 0; i < sizeof(all_mode_stats) / sizeof(all_mode_stats[0]); i++) {
+        assert(rw_fan_parse_stats(all_mode_stats[i], &t));
+        for (int zh = 0; zh <= 1; zh++) {
+            rw_fan_format_compact_value(&t, zh != 0, compact, sizeof(compact));
+            rw_fan_format_expanded_subtitle(&t, zh != 0, expanded, sizeof(expanded));
+            assert(compact[0] != '\0' && strlen(compact) < 64u);
+            assert(expanded[0] != '\0' && strlen(expanded) < 140u);
+            char tiny1[1] = {'x'};
+            rw_fan_format_compact_value(&t, zh != 0, tiny1, sizeof(tiny1));
+            assert(tiny1[0] == '\0');
+        }
+    }
+
+    /* 3. Closed-loop lifecycle: dark 10s sleep -> wake -> +12% surge -> low-batt cap -> overheat bypass -> stall -> OFF reset */
+    bool ba = false, sa = false, lb = false;
+    struct fan_stall_fsm_w7 st;
+    struct fan_wear_w8 wr;
+    memset(&st, 0, sizeof(st));
+    memset(&wr, 0, sizeof(wr));
+
+    /* Stage A: dark screen cool auto standby -> 10s deep sleep */
+    assert(fan_loop_wait_ms_w6(true, false, false, 2, 0, 300, 420, false) == 10000u);
+
+    /* Stage B: wake + high-load 4K60 surge (SoC 74 C -> auto_duty 100%) -> +12% fast climb */
+    int ad = fan_adaptive_thermal_duty_w6(2, 390, 740, false, 1, &ba, &sa);
+    assert(ad == 100);
+    int cur = fan_acoustic_ramp_step_w11(0, ad, 2, 0, false, false);
+    assert(cur == 35);
+    cur = fan_acoustic_ramp_step_w11(cur, ad, 2, 0, false, false); assert(cur == 47);
+    cur = fan_acoustic_ramp_step_w11(cur, ad, 2, 0, false, false); assert(cur == 59);
+    cur = fan_acoustic_ramp_step_w11(cur, ad, 2, 0, false, false); assert(cur == 71);
+    cur = fan_acoustic_ramp_step_w11(cur, ad, 2, 0, false, false); assert(cur == 83);
+
+    /* Stage C: battery drops to 14% unplugged -> gentle 65% cap & -6% glide down */
+    int capped = fan_low_batt_cap_w9(ad, 14, false, false, &lb);
+    assert(capped == 65 && lb);
+    cur = fan_acoustic_ramp_step_w11(cur, capped, 2, 0, false, false); assert(cur == 77);
+    cur = fan_acoustic_ramp_step_w11(cur, capped, 2, 0, false, false); assert(cur == 71);
+    cur = fan_acoustic_ramp_step_w11(cur, capped, 2, 0, false, false); assert(cur == 65);
+
+    /* Stage D: sudden SoC 88 C overheat bypass -> straight to 100% at +20%/tick despite 14% SOC */
+    int ovh = fan_low_batt_cap_w9(100, 14, false, true, &lb);
+    assert(ovh == 100 && lb);
+    cur = fan_acoustic_ramp_step_w11(cur, ovh, 2, 0, false, true); assert(cur == 85);
+    cur = fan_acoustic_ramp_step_w11(cur, ovh, 2, 0, false, true); assert(cur == 100);
+
+    /* Stage E: sudden mechanical blockage (0 RPM) -> 2 bounded kicks -> fail-closed 0% */
+    assert(fan_stall_on_tach_w7(&st, cur, 0u) == FAN_STALL_ACT_CONFIRM);
+    assert(fan_stall_on_tach_w7(&st, cur, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(fan_stall_on_tach_w7(&st, 100, 0u) == FAN_STALL_ACT_KICK_RETRY);
+    assert(fan_stall_on_tach_w7(&st, 100, 0u) == FAN_STALL_ACT_FAIL_CLOSED);
+    assert(st.stalled && st.total_kicks == 2u);
+    cur = fan_acoustic_ramp_step_w11(cur, 0, 2, 0, true, false);
+    assert(cur == 0);
+
+    /* Stage F: explicit user OFF clears stall latch cleanly */
+    fan_stall_reset_w7(&st, true);
+    assert(!st.stalled);
+}
+
 static void test_stats_parsing(void) {
     rw_fan_telemetry_t t;
 
@@ -1078,6 +1185,7 @@ int main(void) {
     test_wave8_degradation_wear_and_thrash();
     test_wave9_low_battery_cap();
     test_wave11_mode_aware_acoustic_ramp();
+    test_wave12_combined_alarms_multisize_and_lifecycle();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -1156,7 +1264,7 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str]:
                 series_lines.append(line)
         assert len(series_lines) == 12, f"Expected 12 C->Python NDJSON series lines, got {len(series_lines)}"
         series_ndjson = "\n".join(series_lines) + "\n"
-    print("[PASS] Host ASan+UBSan C tests (Wave-6..11 + 120k fuzz + RFC 8259 JSON + rw_fan_core.h + gate)")
+    print("[PASS] Host ASan+UBSan C tests (Wave-6..12 + 120k fuzz + combined alarms/multi-size + RFC 8259 JSON + gate)")
     return e2e_blocks, series_ndjson
 
 
@@ -1250,12 +1358,112 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_ser_in.returncode == 0 and json.loads(r_ser_in.stdout)["verdict"] == "PASS"
 
+        # Wave-12 combined degraded + overheat bypass (soc_dc=880, duty=100, low_batt_cap=True) MUST PASS
+        deg_ovh = dict(
+            overheat_lb,
+            status="DEGRADED",
+            advice="low_rpm_at_high_duty_inspect_intake_dust",
+            degraded=True,
+            rpm=8500,
+        )
+        r_do = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "degraded"],
+            input=json.dumps(deg_ovh) + "\n", capture_output=True, text=True,
+        )
+        assert r_do.returncode == 0 and json.loads(r_do.stdout)["verdict"] == "PASS"
+
+        # Wave-12 mock --com7-series live collection CI test (strict read-only + waveform summary + NDJSON archive)
+        mock_frames = [ln for ln in series_ndjson.splitlines() if ln.strip()][:5]
+        frames_file = tdp / "mock_frames.ndjson"
+        idx_file = tdp / "mock_idx.txt"
+        cmd_log = tdp / "mock_cmds.log"
+        mock_hot = tdp / "mock_hot.py"
+        series_out = tdp / "captured.ndjson"
+        verdict_out = tdp / "com7_series_verdict.json"
+        frames_file.write_text("\n".join(mock_frames) + "\n", encoding="utf-8")
+        idx_file.write_text("0", encoding="utf-8")
+        mock_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"frames = Path({str(frames_file)!r}).read_text(encoding='utf-8').splitlines()\n"
+            f"idxp = Path({str(idx_file)!r})\n"
+            f"logp = Path({str(cmd_log)!r})\n"
+            "cmd = sys.argv[-1]\n"
+            "with logp.open('a', encoding='utf-8') as f: f.write(cmd + '\\n')\n"
+            "i = int(idxp.read_text(encoding='utf-8'))\n"
+            "idxp.write_text(str(i + 1), encoding='utf-8')\n"
+            "print(frames[min(i, len(frames) - 1)])\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_c7s = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-series", "5", "--port", "COM7", "--interval-ms", "20",
+                "--hot-py", str(mock_hot),
+                "--series-out", str(series_out),
+                "--json-out", str(verdict_out),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_c7s.returncode == 0, f"--com7-series mock failed:\n{r_c7s.stdout}\n{r_c7s.stderr}"
+        vc7 = json.loads(r_c7s.stdout)
+        assert vc7["verdict"] == "PASS" and vc7["mode"] == "com7-series" and vc7["readonly"] is True
+        assert vc7["captured_samples"] == 5 and vc7["summary"]["duty_min"] == 35 and vc7["summary"]["duty_max"] == 55
+        assert len([l for l in series_out.read_text(encoding="utf-8").splitlines() if l.strip()]) == 5
+        logged_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
+        assert len(logged_cmds) == 5 and all("rw-fanctl json" in c for c in logged_cmds)
+
+        # Negative mock --com7-series: regressed spin_min must FAIL cleanly
+        bad_frames = [json.loads(x) for x in mock_frames[:3]]
+        bad_frames[0]["spin_min"] = 5
+        bad_frames[1]["spin_min"] = 5
+        bad_frames[2]["spin_min"] = 4
+        frames_file.write_text("\n".join(json.dumps(x) for x in bad_frames) + "\n", encoding="utf-8")
+        idx_file.write_text("0", encoding="utf-8")
+        r_c7bad = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-series", "3", "--port", "COM7", "--interval-ms", "20",
+                "--hot-py", str(mock_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_c7bad.returncode == 1 and json.loads(r_c7bad.stdout)["verdict"] == "FAIL"
+
+        # Invalid --com7-series bounds rejected with exit code 2
+        r_c7oob = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7-series", "1", "--hot-py", str(mock_hot)],
+            capture_output=True, text=True,
+        )
+        assert r_c7oob.returncode == 2 and json.loads(r_c7oob.stdout)["verdict"] == "FAIL"
+
+    # Direct allowlist security test on _run_readonly_com7_cmd
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
+    assert spec and spec.loader
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+    for bad_cmd in (
+        "sysctl -w hw.nx789j_fan_duty=100",
+        "rw-fanctl off",
+        "rw-fanctl max",
+        "rw-fanctl duty 50",
+        "echo 1 > /tmp/pwn",
+        "rm -rf /tmp/x",
+    ):
+        try:
+            vmod._run_readonly_com7_cmd(VERIFY_LIVE_PY, "COM7", bad_cmd, 5)
+            raise AssertionError(f"Expected readonly refusal for {bad_cmd!r}")
+        except RuntimeError:
+            pass
+
     # 5. Static read-only redline check on verify_cc_fan_live.py
     v_src = VERIFY_LIVE_PY.read_text(encoding="utf-8")
-    assert "READONLY_JSON_CMD" in v_src and "READONLY_DIAG_CMD" in v_src and "READONLY_STATS_CMD" in v_src
+    assert "ALLOWED_READONLY_COM7_CMDS" in v_src and "--com7-series" in v_src and "run_com7_series_live(" in v_src
     assert "--series" in v_src and "verify_series(" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series + 7 tamper guards + C->Py E2E + RO audit)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series + 7 tamper + C->Py E2E + mock --com7-series + allowlist)")
 
 
 def run_static_audits() -> None:
