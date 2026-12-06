@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`) & [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/blind-audit bridge)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (18 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `wave_pipeline` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (22 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -92,6 +92,27 @@ python3 scripts/cam_eval/eval_iq.py \
 - **Timing & Stutter**: Exact per-frame `dt p50/p95/p99/max (ms)`, PTS `dropped_frames`, and motion-gated `frozen_dup_frames` (catches stale duplicate `CVPixelBuffer` holds even when container timestamps tick at 60 Hz!).
 - **AE/AWB & AF Stability**: High-pass 2nd-difference `flicker_ev` (p95/max, immune to smooth intentional lighting pans), `awb_jitter_cb_cr`, and contrast-normalized center sharpness `af_hunting_cycles`.
 - **Stepless Zoom Smoothness (`zoom_step_smoothness_10`)**: Log-polar radial FFT phase correlation tracks per-frame scale velocity `log(z[t]/z[t-1])` without metadata, flagging quantized/stepped Magnifier zoom (`ZOOM_STEPPED_STALL`, `ZOOM_JERK_HITCH`, `ZOOM_STEP_JUMP`).
+
+### Portrait Bokeh & Edge-Matting Audit Mode (`--portrait`)
+Quantitatively grade foreground/background bokeh separation, hair/glasses halo width, foreground sharpness retention, and skin-tone fidelity:
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --portrait portrait.HEIC \
+  --portrait-sharp unblurred_1x.HEIC \
+  --portrait-mask fg_matte.png \
+  --json-out portrait.json --md-out portrait.md --fail-on-regression
+```
+- Supports single-frame auto-segmentation, explicit alpha matte (`--portrait-mask`), and paired sharp 1x comparison (`--portrait-sharp`, which also anchors the skin ROI so severe green/blue portrait skin casts cannot escape detection!).
+- Flags `WEAK_BOKEH_SEPARATION`, `FG_SUBJECT_OVERBLURRED`, `MATTE_HALO_BLEED`, `SKIN_TONE_CAST`, and `SKIN_TONE_SHIFT`.
+
+### Multi-Wave Historical Regression Ledger (`--trend` / `--trend-dir`)
+Aggregate chronological `eval_iq.py` JSONs or `wave_pipeline.py` `wave_verdict.json` files into a unified Markdown & RFC-4180 LF CSV regression ledger (`v57 -> v58-wave1..waveN`):
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --trend-dir out/waves \
+  --scene night_1x \
+  --csv-out out/trend.csv --md-out out/trend.md --json-out out/trend.json
+```
 
 ---
 

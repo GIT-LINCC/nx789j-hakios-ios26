@@ -24,7 +24,9 @@ a sealed key JSON outside the blind dir, and a side-by-side contact sheet grid.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -2227,10 +2229,528 @@ def format_video_markdown(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Portrait Bokeh & Edge-Matting Objective Audit Engine (--portrait)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PortraitThresholds:
+    min_bokeh_separation: float = 1.60
+    min_fg_retention: float = 0.80
+    max_halo_width_px: float = 6.0
+    max_edge_bleed_dn: float = 14.0
+    max_skin_delta_norm: float = 5.5
+    min_skin_hue_deg: float = 100.0
+    max_skin_hue_deg: float = 162.0
+    max_skin_chroma: float = 44.0
+
+
+def _box_sum_bool(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Exact O(H*W) 2D box sum over (2*radius+1)x(2*radius+1) window using integral image."""
+    if radius <= 0:
+        return mask.astype(np.int32)
+    h, w = mask.shape
+    r = int(radius)
+    # Pad by clamping edge values
+    pad = np.pad(mask.astype(np.int32), ((r, r), (r, r)), mode="edge")
+    # Horizontal prefix sum
+    csx = np.cumsum(np.pad(pad, ((0, 0), (1, 0)), mode="constant"), axis=1)
+    hs = csx[:, 2 * r + 1 :] - csx[:, : -(2 * r + 1)]
+    # Vertical prefix sum
+    csy = np.cumsum(np.pad(hs, ((1, 0), (0, 0)), mode="constant"), axis=0)
+    return csy[2 * r + 1 :, :] - csy[: -(2 * r + 1), :]
+
+
+def _morph_dilate(mask: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0:
+        return mask.astype(bool)
+    return _box_sum_bool(mask, radius) > 0
+
+
+def _morph_erode(mask: np.ndarray, radius: int) -> np.ndarray:
+    if radius <= 0:
+        return mask.astype(bool)
+    side = 2 * int(radius) + 1
+    return _box_sum_bool(mask, radius) >= (side * side)
+
+
+def _block_sharpness_map(y: np.ndarray, block: int = 16) -> np.ndarray:
+    """Compute contrast-aware local gradient sharpness per block, upsampled back to HxW."""
+    h, w = y.shape
+    _, _, mag = _sobel_gradients(y)
+    nh, nw = max(1, h // block), max(1, w // block)
+    m_blk = mag[: nh * block, : nw * block].reshape(nh, block, nw, block).mean(axis=(1, 3))
+    up = np.repeat(np.repeat(m_blk, block, axis=0), block, axis=1)
+    if up.shape[0] < h or up.shape[1] < w:
+        up = np.pad(up, ((0, h - up.shape[0]), (0, w - up.shape[1])), mode="edge")
+    return up[:h, :w]
+
+
+def _estimate_portrait_fg_mask(
+    rgb: np.ndarray,
+    sharp_rgb: Optional[np.ndarray] = None,
+    mask_arr: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, str]:
+    """Return (binary FG mask, mask_source) from explicit matte, paired sharp photo, or single-frame."""
+    h, w = rgb.shape[:2]
+    if mask_arr is not None:
+        m = mask_arr.astype(np.float32)
+        if m.ndim == 3:
+            m = m[:, :, 0]
+        if m.shape != (h, w):
+            m = np.asarray(
+                Image.fromarray(np.clip(m, 0, 255).astype(np.uint8)).resize((w, h), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+        if float(np.max(m)) > 1.5:
+            m = m / 255.0
+        return m >= 0.5, "explicit_mask"
+
+    y, cb, cr = rgb_to_ycbcr_bt601(rgb)
+    sm_p = _block_sharpness_map(y, block=16)
+
+    if sharp_rgb is not None:
+        sr = sharp_rgb
+        if sr.shape[:2] != (h, w):
+            sr = np.asarray(Image.fromarray(sr).resize((w, h), Image.Resampling.BILINEAR), dtype=np.uint8)
+        ys, _, _ = rgb_to_ycbcr_bt601(sr)
+        sm_s = _block_sharpness_map(ys, block=16)
+        # Blocks that kept high sharpness vs unblurred reference are foreground; strongly blurred are BG
+        textured = sm_s >= max(4.0, float(np.percentile(sm_s, 35.0)))
+        ratio = sm_p / np.maximum(sm_s, 1.0)
+        fg = textured & (ratio >= 0.65)
+        if int(np.sum(fg)) >= int(0.03 * h * w) and int(np.sum(~fg)) >= int(0.05 * h * w):
+            # Close small internal flat holes inside foreground subject
+            fg = _morph_erode(_morph_dilate(fg, 12), 12)
+            return fg, "paired_sharp_ratio"
+
+    # Single-frame automatic center-weighted sharp/skin foreground estimation
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cy, cx = 0.52 * h, 0.50 * w
+    center_prior = (((yy - cy) / (0.38 * h)) ** 2 + ((xx - cx) / (0.30 * w)) ** 2) <= 1.0
+    skin = (y >= 40.0) & (cb >= 77.0) & (cb <= 127.0) & (cr >= 133.0) & (cr <= 173.0)
+    # Compare inner sharpness against outer margin sharpness
+    outer_bg = ~(((yy - cy) / (0.44 * h)) ** 2 + ((xx - cx) / (0.38 * w)) ** 2 <= 1.0)
+    bg_ref_s = float(np.percentile(sm_p[outer_bg], 65.0)) if np.any(outer_bg) else float(np.median(sm_p))
+    sharp_fg = center_prior & ((sm_p >= max(bg_ref_s * 1.35, 6.0)) | skin)
+    if int(np.sum(sharp_fg)) >= int(0.04 * h * w):
+        fg = _morph_erode(_morph_dilate(sharp_fg, 10), 10)
+        return fg, "auto_single_frame"
+    return center_prior, "center_ellipse_fallback"
+
+
+def evaluate_portrait(
+    portrait_path: pathlib.Path,
+    sharp_path: Optional[pathlib.Path] = None,
+    mask_path: Optional[pathlib.Path] = None,
+    ref_path: Optional[pathlib.Path] = None,
+    thresholds: Optional[PortraitThresholds] = None,
+) -> Dict[str, Any]:
+    """Objectively audit portrait bokeh separation, hairline halo/bleed & skin-tone fidelity."""
+    thr = thresholds or PortraitThresholds()
+    rgb, _ = load_image_rgb(portrait_path)
+    sharp_rgb: Optional[np.ndarray] = None
+    if sharp_path is not None:
+        sharp_rgb, _ = load_image_rgb(sharp_path)
+        if sharp_rgb.shape[:2] != rgb.shape[:2]:
+            sharp_rgb = np.asarray(
+                Image.fromarray(sharp_rgb).resize((rgb.shape[1], rgb.shape[0]), Image.Resampling.BILINEAR),
+                dtype=np.uint8,
+            )
+    ref_rgb: Optional[np.ndarray] = None
+    if ref_path is not None:
+        ref_rgb, _ = load_image_rgb(ref_path)
+    mask_arr: Optional[np.ndarray] = None
+    if mask_path is not None:
+        with Image.open(mask_path) as mim:
+            mask_arr = np.asarray(ImageOps.exif_transpose(mim).convert("L"), dtype=np.uint8)
+
+    # Cap analysis resolution to <= 960px long edge for fast O(H*W) concentric halo analysis
+    h0, w0 = rgb.shape[:2]
+    scale = 1.0
+    if max(h0, w0) > 960:
+        scale = 960.0 / float(max(h0, w0))
+        nw, nh = max(64, int(round(w0 * scale))), max(64, int(round(h0 * scale)))
+        rgb = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR), dtype=np.uint8)
+        if sharp_rgb is not None:
+            sharp_rgb = np.asarray(Image.fromarray(sharp_rgb).resize((nw, nh), Image.Resampling.BILINEAR), dtype=np.uint8)
+        if mask_arr is not None:
+            mask_arr = np.asarray(Image.fromarray(mask_arr).resize((nw, nh), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+    h, w = rgb.shape[:2]
+    fg_mask, mask_src = _estimate_portrait_fg_mask(rgb, sharp_rgb=sharp_rgb, mask_arr=mask_arr)
+    y, cb, cr = rgb_to_ycbcr_bt601(rgb)
+    _, _, mag = _sobel_gradients(y)
+
+    fg_core = _morph_erode(fg_mask, 4)
+    if int(np.sum(fg_core)) < 64:
+        fg_core = fg_mask
+    bg_far = ~_morph_dilate(fg_mask, 16)
+    if int(np.sum(bg_far)) < 64:
+        bg_far = ~fg_mask
+
+    # 1. Foreground vs Background Bokeh Separation
+    fg_sharp = float(np.percentile(mag[fg_core], 85.0)) if np.any(fg_core) else 0.0
+    bg_sharp = float(np.percentile(mag[bg_far], 85.0)) if np.any(bg_far) else 1.0
+    bokeh_sep = fg_sharp / max(bg_sharp, 0.5)
+
+    fg_retention: Optional[float] = None
+    if sharp_rgb is not None:
+        ys, _, _ = rgb_to_ycbcr_bt601(sharp_rgb)
+        _, _, mag_s = _sobel_gradients(ys)
+        fg_sharp_s = float(np.percentile(mag_s[fg_core], 85.0)) if np.any(fg_core) else 1.0
+        fg_retention = fg_sharp / max(fg_sharp_s, 0.5)
+
+    # 2. Boundary Hair/Glasses Halo Width & Color Bleed
+    rgb_f = rgb.astype(np.float32)
+    fg_mean_rgb = rgb_f[fg_core].mean(axis=0) if np.any(fg_core) else np.zeros(3, dtype=np.float32)
+    bg_mean_rgb = rgb_f[bg_far].mean(axis=0) if np.any(bg_far) else np.zeros(3, dtype=np.float32)
+    fg_bg_vec = fg_mean_rgb - bg_mean_rgb
+    fg_bg_norm = float(np.linalg.norm(fg_bg_vec))
+
+    halo_rings = 0
+    max_bleed_dn = 0.0
+    inner_bleed_px = 0
+    prev_dil = fg_mask
+    for d in range(1, 17):
+        cur_dil = _morph_dilate(fg_mask, d)
+        ring = cur_dil & (~prev_dil)
+        prev_dil = cur_dil
+        if int(np.sum(ring)) < 16:
+            continue
+        if sharp_rgb is not None:
+            # Paired mode: compare outer ring color pull toward FG vs sharp ground truth!
+            sh_f = sharp_rgb.astype(np.float32)
+            diff_p = rgb_f[ring].mean(axis=0) - bg_mean_rgb
+            diff_s = sh_f[ring].mean(axis=0) - sh_f[bg_far].mean(axis=0)
+            bleed = float(np.linalg.norm(diff_p - diff_s))
+        else:
+            # Single-frame mode: foreground-ward color pull + bright rim overshoot
+            ring_rgb = rgb_f[ring].mean(axis=0)
+            delta_vec = ring_rgb - bg_mean_rgb
+            pull = float(np.dot(delta_vec, fg_bg_vec) / max(fg_bg_norm, 1.0)) if fg_bg_norm >= 12.0 else 0.0
+            bright_over = max(0.0, float(np.mean(y[ring])) - max(float(np.mean(y[fg_core])), float(np.mean(y[bg_far]))))
+            bleed = max(pull, bright_over)
+        if d >= 2:
+            max_bleed_dn = max(max_bleed_dn, bleed)
+            if bleed > 8.0 and (fg_bg_norm < 12.0 or bleed > 0.12 * fg_bg_norm):
+                halo_rings += 1
+
+    if sharp_rgb is not None:
+        # Check inner FG boundary for bokeh eating into hair/glasses
+        sh_f = sharp_rgb.astype(np.float32)
+        prev_er = fg_mask
+        for d in range(1, 11):
+            cur_er = _morph_erode(fg_mask, d)
+            in_ring = prev_er & (~cur_er)
+            prev_er = cur_er
+            if int(np.sum(in_ring)) < 16:
+                continue
+            p75_err = float(np.percentile(np.mean(np.abs(rgb_f[in_ring] - sh_f[in_ring]), axis=1), 75.0))
+            if p75_err > 10.0:
+                inner_bleed_px += 1
+
+    halo_width_px = float(halo_rings + inner_bleed_px) / max(scale, 1e-3)
+
+    # 3. Skin-Tone Fidelity inside Foreground
+    # When aligned sharp_rgb is present, anchor the skin ROI on sharp_rgb so severe green/blue
+    # portrait skin casts cannot escape detection by falling outside the candidate YCbCr skin gamut!
+    skin_ref_cb: Optional[float] = None
+    skin_ref_cr: Optional[float] = None
+    if sharp_rgb is not None:
+        ys_s, cbs_s, crs_s = rgb_to_ycbcr_bt601(sharp_rgb)
+        skin_mask = fg_core & (ys_s >= 40.0) & (cbs_s >= 77.0) & (cbs_s <= 127.0) & (crs_s >= 133.0) & (crs_s <= 173.0)
+        if int(np.sum(skin_mask)) >= 32:
+            skin_ref_cb = float(np.mean(cbs_s[skin_mask]))
+            skin_ref_cr = float(np.mean(crs_s[skin_mask]))
+    else:
+        skin_mask = fg_core & (y >= 40.0) & (cb >= 77.0) & (cb <= 127.0) & (cr >= 133.0) & (cr <= 173.0)
+    if int(np.sum(skin_mask)) < 32:
+        skin_mask = fg_core & (y >= 40.0) & (cb >= 77.0) & (cb <= 127.0) & (cr >= 133.0) & (cr <= 173.0)
+
+    skin_cnt = int(np.sum(skin_mask))
+    skin_pct = 100.0 * skin_cnt / float(max(int(np.sum(fg_core)), 1))
+    skin_delta_norm: Optional[float] = None
+    if skin_cnt >= 32:
+        skin_cb = float(np.mean(cb[skin_mask]))
+        skin_cr = float(np.mean(cr[skin_mask]))
+        skin_hue_deg = float(math.degrees(math.atan2(skin_cr - 128.0, skin_cb - 128.0)))
+        if skin_hue_deg < 0.0:
+            skin_hue_deg += 360.0
+        skin_chroma = float(math.hypot(skin_cb - 128.0, skin_cr - 128.0))
+        if ref_rgb is not None:
+            yr, cbr, crr = rgb_to_ycbcr_bt601(ref_rgb)
+            rmask = (yr >= 40.0) & (cbr >= 77.0) & (cbr <= 127.0) & (crr >= 133.0) & (crr <= 173.0)
+            if int(np.sum(rmask)) >= 32:
+                skin_delta_norm = float(math.hypot(skin_cb - float(np.mean(cbr[rmask])), skin_cr - float(np.mean(crr[rmask]))))
+        elif skin_ref_cb is not None and skin_ref_cr is not None:
+            skin_delta_norm = float(math.hypot(skin_cb - skin_ref_cb, skin_cr - skin_ref_cr))
+    else:
+        skin_cb = skin_cr = 128.0
+        skin_hue_deg = 130.0
+        skin_chroma = 0.0
+
+    # Gates & Subscores
+    failures: List[str] = []
+    if bokeh_sep < thr.min_bokeh_separation:
+        failures.append(f"WEAK_BOKEH_SEPARATION({bokeh_sep:.2f}<{thr.min_bokeh_separation:.2f})")
+    if fg_retention is not None and fg_retention < thr.min_fg_retention:
+        failures.append(f"FG_SUBJECT_OVERBLURRED({fg_retention:.2f}<{thr.min_fg_retention:.2f})")
+    if halo_width_px > thr.max_halo_width_px or max_bleed_dn > thr.max_edge_bleed_dn:
+        failures.append(f"MATTE_HALO_BLEED(w={halo_width_px:.1f}px,bleed={max_bleed_dn:.1f}DN)")
+    if skin_cnt >= 32:
+        if skin_hue_deg < thr.min_skin_hue_deg or skin_hue_deg > thr.max_skin_hue_deg or skin_chroma > thr.max_skin_chroma:
+            failures.append(f"SKIN_TONE_CAST(hue={skin_hue_deg:.1f}deg,sat={skin_chroma:.1f})")
+        if skin_delta_norm is not None and skin_delta_norm > thr.max_skin_delta_norm:
+            failures.append(f"SKIN_TONE_SHIFT(d={skin_delta_norm:.1f}>{thr.max_skin_delta_norm:.1f})")
+
+    s_bokeh = float(np.clip(10.0 * min(bokeh_sep / 2.6, 1.0), 0.0, 10.0))
+    s_fg = float(np.clip(10.0 * min((fg_retention if fg_retention is not None else 1.0) / 0.95, 1.0), 0.0, 10.0))
+    s_halo = float(np.clip(10.0 - max(0.0, halo_width_px - 2.0) * 0.65 - max(0.0, max_bleed_dn - 8.0) * 0.25, 0.0, 10.0))
+    s_skin = 10.0
+    if skin_cnt >= 32:
+        hue_pen = max(0.0, thr.min_skin_hue_deg - skin_hue_deg) + max(0.0, skin_hue_deg - thr.max_skin_hue_deg)
+        sat_pen = max(0.0, skin_chroma - thr.max_skin_chroma)
+        ref_pen = max(0.0, (skin_delta_norm or 0.0) - 2.0) * 1.2
+        s_skin = float(np.clip(10.0 - 0.35 * hue_pen - 0.30 * sat_pen - ref_pen, 0.0, 10.0))
+    subs = {
+        "bokeh_separation": round(s_bokeh, 2),
+        "fg_preservation": round(s_fg, 2),
+        "edge_matting": round(s_halo, 2),
+        "skin_fidelity": round(s_skin, 2),
+    }
+    score_10 = round(sum(subs.values()) / float(len(subs)), 2)
+
+    return {
+        "mode": "portrait",
+        "path": str(portrait_path),
+        "width": w0,
+        "height": h0,
+        "mask_source": mask_src,
+        "fg_area_pct": round(100.0 * float(np.mean(fg_mask)), 2),
+        "fg_sharpness": round(fg_sharp, 2),
+        "bg_sharpness": round(bg_sharp, 2),
+        "bokeh_separation_ratio": round(bokeh_sep, 2),
+        "fg_retention_ratio": round(fg_retention, 3) if fg_retention is not None else None,
+        "edge_halo_width_px": round(halo_width_px, 1),
+        "edge_inner_bleed_px": inner_bleed_px,
+        "edge_max_bleed_dn": round(max_bleed_dn, 2),
+        "skin_pixel_pct": round(skin_pct, 2),
+        "skin_cb": round(skin_cb, 2),
+        "skin_cr": round(skin_cr, 2),
+        "skin_hue_deg": round(skin_hue_deg, 1),
+        "skin_chroma": round(skin_chroma, 2),
+        "skin_delta_norm_ref": round(skin_delta_norm, 2) if skin_delta_norm is not None else None,
+        "subscores": subs,
+        "portrait_score_10": score_10,
+        "overall_pass": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def format_portrait_markdown(rep: Dict[str, Any]) -> str:
+    """Format portrait bokeh & matting objective report as Markdown."""
+    verdict = "PASS" if rep["overall_pass"] else f"FAIL ({len(rep['failures'])} issue(s))"
+    fg_ret = f"{rep['fg_retention_ratio']:.2f}" if rep["fg_retention_ratio"] is not None else "N/A"
+    skin_s = (
+        f"hue={rep['skin_hue_deg']:.1f}deg sat={rep['skin_chroma']:.1f}"
+        + (f" dRef={rep['skin_delta_norm_ref']:.1f}" if rep["skin_delta_norm_ref"] is not None else "")
+        if rep["skin_pixel_pct"] > 0.1
+        else "no_skin"
+    )
+    flags = ", ".join(rep["failures"]) if rep["failures"] else "none"
+    lines = [
+        f"### Portrait Bokeh & Edge-Matting Audit — **{verdict}** (`Score={rep['portrait_score_10']:.2f}/10`, mask=`{rep['mask_source']}`)",
+        "| Resolution | FG% | FG/BG Sharp (Sep) | FG Retain | Halo Width / Bleed | Skin Fidelity | Score/10 | Flags |",
+        "| :---: | ---: | :---: | :---: | :---: | :---: | ---: | --- |",
+        f"| {rep['width']}x{rep['height']} | {rep['fg_area_pct']:.1f}% "
+        f"| {rep['fg_sharpness']:.1f} / {rep['bg_sharpness']:.1f} (**{rep['bokeh_separation_ratio']:.2f}x**) "
+        f"| {fg_ret} | {rep['edge_halo_width_px']:.1f} px / {rep['edge_max_bleed_dn']:.1f} DN "
+        f"| {skin_s} | **{rep['portrait_score_10']:.2f}** | {flags} |",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Wave Historical Regression Trend Ledger (--trend / --trend-dir)
+# ---------------------------------------------------------------------------
+
+TREND_CSV_FIELDS = [
+    "wave", "scene", "sample", "delta_ev_lin_mean", "delta_ev_lin_p50",
+    "shadow_delta_cb", "shadow_delta_cr", "shadow_cast_norm",
+    "mtf50_center", "mtf50_corner", "noise_sigma_y", "noise_sigma_y_dark",
+    "hl_clip_any_ch_pct", "shadow_crush_pct", "double_edge_ratio",
+    "parity_score_10", "parity_delta_prev", "multicam_score_10", "video_score_10",
+    "trend_status",
+]
+
+
+def _extract_rows_from_report(wave_tag: str, payload: Dict[str, Any], scene_filter: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Extract normalized historical ledger rows from eval_iq JSON or wave_verdict JSON."""
+    mc_score = None
+    vid_score = None
+    if "wave_name" in payload and ("eval_1x" in payload or "multicam" in payload or "video" in payload):
+        wave_tag = str(payload.get("wave_name") or wave_tag)
+        if isinstance(payload.get("multicam"), dict):
+            mc_score = payload["multicam"].get("multicam_score_10")
+        if isinstance(payload.get("video"), dict):
+            vid_score = payload["video"].get("video_score_10")
+        inner = payload.get("eval_1x")
+        if not isinstance(inner, dict):
+            return [{
+                "wave": wave_tag,
+                "scene": "wave_summary",
+                "sample": wave_tag,
+                "delta_ev_lin_mean": None, "delta_ev_lin_p50": None,
+                "shadow_delta_cb": None, "shadow_delta_cr": None, "shadow_cast_norm": None,
+                "mtf50_center": None, "mtf50_corner": None, "noise_sigma_y": None, "noise_sigma_y_dark": None,
+                "hl_clip_any_ch_pct": None, "shadow_crush_pct": None, "double_edge_ratio": None,
+                "parity_score_10": None, "multicam_score_10": mc_score, "video_score_10": vid_score,
+            }]
+        payload = inner
+
+    scenes = _normalize_report_scenes(payload)
+    rows: List[Dict[str, Any]] = []
+    for sc in scenes:
+        sname = sc["name"]
+        if scene_filter and sname != scene_filter:
+            continue
+        ref_lbl = sc.get("reference", "")
+        for s in sc.get("samples", []):
+            if s.get("label") == ref_lbl:
+                continue
+            rows.append({
+                "wave": wave_tag if len(sc.get("samples", [])) <= 2 else f"{wave_tag}:{s.get('label', '')}",
+                "scene": sname,
+                "sample": s.get("label", ""),
+                "delta_ev_lin_mean": s.get("delta_ev_lin_mean"),
+                "delta_ev_lin_p50": s.get("delta_ev_lin_p50"),
+                "shadow_delta_cb": s.get("shadow_delta_cb"),
+                "shadow_delta_cr": s.get("shadow_delta_cr"),
+                "shadow_cast_norm": s.get("shadow_cast_norm"),
+                "mtf50_center": s.get("mtf50_center"),
+                "mtf50_corner": s.get("mtf50_corner"),
+                "noise_sigma_y": s.get("noise_sigma_y"),
+                "noise_sigma_y_dark": s.get("noise_sigma_y_dark"),
+                "hl_clip_any_ch_pct": s.get("hl_clip_any_ch_pct"),
+                "shadow_crush_pct": s.get("shadow_crush_pct"),
+                "double_edge_ratio": s.get("double_edge_ratio"),
+                "parity_score_10": s.get("parity_score_10"),
+                "multicam_score_10": mc_score,
+                "video_score_10": vid_score,
+            })
+    return rows
+
+
+def build_trend_ledger(
+    entries: Sequence[Tuple[str, Dict[str, Any]]],
+    scene_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Assemble chronological multi-wave regression trend ledger with per-scene deltas."""
+    rows: List[Dict[str, Any]] = []
+    for tag, payload in entries:
+        rows.extend(_extract_rows_from_report(tag, payload, scene_filter=scene_filter))
+
+    prev_by_scene: Dict[str, float] = {}
+    first_by_scene: Dict[str, float] = {}
+    best_row: Optional[Dict[str, Any]] = None
+    for r in rows:
+        sc = r["scene"]
+        p = r.get("parity_score_10")
+        if p is not None:
+            pf = float(p)
+            if sc not in first_by_scene:
+                first_by_scene[sc] = pf
+            if sc in prev_by_scene:
+                dp = round(pf - prev_by_scene[sc], 2)
+                r["parity_delta_prev"] = dp
+                r["trend_status"] = "IMPROVED" if dp >= 0.15 else ("REGRESSED" if dp <= -0.15 else "STABLE")
+            else:
+                r["parity_delta_prev"] = 0.0
+                r["trend_status"] = "BASELINE"
+            prev_by_scene[sc] = pf
+            if best_row is None or pf > float(best_row["parity_score_10"]):
+                best_row = r
+        else:
+            r["parity_delta_prev"] = None
+            r["trend_status"] = "INFO"
+
+    net_progress = {
+        sc: round(prev_by_scene[sc] - first_by_scene[sc], 2)
+        for sc in first_by_scene
+        if sc in prev_by_scene
+    }
+    return {
+        "mode": "trend",
+        "total_rows": len(rows),
+        "best_wave": best_row["wave"] if best_row else None,
+        "best_parity_10": best_row["parity_score_10"] if best_row else None,
+        "net_parity_progress_by_scene": net_progress,
+        "rows": rows,
+    }
+
+
+def format_trend_csv(ledger: Dict[str, Any]) -> str:
+    """Serialize trend ledger as RFC-4180 LF-only CSV."""
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=TREND_CSV_FIELDS, lineterminator="\n", extrasaction="ignore")
+    w.writeheader()
+    for r in ledger["rows"]:
+        w.writerow(r)
+    return buf.getvalue()
+
+
+def format_trend_markdown(ledger: Dict[str, Any]) -> str:
+    """Format multi-wave historical regression trend ledger as Markdown."""
+    def _f(v: Any, fmt: str) -> str:
+        return format(v, fmt) if v is not None else "-"
+
+    lines = [
+        f"### Camera Multi-Wave Historical Regression Ledger (`rows={ledger['total_rows']}`, best=`{ledger['best_wave']}` @ `{ledger['best_parity_10']}`)",
+        "| Wave | Scene | dEV_lin | Shadow dCb/dCr | MTF50 C | NoiseY | HLClip% | Crush% | ObjParity/10 (dPrev) | MultiCam | Video | Trend |",
+        "| --- | --- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: |",
+    ]
+    for r in ledger["rows"]:
+        sh = f"{_f(r['shadow_delta_cb'], '+.1f')}/{_f(r['shadow_delta_cr'], '+.1f')}"
+        dp = f" ({r['parity_delta_prev']:+.2f})" if r.get("parity_delta_prev") is not None else ""
+        par = f"**{_f(r['parity_score_10'], '.2f')}**{dp}" if r["parity_score_10"] is not None else "-"
+        lines.append(
+            f"| {r['wave']} | {r['scene']} | {_f(r['delta_ev_lin_mean'], '+.2f')} | {sh} "
+            f"| {_f(r['mtf50_center'], '.3f')} | {_f(r['noise_sigma_y'], '.2f')} "
+            f"| {_f(r['hl_clip_any_ch_pct'], '.2f')}% | {_f(r['shadow_crush_pct'], '.2f')}% "
+            f"| {par} | {_f(r['multicam_score_10'], '.2f')} | {_f(r['video_score_10'], '.2f')} | **{r['trend_status']}** |"
+        )
+    if ledger["net_parity_progress_by_scene"]:
+        prog = ", ".join(f"`{k}`: `{v:+.2f}`" for k, v in ledger["net_parity_progress_by_scene"].items())
+        lines.append(f"\n- Cumulative parity progress (first -> latest): {prog}")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation, MultiCam consistency, video audit, regression diff & blind-audit crop generator"
+        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, Trend Ledger & blind-audit suite"
     )
+    ap.add_argument(
+        "--portrait",
+        type=pathlib.Path,
+        help="Run objective portrait bokeh & edge-matting audit (separation, hairline halo/bleed, skin fidelity)",
+    )
+    ap.add_argument("--portrait-sharp", type=pathlib.Path, help="Optional unblurred same-scene 1x photo paired with --portrait")
+    ap.add_argument("--portrait-mask", type=pathlib.Path, help="Optional foreground alpha matte PNG paired with --portrait")
+    ap.add_argument("--portrait-ref", type=pathlib.Path, help="Optional Stock Android portrait reference for skin/tone delta")
+    ap.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="[LABEL=]REPORT_JSON",
+        help="Build multi-wave historical CSV/Markdown regression ledger from chronological eval_iq / wave_verdict JSONs",
+    )
+    ap.add_argument(
+        "--trend-dir",
+        type=pathlib.Path,
+        help="Scan a directory chronologically for wave_verdict.json / *.json reports to build a --trend ledger",
+    )
+    ap.add_argument("--scene", default=None, help="Filter --trend ledger to a single scene name")
+    ap.add_argument("--csv-out", type=pathlib.Path, help="Write RFC-4180 CSV output (for --trend)")
     ap.add_argument(
         "--video",
         type=pathlib.Path,
@@ -2309,6 +2829,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.portrait:
+        prep = evaluate_portrait(
+            args.portrait,
+            sharp_path=args.portrait_sharp,
+            mask_path=args.portrait_mask,
+            ref_path=args.portrait_ref,
+        )
+        md = format_portrait_markdown(prep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(prep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not prep["overall_pass"]:
+            return 2
+        return 0
+
+    if args.trend or args.trend_dir:
+        trend_entries: List[Tuple[str, Dict[str, Any]]] = []
+        if args.trend_dir:
+            cand_files = sorted(args.trend_dir.rglob("wave_verdict.json"))
+            if not cand_files:
+                cand_files = sorted(p for p in args.trend_dir.glob("*.json") if p.is_file())
+            for fp in cand_files:
+                tag = fp.parent.name if fp.name == "wave_verdict.json" else fp.stem
+                trend_entries.append((tag, json.loads(fp.read_text(encoding="utf-8"))))
+        for spec in (args.trend or []):
+            tag, fp = _parse_labeled_arg(spec)
+            trend_entries.append((tag, json.loads(fp.read_text(encoding="utf-8"))))
+        ledger = build_trend_ledger(trend_entries, scene_filter=args.scene)
+        md = format_trend_markdown(ledger)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.csv_out:
+            args.csv_out.parent.mkdir(parents=True, exist_ok=True)
+            args.csv_out.write_text(format_trend_csv(ledger), encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        return 0
 
     if args.video:
         vrep = evaluate_video(
@@ -2446,7 +3011,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, or --video is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --trend, or --trend-dir is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]

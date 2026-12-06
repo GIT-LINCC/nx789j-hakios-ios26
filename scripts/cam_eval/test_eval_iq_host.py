@@ -839,6 +839,215 @@ class TestEvalIQ(unittest.TestCase):
                 self.assertAlmostEqual(rep_mp4["effective_fps"], 60.0, delta=2.0)
                 self.assertTrue(rep_mp4["zoom_active"])
 
+    def _make_portrait_fixtures(self, tdp: pathlib.Path):
+        """Synthesize sharp unblurred scene, clean bokeh portrait, halo-bleed portrait & mask."""
+        h = w = 360
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+        # Crisp high-frequency cool textured background (distinct from warm subject!)
+        bg_pat = 140.0 + 48.0 * np.sin(0.32 * xx) * np.cos(0.32 * yy)
+        bg_sharp = np.stack([bg_pat * 0.72, bg_pat * 0.88, np.clip(bg_pat * 1.05, 0, 255)], axis=-1)
+        bg_blur = np.stack([_gauss_blur_2d(bg_sharp[:, :, c], 5.5) for c in range(3)], axis=-1)
+
+        # Subject ellipse (head + torso) with dark hair/glasses texture & natural warm skin center
+        fg_dist = ((yy - 190.0) / 115.0) ** 2 + ((xx - 180.0) / 80.0) ** 2
+        fg_mask = fg_dist <= 1.0
+        # Warm skin face interior + dark crisp hair & glasses lines (high FG gradient!)
+        fg_rgb = np.zeros((h, w, 3), dtype=np.float64)
+        fg_rgb[:, :, 0] = 208.0
+        fg_rgb[:, :, 1] = 158.0
+        fg_rgb[:, :, 2] = 128.0
+        # Dark hair crown & textured collar so FG has strong crisp edges and strong FG/BG contrast
+        hair = fg_mask & ((yy < 135.0) | (yy > 245.0))
+        hair_tex = 42.0 + 28.0 * np.sin(0.55 * xx + 0.25 * yy)
+        for c, mul in ((0, 1.0), (1, 0.75), (2, 0.55)):
+            fg_rgb[:, :, c] = np.where(hair, hair_tex * mul, fg_rgb[:, :, c])
+        # Crisp glasses frame inside skin area (strong FG detail!)
+        glasses = fg_mask & (np.abs(yy - 175.0) < 3.0) & (np.abs(xx - 180.0) < 48.0)
+        fg_rgb[glasses] = [28.0, 26.0, 26.0]
+
+        alpha = fg_mask.astype(np.float64)[:, :, None]
+        sharp_u8 = np.clip(np.rint(alpha * fg_rgb + (1.0 - alpha) * bg_sharp), 0, 255).astype(np.uint8)
+        # Clean optical portrait: BG blurred independently BEFORE crisp FG composite (zero bleed!)
+        clean_u8 = np.clip(np.rint(alpha * fg_rgb + (1.0 - alpha) * bg_blur), 0, 255).astype(np.uint8)
+
+        # Broken halo-bleed portrait: blur the COMPOSITED image (bleeds FG color 12px into BG!)
+        # then paste back an eroded FG mask (also eats 5px into FG hairline!)
+        full_blur = np.stack([_gauss_blur_2d(sharp_u8[:, :, c].astype(np.float64), 8.0) for c in range(3)], axis=-1)
+        eroded = iq._morph_erode(fg_mask, 5).astype(np.float64)[:, :, None]
+        halo_u8 = np.clip(np.rint(eroded * fg_rgb + (1.0 - eroded) * full_blur), 0, 255).astype(np.uint8)
+
+        # Weak-bokeh + overblurred FG + green-cast skin portrait
+        weak_bg = np.stack([_gauss_blur_2d(bg_sharp[:, :, c], 1.1) for c in range(3)], axis=-1)
+        fg_soft = np.stack([_gauss_blur_2d(fg_rgb[:, :, c], 3.5) for c in range(3)], axis=-1)
+        # Shift skin strongly greenish/cyan (bad skin cast)
+        fg_soft[:, :, 0] *= 0.80
+        fg_soft[:, :, 1] = np.clip(fg_soft[:, :, 1] * 1.15, 0, 255)
+        fg_soft[:, :, 2] = np.clip(fg_soft[:, :, 2] * 1.12, 0, 255)
+        weak_u8 = np.clip(np.rint(alpha * fg_soft + (1.0 - alpha) * weak_bg), 0, 255).astype(np.uint8)
+
+        p_sharp = tdp / "sharp_1x.png"
+        p_clean = tdp / "portrait_clean.png"
+        p_halo = tdp / "portrait_halo.png"
+        p_weak = tdp / "portrait_weak_cast.png"
+        p_mask = tdp / "fg_mask.png"
+        Image.fromarray(sharp_u8).save(p_sharp)
+        Image.fromarray(clean_u8).save(p_clean)
+        Image.fromarray(halo_u8).save(p_halo)
+        Image.fromarray(weak_u8).save(p_weak)
+        Image.fromarray((fg_mask.astype(np.uint8) * 255)).save(p_mask)
+        return p_sharp, p_clean, p_halo, p_weak, p_mask
+
+    def test_19_portrait_clean_bokeh_vs_halo_bleed_and_overblur(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_port_") as td:
+            tdp = pathlib.Path(td)
+            p_sharp, p_clean, p_halo, p_weak, p_mask = self._make_portrait_fixtures(tdp)
+
+            # 1) Clean portrait with paired sharp + mask -> MUST PASS!
+            rep_ok = iq.evaluate_portrait(p_clean, sharp_path=p_sharp, mask_path=p_mask)
+            self.assertTrue(rep_ok["overall_pass"], rep_ok)
+            self.assertGreaterEqual(rep_ok["bokeh_separation_ratio"], 2.2)
+            self.assertGreaterEqual(rep_ok["fg_retention_ratio"], 0.90)
+            self.assertLessEqual(rep_ok["edge_halo_width_px"], 2.0)
+            self.assertGreaterEqual(rep_ok["portrait_score_10"], 8.5)
+
+            # 2) Halo-bleed portrait -> MUST catch MATTE_HALO_BLEED!
+            rep_halo = iq.evaluate_portrait(p_halo, sharp_path=p_sharp, mask_path=p_mask)
+            self.assertFalse(rep_halo["overall_pass"], rep_halo)
+            self.assertIn("MATTE_HALO_BLEED", " ".join(rep_halo["failures"]))
+            self.assertGreater(rep_halo["edge_halo_width_px"], 6.0)
+
+            # 3) Weak bokeh + over-blurred FG + green skin cast -> MUST catch all 3!
+            rep_weak = iq.evaluate_portrait(p_weak, sharp_path=p_sharp, mask_path=p_mask)
+            self.assertFalse(rep_weak["overall_pass"], rep_weak)
+            f_weak = " ".join(rep_weak["failures"])
+            self.assertIn("WEAK_BOKEH_SEPARATION", f_weak)
+            self.assertIn("FG_SUBJECT_OVERBLURRED", f_weak)
+            self.assertIn("SKIN_TONE", f_weak)
+
+    def test_20_portrait_cli_single_and_paired(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_port_cli_") as td:
+            tdp = pathlib.Path(td)
+            p_sharp, p_clean, p_halo, _, p_mask = self._make_portrait_fixtures(tdp)
+            j_ok = tdp / "port_ok.json"
+            m_ok = tdp / "port_ok.md"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--portrait", str(p_clean),
+                    "--portrait-sharp", str(p_sharp),
+                    "--portrait-mask", str(p_mask),
+                    "--json-out", str(j_ok),
+                    "--md-out", str(m_ok),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("Portrait Bokeh & Edge-Matting Audit", m_ok.read_text(encoding="utf-8"))
+
+            # Halo bleed must exit 2 under --fail-on-regression
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--portrait", str(p_halo),
+                    "--portrait-sharp", str(p_sharp),
+                    "--portrait-mask", str(p_mask),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+
+            # Single-frame automatic segmentation (no mask, no sharp) must run cleanly
+            r_single = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--portrait", str(p_clean)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_single.returncode, 0, r_single.stdout + r_single.stderr)
+
+    def test_21_trend_ledger_multiwave_and_wave_verdicts(self) -> None:
+        def _mk_eval(lbl: str, dev: float, mtf: float, par: float):
+            return {
+                "name": "night_1x",
+                "reference": "AndroidStock",
+                "samples": [
+                    {"label": "AndroidStock", "parity_score_10": 10.0},
+                    {
+                        "label": lbl, "delta_ev_lin_mean": dev, "delta_ev_lin_p50": dev,
+                        "shadow_delta_cb": -1.5, "shadow_delta_cr": -0.8, "shadow_cast_norm": 1.7,
+                        "mtf50_center": mtf, "mtf50_corner": 0.34,
+                        "noise_sigma_y": 1.1, "noise_sigma_y_dark": 1.4,
+                        "hl_clip_any_ch_pct": 1.8, "shadow_crush_pct": 0.9,
+                        "double_edge_ratio": 0.04, "parity_score_10": par,
+                    },
+                ],
+            }
+
+        w_verdict = {
+            "wave_name": "v58-wave5",
+            "eval_1x": _mk_eval("v58-wave5", -0.08, 0.425, 9.35),
+            "multicam": {"multicam_score_10": 9.20},
+            "video": {"video_score_10": 9.60},
+        }
+        entries = [
+            ("v57", _mk_eval("v57", -0.47, 0.357, 8.76)),
+            ("v58-wave1", _mk_eval("v58-wave1", +0.55, 0.321, 8.51)),
+            ("v58-wave3", _mk_eval("v58-wave3", -1.40, 0.404, 7.68)),
+            ("v58-wave5", w_verdict),
+        ]
+        ledger = iq.build_trend_ledger(entries)
+        self.assertEqual(ledger["total_rows"], 4)
+        self.assertEqual(ledger["best_wave"], "v58-wave5")
+        self.assertEqual(ledger["best_parity_10"], 9.35)
+        self.assertAlmostEqual(ledger["net_parity_progress_by_scene"]["night_1x"], 0.59, places=2)
+        statuses = [r["trend_status"] for r in ledger["rows"]]
+        self.assertEqual(statuses, ["BASELINE", "REGRESSED", "REGRESSED", "IMPROVED"])
+        self.assertEqual(ledger["rows"][3]["multicam_score_10"], 9.20)
+        self.assertEqual(ledger["rows"][3]["video_score_10"], 9.60)
+        csv_txt = iq.format_trend_csv(ledger)
+        self.assertNotIn("\r\n", csv_txt)
+        self.assertEqual(len(csv_txt.strip().splitlines()), 5)
+
+    def test_22_trend_cli_and_trend_dir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_trend_cli_") as td:
+            tdp = pathlib.Path(td)
+            wdir = tdp / "waves"
+            for idx, (wn, dev, par) in enumerate([("01_v57", -0.47, 8.76), ("02_v58w3", -1.40, 7.68), ("03_v58w5", -0.10, 9.30)]):
+                d = wdir / wn
+                d.mkdir(parents=True)
+                payload = {
+                    "wave_name": wn,
+                    "eval_1x": {
+                        "name": "night_1x",
+                        "reference": "Stock",
+                        "samples": [
+                            {"label": "Stock", "parity_score_10": 10.0},
+                            {"label": wn, "delta_ev_lin_mean": dev, "mtf50_center": 0.40, "parity_score_10": par},
+                        ],
+                    },
+                }
+                (d / "wave_verdict.json").write_text(json.dumps(payload), encoding="utf-8")
+
+            c_out = tdp / "trend.csv"
+            m_out = tdp / "trend.md"
+            j_out = tdp / "trend.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--trend-dir", str(wdir),
+                    "--scene", "night_1x",
+                    "--csv-out", str(c_out),
+                    "--md-out", str(m_out),
+                    "--json-out", str(j_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(len(c_out.read_text(encoding="utf-8").strip().splitlines()), 4)
+            self.assertIn("Cumulative parity progress", m_out.read_text(encoding="utf-8"))
+            lj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(lj["best_wave"], "03_v58w5")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
