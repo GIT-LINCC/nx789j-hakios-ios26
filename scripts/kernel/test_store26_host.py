@@ -58,6 +58,8 @@ def gate1_static_and_lf() -> None:
     assert "SSVFairPlaySAPSession" in mtxt and "AMSKeybag" in mtxt and "rw_fetch_local_kbsync" in mtxt
     assert "_headersForRequest:account:type:" in mtxt and "_provisionMachineWithActionData:type:account:bag:" in mtxt
     assert "_syncMachineWithActionData:type:account:bag:" in mtxt and "importKeybagWithData:error:" in mtxt
+    assert "rw_build_ak_attestation_data" in mtxt and "attestationDataForRequestData:completion:" in mtxt
+    assert "attestationDataForDevice:withRequest:completion:" in mtxt and "legacyAnisetteDataForDSID:device:completion:" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 

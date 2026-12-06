@@ -1229,6 +1229,7 @@ install_mad_hooks(void)
  * ============================================================================ */
 
 typedef id (*rw_objc_init_fn_t)(__attribute__((ns_consumed)) id, SEL) __attribute__((ns_returns_retained));
+typedef id (*rw_objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
 static _Thread_local int t_in_anisette_fetch = 0;
 
 static NSString *
@@ -1358,6 +1359,35 @@ rw_build_ak_anisette_data(NSDictionary *hdrs)
 	return data;
 }
 
+static id
+rw_build_ak_attestation_data(NSDictionary *hdrs)
+{
+	if (hdrs == nil) {
+		return nil;
+	}
+	Class cls = objc_getClass("AKAttestationData");
+	if (cls == Nil) {
+		return nil;
+	}
+	NSMutableDictionary *attDict = [NSMutableDictionary dictionaryWithCapacity:4];
+	static NSString *const kAttKeys[] = {
+		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"
+	};
+	for (size_t i = 0; i < sizeof(kAttKeys) / sizeof(kAttKeys[0]); i++) {
+		id v = hdrs[kAttKeys[i]];
+		if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+			attDict[kAttKeys[i]] = v;
+		}
+	}
+	if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil) {
+		return nil;
+	}
+	id allocObj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	return allocObj != nil
+	    ? ((rw_objc_init1_fn_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+	    : nil;
+}
+
 /* AKNativeAnisetteService hooks (inside akd) */
 static void (*orig_nat_fetch)(id, SEL, BOOL, void (^)(id, NSError *));
 static void
@@ -1468,6 +1498,192 @@ hook_nat_sync(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *)
 		return;
 	}
 	orig_nat_sync(self, _cmd, simData, completion);
+}
+
+static void (*orig_nat_legacy)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_nat_legacy(id self, SEL _cmd, id dsid, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_nat_legacy(self, _cmd, dsid, completion);
+		});
+		return;
+	}
+	orig_nat_legacy(self, _cmd, dsid, completion);
+}
+
+static void (*orig_nat_att_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^wrapped)(id, NSError *) = ^(id att, NSError *err) {
+			if (att != nil && err == nil) {
+				completion(att, nil);
+				return;
+			}
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				id fb = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
+				if (fb != nil) {
+					rw_log("redwood_store[%s]: AKNativeAnisetteService attestation fallback OK\n", g_proc);
+					completion(fb, nil);
+					return;
+				}
+				completion(att, err);
+			});
+		};
+		orig_nat_att_req(self, _cmd, reqData, wrapped);
+		return;
+	}
+	orig_nat_att_req(self, _cmd, reqData, completion);
+}
+
+/* iOS 26 AKAnisetteProvisioningDaemonProtocol XPC hooks on AKAnisetteProvisioningService */
+static void (*orig_svc_fetch_dev)(id, SEL, BOOL, id, void (^)(id, NSError *));
+static void
+hook_svc_fetch_dev(id self, SEL _cmd, BOOL prov, id device, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			NSDictionary *hdrs = rw_fetch_anisette_headers();
+			id akd = rw_build_ak_anisette_data(hdrs);
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_svc_fetch_dev(self, _cmd, prov, device, completion);
+		});
+		return;
+	}
+	orig_svc_fetch_dev(self, _cmd, prov, device, completion);
+}
+
+static void (*orig_svc_prov_dev)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_prov_dev(id self, SEL _cmd, id device, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_svc_prov_dev(self, _cmd, device, completion);
+		});
+		return;
+	}
+	orig_svc_prov_dev(self, _cmd, device, completion);
+}
+
+static void (*orig_svc_sync_dev)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_sync_dev(id self, SEL _cmd, id simData, id device, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_svc_sync_dev(self, _cmd, simData, device, completion);
+		});
+		return;
+	}
+	orig_svc_sync_dev(self, _cmd, simData, device, completion);
+}
+
+static void (*orig_svc_legacy_dev)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_legacy_dev(id self, SEL _cmd, id dsid, id device, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_svc_legacy_dev(self, _cmd, dsid, device, completion);
+		});
+		return;
+	}
+	orig_svc_legacy_dev(self, _cmd, dsid, device, completion);
+}
+
+static void (*orig_svc_legacy_ctx)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_legacy_ctx(id self, SEL _cmd, id ctx, id dsid, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_svc_legacy_ctx(self, _cmd, ctx, dsid, completion);
+		});
+		return;
+	}
+	orig_svc_legacy_ctx(self, _cmd, ctx, dsid, completion);
+}
+
+static void (*orig_svc_att_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^wrapped)(id, NSError *) = ^(id att, NSError *err) {
+			if (att != nil && err == nil) {
+				completion(att, nil);
+				return;
+			}
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				id fb = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
+				if (fb != nil) {
+					rw_log("redwood_store[%s]: AKAnisetteProvisioningService attestationDataForRequestData fallback OK\n", g_proc);
+					completion(fb, nil);
+					return;
+				}
+				completion(att, err);
+			});
+		};
+		orig_svc_att_req(self, _cmd, reqData, wrapped);
+		return;
+	}
+	orig_svc_att_req(self, _cmd, reqData, completion);
+}
+
+static void (*orig_svc_att_dev)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_att_dev(id self, SEL _cmd, id device, id req, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		void (^wrapped)(id, NSError *) = ^(id att, NSError *err) {
+			if (att != nil && err == nil) {
+				completion(att, nil);
+				return;
+			}
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				id fb = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
+				if (fb != nil) {
+					rw_log("redwood_store[%s]: AKAnisetteProvisioningService attestationDataForDevice fallback OK\n", g_proc);
+					completion(fb, nil);
+					return;
+				}
+				completion(att, err);
+			});
+		};
+		orig_svc_att_dev(self, _cmd, device, req, wrapped);
+		return;
+	}
+	orig_svc_att_dev(self, _cmd, device, req, completion);
 }
 
 /* AKAnisetteProvisioningController hooks (client-side AuthKit.framework) */
@@ -2035,6 +2251,10 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_nat_prov, (IMP *)&orig_nat_prov) ? 1 : 0;
 		cnt += rw_hook_method("AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:",
 		    false, (IMP)hook_nat_sync, (IMP *)&orig_nat_sync) ? 1 : 0;
+		cnt += rw_hook_method("AKNativeAnisetteService", "legacyAnisetteDataForDSID:withCompletion:",
+		    false, (IMP)hook_nat_legacy, (IMP *)&orig_nat_legacy) ? 1 : 0;
+		cnt += rw_hook_method("AKNativeAnisetteService", "fetchAttestationDataForRequestData:completion:",
+		    false, (IMP)hook_nat_att_req, (IMP *)&orig_nat_att_req) ? 1 : 0;
 		rw_log("redwood_store[%s]: AKNativeAnisetteService opt-in relay armed (%d)\n", g_proc, cnt);
 	}
 	if (!done_svc && objc_getClass("AKAnisetteProvisioningService") != Nil) {
@@ -2046,6 +2266,20 @@ install_anisette_hooks(void)
 		    false, (IMP)hook_svc_prov, (IMP *)&orig_svc_prov) ? 1 : 0;
 		cnt += rw_hook_method("AKAnisetteProvisioningService", "syncAnisetteForContext:withSIMData:completion:",
 		    false, (IMP)hook_svc_sync, (IMP *)&orig_svc_sync) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "fetchAnisetteDataAndProvisionIfNecessary:device:completion:",
+		    false, (IMP)hook_svc_fetch_dev, (IMP *)&orig_svc_fetch_dev) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "provisionAnisetteForDevice:completion:",
+		    false, (IMP)hook_svc_prov_dev, (IMP *)&orig_svc_prov_dev) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "syncAnisetteWithSIMData:device:completion:",
+		    false, (IMP)hook_svc_sync_dev, (IMP *)&orig_svc_sync_dev) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:",
+		    false, (IMP)hook_svc_legacy_dev, (IMP *)&orig_svc_legacy_dev) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "legacyAnisetteDataForContext:DSID:withCompletion:",
+		    false, (IMP)hook_svc_legacy_ctx, (IMP *)&orig_svc_legacy_ctx) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "attestationDataForRequestData:completion:",
+		    false, (IMP)hook_svc_att_req, (IMP *)&orig_svc_att_req) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:",
+		    false, (IMP)hook_svc_att_dev, (IMP *)&orig_svc_att_dev) ? 1 : 0;
 		rw_log("redwood_store[%s]: AKAnisetteProvisioningService XPC relay armed (%d)\n", g_proc, cnt);
 	}
 	if (!done_apc && objc_getClass("AKAnisetteProvisioningController") != Nil) {
