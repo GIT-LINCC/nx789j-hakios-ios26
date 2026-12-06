@@ -46,6 +46,7 @@ import eval_iq as iq  # noqa: E402
 import verify_cam_live as vcl  # noqa: E402
 
 FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
+FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
 
 SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
@@ -54,6 +55,9 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
     "nx789j.gpu.verify.v1": ("gpu", "GPU RedwoodMetal / Turnip A830", 0),
     "nx789j.gpu.series.v1": ("gpu_series", "GPU Time-Series GMEM / Fault Soak", 0),
+    "nx789j.sysopt.verify.v1": ("sysopt", "System cmdline / VSync / Power", 0),
+    "nx789j.sysopt.series.v1": ("sysopt_series", "System Time-Series Wake/Idle Soak", 0),
+    "nx789j.sysopt.serial.v1": ("sysopt_serial", "System COM6 Boot & cmdline Log", 0),
     "nx789j.fan.verify.v1": ("fan", "Cooling Fan PWM / Thermal", 0),
     "nx789j.fan.series.v1": ("fan_series", "Cooling Fan Time-Series Slew/Hysteresis", 0),
     "nx789j.baseband.verify.v1": ("baseband", "Baseband IPA / QMI / VoLTE / DSDS", 0),
@@ -1089,6 +1093,247 @@ def run_fleet_serial_log_audit(
     return results, meta
 
 
+# ---------------------------------------------------------------------------
+# Cross-Wave Fleet Regression Diff Gate (--compare-fleet)
+# ---------------------------------------------------------------------------
+
+def _extract_fleet_cam_parity(fleet: Dict[str, Any]) -> Optional[float]:
+    cb = fleet.get("camera_dashboard")
+    if not isinstance(cb, dict):
+        return None
+    led = cb.get("ledger")
+    if not isinstance(led, dict):
+        return None
+    val = led.get("best_parity_10")
+    if val is not None:
+        return float(val)
+    rows = led.get("rows") or []
+    vals = [float(r["parity_score_10"]) for r in rows if isinstance(r, dict) and r.get("parity_score_10") is not None]
+    return vals[-1] if vals else None
+
+
+def compare_fleet_summaries(
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    max_parity_drop: float = 0.25,
+) -> Dict[str, Any]:
+    """Diff two `nx789j.fleet.dashboard.v1` snapshots to catch cross-wave regressions."""
+    st_rank = {"PASS": 2, "WARN": 1, "FAIL": 0}
+    base_subs = {str(s["key"]): s for s in base.get("subsystems", []) if isinstance(s, dict) and s.get("key")}
+    cand_subs = {str(s["key"]): s for s in cand.get("subsystems", []) if isinstance(s, dict) and s.get("key")}
+
+    all_keys = sorted(set(base_subs.keys()) | set(cand_subs.keys()))
+    sub_diffs: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    cnt_reg = cnt_imp = cnt_same = cnt_add = cnt_miss = 0
+
+    for k in all_keys:
+        bs = base_subs.get(k)
+        cs = cand_subs.get(k)
+        if bs is not None and cs is None:
+            cnt_miss += 1
+            reasons = ["SUBSYSTEM_MISSING_IN_CANDIDATE"]
+            if bs.get("status") in ("PASS", "WARN"):
+                blocking.append(f"{k}: SUBSYSTEM_MISSING_IN_CANDIDATE (was {bs.get('status')})")
+            sub_diffs.append({
+                "key": k, "name": bs.get("name", k),
+                "base_status": bs.get("status"), "cand_status": "MISSING",
+                "base_passed": int(bs.get("checks_passed") or 0), "cand_passed": 0,
+                "delta_passed": -int(bs.get("checks_passed") or 0),
+                "outcome": "REGRESSED", "reasons": reasons,
+            })
+            continue
+        if bs is None and cs is not None:
+            cnt_add += 1
+            reasons = []
+            outcome = "ADDED"
+            if cs.get("safety_breaches"):
+                reasons.append(f"NEW_SAFETY_BREACH({','.join(cs['safety_breaches'])})")
+                outcome = "REGRESSED"
+                cnt_reg += 1
+                blocking.append(f"{k}: {reasons[-1]}")
+            elif cs.get("status") == "FAIL":
+                reasons.append("NEW_SUBSYSTEM_FAIL")
+                outcome = "REGRESSED"
+                cnt_reg += 1
+                blocking.append(f"{k}: NEW_SUBSYSTEM_FAIL")
+            sub_diffs.append({
+                "key": k, "name": cs.get("name", k),
+                "base_status": "N/A", "cand_status": cs.get("status"),
+                "base_passed": 0, "cand_passed": int(cs.get("checks_passed") or 0),
+                "delta_passed": int(cs.get("checks_passed") or 0),
+                "outcome": outcome, "reasons": reasons,
+            })
+            continue
+
+        assert bs is not None and cs is not None
+        b_st, c_st = str(bs.get("status") or "FAIL"), str(cs.get("status") or "FAIL")
+        bp, cp = int(bs.get("checks_passed") or 0), int(cs.get("checks_passed") or 0)
+        b_br = set(bs.get("safety_breaches") or [])
+        c_br = set(cs.get("safety_breaches") or [])
+        new_br = sorted(c_br - b_br)
+
+        reasons: List[str] = []
+        if new_br:
+            reasons.append(f"NEW_SAFETY_BREACH({','.join(new_br)})")
+        if st_rank.get(c_st, 0) < st_rank.get(b_st, 0):
+            reasons.append(f"STATUS_REGRESSED({b_st}->{c_st})")
+        if bp > 0 and cp < bp:
+            reasons.append(f"ASSERTIONS_DROPPED({bp}->{cp})")
+
+        if reasons:
+            outcome = "REGRESSED"
+            cnt_reg += 1
+            blocking.append(f"{k}: {', '.join(reasons)}")
+        elif st_rank.get(c_st, 0) > st_rank.get(b_st, 0) or cp > bp:
+            outcome = "IMPROVED"
+            cnt_imp += 1
+        else:
+            outcome = "UNCHANGED"
+            cnt_same += 1
+
+        sub_diffs.append({
+            "key": k, "name": cs.get("name", k),
+            "base_status": b_st, "cand_status": c_st,
+            "base_passed": bp, "cand_passed": cp, "delta_passed": cp - bp,
+            "outcome": outcome, "reasons": reasons,
+        })
+
+    # Safety invariant global transition
+    if base.get("safety_invariants_ok", True) and not cand.get("safety_invariants_ok", True):
+        if not any("NEW_SAFETY_BREACH" in b for b in blocking):
+            blocking.append("GLOBAL_SAFETY_INVARIANTS_BREACHED")
+
+    # Camera ObjParity/10 comparison
+    b_par = _extract_fleet_cam_parity(base)
+    c_par = _extract_fleet_cam_parity(cand)
+    par_delta: Optional[float] = None
+    par_regressed = False
+    if b_par is not None and c_par is not None:
+        par_delta = round(c_par - b_par, 2)
+        if par_delta < -abs(max_parity_drop):
+            par_regressed = True
+            blocking.append(f"CAMERA_PARITY_DROP({b_par:.2f}->{c_par:.2f}, d={par_delta:+.2f}<-{abs(max_parity_drop):.2f})")
+
+    overall_pass = len(blocking) == 0
+    return {
+        "schema": FLEET_DIFF_SCHEMA,
+        "readonly": True,
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "summary": {
+            "regressed": cnt_reg,
+            "missing": cnt_miss,
+            "improved": cnt_imp,
+            "unchanged": cnt_same,
+            "added": cnt_add,
+        },
+        "camera_parity_diff": {
+            "base_parity_10": b_par,
+            "cand_parity_10": c_par,
+            "delta": par_delta,
+            "max_allowed_drop": abs(max_parity_drop),
+            "regressed": par_regressed,
+        },
+        "blocking_reasons": blocking,
+        "subsystem_diffs": sub_diffs,
+    }
+
+
+def render_fleet_diff_markdown(diff: Dict[str, Any], title: str = "NX789J Cross-Wave Fleet Regression Diff") -> str:
+    """Render concise GFM Markdown diff between two fleet snapshots."""
+    s = diff["summary"]
+    verdict = "**PASS (NO REGRESSIONS)**" if diff["overall_pass"] else f"**REGRESSED (HOLD: {len(diff['blocking_reasons'])} issue(s))**"
+    cpd = diff["camera_parity_diff"]
+    par_line = (
+        f"`{cpd['base_parity_10']:.2f} -> {cpd['cand_parity_10']:.2f} ({cpd['delta']:+.2f})`"
+        if cpd["base_parity_10"] is not None and cpd["cand_parity_10"] is not None
+        else "N/A"
+    )
+    lines = [
+        f"# {title}",
+        f"- **Gate Verdict**: {verdict} | Subsystems: `{s['regressed']} regressed, {s['missing']} missing, {s['improved']} improved, {s['added']} added, {s['unchanged']} unchanged` | Camera ObjParity/10: {par_line}",
+        "",
+        "| Subsystem | Base -> Cand | Assertions (Base -> Cand / d) | Outcome | Reasons |",
+        "| --- | :---: | :---: | :---: | --- |",
+    ]
+    for r in diff["subsystem_diffs"]:
+        rs = ", ".join(r["reasons"]) if r["reasons"] else "none"
+        lines.append(
+            f"| {r['name']} (`{r['key']}`) | `{r['base_status']}` -> **`{r['cand_status']}`** "
+            f"| {r['base_passed']} -> {r['cand_passed']} ({r['delta_passed']:+d}) | **{r['outcome']}** | {rs} |"
+        )
+    if diff["blocking_reasons"]:
+        lines.extend(["", "## Blocking Regressions"])
+        for b in diff["blocking_reasons"]:
+            lines.append(f"- `{b}`")
+    return "\n".join(lines) + "\n"
+
+
+def render_fleet_diff_html(diff: Dict[str, Any], title: str = "NX789J Cross-Wave Fleet Regression Diff") -> str:
+    """Render zero-CDN single-file offline HTML5 cross-wave fleet diff report (strict XSS-safe, pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    ok = bool(diff["overall_pass"])
+    s = diff["summary"]
+    cpd = diff["camera_parity_diff"]
+    par_s = (
+        f"{cpd['base_parity_10']:.2f} -> {cpd['cand_parity_10']:.2f} ({cpd['delta']:+.2f})"
+        if cpd["base_parity_10"] is not None and cpd["cand_parity_10"] is not None
+        else "N/A"
+    )
+    rows = []
+    for r in diff["subsystem_diffs"]:
+        oc = r["outcome"]
+        pcls = "pill-fail" if oc == "REGRESSED" else ("pill-ok" if oc == "IMPROVED" else "pill-info")
+        rs = ", ".join(r["reasons"]) if r["reasons"] else "none"
+        rows.append(
+            f"<tr><td><b>{esc(r['name'])}</b> <code>{esc(r['key'])}</code></td>"
+            f"<td><code>{esc(r['base_status'])}</code> &rarr; <b>{esc(r['cand_status'])}</b></td>"
+            f"<td>{r['base_passed']} &rarr; {r['cand_passed']} ({r['delta_passed']:+d})</td>"
+            f"<td><span class='pill {pcls}'>{esc(oc)}</span></td><td>{esc(rs)}</td></tr>"
+        )
+    blk_html = ""
+    if diff["blocking_reasons"]:
+        blk_html = "<section class='card'><h2>Blocking Regressions</h2><ul>" + "".join(
+            f"<li><code>{esc(b)}</code></li>" for b in diff["blocking_reasons"]
+        ) + "</ul></section>"
+
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1120px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.45rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.02rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px;}"
+        ".kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;}.kpi-lbl{font-size:0.74rem;color:#94a3b8;text-transform:uppercase;}"
+        ".kpi-val{font-size:1.22rem;font-weight:700;margin-top:4px;color:#f8fafc;}.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;}"
+        ".tbl-wrap{overflow-x:auto;}table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}.pill-info{background:#1e3a5f;color:#bae6fd;}"
+        "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
+    )
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{FLEET_DIFF_SCHEMA}</code> | Zero-CDN Cross-Wave Fleet Regression Diff</div></div>"
+        f"<div class=\"{'badge-pass' if ok else 'badge-fail'}\">{'PASS — NO REGRESSIONS' if ok else 'REGRESSED — HOLD'}</div></header>\n"
+        "<div class=\"kpis\">"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Regressed / Missing</div><div class=\"kpi-val\">{s['regressed']} / {s['missing']}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Improved / Added</div><div class=\"kpi-val\">{s['improved']} / {s['added']}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Unchanged</div><div class=\"kpi-val\">{s['unchanged']}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Camera ObjParity/10</div><div class=\"kpi-val\">{esc(par_s)}</div></div>"
+        "</div>\n"
+        "<section class=\"card\"><h2>Subsystem Delta Matrix</h2><div class=\"tbl-wrap\"><table>"
+        "<thead><tr><th>Subsystem</th><th>Status (Base &rarr; Cand)</th><th>Assertions</th><th>Outcome</th><th>Reasons</th></tr></thead>"
+        "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>\n"
+        + blk_html + "\n"
+        + "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py --compare-fleet (zero external assets).</footer>\n"
+        + "</div></body>\n</html>\n"
+    )
+
+
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
     """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
     cam_live = vcl.run_offline_suite("post-capture")
@@ -1228,6 +1473,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="NX789J multi-subsystem overnight fleet health & camera IQ offline dashboard aggregator"
     )
+    ap.add_argument(
+        "--compare-fleet",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("BASE_JSON", "CAND_JSON"),
+        help="Diff two nx789j.fleet.dashboard.v1 JSON snapshots and gate cross-wave regressions",
+    )
+    ap.add_argument("--max-parity-drop", type=float, default=0.25, help="Max allowed Camera ObjParity/10 drop in --compare-fleet (default: 0.25)")
     ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline fleet CI fixture suite")
     ap.add_argument(
         "--run-all-offline-ci",
@@ -1263,6 +1516,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if fleet verdict is FAIL")
     args = ap.parse_args(argv)
+
+    if args.compare_fleet:
+        base_obj = json.loads(args.compare_fleet[0].read_text(encoding="utf-8"))
+        cand_obj = json.loads(args.compare_fleet[1].read_text(encoding="utf-8"))
+        diff = compare_fleet_summaries(base_obj, cand_obj, max_parity_drop=args.max_parity_drop)
+        diff_title = args.title if args.title != "NX789J Overnight Master Fleet Dashboard" else "NX789J Cross-Wave Fleet Regression Diff"
+        md = render_fleet_diff_markdown(diff, title=diff_title)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_fleet_diff_html(diff, title=diff_title), encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        if args.fail_on_regression and not diff["overall_pass"]:
+            return 2
+        return 0
 
     if args.offline_fixture:
         res = run_offline_fleet_suite()

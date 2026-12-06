@@ -84,6 +84,12 @@ READONLY_LOG_CMD = (
     "tail -n 300 /private/var/log/cam3ad.log /tmp/cam3ad.log /tmp/torch26.log "
     "/private/var/tmp/cam3ad.log 2>/dev/null || true"
 )
+READONLY_DIAG_JSON_CMD = (
+    "export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin; "
+    "if [ -x /redwood/bin/cam3ad ]; then /redwood/bin/cam3ad --diag-json 2>/dev/null || true; "
+    "elif [ -x /var/jb/usr/libexec/cam3ad ]; then /var/jb/usr/libexec/cam3ad --diag-json 2>/dev/null || true; "
+    "else cam3ad --diag-json 2>/dev/null || true; fi"
+)
 
 FORBIDDEN_WRITE_TOKENS = (
     "sysctl -w",
@@ -299,13 +305,72 @@ def parse_log_errors(text: str) -> Dict[str, Any]:
     }
 
 
-def split_combined_bundle(text: str) -> Dict[str, str]:
-    """Split a combined `--stdin` or bundle text into ping/stats/ps/crash/log sections.
+def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
+    """Parse optional read-only `cam3ad --diag-json` NEON / M3 / M4 readiness JSON."""
+    out: Dict[str, Any] = {
+        "present": False,
+        "valid_json": False,
+        "status": None,
+        "neon_enabled": None,
+        "m3_ready": None,
+        "m4_ready": None,
+        "resident_threads": None,
+        "raw": None,
+    }
+    raw = text.strip()
+    if not raw:
+        return out
+    first = raw.find("{")
+    last = raw.rfind("}")
+    if first < 0 or last <= first:
+        return out
+    try:
+        obj = json.loads(raw[first : last + 1])
+    except Exception:
+        out["present"] = True
+        return out
+    if not isinstance(obj, dict):
+        return out
 
-    Supports both explicit `[SECTION]` headers (`[PING]`, `[STATS]`, `[PS]`, `[CRASHES]`, `[LOG]`)
+    out["present"] = True
+    out["valid_json"] = True
+    out["raw"] = obj
+    if "status" in obj:
+        out["status"] = obj["status"]
+    elif "ok" in obj:
+        out["status"] = 0 if obj["ok"] else 1
+    else:
+        out["status"] = 0
+
+    for k in ("neon_enabled", "neon", "neon_ready"):
+        if k in obj:
+            out["neon_enabled"] = bool(obj[k])
+            break
+    if out["neon_enabled"] is None and isinstance(obj.get("neon_kernels"), int):
+        out["neon_enabled"] = obj["neon_kernels"] > 0
+
+    for k in ("m3_ready", "m3_ok", "m3"):
+        if k in obj:
+            out["m3_ready"] = bool(obj[k])
+            break
+    for k in ("m4_ready", "m4_ok", "m4", "spg4_ready"):
+        if k in obj:
+            out["m4_ready"] = bool(obj[k])
+            break
+    for k in ("resident_threads", "worker_pool_resident_threads"):
+        if k in obj and isinstance(obj[k], int):
+            out["resident_threads"] = obj[k]
+            break
+    return out
+
+
+def split_combined_bundle(text: str) -> Dict[str, str]:
+    """Split a combined `--stdin` or bundle text into ping/stats/ps/crash/log/diag_json sections.
+
+    Supports both explicit `[SECTION]` headers (`[PING]`, `[STATS]`, `[PS]`, `[CRASHES]`, `[LOG]`, `[DIAG_JSON]`)
     and headerless raw mixed output streams.
     """
-    sections: Dict[str, List[str]] = {"ping": [], "stats": [], "ps": [], "crashes": [], "log": []}
+    sections: Dict[str, List[str]] = {"ping": [], "stats": [], "ps": [], "crashes": [], "log": [], "diag_json": []}
     cur: Optional[str] = None
     header_map = {
         "[PING]": "ping",
@@ -317,6 +382,8 @@ def split_combined_bundle(text: str) -> Dict[str, str]:
         "[CRASH]": "crashes",
         "[LOG]": "log",
         "[LOGS]": "log",
+        "[DIAG_JSON]": "diag_json",
+        "[CAM3AD_DIAG]": "diag_json",
     }
     for raw in text.splitlines():
         s = raw.strip()
@@ -348,6 +415,7 @@ def verify_camera_live(
     log_text: str = "",
     expect_profile: str = "any",
     require_ps: bool = True,
+    diag_json_text: str = "",
 ) -> Dict[str, Any]:
     """Evaluate all read-only NX789J live camera invariants and emit strict JSON verdict."""
     if expect_profile not in VALID_PROFILES:
@@ -358,6 +426,7 @@ def verify_camera_live(
     ps = parse_ps_output(ps_text)
     crashes = parse_crash_list(crash_text)
     log_err = parse_log_errors(log_text)
+    diag = parse_cam3ad_diag_json(diag_json_text)
 
     checks: List[Dict[str, Any]] = []
     failures: List[str] = []
@@ -441,6 +510,23 @@ def verify_camera_live(
         f"hw_faults={log_err['hw_faults']} crash_markers={log_err['crash_markers']}",
     )
 
+    # 4b. Optional cam3ad --diag-json NEON / M3 / M4 & zero-resident-thread check
+    if diag["present"]:
+        diag_ok = (
+            bool(diag["valid_json"])
+            and diag["status"] == 0
+            and (diag["neon_enabled"] is not False)
+            and (diag["m3_ready"] is not False)
+            and (diag["m4_ready"] is not False)
+            and (diag["resident_threads"] is None or diag["resident_threads"] == 0)
+        )
+        _chk(
+            "cam3ad_diag_neon_m3_m4_ready",
+            diag_ok,
+            f"valid={diag['valid_json']} status={diag['status']} neon={diag['neon_enabled']} "
+            f"m3={diag['m3_ready']} m4={diag['m4_ready']} resident_threads={diag['resident_threads']}",
+        )
+
     # 5. Profile-specific invariants
     if stats["present"]:
         if expect_profile == "boot-idle":
@@ -502,6 +588,7 @@ def verify_camera_live(
             },
             "crashes": crashes,
             "log_errors": log_err,
+            "diag_json": diag if diag["present"] else None,
         },
     }
 
@@ -1421,7 +1508,13 @@ def _run_readonly_com7_cmd(hot_py: pathlib.Path, port: str, cmd: str, timeout_s:
     return (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
 
 
-def run_com7_live(port: str, hot_py_arg: Optional[str], expect_profile: str, timeout_s: int) -> Dict[str, Any]:
+def run_com7_live(
+    port: str,
+    hot_py_arg: Optional[str],
+    expect_profile: str,
+    timeout_s: int,
+    probe_diag_json: bool = False,
+) -> Dict[str, Any]:
     """Read-only live capture over COM7 for Coordinator's post-flash harness."""
     hot_py = _find_hot_py(hot_py_arg)
     ping_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PING_CMD, timeout_s)
@@ -1429,6 +1522,7 @@ def run_com7_live(port: str, hot_py_arg: Optional[str], expect_profile: str, tim
     ps_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PS_CMD, timeout_s)
     crash_out = _run_readonly_com7_cmd(hot_py, port, READONLY_CRASH_CMD, timeout_s)
     log_out = _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s)
+    diag_out = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_JSON_CMD, timeout_s) if probe_diag_json else ""
     return verify_camera_live(
         ping_text=ping_out,
         stats_text=stats_out,
@@ -1437,6 +1531,7 @@ def run_com7_live(port: str, hot_py_arg: Optional[str], expect_profile: str, tim
         log_text=log_out,
         expect_profile=expect_profile,
         require_ps=True,
+        diag_json_text=diag_out,
     )
 
 
@@ -1452,6 +1547,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--ps-file", type=pathlib.Path, help="Captured `ps aux` text file")
     ap.add_argument("--crash-file", type=pathlib.Path, help="Captured CrashReporter listing file")
     ap.add_argument("--log-file", type=pathlib.Path, help="Captured camera daemon/kernel log file")
+    ap.add_argument("--diag-json-file", type=pathlib.Path, help="Optional captured `cam3ad --diag-json` file (NEON/M3/M4 readiness)")
+    ap.add_argument("--probe-diag-json", action="store_true", help="Also run read-only `cam3ad --diag-json` in --com7 mode")
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, default=0, help="Collect N>=2 sequential read-only COM7 snapshots to catch black-screen stalls & leaks")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay in ms between --com7-series snapshots (default: 500)")
@@ -1480,7 +1577,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.com7 and args.com7_series > 0:
         res = run_com7_series(args.com7, args.hot_py, args.com7_series, args.interval_ms, args.series_mode, args.timeout)
     elif args.com7:
-        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
+        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout, probe_diag_json=args.probe_diag_json)
     elif args.stdin or args.bundle_file:
         raw = sys.stdin.read() if args.stdin else args.bundle_file.read_text(encoding="utf-8", errors="replace")
         sec = split_combined_bundle(raw)
@@ -1494,6 +1591,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sec["crashes"] = args.crash_file.read_text(encoding="utf-8", errors="replace")
         if args.log_file and args.log_file.exists():
             sec["log"] = args.log_file.read_text(encoding="utf-8", errors="replace")
+        if args.diag_json_file and args.diag_json_file.exists():
+            sec["diag_json"] = args.diag_json_file.read_text(encoding="utf-8", errors="replace")
         res = verify_camera_live(
             ping_text=sec["ping"],
             stats_text=sec["stats"],
@@ -1502,6 +1601,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             log_text=sec["log"],
             expect_profile=args.expect_profile,
             require_ps=not args.no_require_ps,
+            diag_json_text=sec.get("diag_json", ""),
         )
     elif args.ping_file or args.stats_file:
         ping_t = args.ping_file.read_text(encoding="utf-8", errors="replace") if (args.ping_file and args.ping_file.exists()) else ""
@@ -1509,6 +1609,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ps_t = args.ps_file.read_text(encoding="utf-8", errors="replace") if (args.ps_file and args.ps_file.exists()) else ""
         crash_t = args.crash_file.read_text(encoding="utf-8", errors="replace") if (args.crash_file and args.crash_file.exists()) else ""
         log_t = args.log_file.read_text(encoding="utf-8", errors="replace") if (args.log_file and args.log_file.exists()) else ""
+        diag_t = args.diag_json_file.read_text(encoding="utf-8", errors="replace") if (args.diag_json_file and args.diag_json_file.exists()) else ""
         res = verify_camera_live(
             ping_text=ping_t,
             stats_text=stats_t,
@@ -1517,6 +1618,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             log_text=log_t,
             expect_profile=args.expect_profile,
             require_ps=(not args.no_require_ps) and bool(args.ps_file),
+            diag_json_text=diag_t,
         )
     else:
         ap.error("Specify one of --offline-fixture, --stdin, --bundle-file, --ping-file/--stats-file, or --com7")

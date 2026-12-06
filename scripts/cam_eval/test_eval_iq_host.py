@@ -2524,6 +2524,129 @@ class TestEvalIQ(unittest.TestCase):
             f"Missing expected cam CI tags in {cam_tags}",
         )
 
+    def test_57_fleet_compare_pass_improved_and_added(self) -> None:
+        import fleet_dashboard as fd
+
+        base = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "WARN", "safety_invariants_ok": True,
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+                {"key": "fan", "name": "Fan", "status": "WARN", "checks_passed": 130, "checks_failed": 0, "safety_breaches": []},
+            ],
+            "camera_dashboard": {"ledger": {"best_parity_10": 9.10, "rows": []}},
+        }
+        cand = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "PASS", "safety_invariants_ok": True,
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+                {"key": "fan", "name": "Fan", "status": "PASS", "checks_passed": 134, "checks_failed": 0, "safety_breaches": []},
+                {"key": "gpu", "name": "GPU", "status": "PASS", "checks_passed": 24, "checks_failed": 0, "safety_breaches": []},
+            ],
+            "camera_dashboard": {"ledger": {"best_parity_10": 9.48, "rows": []}},
+        }
+        diff = fd.compare_fleet_summaries(base, cand)
+        self.assertTrue(diff["overall_pass"], diff)
+        self.assertEqual(diff["verdict"], "PASS")
+        self.assertEqual(diff["summary"]["improved"], 1)
+        self.assertEqual(diff["summary"]["added"], 1)
+        self.assertAlmostEqual(diff["camera_parity_diff"]["delta"], 0.38, places=2)
+        h = fd.render_fleet_diff_html(diff)
+        self.assertTrue(h.startswith("<!DOCTYPE html>"))
+        self.assertNotIn("\r", h)
+        self.assertNotIn("http://", h)
+        self.assertNotIn("https://", h)
+        self.assertIn("PASS (NO REGRESSIONS)", fd.render_fleet_diff_markdown(diff))
+
+    def test_58_fleet_compare_catches_all_regression_classes_cli(self) -> None:
+        base = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "PASS", "safety_invariants_ok": True,
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+                {"key": "fan", "name": "Fan", "status": "PASS", "checks_passed": 134, "checks_failed": 0, "safety_breaches": []},
+                {"key": "mpss", "name": "MPSS", "status": "PASS", "checks_passed": 193, "checks_failed": 0, "safety_breaches": []},
+                {"key": "baseband", "name": "Baseband", "status": "PASS", "checks_passed": 9, "checks_failed": 0, "safety_breaches": []},
+            ],
+            "camera_dashboard": {"ledger": {"best_parity_10": 9.40, "rows": []}},
+        }
+        cand = {
+            "schema": "nx789j.fleet.dashboard.v1", "verdict": "FAIL", "safety_invariants_ok": False,
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "FAIL", "checks_passed": 60, "checks_failed": 5, "safety_breaches": []},
+                {"key": "fan", "name": "Fan", "status": "PASS", "checks_passed": 100, "checks_failed": 0, "safety_breaches": []},
+                # mpss missing!
+                {"key": "baseband", "name": "Baseband", "status": "FAIL", "checks_passed": 9, "checks_failed": 1, "safety_breaches": ["LUN5_WRITE_VIOLATION"]},
+            ],
+            "camera_dashboard": {"ledger": {"best_parity_10": 8.80, "rows": []}},
+        }
+        with tempfile.TemporaryDirectory(prefix="test_fleet_cmp_") as td:
+            tdp = pathlib.Path(td)
+            pb, pc = tdp / "base.json", tdp / "cand.json"
+            pb.write_text(json.dumps(base), encoding="utf-8")
+            pc.write_text(json.dumps(cand), encoding="utf-8")
+            h_out, m_out, j_out = tdp / "diff.html", tdp / "diff.md", tdp / "diff.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--compare-fleet", str(pb), str(pc),
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            dj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(dj["verdict"], "REGRESSED")
+            blk = " ".join(dj["blocking_reasons"])
+            for tag in ("STATUS_REGRESSED", "ASSERTIONS_DROPPED", "SUBSYSTEM_MISSING_IN_CANDIDATE", "NEW_SAFETY_BREACH", "CAMERA_PARITY_DROP"):
+                self.assertIn(tag, blk, f"Missing {tag} in {blk}")
+            self.assertIn("REGRESSED — HOLD", h_out.read_text(encoding="utf-8"))
+
+            # Clean self-compare MUST exit 0
+            r0 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--compare-fleet", str(pb), str(pb), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+
+    def test_59_verify_cam_live_diag_json_neon_m3_m4_readiness(self) -> None:
+        import verify_cam_live as vcl
+
+        ping, stats, ps, crashes, log, _ = vcl._make_fixture("post-capture")
+        good_diag = json.dumps({"status": 0, "neon_enabled": True, "neon_kernels": 6, "m3_ready": True, "m4_ready": True, "resident_threads": 0})
+        res_ok = vcl.verify_camera_live(ping, stats, ps, crashes, log, expect_profile="post-capture", diag_json_text=good_diag)
+        self.assertEqual(res_ok["verdict"], "PASS", res_ok)
+        self.assertTrue(res_ok["parsed"]["diag_json"]["neon_enabled"])
+        self.assertEqual(res_ok["parsed"]["diag_json"]["resident_threads"], 0)
+
+        # Via --stdin [DIAG_JSON] section
+        bundle = f"[PING]\n{ping}[STATS]\n{stats}[PS]\n{ps}[LOG]\n{log}[DIAG_JSON]\n{good_diag}\n"
+        r_cli = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--stdin", "--expect-profile", "post-capture"],
+            input=bundle, capture_output=True, text=True,
+        )
+        self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
+        self.assertTrue(json.loads(r_cli.stdout)["parsed"]["diag_json"]["m4_ready"])
+
+        # Negative tampers: NEON disabled or leaked resident threads -> FAIL!
+        bad_neon = json.dumps({"status": 0, "neon_enabled": False, "m3_ready": True, "m4_ready": True, "resident_threads": 0})
+        bad_thr = json.dumps({"status": 0, "neon_enabled": True, "m3_ready": True, "m4_ready": True, "resident_threads": 4})
+        self.assertEqual(vcl.verify_camera_live(ping, stats, ps, crashes, log, diag_json_text=bad_neon)["verdict"], "FAIL")
+        self.assertEqual(vcl.verify_camera_live(ping, stats, ps, crashes, log, diag_json_text=bad_thr)["verdict"], "FAIL")
+
+    def test_60_fleet_sysopt_first_class_and_diag_readonly_guard(self) -> None:
+        import fleet_dashboard as fd
+        import verify_cam_live as vcl
+
+        vcl.assert_readonly_command(vcl.READONLY_DIAG_JSON_CMD)
+        for sch, key in (
+            ("nx789j.sysopt.verify.v1", "sysopt"),
+            ("nx789j.sysopt.series.v1", "sysopt_series"),
+            ("nx789j.sysopt.serial.v1", "sysopt_serial"),
+        ):
+            norm = fd.normalize_subsystem_verdict({"schema": sch, "verdict": "PASS", "readonly": True, "checks_passed": 10, "checks_failed": 0})
+            self.assertEqual(norm["key"], key)
+            self.assertEqual(norm["status"], "PASS")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
