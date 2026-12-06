@@ -3340,6 +3340,209 @@ class TestEvalIQ(unittest.TestCase):
         self.assertFalse(f_pii["safety_invariants_ok"])
         self.assertTrue(any("PII_LEAK_DETECTED" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_pii["action_items"]))
 
+    def test_73_verify_cam_live_com7_real_hot_py_run_contract_and_ps_fallback(self) -> None:
+        import verify_cam_live as vcl
+
+        # Confirm all 6 READONLY_*_CMD strings pass strict readonly guard
+        for cmd in (
+            vcl.READONLY_PING_CMD, vcl.READONLY_STATS_CMD, vcl.READONLY_PS_CMD,
+            vcl.READONLY_CRASH_CMD, vcl.READONLY_LOG_CMD, vcl.READONLY_DIAG_JSON_CMD,
+        ):
+            vcl.assert_readonly_command(cmd)
+            self.assertIn("export PATH=", cmd)
+
+        ping, stats, ps, crashes, log, _ = vcl._make_fixture("post-capture")
+        diag = json.dumps({"status": 0, "neon_enabled": True, "m3_ready": True, "m4_ready": True, "resident_threads": 0})
+
+        # Strict mock mirroring `scripts/host/hot.py` (ONLY `run` and `ps`, NO `exec`, appends `[exit=0]`)
+        mock_src = (
+            "import argparse, json, sys\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--port')\n"
+            "sub = ap.add_subparsers(dest='sub', required=True)\n"
+            "pr = sub.add_parser('run')\n"
+            "pr.add_argument('cmd', nargs=argparse.REMAINDER)\n"
+            "sub.add_parser('ps')\n"
+            "args = ap.parse_args()\n"
+            f"PING = {ping!r}\n"
+            f"STATS = {stats!r}\n"
+            f"DIAG = {diag!r}\n"
+            f"LOG = {log!r}\n"
+            "if args.sub == 'ps':\n"
+            "    print('312 /redwood/bin/cam3ad')\n"
+            "    print('418 /usr/libexec/cameracaptured')\n"
+            "    sys.exit(0)\n"
+            "assert len(args.cmd) >= 3 and args.cmd[0] == '/var/jb/usr/bin/sh' and args.cmd[1] == '-c', f'Bad run argv: {args.cmd}'\n"
+            "c = args.cmd[2]\n"
+            "if '--ping' in c:\n"
+            "    sys.stdout.write(PING)\n"
+            "elif '--diag-json' in c:\n"
+            "    sys.stdout.write(DIAG + '\\n')\n"
+            "elif 'hw.nx789j_cam_stats' in c:\n"
+            "    sys.stdout.write(STATS)\n"
+            "elif 'ps aux' in c:\n"
+            "    pass  # force fallback to native `hot.py ps`!\n"
+            "elif 'CrashReporter' in c:\n"
+            "    pass\n"
+            "elif 'tail -n' in c:\n"
+            "    sys.stdout.write(LOG)\n"
+            "print('[exit=0]')\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="test_vcl_hotrun_") as td:
+            mock_hot = pathlib.Path(td) / "mock_hot.py"
+            mock_hot.write_text(mock_src, encoding="utf-8", newline="\n")
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--com7", "COM7", "--hot-py", str(mock_hot),
+                    "--probe-diag-json", "--expect-profile", "post-capture",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["verdict"], "PASS", out)
+            self.assertTrue(out["parsed"]["ping"]["ok_banner"])
+            self.assertTrue(out["parsed"]["processes"]["cam3ad_alive"])
+            self.assertTrue(out["parsed"]["processes"]["cameracaptured_alive"])
+            self.assertTrue(out["parsed"]["diag_json"]["neon_enabled"])
+            self.assertEqual(out["parsed"]["diag_json"]["resident_threads"], 0)
+
+    def test_74_fleet_offline_ci_include_diffs_and_first_class_serial_meta(self) -> None:
+        import fleet_dashboard as fd
+
+        # 1) First-class efsgate_serial & usbnfc_serial metadata
+        for sch, key in (
+            ("nx789j.efsgate.serial.v1", "efsgate_serial"),
+            ("nx789j.usbnfc.serial.v1", "usbnfc_serial"),
+        ):
+            n = fd.normalize_subsystem_verdict({"schema": sch, "verdict": "PASS", "readonly": True, "checks_passed": 8, "checks_failed": 0})
+            self.assertEqual(n["key"], key)
+            self.assertEqual(n["status"], "PASS")
+
+        # 2) --run-all-offline-ci --include-diffs + --export-bundle + --verify-bundle
+        with tempfile.TemporaryDirectory(prefix="test_fleet_incdiffs_") as td:
+            tdp = pathlib.Path(td)
+            repo = tdp / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            (repo / "scripts" / "verify_d1_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'diff-all'))\n"
+                "a = ap.parse_args()\n"
+                "sch = 'nx789j.d1.diff.v1' if a.offline_fixture == 'diff-all' else 'nx789j.d1.verify.v1'\n"
+                "print(json.dumps({'schema': sch, 'verdict': 'PASS', 'overall_pass': True, 'readonly': True, 'checks_passed': 12, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            (repo / "scripts" / "verify_d2_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--offline-fixture', choices=('all', 'compare-all'))\n"
+                "a = ap.parse_args()\n"
+                "sch = 'nx789j.d2.compare.v1' if a.offline_fixture == 'compare-all' else 'nx789j.d2.verify.v1'\n"
+                "print(json.dumps({'schema': sch, 'verdict': 'PASS', 'overall_pass': True, 'readonly': True, 'checks_passed': 9, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            bdir = tdp / "bundle_diffs"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-all-offline-ci", "--include-diffs", "--repo-root", str(repo),
+                    "--wave-name", "v58-w24", "--export-bundle", str(bdir), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            tr = json.loads((bdir / "fleet_trend.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["diffs_pass"], 2)
+            self.assertEqual(man["diffs_total"], 2)
+            self.assertEqual(tr["latest_diffs_pass"], 2)
+            self.assertIn("diffs_pass", (bdir / "fleet_trend.csv").read_text(encoding="utf-8").splitlines()[0])
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+
+    def test_75_eval_iq_compare_batch_all_6_modalities_pass_and_html(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_cmp_batch_ok_") as td:
+            tdp = pathlib.Path(td)
+            bdir, cdir = tdp / "wave_base", tdp / "wave_cand"
+            bdir.mkdir(); cdir.mkdir()
+            ex_good = {"mode": "exif_audit", "overall_pass": True, "mean_exif_score_10": 10.0, "files": [{"filename": "1x.heic", "make": "Apple", "model": "iPhone 17 Pro", "lens_model": "back", "focal_length_mm": 6.77, "focal_length_35mm": 24.0, "f_number": 1.78, "exposure_time_s": 0.016, "iso": 160, "datetime": "2026:12:07 07:00:00", "color_profile": "Display P3", "is_display_p3": True, "exif_score_10": 10.0, "failures": []}]}
+            base_files = {
+                "eval_1x.json": {"reference": "Stock", "samples": [{"label": "Stock", "parity_score_10": 10.0}, {"label": "iOS", "delta_ev_lin_mean": -0.10, "shadow_cast_norm": 1.4, "mtf50_center": 0.42, "noise_sigma_y": 1.0, "parity_score_10": 9.10}]},
+                "multicam.json": {"mode": "multicam", "overall_pass": True, "multicam_score_10": 9.20, "failures": []},
+                "video_audit.json": {"mode": "video", "overall_pass": True, "video_score_10": 9.30, "drop_pct": 0.0, "freeze_pct": 0.0, "af_hunting_cycles": 0, "failures": []},
+                "portrait.json": {"mode": "portrait", "overall_pass": True, "portrait_score_10": 9.10, "edge_halo_width_px": 2.0, "failures": []},
+                "raw_audit.json": {"mode": "raw_audit", "overall_pass": True, "raw_score_10": 9.50, "defect_cluster_count": 0, "failures": []},
+                "exif_audit.json": ex_good,
+            }
+            cand_files = json.loads(json.dumps(base_files))
+            cand_files["eval_1x.json"]["samples"][1]["parity_score_10"] = 9.45
+            cand_files["multicam.json"]["multicam_score_10"] = 9.55
+            for fn, obj in base_files.items():
+                (bdir / fn).write_text(json.dumps(obj), encoding="utf-8")
+            for fn, obj in cand_files.items():
+                (cdir / fn).write_text(json.dumps(obj), encoding="utf-8")
+
+            h_out, m_out, j_out = tdp / "batch.html", tdp / "batch.md", tdp / "batch.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--compare-batch", str(bdir), str(cdir), "--require-p3",
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            bj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(bj["schema"], "nx789j.cam_iq.compare_batch.v1")
+            self.assertTrue(bj["overall_pass"])
+            self.assertEqual(bj["summary"]["modalities_compared"], 6)
+            self.assertGreaterEqual(bj["summary"]["improved"], 2)
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("\r", h_txt)
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertIn("<svg ", h_txt)
+
+    def test_76_eval_iq_compare_batch_catches_regressions_missing_and_xss_exit2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_cmp_batch_bad_") as td:
+            tdp = pathlib.Path(td)
+            bdir, cdir = tdp / "wave_base", tdp / "wave_cand"
+            bdir.mkdir(); cdir.mkdir()
+            (bdir / "video_audit.json").write_text(json.dumps({"mode": "video", "overall_pass": True, "video_score_10": 9.4, "drop_pct": 0.0, "freeze_pct": 0.0, "af_hunting_cycles": 0, "failures": []}), encoding="utf-8")
+            (bdir / "portrait.json").write_text(json.dumps({"mode": "portrait", "overall_pass": True, "portrait_score_10": 9.2, "edge_halo_width_px": 2.0, "failures": []}), encoding="utf-8")
+            (bdir / "raw_audit.json").write_text(json.dumps({"mode": "raw_audit", "overall_pass": True, "raw_score_10": 9.5, "defect_cluster_count": 0, "failures": []}), encoding="utf-8")
+            (bdir / "exif_audit.json").write_text(json.dumps({"mode": "exif_audit", "overall_pass": True, "mean_exif_score_10": 10.0, "files": [{"filename": "1x.heic", "make": "Apple", "model": "iPhone 17 Pro", "lens_model": "back", "focal_length_mm": 6.77, "focal_length_35mm": 24.0, "f_number": 1.78, "exposure_time_s": 0.016, "iso": 160, "datetime": "2026:12:07 07:00:00", "color_profile": "Display P3", "is_display_p3": True, "exif_score_10": 10.0, "failures": []}]}), encoding="utf-8")
+
+            # Candidate regresses video, portrait (with XSS tag), exif_audit (P3 lost), and drops raw_audit!
+            (cdir / "video_audit.json").write_text(json.dumps({"mode": "video", "overall_pass": False, "video_score_10": 7.5, "drop_pct": 4.2, "freeze_pct": 2.5, "af_hunting_cycles": 3, "failures": ["FRAME_DROPS"]}), encoding="utf-8")
+            (cdir / "portrait.json").write_text(json.dumps({"mode": "portrait", "overall_pass": False, "portrait_score_10": 7.8, "edge_halo_width_px": 8.0, "failures": ["MATTE_HALO <script>cb()</script>"]}), encoding="utf-8")
+            (cdir / "exif_audit.json").write_text(json.dumps({"mode": "exif_audit", "overall_pass": False, "mean_exif_score_10": 8.33, "files": [{"filename": "1x.heic", "make": "Apple", "model": "iPhone 17 Pro", "lens_model": "back", "focal_length_mm": 6.77, "focal_length_35mm": 24.0, "f_number": 1.78, "exposure_time_s": 0.016, "iso": 160, "datetime": "2026:12:07 07:00:00", "color_profile": "sRGB", "is_display_p3": False, "exif_score_10": 8.33, "failures": ["MISSING_DISPLAY_P3_PROFILE"]}]}), encoding="utf-8")
+
+            h_out, j_out = tdp / "bad.html", tdp / "bad.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--compare-batch", str(bdir), str(cdir), "--require-p3",
+                    "--html-out", str(h_out), "--json-out", str(j_out), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            bj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertFalse(bj["overall_pass"])
+            blk = " ".join(bj["blocking_reasons"])
+            for tok in ("VIDEO_DROP_PCT", "PORTRAIT_HALO_GROWTH", "MODALITY_MISSING_IN_CANDIDATE", "EXIF_P3_LOST"):
+                self.assertIn(tok, blk, f"Missing {tok} in {blk}")
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>cb()</script>", ht)
+            self.assertIn("&lt;script&gt;cb()&lt;/script&gt;", ht)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

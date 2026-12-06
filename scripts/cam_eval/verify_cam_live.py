@@ -70,25 +70,31 @@ ALL_FIXTURES = (
 )
 
 # Strictly read-only commands used in --com7 mode (never write sysctls or mutate state).
+READONLY_PATH_EXPORT = "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin; "
 READONLY_PING_CMD = (
-    "export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin; "
-    "if [ -x /redwood/bin/cam3ad ]; then /redwood/bin/cam3ad --ping; "
+    READONLY_PATH_EXPORT
+    + "if [ -x /redwood/bin/cam3ad ]; then /redwood/bin/cam3ad --ping; "
+    "elif [ -x /var/jb/usr/bin/cam3ad ]; then /var/jb/usr/bin/cam3ad --ping; "
     "elif [ -x /var/jb/usr/libexec/cam3ad ]; then /var/jb/usr/libexec/cam3ad --ping; "
+    "elif [ -x /usr/libexec/cam3ad ]; then /usr/libexec/cam3ad --ping; "
     "else cam3ad --ping; fi"
 )
-READONLY_STATS_CMD = "sysctl -n hw.nx789j_cam_stats"
-READONLY_PS_CMD = "ps aux | grep -E '[c]am3ad|[c]ameracaptured|[C]amera' || true"
+READONLY_STATS_CMD = READONLY_PATH_EXPORT + "sysctl -n hw.nx789j_cam_stats"
+READONLY_PS_CMD = READONLY_PATH_EXPORT + "ps aux 2>/dev/null | grep -E '[c]am3ad|[c]ameracaptured|[C]amera' || true"
 READONLY_CRASH_CMD = (
-    "ls -1t /var/mobile/Library/Logs/CrashReporter /Library/Logs/CrashReporter 2>/dev/null "
+    READONLY_PATH_EXPORT
+    + "ls -1t /var/mobile/Library/Logs/CrashReporter /Library/Logs/CrashReporter 2>/dev/null "
     "| grep -iE '(cameracaptured|cam3ad|mediaserverd|^Camera[-_.])' | head -n 20 || true"
 )
 READONLY_LOG_CMD = (
-    "tail -n 300 /private/var/log/cam3ad.log /tmp/cam3ad.log /tmp/torch26.log "
-    "/private/var/tmp/cam3ad.log 2>/dev/null || true"
+    READONLY_PATH_EXPORT
+    + "tail -n 300 /private/var/tmp/cam3ad.log /private/var/log/cam3ad.log /tmp/cam3ad.log /tmp/torch26.log "
+    "2>/dev/null || true"
 )
 READONLY_DIAG_JSON_CMD = (
-    "export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin; "
-    "if [ -x /redwood/bin/cam3ad ]; then /redwood/bin/cam3ad --diag-json 2>/dev/null || true; "
+    READONLY_PATH_EXPORT
+    + "if [ -x /redwood/bin/cam3ad ]; then /redwood/bin/cam3ad --diag-json 2>/dev/null || true; "
+    "elif [ -x /var/jb/usr/bin/cam3ad ]; then /var/jb/usr/bin/cam3ad --diag-json 2>/dev/null || true; "
     "elif [ -x /var/jb/usr/libexec/cam3ad ]; then /var/jb/usr/libexec/cam3ad --diag-json 2>/dev/null || true; "
     "else cam3ad --diag-json 2>/dev/null || true; fi"
 )
@@ -231,19 +237,27 @@ def parse_cam_stats(text: str) -> Dict[str, Any]:
 
 
 def parse_ps_output(text: str) -> Dict[str, Any]:
-    """Detect live `cam3ad` and `cameracaptured` processes and zombie states from `ps aux`."""
+    """Detect live `cam3ad` and `cameracaptured` processes and zombie states from `ps aux` or `hot.py ps`."""
     procs: Dict[str, List[Dict[str, Any]]] = {"cam3ad": [], "cameracaptured": [], "Camera": []}
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("USER ") or "grep " in line:
+        if not line or line.startswith("USER ") or line.startswith("PID ") or "grep " in line:
             continue
         parts = line.split(None, 10)
-        if len(parts) < 11:
-            continue
-        pid = _parse_int(parts[1])
-        stat = parts[7]
-        cmd = parts[10]
-        if pid is None:
+        pid: Optional[int] = None
+        stat = "S"
+        cmd = ""
+        if len(parts) >= 11 and _parse_int(parts[1]) is not None:
+            pid = _parse_int(parts[1])
+            stat = parts[7]
+            cmd = parts[10]
+        else:
+            # Compact `hot.py ps` fallback (`PID  /path/to/exe` or `PID  ppid  name`)
+            short_parts = line.split(None, 2)
+            if len(short_parts) >= 2 and _parse_int(short_parts[0]) is not None:
+                pid = _parse_int(short_parts[0])
+                cmd = short_parts[-1]
+        if pid is None or not cmd:
             continue
         base_exe = cmd.split()[0].rsplit("/", 1)[-1]
         entry = {"pid": pid, "stat": stat, "zombie": stat.upper().startswith("Z"), "cmd": cmd}
@@ -1083,17 +1097,21 @@ def run_com7_series(
         hot_py = _find_hot_py(hot_py_arg)
         def _exec(cmd: str) -> str:
             return _run_readonly_com7_cmd(hot_py, port, cmd, timeout_s)
+        def _exec_ps() -> str:
+            return _run_readonly_com7_ps(hot_py, port, timeout_s)
     else:
         def _exec(cmd: str) -> str:
             assert_readonly_command(cmd)
             return transport_fn(cmd)
+        def _exec_ps() -> str:
+            return _exec(READONLY_PS_CMD)
 
     samples: List[Dict[str, str]] = []
     for idx in range(count):
         samples.append({
             "ping": _exec(READONLY_PING_CMD),
             "stats": _exec(READONLY_STATS_CMD),
-            "ps": _exec(READONLY_PS_CMD),
+            "ps": _exec_ps(),
             "crashes": _exec(READONLY_CRASH_CMD),
             "log": _exec(READONLY_LOG_CMD),
         })
@@ -1793,22 +1811,53 @@ def _find_hot_py(explicit: Optional[str]) -> pathlib.Path:
             return p
         raise FileNotFoundError(f"Specified hot.py not found: {explicit}")
     repo_root = pathlib.Path(__file__).resolve().parents[2]
-    for cand in (repo_root / "scripts" / "hot.py", repo_root / "tools" / "hot.py", pathlib.Path("hot.py")):
+    for cand in (
+        repo_root / "scripts" / "host" / "hot.py",
+        repo_root / "scripts" / "hot.py",
+        repo_root / "tools" / "hot.py",
+        pathlib.Path("hot.py"),
+    ):
         if cand.is_file():
             return cand
     raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin / --bundle-file")
 
 
+def _strip_hot_exit_marker(text: str) -> str:
+    """Strip trailing `[exit=<rc>]` diagnostic line appended by `scripts/host/hot.py run`."""
+    lines = text.splitlines()
+    while lines and re.match(r"^\[exit=-?\d+\]\s*$", lines[-1].strip()):
+        lines.pop()
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
 def _run_readonly_com7_cmd(hot_py: pathlib.Path, port: str, cmd: str, timeout_s: int) -> str:
-    """Execute a strictly read-only command via hot.py over COM7 (zero writes ever)."""
+    """Execute a strictly read-only shell command via `hot.py --port PORT run /var/jb/usr/bin/sh -c CMD`."""
     assert_readonly_command(cmd)
     proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "exec", cmd],
+        [sys.executable, str(hot_py), "--port", port, "run", "/var/jb/usr/bin/sh", "-c", cmd],
         capture_output=True,
         text=True,
         timeout=timeout_s,
     )
-    return (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    out = _strip_hot_exit_marker(proc.stdout or "")
+    err = (proc.stderr or "").strip()
+    return (out + (err + "\n" if err else ""))
+
+
+def _run_readonly_com7_ps(hot_py: pathlib.Path, port: str, timeout_s: int) -> str:
+    """Read process list via `READONLY_PS_CMD`, falling back to native `hot.py ps` (OP_PS) if empty."""
+    out = _run_readonly_com7_cmd(hot_py, port, READONLY_PS_CMD, timeout_s)
+    parsed = parse_ps_output(out)
+    if parsed["cam3ad_alive"] or parsed["cameracaptured_alive"]:
+        return out
+    proc = subprocess.run(
+        [sys.executable, str(hot_py), "--port", port, "ps"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    native = _strip_hot_exit_marker(proc.stdout or "")
+    return native if native.strip() else out
 
 
 def run_com7_live(
@@ -1822,7 +1871,7 @@ def run_com7_live(
     hot_py = _find_hot_py(hot_py_arg)
     ping_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PING_CMD, timeout_s)
     stats_out = _run_readonly_com7_cmd(hot_py, port, READONLY_STATS_CMD, timeout_s)
-    ps_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PS_CMD, timeout_s)
+    ps_out = _run_readonly_com7_ps(hot_py, port, timeout_s)
     crash_out = _run_readonly_com7_cmd(hot_py, port, READONLY_CRASH_CMD, timeout_s)
     log_out = _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s)
     diag_out = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_JSON_CMD, timeout_s) if probe_diag_json else ""

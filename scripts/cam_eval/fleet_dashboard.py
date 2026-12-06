@@ -82,12 +82,16 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.mpss.serial.v1": ("mpss_serial", "MPSS COM6 Boot & Serial Log", 0),
     "nx789j.efsgate.verify.v1": ("efsgate", "EFS Gate / LUN 5 Write-Protection", 0),
     "nx789j.efsgate.series.v1": ("efsgate_series", "EFS Gate Time-Series Integrity", 0),
+    "nx789j.efsgate.serial.v1": ("efsgate_serial", "EFS Gate COM6 Boot & Serial Log", 0),
     "nx789j.bb_userland.verify.v1": ("bb_userland", "CommCenter / IPTelephony Userland", 1),
     "nx789j.bb_userland.series.v1": ("bb_userland_series", "CommCenter Userland Time-Series", 1),
+    "nx789j.bb_userland.serial.v1": ("bb_userland_serial", "CommCenter COM6 & Userland Log", 1),
     "nx789j.btaudio_iris.verify.v1": ("btaudio_iris", "Bluetooth / Audio AEC / Iris VT", 0),
     "nx789j.btaudio_iris.series.v1": ("btaudio_iris_series", "BT / Audio / Iris Time-Series", 0),
+    "nx789j.btaudio_iris.serial.v1": ("btaudio_iris_serial", "BT / Audio / Iris Serial Log", 0),
     "nx789j.usbnfc.verify.v1": ("usbnfc", "USB-C DRP / xHCI / NFC / Thermal Chg", 1),
     "nx789j.usbnfc.series.v1": ("usbnfc_series", "USB-C / NFC Time-Series", 1),
+    "nx789j.usbnfc.serial.v1": ("usbnfc_serial", "USB-C / NFC COM6 Boot & Serial Log", 1),
     "nx789j.bio_gnss.verify.v1": ("bio_gnss", "Goodix Bio / GNSS EKF", 1),
     "nx789j.bio_gnss.series.v1": ("bio_gnss_series", "Bio / GNSS Time-Series Soak", 1),
     "nx789j.bio_gnss.serial.v1": ("bio_gnss_serial", "Bio / GNSS COM6 Boot & Serial Log", 1),
@@ -170,17 +174,17 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
         gmem = obj.get("gmem_pct", obj.get("gmem_ratio", "-"))
         faults = obj.get("gpu_faults", 0)
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, rid={rid_s}, inv_fail={inv_f}, gmem={gmem}, gpu_faults={faults}"
-    if schema in ("nx789j.efsgate.verify.v1", "nx789j.efsgate.series.v1"):
+    if schema in ("nx789j.efsgate.verify.v1", "nx789j.efsgate.series.v1", "nx789j.efsgate.serial.v1"):
         return (
             f"mode={obj.get('mode', obj.get('profile', '-'))}, tamper_latched={obj.get('tamper_latched', False)}, "
             f"denied={obj.get('denied', '-')}, lun5={obj.get('lun5_touched', False)}"
         )
-    if schema in ("nx789j.btaudio_iris.verify.v1", "nx789j.btaudio_iris.series.v1"):
+    if schema in ("nx789j.btaudio_iris.verify.v1", "nx789j.btaudio_iris.series.v1", "nx789j.btaudio_iris.serial.v1"):
         return (
             f"mode={obj.get('mode', obj.get('profile', '-'))}, "
             f"shared_rails={obj.get('shared_rails_touched', 0)}, dma_leak={obj.get('iris_dma_leak', 0)}"
         )
-    if schema in ("nx789j.usbnfc.verify.v1", "nx789j.usbnfc.series.v1"):
+    if schema in ("nx789j.usbnfc.verify.v1", "nx789j.usbnfc.series.v1", "nx789j.usbnfc.serial.v1"):
         if "fixtures_total" in obj:
             return f"source={obj.get('source', 'all')}, fixtures={obj.get('fixtures_passed')}/{obj.get('fixtures_total')}, assertions={obj.get('assertions_total')}, ro_guards={obj.get('readonly_guard_checks', '-')}"
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, pmic_writes={obj.get('pmic_writes', 0)}"
@@ -768,7 +772,10 @@ def _parse_json_from_stdout(stdout: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
+def discover_offline_ci_jobs(
+    repo_root: pathlib.Path,
+    include_diffs: bool = False,
+) -> List[Dict[str, Any]]:
     """Auto-discover all strictly read-only offline verifier CI invocations in `repo_root`."""
     skip_dirs = {".git", "__pycache__", "build", "out", "scratch", "tmp"}
     jobs: List[Dict[str, Any]] = []
@@ -809,6 +816,13 @@ def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
                         "script": script,
                         "kind": "stdout_json",
                         "args": ["--offline-fixture", "serial-all"] + db_extra,
+                    })
+                if include_diffs and "diff-all" in htxt:
+                    jobs.append({
+                        "tag": f"{rel}:diff-all",
+                        "script": script,
+                        "kind": "stdout_json",
+                        "args": ["--offline-fixture", "diff-all"] + db_extra,
                     })
             else:
                 jobs.append({
@@ -863,6 +877,23 @@ def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
                 "kind": "stdout_json",
                 "args": ["--offline-fixture", "serial"] + base_extra,
             })
+
+        # Optional per-subsystem cross-wave diff/compare engine self-tests (`--include-diffs`)
+        if include_diffs:
+            if "diff-all" in htxt:
+                jobs.append({
+                    "tag": f"{rel}:diff-all",
+                    "script": script,
+                    "kind": "stdout_json",
+                    "args": ["--offline-fixture", "diff-all"] + base_extra,
+                })
+            elif "compare-all" in htxt:
+                jobs.append({
+                    "tag": f"{rel}:compare-all",
+                    "script": script,
+                    "kind": "stdout_json",
+                    "args": ["--offline-fixture", "compare-all"] + base_extra,
+                })
 
     return jobs
 
@@ -927,9 +958,13 @@ def _exec_offline_ci_job(job: Dict[str, Any], timeout_s: int) -> Tuple[str, Dict
         }
 
 
-def run_all_offline_ci(repo_root: pathlib.Path, timeout_s: int = 30) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
+def run_all_offline_ci(
+    repo_root: pathlib.Path,
+    timeout_s: int = 30,
+    include_diffs: bool = False,
+) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
     """Concurrently run all discovered read-only offline verifiers across `repo_root`."""
-    jobs = discover_offline_ci_jobs(repo_root)
+    jobs = discover_offline_ci_jobs(repo_root, include_diffs=include_diffs)
     results: List[Tuple[str, Dict[str, Any]]] = []
     meta: List[Dict[str, Any]] = []
     if not jobs:
@@ -1508,6 +1543,7 @@ FLEET_TREND_CSV_FIELDS = [
     "wave", "verdict", "subsystems_pass", "subsystems_total",
     "subsystems_warn", "subsystems_fail",
     "assertions_passed", "assertions_failed", "assertions_delta_prev",
+    "diffs_pass", "diffs_total", "diffs_regressed",
     "safety_invariants_ok", "safety_breach_count",
     "p0_critical", "p1_high", "p2_medium",
     "camera_parity_10", "camera_parity_delta_prev", "trend_status",
@@ -1598,6 +1634,11 @@ def build_fleet_trend_ledger(
         a_pass = sum(int(s.get("checks_passed") or 0) for s in subs)
         a_fail = sum(int(s.get("checks_failed") or 0) for s in subs)
 
+        sdiffs = [d for d in (fleet.get("subsystem_diffs") or []) if isinstance(d, dict)]
+        d_tot = int(counts.get("diffs_total", len(sdiffs)))
+        d_pass = int(counts.get("diffs_pass", sum(1 for d in sdiffs if d.get("overall_pass"))))
+        d_reg = int(counts.get("diffs_regressed", max(0, d_tot - d_pass)))
+
         raw_breaches = sum(len(s.get("safety_breaches") or []) for s in subs)
         saf_ok = bool(fleet.get("safety_invariants_ok", raw_breaches == 0))
         breach_cnt = raw_breaches if raw_breaches > 0 else (0 if saf_ok else 1)
@@ -1664,6 +1705,9 @@ def build_fleet_trend_ledger(
             "assertions_passed": a_pass,
             "assertions_failed": a_fail,
             "assertions_delta_prev": a_delta,
+            "diffs_pass": d_pass,
+            "diffs_total": d_tot,
+            "diffs_regressed": d_reg,
             "safety_invariants_ok": saf_ok,
             "safety_breach_count": breach_cnt,
             "p0_critical": p0,
@@ -1724,6 +1768,9 @@ def build_fleet_trend_ledger(
         "latest_subsystems_pass": latest["subsystems_pass"] if latest else 0,
         "latest_subsystems_total": latest["subsystems_total"] if latest else 0,
         "net_subsystems_delta": net_subsystems,
+        "latest_diffs_pass": latest["diffs_pass"] if latest else 0,
+        "latest_diffs_total": latest["diffs_total"] if latest else 0,
+        "latest_diffs_regressed": latest["diffs_regressed"] if latest else 0,
         "latest_safety_invariants_ok": latest["safety_invariants_ok"] if latest else False,
         "total_safety_breaches_ever": total_breaches_ever,
         "best_camera_parity_10": round(best_par, 2) if best_par is not None else None,
@@ -2330,6 +2377,9 @@ def export_morning_bundle(
         "latest_assertions_passed": trend_obj.get("latest_assertions_passed", 0),
         "subsystems_pass": fleet_obj.get("counts", {}).get("subsystems_pass", 0),
         "subsystems_total": fleet_obj.get("counts", {}).get("subsystems_total", 0),
+        "diffs_pass": fleet_obj.get("counts", {}).get("diffs_pass", 0),
+        "diffs_total": fleet_obj.get("counts", {}).get("diffs_total", 0),
+        "diffs_regressed": fleet_obj.get("counts", {}).get("diffs_regressed", 0),
         "safety_invariants_ok": bool(fleet_obj.get("safety_invariants_ok", False)),
         "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
         "artifacts": artifacts,
@@ -2581,6 +2631,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Auto-discover and run every readonly verify_*_live.py --offline-fixture & verify_v10_slot_a.py across the repo",
     )
+    ap.add_argument(
+        "--include-diffs",
+        action="store_true",
+        help="With --run-all-offline-ci, also run discovered --offline-fixture diff-all / compare-all cross-wave diff engine self-tests",
+    )
     ap.add_argument("--repo-root", type=pathlib.Path, default=None, help="Repository root for --run-all-offline-ci / --run-live-com7 (default: auto)")
     ap.add_argument("--ci-timeout", type=int, default=30, help="Per-verifier timeout seconds (default: 30)")
     ap.add_argument(
@@ -2689,7 +2744,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     serial_runs: List[Dict[str, Any]] = []
     if args.run_all_offline_ci:
         root = args.repo_root or THIS_DIR.parents[1]
-        ci_in, ci_runs = run_all_offline_ci(root, timeout_s=args.ci_timeout)
+        ci_in, ci_runs = run_all_offline_ci(root, timeout_s=args.ci_timeout, include_diffs=args.include_diffs)
         inputs.extend(ci_in)
     if args.serial_log:
         root = args.repo_root or THIS_DIR.parents[1]

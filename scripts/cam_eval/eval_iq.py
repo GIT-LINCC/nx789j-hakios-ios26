@@ -1745,6 +1745,356 @@ def format_compare_markdown(diff_report: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Multi-Modality Batch Cross-Wave Comparison Engine (--compare-batch)
+# ---------------------------------------------------------------------------
+
+COMPARE_BATCH_SCHEMA = "nx789j.cam_iq.compare_batch.v1"
+
+_MODALITY_ORDER = ("eval_1x", "multicam", "video", "portrait", "raw_audit", "exif_audit")
+_MODALITY_LABELS = {
+    "eval_1x": "1x Main Parity & Exposure/MTF50",
+    "multicam": "MultiCam 0.5x / 1x / 2x / UDC",
+    "video": "Video Pacing / Flicker / Zoom",
+    "portrait": "Portrait Bokeh & Edge Matting",
+    "raw_audit": "Bayer RAW Calibration",
+    "exif_audit": "EXIF & Display P3 Metadata",
+}
+
+
+def _discover_wave_modalities(wave_dir: pathlib.Path) -> Dict[str, Dict[str, Any]]:
+    """Scan a wave directory (or single wave_verdict.json) and bucket reports by modality."""
+    mods: Dict[str, Dict[str, Any]] = {}
+    if wave_dir.is_file():
+        files = [wave_dir]
+    elif wave_dir.is_dir():
+        files = sorted(p for p in wave_dir.rglob("*.json") if p.is_file() and not p.name.endswith("_SEALED_KEY.json"))
+    else:
+        return mods
+
+    # Process wave_verdict.json first so dedicated per-modality files can refine/supplement cleanly
+    files.sort(key=lambda p: (0 if p.name == "wave_verdict.json" else 1, p.as_posix()))
+    for fp in files:
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if "wave_name" in obj and any(k in obj for k in ("eval_1x", "multicam", "video", "portrait", "raw_audit", "exif_audit")):
+            for mk in _MODALITY_ORDER:
+                if isinstance(obj.get(mk), dict):
+                    mods[mk] = obj[mk]
+            continue
+        mode = str(obj.get("mode") or "")
+        if mode in ("multicam", "video", "portrait", "raw_audit", "exif_audit"):
+            mods[mode] = obj
+        elif ("scenes" in obj and isinstance(obj.get("scenes"), list)) or ("samples" in obj and isinstance(obj.get("samples"), list)):
+            mods["eval_1x"] = obj
+    return mods
+
+
+def compare_wave_dirs(
+    base_dir: pathlib.Path,
+    cand_dir: pathlib.Path,
+    thresholds: Optional[RegressionThresholds] = None,
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
+    max_modality_score_drop: float = 0.35,
+) -> Dict[str, Any]:
+    """Batch-compare all camera modalities (`eval_1x`/`multicam`/`video`/`portrait`/`raw_audit`/`exif_audit`) across two wave dirs."""
+    thr = thresholds or RegressionThresholds()
+    b_mods = _discover_wave_modalities(base_dir)
+    c_mods = _discover_wave_modalities(cand_dir)
+
+    rows: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    cnt_pass = cnt_imp = cnt_reg = cnt_miss = cnt_add = 0
+
+    for mk in _MODALITY_ORDER:
+        bm = b_mods.get(mk)
+        cm = c_mods.get(mk)
+        if bm is None and cm is None:
+            continue
+        if bm is not None and cm is None:
+            cnt_miss += 1
+            b_ok = bool(bm.get("overall_pass", True))
+            rs = ["MODALITY_MISSING_IN_CANDIDATE"]
+            if b_ok:
+                blocking.append(f"{mk}: MODALITY_MISSING_IN_CANDIDATE")
+            rows.append({
+                "modality": mk, "label": _MODALITY_LABELS[mk],
+                "base_score_10": None, "cand_score_10": None, "delta": None,
+                "base_pass": b_ok, "cand_pass": False,
+                "outcome": "REGRESSED", "reasons": rs, "improvements": [],
+            })
+            continue
+        if bm is None and cm is not None:
+            cnt_add += 1
+            c_ok = bool(cm.get("overall_pass", True))
+            rs = [] if c_ok else [f"NEW_MODALITY_FAIL({','.join(cm.get('failures') or ['failed'])})"]
+            outcome = "ADDED" if c_ok else "REGRESSED"
+            if not c_ok:
+                cnt_reg += 1
+                blocking.append(f"{mk}: {rs[0]}")
+            rows.append({
+                "modality": mk, "label": _MODALITY_LABELS[mk],
+                "base_score_10": None, "cand_score_10": _extract_modality_score(mk, cm), "delta": None,
+                "base_pass": None, "cand_pass": c_ok,
+                "outcome": outcome, "reasons": rs, "improvements": [],
+            })
+            continue
+
+        assert bm is not None and cm is not None
+        reasons: List[str] = []
+        improvements: List[str] = []
+        detail: Optional[Dict[str, Any]] = None
+
+        if mk == "eval_1x":
+            do_ex = bool(b_mods.get("exif_audit") or c_mods.get("exif_audit") or require_p3)
+            d1x = compare_reports(
+                bm, cm, thresholds=thr, exif_audit=do_ex, require_p3=require_p3, expect_lens=expect_lens,
+                base_exif_payload=b_mods.get("exif_audit"), cand_exif_payload=c_mods.get("exif_audit"),
+            )
+            detail = d1x
+            b_sc = _extract_modality_score(mk, bm)
+            c_sc = _extract_modality_score(mk, cm)
+            b_ok = True
+            c_ok = bool(d1x["overall_pass"])
+            for comp in d1x.get("comparisons", []):
+                reasons.extend(comp.get("failures") or [])
+                improvements.extend(comp.get("improvements") or [])
+            if not c_ok and not reasons:
+                reasons.append("EVAL_1X_COMPARE_FAIL")
+        elif mk == "exif_audit":
+            b_sc = _extract_modality_score(mk, bm)
+            c_sc = _extract_modality_score(mk, cm)
+            b_ok = bool(bm.get("overall_pass", True))
+            c_ok = bool(cm.get("overall_pass", True))
+            bf = bm.get("files") or []
+            cf = cm.get("files") or []
+            b_by_name = {str(x.get("filename") or i): x for i, x in enumerate(bf) if isinstance(x, dict)}
+            c_by_name = {str(x.get("filename") or i): x for i, x in enumerate(cf) if isinstance(x, dict)}
+            pairs_ex: List[Tuple[Optional[Dict[str, Any]], Dict[str, Any]]] = []
+            for fn, citem in c_by_name.items():
+                if fn in b_by_name:
+                    pairs_ex.append((b_by_name[fn], citem))
+                elif len(bf) == 1 and len(cf) == 1:
+                    pairs_ex.append((bf[0], citem))
+                else:
+                    pairs_ex.append((None, citem))
+            for bx, cx in pairs_ex:
+                ed = _evaluate_exif_diff(bx, cx, require_p3=require_p3)
+                reasons.extend(ed["failures"])
+                improvements.extend(ed["improvements"])
+            if b_ok and not c_ok and not reasons:
+                reasons.append("EXIF_AUDIT_STATUS_REGRESSED")
+        else:
+            b_sc = _extract_modality_score(mk, bm)
+            c_sc = _extract_modality_score(mk, cm)
+            b_ok = bool(bm.get("overall_pass", True))
+            c_ok = bool(cm.get("overall_pass", True))
+            if b_ok and not c_ok:
+                reasons.append(f"STATUS_REGRESSED(PASS->FAIL:{','.join(cm.get('failures') or ['fail'])})")
+            elif not c_ok:
+                reasons.append(f"CANDIDATE_FAIL({','.join(cm.get('failures') or ['fail'])})")
+            if b_sc is not None and c_sc is not None:
+                if (c_sc - b_sc) < -abs(max_modality_score_drop):
+                    reasons.append(f"SCORE_DROP({b_sc:.2f}->{c_sc:.2f})")
+                elif (c_sc - b_sc) >= 0.20:
+                    improvements.append(f"SCORE({b_sc:.2f}->{c_sc:.2f})")
+            if mk == "video":
+                if float(cm.get("drop_pct") or 0.0) - float(bm.get("drop_pct") or 0.0) > 1.0:
+                    reasons.append(f"VIDEO_DROP_PCT({bm.get('drop_pct')}->{cm.get('drop_pct')})")
+                if float(cm.get("freeze_pct") or 0.0) - float(bm.get("freeze_pct") or 0.0) > 1.0:
+                    reasons.append(f"VIDEO_FREEZE_PCT({bm.get('freeze_pct')}->{cm.get('freeze_pct')})")
+                if int(cm.get("af_hunting_cycles") or 0) > int(bm.get("af_hunting_cycles") or 0):
+                    reasons.append(f"VIDEO_AF_HUNT({bm.get('af_hunting_cycles')}->{cm.get('af_hunting_cycles')})")
+            elif mk == "portrait":
+                if float(cm.get("edge_halo_width_px") or 0.0) - float(bm.get("edge_halo_width_px") or 0.0) > 1.5:
+                    reasons.append(f"PORTRAIT_HALO_GROWTH({bm.get('edge_halo_width_px')}->{cm.get('edge_halo_width_px')}px)")
+            elif mk == "raw_audit":
+                if int(cm.get("defect_cluster_count") or 0) > int(bm.get("defect_cluster_count") or 0):
+                    reasons.append(f"RAW_CLUSTER_GROWTH({bm.get('defect_cluster_count')}->{cm.get('defect_cluster_count')})")
+
+        delta = round(c_sc - b_sc, 2) if (b_sc is not None and c_sc is not None) else None
+        if reasons:
+            outcome = "REGRESSED"
+            cnt_reg += 1
+            blocking.append(f"{mk}: {'; '.join(reasons[:3])}")
+        elif improvements or (delta is not None and delta >= 0.20):
+            outcome = "IMPROVED"
+            cnt_imp += 1
+            cnt_pass += 1
+        else:
+            outcome = "PASS"
+            cnt_pass += 1
+
+        row_entry: Dict[str, Any] = {
+            "modality": mk, "label": _MODALITY_LABELS[mk],
+            "base_score_10": round(b_sc, 2) if b_sc is not None else None,
+            "cand_score_10": round(c_sc, 2) if c_sc is not None else None,
+            "delta": delta,
+            "base_pass": b_ok, "cand_pass": c_ok,
+            "outcome": outcome, "reasons": reasons, "improvements": improvements,
+        }
+        if detail is not None:
+            row_entry["detail"] = detail
+        rows.append(row_entry)
+
+    overall_pass = (len(blocking) == 0 and len(rows) > 0)
+    return {
+        "schema": COMPARE_BATCH_SCHEMA,
+        "readonly": True,
+        "base_dir": str(base_dir),
+        "cand_dir": str(cand_dir),
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "summary": {
+            "modalities_compared": len(rows),
+            "passed": cnt_pass,
+            "improved": cnt_imp,
+            "regressed": cnt_reg,
+            "missing": cnt_miss,
+            "added": cnt_add,
+        },
+        "blocking_reasons": blocking,
+        "modalities": rows,
+    }
+
+
+def _extract_modality_score(modality: str, payload: Dict[str, Any]) -> Optional[float]:
+    if modality == "multicam":
+        v = payload.get("multicam_score_10")
+        return float(v) if v is not None else None
+    if modality == "video":
+        v = payload.get("video_score_10")
+        return float(v) if v is not None else None
+    if modality == "portrait":
+        v = payload.get("portrait_score_10")
+        return float(v) if v is not None else None
+    if modality == "raw_audit":
+        v = payload.get("raw_score_10")
+        return float(v) if v is not None else None
+    if modality == "exif_audit":
+        v = payload.get("mean_exif_score_10")
+        return float(v) if v is not None else None
+    if modality == "eval_1x":
+        scenes = _normalize_report_scenes(payload)
+        vals: List[float] = []
+        for sc in scenes:
+            ref_l = sc.get("reference", "")
+            for s in sc.get("samples", []):
+                if s.get("label") != ref_l and s.get("parity_score_10") is not None:
+                    vals.append(float(s["parity_score_10"]))
+        return round(sum(vals) / float(len(vals)), 2) if vals else None
+    return None
+
+
+def format_compare_batch_markdown(rep: Dict[str, Any], title: str = "NX789J Multi-Modality Camera Batch Regression Diff") -> str:
+    """Render concise GFM Markdown table for `--compare-batch`."""
+    sm = rep["summary"]
+    verdict = "**PASS (NO REGRESSIONS)**" if rep["overall_pass"] else f"**REGRESSED (HOLD: {len(rep['blocking_reasons'])} issue(s))**"
+    lines = [
+        f"# {title}",
+        f"- **Gate Verdict**: {verdict} | Modalities: `{sm['modalities_compared']} total ({sm['passed']} pass, {sm['improved']} improved, {sm['regressed']} regressed, {sm['missing']} missing, {sm['added']} added)`",
+        "",
+        "| Modality | Score/10 (Base -> Cand / d) | Outcome | Reasons / Improvements |",
+        "| --- | :---: | :---: | --- |",
+    ]
+    for r in rep["modalities"]:
+        bs = f"{r['base_score_10']:.2f}" if r["base_score_10"] is not None else "-"
+        cs = f"{r['cand_score_10']:.2f}" if r["cand_score_10"] is not None else "-"
+        ds = f" ({r['delta']:+.2f})" if r["delta"] is not None else ""
+        notes = r["reasons"][:3] if r["reasons"] else ([f"+{x}" for x in r["improvements"][:3]] or ["none"])
+        lines.append(f"| **{r['label']}** (`{r['modality']}`) | {bs} -> {cs}{ds} | **{r['outcome']}** | {'; '.join(notes)} |")
+    if rep["blocking_reasons"]:
+        lines.extend(["", "## Blocking Regressions"])
+        for b in rep["blocking_reasons"]:
+            lines.append(f"- `{b}`")
+    return "\n".join(lines) + "\n"
+
+
+def render_compare_batch_html(rep: Dict[str, Any], title: str = "NX789J Multi-Modality Camera Batch Regression Diff") -> str:
+    """Render zero-CDN single-file offline HTML5 `--compare-batch` report (strict XSS-safe, pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    ok = bool(rep["overall_pass"])
+    sm = rep["summary"]
+    rows_html: List[str] = []
+    svg_bars: List[str] = []
+    mods = rep.get("modalities", [])
+    svg_h = max(60, 28 + 34 * len(mods))
+    svg_bars.append(f"<svg viewBox='0 0 760 {svg_h}' style='width:100%;max-width:760px;height:auto;display:block;' role='img' aria-label='Modality Score Comparison'>")
+    svg_bars.append(f"<rect x='0' y='0' width='760' height='{svg_h}' rx='8' fill='#0f172a'/>")
+
+    for idx, r in enumerate(mods):
+        oc = r["outcome"]
+        pcls = "pill-fail" if oc == "REGRESSED" else ("pill-ok" if oc in ("PASS", "IMPROVED") else "pill-info")
+        bs = f"{r['base_score_10']:.2f}" if r["base_score_10"] is not None else "-"
+        cs = f"{r['cand_score_10']:.2f}" if r["cand_score_10"] is not None else "-"
+        ds = f" ({r['delta']:+.2f})" if r["delta"] is not None else ""
+        notes = r["reasons"][:3] if r["reasons"] else ([f"+{x}" for x in r["improvements"][:3]] or ["none"])
+        rows_html.append(
+            f"<tr><td><b>{esc(r['label'])}</b> <code>{esc(r['modality'])}</code></td>"
+            f"<td>{esc(bs)} &rarr; <b>{esc(cs)}</b>{esc(ds)}</td>"
+            f"<td><span class='pill {pcls}'>{esc(oc)}</span></td>"
+            f"<td>{esc('; '.join(notes))}</td></tr>"
+        )
+        y0 = 18 + idx * 34
+        svg_bars.append(f"<text x='12' y='{y0 + 13}' fill='#cbd5e1' font-size='11'>{esc(r['modality'])}</text>")
+        bval = float(r["base_score_10"] or 0.0)
+        cval = float(r["cand_score_10"] or 0.0)
+        bw = int(round(max(0.0, min(10.0, bval)) * 52.0))
+        cw = int(round(max(0.0, min(10.0, cval)) * 52.0))
+        ccol = "#ef4444" if oc == "REGRESSED" else ("#22c55e" if oc == "IMPROVED" else "#38bdf8")
+        svg_bars.append(f"<rect x='115' y='{y0}' width='{bw}' height='9' rx='4' fill='#64748b'/>")
+        svg_bars.append(f"<rect x='115' y='{y0 + 11}' width='{cw}' height='11' rx='4' fill='{ccol}'/>")
+        svg_bars.append(f"<text x='650' y='{y0 + 16}' fill='#e2e8f0' font-size='10.5'>{esc(bs)} -> {esc(cs)}</text>")
+    svg_bars.append("</svg>")
+
+    blk_html = ""
+    if rep["blocking_reasons"]:
+        blk_html = "<section class='card'><h2>Blocking Regressions</h2><ul>" + "".join(
+            f"<li><code>{esc(b)}</code></li>" for b in rep["blocking_reasons"]
+        ) + "</ul></section>"
+
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1080px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.45rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.02rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:16px;}"
+        ".kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;}.kpi-lbl{font-size:0.74rem;color:#94a3b8;text-transform:uppercase;}"
+        ".kpi-val{font-size:1.25rem;font-weight:700;margin-top:4px;color:#f8fafc;}.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;}"
+        ".tbl-wrap{overflow-x:auto;}table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}.pill-info{background:#1e3a5f;color:#bae6fd;}"
+        "footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
+    )
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{COMPARE_BATCH_SCHEMA}</code> | Zero-CDN Multi-Modality Camera Diff</div></div>"
+        f"<div class=\"{'badge-pass' if ok else 'badge-fail'}\">{'PASS — NO REGRESSIONS' if ok else 'REGRESSED — HOLD'}</div></header>\n"
+        "<div class=\"kpis\">"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Modalities</div><div class=\"kpi-val\">{sm['modalities_compared']}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Passed / Improved</div><div class=\"kpi-val\">{sm['passed']} / {sm['improved']}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Regressed / Missing</div><div class=\"kpi-val\">{sm['regressed']} / {sm['missing']}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Added</div><div class=\"kpi-val\">{sm['added']}</div></div>"
+        "</div>\n"
+        f"<section class=\"card\"><h2>Modality Score Bars (Gray=Base, Color=Cand)</h2>{''.join(svg_bars)}</section>\n"
+        "<section class=\"card\"><h2>Modality Regression Table</h2><div class=\"tbl-wrap\"><table>"
+        "<thead><tr><th>Modality</th><th>Score/10</th><th>Outcome</th><th>Reasons / Improvements</th></tr></thead>"
+        "<tbody>" + "\n".join(rows_html) + "</tbody></table></div></section>\n"
+        + blk_html + "\n"
+        + "<footer>Generated offline by scripts/cam_eval/eval_iq.py --compare-batch (zero external assets).</footer>\n"
+        + "</div></body>\n</html>\n"
+    )
+
+
+# ---------------------------------------------------------------------------
 # MultiCam Cross-Lens Consistency Engine (--multicam: 0.5x / 1x / 2x / UDC)
 # ---------------------------------------------------------------------------
 
@@ -4955,6 +5305,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Compare two eval_iq JSON reports and flag exposure/WB/MTF50/clip/noise regressions",
     )
     ap.add_argument(
+        "--compare-batch",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("BASE_DIR", "CAND_DIR"),
+        help="Batch-compare all camera modalities (eval_1x/multicam/video/portrait/raw_audit/exif_audit) across two wave dirs",
+    )
+    ap.add_argument("--html-out", type=pathlib.Path, help="Write zero-CDN single-file offline HTML5 report (for --compare-batch)")
+    ap.add_argument(
         "--pair",
         action="append",
         default=[],
@@ -5189,6 +5547,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(out_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if args.fail_on_regression and not all_pass:
+            return 2
+        return 0
+
+    if args.compare_batch:
+        thr = RegressionThresholds(
+            max_dev=args.max_dev,
+            max_shadow_cast=args.max_shadow_cast,
+            max_mtf_drop_pct=args.max_mtf_drop_pct,
+            max_hlclip_delta_pct=args.max_hlclip_delta,
+            max_crush_delta_pct=args.max_crush_delta,
+            max_noise_delta=args.max_noise_delta,
+            max_parity_drop=args.max_parity_drop,
+        )
+        brep = compare_wave_dirs(
+            args.compare_batch[0],
+            args.compare_batch[1],
+            thresholds=thr,
+            require_p3=args.require_p3,
+            expect_lens=args.expect_lens,
+        )
+        md = format_compare_batch_markdown(brep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md, encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_compare_batch_html(brep), encoding="utf-8", newline="\n")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(brep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+        if args.fail_on_regression and not brep["overall_pass"]:
             return 2
         return 0
 
