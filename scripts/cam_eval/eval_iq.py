@@ -1373,10 +1373,370 @@ def format_compare_markdown(diff_report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# MultiCam Cross-Lens Consistency Engine (--multicam: 0.5x / 1x / 2x / UDC)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MulticamThresholds:
+    max_pair_dev: float = 0.30
+    max_pair_awb_chroma: float = 4.0
+    max_pair_rgb_ratio_pct: float = 7.0
+    max_pair_mired: float = 35.0
+    min_zoom_step_ratio: float = 1.15
+    min_corner_ratio: float = 0.50
+    max_udc_p5: float = 22.0
+    max_udc_purple: float = 0.08
+    max_udc_shadow_cast: float = 6.0
+
+
+def parse_lens_spec(spec: str) -> Dict[str, Any]:
+    """Parse '--lens 0.5x=uw.HEIC' / '1x=main.png' / '2x=isz.HEIC' / 'udc=front.png'."""
+    if "=" not in spec:
+        raise ValueError(f"--lens must be 'LENS=PATH' (e.g. 0.5x=uw.HEIC, 1x=main.HEIC, 2x=isz.HEIC, udc=front.HEIC), got: {spec}")
+    raw_k, raw_p = spec.split("=", 1)
+    k = raw_k.strip().lower()
+    path = pathlib.Path(raw_p.strip())
+    if k in ("udc", "front", "selfie", "front_udc"):
+        return {"lens_id": "udc", "role": "front", "zoom": 1.0, "path": path}
+    if k in ("uw", "ultrawide", "0.5", "0.5x"):
+        return {"lens_id": "0.5x", "role": "rear", "zoom": 0.5, "path": path}
+    if k in ("1x", "1.0x", "1", "main", "wide"):
+        return {"lens_id": "1x", "role": "rear", "zoom": 1.0, "path": path}
+    if k in ("2x", "2.0x", "2", "isz", "isz2x"):
+        return {"lens_id": "2x", "role": "rear", "zoom": 2.0, "path": path}
+    if k.endswith("x"):
+        try:
+            z = float(k[:-1])
+            if z > 0.0:
+                lbl = f"{z:g}x"
+                return {"lens_id": lbl, "role": "rear", "zoom": z, "path": path}
+        except ValueError:
+            pass
+    raise ValueError(f"Unrecognized lens identifier '{raw_k}'; expected 0.5x/uw, 1x/main, 2x/isz, <N>x, or udc/front")
+
+
+def _center_fraction_crop(rgb: np.ndarray, frac: float) -> np.ndarray:
+    """Extract centered sub-image spanning linear fraction `frac` in (0, 1]."""
+    h, w = rgb.shape[:2]
+    f = float(np.clip(frac, 0.08, 1.0))
+    ch = max(32, int(round(h * f)))
+    cw = max(32, int(round(w * f)))
+    y0 = max(0, (h - ch) // 2)
+    x0 = max(0, (w - cw) // 2)
+    return rgb[y0 : y0 + ch, x0 : x0 + cw, :]
+
+
+def _estimate_cct_mccamy(lin_r: float, lin_g: float, lin_b: float) -> float:
+    """Estimate correlated color temperature (K) from mean linear sRGB via CIE XYZ + McCamy."""
+    # Standard D65 sRGB -> CIE 1931 XYZ
+    X = 0.4124564 * lin_r + 0.3575761 * lin_g + 0.1804375 * lin_b
+    Y = 0.2126729 * lin_r + 0.7151522 * lin_g + 0.0721750 * lin_b
+    Z = 0.0193339 * lin_r + 0.1191920 * lin_g + 0.9503041 * lin_b
+    s = X + Y + Z
+    if s <= 1e-9:
+        return 6500.0
+    x = X / s
+    y = Y / s
+    denom = 0.1858 - y
+    if abs(denom) < 1e-4:
+        return 6500.0
+    n = (x - 0.3320) / denom
+    cct = 449.0 * (n ** 3) + 3525.0 * (n ** 2) + 6823.3 * n + 5520.33
+    return float(np.clip(cct, 1800.0, 15000.0))
+
+
+def _roi_color_and_exposure(rgb: np.ndarray) -> Dict[str, float]:
+    """Compute linear exposure, BT.601 chroma, shadow chroma, linear RGB ratios & CCT on an ROI."""
+    y, cb, cr = rgb_to_ycbcr_bt601(rgb)
+    lin = srgb_to_linear(rgb.astype(np.float32) / 255.0)
+    lin_y = 0.2126 * lin[:, :, 0] + 0.7152 * lin[:, :, 1] + 0.0722 * lin[:, :, 2]
+    lin_r = float(np.mean(lin[:, :, 0]))
+    lin_g = float(np.mean(lin[:, :, 1]))
+    lin_b = float(np.mean(lin[:, :, 2]))
+    rg = lin_r / max(lin_g, 1e-5)
+    bg = lin_b / max(lin_g, 1e-5)
+    cct = _estimate_cct_mccamy(lin_r, lin_g, lin_b)
+    sh = (y >= 6.0) & (y <= 64.0)
+    sh_cb = float(np.mean(cb[sh])) if int(np.sum(sh)) >= 64 else float(np.mean(cb))
+    sh_cr = float(np.mean(cr[sh])) if int(np.sum(sh)) >= 64 else float(np.mean(cr))
+    sharp = _measure_roi_sharpness_and_ghost(y, max_edges=120)
+    return {
+        "mean_y": float(np.mean(y)),
+        "lin_mean_y": float(np.mean(lin_y)),
+        "lin_p50_y": float(np.percentile(lin_y, 50.0)),
+        "mean_cb": float(np.mean(cb)),
+        "mean_cr": float(np.mean(cr)),
+        "shadow_cb": sh_cb,
+        "shadow_cr": sh_cr,
+        "rg_ratio": rg,
+        "bg_ratio": bg,
+        "cct_k": cct,
+        "mtf50": sharp["mtf50_cy_px"],
+    }
+
+
+def _analyze_udc_health(
+    rgb: np.ndarray,
+    metrics: PhotoMetrics,
+    thr: MulticamThresholds,
+    udc_ref_metrics: Optional[PhotoMetrics] = None,
+) -> Dict[str, Any]:
+    """Evaluate Front UDC-specific haze/veil, highlight purple-fringe & color neutrality."""
+    arr01 = rgb.astype(np.float32) / 255.0
+    y01 = 0.299 * arr01[:, :, 0] + 0.587 * arr01[:, :, 1] + 0.114 * arr01[:, :, 2]
+    purp_map = 0.5 * (arr01[:, :, 0] + arr01[:, :, 2]) - arr01[:, :, 1]
+    pmask = (y01 > (140.0 / 255.0)) & (purp_map > 0.03)
+    p_cnt = int(np.sum(pmask))
+    p_pct = 100.0 * p_cnt / float(max(y01.size, 1))
+    p_excess = float(np.mean(purp_map[pmask])) if p_cnt >= 16 else 0.0
+    veil_ratio = metrics.p5 / max(metrics.p50, 1.0)
+    if udc_ref_metrics is not None:
+        sh_dcb = metrics.shadow_cb - udc_ref_metrics.shadow_cb
+        sh_dcr = metrics.shadow_cr - udc_ref_metrics.shadow_cr
+        sh_cast = math.hypot(sh_dcb, sh_dcr)
+        dev_ref = math.log2(max(metrics.lin_mean_y, 1e-5) / max(udc_ref_metrics.lin_mean_y, 1e-5))
+    else:
+        sh_dcb = metrics.shadow_cb - 128.0
+        sh_dcr = metrics.shadow_cr - 128.0
+        sh_cast = math.hypot(sh_dcb, sh_dcr)
+        dev_ref = None
+
+    failures: List[str] = []
+    if metrics.p5 > thr.max_udc_p5:
+        failures.append(f"UDC_HAZE_VEIL(p5={metrics.p5:.1f}>{thr.max_udc_p5:.1f})")
+    if p_excess > thr.max_udc_purple and p_pct > 0.5:
+        failures.append(f"UDC_PURPLE_FRINGE({p_excess:+.3f} over {p_pct:.2f}% px)")
+    if sh_cast > thr.max_udc_shadow_cast:
+        failures.append(f"UDC_SHADOW_CAST(norm={sh_cast:.1f}>{thr.max_udc_shadow_cast:.1f})")
+    if dev_ref is not None and abs(dev_ref) > 0.45:
+        failures.append(f"UDC_DEV_VS_REF({dev_ref:+.2f}EV)")
+
+    s_veil = float(np.clip(10.0 - max(0.0, metrics.p5 - 12.0) * 0.35, 0.0, 10.0))
+    s_purp = float(np.clip(10.0 - max(0.0, p_excess - 0.03) * 60.0 * min(p_pct / 0.5, 1.0), 0.0, 10.0))
+    s_wb = float(np.clip(10.0 - max(0.0, sh_cast - 2.0) * 0.75, 0.0, 10.0))
+    score_10 = round((s_veil + s_purp + s_wb) / 3.0, 2)
+    return {
+        "lens_id": "udc",
+        "status": "FAIL" if failures else "PASS",
+        "failures": failures,
+        "p5": metrics.p5,
+        "p50": metrics.p50,
+        "veil_ratio": round(veil_ratio, 4),
+        "purple_hi_excess": round(p_excess, 4),
+        "purple_hi_pct": round(p_pct, 3),
+        "shadow_cast_norm": round(sh_cast, 2),
+        "delta_ev_vs_ref": round(dev_ref, 3) if dev_ref is not None else None,
+        "udc_score_10": score_10,
+    }
+
+
+def evaluate_multicam(
+    lens_entries: Sequence[Dict[str, Any]],
+    thresholds: Optional[MulticamThresholds] = None,
+    udc_ref_path: Optional[pathlib.Path] = None,
+) -> Dict[str, Any]:
+    """Evaluate cross-lens exposure/AWB continuity & sharpness step across 0.5x/1x/2x/UDC."""
+    thr = thresholds or MulticamThresholds()
+    loaded: List[Tuple[Dict[str, Any], np.ndarray, PhotoMetrics]] = []
+    for entry in lens_entries:
+        p = pathlib.Path(entry["path"])
+        rgb, exif = load_image_rgb(p)
+        m = analyze_photo(rgb, entry["lens_id"], str(p), exif)
+        loaded.append((entry, rgb, m))
+
+    rear = sorted([x for x in loaded if x[0]["role"] == "rear"], key=lambda x: x[0]["zoom"])
+    front = [x for x in loaded if x[0]["role"] == "front"]
+
+    transitions: List[Dict[str, Any]] = []
+    for i in range(len(rear) - 1):
+        ea, rgb_a, ma = rear[i]
+        eb, rgb_b, mb = rear[i + 1]
+        za, zb = float(ea["zoom"]), float(eb["zoom"])
+        zoom_ratio = zb / max(za, 1e-4)
+        # FOV-matched overlap: central (0.90 / zoom_ratio) of wider lens A matches central 0.90 of tighter lens B
+        roi_a = _center_fraction_crop(rgb_a, 0.90 / max(zoom_ratio, 1.0))
+        roi_b = _center_fraction_crop(rgb_b, 0.90)
+        sa = _roi_color_and_exposure(roi_a)
+        sb = _roi_color_and_exposure(roi_b)
+
+        dev_lin = math.log2(max(sb["lin_mean_y"], 1e-5) / max(sa["lin_mean_y"], 1e-5))
+        dev_p50 = math.log2(max(sb["lin_p50_y"], 1e-5) / max(sa["lin_p50_y"], 1e-5))
+        dcb = sb["mean_cb"] - sa["mean_cb"]
+        dcr = sb["mean_cr"] - sa["mean_cr"]
+        awb_norm = math.hypot(dcb, dcr)
+        sh_dcb = sb["shadow_cb"] - sa["shadow_cb"]
+        sh_dcr = sb["shadow_cr"] - sa["shadow_cr"]
+        drg_pct = (sb["rg_ratio"] / max(sa["rg_ratio"], 1e-5) - 1.0) * 100.0
+        dbg_pct = (sb["bg_ratio"] / max(sa["bg_ratio"], 1e-5) - 1.0) * 100.0
+        dcct_k = sb["cct_k"] - sa["cct_k"]
+        dmired = (1e6 / sb["cct_k"]) - (1e6 / sa["cct_k"])
+
+        # Effective sharpness step: compare tighter lens B center MTF50 vs digital-crop equivalent of A
+        mtf_a_equiv = sa["mtf50"] / max(zoom_ratio, 1.0)
+        if sa["mtf50"] >= 0.08 and zoom_ratio >= 1.25:
+            step_ratio = mb.mtf50_center / max(mtf_a_equiv, 0.02)
+            if step_ratio >= 1.50:
+                step_grade = "OPTICAL_OR_ISZ_GAIN"
+            elif step_ratio >= thr.min_zoom_step_ratio:
+                step_grade = "MODERATE_GAIN"
+            else:
+                step_grade = "DIGITAL_CROP_EQUIV"
+        else:
+            step_ratio = 0.0
+            step_grade = "N/A"
+
+        failures: List[str] = []
+        if abs(dev_lin) > thr.max_pair_dev:
+            failures.append(f"X_DEV(|{dev_lin:+.2f}|>{thr.max_pair_dev:.2f})")
+        if awb_norm > thr.max_pair_awb_chroma:
+            failures.append(f"X_AWB_CHROMA(norm={awb_norm:.1f}>{thr.max_pair_awb_chroma:.1f})")
+        if max(abs(drg_pct), abs(dbg_pct)) > thr.max_pair_rgb_ratio_pct:
+            failures.append(f"X_AWB_RGB(R/G={drg_pct:+.1f}%,B/G={dbg_pct:+.1f}%)")
+        if abs(dmired) > thr.max_pair_mired:
+            failures.append(f"X_CCT({dcct_k:+.0f}K/{dmired:+.0f}mired)")
+        if zoom_ratio >= 1.8 and sa["mtf50"] >= 0.15 and step_ratio < thr.min_zoom_step_ratio:
+            failures.append(f"SHARPNESS_STEP_FLAT(ratio={step_ratio:.2f}<{thr.min_zoom_step_ratio:.2f})")
+
+        s_ev = float(np.clip(10.0 - abs(dev_lin) * 12.0, 0.0, 10.0))
+        s_wb = float(np.clip(10.0 - 0.85 * awb_norm - 0.18 * max(abs(drg_pct), abs(dbg_pct)), 0.0, 10.0))
+        if step_ratio > 0.0:
+            s_sh = float(np.clip(10.0 * min(step_ratio / 1.60, 1.0), 0.0, 10.0))
+            pair_score = round((s_ev + s_wb + s_sh) / 3.0, 2)
+        else:
+            s_sh = None
+            pair_score = round(0.5 * (s_ev + s_wb), 2)
+
+        transitions.append({
+            "pair": f"{ea['lens_id']} -> {eb['lens_id']}",
+            "from_lens": ea["lens_id"],
+            "to_lens": eb["lens_id"],
+            "zoom_ratio": round(zoom_ratio, 3),
+            "fov_delta_ev_lin_mean": round(dev_lin, 3),
+            "fov_delta_ev_lin_p50": round(dev_p50, 3),
+            "fov_delta_cb": round(dcb, 2),
+            "fov_delta_cr": round(dcr, 2),
+            "fov_awb_chroma_norm": round(awb_norm, 2),
+            "fov_shadow_delta_cb": round(sh_dcb, 2),
+            "fov_shadow_delta_cr": round(sh_dcr, 2),
+            "fov_delta_rg_pct": round(drg_pct, 2),
+            "fov_delta_bg_pct": round(dbg_pct, 2),
+            "cct_from_k": round(sa["cct_k"], 0),
+            "cct_to_k": round(sb["cct_k"], 0),
+            "delta_cct_k": round(dcct_k, 0),
+            "delta_mired": round(dmired, 1),
+            "mtf50_from_roi": round(sa["mtf50"], 4),
+            "mtf50_to_center": round(mb.mtf50_center, 4),
+            "sharpness_step_ratio": round(step_ratio, 3),
+            "sharpness_step_grade": step_grade,
+            "status": "FAIL" if failures else "PASS",
+            "failures": failures,
+            "pair_score_10": pair_score,
+        })
+
+    udc_health = None
+    if front:
+        udc_ref_m = None
+        if udc_ref_path is not None:
+            r_rgb, r_ex = load_image_rgb(udc_ref_path)
+            udc_ref_m = analyze_photo(r_rgb, "udc_ref", str(udc_ref_path), r_ex)
+        _, f_rgb, f_m = front[0]
+        udc_health = _analyze_udc_health(f_rgb, f_m, thr, udc_ref_m)
+
+    scores = [t["pair_score_10"] for t in transitions]
+    if udc_health is not None:
+        scores.append(udc_health["udc_score_10"])
+    overall_score = round(sum(scores) / float(len(scores)), 2) if scores else 0.0
+    n_fail = sum(1 for t in transitions if t["status"] == "FAIL") + (1 if (udc_health and udc_health["status"] == "FAIL") else 0)
+    return {
+        "mode": "multicam",
+        "overall_pass": (n_fail == 0 and (len(transitions) > 0 or udc_health is not None)),
+        "multicam_score_10": overall_score,
+        "thresholds": asdict(thr),
+        "lenses": [
+            {"lens_id": e["lens_id"], "role": e["role"], "zoom": e["zoom"], "metrics": asdict(m)}
+            for e, _, m in loaded
+        ],
+        "transitions": transitions,
+        "udc_health": udc_health,
+    }
+
+
+def format_multicam_markdown(rep: Dict[str, Any]) -> str:
+    """Format MultiCam cross-lens consistency report as Markdown."""
+    verdict = "PASS" if rep["overall_pass"] else "FAIL"
+    lines = [
+        f"### MultiCam Cross-Lens Consistency Audit — **{verdict}** (`Score={rep['multicam_score_10']:.2f}/10`)",
+        "#### Per-Lens Telemetry",
+        "| Lens | Role | Res | MeanY | p5 / p50 / p95 | DR | MTF50 C/K | Corner/Ctr | Noise Y/Dark | HLClip% |",
+        "| --- | :---: | :---: | ---: | :---: | ---: | :---: | ---: | :---: | ---: |",
+    ]
+    for item in rep["lenses"]:
+        m = item["metrics"]
+        lines.append(
+            f"| **{item['lens_id']}** | {item['role']} | {m['width']}x{m['height']} | {m['mean_y']:.1f} "
+            f"| {m['p5']:.1f} / {m['p50']:.1f} / {m['p95']:.1f} | {m['dr_stops']:.1f} "
+            f"| {m['mtf50_center']:.3f} / {m['mtf50_corner']:.3f} | {m['corner_sharpness_ratio']:.2f} "
+            f"| {m['noise_sigma_y']:.2f} / {m['noise_sigma_y_dark']:.2f} | {m['hl_clip_any_ch_pct']:.2f}% |"
+        )
+    if rep["transitions"]:
+        lines += [
+            "",
+            "#### FOV-Matched Rear Transitions (`0.5x -> 1x -> 2x`)",
+            "| Transition | FOV dEV (lin/p50) | FOV dCb/dCr | d(R/G)% / d(B/G)% | dCCT (K / mired) | Sharpness Step | Score/10 | Status |",
+            "| --- | :---: | :---: | :---: | :---: | :---: | ---: | --- |",
+        ]
+        for t in rep["transitions"]:
+            st = f"**{t['status']}**" + (": " + ", ".join(t["failures"]) if t["failures"] else "")
+            step_s = f"{t['sharpness_step_ratio']:.2f}x ({t['sharpness_step_grade']})" if t["sharpness_step_ratio"] > 0 else "N/A"
+            lines.append(
+                f"| {t['pair']} | {t['fov_delta_ev_lin_mean']:+.2f} / {t['fov_delta_ev_lin_p50']:+.2f} "
+                f"| {t['fov_delta_cb']:+.1f} / {t['fov_delta_cr']:+.1f} "
+                f"| {t['fov_delta_rg_pct']:+.1f}% / {t['fov_delta_bg_pct']:+.1f}% "
+                f"| {t['delta_cct_k']:+.0f}K ({t['delta_mired']:+.0f}) "
+                f"| {step_s} | **{t['pair_score_10']:.2f}** | {st} |"
+            )
+    if rep["udc_health"]:
+        u = rep["udc_health"]
+        st = f"**{u['status']}**" + (": " + ", ".join(u["failures"]) if u["failures"] else "")
+        dev_ref_s = f"{u['delta_ev_vs_ref']:+.2f}" if u["delta_ev_vs_ref"] is not None else "N/A"
+        lines += [
+            "",
+            "#### Front UDC Health (Haze / Purple-Fringe / Shadow Neutrality)",
+            "| Lens | p5 / p50 (Veil) | PurpleHi Excess (%px) | ShadowCast | dEV vs Ref | Score/10 | Status |",
+            "| --- | :---: | :---: | ---: | :---: | ---: | --- |",
+            f"| **udc** | {u['p5']:.1f} / {u['p50']:.1f} ({u['veil_ratio']:.3f}) "
+            f"| {u['purple_hi_excess']:+.4f} ({u['purple_hi_pct']:.2f}%) "
+            f"| {u['shadow_cast_norm']:.1f} | {dev_ref_s} "
+            f"| **{u['udc_score_10']:.2f}** | {st} |",
+        ]
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation, regression diff & blind-audit crop generator"
+        description="Automated multi-scene Camera IQ evaluation, MultiCam consistency, regression diff & blind-audit crop generator"
     )
+    ap.add_argument(
+        "--multicam",
+        action="store_true",
+        help="Run cross-lens consistency audit (0.5x UW / 1x Main / 2x ISZ / Front UDC) using --lens",
+    )
+    ap.add_argument(
+        "--multicam-manifest",
+        type=pathlib.Path,
+        help="Multi-scene MultiCam JSON manifest: {'scenes': [{'name':..., 'lenses': [{'lens':'0.5x','path':...}, ...]}]}",
+    )
+    ap.add_argument(
+        "--lens",
+        action="append",
+        default=[],
+        help="Lens capture for --multicam as 'LENS=PATH' (0.5x/uw, 1x/main, 2x/isz, <N>x, udc/front)",
+    )
+    ap.add_argument("--udc-ref", type=pathlib.Path, help="Optional Stock Android UDC reference photo for --multicam")
+    ap.add_argument("--max-pair-dev", type=float, default=0.30, help="Max FOV-matched |dEV| between adjacent lenses (default: 0.30)")
+    ap.add_argument("--max-pair-awb", type=float, default=4.0, help="Max FOV-matched AWB chroma norm between lenses (default: 4.0)")
+    ap.add_argument("--max-pair-mired", type=float, default=35.0, help="Max FOV-matched CCT shift in mireds (default: 35.0)")
     ap.add_argument(
         "--compare",
         nargs=2,
@@ -1390,7 +1750,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="Explicit 'BASE_LABEL=CAND_LABEL' sample pair for --compare (repeatable)",
     )
-    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 in --compare mode if any gate fails")
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 in --compare/--multicam mode if any gate fails")
     ap.add_argument("--max-dev", type=float, default=0.35, help="Max allowed |dEV_lin_mean| in --compare (default: 0.35)")
     ap.add_argument("--max-shadow-cast", type=float, default=3.0, help="Max allowed |shadow dCb/dCr| in --compare (default: 3.0)")
     ap.add_argument("--max-mtf-drop-pct", type=float, default=10.0, help="Max allowed MTF50 center drop %% (default: 10.0)")
@@ -1421,6 +1781,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.multicam or args.multicam_manifest:
+        mthr = MulticamThresholds(
+            max_pair_dev=args.max_pair_dev,
+            max_pair_awb_chroma=args.max_pair_awb,
+            max_pair_mired=args.max_pair_mired,
+        )
+        if args.multicam_manifest:
+            spec = json.loads(args.multicam_manifest.read_text(encoding="utf-8"))
+            scene_reps: List[Dict[str, Any]] = []
+            md_parts: List[str] = []
+            all_pass = True
+            for idx, sc in enumerate(spec.get("scenes", [])):
+                sname = sc.get("name", f"multicam_scene_{idx + 1}")
+                entries = [parse_lens_spec(f"{ln['lens']}={ln['path']}") for ln in sc.get("lenses", [])]
+                uref = pathlib.Path(sc["udc_ref"]) if sc.get("udc_ref") else args.udc_ref
+                rep = evaluate_multicam(entries, thresholds=mthr, udc_ref_path=uref)
+                rep["name"] = sname
+                all_pass = all_pass and bool(rep["overall_pass"])
+                scene_reps.append(rep)
+                md_parts.append(f"## Scene: {sname}\n" + format_multicam_markdown(rep))
+            md = "\n\n".join(md_parts)
+            print(md)
+            out_obj = {"mode": "multicam_batch", "overall_pass": all_pass, "scenes": scene_reps}
+        else:
+            if not args.lens:
+                ap.error("--multicam requires at least one --lens SPEC (e.g. --lens 0.5x=uw.HEIC --lens 1x=main.HEIC)")
+            entries = [parse_lens_spec(s) for s in args.lens]
+            out_obj = evaluate_multicam(entries, thresholds=mthr, udc_ref_path=args.udc_ref)
+            all_pass = bool(out_obj["overall_pass"])
+            md = format_multicam_markdown(out_obj)
+            print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(out_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not all_pass:
+            return 2
+        return 0
 
     if args.compare:
         base_json = json.loads(args.compare[0].read_text(encoding="utf-8"))
@@ -1497,7 +1898,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, or --compare is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, or --multicam-manifest is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]

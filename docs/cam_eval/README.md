@@ -2,9 +2,9 @@
 
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
-- **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (12 deterministic synthetic + CLI + HEIC + `--compare` regression diff tests)
-- **Companion UDC Spec**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix)
+- **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`) & [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/blind-audit bridge)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (15 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `wave_pipeline` E2E tests)
+- **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
 
@@ -67,6 +67,17 @@ python3 scripts/cam_eval/eval_iq.py \
 ```
 - When baseline and candidate each contain a single non-reference sample with different wave labels, `--compare` auto-pairs them without needing `--pair`.
 - Passing `--fail-on-regression` exits with code `2` whenever any gate fails (and `0` on clean pass/warn), enabling automated CI/wave gating.
+
+### MultiCam Cross-Lens Consistency Mode (`--multicam` / `--multicam-manifest`)
+Audit same-scene cross-lens exposure, AWB continuity, optical/ISZ sharpness step, and Front UDC haze/purple-fringe health across `0.5x UW`, `1x Main`, `2x ISZ`, and `Front UDC`:
+```sh
+python3 scripts/cam_eval/eval_iq.py --multicam \
+  --lens 0.5x=uw.HEIC --lens 1x=main.HEIC --lens 2x=isz.HEIC --lens udc=front.HEIC \
+  --udc-ref stock_udc.png --json-out multicam.json --md-out multicam.md --fail-on-regression
+```
+- Uses **FOV-matched overlap ROIs** (`0.90 / zoom_ratio` center of the wider lens vs `0.90` center of the tighter lens) so peripheral objects entering/leaving `0.5x` never bias `0.5x <-> 1x <-> 2x` ΔEV, BT.601 ΔCb/ΔCr, linear `Δ(R/G)%` / `Δ(B/G)%`, or McCamy `ΔCCT` / `Δmired` checks.
+- Grades `1x -> 2x` effective sharpness step (`OPTICAL_OR_ISZ_GAIN >= 1.50x`, `MODERATE_GAIN >= 1.15x`, `DIGITAL_CROP_EQUIV < 1.15x`) and checks Front UDC black-point veil (`p5 <= 22.0`) & highlight purple-fringe (`<= 0.08`).
+- For end-to-end automated wave gating (log health + 1x parity + `--compare` + `--multicam` + `--blind-out`), see [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) and [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md).
 
 ---
 

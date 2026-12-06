@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Overnight Wave Camera Capture -> Automated IQ Evaluation & Regression Gate Bridge.
+
+Strictly read-only on input photos & logs (zero device/COM7 interaction).
+Consumes a directory of pulled wave photos (HEIC/PNG/JPEG) + optional camera
+daemon/kernel log + optional Stock Android reference + optional baseline JSON:
+  1. Auto-classifies shots by filename & EXIF (0.5x UW / 1x Main / 2x ISZ / UDC).
+  2. Parses camera telemetry log for M3/M4/SPG4/fallback/dcam/AF error counters.
+  3. Runs eval_iq.py 1x reference parity, --multicam cross-lens consistency,
+     --compare wave-over-wave regression gates, and --blind-out anonymization.
+  4. Emits unified wave_verdict.json + wave_verdict.md (exit 2 on regression
+     when --fail-on-regression is set).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+THIS_DIR = pathlib.Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import eval_iq as iq  # noqa: E402
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".webp"}
+
+
+def classify_lens_from_file(path: pathlib.Path, exif: Optional[Dict[str, Any]] = None) -> str:
+    """Classify a pulled photo into '0.5x', '1x', '2x', or 'udc' from name & EXIF."""
+    name = path.name.lower()
+    if any(k in name for k in ("udc", "front", "selfie", "sid2")):
+        return "udc"
+    if any(k in name for k in ("0.5x", "0p5x", "_uw", "uw_", "ultrawide", "sid1")):
+        return "0.5x"
+    if any(k in name for k in ("2x", "isz", "tele", "zoom2")):
+        return "2x"
+    if any(k in name for k in ("1x", "main", "wide", "sid0")):
+        return "1x"
+
+    ex = exif or {}
+    lens_model = str(ex.get("LensModel", "")).lower()
+    if "front" in lens_model or "udc" in lens_model or "truedepth" in lens_model:
+        return "udc"
+    fl35_raw = ex.get("FocalLengthIn35mmFilm")
+    try:
+        fl35 = float(fl35_raw) if fl35_raw is not None else None
+    except (TypeError, ValueError):
+        fl35 = None
+    if fl35 is not None:
+        if fl35 <= 18.0:
+            return "0.5x"
+        if fl35 >= 42.0:
+            return "2x"
+        return "1x"
+    return "1x"
+
+
+def parse_camera_telemetry_log(log_text: str) -> Dict[str, Any]:
+    """Extract objective pipeline & error telemetry from cam3ad/dcam/cameracaptured logs."""
+    m4_ok = len(re.findall(r"(?:M4|SPG4|spectra-mfnr).*?(?:rc=0|ok|done|5F)", log_text, re.I))
+    m3_ok = len(re.findall(r"(?:M3|DeghostHDR|m3_m4).*?(?:rc=0|ok|done)", log_text, re.I))
+    sw_fallback = len(re.findall(r"(?:fallback|sw_isp|single[- ]frame fallback|M4 fail)", log_text, re.I))
+    dcam_err = len(re.findall(r"(?:live_err=[1-9]\d*|pd_err=[1-9]\d*|icp.*timeout|smmu.*fault|vfe.*overflow|i2c.*nack)", log_text, re.I))
+    crashes = len(re.findall(r"(?:SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS|panic)", log_text, re.I))
+    af_focus = len(re.findall(r"(?:AF|PDLib|dw9784).*?(?:dac|at)=\d+", log_text, re.I))
+    iso_vals = [int(m) for m in re.findall(r"\bISO[=:\s]+(\d{2,5})\b", log_text, re.I)]
+    adrc_vals = [float(m) for m in re.findall(r"\bADRC[=:\s]+([0-9]+(?:\.[0-9]+)?)\b", log_text, re.I)]
+    return {
+        "m4_ok_events": m4_ok,
+        "m3_ok_events": m3_ok,
+        "sw_fallback_events": sw_fallback,
+        "dcam_hw_errors": dcam_err,
+        "crash_markers": crashes,
+        "af_telemetry_events": af_focus,
+        "iso_range": [min(iso_vals), max(iso_vals)] if iso_vals else None,
+        "adrc_range": [round(min(adrc_vals), 2), round(max(adrc_vals), 2)] if adrc_vals else None,
+        "log_healthy": (dcam_err == 0 and crashes == 0),
+    }
+
+
+def discover_wave_captures(wave_dir: pathlib.Path) -> Dict[str, List[pathlib.Path]]:
+    """Scan a pulled wave folder and bucket newest captures per lens class."""
+    buckets: Dict[str, List[pathlib.Path]] = {"0.5x": [], "1x": [], "2x": [], "udc": []}
+    if not wave_dir.exists():
+        return buckets
+    files = sorted(
+        (p for p in wave_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS),
+        key=lambda p: (p.stat().st_mtime, p.name),
+    )
+    for p in files:
+        # Read EXIF lightly without decoding pixel arrays if filename already resolves
+        lens = classify_lens_from_file(p)
+        if lens == "1x" and not any(k in p.name.lower() for k in ("1x", "main", "wide", "sid0")):
+            try:
+                _, exif = iq.load_image_rgb(p)
+                lens = classify_lens_from_file(p, exif)
+            except Exception:
+                pass
+        buckets[lens].append(p)
+    return buckets
+
+
+def run_wave_pipeline(
+    wave_dir: pathlib.Path,
+    wave_name: str,
+    out_dir: pathlib.Path,
+    ref_1x: Optional[pathlib.Path] = None,
+    udc_ref: Optional[pathlib.Path] = None,
+    baseline_json: Optional[pathlib.Path] = None,
+    log_file: Optional[pathlib.Path] = None,
+    make_blind: bool = True,
+    crop_size: int = 512,
+    seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Execute the full automated wave evaluation & verdict pipeline."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    buckets = discover_wave_captures(wave_dir)
+    selected: Dict[str, pathlib.Path] = {k: v[-1] for k, v in buckets.items() if v}
+
+    verdict: Dict[str, Any] = {
+        "wave_name": wave_name,
+        "wave_dir": str(wave_dir),
+        "selected_captures": {k: str(v) for k, v in selected.items()},
+        "telemetry_log": None,
+        "eval_1x": None,
+        "regression_diff": None,
+        "multicam": None,
+        "blind_package": None,
+        "gate_failures": [],
+        "overall_pass": True,
+    }
+    md_sections: List[str] = [f"# Automated Camera Wave Verdict — `{wave_name}`"]
+
+    # 1. Optional telemetry log check
+    if log_file is not None and log_file.exists():
+        tinfo = parse_camera_telemetry_log(log_file.read_text(encoding="utf-8", errors="replace"))
+        verdict["telemetry_log"] = tinfo
+        if not tinfo["log_healthy"]:
+            verdict["gate_failures"].append(
+                f"LOG_ERRORS(dcam={tinfo['dcam_hw_errors']}, crashes={tinfo['crash_markers']})"
+            )
+        md_sections.append(
+            f"### Telemetry Log Health (`{log_file.name}`)\n"
+            f"- `M4_OK={tinfo['m4_ok_events']}`, `M3_OK={tinfo['m3_ok_events']}`, "
+            f"`SW_Fallback={tinfo['sw_fallback_events']}`, `DCAM_HW_Err={tinfo['dcam_hw_errors']}`, "
+            f"`CrashMarkers={tinfo['crash_markers']}`, `ISO={tinfo['iso_range']}`, `ADRC={tinfo['adrc_range']}`"
+        )
+
+    # 2. 1x Main reference parity + optional --blind-out + optional --compare regression diff
+    eval_1x_path = out_dir / "eval_1x.json"
+    if "1x" in selected and ref_1x is not None and ref_1x.exists():
+        blind_dir = (out_dir / "blind_audit") if make_blind else None
+        key_path = (out_dir / "blind_audit_SEALED_KEY.json") if make_blind else None
+        mlist, binfo = iq.evaluate_scene(
+            {"label": "AndroidStock_1x", "path": str(ref_1x)},
+            [{"label": wave_name, "path": str(selected["1x"])}],
+            blind_out=blind_dir,
+            key_out=key_path,
+            crop_size=crop_size,
+            seed=seed,
+        )
+        e1x_payload = {
+            "reference": "AndroidStock_1x",
+            "samples": [iq.asdict(m) for m in mlist],
+            "blind_package": binfo,
+        }
+        eval_1x_path.write_text(json.dumps(e1x_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        verdict["eval_1x"] = e1x_payload
+        verdict["blind_package"] = binfo
+        md_sections.append("### 1x Main Parity vs Android Stock\n" + iq.format_markdown_table(mlist, "AndroidStock_1x"))
+
+        if baseline_json is not None and baseline_json.exists():
+            base_payload = json.loads(baseline_json.read_text(encoding="utf-8"))
+            diff = iq.compare_reports(base_payload, e1x_payload)
+            (out_dir / "regression_diff.json").write_text(
+                json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            verdict["regression_diff"] = diff
+            md_sections.append(iq.format_compare_markdown(diff))
+            if not diff["overall_pass"]:
+                verdict["gate_failures"].append(f"REGRESSION_DIFF_FAIL({diff['summary']['failed']} failed)")
+
+    # 3. MultiCam cross-lens consistency (whenever >=2 rear lenses or UDC present)
+    lens_specs: List[Dict[str, Any]] = []
+    for k in ("0.5x", "1x", "2x", "udc"):
+        if k in selected:
+            lens_specs.append(iq.parse_lens_spec(f"{k}={selected[k]}"))
+    rear_cnt = sum(1 for e in lens_specs if e["role"] == "rear")
+    if rear_cnt >= 2 or any(e["role"] == "front" for e in lens_specs):
+        mc = iq.evaluate_multicam(lens_specs, udc_ref_path=udc_ref)
+        (out_dir / "multicam.json").write_text(json.dumps(mc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        verdict["multicam"] = mc
+        md_sections.append(iq.format_multicam_markdown(mc))
+        if not mc["overall_pass"]:
+            verdict["gate_failures"].append(f"MULTICAM_FAIL(score={mc['multicam_score_10']:.2f})")
+
+    if not selected:
+        verdict["gate_failures"].append("NO_CAPTURES_FOUND")
+
+    verdict["overall_pass"] = len(verdict["gate_failures"]) == 0
+    banner = "**PASS (PROMOTE)**" if verdict["overall_pass"] else f"**FAIL (HOLD: {', '.join(verdict['gate_failures'])})**"
+    md_sections.insert(1, f"**Verdict**: {banner}\n- Selected lenses: `{verdict['selected_captures']}`")
+    md_text = "\n\n".join(md_sections) + "\n"
+
+    (out_dir / "wave_verdict.md").write_text(md_text, encoding="utf-8")
+    (out_dir / "wave_verdict.json").write_text(
+        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    verdict["markdown"] = md_text
+    return verdict
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Automated wave capture -> IQ evaluation & regression gate bridge")
+    ap.add_argument("--wave-dir", type=pathlib.Path, required=True, help="Directory containing pulled wave captures")
+    ap.add_argument("--wave-name", required=True, help="Wave identifier (e.g. v58-wave6)")
+    ap.add_argument("--out-dir", type=pathlib.Path, required=True, help="Output directory for verdict, JSON, and blind crops")
+    ap.add_argument("--ref-1x", type=pathlib.Path, help="Same-scene Android Stock 1x reference photo")
+    ap.add_argument("--udc-ref", type=pathlib.Path, help="Optional Android Stock Front UDC reference photo")
+    ap.add_argument("--baseline-json", type=pathlib.Path, help="Prior wave eval_1x.json for --compare regression gating")
+    ap.add_argument("--log-file", type=pathlib.Path, help="Optional pulled cam3ad/dcam log file for telemetry health check")
+    ap.add_argument("--no-blind", action="store_true", help="Skip generating anonymized blind-audit crops")
+    ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop size for blind package (default: 512)")
+    ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind audit")
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if any verdict gate fails")
+    args = ap.parse_args(argv)
+
+    v = run_wave_pipeline(
+        wave_dir=args.wave_dir,
+        wave_name=args.wave_name,
+        out_dir=args.out_dir,
+        ref_1x=args.ref_1x,
+        udc_ref=args.udc_ref,
+        baseline_json=args.baseline_json,
+        log_file=args.log_file,
+        make_blind=not args.no_blind,
+        crop_size=args.crop_size,
+        seed=args.seed,
+    )
+    print(v["markdown"])
+    if args.fail_on_regression and not v["overall_pass"]:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

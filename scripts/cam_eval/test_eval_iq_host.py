@@ -73,7 +73,7 @@ def _make_slanted_edge_scene(h: int = 384, w: int = 384, blur_sigma: float = 0.8
 
 class TestEvalIQ(unittest.TestCase):
     def test_01_lf_line_endings(self) -> None:
-        for p in [THIS_DIR / "eval_iq.py", THIS_DIR / "test_eval_iq_host.py"]:
+        for p in [THIS_DIR / "eval_iq.py", THIS_DIR / "test_eval_iq_host.py", THIS_DIR / "wave_pipeline.py"]:
             raw = p.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in {p.name}")
 
@@ -420,6 +420,240 @@ class TestEvalIQ(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(r_pass.returncode, 0, r_pass.stdout + r_pass.stderr)
+
+    def _make_multicam_master_views(self, tdp: pathlib.Path):
+        """Generate optically consistent 0.5x/1x/2x rear + clean UDC views from a 1024x1024 master scene."""
+        # Master 1024x1024 with a bright blue peripheral sky border (only visible to 0.5x!)
+        # and sharp neutral slanted bars in the shared inner region.
+        M = 1024
+        yy, xx = np.mgrid[0:M, 0:M].astype(np.float64)
+        master = np.full((M, M, 3), 120.0, dtype=np.float64)
+        # Bright blue peripheral ring outside central 50% (tests that FOV-matched ROI ignores UW periphery!)
+        periph = (yy < 200) | (yy >= 824) | (xx < 200) | (xx >= 824)
+        master[periph] = [40.0, 120.0, 235.0]
+        # Shared inner target (central 50% = [256:768] for 1x; central 25% = [384:640] for 2x)
+        # Slanted dark/bright step + dark strip visible to all 3 rear lenses
+        slope = math.tan(math.radians(7.0))
+        bar = (xx > (M / 2.0 + (yy - M / 2.0) * slope)) & (yy >= 240) & (yy < 784) & (xx >= 240) & (xx < 784)
+        master = np.where(bar[:, :, None], 210.0, master)
+        dark = (xx <= (M / 2.0 + (yy - M / 2.0) * slope)) & (yy >= 240) & (yy < 784) & (xx >= 240) & (xx < 784)
+        master = np.where(dark[:, :, None], 36.0, master)
+        # Add fine horizontal slanted edge inside central 25% so 2x has crisp edges too
+        bar2 = (yy > (M / 2.0 + 40.0 + (xx - M / 2.0) * slope)) & (yy < M / 2.0 + 95.0) & (xx >= 380) & (xx < 644)
+        master = np.where(bar2[:, :, None], 225.0, master)
+        master_u8 = np.clip(np.rint(master), 0, 255).astype(np.uint8)
+        im_master = Image.fromarray(master_u8)
+
+        # 0.5x: full master resized to 512x512 + realistic lens PSF (sigma=0.75)
+        arr05 = np.array(im_master.resize((512, 512), Image.Resampling.BICUBIC), dtype=np.float64)
+        for c in range(3):
+            arr05[:, :, c] = _gauss_blur_2d(arr05[:, :, c], 0.75)
+        im_05x = Image.fromarray(np.clip(np.rint(arr05), 0, 255).astype(np.uint8))
+        # 1x: central 50% (512x512 native crop) + same realistic lens PSF (sigma=0.75)
+        arr10 = np.array(im_master.crop((256, 256, 768, 768)), dtype=np.float64)
+        for c in range(3):
+            arr10[:, :, c] = _gauss_blur_2d(arr10[:, :, c], 0.75)
+        im_1x = Image.fromarray(np.clip(np.rint(arr10), 0, 255).astype(np.uint8))
+        # 2x: central 25% rendered at full native 512x512 optical sharpness (simulated ISZ!)
+        yy2, xx2 = np.mgrid[0:512, 0:512].astype(np.float64)
+        ym = 384.0 + yy2 * 0.5
+        xm = 384.0 + xx2 * 0.5
+        img2 = np.full((512, 512, 3), 36.0, dtype=np.float64)
+        b2a = xm > (M / 2.0 + (ym - M / 2.0) * slope)
+        img2 = np.where(b2a[:, :, None], 210.0, img2)
+        b2b = (ym > (M / 2.0 + 40.0 + (xm - M / 2.0) * slope)) & (ym < M / 2.0 + 95.0)
+        img2 = np.where(b2b[:, :, None], 225.0, img2)
+        for c in range(3):
+            img2[:, :, c] = _gauss_blur_2d(img2[:, :, c], 0.75)
+        im_2x = Image.fromarray(np.clip(np.rint(img2), 0, 255).astype(np.uint8))
+
+        # Clean Front UDC scene (no haze veil, neutral darks, no purple fringe)
+        udc_arr = _make_slanted_edge_scene(512, 512, blur_sigma=1.0)
+        # Set dark floor p5 ~ 10
+        udc_arr = np.where(udc_arr < 35, 10, udc_arr).astype(np.uint8)
+        im_udc = Image.fromarray(udc_arr)
+
+        p05 = tdp / "0.5x_uw.png"
+        p10 = tdp / "1x_main.png"
+        p20 = tdp / "2x_isz.png"
+        pudc = tdp / "udc_front.png"
+        im_05x.save(p05)
+        im_1x.save(p10)
+        im_20 = im_2x
+        im_20.save(p20)
+        im_udc.save(pudc)
+        return p05, p10, p20, pudc
+
+    def test_13_multicam_fov_matched_consistency_and_awb_drift(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mc_") as td:
+            tdp = pathlib.Path(td)
+            p05, p10, p20, pudc = self._make_multicam_master_views(tdp)
+
+            # 1) Optically consistent 0.5x -> 1x -> 2x + clean UDC MUST PASS!
+            entries = [
+                iq.parse_lens_spec(f"0.5x={p05}"),
+                iq.parse_lens_spec(f"1x={p10}"),
+                iq.parse_lens_spec(f"2x={p20}"),
+                iq.parse_lens_spec(f"udc={pudc}"),
+            ]
+            rep_ok = iq.evaluate_multicam(entries)
+            self.assertTrue(rep_ok["overall_pass"], rep_ok)
+            self.assertGreaterEqual(rep_ok["multicam_score_10"], 8.5)
+            t01, t12 = rep_ok["transitions"][0], rep_ok["transitions"][1]
+            # Even with bright blue periphery on 0.5x, FOV-matched overlap must have near-zero dEV & dAWB!
+            self.assertLess(abs(t01["fov_delta_ev_lin_mean"]), 0.15)
+            self.assertLess(t01["fov_awb_chroma_norm"], 2.0)
+            self.assertEqual(t12["sharpness_step_grade"], "OPTICAL_OR_ISZ_GAIN")
+            self.assertGreaterEqual(t12["sharpness_step_ratio"], 1.50)
+
+            # 2) Break 0.5x exposure/AWB, replace 2x with blurry digital crop, add milky UDC veil -> MUST FAIL!
+            arr05 = np.array(Image.open(p05), dtype=np.float64)
+            # Darken 0.5x by ~-0.6 EV + strong warm WB shift (+18% R, -18% B)
+            lin05 = iq.srgb_to_linear(arr05 / 255.0)
+            lin05[:, :, 0] *= 0.78
+            lin05[:, :, 1] *= 0.65
+            lin05[:, :, 2] *= 0.52
+            p05_bad = tdp / "0.5x_bad.png"
+            Image.fromarray(np.clip(np.rint(_linear_to_srgb(lin05) * 255.0), 0, 255).astype(np.uint8)).save(p05_bad)
+
+            # Blurry 2x digital crop of 1x (center 256x256 upscaled to 512x512 + extra blur)
+            im10 = Image.open(p10)
+            arr20_dig = np.array(im10.crop((128, 128, 384, 384)).resize((512, 512), Image.Resampling.BILINEAR), dtype=np.float64)
+            for c in range(3):
+                arr20_dig[:, :, c] = _gauss_blur_2d(arr20_dig[:, :, c], 1.4)
+            p20_bad = tdp / "2x_digital_blur.png"
+            Image.fromarray(np.clip(np.rint(arr20_dig), 0, 255).astype(np.uint8)).save(p20_bad)
+
+            # Milky OLED veil on UDC (lift p5 to ~38)
+            arr_u = np.array(Image.open(pudc), dtype=np.float64)
+            arr_u_haze = np.clip(arr_u * 0.78 + 34.0, 0, 255).astype(np.uint8)
+            pudc_bad = tdp / "udc_haze.png"
+            Image.fromarray(arr_u_haze).save(pudc_bad)
+
+            bad_entries = [
+                iq.parse_lens_spec(f"0.5x={p05_bad}"),
+                iq.parse_lens_spec(f"1x={p10}"),
+                iq.parse_lens_spec(f"2x={p20_bad}"),
+                iq.parse_lens_spec(f"udc={pudc_bad}"),
+            ]
+            rep_bad = iq.evaluate_multicam(bad_entries)
+            self.assertFalse(rep_bad["overall_pass"])
+            f01 = " ".join(rep_bad["transitions"][0]["failures"])
+            f12 = " ".join(rep_bad["transitions"][1]["failures"])
+            fu = " ".join(rep_bad["udc_health"]["failures"])
+            self.assertIn("X_DEV", f01)
+            self.assertIn("X_AWB", f01)
+            self.assertIn("SHARPNESS_STEP_FLAT", f12)
+            self.assertIn("UDC_HAZE_VEIL", fu)
+
+    def test_14_multicam_cli_and_batch_manifest(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_mc_cli_") as td:
+            tdp = pathlib.Path(td)
+            p05, p10, p20, pudc = self._make_multicam_master_views(tdp)
+            jout = tdp / "mc.json"
+            mout = tdp / "mc.md"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--multicam",
+                    "--lens", f"0.5x={p05}",
+                    "--lens", f"1x={p10}",
+                    "--lens", f"2x={p20}",
+                    "--lens", f"udc={pudc}",
+                    "--json-out", str(jout),
+                    "--md-out", str(mout),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(json.loads(jout.read_text(encoding="utf-8"))["overall_pass"])
+            self.assertIn("FOV-Matched Rear Transitions", mout.read_text(encoding="utf-8"))
+
+            # Batch --multicam-manifest test
+            mpath = tdp / "mc_manifest.json"
+            mpath.write_text(json.dumps({
+                "scenes": [{
+                    "name": "indoor_multicam",
+                    "lenses": [
+                        {"lens": "0.5x", "path": str(p05)},
+                        {"lens": "1x", "path": str(p10)},
+                        {"lens": "2x", "path": str(p20)},
+                    ],
+                }]
+            }), encoding="utf-8")
+            rb = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--multicam-manifest", str(mpath), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
+
+    def test_15_wave_pipeline_overnight_bridge_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_wave_bridge_") as td:
+            tdp = pathlib.Path(td)
+            wave_dir = tdp / "wave_v58w6"
+            wave_dir.mkdir()
+            p05, p10, p20, pudc = self._make_multicam_master_views(wave_dir)
+            ref_1x = tdp / "stock_1x.png"
+            shutil.copy2(p10, ref_1x)
+            good_log = tdp / "cam_ok.log"
+            good_log.write_text(
+                "cam3ad: SPG4 M4 5F done rc=0 ISO=160 ADRC=1.45\n"
+                "dcam: live_frames=120 live_err=0 pd_err=0 AF dac=542\n",
+                encoding="utf-8",
+            )
+            out1 = tdp / "out_pass"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(wave_dir),
+                    "--wave-name", "v58-wave6",
+                    "--out-dir", str(out1),
+                    "--ref-1x", str(ref_1x),
+                    "--log-file", str(good_log),
+                    "--crop-size", "160",
+                    "--seed", "7",
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            v_ok = json.loads((out1 / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertTrue(v_ok["overall_pass"])
+            self.assertTrue((out1 / "eval_1x.json").exists())
+            self.assertTrue((out1 / "multicam.json").exists())
+            self.assertTrue((out1 / "blind_audit" / "blind_contact_grid.png").exists())
+            self.assertTrue((out1 / "blind_audit_SEALED_KEY.json").exists())
+
+            # Now simulate a regressed wave (dark 1x -1.0 EV + dcam live_err=3 in log) -> MUST exit 2!
+            bad_wave = tdp / "wave_v58w7_bad"
+            bad_wave.mkdir()
+            arr10 = np.array(Image.open(p10), dtype=np.float64)
+            dark10 = np.clip(np.rint(_linear_to_srgb(iq.srgb_to_linear(arr10 / 255.0) * 0.45) * 255.0), 0, 255).astype(np.uint8)
+            Image.fromarray(dark10).save(bad_wave / "1x_main.png")
+            bad_log = tdp / "cam_bad.log"
+            bad_log.write_text("dcam: live_err=3 icp timeout\n", encoding="utf-8")
+            out2 = tdp / "out_fail"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(bad_wave),
+                    "--wave-name", "v58-wave7-bad",
+                    "--out-dir", str(out2),
+                    "--ref-1x", str(ref_1x),
+                    "--baseline-json", str(out1 / "eval_1x.json"),
+                    "--log-file", str(bad_log),
+                    "--no-blind",
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            v_bad = json.loads((out2 / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertFalse(v_bad["overall_pass"])
+            gf = " ".join(v_bad["gate_failures"])
+            self.assertIn("LOG_ERRORS", gf)
+            self.assertIn("REGRESSION_DIFF_FAIL", gf)
 
 
 if __name__ == "__main__":
