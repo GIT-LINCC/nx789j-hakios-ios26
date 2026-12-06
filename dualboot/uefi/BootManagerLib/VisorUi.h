@@ -172,17 +172,30 @@ VisorUiSetDiagBadge (
   IN     BOOLEAN       LiveRepaint
   );
 
-/* Render on-demand 12-line read-only Last Boot Log diagnostic modal (zero allocations, zero writes) */
+/* Render on-demand paginated 12-line read-only Last Boot Log diagnostic modal
+ * (supports up to 3 pages x 12 lines = 36 lines, zero allocations, zero writes) */
 VOID
 VisorUiRenderLogModal (
   IN OUT VISOR_UI_CTX  *Ctx,
   IN     UINT8         Severity,
   IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        PageIdx,
+  IN     UINT32        PageCount,
+  IN     UINT32        LineBaseNum,
   IN     UINT32        LineCount,
   IN     CONST CHAR8   *LinesFlat OPTIONAL,
   IN     UINT32        LineStride,
   IN     CONST UINT8   *LineSev OPTIONAL,
-  IN     INT32         HighlightIdx
+  IN     INT32         HighlightIdx,
+  IN     BOOLEAN       Animate
+  );
+
+/* Touch hit-test inside Last Boot Log modal: -1=Prev page, +1=Next page, 0=Close */
+INT32
+VisorUiLogModalHitTest (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  PageCount
   );
 
 /* Lazily pre-bake the iOS Dark Liquid Glass scene after Frame 1 so OLED lights up faster */

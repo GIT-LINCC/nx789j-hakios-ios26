@@ -1381,31 +1381,82 @@ STATIC VOID ShowLastBootLogModal (
   OUT    BOOLEAN            *HasPendingEv
   )
 {
-  /* Strictly zero-write: renders pre-captured read-only RAMOOPS snapshot without LogRaw or I/O */
+  /* Strictly zero-write: renders pre-captured 3-page x 12-line read-only RAMOOPS
+   * snapshot without LogRaw, heap allocations, or hardware I/O. Vol+/Vol- or Prev/Next
+   * pills page through up to 36 lines; Power/ESC/Center tap closes cleanly. */
+  UINT32 CurPage   = mDiagLogView.DefaultPage;
+  UINT32 PageCount = (mDiagLogView.PageCount > 0U) ? mDiagLogView.PageCount : 1U;
+  UINT32 StartIdx  = 0U;
+  UINT32 Cnt       = 0U;
+  INT32  RelHi     = -1;
+
+  (VOID)DualBootLogViewGetPage (&mDiagLogView, CurPage, &StartIdx, &Cnt, &RelHi);
   VisorUiRenderLogModal (
     Ui,
     mDiagLogView.Severity,
     mDiagLogView.HeaderMeta,
-    mDiagLogView.LineCount,
-    &mDiagLogView.Lines[0][0],
+    CurPage,
+    PageCount,
+    StartIdx,
+    Cnt,
+    (Cnt > 0U) ? &mDiagLogView.Lines[StartIdx][0] : NULL,
     DUALBOOT_LOG_VIEW_LINE_CAP,
-    mDiagLogView.LineSev,
-    mDiagLogView.HighlightIdx
+    (Cnt > 0U) ? &mDiagLogView.LineSev[StartIdx] : NULL,
+    RelHi,
+    TRUE
     );
 
   EFI_INPUT_KEY DrainKey;
   while (PollKeyRaw (&DrainKey)) {}
-  UINT32 DummyX = 0U, DummyY = 0U;
+  UINT32 TapX = 0U, TapY = 0U;
   if (Ui->TouchReady) {
-    while (NxTouchPollTap (&DummyX, &DummyY)) {}
+    while (NxTouchPollTap (&TapX, &TapY)) {}
   }
   gBS->Stall (160000);
   while (PollKeyRaw (&DrainKey)) {}
+  DualBootInputGuardReset (&mInputGuard, NxNowUs ());
 
   for (;;) {
     EFI_INPUT_KEY K;
-    if (PollKeyRaw (&K)) break;
-    if (Ui->TouchReady && NxTouchPollTap (&DummyX, &DummyY)) break;
+    if (PollKey (&K)) {
+      if (PageCount > 1U && (K.ScanCode == SCAN_UP || K.ScanCode == SCAN_DOWN)) {
+        UINT32 NextPage = DualBootLogViewStepPage (CurPage, PageCount, (K.ScanCode == SCAN_UP) ? -1 : 1);
+        if (NextPage != CurPage) {
+          CurPage = NextPage;
+          (VOID)DualBootLogViewGetPage (&mDiagLogView, CurPage, &StartIdx, &Cnt, &RelHi);
+          VisorUiRenderLogModal (
+            Ui, mDiagLogView.Severity, mDiagLogView.HeaderMeta,
+            CurPage, PageCount, StartIdx, Cnt,
+            (Cnt > 0U) ? &mDiagLogView.Lines[StartIdx][0] : NULL,
+            DUALBOOT_LOG_VIEW_LINE_CAP,
+            (Cnt > 0U) ? &mDiagLogView.LineSev[StartIdx] : NULL,
+            RelHi, FALSE
+            );
+        }
+        continue;
+      }
+      break;
+    }
+    if (Ui->TouchReady && NxTouchPollTap (&TapX, &TapY)) {
+      INT32 Act = VisorUiLogModalHitTest (TapX, TapY, PageCount);
+      if (Act != 0) {
+        UINT32 NextPage = DualBootLogViewStepPage (CurPage, PageCount, Act);
+        if (NextPage != CurPage) {
+          CurPage = NextPage;
+          (VOID)DualBootLogViewGetPage (&mDiagLogView, CurPage, &StartIdx, &Cnt, &RelHi);
+          VisorUiRenderLogModal (
+            Ui, mDiagLogView.Severity, mDiagLogView.HeaderMeta,
+            CurPage, PageCount, StartIdx, Cnt,
+            (Cnt > 0U) ? &mDiagLogView.Lines[StartIdx][0] : NULL,
+            DUALBOOT_LOG_VIEW_LINE_CAP,
+            (Cnt > 0U) ? &mDiagLogView.LineSev[StartIdx] : NULL,
+            RelHi, FALSE
+            );
+        }
+        continue;
+      }
+      break;
+    }
     gBS->Stall (8000);
   }
 

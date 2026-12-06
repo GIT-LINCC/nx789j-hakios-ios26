@@ -226,8 +226,10 @@ typedef struct {
 } DUALBOOT_SAFE_REC_STATE;
 
 /* Zero-write pre-boot RAMOOPS / XNU panic diagnostic summary */
-#define DUALBOOT_LOG_VIEW_MAX_LINES  12U
-#define DUALBOOT_LOG_VIEW_LINE_CAP   68U
+#define DUALBOOT_LOG_VIEW_PAGE_LINES  12U
+#define DUALBOOT_LOG_VIEW_MAX_PAGES   3U
+#define DUALBOOT_LOG_VIEW_MAX_LINES   (DUALBOOT_LOG_VIEW_PAGE_LINES * DUALBOOT_LOG_VIEW_MAX_PAGES) /* 36U */
+#define DUALBOOT_LOG_VIEW_LINE_CAP    68U
 
 typedef struct {
   DB_BOOL  RamoopsValid;
@@ -249,12 +251,14 @@ typedef struct {
   char     SerialLine[208];   /* Formatted single-line zero-self-echo serial summary */
 } DUALBOOT_DIAG_SUMMARY;
 
-/* On-demand zero-write 12-line diagnostic log view for VisorUi modal overlay */
+/* On-demand zero-write 36-line (3 pages x 12 lines) diagnostic log view for VisorUi modal */
 typedef struct {
   DB_BOOL  Valid;
   DB_U8    Severity;
-  DB_U32   LineCount;         /* 0..DUALBOOT_LOG_VIEW_MAX_LINES */
+  DB_U32   LineCount;         /* 0..DUALBOOT_LOG_VIEW_MAX_LINES (36) */
   DB_U32   TotalSourceLines;
+  DB_U32   PageCount;         /* 1..DUALBOOT_LOG_VIEW_MAX_PAGES (3) */
+  DB_U32   DefaultPage;       /* 0..PageCount-1 (auto-focuses panic page or newest page) */
   DB_I32   HighlightIdx;      /* 0..LineCount-1 index of primary panic/error line, or -1 */
   char     HeaderMeta[88];
   char     Lines[DUALBOOT_LOG_VIEW_MAX_LINES][DUALBOOT_LOG_VIEW_LINE_CAP];
@@ -1760,9 +1764,10 @@ DualBootFormatLogViewHeader (
   (void)Pos;
 }
 
-/* Strictly read-only, zero-heap 12-line diagnostic window extractor over a
- * linearized RAMOOPS tail. Anchors around the last panic/error line (3 lines
- * before + anchor + up to 8 lines after), or takes the last 12 lines when clean.
+/* Strictly read-only, zero-heap 36-line (3 pages x 12 lines) diagnostic window
+ * extractor over a linearized RAMOOPS tail. When a panic/error anchor exists,
+ * captures up to 27 lines before + anchor + up to 8 lines after so DefaultPage
+ * opens directly on the crash while Vol+/Vol- browse up to 24 earlier lines.
  * Never mutates LogBuf and excludes self-echo [DualBoot-Diag] lines. */
 static inline void
 DualBootExtractLogViewRo (
@@ -1775,6 +1780,8 @@ DualBootExtractLogViewRo (
   if (ViewOut == NULL) return;
   DB_U8  *Z = (DB_U8 *)ViewOut;
   for (DB_U32 i = 0U; i < (DB_U32)sizeof (*ViewOut); i++) Z[i] = 0U;
+  ViewOut->PageCount    = 1U;
+  ViewOut->DefaultPage  = 0U;
   ViewOut->HighlightIdx = -1;
   DualBootFormatLogViewHeader (Diag, ViewOut);
   if (LogBuf == NULL || LogLen == 0U) return;
@@ -1853,7 +1860,9 @@ DualBootExtractLogViewRo (
   DB_U32  WinStart  = 0U;
   DB_U32  WinEnd    = TotalLines;
   if (AnchorOrd >= 0) {
-    WinStart = ((DB_U32)AnchorOrd > 3U) ? ((DB_U32)AnchorOrd - 3U) : 0U;
+    /* Capture up to 27 lines before anchor + anchor + up to 8 lines after (<= 36 lines total) */
+    const DB_U32  PreCtx = DUALBOOT_LOG_VIEW_MAX_LINES - 9U; /* 27 */
+    WinStart = ((DB_U32)AnchorOrd > PreCtx) ? ((DB_U32)AnchorOrd - PreCtx) : 0U;
     WinEnd   = WinStart + DUALBOOT_LOG_VIEW_MAX_LINES;
     if (WinEnd > TotalLines) {
       WinEnd   = TotalLines;
@@ -1892,6 +1901,63 @@ DualBootExtractLogViewRo (
   }
   ViewOut->LineCount = OutIdx;
   ViewOut->Valid     = (OutIdx > 0U) ? DB_TRUE : DB_FALSE;
+  ViewOut->PageCount = (OutIdx > 0U)
+                       ? ((OutIdx + DUALBOOT_LOG_VIEW_PAGE_LINES - 1U) / DUALBOOT_LOG_VIEW_PAGE_LINES)
+                       : 1U;
+  if (ViewOut->PageCount > DUALBOOT_LOG_VIEW_MAX_PAGES) {
+    ViewOut->PageCount = DUALBOOT_LOG_VIEW_MAX_PAGES;
+  }
+  if (ViewOut->HighlightIdx >= 0) {
+    DB_U32  P = (DB_U32)ViewOut->HighlightIdx / DUALBOOT_LOG_VIEW_PAGE_LINES;
+    ViewOut->DefaultPage = (P < ViewOut->PageCount) ? P : (ViewOut->PageCount - 1U);
+  } else {
+    ViewOut->DefaultPage = (ViewOut->PageCount > 0U) ? (ViewOut->PageCount - 1U) : 0U;
+  }
+}
+
+/* Compute zero-alloc 12-line slice bounds for a given page (0..PageCount-1) */
+static inline DB_BOOL
+DualBootLogViewGetPage (
+  const DUALBOOT_LOG_VIEW  *V,
+  DB_U32                   PageIdx,
+  DB_U32                   *StartIdxOut,
+  DB_U32                   *CountOut,
+  DB_I32                   *RelHighlightOut
+  )
+{
+  if (StartIdxOut != NULL)     *StartIdxOut     = 0U;
+  if (CountOut != NULL)        *CountOut        = 0U;
+  if (RelHighlightOut != NULL) *RelHighlightOut = -1;
+  if (V == NULL || !V->Valid || V->LineCount == 0U) return DB_FALSE;
+
+  DB_U32  Pages = (V->PageCount > 0U) ? V->PageCount : 1U;
+  if (PageIdx >= Pages) PageIdx = Pages - 1U;
+  DB_U32  Start = PageIdx * DUALBOOT_LOG_VIEW_PAGE_LINES;
+  if (Start >= V->LineCount) return DB_FALSE;
+  DB_U32  Rem = V->LineCount - Start;
+  DB_U32  Cnt = (Rem > DUALBOOT_LOG_VIEW_PAGE_LINES) ? DUALBOOT_LOG_VIEW_PAGE_LINES : Rem;
+
+  if (StartIdxOut != NULL) *StartIdxOut = Start;
+  if (CountOut != NULL)    *CountOut    = Cnt;
+  if (RelHighlightOut != NULL && V->HighlightIdx >= (DB_I32)Start &&
+      V->HighlightIdx < (DB_I32)(Start + Cnt)) {
+    *RelHighlightOut = V->HighlightIdx - (DB_I32)Start;
+  }
+  return DB_TRUE;
+}
+
+/* Bounded non-wrapping Vol+/Vol- page stepper (Delta = -1 older, +1 newer) */
+static inline DB_U32
+DualBootLogViewStepPage (
+  DB_U32  CurPage,
+  DB_U32  PageCount,
+  DB_I32  Delta
+  )
+{
+  if (PageCount <= 1U) return 0U;
+  if (Delta < 0) return (CurPage > 0U) ? (CurPage - 1U) : 0U;
+  if (Delta > 0) return (CurPage + 1U < PageCount) ? (CurPage + 1U) : (PageCount - 1U);
+  return (CurPage < PageCount) ? CurPage : (PageCount - 1U);
 }
 
 /* Convenience read-only entry scanning raw RAMOOPS ring into BOTH summary & 12-line view */

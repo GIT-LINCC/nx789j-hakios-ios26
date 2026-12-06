@@ -626,8 +626,8 @@ static void test_ramoops_zero_write_diag_and_badge(void) {
   printf("[PASS] zero-write RAMOOPS DBGC diagnostics, wraparound, self-echo immunity & panic badge (7 suites)\n");
 }
 
-static void test_ramoops_12line_log_view_ro(void) {
-  const uint32_t RING_SZ = 8192U;
+static void test_ramoops_36line_paged_log_view_ro(void) {
+  const uint32_t RING_SZ = 16384U;
   uint8_t *ring = (uint8_t *)malloc(RING_SZ);
   uint8_t *ref  = (uint8_t *)malloc(RING_SZ);
   uint8_t *scr  = (uint8_t *)malloc(RING_SZ);
@@ -644,57 +644,70 @@ static void test_ramoops_12line_log_view_ro(void) {
   meta.SlotA.Present = true; meta.SlotA.Successful = false; meta.SlotA.TriesRemaining = 0U;
   meta.SlotB.Present = true; meta.SlotB.Successful = true;  meta.SlotB.TriesRemaining = 7U;
 
-  /* 1. Panic-anchored 20-line wrapped DBGC ring (self-echo excluded, strict zero-write) */
-  char buf[4096];
+  /* 1. 50-line wrapped DBGC ring with panic at ordinal 35 (27 before + anchor + 8 after = 36 lines, 3 pages) */
+  char buf[8192];
   size_t p = 0;
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
-  for (int i = 1; i <= 10; i++) {
+  for (int i = 1; i <= 34; i++) {
     p += (size_t)snprintf(buf + p, sizeof(buf) - p, "ctx-line-%02d ok\n", i);
   }
   /* Inject self-echo [DualBoot-Diag] line right before panic: MUST be excluded from view! */
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "[DualBoot-Diag] ro=1 dbgc=1 size=9 prev=0 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U\n");
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "== PANIC: AMFI: No PMGR?\x02 ==\n");
-  for (int i = 12; i <= 20; i++) {
+  for (int i = 36; i <= 49; i++) {
     p += (size_t)snprintf(buf + p, sizeof(buf) - p, "after-line-%02d trace\n", i);
   }
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\nDXE current\n");
 
-  build_dbgc_ring(ring, RING_SZ, buf, (RING_SZ - 12U) - 180U);
+  build_dbgc_ring(ring, RING_SZ, buf, (RING_SZ - 12U) - 240U);
   memcpy(ref, ring, RING_SZ);
   assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
   assert(memcmp(ring, ref, RING_SZ) == 0); /* STRICT ZERO-WRITE PROOF */
   DualBootFinalizeDiagSummary(&diag, &tel, &meta);
   DualBootFormatLogViewHeader(&diag, &view);
 
-  assert(view.Valid && view.LineCount == 12U);
-  assert(view.HighlightIdx == 3);
-  assert(view.LineSev[3] == DB_DIAG_SEV_PANIC);
-  assert(strstr(view.Lines[0], "ctx-line-08") != NULL);
-  assert(strstr(view.Lines[3], "AMFI: No PMGR?") != NULL);
-  assert(strstr(view.Lines[11], "after-line-19") != NULL);
+  assert(view.Valid && view.LineCount == 36U && view.PageCount == 3U);
+  assert(view.HighlightIdx == 27 && view.DefaultPage == 2U);
+  assert(view.LineSev[27] == DB_DIAG_SEV_PANIC);
+  assert(strstr(view.Lines[0],  "ctx-line-08") != NULL);
+  assert(strstr(view.Lines[27], "AMFI: No PMGR?") != NULL);
+  assert(strstr(view.Lines[35], "after-line-43") != NULL);
   assert(strstr(view.HeaderMeta, "XNU PANIC") != NULL);
   assert(strstr(view.HeaderMeta, "SLOT A TRY=0") != NULL);
   for (uint32_t i = 0; i < view.LineCount; i++) {
     assert(strstr(view.Lines[i], "[DualBoot-Diag]") == NULL);
   }
 
-  /* 2. Panic at the very last line of 18-line log -> pulls 11 prior context lines to fill 12 */
+  /* Verify 3-page slicing & bounded Vol+/Vol- stepping */
+  uint32_t st = 0, cnt = 0;
+  int32_t rel_hi = -1;
+  assert(DualBootLogViewGetPage(&view, 0U, &st, &cnt, &rel_hi) && st == 0U && cnt == 12U && rel_hi == -1);
+  assert(DualBootLogViewGetPage(&view, 1U, &st, &cnt, &rel_hi) && st == 12U && cnt == 12U && rel_hi == -1);
+  assert(DualBootLogViewGetPage(&view, 2U, &st, &cnt, &rel_hi) && st == 24U && cnt == 12U && rel_hi == 3);
+  assert(DualBootLogViewStepPage(0U, 3U, -1) == 0U);
+  assert(DualBootLogViewStepPage(0U, 3U,  1) == 1U);
+  assert(DualBootLogViewStepPage(1U, 3U,  1) == 2U);
+  assert(DualBootLogViewStepPage(2U, 3U,  1) == 2U);
+  assert(DualBootLogViewStepPage(2U, 3U, -1) == 1U);
+
+  /* 2. Panic at the very last line of 45-line log -> fills 36 lines, HighlightIdx=35, DefaultPage=2 */
   p = 0;
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
-  for (int i = 1; i <= 16; i++) {
+  for (int i = 1; i <= 43; i++) {
     p += (size_t)snprintf(buf + p, sizeof(buf) - p, "pre-%02d\n", i);
   }
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "panic(cpu 0 caller 0x1234): tail crash\n");
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
   build_dbgc_ring(ring, RING_SZ, buf, 64U);
   assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
-  assert(view.Valid && view.LineCount == 12U && view.HighlightIdx == 11);
-  assert(strstr(view.Lines[11], "tail crash") != NULL);
+  assert(view.Valid && view.LineCount == 36U && view.PageCount == 3U && view.HighlightIdx == 35 && view.DefaultPage == 2U);
+  assert(DualBootLogViewGetPage(&view, 2U, &st, &cnt, &rel_hi) && st == 24U && cnt == 12U && rel_hi == 11);
+  assert(strstr(view.Lines[35], "tail crash") != NULL);
 
-  /* 3. Clean 25-line previous boot -> takes exact last 12 lines */
+  /* 3. Clean 40-line previous boot -> takes exact last 36 lines (3 pages, opens on newest page 2) */
   p = 0;
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
-  for (int i = 1; i <= 24; i++) {
+  for (int i = 1; i <= 39; i++) {
     p += (size_t)snprintf(buf + p, sizeof(buf) - p, "clean-line-%02d\n", i);
   }
   p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
@@ -703,28 +716,43 @@ static void test_ramoops_12line_log_view_ro(void) {
   assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
   DualBootFinalizeDiagSummary(&diag, &tel, &meta);
   DualBootFormatLogViewHeader(&diag, &view);
-  assert(view.Valid && view.LineCount == 12U && view.HighlightIdx == -1);
-  assert(strstr(view.Lines[0], "clean-line-13") != NULL);
-  assert(strstr(view.Lines[11], "clean-line-24") != NULL);
+  assert(view.Valid && view.LineCount == 36U && view.PageCount == 3U && view.DefaultPage == 2U && view.HighlightIdx == -1);
+  assert(strstr(view.Lines[0],  "clean-line-04") != NULL);
+  assert(strstr(view.Lines[35], "clean-line-39") != NULL);
   assert(strstr(view.HeaderMeta, "CLEAN") != NULL);
   assert(strstr(view.HeaderMeta, "ZERO-WRITE") != NULL);
 
-  /* 4. Cold boot fallback -> shows current boot lines so modal is never blank */
+  /* 4. Partial 2-page log (15 lines -> Page 0 has 12 lines, Page 1 has 3 lines) */
+  p = 0;
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  for (int i = 1; i <= 14; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "mid-%02d\n", i);
+  }
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  build_dbgc_ring(ring, RING_SZ, buf, 0U);
+  assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  assert(view.Valid && view.LineCount == 15U && view.PageCount == 2U && view.DefaultPage == 1U);
+  assert(DualBootLogViewGetPage(&view, 0U, &st, &cnt, &rel_hi) && st == 0U && cnt == 12U);
+  assert(DualBootLogViewGetPage(&view, 1U, &st, &cnt, &rel_hi) && st == 12U && cnt == 3U);
+
+  /* 5. Cold boot fallback -> shows current boot lines so modal is never blank */
   const char *cold = "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\nUEFI init 1\nUEFI init 2\nUEFI init 3\n";
   build_dbgc_ring(ring, RING_SZ, cold, 0U);
   assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
-  assert(view.Valid && view.LineCount == 4U && strstr(view.Lines[0], "[DB_SHIM]") != NULL);
+  assert(view.Valid && view.LineCount == 4U && view.PageCount == 1U && view.DefaultPage == 0U);
+  assert(strstr(view.Lines[0], "[DB_SHIM]") != NULL);
 
-  /* 5. Corrupt DBGC -> safe empty view */
+  /* 6. Corrupt DBGC -> safe empty view */
   ring[0] ^= 0xFFU;
   assert(!DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
-  assert(!view.Valid && view.LineCount == 0U && view.HighlightIdx == -1);
+  assert(!view.Valid && view.LineCount == 0U && view.PageCount == 1U && view.HighlightIdx == -1);
+  assert(!DualBootLogViewGetPage(&view, 0U, &st, &cnt, &rel_hi));
   assert(strstr(view.HeaderMeta, "NO VALID DBGC") != NULL);
 
   free(ring);
   free(ref);
   free(scr);
-  printf("[PASS] on-demand zero-write 12-line RAMOOPS log view extractor (5 suites)\n");
+  printf("[PASS] on-demand zero-write 36-line 3-page RAMOOPS log view & Vol+/- paging (6 suites)\n");
 }
 
 int main(void) {
@@ -734,7 +762,7 @@ int main(void) {
   test_smem_battery_slot_gpt_and_telemetry();
   test_input_debounce_and_safe_recovery();
   test_ramoops_zero_write_diag_and_badge();
-  test_ramoops_12line_log_view_ro();
+  test_ramoops_36line_paged_log_view_ro();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
 }
@@ -999,7 +1027,103 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r7.returncode != 0 and "Refusing --serial-port in --offline" in r7.stderr
 
-    print("[PASS] verify_v10_slot_a.py offline image/FD/stock/DBGC/chunked-replay/schema-check & live-refusal tests")
+        # 8. Valid --vendor-boot-a (VNDRBOOT + XNUP + AArch64 PE loader.efi) & --handoff-bin cross-check -> PASS
+        def make_vendor_boot_a(entries_spec: list[tuple[str, bytes]]) -> bytes:
+            vb_hdr = bytearray(4096)
+            vb_hdr[0:8] = b"VNDRBOOT"
+            struct.pack_into("<II", vb_hdr, 8, 4, 4096)
+            struct.pack_into("<I", vb_hdr, 8 + 20 + 2048 + 4 + 16, 2128)  # header_size @ 2096
+            body = bytearray()
+            for nm, payload in entries_spec:
+                body += struct.pack("<16sII", nm.encode("ascii").ljust(16, b"\x00"), len(payload), 0)
+                body += payload
+                pad = (16 - (len(payload) % 16)) % 16
+                body += b"\x00" * pad
+            body += b"\x00" * 24  # terminator entry
+            xnup = struct.pack("<II", 0x50554E58, len(body)) + body
+            return bytes(vb_hdr) + bytes(xnup)
+
+        fake_loader = bytearray(256)
+        fake_loader[0:2] = b"MZ"
+        struct.pack_into("<I", fake_loader, 0x3C, 0x80)
+        fake_loader[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", fake_loader, 0x84, 0xAA64)  # IMAGE_FILE_MACHINE_ARM64
+        vba_path = tmp / "vendor_boot_a.img"
+        vba_path.write_bytes(make_vendor_boot_a([
+            ("loader.efi", bytes(fake_loader)),
+            ("kernel", b"SYNTH_XNU_MACHO" * 8),
+            ("devicetree", b"SYNTH_ADT" * 4),
+        ]))
+
+        def make_handoff_bin(fdt_pa: int, and_bytes: int, and_img_sz: int, flip_csum: bool = False) -> bytes:
+            f7 = (0x395646484244584E, fdt_pa, 0xA8000000, 0x400000, and_bytes, and_img_sz, 0x100000)
+            mask = (1 << 64) - 1
+            acc = 0x9E3779B97F4A7C15
+            for x in f7:
+                acc = ((acc ^ x) * 0xBF58476D1CE4E5B9) & mask
+                acc ^= (acc >> 31)
+            if flip_csum:
+                acc ^= 1
+            return struct.pack("<8Q", *f7, acc)
+
+        hf_path = tmp / "handoff_valid.bin"
+        hf_path.write_bytes(make_handoff_bin(0xAB000000, len(kern), 0x20000))
+        both_json = tmp / "both_slot_a.json"
+        r8 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(db_path),
+                "--vendor-boot-a", str(vba_path),
+                "--handoff-bin", str(hf_path),
+                "--json-out", str(both_json),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r8.stdout
+        bv = json.loads(both_json.read_text(encoding="utf-8"))
+        assert bv["ok"] is True
+        assert bv["vendor_boot_a_audit"]["ok"] is True
+        assert bv["vendor_boot_a_audit"]["loader_efi"]["pe_machine"] == "0xaa64"
+        assert bv["handoff_audit"]["ok"] is True
+
+        # 9. Negative --vendor-boot-a tests: missing loader.efi & non-AArch64 PE machine MUST fail
+        bad_vba1 = tmp / "vba_no_loader.img"
+        bad_vba1.write_bytes(make_vendor_boot_a([("kernel", b"XNU" * 16)]))
+        r9a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--vendor-boot-a", str(bad_vba1)],
+            capture_output=True, text=True,
+        )
+        assert r9a.returncode != 0 and "missing required 'loader.efi'" in r9a.stderr
+
+        bad_loader = bytearray(fake_loader)
+        struct.pack_into("<H", bad_loader, 0x84, 0x8664)  # x86_64 machine -> reject!
+        bad_vba2 = tmp / "vba_x86_loader.img"
+        bad_vba2.write_bytes(make_vendor_boot_a([("loader.efi", bytes(bad_loader))]))
+        r9b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--vendor-boot-a", str(bad_vba2)],
+            capture_output=True, text=True,
+        )
+        assert r9b.returncode != 0 and "0xaa64" in r9b.stderr.lower()
+
+        # 10. Negative --handoff-bin tests: corrupted checksum & FDT-overlaps-kernel MUST fail
+        bad_hf1 = tmp / "handoff_bad_csum.bin"
+        bad_hf1.write_bytes(make_handoff_bin(0xAB000000, len(kern), 0x20000, flip_csum=True))
+        r10a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--handoff-bin", str(bad_hf1)],
+            capture_output=True, text=True,
+        )
+        assert r10a.returncode != 0 and "checksum mismatch" in r10a.stderr
+
+        bad_hf2 = tmp / "handoff_overlap_fdt.bin"
+        bad_hf2.write_bytes(make_handoff_bin(0xA8010000, len(kern), 0x20000))
+        r10b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--handoff-bin", str(bad_hf2)],
+            capture_output=True, text=True,
+        )
+        assert r10b.returncode != 0 and "overlaps relocated Android kernel" in r10b.stderr
+
+    print("[PASS] verify_v10_slot_a.py offline image/FD/stock/vendor_boot_a-XNUP/handoff/DBGC/chunked-replay & refusal tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -1068,9 +1192,10 @@ def main() -> int:
         assert b"Safe Android (Warm)" in raw, "Missing Safe Android (Warm) entry in BdsDxe.efi!"
         assert b"[DualBoot-Diag] ro=1" in raw, "Missing zero-write [DualBoot-Diag] serial summary in BdsDxe.efi!"
         assert b"XNU PANIC (A TRY=0)" in raw, "Missing XNU panic/tries==0 diagnostic badge in BdsDxe.efi!"
-        assert b"Last Boot Log (RO)" in raw, "Missing on-demand 12-line Last Boot Log (RO) modal in BdsDxe.efi!"
+        assert b"Last Boot Log (RO)" in raw, "Missing on-demand 36-line Last Boot Log (RO) modal in BdsDxe.efi!"
         assert b"ZERO-WRITE" in raw, "Missing ZERO-WRITE header label in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], panic badge, 12-line RO modal, Safe Android, FP_ARITH=0")
+        assert b"PAGE %u/%u (VOL+/-)" in raw, "Missing 3-page Vol+/- paging header in BdsDxe.efi!"
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], panic badge, 3-page RO modal, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0

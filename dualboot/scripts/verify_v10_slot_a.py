@@ -50,9 +50,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 ANDROID_MAGIC = b"ANDROID!"
+VNDRBOOT_MAGIC = b"VNDRBOOT"
+XNUP_MAGIC = 0x50554E58  # "XNUP" LE
+XNUP_MAX_SIZE = 0x10000000
 ARM64_IMAGE_MAGIC = b"ARM\x64"
 DBGC_MAGIC = b"DBGC"
-HANDOFF_MAGIC_BYTES = struct.pack("<Q", 0x395646484244584E)  # "NXDBHFV9"
+HANDOFF_MAGIC_U64 = 0x395646484244584E  # "NXDBHFV9"
+HANDOFF_SEED_U64 = 0x9E3779B97F4A7C15
+HANDOFF_MUL_U64 = 0xBF58476D1CE4E5B9
+HANDOFF_MAGIC_BYTES = struct.pack("<Q", HANDOFF_MAGIC_U64)
+TRAMPOLINE_PA = 0xA75FE000
+TRAMPOLINE_SIZE = 0x1000
 PAGE_SIZE = 4096
 FD_OFFSET = 0x1000
 FD_SIZE = 0x300000
@@ -317,6 +325,211 @@ def verify_boot_image(
                     )
                 if not res["stock_match"]["avb_match"]:
                     errors.append("AVB0/AVBf footer mismatch vs --stock-boot")
+
+    res["ok"] = len(errors) == 0
+    return res
+
+
+def _handoff_checksum(fields_7: Tuple[int, ...]) -> int:
+    """Exact 64-bit avalanche hash matching BootShim.Dualboot.S & DualBootHandoff.h."""
+    mask = (1 << 64) - 1
+    acc = HANDOFF_SEED_U64
+    for v in fields_7:
+        acc = ((acc ^ (v & mask)) * HANDOFF_MUL_U64) & mask
+        acc ^= (acc >> 31)
+    return acc & mask
+
+
+def _ranges_overlap(a0: int, alen: int, b0: int, blen: int) -> bool:
+    if alen <= 0 or blen <= 0:
+        return False
+    return (a0 < b0 + blen) and (b0 < a0 + alen)
+
+
+def verify_handoff_snapshot(
+    handoff_path: Path,
+    image_audit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Offline validator for a 64-byte DUALBOOT_HANDOFF (0xA75FF800) binary snapshot."""
+    errors: List[str] = []
+    if not handoff_path.is_file():
+        return {"ok": False, "errors": [f"Handoff snapshot file not found: {handoff_path}"]}
+
+    raw = handoff_path.read_bytes()
+    res: Dict[str, Any] = {
+        "ok": False,
+        "handoff_path": str(handoff_path),
+        "bytes": len(raw),
+        "sha256": sha256_bytes(raw),
+        "errors": errors,
+    }
+    if len(raw) < 64:
+        errors.append(f"Handoff snapshot too small: {len(raw)} B < 64 B")
+        return res
+
+    fields = struct.unpack_from("<8Q", raw, 0)
+    magic, fdt_pa, shim_pa, and_off, and_bytes, and_img_sz, fdt_sz, csum = fields
+    exp_csum = _handoff_checksum(fields[:7])
+    res["fields"] = {
+        "magic": f"{magic:#018x}",
+        "fdt_pa": f"{fdt_pa:#x}",
+        "shim_head_pa": f"{shim_pa:#x}",
+        "android_offset": f"{and_off:#x}",
+        "android_bytes": and_bytes,
+        "android_image_size": f"{and_img_sz:#x}",
+        "fdt_total_size": fdt_sz,
+        "checksum": f"{csum:#018x}",
+        "expected_checksum": f"{exp_csum:#018x}",
+    }
+
+    if magic != HANDOFF_MAGIC_U64:
+        errors.append(f"Bad handoff magic: {magic:#018x} != {HANDOFF_MAGIC_U64:#018x}")
+    if csum != exp_csum:
+        errors.append(f"Handoff checksum mismatch: {csum:#018x} != {exp_csum:#018x}")
+    if fdt_pa < 0x80000000 or fdt_pa >= 0xFFE00000 or (fdt_pa & 3) != 0:
+        errors.append(f"Invalid fdt_pa: {fdt_pa:#x}")
+    if fdt_sz < 0x40 or fdt_sz > 0x200000:
+        errors.append(f"Invalid fdt_total_size: {fdt_sz} B (expected 64..2097152)")
+    if shim_pa < 0x80000000 or shim_pa >= 0xFFE00000:
+        errors.append(f"Invalid shim_head_pa: {shim_pa:#x}")
+    if and_off < 0x301000 or and_off > 0x04000000:
+        errors.append(f"Invalid android_offset: {and_off:#x}")
+    if and_bytes < 0x1000 or and_bytes > 0x08000000:
+        errors.append(f"Invalid android_bytes: {and_bytes}")
+    copy_bytes = align_up(and_bytes, 16)
+    if and_img_sz < copy_bytes or ANDROID_TARGET_PA + and_img_sz > KERNEL_WIN_END:
+        errors.append(
+            f"Invalid android_image_size ({and_img_sz:#x}) for copy_bytes={copy_bytes} within [0xA8000000,0xB8000000)"
+        )
+    if _ranges_overlap(fdt_pa, fdt_sz, ANDROID_TARGET_PA, and_img_sz):
+        errors.append("FDT overlaps relocated Android kernel target range [0xA8000000, +image_size)")
+    if _ranges_overlap(fdt_pa, fdt_sz, TRAMPOLINE_PA, TRAMPOLINE_SIZE):
+        errors.append("FDT overlaps PIC trampoline page 0xA75FE000")
+
+    if image_audit and image_audit.get("ok") and "android_kernel" in image_audit:
+        ak = image_audit["android_kernel"]
+        if ak["bytes"] != and_bytes:
+            errors.append(f"Handoff android_bytes ({and_bytes}) != image embedded kernel ({ak['bytes']})")
+        exp_img_sz = align_up(max(ak["image_size"], ak["bytes"]), 0x10000)
+        if exp_img_sz != and_img_sz:
+            errors.append(f"Handoff android_image_size ({and_img_sz:#x}) != image aligned image_size ({exp_img_sz:#x})")
+
+    res["ok"] = len(errors) == 0
+    return res
+
+
+def verify_vendor_boot_a_xnup(vendor_boot_path: Path) -> Dict[str, Any]:
+    """Offline validator for NX789J Slot-A vendor_boot_a.img VNDRBOOT + XNUP payload.
+
+    Mirrors XnuLoader.c:LoadXnupFromLun4VendorBootA() and DualBootToIos() verbatim:
+      - Verifies <= 96 MiB partition limit & VNDRBOOT header (v3/v4, page_size, header_size @ 2096)
+      - Verifies XNU_PAYLOAD_HEADER ('XNUP', bounded size) at page-aligned ramdisk offset
+      - Walks all 16B-aligned XNU_PAYLOAD_ENTRY records & verifies PE/COFF AArch64 loader.efi
+    """
+    errors: List[str] = []
+    if not vendor_boot_path.is_file():
+        return {"ok": False, "errors": [f"vendor_boot_a file not found: {vendor_boot_path}"]}
+
+    img = vendor_boot_path.read_bytes()
+    res: Dict[str, Any] = {
+        "ok": False,
+        "vendor_boot_path": str(vendor_boot_path),
+        "bytes": len(img),
+        "sha256": sha256_bytes(img),
+        "entries": [],
+        "errors": errors,
+    }
+
+    if len(img) > BOOT_A_MAX_BYTES:
+        errors.append(f"vendor_boot_a ({len(img)} B) exceeds 96 MiB partition limit ({BOOT_A_MAX_BYTES} B)")
+        return res
+    if len(img) < 4096 or img[:8] != VNDRBOOT_MAGIC:
+        errors.append(f"Invalid VNDRBOOT magic or truncated file (magic={img[:8]!r})")
+        return res
+
+    hdr_ver, page_sz = struct.unpack_from("<II", img, 8)
+    hdr_sz = struct.unpack_from("<I", img, 8 + 20 + 2048 + 4 + 16)[0]  # exact offset 2096
+    if hdr_ver not in (3, 4):
+        errors.append(f"Unsupported VNDRBOOT header_version={hdr_ver} (expected 3 or 4)")
+    if page_sz == 0:
+        page_sz = 4096
+    if page_sz < 2048 or page_sz > 65536 or (page_sz & (page_sz - 1)) != 0:
+        errors.append(f"Invalid VNDRBOOT page_size={page_sz}")
+        return res
+
+    ram_lba_off = max(1, align_up(hdr_sz, page_sz) // 4096)
+    xnup_off = ram_lba_off * 4096
+    res["vndrboot"] = {
+        "header_version": hdr_ver,
+        "page_size": page_sz,
+        "header_size": hdr_sz,
+        "xnup_offset": xnup_off,
+    }
+    if xnup_off + 8 > len(img):
+        errors.append(f"Truncated VNDRBOOT: xnup_offset={xnup_off:#x} past EOF ({len(img):#x})")
+        return res
+
+    x_magic, x_size = struct.unpack_from("<II", img, xnup_off)
+    res["xnup"] = {
+        "magic": img[xnup_off : xnup_off + 4].decode("ascii", errors="replace"),
+        "size": x_size,
+    }
+    if x_magic != XNUP_MAGIC:
+        errors.append(f"Invalid XNUP magic at {xnup_off:#x}: {x_magic:#010x} != {XNUP_MAGIC:#010x}")
+        return res
+    if x_size == 0 or x_size > XNUP_MAX_SIZE - 8:
+        errors.append(f"Invalid XNUP payload size: {x_size}")
+        return res
+    if xnup_off + 8 + x_size > len(img):
+        errors.append(f"Truncated XNUP payload: {xnup_off + 8 + x_size} B > file size {len(img)} B")
+        return res
+
+    cursor = xnup_off + 8
+    end = cursor + x_size
+    entries: List[Dict[str, Any]] = []
+    loader_info: Optional[Dict[str, Any]] = None
+
+    while cursor + 24 <= end:
+        raw_name, ent_size, _resv = struct.unpack_from("<16sII", img, cursor)
+        if raw_name[0] == 0:
+            break
+        nul = raw_name.find(b"\x00")
+        name_bytes = raw_name if nul < 0 else raw_name[:nul]
+        if not name_bytes or any(b < 0x20 or b > 0x7E for b in name_bytes):
+            errors.append(f"Corrupt XNUP entry name at offset {cursor:#x}")
+            break
+        name = name_bytes.decode("ascii")
+        data_start = cursor + 24
+        data_end = data_start + ent_size
+        if data_end > end:
+            errors.append(f"XNUP entry {name!r} overflows payload ({data_end} > {end})")
+            break
+        ent_data = img[data_start:data_end]
+        ent_rec: Dict[str, Any] = {"name": name, "size": ent_size, "sha256": sha256_bytes(ent_data)}
+        if name == "loader.efi":
+            is_mz = len(ent_data) >= 64 and ent_data[:2] == b"MZ"
+            pe_machine: Optional[int] = None
+            if is_mz:
+                pe_off = struct.unpack_from("<I", ent_data, 0x3C)[0]
+                if pe_off + 6 <= len(ent_data) and ent_data[pe_off : pe_off + 4] == b"PE\x00\x00":
+                    pe_machine = struct.unpack_from("<H", ent_data, pe_off + 4)[0]
+            ent_rec["pe_mz"] = is_mz
+            ent_rec["pe_machine"] = f"{pe_machine:#06x}" if pe_machine is not None else None
+            if not is_mz:
+                errors.append("XNUP loader.efi missing PE/COFF 'MZ' header")
+            elif pe_machine is not None and pe_machine != 0xAA64:
+                errors.append(f"XNUP loader.efi PE machine mismatch: {pe_machine:#06x} != 0xAA64 (AArch64)")
+            loader_info = ent_rec
+        entries.append(ent_rec)
+        cursor = data_start + align_up(ent_size, 16)
+        if len(entries) > 64:
+            errors.append("Excessive XNUP entries (>64)")
+            break
+
+    res["entries"] = entries
+    res["loader_efi"] = loader_info
+    if loader_info is None:
+        errors.append("XNUP payload missing required 'loader.efi' entry")
 
     res["ok"] = len(errors) == 0
     return res
@@ -1023,6 +1236,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--image", type=Path, default=None, help="Path to built dualboot_v10_boot.img")
     ap.add_argument("--uefi-fd", type=Path, default=None, help="Optional SILICIUM_UEFI_DUALBOOT_v10.fd for exact match")
     ap.add_argument("--stock-boot", type=Path, default=None, help="Optional stock boot_b.img for GKI kernel/AVB match")
+    ap.add_argument(
+        "--vendor-boot-a",
+        type=Path,
+        default=None,
+        help="Optional Slot-A vendor_boot_a.img for offline VNDRBOOT + XNUP + AArch64 loader.efi preflight",
+    )
+    ap.add_argument(
+        "--handoff-bin",
+        type=Path,
+        default=None,
+        help="Optional 64-byte DUALBOOT_HANDOFF (0xA75FF800) binary snapshot for checksum/bounds preflight",
+    )
     ap.add_argument("--serial-log", type=Path, default=None, help="Optional captured serial/UEFI text log to analyze")
     ap.add_argument("--ramoops-bin", type=Path, default=None, help="Optional raw 0xE4A00000 DBGC or pstore dump to analyze")
     ap.add_argument(
@@ -1069,6 +1294,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         img_res = verify_boot_image(args.image, uefi_fd_path=args.uefi_fd, stock_boot_path=args.stock_boot)
         report["image_audit"] = img_res
         if not img_res["ok"]:
+            report["ok"] = False
+
+    if args.vendor_boot_a is not None:
+        vb_res = verify_vendor_boot_a_xnup(args.vendor_boot_a)
+        report["vendor_boot_a_audit"] = vb_res
+        if not vb_res["ok"]:
+            report["ok"] = False
+
+    if args.handoff_bin is not None:
+        hf_res = verify_handoff_snapshot(args.handoff_bin, image_audit=report.get("image_audit"))
+        report["handoff_audit"] = hf_res
+        if not hf_res["ok"]:
             report["ok"] = False
 
     if not args.skip_safety_audit:
@@ -1141,6 +1378,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(
             f"[verify-v10] offline checks passed "
             f"(image={'ok' if 'image_audit' in report else 'skip'}, "
+            f"vendor_boot_a={'ok' if 'vendor_boot_a_audit' in report else 'skip'}, "
+            f"handoff={'ok' if 'handoff_audit' in report else 'skip'}, "
             f"safety={'ok' if 'safety_audit' in report else 'skip'}, "
             f"log={'ok' if 'log_audit' in report else 'skip'})",
             flush=True,

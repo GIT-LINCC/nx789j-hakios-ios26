@@ -2243,19 +2243,39 @@ VisorUiSetDiagBadge (
   }
 }
 
+INT32
+VisorUiLogModalHitTest (
+  IN UINT32  X,
+  IN UINT32  Y,
+  IN UINT32  PageCount
+  )
+{
+  if (PageCount > 1U && Y >= 1950U && Y <= 2130U) {
+    if (X >= 60U && X <= 296U) return -1;
+    if (X >= 920U && X <= 1156U) return 1;
+  }
+  return 0;
+}
+
 VOID
 VisorUiRenderLogModal (
   IN OUT VISOR_UI_CTX  *Ctx,
   IN     UINT8         Severity,
   IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        PageIdx,
+  IN     UINT32        PageCount,
+  IN     UINT32        LineBaseNum,
   IN     UINT32        LineCount,
   IN     CONST CHAR8   *LinesFlat OPTIONAL,
   IN     UINT32        LineStride,
   IN     CONST UINT8   *LineSev OPTIONAL,
-  IN     INT32         HighlightIdx
+  IN     INT32         HighlightIdx,
+  IN     BOOLEAN       Animate
   )
 {
   if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  if (PageCount == 0U) PageCount = 1U;
+  if (PageIdx >= PageCount) PageIdx = PageCount - 1U;
   UINT32 W = Ctx->Width, H = Ctx->Height;
   UINTN  FbBytes = (UINTN)W * H * sizeof (UINT32);
   CONST M3_PALETTE *P = (Severity >= 2U) ? &mPalRed : ((Severity == 1U) ? &mPalAmber : &mPalBlue);
@@ -2270,8 +2290,15 @@ VisorUiRenderLogModal (
   StrokeRoundRectBuf (Buf, W, H, Mx, My, Mw, Mh, Mr, 2, P->Primary, 175);
 
   /* Header section */
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "ZERO-WRITE  \xB7  0xE4A00000 DBGC  \xB7  READ-ONLY",
-                       Mx, Mw, My + 52, P->Primary, 21, 235);
+  CHAR8 SubBanner[96];
+  if (PageCount > 1U) {
+    AsciiSPrint (SubBanner, sizeof (SubBanner),
+                 "ZERO-WRITE  \xB7  0xE4A00000 DBGC  \xB7  PAGE %u/%u (VOL+/-)",
+                 PageIdx + 1U, PageCount);
+  } else {
+    AsciiStrCpyS (SubBanner, sizeof (SubBanner), "ZERO-WRITE  \xB7  0xE4A00000 DBGC  \xB7  READ-ONLY");
+  }
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, SubBanner, Mx, Mw, My + 52, P->Primary, 21, 235);
   DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Last Boot Log (RO)",
                        Mx, Mw, My + 96, P->OnSurface, 64, 255);
   if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
@@ -2316,7 +2343,7 @@ VisorUiRenderLogModal (
       }
 
       CHAR8 NumBuf[8];
-      AsciiSPrint (NumBuf, sizeof (NumBuf), "%02u", i + 1U);
+      AsciiSPrint (NumBuf, sizeof (NumBuf), "%02u", LineBaseNum + i + 1U);
       VCOL NumCol = IsHi ? P->Primary : P->Outline;
       DrawTextBuf (Ctx, Buf, &gVisorFontMono, NumBuf, Tx + 36, Ry + 32, NumCol, 20, 220);
 
@@ -2339,13 +2366,31 @@ VisorUiRenderLogModal (
     }
   }
 
-  /* 4. Bottom Dismiss Pill */
-  INT32 Bx = (INT32)W / 2 - 280, By = My + Mh - 170, Bw = 560, Bh = 104;
-  FillRoundRectBuf   (Buf, W, H, Bx, By, Bw, Bh, 52, P->PrimaryCont, 255);
-  StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
+  /* 4. Bottom Action Row: optional Prev/Next paging pills + Center Close pill */
+  INT32 By = My + Mh - 170, Bh = 104;
+  if (PageCount > 1U) {
+    BOOLEAN HasPrev = (PageIdx > 0U);
+    BOOLEAN HasNext = (PageIdx + 1U < PageCount);
 
-  if (Ctx->FromBuf != NULL) {
+    FillRoundRectBuf   (Buf, W, H, 92, By, 184, Bh, 52, P->SurfContHigh, HasPrev ? 255 : 130);
+    StrokeRoundRectBuf (Buf, W, H, 92, By, 184, Bh, 52, 2, HasPrev ? P->Primary : P->OutlineVar, HasPrev ? 200 : 120);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "< Prev", 92, 184, By + 38, HasPrev ? P->OnSurface : P->Outline, 24, HasPrev ? 245 : 140);
+
+    FillRoundRectBuf   (Buf, W, H, 308, By, 600, Bh, 52, P->PrimaryCont, 255);
+    StrokeRoundRectBuf (Buf, W, H, 308, By, 600, Bh, 52, 2, P->Primary, 210);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (POWER / TAP)", 308, 600, By + 32, P->OnPrimaryCont, 33, 255);
+
+    FillRoundRectBuf   (Buf, W, H, 940, By, 184, Bh, 52, P->SurfContHigh, HasNext ? 255 : 130);
+    StrokeRoundRectBuf (Buf, W, H, 940, By, 184, Bh, 52, 2, HasNext ? P->Primary : P->OutlineVar, HasNext ? 200 : 120);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "Next >", 940, 184, By + 38, HasNext ? P->OnSurface : P->Outline, 24, HasNext ? 245 : 140);
+  } else {
+    INT32 Bx = (INT32)W / 2 - 280, Bw = 560;
+    FillRoundRectBuf   (Buf, W, H, Bx, By, Bw, Bh, 52, P->PrimaryCont, 255);
+    StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
+  }
+
+  if (Animate && Ctx->FromBuf != NULL) {
     CopyMem (Ctx->FromBuf, Ctx->BackBuf, FbBytes);
     (VOID)PresentMorph120 (Ctx, Ctx->FromBuf, Buf, NULL, NULL);
   } else {
