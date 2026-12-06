@@ -540,10 +540,230 @@ test_udc_rmmug_stock_spec(void)
 	free(y_day); free(y_dark); free(y_420v);
 }
 
+/* ---- 3E: Zero-HTP Stock global_contrast_raw_cpu_func (gamma=2.2 RAW CLAHE + 0% WB drift) ---- */
+static void
+test_udc_global_contrast_raw_and_wb_invariance(void)
+{
+	const uint32_t W = 192u, H = 144u;
+	uint16_t *raw = calloc((size_t)W * H, sizeof(uint16_t));
+	uint16_t *raw_roi = calloc((size_t)W * H, sizeof(uint16_t));
+	float *gmap = calloc((size_t)(W / 2u) * (H / 2u), sizeof(float));
+	float *gmap_roi = calloc((size_t)(W / 2u) * (H / 2u), sizeof(float));
+	assert(raw && raw_roi && gmap && gmap_roi);
+
+	/* Synthesize hazy low-contrast OV16A1Q GBRG (bayer=2, BL=64, WL=1023) frame with distinct
+	 * warm-colored shadow (left) & mid-bright subject (right) to verify WB ratio invariance. */
+	for (uint32_t qy = 0u; qy < H / 2u; qy++) {
+		for (uint32_t qx = 0u; qx < W / 2u; qx++) {
+			float base = (qx < W / 4u) ? (120.0f + (float)(qy & 15u) * 3.0f)
+			                           : (340.0f + (float)(qx & 15u) * 6.0f);
+			/* GBRG: (0,0)=Gb, (0,1)=B, (1,0)=R, (1,1)=Gr with distinct R/G=1.30, B/G=0.72 */
+			uint16_t gb = (uint16_t)(64.0f + base * 1.00f);
+			uint16_t b  = (uint16_t)(64.0f + base * 0.72f);
+			uint16_t r  = (uint16_t)(64.0f + base * 1.30f);
+			uint16_t gr = (uint16_t)(64.0f + base * 1.00f);
+			raw[(size_t)(qy * 2u + 0u) * W + (qx * 2u + 0u)] = gb;
+			raw[(size_t)(qy * 2u + 0u) * W + (qx * 2u + 1u)] = b;
+			raw[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 0u)] = r;
+			raw[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 1u)] = gr;
+		}
+	}
+	memcpy(raw_roi, raw, (size_t)W * H * sizeof(uint16_t));
+
+	const float wb[3] = { 1.51f, 1.0f, 2.66f }; /* OV16A1Q D50 golden WB */
+	const int32_t face_roi[4] = { 96, 32, 168, 112 };
+	assert(isp_udc_global_contrast_raw16(raw, W, H, 2u, 64u, 1023u, wb, NULL, 0.5f, 0.0f, gmap));
+	assert(isp_udc_global_contrast_raw16(raw_roi, W, H, 2u, 64u, 1023u, wb, face_roi, 0.5f, 0.85f, gmap_roi));
+
+	/* 1. Contrast span expands cleanly in linear domain */
+	double lo_after = 0.0, hi_after = 0.0, max_rg_err = 0.0, max_bg_err = 0.0;
+	int lc = 0, hc = 0;
+	for (uint32_t qy = 8u; qy < H / 2u - 8u; qy++) {
+		for (uint32_t qx = 8u; qx < W / 2u - 8u; qx++) {
+			double gb = (double)raw[(size_t)(qy * 2u + 0u) * W + (qx * 2u + 0u)] - 64.0;
+			double b  = (double)raw[(size_t)(qy * 2u + 0u) * W + (qx * 2u + 1u)] - 64.0;
+			double r  = (double)raw[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 0u)] - 64.0;
+			double gr = (double)raw[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 1u)] - 64.0;
+			double g  = 0.5 * (gb + gr);
+			if (qx < W / 4u - 4u) { lo_after += g; lc++; }
+			else if (qx > W / 4u + 4u) { hi_after += g; hc++; }
+			if (g > 40.0 && raw[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 0u)] < 1020u) {
+				double er = fabs((r / g) - 1.30) / 1.30;
+				double eb = fabs((b / g) - 0.72) / 0.72;
+				if (er > max_rg_err) max_rg_err = er;
+				if (eb > max_bg_err) max_bg_err = eb;
+			}
+		}
+	}
+	lo_after /= lc; hi_after /= hc;
+
+	/* 2. Face ROI reserve damps gain closer to 1.0 inside face box */
+	double dev_plain = 0.0, dev_roi = 0.0;
+	int rcnt = 0;
+	for (uint32_t qy = 20u; qy < 52u; qy++) {
+		for (uint32_t qx = 52u; qx < 80u; qx++) {
+			dev_plain += fabs((double)gmap[(size_t)qy * (W / 2u) + qx] - 1.0);
+			dev_roi   += fabs((double)gmap_roi[(size_t)qy * (W / 2u) + qx] - 1.0);
+			rcnt++;
+		}
+	}
+	dev_plain /= rcnt; dev_roi /= rcnt;
+
+	/* 3. Packed MIPI RAW10 wrapper round-trip safety */
+	const uint32_t STR = (W * 5u) / 4u;
+	uint8_t *raw10 = calloc(H, STR);
+	assert(raw10);
+	for (uint32_t y = 0u; y < H; y++) {
+		for (uint32_t x = 0u; x < W; x += 4u) {
+			uint16_t p0 = 200u, p1 = 220u, p2 = 240u, p3 = 260u;
+			uint8_t *q = raw10 + (size_t)y * STR + (x >> 2) * 5u;
+			q[0] = (uint8_t)(p0 >> 2); q[1] = (uint8_t)(p1 >> 2);
+			q[2] = (uint8_t)(p2 >> 2); q[3] = (uint8_t)(p3 >> 2);
+			q[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
+		}
+	}
+	assert(isp_udc_global_contrast_raw10(raw10, W, H, STR, 2u, 64u, 1023u, wb, face_roi, 0.5f, 0.5f));
+	printf("  [3E] Stock global_contrast_raw (gamma=2.2): span=244->%.1f, max_WB_err=%.3f%%/%.3f%%, ROI_dev=%.3f->%.3f\n",
+	    hi_after - lo_after, max_rg_err * 100.0, max_bg_err * 100.0, dev_plain, dev_roi);
+	assert((hi_after - lo_after) > 280.0);
+	assert(max_rg_err < 0.025 && max_bg_err < 0.025);
+	assert(dev_roi < dev_plain * 0.40);
+
+	free(raw); free(raw_roi); free(gmap); free(gmap_roi); free(raw10);
+}
+
+/* ---- 3F: #945 Proven GBRG->RGGB Reorder & R4|G4|B4 depurple_544 Highlight-Magenta Masked Fusion ---- */
+static void
+test_udc_945_bayer_rggb_and_r4g4b4_masked_fusion(void)
+{
+	/* 1. Verify all 4 Bayer CFA patterns -> canonical [R,Gr,Gb,B] & exact 0-DN round-trip */
+	const uint32_t W = 32u, H = 24u;
+	uint16_t *src = calloc((size_t)W * H, sizeof(uint16_t));
+	uint16_t *dst = calloc((size_t)W * H, sizeof(uint16_t));
+	float *t4 = calloc((size_t)(W / 2u) * (H / 2u) * 4u, sizeof(float));
+	assert(src && dst && t4);
+
+	/* Distinct R=700, Gr=420, Gb=410, B=220 */
+	const uint16_t pat[4][4] = {
+		{ 700u, 420u, 410u, 220u }, /* 0: RGGB */
+		{ 420u, 700u, 220u, 410u }, /* 1: GRBG */
+		{ 410u, 220u, 700u, 420u }, /* 2: GBRG (OV16A1Q!) */
+		{ 220u, 410u, 420u, 700u }, /* 3: BGGR */
+	};
+	for (uint32_t b = 0u; b < 4u; b++) {
+		for (uint32_t qy = 0u; qy < H / 2u; qy++) {
+			for (uint32_t qx = 0u; qx < W / 2u; qx++) {
+				src[(size_t)(qy * 2u + 0u) * W + (qx * 2u + 0u)] = pat[b][0];
+				src[(size_t)(qy * 2u + 0u) * W + (qx * 2u + 1u)] = pat[b][1];
+				src[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 0u)] = pat[b][2];
+				src[(size_t)(qy * 2u + 1u) * W + (qx * 2u + 1u)] = pat[b][3];
+			}
+		}
+		/* Raw float reorder + inverse */
+		assert(isp_udc_bayer_to_rggb4_f32(src, W, H, b, 64u, 1023u, false, t4));
+		assert(fabsf(t4[0] - 700.0f) < 1e-4f && fabsf(t4[1] - 420.0f) < 1e-4f);
+		assert(fabsf(t4[2] - 410.0f) < 1e-4f && fabsf(t4[3] - 220.0f) < 1e-4f);
+		assert(isp_udc_rggb4_to_bayer_f32(t4, W, H, b, 64u, 1023u, false, dst));
+		assert(memcmp(src, dst, (size_t)W * H * sizeof(uint16_t)) == 0);
+
+		/* Normalized [0..1] reorder + inverse */
+		assert(isp_udc_bayer_to_rggb4_f32(src, W, H, b, 64u, 1023u, true, t4));
+		assert(isp_udc_rggb4_to_bayer_f32(t4, W, H, b, 64u, 1023u, true, dst));
+		assert(memcmp(src, dst, (size_t)W * H * sizeof(uint16_t)) == 0);
+	}
+	free(src); free(dst); free(t4);
+
+	/* 2. Verify §5.1 R4|G4|B4 packing & #945 highlight-magenta masked fusion:
+	 *    - Left: clean sharp 1px neutral checkerboard (Y=40/210, U=128, V=128) -> MUST stay 0 LSB untouched!
+	 *    - Middle: warm human skin (Y=165, U=108, V=154) -> MUST stay 0 LSB untouched!
+	 *    - Right: backlit magenta diffraction fringe (Y=190, U=176, V=172) -> MUST take full depurple output! */
+	const uint32_t NW = 96u, NH = 48u;
+	const size_t YS = NW + 16u, UVS = NW + 16u;
+	uint8_t *y0 = calloc(NH, YS), *uv0 = calloc(NH / 2u, UVS);
+	uint8_t *y  = calloc(NH, YS), *uv  = calloc(NH / 2u, UVS);
+	float *t12 = calloc((size_t)(NW / 2u) * (NH / 2u) * 12u, sizeof(float));
+	assert(y0 && uv0 && y && uv && t12);
+
+	for (uint32_t r = 0u; r < NH; r++) {
+		for (uint32_t c = 0u; c < NW; c++) {
+			if (c < 32u) {
+				y0[(size_t)r * YS + c] = ((r ^ c) & 1u) ? 210u : 40u; /* 1px sharp neutral edge */
+			} else if (c < 64u) {
+				y0[(size_t)r * YS + c] = 165u; /* Warm human skin */
+			} else {
+				y0[(size_t)r * YS + c] = 190u; /* Backlit magenta diffraction fringe */
+			}
+		}
+	}
+	for (uint32_t ur = 0u; ur < NH / 2u; ur++) {
+		for (uint32_t uc = 0u; uc < NW; uc += 2u) {
+			if (uc < 32u) {
+				uv0[(size_t)ur * UVS + uc + 0u] = 128u;
+				uv0[(size_t)ur * UVS + uc + 1u] = 128u;
+			} else if (uc < 64u) {
+				uv0[(size_t)ur * UVS + uc + 0u] = 108u;
+				uv0[(size_t)ur * UVS + uc + 1u] = 154u;
+			} else {
+				uv0[(size_t)ur * UVS + uc + 0u] = 176u;
+				uv0[(size_t)ur * UVS + uc + 1u] = 172u;
+			}
+		}
+	}
+	memcpy(y, y0, (size_t)NH * YS);
+	memcpy(uv, uv0, (size_t)(NH / 2u) * UVS);
+
+	assert(isp_udc_nv12_to_r4g4b4_f32(y, YS, uv, UVS, NW, NH, t12));
+	/* Verify exact channel-grouped R4|G4|B4 ordering on a warm skin quad (R > G > B!) */
+	const float *skin_q = t12 + ((size_t)4u * (NW / 2u) + 20u) * 12u;
+	assert(skin_q[0] > skin_q[4] && skin_q[4] > skin_q[8]); /* R > G > B in channels 0..3 / 4..7 / 8..11 */
+
+	/* Simulate depurple_544 output: neutralizes magenta cleanly AND intentionally blurs ALL pixels to 0.5! */
+	for (uint32_t qy = 0u; qy < NH / 2u; qy++) {
+		for (uint32_t qx = 0u; qx < NW / 2u; qx++) {
+			float *p = t12 + ((size_t)qy * (NW / 2u) + qx) * 12u;
+			if (qx < 32u) {
+				/* Simulated mild blur on sharp 1px checker & skin (would drop MTF50 if unmasked!) */
+				for (int k = 0; k < 12; k++) p[k] = 0.50f;
+			} else {
+				/* Simulated clean depurple on backlit magenta: neutral white-gray luma 190/255 */
+				for (int k = 0; k < 12; k++) p[k] = 190.0f / 255.0f;
+			}
+		}
+	}
+
+	assert(isp_udc_r4g4b4_to_nv12_masked(t12, y, YS, uv, UVS, NW, NH, false, true, 1.0f));
+
+	/* Check 1px sharp neutral checker & warm skin stayed EXACT 0 LSB untouched! */
+	int sharp_err = 0, skin_err = 0;
+	for (uint32_t r = 0u; r < NH; r++) {
+		for (uint32_t c = 0u; c < 32u; c++) {
+			int e = abs((int)y[(size_t)r * YS + c] - (int)y0[(size_t)r * YS + c]);
+			if (e > sharp_err) sharp_err = e;
+		}
+	}
+	for (uint32_t ur = 0u; ur < NH / 2u; ur++) {
+		for (uint32_t uc = 32u; uc < 64u; uc++) {
+			int e = abs((int)uv[(size_t)ur * UVS + uc] - (int)uv0[(size_t)ur * UVS + uc]);
+			if (e > skin_err) skin_err = e;
+		}
+	}
+	/* Check backlit magenta fringe (uc=72..90) was completely neutralized! */
+	double mag_before = hypot(176.0 - 128.0, 172.0 - 128.0);
+	double mag_after  = hypot((double)uv[(size_t)8u * UVS + 76u] - 128.0,
+	                          (double)uv[(size_t)8u * UVS + 77u] - 128.0);
+	double cut = (1.0 - mag_after / mag_before) * 100.0;
+	printf("  [3F] #945 GBRG->RGGB (4/4 0-DN) + R4|G4|B4 masked depurple: magenta=-%.1f%%, 1px_edge_err=%d LSB, skin_err=%d LSB\n",
+	    cut, sharp_err, skin_err);
+	assert(sharp_err == 0 && skin_err == 0);
+	assert(cut >= 90.0);
+
+	free(y0); free(uv0); free(y); free(uv); free(t12);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 6 MultiCam Continuity & Front UDC Defringe/Glare Host Suite ===\n");
+	printf("=== NX789J v58 Wave 7 MultiCam Continuity, Stock RAW CLAHE & #945 UDC Tensor Suite ===\n");
 	test_multicam_extrapolation_and_roundtrip();
 	test_multicam_stale_cct_guard();
 	test_multicam_4sensor_ev_and_warm_handoff();
@@ -552,6 +772,8 @@ int main(void)
 	test_udc_glare_suppress_purple_fix();
 	test_udc_dehaze_backlit_portrait();
 	test_udc_rmmug_stock_spec();
+	test_udc_global_contrast_raw_and_wb_invariance();
+	test_udc_945_bayer_rggb_and_r4g4b4_masked_fusion();
 	printf("TEST_CAM_V58_MULTICAM_UDC_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -578,6 +800,9 @@ def run_static_gates(repo: pathlib.Path) -> None:
     assert "cam_sensor_ev_ratio_ex(" in m3_h
     assert "CAM_ZOOM_ISZ_TRANSITION_FRAMES" in m3_h
     assert "isp_apply_udc_defringe_nv12(" in isp_h
+    assert "isp_udc_global_contrast_raw16(" in isp_h
+    assert "isp_udc_bayer_to_rggb4_f32(" in isp_h
+    assert "isp_udc_r4g4b4_to_nv12_masked(" in isp_h
     print(f"  [1] Static/LF/API gates PASS ({len(files)} files clean, CR=0)")
 
 
@@ -617,7 +842,7 @@ def main() -> int:
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 6 MultiCam Continuity & Front UDC Host Suite (8/8 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 7 MultiCam Continuity & Front UDC Host Suite (10/10 gates clean)")
     return 0
 
 

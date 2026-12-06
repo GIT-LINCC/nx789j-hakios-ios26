@@ -635,10 +635,60 @@ test_suite9_distance_falloff_bokeh(void)
 	free(y); free(uv); free(mask);
 }
 
+static void
+test_suite10_bit_exact_1t_vs_4t_parallel(void)
+{
+	/* Verify 4-thread tiled execution (downsample, 3-ch YCbCr Guided Filter, dual circular-disk
+	 * AoS bokeh, and 2x2 Q16 compositor) produces EXACT 0-LSB bit-for-bit identical Y & UV planes
+	 * to strict single-thread execution on a padded-stride 640x480 portrait scene (0 races/leaks!). */
+	const uint32_t W = 640u, H = 480u;
+	const size_t YS = W + 64u, UVS = W + 64u;
+	uint8_t *y0 = calloc(H, YS), *uv0 = calloc(H / 2u, UVS), *gt = calloc(H, W);
+	uint8_t *y1 = calloc(H, YS), *uv1 = calloc(H / 2u, UVS);
+	uint8_t *y4 = calloc(H, YS), *uv4 = calloc(H / 2u, UVS);
+	assert(y0 && uv0 && gt && y1 && uv1 && y4 && uv4);
+
+	synth_person_scene(y0, YS, uv0, UVS, gt, W, H);
+	memcpy(y1, y0, (size_t)H * YS);
+	memcpy(uv1, uv0, (size_t)(H / 2u) * UVS);
+	memcpy(y4, y0, (size_t)H * YS);
+	memcpy(uv4, uv0, (size_t)(H / 2u) * UVS);
+
+	camera_portrait_set_threads(1u);
+	assert(camera_portrait_get_threads() == 1u);
+	isp_apply_portrait_bokeh_nv12(y1, YS, uv1, UVS, W, H, 0.46f, 0.38f, 0.90f);
+
+	camera_portrait_set_threads(4u);
+	assert(camera_portrait_get_threads() == 4u);
+	isp_apply_portrait_bokeh_nv12(y4, YS, uv4, UVS, W, H, 0.46f, 0.38f, 0.90f);
+
+	camera_portrait_set_threads(0u); /* restore auto */
+	assert(camera_portrait_get_threads() == 4u);
+
+	uint64_t y_diffs = 0, uv_diffs = 0;
+	for (uint32_t r = 0u; r < H; r++) {
+		for (uint32_t c = 0u; c < W; c++) {
+			if (y1[(size_t)r * YS + c] != y4[(size_t)r * YS + c]) y_diffs++;
+		}
+	}
+	for (uint32_t r = 0u; r < H / 2u; r++) {
+		for (uint32_t c = 0u; c < W; c++) {
+			if (uv1[(size_t)r * UVS + c] != uv4[(size_t)r * UVS + c]) uv_diffs++;
+		}
+	}
+	printf("  [10] 1-thread vs 4-thread bit-exactness (640x480 padded): Y_diffs=%llu, UV_diffs=%llu\n",
+	    (unsigned long long)y_diffs, (unsigned long long)uv_diffs);
+	assert(y_diffs == 0ULL && uv_diffs == 0ULL);
+
+	free(y0); free(uv0); free(gt);
+	free(y1); free(uv1);
+	free(y4); free(uv4);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 6 Portrait Segmentation, 3-Ch YCbCr Matte & Optical Bokeh Host Suite ===\n");
+	printf("=== NX789J v58 Wave 7 Portrait 4-Thread NEON, 3-Ch YCbCr Matte & Optical Bokeh Host Suite ===\n");
 	test_suite2_person_portrait_vs_ellipse();
 	test_suite3_guided_filter_edge_lock();
 	test_suite4_anti_spill_chroma_and_420v_range();
@@ -646,6 +696,7 @@ int main(void)
 	test_suite7_glasses_hole_fill();
 	test_suite8_isoluma_color_guided_matte();
 	test_suite9_distance_falloff_bokeh();
+	test_suite10_bit_exact_1t_vs_4t_parallel();
 	printf("TEST_CAM_V58_PORTRAIT_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -780,7 +831,7 @@ def main() -> int:
         subprocess.run(wcmd, check=True)
         subprocess.run([str(wexe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 6 Portrait Host ASan+LSan+UBSan Suite (9/9 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 7 Portrait Host ASan+LSan+UBSan Suite (10/10 gates clean)")
     return 0
 
 

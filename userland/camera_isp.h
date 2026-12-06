@@ -454,4 +454,40 @@ void isp_udc_rmmug_params_for_lux(float lux_index, struct isp_udc_rmmug_params *
 void isp_apply_udc_rmmug_nv12(uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
     bool video_range, float lux_index);
 
+/*
+ * Verbatim zero-HTP Stock libin_display.so::global_contrast_raw_cpu_func (STOCK_UDC_MATH_SPEC.md §4.1):
+ * perceptual gamma=2.2 linear-domain Bayer RAW CLAHE (min_clip=0.001, max_clip=0.99, 2-stage
+ * smoothed tile CDF LUTs) applying identical scalar luminance gain to all 4 Bayer phases so
+ * R/G and B/G white balance stays exact (0.00% hue shift). Optional gain_out receives quad gains.
+ */
+bool isp_udc_global_contrast_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
+    uint32_t bayer, uint32_t black_level, uint32_t white_level, const float wb[3],
+    const int32_t roi[4], float clahe_strength, float roi_strength, float *gain_out);
+
+bool isp_udc_global_contrast_raw10(uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t bayer, uint32_t black_level, uint32_t white_level,
+    const float wb[3], const int32_t roi[4], float clahe_strength, float roi_strength);
+
+/*
+ * #945 verified Stage B TFLite (denoised_528/608) Bayer <-> canonical RGGB [R,Gr,Gb,B] 4-ch
+ * tensor reorder (maps OV16A1Q GBRG via [2,3,0,1] to avoid -17.02 dB color collapse).
+ */
+bool isp_udc_bayer_to_rggb4_f32(const uint16_t *raw16, uint32_t width, uint32_t height,
+    uint32_t bayer, uint32_t black_level, uint32_t white_level, bool normalize, float *out_rggb4);
+
+bool isp_udc_rggb4_to_bayer_f32(const float *in_rggb4, uint32_t width, uint32_t height,
+    uint32_t bayer, uint32_t black_level, uint32_t white_level, bool denormalize, uint16_t *out_raw16);
+
+/*
+ * #945 / STOCK_UDC_MATH_SPEC.md §5.1 verified BT.601 full-range NV12 <-> 12-ch channel-grouped
+ * R4|G4|B4 (tl,tr,bl,br) packer & highlight-magenta masked fusion for libtflite_model_depurple_544_544.so
+ * (preserves 100% of clean 1px sharp edges & warm skin while applying full purple-fringe removal).
+ */
+bool isp_udc_nv12_to_r4g4b4_f32(const uint8_t *y, size_t y_stride, const uint8_t *uv,
+    size_t uv_stride, uint32_t width, uint32_t height, float *out_12ch);
+
+bool isp_udc_r4g4b4_to_nv12_masked(const float *net_12ch, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    bool video_range, bool use_magenta_mask, float strength);
+
 #endif

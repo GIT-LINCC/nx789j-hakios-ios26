@@ -9,6 +9,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,9 +33,117 @@ extern void objc_autoreleasePoolPop(void *pool);
 #endif
 
 #define PORTRAIT_SEG_OFF_SENTINEL "/private/var/tmp/redwood_portrait_seg_off"
+#define PORTRAIT_MAX_THREADS      4u
 
 static pthread_mutex_t g_portrait_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct camera_portrait_stats g_stats;
+static _Atomic uint32_t g_portrait_threads_override = 0u; /* 0 = auto (4), 1..4 = explicit */
+
+void
+camera_portrait_set_threads(uint32_t max_threads)
+{
+	if (max_threads > PORTRAIT_MAX_THREADS) {
+		max_threads = PORTRAIT_MAX_THREADS;
+	}
+	atomic_store_explicit(&g_portrait_threads_override, max_threads, memory_order_relaxed);
+}
+
+uint32_t
+camera_portrait_get_threads(void)
+{
+	uint32_t ov = atomic_load_explicit(&g_portrait_threads_override, memory_order_relaxed);
+	if (ov >= 1u && ov <= PORTRAIT_MAX_THREADS) {
+		return ov;
+	}
+	return PORTRAIT_MAX_THREADS;
+}
+
+typedef void (*portrait_slice_fn)(void *ctx, uint32_t tid, uint32_t start, uint32_t end);
+
+struct portrait_job {
+	portrait_slice_fn fn;
+	void             *ctx;
+	uint32_t          tid;
+	uint32_t          start;
+	uint32_t          end;
+};
+
+static void *
+portrait_worker_trampoline(void *arg)
+{
+	struct portrait_job *j = (struct portrait_job *)arg;
+	j->fn(j->ctx, j->tid, j->start, j->end);
+	return NULL;
+}
+
+/*
+ * Bounded join-before-return parallel dispatch (at most 4 threads, zero persistent background
+ * threads, zero LSan leaks, bit-exact disjoint slices with inline fallback on pthread_create error).
+ */
+static void
+portrait_parallel_run(uint32_t total_work, uint32_t min_per_thread,
+    portrait_slice_fn fn, void *ctx)
+{
+	if (total_work == 0u || fn == NULL) {
+		return;
+	}
+	uint32_t nt = camera_portrait_get_threads();
+	if (min_per_thread < 1u) min_per_thread = 1u;
+	uint32_t max_useful = total_work / min_per_thread;
+	if (nt > max_useful) nt = max_useful;
+	if (nt <= 1u) {
+		fn(ctx, 0u, 0u, total_work);
+		return;
+	}
+	if (nt > PORTRAIT_MAX_THREADS) {
+		nt = PORTRAIT_MAX_THREADS;
+	}
+
+	struct portrait_job jobs[PORTRAIT_MAX_THREADS];
+	pthread_t tids[PORTRAIT_MAX_THREADS];
+	bool spawned[PORTRAIT_MAX_THREADS];
+	uint32_t base = total_work / nt;
+	uint32_t rem  = total_work % nt;
+	uint32_t cur  = 0u;
+
+	for (uint32_t t = 0u; t < nt; t++) {
+		uint32_t len = base + (t < rem ? 1u : 0u);
+		jobs[t].fn    = fn;
+		jobs[t].ctx   = ctx;
+		jobs[t].tid   = t;
+		jobs[t].start = cur;
+		jobs[t].end   = cur + len;
+		cur += len;
+		spawned[t] = false;
+	}
+
+	for (uint32_t t = 1u; t < nt; t++) {
+		if (jobs[t].end > jobs[t].start) {
+			if (pthread_create(&tids[t], NULL, portrait_worker_trampoline, &jobs[t]) == 0) {
+				spawned[t] = true;
+			}
+		}
+	}
+
+	/* Run slice 0 on calling thread */
+	if (jobs[0].end > jobs[0].start) {
+		fn(ctx, 0u, jobs[0].start, jobs[0].end);
+	}
+
+	/* Join all spawned workers before touching any fallback slices */
+	for (uint32_t t = 1u; t < nt; t++) {
+		if (spawned[t]) {
+			(void)pthread_join(tids[t], NULL);
+		}
+	}
+
+	/* Inline fallback for any worker that failed to spawn */
+	for (uint32_t t = 1u; t < nt; t++) {
+		if (!spawned[t] && jobs[t].end > jobs[t].start) {
+			fn(ctx, t, jobs[t].start, jobs[t].end);
+		}
+	}
+}
 
 static inline uint64_t
 portrait_now_us(void)
@@ -111,15 +220,31 @@ camera_portrait_reset_stats(void)
 
 /* ---- Bilinear Grid Helpers ------------------------------------------------------------------------ */
 
+struct ds_nv12_ctx {
+	const uint8_t *y;
+	size_t         y_stride;
+	const uint8_t *uv;
+	size_t         uv_stride;
+	uint32_t       width;
+	uint32_t       height;
+	uint8_t       *out_y;
+	uint8_t       *out_u;
+	uint8_t       *out_v;
+	uint32_t       dw;
+	uint32_t       dh;
+};
+
 static void
-downsample_nv12_planes(const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
-    uint32_t width, uint32_t height, uint8_t *out_y, uint8_t *out_u, uint8_t *out_v,
-    uint32_t dw, uint32_t dh)
+downsample_nv12_worker(void *vctx, uint32_t tid, uint32_t r_start, uint32_t r_end)
 {
+	(void)tid;
+	const struct ds_nv12_ctx *p = (const struct ds_nv12_ctx *)vctx;
+	const uint32_t width = p->width, height = p->height;
+	const uint32_t dw = p->dw, dh = p->dh;
 	const uint32_t uv_h = height / 2u;
 	const uint32_t uv_w = width / 2u;
 
-	for (uint32_t r = 0u; r < dh; r++) {
+	for (uint32_t r = r_start; r < r_end; r++) {
 		uint32_t sy0 = (uint32_t)(((uint64_t)r * height) / dh);
 		uint32_t sy1 = (uint32_t)(((uint64_t)(r + 1u) * height) / dh);
 		if (sy1 <= sy0) sy1 = (sy0 + 1u < height) ? (sy0 + 1u) : height;
@@ -135,10 +260,10 @@ downsample_nv12_planes(const uint8_t *y, size_t y_stride, const uint8_t *uv, siz
 
 			uint32_t sum_y = 0u, sum_u = 0u, sum_v = 0u, cnt = 0u;
 			for (uint32_t sy = sy0; sy < sy1; sy += sy_step) {
-				const uint8_t *yr = y + (size_t)sy * y_stride;
+				const uint8_t *yr = p->y + (size_t)sy * p->y_stride;
 				uint32_t uvr = sy >> 1;
 				if (uvr >= uv_h) uvr = uv_h - 1u;
-				const uint8_t *cr = (uv != NULL) ? (uv + (size_t)uvr * uv_stride) : NULL;
+				const uint8_t *cr = (p->uv != NULL) ? (p->uv + (size_t)uvr * p->uv_stride) : NULL;
 				for (uint32_t sx = sx0; sx < sx1; sx += sx_step) {
 					sum_y += yr[sx];
 					if (cr != NULL) {
@@ -152,15 +277,30 @@ downsample_nv12_planes(const uint8_t *y, size_t y_stride, const uint8_t *uv, siz
 			}
 			size_t idx = (size_t)r * dw + c;
 			if (cnt > 0u) {
-				out_y[idx] = (uint8_t)((sum_y + (cnt >> 1)) / cnt);
-				if (out_u != NULL) out_u[idx] = (uint8_t)((sum_u + (cnt >> 1)) / cnt);
-				if (out_v != NULL) out_v[idx] = (uint8_t)((sum_v + (cnt >> 1)) / cnt);
+				p->out_y[idx] = (uint8_t)((sum_y + (cnt >> 1)) / cnt);
+				if (p->out_u != NULL) p->out_u[idx] = (uint8_t)((sum_u + (cnt >> 1)) / cnt);
+				if (p->out_v != NULL) p->out_v[idx] = (uint8_t)((sum_v + (cnt >> 1)) / cnt);
 			} else {
-				out_y[idx] = 0u;
-				if (out_u != NULL) out_u[idx] = 128u;
-				if (out_v != NULL) out_v[idx] = 128u;
+				p->out_y[idx] = 0u;
+				if (p->out_u != NULL) p->out_u[idx] = 128u;
+				if (p->out_v != NULL) p->out_v[idx] = 128u;
 			}
 		}
+	}
+}
+
+static void
+downsample_nv12_planes(const uint8_t *y, size_t y_stride, const uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint8_t *out_y, uint8_t *out_u, uint8_t *out_v,
+    uint32_t dw, uint32_t dh)
+{
+	struct ds_nv12_ctx ctx = {
+		y, y_stride, uv, uv_stride, width, height, out_y, out_u, out_v, dw, dh
+	};
+	if ((uint64_t)dw * dh >= 20000ULL && width >= 1024u) {
+		portrait_parallel_run(dh, 32u, downsample_nv12_worker, &ctx);
+	} else {
+		downsample_nv12_worker(&ctx, 0u, 0u, dh);
 	}
 }
 
@@ -1195,6 +1335,98 @@ camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, uint32_
 	free(buf);
 }
 
+struct guided_ycbcr_job_desc {
+	const float *a;
+	const float *b; /* NULL => filter(a); non-NULL => filter(a * b) */
+	float       *dst;
+};
+
+struct guided_ycbcr_batch_ctx {
+	const struct guided_ycbcr_job_desc *jobs;
+	float                              *tmp_pool; /* PORTRAIT_MAX_THREADS * n */
+	uint32_t                            gw;
+	uint32_t                            gh;
+	uint32_t                            radius;
+};
+
+static void
+guided_ycbcr_box_worker(void *vctx, uint32_t tid, uint32_t j_start, uint32_t j_end)
+{
+	const struct guided_ycbcr_batch_ctx *c = (const struct guided_ycbcr_batch_ctx *)vctx;
+	const size_t n = (size_t)c->gw * c->gh;
+	float *tmp = c->tmp_pool + (size_t)tid * n;
+
+	for (uint32_t j = j_start; j < j_end; j++) {
+		const float *a = c->jobs[j].a;
+		const float *b = c->jobs[j].b;
+		float *dst = c->jobs[j].dst;
+		if (b == NULL) {
+			box_filter_f32(a, dst, tmp, c->gw, c->gh, c->radius);
+		} else {
+			/* box_filter_f32 reads src completely into tmp during horizontal pass,
+			 * then writes dst in vertical pass -> dst-to-dst in-place is 100% alias-safe! */
+			for (size_t i = 0; i < n; i++) {
+				dst[i] = a[i] * b[i];
+			}
+			box_filter_f32(dst, dst, tmp, c->gw, c->gh, c->radius);
+		}
+	}
+}
+
+struct guided_ycbcr_solve_ctx {
+	float       *IY, *IU, *IV, *P;
+	const float *mY, *mU, *mV, *mP;
+	const float *vYY, *vYU, *vYV, *vUU, *vUV, *vVV;
+	const float *cYP, *cUP, *cVP;
+	float        eps;
+	float        c_gain;
+};
+
+static void
+guided_ycbcr_solve_worker(void *vctx, uint32_t tid, uint32_t i_start, uint32_t i_end)
+{
+	(void)tid;
+	const struct guided_ycbcr_solve_ctx *c = (const struct guided_ycbcr_solve_ctx *)vctx;
+	const float eps = c->eps;
+	const float c_gain = c->c_gain;
+
+	for (uint32_t i = i_start; i < i_end; i++) {
+		float s00 = c->vYY[i] - c->mY[i] * c->mY[i] + eps;
+		float s01 = c->vYU[i] - c->mY[i] * c->mU[i];
+		float s02 = c->vYV[i] - c->mY[i] * c->mV[i];
+		float s11 = c->vUU[i] - c->mU[i] * c->mU[i] + eps;
+		float s12 = c->vUV[i] - c->mU[i] * c->mV[i];
+		float s22 = c->vVV[i] - c->mV[i] * c->mV[i] + eps;
+
+		float cy = c->cYP[i] - c->mY[i] * c->mP[i];
+		float cu = c->cUP[i] - c->mU[i] * c->mP[i];
+		float cv = c->cVP[i] - c->mV[i] * c->mP[i];
+
+		float c00 = s11 * s22 - s12 * s12;
+		float c01 = s12 * s02 - s01 * s22;
+		float c02 = s01 * s12 - s11 * s02;
+		float c11 = s00 * s22 - s02 * s02;
+		float c12 = s01 * s02 - s00 * s12;
+		float c22 = s00 * s11 - s01 * s01;
+		float det = s00 * c00 + s01 * c01 + s02 * c02;
+
+		float ay_v = 0.0f, au_v = 0.0f, av_v = 0.0f;
+		if (det > 1e-12f) {
+			float inv_det = 1.0f / det;
+			ay_v = (c00 * cy + c01 * cu + c02 * cv) * inv_det;
+			au_v = (c01 * cy + c11 * cu + c12 * cv) * inv_det;
+			av_v = (c02 * cy + c12 * cu + c22 * cv) * inv_det;
+		} else {
+			ay_v = cy / (s00 > eps ? s00 : eps);
+		}
+		float b_v = c->mP[i] - (ay_v * c->mY[i] + au_v * c->mU[i] + av_v * c->mV[i]);
+		c->IY[i] = ay_v;
+		c->IU[i] = au_v * c_gain;
+		c->IV[i] = av_v * c_gain;
+		c->P[i]  = b_v;
+	}
+}
+
 void
 camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t *guide_u,
     const uint8_t *guide_v, uint32_t gw, uint32_t gh,
@@ -1219,8 +1451,8 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 	if (!isfinite(eps) || eps < 1e-5f) eps = 0.0015f;
 
 	const size_t n = (size_t)gw * gh;
-	/* 17 working float planes (~3.3 MiB at 256x192, ~7.5 MiB at 384x288; freed before bokeh!) */
-	float *buf = (float *)malloc(n * 17u * sizeof(float));
+	/* 16 working planes + PORTRAIT_MAX_THREADS (4) per-thread scratch planes (freed before bokeh!) */
+	float *buf = (float *)malloc(n * (16u + PORTRAIT_MAX_THREADS) * sizeof(float));
 	if (buf == NULL) {
 		memset(out_au, 0, n * sizeof(float));
 		memset(out_av, 0, n * sizeof(float));
@@ -1228,26 +1460,25 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 		    out_ay, out_b, radius, eps);
 		return;
 	}
-	float *IY   = buf + n *  0u;
-	float *IU   = buf + n *  1u;
-	float *IV   = buf + n *  2u;
-	float *P    = buf + n *  3u;
-	float *mY   = buf + n *  4u;
-	float *mU   = buf + n *  5u;
-	float *mV   = buf + n *  6u;
-	float *mP   = buf + n *  7u;
-	float *vYY  = buf + n *  8u;
-	float *vYU  = buf + n *  9u;
-	float *vYV  = buf + n * 10u;
-	float *vUU  = buf + n * 11u;
-	float *vUV  = buf + n * 12u;
-	float *vVV  = buf + n * 13u;
-	float *cYP  = buf + n * 14u;
-	float *cUP  = buf + n * 15u;
-	float *tmp  = buf + n * 16u;
+	float *IY       = buf + n *  0u;
+	float *IU       = buf + n *  1u;
+	float *IV       = buf + n *  2u;
+	float *P        = buf + n *  3u;
+	float *mY       = buf + n *  4u;
+	float *mU       = buf + n *  5u;
+	float *mV       = buf + n *  6u;
+	float *mP       = buf + n *  7u;
+	float *vYY      = buf + n *  8u;
+	float *vYU      = buf + n *  9u;
+	float *vYV      = buf + n * 10u;
+	float *vUU      = buf + n * 11u;
+	float *vUV      = buf + n * 12u;
+	float *vVV      = buf + n * 13u;
+	float *cYP      = buf + n * 14u;
+	float *cUP      = buf + n * 15u;
+	float *tmp_pool = buf + n * 16u;
 
-	/* Scale chroma channels by 1.5x so iso-luma color contours (e.g. blue shirt vs green foliage)
-	 * carry equal statistical weight to luma edges; fold 1.5x back into out_au/out_av below. */
+	/* Scale chroma channels by 1.5x so iso-luma color contours carry equal weight to luma edges. */
 	const float inv255 = 1.0f / 255.0f;
 	const float c_gain = 1.5f;
 	const float c_scale = c_gain * inv255;
@@ -1258,84 +1489,43 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 	}
 	upsample_mask_bilinear_f32(coarse_mask, mw, mh, P, gw, gh);
 
-	box_filter_f32(IY, mY, tmp, gw, gh, radius);
-	box_filter_f32(IU, mU, tmp, gw, gh, radius);
-	box_filter_f32(IV, mV, tmp, gw, gh, radius);
-	box_filter_f32(P,  mP, tmp, gw, gh, radius);
+	/* 1. All 13 mean/covariance box filters are mutually independent -> single 4-thread dispatch! */
+	const struct guided_ycbcr_job_desc cov_jobs[13] = {
+		{ IY, NULL, mY     },
+		{ IU, NULL, mU     },
+		{ IV, NULL, mV     },
+		{ P,  NULL, mP     },
+		{ IY, IY,   vYY    },
+		{ IY, IU,   vYU    },
+		{ IY, IV,   vYV    },
+		{ IU, IU,   vUU    },
+		{ IU, IV,   vUV    },
+		{ IV, IV,   vVV    },
+		{ IY, P,    cYP    },
+		{ IU, P,    cUP    },
+		{ IV, P,    out_av }, /* temporary cVP storage before final smoothing */
+	};
+	struct guided_ycbcr_batch_ctx cov_ctx = { cov_jobs, tmp_pool, gw, gh, radius };
+	portrait_parallel_run(13u, 1u, guided_ycbcr_box_worker, &cov_ctx);
 
-	/* 6 symmetric covariance terms of I=(Y,U,V) + 3 cross-covariance terms with P */
-	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * IY[i];
-	box_filter_f32(out_ay, vYY, tmp, gw, gh, radius);
+	/* 2. Exact 3x3 symmetric SPD Cramer solve across 4 disjoint slices */
+	struct guided_ycbcr_solve_ctx solve_ctx = {
+		IY, IU, IV, P, mY, mU, mV, mP,
+		vYY, vYU, vYV, vUU, vUV, vVV, cYP, cUP, out_av,
+		eps, c_gain
+	};
+	portrait_parallel_run((uint32_t)n, 8192u, guided_ycbcr_solve_worker, &solve_ctx);
 
-	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * IU[i];
-	box_filter_f32(out_ay, vYU, tmp, gw, gh, radius);
-
-	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * IV[i];
-	box_filter_f32(out_ay, vYV, tmp, gw, gh, radius);
-
-	for (size_t i = 0; i < n; i++) out_ay[i] = IU[i] * IU[i];
-	box_filter_f32(out_ay, vUU, tmp, gw, gh, radius);
-
-	for (size_t i = 0; i < n; i++) out_ay[i] = IU[i] * IV[i];
-	box_filter_f32(out_ay, vUV, tmp, gw, gh, radius);
-
-	for (size_t i = 0; i < n; i++) out_ay[i] = IV[i] * IV[i];
-	box_filter_f32(out_ay, vVV, tmp, gw, gh, radius);
-
-	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * P[i];
-	box_filter_f32(out_ay, cYP, tmp, gw, gh, radius);
-
-	for (size_t i = 0; i < n; i++) out_ay[i] = IU[i] * P[i];
-	box_filter_f32(out_ay, cUP, tmp, gw, gh, radius);
-
-	/* Reuse out_av temporarily for cVP */
-	for (size_t i = 0; i < n; i++) out_ay[i] = IV[i] * P[i];
-	box_filter_f32(out_ay, out_av, tmp, gw, gh, radius);
-
-	/* Solve exact 3x3 symmetric SPD linear system (Sigma + eps*I) * [aY, aU, aV]^T = cov(I, P) */
-	for (size_t i = 0; i < n; i++) {
-		float s00 = vYY[i] - mY[i] * mY[i] + eps;
-		float s01 = vYU[i] - mY[i] * mU[i];
-		float s02 = vYV[i] - mY[i] * mV[i];
-		float s11 = vUU[i] - mU[i] * mU[i] + eps;
-		float s12 = vUV[i] - mU[i] * mV[i];
-		float s22 = vVV[i] - mV[i] * mV[i] + eps;
-
-		float cy = cYP[i] - mY[i] * mP[i];
-		float cu = cUP[i] - mU[i] * mP[i];
-		float cv = out_av[i] - mV[i] * mP[i];
-
-		float c00 = s11 * s22 - s12 * s12;
-		float c01 = s12 * s02 - s01 * s22;
-		float c02 = s01 * s12 - s11 * s02;
-		float c11 = s00 * s22 - s02 * s02;
-		float c12 = s01 * s02 - s00 * s12;
-		float c22 = s00 * s11 - s01 * s01;
-		float det = s00 * c00 + s01 * c01 + s02 * c02;
-
-		float ay_v = 0.0f, au_v = 0.0f, av_v = 0.0f;
-		if (det > 1e-12f) {
-			float inv_det = 1.0f / det;
-			ay_v = (c00 * cy + c01 * cu + c02 * cv) * inv_det;
-			au_v = (c01 * cy + c11 * cu + c12 * cv) * inv_det;
-			av_v = (c02 * cy + c12 * cu + c22 * cv) * inv_det;
-		} else {
-			ay_v = cy / (s00 > eps ? s00 : eps);
-		}
-		float b_v = mP[i] - (ay_v * mY[i] + au_v * mU[i] + av_v * mV[i]);
-		/* Store raw coefficients in IY, IU, IV, P before final r_avg box smoothing;
-		 * fold chroma scale c_gain back into au/av so caller evaluates directly with (U-128)/255! */
-		IY[i] = ay_v;
-		IU[i] = au_v * c_gain;
-		IV[i] = av_v * c_gain;
-		P[i]  = b_v;
-	}
-
+	/* 3. Final 4 coefficient smoothing passes in parallel */
 	uint32_t r_avg = (radius > 3u) ? (radius / 2u) : radius;
-	box_filter_f32(IY, out_ay, tmp, gw, gh, r_avg);
-	box_filter_f32(IU, out_au, tmp, gw, gh, r_avg);
-	box_filter_f32(IV, out_av, tmp, gw, gh, r_avg);
-	box_filter_f32(P,  out_b,  tmp, gw, gh, r_avg);
+	const struct guided_ycbcr_job_desc fin_jobs[4] = {
+		{ IY, NULL, out_ay },
+		{ IU, NULL, out_au },
+		{ IV, NULL, out_av },
+		{ P,  NULL, out_b  },
+	};
+	struct guided_ycbcr_batch_ctx fin_ctx = { fin_jobs, tmp_pool, gw, gh, r_avg };
+	portrait_parallel_run(4u, 1u, guided_ycbcr_box_worker, &fin_ctx);
 	free(buf);
 }
 
@@ -1381,10 +1571,11 @@ build_circular_disk(struct disk_tap *taps, uint32_t max_taps, float radius)
  * and auto-vectorizes cleanly to SSE/AVX on x86_64 hosts.
  */
 static void
-convolve_disk_normalized_aos(const float *xyzw,
+convolve_disk_normalized_aos_rows(const float *xyzw,
     const uint8_t *raw_y, const uint8_t *raw_u, const uint8_t *raw_v,
     uint8_t *out_y, uint8_t *out_u, uint8_t *out_v,
-    uint32_t w, uint32_t h, const struct disk_tap *taps, uint32_t ntaps)
+    uint32_t w, uint32_t h, const struct disk_tap *taps, uint32_t ntaps,
+    uint32_t r_start, uint32_t r_end)
 {
 	const int iw = (int)w;
 	const int ih = (int)h;
@@ -1398,7 +1589,7 @@ convolve_disk_normalized_aos(const float *xyzw,
 		tap_off4[t] = ((int32_t)taps[t].dy * iw + (int32_t)taps[t].dx) * 4;
 	}
 
-	for (int r = 0; r < ih; r++) {
+	for (int r = (int)r_start; r < (int)r_end; r++) {
 		bool r_in = (r >= max_r && r < ih - max_r);
 		size_t row_base = (size_t)r * w;
 		for (int c = 0; c < iw; c++) {
@@ -1455,6 +1646,29 @@ convolve_disk_normalized_aos(const float *xyzw,
 			}
 		}
 	}
+}
+
+struct disk_dual_ctx {
+	const float           *xyzw;
+	const uint8_t         *raw_y, *raw_u, *raw_v;
+	uint8_t               *mid_y, *mid_u, *mid_v;
+	uint8_t               *far_y, *far_u, *far_v;
+	uint32_t               w, h;
+	const struct disk_tap *mid_taps;
+	uint32_t               n_mid;
+	const struct disk_tap *far_taps;
+	uint32_t               n_far;
+};
+
+static void
+convolve_disk_dual_worker(void *vctx, uint32_t tid, uint32_t r_start, uint32_t r_end)
+{
+	(void)tid;
+	const struct disk_dual_ctx *c = (const struct disk_dual_ctx *)vctx;
+	convolve_disk_normalized_aos_rows(c->xyzw, c->raw_y, c->raw_u, c->raw_v,
+	    c->mid_y, c->mid_u, c->mid_v, c->w, c->h, c->mid_taps, c->n_mid, r_start, r_end);
+	convolve_disk_normalized_aos_rows(c->xyzw, c->raw_y, c->raw_u, c->raw_v,
+	    c->far_y, c->far_u, c->far_v, c->w, c->h, c->far_taps, c->n_far, r_start, r_end);
 }
 
 /* 2-pass Chamfer foreground distance map -> smooth optical depth-of-field CoC falloff [0..255] */
@@ -1572,6 +1786,251 @@ bilerp_f32_q8(const float *r0, const float *r1, const struct coord_lut *cx, floa
 	float top = r0[cx->i0] * (1.0f - wx) + r0[cx->i1] * wx;
 	float bot = r1[cx->i0] * (1.0f - wx) + r1[cx->i1] * wx;
 	return top * (1.0f - wy) + bot * wy;
+}
+
+struct portrait_comp_ctx {
+	uint8_t                *y;
+	size_t                  y_stride;
+	uint8_t                *uv;
+	size_t                  uv_stride;
+	uint32_t                width, height;
+	uint32_t                gw, dw;
+	const float            *gay, *gau, *gav, *gb;
+	const uint8_t          *mid_y, *mid_u, *mid_v;
+	const uint8_t          *far_y, *far_u, *far_v;
+	const uint8_t          *coc_map;
+	const struct coord_lut *gx_lut, *gy_lut;
+	const struct coord_lut *bx_lut, *by_lut;
+	float                   focus_cy;
+	float                   strength;
+};
+
+static void
+portrait_comp_2x2_worker(void *vctx, uint32_t tid, uint32_t ur_start, uint32_t ur_end)
+{
+	(void)tid;
+	const struct portrait_comp_ctx *p = (const struct portrait_comp_ctx *)vctx;
+	const uint32_t width  = p->width;
+	const uint32_t height = p->height;
+	const uint32_t gw     = p->gw;
+	const uint32_t dw     = p->dw;
+	const uint32_t uv_w   = width / 2u;
+	const float inv_h     = 1.0f / (float)height;
+	const float a_scale   = 65536.0f / (255.0f * 0.84f);
+	const float b_scale   = 65536.0f / 0.84f;
+
+	int32_t stack_q16[384u * 4u];
+	int32_t *heap_q16 = NULL;
+	int32_t *row_q16 = stack_q16;
+	if (gw > 384u) {
+		heap_q16 = (int32_t *)malloc((size_t)gw * 4u * sizeof(int32_t));
+		if (heap_q16 == NULL) {
+			return;
+		}
+		row_q16 = heap_q16;
+	}
+	int32_t *row_ay16 = row_q16 + gw * 0u;
+	int32_t *row_au16 = row_q16 + gw * 1u;
+	int32_t *row_av16 = row_q16 + gw * 2u;
+	int32_t *row_b16  = row_q16 + gw * 3u;
+
+#if defined(__aarch64__)
+	const float32x4_t v_lo12   = vdupq_n_f32(-12.0f);
+	const float32x4_t v_hi12   = vdupq_n_f32(12.0f);
+	const float32x4_t v_ascale = vdupq_n_f32(a_scale);
+	const float32x4_t v_bscale = vdupq_n_f32(b_scale);
+	const float32x4_t v_boff   = vdupq_n_f32(0.08f);
+#endif
+
+	for (uint32_t ur = ur_start; ur < ur_end; ur++) {
+		uint32_t r0 = ur * 2u;
+		uint32_t r1 = (r0 + 1u < height) ? (r0 + 1u) : (height - 1u);
+		uint8_t *yr0 = p->y + (size_t)r0 * p->y_stride;
+		uint8_t *yr1 = p->y + (size_t)r1 * p->y_stride;
+		uint8_t *cr  = p->uv + (size_t)ur * p->uv_stride;
+
+		size_t g0_off = (size_t)p->gy_lut[r0].i0 * gw;
+		size_t g1_off = (size_t)p->gy_lut[r0].i1 * gw;
+		float gwy  = (float)p->gy_lut[r0].w_q8 * (1.0f / 256.0f);
+		float igwy = 1.0f - gwy;
+		uint32_t g = 0u;
+#if defined(__aarch64__)
+		for (; g + 4u <= gw; g += 4u) {
+			float32x4_t ayv = vfmaq_n_f32(vmulq_n_f32(vld1q_f32(p->gay + g0_off + g), igwy),
+			    vld1q_f32(p->gay + g1_off + g), gwy);
+			float32x4_t auv = vfmaq_n_f32(vmulq_n_f32(vld1q_f32(p->gau + g0_off + g), igwy),
+			    vld1q_f32(p->gau + g1_off + g), gwy);
+			float32x4_t avv = vfmaq_n_f32(vmulq_n_f32(vld1q_f32(p->gav + g0_off + g), igwy),
+			    vld1q_f32(p->gav + g1_off + g), gwy);
+			float32x4_t bv  = vfmaq_n_f32(vmulq_n_f32(vld1q_f32(p->gb  + g0_off + g), igwy),
+			    vld1q_f32(p->gb  + g1_off + g), gwy);
+			ayv = vminq_f32(vmaxq_f32(ayv, v_lo12), v_hi12);
+			auv = vminq_f32(vmaxq_f32(auv, v_lo12), v_hi12);
+			avv = vminq_f32(vmaxq_f32(avv, v_lo12), v_hi12);
+			bv  = vminq_f32(vmaxq_f32(bv,  v_lo12), v_hi12);
+			vst1q_s32(row_ay16 + g, vcvtq_s32_f32(vmulq_f32(ayv, v_ascale)));
+			vst1q_s32(row_au16 + g, vcvtq_s32_f32(vmulq_f32(auv, v_ascale)));
+			vst1q_s32(row_av16 + g, vcvtq_s32_f32(vmulq_f32(avv, v_ascale)));
+			vst1q_s32(row_b16  + g, vcvtq_s32_f32(vmulq_f32(vsubq_f32(bv, v_boff), v_bscale)));
+		}
+#endif
+		for (; g < gw; g++) {
+			float ayv = clampf_p(p->gay[g0_off + g] * igwy + p->gay[g1_off + g] * gwy, -12.0f, 12.0f);
+			float auv = clampf_p(p->gau[g0_off + g] * igwy + p->gau[g1_off + g] * gwy, -12.0f, 12.0f);
+			float avv = clampf_p(p->gav[g0_off + g] * igwy + p->gav[g1_off + g] * gwy, -12.0f, 12.0f);
+			float bv  = clampf_p(p->gb[g0_off + g]  * igwy + p->gb[g1_off + g]  * gwy, -12.0f, 12.0f);
+			row_ay16[g] = (int32_t)(ayv * a_scale);
+			row_au16[g] = (int32_t)(auv * a_scale);
+			row_av16[g] = (int32_t)(avv * a_scale);
+			row_b16[g]  = (int32_t)((bv - 0.08f) * b_scale);
+		}
+
+		uint32_t by0  = p->by_lut[r0].i0, by1  = p->by_lut[r0].i1, bwy0 = p->by_lut[r0].w_q8;
+		uint32_t by0b = p->by_lut[r1].i0, by1b = p->by_lut[r1].i1, bwy1 = p->by_lut[r1].w_q8;
+		const uint8_t *my0  = p->mid_y + (size_t)by0  * dw, *my1  = p->mid_y + (size_t)by1  * dw;
+		const uint8_t *fy0  = p->far_y + (size_t)by0  * dw, *fy1  = p->far_y + (size_t)by1  * dw;
+		const uint8_t *my0b = p->mid_y + (size_t)by0b * dw, *my1b = p->mid_y + (size_t)by1b * dw;
+		const uint8_t *fy0b = p->far_y + (size_t)by0b * dw, *fy1b = p->far_y + (size_t)by1b * dw;
+		const uint8_t *mu0  = p->mid_u + (size_t)by0  * dw, *mu1  = p->mid_u + (size_t)by1  * dw;
+		const uint8_t *mv0  = p->mid_v + (size_t)by0  * dw, *mv1  = p->mid_v + (size_t)by1  * dw;
+		const uint8_t *fu0  = p->far_u + (size_t)by0  * dw, *fu1  = p->far_u + (size_t)by1  * dw;
+		const uint8_t *fv0  = p->far_v + (size_t)by0  * dw, *fv1  = p->far_v + (size_t)by1  * dw;
+		const uint8_t *coc_row = p->coc_map + (size_t)by0 * dw;
+
+		float ny = (float)r0 * inv_h;
+		float depth_mod = 1.0f + 0.10f * clampf_p(p->focus_cy - ny, -0.5f, 0.5f);
+		uint32_t str_q8 = (uint32_t)(clampf_p(p->strength * depth_mod, 0.0f, 1.0f) * 256.0f + 0.5f);
+		if (str_q8 > 256u) str_q8 = 256u;
+
+		for (uint32_t uc = 0u; uc < uv_w; uc++) {
+			uint32_t c0 = uc * 2u;
+			uint32_t c1 = (c0 + 1u < width) ? (c0 + 1u) : (width - 1u);
+			const struct coord_lut *gx = &p->gx_lut[c0];
+			int32_t wx = (int32_t)gx->w_q8;
+			int32_t iwx = 256 - wx;
+			uint32_t gi0 = gx->i0, gi1 = gx->i1;
+			int32_t ay16 = (row_ay16[gi0] * iwx + row_ay16[gi1] * wx) >> 8;
+			int32_t au16 = (row_au16[gi0] * iwx + row_au16[gi1] * wx) >> 8;
+			int32_t av16 = (row_av16[gi0] * iwx + row_av16[gi1] * wx) >> 8;
+			int32_t b16  = (row_b16[gi0]  * iwx + row_b16[gi1]  * wx) >> 8;
+
+			int32_t du = (int32_t)cr[c0] - 128;
+			int32_t dv = (int32_t)cr[c0 + 1u] - 128;
+			int32_t cb16 = au16 * du + av16 * dv + b16;
+
+			uint32_t y00 = yr0[c0], y01 = yr0[c1];
+			uint32_t y10 = yr1[c0], y11 = yr1[c1];
+#if defined(__aarch64__)
+			int32x4_t v_y = { (int32_t)y00, (int32_t)y01, (int32_t)y10, (int32_t)y11 };
+			int32x4_t v_f = vmlaq_n_s32(vdupq_n_s32(cb16), v_y, ay16);
+			if (vminvq_s32(v_f) >= 65280) {
+				continue;
+			}
+			int32_t f00 = vgetq_lane_s32(v_f, 0);
+			int32_t f01 = vgetq_lane_s32(v_f, 1);
+			int32_t f10 = vgetq_lane_s32(v_f, 2);
+			int32_t f11 = vgetq_lane_s32(v_f, 3);
+#else
+			int32_t f00 = ay16 * (int32_t)y00 + cb16;
+			int32_t f01 = ay16 * (int32_t)y01 + cb16;
+			int32_t f10 = ay16 * (int32_t)y10 + cb16;
+			int32_t f11 = ay16 * (int32_t)y11 + cb16;
+
+			/* Fast path: entire 2x2 quad is solid foreground -> bit-exact untouched! */
+			if (f00 >= 65280 && f01 >= 65280 && f10 >= 65280 && f11 >= 65280) {
+				continue;
+			}
+#endif
+
+			uint32_t q00 = (f00 <= 0) ? 0u : ((f00 >= 65536) ? 256u : (uint32_t)((f00 + 128) >> 8));
+			uint32_t q01 = (f01 <= 0) ? 0u : ((f01 >= 65536) ? 256u : (uint32_t)((f01 + 128) >> 8));
+			uint32_t q10 = (f10 <= 0) ? 0u : ((f10 >= 65536) ? 256u : (uint32_t)((f10 + 128) >> 8));
+			uint32_t q11 = (f11 <= 0) ? 0u : ((f11 >= 65536) ? 256u : (uint32_t)((f11 + 128) >> 8));
+
+			const struct coord_lut *bx0 = &p->bx_lut[c0];
+			const struct coord_lut *bx1 = &p->bx_lut[c1];
+			uint32_t coc_d = (uint32_t)coc_row[bx0->i0];
+			if (coc_d == 255u) coc_d = 256u;
+
+			/* Composite 4 Y pixels with distance-falloff CoC + Porter-Duff alpha-over */
+			uint32_t inv00 = 256u - q00;
+			if (inv00 > 1u) {
+				uint32_t a = (inv00 * str_q8 + 128u) >> 8;
+				if (a > 0u) {
+					if (a > 256u) a = 256u;
+					uint32_t yf = bilerp_u8_q8(fy0, fy1, bx0, bwy0);
+					uint32_t coc = (inv00 < 128u) ? ((inv00 << 1) * coc_d >> 8) : coc_d;
+					uint32_t bv = (coc >= 252u) ? yf
+					    : ((bilerp_u8_q8(my0, my1, bx0, bwy0) * (256u - coc) + yf * coc + 128u) >> 8);
+					yr0[c0] = (uint8_t)((y00 * (256u - a) + bv * a + 128u) >> 8);
+				}
+			}
+			uint32_t inv01 = 256u - q01;
+			if (inv01 > 1u) {
+				uint32_t a = (inv01 * str_q8 + 128u) >> 8;
+				if (a > 0u) {
+					if (a > 256u) a = 256u;
+					uint32_t yf = bilerp_u8_q8(fy0, fy1, bx1, bwy0);
+					uint32_t coc = (inv01 < 128u) ? ((inv01 << 1) * coc_d >> 8) : coc_d;
+					uint32_t bv = (coc >= 252u) ? yf
+					    : ((bilerp_u8_q8(my0, my1, bx1, bwy0) * (256u - coc) + yf * coc + 128u) >> 8);
+					yr0[c1] = (uint8_t)((y01 * (256u - a) + bv * a + 128u) >> 8);
+				}
+			}
+			uint32_t inv10 = 256u - q10;
+			if (inv10 > 1u && r1 != r0) {
+				uint32_t a = (inv10 * str_q8 + 128u) >> 8;
+				if (a > 0u) {
+					if (a > 256u) a = 256u;
+					uint32_t yf = bilerp_u8_q8(fy0b, fy1b, bx0, bwy1);
+					uint32_t coc = (inv10 < 128u) ? ((inv10 << 1) * coc_d >> 8) : coc_d;
+					uint32_t bv = (coc >= 252u) ? yf
+					    : ((bilerp_u8_q8(my0b, my1b, bx0, bwy1) * (256u - coc) + yf * coc + 128u) >> 8);
+					yr1[c0] = (uint8_t)((y10 * (256u - a) + bv * a + 128u) >> 8);
+				}
+			}
+			uint32_t inv11 = 256u - q11;
+			if (inv11 > 1u && r1 != r0) {
+				uint32_t a = (inv11 * str_q8 + 128u) >> 8;
+				if (a > 0u) {
+					if (a > 256u) a = 256u;
+					uint32_t yf = bilerp_u8_q8(fy0b, fy1b, bx1, bwy1);
+					uint32_t coc = (inv11 < 128u) ? ((inv11 << 1) * coc_d >> 8) : coc_d;
+					uint32_t bv = (coc >= 252u) ? yf
+					    : ((bilerp_u8_q8(my0b, my1b, bx1, bwy1) * (256u - coc) + yf * coc + 128u) >> 8);
+					yr1[c1] = (uint8_t)((y11 * (256u - a) + bv * a + 128u) >> 8);
+				}
+			}
+
+			/* Conservative 2x2 UV chroma protection: keeps skin/hair chroma 100% spill-free */
+			uint32_t qmax = q00;
+			if (q01 > qmax) qmax = q01;
+			if (q10 > qmax) qmax = q10;
+			if (q11 > qmax) qmax = q11;
+			uint32_t q_uv = (qmax > 179u) ? qmax : ((q00 + q01 + q10 + q11 + 2u) >> 2);
+			uint32_t inv_uv = 256u - q_uv;
+			uint32_t a_uv = (inv_uv * str_q8 + 128u) >> 8;
+			if (a_uv > 0u) {
+				if (a_uv > 256u) a_uv = 256u;
+				uint32_t uf = bilerp_u8_q8(fu0, fu1, bx0, bwy0);
+				uint32_t vf = bilerp_u8_q8(fv0, fv1, bx0, bwy0);
+				uint32_t coc = (inv_uv < 128u) ? ((inv_uv << 1) * coc_d >> 8) : coc_d;
+				uint32_t bu, bv;
+				if (coc >= 252u) {
+					bu = uf;
+					bv = vf;
+				} else {
+					uint32_t um = bilerp_u8_q8(mu0, mu1, bx0, bwy0);
+					uint32_t vm = bilerp_u8_q8(mv0, mv1, bx0, bwy0);
+					bu = (um * (256u - coc) + uf * coc + 128u) >> 8;
+					bv = (vm * (256u - coc) + vf * coc + 128u) >> 8;
+				}
+				cr[c0]      = (uint8_t)((cr[c0]      * (256u - a_uv) + bu * a_uv + 128u) >> 8);
+				cr[c0 + 1u] = (uint8_t)((cr[c0 + 1u] * (256u - a_uv) + bv * a_uv + 128u) >> 8);
+			}
+		}
+	}
+	free(heap_q16);
 }
 
 static bool
@@ -1767,189 +2226,27 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	float far_r = is_still ? 4.0f : ((width >= 480u) ? 3.2f : 3.5f);
 	uint32_t n_far = build_circular_disk(far_taps, 81u, far_r);
 
-	convolve_disk_normalized_aos(bg_xyzw, raw_y, raw_u, raw_v,
-	    mid_y, mid_u, mid_v, dw, dh, mid_taps, n_mid);
-	convolve_disk_normalized_aos(bg_xyzw, raw_y, raw_u, raw_v,
-	    far_y, far_u, far_v, dw, dh, far_taps, n_far);
+	struct disk_dual_ctx dctx = {
+		bg_xyzw, raw_y, raw_u, raw_v,
+		mid_y, mid_u, mid_v, far_y, far_u, far_v,
+		dw, dh, mid_taps, n_mid, far_taps, n_far
+	};
+	portrait_parallel_run(dh, 24u, convolve_disk_dual_worker, &dctx);
 
-	/* 4. Fused single-pass 2x2 Q16 integer Y+UV compositing:
-	 *    - Reads original unmodified (Y00,Y01,Y10,Y11,U,V) together for exact 3-ch guided matte;
-	 *    - Zero floating-point ops inside the full-res pixel loop;
-	 *    - Skips entire 2x2 pure-foreground blocks in 1 branch (bit-exact skin/hair/eyes!). */
+	/* 4. 4-thread tiled single-pass 2x2 Q16 integer Y+UV compositing (bit-exact vs scalar 1-thread). */
 	build_coord_lut(gx_lut, width, gw);
 	build_coord_lut(gy_lut, height, gh);
 	build_coord_lut(bx_lut, width, dw);
 	build_coord_lut(by_lut, height, dh);
 
 	const uint32_t uv_h = height / 2u;
-	const uint32_t uv_w = width / 2u;
-	const float inv_h = 1.0f / (float)height;
-	int32_t *row_q16 = (int32_t *)malloc((size_t)gw * 4u * sizeof(int32_t));
-	if (row_q16 != NULL) {
-		int32_t *row_ay16 = row_q16 + gw * 0u;
-		int32_t *row_au16 = row_q16 + gw * 1u;
-		int32_t *row_av16 = row_q16 + gw * 2u;
-		int32_t *row_b16  = row_q16 + gw * 3u;
-		const float a_scale = 65536.0f / (255.0f * 0.84f);
-		const float b_scale = 65536.0f / 0.84f;
-
-		for (uint32_t ur = 0u; ur < uv_h; ur++) {
-			uint32_t r0 = ur * 2u;
-			uint32_t r1 = (r0 + 1u < height) ? (r0 + 1u) : (height - 1u);
-			uint8_t *yr0 = y + (size_t)r0 * y_stride;
-			uint8_t *yr1 = y + (size_t)r1 * y_stride;
-			uint8_t *cr  = uv + (size_t)ur * uv_stride;
-
-			size_t g0_off = (size_t)gy_lut[r0].i0 * gw;
-			size_t g1_off = (size_t)gy_lut[r0].i1 * gw;
-			float gwy = (float)gy_lut[r0].w_q8 * (1.0f / 256.0f);
-			float igwy = 1.0f - gwy;
-			for (uint32_t g = 0u; g < gw; g++) {
-				float ayv = clampf_p(gay[g0_off + g] * igwy + gay[g1_off + g] * gwy, -12.0f, 12.0f);
-				float auv = clampf_p(gau[g0_off + g] * igwy + gau[g1_off + g] * gwy, -12.0f, 12.0f);
-				float avv = clampf_p(gav[g0_off + g] * igwy + gav[g1_off + g] * gwy, -12.0f, 12.0f);
-				float bv  = clampf_p(gb[g0_off + g]  * igwy + gb[g1_off + g]  * gwy, -12.0f, 12.0f);
-				row_ay16[g] = (int32_t)(ayv * a_scale);
-				row_au16[g] = (int32_t)(auv * a_scale);
-				row_av16[g] = (int32_t)(avv * a_scale);
-				row_b16[g]  = (int32_t)((bv - 0.08f) * b_scale);
-			}
-
-			uint32_t by0 = by_lut[r0].i0, by1 = by_lut[r0].i1, bwy0 = by_lut[r0].w_q8;
-			uint32_t by0b = by_lut[r1].i0, by1b = by_lut[r1].i1, bwy1 = by_lut[r1].w_q8;
-			const uint8_t *my0  = mid_y + (size_t)by0  * dw, *my1  = mid_y + (size_t)by1  * dw;
-			const uint8_t *fy0  = far_y + (size_t)by0  * dw, *fy1  = far_y + (size_t)by1  * dw;
-			const uint8_t *my0b = mid_y + (size_t)by0b * dw, *my1b = mid_y + (size_t)by1b * dw;
-			const uint8_t *fy0b = far_y + (size_t)by0b * dw, *fy1b = far_y + (size_t)by1b * dw;
-			const uint8_t *mu0  = mid_u + (size_t)by0  * dw, *mu1  = mid_u + (size_t)by1  * dw;
-			const uint8_t *mv0  = mid_v + (size_t)by0  * dw, *mv1  = mid_v + (size_t)by1  * dw;
-			const uint8_t *fu0  = far_u + (size_t)by0  * dw, *fu1  = far_u + (size_t)by1  * dw;
-			const uint8_t *fv0  = far_v + (size_t)by0  * dw, *fv1  = far_v + (size_t)by1  * dw;
-			const uint8_t *coc_row = coc_map + (size_t)by0 * dw;
-
-			float ny = (float)r0 * inv_h;
-			float depth_mod = 1.0f + 0.10f * clampf_p(focus_cy - ny, -0.5f, 0.5f);
-			uint32_t str_q8 = (uint32_t)(clampf_p(strength * depth_mod, 0.0f, 1.0f) * 256.0f + 0.5f);
-			if (str_q8 > 256u) str_q8 = 256u;
-
-			for (uint32_t uc = 0u; uc < uv_w; uc++) {
-				uint32_t c0 = uc * 2u;
-				uint32_t c1 = (c0 + 1u < width) ? (c0 + 1u) : (width - 1u);
-				const struct coord_lut *gx = &gx_lut[c0];
-				int32_t wx = (int32_t)gx->w_q8;
-				int32_t iwx = 256 - wx;
-				uint32_t gi0 = gx->i0, gi1 = gx->i1;
-				int32_t ay16 = (row_ay16[gi0] * iwx + row_ay16[gi1] * wx) >> 8;
-				int32_t au16 = (row_au16[gi0] * iwx + row_au16[gi1] * wx) >> 8;
-				int32_t av16 = (row_av16[gi0] * iwx + row_av16[gi1] * wx) >> 8;
-				int32_t b16  = (row_b16[gi0]  * iwx + row_b16[gi1]  * wx) >> 8;
-
-				int32_t du = (int32_t)cr[c0] - 128;
-				int32_t dv = (int32_t)cr[c0 + 1u] - 128;
-				int32_t cb16 = au16 * du + av16 * dv + b16;
-
-				uint32_t y00 = yr0[c0], y01 = yr0[c1];
-				uint32_t y10 = yr1[c0], y11 = yr1[c1];
-				int32_t f00 = ay16 * (int32_t)y00 + cb16;
-				int32_t f01 = ay16 * (int32_t)y01 + cb16;
-				int32_t f10 = ay16 * (int32_t)y10 + cb16;
-				int32_t f11 = ay16 * (int32_t)y11 + cb16;
-
-				/* Fast path: entire 2x2 quad is solid foreground -> bit-exact untouched! */
-				if (f00 >= 65280 && f01 >= 65280 && f10 >= 65280 && f11 >= 65280) {
-					continue;
-				}
-
-				uint32_t q00 = (f00 <= 0) ? 0u : ((f00 >= 65536) ? 256u : (uint32_t)((f00 + 128) >> 8));
-				uint32_t q01 = (f01 <= 0) ? 0u : ((f01 >= 65536) ? 256u : (uint32_t)((f01 + 128) >> 8));
-				uint32_t q10 = (f10 <= 0) ? 0u : ((f10 >= 65536) ? 256u : (uint32_t)((f10 + 128) >> 8));
-				uint32_t q11 = (f11 <= 0) ? 0u : ((f11 >= 65536) ? 256u : (uint32_t)((f11 + 128) >> 8));
-
-				const struct coord_lut *bx0 = &bx_lut[c0];
-				const struct coord_lut *bx1 = &bx_lut[c1];
-				uint32_t coc_d = (uint32_t)coc_row[bx0->i0];
-				if (coc_d == 255u) coc_d = 256u;
-
-				/* Composite 4 Y pixels with distance-falloff CoC + Porter-Duff alpha-over */
-				uint32_t inv00 = 256u - q00;
-				if (inv00 > 1u) {
-					uint32_t a = (inv00 * str_q8 + 128u) >> 8;
-					if (a > 0u) {
-						if (a > 256u) a = 256u;
-						uint32_t yf = bilerp_u8_q8(fy0, fy1, bx0, bwy0);
-						uint32_t coc = (inv00 < 128u) ? ((inv00 << 1) * coc_d >> 8) : coc_d;
-						uint32_t bv = (coc >= 252u) ? yf
-						    : ((bilerp_u8_q8(my0, my1, bx0, bwy0) * (256u - coc) + yf * coc + 128u) >> 8);
-						yr0[c0] = (uint8_t)((y00 * (256u - a) + bv * a + 128u) >> 8);
-					}
-				}
-				uint32_t inv01 = 256u - q01;
-				if (inv01 > 1u) {
-					uint32_t a = (inv01 * str_q8 + 128u) >> 8;
-					if (a > 0u) {
-						if (a > 256u) a = 256u;
-						uint32_t yf = bilerp_u8_q8(fy0, fy1, bx1, bwy0);
-						uint32_t coc = (inv01 < 128u) ? ((inv01 << 1) * coc_d >> 8) : coc_d;
-						uint32_t bv = (coc >= 252u) ? yf
-						    : ((bilerp_u8_q8(my0, my1, bx1, bwy0) * (256u - coc) + yf * coc + 128u) >> 8);
-						yr0[c1] = (uint8_t)((y01 * (256u - a) + bv * a + 128u) >> 8);
-					}
-				}
-				uint32_t inv10 = 256u - q10;
-				if (inv10 > 1u && r1 != r0) {
-					uint32_t a = (inv10 * str_q8 + 128u) >> 8;
-					if (a > 0u) {
-						if (a > 256u) a = 256u;
-						uint32_t yf = bilerp_u8_q8(fy0b, fy1b, bx0, bwy1);
-						uint32_t coc = (inv10 < 128u) ? ((inv10 << 1) * coc_d >> 8) : coc_d;
-						uint32_t bv = (coc >= 252u) ? yf
-						    : ((bilerp_u8_q8(my0b, my1b, bx0, bwy1) * (256u - coc) + yf * coc + 128u) >> 8);
-						yr1[c0] = (uint8_t)((y10 * (256u - a) + bv * a + 128u) >> 8);
-					}
-				}
-				uint32_t inv11 = 256u - q11;
-				if (inv11 > 1u && r1 != r0) {
-					uint32_t a = (inv11 * str_q8 + 128u) >> 8;
-					if (a > 0u) {
-						if (a > 256u) a = 256u;
-						uint32_t yf = bilerp_u8_q8(fy0b, fy1b, bx1, bwy1);
-						uint32_t coc = (inv11 < 128u) ? ((inv11 << 1) * coc_d >> 8) : coc_d;
-						uint32_t bv = (coc >= 252u) ? yf
-						    : ((bilerp_u8_q8(my0b, my1b, bx1, bwy1) * (256u - coc) + yf * coc + 128u) >> 8);
-						yr1[c1] = (uint8_t)((y11 * (256u - a) + bv * a + 128u) >> 8);
-					}
-				}
-
-				/* Conservative 2x2 UV chroma protection: keeps skin/hair chroma 100% spill-free */
-				uint32_t qmax = q00;
-				if (q01 > qmax) qmax = q01;
-				if (q10 > qmax) qmax = q10;
-				if (q11 > qmax) qmax = q11;
-				uint32_t q_uv = (qmax > 179u) ? qmax : ((q00 + q01 + q10 + q11 + 2u) >> 2);
-				uint32_t inv_uv = 256u - q_uv;
-				uint32_t a_uv = (inv_uv * str_q8 + 128u) >> 8;
-				if (a_uv > 0u) {
-					if (a_uv > 256u) a_uv = 256u;
-					uint32_t uf = bilerp_u8_q8(fu0, fu1, bx0, bwy0);
-					uint32_t vf = bilerp_u8_q8(fv0, fv1, bx0, bwy0);
-					uint32_t coc = (inv_uv < 128u) ? ((inv_uv << 1) * coc_d >> 8) : coc_d;
-					uint32_t bu, bv;
-					if (coc >= 252u) {
-						bu = uf;
-						bv = vf;
-					} else {
-						uint32_t um = bilerp_u8_q8(mu0, mu1, bx0, bwy0);
-						uint32_t vm = bilerp_u8_q8(mv0, mv1, bx0, bwy0);
-						bu = (um * (256u - coc) + uf * coc + 128u) >> 8;
-						bv = (vm * (256u - coc) + vf * coc + 128u) >> 8;
-					}
-					cr[c0]      = (uint8_t)((cr[c0]      * (256u - a_uv) + bu * a_uv + 128u) >> 8);
-					cr[c0 + 1u] = (uint8_t)((cr[c0 + 1u] * (256u - a_uv) + bv * a_uv + 128u) >> 8);
-				}
-			}
-		}
-		free(row_q16);
-	}
+	struct portrait_comp_ctx cctx = {
+		y, y_stride, uv, uv_stride, width, height, gw, dw,
+		gay, gau, gav, gb,
+		mid_y, mid_u, mid_v, far_y, far_u, far_v, coc_map,
+		gx_lut, gy_lut, bx_lut, by_lut, focus_cy, strength
+	};
+	portrait_parallel_run(uv_h, 32u, portrait_comp_2x2_worker, &cctx);
 
 	uint64_t t_bok1 = portrait_now_us();
 	if (bokeh_us_out != NULL) {
