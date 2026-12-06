@@ -233,6 +233,13 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ThreadLimit": 64,
         "EnablePressuredExit": False,
     },
+    # v47: opt-in on-device clean-room MIT apple-auth loopback Anisette daemon (127.0.0.1:6969, ~4 MiB RSS)
+    "com.redwood.anisetted": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+        "JetsamPriority": 80,
+        "EnablePressuredExit": True,
+    },
     # MapKit.SnapshotService runs as type:daemon on iOS 26.6.2 (observed killed at 14 MiB in perf-trial1)
     "com.apple.MapKit.SnapshotService": {
         "ActiveSoftMemoryLimit": 64,

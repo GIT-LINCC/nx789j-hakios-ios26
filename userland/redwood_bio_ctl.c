@@ -243,7 +243,8 @@ probe_anisette_http(const char *url, int *http_code_out, bool *has_mid_out,
 		freeaddrinfo(res);
 		return false;
 	}
-	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	bool is_loopback = (strcmp(host, "127.0.0.1") == 0 || strcmp(host, "localhost") == 0);
+	struct timeval tv = { .tv_sec = is_loopback ? 16 : 2, .tv_usec = 0 };
 	(void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	(void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	if (connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
@@ -349,6 +350,11 @@ cmd_doctor(void)
 	bool akd_pl = (access("/System/Library/LaunchDaemons/com.apple.akd.plist", R_OK) == 0);
 	printf("akd_daemon_plist: %s (/System/Library/LaunchDaemons/com.apple.akd.plist)\n", akd_pl ? "PASS" : "MISSING");
 	if (!akd_pl) warnings++;
+
+	bool anisetted_bin = (access("/redwood/bin/redwood_anisetted", X_OK) == 0);
+	bool anisetted_pl = (access("/System/Library/LaunchDaemons/com.redwood.anisetted.plist", R_OK) == 0);
+	printf("anisetted_ondevice: bin=%s plist=%s (enable via: redwood_bio_ctl anisette local)\n",
+	    anisetted_bin ? "PASS" : "ABSENT", anisetted_pl ? "PASS" : "ABSENT");
 
 	bool ic_store = false, ic_mad = false, ic_bio = false, ic_safe = true;
 	int ifd = open("/redwood/etc/inject.conf", O_RDONLY);
@@ -493,9 +499,21 @@ main(int argc, char **argv)
 			printf("ANISETTE_RELAY_SET=off\n");
 			return 0;
 		}
+		if (strcmp(argv[2], "reprovision") == 0) {
+			int ahttp = 0;
+			bool amid = false, aotp = false, alu = false;
+			uint64_t arinfo = 0ULL;
+			bool aok = probe_anisette_http("http://127.0.0.1:6969/reprovision",
+			    &ahttp, &amid, &aotp, &alu, &arinfo);
+			printf("ANISETTE_REPROVISION_%s http=%d mid=%d otp=%d lu=%d rinfo=%llu\n",
+			    aok ? "PASS" : "FAIL", ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0,
+			    (unsigned long long)arinfo);
+			return aok ? 0 : 1;
+		}
+		const char *url_arg = strcmp(argv[2], "local") == 0 ? "http://127.0.0.1:6969" : argv[2];
 		char clean[320] = "";
-		if (!rw_anisette_sanitize_url(argv[2], clean, sizeof(clean))) {
-			printf("Invalid Anisette URL (use http://host:port or https://host/path or off)\n");
+		if (!rw_anisette_sanitize_url(url_arg, clean, sizeof(clean))) {
+			printf("Invalid Anisette URL (use local | http://host:port | https://host/path | off | reprovision)\n");
 			return 2;
 		}
 		(void)mkdir("/private/var/hakios_sapd", 0755);

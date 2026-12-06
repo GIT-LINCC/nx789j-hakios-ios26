@@ -707,6 +707,26 @@ strings "$BIN_OUT/libredwood26_bio.dylib" | grep -q "LAContext"
 ! strings "$BIN_OUT/libredwood26_bio.dylib" | grep -qi "annibale"
 echo "  [10g/18] redwood_bio_ctl ($(stat -c%s "$BIN_OUT/redwood_bio_ctl") B) + libredwood26_bio.dylib ($(stat -c%s "$BIN_OUT/libredwood26_bio.dylib") B) OK"
 
+# 2.10h arm64e redwood_anisetted (v47: clean-room MIT apple-auth + MbedTLS loopback 127.0.0.1:6969 Anisette daemon)
+ANI_DEPS="$SYSOPT/deps"
+test -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a"
+test -s "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a"
+xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
+  -I"$ANI_DEPS/apple-auth/include" -I"$ANI_DEPS/arm64e/aa_inc" -I"$ANI_DEPS/mbedtls/include" \
+  "$USR/redwood_anisetted.mm" \
+  "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a" \
+  "$ANI_DEPS/arm64e/libmbedcrypto_arm64e.a" \
+  -framework Foundation -framework Security \
+  -o "$BIN_OUT/redwood_anisetted"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood_anisetted"
+"$CODESIGN" -v "$BIN_OUT/redwood_anisetted"
+file "$BIN_OUT/redwood_anisetted" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood_anisetted" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/redwood_anisetted" | grep -q "midFinishProvisioning"
+! strings "$BIN_OUT/redwood_anisetted" | grep -qi "annibale"
+echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth loopback daemon) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
+
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
@@ -814,6 +834,8 @@ install -m 0755 "$BIN_OUT/libredwood26_poster.dylib" "$STAGE/lib/libredwood26_po
 install -m 0755 "$BIN_OUT/libredwood26_store.dylib" "$STAGE/lib/libredwood26_store.dylib"
 install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
 install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
+install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
+install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
@@ -1184,6 +1206,7 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/libredwood26_store.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bio.dylib"
 "$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
+"$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
@@ -1197,18 +1220,24 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ActiveSoftMemoryLimit"] == 256
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["InactiveHardMemoryLimit"] == 256
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ThreadLimit"] == 64
+assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["ActiveSoftMemoryLimit"] == 48
+assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["InactiveHardMemoryLimit"] == 32
 sapd_pl = plistlib.loads(Path(sys.argv[6]).read_bytes())
 assert sapd_pl["Label"] == "com.redwood.sapd"
 assert sapd_pl["EnvironmentVariables"]["HOME"] == "/private/var/hakios_sapd/sapd-home"
 assert sapd_pl["RunAtLoad"] is True
 assert sapd_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/sapd-ios"] is True
+ani_pl = plistlib.loads(Path(sys.argv[7]).read_bytes())
+assert ani_pl["Label"] == "com.redwood.anisetted"
+assert ani_pl["RunAtLoad"] is False and ani_pl["EnablePressuredExit"] is True
+assert ani_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140

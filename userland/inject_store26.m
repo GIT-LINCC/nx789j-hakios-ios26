@@ -144,8 +144,8 @@ rw_sapd_session(void)
 
 	dispatch_once(&onceToken, ^{
 		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-		cfg.timeoutIntervalForRequest = 12.0;
-		cfg.timeoutIntervalForResource = 15.0;
+		cfg.timeoutIntervalForRequest = 16.0;
+		cfg.timeoutIntervalForResource = 20.0;
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 		cfg.HTTPShouldUsePipelining = NO;
 		session = [NSURLSession sessionWithConfiguration:cfg];
@@ -1203,7 +1203,7 @@ rw_fetch_anisette_headers(void)
 		dispatch_semaphore_signal(sem);
 	}];
 	[task resume];
-	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC));
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 18LL * NSEC_PER_SEC));
 	t_in_anisette_fetch--;
 
 	if (respData == nil) {
@@ -1224,7 +1224,7 @@ rw_fetch_anisette_headers(void)
 	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:10];
 	static NSString *const kCopyKeys[] = {
 		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
-		@"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO", @"X-MMe-Client-Info",
+		@"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO",
 		@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-Locale",
 	};
 	for (size_t i = 0; i < sizeof(kCopyKeys) / sizeof(kCopyKeys[0]); i++) {
@@ -1234,6 +1234,15 @@ rw_fetch_anisette_headers(void)
 		} else if ([v isKindOfClass:[NSNumber class]]) {
 			out[kCopyKeys[i]] = [(NSNumber *)v stringValue];
 		}
+	}
+	/* Only propagate X-MMe-Client-Info when paired with X-Mme-Device-Id and free of edge-blocked "macOS;" */
+	id ci = dict[@"X-MMe-Client-Info"];
+	id devId = dict[@"X-Mme-Device-Id"];
+	if ([ci isKindOfClass:[NSString class]] && [(NSString *)ci length] > 0 &&
+	    [devId isKindOfClass:[NSString class]] && [(NSString *)devId length] > 0 &&
+	    ![(NSString *)ci containsString:@"<macOS;"]) {
+		out[@"X-MMe-Client-Info"] = ci;
+		out[@"X-Mme-Device-Id"] = devId;
 	}
 	if (out[@"X-Apple-I-MD-RINFO"] == nil) {
 		out[@"X-Apple-I-MD-RINFO"] = [NSString stringWithFormat:@"%llu", (unsigned long long)RW_ANISETTE_DEFAULT_RINFO];

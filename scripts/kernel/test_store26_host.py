@@ -61,6 +61,16 @@ def gate1_static_and_lf() -> None:
     stxt = sapd_plist.read_text(encoding="utf-8")
     assert "com.redwood.sapd" in stxt and "/private/var/hakios_sapd/sapd-home" in stxt
 
+    ani_mm = REPO / "userland/redwood_anisetted.mm"
+    ani_plist = REPO / "userland/com.redwood.anisetted.plist"
+    assert ani_mm.is_file() and b"\r\n" not in ani_mm.read_bytes()
+    assert ani_plist.is_file() and b"\r\n" not in ani_plist.read_bytes()
+    amtxt = ani_mm.read_text(encoding="utf-8")
+    assert "INADDR_LOOPBACK" in amtxt and "midFinishProvisioning" in amtxt and "apple_auth::ProfilePlatform::mac" in amtxt
+    assert "annibale" not in amtxt.lower()
+    aptxt = ani_plist.read_text(encoding="utf-8")
+    assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
+
     btxt = BUILD_SH.read_text(encoding="utf-8")
     assert btxt.count("exec-inject-4k-v31.patch") >= 2
 
@@ -227,7 +237,8 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.mediaplaybackd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.apple.cloudd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.apple.bird" in srp.JETSAM_DAEMON_UPDATES
-    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v46 valid")
+    assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
+    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v47 valid")
 
 
 def main() -> int:
