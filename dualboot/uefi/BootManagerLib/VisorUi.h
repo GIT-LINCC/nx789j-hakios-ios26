@@ -104,6 +104,10 @@ typedef struct {
   CHAR8          TelemetryPill[96];
   UINT8          DiagSeverity;   /* 0=none, 1=amber warn/trial-fail, 2=crimson XNU panic */
   CHAR8          DiagBadge[96];  /* Optional zero-write RAMOOPS panic / trial-fail summary badge */
+  BOOLEAN        PreflightSet;
+  BOOLEAN        PreflightDirectReady;
+  CHAR8          PreflightLine1[96]; /* Page 1 Direct-Android READY vs Fallback-WDT line */
+  CHAR8          PreflightLine2[96]; /* Page 1 LUN 4 GPT Slot A/B tries + VB_A line */
   UINT8          *IconAlpha[3];
   UINT8          *FontCovSans;
   UINT8          *FontCovMono;
@@ -170,6 +174,15 @@ VisorUiSetDiagBadge (
   IN     UINT8         Severity,
   IN     CONST CHAR8   *BadgeText OPTIONAL,
   IN     BOOLEAN       LiveRepaint
+  );
+
+/* Set zero-write, zero-heap Page 1 Direct-Android Handoff & Slot-A Preflight status card */
+VOID
+VisorUiSetPreflight (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     BOOLEAN       DirectReady,
+  IN     CONST CHAR8   *Line1 OPTIONAL,
+  IN     CONST CHAR8   *Line2 OPTIONAL
   );
 
 /* Render on-demand paginated 12-line read-only Last Boot Log diagnostic modal

@@ -1314,6 +1314,43 @@ STATIC VOID BuildPageModesM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
     DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", PxR + 148, Py + 37, P->OnSurface, 33, 225);
   }
 
+  /* Zero-Write Live Direct-Android Handoff & Slot-A Preflight Status Card (y=1824..2016) */
+  {
+    INT32 PfX = 92, PfY = 1824, PfW = 1032, PfH = 192, PfR = 40;
+    BOOLEAN Ok = Ctx->PreflightSet && Ctx->PreflightDirectReady;
+    VCOL PfBg  = Ok ? (VCOL){ 0x13, 0x26, 0x19 } : (VCOL){ 0x2B, 0x20, 0x0C };
+    VCOL PfBd  = Ok ? (VCOL){ 0x8A, 0xD8, 0x99 } : (VCOL){ 0xF5, 0xC4, 0x51 };
+    VCOL PfHi  = Ok ? (VCOL){ 0xD9, 0xFA, 0xDF } : (VCOL){ 0xFF, 0xE8, 0xB3 };
+    VCOL PfSub = Ok ? (VCOL){ 0xA8, 0xCF, 0xB1 } : (VCOL){ 0xDE, 0xC6, 0x96 };
+    CONST CHAR8 *L1 = (Ctx->PreflightLine1[0] != 0) ? Ctx->PreflightLine1 : "Fallback-WDT  \xB7  Preflight pending";
+    CONST CHAR8 *L2 = (Ctx->PreflightLine2[0] != 0) ? Ctx->PreflightLine2 : "LUN4 GPT: pending  \xB7  0xA75FF800 RO";
+
+    FillRoundRectBuf   (Buf, W, H, PfX, PfY, PfW, PfH, PfR, PfBg, 245);
+    StrokeRoundRectBuf (Buf, W, H, PfX, PfY, PfW, PfH, PfR, 2, PfBd, 200);
+    FillCircleBuf      (Buf, W, H, PfX + 42, PfY + 38, 8, PfBd, 255);
+    DrawTextBuf        (Ctx, Buf, &gVisorFontMono,
+                        "PREFLIGHT (RO)  \xB7  0xA75FF800 HANDOFF + LUN4 GPT",
+                        PfX + 64, PfY + 26, PfBd, 20, 235);
+
+    CHAR8 Fit1[96];
+    AsciiStrnCpyS (Fit1, sizeof (Fit1), L1, sizeof (Fit1) - 1U);
+    UINTN F1 = AsciiStrLen (Fit1);
+    while (F1 > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit1, 24) > PfW - 76) {
+      F1--; Fit1[F1] = 0;
+      if (F1 >= 3U) { Fit1[F1 - 3U] = '.'; Fit1[F1 - 2U] = '.'; Fit1[F1 - 1U] = '.'; }
+    }
+    DrawTextBuf (Ctx, Buf, &gVisorFontMono, Fit1, PfX + 38, PfY + 74, PfHi, 24, 250);
+
+    CHAR8 Fit2[96];
+    AsciiStrnCpyS (Fit2, sizeof (Fit2), L2, sizeof (Fit2) - 1U);
+    UINTN F2 = AsciiStrLen (Fit2);
+    while (F2 > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit2, 21) > PfW - 76) {
+      F2--; Fit2[F2] = 0;
+      if (F2 >= 3U) { Fit2[F2 - 3U] = '.'; Fit2[F2 - 2U] = '.'; Fit2[F2 - 1U] = '.'; }
+    }
+    DrawTextBuf (Ctx, Buf, &gVisorFontMono, Fit2, PfX + 38, PfY + 130, PfSub, 21, 235);
+  }
+
   /* Bottom M3 Status Container Shell */
   FillRoundRectBuf   (Buf, W, H, 138, 2060, 940, 152, 48, P->SurfCont, 255);
   StrokeRoundRectBuf (Buf, W, H, 138, 2060, 940, 152, 48, 2, P->OutlineVar, 185);
@@ -2240,6 +2277,29 @@ VisorUiSetDiagBadge (
   }
   if (LiveRepaint) {
     RepaintTelemetryAndDiagBand (Ctx);
+  }
+}
+
+VOID
+VisorUiSetPreflight (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     BOOLEAN       DirectReady,
+  IN     CONST CHAR8   *Line1 OPTIONAL,
+  IN     CONST CHAR8   *Line2 OPTIONAL
+  )
+{
+  if (Ctx == NULL) return;
+  Ctx->PreflightSet         = TRUE;
+  Ctx->PreflightDirectReady = DirectReady;
+  if (Line1 != NULL && Line1[0] != 0) {
+    AsciiStrnCpyS (Ctx->PreflightLine1, sizeof (Ctx->PreflightLine1), Line1, sizeof (Ctx->PreflightLine1) - 1U);
+  } else {
+    Ctx->PreflightLine1[0] = 0;
+  }
+  if (Line2 != NULL && Line2[0] != 0) {
+    AsciiStrnCpyS (Ctx->PreflightLine2, sizeof (Ctx->PreflightLine2), Line2, sizeof (Ctx->PreflightLine2) - 1U);
+  } else {
+    Ctx->PreflightLine2[0] = 0;
   }
 }
 

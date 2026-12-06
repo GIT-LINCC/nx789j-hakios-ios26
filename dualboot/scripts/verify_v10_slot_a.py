@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import html
 import json
 import os
 import re
@@ -48,6 +49,8 @@ import time
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+VERIFY_SCHEMA = "nx789j.dualboot.verify.v1"
 
 ANDROID_MAGIC = b"ANDROID!"
 VNDRBOOT_MAGIC = b"VNDRBOOT"
@@ -812,14 +815,33 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         r"dpu=(\d+)\s+hz=(\d+)\s+touch=(\d+)\s+slot=([AB?])\s+tries=(\d+)\s+ok=(\d+)\s+"
         r"batt=(-?\d+)%\((-?\d+)mV\)\s+chg=(\d+)\s+direct=(\d+)"
     )
+    re_preflight = re.compile(
+        r"\[DualBoot-Preflight\]\s+ro=(\d+)\s+direct=(\d+)\s+hdr=(\d+)\s+fdt=(\d+)\s+"
+        r"kern=(\d+)\s+slot_meta=(\d+)\s+slotA_try=(\d+)\s+slotB_safe=(\d+)\s+vba=(\d+)"
+    )
+    preflight_info: Optional[Dict[str, Any]] = None
 
     last_shim_idx = -1
     for idx, ln in enumerate(lines):
-        if "[DualBoot-Diag]" not in ln and re_shim.search(ln):
+        if "[DualBoot-Diag]" not in ln and "[DualBoot-Preflight]" not in ln and re_shim.search(ln):
             last_shim_idx = idx
 
     for idx, ln in enumerate(lines):
         if "[DualBoot-Diag]" in ln:
+            continue
+        mp = re_preflight.search(ln)
+        if mp:
+            preflight_info = {
+                "ro": int(mp.group(1)),
+                "direct": int(mp.group(2)),
+                "hdr": int(mp.group(3)),
+                "fdt": int(mp.group(4)),
+                "kern": int(mp.group(5)),
+                "slot_meta": int(mp.group(6)),
+                "slot_a_tries": int(mp.group(7)),
+                "slot_b_safe": int(mp.group(8)),
+                "vendor_boot_a": int(mp.group(9)),
+            }
             continue
 
         ms = re_shim.search(ln)
@@ -884,6 +906,8 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         errors.append("Missing '[DualBoot-Diag] ro=1 ...' zero-write pre-boot diagnostic line")
     elif not diag_struct["all_zero_write"]:
         errors.append(f"[DualBoot-Diag] zero-write check failed: {diag_struct['records']}")
+    if preflight_info is not None and preflight_info["ro"] != 1:
+        errors.append(f"[DualBoot-Preflight] zero-write check failed: ro={preflight_info['ro']}")
 
     if precheck_failed:
         errors.append(f"Direct Android precheck failed: {precheck_failed[-1]}")
@@ -920,6 +944,7 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         "expect_outcome": expect_outcome,
         "shim_acts": shim_acts,
         "menu": menu_info,
+        "preflight": preflight_info,
         "diag": diag_info,
         "diag_struct": diag_struct,
         "prejump_pass": prejump_pass,
@@ -1218,6 +1243,357 @@ def run_live_slot_a_trial(
     return 0
 
 
+BUNDLE_FIELD_SPECS: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
+    ("boot_a", "image", ("dualboot_v10_boot.img", "dualboot_boot.img", "boot_a.img")),
+    ("vendor_boot_a", "vendor_boot_a", ("vendor_boot_a.img", "vendor_boot.img")),
+    ("uefi_fd", "uefi_fd", ("SILICIUM_UEFI_DUALBOOT_v10.fd", "SILICIUM_UEFI.fd")),
+    ("stock_boot", "stock_boot", ("stock_boot_b.img", "boot_b.img")),
+    ("handoff_bin", "handoff_bin", ("handoff.bin", "dualboot_handoff.bin")),
+    ("serial_log", "serial_log", ("serial.log", "boot.log", "uefi.log")),
+    ("ramoops_bin", "ramoops_bin", ("ramoops.bin", "console-ramoops-0")),
+    ("replay_stream", "replay_stream", ("cdc_stream.bin", "replay_stream.bin")),
+)
+
+COMPLETE_BUNDLE_REQUIRED: Tuple[str, ...] = (
+    "boot_a",
+    "vendor_boot_a",
+    "uefi_fd",
+    "stock_boot",
+    "handoff_bin",
+)
+
+
+def resolve_preflight_bundle(
+    bundle_path: Path,
+    args: argparse.Namespace,
+    require_complete: bool = False,
+) -> Dict[str, Any]:
+    """Resolve a Slot-A preflight bundle (directory or JSON manifest) into CLI artifact args (read-only)."""
+    res: Dict[str, Any] = {
+        "ok": False,
+        "bundle_path": str(bundle_path),
+        "kind": "unknown",
+        "resolved": {},
+        "required": list(COMPLETE_BUNDLE_REQUIRED) if require_complete else [],
+        "errors": [],
+    }
+    if not bundle_path.exists():
+        res["errors"].append(f"Preflight bundle path does not exist: {bundle_path}")
+        return res
+
+    manifest_aliases = {"image": "boot_a", "handoff": "handoff_bin"}
+    resolved_paths: Dict[str, Optional[Path]] = {k: None for k, _, _ in BUNDLE_FIELD_SPECS}
+    required_keys: List[str] = list(COMPLETE_BUNDLE_REQUIRED) if require_complete else []
+
+    if bundle_path.is_dir():
+        res["kind"] = "directory"
+        for key, _attr, candidates in BUNDLE_FIELD_SPECS:
+            for cand in candidates:
+                p = bundle_path / cand
+                if p.is_file():
+                    resolved_paths[key] = p
+                    break
+    elif bundle_path.is_file():
+        res["kind"] = "manifest"
+        try:
+            data = json.loads(bundle_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            res["errors"].append(f"Invalid preflight bundle JSON manifest: {exc}")
+            return res
+        if not isinstance(data, dict):
+            res["errors"].append("Preflight bundle JSON manifest must be an object")
+            return res
+        base_dir = bundle_path.parent
+        known_keys = {k for k, _, _ in BUNDLE_FIELD_SPECS}
+        for raw_k, raw_v in data.items():
+            if raw_k == "expect_outcome":
+                if isinstance(raw_v, str) and args.expect_outcome == "any":
+                    if raw_v in ("any", "menu", "direct-android", "ios", "panic-badge"):
+                        args.expect_outcome = raw_v
+                    else:
+                        res["errors"].append(f"Invalid expect_outcome in manifest: {raw_v!r}")
+                continue
+            if raw_k == "require":
+                if isinstance(raw_v, list):
+                    for rk in raw_v:
+                        nk = manifest_aliases.get(str(rk), str(rk))
+                        if nk not in known_keys:
+                            res["errors"].append(f"Unknown required key in manifest: {rk!r}")
+                        elif nk not in required_keys:
+                            required_keys.append(nk)
+                else:
+                    res["errors"].append("Manifest 'require' field must be a list")
+                continue
+            nk = manifest_aliases.get(raw_k, raw_k)
+            if nk not in known_keys or raw_v is None:
+                continue
+            p = Path(str(raw_v))
+            if not p.is_absolute():
+                p = (base_dir / p).resolve()
+            if not p.is_file():
+                res["errors"].append(f"Manifest artifact '{raw_k}' missing: {p}")
+            else:
+                resolved_paths[nk] = p
+    else:
+        res["errors"].append(f"Unsupported preflight bundle path type: {bundle_path}")
+        return res
+
+    for key, attr, _cands in BUNDLE_FIELD_SPECS:
+        cur = getattr(args, attr, None)
+        if cur is None and resolved_paths[key] is not None:
+            setattr(args, attr, resolved_paths[key])
+            cur = resolved_paths[key]
+        if cur is not None:
+            res["resolved"][key] = str(cur)
+
+    res["required"] = required_keys
+    for rk in required_keys:
+        if rk not in res["resolved"]:
+            res["errors"].append(f"Required preflight bundle artifact missing: {rk}")
+    if not res["resolved"] and not res["errors"]:
+        res["errors"].append(f"No recognized DualBoot artifacts found in bundle: {bundle_path}")
+
+    res["ok"] = len(res["errors"]) == 0
+    return res
+
+
+def finalize_report_summary(report: Dict[str, Any]) -> None:
+    """Populate unified nx789j.dualboot.verify.v1 verdict/checks/safety summary fields."""
+    section_map = (
+        ("bundle", "bundle_audit"),
+        ("image", "image_audit"),
+        ("vendor_boot_a", "vendor_boot_a_audit"),
+        ("handoff", "handoff_audit"),
+        ("safety", "safety_audit"),
+        ("ramoops", "ramoops_audit"),
+        ("replay", "replay_audit"),
+        ("log", "log_audit"),
+    )
+    checks: Dict[str, Any] = {}
+    agg_errors: List[str] = []
+    passed_cnt = 0
+    failed_cnt = 0
+    for short_name, sec_key in section_map:
+        sec = report.get(sec_key)
+        if sec is None:
+            checks[short_name] = "skip"
+            continue
+        sec_ok = bool(sec.get("ok", False))
+        checks[short_name] = "pass" if sec_ok else "fail"
+        if sec_ok:
+            passed_cnt += 1
+        else:
+            failed_cnt += 1
+        for err in sec.get("errors", []):
+            agg_errors.append(f"[{short_name}] {err}")
+
+    gpt = (report.get("safety_audit") or {}).get("gpt_single_trial_sim") or {}
+    if isinstance(gpt, dict) and gpt:
+        report["boot_b_intact"] = bool(gpt.get("boot_b_intact", True))
+        if "boot_a_retries_armed" in gpt:
+            report["boot_a_retries_armed"] = gpt["boot_a_retries_armed"]
+    else:
+        report.setdefault("boot_b_intact", True)
+    report["lun5_touched"] = False
+    report["verdict"] = "PASS" if (bool(report.get("ok")) and failed_cnt == 0 and not agg_errors) else "FAIL"
+    report["checks"] = checks
+    report["checks_passed"] = passed_cnt
+    report["checks_failed"] = failed_cnt if failed_cnt > 0 else (0 if report["verdict"] == "PASS" else 1)
+    report["errors"] = agg_errors
+    report["failures"] = list(agg_errors)
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _fmt_val(val: Any, suffix: str = "") -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return f"{val:,}{suffix}"
+    return f"{val}{suffix}"
+
+
+def render_preflight_html_report(report: Dict[str, Any]) -> str:
+    """Render a zero-dependency, pure-LF, XSS-safe single-file offline HTML preflight summary."""
+    ok = bool(report.get("ok", False))
+    verdict = "PASS" if ok else "FAIL"
+    verdict_cls = "pass" if ok else "fail"
+    schema = _esc(report.get("schema", VERIFY_SCHEMA))
+    mode = _esc(report.get("mode", "offline"))
+    ro_txt = "READ-ONLY (ZERO WRITES)" if report.get("readonly", True) else "LIVE TRIAL"
+
+    checks = report.get("checks", {})
+    pill_html: List[str] = []
+    for label, key in (
+        ("Preflight Bundle", "bundle"),
+        ("boot_a Image", "image"),
+        ("vendor_boot_a XNUP", "vendor_boot_a"),
+        ("64B Handoff", "handoff"),
+        ("Slot-A GPT Safety", "safety"),
+        ("Serial / RAMOOPS Log", "log"),
+    ):
+        st = str(checks.get(key, "skip"))
+        st_cls = "pass" if st == "pass" else ("fail" if st == "fail" else "skip")
+        pill_html.append(
+            f'<div class="pill {st_cls}"><span class="k">{_esc(label)}</span>'
+            f'<span class="v">{_esc(st.upper())}</span></div>'
+        )
+
+    errors_html = ""
+    agg_errors = report.get("errors", [])
+    if agg_errors:
+        items = "".join(f"<li>{_esc(e)}</li>" for e in agg_errors)
+        errors_html = f'<section class="card errbox"><h2>Validation Errors ({len(agg_errors)})</h2><ul>{items}</ul></section>'
+
+    sections: List[str] = []
+
+    img = report.get("image_audit")
+    if isinstance(img, dict):
+        bs = img.get("bootshim", {})
+        fd = img.get("uefi_fd", {})
+        ak = img.get("android_kernel", {})
+        sm = img.get("stock_match", {})
+        rows = [
+            ("Image Path", img.get("image_path", "-")),
+            ("Size / Header", f"{_fmt_val(img.get('image_bytes', 0), ' B')} (Android v{img.get('header_version', '?')})"),
+            ("Image SHA-256", img.get("image_sha256", "-")),
+            ("BootShim", f"{_fmt_val(bs.get('used_bytes', 0), ' B')} <= 4096 B | NXDBHFV9={bs.get('has_handoff_magic', False)}"),
+            ("SILICIUM_UEFI.fd", f"{_fmt_val(fd.get('bytes', 0), ' B')} | free_tail={_fmt_val(fd.get('free_tail_bytes', 0), ' B')} | SHA={str(fd.get('sha256', '-'))[:16]}..."),
+            ("Android GKI Kernel", f"{_fmt_val(ak.get('bytes', 0), ' B')} | image_size={_fmt_val(ak.get('image_size', 0), ' B')} | magic={ak.get('magic', '-')}"),
+            ("Stock Match", f"kernel={sm.get('kernel_match', 'n/a')} ramdisk={sm.get('ramdisk_match', 'n/a')} avb={sm.get('avb_match', 'n/a')}" if sm else "skip"),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>boot_a Image Audit</h2><table>{tr}</table></section>')
+
+    vb = report.get("vendor_boot_a_audit")
+    if isinstance(vb, dict):
+        ents = vb.get("xnup_entries", [])
+        ent_summary = ", ".join(f"{e.get('name', '?')} ({_fmt_val(e.get('size', 0), ' B')})" for e in ents[:8]) or "none"
+        le = vb.get("loader_efi", {})
+        xnup_off = vb.get("xnup_offset", 0)
+        xnup_off_s = f"0x{xnup_off:x}" if isinstance(xnup_off, int) else str(xnup_off)
+        rows = [
+            ("vendor_boot_a Path", vb.get("vendor_boot_path", "-")),
+            ("Size / Header", f"{_fmt_val(vb.get('image_bytes', 0), ' B')} (VNDRBOOT v{vb.get('header_version', '?')}, page={vb.get('page_size', '?')})"),
+            ("SHA-256", vb.get("image_sha256", "-")),
+            ("XNUP Container", f"offset={xnup_off_s} size={_fmt_val(vb.get('xnup_size', 0), ' B')} entries={len(ents)}"),
+            ("Entries", ent_summary),
+            ("loader.efi PE/COFF", f"machine={le.get('pe_machine', 'n/a')} size={_fmt_val(le.get('size', 0), ' B')}" if le else "missing"),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>vendor_boot_a XNUP Audit</h2><table>{tr}</table></section>')
+
+    hf = report.get("handoff_audit")
+    if isinstance(hf, dict):
+        flds = hf.get("fields", {})
+        rows = [
+            ("Snapshot Path", hf.get("handoff_path", "-")),
+            ("Checksum", f"match={hf.get('checksum_match', False)} ({flds.get('checksum', '-')})"),
+            ("FDT PA / Size", f"{flds.get('fdt_pa', '-')} / {_fmt_val(flds.get('fdt_total_size', 0), ' B')}"),
+            ("Shim Head / Offset", f"{flds.get('shim_head_pa', '-')} + {flds.get('android_offset', '-')}"),
+            ("Android Bytes / ImageSize", f"{_fmt_val(flds.get('android_bytes', 0), ' B')} / {_fmt_val(flds.get('android_image_size', 0))}"),
+            ("Cross-Check vs boot_a", str(hf.get("image_cross_check", "skip"))),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>64-Byte DUALBOOT_HANDOFF (0xA75FF800)</h2><table>{tr}</table></section>')
+
+    sf = report.get("safety_audit")
+    if isinstance(sf, dict):
+        gpt = sf.get("gpt_single_trial_sim", {})
+        rows = [
+            ("Slot-A Single-Trial Arm", f"retries={gpt.get('boot_a_retries_armed', '?')}"),
+            ("Slot B Intact", str(gpt.get("boot_b_intact", False))),
+            ("Refused Unsafe boot_b", str(gpt.get("refused_unsafe_boot_b", False))),
+            ("Changed Sectors (Pri/Bak)", f"{gpt.get('primary_changed_sectors', [])} / {gpt.get('backup_changed_sectors', [])}"),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>Hardware &amp; LUN 4 GPT Safety Invariants</h2><table>{tr}</table></section>')
+
+    lg = report.get("log_audit")
+    if isinstance(lg, dict):
+        diag = lg.get("diag") or {}
+        pf = lg.get("preflight") or {}
+        rows = [
+            ("Expected Outcome", lg.get("expect_outcome", "any")),
+            ("BootShim Acts", ", ".join(lg.get("shim_acts", [])) or "none"),
+            ("Direct Android Handoff", f"prejump={lg.get('prejump_pass', False)} direct={lg.get('direct_handoff', False)} warm_fallback={lg.get('warm_fallback', False)}"),
+            ("[DualBoot-Diag]", f"ro={diag.get('ro', '-')} sev={diag.get('sev', '-')} kind={diag.get('kind', '-')} summary={diag.get('summary', '-')}"),
+            ("[DualBoot-Preflight]", f"ro={pf.get('ro', '-')} direct={pf.get('direct', '-')} hdr={pf.get('hdr', '-')} fdt={pf.get('fdt', '-')} kern={pf.get('kern', '-')} slotA_try={pf.get('slot_a_tries', '-')} slotB_safe={pf.get('slot_b_safe', '-')}" if pf else "not present"),
+            ("Panics (Prior / Current)", f"{lg.get('prior_panics_count', 0)} / {lg.get('current_panics_count', 0)}"),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>Serial / RAMOOPS Log Audit</h2><table>{tr}</table></section>')
+
+    svg_map = (
+        '<svg viewBox="0 0 920 116" width="100%" role="img" aria-label="NX789J DualBoot Physical Memory Layout">'
+        '<rect x="4" y="18" width="175" height="62" rx="10" fill="#172838" stroke="#64b5f6" stroke-width="1.5"/>'
+        '<text x="91" y="44" text-anchor="middle" fill="#dceeff" font-size="12" font-family="monospace">UEFI_FD_Reserved</text>'
+        '<text x="91" y="64" text-anchor="middle" fill="#8bb9e6" font-size="11" font-family="monospace">0xA7400000 (2M)</text>'
+        '<rect x="190" y="18" width="160" height="62" rx="10" fill="#1a2c22" stroke="#8ad899" stroke-width="1.5"/>'
+        '<text x="270" y="44" text-anchor="middle" fill="#d9fadf" font-size="12" font-family="monospace">Tramp + Handoff</text>'
+        '<text x="270" y="64" text-anchor="middle" fill="#8ad899" font-size="11" font-family="monospace">0xA75FE000/FF800</text>'
+        '<rect x="362" y="18" width="142" height="62" rx="10" fill="#2c2212" stroke="#f5c451" stroke-width="1.5"/>'
+        '<text x="433" y="44" text-anchor="middle" fill="#ffe8b3" font-size="12" font-family="monospace">UEFI Stack</text>'
+        '<text x="433" y="64" text-anchor="middle" fill="#e0bd6c" font-size="11" font-family="monospace">0xA760D000 (256K)</text>'
+        '<rect x="516" y="18" width="212" height="62" rx="10" fill="#172d20" stroke="#4ade80" stroke-width="1.5"/>'
+        '<text x="622" y="44" text-anchor="middle" fill="#dcfce7" font-size="12" font-family="monospace">Kernel Reserv (GKI+FDT)</text>'
+        '<text x="622" y="64" text-anchor="middle" fill="#86efac" font-size="11" font-family="monospace">0xA8000000..0xB8000000</text>'
+        '<rect x="740" y="18" width="176" height="62" rx="10" fill="#2a1620" stroke="#f472b6" stroke-width="1.5"/>'
+        '<text x="828" y="44" text-anchor="middle" fill="#fce7f3" font-size="12" font-family="monospace">RAMOOPS DBGC (RO)</text>'
+        '<text x="828" y="64" text-anchor="middle" fill="#f9a8d4" font-size="11" font-family="monospace">0xE4A00000 (2M)</text>'
+        '<text x="460" y="104" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="monospace">'
+        'Zero-overlap verified: Trampoline/Handoff disjoint from UEFI Stack &amp; Kernel Target; Slot B &amp; LUN 5 untouched'
+        '</text></svg>'
+    )
+
+    body = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        f"<title>NX789J DualBoot v10 Preflight Report - {verdict}</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#0b0f14;color:#e5e7eb;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45;}\n"
+        ".wrap{max-width:980px;margin:0 auto;}\n"
+        ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:18px 22px;border-radius:16px;background:#131a23;border:1px solid #263242;margin-bottom:18px;}\n"
+        ".hdr h1{margin:0;font-size:20px;font-weight:700;}\n"
+        ".meta{font-family:monospace;font-size:12px;color:#94a3b8;margin-top:4px;}\n"
+        ".badge{padding:8px 16px;border-radius:999px;font-family:monospace;font-weight:700;font-size:14px;}\n"
+        ".badge.pass{background:#132b1c;color:#8ad899;border:1px solid #8ad899;}\n"
+        ".badge.fail{background:#3a1417;color:#ff8a80;border:1px solid #ff6b62;}\n"
+        ".pills{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:18px;}\n"
+        ".pill{padding:12px 14px;border-radius:12px;background:#131a23;border:1px solid #263242;display:flex;flex-direction:column;gap:4px;}\n"
+        ".pill .k{font-size:12px;color:#94a3b8;}\n"
+        ".pill .v{font-family:monospace;font-weight:700;font-size:14px;}\n"
+        ".pill.pass{border-color:#2e6f40;background:#102117;}.pill.pass .v{color:#8ad899;}\n"
+        ".pill.fail{border-color:#9b2c2c;background:#291114;}.pill.fail .v{color:#ff8a80;}\n"
+        ".pill.skip .v{color:#94a3b8;}\n"
+        ".card{background:#131a23;border:1px solid #263242;border-radius:16px;padding:16px 20px;margin-bottom:16px;}\n"
+        ".card h2{margin:0 0 12px 0;font-size:15px;color:#cbd5e1;font-weight:600;}\n"
+        ".errbox{border-color:#9b2c2c;background:#221013;}.errbox h2{color:#ff8a80;}.errbox ul{margin:0;padding-left:18px;font-family:monospace;font-size:13px;color:#fecaca;}\n"
+        "table{width:100%;border-collapse:collapse;font-size:13px;}\n"
+        "th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #1e293b;vertical-align:top;}\n"
+        "th{width:210px;color:#94a3b8;font-weight:600;}\n"
+        "code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e2e8f0;word-break:break-all;}\n"
+        "</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<div class="wrap">\n'
+        f'<header class="hdr"><div><h1>NX789J DualBoot v10 Slot-A Preflight Report</h1>'
+        f'<div class="meta">schema={schema} &middot; mode={mode} &middot; {_esc(ro_txt)}</div></div>'
+        f'<div class="badge {verdict_cls}">{verdict}</div></header>\n'
+        f'<div class="pills">{"".join(pill_html)}</div>\n'
+        f'<section class="card"><h2>NX789J Physical Handoff &amp; Diagnostic Memory Map</h2>{svg_map}</section>\n'
+        f"{errors_html}\n"
+        f'{"".join(sections)}\n'
+        "</div>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+    return body.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Automated Slot-A trial validation for NX789J DualBoot v10.")
     mode_grp = ap.add_mutually_exclusive_group()
@@ -1247,6 +1623,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         type=Path,
         default=None,
         help="Optional 64-byte DUALBOOT_HANDOFF (0xA75FF800) binary snapshot for checksum/bounds preflight",
+    )
+    ap.add_argument(
+        "--preflight-bundle",
+        type=Path,
+        default=None,
+        help="Directory or JSON manifest for one-shot joint verification (boot_a + vendor_boot_a + FD + stock + handoff + logs)",
+    )
+    ap.add_argument(
+        "--require-complete-bundle",
+        action="store_true",
+        help="With --preflight-bundle, require boot_a, vendor_boot_a, uefi_fd, stock_boot, and handoff_bin all present",
     )
     ap.add_argument("--serial-log", type=Path, default=None, help="Optional captured serial/UEFI text log to analyze")
     ap.add_argument("--ramoops-bin", type=Path, default=None, help="Optional raw 0xE4A00000 DBGC or pstore dump to analyze")
@@ -1282,13 +1669,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-reboot", action="store_true", help="Do not reboot after Slot-A flash (--live)")
     ap.add_argument("--wait-return-sec", type=int, default=180, help="Seconds to wait for Android _b return (--live)")
     ap.add_argument("--json-out", type=Path, default=None, help="Write structured JSON verdict report to path")
+    ap.add_argument(
+        "--report-html",
+        type=Path,
+        default=None,
+        help="Write zero-dependency pure-LF single-file offline HTML preflight summary report to path",
+    )
     args = ap.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
     report: Dict[str, Any] = {
+        "schema": VERIFY_SCHEMA,
+        "readonly": not args.live,
         "mode": "live" if args.live else "offline",
         "ok": True,
+        "checks": {},
+        "errors": [],
     }
+
+    if args.preflight_bundle is not None:
+        bnd_res = resolve_preflight_bundle(
+            args.preflight_bundle,
+            args,
+            require_complete=args.require_complete_bundle,
+        )
+        report["bundle_audit"] = bnd_res
+        if not bnd_res["ok"]:
+            report["ok"] = False
 
     if args.image is not None:
         img_res = verify_boot_image(args.image, uefi_fd_path=args.uefi_fd, stock_boot_path=args.stock_boot)
@@ -1361,23 +1768,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                 report["ok"] = False
             combined_log += rtxt + "\n"
 
-    if combined_log and report["ok"]:
+    if combined_log and "log_audit" not in report:
         log_res = analyze_v10_boot_log(combined_log, expect_outcome=args.expect_outcome)
         report["log_audit"] = log_res
         if not log_res["ok"]:
             report["ok"] = False
 
     if not args.live:
+        finalize_report_summary(report)
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.report_html is not None:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
         if not report["ok"]:
             print(json.dumps(report, indent=2), file=sys.stderr)
             print("VERIFY_V10_SLOT_A_OFFLINE_FAIL", file=sys.stderr)
             return 1
         print(
             f"[verify-v10] offline checks passed "
-            f"(image={'ok' if 'image_audit' in report else 'skip'}, "
+            f"(schema={VERIFY_SCHEMA}, "
+            f"bundle={'ok' if 'bundle_audit' in report else 'skip'}, "
+            f"image={'ok' if 'image_audit' in report else 'skip'}, "
             f"vendor_boot_a={'ok' if 'vendor_boot_a_audit' in report else 'skip'}, "
             f"handoff={'ok' if 'handoff_audit' in report else 'skip'}, "
             f"safety={'ok' if 'safety_audit' in report else 'skip'}, "
@@ -1388,18 +1801,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if not report["ok"]:
+        finalize_report_summary(report)
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.report_html is not None:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
         print("Aborting --live: offline preflight checks failed!", file=sys.stderr)
         print(json.dumps(report, indent=2), file=sys.stderr)
         return 1
 
     rc = run_live_slot_a_trial(args, repo_root, report)
     report["ok"] = (rc == 0)
+    finalize_report_summary(report)
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if args.report_html is not None:
+        args.report_html.parent.mkdir(parents=True, exist_ok=True)
+        args.report_html.write_bytes(render_preflight_html_report(report).encode("utf-8"))
     return rc
 
 

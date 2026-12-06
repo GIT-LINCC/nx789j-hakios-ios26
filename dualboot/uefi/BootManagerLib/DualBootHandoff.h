@@ -265,6 +265,30 @@ typedef struct {
   DB_U8    LineSev[DUALBOOT_LOG_VIEW_MAX_LINES];
 } DUALBOOT_LOG_VIEW;
 
+/* Zero-write, zero-heap live Direct-Android Handoff & Slot-A Preflight status (VisorUi Page 1) */
+typedef struct {
+  DB_BOOL  HandoffMapped;
+  DB_BOOL  HeaderValid;
+  DB_BOOL  FdtValid;
+  DB_BOOL  KernelValid;
+  DB_BOOL  DirectReady;       /* TRUE iff HeaderValid && FdtValid && KernelValid */
+  DB_BOOL  SlotMetaValid;
+  DB_BOOL  SlotAPresent;
+  DB_BOOL  SlotAActive;
+  DB_BOOL  SlotASuccessful;
+  DB_BOOL  SlotAUnbootable;
+  DB_U8    SlotATries;        /* 0..7 */
+  DB_BOOL  SlotBSafe;         /* boot_b present && successful && !unbootable */
+  DB_U8    SlotBTries;        /* 0..7 */
+  DB_BOOL  VendorBootAPresent;
+  DB_U64   FdtPa;
+  DB_U32   FdtTotalSize;
+  DB_U32   AndroidMib;
+  char     FailReason[40];
+  char     Line1[96];
+  char     Line2[96];
+} DUALBOOT_PREFLIGHT_STATUS;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
 _Static_assert (sizeof (DUALBOOT_DIRECT_ARGS) == 80, "DUALBOOT_DIRECT_ARGS must be 80 bytes");
@@ -986,6 +1010,32 @@ DualBootBufAppendU32 (
   return Pos;
 }
 
+static inline DB_U32
+DualBootBufAppendHex64 (
+  char    *Dst,
+  DB_U32  Cap,
+  DB_U32  Pos,
+  DB_U64  Val,
+  DB_U32  MinDigits
+  )
+{
+  static const char  Hex[16] = {
+    '0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F'
+  };
+  char    Tmp[16];
+  DB_U32  n = 0U;
+  do {
+    Tmp[n++] = Hex[Val & 0xFULL];
+    Val >>= 4;
+  } while ((Val > 0ULL || n < MinDigits) && n < sizeof (Tmp));
+  Pos = DualBootBufAppendStr (Dst, Cap, Pos, "0x");
+  while (n > 0U && Pos + 1U < Cap) {
+    Dst[Pos++] = Tmp[--n];
+  }
+  if (Cap > 0U) Dst[Pos] = '\0';
+  return Pos;
+}
+
 /* Format crisp single-line telemetry pill:
  *   "SLOT A · TRY 0 (TRIAL) · BAT 84% CHG · DIRECT"
  *   "SLOT B · OK (TRY 7) · BAT 92% · DIRECT"
@@ -1488,6 +1538,7 @@ DualBootAnalyzeLinearLogRo (
     const DB_U8  *Line = LogBuf + Off;
     if (Len > 0U &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
+        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Preflight]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL))
     {
       DB_U32  Pos = 0U;
@@ -1885,6 +1936,7 @@ DualBootExtractLogViewRo (
     const DB_U8  *Line = LogBuf + Off;
     if (Len > 0U &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
+        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Preflight]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL)) {
       DualBootCopySanitizedExcerpt (Line, Len, TmpLine, (DB_U32)sizeof (TmpLine));
       if (TmpLine[0] != '\0') {
@@ -1980,6 +2032,130 @@ DualBootScanRamoopsWithLogViewRo (
     }
   }
   return Ok;
+}
+
+/* Zero-write, zero-heap live Direct-Android Handoff & Slot-A Preflight evaluator.
+ * Verifies 0xA75FF800 handoff checksum/bounds, live FDT blob, live 64B ARM64 Linux kernel
+ * header, and optional read-only LUN 4 GPT A/B tries to format VisorUi Page 1 status card. */
+static inline DB_BOOL
+DualBootEvaluatePreflightRo (
+  const DUALBOOT_HANDOFF       *H,
+  const DB_U8                  *FdtBlob,
+  DB_U64                       FdtBytes,
+  const DB_U8                  *KernHdr64,
+  const DUALBOOT_GPT_SLOT_META *SlotMeta,
+  DUALBOOT_PREFLIGHT_STATUS    *Out
+  )
+{
+  if (Out == NULL) return DB_FALSE;
+  DB_U8  *ZeroP = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) {
+    ZeroP[i] = 0U;
+  }
+
+  const char  *FailStage = "NO HANDOFF";
+  const char  *FailWhy   = "0xA75FF800 unmapped";
+
+  if (H != NULL) {
+    Out->HandoffMapped = DB_TRUE;
+    const char  *HdrErr = NULL;
+    if (DualBootValidateHandoffHeader (H, NULL, NULL, &HdrErr)) {
+      Out->HeaderValid  = DB_TRUE;
+      Out->FdtPa        = H->FdtPa;
+      Out->FdtTotalSize = (DB_U32)H->FdtTotalSize;
+      Out->AndroidMib   = (DB_U32)((H->AndroidBytes + 524288ULL) >> 20);
+
+      const char  *FdtErr = NULL;
+      if (FdtBlob != NULL && FdtBytes >= H->FdtTotalSize &&
+          DualBootValidateFdtBlob (FdtBlob, H->FdtTotalSize, NULL, &FdtErr)) {
+        Out->FdtValid = DB_TRUE;
+      } else {
+        FailStage = "FDT FAIL";
+        FailWhy   = (FdtErr != NULL) ? FdtErr : "FDT unmapped";
+      }
+
+      const char  *KernErr = NULL;
+      if (KernHdr64 != NULL &&
+          DualBootValidateArm64KernelHeader (KernHdr64, H, DUALBOOT_ANDROID_TARGET_PA, NULL, NULL, &KernErr)) {
+        Out->KernelValid = DB_TRUE;
+      } else if (Out->FdtValid) {
+        FailStage = "ARM64 FAIL";
+        FailWhy   = (KernErr != NULL) ? KernErr : "kernel unmapped";
+      }
+    } else {
+      FailStage = "CRC FAIL";
+      FailWhy   = (HdrErr != NULL) ? HdrErr : "invalid handoff";
+    }
+  }
+
+  Out->DirectReady = (Out->HeaderValid && Out->FdtValid && Out->KernelValid) ? DB_TRUE : DB_FALSE;
+  if (!Out->DirectReady) {
+    DualBootBufAppendStr (Out->FailReason, (DB_U32)sizeof (Out->FailReason), 0U, FailWhy);
+  }
+
+  /* Format Line 1: Direct-Android READY vs Fallback-WDT */
+  DB_U32  P1 = 0U;
+  if (Out->DirectReady) {
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, "Direct-Android READY  \xB7  CRC OK  \xB7  FDT ");
+    P1 = DualBootBufAppendHex64 (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, Out->FdtPa, 8U);
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, "  \xB7  ARM64 ");
+    P1 = DualBootBufAppendU32 (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, Out->AndroidMib);
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, "M");
+  } else {
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, "Fallback-WDT  \xB7  ");
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, FailStage);
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, " (");
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, Out->FailReason);
+    P1 = DualBootBufAppendStr (Out->Line1, (DB_U32)sizeof (Out->Line1), P1, ")");
+  }
+  (void)P1;
+
+  /* Format Line 2: Read-only LUN 4 GPT Slot-A / Slot-B / vendor_boot_a status */
+  DB_U32  P2 = 0U;
+  if (SlotMeta != NULL && SlotMeta->Valid) {
+    Out->SlotMetaValid      = DB_TRUE;
+    Out->SlotAPresent       = SlotMeta->SlotA.Present;
+    Out->SlotAActive        = SlotMeta->SlotA.Active;
+    Out->SlotASuccessful    = SlotMeta->SlotA.Successful;
+    Out->SlotAUnbootable    = SlotMeta->SlotA.Unbootable;
+    Out->SlotATries         = SlotMeta->SlotA.TriesRemaining;
+    Out->SlotBSafe          = (SlotMeta->SlotB.Present && SlotMeta->SlotB.Successful && !SlotMeta->SlotB.Unbootable)
+                              ? DB_TRUE : DB_FALSE;
+    Out->SlotBTries         = SlotMeta->SlotB.TriesRemaining;
+    Out->VendorBootAPresent = SlotMeta->VendorBootAPresent;
+
+    P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "Slot A: ");
+    if (!Out->SlotAPresent) {
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "MISS");
+    } else {
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, Out->SlotAActive ? "ACT " : "idle ");
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "try=");
+      P2 = DualBootBufAppendU32 (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, (DB_U32)Out->SlotATries);
+      if (Out->SlotAUnbootable) {
+        P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, " UNBOOT");
+      } else if (Out->SlotASuccessful) {
+        P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, " OK");
+      } else {
+        P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, " TRIAL");
+      }
+    }
+    P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "  \xB7  Slot B: ");
+    if (Out->SlotBSafe) {
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "SAFE (try=");
+      P2 = DualBootBufAppendU32 (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, (DB_U32)Out->SlotBTries);
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, ")");
+    } else {
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "WARN");
+    }
+    P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2,
+                               Out->VendorBootAPresent ? "  \xB7  VB_A: OK" : "  \xB7  VB_A: MISS");
+  } else {
+    P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2,
+                               "LUN4 GPT: pending/unavailable  \xB7  0xA75FF800 RO");
+  }
+  (void)P2;
+
+  return Out->DirectReady;
 }
 
 #ifndef DUALBOOT_HOST_TEST

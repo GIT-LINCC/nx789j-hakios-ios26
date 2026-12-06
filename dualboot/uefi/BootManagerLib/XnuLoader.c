@@ -1698,6 +1698,41 @@ STATIC BOOLEAN ProbeRamoopsDiagRo (
   return Ok;
 }
 
+STATIC BOOLEAN ProbeDirectPreflightRo (
+  IN  CONST DUALBOOT_GPT_SLOT_META  *SlotMeta OPTIONAL,
+  OUT DUALBOOT_PREFLIGHT_STATUS     *PreflightOut,
+  OUT DUALBOOT_HANDOFF              *HandoffOut OPTIONAL
+  )
+{
+  DUALBOOT_HANDOFF  HLocal;
+  ZeroMem (&HLocal, sizeof (HLocal));
+  CONST DUALBOOT_HANDOFF  *HPtr    = NULL;
+  CONST UINT8             *FdtPtr  = NULL;
+  UINT64                  FdtLen   = 0ULL;
+  CONST UINT8             *KernPtr = NULL;
+
+  if (NxPaMapped (DUALBOOT_HANDOFF_PA)) {
+    CopyMem (&HLocal, (CONST VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (HLocal));
+    HPtr = &HLocal;
+    UINT64  SrcPa = 0ULL;
+    if (DualBootValidateHandoffHeader (&HLocal, &SrcPa, NULL, NULL)) {
+      if (HLocal.FdtTotalSize >= 40ULL &&
+          NxPaMapped (HLocal.FdtPa) &&
+          NxPaMapped (HLocal.FdtPa + HLocal.FdtTotalSize - 1ULL)) {
+        FdtPtr = (CONST UINT8 *)(UINTN)HLocal.FdtPa;
+        FdtLen = HLocal.FdtTotalSize;
+      }
+      if (NxPaMapped (SrcPa) && NxPaMapped (SrcPa + 63ULL)) {
+        KernPtr = (CONST UINT8 *)(UINTN)SrcPa;
+      }
+    }
+  }
+  if (HandoffOut != NULL) {
+    CopyMem (HandoffOut, &HLocal, sizeof (HLocal));
+  }
+  return DualBootEvaluatePreflightRo (HPtr, FdtPtr, FdtLen, KernPtr, SlotMeta, PreflightOut);
+}
+
 VOID XnuLoaderMain (VOID) {
   UINT32 *Fb     = (UINT32 *)(UINTN)FALLBACK_FB_BASE;
   UINT32  Width  = FALLBACK_FB_WIDTH;
@@ -1724,13 +1759,10 @@ VOID XnuLoaderMain (VOID) {
   (VOID)ProbeRamoopsDiagRo (&Diag, &mDiagLogView);
 
   DUALBOOT_HANDOFF HProbe;
-  ZeroMem (&HProbe, sizeof (HProbe));
-  if (NxPaMapped (DUALBOOT_HANDOFF_PA)) {
-    CopyMem (&HProbe, (CONST VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (HProbe));
-    Telem.DirectReady = DualBootValidateHandoffHeader (&HProbe, NULL, NULL, NULL);
-    if (Telem.DirectReady) {
-      Telem.ActiveSlot = DetectSlotFromFdtAndBootconfig (&HProbe);
-    }
+  DUALBOOT_PREFLIGHT_STATUS Preflight;
+  Telem.DirectReady = ProbeDirectPreflightRo (NULL, &Preflight, &HProbe);
+  if (Preflight.HeaderValid && Preflight.FdtValid) {
+    Telem.ActiveSlot = DetectSlotFromFdtAndBootconfig (&HProbe);
   }
   Telem.BattValid = ReadSmemBatteryInfo (&Telem.BattSocPct, &Telem.BattMv);
   ProbeSpmiObserverRo ();
@@ -1748,6 +1780,7 @@ VOID XnuLoaderMain (VOID) {
   VisorUiInit (&Ui, Fb, Width, Height, Stride, TRUE, PreSub);
   VisorUiSetTelemetry (&Ui, PillBuf, AndroidSub, PreSub, FALSE);
   VisorUiSetDiagBadge (&Ui, Diag.Severity, Diag.BadgeText, FALSE);
+  VisorUiSetPreflight (&Ui, Preflight.DirectReady, Preflight.Line1, Preflight.Line2);
 
   EFI_INPUT_KEY DummyKey;
   while (PollKeyRaw (&DummyKey)) {}
@@ -1790,9 +1823,11 @@ VOID XnuLoaderMain (VOID) {
       Telem.SlotTries      = Cur->TriesRemaining;
     }
     Telem.BootBSafe = SlotMeta.SlotB.Present && SlotMeta.SlotB.Successful && !SlotMeta.SlotB.Unbootable;
+    Telem.DirectReady = ProbeDirectPreflightRo (&SlotMeta, &Preflight, NULL);
     DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
     DualBootFinalizeDiagSummary (&Diag, &Telem, &SlotMeta);
     DualBootFormatLogViewHeader (&Diag, &mDiagLogView);
+    VisorUiSetPreflight (&Ui, Preflight.DirectReady, Preflight.Line1, Preflight.Line2);
     VisorUiSetDiagBadge (&Ui, Diag.Severity, Diag.BadgeText, FALSE);
     VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
   }
@@ -1805,6 +1840,15 @@ VOID XnuLoaderMain (VOID) {
           Telem.ActiveSlot, (UINT32)Telem.SlotTries, Telem.SlotSuccessful ? 1 : 0,
           Telem.BattSocPct, Telem.BattMv, Telem.ChgrProbed ? (UINT32)Telem.ChgrState : 99U,
           Telem.DirectReady ? 1 : 0);
+  LogRaw ("[DualBoot-Preflight] ro=1 direct=%u hdr=%u fdt=%u kern=%u slot_meta=%u slotA_try=%u slotB_safe=%u vba=%u\r\n",
+          Preflight.DirectReady ? 1U : 0U,
+          Preflight.HeaderValid ? 1U : 0U,
+          Preflight.FdtValid ? 1U : 0U,
+          Preflight.KernelValid ? 1U : 0U,
+          Preflight.SlotMetaValid ? 1U : 0U,
+          (UINT32)Preflight.SlotATries,
+          Preflight.SlotBSafe ? 1U : 0U,
+          Preflight.VendorBootAPresent ? 1U : 0U);
   if (Diag.SerialLine[0] != 0) {
     LogRaw ("%a\r\n", Diag.SerialLine);
   }

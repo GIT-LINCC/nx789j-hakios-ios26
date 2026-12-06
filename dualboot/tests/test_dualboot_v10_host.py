@@ -755,6 +755,113 @@ static void test_ramoops_36line_paged_log_view_ro(void) {
   printf("[PASS] on-demand zero-write 36-line 3-page RAMOOPS log view & Vol+/- paging (6 suites)\n");
 }
 
+static void test_live_preflight_evaluator_ro(void) {
+  DUALBOOT_HANDOFF h;
+  memset(&h, 0, sizeof(h));
+  h.Magic            = DUALBOOT_HANDOFF_MAGIC;
+  h.FdtPa            = 0x9FA00000ULL;
+  h.ShimHeadPa       = 0xA8000000ULL;
+  h.AndroidOffset    = 0x00400000ULL;
+  h.AndroidBytes     = 35904000ULL; /* ~34 MiB */
+  h.AndroidImageSize = 0x022D0000ULL;
+  h.FdtTotalSize     = 256ULL;
+  h.Checksum         = DualBootHandoffChecksum(&h);
+
+  uint8_t fdt[256];
+  build_valid_fdt(fdt, sizeof(fdt));
+
+  uint8_t kern[64];
+  memset(kern, 0, sizeof(kern));
+  wr_le32(kern + 0x00, 0x91005A4DU);
+  wr_le64(kern + 0x08, 0ULL);
+  wr_le64(kern + 0x10, 0x022D0000ULL);
+  wr_le64(kern + 0x18, 0x0AULL);
+  wr_le32(kern + 0x38, DUALBOOT_ANDROID_ARM64_MAGIC);
+
+  DUALBOOT_GPT_SLOT_META meta;
+  memset(&meta, 0, sizeof(meta));
+  meta.Valid = true;
+  meta.SlotA.Present = true;
+  meta.SlotA.Active = true;
+  meta.SlotA.Successful = false;
+  meta.SlotA.Unbootable = false;
+  meta.SlotA.TriesRemaining = 1U;
+  meta.SlotB.Present = true;
+  meta.SlotB.Active = false;
+  meta.SlotB.Successful = true;
+  meta.SlotB.Unbootable = false;
+  meta.SlotB.TriesRemaining = 7U;
+  meta.VendorBootAPresent = true;
+
+  /* Snapshot inputs for strict zero-write immutability proof */
+  DUALBOOT_HANDOFF h_ref = h;
+  uint8_t fdt_ref[256], kern_ref[64];
+  memcpy(fdt_ref, fdt, sizeof(fdt));
+  memcpy(kern_ref, kern, sizeof(kern));
+
+  DUALBOOT_PREFLIGHT_STATUS pf;
+
+  /* 1. Full READY with LUN 4 GPT metadata */
+  assert(DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern, &meta, &pf));
+  assert(pf.HandoffMapped && pf.HeaderValid && pf.FdtValid && pf.KernelValid && pf.DirectReady);
+  assert(pf.SlotMetaValid && pf.SlotAActive && pf.SlotATries == 1U && pf.SlotBSafe && pf.VendorBootAPresent);
+  assert(strstr(pf.Line1, "Direct-Android READY") != NULL);
+  assert(strstr(pf.Line1, "CRC OK") != NULL);
+  assert(strstr(pf.Line1, "FDT 0x9FA00000") != NULL);
+  assert(strstr(pf.Line1, "ARM64 34M") != NULL);
+  assert(strstr(pf.Line2, "Slot A: ACT try=1 TRIAL") != NULL);
+  assert(strstr(pf.Line2, "Slot B: SAFE (try=7)") != NULL);
+  assert(strstr(pf.Line2, "VB_A: OK") != NULL);
+  assert(memcmp(&h, &h_ref, sizeof(h)) == 0);
+  assert(memcmp(fdt, fdt_ref, sizeof(fdt)) == 0);
+  assert(memcmp(kern, kern_ref, sizeof(kern)) == 0);
+
+  /* 2. READY before LUN 4 GPT probe (SlotMeta == NULL) */
+  assert(DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern, NULL, &pf));
+  assert(pf.DirectReady && !pf.SlotMetaValid);
+  assert(strstr(pf.Line2, "LUN4 GPT: pending") != NULL);
+
+  /* 3. Corrupt handoff checksum -> Fallback-WDT CRC FAIL */
+  DUALBOOT_HANDOFF h_bad = h;
+  h_bad.Checksum ^= 1ULL;
+  assert(!DualBootEvaluatePreflightRo(&h_bad, fdt, sizeof(fdt), kern, &meta, &pf));
+  assert(!pf.HeaderValid && !pf.DirectReady);
+  assert(strstr(pf.Line1, "Fallback-WDT") != NULL && strstr(pf.Line1, "CRC FAIL") != NULL);
+
+  /* 4. Corrupt FDT magic -> Fallback-WDT FDT FAIL */
+  uint8_t fdt_bad[256];
+  memcpy(fdt_bad, fdt, sizeof(fdt));
+  fdt_bad[0] ^= 0xFFU;
+  assert(!DualBootEvaluatePreflightRo(&h, fdt_bad, sizeof(fdt_bad), kern, &meta, &pf));
+  assert(pf.HeaderValid && !pf.FdtValid && !pf.DirectReady);
+  assert(strstr(pf.Line1, "Fallback-WDT") != NULL && strstr(pf.Line1, "FDT FAIL") != NULL);
+
+  /* 5. Corrupt ARM64 kernel magic -> Fallback-WDT ARM64 FAIL */
+  uint8_t kern_bad[64];
+  memcpy(kern_bad, kern, sizeof(kern));
+  kern_bad[0x38] = 'X';
+  assert(!DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern_bad, &meta, &pf));
+  assert(pf.HeaderValid && pf.FdtValid && !pf.KernelValid && !pf.DirectReady);
+  assert(strstr(pf.Line1, "Fallback-WDT") != NULL && strstr(pf.Line1, "ARM64 FAIL") != NULL);
+
+  /* 6. Unmapped 0xA75FF800 (H == NULL) -> Fallback-WDT NO HANDOFF */
+  assert(!DualBootEvaluatePreflightRo(NULL, NULL, 0ULL, NULL, NULL, &pf));
+  assert(!pf.HandoffMapped && !pf.DirectReady);
+  assert(strstr(pf.Line1, "Fallback-WDT") != NULL && strstr(pf.Line1, "NO HANDOFF") != NULL);
+
+  /* 7. [DualBoot-Preflight] self-echo immunity in RAMOOPS analyzer */
+  const char *pf_clean =
+    "[DB_SHIM] act=U\n"
+    "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1 Direct Android precheck failed\n"
+    "[DB_SHIM] act=U\n";
+  DUALBOOT_DIAG_SUMMARY d_chk;
+  memset(&d_chk, 0, sizeof(d_chk));
+  DualBootAnalyzeLinearLogRo((const uint8_t *)pf_clean, (uint32_t)strlen(pf_clean), &d_chk);
+  assert(!d_chk.HasPanic && !d_chk.HasBootError);
+
+  printf("[PASS] zero-write live Direct-Android Handoff & Slot-A Preflight evaluator (6+1 suites)\n");
+}
+
 int main(void) {
   test_memory_map_validation();
   test_fdt_blob_validation();
@@ -763,6 +870,7 @@ int main(void) {
   test_input_debounce_and_safe_recovery();
   test_ramoops_zero_write_diag_and_badge();
   test_ramoops_36line_paged_log_view_ro();
+  test_live_preflight_evaluator_ro();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
 }
@@ -904,7 +1012,13 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r.stdout
         v = json.loads(json_out.read_text(encoding="utf-8"))
-        assert v["ok"] is True
+        assert v["schema"] == "nx789j.dualboot.verify.v1"
+        assert v["readonly"] is True
+        assert v["verdict"] == "PASS" and v["ok"] is True
+        assert v["lun5_touched"] is False and v["boot_b_intact"] is True
+        assert v["checks_passed"] >= 3 and v["checks_failed"] == 0
+        assert v["checks"]["image"] == "pass" and v["checks"]["safety"] == "pass" and v["checks"]["log"] == "pass"
+        assert v["errors"] == [] and v["failures"] == []
         assert v["image_audit"]["stock_match"]["kernel_match"] is True
         assert v["image_audit"]["stock_match"]["avb_match"] is True
         assert v["safety_audit"]["gpt_single_trial_sim"]["refused_unsafe_boot_b"] is True
@@ -1123,7 +1237,121 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r10b.returncode != 0 and "overlaps relocated Android kernel" in r10b.stderr
 
-    print("[PASS] verify_v10_slot_a.py offline image/FD/stock/vendor_boot_a-XNUP/handoff/DBGC/chunked-replay & refusal tests")
+        # 11. Directory --preflight-bundle + --require-complete-bundle + offline --report-html -> PASS
+        bdir = tmp / "bundle_dir"
+        bdir.mkdir()
+        (bdir / "dualboot_v10_boot.img").write_bytes(db_path.read_bytes())
+        (bdir / "vendor_boot_a.img").write_bytes(vba_path.read_bytes())
+        (bdir / "SILICIUM_UEFI_DUALBOOT_v10.fd").write_bytes(fd_path.read_bytes())
+        (bdir / "stock_boot_b.img").write_bytes(stock_path.read_bytes())
+        (bdir / "handoff.bin").write_bytes(hf_path.read_bytes())
+        (bdir / "serial.log").write_text(
+            "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=88%(4150mV) chg=1 direct=1\n"
+            "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+            "[DualBoot-Diag] ro=1 dbgc=1 size=1200 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\n"
+            "[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=48 fdt=v17(871741B) kern=ARM64(flags=0xa,img=0x22d0000) initrd=40MB gicd=0x16000000 gicr=0x16080000 sp=0xa764b000\n"
+            "[DualBoot-v10] Direct Android handoff: src=0xa8400000->0xa8000000 copy=35904000 span=0x22d0000 fdt=0xab000000 tramp=0xa75fe000\n",
+            encoding="utf-8",
+        )
+        b_json = tmp / "bundle_verdict.json"
+        b_html = tmp / "bundle_report.html"
+        r11 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--preflight-bundle", str(bdir),
+                "--require-complete-bundle",
+                "--expect-outcome", "direct-android",
+                "--json-out", str(b_json),
+                "--report-html", str(b_html),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r11.stdout
+        bj = json.loads(b_json.read_text(encoding="utf-8"))
+        assert bj["schema"] == "nx789j.dualboot.verify.v1" and bj["readonly"] is True and bj["ok"] is True
+        assert bj["bundle_audit"]["ok"] is True and bj["bundle_audit"]["kind"] == "directory"
+        assert all(bj["checks"][k] == "pass" for k in ("bundle", "image", "vendor_boot_a", "handoff", "safety", "log"))
+        assert bj["log_audit"]["preflight"]["ro"] == 1 and bj["log_audit"]["preflight"]["direct"] == 1
+        hbytes = b_html.read_bytes()
+        assert b"\r" not in hbytes, "HTML report must be pure LF!"
+        htxt = hbytes.decode("utf-8")
+        assert "nx789j.dualboot.verify.v1" in htxt and "<svg " in htxt and ">PASS<" in htxt
+        assert "<script" not in htxt.lower() and "http://" not in htxt and "https://" not in htxt
+
+        # 12. JSON manifest --preflight-bundle + strict XSS html.escape audit in --report-html
+        xss_log = tmp / "xss_diag.log"
+        xss_log.write_text(
+            "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=82%(4100mV) chg=1 direct=1\n"
+            '[DualBoot-Diag] ro=1 dbgc=1 size=4096 prev=1024 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary="<script>alert(1)</script>"\n',
+            encoding="utf-8",
+        )
+        manifest_path = tmp / "preflight_manifest.json"
+        manifest_path.write_text(
+            json.dumps({
+                "boot_a": "bundle_dir/dualboot_v10_boot.img",
+                "vendor_boot_a": "bundle_dir/vendor_boot_a.img",
+                "uefi_fd": "bundle_dir/SILICIUM_UEFI_DUALBOOT_v10.fd",
+                "stock_boot": "bundle_dir/stock_boot_b.img",
+                "handoff_bin": "bundle_dir/handoff.bin",
+                "serial_log": "xss_diag.log",
+                "expect_outcome": "panic-badge",
+                "require": ["boot_a", "vendor_boot_a", "handoff_bin", "serial_log"],
+            }),
+            encoding="utf-8",
+        )
+        xss_html = tmp / "xss_report.html"
+        r12 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--preflight-bundle", str(manifest_path),
+                "--report-html", str(xss_html),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r12.stdout
+        xtxt = xss_html.read_text(encoding="utf-8")
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xtxt
+        assert "<script>alert(1)</script>" not in xtxt
+
+        # 13. Negative: incomplete --preflight-bundle with --require-complete-bundle MUST fail & still write FAIL HTML
+        inc_dir = tmp / "incomplete_bundle"
+        inc_dir.mkdir()
+        (inc_dir / "dualboot_v10_boot.img").write_bytes(db_path.read_bytes())
+        fail_html = tmp / "fail_report.html"
+        r13 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--preflight-bundle", str(inc_dir),
+                "--require-complete-bundle",
+                "--report-html", str(fail_html),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r13.returncode != 0 and "Required preflight bundle artifact missing: vendor_boot_a" in r13.stderr
+        ftxt = fail_html.read_text(encoding="utf-8")
+        assert ">FAIL<" in ftxt and "Validation Errors" in ftxt
+
+        # 14. Negative: [DualBoot-Preflight] ro=0 zero-write violation MUST fail
+        bad_pf = tmp / "bad_pf.log"
+        bad_pf.write_text(
+            "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=88%(4150mV) chg=1 direct=1\n"
+            "[DualBoot-Preflight] ro=0 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+            "[DualBoot-Diag] ro=1 dbgc=1 size=1200 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\n",
+            encoding="utf-8",
+        )
+        r14 = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(bad_pf)],
+            capture_output=True, text=True,
+        )
+        assert r14.returncode != 0 and "[DualBoot-Preflight] zero-write check failed" in r14.stderr
+
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/bundle/HTML-XSS/XNUP/handoff/DBGC/chunked-replay & refusal tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -1195,7 +1423,11 @@ def main() -> int:
         assert b"Last Boot Log (RO)" in raw, "Missing on-demand 36-line Last Boot Log (RO) modal in BdsDxe.efi!"
         assert b"ZERO-WRITE" in raw, "Missing ZERO-WRITE header label in BdsDxe.efi!"
         assert b"PAGE %u/%u (VOL+/-)" in raw, "Missing 3-page Vol+/- paging header in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], panic badge, 3-page RO modal, Safe Android, FP_ARITH=0")
+        assert b"Direct-Android READY" in raw, "Missing Page 1 Direct-Android READY preflight status in BdsDxe.efi!"
+        assert b"Fallback-WDT" in raw, "Missing Page 1 Fallback-WDT preflight status in BdsDxe.efi!"
+        assert b"0xA75FF800 HANDOFF + LUN4 GPT" in raw, "Missing Page 1 preflight card header in BdsDxe.efi!"
+        assert b"[DualBoot-Preflight] ro=1" in raw, "Missing zero-write [DualBoot-Preflight] log line in BdsDxe.efi!"
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], Page 1 preflight card, 3-page RO modal, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0
