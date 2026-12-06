@@ -231,6 +231,41 @@ int main(void) {
     hotd_prune_tracev3_dir(diag_p, 3u, &tst);
     assert(tst.kept_files == 3u && tst.pruned_files == 0u && tst.freed_bytes == 0ULL);
 
+    /* Pass 6: v44 Bounded systemstats microstackshots.gz pruning (control files & symlinks untouched) */
+    char ss_dir[320];
+    snprintf(ss_dir, sizeof(ss_dir), "%s/systemstats", base);
+    mkdir_p(ss_dir);
+    char ssf[420];
+    for (int idx = 0; idx < 8; idx++) {
+        snprintf(ssf, sizeof(ssf), "%s/%08X-10B6-44A4-8111-200A860B6861.microstackshots.bootinfo.gz", ss_dir, 0x1000 + idx);
+        write_dummy(ssf, 8192, 1700002000 + idx * 100);
+    }
+    char ss_cur[384], ss_last[384], ss_bld[384], ss_bad[384], ss_sym[420];
+    snprintf(ss_cur, sizeof(ss_cur), "%s/current_boot_uuid", ss_dir);
+    snprintf(ss_last, sizeof(ss_last), "%s/last_boot_uuid", ss_dir);
+    snprintf(ss_bld, sizeof(ss_bld), "%s/last_build", ss_dir);
+    snprintf(ss_bad, sizeof(ss_bad), "%s/not-a-uuid.microstackshots.bootinfo.gz", ss_dir);
+    snprintf(ss_sym, sizeof(ss_sym), "%s/00000001-10B6-44A4-8111-200A860B6861.microstackshots.bootinfo.gz", ss_dir);
+    write_dummy(ss_cur, 37, 1700000100);
+    write_dummy(ss_last, 37, 1700000100);
+    write_dummy(ss_bld, 6, 1700000100);
+    write_dummy(ss_bad, 1024, 1700000100);
+    assert(symlink(victim_file, ss_sym) == 0);
+
+    struct hotd_tracev3_stats sst;
+    hotd_prune_systemstats_dir(ss_dir, 4u, &sst);
+    /* 8 real microstackshots -> keep newest 4 (0x1004..0x1007), prune 0x1000..0x1003 (4 * 8192 = 32768 B) */
+    assert(sst.kept_files == 4u && sst.pruned_files == 4u && sst.freed_bytes == 32768ULL);
+    snprintf(ssf, sizeof(ssf), "%s/00001007-10B6-44A4-8111-200A860B6861.microstackshots.bootinfo.gz", ss_dir); assert(exists_lstat(ssf));
+    snprintf(ssf, sizeof(ssf), "%s/00001004-10B6-44A4-8111-200A860B6861.microstackshots.bootinfo.gz", ss_dir); assert(exists_lstat(ssf));
+    snprintf(ssf, sizeof(ssf), "%s/00001003-10B6-44A4-8111-200A860B6861.microstackshots.bootinfo.gz", ss_dir); assert(!exists_lstat(ssf));
+    snprintf(ssf, sizeof(ssf), "%s/00001000-10B6-44A4-8111-200A860B6861.microstackshots.bootinfo.gz", ss_dir); assert(!exists_lstat(ssf));
+    assert(exists_lstat(ss_cur) && exists_lstat(ss_last) && exists_lstat(ss_bld) && exists_lstat(ss_bad));
+    assert(exists_lstat(ss_sym) && exists_lstat(victim_file));
+    /* Idempotent second pass */
+    hotd_prune_systemstats_dir(ss_dir, 4u, &sst);
+    assert(sst.kept_files == 4u && sst.pruned_files == 0u && sst.freed_bytes == 0ULL);
+
     /* Cleanup temp test root */
     (void)hotd_rm_tree_safe(base, 0, NULL, NULL, NULL);
     printf("HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS\n");

@@ -2068,6 +2068,115 @@ void hotd_prune_tracev3_dir(const char *dir_path, uint32_t keep_count, struct ho
     if (stats_out != NULL) *stats_out = st;
 }
 
+static bool hotd_is_hex_ch(char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* Match strictly "<UUID>.microstackshots.<suffix>.gz" (never touches current_boot_uuid/last_boot_uuid/last_build) */
+static bool hotd_is_systemstats_microstackshot(const char *name)
+{
+    if (name == NULL) return false;
+    size_t len = strlen(name);
+    if (len < 57u || len >= 96u) return false;
+    for (size_t i = 0; i < 36u; i++) {
+        if (i == 8u || i == 13u || i == 18u || i == 23u) {
+            if (name[i] != '-') return false;
+        } else {
+            if (!hotd_is_hex_ch(name[i])) return false;
+        }
+    }
+    if (strncmp(name + 36u, ".microstackshots.", 17u) != 0) return false;
+    if (strcmp(name + (len - 3u), ".gz") != 0) return false;
+    return true;
+}
+
+#ifdef HOTD_HOST_TEST
+void hotd_prune_systemstats_dir(const char *dir_path, uint32_t keep_count, struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_systemstats_dir(const char *dir_path, uint32_t keep_count, struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || keep_count == 0u) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct ss_ent {
+        char     name[96];
+        time_t   mtime;
+        uint64_t size;
+    };
+    const uint32_t max_ents = 512u;
+    struct ss_ent *ents = (struct ss_ent *)calloc(max_ents, sizeof(*ents));
+    if (ents == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    uint32_t count = 0u;
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < max_ents) {
+            if (!hotd_is_systemstats_microstackshot(de->d_name)) continue;
+            if (strlen(de->d_name) >= sizeof(ents[0].name)) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode)) continue;
+            snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
+            ents[count].mtime = est.st_mtime;
+            ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            count++;
+        }
+        closedir(d);
+    }
+
+    /* Sort descending by (mtime, name) so newest boot microstackshot pairs stay first */
+    for (uint32_t i = 1u; i < count; i++) {
+        struct ss_ent key = ents[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            bool newer = (key.mtime > ents[j - 1u].mtime) ||
+                         (key.mtime == ents[j - 1u].mtime && strcmp(key.name, ents[j - 1u].name) > 0);
+            if (!newer) break;
+            ents[j] = ents[j - 1u];
+            j--;
+        }
+        ents[j] = key;
+    }
+
+    st.kept_files = count < keep_count ? count : keep_count;
+    char target[512];
+    for (uint32_t i = keep_count; i < count; i++) {
+        int tn = snprintf(target, sizeof(target), "%s/%s", dir_path, ents[i].name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target)) continue;
+        if (unlink(target) == 0) {
+            st.pruned_files++;
+            st.freed_bytes += ents[i].size;
+        }
+    }
+
+    free(ents);
+    if (st.pruned_files > 0u) {
+        klog("hotd: systemstats-gc dir=%s kept=%u pruned=%u freed=%llu KiB\n",
+            dir_path, st.kept_files, st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
 #ifndef HOTD_HOST_TEST
 int main(int argc, char **argv)
 {
@@ -2097,6 +2206,7 @@ int main(int argc, char **argv)
         hotd_prune_tracev3_dir("/private/var/db/diagnostics/Persist", 4u, NULL);
         hotd_prune_tracev3_dir("/private/var/db/diagnostics/Special", 8u, NULL);
         hotd_prune_tracev3_dir("/private/var/db/diagnostics/Signpost", 4u, NULL);
+        hotd_prune_systemstats_dir("/private/var/db/systemstats", 6u, NULL);
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);

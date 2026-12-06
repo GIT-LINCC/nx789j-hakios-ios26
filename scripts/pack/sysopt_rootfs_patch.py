@@ -257,6 +257,40 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # v44: protect Apple ID / AuthKit / Store daemons from mid-login / idle Jetsam SIGKILL on 8 GiB NX789J
+    # (stock InactiveHard 8-15 MiB sits far below live 19-32 MiB arm64e RSS during 2FA/sign-in pauses)
+    "com.apple.akd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.accountsd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.appleaccountd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.appstored": {
+        "ActiveSoftMemoryLimit": 96,
+        "InactiveHardMemoryLimit": 64,
+    },
+    "com.apple.amsaccountsd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.amsengagementd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.storekitd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "com.apple.jetpackassetd": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -264,6 +298,11 @@ JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
     "com.apple.fileprovider-nonui": {
         "ActiveHardMemoryLimit": 64,
         "InactiveHardMemoryLimit": 48,
+    },
+    # v44: eliminate 4x boot-time FitnessWidget fatal ActiveHard 60 MB Jetsam kills (live RSS ~61.4 MiB)
+    "com.apple.widgetkit-extension": {
+        "ActiveHardMemoryLimit": 128,
+        "InactiveHardMemoryLimit": 96,
     },
 }
 
@@ -744,9 +783,25 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.sharingd"]["InactiveHardMemoryLimit"], 64)
     assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.corespotlightservice"]["ActiveSoftMemoryLimit"], 48)
     assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.corespotlightservice"]["InactiveHardMemoryLimit"], 32)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.akd"]["ActiveSoftMemoryLimit"], 64)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.akd"]["InactiveHardMemoryLimit"], 48)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.appstored"]["ActiveSoftMemoryLimit"], 96)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.appstored"]["InactiveHardMemoryLimit"], 64)
+    for dname, soft_min, hard_min in (
+        ("com.apple.accountsd", 48, 32),
+        ("com.apple.appleaccountd", 48, 32),
+        ("com.apple.amsaccountsd", 64, 48),
+        ("com.apple.amsengagementd", 64, 48),
+        ("com.apple.storekitd", 48, 32),
+        ("com.apple.jetpackassetd", 48, 32),
+    ):
+        assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["ActiveSoftMemoryLimit"], soft_min)
+        assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["InactiveHardMemoryLimit"], hard_min)
     if has_ext_section:
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"], 64)
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"], 48)
+        assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.widgetkit-extension"]["ActiveHardMemoryLimit"], 128)
+        assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.widgetkit-extension"]["InactiveHardMemoryLimit"], 96)
     for xname in (
         "com.apple.DocumentManagerCore.Downloads",
         "com.apple.DocumentManagerCore.Rename",

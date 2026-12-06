@@ -52,6 +52,7 @@ def gate1_static_and_lf() -> None:
     assert "ak_addAnisetteHeaders" in mtxt and "hook_ak_add_anisette_hdrs" in mtxt
     assert "AKAnisetteProvisioningService" in mtxt and "hook_svc_fetch" in mtxt
     assert "should_hactivate" in mtxt and "MobileActivationDaemon" in mtxt and "mobileactivationd" in mtxt
+    assert "g_needs_kc_compat" in mtxt and "g_is_appleaccountd" in mtxt and "!g_is_accountsd" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 
@@ -69,7 +70,7 @@ def gate1_static_and_lf() -> None:
     assert "itunesstored" in pack_txt and "amsengagementd" in pack_txt and "storekitd" in pack_txt
     assert "com.redwood.sapd.plist" in pack_txt
     assert "com.apple.akd.plist" in pack_txt and "patch_akd_plist" in pack_txt
-    assert "mobileactivationd" in pack_txt
+    assert "mobileactivationd" in pack_txt and "appleaccountd" in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
     bio_m = REPO / "userland/inject_bio26.m"
     assert bio_m.is_file() and b"\r\n" not in bio_m.read_bytes()

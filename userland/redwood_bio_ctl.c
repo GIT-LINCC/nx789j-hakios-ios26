@@ -267,7 +267,8 @@ cmd_doctor(void)
 			ic_store = (strstr(ic, "libredwood26_store.dylib") != NULL &&
 			            strstr(ic, "itunesstored") != NULL &&
 			            strstr(ic, "storekitd") != NULL &&
-			            strstr(ic, "amsengagementd") != NULL);
+			            strstr(ic, "amsengagementd") != NULL &&
+			            strstr(ic, "appleaccountd") != NULL);
 			ic_mad = (strstr(ic, "mobileactivationd") != NULL);
 			const char *bio_p = strstr(ic, "libredwood26_bio.dylib");
 			if (bio_p != NULL) {

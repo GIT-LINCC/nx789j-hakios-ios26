@@ -57,8 +57,10 @@ static NSString *g_storefront = nil;
 static bool g_is_appstore = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
+static bool g_is_appleaccountd = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
+static bool g_needs_kc_compat = false;
 
 static void
 rw_log(const char *fmt, ...)
@@ -960,7 +962,7 @@ install_store_hooks(void)
 			done_req = true;
 		}
 	}
-	if (!done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
+	if (!g_is_accountsd && !done_ams && objc_getClass("AMSBagNetworkDataSource") != Nil) {
 		done_ams = true;
 		int cnt = 0;
 		cnt += rw_hook_method("ACAccount", "ams_storefront", false, (IMP)hook_ams_storefront, (IMP *)&orig_ams_storefront) ? 1 : 0;
@@ -1052,15 +1054,17 @@ hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 static void
 install_akd_kc_hooks(void)
 {
-	if (!g_is_akd) {
+	static bool kc_done = false;
+	if (!g_needs_kc_compat || kc_done) {
 		return;
 	}
+	kc_done = true;
 	void *h = dlopen("/var/jb/usr/lib/libsubstrate.dylib", RTLD_NOW);
 	if (h == NULL) {
 		h = dlopen("/var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate", RTLD_NOW);
 	}
 	if (h == NULL) {
-		rw_log("redwood_store[akd]: libsubstrate not present, skipping inline SecItem hook\n");
+		rw_log("redwood_store[%s]: libsubstrate not present, skipping inline SecItem hook\n", g_proc);
 		return;
 	}
 	rw_mshook_fn_t mshook = (rw_mshook_fn_t)dlsym(h, "MSHookFunction");
@@ -1069,7 +1073,7 @@ install_akd_kc_hooks(void)
 	}
 	mshook((void *)SecItemAdd, (void *)hook_SecItemAdd, (void **)&orig_SecItemAdd);
 	mshook((void *)SecItemUpdate, (void *)hook_SecItemUpdate, (void **)&orig_SecItemUpdate);
-	rw_log("redwood_store[akd]: installed SecItemAdd/SecItemUpdate protection-class mapping\n");
+	rw_log("redwood_store[%s]: installed SecItemAdd/SecItemUpdate protection-class mapping\n", g_proc);
 }
 
 /* ============================================================================
@@ -1677,6 +1681,7 @@ redwood_store26_init(void)
 
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
+	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	if (g_is_mad) {
@@ -1690,9 +1695,15 @@ redwood_store26_init(void)
 	    strcmp(g_proc, "storekitd") == 0 ||
 	    strcmp(g_proc, "jetpackassetd") == 0 ||
 	    strcmp(g_proc, "itunesstored") == 0;
+	g_needs_kc_compat = g_is_akd || g_is_accountsd || g_is_appleaccountd ||
+	    g_is_appstore ||
+	    strcmp(g_proc, "itunesstored") == 0 ||
+	    strcmp(g_proc, "appstored") == 0 ||
+	    strcmp(g_proc, "amsaccountsd") == 0;
 
-	rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d)\n",
-	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0);
+	rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d)\n",
+	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
+	    g_needs_kc_compat ? 1 : 0);
 
 	rw_install_all_objc_hooks();
 	try_hook_metal_vfx();
