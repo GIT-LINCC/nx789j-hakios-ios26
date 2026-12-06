@@ -662,12 +662,62 @@ bb_dsds_sync_qmux(bb_dsds_guard *g, struct hakios_bb_qmux *q)
 	return hakios_bb_qmux_has_pending_active_subs(q);
 }
 
+/*
+ * Wave 7 zero-PII control-plane dark-wake observer:
+ *   Passively counts incoming QMI VOICE ALL_CALL_STATUS_IND (0x002E) and WMS EVENT_REPORT_IND
+ *   (0x0001) wakeups after >=5s QRTR RX silence, strictly inspecting (svc, flags, msg_id) and
+ *   monotonic uptime ms (zero caller numbers, zero SMS content, zero PII).
+ */
+#define BB_WAKE_IDLE_GAP_MS 5000ULL
+
+struct bb_wake_obs {
+	uint64_t last_rx_ms;
+	uint32_t voice_ind_cnt;
+	uint32_t wms_ind_cnt;
+	uint32_t dark_voice_wakes;
+	uint32_t dark_voice_gap_max_ms;
+};
+
+static inline void
+bb_wake_observe_rx(bb_wake_obs *w, uint8_t svc, uint8_t flags, uint16_t msg_id, uint64_t now_ms)
+{
+	if (w == nullptr || now_ms == 0ULL) {
+		return;
+	}
+	uint64_t gap = (w->last_rx_ms != 0ULL && now_ms >= w->last_rx_ms) ? (now_ms - w->last_rx_ms) : 0ULL;
+	w->last_rx_ms = now_ms;
+	if (flags != HAKIOS_BB_QMI_FLAG_IND) {
+		return;
+	}
+	if (svc == HAKIOS_BB_SVC_VOICE && msg_id == 0x002EU) {
+		w->voice_ind_cnt++;
+		if (gap >= BB_WAKE_IDLE_GAP_MS) {
+			w->dark_voice_wakes++;
+			uint32_t g32 = (gap > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)gap;
+			if (g32 > w->dark_voice_gap_max_ms) {
+				w->dark_voice_gap_max_ms = g32;
+			}
+		}
+	} else if (svc == HAKIOS_BB_SVC_WMS && msg_id == 0x0001U) {
+		w->wms_ind_cnt++;
+	}
+}
+
 #ifdef HAKIOS_BB_HOST_LOGIC_ONLY
 extern "C" void hakios_bb_test_dsds_init(bb_dsds_guard *g, uint8_t manual_boot_mask);
 extern "C" void hakios_bb_test_dsds_on_ssr(bb_dsds_guard *g);
 extern "C" bool hakios_bb_test_dsds_observe_uim(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len);
 extern "C" bool hakios_bb_test_dsds_observe_nas(bb_dsds_guard *g, uint8_t sub, const uint8_t *sdu, uint32_t len);
 extern "C" bool hakios_bb_test_dsds_sync_qmux(bb_dsds_guard *g, struct hakios_bb_qmux *q);
+extern "C" void hakios_bb_test_wake_observe_rx(bb_wake_obs *w, uint8_t svc, uint8_t flags,
+    uint16_t msg_id, uint64_t now_ms);
+
+extern "C" void
+hakios_bb_test_wake_observe_rx(bb_wake_obs *w, uint8_t svc, uint8_t flags,
+    uint16_t msg_id, uint64_t now_ms)
+{
+	bb_wake_observe_rx(w, svc, flags, msg_id, now_ms);
+}
 
 extern "C" void
 hakios_bb_test_dsds_init(bb_dsds_guard *g, uint8_t manual_boot_mask)
@@ -878,6 +928,7 @@ struct hakios_bb_runtime {
 	uint32_t                      log_ctl_sync;
 	bb_recent_qmi_ring            recent_qmi;
 	bb_dsds_guard                 dsds;
+	bb_wake_obs                   wake_obs;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -903,6 +954,15 @@ static hakios_bb_runtime *g_bb = nullptr;
 static int g_bb_enabled_cached = -1;
 static hakios_bb_wake_fn g_bb_tx_wake_cb = nullptr;
 static void *g_bb_tx_wake_ctx = nullptr;
+
+static inline uint64_t
+bb_now_ms(void)
+{
+	uint64_t up = 0ULL, ns = 0ULL;
+	clock_get_uptime(&up);
+	absolutetime_to_nanoseconds(up, &ns);
+	return ns / 1000000ULL;
+}
 
 /* Lockless TX wakeup hook (strictly invoked outside g_bb->lock). */
 static inline void
@@ -2860,7 +2920,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0 dad5561=0) "
 		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0) "
 		    "a1pt(tx=0,ok=0,er=0,e4n=0,e4s=0,e6=0,4b=0) "
-		    "dsds(p=0,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0)");
+		    "dsds(p=0,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0) "
+		    "wk(v=0,s=0,dv=0,g=0)");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -2871,6 +2932,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t nas24, nas4d, nas1007, nasa1, nase4, nas_bc, nas_e03, nas_vp, wms20, dms2d, dad5561;
 	uint32_t a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx;
 	uint32_t ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em;
+	uint32_t wk_v, wk_s, wk_dv, wk_g;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -2920,6 +2982,10 @@ bb_format_qmi_stats(char *out, size_t cap)
 	ds_trig = g_bb->dsds.auto_4b_triggers;
 	ds_def = g_bb->dsds.call_defer_cnt;
 	ds_em = g_bb->dsds.sub1_emerg_obs;
+	wk_v = g_bb->wake_obs.voice_ind_cnt;
+	wk_s = g_bb->wake_obs.wms_ind_cnt;
+	wk_dv = g_bb->wake_obs.dark_voice_wakes;
+	wk_g = g_bb->wake_obs.dark_voice_gap_max_ms;
 	IOLockUnlock(g_bb->lock);
 
 	uint32_t app_uc = __atomic_load_n(&g_bb->stat_appender_uc, __ATOMIC_RELAXED);
@@ -2932,7 +2998,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u dad5561=%u) "
 	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u) "
 	    "a1pt(tx=%u,ok=%u,er=%u,e4n=%u,e4s=%u,e6=%u,4b=%u) "
-	    "dsds(p=%u,sim=0x%x/0x%x,srv=%u/%u,tgt=0x%x,t=%u,d=%u,em=%u)",
+	    "dsds(p=%u,sim=0x%x/0x%x,srv=%u/%u,tgt=0x%x,t=%u,d=%u,em=%u) "
+	    "wk(v=%u,s=%u,dv=%u,g=%u)",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -2951,7 +3018,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    nas24, nas4d, dms2d, app_uc, app_calls, dad5561,
 	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp,
 	    a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx,
-	    ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em);
+	    ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em,
+	    wk_v, wk_s, wk_dv, wk_g);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -3193,6 +3261,7 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 		uint16_t smsg = (uint16_t)((uint16_t)sb[3] | ((uint16_t)sb[4] << 8));
 		uint16_t serr = (r.evt_has_err != 0U) ? r.evt_qmi_err : 0U;
 		bb_recent_qmi_push(&g_bb->recent_qmi, 1U, r.service, r.cid, sb[0], smsg, serr);
+		bb_wake_observe_rx(&g_bb->wake_obs, r.service, sb[0], smsg, bb_now_ms());
 		if (r.service == HAKIOS_BB_SVC_WDS &&
 		    sb[0] == HAKIOS_BB_QMI_FLAG_RESP &&
 		    smsg == 0x002DU && r.evt_has_err == 0U) {
@@ -3538,6 +3607,7 @@ hakios_bb_bridge_ssr_notify(void)
 	IOLockLock(g_bb->lock);
 	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
 	bb_dsds_on_ssr(&g_bb->dsds);
+	g_bb->wake_obs.last_rx_ms = 0ULL;
 	g_bb->appender.pdp_blocked_mask = 0U;
 	memset(&g_bb->recent_qmi, 0, sizeof(g_bb->recent_qmi));
 	__atomic_store_n(&g_bb->log_qmi_err, 0U, __ATOMIC_RELAXED);

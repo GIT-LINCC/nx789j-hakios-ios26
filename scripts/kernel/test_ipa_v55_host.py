@@ -2858,7 +2858,9 @@ test_v58_wave6_throughput_mbuf_coalesce_and_quiesce(void)
 	assert(IPA_MODEM_TX_SLOTS == 64u);
 	assert(IPA_POLL_EV_BUDGET == 64u);
 	assert(IPA_DB_BATCH_STRIDE == 16u);
-	assert(IPA_RX_MBUF_CACHE_CAP == 32u);
+	assert(IPA_RX_MBUF_CACHE_CAP == 64u);
+	assert(IPA_RX_MBUF_CACHE_LOW_WM == 48u);
+	assert(IPA_TX_BULK_HI_WM == 56u);
 
 	hakios_ipa_reset_for_test();
 	emu_init(e, 0u);
@@ -3025,6 +3027,226 @@ test_v58_wave6_throughput_mbuf_coalesce_and_quiesce(void)
 	printf("  [PASS] Suite P: v58-wave6 TX64/ENOBUFS-wake, batched DBs, single-copy UL, RX mbuf cache, VoLTE-safe coalesce & quiesce\n");
 }
 
+static void
+make_ipv6_esp(uint8_t *buf, size_t len, uint8_t tag)
+{
+	assert(len >= 48u);
+	memset(buf, 0, len);
+	buf[0] = 0x60u;
+	wr_be16(buf + 4u, (uint16_t)(len - 40u));
+	buf[6] = 50u; /* IPsec ESP */
+	buf[7] = 64u;
+	buf[8] = 0x20u; buf[9] = 0x01u; buf[23] = tag;
+	buf[24] = 0x20u; buf[25] = 0x01u; buf[39] = (uint8_t)(tag ^ 0xFFu);
+}
+
+static void
+make_ipv6_udp_ports(uint8_t *buf, size_t len, uint16_t sport, uint16_t dport, uint8_t tag)
+{
+	assert(len >= 48u);
+	memset(buf, 0, len);
+	buf[0] = 0x60u;
+	wr_be16(buf + 4u, (uint16_t)(len - 40u));
+	buf[6] = 17u; /* UDP */
+	buf[7] = 64u;
+	buf[8] = 0x20u; buf[9] = 0x01u; buf[23] = tag;
+	buf[24] = 0x20u; buf[25] = 0x01u; buf[39] = (uint8_t)(tag ^ 0xFFu);
+	wr_be16(buf + 40u, sport);
+	wr_be16(buf + 42u, dport);
+	wr_be16(buf + 44u, (uint16_t)(len - 40u));
+}
+
+static void
+test_v58_wave7_batch_volte_wake_and_qmap_fc(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct v23_wake_ctx tx_wc;
+	struct v23_wake_ctx rx_wc;
+	char sbuf[512];
+
+	hakios_ipa_reset_for_test();
+	emu_init(e, 0u);
+	e->now_ms_val = 10000ULL;
+	memset(&tx_wc, 0, sizeof(tx_wc));
+	memset(&rx_wc, 0, sizeof(rx_wc));
+	build_ops(&ops);
+
+	assert(hakios_ipa_init(&ops, e) == 0);
+	hakios_ipa_set_rx_cb(emu_rx_cb, e);
+	hakios_ipa_set_tx_wake_cb(v23_rx_irq_wake_cb, &tx_wc);
+	hakios_ipa_set_rx_irq_wake_cb(v23_rx_irq_wake_cb, &rx_wc);
+	assert(hakios_ipa_hw_start() == 0);
+
+	hakios_ipa_on_mpss_qmi_server(0u, 99u, true);
+	uint8_t qmsg[64];
+	uint8_t rsp_tlvs[15] = {
+		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x12u, 0x01u, 0x00u, 0x00u,
+		0x10u, 0x04u, 0x00u, 0x18u,
+	};
+	size_t qlen = build_qmi_msg(qmsg, HAKIOS_QMI_CTRL_RSP, 1u,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp_tlvs, 11u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qmsg, qlen) == 0);
+	assert(g_ipa.rx_mbuf_cache_cnt == IPA_RX_MBUF_CACHE_CAP);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+
+	/* 1. Multi-packet QMAPv5 batching (4 pkts/agg x 4 RX slots = 16 pkts in 1 batch) + low-WM refill hysteresis */
+	uint8_t ip4[64];
+	make_ipv4_udp(ip4, sizeof(ip4), 0x31u);
+	uint8_t agg4[512];
+	size_t aoff = 0u;
+	for (uint32_t k = 0u; k < 4u; k++) {
+		size_t fl = 0u;
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, ip4, sizeof(ip4),
+		    agg4 + aoff, sizeof(agg4) - aoff, &fl) == 0);
+		aoff += fl;
+	}
+	uint32_t refills0 = g_ipa.rx_mbuf_refill_ops;
+	/* Single 4-pkt agg consumes 64 -> 60 (>= LOW_WM 48): ZERO refill churn! */
+	emu_inject_modem_rx(e, agg4, aoff);
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.rx_mbuf_cache_cnt == 60u && g_ipa.rx_mbuf_refill_ops == refills0);
+	assert(g_ipa.rx_batch_submits == 1u && g_ipa.rx_batch_multi == 1u && g_ipa.rx_batch_max_pkts == 4u);
+
+	/* 4x 4-pkt agg = 16 pkts in 1 poll (60 -> 44 < LOW_WM 48 -> refills once back to 64!) */
+	for (uint32_t s = 0u; s < 4u; s++) {
+		emu_inject_modem_rx(e, agg4, aoff);
+	}
+	assert(hakios_ipa_poll() == 4u);
+	assert(g_ipa.rx_mbuf_cache_cnt == IPA_RX_MBUF_CACHE_CAP && g_ipa.rx_mbuf_refill_ops == refills0 + 1u);
+	assert(g_ipa.rx_batch_submits == 2u && g_ipa.rx_batch_multi == 2u && g_ipa.rx_batch_max_pkts == 16u);
+
+	/* 2. Dark-screen VoLTE SIP INVITE / IPsec ESP pdp_ip1 zero-PII wake latency telemetry */
+	uint8_t esp6[80], sip6[80], rtp6[80];
+	make_ipv6_esp(esp6, sizeof(esp6), 0x11u);
+	make_ipv6_udp_ports(sip6, sizeof(sip6), 5060u, 5060u, 0x22u);
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 20000u, 20002u, 0x33u);
+	assert(ipa_pdp1_is_ims_signaling(esp6, sizeof(esp6)));
+	assert(ipa_pdp1_is_ims_signaling(sip6, sizeof(sip6)));
+	assert(!ipa_pdp1_is_ims_signaling(rtp6, sizeof(rtp6)));
+
+	uint8_t qesp[128], qsip[128], qrtp[128], qip4[128];
+	size_t qespl = 0u, qsipl = 0u, qrtpl = 0u, qip4l = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, esp6, sizeof(esp6), qesp, sizeof(qesp), &qespl) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, sip6, sizeof(sip6), qsip, sizeof(qsip), &qsipl) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6), qrtp, sizeof(qrtp), &qrtpl) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 1u, ip4, sizeof(ip4), qip4, sizeof(qip4), &qip4l) == 0);
+
+	/* Arm SPI 464, fire hard-IRQ at t=10000, deliver pdp_ip1 ESP at t=10003 (+3 ms wake latency) */
+	assert(hakios_ipa_gsi_irq_arm());
+	emu_inject_modem_rx(e, qesp, qespl);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	assert(hakios_ipa_gsi_irq_disarm());
+	e->now_ms_val = 10003ULL;
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.pdp1_wake_cnt == 1u && g_ipa.pdp1_wake_sig_cnt == 1u &&
+	    g_ipa.pdp1_wake_irq_cnt == 1u && g_ipa.pdp1_wake_lat_last_ms == 3u && g_ipa.pdp1_wake_lat_max_ms == 3u);
+
+	/* Mid-call 20 ms RTP must NOT increment wake counters */
+	e->now_ms_val = 10023ULL;
+	emu_inject_modem_rx(e, qrtp, qrtpl);
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.pdp1_wake_cnt == 1u && g_ipa.pdp1_wake_sig_cnt == 1u);
+
+	/* Stale IRQ isolation: SPI 464 for pdp_ip0 at t=10600 must NOT misattribute to polled pdp_ip1 SIP at t=10700 */
+	e->now_ms_val = 10600ULL;
+	assert(hakios_ipa_gsi_irq_arm());
+	emu_inject_modem_rx(e, qip4, qip4l);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	assert(hakios_ipa_gsi_irq_disarm());
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.gsi_irq_last_fire_ms == 0ULL);
+
+	e->now_ms_val = 10700ULL;
+	emu_inject_modem_rx(e, qsip, qsipl);
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.pdp1_wake_cnt == 2u && g_ipa.pdp1_wake_sig_cnt == 2u &&
+	    g_ipa.pdp1_wake_irq_cnt == 1u && g_ipa.pdp1_wake_lat_max_ms == 3u);
+
+	/* 3. Per-PDP QMAP Flow-Control (FLOW_DISABLE -> ENOBUFS + pdp_ip1 isolated -> FLOW_ENABLE wakes TX + 15s watchdog) */
+	uint8_t fc_cmd[16];
+	memset(fc_cmd, 0, sizeof(fc_cmd));
+	fc_cmd[0] = HAKIOS_QMAP_FLAG_CMD;
+	fc_cmd[1] = 1u; /* mux_id=1 (pdp_ip0) */
+	wr_be16(fc_cmd + 2u, 12u);
+	fc_cmd[4] = HAKIOS_QMAP_CMD_FLOW_DISABLE;
+	fc_cmd[5] = HAKIOS_QMAP_CMD_TYPE_REQ;
+	emu_inject_modem_rx(e, fc_cmd, sizeof(fc_cmd));
+	assert(hakios_ipa_poll() >= 1u);
+	assert(g_ipa.pdp[0].congested && g_ipa.tx_fc_disable_rx == 1u);
+
+	/* pdp_ip0 blocked with ENOBUFS + tx_wake_cb; pdp_ip1 completely unaffected! */
+	uint32_t tw0 = tx_wc.wakes;
+	assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == ENOBUFS);
+	assert(g_ipa.tx_fc_drops == 1u && tx_wc.wakes == tw0 + 1u);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(hakios_ipa_poll() >= 1u);
+
+	/* FLOW_ENABLE clears congestion & wakes TX outside locks -> pdp_ip0 resumes immediately */
+	fc_cmd[4] = HAKIOS_QMAP_CMD_FLOW_ENABLE;
+	uint32_t tw1 = tx_wc.wakes;
+	emu_inject_modem_rx(e, fc_cmd, sizeof(fc_cmd));
+	assert(hakios_ipa_poll() >= 1u);
+	assert(!g_ipa.pdp[0].congested && g_ipa.tx_fc_enable_rx == 1u && tx_wc.wakes >= tw1 + 1u);
+	assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == 0);
+	assert(hakios_ipa_poll() >= 1u);
+
+	/* 15 s safety watchdog auto-unwedges a missed FLOW_ENABLE */
+	fc_cmd[4] = HAKIOS_QMAP_CMD_FLOW_DISABLE;
+	emu_inject_modem_rx(e, fc_cmd, sizeof(fc_cmd));
+	assert(hakios_ipa_poll() >= 1u);
+	assert(g_ipa.pdp[0].congested);
+	e->now_ms_val += IPA_QMAP_FC_MAX_HOLD_MS;
+	assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == 0);
+	assert(!g_ipa.pdp[0].congested && g_ipa.tx_fc_watchdog_clears == 1u);
+	assert(hakios_ipa_poll() >= 1u);
+
+	/* 4. Dynamic VoLTE-active TX watermark (56/64): 8 reserved slots guarantee 0 VoLTE RTP drops under 100% pdp_ip0 load */
+	e->now_ms_val = 30000ULL;
+	e->auto_complete_tx = false;
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0); /* activates pdp1_tx_last_ms = 30000, slots=1 */
+	for (uint32_t i = 1u; i < IPA_TX_BULK_HI_WM; i++) {
+		assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == 0);
+	}
+	assert(g_ipa.tx_slots_in_use == IPA_TX_BULK_HI_WM);
+	uint32_t tw2 = tx_wc.wakes;
+	assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == ENOBUFS);
+	assert(g_ipa.tx_wm_throttles == 1u && tx_wc.wakes == tw2 + 1u);
+	/* All 8 reserved slots (56..63) MUST accept pdp_ip1 VoLTE RTP seamlessly! */
+	for (uint32_t i = 0u; i < (IPA_MODEM_TX_SLOTS - IPA_TX_BULK_HI_WM); i++) {
+		assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	}
+	assert(g_ipa.tx_slots_in_use == IPA_MODEM_TX_SLOTS);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == ENOBUFS);
+
+	/* Drain all 64 TX completions -> tx_slots_in_use returns cleanly to 0 */
+	uint32_t tx_base = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_2(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2];
+	struct ipa_gsi_chan *txc = &g_ipa.chans[IPA_CHAN_MODEM_TX];
+	uint16_t start_tre = (uint16_t)((txc->tre_wp + txc->tre_count - IPA_MODEM_TX_SLOTS) % txc->tre_count);
+	for (uint32_t i = 0u; i < IPA_MODEM_TX_SLOTS; i++) {
+		uint16_t ti = (uint16_t)((start_tre + i) % txc->tre_count);
+		emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_TX,
+		    (uint64_t)tx_base + (uint64_t)ti * 16ULL, 80u, HAKIOS_GSI_EVT_CODE_EOT);
+	}
+	assert(hakios_ipa_poll() == IPA_MODEM_TX_SLOTS);
+	assert(g_ipa.tx_slots_in_use == 0u);
+	e->auto_complete_tx = true;
+
+	/* 5. Telemetry w7(...) format check + clean quiesce zero-leak */
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w7(b=6/2/16,fc=2/1/1,wm=1,p1w=2/2/3)") != NULL);
+
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	hakios_ipa_set_tx_wake_cb(NULL, NULL);
+	hakios_ipa_set_rx_irq_wake_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite R: v58-wave7 QMAPv5 batch ifnet_input_extended, low-WM RX cache, dark VoLTE wake latency & QMAP FC/VoLTE TX headroom\n");
+}
+
 int
 main(void)
 {
@@ -3043,6 +3265,7 @@ main(void)
 	test_v23_gsi_irq_rx32_and_pdp1_gaps();
 	test_v24_gsi_irq_3state_cooldown_and_ssr();
 	test_v58_wave6_throughput_mbuf_coalesce_and_quiesce();
+	test_v58_wave7_batch_volte_wake_and_qmap_fc();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -3340,7 +3563,20 @@ main(void)
 		(void)bb_dsds_observe_nas_sdu(&g, (uint8_t)(i & 1U), fuzz, flen);
 	}
 
-	printf("  [PASS] Suite Q: Wave 6 DSDS anti-tune-away guard (UIM/NAS parse, 2x debounce, call defer, 0x004B wire, SSR & 2000x fuzz)\n");
+	/* 8. Wave 7 zero-PII control-plane dark-wake observer (VOICE 0x002E & WMS 0x0001) */
+	bb_wake_obs wobs;
+	memset(&wobs, 0, sizeof(wobs));
+	bb_wake_observe_rx(&wobs, HAKIOS_BB_SVC_NAS, HAKIOS_BB_QMI_FLAG_IND, 0x004EU, 1000ULL);
+	bb_wake_observe_rx(&wobs, HAKIOS_BB_SVC_VOICE, HAKIOS_BB_QMI_FLAG_RESP, 0x002EU, 15000ULL); /* RESP ignored */
+	assert(wobs.voice_ind_cnt == 0U && wobs.dark_voice_wakes == 0U);
+	bb_wake_observe_rx(&wobs, HAKIOS_BB_SVC_VOICE, HAKIOS_BB_QMI_FLAG_IND, 0x002EU, 27000ULL); /* +12s dark wake */
+	assert(wobs.voice_ind_cnt == 1U && wobs.dark_voice_wakes == 1U && wobs.dark_voice_gap_max_ms == 12000U);
+	bb_wake_observe_rx(&wobs, HAKIOS_BB_SVC_VOICE, HAKIOS_BB_QMI_FLAG_IND, 0x002EU, 27200ULL); /* +200ms not dark */
+	assert(wobs.voice_ind_cnt == 2U && wobs.dark_voice_wakes == 1U && wobs.dark_voice_gap_max_ms == 12000U);
+	bb_wake_observe_rx(&wobs, HAKIOS_BB_SVC_WMS, HAKIOS_BB_QMI_FLAG_IND, 0x0001U, 28000ULL);
+	assert(wobs.wms_ind_cnt == 1U);
+
+	printf("  [PASS] Suite Q: Wave 6/7 DSDS anti-tune-away guard & zero-PII VOICE/WMS dark-wake observer (2000x fuzz)\n");
 	printf("ALL_DSDS_BB_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -3439,12 +3675,18 @@ def check_static_invariants() -> None:
         )
     assert "IPA_MODEM_RX_SLOTS              32u" in src, "IPA_MODEM_RX_SLOTS must be 32u in v23"
     assert "IPA_MODEM_TX_SLOTS              64u" in src, "IPA_MODEM_TX_SLOTS must be 64u in v58-wave6"
+    assert "IPA_TX_BULK_HI_WM               56u" in src, "IPA_TX_BULK_HI_WM must be 56u in v58-wave7"
     assert "IPA_POLL_EV_BUDGET              64u" in src, "missing bounded IPA_POLL_EV_BUDGET in v58-wave6"
     assert "IPA_DB_BATCH_STRIDE             16u" in src, "missing IPA_DB_BATCH_STRIDE in v58-wave6"
-    assert "IPA_RX_MBUF_CACHE_CAP           32u" in src, "missing IPA_RX_MBUF_CACHE_CAP in v58-wave6"
+    assert "IPA_RX_MBUF_CACHE_CAP           64u" in src, "IPA_RX_MBUF_CACHE_CAP must be 64u in v58-wave7"
+    assert "IPA_RX_MBUF_CACHE_LOW_WM        48u" in src, "missing IPA_RX_MBUF_CACHE_LOW_WM in v58-wave7"
+    assert "ifnet_input_extended(" in src, "missing O(1) batch ifnet_input_extended() in v58-wave7"
     assert "ipa_pdp_send_mbuf_locked(" in src, "missing single-copy UL TX helper in v58-wave6"
+    assert "ipa_pdp_check_tx_backpressure_locked(" in src, "missing QMAP FC & VoLTE watermark helper in v58-wave7"
+    assert "ipa_pdp1_is_ims_signaling(" in src, "missing zero-PII VoLTE signaling wake classifier in v58-wave7"
     assert "nx789j_ipa_irq_coalesce" in src, "missing VoLTE-safe bulk IRQ coalescing sysctl in v58-wave6"
     assert "w6(db=%u,mc=%u/%u,csk=%u,ew=%u)" in src, "missing Wave 6 telemetry format"
+    assert "w7(b=%u/%u/%u,fc=%u/%u/%u,wm=%u,p1w=%u/%u/%u)" in src, "missing Wave 7 telemetry format"
     assert "IPA_GSI_IRQ_STORM_LIMIT         32u" in src, "IPA_GSI_IRQ_STORM_LIMIT must be 32u in v24"
     assert "IPA_GSI_IRQ_ST_DISARMING        2u" in src, "missing 3-state DISARMING constant in v24"
     assert "IPA_GSI_IRQ_COOLDOWN_MS         10000ULL" in src, "missing 10s cooldown constant in v24"

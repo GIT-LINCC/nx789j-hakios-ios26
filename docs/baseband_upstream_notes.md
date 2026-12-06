@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave6`）  
+> 最后核验与更新：2026-12-07（`v58-wave7`）  
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -24,6 +24,10 @@
     - 新增锁外预填充的 32 槽 2048 B 单簇 RX mbuf 缓存（`ipa_rx_mbuf_cache_*`，SSR 与关机时严格锁外释放，零泄漏）；
     - 新增 VoLTE 安全的自适应批量中断合并（`hw.nx789j_ipa_irq_coalesce`，连续 `pdp_ip0` 批量突发期间软件暂缓 SPI 464 重武装 `8 ms`，任意 `pdp_ip1` VoLTE RTP 在 `2000 ms` 窗口内即刻零延迟旁路，不改动硬件 `EV_CNTXT_8`）；
     - `hakios_ipa_quiesce()` 增加有界 `<= 5 ms` ISR 排空等待与 `smp2p_clock_query` 竞态保护，确保深睡/唤醒与 SSR 重启完全幂等无泄漏。
+- **Wave 7（`v58-wave7`）`pdp_ip0` 批量 `ifnet_input_extended` + 暗屏 VoLTE 唤醒延迟观测 + QMAP 流控背压**：
+  - **O(1) 链表单次批量上送（`hakios_ipa_v55.c`）**：`ipa_rx_batch_flush_unlocked()` 升级调用 XNU `ifnet_input_extended(ifp, head, tail, &st)` 直接移交头尾指针消除 DLIL 链表尾遍历；`IPA_RX_MBUF_CACHE_CAP` 扩至 `64`（`128 KiB` 仅 `DATA_READY` 期瞬态预分配）并引入低水位滞回补给（`IPA_RX_MBUF_CACHE_LOW_WM=48`），吸收多包聚合 QMAPv5 突发同时削减 ~16x 补给锁竞争。
+  - **暗屏 VoLTE SIP `INVITE` / `pdp_ip1` 零 PII 唤醒延迟观测（`hakios_ipa_v55.c` + `HakiosBaseband.cpp`）**：SPI 464 无锁顶半部记录硬中断单调时间戳，当 `pdp_ip1` 静默 `>=500 ms` 后收到新帧时按纯 L3/L4 协议号与端口（ESP `50`、NAT-T `4500`、SIP `5060/5061`，零载荷/IP/PII）计量 IRQ→投递端到端延迟与静默唤醒次数，并在每轮轮询结束清理旧时间戳杜绝跨轮误归因；`HakiosBaseband.cpp` 同步增加 `bb_wake_obs` 零 PII 观测 `VOICE 0x002E` / `WMS 0x0001` 暗屏唤醒（`wk(...)`）。
+  - **QMAP 流控背压与动态 VoLTE 上行槽位预留（`hakios_ipa_v55.c`）**：`ipa_handle_qmap_ctrl_replies()` 实装按 `mux_id` 隔离的 `QMAP_CMD_FLOW_DISABLE` / `FLOW_ENABLE` 拥塞门禁（附 `15 s` 防卡死自动解除看门狗，且 `FLOW_ENABLE` 在锁外即时触发 `tx_wake_cb`）；当 `pdp_ip1` VoLTE 活跃（`2 s` 窗口内有收/发）时自动对 `pdp_ip0` 启用 `56/64` 上行高水位背压（无通话时 `pdp_ip0` 独享全量 `64/64` 峰值吞吐），为 VoLTE RTP 与 QMAP 控制 ACK 永久保留 8 个专用 TX DMA 槽位。
 
 ---
 
@@ -41,9 +45,9 @@
 ## 三、关键观测指标与后续方向
 
 1. **运行期观测接口（零 PII）**：
-   - `sysctl hw.nx789j_bb_qmi_stats`：新增 `dsds(p=<policy>,sim=<pres>/<abs>,srv=<s0>/<s1>,tgt=<des>/<app>,t=<4b_cnt>,d=<call_defer>,em=<sub1_emerg>)`。
-   - `sysctl hw.nx789j_ipa_stats`：新增 `w6(db=<saved>,mc=<hit>/<miss>,csk=<coalesce_skips>,ew=<enobufs_wakes>)`。
+   - `sysctl hw.nx789j_bb_qmi_stats`：含 `dsds(p=<policy>,sim=<pres>/<abs>,srv=<s0>/<s1>,tgt=<applied>,t=<4b_cnt>,d=<call_defer>,em=<sub1_emerg>)` 与 `wk(v=<voice_ind>,s=<wms_ind>,dv=<dark_voice_wakes>,g=<max_gap_ms>)`。
+   - `sysctl hw.nx789j_ipa_stats`：含 `w6(db=<saved>,mc=<hit>/<miss>,csk=<coalesce_skips>,ew=<enobufs_wakes>)` 与 `w7(b=<submits>/<multi>/<max_pkts>,fc=<dis>/<en>/<drops>,wm=<volte_wm_throttles>,p1w=<wakes>/<sig>/<max_lat_ms>)`。
    - 运行期 A/B 调优开关（无需修改 `cmdline`）：`hw.nx789j_bb_dsds_policy`（`0..4`）与 `hw.nx789j_ipa_irq_coalesce`（`0..1`）。
 2. **后续演进候选**：
-   - 真机长稳压测对比 `hw.nx789j_bb_dsds_policy=1` vs `4` 在双卡弱网/无服务副卡场景下的 VoLTE 抖动（`pdp1_gap`）与待机功耗；
-   - 评估 `pdp_ip0` 下行 LRO / QMAPv5 多包批量上送（`ifnet_input_extended` 链表化）进一步降低高码率 5G 下载时的协议栈锁竞争。
+   - 结合 `v58-wave6`/`v58-wave7` 真机回采的 `dsds(...)`、`wk(...)`、`w6(...)`、`w7(...)` 实测数据，开展 5G 满载上传并发 VoLTE 通话压测与双卡弱网 `policy=1` vs `4` 功耗/抖动闭环调优；
+   - 评估 `pdp_ip0` 上行 QMAPv5 多包合帧（UL aggregation）进一步降低 5G 高码率上传的 GSI TRE / Doorbell 开销。
