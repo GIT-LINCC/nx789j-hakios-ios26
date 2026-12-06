@@ -68,4 +68,136 @@ rw_anisette_parse_rinfo(const char *s)
 	return val > 0ULL ? val : RW_ANISETTE_DEFAULT_RINFO;
 }
 
+/* Parse http://<host>[:<port>][/<path>] for direct POSIX TCP probing (https:// returns false). */
+static inline bool
+rw_anisette_parse_http_endpoint(const char *url, char *host_out, size_t host_cap,
+    uint16_t *port_out, char *path_out, size_t path_cap)
+{
+	if (host_out != NULL && host_cap > 0u) host_out[0] = '\0';
+	if (path_out != NULL && path_cap > 0u) path_out[0] = '\0';
+	if (port_out != NULL) *port_out = 0u;
+	if (url == NULL || host_out == NULL || host_cap < 4u || port_out == NULL ||
+	    path_out == NULL || path_cap < 2u) {
+		return false;
+	}
+	if (strncmp(url, "http://", 7u) != 0) return false;
+	const char *p = url + 7u;
+	if (*p == '\0' || *p == '/' || *p == ':' || *p == '[') return false;
+
+	const char *slash = strchr(p, '/');
+	const char *auth_end = slash != NULL ? slash : (p + strlen(p));
+	const char *colon = NULL;
+	for (const char *c = p; c < auth_end; c++) {
+		unsigned char ch = (unsigned char)*c;
+		if (ch <= 0x20u || ch >= 0x7fu || ch == '@') return false;
+		if (*c == ':') {
+			if (colon != NULL) return false;
+			colon = c;
+		}
+	}
+
+	const char *host_end = colon != NULL ? colon : auth_end;
+	size_t hlen = (size_t)(host_end - p);
+	if (hlen == 0u || hlen >= host_cap) return false;
+
+	uint32_t port = 80u;
+	if (colon != NULL) {
+		const char *pp = colon + 1u;
+		if (pp >= auth_end) return false;
+		port = 0u;
+		for (; pp < auth_end; pp++) {
+			if (*pp < '0' || *pp > '9') return false;
+			port = port * 10u + (uint32_t)(*pp - '0');
+			if (port > 65535u) return false;
+		}
+		if (port == 0u) return false;
+	}
+
+	const char *path = slash != NULL ? slash : "/";
+	size_t plen = strlen(path);
+	if (plen == 0u || plen >= path_cap) return false;
+	for (size_t i = 0u; i < plen; i++) {
+		unsigned char ch = (unsigned char)path[i];
+		if (ch <= 0x20u || ch >= 0x7fu) return false;
+	}
+
+	memcpy(host_out, p, hlen);
+	host_out[hlen] = '\0';
+	*port_out = (uint16_t)port;
+	memcpy(path_out, path, plen + 1u);
+	return true;
+}
+
+static inline bool
+rw_anisette_find_json_value(const char *body, size_t body_len, const char *key,
+    char *val_out, size_t val_cap)
+{
+	if (val_out != NULL && val_cap > 0u) val_out[0] = '\0';
+	if (body == NULL || body_len == 0u || key == NULL || key[0] == '\0') return false;
+	size_t klen = strlen(key);
+	if (klen + 3u >= body_len) return false;
+
+	for (size_t i = 0u; i + klen + 2u < body_len; i++) {
+		if (body[i] != '"') continue;
+		if (memcmp(body + i + 1u, key, klen) != 0) continue;
+		if (body[i + 1u + klen] != '"') continue;
+
+		size_t pos = i + 2u + klen;
+		while (pos < body_len && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' || body[pos] == '\n')) pos++;
+		if (pos >= body_len || body[pos] != ':') continue;
+		pos++;
+		while (pos < body_len && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' || body[pos] == '\n')) pos++;
+		if (pos >= body_len) return false;
+
+		if (body[pos] == '"') {
+			pos++;
+			size_t start = pos;
+			while (pos < body_len && body[pos] != '"') {
+				if (body[pos] == '\\' && pos + 1u < body_len) pos += 2u;
+				else pos++;
+			}
+			if (pos >= body_len || pos == start) return false;
+			size_t vlen = pos - start;
+			if (val_out != NULL && val_cap > 1u) {
+				size_t cp = vlen < val_cap - 1u ? vlen : val_cap - 1u;
+				memcpy(val_out, body + start, cp);
+				val_out[cp] = '\0';
+			}
+			return true;
+		}
+		if (body[pos] >= '0' && body[pos] <= '9') {
+			size_t start = pos;
+			while (pos < body_len && body[pos] >= '0' && body[pos] <= '9') pos++;
+			size_t vlen = pos - start;
+			if (val_out != NULL && val_cap > 1u) {
+				size_t cp = vlen < val_cap - 1u ? vlen : val_cap - 1u;
+				memcpy(val_out, body + start, cp);
+				val_out[cp] = '\0';
+			}
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+static inline bool
+rw_anisette_check_json_body(const char *body, size_t body_len,
+    bool *has_mid_out, bool *has_otp_out, bool *has_lu_out, uint64_t *rinfo_out)
+{
+	char tmp[64];
+	bool mid = rw_anisette_find_json_value(body, body_len, "X-Apple-I-MD-M", tmp, sizeof(tmp));
+	bool otp = rw_anisette_find_json_value(body, body_len, "X-Apple-I-MD", tmp, sizeof(tmp));
+	bool lu = rw_anisette_find_json_value(body, body_len, "X-Apple-I-MD-LU", tmp, sizeof(tmp));
+	uint64_t rinfo = RW_ANISETTE_DEFAULT_RINFO;
+	if (rw_anisette_find_json_value(body, body_len, "X-Apple-I-MD-RINFO", tmp, sizeof(tmp))) {
+		rinfo = rw_anisette_parse_rinfo(tmp);
+	}
+	if (has_mid_out != NULL) *has_mid_out = mid;
+	if (has_otp_out != NULL) *has_otp_out = otp;
+	if (has_lu_out != NULL) *has_lu_out = lu;
+	if (rinfo_out != NULL) *rinfo_out = rinfo;
+	return mid && otp;
+}
+
 #endif /* REDWOOD_ANISETTE_UTIL_H */

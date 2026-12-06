@@ -327,6 +327,25 @@ JETSAM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
     },
 }
 
+JETSAM_SYSTEM_XPCSERVICE_UPDATES: dict[str, dict[str, Any]] = {
+    # v45: eliminate last recurring bug 298 Jetsam kill (com.apple.MapKit.SnapshotService InactiveHard 14 -> 128 MiB)
+    # and raise tiny 8-10 MiB caps on Store/UIKit/AXMedia system XPC services on 8 GiB NX789J
+    "com.apple.MapKit.SnapshotService": {
+        "InactiveHardMemoryLimit": 128,
+    },
+    "com.apple.AMPIDService": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.UIKit.SecureControlService": {
+        "ActiveSoftMemoryLimit": 32,
+        "InactiveHardMemoryLimit": 24,
+    },
+    "com.apple.AXMediaUtilitiesService": {
+        "InactiveHardMemoryLimit": 64,
+    },
+}
+
 # Critical system daemons whose stock limits/priorities must NEVER be reduced or deleted
 PROTECTED_STOCK_DAEMONS = (
     "com.apple.backboardd",
@@ -715,6 +734,28 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         if entry_diff:
             changes["XPCService.Override"][name] = entry_diff
 
+    # 5. SystemXPCService.Override (v45: MapKit.SnapshotService 14->128 MiB + AMPIDService/SecureControl/AXMedia)
+    has_sys_xpc_section = isinstance(v4.get("SystemXPCService"), dict) and isinstance(
+        v4["SystemXPCService"].get("Override"), dict
+    )
+    if has_sys_xpc_section:
+        changes["SystemXPCService.Override"] = {}
+        sys_xpcs = v4["SystemXPCService"]["Override"]
+        for name, updates in JETSAM_SYSTEM_XPCSERVICE_UPDATES.items():
+            cur = dict(sys_xpcs.get(name) or {})
+            entry_diff = {}
+            for k, v in updates.items():
+                old_v = cur.get(k)
+                if isinstance(old_v, int) and isinstance(v, int) and k.endswith("MemoryLimit"):
+                    if not _limit_ge(v, old_v):
+                        continue
+                cur[k] = v
+                if old_v != v:
+                    entry_diff[k] = {"old": old_v, "new": v}
+            sys_xpcs[name] = cur
+            if entry_diff:
+                changes["SystemXPCService.Override"][name] = entry_diff
+
     # Emit Apple-native binary plist (bplist00)
     out = plistlib.dumps(patched, fmt=plistlib.FMT_BINARY)
     if not out.startswith(b"bplist00"):
@@ -762,6 +803,12 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     for k, v in orig_xpcs.items():
         if k not in JETSAM_XPCSERVICE_UPDATES:
             assert ver_xpcs.get(k) == v, f"unrelated XPCService {k} drifted"
+    if has_sys_xpc_section:
+        orig_sxpcs = v4_orig["SystemXPCService"]["Override"]
+        ver_sxpcs = v4_ver["SystemXPCService"]["Override"]
+        for k, v in orig_sxpcs.items():
+            if k not in JETSAM_SYSTEM_XPCSERVICE_UPDATES:
+                assert ver_sxpcs.get(k) == v, f"unrelated SystemXPCService {k} drifted"
 
     # Explicit budget assertions for key targets
     assert v4_ver["App"]["Override"]["Global"]["ActiveSoftMemoryLimit"] == 4608
@@ -809,6 +856,12 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     ):
         assert _limit_ge(v4_ver["XPCService"]["Override"][xname]["ActiveSoftMemoryLimit"], 32)
         assert _limit_ge(v4_ver["XPCService"]["Override"][xname]["InactiveHardMemoryLimit"], 24)
+    if has_sys_xpc_section:
+        assert _limit_ge(v4_ver["SystemXPCService"]["Override"]["com.apple.MapKit.SnapshotService"]["InactiveHardMemoryLimit"], 128)
+        assert _limit_ge(v4_ver["SystemXPCService"]["Override"]["com.apple.AMPIDService"]["ActiveSoftMemoryLimit"], 32)
+        assert _limit_ge(v4_ver["SystemXPCService"]["Override"]["com.apple.AMPIDService"]["InactiveHardMemoryLimit"], 24)
+        assert _limit_ge(v4_ver["SystemXPCService"]["Override"]["com.apple.UIKit.SecureControlService"]["ActiveSoftMemoryLimit"], 32)
+        assert _limit_ge(v4_ver["SystemXPCService"]["Override"]["com.apple.AXMediaUtilitiesService"]["InactiveHardMemoryLimit"], 64)
 
     report = {
         "format": "bplist00",

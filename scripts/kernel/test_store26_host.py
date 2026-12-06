@@ -146,6 +146,32 @@ int main(void) {
     assert(rw_anisette_parse_rinfo("") == RW_ANISETTE_DEFAULT_RINFO);
     assert(rw_anisette_parse_rinfo("notanumber") == RW_ANISETTE_DEFAULT_RINFO);
     assert(rw_anisette_parse_rinfo("99999999999999999999999999999999") == RW_ANISETTE_DEFAULT_RINFO);
+
+    /* v45 Anisette HTTP endpoint parser & JSON body validator */
+    char host[64], path[64];
+    uint16_t port = 0;
+    assert(rw_anisette_parse_http_endpoint("http://192.168.1.13:6969", host, sizeof(host), &port, path, sizeof(path)) == true);
+    assert(strcmp(host, "192.168.1.13") == 0 && port == 6969 && strcmp(path, "/") == 0);
+    assert(rw_anisette_parse_http_endpoint("http://ani.lan/v3/get_headers", host, sizeof(host), &port, path, sizeof(path)) == true);
+    assert(strcmp(host, "ani.lan") == 0 && port == 80 && strcmp(path, "/v3/get_headers") == 0);
+    assert(rw_anisette_parse_http_endpoint("https://ani.lan:6969", host, sizeof(host), &port, path, sizeof(path)) == false);
+    assert(rw_anisette_parse_http_endpoint("http://192.168.1.13:0", host, sizeof(host), &port, path, sizeof(path)) == false);
+    assert(rw_anisette_parse_http_endpoint("http://192.168.1.13:70000", host, sizeof(host), &port, path, sizeof(path)) == false);
+    assert(rw_anisette_parse_http_endpoint("http://user@192.168.1.13:6969", host, sizeof(host), &port, path, sizeof(path)) == false);
+
+    const char *v3_json = "{\"X-Apple-I-MD\":\"OTP123==\",\"X-Apple-I-MD-M\":\"MID456==\",\"X-Apple-I-MD-RINFO\":\"50660608\",\"X-Apple-I-MD-LU\":\"ABCD\"}";
+    bool mid = false, otp = false, lu = false;
+    uint64_t rinfo = 0;
+    assert(rw_anisette_check_json_body(v3_json, strlen(v3_json), &mid, &otp, &lu, &rinfo) == true);
+    assert(mid && otp && lu && rinfo == 50660608ULL);
+
+    const char *v3_num = "{\"X-Apple-I-MD-M\":\"M1\",\"X-Apple-I-MD\":\"O1\",\"X-Apple-I-MD-RINFO\":17106176}";
+    assert(rw_anisette_check_json_body(v3_num, strlen(v3_num), &mid, &otp, &lu, &rinfo) == true);
+    assert(mid && otp && !lu && rinfo == 17106176ULL);
+
+    const char *v3_bad = "{\"X-Apple-I-MD-M\":\"M1\",\"X-Apple-I-MD\":\"\"}";
+    assert(rw_anisette_check_json_body(v3_bad, strlen(v3_bad), &mid, &otp, &lu, &rinfo) == false);
+    assert(mid && !otp);
     puts("ASAN_TOKEN_EXTRACTOR_OK");
     return 0;
 }
@@ -194,7 +220,11 @@ def gate3_pack_ast_check() -> None:
     }))
     hm_d = plistlib.loads(hm_b)
     assert hm_d["EnablePressuredExit"] is True and hm_rep["enable_pressured_exit"] is True
-    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist valid")
+    assert "com.apple.MapKit.SnapshotService" in srp.JETSAM_SYSTEM_XPCSERVICE_UPDATES
+    assert "com.apple.AMPIDService" in srp.JETSAM_SYSTEM_XPCSERVICE_UPDATES
+    assert "com.apple.widgetkit-extension" in srp.JETSAM_EXTENSION_UPDATES
+    assert "com.apple.akd" in srp.JETSAM_DAEMON_UPDATES
+    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v45 valid")
 
 
 def main() -> int:

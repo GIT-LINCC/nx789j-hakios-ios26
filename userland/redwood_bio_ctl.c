@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -212,6 +213,89 @@ probe_sapd_loopback(int *http_status_out, size_t *sig_bytes_out)
 	return (code == 200 && blen >= 64u);
 }
 
+static bool
+probe_anisette_http(const char *url, int *http_code_out, bool *has_mid_out,
+    bool *has_otp_out, bool *has_lu_out, uint64_t *rinfo_out)
+{
+	if (http_code_out != NULL) *http_code_out = 0;
+	if (has_mid_out != NULL) *has_mid_out = false;
+	if (has_otp_out != NULL) *has_otp_out = false;
+	if (has_lu_out != NULL) *has_lu_out = false;
+	if (rinfo_out != NULL) *rinfo_out = RW_ANISETTE_DEFAULT_RINFO;
+
+	char host[128], path[192], port_s[16];
+	uint16_t port = 0u;
+	if (!rw_anisette_parse_http_endpoint(url, host, sizeof(host), &port, path, sizeof(path))) {
+		return false;
+	}
+	snprintf(port_s, sizeof(port_s), "%u", (unsigned)port);
+
+	struct addrinfo hints, *res = NULL;
+	memset(&hints, 0, sizeof(hints));
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo(host, port_s, &hints, &res) != 0 || res == NULL) {
+		return false;
+	}
+
+	int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+	if (sock < 0) {
+		freeaddrinfo(res);
+		return false;
+	}
+	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	(void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	if (connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
+		close(sock);
+		freeaddrinfo(res);
+		return false;
+	}
+	freeaddrinfo(res);
+
+	char req[512];
+	int rlen = snprintf(req, sizeof(req),
+	    "GET %s HTTP/1.0\r\nHost: %s:%u\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+	    path, host, (unsigned)port);
+	if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
+		close(sock);
+		return false;
+	}
+	size_t sent = 0u;
+	while (sent < (size_t)rlen) {
+		ssize_t w = send(sock, req + sent, (size_t)rlen - sent, 0);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) {
+			close(sock);
+			return false;
+		}
+		sent += (size_t)w;
+	}
+
+	uint8_t resp[8192];
+	size_t total = 0u;
+	while (total < sizeof(resp) - 1u) {
+		ssize_t r = recv(sock, resp + total, sizeof(resp) - 1u - total, 0);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		total += (size_t)r;
+	}
+	close(sock);
+	resp[total] = '\0';
+
+	int code = 0;
+	size_t blen = 0u;
+	if (!rw_bio_parse_http_sig_resp(resp, total, &code, &blen)) {
+		return false;
+	}
+	if (http_code_out != NULL) *http_code_out = code;
+	if (code != 200 || blen == 0u || blen > total) {
+		return false;
+	}
+	const char *body = (const char *)(resp + (total - blen));
+	return rw_anisette_check_json_body(body, blen, has_mid_out, has_otp_out, has_lu_out, rinfo_out);
+}
+
 static int
 cmd_doctor(void)
 {
@@ -247,6 +331,16 @@ cmd_doctor(void)
 		}
 	}
 	printf("anisette_relay: %s\n", ani_on ? ani_clean : "off (opt-in via redwood_bio_ctl anisette <url>)");
+	if (ani_on && strncmp(ani_clean, "http://", 7u) == 0) {
+		int ahttp = 0;
+		bool amid = false, aotp = false, alu = false;
+		uint64_t arinfo = 0ULL;
+		bool aok = probe_anisette_http(ani_clean, &ahttp, &amid, &aotp, &alu, &arinfo);
+		printf("anisette_live: %s (http=%d mid=%d otp=%d lu=%d rinfo=%llu)\n",
+		    aok ? "PASS" : "FAIL", ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0,
+		    (unsigned long long)arinfo);
+		if (!aok) warnings++;
+	}
 
 	bool sub_ok = (access("/var/jb/usr/lib/libsubstrate.dylib", R_OK) == 0);
 	printf("akd_kc_substrate: %s (/var/jb/usr/lib/libsubstrate.dylib)\n", sub_ok ? "PASS" : "MISSING");
@@ -422,6 +516,42 @@ main(int argc, char **argv)
 		printf("ANISETTE_RELAY_SET=%s\n", clean);
 		return 0;
 	}
+	if (strcmp(cmd, "test-anisette") == 0) {
+		char url[320] = "";
+		if (argc >= 3) {
+			if (!rw_anisette_sanitize_url(argv[2], url, sizeof(url))) {
+				printf("ANISETTE_TEST_FAIL invalid_url\n");
+				return 2;
+			}
+		} else {
+			char raw[320] = "";
+			int fd = open(RW_ANISETTE_URL_PATH, O_RDONLY);
+			if (fd >= 0) {
+				ssize_t n = read(fd, raw, sizeof(raw) - 1u);
+				close(fd);
+				if (n > 0) {
+					raw[n] = '\0';
+					(void)rw_anisette_sanitize_url(raw, url, sizeof(url));
+				}
+			}
+			if (url[0] == '\0') {
+				printf("ANISETTE_TEST_OFF (configure via redwood_bio_ctl anisette http://<host>:6969)\n");
+				return 2;
+			}
+		}
+		if (strncmp(url, "https://", 8u) == 0) {
+			printf("ANISETTE_TEST_SKIP_HTTPS url=%s (use NSURLSession path via AuthKit)\n", url);
+			return 0;
+		}
+		int ahttp = 0;
+		bool amid = false, aotp = false, alu = false;
+		uint64_t arinfo = 0ULL;
+		bool aok = probe_anisette_http(url, &ahttp, &amid, &aotp, &alu, &arinfo);
+		printf("ANISETTE_TEST_%s url=%s http=%d mid=%d otp=%d lu=%d rinfo=%llu\n",
+		    aok ? "PASS" : "FAIL", url, ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0,
+		    (unsigned long long)arinfo);
+		return aok ? 0 : 1;
+	}
 	if (strcmp(cmd, "mode") == 0 && argc >= 3) {
 		const char *m = argv[2];
 		int mrc = rw_bio_write_mode_file(m);
@@ -466,6 +596,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|anisette|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode>\n");
 	return 2;
 }
