@@ -45,6 +45,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define RW_ANI_DEFAULT_PORT      6969u
@@ -57,6 +58,228 @@
 #define RW_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
 #define RW_ANI_STORE_FINISH_URL  "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
 #define RW_ANI_DEFAULT_RINFO     "17106176"
+
+/* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */
+#define RW_ANI_MAX_HDR_BYTES        4096u
+#define RW_ANI_MAX_BODY_BYTES       16384u
+#define RW_ANI_MAX_PROV_SESSIONS    16u
+#define RW_ANI_PROV_SESSION_TTL_SEC 120LL
+#define RW_ANI_MAX_MD_CACHE         16u
+
+static inline int
+rw_ani_ascii_tolower(int c)
+{
+	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static inline bool
+rw_ani_find_hdr_end(const char *buf, size_t len, size_t *hdr_end_out)
+{
+	if (hdr_end_out != NULL) *hdr_end_out = 0u;
+	if (buf == NULL || len < 4u) return false;
+	for (size_t i = 0u; i + 3u < len; i++) {
+		if (buf[i] == '\r' && buf[i + 1u] == '\n' &&
+		    buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+			if (hdr_end_out != NULL) *hdr_end_out = i + 4u;
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool
+rw_ani_prefix_ci(const char *s, size_t slen, const char *prefix, size_t plen)
+{
+	if (slen < plen) return false;
+	for (size_t i = 0u; i < plen; i++) {
+		if (rw_ani_ascii_tolower((unsigned char)s[i]) != rw_ani_ascii_tolower((unsigned char)prefix[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static inline bool
+rw_ani_parse_content_length(const char *hdrs, size_t hdr_len, size_t *cl_out, int *err_status_out)
+{
+	if (cl_out != NULL) *cl_out = 0u;
+	if (err_status_out != NULL) *err_status_out = 400;
+	if (hdrs == NULL || hdr_len < 4u) return false;
+
+	bool seen_cl = false;
+	size_t cl_val = 0u;
+	size_t pos = 0u;
+	/* Skip request line */
+	while (pos + 1u < hdr_len && !(hdrs[pos] == '\r' && hdrs[pos + 1u] == '\n')) {
+		pos++;
+	}
+	if (pos + 1u >= hdr_len) return false;
+	pos += 2u;
+
+	while (pos < hdr_len) {
+		size_t line_start = pos;
+		while (pos + 1u < hdr_len && !(hdrs[pos] == '\r' && hdrs[pos + 1u] == '\n')) {
+			pos++;
+		}
+		size_t line_len = pos - line_start;
+		if (pos + 1u < hdr_len) pos += 2u;
+		else break;
+		if (line_len == 0u) break;
+
+		const char *line = hdrs + line_start;
+		if (rw_ani_prefix_ci(line, line_len, "transfer-encoding:", 18u)) {
+			if (err_status_out != NULL) *err_status_out = 400;
+			return false;
+		}
+		if (rw_ani_prefix_ci(line, line_len, "content-length:", 15u)) {
+			size_t vpos = 15u;
+			while (vpos < line_len && (line[vpos] == ' ' || line[vpos] == '\t')) vpos++;
+			size_t vend = line_len;
+			while (vend > vpos && (line[vend - 1u] == ' ' || line[vend - 1u] == '\t')) vend--;
+			if (vend == vpos) {
+				if (err_status_out != NULL) *err_status_out = 400;
+				return false;
+			}
+			uint64_t val = 0ULL;
+			for (size_t i = vpos; i < vend; i++) {
+				if (line[i] < '0' || line[i] > '9') {
+					if (err_status_out != NULL) *err_status_out = 400;
+					return false;
+				}
+				uint64_t d = (uint64_t)(line[i] - '0');
+				if (val > (UINT64_MAX - d) / 10ULL) {
+					if (err_status_out != NULL) *err_status_out = 413;
+					return false;
+				}
+				val = val * 10ULL + d;
+			}
+			if (val > (uint64_t)RW_ANI_MAX_BODY_BYTES) {
+				if (err_status_out != NULL) *err_status_out = 413;
+				return false;
+			}
+			if (seen_cl && cl_val != (size_t)val) {
+				if (err_status_out != NULL) *err_status_out = 400;
+				return false;
+			}
+			seen_cl = true;
+			cl_val = (size_t)val;
+		}
+	}
+	if (cl_out != NULL) *cl_out = cl_val;
+	return true;
+}
+
+static inline bool
+rw_ani_parse_positive_dsid(const char *s, size_t len, uint64_t *out)
+{
+	if (out != NULL) *out = 0ULL;
+	if (s == NULL || len == 0u || len > 20u) return false;
+	uint64_t val = 0ULL;
+	for (size_t i = 0u; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9') return false;
+		uint64_t d = (uint64_t)(s[i] - '0');
+		if (val > (UINT64_MAX - d) / 10ULL) return false;
+		val = val * 10ULL + d;
+	}
+	if (val == 0ULL || val == UINT64_MAX || val == (UINT64_MAX - 1ULL)) {
+		return false;
+	}
+	if (out != NULL) *out = val;
+	return true;
+}
+
+static inline bool
+rw_ani_parse_u32_nonzero(const char *s, size_t len, uint32_t *out)
+{
+	if (out != NULL) *out = 0u;
+	if (s == NULL || len == 0u || len > 10u) return false;
+	uint64_t val = 0ULL;
+	for (size_t i = 0u; i < len; i++) {
+		if (s[i] < '0' || s[i] > '9') return false;
+		val = val * 10ULL + (uint64_t)(s[i] - '0');
+		if (val > 0x7fffffffULL) return false;
+	}
+	if (val == 0ULL) return false;
+	if (out != NULL) *out = (uint32_t)val;
+	return true;
+}
+
+typedef struct {
+	uint32_t session_id;
+	uint64_t dsid;
+	int64_t created_at;
+	bool is_store_amd;
+	bool active;
+} rw_prov_slot_meta_t;
+
+static inline bool
+rw_prov_slot_is_expired(const rw_prov_slot_meta_t *m, int64_t now)
+{
+	if (m == NULL || !m->active) return false;
+	return (now < m->created_at) || ((now - m->created_at) >= RW_ANI_PROV_SESSION_TTL_SEC);
+}
+
+static inline size_t
+rw_prov_sweep_expired(rw_prov_slot_meta_t *slots, size_t cap, int64_t now)
+{
+	size_t evicted = 0u;
+	if (slots == NULL) return 0u;
+	for (size_t i = 0u; i < cap; i++) {
+		if (rw_prov_slot_is_expired(&slots[i], now)) {
+			slots[i].active = false;
+			slots[i].session_id = 0u;
+			slots[i].dsid = 0ULL;
+			evicted++;
+		}
+	}
+	return evicted;
+}
+
+static inline size_t
+rw_prov_pick_slot(rw_prov_slot_meta_t *slots, size_t cap, int64_t now)
+{
+	(void)rw_prov_sweep_expired(slots, cap, now);
+	for (size_t i = 0u; i < cap; i++) {
+		if (!slots[i].active) return i;
+	}
+	size_t oldest = 0u;
+	for (size_t i = 1u; i < cap; i++) {
+		if (slots[i].created_at < slots[oldest].created_at) {
+			oldest = i;
+		}
+	}
+	return oldest;
+}
+
+static inline int
+rw_prov_find_slot(const rw_prov_slot_meta_t *slots, size_t cap,
+    uint32_t sid, uint64_t dsid, bool is_store_amd, int64_t now)
+{
+	if (slots == NULL || sid == 0u) return -1;
+	for (size_t i = 0u; i < cap; i++) {
+		if (!slots[i].active) continue;
+		if (rw_prov_slot_is_expired(&slots[i], now)) continue;
+		if (slots[i].session_id == sid &&
+		    slots[i].is_store_amd == is_store_amd &&
+		    (is_store_amd || slots[i].dsid == dsid)) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+static inline uint32_t
+rw_prov_next_sid(uint32_t *counter)
+{
+	if (counter == NULL) return 1u;
+	uint32_t v = *counter;
+	if (v == 0u || v >= 0x7fffffffu) {
+		v = 1u;
+	}
+	*counter = (v >= 0x7fffffffu) ? 1u : (v + 1u);
+	return v;
+}
+/* END RW_V55_ANISETTE_HTTP_LOGIC */
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -584,10 +807,30 @@ struct AnisetteState {
 	std::string routing_info = RW_ANI_DEFAULT_RINFO;
 	std::unique_ptr<apple_auth::Profile> profile;
 	std::unique_ptr<apple_auth::Profile> store_profile;
+	std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles;
+	rw_prov_slot_meta_t prov_meta[RW_ANI_MAX_PROV_SESSIONS] = {};
+	std::unique_ptr<apple_auth::ProvisioningSession> prov_sessions[RW_ANI_MAX_PROV_SESSIONS];
+	uint32_t next_prov_sid = 1u;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
 	std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
+	std::string md_prof_path(uint64_t dsid) const {
+		char buf[128];
+		snprintf(buf, sizeof(buf), "/md_%llu.bin", (unsigned long long)dsid);
+		return state_dir + std::string(buf);
+	}
+
+	void sweep_prov_locked(int64_t now) {
+		for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {
+			if (rw_prov_slot_is_expired(&prov_meta[i], now)) {
+				prov_meta[i].active = false;
+				prov_meta[i].session_id = 0u;
+				prov_meta[i].dsid = 0ULL;
+				prov_sessions[i].reset();
+			}
+		}
+	}
 
 	void ensure_identity_locked(void) {
 		if (device_id.empty() || local_user_hash.empty()) {
@@ -988,16 +1231,268 @@ struct AnisetteState {
 		return "";
 	}
 
+	apple_auth::Profile *load_md_profile_locked(uint64_t dsid) {
+		if (dsid == 0ULL || dsid == UINT64_MAX || dsid == (UINT64_MAX - 1ULL)) return nullptr;
+		auto it = md_profiles.find(dsid);
+		if (it != md_profiles.end() && it->second) {
+			return it->second.get();
+		}
+		std::vector<uint8_t> mb;
+		if (!read_whole_file(md_prof_path(dsid), mb, 65536u)) {
+			return nullptr;
+		}
+		try {
+			auto p = apple_auth::Profile::import_file(
+			    apple_auth::ByteView(mb.data(), mb.size()), hw, RW_ANI_STORE_PROF_NAME);
+			if (md_profiles.size() >= RW_ANI_MAX_MD_CACHE) {
+				md_profiles.erase(md_profiles.begin());
+			}
+			auto up = std::make_unique<apple_auth::Profile>(std::move(p));
+			apple_auth::Profile *raw = up.get();
+			md_profiles[dsid] = std::move(up);
+			fprintf(stderr, "[redwood_anisetted] loaded persisted MD profile (dsid=%llu, %zu B)\n",
+			    (unsigned long long)dsid, mb.size());
+			return raw;
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] persisted MD profile invalid (dsid=%llu: %s)\n",
+			    (unsigned long long)dsid, e.what());
+			unlink(md_prof_path(dsid).c_str());
+			return nullptr;
+		}
+	}
+
+	int build_md_headers_json(uint64_t dsid, std::string &out_json) {
+		out_json.clear();
+		pthread_mutex_lock(&mu);
+		apple_auth::Profile *p = load_md_profile_locked(dsid);
+		if (!p) {
+			pthread_mutex_unlock(&mu);
+			out_json = "{\"provisioned\":false}";
+			return 404;
+		}
+		int status = 500;
+		try {
+			std::string mid = p->machine_id_header();
+			std::string otp = p->otp_header(apple_auth::time_counter(time(NULL)));
+			NSDictionary *d = @{
+				@"X-Apple-MD": [NSString stringWithUTF8String:otp.c_str()],
+				@"X-Apple-MD-M": [NSString stringWithUTF8String:mid.c_str()],
+			};
+			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			if (json.length) {
+				out_json.assign((const char *)json.bytes, json.length);
+				status = 200;
+			}
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] md otp error (dsid=%llu): %s\n",
+			    (unsigned long long)dsid, e.what());
+			out_json = "{\"error\":\"md_otp_failed\"}";
+		}
+		pthread_mutex_unlock(&mu);
+		return status;
+	}
+
+	int start_provisioning_json(uint64_t dsid, bool is_store_amd,
+	    const std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json.clear();
+		std::vector<uint8_t> spim_bytes;
+		if (req_body.empty()) {
+			out_json = "{\"error\":\"empty_spim\"}";
+			return 400;
+		}
+		if (req_body[0] == '{') {
+			NSData *raw = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+			id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+			NSString *b64 = [obj isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)obj)[@"spim"] : nil;
+			NSData *dec = [b64 isKindOfClass:[NSString class]]
+			    ? [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+			if (dec.length == 0) {
+				out_json = "{\"error\":\"invalid_spim_json\"}";
+				return 400;
+			}
+			spim_bytes.assign((const uint8_t *)dec.bytes, (const uint8_t *)dec.bytes + dec.length);
+		} else {
+			spim_bytes = req_body;
+		}
+		if (spim_bytes.size() < 64u || spim_bytes.size() > 4096u) {
+			out_json = "{\"error\":\"invalid_spim_size\"}";
+			return 400;
+		}
+
+		pthread_mutex_lock(&mu);
+		(void)mkdir("/private/var/hakios_sapd", 0755);
+		(void)mkdir(state_dir.c_str(), 0700);
+		(void)chmod(state_dir.c_str(), 0700);
+		bool had_id = !device_id.empty();
+		ensure_identity_locked();
+		if (!had_id) {
+			(void)save_meta_locked();
+		}
+		int64_t now = (int64_t)time(NULL);
+		sweep_prov_locked(now);
+		uint64_t eff_dsid = is_store_amd ? UINT64_MAX : dsid;
+		int status = 500;
+		try {
+			auto ps = std::make_unique<apple_auth::ProvisioningSession>(
+			    apple_auth::ByteView(spim_bytes.data(), spim_bytes.size()),
+			    hw, (uint32_t)now, eff_dsid);
+			std::string cpim_b64 = apple_auth::base64(ps->request());
+			size_t slot = rw_prov_pick_slot(prov_meta, RW_ANI_MAX_PROV_SESSIONS, now);
+			uint32_t sid = rw_prov_next_sid(&next_prov_sid);
+			prov_sessions[slot] = std::move(ps);
+			prov_meta[slot].session_id = sid;
+			prov_meta[slot].dsid = eff_dsid;
+			prov_meta[slot].created_at = now;
+			prov_meta[slot].is_store_amd = is_store_amd;
+			prov_meta[slot].active = true;
+
+			NSDictionary *d = @{
+				@"session_id": @(sid),
+				@"cpim": [NSString stringWithUTF8String:cpim_b64.c_str()],
+			};
+			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			if (json.length) {
+				out_json.assign((const char *)json.bytes, json.length);
+				status = 200;
+				fprintf(stderr, "[redwood_anisetted] %s start OK (dsid=%llu sid=%u spim=%zu B)\n",
+				    is_store_amd ? "store" : "md", (unsigned long long)eff_dsid, sid, spim_bytes.size());
+			}
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] %s start exception (dsid=%llu): %s\n",
+			    is_store_amd ? "store" : "md", (unsigned long long)eff_dsid, e.what());
+			NSDictionary *ed = @{
+				@"error": @"start_failed",
+				@"detail": [NSString stringWithUTF8String:e.what()],
+			};
+			NSData *ej = [NSJSONSerialization dataWithJSONObject:ed options:0 error:nil];
+			out_json = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"error\":\"start_failed\"}";
+			status = 400;
+		}
+		pthread_mutex_unlock(&mu);
+		return status;
+	}
+
+	int finish_provisioning_json(uint64_t dsid, bool is_store_amd, uint32_t sid,
+	    const std::vector<uint8_t> &req_body, std::string &out_json) {
+		out_json.clear();
+		if (req_body.empty()) {
+			out_json = "{\"error\":\"empty_body\"}";
+			return 400;
+		}
+		NSData *raw = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+		id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+		if (![obj isKindOfClass:[NSDictionary class]]) {
+			out_json = "{\"error\":\"invalid_json\"}";
+			return 400;
+		}
+		NSDictionary *dict = (NSDictionary *)obj;
+		NSString *siB64 = [dict[@"settingInfo"] isKindOfClass:[NSString class]] ? dict[@"settingInfo"] : nil;
+		NSString *tkB64 = [dict[@"transportKey"] isKindOfClass:[NSString class]] ? dict[@"transportKey"] : nil;
+		NSData *si = siB64.length ? [[NSData alloc] initWithBase64EncodedString:siB64 options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+		NSData *tk = tkB64.length ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+		if (!si.length || tk.length != 16) {
+			out_json = "{\"error\":\"invalid_settingInfo_or_transportKey\"}";
+			return 400;
+		}
+		apple_auth::Block tkBlk{};
+		memcpy(tkBlk.data(), tk.bytes, 16);
+
+		pthread_mutex_lock(&mu);
+		int64_t now = (int64_t)time(NULL);
+		sweep_prov_locked(now);
+		uint64_t eff_dsid = is_store_amd ? UINT64_MAX : dsid;
+		int idx = rw_prov_find_slot(prov_meta, RW_ANI_MAX_PROV_SESSIONS, sid, eff_dsid, is_store_amd, now);
+		if (idx < 0 || !prov_sessions[idx]) {
+			pthread_mutex_unlock(&mu);
+			out_json = "{\"error\":\"session_not_found\"}";
+			return 404;
+		}
+		int status = 500;
+		try {
+			auto p = prov_sessions[idx]->finish(
+			    apple_auth::ByteView((const uint8_t *)si.bytes, si.length), tkBlk);
+			auto blob = p.export_file(hw, RW_ANI_STORE_PROF_NAME);
+			(void)save_meta_locked();
+			if (is_store_amd) {
+				(void)atomic_write_file(store_prof_path(), blob.data(), blob.size(), 0600);
+				store_profile = std::make_unique<apple_auth::Profile>(std::move(p));
+			} else {
+				(void)atomic_write_file(md_prof_path(dsid), blob.data(), blob.size(), 0600);
+				if (md_profiles.size() >= RW_ANI_MAX_MD_CACHE && md_profiles.find(dsid) == md_profiles.end()) {
+					md_profiles.erase(md_profiles.begin());
+				}
+				md_profiles[dsid] = std::make_unique<apple_auth::Profile>(std::move(p));
+			}
+			prov_sessions[idx].reset();
+			prov_meta[idx].active = false;
+			prov_meta[idx].session_id = 0u;
+			prov_meta[idx].dsid = 0ULL;
+			fprintf(stderr, "[redwood_anisetted] %s finish OK (dsid=%llu sid=%u blob=%zu B)\n",
+			    is_store_amd ? "store" : "md", (unsigned long long)eff_dsid, sid, blob.size());
+			out_json = "{\"status\":\"ok\"}";
+			status = 200;
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] %s finish exception (dsid=%llu sid=%u): %s\n",
+			    is_store_amd ? "store" : "md", (unsigned long long)eff_dsid, sid, e.what());
+			prov_sessions[idx].reset();
+			prov_meta[idx].active = false;
+			prov_meta[idx].session_id = 0u;
+			prov_meta[idx].dsid = 0ULL;
+			NSDictionary *ed = @{
+				@"error": @"finish_failed",
+				@"detail": [NSString stringWithUTF8String:e.what()],
+			};
+			NSData *ej = [NSJSONSerialization dataWithJSONObject:ed options:0 error:nil];
+			out_json = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"error\":\"finish_failed\"}";
+			status = 500;
+		}
+		pthread_mutex_unlock(&mu);
+		return status;
+	}
+
+	void erase_md_profile(uint64_t dsid) {
+		pthread_mutex_lock(&mu);
+		md_profiles.erase(dsid);
+		unlink(md_prof_path(dsid).c_str());
+		for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {
+			if (prov_meta[i].active && !prov_meta[i].is_store_amd && prov_meta[i].dsid == dsid) {
+				prov_meta[i].active = false;
+				prov_meta[i].session_id = 0u;
+				prov_meta[i].dsid = 0ULL;
+				prov_sessions[i].reset();
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		fprintf(stderr, "[redwood_anisetted] erased MD profile (dsid=%llu)\n", (unsigned long long)dsid);
+	}
+
+	void erase_store_profile(void) {
+		pthread_mutex_lock(&mu);
+		store_profile.reset();
+		unlink(store_prof_path().c_str());
+		for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {
+			if (prov_meta[i].active && prov_meta[i].is_store_amd) {
+				prov_meta[i].active = false;
+				prov_meta[i].session_id = 0u;
+				prov_meta[i].dsid = 0ULL;
+				prov_sessions[i].reset();
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		fprintf(stderr, "[redwood_anisetted] erased Store AMD profile\n");
+	}
+
 	std::string build_health_json(void) {
 		pthread_mutex_lock(&mu);
 		bool prov = (profile != nullptr);
 		bool sprov = (store_profile != nullptr);
+		size_t md_cnt = md_profiles.size();
 		std::string ri = routing_info;
 		pthread_mutex_unlock(&mu);
-		char buf[256];
+		char buf[320];
 		snprintf(buf, sizeof(buf),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"kbsync\":true,\"rinfo\":\"%s\",\"version\":\"%s\"}",
-		    prov ? "true" : "false", sprov ? "true" : "false", ri.c_str(), apple_auth::version());
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"rinfo\":\"%s\",\"version\":\"%s\"}",
+		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt, ri.c_str(), apple_auth::version());
 		return std::string(buf);
 	}
 };
@@ -1036,6 +1531,134 @@ send_http_json(int cfd, int status, const char *reason, const std::string &body)
 	}
 }
 
+static const char *
+http_reason(int status)
+{
+	switch (status) {
+	case 200: return "OK";
+	case 400: return "Bad Request";
+	case 403: return "Forbidden";
+	case 404: return "Not Found";
+	case 405: return "Method Not Allowed";
+	case 413: return "Payload Too Large";
+	case 500: return "Internal Server Error";
+	case 503: return "Service Unavailable";
+	default: return "Error";
+	}
+}
+
+static bool
+recv_http_request(int cfd, std::string &method_out, std::string &path_out,
+    std::vector<uint8_t> &body_out, int &err_status_out)
+{
+	method_out.clear();
+	path_out.clear();
+	body_out.clear();
+	err_status_out = 400;
+
+	std::vector<uint8_t> raw;
+	raw.reserve(1024u);
+	size_t hdr_end = 0u;
+	char chunk[2048];
+
+	/* Phase 1: loop recv() until \r\n\r\n header boundary arrives */
+	while (!rw_ani_find_hdr_end((const char *)raw.data(), raw.size(), &hdr_end)) {
+		if (raw.size() >= RW_ANI_MAX_HDR_BYTES) {
+			err_status_out = 400;
+			return false;
+		}
+		size_t want = sizeof(chunk);
+		if (raw.size() + want > RW_ANI_MAX_HDR_BYTES) {
+			want = RW_ANI_MAX_HDR_BYTES - raw.size();
+		}
+		ssize_t n = recv(cfd, chunk, want, 0);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) {
+			err_status_out = 400;
+			return false;
+		}
+		raw.insert(raw.end(), (const uint8_t *)chunk, (const uint8_t *)chunk + n);
+	}
+
+	/* Parse request line safely inside [0, hdr_end) */
+	size_t rl_end = 0u;
+	while (rl_end + 1u < hdr_end && !(raw[rl_end] == '\r' && raw[rl_end + 1u] == '\n')) {
+		rl_end++;
+	}
+	std::string rline((const char *)raw.data(), rl_end);
+	char mbuf[16] = "", pbuf[256] = "";
+	if (sscanf(rline.c_str(), "%15s %255s", mbuf, pbuf) != 2) {
+		err_status_out = 400;
+		return false;
+	}
+	method_out = mbuf;
+	path_out = pbuf;
+
+	size_t content_len = 0u;
+	if (!rw_ani_parse_content_length((const char *)raw.data(), hdr_end, &content_len, &err_status_out)) {
+		return false;
+	}
+
+	/* Phase 2: loop recv() until exact Content-Length body bytes are assembled */
+	size_t total_need = hdr_end + content_len;
+	while (raw.size() < total_need) {
+		size_t remain = total_need - raw.size();
+		size_t want = remain < sizeof(chunk) ? remain : sizeof(chunk);
+		ssize_t n = recv(cfd, chunk, want, 0);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) {
+			err_status_out = 400;
+			return false;
+		}
+		raw.insert(raw.end(), (const uint8_t *)chunk, (const uint8_t *)chunk + n);
+	}
+	if (content_len > 0u) {
+		body_out.assign(raw.begin() + (ptrdiff_t)hdr_end, raw.begin() + (ptrdiff_t)total_need);
+	}
+	return true;
+}
+
+static bool
+parse_query_params(const char *path, uint64_t *dsid_out, uint32_t *sid_out, std::string *hw_out)
+{
+	if (dsid_out != NULL) *dsid_out = 0ULL;
+	if (sid_out != NULL) *sid_out = 0u;
+	if (hw_out != NULL) hw_out->clear();
+	const char *q = strchr(path, '?');
+	if (q == NULL) return true;
+	q++;
+	while (*q != '\0') {
+		const char *amp = strchr(q, '&');
+		size_t plen = amp != NULL ? (size_t)(amp - q) : strlen(q);
+		if (plen > 5u && strncmp(q, "dsid=", 5u) == 0 && dsid_out != NULL) {
+			uint64_t v = 0ULL;
+			if (rw_ani_parse_positive_dsid(q + 5u, plen - 5u, &v)) {
+				*dsid_out = v;
+			}
+		} else if (plen > 11u && strncmp(q, "session_id=", 11u) == 0 && sid_out != NULL) {
+			uint32_t s = 0u;
+			if (rw_ani_parse_u32_nonzero(q + 11u, plen - 11u, &s)) {
+				*sid_out = s;
+			}
+		} else if (plen > 3u && strncmp(q, "hw=", 3u) == 0 && hw_out != NULL) {
+			size_t vlen = plen - 3u;
+			if (vlen == 12u || vlen == 40u) {
+				hw_out->assign(q + 3u, vlen);
+			}
+		}
+		if (!amp) break;
+		q = amp + 1;
+	}
+	return true;
+}
+
+static bool
+path_is_endpoint(const char *path, const char *ep)
+{
+	size_t n = strlen(ep);
+	return strncmp(path, ep, n) == 0 && (path[n] == '\0' || path[n] == '?');
+}
+
 static void
 handle_client(int cfd)
 {
@@ -1044,20 +1667,18 @@ handle_client(int cfd)
 		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
-		char req[2048];
-		ssize_t n = recv(cfd, req, sizeof(req) - 1u, 0);
-		if (n <= 0) {
+		std::string method_str, path_str;
+		std::vector<uint8_t> req_body;
+		int err_st = 400;
+		if (!recv_http_request(cfd, method_str, path_str, req_body, err_st)) {
+			send_http_json(cfd, err_st, http_reason(err_st),
+			    err_st == 413 ? "{\"error\":\"payload_too_large\"}" : "{\"error\":\"bad_request\"}");
 			close(cfd);
 			return;
 		}
-		req[n] = '\0';
+		const char *method = method_str.c_str();
+		const char *path = path_str.c_str();
 
-		char method[16] = "", path[256] = "";
-		if (sscanf(req, "%15s %255s", method, path) != 2) {
-			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"bad_request\"}");
-			close(cfd);
-			return;
-		}
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
 			close(cfd);
@@ -1075,41 +1696,10 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		if (strncmp(path, "/kbsync", 7) == 0 && (path[7] == '\0' || path[7] == '?')) {
+		if (path_is_endpoint(path, "/kbsync")) {
 			uint64_t dsid = 0ULL;
 			std::string hw_opt;
-			const char *q = strchr(path, '?');
-			if (q != NULL) {
-				q++;
-				while (*q != '\0') {
-					const char *amp = strchr(q, '&');
-					size_t plen = amp != NULL ? (size_t)(amp - q) : strlen(q);
-					if (plen > 5u && strncmp(q, "dsid=", 5u) == 0) {
-						char dbuf[32];
-						size_t vlen = plen - 5u;
-						if (vlen > 0u && vlen < sizeof(dbuf)) {
-							memcpy(dbuf, q + 5u, vlen);
-							dbuf[vlen] = '\0';
-							uint64_t val = 0ULL;
-							bool ok_num = true;
-							for (size_t i = 0u; i < vlen; i++) {
-								if (dbuf[i] < '0' || dbuf[i] > '9') { ok_num = false; break; }
-								uint64_t d = (uint64_t)(dbuf[i] - '0');
-								if (val > (UINT64_MAX - d) / 10ULL) { ok_num = false; break; }
-								val = val * 10ULL + d;
-							}
-							if (ok_num) dsid = val;
-						}
-					} else if (plen > 3u && strncmp(q, "hw=", 3u) == 0) {
-						size_t vlen = plen - 3u;
-						if (vlen == 12u || vlen == 40u) {
-							hw_opt.assign(q + 3u, vlen);
-						}
-					}
-					if (!amp) break;
-					q = amp + 1;
-				}
-			}
+			(void)parse_query_params(path, &dsid, NULL, &hw_opt);
 			if (dsid == 0ULL) {
 				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
 				close(cfd);
@@ -1124,8 +1714,119 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
+		/* Store V1 MD (per-DSID) endpoints */
+		if (path_is_endpoint(path, "/md")) {
+			uint64_t dsid = 0ULL;
+			(void)parse_query_params(path, &dsid, NULL, NULL);
+			if (dsid == 0ULL) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
+				close(cfd);
+				return;
+			}
+			if (strcmp(method, "DELETE") == 0) {
+				g_state.erase_md_profile(dsid);
+				send_http_json(cfd, 200, "OK", "{\"status\":\"erased\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.build_md_headers_json(dsid, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/md/start")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			uint64_t dsid = 0ULL;
+			(void)parse_query_params(path, &dsid, NULL, NULL);
+			if (dsid == 0ULL) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.start_provisioning_json(dsid, false, req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/md/finish")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			uint64_t dsid = 0ULL;
+			uint32_t sid = 0u;
+			(void)parse_query_params(path, &dsid, &sid, NULL);
+			if (dsid == 0ULL || sid == 0u) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid_or_session\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.finish_provisioning_json(dsid, false, sid, req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/md/erase")) {
+			uint64_t dsid = 0ULL;
+			(void)parse_query_params(path, &dsid, NULL, NULL);
+			if (dsid == 0ULL) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
+				close(cfd);
+				return;
+			}
+			g_state.erase_md_profile(dsid);
+			send_http_json(cfd, 200, "OK", "{\"status\":\"erased\"}");
+			close(cfd);
+			return;
+		}
+		/* Store V1.5 AMD (dsid=-1) server-driven provisioning & erase endpoints */
+		if (path_is_endpoint(path, "/store/start")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.start_provisioning_json(UINT64_MAX, true, req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/store/finish")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			uint32_t sid = 0u;
+			(void)parse_query_params(path, NULL, &sid, NULL);
+			if (sid == 0u) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_session\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.finish_provisioning_json(UINT64_MAX, true, sid, req_body, body);
+			send_http_json(cfd, st, http_reason(st), body);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/store/erase")) {
+			g_state.erase_store_profile();
+			send_http_json(cfd, 200, "OK", "{\"status\":\"erased\"}");
+			close(cfd);
+			return;
+		}
 		bool reprov = (strcmp(path, "/reprovision") == 0 || strstr(path, "reprovision=1") != NULL);
-		if (strncmp(path, "/store", 6) == 0 && (path[6] == '\0' || path[6] == '?')) {
+		if (path_is_endpoint(path, "/store")) {
 			std::string body = g_state.build_store_headers_json(reprov);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);

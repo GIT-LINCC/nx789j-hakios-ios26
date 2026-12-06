@@ -56,7 +56,14 @@ def gate1_static_and_lf() -> None:
     assert "ams_isLocalAccount" in mtxt and "rw_fetch_store_amd_headers" in mtxt
     assert "legacyAnisetteDataForDSID:withCompletion:" in mtxt and "_fetchAnisetteDataAndProvisionIfNecessary:error:" in mtxt
     assert "SSVFairPlaySAPSession" in mtxt and "AMSKeybag" in mtxt and "rw_fetch_local_kbsync" in mtxt
-    assert "_headersForRequest:account:type:" in mtxt and "_provisionMachineWithActionData:type:account:bag:" in mtxt
+    assert "_headersForRequest:account:type:" in mtxt
+    assert "AMSAnisetteProvisionTask" in mtxt
+    assert "_startProvisioningWithOutputSessionID:error:" in mtxt
+    assert "_processFinishProvisioningResult:sessionID:error:" in mtxt
+    assert "_eraseProvisioningForType:account:" in mtxt
+    assert "_handleActionName:actionData:account:type:bag:" in mtxt
+    assert "hook_ams_anisette_hdrs" not in mtxt
+    assert "rw_ams_md_http_decide" in mtxt and "rw_ams_rp_rate_allow" in mtxt and "rw_ams_prov_task_should_relay" in mtxt
     assert "_syncMachineWithActionData:type:account:bag:" in mtxt and "importKeybagWithData:error:" in mtxt
     assert "rw_build_ak_attestation_data" in mtxt and "attestationDataForRequestData:completion:" in mtxt
     assert "rw_build_ak_baa_attestation_data" in mtxt and "AKBAAAttestationData" in mtxt
@@ -97,8 +104,17 @@ def gate1_static_and_lf() -> None:
     assert "INADDR_LOOPBACK" in amtxt and "midFinishProvisioning" in amtxt and "apple_auth::ProfilePlatform::mac" in amtxt
     assert "apple_auth::ProfileKind::store" in amtxt and "X-Apple-AMD-M" in amtxt and "/store" in amtxt
     assert "apple_auth::generate_kbsync" in amtxt and "/kbsync" in amtxt
+    assert "RW_V55_ANISETTE_HTTP_LOGIC" in amtxt and "recv_http_request" in amtxt
+    assert '"/md"' in amtxt and '"/md/start"' in amtxt and '"/md/finish"' in amtxt and '"/md/erase"' in amtxt
+    assert '"/store/start"' in amtxt and '"/store/finish"' in amtxt and '"/store/erase"' in amtxt
+    assert "RW_ANI_MAX_BODY_BYTES" in amtxt and "RW_ANI_MAX_PROV_SESSIONS" in amtxt and "RW_ANI_PROV_SESSION_TTL_SEC" in amtxt
     assert "poll(&pfd, 1, -1)" in amtxt and "/shutdown" in amtxt
     assert "annibale" not in amtxt.lower()
+    aa_patch = REPO / "patches/apple-auth-store-v1-md.patch"
+    assert aa_patch.is_file() and b"\r\n" not in aa_patch.read_bytes()
+    aa_ptxt = aa_patch.read_text(encoding="utf-8")
+    assert "store_dsid" in aa_ptxt and "ProvisioningSession" in aa_ptxt and "ProfileKind::store" in aa_ptxt
+    assert "annibale" not in aa_ptxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
     cm_plist = REPO / "userland/com.redwood.clashmgr.plist"
@@ -513,6 +529,7 @@ def gate2c_asan_auth_compat(cc: str) -> None:
         "#include <assert.h>\n"
         "#include <stdbool.h>\n"
         "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
         "#include <stdio.h>\n"
         "#include <string.h>\n\n"
         + logic_c
@@ -613,6 +630,35 @@ int main(void) {
     assert(rw_kbsync_sanitize_hw_guid("----::::----", hw, sizeof(hw)) == false && hw[0] == '\0');
     assert(rw_kbsync_sanitize_hw_guid("----------------------------------------------------------------aabbccddeeff", hw, sizeof(hw)) == false && hw[0] == '\0');
 
+    /* 8. AMSAnisette type==1 MD HTTP status decision (200->headers, 404->empty for SP, other->passthrough) */
+    assert(rw_ams_md_http_decide(200L, true, true) == RW_AMS_MD_RETURN_HEADERS);
+    assert(rw_ams_md_http_decide(200L, false, true) == RW_AMS_MD_PASSTHROUGH);
+    assert(rw_ams_md_http_decide(200L, true, false) == RW_AMS_MD_PASSTHROUGH);
+    assert(rw_ams_md_http_decide(404L, false, false) == RW_AMS_MD_RETURN_EMPTY);
+    assert(rw_ams_md_http_decide(404L, true, true) == RW_AMS_MD_RETURN_EMPTY);
+    assert(rw_ams_md_http_decide(500L, false, false) == RW_AMS_MD_PASSTHROUGH);
+    assert(rw_ams_md_http_decide(0L, false, false) == RW_AMS_MD_PASSTHROUGH);
+
+    /* 9. AMSAnisette RP/SM erase rate limiter (prevents 3/3 infinite retry storm) */
+    assert(rw_ams_rp_rate_allow(0, 1000, 15) == true);
+    assert(rw_ams_rp_rate_allow(1000, 1000, 15) == false);
+    assert(rw_ams_rp_rate_allow(1000, 1014, 15) == false);
+    assert(rw_ams_rp_rate_allow(1000, 1015, 15) == true);
+    assert(rw_ams_rp_rate_allow(1000, 990, 15) == true);
+    assert(rw_ams_rp_rate_allow(1000, 1001, 0) == true);
+
+    /* 10. AMSAnisetteProvisionTask CoreADI leaf relay guard */
+    assert(rw_ams_prov_task_should_relay(false, 1L, 123456ULL, 64u) == false);
+    assert(rw_ams_prov_task_should_relay(false, 2L, 0ULL, 64u) == false);
+    assert(rw_ams_prov_task_should_relay(true, 1L, 123456ULL, 0u) == false);
+    assert(rw_ams_prov_task_should_relay(true, 2L, 0ULL, 0u) == false);
+    assert(rw_ams_prov_task_should_relay(true, 2L, 0ULL, 32u) == true);
+    assert(rw_ams_prov_task_should_relay(true, 1L, 123456ULL, 32u) == true);
+    assert(rw_ams_prov_task_should_relay(true, 1L, 0ULL, 32u) == false);
+    assert(rw_ams_prov_task_should_relay(true, 1L, UINT64_MAX, 32u) == false);
+    assert(rw_ams_prov_task_should_relay(true, 1L, UINT64_MAX - 1ULL, 32u) == false);
+    assert(rw_ams_prov_task_should_relay(true, 3L, 123456ULL, 32u) == false);
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }
@@ -628,7 +674,166 @@ int main(void) {
         subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
         assert "ASAN_AUTH_COMPAT_OK" in r.stdout
-    print("  PASS: ASan+UBSan akd _publicAPSToken + AppleAccount/Preferences decision matrix verified")
+    print("  PASS: ASan+UBSan akd _publicAPSToken + AppleAccount/Preferences + AMSAnisette V55 decision matrix verified")
+
+
+def gate2d_asan_anisetted_http(cc: str) -> None:
+    print("[2d/3] Running ASan+UBSan host unit tests for redwood_anisetted HTTP framing, DSID validation, and session TTL/cap...")
+    ani_mm = REPO / "userland/redwood_anisetted.mm"
+    amtxt = ani_mm.read_text(encoding="utf-8")
+    start_tag = "/* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */"
+    end_tag = "/* END RW_V55_ANISETTE_HTTP_LOGIC */"
+    i0 = amtxt.index(start_tag)
+    i1 = amtxt.index(end_tag, i0) + len(end_tag)
+    logic_c = amtxt[i0:i1]
+    c_code = (
+        "#include <assert.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n\n"
+        + logic_c
+        + r"""
+
+int main(void) {
+    /* 1. HTTP header end finder */
+    size_t hdr_end = 999u;
+    assert(rw_ani_find_hdr_end(NULL, 10u, &hdr_end) == false && hdr_end == 0u);
+    assert(rw_ani_find_hdr_end("\r\n\r", 3u, &hdr_end) == false && hdr_end == 0u);
+    assert(rw_ani_find_hdr_end("\r\n\r\n", 4u, &hdr_end) == true && hdr_end == 4u);
+    const char *req1 = "POST /md/start?dsid=123 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\nabcd";
+    assert(rw_ani_find_hdr_end(req1, strlen(req1), &hdr_end) == true);
+    assert(hdr_end == strlen(req1) - 4u);
+    assert(rw_ani_find_hdr_end(req1, hdr_end - 1u, &hdr_end) == false);
+
+    /* 2. Content-Length parser: case-insensitive, OWS, cap 16384, duplicate & chunked rejection */
+    size_t cl = 999u;
+    int err = 0;
+    const char *h_none = "GET /md?dsid=42 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_none, strlen(h_none), &cl, &err) == true && cl == 0u);
+
+    const char *h_ok = "POST /md/finish HTTP/1.1\r\nHost: 127.0.0.1\r\ncOnTeNt-LeNgTh:\t 16384 \t\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_ok, strlen(h_ok), &cl, &err) == true && cl == 16384u);
+
+    const char *h_dup_same = "POST /md/start HTTP/1.1\r\nContent-Length: 320\r\ncontent-length: 320\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_dup_same, strlen(h_dup_same), &cl, &err) == true && cl == 320u);
+
+    const char *h_dup_diff = "POST /md/start HTTP/1.1\r\nContent-Length: 320\r\nContent-Length: 321\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_dup_diff, strlen(h_dup_diff), &cl, &err) == false && err == 400);
+
+    const char *h_over = "POST /md/finish HTTP/1.1\r\nContent-Length: 16385\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_over, strlen(h_over), &cl, &err) == false && err == 413);
+
+    const char *h_ovf = "POST /md/finish HTTP/1.1\r\nContent-Length: 999999999999999999999999\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_ovf, strlen(h_ovf), &cl, &err) == false && err == 413);
+
+    const char *h_chunked = "POST /md/finish HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_chunked, strlen(h_chunked), &cl, &err) == false && err == 400);
+
+    const char *h_bad1 = "POST /md/finish HTTP/1.1\r\nContent-Length: -1\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_bad1, strlen(h_bad1), &cl, &err) == false && err == 400);
+
+    const char *h_bad2 = "POST /md/finish HTTP/1.1\r\nContent-Length: 12ab\r\n\r\n";
+    assert(rw_ani_parse_content_length(h_bad2, strlen(h_bad2), &cl, &err) == false && err == 400);
+
+    const char *h_empty_cl = "POST /md/finish HTTP/1.1\r\nContent-Length:   \r\n\r\n";
+    assert(rw_ani_parse_content_length(h_empty_cl, strlen(h_empty_cl), &cl, &err) == false && err == 400);
+
+    assert(rw_ani_parse_content_length(NULL, 0u, &cl, &err) == false && err == 400);
+    assert(rw_ani_parse_content_length("BAD", 3u, &cl, &err) == false && err == 400);
+
+    /* 3. Strict positive uint64 DSID validation (no 0, no -1/-2 sentinel, no traversal) */
+    uint64_t dsid = 0ULL;
+    assert(rw_ani_parse_positive_dsid("1", 1u, &dsid) == true && dsid == 1ULL);
+    assert(rw_ani_parse_positive_dsid("1234567890123", 13u, &dsid) == true && dsid == 1234567890123ULL);
+    assert(rw_ani_parse_positive_dsid("18446744073709551613", 20u, &dsid) == true && dsid == UINT64_MAX - 2ULL);
+    assert(rw_ani_parse_positive_dsid("0", 1u, &dsid) == false && dsid == 0ULL);
+    assert(rw_ani_parse_positive_dsid("0000", 4u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid("18446744073709551614", 20u, &dsid) == false); /* UINT64_MAX - 1 (GSA -2) */
+    assert(rw_ani_parse_positive_dsid("18446744073709551615", 20u, &dsid) == false); /* UINT64_MAX (Store AMD -1) */
+    assert(rw_ani_parse_positive_dsid("18446744073709551616", 20u, &dsid) == false); /* uint64 overflow */
+    assert(rw_ani_parse_positive_dsid("184467440737095516150", 21u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid("-1", 2u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid("../etc/passwd", 13u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid("123/..", 6u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid("123a", 4u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid("", 0u, &dsid) == false);
+    assert(rw_ani_parse_positive_dsid(NULL, 5u, &dsid) == false);
+
+    /* 4. Nonzero session_id validation */
+    uint32_t sid = 0u;
+    assert(rw_ani_parse_u32_nonzero("1", 1u, &sid) == true && sid == 1u);
+    assert(rw_ani_parse_u32_nonzero("2147483647", 10u, &sid) == true && sid == 2147483647u);
+    assert(rw_ani_parse_u32_nonzero("0", 1u, &sid) == false && sid == 0u);
+    assert(rw_ani_parse_u32_nonzero("2147483648", 10u, &sid) == false);
+    assert(rw_ani_parse_u32_nonzero("-1", 2u, &sid) == false);
+    assert(rw_ani_parse_u32_nonzero("12x", 3u, &sid) == false);
+    assert(rw_ani_parse_u32_nonzero("", 0u, &sid) == false);
+    assert(rw_ani_parse_u32_nonzero(NULL, 2u, &sid) == false);
+
+    /* 5. Provisioning session table: 16-slot cap + 120s TTL + oldest eviction + lookup isolation */
+    rw_prov_slot_meta_t slots[RW_ANI_MAX_PROV_SESSIONS];
+    memset(slots, 0, sizeof(slots));
+    uint32_t counter = 1u;
+
+    /* Fill all 16 slots, with slot 5 having the earliest created_at timestamp */
+    for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {
+        size_t idx = rw_prov_pick_slot(slots, RW_ANI_MAX_PROV_SESSIONS, 1000LL);
+        assert(idx == i);
+        slots[idx].session_id = rw_prov_next_sid(&counter);
+        slots[idx].dsid = 10000ULL + i;
+        slots[idx].created_at = (i == 5u) ? 950LL : (980LL + (int64_t)i);
+        slots[idx].is_store_amd = (i == 0u);
+        slots[idx].active = true;
+    }
+
+    /* Slot 5 is at created_at=950; at now=1069 (age 119s) all 16 are alive, so pick_slot evicts oldest (slot 5) */
+    assert(rw_prov_slot_is_expired(&slots[5], 1069LL) == false);
+    assert(rw_prov_pick_slot(slots, RW_ANI_MAX_PROV_SESSIONS, 1069LL) == 5u);
+
+    /* Lookup verifies exact sid, is_store_amd, and MD dsid isolation */
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, slots[0].session_id, 0ULL, true, 1069LL) == 0);
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, slots[0].session_id, 10000ULL, false, 1069LL) == -1);
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, slots[3].session_id, 10003ULL, false, 1069LL) == 3);
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, slots[3].session_id, 10004ULL, false, 1069LL) == -1);
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, slots[3].session_id, 10003ULL, true, 1069LL) == -1);
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, 0u, 10003ULL, false, 1069LL) == -1);
+
+    /* At now=1070 (age 120s for slot 5), slot 5 expires; lookup fails and sweep frees it */
+    assert(rw_prov_slot_is_expired(&slots[5], 1070LL) == true);
+    assert(rw_prov_find_slot(slots, RW_ANI_MAX_PROV_SESSIONS, slots[5].session_id, 10005ULL, false, 1070LL) == -1);
+    assert(rw_prov_sweep_expired(slots, RW_ANI_MAX_PROV_SESSIONS, 1070LL) == 1u);
+    assert(slots[5].active == false);
+
+    /* Clock rollback (now < created_at) expires active entries safely */
+    assert(rw_prov_slot_is_expired(&slots[1], 900LL) == true);
+    assert(rw_prov_sweep_expired(slots, RW_ANI_MAX_PROV_SESSIONS, 900LL) == 15u);
+
+    /* Session ID counter wraparound stays nonzero and positive */
+    uint32_t wrap = 0x7ffffffeu;
+    assert(rw_prov_next_sid(&wrap) == 0x7ffffffeu);
+    assert(rw_prov_next_sid(&wrap) == 1u);
+    assert(rw_prov_next_sid(&wrap) == 2u);
+    uint32_t zero_c = 0u;
+    assert(rw_prov_next_sid(&zero_c) == 1u);
+
+    puts("ASAN_ANISETTED_HTTP_OK");
+    return 0;
+}
+"""
+    )
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t_ani_http.c"
+        exe = Path(td) / "t_ani_http"
+        src.write_text(c_code, encoding="utf-8")
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        assert "ASAN_ANISETTED_HTTP_OK" in r.stdout
+    print("  PASS: ASan+UBSan redwood_anisetted HTTP framing + Content-Length + DSID + 16-slot/120s TTL verified")
 
 
 def gate3_pack_ast_check() -> None:
@@ -713,6 +918,7 @@ def main() -> int:
     gate2_asan_token_extractor(cc)
     gate2b_asan_ne26(cc)
     gate2c_asan_auth_compat(cc)
+    gate2d_asan_anisetted_http(cc)
     gate3_pack_ast_check()
     print("TEST_STORE26_HOST_PASS")
     return 0
