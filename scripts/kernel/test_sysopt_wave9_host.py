@@ -334,17 +334,17 @@ static void test_p0b2_to_b6_dark_cadences(void) {{
     assert(fb_vsync_period_ns(false, 144u) == 1000000000ULL / 144ULL);
     assert(fb_vsync_period_ns(false, 0u) == 1000000000ULL / 60ULL);
 
-    /* P0-B.6 Buttons 200 ms dark idle + 10 ms raw-edge confirm:
-     *   - 210 ms wake press: 200/200 (100%) detected across ALL 200 phase offsets.
-     *   - 202 ms live wake press: >=192/200 (96%) detected (vs ~1% with static 200 ms poll). */
+    /* P0-B.6 Buttons (v57): 35 ms dark idle + 8 ms raw-edge confirm (worst 43 ms <= 48 ms):
+     *   - 50 ms / 60 ms / 80 ms / 202 ms / 210 ms wake presses: 100.0% detected across ALL phase offsets. */
     assert(redwood_buttons_poll_ms(false, false) == 25u);
     assert(redwood_buttons_poll_ms(false, true) == 25u);
-    assert(redwood_buttons_poll_ms(true, false) == 200u);
-    assert(redwood_buttons_poll_ms(true, true) == 10u);
-    uint32_t det_210 = 0, det_202 = 0;
-    for (uint32_t phase = 0; phase < 200u; phase++) {{
-        for (int k = 0; k < 2; k++) {{
-            uint32_t dur = (k == 0) ? 210u : 202u;
+    assert(redwood_buttons_poll_ms(true, false) == 35u);
+    assert(redwood_buttons_poll_ms(true, true) == 8u);
+    const uint32_t durs[5] = {{ 50u, 60u, 80u, 202u, 210u }};
+    for (int k = 0; k < 5; k++) {{
+        uint32_t dur = durs[k];
+        uint32_t det = 0u;
+        for (uint32_t phase = 0; phase < 35u; phase++) {{
             bool last = false, down = false, fired = false;
             uint32_t t_ms = 0;
             const uint32_t press_start = phase, press_end = phase + dur;
@@ -359,14 +359,10 @@ static void test_p0b2_to_b6_dark_cadences(void) {{
                 bool active_or_pending = down || (last != down);
                 t_ms += redwood_buttons_poll_ms(true, active_or_pending);
             }}
-            if (fired) {{
-                if (k == 0) det_210++;
-                else det_202++;
-            }}
+            if (fired) det++;
         }}
+        assert(det == 35u);
     }}
-    assert(det_210 == 200u);
-    assert(det_202 >= 192u);
 }}
 
 int main(void) {{

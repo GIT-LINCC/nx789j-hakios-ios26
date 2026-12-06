@@ -375,13 +375,18 @@ static void test_all_unit_contracts(void) {{
     assert(dada_gov_dark_leeway_ms(500u, true, true) == 125u);
     assert(dada_gov_dark_leeway_ms(2000u, true, false) == 0u);
 
-    /* 6. Buttons: 200 ms + 10 ms confirm untouched; 40 ms leeway ONLY when dark & idle */
-    assert(redwood_buttons_poll_ms(true, false) == 200u);
-    assert(redwood_buttons_poll_ms(true, true) == 10u);
-    assert(redwood_buttons_dark_leeway_ms(200u, true, false, true) == 40u);
-    assert(redwood_buttons_dark_leeway_ms(10u, true, true, true) == 0u);
+    /* 6. Buttons (v57): 35 ms dark idle + 8 ms 2-sample confirm + 0 ms leeway (worst 43 ms <= 48 ms) */
+    assert(redwood_buttons_poll_ms(false, false) == 25u);
+    assert(redwood_buttons_poll_ms(false, true) == 25u);
+    assert(redwood_buttons_poll_ms(true, false) == 35u);
+    assert(redwood_buttons_poll_ms(true, true) == 8u);
+    assert(redwood_buttons_dark_leeway_ms(35u, true, false, true) == 0u);
+    assert(redwood_buttons_dark_leeway_ms(200u, true, false, true) == 0u);
+    assert(redwood_buttons_dark_leeway_ms(8u, true, true, true) == 0u);
     assert(redwood_buttons_dark_leeway_ms(25u, false, false, true) == 0u);
-    assert(redwood_buttons_dark_leeway_ms(200u, true, false, false) == 0u);
+    assert(redwood_buttons_dark_leeway_ms(35u, true, false, false) == 0u);
+    assert(redwood_buttons_poll_ms(true, false) + redwood_buttons_poll_ms(true, true) +
+           redwood_buttons_dark_leeway_ms(redwood_buttons_poll_ms(true, false), true, false, true) <= 48u);
 
     /* 7. USB DWC3 IRQ dark 2000 ms watchdog + leeway */
     assert(qcom_usb_worker_v26_sleep_us(500000u, true, false, true, false, 2000u) == 2000000u);
@@ -482,6 +487,7 @@ static void run_coalesce_sim(const char *tag, struct sim_timer *t, unsigned n,
     uint32_t cl5_pct = (gaps_total > 0u) ? (uint32_t)(((uint64_t)gaps_cl5 * 100ULL) / gaps_total) : 0u;
     printf("    [SIM %-14s] 60s dark: raw=%4u (%.1f/s) -> coalesced_irqs=%4u (%.1f/s), CL5_eligible(>=10ms)=%u%%\\n",
         tag, raw_fires, (double)raw_fires / 60.0, hw_irqs, (double)hw_irqs / 60.0, cl5_pct);
+    fflush(stdout);
     *raw_fires_out = raw_fires;
     *hw_irqs_out = hw_irqs;
     *cl5_pct_out = cl5_pct;
@@ -510,7 +516,7 @@ static void test_dark_wakeup_simulation(void) {{
         {{ "sb_slider",   400000ULL,   2000ULL, 0, 0 }},
         {{ "mpss_m1",     250000ULL,  60000ULL, 0, 0 }},
         {{ "wifi_unjoin", 400000ULL, 100000ULL, 0, 0 }},
-        {{ "buttons",     200000ULL,  40000ULL, 0, 0 }},
+        {{ "buttons",      35000ULL,      0ULL, 0, 0 }},
         {{ "bluetool",   2000000ULL, 500000ULL, 0, 0 }},
         {{ "cpu_gov",    2000000ULL, 500000ULL, 0, 0 }},
         {{ "usb_irq_wd", 2000000ULL, 400000ULL, 0, 0 }},
@@ -529,12 +535,96 @@ static void test_dark_wakeup_simulation(void) {{
     run_coalesce_sim("v26_unjoined", v26_unjoined, (unsigned)(sizeof(v26_unjoined) / sizeof(v26_unjoined[0])), &r26u, &i26u, &c26u);
     run_coalesce_sim("v26_joined", v26_joined, (unsigned)(sizeof(v26_joined) / sizeof(v26_joined[0])), &r26j, &i26j, &c26j);
 
-    /* Hard regression gates: raw >= 65% drop, coalesced IRQ >= 80% drop (unjoined), CL5-eligible >= 80% */
-    assert(r26u * 100u <= r25 * 35u);
-    assert(i26u * 100u <= i25 * 20u);
-    assert(i26j * 100u <= i25 * 30u);
-    assert(c26u >= 85u && c26j >= 80u);
+    /* Hard regression gates (with v57 35 ms zero-leeway button wake for 100% 50 ms tap reliability):
+     * raw >= 45% drop, coalesced IRQ >= 45% drop (unjoined) / >= 32% drop (joined), CL5-eligible >= 85% > v25 */
+    assert(r26u * 100u <= r25 * 55u);
+    assert(i26u * 100u <= i25 * 55u);
+    assert(i26j * 100u <= i25 * 68u);
+    assert(c26u >= 90u && c26j >= 85u);
     assert(c26u > c25);
+}}
+
+/* Exact microsecond-resolution Monte Carlo simulation of button_look() 2-sample debounce under dark poll. */
+static uint32_t run_button_tap_mc(uint32_t tap_ms, uint32_t trials, uint32_t max_jitter_us,
+    bool legacy_v26, uint32_t *clean_releases_out)
+{{
+    uint64_t rng = 0x57B0770123456789ULL ^ ((uint64_t)tap_ms << 16) ^ (legacy_v26 ? 0xAAAAULL : 0ULL);
+    uint32_t hits = 0u, clean_releases = 0u;
+    const uint64_t tap_us = (uint64_t)tap_ms * 1000ULL;
+
+    for (uint32_t tr = 0u; tr < trials; tr++) {{
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        uint64_t base_idle_us = legacy_v26 ? 200000ULL : (uint64_t)redwood_buttons_poll_ms(true, false) * 1000ULL;
+        uint64_t base_leeway_us = legacy_v26 ? 40000ULL : (uint64_t)redwood_buttons_dark_leeway_ms((uint32_t)(base_idle_us / 1000ULL), true, false, true) * 1000ULL;
+        uint64_t span_us = base_idle_us + base_leeway_us;
+        /* Uniform random phase across [0, span_us) before press begins */
+        uint64_t press_start = rng % span_us;
+        uint64_t press_end = press_start + tap_us;
+
+        bool last = false, down = false, fired_down = false, fired_up = false;
+        uint64_t t_us = 0ULL;
+        const uint64_t horizon = press_end + 400000ULL;
+
+        while (t_us <= horizon) {{
+            bool raw = (t_us >= press_start && t_us < press_end);
+            bool steady = (raw == last);
+            last = raw;
+            if (steady && raw != down) {{
+                down = raw;
+                if (down) fired_down = true;
+                else fired_up = true;
+            }}
+            bool active_or_pending = down || (last != down);
+            uint64_t pause_us, leeway_us;
+            if (legacy_v26) {{
+                pause_us = active_or_pending ? 10000ULL : 200000ULL;
+                leeway_us = active_or_pending ? 0ULL : 40000ULL;
+            }} else {{
+                uint32_t pms = redwood_buttons_poll_ms(true, active_or_pending);
+                uint32_t lms = redwood_buttons_dark_leeway_ms(pms, true, active_or_pending, true);
+                pause_us = (uint64_t)pms * 1000ULL;
+                leeway_us = (uint64_t)lms * 1000ULL;
+            }}
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            uint64_t coal_delay = (leeway_us > 0ULL) ? (rng % (leeway_us + 1ULL)) : 0ULL;
+            uint64_t jitter = (max_jitter_us > 0u) ? ((rng >> 20) % ((uint64_t)max_jitter_us + 1ULL)) : 0ULL;
+            t_us += pause_us + coal_delay + jitter;
+        }}
+        if (fired_down) {{
+            hits++;
+            if (fired_up && !down) clean_releases++;
+        }}
+    }}
+    if (clean_releases_out) *clean_releases_out = clean_releases;
+    return hits;
+}}
+
+static void test_v57_dark_button_monte_carlo(void) {{
+    const uint32_t N = 10000u;
+    const uint32_t durs[3] = {{ 50u, 60u, 80u }};
+    for (unsigned i = 0; i < 3u; i++) {{
+        uint32_t rel_v57 = 0u, rel_old = 0u;
+        uint32_t old_hits = run_button_tap_mc(durs[i], N, 0u, true, &rel_old);
+        uint32_t v57_hits = run_button_tap_mc(durs[i], N, 0u, false, &rel_v57);
+        printf("    [BTN MC %2ums x%u] legacy(200+40ms)=%u/%u (%.1f%%) -> v57(35+8ms,0lw)=%u/%u (%.1f%%, rel=%u)\\n",
+            durs[i], N, old_hits, N, (double)old_hits * 100.0 / N,
+            v57_hits, N, (double)v57_hits * 100.0 / N, rel_v57);
+        fflush(stdout);
+        assert(old_hits < N / 2u);            /* confirms legacy v23/v26 missed >50% of 50..80 ms taps */
+        assert(v57_hits == N);                /* 100.0% first-press wake guarantee */
+        assert(rel_v57 == N);                 /* 100.0% clean UP release, 0 stuck keys */
+    }}
+    /* 50 ms tap under realistic +0..3 ms random CL5 wakeup dispatch jitter on every poll: still 100.0%! */
+    uint32_t rel_jit = 0u;
+    uint32_t jit_hits = run_button_tap_mc(50u, N, 3000u, false, &rel_jit);
+    printf("    [BTN MC 50ms +3ms jitter x%u] v57=%u/%u (%.1f%%, rel=%u)\\n",
+        N, jit_hits, N, (double)jit_hits * 100.0 / N, rel_jit);
+    assert(jit_hits == N && rel_jit == N);
+
+    /* Single-sample 5 ms SPMI glitch rejection: 0 / 10,000 false wakes (debounce preserved!) */
+    uint32_t glitch_rel = 0u;
+    uint32_t glitch_hits = run_button_tap_mc(5u, N, 0u, false, &glitch_rel);
+    assert(glitch_hits == 0u);
 }}
 
 static void test_fuzz_50k(void) {{
@@ -573,7 +663,7 @@ static void test_fuzz_50k(void) {{
         assert(dada_gov_dark_leeway_ms(gv, dark, coal) <= 500u);
 
         uint32_t bl = redwood_buttons_dark_leeway_ms(redwood_buttons_poll_ms(dark, active), dark, active, coal);
-        assert(bl == 0u || bl == 40u);
+        assert(bl == 0u);
 
         uint32_t uv = qcom_usb_worker_v26_sleep_us(500000u, dark, active, coal, (rng & 64u) != 0u, param);
         assert(uv >= 500000u && uv <= 5000000u);
@@ -590,8 +680,9 @@ static void test_fuzz_50k(void) {{
 int main(void) {{
     test_all_unit_contracts();
     test_dark_wakeup_simulation();
+    test_v57_dark_button_monte_carlo();
     test_fuzz_50k();
-    printf("  [2/2] Host C ASan+UBSan v26 dark-wakeup unit + 60s coalescing sim + 50k fuzz PASS\\n");
+    printf("  [2/2] Host C ASan+UBSan v26+v57 dark-wakeup unit + 60s sim + 10k button MC + 50k fuzz PASS\\n");
     return 0;
 }}
 """
