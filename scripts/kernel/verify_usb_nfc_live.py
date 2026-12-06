@@ -20,14 +20,17 @@ Exit code: 0 = PASS, 1 = FAIL.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "nx789j.usbnfc.verify.v1"
+SERIES_SCHEMA_VERSION = "nx789j.usbnfc.series.v1"
 
 # Stock nx789j-stock.dts qcom,battery_charger qcom,thermal-mitigation 6-tier table (mA)
 STOCK_THERMAL_LEVELS: dict[int, tuple[str, int]] = {
@@ -592,12 +595,605 @@ def run_com7_readonly(com_port: str, hot_py: str, timeout_sec: int) -> dict[str,
     return collected
 
 
+def parse_series_text(text: str) -> list[dict[str, Any]]:
+    """Parse multi-sample series from NDJSON or '--- SAMPLE ---' delimited sysctl text."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    first_line = stripped.splitlines()[0].strip()
+    samples: list[dict[str, Any]] = []
+    if first_line.startswith("{"):
+        for idx, raw_ln in enumerate(stripped.splitlines()):
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            obj = json.loads(ln)
+            if not isinstance(obj, dict):
+                raise ValueError(f"NDJSON line {idx + 1} must be a JSON object")
+            ts = obj.get("timestamp_ms")
+            if "raw_lines" in obj and isinstance(obj["raw_lines"], dict):
+                rl = {str(k): str(v) for k, v in obj["raw_lines"].items()}
+            else:
+                rl = {str(k): str(v) for k, v in obj.items() if str(k).startswith("hw.nx789j_")}
+            samples.append({"index": len(samples), "timestamp_ms": ts, "raw_lines": rl})
+        return samples
+
+    blocks = re.split(r"(?m)^---\s*SAMPLE(?:\s+\d+)?\s*---\s*$", stripped)
+    for blk in blocks:
+        b = blk.strip()
+        if not b:
+            continue
+        rl = extract_bundle_lines(b)
+        if rl:
+            samples.append({"index": len(samples), "timestamp_ms": None, "raw_lines": rl})
+    return samples
+
+
+def verify_series(
+    samples: list[dict[str, Any]],
+    *,
+    allow_host: bool = False,
+    source: str = "series",
+) -> dict[str, Any]:
+    """Evaluate multi-sample soak invariants into strict nx789j.usbnfc.series.v1 JSON verdict."""
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def rec(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(code)
+
+    rec("SERIES_MIN_SAMPLES", len(samples) >= 2, f"samples={len(samples)} (require >= 2)")
+
+    frame_verdicts: list[dict[str, Any]] = []
+    frame_failed_indices: list[int] = []
+    timeline: list[dict[str, Any]] = []
+
+    max_lpm = 0
+    max_pmic_wr = 0
+    max_i2c_wr = 0
+    bus_idle_all = True
+    com6_intact_all = True
+    batt_temps: list[int] = []
+    live_mws: list[int] = []
+    cap_mas: list[int] = []
+    levels: list[int] = []
+    level_temps: list[int | None] = []
+
+    mono_keys = (
+        ("hw.nx789j_chg_thermal", "trans"),
+        ("hw.nx789j_usb_drd_stats", "sw_host"),
+        ("hw.nx789j_usb_drd_stats", "sw_dev"),
+        ("hw.nx789j_usb_drd_stats", "rollbacks"),
+        ("hw.nx789j_usb_drd_stats", "ucsi_ntf"),
+        ("hw.nx789j_usb_drd_stats", "alt_ntf"),
+    )
+    prev_counters: dict[str, int] = {}
+    mono_regressions: list[str] = []
+
+    for idx, item in enumerate(samples):
+        rl = item.get("raw_lines", {})
+        fv = verify_snapshot(rl, allow_host=allow_host, source=f"{source}[{idx}]")
+        frame_verdicts.append({
+            "index": idx,
+            "timestamp_ms": item.get("timestamp_ms"),
+            "verdict": fv["verdict"],
+            "failed_codes": fv["failed_codes"],
+        })
+        if fv["verdict"] != "PASS":
+            frame_failed_indices.append(idx)
+
+        p = fv["parsed"]
+        nfc = p.get("hw.nx789j_nfc_probe")
+        drd = p.get("hw.nx789j_usb_drd_stats")
+        pd = p.get("hw.nx789j_usb_pd_stats")
+        th = p.get("hw.nx789j_chg_thermal")
+
+        if nfc is not None:
+            max_i2c_wr = max(max_i2c_wr, int(nfc["i2c_wr"]))
+            if not (nfc["sda"] == 1 and nfc["scl"] == 1):
+                bus_idle_all = False
+        if drd is not None:
+            max_lpm = max(max_lpm, int(drd["usb2_lpm"]))
+            if not allow_host:
+                if not (drd["role"] == "device" and drd["dev_susp"] == 0 and drd["host"] == 0):
+                    com6_intact_all = False
+        if pd is not None:
+            max_pmic_wr = max(max_pmic_wr, int(pd["pmic_wr"]))
+            live_mws.append(int(pd["live_mw"]))
+        if th is not None:
+            max_pmic_wr = max(max_pmic_wr, int(th["pmic_wr"]))
+            cap_mas.append(int(th["cap_ma"]))
+            levels.append(int(th["level"]))
+            level_temps.append(th["batt_deci_c"])
+            if th["batt_deci_c"] is not None:
+                batt_temps.append(int(th["batt_deci_c"]))
+
+        for sec, fld in mono_keys:
+            if sec in p and fld in p[sec]:
+                val = int(p[sec][fld])
+                cname = f"{sec}.{fld}"
+                if cname in prev_counters and val < prev_counters[cname]:
+                    mono_regressions.append(f"{cname}@{idx}:{prev_counters[cname]}->{val}")
+                prev_counters[cname] = val
+
+        timeline.append({
+            "index": idx,
+            "timestamp_ms": item.get("timestamp_ms"),
+            "role": drd["role"] if drd else "na",
+            "usb2_lpm": drd["usb2_lpm"] if drd else None,
+            "live_mw": pd["live_mw"] if pd else None,
+            "batt_c": th["batt_c"] if th else "na",
+            "batt_deci_c": th["batt_deci_c"] if th else None,
+            "level": th["level"] if th else None,
+            "level_name": th["level_name"] if th else "na",
+            "cap_ma": th["cap_ma"] if th else None,
+            "trans": th["trans"] if th else None,
+            "pmic_wr": max(pd["pmic_wr"] if pd else 0, th["pmic_wr"] if th else 0),
+            "nfc_i2c_wr": nfc["i2c_wr"] if nfc else None,
+            "nfc_hint": nfc["hint"] if nfc else "na",
+            "verdict": fv["verdict"],
+        })
+
+    rec("SERIES_ALL_FRAMES_PASS", len(frame_failed_indices) == 0,
+        f"failed_frames={frame_failed_indices}")
+    rec("SERIES_SUSTAINED_USB2_LPM_ZERO", max_lpm == 0,
+        f"max_usb2_lpm={max_lpm} across {len(samples)} samples")
+    rec("SERIES_SUSTAINED_PMIC_WR_ZERO", max_pmic_wr == 0,
+        f"max_pmic_wr={max_pmic_wr} across {len(samples)} samples")
+    rec("SERIES_SUSTAINED_NFC_I2C_WR_ZERO", max_i2c_wr == 0,
+        f"max_nfc_i2c_wr={max_i2c_wr} across {len(samples)} samples")
+    rec("SERIES_SUSTAINED_NFC_BUS_IDLE", bus_idle_all,
+        f"sda_scl_idle_all={bus_idle_all}")
+    if not allow_host:
+        rec("SERIES_SUSTAINED_COM6_COM7_INTACT", com6_intact_all,
+            f"com6_com7_intact={com6_intact_all}")
+    rec("SERIES_MONOTONIC_COUNTERS", len(mono_regressions) == 0,
+        f"regressions={mono_regressions}")
+
+    # Thermal hysteresis anti-flap check: rapid A->B->A ping-pong across < 1.5 C delta violates hysteresis
+    flap_events: list[str] = []
+    for i in range(1, len(levels) - 1):
+        if levels[i] != levels[i - 1] and levels[i + 1] == levels[i - 1]:
+            t_prev, t_cur, t_next = level_temps[i - 1], level_temps[i], level_temps[i + 1]
+            if t_prev is not None and t_cur is not None and t_next is not None:
+                d_step = max(abs(t_cur - t_prev), abs(t_next - t_cur))
+                if d_step < 15:
+                    flap_events.append(
+                        f"idx={i - 1}..{i + 1}:L{levels[i - 1]}->L{levels[i]}->L{levels[i + 1]}(dT={d_step / 10:.1f}C)"
+                    )
+    rec("SERIES_THERMAL_NO_FLAP", len(flap_events) == 0, f"flap_events={flap_events}")
+
+    first_trans = timeline[0]["trans"] if timeline and timeline[0]["trans"] is not None else 0
+    last_trans = timeline[-1]["trans"] if timeline and timeline[-1]["trans"] is not None else 0
+    summary = {
+        "samples": len(samples),
+        "batt_c_min": round(min(batt_temps) / 10.0, 1) if batt_temps else None,
+        "batt_c_max": round(max(batt_temps) / 10.0, 1) if batt_temps else None,
+        "live_mw_min": min(live_mws) if live_mws else None,
+        "live_mw_max": max(live_mws) if live_mws else None,
+        "cap_ma_min": min(cap_mas) if cap_mas else None,
+        "cap_ma_max": max(cap_mas) if cap_mas else None,
+        "thermal_level_max": max(levels) if levels else None,
+        "thermal_transitions_delta": last_trans - first_trans,
+        "max_usb2_lpm": max_lpm,
+        "max_pmic_wr": max_pmic_wr,
+        "max_nfc_i2c_wr": max_i2c_wr,
+        "com6_com7_intact": com6_intact_all,
+    }
+    verdict = "PASS" if not failures else "FAIL"
+    return {
+        "schema": SERIES_SCHEMA_VERSION,
+        "readonly": True,
+        "source": source,
+        "verdict": verdict,
+        "checks_passed": sum(1 for c in checks if c["ok"]),
+        "checks_total": len(checks),
+        "failed_codes": sorted(set(failures)),
+        "summary": summary,
+        "timeline": timeline,
+        "frames": frame_verdicts,
+        "checks": checks,
+    }
+
+
+def run_com7_series_readonly(
+    com_port: str,
+    hot_py: str,
+    count: int,
+    interval_ms: int,
+    timeout_sec: int,
+    series_out: str | None = None,
+) -> list[dict[str, Any]]:
+    """Collect N strictly read-only snapshots over COM7 at fixed interval_ms."""
+    if count < 2 or count > 60:
+        raise ValueError(f"invalid --com7-series count {count} (expect 2..60)")
+    if interval_ms < 10 or interval_ms > 30000:
+        raise ValueError(f"invalid --interval-ms {interval_ms} (expect 10..30000)")
+    samples: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+    for i in range(count):
+        if i > 0:
+            time.sleep(interval_ms / 1000.0)
+        ts_ms = int((time.monotonic() - t0) * 1000.0)
+        rl = run_com7_readonly(com_port, hot_py, timeout_sec)
+        samples.append({"index": i, "timestamp_ms": ts_ms, "raw_lines": rl})
+    if series_out:
+        ndjson = "".join(json.dumps(s, sort_keys=False) + "\n" for s in samples)
+        Path(series_out).write_bytes(ndjson.encode("utf-8"))
+    return samples
+
+
+def build_series_offline_fixtures() -> dict[str, tuple[list[dict[str, Any]], bool, str | None]]:
+    """Return {name: (samples, expect_pass, expected_fail_code)} for multi-sample CI."""
+    base_nfc = "sda=1 scl=1 ven=0 clkreq=0 irq=0 egpio=0x1f sn300_ack=0 st21_ack=0 hint=none i2c_wr=0"
+    base_drd = (
+        "role=device policy=0 cc=1 gpio61=0 scope=1 dev_susp=0 host=0 rptr=0 "
+        "sw_host=0 sw_dev=0 rollbacks=0 ucsi_ntf=0 alt_ntf=0 svid=0x0 dp_pin=0x0 hpd=0 "
+        "xhci_noop=0 xhci_ports=0 usb2_lpm=0 err=0"
+    )
+
+    def frame(
+        idx: int,
+        *,
+        batt_c: str,
+        level: int,
+        lname: str,
+        cap_ma: int,
+        live_mv: int,
+        live_ma: int,
+        trans: int,
+        drd: str = base_drd,
+        nfc: str = base_nfc,
+        pmic_wr: int = 0,
+    ) -> dict[str, Any]:
+        live_mw = (live_mv * live_ma) // 1000
+        chg = 1 if live_mv > 0 else 0
+        over_ma = max(0, live_ma - cap_ma) if chg else 0
+        proto = "PD_PPS" if chg else "NONE"
+        pd_line = (
+            f"online={chg} proto={proto} pps={chg} epr=0 live_mv={live_mv} live_ma={live_ma} live_mw={live_mw} "
+            f"neg_mv={live_mv} neg_ma={cap_ma if chg else 0} neg_mw={(live_mv * cap_ma) // 1000 if chg else 0} "
+            f"max_mv={21000 if chg else 0} max_ma={5000 if chg else 0} max_w={105 if chg else 0} "
+            f"icl_ma={min(live_ma, cap_ma) if chg else 0} pdo_pos={4 if chg else 0} src_pdos={5 if chg else 0} "
+            f"pps_pdos={2 if chg else 0} cc={'CC2' if chg else 'open'} temp_dc=315 rdo=0x0 pmic_wr={pmic_wr}"
+        )
+        th_line = (
+            f"level={level}({lname}) batt_c={batt_c} health=1 dark=0 chg={chg} cap_ma={cap_ma} "
+            f"icl_ma={min(live_ma, cap_ma) if chg else 0} live_ma={live_ma} adsp_throt={1 if chg and cap_ma < 5000 else 0} "
+            f"over_ma={over_ma} trans={trans} pmic_wr={pmic_wr}"
+        )
+        return {
+            "index": idx,
+            "timestamp_ms": idx * 500,
+            "raw_lines": {
+                "hw.nx789j_nfc_probe": nfc,
+                "hw.nx789j_usb_drd_stats": drd,
+                "hw.nx789j_usb_pd_stats": pd_line,
+                "hw.nx789j_chg_thermal": th_line,
+            },
+        }
+
+    soak_pass = [
+        frame(i, batt_c=f"{29.5 + i * 0.1:.1f}", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0)
+        for i in range(4)
+    ]
+    thermal_ramp_pass = [
+        frame(0, batt_c="31.5", level=0, lname="normal", cap_ma=13000, live_mv=18120, live_ma=4350, trans=0),
+        frame(1, batt_c="36.5", level=1, lname="mild", cap_ma=6000, live_mv=15000, live_ma=3000, trans=1),
+        frame(2, batt_c="40.2", level=2, lname="warm", cap_ma=4000, live_mv=12000, live_ma=2800, trans=2),
+        frame(3, batt_c="42.8", level=3, lname="hot", cap_ma=2000, live_mv=9000, live_ma=1950, trans=3),
+        frame(4, batt_c="40.4", level=2, lname="warm", cap_ma=4000, live_mv=10000, live_ma=2700, trans=4),
+        frame(5, batt_c="38.2", level=1, lname="mild", cap_ma=6000, live_mv=12000, live_ma=3000, trans=5),
+    ]
+    fault_lpm = [
+        frame(0, batt_c="30.0", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0),
+        frame(1, batt_c="30.1", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0,
+              drd=base_drd.replace("usb2_lpm=0", "usb2_lpm=1")),
+        frame(2, batt_c="30.2", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0),
+    ]
+    fault_pmic = [
+        frame(0, batt_c="31.0", level=0, lname="normal", cap_ma=13000, live_mv=18000, live_ma=4000, trans=0),
+        frame(1, batt_c="31.5", level=0, lname="normal", cap_ma=13000, live_mv=18000, live_ma=4000, trans=0, pmic_wr=1),
+    ]
+    fault_com6 = [
+        frame(0, batt_c="30.0", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0),
+        frame(1, batt_c="30.1", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0,
+              drd=base_drd.replace("role=device", "role=host").replace("dev_susp=0 host=0", "dev_susp=1 host=1")),
+    ]
+    fault_trans_reg = [
+        frame(0, batt_c="36.5", level=1, lname="mild", cap_ma=6000, live_mv=15000, live_ma=3000, trans=3),
+        frame(1, batt_c="36.6", level=1, lname="mild", cap_ma=6000, live_mv=15000, live_ma=3000, trans=2),
+    ]
+    fault_flap = [
+        frame(0, batt_c="36.2", level=1, lname="mild", cap_ma=6000, live_mv=15000, live_ma=3000, trans=1),
+        frame(1, batt_c="35.8", level=0, lname="normal", cap_ma=13000, live_mv=18000, live_ma=4000, trans=2),
+        frame(2, batt_c="36.1", level=1, lname="mild", cap_ma=6000, live_mv=15000, live_ma=3000, trans=3),
+    ]
+    fault_i2c_glitch = [
+        frame(0, batt_c="30.0", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0),
+        frame(1, batt_c="30.1", level=0, lname="normal", cap_ma=13000, live_mv=0, live_ma=0, trans=0,
+              nfc=base_nfc.replace("scl=1", "scl=0")),
+    ]
+
+    return {
+        "series-soak-pass": (soak_pass, True, None),
+        "series-thermal-ramp-pass": (thermal_ramp_pass, True, None),
+        "series-fault-lpm-spike": (fault_lpm, False, "SERIES_SUSTAINED_USB2_LPM_ZERO"),
+        "series-fault-pmic-write": (fault_pmic, False, "SERIES_SUSTAINED_PMIC_WR_ZERO"),
+        "series-fault-com6-drop": (fault_com6, False, "SERIES_SUSTAINED_COM6_COM7_INTACT"),
+        "series-fault-trans-regress": (fault_trans_reg, False, "SERIES_MONOTONIC_COUNTERS"),
+        "series-fault-thermal-flap": (fault_flap, False, "SERIES_THERMAL_NO_FLAP"),
+        "series-fault-i2c-glitch": (fault_i2c_glitch, False, "SERIES_SUSTAINED_NFC_BUS_IDLE"),
+    }
+
+
+def run_series_offline_fixture_suite(name: str) -> dict[str, Any]:
+    sfix = build_series_offline_fixtures()
+    guard_ok, guard_errs = run_readonly_guard_selftest()
+    if name != "series-all":
+        samples, _, _ = sfix[name]
+        return verify_series(samples, source=f"offline-fixture:{name}")
+
+    results: list[dict[str, Any]] = []
+    all_ok = len(guard_errs) == 0
+    total_assertions = guard_ok
+    for fname, (samples, expect_pass, expected_code) in sfix.items():
+        res = verify_series(samples, source=f"offline-fixture:{fname}")
+        total_assertions += res["checks_total"]
+        if expect_pass:
+            matched = res["verdict"] == "PASS"
+        else:
+            matched = res["verdict"] == "FAIL" and (expected_code in res["failed_codes"])
+        if not matched:
+            all_ok = False
+        results.append({
+            "fixture": fname,
+            "expect_pass": expect_pass,
+            "expected_fail_code": expected_code,
+            "verdict": res["verdict"],
+            "failed_codes": res["failed_codes"],
+            "matched": matched,
+        })
+    return {
+        "schema": SERIES_SCHEMA_VERSION,
+        "readonly": True,
+        "source": "offline-fixture:series-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly_guard_checks": guard_ok,
+        "readonly_guard_errors": guard_errs,
+        "fixtures_passed": sum(1 for r in results if r["matched"]),
+        "fixtures_total": len(results),
+        "assertions_total": total_assertions,
+        "results": results,
+    }
+
+
+def _svg_series_chart(timeline: list[dict[str, Any]]) -> str:
+    """Render zero-dependency inline SVG dual-axis waveform (Batt Temp C + Live Power W + Cap mA)."""
+    if len(timeline) < 2:
+        return ""
+    w, h = 680, 210
+    ml, mr, mt, mb = 50, 56, 20, 34
+    pw, ph = w - ml - mr, h - mt - mb
+    n = len(timeline)
+
+    def x_at(i: int) -> float:
+        return ml + (pw * i) / max(1, n - 1)
+
+    t_vals = [float(r["batt_deci_c"]) / 10.0 for r in timeline if r.get("batt_deci_c") is not None]
+    w_vals = [float(r["live_mw"]) / 1000.0 for r in timeline if r.get("live_mw") is not None]
+    t_min = min(20.0, min(t_vals) - 2.0) if t_vals else 20.0
+    t_max = max(50.0, max(t_vals) + 2.0) if t_vals else 50.0
+    w_max = max(20.0, max(w_vals) * 1.15) if w_vals else 100.0
+
+    def yt(v: float) -> float:
+        return mt + ph - ((v - t_min) / max(1.0, t_max - t_min)) * ph
+
+    def yw(v: float) -> float:
+        return mt + ph - (v / max(1.0, w_max)) * ph
+
+    t_pts = " ".join(
+        f"{x_at(i):.1f},{yt(float(r['batt_deci_c']) / 10.0):.1f}"
+        for i, r in enumerate(timeline) if r.get("batt_deci_c") is not None
+    )
+    w_pts = " ".join(
+        f"{x_at(i):.1f},{yw(float(r['live_mw']) / 1000.0):.1f}"
+        for i, r in enumerate(timeline) if r.get("live_mw") is not None
+    )
+    grid = []
+    for k in range(5):
+        gy = mt + (ph * k) / 4.0
+        tv = t_max - (t_max - t_min) * (k / 4.0)
+        wv = w_max * (1.0 - k / 4.0)
+        grid.append(
+            f'<line x1="{ml}" y1="{gy:.1f}" x2="{w - mr}" y2="{gy:.1f}" stroke="#2b3344" stroke-width="1"/>'
+            f'<text x="{ml - 6}" y="{gy + 4:.1f}" fill="#f59e0b" font-size="10" text-anchor="end">{tv:.0f}C</text>'
+            f'<text x="{w - mr + 6}" y="{gy + 4:.1f}" fill="#38bdf8" font-size="10" text-anchor="start">{wv:.0f}W</text>'
+        )
+    x_labels = "".join(
+        f'<text x="{x_at(i):.1f}" y="{h - 10}" fill="#94a3b8" font-size="10" text-anchor="middle">#{i}</text>'
+        for i in range(n)
+    )
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'style="background:#0f172a;border-radius:8px;border:1px solid #1e293b">',
+        *grid,
+        f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="{w_pts}"/>' if w_pts else "",
+        f'<polyline fill="none" stroke="#f59e0b" stroke-width="2.4" points="{t_pts}"/>' if t_pts else "",
+        x_labels,
+        f'<text x="{ml}" y="13" fill="#f59e0b" font-size="11">Batt Temp (C)</text>',
+        f'<text x="{w - mr}" y="13" fill="#38bdf8" font-size="11" text-anchor="end">Live PD Power (W)</text>',
+        "</svg>",
+    ]
+    return "\n".join(s for s in lines if s)
+
+
+def render_report_md(verdict_obj: dict[str, Any]) -> str:
+    """Render pure-LF offline Markdown diagnostic report for single-shot or series verdicts."""
+    schema = verdict_obj.get("schema", "")
+    verdict = verdict_obj.get("verdict", "UNKNOWN")
+    source = verdict_obj.get("source", "")
+    lines = [
+        f"# NX789J USB-C & NFC Read-Only Verification Report",
+        "",
+        f"- **Schema**: `{schema}`",
+        f"- **Verdict**: **{verdict}** (`readonly={verdict_obj.get('readonly')}`)",
+        f"- **Source**: `{source}`",
+        f"- **Checks**: `{verdict_obj.get('checks_passed', verdict_obj.get('fixtures_passed', 0))}/"
+        f"{verdict_obj.get('checks_total', verdict_obj.get('fixtures_total', 0))}`",
+    ]
+    failed = verdict_obj.get("failed_codes") or []
+    if failed:
+        lines.append(f"- **Failed Codes**: `{', '.join(str(x) for x in failed)}`")
+    lines.append("")
+
+    if "summary" in verdict_obj:
+        s = verdict_obj["summary"]
+        lines.extend([
+            "## Soak Summary",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Samples | `{s.get('samples')}` |",
+            f"| Battery Temp Range | `{s.get('batt_c_min')} .. {s.get('batt_c_max')} C` |",
+            f"| Live Power Range | `{s.get('live_mw_min')} .. {s.get('live_mw_max')} mW` |",
+            f"| Thermal Cap Range | `{s.get('cap_ma_min')} .. {s.get('cap_ma_max')} mA` (max L{s.get('thermal_level_max')}) |",
+            f"| COM6/COM7 Intact | `{s.get('com6_com7_intact')}` |",
+            f"| Hard Redlines (LPM / PMIC WR / NFC I2C WR) | `{s.get('max_usb2_lpm')} / {s.get('max_pmic_wr')} / {s.get('max_nfc_i2c_wr')}` |",
+            "",
+        ])
+    if "timeline" in verdict_obj:
+        lines.extend([
+            "## Sample Timeline",
+            "",
+            "| # | Role | LPM | Live mW | Batt C | Level | Cap mA | Trans | PMIC WR | NFC WR | Verdict |",
+            "| ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |",
+        ])
+        for row in verdict_obj["timeline"]:
+            lines.append(
+                f"| {row['index']} | {row['role']} | {row['usb2_lpm']} | {row['live_mw']} | "
+                f"{row['batt_c']} | L{row['level']}({row['level_name']}) | {row['cap_ma']} | "
+                f"{row['trans']} | {row['pmic_wr']} | {row['nfc_i2c_wr']} | {row['verdict']} |"
+            )
+        lines.append("")
+    if "checks" in verdict_obj:
+        lines.extend(["## Invariant Checks", "", "| Code | Status | Detail |", "| --- | --- | --- |"])
+        for c in verdict_obj["checks"]:
+            lines.append(f"| `{c['code']}` | {'PASS' if c['ok'] else 'FAIL'} | {c['detail']} |")
+        lines.append("")
+    return "\n".join(lines).replace("\r\n", "\n").replace("\r", "\n") + "\n"
+
+
+def render_report_html(verdict_obj: dict[str, Any]) -> str:
+    """Render zero-CDN, XSS-safe (html.escape), pure-LF offline HTML5 diagnostic dashboard."""
+    e = html.escape
+    schema = e(str(verdict_obj.get("schema", "")))
+    verdict = str(verdict_obj.get("verdict", "UNKNOWN"))
+    v_esc = e(verdict)
+    v_col = "#22c55e" if verdict == "PASS" else "#ef4444"
+    source = e(str(verdict_obj.get("source", "")))
+
+    kpi_html = ""
+    if "summary" in verdict_obj:
+        s = verdict_obj["summary"]
+        cards = [
+            ("COM6/COM7", "INTACT" if s.get("com6_com7_intact") else "DROPPED"),
+            ("USB2 LPM Max", str(s.get("max_usb2_lpm"))),
+            ("PMIC Writes", str(s.get("max_pmic_wr"))),
+            ("NFC I2C Writes", str(s.get("max_nfc_i2c_wr"))),
+            ("Batt Temp", f"{s.get('batt_c_min')}..{s.get('batt_c_max')} C"),
+            ("Max Thermal", f"L{s.get('thermal_level_max')} ({s.get('cap_ma_min')} mA)"),
+        ]
+        kpi_html = '<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+            for k, v in cards
+        ) + "</div>"
+
+    svg_html = ""
+    if "timeline" in verdict_obj:
+        svg_html = '<section><h2>Telemetry Waveform</h2>' + _svg_series_chart(verdict_obj["timeline"]) + "</section>"
+
+    tl_html = ""
+    if "timeline" in verdict_obj:
+        rows = "".join(
+            "<tr>"
+            f"<td>{e(str(r['index']))}</td><td>{e(str(r['role']))}</td>"
+            f"<td>{e(str(r['usb2_lpm']))}</td><td>{e(str(r['live_mw']))}</td>"
+            f"<td>{e(str(r['batt_c']))}</td><td>L{e(str(r['level']))} ({e(str(r['level_name']))})</td>"
+            f"<td>{e(str(r['cap_ma']))}</td><td>{e(str(r['trans']))}</td>"
+            f"<td>{e(str(r['pmic_wr']))}</td><td>{e(str(r['nfc_i2c_wr']))}</td>"
+            f"<td>{e(str(r['verdict']))}</td></tr>"
+            for r in verdict_obj["timeline"]
+        )
+        tl_html = (
+            "<section><h2>Sample Timeline</h2><table><thead><tr>"
+            "<th>#</th><th>Role</th><th>LPM</th><th>Live mW</th><th>Batt C</th>"
+            "<th>Thermal</th><th>Cap mA</th><th>Trans</th><th>PMIC WR</th><th>NFC WR</th><th>Verdict</th>"
+            f"</tr></thead><tbody>{rows}</tbody></table></section>"
+        )
+
+    chk_rows = "".join(
+        f"<tr><td><code>{e(str(c['code']))}</code></td>"
+        f"<td style=\"color:{'#22c55e' if c['ok'] else '#ef4444'};font-weight:700\">"
+        f"{'PASS' if c['ok'] else 'FAIL'}</td>"
+        f"<td>{e(str(c['detail']))}</td></tr>"
+        for c in verdict_obj.get("checks", [])
+    )
+    chk_html = (
+        "<section><h2>Invariant Checks</h2><table><thead><tr>"
+        f"<th>Check Code</th><th>Status</th><th>Detail</th></tr></thead><tbody>{chk_rows}</tbody></table></section>"
+        if chk_rows else ""
+    )
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>NX789J USB-C &amp; NFC Read-Only Verification ({v_esc})</title>
+<style>
+body{{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;line-height:1.45}}
+header{{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1e293b;padding-bottom:14px;margin-bottom:18px}}
+.badge{{padding:6px 14px;border-radius:999px;background:{v_col};color:#020617;font-weight:800;letter-spacing:0.05em}}
+.meta{{color:#94a3b8;font-size:13px}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:16px 0}}
+.kpi{{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:12px}}
+.kpi .k{{font-size:12px;color:#94a3b8}}.kpi .v{{font-size:18px;font-weight:700;margin-top:4px}}
+section{{margin-top:20px}}h2{{font-size:16px;color:#cbd5e1;margin:0 0 10px}}
+table{{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;font-size:13px}}
+th,td{{padding:7px 10px;border-bottom:1px solid #1e293b;text-align:left}}
+th{{background:#1e293b;color:#cbd5e1}}code{{color:#38bdf8}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 style="margin:0;font-size:20px">NX789J USB-C &amp; NFC Read-Only Verification</h1>
+    <div class="meta">schema=<code>{schema}</code> &middot; readonly=<code>true</code> &middot; source=<code>{source}</code></div>
+  </div>
+  <span class="badge">{v_esc}</span>
+</header>
+{kpi_html}
+{svg_html}
+{tl_html}
+{chk_html}
+</body>
+</html>
+"""
+    return doc.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
+    sfix = build_series_offline_fixtures()
+    if name == "series-all" or name in sfix:
+        return run_series_offline_fixture_suite(name)
     fixtures = build_offline_fixtures()
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            raise ValueError(f"unknown fixture {name!r}; choose from: all, {', '.join(fixtures)}")
+            all_names = ", ".join(["all", "series-all", *fixtures.keys(), *sfix.keys()])
+            raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
 
@@ -637,23 +1233,45 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only USB-C & NFC live verifier")
-    ap.add_argument("--offline-fixture", help="Run deterministic offline fixture ('all' or fixture name)")
+    ap.add_argument("--offline-fixture", help="Run deterministic offline fixture ('all', 'series-all', or name)")
     ap.add_argument("--stdin", action="store_true", help="Read combined sysctl output from stdin")
     ap.add_argument("--bundle-file", help="Read combined sysctl output from file")
+    ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
     ap.add_argument("--nfc-probe", help="File containing hw.nx789j_nfc_probe")
     ap.add_argument("--usb-drd", help="File containing hw.nx789j_usb_drd_stats")
     ap.add_argument("--usb-pd", help="File containing hw.nx789j_usb_pd_stats")
     ap.add_argument("--chg-thermal", help="File containing hw.nx789j_chg_thermal")
     ap.add_argument("--nfc-stats", help="Optional file containing hw.nx789j_nfc_stats")
     ap.add_argument("--com7", help="Live COM7 port (strict read-only sysctl -n queries only)")
+    ap.add_argument("--com7-series", type=int, help="Collect N read-only samples over COM7 (2..60)")
+    ap.add_argument("--interval-ms", type=int, default=500, help="Sample interval in ms for --com7-series (10..30000)")
+    ap.add_argument("--series-out", help="Optional NDJSON path to archive --com7-series samples")
     ap.add_argument("--hot-py", default="hot.py", help="Path to hot.py helper for --com7")
     ap.add_argument("--timeout-sec", type=int, default=15, help="Per-command timeout for --com7")
     ap.add_argument("--allow-host", action="store_true", help="Permit role=host (for explicit OTG check)")
     ap.add_argument("--json-out", help="Optional path to write JSON verdict")
+    ap.add_argument("--report-html", help="Optional path to write offline zero-CDN HTML5 dashboard")
+    ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
     args = ap.parse_args(argv)
+
+    if args.com7_series is not None:
+        if not args.com7:
+            ap.error("--com7-series requires --com7")
+        if args.com7_series < 2 or args.com7_series > 60:
+            ap.error("--com7-series must be in 2..60")
+        if args.interval_ms < 10 or args.interval_ms > 30000:
+            ap.error("--interval-ms must be in 10..30000")
 
     if args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
+    elif args.series_file:
+        samples = parse_series_text(Path(args.series_file).read_text(encoding="utf-8"))
+        out = verify_series(samples, allow_host=args.allow_host, source=f"series-file:{args.series_file}")
+    elif args.com7 and args.com7_series is not None:
+        samples = run_com7_series_readonly(
+            args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout_sec, args.series_out
+        )
+        out = verify_series(samples, allow_host=args.allow_host, source=f"com7-series:{args.com7}")
     elif args.com7:
         raw_lines = run_com7_readonly(args.com7, args.hot_py, args.timeout_sec)
         out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=f"com7:{args.com7}")
@@ -678,12 +1296,16 @@ def main(argv: list[str] | None = None) -> int:
                 txt = Path(path).read_text(encoding="utf-8").strip()
                 raw_lines[key] = txt.splitlines()[-1] if txt else ""
         if not raw_lines:
-            ap.error("provide --offline-fixture, --stdin, --bundle-file, --com7, or individual sysctl files")
+            ap.error("provide --offline-fixture, --series-file, --stdin, --bundle-file, --com7, or sysctl files")
         out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=source)
 
     payload = json.dumps(out, indent=2, sort_keys=False) + "\n"
     if args.json_out:
         Path(args.json_out).write_bytes(payload.encode("utf-8"))
+    if args.report_html:
+        Path(args.report_html).write_bytes(render_report_html(out).encode("utf-8"))
+    if args.report_md:
+        Path(args.report_md).write_bytes(render_report_md(out).encode("utf-8"))
     sys.stdout.write(payload)
     return 0 if out["verdict"] == "PASS" else 1
 

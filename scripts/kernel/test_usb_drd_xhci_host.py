@@ -1490,7 +1490,34 @@ test_wave7_usb2_lpm_telemetry_and_c_to_py_contract(void)
 	printf("hw.nx789j_usb_pd_stats: %s\n", pd_buf);
 	printf("hw.nx789j_chg_thermal: %s\n", th_buf);
 	printf("C_E2E_BUNDLE_END\n");
-	printf("[PASS] Wave-7 usb2_lpm telemetry & verbatim C->Python sysctl contract verified\n");
+
+	/* Wave-8: Emit real 6-step thermal hysteresis soak trajectory for Python series + HTML/MD E2E */
+	struct { int32_t temp_dc; int32_t mv; int32_t ma; int32_t icl; } steps[6] = {
+		{ 315, 18120, 4350, 4400 }, /* L0 normal */
+		{ 365, 15000, 3000, 4000 }, /* L1 mild */
+		{ 402, 12000, 2800, 3000 }, /* L2 warm */
+		{ 428,  9000, 1950, 2000 }, /* L3 hot */
+		{ 404, 10000, 2700, 3000 }, /* L2 warm (cooled past 40.5 C) */
+		{ 382, 12000, 3000, 4000 }, /* L1 mild (cooled past 38.5 C) */
+	};
+	memset(&ctx.thermal, 0, sizeof(ctx.thermal));
+	printf("C_E2E_SERIES_BEGIN\n");
+	for (int s = 0; s < 6; s++) {
+		rwpd_ingest_battmgr(&ctx, 1, 8, 6, 5, steps[s].mv, steps[s].ma, 21000, 5000, steps[s].icl,
+		    steps[s].temp_dc, 2, 1);
+		rwpd_eval_thermal_policy(&ctx.thermal, steps[s].temp_dc, 1, false, true, 5000, steps[s].icl, steps[s].ma);
+		rwdrd_snapshot_status(&ctx, &st);
+		assert(rwdrd_format_drd_stats(&st, rwdrd_read_usb2_lpm(&ctx), 0u, 0u, drd_buf, sizeof(drd_buf)) > 0);
+		assert(rwpd_format_stats(&ctx.pd, pd_buf, sizeof(pd_buf)) > 0);
+		assert(rwpd_format_thermal_policy(&ctx.thermal, th_buf, sizeof(th_buf)) > 0);
+		printf("--- SAMPLE %d ---\n", s);
+		printf("hw.nx789j_nfc_probe: sda=1 scl=1 ven=0 clkreq=0 irq=0 egpio=0x1f sn300_ack=0 st21_ack=0 hint=none i2c_wr=0\n");
+		printf("hw.nx789j_usb_drd_stats: %s\n", drd_buf);
+		printf("hw.nx789j_usb_pd_stats: %s\n", pd_buf);
+		printf("hw.nx789j_chg_thermal: %s\n", th_buf);
+	}
+	printf("C_E2E_SERIES_END\n");
+	printf("[PASS] Wave-7/8 usb2_lpm telemetry & verbatim 6-step C->Python sysctl contract verified\n");
 }
 
 int main(void)
@@ -1510,9 +1537,9 @@ int main(void)
 """
 
 
-def test_verify_usb_nfc_live_e2e(c_stdout: str) -> None:
+def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
-    # 1. Run full offline fixture suite (12 fixtures + 17 readonly-guard checks)
+    # 1. Single-shot offline fixtures (12/12 + 17 readonly-guard checks)
     r_fix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "all"],
         capture_output=True, text=True, check=True,
@@ -1521,7 +1548,16 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str) -> None:
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
     assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 12
 
-    # 2. Extract real ASan+UBSan C-formatted lines & pipe directly into verify_usb_nfc_live.py --stdin
+    # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
+    r_sfix = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "series-all"],
+        capture_output=True, text=True, check=True,
+    )
+    j_sfix = json.loads(r_sfix.stdout)
+    assert j_sfix["schema"] == "nx789j.usbnfc.series.v1" and j_sfix["readonly"] is True
+    assert j_sfix["verdict"] == "PASS" and j_sfix["fixtures_passed"] == j_sfix["fixtures_total"] == 8
+
+    # 3. Single-shot real C -> Python E2E + tamper check
     m = re.search(r"C_E2E_BUNDLE_BEGIN\n(.*?)C_E2E_BUNDLE_END", c_stdout, flags=re.S)
     assert m is not None, "Missing C_E2E_BUNDLE output from harness"
     bundle = (
@@ -1539,7 +1575,6 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str) -> None:
     assert j_ok["parsed"]["hw.nx789j_usb_pd_stats"]["pmic_wr"] == 0
     assert j_ok["parsed"]["hw.nx789j_chg_thermal"]["pmic_wr"] == 0
 
-    # 3. Tamper usb2_lpm=0 -> usb2_lpm=1 and prove verifier rejects with rc=1 & DRD_USB2_LPM_ENABLED
     bad_bundle = bundle.replace("usb2_lpm=0", "usb2_lpm=1")
     r_bad = subprocess.run(
         [sys.executable, str(verify_py), "--stdin"],
@@ -1548,7 +1583,90 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str) -> None:
     assert r_bad.returncode == 1
     j_bad = json.loads(r_bad.stdout)
     assert j_bad["verdict"] == "FAIL" and "DRD_USB2_LPM_ENABLED" in j_bad["failed_codes"]
-    print(f"[PASS] verify_usb_nfc_live.py E2E: 12/12 fixtures ({j_fix['assertions_total']} assertions) + C->Py PASS + tamper FAIL")
+
+    # 4. Wave-8: Real 6-step C thermal soak -> --series-file -> --report-html & --report-md + XSS/zero-CDN check
+    ms = re.search(r"C_E2E_SERIES_BEGIN\n(.*?)C_E2E_SERIES_END", c_stdout, flags=re.S)
+    assert ms is not None, "Missing C_E2E_SERIES output from harness"
+    sfile = tmpdir / "c_soak_series.txt"
+    html_out = tmpdir / "usbnfc_dashboard.html"
+    md_out = tmpdir / "usbnfc_report.md"
+    sfile.write_text(ms.group(1), encoding="utf-8")
+    r_ser = subprocess.run(
+        [sys.executable, str(verify_py), "--series-file", str(sfile),
+         "--report-html", str(html_out), "--report-md", str(md_out)],
+        capture_output=True, text=True, check=True,
+    )
+    j_ser = json.loads(r_ser.stdout)
+    assert j_ser["schema"] == "nx789j.usbnfc.series.v1" and j_ser["readonly"] is True
+    assert j_ser["verdict"] == "PASS" and j_ser["summary"]["samples"] == 6
+    assert j_ser["summary"]["thermal_level_max"] == 3 and j_ser["summary"]["com6_com7_intact"] is True
+    assert j_ser["summary"]["max_usb2_lpm"] == 0 and j_ser["summary"]["max_pmic_wr"] == 0
+
+    html_raw = html_out.read_bytes()
+    md_raw = md_out.read_bytes()
+    assert b"\r" not in html_raw and b"\r" not in md_raw
+    html_txt = html_raw.decode("utf-8")
+    md_txt = md_raw.decode("utf-8")
+    assert "<svg " in html_txt and "<polyline " in html_txt and "nx789j.usbnfc.series.v1" in html_txt
+    assert "http://" not in html_txt.replace("http://www.w3.org/2000/svg", "") and "https://" not in html_txt
+    assert "## Soak Summary" in md_txt and "## Sample Timeline" in md_txt
+
+    # Verify strict html.escape XSS immunity via direct render_report_html check
+    r_xss = subprocess.run(
+        [sys.executable, "-c",
+         f"import sys; sys.path.insert(0, {str(verify_py.parent)!r}); "
+         "import verify_usb_nfc_live as v; "
+         "h = v.render_report_html({'schema':'s','readonly':True,'verdict':'PASS','source':'<script>alert(1)</script>','checks':[]}); "
+         "assert '<script>' not in h and '&lt;script&gt;alert(1)&lt;/script&gt;' in h"],
+        check=True,
+    )
+    assert r_xss.returncode == 0
+
+    # 5. Mock hot.py --com7-series 3 --interval-ms 10 --series-out NDJSON archive & range guard
+    mock_hot = tmpdir / "mock_hot.py"
+    cmd_log = tmpdir / "mock_hot_cmds.txt"
+    ndjson_out = tmpdir / "com7_archive.ndjson"
+    mock_hot.write_text(
+        "import sys, pathlib\n"
+        "cmd = sys.argv[-1]\n"
+        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as f: f.write(cmd + '\\n')\n"
+        "M = {\n"
+        "  'hw.nx789j_nfc_probe': 'sda=1 scl=1 ven=0 clkreq=0 irq=0 egpio=0x1f sn300_ack=0 st21_ack=0 hint=none i2c_wr=0',\n"
+        "  'hw.nx789j_usb_drd_stats': 'role=device policy=0 cc=1 gpio61=0 scope=1 dev_susp=0 host=0 rptr=0 sw_host=0 sw_dev=0 rollbacks=0 ucsi_ntf=0 alt_ntf=0 svid=0x0 dp_pin=0x0 hpd=0 xhci_noop=0 xhci_ports=0 usb2_lpm=0 err=0',\n"
+        "  'hw.nx789j_usb_pd_stats': 'online=0 proto=NONE pps=0 epr=0 live_mv=0 live_ma=0 live_mw=0 neg_mv=0 neg_ma=0 neg_mw=0 max_mv=0 max_ma=0 max_w=0 icl_ma=0 pdo_pos=0 src_pdos=0 pps_pdos=0 cc=open temp_dc=-2730 rdo=0x0 pmic_wr=0',\n"
+        "  'hw.nx789j_chg_thermal': 'level=0(normal) batt_c=29.5 health=1 dark=0 chg=0 cap_ma=13000 icl_ma=0 live_ma=0 adsp_throt=0 over_ma=0 trans=0 pmic_wr=0',\n"
+        "  'hw.nx789j_nfc_stats': 'chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0',\n"
+        "}\n"
+        "print(M[cmd.split()[-1]])\n",
+        encoding="utf-8",
+    )
+    r_c7 = subprocess.run(
+        [sys.executable, str(verify_py), "--com7", "COM7", "--hot-py", str(mock_hot),
+         "--com7-series", "3", "--interval-ms", "10", "--series-out", str(ndjson_out)],
+        capture_output=True, text=True, check=True,
+    )
+    j_c7 = json.loads(r_c7.stdout)
+    assert j_c7["schema"] == "nx789j.usbnfc.series.v1" and j_c7["verdict"] == "PASS" and j_c7["summary"]["samples"] == 3
+    ran_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
+    assert len(ran_cmds) == 15 and all(c.startswith("sysctl -n hw.nx789j_") for c in ran_cmds)
+    nd_lines = ndjson_out.read_text(encoding="utf-8").splitlines()
+    assert len(nd_lines) == 3 and b"\r" not in ndjson_out.read_bytes()
+    # Replay archived NDJSON via --series-file
+    r_rep = subprocess.run(
+        [sys.executable, str(verify_py), "--series-file", str(ndjson_out)],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(r_rep.stdout)["verdict"] == "PASS"
+    # Invalid --com7-series range rejected with rc=2
+    r_rng = subprocess.run(
+        [sys.executable, str(verify_py), "--com7", "COM7", "--com7-series", "1"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_rng.returncode == 2
+    print(
+        f"[PASS] verify_usb_nfc_live.py Wave-8 E2E: 12/12 single ({j_fix['assertions_total']}) + "
+        f"8/8 series ({j_sfix['assertions_total']}) + 6-step C->Py + HTML/MD XSS + mock --com7-series PASS"
+    )
 
 
 def main() -> int:
@@ -1574,7 +1692,7 @@ def main() -> int:
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         run_c = subprocess.run([str(exe)], env=env, capture_output=True, text=True, check=True)
         sys.stdout.write(run_c.stdout)
-        test_verify_usb_nfc_live_e2e(run_c.stdout)
+        test_verify_usb_nfc_live_e2e(run_c.stdout, tmp)
     return 0
 
 
