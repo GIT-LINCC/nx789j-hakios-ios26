@@ -30,6 +30,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import pathlib
 import re
@@ -829,6 +830,20 @@ def verify_camera_series(
     last_lf = int(per_sample[-1]["parsed"]["stats"].get("live_frames") or 0) if per_sample else 0
     last_on = per_sample[-1]["parsed"]["stats"].get("live_on") if per_sample else None
 
+    timeline: List[Dict[str, int]] = []
+    for idx, r in enumerate(per_sample):
+        st = r["parsed"]["stats"]
+        pg = r["parsed"]["ping"]
+        timeline.append({
+            "idx": idx,
+            "live_on": int(st.get("live_on") or 0),
+            "live_frames": int(st.get("live_frames") or 0),
+            "f3a": int(pg.get("f3a") or 0),
+            "dma_held": int(st.get("dma_held") or 0),
+            "live_err": int(st.get("live_err") or 0),
+            "pd_err": int(st.get("pd_err") or 0),
+        })
+
     if expect_mode == "streaming":
         _chk(
             "series_mode_streaming_progression",
@@ -857,6 +872,7 @@ def verify_camera_series(
         "checks_failed": failed,
         "failures": failures,
         "checks": checks,
+        "timeline": timeline,
     }
 
 
@@ -1173,6 +1189,213 @@ def run_offline_serial_suite() -> Dict[str, Any]:
     }
 
 
+def _render_series_timeline_svg(timeline: Sequence[Dict[str, int]]) -> str:
+    """Render zero-dependency inline SVG chart of `live_frames` & `cam3ad f3a` progression."""
+    if not timeline:
+        return ""
+    w, h = 740, 220
+    pad_l, pad_r, pad_t, pad_b = 56, 26, 22, 42
+    pw = w - pad_l - pad_r
+    ph = h - pad_t - pad_b
+    vmax = max(1, max(max(int(p.get("live_frames", 0)), int(p.get("f3a", 0))) for p in timeline))
+    n = len(timeline)
+
+    def _xy(i: int, val: int) -> Tuple[float, float]:
+        x = pad_l + (pw * 0.5 if n == 1 else pw * (i / float(n - 1)))
+        y = pad_t + ph * (1.0 - max(0.0, min(1.0, val / float(vmax))))
+        return x, y
+
+    lines = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" height="220" role="img" aria-label="Camera live_frames and cam3ad f3a Timeline">',
+    ]
+    # Gridlines & Y labels
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        gv = int(round(vmax * frac))
+        _, gy = _xy(0, gv)
+        lines.append(f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="#334155" stroke-width="1"/>')
+        lines.append(f'<text x="{pad_l - 8}" y="{gy + 4:.1f}" fill="#94a3b8" font-size="11" text-anchor="end">{gv}</text>')
+
+    lf_pts = [_xy(i, int(p.get("live_frames", 0))) for i, p in enumerate(timeline)]
+    f3a_pts = [_xy(i, int(p.get("f3a", 0))) for i, p in enumerate(timeline)]
+    if n >= 2:
+        lines.append('<polyline points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in lf_pts) + '" fill="none" stroke="#38bdf8" stroke-width="2.5"/>')
+        lines.append('<polyline points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in f3a_pts) + '" fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="5,3"/>')
+
+    for i, p in enumerate(timeline):
+        lx, ly = lf_pts[i]
+        fx, fy = f3a_pts[i]
+        col = "#22c55e" if int(p.get("live_on", 0)) == 1 else "#a78bfa"
+        lines.append(f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="4.5" fill="{col}" stroke="#0f172a" stroke-width="1.5"/>')
+        lines.append(f'<circle cx="{fx:.1f}" cy="{fy:.1f}" r="3.2" fill="#f59e0b"/>')
+        lines.append(f'<text x="{lx:.1f}" y="{h - 14}" fill="#94a3b8" font-size="10.5" text-anchor="middle">t{i} (dma={int(p.get("dma_held", 0))})</text>')
+
+    lines.append(f'<text x="{pad_l}" y="13" fill="#38bdf8" font-size="11">― live_frames</text>')
+    lines.append(f'<text x="{pad_l + 96}" y="13" fill="#f59e0b" font-size="11">--- cam3ad f3a</text>')
+    lines.append(f'<text x="{w - pad_r}" y="13" fill="#94a3b8" font-size="10.5" text-anchor="end">green=streaming · purple=idle</text>')
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+def _render_check_bar_svg(passed: int, failed: int) -> str:
+    """Compact inline SVG pass-rate bar for single-shot / serial / fixture reports."""
+    tot = max(1, passed + failed)
+    pct = 100.0 * passed / float(tot)
+    pw = int(round(6.8 * pct))
+    col = "#22c55e" if failed == 0 else "#ef4444"
+    return (
+        '<svg viewBox="0 0 720 34" width="100%" height="34" role="img" aria-label="Checks Pass Rate">'
+        '<rect x="10" y="8" width="680" height="16" rx="8" fill="#0f172a" stroke="#334155"/>'
+        f'<rect x="10" y="8" width="{pw}" height="16" rx="8" fill="{col}"/>'
+        f'<text x="350" y="20" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="middle">'
+        f'{passed}/{tot} Checks Passed ({pct:.1f}%)</text></svg>'
+    )
+
+
+def render_report_markdown(res: Dict[str, Any], title: str = "NX789J Camera Live Health Diagnostic Report") -> str:
+    """Render concise GFM Markdown diagnostic report for verify / series / serial-log outputs."""
+    verdict = str(res.get("verdict") or "UNKNOWN")
+    schema = str(res.get("schema") or VERIFY_SCHEMA)
+    cp = int(res.get("checks_passed") or 0)
+    cf = int(res.get("checks_failed") or 0)
+    lines = [
+        f"# {title}",
+        f"- **Verdict**: **{verdict}** | **Schema**: `{schema}` | **Read-Only**: `{res.get('readonly', True)}` | **Checks**: `{cp} passed / {cf} failed`",
+    ]
+    if "live_frames_delta" in res:
+        lines.append(
+            f"- **Time-Series**: `mode={res.get('series_mode')}`, `samples={res.get('sample_count')}`, "
+            f"`live_frames={res.get('live_frames_start')} -> {res.get('live_frames_end')} (+{res.get('live_frames_delta')})`"
+        )
+    if "stages_seen" in res:
+        lines.append(
+            f"- **COM6 Boot Replay**: `stages={res.get('stages_seen')}`, `live_ready={res.get('live_ready')}`, "
+            f"`dma_pool={res.get('dma_pool_reserved')}`, `starts={res.get('stream_starts')}`, `powerdowns={res.get('powerdowns')}`"
+        )
+
+    if isinstance(res.get("checks"), list) and res["checks"]:
+        lines.extend(["", "## Contract Invariants", "| Check | Result | Detail |", "| --- | :---: | --- |"])
+        for c in res["checks"]:
+            ok = bool(c.get("pass"))
+            lines.append(f"| `{c.get('name')}` | **{'PASS' if ok else 'FAIL'}** | {c.get('detail')} |")
+
+    for sec_key, heading in (("profiles", "Offline Profiles"), ("scenarios", "Offline Scenarios")):
+        if isinstance(res.get(sec_key), dict) and res[sec_key]:
+            lines.extend(["", f"## {heading}", "| Case | Verdict | Passed / Failed |", "| --- | :---: | :---: |"])
+            for k, v in res[sec_key].items():
+                lines.append(f"| `{k}` | **{v.get('verdict')}** | {v.get('checks_passed')}/{v.get('checks_failed')} |")
+
+    if isinstance(res.get("negative_guards"), dict) and res["negative_guards"]:
+        lines.extend(["", "## Negative Tamper Guards", "| Guard | Status |", "| --- | :---: |"])
+        for k, v in res["negative_guards"].items():
+            lines.append(f"| `{k}` | **{v}** |")
+
+    if isinstance(res.get("failures"), list) and res["failures"]:
+        lines.extend(["", "## Failures"])
+        for f in res["failures"]:
+            lines.append(f"- `{f}`")
+    return "\n".join(lines) + "\n"
+
+
+def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Health Diagnostic Report") -> str:
+    """Render zero-CDN single-file offline HTML5 camera diagnostic report (strict html.escape, pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    verdict = str(res.get("verdict") or "UNKNOWN")
+    schema = str(res.get("schema") or VERIFY_SCHEMA)
+    cp = int(res.get("checks_passed") or 0)
+    cf = int(res.get("checks_failed") or 0)
+    b_cls = "badge-pass" if verdict == "PASS" else "badge-fail"
+
+    viz_html = ""
+    if isinstance(res.get("timeline"), list) and res["timeline"]:
+        viz_html = '<section class="card"><h2>Time-Series Progression (live_frames &amp; cam3ad f3a)</h2>' + _render_series_timeline_svg(res["timeline"]) + "</section>"
+    else:
+        viz_html = '<section class="card"><h2>Contract Verification Summary</h2>' + _render_check_bar_svg(cp, cf) + "</section>"
+
+    sections: List[str] = []
+    if isinstance(res.get("checks"), list) and res["checks"]:
+        rows = []
+        for c in res["checks"]:
+            ok = bool(c.get("pass"))
+            rows.append(
+                f"<tr><td><code>{esc(c.get('name', ''))}</code></td>"
+                f"<td><span class='pill {'pill-ok' if ok else 'pill-fail'}'>{'PASS' if ok else 'FAIL'}</span></td>"
+                f"<td>{esc(c.get('detail', ''))}</td></tr>"
+            )
+        sections.append(
+            "<section class='card'><h2>Contract Invariants</h2><div class='tbl-wrap'><table>"
+            "<thead><tr><th>Invariant</th><th>Result</th><th>Detail</th></tr></thead>"
+            "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>"
+        )
+
+    for sec_key, heading in (("profiles", "Offline Profiles"), ("scenarios", "Offline Scenarios")):
+        if isinstance(res.get(sec_key), dict) and res[sec_key]:
+            rows = []
+            for k, v in res[sec_key].items():
+                ok = v.get("verdict") == "PASS"
+                rows.append(
+                    f"<tr><td><code>{esc(k)}</code></td>"
+                    f"<td><span class='pill {'pill-ok' if ok else 'pill-fail'}'>{esc(v.get('verdict', ''))}</span></td>"
+                    f"<td>{esc(v.get('checks_passed', 0))} / {esc(v.get('checks_failed', 0))}</td></tr>"
+                )
+            sections.append(
+                f"<section class='card'><h2>{esc(heading)}</h2><div class='tbl-wrap'><table>"
+                "<thead><tr><th>Case</th><th>Verdict</th><th>Passed / Failed</th></tr></thead>"
+                "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>"
+            )
+
+    if isinstance(res.get("negative_guards"), dict) and res["negative_guards"]:
+        rows = []
+        for k, v in res["negative_guards"].items():
+            ok = v == "CAUGHT"
+            rows.append(
+                f"<tr><td><code>{esc(k)}</code></td>"
+                f"<td><span class='pill {'pill-ok' if ok else 'pill-fail'}'>{esc(v)}</span></td></tr>"
+            )
+        sections.append(
+            "<section class='card'><h2>Negative Fault &amp; Tamper Guards</h2><div class='tbl-wrap'><table>"
+            "<thead><tr><th>Guard</th><th>Status</th></tr></thead>"
+            "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>"
+        )
+
+    if isinstance(res.get("failures"), list) and res["failures"]:
+        items = "".join(f"<li><code>{esc(f)}</code></li>" for f in res["failures"])
+        sections.append(f"<section class='card'><h2>Blocking Failures</h2><ul>{items}</ul></section>")
+
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1080px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px;}"
+        "h1{margin:0;font-size:1.45rem;color:#f8fafc;}h2{margin:0 0 10px 0;font-size:1.02rem;color:#38bdf8;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:16px;}"
+        ".kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;}.kpi-lbl{font-size:0.74rem;color:#94a3b8;text-transform:uppercase;}"
+        ".kpi-val{font-size:1.25rem;font-weight:700;margin-top:4px;color:#f8fafc;}.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:14px;}"
+        ".tbl-wrap{overflow-x:auto;}table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:18px;}"
+    )
+
+    mode_lbl = res.get("series_mode") or res.get("profile") or res.get("mode") or "serial-log"
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{esc(schema)}</code> | Mode: <code>{esc(mode_lbl)}</code> | Read-Only: <code>{esc(res.get('readonly', True))}</code></div></div>"
+        f"<div class=\"{b_cls}\">{esc(verdict)}</div></header>\n"
+        "<div class=\"kpis\">"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Verdict</div><div class=\"kpi-val\">{esc(verdict)}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Checks Passed</div><div class=\"kpi-val\">{cp}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Checks Failed</div><div class=\"kpi-val\">{cf}</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Safety Mode</div><div class=\"kpi-val\">{'READ-ONLY' if res.get('readonly', True) else 'MUTATING'}</div></div>"
+        "</div>\n"
+        + viz_html + "\n"
+        + "\n".join(sections) + "\n"
+        + "<footer>Generated offline by scripts/cam_eval/verify_cam_live.py (zero external assets).</footer>\n"
+        + "</div></body>\n</html>\n"
+    )
+
+
 def _find_hot_py(explicit: Optional[str]) -> pathlib.Path:
     if explicit:
         p = pathlib.Path(explicit)
@@ -1241,6 +1464,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any", help="Expected camera runtime profile")
     ap.add_argument("--no-require-ps", action="store_true", help="Do not fail if --ps-file is omitted")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
+    ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN single-file offline HTML5 diagnostic report")
+    ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown diagnostic summary report")
+    ap.add_argument("--report-title", default="NX789J Camera Live Health Diagnostic Report", help="Custom title for --report-html/--report-md")
     args = ap.parse_args(argv)
 
     if args.offline_fixture:
@@ -1299,7 +1525,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(out_txt)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(out_txt + "\n", encoding="utf-8")
+        args.json_out.write_text(out_txt + "\n", encoding="utf-8", newline="\n")
+    if args.report_html:
+        args.report_html.parent.mkdir(parents=True, exist_ok=True)
+        args.report_html.write_text(render_report_html(res, title=args.report_title), encoding="utf-8", newline="\n")
+    if args.report_md:
+        args.report_md.parent.mkdir(parents=True, exist_ok=True)
+        args.report_md.write_text(render_report_markdown(res, title=args.report_title), encoding="utf-8", newline="\n")
     return 0 if res["verdict"] == "PASS" else 1
 
 

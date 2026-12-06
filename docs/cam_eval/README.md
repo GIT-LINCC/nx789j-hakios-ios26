@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`), [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/triage/dashboard/blind-audit bridge), [`scripts/cam_eval/verify_cam_live.py`](../../scripts/cam_eval/verify_cam_live.py) (zero-write read-only live daemon/kernel contract verifier, `nx789j.cam.{verify,series}.v1`), & [`scripts/cam_eval/fleet_dashboard.py`](../../scripts/cam_eval/fleet_dashboard.py) (multi-subsystem morning fleet health & camera IQ aggregator, `nx789j.fleet.dashboard.v1`)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (52 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--series` + `--serial-log` + `fleet_dashboard` + `--run-all-offline-ci` + `--run-live-com7` + `wave_pipeline` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (56 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--series` + `--serial-log` + `--report-html/md` + `fleet_dashboard` + `--run-all-offline-ci` + `--run-live-com7` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -145,9 +145,9 @@ Strictly read-only runtime contract checker (schemas `nx789j.cam.verify.v1` & `n
 python3 scripts/cam_eval/verify_cam_live.py --offline-fixture all
 python3 scripts/cam_eval/verify_cam_live.py --offline-fixture series-all
 python3 scripts/cam_eval/verify_cam_live.py --offline-fixture serial-all
-python3 scripts/cam_eval/verify_cam_live.py --serial-log out/com6_boot.log
-python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --expect-profile post-capture --json-out cam_live_verify.json
-python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --com7-series 5 --interval-ms 500 --series-mode streaming
+python3 scripts/cam_eval/verify_cam_live.py --serial-log out/com6_boot.log --report-html out/cam_boot.html --report-md out/cam_boot.md
+python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --expect-profile post-capture --json-out cam_live_verify.json --report-html out/cam_live.html
+python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --com7-series 5 --interval-ms 500 --series-mode streaming --report-html out/cam_series.html
 ```
 
 ### EXIF & Display P3 Color-Profile Completeness Audit (`--exif-audit`)

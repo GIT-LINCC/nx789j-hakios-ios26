@@ -2409,6 +2409,121 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(fleet["verdict"], "PASS")
             self.assertEqual({s["key"] for s in fleet["subsystems"]}, {"s1_serial", "s2_serial"})
 
+    def test_53_verify_cam_live_report_html_and_md_series_svg(self) -> None:
+        import verify_cam_live as vcl
+
+        seq = [
+            vcl._make_series_snapshot(live_on=0, live_frames=0, s0=0, f3a=0),
+            vcl._make_series_snapshot(live_on=1, live_frames=35, s0=35, f3a=33),
+            vcl._make_series_snapshot(live_on=1, live_frames=72, s0=72, f3a=69),
+            vcl._make_series_snapshot(live_on=0, live_frames=80, s0=80, f3a=76, dma_held=0, camcc=(0, 0)),
+        ]
+        with tempfile.TemporaryDirectory(prefix="test_vcl_rep_") as td:
+            tdp = pathlib.Path(td)
+            p_nd = tdp / "cam_series.ndjson"
+            p_nd.write_text("\n".join(json.dumps(x) for x in seq) + "\n", encoding="utf-8")
+            h_out = tdp / "cam_series.html"
+            m_out = tdp / "cam_series.md"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--series-file", str(p_nd),
+                    "--series-mode", "lifecycle",
+                    "--report-html", str(h_out),
+                    "--report-md", str(m_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # stdout MUST stay pure JSON for fleet_dashboard / CI pipes
+            j = json.loads(r.stdout)
+            self.assertEqual(j["schema"], "nx789j.cam.series.v1")
+            self.assertEqual(len(j["timeline"]), 4)
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertTrue(h_txt.startswith("<!DOCTYPE html>"))
+            self.assertNotIn("\r", h_txt)
+            self.assertIn("<svg ", h_txt)
+            self.assertIn("<polyline ", h_txt)
+            self.assertIn("live_frames", h_txt)
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertIn("Contract Invariants", m_out.read_text(encoding="utf-8"))
+
+    def test_54_verify_cam_live_report_html_single_serial_and_xss(self) -> None:
+        import verify_cam_live as vcl
+
+        with tempfile.TemporaryDirectory(prefix="test_vcl_xss_") as td:
+            tdp = pathlib.Path(td)
+            h_out = tdp / "all.html"
+            m_out = tdp / "all.md"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--offline-fixture", "all",
+                    "--report-html", str(h_out),
+                    "--report-md", str(m_out),
+                    "--report-title", "Cam <script>alert(9)</script> Report",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>alert(9)</script>", h_txt)
+            self.assertIn("&lt;script&gt;alert(9)&lt;/script&gt;", h_txt)
+            self.assertIn("Negative Fault &amp; Tamper Guards", h_txt)
+            self.assertIn("Offline Profiles", m_out.read_text(encoding="utf-8"))
+
+            # Serial report XSS safety in failure details
+            ser_bad = vcl.verify_camera_serial_log("bad <script>x()</script> log\n")
+            sh_txt = vcl.render_report_html(ser_bad)
+            self.assertEqual(ser_bad["verdict"], "FAIL")
+            self.assertNotIn("<script>x()</script>", sh_txt)
+            self.assertIn("Blocking Failures", sh_txt)
+
+    def test_55_fleet_gpu_first_class_telemetry_and_fault_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        gpu_ok = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.gpu.verify.v1", "verdict": "PASS", "readonly": True,
+            "nmb_runtime_id": "f8fcb6abbe64cdd789acdc1de82d16fb",
+            "prime_inventory_failed": 0, "gmem_pct": 92.4, "gpu_faults": 0,
+            "checks_passed": 24, "checks_failed": 0,
+        })
+        gpu_ser = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.gpu.series.v1", "verdict": "PASS", "readonly": True,
+            "prime_inventory_failed": 0, "gmem_pct": 91.8, "gpu_faults": 0,
+            "checks_passed": 12, "checks_failed": 0,
+        })
+        self.assertEqual(gpu_ok["key"], "gpu")
+        self.assertEqual(gpu_ser["key"], "gpu_series")
+        self.assertIn("f8fcb6abbe64..", gpu_ok["highlight"])
+        self.assertEqual(gpu_ok["status"], "PASS")
+
+        # Hard GPU fault + prime inventory error MUST override PASS -> FAIL
+        f_bad = fd.build_fleet_summary([
+            ("gpu_f", {"schema": "nx789j.gpu.verify.v1", "verdict": "PASS", "readonly": True, "gpu_faults": 2}),
+            ("gpu_inv", {"schema": "nx789j.gpu.series.v1", "verdict": "PASS", "readonly": True, "prime_inventory_failed": 3}),
+        ])
+        self.assertEqual(f_bad["verdict"], "FAIL")
+        self.assertFalse(f_bad["safety_invariants_ok"])
+        codes = {a["code"] for a in f_bad["action_items"]}
+        self.assertIn("GPU_HARDWARE_FAULT", codes)
+        self.assertTrue(any("GPU_PRIME_INVENTORY_ERROR" in a["detail"] for a in f_bad["action_items"]))
+
+    def test_56_fleet_offline_ci_discovers_cam_serial_all(self) -> None:
+        import fleet_dashboard as fd
+
+        jobs = fd.discover_offline_ci_jobs(THIS_DIR.parents[1])
+        cam_tags = {j["tag"] for j in jobs if "verify_cam_live.py" in j["tag"]}
+        self.assertTrue(
+            {
+                "scripts/cam_eval/verify_cam_live.py:all",
+                "scripts/cam_eval/verify_cam_live.py:series-all",
+                "scripts/cam_eval/verify_cam_live.py:serial-all",
+            }.issubset(cam_tags),
+            f"Missing expected cam CI tags in {cam_tags}",
+        )
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

@@ -52,6 +52,8 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.cam.verify.v1": ("cam_live", "Camera Live Daemon & dcam", 0),
     "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
+    "nx789j.gpu.verify.v1": ("gpu", "GPU RedwoodMetal / Turnip A830", 0),
+    "nx789j.gpu.series.v1": ("gpu_series", "GPU Time-Series GMEM / Fault Soak", 0),
     "nx789j.fan.verify.v1": ("fan", "Cooling Fan PWM / Thermal", 0),
     "nx789j.fan.series.v1": ("fan_series", "Cooling Fan Time-Series Slew/Hysteresis", 0),
     "nx789j.baseband.verify.v1": ("baseband", "Baseband IPA / QMI / VoLTE / DSDS", 0),
@@ -129,6 +131,13 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
             ng = obj.get("negative_guards") or {}
             return f"mode={obj.get('mode', 'serial-all')}, scenarios={len(obj['scenarios'])}, neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
         return f"stages={len(obj.get('stages_seen') or [])}, live_ready={obj.get('live_ready')}, starts={obj.get('stream_starts', 0)}, pd={obj.get('powerdowns', 0)}"
+    if schema in ("nx789j.gpu.verify.v1", "nx789j.gpu.series.v1"):
+        rid = str(obj.get("runtime_id") or obj.get("nmb_runtime_id") or "")
+        rid_s = (rid[:12] + "..") if len(rid) > 12 else (rid or "-")
+        inv_f = obj.get("prime_inventory_failed", obj.get("inventory_failed", 0))
+        gmem = obj.get("gmem_pct", obj.get("gmem_ratio", "-"))
+        faults = obj.get("gpu_faults", 0)
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, rid={rid_s}, inv_fail={inv_f}, gmem={gmem}, gpu_faults={faults}"
     if schema in ("nx789j.efsgate.verify.v1", "nx789j.efsgate.series.v1"):
         return (
             f"mode={obj.get('mode', obj.get('profile', '-'))}, tamper_latched={obj.get('tamper_latched', False)}, "
@@ -255,6 +264,12 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         safety_breaches.append("EFS_TAMPER_LATCHED")
     if bool(obj.get("shared_rails_touched")):
         safety_breaches.append("SHARED_POWER_RAIL_VIOLATION")
+    if obj.get("gpu_fault_detected") is True or (isinstance(obj.get("gpu_faults"), int) and obj["gpu_faults"] > 0):
+        safety_breaches.append("GPU_HARDWARE_FAULT")
+    inv_err = obj.get("prime_inventory_failed", obj.get("inventory_failed", 0))
+    if isinstance(inv_err, int) and inv_err > 0:
+        status = "FAIL"
+        failures = [f"GPU_PRIME_INVENTORY_ERROR(failed={inv_err})"] + failures
     if safety_breaches:
         status = "FAIL"
         failures = safety_breaches + failures
