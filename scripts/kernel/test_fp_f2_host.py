@@ -114,8 +114,18 @@ struct mock_goodix_ta {
     uint64_t auth_id;
     uint32_t fids[RW_GF95_MAX_TEMPLATES];
     uint32_t fid_cnt;
+    uint32_t last_target_id;
     uint32_t last_cmd_id;
     uint32_t last_cmd_len;
+    uint32_t cancel_cmd_cnt;
+    uint32_t active_group_cnt;
+    uint32_t sensor_init_cnt;
+    uint32_t algo_init_cnt;
+    uint32_t capture_cnt;
+    uint32_t read_img_cnt;
+    uint32_t auth_img_cnt;
+    uint32_t enroll_img_cnt;
+    char     active_group_path[256];
     bool     inject_reset_flag;
     bool     next_match;
     uint32_t next_match_fid;
@@ -158,9 +168,9 @@ static int ta_send_cmd(void *ctx, void *cmd_buf, uint32_t cmd_len) {
     assert(t->started && t->spi_clk_on);
     assert(cmd_len >= RW_GF95_TA_HDR_SIZE);
     assert(b[0] == 0u);
-    assert(rd32(b + 4u) == RW_GF95_TA_TARGET_CORE);
-
+    uint32_t target_id = rd32(b + 4u);
     uint32_t cmd_id = rd32(b + 8u);
+    t->last_target_id = target_id;
     t->last_cmd_id = cmd_id;
     t->last_cmd_len = cmd_len;
     if (t->inject_reset_flag) {
@@ -168,7 +178,74 @@ static int ta_send_cmd(void *ctx, void *cmd_buf, uint32_t cmd_len) {
         t->inject_reset_flag = false;
     }
 
+    if (target_id == RW_GF95_TA_TARGET_SENSOR) {
+        if (cmd_id == RW_GF95_TA_CMD_SENSOR_INIT) {
+            assert(cmd_len == RW_GF95_TA_LEN_SENSOR_INIT);
+            t->sensor_init_cnt++;
+            wr32(b + 12u, 0u);
+            return 0;
+        }
+        if (cmd_id == RW_GF95_TA_CMD_SENSOR_CAPTURE) {
+            assert(cmd_len == RW_GF95_TA_LEN_SENSOR_CAPTURE);
+            assert(rd32(b + 0x3cu) == 1u && b[0x49u] == 1u); /* HBM active flag */
+            t->capture_cnt++;
+            wr32(b + 12u, 0u);
+            return 0;
+        }
+        if (cmd_id == RW_GF95_TA_CMD_SENSOR_READ_IMG) {
+            assert(cmd_len == RW_GF95_TA_LEN_SENSOR_READ_IMG);
+            assert(b[0x29u] == 1u); /* ui_ready */
+            t->read_img_cnt++;
+            wr32(b + 12u, 0u);
+            return 0;
+        }
+        wr32(b + 12u, 1002u);
+        return 0;
+    }
+
+    if (target_id == RW_GF95_TA_TARGET_ALGO) {
+        if (cmd_id == RW_GF95_TA_CMD_ALGO_INIT) {
+            assert(cmd_len == RW_GF95_TA_LEN_ALGO_INIT);
+            t->algo_init_cnt++;
+            wr32(b + 12u, 0u);
+            return 0;
+        }
+        if (cmd_id == RW_GF95_TA_CMD_ALGO_AUTH_IMG) {
+            assert(cmd_len == RW_GF95_TA_LEN_ALGO_AUTH_IMG);
+            assert(rd64(b + 0x90u) == 1ULL && b[0x98u] == 1u);
+            t->auth_img_cnt++;
+            wr32(b + 0x20u, t->next_match ? t->next_match_fid : 0u);
+            wr32(b + 0x24u, t->next_match ? 97u : 15u);
+            wr32(b + 12u, 0u);
+            return 0;
+        }
+        if (cmd_id == RW_GF95_TA_CMD_ALGO_ENROLL_IMG) {
+            assert(cmd_len == RW_GF95_TA_LEN_ALGO_ENROLL_IMG);
+            assert(rd64(b + 0x30u) == 1ULL && b[0x38u] == 1u);
+            t->enroll_img_cnt++;
+            wr32(b + 0x24u, (t->enroll_img_cnt >= 2u) ? 0u : 1u);
+            wr32(b + 12u, 0u);
+            return 0;
+        }
+        wr32(b + 12u, 1003u);
+        return 0;
+    }
+
+    assert(target_id == RW_GF95_TA_TARGET_CORE);
     switch (cmd_id) {
+    case RW_GF95_TA_CMD_SET_ACTIVE_GROUP:
+        assert(cmd_len == RW_GF95_TA_LEN_SET_ACTIVE_GROUP);
+        memcpy(t->active_group_path, b + 0x24u, sizeof(t->active_group_path));
+        t->active_group_path[255] = '\0';
+        assert(strncmp(t->active_group_path, RW_GF95_IOS_STORE_ROOT, strlen(RW_GF95_IOS_STORE_ROOT)) == 0);
+        t->active_group_cnt++;
+        wr32(b + 12u, 0u);
+        return 0;
+    case RW_GF95_TA_CMD_CANCEL:
+        assert(cmd_len == RW_GF95_TA_LEN_CANCEL);
+        t->cancel_cmd_cnt++;
+        wr32(b + 12u, 0u);
+        return 0;
     case RW_GF95_TA_CMD_GEN_CHALLENGE:
         assert(cmd_len == RW_GF95_TA_LEN_CHALLENGE);
         t->active_challenge = 0xCAFE000000000000ULL | (++t->challenge_seq);
@@ -480,10 +557,66 @@ static void test_end_to_end_f1_f2_biometrickit_and_burnin(void) {
     assert(strstr(st_buf, "store=/private/var/hakios/goodix/") != NULL);
 }
 
+static void test_wave6_delmar_pipeline_and_qtee_abi(void) {
+    struct rw_fp_f2_client f2;
+    struct mock_goodix_ta ta;
+    rw_gf95_hat_t hat;
+    uint64_t ch = 0ULL;
+    uint32_t matched_fid = 0u, rem = 99u;
+
+    /* 1. Verify SM8750 QSEECOMPAT/SMCINVOKE Mink transport ABI & <4 GiB DMA guard */
+    assert(sizeof(struct rw_gf95_smcinvoke_arg) == 24u);
+    assert(rw_fp_f2_pack_smcinvoke_counts(1u, 0u, 1u, 1u) == RW_GF95_QSEECOMPAT_COUNTS_LOAD);
+    assert(rw_fp_f2_pack_smcinvoke_counts(1u, 1u, 0u, 1u) == RW_GF95_QSEECOMPAT_COUNTS_ARCH);
+    assert(rw_fp_f2_pack_smcinvoke_counts(4u, 2u, 4u, 0u) == RW_GF95_QSEECOMPAT_COUNTS_MCMD);
+    assert(rw_fp_f2_validate_dma_phys(0x88000000ULL, 4096u));
+    assert(!rw_fp_f2_validate_dma_phys(0ULL, 4096u));
+    assert(!rw_fp_f2_validate_dma_phys(0x100000000ULL, 4096u)); /* >= 4 GiB rejected! */
+    assert(!rw_fp_f2_validate_dma_phys(0xFFFFF800ULL, 4096u));  /* crosses 4 GiB rejected! */
+
+    /* 2. Delmar multi-target init + setActiveGroup path isolation */
+    memset(&ta, 0, sizeof(ta));
+    ta.km_ok = true;
+    ta.next_match = true;
+    ta.next_match_fid = 3u;
+    rw_fp_f2_init(&f2, NULL, NULL);
+    rw_fp_f2_attach_tee(&f2, &k_mock_tee, &ta);
+    assert(rw_fp_f2_set_enabled(&f2, true, NULL) == RW_FP_F2_OK);
+    assert(rw_fp_f2_set_active_group(&f2, 0u, RW_GF95_STOCK_FORBIDDEN_ROOT) == RW_FP_F2_ERR_PATH_FORBIDDEN);
+    assert(ta.active_group_cnt == 0u);
+    assert(rw_fp_f2_delmar_init(&f2, 0u) == RW_FP_F2_OK);
+    assert(f2.delmar_initialized && ta.sensor_init_cnt == 1u && ta.algo_init_cnt == 1u && ta.active_group_cnt == 1u);
+
+    /* 3. Delmar optical capture -> read -> auth requires BOTH auth_down & hbm_ui_ready */
+    assert(rw_fp_f2_start_authenticate(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, 0x99ULL, 0u) == RW_FP_F2_OK);
+    assert(rw_fp_f2_capture_and_auth_delmar(&f2, 608u, 2024u, 55u, &matched_fid) == RW_FP_F2_ERR_TA_UNAVAILABLE);
+    assert(rw_fp_f2_send_customized_cmd(&f2, RW_GF95_CMD_SET_HBM_STATUS, 1) == RW_FP_F2_OK);
+    assert(rw_fp_f2_capture_and_auth_delmar(&f2, 608u, 2024u, 55u, &matched_fid) == RW_FP_F2_OK);
+    assert(matched_fid == 3u && f2.last_match_valid && f2.last_confidence == 97u && !f2.auth_down);
+    assert(ta.capture_cnt == 1u && ta.read_img_cnt == 1u && ta.auth_img_cnt == 1u);
+
+    /* 4. Delmar optical enroll sequence + real TARGET_CORE 0x08 CANCEL */
+    assert(rw_fp_f2_generate_challenge(&f2, &ch) == RW_FP_F2_OK);
+    memset(&hat, 0, sizeof(hat));
+    hat.version = 0u; hat.challenge = ch; hat.authenticator_type = 0x01000000u;
+    memset(hat.hmac, 0xCC, sizeof(hat.hmac));
+    assert(rw_fp_f2_start_enroll(&f2, RW_BIO_PURPOSE_LOCAL_UNLOCK, &hat, 0u) == RW_FP_F2_OK);
+    assert(rw_fp_f2_capture_and_enroll_delmar(&f2, 608u, 2024u, 55u, 1u, &rem) == RW_FP_F2_OK && rem == 1u);
+    assert(rw_fp_f2_cancel(&f2) == RW_FP_F2_OK && !f2.auth_down && ta.cancel_cmd_cnt == 1u && f2.ta_cancel_sent_count == 1u);
+    assert(f2.spi_clk_enable_count == f2.spi_clk_disable_count);
+
+    /* 5. Secret zeroization helper */
+    uint8_t sec[32];
+    memset(sec, 0xA5, sizeof(sec));
+    rw_fp_f2_wipe(sec, sizeof(sec));
+    for (size_t i = 0; i < sizeof(sec); i++) assert(sec[i] == 0u);
+}
+
 int main(void) {
     test_boot_disabled_and_security_guards();
     test_enroll_hat_and_template_lifecycle();
     test_end_to_end_f1_f2_biometrickit_and_burnin();
+    test_wave6_delmar_pipeline_and_qtee_abi();
     printf("FP_F2_HOST_TESTS_PASS\n");
     return 0;
 }

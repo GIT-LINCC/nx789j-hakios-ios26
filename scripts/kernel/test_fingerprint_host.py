@@ -65,6 +65,9 @@ struct mock_hw {
     uint32_t rst_writes;
     uint32_t delay_ms_total;
     uint32_t dbv_writes;
+    bool     scm_smcinvoke_ok;
+    bool     scm_shm_ok;
+    uint32_t scm_probe_calls;
 };
 
 static void hw_set_pwr(void *ctx, bool on) {
@@ -102,6 +105,16 @@ static bool hw_panel_set_dbv(void *ctx, uint32_t dbv) {
     return true;
 }
 
+static bool hw_scm_is_call_avail(void *ctx, uint32_t fn_id) {
+    struct mock_hw *m = (struct mock_hw *)ctx;
+    m->scm_probe_calls++;
+    if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE) return m->scm_smcinvoke_ok;
+    if (fn_id == RW_FP_QCOM_SMC_SHM_ENABLE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_DELETE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_CREATE) return m->scm_shm_ok;
+    return false;
+}
+
 static const struct rw_fp_hw_ops k_mock_ops = {
     .gpio_set_pwr      = hw_set_pwr,
     .gpio_set_rst      = hw_set_rst,
@@ -110,6 +123,7 @@ static const struct rw_fp_hw_ops k_mock_ops = {
     .panel_is_off      = hw_panel_is_off,
     .panel_get_dbv     = hw_panel_get_dbv,
     .panel_set_dbv     = hw_panel_set_dbv,
+    .scm_is_call_avail = hw_scm_is_call_avail,
 };
 
 struct mock_qsee {
@@ -328,10 +342,65 @@ static void test_biometrickit_hal_and_sep_boundary(void) {
     assert(strstr(sbuf, "sep_apple_pay=0") != NULL && strstr(sbuf, "sep_denied=4") != NULL);
 }
 
+static void test_wave6_qtee_probe_spiclk_and_per_pid_ring(void) {
+    struct rw_fp_state st;
+    struct rw_fp_ring ring;
+    struct mock_hw hw;
+    struct redwood_fp_qtee_caps qc;
+    struct redwood_fp_event ev1, ev2, out;
+
+    rw_fp_state_reset(&st);
+    rw_fp_ring_reset(&ring);
+    memset(&hw, 0, sizeof(hw));
+    hw.dbv = 0x0480u;
+    hw.scm_smcinvoke_ok = true;
+    hw.scm_shm_ok = true;
+
+    /* 1. Opt-in read-only SM8750 QTEE capability probe (cached on 2nd call) */
+    assert(!st.qtee_probed && hw.scm_probe_calls == 0u);
+    rw_fp_probe_qtee_caps(&st, &k_mock_ops, &hw, &qc);
+    assert(sizeof(qc) == 64u && qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_call_id == RW_FP_QCOM_SMC_SMCINVOKE && qc.qseecompat_apploader_uid == 0x7Au);
+    assert(qc.dma_max_phys_addr == 0xFFFFFFFFULL && qc.sep_apple_pay_supported == 0u);
+    assert(hw.scm_probe_calls == 4u);
+    rw_fp_probe_qtee_caps(&st, &k_mock_ops, &hw, &qc);
+    assert(hw.scm_probe_calls == 4u); /* cached */
+
+    /* 2. SPI clock bracketing requires power ON + writer-close cleanup restores OLED HBM */
+    assert(rw_fp_spi_clk_ctrl(&st, true) == ENODEV);
+    assert(rw_fp_power_ctrl(&st, &ring, &k_mock_ops, &hw, true, 100ULL, 100ULL) == 0);
+    assert(rw_fp_spi_clk_ctrl(&st, true) == 0 && st.spi_clk_refcnt == 1u);
+    assert(rw_fp_set_hbm_policy(&st, true, 1000u) == 0);
+    assert(rw_fp_on_touch(&st, &ring, &k_mock_ops, &hw, 608u, 2024u, 50u, true, 200ULL, 200ULL));
+    assert(st.hbm_active && hw.dbv == RW_FP_HBM_DBV);
+    rw_fp_release_writer_cleanup(&st, &ring, &k_mock_ops, &hw, 250ULL, 250ULL);
+    assert(!st.hbm_active && hw.dbv == 0x0480u && st.spi_clk_refcnt == 0u);
+    assert(st.spi_clk_enable_count == st.spi_clk_disable_count);
+
+    /* 3. Per-PID non-stealing event cursors (two apps read identical UFP events) */
+    rw_fp_ring_reset(&ring);
+    memset(&ev1, 0, sizeof(ev1)); ev1.type = RW_FP_EVT_FINGER_DOWN;
+    memset(&ev2, 0, sizeof(ev2)); ev2.type = RW_FP_EVT_FINGER_HOLD;
+    rw_fp_ring_push(&ring, &ev1);
+    rw_fp_ring_push(&ring, &ev2);
+    assert(rw_fp_ring_has_pending_for_pid(&ring, 101));
+    assert(rw_fp_ring_has_pending_for_pid(&ring, 202));
+    assert(rw_fp_ring_pop_for_pid(&ring, 101, &out) && out.type == RW_FP_EVT_FINGER_DOWN);
+    assert(rw_fp_ring_pop_for_pid(&ring, 101, &out) && out.type == RW_FP_EVT_FINGER_HOLD);
+    assert(!rw_fp_ring_pop_for_pid(&ring, 101, &out));
+    /* PID 202 was NOT stolen from! */
+    assert(rw_fp_ring_pop_for_pid(&ring, 202, &out) && out.type == RW_FP_EVT_FINGER_DOWN);
+    assert(rw_fp_ring_pop_for_pid(&ring, 202, &out) && out.type == RW_FP_EVT_FINGER_HOLD);
+    assert(!rw_fp_ring_pop_for_pid(&ring, 202, &out));
+    rw_fp_ring_release_pid(&ring, 101);
+    rw_fp_ring_release_pid(&ring, 202);
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
     test_biometrickit_hal_and_sep_boundary();
+    test_wave6_qtee_probe_spiclk_and_per_pid_ring();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }

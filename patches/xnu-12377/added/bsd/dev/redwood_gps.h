@@ -67,7 +67,11 @@
 #define RW_GPS_LOC_EVENT_POSITION_REPORT_IND    0x0024u /* IND: position report */
 #define RW_GPS_LOC_EVENT_GNSS_SV_INFO_IND       0x0025u /* IND: satellite vehicle info */
 #define RW_GPS_LOC_EVENT_NMEA_IND               0x0026u /* IND: NMEA-0183 sentence */
+#define RW_GPS_LOC_EVENT_INJECT_TIME_REQ_IND    0x0028u /* IND: modem requests UTC time inject */
+#define RW_GPS_LOC_EVENT_INJECT_ORBITS_REQ_IND  0x0029u /* IND: modem requests XTRA orbits inject */
+#define RW_GPS_LOC_EVENT_INJECT_POS_REQ_IND     0x002Au /* IND: modem requests coarse pos inject */
 #define RW_GPS_LOC_EVENT_ENGINE_STATE_IND       0x002Bu /* IND: engine ON/OFF state */
+#define RW_GPS_LOC_EVENT_FIX_SESSION_STATE_IND  0x002Cu /* IND: fix session STARTED/STOPPED */
 #define RW_GPS_LOC_GET_SERVICE_REVISION         0x0032u /* REQ/RESP/IND: service revision (ro) */
 #define RW_GPS_LOC_INJECT_PREDICTED_ORBITS      0x0035u /* REQ/RESP/IND: inject XTRA ephemeris chunk */
 #define RW_GPS_LOC_GET_ORBITS_SOURCE            0x0036u /* REQ/RESP/IND: predicted orbits source (ro) */
@@ -80,16 +84,23 @@
 #define RW_GPS_LOC_SET_OPERATION_MODE           0x004Au /* REQ/RESP/IND: set GNSS operation mode */
 #define RW_GPS_LOC_GET_OPERATION_MODE           0x004Bu /* REQ/RESP/IND: GNSS operation mode (ro) */
 
-/* QMI_LOC 64-bit event registration flags (libqmi qmi-flags64-loc.h) */
+/* QMI_LOC 64-bit event registration flags (libqmi qmi-flags64-loc.h / location_service_v02.h) */
 #define RW_GPS_LOC_EVT_POSITION_REPORT          (1ULL << 0)
 #define RW_GPS_LOC_EVT_GNSS_SV_INFO             (1ULL << 1)
 #define RW_GPS_LOC_EVT_NMEA                     (1ULL << 2)
+#define RW_GPS_LOC_EVT_INJECT_TIME_REQ          (1ULL << 4)
+#define RW_GPS_LOC_EVT_INJECT_ORBITS_REQ        (1ULL << 5)
+#define RW_GPS_LOC_EVT_INJECT_POS_REQ           (1ULL << 6)
 #define RW_GPS_LOC_EVT_ENGINE_STATE             (1ULL << 7)
 #define RW_GPS_LOC_EVT_FIX_SESSION_STATE        (1ULL << 8)
 #define RW_GPS_LOC_EVT_STAGE2_DEFAULT           (RW_GPS_LOC_EVT_POSITION_REPORT | \
                                                  RW_GPS_LOC_EVT_GNSS_SV_INFO | \
                                                  RW_GPS_LOC_EVT_NMEA | \
-                                                 RW_GPS_LOC_EVT_ENGINE_STATE)
+                                                 RW_GPS_LOC_EVT_INJECT_TIME_REQ | \
+                                                 RW_GPS_LOC_EVT_INJECT_ORBITS_REQ | \
+                                                 RW_GPS_LOC_EVT_INJECT_POS_REQ | \
+                                                 RW_GPS_LOC_EVT_ENGINE_STATE | \
+                                                 RW_GPS_LOC_EVT_FIX_SESSION_STATE)
 
 /* QMI_LOC NMEA type bitmask (libqmi QmiLocNmeaType) */
 #define RW_GPS_NMEA_GGA                         (1u << 0)
@@ -136,6 +147,12 @@ enum rw_gps_fix_recurrence {
 enum rw_gps_intermediate_state {
 	RW_GPS_INTERMEDIATE_ENABLE   = 1,
 	RW_GPS_INTERMEDIATE_DISABLE  = 2,
+};
+
+enum rw_gps_accuracy_level {
+	RW_GPS_ACCURACY_LOW          = 1,       /* QMI_LOC_START TLV 0x11 LOW (power-save) */
+	RW_GPS_ACCURACY_MED          = 2,       /* QMI_LOC_START TLV 0x11 MED */
+	RW_GPS_ACCURACY_HIGH         = 3,       /* QMI_LOC_START TLV 0x11 HIGH (nav default) */
 };
 
 enum rw_gps_lock_type {
@@ -230,6 +247,8 @@ enum rw_gps_orbits_format {
 #define RW_GPS_RO_QUERY_COUNT        5u
 #define RW_GPS_EVT_RING_CAP          64u
 #define RW_GPS_NMEA_RING_CAP         32u
+#define RW_GPS_MAX_READERS           4u         /* per-PID non-stealing /dev/redwood-gps cursors */
+#define RW_GPS_XTRA_TIMEOUT_MS       3000ULL    /* watchdog ceiling for stop-and-wait XTRA IND */
 #define RW_GPS_DEV_PATH              "/dev/redwood-gps"
 
 /* Pending runtime command bitmask (drained by poll_runtime on QRTR transport) */
@@ -238,6 +257,8 @@ enum rw_gps_orbits_format {
 #define RW_GPS_CMD_START_SESSION     (1u << 2)
 #define RW_GPS_CMD_STOP_SESSION      (1u << 3)
 #define RW_GPS_CMD_QUERY_VALIDITY    (1u << 4)
+#define RW_GPS_CMD_INJECT_UTC        (1u << 5)  /* deferred UTC inject flushed before START */
+#define RW_GPS_CMD_INJECT_POS        (1u << 6)  /* deferred coarse pos flushed before START */
 
 /* Stage 1 read-only query indices */
 enum rw_gps_ro_query_idx {
@@ -364,7 +385,32 @@ struct rw_gps_probe_state {
 	uint32_t desired_nmea_mask;
 	uint32_t desired_min_interval_ms;
 	uint8_t  desired_session_id;
-	uint8_t  reserved_cfg[3];
+	uint8_t  desired_accuracy_level;        /* enum rw_gps_accuracy_level (default HIGH=3) */
+	uint8_t  reserved_cfg[2];
+
+	/* Deferred UTC & coarse position assistance (flushed before START when loc_found) */
+	uint64_t pending_utc_ms;
+	uint32_t pending_utc_unc_ms;
+	int32_t  pending_utc_src;
+	int64_t  pending_pos_lat_e7;
+	int64_t  pending_pos_lon_e7;
+	int32_t  pending_pos_hor_unc_mm;
+	uint32_t pending_pos_src;
+	uint64_t pending_pos_utc_ms;
+	uint8_t  pending_pos_conf;
+	uint8_t  pending_pos_rel;
+	uint16_t reserved_assist_pad;
+
+	/* XTRA inflight watchdog & cold-start TTFF / A-GNSS telemetry */
+	uint64_t xtra_sent_ms;
+	uint32_t xtra_timeout_cnt;
+	uint32_t assist_req_cnt;
+	uint32_t fix_session_state;             /* 0=unknown, 1=STARTED, 2=STOPPED (0x002C) */
+	uint32_t last_ttff_ms;
+	uint64_t stage2_start_ms;
+	uint64_t first_fix_ms;
+	uint64_t last_valid_fix_ts_abs;
+	bool     has_last_valid_fix;
 
 	/* Stage 2 live positioning telemetry (opt-in only; idle during Stage 1) */
 	bool     stage2_active;
@@ -394,6 +440,12 @@ struct rw_gps_probe_state {
 #define RW_GPS_EVENT_TYPE_POSITION      1u
 #define RW_GPS_EVENT_TYPE_SV_SUMMARY    2u
 #define RW_GPS_EVENT_TYPE_ENGINE_STATE  3u
+#define RW_GPS_EVENT_TYPE_ASSIST_REQ    4u              /* valid_mask = RW_GPS_ASSIST_REQ_* */
+#define RW_GPS_EVENT_TYPE_SESSION_STATE 5u              /* session_status = 1:STARTED 2:STOPPED */
+
+#define RW_GPS_ASSIST_REQ_TIME          (1u << 0)       /* QMI_LOC 0x0028 */
+#define RW_GPS_ASSIST_REQ_ORBITS        (1u << 1)       /* QMI_LOC 0x0029 */
+#define RW_GPS_ASSIST_REQ_POSITION      (1u << 2)       /* QMI_LOC 0x002A */
 
 struct redwood_gps_event {
 	uint32_t magic;
@@ -498,13 +550,23 @@ struct redwood_gps_ioctl_status {
 #define RW_GPS_IOC_INJECT_XTRA_PART     _IOW('G', 6, struct redwood_gps_ioctl_xtra_part)
 #define RW_GPS_IOC_READ_NMEA            _IOR('G', 7, struct redwood_gps_nmea_record)
 #define RW_GPS_IOC_QUERY_ORBITS_VALID   _IO('G', 8)
+#define RW_GPS_IOC_GET_LAST_FIX         _IOR('G', 9, struct redwood_gps_event)
 #endif
+
+struct rw_gps_reader_slot {
+	bool     active;
+	int32_t  pid;
+	uint32_t head;
+	uint32_t last_use_seq;
+};
 
 /* Zero-heap fixed-capacity event & NMEA ring buffers (shared by kernel & host tests) */
 struct rw_gps_ring {
 	uint32_t evt_head;
 	uint32_t evt_tail;
 	uint32_t evt_drops;
+	uint32_t reader_use_seq;
+	struct rw_gps_reader_slot readers[RW_GPS_MAX_READERS];
 	struct redwood_gps_event evts[RW_GPS_EVT_RING_CAP];
 
 	uint32_t nmea_head;
@@ -532,6 +594,8 @@ uint32_t rw_gps_encode_empty_req(uint8_t *out, uint32_t cap, uint16_t txn, uint1
 uint32_t rw_gps_encode_reg_events_req(uint8_t *out, uint32_t cap, uint16_t txn, uint64_t event_mask);
 uint32_t rw_gps_encode_start_req(uint8_t *out, uint32_t cap, uint16_t txn, uint8_t session_id,
     uint32_t recurrence, uint32_t intermediate_state, uint32_t min_interval_ms);
+uint32_t rw_gps_encode_start_req_ex(uint8_t *out, uint32_t cap, uint16_t txn, uint8_t session_id,
+    uint32_t recurrence, uint32_t accuracy_level, uint32_t intermediate_state, uint32_t min_interval_ms);
 uint32_t rw_gps_encode_stop_req(uint8_t *out, uint32_t cap, uint16_t txn, uint8_t session_id);
 uint32_t rw_gps_encode_set_op_mode_req(uint8_t *out, uint32_t cap, uint16_t txn, uint32_t op_mode);
 uint32_t rw_gps_encode_set_nmea_types_req(uint8_t *out, uint32_t cap, uint16_t txn, uint32_t nmea_mask);
@@ -554,6 +618,9 @@ bool rw_gps_parse_nmea_ind(const uint8_t *tlvs, uint32_t tlv_len, char *out, siz
 void rw_gps_ring_reset(struct rw_gps_ring *r);
 void rw_gps_ring_push_event(struct rw_gps_ring *r, const struct redwood_gps_event *ev);
 bool rw_gps_ring_pop_event(struct rw_gps_ring *r, struct redwood_gps_event *out);
+bool rw_gps_ring_has_event_for_pid(struct rw_gps_ring *r, int32_t pid);
+bool rw_gps_ring_pop_event_for_pid(struct rw_gps_ring *r, int32_t pid, struct redwood_gps_event *out);
+void rw_gps_ring_release_pid(struct rw_gps_ring *r, int32_t pid);
 void rw_gps_ring_push_nmea(struct rw_gps_ring *r, uint64_t ts_abs, const char *sentence, bool csum_ok);
 bool rw_gps_ring_pop_nmea(struct rw_gps_ring *r, struct redwood_gps_nmea_record *out);
 
@@ -586,6 +653,7 @@ int rw_gps_state_inject_xtra_part(struct rw_gps_probe_state *st, rw_gps_tx_fn tx
 int rw_gps_state_query_orbits_validity(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
     void *tx_ctx);
 void rw_gps_state_fill_status(const struct rw_gps_probe_state *st, struct redwood_gps_ioctl_status *out);
+bool rw_gps_state_fill_last_fix(const struct rw_gps_probe_state *st, struct redwood_gps_event *out);
 const char *rw_gps_state_verdict(const struct rw_gps_probe_state *st);
 size_t rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap);
 

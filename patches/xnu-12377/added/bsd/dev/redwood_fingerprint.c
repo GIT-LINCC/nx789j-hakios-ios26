@@ -99,6 +99,12 @@ rw_fp_ring_push(struct rw_fp_ring *r, struct redwood_fp_event *ev)
 	if ((r->tail - r->head) >= RW_FP_EVT_RING_CAP) {
 		r->head++;
 		r->drops++;
+		for (uint32_t i = 0u; i < RW_FP_MAX_READERS; i++) {
+			if (r->readers[i].active &&
+			    (r->tail - r->readers[i].head) >= RW_FP_EVT_RING_CAP) {
+				r->readers[i].head = r->head;
+			}
+		}
 	}
 	ev->magic = RW_FP_EVENT_MAGIC;
 	ev->version = RW_FP_EVENT_VERSION;
@@ -116,6 +122,91 @@ rw_fp_ring_pop(struct rw_fp_ring *r, struct redwood_fp_event *out)
 	*out = r->evts[r->head & (RW_FP_EVT_RING_CAP - 1u)];
 	r->head++;
 	return true;
+}
+
+static struct rw_fp_reader_slot *
+fp_ring_find_or_alloc_reader(struct rw_fp_ring *r, int32_t pid)
+{
+	uint32_t free_idx = RW_FP_MAX_READERS;
+	uint32_t lru_idx = 0u;
+	uint32_t lru_seq = 0xFFFFFFFFu;
+
+	for (uint32_t i = 0u; i < RW_FP_MAX_READERS; i++) {
+		if (r->readers[i].active && r->readers[i].pid == pid) {
+			r->readers[i].last_use_seq = ++r->reader_use_seq;
+			return &r->readers[i];
+		}
+		if (!r->readers[i].active && free_idx == RW_FP_MAX_READERS) {
+			free_idx = i;
+		}
+		if (r->readers[i].active && r->readers[i].last_use_seq <= lru_seq) {
+			lru_seq = r->readers[i].last_use_seq;
+			lru_idx = i;
+		}
+	}
+	uint32_t dst = (free_idx < RW_FP_MAX_READERS) ? free_idx : lru_idx;
+	r->readers[dst].active = true;
+	r->readers[dst].pid = pid;
+	r->readers[dst].head = r->head;
+	r->readers[dst].last_use_seq = ++r->reader_use_seq;
+	return &r->readers[dst];
+}
+
+bool
+rw_fp_ring_has_pending_for_pid(struct rw_fp_ring *r, int32_t pid)
+{
+	struct rw_fp_reader_slot *sl;
+
+	if (r == NULL) {
+		return false;
+	}
+	if (pid <= 0) {
+		return r->head != r->tail;
+	}
+	sl = fp_ring_find_or_alloc_reader(r, pid);
+	if ((r->tail - sl->head) > RW_FP_EVT_RING_CAP) {
+		sl->head = r->head;
+	}
+	return sl->head != r->tail;
+}
+
+bool
+rw_fp_ring_pop_for_pid(struct rw_fp_ring *r, int32_t pid, struct redwood_fp_event *out)
+{
+	struct rw_fp_reader_slot *sl;
+
+	if (r == NULL || out == NULL) {
+		return false;
+	}
+	if (pid <= 0) {
+		return rw_fp_ring_pop(r, out);
+	}
+	sl = fp_ring_find_or_alloc_reader(r, pid);
+	if ((r->tail - sl->head) > RW_FP_EVT_RING_CAP) {
+		sl->head = r->head;
+	}
+	if (sl->head == r->tail) {
+		return false;
+	}
+	*out = r->evts[sl->head & (RW_FP_EVT_RING_CAP - 1u)];
+	sl->head++;
+	return true;
+}
+
+void
+rw_fp_ring_release_pid(struct rw_fp_ring *r, int32_t pid)
+{
+	if (r == NULL || pid <= 0) {
+		return;
+	}
+	for (uint32_t i = 0u; i < RW_FP_MAX_READERS; i++) {
+		if (r->readers[i].active && r->readers[i].pid == pid) {
+			r->readers[i].active = false;
+			r->readers[i].pid = 0;
+			r->readers[i].head = 0u;
+			r->readers[i].last_use_seq = 0u;
+		}
+	}
 }
 
 /* ========================================================================== *
@@ -280,6 +371,81 @@ rw_fp_fill_state(const struct rw_fp_state *st, struct redwood_fp_ioctl_state *ou
 	out->current_dbv = st->current_dbv;
 }
 
+/*
+ * Opt-in read-only SM8750 QTEE capability probe:
+ * Queries Qualcomm QCOM_SCM_SVC_INFO(0x06)/IS_CALL_AVAIL(0x01) for SMCINVOKE (0x32000600)
+ * and SHM Bridge (0x02000C1C..1E) without allocating memory or touching TZ SPI MMIO.
+ */
+void
+rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    struct redwood_fp_qtee_caps *out)
+{
+	if (st != NULL && !st->qtee_probed && ops != NULL && ops->scm_is_call_avail != NULL) {
+		bool smc_ok = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SMCINVOKE);
+		bool shm_en = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_ENABLE);
+		bool shm_del = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_DELETE);
+		bool shm_cre = ops->scm_is_call_avail(ops_ctx, RW_FP_QCOM_SMC_SHM_CREATE);
+		st->qtee_probed = true;
+		st->qtee_smcinvoke_avail = smc_ok;
+		st->qtee_shm_bridge_avail = (shm_en && shm_del && shm_cre);
+	}
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->abi_version = RW_FP_EVENT_VERSION;
+	out->smcinvoke_call_id = RW_FP_QCOM_SMC_SMCINVOKE;
+	out->shm_bridge_create_id = RW_FP_QCOM_SMC_SHM_CREATE;
+	out->qseecompat_apploader_uid = RW_FP_QTEE_APPLOADER_UID;
+	out->dma_max_phys_addr = RW_FP_QTEE_DMA_MAX_PHYS;
+	out->sep_apple_pay_supported = 0u; /* HARD SECURITY INVARIANT */
+	if (st != NULL) {
+		out->probed = st->qtee_probed ? 1u : 0u;
+		out->smcinvoke_avail = st->qtee_smcinvoke_avail ? 1u : 0u;
+		out->shm_bridge_avail = st->qtee_shm_bridge_avail ? 1u : 0u;
+		out->spi_clk_refcnt = st->spi_clk_refcnt;
+		out->spi_clk_enable_count = st->spi_clk_enable_count;
+		out->spi_clk_disable_count = st->spi_clk_disable_count;
+	}
+}
+
+int
+rw_fp_spi_clk_ctrl(struct rw_fp_state *st, bool enable)
+{
+	if (st == NULL) {
+		return EINVAL;
+	}
+	if (enable) {
+		if (st->power_state == (uint32_t)RW_FP_PWR_OFF) {
+			return ENODEV;
+		}
+		if (st->spi_clk_refcnt < 16u) {
+			st->spi_clk_refcnt++;
+		}
+		st->spi_clk_enable_count++;
+		return 0;
+	}
+	if (st->spi_clk_refcnt > 0u) {
+		st->spi_clk_refcnt--;
+		st->spi_clk_disable_count++;
+	}
+	return 0;
+}
+
+void
+rw_fp_release_writer_cleanup(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx, uint64_t now_ms, uint64_t ts_abs)
+{
+	if (st == NULL) {
+		return;
+	}
+	fp_hbm_disable(st, ring, ops, ops_ctx, false, now_ms, ts_abs);
+	if (st->spi_clk_refcnt > 0u) {
+		st->spi_clk_disable_count += st->spi_clk_refcnt;
+		st->spi_clk_refcnt = 0u;
+	}
+}
+
 int
 rw_fp_power_ctrl(struct rw_fp_state *st, struct rw_fp_ring *ring,
     const struct rw_fp_hw_ops *ops, void *ops_ctx, bool enable,
@@ -323,6 +489,10 @@ rw_fp_power_ctrl(struct rw_fp_state *st, struct rw_fp_ring *ring,
 		}
 		st->power_state = (uint32_t)RW_FP_PWR_OFF;
 		st->last_irq_low = false;
+		if (st->spi_clk_refcnt > 0u) {
+			st->spi_clk_disable_count += st->spi_clk_refcnt;
+			st->spi_clk_refcnt = 0u;
+		}
 	}
 	fp_emit(ring, st, (uint16_t)RW_FP_EVT_PWR_CHANGE, now_ms, ts_abs, 0u);
 	return 0;
@@ -545,7 +715,8 @@ rw_fp_format_probe(const struct rw_fp_state *st, char *buf, size_t cap)
 	    "qsee_ta=%s(%uB) sep_apple_pay=0 "
 	    "gpios(pwr=%u,rst=%u,irq=%u) ufp=(%u,%u,r=%u) "
 	    "pwr=%s finger=%s hbm(en=%u,act=%u,dbv=0x%x,max=%ums,on=%u,to=%u) "
-	    "irq(low=%u,cnt=%u) rst=%u down=%u hold=%u tz_denied=%u",
+	    "irq(low=%u,cnt=%u) rst=%u down=%u hold=%u tz_denied=%u "
+	    "qtee(probed=%u,smc=%u,shm=%u) spi_clk=%u/%u",
 	    st->spi_tz_exclusive ? "tz_exclusive" : "hlos_shared",
 	    RW_FP_QUP_ID, RW_FP_SPI_MAX_HZ,
 	    RW_FP_QSEE_TA_NAME, RW_FP_QSEE_TA_TOTAL_BYTES,
@@ -557,7 +728,10 @@ rw_fp_format_probe(const struct rw_fp_state *st, char *buf, size_t cap)
 	    st->hbm_on_count, st->hbm_timeout_count,
 	    st->last_irq_low ? 1u : 0u, st->irq_count,
 	    st->reset_count, st->ufp_down_count, st->ufp_hold_count,
-	    st->tz_spi_denied_count);
+	    st->tz_spi_denied_count,
+	    st->qtee_probed ? 1u : 0u, st->qtee_smcinvoke_avail ? 1u : 0u,
+	    st->qtee_shm_bridge_avail ? 1u : 0u,
+	    st->spi_clk_enable_count, st->spi_clk_disable_count);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -579,6 +753,7 @@ static struct rw_fp_ring g_fp_ring;
 static vm_offset_t g_fp_tlmm;   /* permanently cached TLMM mapping (zero ml_io_unmap) */
 static volatile uint32_t g_fp_quiesced;
 static bool g_fp_devfs_ready;
+static uint32_t g_fp_open_writers;
 
 static uint64_t
 fp_now_ms(void)
@@ -664,6 +839,45 @@ fp_hw_panel_set_dbv(__unused void *ctx, uint32_t dbv)
 	return (hakios_dada_panel_set_brightness != NULL) ? hakios_dada_panel_set_brightness(dbv) : false;
 }
 
+/*
+ * Strictly read-only Qualcomm ARM64 SMCCC QCOM_SCM_SVC_INFO(0x06)/IS_CALL_AVAIL(0x01) probe.
+ * Matches hakios_nx789j_modem.c / hakios_dada_camera.c SMC64 SIP calling convention.
+ * Only called on explicit opt-in RW_FP_IOC_GET_QTEE_CAPS (never at boot, never writes TZ).
+ */
+static bool
+fp_hw_scm_is_call_avail(__unused void *ctx, uint32_t target_fn_id)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+	const uint64_t fn = (1ULL << 30) | (2ULL << 24) |
+	    ((uint64_t)RW_FP_QCOM_SMC_SVC_INFO << 8) | (uint64_t)RW_FP_QCOM_SMC_IS_CALL_AVAIL;
+	uint64_t session = 0ULL;
+
+	for (int i = 0; i < 64; i++) {
+		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
+		register uint64_t x1 __asm__("x1") = 1ULL; /* QCOM_SCM_ARGS(1, VAL) */
+		register uint64_t x2 __asm__("x2") = (uint64_t)target_fn_id;
+		register uint64_t x3 __asm__("x3") = 0ULL;
+		register uint64_t x4 __asm__("x4") = 0ULL;
+		register uint64_t x5 __asm__("x5") = 0ULL;
+		register uint64_t x6 __asm__("x6") = session;
+		register uint64_t x7 __asm__("x7") = 0ULL;
+
+		__asm__ volatile ("smc #0"
+		    : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3),
+		      "+r" (x4), "+r" (x5), "+r" (x6), "+r" (x7)
+		    :
+		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+		session = x6;
+		if (x0 != 1ULL) {
+			return (x0 == 0ULL && x1 != 0ULL);
+		}
+	}
+#else
+	(void)target_fn_id;
+#endif
+	return false;
+}
+
 static const struct rw_fp_hw_ops g_fp_hw_ops = {
 	.gpio_set_pwr      = fp_hw_set_pwr,
 	.gpio_set_rst      = fp_hw_set_rst,
@@ -672,6 +886,7 @@ static const struct rw_fp_hw_ops g_fp_hw_ops = {
 	.panel_is_off      = fp_hw_panel_is_off,
 	.panel_get_dbv     = fp_hw_panel_get_dbv,
 	.panel_set_dbv     = fp_hw_panel_set_dbv,
+	.scm_is_call_avail = fp_hw_scm_is_call_avail,
 };
 
 static void
@@ -684,20 +899,44 @@ fp_ensure_init_locked(void)
 }
 
 static int
-fp_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+fp_dev_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
 	if (__atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) != 0u) {
 		return ENXIO;
 	}
 	lck_mtx_lock(&fp_lock);
 	fp_ensure_init_locked();
+	if ((flags & FWRITE) != 0) {
+		g_fp_open_writers++;
+	}
 	lck_mtx_unlock(&fp_lock);
 	return 0;
 }
 
 static int
-fp_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+fp_dev_close(__unused dev_t dev, int flags, __unused int devtype, struct proc *p)
 {
+	bool wake = false;
+	uint32_t before_tail;
+
+	lck_mtx_lock(&fp_lock);
+	if (p != NULL) {
+		rw_fp_ring_release_pid(&g_fp_ring, (int32_t)proc_pid(p));
+	}
+	before_tail = g_fp_ring.tail;
+	if ((flags & FWRITE) != 0 && g_fp_open_writers > 0u) {
+		g_fp_open_writers--;
+		if (g_fp_open_writers == 0u &&
+		    __atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) == 0u) {
+			rw_fp_release_writer_cleanup(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
+			    fp_now_ms(), mach_absolute_time());
+		}
+	}
+	wake = (g_fp_ring.tail != before_tail);
+	lck_mtx_unlock(&fp_lock);
+	if (wake) {
+		wakeup(&g_fp_ring.evts);
+	}
 	return 0;
 }
 
@@ -705,6 +944,8 @@ static int
 fp_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 {
 	struct redwood_fp_event ev;
+	struct proc *cp = current_proc();
+	int32_t pid = (cp != NULL) ? (int32_t)proc_pid(cp) : 0;
 	int error = 0, moved = 0;
 
 	if (uio_resid(uio) < (user_ssize_t)sizeof(ev)) {
@@ -712,14 +953,15 @@ fp_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 	}
 	lck_mtx_lock(&fp_lock);
 	fp_ensure_init_locked();
-	while (g_fp_ring.head == g_fp_ring.tail) {
+	while (!rw_fp_ring_has_pending_for_pid(&g_fp_ring, pid)) {
 		struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000000L };
 		if (__atomic_load_n(&g_fp_quiesced, __ATOMIC_ACQUIRE) != 0u) {
 			lck_mtx_unlock(&fp_lock);
 			return ENXIO;
 		}
 		if (rw_fp_poll_tick(&g_fp_state, &g_fp_ring, &g_fp_hw_ops, NULL,
-		    fp_now_ms(), mach_absolute_time())) {
+		    fp_now_ms(), mach_absolute_time()) &&
+		    rw_fp_ring_has_pending_for_pid(&g_fp_ring, pid)) {
 			break;
 		}
 		if ((ioflag & IO_NDELAY) != 0) {
@@ -732,7 +974,8 @@ fp_dev_read(__unused dev_t dev, struct uio *uio, int ioflag)
 			return error;
 		}
 	}
-	while (uio_resid(uio) >= (user_ssize_t)sizeof(ev) && rw_fp_ring_pop(&g_fp_ring, &ev)) {
+	while (uio_resid(uio) >= (user_ssize_t)sizeof(ev) &&
+	    rw_fp_ring_pop_for_pid(&g_fp_ring, pid, &ev)) {
 		lck_mtx_unlock(&fp_lock);
 		error = uiomove((caddr_t)&ev, (int)sizeof(ev), uio);
 		lck_mtx_lock(&fp_lock);
@@ -811,6 +1054,18 @@ fp_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unused s
 	}
 	case RW_FP_IOC_PROBE_SPI_BOUNDARY:
 		rc = rw_fp_probe_spi_boundary(&g_fp_state, &g_fp_ring, fp_now_ms(), mach_absolute_time());
+		break;
+	case RW_FP_IOC_GET_QTEE_CAPS:
+		rw_fp_probe_qtee_caps(&g_fp_state, &g_fp_hw_ops, NULL,
+		    (struct redwood_fp_qtee_caps *)data);
+		rc = 0;
+		break;
+	case RW_FP_IOC_SPI_CLK_CTRL:
+		if ((fflag & FWRITE) == 0) {
+			rc = EPERM;
+			break;
+		}
+		rc = rw_fp_spi_clk_ctrl(&g_fp_state, (*(const uint32_t *)data) != 0u);
 		break;
 	default:
 		rc = ENOTTY;

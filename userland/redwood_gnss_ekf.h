@@ -341,6 +341,21 @@ rw_gnss_multiband_ingest_nmea(struct rw_gnss_multiband *mb, const char *sentence
 		mb->nmea_gsa_ok++;
 		return true;
 	}
+
+	/* Fallback: $GPGGA / $GNGGA fix quality (field 6) & HDOP (field 8) when GSA is omitted */
+	if (strcmp(hdr + 3, "GGA") == 0 && nf >= 10) {
+		long qual = (fields[6][0] != '\0') ? strtol(fields[6], NULL, 10) : 0L;
+		double hdop = (fields[8][0] != '\0') ? strtod(fields[8], NULL) : 0.0;
+		if (qual >= 1L && mb->fix_mode_gsa < 2u) {
+			mb->fix_mode_gsa = 3u;
+		}
+		if (isfinite(hdop) && hdop > 0.0 && hdop < 99.9 &&
+		    (mb->last_gsa_ms == 0ULL || now_mono_ms > mb->last_gsa_ms + 2500ULL)) {
+			mb->hdop = hdop;
+			mb->last_gsa_ms = now_mono_ms;
+		}
+		return true;
+	}
 	return false;
 }
 
@@ -956,8 +971,27 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	}
 
 	ekf->outlier_streak = 0u;
-	rw_gnss_ekf_scalar_update(ekf, 0, zE, r_h);
-	rw_gnss_ekf_scalar_update(ekf, 1, zN, r_h);
+	/*
+	 * Stationary ZUPT multipath damping: when IMU confirms phone is motionless and the GNSS
+	 * innovation is within multipath scatter (< max(12 m, 2.5*sigma)), inflate R by 4x so the
+	 * map pin stays rock-steady instead of wandering 5-10 m indoors/in urban canyons.
+	 */
+	double r_h_eff = r_h;
+	if (ekf->zupt_active && dist_m < fmax(12.0, 2.5 * eff_hacc)) {
+		r_h_eff = r_h * 4.0;
+	}
+	rw_gnss_ekf_scalar_update(ekf, 0, zE, r_h_eff);
+	rw_gnss_ekf_scalar_update(ekf, 1, zN, r_h_eff);
+
+	/*
+	 * Correlated GNSS error floor: real GNSS errors are temporally correlated (ionosphere /
+	 * multipath). Prevent P[0][0], P[1][1] from collapsing to 0.04 m^2 over long stationary
+	 * locks, which would otherwise trigger false Mahalanobis NIS rejections on departure.
+	 */
+	double min_corr_var = fmax(0.64, fmin(25.0, (0.35 * eff_hacc) * (0.35 * eff_hacc)));
+	if (ekf->P[0][0] < min_corr_var) ekf->P[0][0] = min_corr_var;
+	if (ekf->P[1][1] < min_corr_var) ekf->P[1][1] = min_corr_var;
+
 	if (has_alt && isfinite(alt_m)) {
 		rw_gnss_ekf_scalar_update(ekf, 2, zU, eff_vacc * eff_vacc);
 		/* Slowly calibrate barometer QNH offset using trusted 3D GNSS altitude */
@@ -974,15 +1008,23 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 		}
 	}
 
-	/* Fuse GNSS velocity vector & course heading when moving cleanly */
-	if (isfinite(speed_m_s) && speed_m_s >= 0.0 && speed_m_s < 300.0 &&
-	    isfinite(course_deg) && course_deg >= 0.0 && course_deg <= 360.0) {
-		double crad = course_deg * (M_PI / 180.0);
-		double rv = (band_opt != NULL && band_opt->dual_freq_lock) ? 0.25 : 0.64;
-		rw_gnss_ekf_scalar_update(ekf, 3, speed_m_s * sin(crad), rv);
-		rw_gnss_ekf_scalar_update(ekf, 4, speed_m_s * cos(crad), rv);
-		if (speed_m_s >= 1.5) {
-			rw_gnss_ekf_update_heading_deg(ekf, course_deg, 0.35);
+	/*
+	 * Low-speed Doppler course gate: below 0.75 m/s GNSS course is random noise.
+	 * Never inject noisy heading while stationary (ZUPT) or crawling; instead softly damp
+	 * residual velocity below 0.35 m/s and fuse Doppler vector cleanly once moving >= 0.75 m/s.
+	 */
+	if (!ekf->zupt_active && isfinite(speed_m_s) && speed_m_s >= 0.0 && speed_m_s < 300.0) {
+		if (speed_m_s >= 0.75 && isfinite(course_deg) && course_deg >= 0.0 && course_deg <= 360.0) {
+			double crad = course_deg * (M_PI / 180.0);
+			double rv = (band_opt != NULL && band_opt->dual_freq_lock) ? 0.25 : 0.64;
+			rw_gnss_ekf_scalar_update(ekf, 3, speed_m_s * sin(crad), rv);
+			rw_gnss_ekf_scalar_update(ekf, 4, speed_m_s * cos(crad), rv);
+			if (speed_m_s >= 1.5) {
+				rw_gnss_ekf_update_heading_deg(ekf, course_deg, 0.35);
+			}
+		} else if (speed_m_s < 0.35) {
+			rw_gnss_ekf_scalar_update(ekf, 3, 0.0, 0.25);
+			rw_gnss_ekf_scalar_update(ekf, 4, 0.0, 0.25);
 		}
 	}
 
@@ -1014,13 +1056,18 @@ rw_gnss_ekf_get_output(const struct rw_gnss_ekf *ekf, const struct rw_gnss_band_
 	    &out->lat_deg, &out->lon_deg, &out->alt_m);
 	out->hacc_m = sqrt(fmax(0.04, ekf->P[0][0] + ekf->P[1][1]));
 	out->vacc_m = sqrt(fmax(0.04, ekf->P[2][2]));
-	out->speed_m_s = sqrt(ekf->x[3] * ekf->x[3] + ekf->x[4] * ekf->x[4]);
-	if (out->speed_m_s >= 0.35) {
-		double c = atan2(ekf->x[3], ekf->x[4]) * (180.0 / M_PI);
-		if (c < 0.0) c += 360.0;
-		out->course_deg = c;
-	} else {
+	if (ekf->zupt_active) {
+		out->speed_m_s = 0.0;
 		out->course_deg = -1.0;
+	} else {
+		out->speed_m_s = sqrt(ekf->x[3] * ekf->x[3] + ekf->x[4] * ekf->x[4]);
+		if (out->speed_m_s >= 0.35) {
+			double c = atan2(ekf->x[3], ekf->x[4]) * (180.0 / M_PI);
+			if (c < 0.0) c += 360.0;
+			out->course_deg = c;
+		} else {
+			out->course_deg = -1.0;
+		}
 	}
 	uint64_t age_ms = (now_mono_ms >= ekf->last_gnss_ms) ? (now_mono_ms - ekf->last_gnss_ms) : 0ULL;
 	out->dead_reckoning = (age_ms > 1500ULL);

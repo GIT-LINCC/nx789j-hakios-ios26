@@ -73,25 +73,71 @@
 #define RW_GF95_CMD_FINGER_PRESS        10u             /* 0x0a: extras 1=Down (auth_down), 0=Up */
 #define RW_GF95_CMD_SET_HBM_STATUS      30u             /* 0x1e: extras (u8) UI/HBM ready */
 
-/* Verified libgf_hal.so HalContext::invokeCommand TA command target & cmd_id table */
-#define RW_GF95_TA_TARGET_CORE          1000u           /* 0x3e8 */
+/* Verified libgf_hal.so HalContext::invokeCommand TA multi-target & cmd_id table */
+#define RW_GF95_TA_TARGET_CORE          1000u           /* 0x3e8: FingerprintCore */
+#define RW_GF95_TA_TARGET_ALGO          1001u           /* 0x3e9: DelmarAlgo */
+#define RW_GF95_TA_TARGET_SENSOR        1002u           /* 0x3ea: DelmarSensor */
 #define RW_GF95_TA_HDR_SIZE             32u             /* 0x20 */
+
+/* TARGET_CORE (1000) commands */
+#define RW_GF95_TA_CMD_SET_ACTIVE_GROUP 0x00u           /* 292 B (0x124): +0x20 gid, +0x24 path[256] */
 #define RW_GF95_TA_CMD_AUTHENTICATE     0x01u           /* 56 B (0x38) */
 #define RW_GF95_TA_CMD_ENROLL           0x03u           /* 112 B (0x70), 69 B HAT @ +0x25 */
 #define RW_GF95_TA_CMD_GET_AUTH_ID      0x05u           /* 40 B (0x28) */
 #define RW_GF95_TA_CMD_REMOVE           0x06u           /* 124 B (0x7c) */
 #define RW_GF95_TA_CMD_ENUMERATE        0x07u           /* 116 B (0x74) */
+#define RW_GF95_TA_CMD_CANCEL           0x08u           /* 32 B (0x20), header-only (0x3e228) */
 #define RW_GF95_TA_CMD_GEN_CHALLENGE    0x0eu           /* 40 B (0x28) */
 #define RW_GF95_TA_CMD_REVOKE_CHALLENGE 0x0fu           /* 40 B (0x28) */
 #define RW_GF95_TA_CMD_INVAL_AUTH_ID    0x10u           /* 40 B (0x28) */
 
+/* TARGET_ALGO (1001, DelmarAlgo) commands verified from libgf_hal.so */
+#define RW_GF95_TA_CMD_ALGO_INIT        0x00u           /* 48 B (0x30) @ 0x77e88 / 0x78d68 */
+#define RW_GF95_TA_CMD_ALGO_ENROLL_IMG  0x01u           /* 184 B (0xb8) @ 0x780c4 */
+#define RW_GF95_TA_CMD_ALGO_AUTH_IMG    0x02u           /* 240 B (0xf0) @ 0x786a4 / 0x78c54 */
+
+/* TARGET_SENSOR (1002, DelmarSensor) commands verified from libgf_hal.so */
+#define RW_GF95_TA_CMD_SENSOR_INIT      0x02u           /* 32 B (0x20) @ 0x7c990 */
+#define RW_GF95_TA_CMD_SENSOR_CAPTURE   0x03u           /* 96 B (0x60) @ 0x7d608 */
+#define RW_GF95_TA_CMD_SENSOR_READ_IMG  0x65u           /* 88 B (0x58) @ 0x7d934 */
+
+#define RW_GF95_TA_LEN_SET_ACTIVE_GROUP 292u
 #define RW_GF95_TA_LEN_AUTHENTICATE     56u
 #define RW_GF95_TA_LEN_ENROLL           112u
 #define RW_GF95_TA_LEN_CHALLENGE        40u
 #define RW_GF95_TA_LEN_AUTH_ID          40u
 #define RW_GF95_TA_LEN_REMOVE           124u
 #define RW_GF95_TA_LEN_ENUMERATE        116u
+#define RW_GF95_TA_LEN_CANCEL           32u
+#define RW_GF95_TA_LEN_ALGO_INIT        48u
+#define RW_GF95_TA_LEN_ALGO_ENROLL_IMG  184u
+#define RW_GF95_TA_LEN_ALGO_AUTH_IMG    240u
+#define RW_GF95_TA_LEN_SENSOR_INIT      32u
+#define RW_GF95_TA_LEN_SENSOR_CAPTURE   96u
+#define RW_GF95_TA_LEN_SENSOR_READ_IMG  88u
 #define RW_GF95_TA_ENROLL_HAT_OFFSET    0x25u           /* verified libgf_hal.so @ 0x3d578 */
+
+/* Verified SM8750 libQSEEComAPI.so + libminkdescriptor.so Mink/QSEECOMPAT transport ABI */
+#define RW_GF95_SMCINVOKE_DEV           "/dev/smcinvoke"
+#define RW_GF95_SMCINVOKE_IOC_INVOKE    0xc0189801u     /* SMCINVOKE_IOCTL_INVOKE_REQ */
+#define RW_GF95_SMCINVOKE_IOC_SERVER    0xc0109803u     /* SMCINVOKE_IOCTL_SERVER_REQ */
+#define RW_GF95_QSEECOMPAT_LOADER_UID   0x7Au           /* CQSEEComCompatAppLoader_UID = 122 */
+#define RW_GF95_QSEECOMPAT_OP_LOAD_APP  0u              /* counts=0x1101 (1 BI, 0 BO, 1 OI, 1 OO) */
+#define RW_GF95_QSEECOMPAT_OP_MOD_CMD   0u              /* IQSEEComCompat counts=0x0424 */
+#define RW_GF95_QSEECOMPAT_OP_QUERY_ARC 2u              /* counts=0x1011 -> arch=2 (64-bit) */
+#define RW_GF95_QSEECOMPAT_OP_SHUTDOWN  2u              /* counts=0x0000 */
+#define RW_GF95_QSEECOMPAT_COUNTS_LOAD  0x1101u
+#define RW_GF95_QSEECOMPAT_COUNTS_ARCH  0x1011u
+#define RW_GF95_QSEECOMPAT_COUNTS_MCMD  0x0424u
+#define RW_GF95_QTEE_DMA_MAX_PHYS       0xFFFFFFFFULL   /* QTEE SHM Bridge requires <4 GiB CMA */
+
+/* Verified 24-byte libminkdescriptor.so smcinvoke_arg ABI */
+struct rw_gf95_smcinvoke_arg {
+	uint64_t addr_or_fd;
+	uint64_t size_or_flags;
+	uint64_t reserved;
+};
+_Static_assert(sizeof(struct rw_gf95_smcinvoke_arg) == 24u, "smcinvoke_arg ABI must be 24 B");
 
 /* Verified callback message types (fingerprint.gf95xx.default.so @ 0x4020) */
 #define RW_GF95_MSG_SIZE                528u            /* 0x210 */
@@ -227,6 +273,11 @@ struct rw_fp_f2_client {
 	uint32_t                    finger_up_count;
 	uint32_t                    bigdata_ignored_count;
 	uint32_t                    enroll_hat_rejected_count;
+	uint32_t                    delmar_capture_count;
+	uint32_t                    delmar_auth_count;
+	uint32_t                    delmar_enroll_img_count;
+	uint32_t                    ta_cancel_sent_count;
+	bool                        delmar_initialized;
 
 	const struct rw_fp_f2_tee_ops *tee_ops;
 	void                       *tee_ctx;
@@ -236,6 +287,10 @@ struct rw_fp_f2_client {
 
 /* ---- Public Phase F2 client API ---- */
 
+void rw_fp_f2_wipe(void *ptr, size_t len);
+bool rw_fp_f2_validate_dma_phys(uint64_t phys_addr, uint32_t len);
+uint32_t rw_fp_f2_pack_smcinvoke_counts(uint8_t n_bi, uint8_t n_bo, uint8_t n_oi, uint8_t n_oo);
+
 void rw_fp_f2_init(struct rw_fp_f2_client *c, rw_fp_f2_notify_cb cb, void *cb_ctx);
 void rw_fp_f2_attach_tee(struct rw_fp_f2_client *c, const struct rw_fp_f2_tee_ops *ops, void *ctx);
 
@@ -243,6 +298,12 @@ bool rw_fp_f2_validate_store_path(const char *path);
 bool rw_fp_f2_validate_hat(const rw_gf95_hat_t *hat, uint64_t expected_challenge);
 
 int  rw_fp_f2_set_enabled(struct rw_fp_f2_client *c, bool enable, const char *store_path_opt);
+int  rw_fp_f2_set_active_group(struct rw_fp_f2_client *c, uint32_t gid, const char *store_path);
+int  rw_fp_f2_delmar_init(struct rw_fp_f2_client *c, uint32_t gid);
+int  rw_fp_f2_capture_and_auth_delmar(struct rw_fp_f2_client *c, uint16_t x_px, uint16_t y_px,
+    uint16_t major_px, uint32_t *out_matched_fid);
+int  rw_fp_f2_capture_and_enroll_delmar(struct rw_fp_f2_client *c, uint16_t x_px, uint16_t y_px,
+    uint16_t major_px, uint32_t enroll_step, uint32_t *out_samples_rem);
 int  rw_fp_f2_generate_challenge(struct rw_fp_f2_client *c, uint64_t *out_challenge);
 int  rw_fp_f2_revoke_challenge(struct rw_fp_f2_client *c, uint64_t challenge);
 int  rw_fp_f2_get_authenticator_id(struct rw_fp_f2_client *c, uint64_t *out_auth_id);

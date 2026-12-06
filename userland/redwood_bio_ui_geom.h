@@ -21,6 +21,11 @@
 #define RW_BIO_UI_DEFAULT_R_PX   120.0
 
 #define RW_BIO_LOCKSCREEN_PATH   "/private/var/hakios/bio/lockscreen.txt"
+#define RW_BIO_UFP_STATE_PATH    "/private/var/hakios/bio/ufp_state.bin"
+#define RW_BIO_FP_F2_OPTIN_PATH  "/private/var/hakios/bio/fp_f2.txt"
+#define RW_BIO_UFP_STATE_MAGIC   0x52575546u /* "RWUF" */
+#define RW_BIO_UFP_STATE_VERSION 1u
+#define RW_BIO_UFP_MAX_STRIKES   5u
 #define RW_BIO_LS_COOLDOWN_MS    1500ULL
 
 enum rw_bio_ui_state {
@@ -511,6 +516,142 @@ rw_bio_parse_http_sig_resp(const uint8_t *buf, size_t len, int *status_out, size
 	if (status_out != NULL) *status_out = code;
 	if (body_len_out != NULL) *body_len_out = len - hdr_end;
 	return true;
+}
+
+/* =========================================================================
+ * Isolated UFP 5-Strike Lockout Store & Stage 2 ACM-Honest LAContext Gate
+ * ========================================================================= */
+
+struct rw_bio_ufp_state {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t failed_strikes;
+	uint32_t locked_out;
+	uint32_t total_verifies;
+	uint32_t total_hbm_timeouts;
+	uint32_t reserved[2];
+	uint32_t crc32;
+};
+
+static inline uint32_t
+rw_bio_ufp_crc32(const void *data, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)data;
+	uint32_t crc = 0xFFFFFFFFu;
+	for (size_t i = 0u; i < len; i++) {
+		crc ^= (uint32_t)p[i];
+		for (int b = 0; b < 8; b++) {
+			uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+			crc = (crc >> 1) ^ (0xEDB88320u & mask);
+		}
+	}
+	return ~crc;
+}
+
+static inline void
+rw_bio_ufp_state_init(struct rw_bio_ufp_state *st)
+{
+	if (st == NULL) return;
+	memset(st, 0, sizeof(*st));
+	st->magic = RW_BIO_UFP_STATE_MAGIC;
+	st->version = RW_BIO_UFP_STATE_VERSION;
+	st->crc32 = rw_bio_ufp_crc32(st, offsetof(struct rw_bio_ufp_state, crc32));
+}
+
+static inline bool
+rw_bio_ufp_state_validate(const struct rw_bio_ufp_state *st)
+{
+	if (st == NULL) return false;
+	if (st->magic != RW_BIO_UFP_STATE_MAGIC || st->version != RW_BIO_UFP_STATE_VERSION) {
+		return false;
+	}
+	uint32_t expect = rw_bio_ufp_crc32(st, offsetof(struct rw_bio_ufp_state, crc32));
+	return st->crc32 == expect;
+}
+
+static inline void
+rw_bio_ufp_state_record_attempt(struct rw_bio_ufp_state *st, bool ok, bool hbm_timeout)
+{
+	if (st == NULL) return;
+	if (!rw_bio_ufp_state_validate(st)) {
+		rw_bio_ufp_state_init(st);
+	}
+	if (hbm_timeout) {
+		st->total_hbm_timeouts++;
+	}
+	if (st->locked_out != 0u) {
+		return;
+	}
+	if (ok) {
+		st->failed_strikes = 0u;
+		st->total_verifies++;
+	} else {
+		st->failed_strikes++;
+		if (st->failed_strikes >= RW_BIO_UFP_MAX_STRIKES) {
+			st->locked_out = 1u;
+		}
+	}
+	st->crc32 = rw_bio_ufp_crc32(st, offsetof(struct rw_bio_ufp_state, crc32));
+}
+
+static inline void
+rw_bio_ufp_state_unlock(struct rw_bio_ufp_state *st)
+{
+	if (st == NULL) return;
+	if (!rw_bio_ufp_state_validate(st)) {
+		rw_bio_ufp_state_init(st);
+		return;
+	}
+	st->failed_strikes = 0u;
+	st->locked_out = 0u;
+	st->crc32 = rw_bio_ufp_crc32(st, offsetof(struct rw_bio_ufp_state, crc32));
+}
+
+/*
+ * Pure Stage 2 ACM-honest LAContext policy decision helper:
+ *   - ONLY policies 1 (DeviceOwnerAuthenticationWithBiometrics) and 2 (DeviceOwnerAuthentication)
+ *     in the 8 allowlisted processes (AppStore/Passwords/Preferences + Store/AMS daemons) may
+ *     enter the local opt-in confirmation bridge.
+ *   - ALL other policies (Apple Pay / Stockholm / SEP Keychain ACL / Watch / DTO Ratchet)
+ *     UNCONDITIONALLY pass through to stock LAContext -> Stage 2 MiniAppleCredentialManager,
+ *     which honestly returns -14 / LAErrorBiometryNotAvailable (-6).
+ *   - When 5-strike lockout is active on the configured local modality, returns DENY_LOCKOUT
+ *     (LAErrorBiometryLockout = -8) instead of bypassing or looping.
+ */
+enum rw_bio_la_decision {
+	RW_BIO_LA_PASSTHROUGH_ACM = 0, /* Forward untouched to original LAContext / Stage 2 ACM */
+	RW_BIO_LA_ALLOW_LOCAL     = 1, /* Proceed with opt-in local Face/UFP confirmation UI */
+	RW_BIO_LA_DENY_LOCKOUT    = 2, /* Local modality locked out (5 strikes) -> LAError -8 */
+};
+
+struct rw_bio_la_policy_input {
+	bool proc_allowed;
+	long policy;
+	int  mode_kind;            /* 0=off, 1=face, 2=ufp, 3=both */
+	bool mode_ready;
+	bool sep_or_pay_restricted;/* true if caller/options require hardware SEP/Apple Pay */
+	bool local_locked_out;
+};
+
+static inline enum rw_bio_la_decision
+rw_bio_la_policy_decide(const struct rw_bio_la_policy_input *in)
+{
+	if (in == NULL || !in->proc_allowed || in->sep_or_pay_restricted) {
+		return RW_BIO_LA_PASSTHROUGH_ACM;
+	}
+	if (in->policy != 1L && in->policy != 2L) {
+		return RW_BIO_LA_PASSTHROUGH_ACM;
+	}
+	if (in->mode_kind <= 0) {
+		return RW_BIO_LA_PASSTHROUGH_ACM;
+	}
+	if (in->local_locked_out) {
+		return RW_BIO_LA_DENY_LOCKOUT;
+	}
+	if (!in->mode_ready) {
+		return RW_BIO_LA_PASSTHROUGH_ACM;
+	}
+	return RW_BIO_LA_ALLOW_LOCAL;
 }
 
 #endif /* REDWOOD_BIO_UI_GEOM_H */

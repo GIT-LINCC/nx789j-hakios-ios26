@@ -28,9 +28,27 @@
 #include "redwood_bio_cam.h"
 #include "redwood_bio_ui_geom.h"
 
-#define RW_FP_DEV_PATH_LOCAL "/dev/redwood-fp"
-#define RW_FP_IOC_GET_CAPS   _IOR('F', 1, struct rw_fp_caps_local)
-#define RW_FP_IOC_GET_STATE  _IOR('F', 2, struct rw_fp_state_local)
+#define RW_FP_DEV_PATH_LOCAL    "/dev/redwood-fp"
+#define RW_FP_IOC_GET_CAPS      _IOR('F', 1, struct rw_fp_caps_local)
+#define RW_FP_IOC_GET_STATE     _IOR('F', 2, struct rw_fp_state_local)
+#define RW_FP_IOC_GET_QTEE_CAPS _IOR('F', 8, struct rw_fp_qtee_caps_local)
+
+struct rw_fp_qtee_caps_local {
+	uint32_t abi_version;
+	uint32_t probed;
+	uint32_t smcinvoke_call_id;
+	uint32_t shm_bridge_create_id;
+	uint32_t qseecompat_apploader_uid;
+	uint32_t smcinvoke_avail;
+	uint32_t shm_bridge_avail;
+	uint32_t spi_clk_refcnt;
+	uint32_t spi_clk_enable_count;
+	uint32_t spi_clk_disable_count;
+	uint64_t dma_max_phys_addr;
+	uint32_t sep_apple_pay_supported;
+	uint32_t reserved[3];
+};
+_Static_assert(sizeof(struct rw_fp_qtee_caps_local) == 64u, "rw_fp_qtee_caps_local must be 64 B");
 
 struct rw_fp_state_local {
 	uint32_t power_state;
@@ -133,6 +151,80 @@ write_lockscreen_opt(bool on)
 	return n == (ssize_t)strlen(val) ? 0 : -3;
 }
 
+static bool
+read_fp_f2_opt(void)
+{
+	char buf[32] = "";
+	int fd = open(RW_BIO_FP_F2_OPTIN_PATH, O_RDONLY);
+	if (fd < 0) return false;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+	close(fd);
+	if (n <= 0) return false;
+	buf[n] = '\0';
+	buf[strcspn(buf, "\r\n \t")] = '\0';
+	return (strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0);
+}
+
+static bool
+load_ufp_state(struct rw_bio_ufp_state *st)
+{
+	rw_bio_ufp_state_init(st);
+	if (!rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return false;
+	int fd = open(RW_BIO_UFP_STATE_PATH, O_RDONLY);
+	if (fd < 0) return true;
+	struct rw_bio_ufp_state tmp;
+	ssize_t n = read(fd, &tmp, sizeof(tmp));
+	close(fd);
+	if (n == (ssize_t)sizeof(tmp) && rw_bio_ufp_state_validate(&tmp)) {
+		*st = tmp;
+		return true;
+	}
+	return false;
+}
+
+static int
+save_ufp_state(const struct rw_bio_ufp_state *st)
+{
+	if (!rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return -1;
+	rw_bio_ensure_dir_mobile();
+	int fd = open(RW_BIO_UFP_STATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return -2;
+	(void)fchmod(fd, 0644);
+	if (geteuid() == 0) {
+		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
+	}
+	ssize_t n = write(fd, st, sizeof(*st));
+	(void)fsync(fd);
+	close(fd);
+	return n == (ssize_t)sizeof(*st) ? 0 : -3;
+}
+
+static int
+cmd_probe_qtee(void)
+{
+	int ffd = open(RW_FP_DEV_PATH_LOCAL, O_RDONLY | O_NONBLOCK);
+	if (ffd < 0) {
+		printf("QTEE_PROBE_FAIL: cannot open %s (%s)\n", RW_FP_DEV_PATH_LOCAL, strerror(errno));
+		return 2;
+	}
+	struct rw_fp_qtee_caps_local qc;
+	memset(&qc, 0, sizeof(qc));
+	int rc = ioctl(ffd, RW_FP_IOC_GET_QTEE_CAPS, &qc);
+	close(ffd);
+	if (rc != 0) {
+		printf("QTEE_PROBE_FAIL: ioctl RC=%d (%s)\n", rc, strerror(errno));
+		return 1;
+	}
+	printf("QTEE_CAPS: probed=%u smcinvoke(0x%08x)=%u shm_bridge(0x%08x)=%u "
+	       "apploader_uid=0x%x dma_max=0x%llx spi_clk(ref=%u,en=%u,dis=%u) sep_apple_pay=%u\n",
+	    qc.probed, qc.smcinvoke_call_id, qc.smcinvoke_avail,
+	    qc.shm_bridge_create_id, qc.shm_bridge_avail,
+	    qc.qseecompat_apploader_uid, (unsigned long long)qc.dma_max_phys_addr,
+	    qc.spi_clk_refcnt, qc.spi_clk_enable_count, qc.spi_clk_disable_count,
+	    qc.sep_apple_pay_supported);
+	return 0;
+}
+
 static int
 cmd_status(void)
 {
@@ -180,6 +272,11 @@ cmd_status(void)
 	printf("broker_mode: %s (opt-in only; ApplePay/SEP/Passcode=HARD_DENIED)\n", mode);
 	printf("lockscreen_convenience: %s (AFU-only; BFU requires native passcode)\n",
 	    read_lockscreen_opt() ? "on" : "off");
+	struct rw_bio_ufp_state ust;
+	(void)load_ufp_state(&ust);
+	printf("ufp_lockout: strikes=%u/%u locked_out=%u verifies=%u hbm_to=%u fp_f2_optin=%s\n",
+	    ust.failed_strikes, RW_BIO_UFP_MAX_STRIKES, ust.locked_out,
+	    ust.total_verifies, ust.total_hbm_timeouts, read_fp_f2_opt() ? "on" : "off");
 	return 0;
 }
 
@@ -532,6 +629,27 @@ main(int argc, char **argv)
 		    src == RW_BIO_FACE_OK ? "OK" : "FAIL", st.pose_count, src);
 		return src == RW_BIO_FACE_OK ? 0 : 3;
 	}
+	if (strcmp(cmd, "unlock-ufp") == 0) {
+		struct rw_bio_ufp_state ust;
+		(void)load_ufp_state(&ust);
+		rw_bio_ufp_state_unlock(&ust);
+		int src = save_ufp_state(&ust);
+		printf("UNLOCK_UFP_%s strikes=0 locked=0 save_rc=%d\n", src == 0 ? "OK" : "FAIL", src);
+		return src == 0 ? 0 : 3;
+	}
+	if (strcmp(cmd, "probe-qtee") == 0) {
+		return cmd_probe_qtee();
+	}
+	if (strcmp(cmd, "fp-f2-status") == 0) {
+		struct rw_bio_ufp_state ust;
+		(void)load_ufp_state(&ust);
+		printf("fp_f2_optin: %s (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)\n",
+		    read_fp_f2_opt() ? "on" : "off");
+		printf("ufp_lockout: strikes=%u/%u locked=%u verifies=%u hbm_timeouts=%u\n",
+		    ust.failed_strikes, RW_BIO_UFP_MAX_STRIKES, ust.locked_out,
+		    ust.total_verifies, ust.total_hbm_timeouts);
+		return cmd_probe_qtee();
+	}
 	if (strcmp(cmd, "probe-front") == 0) {
 		int want = argc >= 3 ? atoi(argv[2]) : 3;
 		if (want < 1) want = 1;
@@ -764,6 +882,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode|lockscreen>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|anisette|test-anisette|probe-front|enroll-face|verify-face|unlock-face|unlock-ufp|probe-qtee|fp-f2-status|clear-face|test-ufp|mode|lockscreen>\n");
 	return 2;
 }

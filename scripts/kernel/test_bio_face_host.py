@@ -286,8 +286,52 @@ int main(void) {
     gin.ks.unlocked_once = 1u;
     assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_ALLOW_AFU);
 
-    /* 11j. Path isolation check for lockscreen.txt */
+    /* 11j. Path isolation check for lockscreen.txt, ufp_state.bin, fp_f2.txt */
     assert(rw_bio_validate_path(RW_BIO_LOCKSCREEN_PATH) == true);
+    assert(rw_bio_validate_path(RW_BIO_UFP_STATE_PATH) == true);
+    assert(rw_bio_validate_path(RW_BIO_FP_F2_OPTIN_PATH) == true);
+
+    /* 12. Wave 6 UFP 5-strike lockout store + CRC32 + Stage 2 ACM-honest LAContext policy gate */
+    struct rw_bio_ufp_state ust;
+    rw_bio_ufp_state_init(&ust);
+    assert(rw_bio_ufp_state_validate(&ust) && ust.failed_strikes == 0u && ust.locked_out == 0u);
+    for (int i = 1; i <= 4; i++) {
+        rw_bio_ufp_state_record_attempt(&ust, false, (i == 2));
+        assert(rw_bio_ufp_state_validate(&ust));
+        assert(ust.failed_strikes == (uint32_t)i && ust.locked_out == 0u);
+    }
+    assert(ust.total_hbm_timeouts == 1u);
+    rw_bio_ufp_state_record_attempt(&ust, false, false);
+    assert(ust.failed_strikes == 5u && ust.locked_out == 1u);
+    /* Success cannot bypass lockout until explicit unlock */
+    rw_bio_ufp_state_record_attempt(&ust, true, false);
+    assert(ust.locked_out == 1u && ust.total_verifies == 0u);
+    /* Corrupt CRC detection */
+    ust.failed_strikes ^= 1u;
+    assert(!rw_bio_ufp_state_validate(&ust));
+    ust.failed_strikes ^= 1u;
+    rw_bio_ufp_state_unlock(&ust);
+    assert(rw_bio_ufp_state_validate(&ust) && ust.failed_strikes == 0u && ust.locked_out == 0u);
+    rw_bio_ufp_state_record_attempt(&ust, true, false);
+    assert(ust.total_verifies == 1u && ust.failed_strikes == 0u);
+
+    /* Stage 2 ACM-honest LAContext policy gate */
+    struct rw_bio_la_policy_input pin;
+    memset(&pin, 0, sizeof(pin));
+    pin.proc_allowed = true; pin.policy = 1L; pin.mode_kind = 2; pin.mode_ready = true;
+    assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_ALLOW_LOCAL);
+    pin.policy = 2L;
+    assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_ALLOW_LOCAL);
+    /* Non-allowlisted policies (Apple Pay / Watch / Ratchet / SEP) -> PASSTHROUGH to Stage 2 ACM */
+    pin.policy = 3L;
+    assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_PASSTHROUGH_ACM);
+    pin.policy = 1L; pin.sep_or_pay_restricted = true;
+    assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_PASSTHROUGH_ACM);
+    pin.sep_or_pay_restricted = false; pin.proc_allowed = false;
+    assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_PASSTHROUGH_ACM);
+    /* 5-strike lockout -> explicit LAErrorBiometryLockout (-8) */
+    pin.proc_allowed = true; pin.local_locked_out = true;
+    assert(rw_bio_la_policy_decide(&pin) == RW_BIO_LA_DENY_LOCKOUT);
 
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
@@ -314,10 +358,22 @@ def main():
     assert "rw_bio_compute_overlay_layout" in bio_m and "rw_bio_compute_island_layout" in bio_m
     assert "hw.nx789j_keystore" in bio_m and "RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED" in bio_m
     assert "unlockUIFromSource:withOptions:" in bio_m
+    assert "rw_bio_la_policy_decide" in bio_m and "RW_BIO_UFP_STATE_PATH" in bio_m
     ctl_c = (HDR_DIR / "redwood_bio_ctl.c").read_text(encoding="utf-8")
     assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and '"lockscreen"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
+    assert '"unlock-ufp"' in ctl_c and '"probe-qtee"' in ctl_c and '"fp-f2-status"' in ctl_c
 
-    cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+    cc = None
+    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc", "cc"):
+        if cand.startswith("/"):
+            if Path(cand).is_file():
+                cc = cand
+                break
+            continue
+        found = shutil.which(cand)
+        if found:
+            cc = found
+            break
     assert cc, "No C compiler found"
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "test_bio.c"

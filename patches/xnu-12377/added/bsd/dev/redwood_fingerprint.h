@@ -70,6 +70,17 @@
 
 #define RW_FP_DEV_PATH                  "/dev/redwood-fp"
 #define RW_FP_EVT_RING_CAP              64u
+#define RW_FP_MAX_READERS               4u
+
+/* Verified SM8750 Qualcomm QTEE / SMCINVOKE / SHM Bridge SMCCC IDs (read-only capability probe) */
+#define RW_FP_QCOM_SMC_SVC_INFO         0x06u
+#define RW_FP_QCOM_SMC_IS_CALL_AVAIL    0x01u
+#define RW_FP_QCOM_SMC_SMCINVOKE        0x32000600u     /* OWNER_TRUSTED_OS(0x32), SVC=6, CMD=0 */
+#define RW_FP_QCOM_SMC_SHM_ENABLE       0x02000C1Cu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1C */
+#define RW_FP_QCOM_SMC_SHM_DELETE       0x02000C1Du     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1D */
+#define RW_FP_QCOM_SMC_SHM_CREATE       0x02000C1Eu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1E */
+#define RW_FP_QTEE_APPLOADER_UID        0x7Au           /* CQSEEComCompatAppLoader_UID = 122 */
+#define RW_FP_QTEE_DMA_MAX_PHYS         0xFFFFFFFFULL   /* SM8750 QTEE requires <4 GiB low-DMA CMA */
 
 /* Sensor technology & boundary enums */
 enum rw_fp_sensor_kind {
@@ -178,6 +189,23 @@ struct redwood_fp_ioctl_state {
 	uint32_t current_dbv;
 };
 
+struct redwood_fp_qtee_caps {
+	uint32_t abi_version;
+	uint32_t probed;                        /* 1 after opt-in read-only SMCCC probe ran */
+	uint32_t smcinvoke_call_id;             /* 0x32000600 */
+	uint32_t shm_bridge_create_id;          /* 0x02000C1E */
+	uint32_t qseecompat_apploader_uid;      /* 0x7A (122) */
+	uint32_t smcinvoke_avail;               /* 1 if QTEE reports 0x32000600 available */
+	uint32_t shm_bridge_avail;              /* 1 if QTEE reports SHM_BRIDGE CREATE/DELETE/ENABLE */
+	uint32_t spi_clk_refcnt;                /* current refcounted SPI clock bracket depth */
+	uint32_t spi_clk_enable_count;
+	uint32_t spi_clk_disable_count;
+	uint64_t dma_max_phys_addr;             /* 0xFFFFFFFF (< 4 GiB low-DMA rule) */
+	uint32_t sep_apple_pay_supported;       /* ALWAYS 0 (hard security boundary) */
+	uint32_t reserved[3];
+};
+_Static_assert(sizeof(struct redwood_fp_qtee_caps) == 64u, "redwood_fp_qtee_caps ABI must be 64 bytes");
+
 #if defined(_IO) && defined(_IOR) && defined(_IOW)
 #define RW_FP_IOC_GET_CAPS              _IOR('F', 1, struct redwood_fp_caps)
 #define RW_FP_IOC_GET_STATE             _IOR('F', 2, struct redwood_fp_ioctl_state)
@@ -186,6 +214,8 @@ struct redwood_fp_ioctl_state {
 #define RW_FP_IOC_SET_HBM_POLICY        _IOW('F', 5, struct redwood_fp_ioctl_hbm_policy)
 #define RW_FP_IOC_FEED_TOUCH            _IOW('F', 6, struct redwood_fp_ioctl_touch)
 #define RW_FP_IOC_PROBE_SPI_BOUNDARY    _IO('F', 7)
+#define RW_FP_IOC_GET_QTEE_CAPS         _IOR('F', 8, struct redwood_fp_qtee_caps)
+#define RW_FP_IOC_SPI_CLK_CTRL          _IOW('F', 9, uint32_t)
 #endif
 
 /* Abstract hardware ops table (decouples core FSM from XNU MMIO/DSI for host ASan+UBSan tests) */
@@ -197,6 +227,14 @@ struct rw_fp_hw_ops {
 	bool     (*panel_is_off)(void *ctx);
 	uint32_t (*panel_get_dbv)(void *ctx);
 	bool     (*panel_set_dbv)(void *ctx, uint32_t dbv);
+	bool     (*scm_is_call_avail)(void *ctx, uint32_t target_fn_id); /* optional RO QTEE probe */
+};
+
+struct rw_fp_reader_slot {
+	bool     active;
+	int32_t  pid;
+	uint32_t head;
+	uint32_t last_use_seq;
 };
 
 struct rw_fp_ring {
@@ -204,6 +242,8 @@ struct rw_fp_ring {
 	uint32_t tail;
 	uint32_t drops;
 	uint32_t seq;
+	uint32_t reader_use_seq;
+	struct rw_fp_reader_slot readers[RW_FP_MAX_READERS];
 	struct redwood_fp_event evts[RW_FP_EVT_RING_CAP];
 };
 
@@ -233,6 +273,14 @@ struct rw_fp_state {
 	uint16_t last_y_px;
 	uint16_t last_major_px;
 	uint16_t reserved_pad;
+
+	/* Opt-in SM8750 QTEE capability probe & SPI clock bracket telemetry (zero TZ SPI MMIO) */
+	bool     qtee_probed;
+	bool     qtee_smcinvoke_avail;
+	bool     qtee_shm_bridge_avail;
+	uint32_t spi_clk_refcnt;
+	uint32_t spi_clk_enable_count;
+	uint32_t spi_clk_disable_count;
 };
 
 /* ---- Pure-integer UFP geometry, ring & Phase F1 state machine API ---- */
@@ -241,10 +289,18 @@ bool rw_fp_ufp_hit_test(uint16_t x_px, uint16_t y_px, uint16_t major_px);
 void rw_fp_ring_reset(struct rw_fp_ring *r);
 void rw_fp_ring_push(struct rw_fp_ring *r, struct redwood_fp_event *ev);
 bool rw_fp_ring_pop(struct rw_fp_ring *r, struct redwood_fp_event *out);
+bool rw_fp_ring_has_pending_for_pid(struct rw_fp_ring *r, int32_t pid);
+bool rw_fp_ring_pop_for_pid(struct rw_fp_ring *r, int32_t pid, struct redwood_fp_event *out);
+void rw_fp_ring_release_pid(struct rw_fp_ring *r, int32_t pid);
 
 void rw_fp_state_reset(struct rw_fp_state *st);
 void rw_fp_fill_caps(struct redwood_fp_caps *caps);
 void rw_fp_fill_state(const struct rw_fp_state *st, struct redwood_fp_ioctl_state *out);
+void rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
+    struct redwood_fp_qtee_caps *out);
+int  rw_fp_spi_clk_ctrl(struct rw_fp_state *st, bool enable);
+void rw_fp_release_writer_cleanup(struct rw_fp_state *st, struct rw_fp_ring *ring,
+    const struct rw_fp_hw_ops *ops, void *ops_ctx, uint64_t now_ms, uint64_t ts_abs);
 
 int  rw_fp_power_ctrl(struct rw_fp_state *st, struct rw_fp_ring *ring,
     const struct rw_fp_hw_ops *ops, void *ops_ctx, bool enable,

@@ -90,7 +90,24 @@ struct rw_fp_caps_bio {
 	uint32_t sep_apple_pay_supported;
 	char     qsee_ta_name[32];
 };
-#define RW_FP_IOC_GET_CAPS_BIO _IOR('F', 1, struct rw_fp_caps_bio)
+struct rw_fp_qtee_caps_bio {
+	uint32_t abi_version;
+	uint32_t probed;
+	uint32_t smcinvoke_call_id;
+	uint32_t shm_bridge_create_id;
+	uint32_t qseecompat_apploader_uid;
+	uint32_t smcinvoke_avail;
+	uint32_t shm_bridge_avail;
+	uint32_t spi_clk_refcnt;
+	uint32_t spi_clk_enable_count;
+	uint32_t spi_clk_disable_count;
+	uint64_t dma_max_phys_addr;
+	uint32_t sep_apple_pay_supported;
+	uint32_t reserved[3];
+};
+_Static_assert(sizeof(struct rw_fp_qtee_caps_bio) == 64u, "rw_fp_qtee_caps_bio ABI must be 64 B");
+#define RW_FP_IOC_GET_CAPS_BIO      _IOR('F', 1, struct rw_fp_caps_bio)
+#define RW_FP_IOC_GET_QTEE_CAPS_BIO _IOR('F', 8, struct rw_fp_qtee_caps_bio)
 
 static uint64_t
 rw_bio_mono_ms(void)
@@ -159,6 +176,54 @@ rw_read_lockscreen_opt_in(void)
 }
 
 static bool
+rw_read_fp_f2_opt_in(void)
+{
+	char buf[32] = "";
+	int fd = open(RW_BIO_FP_F2_OPTIN_PATH, O_RDONLY);
+	if (fd < 0) return false;
+	ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+	close(fd);
+	if (n <= 0) return false;
+	buf[n] = '\0';
+	buf[strcspn(buf, "\r\n \t")] = '\0';
+	return (strcmp(buf, "1") == 0 || strcmp(buf, "on") == 0 || strcmp(buf, "true") == 0);
+}
+
+static bool
+rw_ufp_load_state_file(struct rw_bio_ufp_state *st)
+{
+	if (st == NULL) return false;
+	rw_bio_ufp_state_init(st);
+	if (!rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return false;
+	int fd = open(RW_BIO_UFP_STATE_PATH, O_RDONLY);
+	if (fd < 0) return true; /* fresh clean state on first run */
+	struct rw_bio_ufp_state tmp;
+	ssize_t n = read(fd, &tmp, sizeof(tmp));
+	close(fd);
+	if (n == (ssize_t)sizeof(tmp) && rw_bio_ufp_state_validate(&tmp)) {
+		*st = tmp;
+		return true;
+	}
+	return false;
+}
+
+static void
+rw_ufp_save_state_file(const struct rw_bio_ufp_state *st)
+{
+	if (st == NULL || !rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return;
+	rw_bio_ensure_dir_mobile();
+	int fd = open(RW_BIO_UFP_STATE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0) return;
+	(void)fchmod(fd, 0644);
+	if (geteuid() == 0) {
+		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
+	}
+	(void)write(fd, st, sizeof(*st));
+	(void)fsync(fd);
+	close(fd);
+}
+
+static bool
 rw_face_template_ready(void)
 {
 	struct rw_bio_face_store st;
@@ -166,16 +231,54 @@ rw_face_template_ready(void)
 }
 
 static bool
+rw_face_is_locked_out(void)
+{
+	struct rw_bio_face_store st;
+	return rw_bio_load_store_file(&st) == RW_BIO_FACE_OK && st.pose_count > 0 && st.locked_out != 0u;
+}
+
+static bool
+rw_ufp_is_locked_out(void)
+{
+	struct rw_bio_ufp_state st;
+	return rw_ufp_load_state_file(&st) && st.locked_out != 0u;
+}
+
+static bool
 rw_mode_ready(enum rw_bio_mode_kind m)
 {
+	bool face_ok = rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0;
+	bool ufp_ok = !rw_ufp_is_locked_out() && access("/dev/redwood-fp", R_OK) == 0;
 	if (m == RW_MODE_OFF) return false;
-	if (m == RW_MODE_FACE) return rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0;
-	if (m == RW_MODE_UFP) return access("/dev/redwood-fp", R_OK) == 0;
-	if (m == RW_MODE_BOTH) {
-		return (rw_face_template_ready() && access(REDWOOD_CAMERA_DEVICE, R_OK | W_OK) == 0) ||
-		       access("/dev/redwood-fp", R_OK) == 0;
-	}
+	if (m == RW_MODE_FACE) return face_ok;
+	if (m == RW_MODE_UFP) return ufp_ok;
+	if (m == RW_MODE_BOTH) return face_ok || ufp_ok;
 	return false;
+}
+
+static bool
+rw_mode_locked_out(enum rw_bio_mode_kind m)
+{
+	if (m == RW_MODE_FACE) return rw_face_is_locked_out();
+	if (m == RW_MODE_UFP) return rw_ufp_is_locked_out();
+	if (m == RW_MODE_BOTH) return rw_face_is_locked_out() && rw_ufp_is_locked_out();
+	return false;
+}
+
+static enum rw_bio_la_decision
+rw_eval_policy_gate(long policy, enum rw_bio_mode_kind *mode_out)
+{
+	enum rw_bio_mode_kind m = rw_read_active_mode();
+	if (mode_out != NULL) *mode_out = m;
+	struct rw_bio_la_policy_input pin;
+	memset(&pin, 0, sizeof(pin));
+	pin.proc_allowed = g_allowed_proc;
+	pin.policy = policy;
+	pin.mode_kind = (int)m;
+	pin.mode_ready = rw_mode_ready(m);
+	pin.sep_or_pay_restricted = false;
+	pin.local_locked_out = rw_mode_locked_out(m);
+	return rw_bio_la_policy_decide(&pin);
 }
 
 static int
@@ -189,10 +292,29 @@ rw_run_face_verify_inproc(float *score_out, uint32_t *locked_out)
 static void rw_bio_ui_set_pressing(uint64_t gen, enum rw_bio_mode_kind m);
 
 static int
-rw_run_ufp_wait(int timeout_sec, uint64_t ui_gen, enum rw_bio_mode_kind m)
+rw_run_ufp_wait(int timeout_sec, uint64_t ui_gen, enum rw_bio_mode_kind m, uint32_t *locked_out)
 {
+	struct rw_bio_ufp_state ust;
+	(void)rw_ufp_load_state_file(&ust);
+	if (ust.locked_out != 0u) {
+		if (locked_out != NULL) *locked_out = 1u;
+		return -1;
+	}
+
 	int fd = open("/dev/redwood-fp", O_RDONLY | O_NONBLOCK);
 	if (fd < 0) return -1;
+
+	/* Optional read-only QTEE capability audit when Phase F2 opt-in flag is explicitly armed */
+	if (rw_read_fp_f2_opt_in()) {
+		struct rw_fp_qtee_caps_bio qcaps;
+		memset(&qcaps, 0, sizeof(qcaps));
+		if (ioctl(fd, RW_FP_IOC_GET_QTEE_CAPS_BIO, &qcaps) == 0) {
+			rw_bio_log("redwood_bio[%s]: F2 QTEE probe smc=%u shm=%u uid=0x%x sep_pay=%u\n",
+			    g_proc, qcaps.smcinvoke_avail, qcaps.shm_bridge_avail,
+			    qcaps.qseecompat_apploader_uid, qcaps.sep_apple_pay_supported);
+		}
+	}
+
 	uint8_t ev[64];
 	/* Security: drain any stale pre-existing ring events so an earlier touch never auto-approves */
 	for (int d = 0; d < 128; d++) {
@@ -201,30 +323,41 @@ rw_run_ufp_wait(int timeout_sec, uint64_t ui_gen, enum rw_bio_mode_kind m)
 	/* Note: /dev/redwood-fp uses eno_select; non-blocking read() also advances rw_fp_poll_tick() */
 	int ok = -1;
 	bool pressed_notified = false;
+	bool saw_hbm_timeout = false;
 	int steps = (timeout_sec > 0 ? timeout_sec : 1) * 25; /* 40 ms cadence */
-	for (int t = 0; t < steps && ok != 0; t++) {
+	for (int t = 0; t < steps && ok != 0 && !saw_hbm_timeout; t++) {
 		for (int b = 0; b < 16; b++) {
 			ssize_t n = read(fd, ev, sizeof(ev));
 			if (n != (ssize_t)sizeof(ev)) break;
 			uint32_t magic = (uint32_t)ev[0] | ((uint32_t)ev[1] << 8) |
 			                 ((uint32_t)ev[2] << 16) | ((uint32_t)ev[3] << 24);
 			uint16_t etype = (uint16_t)(ev[6] | ((uint16_t)ev[7] << 8));
-			if (magic == 0x52574650u && etype == 1u && !pressed_notified) {
-				/* RW_FP_EVT_FINGER_DOWN: highlight optical illumination ring + tactile press haptic */
+			if (magic != 0x52574650u) continue;
+			if ((etype == 1u || etype == 4u) && !pressed_notified) {
+				/* RW_FP_EVT_FINGER_DOWN(1) / RW_FP_EVT_HBM_ON(4): optical pressing HUD + haptic */
 				pressed_notified = true;
 				if (ui_gen != 0ULL) {
 					rw_bio_ui_set_pressing(ui_gen, m);
 				}
-			} else if (magic == 0x52574650u && etype == 2u) {
-				/* RW_FP_EVT_FINGER_HOLD (>=80ms dwell inside optical circle) */
+			} else if (etype == 6u) {
+				/* RW_FP_EVT_HBM_TIMEOUT(6): OLED anti-burn-in 1500ms cutoff halted capture */
+				saw_hbm_timeout = true;
+				break;
+			} else if (etype == 2u) {
+				/* RW_FP_EVT_FINGER_HOLD(2): >=80ms dwell inside optical circle */
 				ok = 0;
 				break;
 			}
 		}
-		if (ok == 0) break;
+		if (ok == 0 || saw_hbm_timeout) break;
 		usleep(40000);
 	}
 	close(fd);
+	rw_bio_ufp_state_record_attempt(&ust, ok == 0, saw_hbm_timeout);
+	rw_ufp_save_state_file(&ust);
+	if (locked_out != NULL && ust.locked_out != 0u) {
+		*locked_out = 1u;
+	}
 	return ok;
 }
 
@@ -232,10 +365,19 @@ static BOOL (*orig_can_eval)(id, SEL, long, NSError *__autoreleasing *);
 static BOOL
 hook_can_eval(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
 {
-	enum rw_bio_mode_kind m = rw_read_active_mode();
-	if (g_allowed_proc && (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) && rw_mode_ready(m)) {
+	enum rw_bio_mode_kind m = RW_MODE_OFF;
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
 		if (error != NULL) *error = nil;
 		return YES;
+	}
+	if (dec == RW_BIO_LA_DENY_LOCKOUT) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+			                             code:RW_LA_ERR_LOCKOUT
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric lockout active" }];
+		}
+		return NO;
 	}
 	return orig_can_eval(self, _cmd, policy, error);
 }
@@ -244,10 +386,19 @@ static BOOL (*orig_can_eval_core)(id, SEL, long, NSError *__autoreleasing *);
 static BOOL
 hook_can_eval_core(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
 {
-	enum rw_bio_mode_kind m = rw_read_active_mode();
-	if (g_allowed_proc && (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) && rw_mode_ready(m)) {
+	enum rw_bio_mode_kind m = RW_MODE_OFF;
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
 		if (error != NULL) *error = nil;
 		return YES;
+	}
+	if (dec == RW_BIO_LA_DENY_LOCKOUT) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+			                             code:RW_LA_ERR_LOCKOUT
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric lockout active" }];
+		}
+		return NO;
 	}
 	return orig_can_eval_core(self, _cmd, policy, error);
 }
@@ -257,7 +408,7 @@ static long
 hook_biometry_type(id self, SEL _cmd)
 {
 	enum rw_bio_mode_kind m = rw_read_active_mode();
-	if (g_allowed_proc && rw_mode_ready(m)) {
+	if (g_allowed_proc && (rw_mode_ready(m) || rw_mode_locked_out(m))) {
 		return (m == RW_MODE_UFP) ? RW_LA_BIOMETRY_TOUCHID : RW_LA_BIOMETRY_FACEID;
 	}
 	return orig_biometry_type(self, _cmd);
@@ -887,13 +1038,17 @@ rw_eval_local_auth_sync(enum rw_bio_mode_kind m, float *score_out, uint32_t *loc
 	if (m == RW_MODE_FACE) {
 		ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
 	} else if (m == RW_MODE_UFP) {
-		ok = rw_run_ufp_wait(5, ui_gen, m);
+		ok = rw_run_ufp_wait(5, ui_gen, m, &locked);
 	} else if (m == RW_MODE_BOTH) {
 		if (rw_face_template_ready()) {
 			ok = (rw_run_face_verify_inproc(&score, &locked) == RW_BIO_FACE_OK) ? 0 : -1;
 		}
-		if (ok != 0) {
-			ok = rw_run_ufp_wait(4, ui_gen, m);
+		if (ok != 0 && !rw_ufp_is_locked_out()) {
+			uint32_t ufp_lk = 0u;
+			ok = rw_run_ufp_wait(4, ui_gen, m, &ufp_lk);
+			if (ok != 0 && ufp_lk != 0u && rw_face_is_locked_out()) {
+				locked = 1u;
+			}
 		}
 	}
 	rw_bio_ui_end(ui_gen, m, ok == 0);
@@ -926,10 +1081,17 @@ static id (*orig_eval_opts_sync)(id, SEL, long, id, NSError *__autoreleasing *);
 static id
 hook_eval_opts_sync(id self, SEL _cmd, long policy, id options, NSError *__autoreleasing *error)
 {
-	enum rw_bio_mode_kind m = rw_read_active_mode();
-	if (g_allowed_proc &&
-	    (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) &&
-	    rw_mode_ready(m)) {
+	enum rw_bio_mode_kind m = RW_MODE_OFF;
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	if (dec == RW_BIO_LA_DENY_LOCKOUT) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+			                             code:RW_LA_ERR_LOCKOUT
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric lockout active" }];
+		}
+		return nil;
+	}
+	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
 		float score = 0.0f;
 		uint32_t locked = 0;
 		int ok = rw_eval_local_auth_sync(m, &score, &locked);
@@ -951,10 +1113,16 @@ static void (*orig_eval_reason)(id, SEL, long, id, void (^)(BOOL, NSError *));
 static void
 hook_eval_reason(id self, SEL _cmd, long policy, id reason, void (^reply)(BOOL, NSError *))
 {
-	enum rw_bio_mode_kind m = rw_read_active_mode();
-	if (g_allowed_proc && reply != nil &&
-	    (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) &&
-	    rw_mode_ready(m)) {
+	enum rw_bio_mode_kind m = RW_MODE_OFF;
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	if (reply != nil && dec == RW_BIO_LA_DENY_LOCKOUT) {
+		NSError *err = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+		                                   code:RW_LA_ERR_LOCKOUT
+		                               userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric lockout active" }];
+		reply(NO, err);
+		return;
+	}
+	if (reply != nil && dec == RW_BIO_LA_ALLOW_LOCAL) {
 		rw_dispatch_local_auth(m, reply);
 		return;
 	}
@@ -965,10 +1133,16 @@ static void (*orig_eval_opts)(id, SEL, long, id, void (^)(NSDictionary *, NSErro
 static void
 hook_eval_opts(id self, SEL _cmd, long policy, id options, void (^reply)(NSDictionary *, NSError *))
 {
-	enum rw_bio_mode_kind m = rw_read_active_mode();
-	if (g_allowed_proc && reply != nil &&
-	    (policy == RW_LA_POLICY_BIOMETRICS || policy == RW_LA_POLICY_OWNER_AUTH) &&
-	    rw_mode_ready(m)) {
+	enum rw_bio_mode_kind m = RW_MODE_OFF;
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	if (reply != nil && dec == RW_BIO_LA_DENY_LOCKOUT) {
+		NSError *err = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+		                                   code:RW_LA_ERR_LOCKOUT
+		                               userInfo:@{ NSLocalizedDescriptionKey: @"Local biometric lockout active" }];
+		reply(nil, err);
+		return;
+	}
+	if (reply != nil && dec == RW_BIO_LA_ALLOW_LOCAL) {
 		rw_dispatch_local_auth(m, ^(BOOL ok, NSError *err) {
 			reply(ok ? @{} : nil, err);
 		});
