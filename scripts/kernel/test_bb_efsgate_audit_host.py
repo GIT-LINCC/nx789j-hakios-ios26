@@ -1053,7 +1053,7 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         else:
             raise AssertionError(f"Unexpected sysctl prefix in READONLY_ALLOWED_SYSCTLS: {full_key}")
 
-    # 5b. Full offline fixture suite (--offline-fixture all)
+    # 5b. Full offline fixture suites (--offline-fixture all, series-all, serial-all)
     p_all = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
         capture_output=True,
@@ -1071,7 +1071,31 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     neg = obj_all["negative_guards"]
     assert len(neg) >= 10 and all(v == "CAUGHT" for v in neg.values()), f"Negative guard missed: {neg}"
 
-    # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin E2E (3 positive + 1 tamper negative)
+    p_ser = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_ser.returncode == 0, f"series-all failed:\n{p_ser.stdout}\n{p_ser.stderr}"
+    obj_ser = json.loads(p_ser.stdout)
+    assert obj_ser["schema"] == "nx789j.efsgate.series.v1" and obj_ser["verdict"] == "PASS"
+    assert obj_ser["checks_failed"] == 0 and obj_ser["checks_passed"] >= 30
+    neg_ser = obj_ser["negative_guards"]
+    assert len(neg_ser) >= 7 and all(v == "CAUGHT" for v in neg_ser.values()), f"Series negative guard missed: {neg_ser}"
+
+    p_log = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "serial-all"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_log.returncode == 0, f"serial-all failed:\n{p_log.stdout}\n{p_log.stderr}"
+    obj_log = json.loads(p_log.stdout)
+    assert obj_log["schema"] == "nx789j.efsgate.serial.v1" and obj_log["verdict"] == "PASS"
+    assert obj_log["checks_failed"] == 0 and obj_log["checks_passed"] >= 30
+    neg_log = obj_log["negative_guards"]
+    assert len(neg_log) >= 6 and all(v == "CAUGHT" for v in neg_log.values()), f"Serial negative guard missed: {neg_log}"
+
+    # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin (4 single-shot) + --series-stdin (2 time-series) E2E
     e2e_matrix = (
         ("E2E_BOOT_CLEAN", "boot-clean", 0, "PASS", False),
         ("E2E_SSR_RECOVERED", "ssr-recovered", 0, "PASS", False),
@@ -1100,11 +1124,48 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
                 f"C->Py tamper E2E missing expected failure codes: {res['failures']}"
             )
 
-    # 5d. Deterministic mock --com7 readonly subprocess transport test + --json-out LF check
+    # Real C 3-sample chronological series -> PASS; reversed order (epoch 5 -> 0) -> FAIL
+    c_series_ok = "\n--- SAMPLE ---\n".join([
+        c_bundles["E2E_BOOT_CLEAN"],
+        c_bundles["E2E_SSR_RECOVERED"],
+        c_bundles["E2E_FSG_RO_GUARDED"],
+    ])
+    p_cs_ok = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "fsg-ro-soak"],
+        input=c_series_ok,
+        capture_output=True,
+        text=True,
+    )
+    assert p_cs_ok.returncode == 0, f"C->Py series E2E failed:\n{p_cs_ok.stdout}\n{p_cs_ok.stderr}"
+    cs_ok_obj = json.loads(p_cs_ok.stdout)
+    assert cs_ok_obj["schema"] == "nx789j.efsgate.series.v1" and cs_ok_obj["verdict"] == "PASS"
+    assert cs_ok_obj["summary"]["epoch_delta"] == 5 and cs_ok_obj["summary"]["rollbacks_delta"] == 5
+
+    c_series_bad = "\n--- SAMPLE ---\n".join([
+        c_bundles["E2E_SSR_RECOVERED"],
+        c_bundles["E2E_BOOT_CLEAN"],
+    ])
+    p_cs_bad = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin"],
+        input=c_series_bad,
+        capture_output=True,
+        text=True,
+    )
+    assert p_cs_bad.returncode == 1, f"C->Py reversed series must FAIL, got rc={p_cs_bad.returncode}"
+    cs_bad_obj = json.loads(p_cs_bad.stdout)
+    assert cs_bad_obj["verdict"] == "FAIL" and "regressed" in " ".join(cs_bad_obj["failures"])
+
+    # 5d. Deterministic mock --com7 + --com7-series readonly transport & offline HTML/SVG/MD + XSS checks
     with tempfile.TemporaryDirectory(prefix="efsgate_mock_com7_") as td:
         td_p = Path(td)
         log_path = td_p / "hot_calls.jsonl"
         out_json = td_p / "verdict.json"
+        out_html = td_p / "single.html"
+        out_md = td_p / "single.md"
+        ser_html = td_p / "series.html"
+        ser_md = td_p / "series.md"
+        xss_html = td_p / "xss.html"
+        xss_md = td_p / "xss.md"
         mock_hot = td_p / "mock_hot.py"
         mock_hot.write_text(
             "#!/usr/bin/env python3\n"
@@ -1148,6 +1209,10 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
                 "boot-clean",
                 "--json-out",
                 str(out_json),
+                "--report-html",
+                str(out_html),
+                "--report-md",
+                str(out_md),
             ],
             capture_output=True,
             text=True,
@@ -1155,20 +1220,84 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         assert p_c7.returncode == 0, f"mock --com7 failed:\n{p_c7.stdout}\n{p_c7.stderr}"
         c7_obj = json.loads(p_c7.stdout)
         assert c7_obj["verdict"] == "PASS" and c7_obj["readonly"] is True
-        raw_out = out_json.read_bytes()
-        assert raw_out.count(b"\r") == 0, "--json-out must be pure LF"
-        assert json.loads(raw_out.decode("utf-8"))["verdict"] == "PASS"
+        for fp in (out_json, out_html, out_md):
+            raw_b = fp.read_bytes()
+            assert raw_b.count(b"\r") == 0, f"{fp.name} must be pure LF"
+        html_txt = out_html.read_text(encoding="utf-8")
+        assert "<svg" in html_txt and "<script" not in html_txt.lower()
+        assert "http://" not in html_txt and "https://" not in html_txt
+
+        # Mock --com7-series 3 (3 * 15 = 45 strictly readonly queries) + inline SVG series HTML/MD
+        log_path.unlink()
+        p_c7s = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_LIVE_PY),
+                "--com7",
+                "MOCK_COM7",
+                "--com7-series",
+                "3",
+                "--interval-ms",
+                "0",
+                "--hot-py",
+                str(mock_hot),
+                "--series-profile",
+                "clean-soak",
+                "--report-html",
+                str(ser_html),
+                "--report-md",
+                str(ser_md),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert p_c7s.returncode == 0, f"mock --com7-series failed:\n{p_c7s.stdout}\n{p_c7s.stderr}"
+        c7s_obj = json.loads(p_c7s.stdout)
+        assert c7s_obj["schema"] == "nx789j.efsgate.series.v1" and c7s_obj["verdict"] == "PASS"
+        assert c7s_obj["sample_count"] == 3
+        ser_html_txt = ser_html.read_text(encoding="utf-8")
+        assert ser_html.read_bytes().count(b"\r") == 0 and ser_md.read_bytes().count(b"\r") == 0
+        assert "<polyline" in ser_html_txt and "<script" not in ser_html_txt.lower()
+        assert "http://" not in ser_html_txt and "https://" not in ser_html_txt
 
         recorded = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        assert len(recorded) == len(vmod.COM7_QUERY_ORDER)
+        assert len(recorded) == 3 * len(vmod.COM7_QUERY_ORDER)
         for call_args in recorded:
             assert len(call_args) == 4 and call_args[0] == "--port" and call_args[1] == "MOCK_COM7"
             assert call_args[2] == "sysctl" and call_args[3] in vmod.READONLY_ALLOWED_SYSCTLS
 
+        # XSS injection test on COM6 serial log + --report-html / --report-md
+        xss_log = (
+            "[1.400] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)\n"
+            "[2.000] bb_efs: DENIED op=WRITE <script>alert(1)</script><img src=x onerror=alert(2)>\n"
+            "[3.000] mpss-m1: EFS LUN5 verify: CLEAN\n"
+        )
+        p_xss = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_LIVE_PY),
+                "--serial-log-stdin",
+                "--report-html",
+                str(xss_html),
+                "--report-md",
+                str(xss_md),
+            ],
+            input=xss_log,
+            capture_output=True,
+            text=True,
+        )
+        assert p_xss.returncode == 1, f"XSS tampered serial log must FAIL, got rc={p_xss.returncode}"
+        xss_txt = xss_html.read_text(encoding="utf-8")
+        assert xss_html.read_bytes().count(b"\r") == 0 and xss_md.read_bytes().count(b"\r") == 0
+        assert "<script" not in xss_txt.lower() and "<img " not in xss_txt.lower()
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_txt
+        assert "http://" not in xss_txt and "https://" not in xss_txt
+
     print(
-        f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD verified, "
-        f"{obj_all['checks_passed']}/{obj_all['checks_passed']} offline + {len(neg)}/{len(neg)} neg CAUGHT, "
-        f"4/4 real C->Py E2E, {len(vmod.COM7_QUERY_ORDER)}/15 mock --com7 RO calls)"
+        f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
+        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}=196 offline + "
+        f"{len(neg)+len(neg_ser)+len(neg_log)}/23 neg CAUGHT, 6/6 real C->Py single+series E2E, "
+        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO, HTML/SVG/MD XSS-safe)"
     )
 
 

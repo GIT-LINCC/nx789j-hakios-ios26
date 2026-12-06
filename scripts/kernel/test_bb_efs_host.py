@@ -28,7 +28,25 @@ LOADER_C = REPO / "loader/loader.c"
 THIS_PY = Path(__file__).resolve()
 
 XNU_BASE = Path("/root/hakios-nx789j")
-XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+_SYSOPT_XNU_OBJ = Path("/root/hakios-nx789j-sysopt/build/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837")
+_LEGACY_XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+
+
+def _select_xnu_obj() -> Path:
+    env_override = os.environ.get("HAKIOS_XNU_OBJ")
+    if env_override:
+        p = Path(env_override)
+        if p.is_dir():
+            return p
+    for cand in (_SYSOPT_XNU_OBJ, _LEGACY_XNU_OBJ):
+        if (cand / "mach.development.bcm2837").is_file() and (
+            cand / "bsd/DEVELOPMENT/redwood_ufs.o.json"
+        ).is_file():
+            return cand
+    return _LEGACY_XNU_OBJ
+
+
+XNU_OBJ = _select_xnu_obj()
 IS_LINUX_XNU = XNU_OBJ.is_dir()
 
 OWNED_FILES = (EFS_H, EFS_C, UFS_C, LOADER_C, THIS_PY)
