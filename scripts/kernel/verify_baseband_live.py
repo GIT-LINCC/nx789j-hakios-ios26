@@ -47,6 +47,7 @@ from typing import Any, Callable
 VERIFY_SCHEMA = "nx789j.baseband.verify.v1"
 SERIES_SCHEMA = "nx789j.baseband.series.v1"
 SERIAL_SCHEMA = "nx789j.baseband.serial.v1"
+DIFF_SCHEMA = "nx789j.baseband.diff.v1"
 
 ALLOWED_SYSCTL_KEYS = frozenset(
     {
@@ -1201,6 +1202,254 @@ def _render_serial_svg(milestones: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _extract_ipa_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+    schema = str(payload.get("schema", ""))
+    src = payload.get("latest") if schema == SERIES_SCHEMA and isinstance(payload.get("latest"), dict) else payload
+    ipa = src.get("ipa", {}) if isinstance(src.get("ipa"), dict) else {}
+    tx_pkts = _nested_int(ipa, "traffic", "tx_pkts")
+    rx_pkts = _nested_int(ipa, "traffic", "rx_pkts")
+    tx_drops = _nested_int(ipa, "traffic", "tx_drops")
+    rx_drops = _nested_int(ipa, "traffic", "rx_drops")
+    mc_hit = _nested_int(ipa, "w6", "rx_mbuf_hits")
+    mc_mis = _nested_int(ipa, "w6", "rx_mbuf_misses")
+    rb_sub = _nested_int(ipa, "w7", "rx_batch_submits")
+    rb_mul = _nested_int(ipa, "w7", "rx_batch_multi")
+    ul_batches = _nested_int(ipa, "w8", "ul_batches")
+    ul_db_saved = _nested_int(ipa, "w8", "ul_db_saved")
+    volte_imm = _nested_int(ipa, "w8", "volte_imm")
+    return {
+        "tx_pkts": tx_pkts,
+        "rx_pkts": rx_pkts,
+        "tx_drops": tx_drops,
+        "rx_drops": rx_drops,
+        "ul_batches": ul_batches,
+        "ul_db_saved": ul_db_saved,
+        "ul_db_save_pct": round(100.0 * ul_db_saved / max(1, tx_pkts), 1),
+        "rx_cache_hit_pct": round(100.0 * mc_hit / max(1, mc_hit + mc_mis), 1) if (mc_hit + mc_mis) > 0 else 100.0,
+        "rx_multi_batch_pct": round(100.0 * rb_mul / max(1, rb_sub), 1) if rb_sub > 0 else 0.0,
+        "volte_imm": volte_imm,
+        "pdp1_wake_lat_max_ms": _nested_int(ipa, "w7", "pdp1_wake_lat_max_ms"),
+        "pdp1_gap_max_ms": _nested_int(ipa, "gsi_irq", "pdp1_gap_max_ms"),
+        "pdp1_gaps_gt60ms": _nested_int(ipa, "gsi_irq", "pdp1_gaps_gt60ms"),
+        "gsi_irq_storm": _nested_int(ipa, "gsi_irq", "storm"),
+        "gsi_err_log": _nested_int(ipa, "irq", "gsi_err_log"),
+    }
+
+
+def compare_verdicts(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]:
+    """Strictly read-only cross-wave baseband regression comparator (nx789j.baseband.diff.v1)."""
+    regressions: list[str] = []
+    improvements: list[str] = []
+    warnings: list[str] = []
+    metrics: list[dict[str, Any]] = []
+
+    base_schema = str(base.get("schema") or "")
+    cand_schema = str(cand.get("schema") or "")
+    base_status = str(base.get("status") or base.get("verdict") or "UNKNOWN").upper()
+    cand_status = str(cand.get("status") or cand.get("verdict") or "UNKNOWN").upper()
+
+    readonly_ok = cand.get("readonly") is not False
+    lun5_touched = bool(cand.get("lun5_touched", False))
+    zero_pii_ok = cand.get("zero_pii_ok") is not False
+
+    if not readonly_ok:
+        regressions.append("diff_safety_non_readonly_candidate")
+    if lun5_touched:
+        regressions.append("diff_safety_lun5_write_violation")
+    if not zero_pii_ok:
+        regressions.append("diff_safety_pii_leak_detected")
+
+    supported = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    if base_schema not in supported or cand_schema not in supported:
+        regressions.append(f"diff_unsupported_schema(base={base_schema},cand={cand_schema})")
+    elif base_schema != cand_schema:
+        regressions.append(f"diff_schema_mismatch(base={base_schema},cand={cand_schema})")
+
+    if base_status == "PASS" and cand_status != "PASS":
+        regressions.append(f"diff_verdict_regressed({base_status}->{cand_status})")
+    elif cand_status != "PASS":
+        regressions.append(f"diff_candidate_not_passing(status={cand_status})")
+
+    def add_metric(
+        name: str,
+        bval: float | int,
+        cval: float | int,
+        unit: str,
+        outcome: str,
+    ) -> None:
+        delta = round(float(cval) - float(bval), 2) if isinstance(bval, float) or isinstance(cval, float) else int(cval) - int(bval)
+        metrics.append(
+            {
+                "name": name,
+                "base": bval,
+                "cand": cval,
+                "delta": delta,
+                "unit": unit,
+                "outcome": outcome,
+            }
+        )
+
+    if base_schema == cand_schema and base_schema in (VERIFY_SCHEMA, SERIES_SCHEMA):
+        bm = _extract_ipa_metrics(base)
+        cm = _extract_ipa_metrics(cand)
+
+        # 1. UL doorbell coalescing savings
+        ul_reg = (bm["ul_batches"] > 0 and cm["ul_batches"] == 0) or (
+            bm["ul_db_save_pct"] > 0.0 and cm["ul_db_save_pct"] < bm["ul_db_save_pct"] - 10.0
+        )
+        ul_imp = (cm["ul_db_save_pct"] >= bm["ul_db_save_pct"] + 2.0) and not ul_reg
+        add_metric("ul_db_save_pct", bm["ul_db_save_pct"], cm["ul_db_save_pct"], "%", "REGRESSED" if ul_reg else ("IMPROVED" if ul_imp else "UNCHANGED"))
+        if ul_reg:
+            regressions.append(f"diff_ul_batch_savings_regressed({bm['ul_db_save_pct']}%->{cm['ul_db_save_pct']}%,ub={bm['ul_batches']}->{cm['ul_batches']})")
+        elif ul_imp:
+            improvements.append(f"ul_db_save_pct_improved({bm['ul_db_save_pct']}%->{cm['ul_db_save_pct']}%)")
+
+        # 2. RX mbuf cache hit rate
+        rc_reg = bm["rx_cache_hit_pct"] > 0.0 and cm["rx_cache_hit_pct"] < bm["rx_cache_hit_pct"] - 5.0
+        rc_imp = cm["rx_cache_hit_pct"] >= bm["rx_cache_hit_pct"] + 2.0
+        add_metric("rx_cache_hit_pct", bm["rx_cache_hit_pct"], cm["rx_cache_hit_pct"], "%", "REGRESSED" if rc_reg else ("IMPROVED" if rc_imp else "UNCHANGED"))
+        if rc_reg:
+            regressions.append(f"diff_rx_cache_hit_regressed({bm['rx_cache_hit_pct']}%->{cm['rx_cache_hit_pct']}%)")
+        elif rc_imp:
+            improvements.append(f"rx_cache_hit_improved({bm['rx_cache_hit_pct']}%->{cm['rx_cache_hit_pct']}%)")
+
+        # 3. RX multi-packet ifnet_input_extended ratio
+        rb_reg = bm["rx_multi_batch_pct"] > 0.0 and cm["rx_multi_batch_pct"] < bm["rx_multi_batch_pct"] - 10.0
+        rb_imp = cm["rx_multi_batch_pct"] >= bm["rx_multi_batch_pct"] + 3.0
+        add_metric("rx_multi_batch_pct", bm["rx_multi_batch_pct"], cm["rx_multi_batch_pct"], "%", "REGRESSED" if rb_reg else ("IMPROVED" if rb_imp else "UNCHANGED"))
+        if rb_reg:
+            regressions.append(f"diff_rx_batch_ratio_regressed({bm['rx_multi_batch_pct']}%->{cm['rx_multi_batch_pct']}%)")
+        elif rb_imp:
+            improvements.append(f"rx_multi_batch_improved({bm['rx_multi_batch_pct']}%->{cm['rx_multi_batch_pct']}%)")
+
+        # 4. VoLTE pdp_ip1 dark wake latency (lower is better)
+        wl_reg = (cm["pdp1_wake_lat_max_ms"] > bm["pdp1_wake_lat_max_ms"] + 20) or (
+            bm["pdp1_wake_lat_max_ms"] <= 100 and cm["pdp1_wake_lat_max_ms"] > 100
+        )
+        wl_imp = bm["pdp1_wake_lat_max_ms"] > 0 and cm["pdp1_wake_lat_max_ms"] <= bm["pdp1_wake_lat_max_ms"] - 2
+        add_metric("pdp1_wake_lat_max_ms", bm["pdp1_wake_lat_max_ms"], cm["pdp1_wake_lat_max_ms"], "ms", "REGRESSED" if wl_reg else ("IMPROVED" if wl_imp else "UNCHANGED"))
+        if wl_reg:
+            regressions.append(f"diff_volte_wake_latency_regressed({bm['pdp1_wake_lat_max_ms']}ms->{cm['pdp1_wake_lat_max_ms']}ms)")
+        elif wl_imp:
+            improvements.append(f"volte_wake_latency_improved({bm['pdp1_wake_lat_max_ms']}ms->{cm['pdp1_wake_lat_max_ms']}ms)")
+
+        # 5. VoLTE >60ms jitter gaps (lower is better)
+        jg_reg = cm["pdp1_gaps_gt60ms"] > bm["pdp1_gaps_gt60ms"]
+        jg_imp = cm["pdp1_gaps_gt60ms"] < bm["pdp1_gaps_gt60ms"]
+        add_metric("pdp1_gaps_gt60ms", bm["pdp1_gaps_gt60ms"], cm["pdp1_gaps_gt60ms"], "gaps", "REGRESSED" if jg_reg else ("IMPROVED" if jg_imp else "UNCHANGED"))
+        if jg_reg:
+            regressions.append(f"diff_volte_jitter_gt60ms_increased({bm['pdp1_gaps_gt60ms']}->{cm['pdp1_gaps_gt60ms']})")
+        elif jg_imp:
+            improvements.append(f"volte_jitter_gt60ms_reduced({bm['pdp1_gaps_gt60ms']}->{cm['pdp1_gaps_gt60ms']})")
+
+        # 6. GSI IRQ storm / error log / packet drops
+        if cm["gsi_irq_storm"] > bm["gsi_irq_storm"] or cm["gsi_irq_storm"] != 0:
+            regressions.append(f"diff_gsi_irq_storm_regression({bm['gsi_irq_storm']}->{cm['gsi_irq_storm']})")
+        if cm["gsi_err_log"] != 0:
+            regressions.append(f"diff_gsi_err_log_nonzero(0x{cm['gsi_err_log']:x})")
+        drop_b = bm["tx_drops"] + bm["rx_drops"]
+        drop_c = cm["tx_drops"] + cm["rx_drops"]
+        dr_reg = drop_c > drop_b + 5
+        add_metric("total_drops", drop_b, drop_c, "pkts", "REGRESSED" if dr_reg else ("IMPROVED" if drop_c < drop_b else "UNCHANGED"))
+        if dr_reg:
+            regressions.append(f"diff_dataplane_drops_regressed({drop_b}->{drop_c})")
+
+        # 7. Series-specific invariants
+        if base_schema == SERIES_SCHEMA:
+            if base.get("monotonic_ok", True) and not cand.get("monotonic_ok", True):
+                regressions.append("diff_series_monotonicity_lost")
+            if base.get("dsds_stable_ok", True) and not cand.get("dsds_stable_ok", True):
+                regressions.append("diff_series_dsds_stability_lost")
+            if base.get("volte_jitter_ok", True) and not cand.get("volte_jitter_ok", True):
+                regressions.append("diff_series_volte_jitter_lost")
+
+    elif base_schema == cand_schema and base_schema == SERIAL_SCHEMA:
+        bp = len(base.get("phases_seen") or [])
+        cp = len(cand.get("phases_seen") or [])
+        add_metric("ipa_boot_phases", bp, cp, "/7", "REGRESSED" if cp < bp else ("IMPROVED" if cp > bp else "UNCHANGED"))
+        if base.get("hw_start_ok") and not cand.get("hw_start_ok"):
+            regressions.append("diff_serial_hw_start_ok_lost")
+        if cp < bp:
+            regressions.append(f"diff_serial_phases_regressed({bp}->{cp})")
+        if int(base.get("data_ready_count", 0)) > 0 and int(cand.get("data_ready_count", 0)) == 0:
+            regressions.append("diff_serial_data_ready_lost")
+
+        for key, err_code in (
+            ("gsi_irq_storm_count", "diff_serial_gsi_storm_increased"),
+            ("hw_err_count", "diff_serial_hw_err_increased"),
+            ("smmu_fault_count", "diff_serial_smmu_fault_increased"),
+            ("ssr_count", "diff_serial_ssr_count_increased"),
+            ("dsds_004b_drops", "diff_serial_dsds_004b_drops_increased"),
+        ):
+            bv = int(base.get(key, 0))
+            cv = int(cand.get(key, 0))
+            add_metric(key, bv, cv, "cnt", "REGRESSED" if cv > bv else ("IMPROVED" if cv < bv else "UNCHANGED"))
+            if cv > bv:
+                regressions.append(f"{err_code}({bv}->{cv})")
+
+        bw = int(base.get("pdp1_wake_max_ms", 0))
+        cw = int(cand.get("pdp1_wake_max_ms", 0))
+        wl_reg = cw > bw + 20
+        wl_imp = bw > 0 and cw <= bw - 2
+        add_metric("pdp1_wake_max_ms", bw, cw, "ms", "REGRESSED" if wl_reg else ("IMPROVED" if wl_imp else "UNCHANGED"))
+        if wl_reg:
+            regressions.append(f"diff_serial_pdp1_wake_latency_regressed({bw}ms->{cw}ms)")
+        elif wl_imp:
+            improvements.append(f"serial_pdp1_wake_latency_improved({bw}ms->{cw}ms)")
+
+    overall_pass = len(regressions) == 0
+    return {
+        "schema": DIFF_SCHEMA,
+        "status": "PASS" if overall_pass else "FAIL",
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "readonly": readonly_ok,
+        "lun5_touched": lun5_touched,
+        "zero_pii_ok": zero_pii_ok,
+        "base_schema": base_schema,
+        "cand_schema": cand_schema,
+        "base_status": base_status,
+        "cand_status": cand_status,
+        "metrics": metrics,
+        "improvements": improvements,
+        "regressions": regressions,
+        "blocking_reasons": regressions,
+        "errors": regressions,
+        "warnings": warnings,
+    }
+
+
+def _render_diff_svg(metrics: list[dict[str, Any]]) -> str:
+    w, row_h = 760, 40
+    if not metrics:
+        return (
+            f'<svg viewBox="0 0 {w} 120" width="100%" role="img" aria-label="No diff metrics">'
+            f'<rect width="{w}" height="120" rx="10" fill="#0f172a"/>'
+            f'<text x="380" y="64" text-anchor="middle" fill="#94a3b8" font-size="13">No comparable metrics</text></svg>'
+        )
+    h = 30 + len(metrics) * row_h
+    lines: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Cross-Wave Baseband Regression Diff">',
+        f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a" stroke="#1e293b"/>',
+    ]
+    for i, m in enumerate(metrics):
+        y = 18 + i * row_h
+        bv = float(m.get("base", 0))
+        cv = float(m.get("cand", 0))
+        scale = max(1.0, abs(bv), abs(cv), 100.0 if m.get("unit") == "%" else 1.0)
+        bw = 360.0 * max(0.0, bv) / scale
+        cw = 360.0 * max(0.0, cv) / scale
+        oc = str(m.get("outcome", "UNCHANGED"))
+        ccol = "#f87171" if oc == "REGRESSED" else ("#34d399" if oc == "IMPROVED" else "#38bdf8")
+        lines.append(f'<text x="14" y="{y + 18}" fill="#cbd5e1" font-size="11">{_esc(m.get("name"))}</text>')
+        lines.append(f'<rect x="190" y="{y + 3}" width="{bw:.1f}" height="10" rx="3" fill="#475569"/>')
+        lines.append(f'<rect x="190" y="{y + 16}" width="{cw:.1f}" height="10" rx="3" fill="{ccol}"/>')
+        val_txt = f"{m.get('base')} -> {m.get('cand')} {m.get('unit')} ({oc})"
+        lines.append(f'<text x="562" y="{y + 18}" fill="#f8fafc" font-size="11">{_esc(val_txt)}</text>')
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
 def _render_series_svg(timeline: list[dict[str, Any]]) -> str:
     w, h = 760, 220
     pl, pr, pt, pb = 54, 24, 24, 34
@@ -1319,6 +1568,8 @@ def render_report_html(payload: dict[str, Any]) -> str:
         svg_block = _render_series_svg(payload.get("timeline", []))
     elif schema == SERIAL_SCHEMA and "milestones" in payload:
         svg_block = _render_serial_svg(payload.get("milestones", []))
+    elif schema == DIFF_SCHEMA and "metrics" in payload:
+        svg_block = _render_diff_svg(payload.get("metrics", []))
     else:
         lat_pct = max(0.0, min(100.0, 100.0 - (p1_lat / 5.0)))
         svg_block = _render_kpi_bars_svg(
@@ -1369,6 +1620,26 @@ def render_report_html(payload: dict[str, Any]) -> str:
             "<h2>COM6 Baseband Boot &amp; Dataplane Milestones</h2>"
             "<table><thead><tr>"
             "<th>Line</th><th>Category</th><th>Event</th><th>State</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    elif schema == DIFF_SCHEMA and "metrics" in payload:
+        rows = []
+        for m in payload.get("metrics", []):
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(m.get('name'))}</td>"
+                f"<td>{_esc(m.get('base'))} {_esc(m.get('unit'))}</td>"
+                f"<td>{_esc(m.get('cand'))} {_esc(m.get('unit'))}</td>"
+                f"<td>{_esc(m.get('delta'))}</td>"
+                f"<td>{_esc(m.get('outcome'))}</td>"
+                "</tr>"
+            )
+        extra_table_html = (
+            "<h2>Cross-Wave Metric Comparison</h2>"
+            "<table><thead><tr>"
+            "<th>Metric</th><th>Baseline</th><th>Candidate</th><th>Delta</th><th>Outcome</th>"
             "</tr></thead><tbody>"
             + "".join(rows)
             + "</tbody></table>"
@@ -1524,6 +1795,19 @@ def render_report_md(payload: dict[str, Any]) -> str:
         )
         for m in payload.get("milestones", []):
             lines.append(f"| L{m['line']} | {m['kind']} | {m['label']} | {'OK' if m['ok'] else 'FAULT'} |")
+    elif schema == DIFF_SCHEMA and "metrics" in payload:
+        lines.extend(
+            [
+                f"- **Cross-Wave Diff**: `base={payload.get('base_status')}` -> `cand={payload.get('cand_status')}` (`verdict={payload.get('verdict')}`, `improvements={len(payload.get('improvements', []))}`, `regressions={len(payload.get('regressions', []))}`)",
+                "",
+                "| Metric | Baseline | Candidate | Delta | Outcome |",
+                "| :--- | ---: | ---: | ---: | :--- |",
+            ]
+        )
+        for m in payload.get("metrics", []):
+            lines.append(
+                f"| {m['name']} | {m['base']} {m['unit']} | {m['cand']} {m['unit']} | {m['delta']} | {m['outcome']} |"
+            )
     elif isinstance(payload.get("results"), list):
         lines.append(f"- **Offline Fixtures**: `{payload.get('matched')}/{payload.get('total')}` matched")
     else:
@@ -1926,6 +2210,59 @@ SERIAL_FIXTURES: dict[str, dict[str, Any]] = {
 }
 
 
+def _build_diff_fixtures() -> dict[str, dict[str, Any]]:
+    base_5g = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(
+            w6="w6(db=900,mc=2350/50,csk=20,ew=0)",
+            w7="w7(b=120/72/16,fc=0/0/0,wm=0,p1w=1/1/6)",
+            w8="w8(ub=64/448/8,vi=20)",
+        ),
+    )
+    imp_5g = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(
+            w6="w6(db=1800,mc=2400/0,csk=40,ew=0)",
+            w7="w7(b=120/108/24,fc=0/0/0,wm=0,p1w=1/1/3)",
+            w8="w8(ub=128/896/8,vi=20)",
+        ),
+    )
+    reg_ul_drop = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(
+            w6="w6(db=900,mc=2350/50,csk=0,ew=0)",
+            w7="w7(b=120/72/16,fc=0/0/0,wm=0,p1w=1/1/6)",
+            w8="w8(ub=0/0/1,vi=20)",
+        ),
+    )
+    reg_volte_jit = evaluate_snapshot(
+        _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+        _base_ipa(
+            girq="gsi_irq(h=240,a=1,s=0,sp=0,un=0,rec=0) rx_mb=16 pdp1_gap(max=115,g60=3)",
+            w7="w7(b=120/72/16,fc=0/0/0,wm=0,p1w=2/2/48)",
+            w8="w8(ub=64/448/8,vi=20)",
+        ),
+    )
+    ser_clean = evaluate_serial_log(SERIAL_FIXTURES["serial-clean-boot"]["log"], expect_profile="clean-boot")
+    ser_smmu_ssr = evaluate_serial_log(SERIAL_FIXTURES["serial-fail-smmu-fault"]["log"])
+    reg_safety = dict(base_5g)
+    reg_safety["lun5_touched"] = True
+    reg_safety["zero_pii_ok"] = False
+    reg_safety["status"] = "FAIL"
+
+    return {
+        "diff-improved-5g-volte": {"expect_pass": True, "base": base_5g, "cand": imp_5g},
+        "diff-serial-clean-unchanged": {"expect_pass": True, "base": ser_clean, "cand": ser_clean},
+        "diff-fail-ul-batch-drop": {"expect_pass": False, "base": base_5g, "cand": reg_ul_drop},
+        "diff-fail-volte-wake-jitter": {"expect_pass": False, "base": base_5g, "cand": reg_volte_jit},
+        "diff-fail-serial-smmu-ssr": {"expect_pass": False, "base": ser_clean, "cand": ser_smmu_ssr},
+        "diff-fail-safety-pii-lun5": {"expect_pass": False, "base": base_5g, "cand": reg_safety},
+    }
+
+
+DIFF_FIXTURES: dict[str, dict[str, Any]] = _build_diff_fixtures()
+
+
 def run_offline_fixtures(
     name: str,
     as_json: bool,
@@ -1935,22 +2272,28 @@ def run_offline_fixtures(
     single_targets: list[str] = []
     series_targets: list[str] = []
     serial_targets: list[str] = []
+    diff_targets: list[str] = []
     if name == "all":
         single_targets = list(OFFLINE_FIXTURES.keys())
         series_targets = list(SERIES_FIXTURES.keys())
         serial_targets = list(SERIAL_FIXTURES.keys())
+        diff_targets = list(DIFF_FIXTURES.keys())
     elif name == "single-all":
         single_targets = list(OFFLINE_FIXTURES.keys())
     elif name == "series-all":
         series_targets = list(SERIES_FIXTURES.keys())
     elif name == "serial-all":
         serial_targets = list(SERIAL_FIXTURES.keys())
+    elif name == "diff-all":
+        diff_targets = list(DIFF_FIXTURES.keys())
     elif name in OFFLINE_FIXTURES:
         single_targets = [name]
     elif name in SERIES_FIXTURES:
         series_targets = [name]
     elif name in SERIAL_FIXTURES:
         serial_targets = [name]
+    elif name in DIFF_FIXTURES:
+        diff_targets = [name]
     else:
         raise ValueError(f"unknown_offline_fixture({name})")
 
@@ -1993,12 +2336,26 @@ def run_offline_fixtures(
             all_ok = False
         results.append(res)
 
-    if name == "series-all" or (len(series_targets) > 0 and not single_targets and not serial_targets):
+    for k in diff_targets:
+        fx = DIFF_FIXTURES[k]
+        res = compare_verdicts(fx["base"], fx["cand"])
+        matched = (res["status"] == "PASS") == bool(fx["expect_pass"])
+        res["fixture"] = k
+        res["expect_pass"] = fx["expect_pass"]
+        res["fixture_matched"] = matched
+        if not matched:
+            all_ok = False
+        results.append(res)
+
+    if name == "series-all" or (len(series_targets) > 0 and not single_targets and not serial_targets and not diff_targets):
         out_schema = SERIES_SCHEMA
         out_mode = "offline-series-fixture"
-    elif name == "serial-all" or (len(serial_targets) > 0 and not single_targets and not series_targets):
+    elif name == "serial-all" or (len(serial_targets) > 0 and not single_targets and not series_targets and not diff_targets):
         out_schema = SERIAL_SCHEMA
         out_mode = "offline-serial-fixture"
+    elif name == "diff-all" or (len(diff_targets) > 0 and not single_targets and not series_targets and not serial_targets):
+        out_schema = DIFF_SCHEMA
+        out_mode = "offline-diff-fixture"
     else:
         out_schema = VERIFY_SCHEMA
         out_mode = "offline-fixture"
@@ -2014,6 +2371,7 @@ def run_offline_fixtures(
         "single_total": len(single_targets),
         "series_total": len(series_targets),
         "serial_total": len(serial_targets),
+        "diff_total": len(diff_targets),
         "matched": sum(1 for r in results if r["fixture_matched"]),
         "results": results,
     }
@@ -2130,12 +2488,15 @@ def main() -> int:
         "single-all",
         "series-all",
         "serial-all",
+        "diff-all",
         *OFFLINE_FIXTURES.keys(),
         *SERIES_FIXTURES.keys(),
         *SERIAL_FIXTURES.keys(),
+        *DIFF_FIXTURES.keys(),
     ]
-    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series & COM6 serial verifier")
+    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series, COM6 serial & diff verifier")
     ap.add_argument("--offline-fixture", choices=fixture_choices)
+    ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
     ap.add_argument("--stdin", action="store_true", help="Read combined single-snapshot sysctl lines from stdin")
     ap.add_argument("--series", type=Path, help="Read multi-sample time-series file (JSON array, NDJSON, or text)")
     ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample time-series from stdin")
@@ -2158,6 +2519,21 @@ def main() -> int:
 
     if args.offline_fixture:
         return run_offline_fixtures(args.offline_fixture, args.json, args.report_html, args.report_md)
+
+    if args.compare is not None:
+        base_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
+        cand_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
+        res = compare_verdicts(base_obj, cand_obj)
+        res["mode"] = "compare"
+        write_optional_reports(res, args.report_html, args.report_md)
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(
+                f"BASEBAND_DIFF_VERIFY_{res['verdict']} base={res['base_status']} cand={res['cand_status']} "
+                f"improvements={len(res['improvements'])} regressions={len(res['regressions'])}"
+            )
+        return 0 if res["overall_pass"] else 2
 
     if args.serial_log is not None or args.serial_log_stdin:
         raw_log = sys.stdin.read() if args.serial_log_stdin else args.serial_log.read_text(encoding="utf-8", errors="replace")

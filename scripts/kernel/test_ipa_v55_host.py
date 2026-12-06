@@ -3995,7 +3995,87 @@ main(void)
 	bb_wake_observe_rx(&wobs, HAKIOS_BB_SVC_WMS, HAKIOS_BB_QMI_FLAG_IND, 0x0001U, 28000ULL);
 	assert(wobs.wms_ind_cnt == 1U);
 
-	printf("  [PASS] Suite Q: Wave 6/7 DSDS anti-tune-away guard & zero-PII VOICE/WMS dark-wake observer (2000x fuzz)\n");
+	/* 9. Wave 11 Suite V: 50,000-step deterministic C++17 DSDS + VOICE/WMS state-machine fuzz */
+	bb_dsds_init(&g, 0U);
+	q.active_call_depth = 0U;
+	uint64_t fnow = 50000ULL;
+	uint32_t frng = 0x58B11D5DU;
+	uint32_t emitted_4b = 0U;
+	uint32_t ssr_resets = 0U;
+	for (uint32_t step = 0U; step < 50000U; step++) {
+		frng = frng * 1664525U + 1013904223U;
+		uint32_t op = (frng >> 24) % 12U;
+		fnow += (uint64_t)(((frng >> 16) & 0x3FFU) * 16U + 10U);
+
+		if (op == 0U) {
+			/* Policy transition across 0..4 */
+			g.policy = (uint8_t)((frng >> 8) % 5U);
+		} else if (op <= 3U) {
+			/* Valid multi-slot UIM hot-swap across 0x0047/0x0048/0x002F/0x0032 */
+			uint32_t pat = (frng >> 10) & 3U;
+			uint32_t s0 = (pat & 1U) ? 2U : 1U;
+			uint32_t s1 = (pat & 2U) ? 2U : 1U;
+			if (op == 1U) {
+				slen = build_uim_slots_sdu(sdu, (frng & 1U) != 0U, s0, s1, 0U);
+			} else {
+				slen = build_uim_card_status_sdu(sdu, (frng & 1U) != 0U, (frng & 2U) != 0U,
+				    (pat & 1U) ? 1U : 0U, (pat & 2U) ? 1U : 0U);
+			}
+			(void)bb_dsds_observe_uim_sdu(&g, sdu, slen);
+		} else if (op <= 5U) {
+			/* Per-subscription NAS SYS_INFO (SUB 0 / SUB 1) */
+			uint8_t sub = (uint8_t)((frng >> 12) & 1U);
+			uint8_t srv = (uint8_t)((frng >> 13) % 3U);
+			uint8_t tid = (sub == 0U) ? 0x14U : 0x4CU;
+			slen = build_nas_sys_info_sdu(sdu, (frng & 1U) != 0U, tid, srv);
+			(void)bb_dsds_observe_nas_sdu(&g, sub, sdu, slen);
+		} else if (op == 6U) {
+			/* Toggle active_call_depth (0..3): #657 cmph_msim.c:L4963 call safety invariant */
+			q.active_call_depth = (uint8_t)((frng >> 14) & 3U);
+		} else if (op == 7U) {
+			/* Dark-screen VOICE 0x002E / WMS 0x0001 observer */
+			uint8_t svc = ((frng >> 15) & 1U) ? HAKIOS_BB_SVC_VOICE : HAKIOS_BB_SVC_WMS;
+			uint16_t mid = (svc == HAKIOS_BB_SVC_VOICE) ? 0x002EU : 0x0001U;
+			bb_wake_observe_rx(&wobs, svc, HAKIOS_BB_QMI_FLAG_IND, mid, fnow);
+		} else if (op == 8U && (step % 2500U) == 0U) {
+			/* Periodic MPSS SSR reset */
+			bb_dsds_on_ssr(&g);
+			assert(g.uim_confirmed == 0U && g.applied_mask == 0U);
+			ssr_resets++;
+		} else if (op == 9U) {
+			/* Random malformed TLV injection */
+			uint8_t bad[48];
+			uint32_t blen = (frng >> 4) % sizeof(bad);
+			for (uint32_t k = 0U; k < blen; k++) {
+				frng = frng * 1664525U + 1013904223U;
+				bad[k] = (uint8_t)(frng >> 24);
+			}
+			(void)bb_dsds_observe_uim_sdu(&g, bad, blen);
+			(void)bb_dsds_observe_nas_sdu(&g, (uint8_t)(step & 1U), bad, blen);
+		}
+
+		/* Sync QMUX & prove core invariants on EVERY step */
+		bool armed = bb_dsds_sync_qmux(&g, &q);
+		if (q.active_call_depth > 0U) {
+			assert(!armed); /* NEVER emit NAS 0x004B during an active voice call! */
+		}
+		assert((g.uim_present_mask & g.uim_absent_mask) == 0U);
+		assert(g.applied_mask <= 0x03U);
+		if (armed) {
+			uint32_t lp = 0U, node = 0U, port = 0U, rlen = 0U;
+			uint16_t mtxn = 0U;
+			uint8_t out_sdu[64];
+			assert(hakios_bb_qmux_poll_active_subs_req(&q, &lp, &node, &port, &mtxn, out_sdu, sizeof(out_sdu), &rlen));
+			assert(rlen == 18U && out_sdu[3] == 0x4BU && out_sdu[4] == 0x00U);
+			assert(out_sdu[7] == 0x14U && out_sdu[8] == 8U && out_sdu[9] == 0U);
+			assert(out_sdu[10] >= 1U && out_sdu[10] <= 3U);
+			emitted_4b++;
+		}
+	}
+	assert(emitted_4b > 500U && wobs.voice_ind_cnt > 100U && wobs.wms_ind_cnt > 100U);
+
+	printf("  [PASS] Suite Q+V: Wave 6-11 DSDS anti-tune-away guard & VOICE/WMS wake (50,000-step fuzz: 4b_tx=%u, ssr=%u, active_call_breaches=0)\n",
+	    emitted_4b, ssr_resets);
 	printf("ALL_DSDS_BB_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -4221,14 +4301,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-10 verify_baseband_live.py fixtures, series/serial E2E, readonly guard & HTML/MD reports...")
+    print("[3c/5] Running Wave 8-11 verify_baseband_live.py fixtures, series/serial/diff E2E, readonly guard & HTML/MD reports...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (9 single + 6 series + 8 serial = 23/23)
+    # 1. Offline fixtures (9 single + 6 series + 8 serial + 6 diff = 29/29)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4237,8 +4317,13 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 23 and fx_obj["matched"] == 23
-    assert fx_obj["single_total"] == 9 and fx_obj["series_total"] == 6 and fx_obj["serial_total"] == 8
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 29 and fx_obj["matched"] == 29
+    assert (
+        fx_obj["single_total"] == 9
+        and fx_obj["series_total"] == 6
+        and fx_obj["serial_total"] == 8
+        and fx_obj["diff_total"] == 6
+    )
 
     fx_s = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all", "--json"],
@@ -4259,6 +4344,16 @@ def run_verify_live_e2e_tests(
     fx_cobj = json.loads(fx_c.stdout)
     assert fx_cobj["schema"] == "nx789j.baseband.serial.v1"
     assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 8 and fx_cobj["matched"] == 8
+
+    fx_d = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "diff-all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx_d.returncode == 0
+    fx_dobj = json.loads(fx_d.stdout)
+    assert fx_dobj["schema"] == "nx789j.baseband.diff.v1"
+    assert fx_dobj["status"] == "PASS" and fx_dobj["total"] == 6 and fx_dobj["matched"] == 6
 
     # 2. Wave 8 single-snapshot C->Py E2E
     assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
@@ -4479,6 +4574,71 @@ def run_verify_live_e2e_tests(
         pii_lun5 = vmod.evaluate_serial_log(vmod.SERIAL_FIXTURES["serial-fail-pii-and-lun5"]["log"])
         assert pii_lun5["status"] == "FAIL" and pii_lun5["zero_pii_ok"] is False and pii_lun5["lun5_touched"] is True
 
+        # 5c. Wave 11 --compare BASE_JSON CUR_JSON real C->Py diff E2E + HTML/MD SVG report + regression gates
+        base_ser_json = td_p / "base_series.json"
+        cand_ser_json = td_p / "cand_series.json"
+        reg_ser_json = td_p / "reg_series.json"
+        base_com6_json = td_p / "base_serial.json"
+        storm_com6_json = td_p / "storm_serial.json"
+        diff_html = td_p / "baseband_diff.html"
+        diff_md = td_p / "baseband_diff.md"
+
+        base_ser_json.write_text(json.dumps(sobj, indent=2), encoding="utf-8", newline="\n")
+        cand_ser_json.write_text(json.dumps(sobj, indent=2), encoding="utf-8", newline="\n")
+        cmp_ok = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_LIVE_PY),
+                "--compare",
+                str(base_ser_json),
+                str(cand_ser_json),
+                "--report-html",
+                str(diff_html),
+                "--report-md",
+                str(diff_md),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert cmp_ok.returncode == 0, f"--compare identical PASS failed: {cmp_ok.stdout}\n{cmp_ok.stderr}"
+        cmp_obj = json.loads(cmp_ok.stdout)
+        assert cmp_obj["schema"] == "nx789j.baseband.diff.v1" and cmp_obj["overall_pass"] is True
+        dh_raw = diff_html.read_bytes()
+        dm_raw = diff_md.read_bytes()
+        assert b"\r" not in dh_raw and b"\r" not in dm_raw
+        dh_txt = dh_raw.decode("utf-8")
+        dm_txt = dm_raw.decode("utf-8")
+        assert "Cross-Wave Baseband Regression Diff" in dh_txt and "<svg " in dh_txt
+        assert "<script" not in dh_txt.lower() and "http://" not in dh_txt and "https://" not in dh_txt
+        assert "Cross-Wave Diff" in dm_txt
+
+        # Inject UL batch drop regression into real C series JSON -> MUST return rc=2 REGRESSED
+        reg_payload = json.loads(json.dumps(sobj))
+        reg_payload["latest"]["ipa"]["w8"]["ul_batches"] = 0
+        reg_payload["latest"]["ipa"]["w8"]["ul_db_saved"] = 0
+        reg_ser_json.write_text(json.dumps(reg_payload, indent=2), encoding="utf-8", newline="\n")
+        cmp_reg = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_ser_json), str(reg_ser_json), "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert cmp_reg.returncode == 2
+        cmp_robj = json.loads(cmp_reg.stdout)
+        assert cmp_robj["verdict"] == "REGRESSED" and cmp_robj["overall_pass"] is False
+
+        # Compare real C COM6 serial.v1 vs storm-injected serial.v1 -> MUST return rc=2 REGRESSED
+        base_com6_json.write_text(json.dumps(ser_obj, indent=2), encoding="utf-8", newline="\n")
+        storm_com6_json.write_text(json.dumps(storm_obj, indent=2), encoding="utf-8", newline="\n")
+        cmp_ser = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_com6_json), str(storm_com6_json), "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert cmp_ser.returncode == 2
+        cmp_sobj = json.loads(cmp_ser.stdout)
+        assert cmp_sobj["verdict"] == "REGRESSED" and any("diff_serial_gsi_storm_increased" in r for r in cmp_sobj["regressions"])
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -4490,9 +4650,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 23/23 offline fixtures [9 single + 6 series + 8 serial], "
-        "C->Py 4-stage series & COM6 serial E2E PASS, mock --com7-series PASS, readonly guard 6/6 rejected, "
-        "offline HTML/MD pure-LF+SVG+XSS PASS, PII/LUN5/storm fail-closed PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 29/29 offline fixtures [9 single + 6 series + 8 serial + 6 diff], "
+        "C->Py series/COM6-serial/--compare E2E PASS, mock --com7-series PASS, readonly guard 6/6 rejected, "
+        "offline HTML/MD pure-LF+SVG+XSS PASS, PII/LUN5/storm/regression fail-closed PASS)"
     )
 
 

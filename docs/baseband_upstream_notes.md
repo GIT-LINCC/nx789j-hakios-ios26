@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave10`）
+> 最后核验与更新：2026-12-07（`v58-wave11`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -37,6 +37,9 @@
 - **Wave 10（`v58-wave10`）COM6 启动/数据面只读串口审计（`nx789j.baseband.serial.v1`）+ 25,000 步 IPA 状态机 Fuzz（Suite U）**：
   - **COM6 串口回放审计（`scripts/kernel/verify_baseband_live.py`）**：新增 `--serial-log` / `--serial-log-stdin` / `--serial-profile` 与 `--offline-fixture serial-all`（自动对接 `fleet_dashboard.py --serial-log` 与 `--run-all-offline-ci`），逐字核验 `hakios_ipa_v55.c` Phase 0.1..3、SPI 464 挂载、`HW start OK`、QMI `0x0021`/`0x0022`/`DATA_READY`、`SSR` 恢复、VoLTE `QCI-1`/`pdp1 wake` 与 `HakiosBaseband` `nas_004b_tx` 18B 帧，fail-closed 拦截 `hw_start FAIL`、`gsi_irq storm`、`hw_err poll`、SMMU `fsr!=0`、DSDS `tx_4b` 丢弃、PII 泄露及 `LUN 5` 写入；支持内联 SVG 里程碑时间线 `--report-html` 与 `--report-md`（全离线夹具扩至 **23 组**：9 单帧 + 6 时序 + 8 串口）。
   - **Suite U 真实 C→Py 串口 E2E + 25,000 步状态机 Fuzz（`scripts/kernel/test_ipa_v55_host.py`）**：直接采集真实 C `ipa_log()` 冷启 + 暗屏 VoLTE 唤醒日志送入 `verify_baseband_live.py --serial-log` 闭环验真，并叠加 25,000 步确定性 ASan+LSan+UBSan 随机压测（含 4 轮中途 MPSS SSR、1–8 包 UL 合批、VoLTE 抢占、QMAP 流控 15s 看门狗与动态开关翻转，0 泄漏）。
+- **Wave 11（`v58-wave11`）跨波次只读回归对比门禁 `--compare`（`nx789j.baseband.diff.v1`）+ 50,000 步 C++17 DSDS 状态机 Fuzz（Suite V）**：
+  - **跨波次对比引擎（`scripts/kernel/verify_baseband_live.py`）**：新增 `--compare BASE_JSON CUR_JSON` 与 `--offline-fixture diff-all`（6 组正/负差异夹具，总离线夹具扩至 **29 组**：9 单帧 + 6 时序 + 8 串口 + 6 跨波次对比），覆盖单帧/时序/COM6 串口全三类基带契约，严格拦截 UL 门铃节省率退化、RX 缓存/合批率倒退、VoLTE 唤醒延迟/`>60ms` 抖动恶化、SMMU/SSR/GSI 风暴新增及 `LUN 5`/PII 破防（回归退出码 `2`），并支持内联 SVG 差异对照条 `--report-html` / `--report-md`（零外链、严格 `html.escape`、纯 LF）。
+  - **Suite V 50,000 步 C++17 DSDS 压测（`scripts/kernel/test_ipa_v55_host.py`）**：对 `HakiosBaseband.cpp` `bb_dsds_guard` + `bb_wake_obs` 执行 50,000 步确定性 ASan+LSan+UBSan 压测，全程数学证明 `active_call_depth > 0` 期间零违规下发 `NAS 0x004B`（`#657 cmph_msim.c:L4963`）、双槽掩码零重叠、全部出站帧严格 18 B 8B-LE `TLV 0x14`。
 
 ---
 
