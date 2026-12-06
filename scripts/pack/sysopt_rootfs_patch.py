@@ -263,8 +263,21 @@ DASD_REQUIRED_MACH_SERVICES = (
     "com.apple.dasd.end-prewarm",
 )
 
+DASD_REQUIRED_EVENT_STREAM = "com.apple.bg.system.task"
+
 STORM_DAEMON_THROTTLE_SECS = 60
 STORM_DAEMON_EXIT_TIMEOUT_SECS = 5
+
+
+def _publishes_event_stream(val: Any, stream: str) -> bool:
+    """Return True iff a launchd PublishesEvents value declares the given event stream."""
+    if isinstance(val, str):
+        return val == stream
+    if isinstance(val, (list, tuple)):
+        return stream in val
+    if isinstance(val, dict):
+        return stream in val
+    return False
 
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
@@ -995,14 +1008,18 @@ def patch_searchd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
 
 
 def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, dict[str, Any]]:
-    """Harden com.apple.dasd.plist without breaking App Store / nsurlsessiond scheduling.
+    """Harden com.apple.dasd.plist without breaking launchd/xpcproxy or BGSystemTaskScheduler.
 
     Modes:
       - "throttle" (default): preserves BOTH com.apple.duetactivityscheduler and
-        com.apple.dasd.end-prewarm MachServices, demotes ProcessType Interactive -> Background,
-        enforces Nice=10 + LowPriorityIO/LowPriorityBackgroundIO, strips PublishesEvents
-        (com.apple.bg.system.task) so dasd cannot cold-spawn charging maintenance tasks via
-        launchd event streams, and sets RunAtLoad=False / ThrottleInterval=60 / ExitTimeOut=5.
+        com.apple.dasd.end-prewarm MachServices AND PublishesEvents ("com.apple.bg.system.task")
+        required by /usr/libexec/dasd's xpc_event_publisher_create/activate path, demotes
+        ProcessType Interactive -> Adaptive (runs background work at BG QoS while allowing XNU
+        Mach importance-donation boosts for foreground SpringBoard/AppStore/locationd callers),
+        sets iOS-valid LowPriorityIO=True (IOPOL_SCOPE_PROCESS), strips the macOS-only fatal
+        LowPriorityBackgroundIO key (xpcproxy setiopolicy_np(0, IOPOL_SCOPE_DARWIN_BG=2, 3) ->
+        ENOTSUP -> OS_REASON_LIBSYSTEM on iOS XNU kern_resource.c:2278) and dead no-op Nice key,
+        and enforces RunAtLoad=False / ThrottleInterval=60 / ExitTimeOut=5.
       - "stock": leaves com.apple.dasd.plist unmodified (instant rollback).
       - "disable": explicit A/B opt-in double-barrier disable (not recommended as default).
     """
@@ -1024,7 +1041,15 @@ def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, d
     patched = copy.deepcopy(orig)
     removed_keys: list[str] = []
     if mode == "disable":
-        for k in ("MachServices", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        for k in (
+            "MachServices",
+            "KeepAlive",
+            "LaunchEvents",
+            "PublishesEvents",
+            "BackgroundTasks",
+            "LowPriorityBackgroundIO",
+            "Nice",
+        ):
             if k in patched:
                 patched.pop(k, None)
                 removed_keys.append(k)
@@ -1049,15 +1074,31 @@ def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, d
     if missing_req:
         raise ValueError(f"com.apple.dasd.plist missing required MachServices: {missing_req}")
 
-    for k in ("Disabled", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+    # Strip fatal macOS-only LowPriorityBackgroundIO (ENOTSUP in iOS xpcproxy), dead no-op Nice,
+    # and unsafe launch triggers while strictly preserving PublishesEvents for com.apple.bg.system.task.
+    for k in ("Disabled", "KeepAlive", "LaunchEvents", "BackgroundTasks", "LowPriorityBackgroundIO", "Nice"):
         if k in patched:
             patched.pop(k, None)
             removed_keys.append(k)
 
-    patched["ProcessType"] = "Background"
-    patched["Nice"] = 10
+    # Preserve stock PublishesEvents or self-heal if previously stripped by legacy v56 patch.
+    orig_pub = patched.get("PublishesEvents")
+    if not _publishes_event_stream(orig_pub, DASD_REQUIRED_EVENT_STREAM):
+        if orig_pub is None:
+            patched["PublishesEvents"] = DASD_REQUIRED_EVENT_STREAM
+        elif isinstance(orig_pub, str):
+            patched["PublishesEvents"] = [orig_pub, DASD_REQUIRED_EVENT_STREAM]
+        elif isinstance(orig_pub, list):
+            patched["PublishesEvents"] = list(orig_pub) + [DASD_REQUIRED_EVENT_STREAM]
+        elif isinstance(orig_pub, dict):
+            pub_dict = dict(orig_pub)
+            pub_dict[DASD_REQUIRED_EVENT_STREAM] = True
+            patched["PublishesEvents"] = pub_dict
+        else:
+            patched["PublishesEvents"] = DASD_REQUIRED_EVENT_STREAM
+
+    patched["ProcessType"] = "Adaptive"
     patched["LowPriorityIO"] = True
-    patched["LowPriorityBackgroundIO"] = True
     patched["RunAtLoad"] = False
     patched["EnablePressuredExit"] = True
     patched["EnableTransactions"] = True
@@ -1071,16 +1112,17 @@ def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, d
     check = plistlib.loads(out)
     assert check["Label"] == "com.apple.dasd"
     assert check.get("Disabled") is not True
-    assert check["ProcessType"] == "Background"
-    assert check["Nice"] == 10
+    assert check["ProcessType"] == "Adaptive"
     assert check["LowPriorityIO"] is True
-    assert check["LowPriorityBackgroundIO"] is True
+    assert "LowPriorityBackgroundIO" not in check
+    assert "Nice" not in check
+    assert _publishes_event_stream(check.get("PublishesEvents"), DASD_REQUIRED_EVENT_STREAM)
     assert check["RunAtLoad"] is False
     assert check["EnablePressuredExit"] is True
     assert check["EnableTransactions"] is True
     assert check["ThrottleInterval"] == STORM_DAEMON_THROTTLE_SECS
     assert check["ExitTimeOut"] == STORM_DAEMON_EXIT_TIMEOUT_SECS
-    for k in ("KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+    for k in ("KeepAlive", "LaunchEvents", "BackgroundTasks"):
         assert k not in check
     for req in DASD_REQUIRED_MACH_SERVICES:
         assert req in check["MachServices"], f"missing required dasd MachService {req}"
@@ -1089,8 +1131,9 @@ def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, d
         "label": check["Label"],
         "mode": "throttle",
         "process_type": check["ProcessType"],
-        "nice": check["Nice"],
         "low_priority_io": check["LowPriorityIO"],
+        "low_priority_background_io": False,
+        "publishes_events": check["PublishesEvents"],
         "run_at_load": False,
         "throttle_interval": check["ThrottleInterval"],
         "exit_timeout": check["ExitTimeOut"],
@@ -1353,6 +1396,14 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
         if d.get("Disabled") is True:
             disabled_daemons.append(label)
             continue
+        # Global iOS safety guard: LowPriorityBackgroundIO triggers xpcproxy
+        # setiopolicy_np(0, IOPOL_SCOPE_DARWIN_BG=2, 3) -> ENOTSUP -> OS_REASON_LIBSYSTEM on iOS!
+        if d.get("LowPriorityBackgroundIO"):
+            respawn_risks.append({
+                "label": label,
+                "reason": "ios_fatal_low_priority_background_io",
+                "LowPriorityBackgroundIO": d.get("LowPriorityBackgroundIO"),
+            })
         if d.get("RunAtLoad") is True:
             run_at_load_daemons.append(label)
         if d.get("KeepAlive"):
@@ -1415,10 +1466,15 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "mach_services": sorted(ms_dict.keys()),
                 })
         elif label == "com.apple.dasd":
-            if d.get("ProcessType") == "Interactive" or d.get("PublishesEvents") or d.get("KeepAlive"):
+            has_bg_pub = _publishes_event_stream(d.get("PublishesEvents"), DASD_REQUIRED_EVENT_STREAM)
+            if d.get("ProcessType") == "Interactive" or d.get("KeepAlive") or not has_bg_pub:
                 respawn_risks.append({
                     "label": label,
-                    "reason": "dasd_interactive_or_bg_task_storm_risk",
+                    "reason": (
+                        "dasd_missing_publishes_events_risk"
+                        if not has_bg_pub
+                        else "dasd_interactive_or_keepalive_storm_risk"
+                    ),
                     "ProcessType": d.get("ProcessType"),
                     "PublishesEvents": d.get("PublishesEvents"),
                     "KeepAlive": d.get("KeepAlive"),
@@ -1634,7 +1690,7 @@ def main(argv: list[str] | None = None) -> int:
         "--dasd-mode",
         choices=("throttle", "stock", "disable"),
         default="throttle",
-        help="v56 dasd policy (default: throttle Background+Nice=10+no bg.system.task, keeps MachServices)",
+        help="v56/v58 dasd policy (default: throttle Adaptive+LowPriorityIO, preserves PublishesEvents & MachServices, strips fatal LowPriorityBackgroundIO)",
     )
     ap.add_argument(
         "--searchd-mode",
