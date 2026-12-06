@@ -69,18 +69,19 @@ def rgb_to_ycbcr_bt601(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndar
 # Multi-Format Image Loader (PNG/JPEG/HEIC) + EXIF Extractor
 # ---------------------------------------------------------------------------
 
-def _extract_exif(im: Image.Image) -> Dict[str, Any]:
+def _extract_exif_from_obj(raw: Any) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
+    if not raw:
+        return out
     try:
-        raw = im.getexif()
-        if not raw:
-            return out
         inv = {k: v for k, v in ExifTags.TAGS.items()}
         wanted = {
-            "Make", "Model", "DateTimeOriginal", "DateTime",
+            "Make", "Model", "Software", "Orientation",
+            "LensMake", "LensModel",
+            "DateTimeOriginal", "DateTime",
             "ExposureTime", "FNumber", "ISOSpeedRatings", "PhotographicSensitivity",
             "FocalLength", "FocalLengthIn35mmFilm", "ExposureBiasValue",
-            "ColorSpace", "WhiteBalance",
+            "ColorSpace", "WhiteBalance", "PixelXDimension", "PixelYDimension",
         }
         # Merge base IFD + Exif sub-IFD (0x8769)
         items = dict(raw.items())
@@ -104,6 +105,113 @@ def _extract_exif(im: Image.Image) -> Dict[str, Any]:
     except Exception:
         pass
     return out
+
+
+def _extract_exif(im: Image.Image) -> Dict[str, Any]:
+    try:
+        return _extract_exif_from_obj(im.getexif())
+    except Exception:
+        return {}
+
+
+def _parse_icc_profile_name(icc_bytes: Optional[bytes]) -> Dict[str, Any]:
+    """Parse ICC v2/v4 `desc` / `mluc` description tag in pure Python (detects Display P3 / sRGB)."""
+    if not icc_bytes or len(icc_bytes) < 132 or icc_bytes[36:40] != b"acsp":
+        return {"present": False, "name": None, "is_display_p3": False, "size_bytes": 0}
+    desc_text = ""
+    try:
+        tag_count = int.from_bytes(icc_bytes[128:132], "big")
+        for i in range(min(tag_count, 256)):
+            pos = 132 + i * 12
+            if pos + 12 > len(icc_bytes):
+                break
+            sig = icc_bytes[pos : pos + 4]
+            if sig != b"desc":
+                continue
+            off = int.from_bytes(icc_bytes[pos + 4 : pos + 8], "big")
+            sz = int.from_bytes(icc_bytes[pos + 8 : pos + 12], "big")
+            if off + 12 > len(icc_bytes):
+                break
+            blob = icc_bytes[off : min(len(icc_bytes), off + sz)]
+            if blob[:4] == b"desc" and len(blob) >= 12:
+                slen = int.from_bytes(blob[8:12], "big")
+                desc_text = blob[12 : 12 + slen].decode("ascii", "replace").strip("\x00 ").strip()
+            elif blob[:4] == b"mluc" and len(blob) >= 28:
+                rcnt = int.from_bytes(blob[8:12], "big")
+                if rcnt >= 1:
+                    rlen = int.from_bytes(blob[20:24], "big")
+                    roff = int.from_bytes(blob[24:28], "big")
+                    if roff + rlen <= len(blob):
+                        desc_text = blob[roff : roff + rlen].decode("utf-16-be", "replace").strip("\x00 ").strip()
+            break
+    except Exception:
+        pass
+    low = desc_text.lower()
+    is_p3 = ("display p3" in low) or ("dci-p3" in low) or (low == "p3") or ("p3 d65" in low)
+    return {
+        "present": True,
+        "name": desc_text or "Embedded ICC",
+        "is_display_p3": is_p3,
+        "size_bytes": len(icc_bytes),
+    }
+
+
+def _extract_heic_bmff_metadata(path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Pure-Python ISO-BMFF EXIF + `colr` (ICC/nclx Display P3) extractor for HEIC/HEIF."""
+    data = path.read_bytes()
+    exif_dict: Dict[str, Any] = {}
+    color_info: Dict[str, Any] = {"present": False, "name": None, "is_display_p3": False, "size_bytes": 0, "source": None}
+
+    # 1. Locate Exif\x00\x00 followed by TIFF header (II*\x00 or MM\x00*)
+    idx = 0
+    while True:
+        hit = data.find(b"Exif\x00\x00", idx)
+        if hit < 0:
+            break
+        if hit + 10 <= len(data) and data[hit + 6 : hit + 10] in (b"II*\x00", b"MM\x00*"):
+            chunk = data[hit : min(len(data), hit + 131072)]
+            try:
+                ex = Image.Exif()
+                ex.load(chunk)
+                parsed = _extract_exif_from_obj(ex)
+                if parsed:
+                    exif_dict = parsed
+                    break
+            except Exception:
+                pass
+        idx = hit + 6
+
+    # 2. Scan ISO-BMFF `colr` boxes (prof / rICC / nclx)
+    cidx = 4
+    while True:
+        hit = data.find(b"colr", cidx)
+        if hit < 4 or hit + 8 > len(data):
+            break
+        box_sz = int.from_bytes(data[hit - 4 : hit], "big")
+        ctype = data[hit + 4 : hit + 8]
+        if 12 <= box_sz <= 65536 and hit - 4 + box_sz <= len(data):
+            payload = data[hit + 8 : hit - 4 + box_sz]
+            if ctype in (b"prof", b"rICC"):
+                ic = _parse_icc_profile_name(payload)
+                if ic["present"]:
+                    color_info = dict(ic)
+                    color_info["source"] = f"heic:{ctype.decode('ascii')}"
+                    break
+            elif ctype == b"nclx" and len(payload) >= 6 and not color_info["present"]:
+                prim = int.from_bytes(payload[0:2], "big")
+                trc = int.from_bytes(payload[2:4], "big")
+                mat = int.from_bytes(payload[4:6], "big")
+                prim_map = {1: "sRGB/BT.709 (nclx)", 9: "BT.2020 (nclx)", 12: "Display P3 (nclx)"}
+                color_info = {
+                    "present": True,
+                    "name": prim_map.get(prim, f"nclx(p={prim},t={trc},m={mat})"),
+                    "is_display_p3": (prim == 12),
+                    "size_bytes": 0,
+                    "source": "heic:nclx",
+                }
+        cidx = hit + 4
+
+    return exif_dict, color_info
 
 
 def _decode_heic_via_cli(src: pathlib.Path, dst_png: pathlib.Path) -> bool:
@@ -3848,13 +3956,14 @@ def build_dashboard_bundle(
     latest_video: Optional[Dict[str, Any]] = None
     latest_portrait: Optional[Dict[str, Any]] = None
     latest_raw: Optional[Dict[str, Any]] = None
+    latest_exif: Optional[Dict[str, Any]] = None
     latest_eval_1x: Optional[Dict[str, Any]] = None
     triage_inputs: List[Dict[str, Any]] = []
 
     for tag, obj in reports:
         if not isinstance(obj, dict):
             continue
-        if obj.get("schema") == "nx789j.cam.verify.v1":
+        if obj.get("schema") in ("nx789j.cam.verify.v1", "nx789j.cam.series.v1"):
             live_verify = obj
             continue
         mode = obj.get("mode")
@@ -3863,6 +3972,9 @@ def build_dashboard_bundle(
             continue
         if mode == "triage":
             explicit_triage = obj
+            continue
+        if mode == "exif_audit":
+            latest_exif = obj
             continue
         if mode == "multicam":
             latest_multicam = obj
@@ -3964,6 +4076,7 @@ def build_dashboard_bundle(
         "video": latest_video,
         "portrait": latest_portrait,
         "raw_audit": latest_raw,
+        "exif_audit": latest_exif,
         "live_verify": live_verify,
     }
 
@@ -3981,6 +4094,7 @@ def render_dashboard_html(
     vid = bundle.get("video")
     pr = bundle.get("portrait")
     rw = bundle.get("raw_audit")
+    ex_aud = bundle.get("exif_audit")
     lv = bundle.get("live_verify")
     subscores = bundle.get("latest_subscores")
 
@@ -4133,6 +4247,22 @@ def render_dashboard_html(
             f"Noise k_ratio: <b>{rw.get('noise_k_ratio')}</b> (R2={rw.get('noise_r2')}) | Flags: <code>{esc(rfl)}</code></p></section>"
         )
 
+    if isinstance(ex_aud, dict):
+        ex_rows = []
+        for it in ex_aud.get("files", []):
+            efl = ", ".join(it.get("failures") or []) or "none"
+            ex_rows.append(
+                f"<tr><td>{esc(str(it.get('filename')))}</td><td>{esc(str(it.get('lens_model') or '-'))}</td>"
+                f"<td>{it.get('focal_length_mm') or '-'}/{it.get('focal_length_35mm') or '-'}mm</td>"
+                f"<td>f/{it.get('f_number') or '-'}</td><td>{it.get('exposure_time_s') or '-'}s / ISO {it.get('iso') or '-'}</td>"
+                f"<td>{esc(str(it.get('color_profile') or 'NONE'))}</td><td><b>{it.get('exif_score_10', 0):.2f}</b></td><td>{esc(efl)}</td></tr>"
+            )
+        extra_cards.append(
+            f"<section class='card'><h2>EXIF &amp; Display P3 Color-Profile Audit (Mean {ex_aud.get('mean_exif_score_10', 0):.2f}/10)</h2>"
+            "<div class='tbl-wrap'><table><thead><tr><th>File</th><th>LensModel</th><th>Focal</th><th>f/</th><th>ET / ISO</th><th>Color Profile</th><th>Score</th><th>Flags</th></tr></thead>"
+            "<tbody>" + ("\n".join(ex_rows) or "<tr><td colspan='8'>No files</td></tr>") + "</tbody></table></div></section>"
+        )
+
     if isinstance(lv, dict):
         lv_rows = []
         for c in lv.get("checks", []):
@@ -4193,10 +4323,232 @@ def render_dashboard_html(
     )
 
 
+# ---------------------------------------------------------------------------
+# EXIF & Display P3 Color-Profile Completeness Audit (--exif-audit)
+# ---------------------------------------------------------------------------
+
+def _as_float(v: Any) -> Optional[float]:
+    if isinstance(v, (list, tuple)) and v:
+        v = v[0]
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def inspect_photo_metadata(path: pathlib.Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Extract EXIF & ICC/nclx color profile metadata from HEIC/JPEG/PNG/TIFF."""
+    suffix = path.suffix.lower()
+    exif: Dict[str, Any] = {}
+    color_info: Dict[str, Any] = {"present": False, "name": None, "is_display_p3": False, "size_bytes": 0, "source": None}
+
+    if suffix in (".heic", ".heif"):
+        try:
+            import pillow_heif  # type: ignore
+            pillow_heif.register_heif_opener()
+            with Image.open(path) as im:
+                exif = _extract_exif(im)
+                ic = _parse_icc_profile_name(im.info.get("icc_profile"))
+                if ic["present"]:
+                    color_info = dict(ic)
+                    color_info["source"] = "pillow_heif:icc"
+        except Exception:
+            pass
+        if not exif or not color_info["present"]:
+            bmff_exif, bmff_color = _extract_heic_bmff_metadata(path)
+            if not exif:
+                exif = bmff_exif
+            if not color_info["present"] and bmff_color["present"]:
+                color_info = bmff_color
+    else:
+        with Image.open(path) as im:
+            exif = _extract_exif(im)
+            ic = _parse_icc_profile_name(im.info.get("icc_profile"))
+            if ic["present"]:
+                color_info = dict(ic)
+                color_info["source"] = "icc_profile"
+
+    # Fallback to EXIF ColorSpace tag if no embedded ICC / nclx
+    if not color_info["present"] and "ColorSpace" in exif:
+        cs = exif.get("ColorSpace")
+        if cs == 1:
+            color_info = {"present": True, "name": "sRGB (EXIF)", "is_display_p3": False, "size_bytes": 0, "source": "exif:ColorSpace"}
+        elif cs == 65535:
+            color_info = {"present": True, "name": "Uncalibrated/WideGamut (EXIF)", "is_display_p3": False, "size_bytes": 0, "source": "exif:ColorSpace"}
+    return exif, color_info
+
+
+def evaluate_single_exif(
+    path: pathlib.Path,
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Audit EXIF & color-profile completeness for a single captured photo."""
+    exif, color_info = inspect_photo_metadata(path)
+    failures: List[str] = []
+
+    make = str(exif.get("Make") or "").strip()
+    model = str(exif.get("Model") or "").strip()
+    lens_model = str(exif.get("LensModel") or "").strip()
+    dt = str(exif.get("DateTimeOriginal") or exif.get("DateTime") or "").strip()
+    fl = _as_float(exif.get("FocalLength"))
+    fl35 = _as_float(exif.get("FocalLengthIn35mmFilm"))
+    fnum = _as_float(exif.get("FNumber"))
+    et = _as_float(exif.get("ExposureTime"))
+    iso = _as_float(exif.get("ISOSpeedRatings") if exif.get("ISOSpeedRatings") is not None else exif.get("PhotographicSensitivity"))
+    orient = _as_float(exif.get("Orientation"))
+
+    checks_total = 6
+    checks_ok = 0
+
+    if make and model:
+        checks_ok += 1
+    else:
+        failures.append(f"MISSING_MAKE_MODEL(make={make!r},model={model!r})")
+
+    if lens_model:
+        checks_ok += 1
+    else:
+        failures.append("MISSING_LENS_MODEL")
+
+    optics_ok = (
+        fl is not None and 0.5 <= fl <= 200.0
+        and fl35 is not None and 10.0 <= fl35 <= 300.0
+        and fnum is not None and 0.9 <= fnum <= 22.0
+    )
+    if optics_ok:
+        checks_ok += 1
+    else:
+        failures.append(f"MISSING_OR_INVALID_OPTICS(fl={fl},fl35={fl35},f={fnum})")
+
+    exp_ok = (
+        et is not None and 1e-6 <= et <= 30.0
+        and iso is not None and 10.0 <= iso <= 102400.0
+    )
+    if exp_ok:
+        checks_ok += 1
+    else:
+        failures.append(f"MISSING_OR_INVALID_EXPOSURE_ISO(et={et},iso={iso})")
+
+    if dt and (orient is None or 1.0 <= orient <= 8.0):
+        checks_ok += 1
+    else:
+        failures.append(f"MISSING_TIMESTAMP_OR_BAD_ORIENT(dt={dt!r},orient={orient})")
+
+    if require_p3:
+        if color_info["is_display_p3"]:
+            checks_ok += 1
+        else:
+            failures.append(f"MISSING_DISPLAY_P3_PROFILE(got={color_info.get('name')!r})")
+    else:
+        if color_info["present"]:
+            checks_ok += 1
+        else:
+            failures.append("MISSING_COLOR_PROFILE")
+
+    if expect_lens:
+        checks_total += 1
+        el = expect_lens.strip().lower()
+        lens_match = True
+        if el in ("0.5x", "uw"):
+            lens_match = fl35 is not None and fl35 <= 18.5
+        elif el in ("1x", "main", "wide"):
+            lens_match = fl35 is not None and 19.0 <= fl35 <= 36.0
+        elif el in ("2x", "isz"):
+            lens_match = fl35 is not None and fl35 >= 40.0
+        elif el in ("udc", "front"):
+            lens_match = ("front" in lens_model.lower() or "udc" in lens_model.lower() or (fl35 is not None and 18.0 <= fl35 <= 35.0))
+        if lens_match:
+            checks_ok += 1
+        else:
+            failures.append(f"LENS_FOCAL_MISMATCH(expect={el},fl35={fl35},lens={lens_model!r})")
+
+    score_10 = round(10.0 * checks_ok / float(checks_total), 2)
+    return {
+        "path": str(path),
+        "filename": path.name,
+        "make": make or None,
+        "model": model or None,
+        "lens_model": lens_model or None,
+        "focal_length_mm": round(fl, 2) if fl is not None else None,
+        "focal_length_35mm": round(fl35, 1) if fl35 is not None else None,
+        "f_number": round(fnum, 2) if fnum is not None else None,
+        "exposure_time_s": round(et, 6) if et is not None else None,
+        "iso": int(round(iso)) if iso is not None else None,
+        "datetime": dt or None,
+        "orientation": int(round(orient)) if orient is not None else None,
+        "color_profile": color_info["name"],
+        "color_profile_source": color_info.get("source"),
+        "icc_size_bytes": color_info["size_bytes"],
+        "is_display_p3": bool(color_info["is_display_p3"]),
+        "exif_score_10": score_10,
+        "overall_pass": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def evaluate_exif_audit(
+    targets: Sequence[pathlib.Path],
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Audit EXIF & Display P3 metadata completeness across files or directories."""
+    img_exts = {".heic", ".heif", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+    files: List[pathlib.Path] = []
+    for t in targets:
+        if t.is_dir():
+            files.extend(sorted(p for p in t.iterdir() if p.is_file() and p.suffix.lower() in img_exts))
+        elif t.is_file():
+            files.append(t)
+    items = [evaluate_single_exif(fp, require_p3=require_p3, expect_lens=expect_lens) for fp in files]
+    mean_score = round(float(np.mean([it["exif_score_10"] for it in items])), 2) if items else 0.0
+    passed = sum(1 for it in items if it["overall_pass"])
+    return {
+        "mode": "exif_audit",
+        "file_count": len(items),
+        "passed_count": passed,
+        "failed_count": len(items) - passed,
+        "require_p3": bool(require_p3),
+        "mean_exif_score_10": mean_score,
+        "overall_pass": len(items) > 0 and passed == len(items),
+        "files": items,
+    }
+
+
+def format_exif_audit_markdown(rep: Dict[str, Any]) -> str:
+    """Format EXIF & Display P3 metadata audit report as Markdown."""
+    verdict = "PASS" if rep["overall_pass"] else f"FAIL ({rep['failed_count']}/{rep['file_count']} failed)"
+    lines = [
+        f"### Camera EXIF & Color-Profile Audit — **{verdict}** (`MeanScore={rep['mean_exif_score_10']:.2f}/10`)",
+        "| File | Make / Model | LensModel | Focal (mm / 35mm) | f/ | ET (s) / ISO | Color Profile (P3?) | Score/10 | Flags |",
+        "| --- | --- | --- | :---: | :---: | :---: | :---: | ---: | --- |",
+    ]
+    for it in rep["files"]:
+        mm = f"{it['make'] or '-'} / {it['model'] or '-'}"
+        fls = f"{it['focal_length_mm'] or '-'} / {it['focal_length_35mm'] or '-'}"
+        et_iso = f"{it['exposure_time_s'] or '-'} / {it['iso'] or '-'}"
+        cp = f"{it['color_profile'] or 'NONE'} ({'P3' if it['is_display_p3'] else 'non-P3'})"
+        fl = ", ".join(it["failures"]) if it["failures"] else "none"
+        lines.append(
+            f"| {it['filename']} | {mm} | {it['lens_model'] or '-'} | {fls} | {it['f_number'] or '-'} "
+            f"| {et_iso} | {cp} | **{it['exif_score_10']:.2f}** | {fl} |"
+        )
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Triage, Dashboard, Trend Ledger & blind-audit suite"
     )
+    ap.add_argument(
+        "--exif-audit",
+        nargs="+",
+        type=pathlib.Path,
+        metavar="PHOTO_OR_DIR",
+        help="Audit EXIF & Display P3 ICC/nclx metadata completeness on HEIC/JPEG/PNG photo(s) or directory",
+    )
+    ap.add_argument("--require-p3", action="store_true", help="Fail --exif-audit if Display P3 ICC/nclx profile is missing")
+    ap.add_argument("--expect-lens", choices=("0.5x", "1x", "2x", "udc"), default=None, help="Verify focal length matches expected lens in --exif-audit")
     ap.add_argument(
         "--dashboard",
         type=pathlib.Path,
@@ -4345,6 +4697,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.exif_audit:
+        erep = evaluate_exif_audit(args.exif_audit, require_p3=args.require_p3, expect_lens=args.expect_lens)
+        md = format_exif_audit_markdown(erep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(erep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not erep["overall_pass"]:
+            return 2
+        return 0
 
     if args.dashboard:
         dash_reports: List[Tuple[str, Dict[str, Any]]] = []
@@ -4605,7 +4971,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --dashboard, --trend, or --trend-dir is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --dashboard, --exif-audit, --trend, or --trend-dir is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]

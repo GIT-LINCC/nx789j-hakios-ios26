@@ -1609,6 +1609,208 @@ class TestEvalIQ(unittest.TestCase):
             )
             self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
 
+    def test_33_verify_cam_live_series_offline_and_mock_com7_transport(self) -> None:
+        import verify_cam_live as vcl
+
+        # 1) CLI --offline-fixture series-all MUST pass 3 healthy + catch 5 negative tampers
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "series-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["schema"], "nx789j.cam.series.v1")
+        self.assertTrue(obj["readonly"])
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(obj["checks_failed"], 0)
+        self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
+
+        # 2) Mock COM7 read-only series transport: advancing stream PASS vs frozen black-screen FAIL
+        seq_ok = [
+            vcl._make_series_snapshot(live_on=1, live_frames=50 + 25 * k, s0=50 + 25 * k, f3a=48 + 24 * k)
+            for k in range(3)
+        ]
+        idx_box = {"call": 0}
+        def _mock_transport(cmd: str) -> str:
+            sample_i = idx_box["call"] // 5
+            slot = idx_box["call"] % 5
+            idx_box["call"] += 1
+            key = ("ping", "stats", "ps", "crashes", "log")[slot]
+            return seq_ok[sample_i][key]
+
+        res_ok = vcl.run_com7_series("COM7", None, count=3, interval_ms=0, series_mode="streaming", timeout_s=5, transport_fn=_mock_transport)
+        self.assertEqual(res_ok["verdict"], "PASS", res_ok)
+        self.assertEqual(res_ok["live_frames_delta"], 50)
+
+        # Frozen black-screen on mock transport MUST FAIL
+        seq_stall = [vcl._make_series_snapshot(live_on=1, live_frames=180, s0=180, f3a=175) for _ in range(2)]
+        idx_box["call"] = 0
+        def _mock_stall(cmd: str) -> str:
+            sample_i = idx_box["call"] // 5
+            slot = idx_box["call"] % 5
+            idx_box["call"] += 1
+            return seq_stall[sample_i][("ping", "stats", "ps", "crashes", "log")[slot]]
+        res_stall = vcl.run_com7_series("COM7", None, count=2, interval_ms=0, series_mode="streaming", timeout_s=5, transport_fn=_mock_stall)
+        self.assertEqual(res_stall["verdict"], "FAIL")
+        self.assertTrue(any("series_no_blackscreen_frame_stall" in f for f in res_stall["failures"]))
+
+    def test_34_verify_cam_live_series_file_ndjson_and_delimited(self) -> None:
+        import verify_cam_live as vcl
+
+        with tempfile.TemporaryDirectory(prefix="test_vcl_series_") as td:
+            tdp = pathlib.Path(td)
+            # NDJSON healthy idle -> streaming -> idle lifecycle
+            seq_life = [
+                vcl._make_series_snapshot(live_on=0, live_frames=0, s0=0, f3a=0),
+                vcl._make_series_snapshot(live_on=1, live_frames=40, s0=40, f3a=38),
+                vcl._make_series_snapshot(live_on=0, live_frames=48, s0=48, f3a=45, dma_held=0, camcc=(0, 0)),
+            ]
+            p_nd = tdp / "life.ndjson"
+            p_nd.write_text("\n".join(json.dumps(x) for x in seq_life) + "\n", encoding="utf-8")
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--series-file", str(p_nd), "--series-mode", "lifecycle"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertEqual(json.loads(r_ok.stdout)["verdict"], "PASS")
+
+            # Delimited text with DMA leak on close -> MUST exit 1
+            s0 = vcl._make_series_snapshot(live_on=1, live_frames=60, s0=60, f3a=58)
+            s1 = vcl._make_series_snapshot(live_on=0, live_frames=65, s0=65, f3a=62, dma_held=3, camcc=(1, 0))
+            p_txt = tdp / "leak.txt"
+            p_txt.write_text(
+                "--- SAMPLE 1 ---\n" + s0["ping"] + s0["stats"] + s0["ps"] + s0["log"]
+                + "--- SAMPLE 2 ---\n" + s1["ping"] + s1["stats"] + s1["ps"] + s1["log"],
+                encoding="utf-8",
+            )
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--series-file", str(p_txt), "--series-mode", "lifecycle"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 1, r_bad.stdout + r_bad.stderr)
+            self.assertTrue(any("series_close_zero_dma_clk_leak" in f for f in json.loads(r_bad.stdout)["failures"]))
+
+    def test_35_exif_audit_icc_display_p3_and_heic_bmff_parser(self) -> None:
+        # Build minimal valid ICC v4 mluc ("Display P3") & ICC v2 desc ("sRGB IEC61966-2.1")
+        def _make_icc_mluc(name: str) -> bytes:
+            hdr = bytearray(128)
+            hdr[36:40] = b"acsp"
+            utf16 = name.encode("utf-16-be")
+            mluc = b"mluc\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (12).to_bytes(4, "big") + b"enUS" + len(utf16).to_bytes(4, "big") + (28).to_bytes(4, "big") + utf16
+            off = 128 + 4 + 12
+            table = (1).to_bytes(4, "big") + b"desc" + off.to_bytes(4, "big") + len(mluc).to_bytes(4, "big")
+            return bytes(hdr) + table + mluc
+
+        def _make_icc_v2(name: str) -> bytes:
+            hdr = bytearray(128)
+            hdr[36:40] = b"acsp"
+            asc = name.encode("ascii") + b"\x00"
+            desc = b"desc\x00\x00\x00\x00" + len(asc).to_bytes(4, "big") + asc
+            off = 128 + 4 + 12
+            table = (1).to_bytes(4, "big") + b"desc" + off.to_bytes(4, "big") + len(desc).to_bytes(4, "big")
+            return bytes(hdr) + table + desc
+
+        p3_icc = _make_icc_mluc("Display P3")
+        srgb_icc = _make_icc_v2("sRGB IEC61966-2.1")
+        self.assertTrue(iq._parse_icc_profile_name(p3_icc)["is_display_p3"])
+        self.assertFalse(iq._parse_icc_profile_name(srgb_icc)["is_display_p3"])
+
+        with tempfile.TemporaryDirectory(prefix="test_exif_aud_") as td:
+            tdp = pathlib.Path(td)
+            ex = Image.Exif()
+            ex[0x010F] = "Apple"
+            ex[0x0110] = "iPhone 17 Pro"
+            ex[0x0112] = 1
+            ex[0x0132] = "2026:12:07 05:00:00"
+            sub = ex.get_ifd(0x8769)
+            sub[0x9003] = "2026:12:07 05:00:00"
+            sub[0xA434] = "iPhone 17 Pro back camera 6.765mm f/1.78"
+            sub[0x920A] = 6.765
+            sub[0xA405] = 24
+            sub[0x829D] = 1.78
+            sub[0x829A] = 0.01
+            sub[0x8827] = 125
+            sub[0xA001] = 65535
+            raw_exif_bytes = ex.tobytes()
+
+            # 1) Complete JPEG with Display P3 ICC -> 10.0/10 PASS
+            p_jpg = tdp / "ok_1x_p3.jpg"
+            Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(p_jpg, exif=raw_exif_bytes, icc_profile=p3_icc)
+            rep_ok = iq.evaluate_single_exif(p_jpg, require_p3=True, expect_lens="1x")
+            self.assertTrue(rep_ok["overall_pass"], rep_ok)
+            self.assertEqual(rep_ok["exif_score_10"], 10.0)
+            self.assertTrue(rep_ok["is_display_p3"])
+            self.assertEqual(rep_ok["iso"], 125)
+            # Wrong lens expectation (2x on 24mm photo) MUST fail
+            self.assertFalse(iq.evaluate_single_exif(p_jpg, require_p3=True, expect_lens="2x")["overall_pass"])
+
+            # 2) Synthetic ISO-BMFF .heic with colr(nclx primaries=12 Display P3) + EXIF -> pure-Python BMFF PASS
+            nclx_payload = (12).to_bytes(2, "big") + (13).to_bytes(2, "big") + (6).to_bytes(2, "big") + b"\x80"
+            colr_box = (8 + 4 + len(nclx_payload)).to_bytes(4, "big") + b"colr" + b"nclx" + nclx_payload
+            p_heic = tdp / "synthetic_p3.heic"
+            p_heic.write_bytes(b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00heic" + colr_box + raw_exif_bytes)
+            rep_heic = iq.evaluate_single_exif(p_heic, require_p3=True, expect_lens="1x")
+            self.assertTrue(rep_heic["overall_pass"], rep_heic)
+            self.assertTrue(rep_heic["is_display_p3"])
+            self.assertEqual(rep_heic["color_profile_source"], "heic:nclx")
+
+            # 3) sRGB-only JPEG MUST fail when require_p3=True
+            p_srgb = tdp / "srgb_only.jpg"
+            Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(p_srgb, exif=raw_exif_bytes, icc_profile=srgb_icc)
+            rep_srgb = iq.evaluate_single_exif(p_srgb, require_p3=True)
+            self.assertFalse(rep_srgb["overall_pass"])
+            self.assertTrue(any("MISSING_DISPLAY_P3_PROFILE" in f for f in rep_srgb["failures"]))
+
+    def test_36_exif_audit_cli_and_dashboard_integration(self) -> None:
+        hdr = bytearray(128)
+        hdr[36:40] = b"acsp"
+        utf16 = "Display P3".encode("utf-16-be")
+        mluc = b"mluc\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (12).to_bytes(4, "big") + b"enUS" + len(utf16).to_bytes(4, "big") + (28).to_bytes(4, "big") + utf16
+        p3_icc = bytes(hdr) + (1).to_bytes(4, "big") + b"desc" + (144).to_bytes(4, "big") + len(mluc).to_bytes(4, "big") + mluc
+
+        ex = Image.Exif()
+        ex[0x010F] = "Apple"; ex[0x0110] = "iPhone 17 Pro"; ex[0x0112] = 1
+        sub = ex.get_ifd(0x8769)
+        sub[0x9003] = "2026:12:07 05:00:00"; sub[0xA434] = "iPhone 17 Pro back camera"
+        sub[0x920A] = 6.765; sub[0xA405] = 24; sub[0x829D] = 1.78; sub[0x829A] = 1.0 / 60.0; sub[0x8827] = 200
+
+        with tempfile.TemporaryDirectory(prefix="test_exif_cli_") as td:
+            tdp = pathlib.Path(td)
+            p_ok = tdp / "good_1x.jpg"
+            Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(p_ok, exif=ex.tobytes(), icc_profile=p3_icc)
+            p_stripped = tdp / "stripped.png"
+            Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(p_stripped)
+
+            j_ex = tdp / "exif.json"
+            m_ex = tdp / "exif.md"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--exif-audit", str(p_ok), "--require-p3", "--expect-lens", "1x",
+                    "--json-out", str(j_ex), "--md-out", str(m_ex), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("Camera EXIF & Color-Profile Audit", m_ex.read_text(encoding="utf-8"))
+
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--exif-audit", str(p_stripped), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+
+            # Attach exif.json into --dashboard HTML
+            p_rep = tdp / "rep.json"
+            p_rep.write_text(json.dumps({"reference": "Stock", "samples": [{"label": "Stock", "parity_score_10": 10.0}, {"label": "cand", "parity_score_10": 9.4}]}), encoding="utf-8")
+            out_h = tdp / "dash_exif.html"
+            r_d = subprocess.run(
+                [sys.executable, str(THIS_DIR / "eval_iq.py"), "--dashboard", str(p_rep), "--dashboard-extra", str(j_ex), "--dashboard-out", str(out_h)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_d.returncode, 0, r_d.stdout + r_d.stderr)
+            self.assertIn("EXIF &amp; Display P3 Color-Profile Audit", out_h.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

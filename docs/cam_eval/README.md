@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`), [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/triage/dashboard/blind-audit bridge), & [`scripts/cam_eval/verify_cam_live.py`](../../scripts/cam_eval/verify_cam_live.py) (zero-write read-only live daemon/kernel contract verifier, `nx789j.cam.verify.v1`)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (32 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `verify_cam_live` + `wave_pipeline` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (36 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--series` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -140,10 +140,21 @@ python3 scripts/cam_eval/eval_iq.py \
 - **Actionable Output**: Ranks defects by `(severity, -confidence)`, prints exact corroborating log evidence, likely source files, and remediation hints; also auto-runs inside `wave_pipeline.py` (emitting `triage.json` whenever any suspect fires).
 
 ### Zero-Write Live Camera Health Verifier (`verify_cam_live.py`)
-Strictly read-only runtime contract checker (schema `nx789j.cam.verify.v1`, exit `0` PASS / `1` FAIL) validating `cam3ad --ping` (`CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1`), `sysctl -n hw.nx789j_cam_stats` (`live_err=0`, `pd_err=0`, `live_wdog=0`, `live_ovf=0`, `s3a_sf=0`, `q=0`, idle `dma_held=0`/`camcc=0/0`), `cam3ad` + `cameracaptured` process health, zero `fsbp_Autofocus -12780` errors, and zero camera `.ips` crashes:
+Strictly read-only runtime contract checker (schemas `nx789j.cam.verify.v1` & `nx789j.cam.series.v1`, exit `0` PASS / `1` FAIL) validating `cam3ad --ping` (`CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1`), `sysctl -n hw.nx789j_cam_stats` (`live_err=0`, `pd_err=0`, `live_wdog=0`, `live_ovf=0`, `s3a_sf=0`, `q=0`, idle `dma_held=0`/`camcc=0/0`), `cam3ad` + `cameracaptured` process health, zero `fsbp_Autofocus -12780` errors, zero camera `.ips` crashes, plus multi-frame time-series black-screen stall / 3A deadlock / `idle -> streaming -> idle` leak-closure detection:
 ```sh
 python3 scripts/cam_eval/verify_cam_live.py --offline-fixture all
+python3 scripts/cam_eval/verify_cam_live.py --offline-fixture series-all
 python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --expect-profile post-capture --json-out cam_live_verify.json
+python3 scripts/cam_eval/verify_cam_live.py --com7 COM7 --com7-series 5 --interval-ms 500 --series-mode streaming
+```
+
+### EXIF & Display P3 Color-Profile Completeness Audit (`--exif-audit`)
+Verify pulled iOS `.HEIC`/`.JPG`/`.PNG` captures carry complete camera metadata (`Make`/`Model`, `LensModel`, `FocalLength` + `FocalLengthIn35mmFilm`, `FNumber`, `ExposureTime`, `ISO`, `DateTimeOriginal`, `Orientation`) and embedded ICC / ISO-BMFF `colr` (`prof`/`rICC`/`nclx`) Display P3 wide-gamut profiles (pure-Python HEIC ISO-BMFF parser works even without `pillow_heif`):
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --exif-audit out/waves/v58-wave6/raw_pulls \
+  --require-p3 --expect-lens 1x \
+  --json-out exif_audit.json --md-out exif_audit.md --fail-on-regression
 ```
 
 ### Single-File Offline HTML Morning Dashboard (`--dashboard`)

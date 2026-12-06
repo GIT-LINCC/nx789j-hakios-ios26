@@ -35,9 +35,11 @@ import pathlib
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 VERIFY_SCHEMA = "nx789j.cam.verify.v1"
+SERIES_SCHEMA = "nx789j.cam.series.v1"
 
 VALID_PROFILES = (
     "any",
@@ -47,8 +49,11 @@ VALID_PROFILES = (
     "multicam-done",
 )
 
+VALID_SERIES_MODES = ("auto", "streaming", "lifecycle")
+
 ALL_FIXTURES = (
     "all",
+    "series-all",
     "boot-idle",
     "streaming-1x",
     "post-capture",
@@ -573,6 +578,8 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
 
 
 def run_offline_suite(fixture: str) -> Dict[str, Any]:
+    if fixture == "series-all":
+        return run_offline_series_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
@@ -632,6 +639,358 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
     }
 
 
+def _make_series_snapshot(
+    live_on: int,
+    live_frames: int,
+    s0: int,
+    s1: int = 0,
+    s2: int = 0,
+    s3: int = 0,
+    f3a: int = 0,
+    live_err: int = 0,
+    pd_err: int = 0,
+    dma_held: Optional[int] = None,
+    camcc: Optional[Tuple[int, int]] = None,
+    live_sensor: int = 0,
+    extra_log: str = "",
+) -> Dict[str, str]:
+    """Synthesize one deterministic readonly camera snapshot dict for time-series testing."""
+    ps_ok = (
+        "root   312  0.4  0.8 412000 32100 ??  Ss  02:00AM 0:04.12 /redwood/bin/cam3ad --daemon\n"
+        "mobile 418  1.8  1.5 920000 68400 ??  Ss  02:00AM 0:18.40 /usr/libexec/cameracaptured\n"
+    )
+    dma = (4 if live_on else 0) if dma_held is None else dma_held
+    cc = ((1, 1) if live_on else (0, 0)) if camcc is None else camcc
+    active = 1 if live_on else 0
+    ping = f"CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a={f3a} fpd={max(0, f3a - 2)}\n"
+    stats = (
+        "dev=nx789j mode=4 state=done cmddb=16/16 pm8010m=1 smmu_smr=120/128 smmu_cb=60/64 "
+        "gdsc=1 pll0=1 mclk_khz=24000 s3_id=0x50 s3_ok=1 s3_mclk=1 s3_bus=1/1 "
+        "s0_id=0x5650 s0_ok=1 s0_mclk=1 s0_bus=1/1 "
+        "s3a_tpg=0x100 s3a_csid=0x680 s3a_vfe=0x680 s3a_frames=4 s3a_nz=99 s3a_bars=8 "
+        "s3a_fnv=0x12345678 s3a_sf=0x0 s3a_ok=1 s3a_err=0 "
+        "s3b_ok=1 s3b_pat_frames=4 s3b_scene_frames=4 s3b_fnv=0x87654321 s3b_err=0 "
+        f"live=1 live_on={live_on} live_sensor={live_sensor} live_frames={live_frames} "
+        f"s0={s0} s1={s1} s2={s2} s3={s3} "
+        f"vcm_ok=1 vcm_pos=524 vcm_steps=12 ois_mode={live_on} af_cal=210/780/512 "
+        f"pd_en=1 pd_frames={max(0, s0 - 2)} pd_err={pd_err} eep=0x7/0x7 "
+        f"live_err={live_err} live_rearm=0 live_ovf=0 live_wdog=0 dma_held={dma} "
+        f"active={active} camcc={cc[0]}/{cc[1]} q=0\n"
+    )
+    log = "cam3ad: M4 SPG4 rc=0 ISO=400 ADRC=1.40 dac=524 pd_conf=410\n" + extra_log
+    return {"ping": ping, "stats": stats, "ps": ps_ok, "crashes": "", "log": log}
+
+
+def load_series_file(path: pathlib.Path) -> List[Dict[str, str]]:
+    """Load multi-snapshot camera telemetry from NDJSON, JSON array, or `--- SAMPLE ---` text."""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return []
+    # 1) JSON array
+    if raw.startswith("["):
+        arr = json.loads(raw)
+        if isinstance(arr, list):
+            return [
+                {
+                    "ping": str(item.get("ping", "")),
+                    "stats": str(item.get("stats", "")),
+                    "ps": str(item.get("ps", "")),
+                    "crashes": str(item.get("crashes", "")),
+                    "log": str(item.get("log", "")),
+                }
+                for item in arr
+                if isinstance(item, dict)
+            ]
+    # 2) NDJSON (each non-empty line is a JSON dict)
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if lines and all(ln.lstrip().startswith("{") and ln.rstrip().endswith("}") for ln in lines):
+        out: List[Dict[str, str]] = []
+        for ln in lines:
+            item = json.loads(ln)
+            out.append({
+                "ping": str(item.get("ping", "")),
+                "stats": str(item.get("stats", "")),
+                "ps": str(item.get("ps", "")),
+                "crashes": str(item.get("crashes", "")),
+                "log": str(item.get("log", "")),
+            })
+        return out
+    # 3) Delimited bundle blocks (`--- SAMPLE ---` or `[SAMPLE]`)
+    chunks = re.split(r"(?m)^\s*(?:---\s*SAMPLE(?:\s+\d+)?\s*---|\[SAMPLE(?:\s+\d+)?\])\s*$", raw)
+    out_blocks: List[Dict[str, str]] = []
+    for ch in chunks:
+        if ch.strip():
+            out_blocks.append(split_combined_bundle(ch))
+    return out_blocks
+
+
+def verify_camera_series(
+    samples: Sequence[Dict[str, str]],
+    expect_mode: str = "auto",
+    require_ps: bool = True,
+) -> Dict[str, Any]:
+    """Validate multi-frame time-series camera health, black-screen stall & leak-closure invariants."""
+    if expect_mode not in VALID_SERIES_MODES:
+        raise ValueError(f"Unknown series_mode {expect_mode!r}; expected one of {VALID_SERIES_MODES}")
+
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    _chk("series_min_samples", len(samples) >= 2, f"count={len(samples)}")
+    per_sample: List[Dict[str, Any]] = []
+    for idx, s in enumerate(samples):
+        res = verify_camera_live(
+            ping_text=s.get("ping", ""),
+            stats_text=s.get("stats", ""),
+            ps_text=s.get("ps", ""),
+            crash_text=s.get("crashes", ""),
+            log_text=s.get("log", ""),
+            expect_profile="any",
+            require_ps=require_ps,
+        )
+        per_sample.append(res)
+
+    bad_idxs = [i for i, r in enumerate(per_sample) if r["verdict"] != "PASS"]
+    _chk(
+        "series_all_snapshots_pass",
+        len(bad_idxs) == 0,
+        f"failed_indices={bad_idxs}" + (f" sample0_err={per_sample[bad_idxs[0]]['failures'][:2]}" if bad_idxs else ""),
+    )
+
+    rollbacks: List[str] = []
+    err_growth: List[str] = []
+    blackscreen_stalls: List[str] = []
+    af3a_stalls: List[str] = []
+    close_leaks: List[str] = []
+    saw_streaming = False
+    saw_close_transition = False
+
+    for i in range(len(per_sample)):
+        st_cur = per_sample[i]["parsed"]["stats"]
+        if st_cur.get("live_on") == 1:
+            saw_streaming = True
+        if i == 0:
+            continue
+        st_prev = per_sample[i - 1]["parsed"]["stats"]
+        pg_prev = per_sample[i - 1]["parsed"]["ping"]
+        pg_cur = per_sample[i]["parsed"]["ping"]
+
+        if not (st_prev.get("present") and st_cur.get("present")):
+            continue
+
+        lf0 = int(st_prev.get("live_frames") or 0)
+        lf1 = int(st_cur.get("live_frames") or 0)
+        if lf1 < lf0:
+            rollbacks.append(f"t{i - 1}->t{i}:live_frames({lf0}->{lf1})")
+        for sk in ("s0", "s1", "s2", "s3"):
+            v0, v1 = int(st_prev.get(sk) or 0), int(st_cur.get(sk) or 0)
+            if v1 < v0:
+                rollbacks.append(f"t{i - 1}->t{i}:{sk}({v0}->{v1})")
+
+        for ek in ("live_err", "pd_err", "live_wdog", "live_ovf"):
+            e0, e1 = int(st_prev.get(ek) or 0), int(st_cur.get(ek) or 0)
+            if e1 > e0:
+                err_growth.append(f"t{i - 1}->t{i}:{ek}({e0}->{e1})")
+
+        # Black-screen / frozen-frame stall detector while continuously streaming
+        if st_prev.get("live_on") == 1 and st_cur.get("live_on") == 1:
+            if lf1 <= lf0:
+                blackscreen_stalls.append(f"t{i - 1}->t{i}:live_frames_frozen={lf1}")
+            elif (lf1 - lf0) >= 10:
+                f3a0 = int(pg_prev.get("f3a") or 0)
+                f3a1 = int(pg_cur.get("f3a") or 0)
+                if f3a1 <= f3a0:
+                    af3a_stalls.append(f"t{i - 1}->t{i}:f3a_frozen={f3a1}_while_frames_+{lf1 - lf0}")
+
+        # Lifecycle close transition: streaming (1) -> idle (0) must close DMA & CamCC leaks!
+        if st_prev.get("live_on") == 1 and st_cur.get("live_on") == 0:
+            saw_close_transition = True
+            dma1 = int(st_cur.get("dma_held") or 0)
+            cc1 = st_cur.get("camcc") or [0, 0]
+            if dma1 != 0 or cc1 != [0, 0]:
+                close_leaks.append(f"t{i}:dma_held={dma1},camcc={cc1}")
+
+    _chk("series_monotonic_frame_counters", len(rollbacks) == 0, f"rollbacks={rollbacks}")
+    _chk("series_zero_error_counter_growth", len(err_growth) == 0, f"growth={err_growth}")
+    _chk("series_no_blackscreen_frame_stall", len(blackscreen_stalls) == 0, f"stalls={blackscreen_stalls}")
+    _chk("series_no_cam3ad_3a_stall", len(af3a_stalls) == 0, f"stalls={af3a_stalls}")
+    _chk("series_close_zero_dma_clk_leak", len(close_leaks) == 0, f"leaks={close_leaks}")
+
+    first_lf = int(per_sample[0]["parsed"]["stats"].get("live_frames") or 0) if per_sample else 0
+    last_lf = int(per_sample[-1]["parsed"]["stats"].get("live_frames") or 0) if per_sample else 0
+    last_on = per_sample[-1]["parsed"]["stats"].get("live_on") if per_sample else None
+
+    if expect_mode == "streaming":
+        _chk(
+            "series_mode_streaming_progression",
+            saw_streaming and last_lf > first_lf,
+            f"saw_streaming={saw_streaming} live_frames={first_lf}->{last_lf}",
+        )
+    elif expect_mode == "lifecycle":
+        _chk(
+            "series_mode_lifecycle_closure",
+            saw_streaming and saw_close_transition and last_on == 0 and last_lf > first_lf,
+            f"saw_streaming={saw_streaming} saw_close={saw_close_transition} last_on={last_on} frames={first_lf}->{last_lf}",
+        )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "readonly": True,
+        "series_mode": expect_mode,
+        "sample_count": len(samples),
+        "live_frames_start": first_lf,
+        "live_frames_end": last_lf,
+        "live_frames_delta": last_lf - first_lf,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def run_offline_series_suite() -> Dict[str, Any]:
+    """Deterministic CI suite verifying healthy time-series + 5 negative stall/leak tampers."""
+    # 1. Healthy streaming (5 monotonic samples)
+    s_stream = [
+        _make_series_snapshot(live_on=1, live_frames=100 + 30 * k, s0=100 + 30 * k, f3a=95 + 29 * k)
+        for k in range(5)
+    ]
+    # 2. Healthy lifecycle: idle -> streaming -> streaming -> idle (zero DMA/camcc leak on close)
+    s_life = [
+        _make_series_snapshot(live_on=0, live_frames=0, s0=0, f3a=0),
+        _make_series_snapshot(live_on=1, live_frames=32, s0=32, f3a=30),
+        _make_series_snapshot(live_on=1, live_frames=68, s0=68, f3a=65),
+        _make_series_snapshot(live_on=0, live_frames=74, s0=74, f3a=71, dma_held=0, camcc=(0, 0)),
+    ]
+    # 3. Healthy multicam switch: s0 -> s1 (UW) -> s2 (UDC) -> idle
+    s_mc = [
+        _make_series_snapshot(live_on=1, live_frames=40, s0=40, s1=0, s2=0, f3a=38, live_sensor=0),
+        _make_series_snapshot(live_on=1, live_frames=75, s0=45, s1=30, s2=0, f3a=72, live_sensor=1),
+        _make_series_snapshot(live_on=1, live_frames=110, s0=45, s1=35, s2=30, f3a=104, live_sensor=2),
+        _make_series_snapshot(live_on=0, live_frames=114, s0=45, s1=35, s2=34, f3a=108, live_sensor=2),
+    ]
+
+    pos_cases = [
+        ("series-streaming", s_stream, "streaming"),
+        ("series-lifecycle", s_life, "lifecycle"),
+        ("series-multicam-switch", s_mc, "lifecycle"),
+    ]
+    pos_res: Dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    for name, seq, mode in pos_cases:
+        r = verify_camera_series(seq, expect_mode=mode)
+        pos_res[name] = {
+            "verdict": r["verdict"],
+            "checks_passed": r["checks_passed"],
+            "checks_failed": r["checks_failed"],
+            "live_frames_delta": r["live_frames_delta"],
+        }
+        total_passed += r["checks_passed"]
+        total_failed += r["checks_failed"]
+        if r["verdict"] != "PASS":
+            all_ok = False
+
+    # Negative guards (ALL 5 MUST FAIL cleanly!)
+    # N1: Black-screen stall (live_on==1 while live_frames freezes!)
+    n_stall = [
+        _make_series_snapshot(live_on=1, live_frames=120, s0=120, f3a=118),
+        _make_series_snapshot(live_on=1, live_frames=120, s0=120, f3a=118),
+    ]
+    # N2: Error growth mid-stream (live_err 0 -> 2)
+    n_err = [
+        _make_series_snapshot(live_on=1, live_frames=100, s0=100, f3a=96, live_err=0),
+        _make_series_snapshot(live_on=1, live_frames=130, s0=130, f3a=125, live_err=2),
+    ]
+    # N3: Frame counter rollback (silent driver reset)
+    n_roll = [
+        _make_series_snapshot(live_on=1, live_frames=200, s0=200, f3a=195),
+        _make_series_snapshot(live_on=1, live_frames=15, s0=15, f3a=210),
+    ]
+    # N4: DMA/CamCC leak after streaming -> idle close
+    n_leak = [
+        _make_series_snapshot(live_on=1, live_frames=60, s0=60, f3a=58),
+        _make_series_snapshot(live_on=0, live_frames=66, s0=66, f3a=62, dma_held=2, camcc=(1, 0)),
+    ]
+    # N5: cam3ad 3A deadlock (live_frames +30 while f3a frozen)
+    n_3a = [
+        _make_series_snapshot(live_on=1, live_frames=100, s0=100, f3a=96),
+        _make_series_snapshot(live_on=1, live_frames=130, s0=130, f3a=96),
+    ]
+
+    neg_results: Dict[str, str] = {}
+    for name, seq, mode in [
+        ("fault-blackscreen-stall", n_stall, "streaming"),
+        ("fault-err-growth", n_err, "streaming"),
+        ("fault-counter-rollback", n_roll, "auto"),
+        ("fault-dma-leak-after-close", n_leak, "lifecycle"),
+        ("fault-3a-stall", n_3a, "streaming"),
+    ]:
+        r = verify_camera_series(seq, expect_mode=mode)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-series-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": pos_res,
+        "negative_guards": neg_results,
+    }
+
+
+def run_com7_series(
+    port: str,
+    hot_py_arg: Optional[str],
+    count: int,
+    interval_ms: int,
+    series_mode: str,
+    timeout_s: int,
+    transport_fn: Optional[Callable[[str], str]] = None,
+) -> Dict[str, Any]:
+    """Collect `count >= 2` strictly read-only live snapshots over COM7 (or mock transport in CI)."""
+    if count < 2:
+        raise ValueError(f"--com7-series requires count >= 2, got {count}")
+    if transport_fn is None:
+        hot_py = _find_hot_py(hot_py_arg)
+        def _exec(cmd: str) -> str:
+            return _run_readonly_com7_cmd(hot_py, port, cmd, timeout_s)
+    else:
+        def _exec(cmd: str) -> str:
+            assert_readonly_command(cmd)
+            return transport_fn(cmd)
+
+    samples: List[Dict[str, str]] = []
+    for idx in range(count):
+        samples.append({
+            "ping": _exec(READONLY_PING_CMD),
+            "stats": _exec(READONLY_STATS_CMD),
+            "ps": _exec(READONLY_PS_CMD),
+            "crashes": _exec(READONLY_CRASH_CMD),
+            "log": _exec(READONLY_LOG_CMD),
+        })
+        if idx + 1 < count and interval_ms > 0:
+            time.sleep(interval_ms / 1000.0)
+    return verify_camera_series(samples, expect_mode=series_mode, require_ps=True)
+
+
 def _find_hot_py(explicit: Optional[str]) -> pathlib.Path:
     if explicit:
         p = pathlib.Path(explicit)
@@ -689,6 +1048,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crash-file", type=pathlib.Path, help="Captured CrashReporter listing file")
     ap.add_argument("--log-file", type=pathlib.Path, help="Captured camera daemon/kernel log file")
     ap.add_argument("--com7", help="Run strictly read-only live check via hot.py on COM port (e.g. COM7)")
+    ap.add_argument("--com7-series", type=int, default=0, help="Collect N>=2 sequential read-only COM7 snapshots to catch black-screen stalls & leaks")
+    ap.add_argument("--interval-ms", type=int, default=500, help="Delay in ms between --com7-series snapshots (default: 500)")
+    ap.add_argument("--series-file", type=pathlib.Path, help="Verify multi-snapshot NDJSON / JSON array / delimited text file")
+    ap.add_argument("--series-mode", choices=VALID_SERIES_MODES, default="auto", help="Expected time-series profile (auto/streaming/lifecycle)")
     ap.add_argument("--hot-py", help="Path to hot.py for --com7 mode")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout seconds in --com7 mode (default: 15)")
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any", help="Expected camera runtime profile")
@@ -698,6 +1061,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
+    elif args.series_file:
+        seq = load_series_file(args.series_file)
+        res = verify_camera_series(seq, expect_mode=args.series_mode, require_ps=not args.no_require_ps)
+    elif args.com7 and args.com7_series > 0:
+        res = run_com7_series(args.com7, args.hot_py, args.com7_series, args.interval_ms, args.series_mode, args.timeout)
     elif args.com7:
         res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     elif args.stdin or args.bundle_file:
