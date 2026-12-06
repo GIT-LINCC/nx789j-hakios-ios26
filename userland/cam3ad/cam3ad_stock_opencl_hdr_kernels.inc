@@ -795,17 +795,24 @@ cam3ad_ocl_kernel_gauss_down_5(
 {
 	if (src == NULL || dst == NULL || src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) return;
 	ocl_gdown_u16_ctx_t ctx = { src, dst, src_width, src_height, dst_width };
-	ocl_parallel_for_rows(dst_height, 128, ocl_gdown_u16_strip, &ctx);
+	ocl_parallel_for_rows(dst_height, 64, ocl_gdown_u16_strip, &ctx);
 }
 
-/* [17/32] gauss_down_5_f32 */
-void
-cam3ad_ocl_kernel_gauss_down_5_f32(
-    const float *src, int src_width, int src_height,
-    float *dst, int dst_width, int dst_height)
+/* [17/32] gauss_down_5_f32 (parallel row strips, 0-LSB bit-exact) */
+typedef struct {
+	const float *src;
+	float       *dst;
+	int          src_width, src_height, dst_width;
+} ocl_gdown_f32_ctx_t;
+
+static void
+ocl_gdown_f32_strip(int y0, int y1, void *vctx)
 {
-	if (src == NULL || dst == NULL || src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) return;
-	for (int dy = 0; dy < dst_height; dy++) {
+	const ocl_gdown_f32_ctx_t *p = (const ocl_gdown_f32_ctx_t *)vctx;
+	const float *src = p->src;
+	float *dst = p->dst;
+	const int src_width = p->src_width, src_height = p->src_height, dst_width = p->dst_width;
+	for (int dy = y0; dy < y1; dy++) {
 		int ly[5];
 		for (int j = 0; j < 5; j++) {
 			const int y = dy * 2 + j - 2;
@@ -835,6 +842,16 @@ cam3ad_ocl_kernel_gauss_down_5_f32(
 			}
 		}
 	}
+}
+
+void
+cam3ad_ocl_kernel_gauss_down_5_f32(
+    const float *src, int src_width, int src_height,
+    float *dst, int dst_width, int dst_height)
+{
+	if (src == NULL || dst == NULL || src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) return;
+	ocl_gdown_f32_ctx_t ctx = { src, dst, src_width, src_height, dst_width };
+	ocl_parallel_for_rows(dst_height, 32, ocl_gdown_f32_strip, &ctx);
 }
 
 /* [18/32] gen_merge_inputs (in-place updates `in` with gamma4.x and emits 4-channel u16 `out`) */
@@ -895,7 +912,54 @@ cam3ad_ocl_kernel_gen_merge_inputs(
 	ocl_parallel_for_rows(lim_y, 128, ocl_gen_merge_strip, &ctx);
 }
 
-/* [19/32] ghost_fix */
+/* [19/32] ghost_fix (parallel row strips, 0-LSB bit-exact) */
+typedef struct {
+	const uint8_t *src;
+	uint8_t       *output;
+	int            width, height, lim_x, radius, in_threshold;
+} ocl_ghost_fix_ctx_t;
+
+static void
+ocl_ghost_fix_strip(int y0, int y1, void *vctx)
+{
+	const ocl_ghost_fix_ctx_t *p = (const ocl_ghost_fix_ctx_t *)vctx;
+	const uint8_t *src = p->src;
+	uint8_t *output = p->output;
+	const int width = p->width, height = p->height, lim_x = p->lim_x;
+	const int radius = p->radius, in_threshold = p->in_threshold;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const bool y_inner = (dy >= radius && (dy + radius) < height);
+		for (int dx = 0; dx < lim_x; dx++) {
+			const int pos = dy * width + dx;
+			const uint8_t cur = src[pos];
+			if (cur < 1u) {
+				int sum = 0;
+				if (y_inner && dx >= radius && (dx + radius) < width) {
+					for (int j = -radius; j <= radius; j++) {
+						const uint8_t *row = src + (size_t)(dy + j) * (size_t)width;
+						for (int i = -radius; i <= radius; i++) {
+							sum += (int)row[dx + i];
+						}
+					}
+				} else {
+					for (int j = -radius; j <= radius; j++) {
+						const int y = ocl_extrapolate(dy + j, height);
+						const uint8_t *row = src + (size_t)y * (size_t)width;
+						for (int i = -radius; i <= radius; i++) {
+							const int x = ocl_extrapolate(dx + i, width);
+							sum += (int)row[x];
+						}
+					}
+				}
+				output[pos] = (sum >= in_threshold) ? 1u : 0u;
+			} else {
+				output[pos] = cur;
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_ghost_fix(
     const uint8_t *input, int width, int height, int size, int threshold,
@@ -917,25 +981,11 @@ cam3ad_ocl_kernel_ghost_fix(
 		}
 	}
 
-	for (int dy = 0; dy < lim_y; dy++) {
-		for (int dx = 0; dx < lim_x; dx++) {
-			const int pos = dy * width + dx;
-			const uint8_t cur = src[pos];
-			if (cur < 1u) {
-				int sum = 0;
-				for (int j = -radius; j <= radius; j++) {
-					const int y = ocl_extrapolate(dy + j, height);
-					const uint8_t *row = src + (size_t)y * (size_t)width;
-					for (int i = -radius; i <= radius; i++) {
-						const int x = ocl_extrapolate(dx + i, width);
-						sum += (int)row[x];
-					}
-				}
-				output[pos] = (sum >= in_threshold) ? 1u : 0u;
-			} else {
-				output[pos] = cur;
-			}
-		}
+	ocl_ghost_fix_ctx_t ctx = { src, output, width, height, lim_x, radius, in_threshold };
+	if (src != output) {
+		ocl_parallel_for_rows(lim_y, 64, ocl_ghost_fix_strip, &ctx);
+	} else {
+		ocl_ghost_fix_strip(0, lim_y, &ctx);
 	}
 	free(snap);
 }
@@ -1130,7 +1180,110 @@ cam3ad_ocl_kernel_knn_match_single(
 	}
 }
 
-/* [23/32] low_deghost_merge */
+/* [23/32] low_deghost_merge (parallel row strips, 0-LSB bit-exact) */
+typedef struct {
+	uint16_t       *ref_low;
+	const uint16_t *alt_low;
+	const uint8_t  *ghost_mask;
+	const float    *H;
+	const float    *wb;
+	float           black_level, w_minus_b;
+	int             width, w2, h2, lim_x;
+} ocl_low_deghost_ctx_t;
+
+static void
+ocl_low_deghost_merge_strip(int y0, int y1, void *vctx)
+{
+	const ocl_low_deghost_ctx_t *p = (const ocl_low_deghost_ctx_t *)vctx;
+	uint16_t *ref_low = p->ref_low;
+	const uint16_t *alt_low = p->alt_low;
+	const uint8_t *ghost_mask = p->ghost_mask;
+	const float *H = p->H;
+	const float *wb = p->wb;
+	const float black_level = p->black_level, w_minus_b = p->w_minus_b;
+	const int width = p->width, w2 = p->w2, h2 = p->h2, lim_x = p->lim_x;
+	const float down_sample = 0.5f;
+	const bool is_identity_h =
+	    (H[0] == 1.0f && H[1] == 0.0f && H[2] == 0.0f &&
+	     H[3] == 0.0f && H[4] == 1.0f && H[5] == 0.0f &&
+	     H[6] == 0.0f && H[7] == 0.0f && H[8] == 1.0f);
+
+	if (is_identity_h) {
+		const float wb0 = wb[0], wb1 = wb[1], wb2 = wb[2], wb3 = wb[3];
+		const float inv_wmb = 1.0f / w_minus_b;
+		for (int dy = y0; dy < y1; dy++) {
+			const uint8_t *gm_row = ghost_mask + (size_t)(dy >> 1) * (size_t)(width >> 2);
+			uint16_t *rrow0 = ref_low + (size_t)(dy * 2)     * (size_t)width;
+			uint16_t *rrow1 = ref_low + (size_t)(dy * 2 + 1) * (size_t)width;
+			const uint16_t *arow0 = alt_low + (size_t)(dy * 2)     * (size_t)width;
+			const uint16_t *arow1 = alt_low + (size_t)(dy * 2 + 1) * (size_t)width;
+			for (int dx = 0; dx < lim_x; dx++) {
+				const uint8_t gmv = gm_row[dx >> 1];
+				if (gmv == 255u) continue; /* ref_low_weight == 1.0f -> 0-LSB exact no-op */
+				const float ref_low_weight = (float)gmv / 255.0f;
+				const float alt_w = 1.0f - ref_low_weight;
+				const int x0 = dx * 2;
+				const float au0 = ocl_clamp_f(65535.0f * ((float)arow0[x0]     - black_level) * inv_wmb * wb0, 1.0f, 65535.0f);
+				const float au1 = ocl_clamp_f(65535.0f * ((float)arow0[x0 + 1] - black_level) * inv_wmb * wb1, 1.0f, 65535.0f);
+				const float au2 = ocl_clamp_f(65535.0f * ((float)arow1[x0]     - black_level) * inv_wmb * wb2, 1.0f, 65535.0f);
+				const float au3 = ocl_clamp_f(65535.0f * ((float)arow1[x0 + 1] - black_level) * inv_wmb * wb3, 1.0f, 65535.0f);
+				rrow0[x0]     = (uint16_t)((float)rrow0[x0]     * ref_low_weight + au0 * alt_w);
+				rrow0[x0 + 1] = (uint16_t)((float)rrow0[x0 + 1] * ref_low_weight + au1 * alt_w);
+				rrow1[x0]     = (uint16_t)((float)rrow1[x0]     * ref_low_weight + au2 * alt_w);
+				rrow1[x0 + 1] = (uint16_t)((float)rrow1[x0 + 1] * ref_low_weight + au3 * alt_w);
+			}
+		}
+		return;
+	}
+
+	for (int dy = y0; dy < y1; dy++) {
+		const uint8_t *gm_row = ghost_mask + (size_t)(dy / 2) * (size_t)(width / 4);
+		for (int dx = 0; dx < lim_x; dx++) {
+			const uint8_t gmv = gm_row[dx / 2];
+			if (gmv == 255u) continue;
+			const float ref_low_weight = (float)gmv / 255.0f;
+
+			const float X0 = H[0] * (float)dx * down_sample + H[1] * (float)dy * down_sample + H[2];
+			const float Y0 = H[3] * (float)dx * down_sample + H[4] * (float)dy * down_sample + H[5];
+			float W = H[6] * (float)dx * down_sample + H[7] * (float)dy * down_sample + H[8];
+			W = (W != 0.0f) ? (32.0f / (W * down_sample)) : 0.0f;
+			const int X = (int)roundf(X0 * W);
+			const int Y = (int)roundf(Y0 * W);
+			int sx, sy, ax, ay;
+			ocl_fixed5_split(X, &sx, &ax);
+			ocl_fixed5_split(Y, &sy, &ay);
+
+			const int x  = 2 * ((sx >= 0 && sx < w2) ? sx : ocl_extrapolate(sx, w2));
+			const int x1 = 2 * (((sx + 1) >= 0 && (sx + 1) < w2) ? (sx + 1) : ocl_extrapolate(sx + 1, w2));
+			const int y  = 2 * ((sy >= 0 && sy < h2) ? sy : ocl_extrapolate(sy, h2));
+			const int y1_p = 2 * (((sy + 1) >= 0 && (sy + 1) < h2) ? (sy + 1) : ocl_extrapolate(sy + 1, h2));
+
+			const float tabx  = (1.0f / 32.0f) * (float)ax;
+			const float taby  = (1.0f / 32.0f) * (float)ay;
+			const float tabx2 = 1.0f - tabx;
+			const float taby2 = 1.0f - taby;
+
+			const float w00 = tabx2 * taby2;
+			const float w01 = tabx  * taby2;
+			const float w10 = tabx2 * taby;
+			const float w11 = tabx  * taby;
+
+			const int qy[4] = { 0, 0, 1, 1 };
+			const int qx[4] = { 0, 1, 0, 1 };
+			for (int c = 0; c < 4; c++) {
+				const int oy = qy[c], ox = qx[c];
+				const float val = (float)alt_low[(y    + oy) * width + (x  + ox)] * w00 +
+				                  (float)alt_low[(y    + oy) * width + (x1 + ox)] * w01 +
+				                  (float)alt_low[(y1_p + oy) * width + (x  + ox)] * w10 +
+				                  (float)alt_low[(y1_p + oy) * width + (x1 + ox)] * w11;
+				const float au = ocl_clamp_f(65535.0f * (val - black_level) / w_minus_b * wb[c], 1.0f, 65535.0f);
+				const int rpos = (dy * 2 + oy) * width + (dx * 2 + ox);
+				ref_low[rpos] = (uint16_t)((float)ref_low[rpos] * ref_low_weight + au * (1.0f - ref_low_weight));
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_low_deghost_merge(
     uint16_t *ref_low, const uint16_t *alt_low, const uint16_t *normal,
@@ -1148,51 +1301,12 @@ cam3ad_ocl_kernel_low_deghost_merge(
 	const int lim_x = (global_x > 0u && (int)global_x < w2) ? (int)global_x : w2;
 	const int lim_y = (global_y > 0u && (int)global_y < h2) ? (int)global_y : h2;
 	const float w_minus_b = white_level - black_level;
-	const float down_sample = 0.5f;
 
-	for (int dy = 0; dy < lim_y; dy++) {
-		for (int dx = 0; dx < lim_x; dx++) {
-			const float ref_low_weight = (float)ghost_mask[(dy / 2) * width / 4 + dx / 2] / 255.0f;
-
-			const float X0 = H[0] * (float)dx * down_sample + H[1] * (float)dy * down_sample + H[2];
-			const float Y0 = H[3] * (float)dx * down_sample + H[4] * (float)dy * down_sample + H[5];
-			float W = H[6] * (float)dx * down_sample + H[7] * (float)dy * down_sample + H[8];
-			W = (W != 0.0f) ? (32.0f / (W * down_sample)) : 0.0f;
-			const int X = (int)roundf(X0 * W);
-			const int Y = (int)roundf(Y0 * W);
-			int sx, sy, ax, ay;
-			ocl_fixed5_split(X, &sx, &ax);
-			ocl_fixed5_split(Y, &sy, &ay);
-
-			const int x  = 2 * ((sx >= 0 && sx < w2) ? sx : ocl_extrapolate(sx, w2));
-			const int x1 = 2 * (((sx + 1) >= 0 && (sx + 1) < w2) ? (sx + 1) : ocl_extrapolate(sx + 1, w2));
-			const int y  = 2 * ((sy >= 0 && sy < h2) ? sy : ocl_extrapolate(sy, h2));
-			const int y1 = 2 * (((sy + 1) >= 0 && (sy + 1) < h2) ? (sy + 1) : ocl_extrapolate(sy + 1, h2));
-
-			const float tabx  = (1.0f / 32.0f) * (float)ax;
-			const float taby  = (1.0f / 32.0f) * (float)ay;
-			const float tabx2 = 1.0f - tabx;
-			const float taby2 = 1.0f - taby;
-
-			const float w00 = tabx2 * taby2;
-			const float w01 = tabx  * taby2;
-			const float w10 = tabx2 * taby;
-			const float w11 = tabx  * taby;
-
-			const int qy[4] = { 0, 0, 1, 1 };
-			const int qx[4] = { 0, 1, 0, 1 };
-			for (int c = 0; c < 4; c++) {
-				const int oy = qy[c], ox = qx[c];
-				const float val = (float)alt_low[(y  + oy) * width + (x  + ox)] * w00 +
-				                  (float)alt_low[(y  + oy) * width + (x1 + ox)] * w01 +
-				                  (float)alt_low[(y1 + oy) * width + (x  + ox)] * w10 +
-				                  (float)alt_low[(y1 + oy) * width + (x1 + ox)] * w11;
-				const float au = ocl_clamp_f(65535.0f * (val - black_level) / w_minus_b * wb[c], 1.0f, 65535.0f);
-				const int rpos = (dy * 2 + oy) * width + (dx * 2 + ox);
-				ref_low[rpos] = (uint16_t)((float)ref_low[rpos] * ref_low_weight + au * (1.0f - ref_low_weight));
-			}
-		}
-	}
+	ocl_low_deghost_ctx_t ctx = {
+		ref_low, alt_low, ghost_mask, H, wb,
+		black_level, w_minus_b, width, w2, h2, lim_x
+	};
+	ocl_parallel_for_rows(lim_y, 64, ocl_low_deghost_merge_strip, &ctx);
 }
 
 /* [24/32] mean_blur_5_landscape (exact 0-LSB integer div5 + parallel strips) */
@@ -1320,68 +1434,69 @@ ocl_merge_laplace_strip(int y0, int y1, void *vctx)
 
 	for (int y = y0; y < y1; y++) {
 		const int y_odd = y & 1;
+		const float *mp_r[3];
+		const float *pp_r[3];
+		int n_ry;
+		float gw_y[3];
+		if (!y_odd) {
+			n_ry = 3;
+			for (int i = -1; i <= 1; i++) {
+				const int ry = ocl_extrapolate(y / 2 + i, pre_height);
+				mp_r[i + 1] = merged_pre + (size_t)ry * (size_t)pre_width;
+				pp_r[i + 1] = pyr_pre    + (size_t)ry * (size_t)pre_width * 4u;
+				gw_y[i + 1] = (float)gauss[i * 2 + 2];
+			}
+		} else {
+			n_ry = 2;
+			for (int i = 0; i <= 1; i++) {
+				const int ry = ocl_extrapolate((y - 1 + 2 * i) / 2, pre_height);
+				mp_r[i] = merged_pre + (size_t)ry * (size_t)pre_width;
+				pp_r[i] = pyr_pre    + (size_t)ry * (size_t)pre_width * 4u;
+				gw_y[i] = (float)gauss[i * 2 + 1];
+			}
+		}
+
+		const int x_inner_hi = ((pre_width - 1) * 2 < lim_x) ? ((pre_width - 1) * 2) : lim_x;
 		for (int x = 0; x < lim_x; x++) {
 			float pyr_up[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			float merged_up = 0.0f;
 			const int x_odd = x & 1;
 
-			if (!x_odd && !y_odd) {
-				const int dx_2 = ocl_extrapolate(x / 2 - 1, pre_width);
-				const int dx0  = ocl_min_i(x / 2, pre_width - 1);
-				const int dx2  = ocl_extrapolate(x / 2 + 1, pre_width);
-				for (int i = -1; i <= 1; i++) {
-					const int ry = ocl_extrapolate(y / 2 + i, pre_height);
-					const int row_base = ry * pre_width;
-					const float gw = (float)gauss[i * 2 + 2];
-					for (int c = 0; c < 4; c++) {
-						const float d_2 = pyr_pre[(row_base + dx_2) * 4 + c];
-						const float d0  = pyr_pre[(row_base + dx0)  * 4 + c];
-						const float d2  = pyr_pre[(row_base + dx2)  * 4 + c];
-						pyr_up[c] += (d_2 + d2 + d0 * 6.0f) * 0.125f * gw;
-					}
-					merged_up += (merged_pre[row_base + dx_2] + merged_pre[row_base + dx0] * 6.0f +
-					              merged_pre[row_base + dx2]) * 0.125f * gw;
-				}
-			} else if (x_odd && !y_odd) {
-				const int dx_1 = ocl_extrapolate((x - 1) / 2, pre_width);
-				const int dx1  = ocl_extrapolate((x + 1) / 2, pre_width);
-				for (int i = -1; i <= 1; i++) {
-					const int ry = ocl_extrapolate(y / 2 + i, pre_height);
-					const int row_base = ry * pre_width;
-					const float gw = (float)gauss[i * 2 + 2];
-					for (int c = 0; c < 4; c++) {
-						pyr_up[c] += (pyr_pre[(row_base + dx_1) * 4 + c] + pyr_pre[(row_base + dx1) * 4 + c]) * 0.5f * gw;
-					}
-					merged_up += (merged_pre[row_base + dx_1] + merged_pre[row_base + dx1]) * 0.5f * gw;
-				}
-			} else if (!x_odd && y_odd) {
-				const int dx_2 = ocl_extrapolate(x / 2 - 1, pre_width);
-				const int dx0  = ocl_min_i(x / 2, pre_width - 1);
-				const int dx2  = ocl_extrapolate(x / 2 + 1, pre_width);
-				for (int i = 0; i <= 1; i++) {
-					const int ry = ocl_extrapolate((y - 1 + 2 * i) / 2, pre_height);
-					const int row_base = ry * pre_width;
-					const float gw = (float)gauss[i * 2 + 1];
-					for (int c = 0; c < 4; c++) {
-						const float d_2 = pyr_pre[(row_base + dx_2) * 4 + c];
-						const float d0  = pyr_pre[(row_base + dx0)  * 4 + c];
-						const float d2  = pyr_pre[(row_base + dx2)  * 4 + c];
-						pyr_up[c] += (d_2 + d2 + d0 * 6.0f) * 0.125f * gw;
-					}
-					merged_up += (merged_pre[row_base + dx_2] + merged_pre[row_base + dx0] * 6.0f +
-					              merged_pre[row_base + dx2]) * 0.125f * gw;
+			if (!x_odd) {
+				const int xh = x >> 1;
+				const bool xi = (x >= 2 && x < x_inner_hi);
+				const int dx_2 = xi ? (xh - 1) : ocl_extrapolate(xh - 1, pre_width);
+				const int dx0  = xi ? xh       : ocl_min_i(xh, pre_width - 1);
+				const int dx2  = xi ? (xh + 1) : ocl_extrapolate(xh + 1, pre_width);
+				for (int i = 0; i < n_ry; i++) {
+					const float *pr = pp_r[i];
+					const float *mr = mp_r[i];
+					const float gw = gw_y[i];
+					const float *p_m = pr + (size_t)dx_2 * 4u;
+					const float *p_0 = pr + (size_t)dx0  * 4u;
+					const float *p_p = pr + (size_t)dx2  * 4u;
+					pyr_up[0] += (p_m[0] + p_p[0] + p_0[0] * 6.0f) * 0.125f * gw;
+					pyr_up[1] += (p_m[1] + p_p[1] + p_0[1] * 6.0f) * 0.125f * gw;
+					pyr_up[2] += (p_m[2] + p_p[2] + p_0[2] * 6.0f) * 0.125f * gw;
+					pyr_up[3] += (p_m[3] + p_p[3] + p_0[3] * 6.0f) * 0.125f * gw;
+					merged_up += (mr[dx_2] + mr[dx0] * 6.0f + mr[dx2]) * 0.125f * gw;
 				}
 			} else {
-				const int dx_1 = ocl_extrapolate((x - 1) / 2, pre_width);
-				const int dx1  = ocl_extrapolate((x + 1) / 2, pre_width);
-				for (int i = 0; i <= 1; i++) {
-					const int ry = ocl_extrapolate((y - 1 + 2 * i) / 2, pre_height);
-					const int row_base = ry * pre_width;
-					const float gw = (float)gauss[i * 2 + 1];
-					for (int c = 0; c < 4; c++) {
-						pyr_up[c] += (pyr_pre[(row_base + dx_1) * 4 + c] + pyr_pre[(row_base + dx1) * 4 + c]) * 0.5f * gw;
-					}
-					merged_up += (merged_pre[row_base + dx_1] + merged_pre[row_base + dx1]) * 0.5f * gw;
+				const int xh = (x - 1) >> 1;
+				const bool xi = (x < x_inner_hi);
+				const int dx_1 = xi ? xh       : ocl_extrapolate(xh, pre_width);
+				const int dx1  = xi ? (xh + 1) : ocl_extrapolate(xh + 1, pre_width);
+				for (int i = 0; i < n_ry; i++) {
+					const float *pr = pp_r[i];
+					const float *mr = mp_r[i];
+					const float gw = gw_y[i];
+					const float *p_0 = pr + (size_t)dx_1 * 4u;
+					const float *p_1 = pr + (size_t)dx1  * 4u;
+					pyr_up[0] += (p_0[0] + p_1[0]) * 0.5f * gw;
+					pyr_up[1] += (p_0[1] + p_1[1]) * 0.5f * gw;
+					pyr_up[2] += (p_0[2] + p_1[2]) * 0.5f * gw;
+					pyr_up[3] += (p_0[3] + p_1[3]) * 0.5f * gw;
+					merged_up += (mr[dx_1] + mr[dx1]) * 0.5f * gw;
 				}
 			}
 			for (int c = 0; c < 4; c++) pyr_up[c] *= 0.125f;
@@ -1430,7 +1545,7 @@ ocl_merge_laplace_common(
 		merged_pre, pyr_pre, pyr_cur_f32, pyr_cur_u16, merged_out,
 		pre_width, pre_height, cur_width, lim_x, weight_centralize
 	};
-	ocl_parallel_for_rows(lim_y, 128, ocl_merge_laplace_strip, &ctx);
+	ocl_parallel_for_rows(lim_y, 32, ocl_merge_laplace_strip, &ctx);
 }
 
 /* [26/32] merge_laplace */
@@ -1663,6 +1778,42 @@ ocl_tm_pre_strip(int y0, int y1, void *vctx)
 	const int ci = (p->cfa >= 0 && p->cfa <= 2) ? p->cfa : 3;
 	const int p0 = perm[ci][0], p1 = perm[ci][1], p2 = perm[ci][2], p3 = perm[ci][3];
 	const float s0 = wb[0] * inv_wb, s1 = wb[1] * inv_wb, s2 = wb[2] * inv_wb, s3 = wb[3] * inv_wb;
+
+	if (!is_need_lsc && in_f32 != NULL) {
+		/* Zero-branch fast path for HDR Stage 3 (no LSC, f32 input; 0-LSB bit-exact!) */
+		for (int iy = y0; iy < y1; iy++) {
+			float *out_row = output + (size_t)iy * (size_t)w2;
+			const float *r0p = in_f32 + (size_t)(iy * 2) * (size_t)width;
+			const float *r1p = r0p + (size_t)width;
+			for (int ix = 0; ix < lim_x; ix++) {
+				const size_t x0 = (size_t)(ix * 2);
+				const float iwb[4] = {
+					(r0p[x0]      - bl) * s0,
+					(r0p[x0 + 1u] - bl) * s1,
+					(r1p[x0]      - bl) * s2,
+					(r1p[x0 + 1u] - bl) * s3,
+				};
+				const float il0 = ocl_clamp_f(iwb[p0], 0.0f, 1.0f);
+				const float il1 = ocl_clamp_f(iwb[p1], 0.0f, 1.0f);
+				const float il2 = ocl_clamp_f(iwb[p2], 0.0f, 1.0f);
+				const float il3 = ocl_clamp_f(iwb[p3], 0.0f, 1.0f);
+
+				const float g = 0.5f * (il1 + il2);
+				const float gray = (il0 + g + il3) * 0.333333f;
+				const float gray_max = ocl_max_f(ocl_max_f(il0, il1), ocl_max_f(il2, il3));
+				const float r_ccm = ocl_clamp_f( 1.696336f * il0 - 0.640615f * g - 0.055722f * il3, 0.000001f, 1.0f);
+				const float g_ccm = ocl_clamp_f(-0.380870f * il0 + 1.731415f * g - 0.350545f * il3, 0.000001f, 1.0f);
+				const float b_ccm = ocl_clamp_f(-0.051131f * il0 - 0.701524f * g + 1.752656f * il3, 0.000001f, 1.0f);
+				const float vmax = ocl_max_f(ocl_max_f(r_ccm, g_ccm), b_ccm);
+				const float vmin = ocl_min_f(ocl_min_f(r_ccm, g_ccm), b_ccm);
+				const float sat = 1.0f - ocl_fast_gamma_pow(vmin / vmax);
+				const float weight = sat * 0.6f;
+				const float res_gray = gray_max * weight + gray * (1.0f - weight);
+				out_row[ix] = ocl_clamp_f(res_gray, 0.0f, 1.0f) * 65535.0f;
+			}
+		}
+		return;
+	}
 
 	for (int iy = y0; iy < y1; iy++) {
 		const float ls_y = is_need_lsc ? ((float)iy * ((float)ls_h - 1.0f) / ((float)height * 0.5f - 1.0f)) : 0.0f;

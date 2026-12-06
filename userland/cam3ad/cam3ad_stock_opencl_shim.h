@@ -156,6 +156,17 @@ void   cam3ad_stock_opencl_reset_stats(void);
 void   cam3ad_stock_opencl_set_mem_limit(size_t max_bytes);
 size_t cam3ad_stock_opencl_get_mem_limit(void);
 
+/* Job-scoped bounded worker pool & SVM scratch-slab reuse (0 persistent threads / 0 live bytes after end) */
+typedef void (*cam3ad_ocl_range_fn)(int begin, int end, int tid, void *ctx);
+
+void     cam3ad_ocl_job_scope_begin(void);
+void     cam3ad_ocl_job_scope_end(void);
+void     cam3ad_ocl_parallel_for_tid(int count, int min_per_worker,
+                                     cam3ad_ocl_range_fn fn, void *ctx);
+int      cam3ad_ocl_get_max_workers(void);
+uint32_t cam3ad_ocl_job_pool_active_workers(void);
+uint64_t cam3ad_ocl_svm_cache_bytes(void);
+
 /* Direct C-callable entrypoints for all 32 OpenCL kernels (5 Low-Light MFNR + 27 RawHDR/Deghost) */
 void cam3ad_ocl_kernel_cal_mean_down(
     const uint16_t *input, int w, int h,

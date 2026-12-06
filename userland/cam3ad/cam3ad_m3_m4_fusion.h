@@ -380,6 +380,40 @@ int cam3ad_m3_m4_execute_multiframe(
 /* Query current OS resident set size (KiB) on Darwin or Linux */
 uint32_t cam3ad_m3_get_rss_kb(void);
 
+/* ---- 4. Readonly Diagnostics Telemetry Formatter (`cam3ad --diag-json` & `--ping` parity) ---- */
+#define CAM3AD_M3_STATUS_CAP_NEON     (1u << 0)
+#define CAM3AD_M3_STATUS_CAP_JOB_POOL (1u << 1)
+#define CAM3AD_M3_STATUS_CAP_M4_READY (1u << 2)
+#define CAM3AD_M3_STATUS_CAP_WORKERS_SHIFT 8u
+
+typedef struct cam3ad_m3_diag_snapshot {
+	const char             *lib_dir;
+	const char             *ipc_sock;
+	uint32_t                stock_libs_present;
+	uint32_t                stock_libs_checked;
+	bool                    m3_ready;
+	bool                    m4_ready;
+	bool                    daemon_ping_ok;
+	int32_t                 daemon_status;
+	uint32_t                daemon_libs;
+	uint32_t                daemon_awb;
+	uint32_t                daemon_aec;
+	uint32_t                daemon_pdlib;
+	uint32_t                daemon_sessions;
+	uint64_t                daemon_f3a;
+	uint64_t                daemon_fpd;
+	bool                    daemon_m3_status_ok;
+	cam3ad_m3_status_resp_t daemon_m3;
+} cam3ad_m3_diag_snapshot_t;
+
+/* Format strict RFC 8259 read-only JSON for `cam3ad --diag-json` (aligned with verify_cam_live.py) */
+int cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf, size_t out_cap);
+
+/* Format backward-compatible `cam3ad --ping` banner with append-only NEON/M3/M4 telemetry tokens */
+int cam3ad_m3_format_ping_line(int32_t status, uint32_t libs, uint32_t awb, uint32_t aec,
+                               uint32_t pdlib, uint32_t sessions, uint64_t f3a, uint64_t fpd,
+                               char *out_buf, size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

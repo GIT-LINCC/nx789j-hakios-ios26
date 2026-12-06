@@ -2782,6 +2782,13 @@ cam3ad_handle_m3_status(cam3ad_state_t *st, cam3ad_m3_status_resp_t *resp)
 	resp->jetsam_hard_mb = CAM3AD_M3_JETSAM_HARD_MB;
 	resp->mf_shots_served = st->frames_m3_mf;
 	resp->udc_frames_served = st->frames_udc_dehaze;
+	uint32_t cap = CAM3AD_M3_STATUS_CAP_JOB_POOL | CAM3AD_M3_STATUS_CAP_M4_READY |
+	    (((uint32_t)cam3ad_ocl_get_max_workers() & 0xffu) << CAM3AD_M3_STATUS_CAP_WORKERS_SHIFT);
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	cap |= CAM3AD_M3_STATUS_CAP_NEON;
+#endif
+	resp->reserved[0] = cap;
+	resp->reserved[1] = cam3ad_ocl_job_pool_active_workers();
 }
 
 static int
@@ -2950,21 +2957,37 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 	return -1;
 }
 
+static const char *resolve_lib_dir(const char *arg_dir);
+
 static int
-run_cli_ping(void)
+cli_connect_readonly_sock(const char *sock_path, long timeout_ms)
 {
+	const char *sp = (sock_path != NULL && sock_path[0] != '\0') ? sock_path : CAM3AD_SOCK_PATH;
 	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0) return 1;
-	struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+	if (fd < 0) return -1;
+	struct timeval tv;
+	tv.tv_sec = timeout_ms / 1000L;
+	tv.tv_usec = (suseconds_t)((timeout_ms % 1000L) * 1000L);
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	struct sockaddr_un addr;
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
-	strncpy(addr.sun_path, CAM3AD_SOCK_PATH, sizeof(addr.sun_path) - 1);
+	strncpy(addr.sun_path, sp, sizeof(addr.sun_path) - 1);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-		fprintf(stderr, "cam3ad --ping: connect(%s) failed: %s\n", CAM3AD_SOCK_PATH, strerror(errno));
 		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int
+run_cli_ping(const char *sock_path)
+{
+	const char *sp = (sock_path != NULL && sock_path[0] != '\0') ? sock_path : CAM3AD_SOCK_PATH;
+	int fd = cli_connect_readonly_sock(sp, 2000L);
+	if (fd < 0) {
+		fprintf(stderr, "cam3ad --ping: connect(%s) failed: %s\n", sp, strerror(errno));
 		return 2;
 	}
 	cam3ad_msg_hdr_t req = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_PING, 0u };
@@ -2979,10 +3002,95 @@ run_cli_ping(void)
 		return 3;
 	}
 	close(fd);
-	printf("CAM3AD_PING_OK status=%d libs=%u awb=%u aec=%u pdlib=%u sessions=%u f3a=%llu fpd=%llu\n",
-	    resp.status, resp.libs_loaded, resp.awb_ready, resp.aec_ready, resp.pdlib_ready,
-	    resp.sessions, (unsigned long long)resp.frames_3a, (unsigned long long)resp.frames_pd);
+	char line[384];
+	if (cam3ad_m3_format_ping_line(resp.status, resp.libs_loaded, resp.awb_ready, resp.aec_ready,
+	        resp.pdlib_ready, resp.sessions, resp.frames_3a, resp.frames_pd, line, sizeof(line)) > 0) {
+		fputs(line, stdout);
+	}
+	fflush(stdout);
 	return (resp.status == 0 && resp.libs_loaded == 1u) ? 0 : 4;
+}
+
+static int
+run_cli_diag_json(const char *arg_dir, const char *sock_path)
+{
+	/* Strictly read-only: NEVER opens /dev/redwood-camera, /dev/redwood-spectra, SHM, or mutates state. */
+	const char *lib_dir = resolve_lib_dir(arg_dir);
+	const char *sp = (sock_path != NULL && sock_path[0] != '\0') ? sock_path : CAM3AD_SOCK_PATH;
+
+	static const char *const k_probe_libs[] = {
+		"libcamxcoreutils.so",
+		"com.qti.stats.awb.so",
+		"com.qti.stats.aec.so",
+		"com.qti.stats.pdlib.so",
+		"libmfnr_network.so",
+		"libdehaze_nvx.so",
+	};
+	const uint32_t n_probe = (uint32_t)(sizeof(k_probe_libs) / sizeof(k_probe_libs[0]));
+	uint32_t n_present = 0u;
+	for (uint32_t i = 0u; i < n_probe; i++) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/%s", lib_dir, k_probe_libs[i]);
+		if (access(path, R_OK) == 0) {
+			n_present++;
+		}
+	}
+
+	cam3ad_m3_diag_snapshot_t snap;
+	memset(&snap, 0, sizeof(snap));
+	snap.lib_dir = lib_dir;
+	snap.ipc_sock = sp;
+	snap.stock_libs_present = n_present;
+	snap.stock_libs_checked = n_probe;
+	snap.m3_ready = (cam3ad_stock_opencl_kernel_count() >= 32u);
+	snap.m4_ready = true;
+	snap.daemon_status = -1;
+
+	/* Best-effort read-only live daemon probe (CAM3AD_OP_PING + CAM3AD_OP_M3_STATUS only) */
+	int fd = cli_connect_readonly_sock(sp, 500L);
+	if (fd >= 0) {
+		cam3ad_msg_hdr_t req = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_PING, 0u };
+		cam3ad_msg_hdr_t rh;
+		cam3ad_ping_resp_t presp;
+		if (write_all(fd, &req, sizeof(req)) == 0 &&
+		    read_all(fd, &rh, sizeof(rh)) == 0 &&
+		    rh.magic == CAM3AD_MAGIC && rh.payload_bytes == sizeof(presp) &&
+		    read_all(fd, &presp, sizeof(presp)) == 0) {
+			snap.daemon_ping_ok  = true;
+			snap.daemon_status   = presp.status;
+			snap.daemon_libs     = presp.libs_loaded;
+			snap.daemon_awb      = presp.awb_ready;
+			snap.daemon_aec      = presp.aec_ready;
+			snap.daemon_pdlib    = presp.pdlib_ready;
+			snap.daemon_sessions = presp.sessions;
+			snap.daemon_f3a      = presp.frames_3a;
+			snap.daemon_fpd      = presp.frames_pd;
+		}
+		close(fd);
+	}
+	fd = cli_connect_readonly_sock(sp, 500L);
+	if (fd >= 0) {
+		cam3ad_msg_hdr_t req = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_M3_STATUS, 0u };
+		cam3ad_msg_hdr_t rh;
+		cam3ad_m3_status_resp_t mresp;
+		if (write_all(fd, &req, sizeof(req)) == 0 &&
+		    read_all(fd, &rh, sizeof(rh)) == 0 &&
+		    rh.magic == CAM3AD_MAGIC && rh.payload_bytes == sizeof(mresp) &&
+		    read_all(fd, &mresp, sizeof(mresp)) == 0) {
+			snap.daemon_m3_status_ok = true;
+			snap.daemon_m3 = mresp;
+		}
+		close(fd);
+	}
+
+	char jbuf[4096];
+	if (cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) < 0) {
+		fprintf(stderr, "cam3ad --diag-json: format error\n");
+		return 1;
+	}
+	fputs(jbuf, stdout);
+	fflush(stdout);
+	return 0;
 }
 
 static int
@@ -3854,9 +3962,10 @@ int
 main(int argc, char **argv)
 {
 	const char *arg_dir = NULL;
+	const char *sock_path = NULL;
 	const char *m2_dump_dir = NULL;
 	uint32_t m2_phase_flags = CAM3AD_M2_RUN_OFE | CAM3AD_M2_RUN_IPE;
-	bool do_ping = false, do_selftest = false, do_hwliq_selftest = false;
+	bool do_ping = false, do_diag_json = false, do_selftest = false, do_hwliq_selftest = false;
 	bool do_ofehwl_selftest = false, do_ipehwl_selftest = false;
 	bool do_swreg_selftest = false, do_native_isp_selftest = false;
 	bool do_m0_closure_selftest = false, do_m2_cdm_selftest = false;
@@ -3866,6 +3975,9 @@ main(int argc, char **argv)
 	m4_cfg.warmup_frames = 1u;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--ping") == 0) do_ping = true;
+		else if (strcmp(argv[i], "--diag-json") == 0) do_diag_json = true;
+		else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
+		else if (strncmp(argv[i], "--sock=", 7) == 0) sock_path = argv[i] + 7;
 		else if (strcmp(argv[i], "--selftest") == 0) do_selftest = true;
 		else if (strcmp(argv[i], "--hwliq-selftest") == 0) do_hwliq_selftest = true;
 		else if (strcmp(argv[i], "--ofehwl-selftest") == 0) do_ofehwl_selftest = true;
@@ -3983,8 +4095,11 @@ main(int argc, char **argv)
 		else if (strcmp(argv[i], "--verbose") == 0) verbose = true;
 		else if (argv[i][0] != '-') arg_dir = argv[i];
 	}
+	if (do_diag_json) {
+		return run_cli_diag_json(arg_dir, sock_path);
+	}
 	if (do_ping) {
-		return run_cli_ping();
+		return run_cli_ping(sock_path);
 	}
 
 	/* Defense-in-depth alongside com.redwood.cam3ad.plist (M0 foundation: ActiveSoft=384 MB, Hard=512 MB

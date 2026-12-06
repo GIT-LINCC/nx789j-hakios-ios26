@@ -81,7 +81,9 @@ ocl_extrapolate(int x, int max_v)
 	return ocl_clamp_i(m, 0, max_v - 1);
 }
 
-/* Exact OpenCL convert_ushort_sat_rte(float): round-to-nearest-even with [0, 65535] saturation */
+/* Exact OpenCL convert_ushort_sat_rte(float): round-to-nearest-even with [0, 65535] saturation.
+ * Uses exact IEEE-754 binary32 2^23 magic addition (ULP=1.0 -> bit-identical to lrintf(v) across
+ * every float in (0, 65535), zero libm PLT calls, auto-vectorizes cleanly on x86_64 & ARM64!). */
 static inline uint16_t
 ocl_convert_ushort_sat_rte(float v)
 {
@@ -91,13 +93,13 @@ ocl_convert_ushort_sat_rte(float v)
 	if (v >= 65535.0f) {
 		return 65535u;
 	}
-	long r = lrintf(v);
-	if (r <= 0L) return 0u;
-	if (r >= 65535L) return 65535u;
-	return (uint16_t)r;
+	const float r = v + 8388608.0f;
+	uint32_t bits;
+	memcpy(&bits, &r, sizeof(bits));
+	return (uint16_t)(bits - 0x4b000000u);
 }
 
-/* ---- Bounded Adaptive Row-Strip Parallel Executor (<= 8 Workers, Zero Persistent Threads / Zero Leaks) ---- */
+/* ---- Bounded Job-Scoped Worker Pool (<= 8 Workers, 0 Persistent Threads / 0 Leaks) ---- */
 enum { OCL_PAR_MAX_WORKERS = 8 };
 
 static int g_ocl_max_workers = 4;
@@ -120,61 +122,230 @@ ocl_get_max_workers(void)
 	return g_ocl_max_workers;
 }
 
-typedef void (*ocl_row_strip_fn)(int y_begin, int y_end, void *ctx);
+int
+cam3ad_ocl_get_max_workers(void)
+{
+	return ocl_get_max_workers();
+}
+
+static void ocl_svm_cache_scope_begin(void);
+static void ocl_svm_cache_scope_end(void);
+
+static pthread_mutex_t g_job_lifecycle_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_job_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_job_cv_start = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_job_cv_done  = PTHREAD_COND_INITIALIZER;
+static const int       g_job_worker_tids[OCL_PAR_MAX_WORKERS] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 
 typedef struct {
-	ocl_row_strip_fn fn;
-	void            *ctx;
-	int              y_begin;
-	int              y_end;
-} ocl_row_strip_job_t;
+	pthread_t           threads[OCL_PAR_MAX_WORKERS];
+	int                 n_helpers;
+	int                 depth;
+	bool                busy;
+	bool                stop;
+	uint64_t            base_gen;
+	uint64_t            gen;
+	cam3ad_ocl_range_fn cur_fn;
+	void               *cur_ctx;
+	int                 cur_active;
+	int                 cur_count;
+	int                 pending;
+} ocl_job_pool_t;
+
+static ocl_job_pool_t g_job_pool;
 
 static void *
-ocl_row_strip_trampoline(void *arg)
+ocl_job_worker_main(void *arg)
 {
-	ocl_row_strip_job_t *j = (ocl_row_strip_job_t *)arg;
-	j->fn(j->y_begin, j->y_end, j->ctx);
+	const int tid = *(const int *)arg;
+	pthread_mutex_lock(&g_job_mtx);
+	uint64_t seen_gen = g_job_pool.base_gen;
+	for (;;) {
+		while (!g_job_pool.stop && g_job_pool.gen == seen_gen) {
+			pthread_cond_wait(&g_job_cv_start, &g_job_mtx);
+		}
+		if (g_job_pool.stop) {
+			pthread_mutex_unlock(&g_job_mtx);
+			return NULL;
+		}
+		seen_gen = g_job_pool.gen;
+		cam3ad_ocl_range_fn fn = NULL;
+		void *ctx = NULL;
+		int b = 0, e = 0;
+		const bool has_work = (tid < g_job_pool.cur_active);
+		if (has_work) {
+			fn  = g_job_pool.cur_fn;
+			ctx = g_job_pool.cur_ctx;
+			b   = (tid * g_job_pool.cur_count) / g_job_pool.cur_active;
+			e   = ((tid + 1) * g_job_pool.cur_count) / g_job_pool.cur_active;
+		}
+		pthread_mutex_unlock(&g_job_mtx);
+
+		if (has_work && fn != NULL) {
+			fn(b, e, tid, ctx);
+			pthread_mutex_lock(&g_job_mtx);
+			g_job_pool.pending--;
+			if (g_job_pool.pending == 0) {
+				pthread_cond_signal(&g_job_cv_done);
+			}
+		} else {
+			pthread_mutex_lock(&g_job_mtx);
+		}
+	}
+}
+
+void
+cam3ad_ocl_job_scope_begin(void)
+{
+	pthread_mutex_lock(&g_job_lifecycle_mtx);
+	ocl_svm_cache_scope_begin();
+	pthread_mutex_lock(&g_job_mtx);
+	g_job_pool.depth++;
+	if (g_job_pool.depth == 1) {
+		const int want_helpers = ocl_get_max_workers() - 1;
+		g_job_pool.stop = false;
+		g_job_pool.base_gen = g_job_pool.gen;
+		g_job_pool.n_helpers = 0;
+		for (int i = 1; i <= want_helpers; i++) {
+			if (pthread_create(&g_job_pool.threads[i], NULL, ocl_job_worker_main,
+			                   (void *)&g_job_worker_tids[i]) != 0) {
+				break;
+			}
+			g_job_pool.n_helpers = i;
+		}
+	}
+	pthread_mutex_unlock(&g_job_mtx);
+	pthread_mutex_unlock(&g_job_lifecycle_mtx);
+}
+
+void
+cam3ad_ocl_job_scope_end(void)
+{
+	pthread_mutex_lock(&g_job_lifecycle_mtx);
+	pthread_t join_threads[OCL_PAR_MAX_WORKERS];
+	int join_n = 0;
+	bool did_leave = false;
+
+	pthread_mutex_lock(&g_job_mtx);
+	if (g_job_pool.depth > 0) {
+		did_leave = true;
+		g_job_pool.depth--;
+		if (g_job_pool.depth == 0) {
+			while (g_job_pool.busy) {
+				pthread_cond_wait(&g_job_cv_done, &g_job_mtx);
+			}
+			g_job_pool.stop = true;
+			join_n = g_job_pool.n_helpers;
+			for (int i = 1; i <= join_n; i++) {
+				join_threads[i] = g_job_pool.threads[i];
+			}
+			g_job_pool.n_helpers = 0;
+			pthread_cond_broadcast(&g_job_cv_start);
+		}
+	}
+	pthread_mutex_unlock(&g_job_mtx);
+
+	for (int i = 1; i <= join_n; i++) {
+		(void)pthread_join(join_threads[i], NULL);
+	}
+	if (did_leave) {
+		ocl_svm_cache_scope_end();
+	}
+	pthread_mutex_unlock(&g_job_lifecycle_mtx);
+}
+
+uint32_t
+cam3ad_ocl_job_pool_active_workers(void)
+{
+	pthread_mutex_lock(&g_job_mtx);
+	uint32_t n = (uint32_t)g_job_pool.n_helpers;
+	pthread_mutex_unlock(&g_job_mtx);
+	return n;
+}
+
+typedef struct {
+	cam3ad_ocl_range_fn fn;
+	void               *ctx;
+	int                 begin;
+	int                 end;
+	int                 tid;
+} ocl_adhoc_job_t;
+
+static void *
+ocl_adhoc_trampoline(void *arg)
+{
+	ocl_adhoc_job_t *j = (ocl_adhoc_job_t *)arg;
+	j->fn(j->begin, j->end, j->tid, j->ctx);
 	return NULL;
 }
 
-static void
-ocl_parallel_for_rows(int total_rows, int min_rows_per_worker, ocl_row_strip_fn fn, void *ctx)
+void
+cam3ad_ocl_parallel_for_tid(int count, int min_per_worker, cam3ad_ocl_range_fn fn, void *ctx)
 {
-	if (total_rows <= 0 || fn == NULL) return;
-	const int min_r = (min_rows_per_worker > 0) ? min_rows_per_worker : 64;
+	if (count <= 0 || fn == NULL) return;
+	const int min_c = (min_per_worker > 0) ? min_per_worker : 1;
 	const int max_w = ocl_get_max_workers();
-	if (max_w < 2 || total_rows < min_r * 2) {
-		fn(0, total_rows, ctx);
+	if (max_w < 2 || count < min_c * 2) {
+		fn(0, count, 0, ctx);
 		return;
 	}
-	int n_workers = total_rows / min_r;
+	int n_workers = count / min_c;
 	if (n_workers > max_w) n_workers = max_w;
 	if (n_workers < 2) {
-		fn(0, total_rows, ctx);
+		fn(0, count, 0, ctx);
 		return;
 	}
 
-	ocl_row_strip_job_t jobs[OCL_PAR_MAX_WORKERS];
+	/* Fast path: dispatch onto active job-scoped worker pool (0 pthread_create/join overhead!) */
+	pthread_mutex_lock(&g_job_mtx);
+	if (g_job_pool.n_helpers > 0 && !g_job_pool.stop && !g_job_pool.busy) {
+		int active = n_workers;
+		if (active > g_job_pool.n_helpers + 1) active = g_job_pool.n_helpers + 1;
+		g_job_pool.busy       = true;
+		g_job_pool.cur_fn     = fn;
+		g_job_pool.cur_ctx    = ctx;
+		g_job_pool.cur_active = active;
+		g_job_pool.cur_count  = count;
+		g_job_pool.pending    = active - 1;
+		g_job_pool.gen++;
+		pthread_cond_broadcast(&g_job_cv_start);
+		pthread_mutex_unlock(&g_job_mtx);
+
+		fn(0, count / active, 0, ctx);
+
+		pthread_mutex_lock(&g_job_mtx);
+		while (g_job_pool.pending > 0) {
+			pthread_cond_wait(&g_job_cv_done, &g_job_mtx);
+		}
+		g_job_pool.busy = false;
+		pthread_cond_broadcast(&g_job_cv_done);
+		pthread_mutex_unlock(&g_job_mtx);
+		return;
+	}
+	pthread_mutex_unlock(&g_job_mtx);
+
+	/* Fallback outside job scope (or nested call): ad-hoc join-before-return threads */
+	ocl_adhoc_job_t jobs[OCL_PAR_MAX_WORKERS];
 	pthread_t tids[OCL_PAR_MAX_WORKERS];
 	bool spawned[OCL_PAR_MAX_WORKERS];
 	for (int i = 0; i < OCL_PAR_MAX_WORKERS; i++) spawned[i] = false;
 
 	for (int i = 0; i < n_workers; i++) {
-		jobs[i].fn      = fn;
-		jobs[i].ctx     = ctx;
-		jobs[i].y_begin = (i * total_rows) / n_workers;
-		jobs[i].y_end   = ((i + 1) * total_rows) / n_workers;
+		jobs[i].fn    = fn;
+		jobs[i].ctx   = ctx;
+		jobs[i].begin = (i * count) / n_workers;
+		jobs[i].end   = ((i + 1) * count) / n_workers;
+		jobs[i].tid   = i;
 	}
 	for (int i = 1; i < n_workers; i++) {
-		if (pthread_create(&tids[i], NULL, ocl_row_strip_trampoline, &jobs[i]) == 0) {
+		if (pthread_create(&tids[i], NULL, ocl_adhoc_trampoline, &jobs[i]) == 0) {
 			spawned[i] = true;
 		}
 	}
-	/* Run strip 0 (and any unspawned fallback strip) on the calling thread */
-	fn(jobs[0].y_begin, jobs[0].y_end, ctx);
+	fn(jobs[0].begin, jobs[0].end, 0, ctx);
 	for (int i = 1; i < n_workers; i++) {
 		if (!spawned[i]) {
-			fn(jobs[i].y_begin, jobs[i].y_end, ctx);
+			fn(jobs[i].begin, jobs[i].end, jobs[i].tid, ctx);
 		}
 	}
 	for (int i = 1; i < n_workers; i++) {
@@ -182,6 +353,30 @@ ocl_parallel_for_rows(int total_rows, int min_rows_per_worker, ocl_row_strip_fn 
 			(void)pthread_join(tids[i], NULL);
 		}
 	}
+}
+
+typedef void (*ocl_row_strip_fn)(int y_begin, int y_end, void *ctx);
+
+typedef struct {
+	ocl_row_strip_fn fn;
+	void            *ctx;
+} ocl_row_strip_wrap_t;
+
+static void
+ocl_row_strip_adapter(int y_begin, int y_end, int tid, void *vwrap)
+{
+	(void)tid;
+	const ocl_row_strip_wrap_t *w = (const ocl_row_strip_wrap_t *)vwrap;
+	w->fn(y_begin, y_end, w->ctx);
+}
+
+static void
+ocl_parallel_for_rows(int total_rows, int min_rows_per_worker, ocl_row_strip_fn fn, void *ctx)
+{
+	if (total_rows <= 0 || fn == NULL) return;
+	const int min_r = (min_rows_per_worker > 0) ? min_rows_per_worker : 64;
+	ocl_row_strip_wrap_t wrap = { fn, ctx };
+	cam3ad_ocl_parallel_for_tid(total_rows, min_r, ocl_row_strip_adapter, &wrap);
 }
 
 /* ---- L1-Resident High-Precision Transcendental LUTs (< 2e-6 error, pthread_once init) ---- */
@@ -377,7 +572,7 @@ cam3ad_ocl_kernel_cal_mean_down(
 		.w = w, .h = h, .w_8 = w_8, .lim_x = lim_x,
 		.black_level = black_level, .factor = factor
 	};
-	ocl_parallel_for_rows(lim_y, 64, ocl_cal_mean_down_strip, &ctx);
+	ocl_parallel_for_rows(lim_y, 32, ocl_cal_mean_down_strip, &ctx);
 }
 
 void
@@ -730,7 +925,7 @@ cam3ad_ocl_kernel_temporal_tile_fusion_rate(
 	ocl_parallel_for_rows(lim_y, 32, ocl_temporal_tile_fusion_strip, &ctx);
 }
 
-enum { OCL_DPC_PATCH_CAP = 32768 };
+enum { OCL_DPC_PATCH_CAP = 65536 };
 
 typedef struct {
 	uint32_t idx;
@@ -741,7 +936,7 @@ typedef struct {
 	const uint16_t *src;
 	const uint16_t *mean_down;
 	uint16_t       *output;
-	int             w, h, w_8, h_8, lim_x, cfa;
+	int             w, h, w_8, h_8, lim_x, lim_y, cfa;
 	float           black_level, w_b, k, sigma;
 	bool            record_patches;
 	int             patch_overflow;
@@ -765,14 +960,31 @@ ocl_dpc_emit_px(ocl_dpc_ctx_t *p, uint16_t *output, size_t idx, uint16_t val)
 	}
 }
 
+static inline void
+ocl_dpc_check_px(ocl_dpc_ctx_t *p, uint16_t *output, size_t idx, uint16_t cur,
+                 uint16_t in0, uint16_t in1, uint16_t in2, uint16_t in3,
+                 int dark_i, int thr6_lo, float thr_6std)
+{
+	const uint16_t in_max = ocl_max_u16(ocl_max_u16(in0, in1), ocl_max_u16(in2, in3));
+	if (__builtin_expect((int)cur > dark_i || ((int)cur - (int)in_max) > thr6_lo, 0)) {
+		if ((int)cur > dark_i || (float)cur > ((float)in_max + thr_6std)) {
+			const uint16_t in_min = ocl_min_u16(ocl_min_u16(in0, in1), ocl_min_u16(in2, in3));
+			const uint16_t in_avg = (uint16_t)(((uint32_t)in0 + (uint32_t)in1 + (uint32_t)in2 + (uint32_t)in3
+			    - (uint32_t)in_max - (uint32_t)in_min + 1u) >> 1);
+			ocl_dpc_emit_px(p, output, idx, in_avg);
+		}
+	}
+}
+
 static void
-ocl_dpc_strip(int y0, int y1, void *vctx)
+ocl_dpc_group_strip(int g0, int g1, void *vctx)
 {
 	ocl_dpc_ctx_t *p = (ocl_dpc_ctx_t *)vctx;
 	const uint16_t *src = p->src;
 	const uint16_t *mean_down = p->mean_down;
 	uint16_t *output = p->output;
-	const int w = p->w, h = p->h, w_8 = p->w_8, h_8 = p->h_8, lim_x = p->lim_x, cfa = p->cfa;
+	const int w = p->w, h = p->h, w_8 = p->w_8, h_8 = p->h_8;
+	const int lim_x = p->lim_x, lim_y = p->lim_y, cfa = p->cfa;
 	const float black_level = p->black_level, w_b = p->w_b, k = p->k, sigma = p->sigma;
 	const float inv_wb_k = k / w_b;
 	const float scale_m = REC_MAX_F * w_b;
@@ -780,141 +992,166 @@ ocl_dpc_strip(int y0, int y1, void *vctx)
 	const float dark_lim = w_b * 0.016f;
 	const int cfa_x = cfa & 1;
 	const int cfa_y = cfa >> 1;
-	const int is_g_ch[4] = {
-		((((0 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 1 || (((0 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 2),
-		((((1 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 1 || (((1 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 2),
-		((((0 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 1 || (((0 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 2),
-		((((1 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 1 || (((1 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 2),
-	};
+	const bool diag_g = ((((0 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 1 ||
+	                     (((0 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 2);
+	const int is_g_ch[4] = { diag_g ? 1 : 0, diag_g ? 0 : 1, diag_g ? 0 : 1, diag_g ? 1 : 0 };
+	const int n_gx = (lim_x + 3) >> 2;
 
-	for (int dy = y0; dy < y1; dy++) {
+	/* Process by 8x8 Bayer down_y/down_x blocks: reduces sqrtf & mean_down work by 8x (0-LSB bit-exact!) */
+	for (int gy = g0; gy < g1; gy++) {
 		if (p->record_patches && __atomic_load_n(&p->patch_overflow, __ATOMIC_RELAXED) != 0) {
 			return;
 		}
-		int down_y = dy >> 2;
-		if (down_y >= h_8) down_y = h_8 - 1;
-		const int down_iy = ocl_extrapolate(down_y + (((dy & 3) >> 1) * 2 - 1), h_8);
-		const uint16_t *m_row_cur = mean_down + (size_t)down_y * (size_t)w_8 * 4u;
-		const uint16_t *m_row_gy  = mean_down + (size_t)down_iy * (size_t)w_8 * 4u;
-		const bool y_inner = (dy >= 1 && (dy * 2 + 3) < h);
+		const int down_y = (gy < h_8) ? gy : (h_8 - 1);
+		const int down_iy_t = ocl_extrapolate(down_y - 1, h_8);
+		const int down_iy_b = ocl_extrapolate(down_y + 1, h_8);
+		const uint16_t *m_row_cur = mean_down + (size_t)down_y    * (size_t)w_8 * 4u;
+		const uint16_t *m_row_gt  = mean_down + (size_t)down_iy_t * (size_t)w_8 * 4u;
+		const uint16_t *m_row_gb  = mean_down + (size_t)down_iy_b * (size_t)w_8 * 4u;
+		const int dy_base = gy * 4;
+		const int dy_end  = (dy_base + 4 < lim_y) ? (dy_base + 4) : lim_y;
 
-		const uint16_t *sr_m2 = y_inner ? (src + (size_t)(dy * 2 - 2) * (size_t)w) : NULL;
-		const uint16_t *sr_m1 = y_inner ? (src + (size_t)(dy * 2 - 1) * (size_t)w) : NULL;
-		const uint16_t *sr_0  = src + (size_t)(dy * 2) * (size_t)w;
-		const uint16_t *sr_1  = src + (size_t)(dy * 2 + 1) * (size_t)w;
-		const uint16_t *sr_p2 = y_inner ? (src + (size_t)(dy * 2 + 2) * (size_t)w) : NULL;
-		const uint16_t *sr_p3 = y_inner ? (src + (size_t)(dy * 2 + 3) * (size_t)w) : NULL;
+		for (int gx = 0; gx < n_gx; gx++) {
+			const int down_x = (gx < w_8) ? gx : (w_8 - 1);
+			const int down_ix_l = ocl_extrapolate(down_x - 1, w_8);
+			const int down_ix_r = ocl_extrapolate(down_x + 1, w_8);
+			const uint16_t *m_cur = m_row_cur + (size_t)down_x    * 4u;
+			const uint16_t *m_gxl = m_row_cur + (size_t)down_ix_l * 4u;
+			const uint16_t *m_gxr = m_row_cur + (size_t)down_ix_r * 4u;
+			const uint16_t *m_gyt = m_row_gt  + (size_t)down_x    * 4u;
+			const uint16_t *m_gyb = m_row_gb  + (size_t)down_x    * 4u;
 
-		/* Consecutive dx pairs (2k, 2k+1) share identical (down_x, down_ix) -> halve sqrtf/grad work! */
-		int prev_dx_key = -1;
-		float array_mean[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-		float thr_6std[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
-		float thr_dark[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
-		bool  check_dark[4] = { false, false, false, false };
-		int   is_dpc = 0;
+			float am[4], astd2[4];
+			int dpc_tl = 0, dpc_tr = 0, dpc_bl = 0, dpc_br = 0;
+			for (int c = 0; c < 4; c++) {
+				const float mc = (float)m_cur[c] * scale_m;
+				const float s2 = (mc * inv_wb_k + sigma) * wb2;
+				const float lim2 = 1.1025f * s2;
+				const float dxl = mc - (float)m_gxl[c] * scale_m;
+				const float dxr = mc - (float)m_gxr[c] * scale_m;
+				const float dyt = mc - (float)m_gyt[c] * scale_m;
+				const float dyb = mc - (float)m_gyb[c] * scale_m;
+				const float dxl2 = dxl * dxl, dxr2 = dxr * dxr;
+				const float dyt2 = dyt * dyt, dyb2 = dyb * dyb;
+				dpc_tl += ((dxl2 + dyt2) > lim2) ? 1 : 0;
+				dpc_tr += ((dxr2 + dyt2) > lim2) ? 1 : 0;
+				dpc_bl += ((dxl2 + dyb2) > lim2) ? 1 : 0;
+				dpc_br += ((dxr2 + dyb2) > lim2) ? 1 : 0;
+				am[c] = mc;
+				astd2[c] = s2;
+			}
+			const bool do_tl = (dpc_tl < 3);
+			const bool do_tr = (dpc_tr < 3);
+			const bool do_bl = (dpc_bl < 3);
+			const bool do_br = (dpc_br < 3);
+			if (!do_tl && !do_tr && !do_bl && !do_br) continue;
 
-		for (int dx = 0; dx < lim_x; dx++) {
-			int down_x = dx >> 2;
-			if (down_x >= w_8) down_x = w_8 - 1;
-			const int down_ix = ocl_extrapolate(down_x + (((dx & 3) >> 1) * 2 - 1), w_8);
-			const int dx_key = (down_x << 16) ^ down_ix;
-			if (dx_key != prev_dx_key) {
-				prev_dx_key = dx_key;
-				const uint16_t *m_cur = m_row_cur + (size_t)down_x * 4u;
-				const uint16_t *m_gx  = m_row_cur + (size_t)down_ix * 4u;
-				const uint16_t *m_gy  = m_row_gy  + (size_t)down_x * 4u;
-				is_dpc = 0;
-				for (int c = 0; c < 4; c++) {
-					const float am = (float)m_cur[c] * scale_m;
-					const float astd2 = (am * inv_wb_k + sigma) * wb2;
-					const float gx = am - (float)m_gx[c] * scale_m;
-					const float gy = am - (float)m_gy[c] * scale_m;
-					is_dpc += ((gx * gx + gy * gy) > (1.1025f * astd2)) ? 1 : 0;
-					array_mean[c] = am;
-				}
-				if (is_dpc < 3) {
-					for (int c = 0; c < 4; c++) {
-						const float am = array_mean[c];
-						const float astd = sqrtf((am * inv_wb_k + sigma) * wb2);
-						thr_6std[c] = 6.0f * astd;
-						check_dark[c] = (am < dark_lim);
-						thr_dark[c] = am + black_level + 3.5f * astd;
-					}
+			float thr_6std[4];
+			int thr6_lo[4], dark_i[4];
+			for (int c = 0; c < 4; c++) {
+				const float astd = sqrtf(astd2[c]);
+				const float t6 = 6.0f * astd;
+				thr_6std[c] = t6;
+				thr6_lo[c] = (t6 > 65536.0f) ? 65536 : ((t6 < 0.01f) ? -1 : (int)floorf(t6 - 0.01f));
+				if (am[c] < dark_lim) {
+					const float td = am[c] + black_level + 3.5f * astd;
+					dark_i[c] = (td >= 65535.0f) ? 65536 : ((td < 0.0f) ? -1 : (int)floorf(td));
+				} else {
+					dark_i[c] = 65536;
 				}
 			}
 
-			if (is_dpc >= 3) continue;
+			const int dx_base = gx * 4;
+			const int dx_end  = (dx_base + 4 < lim_x) ? (dx_base + 4) : lim_x;
+			const bool x_all_inner = (dx_base >= 1 && (dx_end * 2 + 1) < w);
 
-			const int ix0 = dx * 2;
-			if (y_inner && dx >= 1 && (ix0 + 3) < w) {
-				/* Zero-branch interior fast path (99.9% of 12MP frame, bit-exact to extrapolate) */
-				for (int cy = 0; cy < 2; cy++) {
-					const uint16_t *rcur = (cy == 0) ? sr_0 : sr_1;
-					const uint16_t *rm1  = (cy == 0) ? sr_m1 : sr_0;
-					const uint16_t *rp1  = (cy == 0) ? sr_1 : sr_p2;
-					const uint16_t *rm2  = (cy == 0) ? sr_m2 : sr_m1;
-					const uint16_t *rp2  = (cy == 0) ? sr_p2 : sr_p3;
-					const size_t row_off = (size_t)(dy * 2 + cy) * (size_t)w;
-					for (int cx = 0; cx < 2; cx++) {
-						const int ch = cx + cy * 2;
-						const int ix = ix0 + cx;
-						uint16_t in0, in1, in2, in3;
-						if (is_g_ch[ch]) {
-							in0 = rm1[ix - 1];
-							in1 = rm1[ix + 1];
-							in2 = rp1[ix + 1];
-							in3 = rp1[ix - 1];
-						} else {
-							in0 = rcur[ix - 2];
-							in1 = rm2[ix];
-							in2 = rcur[ix + 2];
-							in3 = rp2[ix];
+			for (int dy = dy_base; dy < dy_end; dy++) {
+				const bool is_bot = ((dy & 3) >= 2);
+				const bool do_l = is_bot ? do_bl : do_tl;
+				const bool do_r = is_bot ? do_br : do_tr;
+				if (!do_l && !do_r) continue;
+				const int dx0 = do_l ? dx_base : (dx_base + 2);
+				const int dx1 = do_r ? dx_end  : ((dx_base + 2 < dx_end) ? (dx_base + 2) : dx_end);
+				if (dx0 >= dx1) continue;
+
+				const bool y_inner = (dy >= 1 && (dy * 2 + 3) < h);
+				if (y_inner && x_all_inner) {
+					const uint16_t *sr_m2 = src + (size_t)(dy * 2 - 2) * (size_t)w;
+					const uint16_t *sr_m1 = src + (size_t)(dy * 2 - 1) * (size_t)w;
+					const uint16_t *sr_0  = src + (size_t)(dy * 2)     * (size_t)w;
+					const uint16_t *sr_1  = src + (size_t)(dy * 2 + 1) * (size_t)w;
+					const uint16_t *sr_p2 = src + (size_t)(dy * 2 + 2) * (size_t)w;
+					const uint16_t *sr_p3 = src + (size_t)(dy * 2 + 3) * (size_t)w;
+					const size_t ro0 = (size_t)(dy * 2)     * (size_t)w;
+					const size_t ro1 = (size_t)(dy * 2 + 1) * (size_t)w;
+
+					if (!diag_g) {
+						/* RGGB / BGGR: ch0,3 = R/B (cross +-2), ch1,2 = G (diag +-1) */
+						for (int dx = dx0; dx < dx1; dx++) {
+							const int ix = dx * 2;
+							ocl_dpc_check_px(p, output, ro0 + (size_t)ix, sr_0[ix],
+							    sr_0[ix - 2], sr_m2[ix], sr_0[ix + 2], sr_p2[ix],
+							    dark_i[0], thr6_lo[0], thr_6std[0]);
+							ocl_dpc_check_px(p, output, ro0 + (size_t)(ix + 1), sr_0[ix + 1],
+							    sr_m1[ix], sr_m1[ix + 2], sr_1[ix + 2], sr_1[ix],
+							    dark_i[1], thr6_lo[1], thr_6std[1]);
+							ocl_dpc_check_px(p, output, ro1 + (size_t)ix, sr_1[ix],
+							    sr_0[ix - 1], sr_0[ix + 1], sr_p2[ix + 1], sr_p2[ix - 1],
+							    dark_i[2], thr6_lo[2], thr_6std[2]);
+							ocl_dpc_check_px(p, output, ro1 + (size_t)(ix + 1), sr_1[ix + 1],
+							    sr_1[ix - 1], sr_m1[ix + 1], sr_1[ix + 3], sr_p3[ix + 1],
+							    dark_i[3], thr6_lo[3], thr_6std[3]);
 						}
-						const uint16_t in_max = ocl_max_u16(ocl_max_u16(in0, in1), ocl_max_u16(in2, in3));
-						const uint16_t cur = rcur[ix];
-						if ((float)cur > ((float)in_max + thr_6std[ch]) ||
-						    (check_dark[ch] && (float)cur > thr_dark[ch])) {
-							const uint16_t in_min = ocl_min_u16(ocl_min_u16(in0, in1), ocl_min_u16(in2, in3));
-							const uint16_t in_avg = (uint16_t)(((uint32_t)in0 + (uint32_t)in1 + (uint32_t)in2 + (uint32_t)in3
-							    - (uint32_t)in_max - (uint32_t)in_min + 1u) >> 1);
-							ocl_dpc_emit_px(p, output, row_off + (size_t)ix, in_avg);
+					} else {
+						/* GRBG / GBRG: ch0,3 = G (diag +-1), ch1,2 = R/B (cross +-2) */
+						for (int dx = dx0; dx < dx1; dx++) {
+							const int ix = dx * 2;
+							ocl_dpc_check_px(p, output, ro0 + (size_t)ix, sr_0[ix],
+							    sr_m1[ix - 1], sr_m1[ix + 1], sr_1[ix + 1], sr_1[ix - 1],
+							    dark_i[0], thr6_lo[0], thr_6std[0]);
+							ocl_dpc_check_px(p, output, ro0 + (size_t)(ix + 1), sr_0[ix + 1],
+							    sr_0[ix - 1], sr_m2[ix + 1], sr_0[ix + 3], sr_p2[ix + 1],
+							    dark_i[1], thr6_lo[1], thr_6std[1]);
+							ocl_dpc_check_px(p, output, ro1 + (size_t)ix, sr_1[ix],
+							    sr_1[ix - 2], sr_m1[ix], sr_1[ix + 2], sr_p3[ix],
+							    dark_i[2], thr6_lo[2], thr_6std[2]);
+							ocl_dpc_check_px(p, output, ro1 + (size_t)(ix + 1), sr_1[ix + 1],
+							    sr_0[ix], sr_0[ix + 2], sr_p2[ix + 2], sr_p2[ix],
+							    dark_i[3], thr6_lo[3], thr_6std[3]);
 						}
 					}
-				}
-			} else {
-				for (int cy = 0; cy < 2; cy++) {
-					for (int cx = 0; cx < 2; cx++) {
-						const int ch = cx + cy * 2;
-						const int ix = ix0 + cx;
-						const int iy = dy * 2 + cy;
-						uint16_t in0, in1, in2, in3;
-						if (is_g_ch[ch]) {
-							const int x1  = ocl_extrapolate(ix + 1, w);
-							const int x_1 = ocl_extrapolate(ix - 1, w);
-							const int y1  = ocl_extrapolate(iy + 1, h);
-							const int y_1 = ocl_extrapolate(iy - 1, h);
-							in0 = src[(size_t)y_1 * (size_t)w + (size_t)x_1];
-							in1 = src[(size_t)y_1 * (size_t)w + (size_t)x1];
-							in2 = src[(size_t)y1  * (size_t)w + (size_t)x1];
-							in3 = src[(size_t)y1  * (size_t)w + (size_t)x_1];
-						} else {
-							const int x2  = ocl_extrapolate(ix + 2, w);
-							const int x_2 = ocl_extrapolate(ix - 2, w);
-							const int y2  = ocl_extrapolate(iy + 2, h);
-							const int y_2 = ocl_extrapolate(iy - 2, h);
-							in0 = src[(size_t)iy  * (size_t)w + (size_t)x_2];
-							in1 = src[(size_t)y_2 * (size_t)w + (size_t)ix];
-							in2 = src[(size_t)iy  * (size_t)w + (size_t)x2];
-							in3 = src[(size_t)y2  * (size_t)w + (size_t)ix];
-						}
-						const uint16_t in_max = ocl_max_u16(ocl_max_u16(in0, in1), ocl_max_u16(in2, in3));
-						const uint16_t cur = src[(size_t)iy * (size_t)w + (size_t)ix];
-						if ((float)cur > ((float)in_max + thr_6std[ch]) ||
-						    (check_dark[ch] && (float)cur > thr_dark[ch])) {
-							const uint16_t in_min = ocl_min_u16(ocl_min_u16(in0, in1), ocl_min_u16(in2, in3));
-							const uint16_t in_avg = (uint16_t)(((uint32_t)in0 + (uint32_t)in1 + (uint32_t)in2 + (uint32_t)in3
-							    - (uint32_t)in_max - (uint32_t)in_min + 1u) >> 1);
-							ocl_dpc_emit_px(p, output, (size_t)iy * (size_t)w + (size_t)ix, in_avg);
+				} else {
+					for (int dx = dx0; dx < dx1; dx++) {
+						const int ix0 = dx * 2;
+						for (int cy = 0; cy < 2; cy++) {
+							for (int cx = 0; cx < 2; cx++) {
+								const int ch = cx + cy * 2;
+								const int ix = ix0 + cx;
+								const int iy = dy * 2 + cy;
+								uint16_t in0, in1, in2, in3;
+								if (is_g_ch[ch]) {
+									const int x1  = ocl_extrapolate(ix + 1, w);
+									const int x_1 = ocl_extrapolate(ix - 1, w);
+									const int y1  = ocl_extrapolate(iy + 1, h);
+									const int y_1 = ocl_extrapolate(iy - 1, h);
+									in0 = src[(size_t)y_1 * (size_t)w + (size_t)x_1];
+									in1 = src[(size_t)y_1 * (size_t)w + (size_t)x1];
+									in2 = src[(size_t)y1  * (size_t)w + (size_t)x1];
+									in3 = src[(size_t)y1  * (size_t)w + (size_t)x_1];
+								} else {
+									const int x2  = ocl_extrapolate(ix + 2, w);
+									const int x_2 = ocl_extrapolate(ix - 2, w);
+									const int y2  = ocl_extrapolate(iy + 2, h);
+									const int y_2 = ocl_extrapolate(iy - 2, h);
+									in0 = src[(size_t)iy  * (size_t)w + (size_t)x_2];
+									in1 = src[(size_t)y_2 * (size_t)w + (size_t)ix];
+									in2 = src[(size_t)iy  * (size_t)w + (size_t)x2];
+									in3 = src[(size_t)y2  * (size_t)w + (size_t)ix];
+								}
+								ocl_dpc_check_px(p, output, (size_t)iy * (size_t)w + (size_t)ix,
+								    src[(size_t)iy * (size_t)w + (size_t)ix],
+								    in0, in1, in2, in3, dark_i[ch], thr6_lo[ch], thr_6std[ch]);
+							}
 						}
 					}
 				}
@@ -940,27 +1177,28 @@ cam3ad_ocl_kernel_defective_pixel_correction(
 
 	const int lim_x = (global_x > 0u && (int)global_x < w_2) ? (int)global_x : w_2;
 	const int lim_y = (global_y > 0u && (int)global_y < h_2) ? (int)global_y : h_2;
+	const int n_gy  = (lim_y + 3) >> 2;
 
 	if (output != input) {
 		ocl_dpc_ctx_t dctx = {
-			input, mean_down, output, w, h, w_8, h_8, lim_x, cfa,
+			input, mean_down, output, w, h, w_8, h_8, lim_x, lim_y, cfa,
 			black_level, w_b, k, sigma, false, 0, 0u, NULL
 		};
-		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &dctx);
+		ocl_parallel_for_rows(n_gy, 32, ocl_dpc_group_strip, &dctx);
 		return;
 	}
 
-	/* Zero-copy in-place fast path (256 KiB sparse patch buffer vs 24 MiB full-frame snapshot!):
-	 * parallel workers scan READ-ONLY input and record sparse hot-pixel patches (<=32768);
+	/* Zero-copy in-place fast path (sparse patch buffer vs 24 MiB full-frame snapshot!):
+	 * parallel workers scan READ-ONLY input and record sparse hot-pixel patches (<=65536);
 	 * after join, patches are applied in-place (100% bit-exact to pre-mutation GPU snapshot).
-	 * Only if >32768 hot pixels trigger does pass 1 early-abort and fall back to snapshot. */
+	 * Only if >65536 hot pixels trigger does pass 1 early-abort and fall back to snapshot. */
 	ocl_dpc_patch_t *patch_buf = (ocl_dpc_patch_t *)malloc((size_t)OCL_DPC_PATCH_CAP * sizeof(*patch_buf));
 	if (patch_buf != NULL) {
 		ocl_dpc_ctx_t dctx = {
-			input, mean_down, output, w, h, w_8, h_8, lim_x, cfa,
+			input, mean_down, output, w, h, w_8, h_8, lim_x, lim_y, cfa,
 			black_level, w_b, k, sigma, true, 0, 0u, patch_buf
 		};
-		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &dctx);
+		ocl_parallel_for_rows(n_gy, 32, ocl_dpc_group_strip, &dctx);
 		if (dctx.patch_overflow == 0) {
 			const uint32_t n = (dctx.patch_cnt <= (uint32_t)OCL_DPC_PATCH_CAP)
 			    ? dctx.patch_cnt : (uint32_t)OCL_DPC_PATCH_CAP;
@@ -981,13 +1219,13 @@ cam3ad_ocl_kernel_defective_pixel_correction(
 		src = snap;
 	}
 	ocl_dpc_ctx_t fctx = {
-		src, mean_down, output, w, h, w_8, h_8, lim_x, cfa,
+		src, mean_down, output, w, h, w_8, h_8, lim_x, lim_y, cfa,
 		black_level, w_b, k, sigma, false, 0, 0u, NULL
 	};
 	if (src != output) {
-		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &fctx);
+		ocl_parallel_for_rows(n_gy, 32, ocl_dpc_group_strip, &fctx);
 	} else {
-		ocl_dpc_strip(0, lim_y, &fctx);
+		ocl_dpc_group_strip(0, n_gy, &fctx);
 	}
 	free(snap);
 }
@@ -1118,17 +1356,90 @@ struct ocl_kernel_s {
 };
 
 #define OCL_MAX_SVMS 1024
+#define OCL_SVM_CACHE_MAX 16
+#define OCL_SVM_CACHE_MIN_BYTES 65536u
+#define OCL_SVM_CACHE_DEFAULT_CAP (64ULL * 1024ULL * 1024ULL)
 
 struct ocl_svm_rec {
 	void  *ptr;
-	size_t size;
+	size_t size;  /* logical requested size (for exact budget/stats accounting) */
+	size_t cap;   /* physical backing capacity */
+	size_t align; /* guaranteed alignment */
+};
+
+struct ocl_svm_cache_slot {
+	void  *ptr;
+	size_t cap;
+	size_t align;
 };
 
 static pthread_mutex_t g_ocl_mtx = PTHREAD_MUTEX_INITIALIZER;
 static struct ocl_mem_s *g_ocl_mems[OCL_MAX_MEMS];
 static struct ocl_svm_rec g_ocl_svms[OCL_MAX_SVMS];
+static struct ocl_svm_cache_slot g_ocl_svm_cache[OCL_SVM_CACHE_MAX];
+static uint64_t g_ocl_svm_cache_bytes = 0ULL;
+static int      g_ocl_svm_cache_depth = 0;
 static uint64_t g_ocl_mem_limit_bytes = 0ULL;
 static cam3ad_stock_opencl_stats_t g_ocl_stats;
+
+static int
+ocl_svm_cache_collect_evict_locked(uint64_t max_cache_bytes, void *evict_ptrs[OCL_SVM_CACHE_MAX])
+{
+	int n_evict = 0;
+	while (g_ocl_svm_cache_bytes > max_cache_bytes) {
+		int pick = -1;
+		size_t best_cap = 0u;
+		for (int i = 0; i < OCL_SVM_CACHE_MAX; i++) {
+			if (g_ocl_svm_cache[i].ptr != NULL && g_ocl_svm_cache[i].cap >= best_cap) {
+				best_cap = g_ocl_svm_cache[i].cap;
+				pick = i;
+			}
+		}
+		if (pick < 0) break;
+		evict_ptrs[n_evict++] = g_ocl_svm_cache[pick].ptr;
+		g_ocl_svm_cache_bytes = (g_ocl_svm_cache_bytes >= (uint64_t)g_ocl_svm_cache[pick].cap)
+		    ? (g_ocl_svm_cache_bytes - (uint64_t)g_ocl_svm_cache[pick].cap) : 0ULL;
+		g_ocl_svm_cache[pick].ptr = NULL;
+		g_ocl_svm_cache[pick].cap = 0u;
+		g_ocl_svm_cache[pick].align = 0u;
+	}
+	return n_evict;
+}
+
+static void
+ocl_svm_cache_scope_begin(void)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	g_ocl_svm_cache_depth++;
+	pthread_mutex_unlock(&g_ocl_mtx);
+}
+
+static void
+ocl_svm_cache_scope_end(void)
+{
+	void *evict_ptrs[OCL_SVM_CACHE_MAX];
+	int n_evict = 0;
+	pthread_mutex_lock(&g_ocl_mtx);
+	if (g_ocl_svm_cache_depth > 0) {
+		g_ocl_svm_cache_depth--;
+	}
+	if (g_ocl_svm_cache_depth == 0) {
+		n_evict = ocl_svm_cache_collect_evict_locked(0ULL, evict_ptrs);
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+	for (int i = 0; i < n_evict; i++) {
+		free(evict_ptrs[i]);
+	}
+}
+
+uint64_t
+cam3ad_ocl_svm_cache_bytes(void)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	uint64_t v = g_ocl_svm_cache_bytes;
+	pthread_mutex_unlock(&g_ocl_mtx);
+	return v;
+}
 
 static bool
 ocl_mem_budget_try_reserve_locked(size_t add_bytes, bool is_svm)
@@ -1516,9 +1827,18 @@ shim_clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void *host_
 		m->data = (uint8_t *)host_ptr;
 		m->owns_data = false;
 	} else {
+		void *evict_ptrs[OCL_SVM_CACHE_MAX];
+		int n_evict = 0;
 		pthread_mutex_lock(&g_ocl_mtx);
+		if (g_ocl_mem_limit_bytes > 0ULL) {
+			uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
+			uint64_t avail = (g_ocl_mem_limit_bytes > total_live + (uint64_t)size)
+			    ? (g_ocl_mem_limit_bytes - total_live - (uint64_t)size) : 0ULL;
+			n_evict = ocl_svm_cache_collect_evict_locked(avail, evict_ptrs);
+		}
 		bool ok_cap = ocl_mem_budget_try_reserve_locked(size, false);
 		pthread_mutex_unlock(&g_ocl_mtx);
+		for (int i = 0; i < n_evict; i++) free(evict_ptrs[i]);
 		if (!ok_cap) {
 			free(m);
 			if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
@@ -1846,24 +2166,71 @@ shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint ali
 	size_t align = (alignment >= 64u) ? (size_t)alignment : 64u;
 	if ((align & (align - 1u)) != 0u) align = 64u;
 	size_t alloc_sz = size ? size : 64u;
+
+	void *p = NULL;
+	size_t phys_cap = alloc_sz;
+	size_t phys_align = align;
+	void *evict_ptrs[OCL_SVM_CACHE_MAX];
+	int n_evict = 0;
+
 	pthread_mutex_lock(&g_ocl_mtx);
 	bool ok_cap = ocl_mem_budget_try_reserve_locked(alloc_sz, true);
-	pthread_mutex_unlock(&g_ocl_mtx);
 	if (!ok_cap) {
-		return NULL;
-	}
-	void *p = NULL;
-	if (posix_memalign(&p, align, alloc_sz) != 0 || p == NULL) {
-		pthread_mutex_lock(&g_ocl_mtx);
-		ocl_mem_budget_release_locked(alloc_sz, true);
 		pthread_mutex_unlock(&g_ocl_mtx);
 		return NULL;
+	}
+	/* Job-scoped best-fit slab recycle (eliminates repeated 24 MiB mmap/page-fault churn!) */
+	if (g_ocl_svm_cache_depth > 0 && alloc_sz >= OCL_SVM_CACHE_MIN_BYTES) {
+		int best_idx = -1;
+		size_t best_cap = SIZE_MAX;
+		const size_t max_cap = alloc_sz + (alloc_sz >> 2); /* <= 25% slack */
+		for (int i = 0; i < OCL_SVM_CACHE_MAX; i++) {
+			if (g_ocl_svm_cache[i].ptr != NULL &&
+			    g_ocl_svm_cache[i].align >= align &&
+			    g_ocl_svm_cache[i].cap >= alloc_sz &&
+			    g_ocl_svm_cache[i].cap <= max_cap &&
+			    g_ocl_svm_cache[i].cap < best_cap) {
+				best_cap = g_ocl_svm_cache[i].cap;
+				best_idx = i;
+			}
+		}
+		if (best_idx >= 0) {
+			p          = g_ocl_svm_cache[best_idx].ptr;
+			phys_cap   = g_ocl_svm_cache[best_idx].cap;
+			phys_align = g_ocl_svm_cache[best_idx].align;
+			g_ocl_svm_cache_bytes = (g_ocl_svm_cache_bytes >= (uint64_t)phys_cap)
+			    ? (g_ocl_svm_cache_bytes - (uint64_t)phys_cap) : 0ULL;
+			g_ocl_svm_cache[best_idx].ptr   = NULL;
+			g_ocl_svm_cache[best_idx].cap   = 0u;
+			g_ocl_svm_cache[best_idx].align = 0u;
+		}
+	}
+	/* Keep physical (live + cached) strictly within mem_limit before any fresh OS allocation */
+	if (p == NULL && g_ocl_mem_limit_bytes > 0ULL && g_ocl_svm_cache_bytes > 0ULL) {
+		uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
+		uint64_t avail = (g_ocl_mem_limit_bytes > total_live)
+		    ? (g_ocl_mem_limit_bytes - total_live) : 0ULL;
+		n_evict = ocl_svm_cache_collect_evict_locked(avail, evict_ptrs);
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+
+	for (int i = 0; i < n_evict; i++) free(evict_ptrs[i]);
+
+	if (p == NULL) {
+		if (posix_memalign(&p, align, alloc_sz) != 0 || p == NULL) {
+			pthread_mutex_lock(&g_ocl_mtx);
+			ocl_mem_budget_release_locked(alloc_sz, true);
+			pthread_mutex_unlock(&g_ocl_mtx);
+			return NULL;
+		}
 	}
 	pthread_mutex_lock(&g_ocl_mtx);
 	for (int i = 0; i < OCL_MAX_SVMS; i++) {
 		if (g_ocl_svms[i].ptr == NULL) {
-			g_ocl_svms[i].ptr = p;
-			g_ocl_svms[i].size = alloc_sz;
+			g_ocl_svms[i].ptr   = p;
+			g_ocl_svms[i].size  = alloc_sz;
+			g_ocl_svms[i].cap   = phys_cap;
+			g_ocl_svms[i].align = phys_align;
 			break;
 		}
 	}
@@ -1877,17 +2244,74 @@ shim_clSVMFree(cl_context ctx, void *svm_pointer)
 {
 	(void)ctx;
 	if (svm_pointer != NULL) {
+		size_t phys_cap = 0u;
+		size_t phys_align = 64u;
+		bool found = false;
+		bool cached = false;
+		void *evict_ptrs[OCL_SVM_CACHE_MAX];
+		int n_evict = 0;
+
 		pthread_mutex_lock(&g_ocl_mtx);
 		for (int i = 0; i < OCL_MAX_SVMS; i++) {
 			if (g_ocl_svms[i].ptr == svm_pointer) {
 				ocl_mem_budget_release_locked(g_ocl_svms[i].size, true);
-				g_ocl_svms[i].ptr = NULL;
-				g_ocl_svms[i].size = 0u;
+				phys_cap   = g_ocl_svms[i].cap;
+				phys_align = g_ocl_svms[i].align;
+				g_ocl_svms[i].ptr   = NULL;
+				g_ocl_svms[i].size  = 0u;
+				g_ocl_svms[i].cap   = 0u;
+				g_ocl_svms[i].align = 0u;
+				found = true;
 				break;
 			}
 		}
+		if (found && g_ocl_svm_cache_depth > 0 && phys_cap >= OCL_SVM_CACHE_MIN_BYTES) {
+			uint64_t cap_budget = OCL_SVM_CACHE_DEFAULT_CAP;
+			if (g_ocl_mem_limit_bytes > 0ULL) {
+				uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
+				uint64_t headroom = (g_ocl_mem_limit_bytes > total_live)
+				    ? (g_ocl_mem_limit_bytes - total_live) : 0ULL;
+				if (headroom < cap_budget) cap_budget = headroom;
+			}
+			if ((uint64_t)phys_cap <= cap_budget) {
+				if (g_ocl_svm_cache_bytes + (uint64_t)phys_cap > cap_budget) {
+					n_evict = ocl_svm_cache_collect_evict_locked(
+					    cap_budget - (uint64_t)phys_cap, evict_ptrs);
+				}
+				int empty_idx = -1;
+				int smallest_idx = -1;
+				size_t smallest_cap = SIZE_MAX;
+				for (int i = 0; i < OCL_SVM_CACHE_MAX; i++) {
+					if (g_ocl_svm_cache[i].ptr == NULL) {
+						empty_idx = i;
+						break;
+					}
+					if (g_ocl_svm_cache[i].cap < smallest_cap) {
+						smallest_cap = g_ocl_svm_cache[i].cap;
+						smallest_idx = i;
+					}
+				}
+				if (empty_idx < 0 && smallest_idx >= 0 && n_evict < OCL_SVM_CACHE_MAX) {
+					evict_ptrs[n_evict++] = g_ocl_svm_cache[smallest_idx].ptr;
+					g_ocl_svm_cache_bytes = (g_ocl_svm_cache_bytes >= (uint64_t)g_ocl_svm_cache[smallest_idx].cap)
+					    ? (g_ocl_svm_cache_bytes - (uint64_t)g_ocl_svm_cache[smallest_idx].cap) : 0ULL;
+					empty_idx = smallest_idx;
+				}
+				if (empty_idx >= 0) {
+					g_ocl_svm_cache[empty_idx].ptr   = svm_pointer;
+					g_ocl_svm_cache[empty_idx].cap   = phys_cap;
+					g_ocl_svm_cache[empty_idx].align = phys_align;
+					g_ocl_svm_cache_bytes += (uint64_t)phys_cap;
+					cached = true;
+				}
+			}
+		}
 		pthread_mutex_unlock(&g_ocl_mtx);
-		free(svm_pointer);
+
+		for (int i = 0; i < n_evict; i++) free(evict_ptrs[i]);
+		if (!cached) {
+			free(svm_pointer);
+		}
 		__atomic_add_fetch(&g_ocl_stats.svm_frees, 1u, __ATOMIC_RELAXED);
 	}
 }
@@ -2939,9 +3363,18 @@ cam3ad_stock_opencl_reset_stats(void)
 void
 cam3ad_stock_opencl_set_mem_limit(size_t max_bytes)
 {
+	void *evict_ptrs[OCL_SVM_CACHE_MAX];
+	int n_evict = 0;
 	pthread_mutex_lock(&g_ocl_mtx);
 	g_ocl_mem_limit_bytes = (uint64_t)max_bytes;
+	if (g_ocl_mem_limit_bytes > 0ULL && g_ocl_svm_cache_bytes > 0ULL) {
+		uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
+		uint64_t avail = (g_ocl_mem_limit_bytes > total_live)
+		    ? (g_ocl_mem_limit_bytes - total_live) : 0ULL;
+		n_evict = ocl_svm_cache_collect_evict_locked(avail, evict_ptrs);
+	}
 	pthread_mutex_unlock(&g_ocl_mtx);
+	for (int i = 0; i < n_evict; i++) free(evict_ptrs[i]);
 }
 
 size_t

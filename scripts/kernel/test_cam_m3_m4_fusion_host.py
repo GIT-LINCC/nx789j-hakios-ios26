@@ -1750,6 +1750,285 @@ def gate4e_scalar_vs_vector_bitexact(repo: pathlib.Path, cc: str, real_raw_dir: 
               f"{len(blobs)}/{len(blobs)} blobs 0-LSB BIT-EXACT ({total_bytes:,} bytes matched)")
 
 
+GATE4F_HARNESS_C = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+typedef struct {
+    int *arr;
+    int  add_val;
+    int  tid_seen[8];
+} pool_test_ctx_t;
+
+static void
+pool_test_worker(int b, int e, int tid, void *vctx)
+{
+    pool_test_ctx_t *c = (pool_test_ctx_t *)vctx;
+    if (tid >= 0 && tid < 8) {
+        __atomic_add_fetch(&c->tid_seen[tid], 1, __ATOMIC_RELAXED);
+    }
+    for (int i = b; i < e; i++) {
+        c->arr[i] += c->add_val;
+    }
+}
+
+typedef void *(*svm_alloc_fn)(void *, uint64_t, size_t, uint32_t);
+typedef void  (*svm_free_fn)(void *, void *);
+
+int main(int argc, char **argv)
+{
+    const char *out_dir = (argc > 1) ? argv[1] : ".";
+    char p_off[512], p_live[512], p_ping[512];
+    snprintf(p_off,  sizeof(p_off),  "%s/diag_offline.json", out_dir);
+    snprintf(p_live, sizeof(p_live), "%s/diag_live.json",    out_dir);
+    snprintf(p_ping, sizeof(p_ping), "%s/ping_line.txt",     out_dir);
+
+    /* T1: Job-scoped worker pool lifecycle + refcount + zero resident threads */
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    const int max_w = cam3ad_ocl_get_max_workers();
+    assert(max_w >= 1 && max_w <= 8);
+
+    cam3ad_ocl_job_scope_begin();
+    cam3ad_ocl_job_scope_begin();
+    const uint32_t expected_helpers = (max_w >= 2) ? (uint32_t)(max_w - 1) : 0u;
+    assert(cam3ad_ocl_job_pool_active_workers() == expected_helpers);
+
+    enum { N_ELEMS = 4096 };
+    int *arr = (int *)calloc(N_ELEMS, sizeof(int));
+    assert(arr != NULL);
+    pool_test_ctx_t pctx;
+    memset(&pctx, 0, sizeof(pctx));
+    pctx.arr = arr;
+    for (int iter = 1; iter <= 16; iter++) {
+        pctx.add_val = iter;
+        cam3ad_ocl_parallel_for_tid(N_ELEMS, 64, pool_test_worker, &pctx);
+    }
+    for (int i = 0; i < N_ELEMS; i++) {
+        assert(arr[i] == (16 * 17) / 2);
+    }
+    free(arr);
+
+    /* Inner scope end keeps workers alive; outer scope end joins ALL workers immediately */
+    cam3ad_ocl_job_scope_end();
+    assert(cam3ad_ocl_job_pool_active_workers() == expected_helpers);
+    cam3ad_ocl_job_scope_end();
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    /* Defensive extra end must be a safe no-op */
+    cam3ad_ocl_job_scope_end();
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+
+    /* T2: Job-scoped SVM slab reuse + Jetsam hard-cap eviction + 0-leak teardown */
+    svm_alloc_fn salloc = (svm_alloc_fn)cam3ad_stock_opencl_lookup_sym("clSVMAlloc");
+    svm_free_fn  sfree  = (svm_free_fn)cam3ad_stock_opencl_lookup_sym("clSVMFree");
+    assert(salloc != NULL && sfree != NULL);
+
+    cam3ad_stock_opencl_reset_stats();
+    cam3ad_stock_opencl_set_mem_limit(8u * 1024u * 1024u);
+    cam3ad_ocl_job_scope_begin();
+
+    void *p1 = salloc(NULL, 0u, 4u * 1024u * 1024u, 64u);
+    assert(p1 != NULL);
+    memset(p1, 0x5A, 4096u);
+    sfree(NULL, p1);
+    cam3ad_stock_opencl_stats_t st;
+    cam3ad_stock_opencl_get_stats(&st);
+    assert(st.svm_live_bytes == 0ULL);
+    assert(cam3ad_ocl_svm_cache_bytes() == 4ULL * 1024ULL * 1024ULL);
+
+    /* Same-size alloc must recycle p1 directly with 0 page-fault churn */
+    void *p2 = salloc(NULL, 0u, 4u * 1024u * 1024u, 64u);
+    assert(p2 == p1);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    sfree(NULL, p2);
+    assert(cam3ad_ocl_svm_cache_bytes() == 4ULL * 1024ULL * 1024ULL);
+
+    /* 6 MiB alloc under 8 MiB hard limit MUST evict cached 4 MiB slab instead of false OOM */
+    void *p3 = salloc(NULL, 0u, 6u * 1024u * 1024u, 64u);
+    assert(p3 != NULL);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    sfree(NULL, p3);
+    assert(cam3ad_ocl_svm_cache_bytes() == 6ULL * 1024ULL * 1024ULL);
+
+    /* Exiting job scope MUST immediately free all cached slabs & join all workers */
+    cam3ad_ocl_job_scope_end();
+    cam3ad_stock_opencl_get_stats(&st);
+    assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+
+    /* T3: Error-path teardown under tight OOM cap leaves 0 workers & 0 cached bytes */
+    cam3ad_stock_opencl_set_mem_limit(4096u);
+    uint16_t *f0 = (uint16_t *)calloc(256u * 256u, sizeof(uint16_t));
+    uint16_t *f1 = (uint16_t *)calloc(256u * 256u, sizeof(uint16_t));
+    uint16_t *fo = (uint16_t *)calloc(256u * 256u, sizeof(uint16_t));
+    assert(f0 && f1 && fo);
+    uint16_t *nf[2] = { f0, f1 };
+    uint16_t *sf[1] = { f1 };
+    const float wb[4] = { 1.8f, 1.0f, 1.0f, 1.6f };
+    int rc_m = cam3ad_m3_exec_stock_ocl_mfnr_raw(nf, 2u, 256u, 256u, 0, NX_MFNR_MODE_NIGHT,
+                                                 1600, 64.0f, 1023.0f, 0, fo, NULL);
+    assert(rc_m < 0);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    int rc_h = cam3ad_m3_exec_stock_ocl_hdr_raw(nf, 1u, sf, 1u, 256u, 256u, 0, 800, 200,
+                                                64.0f, 1023.0f, 0, wb, 4.0f, 1.5f, false, fo, NULL);
+    assert(rc_h < 0);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    cam3ad_stock_opencl_get_stats(&st);
+    assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+    cam3ad_stock_opencl_set_mem_limit(0u);
+    free(f0); free(f1); free(fo);
+
+    /* T4: Readonly --diag-json (offline w/ escaping + live daemon) & --ping line formatting */
+    char jbuf[4096];
+    cam3ad_m3_diag_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.lib_dir = "/private/var/hakios/cam3a\"test\\dir";
+    snap.ipc_sock = "/private/var/tmp/cam3ad.sock";
+    snap.stock_libs_present = 6u;
+    snap.stock_libs_checked = 6u;
+    snap.m3_ready = true;
+    snap.m4_ready = true;
+    snap.daemon_status = -1;
+    assert(cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) > 0);
+    FILE *fp = fopen(p_off, "wb");
+    assert(fp != NULL);
+    fputs(jbuf, fp);
+    fclose(fp);
+
+    snap.lib_dir = "/private/var/hakios/cam3a";
+    snap.daemon_ping_ok = true;
+    snap.daemon_status = 0;
+    snap.daemon_libs = 1u;
+    snap.daemon_awb = 1u;
+    snap.daemon_aec = 1u;
+    snap.daemon_pdlib = 1u;
+    snap.daemon_sessions = 2u;
+    snap.daemon_f3a = 420ULL;
+    snap.daemon_fpd = 99ULL;
+    snap.daemon_m3_status_ok = true;
+    snap.daemon_m3.mfnr_ready = 1u;
+    snap.daemon_m3.hdr_ready = 1u;
+    snap.daemon_m3.udc_ready = 1u;
+    snap.daemon_m3.cur_rss_kb = 48128u;
+    snap.daemon_m3.svm_live_kb = 0u;
+    snap.daemon_m3.mf_shots_served = 7ULL;
+    assert(cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) > 0);
+    fp = fopen(p_live, "wb");
+    assert(fp != NULL);
+    fputs(jbuf, fp);
+    fclose(fp);
+
+    char pbuf[512];
+    assert(cam3ad_m3_format_ping_line(0, 1u, 1u, 1u, 1u, 2u, 420ULL, 99ULL, pbuf, sizeof(pbuf)) > 0);
+    fp = fopen(p_ping, "wb");
+    assert(fp != NULL);
+    fputs(pbuf, fp);
+    fclose(fp);
+
+    printf("GATE4F_WAVE8_JOB_POOL_SVM_DIAG_PASS max_w=%d helpers=%u\n", max_w, expected_helpers);
+    return 0;
+}
+'''
+
+
+def gate4f_wave8_job_pool_svm_diag_json(repo: pathlib.Path, cc: str) -> None:
+    import json
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+    bsd_inc = repo / "patches/xnu-12377/added/bsd"
+
+    # Static readonly safety audit on cam3ad_main.c::run_cli_diag_json (strip C comments first)
+    main_txt = (cam3ad / "cam3ad_main.c").read_text(encoding="utf-8")
+    m_diag = re.search(r"static int\s+run_cli_diag_json\b(.*?)\nstatic int\s+run_selftest", main_txt, re.S)
+    assert m_diag is not None, "run_cli_diag_json not found in cam3ad_main.c"
+    diag_body = re.sub(r"/\*.*?\*/", "", m_diag.group(1), flags=re.S)
+    diag_body = re.sub(r"//[^\n]*", "", diag_body)
+    for forbidden in ("/dev/redwood", "O_RDWR", "O_WRONLY", "O_CREAT", "unlink(", "chmod(", "memorystatus_control"):
+        assert forbidden not in diag_body, f"run_cli_diag_json must be strictly readonly (found {forbidden!r})"
+    assert '"--diag-json"' in main_txt and '"--sock"' in main_txt, "Missing --diag-json / --sock CLI flags"
+
+    with tempfile.TemporaryDirectory(prefix="m3f_g4f_") as td:
+        tdp = pathlib.Path(td)
+        src = tdp / "g4f.c"
+        exe = tdp / "g4f_asan"
+        src.write_text(GATE4F_HARNESS_C, encoding="utf-8", newline="\n")
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+            str(src),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+            "-lm", "-lz", "-lpthread", "-o", str(exe),
+        ], check=True)
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
+        res = subprocess.run([str(exe), str(tdp)], env=env, check=True, capture_output=True, text=True)
+        assert "GATE4F_WAVE8_JOB_POOL_SVM_DIAG_PASS" in res.stdout, res.stdout + res.stderr
+
+        d_off = json.loads((tdp / "diag_offline.json").read_text(encoding="utf-8"))
+        d_live = json.loads((tdp / "diag_live.json").read_text(encoding="utf-8"))
+        ping_line = (tdp / "ping_line.txt").read_text(encoding="utf-8").strip()
+
+        for obj in (d_off, d_live):
+            assert obj["schema"] == "nx789j.cam3ad.diag.v1"
+            assert obj["readonly"] is True
+            assert obj["status"] == 0
+            assert obj["job_pool_supported"] is True
+            assert obj["resident_threads"] == 0
+            assert obj["svm_cache_bytes"] == 0
+            assert obj["ocl_kernels"] == 32
+            assert obj["m3_ready"] is True
+            assert obj["m4_ready"] is True
+            assert obj["jetsam_soft_mb"] == 384
+            assert obj["jetsam_hard_mb"] == 512
+            assert obj["max_workers"] >= 1
+        assert d_off["lib_dir"] == '/private/var/hakios/cam3a"test\\dir'
+        assert d_off["daemon_ping_ok"] is False
+        assert d_live["daemon_ping_ok"] is True and d_live["daemon_f3a"] == 420 and d_live["daemon_mf_shots"] == 7
+
+        # Verify ping line stays 100% compatible with verify_cam_live.py::parse_cam3ad_ping()
+        assert ping_line.startswith("CAM3AD_PING_OK ")
+        kv = dict(tok.split("=", 1) for tok in ping_line.split() if "=" in tok)
+        assert kv["status"] == "0" and kv["libs"] == "1" and kv["awb"] == "1" and kv["aec"] == "1"
+        assert kv["pdlib"] == "1" and kv["sessions"] == "2" and kv["f3a"] == "420" and kv["fpd"] == "99"
+        assert kv["job_pool"] == "1" and kv["m3_ready"] == "1" and kv["m4_ready"] == "1" and kv["resident_threads"] == "0"
+
+        # If verify_cam_live.py exists in repo, verify live cross-module parser parity too
+        vcl_path = repo / "scripts/cam_eval/verify_cam_live.py"
+        if vcl_path.is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_vcl_check", str(vcl_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                p_parsed = mod.parse_cam3ad_ping(ping_line)
+                assert p_parsed["ok_banner"] is True and p_parsed["status"] == 0 and p_parsed["f3a"] == 420
+                if hasattr(mod, "parse_cam3ad_diag_json"):
+                    j_parsed = mod.parse_cam3ad_diag_json((tdp / "diag_live.json").read_text(encoding="utf-8"))
+                    assert j_parsed["valid_json"] is True and j_parsed["status"] == 0
+                    assert j_parsed["m3_ready"] is True and j_parsed["m4_ready"] is True
+                    assert j_parsed["resident_threads"] == 0
+
+        print("  [PASS] Gate 4F Wave 8 Job-Pool / SVM Slab Reuse / OOM Teardown / Readonly --diag-json & --ping (ASan+LSan+UBSan)")
+
+
 def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
     xnu_clang = pathlib.Path("/root/hakios-nx789j/host-bin/xnu-clang")
     ios_sdk = pathlib.Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
@@ -1799,6 +2078,7 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
         subprocess.run(["codesign", "-v", str(out_bin)], env=env, check=True)
         bb = out_bin.read_bytes()
         assert b"\xfa\xde\x71\x71" in bb and b"com.apple.private.custom-x18-abi" in bb
+        assert b"--diag-json" in bb and b"nx789j.cam3ad.diag.v1" in bb and b"resident_threads" in bb
         assert FORBIDDEN_TOKEN.encode() not in bb.lower()
         print(f"  [PASS] Gate 5 Dual-Arch iOS Cross-Compile: arm64e cam3ad_client.o ({cli_obj.stat().st_size:,} B) + "
               f"arm64 {len(all_tus)}-TU cam3ad ({out_bin.stat().st_size:,} B, custom-x18-abi + codesign -v PASS)")
@@ -1863,6 +2143,7 @@ def main() -> int:
     gate1_hygiene_and_isolation(repo)
     gate2_3_4_host_asan(repo, cc, cxx, args.real_raw_dir)
     gate4e_scalar_vs_vector_bitexact(repo, cc, args.real_raw_dir)
+    gate4f_wave8_job_pool_svm_diag_json(repo, cc)
     gate5_cross_compile_dual_arch(repo)
     print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
     return 0
