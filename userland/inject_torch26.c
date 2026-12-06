@@ -83,7 +83,25 @@ struct rw_pxfer_node_state {
 	bool     applies_pcr;
 	bool     has_custom_crop;
 	bool     disabled_killswitch;
+	double   crop_x;
+	double   crop_y;
+	double   crop_w;
+	double   crop_h;
 };
+
+struct rw_pxfer_job;
+
+static inline bool
+rw_pxfer_finite_d(double v)
+{
+	return (v == v) && (v >= -1e9) && (v <= 1e9);
+}
+
+static inline bool
+rw_pxfer_is_nv12(uint32_t pf)
+{
+	return pf == RW_PXFER_PF_420F || pf == RW_PXFER_PF_420V;
+}
 
 static inline int
 rw_pxfer_norm_rot(int deg)
@@ -113,9 +131,8 @@ rw_pxfer_coeffs_for(uint32_t src_pf, enum rw_pxfer_matrix mat)
 	return c;
 }
 
-struct rw_pxfer_job;
-
 bool rw_pxfer_can_fastpath(const struct rw_pxfer_node_state *st);
+bool rw_pxfer_can_fastpath_v2(const struct rw_pxfer_node_state *st);
 void rw_pxfer_run_piece(void *ctx, size_t idx);
 bool rw_pxfer_nv12_to_bgra_prepare(struct rw_pxfer_job *job,
     const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
@@ -127,6 +144,22 @@ bool rw_pxfer_nv12_to_bgra(
     uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
     uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
     int rot_deg, bool flip_h, bool flip_v, int crop_mode, uint32_t pieces);
+bool rw_pxfer_prepare_ex(struct rw_pxfer_job *job,
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
+    uint8_t *dst_p0, size_t dst_s0, uint8_t *dst_p1, size_t dst_s1,
+    uint32_t dst_w, uint32_t dst_h, uint32_t dst_pf,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode,
+    bool has_custom_crop, double crop_x, double crop_y, double crop_w, double crop_h,
+    uint32_t pieces);
+bool rw_pxfer_nv12_to_nv12(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf,
+    uint8_t *dst_y, size_t dst_ys, uint8_t *dst_uv, size_t dst_uvs,
+    uint32_t dst_w, uint32_t dst_h, uint32_t dst_pf,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode,
+    bool has_custom_crop, double crop_x, double crop_y, double crop_w, double crop_h,
+    uint32_t pieces);
 
 bool
 rw_pxfer_can_fastpath(const struct rw_pxfer_node_state *st)
@@ -134,7 +167,7 @@ rw_pxfer_can_fastpath(const struct rw_pxfer_node_state *st)
 	if (st == NULL || st->disabled_killswitch) {
 		return false;
 	}
-	if (st->src_pf != RW_PXFER_PF_420F && st->src_pf != RW_PXFER_PF_420V) {
+	if (!rw_pxfer_is_nv12(st->src_pf)) {
 		return false;
 	}
 	if (st->dst_pf != RW_PXFER_PF_BGRA) {
@@ -154,6 +187,64 @@ rw_pxfer_can_fastpath(const struct rw_pxfer_node_state *st)
 	if (st->has_emit_sem || st->expects_markers || st->doc_enabled ||
 	    st->upright_exif || st->iris_vis_meta || st->gen_histogram ||
 	    st->applies_pcr || st->has_custom_crop) {
+		return false;
+	}
+	return true;
+}
+
+/*
+ * Wave 6 expanded decision gate covering BOTH:
+ *   1. 420f/420v -> BGRA (QR scanners: Hiddify, Alipay, WeChat)
+ *   2. 420f/420v -> 420f/420v when rotation / mirror / scaling / range-convert / pixel crop is active
+ *      (3rd-party video calls: WeChat, Telegram, front<->rear switch, portrait/landscape)
+ * Zero-transform NV12 passthrough and 10-bit P010 ('x420') still bypass in <50 ns to stock CMCapture.
+ */
+bool
+rw_pxfer_can_fastpath_v2(const struct rw_pxfer_node_state *st)
+{
+	if (st == NULL || st->disabled_killswitch) {
+		return false;
+	}
+	if (!rw_pxfer_is_nv12(st->src_pf)) {
+		return false;
+	}
+	bool dst_bgra = (st->dst_pf == RW_PXFER_PF_BGRA);
+	bool dst_nv12 = rw_pxfer_is_nv12(st->dst_pf);
+	if (!dst_bgra && !dst_nv12) {
+		return false;
+	}
+	if (st->src_w < 2u || st->src_h < 2u || (st->src_w & 1u) != 0u || (st->src_h & 1u) != 0u ||
+	    st->dst_w < 2u || st->dst_h < 2u) {
+		return false;
+	}
+	if (dst_nv12 && ((st->dst_w & 1u) != 0u || (st->dst_h & 1u) != 0u)) {
+		return false;
+	}
+	int r = rw_pxfer_norm_rot(st->rot_deg);
+	if (r != 0 && r != 90 && r != 180 && r != 270) {
+		return false;
+	}
+	if (st->crop_mode < 0 || st->crop_mode > 1) {
+		return false;
+	}
+	if (st->has_emit_sem || st->expects_markers || st->doc_enabled ||
+	    st->upright_exif || st->iris_vis_meta || st->gen_histogram ||
+	    st->applies_pcr) {
+		return false;
+	}
+	if (st->has_custom_crop) {
+		/* Binary-verified 23G90 _liveInputCropRect is pixel-space CGRect used in crop_mode==0 */
+		if (st->crop_mode != 0 ||
+		    !rw_pxfer_finite_d(st->crop_x) || !rw_pxfer_finite_d(st->crop_y) ||
+		    !rw_pxfer_finite_d(st->crop_w) || !rw_pxfer_finite_d(st->crop_h) ||
+		    st->crop_w < 2.0 || st->crop_h < 2.0) {
+			return false;
+		}
+	}
+	/* Preserve zero-copy stock passthrough when NV12 input & output require no work at all */
+	if (dst_nv12 && st->src_pf == st->dst_pf &&
+	    st->src_w == st->dst_w && st->src_h == st->dst_h &&
+	    r == 0 && !st->flip_h && !st->flip_v && !st->has_custom_crop) {
 		return false;
 	}
 	return true;
@@ -377,36 +468,80 @@ rw_pxfer_nv12_to_bgra_1to1_90_270_slice(
 }
 
 static void
+rw_pxfer_resolve_crop_rect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
+    int rot, int crop_mode, bool has_custom_crop, double rx, double ry, double rw, double rh,
+    uint32_t *out_cx, uint32_t *out_cy, uint32_t *out_cw, uint32_t *out_ch)
+{
+	uint32_t cx = 0u, cy = 0u, cw = src_w, ch = src_h;
+	if (has_custom_crop && crop_mode == 0 &&
+	    rw_pxfer_finite_d(rx) && rw_pxfer_finite_d(ry) &&
+	    rw_pxfer_finite_d(rw) && rw_pxfer_finite_d(rh) &&
+	    rw >= 2.0 && rh >= 2.0) {
+		double x0 = rx < 0.0 ? 0.0 : rx;
+		double y0 = ry < 0.0 ? 0.0 : ry;
+		double x1 = rx + rw;
+		double y1 = ry + rh;
+		if (x1 > (double)src_w) x1 = (double)src_w;
+		if (y1 > (double)src_h) y1 = (double)src_h;
+		if (x1 > x0 + 1.5 && y1 > y0 + 1.5) {
+			uint32_t ix0 = ((uint32_t)(x0 + 0.5)) & ~1u;
+			uint32_t iy0 = ((uint32_t)(y0 + 0.5)) & ~1u;
+			uint32_t iw = ((uint32_t)((x1 - x0) + 0.5)) & ~1u;
+			uint32_t ih = ((uint32_t)((y1 - y0) + 0.5)) & ~1u;
+			if (iw < 2u) iw = 2u;
+			if (ih < 2u) ih = 2u;
+			if (ix0 + iw > src_w) {
+				if (iw > src_w) { ix0 = 0u; iw = src_w & ~1u; }
+				else { ix0 = (src_w - iw) & ~1u; }
+			}
+			if (iy0 + ih > src_h) {
+				if (ih > src_h) { iy0 = 0u; ih = src_h & ~1u; }
+				else { iy0 = (src_h - ih) & ~1u; }
+			}
+			if (iw >= 2u && ih >= 2u) {
+				cx = ix0; cy = iy0; cw = iw; ch = ih;
+			}
+		}
+	} else if (crop_mode == 1) {
+		bool swapped = (rot == 90 || rot == 270);
+		uint32_t eff_dw = swapped ? dst_h : dst_w;
+		uint32_t eff_dh = swapped ? dst_w : dst_h;
+		uint64_t lhs = (uint64_t)src_w * (uint64_t)eff_dh;
+		uint64_t rhs = (uint64_t)eff_dw * (uint64_t)src_h;
+		if (lhs > rhs) {
+			cw = (uint32_t)((rhs + (uint64_t)eff_dh / 2u) / (uint64_t)eff_dh);
+			cw &= ~1u;
+			if (cw < 2u) cw = 2u;
+			if (cw > src_w) cw = src_w;
+			cx = ((src_w - cw) >> 1) & ~1u;
+		} else if (rhs > lhs) {
+			ch = (uint32_t)((lhs + (uint64_t)eff_dw / 2u) / (uint64_t)eff_dw);
+			ch &= ~1u;
+			if (ch < 2u) ch = 2u;
+			if (ch > src_h) ch = src_h;
+			cy = ((src_h - ch) >> 1) & ~1u;
+		}
+	}
+	*out_cx = cx;
+	*out_cy = cy;
+	*out_cw = cw;
+	*out_ch = ch;
+}
+
+static void
 rw_pxfer_nv12_to_bgra_scaled_slice(
     const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
     uint32_t src_w, uint32_t src_h,
+    uint32_t crop_x, uint32_t crop_y, uint32_t crop_w, uint32_t crop_h,
     uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
     const struct rw_pxfer_color_coeffs *c,
-    int rot_deg, bool flip_h, bool flip_v, int crop_mode,
+    int rot_deg, bool flip_h, bool flip_v,
     uint32_t dy_start, uint32_t dy_end)
 {
 	int rot = rw_pxfer_norm_rot(rot_deg);
 	bool swapped = (rot == 90 || rot == 270);
 	uint32_t eff_dw = swapped ? dst_h : dst_w;
 	uint32_t eff_dh = swapped ? dst_w : dst_h;
-
-	/* Center-crop source window for crop_mode==1 (AspectFill); full frame for crop_mode==0 */
-	uint32_t crop_x = 0u, crop_y = 0u, crop_w = src_w, crop_h = src_h;
-	if (crop_mode == 1) {
-		uint64_t lhs = (uint64_t)src_w * (uint64_t)eff_dh;
-		uint64_t rhs = (uint64_t)eff_dw * (uint64_t)src_h;
-		if (lhs > rhs) {
-			crop_w = (uint32_t)((rhs + (uint64_t)eff_dh / 2u) / (uint64_t)eff_dh);
-			if (crop_w < 2u) crop_w = 2u;
-			if (crop_w > src_w) crop_w = src_w;
-			crop_x = (src_w - crop_w) >> 1;
-		} else if (rhs > lhs) {
-			crop_h = (uint32_t)((lhs + (uint64_t)eff_dw / 2u) / (uint64_t)eff_dw);
-			if (crop_h < 2u) crop_h = 2u;
-			if (crop_h > src_h) crop_h = src_h;
-			crop_y = (src_h - crop_h) >> 1;
-		}
-	}
 
 	for (uint32_t dy = dy_start; dy < dy_end; dy++) {
 		uint32_t edy = flip_v ? (dst_h - 1u - dy) : dy;
@@ -439,6 +574,433 @@ rw_pxfer_nv12_to_bgra_scaled_slice(
 	}
 }
 
+/* ---- Wave 6: Native Lock-Free Cache-Tiled ARM64 NEON 420f/420v -> 420f/420v Engine ---- */
+
+enum rw_nv12_range_op {
+	RW_NV12_RANGE_COPY = 0, /* 420f->420f or 420v->420v (lossless) */
+	RW_NV12_RANGE_F2V  = 1, /* 420f (0..255) -> 420v (Y:16..235, UV:16..240) */
+	RW_NV12_RANGE_V2F  = 2, /* 420v -> 420f (0..255) */
+};
+
+static inline uint8_t
+rw_nv12_map_y(uint8_t v, enum rw_nv12_range_op op)
+{
+	if (op == RW_NV12_RANGE_COPY) return v;
+	if (op == RW_NV12_RANGE_F2V) {
+		return (uint8_t)(((uint32_t)v * 219u + 128u) >> 8) + 16u;
+	}
+	int32_t s = rw_pxfer_asr8(((int32_t)v - 16) * 298 + 128);
+	if (s < 0) s = 0; else if (s > 255) s = 255;
+	return (uint8_t)s;
+}
+
+static inline uint8_t
+rw_nv12_map_c(uint8_t v, enum rw_nv12_range_op op)
+{
+	if (op == RW_NV12_RANGE_COPY) return v;
+	if (op == RW_NV12_RANGE_F2V) {
+		int32_t s = rw_pxfer_asr8(((int32_t)v - 128) * 224 + 128) + 128;
+		if (s < 16) s = 16; else if (s > 240) s = 240;
+		return (uint8_t)s;
+	}
+	int32_t s = rw_pxfer_asr8(((int32_t)v - 128) * 292 + 128) + 128;
+	if (s < 0) s = 0; else if (s > 255) s = 255;
+	return (uint8_t)s;
+}
+
+static inline uint16_t
+rw_pxfer_ld16(const uint8_t *p)
+{
+	uint16_t v;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline void
+rw_pxfer_st16(uint8_t *p, uint16_t v)
+{
+	memcpy(p, &v, sizeof(v));
+}
+
+static inline uint16_t
+rw_nv12_map_uv_pair(uint16_t pair, enum rw_nv12_range_op op)
+{
+	if (op == RW_NV12_RANGE_COPY) return pair;
+	uint8_t u = rw_nv12_map_c((uint8_t)(pair & 0xFFu), op);
+	uint8_t v = rw_nv12_map_c((uint8_t)(pair >> 8), op);
+	return (uint16_t)u | ((uint16_t)v << 8);
+}
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+static inline uint8x8_t
+rw_neon_map_y8(uint8x8_t v, enum rw_nv12_range_op op)
+{
+	if (op == RW_NV12_RANGE_COPY) return v;
+	if (op == RW_NV12_RANGE_F2V) {
+		uint16x8_t m = vmull_u8(v, vdup_n_u8(219u));
+		return vadd_u8(vrshrn_n_u16(m, 8), vdup_n_u8(16u));
+	}
+	int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v)), vdupq_n_s16(16));
+	int16x4_t lo = vrshrn_n_s32(vmull_s16(vget_low_s16(d), vdup_n_s16(298)), 8);
+	int16x4_t hi = vrshrn_n_s32(vmull_s16(vget_high_s16(d), vdup_n_s16(298)), 8);
+	return vqmovun_s16(vcombine_s16(lo, hi));
+}
+
+static inline uint16x8_t
+rw_neon_map_uv8(uint16x8_t v, enum rw_nv12_range_op op)
+{
+	if (op == RW_NV12_RANGE_COPY) return v;
+	uint8x16_t b = vreinterpretq_u8_u16(v);
+	int16x8_t d0 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(b))), vdupq_n_s16(128));
+	int16x8_t d1 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(b))), vdupq_n_s16(128));
+	int16x4_t k = vdup_n_s16(op == RW_NV12_RANGE_F2V ? 224 : 292);
+	int16x8_t r0 = vaddq_s16(vcombine_s16(
+	    vrshrn_n_s32(vmull_s16(vget_low_s16(d0), k), 8),
+	    vrshrn_n_s32(vmull_s16(vget_high_s16(d0), k), 8)), vdupq_n_s16(128));
+	int16x8_t r1 = vaddq_s16(vcombine_s16(
+	    vrshrn_n_s32(vmull_s16(vget_low_s16(d1), k), 8),
+	    vrshrn_n_s32(vmull_s16(vget_high_s16(d1), k), 8)), vdupq_n_s16(128));
+	uint8x8_t o0 = vqmovun_s16(r0);
+	uint8x8_t o1 = vqmovun_s16(r1);
+	if (op == RW_NV12_RANGE_F2V) {
+		o0 = vmin_u8(vmax_u8(o0, vdup_n_u8(16u)), vdup_n_u8(240u));
+		o1 = vmin_u8(vmax_u8(o1, vdup_n_u8(16u)), vdup_n_u8(240u));
+	}
+	return vreinterpretq_u16_u8(vcombine_u8(o0, o1));
+}
+
+static inline void
+rw_neon_transpose_8x8_u8(uint8x8_t r[8])
+{
+	uint8x8_t a0 = vtrn1_u8(r[0], r[1]), a1 = vtrn2_u8(r[0], r[1]);
+	uint8x8_t a2 = vtrn1_u8(r[2], r[3]), a3 = vtrn2_u8(r[2], r[3]);
+	uint8x8_t a4 = vtrn1_u8(r[4], r[5]), a5 = vtrn2_u8(r[4], r[5]);
+	uint8x8_t a6 = vtrn1_u8(r[6], r[7]), a7 = vtrn2_u8(r[6], r[7]);
+
+	uint16x4_t b0 = vtrn1_u16(vreinterpret_u16_u8(a0), vreinterpret_u16_u8(a2));
+	uint16x4_t b2 = vtrn2_u16(vreinterpret_u16_u8(a0), vreinterpret_u16_u8(a2));
+	uint16x4_t b1 = vtrn1_u16(vreinterpret_u16_u8(a1), vreinterpret_u16_u8(a3));
+	uint16x4_t b3 = vtrn2_u16(vreinterpret_u16_u8(a1), vreinterpret_u16_u8(a3));
+	uint16x4_t b4 = vtrn1_u16(vreinterpret_u16_u8(a4), vreinterpret_u16_u8(a6));
+	uint16x4_t b6 = vtrn2_u16(vreinterpret_u16_u8(a4), vreinterpret_u16_u8(a6));
+	uint16x4_t b5 = vtrn1_u16(vreinterpret_u16_u8(a5), vreinterpret_u16_u8(a7));
+	uint16x4_t b7 = vtrn2_u16(vreinterpret_u16_u8(a5), vreinterpret_u16_u8(a7));
+
+	r[0] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u16(b0), vreinterpret_u32_u16(b4)));
+	r[1] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u16(b1), vreinterpret_u32_u16(b5)));
+	r[2] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u16(b2), vreinterpret_u32_u16(b6)));
+	r[3] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u16(b3), vreinterpret_u32_u16(b7)));
+	r[4] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u16(b0), vreinterpret_u32_u16(b4)));
+	r[5] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u16(b1), vreinterpret_u32_u16(b5)));
+	r[6] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u16(b2), vreinterpret_u32_u16(b6)));
+	r[7] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u16(b3), vreinterpret_u32_u16(b7)));
+}
+
+static inline void
+rw_neon_transpose_8x8_u16(uint16x8_t r[8])
+{
+	uint16x8_t a0 = vtrn1q_u16(r[0], r[1]), a1 = vtrn2q_u16(r[0], r[1]);
+	uint16x8_t a2 = vtrn1q_u16(r[2], r[3]), a3 = vtrn2q_u16(r[2], r[3]);
+	uint16x8_t a4 = vtrn1q_u16(r[4], r[5]), a5 = vtrn2q_u16(r[4], r[5]);
+	uint16x8_t a6 = vtrn1q_u16(r[6], r[7]), a7 = vtrn2q_u16(r[6], r[7]);
+
+	uint32x4_t b0 = vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
+	uint32x4_t b2 = vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2));
+	uint32x4_t b1 = vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
+	uint32x4_t b3 = vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3));
+	uint32x4_t b4 = vtrn1q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
+	uint32x4_t b6 = vtrn2q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6));
+	uint32x4_t b5 = vtrn1q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
+	uint32x4_t b7 = vtrn2q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7));
+
+	r[0] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4)));
+	r[1] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5)));
+	r[2] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6)));
+	r[3] = vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7)));
+	r[4] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(b0), vreinterpretq_u64_u32(b4)));
+	r[5] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(b1), vreinterpretq_u64_u32(b5)));
+	r[6] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(b2), vreinterpretq_u64_u32(b6)));
+	r[7] = vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u32(b3), vreinterpretq_u64_u32(b7)));
+}
+#endif
+
+static void
+rw_pxfer_nv12_to_nv12_1to1_0_180_slice(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t w, uint32_t h,
+    uint8_t *dst_y, size_t dst_ys, uint8_t *dst_uv, size_t dst_uvs,
+    enum rw_nv12_range_op rop, bool eff_fh, bool eff_fv,
+    uint32_t sy_start, uint32_t sy_end)
+{
+	/* Y plane */
+	for (uint32_t sy = sy_start; sy < sy_end; sy++) {
+		const uint8_t *sp = src_y + (size_t)sy * src_ys;
+		uint32_t dy = eff_fv ? (h - 1u - sy) : sy;
+		uint8_t *dp = dst_y + (size_t)dy * dst_ys;
+		if (!eff_fh && rop == RW_NV12_RANGE_COPY) {
+			memcpy(dp, sp, w);
+			continue;
+		}
+		uint32_t sx = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		if (!eff_fh) {
+			for (; sx + 8u <= w; sx += 8u) {
+				vst1_u8(dp + sx, rw_neon_map_y8(vld1_u8(sp + sx), rop));
+			}
+		} else {
+			for (; sx + 8u <= w; sx += 8u) {
+				uint8x8_t v = rw_neon_map_y8(vld1_u8(sp + sx), rop);
+				vst1_u8(dp + (w - sx - 8u), vrev64_u8(v));
+			}
+		}
+#endif
+		for (; sx < w; sx++) {
+			dp[eff_fh ? (w - 1u - sx) : sx] = rw_nv12_map_y(sp[sx], rop);
+		}
+	}
+
+	/* UV plane (atomic 16-bit CbCr pairs; sy_start/sy_end are guaranteed even; byte-safe for odd strides) */
+	uint32_t uvw = w >> 1;
+	uint32_t uvh = h >> 1;
+	uint32_t uy0 = sy_start >> 1;
+	uint32_t uy1 = sy_end >> 1;
+	for (uint32_t uy = uy0; uy < uy1; uy++) {
+		const uint8_t *sp = src_uv + (size_t)uy * src_uvs;
+		uint32_t duy = eff_fv ? (uvh - 1u - uy) : uy;
+		uint8_t *dp = dst_uv + (size_t)duy * dst_uvs;
+		if (!eff_fh && rop == RW_NV12_RANGE_COPY) {
+			memcpy(dp, sp, (size_t)uvw * 2u);
+			continue;
+		}
+		uint32_t ux = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		if (!eff_fh) {
+			for (; ux + 8u <= uvw; ux += 8u) {
+				uint16x8_t v = vreinterpretq_u16_u8(vld1q_u8(sp + (size_t)ux * 2u));
+				vst1q_u8(dp + (size_t)ux * 2u, vreinterpretq_u8_u16(rw_neon_map_uv8(v, rop)));
+			}
+		} else {
+			for (; ux + 8u <= uvw; ux += 8u) {
+				uint16x8_t v = rw_neon_map_uv8(
+				    vreinterpretq_u16_u8(vld1q_u8(sp + (size_t)ux * 2u)), rop);
+				uint16x8_t rev = vrev64q_u16(v);
+				rev = vextq_u16(rev, rev, 4);
+				vst1q_u8(dp + (size_t)(uvw - ux - 8u) * 2u, vreinterpretq_u8_u16(rev));
+			}
+		}
+#endif
+		for (; ux < uvw; ux++) {
+			uint32_t dx = eff_fh ? (uvw - 1u - ux) : ux;
+			rw_pxfer_st16(dp + (size_t)dx * 2u,
+			    rw_nv12_map_uv_pair(rw_pxfer_ld16(sp + (size_t)ux * 2u), rop));
+		}
+	}
+}
+
+static void
+rw_pxfer_nv12_to_nv12_1to1_90_270_slice(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t w, uint32_t h,
+    uint8_t *dst_y, size_t dst_ys, uint8_t *dst_uv, size_t dst_uvs,
+    enum rw_nv12_range_op rop, bool eff_fh, bool eff_fv,
+    uint32_t sx_start, uint32_t sx_end)
+{
+	/* Y plane: 8x8 cache-tiled NEON transpose -> contiguous 8B burst writes to dst_y */
+	uint32_t sx_vec_end = (sx_end >= sx_start) ? (sx_start + ((sx_end - sx_start) & ~7u)) : sx_start;
+	uint32_t sy_vec_end = h & ~7u;
+
+	for (uint32_t sx = sx_start; sx < sx_vec_end; sx += 8u) {
+		for (uint32_t sy = 0u; sy < sy_vec_end; sy += 8u) {
+			uint32_t dst_x0 = eff_fh ? sy : (h - sy - 8u);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+			uint8x8_t r[8];
+			for (uint32_t k = 0u; k < 8u; k++) {
+				uint32_t sr = eff_fh ? (sy + k) : (sy + 7u - k);
+				r[k] = rw_neon_map_y8(vld1_u8(src_y + (size_t)sr * src_ys + sx), rop);
+			}
+			rw_neon_transpose_8x8_u8(r);
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t dy = eff_fv ? (w - 1u - (sx + i)) : (sx + i);
+				vst1_u8(dst_y + (size_t)dy * dst_ys + dst_x0, r[i]);
+			}
+#else
+			uint8_t tile[8][8];
+			for (uint32_t k = 0u; k < 8u; k++) {
+				uint32_t sr = eff_fh ? (sy + k) : (sy + 7u - k);
+				const uint8_t *yp = src_y + (size_t)sr * src_ys + sx;
+				for (uint32_t i = 0u; i < 8u; i++) {
+					tile[k][i] = rw_nv12_map_y(yp[i], rop);
+				}
+			}
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t dy = eff_fv ? (w - 1u - (sx + i)) : (sx + i);
+				uint8_t *dp = dst_y + (size_t)dy * dst_ys + dst_x0;
+				for (uint32_t k = 0u; k < 8u; k++) {
+					dp[k] = tile[k][i];
+				}
+			}
+#endif
+		}
+		for (uint32_t sy = sy_vec_end; sy < h; sy++) {
+			const uint8_t *yp = src_y + (size_t)sy * src_ys + sx;
+			uint32_t dx = eff_fh ? sy : (h - 1u - sy);
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t dy = eff_fv ? (w - 1u - (sx + i)) : (sx + i);
+				dst_y[(size_t)dy * dst_ys + dx] = rw_nv12_map_y(yp[i], rop);
+			}
+		}
+	}
+	for (uint32_t sx = sx_vec_end; sx < sx_end; sx++) {
+		uint32_t dy = eff_fv ? (w - 1u - sx) : sx;
+		uint8_t *dp = dst_y + (size_t)dy * dst_ys;
+		for (uint32_t sy = 0u; sy < h; sy++) {
+			uint32_t dx = eff_fh ? sy : (h - 1u - sy);
+			dp[dx] = rw_nv12_map_y(src_y[(size_t)sy * src_ys + sx], rop);
+		}
+	}
+
+	/* UV plane: 8x8 cache-tiled NEON 16-bit (Cb,Cr) transpose -> contiguous 16B burst writes */
+	uint32_t uvw = w >> 1;
+	uint32_t uvh = h >> 1;
+	uint32_t ux_start = sx_start >> 1;
+	uint32_t ux_end = sx_end >> 1;
+	uint32_t ux_vec_end = (ux_end >= ux_start) ? (ux_start + ((ux_end - ux_start) & ~7u)) : ux_start;
+	uint32_t uy_vec_end = uvh & ~7u;
+
+	for (uint32_t ux = ux_start; ux < ux_vec_end; ux += 8u) {
+		for (uint32_t uy = 0u; uy < uy_vec_end; uy += 8u) {
+			uint32_t dux0 = eff_fh ? uy : (uvh - uy - 8u);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+			uint16x8_t r[8];
+			for (uint32_t k = 0u; k < 8u; k++) {
+				uint32_t sr = eff_fh ? (uy + k) : (uy + 7u - k);
+				const uint8_t *uvp = src_uv + (size_t)sr * src_uvs + (size_t)ux * 2u;
+				r[k] = rw_neon_map_uv8(vreinterpretq_u16_u8(vld1q_u8(uvp)), rop);
+			}
+			rw_neon_transpose_8x8_u16(r);
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t duy = eff_fv ? (uvw - 1u - (ux + i)) : (ux + i);
+				uint8_t *dp = dst_uv + (size_t)duy * dst_uvs + (size_t)dux0 * 2u;
+				vst1q_u8(dp, vreinterpretq_u8_u16(r[i]));
+			}
+#else
+			uint16_t tile[8][8];
+			for (uint32_t k = 0u; k < 8u; k++) {
+				uint32_t sr = eff_fh ? (uy + k) : (uy + 7u - k);
+				const uint8_t *uvp = src_uv + (size_t)sr * src_uvs + (size_t)ux * 2u;
+				for (uint32_t i = 0u; i < 8u; i++) {
+					tile[k][i] = rw_nv12_map_uv_pair(rw_pxfer_ld16(uvp + (size_t)i * 2u), rop);
+				}
+			}
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t duy = eff_fv ? (uvw - 1u - (ux + i)) : (ux + i);
+				uint8_t *dp = dst_uv + (size_t)duy * dst_uvs + (size_t)dux0 * 2u;
+				for (uint32_t k = 0u; k < 8u; k++) {
+					rw_pxfer_st16(dp + (size_t)k * 2u, tile[k][i]);
+				}
+			}
+#endif
+		}
+		for (uint32_t uy = uy_vec_end; uy < uvh; uy++) {
+			const uint8_t *uvp = src_uv + (size_t)uy * src_uvs + (size_t)ux * 2u;
+			uint32_t dux = eff_fh ? uy : (uvh - 1u - uy);
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t duy = eff_fv ? (uvw - 1u - (ux + i)) : (ux + i);
+				uint8_t *dp = dst_uv + (size_t)duy * dst_uvs;
+				rw_pxfer_st16(dp + (size_t)dux * 2u,
+				    rw_nv12_map_uv_pair(rw_pxfer_ld16(uvp + (size_t)i * 2u), rop));
+			}
+		}
+	}
+	for (uint32_t ux = ux_vec_end; ux < ux_end; ux++) {
+		uint32_t duy = eff_fv ? (uvw - 1u - ux) : ux;
+		uint8_t *dp = dst_uv + (size_t)duy * dst_uvs;
+		for (uint32_t uy = 0u; uy < uvh; uy++) {
+			uint32_t dux = eff_fh ? uy : (uvh - 1u - uy);
+			const uint8_t *uvp = src_uv + (size_t)uy * src_uvs;
+			rw_pxfer_st16(dp + (size_t)dux * 2u,
+			    rw_nv12_map_uv_pair(rw_pxfer_ld16(uvp + (size_t)ux * 2u), rop));
+		}
+	}
+}
+
+static void
+rw_pxfer_nv12_to_nv12_scaled_slice(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h,
+    uint32_t crop_x, uint32_t crop_y, uint32_t crop_w, uint32_t crop_h,
+    uint8_t *dst_y, size_t dst_ys, uint8_t *dst_uv, size_t dst_uvs,
+    uint32_t dst_w, uint32_t dst_h,
+    enum rw_nv12_range_op rop, int rot_deg, bool flip_h, bool flip_v,
+    uint32_t dy_start, uint32_t dy_end)
+{
+	int rot = rw_pxfer_norm_rot(rot_deg);
+	bool swapped = (rot == 90 || rot == 270);
+	uint32_t eff_dw = swapped ? dst_h : dst_w;
+	uint32_t eff_dh = swapped ? dst_w : dst_h;
+
+	/* Y plane */
+	for (uint32_t dy = dy_start; dy < dy_end; dy++) {
+		uint32_t edy = flip_v ? (dst_h - 1u - dy) : dy;
+		uint8_t *dp = dst_y + (size_t)dy * dst_ys;
+		for (uint32_t dx = 0u; dx < dst_w; dx++) {
+			uint32_t edx = flip_h ? (dst_w - 1u - dx) : dx;
+			uint32_t ux, uy;
+			if (rot == 0) {
+				ux = edx; uy = edy;
+			} else if (rot == 90) {
+				ux = edy; uy = dst_w - 1u - edx;
+			} else if (rot == 180) {
+				ux = dst_w - 1u - edx; uy = dst_h - 1u - edy;
+			} else {
+				ux = dst_h - 1u - edy; uy = edx;
+			}
+			uint32_t sx = crop_x + (uint32_t)(((uint64_t)ux * crop_w + (eff_dw >> 1)) / eff_dw);
+			uint32_t sy = crop_y + (uint32_t)(((uint64_t)uy * crop_h + (eff_dh >> 1)) / eff_dh);
+			if (sx >= src_w) sx = src_w - 1u;
+			if (sy >= src_h) sy = src_h - 1u;
+			dp[dx] = rw_nv12_map_y(src_y[(size_t)sy * src_ys + sx], rop);
+		}
+	}
+
+	/* UV plane (half-resolution atomic 16-bit pairs; dy_start/dy_end are guaranteed even) */
+	uint32_t duvw = dst_w >> 1;
+	uint32_t duvh = dst_h >> 1;
+	uint32_t suvw = src_w >> 1;
+	uint32_t suvh = src_h >> 1;
+	uint32_t ucx = crop_x >> 1;
+	uint32_t ucy = crop_y >> 1;
+	uint32_t ucw = crop_w >> 1;
+	uint32_t uch = crop_h >> 1;
+	uint32_t eff_duvw = swapped ? duvh : duvw;
+	uint32_t eff_duvh = swapped ? duvw : duvh;
+
+	for (uint32_t duy = dy_start >> 1; duy < (dy_end >> 1); duy++) {
+		uint32_t edy = flip_v ? (duvh - 1u - duy) : duy;
+		uint8_t *dp = dst_uv + (size_t)duy * dst_uvs;
+		for (uint32_t dux = 0u; dux < duvw; dux++) {
+			uint32_t edx = flip_h ? (duvw - 1u - dux) : dux;
+			uint32_t ux, uy;
+			if (rot == 0) {
+				ux = edx; uy = edy;
+			} else if (rot == 90) {
+				ux = edy; uy = duvw - 1u - edx;
+			} else if (rot == 180) {
+				ux = duvw - 1u - edx; uy = duvh - 1u - edy;
+			} else {
+				ux = duvh - 1u - edy; uy = edx;
+			}
+			uint32_t sx = ucx + (uint32_t)(((uint64_t)ux * ucw + (eff_duvw >> 1)) / eff_duvw);
+			uint32_t sy = ucy + (uint32_t)(((uint64_t)uy * uch + (eff_duvh >> 1)) / eff_duvh);
+			if (sx >= suvw) sx = suvw - 1u;
+			if (sy >= suvh) sy = suvh - 1u;
+			const uint8_t *uvr = src_uv + (size_t)sy * src_uvs;
+			rw_pxfer_st16(dp + (size_t)dux * 2u,
+			    rw_nv12_map_uv_pair(rw_pxfer_ld16(uvr + (size_t)sx * 2u), rop));
+		}
+	}
+}
+
 struct rw_pxfer_job {
 	const uint8_t               *src_y;
 	size_t                       src_ys;
@@ -446,10 +1008,18 @@ struct rw_pxfer_job {
 	size_t                       src_uvs;
 	uint32_t                     src_w;
 	uint32_t                     src_h;
-	uint8_t                     *dst_bgra;
-	size_t                       dst_stride;
+	uint32_t                     crop_x;
+	uint32_t                     crop_y;
+	uint32_t                     crop_w;
+	uint32_t                     crop_h;
+	uint8_t                     *dst_p0;   /* BGRA or NV12 Y */
+	size_t                       dst_s0;
+	uint8_t                     *dst_p1;   /* NULL (BGRA) or NV12 UV */
+	size_t                       dst_s1;
 	uint32_t                     dst_w;
 	uint32_t                     dst_h;
+	uint32_t                     dst_pf;
+	enum rw_nv12_range_op        nv12_rop;
 	struct rw_pxfer_color_coeffs coeffs;
 	int                          rot_deg;
 	bool                         flip_h;
@@ -469,35 +1039,161 @@ rw_pxfer_run_piece(void *ctx, size_t idx)
 		return;
 	}
 	int rot = rw_pxfer_norm_rot(j->rot_deg);
+	const uint8_t *cy_src = j->src_y + (size_t)j->crop_y * j->src_ys + j->crop_x;
+	const uint8_t *cuv_src = j->src_uv + (size_t)(j->crop_y >> 1) * j->src_uvs + j->crop_x;
+
+	if (j->dst_pf == RW_PXFER_PF_BGRA) {
+		if (j->is_1to1) {
+			if (rot == 0 || rot == 180) {
+				bool eff_fh = (rot == 180) ? !j->flip_h : j->flip_h;
+				bool eff_fv = (rot == 180) ? !j->flip_v : j->flip_v;
+				uint32_t chunk = ((j->crop_h + pieces - 1u) / pieces + 7u) & ~7u;
+				uint32_t s0 = i * chunk;
+				if (s0 >= j->crop_h) return;
+				uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->crop_h) ? j->crop_h : (s0 + chunk);
+				rw_pxfer_nv12_to_bgra_1to1_0_180_slice(cy_src, j->src_ys, cuv_src, j->src_uvs,
+				    j->crop_w, j->crop_h, j->dst_p0, j->dst_s0, &j->coeffs, eff_fh, eff_fv, s0, s1);
+			} else {
+				bool eff_fh = (rot == 270) ? !j->flip_h : j->flip_h;
+				bool eff_fv = (rot == 270) ? !j->flip_v : j->flip_v;
+				uint32_t chunk = ((j->crop_w + pieces - 1u) / pieces + 7u) & ~7u;
+				uint32_t s0 = i * chunk;
+				if (s0 >= j->crop_w) return;
+				uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->crop_w) ? j->crop_w : (s0 + chunk);
+				rw_pxfer_nv12_to_bgra_1to1_90_270_slice(cy_src, j->src_ys, cuv_src, j->src_uvs,
+				    j->crop_w, j->crop_h, j->dst_p0, j->dst_s0, &j->coeffs, eff_fh, eff_fv, s0, s1);
+			}
+			return;
+		}
+		uint32_t chunk = (j->dst_h + pieces - 1u) / pieces;
+		uint32_t d0 = i * chunk;
+		if (d0 >= j->dst_h) return;
+		uint32_t d1 = (i + 1u == pieces || d0 + chunk > j->dst_h) ? j->dst_h : (d0 + chunk);
+		rw_pxfer_nv12_to_bgra_scaled_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
+		    j->src_w, j->src_h, j->crop_x, j->crop_y, j->crop_w, j->crop_h,
+		    j->dst_p0, j->dst_s0, j->dst_w, j->dst_h,
+		    &j->coeffs, rot, j->flip_h, j->flip_v, d0, d1);
+		return;
+	}
+
+	/* NV12 -> NV12 (420f/420v) */
 	if (j->is_1to1) {
 		if (rot == 0 || rot == 180) {
 			bool eff_fh = (rot == 180) ? !j->flip_h : j->flip_h;
 			bool eff_fv = (rot == 180) ? !j->flip_v : j->flip_v;
-			uint32_t chunk = ((j->src_h + pieces - 1u) / pieces + 7u) & ~7u;
+			uint32_t chunk = ((j->crop_h + pieces - 1u) / pieces + 7u) & ~7u;
 			uint32_t s0 = i * chunk;
-			if (s0 >= j->src_h) return;
-			uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->src_h) ? j->src_h : (s0 + chunk);
-			rw_pxfer_nv12_to_bgra_1to1_0_180_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
-			    j->src_w, j->src_h, j->dst_bgra, j->dst_stride, &j->coeffs, eff_fh, eff_fv, s0, s1);
+			if (s0 >= j->crop_h) return;
+			uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->crop_h) ? j->crop_h : (s0 + chunk);
+			rw_pxfer_nv12_to_nv12_1to1_0_180_slice(cy_src, j->src_ys, cuv_src, j->src_uvs,
+			    j->crop_w, j->crop_h, j->dst_p0, j->dst_s0, j->dst_p1, j->dst_s1,
+			    j->nv12_rop, eff_fh, eff_fv, s0, s1);
 		} else {
 			bool eff_fh = (rot == 270) ? !j->flip_h : j->flip_h;
 			bool eff_fv = (rot == 270) ? !j->flip_v : j->flip_v;
-			uint32_t chunk = ((j->src_w + pieces - 1u) / pieces + 7u) & ~7u;
+			/* Align sx stripe to 16 so UV (sx>>1) aligns to 8 for disjoint NEON tiles */
+			uint32_t chunk = ((j->crop_w + pieces - 1u) / pieces + 15u) & ~15u;
 			uint32_t s0 = i * chunk;
-			if (s0 >= j->src_w) return;
-			uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->src_w) ? j->src_w : (s0 + chunk);
-			rw_pxfer_nv12_to_bgra_1to1_90_270_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
-			    j->src_w, j->src_h, j->dst_bgra, j->dst_stride, &j->coeffs, eff_fh, eff_fv, s0, s1);
+			if (s0 >= j->crop_w) return;
+			uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->crop_w) ? j->crop_w : (s0 + chunk);
+			rw_pxfer_nv12_to_nv12_1to1_90_270_slice(cy_src, j->src_ys, cuv_src, j->src_uvs,
+			    j->crop_w, j->crop_h, j->dst_p0, j->dst_s0, j->dst_p1, j->dst_s1,
+			    j->nv12_rop, eff_fh, eff_fv, s0, s1);
 		}
 		return;
 	}
-	uint32_t chunk = (j->dst_h + pieces - 1u) / pieces;
+	uint32_t chunk = ((j->dst_h + pieces - 1u) / pieces + 1u) & ~1u;
 	uint32_t d0 = i * chunk;
 	if (d0 >= j->dst_h) return;
 	uint32_t d1 = (i + 1u == pieces || d0 + chunk > j->dst_h) ? j->dst_h : (d0 + chunk);
-	rw_pxfer_nv12_to_bgra_scaled_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
-	    j->src_w, j->src_h, j->dst_bgra, j->dst_stride, j->dst_w, j->dst_h,
-	    &j->coeffs, rot, j->flip_h, j->flip_v, j->crop_mode, d0, d1);
+	rw_pxfer_nv12_to_nv12_scaled_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
+	    j->src_w, j->src_h, j->crop_x, j->crop_y, j->crop_w, j->crop_h,
+	    j->dst_p0, j->dst_s0, j->dst_p1, j->dst_s1, j->dst_w, j->dst_h,
+	    j->nv12_rop, rot, j->flip_h, j->flip_v, d0, d1);
+}
+
+bool
+rw_pxfer_prepare_ex(struct rw_pxfer_job *job,
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
+    uint8_t *dst_p0, size_t dst_s0, uint8_t *dst_p1, size_t dst_s1,
+    uint32_t dst_w, uint32_t dst_h, uint32_t dst_pf,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode,
+    bool has_custom_crop, double crop_x, double crop_y, double crop_w, double crop_h,
+    uint32_t pieces)
+{
+	if (job == NULL || src_y == NULL || src_uv == NULL || dst_p0 == NULL) {
+		return false;
+	}
+	if (!rw_pxfer_is_nv12(src_pf)) {
+		return false;
+	}
+	bool dst_bgra = (dst_pf == RW_PXFER_PF_BGRA);
+	bool dst_nv12 = rw_pxfer_is_nv12(dst_pf);
+	if (!dst_bgra && !dst_nv12) {
+		return false;
+	}
+	if (src_w < 2u || src_h < 2u || (src_w & 1u) != 0u || (src_h & 1u) != 0u ||
+	    dst_w < 2u || dst_h < 2u) {
+		return false;
+	}
+	if (dst_nv12 && (dst_p1 == NULL || (dst_w & 1u) != 0u || (dst_h & 1u) != 0u)) {
+		return false;
+	}
+	if (src_ys < (size_t)src_w || src_uvs < (size_t)src_w) {
+		return false;
+	}
+	if (dst_bgra) {
+		if (dst_s0 < (size_t)dst_w * 4u) return false;
+	} else {
+		if (dst_s0 < (size_t)dst_w || dst_s1 < (size_t)dst_w) return false;
+	}
+	int rot = rw_pxfer_norm_rot(rot_deg);
+	if (rot != 0 && rot != 90 && rot != 180 && rot != 270) {
+		return false;
+	}
+	if (crop_mode < 0 || crop_mode > 1) {
+		return false;
+	}
+
+	uint32_t cx = 0u, cy = 0u, cw = src_w, ch = src_h;
+	rw_pxfer_resolve_crop_rect(src_w, src_h, dst_w, dst_h, rot, crop_mode,
+	    has_custom_crop, crop_x, crop_y, crop_w, crop_h, &cx, &cy, &cw, &ch);
+	bool swapped = (rot == 90 || rot == 270);
+	bool is_1to1 = swapped ? (cw == dst_h && ch == dst_w) : (cw == dst_w && ch == dst_h);
+
+	memset(job, 0, sizeof(*job));
+	job->src_y = src_y;
+	job->src_ys = src_ys;
+	job->src_uv = src_uv;
+	job->src_uvs = src_uvs;
+	job->src_w = src_w;
+	job->src_h = src_h;
+	job->crop_x = cx;
+	job->crop_y = cy;
+	job->crop_w = cw;
+	job->crop_h = ch;
+	job->dst_p0 = dst_p0;
+	job->dst_s0 = dst_s0;
+	job->dst_p1 = dst_p1;
+	job->dst_s1 = dst_s1;
+	job->dst_w = dst_w;
+	job->dst_h = dst_h;
+	job->dst_pf = dst_pf;
+	if (dst_nv12) {
+		if (src_pf == dst_pf) job->nv12_rop = RW_NV12_RANGE_COPY;
+		else if (src_pf == RW_PXFER_PF_420F) job->nv12_rop = RW_NV12_RANGE_F2V;
+		else job->nv12_rop = RW_NV12_RANGE_V2F;
+	} else {
+		job->coeffs = rw_pxfer_coeffs_for(src_pf, mat);
+	}
+	job->rot_deg = rot;
+	job->flip_h = flip_h;
+	job->flip_v = flip_v;
+	job->crop_mode = crop_mode;
+	job->is_1to1 = is_1to1;
+	job->pieces = pieces > 0u ? pieces : 1u;
+	return true;
 }
 
 bool
@@ -507,48 +1203,10 @@ rw_pxfer_nv12_to_bgra_prepare(struct rw_pxfer_job *job,
     uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
     int rot_deg, bool flip_h, bool flip_v, int crop_mode, uint32_t pieces)
 {
-	if (job == NULL || src_y == NULL || src_uv == NULL || dst_bgra == NULL) {
-		return false;
-	}
-	if (src_w < 2u || src_h < 2u || (src_w & 1u) != 0u || (src_h & 1u) != 0u ||
-	    dst_w < 2u || dst_h < 2u) {
-		return false;
-	}
-	if (src_ys < (size_t)src_w || src_uvs < (size_t)src_w || dst_stride < (size_t)dst_w * 4u) {
-		return false;
-	}
-	if (src_pf != RW_PXFER_PF_420F && src_pf != RW_PXFER_PF_420V) {
-		return false;
-	}
-	int rot = rw_pxfer_norm_rot(rot_deg);
-	if (rot != 0 && rot != 90 && rot != 180 && rot != 270) {
-		return false;
-	}
-	if (crop_mode < 0 || crop_mode > 1) {
-		return false;
-	}
-	bool swapped = (rot == 90 || rot == 270);
-	bool is_1to1 = swapped ? (src_w == dst_h && src_h == dst_w) : (src_w == dst_w && src_h == dst_h);
-
-	memset(job, 0, sizeof(*job));
-	job->src_y = src_y;
-	job->src_ys = src_ys;
-	job->src_uv = src_uv;
-	job->src_uvs = src_uvs;
-	job->src_w = src_w;
-	job->src_h = src_h;
-	job->dst_bgra = dst_bgra;
-	job->dst_stride = dst_stride;
-	job->dst_w = dst_w;
-	job->dst_h = dst_h;
-	job->coeffs = rw_pxfer_coeffs_for(src_pf, mat);
-	job->rot_deg = rot;
-	job->flip_h = flip_h;
-	job->flip_v = flip_v;
-	job->crop_mode = crop_mode;
-	job->is_1to1 = is_1to1;
-	job->pieces = pieces > 0u ? pieces : 1u;
-	return true;
+	return rw_pxfer_prepare_ex(job, src_y, src_ys, src_uv, src_uvs,
+	    src_w, src_h, src_pf, mat, dst_bgra, dst_stride, NULL, 0u,
+	    dst_w, dst_h, RW_PXFER_PF_BGRA, rot_deg, flip_h, flip_v, crop_mode,
+	    false, 0.0, 0.0, 0.0, 0.0, pieces);
 }
 
 bool
@@ -562,6 +1220,30 @@ rw_pxfer_nv12_to_bgra(
 	if (!rw_pxfer_nv12_to_bgra_prepare(&job, src_y, src_ys, src_uv, src_uvs,
 	    src_w, src_h, src_pf, mat, dst_bgra, dst_stride, dst_w, dst_h,
 	    rot_deg, flip_h, flip_v, crop_mode, pieces)) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < job.pieces; i++) {
+		rw_pxfer_run_piece(&job, i);
+	}
+	return true;
+}
+
+bool
+rw_pxfer_nv12_to_nv12(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf,
+    uint8_t *dst_y, size_t dst_ys, uint8_t *dst_uv, size_t dst_uvs,
+    uint32_t dst_w, uint32_t dst_h, uint32_t dst_pf,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode,
+    bool has_custom_crop, double crop_x, double crop_y, double crop_w, double crop_h,
+    uint32_t pieces)
+{
+	struct rw_pxfer_job job;
+	if (!rw_pxfer_prepare_ex(&job, src_y, src_ys, src_uv, src_uvs,
+	    src_w, src_h, src_pf, RW_PXFER_MATRIX_BT709,
+	    dst_y, dst_ys, dst_uv, dst_uvs, dst_w, dst_h, dst_pf,
+	    rot_deg, flip_h, flip_v, crop_mode,
+	    has_custom_crop, crop_x, crop_y, crop_w, crop_h, pieces)) {
 		return false;
 	}
 	for (uint32_t i = 0u; i < job.pieces; i++) {
@@ -2399,6 +3081,7 @@ struct rw_pxfer_ivars {
 	ptrdiff_t off_live_fv;
 	ptrdiff_t off_live_crop_mode;
 	ptrdiff_t off_have_live_crop;
+	ptrdiff_t off_live_crop_rect;
 	ptrdiff_t off_live_markers;
 	ptrdiff_t off_live_doc;
 	ptrdiff_t off_live_upright;
@@ -2408,12 +3091,15 @@ struct rw_pxfer_ivars {
 	ptrdiff_t off_first_proc;
 	bool      rot_is_int32;
 	bool      crop_is_int32;
+	bool      crop_rect_ok;
 	fn_BWCMSampleBufferCreateCopyWithNewPixelBuffer copy_with_new_pb;
 };
 
 static struct rw_pxfer_ivars g_pxfer_iv;
 static pthread_once_t g_pxfer_iv_once = PTHREAD_ONCE_INIT;
 static uint64_t g_pxfer_fast_frames;
+static uint64_t g_pxfer_bgra_frames;
+static uint64_t g_pxfer_nv12_frames;
 static uint64_t g_pxfer_fast_us_sum;
 static uint64_t g_pxfer_fast_us_max;
 static uint64_t g_pxfer_pool_empty;
@@ -2440,7 +3126,7 @@ pxfer_init_ivars_once(void)
 	if (cls == NULL) {
 		return;
 	}
-	char rot_t = '\0', crop_t = '\0';
+	char rot_t = '\0', crop_t = '\0', crect_t = '\0';
 	g_pxfer_iv.off_output         = pxfer_find_ivar(cls, "_output", NULL);
 	g_pxfer_iv.off_fmt_desc       = pxfer_find_ivar(cls, "_outputFormatDescription", NULL);
 	g_pxfer_iv.off_emit_sem       = pxfer_find_ivar(cls, "_emitSampleBufferSemaphore", NULL);
@@ -2450,6 +3136,7 @@ pxfer_init_ivars_once(void)
 	g_pxfer_iv.off_live_fv        = pxfer_find_ivar(cls, "_liveFlipVertical", NULL);
 	g_pxfer_iv.off_live_crop_mode = pxfer_find_ivar(cls, "_liveCropMode", &crop_t);
 	g_pxfer_iv.off_have_live_crop = pxfer_find_ivar(cls, "_haveLiveInputCropRect", NULL);
+	g_pxfer_iv.off_live_crop_rect = pxfer_find_ivar(cls, "_liveInputCropRect", &crect_t);
 	g_pxfer_iv.off_live_markers   = pxfer_find_ivar(cls, "_liveExpectsMarkerBuffers", NULL);
 	g_pxfer_iv.off_live_doc       = pxfer_find_ivar(cls, "_liveDeviceOrientationCorrectionEnabled", NULL);
 	g_pxfer_iv.off_live_upright   = pxfer_find_ivar(cls, "_liveAppliesUprightExifOrientationTransformToInput", NULL);
@@ -2459,6 +3146,7 @@ pxfer_init_ivars_once(void)
 	g_pxfer_iv.off_first_proc     = pxfer_find_ivar(cls, "_firstFrameProcessed", NULL);
 	g_pxfer_iv.rot_is_int32       = (rot_t == 'i' || rot_t == 'I');
 	g_pxfer_iv.crop_is_int32      = (crop_t == 'i' || crop_t == 'I');
+	g_pxfer_iv.crop_rect_ok       = (g_pxfer_iv.off_live_crop_rect >= 0 && crect_t == '{');
 	g_pxfer_iv.copy_with_new_pb   = (fn_BWCMSampleBufferCreateCopyWithNewPixelBuffer)
 	    dlsym(RTLD_DEFAULT, "BWCMSampleBufferCreateCopyWithNewPixelBuffer");
 
@@ -2515,7 +3203,7 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 		return;
 	}
 	uint32_t src_pf = (uint32_t)CVPixelBufferGetPixelFormatType(src_pb);
-	if (src_pf != RW_PXFER_PF_420F && src_pf != RW_PXFER_PF_420V) {
+	if (!rw_pxfer_is_nv12(src_pf)) {
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
 	}
@@ -2540,14 +3228,14 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 		return;
 	}
 
-	/* Fast O(1) filter: bypass immediately (<50 ns) for all non-BGRA Camera.app outputs */
+	/* Fast O(1) filter: accept BGRA and 420f/420v; bypass P010 ('x420') & zero-op passthrough in <50 ns */
 	id live_fmt = ((id (*)(id, SEL))objc_msgSend)(out_node, sel_registerName("liveFormat"));
 	if (live_fmt == nil) {
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
 	}
 	uint32_t dst_pf = ((uint32_t (*)(id, SEL))objc_msgSend)(live_fmt, sel_registerName("pixelFormat"));
-	if (dst_pf != RW_PXFER_PF_BGRA) {
+	if (dst_pf != RW_PXFER_PF_BGRA && !rw_pxfer_is_nv12(dst_pf)) {
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
 	}
@@ -2573,7 +3261,15 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	st.gen_histogram   = pxfer_read_bool_ivar(self, g_pxfer_iv.off_gen_hist, false);
 	st.applies_pcr     = pxfer_read_bool_ivar(self, g_pxfer_iv.off_applies_pcr, false);
 	st.has_custom_crop = pxfer_read_bool_ivar(self, g_pxfer_iv.off_have_live_crop, false);
-	if (!rw_pxfer_can_fastpath(&st) || CVPixelBufferGetPlaneCount(src_pb) < 2) {
+	if (st.has_custom_crop && g_pxfer_iv.crop_rect_ok) {
+		struct rw_cgrect cr;
+		memcpy(&cr, (const char *)self + g_pxfer_iv.off_live_crop_rect, sizeof(cr));
+		st.crop_x = cr.x;
+		st.crop_y = cr.y;
+		st.crop_w = cr.w;
+		st.crop_h = cr.h;
+	}
+	if (!rw_pxfer_can_fastpath_v2(&st) || CVPixelBufferGetPlaneCount(src_pb) < 2) {
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
 	}
@@ -2594,7 +3290,10 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 		}
 		return;
 	}
-	if ((uint32_t)CVPixelBufferGetPixelFormatType(dst_pb) != RW_PXFER_PF_BGRA) {
+	uint32_t actual_pf = (uint32_t)CVPixelBufferGetPixelFormatType(dst_pb);
+	bool dst_bgra = (actual_pf == RW_PXFER_PF_BGRA);
+	bool dst_nv12 = rw_pxfer_is_nv12(actual_pf);
+	if ((!dst_bgra && !dst_nv12) || (dst_nv12 && CVPixelBufferGetPlaneCount(dst_pb) < 2)) {
 		CFRelease(dst_pb);
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
@@ -2602,6 +3301,7 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 
 	uint32_t actual_dw = (uint32_t)CVPixelBufferGetWidth(dst_pb);
 	uint32_t actual_dh = (uint32_t)CVPixelBufferGetHeight(dst_pb);
+	enum rw_pxfer_matrix mat = pxfer_detect_matrix(src_pb, src_pf);
 
 	uint64_t t0 = mach_absolute_time();
 	bool ok = false;
@@ -2611,15 +3311,20 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 			const uint8_t *suv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(src_pb, 1);
 			size_t sys  = CVPixelBufferGetBytesPerRowOfPlane(src_pb, 0);
 			size_t suvs = CVPixelBufferGetBytesPerRowOfPlane(src_pb, 1);
-			uint8_t *db = (uint8_t *)CVPixelBufferGetBaseAddress(dst_pb);
-			size_t dbs  = CVPixelBufferGetBytesPerRow(dst_pb);
-			enum rw_pxfer_matrix mat = pxfer_detect_matrix(src_pb, src_pf);
+			uint8_t *dp0 = dst_bgra ? (uint8_t *)CVPixelBufferGetBaseAddress(dst_pb)
+			                        : (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst_pb, 0);
+			size_t ds0   = dst_bgra ? CVPixelBufferGetBytesPerRow(dst_pb)
+			                        : CVPixelBufferGetBytesPerRowOfPlane(dst_pb, 0);
+			uint8_t *dp1 = dst_bgra ? NULL : (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dst_pb, 1);
+			size_t ds1   = dst_bgra ? 0u : CVPixelBufferGetBytesPerRowOfPlane(dst_pb, 1);
 			uint32_t pieces = ((uint64_t)st.src_w * (uint64_t)st.src_h >= 512ULL * 512ULL) ? 4u : 1u;
 
 			struct rw_pxfer_job job;
-			if (rw_pxfer_nv12_to_bgra_prepare(&job, sy, sys, suv, suvs,
-			    st.src_w, st.src_h, src_pf, mat, db, dbs, actual_dw, actual_dh,
-			    st.rot_deg, st.flip_h, st.flip_v, st.crop_mode, pieces)) {
+			if (rw_pxfer_prepare_ex(&job, sy, sys, suv, suvs,
+			    st.src_w, st.src_h, src_pf, mat, dp0, ds0, dp1, ds1,
+			    actual_dw, actual_dh, actual_pf,
+			    st.rot_deg, st.flip_h, st.flip_v, st.crop_mode,
+			    st.has_custom_crop, st.crop_x, st.crop_y, st.crop_w, st.crop_h, pieces)) {
 				if (job.pieces > 1u) {
 					dispatch_apply_f(job.pieces,
 					    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
@@ -2640,15 +3345,35 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 		return;
 	}
 
-	/* Set standard sRGB/BT.709 RGB color attachments BEFORE creating the output sample buffer
-	 * so cached _outputFormatDescription inherits the RGB color metadata on the very first frame. */
-	CVBufferRemoveAttachment(dst_pb, kCVImageBufferYCbCrMatrixKey);
+	/* Set accurate color attachments BEFORE creating the output sample buffer so cached
+	 * _outputFormatDescription inherits exact RGB or YCbCr color metadata on frame 1. */
+	if (dst_bgra) {
+		CVBufferRemoveAttachment(dst_pb, kCVImageBufferYCbCrMatrixKey);
+	} else {
+		CVBufferSetAttachment(dst_pb, kCVImageBufferYCbCrMatrixKey,
+		    mat == RW_PXFER_MATRIX_BT601 ? kCVImageBufferYCbCrMatrix_ITU_R_601_4
+		                                 : kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+		    kCVAttachmentMode_ShouldPropagate);
+	}
 	CVBufferSetAttachment(dst_pb, kCVImageBufferColorPrimariesKey,
 	    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(dst_pb, kCVImageBufferTransferFunctionKey,
 	    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 
+	/* Invalidate cached _outputFormatDescription whenever dimensions or subtype change
+	 * (front<->rear hot-switch or portrait<->landscape orientation flip). */
 	CFTypeRef *fmt_slot = (CFTypeRef *)((char *)self + g_pxfer_iv.off_fmt_desc);
+	if (*fmt_slot != NULL) {
+		CMFormatDescriptionRef cur_fd = (CMFormatDescriptionRef)*fmt_slot;
+		CMVideoDimensions cur_dim = CMVideoFormatDescriptionGetDimensions(cur_fd);
+		uint32_t cur_sub = (uint32_t)CMFormatDescriptionGetMediaSubType(cur_fd);
+		if (cur_sub != actual_pf || cur_dim.width != (int32_t)actual_dw ||
+		    cur_dim.height != (int32_t)actual_dh) {
+			CFRelease(*fmt_slot);
+			*fmt_slot = NULL;
+		}
+	}
+
 	CMSampleBufferRef out_sbuf = NULL;
 	OSStatus cpy_rc = g_pxfer_iv.copy_with_new_pb(sbuf, dst_pb, fmt_slot, &out_sbuf);
 	if (cpy_rc != 0 || out_sbuf == NULL) {
@@ -2673,6 +3398,11 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	}
 	uint64_t dt_us = ((mach_absolute_time() - t0) * px_tb.numer / px_tb.denom) / 1000ULL;
 	uint64_t n = __atomic_add_fetch(&g_pxfer_fast_frames, 1ULL, __ATOMIC_RELAXED);
+	if (dst_bgra) {
+		(void)__atomic_add_fetch(&g_pxfer_bgra_frames, 1ULL, __ATOMIC_RELAXED);
+	} else {
+		(void)__atomic_add_fetch(&g_pxfer_nv12_frames, 1ULL, __ATOMIC_RELAXED);
+	}
 	uint64_t sum = __atomic_add_fetch(&g_pxfer_fast_us_sum, dt_us, __ATOMIC_RELAXED);
 	uint64_t prev_max = __atomic_load_n(&g_pxfer_fast_us_max, __ATOMIC_RELAXED);
 	while (dt_us > prev_max &&
@@ -2680,11 +3410,13 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 	}
 	if (n == 1ULL || (n % 300ULL) == 0ULL) {
-		say("redwood: media: pxfer-neon #%llu %ux%u '%c%c%c%c' -> %ux%u BGRA R:%d fh=%d fv=%d cur=%.2fms avg=%.2fms max=%.2fms\n",
+		say("redwood: media: pxfer-neon #%llu %ux%u '%c%c%c%c' -> %ux%u '%c%c%c%c' R:%d fh=%d fv=%d crop=%d cur=%.2fms avg=%.2fms max=%.2fms\n",
 		    (unsigned long long)n, st.src_w, st.src_h,
 		    pf_ch(src_pf, 24), pf_ch(src_pf, 16), pf_ch(src_pf, 8), pf_ch(src_pf, 0),
-		    actual_dw, actual_dh, rw_pxfer_norm_rot(st.rot_deg),
-		    st.flip_h ? 1 : 0, st.flip_v ? 1 : 0,
+		    actual_dw, actual_dh,
+		    pf_ch(actual_pf, 24), pf_ch(actual_pf, 16), pf_ch(actual_pf, 8), pf_ch(actual_pf, 0),
+		    rw_pxfer_norm_rot(st.rot_deg), st.flip_h ? 1 : 0, st.flip_v ? 1 : 0,
+		    st.has_custom_crop ? 1 : 0,
 		    (double)dt_us / 1000.0, (double)sum / (double)n / 1000.0,
 		    (double)__atomic_load_n(&g_pxfer_fast_us_max, __ATOMIC_RELAXED) / 1000.0);
 	}
@@ -2699,13 +3431,16 @@ pxfer_node_eod(id self, SEL selector, long long cfg_id, id input)
 {
 	if (in_cameracaptured()) {
 		uint64_t n = __atomic_exchange_n(&g_pxfer_fast_frames, 0ULL, __ATOMIC_RELAXED);
+		uint64_t nb = __atomic_exchange_n(&g_pxfer_bgra_frames, 0ULL, __ATOMIC_RELAXED);
+		uint64_t nn = __atomic_exchange_n(&g_pxfer_nv12_frames, 0ULL, __ATOMIC_RELAXED);
 		uint64_t pe = __atomic_exchange_n(&g_pxfer_pool_empty, 0ULL, __ATOMIC_RELAXED);
 		if (n > 0ULL || pe > 0ULL) {
 			uint64_t sum = __atomic_exchange_n(&g_pxfer_fast_us_sum, 0ULL, __ATOMIC_RELAXED);
 			uint64_t mx  = __atomic_exchange_n(&g_pxfer_fast_us_max, 0ULL, __ATOMIC_RELAXED);
 			double avg = (n > 0ULL) ? ((double)sum / (double)n / 1000.0) : 0.0;
-			say("redwood: media: pxfer-neon stop clean (cfg=%lld frames=%llu avg=%.2fms max=%.2fms pool_empty=%llu)\n",
-			    cfg_id, (unsigned long long)n, avg, (double)mx / 1000.0, (unsigned long long)pe);
+			say("redwood: media: pxfer-neon stop clean (cfg=%lld frames=%llu bgra=%llu nv12=%llu avg=%.2fms max=%.2fms pool_empty=%llu)\n",
+			    cfg_id, (unsigned long long)n, (unsigned long long)nb, (unsigned long long)nn,
+			    avg, (double)mx / 1000.0, (unsigned long long)pe);
 		}
 	}
 	((void (*)(id, SEL, long long, id))original_pxfer_eod)(self, selector, cfg_id, input);

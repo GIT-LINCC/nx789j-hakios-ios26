@@ -130,7 +130,7 @@ static const struct ios26_stream_format_spec v53_back_sw_specs[] = {
 };
 
 static CFDictionaryRef
-output_info(int width, int height, double max_fps)
+output_info(int width, int height, double max_fps, bool include_bgra)
 {
 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
 	CFNumberRef pf[6] = {
@@ -138,7 +138,13 @@ output_info(int width, int height, double max_fps)
 		number_i(PF_X420), number_i(PF_X422),
 		number_i(PF_XF20), number_i(PF_BGRA)
 	};
-	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
+	/* Match real Apple H16ISP/V53: PrimaryScaler/SecondaryScaler/StillImage output native YUV
+	 * only (never BGRA). Advertising BGRA on PrimaryScaler caused Magnifier's 4032x3024 BGRA
+	 * VideoDataOutput to bypass BWPixelTransferNode, feeding BGRA into fsbp_Autofocus
+	 * (per-frame "unexpected pixel format" err=-12780) and falling back to scalar isp_render_bgra
+	 * (~16.7 fps). Only StillImageRaw keeps PF_BGRA for Sashimi/Sushi raw pool compatibility. */
+	CFIndex n_pf = include_bgra ? 6 : 5;
+	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, n_pf, &kCFTypeArrayCallBacks);
 
 	for (int i = 0; i < 6; i++) {
 		CFRelease(pf[i]);
@@ -165,11 +171,11 @@ populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, doub
 {
 	CFMutableDictionaryRef outputs = (CFMutableDictionaryRef)new_dict();
 
-	put(outputs, "PrimaryScaler", output_info((int)width, (int)height, fps));
-	put(outputs, "SecondaryScaler", output_info((int)width, (int)height, fps));
-	put(outputs, "IntermediateTap", output_info((int)width, (int)height, fps));
-	put(outputs, "StillImage", output_info((int)width, (int)height, fps));
-	put(outputs, "StillImageRaw", output_info((int)width, (int)height, fps));
+	put(outputs, "PrimaryScaler", output_info((int)width, (int)height, fps, false));
+	put(outputs, "SecondaryScaler", output_info((int)width, (int)height, fps, false));
+	put(outputs, "IntermediateTap", output_info((int)width, (int)height, fps, false));
+	put(outputs, "StillImage", output_info((int)width, (int)height, fps, false));
+	put(outputs, "StillImageRaw", output_info((int)width, (int)height, fps, true));
 	put(f, "SupportedOutputs", outputs);
 }
 

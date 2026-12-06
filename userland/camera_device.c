@@ -519,6 +519,10 @@ struct stream {
 	bool            timelapse_capture; /* TimeLapseCapture property */
 	int             video_stab_mode;   /* 0=Off, 1=Standard, 2=Cinematic, 3=CinematicExt, 4=ActionMode */
 	float           zoom;
+	uint32_t        zoom_bits;        /* atomic IEEE-754 float bits for lock-free 60-120Hz zoom slider */
+	uint64_t        zoom_update_mach; /* atomic mach_absolute_time() of latest ZoomFactor change */
+	uint64_t        zoom_log_mach;    /* rate-limit zoom say() to <= 2 Hz during rapid slider drags */
+	float           zoom_logged;
 	uint32_t        exposure_bias, said_bias;
 	int64_t         device_orientation;
 	int             exif_mode;
@@ -748,7 +752,13 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "MaxZoomFactor")) {
 		value = number_f(MAX_ZOOM);
 	} else if (key_is(key, "ZoomFactor")) {
-		value = number_f(s->zoom);
+		uint32_t zb = __atomic_load_n(&s->zoom_bits, __ATOMIC_ACQUIRE);
+		float zf = 1.0f;
+		memcpy(&zf, &zb, sizeof(zf));
+		if (!isfinite(zf) || zf < 1.0f) {
+			zf = 1.0f;
+		}
+		value = number_f(zf);
 	} else if (key_is(key, "SupportedColorSpaces")) {
 		if (camera_hdr10_enabled()) {
 			CFNumberRef cs_arr[3] = { number_i(0), number_i(1), number_i(2) };
@@ -889,16 +899,41 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		return 0;
 	}
 	if (key_is(key, "ZoomFactor")) {
-		double zoom = 1;
+		double zoom = 1.0;
 
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
 		}
-		zoom = zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
-		if (fabs(zoom - s->zoom) >= 0.25 || (zoom == 1) != (s->zoom == 1)) {
+		if (!isfinite(zoom)) {
+			zoom = 1.0;
+		}
+		zoom = zoom < 1.0 ? 1.0 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
+		float zf = (float)zoom;
+		uint32_t prev_bits = __atomic_load_n(&s->zoom_bits, __ATOMIC_RELAXED);
+		float prev_z = 1.0f;
+		memcpy(&prev_z, &prev_bits, sizeof(prev_z));
+		uint32_t zbits = 0u;
+		memcpy(&zbits, &zf, sizeof(zbits));
+		uint64_t now_m = mach_absolute_time();
+		__atomic_store_n(&s->zoom_bits, zbits, __ATOMIC_RELEASE);
+		if (fabsf(zf - prev_z) >= 0.005f) {
+			__atomic_store_n(&s->zoom_update_mach, now_m, __ATOMIC_RELEASE);
+		}
+		s->zoom = zf;
+		/* Rate-limit zoom log I/O during rapid Magnifier/Camera slider drags (>= 500 ms or return to 1x)
+		 * so zoomQueue never stalls on file writes or say() mutexes. */
+		static mach_timebase_info_data_t ztb;
+		if (ztb.denom == 0) {
+			mach_timebase_info(&ztb);
+		}
+		uint64_t dt_ns = (s->zoom_log_mach != 0 && now_m >= s->zoom_log_mach)
+		    ? ((now_m - s->zoom_log_mach) * ztb.numer / ztb.denom) : 1000000000ULL;
+		bool back_to_one = (zf <= 1.001f) && (s->zoom_logged > 1.001f);
+		if (back_to_one || (fabsf(zf - s->zoom_logged) >= 0.25f && dt_ns >= 500000000ULL)) {
+			s->zoom_log_mach = now_m;
+			s->zoom_logged = zf;
 			say("stream: zoom %.2fx", zoom);
 		}
-		s->zoom = (float)zoom;
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate") ||
@@ -1235,8 +1270,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
 	    key_is(key, "PeakTrackingFocusNow") || key_is(key, "LockAFNow") || key_is(key, "ManualFocusNow") ||
 	    key_is(key, "AFWindowParams") || key_is(key, "AutoFocusMode")) {
-		if (!key_is(key, "AFWindowParams") || (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() &&
-		    CFArrayGetCount(value) > 0)) {
+		/* BWFigVideoCaptureDevice updates AFWindowParams on every 60-120 Hz zoom slider tick;
+		 * avoid synchronous CFCopyDescription + file write inside say_value() during zoom drags. */
+		if (!key_is(key, "AFWindowParams")) {
 			say_value("stream: focus:", key, value);
 		}
 		pthread_mutex_lock(&s->lock);

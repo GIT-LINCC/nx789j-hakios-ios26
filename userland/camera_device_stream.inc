@@ -9,6 +9,133 @@
 #include "camera_pdaf.h"
 #include "cam3ad_client.h"
 
+/* REDWOOD_STREAM_W6_CORE_BEGIN */
+/*
+ * Wave 6 + Magnifier Stepless Zoom Core (portable C11, host ASan+UBSan testable):
+ * 1. cam_zoom_drag_guard: detects active 60-120 Hz zoom slider drags (e.g. Magnifier / Camera
+ *    wheel), holds 2x ISZ hardware mode-switch stop/reopen for 450 ms after the last zoom move
+ *    so dragging across 1.98x..2.55x never freezes preview, and bypasses invalidated CPU preview
+ *    3DNR/bilateral NR for 180 ms after each move so frame render drops from ~12 ms to ~2.5 ms.
+ * 2. stream_monotonic_pts_ticks: prevents 1-tick (~41 ns) micro-steps on jitter/backwards sensor
+ *    timestamps by enforcing a minimum monotonic advance of max(1, nom_period_ticks / 4).
+ */
+#define CAM_ZOOM_DRAG_EPS        0.005f
+#define CAM_ZOOM_NR_SETTLE_NS    180000000ULL
+#define CAM_ZOOM_ISZ_SETTLE_NS   450000000ULL
+
+struct cam_zoom_drag_guard {
+	float    last_zoom;
+	uint64_t last_change_ns;
+	uint64_t drag_frames;
+	uint64_t isz_blocks;
+	uint64_t nr_skips;
+	bool     initialized;
+};
+
+static void
+cam_zoom_drag_guard_init(struct cam_zoom_drag_guard *g)
+{
+	if (g == NULL) {
+		return;
+	}
+	memset(g, 0, sizeof(*g));
+	g->last_zoom = 1.0f;
+}
+
+static bool
+cam_zoom_drag_guard_is_isz_held(struct cam_zoom_drag_guard *g, float target_zoom,
+    uint64_t now_ns, uint64_t prop_update_ns)
+{
+	if (g == NULL) {
+		return false;
+	}
+	float z = (isfinite(target_zoom) && target_zoom >= 1.0f) ? target_zoom : 1.0f;
+	if (prop_update_ns > now_ns) {
+		prop_update_ns = now_ns;
+	}
+	if (prop_update_ns > g->last_change_ns) {
+		g->last_change_ns = prop_update_ns;
+	}
+	if (g->initialized && fabsf(z - g->last_zoom) >= CAM_ZOOM_DRAG_EPS) {
+		g->last_change_ns = now_ns;
+		return true;
+	}
+	if (g->last_change_ns == 0ULL || now_ns < g->last_change_ns) {
+		return false;
+	}
+	return (now_ns - g->last_change_ns) < CAM_ZOOM_ISZ_SETTLE_NS;
+}
+
+static void
+cam_zoom_drag_guard_step(struct cam_zoom_drag_guard *g, float target_zoom,
+    uint64_t now_ns, uint64_t prop_update_ns, bool *hold_isz_out, bool *skip_nr_out)
+{
+	if (g == NULL) {
+		if (hold_isz_out != NULL) *hold_isz_out = false;
+		if (skip_nr_out != NULL) *skip_nr_out = false;
+		return;
+	}
+	float z = (isfinite(target_zoom) && target_zoom >= 1.0f) ? target_zoom : 1.0f;
+	if (prop_update_ns > now_ns) {
+		prop_update_ns = now_ns;
+	}
+	if (!g->initialized) {
+		g->last_zoom = z;
+		g->last_change_ns = prop_update_ns;
+		g->initialized = true;
+	} else {
+		if (fabsf(z - g->last_zoom) >= CAM_ZOOM_DRAG_EPS) {
+			g->last_zoom = z;
+			g->last_change_ns = now_ns;
+		}
+		if (prop_update_ns > g->last_change_ns) {
+			g->last_change_ns = prop_update_ns;
+		}
+	}
+	bool skip_nr = false;
+	bool hold_isz = false;
+	if (g->last_change_ns != 0ULL && now_ns >= g->last_change_ns) {
+		uint64_t since = now_ns - g->last_change_ns;
+		skip_nr = (since < CAM_ZOOM_NR_SETTLE_NS);
+		hold_isz = (since < CAM_ZOOM_ISZ_SETTLE_NS);
+	}
+	if (skip_nr) {
+		g->drag_frames++;
+		g->nr_skips++;
+	}
+	if (hold_isz_out != NULL) *hold_isz_out = hold_isz;
+	if (skip_nr_out != NULL) *skip_nr_out = skip_nr;
+}
+
+static uint64_t
+stream_monotonic_pts_ticks(uint64_t last_pts_ticks, uint64_t cand_ticks, uint64_t nom_period_ticks)
+{
+	if (last_pts_ticks == 0ULL) {
+		return cand_ticks;
+	}
+	uint64_t min_step = nom_period_ticks / 4ULL;
+	if (min_step < 1ULL) {
+		min_step = 1ULL;
+	}
+	if (cand_ticks <= last_pts_ticks || (cand_ticks - last_pts_ticks) < min_step) {
+		return last_pts_ticks + min_step;
+	}
+	return cand_ticks;
+}
+/* REDWOOD_STREAM_W6_CORE_END */
+
+static float
+stream_read_zoom_atomic(const struct stream *s)
+{
+	uint32_t zb = __atomic_load_n(&s->zoom_bits, __ATOMIC_ACQUIRE);
+	float zf = 1.0f;
+	memcpy(&zf, &zb, sizeof(zf));
+	if (!isfinite(zf) || zf < 1.0f) {
+		zf = 1.0f;
+	}
+	return zf;
+}
+
 /*
  * ModuleInfo follows V53/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice:
  *   V53 DefaultSensorIDs: PortTypeBack = 0x0903, PortTypeFrontSuperWide = 0x0914.
@@ -180,6 +307,44 @@ output_buffer(struct output *out)
 	return pb;
 }
 
+static CVPixelBufferRef
+output_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolRef pool)
+{
+	CVPixelBufferRef pb = NULL;
+
+	if (pool == NULL) {
+		if (!out->said_shape) {
+			out->said_shape = true;
+			say("%s: no pool of the graph's in the configuration: no pictures", out->name);
+		}
+		return NULL;
+	}
+	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
+		CVPixelBufferRef drop = NULL;
+
+		pthread_mutex_lock(&s->lock);
+		unsigned oldest = (out->held_next + i) % HELD;
+		drop = out->held[oldest];
+		out->held[oldest] = NULL;
+		pthread_mutex_unlock(&s->lock);
+		if (drop != NULL) {
+			CVPixelBufferRelease(drop);
+		}
+		if (!out->said_pool) {
+			out->said_pool = true;
+			say("%s: the graph's pool will not grow by %u: fewer pictures kept", out->name, HELD);
+		}
+	}
+	if (pb == NULL) {
+		if (out->refused++ % 300 == 0) {
+			say("%s: the graph's pool has no buffer to spare (%llu frames so)", out->name,
+			    (unsigned long long)out->refused);
+		}
+		return NULL;
+	}
+	return pb;
+}
+
 typedef void (^pixel_buffer_handler)(CVPixelBufferRef, CMTime);
 
 static void
@@ -208,7 +373,7 @@ md_put(CFMutableDictionaryRef m, int key, CFTypeRef value)
 /* the frame's metadata, as H10ISP/H16ISP's stream gives them (see md_names) */
 static CFDictionaryRef
 frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFStringRef port, float reported_zoom,
-    int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
+    uint64_t pts_ticks, int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid)
 {
 	CFMutableDictionaryRef m;
 	if (md_attachment == NULL) {
@@ -216,7 +381,7 @@ frame_metadata(const struct isp *isp, const struct redwood_camera_frame *f, CFSt
 	}
 	m = (CFMutableDictionaryRef)new_dict();
 	md_put(m, MD_PORT, CFRetain(port));
-	md_put(m, MD_PTS, CMTimeCopyAsDictionary(CMClockMakeHostTimeFromSystemUnits(f->time), NULL));
+	md_put(m, MD_PTS, CMTimeCopyAsDictionary(CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time), NULL));
 	if (f->exposure_lines != 0 && f->line_ns != 0) {
 		md_put(m, MD_EXPOSURE, number_f(f->exposure_lines * (double)f->line_ns / 1e9));
 	}
@@ -279,10 +444,8 @@ make_shot_env(const struct stream *s, const struct isp *isp, const struct redwoo
 }
 
 static CVPixelBufferRef
-picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *height)
+picture_buffer_check(struct output *out, CVPixelBufferRef pb, uint32_t *pf, uint32_t *width, uint32_t *height)
 {
-	CVPixelBufferRef pb = output_buffer(out);
-
 	if (pb == NULL) {
 		return NULL;
 	}
@@ -300,6 +463,19 @@ picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *heig
 		return NULL;
 	}
 	return pb;
+}
+
+static CVPixelBufferRef
+picture_buffer(struct output *out, uint32_t *pf, uint32_t *width, uint32_t *height)
+{
+	return picture_buffer_check(out, output_buffer(out), pf, width, height);
+}
+
+static CVPixelBufferRef
+picture_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolRef pool,
+    uint32_t *pf, uint32_t *width, uint32_t *height)
+{
+	return picture_buffer_check(out, output_buffer_from_pool(s, out, pool), pf, width, height);
 }
 
 static uint32_t
@@ -549,7 +725,7 @@ struct still_m3_mf_desc {
 static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still,
-    int color_space, const uint8_t *const *burst_raws, uint32_t burst_count,
+    int color_space, bool skip_preview_nr, const uint8_t *const *burst_raws, uint32_t burst_count,
     const struct still_m3_mf_desc *m3_desc)
 {
 	enum isp_hdr_mode hdr_mode = hdr_mode_for_color_space(color_space, pf);
@@ -570,14 +746,16 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	bool do_preview_nr = false;
 	if (!job.still && !direct_p010 && pf != PF_BGRA && out != NULL && width >= 640u && height >= 360u &&
 	    (uint64_t)width * (uint64_t)height <= (uint64_t)3840u * 2160u) {
-		/* HFR real-time frame-budget guard:
+		/* HFR & active-zoom real-time frame-budget guard:
 		 *   - 240fps Slo-Mo (frame <= 5.5 ms): direct fast NEON render only (no CPU 3DNR/bilateral stall)
-		 *   - 120fps Slo-Mo (frame <= 9.5 ms): skip heavy CPU NR at low/mid ISO (< 3.5x gain) */
+		 *   - 120fps Slo-Mo (frame <= 9.5 ms): skip heavy CPU NR at low/mid ISO (< 3.5x gain)
+		 *   - Active zoom slider drag (skip_preview_nr): 3DNR resets on every zoom change anyway;
+		 *     bypassing invalidated 3DNR + bilateral NR keeps Magnifier/Camera zoom locked at ~2.5 ms/frame. */
 		uint64_t f_min_ns = (f->frame_lines_min > 0u && f->line_ns > 0u) ?
 		    ((uint64_t)f->frame_lines_min * (uint64_t)f->line_ns) : 33333333ULL;
 		float gain_x = (f->gain_unity > 0u && f->gain > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 		bool hfr_skip_nr = (f_min_ns <= 5500000ULL) || (f_min_ns <= 9500000ULL && gain_x < 3.5f);
-		if (hfr_skip_nr) {
+		if (hfr_skip_nr || skip_preview_nr) {
 			isp_tnr_reset(&out->tnr);
 		} else {
 			if (__atomic_exchange_n(&out->tnr_reset, false, __ATOMIC_ACQ_REL)) {
@@ -995,14 +1173,29 @@ downscale_p010_piece(void *context, size_t i)
 	    j->dst_w, j->dst_h, first, end);
 }
 
+struct vid_deliver_snap {
+	int                  out_idx;
+	uint64_t             area;
+	CVPixelBufferPoolRef pool;      /* CFRetain'd under s->lock */
+	void                *handler;   /* CFRetain'd under s->lock */
+	struct shot_env      env;
+	bool                 want_zsl;
+	bool                 want_pano;
+	float                last_lux;
+	float                last_cct;
+	float                last_af_sharpness;
+	uint32_t             last_af_pos;
+	bool                 last_af_settled;
+};
+
 static void
-deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const struct redwood_camera_frame *f,
+deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *snap,
+    const struct isp *isp, const struct redwood_camera_frame *f,
     const uint8_t *raw, CFDictionaryRef metadata, uint64_t pts_ticks, int color_space,
-    const struct rendered_nv12_ref *reuse_src, struct rendered_nv12_ref *save_out)
+    bool skip_preview_nr, const struct rendered_nv12_ref *reuse_src, struct rendered_nv12_ref *save_out)
 {
 	uint32_t pf, width, height;
-	CVPixelBufferRef pb = picture_buffer(out, &pf, &width, &height);
-	struct shot_env env;
+	CVPixelBufferRef pb = picture_buffer_from_pool(s, out, snap->pool, &pf, &width, &height);
 	bool is_still;
 
 	if (pb == NULL) {
@@ -1054,7 +1247,8 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 		}
 	}
 	if (!reused) {
-		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, color_space, NULL, 0u, NULL);
+		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, color_space,
+		    skip_preview_nr, NULL, 0u, NULL);
 	}
 	if (!is_still && (is_nv12_8 || is_p010) && save_out != NULL && save_out->pb == NULL) {
 		save_out->pb = CVPixelBufferRetain(pb);
@@ -1068,17 +1262,18 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 	    ((is_p010 && hdr == ISP_HDR_BT2020_PQ) ? colour_attachments_pq() :
 	    (vr ? colour_attachments_video() : colour_attachments()));
 	CVBufferSetAttachments(pb, ca, kCVAttachmentMode_ShouldPropagate);
-	env = make_shot_env(s, isp, f);
-	attach_metadata(s, out, pb, metadata, isp, &env);
+	attach_metadata(s, out, pb, metadata, isp, &snap->env);
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time);
 
-	((pixel_buffer_handler)out->handler)(pb, pts);
+	if (snap->handler != NULL && s->state == CAM_STREAM_ACTIVE) {
+		((pixel_buffer_handler)snap->handler)(pb, pts);
+	}
 	if (!is_still) {
 		/* Phase M3: Hybrid gyro tracker + opt-in 8-frame ZSL ring & gyro-guided Panorama strip capture */
-		bool want_zsl = s->still_zsl_wanted ||
+		bool want_zsl = snap->want_zsl ||
 		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
-		bool want_pano = s->pano_active ||
+		bool want_pano = snap->want_pano ||
 		    rigging_switch_on("REDWOOD_PANO_ACTIVE", "/private/var/tmp/redwood_pano_active");
 		if ((want_zsl || want_pano) && pf != PF_BGRA && out == &s->out[0] &&
 		    (!want_zsl || (width <= 2560u && height <= 1920u))) {
@@ -1112,13 +1307,13 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 				zm.exposure_ns = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
 				zm.analog_gain = (f->gain_unity > 0u) ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 				zm.digital_gain = isp->digital;
-				zm.lux_index = s->last_lux;
-				zm.cct = s->last_cct;
+				zm.lux_index = snap->last_lux;
+				zm.cct = snap->last_cct;
 				zm.wb[0] = isp->wb[0]; zm.wb[1] = isp->wb[1]; zm.wb[2] = isp->wb[2];
 				zm.zoom = isp->zoom;
-				zm.af_sharpness = s->last_af_sharpness;
-				zm.af_pos = s->last_af_pos;
-				zm.af_settled = s->last_af_settled;
+				zm.af_sharpness = snap->last_af_sharpness;
+				zm.af_pos = snap->last_af_pos;
+				zm.af_settled = snap->last_af_settled;
 				zm.ae_settled = !isp_ae_pending(isp, f);
 				zm.gyro_mag_rad_s = cam_gyro_magnitude(&g);
 				zm.flash_on = isp->flash_on;
@@ -1146,11 +1341,25 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 			}
 			CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 		}
-		if (out->held[out->held_next] != NULL) {
-			CVPixelBufferRelease(out->held[out->held_next]);
+		/* Re-acquire s->lock briefly to park pb in out->held[]; drop cleanly if stream stopped
+		 * or BufferPool was hot-switched during unlocked render/delivery (zero IOSurface leak). */
+		CVPixelBufferRef drop = NULL;
+		bool keep = false;
+		pthread_mutex_lock(&s->lock);
+		if (s->state == CAM_STREAM_ACTIVE && out->config != NULL &&
+		    CFDictionaryGetValue(out->config, CFSTR("BufferPool")) == (CFTypeRef)snap->pool) {
+			drop = out->held[out->held_next];
+			out->held[out->held_next] = pb;
+			out->held_next = (out->held_next + 1) % HELD;
+			keep = true;
 		}
-		out->held[out->held_next] = pb;
-		out->held_next = (out->held_next + 1) % HELD;
+		pthread_mutex_unlock(&s->lock);
+		if (drop != NULL) {
+			CVPixelBufferRelease(drop);
+		}
+		if (!keep) {
+			CVPixelBufferRelease(pb);
+		}
 	} else {
 		CVPixelBufferRelease(pb);
 	}
@@ -1298,7 +1507,7 @@ still_run(void *context)
 			}
 			bcnt = j->burst_count;
 		}
-		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true, 0,
+		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true, 0, false,
 		    bcnt >= 2u ? burst_ptrs : NULL, bcnt,
 		    ((m3_desc.mode != SP_M3_STILL_NONE && bcnt >= 2u) || j->hw_isz_2x) ? &m3_desc : NULL);
 		if (j->save_dng && j->frame_bytes > f->header_bytes) {
@@ -3322,6 +3531,7 @@ worker(void *context)
 	uint64_t gyro_seq = 0;
 	bool ois_movie_off = rigging_switch_on("REDWOOD_OIS_MOVIE_OFF", "/private/var/tmp/redwood_ois_movie_off");
 	bool video_eis_off = rigging_switch_on("REDWOOD_VIDEO_EIS_OFF", "/private/var/tmp/redwood_video_eis_off");
+	bool p010_eis_off = rigging_switch_on("REDWOOD_P010_EIS_OFF", "/private/var/tmp/redwood_p010_eis_off");
 	bool action_mode_env = rigging_switch_on("REDWOOD_ACTION_MODE", "/private/var/tmp/redwood_action_mode");
 	uint32_t tl_env_iv = 0u;
 	{
@@ -3342,8 +3552,12 @@ worker(void *context)
 	}
 	float eis_default_ro = (s->camera->sensor == 1u) ? 0.01637f : 0.0280f;
 	float saved_zoom_base_digital = 0.0f;
+	struct cam_video_hdr_eis_tracker hdr_eis_trk;
+	struct cam_zoom_drag_guard zguard;
+	uint32_t last_primary_w = 0u, last_primary_h = 0u, last_primary_pf = 0u;
+	cam_video_hdr_eis_tracker_init(&hdr_eis_trk);
+	cam_zoom_drag_guard_init(&zguard);
 	isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
-	isp_av_sync_reset(&av_sync, 33333333ULL, 2000000LL);
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
 	struct cam3ad_client cam3ad;
@@ -3382,6 +3596,9 @@ worker(void *context)
 	say("stream: live sensor %u mode %u (%ux%u @ %.2f fps, pdaf=%u)", s->camera->sensor, active_mode,
 	    profile.width, profile.height, profile.fps_milli / 1000.0,
 	    (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u ? 1u : 0u);
+	isp_av_sync_reset(&av_sync,
+	    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
+	    2000000LL);
 	af.pd_enabled = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_PDAF_2PD) != 0u;
 	af.pd_sign = 1.0f;
 	{
@@ -3460,8 +3677,21 @@ worker(void *context)
 			isp.digital = saved_zoom_base_digital;
 			saved_zoom_base_digital = 0.0f;
 		}
+		uint64_t loop_now_ns = stream_ticks_to_ns(mach_absolute_time(), tb);
+		uint64_t loop_zupd_ns = stream_ticks_to_ns(
+		    __atomic_load_n(&s->zoom_update_mach, __ATOMIC_ACQUIRE), tb);
+		float loop_zoom = stream_read_zoom_atomic(s);
+		bool zoom_hold_isz_loop = cam_zoom_drag_guard_is_isz_held(&zguard, loop_zoom,
+		    loop_now_ns, loop_zupd_ns);
 		uint32_t want_mode = stream_desired_hw_mode(s, active_mode,
-		    burst_have > 0u || hdr_brk.active);
+		    burst_have > 0u || hdr_brk.active || zoom_hold_isz_loop);
+		if (zoom_hold_isz_loop) {
+			uint32_t unheld_mode = stream_desired_hw_mode(s, active_mode,
+			    burst_have > 0u || hdr_brk.active);
+			if (unheld_mode != want_mode) {
+				zguard.isz_blocks++;
+			}
+		}
 		if (want_mode != active_mode) {
 			struct redwood_camera_profile next_prof;
 			if (have_last_warm_frame && !s->flash_lit) {
@@ -3530,6 +3760,7 @@ worker(void *context)
 			isp_av_sync_reset(&av_sync,
 			    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
 			    2000000LL);
+			cam_video_hdr_eis_tracker_init(&hdr_eis_trk);
 			stream_gyro_release(&gyro_fd, &gyro_acquired);
 			gyro_seq = 0;
 			memset(&last_aec_log, 0, sizeof(last_aec_log));
@@ -3957,6 +4188,17 @@ worker(void *context)
 			}
 			isp_lsc_isz_applied = cur_hw_isz_2x;
 		}
+		/* Single atomic ZoomFactor snapshot per frame shared identically by ISP crop, spectral
+		 * handoff, and MD_ZOOM metadata so Magnifier/Camera zoom never jitters or double-crops. */
+		const float frame_zoom = stream_read_zoom_atomic(s);
+		uint64_t frame_now_ns = stream_ticks_to_ns(now, tb);
+		uint64_t frame_zupd_ns = stream_ticks_to_ns(
+		    __atomic_load_n(&s->zoom_update_mach, __ATOMIC_ACQUIRE), tb);
+		bool zoom_hold_isz = false;
+		bool zoom_skip_nr = false;
+		cam_zoom_drag_guard_step(&zguard, frame_zoom, frame_now_ns, frame_zupd_ns,
+		    &zoom_hold_isz, &zoom_skip_nr);
+		(void)zoom_hold_isz;
 		{
 			bool front_raw_zoom = (s->camera->sensor == 2u) &&
 			    rigging_switch_on("REDWOOD_FRONT_ZOOM_RAW", "/private/var/tmp/redwood_front_zoom_raw");
@@ -3972,7 +4214,7 @@ worker(void *context)
 					}
 				}
 			}
-			isp.zoom = stream_normalize_front_zoom(s->camera->sensor, s->zoom, front_raw_zoom, front_zbase);
+			isp.zoom = stream_normalize_front_zoom(s->camera->sensor, frame_zoom, front_raw_zoom, front_zbase);
 		}
 		/* Phase M3 + Multi-Cam Align: Spectrally-aligned seamless zoom handoff (0.5x UW <-> 1x Main <-> 2x ISZ) */
 		float zoom_ev_mult = 1.0f;
@@ -3980,7 +4222,7 @@ worker(void *context)
 		if (s->camera->sensor == 1u || s->camera->sensor == 3u) {
 			uint64_t now_ms_z = (uint64_t)((double)now * (double)tb.numer / (double)tb.denom / 1e6);
 			struct cam_zoom_decision zdec;
-			cam_zoom_ctrl_step_spectral(&s->zoom_ctrl, s->zoom, now_ms_z, lux, cct, isp.wb, isp.drc, &zdec);
+			cam_zoom_ctrl_step_spectral(&s->zoom_ctrl, frame_zoom, now_ms_z, lux, cct, isp.wb, isp.drc, &zdec);
 			if (zdec.in_transition) {
 				isp.wb[0] = zdec.smooth_wb[0];
 				isp.wb[1] = 1.0f;
@@ -4208,9 +4450,8 @@ worker(void *context)
 		if (pts_ticks == 0) {
 			pts_ticks = raw_pts_ticks;
 		}
-		if (last_pts_ticks != 0 && pts_ticks <= last_pts_ticks) {
-			pts_ticks = last_pts_ticks + 1u;
-		}
+		uint64_t nom_period_ticks = stream_ns_to_ticks(nom_period_ns, tb);
+		pts_ticks = stream_monotonic_pts_ticks(last_pts_ticks, pts_ticks, nom_period_ticks);
 		last_pts_ticks = pts_ticks;
 		uint64_t tl_pts_ticks = tl.active ? stream_ns_to_ticks(tl_pts_ns, tb) : pts_ticks;
 
@@ -4219,7 +4460,7 @@ worker(void *context)
 		    af.state == AF_FINE || af.state == AF_SETTLE;
 		int af_status = f->focus == REDWOOD_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
 		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
-		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, s->zoom, af_status, af_locked, af_stable, af.at, focus_cmdid);
+		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, frame_zoom, pts_ticks, af_status, af_locked, af_stable, af.at, focus_cmdid);
 
 		if (metadata != NULL) {
 			pthread_mutex_lock(&s->metadata_lock);
@@ -4405,8 +4646,7 @@ worker(void *context)
 		unsigned ready_burst_count = 0;
 		uint64_t render_from = mach_absolute_time();
 
-		int vid_idx[OUTPUTS];
-		uint64_t vid_area[OUTPUTS];
+		struct vid_deliver_snap vid_snaps[OUTPUTS];
 		int vid_count = 0;
 
 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
@@ -4462,6 +4702,16 @@ worker(void *context)
 					}
 				}
 			} else {
+				CFTypeRef pv = CFDictionaryGetValue(out->config, CFSTR("BufferPool"));
+				CVPixelBufferPoolRef pool = (pv != NULL && CFGetTypeID(pv) == CVPixelBufferPoolGetTypeID())
+				    ? (CVPixelBufferPoolRef)pv : NULL;
+				if (pool == NULL) {
+					if (!out->said_shape) {
+						out->said_shape = true;
+						say("%s: no pool of the graph's in the configuration: no pictures", out->name);
+					}
+					continue;
+				}
 				int32_t ow = 0, oh = 0;
 				CFNumberRef cw = CFDictionaryGetValue(out->config, CFSTR("Width"));
 				CFNumberRef ch = CFDictionaryGetValue(out->config, CFSTR("Height"));
@@ -4471,46 +4721,86 @@ worker(void *context)
 				if (ch != NULL && CFGetTypeID(ch) == CFNumberGetTypeID()) {
 					(void)CFNumberGetValue(ch, kCFNumberSInt32Type, &oh);
 				}
-				vid_idx[vid_count] = i;
-				vid_area[vid_count] = (ow > 0 && oh > 0) ? ((uint64_t)ow * (uint64_t)oh) : 0ULL;
-				vid_count++;
+				struct vid_deliver_snap *vs = &vid_snaps[vid_count++];
+				vs->out_idx = i;
+				vs->area = (ow > 0 && oh > 0) ? ((uint64_t)ow * (uint64_t)oh) : 0ULL;
+				vs->pool = (CVPixelBufferPoolRef)CFRetain(pool);
+				vs->handler = (void *)CFRetain(out->handler);
+				vs->env = make_shot_env(s, &isp, f);
+				vs->want_zsl = s->still_zsl_wanted;
+				vs->want_pano = s->pano_active;
+				vs->last_lux = s->last_lux;
+				vs->last_cct = s->last_cct;
+				vs->last_af_sharpness = s->last_af_sharpness;
+				vs->last_af_pos = s->last_af_pos;
+				vs->last_af_settled = s->last_af_settled;
 			}
 		}
 		/* Render largest active video output first (e.g. 4K PrimaryScaler) so smaller compatible
 		 * NV12 outputs (e.g. 1080p/720p SecondaryScaler preview) reuse it via NEON downscale. */
 		for (int a = 0; a < vid_count; a++) {
 			for (int b = a + 1; b < vid_count; b++) {
-				if (vid_area[b] > vid_area[a]) {
-					int ti = vid_idx[a];
-					uint64_t ta = vid_area[a];
-					vid_idx[a] = vid_idx[b];
-					vid_area[a] = vid_area[b];
-					vid_idx[b] = ti;
-					vid_area[b] = ta;
+				if (vid_snaps[b].area > vid_snaps[a].area) {
+					struct vid_deliver_snap tmp = vid_snaps[a];
+					vid_snaps[a] = vid_snaps[b];
+					vid_snaps[b] = tmp;
 				}
 			}
 		}
+		/* Release s->lock BEFORE rendering and graph callback delivery so 60-120 Hz ZoomFactor /
+		 * AFWindowParams updates from Magnifier/Camera never stall behind 10-30 ms ISP work and
+		 * graph callback re-entry cannot deadlock! */
+		pthread_mutex_unlock(&s->lock);
+
 		struct rendered_nv12_ref primary_ref = { 0 };
-		for (int v = 0; s->state == CAM_STREAM_ACTIVE && v < vid_count; v++) {
-			int out_i = vid_idx[v];
+		for (int v = 0; v < vid_count; v++) {
+			struct vid_deliver_snap *vs = &vid_snaps[v];
+			int out_i = vs->out_idx;
 			struct output *out = &s->out[out_i];
 			/* In Time-Lapse mode, decimate PrimaryScaler (recording encoder) on adaptive cadence
 			 * with synthesized 30fps PTS while keeping SecondaryScaler viewfinder live. */
-			if (tl.active && out_i == 0 && !tl_emit) {
-				continue;
+			bool emit_this = (s->state == CAM_STREAM_ACTIVE) && !(tl.active && out_i == 0 && !tl_emit);
+			if (emit_this) {
+				uint64_t out_pts = (tl.active && out_i == 0) ? tl_pts_ticks : pts_ticks;
+				out->tnr.af_moving = af_searching;
+				if (primary_ref.pb == NULL) {
+					deliver_ex(s, out, vs, &isp, f, raw, metadata, out_pts,
+					    color_space_snap, zoom_skip_nr, NULL, &primary_ref);
+				} else {
+					deliver_ex(s, out, vs, &isp, f, raw, metadata, out_pts,
+					    color_space_snap, zoom_skip_nr, &primary_ref, NULL);
+				}
 			}
-			uint64_t out_pts = (tl.active && out_i == 0) ? tl_pts_ticks : pts_ticks;
-			out->tnr.af_moving = af_searching;
-			if (primary_ref.pb == NULL) {
-				deliver_ex(s, out, &isp, f, raw, metadata, out_pts, color_space_snap, NULL, &primary_ref);
-			} else {
-				deliver_ex(s, out, &isp, f, raw, metadata, out_pts, color_space_snap, &primary_ref, NULL);
-			}
+			CFRelease(vs->pool);
+			CFRelease(vs->handler);
 		}
 		if (primary_ref.pb != NULL) {
+			last_primary_w = primary_ref.width;
+			last_primary_h = primary_ref.height;
+			last_primary_pf = primary_ref.pf;
 			CVPixelBufferRelease(primary_ref.pb);
 		}
-		if (!in_mfnr_burst && burst_job_count > 0u) {
+		if (video_rec_snap || color_space_snap >= 2 || profile.fps_milli >= 55000u) {
+			struct cam_video_hdr_eis_cfg vh_cfg;
+			struct cam_video_hdr_eis_plan vh_plan;
+			memset(&vh_cfg, 0, sizeof(vh_cfg));
+			vh_cfg.sensor = f->sensor;
+			vh_cfg.width = last_primary_w > 0u ? last_primary_w : f->width;
+			vh_cfg.height = last_primary_h > 0u ? last_primary_h : f->height;
+			vh_cfg.target_fps = profile.fps_milli >= 1000u ? ((profile.fps_milli + 500u) / 1000u) : 30u;
+			vh_cfg.pixel_format = last_primary_pf != 0u ? last_primary_pf : PF_420V;
+			vh_cfg.color_space = color_space_snap;
+			vh_cfg.stab_mode = stab_mode_snap;
+			vh_cfg.video_recording = video_rec_snap;
+			vh_cfg.ois_movie_off = ois_movie_off;
+			vh_cfg.p010_eis_off = p010_eis_off;
+			vh_cfg.line_ns = f->line_ns;
+			vh_cfg.sensor_height = f->height;
+			(void)cam_video_hdr_eis_plan_step(&hdr_eis_trk, &vh_cfg, synced_pts_ns, &vh_plan);
+		}
+		if (burst_job_count > 0u || gave_still) {
+			pthread_mutex_lock(&s->lock);
+			if (!in_mfnr_burst && burst_job_count > 0u) {
 			burst_have = 1u;
 			burst_sensor = f->sensor;
 			burst_m3_mode = want_m3_burst ? m3_dec.mode : SP_M3_STILL_NONE;
@@ -4682,8 +4972,6 @@ worker(void *context)
 				}
 			}
 		}
-		mark[4] = mach_absolute_time();
-		rendering += mark[4] - render_from;
 		if (gave_still && s->stills_wanted > 0) {
 			s->stills_wanted--;
 			s->still_redeye_wanted = false;
@@ -4732,6 +5020,9 @@ worker(void *context)
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
+		}
+		mark[4] = mach_absolute_time();
+		rendering += mark[4] - render_from;
 		if (need_pre_shutter_polish) {
 			af.began = mach_absolute_time();
 			af.steps = 0;
@@ -4760,9 +5051,14 @@ worker(void *context)
 		if (++pace_frames == 300) {
 			double ms = (double)tb.numer / tb.denom / 1e6;
 
-			say("pace: %u frames in %.1f s, %u of the sensor's skipped; at most %.0f ms between two; %.1f ms each here (%.1f giving pictures); av_drift_max=%.2fms",
+			say("pace: %u frames in %.1f s, %u of the sensor's skipped; at most %.0f ms between two; %.1f ms each here (%.1f giving pictures); av_drift_max=%.2fms av_resync=%llu hdr_jitter_max=%.2fms hdr_drops=%llu zoom_isz_blk=%llu zoom_nr_skip=%llu",
 			    pace_frames, (got - pace_from) * ms / 1000, skipped, longest * ms, work * ms / pace_frames,
-			    rendering * ms / pace_frames, (double)av_sync.max_abs_drift_ns * 1e-6);
+			    rendering * ms / pace_frames, (double)av_sync.max_abs_drift_ns * 1e-6,
+			    (unsigned long long)av_sync.resync_count,
+			    (double)hdr_eis_trk.max_abs_jitter_ns * 1e-6,
+			    (unsigned long long)hdr_eis_trk.est_drops,
+			    (unsigned long long)zguard.isz_blocks,
+			    (unsigned long long)zguard.nr_skips);
 			pace_frames = skipped = 0;
 			pace_from = got;
 			longest = work = rendering = 0;
@@ -4867,6 +5163,7 @@ static OSStatus
 stream_stop(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
+	bool had_worker = s->worker_started;
 
 	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
 	    (unsigned long long)s->out[0].delivered);
@@ -4886,6 +5183,11 @@ stream_stop(CMBaseObjectRef o)
 	cam_zsl_ring_destroy(&s->zsl_ring);
 	cam_pano_destroy(&s->pano_ctx);
 	pthread_mutex_lock(&s->lock);
+	/* Second pass after worker join guarantees zero leaked IOSurface buffers from any
+	 * in-flight unlocked deliver_ex() racing with stop or front<->rear hot-switch. */
+	for (int i = 0; i < OUTPUTS; i++) {
+		let_go(&s->out[i]);
+	}
 	for (int i = 0; i < STILL_POOL_SLOTS; i++) {
 		if (!s->still_pool[i].busy && s->still_pool[i].buf != NULL) {
 			free(s->still_pool[i].buf);
@@ -4896,6 +5198,14 @@ stream_stop(CMBaseObjectRef o)
 	if (s->flash_lit && s->torch >= 0) {
 		(void)flash_strobe_off(s->torch);
 		s->flash_lit = false;
+	}
+	/* Auto-extinguish active camera torch on session teardown or front<->rear switch;
+	 * gated on had_worker so standalone Control Center flashlight streams are untouched. */
+	if (had_worker && s->torch >= 0 && s->torch_level > 0.0f) {
+		uint32_t zero_torch = 0u;
+		(void)write(s->torch, &zero_torch, sizeof(zero_torch));
+		s->torch_level = 0.0f;
+		say("stream: auto-extinguished torch on stream stop/switch");
 	}
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
@@ -5055,7 +5365,9 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	s->still_queue = dispatch_queue_create("redwood-camera-still", still_attr);
 	s->still_deliver_queue = dispatch_queue_create("redwood-camera-still-deliver", still_attr);
 	s->torch = torch_fd;
-	s->zoom = 1;
+	s->zoom = 1.0f;
+	s->zoom_bits = 0x3f800000u; /* IEEE-754 1.0f */
+	s->zoom_logged = 1.0f;
 	s->exposure_bias = s->said_bias = 256;
 	s->af_search = (struct af_search){ 9, { 13, 42, 72, 102, 132, 162, 193, 224, 255 }, true, 2, 48 / 256.0f,
 		true, true };
