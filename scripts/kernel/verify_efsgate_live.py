@@ -9,6 +9,7 @@ Contracts (auto-discovered by `scripts/cam_eval/fleet_dashboard.py`):
   - Single-shot:  `schema="nx789j.efsgate.verify.v1"` (`--offline-fixture all`, `--stdin`, `--status-file`, `--com7`)
   - Time-series:  `schema="nx789j.efsgate.series.v1"` (`--offline-fixture series-all`, `--series-file`, `--series-stdin`, `--com7 PORT --com7-series N`)
   - COM6 Serial:  `schema="nx789j.efsgate.serial.v1"` (`--offline-fixture serial-all`, `--serial-log`, `--serial-log-stdin`)
+  - Cross-wave:   `schema="nx789j.efsgate.diff.v1"`   (`--compare BASE_JSON CAND_JSON`, `--offline-fixture diff-all`, regression exit rc=2)
   - Offline UI:   `--report-html PATH` / `--report-md PATH` (zero CDN, zero JS, inline SVG, strict html.escape XSS-safe, pure LF)
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ import argparse
 import html
 import json
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -26,6 +28,7 @@ from typing import Any
 VERIFY_SCHEMA = "nx789j.efsgate.verify.v1"
 SERIES_SCHEMA = "nx789j.efsgate.series.v1"
 SERIAL_SCHEMA = "nx789j.efsgate.serial.v1"
+DIFF_SCHEMA = "nx789j.efsgate.diff.v1"
 
 VALID_PROFILES = (
     "any",
@@ -836,6 +839,57 @@ def evaluate_efsgate_serial(
     }
 
 
+def _decode_hot_sysctl_payload(key: str, raw_stdout: bytes) -> str | None:
+    """Decode `hot.py sysctl` output (handles ASCII text, NUL-terminated strings, and raw 4B/8B LE ints)."""
+    # Strip ONLY the single trailing newline emitted by hot.py's print() (preserve interior binary bytes).
+    if raw_stdout.endswith(b"\r\n"):
+        trimmed = raw_stdout[:-2]
+    elif raw_stdout.endswith(b"\n"):
+        trimmed = raw_stdout[:-1]
+    else:
+        trimmed = raw_stdout
+    if not trimmed:
+        return None
+    marker = b"status=0: "
+    idx = trimmed.rfind(marker)
+    if idx >= 0:
+        payload = trimmed[idx + len(marker):]
+    else:
+        payload = trimmed.splitlines()[-1]
+
+    if key == "kern.hakios_bb_efs.status":
+        s = payload.replace(b"\x00", b"").decode("utf-8", errors="replace").strip()
+        return f"{key}: {s}" if s else None
+
+    # Real hardware hot.py emits raw 4-byte (SYSCTL_UINT) or 8-byte (SYSCTL_QUAD) little-endian ints
+    # containing NUL high bytes. Unpack exact 4B/8B binary payloads BEFORE ASCII parsing so e.g. 48 (0x30)
+    # is never misread as ASCII '0'.
+    if b"\x00" in payload and b"\xef\xbf\xbd" not in payload:
+        if len(payload) == 4:
+            return f"{key}: {struct.unpack('<I', payload)[0]}"
+        if len(payload) == 8:
+            return f"{key}: {struct.unpack('<Q', payload)[0]}"
+
+    # Clean ASCII integer (mock hot.py or text sysctl output)
+    no_nul = payload.replace(b"\x00", b"").strip()
+    if no_nul and all(b in b"0123456789abcdefABCDEFxX-" for b in no_nul):
+        s_ascii = no_nul.decode("ascii", errors="ignore")
+        if _parse_int_val(s_ascii) is not None:
+            return f"{key}: {s_ascii}"
+
+    # If hot.py's UTF-8 replace corrupted a >=128 byte in a redundant discrete int counter,
+    # omit that duplicate discrete line so kern.hakios_bb_efs.status (CTLTYPE_STRING) stays authoritative.
+    if key.startswith("kern.hakios_bb_efs.") and b"\xef\xbf\xbd" in payload:
+        return None
+
+    s_fallback = payload.replace(b"\x00", b"").decode("utf-8", errors="replace").strip()
+    if not s_fallback:
+        return None
+    if s_fallback.startswith(key):
+        return s_fallback
+    return f"{key}: {s_fallback}"
+
+
 def query_com7_readonly(
     port: str,
     *,
@@ -850,20 +904,13 @@ def query_com7_readonly(
     for key in sysctls:
         safe_key = assert_readonly_sysctl(key)
         cmd = [sys.executable, str(hot_py), "--port", port, "sysctl", safe_key]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, shell=False)
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s, shell=False)
         if proc.returncode != 0:
-            raise RuntimeError(f"COM7 sysctl {safe_key} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-        out = proc.stdout.strip()
-        if not out:
-            continue
-        last_ln = [ln.strip() for ln in out.splitlines() if ln.strip()][-1]
-        if last_ln.startswith("status=0:"):
-            val = last_ln.split(":", 1)[1].strip()
-            lines.append(f"{safe_key}: {val}")
-        elif last_ln.startswith(safe_key):
-            lines.append(last_ln)
-        else:
-            lines.append(f"{safe_key}: {last_ln}")
+            err_s = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"COM7 sysctl {safe_key} failed (rc={proc.returncode}): {err_s}")
+        decoded = _decode_hot_sysctl_payload(safe_key, proc.stdout)
+        if decoded:
+            lines.append(decoded)
     return "\n".join(lines) + "\n"
 
 
@@ -1132,7 +1179,9 @@ def _negative_serial_fixtures() -> list[tuple[str, str, str]]:
 
 
 def run_offline_fixture(fixture_name: str) -> dict[str, Any]:
-    """Run single-shot, time-series, or COM6 serial offline fixtures."""
+    """Run single-shot, time-series, COM6 serial, or cross-wave diff offline fixtures."""
+    if fixture_name == "diff-all":
+        return _run_diff_all_fixtures()
     if fixture_name == "series-all":
         scenarios_out: dict[str, Any] = {}
         neg_out: dict[str, str] = {}
@@ -1305,13 +1354,395 @@ def run_offline_fixture(fixture_name: str) -> dict[str, Any]:
     }
 
 
+def _extract_final_efs_status(obj: dict[str, Any]) -> dict[str, int] | None:
+    """Extract the final EFS status dict from single-shot or time-series verdict payloads."""
+    parsed = obj.get("parsed")
+    if isinstance(parsed, dict) and isinstance(parsed.get("efs_status"), dict):
+        return parsed["efs_status"]
+    samples = obj.get("samples")
+    if isinstance(samples, list) and samples:
+        for item in reversed(samples):
+            if isinstance(item, dict) and isinstance(item.get("efs_status"), dict):
+                return item["efs_status"]
+    return None
+
+
+def _extract_ufs_discrete(obj: dict[str, Any]) -> dict[str, int]:
+    parsed = obj.get("parsed")
+    if isinstance(parsed, dict) and isinstance(parsed.get("ufs_discrete"), dict):
+        return parsed["ufs_discrete"]
+    return {}
+
+
+def compare_efsgate_reports(
+    base_obj: dict[str, Any],
+    cand_obj: dict[str, Any],
+    *,
+    base_label: str = "base",
+    cand_label: str = "cand",
+) -> dict[str, Any]:
+    """Strictly read-only cross-wave regression comparison (`schema="nx789j.efsgate.diff.v1"`)."""
+    if not isinstance(base_obj, dict) or not isinstance(cand_obj, dict):
+        raise ValueError("Both BASE_JSON and CAND_JSON must decode to JSON objects")
+
+    base_schema = str(base_obj.get("schema") or "")
+    cand_schema = str(cand_obj.get("schema") or "")
+    allowed_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    if base_schema not in allowed_schemas or cand_schema not in allowed_schemas:
+        raise ValueError(f"Unsupported schemas for --compare: base={base_schema!r}, cand={cand_schema!r}")
+
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+    unchanged: list[str] = []
+    checks: list[dict[str, Any]] = []
+
+    def add_reg(code: str, severity: str, detail: str) -> None:
+        regressions.append({"code": code, "severity": severity, "detail": detail})
+        checks.append({"name": code, "pass": False, "detail": detail})
+
+    def add_ok(code: str, detail: str, *, improved: bool = False) -> None:
+        if improved:
+            improvements.append({"code": code, "detail": detail})
+        else:
+            unchanged.append(f"{code}: {detail}")
+        checks.append({"name": code, "pass": True, "detail": detail})
+
+    # 1. Hard safety invariants (P0)
+    cand_ro = bool(cand_obj.get("readonly", True))
+    cand_pii = bool(cand_obj.get("zero_pii_ok", True))
+    cand_lun5 = bool(cand_obj.get("lun5_touched", False))
+    cand_slot_b = bool(cand_obj.get("boot_b_intact", True))
+
+    if not cand_ro:
+        add_reg("SAFETY_NON_READONLY", "P0", f"{cand_label} reported readonly=False")
+    else:
+        add_ok("safety_readonly", "readonly=True preserved")
+
+    if not cand_pii:
+        add_reg("SAFETY_PII_LEAK", "P0", f"{cand_label} violated zero_pii_ok (PII leak detected)")
+    else:
+        add_ok("safety_zero_pii", "zero_pii_ok=True preserved")
+
+    if cand_lun5:
+        add_reg("SAFETY_LUN5_BREACH", "P0", f"{cand_label} reported lun5_touched=True (physical LUN 5 write/tamper breach)")
+    else:
+        add_ok("safety_zero_lun5", "lun5_touched=False preserved")
+
+    if not cand_slot_b:
+        add_reg("SAFETY_SLOT_B_BREACH", "P0", f"{cand_label} reported boot_b_intact=False (Slot B protection breach)")
+    else:
+        add_ok("safety_slot_b_intact", "boot_b_intact=True preserved")
+
+    # 2. Verdict & assertion counts
+    b_verdict = str(base_obj.get("verdict") or "FAIL").upper()
+    c_verdict = str(cand_obj.get("verdict") or "FAIL").upper()
+    b_pass = int(base_obj.get("checks_passed") or 0)
+    c_pass = int(cand_obj.get("checks_passed") or 0)
+    b_fail = int(base_obj.get("checks_failed") or 0)
+    c_fail = int(cand_obj.get("checks_failed") or 0)
+
+    if c_verdict != "PASS":
+        add_reg("VERDICT_REGRESSION", "P0", f"verdict {b_verdict} -> {c_verdict}")
+    elif b_verdict != "PASS" and c_verdict == "PASS":
+        add_ok("verdict_recovered", f"verdict {b_verdict} -> {c_verdict}", improved=True)
+    else:
+        add_ok("verdict_pass", f"verdict {b_verdict} -> {c_verdict}")
+
+    if c_fail > b_fail:
+        add_reg("CHECKS_FAIL_INCREASE", "P1", f"checks_failed {b_fail} -> {c_fail}")
+    elif c_pass < b_pass:
+        add_reg("CHECKS_SHRINK", "P1", f"checks_passed shrunk {b_pass} -> {c_pass}")
+    elif c_pass > b_pass or c_fail < b_fail:
+        add_ok("checks_expanded", f"checks {b_pass}/{b_fail} -> {c_pass}/{c_fail}", improved=True)
+    else:
+        add_ok("checks_stable", f"checks {b_pass}/{b_fail} unchanged")
+
+    # 3. Negative tamper guards continuity (when present in base or cand)
+    b_neg = base_obj.get("negative_guards") if isinstance(base_obj.get("negative_guards"), dict) else {}
+    c_neg = cand_obj.get("negative_guards") if isinstance(cand_obj.get("negative_guards"), dict) else {}
+    if b_neg or c_neg:
+        missed = [k for k, v in c_neg.items() if v != "CAUGHT"]
+        dropped = [k for k, v in b_neg.items() if v == "CAUGHT" and k not in c_neg]
+        if missed or dropped:
+            add_reg("NEGATIVE_GUARD_MISSED", "P0", f"missed={missed} dropped={dropped}")
+        elif len(c_neg) > len(b_neg):
+            add_ok("negative_guards_expanded", f"CAUGHT {len(b_neg)} -> {len(c_neg)}", improved=True)
+        else:
+            add_ok("negative_guards_intact", f"CAUGHT {len(c_neg)}/{len(c_neg)}")
+
+    # 4. EFS shadow / SSR rollback / atomic iovec / FSG-RO metrics diff
+    b_st = _extract_final_efs_status(base_obj)
+    c_st = _extract_final_efs_status(cand_obj)
+    metrics_delta: dict[str, Any] = {
+        "checks_passed_delta": c_pass - b_pass,
+        "checks_failed_delta": c_fail - b_fail,
+    }
+    c_prof = str(cand_obj.get("profile") or "")
+
+    if b_st is not None and c_st is not None:
+        for k in ("epoch", "tamper", "fsg_ro", "denied", "v_ok", "v_fail", "rb_ok", "rb_err", "iov_rej", "fsg_blk"):
+            metrics_delta[f"{k}_delta"] = int(c_st.get(k, 0)) - int(b_st.get(k, 0))
+
+        if c_st.get("tamper", 0) > b_st.get("tamper", 0) or c_st.get("tamper", 0) != 0:
+            add_reg("TAMPER_LATCHED_NEW", "P0", f"tamper_latched {b_st.get('tamper', 0)} -> {c_st.get('tamper', 0)}")
+        if c_st.get("v_fail", 0) > b_st.get("v_fail", 0) or c_st.get("v_fail", 0) != 0:
+            add_reg("VERIFY_FAIL_INCREASE", "P0", f"verify_fail {b_st.get('v_fail', 0)} -> {c_st.get('v_fail', 0)}")
+        if c_st.get("rb_err", 0) > b_st.get("rb_err", 0) or c_st.get("rb_err", 0) != 0:
+            add_reg("SSR_ROLLBACK_ERR_INCREASE", "P0", f"rollback_errs {b_st.get('rb_err', 0)} -> {c_st.get('rb_err', 0)}")
+        if c_prof != "gate-refusal-audited" and c_st.get("denied", 0) > b_st.get("denied", 0):
+            add_reg("DENIED_INCREASE", "P0", f"denied write attempts {b_st.get('denied', 0)} -> {c_st.get('denied', 0)}")
+
+        # Atomic iovec regression: non-FSG-RO iovec rejects grew (indicates OOB/NULL/malformed iovec regression)
+        b_non_fsg_iov = max(0, int(b_st.get("iov_rej", 0)) - int(b_st.get("fsg_blk", 0)))
+        c_non_fsg_iov = max(0, int(c_st.get("iov_rej", 0)) - int(c_st.get("fsg_blk", 0)))
+        metrics_delta["non_fsg_iovec_rej_delta"] = c_non_fsg_iov - b_non_fsg_iov
+        if c_non_fsg_iov > b_non_fsg_iov:
+            add_reg("IOVEC_REGRESSION", "P1", f"non-FSG atomic iovec rejects {b_non_fsg_iov} -> {c_non_fsg_iov}")
+        else:
+            add_ok("atomic_iovec_stable", f"non-FSG iovec rejects {b_non_fsg_iov} -> {c_non_fsg_iov}")
+
+        # Golden FSG read-only protection must not regress from armed (1) to disarmed (0)
+        if b_st.get("fsg_ro", 0) == 1 and c_st.get("fsg_ro", 0) == 0:
+            add_reg("FSG_RO_DISABLED", "P1", "fsg_ro guard regressed 1 -> 0")
+        elif b_st.get("fsg_ro", 0) == 0 and c_st.get("fsg_ro", 0) == 1:
+            add_ok("fsg_ro_hardened", "fsg_ro guard enabled 0 -> 1", improved=True)
+
+        if c_st.get("v_ok", 0) > b_st.get("v_ok", 0) and c_st.get("v_fail", 0) == 0:
+            add_ok("verify_ok_increased", f"verify_ok {b_st.get('v_ok', 0)} -> {c_st.get('v_ok', 0)}", improved=True)
+
+    # 5. UFS discrete telemetry diff
+    b_ufs = _extract_ufs_discrete(base_obj)
+    c_ufs = _extract_ufs_discrete(cand_obj)
+    for uk in ("ufs_write_errors", "ufs_var_errors"):
+        bv = int(b_ufs.get(uk, 0))
+        cv = int(c_ufs.get(uk, 0))
+        if uk in b_ufs or uk in c_ufs:
+            metrics_delta[f"{uk}_delta"] = cv - bv
+        if cv > bv or cv != 0:
+            add_reg("UFS_WRITE_ERR_INCREASE", "P0", f"{uk} {bv} -> {cv}")
+
+    # 6. COM6 Serial milestone regression diff
+    if base_schema == SERIAL_SCHEMA and cand_schema == SERIAL_SCHEMA:
+        b_sm = base_obj.get("summary") or {}
+        c_sm = cand_obj.get("summary") or {}
+        if c_sm.get("snapshot_parts") != 4:
+            add_reg("SERIAL_SNAPSHOT_LOST", "P0", f"snapshot_parts={c_sm.get('snapshot_parts')}")
+        if int(c_sm.get("verify_clean_count") or 0) < 1:
+            add_reg("SERIAL_VERIFY_CLEAN_LOST", "P0", f"verify_clean_count={c_sm.get('verify_clean_count')}")
+        if int(c_sm.get("denied_count") or 0) > int(b_sm.get("denied_count") or 0):
+            add_reg("SERIAL_DENIED_INCREASE", "P0", f"denied_count {b_sm.get('denied_count')} -> {c_sm.get('denied_count')}")
+        if int(c_sm.get("tamper_count") or 0) > int(b_sm.get("tamper_count") or 0):
+            add_reg("SERIAL_TAMPER_INCREASE", "P0", f"tamper_count {b_sm.get('tamper_count')} -> {c_sm.get('tamper_count')}")
+
+    has_regression = len(regressions) > 0
+    verdict = "REGRESSION" if has_regression else ("IMPROVED" if improvements else "NO_REGRESSION")
+    c_chk_pass = sum(1 for c in checks if c["pass"])
+    c_chk_fail = len(checks) - c_chk_pass
+    failures = [f"{r['code']}({r['severity']}): {r['detail']}" for r in regressions]
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "mode": "compare",
+        "base": {
+            "label": base_label,
+            "schema": base_schema,
+            "verdict": b_verdict,
+            "checks_passed": b_pass,
+            "checks_failed": b_fail,
+        },
+        "candidate": {
+            "label": cand_label,
+            "schema": cand_schema,
+            "verdict": c_verdict,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+        },
+        "verdict": verdict,
+        "has_regression": has_regression,
+        "zero_pii_ok": cand_pii,
+        "lun5_touched": cand_lun5 or any(r["code"] in ("SAFETY_LUN5_BREACH", "TAMPER_LATCHED_NEW", "VERIFY_FAIL_INCREASE") for r in regressions),
+        "boot_b_intact": cand_slot_b,
+        "checks_passed": c_chk_pass,
+        "checks_failed": c_chk_fail,
+        "metrics_delta": metrics_delta,
+        "regressions": regressions,
+        "improvements": improvements,
+        "unchanged": unchanged,
+        "failures": failures,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def _run_diff_all_fixtures() -> dict[str, Any]:
+    """Deterministic offline CI suite for --compare (`--offline-fixture diff-all`)."""
+    pos_map = _fixture_samples()
+    base_clean = evaluate_efsgate(pos_map["boot-clean"][1], profile="boot-clean", source="base:boot-clean")
+    cand_same = evaluate_efsgate(pos_map["boot-clean"][1], profile="boot-clean", source="cand:boot-clean")
+    cand_ssr = evaluate_efsgate(pos_map["ssr-recovered"][1], profile="ssr-recovered", source="cand:ssr-recovered")
+    # Clean SSR snapshot with matching discrete keys, fsg_ro hardened (0->1), verify_ok (1->3), 0 non-FSG iovec rejects
+    ssr_zero_iov = "\n".join([
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=2 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=3 v_fail=0 rb=2/0 iov_rej=0 fsg_blk=0 rd=88 wr=14",
+        "kern.hakios_bb_efs.enabled: 1",
+        "kern.hakios_bb_efs.ready: 1",
+        "kern.hakios_bb_efs.denied: 0",
+        "kern.hakios_bb_efs.verify_ok: 3",
+        "kern.hakios_bb_efs.verify_fail: 0",
+        "kern.hakios_bb_efs.tamper_latched: 0",
+        "kern.hakios_bb_efs.dirty_mask: 0",
+        "kern.hakios_bb_efs.epoch: 2",
+        "kern.hakios_bb_efs.rollbacks: 2",
+        "kern.hakios_bb_efs.rollback_errs: 0",
+        "kern.redwood.ufs_write_refused: 0",
+        "kern.redwood.ufs_write_errors: 0",
+        "kern.redwood.ufs_var_ready: 1",
+        "kern.redwood.ufs_var_errors: 0",
+    ])
+    cand_fsg_improved = evaluate_efsgate(ssr_zero_iov, profile="ssr-recovered", source="cand:ssr-fsg-ro")
+
+    ser_map = _series_fixtures()
+    base_ser = evaluate_efsgate_series(ser_map["series-clean-soak"][1], profile="clean-soak", source="base:series")
+    cand_ser = evaluate_efsgate_series(
+        ser_map["series-fsg-ro-soak"][1] + [
+            "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=2 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=4 v_fail=0 rb=2/0 iov_rej=3 fsg_blk=3 rd=28 wr=5\n"
+        ],
+        profile="fsg-ro-soak",
+        source="cand:series",
+    )
+
+    pos_cases = (
+        ("diff-unchanged-clean", base_clean, cand_same, "NO_REGRESSION"),
+        ("diff-improved-fsg-ro", base_clean, cand_fsg_improved, "IMPROVED"),
+        ("diff-series-improved", base_ser, cand_ser, "IMPROVED"),
+    )
+
+    # 8 negative regression cases (each MUST trigger has_regression=True and specific code)
+    cand_tamper = evaluate_efsgate(
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=1 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=4 wr=0\n",
+        profile="boot-clean", source="cand:tamper",
+    )
+    syn_iccid = "89" + "860123456789012345"
+    cand_pii = evaluate_efsgate(
+        f"kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=1 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0\n# iccid={syn_iccid}\n",
+        profile="boot-clean", source="cand:pii",
+    )
+    cand_slot_b = dict(cand_same)
+    cand_slot_b["boot_b_intact"] = False
+    cand_rb_err = evaluate_efsgate(
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=1/1 iov_rej=0 fsg_blk=0 rd=4 wr=2\n",
+        profile="ssr-recovered", source="cand:rb_err",
+    )
+    cand_denied = evaluate_efsgate(
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=1 v_ok=1 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0\n",
+        profile="boot-clean", source="cand:denied",
+    )
+    cand_fsg_dropped = evaluate_efsgate(
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=2 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=3 v_fail=0 rb=2/0 iov_rej=0 fsg_blk=0 rd=88 wr=14\n",
+        profile="ssr-recovered", source="cand:fsg_dropped",
+    )
+    cand_shrunk = dict(cand_same)
+    cand_shrunk["checks_passed"] = max(0, int(cand_same["checks_passed"]) - 3)
+
+    neg_cases = (
+        ("diff_reg_lun5_tamper", base_clean, cand_tamper, "SAFETY_LUN5_BREACH"),
+        ("diff_reg_pii_leak", base_clean, cand_pii, "SAFETY_PII_LEAK"),
+        ("diff_reg_slot_b_breach", base_clean, cand_slot_b, "SAFETY_SLOT_B_BREACH"),
+        ("diff_reg_ssr_rollback_err", base_clean, cand_rb_err, "SSR_ROLLBACK_ERR_INCREASE"),
+        ("diff_reg_iovec_corruption", base_clean, cand_ssr, "IOVEC_REGRESSION"),
+        ("diff_reg_denied_spike", base_clean, cand_denied, "DENIED_INCREASE"),
+        ("diff_reg_fsg_ro_dropped", cand_fsg_improved, cand_fsg_dropped, "FSG_RO_DISABLED"),
+        ("diff_reg_checks_shrunk", base_clean, cand_shrunk, "CHECKS_SHRINK"),
+    )
+
+    scenarios_out: dict[str, Any] = {}
+    neg_out: dict[str, str] = {}
+    failures: list[str] = []
+    total_pass = 0
+    total_fail = 0
+
+    for name, b_obj, c_obj, exp_v in pos_cases:
+        d = compare_efsgate_reports(b_obj, c_obj, base_label=f"{name}:base", cand_label=f"{name}:cand")
+        ok = (not d["has_regression"]) and d["verdict"] == exp_v
+        scenarios_out[name] = {
+            "verdict": "PASS" if ok else "FAIL",
+            "diff_verdict": d["verdict"],
+            "checks_passed": d["checks_passed"],
+            "checks_failed": d["checks_failed"],
+            "failures": d["failures"],
+        }
+        if ok:
+            total_pass += d["checks_passed"]
+        else:
+            total_fail += max(1, d["checks_failed"])
+            failures.append(f"diff_pos_{name}: expected {exp_v}, got {d['verdict']} ({d['failures']})")
+
+    for gname, b_obj, c_obj, exp_code in neg_cases:
+        d = compare_efsgate_reports(b_obj, c_obj, base_label=f"{gname}:base", cand_label=f"{gname}:cand")
+        codes = {r["code"] for r in d["regressions"]}
+        if d["has_regression"] and exp_code in codes:
+            neg_out[gname] = "CAUGHT"
+            total_pass += 1
+        else:
+            neg_out[gname] = "MISSED"
+            total_fail += 1
+            failures.append(f"diff_neg_{gname}: expected {exp_code}, got {sorted(codes)}")
+
+    verdict = "PASS" if (total_fail == 0 and not failures) else "FAIL"
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture:diff-all",
+        "verdict": verdict,
+        "has_regression": verdict != "PASS",
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "checks_passed": total_pass,
+        "checks_failed": total_fail,
+        "scenarios": scenarios_out,
+        "negative_guards": neg_out,
+        "failures": failures,
+        "warnings": [],
+    }
+
+
 def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
 def _render_inline_svg(result: dict[str, Any]) -> str:
-    """Render a zero-CDN, XSS-safe inline dark SVG matching single, series, or serial result."""
+    """Render a zero-CDN, XSS-safe inline dark SVG matching single, series, serial, or diff result."""
     schema = str(result.get("schema") or "")
+    if schema == DIFF_SCHEMA and isinstance(result.get("base"), dict) and isinstance(result.get("candidate"), dict):
+        b = result["base"]
+        c = result["candidate"]
+        b_p = int(b.get("checks_passed") or 0)
+        c_p = int(c.get("checks_passed") or 0)
+        n_reg = len(result.get("regressions") or [])
+        n_imp = len(result.get("improvements") or [])
+        max_v = max(1, b_p, c_p)
+        bw = int(round(360.0 * b_p / max_v))
+        cw = int(round(360.0 * c_p / max_v))
+        c_col = "#ef4444" if result.get("has_regression") else "#22c55e"
+        return (
+            '<svg viewBox="0 0 680 140" width="100%" height="140" role="img" aria-label="EFS Gate Cross-Wave Diff">'
+            '<rect x="0" y="0" width="680" height="140" rx="8" fill="#0f172a"/>'
+            f'<text x="16" y="20" fill="#cbd5e1" font-size="12" font-family="monospace">'
+            f'Cross-Wave EFS Diff: {_esc(b.get("label"))} vs {_esc(c.get("label"))}</text>'
+            f'<text x="16" y="54" fill="#94a3b8" font-size="11" font-family="monospace">Base Pass</text>'
+            f'<rect x="110" y="40" width="360" height="18" rx="4" fill="#1e293b"/>'
+            f'<rect x="110" y="40" width="{bw}" height="18" rx="4" fill="#38bdf8"/>'
+            f'<text x="480" y="54" fill="#e2e8f0" font-size="11" font-family="monospace">{b_p} pass / {int(b.get("checks_failed") or 0)} fail</text>'
+            f'<text x="16" y="84" fill="#94a3b8" font-size="11" font-family="monospace">Cand Pass</text>'
+            f'<rect x="110" y="70" width="360" height="18" rx="4" fill="#1e293b"/>'
+            f'<rect x="110" y="70" width="{cw}" height="18" rx="4" fill="{c_col}"/>'
+            f'<text x="480" y="84" fill="#e2e8f0" font-size="11" font-family="monospace">{c_p} pass / {int(c.get("checks_failed") or 0)} fail</text>'
+            f'<text x="16" y="118" fill="#{"f87171" if n_reg else "4ade80"}" font-size="11" font-family="monospace">'
+            f'Regressions: {n_reg} | Improvements: {n_imp} | Zero-PII: {_esc(result.get("zero_pii_ok"))} | LUN5-Touched: {_esc(result.get("lun5_touched"))}</text>'
+            "</svg>"
+        )
+
     if schema == SERIES_SCHEMA and isinstance(result.get("samples"), list) and result["samples"]:
         pts = [s.get("efs_status") for s in result["samples"] if isinstance(s.get("efs_status"), dict)]
         if pts:
@@ -1408,7 +1839,7 @@ def _render_inline_svg(result: dict[str, Any]) -> str:
 def render_report_html(result: dict[str, Any]) -> str:
     """Render a self-contained zero-CDN, XSS-safe offline HTML5 diagnostic dashboard (pure LF)."""
     verdict = str(result.get("verdict") or "FAIL")
-    badge_bg = "#166534" if verdict == "PASS" else "#991b1b"
+    badge_bg = "#166534" if verdict in ("PASS", "NO_REGRESSION", "IMPROVED") else "#991b1b"
     svg = _render_inline_svg(result)
 
     rows_html: list[str] = []
@@ -1541,13 +1972,20 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Strictly read-only zero-write verifier for NX789J Baseband EFS Gate & UFS RO telemetry."
     )
-    all_fixtures = ("all", "series-all", "serial-all") + tuple(_fixture_samples().keys())
+    all_fixtures = ("all", "series-all", "serial-all", "diff-all") + tuple(_fixture_samples().keys())
     src_grp = ap.add_mutually_exclusive_group(required=True)
     src_grp.add_argument(
         "--offline-fixture",
         choices=all_fixtures,
         metavar="FIXTURE",
-        help="Offline CI fixtures: all, series-all, serial-all, or single profile.",
+        help="Offline CI: all, series-all, serial-all, diff-all, or profile.",
+    )
+    src_grp.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CAND_JSON"),
+        type=Path,
+        help="Read-only cross-wave regression diff (exits rc=2 on regression).",
     )
     src_grp.add_argument("--stdin", action="store_true", help="Read single-shot sysctl/status bundle from stdin.")
     src_grp.add_argument("--status-file", type=Path, help="Read single-shot sysctl/status bundle from file.")
@@ -1579,6 +2017,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.offline_fixture:
             result = run_offline_fixture(args.offline_fixture)
+        elif args.compare:
+            base_p, cand_p = args.compare
+            base_obj = json.loads(base_p.read_text(encoding="utf-8"))
+            cand_obj = json.loads(cand_p.read_text(encoding="utf-8"))
+            result = compare_efsgate_reports(
+                base_obj, cand_obj, base_label=base_p.name, cand_label=cand_p.name
+            )
         elif args.stdin:
             result = evaluate_efsgate(sys.stdin.read(), profile=args.expect_profile, source="stdin")
         elif args.status_file:
@@ -1634,7 +2079,9 @@ def main(argv: list[str] | None = None) -> int:
 
     _emit_reports(args, result)
     print(json.dumps(result, indent=2))
-    return 0 if result["verdict"] == "PASS" else 1
+    if result.get("schema") == DIFF_SCHEMA and result.get("mode") == "compare":
+        return 2 if result.get("has_regression") else 0
+    return 0 if result["verdict"] in ("PASS", "NO_REGRESSION", "IMPROVED") else 1
 
 
 if __name__ == "__main__":

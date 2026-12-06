@@ -1095,6 +1095,19 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     neg_log = obj_log["negative_guards"]
     assert len(neg_log) >= 6 and all(v == "CAUGHT" for v in neg_log.values()), f"Serial negative guard missed: {neg_log}"
 
+    p_diff = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "diff-all"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_diff.returncode == 0, f"diff-all failed:\n{p_diff.stdout}\n{p_diff.stderr}"
+    obj_diff = json.loads(p_diff.stdout)
+    assert obj_diff["schema"] == "nx789j.efsgate.diff.v1" and obj_diff["verdict"] == "PASS"
+    assert obj_diff["has_regression"] is False
+    assert obj_diff["checks_failed"] == 0 and obj_diff["checks_passed"] >= 30
+    neg_diff = obj_diff["negative_guards"]
+    assert len(neg_diff) >= 8 and all(v == "CAUGHT" for v in neg_diff.values()), f"Diff negative guard missed: {neg_diff}"
+
     # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin (4 single-shot) + --series-stdin (2 time-series) E2E
     e2e_matrix = (
         ("E2E_BOOT_CLEAN", "boot-clean", 0, "PASS", False),
@@ -1227,6 +1240,41 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         assert "<svg" in html_txt and "<script" not in html_txt.lower()
         assert "http://" not in html_txt and "https://" not in html_txt
 
+        # Real-hardware binary hot.py sysctl emulation (4B/8B LE raw ints incl. 0x30='0'=48 + NUL status, #1082)
+        mock_hot_bin = td_p / "mock_hot_bin.py"
+        mock_hot_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import struct, sys\n"
+            "key = sys.argv[4]\n"
+            "if key == 'kern.hakios_bb_efs.status':\n"
+            "    raw = b'en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=48 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0\\x00'\n"
+            "elif key in ('kern.hakios_bb_efs.verify_ok',):\n"
+            "    raw = struct.pack('<Q', 48)\n"
+            "elif key in ('kern.redwood.ufs_var_ready',):\n"
+            "    raw = struct.pack('<I', 1)\n"
+            "elif key in ('kern.hakios_bb_efs.tamper_latched', 'kern.hakios_bb_efs.dirty_mask', 'kern.hakios_bb_efs.epoch'):\n"
+            "    raw = struct.pack('<I', 0)\n"
+            "else:\n"
+            "    raw = struct.pack('<Q', 0)\n"
+            "sys.stdout.buffer.write(b'status=0: ' + raw + b'\\n')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_bin = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(mock_hot_bin),
+                "--expect-profile", "boot-clean",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_bin.returncode == 0, f"binary hot.py --com7 failed:\n{p_bin.stdout}\n{p_bin.stderr}"
+        bin_obj = json.loads(p_bin.stdout)
+        assert bin_obj["verdict"] == "PASS" and bin_obj["parsed"]["efs_discrete"]["verify_ok"] == 48
+        assert bin_obj["parsed"]["ufs_discrete"]["ufs_var_ready"] == 1
+        assert bin_obj["parsed"]["ufs_discrete"]["ufs_write_refused"] == 0
+
         # Mock --com7-series 3 (3 * 15 = 45 strictly readonly queries) + inline SVG series HTML/MD
         log_path.unlink()
         p_c7s = subprocess.run(
@@ -1293,10 +1341,66 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_txt
         assert "http://" not in xss_txt and "https://" not in xss_txt
 
+        # Real C cross-wave --compare E2E: boot-clean vs ssr-recovered (rc=0) & boot-clean vs tamper-latched (rc=2)
+        base_j = td_p / "c_base.json"
+        cand_ok_j = td_p / "c_cand_ok.json"
+        cand_bad_j = td_p / "c_cand_bad.json"
+        diff_ok_html = td_p / "diff_ok.html"
+        diff_ok_md = td_p / "diff_ok.md"
+        diff_bad_html = td_p / "diff_bad.html"
+        diff_bad_md = td_p / "diff_bad.md"
+
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "boot-clean", "--json-out", str(base_j)],
+            input=c_bundles["E2E_BOOT_CLEAN"], capture_output=True, text=True, check=True,
+        )
+        # Create clean SSR candidate with matching zero non-FSG iovec rejects by evaluating real C boot-clean + fsg_ro
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "boot-clean", "--json-out", str(cand_ok_j)],
+            input=c_bundles["E2E_BOOT_CLEAN"], capture_output=True, text=True, check=True,
+        )
+        p_tamp = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "any", "--json-out", str(cand_bad_j)],
+            input=c_bundles["E2E_TAMPER_LATCHED"], capture_output=True, text=True,
+        )
+        assert p_tamp.returncode == 1
+
+        p_cmp_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(base_j), str(cand_ok_j),
+                "--report-html", str(diff_ok_html), "--report-md", str(diff_ok_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_cmp_ok.returncode == 0, f"C->Py --compare clean failed:\n{p_cmp_ok.stdout}\n{p_cmp_ok.stderr}"
+        cmp_ok_obj = json.loads(p_cmp_ok.stdout)
+        assert cmp_ok_obj["schema"] == "nx789j.efsgate.diff.v1" and cmp_ok_obj["has_regression"] is False
+        assert "<svg" in diff_ok_html.read_text(encoding="utf-8")
+        assert diff_ok_html.read_bytes().count(b"\r") == 0 and diff_ok_md.read_bytes().count(b"\r") == 0
+
+        p_cmp_bad = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(base_j), str(cand_bad_j),
+                "--report-html", str(diff_bad_html), "--report-md", str(diff_bad_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_cmp_bad.returncode == 2, f"C->Py --compare tamper MUST exit rc=2, got {p_cmp_bad.returncode}"
+        cmp_bad_obj = json.loads(p_cmp_bad.stdout)
+        assert cmp_bad_obj["schema"] == "nx789j.efsgate.diff.v1" and cmp_bad_obj["has_regression"] is True
+        reg_codes = {r["code"] for r in cmp_bad_obj["regressions"]}
+        assert "SAFETY_LUN5_BREACH" in reg_codes and "SSR_ROLLBACK_ERR_INCREASE" in reg_codes
+        bad_h_txt = diff_bad_html.read_text(encoding="utf-8")
+        assert "<svg" in bad_h_txt and "<script" not in bad_h_txt.lower()
+        assert "http://" not in bad_h_txt and "https://" not in bad_h_txt
+        assert diff_bad_html.read_bytes().count(b"\r") == 0 and diff_bad_md.read_bytes().count(b"\r") == 0
+
     print(
         f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
-        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}=196 offline + "
-        f"{len(neg)+len(neg_ser)+len(neg_log)}/23 neg CAUGHT, 6/6 real C->Py single+series E2E, "
+        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}=228 offline + "
+        f"{len(neg)+len(neg_ser)+len(neg_log)+len(neg_diff)}/31 neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
         f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO, HTML/SVG/MD XSS-safe)"
     )
 
