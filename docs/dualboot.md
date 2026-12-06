@@ -24,6 +24,7 @@
    - **v10 菜单 UX、实时遥测与安全恢复增强**：
      - **更快首帧与统一防抖**：首帧延迟烘焙 iOS 暗黑液态玻璃场景（~150 ms 更快点亮 OLED），160 ms 淡入 / 175 ms 切换动画；统一物理按键防抖（导航键 90 ms、确认键 250 ms + 180 ms 换页稳定保护）与触控防误触（120 ms 冷启静默、18–1200 ms 有效点击、多指掌压拦截、240 ms 换页防穿透冷却、180 ms 同卡双击确认防抖）；
      - **顶部实时状态药丸（100% 只读）**：开机零阻塞展示当前活动槽位（从 FDT `/chosen/bootargs` + `#BOOTCONFIG` 及带 CRC32 校验的 LUN 4 GPT 读取 `boot_a`/`boot_b` `tries_remaining`/`successful` 后**立即完整复原 UFSHCI + SMMU SID `0x60`**）、XBL SMEM item 81（`0x51`）实时电池电量 %，以及 1 Hz 只读 SPMI v7 观察者（`PMIH010X CHGR` PPID `0x726` reg `0x06`）实时充电状态（`CHG`/`FULL`）；
+     - **零写入开机诊断摘要与崩溃徽章（Zero-Write Pre-Boot Diag）**：在菜单首帧与任何日志输出前，对 `RAMOOPS`（`0xE4A00000..0xE4C00000` `DBGC` 环形缓冲）执行 **100% 只读零写入扫描**（按 `[DB_SHIM]`/`[BootShim]` 边界严格限定在紧邻上一次启动区间，并忽略自身 `[DualBoot-Diag]` 行彻底杜绝自回声循环）。当上次试跑出现 XNU Panic（`== PANIC:` / `== EARLY PANIC:` / `panic(cpu ` / `Debugger called:` / `Kernel data/instruction abort`）、DualBoot 交接错误，或 Slot A 试跑耗尽（`tries_remaining == 0 && !successful`）且未出现 iOS 正常关机/重启标记时，在顶部状态药丸下方自动呈现醒目的**绯红/琥珀诊断徽章**（如 `XNU PANIC (A TRY=0) · <摘要>` / `SLOT A TRIAL FAIL (TRY=0) · <最后轨迹>`），并同步在串口输出单行 `[DualBoot-Diag] ro=1 ...` 结构化摘要；正常启动则完全隐藏徽章，零视觉干扰；
      - **多级安全恢复触发器（无触控亦可用）**：开机进入菜单时按住 **`Vol-` 1.5 秒** 可直达原厂 Recovery（松手即取消进菜单），按住 **`Vol+` 1.5 秒** 可强制走安全热重启兜底进 Android 15；菜单首页 3 秒内连按两次 **`Vol+ + Vol-` 组合键（`SCAN_ESC`）** 亦可两段确认直入 Recovery（第二屏按 `Vol+ + Vol-` 一键返回首页）。
 4. **原厂硬件模式无缝直通（经 `abl_b` / `recovery_b` / `qcom-scm.ko` 实机核验）**
    - **插线关机充电**：`charger_probe.c` 兼容带/不带引号的 `#BOOTCONFIG` 与 `bootargs`（实测 NX789J `LinuxLoader.efi` 写入无引号 `androidboot.mode=charger`），命中后直接放行原厂 Android 内核（`act=C`），正常进入原厂关机充电界面；
@@ -59,6 +60,7 @@ dualboot/
 └── scripts/
     ├── build_dualboot_boot_img.py   # 通用构建器：基于你的 --stock-boot 动态编译/打包（Linux / WSL2）
     ├── deploy_dualboot.py           # 跨平台安全部署器：Slot A 单次试跑 / boot_b 固化 / 一键回滚
+    ├── verify_v10_slot_a.py         # Slot A 自动化验收脚本（离线镜像/DBGC日志/GPT防线校验 + 可选 --live 真机编排）
     └── edl_restore_boot.py          # 高通 9008 EDL 硬件救砖脚本（严格限定 LUN 4）
 ```
 
@@ -121,7 +123,18 @@ python3 dualboot/scripts/build_dualboot_boot_img.py \
 
 ### 第 2 步：先在 Slot A 单次试跑验证（零风险，严禁跳过）
 
-在手机处于 **Android `_b`** 时，先以 **Slot A 单次试跑模式（`retries=1`）** 验证你刚编好的镜像能否正常点亮 120 Hz 菜单、响应触控并正常启动 Android 15 与 iOS 26.6.2（此时 `boot_b` 完好无损）：
+刷机前建议先执行零设备接触的**离线完整性与安全防线验收**：
+
+```bash
+python3 dualboot/scripts/verify_v10_slot_a.py \
+  --offline \
+  --image ./out/dualboot_boot.img \
+  --uefi-fd ./out/SILICIUM_UEFI_DUALBOOT.fd \
+  --stock-boot ./work/backup/boot_b.img \
+  --json-out ./out/verify_v10_offline.json
+```
+
+在手机处于 **Android `_b`** 时，以 **Slot A 单次试跑模式（`retries=1`）** 验证你刚编好的镜像能否正常点亮 120 Hz 菜单、响应触控并正常启动 Android 15 与 iOS 26.6.2（此时 `boot_b` 完好无损）：
 
 ```bash
 python dualboot/scripts/deploy_dualboot.py \
@@ -129,6 +142,8 @@ python dualboot/scripts/deploy_dualboot.py \
   --image ./out/dualboot_boot.img \
   --backup-dir ./work/backup
 ```
+
+也可直接通过 `verify_v10_slot_a.py --live --confirm-slot-a-live` 串联「离线预检 -> `boot_b`/`vendor_boot_b` 刷前校验 -> `deploy_dualboot.py --mode slot-a` -> 回落 Android `_b` 后只读采集 `console-ramoops-0` 与 `boot_b` 刷后复核」全流程。
 
 - 验证正常后，若想正式常驻，继续执行第 3 步；若出现任何异常，强制重启即可自动回落原厂 `boot_b`。
 

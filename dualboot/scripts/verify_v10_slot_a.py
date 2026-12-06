@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""Automated Slot-A trial validation script for NX789J DualBoot v10.
+
+Two operating modes:
+  1. --offline (DEFAULT, zero ADB / zero device / CI & host-testable):
+     - Audits a built dualboot_v10_boot.img (+ optional --uefi-fd & --stock-boot):
+       Android v3/v4 header, gzip payload, BootShim <= 4096 B & NXDBHFV9 handoff
+       signature, embedded 3 MiB SILICIUM_UEFI.fd (_FVH + free tail), embedded
+       ARM64 Linux GKI kernel header (booting.rst) & byte-for-byte match against
+       --stock-boot, ramdisk & AVB0/AVBf integrity, and <= 96 MiB boot_a bound.
+     - Audits captured serial / RAMOOPS logs (--serial-log and/or --ramoops-bin,
+       supporting raw 0xE4A00000 DBGC persistent_ram rings or linearized
+       /sys/fs/pstore/console-ramoops-0 text) for DualBoot v10 boot markers,
+       zero-write pre-boot [DualBoot-Diag] summaries, direct-Android handoff
+       markers, iOS lowdma handoff markers, and XNU panic detection.
+     - Verifies hardware safety invariants statically on deploy_dualboot.py and
+       slot_retry.py (zero boot_b/vendor_boot_b/LUN 5 writes in slot-a mode,
+       plus live in-memory LUN 4 4096B-sector GPT single-trial retries=1 &
+       negative boot_b-unsuccessful refusal tests).
+
+  2. --live --confirm-slot-a-live (real-device Slot-A trial orchestrator):
+     - Runs the full --offline image & safety preflight FIRST (aborts on any
+       failure before touching ADB).
+     - Verifies NX789J is in Android _b with golden backup intact and hashes
+       boot_b + vendor_boot_b before flashing.
+     - Delegates strictly to dualboot/scripts/deploy_dualboot.py --mode slot-a
+       (writes ONLY boot_a + LUN 4 retries=1; NEVER touches boot_b,
+       vendor_boot_b, or LUN 5).
+     - Optionally waits for Android _b return, collects read-only
+       /sys/fs/pstore/console-ramoops-0, re-verifies boot_b + vendor_boot_b
+       SHA-256 unchanged, runs the log analyzer, and writes JSON evidence.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import shlex
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+ANDROID_MAGIC = b"ANDROID!"
+ARM64_IMAGE_MAGIC = b"ARM\x64"
+DBGC_MAGIC = b"DBGC"
+HANDOFF_MAGIC_BYTES = struct.pack("<Q", 0x395646484244584E)  # "NXDBHFV9"
+PAGE_SIZE = 4096
+FD_OFFSET = 0x1000
+FD_SIZE = 0x300000
+ANDROID_KERNEL_OFFSET = 0x400000
+ANDROID_TARGET_PA = 0xA8000000
+KERNEL_WIN_END = 0xB8000000
+BOOT_A_MAX_BYTES = 96 * 1024 * 1024
+GPT_SECTOR = 4096
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def align_up(val: int, align: int) -> int:
+    return (val + align - 1) & ~(align - 1)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def extract_arm64_kernel_from_raw(raw: bytes) -> bytes:
+    if len(raw) >= 0x40 and raw[0x38:0x3C] == ARM64_IMAGE_MAGIC:
+        return raw
+    if raw[:2] == b"\x1f\x8b":
+        dec = gzip.decompress(raw)
+        if len(dec) >= 0x40 and dec[0x38:0x3C] == ARM64_IMAGE_MAGIC:
+            return dec
+        raise ValueError("Decompressed gzip kernel lacks ARM64 Image magic @ 0x38")
+    raise ValueError(f"Unsupported kernel payload format (magic={raw[:8].hex()})")
+
+
+def parse_android_boot_header(img: bytes) -> Dict[str, Any]:
+    if len(img) < PAGE_SIZE or img[:8] != ANDROID_MAGIC:
+        raise ValueError("Missing ANDROID! magic or image < 4096 B")
+    (
+        _magic,
+        kernel_size,
+        ramdisk_size,
+        os_version,
+        header_size,
+        _r0,
+        _r1,
+        _r2,
+        _r3,
+        header_version,
+    ) = struct.unpack_from("<8s9I", img, 0)
+    if header_version not in (3, 4):
+        raise ValueError(f"Unsupported Android boot header_version={header_version} (expected 3 or 4)")
+    if kernel_size == 0:
+        raise ValueError("Android boot image kernel_size == 0")
+    kernel_off = PAGE_SIZE
+    ramdisk_off = kernel_off + align_up(kernel_size, PAGE_SIZE)
+    if ramdisk_off + ramdisk_size > len(img):
+        raise ValueError("Truncated Android boot image (kernel/ramdisk exceeds file length)")
+
+    avb_info: Optional[Dict[str, Any]] = None
+    if len(img) >= 64 and img[-64:-60] == b"AVBf":
+        ver_maj, ver_min, orig_sz, vbmeta_off, vbmeta_sz, _res = struct.unpack_from(
+            ">IIQQQQ", img, len(img) - 60
+        )
+        if vbmeta_off + 4 > len(img) or img[vbmeta_off : vbmeta_off + 4] != b"AVB0":
+            raise ValueError(f"Corrupt AVBf footer: AVB0 magic missing at {vbmeta_off:#x}")
+        avb_info = {
+            "version": f"{ver_maj}.{ver_min}",
+            "orig_size": orig_sz,
+            "vbmeta_offset": vbmeta_off,
+            "vbmeta_size": vbmeta_sz,
+            "footer_sha256": sha256_bytes(img[vbmeta_off:]),
+        }
+
+    return {
+        "header_version": header_version,
+        "header_size": header_size,
+        "os_version": os_version,
+        "cmdline": img[44 : 44 + 1536],
+        "kernel_size": kernel_size,
+        "ramdisk_size": ramdisk_size,
+        "kernel_raw": img[kernel_off : kernel_off + kernel_size],
+        "ramdisk_raw": img[ramdisk_off : ramdisk_off + ramdisk_size] if ramdisk_size > 0 else b"",
+        "avb": avb_info,
+        "total_size": len(img),
+    }
+
+
+def verify_boot_image(
+    image_path: Path,
+    uefi_fd_path: Optional[Path] = None,
+    stock_boot_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Perform strict offline structural & cryptographic verification of dualboot_v10_boot.img."""
+    errors: List[str] = []
+    if not image_path.is_file():
+        return {"ok": False, "errors": [f"Image file not found: {image_path}"]}
+
+    img_bytes = image_path.read_bytes()
+    res: Dict[str, Any] = {
+        "ok": False,
+        "image_path": str(image_path),
+        "image_bytes": len(img_bytes),
+        "image_sha256": sha256_bytes(img_bytes),
+        "errors": errors,
+    }
+
+    if len(img_bytes) > BOOT_A_MAX_BYTES:
+        errors.append(f"Image size {len(img_bytes)} B exceeds boot_a 96 MiB limit ({BOOT_A_MAX_BYTES} B)")
+        return res
+
+    try:
+        hdr = parse_android_boot_header(img_bytes)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return res
+
+    res["header_version"] = hdr["header_version"]
+    res["kernel_gz_bytes"] = hdr["kernel_size"]
+    res["ramdisk_bytes"] = hdr["ramdisk_size"]
+    res["avb"] = hdr["avb"]
+
+    if hdr["kernel_raw"][:2] != b"\x1f\x8b":
+        errors.append(f"DualBoot kernel payload is not gzip-compressed (first bytes={hdr['kernel_raw'][:4].hex()})")
+        return res
+
+    try:
+        blob = gzip.decompress(hdr["kernel_raw"])
+    except Exception as exc:
+        errors.append(f"gzip decompression of DualBoot kernel payload failed: {exc}")
+        return res
+
+    res["raw_blob_bytes"] = len(blob)
+    if len(blob) < ANDROID_KERNEL_OFFSET + 0x40:
+        errors.append(f"Decompressed payload too small: {len(blob)} B < {ANDROID_KERNEL_OFFSET + 0x40:#x}")
+        return res
+
+    # 1. BootShim prefix [0..0x1000)
+    shim = blob[0:FD_OFFSET]
+    shim_code0, shim_code1 = struct.unpack_from("<II", shim, 0x00)
+    shim_text_off, shim_img_size, shim_flags = struct.unpack_from("<QQQ", shim, 0x08)
+    shim_magic = shim[0x38:0x3C]
+    shim_used = len(shim.rstrip(b"\x00"))
+    res["bootshim"] = {
+        "used_bytes": shim_used,
+        "magic": shim_magic.decode("ascii", errors="replace"),
+        "image_size": shim_img_size,
+        "flags": shim_flags,
+        "has_db_shim_tag": b"[DB_SHIM]" in shim,
+        "has_handoff_magic": HANDOFF_MAGIC_BYTES in shim,
+    }
+    if shim_code0 in (0, 0xFFFFFFFF) or shim_code1 in (0, 0xFFFFFFFF):
+        errors.append("BootShim ARM64 entry instructions invalid")
+    if shim_magic != ARM64_IMAGE_MAGIC:
+        errors.append(f"BootShim missing ARM64 Image magic @ 0x38 (got {shim_magic!r})")
+    if shim_text_off != 0:
+        errors.append(f"BootShim text_offset non-zero ({shim_text_off:#x})")
+    if shim_used > FD_OFFSET:
+        errors.append(f"BootShim exceeds 4096 B ({shim_used} B)")
+    if not res["bootshim"]["has_db_shim_tag"]:
+        errors.append("BootShim missing '[DB_SHIM]' RAMOOPS diagnostic tag")
+    if not res["bootshim"]["has_handoff_magic"]:
+        errors.append("BootShim missing v9/v10 'NXDBHFV9' handoff magic")
+
+    # 2. Embedded SILICIUM_UEFI.fd [0x1000..0x301000)
+    fd_blob = blob[FD_OFFSET : FD_OFFSET + FD_SIZE]
+    fd_sha = sha256_bytes(fd_blob)
+    fd_free_tail = len(fd_blob) - len(fd_blob.rstrip(b"\xff"))
+    has_fvh = b"_FVH" in fd_blob[: 256 * 1024]
+    res["uefi_fd"] = {
+        "bytes": len(fd_blob),
+        "sha256": fd_sha,
+        "free_tail_bytes": fd_free_tail,
+        "has_fvh": has_fvh,
+    }
+    if len(fd_blob) != FD_SIZE:
+        errors.append(f"Embedded FD length mismatch: {len(fd_blob)} != {FD_SIZE}")
+    if not has_fvh:
+        errors.append("Embedded SILICIUM_UEFI.fd missing '_FVH' Firmware Volume header")
+    if fd_free_tail < 65536:
+        errors.append(f"Embedded SILICIUM_UEFI.fd free tail critically low ({fd_free_tail} B < 64 KiB)")
+    if uefi_fd_path is not None:
+        if not uefi_fd_path.is_file():
+            errors.append(f"--uefi-fd file not found: {uefi_fd_path}")
+        else:
+            exp_fd_sha = sha256_file(uefi_fd_path)
+            res["uefi_fd"]["expected_sha256"] = exp_fd_sha
+            if exp_fd_sha != fd_sha:
+                errors.append(f"Embedded FD SHA-256 mismatch: {fd_sha} != {exp_fd_sha}")
+
+    # 3. Embedded Android GKI kernel [0x400000..)
+    kern = blob[ANDROID_KERNEL_OFFSET:]
+    k_code0, = struct.unpack_from("<I", kern, 0x00)
+    k_text_off, k_img_size, k_flags = struct.unpack_from("<QQQ", kern, 0x08)
+    k_magic = kern[0x38:0x3C]
+    k_sha = sha256_bytes(kern)
+    aligned_k_img_size = align_up(max(k_img_size, len(kern)), 0x10000)
+    res["android_kernel"] = {
+        "bytes": len(kern),
+        "sha256": k_sha,
+        "magic": k_magic.decode("ascii", errors="replace"),
+        "text_offset": k_text_off,
+        "image_size": k_img_size,
+        "flags": k_flags,
+    }
+    if k_code0 in (0, 0xFFFFFFFF):
+        errors.append(f"Embedded Android kernel invalid code0 ({k_code0:#x})")
+    if k_magic != ARM64_IMAGE_MAGIC:
+        errors.append(f"Embedded Android kernel missing ARM64 Image magic @ 0x38 (got {k_magic!r})")
+    if k_text_off != 0:
+        errors.append(f"Embedded Android kernel text_offset non-zero ({k_text_off:#x})")
+    if (k_flags & 1) != 0:
+        errors.append(f"Embedded Android kernel flags bit 0 set (big-endian unsupported: {k_flags:#x})")
+    if k_img_size < len(kern):
+        errors.append(f"Embedded Android kernel image_size ({k_img_size:#x}) < kernel bytes ({len(kern):#x})")
+    if ANDROID_TARGET_PA + aligned_k_img_size > KERNEL_WIN_END:
+        errors.append(
+            f"Embedded Android kernel span ({ANDROID_TARGET_PA:#x}+{aligned_k_img_size:#x}) exceeds 256 MiB Kernel window"
+        )
+    if shim_img_size != ANDROID_KERNEL_OFFSET + aligned_k_img_size:
+        errors.append(
+            f"BootShim IMAGE_SIZE ({shim_img_size:#x}) != 0x400000 + aligned kernel image_size ({ANDROID_KERNEL_OFFSET + aligned_k_img_size:#x})"
+        )
+
+    # 4. Optional byte-for-byte comparison against --stock-boot
+    if stock_boot_path is not None:
+        if not stock_boot_path.is_file():
+            errors.append(f"--stock-boot file not found: {stock_boot_path}")
+        else:
+            stock_bytes = stock_boot_path.read_bytes()
+            try:
+                shdr = parse_android_boot_header(stock_bytes)
+                skern = extract_arm64_kernel_from_raw(shdr["kernel_raw"])
+            except Exception as exc:
+                errors.append(f"Failed to parse --stock-boot: {exc}")
+            else:
+                skern_sha = sha256_bytes(skern)
+                res["stock_match"] = {
+                    "stock_kernel_sha256": skern_sha,
+                    "kernel_match": (skern_sha == k_sha),
+                    "ramdisk_match": (shdr["ramdisk_raw"] == hdr["ramdisk_raw"]),
+                    "header_version_match": (shdr["header_version"] == hdr["header_version"]),
+                    "avb_match": (
+                        shdr["avb"] is None
+                        or (
+                            hdr["avb"] is not None
+                            and shdr["avb"]["footer_sha256"] == hdr["avb"]["footer_sha256"]
+                        )
+                    ),
+                }
+                if not res["stock_match"]["kernel_match"]:
+                    errors.append(f"Embedded GKI kernel SHA mismatch vs --stock-boot ({k_sha} != {skern_sha})")
+                if not res["stock_match"]["ramdisk_match"]:
+                    errors.append("Ramdisk mismatch vs --stock-boot")
+                if not res["stock_match"]["header_version_match"]:
+                    errors.append(
+                        f"Header version mismatch vs --stock-boot (v{hdr['header_version']} != v{shdr['header_version']})"
+                    )
+                if not res["stock_match"]["avb_match"]:
+                    errors.append("AVB0/AVBf footer mismatch vs --stock-boot")
+
+    res["ok"] = len(errors) == 0
+    return res
+
+
+def decode_ramoops_bytes(raw: bytes) -> Tuple[str, Dict[str, Any]]:
+    """Read-only decoder for raw 0xE4A00000 DBGC ring binary OR linearized pstore text."""
+    if len(raw) >= 16 and raw[:4] == DBGC_MAGIC:
+        cap = len(raw) - 12
+        start, size = struct.unpack_from("<II", raw, 4)
+        if start >= cap or size == 0 or size > cap:
+            raise ValueError(f"Invalid DBGC persistent_ram header: start={start} size={size} cap={cap}")
+        tail_off = (start + cap - size) % cap
+        first = min(size, cap - tail_off)
+        data = raw[12:]
+        linear = data[tail_off : tail_off + first] + data[: size - first]
+        return linear.decode("utf-8", errors="replace"), {
+            "format": "dbgc",
+            "start": start,
+            "size": size,
+            "cap": cap,
+            "raw_sha256": sha256_bytes(raw),
+        }
+    return raw.decode("utf-8", errors="replace"), {
+        "format": "plain",
+        "size": len(raw),
+        "raw_sha256": sha256_bytes(raw),
+    }
+
+
+def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str, Any]:
+    """Validate DualBoot v10 serial / RAMOOPS log markers against expected boot outcome."""
+    lines = log_text.splitlines()
+    shim_acts: List[str] = []
+    menu_info: Optional[Dict[str, Any]] = None
+    diag_info: Optional[Dict[str, Any]] = None
+    prejump_pass = False
+    direct_handoff = False
+    precheck_failed: List[str] = []
+    ebs_failed: List[str] = []
+    warm_fallback = False
+    ios_lowdma_pass = False
+    ios_start_loader = False
+    ios_failed: List[str] = []
+    prior_panics: List[str] = []
+    current_panics: List[str] = []
+
+    re_shim = re.compile(r"\[DB_SHIM\].*\bact=([A-Z])")
+    re_menu = re.compile(
+        r"\[DualBoot-v10\]\s+120Hz Menu\s+\((\d+)x(\d+)\)\s+"
+        r"dpu=(\d+)\s+hz=(\d+)\s+touch=(\d+)\s+slot=([AB?])\s+tries=(\d+)\s+ok=(\d+)\s+"
+        r"batt=(-?\d+)%\((-?\d+)mV\)\s+chg=(\d+)\s+direct=(\d+)"
+    )
+    re_diag = re.compile(
+        r"\[DualBoot-Diag\]\s+ro=(\d+)\s+dbgc=(\d+)\s+size=(\d+)\s+prev=(\d+)\s+"
+        r"sev=([A-Z]+)\s+kind=([A-Z0-9_]+)\s+a_try0=(\d+)\s+shim=([A-Z?]/[A-Z?])"
+        r'(?:\s+summary="([^"]*)")?'
+    )
+
+    last_shim_idx = -1
+    for idx, ln in enumerate(lines):
+        if "[DualBoot-Diag]" not in ln and re_shim.search(ln):
+            last_shim_idx = idx
+
+    for idx, ln in enumerate(lines):
+        if "[DualBoot-Diag]" in ln:
+            md = re_diag.search(ln)
+            if md:
+                diag_info = {
+                    "ro": int(md.group(1)),
+                    "dbgc": int(md.group(2)),
+                    "size": int(md.group(3)),
+                    "prev": int(md.group(4)),
+                    "sev": md.group(5),
+                    "kind": md.group(6),
+                    "a_try0": int(md.group(7)),
+                    "shim": md.group(8),
+                    "summary": md.group(9) or "",
+                }
+            continue
+
+        ms = re_shim.search(ln)
+        if ms:
+            shim_acts.append(ms.group(1))
+        mm = re_menu.search(ln)
+        if mm:
+            menu_info = {
+                "width": int(mm.group(1)),
+                "height": int(mm.group(2)),
+                "dpu": int(mm.group(3)),
+                "hz": int(mm.group(4)),
+                "touch": int(mm.group(5)),
+                "slot": mm.group(6),
+                "tries": int(mm.group(7)),
+                "ok": int(mm.group(8)),
+                "batt_pct": int(mm.group(9)),
+                "batt_mv": int(mm.group(10)),
+                "chg": int(mm.group(11)),
+                "direct": int(mm.group(12)),
+            }
+        if "[DualBoot-v10] Pre-jump verify PASS:" in ln:
+            prejump_pass = True
+        if "[DualBoot-v10] Direct Android handoff:" in ln:
+            direct_handoff = True
+        if "Direct Android precheck failed" in ln:
+            precheck_failed.append(ln.strip())
+        if "ExitBootServices failed" in ln:
+            ebs_failed.append(ln.strip())
+        if "Android warm-reboot fallback:" in ln:
+            warm_fallback = True
+        if "Pre-handoff 128 MiB <4G lowdma self-test: PASS" in ln:
+            ios_lowdma_pass = True
+        if "Starting HakiOS loader.efi" in ln:
+            ios_start_loader = True
+        if "DualBootToIos failed:" in ln:
+            ios_failed.append(ln.strip())
+        if any(
+            tok in ln
+            for tok in (
+                "== EARLY PANIC:",
+                "== PANIC:",
+                "panic(cpu ",
+                "Debugger called:",
+                "Kernel data abort",
+                "Kernel instruction abort",
+            )
+        ):
+            if last_shim_idx >= 0 and idx < last_shim_idx:
+                prior_panics.append(ln.strip())
+            else:
+                current_panics.append(ln.strip())
+
+    errors: List[str] = []
+    if not shim_acts:
+        errors.append("Missing '[DB_SHIM] ... act=...' entry marker")
+    if menu_info is None:
+        errors.append("Missing '[DualBoot-v10] 120Hz Menu (...)' telemetry banner")
+    if diag_info is None:
+        errors.append("Missing '[DualBoot-Diag] ro=1 ...' zero-write pre-boot diagnostic line")
+    elif diag_info["ro"] != 1:
+        errors.append(f"[DualBoot-Diag] ro flag is not 1: {diag_info}")
+
+    if precheck_failed:
+        errors.append(f"Direct Android precheck failed: {precheck_failed[-1]}")
+    if ebs_failed:
+        errors.append(f"ExitBootServices failed: {ebs_failed[-1]}")
+    if ios_failed:
+        errors.append(f"DualBootToIos failed: {ios_failed[-1]}")
+
+    if expect_outcome == "direct-android":
+        if "U" not in shim_acts:
+            errors.append("Expected BootShim act=U before menu")
+        if not prejump_pass:
+            errors.append("Missing '[DualBoot-v10] Pre-jump verify PASS:'")
+        if not direct_handoff:
+            errors.append("Missing '[DualBoot-v10] Direct Android handoff:'")
+        if warm_fallback:
+            errors.append("Unexpected warm-reboot fallback during direct-android verification")
+        if current_panics:
+            errors.append(f"Unexpected current-session XNU panic line in log: {current_panics[-1]}")
+    elif expect_outcome == "ios":
+        if not ios_lowdma_pass:
+            errors.append("Missing 'Pre-handoff 128 MiB <4G lowdma self-test: PASS'")
+        if current_panics:
+            errors.append(f"XNU panic detected in iOS trial log: {current_panics[-1]}")
+    elif expect_outcome == "panic-badge":
+        if diag_info is None or diag_info["sev"] not in ("PANIC", "WARN"):
+            errors.append(f"Expected [DualBoot-Diag] sev=PANIC|WARN, got {diag_info}")
+    elif expect_outcome in ("menu", "any"):
+        if current_panics:
+            errors.append(f"Unexpected current-session XNU panic in log: {current_panics[-1]}")
+
+    return {
+        "ok": len(errors) == 0,
+        "expect_outcome": expect_outcome,
+        "shim_acts": shim_acts,
+        "menu": menu_info,
+        "diag": diag_info,
+        "prejump_pass": prejump_pass,
+        "direct_handoff": direct_handoff,
+        "warm_fallback": warm_fallback,
+        "ios_lowdma_pass": ios_lowdma_pass,
+        "ios_start_loader": ios_start_loader,
+        "prior_panics_count": len(prior_panics),
+        "current_panics_count": len(current_panics),
+        "errors": errors,
+    }
+
+
+def _build_synthetic_lun4_gpt(
+    boot_a_attr: int,
+    boot_b_attr: int,
+    total_lba: int = 200000,
+) -> Tuple[bytes, bytes]:
+    """Build valid 4096B-sector Primary (LBA 0..33) & Backup (LBA total-34..total-1) GPT images."""
+    num_ent = 128
+    ent_size = 128
+    table = bytearray(num_ent * ent_size)
+
+    def put_ent(idx: int, name: str, start: int, end: int, attr: int) -> None:
+        off = idx * ent_size
+        table[off : off + 16] = bytes([0x11 + idx] * 16)
+        table[off + 16 : off + 32] = bytes([0x22 + idx] * 16)
+        struct.pack_into("<QQQ", table, off + 32, start, end, attr)
+        enc = name.encode("utf-16-le")
+        table[off + 56 : off + 56 + len(enc)] = enc
+
+    boot_sectors = BOOT_A_MAX_BYTES // GPT_SECTOR  # 24576
+    put_ent(0, "boot_a", 1000, 1000 + boot_sectors - 1, boot_a_attr)
+    put_ent(1, "boot_b", 30000, 30000 + boot_sectors - 1, boot_b_attr)
+    put_ent(2, "vendor_boot_a", 60000, 60000 + boot_sectors - 1, 0)
+    put_ent(3, "vendor_boot_b", 90000, 90000 + boot_sectors - 1, 0)
+    ent_crc = zlib.crc32(table) & 0xFFFFFFFF
+
+    def make_hdr(my_lba: int, alt_lba: int, ent_lba: int) -> bytes:
+        hdr = bytearray(92)
+        struct.pack_into(
+            "<8sIIIIQQQQ16sQIII",
+            hdr,
+            0,
+            b"EFI PART",
+            0x00010000,
+            92,
+            0,
+            0,
+            my_lba,
+            alt_lba,
+            34,
+            total_lba - 34,
+            bytes([0xAB] * 16),
+            ent_lba,
+            num_ent,
+            ent_size,
+            ent_crc,
+        )
+        hcrc = zlib.crc32(hdr) & 0xFFFFFFFF
+        struct.pack_into("<I", hdr, 16, hcrc)
+        return bytes(hdr).ljust(GPT_SECTOR, b"\x00")
+
+    # Primary: LBA 0 (PMBR) + LBA 1 (hdr) + LBA 2..5 (entries) + padding up to 34 sectors
+    pri = bytearray(34 * GPT_SECTOR)
+    pri[GPT_SECTOR : 2 * GPT_SECTOR] = make_hdr(1, total_lba - 1, 2)
+    pri[2 * GPT_SECTOR : 2 * GPT_SECTOR + len(table)] = table
+
+    # Backup: first_lba = total_lba - 34, entries at total_lba - 5 (index 29), hdr at total_lba - 1 (index 33)
+    bak = bytearray(34 * GPT_SECTOR)
+    bak_ent_lba = total_lba - 5
+    bak[29 * GPT_SECTOR : 29 * GPT_SECTOR + len(table)] = table
+    bak[33 * GPT_SECTOR : 34 * GPT_SECTOR] = make_hdr(total_lba - 1, 1, bak_ent_lba)
+    return bytes(pri), bytes(bak)
+
+
+def verify_slot_a_safety_invariants(repo_root: Path) -> Dict[str, Any]:
+    """Static + in-memory GPT single-trial safety audit (NEVER touches real hardware)."""
+    errors: List[str] = []
+    deploy_py = repo_root / "dualboot" / "scripts" / "deploy_dualboot.py"
+    slot_retry_py = repo_root / "scripts" / "host" / "slot_retry.py"
+
+    if not deploy_py.is_file():
+        errors.append(f"Missing {deploy_py}")
+    else:
+        txt = deploy_py.read_text(encoding="utf-8")
+        if "/dev/block/sdf" in txt or ("by-name/vendor_boot_b" in txt and "of=/dev/block/by-name/vendor_boot_b" in txt):
+            errors.append("deploy_dualboot.py references forbidden LUN 5 or vendor_boot_b write")
+        if 'if args.mode == "slot-a":' not in txt or 'flash_partition_verified(serial, args.image.resolve(), "boot_a")' not in txt:
+            errors.append("deploy_dualboot.py slot-a branch does not strictly target boot_a")
+        if "--confirm-boot-b" not in txt:
+            errors.append("deploy_dualboot.py missing --confirm-boot-b safety gate")
+
+    gpt_checks: Dict[str, Any] = {}
+    if not slot_retry_py.is_file():
+        errors.append(f"Missing {slot_retry_py}")
+    else:
+        sys.path.insert(0, str(slot_retry_py.parent))
+        import slot_retry  # type: ignore
+
+        total_lba = 200000
+        # 1. Valid single-trial: boot_a active tries=7, boot_b SUCCESSFUL=1
+        attr_a = (1 << 50) | (7 << 51) | (3 << 48)
+        attr_b = (1 << 54) | (7 << 51) | (2 << 48)
+        pri, bak = _build_synthetic_lun4_gpt(attr_a, attr_b, total_lba=total_lba)
+
+        new_pri, ch_pri = slot_retry.single_trial(pri, 0, 1)
+        new_bak, ch_bak = slot_retry.single_trial(bak, total_lba - 34, total_lba - 1)
+        _, _, _, _, e_pri = slot_retry.validate(new_pri, 0, 1)
+        _, _, _, _, e_bak = slot_retry.validate(new_bak, total_lba - 34, total_lba - 1)
+
+        a_tries_pri = (e_pri["boot_a"]["attributes"] >> 51) & 7
+        a_tries_bak = (e_bak["boot_a"]["attributes"] >> 51) & 7
+        b_unchanged = (
+            e_pri["boot_b"]["attributes"] == attr_b
+            and e_bak["boot_b"]["attributes"] == attr_b
+            and e_pri["vendor_boot_b"]["attributes"] == 0
+        )
+        if a_tries_pri != 1 or a_tries_bak != 1:
+            errors.append(f"single_trial failed to clamp boot_a retries to 1 (pri={a_tries_pri}, bak={a_tries_bak})")
+        if not b_unchanged:
+            errors.append("single_trial unexpectedly mutated boot_b or vendor_boot_b attributes")
+
+        # 2. Negative safety test: boot_b WITHOUT SUCCESSFUL bit MUST be rejected
+        bad_attr_b = (7 << 51) | (2 << 48)
+        bad_pri, _ = _build_synthetic_lun4_gpt(attr_a, bad_attr_b, total_lba=total_lba)
+        refused_unsafe_b = False
+        try:
+            slot_retry.single_trial(bad_pri, 0, 1)
+        except AssertionError:
+            refused_unsafe_b = True
+        if not refused_unsafe_b:
+            errors.append("CRITICAL: slot_retry.single_trial() failed to refuse when boot_b lacks SUCCESSFUL bit!")
+
+        gpt_checks = {
+            "primary_changed_sectors": ch_pri,
+            "backup_changed_sectors": ch_bak,
+            "boot_a_retries_armed": a_tries_pri,
+            "boot_b_intact": b_unchanged,
+            "refused_unsafe_boot_b": refused_unsafe_b,
+        }
+
+    return {
+        "ok": len(errors) == 0,
+        "gpt_single_trial_sim": gpt_checks,
+        "errors": errors,
+    }
+
+
+def _adb_run(serial: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
+    return subprocess.run(["adb", "-s", serial, *args], capture_output=True, check=True, timeout=timeout)
+
+
+def _su_text(serial: str, cmd: str, timeout: int = 120) -> str:
+    r = _adb_run(serial, "shell", "su -c " + shlex.quote(cmd), timeout=timeout)
+    return r.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _su_bytes(serial: str, cmd: str, timeout: int = 120) -> bytes:
+    return _adb_run(serial, "exec-out", "su -c " + shlex.quote(cmd), timeout=timeout).stdout
+
+
+def _resolve_adb_serial(explicit: Optional[str]) -> str:
+    if explicit:
+        return explicit
+    env_s = os.environ.get("ADB_SERIAL", "").strip()
+    if env_s:
+        return env_s
+    out = subprocess.check_output(["adb", "devices"], text=True, timeout=30)
+    devs = [
+        ln.strip().split()[0]
+        for ln in out.splitlines()[1:]
+        if len(ln.strip().split()) >= 2 and ln.strip().split()[1] == "device"
+    ]
+    if len(devs) == 1:
+        return devs[0]
+    raise RuntimeError(f"Expected exactly 1 authorized ADB device, found: {devs}")
+
+
+def run_live_slot_a_trial(
+    args: argparse.Namespace,
+    repo_root: Path,
+    report: Dict[str, Any],
+) -> int:
+    """Real-device Slot-A single-trial orchestrator (NEVER touches boot_b, vendor_boot_b, or LUN 5)."""
+    if not args.confirm_slot_a_live:
+        raise SystemExit(
+            "Refusing --live without explicit --confirm-slot-a-live safety flag.\n"
+            "Use --offline (default) for zero-device image/log/GPT validation."
+        )
+    if args.image is None or not args.image.is_file():
+        raise SystemExit("--live requires --image <dualboot_v10_boot.img>")
+    backup_dir = args.backup_dir.resolve()
+    boot_b_bak = backup_dir / "boot_b.img"
+    if not boot_b_bak.is_file():
+        raise SystemExit(f"--live requires golden backup {boot_b_bak}")
+
+    serial = _resolve_adb_serial(args.serial)
+    model = _adb_run(serial, "shell", "getprop", "ro.product.model").stdout.decode().strip()
+    slot = _adb_run(serial, "shell", "getprop", "ro.boot.slot_suffix").stdout.decode().strip()
+    comp = _adb_run(serial, "shell", "getprop", "sys.boot_completed").stdout.decode().strip()
+    uid = _su_text(serial, "id -u")
+    if model != "NX789J" or slot != "_b" or comp != "1" or uid != "0":
+        raise SystemExit(
+            f"Live precheck failed: model={model!r} slot={slot!r} boot_completed={comp!r} uid={uid!r}"
+        )
+
+    pre_b = _su_text(serial, "sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b")
+    pre_hashes = {ln.split()[1].rsplit("/", 1)[-1]: ln.split()[0].lower() for ln in pre_b.splitlines() if ln.strip()}
+    manifest_p = backup_dir / "sha256sums.json"
+    if manifest_p.is_file():
+        parts = json.loads(manifest_p.read_text(encoding="utf-8")).get("partitions", {})
+        for k in ("boot_b", "vendor_boot_b"):
+            if k in parts and pre_hashes.get(k) != str(parts[k]["sha256"]).lower():
+                raise SystemExit(f"CRITICAL: pre-trial {k} SHA mismatch vs backup manifest!")
+
+    deploy_cmd = [
+        sys.executable,
+        str(repo_root / "dualboot" / "scripts" / "deploy_dualboot.py"),
+        "--mode",
+        "slot-a",
+        "--image",
+        str(args.image.resolve()),
+        "--backup-dir",
+        str(backup_dir),
+        "--serial",
+        serial,
+    ]
+    if args.no_reboot:
+        deploy_cmd.append("--no-reboot")
+
+    print(f"[verify-v10] Invoking deploy_dualboot.py --mode slot-a on {serial}...", flush=True)
+    subprocess.run(deploy_cmd, check=True)
+    report["live"] = {"serial": serial, "pre_b_hashes": pre_hashes, "deployed_slot_a": True}
+
+    if not args.no_reboot and args.wait_return_sec > 0:
+        print(f"[verify-v10] Waiting up to {args.wait_return_sec}s for NX789J return to Android _b...", flush=True)
+        deadline = time.monotonic() + args.wait_return_sec
+        time.sleep(8.0)
+        returned = False
+        while time.monotonic() < deadline:
+            try:
+                cur_slot = _adb_run(serial, "shell", "getprop", "ro.boot.slot_suffix", timeout=10).stdout.decode().strip()
+                cur_comp = _adb_run(serial, "shell", "getprop", "sys.boot_completed", timeout=10).stdout.decode().strip()
+                if cur_slot == "_b" and cur_comp == "1":
+                    returned = True
+                    break
+            except Exception:
+                pass
+            time.sleep(3.0)
+        if not returned:
+            report["live"]["returned_to_b"] = False
+            return 1
+
+        post_b = _su_text(serial, "sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b")
+        post_hashes = {ln.split()[1].rsplit("/", 1)[-1]: ln.split()[0].lower() for ln in post_b.splitlines() if ln.strip()}
+        report["live"]["post_b_hashes"] = post_hashes
+        report["live"]["b_unchanged"] = (post_hashes == pre_hashes)
+        if post_hashes != pre_hashes:
+            raise SystemExit(f"CRITICAL: Slot B hash changed after trial! pre={pre_hashes} post={post_hashes}")
+
+        pstore_raw = _su_bytes(serial, "cat /sys/fs/pstore/console-ramoops-0 2>/dev/null || true")
+        if pstore_raw:
+            log_txt, meta = decode_ramoops_bytes(pstore_raw)
+            report["live"]["pstore_meta"] = meta
+            report["log_audit"] = analyze_v10_boot_log(log_txt, expect_outcome=args.expect_outcome)
+            if not report["log_audit"]["ok"]:
+                return 1
+
+    print("VERIFY_V10_SLOT_A_LIVE_PASS", flush=True)
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Automated Slot-A trial validation for NX789J DualBoot v10.")
+    mode_grp = ap.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--offline",
+        action="store_true",
+        default=True,
+        help="Offline zero-device verification (default): audit image, logs/ramoops, and GPT safety",
+    )
+    mode_grp.add_argument(
+        "--live",
+        action="store_true",
+        help="Run real-device Slot-A trial (requires --confirm-slot-a-live; NEVER touches boot_b or LUN 5)",
+    )
+    ap.add_argument("--confirm-slot-a-live", action="store_true", help="Explicit safety ack required for --live")
+    ap.add_argument("--image", type=Path, default=None, help="Path to built dualboot_v10_boot.img")
+    ap.add_argument("--uefi-fd", type=Path, default=None, help="Optional SILICIUM_UEFI_DUALBOOT_v10.fd for exact match")
+    ap.add_argument("--stock-boot", type=Path, default=None, help="Optional stock boot_b.img for GKI kernel/AVB match")
+    ap.add_argument("--serial-log", type=Path, default=None, help="Optional captured serial/UEFI text log to analyze")
+    ap.add_argument("--ramoops-bin", type=Path, default=None, help="Optional raw 0xE4A00000 DBGC or pstore dump to analyze")
+    ap.add_argument(
+        "--expect-outcome",
+        choices=("any", "menu", "direct-android", "ios", "panic-badge"),
+        default="any",
+        help="Expected boot outcome when validating --serial-log / --ramoops-bin (default: any)",
+    )
+    ap.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root for safety audit")
+    ap.add_argument("--skip-safety-audit", action="store_true", help="Skip static deploy/GPT safety simulation")
+    ap.add_argument("--backup-dir", type=Path, default=Path("./work/backup"), help="Golden backup dir (--live)")
+    ap.add_argument("--serial", default=None, help="ADB serial (--live)")
+    ap.add_argument("--no-reboot", action="store_true", help="Do not reboot after Slot-A flash (--live)")
+    ap.add_argument("--wait-return-sec", type=int, default=180, help="Seconds to wait for Android _b return (--live)")
+    ap.add_argument("--json-out", type=Path, default=None, help="Write structured JSON verdict report to path")
+    args = ap.parse_args(argv)
+
+    repo_root = args.repo_root.resolve()
+    report: Dict[str, Any] = {
+        "mode": "live" if args.live else "offline",
+        "ok": True,
+    }
+
+    if args.image is not None:
+        img_res = verify_boot_image(args.image, uefi_fd_path=args.uefi_fd, stock_boot_path=args.stock_boot)
+        report["image_audit"] = img_res
+        if not img_res["ok"]:
+            report["ok"] = False
+
+    if not args.skip_safety_audit:
+        safe_res = verify_slot_a_safety_invariants(repo_root)
+        report["safety_audit"] = safe_res
+        if not safe_res["ok"]:
+            report["ok"] = False
+
+    combined_log = ""
+    if args.serial_log is not None:
+        if not args.serial_log.is_file():
+            report["log_audit"] = {"ok": False, "errors": [f"Missing --serial-log: {args.serial_log}"]}
+            report["ok"] = False
+        else:
+            combined_log += args.serial_log.read_text(encoding="utf-8", errors="replace") + "\n"
+
+    if args.ramoops_bin is not None:
+        if not args.ramoops_bin.is_file():
+            report["ramoops_audit"] = {"ok": False, "errors": [f"Missing --ramoops-bin: {args.ramoops_bin}"]}
+            report["ok"] = False
+        else:
+            try:
+                rtxt, rmeta = decode_ramoops_bytes(args.ramoops_bin.read_bytes())
+                report["ramoops_meta"] = rmeta
+                combined_log += rtxt + "\n"
+            except Exception as exc:
+                report["ramoops_audit"] = {"ok": False, "errors": [str(exc)]}
+                report["ok"] = False
+
+    if combined_log and report["ok"]:
+        log_res = analyze_v10_boot_log(combined_log, expect_outcome=args.expect_outcome)
+        report["log_audit"] = log_res
+        if not log_res["ok"]:
+            report["ok"] = False
+
+    if not args.live:
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if not report["ok"]:
+            print(json.dumps(report, indent=2), file=sys.stderr)
+            print("VERIFY_V10_SLOT_A_OFFLINE_FAIL", file=sys.stderr)
+            return 1
+        print(
+            f"[verify-v10] offline checks passed "
+            f"(image={'ok' if 'image_audit' in report else 'skip'}, "
+            f"safety={'ok' if 'safety_audit' in report else 'skip'}, "
+            f"log={'ok' if 'log_audit' in report else 'skip'})",
+            flush=True,
+        )
+        print("VERIFY_V10_SLOT_A_OFFLINE_PASS", flush=True)
+        return 0
+
+    if not report["ok"]:
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print("Aborting --live: offline preflight checks failed!", file=sys.stderr)
+        print(json.dumps(report, indent=2), file=sys.stderr)
+        return 1
+
+    rc = run_live_slot_a_trial(args, repo_root, report)
+    report["ok"] = (rc == 0)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

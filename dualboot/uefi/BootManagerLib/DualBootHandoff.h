@@ -37,10 +37,29 @@ typedef BOOLEAN  DB_BOOL;
  *   UEFI_FD_Reserved: [0xA7400000, 0xA7600000) (2 MiB, BsData, WRITE_BACK)
  *   UEFI_Stack:       [0xA760D000, 0xA764D000) (256 KiB, live DXE stack! NEVER overwrite while UEFI runs!)
  *   Kernel:           [0xA8000000, 0xB8000000) (256 MiB, Reserv, WRITE_BACK_XN)
+ *   Ramoops:          [0xE4A00000, 0xE4C00000) (2 MiB, Reserv, UNCACHED_UNBUFFERED_XN; DBGC persistent_ram)
  */
 #define DUALBOOT_SMEM_BASE           0x81D00000ULL
 #define DUALBOOT_SMEM_END            0x81F00000ULL
 #define DUALBOOT_SMEM_BATT_ITEM      81U   /* 0x51: verified in NX789J QcomChargerDxeLA.efi @ 0x3d2c */
+
+#define DUALBOOT_RAMOOPS_PA          0xE4A00000ULL
+#define DUALBOOT_RAMOOPS_SIZE        0x00200000U
+#define DUALBOOT_RAMOOPS_HDR_BYTES   12U
+#define DUALBOOT_RAMOOPS_CAP         (DUALBOOT_RAMOOPS_SIZE - DUALBOOT_RAMOOPS_HDR_BYTES)
+#define DUALBOOT_RAMOOPS_SIG         0x43474244U /* 'DBGC' (Linux fs/pstore/ram_core.c) */
+#define DUALBOOT_RAMOOPS_SCAN_MAX    (512U * 1024U)
+
+/* Zero-write pre-boot diagnostic severity & classification */
+#define DB_DIAG_SEV_NONE             0U
+#define DB_DIAG_SEV_WARN             1U    /* Amber: failed Slot-A trial (tries==0) or prev boot error */
+#define DB_DIAG_SEV_PANIC            2U    /* Crimson: previous XNU panic / fatal kernel abort */
+
+#define DB_DIAG_KIND_NONE            0U
+#define DB_DIAG_KIND_XNU_PANIC       1U
+#define DB_DIAG_KIND_TRIAL_A_FAILED  2U
+#define DB_DIAG_KIND_BOOT_ERROR      3U
+#define DB_DIAG_KIND_CLEAN           4U
 
 #define DUALBOOT_HANDOFF_PA          0xA75FF800ULL
 #define DUALBOOT_HANDOFF_MAGIC       0x395646484244584EULL /* "NXDBHFV9" */
@@ -205,6 +224,27 @@ typedef struct {
   DB_BOOL  Armed;
   DB_U64   ArmedAtUs;
 } DUALBOOT_SAFE_REC_STATE;
+
+/* Zero-write pre-boot RAMOOPS / XNU panic diagnostic summary */
+typedef struct {
+  DB_BOOL  RamoopsValid;
+  DB_U32   RingStart;
+  DB_U32   RingSize;
+  DB_U32   ScannedBytes;
+  DB_U32   PrevSegBytes;
+  DB_U8    Severity;          /* DB_DIAG_SEV_NONE / WARN / PANIC */
+  DB_U8    Kind;              /* DB_DIAG_KIND_* */
+  DB_BOOL  HasPanic;
+  DB_BOOL  HasBootError;
+  DB_BOOL  SawXnuSession;
+  DB_BOOL  SawOrderlyExit;
+  DB_BOOL  SlotAFailedTrial;  /* Slot A present && !Successful && (TriesRemaining==0 || Unbootable) */
+  char     LastShimAct;       /* 'U'/'A'/'C'/'R'/'F' or '?' */
+  char     PrevShimAct;       /* Previous boot [DB_SHIM] act or '?' */
+  char     Headline[76];      /* Sanitized compact panic/error/breadcrumb excerpt */
+  char     BadgeText[88];     /* Formatted on-screen pill string (empty if Severity == NONE) */
+  char     SerialLine[208];   /* Formatted single-line zero-self-echo serial summary */
+} DUALBOOT_DIAG_SUMMARY;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
@@ -1177,6 +1217,465 @@ DualBootOverlapCopyModel (
       Dst[i - 1] = Src[i - 1];
     }
   }
+}
+
+/* ========================================================================= */
+/* Zero-Write Pre-Boot RAMOOPS (0xE4A00000 DBGC) Panic & Trial Diagnostics   */
+/* Strictly const read-only on Ring; never writes RAMOOPS, UFS, or PMIC!     */
+/* ========================================================================= */
+
+static inline DB_U32
+DualBootCStrLen (
+  const char  *S
+  )
+{
+  DB_U32  n = 0U;
+  if (S == NULL) return 0U;
+  while (S[n] != '\0') n++;
+  return n;
+}
+
+static inline DB_BOOL
+DualBootBytesFindSubstr (
+  const DB_U8  *Hay,
+  DB_U32       HayLen,
+  const char   *Needle,
+  DB_U32       *PosOut
+  )
+{
+  if (PosOut != NULL) *PosOut = 0U;
+  if (Hay == NULL || Needle == NULL) return DB_FALSE;
+  DB_U32  NLen = DualBootCStrLen (Needle);
+  if (NLen == 0U || NLen > HayLen) return DB_FALSE;
+  DB_U32  Lim = HayLen - NLen;
+  for (DB_U32 i = 0U; i <= Lim; i++) {
+    DB_U32  j = 0U;
+    while (j < NLen && Hay[i + j] == (DB_U8)Needle[j]) j++;
+    if (j == NLen) {
+      if (PosOut != NULL) *PosOut = i;
+      return DB_TRUE;
+    }
+  }
+  return DB_FALSE;
+}
+
+/* Copy a raw RAMOOPS line excerpt into clean, bounded 7-bit printable ASCII,
+ * stripping leading/trailing whitespace, quotes, and trailing " ==" markers. */
+static inline void
+DualBootCopySanitizedExcerpt (
+  const DB_U8  *Src,
+  DB_U32       SrcLen,
+  char         *Dst,
+  DB_U32       DstCap
+  )
+{
+  if (Dst == NULL || DstCap == 0U) return;
+  Dst[0] = '\0';
+  if (Src == NULL || SrcLen == 0U || DstCap < 2U) return;
+
+  DB_U32  Pos = 0U;
+  DB_BOOL PrevSpace = DB_TRUE;
+  for (DB_U32 i = 0U; i < SrcLen && Pos + 1U < DstCap; i++) {
+    DB_U8  c = Src[i];
+    if (c == '\r' || c == '\n' || c == '\0') break;
+    if (c == '"' || c == '\'') continue;
+    if (c < 0x20U || c > 0x7EU) {
+      if (!PrevSpace && Pos + 1U < DstCap) {
+        Dst[Pos++] = ' ';
+        PrevSpace = DB_TRUE;
+      }
+      continue;
+    }
+    if (c == ' ' || c == '\t') {
+      if (!PrevSpace && Pos + 1U < DstCap) {
+        Dst[Pos++] = ' ';
+        PrevSpace = DB_TRUE;
+      }
+      continue;
+    }
+    Dst[Pos++] = (char)c;
+    PrevSpace = DB_FALSE;
+  }
+
+  /* Trim trailing spaces and trailing "==" trailer (from "== PANIC: ... ==") */
+  while (Pos > 0U && Dst[Pos - 1U] == ' ') Pos--;
+  if (Pos >= 2U && Dst[Pos - 1U] == '=' && Dst[Pos - 2U] == '=') {
+    Pos -= 2U;
+    while (Pos > 0U && Dst[Pos - 1U] == ' ') Pos--;
+  }
+  Dst[Pos] = '\0';
+}
+
+/* Strictly read-only linearization of the newest tail of a Linux persistent_ram
+ * ('DBGC') ring buffer. NEVER modifies Ring. Returns copied bytes (0 if invalid). */
+static inline DB_U32
+DualBootLinearizeRamoopsTailRo (
+  const DB_U8  *Ring,
+  DB_U64       RingTotalBytes,
+  DB_U8        *OutBuf,
+  DB_U32       OutCap,
+  DB_U32       *RingStartOut,
+  DB_U32       *RingSizeOut
+  )
+{
+  if (RingStartOut != NULL) *RingStartOut = 0U;
+  if (RingSizeOut  != NULL) *RingSizeOut  = 0U;
+  if (Ring == NULL || OutBuf == NULL || OutCap == 0U) return 0U;
+  if (RingTotalBytes <= (DB_U64)DUALBOOT_RAMOOPS_HDR_BYTES ||
+      RingTotalBytes > (DB_U64)DUALBOOT_RAMOOPS_SIZE) {
+    return 0U;
+  }
+
+  DB_U32  Cap   = (DB_U32)(RingTotalBytes - (DB_U64)DUALBOOT_RAMOOPS_HDR_BYTES);
+  DB_U32  Sig   = DualBootReadLe32 (Ring + 0);
+  DB_U32  Start = DualBootReadLe32 (Ring + 4);
+  DB_U32  Size  = DualBootReadLe32 (Ring + 8);
+  if (Sig != DUALBOOT_RAMOOPS_SIG || Start >= Cap || Size == 0U || Size > Cap) {
+    return 0U;
+  }
+  if (RingStartOut != NULL) *RingStartOut = Start;
+  if (RingSizeOut  != NULL) *RingSizeOut  = Size;
+
+  DB_U32  Keep    = (Size < OutCap) ? Size : OutCap;
+  DB_U32  TailOff = (Start + Cap - Keep) % Cap;
+  DB_U32  First   = Cap - TailOff;
+  if (First > Keep) First = Keep;
+
+  const DB_U8  *Data = Ring + DUALBOOT_RAMOOPS_HDR_BYTES;
+  for (DB_U32 i = 0U; i < First; i++) {
+    OutBuf[i] = Data[TailOff + i];
+  }
+  for (DB_U32 i = 0U; i < (Keep - First); i++) {
+    OutBuf[First + i] = Data[i];
+  }
+  return Keep;
+}
+
+static inline char
+DualBootExtractShimActFromLine (
+  const DB_U8  *Line,
+  DB_U32       LineLen
+  )
+{
+  DB_U32  Pos = 0U;
+  if (DualBootBytesFindSubstr (Line, LineLen, "act=", &Pos) && Pos + 4U < LineLen) {
+    DB_U8  c = Line[Pos + 4U];
+    if (c >= 'A' && c <= 'Z') return (char)c;
+  }
+  return '?';
+}
+
+/* Read-only analyzer over a linearized oldest->newest RAMOOPS / console tail.
+ * Scopes crash detection strictly to the immediately preceding boot session
+ * (before the current boot's final [DB_SHIM] marker) and ignores self-echo
+ * [DualBoot-Diag] lines so a past panic never triggers an infinite loop. */
+static inline void
+DualBootAnalyzeLinearLogRo (
+  const DB_U8            *LogBuf,
+  DB_U32                 LogLen,
+  DUALBOOT_DIAG_SUMMARY  *Out
+  )
+{
+  if (Out == NULL) return;
+  Out->ScannedBytes   = LogLen;
+  Out->PrevSegBytes   = 0U;
+  Out->HasPanic       = DB_FALSE;
+  Out->HasBootError   = DB_FALSE;
+  Out->SawXnuSession  = DB_FALSE;
+  Out->SawOrderlyExit = DB_FALSE;
+  Out->LastShimAct    = '?';
+  Out->PrevShimAct    = '?';
+  Out->Headline[0]    = '\0';
+  if (LogBuf == NULL || LogLen == 0U) return;
+
+  /* Pass 1: Locate last two boot boundaries ([DB_SHIM] or single-slot [BootShim]) */
+  DB_BOOL  HaveCurBound  = DB_FALSE;
+  DB_BOOL  CurIsDbShim   = DB_FALSE;
+  DB_U32   CurBoundPos   = 0U;
+  DB_BOOL  HavePrevBound = DB_FALSE;
+  DB_U32   PrevBoundPos  = 0U;
+  char     CurAct        = '?';
+  char     PrevAct       = '?';
+
+  DB_U32  Off = 0U;
+  while (Off < LogLen) {
+    DB_U32  End = Off;
+    while (End < LogLen && LogBuf[End] != '\n' && LogBuf[End] != '\0') End++;
+    DB_U32  Len = End - Off;
+    while (Len > 0U && LogBuf[Off + Len - 1U] == '\r') Len--;
+
+    const DB_U8  *Line = LogBuf + Off;
+    if (Len > 0U && !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL)) {
+      if (DualBootBytesFindSubstr (Line, Len, "[DB_SHIM]", NULL)) {
+        if (HaveCurBound) {
+          PrevBoundPos  = CurBoundPos;
+          HavePrevBound = DB_TRUE;
+          PrevAct       = CurAct;
+        }
+        CurBoundPos  = Off;
+        HaveCurBound = DB_TRUE;
+        CurIsDbShim  = DB_TRUE;
+        CurAct       = DualBootExtractShimActFromLine (Line, Len);
+      } else if (DualBootBytesFindSubstr (Line, Len, "[BootShim]", NULL)) {
+        if (HaveCurBound) {
+          PrevBoundPos  = CurBoundPos;
+          HavePrevBound = DB_TRUE;
+          PrevAct       = CurAct;
+        }
+        CurBoundPos  = Off;
+        HaveCurBound = DB_TRUE;
+        CurIsDbShim  = DB_FALSE;
+        CurAct       = 'S'; /* single-slot BootShim */
+      }
+    }
+    Off = (End < LogLen) ? (End + 1U) : LogLen;
+  }
+
+  Out->LastShimAct = CurAct;
+  Out->PrevShimAct = PrevAct;
+
+  DB_U32  PrevStart = 0U;
+  DB_U32  PrevEnd   = LogLen;
+  if (HaveCurBound && CurIsDbShim) {
+    PrevEnd   = CurBoundPos;
+    PrevStart = HavePrevBound ? PrevBoundPos : 0U;
+  } else if (HaveCurBound) {
+    PrevStart = CurBoundPos;
+    PrevEnd   = LogLen;
+  }
+  if (PrevEnd <= PrevStart) {
+    Out->PrevSegBytes = 0U;
+    return;
+  }
+  Out->PrevSegBytes = PrevEnd - PrevStart;
+
+  /* Pass 2: Inspect lines strictly within [PrevStart .. PrevEnd) */
+  char     PanicHead[76];
+  char     ErrHead[76];
+  char     CrumbHead[76];
+  PanicHead[0] = '\0';
+  ErrHead[0]   = '\0';
+  CrumbHead[0] = '\0';
+  DB_BOOL  ExpectPanicNextLine = DB_FALSE;
+  DB_BOOL  PanicHasSpecificMsg = DB_FALSE;
+
+  Off = PrevStart;
+  while (Off < PrevEnd) {
+    DB_U32  End = Off;
+    while (End < PrevEnd && LogBuf[End] != '\n' && LogBuf[End] != '\0') End++;
+    DB_U32  Len = End - Off;
+    while (Len > 0U && LogBuf[Off + Len - 1U] == '\r') Len--;
+
+    const DB_U8  *Line = LogBuf + Off;
+    if (Len > 0U &&
+        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
+        !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL))
+    {
+      DB_U32  Pos = 0U;
+
+      /* Track XNU session & orderly shutdown markers */
+      if (DualBootBytesFindSubstr (Line, Len, "== XNULOADER/XNU ==", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "Darwin Kernel Version", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "nxlog-id=", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "hakios:", NULL)) {
+        Out->SawXnuSession = DB_TRUE;
+      }
+      if (DualBootBytesFindSubstr (Line, Len, "--- orderly poweroff requested by iOS ---", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "--- orderly restart requested by iOS ---", NULL)) {
+        Out->SawOrderlyExit = DB_TRUE;
+      }
+
+      /* 1. Highest priority: explicit XNU panic / fatal kernel abort signatures */
+      if (DualBootBytesFindSubstr (Line, Len, "== EARLY PANIC:", &Pos)) {
+        Out->HasPanic        = DB_TRUE;
+        Out->SawOrderlyExit  = DB_FALSE;
+        PanicHasSpecificMsg  = DB_TRUE;
+        ExpectPanicNextLine  = DB_FALSE;
+        DualBootCopySanitizedExcerpt (Line + Pos + 15U, Len - (Pos + 15U), PanicHead, sizeof (PanicHead));
+      } else if (DualBootBytesFindSubstr (Line, Len, "== PANIC:", &Pos)) {
+        Out->HasPanic        = DB_TRUE;
+        Out->SawOrderlyExit  = DB_FALSE;
+        PanicHasSpecificMsg  = DB_TRUE;
+        ExpectPanicNextLine  = DB_FALSE;
+        DualBootCopySanitizedExcerpt (Line + Pos + 9U, Len - (Pos + 9U), PanicHead, sizeof (PanicHead));
+      } else if (DualBootBytesFindSubstr (Line, Len, "panic(cpu ", &Pos)) {
+        Out->HasPanic        = DB_TRUE;
+        Out->SawOrderlyExit  = DB_FALSE;
+        PanicHasSpecificMsg  = DB_TRUE;
+        ExpectPanicNextLine  = DB_FALSE;
+        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+      } else if (DualBootBytesFindSubstr (Line, Len, "Debugger called:", &Pos)) {
+        Out->HasPanic        = DB_TRUE;
+        Out->SawOrderlyExit  = DB_FALSE;
+        PanicHasSpecificMsg  = DB_TRUE;
+        ExpectPanicNextLine  = DB_FALSE;
+        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+      } else if (DualBootBytesFindSubstr (Line, Len, "Kernel data abort", &Pos) ||
+                 DualBootBytesFindSubstr (Line, Len, "Kernel instruction abort", &Pos) ||
+                 DualBootBytesFindSubstr (Line, Len, "Kernel SError", &Pos) ||
+                 DualBootBytesFindSubstr (Line, Len, "Watchdog timeout", &Pos)) {
+        Out->HasPanic        = DB_TRUE;
+        Out->SawOrderlyExit  = DB_FALSE;
+        PanicHasSpecificMsg  = DB_TRUE;
+        ExpectPanicNextLine  = DB_FALSE;
+        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+      } else if (DualBootBytesFindSubstr (Line, Len, "--- panic buffer ---", NULL) ||
+                 DualBootBytesFindSubstr (Line, Len, "== PANIC ==", NULL)) {
+        Out->HasPanic       = DB_TRUE;
+        Out->SawOrderlyExit = DB_FALSE;
+        ExpectPanicNextLine = DB_TRUE;
+      } else if (ExpectPanicNextLine) {
+        ExpectPanicNextLine = DB_FALSE;
+        if (!PanicHasSpecificMsg && Line[0] != '-') {
+          DualBootCopySanitizedExcerpt (Line, Len, PanicHead, sizeof (PanicHead));
+        }
+      }
+
+      /* 2. Second priority: DualBoot / xnuloader fatal error lines */
+      if (DualBootBytesFindSubstr (Line, Len, "Direct Android precheck failed", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "ExitBootServices failed", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "DualBootToIos failed:", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "xnuloader: fatal", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "loader.efi not found", &Pos)) {
+        Out->HasBootError = DB_TRUE;
+        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, ErrHead, sizeof (ErrHead));
+      }
+
+      /* 3. Keep last meaningful XNU/loader breadcrumb for silent-hang Slot-A trials */
+      if (DualBootBytesFindSubstr (Line, Len, "hakios:", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "xnuloader:", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "nxlog-id=", &Pos)) {
+        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, CrumbHead, sizeof (CrumbHead));
+      }
+    }
+    Off = (End < PrevEnd) ? (End + 1U) : PrevEnd;
+  }
+
+  if (Out->HasPanic) {
+    DualBootBufAppendStr (Out->Headline, (DB_U32)sizeof (Out->Headline), 0U,
+                          (PanicHead[0] != '\0') ? PanicHead : "XNU panic recorded in ramoops");
+  } else if (Out->HasBootError) {
+    DualBootBufAppendStr (Out->Headline, (DB_U32)sizeof (Out->Headline), 0U,
+                          (ErrHead[0] != '\0') ? ErrHead : "boot handoff error");
+  } else if (CrumbHead[0] != '\0') {
+    DualBootBufAppendStr (Out->Headline, (DB_U32)sizeof (Out->Headline), 0U, CrumbHead);
+  }
+}
+
+/* Complete read-only scan of raw RAMOOPS ring memory using caller-provided scratch buffer */
+static inline DB_BOOL
+DualBootScanRamoopsRingRo (
+  const DB_U8            *Ring,
+  DB_U64                 RingTotalBytes,
+  DB_U8                  *ScratchBuf,
+  DB_U32                 ScratchCap,
+  DUALBOOT_DIAG_SUMMARY  *Out
+  )
+{
+  if (Out == NULL) return DB_FALSE;
+  DB_U8  *Z = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) Z[i] = 0U;
+  Out->LastShimAct = '?';
+  Out->PrevShimAct = '?';
+
+  DB_U32  Copied = DualBootLinearizeRamoopsTailRo (Ring, RingTotalBytes, ScratchBuf, ScratchCap,
+                                                   &Out->RingStart, &Out->RingSize);
+  if (Copied == 0U) {
+    Out->RamoopsValid = DB_FALSE;
+    return DB_FALSE;
+  }
+  Out->RamoopsValid = DB_TRUE;
+  DualBootAnalyzeLinearLogRo (ScratchBuf, Copied, Out);
+  return DB_TRUE;
+}
+
+/* Combine RAMOOPS analysis with LUN 4 GPT slot/retry telemetry to build final
+ * on-screen diagnostic badge and single-line zero-self-echo serial dump. */
+static inline void
+DualBootFinalizeDiagSummary (
+  DUALBOOT_DIAG_SUMMARY         *D,
+  const DUALBOOT_TELEMETRY      *T,
+  const DUALBOOT_GPT_SLOT_META  *SlotMeta
+  )
+{
+  if (D == NULL) return;
+  D->Severity         = DB_DIAG_SEV_NONE;
+  D->Kind             = D->RamoopsValid ? DB_DIAG_KIND_CLEAN : DB_DIAG_KIND_NONE;
+  D->SlotAFailedTrial = DB_FALSE;
+  D->BadgeText[0]     = '\0';
+  D->SerialLine[0]    = '\0';
+
+  if (SlotMeta != NULL && SlotMeta->Valid && SlotMeta->SlotA.Present &&
+      !SlotMeta->SlotA.Successful &&
+      (SlotMeta->SlotA.TriesRemaining == 0U || SlotMeta->SlotA.Unbootable)) {
+    D->SlotAFailedTrial = DB_TRUE;
+  } else if (T != NULL && T->ActiveSlot == 'A' && T->SlotMetaValid &&
+             !T->SlotSuccessful && (T->SlotTries == 0U || T->SlotUnbootable)) {
+    D->SlotAFailedTrial = DB_TRUE;
+  }
+
+  DB_U32  Pos = 0U;
+  if (D->HasPanic) {
+    D->Severity = DB_DIAG_SEV_PANIC;
+    D->Kind     = DB_DIAG_KIND_XNU_PANIC;
+    Pos = DualBootBufAppendStr (D->BadgeText, (DB_U32)sizeof (D->BadgeText), Pos,
+                                D->SlotAFailedTrial ? "XNU PANIC (A TRY=0)  \xB7  "
+                                                    : "LAST XNU PANIC  \xB7  ");
+    Pos = DualBootBufAppendStr (D->BadgeText, (DB_U32)sizeof (D->BadgeText), Pos,
+                                (D->Headline[0] != '\0') ? D->Headline : "see ramoops");
+  } else if (D->HasBootError) {
+    D->Severity = DB_DIAG_SEV_WARN;
+    D->Kind     = DB_DIAG_KIND_BOOT_ERROR;
+    Pos = DualBootBufAppendStr (D->BadgeText, (DB_U32)sizeof (D->BadgeText), Pos,
+                                D->SlotAFailedTrial ? "BOOT ERR (A TRY=0)  \xB7  "
+                                                    : "PREV BOOT ERR  \xB7  ");
+    Pos = DualBootBufAppendStr (D->BadgeText, (DB_U32)sizeof (D->BadgeText), Pos,
+                                (D->Headline[0] != '\0') ? D->Headline : "handoff fallback");
+  } else if (D->SlotAFailedTrial && D->SawXnuSession && !D->SawOrderlyExit) {
+    D->Severity = DB_DIAG_SEV_WARN;
+    D->Kind     = DB_DIAG_KIND_TRIAL_A_FAILED;
+    Pos = DualBootBufAppendStr (D->BadgeText, (DB_U32)sizeof (D->BadgeText), Pos,
+                                "SLOT A TRIAL FAIL (TRY=0)  \xB7  ");
+    Pos = DualBootBufAppendStr (D->BadgeText, (DB_U32)sizeof (D->BadgeText), Pos,
+                                (D->Headline[0] != '\0') ? D->Headline : "XNU no orderly exit");
+  }
+  (void)Pos;
+
+  /* Format single-line zero-self-echo serial diagnostic summary */
+  const char  *SevStr  = (D->Severity == DB_DIAG_SEV_PANIC) ? "PANIC" :
+                         (D->Severity == DB_DIAG_SEV_WARN)  ? "WARN"  : "NONE";
+  const char  *KindStr = "NONE";
+  if (D->Kind == DB_DIAG_KIND_XNU_PANIC)           KindStr = "XNU_PANIC";
+  else if (D->Kind == DB_DIAG_KIND_TRIAL_A_FAILED) KindStr = "TRIAL_A_FAIL";
+  else if (D->Kind == DB_DIAG_KIND_BOOT_ERROR)     KindStr = "BOOT_ERR";
+  else if (D->Kind == DB_DIAG_KIND_CLEAN)          KindStr = "CLEAN";
+
+  DB_U32  Sp = 0U;
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, "[DualBoot-Diag] ro=1 dbgc=");
+  Sp = DualBootBufAppendU32 (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, D->RamoopsValid ? 1U : 0U);
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " size=");
+  Sp = DualBootBufAppendU32 (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, D->RingSize);
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " prev=");
+  Sp = DualBootBufAppendU32 (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, D->PrevSegBytes);
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " sev=");
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, SevStr);
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " kind=");
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, KindStr);
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " a_try0=");
+  Sp = DualBootBufAppendU32 (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, D->SlotAFailedTrial ? 1U : 0U);
+  Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " shim=");
+  if (Sp + 4U < (DB_U32)sizeof (D->SerialLine)) {
+    D->SerialLine[Sp++] = D->PrevShimAct;
+    D->SerialLine[Sp++] = '/';
+    D->SerialLine[Sp++] = D->LastShimAct;
+    D->SerialLine[Sp]   = '\0';
+  }
+  if (D->Severity != DB_DIAG_SEV_NONE && D->Headline[0] != '\0') {
+    Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, " summary=\"");
+    Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, D->Headline);
+    Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, "\"");
+  }
+  (void)Sp;
 }
 
 #ifndef DUALBOOT_HOST_TEST

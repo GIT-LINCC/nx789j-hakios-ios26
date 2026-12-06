@@ -91,7 +91,7 @@ typedef struct {
   UINT32         *TargetBuf;
   UINT32         *SceneIosBuf;   /* Lazily pre-baked monochrome titanium Apple Dark Liquid Glass scene */
   UINT32         *StatusBgBuf;   /* Clean background slice y=2056..2218 for <0.2ms 120Hz status updates */
-  UINT32         *TelemBgBuf;    /* Clean background slice y=544..612 for live telemetry pill updates */
+  UINT32         *TelemBgBuf;    /* Clean background slice y=540..684 for telemetry pill + optional diag badge */
   UINTN          FbPages;
   UINTN          StatusBgPages;
   UINTN          TelemBgPages;
@@ -101,6 +101,8 @@ typedef struct {
   CHAR8          IosSub[96];
   CHAR8          AndroidSub[96];
   CHAR8          TelemetryPill[96];
+  UINT8          DiagSeverity;   /* 0=none, 1=amber warn/trial-fail, 2=crimson XNU panic */
+  CHAR8          DiagBadge[96];  /* Optional zero-write RAMOOPS panic / trial-fail summary badge */
   UINT8          *IconAlpha[3];
   UINT8          *FontCovSans;
   UINT8          *FontCovMono;
@@ -157,6 +159,15 @@ VisorUiSetTelemetry (
   IN     CONST CHAR8   *TelemetryText,
   IN     CONST CHAR8   *AndroidSub OPTIONAL,
   IN     CONST CHAR8   *IosSub OPTIONAL,
+  IN     BOOLEAN       LiveRepaint
+  );
+
+/* Set optional zero-write RAMOOPS / XNU panic diagnostic badge below the top telemetry pill */
+VOID
+VisorUiSetDiagBadge (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     UINT8         Severity,
+  IN     CONST CHAR8   *BadgeText OPTIONAL,
   IN     BOOLEAN       LiveRepaint
   );
 

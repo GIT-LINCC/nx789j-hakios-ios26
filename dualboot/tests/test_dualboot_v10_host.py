@@ -25,9 +25,13 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
 from __future__ import annotations
 
 import argparse
+import gzip
+import json
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -481,12 +485,154 @@ static void test_input_debounce_and_safe_recovery(void) {
   printf("[PASS] unified key/touch debounce & double-ESC safe recovery state machine\n");
 }
 
+static void build_dbgc_ring(uint8_t *ring, uint32_t ring_bytes, const char *payload, uint32_t offset_start) {
+  uint32_t cap = ring_bytes - 12U;
+  uint32_t len = (uint32_t)strlen(payload);
+  assert(len <= cap);
+  memset(ring, 0x5A, ring_bytes);
+  uint32_t pos = offset_start % cap;
+  for (uint32_t i = 0; i < len; i++) {
+    ring[12U + ((pos + i) % cap)] = (uint8_t)payload[i];
+  }
+  uint32_t end_pos = (pos + len) % cap;
+  wr_le32(ring + 0, DUALBOOT_RAMOOPS_SIG);
+  wr_le32(ring + 4, end_pos);
+  wr_le32(ring + 8, len);
+}
+
+static void test_ramoops_zero_write_diag_and_badge(void) {
+  const uint32_t RING_SZ = 8192U;
+  uint8_t *ring = (uint8_t *)malloc(RING_SZ);
+  uint8_t *ref  = (uint8_t *)malloc(RING_SZ);
+  uint8_t *scr  = (uint8_t *)malloc(RING_SZ);
+  assert(ring && ref && scr);
+
+  DUALBOOT_DIAG_SUMMARY diag;
+  DUALBOOT_TELEMETRY tel;
+  DUALBOOT_GPT_SLOT_META meta;
+  memset(&tel, 0, sizeof(tel));
+  memset(&meta, 0, sizeof(meta));
+  tel.ActiveSlot = 'B';
+  meta.Valid = true;
+  meta.SlotA.Present = true; meta.SlotA.Successful = false; meta.SlotA.TriesRemaining = 0U;
+  meta.SlotB.Present = true; meta.SlotB.Successful = true;  meta.SlotB.TriesRemaining = 7U;
+
+  /* 1. Wrapped DBGC ring with prior XNU panic + current boot [DB_SHIM] -> zero-write verified! */
+  const char *log_panic =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "== XNULOADER/XNU ==\n"
+    "hakios: stage2 boot\n"
+    "== PANIC: \"AMFI: No PMGR?\"\x01\x7f ==\n"
+    "--- panic buffer ---\n"
+    "panic(cpu 0 caller 0xfffffff004ac9420): AMFI: No PMGR?\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "DXE noise line 1\n";
+  /* Place payload across wrap boundary near cap */
+  build_dbgc_ring(ring, RING_SZ, log_panic, (RING_SZ - 12U) - 80U);
+  memcpy(ref, ring, RING_SZ);
+
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  assert(memcmp(ring, ref, RING_SZ) == 0); /* STRICT ZERO-WRITE PROOF */
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.RamoopsValid && diag.HasPanic && diag.SlotAFailedTrial);
+  assert(diag.Severity == DB_DIAG_SEV_PANIC && diag.Kind == DB_DIAG_KIND_XNU_PANIC);
+  assert(diag.PrevShimAct == 'U' && diag.LastShimAct == 'U');
+  assert(strstr(diag.BadgeText, "XNU PANIC (A TRY=0)") != NULL);
+  assert(strstr(diag.BadgeText, "panic(cpu 0") != NULL || strstr(diag.BadgeText, "AMFI: No PMGR?") != NULL);
+  assert(strstr(diag.SerialLine, "[DualBoot-Diag] ro=1 dbgc=1") != NULL);
+  assert(strstr(diag.SerialLine, "sev=PANIC kind=XNU_PANIC a_try0=1") != NULL);
+
+  /* 2. Self-echo immunity on next clean boot (prev boot contains [DualBoot-Diag] with panic text) */
+  const char *log_echo =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=88%(4150mV) chg=0 direct=1\n"
+    "[DualBoot-Diag] ro=1 dbgc=1 size=500 prev=300 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary=\"panic(cpu 0): old\"\n"
+    "[DualBoot-v10] Direct Android handoff: src=0xa8400000->0xa8000000\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_echo, 40U);
+  memcpy(ref, ring, RING_SZ);
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  assert(memcmp(ring, ref, RING_SZ) == 0);
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.Severity == DB_DIAG_SEV_NONE && diag.Kind == DB_DIAG_KIND_CLEAN);
+  assert(diag.BadgeText[0] == '\0');
+
+  /* 3. Silent hang / WDT reset on Slot-A trial (tries==0 + XNU session + no orderly exit) */
+  const char *log_silent_hang =
+    "\n[BootShim] x0=00000000AB000000 x1=00000000A8000000\n"
+    "== XNULOADER/XNU ==\n"
+    "hakios: stage2 mount root apfs\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_silent_hang, 128U);
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.PrevShimAct == 'S' && diag.LastShimAct == 'U');
+  assert(diag.SawXnuSession && !diag.SawOrderlyExit && diag.SlotAFailedTrial);
+  assert(diag.Severity == DB_DIAG_SEV_WARN && diag.Kind == DB_DIAG_KIND_TRIAL_A_FAILED);
+  assert(strstr(diag.BadgeText, "SLOT A TRIAL FAIL (TRY=0)") != NULL);
+  assert(strstr(diag.BadgeText, "hakios: stage2 mount root apfs") != NULL);
+
+  /* 4. Orderly iOS restart/poweroff -> NO false alarm even if SlotA tries==0 */
+  const char *log_orderly =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "== XNULOADER/XNU ==\n"
+    "hakios: panic region mapped\n"
+    "--- orderly restart requested by iOS ---\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_orderly, 0U);
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.SawXnuSession && diag.SawOrderlyExit && !diag.HasPanic);
+  assert(diag.Severity == DB_DIAG_SEV_NONE && diag.Kind == DB_DIAG_KIND_CLEAN);
+  assert(diag.BadgeText[0] == '\0');
+
+  /* 5. Previous boot DualBoot error -> WARN badge */
+  const char *log_boot_err =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "[DualBoot-v10] Direct Android precheck failed (FDT missing /chosen); falling back\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_boot_err, 512U);
+  meta.SlotA.Successful = true; meta.SlotA.TriesRemaining = 7U;
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.HasBootError && diag.Severity == DB_DIAG_SEV_WARN && diag.Kind == DB_DIAG_KIND_BOOT_ERROR);
+  assert(strstr(diag.BadgeText, "PREV BOOT ERR") != NULL);
+
+  /* 6. Cold boot (only current boot [DB_SHIM]) -> CLEAN */
+  const char *log_cold = "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_cold, 0U);
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.Severity == DB_DIAG_SEV_NONE && diag.Kind == DB_DIAG_KIND_CLEAN);
+
+  /* 7. Invalid DBGC headers (bad magic, start >= cap, size == 0, size > cap) -> clean reject, zero write */
+  ring[0] ^= 0xFFU;
+  memcpy(ref, ring, RING_SZ);
+  assert(!DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  assert(memcmp(ring, ref, RING_SZ) == 0);
+  wr_le32(ring + 0, DUALBOOT_RAMOOPS_SIG);
+  wr_le32(ring + 4, RING_SZ); /* start >= cap */
+  wr_le32(ring + 8, 100U);
+  assert(!DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  wr_le32(ring + 4, 0U);
+  wr_le32(ring + 8, 0U); /* size == 0 */
+  assert(!DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  wr_le32(ring + 8, RING_SZ); /* size > cap */
+  assert(!DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+
+  free(ring);
+  free(ref);
+  free(scr);
+  printf("[PASS] zero-write RAMOOPS DBGC diagnostics, wraparound, self-echo immunity & panic badge (7 suites)\n");
+}
+
 int main(void) {
   test_memory_map_validation();
   test_fdt_blob_validation();
   test_arm64_kernel_header_validation();
   test_smem_battery_slot_gpt_and_telemetry();
   test_input_debounce_and_safe_recovery();
+  test_ramoops_zero_write_diag_and_badge();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
 }
@@ -530,7 +676,167 @@ def check_static_safety(repo_root: Path) -> None:
             raise SystemExit(f"[FAIL] Forbidden SCSI WRITE(10) 0x2A in {cfile.name}")
         if re.search(r"NxUfsRead4k\s*\(\s*5U?\s*,", txt):
             raise SystemExit(f"[FAIL] Forbidden LUN 5 access in {cfile.name}")
-    print("[PASS] Static safety gate: CRLF=0, zero 0x1ee/s7i, zero UFS writes, zero LUN 5")
+        # Zero-write RAMOOPS guard: never copy/zero into DUALBOOT_RAMOOPS_PA or write non-const
+        if re.search(r"(CopyMem|ZeroMem|SetMem)\s*\(\s*\([^)]*\)\s*DUALBOOT_RAMOOPS_PA", txt):
+            raise SystemExit(f"[FAIL] Forbidden write to DUALBOOT_RAMOOPS_PA in {cfile.name}")
+    print("[PASS] Static safety gate: CRLF=0, zero 0x1ee/s7i, zero UFS writes, zero LUN 5, zero RAMOOPS writes")
+
+
+def test_verify_v10_slot_a_script(repo: Path) -> None:
+    """Host unit tests for dualboot/scripts/verify_v10_slot_a.py (offline image, DBGC, logs & safety gates)."""
+    verify_py = repo / "dualboot" / "scripts" / "verify_v10_slot_a.py"
+    assert verify_py.is_file(), f"Missing {verify_py}"
+
+    with tempfile.TemporaryDirectory(prefix="dbv10-verify-test-") as td:
+        tmp = Path(td)
+
+        # Build synthetic valid ARM64 GKI kernel (64 KiB, image_size = 0x20000)
+        kern = bytearray(65536)
+        struct.pack_into("<IIQQQ", kern, 0x00, 0x91005A4D, 0x14000001, 0, 0x20000, 0x0A)
+        kern[0x38:0x3C] = b"ARM\x64"
+        kern[0x100:0x120] = b"SYNTHETIC_ANDROID_15_GKI_KERNEL!"
+        kern_gz = gzip.compress(bytes(kern), compresslevel=1, mtime=0)
+        ramdisk = b"SYNTHETIC_MAGISK_RAMDISK_PAYLOAD" * 16
+
+        # Build synthetic stock boot_b.img (v4 + AVB0/AVBf footer)
+        hdr_s = struct.pack("<8s9I1536sI", b"ANDROID!", len(kern_gz), len(ramdisk), 0x1E000100, 1584, 0, 0, 0, 0, 4, b"", 0)
+        stock_body = bytearray(hdr_s.ljust(4096, b"\x00"))
+        stock_body += kern_gz + b"\x00" * ((4096 - len(kern_gz) % 4096) % 4096)
+        stock_body += ramdisk + b"\x00" * ((4096 - len(ramdisk) % 4096) % 4096)
+        total_img_sz = 1024 * 1024  # 1 MiB synthetic partition (< 96 MiB)
+        vb_off = total_img_sz - 4096
+        stock_img = bytearray(total_img_sz)
+        stock_img[: len(stock_body)] = stock_body
+        stock_img[vb_off : vb_off + 4] = b"AVB0"
+        struct.pack_into(">4sIIQQQQ", stock_img, total_img_sz - 64, b"AVBf", 1, 0, len(stock_body), vb_off, 2048, 0)
+        stock_path = tmp / "stock_boot_b.img"
+        stock_path.write_bytes(bytes(stock_img))
+
+        # Build synthetic 3 MiB SILICIUM_UEFI.fd (_FVH + 256 KiB 0xFF free tail)
+        fd = bytearray(b"\xff" * 0x300000)
+        fd[0x28:0x2C] = b"_FVH"
+        fd[0x1000:0x280000] = b"\xAA" * (0x280000 - 0x1000)
+        fd_path = tmp / "SILICIUM_UEFI_DUALBOOT_v10.fd"
+        fd_path.write_bytes(bytes(fd))
+
+        # Build synthetic DualBoot v10 boot.img matching build_dualboot_boot_img.py layout
+        shim = bytearray(0x1000)
+        struct.pack_into("<IIQQQ", shim, 0x00, 0x10000001, 0x1400000E, 0, 0x400000 + 0x20000, 0x0A)
+        shim[0x38:0x3C] = b"ARM\x64"
+        shim[0x200:0x209] = b"[DB_SHIM]"
+        shim[0x210:0x218] = struct.pack("<Q", 0x395646484244584E)  # NXDBHFV9
+        blob = bytearray(0x400000 + len(kern))
+        blob[0:0x1000] = shim
+        blob[0x1000 : 0x1000 + len(fd)] = fd
+        blob[0x400000 : 0x400000 + len(kern)] = kern
+        db_gz = gzip.compress(bytes(blob), compresslevel=1, mtime=0)
+        hdr_d = struct.pack("<8s9I1536sI", b"ANDROID!", len(db_gz), len(ramdisk), 0x1E000100, 1584, 0, 0, 0, 0, 4, b"", 0)
+        db_body = bytearray(hdr_d.ljust(4096, b"\x00"))
+        db_body += db_gz + b"\x00" * ((4096 - len(db_gz) % 4096) % 4096)
+        db_body += ramdisk + b"\x00" * ((4096 - len(ramdisk) % 4096) % 4096)
+        db_img = bytearray(stock_img)
+        db_img[0:vb_off] = b"\x00" * vb_off
+        db_img[0 : len(db_body)] = db_body
+        db_path = tmp / "dualboot_v10_boot.img"
+        db_path.write_bytes(bytes(db_img))
+
+        # Build synthetic wrapped DBGC ramoops binary (direct-Android PASS)
+        direct_log = (
+            b"\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            b"[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=0 ok=0 batt=86%(4130mV) chg=0 direct=1\n"
+            b"[DualBoot-Diag] ro=1 dbgc=1 size=1200 prev=0 sev=NONE kind=CLEAN a_try0=1 shim=?/U\n"
+            b"[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=48 fdt=v17(871741B) kern=ARM64(flags=0xa,img=0x22d0000) initrd=40MB gicd=0x16000000 gicr=0x16080000 sp=0xa764b000\n"
+            b"[DualBoot-v10] Direct Android handoff: src=0xa8400000->0xa8000000 copy=35904000 span=0x22d0000 fdt=0xab000000 tramp=0xa75fe000\n"
+        )
+        cap = 4096 - 12
+        ring = bytearray(4096)
+        start_off = cap - 90
+        for i, b in enumerate(direct_log):
+            ring[12 + ((start_off + i) % cap)] = b
+        struct.pack_into("<4sII", ring, 0, b"DBGC", (start_off + len(direct_log)) % cap, len(direct_log))
+        ramoops_path = tmp / "ramoops_direct.bin"
+        ramoops_path.write_bytes(bytes(ring))
+        json_out = tmp / "verdict.json"
+
+        # 1. Full offline PASS (image + FD + stock-boot + wrapped DBGC + GPT safety)
+        r = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(db_path),
+                "--uefi-fd", str(fd_path),
+                "--stock-boot", str(stock_path),
+                "--ramoops-bin", str(ramoops_path),
+                "--expect-outcome", "direct-android",
+                "--json-out", str(json_out),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r.stdout
+        v = json.loads(json_out.read_text(encoding="utf-8"))
+        assert v["ok"] is True
+        assert v["image_audit"]["stock_match"]["kernel_match"] is True
+        assert v["image_audit"]["stock_match"]["avb_match"] is True
+        assert v["safety_audit"]["gpt_single_trial_sim"]["refused_unsafe_boot_b"] is True
+        assert v["log_audit"]["direct_handoff"] is True and v["log_audit"]["diag"]["ro"] == 1
+
+        # 2. Panic-badge recovery boot log PASS
+        panic_log = tmp / "panic_badge.log"
+        panic_log.write_text(
+            "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            "== PANIC: AMFI: No PMGR? ==\n"
+            "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=82%(4100mV) chg=1 direct=1\n"
+            '[DualBoot-Diag] ro=1 dbgc=1 size=9000 prev=4000 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary="AMFI: No PMGR?"\n',
+            encoding="utf-8",
+        )
+        r2 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--serial-log", str(panic_log),
+                "--expect-outcome", "panic-badge",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r2.stdout
+
+        # 3. Negative test: corrupted embedded kernel vs --stock-boot MUST fail
+        bad_blob = bytearray(blob)
+        bad_blob[0x400105] ^= 0xFF
+        bad_gz = gzip.compress(bytes(bad_blob), compresslevel=1, mtime=0)
+        hdr_b = struct.pack("<8s9I1536sI", b"ANDROID!", len(bad_gz), len(ramdisk), 0x1E000100, 1584, 0, 0, 0, 0, 4, b"", 0)
+        bad_body = bytearray(hdr_b.ljust(4096, b"\x00"))
+        bad_body += bad_gz + b"\x00" * ((4096 - len(bad_gz) % 4096) % 4096)
+        bad_body += ramdisk + b"\x00" * ((4096 - len(ramdisk) % 4096) % 4096)
+        bad_img = bytearray(stock_img)
+        bad_img[0:vb_off] = b"\x00" * vb_off
+        bad_img[0 : len(bad_body)] = bad_body
+        bad_path = tmp / "corrupt_boot.img"
+        bad_path.write_bytes(bytes(bad_img))
+        r3 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--image", str(bad_path),
+                "--stock-boot", str(stock_path),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r3.returncode != 0, "Corrupted embedded GKI kernel should fail!"
+
+        # 4. Negative test: --live without --confirm-slot-a-live MUST refuse (zero ADB)
+        r4 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--live",
+                "--repo-root", str(repo),
+                "--image", str(db_path),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r4.returncode != 0 and "--confirm-slot-a-live" in r4.stderr
+
+    print("[PASS] verify_v10_slot_a.py offline image/FD/stock/DBGC/panic-badge/negative & live-refusal tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -578,7 +884,10 @@ def main() -> int:
         )
         subprocess.run([str(test_bin)], check=True)
 
-    # 2. Run v9 regression suite (covers BootShim, DirectAndroidHandoff, checksum avalanche, overlap copy)
+    # 2. Host unit tests for verify_v10_slot_a.py (offline image/DBGC/log/GPT/safety refusal)
+    test_verify_v10_slot_a_script(repo)
+
+    # 3. Run v9 regression suite (covers BootShim, DirectAndroidHandoff, checksum avalanche, overlap copy)
     v9_cmd = ["python3", str(repo / "dualboot" / "tests" / "test_dualboot_v9_host.py"), "--repo-root", str(repo)]
     if args.uefi_obj_dir:
         v9_cmd += ["--uefi-obj-dir", str(args.uefi_obj_dir)]
@@ -586,7 +895,7 @@ def main() -> int:
         v9_cmd += ["--bds-efi", str(args.bds_efi)]
     subprocess.run(v9_cmd, check=True)
 
-    # 3. Extra check on linked BdsDxe.efi for v10 log tag & FP_ARITH=0
+    # 4. Extra check on linked BdsDxe.efi for v10 log tag, zero-write diag badge & FP_ARITH=0
     if args.bds_efi:
         fp_cnt, _ = check_fp_arith_zero(objdump, [args.bds_efi])
         assert fp_cnt == 0, f"FP_ARITH={fp_cnt} in {args.bds_efi}!"
@@ -594,7 +903,9 @@ def main() -> int:
         assert b"[DualBoot-v10]" in raw, "Missing [DualBoot-v10] tag in linked BdsDxe.efi!"
         assert b"Pre-jump verify PASS" in raw, "Missing v10 pre-jump self-verify log in BdsDxe.efi!"
         assert b"Safe Android (Warm)" in raw, "Missing Safe Android (Warm) entry in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], pre-jump verify, Safe Android, FP_ARITH=0")
+        assert b"[DualBoot-Diag] ro=1" in raw, "Missing zero-write [DualBoot-Diag] serial summary in BdsDxe.efi!"
+        assert b"XNU PANIC (A TRY=0)" in raw, "Missing XNU panic/tries==0 diagnostic badge in BdsDxe.efi!"
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], panic badge, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0

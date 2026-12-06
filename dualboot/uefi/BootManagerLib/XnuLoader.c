@@ -1561,6 +1561,32 @@ STATIC BOOLEAN CheckBootEntrySafeTrigger (IN OUT VISOR_UI_CTX *Ui, IN INT32 MaxC
   }
 }
 
+STATIC BOOLEAN ProbeRamoopsDiagRo (OUT DUALBOOT_DIAG_SUMMARY *DiagOut) {
+  if (DiagOut == NULL) return FALSE;
+  ZeroMem (DiagOut, sizeof (*DiagOut));
+  DiagOut->LastShimAct = '?';
+  DiagOut->PrevShimAct = '?';
+
+  /* Strictly zero-write read-only check on Ramoops (0xE4A00000..0xE4C00000, UNCACHED Reserv) */
+  if (!NxPaMapped (DUALBOOT_RAMOOPS_PA) ||
+      !NxPaMapped (DUALBOOT_RAMOOPS_PA + (UINT64)DUALBOOT_RAMOOPS_SIZE - 4096ULL)) {
+    return FALSE;
+  }
+
+  UINT8 *Scratch = (UINT8 *)AllocatePool (DUALBOOT_RAMOOPS_SCAN_MAX);
+  if (Scratch == NULL) return FALSE;
+
+  BOOLEAN Ok = DualBootScanRamoopsRingRo (
+                 (CONST UINT8 *)(UINTN)DUALBOOT_RAMOOPS_PA,
+                 (UINT64)DUALBOOT_RAMOOPS_SIZE,
+                 Scratch,
+                 DUALBOOT_RAMOOPS_SCAN_MAX,
+                 DiagOut
+                 );
+  FreePool (Scratch);
+  return Ok;
+}
+
 VOID XnuLoaderMain (VOID) {
   UINT32 *Fb     = (UINT32 *)(UINTN)FALLBACK_FB_BASE;
   UINT32  Width  = FALLBACK_FB_WIDTH;
@@ -1576,12 +1602,15 @@ VOID XnuLoaderMain (VOID) {
     Stride = Gop->Mode->Info->PixelsPerScanLine;
   }
 
-  /* 0. Zero-UFS instant telemetry: handoff header, SMEM battery %, RO SPMI CHGR, FDT/BOOTCONFIG slot */
+  /* 0. Zero-UFS instant telemetry + zero-write RAMOOPS panic scan (BEFORE any LogRaw!) */
   DUALBOOT_TELEMETRY Telem;
   ZeroMem (&Telem, sizeof (Telem));
   Telem.BattSocPct = -1;
   Telem.BattMv     = -1;
   Telem.ActiveSlot = '?';
+
+  DUALBOOT_DIAG_SUMMARY Diag;
+  (VOID)ProbeRamoopsDiagRo (&Diag);
 
   DUALBOOT_HANDOFF HProbe;
   ZeroMem (&HProbe, sizeof (HProbe));
@@ -1595,6 +1624,7 @@ VOID XnuLoaderMain (VOID) {
   Telem.BattValid = ReadSmemBatteryInfo (&Telem.BattSocPct, &Telem.BattMv);
   ProbeSpmiObserverRo ();
   Telem.ChgrProbed = ReadChgrStateRo (&Telem.ChgrState);
+  DualBootFinalizeDiagSummary (&Diag, &Telem, NULL);
 
   CHAR8 PillBuf[96];
   DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
@@ -1605,6 +1635,7 @@ VOID XnuLoaderMain (VOID) {
   VISOR_UI_CTX Ui;
   VisorUiInit (&Ui, Fb, Width, Height, Stride, TRUE, PreSub);
   VisorUiSetTelemetry (&Ui, PillBuf, AndroidSub, PreSub, FALSE);
+  VisorUiSetDiagBadge (&Ui, Diag.Severity, Diag.BadgeText, FALSE);
 
   EFI_INPUT_KEY DummyKey;
   while (PollKeyRaw (&DummyKey)) {}
@@ -1633,7 +1664,8 @@ VOID XnuLoaderMain (VOID) {
 
   /* 4. Fast read-only LUN 4 GPT slot/retry probe (with immediate UFSHCI + SMMU restore!) */
   DUALBOOT_GPT_SLOT_META SlotMeta;
-  if (NxUfsProbeSlotMeta (&SlotMeta) && SlotMeta.Valid) {
+  BOOLEAN HaveSlotMeta = NxUfsProbeSlotMeta (&SlotMeta) && SlotMeta.Valid;
+  if (HaveSlotMeta) {
     if (Telem.ActiveSlot == '?') {
       if (SlotMeta.SlotA.Active && !SlotMeta.SlotB.Active)      Telem.ActiveSlot = 'A';
       else if (SlotMeta.SlotB.Active && !SlotMeta.SlotA.Active) Telem.ActiveSlot = 'B';
@@ -1647,6 +1679,8 @@ VOID XnuLoaderMain (VOID) {
     }
     Telem.BootBSafe = SlotMeta.SlotB.Present && SlotMeta.SlotB.Successful && !SlotMeta.SlotB.Unbootable;
     DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
+    DualBootFinalizeDiagSummary (&Diag, &Telem, &SlotMeta);
+    VisorUiSetDiagBadge (&Ui, Diag.Severity, Diag.BadgeText, FALSE);
     VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
   }
 
@@ -1658,6 +1692,9 @@ VOID XnuLoaderMain (VOID) {
           Telem.ActiveSlot, (UINT32)Telem.SlotTries, Telem.SlotSuccessful ? 1 : 0,
           Telem.BattSocPct, Telem.BattMv, Telem.ChgrProbed ? (UINT32)Telem.ChgrState : 99U,
           Telem.DirectReady ? 1 : 0);
+  if (Diag.SerialLine[0] != 0) {
+    LogRaw ("%a\r\n", Diag.SerialLine);
+  }
 
   UINT64 Freq = READ_SYSREG (CNTFRQ_EL0);
   if (Freq == 0ULL) Freq = 19200000ULL;

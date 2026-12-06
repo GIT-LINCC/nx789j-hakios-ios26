@@ -126,9 +126,9 @@ STATIC CONST M3_PALETTE mPalPurple = {
 #define APPLE_TITANIUM          ((VCOL){ 0xE5, 0xE5, 0xEA })
 #define M3_ERROR_RED            ((VCOL){ 0xFF, 0xB4, 0xAB })
 
-/* Status & Telemetry band geometry for <0.2ms 120Hz partial updates */
+/* Status & Telemetry/Diagnostic band geometry for <0.25ms 120Hz partial updates */
 #define TELEM_BAND_Y0           540
-#define TELEM_BAND_Y1           612
+#define TELEM_BAND_Y1           684
 #define TELEM_BAND_H            (TELEM_BAND_Y1 - TELEM_BAND_Y0)
 #define STATUS_BAND_Y0          2056
 #define STATUS_BAND_Y1          2218
@@ -1091,6 +1091,41 @@ STATIC VOID DrawTelemetryPill (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Page, UINT
   }
 }
 
+STATIC VOID DrawDiagBadge (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Page, UINT32 Sel, INT32 Py) {
+  if (Ctx->DiagSeverity == 0U || Ctx->DiagBadge[0] == 0) return;
+  UINT32 W = Ctx->Width, H = Ctx->Height;
+  INT32  MaxPw = (INT32)W - 120;
+  INT32  MaxTw = MaxPw - 76;
+  CHAR8  Fit[96];
+  AsciiStrCpyS (Fit, sizeof (Fit), Ctx->DiagBadge);
+  UINTN  Len = AsciiStrLen (Fit);
+  while (Len > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 19) > MaxTw) {
+    Len--;
+    Fit[Len] = 0;
+    if (Len >= 3U) {
+      Fit[Len - 3U] = '.';
+      Fit[Len - 2U] = '.';
+      Fit[Len - 1U] = '.';
+    }
+  }
+  UINTN Tw = TextWidthPx (&gVisorFontMono, Fit, 19);
+  INT32 Pw = (INT32)Tw + 76;
+  if (Pw > MaxPw) Pw = MaxPw;
+  INT32 Px = ((INT32)W - Pw) / 2;
+  INT32 Ph = 46;
+
+  BOOLEAN IsPanic = (Ctx->DiagSeverity >= 2U);
+  BOOLEAN IsApple = (Page == VISOR_PAGE_MAIN && Sel == 1U);
+  VCOL BgCol  = IsPanic ? (VCOL){ 0x46, 0x13, 0x16 } : (VCOL){ 0x3C, 0x2B, 0x0A };
+  VCOL BdCol  = IsPanic ? (VCOL){ 0xFF, 0x6B, 0x62 } : (VCOL){ 0xF5, 0xC4, 0x51 };
+  VCOL TxtCol = IsPanic ? (VCOL){ 0xFF, 0xDA, 0xD6 } : (VCOL){ 0xFF, 0xE5, 0xA8 };
+
+  FillRoundRectBuf   (Buf, W, H, Px, Py, Pw, Ph, 23, BgCol, IsApple ? 210 : 242);
+  StrokeRoundRectBuf (Buf, W, H, Px, Py, Pw, Ph, 23, IsApple ? 1 : 2, BdCol, IsApple ? 195 : 225);
+  FillCircleBuf      (Buf, W, H, Px + 26, Py + Ph / 2, 6, BdCol, 255);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, Fit, Px + 24, Pw - 32, Py + 13, TxtCol, 19, 250);
+}
+
 /* Page 0 ("Startup Options") in Material Design 3 Dark Tonal (Sel = 0 Android, 2 Power Off, 3 Other Modes) */
 STATIC VOID BuildPageMainM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
   UINT32 W = Ctx->Width, H = Ctx->Height;
@@ -2033,7 +2068,8 @@ VisorUiRender (
   if (Page == VISOR_PAGE_MAIN && Ctx->TelemBgBuf != NULL && TELEM_BAND_Y1 <= (INT32)Ctx->Height) {
     CopyMem (Ctx->TelemBgBuf, Ctx->TargetBuf + (UINTN)TELEM_BAND_Y0 * Ctx->Width,
              (UINTN)TELEM_BAND_H * Ctx->Width * sizeof (UINT32));
-    DrawTelemetryPill (Ctx, Ctx->TargetBuf, Page, Sel, 552);
+    DrawTelemetryPill (Ctx, Ctx->TargetBuf, Page, Sel, 548);
+    DrawDiagBadge     (Ctx, Ctx->TargetBuf, Page, Sel, 612);
   }
   DrawDynamicStatus (Ctx, Ctx->TargetBuf, Page, Sel, CountdownMs, MaxCountdownMs, StatusOverride, ProgressPct);
 
@@ -2088,6 +2124,40 @@ VisorUiUpdateStatus (
   }
 }
 
+STATIC VOID
+RepaintTelemetryAndDiagBand (
+  IN OUT VISOR_UI_CTX  *Ctx
+  )
+{
+  if (Ctx == NULL || !Ctx->FirstFrameDone || Ctx->CurrentPage != VISOR_PAGE_MAIN ||
+      Ctx->BackBuf == NULL || Ctx->TelemBgBuf == NULL || TELEM_BAND_Y1 > (INT32)Ctx->Height) {
+    return;
+  }
+
+  INT32 Y0 = TELEM_BAND_Y0, Y1 = TELEM_BAND_Y1;
+  CopyMem (Ctx->BackBuf + (UINTN)Y0 * Ctx->Width, Ctx->TelemBgBuf,
+           (UINTN)(Y1 - Y0) * Ctx->Width * sizeof (UINT32));
+  DrawTelemetryPill (Ctx, Ctx->BackBuf, Ctx->CurrentPage, Ctx->CurrentSel, 548);
+  DrawDiagBadge     (Ctx, Ctx->BackBuf, Ctx->CurrentPage, Ctx->CurrentSel, 612);
+
+  if (Ctx->Dpu.Ready) {
+    INT32 Next = 0;
+    UINT32 *Dst = DpuAcquireBack (Ctx, &Next);
+    CopyRowsToScanout (Dst, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
+    DpuFlipBuffer (Ctx, Next);
+
+    INT32 Other = 0;
+    UINT32 *OtherDst = DpuAcquireBack (Ctx, &Other);
+    CopyRowsToScanout (OtherDst, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
+    if (Ctx->Dpu.BufIsWc) __asm__ volatile ("dsb sy" ::: "memory");
+    else WriteBackDataCacheRange (OtherDst + (UINTN)Y0 * Ctx->Stride,
+                                  (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
+  } else {
+    CopyRowsToScanout (Ctx->Fb, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
+    WriteBackDataCacheRange (Ctx->Fb + (UINTN)Y0 * Ctx->Stride, (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
+  }
+}
+
 VOID
 VisorUiSetTelemetry (
   IN OUT VISOR_UI_CTX  *Ctx,
@@ -2109,31 +2179,28 @@ VisorUiSetTelemetry (
     AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), IosSub);
     Ctx->SceneIosBuilt = FALSE;
   }
-  if (!LiveRepaint || !Ctx->FirstFrameDone || Ctx->CurrentPage != VISOR_PAGE_MAIN ||
-      Ctx->BackBuf == NULL || Ctx->TelemBgBuf == NULL || TELEM_BAND_Y1 > (INT32)Ctx->Height) {
-    return;
+  if (LiveRepaint) {
+    RepaintTelemetryAndDiagBand (Ctx);
   }
+}
 
-  INT32 Y0 = TELEM_BAND_Y0, Y1 = TELEM_BAND_Y1;
-  CopyMem (Ctx->BackBuf + (UINTN)Y0 * Ctx->Width, Ctx->TelemBgBuf,
-           (UINTN)(Y1 - Y0) * Ctx->Width * sizeof (UINT32));
-  DrawTelemetryPill (Ctx, Ctx->BackBuf, Ctx->CurrentPage, Ctx->CurrentSel, 552);
-
-  if (Ctx->Dpu.Ready) {
-    INT32 Next = 0;
-    UINT32 *Dst = DpuAcquireBack (Ctx, &Next);
-    CopyRowsToScanout (Dst, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
-    DpuFlipBuffer (Ctx, Next);
-
-    INT32 Other = 0;
-    UINT32 *OtherDst = DpuAcquireBack (Ctx, &Other);
-    CopyRowsToScanout (OtherDst, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
-    if (Ctx->Dpu.BufIsWc) __asm__ volatile ("dsb sy" ::: "memory");
-    else WriteBackDataCacheRange (OtherDst + (UINTN)Y0 * Ctx->Stride,
-                                  (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
+VOID
+VisorUiSetDiagBadge (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     UINT8         Severity,
+  IN     CONST CHAR8   *BadgeText OPTIONAL,
+  IN     BOOLEAN       LiveRepaint
+  )
+{
+  if (Ctx == NULL) return;
+  Ctx->DiagSeverity = Severity;
+  if (Severity == 0U || BadgeText == NULL || BadgeText[0] == 0) {
+    Ctx->DiagBadge[0] = 0;
   } else {
-    CopyRowsToScanout (Ctx->Fb, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
-    WriteBackDataCacheRange (Ctx->Fb + (UINTN)Y0 * Ctx->Stride, (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
+    AsciiStrCpyS (Ctx->DiagBadge, sizeof (Ctx->DiagBadge), BadgeText);
+  }
+  if (LiveRepaint) {
+    RepaintTelemetryAndDiagBand (Ctx);
   }
 }
 
