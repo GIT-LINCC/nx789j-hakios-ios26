@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import hashlib
 import html
 import io
 import json
@@ -50,6 +51,7 @@ import verify_cam_live as vcl  # noqa: E402
 FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
 FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
 FLEET_TREND_SCHEMA = "nx789j.fleet.trend.v1"
+FLEET_BUNDLE_SCHEMA = "nx789j.fleet.bundle.v1"
 
 SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
@@ -1870,6 +1872,166 @@ def render_fleet_trend_html(
     )
 
 
+# ---------------------------------------------------------------------------
+# One-Shot Morning Archive Bundle Exporter (--export-bundle DIR)
+# ---------------------------------------------------------------------------
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_bundle_checksums(bundle_dir: pathlib.Path) -> Tuple[bool, List[str]]:
+    """Verify every line of `SHA256SUMS.txt` inside `bundle_dir`."""
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if not sums_path.is_file():
+        return False, ["MISSING_SHA256SUMS_TXT"]
+    errors: List[str] = []
+    lines = [ln for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines:
+        return False, ["EMPTY_SHA256SUMS_TXT"]
+    for ln in lines:
+        parts = ln.split("  ", 1)
+        if len(parts) != 2:
+            errors.append(f"MALFORMED_LINE:{ln[:60]}")
+            continue
+        expected_hex, rel_path = parts[0].strip().lower(), parts[1].strip()
+        target = bundle_dir / rel_path
+        if not target.is_file():
+            errors.append(f"MISSING_FILE:{rel_path}")
+            continue
+        actual_hex = _sha256_bytes(target.read_bytes())
+        if actual_hex != expected_hex:
+            errors.append(f"SHA256_MISMATCH:{rel_path}")
+    return len(errors) == 0, errors
+
+
+def export_morning_bundle(
+    fleet: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    wave_name: Optional[str] = None,
+    history_dir: Optional[pathlib.Path] = None,
+    prev_fleet_path: Optional[pathlib.Path] = None,
+    title: str = "NX789J Overnight Master Fleet Dashboard",
+    max_parity_drop: float = 0.25,
+) -> Dict[str, Any]:
+    """Export one-shot morning bundle: fleet summary + regression diff + trend ledger + SHA256SUMS.txt."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    hist_dir = history_dir if history_dir is not None else (bundle_dir / "history")
+    hist_dir.mkdir(parents=True, exist_ok=True)
+
+    fleet_obj = dict(fleet)
+    wave_id = str(wave_name or fleet_obj.get("wave_name") or "latest").strip() or "latest"
+    fleet_obj["wave_name"] = wave_id
+    safe_wave = re.sub(r"[^a-zA-Z0-9._-]+", "_", wave_id).strip("_") or "latest"
+
+    # 1. Master fleet summary triad (HTML / MD / JSON)
+    (bundle_dir / "fleet_summary.json").write_text(
+        json.dumps(fleet_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_summary.md").write_text(
+        render_fleet_markdown(fleet_obj, title=title), encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_dashboard.html").write_text(
+        render_fleet_html(fleet_obj, title=title), encoding="utf-8", newline="\n"
+    )
+
+    # 2. Load prior history snapshots (excluding current wave_id for idempotent reruns) & archive current snapshot
+    prior_snaps = [(lbl, obj) for lbl, obj in discover_fleet_snapshots(hist_dir) if lbl != wave_id]
+    hist_snap_path = hist_dir / f"{safe_wave}.json"
+    hist_snap_path.write_text(
+        json.dumps(fleet_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
+
+    # 3. Cross-wave regression diff (--prev-fleet or automatic latest prior snapshot in history_dir)
+    diff_obj: Optional[Dict[str, Any]] = None
+    prev_label: Optional[str] = None
+    prev_obj: Optional[Dict[str, Any]] = None
+    if prev_fleet_path is not None and prev_fleet_path.is_file():
+        prev_obj = json.loads(prev_fleet_path.read_text(encoding="utf-8"))
+        prev_label = str(prev_obj.get("wave_name") or prev_fleet_path.stem)
+    elif prior_snaps:
+        prev_label, prev_obj = prior_snaps[-1]
+
+    if prev_obj is not None:
+        diff_obj = compare_fleet_summaries(prev_obj, fleet_obj, max_parity_drop=max_parity_drop)
+        diff_title = f"NX789J Cross-Wave Fleet Regression Diff ({prev_label} -> {wave_id})"
+        (bundle_dir / "fleet_diff.json").write_text(
+            json.dumps(diff_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
+        (bundle_dir / "fleet_diff.md").write_text(
+            render_fleet_diff_markdown(diff_obj, title=diff_title), encoding="utf-8", newline="\n"
+        )
+        (bundle_dir / "fleet_diff.html").write_text(
+            render_fleet_diff_html(diff_obj, title=diff_title), encoding="utf-8", newline="\n"
+        )
+
+    # 4. Multi-wave evolution trend ledger (all prior waves + current wave in natural wave order)
+    all_waves = list(prior_snaps)
+    if prev_obj is not None and prev_label and all(lbl != prev_label for lbl, _ in all_waves):
+        all_waves.append((prev_label, prev_obj))
+    all_waves.append((wave_id, fleet_obj))
+    all_waves.sort(key=lambda item: _natural_wave_sort_key(item[0]))
+
+    trend_obj = build_fleet_trend_ledger(all_waves, max_parity_drop=max_parity_drop)
+    trend_title = f"NX789J Multi-Wave Fleet Evolution Dashboard ({wave_id})"
+    (bundle_dir / "fleet_trend.json").write_text(
+        json.dumps(trend_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_trend.md").write_text(
+        render_fleet_trend_markdown(trend_obj, title=trend_title), encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_trend.html").write_text(
+        render_fleet_trend_html(trend_obj, title=trend_title), encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_trend.csv").write_text(
+        format_fleet_trend_csv(trend_obj), encoding="utf-8", newline="\n"
+    )
+
+    # 5. Assemble bundle_manifest.json & standard GNU SHA256SUMS.txt
+    overall_pass = bool(
+        fleet_obj.get("overall_pass")
+        and trend_obj.get("overall_pass")
+        and (diff_obj["overall_pass"] if diff_obj is not None else True)
+    )
+    artifacts: List[Dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    manifest: Dict[str, Any] = {
+        "schema": FLEET_BUNDLE_SCHEMA,
+        "readonly": True,
+        "wave_name": wave_id,
+        "prev_wave": prev_label,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "fleet_verdict": fleet_obj.get("verdict"),
+        "diff_verdict": diff_obj.get("verdict") if diff_obj is not None else None,
+        "trend_verdict": trend_obj.get("verdict"),
+        "waves_in_trend": trend_obj.get("total_waves", 0),
+        "latest_assertions_passed": trend_obj.get("latest_assertions_passed", 0),
+        "subsystems_pass": fleet_obj.get("counts", {}).get("subsystems_pass", 0),
+        "subsystems_total": fleet_obj.get("counts", {}).get("subsystems_total", 0),
+        "safety_invariants_ok": bool(fleet_obj.get("safety_invariants_ok", False)),
+        "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
+        "artifacts": artifacts,
+    }
+    man_path = bundle_dir / "bundle_manifest.json"
+    man_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    man_path.write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_text = "".join(f"{h}  {p}\n" for p, h in sum_entries)
+    (bundle_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8", newline="\n")
+    return manifest
+
+
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
     """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
     cam_live = vcl.run_offline_suite("post-capture")
@@ -2016,6 +2178,28 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     checks["multi_wave_fleet_trend_and_xss"] = "PASS" if tr_ok else "FAIL"
     ok = ok and tr_ok
 
+    # One-shot morning bundle + SHA256SUMS.txt verification
+    with tempfile.TemporaryDirectory(prefix="fleet_fix_bundle_") as td:
+        bdir = pathlib.Path(td) / "morning"
+        export_morning_bundle(w1_base, bdir, wave_name="v58-wave1")
+        man2 = export_morning_bundle(w2_grow, bdir, wave_name="v58-wave2")
+        sums_ok, sums_err = verify_bundle_checksums(bdir)
+        b_ok = (
+            man2["schema"] == FLEET_BUNDLE_SCHEMA
+            and man2["overall_pass"] is True
+            and man2["diff_verdict"] == "PASS"
+            and man2["waves_in_trend"] == 2
+            and sums_ok
+            and not sums_err
+            and (bdir / "fleet_dashboard.html").is_file()
+            and (bdir / "fleet_diff.html").is_file()
+            and (bdir / "fleet_trend.html").is_file()
+            and (bdir / "fleet_trend.csv").is_file()
+            and (bdir / "SHA256SUMS.txt").is_file()
+        )
+    checks["morning_bundle_export_and_sha256"] = "PASS" if b_ok else "FAIL"
+    ok = ok and b_ok
+
     return {
         "schema": FLEET_SCHEMA,
         "readonly": True,
@@ -2082,6 +2266,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--triage-log", type=pathlib.Path, help="Optional camera log for correlated triage")
     ap.add_argument("--scene", default=None, help="Optional scene filter for camera trend chart")
     ap.add_argument("--title", default="NX789J Overnight Master Fleet Dashboard", help="Dashboard title")
+    ap.add_argument("--wave-name", default=None, help="Wave identifier for fleet summary & --export-bundle (e.g. v58-wave22)")
+    ap.add_argument("--export-bundle", type=pathlib.Path, default=None, help="One-shot morning archive dir (fleet + diff + trend HTML/MD/CSV/JSON + SHA256SUMS.txt)")
+    ap.add_argument("--history-dir", type=pathlib.Path, default=None, help="Snapshot history directory for --export-bundle (default: <bundle-dir>/history)")
+    ap.add_argument("--prev-fleet", type=pathlib.Path, default=None, help="Optional baseline nx789j.fleet.dashboard.v1 JSON for --export-bundle regression diff")
     ap.add_argument("--html-out", type=pathlib.Path, help="Write single-file offline HTML5 fleet dashboard")
     ap.add_argument("--md-out", type=pathlib.Path, help="Write Markdown executive summary")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
@@ -2178,6 +2366,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
     fleet = build_fleet_summary(inputs, log_text=log_txt, scene_filter=args.scene)
+    if args.wave_name:
+        fleet["wave_name"] = args.wave_name
     if ci_runs:
         fleet["offline_ci_runs"] = ci_runs
     if live_runs:
@@ -2196,9 +2386,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.html_out.write_text(html_doc, encoding="utf-8", newline="\n")
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(fleet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        args.json_out.write_text(json.dumps(fleet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
 
-    if args.fail_on_regression and not fleet["overall_pass"]:
+    bundle_ok = True
+    if args.export_bundle:
+        man = export_morning_bundle(
+            fleet=fleet,
+            bundle_dir=args.export_bundle,
+            wave_name=args.wave_name,
+            history_dir=args.history_dir,
+            prev_fleet_path=args.prev_fleet,
+            title=args.title,
+            max_parity_drop=args.max_parity_drop,
+        )
+        bundle_ok = bool(man["overall_pass"])
+        print(
+            f"MORNING_BUNDLE_EXPORTED: {args.export_bundle} "
+            f"(wave={man['wave_name']}, verdict={man['verdict']}, waves={man['waves_in_trend']}, "
+            f"artifacts={man['artifact_count']}, diff={man['diff_verdict']})"
+        )
+
+    if args.fail_on_regression and (not fleet["overall_pass"] or not bundle_ok):
         return 2
     return 0
 

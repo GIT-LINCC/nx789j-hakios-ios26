@@ -4264,6 +4264,8 @@ def build_dashboard_bundle(
                 latest_portrait = obj["portrait"]
             if isinstance(obj.get("raw_audit"), dict):
                 latest_raw = obj["raw_audit"]
+            if isinstance(obj.get("exif_audit"), dict):
+                latest_exif = obj["exif_audit"]
             continue
         if "scenes" in obj or "samples" in obj:
             trend_entries.append((tag, obj))

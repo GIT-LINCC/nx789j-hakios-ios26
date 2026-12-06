@@ -120,11 +120,15 @@ def run_wave_pipeline(
     video_path: Optional[pathlib.Path] = None,
     video_mode: str = "standard",
     live_verify_json: Optional[pathlib.Path] = None,
+    exif_audit: bool = False,
+    require_p3: bool = False,
+    expect_lens: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute the full automated wave evaluation & verdict pipeline."""
     out_dir.mkdir(parents=True, exist_ok=True)
     buckets = discover_wave_captures(wave_dir)
     selected: Dict[str, pathlib.Path] = {k: v[-1] for k, v in buckets.items() if v}
+    do_exif = bool(exif_audit or require_p3 or expect_lens)
 
     verdict: Dict[str, Any] = {
         "wave_name": wave_name,
@@ -132,6 +136,7 @@ def run_wave_pipeline(
         "selected_captures": {k: str(v) for k, v in selected.items()},
         "telemetry_log": None,
         "eval_1x": None,
+        "exif_audit": None,
         "regression_diff": None,
         "multicam": None,
         "blind_package": None,
@@ -157,7 +162,21 @@ def run_wave_pipeline(
             f"`CrashMarkers={tinfo['crash_markers']}`, `ISO={tinfo['iso_range']}`, `ADRC={tinfo['adrc_range']}`"
         )
 
-    # 2. 1x Main reference parity + optional --blind-out + optional --compare regression diff
+    # 2. Optional EXIF & Display P3 metadata completeness audit across selected captures
+    if do_exif and selected:
+        exif_targets = [selected[k] for k in ("0.5x", "1x", "2x", "udc") if k in selected]
+        exif_rep = iq.evaluate_exif_audit(exif_targets, require_p3=require_p3, expect_lens=expect_lens)
+        (out_dir / "exif_audit.json").write_text(
+            json.dumps(exif_rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
+        verdict["exif_audit"] = exif_rep
+        md_sections.append(iq.format_exif_audit_markdown(exif_rep))
+        if not exif_rep["overall_pass"]:
+            verdict["gate_failures"].append(
+                f"EXIF_AUDIT_FAIL({exif_rep['failed_count']}/{exif_rep['file_count']} failed, score={exif_rep['mean_exif_score_10']:.2f})"
+            )
+
+    # 3. 1x Main reference parity + optional --blind-out + optional --compare regression diff
     eval_1x_path = out_dir / "eval_1x.json"
     if "1x" in selected and ref_1x is not None and ref_1x.exists():
         blind_dir = (out_dir / "blind_audit") if make_blind else None
@@ -175,16 +194,25 @@ def run_wave_pipeline(
             "samples": [iq.asdict(m) for m in mlist],
             "blind_package": binfo,
         }
-        eval_1x_path.write_text(json.dumps(e1x_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        eval_1x_path.write_text(
+            json.dumps(e1x_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+        )
         verdict["eval_1x"] = e1x_payload
         verdict["blind_package"] = binfo
         md_sections.append("### 1x Main Parity vs Android Stock\n" + iq.format_markdown_table(mlist, "AndroidStock_1x"))
 
         if baseline_json is not None and baseline_json.exists():
             base_payload = json.loads(baseline_json.read_text(encoding="utf-8"))
-            diff = iq.compare_reports(base_payload, e1x_payload)
+            diff = iq.compare_reports(
+                base_payload,
+                e1x_payload,
+                exif_audit=do_exif,
+                require_p3=require_p3,
+                expect_lens=expect_lens,
+                cand_exif_payload=verdict.get("exif_audit"),
+            )
             (out_dir / "regression_diff.json").write_text(
-                json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
             )
             verdict["regression_diff"] = diff
             md_sections.append(iq.format_compare_markdown(diff))
@@ -246,15 +274,17 @@ def run_wave_pipeline(
     md_sections.insert(1, f"**Verdict**: {banner}\n- Selected lenses: `{verdict['selected_captures']}`")
     md_text = "\n\n".join(md_sections) + "\n"
 
-    (out_dir / "wave_verdict.md").write_text(md_text, encoding="utf-8")
+    (out_dir / "wave_verdict.md").write_text(md_text, encoding="utf-8", newline="\n")
     (out_dir / "wave_verdict.json").write_text(
-        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
     )
 
     # 6. Single-file offline HTML morning dashboard
     dash_inputs: List[Tuple[str, Dict[str, Any]]] = [(wave_name, verdict)]
     if isinstance(verdict.get("live_verify"), dict):
         dash_inputs.append(("live_verify", verdict["live_verify"]))
+    if isinstance(verdict.get("exif_audit"), dict):
+        dash_inputs.append(("exif_audit", verdict["exif_audit"]))
     dash_bundle = iq.build_dashboard_bundle(dash_inputs, log_text=log_text_raw)
     (out_dir / "dashboard.html").write_text(
         iq.render_dashboard_html(dash_bundle, title=f"NX789J Camera Wave Dashboard — {wave_name}"),
@@ -273,7 +303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out-dir", type=pathlib.Path, required=True, help="Output directory for verdict, JSON, and blind crops")
     ap.add_argument("--ref-1x", type=pathlib.Path, help="Same-scene Android Stock 1x reference photo")
     ap.add_argument("--udc-ref", type=pathlib.Path, help="Optional Android Stock Front UDC reference photo")
-    ap.add_argument("--baseline-json", type=pathlib.Path, help="Prior wave eval_1x.json for --compare regression gating")
+    ap.add_argument("--baseline-json", type=pathlib.Path, help="Prior wave eval_1x.json or wave_verdict.json for --compare regression gating")
     ap.add_argument("--log-file", type=pathlib.Path, help="Optional pulled cam3ad/dcam log file for telemetry health check")
     ap.add_argument("--no-blind", action="store_true", help="Skip generating anonymized blind-audit crops")
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop size for blind package (default: 512)")
@@ -281,6 +311,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--video", type=pathlib.Path, help="Optional video clip or frame dir to audit alongside photos")
     ap.add_argument("--video-mode", choices=("standard", "zoom_ramp"), default="standard", help="Video audit profile")
     ap.add_argument("--live-verify", type=pathlib.Path, help="Optional verify_cam_live.py JSON verdict to gate & include in dashboard")
+    ap.add_argument("--exif-audit", action="store_true", help="Audit EXIF & Display P3 metadata on selected captures, persist exif_audit.json, and gate --compare")
+    ap.add_argument("--require-p3", action="store_true", help="Require Display P3 ICC/nclx profile in --exif-audit (implies --exif-audit)")
+    ap.add_argument("--expect-lens", choices=("0.5x", "1x", "2x", "udc"), default=None, help="Verify focal length matches expected lens in --exif-audit (implies --exif-audit)")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if any verdict gate fails")
     args = ap.parse_args(argv)
 
@@ -298,6 +331,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         video_path=args.video,
         video_mode=args.video_mode,
         live_verify_json=args.live_verify,
+        exif_audit=args.exif_audit,
+        require_p3=args.require_p3,
+        expect_lens=args.expect_lens,
     )
     print(v["markdown"])
     if args.fail_on_regression and not v["overall_pass"]:

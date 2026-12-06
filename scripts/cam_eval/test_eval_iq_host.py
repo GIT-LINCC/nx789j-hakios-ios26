@@ -2949,6 +2949,220 @@ class TestEvalIQ(unittest.TestCase):
             jobs = fd.discover_offline_ci_jobs(srepo)
             self.assertEqual({j["tag"] for j in jobs}, {"scripts/verify_sertest_live.py:all", "scripts/verify_sertest_live.py:serial"})
 
+    def test_65_wave_pipeline_exif_audit_require_p3_dashboard_and_regression(self) -> None:
+        hdr = bytearray(128)
+        hdr[36:40] = b"acsp"
+        utf16_p3 = "Display P3".encode("utf-16-be")
+        mluc_p3 = b"mluc\x00\x00\x00\x00" + (1).to_bytes(4, "big") + (12).to_bytes(4, "big") + b"enUS" + len(utf16_p3).to_bytes(4, "big") + (28).to_bytes(4, "big") + utf16_p3
+        p3_icc = bytes(hdr) + (1).to_bytes(4, "big") + b"desc" + (144).to_bytes(4, "big") + len(mluc_p3).to_bytes(4, "big") + mluc_p3
+
+        desc_srgb = b"sRGB IEC61966-2.1\x00"
+        dtag_srgb = b"desc\x00\x00\x00\x00" + len(desc_srgb).to_bytes(4, "big") + desc_srgb
+        srgb_icc = bytes(hdr) + (1).to_bytes(4, "big") + b"desc" + (144).to_bytes(4, "big") + len(dtag_srgb).to_bytes(4, "big") + dtag_srgb
+
+        ex_full = Image.Exif()
+        ex_full[0x010F] = "Apple"; ex_full[0x0110] = "iPhone 17 Pro"; ex_full[0x0112] = 1
+        sf = ex_full.get_ifd(0x8769)
+        sf[0x9003] = "2026:12:07 06:30:00"; sf[0xA434] = "iPhone 17 Pro back camera"
+        sf[0x920A] = 6.765; sf[0xA405] = 24; sf[0x829D] = 1.78; sf[0x829A] = 1.0 / 60.0; sf[0x8827] = 160
+
+        ex_bad = Image.Exif()
+        ex_bad[0x010F] = "Apple"; ex_bad[0x0110] = "iPhone 17 Pro"
+
+        scene = _make_slanted_edge_scene(256, 256)
+        with tempfile.TemporaryDirectory(prefix="test_wp_exif_") as td:
+            tdp = pathlib.Path(td)
+            p_ref = tdp / "stock_1x.jpg"
+            w1_dir = tdp / "w1_caps"; w1_dir.mkdir()
+            w2_dir = tdp / "w2_caps"; w2_dir.mkdir()
+            Image.fromarray(scene).save(p_ref, quality=95, exif=ex_full.tobytes(), icc_profile=p3_icc)
+            Image.fromarray(scene).save(w1_dir / "shot_1x.jpg", quality=95, exif=ex_full.tobytes(), icc_profile=p3_icc)
+            Image.fromarray(scene).save(w2_dir / "shot_1x.jpg", quality=95, exif=ex_bad.tobytes(), icc_profile=srgb_icc)
+
+            out1 = tdp / "out_w1"
+            r1 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(w1_dir), "--wave-name", "v58-w1", "--out-dir", str(out1),
+                    "--ref-1x", str(p_ref), "--no-blind",
+                    "--exif-audit", "--require-p3", "--expect-lens", "1x", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertTrue((out1 / "exif_audit.json").is_file())
+            v1 = json.loads((out1 / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertTrue(v1["overall_pass"])
+            self.assertIsNotNone(v1["exif_audit"])
+            self.assertTrue(v1["exif_audit"]["overall_pass"])
+            dash1 = (out1 / "dashboard.html").read_text(encoding="utf-8")
+            self.assertIn("EXIF &amp; Display P3 Color-Profile Audit", dash1)
+            self.assertNotIn("\r", dash1)
+            self.assertNotIn("http://", dash1)
+
+            # Wave 2 drops Display P3 & strips EXIF -> MUST fail both EXIF audit & --compare diff (exit 2)!
+            out2 = tdp / "out_w2"
+            r2 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(w2_dir), "--wave-name", "v58-w2", "--out-dir", str(out2),
+                    "--ref-1x", str(p_ref), "--baseline-json", str(out1 / "wave_verdict.json"),
+                    "--no-blind", "--require-p3", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+            v2 = json.loads((out2 / "wave_verdict.json").read_text(encoding="utf-8"))
+            self.assertFalse(v2["overall_pass"])
+            gfs = " ".join(v2["gate_failures"])
+            self.assertIn("EXIF_AUDIT_FAIL", gfs)
+            self.assertIn("REGRESSION_DIFF_FAIL", gfs)
+            rd = json.loads((out2 / "regression_diff.json").read_text(encoding="utf-8"))
+            self.assertIn("EXIF_P3_LOST", " ".join(rd["comparisons"][0]["failures"]))
+
+            # Wrong --expect-lens 2x on a 24mm 1x capture MUST exit 2
+            r_lens = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "wave_pipeline.py"),
+                    "--wave-dir", str(w1_dir), "--wave-name", "v58-lensbad", "--out-dir", str(tdp / "out_lens"),
+                    "--no-blind", "--expect-lens", "2x", "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_lens.returncode, 2, r_lens.stdout + r_lens.stderr)
+
+    def test_66_fleet_export_bundle_two_waves_auto_diff_trend_and_sha256sums(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        with tempfile.TemporaryDirectory(prefix="test_fleet_bundle_") as td:
+            tdp = pathlib.Path(td)
+            d1 = tdp / "in_w1"; d1.mkdir()
+            d2 = tdp / "in_w2"; d2.mkdir()
+            for idx, (tag, payload) in enumerate(green_in[:5]):
+                (d1 / f"{idx:02d}_{tag}.json").write_text(json.dumps(payload), encoding="utf-8")
+            for idx, (tag, payload) in enumerate(green_in):
+                fname = "wave_verdict.json" if "wave_name" in payload else f"{idx:02d}_{tag}.json"
+                sub = d2 / f"{idx:02d}_{tag}"; sub.mkdir()
+                (sub / fname).write_text(json.dumps(payload), encoding="utf-8")
+
+            bdir = tdp / "morning_bundle"
+            # Wave 1 export (baseline)
+            r1 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(d1), "--wave-name", "v58-w1",
+                    "--export-bundle", str(bdir), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            m1 = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m1["schema"], "nx789j.fleet.bundle.v1")
+            self.assertEqual(m1["waves_in_trend"], 1)
+            self.assertIsNone(m1["diff_verdict"])
+            ok1, err1 = fd.verify_bundle_checksums(bdir)
+            self.assertTrue(ok1, err1)
+
+            # Wave 2 export into same bundle dir -> auto-picks v58-w1 as baseline for diff & 2-wave trend!
+            r2 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(d2), "--wave-name", "v58-w2",
+                    "--export-bundle", str(bdir), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            m2 = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(m2["overall_pass"])
+            self.assertEqual(m2["prev_wave"], "v58-w1")
+            self.assertEqual(m2["diff_verdict"], "PASS")
+            self.assertEqual(m2["waves_in_trend"], 2)
+            for req_f in (
+                "fleet_dashboard.html", "fleet_summary.md", "fleet_summary.json",
+                "fleet_diff.html", "fleet_diff.md", "fleet_diff.json",
+                "fleet_trend.html", "fleet_trend.md", "fleet_trend.csv", "fleet_trend.json",
+                "bundle_manifest.json", "SHA256SUMS.txt",
+            ):
+                fp = bdir / req_f
+                self.assertTrue(fp.is_file(), f"Missing bundle artifact: {req_f}")
+                raw = fp.read_bytes()
+                self.assertNotIn(b"\r", raw, f"CR found in {req_f}")
+                if req_f.endswith(".html"):
+                    txt = raw.decode("utf-8")
+                    self.assertNotIn("http://", txt)
+                    self.assertNotIn("https://", txt)
+
+            ok2, err2 = fd.verify_bundle_checksums(bdir)
+            self.assertTrue(ok2, err2)
+
+            # Tamper 1 byte -> verify_bundle_checksums MUST catch it!
+            (bdir / "fleet_summary.md").write_text("TAMPERED\n", encoding="utf-8", newline="\n")
+            ok_t, err_t = fd.verify_bundle_checksums(bdir)
+            self.assertFalse(ok_t)
+            self.assertTrue(any("SHA256_MISMATCH:fleet_summary.md" in e for e in err_t))
+
+    def test_67_fleet_export_bundle_regression_prev_fleet_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        prev_fleet = {
+            "schema": "nx789j.fleet.dashboard.v1", "wave_name": "v58-prev", "verdict": "PASS",
+            "overall_pass": True, "safety_invariants_ok": True,
+            "counts": {"subsystems_total": 2, "subsystems_pass": 2, "subsystems_warn": 0, "subsystems_fail": 0, "p0_critical": 0, "p1_high": 0, "p2_medium": 0},
+            "subsystems": [
+                {"key": "cam_live", "name": "Camera", "status": "PASS", "checks_passed": 65, "checks_failed": 0, "safety_breaches": []},
+                {"key": "fan", "name": "Fan", "status": "PASS", "checks_passed": 134, "checks_failed": 0, "safety_breaches": []},
+            ],
+        }
+        cur_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 65, "checks_failed": 0}
+        # Fan missing vs prev_fleet -> regression!
+        with tempfile.TemporaryDirectory(prefix="test_fleet_breg_") as td:
+            tdp = pathlib.Path(td)
+            p_prev = tdp / "prev.json"; p_prev.write_text(json.dumps(prev_fleet), encoding="utf-8")
+            p_cam = tdp / "cam.json"; p_cam.write_text(json.dumps(cur_cam), encoding="utf-8")
+            bdir = tdp / "reg_bundle"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--input", str(p_cam), "--wave-name", "v58-cur",
+                    "--prev-fleet", str(p_prev), "--export-bundle", str(bdir),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertFalse(man["overall_pass"])
+            self.assertEqual(man["diff_verdict"], "REGRESSED")
+            ok_s, err_s = fd.verify_bundle_checksums(bdir)
+            self.assertTrue(ok_s, err_s)
+
+    def test_68_fleet_export_bundle_run_all_offline_ci_and_fixture_e2e(self) -> None:
+        import fleet_dashboard as fd
+
+        r_fix = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "all"], capture_output=True, text=True)
+        self.assertEqual(r_fix.returncode, 0, r_fix.stdout + r_fix.stderr)
+        self.assertEqual(json.loads(r_fix.stdout)["checks"].get("morning_bundle_export_and_sha256"), "PASS")
+
+        with tempfile.TemporaryDirectory(prefix="test_fleet_ci_bundle_") as td:
+            bdir = pathlib.Path(td) / "ci_morning"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-all-offline-ci", "--repo-root", str(THIS_DIR.parents[1]),
+                    "--wave-name", "v58-ci-e2e", "--export-bundle", str(bdir),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(man["overall_pass"])
+            self.assertGreaterEqual(man["subsystems_pass"], 2)
+            ok_s, err_s = fd.verify_bundle_checksums(bdir)
+            self.assertTrue(ok_s, err_s)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
