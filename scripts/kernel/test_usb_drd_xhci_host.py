@@ -16,9 +16,11 @@ Covers:
      - DRD DEVICE -> HOST -> DEVICE transitions, SPMI 0x7FD whitelist & RO degradation,
        and atomic fail-closed rollback restoring COM6/COM7 on host failure.
 """
+import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -50,7 +52,8 @@ def pick_host_cc() -> str:
 
 
 def test_static_redlines():
-    for p in (XHCI_H, XHCI_C, DRD_H, DRD_C, USB_DATA_C, USB_DBG_C, USB_DBG_H, USB_HC_H, USB_HC_C, PEXP_USB_H, HOOKS_PATCH, TEST_PY):
+    verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
+    for p in (XHCI_H, XHCI_C, DRD_H, DRD_C, USB_DATA_C, USB_DBG_C, USB_DBG_H, USB_HC_H, USB_HC_C, PEXP_USB_H, HOOKS_PATCH, TEST_PY, verify_py):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR found in {p}"
 
@@ -67,6 +70,7 @@ def test_static_redlines():
     assert "RWDRD_ROLE_DEVICE" in drd_txt
     assert "RWDRD_DWC3_GSNPSID" in drd_txt
     assert "dwc3_ensure_no_usb2_lpm" in drd_txt
+    assert "rwdrd_read_usb2_lpm(" in drd_txt and "usb2_lpm=%u" in drd_txt
     for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
                  "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active",
                  "nx789j_chg_thermal"):
@@ -1440,6 +1444,55 @@ test_fast_charge_thermal_policy_hysteresis(void)
 	printf("[PASS] Wave-6 Fast-Charge Thermal-Throttling Policy (stock DT 6-tier hysteresis, 0 PMIC wr) verified\n");
 }
 
+/* ===== Wave-7: usb2_lpm Read-Only Audit & Real C -> Python E2E Contract ===== */
+
+static void
+test_wave7_usb2_lpm_telemetry_and_c_to_py_contract(void)
+{
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0xffffffffu; /* Dead MMIO must safely report 0 */
+	md.dwc3_gusb2 = RWDRD_GUSB2_ENBLSLPM;
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+	assert(rwdrd_read_usb2_lpm(&ctx) == 0u);
+
+	/* Valid GSNPSID with rogue ENBLSLPM=1 -> reported as 1; clean register -> 0 */
+	md.dwc3_gsnpsid = 0x33313930u;
+	assert(rwdrd_read_usb2_lpm(&ctx) == 1u);
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY;
+	assert(rwdrd_read_usb2_lpm(&ctx) == 0u);
+
+	/* Populate realistic 80W PD_PPS + L0 thermal snapshot & emit verbatim sysctl lines for Python E2E */
+	rwpd_ingest_battmgr(&ctx, 1, 8, 6, 5, 18120, 4350, 21000, 5000, 4400, 315, 2, 1);
+	rwpd_eval_thermal_policy(&ctx.thermal, 315, 1, false, true, 5000, 4400, 4350);
+
+	struct rwdrd_status st;
+	rwdrd_snapshot_status(&ctx, &st);
+	char drd_buf[384], pd_buf[384], th_buf[256];
+	assert(rwdrd_format_drd_stats(&st, rwdrd_read_usb2_lpm(&ctx), 0u, 0u, drd_buf, sizeof(drd_buf)) > 0);
+	assert(strstr(drd_buf, "role=device") != NULL && strstr(drd_buf, "usb2_lpm=0") != NULL);
+	assert(rwpd_format_stats(&ctx.pd, pd_buf, sizeof(pd_buf)) > 0);
+	assert(rwpd_format_thermal_policy(&ctx.thermal, th_buf, sizeof(th_buf)) > 0);
+
+	printf("C_E2E_BUNDLE_BEGIN\n");
+	printf("hw.nx789j_usb_drd_stats: %s\n", drd_buf);
+	printf("hw.nx789j_usb_pd_stats: %s\n", pd_buf);
+	printf("hw.nx789j_chg_thermal: %s\n", th_buf);
+	printf("C_E2E_BUNDLE_END\n");
+	printf("[PASS] Wave-7 usb2_lpm telemetry & verbatim C->Python sysctl contract verified\n");
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -1450,10 +1503,52 @@ int main(void)
 	test_drd_wave6_gsnpsid_auto_drp_and_ucsi_pdo();
 	test_xhci_wave6_4tb_composite_dac_and_recovery();
 	test_fast_charge_thermal_policy_hysteresis();
+	test_wave7_usb2_lpm_telemetry_and_c_to_py_contract();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
 """
+
+
+def test_verify_usb_nfc_live_e2e(c_stdout: str) -> None:
+    verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
+    # 1. Run full offline fixture suite (12 fixtures + 17 readonly-guard checks)
+    r_fix = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "all"],
+        capture_output=True, text=True, check=True,
+    )
+    j_fix = json.loads(r_fix.stdout)
+    assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 12
+
+    # 2. Extract real ASan+UBSan C-formatted lines & pipe directly into verify_usb_nfc_live.py --stdin
+    m = re.search(r"C_E2E_BUNDLE_BEGIN\n(.*?)C_E2E_BUNDLE_END", c_stdout, flags=re.S)
+    assert m is not None, "Missing C_E2E_BUNDLE output from harness"
+    bundle = (
+        "hw.nx789j_nfc_probe: sda=1 scl=1 ven=0 clkreq=0 irq=0 egpio=0x1f "
+        "sn300_ack=0 st21_ack=0 hint=none i2c_wr=0\n"
+        + m.group(1)
+    )
+    r_ok = subprocess.run(
+        [sys.executable, str(verify_py), "--stdin"],
+        input=bundle, capture_output=True, text=True, check=True,
+    )
+    j_ok = json.loads(r_ok.stdout)
+    assert j_ok["verdict"] == "PASS" and j_ok["readonly"] is True
+    assert j_ok["parsed"]["hw.nx789j_usb_drd_stats"]["usb2_lpm"] == 0
+    assert j_ok["parsed"]["hw.nx789j_usb_pd_stats"]["pmic_wr"] == 0
+    assert j_ok["parsed"]["hw.nx789j_chg_thermal"]["pmic_wr"] == 0
+
+    # 3. Tamper usb2_lpm=0 -> usb2_lpm=1 and prove verifier rejects with rc=1 & DRD_USB2_LPM_ENABLED
+    bad_bundle = bundle.replace("usb2_lpm=0", "usb2_lpm=1")
+    r_bad = subprocess.run(
+        [sys.executable, str(verify_py), "--stdin"],
+        input=bad_bundle, capture_output=True, text=True, check=False,
+    )
+    assert r_bad.returncode == 1
+    j_bad = json.loads(r_bad.stdout)
+    assert j_bad["verdict"] == "FAIL" and "DRD_USB2_LPM_ENABLED" in j_bad["failed_codes"]
+    print(f"[PASS] verify_usb_nfc_live.py E2E: 12/12 fixtures ({j_fix['assertions_total']} assertions) + C->Py PASS + tamper FAIL")
 
 
 def main() -> int:
@@ -1477,7 +1572,9 @@ def main() -> int:
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        subprocess.run([str(exe)], env=env, check=True)
+        run_c = subprocess.run([str(exe)], env=env, capture_output=True, text=True, check=True)
+        sys.stdout.write(run_c.stdout)
+        test_verify_usb_nfc_live_e2e(run_c.stdout)
     return 0
 
 

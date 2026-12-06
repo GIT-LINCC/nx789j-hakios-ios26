@@ -229,6 +229,7 @@ struct rwnfc_ctx {
 void rwnfc_ctx_init(struct rwnfc_ctx *ctx, const struct rwnfc_ops *ops);
 bool rwnfc_validate_frame(const uint8_t *buf, uint32_t len);
 int  rwnfc_probe_ro(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *out);
+int  rwnfc_format_probe_ro(const struct rwnfc_probe_ro *pr, char *dst, size_t cap);
 int  rwnfc_hw_reset(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip);
 int  rwnfc_power_down(struct rwnfc_ctx *ctx);
 void rwnfc_release_cleanup(struct rwnfc_ctx *ctx);

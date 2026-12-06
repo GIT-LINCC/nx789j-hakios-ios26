@@ -40,7 +40,8 @@ def pick_host_cc() -> str:
 
 
 def test_static_redlines():
-    for p in (NFC_H, NFC_C, BRIDGE_C, TEST_PY):
+    VERIFY_PY = REPO / "scripts/kernel/verify_usb_nfc_live.py"
+    for p in (NFC_H, NFC_C, BRIDGE_C, TEST_PY, VERIFY_PY):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR found in {p}"
 
@@ -78,9 +79,11 @@ def test_static_redlines():
     assert m_pr is not None and "CTLFLAG_RD" in m_pr.group(1) and "CTLFLAG_RW" not in m_pr.group(1)
     assert "if (i2c_level(RWNFC_PIN_SDA) && i2c_level(RWNFC_PIN_SCL))" in nfc_txt
     assert "egpio_bit(RWNFC_PIN_CLKREQ)" in nfc_txt
+    assert "rwnfc_format_probe_ro(" in nfc_txt and "rwnfc_serve_housekeep(" in bridge_nc
+    assert "--idle-timeout" in bridge_nc
     for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
         assert forbidden_sig not in bridge_nc, f"Forbidden signal API {forbidden_sig} in redwood_nfcd_bridge.c (arm64e PAC safety)"
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, rwnfc_close cleanup, RO probe & zero-signal timeout")
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, rwnfc_close cleanup, RO probe, --serve & zero-signal")
 
 
 HARNESS_C = r"""
@@ -141,6 +144,46 @@ struct rwnfc_t3t_aib {
 	uint32_t ln;
 	uint16_t checksum;
 };
+#define RWNFC_IPC_MAX_CLIENTS       4u
+#define RWNFC_IPC_LINE_MAX          512u
+struct rwnfc_ipc_client {
+	bool     active;
+	int      fd;
+	uint64_t last_rx_ms;
+	size_t   len;
+	char     buf[RWNFC_IPC_LINE_MAX + 2u];
+};
+struct rwnfc_serve_state {
+	struct rwnfc_ipc_client  clients[RWNFC_IPC_MAX_CLIENTS];
+	struct rwnfc_tag_info_u  last_tag;
+	struct rwnfc_ndef_parsed last_ndef;
+	uint64_t last_tag_ms;
+	uint64_t last_activity_ms;
+	uint64_t client_idle_ms;
+	uint64_t tag_stale_ms;
+	uint64_t daemon_idle_ms;
+	uint32_t active_clients;
+	uint32_t busy_rejects;
+	uint32_t client_timeouts;
+	uint32_t oversize_drops;
+	uint32_t tag_transitions;
+	uint32_t stale_evictions;
+	uint32_t tag_cleanups;
+};
+extern void rwnfc_serve_init(struct rwnfc_serve_state *sv, uint64_t now_ms,
+                             uint64_t client_idle_ms, uint64_t tag_stale_ms, uint64_t daemon_idle_ms);
+extern int  rwnfc_serve_accept_slot(struct rwnfc_serve_state *sv, int fd, uint64_t now_ms);
+extern void rwnfc_serve_release_slot(struct rwnfc_serve_state *sv, uint32_t idx);
+extern void rwnfc_serve_on_deactivate(struct rwnfc_serve_state *sv, uint64_t now_ms);
+extern void rwnfc_serve_on_tag_activated(struct rwnfc_serve_state *sv, const struct rwnfc_tag_info_u *tag,
+                                         const struct rwnfc_ndef_parsed *ndef, uint64_t now_ms);
+extern bool rwnfc_serve_housekeep(struct rwnfc_serve_state *sv, uint64_t now_ms,
+                                  int *evicted_fds, uint32_t max_evict, uint32_t *evicted_cnt_out);
+extern int  rwnfc_serve_feed_client(struct rwnfc_serve_state *sv, uint32_t idx,
+                                    const uint8_t *chunk, size_t chunk_len, uint64_t now_ms,
+                                    struct rwnfc_bridge_ctx *b, const struct rwnfc_info_u *info,
+                                    char *resp, size_t resp_cap);
+
 extern bool     rwnfc_aid_is_blocked(const uint8_t *aid, size_t aid_len);
 extern void     rwnfc_bridge_init(struct rwnfc_bridge_ctx *b, const struct rwnfc_bridge_ops *ops, uint8_t max_data_payload);
 extern int      rwnfc_nci_data_transceive(struct rwnfc_bridge_ctx *b, const uint8_t *tx_payload, uint32_t tx_len,
@@ -1242,6 +1285,90 @@ test_t5t_iso15693_uri_rtd_and_corenfc_ipc(void)
 	printf("[PASS] Type-5 ISO15693 NDEF R/W, full URI RTD (0x00..0x23) & 23G90 CoreNFC IPC verified\n");
 }
 
+static void
+test_serve_backpressure_idle_and_multitag_cleanup(void)
+{
+	/* 1. Verify kernel-shared rwnfc_format_probe_ro() verbatim format */
+	struct rwnfc_probe_ro pr;
+	memset(&pr, 0, sizeof(pr));
+	pr.sda_level = 1u; pr.scl_level = 1u; pr.ven_level = 1u; pr.clkreq_level = 1u;
+	pr.egpio_mask = 0x1fu; pr.sn300_ack = 1u; pr.chip_hint = RWNFC_CHIP_NXP_SN300; pr.i2c_writes = 0u;
+	char pbuf[256];
+	assert(rwnfc_format_probe_ro(&pr, pbuf, sizeof(pbuf)) > 0);
+	assert(strstr(pbuf, "sda=1 scl=1 ven=1 clkreq=1 irq=0 egpio=0x1f sn300_ack=1 st21_ack=0 hint=nxp-sn300 i2c_wr=0") != NULL);
+
+	/* 2. --serve bounded client slot backpressure (max 4 concurrent, 5th -> -EBUSY) */
+	struct rwnfc_serve_state sv;
+	rwnfc_serve_init(&sv, 1000ULL, 5000ULL, 3000ULL, 10000ULL);
+	assert(rwnfc_serve_accept_slot(&sv, 10, 1000ULL) == 0);
+	assert(rwnfc_serve_accept_slot(&sv, 11, 1000ULL) == 1);
+	assert(rwnfc_serve_accept_slot(&sv, 12, 1000ULL) == 2);
+	assert(rwnfc_serve_accept_slot(&sv, 13, 1000ULL) == 3);
+	assert(rwnfc_serve_accept_slot(&sv, 14, 1000ULL) == -EBUSY);
+	assert(sv.active_clients == 4u && sv.busy_rejects == 1u);
+
+	/* 3. Partial-line buffering across chunks & STATUS telemetry reporting */
+	struct rwnfc_info_u info;
+	memset(&info, 0, sizeof(info));
+	info.chip_type = RWNFC_CHIP_NXP_SN300; info.i2c_addr = 0x28u;
+	info.nci_ready = 1u; info.nci_version = 0x20u; info.mfr_id = 0x04u;
+	char resp[768];
+	assert(rwnfc_serve_feed_client(&sv, 0u, (const uint8_t *)"ST", 2u, 1100ULL, NULL, &info, resp, sizeof(resp)) == 0);
+	int rlen = rwnfc_serve_feed_client(&sv, 0u, (const uint8_t *)"ATUS\n", 5u, 1200ULL, NULL, &info, resp, sizeof(resp));
+	assert(rlen > 0 && strstr(resp, "\"clients\":4") != NULL &&
+	       strstr(resp, "\"busyRejects\":1") != NULL && strstr(resp, "\"applePayBlocked\":true") != NULL);
+	rwnfc_serve_release_slot(&sv, 0u);
+	assert(sv.active_clients == 3u);
+
+	/* 4. Oversized (>512 B) & NUL-injected client flood -> -EMSGSIZE drop */
+	uint8_t big[520];
+	memset(big, 'A', sizeof(big));
+	assert(rwnfc_serve_feed_client(&sv, 1u, big, sizeof(big), 1300ULL, NULL, &info, resp, sizeof(resp)) == -EMSGSIZE);
+	rwnfc_serve_release_slot(&sv, 1u);
+	const uint8_t nul_pkt[4] = { 'P', 0u, 'I', '\n' };
+	assert(rwnfc_serve_feed_client(&sv, 2u, nul_pkt, sizeof(nul_pkt), 1350ULL, NULL, &info, resp, sizeof(resp)) == -EMSGSIZE);
+	rwnfc_serve_release_slot(&sv, 2u);
+	assert(sv.oversize_drops == 2u && sv.active_clients == 1u);
+
+	/* 5. Per-client 5000 ms idle timeout eviction (slot 3 fd=13 idle since t=1000) */
+	int ev_fds[4] = { -1, -1, -1, -1 };
+	uint32_t ev_cnt = 0u;
+	assert(!rwnfc_serve_housekeep(&sv, 5999ULL, ev_fds, 4u, &ev_cnt));
+	assert(ev_cnt == 0u && sv.active_clients == 1u);
+	assert(!rwnfc_serve_housekeep(&sv, 6000ULL, ev_fds, 4u, &ev_cnt));
+	assert(ev_cnt == 1u && ev_fds[0] == 13 && sv.active_clients == 0u && sv.client_timeouts == 1u);
+
+	/* 6. Multi-tag transition wipes prior NDEF & stale tag auto-evicts after 3000 ms */
+	struct rwnfc_tag_info_u t1, t2;
+	memset(&t1, 0, sizeof(t1)); memset(&t2, 0, sizeof(t2));
+	t1.valid = 1u; t1.seq = 1u; t1.rf_protocol = RWNFC_PROTO_T2T; t1.uid_len = 4u; t1.uid[0] = 0x11u;
+	t2.valid = 1u; t2.seq = 2u; t2.rf_protocol = RWNFC_PROTO_T5T; t2.uid_len = 8u; t2.uid[0] = 0xe0u;
+	struct rwnfc_ndef_parsed nd1;
+	memset(&nd1, 0, sizeof(nd1));
+	nd1.valid = true; nd1.tnf = 1u; strcpy(nd1.type, "U"); strcpy(nd1.text, "https://tag1.local");
+
+	rwnfc_serve_on_tag_activated(&sv, &t1, &nd1, 7000ULL);
+	assert(sv.last_tag.valid && sv.last_ndef.valid && sv.tag_transitions == 1u);
+	rwnfc_serve_on_tag_activated(&sv, &t2, NULL, 7500ULL);
+	assert(sv.last_tag.valid && sv.last_tag.seq == 2u && !sv.last_ndef.valid);
+	assert(sv.tag_transitions == 2u && sv.tag_cleanups == 1u);
+
+	/* 3000 ms later (t=10500): stale Tag 2 evicted automatically */
+	assert(!rwnfc_serve_housekeep(&sv, 10500ULL, ev_fds, 4u, &ev_cnt));
+	assert(!sv.last_tag.valid && sv.stale_evictions == 1u && sv.tag_cleanups == 2u);
+
+	/* 7. Explicit DEACTIVATE IPC clears active tag & daemon_idle_ms cleanly triggers exit */
+	rwnfc_serve_on_tag_activated(&sv, &t2, NULL, 11000ULL);
+	assert(sv.last_tag.valid);
+	assert(rwnfc_serve_accept_slot(&sv, 20, 11100ULL) == 0);
+	rlen = rwnfc_serve_feed_client(&sv, 0u, (const uint8_t *)"DEACTIVATE\n", 11u, 11100ULL, NULL, &info, resp, sizeof(resp));
+	assert(rlen > 0 && strstr(resp, "\"deactivated\":true") != NULL && !sv.last_tag.valid);
+	rwnfc_serve_release_slot(&sv, 0u);
+	assert(!rwnfc_serve_housekeep(&sv, 21099ULL, ev_fds, 4u, &ev_cnt));
+	assert(rwnfc_serve_housekeep(&sv, 21100ULL, ev_fds, 4u, &ev_cnt)); /* 10000ms daemon idle exit! */
+	printf("[PASS] Wave-7 --serve 4-slot backpressure, client/daemon idle timeout & multi-tag cleanup verified\n");
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
@@ -1254,6 +1381,7 @@ int main(void)
 	test_ndef_bridge_parser();
 	test_isodep_t4t_t2t_felica_rw_state_machines();
 	test_t5t_iso15693_uri_rtd_and_corenfc_ipc();
+	test_serve_backpressure_idle_and_multitag_cleanup();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

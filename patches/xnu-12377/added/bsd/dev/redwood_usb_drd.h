@@ -301,6 +301,9 @@ void rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t le
 uint32_t rwdrd_build_ucsi_read_req(uint8_t *out, uint32_t cap);
 uint32_t rwdrd_build_ucsi_write_req(uint8_t *out, uint32_t cap, const uint8_t *ucsi_buf, uint32_t ucsi_len);
 void rwdrd_snapshot_status(struct rwdrd_ctx *ctx, struct rwdrd_status *out);
+uint32_t rwdrd_read_usb2_lpm(struct rwdrd_ctx *ctx);
+int  rwdrd_format_drd_stats(const struct rwdrd_status *st, uint32_t usb2_lpm,
+                            uint32_t xhc_noop, uint32_t xhc_ports, char *dst, size_t cap);
 
 /* Read-Only USB-PD / PPS Fast-Charge Telemetry & Thermal Policy API (ZERO PMIC writes!) */
 bool rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out);

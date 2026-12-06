@@ -37,6 +37,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool hakios_soc_is_sm8750(void);
 #else
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #endif
 
@@ -399,6 +400,29 @@ rwnfc_handle_deactivate_ntf(struct rwnfc_ctx *ctx, const uint8_t *frame, uint32_
 	} else if (deact_type == RWNFC_DEACT_TYPE_DISCOVERY) {
 		ctx->polling = true;
 	}
+}
+
+static const char *
+rwnfc_chip_name_str(uint32_t t)
+{
+	switch (t) {
+	case RWNFC_CHIP_NXP_SN300: return "nxp-sn300";
+	case RWNFC_CHIP_ST_ST21:   return "st-st21nfc";
+	default:                   return "none";
+	}
+}
+
+int
+rwnfc_format_probe_ro(const struct rwnfc_probe_ro *pr, char *dst, size_t cap)
+{
+	if (pr == NULL || dst == NULL || cap < 64u) {
+		return -EINVAL;
+	}
+	return snprintf(dst, cap,
+	    "sda=%u scl=%u ven=%u clkreq=%u irq=%u egpio=%#x sn300_ack=%u st21_ack=%u hint=%s i2c_wr=%u",
+	    pr->sda_level, pr->scl_level, pr->ven_level, pr->clkreq_level, pr->irq_level,
+	    pr->egpio_mask, pr->sn300_ack, pr->st21_ack, rwnfc_chip_name_str(pr->chip_hint),
+	    pr->i2c_writes);
 }
 
 int
@@ -1222,10 +1246,7 @@ sysctl_nx789j_nfc_probe(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	(void)rwnfc_probe_ro(&rwnfc_kern, &pr);
 	lck_mtx_unlock(&rwnfc_lock);
 
-	int len = snprintf(buf, sizeof(buf),
-	    "sda=%u scl=%u ven=%u clkreq=%u irq=%u egpio=%#x sn300_ack=%u st21_ack=%u hint=%s i2c_wr=%u",
-	    pr.sda_level, pr.scl_level, pr.ven_level, pr.clkreq_level, pr.irq_level,
-	    pr.egpio_mask, pr.sn300_ack, pr.st21_ack, chip_name(pr.chip_hint), pr.i2c_writes);
+	int len = rwnfc_format_probe_ro(&pr, buf, sizeof(buf));
 	if (len < 0) {
 		return EINVAL;
 	}

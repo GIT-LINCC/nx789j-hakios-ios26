@@ -21,6 +21,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,6 +40,10 @@
 #define RWNFC_NCI_MAX_FRAME         (RWNFC_NCI_HDR_LEN + RWNFC_NCI_MAX_PAYLOAD)
 #define RWNFC_MAX_APDU_BUF          4096u
 #define RWNFC_MAX_NDEF_BUF          2048u
+#define RWNFC_IPC_MAX_CLIENTS       4u
+#define RWNFC_IPC_LINE_MAX          512u
+#define RWNFC_IPC_CLIENT_IDLE_MS    5000ULL
+#define RWNFC_TAG_STALE_MS          3000ULL
 
 /* RF Tech & Protocol constants (aligned with redwood_nfc.h) */
 #define RWNFC_U_TECH_A              0x00u
@@ -1686,17 +1691,189 @@ parse_hex_bytes_u(const char *hex, uint8_t *out, size_t cap, uint32_t *len_out)
 	return 0;
 }
 
+struct rwnfc_ipc_client {
+	bool     active;
+	int      fd;
+	uint64_t last_rx_ms;
+	size_t   len;
+	char     buf[RWNFC_IPC_LINE_MAX + 2u];
+};
+
+struct rwnfc_serve_state {
+	struct rwnfc_ipc_client  clients[RWNFC_IPC_MAX_CLIENTS];
+	struct rwnfc_tag_info_u  last_tag;
+	struct rwnfc_ndef_parsed last_ndef;
+	uint64_t last_tag_ms;
+	uint64_t last_activity_ms;
+	uint64_t client_idle_ms;
+	uint64_t tag_stale_ms;
+	uint64_t daemon_idle_ms;
+	uint32_t active_clients;
+	uint32_t busy_rejects;
+	uint32_t client_timeouts;
+	uint32_t oversize_drops;
+	uint32_t tag_transitions;
+	uint32_t stale_evictions;
+	uint32_t tag_cleanups;
+};
+
+void
+rwnfc_serve_init(struct rwnfc_serve_state *sv, uint64_t now_ms,
+                 uint64_t client_idle_ms, uint64_t tag_stale_ms, uint64_t daemon_idle_ms)
+{
+	if (sv == NULL) {
+		return;
+	}
+	memset(sv, 0, sizeof(*sv));
+	for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+		sv->clients[i].fd = -1;
+	}
+	sv->last_activity_ms = now_ms;
+	sv->client_idle_ms = client_idle_ms ? client_idle_ms : RWNFC_IPC_CLIENT_IDLE_MS;
+	sv->tag_stale_ms = tag_stale_ms ? tag_stale_ms : RWNFC_TAG_STALE_MS;
+	sv->daemon_idle_ms = daemon_idle_ms;
+}
+
+int
+rwnfc_serve_accept_slot(struct rwnfc_serve_state *sv, int fd, uint64_t now_ms)
+{
+	if (sv == NULL) {
+		return -EINVAL;
+	}
+	for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+		if (!sv->clients[i].active) {
+			sv->clients[i].active = true;
+			sv->clients[i].fd = fd;
+			sv->clients[i].last_rx_ms = now_ms;
+			sv->clients[i].len = 0u;
+			sv->clients[i].buf[0] = '\0';
+			sv->active_clients++;
+			sv->last_activity_ms = now_ms;
+			return (int)i;
+		}
+	}
+	sv->busy_rejects++;
+	return -EBUSY;
+}
+
+void
+rwnfc_serve_release_slot(struct rwnfc_serve_state *sv, uint32_t idx)
+{
+	if (sv == NULL || idx >= RWNFC_IPC_MAX_CLIENTS || !sv->clients[idx].active) {
+		return;
+	}
+	sv->clients[idx].active = false;
+	sv->clients[idx].fd = -1;
+	sv->clients[idx].len = 0u;
+	sv->clients[idx].buf[0] = '\0';
+	if (sv->active_clients > 0u) {
+		sv->active_clients--;
+	}
+}
+
+void
+rwnfc_serve_on_deactivate(struct rwnfc_serve_state *sv, uint64_t now_ms)
+{
+	if (sv == NULL) {
+		return;
+	}
+	if (sv->last_tag.valid || sv->last_ndef.valid) {
+		sv->tag_cleanups++;
+	}
+	memset(&sv->last_tag, 0, sizeof(sv->last_tag));
+	memset(&sv->last_ndef, 0, sizeof(sv->last_ndef));
+	sv->last_tag_ms = 0ULL;
+	sv->last_activity_ms = now_ms;
+}
+
+void
+rwnfc_serve_on_tag_activated(struct rwnfc_serve_state *sv, const struct rwnfc_tag_info_u *tag,
+                             const struct rwnfc_ndef_parsed *ndef, uint64_t now_ms)
+{
+	if (sv == NULL || tag == NULL || !tag->valid) {
+		return;
+	}
+	bool same_uid = sv->last_tag.valid &&
+	    sv->last_tag.uid_len == tag->uid_len &&
+	    sv->last_tag.rf_protocol == tag->rf_protocol &&
+	    memcmp(sv->last_tag.uid, tag->uid, tag->uid_len <= 10u ? tag->uid_len : 10u) == 0;
+	if (!same_uid || sv->last_tag.seq != tag->seq) {
+		if (sv->last_tag.valid) {
+			sv->tag_cleanups++;
+		}
+		sv->tag_transitions++;
+		memset(&sv->last_ndef, 0, sizeof(sv->last_ndef));
+	}
+	sv->last_tag = *tag;
+	if (ndef != NULL && ndef->valid) {
+		sv->last_ndef = *ndef;
+	}
+	sv->last_tag_ms = now_ms;
+	sv->last_activity_ms = now_ms;
+}
+
+/*
+ * Periodic zero-signal housekeeping for --serve:
+ *   1. Evicts idle IPC client slots exceeding client_idle_ms (stores closed fds in evicted_fds[]);
+ *   2. Evicts stale last_tag/last_ndef exceeding tag_stale_ms so departed cards never linger;
+ *   3. Returns true when daemon_idle_ms > 0 and no tag/client activity occurred for daemon_idle_ms.
+ */
+bool
+rwnfc_serve_housekeep(struct rwnfc_serve_state *sv, uint64_t now_ms,
+                      int *evicted_fds, uint32_t max_evict, uint32_t *evicted_cnt_out)
+{
+	if (evicted_cnt_out != NULL) {
+		*evicted_cnt_out = 0u;
+	}
+	if (sv == NULL) {
+		return false;
+	}
+	uint32_t ev = 0u;
+	for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+		if (!sv->clients[i].active) {
+			continue;
+		}
+		if (now_ms >= sv->clients[i].last_rx_ms &&
+		    (now_ms - sv->clients[i].last_rx_ms) >= sv->client_idle_ms) {
+			int old_fd = sv->clients[i].fd;
+			rwnfc_serve_release_slot(sv, i);
+			sv->client_timeouts++;
+			if (evicted_fds != NULL && ev < max_evict) {
+				evicted_fds[ev++] = old_fd;
+			}
+		}
+	}
+	if (evicted_cnt_out != NULL) {
+		*evicted_cnt_out = ev;
+	}
+	if (sv->last_tag.valid && sv->tag_stale_ms > 0ULL &&
+	    now_ms >= sv->last_tag_ms && (now_ms - sv->last_tag_ms) >= sv->tag_stale_ms) {
+		memset(&sv->last_tag, 0, sizeof(sv->last_tag));
+		memset(&sv->last_ndef, 0, sizeof(sv->last_ndef));
+		sv->last_tag_ms = 0ULL;
+		sv->stale_evictions++;
+		sv->tag_cleanups++;
+	}
+	if (sv->daemon_idle_ms > 0ULL && sv->active_clients == 0u && !sv->last_tag.valid &&
+	    now_ms >= sv->last_activity_ms && (now_ms - sv->last_activity_ms) >= sv->daemon_idle_ms) {
+		return true;
+	}
+	return false;
+}
+
 /*
  * 23G90 CoreNFC-aligned line-oriented IPC handler (/var/run/redwood_nfc.sock):
  * Bridges CoreNFC Reader Session capabilities (com.apple.nfcd.service.corenfc)
  * while strictly blocking Apple Pay / SEP / Stockholm eSE / EMV AIDs.
  */
 int
-rwnfc_ipc_handle_line(struct rwnfc_bridge_ctx *b,
-                      const struct rwnfc_info_u *info,
-                      const struct rwnfc_tag_info_u *last_tag,
-                      const struct rwnfc_ndef_parsed *last_ndef,
-                      const char *line, char *resp, size_t resp_cap)
+rwnfc_ipc_handle_line_ex(struct rwnfc_bridge_ctx *b,
+                         const struct rwnfc_info_u *info,
+                         const struct rwnfc_tag_info_u *last_tag,
+                         const struct rwnfc_ndef_parsed *last_ndef,
+                         struct rwnfc_serve_state *sv,
+                         uint64_t now_ms,
+                         const char *line, char *resp, size_t resp_cap)
 {
 	if (line == NULL || resp == NULL || resp_cap < 64u) {
 		return -EINVAL;
@@ -1722,12 +1899,30 @@ rwnfc_ipc_handle_line(struct rwnfc_bridge_ctx *b,
 		uint32_t nci  = info ? info->nci_version : 0u;
 		uint32_t mfr  = info ? info->mfr_id : 0u;
 		bool avail = (info != NULL && info->nci_ready != 0u);
+		if (sv != NULL) {
+			return snprintf(resp, resp_cap,
+			    "{\"ok\":true,\"readingAvailable\":%s,\"chip\":%u,\"addr\":\"%#x\","
+			    "\"nci\":\"%#x\",\"mfr\":\"%#x\","
+			    "\"techs\":[\"ISO14443A\",\"ISO14443B\",\"FeliCa\",\"ISO15693\"],"
+			    "\"applePayBlocked\":true,"
+			    "\"clients\":%u,\"busyRejects\":%u,\"clientTimeouts\":%u,"
+			    "\"staleEvictions\":%u,\"tagCleanups\":%u}\n",
+			    avail ? "true" : "false", chip, addr, nci, mfr,
+			    sv->active_clients, sv->busy_rejects, sv->client_timeouts,
+			    sv->stale_evictions, sv->tag_cleanups);
+		}
 		return snprintf(resp, resp_cap,
 		    "{\"ok\":true,\"readingAvailable\":%s,\"chip\":%u,\"addr\":\"%#x\","
 		    "\"nci\":\"%#x\",\"mfr\":\"%#x\","
 		    "\"techs\":[\"ISO14443A\",\"ISO14443B\",\"FeliCa\",\"ISO15693\"],"
 		    "\"applePayBlocked\":true}\n",
 		    avail ? "true" : "false", chip, addr, nci, mfr);
+	}
+	if (strcmp(cmd, "DEACTIVATE") == 0) {
+		if (sv != NULL) {
+			rwnfc_serve_on_deactivate(sv, now_ms);
+		}
+		return snprintf(resp, resp_cap, "{\"ok\":true,\"deactivated\":true}\n");
 	}
 	if (strcmp(cmd, "TAG") == 0) {
 		if (last_tag == NULL || !last_tag->valid) {
@@ -1774,6 +1969,60 @@ rwnfc_ipc_handle_line(struct rwnfc_bridge_ctx *b,
 		return snprintf(resp, resp_cap, "{\"ok\":true,\"written\":%u}\n", enc_len);
 	}
 	return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n");
+}
+
+int
+rwnfc_ipc_handle_line(struct rwnfc_bridge_ctx *b,
+                      const struct rwnfc_info_u *info,
+                      const struct rwnfc_tag_info_u *last_tag,
+                      const struct rwnfc_ndef_parsed *last_ndef,
+                      const char *line, char *resp, size_t resp_cap)
+{
+	return rwnfc_ipc_handle_line_ex(b, info, last_tag, last_ndef, NULL, 0ULL, line, resp, resp_cap);
+}
+
+/*
+ * Feed raw bytes from a non-blocking IPC client slot into its bounded line buffer.
+ * Returns:
+ *   0  -> partial line buffered, wait for more bytes;
+ *  >0  -> complete line processed, response written into resp (return value = bytes);
+ *  -EMSGSIZE -> oversized or NUL-injected flood, caller MUST close & release slot;
+ *  -EINVAL   -> invalid slot.
+ */
+int
+rwnfc_serve_feed_client(struct rwnfc_serve_state *sv, uint32_t idx,
+                        const uint8_t *chunk, size_t chunk_len, uint64_t now_ms,
+                        struct rwnfc_bridge_ctx *b, const struct rwnfc_info_u *info,
+                        char *resp, size_t resp_cap)
+{
+	if (sv == NULL || idx >= RWNFC_IPC_MAX_CLIENTS || !sv->clients[idx].active ||
+	    (chunk_len > 0u && chunk == NULL) || resp == NULL || resp_cap < 64u) {
+		return -EINVAL;
+	}
+	struct rwnfc_ipc_client *cl = &sv->clients[idx];
+	cl->last_rx_ms = now_ms;
+	sv->last_activity_ms = now_ms;
+
+	for (size_t i = 0u; i < chunk_len; i++) {
+		if (chunk[i] == 0u) {
+			sv->oversize_drops++;
+			return -EMSGSIZE;
+		}
+		if (cl->len >= RWNFC_IPC_LINE_MAX) {
+			sv->oversize_drops++;
+			return -EMSGSIZE;
+		}
+		cl->buf[cl->len++] = (char)chunk[i];
+		if (chunk[i] == '\n') {
+			cl->buf[cl->len] = '\0';
+			int rlen = rwnfc_ipc_handle_line_ex(b, info, &sv->last_tag, &sv->last_ndef,
+			    sv, now_ms, cl->buf, resp, resp_cap);
+			cl->len = 0u;
+			cl->buf[0] = '\0';
+			return rlen;
+		}
+	}
+	return 0;
 }
 
 /* ========================================================================== */
@@ -1867,6 +2116,7 @@ main(int argc, char **argv)
 	bool do_ndef_read = false;
 	bool serve_ipc = false;
 	unsigned int timeout_sec = 0u;
+	unsigned int idle_timeout_sec = 0u;
 	const char *write_uri = NULL;
 	const char *write_text = NULL;
 	const char *raw_apdu_hex = NULL;
@@ -1888,6 +2138,14 @@ main(int argc, char **argv)
 				return 1;
 			}
 			timeout_sec = (unsigned int)v;
+		} else if (strcmp(argv[i], "--idle-timeout") == 0 && i + 1 < argc) {
+			char *endp = NULL;
+			unsigned long v = strtoul(argv[++i], &endp, 10);
+			if (endp == NULL || *endp != '\0' || v == 0ul || v > 3600ul) {
+				fprintf(stderr, "redwood-nfcd-bridge: invalid --idle-timeout (expect 1..3600 sec)\n");
+				return 1;
+			}
+			idle_timeout_sec = (unsigned int)v;
 		} else if (strcmp(argv[i], "--write-uri") == 0 && i + 1 < argc) {
 			write_uri = argv[++i];
 		} else if (strcmp(argv[i], "--write-text") == 0 && i + 1 < argc) {
@@ -1961,34 +2219,80 @@ main(int argc, char **argv)
 	}
 
 	int sfd = serve_ipc ? open_ipc_server(RWNFC_SOCK_PATH) : -1;
+	uint64_t start_ms = mono_now_ms();
 	uint64_t deadline_ms = (timeout_sec > 0u) ?
-	    (mono_now_ms() + (uint64_t)timeout_sec * 1000ULL) : 0ULL;
+	    (start_ms + (uint64_t)timeout_sec * 1000ULL) : 0ULL;
 	bool timed_out = false;
 	uint32_t last_seq = 0u;
-	struct rwnfc_tag_info_u last_tag;
-	struct rwnfc_ndef_parsed last_nd;
-	memset(&last_tag, 0, sizeof(last_tag));
-	memset(&last_nd, 0, sizeof(last_nd));
+	struct rwnfc_serve_state sv;
+	rwnfc_serve_init(&sv, start_ms, RWNFC_IPC_CLIENT_IDLE_MS, RWNFC_TAG_STALE_MS,
+	    (uint64_t)idle_timeout_sec * 1000ULL);
 
 	for (;;) {
-		if (deadline_ms != 0ULL && mono_now_ms() >= deadline_ms) {
+		uint64_t now_ms = mono_now_ms();
+		if (deadline_ms != 0ULL && now_ms >= deadline_ms) {
 			timed_out = true;
 			break;
 		}
+		int evicted[RWNFC_IPC_MAX_CLIENTS];
+		uint32_t ev_cnt = 0u;
+		bool idle_exit = rwnfc_serve_housekeep(&sv, now_ms, evicted, RWNFC_IPC_MAX_CLIENTS, &ev_cnt);
+		for (uint32_t i = 0u; i < ev_cnt; i++) {
+			if (evicted[i] >= 0) {
+				close(evicted[i]);
+			}
+		}
+		if (idle_exit) {
+			break;
+		}
 		if (sfd >= 0) {
-			int cfd = accept(sfd, NULL, NULL);
-			if (cfd >= 0) {
-				char req[640], resp[768];
-				ssize_t n = read(cfd, req, sizeof(req) - 1u);
+			/* Non-blocking accept with bounded slot backpressure */
+			for (uint32_t acc = 0u; acc < 8u; acc++) {
+				int cfd = accept(sfd, NULL, NULL);
+				if (cfd < 0) {
+					break;
+				}
+				int cfl = fcntl(cfd, F_GETFL, 0);
+				if (cfl >= 0) {
+					(void)fcntl(cfd, F_SETFL, cfl | O_NONBLOCK);
+				}
+				int slot = rwnfc_serve_accept_slot(&sv, cfd, now_ms);
+				if (slot < 0) {
+					static const char busy_msg[] = "{\"ok\":false,\"error\":\"busy\"}\n";
+					(void)write(cfd, busy_msg, sizeof(busy_msg) - 1u);
+					close(cfd);
+				}
+			}
+			/* Service active non-blocking IPC clients */
+			for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+				if (!sv.clients[i].active || sv.clients[i].fd < 0) {
+					continue;
+				}
+				uint8_t chunk[256];
+				ssize_t n = read(sv.clients[i].fd, chunk, sizeof(chunk));
+				if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+					int cfd = sv.clients[i].fd;
+					rwnfc_serve_release_slot(&sv, i);
+					close(cfd);
+					continue;
+				}
 				if (n > 0) {
-					req[n] = '\0';
-					int rlen = rwnfc_ipc_handle_line(&bctx, &info, &last_tag, &last_nd,
-					                                 req, resp, sizeof(resp));
-					if (rlen > 0) {
+					char resp[768];
+					int rlen = rwnfc_serve_feed_client(&sv, i, chunk, (size_t)n, now_ms,
+					    &bctx, &info, resp, sizeof(resp));
+					if (rlen == -EMSGSIZE) {
+						static const char oob_msg[] = "{\"ok\":false,\"error\":\"line_too_long\"}\n";
+						int cfd = sv.clients[i].fd;
+						(void)write(cfd, oob_msg, sizeof(oob_msg) - 1u);
+						rwnfc_serve_release_slot(&sv, i);
+						close(cfd);
+					} else if (rlen > 0) {
+						int cfd = sv.clients[i].fd;
 						(void)write(cfd, resp, (size_t)rlen);
+						rwnfc_serve_release_slot(&sv, i);
+						close(cfd);
 					}
 				}
-				close(cfd);
 			}
 		}
 		uint8_t frame[RWNFC_NCI_MAX_FRAME];
@@ -1997,14 +2301,38 @@ main(int argc, char **argv)
 			if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
 				break;
 			}
-			usleep(25000);
+			struct pollfd pfds[2u + RWNFC_IPC_MAX_CLIENTS];
+			nfds_t nf = 0u;
+			pfds[nf].fd = fd;
+			pfds[nf].events = POLLIN;
+			pfds[nf].revents = 0;
+			nf++;
+			if (sfd >= 0) {
+				pfds[nf].fd = sfd;
+				pfds[nf].events = POLLIN;
+				pfds[nf].revents = 0;
+				nf++;
+				for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+					if (sv.clients[i].active && sv.clients[i].fd >= 0) {
+						pfds[nf].fd = sv.clients[i].fd;
+						pfds[nf].events = POLLIN;
+						pfds[nf].revents = 0;
+						nf++;
+					}
+				}
+			}
+			(void)poll(pfds, nf, 25);
+			continue;
+		}
+		/* Handle RF_DEACTIVATE_NTF (61 06) cleanly so departed tags never linger in IPC cache */
+		if (r >= 5 && frame[0] == 0x61u && frame[1] == 0x06u) {
+			rwnfc_serve_on_deactivate(&sv, mono_now_ms());
 			continue;
 		}
 		struct rwnfc_tag_info_u tag;
 		memset(&tag, 0, sizeof(tag));
 		if (ioctl(fd, RWNFC_IOC_GET_TAG, &tag) == 0 && tag.valid && tag.seq != last_seq) {
 			last_seq = tag.seq;
-			last_tag = tag;
 			struct rwnfc_ndef_parsed nd;
 			memset(&nd, 0, sizeof(nd));
 
@@ -2039,7 +2367,7 @@ main(int argc, char **argv)
 					(void)rwnfc_parse_ndef_tlv(ndef_raw, ndef_len, &nd);
 				}
 			}
-			last_nd = nd;
+			rwnfc_serve_on_tag_activated(&sv, &tag, nd.valid ? &nd : NULL, mono_now_ms());
 			char json[512];
 			if (rwnfc_format_tag_json(&tag, nd.valid ? &nd : NULL, json, sizeof(json)) > 0) {
 				fputs(json, stdout);
@@ -2051,6 +2379,12 @@ main(int argc, char **argv)
 		}
 	}
 
+	for (uint32_t i = 0u; i < RWNFC_IPC_MAX_CLIENTS; i++) {
+		if (sv.clients[i].active && sv.clients[i].fd >= 0) {
+			close(sv.clients[i].fd);
+			rwnfc_serve_release_slot(&sv, i);
+		}
+	}
 	if (sfd >= 0) {
 		close(sfd);
 		(void)unlink(RWNFC_SOCK_PATH);

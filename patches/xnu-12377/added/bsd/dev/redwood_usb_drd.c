@@ -581,6 +581,40 @@ rwdrd_snapshot_status(struct rwdrd_ctx *ctx, struct rwdrd_status *out)
 	out->last_err = ctx->last_err;
 }
 
+uint32_t
+rwdrd_read_usb2_lpm(struct rwdrd_ctx *ctx)
+{
+	if (ctx == NULL || ctx->ops.dwc3_rd32 == NULL) {
+		return 0u;
+	}
+	uint32_t snpsid = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GSNPSID);
+	if (!rwdrd_gsnpsid_valid(snpsid)) {
+		return 0u;
+	}
+	uint32_t g2 = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0);
+	return ((g2 & RWDRD_GUSB2_ENBLSLPM) != 0u) ? 1u : 0u;
+}
+
+int
+rwdrd_format_drd_stats(const struct rwdrd_status *st, uint32_t usb2_lpm,
+                       uint32_t xhc_noop, uint32_t xhc_ports, char *dst, size_t cap)
+{
+	if (st == NULL || dst == NULL || cap < 64u) {
+		return -EINVAL;
+	}
+	return snprintf(dst, cap,
+	    "role=%s policy=%u cc=%u gpio61=%u scope=%u dev_susp=%u host=%u rptr=%u "
+	    "sw_host=%u sw_dev=%u rollbacks=%u ucsi_ntf=%u alt_ntf=%u svid=%#x dp_pin=%#x hpd=%u "
+	    "xhci_noop=%u xhci_ports=%u usb2_lpm=%u err=%d",
+	    st->current_role == RWDRD_ROLE_HOST ? "host" : "device",
+	    st->policy_mode, st->cc_orient, st->gpio61_raw, st->battmgr_scope,
+	    st->device_suspended, st->host_active, st->eusb2_rptr_mode,
+	    st->switches_to_host, st->switches_to_dev, st->rollbacks,
+	    st->ucsi_notifies, st->altmode_notifies, st->altmode_svid,
+	    st->altmode_dp_pin, st->altmode_hpd, xhc_noop, xhc_ports,
+	    usb2_lpm ? 1u : 0u, st->last_err);
+}
+
 /* ========================================================================== */
 /* Read-Only USB-PD 3.0/3.1 PPS Fast-Charge Telemetry Engine (0 PMIC Writes)  */
 /* ========================================================================== */
@@ -1446,21 +1480,13 @@ sysctl_nx789j_usb_drd_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 
 	lck_mtx_lock(&rwdrd_lock);
 	rwdrd_snapshot_status(&rwdrd_kern, &st);
+	uint32_t usb2_lpm = rwdrd_read_usb2_lpm(&rwdrd_kern);
 	const struct rxhci_state *xhc = redwood_xhci_kernel_state();
 	uint32_t xhc_noop = xhc ? xhc->noop_passed : 0u;
 	uint32_t xhc_ports = xhc ? xhc->max_ports : 0u;
 	lck_mtx_unlock(&rwdrd_lock);
 
-	int len = snprintf(buf, sizeof(buf),
-	    "role=%s policy=%u cc=%u gpio61=%u scope=%u dev_susp=%u host=%u rptr=%u "
-	    "sw_host=%u sw_dev=%u rollbacks=%u ucsi_ntf=%u alt_ntf=%u svid=%#x dp_pin=%#x hpd=%u "
-	    "xhci_noop=%u xhci_ports=%u err=%d",
-	    st.current_role == RWDRD_ROLE_HOST ? "host" : "device",
-	    st.policy_mode, st.cc_orient, st.gpio61_raw, st.battmgr_scope,
-	    st.device_suspended, st.host_active, st.eusb2_rptr_mode,
-	    st.switches_to_host, st.switches_to_dev, st.rollbacks,
-	    st.ucsi_notifies, st.altmode_notifies, st.altmode_svid,
-	    st.altmode_dp_pin, st.altmode_hpd, xhc_noop, xhc_ports, st.last_err);
+	int len = rwdrd_format_drd_stats(&st, usb2_lpm, xhc_noop, xhc_ports, buf, sizeof(buf));
 	if (len < 0) {
 		return EINVAL;
 	}
