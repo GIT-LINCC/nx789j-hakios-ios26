@@ -22,12 +22,15 @@ Modes:
   --series-stdin [--interval-ms MS] [--assume-unplugged]
   --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE]
   --com7-series N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
+  --serial-log PATH [--expect-boot-silent]
+  --serial-stdin [--expect-boot-silent]
 """
 from __future__ import annotations
 
 import argparse
 import html
 import json
+import re
 import subprocess
 import sys
 import time
@@ -35,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 VERIFY_SCHEMA = "nx789j.fan.verify.v1"
+SERIES_SCHEMA = "nx789j.fan.series.v1"
 TELEM_SCHEMA = "nx789j.fan.v1"
 
 VALID_STATUSES = {"OK", "DEGRADED", "STALLED", "FAULT", "UNAVAILABLE"}
@@ -459,7 +463,7 @@ def verify_series(
     add_check("series_min_samples", len(json_lines) >= 2, f"samples={len(json_lines)}")
     if len(json_lines) < 2:
         return {
-            "schema": VERIFY_SCHEMA,
+            "schema": SERIES_SCHEMA,
             "verdict": "FAIL",
             "readonly": True,
             "mode": "series",
@@ -485,7 +489,7 @@ def verify_series(
     )
     if bad_samples:
         return {
-            "schema": VERIFY_SCHEMA,
+            "schema": SERIES_SCHEMA,
             "verdict": "FAIL",
             "readonly": True,
             "mode": "series",
@@ -584,7 +588,7 @@ def verify_series(
     failed = len(checks) - passed
     transitions = sum(1 for i in range(1, len(parsed)) if parsed[i]["status"] != parsed[i - 1]["status"])
     return {
-        "schema": VERIFY_SCHEMA,
+        "schema": SERIES_SCHEMA,
         "verdict": "PASS" if failed == 0 and passed > 0 else "FAIL",
         "readonly": True,
         "mode": "series",
@@ -708,14 +712,228 @@ def run_offline_series_suite() -> dict[str, Any]:
             total_failed += 1
             all_ok = False
 
+    total_samples = sum(v["sample_count"] for v in series_results.values())
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-series",
+        "sample_count": total_samples,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "series": series_results,
+        "negative_guards": neg_results,
+    }
+
+
+READY_LINE_RE = re.compile(
+    r"rm-fan:\s+ready\s+\(OFF at boot,\s*0 hw writes;\s*pwm190=a(\d+)/o(\d+)\s+"
+    r"lpg1eb=a(\d+)/o(\d+)/s0x([0-9a-fA-F]+).*?0x1ee hard-skipped\)"
+)
+SPMI_ERR_RE = re.compile(r"rm-fan:\s+PM8550@1\s+.*\b(status=0x|readback=0x)")
+
+
+def verify_serial_log(log_text: str, expect_boot_silent: bool = False) -> dict[str, Any]:
+    """Audit COM6 / kernel boot serial log for rm-fan zero-write & safety invariants (Wave 14)."""
+    checks: list[dict[str, Any]] = []
+
+    def add_check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    ready_match = None
+    fail_closed_lines: list[str] = []
+    stall_fail_lines: list[str] = []
+    disabled_lines: list[str] = []
+    spmi_err_lines: list[str] = []
+    cc_fan_err_lines: list[str] = []
+    starts_logged = 0
+    stops_logged = 0
+    kicks_logged = 0
+    recov_logged = 0
+    deg_logged = 0
+    deg_cleared = 0
+    orderly_shutdown = False
+    rm_fan_line_count = 0
+
+    for raw in log_text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if "--- orderly restart" in s or "--- orderly poweroff" in s:
+            orderly_shutdown = True
+        if "[cc-fan]" in s and "failed" in s.lower():
+            cc_fan_err_lines.append(s[:140])
+        if "rm-fan:" not in s:
+            continue
+        rm_fan_line_count += 1
+        m = READY_LINE_RE.search(s)
+        if m:
+            ready_match = m
+        if "rm-fan: STALL FAIL-CLOSED" in s:
+            stall_fail_lines.append(s[:140])
+        elif "rm-fan: FAIL-CLOSED" in s:
+            fail_closed_lines.append(s[:140])
+        if "unavailable; disabled" in s or "invalid (" in s:
+            disabled_lines.append(s[:140])
+        if SPMI_ERR_RE.search(s):
+            spmi_err_lines.append(s[:140])
+        if "rm-fan: started duty=" in s:
+            starts_logged += 1
+        if "rm-fan: stopped (" in s:
+            stops_logged += 1
+        if "kick-retry " in s:
+            kicks_logged += 1
+        if "rm-fan: stall recovered" in s:
+            recov_logged += 1
+        if "rm-fan: low-RPM degradation detected" in s:
+            deg_logged += 1
+        if "rm-fan: RPM degradation cleared" in s:
+            deg_cleared += 1
+
+    add_check(
+        "serial_ready_zero_write_banner",
+        ready_match is not None,
+        (
+            f"pwm190=a{ready_match.group(1)}/o{ready_match.group(2)} "
+            f"lpg1eb=a{ready_match.group(3)}/o{ready_match.group(4)} 0x1ee=hard-skipped"
+        )
+        if ready_match
+        else "Missing canonical `rm-fan: ready (OFF at boot, 0 hw writes; ... 0x1ee hard-skipped)` banner",
+    )
+    if ready_match is not None:
+        owners_ok = (ready_match.group(2) == "0" and ready_match.group(4) == "0")
+        add_check(
+            "serial_spmi_owner_apss",
+            owners_ok,
+            f"pwm190_owner={ready_match.group(2)} lpg1eb_owner={ready_match.group(4)}",
+        )
+    add_check(
+        "serial_zero_hw_fail_closed",
+        len(fail_closed_lines) == 0 and len(disabled_lines) == 0,
+        "0 hardware FAIL-CLOSED / disabled events"
+        if (not fail_closed_lines and not disabled_lines)
+        else "; ".join((fail_closed_lines + disabled_lines)[:3]),
+    )
+    add_check(
+        "serial_zero_stall_fail_closed",
+        len(stall_fail_lines) == 0,
+        "0 STALL FAIL-CLOSED events" if not stall_fail_lines else "; ".join(stall_fail_lines[:3]),
+    )
+    add_check(
+        "serial_zero_spmi_errors",
+        len(spmi_err_lines) == 0,
+        "0 SPMI status/readback errors" if not spmi_err_lines else "; ".join(spmi_err_lines[:3]),
+    )
+    add_check(
+        "serial_zero_cc_fan_errors",
+        len(cc_fan_err_lines) == 0,
+        "0 [cc-fan] userland errors" if not cc_fan_err_lines else "; ".join(cc_fan_err_lines[:3]),
+    )
+    if expect_boot_silent:
+        add_check(
+            "serial_boot_silent_zero_starts",
+            starts_logged == 0,
+            f"starts_logged={starts_logged}",
+        )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": VERIFY_SCHEMA,
+        "verdict": "PASS" if failed == 0 and passed > 0 else "FAIL",
+        "readonly": True,
+        "mode": "serial-log",
+        "expect_boot_silent": expect_boot_silent,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "serial_summary": {
+            "rm_fan_lines": rm_fan_line_count,
+            "ready_verified": ready_match is not None,
+            "starts_logged": starts_logged,
+            "stops_logged": stops_logged,
+            "kick_retries_logged": kicks_logged,
+            "stall_recoveries_logged": recov_logged,
+            "degradation_events_logged": deg_logged,
+            "degradation_cleared_logged": deg_cleared,
+            "orderly_shutdown": orderly_shutdown,
+        },
+    }
+
+
+def run_offline_serial_suite() -> dict[str, Any]:
+    """Deterministic offline COM6 serial log audit suite (2 positive + 3 negative tamper)."""
+    clean_ready = (
+        "[    2.418] rm-fan: ready (OFF at boot, 0 hw writes; "
+        "pwm190=a611/o0 lpg1eb=a616/o0/s0xb clk=1 div=1 m=0 max=511 period=40000ns; 0x1ee hard-skipped)\n"
+    )
+    pos_cases = {
+        "serial_boot_silent": (
+            clean_ready + "[   18.220] --- orderly restart requested by iOS ---\n",
+            True,
+        ),
+        "serial_active_run_and_recover": (
+            clean_ready
+            + "[   42.100] rm-fan: started duty=35% (pwm=179/511 inv=1 period=40000ns c210=0x100 g210=1/1 starts=1)\n"
+            + "[   48.200] rm-fan: 0-RPM stall at duty=50%; kick-retry 1/2\n"
+            + "[   49.900] rm-fan: stall recovered rpm=18400 (kicks=1 recov=1)\n"
+            + "[   90.000] rm-fan: stopped (stops=1)\n",
+            False,
+        ),
+    }
+    neg_cases = [
+        (
+            "tamper_serial_spmi_fail_closed",
+            clean_ready + "[   44.000] rm-fan: FAIL-CLOSED (failed to program PWM/GPIO9): disabling fan permanently for this run\n",
+            False,
+        ),
+        (
+            "tamper_serial_stall_fail_closed",
+            clean_ready + "[   55.000] rm-fan: STALL FAIL-CLOSED (kicks=2 trips=1): cutting power; set OFF to reset\n",
+            False,
+        ),
+        (
+            "tamper_serial_missing_0x1ee_skip",
+            "[    2.418] rm-fan: ready (OFF at boot, 0 hw writes; pwm190=a611/o0 lpg1eb=a616/o0/s0xb)\n",
+            True,
+        ),
+    ]
+
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    serial_results: dict[str, Any] = {}
+    for name, (txt, silent) in pos_cases.items():
+        r = verify_serial_log(txt, expect_boot_silent=silent)
+        serial_results[name] = {
+            "verdict": r["verdict"],
+            "checks_passed": r["checks_passed"],
+            "checks_failed": r["checks_failed"],
+        }
+        total_passed += r["checks_passed"]
+        total_failed += r["checks_failed"]
+        if r["verdict"] != "PASS":
+            all_ok = False
+
+    neg_results: dict[str, str] = {}
+    for name, txt, silent in neg_cases:
+        r = verify_serial_log(txt, expect_boot_silent=silent)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
         "readonly": True,
-        "mode": "offline-fixture-series",
+        "mode": "offline-fixture-serial",
         "checks_passed": total_passed,
         "checks_failed": total_failed,
-        "series": series_results,
+        "serial_suites": serial_results,
         "negative_guards": neg_results,
     }
 
@@ -827,6 +1045,8 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
 def run_offline_suite(fixture: str) -> dict[str, Any]:
     if fixture == "series":
         return run_offline_series_suite()
+    if fixture == "serial":
+        return run_offline_serial_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
         return verify_telemetry(jtxt, dtxt, rtxt, expect_profile=fixture)
@@ -895,6 +1115,13 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         all_ok = False
     neg_results.update(series_suite["negative_guards"])
 
+    serial_suite = run_offline_serial_suite()
+    total_passed += serial_suite["checks_passed"]
+    total_failed += serial_suite["checks_failed"]
+    if serial_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(serial_suite["negative_guards"])
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
@@ -904,6 +1131,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "checks_failed": total_failed,
         "profiles": results,
         "series": series_suite["series"],
+        "serial_suites": serial_suite["serial_suites"],
         "negative_guards": neg_results,
     }
 
@@ -995,7 +1223,7 @@ def run_com7_series_live(
         jline = _extract_first_json_line(raw_out)
         if jline is None:
             return {
-                "schema": VERIFY_SCHEMA,
+                "schema": SERIES_SCHEMA,
                 "verdict": "FAIL",
                 "readonly": True,
                 "mode": "com7-series",
@@ -1376,17 +1604,19 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-13).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-14).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
     src.add_argument("--json-file", help="Path to captured `rw-fanctl json` output file.")
     src.add_argument("--series", metavar="PATH", help="Path to NDJSON or JSON-array time-series capture of `rw-fanctl json`.")
     src.add_argument("--series-stdin", action="store_true", help="Read NDJSON or JSON-array time-series capture from stdin.")
+    src.add_argument("--serial-log", metavar="PATH", help="Path to captured COM6 boot serial log for read-only rm-fan audit.")
+    src.add_argument("--serial-stdin", action="store_true", help="Read COM6 boot serial log from stdin for read-only rm-fan audit.")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
     src.add_argument(
         "--com7-series",
@@ -1399,6 +1629,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
+    ap.add_argument("--expect-boot-silent", action="store_true", help="In --serial-log/--serial-stdin, require 0 fan starts during boot.")
     ap.add_argument(
         "--interval-ms",
         "--sample-interval-ms",
@@ -1463,6 +1694,11 @@ def main(argv: list[str] | None = None) -> int:
                         report_samples.append(o)
                 except Exception:
                     pass
+        elif args.serial_log:
+            txt = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
+            verdict = verify_serial_log(txt, expect_boot_silent=args.expect_boot_silent)
+        elif args.serial_stdin:
+            verdict = verify_serial_log(sys.stdin.read(), expect_boot_silent=args.expect_boot_silent)
         elif args.stdin:
             stream = sys.stdin.read()
             jline, diag_inline, stats_inline = extract_json_and_diag_from_stream(stream)

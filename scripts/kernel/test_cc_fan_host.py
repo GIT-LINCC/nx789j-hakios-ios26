@@ -1349,14 +1349,67 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_ser_f.returncode == 0, f"--series file failed:\n{r_ser_f.stdout}\n{r_ser_f.stderr}"
         vs = json.loads(r_ser_f.stdout)
-        assert vs["verdict"] == "PASS" and vs["sample_count"] == 12
+        assert vs["schema"] == "nx789j.fan.series.v1" and vs["verdict"] == "PASS" and vs["sample_count"] == 12
         assert vs["summary"]["max_up_delta"] <= 5 and vs["summary"]["max_down_delta"] <= 4
 
         r_ser_in = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--sample-interval-ms", "500"],
             input=series_ndjson, capture_output=True, text=True,
         )
-        assert r_ser_in.returncode == 0 and json.loads(r_ser_in.stdout)["verdict"] == "PASS"
+        vs_in = json.loads(r_ser_in.stdout)
+        assert r_ser_in.returncode == 0 and vs_in["schema"] == "nx789j.fan.series.v1" and vs_in["verdict"] == "PASS"
+
+        # Wave-14 --offline-fixture series must emit nx789j.fan.series.v1 for fleet_dashboard.py auto-discovery
+        r_off_ser = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series"],
+            capture_output=True, text=True,
+        )
+        v_off_ser = json.loads(r_off_ser.stdout)
+        assert r_off_ser.returncode == 0 and v_off_ser["schema"] == "nx789j.fan.series.v1"
+        assert v_off_ser["verdict"] == "PASS" and v_off_ser["sample_count"] == 23
+
+        # Wave-14 --offline-fixture serial + --serial-log / --serial-stdin COM6 boot-log replay audit
+        r_off_com6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "serial"],
+            capture_output=True, text=True,
+        )
+        v_off_com6 = json.loads(r_off_com6.stdout)
+        assert r_off_com6.returncode == 0 and v_off_com6["schema"] == "nx789j.fan.verify.v1"
+        assert v_off_com6["verdict"] == "PASS" and all(v == "CAUGHT" for v in v_off_com6["negative_guards"].values())
+
+        clean_boot_log = (
+            "[    1.100] kernel boot\n"
+            "[    2.418] rm-fan: ready (OFF at boot, 0 hw writes; "
+            "pwm190=a611/o0 lpg1eb=a616/o0/s0xb clk=1 div=1 m=0 max=511 period=40000ns; 0x1ee hard-skipped)\n"
+            "[   30.000] --- orderly restart requested by iOS ---\n"
+        )
+        slog_file = tdp / "com6_boot.log"
+        slog_html = tdp / "com6_boot.html"
+        slog_md = tdp / "com6_boot.md"
+        slog_file.write_text(clean_boot_log, encoding="utf-8", newline="\n")
+        r_sl = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--serial-log", str(slog_file), "--expect-boot-silent",
+                "--report-html", str(slog_html), "--report-md", str(slog_md),
+            ],
+            capture_output=True, text=True,
+        )
+        v_sl = json.loads(r_sl.stdout)
+        assert r_sl.returncode == 0 and v_sl["verdict"] == "PASS" and v_sl["serial_summary"]["orderly_shutdown"] is True
+        assert b"\r" not in slog_html.read_bytes() and "<script" not in slog_html.read_text(encoding="utf-8").lower()
+
+        # Negative serial cases: unsolicited start with --expect-boot-silent, SPMI status error, [cc-fan] error
+        for bad_log in (
+            clean_boot_log + "[    5.000] rm-fan: started duty=35% (pwm=179/511 inv=1 period=40000ns c210=0x100 g210=1/1 starts=1)\n",
+            clean_boot_log + "[    6.000] rm-fan: PM8550@1 LPG3 reg 0x46 <- 0x80 status=0x4\n",
+            clean_boot_log + "[    7.000] [cc-fan] direct sysctl EPERM and rw-fanctl fallback failed (err=1)\n",
+        ):
+            r_sbad = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--serial-stdin", "--expect-boot-silent"],
+                input=bad_log, capture_output=True, text=True,
+            )
+            assert r_sbad.returncode == 1 and json.loads(r_sbad.stdout)["verdict"] == "FAIL"
 
         # Wave-12 combined degraded + overheat bypass (soc_dc=880, duty=100, low_batt_cap=True) MUST PASS
         deg_ovh = dict(
@@ -1408,7 +1461,7 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_c7s.returncode == 0, f"--com7-series mock failed:\n{r_c7s.stdout}\n{r_c7s.stderr}"
         vc7 = json.loads(r_c7s.stdout)
-        assert vc7["verdict"] == "PASS" and vc7["mode"] == "com7-series" and vc7["readonly"] is True
+        assert vc7["schema"] == "nx789j.fan.series.v1" and vc7["verdict"] == "PASS" and vc7["mode"] == "com7-series" and vc7["readonly"] is True
         assert vc7["captured_samples"] == 5 and vc7["summary"]["duty_min"] == 35 and vc7["summary"]["duty_max"] == 55
         assert len([l for l in series_out.read_text(encoding="utf-8").splitlines() if l.strip()]) == 5
         logged_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
@@ -1528,8 +1581,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert "ALLOWED_READONLY_COM7_CMDS" in v_src and "--com7-series" in v_src and "run_com7_series_live(" in v_src
     assert "--series" in v_src and "verify_series(" in v_src
     assert "--report-html" in v_src and "--report-md" in v_src and "html.escape" in v_src
+    assert 'SERIES_SCHEMA = "nx789j.fan.series.v1"' in v_src and "--serial-log" in v_src and "verify_serial_log(" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series + 7 tamper + C->Py E2E + mock --com7-series + HTML/MD SVG + XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series.v1 + 2 serial + 10 tamper + C->Py E2E + mock --com7-series + HTML/MD SVG + XSS)")
 
 
 def run_static_audits() -> None:
