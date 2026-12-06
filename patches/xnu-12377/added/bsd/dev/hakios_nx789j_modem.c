@@ -5496,13 +5496,23 @@ mpss_m1_rmtfs_reset_handles(struct mpss_m1_rmtfs *r, bool rollback_efs)
 	}
 }
 
-/* Reclaim orphaned handles on QRTR DEL_CLIENT / BYE without discarding RAM/EFS shadows (zero LUN 5 writes) */
+/*
+ * Reclaim orphaned RMTFS handles ONLY on whole-node QRTR BYE (is_bye == true), without
+ * discarding RAM/EFS shadows (zero LUN 5 writes).
+ *
+ * Match upstream Linux rmtfs: Qualcomm MPSS fs_rmts_pm opens /boot/modem_fs{1,2,g,c} from
+ * short-lived ephemeral QRTR ports (e.g. 0:8, 0:9), immediately closes those ports
+ * (emitting QRTR_PKT_DEL_CLIENT), and then issues ALLOC_BUFF / RW_IOVEC from different
+ * QRTR ports using caller_id. Per-port DEL_CLIENT (is_bye == false) MUST NEVER reclaim
+ * open caller handles.
+ */
 static inline uint32_t
 mpss_m1_rmtfs_on_peer_gone(struct mpss_m1_rmtfs *r, uint32_t node, uint32_t port, bool is_bye)
 {
 	uint32_t reaped = 0U;
 
-	if (r == NULL) {
+	(void)port;
+	if (r == NULL || !is_bye) {
 		return 0U;
 	}
 	for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
@@ -5511,9 +5521,6 @@ mpss_m1_rmtfs_on_peer_gone(struct mpss_m1_rmtfs *r, uint32_t node, uint32_t port
 			continue;
 		}
 		if (vf->owner_node != node) {
-			continue;
-		}
-		if (!is_bye && vf->owner_port != port) {
 			continue;
 		}
 		vf->open = false;
@@ -5525,7 +5532,7 @@ mpss_m1_rmtfs_on_peer_gone(struct mpss_m1_rmtfs *r, uint32_t node, uint32_t port
 		reaped++;
 	}
 	r->peer_reaps += reaped;
-	if (is_bye && reaped > 0U) {
+	if (reaped > 0U) {
 		r->reconnects++;
 	}
 	return reaped;
@@ -6863,6 +6870,17 @@ mpss_gl_tx_starve_reset(struct mpss_gl_tx_starve_guard *sg)
 	}
 }
 
+/* Reset transient per-session timers across SSR while preserving monotonic lifetime counters */
+static inline void
+mpss_gl_tx_starve_reset_session(struct mpss_gl_tx_starve_guard *sg)
+{
+	if (sg != NULL) {
+		sg->starve_since_ms = 0ULL;
+		sg->last_wake_boost_ms = 0ULL;
+		sg->eagain_burst = 0U;
+	}
+}
+
 static inline void
 mpss_gl_tx_starve_on_wake(struct mpss_gl_tx_starve_guard *sg, uint32_t *intent_req_streak_io, uint64_t now)
 {
@@ -7301,6 +7319,13 @@ struct mpss_m2_selfcheck {
 	uint32_t tftp_active;
 	uint32_t tftp_pend_err;
 	uint32_t tftp_stall_resets;
+	/* Wave 12: read-only EFS guard & GLINK burst-starvation telemetry */
+	bool     efs_fsg_ro;
+	uint32_t efs_rollbacks;
+	uint32_t efs_rb_err;
+	uint32_t efs_fsg_ro_rejects;
+	uint32_t gl_starve_recov;
+	uint32_t gl_stale_evict;
 };
 
 static inline uint32_t
@@ -7322,6 +7347,9 @@ mpss_m2_selfcheck_is_ok(const struct mpss_m2_selfcheck *h)
 		return false;
 	}
 	if (h->proxy_held_mask != 0U) {
+		return false;
+	}
+	if (h->efs_rb_err != 0U) {
 		return false;
 	}
 	/* MPSS_IMS_P_DONE == 10 */
@@ -8346,7 +8374,8 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	    "active=%u prov_en=%u dms_on=%u/%u/%d bb=%u "
 	    "uim(ok=%u,fmt=%s,cards=%u,st=%u,err=%u,val=%d,busy=%d,gw=0x%04x/0x%04x,usim=%u,app_st=%u,pin=%s,prov=%s,att=%u,rc=%d/%d,ind=%u) "
 	    "nas(ok=%u,reg=%u/%s,cs=%u,ps=%u,rat=%s,plmn=%s,oper=%s,srv=g%u/w%u/l%u/n%u,dom=%u,endc=%u/%u,lte=%s,nr=%s,rx=%u/%u/%u) "
-	    "chk(ok=%u,proxy=0x%x/ho%u/fb%u/r%u/ce0=%u,sub1=%s/%d->%d/sk%u,ssr=%u/%u/hr%u,dark=%u/ipm%u,leak=%u/glq%u/glf%u/glt%u/glr%u/rmt%u/%u/tftp%u/%u/%u)",
+	    "chk(ok=%u,proxy=0x%x/ho%u/fb%u/r%u/ce0=%u,sub1=%s/%d->%d/sk%u,ssr=%u/%u/hr%u,dark=%u/ipm%u,leak=%u/glq%u/glf%u/glt%u/glr%u/rmt%u/%u/tftp%u/%u/%u) "
+	    "guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u)",
 	    m2->active ? 1U : 0U, u->prov_enabled ? 1U : 0U,
 	    m2->dms_online_enabled ? 1U : 0U, m2->dms_online_attempted ? 1U : 0U, m2->dms_online_rc,
 	    m2->bb_bridge_active ? 1U : 0U,
@@ -8374,7 +8403,9 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	    h->ssr_crashes, h->ssr_total_restarts, h->ssr_healthy_resets,
 	    h->dark_backoff ? 1U : 0U, h->ipa_dark_idle ? 1U : 0U,
 	    leak_cnt, h->gl_rx_qlen, h->gl_partial_cnt, h->gl_stale_tx_cnt, h->gl_reaps_reconn,
-	    h->rmtfs_open, h->rmtfs_reaps, h->tftp_active, h->tftp_pend_err, h->tftp_stall_resets);
+	    h->rmtfs_open, h->rmtfs_reaps, h->tftp_active, h->tftp_pend_err, h->tftp_stall_resets,
+	    h->efs_fsg_ro ? 1U : 0U, h->efs_rollbacks, h->efs_rb_err,
+	    h->efs_fsg_ro_rejects, h->gl_starve_recov, h->gl_stale_evict);
 }
 
 /* ---- M4 DPM/WDA/WDS QMAP sync, standalone cellular smoke & M3 readiness pure-logic helpers ---- */
@@ -10050,6 +10081,13 @@ struct mpss_m1_summary {
 	int8_t   sub1_ims_en_before;
 	int8_t   sub1_ims_en_after;
 	uint8_t  sub1_ims_skipped;
+	/* Wave 12: read-only EFS guard & GLINK burst-starvation telemetry */
+	bool     efs_fsg_ro;
+	uint32_t efs_rollbacks;
+	uint32_t efs_rb_err;
+	uint32_t efs_fsg_ro_rejects;
+	uint32_t gl_starve_recov;
+	uint32_t gl_stale_evict;
 	char     crash_reason[256];
 };
 
@@ -10116,7 +10154,9 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    "rmtfs(o=%u,a=%u,r=%u/%lluB,w=%u/%lluB,e=%u) "
 	    "ssreq(rx=%u,pr=%u) servreg(reg=%u,i=%u,a=%u,st=0x%x) "
 	    "ims(st=%s,en=%d->%d,v=%d->%d,reg=%d->%d,r=%u) "
-	    "sub1(st=%s,en=%d->%d,sk=%u) crash=%s",
+	    "sub1(st=%s,en=%d->%d,sk=%u) "
+	    "guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u) "
+	    "crash=%s",
 	    s.state, s.keep, (unsigned long long)up_s,
 	    s.ssr_crashes, s.ssr_restarts, s.ssr_max, s.ssr_total_restarts, s.ssr_healthy_resets,
 	    s.efs_ready ? 1U : 0U, s.efs_verify_rc,
@@ -10140,6 +10180,8 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    s.ims_reg_before, s.ims_reg_after, (unsigned)s.ims_retries,
 	    mpss_ims_phase_name((enum mpss_ims_phase)s.sub1_ims_phase),
 	    (int)s.sub1_ims_en_before, (int)s.sub1_ims_en_after, (unsigned)s.sub1_ims_skipped,
+	    s.efs_fsg_ro ? 1U : 0U, s.efs_rollbacks, s.efs_rb_err,
+	    s.efs_fsg_ro_rejects, s.gl_starve_recov, s.gl_stale_evict,
 	    s.crash_reason[0] ? s.crash_reason : "clean");
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
@@ -10295,7 +10337,7 @@ static int
 sysctl_nx789j_mpss_m2(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[768];
+	char buf[896];
 	struct mpss_m2_state s;
 
 	lck_mtx_lock(&modem_l1_lock);
@@ -10521,12 +10563,17 @@ gl_send_data_try(struct mpss_gl_ctx *g, struct mpss_gl_tx_starve_guard *sg,
 		return 0;
 	}
 	/* Bounded exponential backoff + Wave 11 dark->wake burst starvation self-recovery */
+	uint32_t prev_recov = (sg != NULL) ? sg->starve_recoveries : 0U;
 	if (mpss_gl_tx_starve_on_eagain(sg, g->last_intent_req_ms, g->last_intent_req_sz,
 	    &g->intent_req_streak, fits, len, now)) {
 		g->req_answered = false;
 		gl_say(g, GL_CMD_INTENT_REQ, (uint16_t)g->our_cid, len, NULL, 0U);
 		g->last_intent_req_ms = now;
 		g->last_intent_req_sz = len;
+		if (sg != NULL && sg->starve_recoveries > prev_recov && sg->starve_recoveries <= 16U) {
+			say("mpss-m1:   GLINK TX intent starvation recovered (recov=%u len=%u)\n",
+			    sg->starve_recoveries, len);
+		}
 	}
 	return EAGAIN;
 }
@@ -10568,6 +10615,10 @@ gl_reap_stale_intents(struct mpss_gl_ctx *g, struct mpss_gl_tx_starve_guard *sg,
 			g->intent_req_streak = 0U;
 			if (sg != NULL) {
 				sg->stale_tx_evictions++;
+				if (sg->stale_tx_evictions <= 16U) {
+					say("mpss-m1:   GLINK stale remote TX intent evicted (evict=%u)\n",
+					    sg->stale_tx_evictions);
+				}
 			}
 			stale_tx++;
 		}
@@ -12842,11 +12893,12 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 	}
 	case QRTR_PKT_DEL_CLIENT: {
 		uint32_t cnode = ctrl.w[0], cport = ctrl.w[1];
-		uint32_t reaped = mpss_m1_rmtfs_on_peer_gone(&ctx->rmtfs, cnode, cport, false);
-		if (reaped > 0U) {
-			say("mpss-m1:   QRTR DEL_CLIENT %u:%u -> reclaimed %u rmtfs handle(s)\n",
-			    cnode, cport, reaped);
-		}
+		/*
+		 * Do NOT reclaim RMTFS caller handles on per-port DEL_CLIENT: MPSS fs_rmts_pm
+		 * closes its ephemeral OPEN port immediately after receiving caller_id and reuses
+		 * caller_id from other QRTR ports for ALLOC_BUFF / RW_IOVEC. RMTFS handles are
+		 * only released on explicit QMI_RMTFS_CLOSE, whole-node QRTR_PKT_BYE, or SSR.
+		 */
 		uint32_t tftp_act = 0U, tftp_perr = 0U, tftp_mat = 0U;
 		m1_tftp_count_state(&ctx->tftp, &tftp_act, &tftp_perr, cnode, cport, &tftp_mat);
 		if (mpss_tftp_peer_owns_all_active(tftp_act, tftp_mat)) {
@@ -12940,8 +12992,14 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		m1_stats.proxy_fallback = ctx->proxy_tr.fallback_dropped;
 		m1_stats.proxy_drop_retries = ctx->proxy_tr.drop_retries;
 		m1_stats.proxy_ce0_brackets = ctx->proxy_tr.ce0_shutdown_brackets;
+		m1_stats.efs_fsg_ro = ctx->efs_fsg_ro_locked;
+		m1_stats.efs_rollbacks = ctx->rmtfs.efs_rollbacks;
+		m1_stats.efs_rb_err = ctx->rmtfs.efs_rollback_errs;
+		m1_stats.efs_fsg_ro_rejects = ctx->rmtfs.fsg_ro_rejects;
+		m1_stats.gl_starve_recov = ctx->gl_starve.starve_recoveries;
+		m1_stats.gl_stale_evict = ctx->gl_starve.stale_tx_evictions;
 
-		/* Populate Wave 7 zero-PII idle-power, DSDS SUB 1, SSR & leak self-check snapshot */
+		/* Populate Wave 7-12 zero-PII idle-power, DSDS SUB 1, SSR, leak & EFS/GLINK guard snapshot */
 		struct mpss_m2_selfcheck hsnap;
 		uint32_t tftp_act = 0U, tftp_perr = 0U;
 		memset(&hsnap, 0, sizeof(hsnap));
@@ -12973,6 +13031,12 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		hsnap.tftp_active = tftp_act;
 		hsnap.tftp_pend_err = tftp_perr;
 		hsnap.tftp_stall_resets = ctx->tftp_guard.stalled_resets + ctx->tftp_guard.peer_resets;
+		hsnap.efs_fsg_ro = ctx->efs_fsg_ro_locked;
+		hsnap.efs_rollbacks = ctx->rmtfs.efs_rollbacks;
+		hsnap.efs_rb_err = ctx->rmtfs.efs_rollback_errs;
+		hsnap.efs_fsg_ro_rejects = ctx->rmtfs.fsg_ro_rejects;
+		hsnap.gl_starve_recov = ctx->gl_starve.starve_recoveries;
+		hsnap.gl_stale_evict = ctx->gl_starve.stale_tx_evictions;
 
 		/* Mirror key counters into hw.nx789j_mpss_stats and hw.nx789j_mpss_m2 */
 		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
@@ -13320,6 +13384,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		mpss_m1_ssreq_init(&ctx->ssreq, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_ssr_tracker_reset(&ctx->ssr_tr);
+		mpss_gl_tx_starve_reset(&ctx->gl_starve);
 	}
 	if (bb_bridge) {
 		(void)hakios_bb_bridge_start();
@@ -13445,7 +13510,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->ipa_smp2p_ready_fired = false;
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, false);
-		mpss_gl_tx_starve_reset(&ctx->gl_starve);
+		mpss_gl_tx_starve_reset_session(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
 
 		/* Record previous SMP2P RESTART_DONE polarity before restart so stale FATAL/READY bits are ignored */
@@ -14358,7 +14423,7 @@ attempt_teardown:
 		redwood_gps_unbind_transport();
 		m1_gps_tx_reset(ctx);
 		gl_cleanup(&ctx->gl);
-		mpss_gl_tx_starve_reset(&ctx->gl_starve);
+		mpss_gl_tx_starve_reset_session(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
 		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, crashed || fatal || ssreq_restart);
 

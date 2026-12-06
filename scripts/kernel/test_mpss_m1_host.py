@@ -1855,7 +1855,7 @@ test_w7_glink_rmtfs_tftp_longsoak(void)
 	assert(!mpss_tftp_peer_owns_all_active(2U, 1U));
 	assert(mpss_tftp_peer_owns_all_active(2U, 2U));
 
-	/* 5. RMTFS transient reconnect + QRTR DEL_CLIENT / BYE orphan handle reclamation (zero LUN 5 writes) */
+	/* 5. Real-device v58-wave6 regression replay: MPSS ephemeral OPEN ports + DEL_CLIENT MUST preserve caller handles */
 	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
 	uint8_t *bounce = (uint8_t *)calloc(1U, MPSS_M1_RMTFS_BOUNCE_SZ);
 	assert(g_rmtfs_shm != NULL && bounce != NULL);
@@ -1870,22 +1870,30 @@ test_w7_glink_rmtfs_tftp_longsoak(void)
 	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
 	stub_efs_reset(true);
 
+	/* Exact COM6 v58-wave6 sequence: OPEN fs1 on 0:8 -> DEL_CLIENT 0:8 -> OPEN fs2 on 0:9 -> DEL_CLIENT 0:9 -> ALLOC_BUFF/RW_IOVEC on new ports */
 	uint8_t req[96];
 	uint32_t rp = 0U;
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
-	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 301U, 1U, QMI_RMTFS_OPEN, req, rp);
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 8U, 1U, QMI_RMTFS_OPEN, req, rp);
+	assert(rmtfs.open_active == 1U && rmtfs.vfiles[0].open);
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 8U, false) == 0U);
+	assert(rmtfs.open_active == 1U && rmtfs.vfiles[0].open && rmtfs.peer_reaps == 0U);
+
 	rp = 0U;
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs2", 15U));
-	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 302U, 2U, QMI_RMTFS_OPEN, req, rp);
-	assert(rmtfs.open_active == 2U && rmtfs.reconnects == 0U);
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 9U, 2U, QMI_RMTFS_OPEN, req, rp);
+	assert(rmtfs.open_active == 2U && rmtfs.vfiles[1].open);
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 9U, false) == 0U);
+	assert(rmtfs.open_active == 2U && rmtfs.vfiles[0].open && rmtfs.vfiles[1].open && rmtfs.peer_reaps == 0U);
 
-	/* Re-open /boot/modem_fs1 from new port 303 without prior CLOSE -> seamless slot reuse, no handle leak */
+	/* ALLOC_BUFF(caller=1) from brand-new QRTR port 0:12 after 0:8 DEL_CLIENT -> MUST succeed */
 	env.qcap.cnt = 0U; rp = 0U;
-	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
-	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 303U, 3U, QMI_RMTFS_OPEN, req, rp);
-	assert(rmtfs.open_active == 2U && rmtfs.reconnects == 1U && rmtfs.vfiles[0].owner_port == 303U);
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x02U, (uint32_t)TEST_RMTFS_SZ));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 12U, 3U, QMI_RMTFS_ALLOC_BUFF, req, rp);
+	assert(rmtfs.allocs == 1U && rmtfs.errs == 0U);
 
-	/* Write into EFS RAM shadow via caller 1, then simulate QRTR DEL_CLIENT(0, 303) */
+	/* RW_IOVEC WRITE + READ(caller=1) from brand-new QRTR port 0:13 after 0:8 DEL_CLIENT -> MUST succeed */
 	uint8_t pat[512];
 	memset(pat, 0xC3, sizeof(pat));
 	memcpy(g_rmtfs_shm + 0x1000U, pat, sizeof(pat));
@@ -1898,27 +1906,39 @@ test_w7_glink_rmtfs_tftp_longsoak(void)
 	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
-	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 303U, 4U, QMI_RMTFS_RW_IOVEC, req, rp);
-	assert(hakios_bb_efs_verify() == 0);
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 13U, 4U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(rmtfs.wr_ops == 1U && rmtfs.errs == 0U && hakios_bb_efs_verify() == 0);
 
-	/* DEL_CLIENT(0, 303) reaps only port 303 (modem_fs1), leaving port 302 (modem_fs2) intact */
-	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 303U, false) == 1U);
-	assert(!rmtfs.vfiles[0].open && rmtfs.vfiles[1].open && rmtfs.open_active == 1U && rmtfs.peer_reaps == 1U);
-
-	/* BYE(0) reaps all remaining node-0 handles */
-	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 0U, true) == 1U);
-	assert(rmtfs.open_active == 0U && rmtfs.peer_reaps == 2U && rmtfs.reconnects == 2U);
-
-	/* Re-open /boot/modem_fs1 after reconnect and verify RAM shadow persisted with zero disk mutation */
-	env.qcap.cnt = 0U; rp = 0U;
-	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
-	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 309U, 5U, QMI_RMTFS_OPEN, req, rp);
 	memset(g_rmtfs_shm + 0x1000U, 0, sizeof(pat));
 	env.qcap.cnt = 0U; rp = 0U;
 	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
-	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 309U, 6U, QMI_RMTFS_RW_IOVEC, req, rp);
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 14U, 5U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(rmtfs.rd_ops == 1U && rmtfs.errs == 0U && memcmp(g_rmtfs_shm + 0x1000U, pat, sizeof(pat)) == 0);
+
+	/* Re-open /boot/modem_fs1 from new port 303 without prior CLOSE -> seamless slot reuse, no handle leak */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 303U, 6U, QMI_RMTFS_OPEN, req, rp);
+	assert(rmtfs.open_active == 2U && rmtfs.reconnects == 1U && rmtfs.vfiles[0].owner_port == 303U);
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 303U, false) == 0U);
+	assert(rmtfs.open_active == 2U && rmtfs.vfiles[0].open && rmtfs.vfiles[1].open);
+
+	/* Whole-node QRTR BYE(0) reaps all node-0 handles cleanly without discarding RAM shadows */
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 0U, true) == 2U);
+	assert(rmtfs.open_active == 0U && rmtfs.peer_reaps == 2U && rmtfs.reconnects == 2U);
+
+	/* Re-open /boot/modem_fs1 after BYE reconnect and verify RAM shadow persisted with zero disk mutation */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 309U, 7U, QMI_RMTFS_OPEN, req, rp);
+	memset(g_rmtfs_shm + 0x1000U, 0, sizeof(pat));
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 309U, 8U, QMI_RMTFS_RW_IOVEC, req, rp);
 	assert(memcmp(g_rmtfs_shm + 0x1000U, pat, sizeof(pat)) == 0);
 	assert(hakios_bb_efs_verify() == 0);
 
@@ -1927,7 +1947,7 @@ test_w7_glink_rmtfs_tftp_longsoak(void)
 	free(g_rmtfs_shm);
 	g_rmtfs_shm = NULL;
 
-	printf("  [PASS] Wave 7 dark-screen SMEM/GLINK zero-leak, intent/TFTP backoff & RMTFS DEL_CLIENT/BYE reconnect\n");
+	printf("  [PASS] Wave 7+12 dark-screen SMEM/GLINK zero-leak, v58-wave6 ephemeral-port DEL_CLIENT RMTFS preservation & BYE reconnect\n");
 }
 
 static uint64_t
@@ -2126,13 +2146,23 @@ test_w11_glink_starve_and_100k_fuzz(void)
 				assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv, (uint16_t)(1U + 12U * iv[0])));
 				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 300U, (uint16_t)step, QMI_RMTFS_RW_IOVEC, req, rp);
 			} else if (sub == 5U) {
-				(void)mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 300U + (uint32_t)((r >> 20) & 3U),
-				    ((r >> 24) & 3U) == 0U);
+				bool is_bye = (((r >> 24) & 3U) == 0U);
+				uint32_t prev_open = rmtfs.open_active;
+				uint32_t reaped = mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 300U + (uint32_t)((r >> 20) & 3U), is_bye);
+				if (!is_bye) {
+					assert(reaped == 0U && rmtfs.open_active == prev_open);
+				}
 			} else if (sub == 6U) {
 				uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
 				assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid));
 				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 300U, (uint16_t)step, QMI_RMTFS_CLOSE, req, rp);
 			} else {
+				uint32_t wb_before = fsg.wake_boosts;
+				uint32_t sr_before = fsg.starve_recoveries;
+				uint32_t ev_before = fsg.stale_tx_evictions;
+				mpss_gl_tx_starve_reset_session(&fsg);
+				assert(fsg.starve_since_ms == 0ULL && fsg.last_wake_boost_ms == 0ULL && fsg.eagain_burst == 0U);
+				assert(fsg.wake_boosts == wb_before && fsg.starve_recoveries == sr_before && fsg.stale_tx_evictions == ev_before);
 				mpss_m1_rmtfs_reset_handles(&rmtfs, ((r >> 20) & 1U) != 0U);
 			}
 			assert(rmtfs.open_active <= MPSS_RMTFS_MAX_VFILES);
@@ -2262,7 +2292,7 @@ def check_static_invariants() -> None:
     assert "mpss_tftp_guard_before_poll(" in modem_code
     assert "mpss_tftp_guard_after_poll(" in modem_code
 
-    # 3e. Wave 8-11 readonly live verifier hygiene, serial replay, compare & zero-CDN report invariants
+    # 3e. Wave 8-12 readonly live verifier hygiene, serial replay, diff.v1, archive bundle & zero-CDN report invariants
     assert VERIFY_LIVE_PY.is_file(), "missing Wave 8 scripts/kernel/verify_mpss_live.py!"
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
     vtxt = VERIFY_LIVE_PY.read_text(encoding="utf-8")
@@ -2271,19 +2301,29 @@ def check_static_invariants() -> None:
     assert 'VERIFY_SCHEMA = "nx789j.mpss.verify.v1"' in vtxt
     assert 'SERIES_SCHEMA = "nx789j.mpss.series.v1"' in vtxt
     assert 'SERIAL_SCHEMA = "nx789j.mpss.serial.v1"' in vtxt
+    assert 'DIFF_SCHEMA = "nx789j.mpss.diff.v1"' in vtxt
     assert 'COMPARE_SCHEMA = "nx789j.mpss.compare.v1"' in vtxt
+    assert 'BUNDLE_SCHEMA = "nx789j.mpss.bundle.v1"' in vtxt
     assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
     assert "def verify_mpss_serial_log(" in vtxt and "def compare_mpss_verdicts(" in vtxt
+    assert "def export_mpss_bundle(" in vtxt and "def verify_mpss_bundle(" in vtxt
     assert "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
     assert "html.escape(" in vtxt
 
-    # 3f. Wave 11 atomic EFS write_iovec / SSR rollback / post-boot fsg RO + GLINK TX starvation recovery invariants
+    # 3f. Wave 11-12 atomic EFS write_iovec / SSR rollback / post-boot fsg RO + GLINK starvation + guard(...) + P0 DEL_CLIENT fix
     assert "hakios_bb_efs_write_iovec(" in modem_code
     assert "hakios_bb_efs_reset_shadow(0U)" in modem_code
     assert "hakios_bb_efs_set_fsg_readonly(true)" in modem_code
     assert "mpss_gl_tx_starve_on_wake(" in modem_code
     assert "mpss_gl_tx_starve_on_eagain(" in modem_code
     assert "mpss_gl_tx_stale_should_evict(" in modem_code
+    assert "mpss_gl_tx_starve_reset_session(" in modem_code
+    assert modem_code.count("guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u)") >= 2
+    del_cli_idx = modem_code.index("case QRTR_PKT_DEL_CLIENT:")
+    bye_idx = modem_code.index("case QRTR_PKT_BYE:", del_cli_idx)
+    assert "mpss_m1_rmtfs_on_peer_gone(" not in modem_code[del_cli_idx:bye_idx], (
+        "P0 regression guard: QRTR_PKT_DEL_CLIENT MUST NEVER reclaim RMTFS handles!"
+    )
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:

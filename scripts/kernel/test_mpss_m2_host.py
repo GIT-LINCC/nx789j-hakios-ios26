@@ -75,16 +75,68 @@ C_HARNESS = r"""
 /* Include M1+M2 pure-logic code directly under host ASan+UBSan flags */
 #include "hakios_nx789j_modem.c"
 
-/* Minimal EFS stubs (needed because M1 pure-logic RMTFS is compiled in the same TU) */
-int      hakios_bb_efs_load(void) { return ENOENT; }
-bool     hakios_bb_efs_ready(void) { return false; }
-uint64_t hakios_bb_efs_size(enum hakios_efs_part p) { (void)p; return 0ULL; }
-int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t o, void *b, size_t l) { (void)p;(void)o;(void)b;(void)l; return ENOENT; }
-int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t o, const void *b, size_t l) { (void)p;(void)o;(void)b;(void)l; return ENOENT; }
-int      hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *i, size_t n) { (void)p;(void)i;(void)n; return ENOENT; }
-int      hakios_bb_efs_verify(void) { return ENOENT; }
-int      hakios_bb_efs_reset_shadow(uint32_t m) { (void)m; return ENXIO; }
-void     hakios_bb_efs_set_fsg_readonly(bool ro) { (void)ro; }
+/* Lightweight in-memory EFS stub (ZERO disk writes) for Wave 12 real C->Py serial & compare E2E */
+static bool     g_m2_efs_ready = false;
+static bool     g_m2_efs_fsg_ro = false;
+static bool     g_m2_efs_fail_rb = false;
+static uint8_t  g_m2_efs_ram[HAKIOS_EFS_COUNT][4096];
+
+int      hakios_bb_efs_load(void) { return g_m2_efs_ready ? 0 : ENOENT; }
+bool     hakios_bb_efs_ready(void) { return g_m2_efs_ready; }
+uint64_t hakios_bb_efs_size(enum hakios_efs_part p) { return (g_m2_efs_ready && p < HAKIOS_EFS_COUNT) ? 4096ULL : 0ULL; }
+int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t o, void *b, size_t l) {
+	if (!g_m2_efs_ready || p >= HAKIOS_EFS_COUNT || b == NULL || o > 4096ULL || l > 4096ULL - o) return ENOENT;
+	memcpy(b, g_m2_efs_ram[p] + o, l);
+	return 0;
+}
+int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t o, const void *b, size_t l) {
+	if (!g_m2_efs_ready || p >= HAKIOS_EFS_COUNT || b == NULL || o > 4096ULL || l > 4096ULL - o) return ENOENT;
+	if (p == HAKIOS_EFS_FSG && g_m2_efs_fsg_ro) return EROFS;
+	memcpy(g_m2_efs_ram[p] + o, b, l);
+	return 0;
+}
+int      hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *iv, size_t n) {
+	if (!g_m2_efs_ready || p >= HAKIOS_EFS_COUNT) return ENOENT;
+	if (p == HAKIOS_EFS_FSG && g_m2_efs_fsg_ro) return EROFS;
+	for (size_t i = 0U; i < n; i++) {
+		if (iv[i].off > 4096ULL || iv[i].len > 4096ULL - iv[i].off || (iv[i].len > 0U && iv[i].buf == NULL)) return EINVAL;
+	}
+	for (size_t i = 0U; i < n; i++) {
+		if (iv[i].len > 0U) memcpy(g_m2_efs_ram[p] + iv[i].off, iv[i].buf, iv[i].len);
+	}
+	return 0;
+}
+int      hakios_bb_efs_verify(void) { return g_m2_efs_ready ? 0 : ENOENT; }
+int      hakios_bb_efs_reset_shadow(uint32_t m) {
+	(void)m;
+	if (!g_m2_efs_ready) return ENXIO;
+	if (g_m2_efs_fail_rb) return -1;
+	memset(g_m2_efs_ram, 0, sizeof(g_m2_efs_ram));
+	return 0;
+}
+void     hakios_bb_efs_set_fsg_readonly(bool ro) { g_m2_efs_fsg_ro = ro; }
+
+static uint8_t g_m2_rmtfs_shm[8192];
+static uint8_t g_m2_rmtfs_bounce[4096];
+
+static int
+m2_e2e_tx(void *ctx, uint32_t lp, uint32_t dn, uint32_t dp, const uint8_t *p, uint32_t l)
+{
+	(void)ctx; (void)lp; (void)dn; (void)dp; (void)p; (void)l;
+	return 0;
+}
+static void
+m2_e2e_log(void *ctx, const char *line)
+{
+	(void)ctx;
+	if (line != NULL) {
+		printf("M2_SERIAL_E2E_LINE:%s", line);
+	}
+}
+static void m2_e2e_wr_shm(void *ctx, uint64_t o, const uint8_t *b, size_t l) { (void)ctx; if (o + l <= sizeof(g_m2_rmtfs_shm)) memcpy(g_m2_rmtfs_shm + o, b, l); }
+static void m2_e2e_zero_shm(void *ctx, uint64_t o, size_t l) { (void)ctx; if (o + l <= sizeof(g_m2_rmtfs_shm)) memset(g_m2_rmtfs_shm + o, 0, l); }
+static void m2_e2e_rd_shm(void *ctx, uint8_t *b, uint64_t o, size_t l) { (void)ctx; if (o + l <= sizeof(g_m2_rmtfs_shm)) memcpy(b, g_m2_rmtfs_shm + o, l); }
+static void m2_e2e_bar(void *ctx) { (void)ctx; }
 
 static void
 put_u16_le(uint8_t *p, uint16_t v)
@@ -648,7 +700,7 @@ test_m2_summary_privacy_and_format(void)
 	m2.nas.nr_ss_rsrq = -11;
 	m2.nas.nr_ss_snr_deci = 184;
 
-	char buf[640];
+	char buf[768];
 	mpss_m2_format_summary(&m2, buf, sizeof(buf));
 	assert(strstr(buf, "active=1 prov_en=0 dms_on=0/0/-1 bb=0") != NULL);
 	assert(strstr(buf, "rat=NR5G-NSA") != NULL);
@@ -692,12 +744,25 @@ test_m2_summary_privacy_and_format(void)
 	m2.health.gl_reaps_reconn = 1U;
 	m2.health.rmtfs_reaps = 2U;
 	m2.health.tftp_stall_resets = 1U;
+	m2.health.efs_fsg_ro = true;
+	m2.health.efs_rollbacks = 2U;
+	m2.health.efs_rb_err = 0U;
+	m2.health.efs_fsg_ro_rejects = 1U;
+	m2.health.gl_starve_recov = 1U;
+	m2.health.gl_stale_evict = 1U;
 	assert(mpss_m2_selfcheck_leak_count(&m2.health) == 0U);
 	assert(mpss_m2_selfcheck_is_ok(&m2.health));
 	mpss_m2_format_summary(&m2, buf, sizeof(buf));
 	assert(strlen(buf) < sizeof(buf) - 1U);
 	assert(strstr(buf, "chk(ok=1,proxy=0x0/ho1/fb0/r1/ce0=2,sub1=done/1->0/sk0,ssr=2/2/hr1,dark=1/ipm1,leak=0/glq0/glf0/glt0/glr1/rmt0/2/tftp0/0/1)") != NULL);
+	assert(strstr(buf, "guard(efs_fsg_ro=1,efs_rollbacks=2,efs_rb_err=0,efs_fsg_ro_rejects=1,gl_starve_recov=1,gl_stale_evict=1)") != NULL);
 	assert(strstr(buf, "a0000000") == NULL && strstr(buf, "A0000000") == NULL);
+
+	/* Wave 12 fail-closed: any EFS rollback error MUST flip chk.ok=0 */
+	m2.health.efs_rb_err = 1U;
+	assert(!mpss_m2_selfcheck_is_ok(&m2.health));
+	m2.health.efs_rb_err = 0U;
+	assert(mpss_m2_selfcheck_is_ok(&m2.health));
 
 	/* Any leaked proxy bit, incomplete SUB 1, leaked buffer, or broken GLINK MUST flip ok=0 */
 	m2.health.proxy_held_mask = MPSS_PROXY_CX;
@@ -774,7 +839,87 @@ test_m2_summary_privacy_and_format(void)
 	mpss_m2_format_summary(&m2, buf, sizeof(buf));
 	printf("M2_SERIES_E2E_BAD:%s\n", buf);
 
-	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb & Wave 7 chk()) & privacy hygiene (%zu B)\n", strlen(buf));
+	/* Wave 12: real C RMTFS EFS iovec + fsg RO refusal + SSR rollback + DEL_CLIENT preservation -> C->Py --serial-log & --compare E2E */
+	{
+		struct mpss_m1_rmtfs r;
+		struct mpss_m1_rmtfs_ops ops = {
+			.ctx = NULL, .tx = m2_e2e_tx, .log = m2_e2e_log,
+			.write_shared = m2_e2e_wr_shm, .zero_shared = m2_e2e_zero_shm,
+			.read_shared = m2_e2e_rd_shm, .barrier = m2_e2e_bar,
+		};
+		g_m2_efs_ready = true;
+		g_m2_efs_fsg_ro = false;
+		g_m2_efs_fail_rb = false;
+		memset(g_m2_efs_ram, 0, sizeof(g_m2_efs_ram));
+		memset(g_m2_rmtfs_shm, 0x5A, sizeof(g_m2_rmtfs_shm));
+		mpss_m1_rmtfs_init(&r, &ops, 0x8C000000ULL, (uint32_t)sizeof(g_m2_rmtfs_shm),
+		    g_m2_rmtfs_bounce, (uint32_t)sizeof(g_m2_rmtfs_bounce));
+		hakios_bb_efs_set_fsg_readonly(true);
+
+		uint8_t qreq[64];
+		uint32_t qp = 0U;
+		assert(m1_tlv_put(qreq, sizeof(qreq), &qp, 0x01U, "/boot/modem_fsg", 15U));
+		mpss_m1_rmtfs_handle_req(&r, 0U, 8U, 1U, QMI_RMTFS_OPEN, qreq, qp);
+		/* v58-wave6 ephemeral port DEL_CLIENT MUST NOT reclaim open handle */
+		assert(mpss_m1_rmtfs_on_peer_gone(&r, 0U, 8U, false) == 0U && r.open_active == 1U);
+
+		uint8_t iv[1 + 12];
+		iv[0] = 1U;
+		uint32_t ent[3] = { 0U, 0x0U, 1U };
+		memcpy(iv + 1U, ent, 12U);
+		uint8_t dir_w = 1U;
+		qp = 0U;
+		assert(m1_tlv_put_u32(qreq, sizeof(qreq), &qp, 0x01U, 1U));
+		assert(m1_tlv_put(qreq, sizeof(qreq), &qp, 0x02U, &dir_w, 1U));
+		assert(m1_tlv_put(qreq, sizeof(qreq), &qp, 0x03U, iv, sizeof(iv)));
+		mpss_m1_rmtfs_handle_req(&r, 0U, 13U, 2U, QMI_RMTFS_RW_IOVEC, qreq, qp);
+		assert(r.fsg_ro_rejects == 1U);
+
+		/* SSR teardown rollback emits exact COM6 rollback line */
+		mpss_m1_rmtfs_reset_handles(&r, true);
+		assert(r.efs_rollbacks == 1U && r.efs_rollback_errs == 0U);
+
+		/* Real C GLINK starvation recovery counter -> fed directly into m2.health */
+		struct mpss_gl_tx_starve_guard sg;
+		uint32_t streak = 5U;
+		mpss_gl_tx_starve_reset(&sg);
+		mpss_gl_tx_starve_on_wake(&sg, &streak, 1000ULL);
+		assert(mpss_gl_tx_starve_on_eagain(&sg, 0ULL, 0U, &streak, false, 128U, 1000ULL));
+		assert(mpss_gl_tx_starve_on_eagain(&sg, 1000ULL, 128U, &streak, false, 128U, 1200ULL));
+		assert(sg.starve_recoveries == 1U);
+		mpss_gl_tx_starve_reset_session(&sg);
+		assert(sg.starve_recoveries == 1U);
+
+		/* Emit real C mpss_m2_format_summary() base / cur_ok / cur_rberr vectors for --compare E2E */
+		m2.health.proxy_held_mask = 0U;
+		m2.health.gl_partial_cnt = 0U;
+		m2.health.dark_backoff = true;
+		m2.health.ipa_dark_idle = true;
+		m2.health.ssr_crashes = 1U;
+		m2.health.ssr_total_restarts = 1U;
+		m2.health.ssr_healthy_resets = 1U;
+		m2.health.efs_fsg_ro = true;
+		m2.health.efs_rollbacks = r.efs_rollbacks;
+		m2.health.efs_rb_err = r.efs_rollback_errs;
+		m2.health.efs_fsg_ro_rejects = r.fsg_ro_rejects;
+		m2.health.gl_starve_recov = sg.starve_recoveries;
+		m2.health.gl_stale_evict = sg.stale_tx_evictions;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_CMP_E2E_BASE:%s\n", buf);
+
+		m2.health.gl_stale_evict = 1U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_CMP_E2E_CUR_OK:%s\n", buf);
+
+		m2.health.efs_rb_err = 1U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_CMP_E2E_CUR_RBERR:%s\n", buf);
+
+		mpss_m1_rmtfs_cleanup(&r);
+		g_m2_efs_ready = false;
+	}
+
+	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb, Wave 7 chk() & Wave 12 guard()) & privacy hygiene (%zu B)\n", strlen(buf));
 }
 
 /* ==========================================================================
@@ -1667,9 +1812,11 @@ def check_static_invariants() -> None:
     assert "QMI_IMS_SUB_SECONDARY" in code and "mpss_ims_quiesce_reset_sub(" in in_loop
     assert "mpss_ims_sub1_should_start(" in code
     assert "mpss_proxy_handover_eval(" in in_loop and "mpss_ssr_policy_eval(" in in_loop
-    # Wave 7 zero-PII self-check snapshot & dark-screen GLINK/RMTFS/TFTP invariants
+    # Wave 7-12 zero-PII self-check snapshot, guard(...) telemetry, dark-screen GLINK/RMTFS/TFTP & P0 DEL_CLIENT invariants
     assert "mpss_m2_selfcheck_is_ok(" in code and "mpss_m2_selfcheck_leak_count(" in code
     assert "chk(ok=%u,proxy=0x%x/" in code
+    assert "guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u)" in code
+    assert "mpss_gl_tx_starve_reset_session(" in in_loop
     assert "gl_reap_stale_intents(" in in_loop and "mpss_tftp_guard_before_poll(" in in_loop
 
     if "redwood_gps_init(" in code:
@@ -1734,12 +1881,19 @@ def run_asan_ubsan_tests() -> None:
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
         e2e_lines: dict[str, str] = {}
+        cmp_e2e_lines: dict[str, str] = {}
+        serial_e2e_lines: list[str] = []
         series_good: list[str] = []
         series_bad: list[str] = []
         for ln in run.stdout.splitlines():
             if ln.startswith("M2_LIVE_E2E_"):
                 tag, val = ln.split(":", 1)
                 e2e_lines[tag] = val
+            elif ln.startswith("M2_CMP_E2E_"):
+                tag, val = ln.split(":", 1)
+                cmp_e2e_lines[tag] = val
+            elif ln.startswith("M2_SERIAL_E2E_LINE:"):
+                serial_e2e_lines.append(ln.split(":", 1)[1])
             elif ln.startswith("M2_SERIES_E2E_GOOD:"):
                 series_good.append(ln.split(":", 1)[1])
             elif ln.startswith("M2_SERIES_E2E_BAD:"):
@@ -1806,17 +1960,19 @@ def run_asan_ubsan_tests() -> None:
         assert vc_doc["checks_failed"] == 0 and len(vc_doc["negative_guards"]) >= 7
         assert all(v == "CAUGHT" for v in vc_doc["negative_guards"].values())
 
-        v_cmp = subprocess.run(
-            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "compare-all"],
-            capture_output=True, text=True, check=False,
-        )
-        assert v_cmp.returncode == 0, f"verify_mpss_live.py --offline-fixture compare-all failed:\n{v_cmp.stdout}\n{v_cmp.stderr}"
-        vcmp_doc = json.loads(v_cmp.stdout)
-        assert vcmp_doc["schema"] == "nx789j.mpss.compare.v1" and vcmp_doc["verdict"] == "PASS" and vcmp_doc["readonly"] is True
-        assert vcmp_doc["checks_failed"] == 0 and len(vcmp_doc["negative_guards"]) >= 5
-        assert all(v == "CAUGHT" for v in vcmp_doc["negative_guards"].values())
+        for fix_name in ("diff-all", "compare-all"):
+            v_cmp = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", fix_name],
+                capture_output=True, text=True, check=False,
+            )
+            assert v_cmp.returncode == 0, f"verify_mpss_live.py --offline-fixture {fix_name} failed:\n{v_cmp.stdout}\n{v_cmp.stderr}"
+            vcmp_doc = json.loads(v_cmp.stdout)
+            assert vcmp_doc["schema"] == "nx789j.mpss.diff.v1" and vcmp_doc["compat_schema"] == "nx789j.mpss.compare.v1"
+            assert vcmp_doc["verdict"] == "PASS" and vcmp_doc["overall_pass"] is True and vcmp_doc["readonly"] is True
+            assert vcmp_doc["checks_failed"] == 0 and len(vcmp_doc["negative_guards"]) >= 7
+            assert all(v == "CAUGHT" for v in vcmp_doc["negative_guards"].values())
 
-        # Wave 11: --compare BASE CUR CLI positive + negative regression + HTML/MD diff export
+        # Wave 11-12: --compare BASE CUR CLI positive + negative regression (rc=2) + HTML/MD diff + --export-bundle/--verify-bundle
         base_j = rep_dir / "base_dark.json"
         cur_ok_j = rep_dir / "cur_dark_ok.json"
         cur_bad_j = rep_dir / "cur_dark_ssr_reg.json"
@@ -1834,24 +1990,124 @@ def run_asan_ubsan_tests() -> None:
         )
         cmp_html = rep_dir / "compare_ok.html"
         cmp_md = rep_dir / "compare_ok.md"
+        cmp_bundle = rep_dir / "mpss_diff_bundle"
         p_cmp_ok = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_j), str(cur_ok_j),
-             "--report-html", str(cmp_html), "--report-md", str(cmp_md)],
+             "--report-html", str(cmp_html), "--report-md", str(cmp_md), "--export-bundle", str(cmp_bundle)],
             capture_output=True, text=True, check=False,
         )
         assert p_cmp_ok.returncode == 0, f"--compare positive failed:\n{p_cmp_ok.stdout}\n{p_cmp_ok.stderr}"
         cmp_ok_doc = json.loads(p_cmp_ok.stdout)
-        assert cmp_ok_doc["schema"] == "nx789j.mpss.compare.v1" and cmp_ok_doc["verdict"] == "PASS"
+        assert cmp_ok_doc["schema"] == "nx789j.mpss.diff.v1" and cmp_ok_doc["verdict"] == "PASS" and cmp_ok_doc["overall_pass"] is True
         assert_clean_offline_report(cmp_html, cmp_md, "Cross-Wave MPSS Diff")
+
+        p_bnd_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(cmp_bundle)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_bnd_ok.returncode == 0, f"--verify-bundle failed:\n{p_bnd_ok.stdout}\n{p_bnd_ok.stderr}"
+        bnd_ok_doc = json.loads(p_bnd_ok.stdout)
+        assert bnd_ok_doc["schema"] == "nx789j.mpss.bundle.v1" and bnd_ok_doc["verdict"] == "PASS" and bnd_ok_doc["diff_artifacts"] >= 1
+
+        # Tamper mpss_diff.json inside bundle -> --verify-bundle MUST return rc=2 FAIL
+        diff_in_bnd = cmp_bundle / "mpss_diff.json"
+        diff_in_bnd.write_bytes(diff_in_bnd.read_bytes() + b"\n")
+        p_bnd_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(cmp_bundle)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_bnd_bad.returncode == 2, f"tampered --verify-bundle should return 2, got {p_bnd_bad.returncode}"
+        assert json.loads(p_bnd_bad.stdout)["verdict"] == "FAIL"
 
         p_cmp_bad = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_j), str(cur_bad_j)],
             capture_output=True, text=True, check=False,
         )
-        assert p_cmp_bad.returncode == 1, f"--compare SSR regression should return 1:\n{p_cmp_bad.stdout}"
+        assert p_cmp_bad.returncode == 2, f"--compare SSR regression should return 2, got {p_cmp_bad.returncode}:\n{p_cmp_bad.stdout}"
         cmp_bad_doc = json.loads(p_cmp_bad.stdout)
-        assert cmp_bad_doc["schema"] == "nx789j.mpss.compare.v1" and cmp_bad_doc["verdict"] == "FAIL"
+        assert cmp_bad_doc["schema"] == "nx789j.mpss.diff.v1" and cmp_bad_doc["verdict"] == "FAIL"
         assert any("compare_no_ssr_regression" in r for r in cmp_bad_doc["regressions"])
+
+        # Wave 12 REAL C->Python --serial-log E2E (lines emitted verbatim by real C mpss_m1_rmtfs_handle_req/reset_handles)
+        assert any("rmtfs EFS write refused (fsg read-only)" in ln for ln in serial_e2e_lines), f"missing real C fsg RO refusal line: {serial_e2e_lines}"
+        assert any("rmtfs SSR EFS shadow rollback rc=0" in ln for ln in serial_e2e_lines), f"missing real C SSR rollback line: {serial_e2e_lines}"
+        c_serial_log = rep_dir / "real_c_com6_ssr.log"
+        c_serial_text = (
+            "mpss-m1:   EFS gate load rc=0 ready=1 (fs1=8388608 fs2=8388608 fsg=8388608 fsc=4096; ZERO LUN5 writes)\n"
+            "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(333) ACV=1)\n"
+            "mpss-l2:   modem_dtb (PAS 0x26): PAS_AUTH_AND_RESET rc=0 ans=0x0\n"
+            "mpss-l2:   modem (PAS 0x4): PAS_AUTH_AND_RESET rc=0 ans=0x0\n"
+            "mpss-m1:   boot #0 MPSS READY in 405 ms (hakios_mpss_state=1)\n"
+            "mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)\n"
+            "mpss-m1:   per-client RPMh proxy drop (handover, prev=0x1f dropped=0x1f rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)\n"
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)\n"
+            "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)\n"
+            "mpss-m1:   EFS LUN5 verify (post-online): CLEAN (rc=0)\n"
+            "mpss-m1:   MPSS FATAL during resident run (+360000 ms): \"ssr_test_fault\"\n"
+            + "\n".join(serial_e2e_lines) + "\n"
+            "mpss-l2:   modem (PAS 0x4): PAS_SHUTDOWN final rc=0 ans=0x0 (first=-3145800, retries=1, 100 ms)\n"
+            "mpss-m1:   per-client RPMh proxy drop (post-pas-shutdown, prev=0x10 dropped=0x10 rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)\n"
+            "mpss-m1:   SSR crash #1 handled (ready_ms=405 up_s=360 ssctl=0 shut=0/0 win=1/3 tot=1 hr=1 backoff=500ms -> restarting)\n"
+            "mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x1f (cx=1 mss=1 MC0=1(333) SH0=1(333) CE0=1(333) ACV=1)\n"
+            "mpss-m1:   boot #1 pre-boot GLINK desc zeroed (off=0x14200)\n"
+            "mpss-m1:   boot #1 MPSS READY in 388 ms (hakios_mpss_state=1)\n"
+            "mpss-m1:   per-client RPMh proxy drop (handover, prev=0x1f dropped=0x1f rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)\n"
+            "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)\n"
+            "mpss-ims[sub1]: done (quiesced: ims_en 1->0 volte 1->1 skipped=0 retries=0)\n"
+            "mpss-m1:   GLINK TX intent starvation recovered (recov=1 len=128)\n"
+            "mpss-m1:   EFS LUN5 verify (sysctl): CLEAN (rc=0)\n"
+        )
+        c_serial_log.write_text(c_serial_text, encoding="utf-8", newline="\n")
+        c_ser_j = rep_dir / "real_c_serial.json"
+        p_cser = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log", str(c_serial_log),
+             "--serial-profile", "ssr-recovered", "--json-out", str(c_ser_j)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cser.returncode == 0, f"Real C->Py --serial-log failed:\n{p_cser.stdout}\n{p_cser.stderr}"
+        cser_doc = json.loads(p_cser.stdout)
+        assert cser_doc["schema"] == "nx789j.mpss.serial.v1" and cser_doc["verdict"] == "PASS"
+        assert cser_doc["summary"]["efs_fsg_ro_locks"] == 1 and cser_doc["summary"]["efs_rollbacks"] == 1
+        assert cser_doc["summary"]["fsg_ro_refused"] == 1 and cser_doc["summary"]["gl_starve_recovs"] == 1
+
+        # Negative P0 guard on real C serial log: inject v58-wave6 DEL_CLIENT rmtfs reclaim -> MUST FAIL
+        p_del_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-stdin", "--serial-profile", "ssr-recovered"],
+            input=c_serial_text + "mpss-m1:   QRTR DEL_CLIENT 0:8 -> reclaimed 1 rmtfs handle(s)\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_del_bad.returncode == 1 and json.loads(p_del_bad.stdout)["verdict"] == "FAIL"
+
+        # Wave 12 REAL C->Python --compare E2E (base vs cur_ok PASS, base vs cur_rberr FAIL rc=2)
+        for tag in ("M2_CMP_E2E_BASE", "M2_CMP_E2E_CUR_OK", "M2_CMP_E2E_CUR_RBERR"):
+            assert tag in cmp_e2e_lines, f"missing real C --compare E2E vector {tag}"
+        c_base_j = rep_dir / "c_cmp_base.json"
+        c_cur_ok_j = rep_dir / "c_cmp_cur_ok.json"
+        c_cur_err_j = rep_dir / "c_cmp_cur_rberr.json"
+        for tag, out_j, exp_rc in (
+            ("M2_CMP_E2E_BASE", c_base_j, 0),
+            ("M2_CMP_E2E_CUR_OK", c_cur_ok_j, 0),
+            ("M2_CMP_E2E_CUR_RBERR", c_cur_err_j, 1),
+        ):
+            p_gen = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--json-out", str(out_j)],
+                input=f"hw.nx789j_mpss_m2: {cmp_e2e_lines[tag]}\n",
+                capture_output=True, text=True, check=False,
+            )
+            assert p_gen.returncode == exp_rc, f"Real C->Py {tag} rc={p_gen.returncode} != {exp_rc}:\n{p_gen.stdout}"
+        p_ccmp_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(c_base_j), str(c_cur_ok_j)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ccmp_ok.returncode == 0 and json.loads(p_ccmp_ok.stdout)["verdict"] == "PASS"
+        p_ccmp_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(c_base_j), str(c_cur_err_j)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ccmp_bad.returncode == 2
+        ccmp_bad_doc = json.loads(p_ccmp_bad.stdout)
+        assert ccmp_bad_doc["schema"] == "nx789j.mpss.diff.v1" and ccmp_bad_doc["verdict"] == "FAIL"
+        assert any("compare_guard_efs_rollback_clean" in r for r in ccmp_bad_doc["regressions"])
 
         # COM6 --serial-log file + --serial-stdin negative + XSS escape round-trips
         ssr_serial_log = rep_dir / "com6_ssr.log"

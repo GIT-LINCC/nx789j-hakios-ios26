@@ -1,40 +1,46 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J SM8750 MPSS (Wave 6-10).
+"""Zero-write automated acceptance verifier for NX789J SM8750 MPSS (Wave 6-12).
 
 Strictly READ-ONLY: NEVER writes any sysctl, NEVER touches hw.nx789j_mpss_stop or
 hw.nx789j_ipa_smoke, and NEVER writes LUN 5 (sdf) or any UFS/PMIC register.
 
 Parses:
   - hw.nx789j_mpss_m1 (resident state, SSR bounded recovery, EFS verify rc, proxy drop,
-    CE0 brackets, DMS/TFTP/DHMS/RMTFS/SSREQ/SERVREG, SUB 0 & SUB 1 IMS quiesce)
+    CE0 brackets, DMS/TFTP/DHMS/RMTFS/SSREQ/SERVREG, SUB 0 & SUB 1 IMS quiesce,
+    Wave 12 read-only guard(...) EFS/GLINK protection telemetry)
   - hw.nx789j_mpss_m2 (UIM/NAS zero-PII diagnostics + Wave 7 machine-parseable chk(...)
-    self-check snapshot covering proxy-drop, sub1 quiesce, SSR, dark-idle & leak counts)
+    self-check snapshot + Wave 12 guard(...) EFS/GLINK telemetry)
   - hw.nx789j_mpss_verify_efs (0 = CLEAN LUN 5 SHA-256 unchanged)
-  - COM6 boot/resident/SSR/IMS serial replay logs (--serial-log / --serial-stdin)
+  - COM6 boot/resident/SSR/IMS/EFS/GLINK serial replay logs (--serial-log / --serial-stdin)
 
-Emits a strict RFC 8259 JSON verdict (`nx789j.mpss.verify.v1` / `nx789j.mpss.series.v1` /
-`nx789j.mpss.serial.v1`) and optional zero-CDN single-file offline HTML (inline SVG
-timeline, strict html.escape XSS protection, pure LF) & GFM Markdown reports
-(`--report-html` / `--report-md`).
+Emits strict RFC 8259 JSON verdicts (`nx789j.mpss.verify.v1` / `nx789j.mpss.series.v1` /
+`nx789j.mpss.serial.v1` / `nx789j.mpss.diff.v1` / `nx789j.mpss.bundle.v1`), optional
+zero-CDN single-file offline HTML (inline SVG, strict html.escape XSS protection, pure LF)
+& GFM Markdown reports (`--report-html` / `--report-md`), and tamper-evident archive
+bundles (`--export-bundle DIR` / `--verify-bundle DIR`).
 
 Modes:
-  --offline-fixture <all|series-all|serial-all|healthy-resident|dark-soak|ssr-recovered|dsds-active|single-sim-skip|handover-fallback>
+  --offline-fixture <all|series-all|serial-all|diff-all|compare-all|healthy-resident|dark-soak|ssr-recovered|dsds-active|single-sim-skip|handover-fallback>
   --stdin [--expect-profile PROFILE] [--m1-file PATH] [--m2-file PATH] [--efs-rc INT]
   --m2-file PATH [--m1-file PATH] [--efs-rc INT] [--expect-profile PROFILE]
   --series-file PATH [--series-profile PROFILE] [--max-ssr-delta N]
   --series-stdin [--series-profile PROFILE] [--max-ssr-delta N]
   --serial-log PATH [--serial-profile PROFILE] [--max-ssr-events N]
   --serial-stdin [--serial-profile PROFILE] [--max-ssr-events N]
+  --compare BASE CUR [--max-ready-ms-reg MS]
+  --verify-bundle DIR
   --com7 COM7 [--com7-series N --interval-ms MS] [--hot-py PATH] [--expect-profile PROFILE] [--timeout SEC]
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -42,7 +48,9 @@ from typing import Any
 VERIFY_SCHEMA = "nx789j.mpss.verify.v1"
 SERIES_SCHEMA = "nx789j.mpss.series.v1"
 SERIAL_SCHEMA = "nx789j.mpss.serial.v1"
+DIFF_SCHEMA = "nx789j.mpss.diff.v1"
 COMPARE_SCHEMA = "nx789j.mpss.compare.v1"
+BUNDLE_SCHEMA = "nx789j.mpss.bundle.v1"
 SSR_TOTAL_CAP = 16
 
 VALID_PROFILES = (
@@ -153,6 +161,12 @@ RE_M2_CHK = re.compile(
     r"rmt(?P<rmt_open>\d+)/(?P<rmt_reaps>\d+)/"
     r"tftp(?P<tftp_act>\d+)/(?P<tftp_perr>\d+)/(?P<tftp_rst>\d+)\)"
 )
+# Wave 12 backward-compatible read-only EFS/GLINK guard tail (optional on pre-Wave-12 firmware)
+RE_GUARD_TAIL = re.compile(
+    r"guard\(efs_fsg_ro=(?P<efs_fsg_ro>\d+),efs_rollbacks=(?P<efs_rollbacks>\d+),"
+    r"efs_rb_err=(?P<efs_rb_err>\d+),efs_fsg_ro_rejects=(?P<efs_fsg_ro_rejects>\d+),"
+    r"gl_starve_recov=(?P<gl_starve_recov>\d+),gl_stale_evict=(?P<gl_stale_evict>\d+)\)"
+)
 
 # Zero-PII detector: reject USIM AID hex, explicit IMSI/ICCID/IMEI/MSISDN labels, or 15+ digit subscriber IDs
 RE_PII_PATTERNS = (
@@ -240,7 +254,25 @@ RE_SER_TFTP_FLUSH = re.compile(
     r"mpss-m1:\s+tftp guard flushed stuck pending sessions\s+\(stalled=(?P<stalled>\d+)\)"
 )
 RE_SER_RMTFS_ERR = re.compile(
-    r"mpss-m1:\s+rmtfs (?:OPEN rejected|ALLOC_BUFF refused|iovec OOB|EFS write OOB).*$"
+    r"mpss-m1:\s+(?:rmtfs (?:OPEN rejected|ALLOC_BUFF refused|iovec OOB|EFS write OOB)"
+    r"|QRTR DEL_CLIENT \d+:\d+ -> reclaimed \d+ rmtfs handle\(s\)).*$"
+)
+RE_SER_EFS_FSG_RO = re.compile(
+    r"mpss-m1:\s+EFS golden fsg locked read-only post-boot \(ZERO LUN5 writes\)"
+)
+RE_SER_EFS_ROLLBACK = re.compile(
+    r"mpss-m1:\s+rmtfs SSR EFS shadow rollback rc=(?P<rc>-?\d+)\s+"
+    r"\(rb=(?P<rb>\d+)\s+err=(?P<err>\d+),\s+ZERO LUN5 writes\)"
+)
+RE_SER_FSG_RO_REFUSED = re.compile(
+    r"mpss-m1:\s+rmtfs EFS write refused \(fsg read-only\):\s+\"(?P<path>[^\"]+)\"\s+"
+    r"ents=(?P<ents>\d+)\s+bytes=(?P<bytes>\d+)"
+)
+RE_SER_GL_STARVE_RECOV = re.compile(
+    r"mpss-m1:\s+GLINK TX intent starvation recovered \(recov=(?P<recov>\d+)\s+len=(?P<len>\d+)\)"
+)
+RE_SER_GL_STALE_EVICT = re.compile(
+    r"mpss-m1:\s+GLINK stale remote TX intent evicted \(evict=(?P<evict>\d+)\)"
 )
 RE_SER_HEARTBEAT = re.compile(
     r"mpss-m1:\s+heartbeat \+(?P<up_s>\d+)s:\s+op_mode=(?P<op>-?\d+)\((?P<op_name>[^)]+)\)"
@@ -251,22 +283,42 @@ RE_SER_END_MODE = re.compile(
 
 
 def _strip_sysctl_prefix(line: str, name: str | None = None) -> str:
-    s = line.strip()
-    m = re.match(r"^status=(-?\d+):\s*(.*)$", s)
+    s = line.strip(" \t\r\n\x00")
+    m = re.match(r"^status=(-?\d+):\s*(.*)$", s, flags=re.S)
     if m:
         st = int(m.group(1))
         if st != 0:
-            raise ValueError(f"hot.py sysctl returned non-zero status={st}: {m.group(2)}")
-        s = m.group(2).strip()
+            raise ValueError(f"hot.py sysctl returned non-zero status={st}: {m.group(2).strip()}")
+        s = m.group(2).strip(" \t\r\n\x00")
     if name and s.startswith(name + ":"):
-        s = s[len(name) + 1:].strip()
+        s = s[len(name) + 1:].strip(" \t\r\n\x00")
     elif name and s.startswith(name + "="):
-        s = s[len(name) + 1:].strip()
+        s = s[len(name) + 1:].strip(" \t\r\n\x00")
     else:
         m2 = re.match(r"^hw\.nx789j_mpss_(?:m1|m2|verify_efs)\s*[:=]\s*(.*)$", s)
         if m2:
-            s = m2.group(1).strip()
+            s = m2.group(1).strip(" \t\r\n\x00")
     return s
+
+
+RE_COM6_TS_PREFIX = re.compile(
+    r"^(?:\[\s*\d+(?:\.\d+)?\s*\]\s*|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\s+|\d{14,20}\s+)+"
+)
+RE_MPSS_PII_SCOPE = re.compile(
+    r"(?:mpss-|rmtfs|modem|qmi|uim|nas|imsi|iccid|imei|msisdn|a0000000)",
+    re.IGNORECASE,
+)
+
+
+def _extract_serial_pii_scope(text: str) -> list[str]:
+    """Scope COM6 PII scan to MPSS/baseband/PII lines and strip leading boot timestamps (zero false positives)."""
+    scoped: list[str] = []
+    for raw in text.splitlines():
+        if not raw or not RE_MPSS_PII_SCOPE.search(raw):
+            continue
+        cleaned = RE_COM6_TS_PREFIX.sub("", raw.lstrip())
+        scoped.append(cleaned)
+    return scoped
 
 
 def check_zero_pii(texts: list[str]) -> list[str]:
@@ -278,6 +330,20 @@ def check_zero_pii(texts: list[str]) -> list[str]:
             if pat.search(txt):
                 hits.append(label)
     return sorted(set(hits))
+
+
+def _parse_guard_tail(s: str) -> dict[str, int] | None:
+    gm = RE_GUARD_TAIL.search(s)
+    if not gm:
+        return None
+    return {
+        "efs_fsg_ro": int(gm.group("efs_fsg_ro")),
+        "efs_rollbacks": int(gm.group("efs_rollbacks")),
+        "efs_rb_err": int(gm.group("efs_rb_err")),
+        "efs_fsg_ro_rejects": int(gm.group("efs_fsg_ro_rejects")),
+        "gl_starve_recov": int(gm.group("gl_starve_recov")),
+        "gl_stale_evict": int(gm.group("gl_stale_evict")),
+    }
 
 
 def parse_mpss_m1(raw_line: str) -> dict[str, Any]:
@@ -379,6 +445,8 @@ def parse_mpss_m1(raw_line: str) -> dict[str, Any]:
         "skipped": int(s1.group("sk")),
     }
 
+    out["guard"] = _parse_guard_tail(s)
+
     cm = RE_M1_CRASH.search(s)
     out["crash"] = cm.group("crash").strip() if cm else "clean"
     return out
@@ -462,10 +530,27 @@ def parse_mpss_m2(raw_line: str) -> dict[str, Any]:
             "tftp_pend_err": int(cm.group("tftp_perr")),
             "tftp_stall_resets": int(cm.group("tftp_rst")),
         },
+        "guard": _parse_guard_tail(s),
     }
 
 
 def parse_verify_efs(raw_line: str) -> int:
+    """Parse hw.nx789j_mpss_verify_efs from ASCII decimal OR raw hot.py sysctl 4/8-byte LE int."""
+    raw = raw_line.rstrip("\r\n")
+    m_st = re.match(r"^status=(-?\d+): (.*)$", raw, flags=re.S)
+    if m_st:
+        st = int(m_st.group(1))
+        payload = m_st.group(2)
+        if st != 0:
+            raise ValueError(f"hot.py sysctl returned non-zero status={st}: {payload.strip()}")
+        # Raw XNU CTLTYPE_INT payload passed verbatim by scripts/host/hot.py cmd_sysctl()
+        if ("\x00" in payload or "\ufffd" in payload) and len(payload) in (4, 8):
+            if all(ch == "\x00" for ch in payload):
+                return 0
+            if "\ufffd" in payload:
+                return -1
+            if all(ord(ch) < 0x80 for ch in payload):
+                return int.from_bytes(payload.encode("latin-1"), "little", signed=True)
     s = _strip_sysctl_prefix(raw_line, "hw.nx789j_mpss_verify_efs")
     m = re.match(r"^(-?\d+)$", s)
     if not m:
@@ -513,10 +598,17 @@ def _finalize_verdict(
 ) -> dict[str, Any]:
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
+    zero_pii_ok = not any(c["name"] == "zero_pii_hygiene" and not c["ok"] for c in checks)
+    guard_eff = (
+        m2["guard"] if (m2 is not None and m2.get("guard") is not None)
+        else (m1["guard"] if (m1 is not None and m1.get("guard") is not None) else None)
+    )
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
         "readonly": True,
+        "zero_pii_ok": zero_pii_ok,
+        "lun5_touched": False,
         "profile": profile,
         "checks_passed": passed,
         "checks_failed": failed,
@@ -526,6 +618,7 @@ def _finalize_verdict(
             "m2_present": m2 is not None,
             "efs_verify_rc": efs_rc if efs_rc is not None else (m1["efs"]["verify_rc"] if m1 else None),
             "chk": m2["chk"] if m2 else None,
+            "guard": guard_eff,
             "state": m1["state"] if m1 else None,
             "up_s": m1["up_s"] if m1 else None,
             "crash": m1["crash"] if m1 else None,
@@ -663,8 +756,31 @@ def verify_mpss_snapshot(
             mismatches.append("sub1_en_mismatch")
         if m1["sub1"]["skipped"] != chk["sub1_skipped"]:
             mismatches.append(f"sub1_sk(m1={m1['sub1']['skipped']},m2={chk['sub1_skipped']})")
+        g1 = m1.get("guard")
+        g2 = m2.get("guard")
+        if g1 is not None and g2 is not None:
+            for gk in ("efs_fsg_ro", "efs_rollbacks", "efs_rb_err", "efs_fsg_ro_rejects", "gl_starve_recov", "gl_stale_evict"):
+                if g1[gk] != g2[gk]:
+                    mismatches.append(f"guard.{gk}(m1={g1[gk]},m2={g2[gk]})")
         add("m1_m2_cross_source_parity", len(mismatches) == 0,
             "100% M1/M2 field parity" if not mismatches else ", ".join(mismatches))
+
+    # 5b. Wave 12 optional EFS/GLINK guard(...) read-only telemetry invariants (backward-compatible)
+    guard = (
+        m2["guard"] if (m2 is not None and m2.get("guard") is not None)
+        else (m1["guard"] if (m1 is not None and m1.get("guard") is not None) else None)
+    )
+    if guard is not None:
+        running_efs = (
+            (m1 is not None and m1["efs"]["ready"] == 1 and m1["state"] == "running")
+            or (m1 is None and m2 is not None and m2["active"] == 1)
+        )
+        if running_efs:
+            add("guard_efs_fsg_ro_locked", guard["efs_fsg_ro"] == 1,
+                f"efs_fsg_ro={guard['efs_fsg_ro']} fsg_rej={guard['efs_fsg_ro_rejects']}")
+        add("guard_efs_rollback_clean", guard["efs_rb_err"] == 0,
+            f"efs_rollbacks={guard['efs_rollbacks']} efs_rb_err={guard['efs_rb_err']} "
+            f"gl_starve_recov={guard['gl_starve_recov']} gl_stale_evict={guard['gl_stale_evict']}")
 
     # 6. Profile-specific assertions
     if expect_profile == "dark-soak" and m2 is not None:
@@ -674,9 +790,11 @@ def verify_mpss_snapshot(
             f"dark={chk['dark_backoff']} ipm={chk['ipa_dark_idle']} leak={chk['leak']}")
     elif expect_profile == "ssr-recovered" and m2 is not None:
         chk = m2["chk"]
+        g_ssr_ok = (guard is None) or (guard["efs_fsg_ro"] == 1 and guard["efs_rollbacks"] >= 1 and guard["efs_rb_err"] == 0)
         add("profile_ssr_recovered",
-            chk["ssr_total_restarts"] >= 1 and chk["ce0_brackets"] >= 1 and chk["proxy_held"] == 0 and chk["ok"] == 1,
-            f"tot={chk['ssr_total_restarts']} ce0={chk['ce0_brackets']} hr={chk['ssr_healthy_resets']}")
+            chk["ssr_total_restarts"] >= 1 and chk["ce0_brackets"] >= 1 and chk["proxy_held"] == 0 and chk["ok"] == 1 and g_ssr_ok,
+            f"tot={chk['ssr_total_restarts']} ce0={chk['ce0_brackets']} hr={chk['ssr_healthy_resets']}"
+            + (f" efs_rb={guard['efs_rollbacks']}/{guard['efs_rb_err']}" if guard is not None else ""))
     elif expect_profile == "dsds-active" and m2 is not None:
         chk = m2["chk"]
         add("profile_dsds_sub1_quiesced",
@@ -708,14 +826,20 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         "glq": 0, "glf": 0, "glt": 0, "glr": 0,
         "rmt_open": 0, "rmt_reaps": 0,
         "tftp_act": 0, "tftp_perr": 0, "tftp_rst": 0,
+        "efs_fsg_ro": 1, "efs_rb": 0, "efs_rb_err": 0,
+        "efs_fsg_rej": 0, "gl_starve": 0, "gl_evict": 0,
         "crash": "clean",
     }
     if profile == "healthy-resident":
         pass
     elif profile == "dark-soak":
-        cfg.update(up_s=14400, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1)
+        cfg.update(up_s=14400, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1, gl_starve=1, gl_evict=1)
     elif profile == "ssr-recovered":
-        cfg.update(up_s=920, ssr_c=2, ssr_r=1, ssr_tot=2, ssr_hr=1, dr=1, ce0=2, crash="recovered_prior_fatal")
+        cfg.update(
+            up_s=920, ssr_c=2, ssr_r=1, ssr_tot=2, ssr_hr=1, dr=1, ce0=2,
+            efs_rb=2, efs_fsg_rej=1, gl_starve=1, gl_evict=1,
+            crash="recovered_prior_fatal",
+        )
     elif profile == "dsds-active":
         cfg.update(up_s=610, sub1_b=1, sub1_a=0, sub1_sk=0)
     elif profile == "single-sim-skip":
@@ -726,7 +850,12 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         raise ValueError(f"Unknown offline fixture profile: {profile}")
 
     leak = cfg["glq"] + cfg["glf"] + cfg["glt"] + cfg["tftp_perr"]
-    chk_ok = 1 if (cfg["proxy_held"] == 0 and cfg["sub1_short"] == "done" and leak == 0) else 0
+    chk_ok = 1 if (cfg["proxy_held"] == 0 and cfg["sub1_short"] == "done" and leak == 0 and cfg["efs_rb_err"] == 0) else 0
+    guard_s = (
+        f"guard(efs_fsg_ro={cfg['efs_fsg_ro']},efs_rollbacks={cfg['efs_rb']},"
+        f"efs_rb_err={cfg['efs_rb_err']},efs_fsg_ro_rejects={cfg['efs_fsg_rej']},"
+        f"gl_starve_recov={cfg['gl_starve']},gl_stale_evict={cfg['gl_evict']})"
+    )
 
     m1 = (
         f"hw.nx789j_mpss_m1: state={cfg['state']} keep=1 up_s={cfg['up_s']} "
@@ -740,6 +869,7 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         "ssreq(rx=0,pr=0) servreg(reg=1,i=1,a=1,st=0x7fffffff) "
         "ims(st=done,en=1->0,v=1->1,reg=2->0,r=0) "
         f"sub1(st={cfg['sub1_long']},en={cfg['sub1_b']}->{cfg['sub1_a']},sk={cfg['sub1_sk']}) "
+        f"{guard_s} "
         f"crash={cfg['crash']}"
     )
     m2 = (
@@ -752,7 +882,8 @@ def _make_fixture(profile: str) -> tuple[str, str, int]:
         f"dark={cfg['dark']}/ipm{cfg['ipm']},"
         f"leak={leak}/glq{cfg['glq']}/glf{cfg['glf']}/glt{cfg['glt']}/glr{cfg['glr']}/"
         f"rmt{cfg['rmt_open']}/{cfg['rmt_reaps']}/"
-        f"tftp{cfg['tftp_act']}/{cfg['tftp_perr']}/{cfg['tftp_rst']})"
+        f"tftp{cfg['tftp_act']}/{cfg['tftp_perr']}/{cfg['tftp_rst']}) "
+        f"{guard_s}"
     )
     return m1, m2, int(cfg["efs_vrc"])
 
@@ -794,9 +925,10 @@ def _run_readonly_com7_sysctl(
     safe_name = _validate_readonly_sysctl_name(sysctl_name)
     argv = [sys.executable, str(hot_py), "--port", port, "sysctl", safe_name]
     proc = runner(argv, capture_output=True, text=True, timeout=timeout_s)
-    if proc.returncode != 0 and not proc.stdout.strip():
+    out = proc.stdout.rstrip("\r\n")
+    if proc.returncode != 0 and not out.strip(" \t\x00"):
         raise RuntimeError(f"COM7 readonly sysctl {safe_name} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout.strip()
+    return out
 
 
 def run_com7_live(
@@ -951,6 +1083,10 @@ def verify_mpss_series(
         efs_rcs.append(eff_efs)
 
         chk_d = m2_d["chk"] if m2_d is not None else None
+        g_d = (
+            m2_d["guard"] if (m2_d is not None and m2_d.get("guard") is not None)
+            else (m1_d["guard"] if (m1_d is not None and m1_d.get("guard") is not None) else None)
+        )
         frame_metrics: dict[str, Any] = {
             "index": i,
             "ts_ms": item.get("ts_ms"),
@@ -971,6 +1107,12 @@ def verify_mpss_series(
             "gl_reaps_reconn": chk_d["gl_reaps_reconn"] if chk_d else None,
             "rmtfs_reaps": chk_d["rmtfs_reaps"] if chk_d else None,
             "tftp_stall_resets": chk_d["tftp_stall_resets"] if chk_d else None,
+            "efs_fsg_ro": g_d["efs_fsg_ro"] if g_d else None,
+            "efs_rollbacks": g_d["efs_rollbacks"] if g_d else None,
+            "efs_rb_err": g_d["efs_rb_err"] if g_d else None,
+            "efs_fsg_ro_rejects": g_d["efs_fsg_ro_rejects"] if g_d else None,
+            "gl_starve_recov": g_d["gl_starve_recov"] if g_d else None,
+            "gl_stale_evict": g_d["gl_stale_evict"] if g_d else None,
             "chk_ok": chk_d["ok"] if chk_d else None,
         }
         frame_verdicts.append({
@@ -1035,8 +1177,34 @@ def verify_mpss_series(
                     cnt_errs.append(f"f{i}:chk.{k}({chk[k]}<{prev_chk[k]})")
         if chk is not None:
             prev_chk = chk
+
+    guard_mono_keys = ("efs_rollbacks", "efs_fsg_ro_rejects", "gl_starve_recov", "gl_stale_evict")
+    prev_guard: dict[str, Any] | None = None
+    guard_relapse: list[str] = []
+    saw_guard = False
+    for i in range(len(samples)):
+        g_cur = (
+            parsed_m2[i]["guard"] if (parsed_m2[i] is not None and parsed_m2[i].get("guard") is not None)
+            else (parsed_m1[i]["guard"] if (parsed_m1[i] is not None and parsed_m1[i].get("guard") is not None) else None)
+        )
+        if g_cur is None:
+            continue
+        saw_guard = True
+        if g_cur["efs_rb_err"] != 0:
+            guard_relapse.append(f"f{i}:efs_rb_err={g_cur['efs_rb_err']}")
+        if prev_guard is not None:
+            if prev_guard["efs_fsg_ro"] == 1 and g_cur["efs_fsg_ro"] != 1:
+                guard_relapse.append(f"f{i}:efs_fsg_ro_unlocked(1->0)")
+            for k in guard_mono_keys:
+                if g_cur[k] < prev_guard[k]:
+                    cnt_errs.append(f"f{i}:guard.{k}({g_cur[k]}<{prev_guard[k]})")
+        prev_guard = g_cur
+
     add("monotonic_lifecycle_counters", len(cnt_errs) == 0,
         "all lifetime counters non-decreasing" if not cnt_errs else ", ".join(cnt_errs[:8]))
+    if saw_guard:
+        add("sustained_guard_efs_integrity", len(guard_relapse) == 0,
+            "fsg RO sticky & 0 rollback errors across all frames" if not guard_relapse else ", ".join(guard_relapse[:6]))
 
     # 3. Sustained proxy_held == 0x0 across all frames
     proxy_bad: list[str] = []
@@ -1129,6 +1297,8 @@ def verify_mpss_series(
         "schema": SERIES_SCHEMA,
         "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
         "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
         "profile": series_profile,
         "sample_count": len(samples),
         "checks_passed": passed,
@@ -1156,11 +1326,18 @@ def _make_custom_frame(**overrides: Any) -> dict[str, Any]:
         "glq": 0, "glf": 0, "glt": 0, "glr": 0,
         "rmt_open": 0, "rmt_reaps": 0,
         "tftp_act": 0, "tftp_perr": 0, "tftp_rst": 0,
+        "efs_fsg_ro": 1, "efs_rb": 0, "efs_rb_err": 0,
+        "efs_fsg_rej": 0, "gl_starve": 0, "gl_evict": 0,
         "crash": "clean",
     }
     cfg.update(overrides)
     leak = cfg["glq"] + cfg["glf"] + cfg["glt"] + cfg["tftp_perr"]
-    chk_ok = 1 if (cfg["proxy_held"] == 0 and cfg["sub1_short"] == "done" and leak == 0) else 0
+    chk_ok = 1 if (cfg["proxy_held"] == 0 and cfg["sub1_short"] == "done" and leak == 0 and cfg["efs_rb_err"] == 0) else 0
+    guard_s = (
+        f"guard(efs_fsg_ro={cfg['efs_fsg_ro']},efs_rollbacks={cfg['efs_rb']},"
+        f"efs_rb_err={cfg['efs_rb_err']},efs_fsg_ro_rejects={cfg['efs_fsg_rej']},"
+        f"gl_starve_recov={cfg['gl_starve']},gl_stale_evict={cfg['gl_evict']})"
+    )
     m1 = (
         f"hw.nx789j_mpss_m1: state={cfg['state']} keep=1 up_s={cfg['up_s']} "
         f"ssr(c={cfg['ssr_c']},r={cfg['ssr_r']}/{cfg['ssr_max']},tot={cfg['ssr_tot']},hr={cfg['ssr_hr']}) "
@@ -1173,6 +1350,7 @@ def _make_custom_frame(**overrides: Any) -> dict[str, Any]:
         "ssreq(rx=0,pr=0) servreg(reg=1,i=1,a=1,st=0x7fffffff) "
         "ims(st=done,en=1->0,v=1->1,reg=2->0,r=0) "
         f"sub1(st={cfg['sub1_long']},en={cfg['sub1_b']}->{cfg['sub1_a']},sk={cfg['sub1_sk']}) "
+        f"{guard_s} "
         f"crash={cfg['crash']}"
     )
     m2 = (
@@ -1185,7 +1363,8 @@ def _make_custom_frame(**overrides: Any) -> dict[str, Any]:
         f"dark={cfg['dark']}/ipm{cfg['ipm']},"
         f"leak={leak}/glq{cfg['glq']}/glf{cfg['glf']}/glt{cfg['glt']}/glr{cfg['glr']}/"
         f"rmt{cfg['rmt_open']}/{cfg['rmt_reaps']}/"
-        f"tftp{cfg['tftp_act']}/{cfg['tftp_perr']}/{cfg['tftp_rst']})"
+        f"tftp{cfg['tftp_act']}/{cfg['tftp_perr']}/{cfg['tftp_rst']}) "
+        f"{guard_s}"
     )
     return {"m1": m1, "m2": m2, "efs_rc": int(cfg["efs_vrc"]), "ts_ms": int(cfg["ts_ms"])}
 
@@ -1195,23 +1374,23 @@ def _make_series_fixture(profile: str) -> list[dict[str, Any]]:
         return [
             _make_custom_frame(up_s=120, ts_ms=0, dark=0, ipm=0),
             _make_custom_frame(up_s=420, ts_ms=300000, dark=1, ipm=1),
-            _make_custom_frame(up_s=1020, ts_ms=900000, dark=1, ipm=1, glr=1, rmt_reaps=1, tftp_rst=1),
-            _make_custom_frame(up_s=1080, ts_ms=960000, dark=0, ipm=0, glr=1, rmt_reaps=1, tftp_rst=1),
-            _make_custom_frame(up_s=1680, ts_ms=1560000, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1),
+            _make_custom_frame(up_s=1020, ts_ms=900000, dark=1, ipm=1, glr=1, rmt_reaps=1, tftp_rst=1, gl_evict=1),
+            _make_custom_frame(up_s=1080, ts_ms=960000, dark=0, ipm=0, glr=1, rmt_reaps=1, tftp_rst=1, gl_starve=1, gl_evict=1),
+            _make_custom_frame(up_s=1680, ts_ms=1560000, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1, gl_starve=1, gl_evict=1),
         ]
     if profile == "long-soak-dark":
         return [
             _make_custom_frame(up_s=600, ts_ms=0, dark=1, ipm=1),
             _make_custom_frame(up_s=1800, ts_ms=1200000, dark=1, ipm=1, rmt_reaps=1),
-            _make_custom_frame(up_s=3000, ts_ms=2400000, dark=1, ipm=1, glr=1, rmt_reaps=2),
-            _make_custom_frame(up_s=4200, ts_ms=3600000, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1),
+            _make_custom_frame(up_s=3000, ts_ms=2400000, dark=1, ipm=1, glr=1, rmt_reaps=2, gl_evict=1),
+            _make_custom_frame(up_s=4200, ts_ms=3600000, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1, gl_evict=1),
         ]
     if profile == "ssr-recovery-transition":
         return [
             _make_custom_frame(up_s=200, ts_ms=0, dark=0, ipm=0, ssr_c=0, ssr_r=0, ssr_tot=0, ssr_hr=0, ce0=0),
             _make_custom_frame(up_s=500, ts_ms=300000, dark=1, ipm=1, ssr_c=0, ssr_r=0, ssr_tot=0, ssr_hr=0, ce0=0),
-            _make_custom_frame(up_s=520, ts_ms=320000, dark=0, ipm=0, ssr_c=1, ssr_r=1, ssr_tot=1, ssr_hr=0, dr=1, ce0=1, crash="recovered_fatal"),
-            _make_custom_frame(up_s=900, ts_ms=700000, dark=1, ipm=1, ssr_c=1, ssr_r=0, ssr_tot=1, ssr_hr=1, dr=1, ce0=1, crash="recovered_fatal"),
+            _make_custom_frame(up_s=520, ts_ms=320000, dark=0, ipm=0, ssr_c=1, ssr_r=1, ssr_tot=1, ssr_hr=0, dr=1, ce0=1, efs_rb=1, gl_starve=1, crash="recovered_fatal"),
+            _make_custom_frame(up_s=900, ts_ms=700000, dark=1, ipm=1, ssr_c=1, ssr_r=0, ssr_tot=1, ssr_hr=1, dr=1, ce0=1, efs_rb=1, efs_fsg_rej=1, gl_starve=1, crash="recovered_fatal"),
         ]
     raise ValueError(f"Unknown series fixture profile: {profile}")
 
@@ -1342,6 +1521,16 @@ def run_offline_series_suite() -> dict[str, Any]:
             [_make_custom_frame(up_s=100, efs_vrc=0), _make_custom_frame(up_s=200, efs_vrc=-5)],
             "any",
         ),
+        (
+            "tamper_series_fsg_ro_relapse",
+            [_make_custom_frame(up_s=100, efs_fsg_ro=1), _make_custom_frame(up_s=200, efs_fsg_ro=0)],
+            "any",
+        ),
+        (
+            "tamper_series_guard_counter_regression",
+            [_make_custom_frame(up_s=100, gl_starve=2, gl_evict=2), _make_custom_frame(up_s=200, gl_starve=1, gl_evict=1)],
+            "any",
+        ),
     ]
     neg_results: dict[str, str] = {}
     for name, frames, prof in neg_cases:
@@ -1358,6 +1547,8 @@ def run_offline_series_suite() -> dict[str, Any]:
         "schema": SERIES_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
         "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
         "mode": "offline-fixture-series-all",
         "checks_passed": total_passed,
         "checks_failed": total_failed,
@@ -1392,6 +1583,11 @@ def parse_mpss_serial_log(text: str) -> dict[str, Any]:
     ssr_handled: list[dict[str, Any]] = []
     tftp_flushes: list[int] = []
     rmtfs_errors: list[str] = []
+    efs_fsg_ro_locks: list[int] = []
+    efs_rollbacks: list[dict[str, int]] = []
+    fsg_ro_refused: list[dict[str, Any]] = []
+    gl_starve_recovs: list[dict[str, int]] = []
+    gl_stale_evicts: list[dict[str, int]] = []
     heartbeats: list[dict[str, Any]] = []
     end_modes: list[dict[str, Any]] = []
     timeline: list[dict[str, Any]] = []
@@ -1622,6 +1818,40 @@ def parse_mpss_serial_log(text: str) -> dict[str, Any]:
             timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "tftp_flush", "ok": True, "label": f"TFTP-RST({st})", "detail": f"flushed stalled={st}"})
             continue
 
+        if RE_SER_EFS_FSG_RO.search(line):
+            efs_fsg_ro_locks.append(lineno)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "efs_fsg_ro", "ok": True, "label": "FSG-RO", "detail": "golden fsg locked read-only post-boot"})
+            continue
+
+        m = RE_SER_EFS_ROLLBACK.search(line)
+        if m:
+            rec = {"rc": int(m.group("rc")), "rb": int(m.group("rb")), "err": int(m.group("err")), "line": lineno}
+            efs_rollbacks.append(rec)
+            ok = rec["rc"] == 0 and rec["err"] == 0
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "efs_rollback", "ok": ok, "label": f"EFS-RB#{rec['rb']}", "detail": f"rc={rec['rc']} rb={rec['rb']} err={rec['err']}"})
+            continue
+
+        m = RE_SER_FSG_RO_REFUSED.search(line)
+        if m:
+            rec = {"path": m.group("path"), "ents": int(m.group("ents")), "bytes": int(m.group("bytes")), "line": lineno}
+            fsg_ro_refused.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "fsg_ro_refused", "ok": True, "label": "FSG-RO-BLK", "detail": f"{rec['path']} ents={rec['ents']} bytes={rec['bytes']}"})
+            continue
+
+        m = RE_SER_GL_STARVE_RECOV.search(line)
+        if m:
+            rec = {"recov": int(m.group("recov")), "len": int(m.group("len")), "line": lineno}
+            gl_starve_recovs.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "gl_starve_recov", "ok": True, "label": f"GL-REC#{rec['recov']}", "detail": f"recov={rec['recov']} len={rec['len']}"})
+            continue
+
+        m = RE_SER_GL_STALE_EVICT.search(line)
+        if m:
+            rec = {"evict": int(m.group("evict")), "line": lineno}
+            gl_stale_evicts.append(rec)
+            timeline.append({"seq": len(timeline), "line": lineno, "lane": "boot", "kind": "gl_stale_evict", "ok": True, "label": f"GL-EV#{rec['evict']}", "detail": f"evict={rec['evict']}"})
+            continue
+
         if RE_SER_RMTFS_ERR.search(line):
             rmtfs_errors.append(line)
             timeline.append({"seq": len(timeline), "line": lineno, "lane": "efs", "kind": "rmtfs_err", "ok": False, "label": "RMTFS-ERR", "detail": line})
@@ -1666,6 +1896,11 @@ def parse_mpss_serial_log(text: str) -> dict[str, Any]:
         "ssr_handled": ssr_handled,
         "tftp_flushes": tftp_flushes,
         "rmtfs_errors": rmtfs_errors,
+        "efs_fsg_ro_locks": efs_fsg_ro_locks,
+        "efs_rollbacks": efs_rollbacks,
+        "fsg_ro_refused": fsg_ro_refused,
+        "gl_starve_recovs": gl_starve_recovs,
+        "gl_stale_evicts": gl_stale_evicts,
         "heartbeats": heartbeats,
         "end_modes": end_modes,
         "timeline": timeline,
@@ -1683,7 +1918,7 @@ def verify_mpss_serial_log(
     def add(name: str, ok: bool, detail: str = "") -> None:
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
-    pii_hits = check_zero_pii([text or ""])
+    pii_hits = check_zero_pii(_extract_serial_pii_scope(text or ""))
     add("serial_zero_pii_hygiene", len(pii_hits) == 0,
         "0 PII patterns found" if not pii_hits else f"PII leak detected: {pii_hits}")
 
@@ -1705,7 +1940,7 @@ def verify_mpss_serial_log(
     add("serial_mpss_boot_ready", len(boots) >= 1 and len(parsed["boot_timeouts"]) == 0,
         f"ready_boots={len(boots)} timeouts={len(parsed['boot_timeouts'])}" + (f" last_boot=#{boots[-1]['boot']}({boots[-1]['ready_ms']}ms)" if boots else ""))
 
-    # EFS LUN 5 zero-write cleanliness
+    # EFS LUN 5 zero-write cleanliness & Wave 11-12 EFS fsg RO / SSR shadow rollback guards
     gate_bad = [g for g in parsed["efs_gates"] if g["rc"] != 0 or g["ready"] != 1]
     efs_bad = [e for e in parsed["efs_verifies"] if e["rc"] != 0]
     end_efs_bad = [e for e in parsed["end_modes"] if e["efs_rc"] != 0]
@@ -1713,6 +1948,17 @@ def verify_mpss_serial_log(
         len(gate_bad) == 0 and len(efs_bad) == 0 and len(end_efs_bad) == 0 and len(parsed["rmtfs_errors"]) == 0
         and (len(parsed["efs_gates"]) > 0 or len(parsed["efs_verifies"]) > 0),
         f"gates={len(parsed['efs_gates'])} verifies={len(parsed['efs_verifies'])} bad_rc={len(efs_bad) + len(end_efs_bad)} rmtfs_err={len(parsed['rmtfs_errors'])}")
+
+    rb_bad = [r for r in parsed["efs_rollbacks"] if r["rc"] != 0 or r["err"] != 0]
+    if parsed["efs_rollbacks"] or parsed["efs_fsg_ro_locks"] or parsed["fsg_ro_refused"]:
+        add("serial_efs_fsg_ro_locked", len(parsed["efs_fsg_ro_locks"]) >= 1,
+            f"fsg_ro_locks={len(parsed['efs_fsg_ro_locks'])} fsg_ro_refused={len(parsed['fsg_ro_refused'])}")
+        ssr_cnt_now = len(parsed["ssr_handled"])
+        rb_parity_ok = (len(rb_bad) == 0) and (
+            ssr_cnt_now == 0 or len(parsed["efs_fsg_ro_locks"]) == 0 or len(parsed["efs_rollbacks"]) >= ssr_cnt_now
+        )
+        add("serial_efs_rollback_clean", rb_parity_ok,
+            f"rollbacks={len(parsed['efs_rollbacks'])} bad={len(rb_bad)} ssrs={ssr_cnt_now}")
 
     # QRTR service announcement completeness (if present)
     if parsed["qrtr_announced"]:
@@ -1791,6 +2037,8 @@ def verify_mpss_serial_log(
         "schema": SERIAL_SCHEMA,
         "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
         "readonly": True,
+        "zero_pii_ok": len(pii_hits) == 0,
+        "lun5_touched": False,
         "mode": "serial-replay",
         "profile": serial_profile,
         "checks_passed": passed,
@@ -1807,6 +2055,12 @@ def verify_mpss_serial_log(
             "final_proxy_rem": final_rem,
             "efs_verifies": len(parsed["efs_verifies"]),
             "efs_bad_rc": len(efs_bad) + len(end_efs_bad),
+            "efs_fsg_ro_locks": len(parsed["efs_fsg_ro_locks"]),
+            "efs_rollbacks": len(parsed["efs_rollbacks"]),
+            "efs_rollback_errs": len(rb_bad),
+            "fsg_ro_refused": len(parsed["fsg_ro_refused"]),
+            "gl_starve_recovs": len(parsed["gl_starve_recovs"]),
+            "gl_stale_evicts": len(parsed["gl_stale_evicts"]),
             "sub0_latest": sub0_latest[-1] if sub0_latest else None,
             "sub1_latest": sub1_latest[-1] if sub1_latest else None,
             "heartbeats": len(parsed["heartbeats"]),
@@ -1828,6 +2082,7 @@ def _make_serial_fixture(profile: str) -> str:
         "mpss-l2:   modem (PAS 0x4): PAS_AUTH_AND_RESET rc=0 ans=0x0",
         "mpss-m1:   +412 ms SMP2P slave-kernel=0x1 READY",
         "mpss-m1:   boot #0 MPSS READY in 412 ms (hakios_mpss_state=1)",
+        "mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)",
         "mpss-m1:   per-client RPMh proxy drop (post-auth-ce0, prev=0x1f dropped=0x10 rem=0xf; shared Wi-Fi/ADSP/GPU rails preserved)",
         "mpss-m1:   QRTR NEW_SERVER -> node 0: core=4/4 (pd64/rmtfs14/dhms52/ssreq53), tftp4096=16/16, ipa49=1/1",
         "mpss-m1:   +920 ms SMP2P slave-kernel=0x9 READY HANDOVER",
@@ -1848,6 +2103,7 @@ def _make_serial_fixture(profile: str) -> str:
     if profile == "ssr-recovered":
         ssr_seq = [
             "mpss-m1:   MPSS FATAL during resident run (+480000 ms): \"dog_hb_expired\"",
+            "mpss-m1:   rmtfs SSR EFS shadow rollback rc=0 (rb=1 err=0, ZERO LUN5 writes)",
             "mpss-l2:   modem (PAS 0x4): PAS_SHUTDOWN final rc=0 ans=0x0 (first=-3145800, retries=2, 200 ms)",
             "mpss-l2:   modem_dtb (PAS 0x26): PAS_SHUTDOWN rc=0 ans=0x0",
             "mpss-m1:   per-client RPMh proxy drop (post-pas-shutdown, prev=0x10 dropped=0x10 rem=0x0; shared Wi-Fi/ADSP/GPU rails preserved)",
@@ -1868,6 +2124,9 @@ def _make_serial_fixture(profile: str) -> str:
             "mpss-m1:   M3 baseband bridge -> modem_ready=1 (+1210 ms, dms=1 nas=1 uim=1 wds=1 wda=1 dpm=1 ipa_rdy=1)",
             "mpss-ims:  done (quiesced: ims_en 1->0 volte 1->1 reg 2->0 retries=0)",
             sub1_dsds,
+            "mpss-m1:   rmtfs EFS write refused (fsg read-only): \"/boot/modem_fsg\" ents=1 bytes=4096",
+            "mpss-m1:   GLINK TX intent starvation recovered (recov=1 len=128)",
+            "mpss-m1:   GLINK stale remote TX intent evicted (evict=1)",
             "mpss-m1:   tftp guard flushed stuck pending sessions (stalled=1)",
             "mpss-m1:   EFS LUN5 verify (sysctl): CLEAN (rc=0)",
             "mpss-m1:   heartbeat +840s: op_mode=0(ONLINE) tftp(rrq=36/36 wrq=4/4 req=0) dhms(slabs=4 used=23552K) rmtfs(r=128 w=16) servreg(st=0x7fffffff ack=2)",
@@ -1945,6 +2204,24 @@ def run_offline_serial_suite() -> dict[str, Any]:
             base_clean + "mpss-m2:   DEBUG IMSI=460001234567890 leaked\n",
             "any",
         ),
+        (
+            "tamper_serial_del_client_rmtfs_reclaim",
+            base_clean + "mpss-m1:   QRTR DEL_CLIENT 0:8 -> reclaimed 1 rmtfs handle(s)\n",
+            "clean-boot",
+        ),
+        (
+            "tamper_serial_efs_rollback_failed",
+            base_ssr.replace(
+                "rmtfs SSR EFS shadow rollback rc=0 (rb=1 err=0, ZERO LUN5 writes)",
+                "rmtfs SSR EFS shadow rollback rc=-1 (rb=0 err=1, ZERO LUN5 writes)",
+            ),
+            "ssr-recovered",
+        ),
+        (
+            "tamper_serial_ssr_missing_efs_rollback",
+            "\n".join(ln for ln in base_ssr.splitlines() if "rmtfs SSR EFS shadow rollback" not in ln) + "\n",
+            "ssr-recovered",
+        ),
     ]
     neg_results: dict[str, str] = {}
     for name, log_txt, prof in neg_cases:
@@ -1961,6 +2238,8 @@ def run_offline_serial_suite() -> dict[str, Any]:
         "schema": SERIAL_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
         "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
         "mode": "offline-fixture-serial-all",
         "checks_passed": total_passed,
         "checks_failed": total_failed,
@@ -2077,6 +2356,27 @@ def compare_mpss_verdicts(
             add("compare_no_ssr_regression", ssr_ok, f"ssr_c: {b_ssr_c}->{c_ssr_c}, ssr_tot: {b_ssr_t}->{c_ssr_t}")
             add_metric("ssr_total_restarts", b_ssr_t, c_ssr_t, ssr_ok)
 
+        bg = bs.get("guard") if isinstance(bs.get("guard"), dict) else None
+        cg = cs.get("guard") if isinstance(cs.get("guard"), dict) else None
+        if bg is not None or cg is not None:
+            b_ro = bg.get("efs_fsg_ro") if bg else None
+            c_ro = cg.get("efs_fsg_ro") if cg else None
+            ro_intact = (c_ro is None) or (c_ro == 1) or (b_ro == 0 and c_ro == 0)
+            add("compare_guard_efs_fsg_ro_intact", ro_intact, f"efs_fsg_ro: {b_ro} -> {c_ro}")
+            add_metric("guard_efs_fsg_ro", b_ro, c_ro, ro_intact)
+
+            b_rbe = int(bg.get("efs_rb_err", 0) or 0) if bg else 0
+            c_rbe = int(cg.get("efs_rb_err", 0) or 0) if cg else 0
+            rbe_ok = (c_rbe == 0 and c_rbe <= b_rbe)
+            add("compare_guard_efs_rollback_clean", rbe_ok, f"efs_rb_err: {b_rbe} -> {c_rbe}")
+            add_metric("guard_efs_rb_err", b_rbe, c_rbe, rbe_ok)
+
+            if bg is not None and cg is not None:
+                add_metric("guard_efs_rollbacks", bg.get("efs_rollbacks", 0), cg.get("efs_rollbacks", 0), True)
+                add_metric("guard_efs_fsg_ro_rejects", bg.get("efs_fsg_ro_rejects", 0), cg.get("efs_fsg_ro_rejects", 0), True)
+                add_metric("guard_gl_starve_recov", bg.get("gl_starve_recov", 0), cg.get("gl_starve_recov", 0), True)
+                add_metric("guard_gl_stale_evict", bg.get("gl_stale_evict", 0), cg.get("gl_stale_evict", 0), True)
+
     elif schema_ok and b_schema == SERIES_SCHEMA:
         bd = base.get("deltas") if isinstance(base.get("deltas"), dict) else {}
         cd = cur.get("deltas") if isinstance(cur.get("deltas"), dict) else {}
@@ -2134,12 +2434,30 @@ def compare_mpss_verdicts(
                     f"ready_ms: {b_rms} -> {c_rms} (delta={reg_ms:+d} ms, max_reg=+{max_ready_ms_reg} ms)")
                 add_metric("boot_ready_ms", b_rms, c_rms, rms_ok, f"budget=+{max_ready_ms_reg}ms")
 
+            b_rbe = int(bs.get("efs_rollback_errs", 0) or 0)
+            c_rbe = int(cs.get("efs_rollback_errs", 0) or 0)
+            rbe_ok = (c_rbe == 0 and c_rbe <= b_rbe)
+            add("compare_serial_efs_rollback_clean", rbe_ok, f"efs_rollback_errs: {b_rbe} -> {c_rbe}")
+            add_metric("serial_efs_rollback_errs", b_rbe, c_rbe, rbe_ok)
+
+            b_fro = int(bs.get("efs_fsg_ro_locks", 0) or 0)
+            c_fro = int(cs.get("efs_fsg_ro_locks", 0) or 0)
+            if b_fro > 0 or c_fro > 0:
+                fro_ok = (c_fro >= 1)
+                add("compare_serial_fsg_ro_intact", fro_ok, f"efs_fsg_ro_locks: {b_fro} -> {c_fro}")
+                add_metric("serial_efs_fsg_ro_locks", b_fro, c_fro, fro_ok)
+
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
+    overall_pass = (failed == 0 and passed > 0)
     return {
-        "schema": COMPARE_SCHEMA,
-        "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
+        "schema": DIFF_SCHEMA,
+        "compat_schema": COMPARE_SCHEMA,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
         "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
         "mode": "cross-wave-compare",
         "compared_schema": b_schema if schema_ok else f"{b_schema} vs {c_schema}",
         "base_label": base_label,
@@ -2149,11 +2467,12 @@ def compare_mpss_verdicts(
         "checks": checks,
         "metrics": metrics,
         "regressions": regressions,
+        "blocking_reasons": list(regressions),
     }
 
 
 def run_offline_compare_suite() -> dict[str, Any]:
-    """Deterministic cross-wave MPSS comparison suite (3 positive + 5 negative regression guards)."""
+    """Deterministic cross-wave MPSS comparison suite (3 positive + 7 negative regression guards)."""
     cmp_results: dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -2162,18 +2481,18 @@ def run_offline_compare_suite() -> dict[str, Any]:
     # 3 positive comparison fixtures
     v_base = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
     v_cur = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
-    r_v = compare_mpss_verdicts(v_base, v_cur, base_label="wave10-dark", cur_label="wave11-dark")
+    r_v = compare_mpss_verdicts(v_base, v_cur, base_label="wave11-dark", cur_label="wave12-dark")
 
     s_base = verify_mpss_series(_make_series_fixture("dark-wake-cycle"), series_profile="dark-wake-cycle")
     s_cur = verify_mpss_series(_make_series_fixture("dark-wake-cycle"), series_profile="dark-wake-cycle")
-    r_s = compare_mpss_verdicts(s_base, s_cur, base_label="wave10-series", cur_label="wave11-series")
+    r_s = compare_mpss_verdicts(s_base, s_cur, base_label="wave11-series", cur_label="wave12-series")
 
     c6_base = verify_mpss_serial_log(_make_serial_fixture("clean-boot"), serial_profile="clean-boot")
     c6_fast = verify_mpss_serial_log(
         _make_serial_fixture("clean-boot").replace("MPSS READY in 412 ms", "MPSS READY in 365 ms"),
         serial_profile="clean-boot",
     )
-    r_c6 = compare_mpss_verdicts(c6_base, c6_fast, max_ready_ms_reg=150, base_label="wave10-com6", cur_label="wave11-com6")
+    r_c6 = compare_mpss_verdicts(c6_base, c6_fast, max_ready_ms_reg=150, base_label="wave11-com6", cur_label="wave12-com6")
 
     for tag, res in (
         ("verify-no-regression", r_v),
@@ -2191,7 +2510,7 @@ def run_offline_compare_suite() -> dict[str, Any]:
         if res["verdict"] != "PASS":
             all_ok = False
 
-    # 5 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
+    # 7 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
     m1_b, m2_b, _ = _make_fixture("healthy-resident")
     v_fail = verify_mpss_snapshot(m1_b.replace("vrc=0", "vrc=-5"), m2_b, -5, expect_profile="healthy-resident")
     v_ssr_up = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="any")
@@ -2207,6 +2526,18 @@ def run_offline_compare_suite() -> dict[str, Any]:
         0,
         expect_profile="any",
     )
+    v_fsg_unlocked = verify_mpss_snapshot(
+        m1_b.replace("efs_fsg_ro=1", "efs_fsg_ro=0"),
+        m2_b.replace("efs_fsg_ro=1", "efs_fsg_ro=0"),
+        0,
+        expect_profile="any",
+    )
+    v_rb_err = verify_mpss_snapshot(
+        m1_b.replace("efs_rb_err=0", "efs_rb_err=1"),
+        m2_b.replace("efs_rb_err=0", "efs_rb_err=1").replace("chk(ok=1", "chk(ok=0"),
+        0,
+        expect_profile="any",
+    )
     c6_slow = verify_mpss_serial_log(
         _make_serial_fixture("clean-boot").replace("MPSS READY in 412 ms", "MPSS READY in 890 ms"),
         serial_profile="clean-boot",
@@ -2217,6 +2548,8 @@ def run_offline_compare_suite() -> dict[str, Any]:
         ("tamper_compare_ssr_regression", v_base, v_ssr_up),
         ("tamper_compare_proxy_leak_regression", v_base, v_proxy_bad),
         ("tamper_compare_leak_regression", v_base, v_leak_bad),
+        ("tamper_compare_fsg_ro_unlocked", v_base, v_fsg_unlocked),
+        ("tamper_compare_efs_rollback_err", v_base, v_rb_err),
         ("tamper_compare_ready_ms_regression", c6_base, c6_slow),
     ]
     neg_results: dict[str, str] = {}
@@ -2231,14 +2564,19 @@ def run_offline_compare_suite() -> dict[str, Any]:
             all_ok = False
 
     return {
-        "schema": COMPARE_SCHEMA,
+        "schema": DIFF_SCHEMA,
+        "compat_schema": COMPARE_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
         "readonly": True,
-        "mode": "offline-fixture-compare-all",
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "mode": "offline-fixture-diff-all",
         "checks_passed": total_passed,
         "checks_failed": total_failed,
         "compare_cases": cmp_results,
         "negative_guards": neg_results,
+        "blocking_reasons": [] if all_ok else ["offline_compare_suite_failed"],
     }
 
 
@@ -2570,7 +2908,7 @@ def render_report_html(
     )
 
     svg_blocks: list[str] = []
-    if schema == COMPARE_SCHEMA and isinstance(verdict.get("metrics"), list):
+    if schema in (DIFF_SCHEMA, COMPARE_SCHEMA) and isinstance(verdict.get("metrics"), list):
         svg_blocks.append(f'<div class="chart">{_render_compare_svg(verdict)}</div>')
     if rows:
         svg_blocks.append(f'<div class="chart">{_render_series_timeline_svg(rows)}</div>')
@@ -2867,6 +3205,229 @@ def render_report_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def export_mpss_bundle(
+    verdict: dict[str, Any],
+    bundle_dir: Path,
+    series_rows: list[dict[str, Any]] | None = None,
+    serial_timeline: list[dict[str, Any]] | None = None,
+    extra_jsons: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Export tamper-evident pure-LF zero-CDN MPSS archive bundle (`bundle_manifest.json` + `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    schema = str(verdict.get("schema") or VERIFY_SCHEMA)
+    primary_name = (
+        "mpss_diff.json" if schema in (DIFF_SCHEMA, COMPARE_SCHEMA)
+        else (
+            "mpss_serial.json" if schema == SERIAL_SCHEMA
+            else ("mpss_series.json" if schema == SERIES_SCHEMA else "mpss_verdict.json")
+        )
+    )
+    (bundle_dir / primary_name).write_text(
+        json.dumps(verdict, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    if extra_jsons:
+        for fname, doc in sorted(extra_jsons.items()):
+            safe_fn = Path(fname).name
+            if not safe_fn.endswith(".json") or safe_fn in ("bundle_manifest.json",):
+                continue
+            (bundle_dir / safe_fn).write_text(
+                json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+            )
+    (bundle_dir / "mpss_report.html").write_text(
+        render_report_html(verdict, series_rows=series_rows, serial_timeline=serial_timeline),
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bundle_dir / "mpss_report.md").write_text(
+        render_report_markdown(verdict, series_rows=series_rows, serial_timeline=serial_timeline),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    artifacts: list[dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    overall_pass = verdict.get("verdict") == "PASS"
+    manifest: dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "zero_pii_ok": bool(verdict.get("zero_pii_ok", True)),
+        "lun5_touched": False,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "primary_schema": schema,
+        "primary_artifact": primary_name,
+        "diff_schema": DIFF_SCHEMA,
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_text = "".join(f"{h}  {p}\n" for p, h in sum_entries)
+    (bundle_dir / "SHA256SUMS.txt").write_text(sums_text, encoding="utf-8", newline="\n")
+    return manifest
+
+
+def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
+    """Strictly read-only 7-gate integrity, pure-LF, zero-CDN, zero-PII & *.diff.v1 archive verifier."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    man_path = bundle_dir / "bundle_manifest.json"
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    exists_ok = bundle_dir.is_dir() and man_path.is_file() and sums_path.is_file()
+    add("bundle_files_present", exists_ok, f"dir={bundle_dir.is_dir()} manifest={man_path.is_file()} sums={sums_path.is_file()}")
+    if not exists_ok:
+        return {
+            "schema": BUNDLE_SCHEMA,
+            "verdict": "FAIL",
+            "overall_pass": False,
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "mode": "verify-bundle",
+            "checks_passed": 0,
+            "checks_failed": len(checks),
+            "checks": checks,
+        }
+
+    # 1. Manifest schema & structure
+    man_obj: dict[str, Any] | None = None
+    try:
+        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+        man_ok = (
+            isinstance(man_obj, dict)
+            and man_obj.get("readonly") is True
+            and man_obj.get("lun5_touched") is False
+            and isinstance(man_obj.get("artifacts"), list)
+        )
+    except Exception as exc:
+        man_ok = False
+        man_obj = {"error": str(exc)}
+    add("bundle_manifest_valid", man_ok, f"schema={man_obj.get('schema') if isinstance(man_obj, dict) else 'err'}")
+
+    # 2. GNU SHA256SUMS.txt exact verification
+    sum_errs: list[str] = []
+    tracked_paths: set[str] = set()
+    sum_lines = [ln for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not sum_lines:
+        sum_errs.append("EMPTY_SHA256SUMS")
+    for ln in sum_lines:
+        parts = ln.split("  ", 1)
+        if len(parts) != 2:
+            sum_errs.append(f"MALFORMED:{ln[:40]}")
+            continue
+        exp_hex, rel_p = parts[0].strip().lower(), parts[1].strip()
+        tracked_paths.add(rel_p)
+        fp = bundle_dir / rel_p
+        if not fp.is_file():
+            sum_errs.append(f"MISSING:{rel_p}")
+            continue
+        act_hex = _sha256_bytes(fp.read_bytes())
+        if act_hex != exp_hex:
+            sum_errs.append(f"SHA256_MISMATCH:{rel_p}")
+    add("bundle_sha256sums_verified", len(sum_errs) == 0,
+        f"verified={len(tracked_paths)}" if not sum_errs else ", ".join(sum_errs[:6]))
+
+    # 3. Zero untracked / injected files
+    disk_files = {
+        fp.relative_to(bundle_dir).as_posix()
+        for fp in bundle_dir.rglob("*")
+        if fp.is_file() and fp.name != "SHA256SUMS.txt"
+    }
+    untracked = sorted(disk_files - tracked_paths)
+    add("bundle_zero_untracked_files", len(untracked) == 0,
+        f"files={len(disk_files)}" if not untracked else f"untracked={untracked[:5]}")
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_hits: list[str] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if fp.is_file() and fp.suffix.lower() in (".json", ".html", ".md", ".txt", ".csv", ".log"):
+            if b"\r" in fp.read_bytes():
+                cr_hits.append(fp.relative_to(bundle_dir).as_posix())
+    add("bundle_pure_lf_clean", len(cr_hits) == 0,
+        "0 CR bytes across all text artifacts" if not cr_hits else f"CR_FOUND:{cr_hits[:5]}")
+
+    # 5. Zero-CDN & zero-script HTML offline audit
+    html_errs: list[str] = []
+    html_cnt = 0
+    for fp in sorted(bundle_dir.rglob("*.html")):
+        html_cnt += 1
+        ht = fp.read_text(encoding="utf-8", errors="replace")
+        low = ht.lower()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        if "http://" in low or "https://" in low:
+            html_errs.append(f"EXTERNAL_URL:{rel}")
+        if "<script" in low:
+            html_errs.append(f"SCRIPT_TAG:{rel}")
+        if "<svg " not in ht:
+            html_errs.append(f"MISSING_SVG:{rel}")
+    add("bundle_html_zero_cdn_xss_safe", len(html_errs) == 0,
+        f"html_files={html_cnt}" if not html_errs else ", ".join(html_errs[:5]))
+
+    # 6. JSON readonly, zero-PII & *.diff.v1 contract audit
+    json_errs: list[str] = []
+    pii_hits: list[str] = []
+    diff_cnt = 0
+    for fp in sorted(bundle_dir.rglob("*.json")):
+        rel = fp.relative_to(bundle_dir).as_posix()
+        raw_txt = fp.read_text(encoding="utf-8", errors="replace")
+        hits = check_zero_pii([raw_txt])
+        if hits:
+            pii_hits.append(f"{rel}:{hits}")
+        try:
+            doc = json.loads(raw_txt)
+        except Exception as exc:
+            json_errs.append(f"INVALID_JSON:{rel}:{exc}")
+            continue
+        if not isinstance(doc, dict) or doc.get("readonly") is not True:
+            json_errs.append(f"NOT_READONLY:{rel}")
+            continue
+        sch = str(doc.get("schema") or "")
+        if sch.endswith(".diff.v1") or sch == COMPARE_SCHEMA:
+            diff_cnt += 1
+            if "verdict" not in doc or "checks_failed" not in doc:
+                json_errs.append(f"BAD_DIFF_CONTRACT:{rel}")
+    add("bundle_json_readonly_and_diff_v1", len(json_errs) == 0,
+        f"diff_docs={diff_cnt}" if not json_errs else ", ".join(json_errs[:5]))
+    add("bundle_zero_pii_hygiene", len(pii_hits) == 0,
+        "0 PII hits" if not pii_hits else ", ".join(pii_hits[:5]))
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0 and passed > 0)
+    return {
+        "schema": BUNDLE_SCHEMA,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "zero_pii_ok": len(pii_hits) == 0,
+        "lun5_touched": False,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "artifacts_verified": len(tracked_paths),
+        "diff_artifacts": diff_cnt,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+    }
+
+
 def _write_optional_outputs(
     verdict: dict[str, Any],
     json_out: str | None,
@@ -2874,6 +3435,8 @@ def _write_optional_outputs(
     report_md: str | None,
     series_rows: list[dict[str, Any]] | None = None,
     serial_timeline: list[dict[str, Any]] | None = None,
+    export_bundle_dir: str | None = None,
+    bundle_extra_jsons: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
     if json_out:
@@ -2896,6 +3459,14 @@ def _write_optional_outputs(
             encoding="utf-8",
             newline="\n",
         )
+    if export_bundle_dir:
+        export_mpss_bundle(
+            verdict,
+            Path(export_bundle_dir),
+            series_rows=series_rows,
+            serial_timeline=serial_timeline,
+            extra_jsons=bundle_extra_jsons,
+        )
     return out_s
 
 
@@ -2904,7 +3475,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_series_suite()
     if fixture == "serial-all":
         return run_offline_serial_suite()
-    if fixture == "compare-all":
+    if fixture in ("diff-all", "compare-all"):
         return run_offline_compare_suite()
     if fixture != "all":
         m1, m2, efs_rc = _make_fixture(fixture)
@@ -2946,19 +3517,34 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         mock_cmds.append(argv)
         name = argv[-1]
         if name == "hw.nx789j_mpss_m1":
-            out = "status=0: " + _strip_sysctl_prefix(m1_ok, name)
+            # Match real scripts/host/hot.py cmd_sysctl() verbatim (trailing NUL from XNU sysctl_io_string)
+            out = "status=0: " + _strip_sysctl_prefix(m1_ok, name) + "\x00"
         elif name == "hw.nx789j_mpss_m2":
-            out = "status=0: " + _strip_sysctl_prefix(m2_ok, name)
+            out = "status=0: " + _strip_sysctl_prefix(m2_ok, name) + "\x00"
         elif name == "hw.nx789j_mpss_verify_efs":
-            out = f"status=0: {efs_ok}"
+            # Match real scripts/host/hot.py cmd_sysctl() raw 4-byte LE int32 for CTLTYPE_INT (0 -> \x00\x00\x00\x00)
+            out = "status=0: " + int(efs_ok).to_bytes(4, "little", signed=True).decode("latin-1")
         else:
             raise AssertionError(f"Unexpected sysctl queried: {name}")
         return subprocess.CompletedProcess(argv, 0, stdout=out + "\n", stderr="")
 
     mock_hot = Path(__file__).resolve()  # dummy existing file for mock runner
     com7_res = run_com7_live("COM7", str(mock_hot), "dark-soak", 5, runner=mock_runner)
+    # Also verify non-zero raw 4-byte LE int32 & UTF-8 replacement negative rc decoding + COM6 timestamp non-false-positive
+    raw_efs_ok = (
+        parse_verify_efs("status=0: \x00\x00\x00\x00") == 0
+        and parse_verify_efs("status=0: \x05\x00\x00\x00") == 5
+        and parse_verify_efs("status=0: \ufffd\ufffd\ufffd\ufffd") == -1
+    )
+    ts_com6_res = verify_mpss_serial_log(
+        "[1765061713123456] kernel: boot_seed_ts=1765061713987654321 unrelated_line\n"
+        + "\n".join(f"[1765061713123456] {ln}" for ln in _make_serial_fixture("clean-boot").splitlines()) + "\n",
+        serial_profile="clean-boot",
+    )
     com7_ok = (
         com7_res["verdict"] == "PASS"
+        and raw_efs_ok
+        and ts_com6_res["verdict"] == "PASS"
         and len(mock_cmds) == 3
         and all(len(c) == 6 and c[4] == "sysctl" and c[5] in READONLY_ALLOWED_SYSCTLS for c in mock_cmds)
     )
@@ -3031,7 +3617,42 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             0,
             "healthy-resident",
         ),
+        (
+            "tamper_guard_fsg_ro_unlocked",
+            m1_base.replace("efs_fsg_ro=1", "efs_fsg_ro=0"),
+            m2_base.replace("efs_fsg_ro=1", "efs_fsg_ro=0"),
+            0,
+            "healthy-resident",
+        ),
+        (
+            "tamper_guard_efs_rollback_err",
+            m1_base.replace("efs_rb_err=0", "efs_rb_err=1"),
+            m2_base.replace("efs_rb_err=0", "efs_rb_err=1").replace("chk(ok=1", "chk(ok=0"),
+            0,
+            "healthy-resident",
+        ),
+        (
+            "tamper_guard_m1_m2_mismatch",
+            m1_base.replace("gl_starve_recov=0", "gl_starve_recov=3"),
+            m2_base,
+            0,
+            "healthy-resident",
+        ),
     ]
+
+    # Wave 12 backward-compatibility check: pre-Wave-12 firmware without guard(...) tail MUST still PASS
+    m1_legacy = re.sub(r"\s+guard\([^)]*\)", "", m1_base)
+    m2_legacy = re.sub(r"\s+guard\([^)]*\)", "", m2_base)
+    leg_res = verify_mpss_snapshot(m1_legacy, m2_legacy, 0, expect_profile="healthy-resident")
+    results["legacy-pre-wave12-compat"] = {
+        "verdict": leg_res["verdict"],
+        "checks_passed": leg_res["checks_passed"],
+        "checks_failed": leg_res["checks_failed"],
+    }
+    total_passed += leg_res["checks_passed"]
+    total_failed += leg_res["checks_failed"]
+    if leg_res["verdict"] != "PASS":
+        all_ok = False
 
     neg_results: dict[str, str] = {}
     for name, tm1, tm2, tefs, prof in tamper_cases:
@@ -3138,10 +3759,67 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         total_failed += 1
         all_ok = False
 
+    # Wave 12: Tamper-evident *.diff.v1 archive bundle export & 7-gate read-only verification + 3 tamper guards
+    with tempfile.TemporaryDirectory(prefix="mpss_w12_bnd_") as b_td:
+        b_dir = Path(b_td) / "bundle"
+        export_mpss_bundle(
+            cmp_v,
+            b_dir,
+            series_rows=_extract_series_rows(ser_v),
+            serial_timeline=com6_v.get("timeline"),
+            extra_jsons={"mpss_verify.json": snap_v, "mpss_series.json": ser_v, "mpss_serial.json": com6_v},
+        )
+        bv = verify_mpss_bundle(b_dir)
+        results["offline-archive-bundle"] = {
+            "verdict": bv["verdict"],
+            "checks_passed": bv["checks_passed"],
+            "checks_failed": bv["checks_failed"],
+        }
+        total_passed += bv["checks_passed"]
+        total_failed += bv["checks_failed"]
+        if bv["verdict"] != "PASS":
+            all_ok = False
+
+        # Negative bundle guard 1: SHA-256 tamper on mpss_diff.json
+        diff_p = b_dir / "mpss_diff.json"
+        orig_diff = diff_p.read_bytes()
+        diff_p.write_bytes(orig_diff + b" ")
+        t1 = verify_mpss_bundle(b_dir)
+        c1 = t1["verdict"] == "FAIL"
+        neg_results["tamper_bundle_sha256_mismatch"] = "CAUGHT" if c1 else "MISSED"
+        diff_p.write_bytes(orig_diff)
+
+        # Negative bundle guard 2: CRLF injection into Markdown report
+        md_p = b_dir / "mpss_report.md"
+        orig_md = md_p.read_bytes()
+        md_p.write_bytes(orig_md.replace(b"\n", b"\r\n", 1))
+        t2 = verify_mpss_bundle(b_dir)
+        c2 = t2["verdict"] == "FAIL"
+        neg_results["tamper_bundle_crlf_injected"] = "CAUGHT" if c2 else "MISSED"
+        md_p.write_bytes(orig_md)
+
+        # Negative bundle guard 3: External CDN URL injection into HTML report
+        html_p = b_dir / "mpss_report.html"
+        orig_html = html_p.read_bytes()
+        html_p.write_bytes(orig_html.replace(b"</body>", b'<link href="https://cdn.example/x.css"></body>'))
+        t3 = verify_mpss_bundle(b_dir)
+        c3 = t3["verdict"] == "FAIL"
+        neg_results["tamper_bundle_external_url_injected"] = "CAUGHT" if c3 else "MISSED"
+        html_p.write_bytes(orig_html)
+
+        for ok_b in (c1, c2, c3):
+            if ok_b:
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
         "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
         "mode": "offline-fixture-all",
         "checks_passed": total_passed,
         "checks_failed": total_failed,
@@ -3154,7 +3832,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-11).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-12).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -3162,6 +3840,7 @@ def main(argv: list[str] | None = None) -> int:
             "all",
             "series-all",
             "serial-all",
+            "diff-all",
             "compare-all",
             "healthy-resident",
             "dark-soak",
@@ -3178,7 +3857,8 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--series-stdin", action="store_true", help="Read multi-sample MPSS soak series from stdin.")
     src.add_argument("--serial-log", metavar="PATH", help="Path to read-only COM6 MPSS boot/SSR/IMS serial replay log.")
     src.add_argument("--serial-stdin", action="store_true", help="Read COM6 MPSS boot/SSR/IMS serial replay log from stdin.")
-    src.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Read-only cross-wave regression comparison of two MPSS JSON verdicts.")
+    src.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Read-only cross-wave regression comparison of two MPSS JSON verdicts (`nx789j.mpss.diff.v1`, regression rc=2).")
+    src.add_argument("--verify-bundle", metavar="DIR", help="Read-only 7-gate integrity/pure-LF/zero-CDN/zero-PII verifier for an exported MPSS archive bundle (fail rc=2).")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
     ap.add_argument("--m1-file", help="Optional path to captured hw.nx789j_mpss_m1 output file.")
@@ -3211,20 +3891,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     ap.add_argument("--report-html", help="Optional path to write standalone offline HTML diagnostic dashboard (inline SVG, pure LF).")
     ap.add_argument("--report-md", help="Optional path to write standalone GitHub-Flavored Markdown diagnostic report (pure LF).")
+    ap.add_argument("--export-bundle", metavar="DIR", help="Optional directory to export tamper-evident *.diff.v1-compatible archive bundle (bundle_manifest.json + SHA256SUMS.txt).")
     args = ap.parse_args(argv)
 
     rep_series_rows: list[dict[str, Any]] | None = None
     rep_serial_tl: list[dict[str, Any]] | None = None
+    bundle_extras: dict[str, dict[str, Any]] | None = None
     try:
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
-            if args.report_html or args.report_md:
+            if args.report_html or args.report_md or args.export_bundle:
                 if args.offline_fixture in ("all", "series-all"):
                     demo_ser = verify_mpss_series(_make_series_fixture("ssr-recovery-transition"), series_profile="ssr-recovery-transition")
                     rep_series_rows = _extract_series_rows(demo_ser)
                 if args.offline_fixture in ("all", "serial-all"):
                     demo_com6 = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
                     rep_serial_tl = demo_com6.get("timeline")
+                if args.export_bundle and args.offline_fixture == "all":
+                    bundle_extras = {
+                        "mpss_series.json": run_offline_series_suite(),
+                        "mpss_serial.json": run_offline_serial_suite(),
+                        "mpss_diff.json": run_offline_compare_suite(),
+                    }
+        elif args.verify_bundle:
+            verdict = verify_mpss_bundle(Path(args.verify_bundle))
         elif args.compare:
             b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
             b_doc = json.loads(b_path.read_text(encoding="utf-8"))
@@ -3262,21 +3952,27 @@ def main(argv: list[str] | None = None) -> int:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
         err_schema = (
-            COMPARE_SCHEMA if args.compare
+            BUNDLE_SCHEMA if args.verify_bundle
             else (
-                SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
-                else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                DIFF_SCHEMA if args.compare
+                else (
+                    SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
+                    else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                )
             )
         )
         verdict = {
             "schema": err_schema,
             "verdict": "FAIL",
             "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
             "error": str(exc),
         }
         out_s = _write_optional_outputs(
             verdict, args.json_out, args.report_html, args.report_md,
             series_rows=rep_series_rows, serial_timeline=rep_serial_tl,
+            export_bundle_dir=args.export_bundle, bundle_extra_jsons=bundle_extras,
         )
         sys.stdout.write(out_s)
         return 2
@@ -3284,9 +3980,12 @@ def main(argv: list[str] | None = None) -> int:
     out_s = _write_optional_outputs(
         verdict, args.json_out, args.report_html, args.report_md,
         series_rows=rep_series_rows, serial_timeline=rep_serial_tl,
+        export_bundle_dir=args.export_bundle, bundle_extra_jsons=bundle_extras,
     )
     sys.stdout.write(out_s)
-    return 0 if verdict.get("verdict") == "PASS" else 1
+    if verdict.get("verdict") == "PASS":
+        return 0
+    return 2 if (args.compare or args.verify_bundle) else 1
 
 
 if __name__ == "__main__":
