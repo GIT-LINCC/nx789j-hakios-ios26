@@ -612,6 +612,41 @@ static void run_gate2_tests(void)
     unlink(sa.shm_path);
     free(yp); free(uvp); free(yp_snap);
 
+    /* 2G: Sharpest anchor selection + quality-modulated M4 handoff (prevents shadow under-NR on ghosted bursts!) */
+    {
+        const uint32_t AW = 128u, AH = 128u;
+        uint16_t *af0 = (uint16_t *)malloc((size_t)AW * AH * sizeof(uint16_t));
+        uint16_t *af1 = (uint16_t *)malloc((size_t)AW * AH * sizeof(uint16_t));
+        assert(af0 && af1);
+        for (uint32_t y = 0u; y < AH; y++) {
+            for (uint32_t x = 0u; x < AW; x++) {
+                uint16_t sharp = (((x >> 2) ^ (y >> 2)) & 1u) ? 560u : 180u;
+                uint16_t blur  = (((x >> 2) ^ (y >> 2)) & 1u) ? 400u : 340u;
+                af0[(size_t)y * AW + x] = blur;
+                af1[(size_t)y * AW + x] = sharp;
+            }
+        }
+        uint16_t *pair[2] = { af0, af1 };
+        assert(cam3ad_m3_select_sharpest_anchor(pair, 2u, AW, AH) == 1u);
+        uint16_t *tied[2] = { af1, af1 };
+        assert(cam3ad_m3_select_sharpest_anchor(tied, 2u, AW, AH) == 0u);
+        free(af0); free(af1);
+
+        cam3ad_m3_m4_handoff_t h_ghost, h_clean;
+        cam3ad_m3_compute_m4_handoff(CAM3AD_M3_ROUTE_STAGE2_MFNR, 5u, 0u, 4.0f, 1.0f, 1.8f, 1.0f, &h_ghost);
+        h_clean = h_ghost;
+        cam3ad_m3_raw_quality_t q_ghost, q_clean;
+        memset(&q_ghost, 0, sizeof(q_ghost));
+        memset(&q_clean, 0, sizeof(q_clean));
+        q_ghost.anchor_noise_std = 4.5f; q_ghost.mean_fusion_weight = 0.25f; q_ghost.snr_gain_db = 2.6f;
+        q_clean.anchor_noise_std = 4.5f; q_clean.mean_fusion_weight = 0.95f; q_clean.snr_gain_db = 6.2f;
+        cam3ad_m3_refine_handoff_from_quality(&h_ghost, CAM3AD_M3_ROUTE_STAGE2_MFNR, 5u, 4.0f, &q_ghost);
+        cam3ad_m3_refine_handoff_from_quality(&h_clean, CAM3AD_M3_ROUTE_STAGE2_MFNR, 5u, 4.0f, &q_clean);
+        /* Ghosted burst (mean_w=0.25, snr=+2.6dB) must preserve higher M4 ANR gain than clean merge! */
+        assert(h_ghost.eff_sensor_gain > 2.8f && h_ghost.eff_sensor_gain <= 4.0f);
+        assert(h_clean.eff_sensor_gain < 2.2f && h_ghost.eff_sensor_gain > h_clean.eff_sensor_gain + 0.8f);
+    }
+
     printf("GATE2_PASS plans=%d p8=%uMB pdg=%uMB p8_hi=%uMB(n=%u) pdg_hi=%uMB(s=%u)\n",
            total_plans, p8.predicted_peak_mb, pdg.predicted_peak_mb,
            p8_hi.predicted_peak_mb, p8_hi.eff_normal_frames,
@@ -828,6 +863,155 @@ static void run_gate3_and_gate4(const char *real_dir)
         for (int f = 0; f < 8; f++) free(f8[f]);
     }
 
+    /* ---- Gate 3D: Handheld Roll + Translation + 2px Crisp Monitor Text + Dark Shadow + Blurry Frame 0 ---- */
+    {
+        const uint32_t W = 1024u, H = 768u;
+        const size_t npix = (size_t)W * H;
+        uint16_t *gt = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        uint16_t *f5[5] = { 0 };
+        uint16_t *out = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(gt && out);
+        for (int f = 0; f < 5; f++) { f5[f] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(f5[f]); }
+
+        /* Ground truth (aligned to sharpest frame f=1): dark desk mat + midtone texture + 2px monitor text bars */
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                double s = 140.0 + 30.0 * sin((double)x * 0.02) * cos((double)y * 0.02);
+                if (x >= 128u && x < 448u && y >= 480u && y < 704u) s = 92.0; /* dark desk shadow */
+                if (x >= 256u && x < 768u && y >= 128u && y < 384u) {
+                    s = 90.0; /* dark monitor screen */
+                    if ((y % 16u) >= 4u && (y % 16u) < 6u && (x % 24u) < 16u) s = 620.0; /* 2px crisp white text */
+                    if ((x % 24u) >= 2u && (x % 24u) < 4u && (y % 16u) >= 4u && (y % 16u) < 12u) s = 620.0;
+                }
+                gt[(size_t)y * W + x] = (uint16_t)s;
+            }
+        }
+        /* f=0: blurry shutter press (3x3 box blur on same-Bayer phase), f=1: crisp anchor (0,0),
+         * f=2..4: handheld translation + 0.02 rad roll (up to ~12px spatially varying shift across frame!) */
+        const double tx_f[5] = { 0.0, 0.0,  6.0, -8.0,  4.0 };
+        const double ty_f[5] = { 0.0, 0.0, -4.0,  6.0, -8.0 };
+        const double ang_f[5] = { 0.0, 0.0, 0.016, -0.020, 0.012 };
+        uint32_t rng = 0x51a7c0deu;
+        for (int f = 0; f < 5; f++) {
+            const double ca = cos(ang_f[f]), sa = sin(ang_f[f]);
+            for (uint32_t y = 0u; y < H; y++) {
+                for (uint32_t x = 0u; x < W; x++) {
+                    double base = 0.0;
+                    if (f == 0) {
+                        /* Slight handheld motion blur in frame 0 (same Bayer phase +-2,+-4) */
+                        double sum = 0.0; int cnt = 0;
+                        for (int dy = -2; dy <= 2; dy += 2) {
+                            for (int dx = -4; dx <= 4; dx += 2) {
+                                int sx = (int)x + dx, sy = (int)y + dy;
+                                if (sx < 0) sx = (int)(x & 1u);
+                                if (sx >= (int)W) sx = (int)(W - 2u + (x & 1u));
+                                if (sy < 0) sy = (int)(y & 1u);
+                                if (sy >= (int)H) sy = (int)(H - 2u + (y & 1u));
+                                sum += (double)gt[(size_t)sy * W + (size_t)sx];
+                                cnt++;
+                            }
+                        }
+                        base = sum / (double)cnt;
+                    } else {
+                        double cx = (double)x - (double)W * 0.5;
+                        double cy = (double)y - (double)H * 0.5;
+                        int sx = (int)llround(ca * cx - sa * cy + (double)W * 0.5 + tx_f[f]);
+                        int sy = (int)llround(sa * cx + ca * cy + (double)H * 0.5 + ty_f[f]);
+                        sx = (sx & ~1) | (int)(x & 1u);
+                        sy = (sy & ~1) | (int)(y & 1u);
+                        if (sx < 0) sx = (int)(x & 1u);
+                        if (sx >= (int)W) sx = (int)(W - 2u + (x & 1u));
+                        if (sy < 0) sy = (int)(y & 1u);
+                        if (sy >= (int)H) sy = (int)(H - 2u + (y & 1u));
+                        base = (double)gt[(size_t)sy * W + (size_t)sx];
+                    }
+                    int n6 = 0;
+                    for (int k = 0; k < 6; k++) {
+                        rng = rng * 1664525u + 1013904223u;
+                        n6 += (int)((rng >> 24) & 15u) - 8;
+                    }
+                    /* Realistic OV50E40 ISO 368 dark shadow noise (~4.8 DN) + shot noise */
+                    double sig = (double)n6 * 0.45 * (1.0 + sqrt(fmax(base - 64.0, 0.0)) * 0.04);
+                    int v = (int)llround(base + sig);
+                    if (v < 64) v = 64;
+                    if (v > 1023) v = 1023;
+                    f5[f][(size_t)y * W + x] = (uint16_t)v;
+                }
+            }
+        }
+        uint32_t anc = cam3ad_m3_select_sharpest_anchor(f5, 5u, W, H);
+        /* Blurry frame 0 MUST be rejected in favor of one of the sharp frames 1..4 */
+        assert(anc >= 1u && anc < 5u);
+
+        cam3ad_stock_opencl_reset_stats();
+        cam3ad_m3_raw_quality_t q;
+        assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(f5, 5u, W, H, 0, NX_MFNR_MODE_NORMAL, 368,
+               64.0f, 1023.0f, 0, out, &q) == 0);
+        cam3ad_stock_opencl_stats_t os;
+        cam3ad_stock_opencl_get_stats(&os);
+        assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+
+        /* Compute noiseless ground truth in the exact coordinate frame of selected sharp anchor `anc` */
+        const double ca_a = cos(ang_f[anc]), sa_a = sin(ang_f[anc]);
+        double sh_sq_anc = 0.0, sh_sq_fus = 0.0; uint64_t sh_n = 0ULL;
+        for (uint32_t y = 496u; y < 688u; y++) {
+            for (uint32_t x = 144u; x < 432u; x++) {
+                double cx = (double)x - (double)W * 0.5;
+                double cy = (double)y - (double)H * 0.5;
+                int sx = (int)llround(ca_a * cx - sa_a * cy + (double)W * 0.5 + tx_f[anc]);
+                int sy = (int)llround(sa_a * cx + ca_a * cy + (double)H * 0.5 + ty_f[anc]);
+                sx = (sx & ~1) | (int)(x & 1u);
+                sy = (sy & ~1) | (int)(y & 1u);
+                if (sx < 0) sx = (int)(x & 1u);
+                if (sx >= (int)W) sx = (int)(W - 2u + (x & 1u));
+                if (sy < 0) sy = (int)(y & 1u);
+                if (sy >= (int)H) sy = (int)(H - 2u + (y & 1u));
+                double gtv = (double)gt[(size_t)sy * W + (size_t)sx];
+                size_t idx = (size_t)y * W + x;
+                double da = (double)f5[anc][idx] - gtv;
+                double df = (double)out[idx]     - gtv;
+                sh_sq_anc += da * da; sh_sq_fus += df * df; sh_n++;
+            }
+        }
+        double sh_rmse_anc = sqrt(sh_sq_anc / (double)sh_n);
+        double sh_rmse_fus = sqrt(sh_sq_fus / (double)sh_n);
+
+        double txt_mae_anc = 0.0, txt_mae_fus = 0.0; uint64_t txt_n = 0ULL;
+        for (uint32_t y = 144u; y < 368u; y++) {
+            for (uint32_t x = 272u; x < 752u; x++) {
+                double cx = (double)x - (double)W * 0.5;
+                double cy = (double)y - (double)H * 0.5;
+                int sx = (int)llround(ca_a * cx - sa_a * cy + (double)W * 0.5 + tx_f[anc]);
+                int sy = (int)llround(sa_a * cx + ca_a * cy + (double)H * 0.5 + ty_f[anc]);
+                sx = (sx & ~1) | (int)(x & 1u);
+                sy = (sy & ~1) | (int)(y & 1u);
+                if (sx < 0) sx = (int)(x & 1u);
+                if (sx >= (int)W) sx = (int)(W - 2u + (x & 1u));
+                if (sy < 0) sy = (int)(y & 1u);
+                if (sy >= (int)H) sy = (int)(H - 2u + (y & 1u));
+                double gtv = (double)gt[(size_t)sy * W + (size_t)sx];
+                size_t idx = (size_t)y * W + x;
+                txt_mae_anc += fabs((double)f5[anc][idx] - gtv);
+                txt_mae_fus += fabs((double)out[idx]     - gtv);
+                txt_n++;
+            }
+        }
+        txt_mae_anc /= (double)txt_n;
+        txt_mae_fus /= (double)txt_n;
+
+        printf("GATE3D_ROLL_TEXT_SHADOW_PASS anc=%u snr_gain=+%.2fdB mean_w=%.3f ghost=%.2f%% "
+               "shadow_rmse=%.2f->%.2f text_mae=%.2f->%.2f\n",
+               anc, q.snr_gain_db, q.mean_fusion_weight, q.ghost_rejected_pct,
+               sh_rmse_anc, sh_rmse_fus, txt_mae_anc, txt_mae_fus);
+        fflush(stdout);
+        assert(q.snr_gain_db >= 4.0f);
+        assert(q.ghost_rejected_pct < 40.0f && q.mean_fusion_weight > 0.60f);
+        assert(sh_rmse_fus <= sh_rmse_anc * 0.60);
+        assert(txt_mae_fus <= txt_mae_anc * 1.02);
+        free(gt); free(out);
+        for (int f = 0; f < 5; f++) free(f5[f]);
+    }
+
     /* ---- Gate 4A: Real OV50E40 12MP (4096x3072) 4N+2S Bright DeghostHDR (if nsh_f0..f3 present) ---- */
     if (real_dir != NULL && real_dir[0] != '\0') {
         const uint32_t W = 4096u, H = 3072u;
@@ -1037,6 +1221,7 @@ def gate2_3_4_host_asan(repo: pathlib.Path, cc: str, cxx: str, real_raw_dir: str
             raise RuntimeError(f"ASan harness exited with rc={res.returncode}")
         assert "GATE2_PASS" in res.stdout
         assert "GATE3C_GOLDEN_8F_MFNR_PASS" in res.stdout
+        assert "GATE3D_ROLL_TEXT_SHADOW_PASS" in res.stdout
         assert "GATE4B_NIGHT_HDR_8X_PASS" in res.stdout
         assert "M3_M4_FUSION_HOST_ALL_GATES_PASS" in res.stdout
         print("  [PASS] Gates 2..4 ASan+LSan+UBSan (0 leaks, 0 UB): Jetsam + Low-Light MFNR + DeghostHDR ALL PASS")

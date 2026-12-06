@@ -76,6 +76,11 @@ def gate1_static_hygiene():
     ]:
         assert tok in stream_inc, f"Missing {tok} in camera_device_stream.inc"
 
+    isp_c = (ROOT / "userland" / "camera_isp_spectra.c").read_text(encoding="utf-8")
+    assert "if (m4_drc > 1.80f)" in isp_c and "if (num_short == 0u && m3_drc > 1.80f)" in isp_c, (
+        "camera_isp_spectra.c must cap freerun M4/M3-MFNR ADRC at <= 1.80f (prevent LTM203 shadow washout)"
+    )
+
     print(f"Gate 1 PASS: {len(CHECK_FILES)} files CR=0, 0 forbidden tokens, park_m4_warm NULL-out_dst + client wiring verified")
 
 

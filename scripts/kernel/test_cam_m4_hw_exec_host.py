@@ -1322,6 +1322,13 @@ test_m4_phase2_live_3a_and_nv12_crop(void)
 	assert(fabsf(sc.awb_gain_r - 0.92f) < 0.001f && fabsf(sc.awb_gain_b - 2.75f) < 0.001f);
 	assert(sc.flash_on && fabsf(sc.led_sensitivity - 2.25f) < 0.001f && sc.led_idx == 1u);
 
+	/* Freerun LTM203/SWTMC shadow washout safety cap: runaway ADRC=3.0 / dark_boost=3.0 MUST clamp! */
+	l3a.adrc_gain = 3.00f;
+	l3a.dark_boost = 3.00f;
+	cam3ad_m4_build_live_scene(&sp, &l3a, &sc);
+	assert(sc.drc_gain <= 1.8501f && sc.drc_gain >= 1.84f);
+	assert(sc.ofe_drc_gain_dark <= 1.5001f && sc.ofe_drc_gain_dark >= 1.49f);
+
 	/* Cold / NaN safety: must never propagate NaN/0 into Stock HWL structs */
 	memset(&sp, 0, sizeof(sp));
 	sp.sensor_gain = NAN;

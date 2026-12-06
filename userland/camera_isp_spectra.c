@@ -4932,7 +4932,13 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	req.sensor_id    = f->sensor;
 	req.sensor_gain  = sensor_gain;
 	req.digital_gain = dig;
-	req.drc_gain     = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 0.0f;
+	/* Match proven SPG3/SPG4 freerun LTM203 ceiling (<=1.80x without HW LTMDC spatial stats):
+	 * prevents ADRC=3.00 from lifting black levels +1.35 EV and blowing out shadow noise. */
+	float m4_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 0.0f;
+	if (m4_drc > 1.80f) {
+		m4_drc = 1.80f;
+	}
+	req.drc_gain     = m4_drc;
 	if (r_g > 0.25f && b_g > 0.25f) {
 		req.wb_r = r_g / g_g;
 		req.wb_g = 1.0f;
@@ -5137,7 +5143,14 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 		req.wb_g = 1.0f;
 		req.wb_b = b_g / g_g;
 	}
-	req.adrc_gain  = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	/* Non-HDR M3+M4 MFNR / Bypass feeds adrc_gain straight into freerun M4 OFE+IPE680 LTM203:
+	 * enforce the proven <=1.80x ceiling (v9_all 8.69/10 parity), while preserving full raw ADRC
+	 * for DeghostHDR (num_short > 0), whose Stage 3 tone-mapper compresses M4 drc <= 1.35x. */
+	float m3_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	if (num_short == 0u && m3_drc > 1.80f) {
+		m3_drc = 1.80f;
+	}
+	req.adrc_gain  = m3_drc;
 	req.hdr_gain   = (num_short > 0u && isfinite(hdr_gain) && hdr_gain > 1.0f) ? hdr_gain : 1.0f;
 	req.zoom_ratio = (isfinite(isp->zoom) && isp->zoom >= 1.0f) ? isp->zoom : 1.0f;
 

@@ -509,6 +509,52 @@ cam3ad_m3_compute_m4_handoff(
 	}
 }
 
+void
+cam3ad_m3_refine_handoff_from_quality(
+    cam3ad_m3_m4_handoff_t *handoff,
+    cam3ad_m3_route_t route,
+    uint32_t normal_used,
+    float raw_sensor_gain,
+    const cam3ad_m3_raw_quality_t *qual)
+{
+	if (handoff == NULL || qual == NULL || normal_used < 2u) return;
+	if (route != CAM3AD_M3_ROUTE_STAGE2_MFNR &&
+	    route != CAM3AD_M3_ROUTE_STAGE3_HDR &&
+	    route != CAM3AD_M3_ROUTE_STAGE3_DGHDR) {
+		return;
+	}
+
+	const float g_in = (isfinite(raw_sensor_gain) && raw_sensor_gain >= 1.0f) ? raw_sensor_gain : 1.0f;
+	const float max_div = fmaxf(1.0f, sqrtf((float)normal_used) * 0.85f);
+	float meas_div = max_div;
+	bool has_metric = false;
+
+	/* Effective merged frame count from actual Stock temporal_tile_fusion_rate weights */
+	if (isfinite(qual->mean_fusion_weight) && qual->mean_fusion_weight >= 0.0f &&
+	    (qual->mean_fusion_weight > 0.0f || qual->ghost_rejected_pct > 0.0f)) {
+		const float mw = m3_clamp_f(qual->mean_fusion_weight, 0.0f, 1.0f);
+		const float n_eff = 1.0f + (float)(normal_used - 1u) * mw;
+		const float w_div = fmaxf(1.0f, sqrtf(n_eff) * 0.85f);
+		if (w_div < meas_div) meas_div = w_div;
+		has_metric = true;
+	}
+
+	/* Measured RAW Bayer SNR gain (only when anchor has real measurable noise >= 0.5 DN) */
+	if (isfinite(qual->anchor_noise_std) && qual->anchor_noise_std >= 0.5f &&
+	    isfinite(qual->snr_gain_db)) {
+		const float snr_lin = (qual->snr_gain_db > 0.0f) ? powf(10.0f, qual->snr_gain_db * 0.05f) : 1.0f;
+		const float s_div = fmaxf(1.0f, snr_lin);
+		if (s_div < meas_div) meas_div = s_div;
+		has_metric = true;
+	}
+
+	if (has_metric) {
+		meas_div = m3_clamp_f(meas_div, 1.0f, max_div);
+		handoff->eff_sensor_gain = fmaxf(1.0f, g_in / meas_div);
+		handoff->expected_snr_gain_db = (meas_div > 1.0f) ? (20.0f * log10f(meas_div)) : 0.0f;
+	}
+}
+
 /* ---- 4. Bit-Exact MIPI CSI-2 10-bit Packed RAW10 Unpack & Pack ---- */
 int
 cam3ad_m3_unpack_mipi_raw10(
@@ -618,6 +664,117 @@ m3_estimate_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h)
 	return (float)(med_lap / (2.0 * 0.67449));
 }
 
+/* Measure dark/low-luma same-channel Bayer noise std via 2D Bayer Laplacian MAD on pixels
+ * within [bl, bl + 120] so cal_tile_var never underestimates real OV50E40 shadow read noise. */
+static float
+m3_estimate_dark_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h, float bl)
+{
+	if (raw == NULL || w < 16u || h < 16u) return 0.0f;
+	uint32_t hist[512];
+	memset(hist, 0, sizeof(hist));
+	uint64_t total = 0ULL;
+	const int32_t hi_lim = (int32_t)bl + 120;
+
+	const uint32_t step_y = (h >= 1024u) ? 4u : 2u;
+	const uint32_t step_x = (w >= 1024u) ? 4u : 2u;
+	for (uint32_t y = 4u; y + 4u < h; y += step_y) {
+		const uint16_t *row = raw + (size_t)y * (size_t)w;
+		const uint16_t *row2 = raw + (size_t)(y + 2u) * (size_t)w;
+		for (uint32_t x = 4u; x + 4u < w; x += step_x) {
+			int32_t v00 = (int32_t)row[x];
+			int32_t v02 = (int32_t)row[x + 2u];
+			int32_t v20 = (int32_t)row2[x];
+			int32_t v22 = (int32_t)row2[x + 2u];
+			if (v00 > hi_lim || v02 > hi_lim || v20 > hi_lim || v22 > hi_lim) continue;
+			int32_t lap = abs(v00 - v02 - v20 + v22);
+			if (lap > 511) lap = 511;
+			hist[lap]++;
+			total++;
+		}
+	}
+	if (total < 256ULL) return 0.0f;
+	const double target = 0.5 * (double)total;
+	uint64_t acc = 0ULL;
+	double med_lap = 0.0;
+	for (uint32_t i = 0u; i < 512u; i++) {
+		uint64_t next_acc = acc + hist[i];
+		if ((double)next_acc >= target) {
+			double frac = (hist[i] > 0u) ? ((target - (double)acc) / (double)hist[i]) : 0.0;
+			med_lap = (double)i + frac;
+			break;
+		}
+		acc = next_acc;
+	}
+	return (float)(med_lap / (2.0 * 0.67449));
+}
+
+/* Thresholded L2 Tenengrad sharpness score in central 50% ROI using a shared burst noise
+ * threshold T = 2.5 * sigma_0. Flat noisy pixels (gx^2 + gy^2 <= T^2) contribute 0, eliminating
+ * per-frame noise-estimation jitter while strictly decreasing under any optical motion blur. */
+static float
+m3_frame_sharpness_score(const uint16_t *raw, uint32_t w, uint32_t h, double thr2)
+{
+	if (raw == NULL || w < 32u || h < 32u) return 0.0f;
+	const uint32_t x0 = (w / 4u) & ~1u;
+	const uint32_t x1 = (w - x0) & ~1u;
+	const uint32_t y0 = (h / 4u) & ~1u;
+	const uint32_t y1 = (h - y0) & ~1u;
+	/* Use 2*odd strides (14/6/2) to preserve exact Bayer CFA phase while preventing
+	 * spatial aliasing against 4px/8px/16px periodic UI/text/checkerboard grids. */
+	const uint32_t step = (w >= 2048u) ? 14u : ((w >= 512u) ? 6u : 2u);
+	double energy_sum = 0.0;
+	uint64_t cnt = 0ULL;
+
+	for (uint32_t y = y0; y + 4u < y1; y += step) {
+		const uint16_t *r0 = raw + (size_t)y * (size_t)w;
+		const uint16_t *r2 = raw + (size_t)(y + 2u) * (size_t)w;
+		for (uint32_t x = x0; x + 4u < x1; x += step) {
+			int32_t v00 = (int32_t)r0[x];
+			int32_t v02 = (int32_t)r0[x + 2u];
+			int32_t v20 = (int32_t)r2[x];
+			/* Skip clipped highlights / stuck hot pixels */
+			if (v00 >= 980 || v02 >= 980 || v20 >= 980) continue;
+			double gx = (double)(v02 - v00);
+			double gy = (double)(v20 - v00);
+			double e2 = gx * gx + gy * gy;
+			if (e2 > thr2) energy_sum += (e2 - thr2);
+			cnt++;
+		}
+	}
+	if (cnt == 0ULL) return 0.0f;
+	double score = energy_sum / (double)cnt;
+	return (score > 0.0) ? (float)sqrt(score) : 0.0f;
+}
+
+uint32_t
+cam3ad_m3_select_sharpest_anchor(
+    uint16_t *const *frames, uint32_t num_frames,
+    uint32_t width, uint32_t height)
+{
+	if (frames == NULL || num_frames <= 1u || width < 32u || height < 32u) return 0u;
+	/* Single shared burst noise threshold eliminates cross-frame sigma jitter */
+	const double sigma0 = (frames[0] != NULL) ? (double)m3_estimate_bayer_noise_std(frames[0], width, height) : 0.0;
+	const double thr = 2.5 * sigma0;
+	const double thr2 = thr * thr;
+
+	uint32_t best_idx = 0u;
+	float s0 = m3_frame_sharpness_score(frames[0], width, height, thr2);
+	float best_s = s0;
+	for (uint32_t i = 1u; i < num_frames; i++) {
+		if (frames[i] == NULL) continue;
+		float si = m3_frame_sharpness_score(frames[i], width, height, thr2);
+		if (si > best_s) {
+			best_s = si;
+			best_idx = i;
+		}
+	}
+	/* 12% hysteresis preserves shutter-moment frame 0 unless frame 0 is genuinely blurred */
+	if (best_idx != 0u && best_s <= s0 * 1.12f) {
+		return 0u;
+	}
+	return best_idx;
+}
+
 /* Compute normalized Stock XML Poisson-Gaussian (k, sigma) for cal_tile_var & DPC.
  * Strictly honors prof.max_analog_iso (e.g. 1550 on OV50D40 UW / OV16A1Q UDC, 6400 on OV50E40):
  * above max_analog_iso, pure digital gain d = iso / max_analog_iso scales k by d and sigma^2 by d^2. */
@@ -653,7 +810,55 @@ m3_stock_noise_params(int32_t camera_id, int32_t mode_id, int32_t iso,
 	*out_sigma = s_dn2 / (w_b * w_b);
 }
 
-/* Fast coarse-to-fine alignment: 8px cal_mean_down coarse search + 2px Bayer-quad full-res refinement */
+static int
+m3_median_int(int *vals, int n)
+{
+	for (int i = 1; i < n; i++) {
+		int v = vals[i];
+		int j = i - 1;
+		while (j >= 0 && vals[j] > v) {
+			vals[j + 1] = vals[j];
+			j--;
+		}
+		vals[j + 1] = v;
+	}
+	return vals[n / 2];
+}
+
+static void
+m3_median_filter_grid(int *gx, int *gy, int mb_x, int mb_y)
+{
+	int tmp_x[64], tmp_y[64];
+	const int n_tot = mb_x * mb_y;
+	if (n_tot <= 1 || n_tot > 64) return;
+	for (int my = 0; my < mb_y; my++) {
+		for (int mx = 0; mx < mb_x; mx++) {
+			int wx[9], wy[9], k = 0;
+			for (int dy = -1; dy <= 1; dy++) {
+				int ny = m3_clamp_i(my + dy, 0, mb_y - 1);
+				for (int dx = -1; dx <= 1; dx++) {
+					int nx = m3_clamp_i(mx + dx, 0, mb_x - 1);
+					wx[k] = gx[ny * mb_x + nx];
+					wy[k] = gy[ny * mb_x + nx];
+					k++;
+				}
+			}
+			tmp_x[my * mb_x + mx] = m3_median_int(wx, k);
+			tmp_y[my * mb_x + mx] = m3_median_int(wy, k);
+		}
+	}
+	memcpy(gx, tmp_x, (size_t)n_tot * sizeof(int));
+	memcpy(gy, tmp_y, (size_t)n_tot * sizeof(int));
+}
+
+/* 4-stage coarse-to-fine local macroblock alignment:
+ *   1. Global coarse seed on 8px cal_mean_down (+-32 px, 4-channel SAD).
+ *   2. Local MB_X x MB_Y macroblock coarse search (+-24 px around global seed => +-56 px total)
+ *      with gentle regularization + 3x3 spatial median filter (captures handheld roll/tilt/OIS
+ *      skew while rejecting small moving objects).
+ *   3. Per-macroblock hierarchical fine Bayer-quad search (+-10 px at exact 2px Bayer step)
+ *      on full-res 4-channel Bayer + 3x3 spatial median filter.
+ *   4. Smooth bilinear interpolation into every tile (tx, ty) of align_out_frame[]. */
 static void
 m3_estimate_tile_alignment(
     const uint16_t *ref_raw, const uint16_t *alt_raw, int w, int h,
@@ -661,8 +866,8 @@ m3_estimate_tile_alignment(
     int w_8, int h_8, int num_tx, int num_ty,
     int16_t *align_out_frame)
 {
-	/* Step 1: Global coarse shift in w_8 units (1 unit = 8 px = 4 Bayer quads), radius +-4 (+-32 px) */
-	const int r_g = (w_8 >= 64 && h_8 >= 64) ? 4 : 1;
+	/* Stage 1: Global coarse shift in w_8 units (1 unit = 8 px = 4 Bayer quads), radius +-4 (+-32 px) */
+	const int r_g = (w_8 >= 64 && h_8 >= 64) ? 4 : ((w_8 >= 24 && h_8 >= 24) ? 2 : 1);
 	int best_gx = 0, best_gy = 0;
 	uint64_t zero_sad = 0ULL;
 	uint64_t best_sad = UINT64_MAX;
@@ -679,8 +884,10 @@ m3_estimate_tile_alignment(
 				for (int x = x_lo; x < x_hi; x += step_s) {
 					const uint16_t *rp = rr + (size_t)x * 4u;
 					const uint16_t *ap = ar + (size_t)(x + dx) * 4u;
-					sad += (uint64_t)abs((int)rp[1] - (int)ap[1]) +
-					       (uint64_t)abs((int)rp[2] - (int)ap[2]);
+					sad += (uint64_t)abs((int)rp[0] - (int)ap[0]) +
+					       (uint64_t)abs((int)rp[1] - (int)ap[1]) +
+					       (uint64_t)abs((int)rp[2] - (int)ap[2]) +
+					       (uint64_t)abs((int)rp[3] - (int)ap[3]);
 				}
 			}
 			if (dx == 0 && dy == 0) zero_sad = sad;
@@ -691,52 +898,211 @@ m3_estimate_tile_alignment(
 			}
 		}
 	}
-	if (best_sad * 100ULL >= zero_sad * 98ULL) {
+	if (best_sad * 200ULL >= zero_sad * 199ULL) {
 		best_gx = 0;
 		best_gy = 0;
 	}
 
-	/* Step 2: Fine Bayer-quad refinement (+-3 quads = +-6 px at 2px Bayer step) on subsampled full-res */
-	int best_qx = best_gx * 4;
-	int best_qy = best_gy * 4;
-	if (ref_raw != NULL && alt_raw != NULL && w >= 128 && h >= 128) {
-		const int base_qx = best_qx, base_qy = best_qy;
-		const int step_px = (w >= 2048) ? 24 : 12;
-		const int margin = 48;
-		uint64_t f_best = UINT64_MAX;
-		uint64_t f_base = 0ULL;
-		for (int dqy = -3; dqy <= 3; dqy++) {
-			for (int dqx = -3; dqx <= 3; dqx++) {
-				const int ox = (base_qx + dqx) * 2;
-				const int oy = (base_qy + dqy) * 2;
-				uint64_t sad = 0ULL;
-				for (int y = margin; y < h - margin; y += step_px) {
-					const uint16_t *rr = ref_raw + (size_t)y * (size_t)w;
-					const uint16_t *ar = alt_raw + (size_t)(y + oy) * (size_t)w;
-					for (int x = margin; x < w - margin; x += step_px) {
-						sad += (uint64_t)abs((int)rr[x] - (int)ar[x + ox]) +
-						       (uint64_t)abs((int)rr[x + 1] - (int)ar[x + ox + 1]);
+	/* Choose macroblock grid dimensions: 8x6 at 12MP (512x512 px blocks), 4x3 at 1024x768 */
+	int mb_x = (w_8 >= 256) ? 8 : ((w_8 >= 64) ? 4 : 1);
+	int mb_y = (h_8 >= 192) ? 6 : ((h_8 >= 48) ? 3 : 1);
+	int mb_gx[64], mb_gy[64], mb_qx[64], mb_qy[64];
+
+	/* Stage 2: Local macroblock coarse search (+-3 w_8 = +-24 px around global seed) */
+	const int r_loc = (w_8 >= 64 && h_8 >= 64) ? 3 : 1;
+	const int loc_step = (w_8 >= 256) ? 2 : 1;
+	for (int my = 0; my < mb_y; my++) {
+		const int by0 = (my * h_8) / mb_y;
+		const int by1 = ((my + 1) * h_8) / mb_y;
+		for (int mx = 0; mx < mb_x; mx++) {
+			const int bx0 = (mx * w_8) / mb_x;
+			const int bx1 = ((mx + 1) * w_8) / mb_x;
+			int lbx = best_gx, lby = best_gy;
+			uint64_t l_seed = UINT64_MAX;
+			/* Evaluate global seed (best_gx, best_gy) FIRST so L1 regularization is symmetric */
+			{
+				const int sy0 = m3_clamp_i(by0, (best_gy < 0) ? -best_gy : 0, h_8);
+				const int sy1 = m3_clamp_i(by1, 0, (best_gy > 0) ? (h_8 - best_gy) : h_8);
+				const int sx0 = m3_clamp_i(bx0, (best_gx < 0) ? -best_gx : 0, w_8);
+				const int sx1 = m3_clamp_i(bx1, 0, (best_gx > 0) ? (w_8 - best_gx) : w_8);
+				uint64_t sad = 0ULL, cnt = 0ULL;
+				for (int y = sy0; y < sy1; y += loc_step) {
+					const uint16_t *rr = ref_down + (size_t)y * (size_t)w_8 * 4u;
+					const uint16_t *ar = alt_down + (size_t)(y + best_gy) * (size_t)w_8 * 4u;
+					for (int x = sx0; x < sx1; x += loc_step) {
+						const uint16_t *rp = rr + (size_t)x * 4u;
+						const uint16_t *ap = ar + (size_t)(x + best_gx) * 4u;
+						sad += (uint64_t)abs((int)rp[0] - (int)ap[0]) +
+						       (uint64_t)abs((int)rp[1] - (int)ap[1]) +
+						       (uint64_t)abs((int)rp[2] - (int)ap[2]) +
+						       (uint64_t)abs((int)rp[3] - (int)ap[3]);
+						cnt++;
 					}
 				}
-				if (dqx == 0 && dqy == 0) f_base = sad;
-				if (sad < f_best) {
-					f_best = sad;
-					best_qx = base_qx + dqx;
-					best_qy = base_qy + dqy;
+				if (cnt > 0ULL) l_seed = (sad * 256ULL) / cnt;
+			}
+			uint64_t l_best = l_seed;
+
+			for (int dly = -r_loc; dly <= r_loc; dly++) {
+				const int cy = best_gy + dly;
+				for (int dlx = -r_loc; dlx <= r_loc; dlx++) {
+					if (dlx == 0 && dly == 0) continue;
+					const int cx = best_gx + dlx;
+					const int sy0 = m3_clamp_i(by0, (cy < 0) ? -cy : 0, h_8);
+					const int sy1 = m3_clamp_i(by1, 0, (cy > 0) ? (h_8 - cy) : h_8);
+					const int sx0 = m3_clamp_i(bx0, (cx < 0) ? -cx : 0, w_8);
+					const int sx1 = m3_clamp_i(bx1, 0, (cx > 0) ? (w_8 - cx) : w_8);
+					if (sy1 <= sy0 || sx1 <= sx0) continue;
+
+					uint64_t sad = 0ULL;
+					uint64_t cnt = 0ULL;
+					for (int y = sy0; y < sy1; y += loc_step) {
+						const uint16_t *rr = ref_down + (size_t)y * (size_t)w_8 * 4u;
+						const uint16_t *ar = alt_down + (size_t)(y + cy) * (size_t)w_8 * 4u;
+						for (int x = sx0; x < sx1; x += loc_step) {
+							const uint16_t *rp = rr + (size_t)x * 4u;
+							const uint16_t *ap = ar + (size_t)(x + cx) * 4u;
+							sad += (uint64_t)abs((int)rp[0] - (int)ap[0]) +
+							       (uint64_t)abs((int)rp[1] - (int)ap[1]) +
+							       (uint64_t)abs((int)rp[2] - (int)ap[2]) +
+							       (uint64_t)abs((int)rp[3] - (int)ap[3]);
+							cnt++;
+						}
+					}
+					if (cnt == 0ULL) continue;
+					/* Mean SAD per sample + symmetric L1 prior toward global seed (prevents periodic aliasing) */
+					uint64_t norm_sad = (sad * 256ULL) / cnt;
+					uint64_t reg = (uint64_t)(abs(dlx) + abs(dly)) * ((l_seed < UINT64_MAX && l_seed > 0ULL) ? (l_seed / 100ULL) : 4ULL);
+					uint64_t cost = norm_sad + reg;
+					if (cost < l_best) {
+						l_best = cost;
+						lbx = cx;
+						lby = cy;
+					}
 				}
 			}
-		}
-		if (f_best * 100ULL >= f_base * 99ULL) {
-			best_qx = base_qx;
-			best_qy = base_qy;
+			/* Require >= 3% cost improvement to deviate from global seed (kills flat/periodic jitter) */
+			if (l_seed < UINT64_MAX && l_best * 100ULL >= l_seed * 97ULL) {
+				lbx = best_gx;
+				lby = best_gy;
+			}
+			mb_gx[my * mb_x + mx] = lbx;
+			mb_gy[my * mb_x + mx] = lby;
 		}
 	}
+	if (mb_x >= 3 && mb_y >= 3) {
+		m3_median_filter_grid(mb_gx, mb_gy, mb_x, mb_y);
+	}
 
+	/* Stage 3: Per-macroblock hierarchical fine Bayer-quad refinement (exact 2px Bayer phase) */
+	const int max_qx = (w / 4) - 4;
+	const int max_qy = (h / 4) - 4;
+	for (int my = 0; my < mb_y; my++) {
+		const int py0 = (my * h) / mb_y;
+		const int py1 = ((my + 1) * h) / mb_y;
+		for (int mx = 0; mx < mb_x; mx++) {
+			const int px0 = (mx * w) / mb_x;
+			const int px1 = ((mx + 1) * w) / mb_x;
+			int qx = mb_gx[my * mb_x + mx] * 4;
+			int qy = mb_gy[my * mb_x + mx] * 4;
+
+			if (ref_raw != NULL && alt_raw != NULL && w >= 128 && h >= 128) {
+				const int step_px = (w >= 2048) ? 24 : 12;
+				/* Pass 3a: +-4 quads at step 2 (+-8 px) -> 5x5; Pass 3b: +-1 quad (+-2 px) -> 3x3 */
+				const int radii[2] = { 4, 1 };
+				const int qsteps[2] = { 2, 1 };
+				for (int pass = 0; pass < 2; pass++) {
+					const int base_qx = qx, base_qy = qy;
+					const int rad = radii[pass];
+					const int qs = qsteps[pass];
+					uint64_t f_best = UINT64_MAX;
+					uint64_t f_base = 0ULL;
+					int win_qx = base_qx, win_qy = base_qy;
+
+					for (int dqy = -rad; dqy <= rad; dqy += qs) {
+						const int cqy = m3_clamp_i(base_qy + dqy, -max_qy, max_qy);
+						const int oy = cqy * 2;
+						int ry0 = (py0 + oy < 0) ? -oy : py0;
+						int ry1 = (py1 + oy >= h - 1) ? (h - 2 - oy) : (py1 - 2);
+						ry0 = (ry0 + 1) & ~1; /* keep even Bayer row */
+						if (ry1 <= ry0) continue;
+
+						for (int dqx = -rad; dqx <= rad; dqx += qs) {
+							const int cqx = m3_clamp_i(base_qx + dqx, -max_qx, max_qx);
+							const int ox = cqx * 2;
+							int rx0 = (px0 + ox < 0) ? -ox : px0;
+							int rx1 = (px1 + ox >= w - 1) ? (w - 2 - ox) : (px1 - 2);
+							rx0 = (rx0 + 1) & ~1; /* keep even Bayer col */
+							if (rx1 <= rx0) continue;
+
+							uint64_t sad = 0ULL;
+							uint64_t cnt = 0ULL;
+							for (int y = ry0; y < ry1; y += step_px) {
+								const uint16_t *r0 = ref_raw + (size_t)y * (size_t)w;
+								const uint16_t *r1 = r0 + (size_t)w;
+								const uint16_t *a0 = alt_raw + (size_t)(y + oy) * (size_t)w;
+								const uint16_t *a1 = a0 + (size_t)w;
+								for (int x = rx0; x < rx1; x += step_px) {
+									sad += (uint64_t)abs((int)r0[x]     - (int)a0[x + ox]) +
+									       (uint64_t)abs((int)r0[x + 1] - (int)a0[x + ox + 1]) +
+									       (uint64_t)abs((int)r1[x]     - (int)a1[x + ox]) +
+									       (uint64_t)abs((int)r1[x + 1] - (int)a1[x + ox + 1]);
+									cnt++;
+								}
+							}
+							if (cnt == 0ULL) continue;
+							uint64_t norm = (sad * 256ULL) / cnt;
+							if (dqx == 0 && dqy == 0) f_base = norm;
+							uint64_t reg_f = (uint64_t)(abs(dqx) + abs(dqy)) * 8ULL;
+							uint64_t cost_f = norm + reg_f;
+							if (cost_f < f_best) {
+								f_best = cost_f;
+								win_qx = cqx;
+								win_qy = cqy;
+							}
+						}
+					}
+					/* Require >= 2.5% improvement over seed to avoid snapping periodic/flat blocks to aliases */
+					if (f_base == 0ULL || f_best * 1000ULL < f_base * 975ULL) {
+						qx = win_qx;
+						qy = win_qy;
+					}
+				}
+			}
+			mb_qx[my * mb_x + mx] = qx;
+			mb_qy[my * mb_x + mx] = qy;
+		}
+	}
+	if (mb_x >= 3 && mb_y >= 3) {
+		m3_median_filter_grid(mb_qx, mb_qy, mb_x, mb_y);
+	}
+
+	/* Stage 4: Smooth bilinear interpolation from MB_X x MB_Y macroblock field -> every tile */
 	for (int ty = 0; ty < num_ty; ty++) {
+		const float fy = ((float)ty + 0.5f) * ((float)mb_y / (float)num_ty) - 0.5f;
+		const int my0 = m3_clamp_i((int)floorf(fy), 0, mb_y - 1);
+		const int my1 = m3_clamp_i(my0 + 1, 0, mb_y - 1);
+		const float wy1 = m3_clamp_f(fy - (float)my0, 0.0f, 1.0f);
+		const float wy0 = 1.0f - wy1;
 		for (int tx = 0; tx < num_tx; tx++) {
+			const float fx = ((float)tx + 0.5f) * ((float)mb_x / (float)num_tx) - 0.5f;
+			const int mx0 = m3_clamp_i((int)floorf(fx), 0, mb_x - 1);
+			const int mx1 = m3_clamp_i(mx0 + 1, 0, mb_x - 1);
+			const float wx1 = m3_clamp_f(fx - (float)mx0, 0.0f, 1.0f);
+			const float wx0 = 1.0f - wx1;
+
+			const float qxf =
+			    ((float)mb_qx[my0 * mb_x + mx0] * wx0 + (float)mb_qx[my0 * mb_x + mx1] * wx1) * wy0 +
+			    ((float)mb_qx[my1 * mb_x + mx0] * wx0 + (float)mb_qx[my1 * mb_x + mx1] * wx1) * wy1;
+			const float qyf =
+			    ((float)mb_qy[my0 * mb_x + mx0] * wx0 + (float)mb_qy[my0 * mb_x + mx1] * wx1) * wy0 +
+			    ((float)mb_qy[my1 * mb_x + mx0] * wx0 + (float)mb_qy[my1 * mb_x + mx1] * wx1) * wy1;
+
+			const int qxi = m3_clamp_i((int)lroundf(qxf), -max_qx, max_qx);
+			const int qyi = m3_clamp_i((int)lroundf(qyf), -max_qy, max_qy);
 			const size_t idx = ((size_t)ty * (size_t)num_tx + (size_t)tx) * 2u;
-			align_out_frame[idx + 0u] = (int16_t)best_qx;
-			align_out_frame[idx + 1u] = (int16_t)best_qy;
+			align_out_frame[idx + 0u] = (int16_t)qxi;
+			align_out_frame[idx + 1u] = (int16_t)qyi;
 		}
 	}
 }
@@ -888,7 +1254,17 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 	if (out_qual != NULL) memset(out_qual, 0, sizeof(*out_qual));
 
 	const size_t npix = (size_t)width * (size_t)height;
-	const float anchor_std = m3_estimate_bayer_noise_std(frames[0], width, height);
+
+	/* Select sharpest anchor frame (without mutating caller's frames[] array) */
+	const uint32_t anchor_idx = cam3ad_m3_select_sharpest_anchor(frames, num_frames, width, height);
+	const uint16_t *ord[CAM3AD_M3_MAX_TOTAL_FRAMES];
+	ord[0] = frames[anchor_idx];
+	uint32_t ord_n = 1u;
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		if (i != anchor_idx) ord[ord_n++] = frames[i];
+	}
+
+	const float anchor_std = m3_estimate_bayer_noise_std(ord[0], width, height);
 
 	cam3ad_stock_opencl_stats_t st_before;
 	cam3ad_stock_opencl_get_stats(&st_before);
@@ -898,6 +1274,18 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 
 	float k_noise = 0.0f, sigma_noise = 0.0f;
 	m3_stock_noise_params(camera_id, mode_id, iso, black_level, white_level, &k_noise, &sigma_noise);
+
+	/* Floor read-noise variance against empirical dark-region Bayer Laplacian noise std so real
+	 * OV50E40 shadow read noise never causes 70-100% false ghost rejection on static dark tiles. */
+	const float w_b_cal = fmaxf(white_level - black_level, 1.0f);
+	const float emp_dark_std = m3_estimate_dark_bayer_noise_std(ord[0], width, height, black_level);
+	if (emp_dark_std > 0.5f) {
+		const float emp_var = 0.75f * emp_dark_std * emp_dark_std;
+		const float emp_sigma = emp_var / (w_b_cal * w_b_cal);
+		if (emp_sigma > sigma_noise) {
+			sigma_noise = emp_sigma;
+		}
+	}
 
 	const int w = (int)width;
 	const int h = (int)height;
@@ -922,7 +1310,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 	int rc = 0;
 	if (num_frames == 1u) {
 		/* Single-frame path: copy + Stock cal_mean_down + Stock DPC */
-		memcpy(out_raw, frames[0], npix * sizeof(uint16_t));
+		memcpy(out_raw, ord[0], npix * sizeof(uint16_t));
 		if (m3_dispatch_cal_mean_down(&r, out_raw, w, h, black_level, white_level, ref_mean) != 0 ||
 		    m3_dispatch_dpc(&r, out_raw, ref_mean, w, h, black_level, white_level,
 		                    k_noise, sigma_noise, cfa, out_raw) != 0) {
@@ -962,21 +1350,21 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 		return -7;
 	}
 
-	/* [01/32] cal_mean_down on anchor frame 0 */
-	rc = m3_dispatch_cal_mean_down(&r, frames[0], w, h, black_level, white_level, ref_mean);
-	/* [02/32] cal_tile_var on anchor frame 0 */
+	/* [01/32] cal_mean_down on sharpest anchor frame ord[0] */
+	rc = m3_dispatch_cal_mean_down(&r, ord[0], w, h, black_level, white_level, ref_mean);
+	/* [02/32] cal_tile_var on sharpest anchor frame ord[0] */
 	if (rc == 0) {
 		rc = m3_dispatch_cal_tile_var(&r, ref_mean, k_noise, sigma_noise, black_level, white_level,
 		                              w, h, num_tx, num_ty, half_tile_size, var_tile);
 	}
 
-	/* Align + [03/32] cal_alt_mean_down + [04/32] temporal_tile_fusion_rate for each alt frame */
+	/* Local macroblock align + [03/32] cal_alt_mean_down + [04/32] temporal_tile_fusion_rate */
 	for (uint32_t seq = 1u; rc == 0 && seq < num_frames; seq++) {
-		rc = m3_dispatch_cal_mean_down(&r, frames[seq], w, h, black_level, white_level, alt_down);
+		rc = m3_dispatch_cal_mean_down(&r, ord[seq], w, h, black_level, white_level, alt_down);
 		if (rc != 0) break;
 		int16_t *align_slice = align_res + (size_t)(seq - 1u) * num_tiles * 2u;
-		m3_estimate_tile_alignment(frames[0], frames[seq], w, h, ref_mean, alt_down, w_8, h_8, num_tx, num_ty, align_slice);
-		rc = m3_dispatch_cal_alt_mean_down(&r, frames[seq], align_res, w, h, num_tx, num_ty,
+		m3_estimate_tile_alignment(ord[0], ord[seq], w, h, ref_mean, alt_down, w_8, h_8, num_tx, num_ty, align_slice);
+		rc = m3_dispatch_cal_alt_mean_down(&r, ord[seq], align_res, w, h, num_tx, num_ty,
 		                                   (int)seq, black_level, white_level, alt_mean_buf);
 		if (rc != 0) break;
 		rc = m3_dispatch_temporal_tile_fusion_rate(&r, ref_mean, alt_mean_buf, var_tile,
@@ -1004,7 +1392,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 			if (fr > 0.5f) ghost_tiles++;
 		}
 
-		/* Row-streaming bilinear tile-weighted robust Bayer temporal merge (ZERO 48 MiB float buffer!) */
+		/* Row-streaming bilinear tile-weighted edge-preserving Bayer temporal merge (ZERO 48 MiB float buffer!) */
 		const float w_b = white_level - black_level;
 		const float k_dn = k_noise * w_b;
 		const float s_dn2 = sigma_noise * w_b * w_b;
@@ -1015,8 +1403,11 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 			const int ty1 = m3_clamp_i(ty0 + 1, 0, num_ty - 1);
 			const float wy1 = m3_clamp_f(fy_t - (float)ty0, 0.0f, 1.0f);
 			const float wy0 = 1.0f - wy1;
+			const int ty_near = (wy1 >= 0.5f) ? ty1 : ty0;
 
-			const uint16_t *ref_row = frames[0] + (size_t)y * (size_t)w;
+			const uint16_t *ref_row = ord[0] + (size_t)y * (size_t)w;
+			const uint16_t *ref_up2 = ord[0] + (size_t)((y >= 2) ? (y - 2) : y) * (size_t)w;
+			const uint16_t *ref_dn2 = ord[0] + (size_t)((y + 2 < h) ? (y + 2) : y) * (size_t)w;
 			uint16_t *out_row = out_raw + (size_t)y * (size_t)w;
 
 			for (int x = 0; x < w; x++) {
@@ -1025,16 +1416,31 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 				const int tx1 = m3_clamp_i(tx0 + 1, 0, num_tx - 1);
 				const float wx1 = m3_clamp_f(fx_t - (float)tx0, 0.0f, 1.0f);
 				const float wx0 = 1.0f - wx1;
+				const int tx_near = (wx1 >= 0.5f) ? tx1 : tx0;
 
 				const size_t p00 = (size_t)ty0 * (size_t)num_tx + (size_t)tx0;
 				const size_t p01 = (size_t)ty0 * (size_t)num_tx + (size_t)tx1;
 				const size_t p10 = (size_t)ty1 * (size_t)num_tx + (size_t)tx0;
 				const size_t p11 = (size_t)ty1 * (size_t)num_tx + (size_t)tx1;
+				const size_t p_near = (size_t)ty_near * (size_t)num_tx + (size_t)tx_near;
 
 				const float ref_v = (float)ref_row[x];
 				const float sig_dn = fmaxf(ref_v - black_level, 0.0f);
 				const float local_sigma = sqrtf(sig_dn * k_dn + s_dn2);
-				const float robust_thr = fmaxf(4.5f * local_sigma, 14.0f);
+
+				/* Same-channel local edge detector: crisp high-contrast edges (text/UI strokes)
+				 * preserve full temporal weight for Gaussian inliers (d2 <= 1.0) so stationary
+				 * fine detail achieves full SNR/SSIM gain, while steeply cutting off outliers
+				 * (d2 >= 2.25 => |diff| >= 3.9*sigma) so +-1..2px shifted text NEVER double-ghosts. */
+				const int xl = (x >= 2) ? (x - 2) : x;
+				const int xr = (x + 2 < w) ? (x + 2) : x;
+				const int gx_e = abs((int)ref_row[xr] - (int)ref_row[xl]);
+				const int gy_e = abs((int)ref_dn2[x] - (int)ref_up2[x]);
+				const float local_edge = (float)((gx_e > gy_e) ? gx_e : gy_e);
+				const bool is_sharp_edge = (local_edge > 4.0f * local_sigma && local_edge > 16.0f);
+				const float robust_thr = is_sharp_edge
+				    ? fmaxf(2.6f * local_sigma, 8.0f)
+				    : fmaxf(3.8f * local_sigma, 10.0f);
 				const float inv_thr2 = 1.0f / (robust_thr * robust_thr);
 
 				float acc = ref_v;
@@ -1049,9 +1455,9 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 					float w_alt = 1.0f - fr;
 					if (w_alt <= 0.005f) continue;
 
-					/* Align coordinate preserving exact Bayer CFA phase (even pixel offset = 2 * quad_offset) */
-					const int ox = (int)align_res[(base_t + p00) * 2u + 0u] * 2;
-					const int oy = (int)align_res[(base_t + p00) * 2u + 1u] * 2;
+					/* Nearest-tile aligned coordinate preserving exact Bayer CFA phase */
+					const int ox = (int)align_res[(base_t + p_near) * 2u + 0u] * 2;
+					const int oy = (int)align_res[(base_t + p_near) * 2u + 1u] * 2;
 					int sx = x + ox;
 					int sy = y + oy;
 					if (sx < 0) sx = x & 1;
@@ -1059,12 +1465,19 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 					if (sy < 0) sy = y & 1;
 					else if (sy >= h) sy = (h - 2) + (y & 1);
 
-					const float alt_v = (float)frames[seq][(size_t)sy * (size_t)w + (size_t)sx];
+					const float alt_v = (float)ord[seq][(size_t)sy * (size_t)w + (size_t)sx];
 					const float diff = alt_v - ref_v;
 					const float d2 = diff * diff * inv_thr2;
-					/* Smooth Tukey/Cauchy sub-tile outlier attenuation for moving edges */
 					if (d2 > 1.0f) {
-						w_alt /= (1.0f + (d2 - 1.0f) * (d2 - 1.0f) * 4.0f);
+						if (is_sharp_edge) {
+							/* Steep outlier-only cutoff on high-contrast edges (0 halo, full inlier SSIM!) */
+							if (d2 >= 2.25f) continue;
+							const float u = (2.25f - d2) * (1.0f / 1.25f);
+							w_alt *= u * u * u;
+						} else {
+							if (d2 >= 4.0f) continue;
+							w_alt /= (1.0f + (d2 - 1.0f) * (d2 - 1.0f) * 6.0f);
+						}
 					}
 					acc += alt_v * w_alt;
 					wsum += w_alt;
@@ -2059,12 +2472,17 @@ cam3ad_m3_m4_execute_multiframe(
 		return -22;
 	}
 
-	/* Step 7: Compute post-M3 -> M4 handoff & invoke M4 Dual-ICP OFE+IPE680 (if !skip_m4) */
+	/* Step 7: Compute post-M3 -> M4 handoff (modulated by actual measured fusion weight & SNR!)
+	 * and invoke M4 Dual-ICP OFE+IPE680 (if !skip_m4) */
 	const cam3ad_m3_mf_frame_slot_t *s0 = &req->slots[norm_idx[0]];
 	cam3ad_m3_m4_handoff_t hoff;
 	cam3ad_m3_compute_m4_handoff(plan.route, plan.eff_normal_frames, plan.eff_short_frames,
 	                             s0->sensor_gain, s0->digital_gain, req->adrc_gain, req->hdr_gain,
 	                             &hoff);
+	if (!ran_stock_so) {
+		cam3ad_m3_refine_handoff_from_quality(&hoff, plan.route, plan.eff_normal_frames,
+		                                      s0->sensor_gain, &raw_q);
+	}
 	resp_out->post_m3_eff_gain = hoff.eff_sensor_gain;
 	resp_out->post_m3_drc_gain = hoff.eff_drc_gain;
 

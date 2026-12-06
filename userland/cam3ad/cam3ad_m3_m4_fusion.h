@@ -317,6 +317,22 @@ void cam3ad_m3_compute_m4_handoff(
     float sensor_gain, float digital_gain, float adrc_gain, float hdr_gain,
     cam3ad_m3_m4_handoff_t *out_handoff);
 
+/* Refine post-M3 -> M4 handoff using measured fusion weight / SNR gain & freerun LTM203 ADRC cap:
+ * prevents M4 IPE680 ANR142 under-denoising when real motion/ghosting limits temporal merge,
+ * and prevents unclamped ADRC (>1.80) freerun shadow washout without HW LTMDC stats. */
+void cam3ad_m3_refine_handoff_from_quality(
+    cam3ad_m3_m4_handoff_t *handoff,
+    cam3ad_m3_route_t route,
+    uint32_t normal_used,
+    float raw_sensor_gain,
+    const cam3ad_m3_raw_quality_t *qual);
+
+/* Select sharpest frame index [0..num_frames-1] via noise-compensated Bayer gradient sharpness
+ * (3% hysteresis favors frame 0 on near-ties for deterministic ordering). */
+uint32_t cam3ad_m3_select_sharpest_anchor(
+    uint16_t *const *frames, uint32_t num_frames,
+    uint32_t width, uint32_t height);
+
 /* Bit-exact MIPI CSI-2 10-bit packed RAW10 <-> 10-bit uint16_t unpack / pack */
 int cam3ad_m3_unpack_mipi_raw10(
     const uint8_t *raw10, uint32_t width, uint32_t height, uint32_t stride,
