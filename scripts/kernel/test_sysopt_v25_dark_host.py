@@ -69,7 +69,8 @@ def test_static() -> None:
     assert 0 <= i_block < i_set, "CL5 guard must be decided before publishing cluster0_xnu_idle=1"
     assert "rem_active == 0u && !cl5_block && redwood_ufs_set_c0_xnu_idle != NULL" in idle_nc
     assert "rem_active == 0u && !cl5_block && redwood_ufs_core0_is_suspended != NULL" in idle_nc
-    assert "state = psci_select_idle_state_pure(psci_idle_mode, psci_osi_active, cl5_block," in idle_nc
+    # v54: same choice, the C4 floor now handed in (psci_c4_floor_ns(); psci_c4_v54=0 is the Wave-5 floor)
+    assert "state = psci_select_idle_state_v54_pure(psci_idle_mode, psci_osi_active, cl5_block," in idle_nc
     assert "cl5_block = os_atomic_load(&psci_cl5_disabled, relaxed) != 0u || !psci_osi_active;" in idle_nc
     assert "psci_cl5_note_denied_pure(mach_absolute_time(), &win_t0" in idle_nc
     assert "psci_smp_cl5_guard_stats" in psci and "psci_smp_cl5_guard_stats" in cpu

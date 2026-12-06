@@ -63,6 +63,147 @@ static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_needs_kc_compat = false;
 
+/* BEGIN RW_V54_AUTH_LOGIC */
+typedef enum {
+	RW_APS_ACTION_PASSTHROUGH = 0,
+	RW_APS_ACTION_FAST_NIL = 1,
+} rw_aps_action_t;
+
+typedef enum {
+	RW_AA_PROV_PASSTHROUGH = 0,
+	RW_AA_PROV_NIL_NO_DSID = 1,
+	RW_AA_PROV_RELAY_DICT = 2,
+} rw_aa_prov_action_t;
+
+typedef enum {
+	RW_AMS_ANI_PASSTHROUGH = 0,
+	RW_AMS_ANI_TYPE1_MD = 1,
+	RW_AMS_ANI_TYPE2_AMD = 2,
+} rw_ams_ani_mode_t;
+
+static inline rw_aps_action_t
+rw_akd_aps_token_decide(bool in_probe, bool has_ivars, bool has_queue, bool has_conn, bool has_token)
+{
+	if (in_probe || !has_ivars || !has_queue) {
+		return RW_APS_ACTION_PASSTHROUGH;
+	}
+	if (has_conn && has_token) {
+		return RW_APS_ACTION_PASSTHROUGH;
+	}
+	return RW_APS_ACTION_FAST_NIL;
+}
+
+static inline rw_aa_prov_action_t
+rw_aa_dev_prov_decide(bool anisette_enabled, bool has_dsid_ivar, bool dsid_nonnil,
+    size_t mid_len, size_t otp_len)
+{
+	if (!anisette_enabled) {
+		return RW_AA_PROV_PASSTHROUGH;
+	}
+	if (has_dsid_ivar && !dsid_nonnil) {
+		return RW_AA_PROV_NIL_NO_DSID;
+	}
+	if (mid_len > 0 && otp_len > 0) {
+		return RW_AA_PROV_RELAY_DICT;
+	}
+	return RW_AA_PROV_PASSTHROUGH;
+}
+
+static inline bool
+rw_aa_should_skip_absinthe(bool anisette_enabled, bool has_completion)
+{
+	return anisette_enabled && has_completion;
+}
+
+static inline bool
+rw_proc_wants_aa_hooks(const char *proc)
+{
+	if (proc == NULL) {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	    strcmp(proc, "appleaccountd") == 0 ||
+	    strcmp(proc, "accountsd") == 0;
+}
+
+static inline bool
+rw_proc_is_preferences_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "Preferences") == 0;
+}
+
+static inline rw_ams_ani_mode_t
+rw_ams_anisette_decide(bool anisette_enabled, long type)
+{
+	if (!anisette_enabled) {
+		return RW_AMS_ANI_PASSTHROUGH;
+	}
+	if (type == 2L) {
+		return RW_AMS_ANI_TYPE2_AMD;
+	}
+	if (type == 1L) {
+		return RW_AMS_ANI_TYPE1_MD;
+	}
+	return RW_AMS_ANI_PASSTHROUGH;
+}
+
+static inline bool
+rw_fp_should_accept_verify(bool is_stub)
+{
+	return is_stub;
+}
+
+static inline bool
+rw_kbsync_sanitize_hw_guid(const char *raw, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) {
+		out[0] = '\0';
+	}
+	if (raw == NULL || out == NULL || cap < 41u) {
+		return false;
+	}
+	size_t n = 0u;
+	for (size_t i = 0u; raw[i] != '\0'; i++) {
+		if (i >= 64u) {
+			out[0] = '\0';
+			return false;
+		}
+		unsigned char c = (unsigned char)raw[i];
+		if (c == '-' || c == ':') {
+			continue;
+		}
+		if (c >= '0' && c <= '9') {
+			if (n >= 40u) {
+				out[0] = '\0';
+				return false;
+			}
+			out[n++] = (char)c;
+		} else if (c >= 'a' && c <= 'f') {
+			if (n >= 40u) {
+				out[0] = '\0';
+				return false;
+			}
+			out[n++] = (char)c;
+		} else if (c >= 'A' && c <= 'F') {
+			if (n >= 40u) {
+				out[0] = '\0';
+				return false;
+			}
+			out[n++] = (char)(c + ('a' - 'A'));
+		} else {
+			out[0] = '\0';
+			return false;
+		}
+	}
+	if (n != 12u && n != 40u) {
+		out[0] = '\0';
+		return false;
+	}
+	out[n] = '\0';
+	return true;
+}
+/* END RW_V54_AUTH_LOGIC */
+
 static void
 rw_log(const char *fmt, ...)
 {
@@ -306,6 +447,34 @@ hook_fp_isComplete(id self, SEL _cmd)
 	return YES;
 }
 
+static BOOL (*orig_fp_verifySig)(id, SEL, id, id, NSError *__autoreleasing *);
+static BOOL
+hook_fp_verifySig(id self, SEL _cmd, id sig, id data, NSError *__autoreleasing *error)
+{
+	bool is_stub = (objc_getAssociatedObject(self, kRwFpStubKey) != nil);
+	if (rw_fp_should_accept_verify(is_stub)) {
+		if (error != NULL) {
+			*error = nil;
+		}
+		return YES;
+	}
+	return orig_fp_verifySig(self, _cmd, sig, data, error);
+}
+
+static BOOL (*orig_fp_verifyPrime)(id, SEL, id, NSError *__autoreleasing *);
+static BOOL
+hook_fp_verifyPrime(id self, SEL _cmd, id sig, NSError *__autoreleasing *error)
+{
+	bool is_stub = (objc_getAssociatedObject(self, kRwFpStubKey) != nil);
+	if (rw_fp_should_accept_verify(is_stub)) {
+		if (error != NULL) {
+			*error = nil;
+		}
+		return YES;
+	}
+	return orig_fp_verifyPrime(self, _cmd, sig, error);
+}
+
 /* Legacy StoreServices SSVFairPlaySAPSession bridge -> local loopback sapd */
 static _Thread_local int t_in_ssv_sap = 0;
 
@@ -539,6 +708,10 @@ install_mescal_hooks(void)
 		    (IMP)hook_fp_exchangeData, (IMP *)&orig_fp_exchangeData) ? 1 : 0;
 		cnt += rw_hook_method("AMSMescalFairPlay", "isComplete", false,
 		    (IMP)hook_fp_isComplete, (IMP *)&orig_fp_isComplete) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "verifySignature:forData:error:", false,
+		    (IMP)hook_fp_verifySig, (IMP *)&orig_fp_verifySig) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "verifyPrimeSignature:error:", false,
+		    (IMP)hook_fp_verifyPrime, (IMP *)&orig_fp_verifyPrime) ? 1 : 0;
 		rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
 	}
 	if (!done_ssv && g_is_store_proc && objc_getClass("SSVFairPlaySAPSession") != Nil) {
@@ -2049,14 +2222,38 @@ rw_fetch_store_amd_headers(void)
 
 /* AMSAnisette class hooks (+headersForRequest:account:type:bag:, +_headersForRequest:account:type:,
  * +_provisionMachineWithActionData:type:account:bag:, +_syncMachineWithActionData:type:account:bag:) */
+static NSDictionary *
+rw_ams_anisette_headers_for_type(long type)
+{
+	rw_ams_ani_mode_t mode = rw_ams_anisette_decide(rw_anisette_configured_url() != nil, type);
+	if (mode == RW_AMS_ANI_TYPE2_AMD) {
+		return rw_fetch_store_amd_headers();
+	}
+	if (mode == RW_AMS_ANI_TYPE1_MD) {
+		NSDictionary *gsa = rw_fetch_anisette_headers();
+		id otp = [gsa isKindOfClass:[NSDictionary class]] ? gsa[@"X-Apple-I-MD"] : nil;
+		id mid = [gsa isKindOfClass:[NSDictionary class]] ? gsa[@"X-Apple-I-MD-M"] : nil;
+		if ([otp isKindOfClass:[NSString class]] && [(NSString *)otp length] > 0 &&
+		    [mid isKindOfClass:[NSString class]] && [(NSString *)mid length] > 0) {
+			/* Stock 23G90 +[AMSAnisette _headersForRequest:account:type:] (0x1938bb24c..0x1938bb2e0, type == 1)
+			 * emits ONLY X-Apple-MD and X-Apple-MD-M (without -I-). */
+			return @{
+				@"X-Apple-MD": otp,
+				@"X-Apple-MD-M": mid,
+			};
+		}
+	}
+	return nil;
+}
+
 static id (*orig_ams_anisette_hdrs)(id, SEL, id, id, long, id);
 static id
 hook_ams_anisette_hdrs(id self, SEL _cmd, id req, id account, long type, id bag)
 {
-	if (type != 0 && rw_anisette_configured_url() != nil) {
-		NSDictionary *hdrs = (type == 2) ? rw_fetch_store_amd_headers() : rw_fetch_anisette_headers();
+	NSDictionary *hdrs = rw_ams_anisette_headers_for_type(type);
+	if (hdrs != nil) {
 		Class promiseCls = objc_getClass("AMSPromise");
-		if (hdrs != nil && promiseCls != Nil) {
+		if (promiseCls != Nil) {
 			id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), hdrs);
 			if (p != nil) {
 				return p;
@@ -2070,11 +2267,9 @@ static id (*orig_ams_anisette_ihdrs)(id, SEL, id, id, long);
 static id
 hook_ams_anisette_ihdrs(id self, SEL _cmd, id req, id account, long type)
 {
-	if (type != 0 && rw_anisette_configured_url() != nil) {
-		NSDictionary *hdrs = (type == 2) ? rw_fetch_store_amd_headers() : rw_fetch_anisette_headers();
-		if (hdrs != nil) {
-			return hdrs;
-		}
+	NSDictionary *hdrs = rw_ams_anisette_headers_for_type(type);
+	if (hdrs != nil) {
+		return hdrs;
 	}
 	return orig_ams_anisette_ihdrs(self, _cmd, req, account, type);
 }
@@ -2184,7 +2379,18 @@ rw_fetch_local_kbsync(uint64_t dsid)
 		return nil;
 	}
 	NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
-	NSString *full = [NSString stringWithFormat:@"%@/kbsync?dsid=%llu", trimmed, (unsigned long long)dsid];
+	char hw_buf[41] = "";
+	Class devCls = objc_getClass("AMSDevice");
+	SEL guidSel = sel_registerName("deviceGUID");
+	if (devCls != Nil && [(id)devCls respondsToSelector:guidSel]) {
+		id guidObj = ((id (*)(id, SEL))objc_msgSend)((id)devCls, guidSel);
+		if ([guidObj isKindOfClass:[NSString class]]) {
+			(void)rw_kbsync_sanitize_hw_guid([(NSString *)guidObj UTF8String], hw_buf, sizeof(hw_buf));
+		}
+	}
+	NSString *full = (hw_buf[0] != '\0')
+	    ? [NSString stringWithFormat:@"%@/kbsync?dsid=%llu&hw=%s", trimmed, (unsigned long long)dsid, hw_buf]
+	    : [NSString stringWithFormat:@"%@/kbsync?dsid=%llu", trimmed, (unsigned long long)dsid];
 	NSURL *url = [NSURL URLWithString:full];
 	if (url == nil) {
 		return nil;
@@ -2346,70 +2552,6 @@ hook_ak_add_anisette_hdrs(id self, SEL _cmd)
 	}
 	orig_ak_add_anisette_hdrs(self, _cmd);
 }
-
-/* BEGIN RW_V54_AUTH_LOGIC */
-typedef enum {
-	RW_APS_ACTION_PASSTHROUGH = 0,
-	RW_APS_ACTION_FAST_NIL = 1,
-} rw_aps_action_t;
-
-typedef enum {
-	RW_AA_PROV_PASSTHROUGH = 0,
-	RW_AA_PROV_NIL_NO_DSID = 1,
-	RW_AA_PROV_RELAY_DICT = 2,
-} rw_aa_prov_action_t;
-
-static inline rw_aps_action_t
-rw_akd_aps_token_decide(bool in_probe, bool has_ivars, bool has_queue, bool has_conn, bool has_token)
-{
-	if (in_probe || !has_ivars || !has_queue) {
-		return RW_APS_ACTION_PASSTHROUGH;
-	}
-	if (has_conn && has_token) {
-		return RW_APS_ACTION_PASSTHROUGH;
-	}
-	return RW_APS_ACTION_FAST_NIL;
-}
-
-static inline rw_aa_prov_action_t
-rw_aa_dev_prov_decide(bool anisette_enabled, bool has_dsid_ivar, bool dsid_nonnil,
-    size_t mid_len, size_t otp_len)
-{
-	if (!anisette_enabled) {
-		return RW_AA_PROV_PASSTHROUGH;
-	}
-	if (has_dsid_ivar && !dsid_nonnil) {
-		return RW_AA_PROV_NIL_NO_DSID;
-	}
-	if (mid_len > 0 && otp_len > 0) {
-		return RW_AA_PROV_RELAY_DICT;
-	}
-	return RW_AA_PROV_PASSTHROUGH;
-}
-
-static inline bool
-rw_aa_should_skip_absinthe(bool anisette_enabled, bool has_completion)
-{
-	return anisette_enabled && has_completion;
-}
-
-static inline bool
-rw_proc_wants_aa_hooks(const char *proc)
-{
-	if (proc == NULL) {
-		return false;
-	}
-	return strcmp(proc, "Preferences") == 0 ||
-	    strcmp(proc, "appleaccountd") == 0 ||
-	    strcmp(proc, "accountsd") == 0;
-}
-
-static inline bool
-rw_proc_is_preferences_only(const char *proc)
-{
-	return proc != NULL && strcmp(proc, "Preferences") == 0;
-}
-/* END RW_V54_AUTH_LOGIC */
 
 /*
  * akd: -[AKAppleIDPushHelperService _publicAPSToken] fast-nil guard.

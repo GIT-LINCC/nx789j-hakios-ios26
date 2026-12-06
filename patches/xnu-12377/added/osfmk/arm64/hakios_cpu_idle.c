@@ -6,6 +6,7 @@
  * Wave-3: single-pset Oryon 6+2 heterogeneous Prime-aware idle CPU selection (zero multi-pset lock risk;
  * runtime-toggleable via sysctl hw.nx789j_prime_bias: 0=off, 1=smart balanced, 2=gaming).
  */
+#include <kern/clock.h>
 #include <kern/processor.h>
 #include <kern/recount.h>
 #include <machine/machine_routines.h>
@@ -190,6 +191,80 @@ hakios_pick_idle_cpu_pure(uint64_t idle_map, uint64_t prime_mask, int pri, int m
 
 /* ---- End pure Oryon Prime-aware idle CPU selection --------------------------------------------- */
 
+/* V54_PRIME_STICKY_PURE_START */
+/*
+ * v54 bright-screen Prime anti-ping-pong (host-testable, lock-free, FP_ARITH=0).
+ *
+ * Seen on the phone (99 min lit): p2p = pmig = 2.78 M (468/s). Every wakeup of a pri >= 46 thread whose
+ * last CPU was an idle Perf core was overridden onto an idle Prime core (each a cross-cluster migration
+ * with cold L1/L2 and a Prime core taken out of C4 onto its >= 1.0 GHz floor); the next time Prime was
+ * busy it fell back to Perf, and the wakeup after that was pulled back to Prime again. pmig == p2p shows
+ * that nearly every Prime placement came from this override.
+ *
+ * Only while a finger is (recently) on the glass is the latency of the 4.3 GHz cores worth it: then the
+ * Wave-3/5/6 policy applies unchanged. On a lit screen without touch (reading, video, a clock ticking on
+ * the home screen) a pri >= 37 thread keeps its warm idle Perf hint, an idle-CPU search tries Perf first,
+ * and Prime is used only when every Perf core is busy (a real load still spills onto it at once).
+ * Dark (v22 P1-6), gaming (mode 2) and off (mode 0) are exactly as before.
+ */
+#define HAKIOS_TOUCH_ACTIVE_NS          1500000000ULL   /* "touching": a touch report within 1.5 s */
+
+static inline bool
+hakios_touch_active_pure(uint64_t now, uint64_t last_touch, uint64_t window_ticks)
+{
+	return last_touch != 0ULL && window_ticks != 0ULL && now >= last_touch && now - last_touch < window_ticks;
+}
+
+static inline bool
+hakios_quiet_bright_pure(int mode, bool panel_dark, bool touch_active)
+{
+	return mode == 1 && !panel_dark && !touch_active;
+}
+
+static inline bool
+hakios_should_override_idle_hint_v54(int hint_cpu, uint64_t idle_map, uint64_t prime_mask,
+    int pri, int mode, bool panel_dark, bool touch_active)
+{
+	if (hakios_quiet_bright_pure(mode, panel_dark, touch_active) && prime_mask != 0ULL &&
+	    hint_cpu >= 0 && hint_cpu < 64 && ((prime_mask >> (unsigned)hint_cpu) & 1ULL) == 0ULL) {
+		return false;   /* quiet bright: keep the warm idle Perf hint, never force-wake an idle Prime core */
+	}
+	return hakios_should_override_idle_hint_pure_ex(hint_cpu, idle_map, prime_mask, pri, mode, panel_dark);
+}
+
+static inline int
+hakios_pick_idle_cpu_v54(uint64_t idle_map, uint64_t prime_mask, int pri, int mode, int *rr_cursor,
+    bool panel_dark, bool touch_active)
+{
+	if (hakios_quiet_bright_pure(mode, panel_dark, touch_active) && prime_mask != 0ULL && pri < 97 &&
+	    hakios_prime_tier_for_pri(pri, mode) > 0) {
+		uint64_t perf_idle = idle_map & ~prime_mask;
+
+		if (perf_idle != 0ULL) {
+			return hakios_lsb_first64(perf_idle);   /* Perf first; Prime only when all Perf are busy */
+		}
+	}
+	return hakios_pick_idle_cpu_pure_ex(idle_map, prime_mask, pri, mode, rr_cursor, panel_dark);
+}
+/* V54_PRIME_STICKY_PURE_END */
+
+extern uint64_t redwood_touch_last;     /* bsd/dev/redwood_input.c: mach time of the latest touch report */
+static uint64_t hakios_touch_window_ticks;
+static uint64_t hakios_sched_quiet_keep;        /* v54: Perf->Prime overrides declined on a quiet lit screen */
+static uint64_t hakios_sched_quiet_perf;        /* v54: idle searches answered Perf-first on a quiet lit screen */
+
+static inline bool
+hakios_touch_active_now(void)
+{
+	uint64_t win = hakios_touch_window_ticks;
+
+	if (win == 0ULL) {
+		nanoseconds_to_absolutetime(HAKIOS_TOUCH_ACTIVE_NS, &win);
+		hakios_touch_window_ticks = win;
+	}
+	return hakios_touch_active_pure(mach_absolute_time(), __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED), win);
+}
+
 static uint32_t hakios_prime_mask_inited;
 static uint64_t hakios_prime_mask_cached;
 static int      hakios_prime_bias_mode = 1;     /* 0=off, 1=smart balanced (default), 2=gaming */
@@ -283,10 +358,14 @@ hakios_should_override_idle_hint(int hint_cpu, uint64_t idle_map, int pri)
 	int mode = os_atomic_load(&hakios_prime_bias_mode, relaxed);
 	bool dark = os_atomic_load(&hakios_sched_panel_dark, relaxed) != 0u;
 	uint64_t pmask = hakios_prime_cpu_mask();
-	bool ov = hakios_should_override_idle_hint_pure_ex(hint_cpu, idle_map, pmask, pri, mode, dark);
+	bool touch = (mode == 1 && !dark) ? hakios_touch_active_now() : false;
+	bool ov = hakios_should_override_idle_hint_v54(hint_cpu, idle_map, pmask, pri, mode, dark, touch);
 
 	if (ov) {
 		os_atomic_inc(&hakios_sched_hint_migr, relaxed);
+	} else if (mode == 1 && !dark && !touch &&
+	    hakios_should_override_idle_hint_pure_ex(hint_cpu, idle_map, pmask, pri, mode, dark)) {
+		os_atomic_inc(&hakios_sched_quiet_keep, relaxed);
 	}
 	return ov;
 }
@@ -298,16 +377,37 @@ hakios_pick_idle_cpu(uint64_t idle_map, int pri, int *rr_cursor)
 	int mode = os_atomic_load(&hakios_prime_bias_mode, relaxed);
 	bool dark = os_atomic_load(&hakios_sched_panel_dark, relaxed) != 0u;
 	uint64_t pmask = hakios_prime_cpu_mask();
-	int chosen = hakios_pick_idle_cpu_pure_ex(idle_map, pmask, pri, mode, rr_cursor, dark);
+	bool touch = (mode == 1 && !dark) ? hakios_touch_active_now() : false;
+	int chosen = hakios_pick_idle_cpu_v54(idle_map, pmask, pri, mode, rr_cursor, dark, touch);
 
 	if (chosen >= 0 && mode != 0 && pmask != 0ULL) {
 		if (((pmask >> (unsigned)chosen) & 1ULL) != 0ULL) {
 			os_atomic_inc(&hakios_sched_to_prime, relaxed);
 		} else {
 			os_atomic_inc(&hakios_sched_to_perf, relaxed);
+			if (mode == 1 && !dark && !touch && (idle_map & pmask) != 0ULL &&
+			    hakios_prime_tier_for_pri(pri, mode) > 0) {
+				os_atomic_inc(&hakios_sched_quiet_perf, relaxed);
+			}
 		}
 	}
 	return chosen;
+}
+
+/* v54: quiet-bright Prime anti-ping-pong counters (hw.nx789j_bright_power). */
+void hakios_prime_sched_stats_v54(uint64_t *quiet_keep, uint64_t *quiet_perf, uint32_t *touch_active);
+void
+hakios_prime_sched_stats_v54(uint64_t *quiet_keep, uint64_t *quiet_perf, uint32_t *touch_active)
+{
+	if (quiet_keep != NULL) {
+		*quiet_keep = os_atomic_load(&hakios_sched_quiet_keep, relaxed);
+	}
+	if (quiet_perf != NULL) {
+		*quiet_perf = os_atomic_load(&hakios_sched_quiet_perf, relaxed);
+	}
+	if (touch_active != NULL) {
+		*touch_active = hakios_touch_active_now() ? 1u : 0u;
+	}
 }
 
 uint64_t hakios_cpu_idle_mach(int cpu);

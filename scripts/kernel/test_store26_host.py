@@ -74,6 +74,11 @@ def gate1_static_and_lf() -> None:
     assert "AAURLSessionContext" in mtxt and "_additionalAbsintheHeadersForData:withFlowID:completion:" in mtxt
     assert "hook_aa_absinthe_hdrs" in mtxt and "g_is_preferences" in mtxt and '!g_is_preferences' in mtxt
     assert 'strcmp(base, "AppleAccount") == 0' in mtxt
+    assert "rw_ams_anisette_headers_for_type" in mtxt and "rw_ams_anisette_decide" in mtxt
+    assert '@"X-Apple-MD": otp' in mtxt and '@"X-Apple-MD-M": mid' in mtxt
+    assert "verifySignature:forData:error:" in mtxt and "verifyPrimeSignature:error:" in mtxt
+    assert "hook_fp_verifySig" in mtxt and "hook_fp_verifyPrime" in mtxt and "rw_fp_should_accept_verify" in mtxt
+    assert "rw_kbsync_sanitize_hw_guid" in mtxt and '"AMSDevice"' in mtxt and '"deviceGUID"' in mtxt and "&hw=%s" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -562,6 +567,51 @@ int main(void) {
     assert(rw_proc_is_preferences_only("accountsd") == false);
     assert(rw_proc_is_preferences_only("akd") == false);
     assert(rw_proc_is_preferences_only(NULL) == false);
+
+    /* 5. AMSAnisette type==1 (X-Apple-MD/M) vs type==2 (X-Apple-AMD/M) vs passthrough */
+    assert(rw_ams_anisette_decide(false, 1L) == RW_AMS_ANI_PASSTHROUGH);
+    assert(rw_ams_anisette_decide(false, 2L) == RW_AMS_ANI_PASSTHROUGH);
+    assert(rw_ams_anisette_decide(true, 0L) == RW_AMS_ANI_PASSTHROUGH);
+    assert(rw_ams_anisette_decide(true, -1L) == RW_AMS_ANI_PASSTHROUGH);
+    assert(rw_ams_anisette_decide(true, 3L) == RW_AMS_ANI_PASSTHROUGH);
+    assert(rw_ams_anisette_decide(true, 1L) == RW_AMS_ANI_TYPE1_MD);
+    assert(rw_ams_anisette_decide(true, 2L) == RW_AMS_ANI_TYPE2_AMD);
+
+    /* 6. AMSMescalFairPlay verifySignature/verifyPrimeSignature stub-only guard */
+    assert(rw_fp_should_accept_verify(true) == true);
+    assert(rw_fp_should_accept_verify(false) == false);
+
+    /* 7. AMSKeybag kbsync hw= GUID strict hex sanitizer (12 or 40 hex only, zero injection) */
+    char hw[41];
+    assert(rw_kbsync_sanitize_hw_guid("AABBCCDDEEFF", hw, sizeof(hw)) == true);
+    assert(strcmp(hw, "aabbccddeeff") == 0);
+    assert(rw_kbsync_sanitize_hw_guid("AA:BB:CC:dd:ee:ff", hw, sizeof(hw)) == true);
+    assert(strcmp(hw, "aabbccddeeff") == 0);
+    assert(rw_kbsync_sanitize_hw_guid("01-23-45-67-89-AB", hw, sizeof(hw)) == true);
+    assert(strcmp(hw, "0123456789ab") == 0);
+    assert(rw_kbsync_sanitize_hw_guid("0123456789abcdef0123456789ABCDEF01234567", hw, sizeof(hw)) == true);
+    assert(strcmp(hw, "0123456789abcdef0123456789abcdef01234567") == 0);
+    assert(rw_kbsync_sanitize_hw_guid("01234567-89abcdef-01234567-89ABCDEF-01234567", hw, sizeof(hw)) == true);
+    assert(strcmp(hw, "0123456789abcdef0123456789abcdef01234567") == 0);
+
+    /* Invalid lengths, non-hex, query/header injection, oversized, NULL, small cap */
+    assert(rw_kbsync_sanitize_hw_guid(NULL, hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff", NULL, sizeof(hw)) == false);
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff", hw, 40) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeef", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff0", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("00008130-001A2B3C4D5E6F70", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("0123456789abcdef0123456789abcdef0123456", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("0123456789abcdef0123456789abcdef012345678", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff&dsid=999", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff?x=1", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff/..", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeff\r\n", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("aabbccddeeGG", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid(" aabbccddeeff", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("----::::----", hw, sizeof(hw)) == false && hw[0] == '\0');
+    assert(rw_kbsync_sanitize_hw_guid("----------------------------------------------------------------aabbccddeeff", hw, sizeof(hw)) == false && hw[0] == '\0');
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;

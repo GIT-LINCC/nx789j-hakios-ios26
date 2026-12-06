@@ -90,6 +90,9 @@ static uint32_t psci_cl5_bright;                        /* v25: boot-arg psci_cl
 static uint64_t psci_cl5_win_ticks;                     /* v25: 1 s DENIED storm window in mach ticks */
 static volatile uint64_t psci_cl5_win_t0, psci_cl5_storm_trips;
 static volatile uint32_t psci_cl5_win_denied;
+static uint32_t psci_c4_v54 = 1u;                       /* v54: boot-arg psci_c4_v54=0 restores the Wave-5 C4 floors */
+static uint32_t psci_c4_quiet_us = 1000u;               /* v54: boot-arg psci_c4_quiet_us (bright, no boost) */
+static uint32_t psci_c4_active_us = 2000u;              /* v54: boot-arg psci_c4_active_us (touch / GPU boost) */
 
 /* H1_PSCI_CL5_PURE_START */
 /* ---- Pure Wave-5 adaptive PSCI C4 residency threshold (host-testable, FP_ARITH=0) ---- */
@@ -106,12 +109,50 @@ psci_idle_min_residency_ns(bool interactive, bool dark)
 }
 /* ---- End pure Wave-5 adaptive PSCI C4 residency threshold ---- */
 
-static inline uint32_t
-psci_select_idle_state_pure(uint32_t idle_mode, bool osi_active, bool cl5_disabled, bool c4_disabled,
-    bool interactive, bool dark, bool is_prime, uint32_t cluster_rem_active, bool core0_suspended, uint64_t rem_ns)
-{
-	uint64_t c4_min_ns = psci_idle_min_residency_ns(interactive, dark);
+/* V54_PSCI_C4_PURE_START */
+/*
+ * v54 bright-screen C4 floor (host-testable, FP_ARITH=0), from the phone's own idle-states
+ * (nx789j-stock.dts): medium-cluster0-c4 entry 93 / exit 129 / min-residency 560 us,
+ * large-cluster1-c4 entry 172 / exit 130 / min-residency 686 us.
+ * The Wave-5 profile (2.5 ms quiet, 12 ms while touching / GPU >= 10%) is longer than a 120 Hz frame
+ * (8.33 ms), so while anything moves on screen no core ever reached C4 and every 0.6..12 ms idle gap
+ * was spent in WFI (the wfiskip counter). v54 keeps a floor of ~1.8x (quiet) / ~3x (interactive) the
+ * vendor break-even, i.e. the 130 us exit latency is at most 6.5% of the shortest window it is used in.
+ */
+#define PSCI_C4_V54_FLOOR_NS            600000ULL       /* never below the vendor 560/686 us break-even */
+#define PSCI_C4_V54_CEIL_NS             12000000ULL     /* never above the Wave-5 interactive floor */
+#define PSCI_C4_V54_QUIET_US_DEFAULT    1000u           /* bright, no touch/GPU boost */
+#define PSCI_C4_V54_ACTIVE_US_DEFAULT   2000u           /* touch / scroll / GPU >= 10% */
 
+static inline uint64_t
+psci_c4_v54_clamp_ns(uint32_t us)
+{
+	uint64_t ns = (uint64_t)us * 1000ULL;
+
+	if (ns < PSCI_C4_V54_FLOOR_NS) {
+		ns = PSCI_C4_V54_FLOOR_NS;
+	}
+	if (ns > PSCI_C4_V54_CEIL_NS) {
+		ns = PSCI_C4_V54_CEIL_NS;
+	}
+	return ns;
+}
+
+static inline uint64_t __attribute__((unused))
+psci_idle_min_residency_v54_ns(bool interactive, bool dark, uint32_t quiet_us, uint32_t active_us)
+{
+	if (dark) {
+		return 600000ULL;       /* identical to the legacy dark floor */
+	}
+	return psci_c4_v54_clamp_ns(interactive ? active_us : quiet_us);
+}
+
+/* The idle-state choice with the C4 floor given by the caller (legacy or v54 profile). */
+static inline uint32_t
+psci_select_idle_state_v54_pure(uint32_t idle_mode, bool osi_active, bool cl5_disabled, bool c4_disabled,
+    bool interactive, bool is_prime, uint32_t cluster_rem_active, bool core0_suspended, uint64_t rem_ns,
+    uint64_t c4_min_ns)
+{
 	if (idle_mode >= 2u && osi_active && !cl5_disabled && !interactive && rem_ns >= 10000000ULL &&
 	    cluster_rem_active == 0u && (is_prime || core0_suspended)) {
 		return PSCI_STATE_CLUS_RET_PLL;
@@ -120,6 +161,26 @@ psci_select_idle_state_pure(uint32_t idle_mode, bool osi_active, bool cl5_disabl
 		return PSCI_STATE_CORE_RET;
 	}
 	return 0u;
+}
+
+/*
+ * v54 psci_cl5_bright=2: CL5 while lit only for the Prime cluster and only outside a touch/GPU boost
+ * (the Perf cluster carries the UI; the 2.15 ms entry + 1.98 ms exit of CL5 stay off its frames).
+ * Returns true when CL5 must be blocked for this request.
+ */
+static inline bool __attribute__((unused))
+psci_cl5_bright_prime_only_block_pure(uint32_t cl5_bright, bool dark, bool is_prime, bool interactive)
+{
+	return !dark && cl5_bright == 2u && (!is_prime || interactive);
+}
+/* V54_PSCI_C4_PURE_END */
+
+static inline uint32_t
+psci_select_idle_state_pure(uint32_t idle_mode, bool osi_active, bool cl5_disabled, bool c4_disabled,
+    bool interactive, bool dark, bool is_prime, uint32_t cluster_rem_active, bool core0_suspended, uint64_t rem_ns)
+{
+	return psci_select_idle_state_v54_pure(idle_mode, osi_active, cl5_disabled, c4_disabled, interactive,
+	           is_prime, cluster_rem_active, core0_suspended, rem_ns, psci_idle_min_residency_ns(interactive, dark));
 }
 
 /*
@@ -235,6 +296,16 @@ psci_call(uint64_t function, uint64_t arg1, uint64_t arg2, uint64_t arg3)
 extern bool redwood_ufs_core0_is_suspended(void) __attribute__((weak));
 extern void redwood_ufs_set_c0_xnu_idle(uint32_t idle) __attribute__((weak));
 
+/* v54: the C4 floor in force (psci_c4_v54=0: the Wave-5 floors exactly as before). */
+static inline uint64_t
+psci_c4_floor_ns(bool interactive, bool dark)
+{
+	if (psci_c4_v54 == 0u) {
+		return psci_idle_min_residency_ns(interactive, dark);
+	}
+	return psci_idle_min_residency_v54_ns(interactive, dark, psci_c4_quiet_us, psci_c4_active_us);
+}
+
 static inline bool
 psci_cpu_is_prime(int cpu)
 {
@@ -299,6 +370,12 @@ psci_smp_init(void)
 		loader_log_line(line);
 		(void)PE_parse_boot_argn("psci_idle", &psci_idle_mode, sizeof(psci_idle_mode));
 		(void)PE_parse_boot_argn("psci_cl5_bright", &psci_cl5_bright, sizeof(psci_cl5_bright));
+		if (psci_cl5_bright > 2u) {
+			psci_cl5_bright = 1u;
+		}
+		(void)PE_parse_boot_argn("psci_c4_v54", &psci_c4_v54, sizeof(psci_c4_v54));
+		(void)PE_parse_boot_argn("psci_c4_quiet_us", &psci_c4_quiet_us, sizeof(psci_c4_quiet_us));
+		(void)PE_parse_boot_argn("psci_c4_active_us", &psci_c4_active_us, sizeof(psci_c4_active_us));
 		nanoseconds_to_absolutetime(NSEC_PER_SEC, &psci_cl5_win_ticks);
 		int64_t feat = psci_call(PSCI_FEATURES, PSCI_CPU_SUSPEND, 0, 0);
 		psci_idle_supported = (feat >= 0);
@@ -336,6 +413,11 @@ psci_smp_init(void)
 		    feat, (unsigned long long)feat, psci_idle_mode, osi_rc, dt_osi,
 		    os_atomic_load(&psci_cl5_disabled, relaxed) ? 0u : 1u, psci_core0_idle_dt, psci_cl5_bright);
 		loader_log_line(line);
+		snprintf(line, sizeof(line), "hakios: psci_smp_init: v54 c4 floors: %s quiet=%llu us active=%llu us dark=600 us\n",
+		    psci_c4_v54 != 0u ? "v54" : "wave5",
+		    (unsigned long long)(psci_c4_floor_ns(false, false) / 1000ULL),
+		    (unsigned long long)(psci_c4_floor_ns(true, false) / 1000ULL));
+		loader_log_line(line);
 	}
 }
 
@@ -346,7 +428,7 @@ psci_smp_idle(uint64_t rem_ns)
 	uint32_t flags = os_atomic_load(&psci_idle_policy_flags, relaxed);
 	bool interactive = (flags & 1u) != 0u;
 	bool dark = (flags & 2u) != 0u;
-	uint64_t c4_min_ns = psci_idle_min_residency_ns(interactive, dark);
+	uint64_t c4_min_ns = psci_c4_floor_ns(interactive, dark);
 	int cpu = cpu_number();
 	bool is_prime = psci_cpu_is_prime(cpu);
 	bool tracked = (cpu >= 0 && cpu < 32);
@@ -370,6 +452,10 @@ psci_smp_idle(uint64_t rem_ns)
 		cl5_block = !psci_cl5_allowed_pure(dark, psci_cl5_bright != 0u, mach_absolute_time(),
 		    psci_cl5_win_t0, psci_cl5_win_denied, psci_cl5_win_ticks);
 	}
+	if (!cl5_block) {
+		/* v54 psci_cl5_bright=2: while lit, Prime-cluster CL5 only, never during a touch/GPU boost */
+		cl5_block = psci_cl5_bright_prime_only_block_pure(psci_cl5_bright, dark, is_prime, interactive);
+	}
 	if (tracked) {
 		rem_active = __atomic_and_fetch(maskp, ~(1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
 		if (!is_prime && rem_active == 0u && !cl5_block && redwood_ufs_set_c0_xnu_idle != NULL) {
@@ -383,9 +469,9 @@ psci_smp_idle(uint64_t rem_ns)
 	if (!is_prime && rem_active == 0u && !cl5_block && redwood_ufs_core0_is_suspended != NULL) {
 		core0_susp = redwood_ufs_core0_is_suspended();
 	}
-	state = psci_select_idle_state_pure(psci_idle_mode, psci_osi_active, cl5_block,
+	state = psci_select_idle_state_v54_pure(psci_idle_mode, psci_osi_active, cl5_block,
 	    os_atomic_load(&psci_c4_disabled, relaxed) != 0u,
-	    interactive, dark, is_prime, rem_active, core0_susp, rem_ns);
+	    interactive, is_prime, rem_active, core0_susp, rem_ns, c4_min_ns);
 	if (state == 0u) {
 		if (tracked) {
 			(void)__atomic_or_fetch(maskp, (1u << (unsigned)cpu), __ATOMIC_ACQ_REL);
@@ -454,6 +540,7 @@ psci_smp_idle(uint64_t rem_ns)
 }
 
 extern void hakios_cpu_idle_set_panel_dark(bool dark) __attribute__((weak));
+extern void hakios_fb_touch_kick(void) __attribute__((weak));
 
 void hakios_psci_set_interactive(bool interactive, bool dark);
 void
@@ -466,6 +553,24 @@ hakios_psci_set_interactive(bool interactive, bool dark)
 	if (hakios_cpu_idle_set_panel_dark != NULL) {
 		hakios_cpu_idle_set_panel_dark(dark);
 	}
+	/* v54: a touch (or GPU boost) brings a VSync clock slowed down on a static screen back to full rate at once. */
+	if (interactive && !dark && hakios_fb_touch_kick != NULL) {
+		hakios_fb_touch_kick();
+	}
+}
+
+/* v54: the bright-screen C4 policy in force (hw.nx789j_bright_power). */
+void psci_smp_c4_policy_stats(uint32_t *v54, uint32_t *quiet_us, uint32_t *active_us, uint32_t *cl5_bright,
+    uint32_t *flags);
+void
+psci_smp_c4_policy_stats(uint32_t *v54, uint32_t *quiet_us, uint32_t *active_us, uint32_t *cl5_bright,
+    uint32_t *flags)
+{
+	if (v54) *v54 = psci_c4_v54;
+	if (quiet_us) *quiet_us = (uint32_t)(psci_c4_floor_ns(false, false) / 1000ULL);
+	if (active_us) *active_us = (uint32_t)(psci_c4_floor_ns(true, false) / 1000ULL);
+	if (cl5_bright) *cl5_bright = psci_cl5_bright;
+	if (flags) *flags = os_atomic_load(&psci_idle_policy_flags, relaxed);
 }
 
 uint64_t psci_smp_wfi_skips(void);

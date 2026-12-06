@@ -235,6 +235,18 @@ swapQueue(void)
  * touch takes to show (tools/latency.py; the touch's own lines: bsd/dev/redwood_input.c).
  */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
+/*
+ * Boot-arg fb_vsync_idle_hz=N (v54; default 30, 0 = off, else 20..120): a lit screen on which nothing has
+ * been presented and nothing touched for 2 s gets its VSync notifications at 60 Hz, after 5 s at N Hz
+ * (what a ProMotion panel does on a static picture); the next swap or touch brings the panel rate back at
+ * once (hakios_fb_touch_kick() / present()). backboardd is otherwise woken 120 times a second for nothing.
+ */
+static TUNABLE(uint32_t, gVsyncIdleHz, "fb_vsync_idle_hz", 30);
+static volatile uint64_t gFBLastPresentAbs;     /* mach time of the latest SwapEnd (present()) */
+static volatile uint32_t gFBVsyncSlowed;        /* 1 while some client's VSync runs below the panel rate */
+static volatile uint64_t gFBVsyncSlowArms, gFBVsyncKicks;
+static thread_call_t gFBKickCall;
+static void fbVsyncKickAsync(void);
 
 static inline uint64_t
 micros(uint64_t absolute)
@@ -1362,6 +1374,11 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
 	IOLockUnlock(fSwapLock);
+	/* v54: something moves again: the VSync clock back to the panel rate if it was slowed down */
+	__atomic_store_n(&gFBLastPresentAbs, now, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
+		fbVsyncKickAsync();
+	}
 }
 
 void
@@ -2184,6 +2201,45 @@ fb_vsync_period_ns(bool panel_off, uint32_t refresh_hz)
 }
 /* ---- End pure VSync period helper -------------------------------------------------------------- */
 
+/* ---- Pure v54 VSync idle-cadence helper (host-testable, FP_ARITH=0) ---------------------------- */
+#define FB_VSYNC_IDLE_GRACE_NS  2000000000ULL           /* full panel rate for 2 s after a swap or touch */
+#define FB_VSYNC_IDLE_DEEP_NS   5000000000ULL           /* 60 Hz until 5 s, then fb_vsync_idle_hz */
+
+static inline uint32_t
+fb_vsync_idle_hz_clamp(uint32_t hz)
+{
+	if (hz == 0u) {
+		return 0u;              /* off */
+	}
+	return hz < 20u ? 20u : (hz > 120u ? 120u : hz);
+}
+
+/*
+ * The VSync period for a lit panel: base_ns (the panel rate) unless nothing was presented and nothing
+ * touched for FB_VSYNC_IDLE_GRACE_NS; then never faster than 60 Hz, and after FB_VSYNC_IDLE_DEEP_NS never
+ * faster than idle_hz. Never shorter than base_ns; idle_hz == 0 keeps base_ns always.
+ */
+static inline uint64_t
+fb_vsync_idle_period_ns(uint64_t base_ns, uint64_t since_present_ns, uint64_t since_touch_ns, uint32_t idle_hz)
+{
+	uint64_t want;
+
+	idle_hz = fb_vsync_idle_hz_clamp(idle_hz);
+	if (idle_hz == 0u || base_ns == 0u) {
+		return base_ns;
+	}
+	if (since_present_ns < FB_VSYNC_IDLE_GRACE_NS || since_touch_ns < FB_VSYNC_IDLE_GRACE_NS) {
+		return base_ns;
+	}
+	if (since_present_ns < FB_VSYNC_IDLE_DEEP_NS) {
+		want = 1000000000ULL / (idle_hz > 60u ? (uint64_t)idle_hz : 60ULL);
+	} else {
+		want = 1000000000ULL / (uint64_t)idle_hz;
+	}
+	return want > base_ns ? want : base_ns;
+}
+/* ---- End pure v54 VSync idle-cadence helper ---------------------------------------------------- */
+
 class IOMobileFramebufferUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -2288,6 +2344,39 @@ hakios_fb_panel_wake(void)
 		}
 	}
 	IOLockUnlock(gFBClientsLock);
+}
+
+/*
+ * v54: the VSync clock back to the panel rate (a swap came, or a touch). From any context: the work is a
+ * thread call, which takes the clients' locks (gFBClientsLock -> client->fLock, as hakios_fb_panel_wake()).
+ */
+static void
+fbVsyncKickFired(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
+{
+	__atomic_store_n(&gFBVsyncSlowed, 0u, __ATOMIC_RELEASE);
+	(void) __atomic_add_fetch(&gFBVsyncKicks, 1u, __ATOMIC_RELAXED);
+	if (!hakios_dada_panel_is_off()) {
+		hakios_fb_panel_wake();
+	}
+}
+
+static void
+fbVsyncKickAsync(void)
+{
+	thread_call_t call = __atomic_load_n(&gFBKickCall, __ATOMIC_ACQUIRE);
+
+	if (call != NULL) {
+		(void) thread_call_enter(call);
+	}
+}
+
+extern "C" void hakios_fb_touch_kick(void);
+extern "C" void
+hakios_fb_touch_kick(void)
+{
+	if (__atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
+		fbVsyncKickAsync();
+	}
 }
 
 bool
@@ -2397,7 +2486,29 @@ IOMobileFramebufferUserClient::armVSync(void)
 		return;
 	}
 	/* one refresh after the last; pace down to 0.5 Hz (2000 ms) while OLED is off; instant wake via hakios_fb_panel_wake() */
+	bool panelOff = hakios_dada_panel_is_off();
 	uint64_t period_ns = fb_vsync_period_ns(hakios_dada_panel_is_off(), refreshHz());
+	if (!panelOff) {
+		/* v54: a static lit picture: 60 Hz after 2 s, fb_vsync_idle_hz after 5 s (ProMotion-like idle cadence) */
+		uint64_t base_ns = period_ns, sinceP = 0, sinceT = 0;
+		uint64_t lastP = __atomic_load_n(&gFBLastPresentAbs, __ATOMIC_RELAXED);
+		uint64_t lastT = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
+
+		absolutetime_to_nanoseconds(lastP != 0 && now > lastP ? now - lastP : 0, &sinceP);
+		absolutetime_to_nanoseconds(lastT != 0 && now > lastT ? now - lastT : 0, &sinceT);
+		if (lastP == 0) {
+			sinceP = 0;     /* nothing presented yet (boot): stay at the panel rate */
+		}
+		if (lastT == 0) {
+			sinceT = ~0ULL; /* never touched: only the swaps count */
+		}
+		period_ns = fb_vsync_idle_period_ns(base_ns, sinceP, sinceT, gVsyncIdleHz);
+		if (period_ns > base_ns) {
+			if (__atomic_exchange_n(&gFBVsyncSlowed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+				(void) __atomic_add_fetch(&gFBVsyncSlowArms, 1u, __ATOMIC_RELAXED);
+			}
+		}
+	}
 	nanoseconds_to_absolutetime(period_ns, &period);
 	fVSyncTime += period;
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
@@ -2861,11 +2972,75 @@ static SYSCTL_PROC(_hw, OID_AUTO, nx789j_fb_swapwait,
     NULL, 0, sysctl_nx789j_fb_swapwait, "I",
     "NX789J 3-surface ZC kFBMethodSwapWait Busy/Sync signaling (0=legacy instant-ok, 1=3-buffer)");
 
+/* v54: bright-screen power policy at a glance (VSync idle cadence, C4 floors, quiet-bright Prime placement). */
+extern "C" void psci_smp_c4_policy_stats(uint32_t *v54, uint32_t *quiet_us, uint32_t *active_us,
+    uint32_t *cl5_bright, uint32_t *flags) __attribute__((weak));
+extern "C" uint64_t psci_smp_wfi_skips(void) __attribute__((weak));
+extern "C" void psci_smp_idle_stats(uint64_t *c4, uint64_t *cl5, uint64_t *err, int64_t *last_err) __attribute__((weak));
+extern "C" void hakios_prime_sched_stats(uint64_t *to_prime, uint64_t *to_perf, uint64_t *hint_migr) __attribute__((weak));
+extern "C" void hakios_prime_sched_stats_v54(uint64_t *quiet_keep, uint64_t *quiet_perf,
+    uint32_t *touch_active) __attribute__((weak));
+
+static int
+sysctl_nx789j_bright_power SYSCTL_HANDLER_ARGS
+{
+	char buf[384];
+	uint32_t v54 = 0, qus = 0, aus = 0, cl5b = 0, flags = 0, touch = 0;
+	uint64_t wfi = 0, c4 = 0, cl5 = 0, err = 0, p2p = 0, p2e = 0, pmig = 0, qkeep = 0, qperf = 0;
+	int64_t last_err = 0;
+	int len;
+
+	(void) oidp;
+	(void) arg1;
+	(void) arg2;
+	if (psci_smp_c4_policy_stats != NULL) {
+		psci_smp_c4_policy_stats(&v54, &qus, &aus, &cl5b, &flags);
+	}
+	if (psci_smp_wfi_skips != NULL) {
+		wfi = psci_smp_wfi_skips();
+	}
+	if (psci_smp_idle_stats != NULL) {
+		psci_smp_idle_stats(&c4, &cl5, &err, &last_err);
+	}
+	if (hakios_prime_sched_stats != NULL) {
+		hakios_prime_sched_stats(&p2p, &p2e, &pmig);
+	}
+	if (hakios_prime_sched_stats_v54 != NULL) {
+		hakios_prime_sched_stats_v54(&qkeep, &qperf, &touch);
+	}
+	len = snprintf(buf, sizeof(buf),
+	    "vs_idle_hz=%u vs_slowed=%u vs_slow=%llu vs_kick=%llu c4v54=%u c4q_us=%u c4a_us=%u cl5b=%u pflags=%u "
+	    "c4=%llu cl5=%llu wfiskip=%llu p2p=%llu p2e=%llu pmig=%llu sq_keep=%llu sq_perf=%llu touch=%u",
+	    fb_vsync_idle_hz_clamp(gVsyncIdleHz), __atomic_load_n(&gFBVsyncSlowed, __ATOMIC_RELAXED),
+	    (unsigned long long) __atomic_load_n(&gFBVsyncSlowArms, __ATOMIC_RELAXED),
+	    (unsigned long long) __atomic_load_n(&gFBVsyncKicks, __ATOMIC_RELAXED),
+	    v54, qus, aus, cl5b, flags, (unsigned long long) c4, (unsigned long long) cl5, (unsigned long long) wfi,
+	    (unsigned long long) p2p, (unsigned long long) p2e, (unsigned long long) pmig,
+	    (unsigned long long) qkeep, (unsigned long long) qperf, touch);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t) len >= sizeof(buf)) {
+		len = (int) sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t) len + 1u);
+}
+
+static SYSCTL_PROC(_hw, OID_AUTO, nx789j_bright_power,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_nx789j_bright_power, "A",
+    "NX789J v54 bright-screen power: VSync idle cadence, C4 floors, quiet-bright Prime placement");
+
 void
 MiniIOMobileFramebufferStart(IOService * provider)
 {
 	if (gFBClientsLock == NULL) {
 		gFBClientsLock = IOLockAlloc();
+	}
+	if (__atomic_load_n(&gFBKickCall, __ATOMIC_ACQUIRE) == NULL) {
+		thread_call_t call = thread_call_allocate(&fbVsyncKickFired, NULL);
+
+		__atomic_store_n(&gFBKickCall, call, __ATOMIC_RELEASE);
 	}
 	IOMobileFramebuffer * fb = OSTypeAlloc(IOMobileFramebuffer);
 
