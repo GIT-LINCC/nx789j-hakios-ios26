@@ -255,7 +255,449 @@ bb_is_host_ctl_sync(const uint8_t *frame, uint32_t len)
 	return msg_id == HAKIOS_BB_CTL_SYNC;
 }
 
+/*
+ * Wave 6 DSDS VoLTE Anti-Tune-Away Guard (#655 / #657):
+ *   Passively observes multi-slot QMI UIM (0x0047/0x0048/0x002F/0x0032) physical card
+ *   presence and per-subscription QMI NAS SYS_INFO (0x004D/0x004E) service status (ZERO PII,
+ *   zero LUN 5 writes, zero new boot-args).
+ *   - Default policy (BB_DSDS_POL_AUTO_SINGLE_SIM = 1): after 2 agreeing multi-slot UIM
+ *     reports confirm 1 physical SIM + 1 absent/error slot, arms boot-idle NAS 0x004B
+ *     (8-byte LE TLV 0x14 ActiveSubs) strictly when active_call_depth == 0 to silence
+ *     empty-slot 5G NR SA emergency camping & cross-RAT RF tune-away.
+ *   - Automatically restores dual-SIM (0x03) if a second physical SIM is hot-inserted.
+ *   - Runtime RW sysctl hw.nx789j_bb_dsds_policy (0..4) allows live A/B toggling.
+ */
+enum bb_dsds_policy {
+	BB_DSDS_POL_OFF             = 0U,
+	BB_DSDS_POL_AUTO_SINGLE_SIM = 1U,
+	BB_DSDS_POL_FORCE_SUB0      = 2U,
+	BB_DSDS_POL_FORCE_DUAL      = 3U,
+	BB_DSDS_POL_AUTO_UNREG_SUB1 = 4U,
+};
+
+#define BB_DSDS_SRV_UNKNOWN         0xFFU
+#define BB_DSDS_SRV_NONE            0U
+#define BB_DSDS_SRV_LIMITED         1U
+#define BB_DSDS_SRV_FULL            2U
+#define BB_DSDS_UNREG_STREAK_THR    4U
+
+struct bb_dsds_guard {
+	uint8_t  policy;
+	uint8_t  manual_mask;
+	uint8_t  uim_present_mask;
+	uint8_t  uim_absent_mask;
+	uint8_t  uim_cand_present;
+	uint8_t  uim_cand_absent;
+	uint8_t  uim_agree_cnt;
+	uint8_t  uim_confirmed;
+	uint8_t  sub_srv[HAKIOS_BB_SIM_SLOTS];
+	uint8_t  sub1_unreg_streak;
+	uint8_t  applied_mask;
+	uint8_t  desired_mask;
+	uint32_t auto_4b_triggers;
+	uint32_t call_defer_cnt;
+	uint32_t sub1_emerg_obs;
+};
+
+static inline void
+bb_dsds_init(bb_dsds_guard *g, uint8_t manual_boot_mask)
+{
+	if (g == nullptr) {
+		return;
+	}
+	memset(g, 0, sizeof(*g));
+	g->manual_mask = (manual_boot_mask <= 3U) ? manual_boot_mask : 3U;
+	g->policy = (g->manual_mask == 0U)
+	    ? (uint8_t)BB_DSDS_POL_AUTO_SINGLE_SIM
+	    : (uint8_t)BB_DSDS_POL_OFF;
+	g->applied_mask = g->manual_mask;
+	g->desired_mask = g->manual_mask;
+	g->sub_srv[0] = BB_DSDS_SRV_UNKNOWN;
+	g->sub_srv[1] = BB_DSDS_SRV_UNKNOWN;
+}
+
+static inline void
+bb_dsds_on_ssr(bb_dsds_guard *g)
+{
+	if (g == nullptr) {
+		return;
+	}
+	g->uim_present_mask = 0U;
+	g->uim_absent_mask = 0U;
+	g->uim_cand_present = 0U;
+	g->uim_cand_absent = 0U;
+	g->uim_agree_cnt = 0U;
+	g->uim_confirmed = 0U;
+	g->sub_srv[0] = BB_DSDS_SRV_UNKNOWN;
+	g->sub_srv[1] = BB_DSDS_SRV_UNKNOWN;
+	g->sub1_unreg_streak = 0U;
+	g->applied_mask = g->manual_mask;
+	g->desired_mask = g->manual_mask;
+}
+
+static inline bool
+bb_dsds_find_tlv(const uint8_t *tlvs, uint32_t tlv_len, uint8_t target_t,
+    const uint8_t **val_out, uint16_t *len_out)
+{
+	if (tlvs == nullptr || val_out == nullptr || len_out == nullptr) {
+		return false;
+	}
+	uint32_t pos = 0U;
+	while (pos + 3U <= tlv_len) {
+		uint8_t t = tlvs[pos];
+		uint16_t l = (uint16_t)((uint16_t)tlvs[pos + 1U] | ((uint16_t)tlvs[pos + 2U] << 8));
+		if (pos + 3U + (uint32_t)l > tlv_len) {
+			return false;
+		}
+		if (t == target_t) {
+			*val_out = tlvs + pos + 3U;
+			*len_out = l;
+			return true;
+		}
+		pos += 3U + (uint32_t)l;
+	}
+	return false;
+}
+
+static inline bool
+bb_dsds_resp_result_ok(const uint8_t *tlvs, uint32_t tlv_len)
+{
+	const uint8_t *rv = nullptr;
+	uint16_t rl = 0U;
+	if (!bb_dsds_find_tlv(tlvs, tlv_len, 0x02U, &rv, &rl) || rl < 4U) {
+		return false;
+	}
+	uint16_t res = (uint16_t)((uint16_t)rv[0] | ((uint16_t)rv[1] << 8));
+	return res == 0U;
+}
+
+static inline void
+bb_dsds_record_uim_sample(bb_dsds_guard *g, uint8_t pres, uint8_t abs_m)
+{
+	if (g == nullptr || (pres | abs_m) != 0x03U || (pres & abs_m) != 0U) {
+		return;
+	}
+	if (g->uim_cand_present == pres && g->uim_cand_absent == abs_m) {
+		if (g->uim_agree_cnt < 255U) {
+			g->uim_agree_cnt++;
+		}
+	} else {
+		g->uim_cand_present = pres;
+		g->uim_cand_absent = abs_m;
+		g->uim_agree_cnt = 1U;
+	}
+	if (g->uim_agree_cnt >= 2U) {
+		g->uim_present_mask = pres;
+		g->uim_absent_mask = abs_m;
+		g->uim_confirmed = 1U;
+	}
+}
+
+static inline bool
+bb_dsds_parse_uim_slots_tlv(const uint8_t *v, uint16_t vl, uint8_t *pres_out, uint8_t *abs_out)
+{
+	if (v == nullptr || vl < 1U || pres_out == nullptr || abs_out == nullptr) {
+		return false;
+	}
+	uint8_t nslots = v[0];
+	if (nslots < 2U) {
+		return false;
+	}
+	uint32_t off = 1U;
+	uint8_t pres = 0U;
+	uint8_t abs_m = 0U;
+	for (uint8_t s = 0U; s < nslots && s < 4U; s++) {
+		if (off + 10U > (uint32_t)vl) {
+			return false;
+		}
+		uint32_t card_st = (uint32_t)v[off + 0U] | ((uint32_t)v[off + 1U] << 8) |
+		    ((uint32_t)v[off + 2U] << 16) | ((uint32_t)v[off + 3U] << 24);
+		uint8_t id_len = v[off + 9U];
+		off += 10U;
+		if (off + (uint32_t)id_len > (uint32_t)vl) {
+			return false;
+		}
+		off += (uint32_t)id_len;
+		if (s < HAKIOS_BB_SIM_SLOTS) {
+			if (card_st == 2U) {
+				pres |= (uint8_t)(1U << s);
+			} else if (card_st == 1U || card_st == 3U) {
+				abs_m |= (uint8_t)(1U << s);
+			}
+		}
+	}
+	if ((pres | abs_m) != 0x03U) {
+		return false;
+	}
+	*pres_out = pres;
+	*abs_out = abs_m;
+	return true;
+}
+
+static inline bool
+bb_dsds_parse_uim_cards_block(const uint8_t *v, uint16_t vl, uint32_t start_off, uint8_t ncards,
+    uint8_t *pres_out, uint8_t *abs_out)
+{
+	if (v == nullptr || ncards < 2U || pres_out == nullptr || abs_out == nullptr) {
+		return false;
+	}
+	uint32_t off = start_off;
+	uint8_t pres = 0U;
+	uint8_t abs_m = 0U;
+	for (uint8_t c = 0U; c < ncards && c < 4U; c++) {
+		if (off + 6U > (uint32_t)vl) {
+			return false;
+		}
+		uint8_t cstate = v[off + 0U];
+		uint8_t napps = v[off + 5U];
+		off += 6U;
+		for (uint8_t a = 0U; a < napps; a++) {
+			if (off + 7U > (uint32_t)vl) {
+				return false;
+			}
+			uint8_t aid_len = v[off + 6U];
+			uint32_t step = 7U + (uint32_t)aid_len + 7U;
+			if (off + step > (uint32_t)vl) {
+				return false;
+			}
+			off += step;
+		}
+		if (c < HAKIOS_BB_SIM_SLOTS) {
+			if (cstate == 1U) {
+				pres |= (uint8_t)(1U << c);
+			} else if (cstate == 0U || cstate == 2U) {
+				abs_m |= (uint8_t)(1U << c);
+			}
+		}
+	}
+	if ((pres | abs_m) != 0x03U) {
+		return false;
+	}
+	*pres_out = pres;
+	*abs_out = abs_m;
+	return true;
+}
+
+static inline bool
+bb_dsds_observe_uim_sdu(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
+{
+	if (g == nullptr || sdu == nullptr || len < HAKIOS_BB_QMI_SDU_HDR_LEN) {
+		return false;
+	}
+	uint8_t flags = sdu[0];
+	uint16_t msg_id = (uint16_t)((uint16_t)sdu[3] | ((uint16_t)sdu[4] << 8));
+	uint16_t tlv_len = (uint16_t)((uint16_t)sdu[5] | ((uint16_t)sdu[6] << 8));
+	if (HAKIOS_BB_QMI_SDU_HDR_LEN + (uint32_t)tlv_len > len) {
+		return false;
+	}
+	const uint8_t *tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
+	uint8_t pres = 0U, abs_m = 0U;
+	bool parsed = false;
+
+	if ((flags == HAKIOS_BB_QMI_FLAG_RESP && msg_id == 0x0047U) ||
+	    (flags == HAKIOS_BB_QMI_FLAG_IND && msg_id == 0x0048U)) {
+		if (flags == HAKIOS_BB_QMI_FLAG_RESP && !bb_dsds_resp_result_ok(tlvs, tlv_len)) {
+			return false;
+		}
+		const uint8_t *v = nullptr;
+		uint16_t vl = 0U;
+		if (bb_dsds_find_tlv(tlvs, tlv_len, 0x10U, &v, &vl)) {
+			parsed = bb_dsds_parse_uim_slots_tlv(v, vl, &pres, &abs_m);
+		}
+	} else if ((flags == HAKIOS_BB_QMI_FLAG_RESP && msg_id == 0x002FU) ||
+	    (flags == HAKIOS_BB_QMI_FLAG_IND && msg_id == 0x0032U)) {
+		bool is_ind = (flags == HAKIOS_BB_QMI_FLAG_IND);
+		if (!is_ind && !bb_dsds_resp_result_ok(tlvs, tlv_len)) {
+			return false;
+		}
+		const uint8_t *v = nullptr;
+		uint16_t vl = 0U;
+		uint8_t ext_t = is_ind ? 0x12U : 0x13U;
+		if (bb_dsds_find_tlv(tlvs, tlv_len, ext_t, &v, &vl) && vl >= 3U) {
+			uint32_t off = 1U + 2U * (uint32_t)v[0];
+			if (off < (uint32_t)vl) {
+				off += 1U + 2U * (uint32_t)v[off];
+				if (off < (uint32_t)vl) {
+					parsed = bb_dsds_parse_uim_cards_block(v, vl, off + 1U, v[off], &pres, &abs_m);
+				}
+			}
+		}
+		if (!parsed && bb_dsds_find_tlv(tlvs, tlv_len, 0x10U, &v, &vl) && vl >= 9U) {
+			parsed = bb_dsds_parse_uim_cards_block(v, vl, 9U, v[8], &pres, &abs_m);
+		}
+	}
+	if (!parsed) {
+		return false;
+	}
+	bb_dsds_record_uim_sample(g, pres, abs_m);
+	return true;
+}
+
+static inline bool
+bb_dsds_observe_nas_sdu(bb_dsds_guard *g, uint8_t sub, const uint8_t *sdu, uint32_t len)
+{
+	if (g == nullptr || sub >= HAKIOS_BB_SIM_SLOTS ||
+	    sdu == nullptr || len < HAKIOS_BB_QMI_SDU_HDR_LEN) {
+		return false;
+	}
+	uint8_t flags = sdu[0];
+	uint16_t msg_id = (uint16_t)((uint16_t)sdu[3] | ((uint16_t)sdu[4] << 8));
+	uint16_t tlv_len = (uint16_t)((uint16_t)sdu[5] | ((uint16_t)sdu[6] << 8));
+	if (HAKIOS_BB_QMI_SDU_HDR_LEN + (uint32_t)tlv_len > len) {
+		return false;
+	}
+	bool is_ind = false;
+	if (flags == HAKIOS_BB_QMI_FLAG_RESP && msg_id == 0x004DU) {
+		is_ind = false;
+	} else if (flags == HAKIOS_BB_QMI_FLAG_IND && msg_id == 0x004EU) {
+		is_ind = true;
+	} else {
+		return false;
+	}
+	const uint8_t *tlvs = sdu + HAKIOS_BB_QMI_SDU_HDR_LEN;
+	if (!is_ind && !bb_dsds_resp_result_ok(tlvs, tlv_len)) {
+		return false;
+	}
+	const uint8_t rat_tlvs[4] = { 0x12U, 0x13U, 0x14U, (uint8_t)(is_ind ? 0x4CU : 0x4AU) };
+	uint8_t best = BB_DSDS_SRV_NONE;
+	bool saw_any = false;
+	for (uint32_t i = 0U; i < 4U; i++) {
+		const uint8_t *v = nullptr;
+		uint16_t vl = 0U;
+		if (bb_dsds_find_tlv(tlvs, tlv_len, rat_tlvs[i], &v, &vl) && vl >= 1U) {
+			saw_any = true;
+			uint8_t raw = v[0];
+			uint8_t norm = BB_DSDS_SRV_NONE;
+			if (raw == 2U) {
+				norm = BB_DSDS_SRV_FULL;
+			} else if (raw == 1U || raw == 3U) {
+				norm = BB_DSDS_SRV_LIMITED;
+			}
+			if (norm > best) {
+				best = norm;
+			}
+		}
+	}
+	if (!saw_any) {
+		return false;
+	}
+	g->sub_srv[sub] = best;
+	if (sub == 1U) {
+		if (best == BB_DSDS_SRV_FULL) {
+			g->sub1_unreg_streak = 0U;
+		} else if (g->sub_srv[0] == BB_DSDS_SRV_FULL) {
+			if (g->sub1_unreg_streak < 255U) {
+				g->sub1_unreg_streak++;
+			}
+			g->sub1_emerg_obs++;
+		}
+	}
+	return true;
+}
+
+static inline uint8_t
+bb_dsds_compute_desired_mask(const bb_dsds_guard *g)
+{
+	if (g == nullptr) {
+		return 0U;
+	}
+	if (g->manual_mask != 0U) {
+		return g->manual_mask;
+	}
+	switch (g->policy) {
+	case BB_DSDS_POL_OFF:
+		return 0U;
+	case BB_DSDS_POL_FORCE_SUB0:
+		return 1U;
+	case BB_DSDS_POL_FORCE_DUAL:
+		return 3U;
+	case BB_DSDS_POL_AUTO_SINGLE_SIM:
+	case BB_DSDS_POL_AUTO_UNREG_SUB1:
+		if (g->uim_confirmed == 0U) {
+			return 0U;
+		}
+		if (g->uim_present_mask == 0x01U && g->uim_absent_mask == 0x02U) {
+			return 1U;
+		}
+		if (g->uim_present_mask == 0x02U && g->uim_absent_mask == 0x01U) {
+			return 2U;
+		}
+		if (g->uim_present_mask == 0x03U) {
+			if (g->policy == BB_DSDS_POL_AUTO_UNREG_SUB1 &&
+			    g->sub_srv[0] == BB_DSDS_SRV_FULL &&
+			    g->sub_srv[1] != BB_DSDS_SRV_FULL &&
+			    g->sub1_unreg_streak >= BB_DSDS_UNREG_STREAK_THR) {
+				return 1U;
+			}
+			if (g->applied_mask == 1U || g->applied_mask == 2U) {
+				return 3U;
+			}
+		}
+		return 0U;
+	default:
+		return 0U;
+	}
+}
+
+static inline bool
+bb_dsds_sync_qmux(bb_dsds_guard *g, struct hakios_bb_qmux *q)
+{
+	if (g == nullptr || q == nullptr) {
+		return false;
+	}
+	uint8_t want = bb_dsds_compute_desired_mask(g);
+	g->desired_mask = want;
+	if (want == 0U || want == g->applied_mask) {
+		return false;
+	}
+	/* SM8750 MPSS QDB (#657): NEVER dispatch NAS 0x004B while a voice/VoLTE call is active */
+	if (q->active_call_depth != 0U) {
+		g->call_defer_cnt++;
+		return false;
+	}
+	hakios_bb_qmux_set_active_subs(q, 0U);
+	hakios_bb_qmux_set_active_subs(q, want);
+	g->applied_mask = want;
+	g->auto_4b_triggers++;
+	return hakios_bb_qmux_has_pending_active_subs(q);
+}
+
 #ifdef HAKIOS_BB_HOST_LOGIC_ONLY
+extern "C" void hakios_bb_test_dsds_init(bb_dsds_guard *g, uint8_t manual_boot_mask);
+extern "C" void hakios_bb_test_dsds_on_ssr(bb_dsds_guard *g);
+extern "C" bool hakios_bb_test_dsds_observe_uim(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len);
+extern "C" bool hakios_bb_test_dsds_observe_nas(bb_dsds_guard *g, uint8_t sub, const uint8_t *sdu, uint32_t len);
+extern "C" bool hakios_bb_test_dsds_sync_qmux(bb_dsds_guard *g, struct hakios_bb_qmux *q);
+
+extern "C" void
+hakios_bb_test_dsds_init(bb_dsds_guard *g, uint8_t manual_boot_mask)
+{
+	bb_dsds_init(g, manual_boot_mask);
+}
+
+extern "C" void
+hakios_bb_test_dsds_on_ssr(bb_dsds_guard *g)
+{
+	bb_dsds_on_ssr(g);
+}
+
+extern "C" bool
+hakios_bb_test_dsds_observe_uim(bb_dsds_guard *g, const uint8_t *sdu, uint32_t len)
+{
+	return bb_dsds_observe_uim_sdu(g, sdu, len);
+}
+
+extern "C" bool
+hakios_bb_test_dsds_observe_nas(bb_dsds_guard *g, uint8_t sub, const uint8_t *sdu, uint32_t len)
+{
+	return bb_dsds_observe_nas_sdu(g, sub, sdu, len);
+}
+
+extern "C" bool
+hakios_bb_test_dsds_sync_qmux(bb_dsds_guard *g, struct hakios_bb_qmux *q)
+{
+	return bb_dsds_sync_qmux(g, q);
+}
 extern "C" bool hakios_bb_test_valid_io_len(uint64_t raw_len, uint32_t max_len, uint32_t *out_len);
 extern "C" bool hakios_bb_test_tx_should_requeue(int rc, bb_tx_item *item, uint64_t now, uint64_t new_deadline);
 extern "C" uint32_t hakios_bb_test_txq_requeue_front(bb_tx_item *txq, uint32_t *head, uint32_t *count,
@@ -435,6 +877,7 @@ struct hakios_bb_runtime {
 	uint32_t                      log_pdp_block;
 	uint32_t                      log_ctl_sync;
 	bb_recent_qmi_ring            recent_qmi;
+	bb_dsds_guard                 dsds;
 
 	/* Owned service pointers (retained on publish) */
 	AppleBaseband                *svc_bb;
@@ -977,6 +1420,8 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 		}
 		uint32_t tmp_rel_port = 0U;
 		bool has_pending_del = (hakios_bb_qmux_peek_releases(&g_bb->qmux, &tmp_rel_port, 1U) > 0U);
+		bool dsds_4b_wake = bb_dsds_sync_qmux(&g_bb->dsds, &g_bb->qmux) ||
+		    hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
 		IOLockUnlock(g_bb->lock);
 
 		if (host_ctl_sync && r.action == HAKIOS_BB_ACT_TO_HOST &&
@@ -1048,7 +1493,7 @@ bb_host_write_dispatch(uint32_t ch_idx, const uint8_t *data, uint32_t len, bb_wr
 				IOFreeData(mbuf, r.modem_len);
 			}
 		}
-		if (queued_modem || has_pending_del) {
+		if (queued_modem || has_pending_del || dsds_4b_wake) {
 			bb_notify_tx_wake_unlocked();
 		}
 		if (ch_idx == (uint32_t)HAKIOS_BB_CH_QMUX1) {
@@ -2414,7 +2859,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 		    "ms(act=0 id=0x0/0x0 b001=0 b00c=0 a000=0 u20=0/0 u6e=0 "
 		    "wda20=0/0 wdsa2=0/0 wds20=0/0 wds2d=0/0 nas24=0 nas4d=0 dms2d=0 app=0/0 dad5561=0) "
 		    "ims(1007=0,a1=0,e4=0) wms20=0 nasmux(bind=0,e03=0,v=0) "
-		    "a1pt(tx=0,ok=0,er=0,e4n=0,e4s=0,e6=0,4b=0)");
+		    "a1pt(tx=0,ok=0,er=0,e4n=0,e4s=0,e6=0,4b=0) "
+		    "dsds(p=0,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0)");
 		return (n < 0) ? 0U : (((size_t)n >= cap) ? (cap - 1U) : (size_t)n);
 	}
 	uint32_t tx[HAKIOS_BB_BKT_COUNT];
@@ -2424,6 +2870,7 @@ bb_format_qmi_stats(char *out, size_t cap)
 	uint32_t wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er;
 	uint32_t nas24, nas4d, nas1007, nasa1, nase4, nas_bc, nas_e03, nas_vp, wms20, dms2d, dad5561;
 	uint32_t a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx;
+	uint32_t ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em;
 
 	IOLockLock(g_bb->lock);
 	memcpy(tx, g_bb->qmux.svc_tx, sizeof(tx));
@@ -2464,6 +2911,15 @@ bb_format_qmi_stats(char *out, size_t cap)
 	wms20 = g_bb->qmux.wms_0020_tx;
 	dms2d = g_bb->qmux.dms_002d_tx;
 	dad5561 = g_bb->qmux.wds_5561_tx;
+	ds_pol = g_bb->dsds.policy;
+	ds_pres = g_bb->dsds.uim_present_mask;
+	ds_abs = g_bb->dsds.uim_absent_mask;
+	ds_s0 = g_bb->dsds.sub_srv[0];
+	ds_s1 = g_bb->dsds.sub_srv[1];
+	ds_tgt = g_bb->dsds.applied_mask;
+	ds_trig = g_bb->dsds.auto_4b_triggers;
+	ds_def = g_bb->dsds.call_defer_cnt;
+	ds_em = g_bb->dsds.sub1_emerg_obs;
 	IOLockUnlock(g_bb->lock);
 
 	uint32_t app_uc = __atomic_load_n(&g_bb->stat_appender_uc, __ATOMIC_RELAXED);
@@ -2475,7 +2931,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    "ms(act=%u id=0x%x/0x%x b001=%u b00c=%u a000=%u u20=%u/%u u6e=%u "
 	    "wda20=%u/%u wdsa2=%u/%u wds20=%u/%u wds2d=%u/%u nas24=%u nas4d=%u dms2d=%u app=%u/%u dad5561=%u) "
 	    "ims(1007=%u,a1=%u,e4=%u) wms20=%u nasmux(bind=%u,e03=%u,v=%u) "
-	    "a1pt(tx=%u,ok=%u,er=%u,e4n=%u,e4s=%u,e6=%u,4b=%u)",
+	    "a1pt(tx=%u,ok=%u,er=%u,e4n=%u,e4s=%u,e6=%u,4b=%u) "
+	    "dsds(p=%u,sim=0x%x/0x%x,srv=%u/%u,tgt=0x%x,t=%u,d=%u,em=%u)",
 	    tx[HAKIOS_BB_BKT_WDS], rx[HAKIOS_BB_BKT_WDS], er[HAKIOS_BB_BKT_WDS],
 	    tx[HAKIOS_BB_BKT_DMS], rx[HAKIOS_BB_BKT_DMS], er[HAKIOS_BB_BKT_DMS],
 	    tx[HAKIOS_BB_BKT_NAS], rx[HAKIOS_BB_BKT_NAS], er[HAKIOS_BB_BKT_NAS],
@@ -2493,7 +2950,8 @@ bb_format_qmi_stats(char *out, size_t cap)
 	    wda20_ok, wda20_er, wdsa2_ok, wdsa2_er, wds20_ok, wds20_er, wds2d_ok, wds2d_er,
 	    nas24, nas4d, dms2d, app_uc, app_calls, dad5561,
 	    nas1007, nasa1, nase4, wms20, nas_bc, nas_e03, nas_vp,
-	    a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx);
+	    a1_pt, a1_ok, a1_er, e4_nat, e4_syn, e6_pt, n4b_tx,
+	    ds_pol, ds_pres, ds_abs, ds_s0, ds_s1, ds_tgt, ds_trig, ds_def, ds_em);
 	if (n < 0) {
 		out[0] = '\0';
 		return 0U;
@@ -2571,6 +3029,7 @@ hakios_bb_bridge_start(void)
 	hakios_bb_qmux_set_ipa_ep(&rt->qmux, ep_type, ep_iface);
 	hakios_bb_qmux_set_nas_callstate_pt(&rt->qmux, nas_a1_pt != 0U);
 	hakios_bb_qmux_set_active_subs(&rt->qmux, (uint8_t)active_subs);
+	bb_dsds_init(&rt->dsds, (uint8_t)active_subs);
 
 	g_bb = rt;
 
@@ -2751,8 +3210,18 @@ hakios_bb_bridge_qrtr_rx(uint32_t dst_port, uint32_t src_node, uint32_t /*src_po
 			    (uint8_t)(r.evt_nas_fanout_sub - 1U), r.host_ch[0], r.cid,
 			    nas_tgts, HAKIOS_BB_NAS_FANOUT_MAX);
 		}
+		if (r.service == HAKIOS_BB_SVC_UIM) {
+			(void)bb_dsds_observe_uim_sdu(&g_bb->dsds, sb, len);
+		} else if (r.service == HAKIOS_BB_SVC_NAS) {
+			if (dst_port == HAKIOS_BB_NAS_POOL_PORT(0U)) {
+				(void)bb_dsds_observe_nas_sdu(&g_bb->dsds, 0U, sb, len);
+			} else if (dst_port == HAKIOS_BB_NAS_POOL_PORT(1U)) {
+				(void)bb_dsds_observe_nas_sdu(&g_bb->dsds, 1U, sb, len);
+			}
+		}
 	}
-	bool want_4b_wake = hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
+	bool dsds_armed = bb_dsds_sync_qmux(&g_bb->dsds, &g_bb->qmux);
+	bool want_4b_wake = dsds_armed || hakios_bb_qmux_has_pending_active_subs(&g_bb->qmux);
 	IOLockUnlock(g_bb->lock);
 
 	if (want_4b_wake) {
@@ -3068,6 +3537,7 @@ hakios_bb_bridge_ssr_notify(void)
 
 	IOLockLock(g_bb->lock);
 	(void)hakios_bb_qmux_ssr_reset(&g_bb->qmux, sync_bufs, sync_lens);
+	bb_dsds_on_ssr(&g_bb->dsds);
 	g_bb->appender.pdp_blocked_mask = 0U;
 	memset(&g_bb->recent_qmi, 0, sizeof(g_bb->recent_qmi));
 	__atomic_store_n(&g_bb->log_qmi_err, 0U, __ATOMIC_RELAXED);
@@ -3355,6 +3825,50 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_qmi_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_bb_qmi_stats, "A",
     "NX789J baseband per-service QMI counters and milestones");
+
+static int
+sysctl_nx789j_bb_dsds_policy SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int val = (int)BB_DSDS_POL_AUTO_SINGLE_SIM;
+	if (g_bb != nullptr && g_bb->lock != nullptr) {
+		IOLockLock(g_bb->lock);
+		val = (int)g_bb->dsds.policy;
+		IOLockUnlock(g_bb->lock);
+	}
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > (int)BB_DSDS_POL_AUTO_UNREG_SUB1) {
+		return EINVAL;
+	}
+	if (g_bb == nullptr || g_bb->lock == nullptr) {
+		return ENXIO;
+	}
+	bool wake = false;
+	IOLockLock(g_bb->lock);
+	g_bb->dsds.manual_mask = 0U;
+	g_bb->dsds.policy = (uint8_t)val;
+	if (val == (int)BB_DSDS_POL_OFF) {
+		g_bb->dsds.applied_mask = 0U;
+		g_bb->dsds.desired_mask = 0U;
+		hakios_bb_qmux_set_active_subs(&g_bb->qmux, 0U);
+	} else {
+		wake = bb_dsds_sync_qmux(&g_bb->dsds, &g_bb->qmux);
+	}
+	IOLockUnlock(g_bb->lock);
+	if (wake) {
+		bb_notify_tx_wake_unlocked();
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_bb_dsds_policy,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_bb_dsds_policy, "I",
+    "NX789J DSDS anti-tune-away policy (0=off,1=auto_1sim,2=force_sub0,3=force_dual,4=auto_unreg)");
 
 } /* extern "C" */
 

@@ -1,39 +1,49 @@
-# NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与远期路线图
+# NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 调研归档时间：2026-11-30  
+> 最后核验与更新：2026-12-07（`v58-wave6`）  
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
-> **物理安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）执行任何写入操作；未来任何射频校准读取方案必须将所有 `rmtfs` 写操作隔离重定向至内存或 `unixnu` 独立文件。
+> **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
 ---
 
-## 一、本地已达成基线（`trial-102` `milestone-t102-mpss-l3a-qmi-ok`）
+## 一、NX789J 当前端到端基带达成状态（2026-12-07）
 
-- **L1 只读勘测**：256 KiB 流式读取 `/dev/rufs_modem_b`（`74.1 MB / 240 ms / heap=0 B`），`cmd_db`、SMEM/SMP2P、SMMU 裕量 5/5 全通。
-- **L2 MPSS 加载与认证**：40 段流式加载 + TrustZone PAS `0x26`（`modem_dtb`）+ `0x4`（`modem`）认证拉起，`+721 ms READY HANDOVER`，`glink: IPCRTR` + `QRTR HELLO` 就绪。
-- **L3a 纯内存控制面**：零盘 `pd-mapper (svc=64)` + 纯 RAM `rmtfs (svc=14)` 跑通 QMI `DMS`（读取 `MPSS.DE.7.0-02024.3-PAKALA`、`op=3` 空 EFS 离线）与 `UIM`（`0x0047` 探测双物理 SIM 槽），干净关机释放 `assign_mem`（`shut=0/0`）。
+- **L1/L2 MPSS 全生命周期**：256 KiB 流式加载 40 段 `modem.mdt` + TrustZone PAS `0x26`（`modem_dtb`）+ `0x4`（`modem`）认证拉起、`glink: IPCRTR` + `QRTR` 路由、只读 EFS 隔离与受限 SSR 重启自愈。
+- **M3 `CommCenter` / `Mav25` IOKit 桥接（`HakiosBaseband.cpp` + `hakios_bb_qmux.c`）**：
+  - 完整 18 通道 `AppleBasebandPCIInterface` + `AppleBasebandPCIMAVPDPManager` + 21 selector `AppleIPAppender` + `WDS 0x00C7 -> 0x0028` / `NAS 0x00A1`/`0x00E6` 透传 + Proxy-DAD `WDS 0x5561`。
+  - **4G/5G 移动数据 + 原生短信（SMS）+ VoLTE 语音与 IMS PDN 均已打通**。
+- **M4 SM8750 IPA v5.5 + GSI v5.5 数据面（`hakios_ipa_v55.c`）**：
+  - Apps SMMU Stage-1 CB（SID `0x4A0`/`0x4A2`）、QMI IPA（`svc=49`）全量握手与 QCI-1 A/B ping-pong 上行滤波、QMAP v1/v4/v5 聚合与校验和卸载、Raw-IP `pdp_ip0..3` 双栈网卡。
+  - GICv3 GSI SPI 432（`INTID 464`）3 态 `ARMED -> DISARMING -> DISARMED` 无锁中断顶半部、`IEOB`-only 掩码、`modt=0`、drain-before-clear、10s 冷却自愈（`3x`）与 SSR 复位。
+- **Wave 6（`v58-wave6`）DSDS VoLTE 防切频架构 & IPA v5.5 数据面加固**：
+  - **DSDS 防切频状态机（`HakiosBaseband.cpp` `bb_dsds_guard`）**：零 PII 被动解析多槽 QMI UIM（`0x0047`/`0x0048`/`0x002F`/`0x0032`）与分订阅 QMI NAS `SYS_INFO`（`0x004D`/`0x004E`），默认策略 `AUTO_SINGLE_SIM` 在确认单卡插入 + 空槽后、严格守卫 `active_call_depth == 0` 下自动下发 8 字节 LE `TLV 0x14` 的 `NAS 0x004B (SetDualStandbyPref)` 抑制空槽 5G NR SA 紧急驻留与跨 RAT RF tune-away；热插双卡自动恢复 `0x03`；新增运行期只写/读写控制 `sysctl hw.nx789j_bb_dsds_policy`（`0..4`，零新 boot-arg）。
+  - **IPA v5.5 高吞吐与休眠/唤醒加固（`hakios_ipa_v55.c`）**：
+    - `IPA_MODEM_TX_SLOTS` 提升至 `64`（`128 KiB` DMA 池），对齐 Linux `3cbfd627` 修复在 `ENOBUFS` 时主动触发 `ipa_notify_tx_wake_unlocked()` 彻底消除 TX 队列永久卡死；
+    - `ipa_pdp_output()` 新增单拷贝直写 DMA 路径 `ipa_pdp_send_mbuf_locked()`（复用 `ipa_qmap_write_ul_hdr()`，消除 `tx_scratch` 弹性拷贝）；
+    - GSI 事件排空引入 `IPA_POLL_EV_BUDGET=64` 有界 NAPI 预算 + `IPA_DB_BATCH_STRIDE=16` 批量门铃合批（减少 ~16x MMIO `EV_DOORBELL`/`CH_DOORBELL` 写入）；
+    - 新增锁外预填充的 32 槽 2048 B 单簇 RX mbuf 缓存（`ipa_rx_mbuf_cache_*`，SSR 与关机时严格锁外释放，零泄漏）；
+    - 新增 VoLTE 安全的自适应批量中断合并（`hw.nx789j_ipa_irq_coalesce`，连续 `pdp_ip0` 批量突发期间软件暂缓 SPI 464 重武装 `8 ms`，任意 `pdp_ip1` VoLTE RTP 在 `2000 ms` 窗口内即刻零延迟旁路，不改动硬件 `EV_CNTXT_8`）；
+    - `hakios_ipa_quiesce()` 增加有界 `<= 5 ms` ISR 排空等待与 `smp2p_clock_query` 竞态保护，确保深睡/唤醒与 SSR 重启完全幂等无泄漏。
 
 ---
 
-## 二、社区可吸收的 4 个核心上游项目（2026-11-30 核验）
+## 二、社区与 Linux 主线上游核验（2026-12-07 实时核查）
 
-| 项目仓库 | 硬件 / 系统 | 真实打通程度 | 可直接吸收的模块 | 局限与差异 |
-| :--- | :--- | :--- | :--- | :--- |
-| **[UniXNU/QcomBaseband](https://github.com/UniXNU/QcomBaseband)**<br>（源自 [chiba233/Trogdor-ipadOS](https://github.com/chiba233/Trogdor-ipadOS)） | 高通 SC7180 + iPadOS 17 (`21H461`) | **✅ 4G LTE 注网与上网打通**（关于本机 IMEI/ICCID/基带版本、状态栏运营商与信号格、Raw-IP PDP 蜂窝数据） | `baseband/`（QMUX/QRTR、QMI CTL、Sahara、`AppleBaseband` IOKit 服务、SIM 身份同步、Raw-IP `pdp_ip0` 网卡适配器、运营商配置与重连、`CommCenter` 兼容工具）；`ipa/`（IPA + GSI + QMAP 封包骨架，BSD-2-Clause） | 面向 iOS 17 (`Mav16`) 与 IPA v4.2；与 iOS 26 `Mav25` 及 SM8750 IPA v5.5 有代差 |
-| **[kiwiiiii-eth/hakios-fajita](https://github.com/kiwiiiii-eth/hakios-fajita)**<br>（OnePlus 6T） | 高通 SDM845 + iOS 16.5 | **✅ 手机端原生 4G 移动数据打通**（`Settings → Cellular`、IPv4/IPv6、状态栏 4G、蜂窝网络自动授时） | 手机端 `Settings → Cellular` UI 联动、IPv4/IPv6 PDP 路由与蜂窝对时配置 | iOS 16.5 + 旧代 SDM845 IPA；**仅数据可用，VoLTE 通话与短信未通** |
-| **[iola1999/hackios-redmi-k90-annibale](https://github.com/iola1999/hackios-redmi-k90-annibale)**<br>（[hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel) / [hackios-xnu-userland](https://github.com/iola1999/hackios-xnu-userland)） | **同款 SM8750**（REDMI K90）+ **同款 iOS 26 (`Mav25`)** | **🔄 密集攻坚中**（`ABM` 已越过 `Mav25` 固件目录检查、1 号进程前建 `/baseband` 节点、`CommCenter` 按设备树条件打包、MPSS 握手后撤回代理投票降空闲温 ~2°C、崩溃按原生顺序复位、`rmtfs`/`DMS` 走通；注网与数据仍在开发） | **零代差最优先参考**：`mkbbfw.py` + `BBUpdater/ABM` 路径 + `CommCenter` plist 打包；`/baseband` 初始化时序；SM8750 MPSS 撤票节能（`c116782f`、`38babf3c`、`1ea87ac1`）与崩溃恢复 | 尚未完成 SM8750 IPA v5.5 数据面与真实注网 |
-| **Linux 主线 `drivers/net/ipa`**（`linux-arm-msm`） | Linux 主线（SM8750 / Pakala） | **🔄 持续补齐中**（已陆续提交 `IPA v5.1/v5.5` 版本定义与 `qcom,ipa.yaml` 设备树绑定） | SM8750 IPA v5.5 / GSI v5.5 寄存器偏移、通道定义与时钟/SMMU 依赖文档 | 需手工对照 `QcomBaseband/ipa/` 骨架移植至 XNU |
+| 上游仓库 | 最新核验提交（日期） | 关键技术结论 | 本项目吸收/处置 |
+| :--- | :--- | :--- | :--- |
+| **[torvalds/linux `drivers/net/ipa`](https://github.com/torvalds/linux/tree/master/drivers/net/ipa)** | `3cbfd627`（2026-08-20）`net: ipa: fix stalled modem TX queue after runtime resume`<br>`cb284914`（2026-10-31）`Fix double free of the interrupt structure on config error`<br>`1335b903`（`EV_PER_EE` v5.0+）、`de08f958`（`QTIME_TIMESTAMP_CFG`） | 明确指出 TX 队列满/挂起后若未保证唤醒事件排空将导致 Modem TX 永久卡死；中断资源在配置失败/重入析构路径易出现重复释放。 | **已吸收**：`ENOBUFS` 路径统一触发 `ipa_notify_tx_wake_unlocked()` + `tx_enobufs_wakes` 计数；`hakios_ipa_quiesce()` 幂等守卫 + ISR 在途等待 + RX mbuf 缓存锁外统一清零。 |
+| **[iola1999/hackios-xnu-kernel](https://github.com/iola1999/hackios-xnu-kernel)** | `3a77e8eb`（2026-12-06）`baseband: add read-only NAS/PDC/RF probes and cellular settings entry` | 同款 SM8750 + iOS 26 平台；最新提交仍聚焦只读 NAS/PDC/RF 探测与蜂窝设置入口，尚未落地 SM8750 IPA v5.5 数据面或 VoLTE 通路。 | 持续跟踪其 `Mav25` / 设置页与低功耗提交；本项目在数据面、VoLTE、SMS 与 DSDS 防切频均已领先落地。 |
+| **[UniXNU/QcomBaseband](https://github.com/UniXNU/QcomBaseband)** | `dd0199cf`（2026-11-04）`feat(coachz): add the CommCenter compatibility tool (#5)` | 面向 SC7180 / iPadOS 17 的 BSD-2-Clause 参考骨架，近 1 个月无新协议层变更。 | 早期已吸收 QMUX/QMI/IPA 干净室协议布局，不引入任何设备专属命名。 |
+| **高通 SM8750 MPSS 逆向证据（`#655`/`#657`）** | `cmph_msim.c:L4963` + `NAS 0x004B` `TLV 0x14`（8B LE `uint64_t`） | 通话期间禁止下发 `NAS 0x004B`；单卡模式下空槽默认会触发 5G NR SA 紧急搜网并引发 VoLTE RTP 断流。 | **已落地**：`bb_dsds_guard` 在 `active_call_depth == 0` 门禁下自动编排 8B `TLV 0x14` `NAS 0x004B`，通话中推迟并在挂机后自动补发。 |
 
 ---
 
-## 三、分阶段吸收与实施路线图（待上游成熟后启动）
+## 三、关键观测指标与后续方向
 
-1. **阶段 A（低风险、不碰数据面）— `Mav25 / CommCenter` 壳子 + SM8750 MPSS 生命周期加固**：
-   - 吸收 `iola1999` 的 MPSS 握手后撤回 `mss`/`CE0` 代理投票与有限次崩溃重启逻辑至 `hakios_nx789j_modem.c`；
-   - 吸收 `iola1999` 的 `mkbbfw.py`、`BBUpdater/ABM` 路径、`/baseband` 早期节点与 `CommCenter` 按需打包方案；
-   - 对接 `UniXNU/QcomBaseband` 的 `AppleBaseband` / QMUX / QMI 桥接层，实现「关于本机」识别基带版本与 SIM 状态。
-2. **阶段 B（只读射频校准隔离）— 零 `LUN 5` 写入风险的真卡搜网验证**：
-   - 严守 `LUN 5` 硬件只读红线：将本机原厂 `modemst1` / `modemst2` / `fsg` 只读载入内存，拦截全部 `rmtfs` 写回至 RAM 或 `unixnu` 独立隔离文件，验证 `DMS` 切入 `ONLINE` 模式与 `NAS` 搜网/注网。
-3. **阶段 C（中长期专项）— SM8750 IPA v5.5 + GSI v5.5 数据面**：
-   - 以 `UniXNU/QcomBaseband/ipa/` 为框架，结合 Linux 主线 `drivers/net/ipa` v5.5 与红魔 10 Pro 原厂 DTS/内核模块，打通 4-SID SMMU + GSI v5.5 + QMAP + Raw-IP `pdp_ip0`（IPv4/IPv6 移动数据）。
-4. **阶段 D（远期）— VoLTE 语音与短信**：
-   - 依赖运营商 IMS 栈、ADSP 语音通路与 `CommCenter` 完整音频协商，待全社区出现参考实现后再评估。
+1. **运行期观测接口（零 PII）**：
+   - `sysctl hw.nx789j_bb_qmi_stats`：新增 `dsds(p=<policy>,sim=<pres>/<abs>,srv=<s0>/<s1>,tgt=<des>/<app>,t=<4b_cnt>,d=<call_defer>,em=<sub1_emerg>)`。
+   - `sysctl hw.nx789j_ipa_stats`：新增 `w6(db=<saved>,mc=<hit>/<miss>,csk=<coalesce_skips>,ew=<enobufs_wakes>)`。
+   - 运行期 A/B 调优开关（无需修改 `cmdline`）：`hw.nx789j_bb_dsds_policy`（`0..4`）与 `hw.nx789j_ipa_irq_coalesce`（`0..1`）。
+2. **后续演进候选**：
+   - 真机长稳压测对比 `hw.nx789j_bb_dsds_policy=1` vs `4` 在双卡弱网/无服务副卡场景下的 VoLTE 抖动（`pdp1_gap`）与待机功耗；
+   - 评估 `pdp_ip0` 下行 LRO / QMAPv5 多包批量上送（`ifnet_input_extended` 链表化）进一步降低高码率 5G 下载时的协议栈锁竞争。

@@ -52,6 +52,8 @@ DEFAULT_XNU_OBJ = Path(
 IPA_H = REPO / "patches/xnu-12377/added/bsd/sys/hakios_ipa_v55.h"
 IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
 WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
+BB_QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
+BB_IOKIT_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
 THIS_PY = Path(__file__).resolve()
 
 
@@ -2843,6 +2845,186 @@ test_v24_gsi_irq_3state_cooldown_and_ssr(void)
 	printf("  [PASS] Suite O: v24 GSI 3-state DISARMING race, 100ms burst window, 10s cooldown recovery (3x) & SSR reset\n");
 }
 
+static void
+test_v58_wave6_throughput_mbuf_coalesce_and_quiesce(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct v23_wake_ctx tx_wc;
+	struct v23_wake_ctx rx_wc;
+	struct hakios_ipa_stats st;
+	char sbuf[512];
+
+	assert(IPA_MODEM_TX_SLOTS == 64u);
+	assert(IPA_POLL_EV_BUDGET == 64u);
+	assert(IPA_DB_BATCH_STRIDE == 16u);
+	assert(IPA_RX_MBUF_CACHE_CAP == 32u);
+
+	hakios_ipa_reset_for_test();
+	emu_init(e, 0u);
+	e->now_ms_val = 5000ULL;
+	memset(&tx_wc, 0, sizeof(tx_wc));
+	memset(&rx_wc, 0, sizeof(rx_wc));
+	build_ops(&ops);
+
+	assert(hakios_ipa_init(&ops, e) == 0);
+	hakios_ipa_set_rx_cb(emu_rx_cb, e);
+	hakios_ipa_set_tx_wake_cb(v23_rx_irq_wake_cb, &tx_wc);
+	hakios_ipa_set_rx_irq_wake_cb(v23_rx_irq_wake_cb, &rx_wc);
+	assert(hakios_ipa_hw_start() == 0);
+
+	/* Complete QMI IPA handshake -> DATA_READY pre-fills RX mbuf cache */
+	hakios_ipa_on_mpss_qmi_server(0u, 99u, true);
+	uint8_t qmsg[64];
+	uint8_t rsp_tlvs[15] = {
+		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x12u, 0x01u, 0x00u, 0x00u,
+		0x10u, 0x04u, 0x00u, 0x18u,
+	};
+	size_t qlen = build_qmi_msg(qmsg, HAKIOS_QMI_CTRL_RSP, 1u,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp_tlvs, 11u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qmsg, qlen) == 0);
+	assert(g_ipa.rx_mbuf_cache_cnt == IPA_RX_MBUF_CACHE_CAP);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+
+	/* 1. Upstream Linux 3cbfd627 fix: 64-slot TX pool + ENOBUFS invokes tx_wake_cb */
+	uint8_t ip4[61];
+	make_ipv4_udp(ip4, sizeof(ip4), 0x5Au);
+	e->auto_complete_tx = false;
+	for (uint32_t i = 0u; i < IPA_MODEM_TX_SLOTS; i++) {
+		assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == 0);
+	}
+	uint32_t wakes_before = tx_wc.wakes;
+	assert(hakios_ipa_data_send(1u, ip4, sizeof(ip4)) == ENOBUFS);
+	assert(tx_wc.wakes == wakes_before + 1u);
+	assert(g_ipa.tx_enobufs_wakes == 1u);
+
+	/* 2. Batched EV_DOORBELL (stride 16) + bounded IPA_POLL_EV_BUDGET=64 multi-poll drain */
+	uint32_t tx_base = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_2(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2];
+	for (uint32_t i = 0u; i < IPA_MODEM_TX_SLOTS; i++) {
+		emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_TX,
+		    (uint64_t)tx_base + (uint64_t)i * 16ULL, 72u, HAKIOS_GSI_EVT_CODE_EOT);
+	}
+	/* Push 6 extra events (> IPA_POLL_EV_BUDGET=64) to prove bounded NAPI poll + lossless remainder */
+	for (uint32_t i = 0u; i < 6u; i++) {
+		emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_TX,
+		    (uint64_t)tx_base + (uint64_t)i * 16ULL, 72u, HAKIOS_GSI_EVT_CODE_EOT);
+	}
+	uint32_t tx_ev_db_before = e->ev_db_cnt[IPA_CHAN_MODEM_TX];
+	assert(hakios_ipa_poll() == IPA_POLL_EV_BUDGET);
+	assert(e->ev_db_cnt[IPA_CHAN_MODEM_TX] - tx_ev_db_before == (IPA_POLL_EV_BUDGET / IPA_DB_BATCH_STRIDE));
+	assert(hakios_ipa_poll() == 6u);
+	assert(g_ipa.db_batched_saved >= 65u);
+	e->auto_complete_tx = true;
+
+	/* 3. Single-copy UL header builder ipa_qmap_write_ul_hdr() parity across QMAPv1/v4/v5 */
+	uint8_t ip6[77];
+	make_ipv6_tcp(ip6, sizeof(ip6), 0xA5u);
+	static const enum hakios_qmap_mode k_modes[3] = {
+		HAKIOS_QMAP_MODE_V1, HAKIOS_QMAP_MODE_V4, HAKIOS_QMAP_MODE_V5,
+	};
+	for (uint32_t mi = 0u; mi < 3u; mi++) {
+		for (uint32_t ci = 0u; ci < 2u; ci++) {
+			bool cs = (ci != 0u);
+			uint8_t ref[128], direct[128];
+			size_t ref_len = 0u;
+			const uint8_t *src_p = (ci == 0u) ? ip4 : ip6;
+			size_t src_l = (ci == 0u) ? sizeof(ip4) : sizeof(ip6);
+			uint8_t mux = (ci == 0u) ? 1u : 2u;
+			assert(hakios_qmap_encap(k_modes[mi], cs, mux, src_p, src_l, ref, sizeof(ref), &ref_len) == 0);
+			size_t hdr_len = 0u, tot_len = 0u;
+			uint8_t pad_len = 0u;
+			assert(ipa_qmap_write_ul_hdr(k_modes[mi], cs, mux, src_p, src_l,
+			    direct, sizeof(direct), &hdr_len, &pad_len, &tot_len) == 0);
+			assert(tot_len == ref_len && hdr_len + src_l + (size_t)pad_len == ref_len);
+			memcpy(direct + hdr_len, src_p, src_l);
+			if (pad_len > 0u) {
+				memset(direct + hdr_len + src_l, 0, (size_t)pad_len);
+			}
+			assert(memcmp(ref, direct, ref_len) == 0);
+		}
+	}
+
+	/* 4. Batched RX doorbells + lock-free-refill RX mbuf cache (24-pkt burst) */
+	uint8_t q4[128], q6[128];
+	size_t q4l = 0u, q6l = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 1u, ip4, sizeof(ip4), q4, sizeof(q4), &q4l) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, ip6, sizeof(ip6), q6, sizeof(q6), &q6l) == 0);
+	uint32_t rx_ev_db_before = e->ev_db_cnt[IPA_CHAN_MODEM_RX];
+	uint32_t rx_ch_db_before = e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_RX];
+	for (uint32_t i = 0u; i < 24u; i++) {
+		emu_inject_modem_rx(e, q4, q4l);
+	}
+	assert(hakios_ipa_poll() == 24u);
+	assert(e->ev_db_cnt[IPA_CHAN_MODEM_RX] - rx_ev_db_before <= 2u);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_RX] - rx_ch_db_before <= 2u);
+	assert(g_ipa.rx_mbuf_cache_hits == 24u && g_ipa.rx_mbuf_cache_misses == 0u);
+	assert(g_ipa.rx_mbuf_cache_cnt == IPA_RX_MBUF_CACHE_CAP);
+
+	/* 5. VoLTE-safe adaptive bulk GSI IRQ coalescing (pdp_ip0 engages 8ms holdoff; pdp_ip1 overrides immediately) */
+	assert(hakios_ipa_gsi_irq_is_ready());
+	for (uint32_t b = 0u; b < 4u; b++) {
+		e->now_ms_val += 5ULL;
+		for (uint32_t i = 0u; i < 12u; i++) {
+			emu_inject_modem_rx(e, q4, q4l);
+		}
+		assert(hakios_ipa_poll() == 12u);
+	}
+	assert(!hakios_ipa_gsi_irq_is_ready());
+	assert(!hakios_ipa_gsi_irq_arm());
+	assert(g_ipa.gsi_irq_coalesce_skips >= 1u);
+
+	/* Advance +8 ms -> holdoff expires and SPI 464 arms cleanly */
+	e->now_ms_val += IPA_COALESCE_HOLDOFF_MS;
+	assert(hakios_ipa_gsi_irq_is_ready());
+	assert(hakios_ipa_gsi_irq_arm());
+	(void)hakios_ipa_gsi_irq_disarm();
+
+	/* Re-engage coalescing on pdp_ip0 bulk, then immediately inject 1 pdp_ip1 VoLTE RTP packet -> instant bypass */
+	e->now_ms_val += 100ULL;
+	for (uint32_t b = 0u; b < 3u; b++) {
+		e->now_ms_val += 5ULL;
+		for (uint32_t i = 0u; i < 10u; i++) {
+			emu_inject_modem_rx(e, q4, q4l);
+		}
+		assert(hakios_ipa_poll() == 10u);
+	}
+	assert(!hakios_ipa_gsi_irq_is_ready());
+	e->now_ms_val += 1ULL;
+	emu_inject_modem_rx(e, q6, q6l);
+	assert(hakios_ipa_poll() == 1u);
+	assert(hakios_ipa_gsi_irq_is_ready());
+
+	/* Verify Wave 6 telemetry fields in hakios_ipa_format_stats() */
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w6(db=") != NULL && strstr(sbuf, ",mc=") != NULL &&
+	    strstr(sbuf, ",csk=") != NULL && strstr(sbuf, ",ew=1)") != NULL);
+
+	/* 6. SSR & sleep/wake quiesce safety: drains RX mbuf cache, handles SMP2P query safely, restarts cleanly */
+	assert(hakios_ipa_quiesce(false) == 0);
+	assert(g_ipa.rx_mbuf_cache_cnt == 0u && g_ipa.gsi_irq_coalesce_until_ms == 0ULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(hakios_ipa_quiesce(true) == 0); /* idempotent double quiesce */
+	e->smp2p_clk_valid = false;
+	e->smp2p_clk_en = true;
+	hakios_ipa_on_smp2p_clock_query(true);
+	assert(e->smp2p_clk_valid && !e->smp2p_clk_en);
+	assert(e->dma_allocs == e->dma_frees);
+
+	/* Restart cleanly after full quiesce (sleep/wake cycle) */
+	assert(hakios_ipa_hw_start() == 0);
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	hakios_ipa_set_tx_wake_cb(NULL, NULL);
+	hakios_ipa_set_rx_irq_wake_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(g_ipa.rx_mbuf_cache_cnt == 0u);
+	assert(e->dma_allocs == e->dma_frees);
+	hakios_ipa_get_stats(&st);
+	assert(st.state == HAKIOS_IPA_STATE_QUIESCED);
+	printf("  [PASS] Suite P: v58-wave6 TX64/ENOBUFS-wake, batched DBs, single-copy UL, RX mbuf cache, VoLTE-safe coalesce & quiesce\n");
+}
+
 int
 main(void)
 {
@@ -2860,9 +3042,306 @@ main(void)
 	test_volte_qci1_ab_pingpong_and_lockless_rx_tx_wake();
 	test_v23_gsi_irq_rx32_and_pdp1_gaps();
 	test_v24_gsi_irq_3state_cooldown_and_ssr();
+	test_v58_wave6_throughput_mbuf_coalesce_and_quiesce();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+CPP_DSDS_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define HAKIOS_BB_HOST_LOGIC_ONLY 1
+#include "HakiosBaseband.cpp"
+
+static void
+wr16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void
+wr32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xFFU);
+	p[1] = (uint8_t)((v >> 8) & 0xFFU);
+	p[2] = (uint8_t)((v >> 16) & 0xFFU);
+	p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static uint32_t
+build_sdu(uint8_t *out, uint8_t flags, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint16_t tlv_len)
+{
+	out[0] = flags;
+	wr16(out + 1U, txn);
+	wr16(out + 3U, msg_id);
+	wr16(out + 5U, tlv_len);
+	if (tlv_len > 0U && tlvs != nullptr) {
+		memcpy(out + 7U, tlvs, tlv_len);
+	}
+	return 7U + (uint32_t)tlv_len;
+}
+
+static uint32_t
+build_uim_slots_sdu(uint8_t *out, bool is_ind, uint32_t s0_st, uint32_t s1_st, uint16_t err_code)
+{
+	uint8_t tlvs[96];
+	uint16_t off = 0U;
+	if (!is_ind) {
+		tlvs[off++] = 0x02U;
+		wr16(tlvs + off, 4U);
+		off += 2U;
+		wr16(tlvs + off, (err_code == 0U) ? 0U : 1U);
+		wr16(tlvs + off + 2U, err_code);
+		off += 4U;
+	}
+	/* TLV 0x10 physical slots status: count=2, each entry = 10B + id_len(0) */
+	tlvs[off++] = 0x10U;
+	wr16(tlvs + off, 21U);
+	off += 2U;
+	tlvs[off++] = 2U;
+	wr32(tlvs + off, s0_st);
+	memset(tlvs + off + 4U, 0, 6U);
+	off += 10U;
+	wr32(tlvs + off, s1_st);
+	memset(tlvs + off + 4U, 0, 6U);
+	off += 10U;
+	return build_sdu(out, is_ind ? HAKIOS_BB_QMI_FLAG_IND : HAKIOS_BB_QMI_FLAG_RESP,
+	    1U, is_ind ? 0x0048U : 0x0047U, tlvs, off);
+}
+
+static uint32_t
+build_uim_card_status_sdu(uint8_t *out, bool is_ind, bool use_ext, uint8_t c0_st, uint8_t c1_st)
+{
+	uint8_t tlvs[96];
+	uint16_t off = 0U;
+	if (!is_ind) {
+		tlvs[off++] = 0x02U;
+		wr16(tlvs + off, 4U);
+		off += 2U;
+		memset(tlvs + off, 0, 4U);
+		off += 4U;
+	}
+	if (use_ext) {
+		/* Extended TLV (0x13 RESP / 0x12 IND): [n_gw=0][n_1x=0][ncards=2][6B card0][6B card1] */
+		tlvs[off++] = is_ind ? 0x12U : 0x13U;
+		wr16(tlvs + off, 15U);
+		off += 2U;
+		tlvs[off++] = 0U;
+		tlvs[off++] = 0U;
+		tlvs[off++] = 2U;
+		memset(tlvs + off, 0, 6U);
+		tlvs[off] = c0_st;
+		off += 6U;
+		memset(tlvs + off, 0, 6U);
+		tlvs[off] = c1_st;
+		off += 6U;
+	} else {
+		/* Legacy TLV 0x10: [8B gw/1x indices][ncards=2][6B card0][6B card1] */
+		tlvs[off++] = 0x10U;
+		wr16(tlvs + off, 21U);
+		off += 2U;
+		memset(tlvs + off, 0xFF, 8U);
+		off += 8U;
+		tlvs[off++] = 2U;
+		memset(tlvs + off, 0, 6U);
+		tlvs[off] = c0_st;
+		off += 6U;
+		memset(tlvs + off, 0, 6U);
+		tlvs[off] = c1_st;
+		off += 6U;
+	}
+	return build_sdu(out, is_ind ? HAKIOS_BB_QMI_FLAG_IND : HAKIOS_BB_QMI_FLAG_RESP,
+	    2U, is_ind ? 0x0032U : 0x002FU, tlvs, off);
+}
+
+static uint32_t
+build_nas_sys_info_sdu(uint8_t *out, bool is_ind, uint8_t tlv_id, uint8_t srv_status)
+{
+	uint8_t tlvs[32];
+	uint16_t off = 0U;
+	if (!is_ind) {
+		tlvs[off++] = 0x02U;
+		wr16(tlvs + off, 4U);
+		off += 2U;
+		memset(tlvs + off, 0, 4U);
+		off += 4U;
+	}
+	tlvs[off++] = tlv_id;
+	wr16(tlvs + off, 3U);
+	off += 2U;
+	tlvs[off++] = srv_status;
+	tlvs[off++] = 1U;
+	tlvs[off++] = 0U;
+	return build_sdu(out, is_ind ? HAKIOS_BB_QMI_FLAG_IND : HAKIOS_BB_QMI_FLAG_RESP,
+	    3U, is_ind ? 0x004EU : 0x004DU, tlvs, off);
+}
+
+static void
+activate_nas_pool_online(struct hakios_bb_qmux *q)
+{
+	/* Real CTL GetClientId(NAS=3) + NAS GetServingSystem(0x0024) to open MPSS NAS pool[0] */
+	uint8_t ctl_req[16] = {
+		0x01U, 0x0FU, 0x00U, 0x00U, 0x00U, 0x00U, /* QMUX hdr: len=15, svc=CTL, cid=0 */
+		0x00U, 0x01U, 0x22U, 0x00U, 0x04U, 0x00U, /* CTL REQ txn=1 msg=0x0022 tlv_len=4 */
+		0x01U, 0x01U, 0x00U, HAKIOS_BB_SVC_NAS,   /* TLV 0x01: service=NAS(3) */
+	};
+	uint8_t h0[64], h1[64], msdu[64];
+	struct hakios_bb_qmux_result r0 = hakios_bb_qmux_from_host(q, 0U, ctl_req, sizeof(ctl_req),
+	    h0, h1, sizeof(h0), msdu, sizeof(msdu));
+	assert(r0.action == HAKIOS_BB_ACT_TO_HOST && r0.host_count >= 1U);
+	uint8_t nas_cid = h0[r0.host_len[0] - 1U];
+	assert(nas_cid >= 1U);
+
+	uint8_t nas_req[13] = {
+		0x01U, 0x0CU, 0x00U, 0x00U, HAKIOS_BB_SVC_NAS, nas_cid, /* QMUX hdr: len=12 */
+		0x00U, 0x01U, 0x00U, 0x24U, 0x00U, 0x00U, 0x00U,        /* QMI SDU: REQ txn=1 msg=0x0024 */
+	};
+	struct hakios_bb_qmux_result r1 = hakios_bb_qmux_from_host(q, 0U, nas_req, sizeof(nas_req),
+	    h0, h1, sizeof(h0), msdu, sizeof(msdu));
+	assert(r1.action == HAKIOS_BB_ACT_TO_MODEM);
+	q->dms_op_mode_valid = 1U;
+	q->last_dms_op_mode = 0U; /* DMS ONLINE */
+}
+
+static void
+expect_4b_mask(struct hakios_bb_qmux *q, uint8_t expect_mask)
+{
+	uint32_t lp = 0U, node = 0U, port = 0U, slen = 0U;
+	uint16_t mtxn = 0U;
+	uint8_t sdu[64];
+	assert(hakios_bb_qmux_poll_active_subs_req(q, &lp, &node, &port, &mtxn, sdu, sizeof(sdu), &slen));
+	/* Exact 18-byte NAS 0x004B with 8-byte LE TLV 0x14 */
+	assert(slen == 18U);
+	assert(sdu[0] == HAKIOS_BB_QMI_FLAG_REQ);
+	assert(sdu[3] == 0x4BU && sdu[4] == 0x00U);
+	assert(sdu[5] == 11U && sdu[6] == 0U);
+	assert(sdu[7] == 0x14U && sdu[8] == 8U && sdu[9] == 0U);
+	assert(sdu[10] == expect_mask);
+	for (uint32_t i = 11U; i < 18U; i++) {
+		assert(sdu[i] == 0U);
+	}
+}
+
+int
+main(void)
+{
+	bb_dsds_guard g;
+	struct hakios_bb_qmux q;
+	uint8_t sdu[128];
+	uint32_t slen = 0U;
+
+	/* 1. Default policy=AUTO_SINGLE_SIM when boot-arg manual mask=0; OFF when manual mask!=0 */
+	bb_dsds_init(&g, 1U);
+	assert(g.policy == BB_DSDS_POL_OFF && g.manual_mask == 1U && g.applied_mask == 1U);
+	bb_dsds_init(&g, 0U);
+	assert(g.policy == BB_DSDS_POL_AUTO_SINGLE_SIM && g.manual_mask == 0U && g.applied_mask == 0U);
+
+	hakios_bb_qmux_init(&q);
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_NAS, 0x00010001U, 0U, 30U));
+	activate_nas_pool_online(&q);
+
+	/* 2. UIM 0x0047 error response rejected; 1st valid sample debounced; 2nd confirms S1-only -> mask=1 */
+	slen = build_uim_slots_sdu(sdu, false, 2U, 1U, 0x0047U);
+	assert(!bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	slen = build_uim_slots_sdu(sdu, false, 2U, 1U, 0U);
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(g.uim_confirmed == 0U);
+	assert(!bb_dsds_sync_qmux(&g, &q));
+
+	/* Active-call guard (#657 cmph_msim.c:L4963): MUST defer 0x004B while active_call_depth > 0 */
+	q.active_call_depth = 1U;
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(g.uim_confirmed == 1U && g.uim_present_mask == 0x01U && g.uim_absent_mask == 0x02U);
+	assert(!bb_dsds_sync_qmux(&g, &q));
+	assert(g.call_defer_cnt == 1U && g.applied_mask == 0U && !hakios_bb_qmux_has_pending_active_subs(&q));
+
+	/* Call ends -> immediately arms 18B NAS 0x004B mask=0x01 */
+	q.active_call_depth = 0U;
+	assert(bb_dsds_sync_qmux(&g, &q));
+	assert(g.applied_mask == 0x01U && g.auto_4b_triggers == 1U);
+	expect_4b_mask(&q, 0x01U);
+
+	/* 3. Slot2-only via 0x0048 IND x2 -> mask=0x02 */
+	slen = build_uim_slots_sdu(sdu, true, 1U, 2U, 0U);
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(bb_dsds_sync_qmux(&g, &q));
+	assert(g.applied_mask == 0x02U);
+	expect_4b_mask(&q, 0x02U);
+
+	/* 4. Dual-SIM hot-insert via 0x002F RESP extended TLV 0x13 x2 -> restores mask=0x03 */
+	slen = build_uim_card_status_sdu(sdu, false, true, 1U, 1U);
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(bb_dsds_sync_qmux(&g, &q));
+	assert(g.applied_mask == 0x03U);
+	expect_4b_mask(&q, 0x03U);
+
+	/* 5. Policy AUTO_UNREG_SUB1: dual-SIM present, SUB 0 FULL + 4x SUB 1 LIMITED/NONE -> mask=0x01, recovery -> 0x03 */
+	g.policy = (uint8_t)BB_DSDS_POL_AUTO_UNREG_SUB1;
+	slen = build_nas_sys_info_sdu(sdu, false, 0x14U, 2U); /* SUB 0 LTE FULL */
+	assert(bb_dsds_observe_nas_sdu(&g, 0U, sdu, slen));
+	for (uint32_t k = 0U; k < 3U; k++) {
+		slen = build_nas_sys_info_sdu(sdu, true, 0x4CU, 1U); /* SUB 1 NR5G LIMITED */
+		assert(bb_dsds_observe_nas_sdu(&g, 1U, sdu, slen));
+		assert(!bb_dsds_sync_qmux(&g, &q));
+	}
+	slen = build_nas_sys_info_sdu(sdu, true, 0x4CU, 0U); /* 4th streak: SUB 1 NONE */
+	assert(bb_dsds_observe_nas_sdu(&g, 1U, sdu, slen));
+	assert(g.sub1_unreg_streak == 4U && g.sub1_emerg_obs == 4U);
+	assert(bb_dsds_sync_qmux(&g, &q));
+	assert(g.applied_mask == 0x01U);
+	expect_4b_mask(&q, 0x01U);
+	/* SUB 1 recovers FULL service -> restores mask=0x03 */
+	slen = build_nas_sys_info_sdu(sdu, true, 0x4CU, 2U);
+	assert(bb_dsds_observe_nas_sdu(&g, 1U, sdu, slen));
+	assert(g.sub1_unreg_streak == 0U);
+	assert(bb_dsds_sync_qmux(&g, &q));
+	assert(g.applied_mask == 0x03U);
+	expect_4b_mask(&q, 0x03U);
+
+	/* 6. Clean empty-both via 0x0032 IND legacy TLV 0x10 -> leaves untouched (desired=0) */
+	bb_dsds_on_ssr(&g);
+	assert(g.uim_confirmed == 0U && g.applied_mask == 0U && g.policy == BB_DSDS_POL_AUTO_UNREG_SUB1);
+	g.policy = (uint8_t)BB_DSDS_POL_AUTO_SINGLE_SIM;
+	slen = build_uim_card_status_sdu(sdu, true, false, 0U, 0U);
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(bb_dsds_observe_uim_sdu(&g, sdu, slen));
+	assert(g.uim_confirmed == 1U && g.uim_present_mask == 0U && g.uim_absent_mask == 0x03U);
+	assert(!bb_dsds_sync_qmux(&g, &q));
+	assert(g.desired_mask == 0U);
+
+	/* 7. Deterministic malformed TLV fuzzing (2000 cases, ASan+UBSan) */
+	uint32_t rng = 0x789A1234U;
+	for (uint32_t i = 0U; i < 2000U; i++) {
+		uint8_t fuzz[64];
+		rng = rng * 1664525U + 1013904223U;
+		uint32_t flen = rng % sizeof(fuzz);
+		for (uint32_t j = 0U; j < flen; j++) {
+			rng = rng * 1664525U + 1013904223U;
+			fuzz[j] = (uint8_t)(rng >> 24);
+		}
+		if (flen >= 7U) {
+			static const uint16_t k_mids[6] = { 0x0047U, 0x0048U, 0x002FU, 0x0032U, 0x004DU, 0x004EU };
+			fuzz[0] = (i & 1U) ? HAKIOS_BB_QMI_FLAG_IND : HAKIOS_BB_QMI_FLAG_RESP;
+			wr16(fuzz + 3U, k_mids[i % 6U]);
+			wr16(fuzz + 5U, (uint16_t)(flen - 7U));
+		}
+		(void)bb_dsds_observe_uim_sdu(&g, fuzz, flen);
+		(void)bb_dsds_observe_nas_sdu(&g, (uint8_t)(i & 1U), fuzz, flen);
+	}
+
+	printf("  [PASS] Suite Q: Wave 6 DSDS anti-tune-away guard (UIM/NAS parse, 2x debounce, call defer, 0x004B wire, SSR & 2000x fuzz)\n");
+	printf("ALL_DSDS_BB_HOST_TESTS_PASS\n");
 	return 0;
 }
 """
@@ -2959,12 +3438,66 @@ def check_static_invariants() -> None:
             f"{fn_name} must flush RX batch strictly after ipa_rx_unlock()"
         )
     assert "IPA_MODEM_RX_SLOTS              32u" in src, "IPA_MODEM_RX_SLOTS must be 32u in v23"
+    assert "IPA_MODEM_TX_SLOTS              64u" in src, "IPA_MODEM_TX_SLOTS must be 64u in v58-wave6"
+    assert "IPA_POLL_EV_BUDGET              64u" in src, "missing bounded IPA_POLL_EV_BUDGET in v58-wave6"
+    assert "IPA_DB_BATCH_STRIDE             16u" in src, "missing IPA_DB_BATCH_STRIDE in v58-wave6"
+    assert "IPA_RX_MBUF_CACHE_CAP           32u" in src, "missing IPA_RX_MBUF_CACHE_CAP in v58-wave6"
+    assert "ipa_pdp_send_mbuf_locked(" in src, "missing single-copy UL TX helper in v58-wave6"
+    assert "nx789j_ipa_irq_coalesce" in src, "missing VoLTE-safe bulk IRQ coalescing sysctl in v58-wave6"
+    assert "w6(db=%u,mc=%u/%u,csk=%u,ew=%u)" in src, "missing Wave 6 telemetry format"
     assert "IPA_GSI_IRQ_STORM_LIMIT         32u" in src, "IPA_GSI_IRQ_STORM_LIMIT must be 32u in v24"
     assert "IPA_GSI_IRQ_ST_DISARMING        2u" in src, "missing 3-state DISARMING constant in v24"
     assert "IPA_GSI_IRQ_COOLDOWN_MS         10000ULL" in src, "missing 10s cooldown constant in v24"
     assert "gsi_irq(h=%u,a=%u,s=%u,sp=%u,un=%u,rec=%u)" in src, "missing v24 split gsi_irq telemetry format"
     assert "HAKIOS_GSI_IRQ_INTID            (32u + HAKIOS_GSI_IRQ_SPI)" in hdr, "missing HAKIOS_GSI_IRQ_INTID"
     print("  PASS: clean-room, zero ml_io_unmap, zero LUN5/UFS, read-only sysctl, bb_ipa=0 default, 1x RX stats, lockless ifnet_input & SM8750 constants verified")
+
+
+def run_dsds_bb_asan_tests() -> None:
+    print("[3b/5] Compiling & running Wave 6 DSDS anti-tune-away ASan + LSan + UBSan C++17 host tests...")
+    cc = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
+    cxx = shutil.which("clang++") or shutil.which("clang++-18") or shutil.which("c++")
+    assert cc is not None and cxx is not None, "no host C/C++ compiler found"
+    if not BB_QMUX_C.is_file() or not BB_IOKIT_CPP.is_file():
+        print("  SKIP: HakiosBaseband.cpp / hakios_bb_qmux.c not present")
+        return
+    with tempfile.TemporaryDirectory(prefix="bb_dsds_host_") as td:
+        td_p = Path(td)
+        qmux_o = td_p / "qmux.o"
+        harness_cpp = td_p / "harness_dsds.cpp"
+        harness_cpp.write_text(CPP_DSDS_HARNESS, encoding="utf-8", newline="\n")
+        exe = td_p / "test_dsds_bb"
+        c_cmd = [
+            cc, "-std=c11", "-O1", "-g",
+            "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            "-c", str(BB_QMUX_C), "-o", str(qmux_o),
+        ]
+        rc_c = subprocess.run(c_cmd, capture_output=True, text=True)
+        if rc_c.returncode != 0:
+            print("DSDS QMUX COMPILE STDERR:\n" + rc_c.stderr)
+            raise AssertionError(f"DSDS qmux compile failed (rc={rc_c.returncode})")
+        cxx_cmd = [
+            cxx, "-std=c++17", "-O1", "-g",
+            "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-I", str(REPO / "patches/xnu-12377/added/iokit/Kernel"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            str(harness_cpp), str(qmux_o), "-o", str(exe),
+        ]
+        rc_x = subprocess.run(cxx_cmd, capture_output=True, text=True)
+        if rc_x.returncode != 0:
+            print("DSDS HARNESS COMPILE STDERR:\n" + rc_x.stderr)
+            raise AssertionError(f"DSDS harness compile failed (rc={rc_x.returncode})")
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+        print(run.stdout, end="")
+        if run.returncode != 0 or "ALL_DSDS_BB_HOST_TESTS_PASS" not in run.stdout:
+            print("DSDS HOST RUN STDERR:\n" + run.stderr)
+            raise AssertionError(f"DSDS host ASan+UBSan run failed (rc={run.returncode})")
 
 
 def run_asan_ubsan_tests() -> None:
@@ -3092,6 +3625,7 @@ def check_xnu_shadow_compile() -> None:
         def_out = subprocess.run([llvm_nm, "--defined-only", str(ipa_o)], capture_output=True, text=True, check=True).stdout
         defs = {ln.split()[2] for ln in def_out.splitlines() if len(ln.split()) >= 3}
         assert "_sysctl__hw_nx789j_ipa_stats" in defs, "missing _sysctl__hw_nx789j_ipa_stats export"
+        assert "_sysctl__hw_nx789j_ipa_irq_coalesce" in defs, "missing _sysctl__hw_nx789j_ipa_irq_coalesce export"
         assert "_hakios_ipa_boot_init" in defs, "missing _hakios_ipa_boot_init export"
         assert "_hakios_ipa_hw_start" in defs, "missing _hakios_ipa_hw_start export"
         assert "_hakios_ipa_ssr_post_shutdown" in defs, "missing _hakios_ipa_ssr_post_shutdown export"
@@ -3130,6 +3664,7 @@ def main() -> int:
     check_pure_lf()
     check_static_invariants()
     run_asan_ubsan_tests()
+    run_dsds_bb_asan_tests()
     check_xnu_shadow_compile()
     print_digests()
     print("\nALL 5/5 IPA V5.5 M4 HOST & XNU VERIFICATION GATES PASSED!")

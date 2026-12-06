@@ -105,7 +105,15 @@ enum ipa_ap_chan_idx {
 
 #define IPA_LAN_RX_SLOTS                8u
 #define IPA_MODEM_RX_SLOTS              32u
-#define IPA_MODEM_TX_SLOTS              32u
+#define IPA_MODEM_TX_SLOTS              64u
+#define IPA_POLL_EV_BUDGET              64u
+#define IPA_DB_BATCH_STRIDE             16u
+#define IPA_RX_MBUF_CACHE_CAP           32u
+#define IPA_COALESCE_BURST_EVENTS       8u
+#define IPA_COALESCE_STREAK_MIN         3u
+#define IPA_COALESCE_GAP_MAX_MS         25ULL
+#define IPA_COALESCE_HOLDOFF_MS         8ULL
+#define IPA_COALESCE_VOLTE_GUARD_MS     2000ULL
 #define IPA_GSI_IRQ_STORM_LIMIT         32u
 #define IPA_GSI_IRQ_EMPTY_WINDOW_MS     100ULL
 #define IPA_GSI_IRQ_COOLDOWN_MS         10000ULL
@@ -419,6 +427,23 @@ struct ipa_driver_ctx {
 	uint64_t gsi_irq_storm_ts_ms;
 	bool     gsi_irq_storm_logged;
 
+	/* Wave 6: VoLTE-safe adaptive bulk IRQ coalescing, doorbell batching & RX mbuf cache */
+	uint32_t gsi_irq_coalesce_en;
+	uint32_t gsi_irq_coalesce_streak;
+	uint64_t gsi_irq_coalesce_last_ms;
+	uint64_t gsi_irq_coalesce_until_ms;
+	uint32_t gsi_irq_coalesce_skips;
+	uint32_t db_batched_saved;
+	uint32_t tx_enobufs_wakes;
+	uint32_t rx_mbuf_cache_hits;
+	uint32_t rx_mbuf_cache_misses;
+	uint32_t rx_mbuf_cache_cnt;
+#ifdef HAKIOS_IPA_HOST_TEST
+	void    *rx_mbuf_cache[IPA_RX_MBUF_CACHE_CAP];
+#else
+	mbuf_t   rx_mbuf_cache[IPA_RX_MBUF_CACHE_CAP];
+#endif
+
 	/* Dedicated scratch buffers: tx_scratch for ifnet_output, ctrl_tx_scratch for QMAP ctrl ACK */
 	uint8_t tx_scratch[HAKIOS_IPA_TX_BUF_SIZE];
 	uint8_t ctrl_tx_scratch[HAKIOS_IPA_TX_BUF_SIZE];
@@ -572,6 +597,9 @@ wr_le32(uint8_t *p, uint32_t v)
 	p[2] = (uint8_t)((v >> 16) & 0xFFu);
 	p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
+
+static void ipa_rx_mbuf_cache_refill_unlocked(void);
+static void ipa_rx_mbuf_cache_drain_unlocked(void);
 
 static void
 wr_le64(uint8_t *p, uint64_t v)
@@ -1788,7 +1816,7 @@ gsi_post_tre(struct ipa_gsi_chan *c, uint64_t addr_iova, uint16_t len_opcode,
 }
 
 static bool
-gsi_pop_event(struct ipa_gsi_chan *c, struct hakios_gsi_event *out)
+gsi_pop_event_ex(struct ipa_gsi_chan *c, struct hakios_gsi_event *out, bool ring_db)
 {
 	if (!c->allocated || c->ev_ring.va == NULL || out == NULL) {
 		return false;
@@ -1817,8 +1845,16 @@ gsi_pop_event(struct ipa_gsi_chan *c, struct hakios_gsi_event *out)
 	    ((out->xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) == 0ULL) {
 		c->tre_rp = (uint16_t)((c->tre_rp + 1u) & (c->tre_count - 1u));
 	}
-	gsi_ring_ev_db(c);
+	if (ring_db) {
+		gsi_ring_ev_db(c);
+	}
 	return true;
+}
+
+static bool
+gsi_pop_event(struct ipa_gsi_chan *c, struct hakios_gsi_event *out)
+{
+	return gsi_pop_event_ex(c, out, true);
 }
 
 /* ---- IPA v5.5 Immediate Commands, SRAM, Endpoints & Status Decoder -------------------------- */
@@ -2368,11 +2404,18 @@ qmap_ip_version(const uint8_t *pkt, size_t len)
 	return 0u;
 }
 
-int
-hakios_qmap_encap(enum hakios_qmap_mode mode, bool ul_csum, uint8_t mux_id,
-    const uint8_t *ip_pkt, size_t ip_len, uint8_t *out, size_t out_cap, size_t *out_len)
+/*
+ * Shared pure-C QMAP v1/v4/v5 UL header writer:
+ *   Used by both hakios_qmap_encap() (raw-buffer API) and single-copy XNU ipa_pdp_output()
+ *   (which copies the mbuf payload ONCE straight into dst + hdr_len with zero tx_scratch bounce).
+ */
+static int
+ipa_qmap_write_ul_hdr(enum hakios_qmap_mode mode, bool ul_csum, uint8_t mux_id,
+    const uint8_t *ip_pkt, size_t ip_len, uint8_t *out, size_t out_cap,
+    size_t *hdr_len_out, uint8_t *pad_out, size_t *total_out)
 {
-	if (out == NULL || out_len == NULL || ip_pkt == NULL ||
+	if (out == NULL || ip_pkt == NULL || hdr_len_out == NULL ||
+	    pad_out == NULL || total_out == NULL ||
 	    mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX) {
 		return EINVAL;
 	}
@@ -2428,7 +2471,26 @@ hakios_qmap_encap(enum hakios_qmap_mode mode, bool ul_csum, uint8_t mux_id,
 		wr_be16(out + 4u, start_off);
 		wr_be16(out + 6u, csum_info);
 	}
+	*hdr_len_out = hdr_len;
+	*pad_out = pad;
+	*total_out = total;
+	return 0;
+}
 
+int
+hakios_qmap_encap(enum hakios_qmap_mode mode, bool ul_csum, uint8_t mux_id,
+    const uint8_t *ip_pkt, size_t ip_len, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+	if (out_len == NULL) {
+		return EINVAL;
+	}
+	size_t hdr_len = 0u, total = 0u;
+	uint8_t pad = 0u;
+	int rc = ipa_qmap_write_ul_hdr(mode, ul_csum, mux_id, ip_pkt, ip_len,
+	    out, out_cap, &hdr_len, &pad, &total);
+	if (rc != 0) {
+		return rc;
+	}
 	memcpy(out + hdr_len, ip_pkt, ip_len);
 	if (pad > 0u) {
 		memset(out + hdr_len + ip_len, 0, pad);
@@ -2749,6 +2811,7 @@ ipa_try_finish_handshake(void)
 	ipa_tx_unlock();
 	ipa_rx_unlock();
 	if (became_ready) {
+		ipa_rx_mbuf_cache_refill_unlocked();
 		char lbuf[96];
 		(void)snprintf(lbuf, sizeof(lbuf),
 		    "state -> DATA_READY (uc=%u ind_sent=%u)",
@@ -3641,6 +3704,87 @@ ipa_pdp_attach_proto(ifnet_t interface, protocol_family_t protocol)
 	return (rc == EEXIST) ? 0 : rc;
 }
 
+/* Single-copy direct-to-DMA BSD cellular TX (requires g_ipa_tx_lock held) */
+static int
+ipa_pdp_send_mbuf_locked(uint8_t mux_id, mbuf_t packet, size_t length)
+{
+	if (!g_ipa.initialized || g_ipa.tx_quiescing ||
+	    g_ipa.state != HAKIOS_IPA_STATE_DATA_READY || !g_ipa.wan_chans_up) {
+		g_ipa.stats.tx_drops++;
+		return ENETDOWN;
+	}
+	if (mux_id < HAKIOS_IPA_MUX_MIN || mux_id > HAKIOS_IPA_MUX_MAX || packet == NULL) {
+		g_ipa.stats.tx_drops++;
+		return EINVAL;
+	}
+	const struct ipa_pdp_ctx *pdp = &g_ipa.pdp[mux_id - 1u];
+	if (length > pdp->mtu) {
+		g_ipa.stats.tx_drops++;
+		return EMSGSIZE;
+	}
+	size_t hdr_len = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5 ||
+	    (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V4 && g_ipa.ul_csum)) ? 8u : 4u;
+	uint8_t pad = (g_ipa.qmap_mode == HAKIOS_QMAP_MODE_V5) ? 0u : (uint8_t)((4u - (length & 3u)) & 3u);
+	if (hdr_len + length + pad > HAKIOS_IPA_TX_BUF_SIZE) {
+		g_ipa.stats.tx_drops++;
+		return EMSGSIZE;
+	}
+	struct ipa_gsi_chan *tx = &g_ipa.chans[IPA_CHAN_MODEM_TX];
+	if (!tx->started || g_ipa.modem_tx_pool.va == NULL) {
+		g_ipa.stats.tx_drops++;
+		return ENETDOWN;
+	}
+	int slot = -1;
+	for (uint32_t i = 0; i < IPA_MODEM_TX_SLOTS; i++) {
+		uint32_t idx = (g_ipa.tx_slot_cursor + i) % IPA_MODEM_TX_SLOTS;
+		if (!g_ipa.tx_slot_busy[idx]) {
+			slot = (int)idx;
+			g_ipa.tx_slot_cursor = (uint16_t)((idx + 1u) % IPA_MODEM_TX_SLOTS);
+			break;
+		}
+	}
+	if (slot < 0) {
+		g_ipa.stats.tx_drops++;
+		return ENOBUFS;
+	}
+	uint8_t *dst = (uint8_t *)g_ipa.modem_tx_pool.va + (size_t)slot * HAKIOS_IPA_TX_BUF_SIZE;
+	uint32_t iova = g_ipa.modem_tx_pool.iova + (uint32_t)slot * HAKIOS_IPA_TX_BUF_SIZE;
+	/* Single copy directly from XNU mbuf chain into SMMU-mapped DMA TX slot */
+	if (mbuf_copydata(packet, 0, length, dst + hdr_len) != 0) {
+		g_ipa.stats.tx_drops++;
+		return EIO;
+	}
+	uint8_t ip_ver = qmap_ip_version(dst + hdr_len, length);
+	if (ip_ver == 0u || (ip_ver == 4u && !pdp->v4_up) || (ip_ver == 6u && !pdp->v6_up)) {
+		g_ipa.stats.tx_drops++;
+		return ENETDOWN;
+	}
+	size_t wr_hdr = 0u, frame_len = 0u;
+	uint8_t wr_pad = 0u;
+	int rc = ipa_qmap_write_ul_hdr(g_ipa.qmap_mode, g_ipa.ul_csum, mux_id,
+	    dst + hdr_len, length, dst, HAKIOS_IPA_TX_BUF_SIZE, &wr_hdr, &wr_pad, &frame_len);
+	if (rc != 0 || wr_hdr != hdr_len) {
+		g_ipa.stats.tx_drops++;
+		return (rc != 0) ? rc : EINVAL;
+	}
+	if (wr_pad > 0u) {
+		memset(dst + hdr_len + length, 0, wr_pad);
+	}
+	ipa_dma_sync(dst, frame_len, true);
+	rc = gsi_post_tre(tx, iova, (uint16_t)frame_len,
+	    HAKIOS_GSI_TRE_TYPE_XFER, HAKIOS_GSI_TRE_FLAG_IEOT, true);
+	if (rc != 0) {
+		g_ipa.stats.tx_drops++;
+		return rc;
+	}
+	g_ipa.tx_slot_busy[slot] = 1u;
+	__atomic_fetch_add(&g_ipa.stats.tx_pkts, 1u, __ATOMIC_RELAXED);
+	g_ipa.stats.tx_bytes += (uint32_t)length;
+	g_ipa.stats.pdp_tx_pkts[mux_id - 1u]++;
+	g_ipa.stats.pdp_tx_bytes[mux_id - 1u] += (uint32_t)length;
+	return 0;
+}
+
 static errno_t
 ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 {
@@ -3670,9 +3814,7 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 			}
 		}
 		ipa_tx_lock();
-		if (mbuf_copydata(packet, 0, length, g_ipa.tx_scratch) == 0) {
-			rc = ipa_data_send_locked(pdp->mux_id, g_ipa.tx_scratch, length);
-		}
+		rc = ipa_pdp_send_mbuf_locked(pdp->mux_id, packet, length);
 		ipa_tx_unlock();
 	}
 	if (rc == 0) {
@@ -3686,6 +3828,11 @@ ipa_pdp_output(ifnet_t ifp, mbuf_t packet)
 		ipa_notify_tx_wake_unlocked();
 	} else {
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
+		/* Upstream 3cbfd627 class anti-stall: wake poll loop immediately on ENOBUFS to reclaim TX slots */
+		if (rc == ENOBUFS) {
+			__atomic_fetch_add(&g_ipa.tx_enobufs_wakes, 1u, __ATOMIC_RELAXED);
+			ipa_notify_tx_wake_unlocked();
+		}
 	}
 	mbuf_freem(packet);
 	return 0;
@@ -3854,6 +4001,7 @@ struct ipa_rx_host_node {
 	uint8_t                  mux_id;
 	uint8_t                  ip_ver;
 	bool                     csum_valid;
+	bool                     from_cache;
 	size_t                   len;
 	uint8_t                  data[];
 };
@@ -3866,13 +4014,78 @@ struct ipa_rx_batch {
 };
 
 static void
+ipa_rx_mbuf_cache_refill_unlocked(void)
+{
+	if (!g_ipa.initialized || __atomic_load_n(&g_ipa.tx_quiescing, __ATOMIC_ACQUIRE) ||
+	    !g_ipa.wan_chans_up || g_ipa.state != HAKIOS_IPA_STATE_DATA_READY) {
+		return;
+	}
+	uint32_t cur = __atomic_load_n(&g_ipa.rx_mbuf_cache_cnt, __ATOMIC_ACQUIRE);
+	if (cur >= IPA_RX_MBUF_CACHE_CAP) {
+		return;
+	}
+	uint32_t need = IPA_RX_MBUF_CACHE_CAP - cur;
+	void *fresh[IPA_RX_MBUF_CACHE_CAP];
+	uint32_t nfresh = 0u;
+	size_t node_sz = sizeof(struct ipa_rx_host_node) + HAKIOS_IPA_TX_BUF_SIZE;
+	for (uint32_t i = 0u; i < need; i++) {
+		void *p = malloc(node_sz);
+		if (p == NULL) {
+			break;
+		}
+		fresh[nfresh++] = p;
+	}
+	if (nfresh == 0u) {
+		return;
+	}
+	ipa_rx_lock();
+	uint32_t stored = 0u;
+	if (g_ipa.initialized && !g_ipa.tx_quiescing && g_ipa.wan_chans_up &&
+	    g_ipa.state == HAKIOS_IPA_STATE_DATA_READY) {
+		while (stored < nfresh && g_ipa.rx_mbuf_cache_cnt < IPA_RX_MBUF_CACHE_CAP) {
+			g_ipa.rx_mbuf_cache[g_ipa.rx_mbuf_cache_cnt++] = fresh[stored++];
+		}
+	}
+	ipa_rx_unlock();
+	for (uint32_t i = stored; i < nfresh; i++) {
+		free(fresh[i]);
+	}
+}
+
+static void
+ipa_rx_mbuf_cache_drain_unlocked(void)
+{
+	void *stale[IPA_RX_MBUF_CACHE_CAP];
+	uint32_t nstale = 0u;
+	ipa_rx_lock();
+	while (g_ipa.rx_mbuf_cache_cnt > 0u) {
+		stale[nstale++] = g_ipa.rx_mbuf_cache[--g_ipa.rx_mbuf_cache_cnt];
+		g_ipa.rx_mbuf_cache[g_ipa.rx_mbuf_cache_cnt] = NULL;
+	}
+	ipa_rx_unlock();
+	for (uint32_t i = 0u; i < nstale; i++) {
+		free(stale[i]);
+	}
+}
+
+static void
 ipa_rx_batch_enqueue_locked(struct ipa_rx_batch *batch, uint8_t mux_id, uint8_t ip_ver,
     const uint8_t *pkt, size_t len, bool csum_valid)
 {
 	if (batch == NULL || g_ipa.rx_cb == NULL || pkt == NULL || len == 0u) {
 		return;
 	}
-	struct ipa_rx_host_node *node = (struct ipa_rx_host_node *)malloc(sizeof(*node) + len);
+	struct ipa_rx_host_node *node = NULL;
+	bool from_cache = false;
+	if (len <= HAKIOS_IPA_TX_BUF_SIZE && g_ipa.rx_mbuf_cache_cnt > 0u) {
+		node = (struct ipa_rx_host_node *)g_ipa.rx_mbuf_cache[--g_ipa.rx_mbuf_cache_cnt];
+		g_ipa.rx_mbuf_cache[g_ipa.rx_mbuf_cache_cnt] = NULL;
+		from_cache = true;
+		g_ipa.rx_mbuf_cache_hits++;
+	} else {
+		node = (struct ipa_rx_host_node *)malloc(sizeof(*node) + len);
+		g_ipa.rx_mbuf_cache_misses++;
+	}
 	if (node == NULL) {
 		return;
 	}
@@ -3880,6 +4093,7 @@ ipa_rx_batch_enqueue_locked(struct ipa_rx_batch *batch, uint8_t mux_id, uint8_t 
 	node->mux_id = mux_id;
 	node->ip_ver = ip_ver;
 	node->csum_valid = csum_valid;
+	node->from_cache = from_cache;
 	node->len = len;
 	memcpy(node->data, pkt, len);
 	if (batch->tail != NULL) {
@@ -3911,6 +4125,7 @@ ipa_rx_batch_flush_unlocked(struct ipa_rx_batch *batch)
 		free(n);
 		n = next;
 	}
+	ipa_rx_mbuf_cache_refill_unlocked();
 }
 #else
 struct ipa_rx_batch {
@@ -3924,6 +4139,65 @@ struct ipa_rx_batch {
 };
 
 static void
+ipa_rx_mbuf_cache_refill_unlocked(void)
+{
+	if (!g_ipa.initialized || __atomic_load_n(&g_ipa.tx_quiescing, __ATOMIC_ACQUIRE) ||
+	    !g_ipa.wan_chans_up || g_ipa.state != HAKIOS_IPA_STATE_DATA_READY) {
+		return;
+	}
+	uint32_t cur = __atomic_load_n(&g_ipa.rx_mbuf_cache_cnt, __ATOMIC_ACQUIRE);
+	if (cur >= IPA_RX_MBUF_CACHE_CAP) {
+		return;
+	}
+	uint32_t need = IPA_RX_MBUF_CACHE_CAP - cur;
+	mbuf_t fresh[IPA_RX_MBUF_CACHE_CAP];
+	uint32_t nfresh = 0u;
+	for (uint32_t i = 0u; i < need; i++) {
+		unsigned int chunks = 1u;
+		mbuf_t m = NULL;
+		if (mbuf_allocpacket(MBUF_DONTWAIT, HAKIOS_IPA_TX_BUF_SIZE, &chunks, &m) != 0 || m == NULL) {
+			break;
+		}
+		if (mbuf_next(m) != NULL || mbuf_maxlen(m) < HAKIOS_IPA_TX_BUF_SIZE) {
+			mbuf_freem(m);
+			break;
+		}
+		fresh[nfresh++] = m;
+	}
+	if (nfresh == 0u) {
+		return;
+	}
+	ipa_rx_lock();
+	uint32_t stored = 0u;
+	if (g_ipa.initialized && !g_ipa.tx_quiescing && g_ipa.wan_chans_up &&
+	    g_ipa.state == HAKIOS_IPA_STATE_DATA_READY) {
+		while (stored < nfresh && g_ipa.rx_mbuf_cache_cnt < IPA_RX_MBUF_CACHE_CAP) {
+			g_ipa.rx_mbuf_cache[g_ipa.rx_mbuf_cache_cnt++] = fresh[stored++];
+		}
+	}
+	ipa_rx_unlock();
+	for (uint32_t i = stored; i < nfresh; i++) {
+		mbuf_freem(fresh[i]);
+	}
+}
+
+static void
+ipa_rx_mbuf_cache_drain_unlocked(void)
+{
+	mbuf_t stale[IPA_RX_MBUF_CACHE_CAP];
+	uint32_t nstale = 0u;
+	ipa_rx_lock();
+	while (g_ipa.rx_mbuf_cache_cnt > 0u) {
+		stale[nstale++] = g_ipa.rx_mbuf_cache[--g_ipa.rx_mbuf_cache_cnt];
+		g_ipa.rx_mbuf_cache[g_ipa.rx_mbuf_cache_cnt] = NULL;
+	}
+	ipa_rx_unlock();
+	for (uint32_t i = 0u; i < nstale; i++) {
+		mbuf_freem(stale[i]);
+	}
+}
+
+static void
 ipa_rx_batch_enqueue_locked(struct ipa_rx_batch *batch, uint8_t mux_id, __unused uint8_t ip_ver,
     const uint8_t *pkt, size_t len, __unused bool csum_valid)
 {
@@ -3935,14 +4209,28 @@ ipa_rx_batch_enqueue_locked(struct ipa_rx_batch *batch, uint8_t mux_id, __unused
 	if (ifp == NULL || len < 20u || len > HAKIOS_IPA_RX_BUF_SIZE) {
 		return;
 	}
-	unsigned int chunks = 1u;
 	mbuf_t m = NULL;
-	if (mbuf_allocpacket(MBUF_DONTWAIT, len, &chunks, &m) != 0 || m == NULL) {
-		return;
-	}
-	if (mbuf_copyback(m, 0, len, pkt, MBUF_DONTWAIT) != 0) {
-		mbuf_freem(m);
-		return;
+	if (len <= HAKIOS_IPA_TX_BUF_SIZE && g_ipa.rx_mbuf_cache_cnt > 0u) {
+		m = g_ipa.rx_mbuf_cache[--g_ipa.rx_mbuf_cache_cnt];
+		g_ipa.rx_mbuf_cache[g_ipa.rx_mbuf_cache_cnt] = NULL;
+		g_ipa.rx_mbuf_cache_hits++;
+		memcpy(mbuf_data(m), pkt, len);
+		mbuf_setlen(m, len);
+		mbuf_pkthdr_setlen(m, len);
+	} else {
+		unsigned int chunks = 1u;
+		g_ipa.rx_mbuf_cache_misses++;
+		if (mbuf_allocpacket(MBUF_DONTWAIT, len, &chunks, &m) != 0 || m == NULL) {
+			return;
+		}
+		if (mbuf_next(m) == NULL && mbuf_maxlen(m) >= len) {
+			memcpy(mbuf_data(m), pkt, len);
+			mbuf_setlen(m, len);
+			mbuf_pkthdr_setlen(m, len);
+		} else if (mbuf_copyback(m, 0, len, pkt, MBUF_DONTWAIT) != 0) {
+			mbuf_freem(m);
+			return;
+		}
 	}
 	mbuf_pkthdr_setrcvif(m, ifp);
 	mbuf_setnextpkt(m, NULL);
@@ -3999,6 +4287,7 @@ ipa_rx_batch_flush_unlocked(struct ipa_rx_batch *batch)
 		st.bytes_in = batch->bytes[i];
 		(void)ifnet_input(ifp, head, &st);
 	}
+	ipa_rx_mbuf_cache_refill_unlocked();
 }
 #endif
 
@@ -4035,6 +4324,9 @@ ipa_dispatch_rx_packet(void *ctx, uint8_t mux_id, uint8_t ip_ver,
 		uint64_t t_now = ipa_now_ms();
 		if (t_now != 0ULL) {
 			uint64_t prev_ms = __atomic_exchange_n(&g_ipa.pdp1_rx_last_ms, t_now, __ATOMIC_ACQ_REL);
+			/* VoLTE pdp_ip1 active traffic immediately disengages bulk IRQ coalescing (<1 ms latency) */
+			g_ipa.gsi_irq_coalesce_streak = 0u;
+			__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
 			if (prev_ms != 0ULL && t_now >= prev_ms) {
 				uint64_t dt = t_now - prev_ms;
 				if (dt <= IPA_PDP1_GAP_ACTIVE_MAX_MS) {
@@ -4077,24 +4369,37 @@ ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx, struct ipa_rx_batch
 			ipa_tx_unlock();
 			return 0u;
 		}
-		while (gsi_pop_event(c, &ev)) {
+		uint32_t ev_pending_db = 0u;
+		while (count < IPA_POLL_EV_BUDGET && gsi_pop_event_ex(c, &ev, false)) {
 			count++;
+			ev_pending_db++;
 			uint64_t base = g_ipa.modem_tx_pool.iova;
 			if (ev.xfer_ptr < c->tre_ring.iova ||
 			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
 			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
 				g_ipa.stats.tx_drops++;
-				continue;
-			}
-			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
-			    HAKIOS_GSI_RING_ELEM_SIZE);
-			const struct hakios_gsi_tre *tre =
-			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
-			if (tre->addr >= base && tre->addr < base + g_ipa.modem_tx_pool.size) {
-				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_TX_BUF_SIZE);
-				if (slot < IPA_MODEM_TX_SLOTS) {
-					g_ipa.tx_slot_busy[slot] = 0u;
+			} else {
+				uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+				    HAKIOS_GSI_RING_ELEM_SIZE);
+				const struct hakios_gsi_tre *tre =
+				    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+				if (tre->addr >= base && tre->addr < base + g_ipa.modem_tx_pool.size) {
+					uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_TX_BUF_SIZE);
+					if (slot < IPA_MODEM_TX_SLOTS) {
+						g_ipa.tx_slot_busy[slot] = 0u;
+					}
 				}
+			}
+			if (ev_pending_db >= IPA_DB_BATCH_STRIDE) {
+				gsi_ring_ev_db(c);
+				g_ipa.db_batched_saved += (ev_pending_db - 1u);
+				ev_pending_db = 0u;
+			}
+		}
+		if (ev_pending_db > 0u) {
+			gsi_ring_ev_db(c);
+			if (ev_pending_db > 1u) {
+				g_ipa.db_batched_saved += (ev_pending_db - 1u);
 			}
 		}
 		ipa_tx_unlock();
@@ -4104,59 +4409,64 @@ ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx, struct ipa_rx_batch
 	if (!c->started || c->tre_ring.va == NULL) {
 		return 0u;
 	}
-	while (gsi_pop_event(c, &ev)) {
+	uint32_t ev_pending_db = 0u;
+	uint32_t ch_pending_db = 0u;
+	while (count < IPA_POLL_EV_BUDGET && gsi_pop_event_ex(c, &ev, false)) {
 		count++;
+		ev_pending_db++;
 		if (idx == IPA_CHAN_MODEM_RX && g_ipa.modem_rx_pool.va != NULL) {
 			uint64_t base = g_ipa.modem_rx_pool.iova;
 			if (ev.xfer_ptr < c->tre_ring.iova ||
 			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
 			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
 				g_ipa.stats.rx_drops++;
-				continue;
-			}
-			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
-			    HAKIOS_GSI_RING_ELEM_SIZE);
-			const struct hakios_gsi_tre *tre =
-			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
-			if (tre->addr >= base && tre->addr < base + g_ipa.modem_rx_pool.size) {
-				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_RX_BUF_SIZE);
-				if (slot < IPA_MODEM_RX_SLOTS) {
-					uint8_t *buf = (uint8_t *)g_ipa.modem_rx_pool.va +
-					    (size_t)slot * HAKIOS_IPA_RX_BUF_SIZE;
-					size_t rx_len = ev.len;
-					if (rx_len > HAKIOS_IPA_RX_BUF_SIZE) {
-						rx_len = HAKIOS_IPA_RX_BUF_SIZE;
-					}
-					if (rx_len > 0u) {
-						ipa_dma_sync(buf, rx_len, false);
-						uint32_t ctrl_n = 0u, drops = 0u;
-						(void)hakios_qmap_decap(g_ipa.qmap_mode, g_ipa.dl_csum,
-						    buf, rx_len, ipa_dispatch_rx_packet, rx_batch,
-						    &ctrl_n, &drops);
-						g_ipa.stats.qmap_ctrl_rx += ctrl_n;
-						g_ipa.stats.rx_drops += drops;
-						if (drops > 0u && g_ipa.rx_drop_log_cnt < 8u) {
-							g_ipa.rx_drop_log_cnt++;
-							uint8_t h[16];
-							memset(h, 0, sizeof(h));
-							size_t hn = rx_len < 16u ? rx_len : 16u;
-							memcpy(h, buf, hn);
-							char dbuf[160];
-							(void)snprintf(dbuf, sizeof(dbuf),
-							    "rx_drop(qmap): len=%zu drops=%u head=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
-							    rx_len, drops,
-							    h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
-							    h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
-							ipa_log(dbuf);
+			} else {
+				uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+				    HAKIOS_GSI_RING_ELEM_SIZE);
+				const struct hakios_gsi_tre *tre =
+				    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+				if (tre->addr >= base && tre->addr < base + g_ipa.modem_rx_pool.size) {
+					uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_RX_BUF_SIZE);
+					if (slot < IPA_MODEM_RX_SLOTS) {
+						uint8_t *buf = (uint8_t *)g_ipa.modem_rx_pool.va +
+						    (size_t)slot * HAKIOS_IPA_RX_BUF_SIZE;
+						size_t rx_len = ev.len;
+						if (rx_len > HAKIOS_IPA_RX_BUF_SIZE) {
+							rx_len = HAKIOS_IPA_RX_BUF_SIZE;
 						}
-						if (ctrl_n > 0u) {
-							ipa_handle_qmap_ctrl_replies(buf, rx_len);
+						if (rx_len > 0u) {
+							ipa_dma_sync(buf, rx_len, false);
+							uint32_t ctrl_n = 0u, drops = 0u;
+							(void)hakios_qmap_decap(g_ipa.qmap_mode, g_ipa.dl_csum,
+							    buf, rx_len, ipa_dispatch_rx_packet, rx_batch,
+							    &ctrl_n, &drops);
+							g_ipa.stats.qmap_ctrl_rx += ctrl_n;
+							g_ipa.stats.rx_drops += drops;
+							if (drops > 0u && g_ipa.rx_drop_log_cnt < 8u) {
+								g_ipa.rx_drop_log_cnt++;
+								uint8_t h[16];
+								memset(h, 0, sizeof(h));
+								size_t hn = rx_len < 16u ? rx_len : 16u;
+								memcpy(h, buf, hn);
+								char dbuf[160];
+								(void)snprintf(dbuf, sizeof(dbuf),
+								    "rx_drop(qmap): len=%zu drops=%u head=%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+								    rx_len, drops,
+								    h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+								    h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+								ipa_log(dbuf);
+							}
+							if (ctrl_n > 0u) {
+								ipa_handle_qmap_ctrl_replies(buf, rx_len);
+							}
+						}
+						/* Recycle buffer back to AP_MODEM_RX with batched CH_DOORBELL */
+						if (gsi_post_tre(c, base + (uint64_t)slot * HAKIOS_IPA_RX_BUF_SIZE,
+						    (uint16_t)HAKIOS_IPA_RX_BUF_SIZE, HAKIOS_GSI_TRE_TYPE_XFER,
+						    HAKIOS_GSI_TRE_FLAG_IEOT, false) == 0) {
+							ch_pending_db++;
 						}
 					}
-					/* Recycle buffer back to AP_MODEM_RX */
-					(void)gsi_post_tre(c, base + (uint64_t)slot * HAKIOS_IPA_RX_BUF_SIZE,
-					    (uint16_t)HAKIOS_IPA_RX_BUF_SIZE, HAKIOS_GSI_TRE_TYPE_XFER,
-					    HAKIOS_GSI_TRE_FLAG_IEOT, true);
 				}
 			}
 		} else if (idx == IPA_CHAN_LAN_RX && g_ipa.lan_rx_pool.va != NULL) {
@@ -4165,20 +4475,44 @@ ipa_drain_channel_events_rx_locked(enum ipa_ap_chan_idx idx, struct ipa_rx_batch
 			    ev.xfer_ptr >= c->tre_ring.iova + c->tre_ring.size ||
 			    ((ev.xfer_ptr - c->tre_ring.iova) % HAKIOS_GSI_RING_ELEM_SIZE) != 0ULL) {
 				g_ipa.stats.rx_drops++;
-				continue;
-			}
-			uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
-			    HAKIOS_GSI_RING_ELEM_SIZE);
-			const struct hakios_gsi_tre *tre =
-			    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
-			if (tre->addr >= base && tre->addr < base + g_ipa.lan_rx_pool.size) {
-				uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_RX_BUF_SIZE);
-				if (slot < IPA_LAN_RX_SLOTS) {
-					(void)gsi_post_tre(c, base + (uint64_t)slot * HAKIOS_IPA_RX_BUF_SIZE,
-					    (uint16_t)HAKIOS_IPA_RX_BUF_SIZE, HAKIOS_GSI_TRE_TYPE_XFER,
-					    HAKIOS_GSI_TRE_FLAG_IEOT, true);
+			} else {
+				uint32_t tre_idx = (uint32_t)((ev.xfer_ptr - c->tre_ring.iova) /
+				    HAKIOS_GSI_RING_ELEM_SIZE);
+				const struct hakios_gsi_tre *tre =
+				    &((const struct hakios_gsi_tre *)c->tre_ring.va)[tre_idx];
+				if (tre->addr >= base && tre->addr < base + g_ipa.lan_rx_pool.size) {
+					uint32_t slot = (uint32_t)((tre->addr - base) / HAKIOS_IPA_RX_BUF_SIZE);
+					if (slot < IPA_LAN_RX_SLOTS) {
+						if (gsi_post_tre(c, base + (uint64_t)slot * HAKIOS_IPA_RX_BUF_SIZE,
+						    (uint16_t)HAKIOS_IPA_RX_BUF_SIZE, HAKIOS_GSI_TRE_TYPE_XFER,
+						    HAKIOS_GSI_TRE_FLAG_IEOT, false) == 0) {
+							ch_pending_db++;
+						}
+					}
 				}
 			}
+		}
+		if (ev_pending_db >= IPA_DB_BATCH_STRIDE) {
+			gsi_ring_ev_db(c);
+			g_ipa.db_batched_saved += (ev_pending_db - 1u);
+			ev_pending_db = 0u;
+		}
+		if (ch_pending_db >= IPA_DB_BATCH_STRIDE) {
+			gsi_ring_ch_db(c);
+			g_ipa.db_batched_saved += (ch_pending_db - 1u);
+			ch_pending_db = 0u;
+		}
+	}
+	if (ev_pending_db > 0u) {
+		gsi_ring_ev_db(c);
+		if (ev_pending_db > 1u) {
+			g_ipa.db_batched_saved += (ev_pending_db - 1u);
+		}
+	}
+	if (ch_pending_db > 0u) {
+		gsi_ring_ch_db(c);
+		if (ch_pending_db > 1u) {
+			g_ipa.db_batched_saved += (ch_pending_db - 1u);
 		}
 	}
 	if (idx == IPA_CHAN_MODEM_RX && count > g_ipa.stats.rx_ev_max_batch) {
@@ -4333,6 +4667,7 @@ hakios_ipa_init(const struct hakios_ipa_ops *ops, void *ops_ctx)
 		g_ipa.qmap_mode = HAKIOS_QMAP_MODE_V5;
 		g_ipa.ul_csum = false;
 		g_ipa.dl_csum = false;
+		g_ipa.gsi_irq_coalesce_en = 1u;
 		g_ipa.iova_cursor = HAKIOS_IPA_IOVA_BASE;
 		g_ipa.smmu_smr[0] = 0xFFFFFFFFu;
 		g_ipa.smmu_smr[1] = 0xFFFFFFFFu;
@@ -4615,8 +4950,9 @@ hakios_ipa_on_smp2p_clock_query(bool asserted)
 	if (!g_ipa.initialized || g_ipa.ops.smp2p_set_clk == NULL) {
 		return;
 	}
-	bool clk_on = (g_ipa.state >= HAKIOS_IPA_STATE_HW_UP &&
-	    g_ipa.state != HAKIOS_IPA_STATE_QUIESCED);
+	bool clk_on = !__atomic_load_n(&g_ipa.tx_quiescing, __ATOMIC_ACQUIRE) &&
+	    g_ipa.state >= HAKIOS_IPA_STATE_HW_UP &&
+	    g_ipa.state != HAKIOS_IPA_STATE_QUIESCED;
 	g_ipa.ops.smp2p_set_clk(g_ipa.ops_ctx, true, clk_on);
 }
 
@@ -4736,6 +5072,9 @@ hakios_ipa_data_send(uint8_t mux_id, const uint8_t *pkt, size_t len)
 			}
 		}
 		ipa_notify_tx_wake_unlocked();
+	} else if (rc == ENOBUFS) {
+		__atomic_fetch_add(&g_ipa.tx_enobufs_wakes, 1u, __ATOMIC_RELAXED);
+		ipa_notify_tx_wake_unlocked();
 	}
 	return rc;
 }
@@ -4785,6 +5124,70 @@ hakios_ipa_set_rx_irq_wake_cb(hakios_ipa_wake_fn cb, void *ctx)
 	}
 }
 
+static inline bool
+ipa_volte_pdp1_active_now(uint64_t now)
+{
+	uint64_t last = __atomic_load_n(&g_ipa.pdp1_rx_last_ms, __ATOMIC_ACQUIRE);
+	return (last != 0ULL && now >= last && (now - last) < IPA_COALESCE_VOLTE_GUARD_MS);
+}
+
+static inline bool
+ipa_coalesce_holdoff_active(bool count_skip)
+{
+	if (__atomic_load_n(&g_ipa.gsi_irq_coalesce_en, __ATOMIC_ACQUIRE) == 0u) {
+		return false;
+	}
+	uint64_t until = __atomic_load_n(&g_ipa.gsi_irq_coalesce_until_ms, __ATOMIC_ACQUIRE);
+	if (until == 0ULL) {
+		return false;
+	}
+	uint64_t now = ipa_now_ms();
+	if (now == 0ULL || now >= until || ipa_volte_pdp1_active_now(now)) {
+		__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
+		return false;
+	}
+	if (count_skip) {
+		__atomic_fetch_add(&g_ipa.gsi_irq_coalesce_skips, 1u, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+static inline void
+ipa_coalesce_note_poll_locked(uint32_t drained_events)
+{
+	if (__atomic_load_n(&g_ipa.gsi_irq_coalesce_en, __ATOMIC_ACQUIRE) == 0u) {
+		g_ipa.gsi_irq_coalesce_streak = 0u;
+		__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
+		return;
+	}
+	uint64_t now = ipa_now_ms();
+	if (now == 0ULL || ipa_volte_pdp1_active_now(now)) {
+		g_ipa.gsi_irq_coalesce_streak = 0u;
+		__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
+		return;
+	}
+	if (drained_events >= IPA_COALESCE_BURST_EVENTS) {
+		if (g_ipa.gsi_irq_coalesce_last_ms != 0ULL &&
+		    now >= g_ipa.gsi_irq_coalesce_last_ms &&
+		    (now - g_ipa.gsi_irq_coalesce_last_ms) <= IPA_COALESCE_GAP_MAX_MS) {
+			if (g_ipa.gsi_irq_coalesce_streak < 255u) {
+				g_ipa.gsi_irq_coalesce_streak++;
+			}
+		} else {
+			g_ipa.gsi_irq_coalesce_streak = 1u;
+		}
+		g_ipa.gsi_irq_coalesce_last_ms = now;
+		if (g_ipa.gsi_irq_coalesce_streak >= IPA_COALESCE_STREAK_MIN) {
+			__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms,
+			    now + IPA_COALESCE_HOLDOFF_MS, __ATOMIC_RELEASE);
+		}
+	} else if (g_ipa.gsi_irq_coalesce_last_ms != 0ULL &&
+	    now >= g_ipa.gsi_irq_coalesce_last_ms &&
+	    (now - g_ipa.gsi_irq_coalesce_last_ms) > IPA_COALESCE_GAP_MAX_MS) {
+		g_ipa.gsi_irq_coalesce_streak = 0u;
+	}
+}
+
 bool
 hakios_ipa_gsi_irq_is_ready(void)
 {
@@ -4793,7 +5196,8 @@ hakios_ipa_gsi_irq_is_ready(void)
 	    g_ipa.wan_chans_up &&
 	    g_ipa.state == HAKIOS_IPA_STATE_DATA_READY &&
 	    __atomic_load_n(&g_ipa.gsi_irq_attached, __ATOMIC_ACQUIRE) != 0u &&
-	    __atomic_load_n(&g_ipa.gsi_irq_storm, __ATOMIC_ACQUIRE) == 0u;
+	    __atomic_load_n(&g_ipa.gsi_irq_storm, __ATOMIC_ACQUIRE) == 0u &&
+	    !ipa_coalesce_holdoff_active(true);
 }
 
 bool
@@ -5051,6 +5455,7 @@ hakios_ipa_poll(void)
 	if (ieob != 0u) {
 		ipa_wr32(HAKIOS_IPA_SPACE_GSI, HAKIOS_GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
 	}
+	ipa_coalesce_note_poll_locked(total);
 	bool uc_just_ready = false;
 	uint32_t uc_word = 0u;
 	if (!g_ipa.uc_ready) {
@@ -5443,6 +5848,10 @@ hakios_ipa_quiesce(bool full_shutdown)
 	if (full_shutdown) {
 		ipa_gsi_irq_detach_internal();
 	}
+	/* Bounded wait (<= 5 ms) for any in-flight CPU hard-IRQ top-half to exit before HW teardown */
+	for (uint32_t w = 0u; w < 500u && __atomic_load_n(&g_ipa.gsi_irq_in_isr, __ATOMIC_ACQUIRE) != 0u; w++) {
+		ipa_udelay(10u);
+	}
 
 	/*
 	 * Quiesce barrier (lock order: g_ipa_rx_lock -> g_ipa_tx_lock):
@@ -5455,8 +5864,11 @@ hakios_ipa_quiesce(bool full_shutdown)
 	bool had_wan = g_ipa.wan_chans_up;
 	bool was_hw_up = (g_ipa.state >= HAKIOS_IPA_STATE_HW_UP &&
 	    g_ipa.state != HAKIOS_IPA_STATE_QUIESCED);
-	g_ipa.tx_quiescing = true;
+	__atomic_store_n(&g_ipa.tx_quiescing, true, __ATOMIC_RELEASE);
 	g_ipa.wan_chans_up = false;
+	g_ipa.gsi_irq_coalesce_streak = 0u;
+	g_ipa.gsi_irq_coalesce_last_ms = 0ULL;
+	__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
 	if (full_shutdown) {
 		g_ipa.state = HAKIOS_IPA_STATE_QUIESCED;
 		for (uint32_t i = 0; i < HAKIOS_IPA_PDP_MAX; i++) {
@@ -5468,6 +5880,9 @@ hakios_ipa_quiesce(bool full_shutdown)
 	}
 	ipa_tx_unlock();
 	ipa_rx_unlock();
+
+	/* Release pre-allocated RX mbuf cache strictly outside locks (zero leaks across SSR/sleep) */
+	ipa_rx_mbuf_cache_drain_unlocked();
 
 	/*
 	 * SSR BEFORE_SHUTDOWN sequence (matches stock NX789J ipam.ko & Linux ipa_modem.c):
@@ -5732,12 +6147,18 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	hakios_ipa_get_stats(&st);
 	uint32_t gsi_un = __atomic_load_n(&g_ipa.gsi_irq_unarmed_cnt, __ATOMIC_RELAXED);
 	uint32_t gsi_rec = __atomic_load_n(&g_ipa.gsi_irq_recover_cnt, __ATOMIC_RELAXED);
+	uint32_t db_sav = __atomic_load_n(&g_ipa.db_batched_saved, __ATOMIC_RELAXED);
+	uint32_t mc_hit = __atomic_load_n(&g_ipa.rx_mbuf_cache_hits, __ATOMIC_RELAXED);
+	uint32_t mc_mis = __atomic_load_n(&g_ipa.rx_mbuf_cache_misses, __ATOMIC_RELAXED);
+	uint32_t c_skip = __atomic_load_n(&g_ipa.gsi_irq_coalesce_skips, __ATOMIC_RELAXED);
+	uint32_t ew_cnt = __atomic_load_n(&g_ipa.tx_enobufs_wakes, __ATOMIC_RELAXED);
 	int n = snprintf(buf, cap,
 	    "en=%u st=%u ver=0x%x qmap=v%u smmu=%u(cb=%u,pg=%u) uc=%u smp2p=%u "
 	    "qmi(reg=%u,req=%u,rsp=%u,done=%u,ind=%u,fltr=%u) flt(%u/%u) cmd(%u/%u) irq(g=%u,i=%u,err=0x%x) "
 	    "tx(%u/%uB,d=%u) rx(%u/%uB,d=%u) ctrl(%u/%u) pdp(v4=0x%x,v6=0x%x,mtu=%u/%u/%u/%u) "
 	    "pdp1(tx=%u/%uB,rx=%u/%uB) dad=%u "
-	    "gsi_irq(h=%u,a=%u,s=%u,sp=%u,un=%u,rec=%u) rx_mb=%u pdp1_gap(max=%u,g60=%u)",
+	    "gsi_irq(h=%u,a=%u,s=%u,sp=%u,un=%u,rec=%u) rx_mb=%u pdp1_gap(max=%u,g60=%u) "
+	    "w6(db=%u,mc=%u/%u,csk=%u,ew=%u)",
 	    st.enabled, st.state, st.hw_ver, st.qmap_mode,
 	    st.smmu_ready, st.smmu_cb, st.smmu_mapped_pages,
 	    st.uc_ready, st.smp2p_ready,
@@ -5756,7 +6177,8 @@ hakios_ipa_format_stats(char *buf, size_t cap)
 	    st.dad_ns_intercepted,
 	    st.gsi_irq_hard_cnt, st.gsi_irq_attached, st.gsi_irq_storm, st.gsi_irq_spurious_cnt,
 	    gsi_un, gsi_rec,
-	    st.rx_ev_max_batch, st.pdp1_rx_max_gap_ms, st.pdp1_rx_gaps_gt60ms);
+	    st.rx_ev_max_batch, st.pdp1_rx_max_gap_ms, st.pdp1_rx_gaps_gt60ms,
+	    db_sav, mc_hit, mc_mis, c_skip, ew_cnt);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -5784,6 +6206,31 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_stats,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_ipa_stats, "A",
     "SM8750 NX789J IPA v5.5 / GSI v5.5 cellular data plane statistics");
+
+static int
+sysctl_nx789j_ipa_irq_coalesce SYSCTL_HANDLER_ARGS
+{
+	(void)arg1;
+	(void)arg2;
+	int val = (int)__atomic_load_n(&g_ipa.gsi_irq_coalesce_en, __ATOMIC_ACQUIRE);
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (val < 0 || val > 1) {
+		return EINVAL;
+	}
+	__atomic_store_n(&g_ipa.gsi_irq_coalesce_en, (uint32_t)val, __ATOMIC_RELEASE);
+	if (val == 0) {
+		__atomic_store_n(&g_ipa.gsi_irq_coalesce_until_ms, 0ULL, __ATOMIC_RELEASE);
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_ipa_irq_coalesce,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_ipa_irq_coalesce, "I",
+    "SM8750 IPA v5.5 VoLTE-safe adaptive bulk GSI IRQ coalescing (0=off, 1=auto)");
 
 void
 hakios_ipa_boot_init(void)
