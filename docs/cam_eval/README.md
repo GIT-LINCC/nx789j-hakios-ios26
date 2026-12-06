@@ -3,8 +3,8 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (10 deterministic synthetic + CLI + HEIC unit tests)
-- **Companion UDC Spec**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms + SM8750 HTP V79 long-term feasibility appendix)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (12 deterministic synthetic + CLI + HEIC + `--compare` regression diff tests)
+- **Companion UDC Spec**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix)
 
 ---
 
@@ -54,6 +54,19 @@ Manifest schema (supports optional native 1:1 `crop_center` / `crop_corner` over
   ]
 }
 ```
+
+### Automated Wave-over-Wave Regression Diff Mode (`--compare`)
+Compare any two `eval_iq.py --json-out` reports (single-scene or `--manifest` multi-scene) to automatically catch exposure (`|dEV| > 0.35`), shadow WB drift (`|dCb/dCr| > 3.0` or `norm +1.5`), MTF50 sharpness drop (`> 10%`), highlight clip / shadow crush increase (`> +1.0%`), noise increase (`> +0.50`), double-edge ghosting, or parity drop:
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --compare baseline_wave.json candidate_wave.json \
+  --pair W1_v57=W5_v58_wave5 \
+  --fail-on-regression \
+  --md-out diff.md \
+  --json-out diff.json
+```
+- When baseline and candidate each contain a single non-reference sample with different wave labels, `--compare` auto-pairs them without needing `--pair`.
+- Passing `--fail-on-regression` exits with code `2` whenever any gate fails (and `0` on clean pass/warn), enabling automated CI/wave gating.
 
 ---
 

@@ -287,6 +287,140 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(len(rep["scenes"]), 2)
             self.assertIn("Multi-Scene Mean Objective Parity", mout.read_text(encoding="utf-8"))
 
+    def test_11_compare_regression_diff_all_gates(self) -> None:
+        base_sample = {
+            "label": "iOS_v57",
+            "delta_ev_lin_mean": -0.15,
+            "shadow_delta_cb": 1.0,
+            "shadow_delta_cr": -0.5,
+            "shadow_cast_norm": 1.12,
+            "mtf50_center": 0.400,
+            "hl_clip_any_ch_pct": 1.50,
+            "shadow_crush_pct": 0.80,
+            "noise_sigma_y": 1.10,
+            "noise_sigma_y_dark": 1.40,
+            "double_edge_ratio": 0.030,
+            "parity_score_10": 9.10,
+        }
+        base_doc = {"reference": "AndroidStock", "samples": [{"label": "AndroidStock"}, base_sample]}
+
+        # 1) Clean improvement (wave label changed -> auto-paired!)
+        good_sample = dict(base_sample, label="iOS_v58w5", delta_ev_lin_mean=-0.05, mtf50_center=0.440, parity_score_10=9.45)
+        good_doc = {"reference": "AndroidStock", "samples": [{"label": "AndroidStock"}, good_sample]}
+        d_good = iq.compare_reports(base_doc, good_doc)
+        self.assertTrue(d_good["overall_pass"])
+        self.assertEqual(d_good["summary"]["passed"], 1)
+        self.assertEqual(d_good["comparisons"][0]["status"], "PASS")
+        self.assertTrue(any("MTF50" in x for x in d_good["comparisons"][0]["improvements"]))
+
+        # 2) Exposure regression (|dEV| > 0.35 + regression delta)
+        bad_ev = dict(base_sample, label="iOS_bad_ev", delta_ev_lin_mean=-1.40, parity_score_10=7.68)
+        d_ev = iq.compare_reports(base_doc, {"reference": "AndroidStock", "samples": [{"label": "AndroidStock"}, bad_ev]})
+        self.assertFalse(d_ev["overall_pass"])
+        f_ev = d_ev["comparisons"][0]["failures"]
+        self.assertTrue(any(x.startswith("DEV_ABS") for x in f_ev), f_ev)
+        self.assertTrue(any(x.startswith("DEV_REG") for x in f_ev), f_ev)
+        self.assertTrue(any(x.startswith("PARITY_DROP") for x in f_ev), f_ev)
+
+        # 3) Shadow WB drift + MTF50 drop + HLClip jump + Noise jump + Ghost jump
+        bad_all = dict(
+            base_sample,
+            label="iOS_bad_all",
+            shadow_delta_cb=6.5,
+            shadow_delta_cr=-1.5,
+            shadow_cast_norm=6.67,
+            mtf50_center=0.310,
+            hl_clip_any_ch_pct=3.40,
+            shadow_crush_pct=2.50,
+            noise_sigma_y=1.95,
+            double_edge_ratio=0.145,
+            parity_score_10=7.90,
+        )
+        d_all = iq.compare_reports(base_doc, {"reference": "AndroidStock", "samples": [{"label": "AndroidStock"}, bad_all]})
+        self.assertFalse(d_all["overall_pass"])
+        flags = " ".join(d_all["comparisons"][0]["failures"])
+        for expected_tag in ("SHADOW_WB_DRIFT", "MTF50_DROP", "HLCLIP_REG", "CRUSH_REG", "NOISE_REG", "GHOST_REG", "PARITY_DROP"):
+            self.assertIn(expected_tag, flags, f"Missing {expected_tag} in {flags}")
+
+    def test_12_compare_cli_and_multiscene(self) -> None:
+        base_multi = {
+            "scenes": [
+                {
+                    "name": "night_1x",
+                    "reference": "Stock",
+                    "samples": [
+                        {"label": "Stock", "parity_score_10": 10.0},
+                        {
+                            "label": "W1_v57", "delta_ev_lin_mean": -0.20,
+                            "shadow_delta_cb": -1.2, "shadow_delta_cr": -0.5, "shadow_cast_norm": 1.30,
+                            "mtf50_center": 0.400, "hl_clip_any_ch_pct": 1.50, "shadow_crush_pct": 0.80,
+                            "noise_sigma_y": 1.10, "noise_sigma_y_dark": 1.40, "double_edge_ratio": 0.04,
+                            "parity_score_10": 9.05,
+                        },
+                    ],
+                },
+                {
+                    "name": "day_2x",
+                    "reference": "Stock",
+                    "samples": [
+                        {"label": "Stock", "parity_score_10": 10.0},
+                        {
+                            "label": "W1_v57", "delta_ev_lin_mean": -0.10,
+                            "shadow_delta_cb": 0.5, "shadow_delta_cr": 0.2, "shadow_cast_norm": 0.54,
+                            "mtf50_center": 0.420, "hl_clip_any_ch_pct": 0.90, "shadow_crush_pct": 0.30,
+                            "noise_sigma_y": 0.85, "noise_sigma_y_dark": 0.95, "double_edge_ratio": 0.02,
+                            "parity_score_10": 9.40,
+                        },
+                    ],
+                },
+            ]
+        }
+        cand_multi = json.loads(json.dumps(base_multi))
+        # Regress night_1x exposure & sharpness; keep day_2x clean
+        cand_multi["scenes"][0]["samples"][1].update({
+            "label": "W3_v58w3", "delta_ev_lin_mean": -1.35, "mtf50_center": 0.340, "parity_score_10": 7.70
+        })
+        cand_multi["scenes"][1]["samples"][1].update({"label": "W3_v58w3"})
+
+        with tempfile.TemporaryDirectory(prefix="test_cmp_cli_") as td:
+            tdp = pathlib.Path(td)
+            p_b = tdp / "base.json"
+            p_c = tdp / "cand.json"
+            p_j = tdp / "diff.json"
+            p_m = tdp / "diff.md"
+            p_b.write_text(json.dumps(base_multi), encoding="utf-8")
+            p_c.write_text(json.dumps(cand_multi), encoding="utf-8")
+
+            r_fail = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--compare", str(p_b), str(p_c),
+                    "--pair", "W1_v57=W3_v58w3",
+                    "--fail-on-regression",
+                    "--json-out", str(p_j),
+                    "--md-out", str(p_m),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_fail.returncode, 2, r_fail.stdout + r_fail.stderr)
+            dj = json.loads(p_j.read_text(encoding="utf-8"))
+            self.assertFalse(dj["overall_pass"])
+            self.assertEqual(dj["summary"]["compared"], 2)
+            self.assertEqual(dj["summary"]["passed"], 1)
+            self.assertEqual(dj["summary"]["failed"], 1)
+            self.assertIn("DEV_ABS", p_m.read_text(encoding="utf-8"))
+
+            # Clean self-comparison must exit 0 even with --fail-on-regression
+            r_pass = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--compare", str(p_b), str(p_b),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_pass.returncode, 0, r_pass.stdout + r_pass.stderr)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

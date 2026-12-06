@@ -130,12 +130,33 @@ Verified from `libin_display.so` (`global_contrast_raw_cpu_func_metadata` @ `0x7
   - Computes 2-stage smoothed tile CDF LUTs (`tileLut0 -> tileLutSmooth0 -> tileLut -> tileLutSmooth`) blended by `clahe_strength` (`0.5f`) and face-protected via `roi_strength` (`0.0f`), with `min_clip = 0.001f`, `max_clip = 0.99f`.
 - **iOS Porting Note**: For `sid == 2` still photos that run on GPU/CPU ISP (non-M4), applying this perceptual-domain (`gamma=2.2`) tile CLAHE in linear RGB/Bayer before sRGB OETF recovers far more midtone clarity than post-gamma 8-bit stretching, with zero quantization banding.
 
-### 4.2 Stage B TFLite RAW Denoiser (`libtflite_model_denoised_528_528.so`) — OV16A1Q Calibration
-- **Zero-HTP Extraction**: Strip the ELF wrapper starting at `fb_start = 0x898` (`TFL3` magic) to obtain a standard 265-tensor, 113-op **TFLite FLOAT32** FlatBuffer (`INPUT 'args_0' [1, 528, 528, 4]` -> `OUTPUT 'Identity' [1, 528, 528, 4]`, covering a `1056×1056` 2×2 Bayer RAW tile).
+### 4.2 Stage B TFLite RAW Denoiser (`libtflite_model_denoised_{528_528,608_608}.so`) — OV16A1Q Calibration & Verified Bayer Channel Order
+- **Zero-HTP Extraction**: Strip the ELF wrapper starting at `fb_start = 0x898` (`TFL3` magic) to obtain a standard 265-tensor, 113-op **TFLite FLOAT32** FlatBuffer using only 4 ops (`45 CONV_2D`, `43 DEPTHWISE_CONV_2D`, `21 ADD`, `4 TRANSPOSE_CONV`, `4,131,744 B` weights; `INPUT 'args_0' [1, 528|608, 528|608, 4]` -> `OUTPUT 'Identity' [1, 528|608, 528|608, 4]`, residual output `z_hat = z_in + net(z_in)` under Freeman-Tukey `256.0/959.0` VST).
 - **Exact OV16A1Q (`camera_id=1`) Noise Normalization Calibration (`mfnr_network_denoise_config_underdisplay.xml`)**:
   - `black_level = 64`, `white_level = 1023`, `max_analog_iso = 1550`, `tile_grid = 2x2`, `min_net_ratio = 0.9f`, `target_brightness = 1.0f`
   - **Camera Noise Model**: $k_1 = 6.155880 \times 10^{-4}$, $k_2 = 6.329710 \times 10^{-3}$, $s_1 = 2.348675 \times 10^{-7}$, $s_2 = 2.002198 \times 10^{-3}$, $s_3 = 0.1168303$
   - **Network Reference Noise Model**: $k_{1,\text{net}} = 4.897055 \times 10^{-4}$, $k_{2,\text{net}} = 1.507620 \times 10^{-2}$, $s_{1,\text{net}} = 7.910723 \times 10^{-7}$, $s_{2,\text{net}} = 2.898401 \times 10^{-3}$, $s_{3,\text{net}} = -1.223214$, `iso_a = 2000`.
+- **CRITICAL — Mandatory Canonical `RGGB` Channel Reordering (`GBRG -> [2, 3, 0, 1] -> RGGB`)**:
+  - **Triple-verified** via: (1) `libmfnr_network.so::network_preprocess_tile_cpu_func` Halide output buffer literally named `rggb_tile` (`0x19cea0`, `0x19ffc0`) alongside `cfa` (`0x19d020`); (2) `conv_last [4,3,3,16]` weight symmetry (`out[1]` & `out[2]` form the sole correlated Green pair at `cos=+0.375`, and `conv0` peak energy sits on `ch[1]/ch[2]`); and (3) genuine-weight FP32 inference across ALL 4 Bayer permutations at OV16A1Q `ISO=1550`:
+    - **Color-rich synthetic OV16A1Q GBRG (`1056x1056`, Noisy `34.56 dB`)**:
+      - `RGGB_reordered (R, Gr, Gb, B)` (`perm = [2, 3, 0, 1]`): **`41.00 dB (+6.44 dB)`**, `red_RG_err = 0.0083`
+      - `BGGR_reordered (B, Gb, Gr, R)`: `40.73 dB (+6.17 dB)`, `red_RG_err = 0.0126`
+      - `GBRG_native (Gb, B, R, Gr)` (**NO reorder — BUG!**): **`23.98 dB (-10.57 dB, -17.02 dB vs RGGB!)`**, `red_RG_err = 0.2410` (29x color collapse because the network averages `ch[1]=B` and `ch[2]=R` as if they were `Gr`/`Gb`!)
+    - **Real NX789J OV16A1Q UDC capture (`t133_still_front90_IMG_0065.HEIC` re-mosaicked to `GBRG`, `ISO=1550`)**:
+      - `denoised_528_528` (Noisy `38.62 dB`): `RGGB` **`47.08 dB (+8.46 dB)`**, `sRGB 44.68 dB`, `dCb/dCr = +0.08/+0.09` vs `GBRG_native` **`35.78 dB (-2.84 dB, -11.30 dB vs RGGB!)`**, `sRGB 31.76 dB`, `dCb=+4.34 / dCr=-3.56`.
+      - `denoised_608_608` (Noisy `38.57 dB`): `RGGB` **`47.03 dB (+8.45 dB)`**, `sRGB 44.70 dB`, `dCb/dCr = +0.08/+0.09` vs `GBRG_native` **`35.65 dB (-2.93 dB, -11.38 dB vs RGGB!)`**, `sRGB 31.61 dB`, `dCb=+4.11 / dCr=-3.34`.
+  - **Implementation Contract for `cam-multicam-arch`**: Before invoking `denoised_{528,608}`, map OV16A1Q `GBRG` quad `(0,0)=Gb, (0,1)=B, (1,0)=R, (1,1)=Gr` to **`ch[0]=R, ch[1]=Gr, ch[2]=Gb, ch[3]=B`**, then scatter back to `GBRG` after inverse Freeman-Tukey!
+
+### 4.3 Offline Verification of `libtflite_model_depurple_544_544.so` (`[1, 272, 272, 12]`)
+- **Graph Architecture (`fb_start = 0x898`)**: Ultra-lightweight 88-op, 5-opcode FP32 CNN (`29 CONV_2D`, `27 DEPTHWISE_CONV_2D`, `15 ADD`, `13 PAD`, `4 TRANSPOSE_CONV`, only **`321,116 B`** weights; `~0.18 GMAC`, `~150 ms` unoptimized NumPy -> `<15 ms` on SM8750 XNNPACK/Metal). Zero Android stock callers exist across vendor libs, so exact tensor contract was recovered via weight symmetry + genuine-weight inference:
+- **Verified Tensor Contract (100% Confirmed)**:
+  - **Layout**: **Channel-grouped `R4|G4|B4` row-major `(tl, tr, bl, br)`** — identical to §5.1 (`ch[0..3]=R`, `ch[4..7]=G`, `ch[8..11]=B`). Verified by `conv_last [12,3,3,8]` plane clusters (`{0..3}`, `{4..7}`, `{8..11}` at `cos=0.43..0.63`), `conv0 [16,3,3,12]` spatial-phase triplets (`(0,4,8)`, `(1,5,9)`, `(2,6,10)`, `(3,7,11)` at `cos=0.96..0.98`), `+4.75 dB` edge PSNR win over column-major `(tl,bl,tr,br)` (`37.02` vs `32.27 dB`), and `3.4x` lower pure-Red distortion than `B4|G4|R4` (`R_MAE 0.0143` vs `0.0491`).
+  - **Normalization & Output Mode**: **`[0.0, 1.0]` FP32 sRGB, DIRECT output `y = clamp(net(x), 0, 1)`** (NOT residual `x + net(x)`, which drops PSNR to `14.84 dB`, and NOT `[0, 255]`, which drops PSNR to `25.51 dB`). Interleaved `tf.nn.space_to_depth` (`RGB_S2D`) fails catastrophically (`cleanPSNR 15.55 dB`, `-15.86 dB` vs `R4|G4|B4`).
+- **Measured Objective IQ Delta (`R4|G4|B4` `[0,1]` DIRECT)**:
+  - **Synthetic Backlit Purple-Fringe Probe**: Reduces fringe `purple_excess = 0.5*(R+B)-G` by **`-73.6%` to `-75.4%`** (`+0.2402 -> +0.0635`, **`+2.96 dB` PSNR gain** `29.62 -> 32.58 dB`; skin `MAE = 0.0066`).
+  - **Real NX789J UDC Clean Stills (`t133_IMG_0065` & `IMG_0071`, `3088x3088`)**: Near-identity pass-through (**`50.80 / 50.81 dB` vs input**, `MeanY +0.4`, `shCb/Cr ±0.1`, zero color shift; vs `RGB_S2D` `31.79 dB`).
+  - **Real NX789J UDC Highlight-Magenta Viewfinder (`t139v4_front`, `16,828` highlight-purple px)**: Reduces highlight `purple_excess` by **`-21.1%`** (`+0.0777 -> +0.0613`) and noise (`1.75 -> 1.52`), but softens fine high-contrast edge `MTF50` (`0.500 -> 0.401`) if applied unmasked full-frame.
+- **Deployment Guidance**: If enabled for backlit UDC stills, feed `R4|G4|B4` `[0,1]` direct and alpha-blend `depurple` output **only on high-contrast highlight-fringe pixels** (`Y > 140` & `0.5*(R+B)-G > 0.03`) to capture the `-21%..-75%` de-fringing while keeping `100%` native MTF50 on sharp non-fringe edges.
 
 ---
 
@@ -176,8 +197,8 @@ float ramp(int coord, int edge, int half_w, bool active) {
 
 1. **Preview (`sid=2`, 30fps, `< 1 ms/frame`)**: Port §2 (`librmMug-lib.so` Lux-scheduled `clip_mode=1` veil subtraction + `3x3` tile CLAHE) + gentle §3.4 chroma boost (`sat_gain ~ 1.08..1.15`) in NEON/Metal, with Lux decay from `defg_data.txt` Block 1 (`Lux 100..410`).
 2. **Still Stage A (Already Live in `v55+`)**: Keep `libdehaze_nvx.so` (`cam3ad` `op=9`, tight NV12, `sat=1.00, roi_reserve=0.85, manual=0.00`) as the primary post-ISP still anti-haze & chroma-restoration stage.
-3. **Still Stage B (Next Wave)**: Port §4.1 linear RAW CLAHE (`clahe_strength=0.5f, gamma=2.2`) + optionally evaluate §4.2 native iOS TFLite XNNPACK/Metal (`denoised_528_528.tflite` stripped at `0x898`) for low-light UDC selfies (`ISO > 400`).
-4. **Backlight Purple-Fringe / Glare Guard**: Before using `depurple_544_544.so`, test offline against real UDC backlit crops using §5.1 `R4|G4|B4` packing vs interleaved S2D to verify exact channel ordering, or apply a lightweight highlight-halo desaturation mask on extreme magenta/cyan diffraction fringes around saturated point lights (`Y > 230`).
+3. **Still Stage B (Next Wave)**: Port §4.1 linear RAW CLAHE (`clahe_strength=0.5f, gamma=2.2`, only when Stage A dehaze is disabled to avoid double-CLAHE) + ISO-gated (`ISO >= 600`) §4.2 native iOS TFLite XNNPACK/Metal (`denoised_608_608.tflite` `2x2` tiles, **MUST reorder OV16A1Q `GBRG -> RGGB` `[2,3,0,1]`** before Freeman-Tukey `256/959`!).
+4. **Backlight Purple-Fringe / Glare Guard**: §4.3 verified `libtflite_model_depurple_544_544.so` (`321 KB`, `R4|G4|B4` row-major `[0,1]` DIRECT) reduces purple fringe by `-21%..-75%` while staying `50.8 dB` transparent on clean UDC frames; blend strictly via a highlight-magenta mask (`Y > 140`, `0.5*(R+B)-G > 0.03`) to preserve native edge MTF50.
 
 ---
 

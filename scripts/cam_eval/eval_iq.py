@@ -1121,10 +1121,283 @@ def evaluate_scene(
     return metrics_list, blind_info
 
 
+# ---------------------------------------------------------------------------
+# Automated Wave-over-Wave Regression Diff Engine (--compare)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RegressionThresholds:
+    max_dev: float = 0.35
+    max_dev_reg: float = 0.20
+    max_shadow_cast: float = 3.0
+    max_shadow_drift: float = 1.5
+    max_mtf_drop_pct: float = 10.0
+    max_hlclip_delta_pct: float = 1.0
+    max_hlclip_abs_pct: float = 3.0
+    max_crush_delta_pct: float = 1.0
+    max_noise_delta: float = 0.50
+    max_ghost_delta: float = 0.05
+    max_ghost_abs: float = 0.10
+    max_parity_drop: float = 0.35
+    warn_parity_drop: float = 0.15
+
+
+def _normalize_report_scenes(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Normalize either single-scene or multi-scene eval_iq JSON into a scene list."""
+    if "scenes" in payload and isinstance(payload["scenes"], list):
+        return [
+            {
+                "name": sc.get("name", f"scene_{i + 1}"),
+                "reference": sc.get("reference", ""),
+                "samples": sc.get("samples", []),
+            }
+            for i, sc in enumerate(payload["scenes"])
+        ]
+    return [
+        {
+            "name": payload.get("name", "default"),
+            "reference": payload.get("reference", ""),
+            "samples": payload.get("samples", []),
+        }
+    ]
+
+
+def _evaluate_sample_diff(
+    scene_name: str,
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    thr: RegressionThresholds,
+) -> Dict[str, Any]:
+    """Compare one candidate sample dict against a baseline sample dict."""
+    b_dev = float(base.get("delta_ev_lin_mean") or 0.0)
+    c_dev = float(cand.get("delta_ev_lin_mean") or 0.0)
+    dev_delta = c_dev - b_dev
+    abs_dev_reg = abs(c_dev) - abs(b_dev)
+
+    b_cb = float(base.get("shadow_delta_cb") or 0.0)
+    b_cr = float(base.get("shadow_delta_cr") or 0.0)
+    c_cb = float(cand.get("shadow_delta_cb") or 0.0)
+    c_cr = float(cand.get("shadow_delta_cr") or 0.0)
+    b_cast = float(base.get("shadow_cast_norm") if base.get("shadow_cast_norm") is not None else math.hypot(b_cb, b_cr))
+    c_cast = float(cand.get("shadow_cast_norm") if cand.get("shadow_cast_norm") is not None else math.hypot(c_cb, c_cr))
+    cast_drift = c_cast - b_cast
+
+    b_mtf = float(base.get("mtf50_center") or 0.0)
+    c_mtf = float(cand.get("mtf50_center") or 0.0)
+    mtf_pct = ((c_mtf - b_mtf) / b_mtf * 100.0) if b_mtf >= 0.05 else 0.0
+
+    b_hl = float(base.get("hl_clip_any_ch_pct") or 0.0)
+    c_hl = float(cand.get("hl_clip_any_ch_pct") or 0.0)
+    hl_delta = c_hl - b_hl
+
+    b_crush = float(base.get("shadow_crush_pct") or 0.0)
+    c_crush = float(cand.get("shadow_crush_pct") or 0.0)
+    crush_delta = c_crush - b_crush
+
+    b_ny = float(base.get("noise_sigma_y") or 0.0)
+    c_ny = float(cand.get("noise_sigma_y") or 0.0)
+    ny_delta = c_ny - b_ny
+
+    b_nyd = float(base.get("noise_sigma_y_dark") or 0.0)
+    c_nyd = float(cand.get("noise_sigma_y_dark") or 0.0)
+    nyd_delta = c_nyd - b_nyd
+
+    b_de = float(base.get("double_edge_ratio") or 0.0)
+    c_de = float(cand.get("double_edge_ratio") or 0.0)
+    de_delta = c_de - b_de
+
+    b_par = float(base.get("parity_score_10") if base.get("parity_score_10") is not None else 0.0)
+    c_par = float(cand.get("parity_score_10") if cand.get("parity_score_10") is not None else 0.0)
+    par_delta = c_par - b_par
+
+    failures: List[str] = []
+    warnings: List[str] = []
+    improvements: List[str] = []
+
+    # 1. Exposure delta gate (both absolute |dEV| > 0.35 and regression delta)
+    if abs(c_dev) > thr.max_dev:
+        failures.append(f"DEV_ABS(|{c_dev:+.2f}|>{thr.max_dev:.2f})")
+    if abs_dev_reg > thr.max_dev_reg:
+        failures.append(f"DEV_REG({b_dev:+.2f}->{c_dev:+.2f})")
+    elif abs_dev_reg < -0.20:
+        improvements.append(f"DEV({b_dev:+.2f}->{c_dev:+.2f})")
+
+    # 2. Shadow color cast gate (dCb / dCr & cast norm drift)
+    c_cast_max = max(abs(c_cb), abs(c_cr))
+    if cast_drift > thr.max_shadow_drift:
+        failures.append(f"SHADOW_WB_DRIFT({cast_drift:+.2f}, dCb={c_cb:+.1f}/dCr={c_cr:+.1f})")
+    elif c_cast_max > thr.max_shadow_cast and cast_drift > -2.0:
+        failures.append(f"SHADOW_WB_ABS(dCb={c_cb:+.1f}/dCr={c_cr:+.1f}>{thr.max_shadow_cast:.1f})")
+    elif cast_drift < -1.5:
+        improvements.append(f"SHADOW_WB({b_cast:.1f}->{c_cast:.1f})")
+
+    # 3. Sharpness MTF50 drop gate
+    if b_mtf >= 0.05 and mtf_pct < -thr.max_mtf_drop_pct:
+        failures.append(f"MTF50_DROP({mtf_pct:+.1f}%, {b_mtf:.3f}->{c_mtf:.3f})")
+    elif b_mtf >= 0.05 and mtf_pct > 8.0:
+        improvements.append(f"MTF50({mtf_pct:+.1f}%)")
+
+    # 4. Highlight clip & shadow crush regression
+    if hl_delta > thr.max_hlclip_delta_pct or (c_hl > thr.max_hlclip_abs_pct and hl_delta > 0.3):
+        failures.append(f"HLCLIP_REG({b_hl:.2f}%->{c_hl:.2f}%)")
+    if crush_delta > thr.max_crush_delta_pct:
+        failures.append(f"CRUSH_REG({b_crush:.2f}%->{c_crush:.2f}%)")
+
+    # 5. Flat-patch luma & dark noise regression
+    if ny_delta > thr.max_noise_delta or nyd_delta > (thr.max_noise_delta * 1.5):
+        failures.append(f"NOISE_REG(Y:{b_ny:.2f}->{c_ny:.2f}, D:{b_nyd:.2f}->{c_nyd:.2f})")
+    elif ny_delta < -0.40:
+        improvements.append(f"NOISE_Y({b_ny:.2f}->{c_ny:.2f})")
+
+    # 6. Double-edge ghosting regression
+    if de_delta > thr.max_ghost_delta and c_de > thr.max_ghost_abs:
+        failures.append(f"GHOST_REG({b_de:.3f}->{c_de:.3f})")
+
+    # 7. Composite objective parity score drop
+    if par_delta < -thr.max_parity_drop:
+        failures.append(f"PARITY_DROP({b_par:.2f}->{c_par:.2f})")
+    elif par_delta < -thr.warn_parity_drop:
+        warnings.append(f"PARITY_WARN({b_par:.2f}->{c_par:.2f})")
+    elif par_delta > 0.25:
+        improvements.append(f"PARITY({b_par:.2f}->{c_par:.2f})")
+
+    status = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    return {
+        "scene": scene_name,
+        "base_label": base.get("label", ""),
+        "cand_label": cand.get("label", ""),
+        "status": status,
+        "failures": failures,
+        "warnings": warnings,
+        "improvements": improvements,
+        "deltas": {
+            "delta_ev_lin_mean": [round(b_dev, 3), round(c_dev, 3), round(dev_delta, 3)],
+            "shadow_delta_cb": [round(b_cb, 2), round(c_cb, 2), round(c_cb - b_cb, 2)],
+            "shadow_delta_cr": [round(b_cr, 2), round(c_cr, 2), round(c_cr - b_cr, 2)],
+            "shadow_cast_norm": [round(b_cast, 2), round(c_cast, 2), round(cast_drift, 2)],
+            "mtf50_center": [round(b_mtf, 4), round(c_mtf, 4), round(mtf_pct, 2)],
+            "hl_clip_any_ch_pct": [round(b_hl, 3), round(c_hl, 3), round(hl_delta, 3)],
+            "shadow_crush_pct": [round(b_crush, 3), round(c_crush, 3), round(crush_delta, 3)],
+            "noise_sigma_y": [round(b_ny, 3), round(c_ny, 3), round(ny_delta, 3)],
+            "noise_sigma_y_dark": [round(b_nyd, 3), round(c_nyd, 3), round(nyd_delta, 3)],
+            "double_edge_ratio": [round(b_de, 4), round(c_de, 4), round(de_delta, 4)],
+            "parity_score_10": [round(b_par, 2), round(c_par, 2), round(par_delta, 2)],
+        },
+    }
+
+
+def compare_reports(
+    baseline_payload: Dict[str, Any],
+    candidate_payload: Dict[str, Any],
+    thresholds: Optional[RegressionThresholds] = None,
+    explicit_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+) -> Dict[str, Any]:
+    """Compare candidate eval_iq JSON report against baseline JSON report."""
+    thr = thresholds or RegressionThresholds()
+    b_scenes = _normalize_report_scenes(baseline_payload)
+    c_scenes = _normalize_report_scenes(candidate_payload)
+    c_by_name = {sc["name"]: sc for sc in c_scenes}
+
+    scene_pairs: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    if len(b_scenes) == 1 and len(c_scenes) == 1:
+        sname = c_scenes[0]["name"] if c_scenes[0]["name"] != "default" else b_scenes[0]["name"]
+        scene_pairs.append((sname, b_scenes[0], c_scenes[0]))
+    else:
+        for bsc in b_scenes:
+            if bsc["name"] in c_by_name:
+                scene_pairs.append((bsc["name"], bsc, c_by_name[bsc["name"]]))
+
+    comparisons: List[Dict[str, Any]] = []
+    for sname, bsc, csc in scene_pairs:
+        b_ref = bsc.get("reference", "")
+        c_ref = csc.get("reference", "")
+        b_map = {s["label"]: s for s in bsc.get("samples", []) if s.get("label") != b_ref}
+        c_map = {s["label"]: s for s in csc.get("samples", []) if s.get("label") != c_ref}
+        b_all = {s["label"]: s for s in bsc.get("samples", [])}
+        c_all = {s["label"]: s for s in csc.get("samples", [])}
+
+        sample_pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        if explicit_pairs:
+            for bl, cl in explicit_pairs:
+                if bl in b_all and cl in c_all:
+                    sample_pairs.append((b_all[bl], c_all[cl]))
+        else:
+            for lbl, bs in b_map.items():
+                if lbl in c_map:
+                    sample_pairs.append((bs, c_map[lbl]))
+            if not sample_pairs and len(b_map) == 1 and len(c_map) == 1:
+                sample_pairs.append((next(iter(b_map.values())), next(iter(c_map.values()))))
+
+        for bs, cs in sample_pairs:
+            comparisons.append(_evaluate_sample_diff(sname, bs, cs, thr))
+
+    n_fail = sum(1 for r in comparisons if r["status"] == "FAIL")
+    n_warn = sum(1 for r in comparisons if r["status"] == "WARN")
+    n_pass = sum(1 for r in comparisons if r["status"] == "PASS")
+    return {
+        "overall_pass": (n_fail == 0 and len(comparisons) > 0),
+        "thresholds": asdict(thr),
+        "summary": {
+            "compared": len(comparisons),
+            "passed": n_pass,
+            "warned": n_warn,
+            "failed": n_fail,
+        },
+        "comparisons": comparisons,
+    }
+
+
+def format_compare_markdown(diff_report: Dict[str, Any]) -> str:
+    """Format regression diff report as a concise Markdown table."""
+    sm = diff_report["summary"]
+    verdict = "PASS" if diff_report["overall_pass"] else f"FAIL ({sm['failed']} regression(s))"
+    lines = [
+        f"### Camera IQ Regression Diff — **{verdict}** (`compared={sm['compared']} pass={sm['passed']} warn={sm['warned']} fail={sm['failed']}`)",
+        "| Scene | Pair (Base -> Cand) | dEV_lin | Shadow dCb/dCr | MTF50 C | HLClip% | NoiseY | Parity/10 | Status & Flags |",
+        "| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | --- |",
+    ]
+    for r in diff_report["comparisons"]:
+        d = r["deltas"]
+        pair_s = r["base_label"] if r["base_label"] == r["cand_label"] else f"{r['base_label']} -> {r['cand_label']}"
+        dev_s = f"{d['delta_ev_lin_mean'][0]:+.2f}->{d['delta_ev_lin_mean'][1]:+.2f}"
+        sh_s = f"{d['shadow_delta_cb'][1]:+.1f}/{d['shadow_delta_cr'][1]:+.1f} ({d['shadow_cast_norm'][2]:+.1f})"
+        mtf_s = f"{d['mtf50_center'][0]:.3f}->{d['mtf50_center'][1]:.3f} ({d['mtf50_center'][2]:+.1f}%)"
+        hl_s = f"{d['hl_clip_any_ch_pct'][0]:.2f}->{d['hl_clip_any_ch_pct'][1]:.2f}%"
+        ny_s = f"{d['noise_sigma_y'][0]:.2f}->{d['noise_sigma_y'][1]:.2f}"
+        par_s = f"{d['parity_score_10'][0]:.2f}->{d['parity_score_10'][1]:.2f} ({d['parity_score_10'][2]:+.2f})"
+        tags = r["failures"] + r["warnings"] + [f"+{x}" for x in r["improvements"]]
+        flag_s = f"**{r['status']}**" + (": " + ", ".join(tags) if tags else "")
+        lines.append(f"| {r['scene']} | {pair_s} | {dev_s} | {sh_s} | {mtf_s} | {hl_s} | {ny_s} | {par_s} | {flag_s} |")
+    if not diff_report["comparisons"]:
+        lines.append("| (none) | No matching scenes/samples (use `--pair BASE=CAND`) | - | - | - | - | - | - | **FAIL** |")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation & blind-audit crop generator"
+        description="Automated multi-scene Camera IQ evaluation, regression diff & blind-audit crop generator"
     )
+    ap.add_argument(
+        "--compare",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("BASELINE_JSON", "CANDIDATE_JSON"),
+        help="Compare two eval_iq JSON reports and flag exposure/WB/MTF50/clip/noise regressions",
+    )
+    ap.add_argument(
+        "--pair",
+        action="append",
+        default=[],
+        help="Explicit 'BASE_LABEL=CAND_LABEL' sample pair for --compare (repeatable)",
+    )
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 in --compare mode if any gate fails")
+    ap.add_argument("--max-dev", type=float, default=0.35, help="Max allowed |dEV_lin_mean| in --compare (default: 0.35)")
+    ap.add_argument("--max-shadow-cast", type=float, default=3.0, help="Max allowed |shadow dCb/dCr| in --compare (default: 3.0)")
+    ap.add_argument("--max-mtf-drop-pct", type=float, default=10.0, help="Max allowed MTF50 center drop %% (default: 10.0)")
+    ap.add_argument("--max-hlclip-delta", type=float, default=1.0, help="Max allowed HLClip%% increase (default: 1.0)")
+    ap.add_argument("--max-crush-delta", type=float, default=1.0, help="Max allowed ShadowCrush%% increase (default: 1.0)")
+    ap.add_argument("--max-noise-delta", type=float, default=0.50, help="Max allowed flat-patch sigma_Y increase (default: 0.50)")
+    ap.add_argument("--max-parity-drop", type=float, default=0.35, help="Max allowed ObjParity/10 drop (default: 0.35)")
     ap.add_argument(
         "--manifest",
         type=pathlib.Path,
@@ -1148,6 +1421,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.compare:
+        base_json = json.loads(args.compare[0].read_text(encoding="utf-8"))
+        cand_json = json.loads(args.compare[1].read_text(encoding="utf-8"))
+        explicit_pairs: List[Tuple[str, str]] = []
+        for spec in args.pair:
+            if "=" not in spec:
+                ap.error(f"--pair must be 'BASE_LABEL=CAND_LABEL', got: {spec}")
+            bl, cl = spec.split("=", 1)
+            explicit_pairs.append((bl.strip(), cl.strip()))
+        thr = RegressionThresholds(
+            max_dev=args.max_dev,
+            max_shadow_cast=args.max_shadow_cast,
+            max_mtf_drop_pct=args.max_mtf_drop_pct,
+            max_hlclip_delta_pct=args.max_hlclip_delta,
+            max_crush_delta_pct=args.max_crush_delta,
+            max_noise_delta=args.max_noise_delta,
+            max_parity_drop=args.max_parity_drop,
+        )
+        diff = compare_reports(base_json, cand_json, thresholds=thr, explicit_pairs=explicit_pairs or None)
+        md = format_compare_markdown(diff)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(diff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not diff["overall_pass"]:
+            return 2
+        return 0
 
     if args.manifest:
         spec = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -1193,7 +1497,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("either --ref or --manifest is required")
+        ap.error("one of --ref, --manifest, or --compare is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]
