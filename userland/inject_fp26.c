@@ -39,6 +39,10 @@
  *            forces alwaysClone=NO (COPYFILE_CLONE auto-falls back to copy on HFS+).
  *          - -[MIFileManager _stageURLByCopying:...] & -[MIFileManager stageURL:...]:
  *            maps stagingMode 2 (raw clonefile) -> 1 (copyfile 0x000c0008, HFS+ safe).
+ *          - -[MIFileManager setDataProtectionClassOfItemAtURL:toClass:ifPredicate:error:]:
+ *            ignores NSPOSIXErrorDomain Code=45 (ENOTSUP) ONLY on /private/var or /var (CONFIG_PROTECT=0).
+ *          - -[MIExecutableBundle validateSinfWithError:] (installd only):
+ *            ignores MIInstallerErrorDomain Code=120/174 (FairPlay -42056/-42057) when no FP silicon.
  *          - -[MIInstallOptions performAPFSClone] -> NO.
  *
  * Zero private framework hard links (otool -L links only libobjc + libSystem; RunningBoard is
@@ -378,6 +382,53 @@ static inline int
 rw_fp_mi_map_staging_mode(int staging_mode)
 {
 	return staging_mode == 2 ? 1 : staging_mode;
+}
+
+/*
+ * 23G90 InstalledContentLibrary HFSX DataProtection (ENOTSUP=45 under CONFIG_PROTECT=0)
+ * and installd SINF FairPlay validation (MIInstallerErrorDomain 120=-42056, 174=-42057).
+ */
+#define RW_FP_POSIX_ENOTSUP         45L
+#define RW_FP_MI_ERR_SINF_NOT_VALID 120L
+#define RW_FP_MI_ERR_SINF_MISSING   174L
+
+static inline bool
+rw_fp_mi_is_private_var_path(const char *path)
+{
+	if (path == NULL || path[0] == '\0') {
+		return false;
+	}
+	if (strcmp(path, "/private/var") == 0 || strncmp(path, "/private/var/", 13u) == 0) {
+		return true;
+	}
+	if (strcmp(path, "/var") == 0 || strncmp(path, "/var/", 5u) == 0) {
+		return true;
+	}
+	return false;
+}
+
+static inline bool
+rw_fp_mi_should_ignore_dp_error(const char *path, const char *domain, long code)
+{
+	if (!rw_fp_mi_is_private_var_path(path)) {
+		return false;
+	}
+	if (domain == NULL || strcmp(domain, "NSPOSIXErrorDomain") != 0) {
+		return false;
+	}
+	return code == RW_FP_POSIX_ENOTSUP;
+}
+
+static inline bool
+rw_fp_mi_should_ignore_sinf_error(const char *progname, const char *domain, long code)
+{
+	if (progname == NULL || strcmp(progname, "installd") != 0) {
+		return false;
+	}
+	if (domain == NULL || strcmp(domain, "MIInstallerErrorDomain") != 0) {
+		return false;
+	}
+	return code == RW_FP_MI_ERR_SINF_NOT_VALID || code == RW_FP_MI_ERR_SINF_MISSING;
 }
 
 #ifndef RW_FP26_HOST_TEST
@@ -819,16 +870,22 @@ typedef id (*rw_fp_mi_stage_copy_fn)(id self, SEL _cmd, id url, id item_name, id
     BOOL *has_symlink, id *err);
 typedef id (*rw_fp_mi_stage_url_fn)(id self, SEL _cmd, id url, id item_name, id staging_dir,
     int staging_mode, uint32_t uid, uint32_t gid, BOOL *has_symlink, id *err);
+typedef BOOL (*rw_fp_mi_set_dp_fn)(id self, SEL _cmd, id url, long to_class, id predicate, id *err);
+typedef BOOL (*rw_fp_mi_validate_sinf_fn)(id self, SEL _cmd, id *err);
 
 static rw_fp_mi_volinfo_fn g_orig_mi_volinfo;
 static rw_fp_mi_copy_fn g_orig_mi_copy;
 static rw_fp_mi_stage_copy_fn g_orig_mi_stage_copy;
 static rw_fp_mi_stage_url_fn g_orig_mi_stage_url;
+static rw_fp_mi_set_dp_fn g_orig_mi_set_dp;
+static rw_fp_mi_validate_sinf_fn g_orig_mi_validate_sinf;
 
 static int g_mi_volinfo_hooked;
 static int g_mi_copy_hooked;
 static int g_mi_stage_copy_hooked;
 static int g_mi_stage_url_hooked;
+static int g_mi_set_dp_hooked;
+static int g_mi_validate_sinf_hooked;
 static int g_mi_apfs_opt_hooked;
 
 static BOOL
@@ -896,14 +953,139 @@ rw_fp_hook_mi_perform_apfs_clone(id self, SEL _cmd)
 	return NO;
 }
 
+static void
+rw_fp_error_domain_and_code(id err_obj, const char **domain_out, long *code_out)
+{
+	SEL sel_domain;
+	SEL sel_code;
+	SEL sel_utf8;
+
+	if (domain_out != NULL) {
+		*domain_out = NULL;
+	}
+	if (code_out != NULL) {
+		*code_out = 0L;
+	}
+	if (err_obj == nil) {
+		return;
+	}
+	sel_domain = sel_registerName("domain");
+	sel_code = sel_registerName("code");
+	sel_utf8 = sel_registerName("UTF8String");
+	if (domain_out != NULL && rw_fp_responds(err_obj, sel_domain)) {
+		id dom = ((id (*)(id, SEL))objc_msgSend)(err_obj, sel_domain);
+		if (dom != nil && rw_fp_responds(dom, sel_utf8)) {
+			*domain_out = ((const char *(*)(id, SEL))objc_msgSend)(dom, sel_utf8);
+		}
+	}
+	if (code_out != NULL && rw_fp_responds(err_obj, sel_code)) {
+		*code_out = ((long (*)(id, SEL))objc_msgSend)(err_obj, sel_code);
+	}
+}
+
+static BOOL
+rw_fp_hook_mi_set_dp(id self, SEL _cmd, id url, long to_class, id predicate, id *err)
+{
+	rw_fp_mi_set_dp_fn orig = __atomic_load_n(&g_orig_mi_set_dp, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	BOOL ok;
+
+	if (orig == NULL) {
+		return NO;
+	}
+	ok = orig(self, _cmd, url, to_class, predicate, &local_err);
+	if (ok != NO) {
+		if (err != NULL) {
+			*err = local_err;
+		}
+		return ok;
+	}
+	if (url != nil && local_err != nil) {
+		SEL sel_path = sel_registerName("path");
+		SEL sel_utf8 = sel_registerName("UTF8String");
+		const char *path = NULL;
+		const char *dom = NULL;
+		long code = 0L;
+
+		if (rw_fp_responds(url, sel_path)) {
+			id path_obj = ((id (*)(id, SEL))objc_msgSend)(url, sel_path);
+			if (path_obj != nil && rw_fp_responds(path_obj, sel_utf8)) {
+				path = ((const char *(*)(id, SEL))objc_msgSend)(path_obj, sel_utf8);
+			}
+		}
+		rw_fp_error_domain_and_code(local_err, &dom, &code);
+		if (rw_fp_mi_should_ignore_dp_error(path, dom, code)) {
+			if (err != NULL) {
+				*err = nil;
+			}
+			return YES;
+		}
+	}
+	if (err != NULL) {
+		*err = local_err;
+	}
+	return NO;
+}
+
+static BOOL
+rw_fp_hook_mi_validate_sinf(id self, SEL _cmd, id *err)
+{
+	rw_fp_mi_validate_sinf_fn orig = __atomic_load_n(&g_orig_mi_validate_sinf, __ATOMIC_ACQUIRE);
+	id local_err = nil;
+	BOOL ok;
+
+	if (orig == NULL) {
+		return NO;
+	}
+	ok = orig(self, _cmd, &local_err);
+	if (ok != NO) {
+		if (err != NULL) {
+			*err = local_err;
+		}
+		return ok;
+	}
+	if (local_err != nil) {
+		const char *dom = NULL;
+		long code = 0L;
+
+		rw_fp_error_domain_and_code(local_err, &dom, &code);
+		if (rw_fp_mi_should_ignore_sinf_error(getprogname(), dom, code)) {
+			if (err != NULL) {
+				*err = nil;
+			}
+			return YES;
+		}
+	}
+	if (err != NULL) {
+		*err = local_err;
+	}
+	return NO;
+}
+
+static bool
+rw_fp_mi_is_installd(void)
+{
+	const char *prog = getprogname();
+	return prog != NULL && strcmp(prog, "installd") == 0;
+}
+
 static bool
 rw_fp_mi_all_hooked(void)
 {
-	return __atomic_load_n(&g_mi_volinfo_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	bool base = __atomic_load_n(&g_mi_volinfo_hooked, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_mi_copy_hooked, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_mi_stage_copy_hooked, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_mi_stage_url_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_mi_set_dp_hooked, __ATOMIC_ACQUIRE) != 0 &&
 	    __atomic_load_n(&g_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) != 0;
+
+	if (!base) {
+		return false;
+	}
+	if (rw_fp_mi_is_installd()) {
+		return __atomic_load_n(&g_mi_validate_sinf_hooked, __ATOMIC_ACQUIRE) != 0;
+	}
+	return true;
 }
 
 /* Idempotent & race-free: each hook installs at most once via CAS, publishing orig before swap. */
@@ -965,6 +1147,19 @@ rw_fp_mi_try_install(void)
 				}
 			}
 		}
+		if (__atomic_load_n(&g_mi_set_dp_hooked, __ATOMIC_ACQUIRE) == 0) {
+			Method m = class_getInstanceMethod(fm,
+			    sel_registerName("setDataProtectionClassOfItemAtURL:toClass:ifPredicate:error:"));
+			if (m != NULL) {
+				int expect = 0;
+				if (__atomic_compare_exchange_n(&g_mi_set_dp_hooked, &expect, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					IMP prev = method_getImplementation(m);
+					__atomic_store_n(&g_orig_mi_set_dp, (rw_fp_mi_set_dp_fn)prev, __ATOMIC_RELEASE);
+					(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_set_dp);
+				}
+			}
+		}
 	}
 	if (opt != Nil && __atomic_load_n(&g_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) == 0) {
 		Method m = class_getInstanceMethod(opt, sel_registerName("performAPFSClone"));
@@ -973,6 +1168,19 @@ rw_fp_mi_try_install(void)
 			if (__atomic_compare_exchange_n(&g_mi_apfs_opt_hooked, &expect, 1, false,
 			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 				(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_perform_apfs_clone);
+			}
+		}
+	}
+	if (rw_fp_mi_is_installd() && __atomic_load_n(&g_mi_validate_sinf_hooked, __ATOMIC_ACQUIRE) == 0) {
+		Class eb = objc_getClass("MIExecutableBundle");
+		Method m = (eb != Nil) ? class_getInstanceMethod(eb, sel_registerName("validateSinfWithError:")) : NULL;
+		if (m != NULL) {
+			int expect = 0;
+			if (__atomic_compare_exchange_n(&g_mi_validate_sinf_hooked, &expect, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				IMP prev = method_getImplementation(m);
+				__atomic_store_n(&g_orig_mi_validate_sinf, (rw_fp_mi_validate_sinf_fn)prev, __ATOMIC_RELEASE);
+				(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_validate_sinf);
 			}
 		}
 	}

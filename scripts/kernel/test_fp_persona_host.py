@@ -94,6 +94,14 @@ def gate1_static_and_lf() -> str:
         '"_copyItemAtURL:toURL:failIfSrcMissing:alwaysClone:ignoreErrors:error:"',
         '"_stageURLByCopying:toItemName:inStagingDir:stagingMode:settingUID:gid:dataProtectionClass:hasSymlink:error:"',
         '"stageURL:toItemName:inStagingDir:stagingMode:settingUID:gid:hasSymlink:error:"',
+        '"setDataProtectionClassOfItemAtURL:toClass:ifPredicate:error:"',
+        'objc_getClass("MIExecutableBundle")',
+        '"validateSinfWithError:"',
+        "rw_fp_mi_is_private_var_path",
+        "rw_fp_mi_should_ignore_dp_error",
+        "rw_fp_mi_should_ignore_sinf_error",
+        "NSPOSIXErrorDomain",
+        "MIInstallerErrorDomain",
         '"performAPFSClone"',
         "_dyld_register_func_for_add_image(rw_fp_mi_add_image)",
     ):
@@ -406,6 +414,49 @@ int main(void)
 	assert(rw_fp_mi_map_staging_mode(3) == 3);
 	assert(rw_fp_mi_map_staging_mode(4) == 4);
 	assert(rw_fp_mi_map_staging_mode(-1) == -1);
+
+	/* 1b3. Role 5 Gate 2a (HFSX DataProtection ENOTSUP=45) & Gate 2b (installd SINF 120/174) */
+	assert(RW_FP_POSIX_ENOTSUP == 45L);
+	assert(RW_FP_MI_ERR_SINF_NOT_VALID == 120L);
+	assert(RW_FP_MI_ERR_SINF_MISSING == 174L);
+
+	assert(rw_fp_mi_is_private_var_path("/private/var") == true);
+	assert(rw_fp_mi_is_private_var_path("/private/var/installd/Library/Caches/com.apple.mobile.installd.staging/temp.abc/app") == true);
+	assert(rw_fp_mi_is_private_var_path("/var") == true);
+	assert(rw_fp_mi_is_private_var_path("/var/containers/Bundle/Application/UUID/App.app") == true);
+	assert(rw_fp_mi_is_private_var_path("/private/var2") == false);
+	assert(rw_fp_mi_is_private_var_path("/var2/tmp") == false);
+	assert(rw_fp_mi_is_private_var_path("/System/Library/CoreServices") == false);
+	assert(rw_fp_mi_is_private_var_path("/usr/bin") == false);
+	assert(rw_fp_mi_is_private_var_path("/") == false);
+	assert(rw_fp_mi_is_private_var_path("var/tmp") == false);
+	assert(rw_fp_mi_is_private_var_path("") == false);
+	assert(rw_fp_mi_is_private_var_path(NULL) == false);
+
+	/* Gate 2a: ONLY ignore NSPOSIXErrorDomain Code=45 (ENOTSUP) under /private/var or /var */
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/containers/Bundle/Application/X/App.app", "NSPOSIXErrorDomain", 45L) == true);
+	assert(rw_fp_mi_should_ignore_dp_error("/var/installd/tmp/f", "NSPOSIXErrorDomain", 45L) == true);
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/tmp/f", "NSPOSIXErrorDomain", 2L) == false);   /* ENOENT */
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/tmp/f", "NSPOSIXErrorDomain", 9L) == false);   /* EBADF */
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/tmp/f", "NSPOSIXErrorDomain", 13L) == false);  /* EACCES */
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/tmp/f", "NSPOSIXErrorDomain", 0L) == false);
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/tmp/f", "MIInstallerErrorDomain", 45L) == false);
+	assert(rw_fp_mi_should_ignore_dp_error("/System/Library/App.app", "NSPOSIXErrorDomain", 45L) == false);
+	assert(rw_fp_mi_should_ignore_dp_error(NULL, "NSPOSIXErrorDomain", 45L) == false);
+	assert(rw_fp_mi_should_ignore_dp_error("/private/var/tmp/f", NULL, 45L) == false);
+
+	/* Gate 2b: ONLY ignore MIInstallerErrorDomain Code=120 or 174 strictly inside installd */
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", "MIInstallerErrorDomain", 120L) == true);
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", "MIInstallerErrorDomain", 174L) == true);
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", "MIInstallerErrorDomain", 13L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", "MIInstallerErrorDomain", 166L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", "MIInstallerErrorDomain", 0L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", "NSPOSIXErrorDomain", 120L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("installcoordinationd", "MIInstallerErrorDomain", 120L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("com.apple.MobileInstallationHelperService", "MIInstallerErrorDomain", 174L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("appstored", "MIInstallerErrorDomain", 120L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error(NULL, "MIInstallerErrorDomain", 120L) == false);
+	assert(rw_fp_mi_should_ignore_sinf_error("installd", NULL, 120L) == false);
 
 	/* 1c. kern.bootargs caenv=NAME=VALUE parser edge-case matrix */
 	struct mock_env_rec rec;

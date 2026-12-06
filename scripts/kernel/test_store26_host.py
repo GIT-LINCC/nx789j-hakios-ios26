@@ -113,6 +113,20 @@ def gate1_static_and_lf() -> None:
     assert "install_bundle_rehook" in mtxt and "loadAndReturnError:" in mtxt and "principalClass" in mtxt
     assert "rw_bundle_load_needs_rehook" in mtxt and "rw_image_base_wants_rehook" in mtxt
     assert "AMSAccountAuthenticationPlugin" in mtxt and "AMSAccountNotificationPlugin" in mtxt
+    # v58-wave6a: appstored DownloadDispatch plaintext IPA fallback (Path B, strictly g_is_appstored)
+    assert "g_is_appstored" in mtxt and "AppInstallDownloadTask" in mtxt
+    assert "mainWithCompletionHandler:" in mtxt and "hook_app_install_dl_main" in mtxt
+    assert "downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download" in mtxt
+    assert "Configurator/2.18" in mtxt and "rw_dd_build_serial_bytes" in mtxt
+    assert "rw_dd_should_rewrite_package" in mtxt and "rw_dd_validate_asset" in mtxt
+    assert "rw_dd_compute_disk_usage" in mtxt and "rw_dd_cookie_host_allowed" in mtxt
+    assert "rw_dd_is_buy_host" in mtxt and "rw_kbsync_select_hw_mode" in mtxt
+    assert "rw_fetch_local_kbsync_ex" in mtxt and "install_appstored_download_hooks" in mtxt
+    # Security hygiene: never log raw Cookie, X-Token, or signed asset URLs
+    for ln in mtxt.splitlines():
+        if "rw_log(" in ln:
+            assert "cookieHdr" not in ln and "xtoken" not in ln and "assetURL" not in ln, \
+                f"Forbidden secret/URL logging in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -778,6 +792,87 @@ int main(void) {
     assert(rw_image_base_wants_rehook(false, true, "AppleAccount") == true);
     assert(rw_image_base_wants_rehook(false, true, "AuthKit") == true);
     assert(rw_image_base_wants_rehook(false, true, "AppleMediaServices") == false);
+
+    /* 13. v58-wave6a: appstored DownloadDispatch plaintext IPA helpers (Path B) */
+    uint8_t hw6[6] = { 0 };
+    char g12[13] = "";
+    assert(rw_dd_parse_guid6_hex("7c0109e720e5", hw6, g12) == true);
+    assert(strcmp(g12, "7C0109E720E5") == 0);
+    assert(hw6[0] == 0x7cu && hw6[1] == 0x01u && hw6[2] == 0x09u &&
+           hw6[3] == 0xe7u && hw6[4] == 0x20u && hw6[5] == 0xe5u);
+    assert(rw_dd_parse_guid6_hex("7c:01:09:e7:20:e5", hw6, g12) == true);
+    assert(strcmp(g12, "7C0109E720E5") == 0);
+    assert(rw_dd_parse_guid6_hex("00008015-0000052445730001", hw6, g12) == false && g12[0] == '\0');
+    assert(rw_dd_parse_guid6_hex("7c0109e720e", hw6, g12) == false && g12[0] == '\0');
+    assert(rw_dd_parse_guid6_hex("7c0109e720e5ff", hw6, g12) == false && g12[0] == '\0');
+    assert(rw_dd_parse_guid6_hex("7c0109e720GG", hw6, g12) == false && g12[0] == '\0');
+    assert(rw_dd_parse_guid6_hex(NULL, hw6, g12) == false && g12[0] == '\0');
+
+    uint8_t ser9[9] = { 0 };
+    rw_dd_build_serial_bytes(hw6, ser9);
+    assert(ser9[0] == 0x54u && ser9[1] == 0xc8u && ser9[2] == 0xb0u &&
+           ser9[3] == 0xa9u && ser9[4] == 0x88u &&
+           ser9[5] == 0x09u && ser9[6] == 0xe7u && ser9[7] == 0x20u && ser9[8] == 0xe5u);
+
+    /* kbsync hw mode selector: force_store_guid always omits &hw=; A12+ 24-hex also omits &hw= */
+    char hw_sel[41];
+    assert(rw_kbsync_select_hw_mode("7C0109E720E5", true, hw_sel, sizeof(hw_sel)) == false && hw_sel[0] == '\0');
+    assert(rw_kbsync_select_hw_mode("7C0109E720E5", false, hw_sel, sizeof(hw_sel)) == true);
+    assert(strcmp(hw_sel, "7c0109e720e5") == 0);
+    assert(rw_kbsync_select_hw_mode("00008015-0000052445730001", false, hw_sel, sizeof(hw_sel)) == false && hw_sel[0] == '\0');
+
+    /* Rewrite gate: strictly appstored + loopback + non-empty dp_info + positive item_id */
+    assert(rw_dd_should_rewrite_package(true, true, 88u, 6477489729ULL) == true);
+    assert(rw_dd_should_rewrite_package(false, true, 88u, 6477489729ULL) == false);
+    assert(rw_dd_should_rewrite_package(true, false, 88u, 6477489729ULL) == false);
+    assert(rw_dd_should_rewrite_package(true, true, 0u, 6477489729ULL) == false);
+    assert(rw_dd_should_rewrite_package(true, true, 88u, 0ULL) == false);
+
+    /* Cookie & buyHost allowlists: strict Apple Store domain boundaries */
+    assert(rw_dd_cookie_host_allowed("itunes.apple.com") == true);
+    assert(rw_dd_cookie_host_allowed("p71-buy.itunes.apple.com") == true);
+    assert(rw_dd_cookie_host_allowed("DOWNLOADDISPATCH.ITUNES.APPLE.COM") == true);
+    assert(rw_dd_cookie_host_allowed("apps.apple.com") == true);
+    assert(rw_dd_cookie_host_allowed("evil-itunes.apple.com") == false);
+    assert(rw_dd_cookie_host_allowed("itunes.apple.com.evil.com") == false);
+    assert(rw_dd_cookie_host_allowed("buy.itunes.apple.com:443") == false);
+    assert(rw_dd_cookie_host_allowed("user@buy.itunes.apple.com") == false);
+    assert(rw_dd_cookie_host_allowed("") == false);
+    assert(rw_dd_cookie_host_allowed(NULL) == false);
+
+    assert(rw_dd_is_buy_host("buy.itunes.apple.com") == true);
+    assert(rw_dd_is_buy_host("p25-buy.itunes.apple.com") == true);
+    assert(rw_dd_is_buy_host("p71-buy.itunes.apple.com") == true);
+    assert(rw_dd_is_buy_host("downloaddispatch.itunes.apple.com") == false);
+    assert(rw_dd_is_buy_host("bad.sub-buy.itunes.apple.com") == false);
+    assert(rw_dd_is_buy_host("-buy.itunes.apple.com") == false);
+    assert(rw_dd_is_buy_host(NULL) == false);
+
+    /* Asset URL & dpInfo validator: requires https:// + Apple CDN host + dp_info_len == 0 */
+    assert(rw_dd_validate_asset("https://iosapps.itunes.apple.com/itunes-assets/Purple221/app.ipa?accessKey=abc", 0u, 144068326ULL) == true);
+    assert(rw_dd_validate_asset("https://iosapps.cdn-apple.com/assets/app.ipa", 0u, 0ULL) == true);
+    assert(rw_dd_validate_asset("https://a1.mzstatic.com/app.ipa", 0u, 1024ULL) == true);
+    assert(rw_dd_validate_asset("https://iosapps.itunes.apple.com/app.ipa", 88u, 144068326ULL) == false);
+    assert(rw_dd_validate_asset("http://iosapps.itunes.apple.com/app.ipa", 0u, 1024ULL) == false);
+    assert(rw_dd_validate_asset("https://evil.example.com/app.ipa", 0u, 1024ULL) == false);
+    assert(rw_dd_validate_asset("https://evil.com@iosapps.itunes.apple.com/app.ipa", 0u, 1024ULL) == false);
+    assert(rw_dd_validate_asset("https://iosapps.itunes.apple.com/app.ipa\r\nX-Inject: 1", 0u, 1024ULL) == false);
+    assert(rw_dd_validate_asset("https://iosapps.itunes.apple.com/app.ipa#frag", 0u, 1024ULL) == false);
+    assert(rw_dd_validate_asset("https://.apple.com/app.ipa", 0u, 1024ULL) == false);
+    assert(rw_dd_validate_asset(NULL, 0u, 1024ULL) == false);
+
+    /* Disk usage estimator: max(existing, file_size * 3) with u64 overflow guard */
+    assert(rw_dd_compute_disk_usage(403457024ULL, 100000000ULL) == 403457024ULL);
+    assert(rw_dd_compute_disk_usage(100000000ULL, 200000000ULL) == 600000000ULL);
+    assert(rw_dd_compute_disk_usage(0ULL, 0ULL) == 0ULL);
+    assert(rw_dd_compute_disk_usage(0ULL, UINT64_MAX) == UINT64_MAX);
+    assert(rw_dd_compute_disk_usage(10ULL, (UINT64_MAX / 3ULL) + 1ULL) == UINT64_MAX);
+
+    /* Header safety check (rejects CRLF/control injection) */
+    assert(rw_dd_header_value_safe("143465-19,29", 64u) == true);
+    assert(rw_dd_header_value_safe("143465\r\nEvil: 1", 64u) == false);
+    assert(rw_dd_header_value_safe("", 64u) == false);
+    assert(rw_dd_header_value_safe(NULL, 64u) == false);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
