@@ -54,6 +54,7 @@ def check_hygiene(repo_root: Path) -> None:
         repo_root / "userland/inject_bb26.c",
         repo_root / "userland/inject_bb26_cxx.cpp",
         repo_root / "scripts/userland/test_mk_commcenter_bb_host.py",
+        repo_root / "scripts/userland/verify_bb_userland_live.py",
     ]
     for f in files:
         raw = f.read_bytes()
@@ -98,20 +99,26 @@ def check_hygiene(repo_root: Path) -> None:
     assert "rw_bb26_verify_enter" in cxx_txt and "rw_bb26_verify_leave" in cxx_txt
     assert "g_cb_verify_depth" in c_txt
     assert mcc.COMMCENTER_BASE_SHOULD_AP_SYM in c_txt
-    # Wave 6 & Wave 7 static checks: zero new boot-args, real framed capability symbols & SMS fallback
+    # Wave 6, Wave 7 & Wave 8 static checks: zero new boot-args, real framed capability symbols & SMS fallback
     assert "_ZN12capabilities5radio25getPacketFilteringVersionEv" in c_txt
     assert "_ZN12capabilities2ct45supportsSimultaneousNRStandaloneInDualSIMModeEv" in c_txt
     assert "_ZN12capabilities2ct24supportedPDPContextCountEv" in c_txt
+    assert "_ZN12capabilities2ct30supportsEmergencyQMIExtensionsEv" in c_txt
     assert "HAKIOS_BB_PDP_COUNT" in c_txt
+    assert "HAKIOS_BB_EMERG_QMI_EXT" in c_txt
     assert "TransportFallback" in c_txt
-    for forbidden_ba in ("\"bb_sms_fallback\"", "\"bb_pkt_filter\"", "\"bb_dsds_dual_sa\"", "\"bb_pdp_count\""):
-        assert forbidden_ba not in c_txt, f"Wave 6/7 violation: new boot-arg token forbidden: {forbidden_ba}"
-    for doc_rel in ("docs/baseband/wave6_23g90_commcenter_re.md", "docs/baseband/wave7_23g90_mms_vonr_re.md"):
+    for forbidden_ba in ("\"bb_sms_fallback\"", "\"bb_pkt_filter\"", "\"bb_dsds_dual_sa\"", "\"bb_pdp_count\"", "\"bb_emerg_qmi_ext\""):
+        assert forbidden_ba not in c_txt, f"Wave 6/7/8 violation: new boot-arg token forbidden: {forbidden_ba}"
+    for doc_rel in (
+        "docs/baseband/wave6_23g90_commcenter_re.md",
+        "docs/baseband/wave7_23g90_mms_vonr_re.md",
+        "docs/baseband/wave8_23g90_ut_emergency_re.md",
+    ):
         doc_path = repo_root / doc_rel
         if doc_path.is_file():
             assert b"\r" not in doc_path.read_bytes(), f"CR byte found in {doc_path}"
 
-    print("[PASS] 1. Hygiene & D4-1/D4-2/Wave6/Wave7 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 7 cold hooks + verify guard + NoSkywalk + Wave6 + Wave7)")
+    print("[PASS] 1. Hygiene & D4-1/D4-2/Wave6-8 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 7 cold hooks + verify guard + NoSkywalk + Wave6-8)")
 
 
 def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> dict:
@@ -405,6 +412,15 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
                 0xD65F0FFF,
             ),
         ),
+        "supportsEmergencyQMIExtensions": (
+            0x1CDE2F738,
+            (
+                0xD503237F, 0xA9BE4FF4, 0xA9017BFD, 0x910043FD,
+                0x900F93E8, 0x91130108, 0x38BFC108, 0x360000C8,
+                0xF00F93C8, 0x397C2900, 0xA9417BFD, 0xA8C24FF4,
+                0xD65F0FFF,
+            ),
+        ),
     }
     for name, (va, words) in expected_framed.items():
         off = text_fileoff + (va - text_vmaddr)
@@ -511,7 +527,7 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
 
     ff_tag = "+ 1 featureflags 22-insn" if ff_checked else "(DSC optional)"
     ipt_tag = "+ 4 libIPTelephony prologues & 5 offsets" if ipt_checked else "(libIPTelephony optional)"
-    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 5 framed eSIM/Vinyl/Wave6/Wave7 {ff_tag} {ipt_tag})")
+    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 6 framed eSIM/Vinyl/Wave6-8 {ff_tag} {ipt_tag})")
 
 
 def test_inject_bb26_host_and_arm64e(
@@ -554,7 +570,7 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 13 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 14 suites" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -582,10 +598,113 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (13/13) + arm64e dylib build/sign/audit OK "
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (14/14) + arm64e dylib build/sign/audit OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info
+
+
+def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
+    """Validate zero-write scripts/userland/verify_bb_userland_live.py CLI, readonly guard & fixtures."""
+    vscript = repo_root / "scripts/userland/verify_bb_userland_live.py"
+    assert vscript.is_file(), f"Missing {vscript}"
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("verify_bb_userland_live", str(vscript))
+    assert spec is not None and spec.loader is not None
+    vmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vmod)
+
+    # 6a. CLI --offline-fixture all (4 healthy profiles + 7 negative tamper guards)
+    out_json = work_dir / "bb_userland_verify_offline.json"
+    proc = run_cmd([sys.executable, str(vscript), "--offline-fixture", "all", "--json-out", str(out_json)])
+    verdict = json.loads(proc.stdout)
+    assert verdict["schema"] == "nx789j.bb_userland.verify.v1"
+    assert verdict["verdict"] == "PASS"
+    assert verdict["readonly"] is True
+    assert verdict["checks_failed"] == 0
+    assert len(verdict["profiles"]) == 4
+    assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+    assert len(verdict["negative_guards"]) == 7
+    assert json.loads(out_json.read_text(encoding="utf-8")) == verdict
+
+    # 6b. CLI --stdin combined bundle (with section headers + headerless)
+    log_t, ps_t, crash_t, ba_t, prof = vmod._make_fixture("volte-active")
+    combined_hdr = f"[LOG]\n{log_t}\n[PS]\n{ps_t}\n[CRASHES]\n{crash_t}\n[BOOTARGS]\n{ba_t}\n"
+    p_stdin = subprocess.run(
+        [sys.executable, str(vscript), "--stdin", "--expect-profile", prof],
+        input=combined_hdr,
+        capture_output=True,
+        text=True,
+    )
+    assert p_stdin.returncode == 0, p_stdin.stdout + p_stdin.stderr
+    v_stdin = json.loads(p_stdin.stdout)
+    assert v_stdin["verdict"] == "PASS" and v_stdin["parsed"]["log"]["rtp_alias"]["aliased"] is True
+
+    # Headerless raw stream routing + multiple CommCenter restarts (latest PID wins!)
+    stale_cc = (
+        "hakios-bb: init proc=CommCenter pid=101 fake_boot=1 ap_media=1 block_resets=0 no_reset_panic=1 "
+        "no_esim=1 no_skywalk=1 sms_fb=1 no_pkt_flt=1 no_dual_sa=1 pdp_cap=4 no_emerg_ext=1\n"
+        "hakios-bb: capabilities::ct::supportedPDPContextCount framed prologue mismatch at 0x0 (refusing unsafe write)\n"
+    )
+    raw_mix = stale_cc + log_t + ps_t + ba_t
+    p_raw = subprocess.run(
+        [sys.executable, str(vscript), "--stdin", "--expect-profile", "volte-active"],
+        input=raw_mix,
+        capture_output=True,
+        text=True,
+    )
+    assert p_raw.returncode == 0, p_raw.stdout + p_raw.stderr
+    v_raw = json.loads(p_raw.stdout)
+    assert v_raw["parsed"]["log"]["commcenter_init_count"] == 2
+    assert v_raw["parsed"]["log"]["init"]["pid"] == 318
+
+    # 6c. Mock --com7 transport: verifies ONLY whitelisted readonly commands execute
+    seen_cmds: list[str] = []
+    def mock_transport(cmd: str) -> str:
+        seen_cmds.append(cmd)
+        if cmd == vmod.READONLY_LOG_CMD:
+            return log_t
+        if cmd == vmod.READONLY_PS_CMD:
+            return ps_t
+        if cmd == vmod.READONLY_CRASH_CMD:
+            return crash_t
+        if cmd == vmod.READONLY_BOOTARGS_CMD:
+            return ba_t
+        raise AssertionError(f"Unexpected COM7 command: {cmd}")
+
+    v_com7 = vmod.run_com7_live("COM7", None, "volte-active", 10, transport_fn=mock_transport)
+    assert v_com7["verdict"] == "PASS"
+    assert set(seen_cmds) == vmod.ALLOWED_READONLY_COM7_CMDS
+
+    # 6d. Strict readonly guard rejects ANY write/kill/reboot/non-whitelisted command
+    for bad_cmd in (
+        "sysctl -w kern.bootargs=foo",
+        "killall CommCenter",
+        "rm -f /tmp/hakios_bb26.log",
+        "cat /tmp/hakios_bb26.log > /tmp/out",
+        "reboot",
+        "cat /etc/passwd",
+    ):
+        try:
+            vmod.assert_readonly_command(bad_cmd, enforce_whitelist=True)
+            raise AssertionError(f"Expected readonly rejection for: {bad_cmd}")
+        except RuntimeError:
+            pass
+
+    # 6e. Negative CLI exit code 1 on fault fixture
+    p_fail = subprocess.run(
+        [sys.executable, str(vscript), "--offline-fixture", "fault-emerg-ext"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_fail.returncode == 1
+    assert json.loads(p_fail.stdout)["verdict"] == "FAIL"
+
+    print(
+        f"[PASS] 6. verify_bb_userland_live.py host gates OK "
+        f"(4 healthy + 7 negative guards, stdin/raw/restart/mock-COM7/readonly-guard, schema={verdict['schema']})"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -602,9 +721,10 @@ def main(argv: list[str] | None = None) -> int:
     test_negative_fail_closed(args.re_dir, args.work_dir, args.host_bin)
     test_libtelephony_cap_prologues_match_real_binary(args.re_dir)
     dylib_info = test_inject_bb26_host_and_arm64e(args.repo_root, args.work_dir, args.host_bin, args.ios_sdk, args.re_dir)
+    test_verify_bb_userland_live_host(args.repo_root, args.work_dir)
 
     print(
-        "\n=== ALL 5 M3-USERLAND HOST SUITES PASSED ===\n"
+        "\n=== ALL 6 M3-USERLAND HOST SUITES PASSED ===\n"
         f"  Patched CommCenter: {cc_manifest['output']['path']} ({cc_manifest['output']['size']} B, "
         f"cdhash={cc_manifest['output']['cdhash']})\n"
         f"  TrustCache v1:      {cc_manifest['trustcache_v1']['path']} ({cc_manifest['trustcache_v1']['size']} B)\n"

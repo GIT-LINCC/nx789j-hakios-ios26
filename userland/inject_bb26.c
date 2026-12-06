@@ -97,6 +97,14 @@
  *        within live kernel ifnets. Set HAKIOS_BB_PDP_COUNT=0 to keep stock 10.
  *      - capabilities::ct::supportsVoNR() (0x1cde2fdd0) already returns 1 on V53AP (0xA4)
  *        and is deliberately left untouched along with carrier IMSConfig.Signaling.
+ *   7. Wave 8 23G90 Emergency E911 Standard-QMI Path (CommCenter only; ZERO new boot-args,
+ *      ZERO new DYLD_INTERPOSE entries; env-overridable via HAKIOS_BB_EMERG_QMI_EXT):
+ *      - Override capabilities::ct::supportsEmergencyQMIExtensions() (0x1cde2f738, framed u8)
+ *        from stock V53 1 -> 0 so QMINetworkRegistrationDriver::enterE911State (0x23e3698d4)
+ *        bypasses unsupported Apple NAS 0x1002/0x1004 (and NAS 0x007A Apple ext TLV 0x13)
+ *        and uses standard Qualcomm NAS 0x007A (QMI_NAS_SET_E911_STATE_REQ), natively
+ *        supported by SM8750 MPSS qmi_nas_ims_extn.c. Set HAKIOS_BB_EMERG_QMI_EXT=1 to
+ *        keep stock 1.
  */
 
 #include <stdbool.h>
@@ -160,6 +168,7 @@ typedef struct {
 	bool     sms_fallback;
 	bool     disable_pkt_filter;
 	bool     disable_dsds_dual_sa;
+	bool     disable_emerg_qmi_ext;
 	uint32_t pdp_count; /* 0 = keep stock 10; 1..10 = override supportedPDPContextCount() */
 } rw_bb26_policy_t;
 
@@ -335,6 +344,7 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	out->sms_fallback = true;
 	out->disable_pkt_filter = true;
 	out->disable_dsds_dual_sa = true;
+	out->disable_emerg_qmi_ext = true;
 	out->pdp_count = RW_BB26_PDP_COUNT_DEFAULT;
 
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_fake_boot", &v)) {
@@ -432,6 +442,20 @@ rw_bb26_resolve_wave7_env(const char *env_pdp_count, rw_bb26_policy_t *out)
 	}
 	if (rw_bb26_parse_env_u32_range(env_pdp_count, 0u, RW_BB26_PDP_COUNT_MAX, &v)) {
 		out->pdp_count = v;
+	}
+}
+
+/* Wave 8 env-only emergency QMI extension guard (ZERO new kern.bootargs tokens) */
+static void
+rw_bb26_resolve_wave8_env(const char *env_emerg_qmi_ext, rw_bb26_policy_t *out)
+{
+	bool v = false;
+
+	if (out == NULL) {
+		return;
+	}
+	if (rw_bb26_parse_env_bool(env_emerg_qmi_ext, &v)) {
+		out->disable_emerg_qmi_ext = !v;
 	}
 }
 
@@ -2037,6 +2061,7 @@ rw_bb26_init(void)
 	rw_bb26_resolve_wave6_env(getenv("HAKIOS_BB_SMS_FALLBACK"), getenv("HAKIOS_BB_PKT_FILTER"),
 	    getenv("HAKIOS_BB_DSDS_DUAL_SA"), &pol);
 	rw_bb26_resolve_wave7_env(getenv("HAKIOS_BB_PDP_COUNT"), &pol);
+	rw_bb26_resolve_wave8_env(getenv("HAKIOS_BB_EMERG_QMI_EXT"), &pol);
 
 	bool is_cc = rw_bb26_is_commcenter(prog);
 	bool enable_ap_hooks = pol.ap_media_stack && is_cc;
@@ -2044,13 +2069,14 @@ rw_bb26_init(void)
 	bool enable_sms_fallback = pol.sms_fallback && is_cc;
 	bool enable_no_pkt_filter = pol.disable_pkt_filter && is_cc;
 	bool enable_no_dsds_dual_sa = pol.disable_dsds_dual_sa && is_cc;
+	bool enable_no_emerg_qmi_ext = pol.disable_emerg_qmi_ext && is_cc;
 	uint32_t effective_pdp_count = is_cc ? pol.pdp_count : 0u;
 
-	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d sms_fb=%d no_pkt_flt=%d no_dual_sa=%d pdp_cap=%u\n",
+	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d sms_fb=%d no_pkt_flt=%d no_dual_sa=%d pdp_cap=%u no_emerg_ext=%d\n",
 	    prog, (int)getpid(), (int)pol.fake_boot, (int)enable_ap_hooks, (int)pol.block_resets,
 	    (int)pol.disable_panic_on_reset, (int)pol.no_esim, (int)enable_skywalk_fix,
 	    (int)enable_sms_fallback, (int)enable_no_pkt_filter, (int)enable_no_dsds_dual_sa,
-	    (unsigned)effective_pdp_count);
+	    (unsigned)effective_pdp_count, (int)enable_no_emerg_qmi_ext);
 
 	rw_bb26_log_mobilegestalt();
 
@@ -2114,6 +2140,16 @@ rw_bb26_init(void)
 		 */
 		rw_bb26_override_capability_scalar("_ZN12capabilities2ct24supportedPDPContextCountEv",
 		    "capabilities::ct::supportedPDPContextCount", 8u, (uint64_t)effective_pdp_count);
+	}
+	if (enable_no_emerg_qmi_ext) {
+		/*
+		 * Wave 8: SM8750 MPSS has no Apple NAS 0x1002/0x1004 E911 QMI extensions, but
+		 * natively implements standard Qualcomm NAS 0x007A (QMI_NAS_SET_E911_STATE_REQ).
+		 * Overriding supportsEmergencyQMIExtensions() 1 -> 0 steers enterE911State()
+		 * (0x23e3698d4) straight to standard NAS 0x007A without Apple extension TLV 0x13.
+		 */
+		rw_bb26_override_capability_scalar("_ZN12capabilities2ct30supportsEmergencyQMIExtensionsEv",
+		    "capabilities::ct::supportsEmergencyQMIExtensions", 1u, 0uLL);
 	}
 }
 
@@ -3060,7 +3096,62 @@ main(void)
 		ASSERT_TRUE(v8 == 4uLL);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 13 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6+Wave7, ASan+LSan+UBSan clean)\n");
+	/* 14. Wave 8: Emergency E911 standard-QMI path (supportsEmergencyQMIExtensions 1 -> 0, env-only) */
+	{
+		/* 14a. Policy default=true, zero boot-arg footprint, fail-closed env parsing */
+		rw_bb26_policy_t w8pol;
+		rw_bb26_resolve_policy("bb_emerg_qmi_ext=1 bb_emerg_qmi_ext=0",
+		    NULL, NULL, NULL, NULL, NULL, NULL, &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == true);
+
+		rw_bb26_resolve_wave8_env(NULL, &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == true);
+		rw_bb26_resolve_wave8_env("invalid", &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == true);
+		rw_bb26_resolve_wave8_env("1", &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == false);
+		rw_bb26_resolve_wave8_env("0", &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == true);
+		rw_bb26_resolve_wave8_env("true", &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == false);
+		rw_bb26_resolve_wave8_env("false", &w8pol);
+		ASSERT_TRUE(w8pol.disable_emerg_qmi_ext == true);
+
+		/* 14b. Exact 23G90 framed u8 prologue: capabilities::ct::supportsEmergencyQMIExtensions() @ 0x1cde2f738 */
+		rw_bb26_cap_scalar_cache_t sc;
+		const uint32_t emerg_ext_insns[RW_BB26_CAP_FRAMED_INSNS] = {
+			0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+			0x900f93e8u, 0x91130108u, 0x38bfc108u, 0x360000c8u,
+			0xf00f93c8u, 0x397c2900u, 0xa9417bfdu, 0xa8c24ff4u,
+			0xd65f0fffu
+		};
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde2f738uLL, emerg_ext_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab4c0uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0aaf0auLL);
+		ASSERT_TRUE(sc.value_width == 1u);
+		/* ASLR slide invariance (+0x28000000) */
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde2f738uLL + 0x28000000uLL, emerg_ext_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab4c0uLL + 0x28000000uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0aaf0auLL + 0x28000000uLL);
+		ASSERT_TRUE(sc.value_width == 1u);
+		/* Reject tampering on ANY single instruction of the 13-word prologue */
+		for (size_t i = 0; i < RW_BB26_CAP_FRAMED_INSNS; i++) {
+			uint32_t bad[RW_BB26_CAP_FRAMED_INSNS];
+			memcpy(bad, emerg_ext_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_cap_framed_scalar_cache(0x1cde2f738uLL, bad, &sc));
+		}
+		/* Atomic 1-byte override 1 -> 0 semantics */
+		uint8_t ge = 0u;
+		uint8_t ve = 1u;
+		ASSERT_TRUE(!rw_bb26_apply_cap_override_scalar(&ge, &ve, 1u, 0uLL));
+		ASSERT_TRUE(ve == 1u);
+		ge = 1u;
+		ASSERT_TRUE(rw_bb26_apply_cap_override_scalar(&ge, &ve, 1u, 0uLL));
+		ASSERT_TRUE(ve == 0u);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 14 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6+Wave7+Wave8, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 
