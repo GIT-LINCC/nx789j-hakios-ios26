@@ -398,6 +398,308 @@ def _finalize_verdict(
     }
 
 
+MONOTONIC_SERIES_KEYS = (
+    "starts",
+    "stops",
+    "spin_min",
+    "stall_kicks",
+    "stall_recov",
+    "thrash_suppressed",
+    "spmi_errors",
+)
+
+
+def parse_series_stream(text: str) -> list[str]:
+    """Parse NDJSON lines or a JSON array of telemetry objects into raw JSON strings."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        arr = json.loads(stripped)
+        if not isinstance(arr, list):
+            raise ValueError("Series JSON input must be a list or NDJSON stream")
+        return [json.dumps(item, separators=(",", ":")) for item in arr]
+    lines: list[str] = []
+    for raw in stripped.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("{") and s.endswith("}"):
+            lines.append(s)
+        else:
+            raise ValueError(f"Unexpected non-JSON line in series stream: {s[:80]!r}")
+    return lines
+
+
+def verify_series(
+    json_lines: list[str],
+    sample_interval_ms: int = 500,
+    assume_unplugged: bool = False,
+) -> dict[str, Any]:
+    """Validate multi-sample time-series telemetry invariants (Wave 11)."""
+    checks: list[dict[str, Any]] = []
+
+    def add_check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    add_check("series_min_samples", len(json_lines) >= 2, f"samples={len(json_lines)}")
+    if len(json_lines) < 2:
+        return {
+            "schema": VERIFY_SCHEMA,
+            "verdict": "FAIL",
+            "readonly": True,
+            "mode": "series",
+            "sample_count": len(json_lines),
+            "checks_passed": sum(1 for c in checks if c["ok"]),
+            "checks_failed": sum(1 for c in checks if not c["ok"]),
+            "checks": checks,
+        }
+
+    parsed: list[dict[str, Any]] = []
+    bad_samples: list[str] = []
+    for idx, jline in enumerate(json_lines):
+        res = verify_telemetry(jline, None, None, expect_profile="any")
+        if res["verdict"] != "PASS" or not isinstance(res.get("telemetry"), dict):
+            failed_names = [c["name"] for c in res.get("checks", []) if not c["ok"]]
+            bad_samples.append(f"#{idx}:{failed_names}")
+        else:
+            parsed.append(res["telemetry"])
+    add_check(
+        "series_per_sample_valid",
+        len(bad_samples) == 0,
+        f"{len(parsed)}/{len(json_lines)} samples valid" if not bad_samples else "; ".join(bad_samples[:5]),
+    )
+    if bad_samples:
+        return {
+            "schema": VERIFY_SCHEMA,
+            "verdict": "FAIL",
+            "readonly": True,
+            "mode": "series",
+            "sample_count": len(json_lines),
+            "checks_passed": sum(1 for c in checks if c["ok"]),
+            "checks_failed": sum(1 for c in checks if not c["ok"]),
+            "checks": checks,
+        }
+
+    ticks = max(1, (sample_interval_ms + 499) // 500)
+    mono_errs: list[str] = []
+    slew_errs: list[str] = []
+    hyst_errs: list[str] = []
+    stall_errs: list[str] = []
+    max_up_seen = 0
+    max_dn_seen = 0
+
+    for i in range(1, len(parsed)):
+        prev = parsed[i - 1]
+        cur = parsed[i]
+
+        # 1. Monotonic lifetime counters (never regress within a boot session)
+        for k in MONOTONIC_SERIES_KEYS:
+            if cur[k] < prev[k]:
+                mono_errs.append(f"t{i}.{k}:{prev[k]}->{cur[k]}")
+
+        # 2. Mode-aware Wave-11 duty slew bounds on running-to-running transitions
+        prev_d = prev["duty"]
+        cur_d = cur["duty"]
+        if prev_d > 0 and cur_d > 0 and not cur["broken"] and not cur["stalled"]:
+            emg = (
+                (cur["soc_dc"] is not None and cur["soc_dc"] >= 860)
+                or (cur["batt_dc"] is not None and cur["batt_dc"] >= 440)
+            )
+            if cur["target_duty"] > 0:
+                lim_up, lim_dn = 10 * ticks, 8 * ticks
+            elif cur["auto_mode"] == 1:
+                lim_up, lim_dn = 5 * ticks, 4 * ticks
+            else:
+                lim_up, lim_dn = 12 * ticks, 6 * ticks
+            if emg:
+                lim_up = 20 * ticks
+            delta = cur_d - prev_d
+            if delta > max_up_seen:
+                max_up_seen = delta
+            if -delta > max_dn_seen:
+                max_dn_seen = -delta
+            if delta > lim_up or -delta > lim_dn:
+                slew_errs.append(
+                    f"t{i}:duty {prev_d}->{cur_d} (d={delta:+d}, lim=+{lim_up}/-{lim_dn}, mode={cur['mode']})"
+                )
+
+        # 3. Low-battery 15%..18% hysteresis consistency in auto modes
+        if (
+            prev["auto_mode"] in (1, 2)
+            and cur["auto_mode"] in (1, 2)
+            and not prev["fast_charging"]
+            and not cur["fast_charging"]
+            and cur["batt_soc"] is not None
+        ):
+            soc = cur["batt_soc"]
+            prev_soc = prev["batt_soc"]
+            if prev["low_batt_cap"] and not cur["low_batt_cap"] and soc <= 17:
+                if assume_unplugged or (prev_soc is not None and soc <= prev_soc):
+                    hyst_errs.append(f"t{i}:low_batt_cap dropped at soc={soc}% (<18% hysteresis)")
+            if assume_unplugged and not prev["low_batt_cap"] and cur["low_batt_cap"] and soc > 15:
+                hyst_errs.append(f"t{i}:low_batt_cap engaged prematurely at soc={soc}% (>15%)")
+
+        # 4. Stall latch integrity (cannot silently clear without OFF or restart)
+        if prev["stalled"] and not cur["stalled"]:
+            if cur["mode"] != "off" and cur["starts"] == prev["starts"]:
+                stall_errs.append(f"t{i}:stalled cleared without OFF/restart (mode={cur['mode']})")
+
+    add_check(
+        "series_monotonic_counters",
+        len(mono_errs) == 0,
+        f"7 lifetime counters monotonic across {len(parsed)} samples" if not mono_errs else "; ".join(mono_errs[:6]),
+    )
+    add_check(
+        "series_duty_slew_bound",
+        len(slew_errs) == 0,
+        f"slew bounded (max +{max_up_seen}%/-{max_dn_seen}%, ticks={ticks})" if not slew_errs else "; ".join(slew_errs[:6]),
+    )
+    add_check(
+        "series_low_batt_hysteresis",
+        len(hyst_errs) == 0,
+        "15%..18% hysteresis consistent" if not hyst_errs else "; ".join(hyst_errs[:6]),
+    )
+    add_check(
+        "series_stall_latch_integrity",
+        len(stall_errs) == 0,
+        "stall latch transitions valid" if not stall_errs else "; ".join(stall_errs[:6]),
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": VERIFY_SCHEMA,
+        "verdict": "PASS" if failed == 0 and passed > 0 else "FAIL",
+        "readonly": True,
+        "mode": "series",
+        "sample_count": len(parsed),
+        "sample_interval_ms": sample_interval_ms,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "summary": {
+            "max_up_delta": max_up_seen,
+            "max_down_delta": max_dn_seen,
+            "final_status": parsed[-1]["status"],
+            "final_spin_min": parsed[-1]["spin_min"],
+        },
+    }
+
+
+def _make_series_fixtures() -> tuple[dict[str, tuple[list[str], bool]], list[tuple[str, list[str], bool]]]:
+    """Build deterministic Wave-11 positive & negative time-series fixtures."""
+    base_obj = json.loads(_make_fixture("boot-idle")[0])
+
+    def mk(**kw: Any) -> str:
+        d = dict(base_obj)
+        d.update(kw)
+        return json.dumps(d, separators=(",", ":"))
+
+    # Positive 1: Quiet Auto (+5%/-4%) cold start -> climb -> gentle cooldown -> stop
+    s_quiet = [
+        mk(mode="quiet", auto_mode=1, auto_duty=55, want_duty=55, duty=0, running=False, starts=0, stops=0),
+        mk(mode="quiet", auto_mode=1, auto_duty=55, want_duty=55, duty=35, running=True, ramping=True, rpm=7200, starts=1, stops=0),
+        mk(mode="quiet", auto_mode=1, auto_duty=55, want_duty=55, duty=40, running=True, ramping=True, rpm=8400, starts=1, stops=0),
+        mk(mode="quiet", auto_mode=1, auto_duty=55, want_duty=55, duty=45, running=True, ramping=True, rpm=9600, starts=1, stops=0),
+        mk(mode="quiet", auto_mode=1, auto_duty=55, want_duty=55, duty=50, running=True, ramping=True, rpm=10800, starts=1, stops=0),
+        mk(mode="quiet", auto_mode=1, auto_duty=55, want_duty=55, duty=55, running=True, ramping=False, rpm=12000, starts=1, stops=0, spin_min=1),
+        mk(mode="quiet", auto_mode=1, auto_duty=0, want_duty=0, duty=51, running=True, ramping=True, rpm=11000, starts=1, stops=0, spin_min=1),
+        mk(mode="quiet", auto_mode=1, auto_duty=0, want_duty=0, duty=47, running=True, ramping=True, rpm=10100, starts=1, stops=0, spin_min=1),
+        mk(mode="quiet", auto_mode=1, auto_duty=0, want_duty=0, duty=43, running=True, ramping=True, rpm=9100, starts=1, stops=0, spin_min=2),
+        mk(mode="quiet", auto_mode=1, auto_duty=0, want_duty=0, duty=39, running=True, ramping=True, rpm=8200, starts=1, stops=0, spin_min=2),
+        mk(mode="quiet", auto_mode=1, auto_duty=0, want_duty=0, duty=35, running=True, ramping=True, rpm=7300, starts=1, stops=0, spin_min=2),
+        mk(mode="quiet", auto_mode=1, auto_duty=0, want_duty=0, duty=0, running=False, ramping=False, rpm=0, starts=1, stops=1, spin_min=2),
+    ]
+
+    # Positive 2: Low-battery 15%..18% hysteresis hold + clean release at 18%
+    s_lowbatt = [
+        mk(mode="auto", auto_mode=2, auto_duty=80, want_duty=80, duty=75, running=True, ramping=True, rpm=15800, batt_soc=17, low_batt_cap=False, starts=2, stops=1, spin_min=5),
+        mk(mode="auto", auto_mode=2, auto_duty=65, want_duty=65, duty=69, running=True, ramping=True, rpm=14600, batt_soc=15, low_batt_cap=True, starts=2, stops=1, spin_min=5),
+        mk(mode="auto", auto_mode=2, auto_duty=65, want_duty=65, duty=65, running=True, ramping=False, rpm=14100, batt_soc=16, low_batt_cap=True, starts=2, stops=1, spin_min=6),
+        mk(mode="auto", auto_mode=2, auto_duty=65, want_duty=65, duty=65, running=True, ramping=False, rpm=14100, batt_soc=17, low_batt_cap=True, starts=2, stops=1, spin_min=6),
+        mk(mode="auto", auto_mode=2, auto_duty=80, want_duty=80, duty=73, running=True, ramping=True, rpm=15400, batt_soc=18, low_batt_cap=False, starts=2, stops=1, spin_min=7),
+    ]
+
+    # Positive 3: Smart Auto high-load +12% surge + stall fail-closed -> explicit OFF reset
+    s_smart_stall = [
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=35, running=True, ramping=True, rpm=7400, starts=3, stops=2, spin_min=10),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=47, running=True, ramping=True, rpm=10000, starts=3, stops=2, spin_min=10),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=59, running=True, ramping=True, rpm=12600, starts=3, stops=2, spin_min=10),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=71, running=True, ramping=True, rpm=15200, starts=3, stops=2, spin_min=11),
+        mk(status="STALLED", advice="rotor_blocked_cut_power_run_off_to_reset", mode="auto", auto_mode=2, auto_duty=100, want_duty=0, duty=0, running=False, ramping=False, rpm=0, stalled=True, stall_kicks=2, starts=3, stops=3, spin_min=11),
+        mk(status="OK", advice="healthy", mode="off", auto_mode=0, auto_duty=0, want_duty=0, duty=0, running=False, ramping=False, rpm=0, stalled=False, stall_kicks=2, starts=3, stops=3, spin_min=11),
+    ]
+
+    pos = {
+        "series_quiet_ramp_and_cooldown": (s_quiet, False),
+        "series_low_batt_hysteresis": (s_lowbatt, True),
+        "series_smart_highload_and_stall": (s_smart_stall, False),
+    }
+
+    # Negative tamper series (must FAIL cleanly!)
+    neg_wear = [
+        mk(mode="auto", auto_mode=2, auto_duty=60, want_duty=60, duty=60, running=True, rpm=13000, starts=4, stops=3, spin_min=10),
+        mk(mode="auto", auto_mode=2, auto_duty=60, want_duty=60, duty=60, running=True, rpm=13000, starts=4, stops=3, spin_min=9),
+    ]
+    neg_slew = [
+        mk(mode="quiet", auto_mode=1, auto_duty=80, want_duty=80, duty=45, running=True, ramping=True, rpm=9600, starts=1, stops=0),
+        mk(mode="quiet", auto_mode=1, auto_duty=80, want_duty=80, duty=80, running=True, ramping=False, rpm=17000, starts=1, stops=0),
+    ]
+    neg_hyst = [
+        mk(mode="auto", auto_mode=2, auto_duty=65, want_duty=65, duty=65, running=True, rpm=14000, batt_soc=15, low_batt_cap=True, starts=2, stops=1),
+        mk(mode="auto", auto_mode=2, auto_duty=80, want_duty=80, duty=73, running=True, ramping=True, rpm=15500, batt_soc=16, low_batt_cap=False, starts=2, stops=1),
+    ]
+    neg = [
+        ("tamper_series_wear_regression", neg_wear, False),
+        ("tamper_series_slew_jump", neg_slew, False),
+        ("tamper_series_lowbatt_chatter", neg_hyst, True),
+    ]
+    return pos, neg
+
+
+def run_offline_series_suite() -> dict[str, Any]:
+    pos, neg = _make_series_fixtures()
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    series_results: dict[str, Any] = {}
+    for name, (lines, unp) in pos.items():
+        r = verify_series(lines, sample_interval_ms=500, assume_unplugged=unp)
+        series_results[name] = {
+            "verdict": r["verdict"],
+            "sample_count": r["sample_count"],
+            "checks_passed": r["checks_passed"],
+            "checks_failed": r["checks_failed"],
+        }
+        total_passed += r["checks_passed"]
+        total_failed += r["checks_failed"]
+        if r["verdict"] != "PASS":
+            all_ok = False
+
+    neg_results: dict[str, str] = {}
+    for name, lines, unp in neg:
+        r = verify_series(lines, sample_interval_ms=500, assume_unplugged=unp)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": VERIFY_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-series",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "series": series_results,
+        "negative_guards": neg_results,
+    }
+
+
 def _make_fixture(profile: str) -> tuple[str, str, str | None]:
     """Deterministic offline mock fixtures covering all Wave 6-9 operational states."""
     base: dict[str, Any] = {
@@ -503,6 +805,8 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
 
 
 def run_offline_suite(fixture: str) -> dict[str, Any]:
+    if fixture == "series":
+        return run_offline_series_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
         return verify_telemetry(jtxt, dtxt, rtxt, expect_profile=fixture)
@@ -564,6 +868,13 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             total_failed += 1
             all_ok = False
 
+    series_suite = run_offline_series_suite()
+    total_passed += series_suite["checks_passed"]
+    total_failed += series_suite["checks_failed"]
+    if series_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(series_suite["negative_guards"])
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
@@ -572,6 +883,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "checks_passed": total_passed,
         "checks_failed": total_failed,
         "profiles": results,
+        "series": series_suite["series"],
         "negative_guards": neg_results,
     }
 
@@ -637,20 +949,24 @@ def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeou
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-10).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-11).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
     src.add_argument("--json-file", help="Path to captured `rw-fanctl json` output file.")
+    src.add_argument("--series", metavar="PATH", help="Path to NDJSON or JSON-array time-series capture of `rw-fanctl json`.")
+    src.add_argument("--series-stdin", action="store_true", help="Read NDJSON or JSON-array time-series capture from stdin.")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
+    ap.add_argument("--sample-interval-ms", type=int, default=500, help="Nominal polling interval in ms for --series slew scaling.")
+    ap.add_argument("--assume-unplugged", action="store_true", help="Enforce strict unplugged 15%%..18%% low-batt hysteresis in --series.")
     ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument(
@@ -665,6 +981,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
+        elif args.series:
+            lines = parse_series_stream(Path(args.series).read_text(encoding="utf-8"))
+            verdict = verify_series(lines, sample_interval_ms=args.sample_interval_ms, assume_unplugged=args.assume_unplugged)
+        elif args.series_stdin:
+            lines = parse_series_stream(sys.stdin.read())
+            verdict = verify_series(lines, sample_interval_ms=args.sample_interval_ms, assume_unplugged=args.assume_unplugged)
         elif args.stdin:
             stream = sys.stdin.read()
             jline, diag_inline, stats_inline = extract_json_and_diag_from_stream(stream)

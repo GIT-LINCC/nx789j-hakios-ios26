@@ -635,6 +635,88 @@ static void test_wave9_low_battery_cap(void) {
     }
 }
 
+static void test_wave11_mode_aware_acoustic_ramp(void) {
+    /* 1. Quiet Auto (auto_mode=1): softer +5% up / -4% down */
+    int d = fan_acoustic_ramp_step_w11(0, 55, 1, 0, false, false);
+    assert(d == 35);
+    assert(fan_acoustic_ramp_step_w11(35, 55, 1, 0, false, false) == 40);
+    assert(fan_acoustic_ramp_step_w11(40, 55, 1, 0, false, false) == 45);
+    assert(fan_acoustic_ramp_step_w11(45, 55, 1, 0, false, false) == 50);
+    assert(fan_acoustic_ramp_step_w11(50, 55, 1, 0, false, false) == 55);
+    /* Gentle -4% cooldown down to 35% floor, then clean 0% shutoff */
+    assert(fan_acoustic_ramp_step_w11(55, 0, 1, 0, false, false) == 51);
+    assert(fan_acoustic_ramp_step_w11(51, 0, 1, 0, false, false) == 47);
+    assert(fan_acoustic_ramp_step_w11(38, 0, 1, 0, false, false) == 35);
+    assert(fan_acoustic_ramp_step_w11(35, 0, 1, 0, false, false) == 0);
+
+    /* 2. Smart Auto (auto_mode=2): +12% fast surge when target>=75 & gap>25, landing at +8% */
+    d = fan_acoustic_ramp_step_w11(0, 100, 2, 0, false, false);
+    assert(d == 35);
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 47); /* +12 */
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 59); /* +12 */
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 71); /* +12 */
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 83); /* +12 (gap=29>25) */
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 91); /* +8  (gap=17<=25) */
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 99); /* +8 */
+    d = fan_acoustic_ramp_step_w11(d, 100, 2, 0, false, false); assert(d == 100);
+    /* Moderate Smart Auto rise (+8%) and smooth cooldown (-6%) */
+    assert(fan_acoustic_ramp_step_w11(40, 60, 2, 0, false, false) == 48);
+    assert(fan_acoustic_ramp_step_w11(80, 40, 2, 0, false, false) == 74);
+
+    /* 3. Manual constant (manual>0): responsive +10% / -8% */
+    assert(fan_acoustic_ramp_step_w11(35, 100, 0, 100, false, false) == 45);
+    assert(fan_acoustic_ramp_step_w11(100, 45, 0, 45, false, false) == 92);
+
+    /* 4. Emergency overheat (+20%) & explicit user OFF (instant 0%) across all modes */
+    assert(fan_acoustic_ramp_step_w11(35, 100, 1, 0, false, true) == 55);
+    assert(fan_acoustic_ramp_step_w11(35, 100, 2, 0, false, true) == 55);
+    assert(fan_acoustic_ramp_step_w11(100, 0, 1, 0, true, false) == 0);
+    assert(fan_acoustic_ramp_step_w11(100, 0, 2, 0, true, false) == 0);
+
+    /* 5. 20,000-step randomized Wave-11 slew invariant fuzz */
+    uint32_t rng = 0xAC05110Bu;
+    int cur = 0;
+    for (unsigned step = 0; step < 20000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        int auto_m = (int)(rng % 3u);
+        int man = ((rng >> 4) % 4u == 0u) ? (int)((rng >> 8) % 101u) : 0;
+        int tgt = (int)((rng >> 16) % 101u);
+        bool imm = (tgt == 0) && (((rng >> 24) & 1u) != 0u);
+        bool emg = ((rng >> 25) & 7u) == 0u;
+        int nxt = fan_acoustic_ramp_step_w11(cur, tgt, auto_m, man, imm, emg);
+        assert(nxt >= 0 && nxt <= 100);
+        if (cur > 0 && nxt > 0) {
+            int max_up = emg ? 20 : (man > 0 ? 10 : (auto_m == 1 ? 5 : 12));
+            int max_dn = man > 0 ? 8 : (auto_m == 1 ? 4 : 6);
+            if (nxt > cur) assert((nxt - cur) <= max_up);
+            if (nxt < cur) assert((cur - nxt) <= max_dn);
+        }
+        cur = nxt;
+    }
+
+    /* 6. Emit real C->Python NDJSON time-series driven by fan_acoustic_ramp_step_w11() */
+    printf("SERIES_E2E_BEGIN\n");
+    int s_duty = 0;
+    int s_targets[] = {55, 55, 55, 55, 55, 55, 0, 0, 0, 0, 0, 0};
+    for (size_t i = 0; i < sizeof(s_targets) / sizeof(s_targets[0]); i++) {
+        s_duty = fan_acoustic_ramp_step_w11(s_duty, s_targets[i], 1, 0, false, false);
+        char raw[256];
+        char jbuf[1024];
+        rw_fan_telemetry_t tm;
+        (void)snprintf(raw, sizeof(raw),
+            "ready=1 broken=0 duty=%d target=0 auto=1 auto_duty=%d running=%u dark_pause=0 "
+            "rpm=%u starts=1 stops=%u batt_dc=360 soc_dc=620 err=0 want=%d ramp=%u chgr=0 "
+            "stall=0 kicks=0 recov=0 degraded=0 spin_min=%u thrash=0 lowbatt=0 batt_soc=70",
+            s_duty, s_targets[i], s_duty > 0 ? 1u : 0u,
+            (unsigned)(s_duty * 210), (s_duty == 0 && i > 0) ? 1u : 0u,
+            s_targets[i], (s_duty != s_targets[i]) ? 1u : 0u, (unsigned)(i / 4u));
+        assert(rw_fan_parse_stats(raw, &tm));
+        rw_fan_format_json_report(&tm, jbuf, sizeof(jbuf));
+        fputs(jbuf, stdout);
+    }
+    printf("SERIES_E2E_END\n");
+}
+
 static void test_stats_parsing(void) {
     rw_fan_telemetry_t t;
 
@@ -995,6 +1077,7 @@ int main(void) {
     test_wave7_stall_detection_and_recovery();
     test_wave8_degradation_wear_and_thrash();
     test_wave9_low_battery_cap();
+    test_wave11_mode_aware_acoustic_ramp();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -1006,13 +1089,13 @@ int main(void) {
 """
 
 
-def run_host_c_tests() -> list[tuple[str, str]]:
+def run_host_c_tests() -> tuple[list[tuple[str, str]], str]:
     cc = find_host_cc()
     fan_src = FAN_C.read_text(encoding="utf-8")
     kernel_helpers = extract_between(
         fan_src,
         "static int\nfan_thermal_curve_duty(",
-        "/* ---- End pure Wave-9 low-battery gentle thermal cap ---- */",
+        "/* ---- End pure Wave-11 mode-aware acoustic slew-rate ramp ---- */",
     )
     harness_src = HOST_C_HARNESS_TEMPLATE.replace("__KERNEL_HELPERS__", kernel_helpers)
 
@@ -1062,11 +1145,22 @@ def run_host_c_tests() -> list[tuple[str, str]]:
             elif cur_prof is not None:
                 cur_lines.append(line)
         assert len(e2e_blocks) == 4, f"Expected 4 C->Python E2E blocks, got {len(e2e_blocks)}"
-    print("[PASS] Host ASan+UBSan C tests (Wave-6/7/8/9 + 100k fuzz + RFC 8259 JSON + rw_fan_core.h + gate)")
-    return e2e_blocks
+        series_lines: list[str] = []
+        in_series = False
+        for line in run_res.stdout.splitlines():
+            if line == "SERIES_E2E_BEGIN":
+                in_series = True
+            elif line == "SERIES_E2E_END":
+                in_series = False
+            elif in_series:
+                series_lines.append(line)
+        assert len(series_lines) == 12, f"Expected 12 C->Python NDJSON series lines, got {len(series_lines)}"
+        series_ndjson = "\n".join(series_lines) + "\n"
+    print("[PASS] Host ASan+UBSan C tests (Wave-6..11 + 120k fuzz + RFC 8259 JSON + rw_fan_core.h + gate)")
+    return e2e_blocks, series_ndjson
 
 
-def run_verify_live_tests(e2e_blocks: list[tuple[str, str]]) -> None:
+def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str) -> None:
     assert VERIFY_LIVE_PY.is_file(), f"Missing {VERIFY_LIVE_PY}"
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
 
@@ -1138,11 +1232,30 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]]) -> None:
         assert r_file.returncode == 0
         assert json.loads(jout.read_text(encoding="utf-8"))["verdict"] == "PASS"
 
+        # Wave-11 --series file mode + --series-stdin on real C-generated Quiet Auto ramp NDJSON
+        sfile = tdp / "series.ndjson"
+        sfile.write_text(series_ndjson, encoding="utf-8")
+        r_ser_f = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series", str(sfile)],
+            capture_output=True, text=True,
+        )
+        assert r_ser_f.returncode == 0, f"--series file failed:\n{r_ser_f.stdout}\n{r_ser_f.stderr}"
+        vs = json.loads(r_ser_f.stdout)
+        assert vs["verdict"] == "PASS" and vs["sample_count"] == 12
+        assert vs["summary"]["max_up_delta"] <= 5 and vs["summary"]["max_down_delta"] <= 4
+
+        r_ser_in = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--sample-interval-ms", "500"],
+            input=series_ndjson, capture_output=True, text=True,
+        )
+        assert r_ser_in.returncode == 0 and json.loads(r_ser_in.stdout)["verdict"] == "PASS"
+
     # 5. Static read-only redline check on verify_cc_fan_live.py
     v_src = VERIFY_LIVE_PY.read_text(encoding="utf-8")
     assert "READONLY_JSON_CMD" in v_src and "READONLY_DIAG_CMD" in v_src and "READONLY_STATS_CMD" in v_src
+    assert "--series" in v_src and "verify_series(" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 tamper guards + 4 C->Py E2E + RO audit)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series + 7 tamper guards + C->Py E2E + RO audit)")
 
 
 def run_static_audits() -> None:
@@ -1210,6 +1323,8 @@ def run_static_audits() -> None:
     assert "fan_read_batt_on_charger_w9(" in fan_nocmt
     assert "sysctl__kern_redwood_battery_soc" in fan_nocmt
     assert "lowbatt=%u batt_soc=%d" in fan_src
+    # Wave-11 mode-aware acoustic ramp checks
+    assert "fan_acoustic_ramp_step_w11(" in fan_nocmt
 
     assert "fan_write_caller_allowed" in fan_src, "SpringBoard caller guard missing"
     assert 'strcmp(pname, "SpringBoard") == 0' in fan_src, "Exact SpringBoard process guard missing"
@@ -1285,8 +1400,8 @@ def run_static_audits() -> None:
 
 
 def main() -> int:
-    e2e_blocks = run_host_c_tests()
-    run_verify_live_tests(e2e_blocks)
+    e2e_blocks, series_ndjson = run_host_c_tests()
+    run_verify_live_tests(e2e_blocks, series_ndjson)
     run_static_audits()
     print("ALL_CC_FAN_HOST_TESTS_PASSED")
     return 0

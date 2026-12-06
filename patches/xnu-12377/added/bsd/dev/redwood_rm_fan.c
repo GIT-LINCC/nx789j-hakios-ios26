@@ -1039,6 +1039,69 @@ fan_low_batt_cap_w9(int auto_duty, int batt_soc, bool on_charger,
 }
 /* ---- End pure Wave-9 low-battery gentle thermal cap ---- */
 
+/* ---- Pure Wave-11 mode-aware acoustic slew-rate ramp (FP_ARITH=0) ---- */
+/*
+ * Mode-aware acoustic slew-rate limiter (per 500 ms ramp tick):
+ *   - Explicit user OFF / stall fail-closed (immediate_stop=true, target<=0): instant 0%.
+ *   - Cold start (cur<=0 -> target>0): jump to min(target, 35%) stiction kickstart floor.
+ *   - Emergency heat / stall kick (emergency_heat=true): +20% rapid spin-up.
+ *   - Silent / Quiet Auto (auto_mode==1, manual<=0): softer +5% up / -4% down to eliminate
+ *     audible pitch steps under light/medium load.
+ *   - Smart Auto (auto_mode==2, manual<=0): smooth +8% up / -6% down, accelerating to
+ *     +12% up on sudden high-load surges (target>=75% && gap>25%) for faster 4K60/gaming cooling.
+ *   - Manual constant speeds (manual>0): responsive smooth +10% up / -8% down.
+ */
+static inline int __attribute__((unused))
+fan_acoustic_ramp_step_w11(int cur_duty, int target_duty, int auto_mode, int manual,
+    bool immediate_stop, bool emergency_heat)
+{
+	int up_step, down_step, next;
+
+	if (cur_duty < 0) {
+		cur_duty = 0;
+	} else if (cur_duty > 100) {
+		cur_duty = 100;
+	}
+	if (target_duty < 0) {
+		target_duty = 0;
+	} else if (target_duty > 100) {
+		target_duty = 100;
+	}
+
+	if (manual > 0) {
+		up_step = 10;
+		down_step = 8;
+	} else if (auto_mode == 1) {
+		up_step = 5;
+		down_step = 4;
+	} else {
+		up_step = (target_duty >= 75 && target_duty - cur_duty > 25) ? 12 : 8;
+		down_step = 6;
+	}
+
+	if (target_duty == 0) {
+		if (immediate_stop || cur_duty <= 35) {
+			return 0;
+		}
+		next = cur_duty - down_step;
+		return (next < 35) ? 35 : next;
+	}
+	if (cur_duty == 0) {
+		return (target_duty < 35) ? target_duty : 35;
+	}
+	if (target_duty > cur_duty) {
+		int step = emergency_heat ? 20 : up_step;
+		next = cur_duty + step;
+		return (next > target_duty) ? target_duty : next;
+	}
+	if (target_duty < cur_duty) {
+		next = cur_duty - down_step;
+		return (next < target_duty) ? target_duty : next;
+	}
+	return cur_duty;
+}
+/* ---- End pure Wave-11 mode-aware acoustic slew-rate ramp ---- */
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -1834,7 +1897,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 		g_want_duty = want_duty;
 
 		lck_mtx_lock(&fan_lock);
-		next_duty = fan_acoustic_ramp_step_w6(g_active_duty, want_duty,
+		next_duty = fan_acoustic_ramp_step_w11(g_active_duty, want_duty,
+		    auto_mode, manual,
 		    immediate_stop || g_stall.stalled, emergency_heat || g_stall.kicking);
 		if (!g_running && next_duty > 0) {
 			uint64_t now_ns = 0;
