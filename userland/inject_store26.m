@@ -276,6 +276,26 @@ rw_kbsync_sanitize_hw_guid(const char *raw, char *out, size_t cap)
 	out[n] = '\0';
 	return true;
 }
+
+/*
+ * passd CoreData financed XPC store redirect decision:
+ * Strictly matches g_is_passd && store_type == "NSXPCStore" &&
+ * xpc_service_name has prefix "com.apple.financed." (e.g. "com.apple.financed.service.coredatastore").
+ * Never touches passd's own SQLite stores or any non-passd process.
+ */
+static inline bool
+rw_passd_should_redirect_xpc_store(bool is_passd, const char *store_type, const char *xpc_service_name)
+{
+	static const char k_xpc_type[] = "NSXPCStore";
+	static const char k_fin_prefix[] = "com.apple.financed.";
+	if (!is_passd || store_type == NULL || xpc_service_name == NULL) {
+		return false;
+	}
+	if (strcmp(store_type, k_xpc_type) != 0) {
+		return false;
+	}
+	return strncmp(xpc_service_name, k_fin_prefix, sizeof(k_fin_prefix) - 1u) == 0;
+}
 /* END RW_V54_AUTH_LOGIC */
 
 static void
@@ -3264,12 +3284,42 @@ hook_passd_void_noop(id self, SEL _cmd)
 }
 
 static void
+hook_passd_void_noop1(id self, SEL _cmd, id a1)
+{
+	(void)self;
+	(void)_cmd;
+	(void)a1;
+}
+
+static void
 hook_passd_void_noop2(id self, SEL _cmd, id a1, id a2)
 {
 	(void)self;
 	(void)_cmd;
 	(void)a1;
 	(void)a2;
+}
+
+static id
+hook_passd_nil2(id self, SEL _cmd, id a1, id a2)
+{
+	(void)self;
+	(void)_cmd;
+	(void)a1;
+	(void)a2;
+	return nil;
+}
+
+/* 23G90 FinanceDaemon 0x22c3ff314: processMessagesWithCompletionHandler: takes 0-arg void (^)(void). */
+static void
+hook_passd_fd_process_msgs(id self, SEL _cmd, id handler)
+{
+	(void)self;
+	(void)_cmd;
+	if (handler != nil) {
+		void (^cb)(void) = (void (^)(void))handler;
+		cb();
+	}
 }
 
 static BOOL
@@ -3303,17 +3353,145 @@ hook_passd_bool_no(id self, SEL _cmd)
 	return NO;
 }
 
+/*
+ * Universal CoreData safety net inside passd (eliminates ALL FinanceKit/CoreDataProvider.swift:29
+ * shared & :34 background try! SIGTRAP(5) crashes against disabled com.apple.financed without
+ * linking CoreData.framework):
+ * Redirects any NSXPCStore targeting com.apple.financed.* to Apple CoreData's in-memory SQLite
+ * store (type="SQLite", URL="file:///dev/null") with XPC/remote-change/CloudKit options cleared.
+ */
+static void (*orig_passd_psc_add_desc)(id, SEL, id, id);
+static void
+hook_passd_psc_add_desc(id self, SEL _cmd, id desc, id completionHandler)
+{
+	if (g_is_passd && desc != nil) {
+		SEL typeSel = sel_registerName("type");
+		SEL optsSel = sel_registerName("options");
+		id typeObj = [desc respondsToSelector:typeSel]
+		    ? ((id (*)(id, SEL))objc_msgSend)(desc, typeSel) : nil;
+		id optsObj = [desc respondsToSelector:optsSel]
+		    ? ((id (*)(id, SEL))objc_msgSend)(desc, optsSel) : nil;
+		NSString *typeStr = [typeObj isKindOfClass:[NSString class]] ? (NSString *)typeObj : nil;
+		NSString *svcStr = nil;
+		if ([optsObj isKindOfClass:[NSDictionary class]]) {
+			id v = [(NSDictionary *)optsObj objectForKey:@"NSXPCStoreServiceName"];
+			if ([v isKindOfClass:[NSString class]]) {
+				svcStr = (NSString *)v;
+			}
+		}
+		if (rw_passd_should_redirect_xpc_store(g_is_passd,
+		        typeStr != nil ? typeStr.UTF8String : NULL,
+		        svcStr != nil ? svcStr.UTF8String : NULL)) {
+			id copyDesc = [desc copy];
+			if (copyDesc != nil) {
+				SEL setTypeSel = sel_registerName("setType:");
+				SEL setURLSel = sel_registerName("setURL:");
+				SEL setOptSel = sel_registerName("setOption:forKey:");
+				SEL setCKSel = sel_registerName("setCloudKitContainerOptions:");
+				if ([copyDesc respondsToSelector:setTypeSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(copyDesc, setTypeSel, @"SQLite");
+				}
+				if ([copyDesc respondsToSelector:setURLSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(copyDesc, setURLSel,
+					    [NSURL fileURLWithPath:@"/dev/null"]);
+				}
+				if ([copyDesc respondsToSelector:setOptSel]) {
+					((void (*)(id, SEL, id, id))objc_msgSend)(
+					    copyDesc, setOptSel, nil, @"NSXPCStoreServiceName");
+					((void (*)(id, SEL, id, id))objc_msgSend)(
+					    copyDesc, setOptSel, nil, @"NSXPCStoreDaemonize");
+					((void (*)(id, SEL, id, id))objc_msgSend)(
+					    copyDesc, setOptSel, nil,
+					    @"NSPersistentStoreRemoteChangeNotificationOptionKey");
+				}
+				if ([copyDesc respondsToSelector:setCKSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(copyDesc, setCKSel, nil);
+				}
+				static int redirect_logged = 0;
+				if (__atomic_fetch_add(&redirect_logged, 1, __ATOMIC_RELAXED) < 4) {
+					rw_log("redwood_store[passd]: redirected CoreData NSXPCStore(%s) -> SQLite(/dev/null)\n",
+					    svcStr.UTF8String);
+				}
+				if (orig_passd_psc_add_desc != NULL) {
+					orig_passd_psc_add_desc(self, _cmd, copyDesc, completionHandler);
+				}
+				return;
+			}
+		}
+	}
+	if (orig_passd_psc_add_desc != NULL) {
+		orig_passd_psc_add_desc(self, _cmd, desc, completionHandler);
+	}
+}
+
+static id (*orig_passd_psc_add_type)(id, SEL, id, id, id, id, NSError *__autoreleasing *);
+static id
+hook_passd_psc_add_type(id self, SEL _cmd, id storeType, id configuration, id storeURL,
+    id options, NSError *__autoreleasing *error)
+{
+	if (g_is_passd) {
+		NSString *typeStr = [storeType isKindOfClass:[NSString class]] ? (NSString *)storeType : nil;
+		NSString *svcStr = nil;
+		if ([options isKindOfClass:[NSDictionary class]]) {
+			id v = [(NSDictionary *)options objectForKey:@"NSXPCStoreServiceName"];
+			if ([v isKindOfClass:[NSString class]]) {
+				svcStr = (NSString *)v;
+			}
+		}
+		if (rw_passd_should_redirect_xpc_store(g_is_passd,
+		        typeStr != nil ? typeStr.UTF8String : NULL,
+		        svcStr != nil ? svcStr.UTF8String : NULL)) {
+			NSMutableDictionary *cleanOpts = [options isKindOfClass:[NSDictionary class]]
+			    ? [(NSDictionary *)options mutableCopy]
+			    : [NSMutableDictionary dictionary];
+			[cleanOpts removeObjectForKey:@"NSXPCStoreServiceName"];
+			[cleanOpts removeObjectForKey:@"NSXPCStoreDaemonize"];
+			[cleanOpts removeObjectForKey:@"NSPersistentStoreRemoteChangeNotificationOptionKey"];
+			static int type_redirect_logged = 0;
+			if (__atomic_fetch_add(&type_redirect_logged, 1, __ATOMIC_RELAXED) < 4) {
+				rw_log("redwood_store[passd]: redirected CoreData sync NSXPCStore(%s) -> SQLite(/dev/null)\n",
+				    svcStr.UTF8String);
+			}
+			if (orig_passd_psc_add_type != NULL) {
+				return orig_passd_psc_add_type(self, _cmd, @"SQLite", configuration,
+				    [NSURL fileURLWithPath:@"/dev/null"], cleanOpts, error);
+			}
+			return nil;
+		}
+	}
+	if (orig_passd_psc_add_type != NULL) {
+		return orig_passd_psc_add_type(self, _cmd, storeType, configuration, storeURL, options, error);
+	}
+	return nil;
+}
+
 static void
 install_passd_hooks(void)
 {
 	if (!g_is_passd) {
 		return;
 	}
+	static bool done_cd = false;
 	static bool done_fk = false;
 	static bool done_mt = false;
+	static bool done_pt = false;
+	static bool done_fd = false;
 	static bool done_fs = false;
 	static bool done_cs = false;
 
+	/* 0. Universal CoreData safety net: redirect any NSXPCStore(com.apple.financed.*) to in-memory
+	 *    SQLite(/dev/null) so CoreDataProvider.swift:29 (shared) & :34 (background) NEVER try!-trap. */
+	if (!done_cd && objc_getClass("NSPersistentStoreCoordinator") != Nil) {
+		done_cd = true;
+		int cnt = 0;
+		cnt += rw_hook_method("NSPersistentStoreCoordinator",
+		    "addPersistentStoreWithDescription:completionHandler:",
+		    false, (IMP)hook_passd_psc_add_desc, (IMP *)&orig_passd_psc_add_desc) ? 1 : 0;
+		cnt += rw_hook_method("NSPersistentStoreCoordinator",
+		    "addPersistentStoreWithType:configuration:URL:options:error:",
+		    false, (IMP)hook_passd_psc_add_type, (IMP *)&orig_passd_psc_add_type) ? 1 : 0;
+		rw_log("redwood_store[passd]: CoreData financed NSXPCStore guard armed (%d)\n", cnt);
+	}
 	/* 1. Primary boot SIGTRAP(5) fix: PDServer -> +[FKPaymentTransactionProcessor makeTransactionProcessor]
 	 *    -> FinanceKit/CoreDataProvider.swift:34 try! against disabled com.apple.financed. */
 	if (!done_fk && objc_getClass("FKPaymentTransactionProcessor") != Nil) {
@@ -3354,6 +3532,42 @@ install_passd_hooks(void)
 		    false, (IMP)hook_passd_bool_yes_arg_err, NULL) ? 1 : 0;
 		rw_log("redwood_store[passd]: PDMerchantTokenMetadataCache guard armed (%d)\n", cnt);
 	}
+	/* 2b. Suppress PDPredictedTransactionNotificationCoordinator background FinanceStore queries. */
+	if (!done_pt && objc_getClass("PDPredictedTransactionNotificationCoordinator") != Nil) {
+		done_pt = true;
+		int cnt = 0;
+		cnt += rw_hook_method("PDPredictedTransactionNotificationCoordinator", "scheduleActivity",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDPredictedTransactionNotificationCoordinator",
+		    "performScheduledActivityWithIdentifier:activityCriteria:",
+		    false, (IMP)hook_passd_void_noop2, NULL) ? 1 : 0;
+		rw_log("redwood_store[passd]: PDPredictedTransactionNotificationCoordinator guard armed (%d)\n", cnt);
+	}
+	/* 2c. Suppress FinanceDaemon WalletMessagingProvider & AccountNotificationHandler entry points. */
+	if (!done_fd &&
+	    (objc_getClass("FDWalletMessagingProvider") != Nil ||
+	     objc_getClass("FDAccountNotificationHandler") != Nil)) {
+		done_fd = true;
+		int cnt = 0;
+		cnt += rw_hook_method("FDWalletMessagingProvider", "processMessagesWithCompletionHandler:",
+		    false, (IMP)hook_passd_fd_process_msgs, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FDWalletMessagingProvider", "connectApplicationMessageSink:",
+		    false, (IMP)hook_passd_void_noop1, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FDWalletMessagingProvider",
+		    "applicationMessageSink:createContentForMessageWithRegistration:",
+		    false, (IMP)hook_passd_nil2, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FDWalletMessagingProvider",
+		    "applicationMessageSink:removedMessageWithRegistration:",
+		    false, (IMP)hook_passd_void_noop2, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FDWalletMessagingProvider",
+		    "applicationMessageSink:tappedMessageWithRegistration:",
+		    false, (IMP)hook_passd_void_noop2, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FDAccountNotificationHandler", "primaryAppleAccountWasAdded",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FDAccountNotificationHandler", "primaryAppleAccountWasDeleted",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		rw_log("redwood_store[passd]: FinanceDaemon guard armed (%d)\n", cnt);
+	}
 	/* 3. Suppress PDFinanceSyncManager 8x XPC retry & retryTimer spin against disabled financed. */
 	if (!done_fs && objc_getClass("PDFinanceSyncManager") != Nil) {
 		done_fs = true;
@@ -3366,13 +3580,16 @@ install_passd_hooks(void)
 		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
 		rw_log("redwood_store[passd]: PDFinanceSyncManager guard armed (%d)\n", cnt);
 	}
-	/* 4. Suppress CKError 4097 CloudKit init storms via Apple's built-in _queue_canInitializeContainer gate. */
+	/* 4. Suppress CKError 4097 CloudKit init storms across all 4 PDCloudStoreContainer classes
+	 *    (including PDPassSyncCloudStoreContainer / SyncSecure override at 0x1000a6ee4). */
 	if (!done_cs && objc_getClass("PDCloudStoreContainer") != Nil) {
 		done_cs = true;
 		int cnt = 0;
 		cnt += rw_hook_method("PDCloudStoreContainer", "_queue_canInitializeContainer",
 		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
 		cnt += rw_hook_method("PDPassCloudStoreContainer", "_queue_canInitializeContainer",
+		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDPassSyncCloudStoreContainer", "_queue_canInitializeContainer",
 		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
 		cnt += rw_hook_method("PDApplePayCloudStoreContainer", "_queue_canInitializeContainer",
 		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
@@ -3433,7 +3650,9 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	const char *base = strrchr(name, '/');
 	base = base != NULL ? base + 1 : name;
 	if (g_is_passd) {
-		if (strcmp(base, "FinanceKit") == 0) {
+		if (strcmp(base, "CoreData") == 0 ||
+		    strcmp(base, "FinanceKit") == 0 ||
+		    strcmp(base, "FinanceDaemon") == 0) {
 			rw_install_all_objc_hooks();
 		}
 		return;

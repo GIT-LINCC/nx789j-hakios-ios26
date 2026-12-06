@@ -74,6 +74,7 @@ PASSD_ALLOWED_MACH_SERVICES = (
     "com.apple.passd.in-app-payment",
     "com.apple.passd.payment",
     "com.apple.passd.library",
+    "com.apple.passd.assertions",
 )
 PASSD_FORBIDDEN_MACH_TOKENS = (
     "cloud-store",
@@ -835,7 +836,13 @@ strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "Placeholder.mill"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "_addiTunesStoreAccountType"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "FKPaymentTransactionProcessor"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "PDMerchantTokenMetadataCache"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "PDPredictedTransactionNotificationCoordinator"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "FDWalletMessagingProvider"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "FDAccountNotificationHandler"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "NSPersistentStoreCoordinator"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "com.apple.financed."
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "PDFinanceSyncManager"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "PDPassSyncCloudStoreContainer"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "_queue_canInitializeContainer"
 ! strings "$BIN_OUT/libredwood26_store.dylib" | grep -qi "annibale"
 echo "  [10f/18] libredwood26_store.dylib (arm64e PAC00 + Weather/VFX/AppStore sapd Mescal + catalog + akd) OK ($(stat -c%s "$BIN_OUT/libredwood26_store.dylib") B)"
@@ -1294,6 +1301,7 @@ allowed = (
     "com.apple.passd.in-app-payment",
     "com.apple.passd.payment",
     "com.apple.passd.library",
+    "com.apple.passd.assertions",
 )
 forbidden_tokens = ("cloud-store", ".aps", "alloy", "nf-events", "usernotifications.delegate")
 orig = plistlib.loads(raw)
@@ -1580,7 +1588,7 @@ passd_pl = plistlib.loads(Path(sys.argv[9]).read_bytes())
 assert passd_pl["Label"] == "com.apple.passd"
 assert passd_pl["RunAtLoad"] is False and passd_pl["KeepAlive"] is False and passd_pl["EnablePressuredExit"] is True
 assert "LaunchEvents" not in passd_pl and "PublishesEvents" not in passd_pl and "Disabled" not in passd_pl
-assert set(passd_pl["MachServices"].keys()) == {{"com.apple.passd.in-app-payment", "com.apple.passd.payment", "com.apple.passd.library"}}
+assert set(passd_pl["MachServices"].keys()) == {{"com.apple.passd.in-app-payment", "com.apple.passd.payment", "com.apple.passd.library", "com.apple.passd.assertions"}}
 print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice/passd + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 

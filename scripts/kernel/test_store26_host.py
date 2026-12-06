@@ -101,7 +101,11 @@ def gate1_static_and_lf() -> None:
     assert "PDMerchantTokenMetadataCache" in mtxt and "startRefreshingMetadata" in mtxt
     assert "deleteAllMetadataInFinanceWithError:" in mtxt and "deleteUsageMetadataInFinanceWithError:" in mtxt
     assert "PDFinanceSyncManager" in mtxt and "PDCloudStoreContainer" in mtxt
-    assert "_queue_canInitializeContainer" in mtxt
+    assert "PDPassSyncCloudStoreContainer" in mtxt and "_queue_canInitializeContainer" in mtxt
+    assert "PDPredictedTransactionNotificationCoordinator" in mtxt
+    assert "FDWalletMessagingProvider" in mtxt and "FDAccountNotificationHandler" in mtxt
+    assert "rw_passd_should_redirect_xpc_store" in mtxt
+    assert "NSPersistentStoreCoordinator" in mtxt and "addPersistentStoreWithDescription:completionHandler:" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -150,7 +154,7 @@ def gate1_static_and_lf() -> None:
     assert "com.redwood.sapd.plist" in pack_txt
     assert "com.apple.akd.plist" in pack_txt and "patch_akd_plist" in pack_txt
     assert "com.apple.passd.plist" in pack_txt and "sanitize_passd_plist" in pack_txt
-    assert "com.apple.passd.in-app-payment" in pack_txt and "com.apple.passd.payment" in pack_txt and "com.apple.passd.library" in pack_txt
+    assert "com.apple.passd.in-app-payment" in pack_txt and "com.apple.passd.payment" in pack_txt and "com.apple.passd.library" in pack_txt and "com.apple.passd.assertions" in pack_txt
     assert "mobileactivationd" in pack_txt and "appleaccountd" in pack_txt
     assert 'store_entry = old_store_entry_v2 + " passd"' in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
@@ -646,6 +650,19 @@ int main(void) {
     assert(rw_proc_is_passd_only("") == false);
     assert(rw_proc_is_passd_only(NULL) == false);
 
+    /* 4b. passd CoreData financed NSXPCStore -> SQLite(/dev/null) redirect decision matrix */
+    assert(rw_passd_should_redirect_xpc_store(true, "NSXPCStore", "com.apple.financed.service.coredatastore") == true);
+    assert(rw_passd_should_redirect_xpc_store(true, "NSXPCStore", "com.apple.financed.service.store") == true);
+    assert(rw_passd_should_redirect_xpc_store(false, "NSXPCStore", "com.apple.financed.service.coredatastore") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "SQLite", "com.apple.financed.service.coredatastore") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "InMemory", "com.apple.financed.service.coredatastore") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "NSXPCStore", "com.apple.passd.store") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "NSXPCStore", "com.apple.financed") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "NSXPCStore", "") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "NSXPCStore", NULL) == false);
+    assert(rw_passd_should_redirect_xpc_store(true, NULL, "com.apple.financed.service.coredatastore") == false);
+    assert(rw_passd_should_redirect_xpc_store(true, "", "com.apple.financed.service.coredatastore") == false);
+
     /* 5. AMSAnisette type==1 (X-Apple-MD/M) vs type==2 (X-Apple-AMD/M) vs passthrough */
     assert(rw_ams_anisette_decide(false, 1L) == RW_AMS_ANI_PASSTHROUGH);
     assert(rw_ams_anisette_decide(false, 2L) == RW_AMS_ANI_PASSTHROUGH);
@@ -998,6 +1015,7 @@ def gate3_pack_ast_check() -> None:
             "com.apple.passd.in-app-payment": True,
             "com.apple.passd.payment": True,
             "com.apple.passd.library": True,
+            "com.apple.passd.assertions": True,
             "com.apple.passd.cloud-store": True,
             "com.apple.passd.aps": True,
             "com.apple.private.alloy.applepay-idswake": True,
@@ -1017,8 +1035,9 @@ def gate3_pack_ast_check() -> None:
         "com.apple.passd.in-app-payment",
         "com.apple.passd.payment",
         "com.apple.passd.library",
+        "com.apple.passd.assertions",
     }
-    assert passd_rep["mach_services_kept"] == 3 and passd_rep["mach_services_dropped"] == 8
+    assert passd_rep["mach_services_kept"] == 4 and passd_rep["mach_services_dropped"] == 8
     try:
         pfp.sanitize_passd_plist(plistlib.dumps({
             "Label": "com.apple.passd",
