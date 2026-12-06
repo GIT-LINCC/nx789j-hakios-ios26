@@ -252,6 +252,10 @@ cmd_doctor(void)
 	printf("akd_kc_substrate: %s (/var/jb/usr/lib/libsubstrate.dylib)\n", sub_ok ? "PASS" : "MISSING");
 	if (!sub_ok) warnings++;
 
+	bool akd_pl = (access("/System/Library/LaunchDaemons/com.apple.akd.plist", R_OK) == 0);
+	printf("akd_daemon_plist: %s (/System/Library/LaunchDaemons/com.apple.akd.plist)\n", akd_pl ? "PASS" : "MISSING");
+	if (!akd_pl) warnings++;
+
 	bool ic_store = false, ic_bio = false, ic_safe = true;
 	int ifd = open("/redwood/etc/inject.conf", O_RDONLY);
 	if (ifd >= 0) {

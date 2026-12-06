@@ -1004,6 +1004,53 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  corespotlightservice sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}} MachService, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
 PYCS
 
+# 3a-1b4. Restore & sanitize stock 23G90 com.apple.akd.plist (v42: strict on-demand AuthKit/Apple ID/Anisette XPC daemon, 0 RunAtLoad/LaunchEvents, 0 collisions)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" "$SYNC/scripts/pack" <<'PYAK'
+import os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+sys.path.insert(0, sys.argv[4])
+import sysopt_rootfs_patch as srp  # noqa: E402
+
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+fname = "com.apple.akd.plist"
+cached = ro_bb_re / "extracted" / fname
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+if cached.is_file():
+    raw = cached.read_bytes()
+else:
+    assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+    env = dict(os.environ, APFS_TOOL_VOLUME="0")
+    r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"], capture_output=True, env=env, check=True)
+    raw = r.stdout
+
+sanitized, rep = srp.patch_akd_plist(raw)
+ak_svcs = set(rep["kept_services"])
+for d in (ld_dir, la_dir):
+    if not d.is_dir():
+        continue
+    for p in sorted(d.glob("*.plist")):
+        if p.name in (fname, "com.apple.jetsamproperties.V53.plist"):
+            continue
+        od = plistlib.loads(p.read_bytes())
+        if od.get("Disabled") is True:
+            continue
+        oms = od.get("MachServices")
+        if isinstance(oms, dict):
+            ov = ak_svcs & set(oms.keys())
+            assert not ov, f"akd MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+dst = ld_dir / fname
+dst.write_bytes(sanitized)
+os.chmod(dst, 0o644)
+total_ld = len(list(ld_dir.glob("*.plist")))
+print(f"  akd sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}} MachServices, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
+PYAK
+
 # 3a-1c. Optional v18 P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"

@@ -511,6 +511,69 @@ def patch_corespotlightservice_plist(raw_bytes: bytes) -> tuple[bytes, dict[str,
     return out, report
 
 
+def patch_akd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize stock 23G90 com.apple.akd.plist to strict on-demand AuthKit XPC.
+
+    Preserves all 13 stock com.apple.ak.* MachServices (including com.apple.ak.auth.xpc
+    and com.apple.ak.anisette.xpc), enforces RunAtLoad=False, EnablePressuredExit=True,
+    EnableTransactions=True, UserName=mobile, and strips LaunchEvents/KeepAlive/Disabled
+    so akd produces ZERO screen-lock or dark-standby background wakeups.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.akd":
+        raise ValueError("input plist is not com.apple.akd")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.akd.plist missing MachServices")
+    for req_svc in ("com.apple.ak.auth.xpc", "com.apple.ak.anisette.xpc"):
+        if req_svc not in orig_ms:
+            raise ValueError(f"com.apple.akd.plist missing required MachService {req_svc}")
+
+    patched = dict(orig)
+    removed_keys: list[str] = []
+    for k in ("KeepAlive", "PublishesEvents", "LaunchEvents", "Disabled"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = 10
+    patched["ExitTimeOut"] = 5
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.akd"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["UserName"] == "mobile"
+    for k in ("KeepAlive", "PublishesEvents", "LaunchEvents"):
+        assert k not in check
+    assert "com.apple.ak.auth.xpc" in check["MachServices"]
+    assert "com.apple.ak.anisette.xpc" in check["MachServices"]
+
+    report = {
+        "label": check["Label"],
+        "run_at_load": check["RunAtLoad"],
+        "enable_pressured_exit": check["EnablePressuredExit"],
+        "enable_transactions": check["EnableTransactions"],
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
+    return out, report
+
+
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Apply 8 GiB NX789J Jetsam budget tuning to com.apple.jetsamproperties.V53.plist (bplist00)."""
     orig = plistlib.loads(raw_bytes)
@@ -787,7 +850,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     # com.apple.corespotlightservice, or com.redwood.* (incl. xpc-sink)!
     def _is_guarded_owner(label: str) -> bool:
         return (
-            label in ("com.apple.bluetoothd", "com.apple.sharingd", "com.apple.corespotlightservice")
+            label in ("com.apple.bluetoothd", "com.apple.sharingd", "com.apple.corespotlightservice", "com.apple.akd")
             or label.startswith("com.redwood.")
         )
 

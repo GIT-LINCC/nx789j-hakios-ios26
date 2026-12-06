@@ -1222,6 +1222,62 @@ hook_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
 	orig_nat_fetch(self, _cmd, prov, completion);
 }
 
+/* AKAnisetteProvisioningService XPC delegate hooks (inside akd) */
+static void (*orig_svc_fetch)(id, SEL, id, BOOL, void (^)(id, NSError *));
+static void
+hook_svc_fetch(id self, SEL _cmd, id ctx, BOOL prov, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			NSDictionary *hdrs = rw_fetch_anisette_headers();
+			id akd = rw_build_ak_anisette_data(hdrs);
+			if (akd != nil) {
+				rw_log("redwood_store[%s]: AKAnisetteProvisioningService XPC relay OK (rinfo=%s)\n",
+				    g_proc, ((NSString *)hdrs[@"X-Apple-I-MD-RINFO"]).UTF8String);
+				completion(akd, nil);
+				return;
+			}
+			orig_svc_fetch(self, _cmd, ctx, prov, completion);
+		});
+		return;
+	}
+	orig_svc_fetch(self, _cmd, ctx, prov, completion);
+}
+
+static void (*orig_svc_prov)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_prov(id self, SEL _cmd, id ctx, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_svc_prov(self, _cmd, ctx, completion);
+		});
+		return;
+	}
+	orig_svc_prov(self, _cmd, ctx, completion);
+}
+
+static void (*orig_svc_sync)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_sync(id self, SEL _cmd, id ctx, id simData, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_svc_sync(self, _cmd, ctx, simData, completion);
+		});
+		return;
+	}
+	orig_svc_sync(self, _cmd, ctx, simData, completion);
+}
+
 static void (*orig_nat_prov)(id, SEL, void (^)(BOOL, NSError *));
 static void
 hook_nat_prov(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
@@ -1413,6 +1469,7 @@ static void
 install_anisette_hooks(void)
 {
 	static bool done_nat = false;
+	static bool done_svc = false;
 	static bool done_apc = false;
 	static bool done_ams_ani = false;
 	static bool done_req_ani = false;
@@ -1427,6 +1484,17 @@ install_anisette_hooks(void)
 		cnt += rw_hook_method("AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:",
 		    false, (IMP)hook_nat_sync, (IMP *)&orig_nat_sync) ? 1 : 0;
 		rw_log("redwood_store[%s]: AKNativeAnisetteService opt-in relay armed (%d)\n", g_proc, cnt);
+	}
+	if (!done_svc && objc_getClass("AKAnisetteProvisioningService") != Nil) {
+		done_svc = true;
+		int cnt = 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:",
+		    false, (IMP)hook_svc_fetch, (IMP *)&orig_svc_fetch) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "provisionAnisetteForContext:withCompletion:",
+		    false, (IMP)hook_svc_prov, (IMP *)&orig_svc_prov) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningService", "syncAnisetteForContext:withSIMData:completion:",
+		    false, (IMP)hook_svc_sync, (IMP *)&orig_svc_sync) ? 1 : 0;
+		rw_log("redwood_store[%s]: AKAnisetteProvisioningService XPC relay armed (%d)\n", g_proc, cnt);
 	}
 	if (!done_apc && objc_getClass("AKAnisetteProvisioningController") != Nil) {
 		done_apc = true;
