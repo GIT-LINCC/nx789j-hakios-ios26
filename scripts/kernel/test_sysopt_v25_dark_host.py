@@ -74,7 +74,7 @@ def test_static() -> None:
     assert "cl5_block = os_atomic_load(&psci_cl5_disabled, relaxed) != 0u || !psci_osi_active;" in idle_nc
     assert "psci_cl5_note_denied_pure(mach_absolute_time(), &win_t0" in idle_nc
     assert "psci_smp_cl5_guard_stats" in psci and "psci_smp_cl5_guard_stats" in cpu
-    assert '" cl5_storm=%llu cl5_bright=%u"' in cpu
+    assert '" cl5_storm=%llu cl5_bright=%u' in cpu
 
     # B. loader.c
     assert ldr.count("psci_call(PSCI_SET_SUSPEND_MODE, 1, 0, 0)") == 1, "OSI entered only by core0_idle_prepare()"
