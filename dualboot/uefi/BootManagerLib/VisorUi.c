@@ -1,18 +1,20 @@
 /**
-  NX789J Dual-Design-Language 120Hz Touch + Multi-Page Boot Menu Engine (v8):
+  NX789J Dual-Design-Language 120Hz Touch + Multi-Page Boot Menu Engine (v10):
     - Page 0 ("Startup Options"):
         0: Android 15   — Official Google Material Design 3 Dark Tonal (Green #3DDC84)
         1: iOS 26.6.2   — Official Apple Monochrome Titanium Dark + Subtle Liquid Glass
-                          (No wallpaper; deep obsidian canvas, smoked dark glass, 1px directional
-                          silver Fresnel catchlight rim, .interactive() luminous sheen press)
+                          (Lazily pre-baked after Frame 1 for faster OLED light-up; deep obsidian
+                          canvas, smoked dark glass, 1px silver Fresnel rim, .interactive() press)
         2: Power Off    — Official Google Material Design 3 Dark Error Tonal (Red #FF453A)
         3: Other Modes  — Official Google Material Design 3 Cool Slate/Blue Tonal -> Page 1!
+      + Live top telemetry pill (active slot, GPT retry counter, SMEM battery %, RO SPMI charging)
     - Page 1 ("Other Modes" — All authentic Material Design 3 Dark Tonal):
-        0: Recovery     (PMK8550 SDAM 0x71:0x48 = 0x01)
-        1: Fastboot     (PMK8550 SDAM 0x71:0x48 = 0x02)
-        2: EDL (9008)   (SCM qcom_scm_set_download_mode(1) + PSCI warm reset)
-        3: Reboot Menu  (Clean cold restart)
-        4: Back         (120Hz spring morph back to Startup Options)
+        0: Safe Android (Warm) (Explicit dual-cookie + VIRT_WDT fallback bypassing direct boot)
+        1: Recovery     (PMK8550 SDAM 0x71:0x48 = 0x01)
+        2: Fastboot     (PMK8550 SDAM 0x71:0x48 = 0x02)
+        3: EDL (9008)   (SCM qcom_scm_set_download_mode(1) + PSCI warm reset)
+        4: Reboot Menu  (Clean cold restart)
+        5: Back         (120Hz spring morph back to Startup Options)
     - True 120Hz BOE NT37801 + SM8750 DPU Hardware Double-Buffering (WC) + 64-bit SWAR + Touch!
   Pure integer math (-mno-implicit-float safe).
   Font primitives adapted from IO-ZetZor/Visor-BootManager (BSD-2-Clause).
@@ -124,7 +126,10 @@ STATIC CONST M3_PALETTE mPalPurple = {
 #define APPLE_TITANIUM          ((VCOL){ 0xE5, 0xE5, 0xEA })
 #define M3_ERROR_RED            ((VCOL){ 0xFF, 0xB4, 0xAB })
 
-/* Status band geometry for <0.2ms 120Hz partial updates */
+/* Status & Telemetry band geometry for <0.2ms 120Hz partial updates */
+#define TELEM_BAND_Y0           540
+#define TELEM_BAND_Y1           612
+#define TELEM_BAND_H            (TELEM_BAND_Y1 - TELEM_BAND_Y0)
 #define STATUS_BAND_Y0          2056
 #define STATUS_BAND_Y1          2218
 #define STATUS_BAND_H           (STATUS_BAND_Y1 - STATUS_BAND_Y0)
@@ -611,6 +616,18 @@ STATIC VOID DrawRebootIcon (UINT32 *Buf, UINT32 Wc, UINT32 Hc, INT32 Cx, INT32 C
   DrawCapsuleLine (Buf, Wc, Hc, Cx + R + 2,  Cy - R + 2, Cx + R + 2, Cy - R + 16, 4, C, A);
 }
 
+STATIC VOID DrawShieldIcon (UINT32 *Buf, UINT32 Wc, UINT32 Hc, INT32 Cx, INT32 Cy, INT32 Sz, VCOL C, UINT32 A) {
+  INT32 Hw = (Sz * 36) / 100, Hh = (Sz * 42) / 100;
+  DrawCapsuleLine (Buf, Wc, Hc, Cx, Cy - Hh, Cx + Hw, Cy - Hh / 2, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx, Cy - Hh, Cx - Hw, Cy - Hh / 2, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx - Hw, Cy - Hh / 2, Cx - Hw + 4, Cy + Hh / 4, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx + Hw, Cy - Hh / 2, Cx + Hw - 4, Cy + Hh / 4, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx - Hw + 4, Cy + Hh / 4, Cx, Cy + Hh, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx + Hw - 4, Cy + Hh / 4, Cx, Cy + Hh, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx - Hw / 2 + 4, Cy + 2, Cx - 3, Cy + Hh / 3, 4, C, A);
+  DrawCapsuleLine (Buf, Wc, Hc, Cx - 3, Cy + Hh / 3, Cx + Hw / 2 - 2, Cy - Hh / 4, 4, C, A);
+}
+
 STATIC VOID DrawBackArrowIcon (UINT32 *Buf, UINT32 Wc, UINT32 Hc, INT32 Cx, INT32 Cy, INT32 Sz, VCOL C, UINT32 A) {
   INT32 Arm = (Sz * 34) / 100;
   DrawCapsuleLine (Buf, Wc, Hc, Cx - Arm, Cy, Cx + Arm, Cy, 4, C, A);
@@ -1004,10 +1021,11 @@ STATIC CONST M3_PALETTE *GetM3Palette (UINT32 Page, UINT32 Sel) {
     return &mPalGreen;
   }
   /* Page 1: Other Modes */
-  if (Sel == 0U) return &mPalBlue;     /* Recovery */
-  if (Sel == 1U) return &mPalAmber;    /* Fastboot / Bootloader */
-  if (Sel == 2U) return &mPalOrange;   /* EDL 9008 */
-  if (Sel == 3U) return &mPalPurple;   /* Reboot Menu */
+  if (Sel == 0U) return &mPalGreen;    /* Safe Android (Warm Reboot) */
+  if (Sel == 1U) return &mPalBlue;     /* Recovery */
+  if (Sel == 2U) return &mPalAmber;    /* Fastboot / Bootloader */
+  if (Sel == 3U) return &mPalOrange;   /* EDL 9008 */
+  if (Sel == 4U) return &mPalPurple;   /* Reboot Menu */
   return &mPalGreen;                   /* Back */
 }
 
@@ -1051,6 +1069,28 @@ STATIC VOID DrawM3Hints (VISOR_UI_CTX *Ctx, UINT32 *Buf, CONST M3_PALETTE *P, CO
   }
 }
 
+STATIC VOID DrawTelemetryPill (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Page, UINT32 Sel, INT32 Py) {
+  if (Ctx->TelemetryPill[0] == 0) return;
+  UINT32 W = Ctx->Width, H = Ctx->Height;
+  UINTN Tw = TextWidthPx (&gVisorFontMono, Ctx->TelemetryPill, 21);
+  INT32 Pw = (INT32)Tw + 56;
+  if (Pw > (INT32)W - 96) Pw = (INT32)W - 96;
+  INT32 Px = ((INT32)W - Pw) / 2;
+  INT32 Ph = 48;
+
+  if (Page == VISOR_PAGE_MAIN && Sel == 1U) {
+    VCOL Wht = { 255, 255, 255 };
+    FillRoundRectBuf   (Buf, W, H, Px, Py, Pw, Ph, 24, Wht, 18);
+    StrokeRoundRectBuf (Buf, W, H, Px, Py, Pw, Ph, 24, 1, Wht, 52);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, Ctx->TelemetryPill, Px, Pw, Py + 13, APPLE_TITANIUM, 21, 240);
+  } else {
+    CONST M3_PALETTE *P = GetM3Palette (Page, Sel);
+    FillRoundRectBuf   (Buf, W, H, Px, Py, Pw, Ph, 24, P->SurfContHigh, 235);
+    StrokeRoundRectBuf (Buf, W, H, Px, Py, Pw, Ph, 24, 2, P->OutlineVar, 185);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, Ctx->TelemetryPill, Px, Pw, Py + 13, P->OnSurfaceVar, 21, 240);
+  }
+}
+
 /* Page 0 ("Startup Options") in Material Design 3 Dark Tonal (Sel = 0 Android, 2 Power Off, 3 Other Modes) */
 STATIC VOID BuildPageMainM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
   UINT32 W = Ctx->Width, H = Ctx->Height;
@@ -1075,7 +1115,7 @@ STATIC VOID BuildPageMainM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
   FillCircleBuf (Buf, W, H, Wx + Wsz / 2, Wy0 + Wsz / 2, Wsz / 2, Sel0 ? P->Primary : P->SurfContHigh, 255);
   DrawIconBuf   (Ctx, Buf, 0, Wx + 30, Wy0 + 30, 94, Sel0 ? P->OnPrimary : P->OnSurfaceVar, Sel0 ? 255 : 225, FALSE);
   DrawTextBuf   (Ctx, Buf, &gVisorFontSans, "Android 15", Tx, Y0 + 75, Sel0 ? P->OnPrimaryCont : P->OnSurface, 52, Sel0 ? 255 : 230);
-  DrawTextBuf   (Ctx, Buf, &gVisorFontMono, "Stock OS  \xB7  boot_b", Tx, Y0 + 148, Sel0 ? P->OnPrimaryCont : P->OnSurfaceVar, 26, 200);
+  DrawTextBuf   (Ctx, Buf, &gVisorFontMono, Ctx->AndroidSub, Tx, Y0 + 148, Sel0 ? P->OnPrimaryCont : P->OnSurfaceVar, 26, 200);
   if (Sel0) {
     UINTN Nw0 = TextWidthPx (&gVisorFontSans, "Android 15", 52);
     UINTN Dw0 = TextWidthPx (&gVisorFontMono, "DEFAULT", 20);
@@ -1144,28 +1184,31 @@ STATIC VOID BuildPageModesM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
   FillM3Backdrop (Buf, W, H, P);
 
   /* Header */
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "REDMAGIC 10 PRO   \xB7   ADVANCED", 0, (INT32)W, 250, P->OnSurfaceVar, 26, 220);
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Other Modes", 0, (INT32)W, 312, P->OnSurface, 88, 255);
-  FillRoundRectBuf (Buf, W, H, (INT32)W / 2 - 52, 444, 104, 6, 3, P->Primary, 245);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "REDMAGIC 10 PRO   \xB7   ADVANCED", 0, (INT32)W, 240, P->OnSurfaceVar, 26, 220);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Other Modes", 0, (INT32)W, 300, P->OnSurface, 84, 255);
+  FillRoundRectBuf (Buf, W, H, (INT32)W / 2 - 52, 424, 104, 6, 3, P->Primary, 245);
+  DrawTelemetryPill (Ctx, Buf, VISOR_PAGE_MODES, Sel, 458);
 
-  STATIC CONST CHAR8 *Titles[4] = {
+  STATIC CONST CHAR8 *Titles[5] = {
+    "Safe Android (Warm)",
     "Recovery Mode",
     "Fastboot / Bootloader",
     "EDL Mode (9008)",
     "Reboot System"
   };
-  STATIC CONST CHAR8 *Subs[4] = {
+  STATIC CONST CHAR8 *Subs[5] = {
+    "Dual Cookie + VIRT_WDT  \xB7  Bypass Direct Boot",
     "PMK8550 SDAM 0x01  \xB7  Android Recovery",
     "PMK8550 SDAM 0x02  \xB7  ABL Fastboot",
     "SCM DLOAD 0x01  \xB7  Qualcomm 9008 Rescue",
     "PSCI Cold Reset  \xB7  Restart Menu"
   };
 
-  INT32 Cx = 92, Cw = 1032, Ch = 232, Cr = 56, Gap = 28;
-  INT32 YBase = 564;
-  INT32 Wx = Cx + 40, Wsz = 128, Tx = Wx + Wsz + 36, Rx = Cx + Cw - 68;
+  INT32 Cx = 92, Cw = 1032, Ch = 196, Cr = 50, Gap = 20;
+  INT32 YBase = 544;
+  INT32 Wx = Cx + 36, Wsz = 112, Tx = Wx + Wsz + 34, Rx = Cx + Cw - 64;
 
-  for (UINT32 k = 0; k < 4U; k++) {
+  for (UINT32 k = 0; k < 5U; k++) {
     INT32 Cy = YBase + (INT32)k * (Ch + Gap);
     BOOLEAN Act = (Sel == k);
     FillRoundRectBuf   (Buf, W, H, Cx, Cy, Cw, Ch, Cr, Act ? P->PrimaryCont : P->SurfCont, 255);
@@ -1175,34 +1218,35 @@ STATIC VOID BuildPageModesM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
     FillCircleBuf (Buf, W, H, Icx, Icy, Wsz / 2, Act ? P->Primary : P->SurfContHigh, 255);
     VCOL Icol = Act ? P->OnPrimary : P->OnSurfaceVar;
     UINT32 Ia = Act ? 255 : 230;
-    if (k == 0U)      DrawRecoveryIcon (Buf, W, H, Icx, Icy, 76, Icol, Ia);
-    else if (k == 1U) DrawFastbootIcon (Buf, W, H, Icx, Icy, 76, Icol, Ia);
-    else if (k == 2U) DrawEdlIcon      (Buf, W, H, Icx, Icy, 76, Icol, Ia);
-    else              DrawRebootIcon   (Buf, W, H, Icx, Icy, 76, Icol, Ia);
+    if (k == 0U)      DrawShieldIcon   (Buf, W, H, Icx, Icy, 68, Icol, Ia);
+    else if (k == 1U) DrawRecoveryIcon (Buf, W, H, Icx, Icy, 68, Icol, Ia);
+    else if (k == 2U) DrawFastbootIcon (Buf, W, H, Icx, Icy, 68, Icol, Ia);
+    else if (k == 3U) DrawEdlIcon      (Buf, W, H, Icx, Icy, 68, Icol, Ia);
+    else              DrawRebootIcon   (Buf, W, H, Icx, Icy, 68, Icol, Ia);
 
-    DrawTextBuf (Ctx, Buf, &gVisorFontSans, Titles[k], Tx, Cy + 56, Act ? P->OnPrimaryCont : P->OnSurface, 46, Act ? 255 : 235);
-    DrawTextBuf (Ctx, Buf, &gVisorFontMono, Subs[k],   Tx, Cy + 124, Act ? P->OnPrimaryCont : P->OnSurfaceVar, 24, 205);
+    DrawTextBuf (Ctx, Buf, &gVisorFontSans, Titles[k], Tx, Cy + 44, Act ? P->OnPrimaryCont : P->OnSurface, 44, Act ? 255 : 235);
+    DrawTextBuf (Ctx, Buf, &gVisorFontMono, Subs[k],   Tx, Cy + 108, Act ? P->OnPrimaryCont : P->OnSurfaceVar, 23, 205);
 
     if (Act) {
-      StrokeRoundRectBuf (Buf, W, H, Rx - 20, Icy - 20, 40, 40, 20, 4, P->Primary, 255);
-      FillCircleBuf      (Buf, W, H, Rx, Icy, 10, P->Primary, 255);
+      StrokeRoundRectBuf (Buf, W, H, Rx - 18, Icy - 18, 36, 36, 18, 4, P->Primary, 255);
+      FillCircleBuf      (Buf, W, H, Rx, Icy, 9, P->Primary, 255);
     } else {
-      StrokeRoundRectBuf (Buf, W, H, Rx - 18, Icy - 18, 36, 36, 18, 3, P->Outline, 130);
+      StrokeRoundRectBuf (Buf, W, H, Rx - 16, Icy - 16, 32, 32, 16, 3, P->Outline, 130);
     }
   }
 
-  /* Back Pill (Sel == 4) */
-  INT32 Px = 338, Py = 1650, Pw = 540, Ph = 114;
-  BOOLEAN ActBack = (Sel == 4U);
-  FillRoundRectBuf   (Buf, W, H, Px, Py, Pw, Ph, 57, ActBack ? P->PrimaryCont : P->SurfContHigh, 255);
-  StrokeRoundRectBuf (Buf, W, H, Px, Py, Pw, Ph, 57, 2, ActBack ? P->Primary : P->OutlineVar, ActBack ? 205 : 185);
+  /* Back Pill (Sel == 5) */
+  INT32 Px = 338, Py = 1668, Pw = 540, Ph = 108;
+  BOOLEAN ActBack = (Sel == 5U);
+  FillRoundRectBuf   (Buf, W, H, Px, Py, Pw, Ph, 54, ActBack ? P->PrimaryCont : P->SurfContHigh, 255);
+  StrokeRoundRectBuf (Buf, W, H, Px, Py, Pw, Ph, 54, 2, ActBack ? P->Primary : P->OutlineVar, ActBack ? 205 : 185);
   if (ActBack) {
-    FillCircleBuf     (Buf, W, H, Px + 66, Py + Ph / 2, 36, P->Primary, 255);
-    DrawBackArrowIcon (Buf, W, H, Px + 66, Py + Ph / 2, 42, P->OnPrimary, 255);
-    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", Px + 130, Py + 36, P->OnPrimaryCont, 36, 255);
+    FillCircleBuf     (Buf, W, H, Px + 64, Py + Ph / 2, 34, P->Primary, 255);
+    DrawBackArrowIcon (Buf, W, H, Px + 64, Py + Ph / 2, 40, P->OnPrimary, 255);
+    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", Px + 126, Py + 34, P->OnPrimaryCont, 35, 255);
   } else {
-    DrawBackArrowIcon (Buf, W, H, Px + 136, Py + Ph / 2, 40, P->Primary, 235);
-    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", Px + 184, Py + 37, P->OnSurface, 34, 225);
+    DrawBackArrowIcon (Buf, W, H, Px + 136, Py + Ph / 2, 38, P->Primary, 235);
+    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", Px + 184, Py + 35, P->OnSurface, 33, 225);
   }
 
   /* Bottom M3 Status Container Shell */
@@ -1235,7 +1279,7 @@ STATIC VOID BuildSceneIosDarkGlass (VISOR_UI_CTX *Ctx, UINT32 *Buf) {
   StrokeRoundRectBuf (Buf, W, H, Wx, Wy0, Wsz, Wsz, 44, 1, Wht, 24);
   DrawIconBuf (Ctx, Buf, 0, Wx + 30, Wy0 + 30, 94, (VCOL){ 0x98, 0x98, 0x9F }, 215, FALSE);
   DrawTextBuf (Ctx, Buf, &gVisorFontSans, "Android 15", Tx, Y0 + 75, (VCOL){ 0xC7, 0xC7, 0xCC }, 52, 235);
-  DrawTextBuf (Ctx, Buf, &gVisorFontMono, "Stock OS  \xB7  boot_b", Tx, Y0 + 148, (VCOL){ 0x7C, 0x7C, 0x82 }, 26, 215);
+  DrawTextBuf (Ctx, Buf, &gVisorFontMono, Ctx->AndroidSub, Tx, Y0 + 148, (VCOL){ 0x7C, 0x7C, 0x82 }, 26, 215);
   StrokeRoundRectBuf (Buf, W, H, Rx - 18, Y0 + Ch / 2 - 18, 36, 36, 18, 2, (VCOL){ 0x48, 0x48, 0x4A }, 200);
 
   /* Card 1: iOS 26.6.2 (Monochrome Smoked Dark Liquid Glass + 1px Directional Silver Fresnel Rim) */
@@ -1287,6 +1331,10 @@ STATIC VOID BuildSceneIosDarkGlass (VISOR_UI_CTX *Ctx, UINT32 *Buf) {
 STATIC VOID ComposeBaseScene (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Page, UINT32 Sel) {
   UINTN FbBytes = (UINTN)Ctx->Width * Ctx->Height * sizeof (UINT32);
   if (Page == VISOR_PAGE_MAIN && Sel == 1U && Ctx->SceneIosBuf != NULL) {
+    if (!Ctx->SceneIosBuilt) {
+      BuildSceneIosDarkGlass (Ctx, Ctx->SceneIosBuf);
+      Ctx->SceneIosBuilt = TRUE;
+    }
     CopyMem (Buf, Ctx->SceneIosBuf, FbBytes);
   } else if (Page == VISOR_PAGE_MAIN) {
     BuildPageMainM3 (Ctx, Buf, Sel);
@@ -1327,10 +1375,11 @@ STATIC VOID DrawDynamicStatus (
     else if (Sel == 2U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  PSCI Power Off");
     else                AsciiStrCpyS (Status, sizeof (Status), "Open Recovery / Fastboot / EDL / Reboot");
   } else {
-    if (Sel == 0U)      AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Reboot Recovery");
-    else if (Sel == 1U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Reboot Fastboot");
-    else if (Sel == 2U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Enter EDL 9008");
-    else if (Sel == 3U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Cold Reboot");
+    if (Sel == 0U)      AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Safe Warm Android");
+    else if (Sel == 1U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Reboot Recovery");
+    else if (Sel == 2U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Reboot Fastboot");
+    else if (Sel == 3U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Enter EDL 9008");
+    else if (Sel == 4U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Cold Reboot");
     else                AsciiStrCpyS (Status, sizeof (Status), "Return to Startup Options");
   }
 
@@ -1451,7 +1500,7 @@ STATIC VOID PresentFullFrame (VISOR_UI_CTX *Ctx, const UINT32 *Src, BOOLEAN Sync
 }
 
 STATIC VOID PresentFadeIn120 (VISOR_UI_CTX *Ctx, const UINT32 *Target) {
-  UINT64 Freq = ReadCntfrq (), DurTicks = (Freq * 210ULL) / 1000ULL, Start = ReadCntvct ();
+  UINT64 Freq = ReadCntfrq (), DurTicks = (Freq * 160ULL) / 1000ULL, Start = ReadCntvct ();
   for (;;) {
     UINT64 Elapsed = ReadCntvct () - Start;
     UINT32 T = (Elapsed >= DurTicks) ? 256U : (UINT32)((Elapsed * 256ULL) / DurTicks);
@@ -1485,7 +1534,7 @@ STATIC BOOLEAN PresentMorph120 (
   VISOR_INPUT_EVENT    *OutEv
   )
 {
-  UINT64 Freq = ReadCntfrq (), DurTicks = (Freq * 210ULL) / 1000ULL, Start = ReadCntvct ();
+  UINT64 Freq = ReadCntfrq (), DurTicks = (Freq * 175ULL) / 1000ULL, Start = ReadCntvct ();
   UINT32 LastA = 0U;
 
   for (;;) {
@@ -1544,12 +1593,12 @@ STATIC BOOLEAN GetItemRect (
     if (Idx == 3) { *X = 624; *Y = 1468; *W = 500;  *H = 118; *R = 59; return TRUE; }
     return FALSE;
   }
-  if (Idx >= 0 && Idx < 4) {
-    *X = 92; *Y = 564 + Idx * 260; *W = 1032; *H = 232; *R = 56;
+  if (Idx >= 0 && Idx < 5) {
+    *X = 92; *Y = 544 + Idx * 216; *W = 1032; *H = 196; *R = 50;
     return TRUE;
   }
-  if (Idx == 4) {
-    *X = 338; *Y = 1650; *W = 540; *H = 114; *R = 57;
+  if (Idx == 5) {
+    *X = 338; *Y = 1668; *W = 540; *H = 108; *R = 54;
     return TRUE;
   }
   return FALSE;
@@ -1837,15 +1886,15 @@ VisorUiHitTest (
     return -1;
   }
 
-  /* Page 1: Other Modes (4 cards + Back pill) */
+  /* Page 1: Other Modes (5 cards + Back pill) */
   if (X >= 72U && X <= 1144U) {
-    for (UINT32 k = 0; k < 4U; k++) {
-      UINT32 Y0 = 564U + k * 260U;
-      if (Y >= Y0 - 10U && Y <= Y0 + 242U) return (INT32)k;
+    for (UINT32 k = 0; k < 5U; k++) {
+      UINT32 Y0 = 544U + k * 216U;
+      if (Y >= Y0 - 8U && Y <= Y0 + 204U) return (INT32)k;
     }
   }
-  /* Back Pill (338..878, 1650..1764) */
-  if (X >= 290U && X <= 926U && Y >= 1620U && Y <= 1800U) return 4;
+  /* Back Pill (338..878, 1668..1776) */
+  if (X >= 290U && X <= 926U && Y >= 1640U && Y <= 1810U) return 5;
   return -1;
 }
 
@@ -1923,18 +1972,23 @@ VisorUiInit (
   Ctx->PrecheckOk = PrecheckOk;
   if (PrecheckSub != NULL && PrecheckSub[0] != 0) AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), PrecheckSub);
   else AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), "HakiOS XNU  \xB7  vendor_boot_a");
+  AsciiStrCpyS (Ctx->AndroidSub, sizeof (Ctx->AndroidSub), "Stock OS  \xB7  Direct Boot (<1s)");
+  Ctx->TelemetryPill[0] = 0;
 
   DpuInit (Ctx);
 
   UINTN FbBytes = (UINTN)Width * Height * sizeof (UINT32);
   Ctx->FbPages       = EFI_SIZE_TO_PAGES (FbBytes);
   Ctx->StatusBgPages = EFI_SIZE_TO_PAGES ((UINTN)Width * STATUS_BAND_H * sizeof (UINT32));
+  Ctx->TelemBgPages  = EFI_SIZE_TO_PAGES ((UINTN)Width * TELEM_BAND_H * sizeof (UINT32));
   Ctx->BackBuf       = AllocUiPages (Ctx->FbPages);
   Ctx->FromBuf       = AllocUiPages (Ctx->FbPages);
   Ctx->TargetBuf     = AllocUiPages (Ctx->FbPages);
   Ctx->SceneIosBuf   = AllocUiPages (Ctx->FbPages);
   Ctx->StatusBgBuf   = AllocUiPages (Ctx->StatusBgPages);
-  if (!Ctx->BackBuf || !Ctx->FromBuf || !Ctx->TargetBuf || !Ctx->SceneIosBuf || !Ctx->StatusBgBuf) {
+  Ctx->TelemBgBuf    = AllocUiPages (Ctx->TelemBgPages);
+  if (!Ctx->BackBuf || !Ctx->FromBuf || !Ctx->TargetBuf || !Ctx->SceneIosBuf ||
+      !Ctx->StatusBgBuf || !Ctx->TelemBgBuf) {
     VisorUiDeinit (Ctx, TRUE);
     return FALSE;
   }
@@ -1945,8 +1999,8 @@ VisorUiInit (
   Ctx->IconAlpha[1] = UnpackPackBits (gIconApple.Packed,   gIconApple.PackedSize,   gIconApple.UnpackedSize);
   Ctx->IconAlpha[2] = UnpackPackBits (gIconPower.Packed,   gIconPower.PackedSize,   gIconPower.UnpackedSize);
 
-  /* Pre-bake crisp wallpapeless Apple Monochrome Titanium Dark + Liquid Glass scene ONCE */
-  BuildSceneIosDarkGlass (Ctx, Ctx->SceneIosBuf);
+  /* Defer Apple Dark Glass baking until after Frame 1 fade-in for ~150ms faster boot-to-OLED */
+  Ctx->SceneIosBuilt = FALSE;
 
   return TRUE;
 }
@@ -1970,11 +2024,16 @@ VisorUiRender (
   if (Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
   UINTN FbBytes = (UINTN)Ctx->Width * Ctx->Height * sizeof (UINT32);
 
-  /* Compose clean static scene into TargetBuf & snapshot StatusBgBuf for <0.2ms 120Hz status updates */
+  /* Compose clean static scene into TargetBuf & snapshot clean StatusBgBuf + TelemBgBuf */
   ComposeBaseScene (Ctx, Ctx->TargetBuf, Page, Sel);
   if (Ctx->StatusBgBuf != NULL && STATUS_BAND_Y1 <= (INT32)Ctx->Height) {
     CopyMem (Ctx->StatusBgBuf, Ctx->TargetBuf + (UINTN)STATUS_BAND_Y0 * Ctx->Width,
              (UINTN)STATUS_BAND_H * Ctx->Width * sizeof (UINT32));
+  }
+  if (Page == VISOR_PAGE_MAIN && Ctx->TelemBgBuf != NULL && TELEM_BAND_Y1 <= (INT32)Ctx->Height) {
+    CopyMem (Ctx->TelemBgBuf, Ctx->TargetBuf + (UINTN)TELEM_BAND_Y0 * Ctx->Width,
+             (UINTN)TELEM_BAND_H * Ctx->Width * sizeof (UINT32));
+    DrawTelemetryPill (Ctx, Ctx->TargetBuf, Page, Sel, 552);
   }
   DrawDynamicStatus (Ctx, Ctx->TargetBuf, Page, Sel, CountdownMs, MaxCountdownMs, StatusOverride, ProgressPct);
 
@@ -2027,6 +2086,65 @@ VisorUiUpdateStatus (
     CopyRowsToScanout (Ctx->Fb, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
     WriteBackDataCacheRange (Ctx->Fb + (UINTN)Y0 * Ctx->Stride, (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
   }
+}
+
+VOID
+VisorUiSetTelemetry (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     CONST CHAR8   *TelemetryText,
+  IN     CONST CHAR8   *AndroidSub OPTIONAL,
+  IN     CONST CHAR8   *IosSub OPTIONAL,
+  IN     BOOLEAN       LiveRepaint
+  )
+{
+  if (Ctx == NULL) return;
+  if (TelemetryText != NULL) {
+    AsciiStrCpyS (Ctx->TelemetryPill, sizeof (Ctx->TelemetryPill), TelemetryText);
+  }
+  if (AndroidSub != NULL && AndroidSub[0] != 0) {
+    AsciiStrCpyS (Ctx->AndroidSub, sizeof (Ctx->AndroidSub), AndroidSub);
+    Ctx->SceneIosBuilt = FALSE;
+  }
+  if (IosSub != NULL && IosSub[0] != 0) {
+    AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), IosSub);
+    Ctx->SceneIosBuilt = FALSE;
+  }
+  if (!LiveRepaint || !Ctx->FirstFrameDone || Ctx->CurrentPage != VISOR_PAGE_MAIN ||
+      Ctx->BackBuf == NULL || Ctx->TelemBgBuf == NULL || TELEM_BAND_Y1 > (INT32)Ctx->Height) {
+    return;
+  }
+
+  INT32 Y0 = TELEM_BAND_Y0, Y1 = TELEM_BAND_Y1;
+  CopyMem (Ctx->BackBuf + (UINTN)Y0 * Ctx->Width, Ctx->TelemBgBuf,
+           (UINTN)(Y1 - Y0) * Ctx->Width * sizeof (UINT32));
+  DrawTelemetryPill (Ctx, Ctx->BackBuf, Ctx->CurrentPage, Ctx->CurrentSel, 552);
+
+  if (Ctx->Dpu.Ready) {
+    INT32 Next = 0;
+    UINT32 *Dst = DpuAcquireBack (Ctx, &Next);
+    CopyRowsToScanout (Dst, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
+    DpuFlipBuffer (Ctx, Next);
+
+    INT32 Other = 0;
+    UINT32 *OtherDst = DpuAcquireBack (Ctx, &Other);
+    CopyRowsToScanout (OtherDst, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
+    if (Ctx->Dpu.BufIsWc) __asm__ volatile ("dsb sy" ::: "memory");
+    else WriteBackDataCacheRange (OtherDst + (UINTN)Y0 * Ctx->Stride,
+                                  (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
+  } else {
+    CopyRowsToScanout (Ctx->Fb, Ctx->Stride, Ctx->BackBuf, Ctx->Width, Y0, Y1);
+    WriteBackDataCacheRange (Ctx->Fb + (UINTN)Y0 * Ctx->Stride, (UINTN)(Y1 - Y0) * Ctx->Stride * sizeof (UINT32));
+  }
+}
+
+VOID
+VisorUiWarmupScenes (
+  IN OUT VISOR_UI_CTX  *Ctx
+  )
+{
+  if (Ctx == NULL || Ctx->SceneIosBuf == NULL || Ctx->SceneIosBuilt) return;
+  BuildSceneIosDarkGlass (Ctx, Ctx->SceneIosBuf);
+  Ctx->SceneIosBuilt = TRUE;
 }
 
 VOID
@@ -2101,7 +2219,10 @@ VisorUiDeinit (
   FreeUiPages ((VOID **)&Ctx->TargetBuf,   Ctx->FbPages);
   FreeUiPages ((VOID **)&Ctx->SceneIosBuf, Ctx->FbPages);
   FreeUiPages ((VOID **)&Ctx->StatusBgBuf, Ctx->StatusBgPages);
+  FreeUiPages ((VOID **)&Ctx->TelemBgBuf,  Ctx->TelemBgPages);
   Ctx->FbPages       = 0;
   Ctx->StatusBgPages = 0;
+  Ctx->TelemBgPages  = 0;
+  Ctx->SceneIosBuilt = FALSE;
   Ctx->PressActive   = FALSE;
 }

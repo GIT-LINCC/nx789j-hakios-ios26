@@ -14,6 +14,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/Cpu.h>
+#include "DualBootHandoff.h"
 #include "NxTouch.h"
 
 /* Hardware base addresses (sm8750-nx789j.dtb) */
@@ -195,10 +196,12 @@ STATIC UINT64  mLastPollUs;
 
 /* Live touch & clean tap recognizer state */
 STATIC BOOLEAN mFingerDown;
+STATIC BOOLEAN mMultiTouchSeen;
 STATIC UINT32  mDownX, mDownY, mCurX, mCurY;
 STATIC UINT64  mDownUs;
 STATIC UINT64  mLastSeenUs;
 STATIC UINT64  mLastTapUs;
+STATIC UINT64  mInitUs;
 
 STATIC UINT32 Rd32 (UINT64 Pa) { return *(volatile UINT32 *)(UINTN)Pa; }
 STATIC VOID   Wr32 (UINT64 Pa, UINT32 V) { *(volatile UINT32 *)(UINTN)Pa = V; }
@@ -696,11 +699,13 @@ NxTouchInit (
   IN UINT32  FbHeight
   )
 {
-  mReady      = FALSE;
-  mFingerDown = FALSE;
-  mIntLatched = FALSE;
-  mLastPollUs = 0ULL;
-  mLastTapUs  = 0ULL;
+  mReady          = FALSE;
+  mFingerDown     = FALSE;
+  mMultiTouchSeen = FALSE;
+  mIntLatched     = FALSE;
+  mLastPollUs     = 0ULL;
+  mLastTapUs      = 0ULL;
+  mInitUs         = 0ULL;
   if (FbWidth  != 0U) mFbW = FbWidth;
   if (FbHeight != 0U) mFbH = FbHeight;
 
@@ -755,6 +760,7 @@ NxTouchInit (
   Wr32 (GPIO_INTR_CFG (PIN_INT), (Before & ~0x1FU) | (1U << 4) | (2U << 2) | (1U << 1));
   Wr32 (GPIO_INTR_STATUS (PIN_INT), 0U);
   mIntLatched = TRUE;
+  mInitUs     = MicrosNow ();
   mReady      = TRUE;
   return TRUE;
 }
@@ -876,42 +882,53 @@ NxTouchPollLive (
   (VOID)GoodixWrite (mTouchAddr, &Zero, 1U);
 
   BOOLEAN HasFinger = FALSE;
-  UINT32 Px = 0U, Py = 0U;
+  UINT32  ActiveFingers = 0U;
+  UINT32  Px = 0U, Py = 0U;
   for (UINT32 i = 0; i < Count; i++) {
     CONST UINT8 *T = Report + 8U + 8U * i;
     UINT32 Kind = T[0] & 0xFU;
     if (Kind == 1U || Kind == 3U || Kind == 5U) continue;
-    UINT32 Rx = Le16 (T + 2U), Ry = Le16 (T + 4U);
-    Px = (Rx >= mMaxX) ? (mFbW - 1U) : (UINT32)(((UINT64)Rx * mFbW) / mMaxX);
-    Py = (Ry >= mMaxY) ? (mFbH - 1U) : (UINT32)(((UINT64)Ry * mFbH) / mMaxY);
-    HasFinger = TRUE;
-    break;
+    ActiveFingers++;
+    if (!HasFinger) {
+      UINT32 Rx = Le16 (T + 2U), Ry = Le16 (T + 4U);
+      Px = (Rx >= mMaxX) ? (mFbW - 1U) : (UINT32)(((UINT64)Rx * mFbW) / mMaxX);
+      Py = (Ry >= mMaxY) ? (mFbH - 1U) : (UINT32)(((UINT64)Ry * mFbH) / mMaxY);
+      HasFinger = TRUE;
+    }
   }
 
   if (HasFinger) {
     if (!mFingerDown) {
-      mFingerDown   = TRUE;
-      mDownX        = Px;
-      mDownY        = Py;
-      mDownUs       = NowUs;
-      Out->JustDown = TRUE;
+      mFingerDown     = TRUE;
+      mMultiTouchSeen = (ActiveFingers > 1U);
+      mDownX          = Px;
+      mDownY          = Py;
+      mDownUs         = NowUs;
+      Out->JustDown   = TRUE;
+    } else if (ActiveFingers > 1U) {
+      mMultiTouchSeen = TRUE;
     }
     mCurX = Px; mCurY = Py;
-    mLastSeenUs = NowUs;
-    Out->Down   = TRUE;
-    Out->X      = mCurX; Out->Y = mCurY;
-    Out->DownX  = mDownX; Out->DownY = mDownY; Out->DownUs = mDownUs;
+    mLastSeenUs         = NowUs;
+    Out->Down           = TRUE;
+    Out->FingerCount    = ActiveFingers;
+    Out->MultiTouchSeen = mMultiTouchSeen;
+    Out->X              = mCurX; Out->Y = mCurY;
+    Out->DownX          = mDownX; Out->DownY = mDownY; Out->DownUs = mDownUs;
     return TRUE;
   }
 
   if (mFingerDown) {
-    mFingerDown = FALSE;
-    Out->JustUp = TRUE;
-    Out->X      = mCurX; Out->Y = mCurY;
-    Out->DownX  = mDownX; Out->DownY = mDownY; Out->DownUs = mDownUs;
+    BOOLEAN SawMulti = mMultiTouchSeen;
+    mFingerDown      = FALSE;
+    mMultiTouchSeen  = FALSE;
+    Out->JustUp         = TRUE;
+    Out->MultiTouchSeen = SawMulti;
+    Out->X              = mCurX; Out->Y = mCurY;
+    Out->DownX          = mDownX; Out->DownY = mDownY; Out->DownUs = mDownUs;
     UINT32 Dx = (mCurX >= mDownX) ? (mCurX - mDownX) : (mDownX - mCurX);
     UINT32 Dy = (mCurY >= mDownY) ? (mCurY - mDownY) : (mDownY - mCurY);
-    if (Dx <= 150U && Dy <= 150U && (NowUs - mLastTapUs) >= 120000ULL) {
+    if (DualBootTouchTapQualify (Dx, Dy, mDownUs, NowUs, mInitUs, mLastTapUs, SawMulti)) {
       mLastTapUs      = NowUs;
       Out->IsCleanTap = TRUE;
     }

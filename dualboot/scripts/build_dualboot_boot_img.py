@@ -273,9 +273,9 @@ def build_dualboot_uefi_fd(
                 "-D", "ENABLE_SECUREBOOT=0",
                 "-D", "MEMORY_PROTECTION=TRUE",
                 "-D", "SHIP_MODE=FALSE",
-                "-D", "BUILDID_STRING=nx789j-dualboot-v9",
+                "-D", "BUILDID_STRING=nx789j-dualboot-v10",
             ]
-            print("[dualboot] Building SILICIUM_UEFI.fd (DualBoot v9)...", flush=True)
+            print("[dualboot] Building SILICIUM_UEFI.fd (DualBoot v10)...", flush=True)
             subprocess.run(cmd, cwd=uefi_dir, env=env, check=True)
 
             fd_path = uefi_dir / "Build" / "nx789jPkg" / f"{target}_CLANGPDB" / "FV" / "SILICIUM_UEFI.fd"

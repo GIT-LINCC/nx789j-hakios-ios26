@@ -41,9 +41,9 @@ extern const VISOR_ICON gIconPower;
 
 /* Pages & Selection indices */
 #define VISOR_PAGE_MAIN       0U   /* 0=Android, 1=iOS, 2=Power Off, 3=Other Modes */
-#define VISOR_PAGE_MODES      1U   /* 0=Recovery, 1=Fastboot, 2=EDL 9008, 3=Reboot, 4=Back */
+#define VISOR_PAGE_MODES      1U   /* 0=Safe Android (Warm), 1=Recovery, 2=Fastboot, 3=EDL 9008, 4=Reboot, 5=Back */
 #define VISOR_MAIN_COUNT      4U
-#define VISOR_MODES_COUNT     5U
+#define VISOR_MODES_COUNT     6U
 
 /* Unified input event (physical key OR touchscreen tap) */
 #define VISOR_EV_NONE         0U
@@ -89,13 +89,18 @@ typedef struct {
   UINT32         *BackBuf;
   UINT32         *FromBuf;
   UINT32         *TargetBuf;
-  UINT32         *SceneIosBuf;   /* Pre-baked monochrome titanium Apple Dark Liquid Glass scene */
+  UINT32         *SceneIosBuf;   /* Lazily pre-baked monochrome titanium Apple Dark Liquid Glass scene */
   UINT32         *StatusBgBuf;   /* Clean background slice y=2056..2218 for <0.2ms 120Hz status updates */
+  UINT32         *TelemBgBuf;    /* Clean background slice y=544..612 for live telemetry pill updates */
   UINTN          FbPages;
   UINTN          StatusBgPages;
+  UINTN          TelemBgPages;
   BOOLEAN        PrecheckOk;
   BOOLEAN        TouchReady;
+  BOOLEAN        SceneIosBuilt;
   CHAR8          IosSub[96];
+  CHAR8          AndroidSub[96];
+  CHAR8          TelemetryPill[96];
   UINT8          *IconAlpha[3];
   UINT8          *FontCovSans;
   UINT8          *FontCovMono;
@@ -143,6 +148,22 @@ VisorUiUpdateStatus (
   IN     INT32         MaxCountdownMs,
   IN     CONST CHAR8   *StatusOverride,
   IN     INT32         ProgressPct
+  );
+
+/* Update top telemetry pill text (battery % / charging / slot / retry / direct mode) cleanly */
+VOID
+VisorUiSetTelemetry (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     CONST CHAR8   *TelemetryText,
+  IN     CONST CHAR8   *AndroidSub OPTIONAL,
+  IN     CONST CHAR8   *IosSub OPTIONAL,
+  IN     BOOLEAN       LiveRepaint
+  );
+
+/* Lazily pre-bake the iOS Dark Liquid Glass scene after Frame 1 so OLED lights up faster */
+VOID
+VisorUiWarmupScenes (
+  IN OUT VISOR_UI_CTX  *Ctx
   );
 
 /* Live 120Hz system-authentic touch press overlay:

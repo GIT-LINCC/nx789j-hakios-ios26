@@ -1,7 +1,8 @@
 /**
-  Shared DualBoot v9 Direct-Android Handoff Contract & Validation Logic.
+  Shared DualBoot v10 Direct-Android Handoff Contract, Strict Pre-Jump Self-Verification,
+  Read-Only Battery/Slot/Retry Telemetry Parsers, and Unified Key/Touch Debounce Logic.
   Compiled cleanly in both EDK2 (AArch64 CLANGPDB) and host C unit tests (DUALBOOT_HOST_TEST).
-  Pure integer math (-mno-implicit-float safe).
+  Pure integer math (-mno-implicit-float safe, FP_ARITH=0).
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 #ifndef _DUALBOOT_HANDOFF_H_
@@ -12,7 +13,9 @@
 #include <stddef.h>
 #include <stdint.h>
 typedef uint8_t  DB_U8;
+typedef uint16_t DB_U16;
 typedef uint32_t DB_U32;
+typedef int32_t  DB_I32;
 typedef uint64_t DB_U64;
 typedef bool     DB_BOOL;
 #define DB_TRUE  true
@@ -20,7 +23,9 @@ typedef bool     DB_BOOL;
 #else
 #include <Uefi.h>
 typedef UINT8    DB_U8;
+typedef UINT16   DB_U16;
 typedef UINT32   DB_U32;
+typedef INT32    DB_I32;
 typedef UINT64   DB_U64;
 typedef BOOLEAN  DB_BOOL;
 #define DB_TRUE  TRUE
@@ -28,10 +33,15 @@ typedef BOOLEAN  DB_BOOL;
 #endif
 
 /* Fixed reserved physical addresses in NX789J MemoryMapLib.c:
+ *   SMEM:             [0x81D00000, 0x81F00000) (2 MiB, Reserv, UNCACHED)
  *   UEFI_FD_Reserved: [0xA7400000, 0xA7600000) (2 MiB, BsData, WRITE_BACK)
  *   UEFI_Stack:       [0xA760D000, 0xA764D000) (256 KiB, live DXE stack! NEVER overwrite while UEFI runs!)
  *   Kernel:           [0xA8000000, 0xB8000000) (256 MiB, Reserv, WRITE_BACK_XN)
  */
+#define DUALBOOT_SMEM_BASE           0x81D00000ULL
+#define DUALBOOT_SMEM_END            0x81F00000ULL
+#define DUALBOOT_SMEM_BATT_ITEM      81U   /* 0x51: verified in NX789J QcomChargerDxeLA.efi @ 0x3d2c */
+
 #define DUALBOOT_HANDOFF_PA          0xA75FF800ULL
 #define DUALBOOT_HANDOFF_MAGIC       0x395646484244584EULL /* "NXDBHFV9" */
 #define DUALBOOT_HANDOFF_SEED        0x9E3779B97F4A7C15ULL
@@ -53,6 +63,45 @@ typedef BOOLEAN  DB_BOOL;
 
 #define DUALBOOT_GICD_BASE           0x16000000ULL
 #define DUALBOOT_GICR_BASE           0x16080000ULL
+
+/* UEFI EFI_MEMORY_TYPE numeric values (UEFI Spec 2.7 Table 7-6, ABI-fixed) */
+#define DB_MEM_RESERVED              0U
+#define DB_MEM_LOADER_CODE           1U
+#define DB_MEM_LOADER_DATA           2U
+#define DB_MEM_BS_CODE               3U
+#define DB_MEM_BS_DATA               4U
+#define DB_MEM_RT_CODE               5U
+#define DB_MEM_RT_DATA               6U
+#define DB_MEM_CONVENTIONAL          7U
+#define DB_MEM_UNUSABLE              8U
+#define DB_MEM_ACPI_RECLAIM          9U
+#define DB_MEM_ACPI_NVS              10U
+#define DB_MEM_MMIO                  11U
+#define DB_MEM_MMIO_PORT             12U
+#define DB_MEM_PAL_CODE              13U
+
+/* Android A/B GPT partition attribute bit layout (verified verbatim in scripts/host/slot_retry.py) */
+#define DB_GPT_ATTR_PRIORITY_SHIFT   48U
+#define DB_GPT_ATTR_PRIORITY_MASK    0x3ULL
+#define DB_GPT_ATTR_ACTIVE_BIT       (1ULL << 50)
+#define DB_GPT_ATTR_TRIES_SHIFT      51U
+#define DB_GPT_ATTR_TRIES_MASK       0x7ULL
+#define DB_GPT_ATTR_SUCCESSFUL_BIT   (1ULL << 54)
+#define DB_GPT_ATTR_UNBOOTABLE_BIT   (1ULL << 55)
+
+/* Input debounce & safe-recovery timing thresholds (microseconds) */
+#define DB_KEY_NAV_COOLDOWN_US       90000ULL    /* 90 ms anti-bounce for Vol+/Vol- */
+#define DB_KEY_CONFIRM_COOLDOWN_US   250000ULL   /* 250 ms anti-double-fire for Power/Enter */
+#define DB_KEY_POST_NAV_GUARD_US     180000ULL   /* 180 ms settle after card/page change before Enter */
+#define DB_KEY_ESC_COOLDOWN_US       250000ULL   /* 250 ms debounce for Vol+ & Vol- chord */
+#define DB_TOUCH_INIT_SETTLE_US      120000ULL   /* 120 ms cold touch settle mask */
+#define DB_TOUCH_MIN_TAP_US          18000ULL    /* 18 ms minimum contact duration (reject EMI spikes) */
+#define DB_TOUCH_MAX_TAP_US          1200000ULL  /* 1.2 s max tap duration (long hold != tap) */
+#define DB_TOUCH_TAP_COOLDOWN_US     160000ULL   /* 160 ms minimum interval between distinct taps */
+#define DB_TOUCH_PAGE_GUARD_US       240000ULL   /* 240 ms guard after page switch (prevent bleed-through) */
+#define DB_TOUCH_DOUBLE_TAP_GUARD_US 180000ULL   /* 180 ms guard between select-tap & confirm-tap */
+#define DB_TOUCH_MAX_DRIFT_PX        150U
+#define DB_SAFE_REC_ARM_WINDOW_US    3000000ULL  /* 3.0 s window to press ESC twice for Safe Recovery */
 
 /* 64-byte handoff block populated by BootShim.Dualboot.S before entering SILICIUM_UEFI.fd */
 typedef struct {
@@ -80,10 +129,113 @@ typedef struct {
   DB_U64  HandoffPa;         /* +0x48: 0xA75FF800 */
 } DUALBOOT_DIRECT_ARGS;
 
+/* ABI-matched EFI_MEMORY_DESCRIPTOR prefix (40 bytes; walked by runtime DescSize) */
+typedef struct {
+  DB_U32  Type;
+  DB_U32  Pad;
+  DB_U64  PhysicalStart;
+  DB_U64  VirtualStart;
+  DB_U64  NumberOfPages;
+  DB_U64  Attribute;
+} DUALBOOT_MEM_DESC;
+
+/* SMEM item 81 (0x51) written by NX789J XBL QcomChargerDxeLA.efi (@ 0x3d18..0x3dfc) */
+typedef struct {
+  DB_U32  Version;           /* +0x00: 1 */
+  DB_I32  SblEntryMv;        /* +0x04 */
+  DB_I32  SblEntrySoc;       /* +0x08 */
+  DB_I32  UefiEntryMv;       /* +0x0C */
+  DB_I32  UefiEntrySoc;      /* +0x10 */
+  DB_I32  UefiExitMv;        /* +0x14 */
+  DB_I32  UefiExitSoc;       /* +0x18 */
+  DB_U32  Reserved;          /* +0x1C */
+} DUALBOOT_SMEM_BATT_INFO;
+
+/* Parsed per-slot GPT attributes */
+typedef struct {
+  DB_BOOL  Present;
+  DB_BOOL  Active;
+  DB_BOOL  Successful;
+  DB_BOOL  Unbootable;
+  DB_U8    TriesRemaining;   /* 0..7 */
+  DB_U8    Priority;         /* 0..3 */
+  DB_U64   RawAttributes;
+} DUALBOOT_SLOT_INFO;
+
+/* Full LUN 4 GPT A/B metadata snapshot (read-only) */
+typedef struct {
+  DB_BOOL             Valid;
+  DUALBOOT_SLOT_INFO  SlotA;
+  DUALBOOT_SLOT_INFO  SlotB;
+  DB_BOOL             VendorBootAPresent;
+  DB_U64              VendorBootAStartLba;
+  DB_U64              VendorBootAEndLba;
+} DUALBOOT_GPT_SLOT_META;
+
+/* Live menu telemetry snapshot */
+typedef struct {
+  DB_BOOL  BattValid;
+  DB_I32   BattSocPct;       /* 0..100 or -1 */
+  DB_I32   BattMv;           /* mV or -1 */
+  DB_BOOL  ChgrProbed;
+  DB_U8    ChgrState;        /* PMIH010X CHGR_STATUS_1[2:0]: 0=off, 1..6=charging, 7=full */
+  char     ActiveSlot;       /* 'A', 'B', or '?' */
+  DB_BOOL  SlotMetaValid;
+  DB_BOOL  SlotSuccessful;
+  DB_BOOL  SlotUnbootable;
+  DB_U8    SlotTries;        /* 0..7 */
+  DB_BOOL  BootBSafe;        /* TRUE if boot_b has SUCCESSFUL=1 && UNBOOTABLE=0 */
+  DB_BOOL  DirectReady;
+} DUALBOOT_TELEMETRY;
+
+/* Unified key/touch debounce guard state */
+typedef struct {
+  DB_U64   LastNavUs;
+  DB_U64   LastConfirmUs;
+  DB_U64   LastEscUs;
+  DB_U64   LastSelectionChangeUs;
+  DB_U64   LastPageChangeUs;
+  DB_U64   LastTapUs;
+  DB_U64   TouchInitUs;
+  DB_U16   LastNavScan;
+} DUALBOOT_INPUT_GUARD;
+
+/* Safe fallback recovery double-ESC arming state */
+typedef struct {
+  DB_BOOL  Armed;
+  DB_U64   ArmedAtUs;
+} DUALBOOT_SAFE_REC_STATE;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
 _Static_assert (sizeof (DUALBOOT_DIRECT_ARGS) == 80, "DUALBOOT_DIRECT_ARGS must be 80 bytes");
+_Static_assert (sizeof (DUALBOOT_MEM_DESC) == 40, "DUALBOOT_MEM_DESC must be 40 bytes");
+_Static_assert (sizeof (DUALBOOT_SMEM_BATT_INFO) == 32, "DUALBOOT_SMEM_BATT_INFO must be 32 bytes");
 #endif
+
+static inline DB_U32
+DualBootReadBe32 (
+  const DB_U8  *P
+  )
+{
+  return ((DB_U32)P[0] << 24) | ((DB_U32)P[1] << 16) | ((DB_U32)P[2] << 8) | (DB_U32)P[3];
+}
+
+static inline DB_U32
+DualBootReadLe32 (
+  const DB_U8  *P
+  )
+{
+  return (DB_U32)P[0] | ((DB_U32)P[1] << 8) | ((DB_U32)P[2] << 16) | ((DB_U32)P[3] << 24);
+}
+
+static inline DB_U64
+DualBootReadLe64 (
+  const DB_U8  *P
+  )
+{
+  return (DB_U64)DualBootReadLe32 (P) | ((DB_U64)DualBootReadLe32 (P + 4) << 32);
+}
 
 static inline DB_U64
 DualBootHandoffChecksum (
@@ -194,6 +346,10 @@ DualBootValidateHandoffHeader (
     if (ErrOut) *ErrOut = "kernel dst overlaps FDT";
     return DB_FALSE;
   }
+  if (DualBootRangesOverlap (SrcPa, CopyBytes, H->FdtPa, H->FdtTotalSize)) {
+    if (ErrOut) *ErrOut = "kernel src overlaps FDT";
+    return DB_FALSE;
+  }
   if (DualBootRangesOverlap (DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE,
                              DUALBOOT_UEFI_STACK_BASE, DUALBOOT_UEFI_STACK_SIZE) ||
       DualBootRangesOverlap (DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE,
@@ -208,6 +364,138 @@ DualBootValidateHandoffHeader (
 
   if (SrcPaOut)     *SrcPaOut     = SrcPa;
   if (CopyBytesOut) *CopyBytesOut = CopyBytes;
+  return DB_TRUE;
+}
+
+/* Strict v10 FDT binary structure verifier (full 40B header, /memreserve/ bounds, tokens) */
+static inline DB_BOOL
+DualBootValidateFdtBlob (
+  const DB_U8  *Blob,
+  DB_U64       ExpectedTotalSize,
+  DB_U32       *VersionOut,
+  const char   **ErrOut
+  )
+{
+  if (Blob == NULL || ExpectedTotalSize < 40ULL || ExpectedTotalSize > DUALBOOT_FDT_MAX_BYTES) {
+    if (ErrOut) *ErrOut = "invalid FDT buffer/size";
+    return DB_FALSE;
+  }
+  DB_U32 Magic      = DualBootReadBe32 (Blob + 0);
+  DB_U32 TotalSize  = DualBootReadBe32 (Blob + 4);
+  DB_U32 OffStruct  = DualBootReadBe32 (Blob + 8);
+  DB_U32 OffStrings = DualBootReadBe32 (Blob + 12);
+  DB_U32 OffMemRsv  = DualBootReadBe32 (Blob + 16);
+  DB_U32 Version    = DualBootReadBe32 (Blob + 20);
+  DB_U32 LastComp   = DualBootReadBe32 (Blob + 24);
+  DB_U32 SzStrings  = DualBootReadBe32 (Blob + 32);
+  DB_U32 SzStruct   = DualBootReadBe32 (Blob + 36);
+
+  if (Magic != DUALBOOT_FDT_MAGIC_BE) {
+    if (ErrOut) *ErrOut = "FDT magic != 0xD00DFEED";
+    return DB_FALSE;
+  }
+  if ((DB_U64)TotalSize != ExpectedTotalSize) {
+    if (ErrOut) *ErrOut = "FDT totalsize mismatch";
+    return DB_FALSE;
+  }
+  if (Version < 16U || Version > 17U || LastComp > Version || LastComp > 17U) {
+    if (ErrOut) *ErrOut = "unsupported FDT version";
+    return DB_FALSE;
+  }
+  if (OffMemRsv < 40U || (OffMemRsv & 7U) != 0U || OffMemRsv + 16U > TotalSize) {
+    if (ErrOut) *ErrOut = "invalid FDT mem_rsvmap offset";
+    return DB_FALSE;
+  }
+  /* Bounded walk of /memreserve/ pairs until (0, 0) terminator */
+  DB_BOOL RsvTerm = DB_FALSE;
+  for (DB_U32 Off = OffMemRsv, Guard = 0U; Off + 16U <= TotalSize && Guard < 128U; Off += 16U, Guard++) {
+    DB_U32 A0 = DualBootReadBe32 (Blob + Off + 0);
+    DB_U32 A1 = DualBootReadBe32 (Blob + Off + 4);
+    DB_U32 S0 = DualBootReadBe32 (Blob + Off + 8);
+    DB_U32 S1 = DualBootReadBe32 (Blob + Off + 12);
+    if ((A0 | A1 | S0 | S1) == 0U) {
+      RsvTerm = DB_TRUE;
+      break;
+    }
+  }
+  if (!RsvTerm) {
+    if (ErrOut) *ErrOut = "unterminated FDT mem_rsvmap";
+    return DB_FALSE;
+  }
+  if (OffStruct < 40U || (OffStruct & 3U) != 0U || SzStruct < 8U || (SzStruct & 3U) != 0U ||
+      OffStruct > TotalSize || SzStruct > (TotalSize - OffStruct)) {
+    if (ErrOut) *ErrOut = "invalid FDT struct bounds";
+    return DB_FALSE;
+  }
+  if (OffStrings < 40U || OffStrings > TotalSize || SzStrings > (TotalSize - OffStrings)) {
+    if (ErrOut) *ErrOut = "invalid FDT strings bounds";
+    return DB_FALSE;
+  }
+  if (DualBootReadBe32 (Blob + OffStruct) != 1U) {
+    if (ErrOut) *ErrOut = "FDT struct does not start with BEGIN_NODE";
+    return DB_FALSE;
+  }
+  if (DualBootReadBe32 (Blob + OffStruct + SzStruct - 4U) != 9U) {
+    if (ErrOut) *ErrOut = "FDT struct missing trailing FDT_END";
+    return DB_FALSE;
+  }
+  if (VersionOut) *VersionOut = Version;
+  return DB_TRUE;
+}
+
+/* Strict v10 64-byte ARM64 Linux Image header verification (booting.rst) */
+static inline DB_BOOL
+DualBootValidateArm64KernelHeader (
+  const DB_U8             *Hdr64,
+  const DUALBOOT_HANDOFF  *H,
+  DB_U64                  DstPa,
+  DB_U64                  *FlagsOut,
+  DB_U64                  *HdrImgSizeOut,
+  const char              **ErrOut
+  )
+{
+  if (Hdr64 == NULL || H == NULL) {
+    if (ErrOut) *ErrOut = "null kernel header";
+    return DB_FALSE;
+  }
+  if ((DstPa & 0x1FFFFFULL) != 0ULL) {
+    if (ErrOut) *ErrOut = "kernel dst not 2 MiB aligned";
+    return DB_FALSE;
+  }
+  DB_U32 Code0   = DualBootReadLe32 (Hdr64 + 0x00);
+  DB_U64 TextOff = DualBootReadLe64 (Hdr64 + 0x08);
+  DB_U64 ImgSize = DualBootReadLe64 (Hdr64 + 0x10);
+  DB_U64 Flags   = DualBootReadLe64 (Hdr64 + 0x18);
+  DB_U32 Magic   = DualBootReadLe32 (Hdr64 + 0x38);
+
+  if (Code0 == 0U || Code0 == 0xFFFFFFFFU) {
+    if (ErrOut) *ErrOut = "invalid kernel code0";
+    return DB_FALSE;
+  }
+  if (Magic != DUALBOOT_ANDROID_ARM64_MAGIC) {
+    if (ErrOut) *ErrOut = "kernel magic != ARM\\x64";
+    return DB_FALSE;
+  }
+  if (TextOff != 0ULL) {
+    if (ErrOut) *ErrOut = "nonzero kernel text_offset";
+    return DB_FALSE;
+  }
+  if ((Flags & 1ULL) != 0ULL) {
+    if (ErrOut) *ErrOut = "big-endian kernel unsupported";
+    return DB_FALSE;
+  }
+  if (ImgSize != 0ULL) {
+    if (ImgSize < H->AndroidBytes) {
+      if (ErrOut) *ErrOut = "header image_size < android_bytes";
+      return DB_FALSE;
+    }
+    if (ImgSize > H->AndroidImageSize || ImgSize > DUALBOOT_MAX_KERNEL_BYTES) {
+      if (ErrOut) *ErrOut = "android_image_size < header image_size";
+      return DB_FALSE;
+    }
+  }
+  if (FlagsOut)      *FlagsOut      = Flags;
+  if (HdrImgSizeOut) *HdrImgSizeOut = ImgSize;
   return DB_TRUE;
 }
 
@@ -246,6 +534,10 @@ DualBootValidateLiveTargets (
   }
   if (InitrdEnd > InitrdStart) {
     DB_U64  InitrdBytes = InitrdEnd - InitrdStart;
+    if (InitrdStart < 0x80000000ULL || InitrdEnd > 0x200000000ULL) {
+      if (ErrOut) *ErrOut = "initrd outside valid RAM";
+      return DB_FALSE;
+    }
     if (DualBootRangesOverlap (DUALBOOT_ANDROID_TARGET_PA, H->AndroidImageSize,
                                InitrdStart, InitrdBytes)) {
       if (ErrOut) *ErrOut = "kernel dst overlaps initrd";
@@ -256,8 +548,601 @@ DualBootValidateLiveTargets (
       if (ErrOut) *ErrOut = "trampoline overlaps initrd";
       return DB_FALSE;
     }
+    if (DualBootRangesOverlap (H->FdtPa, H->FdtTotalSize, InitrdStart, InitrdBytes)) {
+      if (ErrOut) *ErrOut = "FDT overlaps initrd";
+      return DB_FALSE;
+    }
   }
   return DB_TRUE;
+}
+
+static inline DB_BOOL
+DualBootMemTypeIsForbiddenTarget (
+  DB_U32  MemType
+  )
+{
+  return (MemType == DB_MEM_RT_CODE ||
+          MemType == DB_MEM_RT_DATA ||
+          MemType == DB_MEM_UNUSABLE ||
+          MemType == DB_MEM_MMIO ||
+          MemType == DB_MEM_MMIO_PORT ||
+          MemType == DB_MEM_PAL_CODE) ? DB_TRUE : DB_FALSE;
+}
+
+static inline DB_BOOL
+DualBootMemRangeCoveredClean (
+  const DB_U8  *MapBytes,
+  DB_U64       MapSize,
+  DB_U64       DescSize,
+  DB_U64       RangeStart,
+  DB_U64       RangeLen,
+  DB_BOOL      RejectForbidden
+  )
+{
+  if (RangeLen == 0ULL) return DB_TRUE;
+  if (RangeStart > (~0ULL - RangeLen)) return DB_FALSE;
+  DB_U64  RangeEnd = RangeStart + RangeLen;
+  DB_U64  Covered  = RangeStart;
+
+  /* Iterative sweep handles unsorted EFI memory maps in O(N * spans) with bounded steps */
+  for (DB_U32 Pass = 0U; Pass < 64U && Covered < RangeEnd; Pass++) {
+    DB_U64  NextCovered = Covered;
+    for (DB_U64 Off = 0ULL; Off + DescSize <= MapSize; Off += DescSize) {
+      const DUALBOOT_MEM_DESC  *D = (const DUALBOOT_MEM_DESC *)(MapBytes + Off);
+      if (D->NumberOfPages == 0ULL || D->NumberOfPages > (0x000FFFFFFFFFFFFFULL >> 12)) {
+        continue;
+      }
+      DB_U64  DStart = D->PhysicalStart;
+      DB_U64  DLen   = D->NumberOfPages << 12;
+      if (DStart > (~0ULL - DLen)) continue;
+      DB_U64  DEnd   = DStart + DLen;
+      if (!DualBootRangesOverlap (RangeStart, RangeLen, DStart, DLen)) continue;
+      if (RejectForbidden && DualBootMemTypeIsForbiddenTarget (D->Type)) {
+        return DB_FALSE;
+      }
+      if (DStart <= Covered && DEnd > NextCovered) {
+        NextCovered = (DEnd < RangeEnd) ? DEnd : RangeEnd;
+      }
+    }
+    if (NextCovered == Covered) {
+      return DB_FALSE;
+    }
+    Covered = NextCovered;
+  }
+  return (Covered >= RangeEnd) ? DB_TRUE : DB_FALSE;
+}
+
+/* Strict v10 UEFI MemoryMap verifier executed on the live GetMemoryMap() buffer before ExitBootServices() */
+static inline DB_BOOL
+DualBootValidateMemoryMap (
+  const DB_U8  *MapBytes,
+  DB_U64       MapSize,
+  DB_U64       DescSize,
+  DB_U64       DstPa,
+  DB_U64       ImageSize,
+  DB_U64       SrcPa,
+  DB_U64       CopyBytes,
+  DB_U64       FdtPa,
+  DB_U64       FdtTotalSize,
+  DB_U64       InitrdStart,
+  DB_U64       InitrdEnd,
+  DB_U64       TrampolinePa,
+  DB_U64       SelfEntryPa,
+  DB_U64       LiveSp,
+  DB_U32       *DescCountOut,
+  const char   **ErrOut
+  )
+{
+  if (MapBytes == NULL || DescSize < sizeof (DUALBOOT_MEM_DESC) ||
+      MapSize < DescSize || (MapSize % DescSize) != 0ULL) {
+    if (ErrOut) *ErrOut = "invalid UEFI memory map geometry";
+    return DB_FALSE;
+  }
+  DB_U32  Count = (DB_U32)(MapSize / DescSize);
+  if (DescCountOut) *DescCountOut = Count;
+
+  /* Verify live SP does not collide with Trampoline or Kernel target */
+  if (LiveSp != 0ULL) {
+    DB_U64  SpPage = LiveSp & ~0xFFFULL;
+    if (DualBootRangesOverlap (SpPage, 0x4000ULL, TrampolinePa, DUALBOOT_DIRECT_TRAMP_SIZE) ||
+        DualBootRangesOverlap (SpPage, 0x4000ULL, DstPa, ImageSize)) {
+      if (ErrOut) *ErrOut = "live SP overlaps trampoline/kernel";
+      return DB_FALSE;
+    }
+  }
+  if (DualBootRangesOverlap (SelfEntryPa, 0x2000ULL, DstPa, ImageSize) ||
+      DualBootRangesOverlap (SelfEntryPa, 0x2000ULL, TrampolinePa, DUALBOOT_DIRECT_TRAMP_SIZE) ||
+      DualBootRangesOverlap (SelfEntryPa, 0x2000ULL, FdtPa, FdtTotalSize)) {
+    if (ErrOut) *ErrOut = "entry code overlaps target/FDT";
+    return DB_FALSE;
+  }
+  if (InitrdEnd > InitrdStart &&
+      DualBootRangesOverlap (SelfEntryPa, 0x2000ULL, InitrdStart, InitrdEnd - InitrdStart)) {
+    if (ErrOut) *ErrOut = "entry code overlaps initrd";
+    return DB_FALSE;
+  }
+  if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, DstPa, ImageSize, DB_TRUE)) {
+    if (ErrOut) *ErrOut = "kernel dst hole or Runtime/MMIO conflict";
+    return DB_FALSE;
+  }
+  if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, SrcPa, CopyBytes, DB_TRUE)) {
+    if (ErrOut) *ErrOut = "kernel src hole or Runtime/MMIO conflict";
+    return DB_FALSE;
+  }
+  if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, FdtPa, FdtTotalSize, DB_TRUE)) {
+    if (ErrOut) *ErrOut = "FDT hole or Runtime/MMIO conflict";
+    return DB_FALSE;
+  }
+  if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, TrampolinePa, DUALBOOT_DIRECT_TRAMP_SIZE, DB_TRUE)) {
+    if (ErrOut) *ErrOut = "trampoline hole or Runtime/MMIO conflict";
+    return DB_FALSE;
+  }
+  if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, SelfEntryPa, 0x1000ULL, DB_TRUE)) {
+    if (ErrOut) *ErrOut = "entry code outside valid UEFI RAM";
+    return DB_FALSE;
+  }
+  if (InitrdEnd > InitrdStart &&
+      !DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, InitrdStart, InitrdEnd - InitrdStart, DB_TRUE)) {
+    if (ErrOut) *ErrOut = "initrd hole or Runtime/MMIO conflict";
+    return DB_FALSE;
+  }
+  return DB_TRUE;
+}
+
+/* Extract live battery SOC (%) & voltage (mV) from SMEM item 81 (QcomChargerDxeLA.efi) */
+static inline DB_BOOL
+DualBootExtractSmemBattery (
+  const DUALBOOT_SMEM_BATT_INFO  *Info,
+  DB_U32                         SizeBytes,
+  DB_I32                         *SocPctOut,
+  DB_I32                         *MvOut
+  )
+{
+  if (SocPctOut) *SocPctOut = -1;
+  if (MvOut)     *MvOut     = -1;
+  if (Info == NULL || SizeBytes < 28U || Info->Version == 0U || Info->Version > 4U) {
+    return DB_FALSE;
+  }
+
+  DB_I32  Soc = -1;
+  if (Info->UefiExitSoc >= 0 && Info->UefiExitSoc <= 100)       Soc = Info->UefiExitSoc;
+  else if (Info->UefiEntrySoc >= 0 && Info->UefiEntrySoc <= 100) Soc = Info->UefiEntrySoc;
+  else if (Info->SblEntrySoc >= 0 && Info->SblEntrySoc <= 100)   Soc = Info->SblEntrySoc;
+
+  /* Support both 1S (~3000..4600 mV) and 2S dual-cell (~6000..9600 mV) battery packs */
+  DB_I32  Mv = -1;
+  if (Info->UefiExitMv >= 2500 && Info->UefiExitMv <= 9600)       Mv = Info->UefiExitMv;
+  else if (Info->UefiEntryMv >= 2500 && Info->UefiEntryMv <= 9600) Mv = Info->UefiEntryMv;
+  else if (Info->SblEntryMv >= 2500 && Info->SblEntryMv <= 9600)   Mv = Info->SblEntryMv;
+
+  if (SocPctOut) *SocPctOut = Soc;
+  if (MvOut)     *MvOut     = Mv;
+  return (Soc >= 0) ? DB_TRUE : DB_FALSE;
+}
+
+/* Parse androidboot.slot_suffix (_a / _b) from either bootargs or #BOOTCONFIG text */
+static inline char
+DualBootParseSlotFromText (
+  const DB_U8  *Buf,
+  DB_U64       Len
+  )
+{
+  static const char  Key[] = "androidboot.slot_suffix";
+  const DB_U64       Kl    = 23ULL;
+
+  if (Buf == NULL || Len < Kl + 3ULL) return '?';
+  for (DB_U64 i = 0; i + Kl < Len; i++) {
+    if (i > 0ULL) {
+      DB_U8  Prev = Buf[i - 1ULL];
+      if ((Prev >= 'a' && Prev <= 'z') || (Prev >= 'A' && Prev <= 'Z') ||
+          (Prev >= '0' && Prev <= '9') || Prev == '_' || Prev == '.' || Prev == '-') {
+        continue;
+      }
+    }
+    DB_BOOL  Match = DB_TRUE;
+    for (DB_U64 j = 0; j < Kl; j++) {
+      if (Buf[i + j] != (DB_U8)Key[j]) { Match = DB_FALSE; break; }
+    }
+    if (!Match) continue;
+    DB_U64  p = i + Kl;
+    while (p < Len && (Buf[p] == ' ' || Buf[p] == '\t')) p++;
+    if (p >= Len || Buf[p] != '=') continue;
+    p++;
+    while (p < Len && (Buf[p] == ' ' || Buf[p] == '\t')) p++;
+    if (p < Len && (Buf[p] == '"' || Buf[p] == '\'')) p++;
+    if (p + 2ULL <= Len && Buf[p] == '_') {
+      if (Buf[p + 1ULL] == 'a' || Buf[p + 1ULL] == 'A') return 'A';
+      if (Buf[p + 1ULL] == 'b' || Buf[p + 1ULL] == 'B') return 'B';
+    }
+  }
+  return '?';
+}
+
+/* Standard IEEE 802.3 CRC32 (for LUN 4 GPT header & entry table integrity verification) */
+static inline DB_U32
+DualBootCrc32 (
+  const DB_U8  *Data,
+  DB_U64       Len
+  )
+{
+  DB_U32  Crc = 0xFFFFFFFFU;
+  for (DB_U64 i = 0; i < Len; i++) {
+    Crc ^= (DB_U32)Data[i];
+    for (DB_U32 b = 0; b < 8U; b++) {
+      Crc = (Crc & 1U) ? ((Crc >> 1) ^ 0xEDB88320U) : (Crc >> 1);
+    }
+  }
+  return ~Crc;
+}
+
+static inline DB_BOOL
+DualBootGptNameEqAscii (
+  const DB_U8  *Utf16Le,
+  const char   *Ascii
+  )
+{
+  for (DB_U32 i = 0; i < 36U; i++) {
+    DB_U16  Ch = (DB_U16)Utf16Le[i * 2U] | ((DB_U16)Utf16Le[i * 2U + 1U] << 8);
+    DB_U8   Want = (DB_U8)Ascii[i];
+    if (Ch != (DB_U16)Want) return DB_FALSE;
+    if (Want == 0U) return DB_TRUE;
+  }
+  return DB_FALSE;
+}
+
+static inline void
+DualBootDecodeSlotAttr (
+  DB_U64              Attr,
+  DUALBOOT_SLOT_INFO  *Out
+  )
+{
+  Out->Present        = DB_TRUE;
+  Out->RawAttributes  = Attr;
+  Out->Priority       = (DB_U8)((Attr >> DB_GPT_ATTR_PRIORITY_SHIFT) & DB_GPT_ATTR_PRIORITY_MASK);
+  Out->Active         = ((Attr & DB_GPT_ATTR_ACTIVE_BIT) != 0ULL) ? DB_TRUE : DB_FALSE;
+  Out->TriesRemaining = (DB_U8)((Attr >> DB_GPT_ATTR_TRIES_SHIFT) & DB_GPT_ATTR_TRIES_MASK);
+  Out->Successful     = ((Attr & DB_GPT_ATTR_SUCCESSFUL_BIT) != 0ULL) ? DB_TRUE : DB_FALSE;
+  Out->Unbootable     = ((Attr & DB_GPT_ATTR_UNBOOTABLE_BIT) != 0ULL) ? DB_TRUE : DB_FALSE;
+}
+
+/* Parse & CRC32-verify LUN 4 Primary GPT buffer (LBA 1..N, SectorBytes = 4096).
+ * Extracts boot_a, boot_b A/B attributes & vendor_boot_a bounds (100% read-only). */
+static inline DB_BOOL
+DualBootParseGptSlotMeta (
+  const DB_U8             *GptBuf,
+  DB_U64                  BufBytes,
+  DB_U32                  SectorBytes,
+  DUALBOOT_GPT_SLOT_META  *Out
+  )
+{
+  if (Out == NULL) return DB_FALSE;
+  DB_U8  *Z = (DB_U8 *)Out;
+  for (DB_U32 i = 0; i < (DB_U32)sizeof (*Out); i++) Z[i] = 0U;
+
+  if (GptBuf == NULL || SectorBytes < 512U || BufBytes < (DB_U64)SectorBytes * 2ULL) {
+    return DB_FALSE;
+  }
+  /* "EFI PART" */
+  if (GptBuf[0] != 'E' || GptBuf[1] != 'F' || GptBuf[2] != 'I' || GptBuf[3] != ' ' ||
+      GptBuf[4] != 'P' || GptBuf[5] != 'A' || GptBuf[6] != 'R' || GptBuf[7] != 'T') {
+    return DB_FALSE;
+  }
+  DB_U32  HdrSize  = DualBootReadLe32 (GptBuf + 12);
+  DB_U32  HdrCrc   = DualBootReadLe32 (GptBuf + 16);
+  DB_U64  MyLba    = DualBootReadLe64 (GptBuf + 24);
+  DB_U64  EntLba   = DualBootReadLe64 (GptBuf + 72);
+  DB_U32  NumEnt   = DualBootReadLe32 (GptBuf + 80);
+  DB_U32  EntSize  = DualBootReadLe32 (GptBuf + 84);
+  DB_U32  EntCrc   = DualBootReadLe32 (GptBuf + 88);
+
+  if (HdrSize < 92U || HdrSize > SectorBytes || HdrSize > 512U || MyLba != 1ULL ||
+      EntLba < 2ULL || EntSize < 128U || EntSize > 512U || NumEnt == 0U || NumEnt > 1024U) {
+    return DB_FALSE;
+  }
+
+  /* Verify GPT Header CRC32 (with header CRC field zeroed) */
+  DB_U8  HdrCopy[512];
+  for (DB_U32 i = 0; i < HdrSize; i++) HdrCopy[i] = GptBuf[i];
+  HdrCopy[16] = HdrCopy[17] = HdrCopy[18] = HdrCopy[19] = 0U;
+  if (DualBootCrc32 (HdrCopy, HdrSize) != HdrCrc) {
+    return DB_FALSE;
+  }
+
+  DB_U64  TableOff  = (EntLba - 1ULL) * (DB_U64)SectorBytes;
+  DB_U64  TableSize = (DB_U64)NumEnt * (DB_U64)EntSize;
+  if (TableOff >= BufBytes) return DB_FALSE;
+
+  /* Verify Entry Array CRC32 whenever full entry table fits inside BufBytes */
+  if (TableSize <= (BufBytes - TableOff)) {
+    if (DualBootCrc32 (GptBuf + TableOff, TableSize) != EntCrc) {
+      return DB_FALSE;
+    }
+  }
+
+  DB_U64  AvailEntries = (BufBytes - TableOff) / (DB_U64)EntSize;
+  if (AvailEntries > (DB_U64)NumEnt) AvailEntries = (DB_U64)NumEnt;
+
+  for (DB_U64 i = 0; i < AvailEntries; i++) {
+    const DB_U8  *Ent = GptBuf + TableOff + i * (DB_U64)EntSize;
+    /* Skip empty type GUID */
+    DB_U8  OrAll = 0U;
+    for (DB_U32 b = 0; b < 16U; b++) OrAll |= Ent[b];
+    if (OrAll == 0U) continue;
+
+    DB_U64  StartLba = DualBootReadLe64 (Ent + 32);
+    DB_U64  EndLba   = DualBootReadLe64 (Ent + 40);
+    DB_U64  Attr     = DualBootReadLe64 (Ent + 48);
+    const DB_U8  *Nm = Ent + 56;
+
+    if (DualBootGptNameEqAscii (Nm, "boot_a")) {
+      DualBootDecodeSlotAttr (Attr, &Out->SlotA);
+    } else if (DualBootGptNameEqAscii (Nm, "boot_b")) {
+      DualBootDecodeSlotAttr (Attr, &Out->SlotB);
+    } else if (DualBootGptNameEqAscii (Nm, "vendor_boot_a") && EndLba > StartLba) {
+      Out->VendorBootAPresent  = DB_TRUE;
+      Out->VendorBootAStartLba = StartLba;
+      Out->VendorBootAEndLba   = EndLba;
+    }
+  }
+
+  Out->Valid = (Out->SlotA.Present || Out->SlotB.Present) ? DB_TRUE : DB_FALSE;
+  return Out->Valid;
+}
+
+/* Tiny zero-libc ASCII builder for top telemetry pill (works identically in EDK2 & host tests) */
+static inline DB_U32
+DualBootBufAppendStr (
+  char        *Dst,
+  DB_U32      Cap,
+  DB_U32      Pos,
+  const char  *Src
+  )
+{
+  if (Dst == NULL || Cap == 0U || Src == NULL) return Pos;
+  while (*Src != '\0' && Pos + 1U < Cap) {
+    Dst[Pos++] = *Src++;
+  }
+  Dst[Pos] = '\0';
+  return Pos;
+}
+
+static inline DB_U32
+DualBootBufAppendU32 (
+  char    *Dst,
+  DB_U32  Cap,
+  DB_U32  Pos,
+  DB_U32  Val
+  )
+{
+  char    Tmp[16];
+  DB_U32  n = 0U;
+  do {
+    Tmp[n++] = (char)('0' + (Val % 10U));
+    Val /= 10U;
+  } while (Val > 0U && n < sizeof (Tmp));
+  while (n > 0U && Pos + 1U < Cap) {
+    Dst[Pos++] = Tmp[--n];
+  }
+  if (Cap > 0U) Dst[Pos] = '\0';
+  return Pos;
+}
+
+/* Format crisp single-line telemetry pill:
+ *   "SLOT A · TRY 0 (TRIAL) · BAT 84% CHG · DIRECT"
+ *   "SLOT B · OK (TRY 7) · BAT 92% · DIRECT"
+ */
+static inline void
+DualBootFormatTelemetryPill (
+  const DUALBOOT_TELEMETRY  *T,
+  char                      *OutBuf,
+  DB_U32                    OutCap
+  )
+{
+  if (OutBuf == NULL || OutCap == 0U) return;
+  OutBuf[0] = '\0';
+  if (T == NULL) return;
+
+  DB_U32  Pos = 0U;
+  Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "SLOT ");
+  if (Pos + 1U < OutCap) {
+    OutBuf[Pos++] = (T->ActiveSlot == 'A' || T->ActiveSlot == 'B') ? T->ActiveSlot : '?';
+    OutBuf[Pos]   = '\0';
+  }
+
+  if (T->SlotMetaValid) {
+    Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "  \xB7  ");
+    if (T->SlotUnbootable) {
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "UNBOOT");
+    } else if (T->SlotSuccessful) {
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "OK (TRY ");
+      Pos = DualBootBufAppendU32 (OutBuf, OutCap, Pos, (DB_U32)T->SlotTries);
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, ")");
+    } else {
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "TRY ");
+      Pos = DualBootBufAppendU32 (OutBuf, OutCap, Pos, (DB_U32)T->SlotTries);
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, " (TRIAL)");
+    }
+  }
+
+  if (T->BattValid && T->BattSocPct >= 0 && T->BattSocPct <= 100) {
+    Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "  \xB7  BAT ");
+    Pos = DualBootBufAppendU32 (OutBuf, OutCap, Pos, (DB_U32)T->BattSocPct);
+    Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "%");
+    if (T->ChgrProbed && T->ChgrState >= 1U && T->ChgrState <= 6U) {
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, " CHG");
+    } else if (T->ChgrProbed && T->ChgrState == 7U) {
+      Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, " FULL");
+    }
+  } else if (T->ChgrProbed && T->ChgrState >= 1U && T->ChgrState <= 7U) {
+    Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, "  \xB7  USB CHG");
+  }
+
+  Pos = DualBootBufAppendStr (OutBuf, OutCap, Pos, T->DirectReady ? "  \xB7  DIRECT" : "  \xB7  FALLBACK");
+  (void)Pos;
+}
+
+/* Unified physical key debounce & safety guard */
+static inline void
+DualBootInputGuardReset (
+  DUALBOOT_INPUT_GUARD  *G,
+  DB_U64                NowUs
+  )
+{
+  if (G == NULL) return;
+  G->LastNavUs             = 0ULL;
+  G->LastConfirmUs         = 0ULL;
+  G->LastEscUs             = 0ULL;
+  G->LastSelectionChangeUs = NowUs;
+  G->LastPageChangeUs      = NowUs;
+  G->LastTapUs             = 0ULL;
+  G->TouchInitUs           = NowUs;
+  G->LastNavScan           = 0U;
+}
+
+static inline void
+DualBootInputMarkSelection (
+  DUALBOOT_INPUT_GUARD  *G,
+  DB_U64                NowUs
+  )
+{
+  if (G != NULL) G->LastSelectionChangeUs = NowUs;
+}
+
+static inline void
+DualBootInputMarkPageSwitch (
+  DUALBOOT_INPUT_GUARD  *G,
+  DB_U64                NowUs
+  )
+{
+  if (G != NULL) {
+    G->LastPageChangeUs      = NowUs;
+    G->LastSelectionChangeUs = NowUs;
+  }
+}
+
+/* Returns TRUE iff keystroke passes debounce & post-navigation settle guard.
+ * ScanCode: 1=SCAN_UP, 2=SCAN_DOWN, 0x17=SCAN_ESC; IsConfirm: CR/LF/Space. */
+static inline DB_BOOL
+DualBootKeyDebounceAllow (
+  DUALBOOT_INPUT_GUARD  *G,
+  DB_U16                ScanCode,
+  DB_BOOL               IsConfirm,
+  DB_U64                NowUs
+  )
+{
+  if (G == NULL) return DB_TRUE;
+  if (ScanCode == 0x17U) { /* SCAN_ESC */
+    if (G->LastEscUs != 0ULL && NowUs >= G->LastEscUs &&
+        (NowUs - G->LastEscUs) < DB_KEY_ESC_COOLDOWN_US) {
+      return DB_FALSE;
+    }
+    G->LastEscUs = NowUs;
+    return DB_TRUE;
+  }
+  if (ScanCode == 1U || ScanCode == 2U) { /* SCAN_UP / SCAN_DOWN */
+    if (G->LastNavUs != 0ULL && NowUs >= G->LastNavUs &&
+        (NowUs - G->LastNavUs) < DB_KEY_NAV_COOLDOWN_US) {
+      return DB_FALSE;
+    }
+    G->LastNavUs   = NowUs;
+    G->LastNavScan = ScanCode;
+    return DB_TRUE;
+  }
+  if (IsConfirm) {
+    if (G->LastConfirmUs != 0ULL && NowUs >= G->LastConfirmUs &&
+        (NowUs - G->LastConfirmUs) < DB_KEY_CONFIRM_COOLDOWN_US) {
+      return DB_FALSE;
+    }
+    if (G->LastPageChangeUs != 0ULL && NowUs >= G->LastPageChangeUs &&
+        (NowUs - G->LastPageChangeUs) < DB_KEY_POST_NAV_GUARD_US) {
+      return DB_FALSE;
+    }
+    G->LastConfirmUs = NowUs;
+    return DB_TRUE;
+  }
+  return DB_TRUE;
+}
+
+/* Touch tap qualification (rejects EMI spikes, long holds, multi-touch palms, rapid bounces) */
+static inline DB_BOOL
+DualBootTouchTapQualify (
+  DB_U32   Dx,
+  DB_U32   Dy,
+  DB_U64   DownUs,
+  DB_U64   UpUs,
+  DB_U64   InitUs,
+  DB_U64   LastTapUs,
+  DB_BOOL  MultiTouchSeen
+  )
+{
+  if (MultiTouchSeen) return DB_FALSE;
+  if (Dx > DB_TOUCH_MAX_DRIFT_PX || Dy > DB_TOUCH_MAX_DRIFT_PX) return DB_FALSE;
+  if (UpUs < DownUs) return DB_FALSE;
+  if (InitUs != 0ULL && DownUs >= InitUs && (DownUs - InitUs) < DB_TOUCH_INIT_SETTLE_US) {
+    return DB_FALSE;
+  }
+  DB_U64  HoldUs = UpUs - DownUs;
+  if (HoldUs < DB_TOUCH_MIN_TAP_US || HoldUs > DB_TOUCH_MAX_TAP_US) {
+    return DB_FALSE;
+  }
+  if (LastTapUs != 0ULL && UpUs >= LastTapUs && (UpUs - LastTapUs) < DB_TOUCH_TAP_COOLDOWN_US) {
+    return DB_FALSE;
+  }
+  return DB_TRUE;
+}
+
+/* Page-level tap action gate (blocks cross-page bleed-through & single-tap accidental confirm) */
+static inline DB_BOOL
+DualBootTouchActionAllow (
+  DUALBOOT_INPUT_GUARD  *G,
+  DB_BOOL               IsConfirmSameCard,
+  DB_U64                NowUs
+  )
+{
+  if (G == NULL) return DB_TRUE;
+  if (G->LastPageChangeUs != 0ULL && NowUs >= G->LastPageChangeUs &&
+      (NowUs - G->LastPageChangeUs) < DB_TOUCH_PAGE_GUARD_US) {
+    return DB_FALSE;
+  }
+  if (IsConfirmSameCard && G->LastSelectionChangeUs != 0ULL &&
+      NowUs >= G->LastSelectionChangeUs &&
+      (NowUs - G->LastSelectionChangeUs) < DB_TOUCH_DOUBLE_TAP_GUARD_US) {
+    return DB_FALSE;
+  }
+  return DB_TRUE;
+}
+
+/* Safe Recovery double-ESC state machine on Page 0:
+ *   returns 0 = disarmed/noop, 1 = newly armed (show warning), 2 = confirmed -> boot Recovery! */
+static inline DB_U32
+DualBootSafeRecoveryOnEsc (
+  DUALBOOT_SAFE_REC_STATE  *St,
+  DB_U64                   NowUs
+  )
+{
+  if (St == NULL) return 0U;
+  if (St->Armed && NowUs >= St->ArmedAtUs &&
+      (NowUs - St->ArmedAtUs) <= DB_SAFE_REC_ARM_WINDOW_US) {
+    St->Armed = DB_FALSE;
+    return 2U;
+  }
+  St->Armed     = DB_TRUE;
+  St->ArmedAtUs = NowUs;
+  return 1U;
+}
+
+static inline DB_BOOL
+DualBootSafeRecoveryExpired (
+  DUALBOOT_SAFE_REC_STATE  *St,
+  DB_U64                   NowUs
+  )
+{
+  if (St == NULL || !St->Armed) return DB_FALSE;
+  if (NowUs >= St->ArmedAtUs && (NowUs - St->ArmedAtUs) > DB_SAFE_REC_ARM_WINDOW_US) {
+    St->Armed = DB_FALSE;
+    return DB_TRUE;
+  }
+  return DB_FALSE;
 }
 
 /* Compute VIRT_WDT fallback stall in microseconds: programmed bite time + 500 ms margin,

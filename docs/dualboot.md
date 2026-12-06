@@ -20,7 +20,11 @@
    - **`Android 15`（默认，8 秒倒计时自动启动）**：Google Material Design 3 Dark Tonal 哑光深绿（`#101412` / `#005136` / `#6DDBAB`），按下时在指尖落点渲染圆角裁剪的 120 Hz **MD3 Ink Ripple** 水波纹；
    - **`iOS 26.6.2`**：Apple 极简纯银白/钛灰单色暗黑系统风（无壁纸深黑曜石底 + 熏黑钛灰液态玻璃卡片 + 1px 方向性银白菲涅尔高光细边 + 苹果圆角矩形徽章），按下/滑动时呈现 iOS 26 `.interactive()` **指尖冷白柔光内照 + 1px 银白细边跟手点亮**；
    - **`Power Off`**：Google Material Design 3 Dark Error 哑光深红（`#161111` / `#7D161A` / `#FF6B62`），`PSCI_SYSTEM_OFF` 硬件断电；
-   - **`Other Modes`（第二屏）**：独立高级维护页，提供 **Recovery Mode**、**Fastboot / Bootloader**、**EDL Mode (9008)**、**Reboot System** 与 **Back to Menu**。
+   - **`Other Modes`（第二屏）**：独立高级维护页，提供 **Safe Android (Warm)**（显式跳过原地直启、强制走双 Cookie + `VIRT_WDT` 兜底）、**Recovery Mode**、**Fastboot / Bootloader**、**EDL Mode (9008)**、**Reboot System** 与 **Back to Menu**。
+   - **v10 菜单 UX、实时遥测与安全恢复增强**：
+     - **更快首帧与统一防抖**：首帧延迟烘焙 iOS 暗黑液态玻璃场景（~150 ms 更快点亮 OLED），160 ms 淡入 / 175 ms 切换动画；统一物理按键防抖（导航键 90 ms、确认键 250 ms + 180 ms 换页稳定保护）与触控防误触（120 ms 冷启静默、18–1200 ms 有效点击、多指掌压拦截、240 ms 换页防穿透冷却、180 ms 同卡双击确认防抖）；
+     - **顶部实时状态药丸（100% 只读）**：开机零阻塞展示当前活动槽位（从 FDT `/chosen/bootargs` + `#BOOTCONFIG` 及带 CRC32 校验的 LUN 4 GPT 读取 `boot_a`/`boot_b` `tries_remaining`/`successful` 后**立即完整复原 UFSHCI + SMMU SID `0x60`**）、XBL SMEM item 81（`0x51`）实时电池电量 %，以及 1 Hz 只读 SPMI v7 观察者（`PMIH010X CHGR` PPID `0x726` reg `0x06`）实时充电状态（`CHG`/`FULL`）；
+     - **多级安全恢复触发器（无触控亦可用）**：开机进入菜单时按住 **`Vol-` 1.5 秒** 可直达原厂 Recovery（松手即取消进菜单），按住 **`Vol+` 1.5 秒** 可强制走安全热重启兜底进 Android 15；菜单首页 3 秒内连按两次 **`Vol+ + Vol-` 组合键（`SCAN_ESC`）** 亦可两段确认直入 Recovery（第二屏按 `Vol+ + Vol-` 一键返回首页）。
 4. **原厂硬件模式无缝直通（经 `abl_b` / `recovery_b` / `qcom-scm.ko` 实机核验）**
    - **插线关机充电**：`charger_probe.c` 兼容带/不带引号的 `#BOOTCONFIG` 与 `bootargs`（实测 NX789J `LinuxLoader.efi` 写入无引号 `androidboot.mode=charger`），命中后直接放行原厂 Android 内核（`act=C`），正常进入原厂关机充电界面；
    - **GKI v4 Recovery / Fastbootd 直通**：NX789J 原厂 `recovery_b` 为无内核纯 Ramdisk（`ks=0, rs=40.65 MiB`），进入 Recovery 时 ABL 借用 `boot_b` 内核并在 `#BOOTCONFIG` 省略 `androidboot.force_normal_boot`；`BootShim` 命中后直接放行（`act=R`），直接进入 Recovery / Fastbootd；
@@ -41,14 +45,17 @@ dualboot/
 ├── uefi/
 │   └── BootManagerLib/              # 覆盖至 uefi-nx789j 的交互式双系统 UEFI 库
 │       ├── BootManagerLib.inf
-│       ├── DualBootHandoff.h        # v9 64 字节交接契约、完整性校验与重叠边界检查（共享单测）
-│       ├── DirectAndroidHandoff.S   # v9 EL1 原地直启汇编（GICv3/Timer 静默、PoC+LoC 清刷、0xA75FE000 跳板）
-│       ├── XnuLoader.c              # 双系统主循环、v9 免重启直启 Android、LUN 4 UFS 延迟加载 XNUP、第二屏重启
-│       ├── VisorUi.h / VisorUi.c    # 120 Hz DPU 双缓冲渲染引擎（MD3 + 钛银暗黑液态玻璃 + 按压动效）
-│       ├── NxTouch.h / NxTouch.c    # Goodix GT9916 SPI + RPMh 裸机 250 Hz 触控驱动与零残留反初始化
+│       ├── DualBootHandoff.h        # v10 64B 交接契约、UEFI MemoryMap/DTB/Kernel 严格自校验、遥测与防抖（共享单测）
+│       ├── DirectAndroidHandoff.S   # EL1 原地直启汇编（GICv3/Timer 静默、PoC+LoC 清刷、0xA75FE000 跳板）
+│       ├── XnuLoader.c              # v10 双系统主循环、原地直启/安全恢复、SMEM 电量 & LUN 4 槽位遥测、延迟加载 XNUP
+│       ├── VisorUi.h / VisorUi.c    # 120 Hz DPU 双缓冲渲染引擎（惰性首帧加速、顶部遥测药丸、MD3 + 钛银液态玻璃）
+│       ├── NxTouch.h / NxTouch.c    # Goodix GT9916 SPI + RPMh 裸机 250 Hz 触控（多指防误触/防抖/零残留反初始化）
 │       ├── VisorFontSans.c          # 子像素抗锯齿无衬线字库
 │       ├── VisorFontMono.c          # JetBrains Mono 等宽字库（BSD-2-Clause，源自 Visor-BootManager）
 │       └── VisorIcons.c             # 抗锯齿 Android / Apple / Power 图标
+├── tests/
+│   ├── test_dualboot_v9_host.py     # v9 交接协议、重叠搬运与汇编/FP_ARITH=0 回归测试
+│   └── test_dualboot_v10_host.py    # v10 MemoryMap/FDT/Kernel 自校验、SMEM 电量、GPT CRC32、防抖与安全恢复全量单测
 └── scripts/
     ├── build_dualboot_boot_img.py   # 通用构建器：基于你的 --stock-boot 动态编译/打包（Linux / WSL2）
     ├── deploy_dualboot.py           # 跨平台安全部署器：Slot A 单次试跑 / boot_b 固化 / 一键回滚
@@ -59,10 +66,10 @@ dualboot/
 
 ## 三、工作原理简述
 
-1. **启动 Android 15（v9 免重启内存原地直启 `< 1 s`，热重启自动兜底）**：
+1. **启动 Android 15（v9/v10 免重启内存原地直启 `< 1 s`，更严格跳转自校验 + 热重启自动兜底）**：
    - `BootShim.Dualboot.S` 进入 `SILICIUM_UEFI.fd` 前，在 `UEFI_FD_Reserved` 保留地址 `0xA75FF800` 写入带魔数（`"NXDBHFV9"`）与 64-bit 雪崩校验和的 64 字节 `DUALBOOT_HANDOFF` 结构体（记录原厂 ABL `fdt_pa`、`shim_head_pa`、`android_offset`、`android_bytes`、`android_image_size`、`fdt_total_size`）并刷出 D-Cache；
-   - 进入菜单时**延迟 UFS 预检**（未选 iOS 前零触碰 UFSHCI 与 `APPS_SMMU`），同时为 `NxSmmuConfigureSid60()` 提供精确反向还原 `NxSmmuRestoreSid60()`；
-   - 选择 **Android 15**（或 8 秒倒计时到期）时，`DualBootToAndroidDirect()` 校验交接块魔数/校验和、FDT `0xD00DFEED`、内核 `"ARM\x64"` 与 `initrd`/FDT 无重叠后，依次执行 `NxTouchDeinit()`（静默 QUP1 SE4 SPI/DMA 中断、复位 GT9916 清除 SRAM 补丁并复原 TLMM 与新增 GCC 投票）、`VisorUiDeinit(Ui, TRUE)`（切回 60 Hz、复原 `0xFC800000` SSPP 过渡帧并冲刷至 PoC、还原 `Display_Reserved` 为 `WT|XP`、释放全部 51 MiB UI 缓冲）、`NxSmmuRestoreSid60()` 与 `gBS->ExitBootServices()`；
+   - 进入菜单后先展示首帧并仅对 LUN 4 Primary GPT 做只读 32 KiB CRC32 槽位遥测，随即**立即执行 `NxUfsRestore()` + `NxSmmuRestoreSid60()` + `NxUfsFreeDma()`**，保证直启 Android 15 零脏 UFS/SMMU 残留；
+   - 选择 **Android 15**（或 8 秒倒计时到期）时，`DualBootToAndroidDirect()` 执行 v10 全链路跳转前自校验：校验 EL1 与 `SCTLR_EL1.EE==0`、交接块魔数/校验和、完整 FDT 二进制结构（40B 头、`version` 16..17、有界 `/memreserve/` 终结、`BEGIN_NODE`/`FDT_END` 首尾 token、`/chosen` 与 `memory` 节点）、完整 64B ARM64 Linux Image 头（非零 `code0`、`"ARM\x64"`、`text_offset==0`、小端 `flags`、`image_size` 与 2 MiB 对齐目标地址）、`initrd`/FDT/代码段无重叠、GICv3 Distributor/Redistributor 可达性，并在 `ExitBootServices()` 前后遍历实时 `GetMemoryMap()` 校验全部关键物理区间零空洞且零 `RuntimeServices`/`MMIO`/`Unusable` 冲突且活栈 `SP` 远离跳板 `0xA75FE000`；随后依次执行 `NxTouchDeinit()`、`VisorUiDeinit(Ui, TRUE)`、`NxSmmuRestoreSid60()` 与 `gBS->ExitBootServices()`；
    - `DirectAndroidHandoff.S` 严格遵循 Linux `Documentation/arch/arm64/booting.rst`：关 DAIF、停 `CNTP_CTL_EL0`/`CNTV_CTL_EL0`、静默 GICv3（`ICC_IGRPEN1_EL1=0`、仅在 `GICD_CTLR.DS==1` 时写 `ICC_IGRPEN0_EL1` 避免高通 TZ 下 NS-EL1 陷阱、清并去激活当前 CPU GICR PPI 与全部 GICD SPI）、将原厂 GKI 内核重叠安全搬运至 `0xA8000000` 并清零 `.bss`、执行 VA `dc civac`（PoC）+ 关 `C` 位后全级 `dc cisw`（LoC）清除 UEFI 残留脏行、关 `M`/`I` + `tlbi vmalle1` + `ic iallu`，经位于 `UEFI_FD_Reserved`（避开实时 `UEFI_Stack 0xA760D000..0xA764D000`）的 `0xA75FE000` 独立 PIC 跳板以 `x0=fdt_pa, x1=x2=x3=0` 直接跳转 `0xA8000000` 续启 Android 15；
    - 若上述任一预检或 `ExitBootServices()` 失败，自动无缝回落 `DualBootToAndroidFallback()`（`0xA75FF000`/`0xA7FFF000` 双 16 份汉明容错 Cookie + `VIRT_WDT` 动态等待 `WaitMs + 500 ms` 热重启兜底）。
 2. **启动 iOS 26.6.2（零残留交接）**：

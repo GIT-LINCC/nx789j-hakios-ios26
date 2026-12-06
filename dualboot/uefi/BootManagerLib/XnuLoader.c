@@ -1,12 +1,13 @@
 /**
-  NX789J Route-1 Dual-Boot Core v9 (In-Place Direct Android 15 Boot + 120Hz Interactive Menu)
+  NX789J Route-1 Dual-Boot Core v10 (UX, Live Telemetry, Safe Recovery & Strict Handoff Hardening)
   - DualBootToAndroidDirect(): < 1s zero-reboot in-place ARM64 Linux handoff (booting.rst)
-    using 64-byte BootShim handoff @ 0xA75FF800, GICv3/Timer quiesce, and 0xA75FE000 PIC trampoline
-  - Automatic DualBootToAndroidFallback(): dual 16-copy cookies @ 0xA75FF000 & 0xA7FFF000 + VIRT_WDT
-  - Zero dirty UFS/SMMU on menu entry (deferred UFS probe + exact NxSmmuRestoreSid60())
-  - Proven DualBootToIos() (bare-metal read-only UFSHCI 0x01D84000 + SMMU SID 0x60 + live UFS progress)
-  - Proven DualBootPowerOff() & Page 2 Hardware Reboot Modes (Recovery/Fastboot/EDL/Cold Reset)
-  - Decoupled 120Hz Dual-Design-Language UI (VisorUi.c) & Goodix GT9916 Live Touch (NxTouch.c)
+    with strict pre-jump UEFI MemoryMap / FDT / ARM64 Kernel / GICv3 / EL1 self-verification
+  - Automatic & explicit DualBootToAndroidFallback(): dual 16-copy cookies + VIRT_WDT warm reboot
+  - Live read-only telemetry: SMEM item 81 battery %, PMIH010X CHGR observer, FDT/#BOOTCONFIG +
+    CRC32-verified LUN 4 GPT active-slot & retry counter (instant UFSHCI + SMMU restore!)
+  - Unified key/touch debounce & Safe Fallback Recovery triggers (boot-hold Vol-/Vol+, double-ESC,
+    Page 2 explicit Safe Android Warm Reboot + Recovery/Fastboot/EDL/Cold Reset)
+  - Proven DualBootToIos() & 120Hz Dual-Design-Language UI (VisorUi.c) & GT9916 Touch (NxTouch.c)
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
 
@@ -85,6 +86,32 @@
 
 #define READ_SYSREG(Name) ({ UINT64 _v; __asm__ volatile ("mrs %0, " #Name : "=r"(_v)); _v; })
 
+/* Self-contained Qualcomm EFI_SMEM_PROTOCOL ABI (verified in SmemDxe.efi @ 0x8098 / 0x1498) */
+typedef EFI_STATUS (EFIAPI *NX_SMEM_GET_ADDR) (
+  IN  INT32   ItemIndex,
+  OUT UINT32  *Size,
+  OUT VOID    **Addr
+  );
+
+typedef struct {
+  UINT64            Revision;
+  VOID              *AllocFunc;
+  NX_SMEM_GET_ADDR  GetFunc;
+  VOID              *Func2;
+  VOID              *Func3;
+} NX_EFI_SMEM_PROTOCOL;
+
+STATIC EFI_GUID mEfiSmemProtocolGuid = {
+  0xf4e5c7d0, 0xd239, 0x47cb, { 0xaa, 0xcd, 0x7f, 0x66, 0xef, 0x76, 0x32, 0x38 }
+};
+
+STATIC UINT64 NxNowUs (VOID) {
+  UINT64 Cnt = READ_SYSREG (CNTVCT_EL0);
+  UINT64 Frq = READ_SYSREG (CNTFRQ_EL0);
+  if (Frq == 0ULL) Frq = 19200000ULL;
+  return (Cnt / Frq) * 1000000ULL + ((Cnt % Frq) * 1000000ULL) / Frq;
+}
+
 STATIC VOID EFIAPI LogRaw (IN CONST CHAR8 *Format, ...) {
   CHAR8 Buf[256];
   VA_LIST Marker;
@@ -143,7 +170,7 @@ STATIC VOID DualBootToAndroidFallback (VOID) {
   volatile UINT64 *BankB = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_B;
   BOOLEAN BsAlive = (gST != NULL && gST->BootServices != NULL);
   if (BsAlive) {
-    LogRaw ("[DualBoot-v9] Android warm-reboot fallback: arming dual 16-copy cookies @ 0x%lx & 0x%lx\r\n",
+    LogRaw ("[DualBoot-v10] Android warm-reboot fallback: arming dual 16-copy cookies @ 0x%lx & 0x%lx\r\n",
             DUALBOOT_COOKIE_A, DUALBOOT_COOKIE_B);
   }
   for (UINTN i = 0; i < DUALBOOT_SLOTS; i++) {
@@ -167,7 +194,7 @@ STATIC VOID DualBootToAndroidFallback (VOID) {
   UINT64 rp = SmcCall4 (VIRT_WDT_PET, 0ULL, 0ULL, 0ULL, NULL);
   UINT64 StallUs = DualBootFallbackWdtStallUs (WaitMs);
   if (BsAlive) {
-    LogRaw ("[DualBoot-v9] VIRT_WDT(%lu ms, stall=%lu ms): set=%lx ctl=%lx pet=%lx\r\n",
+    LogRaw ("[DualBoot-v10] VIRT_WDT(%lu ms, stall=%lu ms): set=%lx ctl=%lx pet=%lx\r\n",
             WaitMs, StallUs / 1000ULL, rt, rc, rp);
   }
   if (rt == 0ULL && rc == 0ULL && rp == 0ULL) {
@@ -183,7 +210,7 @@ STATIC VOID DualBootToAndroidFallback (VOID) {
 }
 
 STATIC VOID DualBootPowerOff (VOID) {
-  LogRaw ("[DualBoot-v9] Powering off via HVC PSCI_SYSTEM_OFF...\r\n");
+  LogRaw ("[DualBoot-v10] Powering off via HVC PSCI_SYSTEM_OFF...\r\n");
   ClearDloadAndSdi ();
   (VOID)HvcCall3 (PSCI_SYSTEM_OFF, 0ULL, 0ULL);
   gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
@@ -276,7 +303,7 @@ STATIC VOID NxSmmuRestoreSid60 (VOID) {
     if (READ_SYSREG (CNTVCT_EL0) - St >= Lim) break;
     NxDelayUs (10);
   }
-  LogRaw ("[DualBoot-v9] SMMU sid=0x60 restored (slot=%u bank=%u smr=%08x s2cr=%08x)\r\n",
+  LogRaw ("[DualBoot-v10] SMMU sid=0x60 restored (slot=%u bank=%u smr=%08x s2cr=%08x)\r\n",
           mSmmuSlot, mSmmuBank, mSmmuOrigSmr, mSmmuOrigS2cr);
   mSmmuModified = FALSE;
 }
@@ -555,6 +582,36 @@ STATIC BOOLEAN NxUfsInitAndOpen (OUT CHAR8 *ErrBuf, IN UINTN ErrCap) {
   return TRUE;
 }
 
+/* Read-only LUN 4 Primary GPT slot metadata probe (instant UFSHCI + SMMU SID 0x60 restore) */
+STATIC BOOLEAN
+NxUfsProbeSlotMeta (
+  OUT DUALBOOT_GPT_SLOT_META  *MetaOut
+  )
+{
+  CHAR8   Diag[64];
+  BOOLEAN Ok = FALSE;
+
+  ZeroMem (MetaOut, sizeof (*MetaOut));
+  if (!NxUfsInitAndOpen (Diag, sizeof (Diag))) {
+    LogRaw ("[DualBoot-v10] Slot GPT probe skipped: %a\r\n", Diag);
+    return FALSE;
+  }
+
+  UINT8 *Gpt = AllocatePages (EFI_SIZE_TO_PAGES (8U * 4096U));
+  if (Gpt != NULL) {
+    if (NxUfsRead4k (4U, 1ULL, 8U, Gpt)) {
+      Ok = DualBootParseGptSlotMeta (Gpt, 8ULL * 4096ULL, 4096U, MetaOut);
+    }
+    FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U));
+  }
+
+  /* ALWAYS restore UFSHCI + SMMU SID 0x60 + free DMA immediately so Android direct boot sees 0 dirty state */
+  NxUfsRestore ();
+  NxSmmuRestoreSid60 ();
+  NxUfsFreeDma ();
+  return Ok;
+}
+
 STATIC BOOLEAN
 LoadXnupFromLun4VendorBootA (
   IN  BOOLEAN        LoadFullPayload,
@@ -622,7 +679,7 @@ LoadXnupFromLun4VendorBootA (
     NxSmmuRestoreSid60 ();
     NxUfsFreeDma ();
     AsciiSPrint (DiagBuf, DiagCap, "HakiOS XNU  \xB7  vendor_boot_a (%u MB)", (XSize + 524288U) / 1048576U);
-    LogRaw ("[DualBoot-v9] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
+    LogRaw ("[DualBoot-v10] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
     return TRUE;
   }
 
@@ -655,7 +712,7 @@ LoadXnupFromLun4VendorBootA (
   if (ZeroTail > 0) ZeroMem ((UINT8 *)(UINTN)XNU_PAYLOAD_BASE + TotalBytes, ZeroTail);
   WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)XNU_PAYLOAD_BASE,
                                      ALIGN_VALUE ((UINTN)TotalBytes + ZeroTail, 64));
-  LogRaw ("[DualBoot-v9] Loaded %u B XNUP & restored UFSHCI OK!\r\n", (UINT32)TotalBytes);
+  LogRaw ("[DualBoot-v10] Loaded %u B XNUP & restored UFSHCI OK!\r\n", (UINT32)TotalBytes);
   return TRUE;
 }
 
@@ -675,12 +732,116 @@ LoadXnupFromLun4VendorBootA (
 #define SPMI_ARB_CHNLS          0x0C500000ULL
 #define PPID_PMK8550_SDAM71     0x0071U
 #define SDAM71_RESTART_REG      0x48U
+#define PPID_PMK8550_PON_HLOS   0x0013U
+#define PPID_PM8550_GPIO6       0x018DU
+#define PPID_PMIH010X_CHGR      0x0726U
+
+STATIC BOOLEAN mSpmiRoProbed;
+STATIC BOOLEAN mChgrApidFound;
+STATIC BOOLEAN mKeyApidsFound;
+STATIC UINT16  mChgrApid;
+STATIC UINT16  mPonApid;
+STATIC UINT16  mVolUpApid;
+
+STATIC BOOLEAN SpmiRoFindApid (UINT16 Ppid, BOOLEAN PreferOwner0, OUT UINT16 *ApidOut) {
+  UINT32 Ver = NxRd (SPMI_ARB_CORE);
+  UINT32 Cnt = NxRd (SPMI_ARB_CORE + 4ULL) & 0x7FFU;
+  if (Ver < 0x70000000U || Ver >= 0x80000000U || Cnt == 0U || Cnt > 1024U) return FALSE;
+  UINT32 Found = 0xFFFFFFFFU;
+  for (UINT32 i = 0; i < Cnt; i++) {
+    UINT32 Map = NxRd (SPMI_ARB_CORE + 0x2000ULL + 4ULL * i);
+    if (Map == 0U || (((Map >> 8) & 0xFFFU) != Ppid)) continue;
+    UINT32 Owner = NxRd (SPMI_ARB_CFG + 4ULL * i) & 7U;
+    if (PreferOwner0 && Owner == 0U) { *ApidOut = (UINT16)i; return TRUE; }
+    if (Found == 0xFFFFFFFFU) Found = i;
+    if (!PreferOwner0) { *ApidOut = (UINT16)i; return TRUE; }
+  }
+  if (Found != 0xFFFFFFFFU) { *ApidOut = (UINT16)Found; return TRUE; }
+  return FALSE;
+}
+
+/* Strictly read-only 1-byte SPMI v7 observer read (EXT_READL only, zero PMIC writes) */
+STATIC BOOLEAN SpmiObserverReadByteRo (UINT16 Apid, UINT8 RegOff, OUT UINT8 *ValOut) {
+  if (Apid >= 1024U || ValOut == NULL) return FALSE;
+  UINT64 Ch = SPMI_ARB_OBS + 0x20ULL * (UINT64)Apid;
+  NxWr (Ch + 0x00ULL, (1U << 27) | ((UINT32)RegOff << 4));
+  for (UINT32 s = 0; s < 1500U; s++) {
+    UINT32 St = NxRd (Ch + 0x08ULL);
+    if ((St & 1U) != 0U) {
+      if ((St & 0xEU) != 0U) return FALSE;
+      *ValOut = (UINT8)NxRd (Ch + 0x18ULL);
+      return TRUE;
+    }
+    gBS->Stall (1);
+  }
+  return FALSE;
+}
+
+STATIC VOID ProbeSpmiObserverRo (VOID) {
+  if (mSpmiRoProbed) return;
+  mSpmiRoProbed = TRUE;
+  if (!NxEnsureMmioMapped (SPMI_ARB_CORE, 0x3000ULL) ||
+      !NxEnsureMmioMapped (SPMI_ARB_CFG,  0x4000ULL) ||
+      !NxEnsureMmioMapped (SPMI_ARB_OBS,  0x80000ULL)) {
+    return;
+  }
+  mChgrApidFound = SpmiRoFindApid (PPID_PMIH010X_CHGR, FALSE, &mChgrApid);
+  BOOLEAN HasPon = SpmiRoFindApid (PPID_PMK8550_PON_HLOS, TRUE, &mPonApid);
+  BOOLEAN HasUp  = SpmiRoFindApid (PPID_PM8550_GPIO6, TRUE, &mVolUpApid);
+  mKeyApidsFound = HasPon && HasUp;
+}
+
+STATIC BOOLEAN ReadChgrStateRo (OUT UINT8 *StateOut) {
+  if (!mChgrApidFound || StateOut == NULL) return FALSE;
+  UINT8 Raw = 0U;
+  if (!SpmiObserverReadByteRo (mChgrApid, 0x06U, &Raw)) return FALSE;
+  *StateOut = Raw & 0x07U;
+  return TRUE;
+}
+
+STATIC BOOLEAN ReadRawVolKeysRo (OUT BOOLEAN *VolDownHeld, OUT BOOLEAN *VolUpHeld) {
+  if (VolDownHeld) *VolDownHeld = FALSE;
+  if (VolUpHeld)   *VolUpHeld   = FALSE;
+  if (!mKeyApidsFound) return FALSE;
+  UINT8 Pon = 0U, Gpio = 0xFFU;
+  if (!SpmiObserverReadByteRo (mPonApid, 0x10U, &Pon) ||
+      !SpmiObserverReadByteRo (mVolUpApid, 0x10U, &Gpio)) {
+    return FALSE;
+  }
+  if (VolDownHeld) *VolDownHeld = ((Pon & 0x40U) != 0U);
+  if (VolUpHeld)   *VolUpHeld   = ((Gpio & 0x01U) == 0U);
+  return TRUE;
+}
+
+STATIC BOOLEAN ReadSmemBatteryInfo (OUT INT32 *SocOut, OUT INT32 *MvOut) {
+  if (SocOut) *SocOut = -1;
+  if (MvOut)  *MvOut  = -1;
+  NX_EFI_SMEM_PROTOCOL *Smem = NULL;
+  if (EFI_ERROR (gBS->LocateProtocol (&mEfiSmemProtocolGuid, NULL, (VOID **)&Smem)) ||
+      Smem == NULL || Smem->GetFunc == NULL) {
+    return FALSE;
+  }
+  UINT32 Size = 0U;
+  VOID  *Ptr  = NULL;
+  EFI_STATUS St = Smem->GetFunc ((INT32)DUALBOOT_SMEM_BATT_ITEM, &Size, &Ptr);
+  if (EFI_ERROR (St) || Ptr == NULL || Size < 28U) {
+    return FALSE;
+  }
+  UINT64 Pa = (UINT64)(UINTN)Ptr;
+  if (Pa < DUALBOOT_SMEM_BASE || Pa + sizeof (DUALBOOT_SMEM_BATT_INFO) > DUALBOOT_SMEM_END ||
+      !NxPaMapped (Pa)) {
+    return FALSE;
+  }
+  DUALBOOT_SMEM_BATT_INFO Info;
+  CopyMem (&Info, Ptr, sizeof (Info));
+  return DualBootExtractSmemBattery (&Info, Size, SocOut, MvOut);
+}
 
 STATIC BOOLEAN WriteQcomRestartReason (UINT8 Reason) {
   if (!NxEnsureMmioMapped (SPMI_ARB_CORE, 0x3000ULL) ||
       !NxEnsureMmioMapped (SPMI_ARB_CFG,  0x4000ULL) ||
       !NxEnsureMmioMapped (SPMI_ARB_OBS,  0x8000ULL)) {
-    LogRaw ("[DualBoot-v9] SPMI arbiter MMIO map failed\r\n");
+    LogRaw ("[DualBoot-v10] SPMI arbiter MMIO map failed\r\n");
     return FALSE;
   }
 
@@ -694,14 +855,14 @@ STATIC BOOLEAN WriteQcomRestartReason (UINT8 Reason) {
     }
   }
   if (Apid == 0xFFFFFFFFU) {
-    LogRaw ("[DualBoot-v9] SDAM 0x71 APID not found\r\n");
+    LogRaw ("[DualBoot-v10] SDAM 0x71 APID not found\r\n");
     return FALSE;
   }
 
   UINT64 ObsCh = SPMI_ARB_OBS + 0x20ULL * Apid;
   UINT64 WrCh  = SPMI_ARB_CHNLS + 0x1000ULL * Apid;
   if (!NxEnsureMmioMapped (WrCh, 0x1000ULL)) {
-    LogRaw ("[DualBoot-v9] SDAM 0x71 write channel map failed\r\n");
+    LogRaw ("[DualBoot-v10] SDAM 0x71 write channel map failed\r\n");
     return FALSE;
   }
 
@@ -742,7 +903,7 @@ STATIC BOOLEAN WriteQcomRestartReason (UINT8 Reason) {
     }
     gBS->Stall (1);
   }
-  LogRaw ("[DualBoot-v9] SDAM71:0x48 apid=%u reason=0x%02x (%02x -> %02x, rb=%02x, ok=%u)\r\n",
+  LogRaw ("[DualBoot-v10] SDAM71:0x48 apid=%u reason=0x%02x (%02x -> %02x, rb=%02x, ok=%u)\r\n",
           Apid, Reason, OldVal, NewVal, RbVal, Ok ? 1 : 0);
   return Ok;
 }
@@ -776,7 +937,7 @@ STATIC VOID DualBootToEdl (VOID) {
   if (R0 != 0ULL) {
     R0 = SmcCall4 (scm_base | 0x0110ULL, 2ULL, 1ULL, 0ULL, NULL);
   }
-  LogRaw ("[DualBoot-v9] Entering EDL 9008 (scm=%lx tcsr_wr_r0=%lx)...\r\n", scm_base, R0);
+  LogRaw ("[DualBoot-v10] Entering EDL 9008 (scm=%lx tcsr_wr_r0=%lx)...\r\n", scm_base, R0);
   gBS->Stall (40000);
   (VOID)HvcCall3 (PSCI_SYSTEM_RESET2, 0ULL, 0ULL);
   (VOID)HvcCall3 (PSCI_SYSTEM_RESET_COLD, 0ULL, 0ULL);
@@ -790,16 +951,16 @@ STATIC VOID VerifyLowDmaHeadroom (VOID) {
   EFI_STATUS ProbeSt = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, LowDmaPages, &ProbeAddr);
   if (!EFI_ERROR (ProbeSt)) {
     gBS->FreePages (ProbeAddr, LowDmaPages);
-    LogRaw ("[DualBoot-v9] Pre-handoff 128 MiB <4G lowdma self-test: PASS (pa=0x%lx)\r\n", ProbeAddr);
+    LogRaw ("[DualBoot-v10] Pre-handoff 128 MiB <4G lowdma self-test: PASS (pa=0x%lx)\r\n", ProbeAddr);
   } else {
-    LogRaw ("[DualBoot-v9] WARNING: Pre-handoff 128 MiB <4G lowdma self-test FAILED (%r)!\r\n", ProbeSt);
+    LogRaw ("[DualBoot-v10] WARNING: Pre-handoff 128 MiB <4G lowdma self-test FAILED (%r)!\r\n", ProbeSt);
   }
 }
 
 /* ========================================================================= */
-/* DualBoot v9: In-Place Direct ARM64 Linux Boot for Android 15 (< 1s)       */
-/* Strictly follows Linux Documentation/arch/arm64/booting.rst; automatically */
-/* falls back to DualBootToAndroidFallback() if any precheck fails.          */
+/* DualBoot v10: In-Place Direct ARM64 Linux Boot for Android 15 (< 1s)      */
+/* Strictly follows Linux Documentation/arch/arm64/booting.rst with full     */
+/* pre-jump MemoryMap / FDT / ARM64 Kernel / GICv3 / EL1 self-verification.  */
 /* ========================================================================= */
 
 STATIC BOOLEAN DualBootRangeMapped (UINT64 Base, UINT64 Size) {
@@ -851,20 +1012,65 @@ STATIC VOID ReadFdtInitrdRange (IN CONST VOID *Fdt, OUT UINT64 *StartOut, OUT UI
   }
 }
 
-STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
-  CONST CHAR8      *Err         = "unknown";
-  DUALBOOT_HANDOFF  Handoff;
-  UINT64            SrcPa       = 0ULL;
-  UINT64            CopyBytes   = 0ULL;
-  UINT64            InitrdStart = 0ULL;
-  UINT64            InitrdEnd   = 0ULL;
-  UINT64            CurEl       = READ_SYSREG (CurrentEL);
-  UINT64            SelfAddr    = (UINT64)(UINTN)&DualBootDirectEnterAsm;
+STATIC CHAR8 DetectSlotFromFdtAndBootconfig (IN CONST DUALBOOT_HANDOFF *H) {
+  if (H == NULL || !DualBootRangeMapped (H->FdtPa, H->FdtTotalSize)) return '?';
+  CONST VOID *Fdt = (CONST VOID *)(UINTN)H->FdtPa;
+  if (FdtCheckHeader (Fdt) != 0) return '?';
+  INT32 Chosen = FdtPathOffset (Fdt, "/chosen");
+  if (Chosen >= 0) {
+    INT32 BaLen = 0;
+    CONST VOID *Ba = FdtGetProp (Fdt, Chosen, "bootargs", &BaLen);
+    if (Ba != NULL && BaLen > 0) {
+      CHAR8 S = DualBootParseSlotFromText ((CONST UINT8 *)Ba, (UINT64)BaLen);
+      if (S != '?') return S;
+    }
+  }
+  UINT64 IStart = 0ULL, IEnd = 0ULL;
+  ReadFdtInitrdRange (Fdt, &IStart, &IEnd);
+  if (IEnd > IStart && IStart >= 0x80000000ULL && IEnd <= 0x100000000ULL &&
+      (IEnd - IStart) >= 24ULL && (IEnd - IStart) <= 0x10000000ULL &&
+      DualBootRangeMapped (IEnd - 65536ULL > IStart ? IEnd - 65536ULL : IStart,
+                           IEnd - (IEnd - 65536ULL > IStart ? IEnd - 65536ULL : IStart))) {
+    UINT64 Total = IEnd - IStart;
+    for (UINT64 Back = 20ULL; Back <= 36ULL && Back <= Total; Back += 4ULL) {
+      CONST UINT8 *Cand = (CONST UINT8 *)(UINTN)(IEnd - Back);
+      if (CompareMem (Cand + 8, "#BOOTCONFIG\n", 12) == 0) {
+        UINT32 Sz = DualBootReadLe32 (Cand);
+        if (Sz > 0U && Sz <= 65536U && (UINT64)Sz <= (UINT64)((UINTN)Cand - (UINTN)IStart)) {
+          return DualBootParseSlotFromText (Cand - Sz, (UINT64)Sz);
+        }
+        break;
+      }
+    }
+  }
+  return '?';
+}
 
+STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
+  CONST CHAR8      *Err          = "unknown";
+  DUALBOOT_HANDOFF  Handoff;
+  UINT64            SrcPa        = 0ULL;
+  UINT64            CopyBytes    = 0ULL;
+  UINT64            InitrdStart  = 0ULL;
+  UINT64            InitrdEnd    = 0ULL;
+  UINT64            KernFlags    = 0ULL;
+  UINT64            KernImgSize  = 0ULL;
+  UINT32            FdtVer       = 0U;
+  UINT32            MapDescCnt   = 0U;
+  UINT64            CurEl        = READ_SYSREG (CurrentEL);
+  UINT64            SctlrEl1     = READ_SYSREG (SCTLR_EL1);
+  UINT64            LiveSp       = 0ULL;
+  UINT64            SelfAddr     = (UINT64)(UINTN)&DualBootDirectEnterAsm;
+
+  __asm__ volatile ("mov %0, sp" : "=r" (LiveSp));
   ZeroMem (&Handoff, sizeof (Handoff));
 
   if (CurEl != 4ULL) {
     Err = "not EL1";
+    goto Fallback;
+  }
+  if ((SctlrEl1 & (1ULL << 25)) != 0ULL) {
+    Err = "SCTLR_EL1.EE big-endian";
     goto Fallback;
   }
   if (gImageHandle == NULL) {
@@ -904,21 +1110,90 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
     goto Fallback;
   }
 
-  UINT32 FdtMagicBe   = SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)(UINTN)Handoff.FdtPa));
-  UINT32 FdtHdrSizeBe = SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Handoff.FdtPa + 4ULL)));
-  UINT32 KernMagic    = ReadUnaligned32 ((CONST UINT32 *)(UINTN)(SrcPa + 0x38ULL));
-  UINT64 KernTextOff  = ReadUnaligned64 ((CONST UINT64 *)(UINTN)(SrcPa + 0x08ULL));
-  UINT64 KernImgSize  = ReadUnaligned64 ((CONST UINT64 *)(UINTN)(SrcPa + 0x10ULL));
-  ReadFdtInitrdRange ((CONST VOID *)(UINTN)Handoff.FdtPa, &InitrdStart, &InitrdEnd);
+  /* Strict v10 FDT binary structure + /chosen & memory node verification */
+  CONST UINT8 *FdtBytes = (CONST UINT8 *)(UINTN)Handoff.FdtPa;
+  if (!DualBootValidateFdtBlob (FdtBytes, Handoff.FdtTotalSize, &FdtVer, &Err)) {
+    goto Fallback;
+  }
+  if (FdtPathOffset (FdtBytes, "/chosen") < 0) {
+    Err = "FDT missing /chosen";
+    goto Fallback;
+  }
+  if (FdtNodeOffsetByPropValue (FdtBytes, -1, "device_type", "memory", 7) < 0) {
+    Err = "FDT missing memory node";
+    goto Fallback;
+  }
+
+  /* Strict v10 64-byte ARM64 Linux Image header verification (booting.rst) */
+  CONST UINT8 *KernHdr = (CONST UINT8 *)(UINTN)SrcPa;
+  if (!DualBootValidateArm64KernelHeader (KernHdr, &Handoff, DUALBOOT_ANDROID_TARGET_PA,
+                                          &KernFlags, &KernImgSize, &Err)) {
+    goto Fallback;
+  }
+
+  UINT32 FdtMagicBe   = DualBootReadBe32 (FdtBytes);
+  UINT32 FdtHdrSizeBe = DualBootReadBe32 (FdtBytes + 4);
+  UINT32 KernMagic    = DualBootReadLe32 (KernHdr + 0x38);
+  UINT64 KernTextOff  = DualBootReadLe64 (KernHdr + 0x08);
+  ReadFdtInitrdRange (FdtBytes, &InitrdStart, &InitrdEnd);
 
   if (!DualBootValidateLiveTargets (&Handoff, FdtMagicBe, FdtHdrSizeBe,
                                     KernMagic, KernTextOff, KernImgSize,
                                     InitrdStart, InitrdEnd, &Err)) {
     goto Fallback;
   }
+  if (InitrdEnd > InitrdStart && !DualBootRangeMapped (InitrdStart, InitrdEnd - InitrdStart)) {
+    Err = "initrd range unmapped";
+    goto Fallback;
+  }
 
+  /* Verify GICv3 Distributor & current-CPU Redistributor are reachable before committing */
   UINT64 GicdBase = NxPaMapped (DUALBOOT_GICD_BASE) ? DUALBOOT_GICD_BASE : 0ULL;
+  if (GicdBase == 0ULL || (*(volatile UINT32 *)(UINTN)(GicdBase + 4ULL) == 0xFFFFFFFFU)) {
+    Err = "GICv3 Distributor invalid";
+    goto Fallback;
+  }
   UINT64 GicrBase = FindCurrentCpuGicrBase ();
+  if (GicrBase == 0ULL) {
+    Err = "GICv3 Redistributor affinity mismatch";
+    goto Fallback;
+  }
+
+  /* Pre-quiesce UEFI MemoryMap self-verification (catches Runtime/MMIO overlaps before UI teardown) */
+  {
+    UINTN                  PreSize = 0, PreKey = 0, PreDescSz = 0;
+    UINT32                 PreDescVer = 0;
+    EFI_STATUS             PreSt = gBS->GetMemoryMap (&PreSize, NULL, &PreKey, &PreDescSz, &PreDescVer);
+    if (PreSt != EFI_BUFFER_TOO_SMALL || PreDescSz < sizeof (DUALBOOT_MEM_DESC)) {
+      Err = "precheck GetMemoryMap probe fail";
+      goto Fallback;
+    }
+    UINTN PreCap = PreSize + 16U * PreDescSz;
+    UINT8 *PreBuf = (UINT8 *)AllocatePool (PreCap);
+    if (PreBuf == NULL) {
+      Err = "precheck GetMemoryMap OOM";
+      goto Fallback;
+    }
+    PreSize = PreCap;
+    PreSt = gBS->GetMemoryMap (&PreSize, (EFI_MEMORY_DESCRIPTOR *)PreBuf, &PreKey, &PreDescSz, &PreDescVer);
+    BOOLEAN MapOk = (!EFI_ERROR (PreSt)) &&
+                    DualBootValidateMemoryMap (PreBuf, (UINT64)PreSize, (UINT64)PreDescSz,
+                                               DUALBOOT_ANDROID_TARGET_PA, Handoff.AndroidImageSize,
+                                               SrcPa, CopyBytes,
+                                               Handoff.FdtPa, Handoff.FdtTotalSize,
+                                               InitrdStart, InitrdEnd,
+                                               DUALBOOT_DIRECT_TRAMP_PA, SelfAddr, LiveSp,
+                                               &MapDescCnt, &Err);
+    FreePool (PreBuf);
+    if (!MapOk) {
+      goto Fallback;
+    }
+  }
+
+  LogRaw ("[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=%u fdt=v%u(%luB) kern=ARM64(flags=0x%lx,img=0x%lx) initrd=%luMB gicd=0x%lx gicr=0x%lx sp=0x%lx\r\n",
+          MapDescCnt, FdtVer, Handoff.FdtTotalSize, KernFlags, KernImgSize,
+          (InitrdEnd > InitrdStart) ? ((InitrdEnd - InitrdStart) / 1048576ULL) : 0ULL,
+          GicdBase, GicrBase, LiveSp);
 
   /* Quiesce all menu peripherals & release all UEFI temporary allocations cleanly */
   NxTouchDeinit ();
@@ -939,10 +1214,9 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
   Args.GicrBase     = GicrBase;
   Args.HandoffPa    = DUALBOOT_HANDOFF_PA;
 
-  LogRaw ("[DualBoot-v9] Direct Android handoff: src=0x%lx->0x%lx copy=%lu span=0x%lx fdt=0x%lx(%lu) initrd=0x%lx..0x%lx gicd=0x%lx gicr=0x%lx tramp=0x%lx\r\n",
+  LogRaw ("[DualBoot-v10] Direct Android handoff: src=0x%lx->0x%lx copy=%lu span=0x%lx fdt=0x%lx tramp=0x%lx\r\n",
           Args.SrcPa, Args.DstPa, Args.CopyBytes, Args.ImageSize,
-          Args.FdtPa, Args.FdtTotalSize, InitrdStart, InitrdEnd,
-          Args.GicdBase, Args.GicrBase, Args.TrampolinePa);
+          Args.FdtPa, Args.TrampolinePa);
 
   /* Standard UEFI ExitBootServices() retry loop (zero logging/allocations between GetMemoryMap & EBS) */
   UINTN                  MapSize  = 0;
@@ -955,13 +1229,13 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
 
   St = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
   if (St != EFI_BUFFER_TOO_SMALL || DescSize == 0) {
-    LogRaw ("[DualBoot-v9] GetMemoryMap probe failed (%r); falling back\r\n", St);
+    LogRaw ("[DualBoot-v10] GetMemoryMap probe failed (%r); falling back\r\n", St);
     DualBootToAndroidFallback ();
   }
   Capacity = MapSize + 16U * DescSize;
   Map = (EFI_MEMORY_DESCRIPTOR *)AllocatePool (Capacity);
   if (Map == NULL) {
-    LogRaw ("[DualBoot-v9] OOM for ExitBootServices map; falling back\r\n");
+    LogRaw ("[DualBoot-v10] OOM for ExitBootServices map; falling back\r\n");
     DualBootToAndroidFallback ();
   }
 
@@ -976,6 +1250,14 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
       continue;
     }
     if (EFI_ERROR (St)) break;
+    /* Final zero-alloc in-memory sanity check right before ExitBootServices() */
+    if (!DualBootValidateMemoryMap ((CONST UINT8 *)Map, (UINT64)MapSize, (UINT64)DescSize,
+                                    Args.DstPa, Args.ImageSize, Args.SrcPa, Args.CopyBytes,
+                                    Args.FdtPa, Args.FdtTotalSize, InitrdStart, InitrdEnd,
+                                    Args.TrampolinePa, SelfAddr, LiveSp, NULL, &Err)) {
+      St = EFI_SECURITY_VIOLATION;
+      break;
+    }
     St = gBS->ExitBootServices (gImageHandle, MapKey);
     if (!EFI_ERROR (St)) {
       /* Point of no return: BootServices terminated; execute EL1 ARM64 Linux handoff */
@@ -987,12 +1269,12 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
 
   if (gST != NULL && gST->BootServices != NULL) {
     if (Map != NULL) FreePool (Map);
-    LogRaw ("[DualBoot-v9] ExitBootServices failed (%r); falling back\r\n", St);
+    LogRaw ("[DualBoot-v10] ExitBootServices failed (%r, err=%a); falling back\r\n", St, Err);
   }
   DualBootToAndroidFallback ();
 
 Fallback:
-  LogRaw ("[DualBoot-v9] Direct Android precheck failed (%a); falling back to warm reboot\r\n", Err);
+  LogRaw ("[DualBoot-v10] Direct Android precheck failed (%a); falling back to warm reboot\r\n", Err);
   NxTouchDeinit ();
   VisorUiDeinit (Ui, FALSE);
   NxUfsRestore ();
@@ -1006,7 +1288,7 @@ STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UIN
   if (!LoadXnupFromLun4VendorBootA (TRUE, UiCtx, &XSize, DiagBuf, DiagCap)) {
     NxSmmuRestoreSid60 ();
     NxUfsFreeDma ();
-    LogRaw ("[DualBoot-v9] DualBootToIos failed: %a\r\n", DiagBuf);
+    LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
     return FALSE;
   }
   VisorUiUpdateStatus (UiCtx, VISOR_PAGE_MAIN, 1, -1, 0, "Starting HakiOS loader.efi...", 100);
@@ -1035,7 +1317,10 @@ STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UIN
   return FALSE;
 }
 
-STATIC BOOLEAN PollKey (OUT EFI_INPUT_KEY *KeyOut) {
+STATIC DUALBOOT_INPUT_GUARD    mInputGuard;
+STATIC DUALBOOT_SAFE_REC_STATE mSafeRec;
+
+STATIC BOOLEAN PollKeyRaw (OUT EFI_INPUT_KEY *KeyOut) {
   if (gST && gST->ConIn && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, KeyOut))) return TRUE;
   EFI_HANDLE *Handles = NULL;
   UINTN Count = 0;
@@ -1051,6 +1336,20 @@ STATIC BOOLEAN PollKey (OUT EFI_INPUT_KEY *KeyOut) {
       }
     }
     FreePool (Handles);
+  }
+  return FALSE;
+}
+
+STATIC BOOLEAN PollKey (OUT EFI_INPUT_KEY *KeyOut) {
+  EFI_INPUT_KEY Raw;
+  for (UINT32 Guard = 0; Guard < 8U; Guard++) {
+    if (!PollKeyRaw (&Raw)) return FALSE;
+    BOOLEAN IsConfirm = (Raw.UnicodeChar == CHAR_CARRIAGE_RETURN ||
+                         Raw.UnicodeChar == L'\n' || Raw.UnicodeChar == L' ');
+    if (DualBootKeyDebounceAllow (&mInputGuard, Raw.ScanCode, IsConfirm, NxNowUs ())) {
+      *KeyOut = Raw;
+      return TRUE;
+    }
   }
   return FALSE;
 }
@@ -1083,6 +1382,7 @@ STATIC VOID ExecuteSelection (
   OUT    BOOLEAN       *HasPendingEv
   )
 {
+  mSafeRec.Armed = FALSE;
   if (*Page == VISOR_PAGE_MAIN) {
     if (*Sel == 0U) {
       VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0, -1, 0, "Booting Android 15...", 100);
@@ -1101,32 +1401,42 @@ STATIC VOID ExecuteSelection (
     } else if (*Sel == 3U) {
       *Page = VISOR_PAGE_MODES;
       *Sel  = 0U;
+      DualBootInputMarkPageSwitch (&mInputGuard, NxNowUs ());
       VisorUiRender (Ui, *Page, *Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
     }
   } else {
     if (*Sel == 0U) {
-      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 0, -1, 0, "Rebooting into Recovery...", 100);
+      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 0, -1, 0, "Safe Warm-Reboot -> Android 15...", 100);
+      NxTouchDeinit ();
+      VisorUiDeinit (Ui, FALSE);
+      NxUfsRestore ();
+      NxSmmuRestoreSid60 ();
+      NxUfsFreeDma ();
+      DualBootToAndroidFallback ();
+    } else if (*Sel == 1U) {
+      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 1, -1, 0, "Rebooting into Recovery...", 100);
       NxTouchDeinit ();
       VisorUiDeinit (Ui, FALSE);
       DualBootToMode (0x01U);
-    } else if (*Sel == 1U) {
-      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 1, -1, 0, "Rebooting into Fastboot / Bootloader...", 100);
+    } else if (*Sel == 2U) {
+      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 2, -1, 0, "Rebooting into Fastboot / Bootloader...", 100);
       NxTouchDeinit ();
       VisorUiDeinit (Ui, FALSE);
       DualBootToMode (0x02U);
-    } else if (*Sel == 2U) {
-      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 2, -1, 0, "Entering EDL Mode (9008)...", 100);
+    } else if (*Sel == 3U) {
+      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 3, -1, 0, "Entering EDL Mode (9008)...", 100);
       NxTouchDeinit ();
       VisorUiDeinit (Ui, FALSE);
       DualBootToEdl ();
-    } else if (*Sel == 3U) {
-      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 3, -1, 0, "Restarting device...", 100);
+    } else if (*Sel == 4U) {
+      VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 4, -1, 0, "Restarting device...", 100);
       NxTouchDeinit ();
       VisorUiDeinit (Ui, FALSE);
       DualBootToMode (0x00U);
-    } else if (*Sel == 4U) {
+    } else if (*Sel == 5U) {
       *Page = VISOR_PAGE_MAIN;
       *Sel  = 0U;
+      DualBootInputMarkPageSwitch (&mInputGuard, NxNowUs ());
       VisorUiRender (Ui, *Page, *Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
     }
   }
@@ -1144,17 +1454,110 @@ STATIC VOID HandleTapAction (
   OUT    BOOLEAN            *HasPendingEv
   )
 {
+  UINT64  NowUs = NxNowUs ();
+  BOOLEAN IsPageNav = (*Page == VISOR_PAGE_MAIN && Hit == 3) || (*Page == VISOR_PAGE_MODES && Hit == 5);
+  BOOLEAN IsSameCard = (!IsPageNav && (UINT32)Hit == *Sel);
+  if (!DualBootTouchActionAllow (&mInputGuard, IsSameCard, NowUs)) {
+    return;
+  }
+  mSafeRec.Armed = FALSE;
   if (*Page == VISOR_PAGE_MAIN && Hit == 3) {
     *Sel = 3U;
     ExecuteSelection (Ui, Page, Sel, MaxCountdownMs, ErrMsg, ErrCap, PendingEv, HasPendingEv);
-  } else if (*Page == VISOR_PAGE_MODES && Hit == 4) {
-    *Sel = 4U;
+  } else if (*Page == VISOR_PAGE_MODES && Hit == 5) {
+    *Sel = 5U;
     ExecuteSelection (Ui, Page, Sel, MaxCountdownMs, ErrMsg, ErrCap, PendingEv, HasPendingEv);
   } else if ((UINT32)Hit != *Sel) {
     *Sel = (UINT32)Hit;
+    DualBootInputMarkSelection (&mInputGuard, NowUs);
     VisorUiRender (Ui, *Page, *Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
   } else {
     ExecuteSelection (Ui, Page, Sel, MaxCountdownMs, ErrMsg, ErrCap, PendingEv, HasPendingEv);
+  }
+}
+
+STATIC VOID HandleEscKey (
+  IN OUT VISOR_UI_CTX       *Ui,
+  IN OUT UINT32             *Page,
+  IN OUT UINT32             *Sel,
+  IN OUT INT32              *CountdownMs,
+  IN     INT32              MaxCountdownMs,
+  OUT    VISOR_INPUT_EVENT  *PendingEv,
+  OUT    BOOLEAN            *HasPendingEv
+  )
+{
+  UINT64 NowUs = NxNowUs ();
+  if (*Page == VISOR_PAGE_MODES) {
+    mSafeRec.Armed = FALSE;
+    *Page = VISOR_PAGE_MAIN;
+    *Sel  = 0U;
+    DualBootInputMarkPageSwitch (&mInputGuard, NowUs);
+    VisorUiRender (Ui, *Page, *Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
+    return;
+  }
+  *CountdownMs = -1;
+  UINT32 Res = DualBootSafeRecoveryOnEsc (&mSafeRec, NowUs);
+  if (Res == 1U) {
+    LogRaw ("[DualBoot-v10] Safe Recovery armed via VOL+/VOL- chord (3s window)\r\n");
+    VisorUiUpdateStatus (Ui, *Page, *Sel, -1, MaxCountdownMs,
+                         "SAFE RECOVERY ARMED: Press VOL+ & VOL- again (3s)", -1);
+  } else if (Res == 2U) {
+    LogRaw ("[DualBoot-v10] Safe Recovery confirmed via double VOL+/VOL- chord -> SDAM 0x01\r\n");
+    VisorUiUpdateStatus (Ui, *Page, *Sel, -1, MaxCountdownMs,
+                         "Safe Recovery Triggered -> Android Recovery...", 100);
+    NxTouchDeinit ();
+    VisorUiDeinit (Ui, FALSE);
+    DualBootToMode (0x01U);
+  }
+}
+
+/* Boot-entry hardware safe fallback / recovery hold detector (100% read-only SPMI observer):
+ *   Hold Vol- for 1.5s -> Stock Android Recovery (PMK8550 SDAM 0x01)
+ *   Hold Vol+ for 1.5s -> Safe Warm-Reboot Android Fallback (bypass Direct Boot)
+ *   Release early      -> Cancel cleanly and enter menu with countdown paused */
+STATIC BOOLEAN CheckBootEntrySafeTrigger (IN OUT VISOR_UI_CTX *Ui, IN INT32 MaxCountdownMs) {
+  BOOLEAN VolDn = FALSE, VolUp = FALSE;
+  if (!ReadRawVolKeysRo (&VolDn, &VolUp)) return FALSE;
+  if (VolDn == VolUp) return FALSE; /* Neither held or both held: do not auto-trigger */
+
+  BOOLEAN WantRecovery = VolDn;
+  CONST UINT64 HoldTargetUs = 1500000ULL;
+  UINT64 StartUs = NxNowUs ();
+  LogRaw ("[DualBoot-v10] Boot-entry %a hold detected; hold 1.5s for %a\r\n",
+          WantRecovery ? "VOL-" : "VOL+",
+          WantRecovery ? "Safe Recovery" : "Safe Warm Android");
+
+  for (;;) {
+    UINT64 Elapsed = NxNowUs () - StartUs;
+    INT32 Pct = (Elapsed >= HoldTargetUs) ? 100 : (INT32)((Elapsed * 100ULL) / HoldTargetUs);
+    VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0U, -1, MaxCountdownMs,
+                         WantRecovery ? "Hold VOL- for Safe Recovery (release for Menu)..."
+                                      : "Hold VOL+ for Safe Warm Android (release for Menu)...",
+                         Pct);
+    if (Elapsed >= HoldTargetUs) {
+      if (WantRecovery) {
+        LogRaw ("[DualBoot-v10] Safe Recovery hold confirmed -> SDAM 0x01\r\n");
+        VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0U, -1, MaxCountdownMs,
+                             "Safe Recovery Triggered -> Android Recovery...", 100);
+        NxTouchDeinit ();
+        VisorUiDeinit (Ui, FALSE);
+        DualBootToMode (0x01U);
+      } else {
+        LogRaw ("[DualBoot-v10] Safe Warm Android hold confirmed -> VIRT_WDT fallback\r\n");
+        VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0U, -1, MaxCountdownMs,
+                             "Safe Warm-Reboot -> Android 15...", 100);
+        NxTouchDeinit ();
+        VisorUiDeinit (Ui, FALSE);
+        DualBootToAndroidFallback ();
+      }
+    }
+    gBS->Stall (40000);
+    BOOLEAN CurDn = FALSE, CurUp = FALSE;
+    if (!ReadRawVolKeysRo (&CurDn, &CurUp) || (WantRecovery ? !CurDn : !CurUp)) {
+      LogRaw ("[DualBoot-v10] Boot-entry hold released early; entering interactive menu\r\n");
+      VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0U, -1, MaxCountdownMs, NULL, -1);
+      return TRUE; /* Signal caller to pause auto-countdown */
+    }
   }
 }
 
@@ -1173,20 +1576,40 @@ VOID XnuLoaderMain (VOID) {
     Stride = Gop->Mode->Info->PixelsPerScanLine;
   }
 
-  /* Defer UFS/SMMU access until iOS is actually selected so Android 15 direct boot sees 0 dirty UFS/SMMU! */
-  CONST CHAR8 *PreSub = "HakiOS XNU  \xB7  vendor_boot_a";
-  BOOLEAN DirectReady = FALSE;
+  /* 0. Zero-UFS instant telemetry: handoff header, SMEM battery %, RO SPMI CHGR, FDT/BOOTCONFIG slot */
+  DUALBOOT_TELEMETRY Telem;
+  ZeroMem (&Telem, sizeof (Telem));
+  Telem.BattSocPct = -1;
+  Telem.BattMv     = -1;
+  Telem.ActiveSlot = '?';
+
+  DUALBOOT_HANDOFF HProbe;
+  ZeroMem (&HProbe, sizeof (HProbe));
   if (NxPaMapped (DUALBOOT_HANDOFF_PA)) {
-    DUALBOOT_HANDOFF HProbe;
     CopyMem (&HProbe, (CONST VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (HProbe));
-    DirectReady = DualBootValidateHandoffHeader (&HProbe, NULL, NULL, NULL);
+    Telem.DirectReady = DualBootValidateHandoffHeader (&HProbe, NULL, NULL, NULL);
+    if (Telem.DirectReady) {
+      Telem.ActiveSlot = DetectSlotFromFdtAndBootconfig (&HProbe);
+    }
   }
+  Telem.BattValid = ReadSmemBatteryInfo (&Telem.BattSocPct, &Telem.BattMv);
+  ProbeSpmiObserverRo ();
+  Telem.ChgrProbed = ReadChgrStateRo (&Telem.ChgrState);
+
+  CHAR8 PillBuf[96];
+  DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
+  CONST CHAR8 *AndroidSub = Telem.DirectReady ? "Stock OS  \xB7  Direct Boot (<1s)"
+                                              : "Stock OS  \xB7  Warm Reboot Fallback";
+  CONST CHAR8 *PreSub     = "HakiOS XNU  \xB7  vendor_boot_a";
 
   VISOR_UI_CTX Ui;
   VisorUiInit (&Ui, Fb, Width, Height, Stride, TRUE, PreSub);
+  VisorUiSetTelemetry (&Ui, PillBuf, AndroidSub, PreSub, FALSE);
 
   EFI_INPUT_KEY DummyKey;
-  while (PollKey (&DummyKey)) {}
+  while (PollKeyRaw (&DummyKey)) {}
+  DualBootInputGuardReset (&mInputGuard, NxNowUs ());
+  ZeroMem (&mSafeRec, sizeof (mSafeRec));
 
   CONST INT32 MaxCountdownMs = 8000;
   UINT32      Page           = VISOR_PAGE_MAIN;
@@ -1195,20 +1618,51 @@ VOID XnuLoaderMain (VOID) {
   CHAR8       ErrMsg[96];
   ErrMsg[0] = 0;
 
-  /* 1. Light up OLED immediately with 120Hz spring fade-in */
+  /* 1. Light up OLED immediately with fast 160ms 120Hz spring fade-in (iOS scene deferred!) */
   VisorUiRender (&Ui, Page, Sel, CountdownMs, MaxCountdownMs, NULL, -1, TRUE, NULL, NULL, NULL);
 
-  /* 2. Bring up Goodix GT9916 live 250Hz touch right after Frame 1 */
+  /* 2. Check boot-entry hardware safe hold (Vol- -> Recovery, Vol+ -> Safe Warm Android) */
+  if (CheckBootEntrySafeTrigger (&Ui, MaxCountdownMs)) {
+    CountdownMs = -1;
+    while (PollKeyRaw (&DummyKey)) {}
+    DualBootInputGuardReset (&mInputGuard, NxNowUs ());
+  }
+
+  /* 3. Bring up Goodix GT9916 live 250Hz touch right after Frame 1 */
   Ui.TouchReady = NxTouchInit (Width, Height);
-  LogRaw ("[DualBoot-v9] 120Hz Interactive Menu (%ux%u) dpu=%u hz=%u wc=%u touch=%u fb_hi=%u direct_android=%u\r\n",
-          Width, Height, Ui.Dpu.Ready ? 1 : 0, Ui.Dpu.MeasuredHz,
-          Ui.Dpu.BufIsWc ? 1 : 0, Ui.TouchReady ? 1 : 0,
-          ((UINT64)(UINTN)Ui.BackBuf >= 0x100000000ULL) ? 1 : 0,
-          DirectReady ? 1 : 0);
+
+  /* 4. Fast read-only LUN 4 GPT slot/retry probe (with immediate UFSHCI + SMMU restore!) */
+  DUALBOOT_GPT_SLOT_META SlotMeta;
+  if (NxUfsProbeSlotMeta (&SlotMeta) && SlotMeta.Valid) {
+    if (Telem.ActiveSlot == '?') {
+      if (SlotMeta.SlotA.Active && !SlotMeta.SlotB.Active)      Telem.ActiveSlot = 'A';
+      else if (SlotMeta.SlotB.Active && !SlotMeta.SlotA.Active) Telem.ActiveSlot = 'B';
+    }
+    CONST DUALBOOT_SLOT_INFO *Cur = (Telem.ActiveSlot == 'A') ? &SlotMeta.SlotA : &SlotMeta.SlotB;
+    if (Cur->Present) {
+      Telem.SlotMetaValid  = TRUE;
+      Telem.SlotSuccessful = Cur->Successful;
+      Telem.SlotUnbootable = Cur->Unbootable;
+      Telem.SlotTries      = Cur->TriesRemaining;
+    }
+    Telem.BootBSafe = SlotMeta.SlotB.Present && SlotMeta.SlotB.Successful && !SlotMeta.SlotB.Unbootable;
+    DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
+    VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
+  }
+
+  /* 5. Lazily pre-bake Apple Dark Glass scene now that OLED & touch are already live */
+  VisorUiWarmupScenes (&Ui);
+
+  LogRaw ("[DualBoot-v10] 120Hz Menu (%ux%u) dpu=%u hz=%u touch=%u slot=%c tries=%u ok=%u batt=%d%%(%dmV) chg=%u direct=%u\r\n",
+          Width, Height, Ui.Dpu.Ready ? 1 : 0, Ui.Dpu.MeasuredHz, Ui.TouchReady ? 1 : 0,
+          Telem.ActiveSlot, (UINT32)Telem.SlotTries, Telem.SlotSuccessful ? 1 : 0,
+          Telem.BattSocPct, Telem.BattMv, Telem.ChgrProbed ? (UINT32)Telem.ChgrState : 99U,
+          Telem.DirectReady ? 1 : 0);
 
   UINT64 Freq = READ_SYSREG (CNTFRQ_EL0);
   if (Freq == 0ULL) Freq = 19200000ULL;
-  UINT64 CountdownStart = READ_SYSREG (CNTVCT_EL0);
+  UINT64 CountdownStart   = READ_SYSREG (CNTVCT_EL0);
+  UINT64 LastChgrPollUs   = NxNowUs ();
 
   BOOLEAN           HasPendingEv = FALSE;
   VISOR_INPUT_EVENT PendingEv;
@@ -1218,6 +1672,26 @@ VOID XnuLoaderMain (VOID) {
   UINT64            PressStartUs = 0ULL;
 
   for (;;) {
+    UINT64 LoopNowUs = NxNowUs ();
+
+    /* Expire Safe Recovery double-ESC arming window cleanly */
+    if (DualBootSafeRecoveryExpired (&mSafeRec, LoopNowUs)) {
+      VisorUiUpdateStatus (&Ui, Page, Sel, CountdownMs, MaxCountdownMs, NULL, -1);
+    }
+
+    /* Live 1Hz read-only PMIH010X CHGR plug/unplug refresh on Page 0 */
+    if (Page == VISOR_PAGE_MAIN && PressHit < 0 && mChgrApidFound &&
+        LoopNowUs >= LastChgrPollUs && (LoopNowUs - LastChgrPollUs) >= 1000000ULL) {
+      LastChgrPollUs = LoopNowUs;
+      UINT8 NewChg = 0U;
+      if (ReadChgrStateRo (&NewChg) && (!Telem.ChgrProbed || NewChg != Telem.ChgrState)) {
+        Telem.ChgrProbed = TRUE;
+        Telem.ChgrState  = NewChg;
+        DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
+        VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
+      }
+    }
+
     /* A. Handle any event that interrupted a morph */
     if (HasPendingEv) {
       VISOR_INPUT_EVENT Ev = PendingEv;
@@ -1226,12 +1700,19 @@ VOID XnuLoaderMain (VOID) {
       CountdownMs = -1; ErrMsg[0] = 0;
       if (Ev.Type == VISOR_EV_KEY) {
         UINT32 Count = (Page == VISOR_PAGE_MAIN) ? VISOR_MAIN_COUNT : VISOR_MODES_COUNT;
-        if (Ev.Key.ScanCode == SCAN_UP) {
+        if (Ev.Key.ScanCode == SCAN_ESC) {
+          HandleEscKey (&Ui, &Page, &Sel, &CountdownMs, MaxCountdownMs, &PendingEv, &HasPendingEv);
+          continue;
+        } else if (Ev.Key.ScanCode == SCAN_UP) {
+          mSafeRec.Armed = FALSE;
           Sel = (Sel + Count - 1U) % Count;
+          DualBootInputMarkSelection (&mInputGuard, NxNowUs ());
           VisorUiRender (&Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, &PendingEv, &HasPendingEv);
           continue;
         } else if (Ev.Key.ScanCode == SCAN_DOWN) {
+          mSafeRec.Armed = FALSE;
           Sel = (Sel + 1U) % Count;
+          DualBootInputMarkSelection (&mInputGuard, NxNowUs ());
           VisorUiRender (&Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, &PendingEv, &HasPendingEv);
           continue;
         } else if (Ev.Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Ev.Key.UnicodeChar == L'\n' || Ev.Key.UnicodeChar == L' ') {
@@ -1247,7 +1728,7 @@ VOID XnuLoaderMain (VOID) {
       }
     }
 
-    /* B. Physical keys (always responsive!) */
+    /* B. Physical keys (debounced & responsive!) */
     EFI_INPUT_KEY Key;
     if (PollKey (&Key)) {
       if (PressHit >= 0) { VisorUiEndPress (&Ui, FALSE); PressHit = -1; }
@@ -1255,12 +1736,19 @@ VOID XnuLoaderMain (VOID) {
       if (WasCounting) CountdownMs = -1;
       ErrMsg[0] = 0;
       UINT32 Count = (Page == VISOR_PAGE_MAIN) ? VISOR_MAIN_COUNT : VISOR_MODES_COUNT;
-      if (Key.ScanCode == SCAN_UP) {
+      if (Key.ScanCode == SCAN_ESC) {
+        HandleEscKey (&Ui, &Page, &Sel, &CountdownMs, MaxCountdownMs, &PendingEv, &HasPendingEv);
+        continue;
+      } else if (Key.ScanCode == SCAN_UP) {
+        mSafeRec.Armed = FALSE;
         Sel = (Sel + Count - 1U) % Count;
+        DualBootInputMarkSelection (&mInputGuard, NxNowUs ());
         VisorUiRender (&Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, &PendingEv, &HasPendingEv);
         continue;
       } else if (Key.ScanCode == SCAN_DOWN) {
+        mSafeRec.Armed = FALSE;
         Sel = (Sel + 1U) % Count;
+        DualBootInputMarkSelection (&mInputGuard, NxNowUs ());
         VisorUiRender (&Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, &PendingEv, &HasPendingEv);
         continue;
       } else if (Key.UnicodeChar == CHAR_CARRIAGE_RETURN || Key.UnicodeChar == L'\n' || Key.UnicodeChar == L' ') {
@@ -1281,17 +1769,23 @@ VOID XnuLoaderMain (VOID) {
       }
       ErrMsg[0] = 0;
 
-      if (Lv.JustDown) {
+      if (Lv.JustDown && !Lv.MultiTouchSeen) {
         INT32 Hit = VisorUiHitTest (Page, Lv.X, Lv.Y);
         if (Hit >= 0) {
-          PressHit     = Hit;
-          PressFx      = (INT32)Lv.X;
-          PressFy      = (INT32)Lv.Y;
-          PressStartUs = Lv.DownUs;
+          mSafeRec.Armed = FALSE;
+          PressHit       = Hit;
+          PressFx        = (INT32)Lv.X;
+          PressFy        = (INT32)Lv.Y;
+          PressStartUs   = Lv.DownUs;
           VisorUiRenderPress (&Ui, Page, Sel, PressHit, PressFx, PressFy, 16U, 256U);
           continue;
         }
       } else if (Lv.Down && PressHit >= 0) {
+        if (Lv.MultiTouchSeen) {
+          VisorUiEndPress (&Ui, FALSE);
+          PressHit = -1;
+          continue;
+        }
         PressFx = (INT32)Lv.X;
         PressFy = (INT32)Lv.Y;
         UINT32 ElapsedMs = (Lv.NowUs >= PressStartUs) ? (UINT32)((Lv.NowUs - PressStartUs) / 1000ULL) : 16U;
@@ -1300,7 +1794,7 @@ VOID XnuLoaderMain (VOID) {
       } else if (Lv.JustUp && PressHit >= 0) {
         INT32 UpHit     = VisorUiHitTest (Page, Lv.X, Lv.Y);
         INT32 SavedHit  = PressHit;
-        BOOLEAN Valid   = (UpHit == SavedHit) || Lv.IsCleanTap;
+        BOOLEAN Valid   = Lv.IsCleanTap && (UpHit == SavedHit);
         PressHit        = -1;
 
         if (Valid) {
@@ -1309,7 +1803,7 @@ VOID XnuLoaderMain (VOID) {
           HandleTapAction (&Ui, &Page, &Sel, SavedHit, MaxCountdownMs, ErrMsg, sizeof (ErrMsg), &PendingEv, &HasPendingEv);
           continue;
         } else {
-          /* Finger dragged outside card: smooth 120Hz release fade-out back to unpressed card */
+          /* Cancelled / dragged / palm / long hold: smooth 120Hz release fade-out */
           UINT32 El = (Lv.NowUs >= PressStartUs) ? (UINT32)((Lv.NowUs - PressStartUs) / 1000ULL) : 200U;
           for (UINT32 Step = 1U; Step <= 6U; Step++) {
             UINT32 Int256 = (256U * (6U - Step)) / 6U;
