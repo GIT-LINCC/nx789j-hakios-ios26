@@ -22,6 +22,7 @@ import importlib.util
 import plistlib
 import py_compile
 import sys
+import types
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -38,6 +39,24 @@ def check_lf_only(p: Path) -> None:
 
 
 def load_pack_t115():
+    pack_dir = str(PACK_T115.parent)
+    if pack_dir not in sys.path:
+        sys.path.insert(0, pack_dir)
+    if "pack_nx789j_bootimg" not in sys.modules:
+        try:
+            import pack_nx789j_bootimg  # noqa: F401
+        except ModuleNotFoundError:
+            stub = types.ModuleType("pack_nx789j_bootimg")
+            stub.PAYLOAD_MAX = 95_900_000
+            sys.modules["pack_nx789j_bootimg"] = stub
+    if "unixnu" not in sys.modules:
+        try:
+            import unixnu  # noqa: F401
+        except ModuleNotFoundError:
+            ustub = types.ModuleType("unixnu")
+            ustub.vendor_boot = types.ModuleType("unixnu.vendor_boot")
+            sys.modules["unixnu"] = ustub
+            sys.modules["unixnu.vendor_boot"] = ustub.vendor_boot
     spec = importlib.util.spec_from_file_location("pack_trial115", PACK_T115)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

@@ -150,6 +150,16 @@ hakios_soc_read_device_type(void)
 	return buf;
 }
 
+/* ---- Pure v58-w7 NX789J SoC panel-geometry matcher (host-testable, FP_ARITH=0) --------------- */
+static inline bool
+hakios_soc_panel_geom_matches(uint32_t dev_w, uint32_t dev_h, uint64_t vid_w, uint64_t vid_h)
+{
+	return vid_w > 0ull && vid_h > 0ull &&
+	    vid_w <= 65535ull && vid_h <= 65535ull &&
+	    (uint32_t)vid_w == dev_w && (uint32_t)vid_h == dev_h;
+}
+/* ---- End pure v58-w7 NX789J SoC panel-geometry matcher --------------------------------------- */
+
 __startup_func
 static void
 hakios_soc_init(void)
@@ -171,6 +181,16 @@ hakios_soc_init(void)
 		    PE_parse_boot_argn("fbheight", &fbh, sizeof(fbh))) {
 			for (unsigned i = 0; i < sizeof(hakios_devices) / sizeof(hakios_devices[0]); i++) {
 				if (hakios_devices[i].panel_width == fbw && hakios_devices[i].panel_height == fbh) {
+					name = hakios_devices[i].name;
+					break;
+				}
+			}
+		} else if (PE_state.video.v_width > 0 && PE_state.video.v_height > 0) {
+			for (unsigned i = 0; i < sizeof(hakios_devices) / sizeof(hakios_devices[0]); i++) {
+				if (hakios_soc_panel_geom_matches(hakios_devices[i].panel_width,
+				    hakios_devices[i].panel_height,
+				    (uint64_t)PE_state.video.v_width,
+				    (uint64_t)PE_state.video.v_height)) {
 					name = hakios_devices[i].name;
 					break;
 				}

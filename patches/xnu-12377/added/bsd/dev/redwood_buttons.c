@@ -56,8 +56,57 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool hakios_soc_is_sm8750(void);
+extern const char *hakios_soc_device(void);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void redwood_haptic_pretend(uint32_t peak) __attribute__((weak));
+
+static bool
+buttons_is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
+/* ---- Pure v58-w7 NX789J buttons cmdline-diet default helper (host-testable, FP_ARITH=0) ------ */
+static inline void
+redwood_buttons_resolve_cfg(bool has_buttons, uint32_t buttons_val,
+    bool has_touchscreen, uint32_t touchscreen_val,
+    bool has_dadabuttons, uint32_t dadabuttons_val,
+    bool has_nxb, uint32_t nxb_val,
+    bool is_nx789j, bool is_sm8750,
+    uint32_t *out_enabled, bool *out_dada)
+{
+	uint32_t en = 0u;
+	bool is_dada = false;
+
+	if (has_buttons) {
+		en = buttons_val;
+	} else {
+		en = (has_touchscreen && touchscreen_val != 0u) ? 1u : 0u;
+	}
+	if (has_dadabuttons && dadabuttons_val != 0u) {
+		is_dada = true;
+		en = 1u;
+	}
+	if (has_nxb) {
+		if (nxb_val != 0u) {
+			is_dada = true;
+			en = 1u;
+		} else {
+			en = 0u;
+		}
+	} else if (is_nx789j && !has_buttons) {
+		is_dada = true;
+		en = 1u;
+	}
+	if (en != 0u && is_sm8750) {
+		is_dada = true;
+	}
+	*out_enabled = en;
+	*out_dada = is_dada;
+}
+/* ---- End pure v58-w7 NX789J buttons cmdline-diet default helper ------------------------------ */
 
 #ifndef REDWOOD_BUTTON_RINGER
 #define REDWOOD_BUTTON_RINGER   5       /* RedMagic side physical gaming slider -> iOS mute/ringer switch */
@@ -953,28 +1002,20 @@ redwood_buttons_init(void)
 	thread_t thread;
 
 	/*
-	 * On with the touch screen (the phone, somebody at it) unless buttons=0 says otherwise: a hand
-	 * has pressed all three keys and each press and release was read as it was made.
+	 * On with the touch screen (the phone, somebody at it) or NX789J default unless
+	 * buttons=0 / nx789jbuttons=0 says otherwise.
 	 */
-	if (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled))) {
-		uint32_t touch_screen = 0;
-
-		enabled = PE_parse_boot_argn("touchscreen", &touch_screen, sizeof(touch_screen)) && touch_screen != 0;
-	}
 	{
-		uint32_t on = 0;
+		uint32_t buttons_val = 0, ts_val = 0, dada_val = 0, nxb_val = 0;
+		bool has_buttons = PE_parse_boot_argn("buttons", &buttons_val, sizeof(buttons_val));
+		bool has_ts = PE_parse_boot_argn("touchscreen", &ts_val, sizeof(ts_val));
+		bool has_dada = PE_parse_boot_argn("dadabuttons", &dada_val, sizeof(dada_val));
+		bool has_nxb = PE_parse_boot_argn("nx789jbuttons", &nxb_val, sizeof(nxb_val));
 
-		if (PE_parse_boot_argn("dadabuttons", &on, sizeof(on)) && on != 0) {
-			dada = true;
-			enabled = 1;
-		}
-		if (PE_parse_boot_argn("nx789jbuttons", &on, sizeof(on)) && on != 0) {
-			dada = true;
-			enabled = 1;
-		}
-		if (enabled && hakios_soc_is_sm8750()) {
-			dada = true;
-		}
+		redwood_buttons_resolve_cfg(has_buttons, buttons_val,
+		    has_ts, ts_val, has_dada, dada_val, has_nxb, nxb_val,
+		    buttons_is_nx789j_board(), hakios_soc_is_sm8750(),
+		    &enabled, &dada);
 	}
 	if (!enabled) {
 		return;

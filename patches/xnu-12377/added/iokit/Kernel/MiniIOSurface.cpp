@@ -130,8 +130,9 @@ static uint32_t         gSurfacesMade, gSurfacesFreed;
 static uint64_t         gSurfaceLogged[2];                      /* selectors already complained about */
 /* Boot-arg surftrace=N: log the first N surfaces created (default 24). */
 static TUNABLE(uint32_t, gSurfaceTrace, "surftrace", 24);
-/* Boot-arg surf_keep_b3a8=1: preserve 2-plane 'b3a8' (RGB10A8_2P_XR10) for Metal/RenderBox icons. */
-static TUNABLE(uint32_t, gSurfaceKeepB3a8, "surf_keep_b3a8", 0);
+/* Boot-arg surf_keep_b3a8=1 (v58-w6 compiled-in default 1, overridable via surf_keep_b3a8=0):
+ * preserve 2-plane 'b3a8' (RGB10A8_2P_XR10) for Metal/RenderBox icons. */
+static TUNABLE(uint32_t, gSurfaceKeepB3a8, "surf_keep_b3a8", 1);
 static uint32_t         gSurfaceTraced;                         /* (a tunable is read-only after boot) */
 /*
  * Boot-arg surftrace_of=NAME: only the surfaces made by programs whose name begins with NAME count for

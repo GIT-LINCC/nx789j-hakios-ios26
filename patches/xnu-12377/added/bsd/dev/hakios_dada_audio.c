@@ -811,6 +811,28 @@ hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route,
 
 #ifndef HAKIOS_DAUDIO_HOST_TEST
 
+/* ---- Pure v58-w7 NX789J audio cmdline-diet default helpers (host-testable, FP_ARITH=0) ------- */
+static inline uint32_t
+dada_audio_mode_resolve(bool has_arg, uint32_t arg_val, bool is_nx789j)
+{
+	return has_arg ? arg_val : (is_nx789j ? 2u : 0u);
+}
+
+static inline uint32_t
+dada_audio_mic_resolve(bool has_arg, uint32_t arg_val, bool is_nx789j)
+{
+	return has_arg ? arg_val : (is_nx789j ? 3u : 0u);
+}
+/* ---- End pure v58-w7 NX789J audio cmdline-diet default helpers ------------------------------- */
+
+static bool
+audio_is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
 extern bool hakios_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);
 #define say(...) redwood_tl("daudio: " __VA_ARGS__)
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
@@ -4575,7 +4597,11 @@ audio_thread(void *arg __unused, wait_result_t wr_ __unused)
 		say("the DSP took no period: what iOS plays does not go to it\n");
 		return;
 	}
-	if (PE_parse_boot_argn("dadamic", &mic, sizeof(mic)) && mic) {
+	{
+		bool has_mic = PE_parse_boot_argn("dadamic", &mic, sizeof(mic));
+		mic = dada_audio_mic_resolve(has_mic, mic, nx_aw88261);
+	}
+	if (mic != 0) {
 		mic_mode = mic;
 		if (mic == 3) {
 			mic_for_ios();
@@ -4644,7 +4670,11 @@ hakios_dada_audio_init(void)
 	uint64_t low = 0;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("dadaaudio", &on, sizeof(on)) || on == 0) {
+	{
+		bool has_on = PE_parse_boot_argn("dadaaudio", &on, sizeof(on));
+		on = dada_audio_mode_resolve(has_on, on, audio_is_nx789j_board());
+	}
+	if (on == 0) {
 		return;
 	}
 	smmu = ml_io_map(APPS_SMMU_PHYS, APPS_SMMU_SIZE);

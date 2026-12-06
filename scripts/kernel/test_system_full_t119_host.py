@@ -37,7 +37,7 @@ BUILD_PY = REPO / "scripts/userland/build_system_full_t119.py"
 FLASH_PY = REPO / "scripts/host/flash_system_full_t119.py"
 DOC_MD = REPO / "docs/system_full_t119.md"
 SELF_PY = Path(__file__).resolve()
-LOADER_T119_EFI = BASE / "tmp_test/loader-nx789j-t119.efi"
+LOADER_T119_EFI = Path(os.environ.get("OUT_DIR", str(BASE / "tmp_test"))) / "loader-nx789j-t119.efi"
 
 
 def sha256_file(p: Path) -> str:
@@ -262,11 +262,32 @@ def gate3_build_loader_t119() -> None:
             "-DPAYLOAD_BASE=0xA8000000ULL", "-DPAYLOAD_MAX_SIZE=0x10000000ULL",
             "-c", "loader.c", "-o", str(out_obj),
         ], cwd=td_p)
+        lld_link = next(
+            (p for p in (
+                shutil.which("lld-link"),
+                shutil.which("lld-link-18"),
+                "/usr/local/bin/lld-link",
+                "/opt/unixnu-linux/llvm/bin/lld-link",
+                "/usr/bin/lld-link-18",
+                "/usr/bin/lld-link",
+            ) if p and Path(p).is_file()),
+            "lld-link",
+        )
         run([
-            "/usr/local/bin/lld-link", "/subsystem:efi_application", "/entry:efi_main",
+            lld_link, "/subsystem:efi_application", "/entry:efi_main",
             "/nodefaultlib", "/base:0xA1000000", f"/out:{LOADER_T119_EFI}", str(out_obj),
         ])
-    hdr = run(["llvm-readobj", "--file-headers", str(LOADER_T119_EFI)]).stdout
+    readobj = next(
+        (p for p in (
+            shutil.which("llvm-readobj"),
+            shutil.which("llvm-readobj-18"),
+            "/opt/unixnu-linux/llvm/bin/llvm-readobj",
+            "/usr/bin/llvm-readobj-18",
+            "/usr/bin/llvm-readobj",
+        ) if p and Path(p).is_file()),
+        "llvm-readobj",
+    )
+    hdr = run([readobj, "--file-headers", str(LOADER_T119_EFI)]).stdout
     assert "IMAGE_FILE_MACHINE_ARM64" in hdr and "0xA1000000" in hdr and "IMAGE_SUBSYSTEM_EFI_APPLICATION" in hdr
     print(f"  PASS: {LOADER_T119_EFI} size={LOADER_T119_EFI.stat().st_size} B sha256={sha256_file(LOADER_T119_EFI)}")
 
@@ -307,12 +328,15 @@ def gate5_builder_and_flasher_unit_tests() -> None:
     assert bmod.classify_blacklist("usr/sbin/bluetoothd") is None
     assert bmod.classify_blacklist("Applications/Maps.app/Assets.car") is None
 
-    # 5b. Live --dry-run against real 23G90 rootfs.slt & system-zh.manifest
-    dr = run(["python3", str(BUILD_PY), "--dry-run"])
-    assert "DRY_RUN_OK" in dr.stdout, dr.stdout
-    for ln in dr.stdout.splitlines():
-        if "manifest entries:" in ln or "rootfs regular files:" in ln or "TOTAL BLACKLISTED:" in ln or "DRY_RUN_OK" in ln:
-            print("  " + ln.strip())
+    # 5b. Live --dry-run against real 23G90 rootfs.slt & system-zh.manifest (when staged on host)
+    if bmod.PREV_ZH_MANIFEST.is_file() and (bmod.IOS / "rootfs.slt").is_file():
+        dr = run(["python3", str(BUILD_PY), "--dry-run"])
+        assert "DRY_RUN_OK" in dr.stdout, dr.stdout
+        for ln in dr.stdout.splitlines():
+            if "manifest entries:" in ln or "rootfs regular files:" in ln or "TOTAL BLACKLISTED:" in ln or "DRY_RUN_OK" in ln:
+                print("  " + ln.strip())
+    else:
+        print("  SKIP 5b live --dry-run (23G90 rootfs.slt / system-zh.manifest fixture not staged on this host)")
 
     # 5c. Flasher APFS superblock, 13.80 GiB ceiling, chunk plan, and 14 GiB HFSX header validation
     def make_nxsb(nblocks: int, bsize: int = 4096) -> bytes:

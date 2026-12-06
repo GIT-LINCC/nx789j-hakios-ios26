@@ -37,14 +37,14 @@ def test_static_invariants():
         m_l = re.search(rf"#define\s+{name}\s+(0x[0-9a-fA-F]+ULL|\d+ULL)", LOADER_SRC)
         assert m_k and m_l and m_k.group(1) == m_l.group(1), f"mismatch on {name}: {m_k} vs {m_l}"
 
-    # 2. Verify Trial-107 4-layer UFS write bounds [6 GiB, 19.5 GiB) remain intact across all 3 layers
-    assert "#define UFS_NX_WRITE_FIRST    1572864ULL" in UFS_SRC
+    # 2. Verify 4-layer UFS write bounds [14 GiB, 19.5 GiB) (tightened from 6 GiB in Trial-119) remain intact
+    assert "#define UFS_NX_WRITE_FIRST    3670016ULL" in UFS_SRC
     assert "#define UFS_NX_WRITE_END      5111808ULL" in UFS_SRC
     assert "#define STORE_AT        6442450944LL" in VARSTORE_SRC
     assert "#define SLOT_BYTES      0x100000000LL" in VARSTORE_SRC
-    assert "BLOCK_NX_WRITE_FIRST" in LOADER_SRC or "1572864" in LOADER_SRC
+    assert "BLOCK_NX_WRITE_FIRST" in LOADER_SRC and "3670016ULL" in LOADER_SRC
     assert "5111808" in LOADER_SRC
-    assert "PSCI_SYSTEM_OFF    0x84000008u" in LOADER_SRC
+    assert re.search(r"PSCI_SYSTEM_OFF\s+0x84000008u", LOADER_SRC)
 
     # 3. Verify loader_jump passes r_intent via x8 -> x4 before br x5
     assert '"mov x4, x8\\n"' in LRET_SRC
@@ -72,7 +72,8 @@ def run_c_test(name: str, code: str):
         src.write_text(code)
         subprocess.run(
             ["/usr/bin/clang", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
-             "-Wno-unused-function", "-Wno-unused-parameter",
+             "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-tautological-pointer-compare",
+             "-Wno-ignored-attributes",
              "-fsanitize=address,undefined", str(src), "-o", str(exe)],
             check=True,
         )
@@ -132,12 +133,29 @@ static struct {
 static int panel_lock;
 static vm_offset_t panel_dsi;
 static uint32_t panel_bl;
-static bool panel_off, panel_ours, panel_in_sleep, panel_read_disabled;
+static bool panel_off, panel_ours, panel_in_sleep, panel_read_disabled, panel_bl_blanked;
 static int panel_last_pwr_mode = -1;
-static uint32_t panel_saved_ar, panel_bl_ok, panel_bl_err;
+static uint32_t panel_saved_ar, panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync;
 static uint32_t panel_off_cnt, panel_on_cnt, panel_blank_cnt;
 static uint32_t panel_power_on = 1;
 static const uint8_t nx789j_120hz_cmds[2][2] = { {0xfe, 0x00}, {0x2f, 0x05} };
+static bool hakios_dada_panel_is_shutting_down(void) { return false; }
+static void hakios_cpu_idle_set_panel_dark(bool d) { (void)d; }
+static void redwood_sensors_panel_wake(void) {}
+static void hakios_dada_cpu_panel_wake(void) {}
+static void hakios_nx789j_touch_panel_wake(void) {}
+static void hakios_fb_panel_wake(void) {}
+static void hakios_dada_wifi_wake_tx(void) {}
+static unsigned mock_shutdown_blank_calls = 0;
+static uint8_t *mock_shutdown_blank_fb = NULL;
+static uint32_t mock_shutdown_blank_rb = 0;
+static bool mock_shutdown_blank_all = true;
+static void hakios_dada_panel_shutdown_blank(uint8_t *fb, uint32_t rb, bool all) {
+    mock_shutdown_blank_calls++;
+    mock_shutdown_blank_fb = fb;
+    mock_shutdown_blank_rb = rb;
+    mock_shutdown_blank_all = all;
+}
 
 /* Mock hardware state */
 static uint32_t mock_ar = 0x80000001u;
@@ -275,7 +293,7 @@ int main(void) {
     assert(panel_bl == 1500u && panel_blank_cnt == 1u);
     assert(mock_pkt_hdr[1] == 0xc0390003u && (mock_pkt_w1[1] & 0xffffffu) == 0x000051u);
 
-    /* Case 5: 0x0A read timeout degrades cleanly without breaking panel_power */
+    /* Case 5: fb_power=1 (non-SLPIN) 0x0A read timeout degrades cleanly without breaking panel_power */
     reset_hw();
     panel_power_on = 1;
     mock_timeout_status = 0x100u; /* BTA timeout */
@@ -288,20 +306,17 @@ int main(void) {
     assert(!hakios_dada_panel_power(false));
     assert(panel_off == false && mock_pkt_count == 0);
 
-    /* Case 7: Interrupt-safe hakios_dada_panel_poweroff() -> ZERO IOSleep(), blanks fb + buffers, 28+10, AR paused */
+    /* Case 7: Interrupt-safe hakios_dada_panel_poweroff() -> ZERO IOSleep(), delegates to irreversible shutdown_blank */
     reset_hw();
-    uint32_t fb_mem[16], buf0[16], buf1[16];
+    mock_shutdown_blank_calls = 0;
+    mock_shutdown_blank_fb = NULL;
+    mock_shutdown_blank_rb = 0;
+    mock_shutdown_blank_all = true;
+    uint32_t fb_mem[16];
     memset(fb_mem, 0xaa, sizeof(fb_mem));
-    memset(buf0, 0xbb, sizeof(buf0));
-    memset(buf1, 0xcc, sizeof(buf1));
-    sc.panel_w = 4; sc.panel_h = 4; sc.buffer_bytes = sizeof(buf0);
-    sc.buffer[0] = (uint8_t *)buf0; sc.buffer[1] = (uint8_t *)buf1;
     hakios_dada_panel_poweroff((uint8_t *)fb_mem, 16);
     assert(mock_iosleep_calls == 0); /* STRICT INTERRUPT-SAFE GUARANTEE */
-    assert(mock_delay_us >= 157000u); /* 20+1+16+120 ms via delay() */
-    assert(panel_off == true && panel_in_sleep == true && (mock_ar & 0x80000000u) == 0);
-    assert(mock_pkt_count == 4 && mock_pkt_hdr[2] == 0x80050028u && mock_pkt_hdr[3] == 0x80050010u);
-    for (int i = 0; i < 16; i++) assert(fb_mem[i] == 0 && buf0[i] == 0 && buf1[i] == 0);
+    assert(mock_shutdown_blank_calls == 1 && mock_shutdown_blank_fb == (uint8_t *)fb_mem && mock_shutdown_blank_rb == 16 && !mock_shutdown_blank_all);
 
     printf("[PASS] Suite 29B DPU/DSI OLED host tests (7/7 cases, ASan+UBSan clean)\n");
     return 0;
@@ -321,7 +336,7 @@ def test_suite_ufs_and_29c():
 #include <stdio.h>
 #include <string.h>
 
-#define UFS_NX_WRITE_FIRST 1572864ULL /* 6 GiB */
+#define UFS_NX_WRITE_FIRST 3670016ULL /* 14 GiB */
 #define UFS_NX_WRITE_END   5111808ULL /* 19.5 GiB */
 #define VAR_SAVE_NONE      0
 #define VAR_SAVE_IDLE      1

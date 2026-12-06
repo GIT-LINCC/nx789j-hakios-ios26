@@ -34,6 +34,57 @@ extern processor_t thread_bind(processor_t processor);
 extern processor_t cpu_to_processor(int cpu);
 extern unsigned int ml_get_cpu_count(void);
 extern wait_result_t thread_block(thread_continue_t continuation);
+extern const char *hakios_soc_device(void);
+
+static bool
+is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
+/* ---- Pure v58-w6 NX789J DDR cmdline-diet default helper (host-testable, FP_ARITH=0) ---------- */
+#define NX789J_DDR_DEF_ACTIVE_IB        0x2000u
+#define NX789J_DDR_DEF_IDLE_IB          0x600u
+#define NX789J_DDR_DEF_DARK_IB          0x200u
+
+static inline uint32_t
+dada_cpu_stage_resolve(bool has_arg, uint32_t arg_stage, bool nx789j)
+{
+	return has_arg ? arg_stage : (nx789j ? 3u : 0u);
+}
+
+static inline uint32_t
+dada_cpu_ddr_boot_ib(bool nx789j, bool memlat_on, bool active_explicit, uint32_t active_arg)
+{
+	if (!active_explicit && memlat_on) {
+		return 0u;
+	}
+	return active_explicit ? active_arg : (nx789j ? NX789J_DDR_DEF_ACTIVE_IB : 0x1000u);
+}
+
+static inline void
+dada_cpu_ddr_gov_resolve(bool nx789j, bool wifi_on,
+    bool active_explicit, uint32_t active_arg,
+    bool idle_explicit, uint32_t idle_arg,
+    bool dark_explicit, uint32_t dark_arg,
+    uint32_t *active_out, uint32_t *idle_out, uint32_t *dark_out, bool *dynamic_out)
+{
+	uint32_t act = active_explicit ? active_arg : (nx789j ? NX789J_DDR_DEF_ACTIVE_IB : 0x1000u);
+	uint32_t idl = idle_explicit ? idle_arg : (nx789j ? NX789J_DDR_DEF_IDLE_IB : 0x200u);
+	uint32_t drk = dark_explicit ? dark_arg : (nx789j ? NX789J_DDR_DEF_DARK_IB : 0x400u);
+	bool idle_en = idle_explicit || nx789j;
+
+	if (wifi_on && idle_en && idl < 0x600u) {
+		idl = 0x600u;           /* keep PCIe/Wi-Fi DMA floor safe */
+	}
+	*active_out = act;
+	*idle_out = idl;
+	*dark_out = drk;
+	*dynamic_out = (!wifi_on || idle_en) && act != 0u && idl < act;
+}
+/* ---- End pure v58-w6 NX789J DDR cmdline-diet default helper ---------------------------------- */
 
 #define CPUCP_TX_PHYS           0x17830000UL
 #define SCMI_SHMEM_PHYS         0x17b4e000UL
@@ -923,11 +974,12 @@ cpu_thread(void *arg, wait_result_t w __unused)
 	 */
 	{
 		extern bool hakios_rpmh_write(const char *name, uint32_t value);
-		uint32_t ib = 0x1000;
+		uint32_t ib_arg = 0;
+		bool ib_explicit = PE_parse_boot_argn("dadaddr", &ib_arg, sizeof(ib_arg));
+		uint32_t ib = dada_cpu_ddr_boot_ib(is_nx789j_board(), memlat_running, ib_explicit, ib_arg);
 
-		if (!PE_parse_boot_argn("dadaddr", &ib, sizeof(ib)) && memlat_running) {
+		if (!ib_explicit && memlat_running) {
 			say("memory bandwidth: memlat votes it, no static vote (dadaddr= for one)\n");
-			ib = 0;
 		}
 		if (ib != 0) {
 			uint32_t v = 1u << 30 | 1u << 29 | (ib & 0x3fff) << 14 | (ib & 0x3fff);
@@ -1969,13 +2021,22 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	int cluster[MAX_CPUS];
 	int32_t temp = INT32_MIN, gpu_temp = INT32_MIN;
 	uint32_t gpu_high = GPU_HIGH, gpu_low = GPU_LOW, boost_khz = 2227200;
-	uint32_t ddr_active_ib = 0x1000, ddr_idle_ib = 0x200, ddr_dark_ib = 0x400, ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
+	bool nx789j = is_nx789j_board();
+	uint32_t ddr_active_ib = nx789j ? NX789J_DDR_DEF_ACTIVE_IB : 0x1000u;
+	uint32_t ddr_idle_ib = nx789j ? NX789J_DDR_DEF_IDLE_IB : 0x200u;
+	uint32_t ddr_dark_ib = nx789j ? NX789J_DDR_DEF_DARK_IB : 0x400u;
+	uint32_t ddr_acv_dark = 1, ddr_quiet = 0, gov_log = 0;
 	uint32_t dark_ticks = 0, bright_gpu_idle_ticks = 0, cur_ddr_ib = 0, batt_therm_lvl = 0;
 	int32_t batt_dc = -2730;
 	uint64_t gpu_submits_was = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : 0ull;
 	bool gpu_dark_idle = false, gpu_bright_idle = false, acv_dropped = false, quiet_light = false;
+	uint32_t ddr_dark_arg = ddr_dark_ib;
+	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
-	(void)PE_parse_boot_argn("dadaddr_dark", &ddr_dark_ib, sizeof(ddr_dark_ib));
+	ddr_dark_explicit = PE_parse_boot_argn("dadaddr_dark", &ddr_dark_arg, sizeof(ddr_dark_arg));
+	if (ddr_dark_explicit) {
+		ddr_dark_ib = ddr_dark_arg;
+	}
 	(void)PE_parse_boot_argn("dadaddr_acv_dark", &ddr_acv_dark, sizeof(ddr_acv_dark));
 	bool ddr_dynamic = false;
 	extern bool hakios_rpmh_write(const char *name, uint32_t value);
@@ -1990,16 +2051,17 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		gpu_low = GPU_LOW;
 	}
 	if (!memlat_running) {
-		uint32_t wifi_on = 0;
-		bool idle_explicit;
+		uint32_t wifi_on = 0, active_arg = 0, idle_arg = 0;
+		bool active_explicit, idle_explicit;
 
 		PE_parse_boot_argn("dadawifi", &wifi_on, sizeof(wifi_on));
-		PE_parse_boot_argn("dadaddr", &ddr_active_ib, sizeof(ddr_active_ib));
-		idle_explicit = PE_parse_boot_argn("dadaddr_idle", &ddr_idle_ib, sizeof(ddr_idle_ib));
-		if (wifi_on != 0 && idle_explicit && ddr_idle_ib < 0x600u) {
-			ddr_idle_ib = 0x600u;           /* keep PCIe/Wi-Fi DMA floor safe */
-		}
-		ddr_dynamic = (wifi_on == 0 || idle_explicit) && ddr_active_ib != 0 && ddr_idle_ib < ddr_active_ib;
+		active_explicit = PE_parse_boot_argn("dadaddr", &active_arg, sizeof(active_arg));
+		idle_explicit = PE_parse_boot_argn("dadaddr_idle", &idle_arg, sizeof(idle_arg));
+		dada_cpu_ddr_gov_resolve(nx789j, wifi_on != 0,
+		    active_explicit, active_arg,
+		    idle_explicit, idle_arg,
+		    ddr_dark_explicit, ddr_dark_arg,
+		    &ddr_active_ib, &ddr_idle_ib, &ddr_dark_ib, &ddr_dynamic);
 		if (ddr_dynamic) {
 			say("the governor: dynamic DDR/LLCC floor %#x -> %#x at idle (dadaddr/dadaddr_idle)\n",
 			    ddr_active_ib, ddr_idle_ib);
@@ -2888,7 +2950,10 @@ hakios_dada_cpu_init(void)
 	uint32_t stage = 0;
 	thread_t thread;
 
-	(void)PE_parse_boot_argn("dadacpu", &stage, sizeof(stage));
+	{
+		bool has_stage = PE_parse_boot_argn("dadacpu", &stage, sizeof(stage));
+		stage = dada_cpu_stage_resolve(has_stage, stage, is_nx789j_board());
+	}
 	(void)PE_parse_boot_argn("dadamemlat", &memlat_on, sizeof(memlat_on));
 	if (stage == 0 && memlat_on == 0) {
 		return;

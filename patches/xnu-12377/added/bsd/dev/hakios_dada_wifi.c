@@ -478,6 +478,40 @@ is_nx789j_board(void)
 	return dev != NULL && strcmp(dev, "nx789j") == 0;
 }
 
+/* ---- Pure v58-w6 NX789J Wi-Fi cmdline-diet default helpers (host-testable, FP_ARITH=0) -------- */
+static inline uint32_t
+dada_wifi_nx_default_u32(bool nx789j, uint32_t nx_val, uint32_t other_val)
+{
+	return nx789j ? nx_val : other_val;
+}
+
+static inline uint64_t
+dada_wifi_nx_default_u64(bool nx789j, uint64_t nx_val, uint64_t other_val)
+{
+	return nx789j ? nx_val : other_val;
+}
+
+/*
+ * Canonical NX789J WCN7860 defaults promoted from boot-args (v58 Wave 6 cmdline diet, -255 B).
+ * Every parameter remains 100% overridable via explicit PE_parse_boot_argn("dadawifi_*", ...),
+ * including setting "=0" to disable. Non-NX789J boards retain their original defaults verbatim.
+ */
+#define NX789J_WIFI_DEF_ANTSHARE        1u
+#define NX789J_WIFI_DEF_SMPS_AUTO       1u
+#define NX789J_WIFI_DEF_COEXIDLE        1u
+#define NX789J_WIFI_DEF_GEN             2u
+#define NX789J_WIFI_DEF_LTR             1u
+#define NX789J_WIFI_DEF_MRRS            2u
+#define NX789J_WIFI_DEF_NONSS           1u
+#define NX789J_WIFI_DEF_SAR             28u
+#define NX789J_WIFI_DEF_VDEV_AC         1u
+#define NX789J_WIFI_DEF_NMMODEM         1u
+#define NX789J_WIFI_DEF_CREDITS         1u
+#define NX789J_WIFI_DEF_VCMODE          5u
+#define NX789J_WIFI_DEF_FEATURES        0x50ULL
+#define NX789J_WIFI_DEF_NOCBC           1u
+/* ---- End pure v58-w6 NX789J Wi-Fi cmdline-diet default helpers ------------------------------- */
+
 static void
 rails(void)
 {
@@ -496,7 +530,8 @@ rails(void)
 		{ "smpg3", 1860, 1900, 0, 2000 }, { "smpi7", 1312, 1328, 0, 1340 },
 		{ "ldok6", 1800, 1800, 7, 1860 },
 	};
-	uint32_t top = 0, more = 0, antshare = 0, pdc_mode = 0;
+	uint32_t top = 0, more = 0, pdc_mode = 0;
+	uint32_t antshare = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_ANTSHARE, 0u);
 
 	(void)PE_parse_boot_argn("dadawifi_railtop", &top, sizeof(top));
 	(void)PE_parse_boot_argn("dadawifi_rails", &more, sizeof(more));
@@ -510,7 +545,7 @@ rails(void)
 	for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) {
 		/* On NX789J, force all 4 WCN7860 SMPS rails (smpd4/smpf5/smpg3/smpi7, including 1.9V PA & 1.3V RF)
 		 * to HPM (mode 7) so sustained 5 GHz 80 MHz VHT large-frame bursts cannot droop any RF/PA rail. */
-		uint32_t smps_auto = 0;
+		uint32_t smps_auto = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_SMPS_AUTO, 0u);
 		(void)PE_parse_boot_argn("dadawifi_smps_auto", &smps_auto, sizeof(smps_auto));
 		bool force_hpm = (more || is_nx789j_board()) && !smps_auto;
 		uint32_t mode = r[i].mode != 0 || !force_hpm ? r[i].mode : 7;
@@ -606,9 +641,10 @@ rails(void)
 static void
 coex_idle(void)
 {
-	uint32_t on = 0;
+	uint32_t on = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_COEXIDLE, 0u);
 
-	if (!PE_parse_boot_argn("dadawifi_coexidle", &on, sizeof(on)) || on == 0) {
+	(void)PE_parse_boot_argn("dadawifi_coexidle", &on, sizeof(on));
+	if (on == 0) {
 		return;
 	}
 	pin(149, 1u << 9, 1);
@@ -819,7 +855,7 @@ link_up(void)
 	 * what does it; the knob stays for trying.
 	 */
 	{
-		uint32_t gen = 0;
+		uint32_t gen = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_GEN, 0u);
 
 		(void)PE_parse_boot_argn("dadawifi_gen", &gen, sizeof(gen));
 		if (gen >= 1 && gen <= 3) {
@@ -888,7 +924,7 @@ link_up(void)
 	 * (endpoint link control 0x43, L1SS control 1 0x40df000f; root port 0x4b / 0x40df460f).
 	 */
 	{
-		uint32_t ltr = 0;
+		uint32_t ltr = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_LTR, 0u);
 		uint32_t th = is_nx789j_board() ? 0x40960000u : 0x40df0000u;    /* nx789j-stock.dts: scale=2, value=0x96 */
 
 		(void)PE_parse_boot_argn("dadawifi_ltr", &ltr, sizeof(ltr));
@@ -3357,7 +3393,7 @@ wifi_mrrs_opt(void)
 	static int32_t cached = -1;
 
 	if (cached < 0) {
-		uint32_t m = 0;
+		uint32_t m = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_MRRS, 0u);
 
 		(void)PE_parse_boot_argn("dadawifi_mrrs", &m, sizeof(m));
 		cached = (int32_t)(m & 7u);
@@ -3427,7 +3463,7 @@ hakios_dada_wifi_skip_nss(void)
 	static uint32_t skip = 0xffffffffu;
 
 	if (skip == 0xffffffffu) {
-		skip = 0;
+		skip = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_NONSS, 0u);
 		(void)PE_parse_boot_argn("dadawifi_nonss", &skip, sizeof(skip));
 		say("ath12k: the post-create NSS set_param is %s (dadawifi_nonss)\n", skip ? "SKIPPED" : "sent");
 	}
@@ -3488,7 +3524,7 @@ hakios_dada_wifi_sar(void)
 	if (cached < 0) {
 		const char *dev = hakios_soc_device();
 		bool is_nx789j = dev != NULL && strcmp(dev, "nx789j") == 0;
-		uint32_t v = is_nx789j ? 30u : 0u;      /* default 15 dBm (30 half-dBm, qcacld default) on NX789J WCN7860 */
+		uint32_t v = dada_wifi_nx_default_u32(is_nx789j, NX789J_WIFI_DEF_SAR, 0u);      /* default 14 dBm (28 half-dBm) on NX789J WCN7860 */
 
 		(void)PE_parse_boot_argn("dadawifi_sar", &v, sizeof(v));
 		cached = (int32_t)v;
@@ -3587,7 +3623,7 @@ hakios_dada_wifi_vdev_ac(void)
 	static int32_t cached = -1;
 
 	if (cached < 0) {
-		uint32_t v = 0u;
+		uint32_t v = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_VDEV_AC, 0u);
 
 		(void)PE_parse_boot_argn("dadawifi_vdev_ac", &v, sizeof(v));
 		cached = v != 0 ? 1 : 0;
@@ -3638,7 +3674,7 @@ int hakios_dada_wifi_nm_modem(void);
 int
 hakios_dada_wifi_nm_modem(void)
 {
-	uint32_t v = 0;
+	uint32_t v = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_NMMODEM, 0u);
 
 	(void)PE_parse_boot_argn("dadawifi_nmmodem", &v, sizeof(v));
 	say("ath12k: host capability nm_modem (HOST_CSTATE + internal sleep clock) %s (dadawifi_nmmodem)\n", v ? "SENT" : "not sent");
@@ -3652,9 +3688,10 @@ uint32_t hakios_dada_wifi_credits(uint32_t offered);
 uint32_t
 hakios_dada_wifi_credits(uint32_t offered)
 {
-	uint32_t most = 0;
+	uint32_t most = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_CREDITS, 0u);
 
-	if (PE_parse_boot_argn("dadawifi_credits", &most, sizeof(most)) && most != 0 && most < offered) {
+	(void)PE_parse_boot_argn("dadawifi_credits", &most, sizeof(most));
+	if (most != 0 && most < offered) {
 		say("HTC credits: the firmware offers %u, %u taken (one WMI command at a time, as Android)\n", offered, most);
 		return most;
 	}
@@ -3668,7 +3705,7 @@ uint32_t hakios_dada_wifi_vcmode(void);
 uint32_t
 hakios_dada_wifi_vcmode(void)
 {
-	uint32_t vc = 0;
+	uint32_t vc = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_VCMODE, 0u);
 
 	(void)PE_parse_boot_argn("dadawifi_vcmode", &vc, sizeof(vc));
 	if (vc != 0) {
@@ -3746,7 +3783,8 @@ void hakios_dada_wifi_post_hot_rst(void);
 void
 hakios_dada_wifi_post_hot_rst(void)
 {
-	uint32_t d0 = 0, d1 = 0, cmd_before, bar0_before, devctl = 0, devctl2_before, l1ss_before, ltr = 0;
+	uint32_t d0 = 0, d1 = 0, cmd_before, bar0_before, devctl = 0, devctl2_before, l1ss_before;
+	uint32_t ltr = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_LTR, 0u);
 	unsigned waited;
 
 	if (ep_dbi == 0 || ep_conf == 0 || ep_bar_pa == 0) {
@@ -3954,7 +3992,7 @@ uint64_t hakios_dada_wifi_features(uint64_t own);
 uint64_t
 hakios_dada_wifi_features(uint64_t own)
 {
-	uint64_t want = own;
+	uint64_t want = dada_wifi_nx_default_u64(is_nx789j_board(), NX789J_WIFI_DEF_FEATURES, own);
 
 	(void)PE_parse_boot_argn("dadawifi_features", &want, sizeof(want));
 	say("ath12k: host capability features %#llx (dadawifi_features; the driver's %#llx)\n", want, own);
@@ -3967,7 +4005,7 @@ int hakios_dada_wifi_no_cbc(void);
 int
 hakios_dada_wifi_no_cbc(void)
 {
-	uint32_t no = 0;
+	uint32_t no = dada_wifi_nx_default_u32(is_nx789j_board(), NX789J_WIFI_DEF_NOCBC, 0u);
 
 	(void)PE_parse_boot_argn("dadawifi_nocbc", &no, sizeof(no));
 	if (no) {

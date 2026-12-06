@@ -44,6 +44,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 
 extern "C" void redwood_tl(const char * format, ...) __printflike(1, 2);
 extern "C" uint64_t redwood_touch_last;
+extern "C" const char * hakios_soc_device(void);
 /* dada: the display controller showing the frames from buffers of its own (bsd/dev/hakios_dada_dpu.c, dadascan=1) */
 extern "C" {
 int hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32_t row_bytes, uint32_t frame_bytes);
@@ -258,9 +259,46 @@ micros(uint64_t absolute)
 	return ns / 1000;
 }
 
+static bool
+fb_is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
+/* ---- Pure v58-w7 NX789J FB cmdline-diet default helpers (host-testable, FP_ARITH=0) ---------- */
+static inline uint32_t
+fb_resolve_display_dim(bool has_arg, uint32_t arg_val, uint32_t panel_dim,
+    uint32_t fallback_dim, bool is_nx789j)
+{
+	if (has_arg) {
+		return arg_val ? arg_val : panel_dim;
+	}
+	if (is_nx789j && panel_dim > 0u) {
+		return panel_dim;
+	}
+	return fallback_dim;
+}
+
+static inline uint32_t
+fb_resolve_refresh_hz(bool has_arg, uint32_t arg_val, uint32_t default_hz, bool is_nx789j)
+{
+	if (has_arg) {
+		return (arg_val >= 1u && arg_val <= 240u) ? arg_val : default_hz;
+	}
+	return is_nx789j ? 120u : default_hz;
+}
+/* ---- End pure v58-w7 NX789J FB cmdline-diet default helpers ---------------------------------- */
+
+static uint32_t gResolvedRefreshHz = 0;
+
 static inline uint32_t
 refreshHz(void)
 {
+	if (gResolvedRefreshHz != 0u) {
+		return gResolvedRefreshHz;
+	}
 	return gRefreshHz >= 1 && gRefreshHz <= 240 ? gRefreshHz : kFBRefreshHz;
 }
 static inline uint32_t
@@ -695,8 +733,17 @@ IOMobileFramebuffer::start(IOService * provider)
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
 	hakios_dada_panel_register_fb(fBase, fRowBytes);
-	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
-	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
+	{
+		bool is_nx = fb_is_nx789j_board();
+		uint32_t dummy = 0;
+		bool has_w = PE_parse_boot_argn("fbwidth", &dummy, sizeof(dummy));
+		bool has_h = PE_parse_boot_argn("fbheight", &dummy, sizeof(dummy));
+		bool has_hz = PE_parse_boot_argn("fb_hz", &dummy, sizeof(dummy));
+
+		gResolvedRefreshHz = fb_resolve_refresh_hz(has_hz, gRefreshHz, kFBRefreshHz, is_nx);
+		fWidth = fb_resolve_display_dim(has_w, gFBWidth, fPanelWidth, kFBDefaultWidth, is_nx);
+		fHeight = fb_resolve_display_dim(has_h, gFBHeight, fPanelHeight, kFBDefaultHeight, is_nx);
+	}
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
 		uint32_t scale = gFBScale;
@@ -2264,6 +2311,19 @@ fb_vsync_wake_deadline_ticks(uint64_t now, uint64_t last_sent, uint64_t period, 
 }
 /* ---- End pure v57 panel-wake VSync first-tick deadline helper ---------------------------------- */
 
+/* ---- Pure v58-w6 120Hz VSync critical-leeway selector (host-testable, FP_ARITH=0) -------------- */
+/*
+ * Eliminate XNU timer-coalescing jitter (1-10 ms slop) on active full-rate 120 Hz VSync ticks
+ * while preserving default kernel timer coalescing during dark standby (0.5 Hz) and bright-idle
+ * ProMotion step-down (60/30 Hz) so dark and static-screen C4 power savings stay 100% intact.
+ */
+static inline bool
+fb_vsync_use_critical_leeway(bool panel_off, uint64_t period_ns, uint64_t base_ns)
+{
+	return !panel_off && base_ns > 0ULL && period_ns <= base_ns;
+}
+/* ---- End pure v58-w6 120Hz VSync critical-leeway selector -------------------------------------- */
+
 class IOMobileFramebufferUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -2354,7 +2414,8 @@ IOMobileFramebufferUserClient::wakeVSyncOnPanelOn(void)
 			nanoseconds_to_absolutetime(fb_vsync_period_ns(false, refreshHz()), &period);
 			nanoseconds_to_absolutetime(FB_VSYNC_WAKE_LEAD_NS, &lead);
 			fVSyncTime = fb_vsync_wake_deadline_ticks(now, fVSyncLastSent, period, lead);
-			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+			thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0,
+			    THREAD_CALL_DELAY_SYS_CRITICAL);
 		} else {
 			fVSyncTime = 0;
 			armVSync();
@@ -2528,9 +2589,10 @@ IOMobileFramebufferUserClient::armVSync(void)
 	/* one refresh after the last; pace down to 0.5 Hz (2000 ms) while OLED is off; instant wake via hakios_fb_panel_wake() */
 	bool panelOff = hakios_dada_panel_is_off();
 	uint64_t period_ns = fb_vsync_period_ns(hakios_dada_panel_is_off(), refreshHz());
+	uint64_t base_ns = period_ns;
 	if (!panelOff) {
 		/* v54: a static lit picture: 60 Hz after 2 s, fb_vsync_idle_hz after 5 s (ProMotion-like idle cadence) */
-		uint64_t base_ns = period_ns, sinceP = 0, sinceT = 0;
+		uint64_t sinceP = 0, sinceT = 0;
 		uint64_t lastP = __atomic_load_n(&gFBLastPresentAbs, __ATOMIC_RELAXED);
 		uint64_t lastT = __atomic_load_n(&redwood_touch_last, __ATOMIC_RELAXED);
 
@@ -2554,7 +2616,12 @@ IOMobileFramebufferUserClient::armVSync(void)
 	if (fVSyncTime <= now || fVSyncTime > now + 2 * period) {
 		fVSyncTime = now + period;
 	}
-	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+	if (fb_vsync_use_critical_leeway(panelOff, period_ns, base_ns)) {
+		thread_call_enter_delayed_with_leeway(fVSyncCall, NULL, fVSyncTime, 0,
+		    THREAD_CALL_DELAY_SYS_CRITICAL);
+	} else {
+		thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+	}
 }
 
 /*

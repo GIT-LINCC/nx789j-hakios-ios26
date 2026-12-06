@@ -27,7 +27,8 @@ GPU_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/RedwoodGPU.cpp"
 THIS_PY = Path(__file__).resolve()
 
 XNU_BASE = Path("/root/hakios-nx789j")
-XNU_OBJ = XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
+_SYSOPT_XNU_OBJ = Path("/root/hakios-nx789j-sysopt/build/xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837")
+XNU_OBJ = _SYSOPT_XNU_OBJ if _SYSOPT_XNU_OBJ.is_dir() else (XNU_BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837")
 IS_WSL = XNU_OBJ.is_dir()
 
 OWNED_FILES = (UFSHC_H, UFSHC_C, UFS_C, GPU_CPP, THIS_PY)
@@ -610,7 +611,7 @@ def gate3_4_5_xnu_shadow_compile_symbols_fp() -> None:
             "redwood_ufs.c",
             XNU_OBJ / "bsd/DEVELOPMENT/redwood_ufs.o.json",
             UFS_C,
-            ["-I", str(UFSHC_H.parent)],
+            ["-I", str(UFSHC_H.parent), "-I", str(REPO / "patches/xnu-12377/added/bsd")],
             6656,
         ),
         (
@@ -648,10 +649,10 @@ def gate3_4_5_xnu_shadow_compile_symbols_fp() -> None:
                     i += 1
                     continue
                 if a == "-w":
-                    cmd.extend(["-Wall", "-Wextra", "-Werror", f"-Wframe-larger-than={frame_lim}", "-fno-lto"])
+                    cmd.extend(["-Wall", "-Wextra", "-Werror", "-Wno-overriding-option", "-Wno-unused-function", f"-Wframe-larger-than={frame_lim}", "-fno-lto"])
                     i += 1
                     continue
-                if a in ("-Wno-frame-larger-than", "-Wframe-larger-than=0"):
+                if a == "-Wno-frame-larger-than" or a.startswith("-Wframe-larger-than="):
                     i += 1
                     continue
                 cmd.append(a)

@@ -68,6 +68,49 @@ VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 96
 BOOT_LINE_MAX_EFFECTIVE = 1023
 
+# v58 Wave 6 + Wave 7 cmdline diet (-482 B total: 1010 -> 528 / 1023 B effective, 495 B headroom):
+# Hardware-fixed NX789J defaults promoted into kernel C/C++ (hakios_dada_wifi.c, hakios_dada_cpu.c,
+# MiniIOSurface.cpp, hakios_soc.c, MiniIOMobileFramebuffer.cpp, hakios_dada_dpu.c,
+# hakios_nx789j_touch.c, redwood_buttons.c, hakios_dada_audio.c). Every token remains 100%
+# overridable via --add-boot-arg <key>=<val> (including "=0").
+CMDLINE_RETIRED_DEFAULT_TOKENS = (
+    # Wave 6: hakios_dada_wifi.c (14 WCN7860 NX789J defaults, -255 B; dadawifi_aspm=2 kept per wave9 gate)
+    "dadawifi_gen=2",
+    "dadawifi_mrrs=2",
+    "dadawifi_nocbc=1",
+    "dadawifi_smps_auto=1",
+    "dadawifi_nmmodem=1",
+    "dadawifi_features=0x50",
+    "dadawifi_antshare=1",
+    "dadawifi_ltr=1",
+    "dadawifi_coexidle=1",
+    "dadawifi_credits=1",
+    "dadawifi_nonss=1",
+    "dadawifi_vcmode=5",
+    "dadawifi_sar=28",
+    "dadawifi_vdev_ac=1",
+    # Wave 6: hakios_dada_cpu.c (3 NX789J DDR floor defaults, -53 B)
+    "dadaddr=0x2000",
+    "dadaddr_idle=0x600",
+    "dadaddr_dark=0x200",
+    # Wave 6: MiniIOSurface.cpp (1 RenderBox/Metal icon default, -17 B)
+    "surf_keep_b3a8=1",
+    # Wave 7 Phase 2: Display / FB / DPU (7 NX789J defaults, -95 B)
+    "fbwidth=1216",
+    "fbheight=2688",
+    "fb_hz=120",
+    "fb_threads=4",
+    "nx789j_panel_hz=120",
+    "nx789j_bl=900",
+    "dadascan=1",
+    # Wave 7 Phase 2: Touch / Buttons / CPU / Audio (5 NX789J defaults, -62 B)
+    "nx789jtouch=1",
+    "nx789jbuttons=1",
+    "dadacpu=3",
+    "dadaaudio=2",
+    "dadamic=3",
+)
+
 # v58 (#883): Minimal on-demand com.apple.passd.plist MachServices required for App Store
 # AMSPaymentSheetTask (strictly strips cloud-store, aps, alloy*, nf-events, and all non-payment services).
 PASSD_ALLOWED_MACH_SERVICES = (
@@ -244,6 +287,7 @@ def build_remote_payload(
     audiomxd_sha_str = (audiomxd_dylib_expected_sha or "").lower()
     add_args_json = json.dumps(list(add_boot_args or []))
     drop_args_json = json.dumps(list(drop_boot_args or []))
+    retired_args_json = json.dumps(list(CMDLINE_RETIRED_DEFAULT_TOKENS))
 
     if reuse_remote_rootfs:
         repack_script = rf'''#!/usr/bin/env bash
@@ -263,7 +307,7 @@ for req in "$K_OUT" "$LOADER_OUT" "$PACK/root-t155-fp.apfs" "$PACK/remote_meta.j
 done
 
 echo "=== [REUSE 2/3] Rebuilding cmdline + nx789j-stage2-dsu-payload.bin (bit-identical kernel/loader/rootfs) ==="
-python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' <<'PYEOF'
+python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' '{retired_args_json}' <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -271,12 +315,13 @@ base_tokens = Path(sys.argv[1]).read_text(encoding="utf-8").strip().split()
 epoch = sys.argv[3]
 add_args = json.loads(sys.argv[4])
 drop_args = set(json.loads(sys.argv[5]))
+retired_args = set(json.loads(sys.argv[6]))
 drop_prefixes = (
     "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
     "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
     "epoch=", "nxlog-id=", "dadawifi_aspm=",
 )
-drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args
+drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args | retired_args
 tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
 has_custom_aspm = any(t.startswith("dadawifi_aspm=") for t in add_args)
 if not has_custom_aspm and "dadawifi_aspm=2" not in drop_args:
@@ -1681,7 +1726,7 @@ print(f"  apfs-tool census (Wave-2 0-udiv apfs_lib): {{len(got)}}/{{len(want)}} 
 PYEOF
 
 echo "=== [5/7] Building nx789j-stage2-dsu-payload.bin (cmdline Plan B, nxlog-id=t155fp + 5G BB resident) ==="
-python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' <<'PYEOF'
+python3 - "$RO_BASE/tmp_test/trial-154-out/cmdline.txt" "$PACK/cmdline.txt" "{epoch_val}" '{add_args_json}' '{drop_args_json}' '{retired_args_json}' <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -1689,12 +1734,13 @@ base_tokens = Path(sys.argv[1]).read_text(encoding="utf-8").strip().split()
 epoch = sys.argv[3]
 add_args = json.loads(sys.argv[4])
 drop_args = set(json.loads(sys.argv[5]))
+retired_args = set(json.loads(sys.argv[6]))
 drop_prefixes = (
     "mpss_probe=", "mpss_keep=", "mpss_probe_timeout=",
     "bb_efs=", "bb=", "bb_ipa=", "bb_fake_boot=", "bb_ap_media=",
     "epoch=", "nxlog-id=", "dadawifi_aspm=",
 )
-drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args
+drop_exact = {{"dadawifi_staps=200", "caenv=CA_DISABLE_TILE_SHADERS=1"}} | drop_args | retired_args
 tokens = [t for t in base_tokens if not t.startswith(drop_prefixes) and t not in drop_exact]
 has_custom_aspm = any(t.startswith("dadawifi_aspm=") for t in add_args)
 if not has_custom_aspm and "dadawifi_aspm=2" not in drop_args:

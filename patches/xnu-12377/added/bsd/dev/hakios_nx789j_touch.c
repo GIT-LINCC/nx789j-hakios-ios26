@@ -53,6 +53,23 @@ extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
+extern const char *hakios_soc_device(void);
+
+static bool
+touch_is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
+/* ---- Pure v58-w7 NX789J touch cmdline-diet default helper (host-testable, FP_ARITH=0) -------- */
+static inline bool
+nx789j_touch_should_enable(bool has_arg, uint32_t arg_val, bool is_nx789j)
+{
+	return has_arg ? (arg_val == 1u) : is_nx789j;
+}
+/* ---- End pure v58-w7 NX789J touch cmdline-diet default helper -------------------------------- */
 
 #define say(...) redwood_tl("nxtouch: " __VA_ARGS__)
 #define TOUCH_STATIC static
@@ -2111,9 +2128,11 @@ void
 hakios_nx789j_touch_init(void)
 {
 	uint32_t enabled = 0;
+	bool has_arg;
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("nx789jtouch", &enabled, sizeof(enabled)) || enabled != 1) {
+	has_arg = PE_parse_boot_argn("nx789jtouch", &enabled, sizeof(enabled));
+	if (!nx789j_touch_should_enable(has_arg, enabled, touch_is_nx789j_board())) {
 		return;
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));

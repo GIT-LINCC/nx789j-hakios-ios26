@@ -40,6 +40,34 @@
 #include <sys/systm.h>
 
 #include "hakios_soc.h"         /* which phone is this (the panel commands below are nx789j's) */
+
+static bool
+dpu_is_nx789j_board(void)
+{
+	const char *dev = hakios_soc_device();
+
+	return dev != NULL && strcmp(dev, "nx789j") == 0;
+}
+
+/* ---- Pure v58-w7 NX789J DPU cmdline-diet default helpers (host-testable, FP_ARITH=0) --------- */
+static inline uint32_t
+dpu_nx_panel_hz(bool has_arg, uint32_t arg_val, bool is_nx789j)
+{
+	return has_arg ? arg_val : (is_nx789j ? 120u : 0u);
+}
+
+static inline uint32_t
+dpu_nx_boot_bl(bool has_arg, uint32_t arg_val, bool is_nx789j)
+{
+	return has_arg ? arg_val : (is_nx789j ? 900u : 0u);
+}
+
+static inline uint32_t
+dpu_nx_scan_mode(bool has_arg, uint32_t arg_val, bool is_nx789j)
+{
+	return has_arg ? arg_val : (is_nx789j ? 1u : 0u);
+}
+/* ---- End pure v58-w7 NX789J DPU cmdline-diet default helpers --------------------------------- */
 #define say(...) redwood_tl("ddpu: " __VA_ARGS__)
 extern void redwood_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -542,7 +570,10 @@ nx789j_configure_refresh(void)
 		d1 = intf1_measure_100ms();
 		say("intf1 rate ar_div=1: +%u frames in 100 ms (~%u Hz) (ar %08x -> %08x)\n", d1, d1 * 10u, ar, ar_1x);
 	}
-	PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz));
+	{
+		bool has_hz = PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz));
+		panel_hz = dpu_nx_panel_hz(has_hz, panel_hz, dpu_is_nx789j_board());
+	}
 	if (panel_hz == 120u) {
 		vm_offset_t dsi = ml_io_map(DSI0_PHYS, DSI0_SIZE);
 		uint32_t vs_cur, cnt, vs_new, d2;
@@ -818,7 +849,11 @@ panel_init(void)
 	if (!panel_ours) {
 		return;
 	}
-	if (PE_parse_boot_argn("nx789j_bl", &dbv, sizeof(dbv)) && dbv != 0) {
+	{
+		bool has_bl = PE_parse_boot_argn("nx789j_bl", &dbv, sizeof(dbv));
+		dbv = dpu_nx_boot_bl(has_bl, dbv, panel_ours);
+	}
+	if (dbv != 0) {
 		int rc;
 
 		panel_bl = MIN(dbv, NX789J_BL_MAX);
@@ -833,7 +868,8 @@ panel_init(void)
 #ifdef KERNEL
 	{
 		uint32_t hz = 0;
-		if (PE_parse_boot_argn("nx789j_panel_hz", &hz, sizeof(hz)) && hz == 120u) {
+		bool has_hz = PE_parse_boot_argn("nx789j_panel_hz", &hz, sizeof(hz));
+		if (dpu_nx_panel_hz(has_hz, hz, panel_ours) == 120u) {
 			panel_want_120hz = true;
 		}
 		if (panel_verify_call == NULL) {
@@ -900,9 +936,10 @@ hakios_dada_panel_blank_dbv(void)
 static void
 panel_verify_120hz_locked(void)
 {
-	uint32_t panel_hz = 0, d, i = INTF(1), ar;
+	uint32_t panel_hz = panel_ours ? 120u : 0u, d, i = INTF(1), ar;
 
-	if (!PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz)) || panel_hz != 120u || panel_dsi == 0) {
+	(void)PE_parse_boot_argn("nx789j_panel_hz", &panel_hz, sizeof(panel_hz));
+	if (panel_hz != 120u || panel_dsi == 0) {
 		return;
 	}
 	d = intf1_measure_100ms();
@@ -1462,7 +1499,11 @@ hakios_dada_scanout_init(uint64_t fb, uint32_t panel_w, uint32_t panel_h, uint32
 {
 	uint32_t mode = 0, at;
 
-	if (!PE_parse_boot_argn("dadascan", &mode, sizeof(mode)) || mode == 0) {
+	{
+		bool has_mode = PE_parse_boot_argn("dadascan", &mode, sizeof(mode));
+		mode = dpu_nx_scan_mode(has_mode, mode, dpu_is_nx789j_board());
+	}
+	if (mode == 0) {
 		return -1;
 	}
 	if (!clocks()) {

@@ -78,10 +78,10 @@ def test_static_and_patch_invariants():
         assert "crc32x " in src and "crc32w " in src and "crc32h " in src and "crc32b " in src, f"missing IEEE crc32 asm in {label}"
         assert "crc32c" not in src, f"FORBIDDEN Castagnoli crc32c found in {label}!"
 
-    # 5. loader.c retains runtime ID_AA64ISAR0_EL1 feature check & full readback verification & 4-layer UFS bounds
+    # 5. loader.c retains runtime ID_AA64ISAR0_EL1 feature check & full readback verification & 4-layer UFS bounds [14, 19.5 GiB)
     assert "ID_AA64ISAR0_EL1" in LOADER_SRC
     assert "ufs_crc32(block_buffer, bytes) != want" in LOADER_SRC
-    assert "BLOCK_NX_WRITE_FIRST      1572864ULL" in LOADER_SRC
+    assert "BLOCK_NX_WRITE_FIRST      3670016ULL" in LOADER_SRC
     assert "BLOCK_NX_WRITE_END        5111808ULL" in LOADER_SRC
 
     # 6. var_store.c SIGTERM-only panel blanking (NOT SIGINT / NOT VAR_SAVE_WANTED)
@@ -241,9 +241,11 @@ int main(void) {
         "mobile/Library/Caches/com.apple.amsengagementd.classicdatavault",
         "mobile/Library/Caches/com.apple.AppleMediaServices",
         "mobile/Library/DuetExpertCenter",
-        "jb", "hakios_fonts", "redwood-hot", "redwood-lib-orig",
+        "jb/tmp", "jb/var/tmp", "jb/var/run", "jb/var/log", "jb/var/cache/apt",
+        "hakios_fonts", "redwood-hot", "redwood-lib-orig",
     };
     static const char *const must_keep[] = {
+        "jb",
         "mobile/Library/Application Support/PRBPosterExtensionDataStore",
         "containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache",
         "mobile/Library/Caches/com.redwood.m2v-shared",

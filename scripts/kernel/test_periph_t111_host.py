@@ -474,12 +474,20 @@ def test_step27b_fan(cc: str, tmpdir: Path):
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 #define NSEC_PER_USEC 1000ULL
 #define NSEC_PER_MSEC 1000000ULL
+#define PZERO 0
 #define __builtin_arm_yield() do {{}} while (0)
+static int fan_lock = 0;
+static int fan_wake_chan = 0;
+static bool ml_get_interrupts_enabled(void) {{ return true; }}
+static void lck_mtx_lock(int *l) {{ (void)l; }}
+static void lck_mtx_unlock(int *l) {{ (void)l; }}
+static void wakeup(void *c) {{ (void)c; }}
 
 /* Deterministic mock hardware registers & SPMI bus */
 static int mock_spmi_lock_depth = 0;
@@ -526,7 +534,13 @@ static uint64_t mach_absolute_time(void) {{
     return mock_time_ns;
 }}
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) {{ *out = ns; }}
+static void absolutetime_to_nanoseconds(uint64_t ab, uint64_t *out) {{ *out = ab; }}
 static void delay_for_interval(uint32_t v, uint64_t scale) {{ mock_time_ns += (uint64_t)v * scale; }}
+static int msleep(void *chan, int *mtx, int pri, const char *wmesg, struct timespec *ts) {{
+    (void)chan; (void)mtx; (void)pri; (void)wmesg;
+    if (ts) mock_time_ns += (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec;
+    return 0;
+}}
 static vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t sz) {{
     (void)sz;
     if (phys == 0x0c400000UL) return TAG_ARB_CORE;
@@ -835,7 +849,12 @@ int main(void) {{
 """,
         encoding="utf-8",
     )
-    out = compile_and_run(cc, harness, tmpdir / "test_fan")
+    out = compile_and_run(
+        cc,
+        harness,
+        tmpdir / "test_fan",
+        extra_flags=["-Wno-unused-variable", "-Wno-unused-function"],
+    )
     print(out.strip())
 
 

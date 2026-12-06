@@ -101,10 +101,10 @@ def test_suite_1_static_invariants() -> None:
     assert "dada_gpu_stop_for(__atomic_load_n(&gpu_stop_poweroff, __ATOMIC_ACQUIRE) != 0u);" in ADRENO_SRC
     assert "poweroff ? 300 : 10000" in GPU_SRC
 
-    # loader.c 256 KiB single-PRD + 4-layer [6 GiB, 19.5 GiB) guards + IEEE CRC32 + flush-on-restore/poweroff
+    # loader.c 256 KiB single-PRD + 4-layer [14 GiB, 19.5 GiB) guards + IEEE CRC32 + flush-on-restore/poweroff
     assert "kDataMax    = 262144" in LOADER_SRC
     assert "_Static_assert(kDataMax <= 262144U" in LOADER_SRC
-    assert "BLOCK_NX_WRITE_FIRST      1572864ULL" in LOADER_SRC
+    assert "BLOCK_NX_WRITE_FIRST      3670016ULL" in LOADER_SRC
     assert "BLOCK_NX_WRITE_END        5111808ULL" in LOADER_SRC
     assert "BLOCK_STREAM_VERIFY_MAX 16ULL" in LOADER_SRC
     assert "block_flush_dirty_writes();" in LOADER_SRC
@@ -180,11 +180,11 @@ struct panel_dcs_cmd { uint8_t len; uint8_t b[3]; uint16_t wait_ms; };
 static const struct { const char *name; uint32_t base; uint32_t flush; } sspp[PIPES] = { { "vig0", 0x4000, 1u } };
 
 static struct {
-    bool ready, on_panel, need_start, pending, tear_modified;
+    bool ready, on_panel, need_start, pending, tear_modified, boot_fb_free;
     vm_offset_t mdss;
     uint32_t ctl, pipes, flush;
     uint32_t saved[PIPES][SAVED];
-    uint32_t panel_w, panel_h, buffer_pa[BUFFERS], buffer_bytes;
+    uint32_t panel_w, panel_h, buffer_pa[BUFFERS], buffer_bytes, boot_fb_pa, zc_claimed;
     uint8_t *buffer[BUFFERS];
     int shown;
     uint32_t stride, w, h;
@@ -495,7 +495,14 @@ struct efi_block_io {
     efi_status (*flush_blocks)(efi_block_io *);
 };
 
-struct loader_block_part { char name[24]; uint32_t block_size; uint64_t blocks; };
+struct loader_block_part { char name[24]; uint32_t block_size; uint64_t blocks; uint16_t unit; uint8_t lun; uint64_t start_lba; };
+static uint8_t block_part_has_guid[4];
+static uint8_t block_part_tguid[4][16];
+static int bb_efs_gate_check(uint8_t lun, uint16_t unit, const char *name, const uint8_t *tguid,
+    uint64_t start, uint64_t lba, uint64_t count, uint32_t op, const char *where) {
+    (void)lun; (void)unit; (void)name; (void)tguid; (void)start; (void)lba; (void)count; (void)op; (void)where;
+    return 0;
+}
 static struct {
     uint32_t parts;
     struct loader_block_part part[4];
