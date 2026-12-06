@@ -331,6 +331,8 @@ for req in \
   "$SYNC/userland/camera_device.c" \
   "$SYNC/userland/camera_m3.c" \
   "$SYNC/userland/camera_m3.h" \
+  "$SYNC/userland/camera_portrait.c" \
+  "$SYNC/userland/camera_portrait.h" \
   "$SYNC/userland/iris_vt_encoder.c" \
   "$SYNC/userland/iris_vt_decoder.c" \
   "$SYNC/userland/iris_vt_plugin.c" \
@@ -475,6 +477,7 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   "$USR/camera_device.c" \
   "$USR/camera_m3.c" \
   "$USR/camera_isp.c" \
+  "$USR/camera_portrait.c" \
   "$USR/camera_isp_gpu.c" \
   "$USR/camera_isp_spectra.c" \
   "$USR/camera_pdaf.c" \
@@ -498,6 +501,7 @@ for sym in \
   _isp_apply_udc_dehaze_nv12 \
   _isp_apply_night_enhance_nv12 \
   _isp_apply_portrait_bokeh_nv12 \
+  _camera_portrait_apply_nv12 \
   _spg4_effective_noise_iso \
   _spg4_mfnr_noise_iso \
   _spg4_verify_ds4_warp_residual \

@@ -5913,8 +5913,22 @@ isp_apply_night_enhance_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv
 }
 
 /*
- * Lightweight focus-aware Portrait background bokeh transition: builds a 1/4-scale 2-pass
- * Gaussian-blurred background buffer and blends smoothly outside the focus subject ellipse.
+ * Weak hook overridden automatically when userland/camera_portrait.c is linked into
+ * libredwood-torch26.dylib (keeps standalone camera_isp.c tools/tests link-clean).
+ */
+__attribute__((weak)) bool
+camera_portrait_apply_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, float focus_cx, float focus_cy, float strength)
+{
+	(void)y; (void)y_stride; (void)uv; (void)uv_stride;
+	(void)width; (void)height; (void)focus_cx; (void)focus_cy; (void)strength;
+	return false;
+}
+
+/*
+ * Portrait background bokeh entry point: delegates to real subject segmentation +
+ * Fast Guided Filter matte + foreground-excluded optical disk bokeh when linked and
+ * enabled (REDWOOD_PORTRAIT_SEG != 0), otherwise gracefully falls back to focus-ellipse blur.
  */
 void
 isp_apply_portrait_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
@@ -5927,6 +5941,11 @@ isp_apply_portrait_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t u
 	if (!isfinite(focus_cx) || focus_cx < 0.05f || focus_cx > 0.95f) focus_cx = 0.5f;
 	if (!isfinite(focus_cy) || focus_cy < 0.05f || focus_cy > 0.95f) focus_cy = 0.5f;
 	if (strength > 1.0f) strength = 1.0f;
+
+	if (camera_portrait_apply_nv12(y, y_stride, uv, uv_stride, width, height,
+	        focus_cx, focus_cy, strength)) {
+		return;
+	}
 
 	uint32_t dw = width / 4u;
 	uint32_t dh = height / 4u;
