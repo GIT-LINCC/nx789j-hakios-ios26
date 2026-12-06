@@ -489,6 +489,7 @@ static volatile uint32_t g_stat_prime_khz, g_stat_prime_cap_khz, g_stat_prime_bu
 static volatile uint32_t g_stat_gpu_mhz, g_stat_gpu_cap_mhz, g_stat_gpu_busy;
 static volatile uint32_t g_stat_gpu_avg_busy, g_stat_gpu_ema_busy;
 static volatile uint32_t g_stat_perf_ema, g_stat_prime_ema, g_stat_quiet_light;
+static volatile uint32_t g_stat_perf_demand_mhz, g_stat_prime_demand_mhz;
 static volatile uint32_t g_stat_ddr_ib;
 static volatile int      g_gov_eff = 1;            /* 0=v27 legacy, 1=v28/v54 balanced bright eff, 2=eco */
 static volatile int      g_gpu_bright_slumber = 2; /* 0=off, 1=idle_bw only, 2=idle_bw+IFPC slumber (v54 default) */
@@ -1523,6 +1524,7 @@ dada_cpu_down_hyst_v54(int eff_mode, bool panel_dark, uint32_t touch_stage)
 /* ---- Pure v56 bright-screen light-load CPU DVFS, DDR tier & fan-thermal helpers (FP_ARITH=0) -- */
 
 #define DADA_QUIET_LIGHT_TICKS_V56 10u  /* 10 * 20 ms = 200 ms sustained quiet bright light load */
+#define DADA_QUIET_LIGHT_CAP_V57   12u  /* +2-tick (40 ms) leaky-bucket hysteresis once settled */
 
 /*
  * Touch- & cluster-aware effective busy (0..1000):
@@ -1880,24 +1882,41 @@ dada_batt_therm_caps_v56(uint32_t batt_lvl, int profile, int fan_duty, struct da
 }
 
 /*
- * Sustained quiet-bright light-load detector for hakios_cpu_idle.c Prime consolidation:
- *   - Uses frequency-invariant demand_ema_khz: true ONLY after >=200 ms continuous !panel_dark,
- *     touch_stage==0, eff_mode>=1, profile!=2, perf_demand<500 MHz, prime_demand<400 MHz, gpu_ema<15%.
- *   - Immediately false on touch, dark, gaming, eff=0, or any real compute burst (0 Geekbench impact).
+ * Sustained quiet-bright light-load detector for hakios_cpu_idle.c Prime consolidation (v56 + v57):
+ *   - Uses frequency-invariant demand_ema_khz: enters ONLY after >=200 ms continuous !panel_dark,
+ *     touch_stage==0, eff_mode>=1, profile!=2, perf_demand<650 MHz, prime_demand<400 MHz, gpu_ema<15%.
+ *   - Once settled (quiet_ticks >= 10, capped at 12), an asymmetric 2-tick (40 ms) leaky-bucket
+ *     hysteresis band (Perf 650..899 MHz or Prime 400..449 MHz) absorbs brief 1..2 tick background
+ *     timer/chronod blips instead of collapsing qlt on a single 748 MHz tick, while sustained
+ *     medium load (3rd tick in band) exits cleanly (*quiet_ticks = 0).
+ *   - Hard 0 ms exit on touch, dark, gaming, eff=0, gpu_ema>=15%, perf_demand>=900 MHz, or
+ *     prime_demand>=450 MHz (zero touch, 3D game, or Geekbench regression).
  */
 static inline bool
 dada_quiet_light_update_v56(int eff_mode, int profile, bool panel_dark, uint32_t touch_stage,
     uint32_t perf_demand_khz, uint32_t prime_demand_khz, uint32_t gpu_ema, uint32_t *quiet_ticks)
 {
 	if (eff_mode <= 0 || profile == 2 || panel_dark || touch_stage != 0u ||
-	    perf_demand_khz >= 500000u || prime_demand_khz >= 400000u || gpu_ema >= 150u) {
+	    gpu_ema >= 150u || perf_demand_khz >= 900000u || prime_demand_khz >= 450000u) {
 		*quiet_ticks = 0u;
 		return false;
 	}
-	if (*quiet_ticks < DADA_QUIET_LIGHT_TICKS_V56) {
-		(*quiet_ticks)++;
+	if (perf_demand_khz < 650000u && prime_demand_khz < 400000u) {
+		if (*quiet_ticks < DADA_QUIET_LIGHT_CAP_V57) {
+			(*quiet_ticks)++;
+		}
+		return (*quiet_ticks >= DADA_QUIET_LIGHT_TICKS_V56);
 	}
-	return (*quiet_ticks >= DADA_QUIET_LIGHT_TICKS_V56);
+	if (*quiet_ticks > DADA_QUIET_LIGHT_TICKS_V56) {
+		(*quiet_ticks)--;
+		return true;
+	}
+	if (*quiet_ticks == DADA_QUIET_LIGHT_TICKS_V56) {
+		*quiet_ticks = 0u;
+		return false;
+	}
+	*quiet_ticks = (*quiet_ticks >= 2u) ? (*quiet_ticks - 2u) : 0u;
+	return false;
 }
 
 /* ---- End pure v56 bright-screen light-load CPU DVFS, DDR tier & fan-thermal helpers ------------ */
@@ -2505,12 +2524,14 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			g_stat_perf_cap_khz = dom[0].khz[eff_cap[0]];
 			g_stat_perf_busy = busy[0] / 10u;
 			g_stat_perf_ema = cpu_ema[0] / 10u;
+			g_stat_perf_demand_mhz = cpu_demand_khz[0] / 1000u;
 		}
 		if (domains > 1) {
 			g_stat_prime_khz = dom[1].khz[level[1]];
 			g_stat_prime_cap_khz = dom[1].khz[eff_cap[1]];
 			g_stat_prime_busy = busy[1] / 10u;
 			g_stat_prime_ema = cpu_ema[1] / 10u;
+			g_stat_prime_demand_mhz = cpu_demand_khz[1] / 1000u;
 		}
 		g_stat_quiet_light = quiet_light ? 1u : 0u;
 		g_stat_gpu_mhz = gpu_mhz[gpu];
@@ -2775,6 +2796,13 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		    g_stat_perf_ema, g_stat_prime_ema, g_stat_quiet_light);
 		if (extra > 0) {
 			len += extra;
+		}
+	}
+	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
+		int extra2 = snprintf(buf + len, sizeof(buf) - (size_t)len,
+		    " dem=%u/%u", g_stat_perf_demand_mhz, g_stat_prime_demand_mhz);
+		if (extra2 > 0) {
+			len += extra2;
 		}
 	}
 	if (len < 0) {

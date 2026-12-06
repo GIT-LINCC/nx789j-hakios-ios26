@@ -347,6 +347,169 @@ int main(void) {
     hotd_prune_crash_reports_dir(cr_dir, 3u, &crt);
     assert(crt.kept_files == 3u && crt.pruned_files == 0u && crt.freed_bytes == 0ULL);
 
+    /* Pass 9: v57 HFSX CacheDelete trash / dead OTA safe directory content clearing */
+    char trash_dir[320], trash_sub[384], trash_f1[420], trash_f2[420], trash_sym[420], trash_root_sym[320];
+    snprintf(trash_dir, sizeof(trash_dir), "%s/deathrow", base);
+    snprintf(trash_sub, sizeof(trash_sub), "%s/nested_junk", trash_dir);
+    snprintf(trash_f1, sizeof(trash_f1), "%s/a.bin", trash_dir);
+    snprintf(trash_f2, sizeof(trash_f2), "%s/b.bin", trash_sub);
+    snprintf(trash_sym, sizeof(trash_sym), "%s/link_to_victim", trash_sub);
+    snprintf(trash_root_sym, sizeof(trash_root_sym), "%s/deathrow_sym", base);
+    mkdir_p(trash_dir);
+    mkdir_p(trash_sub);
+    write_dummy(trash_f1, 4096, 1700005000);
+    write_dummy(trash_f2, 8192, 1700005000);
+    assert(symlink(victim_file, trash_sym) == 0);
+    assert(symlink(victim_dir, trash_root_sym) == 0);
+
+    struct hotd_tracev3_stats trst;
+    /* Root symlink MUST be ignored completely */
+    hotd_prune_dir_tree_contents_safe(trash_root_sym, &trst);
+    assert(trst.pruned_files == 0u && trst.freed_bytes == 0ULL && exists_lstat(victim_file));
+    /* Real trash dir: clears files, subdirs & internal symlink, PRESERVES root dir & external victim */
+    hotd_prune_dir_tree_contents_safe(trash_dir, &trst);
+    assert(trst.pruned_files == 3u && trst.freed_bytes == 12288ULL);
+    assert(exists_lstat(trash_dir));
+    assert(!exists_lstat(trash_sub) && !exists_lstat(trash_f1) && !exists_lstat(trash_f2));
+    assert(exists_lstat(victim_dir) && exists_lstat(victim_file));
+    /* Idempotent second pass */
+    hotd_prune_dir_tree_contents_safe(trash_dir, &trst);
+    assert(trst.pruned_files == 0u && trst.freed_bytes == 0ULL);
+
+    /* Pass 10a: v57 installd.staging/temp.* orphan pruning (keeps non-temp.* & symlink temp.*) */
+    char inst_dir[320], inst_t1[384], inst_t1_f[420], inst_t1_sym[420], inst_keep[384], inst_keep_f[420];
+    char inst_reg_temp[384], inst_sym_temp[384];
+    snprintf(inst_dir, sizeof(inst_dir), "%s/installd_staging", base);
+    snprintf(inst_t1, sizeof(inst_t1), "%s/temp.abc123", inst_dir);
+    snprintf(inst_t1_f, sizeof(inst_t1_f), "%s/payload.ipa", inst_t1);
+    snprintf(inst_t1_sym, sizeof(inst_t1_sym), "%s/escape", inst_t1);
+    snprintf(inst_keep, sizeof(inst_keep), "%s/active_manifest", inst_dir);
+    snprintf(inst_keep_f, sizeof(inst_keep_f), "%s/state.plist", inst_keep);
+    snprintf(inst_reg_temp, sizeof(inst_reg_temp), "%s/temp.notadir", inst_dir);
+    snprintf(inst_sym_temp, sizeof(inst_sym_temp), "%s/temp.symlink_dir", inst_dir);
+    mkdir_p(inst_dir);
+    mkdir_p(inst_t1);
+    mkdir_p(inst_keep);
+    write_dummy(inst_t1_f, 16384, 1700005000);
+    assert(symlink(victim_file, inst_t1_sym) == 0);
+    write_dummy(inst_keep_f, 1024, 1700005000);
+    write_dummy(inst_reg_temp, 512, 1700005000);
+    assert(symlink(victim_dir, inst_sym_temp) == 0);
+
+    struct hotd_tracev3_stats inst_st;
+    hotd_prune_installd_staging_orphans(inst_dir, &inst_st);
+    assert(inst_st.pruned_files == 1u && inst_st.kept_files == 3u && inst_st.freed_bytes == 16384ULL);
+    assert(!exists_lstat(inst_t1));
+    assert(exists_lstat(inst_keep) && exists_lstat(inst_keep_f));
+    assert(exists_lstat(inst_reg_temp) && exists_lstat(inst_sym_temp));
+    assert(exists_lstat(victim_dir) && exists_lstat(victim_file));
+    /* Idempotent second pass */
+    hotd_prune_installd_staging_orphans(inst_dir, &inst_st);
+    assert(inst_st.pruned_files == 0u && inst_st.kept_files == 3u && inst_st.freed_bytes == 0ULL);
+
+    /* Pass 10b: v57 apt/archives .deb watermark (32->16 KiB test scale, preserves partial/lock/non-deb/symlink) */
+    char deb_dir[320], deb_partial[384], deb_lock[384], deb_sym[384], deb_f[384];
+    snprintf(deb_dir, sizeof(deb_dir), "%s/apt_archives", base);
+    snprintf(deb_partial, sizeof(deb_partial), "%s/partial", deb_dir);
+    snprintf(deb_lock, sizeof(deb_lock), "%s/lock", deb_dir);
+    snprintf(deb_sym, sizeof(deb_sym), "%s/00_symlink.deb", deb_dir);
+    mkdir_p(deb_dir);
+    mkdir_p(deb_partial);
+    write_dummy(deb_lock, 0, 1700000100);
+    assert(symlink(victim_file, deb_sym) == 0);
+    for (int i = 0; i < 4; i++) {
+        snprintf(deb_f, sizeof(deb_f), "%s/pkg%d_1.0_iphoneos-arm64.deb", deb_dir, i);
+        write_dummy(deb_f, 10240, 1700006000 + i * 100); /* 4 * 10 KiB = 40 KiB */
+    }
+    struct hotd_tracev3_stats dst_deb;
+    /* Total 40 KiB <= 48 KiB watermark -> NO-OP */
+    hotd_prune_deb_archives_watermark(deb_dir, 49152ULL, 16384ULL, &dst_deb);
+    assert(dst_deb.kept_files == 4u && dst_deb.pruned_files == 0u && dst_deb.freed_bytes == 0ULL);
+    /* Total 40 KiB > 32 KiB watermark, target 16 KiB -> prune oldest 3 (pkg0,pkg1,pkg2), keep newest pkg3 (10 KiB <= 16 KiB) */
+    hotd_prune_deb_archives_watermark(deb_dir, 32768ULL, 16384ULL, &dst_deb);
+    assert(dst_deb.kept_files == 1u && dst_deb.pruned_files == 3u && dst_deb.freed_bytes == 30720ULL);
+    snprintf(deb_f, sizeof(deb_f), "%s/pkg3_1.0_iphoneos-arm64.deb", deb_dir); assert(exists_lstat(deb_f));
+    snprintf(deb_f, sizeof(deb_f), "%s/pkg2_1.0_iphoneos-arm64.deb", deb_dir); assert(!exists_lstat(deb_f));
+    snprintf(deb_f, sizeof(deb_f), "%s/pkg0_1.0_iphoneos-arm64.deb", deb_dir); assert(!exists_lstat(deb_f));
+    assert(exists_lstat(deb_partial) && exists_lstat(deb_lock) && exists_lstat(deb_sym) && exists_lstat(victim_file));
+    /* Idempotent second pass */
+    hotd_prune_deb_archives_watermark(deb_dir, 32768ULL, 16384ULL, &dst_deb);
+    assert(dst_deb.kept_files == 1u && dst_deb.pruned_files == 0u && dst_deb.freed_bytes == 0ULL);
+
+    /* Pass 10c: v57 recursive cache-tree watermark reset (preserves root dir, immune to symlink escape) */
+    char ct_dir[320], ct_sub[384], ct_f1[420], ct_f2[420], ct_sym[420];
+    snprintf(ct_dir, sizeof(ct_dir), "%s/GeoServices", base);
+    snprintf(ct_sub, sizeof(ct_sub), "%s/tiles", ct_dir);
+    snprintf(ct_f1, sizeof(ct_f1), "%s/meta.db", ct_dir);
+    snprintf(ct_f2, sizeof(ct_f2), "%s/tile0.bin", ct_sub);
+    snprintf(ct_sym, sizeof(ct_sym), "%s/escape_link", ct_sub);
+    mkdir_p(ct_dir);
+    mkdir_p(ct_sub);
+    write_dummy(ct_f1, 8192, 1700007000);
+    write_dummy(ct_f2, 12288, 1700007000);
+    assert(symlink(victim_file, ct_sym) == 0);
+
+    struct hotd_tracev3_stats ct_st;
+    /* Total 20 KiB <= 24 KiB watermark -> NO-OP */
+    hotd_prune_cache_tree_watermark(ct_dir, 24576ULL, &ct_st);
+    assert(ct_st.kept_files == 2u && ct_st.pruned_files == 0u && ct_st.freed_bytes == 0ULL);
+    assert(exists_lstat(ct_f1) && exists_lstat(ct_f2));
+    /* Total 20 KiB > 16 KiB watermark -> clears contents, preserves ct_dir & victim */
+    hotd_prune_cache_tree_watermark(ct_dir, 16384ULL, &ct_st);
+    assert(ct_st.pruned_files == 3u && ct_st.freed_bytes == 20480ULL);
+    assert(exists_lstat(ct_dir) && !exists_lstat(ct_sub) && !exists_lstat(ct_f1));
+    assert(exists_lstat(victim_file));
+    hotd_prune_cache_tree_watermark(ct_dir, 16384ULL, &ct_st);
+    assert(ct_st.pruned_files == 0u && ct_st.freed_bytes == 0ULL);
+
+    /* Pass 11: v57 sysdiagnose archive retention (keeps newest 1, skips non-matching & symlinks) */
+    char sd_dir[320], sd1[384], sd2[384], sd3[384], sd_other[384], sd_sym[384];
+    snprintf(sd_dir, sizeof(sd_dir), "%s/sysdiagnose", base);
+    snprintf(sd1, sizeof(sd1), "%s/sysdiagnose_2026.12.01.tar.gz", sd_dir);
+    snprintf(sd2, sizeof(sd2), "%s/sysdiagnose_2026.12.02.tar.xz", sd_dir);
+    snprintf(sd3, sizeof(sd3), "%s/sysdiagnose_2026.12.03.tgz", sd_dir);
+    snprintf(sd_other, sizeof(sd_other), "%s/readme.txt", sd_dir);
+    snprintf(sd_sym, sizeof(sd_sym), "%s/sysdiagnose_2026.11.01.tar.gz", sd_dir);
+    mkdir_p(sd_dir);
+    write_dummy(sd1, 10240, 1700008000);
+    write_dummy(sd2, 12288, 1700008100);
+    write_dummy(sd3, 14336, 1700008200);
+    write_dummy(sd_other, 128, 1700000100);
+    assert(symlink(victim_file, sd_sym) == 0);
+
+    struct hotd_tracev3_stats sd_st;
+    hotd_prune_sysdiagnose_archives(sd_dir, 1u, &sd_st);
+    assert(sd_st.kept_files == 1u && sd_st.pruned_files == 2u && sd_st.freed_bytes == 22528ULL);
+    assert(exists_lstat(sd3) && !exists_lstat(sd2) && !exists_lstat(sd1));
+    assert(exists_lstat(sd_other) && exists_lstat(sd_sym) && exists_lstat(victim_file));
+    hotd_prune_sysdiagnose_archives(sd_dir, 1u, &sd_st);
+    assert(sd_st.kept_files == 1u && sd_st.pruned_files == 0u && sd_st.freed_bytes == 0ULL);
+
+    /* Pass 12: v57 diagnostics/timesync retention (keeps highest hex seq, preserves .migrated/other/symlinks) */
+    char ts_dir[320], tsf[384], ts_mig[384], ts_bad[384], ts_sym[384];
+    snprintf(ts_dir, sizeof(ts_dir), "%s/timesync", base);
+    snprintf(ts_mig, sizeof(ts_mig), "%s/.migrated", ts_dir);
+    snprintf(ts_bad, sizeof(ts_bad), "%s/nothex.timesync", ts_dir);
+    snprintf(ts_sym, sizeof(ts_sym), "%s/0000000000000001.timesync", ts_dir);
+    mkdir_p(ts_dir);
+    write_dummy(ts_mig, 16, 1700000100);
+    write_dummy(ts_bad, 128, 1700000100);
+    assert(symlink(victim_file, ts_sym) == 0);
+    for (int seq = 0x10; seq <= 0x15; seq++) {
+        snprintf(tsf, sizeof(tsf), "%s/%016x.timesync", ts_dir, seq);
+        write_dummy(tsf, 2048, 1700009000 + seq);
+    }
+    struct hotd_tracev3_stats ts_st;
+    hotd_prune_timesync_dir(ts_dir, 2u, &ts_st);
+    assert(ts_st.kept_files == 2u && ts_st.pruned_files == 4u && ts_st.freed_bytes == 8192ULL);
+    snprintf(tsf, sizeof(tsf), "%s/0000000000000015.timesync", ts_dir); assert(exists_lstat(tsf));
+    snprintf(tsf, sizeof(tsf), "%s/0000000000000014.timesync", ts_dir); assert(exists_lstat(tsf));
+    snprintf(tsf, sizeof(tsf), "%s/0000000000000013.timesync", ts_dir); assert(!exists_lstat(tsf));
+    snprintf(tsf, sizeof(tsf), "%s/0000000000000010.timesync", ts_dir); assert(!exists_lstat(tsf));
+    assert(exists_lstat(ts_mig) && exists_lstat(ts_bad) && exists_lstat(ts_sym) && exists_lstat(victim_file));
+    hotd_prune_timesync_dir(ts_dir, 2u, &ts_st);
+    assert(ts_st.kept_files == 2u && ts_st.pruned_files == 0u && ts_st.freed_bytes == 0ULL);
+
     /* Cleanup temp test root */
     (void)hotd_rm_tree_safe(base, 0, NULL, NULL, NULL);
     printf("HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS\n");
@@ -367,8 +530,20 @@ def main() -> int:
         "/private/var/anisetted.log",
         "/private/var/hakios_clash/clashmgr.log",
         "/private/var/hakios_clash/mihomo.log",
+        "/private/var/.CacheDeleteDiscardedCaches",
+        "/private/var/dirs_cleaner",
+        "/private/var/mobile/dirs_cleaner",
+        "/private/var/MobileSoftwareUpdate",
+        "/private/var/installd/Library/Caches/com.apple.mobile.installd.staging",
+        "/private/var/jb/var/cache/apt/archives",
+        "/private/var/mobile/Library/Caches/GeoServices",
+        "/private/var/mobile/Library/Logs/CrashReporter/Retired",
+        "/private/var/logs/CrashReporter",
+        "/private/var/db/sysdiagnose",
+        "/private/var/db/diagnostics/timesync",
+        "--gc-var-audit",
     ):
-        assert req in hotd_txt, f"Missing expected v54 hotd GC wiring: {req}"
+        assert req in hotd_txt, f"Missing expected hotd GC wiring: {req}"
     assert "/private/var/tmp" not in hotd_txt, "Must NEVER auto-prune /private/var/tmp"
     cc = shutil.which("clang") or shutil.which("gcc")
     assert cc is not None, "No host C compiler"

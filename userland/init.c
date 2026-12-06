@@ -1550,6 +1550,7 @@ mount_writable(void)
 	static const char *const hfs_transient_dirs[] = {
 		"/private/var/run",
 		"/private/var/tmp",
+		"/private/var/mobile/tmp",
 		"/private/var/jb/var/run",
 		"/private/var/jb/tmp",
 	};

@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2382,9 +2383,657 @@ void hotd_prune_crash_reports_dir(const char *dir_path, uint32_t keep_count,
     if (stats_out != NULL) *stats_out = st;
 }
 
+/* ========================================================================== *
+ * v57 Boot-Time Extended /private/var Safe Storage GC (Pass 9..12)           *
+ * Supplements Pass 1..8 (untouched) for uncovered 5.5 GiB HFSX bloat:        *
+ *   - Pass 9 : HFSX-stranded Apple CacheDelete trash/deathrow/dirs_cleaner   *
+ *              & dead MobileSoftwareUpdate / SoftwareUpdate OTA assets       *
+ *   - Pass 10: installd.staging/temp.* orphans, apt/archives .deb watermark  *
+ *              (32->16 MiB), and regeneratable system cache watermarks       *
+ *              (GeoServices, amsengagementd, AppleMediaServices, Photos      *
+ *              thumbnail cache ONLY - never touches Media/DCIM or PhotoData) *
+ *   - Pass 11: CrashReporter/Retired, /private/var/logs/CrashReporter, and   *
+ *              /private/var/db/sysdiagnose/sysdiagnose_*.tar.* retention     *
+ *   - Pass 12: /private/var/db/diagnostics/timesync/<hex>.timesync cap,      *
+ *              statvfs() /private/var telemetry & read-only --gc-var-audit   *
+ * All passes enforce lstat(), same st_dev, depth <= 8, root-dir retention,   *
+ * and zero symlink traversal.                                                *
+ * ========================================================================== */
+static bool hotd_rm_tree_samedev(const char *path, dev_t root_dev, int depth,
+    uint32_t *dirs_rm, uint32_t *files_rm, uint64_t *bytes_freed)
+{
+    if (depth > 8) return false;
+    struct stat st;
+    if (lstat(path, &st) != 0 || st.st_dev != root_dev) return false;
+    if (!S_ISDIR(st.st_mode)) {
+        /* Never follow symlinks: unlink symlink or regular file directly */
+        uint64_t sz = (S_ISREG(st.st_mode) && st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
+        if (unlink(path) != 0) return false;
+        if (files_rm != NULL) (*files_rm)++;
+        if (bytes_freed != NULL) (*bytes_freed) += sz;
+        return true;
+    }
+
+    DIR *d = opendir(path);
+    if (d == NULL) return false;
+    bool all_ok = true;
+    struct dirent *de;
+    char child[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) {
+            all_ok = false;
+            continue;
+        }
+        if (!hotd_rm_tree_samedev(child, root_dev, depth + 1, dirs_rm, files_rm, bytes_freed)) {
+            all_ok = false;
+        }
+    }
+    closedir(d);
+    if (rmdir(path) != 0) return false;
+    if (dirs_rm != NULL) (*dirs_rm)++;
+    return all_ok;
+}
+
+static void hotd_dir_tree_bytes_samedev(const char *path, dev_t root_dev, int depth,
+    uint64_t *total_bytes, uint32_t *reg_files)
+{
+    if (depth > 8) return;
+    struct stat st;
+    if (lstat(path, &st) != 0 || st.st_dev != root_dev) return;
+    if (S_ISREG(st.st_mode)) {
+        uint64_t sz = st.st_size > 0 ? (uint64_t)st.st_size : 0ULL;
+        if (total_bytes != NULL) {
+            if (UINT64_MAX - *total_bytes < sz) {
+                *total_bytes = UINT64_MAX;
+            } else {
+                *total_bytes += sz;
+            }
+        }
+        if (reg_files != NULL) (*reg_files)++;
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) return;
+
+    DIR *d = opendir(path);
+    if (d == NULL) return;
+    struct dirent *de;
+    char child[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        hotd_dir_tree_bytes_samedev(child, root_dev, depth + 1, total_bytes, reg_files);
+    }
+    closedir(d);
+}
+
+/* Pass 9: Safely empty all children of a known trash/OTA dir while preserving root dir itself */
+#ifdef HOTD_HOST_TEST
+void hotd_prune_dir_tree_contents_safe(const char *dir_path, struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_dir_tree_contents_safe(const char *dir_path, struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0') {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t root_dev = dst.st_dev;
+
+    DIR *d = opendir(dir_path);
+    if (d == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    uint32_t rm_dirs = 0u;
+    struct dirent *de;
+    char child[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        (void)hotd_rm_tree_samedev(child, root_dev, 0, &rm_dirs, &st.pruned_files, &st.freed_bytes);
+    }
+    closedir(d);
+
+    if (st.pruned_files > 0u || rm_dirs > 0u) {
+        klog("hotd: var-trash-gc dir=%s files=%u dirs=%u freed=%llu KiB\n",
+            dir_path, st.pruned_files, rm_dirs,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+/* Pass 10a: Remove orphaned installd.staging/temp.* directories pre-launchd (never symlinks/other) */
+#ifdef HOTD_HOST_TEST
+void hotd_prune_installd_staging_orphans(const char *staging_dir, struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_installd_staging_orphans(const char *staging_dir, struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (staging_dir == NULL || staging_dir[0] == '\0') {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(staging_dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t root_dev = dst.st_dev;
+
+    DIR *d = opendir(staging_dir);
+    if (d == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    uint32_t rm_dirs = 0u, rm_files = 0u;
+    struct dirent *de;
+    char child[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", staging_dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat est;
+        if (lstat(child, &est) != 0 || est.st_dev != root_dev) continue;
+        if (strncmp(de->d_name, "temp.", 5u) != 0 || de->d_name[5] == '\0' || !S_ISDIR(est.st_mode)) {
+            st.kept_files++;
+            continue;
+        }
+        uint64_t sub_bytes = 0ULL;
+        if (hotd_rm_tree_samedev(child, root_dev, 0, &rm_dirs, &rm_files, &sub_bytes)) {
+            st.pruned_files++;
+            st.freed_bytes += sub_bytes;
+        } else {
+            st.kept_files++;
+            st.freed_bytes += sub_bytes;
+        }
+    }
+    closedir(d);
+
+    if (st.pruned_files > 0u) {
+        klog("hotd: installd-gc dir=%s pruned_temp=%u files=%u freed=%llu KiB\n",
+            staging_dir, st.pruned_files, rm_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+/* Pass 10b: Watermark-bounded apt/archives .deb cleanup (oldest first; preserves partial/lock/non-deb) */
+#ifdef HOTD_HOST_TEST
+void hotd_prune_deb_archives_watermark(const char *dir_path, uint64_t watermark_bytes,
+    uint64_t target_bytes, struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_deb_archives_watermark(const char *dir_path, uint64_t watermark_bytes,
+    uint64_t target_bytes, struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || watermark_bytes == 0ULL ||
+        target_bytes > watermark_bytes) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t root_dev = dst.st_dev;
+
+    struct deb_ent {
+        char     name[192];
+        time_t   mtime;
+        uint64_t size;
+    };
+    const uint32_t max_ents = 1024u;
+    struct deb_ent *ents = (struct deb_ent *)calloc(max_ents, sizeof(*ents));
+    if (ents == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    uint32_t count = 0u;
+    uint64_t total_bytes = 0ULL;
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < max_ents) {
+            if (de->d_name[0] == '.') continue;
+            size_t nlen = strlen(de->d_name);
+            if (nlen < 5u || nlen >= sizeof(ents[0].name)) continue;
+            if (!hotd_has_suffix(de->d_name, nlen, ".deb")) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != root_dev) continue;
+            uint64_t sz = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
+            ents[count].mtime = est.st_mtime;
+            ents[count].size = sz;
+            if (UINT64_MAX - total_bytes < sz) {
+                total_bytes = UINT64_MAX;
+            } else {
+                total_bytes += sz;
+            }
+            count++;
+        }
+        closedir(d);
+    }
+
+    if (total_bytes <= watermark_bytes) {
+        st.kept_files = count;
+        free(ents);
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    /* Sort ascending by (mtime, name) so oldest .deb packages are pruned first */
+    for (uint32_t i = 1u; i < count; i++) {
+        struct deb_ent key = ents[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            bool older = (key.mtime < ents[j - 1u].mtime) ||
+                         (key.mtime == ents[j - 1u].mtime && strcmp(key.name, ents[j - 1u].name) < 0);
+            if (!older) break;
+            ents[j] = ents[j - 1u];
+            j--;
+        }
+        ents[j] = key;
+    }
+
+    uint64_t remaining = total_bytes;
+    char target[512];
+    for (uint32_t i = 0u; i < count; i++) {
+        if (remaining <= target_bytes) {
+            st.kept_files++;
+            continue;
+        }
+        int tn = snprintf(target, sizeof(target), "%s/%s", dir_path, ents[i].name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target)) {
+            st.kept_files++;
+            continue;
+        }
+        if (unlink(target) == 0) {
+            st.pruned_files++;
+            st.freed_bytes += ents[i].size;
+            remaining = (remaining > ents[i].size) ? (remaining - ents[i].size) : 0ULL;
+        } else {
+            st.kept_files++;
+        }
+    }
+
+    free(ents);
+    if (st.pruned_files > 0u) {
+        klog("hotd: deb-gc dir=%s total=%llu KiB kept=%u pruned=%u freed=%llu KiB\n",
+            dir_path, (unsigned long long)(total_bytes / 1024ULL),
+            st.kept_files, st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+/* Pass 10c: Recursive watermark-gated reset of strictly regeneratable cache trees (preserves root dir) */
+#ifdef HOTD_HOST_TEST
+void hotd_prune_cache_tree_watermark(const char *dir_path, uint64_t watermark_bytes,
+    struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_cache_tree_watermark(const char *dir_path, uint64_t watermark_bytes,
+    struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || watermark_bytes == 0ULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t root_dev = dst.st_dev;
+
+    uint64_t total_bytes = 0ULL;
+    uint32_t reg_files = 0u;
+    hotd_dir_tree_bytes_samedev(dir_path, root_dev, 0, &total_bytes, &reg_files);
+    if (total_bytes <= watermark_bytes) {
+        st.kept_files = reg_files;
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        uint32_t rm_dirs = 0u;
+        struct dirent *de;
+        char child[512];
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            int n = snprintf(child, sizeof(child), "%s/%s", dir_path, de->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+            (void)hotd_rm_tree_samedev(child, root_dev, 0, &rm_dirs, &st.pruned_files, &st.freed_bytes);
+        }
+        closedir(d);
+        if (st.pruned_files > 0u || rm_dirs > 0u) {
+            klog("hotd: cache-tree-gc dir=%s total=%llu KiB wm=%llu KiB files=%u dirs=%u freed=%llu KiB\n",
+                dir_path,
+                (unsigned long long)(total_bytes / 1024ULL),
+                (unsigned long long)(watermark_bytes / 1024ULL),
+                st.pruned_files, rm_dirs,
+                (unsigned long long)(st.freed_bytes / 1024ULL));
+        }
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+/* Pass 11: Bounded sysdiagnose archive retention (strictly top-level sysdiagnose_*.tar.gz/.xz/.tgz) */
+static bool hotd_is_sysdiagnose_archive(const char *name)
+{
+    if (name == NULL || name[0] == '\0' || name[0] == '.') return false;
+    size_t len = strlen(name);
+    if (len < 18u || len >= 192u) return false;
+    if (strchr(name, '/') != NULL) return false;
+    if (strncmp(name, "sysdiagnose_", 12u) != 0) return false;
+    return hotd_has_suffix(name, len, ".tar.gz") ||
+           hotd_has_suffix(name, len, ".tar.xz") ||
+           hotd_has_suffix(name, len, ".tgz");
+}
+
+#ifdef HOTD_HOST_TEST
+void hotd_prune_sysdiagnose_archives(const char *dir_path, uint32_t keep_count,
+    struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_sysdiagnose_archives(const char *dir_path, uint32_t keep_count,
+    struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || keep_count == 0u) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t root_dev = dst.st_dev;
+
+    struct sd_ent {
+        char     name[192];
+        time_t   mtime;
+        uint64_t size;
+    };
+    const uint32_t max_ents = 256u;
+    struct sd_ent *ents = (struct sd_ent *)calloc(max_ents, sizeof(*ents));
+    if (ents == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    uint32_t count = 0u;
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < max_ents) {
+            if (!hotd_is_sysdiagnose_archive(de->d_name)) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != root_dev) continue;
+            snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
+            ents[count].mtime = est.st_mtime;
+            ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            count++;
+        }
+        closedir(d);
+    }
+
+    for (uint32_t i = 1u; i < count; i++) {
+        struct sd_ent key = ents[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            bool newer = (key.mtime > ents[j - 1u].mtime) ||
+                         (key.mtime == ents[j - 1u].mtime && strcmp(key.name, ents[j - 1u].name) > 0);
+            if (!newer) break;
+            ents[j] = ents[j - 1u];
+            j--;
+        }
+        ents[j] = key;
+    }
+
+    st.kept_files = count < keep_count ? count : keep_count;
+    char target[512];
+    for (uint32_t i = keep_count; i < count; i++) {
+        int tn = snprintf(target, sizeof(target), "%s/%s", dir_path, ents[i].name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target)) continue;
+        if (unlink(target) == 0) {
+            st.pruned_files++;
+            st.freed_bytes += ents[i].size;
+        }
+    }
+
+    free(ents);
+    if (st.pruned_files > 0u) {
+        klog("hotd: sysdiag-gc dir=%s kept=%u pruned=%u freed=%llu KiB\n",
+            dir_path, st.kept_files, st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+/* Pass 12: Bounded diagnostics/timesync/<hex>.timesync retention (never touches .migrated/symlinks) */
+static bool hotd_is_timesync_name(const char *name)
+{
+    if (name == NULL || name[0] == '\0' || name[0] == '.') return false;
+    size_t len = strlen(name);
+    if (len < 17u || len > 25u) return false; /* 8..16 hex digits + ".timesync" (9) */
+    if (!hotd_has_suffix(name, len, ".timesync")) return false;
+    size_t hex_len = len - 9u;
+    for (size_t i = 0u; i < hex_len; i++) {
+        if (!hotd_is_hex_ch(name[i])) return false;
+    }
+    return true;
+}
+
+#ifdef HOTD_HOST_TEST
+void hotd_prune_timesync_dir(const char *dir_path, uint32_t keep_count,
+    struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_timesync_dir(const char *dir_path, uint32_t keep_count,
+    struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || keep_count == 0u) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t root_dev = dst.st_dev;
+
+    struct ts_ent {
+        char     name[32];
+        uint64_t size;
+    };
+    const uint32_t max_ents = 512u;
+    struct ts_ent *ents = (struct ts_ent *)calloc(max_ents, sizeof(*ents));
+    if (ents == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    uint32_t count = 0u;
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < max_ents) {
+            if (!hotd_is_timesync_name(de->d_name)) continue;
+            if (strlen(de->d_name) >= sizeof(ents[0].name)) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != root_dev) continue;
+            snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
+            ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            count++;
+        }
+        closedir(d);
+    }
+
+    /* Sort descending by (strlen, strcmp) so highest boot sequence numbers stay first */
+    for (uint32_t i = 1u; i < count; i++) {
+        struct ts_ent key = ents[i];
+        size_t klen = strlen(key.name);
+        uint32_t j = i;
+        while (j > 0u) {
+            size_t plen = strlen(ents[j - 1u].name);
+            bool newer = (klen > plen) || (klen == plen && strcmp(key.name, ents[j - 1u].name) > 0);
+            if (!newer) break;
+            ents[j] = ents[j - 1u];
+            j--;
+        }
+        ents[j] = key;
+    }
+
+    st.kept_files = count < keep_count ? count : keep_count;
+    char target[512];
+    for (uint32_t i = keep_count; i < count; i++) {
+        int tn = snprintf(target, sizeof(target), "%s/%s", dir_path, ents[i].name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target)) continue;
+        if (unlink(target) == 0) {
+            st.pruned_files++;
+            st.freed_bytes += ents[i].size;
+        }
+    }
+
+    free(ents);
+    if (st.pruned_files > 0u) {
+        klog("hotd: timesync-gc dir=%s kept=%u pruned=%u freed=%llu KiB\n",
+            dir_path, st.kept_files, st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+static void hotd_log_var_space_summary(const char *mount_path)
+{
+    if (mount_path == NULL || mount_path[0] == '\0') return;
+    struct statvfs vfs;
+    if (statvfs(mount_path, &vfs) != 0) return;
+    uint64_t fr = vfs.f_frsize ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+    if (fr == 0ULL) return;
+    uint64_t total_b = (uint64_t)vfs.f_blocks * fr;
+    uint64_t bfree = (uint64_t)vfs.f_bfree;
+    uint64_t used_b = ((uint64_t)vfs.f_blocks > bfree) ? (((uint64_t)vfs.f_blocks - bfree) * fr) : 0ULL;
+    uint64_t avail_b = (uint64_t)vfs.f_bavail * fr;
+    klog("hotd: var-space path=%s total=%llu MiB used=%llu MiB avail=%llu MiB\n",
+        mount_path,
+        (unsigned long long)(total_b / (1024ULL * 1024ULL)),
+        (unsigned long long)(used_b / (1024ULL * 1024ULL)),
+        (unsigned long long)(avail_b / (1024ULL * 1024ULL)));
+}
+
+static int hotd_run_var_space_audit(const char *mount_path)
+{
+    const char *mp = (mount_path && mount_path[0]) ? mount_path : "/private/var";
+    struct statvfs vfs;
+    if (statvfs(mp, &vfs) == 0) {
+        uint64_t fr = vfs.f_frsize ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+        uint64_t total_b = (uint64_t)vfs.f_blocks * fr;
+        uint64_t bfree = (uint64_t)vfs.f_bfree;
+        uint64_t used_b = ((uint64_t)vfs.f_blocks > bfree) ? (((uint64_t)vfs.f_blocks - bfree) * fr) : 0ULL;
+        uint64_t avail_b = (uint64_t)vfs.f_bavail * fr;
+        printf("VAR_SPACE path=%s total_mib=%llu used_mib=%llu avail_mib=%llu\n",
+            mp,
+            (unsigned long long)(total_b / (1024ULL * 1024ULL)),
+            (unsigned long long)(used_b / (1024ULL * 1024ULL)),
+            (unsigned long long)(avail_b / (1024ULL * 1024ULL)));
+    }
+    static const char *const kAuditDirs[] = {
+        "/private/var/.CacheDeleteDiscardedCaches",
+        "/private/var/dirs_cleaner",
+        "/private/var/mobile/dirs_cleaner",
+        "/private/var/mobile/Library/Caches/com.apple.CacheDeleteAppContainerCaches.deathrow",
+        "/private/var/mobile/Library/Caches/com.apple.CacheDeleteAppContainerCaches.discardedCaches",
+        "/private/var/mobile/Library/Caches/com.apple.cache_delete/com.apple.CacheDeleteAppContainerCaches.discardedCaches",
+        "/private/var/MobileSoftwareUpdate",
+        "/private/var/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdate",
+        "/private/var/mobile/Library/AssetsV2/com_apple_MobileAsset_SoftwareUpdate",
+        "/private/var/installd/Library/Caches/com.apple.mobile.installd.staging",
+        "/private/var/jb/var/cache/apt/archives",
+        "/private/var/mobile/Library/Caches/GeoServices",
+        "/private/var/mobile/Library/Caches/com.apple.amsengagementd",
+        "/private/var/mobile/Library/Caches/com.apple.AppleMediaServices",
+        "/private/var/mobile/Library/Caches/com.apple.Photos",
+        "/private/var/mobile/Library/Caches/RedwoodMetal",
+        "/private/var/root/Library/Caches/com.apple.coresymbolicationd",
+        "/private/var/mobile/Library/Logs/CrashReporter",
+        "/private/var/mobile/Library/Logs/CrashReporter/Retired",
+        "/private/var/logs/CrashReporter",
+        "/private/var/db/sysdiagnose",
+        "/private/var/db/diagnostics",
+        "/private/var/db/diagnostics/timesync",
+        "/private/var/db/systemstats",
+        "/private/var/mobile/tmp",
+        "/private/var/containers",
+        "/private/var/mobile/Media",
+        "/private/var/jb",
+    };
+    for (size_t i = 0u; i < sizeof(kAuditDirs) / sizeof(kAuditDirs[0]); i++) {
+        struct stat st;
+        if (lstat(kAuditDirs[i], &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        uint64_t bytes = 0ULL;
+        uint32_t files = 0u;
+        hotd_dir_tree_bytes_samedev(kAuditDirs[i], st.st_dev, 0, &bytes, &files);
+        printf("VAR_AUDIT kib=%llu files=%u path=%s\n",
+            (unsigned long long)(bytes / 1024ULL), files, kAuditDirs[i]);
+    }
+    return 0;
+}
+
 #ifndef HOTD_HOST_TEST
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "--gc-var-audit") == 0) {
+        const char *mp = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : "/private/var";
+        return hotd_run_var_space_audit(mp);
+    }
     if (argc >= 2 && strcmp(argv[1], "--prune-gpu-caches") == 0) {
         struct hotd_cache_gc_stats st;
         const char *root = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : "/private/var/mobile/Library/Caches";
@@ -2419,6 +3068,33 @@ int main(int argc, char **argv)
         hotd_prune_coresymbolication_cache("/private/var/root/Library/Caches/com.apple.coresymbolicationd",
             32ULL * 1024ULL * 1024ULL, NULL);
         hotd_prune_crash_reports_dir("/private/var/mobile/Library/Logs/CrashReporter", 24u, NULL);
+        /* v57 Pass 9..12: Reclaim HFSX-stranded CacheDelete trash, dead OTA assets, installd temp.* orphans,
+         * oversized apt .deb / regeneratable system caches, retired/system crash logs, sysdiagnose & timesync. */
+        hotd_prune_dir_tree_contents_safe("/private/var/.CacheDeleteDiscardedCaches", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/dirs_cleaner", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/mobile/dirs_cleaner", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/mobile/Library/Caches/com.apple.CacheDeleteAppContainerCaches.deathrow", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/mobile/Library/Caches/com.apple.CacheDeleteAppContainerCaches.discardedCaches", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/mobile/Library/Caches/com.apple.cache_delete/com.apple.CacheDeleteAppContainerCaches.discardedCaches", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/MobileSoftwareUpdate", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/MobileAsset/AssetsV2/com_apple_MobileAsset_SoftwareUpdate", NULL);
+        hotd_prune_dir_tree_contents_safe("/private/var/mobile/Library/AssetsV2/com_apple_MobileAsset_SoftwareUpdate", NULL);
+        hotd_prune_installd_staging_orphans("/private/var/installd/Library/Caches/com.apple.mobile.installd.staging", NULL);
+        hotd_prune_deb_archives_watermark("/private/var/jb/var/cache/apt/archives",
+            32ULL * 1024ULL * 1024ULL, 16ULL * 1024ULL * 1024ULL, NULL);
+        hotd_prune_cache_tree_watermark("/private/var/mobile/Library/Caches/GeoServices",
+            64ULL * 1024ULL * 1024ULL, NULL);
+        hotd_prune_cache_tree_watermark("/private/var/mobile/Library/Caches/com.apple.amsengagementd",
+            32ULL * 1024ULL * 1024ULL, NULL);
+        hotd_prune_cache_tree_watermark("/private/var/mobile/Library/Caches/com.apple.AppleMediaServices",
+            32ULL * 1024ULL * 1024ULL, NULL);
+        hotd_prune_cache_tree_watermark("/private/var/mobile/Library/Caches/com.apple.Photos",
+            48ULL * 1024ULL * 1024ULL, NULL);
+        hotd_prune_crash_reports_dir("/private/var/mobile/Library/Logs/CrashReporter/Retired", 16u, NULL);
+        hotd_prune_crash_reports_dir("/private/var/logs/CrashReporter", 16u, NULL);
+        hotd_prune_sysdiagnose_archives("/private/var/db/sysdiagnose", 1u, NULL);
+        hotd_prune_timesync_dir("/private/var/db/diagnostics/timesync", 16u, NULL);
+        hotd_log_var_space_summary("/private/var");
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);

@@ -97,19 +97,53 @@ static bool rw_rewrite_heic_swift_string_core(uint64_t *pw0, uint64_t *pw1, rw_s
 }
 
 /*
- * v20 P0-3b: Suppress deterministic 4x30s ChronodWidgetExtensionWatchdog (0x3e9) loop
- * for HomeWidgetLockScreen (com.apple.Home.HomeWidget) when HomeKit/homed is offline.
- * Strictly exact-match only; leaves HomeWidget.Interactive, HomeEnergyWidgets, Home.app,
- * and all other 13 widgets 100% untouched. Opt-out: REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1.
+ * v20 P0-3b + v57 Watchdog-Loop Widget Guard:
+ * Suppress deterministic 4x30s ChronodWidgetExtensionWatchdog (0x3e9) loops in chronod
+ * for background widget extensions whose backing Apple-only cloud/SE/Watch stacks are
+ * unavailable on NX789J (verified in v56-all live tracev3):
+ *   - com.apple.Home.HomeWidget                     (v20: HomeKit/homed offline)
+ *   - com.apple.Health.Sleep.SleepWidgetExtension   (v57: 4x 0x3e9 + 13s/123.9% CPU burst)
+ *   - com.apple.Health.HealthBalanceWidgetExtension (v57: 4x 0x3e9 BalanceWidgetTimelineProvider)
+ *   - com.apple.Passbook.PassbookWidgets            (v57: 4x 0x3e9 pruned passd.library)
+ * Strictly exact-match inside chronod only; leaves Clock.app, mobiletimerd, WorldClockWidget,
+ * Health.app, other 4 Health widgets, HomeWidget.Interactive, HomeEnergyWidgets, Weather,
+ * Calendar, Photos, Maps, AppStore, Control Center, and all other 50 widgets 100% untouched.
+ * Opt-outs:
+ *   - REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1  (restores com.apple.Home.HomeWidget)
+ *   - REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS=1 (restores v57 Sleep/HealthBalance/Passbook widgets)
  */
 #define RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID "com.apple.Home.HomeWidget"
+#define RW_CHRONO_BLOCKED_SLEEP_WIDGET_BID "com.apple.Health.Sleep.SleepWidgetExtension"
+#define RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID "com.apple.Health.HealthBalanceWidgetExtension"
+#define RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID "com.apple.Passbook.PassbookWidgets"
+
+static inline __attribute__((unused)) const char *
+rw_chrono_match_blocked_widget_bundle_id_v57(const char *bundle_id, bool allow_home, bool allow_watchdog_widgets)
+{
+    if (!bundle_id) {
+        return NULL;
+    }
+    if (!allow_home && strcmp(bundle_id, RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID) == 0) {
+        return RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID;
+    }
+    if (!allow_watchdog_widgets) {
+        static const char *const kWatchdogWidgets[] = {
+            RW_CHRONO_BLOCKED_SLEEP_WIDGET_BID,
+            RW_CHRONO_BLOCKED_HEALTH_BAL_WIDGET_BID,
+            RW_CHRONO_BLOCKED_PASSBOOK_WIDGET_BID,
+        };
+        for (size_t i = 0; i < sizeof(kWatchdogWidgets) / sizeof(kWatchdogWidgets[0]); i++) {
+            if (strcmp(bundle_id, kWatchdogWidgets[i]) == 0) {
+                return kWatchdogWidgets[i];
+            }
+        }
+    }
+    return NULL;
+}
 
 static inline __attribute__((unused)) bool rw_chrono_should_block_widget_bundle_id(const char *bundle_id, bool allow_override)
 {
-    if (allow_override || !bundle_id) {
-        return false;
-    }
-    return strcmp(bundle_id, RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID) == 0;
+    return rw_chrono_match_blocked_widget_bundle_id_v57(bundle_id, allow_override, allow_override) != NULL;
 }
 
 #ifndef CHRONO26_HOST_TEST
@@ -137,6 +171,7 @@ static _Atomic bool g_hook_installed = false;
 static _Atomic bool g_ex_hooks_installed = false;
 static _Atomic uint32_t g_home_widget_blocked = 0;
 static bool g_allow_home_lockscreen = false;
+static bool g_allow_watchdog_widgets = false;
 static pthread_mutex_t g_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 
 __attribute__((used))
@@ -424,44 +459,48 @@ static const char *rw_chrono_nsstring_utf8(id str)
     return ((const char *(*)(id, SEL))objc_msgSend)(str, sel_utf8);
 }
 
-static bool rw_chrono_is_blocked_obj(id obj, int depth)
+static const char *rw_chrono_match_blocked_obj(id obj, int depth)
 {
-    if (!obj || depth > 2 || g_allow_home_lockscreen) return false;
+    if (!obj || depth > 2 || (g_allow_home_lockscreen && g_allow_watchdog_widgets)) return NULL;
     const char *direct = rw_chrono_nsstring_utf8(obj);
     if (direct) {
-        return rw_chrono_should_block_widget_bundle_id(direct, g_allow_home_lockscreen);
+        return rw_chrono_match_blocked_widget_bundle_id_v57(
+            direct, g_allow_home_lockscreen, g_allow_watchdog_widgets);
     }
     SEL sel_bid = sel_registerName("bundleIdentifier");
     if (rw_chrono_responds(obj, sel_bid)) {
         id bid = ((id (*)(id, SEL))objc_msgSend)(obj, sel_bid);
         const char *u = rw_chrono_nsstring_utf8(bid);
         if (u) {
-            return rw_chrono_should_block_widget_bundle_id(u, g_allow_home_lockscreen);
+            return rw_chrono_match_blocked_widget_bundle_id_v57(
+                u, g_allow_home_lockscreen, g_allow_watchdog_widgets);
         }
     }
     SEL sel_eid = sel_registerName("extensionIdentity");
     if (rw_chrono_responds(obj, sel_eid)) {
         id eid = ((id (*)(id, SEL))objc_msgSend)(obj, sel_eid);
-        if (eid && eid != obj && rw_chrono_is_blocked_obj(eid, depth + 1)) {
-            return true;
+        if (eid && eid != obj) {
+            const char *m = rw_chrono_match_blocked_obj(eid, depth + 1);
+            if (m) return m;
         }
     }
     SEL sel_ueid = sel_registerName("_extensionIdentity");
     if (rw_chrono_responds(obj, sel_ueid)) {
         id eid = ((id (*)(id, SEL))objc_msgSend)(obj, sel_ueid);
-        if (eid && eid != obj && rw_chrono_is_blocked_obj(eid, depth + 1)) {
-            return true;
+        if (eid && eid != obj) {
+            const char *m = rw_chrono_match_blocked_obj(eid, depth + 1);
+            if (m) return m;
         }
     }
-    return false;
+    return NULL;
 }
 
-static void rw_chrono_note_home_widget_blocked(const char *site)
+static void rw_chrono_note_widget_blocked(const char *site, const char *bid)
 {
     uint32_t n = atomic_fetch_add_explicit(&g_home_widget_blocked, 1u, memory_order_relaxed) + 1u;
-    if (n == 1u || n <= 5u || (n % 25u) == 0u) {
+    if (n <= 12u || (n % 25u) == 0u) {
         klog("[redwood26-chrono] suppressed %s at %s (count=%u)\n",
-             RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID, site ? site : "?", n);
+             bid ? bid : RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID, site ? site : "?", n);
     }
 }
 
@@ -479,7 +518,7 @@ static id rw_chrono_make_cancel_error(void)
 
 static id rw_chrono_filter_collection(id col, const char *site)
 {
-    if (!col || g_allow_home_lockscreen) return col;
+    if (!col || (g_allow_home_lockscreen && g_allow_watchdog_widgets)) return col;
     Class set_cls = objc_getClass("NSSet");
     Class arr_cls = objc_getClass("NSArray");
     SEL sel_kind = sel_registerName("isKindOfClass:");
@@ -499,11 +538,11 @@ static id rw_chrono_filter_collection(id col, const char *site)
     unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(items, sel_count);
     if (n == 0u) return col;
 
-    /* Fast path: 0 allocations whenever com.apple.Home.HomeWidget is absent. */
+    /* Fast path: 0 allocations whenever no blocked widget is present. */
     unsigned long blocked = 0u;
     for (unsigned long i = 0u; i < n; i++) {
         id item = ((id (*)(id, SEL, unsigned long))objc_msgSend)(items, sel_at, i);
-        if (rw_chrono_is_blocked_obj(item, 0)) {
+        if (rw_chrono_match_blocked_obj(item, 0) != NULL) {
             blocked++;
         }
     }
@@ -520,11 +559,13 @@ static id rw_chrono_filter_collection(id col, const char *site)
     SEL sel_add = sel_registerName("addObject:");
     for (unsigned long i = 0u; i < n; i++) {
         id item = ((id (*)(id, SEL, unsigned long))objc_msgSend)(items, sel_at, i);
-        if (item && !rw_chrono_is_blocked_obj(item, 0)) {
+        const char *mbid = item ? rw_chrono_match_blocked_obj(item, 0) : NULL;
+        if (mbid != NULL) {
+            rw_chrono_note_widget_blocked(site, mbid);
+        } else if (item) {
             ((void (*)(id, SEL, id))objc_msgSend)(mut, sel_add, item);
         }
     }
-    rw_chrono_note_home_widget_blocked(site);
     if (is_set) {
         Class mset_cls = objc_getClass("NSMutableSet");
         if (mset_cls != Nil) {
@@ -539,8 +580,9 @@ static id rw_chrono_filter_collection(id col, const char *site)
 
 static BOOL rw_hook_ex_query_matches(id self, SEL _cmd, id identity)
 {
-    if (rw_chrono_is_blocked_obj(identity, 0)) {
-        rw_chrono_note_home_widget_blocked("_EXQuery.matches:");
+    const char *mbid = rw_chrono_match_blocked_obj(identity, 0);
+    if (mbid != NULL) {
+        rw_chrono_note_widget_blocked("_EXQuery.matches:", mbid);
         return NO;
     }
     rw_ex_query_matches_fn orig = (rw_ex_query_matches_fn)__atomic_load_n(&g_orig_ex_query_matches, __ATOMIC_ACQUIRE);
@@ -577,8 +619,9 @@ static id rw_hook_ex_swift_qc_identities(id self, SEL _cmd)
 
 static id rw_hook_ex_proc_sync(id self, SEL _cmd, id config, id *out_err)
 {
-    if (rw_chrono_is_blocked_obj(config, 0)) {
-        rw_chrono_note_home_widget_blocked("_EXExtensionProcess.sync");
+    const char *mbid = rw_chrono_match_blocked_obj(config, 0);
+    if (mbid != NULL) {
+        rw_chrono_note_widget_blocked("_EXExtensionProcess.sync", mbid);
         if (out_err) {
             *out_err = rw_chrono_make_cancel_error();
         }
@@ -590,8 +633,9 @@ static id rw_hook_ex_proc_sync(id self, SEL _cmd, id config, id *out_err)
 
 static void rw_hook_ex_proc_async(id self, SEL _cmd, id config, void (^completion)(id, id))
 {
-    if (rw_chrono_is_blocked_obj(config, 0)) {
-        rw_chrono_note_home_widget_blocked("_EXExtensionProcess.async");
+    const char *mbid = rw_chrono_match_blocked_obj(config, 0);
+    if (mbid != NULL) {
+        rw_chrono_note_widget_blocked("_EXExtensionProcess.async", mbid);
         if (completion) {
             completion(nil, rw_chrono_make_cancel_error());
         }
@@ -645,7 +689,8 @@ static void try_hook_extensionfoundation(const struct mach_header *mh_raw, intpt
 {
     (void)mh_raw;
     (void)slide;
-    if (g_allow_home_lockscreen || atomic_load_explicit(&g_ex_hooks_installed, memory_order_acquire)) {
+    if ((g_allow_home_lockscreen && g_allow_watchdog_widgets) ||
+        atomic_load_explicit(&g_ex_hooks_installed, memory_order_acquire)) {
         return;
     }
     if (objc_getClass("_EXExtensionProcess") == Nil &&
@@ -692,8 +737,10 @@ static void try_hook_extensionfoundation(const struct mach_header *mh_raw, intpt
 
     if (hooked > 0u) {
         atomic_store_explicit(&g_ex_hooks_installed, true, memory_order_release);
-        klog("[redwood26-chrono] installed %u ExtensionFoundation guard hooks (target=%s)\n",
-             hooked, RW_CHRONO_BLOCKED_HOME_LOCKSCREEN_BID);
+        klog("[redwood26-chrono] installed %u ExtensionFoundation guard hooks (home=%s watchdog=%s)\n",
+             hooked,
+             g_allow_home_lockscreen ? "off" : "on",
+             g_allow_watchdog_widgets ? "off" : "on");
     }
     pthread_mutex_unlock(&g_hook_lock);
 }
@@ -707,12 +754,14 @@ static void redwood26_chrono_init(void)
     }
     const char *allow_env = getenv("REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN");
     g_allow_home_lockscreen = (allow_env != NULL && strcmp(allow_env, "1") == 0);
+    const char *allow_wd_env = getenv("REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS");
+    g_allow_watchdog_widgets = (allow_wd_env != NULL && strcmp(allow_wd_env, "1") == 0);
     cleanup_zero_byte_heic_temps();
     _dyld_register_func_for_add_image(try_hook_chronoservices);
-    if (!g_allow_home_lockscreen) {
+    if (!g_allow_home_lockscreen || !g_allow_watchdog_widgets) {
         _dyld_register_func_for_add_image(try_hook_extensionfoundation);
     } else {
-        klog("[redwood26-chrono] REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1; HomeWidgetLockScreen guard disabled\n");
+        klog("[redwood26-chrono] both REDWOOD_CHRONO_ALLOW_HOME_LOCKSCREEN=1 and REDWOOD_CHRONO_ALLOW_WATCHDOG_WIDGETS=1; widget guards disabled\n");
     }
 }
 
