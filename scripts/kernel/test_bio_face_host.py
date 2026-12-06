@@ -17,6 +17,7 @@ C_TEST = r"""
 #include <string.h>
 
 #include "redwood_bio_face.h"
+#include "redwood_bio_ui_geom.h"
 
 /* Deterministic synthetic face-like pattern (eyes, nose bridge, mouth, brow, cheek contour) */
 static void make_face(uint8_t *buf, size_t w, size_t h, int person_id, float gain, float bias, int dx, int dy) {
@@ -113,6 +114,44 @@ int main(void) {
     st.poses[0][0] += 0.1f;
     assert(rw_bio_store_validate(&st) == RW_BIO_FACE_ERR_CORRUPT);
 
+    /* 7. v38 Foreground UFP/Face Overlay Geometry & State Rules */
+    struct rw_bio_overlay_layout lay;
+    /* 7a. Native NX789J portrait @3x: 1216x2688 px -> 405.333x896 pt, UFP=(608,2024,r=120) */
+    rw_bio_compute_overlay_layout(405.333, 896.0, 3.0, 608.0, 2024.0, 120.0, true, &lay);
+    assert(lay.show_ring == true);
+    assert(fabs(lay.outer_corner_r - 42.0) < 0.01);
+    assert(fabs((lay.outer_ring.x + lay.outer_ring.w * 0.5) - (608.0 / 3.0)) < 0.05);
+    assert(fabs((lay.outer_ring.y + lay.outer_ring.h * 0.5) - (2024.0 / 3.0)) < 0.05);
+    assert(lay.inner_ring.w > 40.0 && lay.inner_ring.w < lay.outer_ring.w);
+    assert(lay.pill.y + lay.pill.h < lay.outer_ring.y);
+    assert(lay.pill.x >= 12.0 && lay.pill.x + lay.pill.w <= 405.333 - 11.9);
+
+    /* 7b. Landscape fallback stays cleanly in-bounds */
+    rw_bio_compute_overlay_layout(896.0, 405.333, 3.0, 608.0, 2024.0, 120.0, true, &lay);
+    assert(lay.show_ring == true);
+    assert(fabs((lay.outer_ring.x + lay.outer_ring.w * 0.5) - 448.0) < 0.05);
+    assert(lay.outer_ring.y >= 12.0 && lay.outer_ring.y + lay.outer_ring.h <= 405.333 - 11.9);
+
+    /* 7c. Face-only top pill below Dynamic Island (no ring) */
+    rw_bio_compute_overlay_layout(405.333, 896.0, 3.0, 608.0, 2024.0, 120.0, false, &lay);
+    assert(lay.show_ring == false && lay.outer_ring.w == 0.0);
+    assert(fabs(lay.pill.y - 66.0) < 0.05 && lay.pill.w >= 180.0);
+
+    /* 7d. Defensive invalid scale/zero-bounds clamping */
+    rw_bio_compute_overlay_layout(0.0, -10.0, 0.0, 0.0, 0.0, 0.0, true, &lay);
+    assert(lay.show_ring == true && lay.outer_ring.w >= 48.0 && lay.outer_ring.x >= 0.0);
+
+    /* 7e. State accents & captions */
+    struct rw_bio_rgba_d cw = rw_bio_state_accent_rgba(RW_BIO_UI_WAITING);
+    struct rw_bio_rgba_d cv = rw_bio_state_accent_rgba(RW_BIO_UI_VERIFIED);
+    struct rw_bio_rgba_d cd = rw_bio_state_accent_rgba(RW_BIO_UI_DENIED);
+    assert(cw.b > cw.r && cv.g > cv.r && cd.r > cd.g);
+    assert(strlen(rw_bio_state_caption_utf8(1, RW_BIO_UI_WAITING)) > 0);
+    assert(strlen(rw_bio_state_caption_utf8(2, RW_BIO_UI_WAITING)) > 0);
+    assert(strlen(rw_bio_state_caption_utf8(3, RW_BIO_UI_WAITING)) > 0);
+    assert(strcmp(rw_bio_state_caption_utf8(2, RW_BIO_UI_VERIFIED),
+                  rw_bio_state_caption_utf8(2, RW_BIO_UI_DENIED)) != 0);
+
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
     return 0;
@@ -120,7 +159,7 @@ int main(void) {
 """
 
 def main():
-    for fname in ("redwood_bio_face.h", "redwood_bio_cam.h", "redwood_bio_ctl.c", "inject_bio26.m"):
+    for fname in ("redwood_bio_face.h", "redwood_bio_cam.h", "redwood_bio_ui_geom.h", "redwood_bio_ctl.c", "inject_bio26.m"):
         p = HDR_DIR / fname
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF found in {p}"
@@ -130,6 +169,9 @@ def main():
     bio_m = (HDR_DIR / "inject_bio26.m").read_text(encoding="utf-8")
     assert "posix_spawn" not in bio_m, "inject_bio26.m must run in-process (no sandbox-blocked posix_spawn)"
     assert "rw_bio_verify_face_inproc" in bio_m
+    assert "#import <UIKit/" not in bio_m and "#import <QuartzCore/" not in bio_m, "inject_bio26.m must stay zero-UIKit-link"
+    assert "g_is_ui_proc" in bio_m and "setUserInteractionEnabled:" in bio_m
+    assert "UINotificationFeedbackGenerator" in bio_m and "rw_bio_compute_overlay_layout" in bio_m
 
     cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
     assert cc, "No C compiler found"
