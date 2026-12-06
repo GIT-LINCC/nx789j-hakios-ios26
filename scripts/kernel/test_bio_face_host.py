@@ -152,6 +152,27 @@ int main(void) {
     assert(strcmp(rw_bio_state_caption_utf8(2, RW_BIO_UI_VERIFIED),
                   rw_bio_state_caption_utf8(2, RW_BIO_UI_DENIED)) != 0);
 
+    /* 8. v39 HTTP/1.x loopback sapd response parser (ASan+UBSan OOB-safe) */
+    uint8_t http_ok[600];
+    const char *hdr = "HTTP/1.0 200 OK\r\nContent-Length: 501\r\n\r\n";
+    size_t hlen = strlen(hdr);
+    memcpy(http_ok, hdr, hlen);
+    memset(http_ok + hlen, 0xA5, 501);
+    int code = 0;
+    size_t blen = 0;
+    assert(rw_bio_parse_http_sig_resp(http_ok, hlen + 501, &code, &blen) == true);
+    assert(code == 200 && blen == 501u);
+
+    const char *http_503 = "HTTP/1.1 503 Service Unavailable\r\n\r\nerr";
+    assert(rw_bio_parse_http_sig_resp((const uint8_t *)http_503, strlen(http_503), &code, &blen) == true);
+    assert(code == 503 && blen == 3u);
+
+    const char *trunc = "HTTP/1.0 200 OK\r\nNoTerminator";
+    assert(rw_bio_parse_http_sig_resp((const uint8_t *)trunc, strlen(trunc), &code, &blen) == false);
+    const char *bad_code = "HTTP/1.0 ABC OK\r\n\r\n";
+    assert(rw_bio_parse_http_sig_resp((const uint8_t *)bad_code, strlen(bad_code), &code, &blen) == false);
+    assert(rw_bio_parse_http_sig_resp(NULL, 0, &code, &blen) == false);
+
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
     return 0;
@@ -172,6 +193,8 @@ def main():
     assert "#import <UIKit/" not in bio_m and "#import <QuartzCore/" not in bio_m, "inject_bio26.m must stay zero-UIKit-link"
     assert "g_is_ui_proc" in bio_m and "setUserInteractionEnabled:" in bio_m
     assert "UINotificationFeedbackGenerator" in bio_m and "rw_bio_compute_overlay_layout" in bio_m
+    ctl_c = (HDR_DIR / "redwood_bio_ctl.c").read_text(encoding="utf-8")
+    assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
 
     cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
     assert cc, "No C compiler found"

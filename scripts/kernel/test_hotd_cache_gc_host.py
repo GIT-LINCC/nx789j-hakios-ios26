@@ -160,6 +160,45 @@ int main(void) {
     assert(st.kept_runtime_dirs == 1u && st.pruned_runtime_dirs == 0u &&
            st.pruned_legacy_shared == 0u && st.freed_bytes == 0ULL);
 
+    /* Pass 4: v39 Bounded log rotation (small no-op, oversized tail-preserve, symlink immunity) */
+    char small_log[320], big_log[320], sym_log[320];
+    snprintf(small_log, sizeof(small_log), "%s/small.log", base);
+    snprintf(big_log, sizeof(big_log), "%s/big.log", base);
+    snprintf(sym_log, sizeof(sym_log), "%s/sym.log", base);
+
+    write_dummy(small_log, 4096, 1700001000);
+    assert(hotd_rotate_oversized_log(small_log, 16384ULL, 2048ULL) == false);
+    struct stat lst;
+    assert(lstat(small_log, &lst) == 0 && lst.st_size == 4096);
+
+    int bfd = open(big_log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(bfd >= 0);
+    for (int blk = 0; blk < 32; blk++) {
+        uint8_t page[1024];
+        memset(page, (uint8_t)(0x20 + blk), sizeof(page));
+        assert(write(bfd, page, sizeof(page)) == (ssize_t)sizeof(page));
+    }
+    close(bfd);
+    /* Symlink pointing to oversized big_log MUST be ignored (big_log still 32 KiB) */
+    assert(symlink(big_log, sym_log) == 0);
+    assert(hotd_rotate_oversized_log(sym_log, 16384ULL, 4096ULL) == false);
+    assert(lstat(big_log, &lst) == 0 && lst.st_size == 32768);
+
+    /* Direct rotation of 32 KiB big_log -> retains exact last 4 KiB (blocks 28..31) */
+    assert(hotd_rotate_oversized_log(big_log, 16384ULL, 4096ULL) == true);
+    assert(lstat(big_log, &lst) == 0 && lst.st_size == 4096);
+    bfd = open(big_log, O_RDONLY);
+    assert(bfd >= 0);
+    uint8_t verify_buf[4096];
+    assert(read(bfd, verify_buf, sizeof(verify_buf)) == (ssize_t)sizeof(verify_buf));
+    close(bfd);
+    for (int i = 0; i < 4; i++) {
+        uint8_t expect = (uint8_t)(0x20 + 28 + i);
+        assert(verify_buf[i * 1024] == expect && verify_buf[i * 1024 + 1023] == expect);
+    }
+    /* Already rotated -> idempotent no-op */
+    assert(hotd_rotate_oversized_log(big_log, 16384ULL, 4096ULL) == false);
+
     /* Cleanup temp test root */
     (void)hotd_rm_tree_safe(base, 0, NULL, NULL, NULL);
     printf("HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS\n");

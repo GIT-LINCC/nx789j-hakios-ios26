@@ -8,6 +8,7 @@
 #define REDWOOD_BIO_UI_GEOM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define RW_BIO_UI_TAG            0x52574650L
@@ -158,6 +159,44 @@ rw_bio_state_caption_utf8(int mode_kind, enum rw_bio_ui_state st)
 		return "人脸或按压屏下指纹";
 	}
 	return "请按压屏下指纹";
+}
+
+/*
+ * Parse a raw HTTP/1.x response buffer from loopback sapd (/sign).
+ * Returns true if a complete header terminator ("\r\n\r\n") and numeric 3-digit
+ * status code were parsed without out-of-bounds access.
+ */
+static inline bool
+rw_bio_parse_http_sig_resp(const uint8_t *buf, size_t len, int *status_out, size_t *body_len_out)
+{
+	if (status_out != NULL) *status_out = 0;
+	if (body_len_out != NULL) *body_len_out = 0u;
+	if (buf == NULL || len < 16u) return false;
+	if (!(buf[0] == 'H' && buf[1] == 'T' && buf[2] == 'T' && buf[3] == 'P' && buf[4] == '/')) {
+		return false;
+	}
+
+	size_t sp = 0u;
+	while (sp < len && sp < 16u && buf[sp] != ' ') sp++;
+	if (sp + 4u > len || buf[sp] != ' ') return false;
+	uint8_t d0 = buf[sp + 1u], d1 = buf[sp + 2u], d2 = buf[sp + 3u];
+	if (d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9') return false;
+	int code = (int)(d0 - '0') * 100 + (int)(d1 - '0') * 10 + (int)(d2 - '0');
+
+	size_t hdr_end = 0u;
+	bool found = false;
+	for (size_t i = sp + 4u; i + 3u < len; i++) {
+		if (buf[i] == '\r' && buf[i + 1u] == '\n' && buf[i + 2u] == '\r' && buf[i + 3u] == '\n') {
+			hdr_end = i + 4u;
+			found = true;
+			break;
+		}
+	}
+	if (!found) return false;
+
+	if (status_out != NULL) *status_out = code;
+	if (body_len_out != NULL) *body_len_out = len - hdr_end;
+	return true;
 }
 
 #endif /* REDWOOD_BIO_UI_GEOM_H */

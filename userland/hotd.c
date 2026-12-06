@@ -1890,6 +1890,71 @@ void hotd_prune_stale_gpu_caches(const char *caches_root, struct hotd_cache_gc_s
     if (stats_out != NULL) *stats_out = st;
 }
 
+/* ========================================================================== *
+ * v39 Boot-Time Bounded Log Rotation (e.g. /private/var/sapd.log > 2 MiB)    *
+ * Retains the newest tail bytes in-place without temp-file disk spikes and   *
+ * strictly refuses symlinks / non-regular files via lstat + O_NOFOLLOW.      *
+ * ========================================================================== */
+#ifdef HOTD_HOST_TEST
+bool hotd_rotate_oversized_log(const char *path, uint64_t max_bytes, uint64_t keep_bytes);
+#else
+static
+#endif
+bool hotd_rotate_oversized_log(const char *path, uint64_t max_bytes, uint64_t keep_bytes)
+{
+    if (path == NULL || path[0] == '\0' || max_bytes == 0ULL || keep_bytes == 0ULL) return false;
+    if (keep_bytes > max_bytes) keep_bytes = max_bytes;
+    if (keep_bytes > 256ULL * 1024ULL) keep_bytes = 256ULL * 1024ULL;
+
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (st.st_size <= 0 || (uint64_t)st.st_size <= max_bytes) return false;
+
+    int fd = open(path, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) return false;
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) ||
+        fst.st_size <= 0 || (uint64_t)fst.st_size <= max_bytes) {
+        close(fd);
+        return false;
+    }
+
+    size_t keep = (size_t)keep_bytes;
+    uint8_t *buf = (uint8_t *)malloc(keep);
+    if (buf == NULL) {
+        close(fd);
+        return false;
+    }
+
+    off_t src_off = fst.st_size - (off_t)keep;
+    size_t got = 0;
+    while (got < keep) {
+        ssize_t r = pread(fd, buf + got, keep - got, src_off + (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+
+    bool ok = false;
+    if (got == keep) {
+        size_t put = 0;
+        while (put < keep) {
+            ssize_t w = pwrite(fd, buf + put, keep - put, (off_t)put);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            put += (size_t)w;
+        }
+        if (put == keep && ftruncate(fd, (off_t)keep) == 0) {
+            ok = true;
+            klog("hotd: log-rotate %s %llu -> %llu B\n",
+                path, (unsigned long long)fst.st_size, (unsigned long long)keep);
+        }
+    }
+    free(buf);
+    close(fd);
+    return ok;
+}
+
 #ifndef HOTD_HOST_TEST
 int main(int argc, char **argv)
 {
@@ -1913,8 +1978,9 @@ int main(int argc, char **argv)
         } else {
             klog("hotd: audio-clock[pre-launchd] incomplete; deferring swift-clock sentinel to daemon\n");
         }
-        /* Reclaim stale GPU runtime-* shader caches before launchd/SpringBoard start */
+        /* Reclaim stale GPU runtime-* shader caches & cap oversized sapd.log before launchd starts */
         hotd_prune_stale_gpu_caches("/private/var/mobile/Library/Caches", NULL);
+        (void)hotd_rotate_oversized_log("/private/var/sapd.log", 2ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL);
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);

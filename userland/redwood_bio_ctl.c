@@ -8,18 +8,23 @@
  *     CLI and mobile(501) AppStore/Passwords/Preferences processes can read/verify cleanly
  *     (NEVER touches Android /data/vendor/goodix/).
  */
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "redwood_bio_cam.h"
+#include "redwood_bio_ui_geom.h"
 
 #define RW_FP_DEV_PATH_LOCAL "/dev/redwood-fp"
 #define RW_FP_IOC_GET_CAPS   _IOR('F', 1, struct rw_fp_caps_local)
@@ -140,12 +145,168 @@ cmd_status(void)
 	return 0;
 }
 
+static bool
+probe_sapd_loopback(int *http_status_out, size_t *sig_bytes_out)
+{
+	if (http_status_out != NULL) *http_status_out = 0;
+	if (sig_bytes_out != NULL) *sig_bytes_out = 0u;
+
+	int sock = socket(AF_INET, SOCK_STREAM, 0);
+	if (sock < 0) return false;
+
+	struct timeval tv;
+	tv.tv_sec = 3;
+	tv.tv_usec = 0;
+	(void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons(8099);
+	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	if (connect(sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(sock);
+		return false;
+	}
+
+	static const char req[] =
+	    "POST /sign HTTP/1.0\r\n"
+	    "Host: 127.0.0.1:8099\r\n"
+	    "Content-Type: application/octet-stream\r\n"
+	    "Content-Length: 16\r\n"
+	    "Connection: close\r\n"
+	    "\r\n"
+	    "redwood-doc-ping";
+	size_t req_len = sizeof(req) - 1u;
+	size_t sent = 0u;
+	while (sent < req_len) {
+		ssize_t w = send(sock, req + sent, req_len - sent, 0);
+		if (w < 0 && errno == EINTR) continue;
+		if (w <= 0) {
+			close(sock);
+			return false;
+		}
+		sent += (size_t)w;
+	}
+
+	uint8_t resp[4096];
+	size_t total = 0u;
+	while (total < sizeof(resp)) {
+		ssize_t r = recv(sock, resp + total, sizeof(resp) - total, 0);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		total += (size_t)r;
+	}
+	close(sock);
+
+	int code = 0;
+	size_t blen = 0u;
+	if (!rw_bio_parse_http_sig_resp(resp, total, &code, &blen)) {
+		return false;
+	}
+	if (http_status_out != NULL) *http_status_out = code;
+	if (sig_bytes_out != NULL) *sig_bytes_out = blen;
+	return (code == 200 && blen >= 64u);
+}
+
+static int
+cmd_doctor(void)
+{
+	int warnings = 0;
+
+	int http_code = 0;
+	size_t sig_len = 0u;
+	bool sap_ok = probe_sapd_loopback(&http_code, &sig_len);
+	printf("sapd_live: %s (http=%d sig=%zu B)\n", sap_ok ? "PASS" : "FAIL", http_code, sig_len);
+	if (!sap_ok) warnings++;
+
+	char sf[64] = "143465-19,29 (default)";
+	int sfd = open("/private/var/hakios_sapd/storefront.txt", O_RDONLY);
+	if (sfd >= 0) {
+		ssize_t n = read(sfd, sf, sizeof(sf) - 1u);
+		close(sfd);
+		if (n > 0) {
+			sf[n] = '\0';
+			sf[strcspn(sf, "\r\n \t")] = '\0';
+		}
+	}
+	printf("storefront: %s\n", sf);
+
+	bool sub_ok = (access("/var/jb/usr/lib/libsubstrate.dylib", R_OK) == 0);
+	printf("akd_kc_substrate: %s (/var/jb/usr/lib/libsubstrate.dylib)\n", sub_ok ? "PASS" : "MISSING");
+	if (!sub_ok) warnings++;
+
+	bool ic_store = false, ic_bio = false, ic_safe = true;
+	int ifd = open("/redwood/etc/inject.conf", O_RDONLY);
+	if (ifd >= 0) {
+		char ic[4096];
+		ssize_t n = read(ifd, ic, sizeof(ic) - 1u);
+		close(ifd);
+		if (n > 0) {
+			ic[n] = '\0';
+			ic_store = (strstr(ic, "libredwood26_store.dylib") != NULL &&
+			            strstr(ic, "itunesstored") != NULL &&
+			            strstr(ic, "storekitd") != NULL &&
+			            strstr(ic, "amsengagementd") != NULL);
+			const char *bio_p = strstr(ic, "libredwood26_bio.dylib");
+			if (bio_p != NULL) {
+				ic_bio = true;
+				const char *semi = strchr(bio_p, ';');
+				size_t blen = semi != NULL ? (size_t)(semi - bio_p) : strlen(bio_p);
+				char bio_seg[512];
+				if (blen >= sizeof(bio_seg)) blen = sizeof(bio_seg) - 1u;
+				memcpy(bio_seg, bio_p, blen);
+				bio_seg[blen] = '\0';
+				if (strstr(bio_seg, "Passbook") != NULL ||
+				    strstr(bio_seg, "passd") != NULL ||
+				    strstr(bio_seg, "SpringBoard") != NULL ||
+				    strstr(bio_seg, "securityd") != NULL) {
+					ic_safe = false;
+				}
+			}
+		}
+	}
+	printf("inject_conf: store=%s bio=%s bio_sep_isolated=%s\n",
+	    ic_store ? "OK" : "MISSING", ic_bio ? "OK" : "MISSING", ic_safe ? "YES" : "VIOLATION");
+	if (!ic_store || !ic_bio || !ic_safe) warnings++;
+
+	struct stat shm_st;
+	if (lstat("/private/var/tmp/cam3ad_m4.shm", &shm_st) == 0) {
+		printf("cam3ad_m4_shm: %lld B\n", (long long)shm_st.st_size);
+	} else {
+		printf("cam3ad_m4_shm: absent\n");
+	}
+
+	(void)cmd_status();
+	printf("REDWOOD_BIO_STORE_DOCTOR_%s warnings=%d\n", warnings == 0 ? "PASS" : "WARN", warnings);
+	return warnings == 0 ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
 	const char *cmd = argc >= 2 ? argv[1] : "status";
 	if (strcmp(cmd, "status") == 0) {
 		return cmd_status();
+	}
+	if (strcmp(cmd, "doctor") == 0) {
+		return cmd_doctor();
+	}
+	if (strcmp(cmd, "unlock-face") == 0) {
+		struct rw_bio_face_store st;
+		int lrc = rw_bio_load_store_file(&st);
+		if (lrc != RW_BIO_FACE_OK) {
+			printf("UNLOCK_FACE_NO_TEMPLATE rc=%d\n", lrc);
+			return 2;
+		}
+		st.failed_strikes = 0u;
+		st.locked_out = 0u;
+		int src = rw_bio_save_store_file(&st);
+		printf("UNLOCK_FACE_%s poses=%u strikes=0 locked=0 save_rc=%d\n",
+		    src == RW_BIO_FACE_OK ? "OK" : "FAIL", st.pose_count, src);
+		return src == RW_BIO_FACE_OK ? 0 : 3;
 	}
 	if (strcmp(cmd, "probe-front") == 0) {
 		int want = argc >= 3 ? atoi(argv[2]) : 3;
@@ -239,6 +400,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|probe-front|enroll-face|verify-face|clear-face|test-ufp|mode>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode>\n");
 	return 2;
 }
