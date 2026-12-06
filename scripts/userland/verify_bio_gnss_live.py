@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J Bio (Goodix F1/F2 + QTEE) & GNSS (Wave 6-7).
+"""Zero-write automated acceptance verifier for NX789J Bio (Goodix F1/F2 + QTEE) & GNSS (Wave 6-8).
 
 Strictly READ-ONLY: NEVER writes sysctls, NEVER mutates /private/var/hakios/bio/ or goodix/,
 NEVER touches Android /data/vendor/goodix/, NEVER touches LUN 5 (sdf) or Slot B, and NEVER
@@ -13,6 +13,7 @@ Consumes output from:
   - Optional `redwood_gnssd --diag-ro`
 
 Validates:
+  - Single-sample (`nx789j.bio_gnss.verify.v1`) & multi-sample soak (`nx789j.bio_gnss.series.v1`)
   - QTEE RO SMCCC capability invariants (probed=1, smcinvoke=0x32000600, shm_bridge=0x02000c1e,
     apploader_uid=0x7a, dma_max<=0xffffffff <4GiB, sep_apple_pay=0, balanced spi_clk refcount)
   - Phase F2 & UFP lockout invariants (boot-default OFF, /private/var/hakios/goodix/ isolation,
@@ -20,25 +21,32 @@ Validates:
   - GNSS QMI_LOC invariants (lun5_touched=0, efs=ram_shadow_ro, valid state machine, per-PID
     4-slot ring health, TTFF & WGS-84 coordinate/SV bounds, adaptive duty cycle, EKF ZUPT &
     covariance floor self-check)
-  - Cross-source parity across probe-qtee, fp-f2-status, hw.nx789j_fp_probe, and gnssd diag.
+  - Multi-sample soak invariants: monotonic counters, zero error/drop drift, sustained LUN5=0 &
+    SEP=0, indoor/outdoor adaptive duty transitions, zero spi_clk refcount leak
+  - Zero-dependency offline HTML5 (`--report-html`, inline SVG, XSS-escaped) & Markdown (`--report-md`).
 
 Modes:
-  --offline-fixture <all|boot-safe|qtee-ready|gps-fix|gps-indoor-lp|degraded-offline>
-  --stdin [--expect-profile PROFILE] [--json-out PATH]
-  --probe-qtee-file PATH / --fp-f2-file PATH / --gps-probe-file PATH [optional files]
-  --com7 COM7 [--hot-py PATH] [--timeout SEC] [--expect-profile PROFILE] [--json-out PATH]
+  --offline-fixture <all|boot-safe|qtee-ready|gps-fix|gps-indoor-lp|degraded-offline|
+                     series-all|series-boot-soak|series-outdoor-nav|series-indoor-outdoor|series-qtee-handoff>
+  --stdin [--expect-profile PROFILE] [--json-out PATH] [--report-html PATH] [--report-md PATH]
+  --files --probe-qtee-file ... --fp-f2-file ... --gps-probe-file ...
+  --series-file PATH | --series-stdin [--expect-series PROFILE]
+  --com7 COM7 [--com7-series N --interval-ms MS] [--hot-py PATH] [--timeout SEC]
 """
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 VERIFY_SCHEMA = "nx789j.bio_gnss.verify.v1"
+SERIES_SCHEMA = "nx789j.bio_gnss.series.v1"
 
 VALID_GPS_STATES = {
     "uninit",
@@ -60,6 +68,14 @@ VALID_PROFILES = (
     "gps-fix",
     "gps-indoor-lp",
     "degraded-offline",
+)
+
+VALID_SERIES_PROFILES = (
+    "any",
+    "series-boot-soak",
+    "series-outdoor-nav",
+    "series-indoor-outdoor",
+    "series-qtee-handoff",
 )
 
 EXPECTED_SMCINVOKE_ID = 0x32000600
@@ -916,39 +932,823 @@ def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int, op
     return proc.stdout
 
 
-def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeout_s: int) -> dict[str, Any]:
-    """Read-only live capture over COM7 for Coordinator's overnight post-flash harness."""
-    hot_py = _find_hot_py(hot_py_arg)
+def _capture_com7_once(hot_py: Path, port: str, timeout_s: int) -> dict[str, str | None]:
+    """Capture one strictly read-only snapshot over COM7."""
     qtee_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PROBE_QTEE_CMD, timeout_s)
     f2_out = _run_readonly_com7_cmd(hot_py, port, READONLY_FP_F2_STATUS_CMD, timeout_s)
     gps_out = _run_readonly_com7_cmd(hot_py, port, READONLY_GPS_PROBE_CMD, timeout_s)
     fp_out = _run_readonly_com7_cmd(hot_py, port, READONLY_FP_PROBE_CMD, timeout_s, optional=True)
     gnssd_out = _run_readonly_com7_cmd(hot_py, port, READONLY_GNSSD_DIAG_CMD, timeout_s, optional=True)
-    # Only pass gnssd_out if Wave 7 --diag-ro marker is present (Wave 6 binary ignores unknown arg).
     if "GNSSD_RO_DIAG:" not in gnssd_out:
         gnssd_out = ""
+    return {
+        "probe_qtee": qtee_out,
+        "fp_f2_status": f2_out,
+        "gps_probe": gps_out,
+        "fp_probe": fp_out or None,
+        "gnssd_diag": gnssd_out or None,
+    }
+
+
+def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeout_s: int) -> dict[str, Any]:
+    """Read-only live capture over COM7 for Coordinator's overnight post-flash harness."""
+    hot_py = _find_hot_py(hot_py_arg)
+    snap = _capture_com7_once(hot_py, port, timeout_s)
     return verify_capture(
-        qtee_out, f2_out, gps_out,
-        fp_probe_text=fp_out or None,
-        gnssd_diag_text=gnssd_out or None,
+        snap["probe_qtee"], snap["fp_f2_status"], snap["gps_probe"],
+        fp_probe_text=snap["fp_probe"],
+        gnssd_diag_text=snap["gnssd_diag"],
         expect_profile=expect_profile,
     )
 
 
+def run_com7_series(
+    port: str,
+    count: int,
+    interval_ms: int,
+    hot_py_arg: str | None,
+    expect_series: str,
+    timeout_s: int,
+) -> dict[str, Any]:
+    """Read-only multi-sample soak capture over COM7 (strict zero-write)."""
+    if not (2 <= count <= 120):
+        raise ValueError(f"--com7-series N must be in [2, 120], got {count}")
+    if not (100 <= interval_ms <= 60000):
+        raise ValueError(f"--interval-ms must be in [100, 60000], got {interval_ms}")
+    hot_py = _find_hot_py(hot_py_arg)
+    samples: list[dict[str, str | None]] = []
+    for idx in range(count):
+        if idx > 0:
+            time.sleep(interval_ms / 1000.0)
+        samples.append(_capture_com7_once(hot_py, port, timeout_s))
+    return verify_series(samples, expect_series=expect_series, interval_ms=interval_ms)
+
+
+# ============================================================================
+# Wave 8: Multi-Sample Readonly Soak Verification (`nx789j.bio_gnss.series.v1`)
+# ============================================================================
+
+RE_SAMPLE_SEP = re.compile(r"^\s*(?:---\s*SAMPLE(?:\s+\S+)?\s*---|===\s*SAMPLE(?:\s+\S+)?\s*===)\s*$", re.M)
+
+
+def _normalize_sample_item(item: Any) -> dict[str, str | None]:
+    if isinstance(item, str):
+        return extract_sections_from_stream(item)
+    if isinstance(item, dict):
+        if "raw" in item and isinstance(item["raw"], str):
+            return extract_sections_from_stream(item["raw"])
+        return {
+            "probe_qtee": item.get("probe_qtee"),
+            "fp_f2_status": item.get("fp_f2_status"),
+            "gps_probe": item.get("gps_probe"),
+            "fp_probe": item.get("fp_probe"),
+            "gnssd_diag": item.get("gnssd_diag"),
+        }
+    raise ValueError(f"Unsupported sample entry type: {type(item).__name__}")
+
+
+def parse_series_stream(text: str) -> list[dict[str, str | None]]:
+    """Parse JSON array, NDJSON, or `--- SAMPLE ---` delimited multi-sample capture stream."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+
+    # 1. JSON array or object containing {"samples": [...]}
+    if stripped.startswith("[") or stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, list):
+                return [_normalize_sample_item(x) for x in obj]
+            if isinstance(obj, dict) and isinstance(obj.get("samples"), list):
+                return [_normalize_sample_item(x) for x in obj["samples"]]
+        except json.JSONDecodeError:
+            pass
+
+        # 2. NDJSON (one JSON object per non-empty line)
+        nd_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        if nd_lines and all(ln.startswith("{") and ln.endswith("}") for ln in nd_lines):
+            return [_normalize_sample_item(json.loads(ln)) for ln in nd_lines]
+
+    # 3. `--- SAMPLE ---` / `=== SAMPLE ===` delimited text blocks
+    blocks = [b.strip() for b in RE_SAMPLE_SEP.split(stripped) if b.strip()]
+    if len(blocks) >= 2:
+        return [extract_sections_from_stream(b) for b in blocks]
+
+    # Fallback: single block (will cleanly fail sample_count >= 2 check)
+    return [extract_sections_from_stream(stripped)]
+
+
+def verify_series(
+    samples: list[dict[str, str | None]],
+    expect_series: str = "any",
+    interval_ms: int | None = None,
+) -> dict[str, Any]:
+    """Validate a multi-sample readonly Bio+GNSS soak capture (`nx789j.bio_gnss.series.v1`)."""
+    checks: list[dict[str, Any]] = []
+    timeline: list[dict[str, Any]] = []
+    duty_transitions: list[dict[str, Any]] = []
+
+    def add_check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    add_check("series_min_samples", len(samples) >= 2, f"sample_count={len(samples)} (need >=2)")
+    if len(samples) < 2:
+        return {
+            "schema": SERIES_SCHEMA,
+            "verdict": "FAIL",
+            "readonly": True,
+            "profile": expect_series,
+            "sample_count": len(samples),
+            "interval_ms": interval_ms,
+            "checks_passed": sum(1 for c in checks if c["ok"]),
+            "checks_failed": sum(1 for c in checks if not c["ok"]),
+            "summary": {
+                "lun5_safe": False,
+                "sep_isolated": False,
+                "android_goodix_isolated": False,
+                "qtee_f2_transport_ready": False,
+                "zero_spi_clk_leak": False,
+                "duty_transitions": 0,
+                "fix_delta": 0,
+            },
+            "duty_transitions": [],
+            "timeline": [],
+            "checks": checks,
+        }
+
+    per_sample_profile = "boot-safe" if expect_series == "series-boot-soak" else "any"
+    per_sample_results: list[dict[str, Any]] = []
+    all_samples_pass = True
+    failed_indices: list[int] = []
+
+    for idx, s in enumerate(samples):
+        r = verify_capture(
+            s.get("probe_qtee"),
+            s.get("fp_f2_status"),
+            s.get("gps_probe"),
+            fp_probe_text=s.get("fp_probe"),
+            gnssd_diag_text=s.get("gnssd_diag"),
+            expect_profile=per_sample_profile,
+        )
+        per_sample_results.append(r)
+        if r["verdict"] != "PASS":
+            all_samples_pass = False
+            failed_indices.append(idx)
+
+        p = r.get("parsed", {})
+        gps = p.get("gps_probe") or {}
+        qtee = p.get("qtee_caps") or {}
+        f2 = p.get("fp_f2_status") or {}
+        gd = p.get("gnssd_diag") or {}
+        timeline.append({
+            "sample": idx,
+            "verdict": r["verdict"],
+            "gps_state": gps.get("state", "missing"),
+            "lun5_touched": gps.get("lun5_touched"),
+            "fix_valid": gps.get("fix_valid"),
+            "fix_ind": gps.get("fix_ind"),
+            "ttff_ms": gps.get("ttff_ms"),
+            "rx_ok": gps.get("rx_ok"),
+            "rx_bad": gps.get("rx_bad"),
+            "tx_ok": gps.get("tx_ok"),
+            "tx_err": gps.get("tx_err"),
+            "xto": gps.get("xtra_timeout_cnt"),
+            "hor_unc_mm": gps.get("hor_unc_mm"),
+            "snr_mdb": gps.get("max_snr_mdb"),
+            "duty_interval_ms": gps.get("duty_interval_ms"),
+            "duty_accuracy": gps.get("duty_accuracy"),
+            "ring_active_readers": gps.get("ring_active_readers"),
+            "ring_drops": gps.get("ring_drops"),
+            "sep_apple_pay": qtee.get("sep_apple_pay"),
+            "qtee_ready": r["summary"]["qtee_f2_transport_ready"],
+            "spi_clk_ref": qtee.get("spi_clk_ref"),
+            "spi_clk_en": qtee.get("spi_clk_en"),
+            "spi_clk_dis": qtee.get("spi_clk_dis"),
+            "fp_f2_optin": f2.get("optin"),
+            "store": f2.get("store"),
+            "verifies": f2.get("verifies"),
+            "hbm_timeouts": f2.get("hbm_timeouts"),
+            "ekf_zupt_ok": gd.get("ekf_zupt_ok"),
+        })
+
+    add_check("series_all_samples_pass", all_samples_pass,
+              f"{len(samples) - len(failed_indices)}/{len(samples)} PASS"
+              + ("" if not failed_indices else f" (failed indices={failed_indices})"))
+
+    # Sustained hardware redlines across 100% of samples
+    lun5_all_zero = all(r["summary"]["lun5_safe"] for r in per_sample_results)
+    sep_all_zero = all(r["summary"]["sep_isolated"] for r in per_sample_results)
+    store_all_iso = all(r["summary"]["android_goodix_isolated"] for r in per_sample_results)
+    add_check("series_sustained_lun5_zero", lun5_all_zero,
+              "lun5_touched=0 & efs=ram_shadow_ro across all samples" if lun5_all_zero else "LUN5 invariant violated")
+    add_check("series_sustained_sep_zero", sep_all_zero,
+              "sep_apple_pay=0 across all samples" if sep_all_zero else "SEP redline violated")
+    add_check("series_sustained_ios_store_isolated", store_all_iso,
+              "store=/private/var/hakios/goodix/ across all samples" if store_all_iso else "store isolation violated")
+
+    # Monotonic GNSS counters & zero error/drop drift
+    gps_list = [r.get("parsed", {}).get("gps_probe") for r in per_sample_results]
+    qtee_list = [r.get("parsed", {}).get("qtee_caps") for r in per_sample_results]
+    f2_list = [r.get("parsed", {}).get("fp_f2_status") for r in per_sample_results]
+
+    mono_gps_errs: list[str] = []
+    drift_errs: list[str] = []
+    duty_fix_errs: list[str] = []
+    fix_delta = 0
+
+    if all(g is not None for g in gps_list):
+        mono_keys = ("rx_ok", "tx_ok", "fix_valid", "fix_ind", "assist_utc", "xtra_parts_acked")
+        for i in range(len(gps_list) - 1):
+            g0, g1 = gps_list[i], gps_list[i + 1]
+            for k in mono_keys:
+                if g1[k] < g0[k]:
+                    mono_gps_errs.append(f"s{i}->s{i+1}:{k}({g0[k]}->{g1[k]})")
+            if g1["tx_err"] > g0["tx_err"]:
+                drift_errs.append(f"s{i}->s{i+1}:tx_err({g0['tx_err']}->{g1['tx_err']})")
+            if g1["xtra_timeout_cnt"] > g0["xtra_timeout_cnt"]:
+                drift_errs.append(f"s{i}->s{i+1}:xto({g0['xtra_timeout_cnt']}->{g1['xtra_timeout_cnt']})")
+        for i, g in enumerate(gps_list):
+            if g["rx_bad"] > 0:
+                drift_errs.append(f"s{i}:rx_bad={g['rx_bad']}")
+            if g.get("ring_drops", 0) > 0:
+                drift_errs.append(f"s{i}:ring_drops={g['ring_drops']}")
+            if g["state"] == "fix_acquired" and "duty_interval_ms" in g:
+                if g["duty_interval_ms"] > 1000 or g["duty_accuracy"] != 3:
+                    duty_fix_errs.append(
+                        f"s{i}:fix_acquired_stuck_duty=({g['duty_interval_ms']}ms,acc={g['duty_accuracy']})"
+                    )
+        fix_delta = gps_list[-1]["fix_valid"] - gps_list[0]["fix_valid"]
+
+        # Record adaptive duty transitions
+        prev_duty: tuple[int, int] | None = None
+        for i, g in enumerate(gps_list):
+            if "duty_interval_ms" in g and "duty_accuracy" in g:
+                cur_duty = (g["duty_interval_ms"], g["duty_accuracy"])
+                if prev_duty is not None and cur_duty != prev_duty:
+                    duty_transitions.append({
+                        "sample": i,
+                        "from": {"interval_ms": prev_duty[0], "acc": prev_duty[1]},
+                        "to": {"interval_ms": cur_duty[0], "acc": cur_duty[1]},
+                        "state": g["state"],
+                    })
+                prev_duty = cur_duty
+
+    add_check("series_monotonic_gnss_counters", len(mono_gps_errs) == 0 and all(g is not None for g in gps_list),
+              "all GNSS counters monotonic" if not mono_gps_errs else ", ".join(mono_gps_errs))
+    add_check("series_zero_gnss_error_and_drop_drift", len(drift_errs) == 0 and all(g is not None for g in gps_list),
+              "rx_bad=0, tx_err/xto stable, ring_drops=0" if not drift_errs else ", ".join(drift_errs))
+    add_check("series_fix_restores_high_accuracy_duty", len(duty_fix_errs) == 0,
+              "fix_acquired always uses <=1000ms HIGH accuracy" if not duty_fix_errs else ", ".join(duty_fix_errs))
+
+    # Monotonic Bio/QTEE counters, capability stability & zero spi_clk leak
+    bio_mono_errs: list[str] = []
+    qtee_stab_errs: list[str] = []
+    zero_spi_leak = False
+
+    if all(q is not None for q in qtee_list):
+        q0 = qtee_list[0]
+        for i in range(len(qtee_list) - 1):
+            qa, qb = qtee_list[i], qtee_list[i + 1]
+            if qb["spi_clk_en"] < qa["spi_clk_en"]:
+                bio_mono_errs.append(f"s{i}->s{i+1}:spi_clk_en({qa['spi_clk_en']}->{qb['spi_clk_en']})")
+            if qb["spi_clk_dis"] < qa["spi_clk_dis"]:
+                bio_mono_errs.append(f"s{i}->s{i+1}:spi_clk_dis({qa['spi_clk_dis']}->{qb['spi_clk_dis']})")
+        for i, q in enumerate(qtee_list[1:], start=1):
+            for k in ("smcinvoke_avail", "shm_bridge_avail", "apploader_uid", "dma_max_phys"):
+                if q[k] != q0[k]:
+                    qtee_stab_errs.append(f"s{i}:{k}({q0[k]}->{q[k]})")
+        zero_spi_leak = (
+            all(q["spi_clk_ref"] == (q["spi_clk_en"] - q["spi_clk_dis"]) for q in qtee_list)
+            and qtee_list[-1]["spi_clk_ref"] == 0
+        )
+
+    hbm_to_bounded = True
+    if all(f is not None and "verifies" in f and "hbm_timeouts" in f for f in f2_list):
+        for i in range(len(f2_list) - 1):
+            if f2_list[i + 1]["verifies"] < f2_list[i]["verifies"]:
+                bio_mono_errs.append(f"s{i}->s{i+1}:verifies({f2_list[i]['verifies']}->{f2_list[i+1]['verifies']})")
+        hbm_delta = f2_list[-1]["hbm_timeouts"] - f2_list[0]["hbm_timeouts"]
+        max_hbm_delta = 0 if expect_series == "series-boot-soak" else 1
+        hbm_to_bounded = (0 <= hbm_delta <= max_hbm_delta)
+
+    add_check("series_monotonic_bio_counters", len(bio_mono_errs) == 0,
+              "spi_clk & verifies monotonic" if not bio_mono_errs else ", ".join(bio_mono_errs))
+    add_check("series_qtee_caps_stable", len(qtee_stab_errs) == 0 and all(q is not None for q in qtee_list),
+              "QTEE capability vector stable across soak" if not qtee_stab_errs else ", ".join(qtee_stab_errs))
+    add_check("series_zero_spi_clk_leak", zero_spi_leak,
+              f"final spi_clk_ref={qtee_list[-1]['spi_clk_ref'] if qtee_list[-1] else 'missing'}")
+    add_check("series_hbm_timeouts_bounded", hbm_to_bounded,
+              f"hbm_to_delta={f2_list[-1]['hbm_timeouts'] - f2_list[0]['hbm_timeouts']}" if all(f and "hbm_timeouts" in f for f in f2_list) else "n/a")
+
+    # Series profile-specific expectations
+    if expect_series == "series-boot-soak":
+        boot_ok = all(
+            f is not None and f.get("optin") == "off" and f.get("strikes") == 0 and f.get("locked") == 0
+            for f in f2_list
+        ) and all(q is not None and q["spi_clk_ref"] == 0 for q in qtee_list)
+        add_check("profile_series_boot_soak_clean", boot_ok, "boot-default OFF, zero strikes, zero spi_clk_ref")
+    elif expect_series == "series-outdoor-nav":
+        nav_ok = (
+            all(g is not None and g["state"] == "fix_acquired" and g["ttff_ms"] > 0 for g in gps_list)
+            and fix_delta > 0
+            and all(g is not None and g.get("duty_interval_ms", 1000) <= 1000 and g.get("duty_accuracy", 3) == 3 for g in gps_list)
+        )
+        add_check("profile_series_outdoor_nav_progress", nav_ok,
+                  f"fix_delta={fix_delta} states={[g['state'] if g else None for g in gps_list]}")
+    elif expect_series == "series-indoor-outdoor":
+        saw_lp = any(
+            g is not None and g.get("duty_interval_ms", 0) >= 5000 and g.get("duty_accuracy") == 1
+            for g in gps_list
+        )
+        recovered_hi = (
+            gps_list[-1] is not None
+            and gps_list[-1]["state"] == "fix_acquired"
+            and gps_list[-1]["fix_valid"] > 0
+            and gps_list[-1].get("duty_interval_ms", 0) <= 1000
+            and gps_list[-1].get("duty_accuracy") == 3
+        )
+        add_check("profile_series_indoor_to_outdoor_duty_recovery", saw_lp and recovered_hi and len(duty_transitions) >= 1,
+                  f"saw_lp={saw_lp} recovered_hi={recovered_hi} transitions={len(duty_transitions)}")
+    elif expect_series == "series-qtee-handoff":
+        q_ready_all = all(r["summary"]["qtee_f2_transport_ready"] for r in per_sample_results)
+        add_check("profile_series_qtee_handoff_ready", q_ready_all and zero_spi_leak,
+                  f"qtee_ready_all={q_ready_all} zero_spi_leak={zero_spi_leak}")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = sum(1 for c in checks if not c["ok"])
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
+        "readonly": True,
+        "profile": expect_series,
+        "sample_count": len(samples),
+        "interval_ms": interval_ms,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "summary": {
+            "lun5_safe": lun5_all_zero,
+            "sep_isolated": sep_all_zero,
+            "android_goodix_isolated": store_all_iso,
+            "qtee_f2_transport_ready": all(r["summary"]["qtee_f2_transport_ready"] for r in per_sample_results),
+            "zero_spi_clk_leak": zero_spi_leak,
+            "duty_transitions": len(duty_transitions),
+            "fix_delta": fix_delta,
+            "gps_state": timeline[-1]["gps_state"],
+        },
+        "duty_transitions": duty_transitions,
+        "timeline": timeline,
+        "checks": checks,
+    }
+
+
+def _make_series_fixture(series_profile: str) -> list[dict[str, str]]:
+    if series_profile == "series-boot-soak":
+        out = []
+        for k in range(3):
+            fx = _make_fixture("boot-safe")
+            fx["gps_probe"] = fx["gps_probe"].replace("rx=10/0 tx=10/0", f"rx={10 + k * 2}/0 tx={10 + k * 2}/0")
+            out.append(fx)
+        return out
+    if series_profile == "series-outdoor-nav":
+        out = []
+        for k in range(4):
+            fx = _make_fixture("gps-fix")
+            fx["gps_probe"] = (
+                fx["gps_probe"]
+                .replace("rx=120/0 tx=48/0", f"rx={120 + k * 8}/0 tx={48 + k * 2}/0")
+                .replace("fix=25/27", f"fix={25 + k * 3}/{27 + k * 3}")
+                .replace("u=3200mm", f"u={max(1800, 3200 - k * 350)}mm")
+                .replace("snr=41500mdb", f"snr={41500 + k * 600}mdb")
+            )
+            fx["gnssd_diag"] = fx["gnssd_diag"].replace("fix_cnt=25", f"fix_cnt={25 + k * 3}")
+            out.append(fx)
+        return out
+    if series_profile == "series-indoor-outdoor":
+        s0 = _make_fixture("gps-indoor-lp")
+        s1 = _make_fixture("gps-indoor-lp")
+        s1["gps_probe"] = s1["gps_probe"].replace("rx=22/0 tx=18/0 fix=0/4", "rx=26/0 tx=20/0 fix=0/5")
+        s2 = _make_fixture("gps-fix")
+        s2["probe_qtee"] = s0["probe_qtee"]
+        s2["fp_f2_status"] = s0["fp_f2_status"]
+        s2["fp_probe"] = s0["fp_probe"]
+        s2["gps_probe"] = s2["gps_probe"].replace("rx=120/0 tx=48/0 fix=25/27", "rx=34/0 tx=24/0 fix=2/6")
+        s2["gnssd_diag"] = s2["gnssd_diag"].replace("fix_cnt=25", "fix_cnt=2")
+        s3 = _make_fixture("gps-fix")
+        s3["probe_qtee"] = s0["probe_qtee"]
+        s3["fp_f2_status"] = s0["fp_f2_status"]
+        s3["fp_probe"] = s0["fp_probe"]
+        s3["gps_probe"] = s3["gps_probe"].replace("rx=120/0 tx=48/0 fix=25/27", "rx=42/0 tx=26/0 fix=6/10")
+        s3["gnssd_diag"] = s3["gnssd_diag"].replace("fix_cnt=25", "fix_cnt=6")
+        return [s0, s1, s2, s3]
+    if series_profile == "series-qtee-handoff":
+        out = []
+        for k in range(3):
+            fx = _make_fixture("qtee-ready")
+            clk = 2 + k * 2
+            fx["probe_qtee"] = fx["probe_qtee"].replace("spi_clk(ref=0,en=2,dis=2)", f"spi_clk(ref=0,en={clk},dis={clk})")
+            fx["fp_f2_status"] = (
+                fx["fp_f2_status"]
+                .replace("spi_clk(ref=0,en=2,dis=2)", f"spi_clk(ref=0,en={clk},dis={clk})")
+                .replace("verifies=4", f"verifies={4 + k}")
+            )
+            fx["fp_probe"] = fx["fp_probe"].replace("spi_clk=2/2", f"spi_clk={clk}/{clk}")
+            fx["gps_probe"] = fx["gps_probe"].replace("rx=12/0 tx=12/0", f"rx={12 + k * 2}/0 tx={12 + k * 2}/0")
+            out.append(fx)
+        return out
+    raise ValueError(f"Unknown series fixture profile: {series_profile}")
+
+
+def run_offline_series_suite(fixture: str) -> dict[str, Any]:
+    if fixture != "series-all":
+        samples = _make_series_fixture(fixture)
+        return verify_series(samples, expect_series=fixture, interval_ms=1000)
+
+    profiles = ("series-boot-soak", "series-outdoor-nav", "series-indoor-outdoor", "series-qtee-handoff")
+    results: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    sample_timeline: list[dict[str, Any]] = []
+
+    for prof in profiles:
+        samples = _make_series_fixture(prof)
+        res = verify_series(samples, expect_series=prof, interval_ms=1000)
+        results[prof] = {
+            "verdict": res["verdict"],
+            "sample_count": res["sample_count"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+            "duty_transitions": res["summary"]["duty_transitions"],
+            "fix_delta": res["summary"]["fix_delta"],
+        }
+        if prof == "series-indoor-outdoor":
+            sample_timeline = res["timeline"]
+        total_passed += res["checks_passed"]
+        total_failed += res["checks_failed"]
+        if res["verdict"] != "PASS":
+            all_ok = False
+
+    # 8 Negative series tamper guards: every mid-soak redline / drift breach MUST be CAUGHT!
+    neg_cases: list[tuple[str, list[dict[str, str]], str]] = []
+
+    n1 = _make_series_fixture("series-outdoor-nav")
+    n1[2]["gps_probe"] = n1[2]["gps_probe"].replace("lun5_touched=0", "lun5_touched=1")
+    neg_cases.append(("tamper_series_lun5_mid_soak", n1, "series-outdoor-nav"))
+
+    n2 = _make_series_fixture("series-qtee-handoff")
+    n2[1]["probe_qtee"] = n2[1]["probe_qtee"].replace("sep_apple_pay=0", "sep_apple_pay=1")
+    n2[1]["fp_f2_status"] = n2[1]["fp_f2_status"].replace("sep_apple_pay=0", "sep_apple_pay=1")
+    neg_cases.append(("tamper_series_sep_mid_soak", n2, "series-qtee-handoff"))
+
+    n3 = _make_series_fixture("series-outdoor-nav")
+    n3[2]["gps_probe"] = n3[2]["gps_probe"].replace("fix=31/33", "fix=20/33")
+    neg_cases.append(("tamper_series_counter_regression", n3, "series-outdoor-nav"))
+
+    n4 = _make_series_fixture("series-outdoor-nav")
+    n4[3]["gps_probe"] = n4[3]["gps_probe"].replace("rx=144/0", "rx=144/2")
+    neg_cases.append(("tamper_series_rx_bad_drift", n4, "series-outdoor-nav"))
+
+    n5 = _make_series_fixture("series-qtee-handoff")
+    n5[2]["probe_qtee"] = n5[2]["probe_qtee"].replace("spi_clk(ref=0,en=6,dis=6)", "spi_clk(ref=1,en=7,dis=6)")
+    n5[2]["fp_f2_status"] = n5[2]["fp_f2_status"].replace("spi_clk(ref=0,en=6,dis=6)", "spi_clk(ref=1,en=7,dis=6)")
+    neg_cases.append(("tamper_series_spi_clk_leak", n5, "series-qtee-handoff"))
+
+    n6 = _make_series_fixture("series-outdoor-nav")
+    for s in n6[1:]:
+        s["gps_probe"] = re.sub(r"fix=\d+/\d+", "fix=25/27", s["gps_probe"])
+    neg_cases.append(("tamper_series_stuck_outdoor_nav", n6, "series-outdoor-nav"))
+
+    n7 = _make_series_fixture("series-indoor-outdoor")
+    n7[2]["gps_probe"] = n7[2]["gps_probe"].replace("duty=(1000ms,acc=3)", "duty=(5000ms,acc=1)")
+    n7[3]["gps_probe"] = n7[3]["gps_probe"].replace("duty=(1000ms,acc=3)", "duty=(5000ms,acc=1)")
+    neg_cases.append(("tamper_series_no_duty_recovery", n7, "series-indoor-outdoor"))
+
+    n8 = _make_series_fixture("series-outdoor-nav")
+    n8[2]["gps_probe"] = n8[2]["gps_probe"].replace("ring(r=2/4,drop=0)", "ring(r=2/4,drop=3)")
+    neg_cases.append(("tamper_series_ring_drop_surge", n8, "series-outdoor-nav"))
+
+    neg_results: dict[str, str] = {}
+    for name, samples, prof in neg_cases:
+        r = verify_series(samples, expect_series=prof, interval_ms=1000)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-series-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "profiles": results,
+        "negative_guards": neg_results,
+        "timeline": sample_timeline,
+    }
+
+
+# ============================================================================
+# Wave 8: Zero-Dependency Offline HTML5 & Markdown Diagnostic Dashboards
+# ============================================================================
+
+def _he(v: Any) -> str:
+    return html.escape("" if v is None else str(v), quote=True)
+
+
+def _svg_sparkline(
+    values: list[float],
+    title: str,
+    unit: str,
+    stroke: str = "#38bdf8",
+    width: int = 300,
+    height: int = 72,
+) -> str:
+    clean = [float(v) for v in values if v is not None]
+    if not clean:
+        return (
+            f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" '
+            f'aria-label="{_he(title)}"><rect width="{width}" height="{height}" rx="6" fill="#0f172a"/>'
+            f'<text x="12" y="40" fill="#94a3b8" font-size="11">{_he(title)}: no data</text></svg>'
+        )
+    lo = min(clean)
+    hi = max(clean)
+    span = (hi - lo) if hi > lo else 1.0
+    pad_x, pad_y = 14.0, 18.0
+    plot_w = width - 2 * pad_x
+    plot_h = height - pad_y - 14.0
+    pts: list[str] = []
+    circles: list[str] = []
+    for i, val in enumerate(clean):
+        x = pad_x + (plot_w * i / max(1, len(clean) - 1)) if len(clean) > 1 else width / 2.0
+        y = pad_y + plot_h * (1.0 - (val - lo) / span)
+        pts.append(f"{x:.1f},{y:.1f}")
+        circles.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.6" fill="{_he(stroke)}"/>')
+    label = f"{title} ({clean[0]:.0f} -> {clean[-1]:.0f} {unit})"
+    return (
+        f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" '
+        f'aria-label="{_he(title)}">'
+        f'<rect width="{width}" height="{height}" rx="6" fill="#0f172a" stroke="#1e293b"/>'
+        f'<text x="10" y="13" fill="#cbd5e1" font-size="10.5" font-family="monospace">{_he(label)}</text>'
+        f'<polyline fill="none" stroke="{_he(stroke)}" stroke-width="2" points="{" ".join(pts)}"/>'
+        f'{"".join(circles)}</svg>'
+    )
+
+
+def render_html_report(verdict: dict[str, Any]) -> str:
+    """Render a zero-dependency, XSS-safe, pure-LF single-file HTML5 diagnostic dashboard."""
+    is_pass = verdict.get("verdict") == "PASS"
+    badge_cls = "ok" if is_pass else "fail"
+    schema = verdict.get("schema", VERIFY_SCHEMA)
+    profile = verdict.get("profile") or verdict.get("mode") or "any"
+    summary = verdict.get("summary") or {}
+    timeline = verdict.get("timeline") or []
+    checks = verdict.get("checks") or []
+    profiles_map = verdict.get("profiles") or {}
+    neg_guards = verdict.get("negative_guards") or {}
+
+    kpis = [
+        ("Verdict", verdict.get("verdict", "FAIL"), badge_cls),
+        ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
+         "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
+        ("LUN 5 Safe", "YES (RO)" if summary.get("lun5_safe", is_pass) else "VIOLATION",
+         "ok" if summary.get("lun5_safe", is_pass) else "fail"),
+        ("SEP / Apple Pay", "ISOLATED (0)" if summary.get("sep_isolated", is_pass) else "VIOLATION",
+         "ok" if summary.get("sep_isolated", is_pass) else "fail"),
+        ("QTEE F2 Transport", "READY" if summary.get("qtee_f2_transport_ready") else "GATED OFF",
+         "ok" if summary.get("qtee_f2_transport_ready") else "warn"),
+        ("GPS State", summary.get("gps_state", "suite"), "info"),
+    ]
+    kpi_html = "".join(
+        f'<div class="card {cls}"><div class="k">{_he(k)}</div><div class="v">{_he(v)}</div></div>'
+        for k, v, cls in kpis
+    )
+
+    sections: list[str] = []
+
+    if verdict.get("error"):
+        sections.append(f'<section><h2>Runtime Error</h2><pre class="err">{_he(verdict["error"])}</pre></section>')
+
+    if timeline:
+        fixes = [float(t["fix_valid"]) for t in timeline if t.get("fix_valid") is not None]
+        snrs = [float(t["snr_mdb"]) / 1000.0 for t in timeline if t.get("snr_mdb") is not None]
+        duties = [float(t["duty_interval_ms"]) for t in timeline if t.get("duty_interval_ms") is not None]
+        svg_strip = (
+            '<div class="svgs">'
+            + _svg_sparkline(fixes, "GNSS Valid Fixes", "fixes", "#22c55e")
+            + _svg_sparkline(snrs, "Peak C/N0 SNR", "dB-Hz", "#38bdf8")
+            + _svg_sparkline(duties, "Adaptive MPSS Duty", "ms", "#f59e0b")
+            + "</div>"
+        )
+        rows = []
+        for t in timeline:
+            duty_s = f"{t['duty_interval_ms']}ms/a{t['duty_accuracy']}" if t.get("duty_interval_ms") is not None else "n/a"
+            ring_s = f"{t['ring_active_readers']}/4 (d={t['ring_drops']})" if t.get("ring_active_readers") is not None else "n/a"
+            row_cls = "ok" if t.get("verdict") == "PASS" else "fail"
+            rows.append(
+                f"<tr><td>{_he(t.get('sample'))}</td>"
+                f'<td class="{row_cls}">{_he(t.get("verdict"))}</td>'
+                f"<td>{_he(t.get('gps_state'))}</td>"
+                f"<td>{_he(t.get('fix_valid'))}/{_he(t.get('fix_ind'))}</td>"
+                f"<td>{_he(t.get('ttff_ms'))}ms</td>"
+                f"<td>{_he(duty_s)}</td>"
+                f"<td>{_he(ring_s)}</td>"
+                f"<td>{_he(t.get('snr_mdb'))}</td>"
+                f"<td>{_he(t.get('spi_clk_ref'))}</td>"
+                f"<td>{_he(t.get('lun5_touched'))}</td>"
+                f"<td>{_he(t.get('sep_apple_pay'))}</td></tr>"
+            )
+        sections.append(
+            "<section><h2>Multi-Sample Soak Timeline</h2>"
+            + svg_strip
+            + "<table><thead><tr><th>#</th><th>Verdict</th><th>GPS State</th><th>Fix</th>"
+            + "<th>TTFF</th><th>Duty</th><th>Ring</th><th>SNR(mdb)</th><th>SPI Ref</th>"
+            + "<th>LUN5</th><th>SEP</th></tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table></section>"
+        )
+
+    if profiles_map:
+        prows = []
+        for pname, pinfo in profiles_map.items():
+            pcls = "ok" if pinfo.get("verdict") == "PASS" else "fail"
+            prows.append(
+                f"<tr><td>{_he(pname)}</td>"
+                f'<td class="{pcls}">{_he(pinfo.get("verdict"))}</td>'
+                f"<td>{_he(pinfo.get('checks_passed'))}</td>"
+                f"<td>{_he(pinfo.get('checks_failed'))}</td>"
+                f"<td>{_he(json.dumps({k: v for k, v in pinfo.items() if k not in ('verdict', 'checks_passed', 'checks_failed')}, sort_keys=True))}</td></tr>"
+            )
+        sections.append(
+            "<section><h2>Profile Results</h2>"
+            "<table><thead><tr><th>Profile</th><th>Verdict</th><th>Passed</th><th>Failed</th><th>Details</th></tr></thead>"
+            f"<tbody>{''.join(prows)}</tbody></table></section>"
+        )
+
+    if neg_guards:
+        nrows = "".join(
+            f'<tr><td>{_he(k)}</td><td class="{"ok" if v == "CAUGHT" else "fail"}">{_he(v)}</td></tr>'
+            for k, v in neg_guards.items()
+        )
+        sections.append(
+            "<section><h2>Negative Tamper Guards</h2>"
+            f"<table><thead><tr><th>Tamper Scenario</th><th>Outcome</th></tr></thead><tbody>{nrows}</tbody></table></section>"
+        )
+
+    if checks:
+        crows = "".join(
+            f'<tr><td>{_he(c.get("name"))}</td>'
+            f'<td class="{"ok" if c.get("ok") else "fail"}">{"PASS" if c.get("ok") else "FAIL"}</td>'
+            f'<td><code>{_he(c.get("detail"))}</code></td></tr>'
+            for c in checks
+        )
+        sections.append(
+            "<section><h2>Invariant Checks</h2>"
+            f"<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>{crows}</tbody></table></section>"
+        )
+
+    doc = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        f"<title>NX789J Bio &amp; GNSS Diagnostic Report ({_he(verdict.get('verdict'))})</title>\n"
+        "<style>\n"
+        "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#020617;color:#e2e8f0;margin:0;padding:20px;line-height:1.45}\n"
+        "header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1e293b;padding-bottom:12px;margin-bottom:18px}\n"
+        "h1{font-size:1.25rem;margin:0}h2{font-size:1rem;color:#94a3b8;margin:18px 0 8px}\n"
+        ".meta{font-family:monospace;font-size:.82rem;color:#94a3b8}\n"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:16px}\n"
+        ".card{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:10px 12px}\n"
+        ".card .k{font-size:.74rem;color:#94a3b8;text-transform:uppercase}.card .v{font-size:1rem;font-weight:700;margin-top:4px}\n"
+        ".ok{color:#4ade80}.fail{color:#f87171}.warn{color:#fbbf24}.info{color:#38bdf8}\n"
+        ".svgs{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:12px}\n"
+        "table{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;font-size:.84rem}\n"
+        "th,td{text-align:left;padding:6px 9px;border-bottom:1px solid #1e293b}th{background:#1e293b;color:#cbd5e1}\n"
+        "code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.8rem}\n"
+        ".err{background:#450a0a;border:1px solid #dc2626;padding:10px;border-radius:6px;color:#fecaca}\n"
+        "</style>\n</head>\n<body>\n"
+        f'<header><div><h1>NX789J Bio (QTEE/GF95xx) &amp; GNSS Readonly Acceptance</h1>'
+        f'<div class="meta">schema={_he(schema)} | profile={_he(profile)} | readonly=true</div></div>'
+        f'<div class="v {badge_cls}">{_he(verdict.get("verdict"))}</div></header>\n'
+        f'<div class="grid">{kpi_html}</div>\n'
+        f'{"".join(sections)}\n'
+        "</body>\n</html>\n"
+    )
+    return doc.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_markdown_report(verdict: dict[str, Any]) -> str:
+    """Render a concise pure-LF GitHub-Flavored Markdown diagnostic report."""
+    lines: list[str] = []
+    schema = verdict.get("schema", VERIFY_SCHEMA)
+    profile = verdict.get("profile") or verdict.get("mode") or "any"
+    summary = verdict.get("summary") or {}
+    lines.append(f"# NX789J Bio & GNSS Readonly Verification — **{verdict.get('verdict', 'FAIL')}**")
+    lines.append("")
+    lines.append(
+        f"- **Schema**: `{schema}` | **Profile**: `{profile}` | **Readonly**: `{verdict.get('readonly', True)}`"
+    )
+    lines.append(
+        f"- **Checks**: `{verdict.get('checks_passed', 0)}` passed, `{verdict.get('checks_failed', 0)}` failed"
+    )
+    if summary:
+        lines.append(
+            f"- **Safety**: `lun5_safe={summary.get('lun5_safe')}`, "
+            f"`sep_isolated={summary.get('sep_isolated')}`, "
+            f"`android_goodix_isolated={summary.get('android_goodix_isolated')}`, "
+            f"`qtee_f2_transport_ready={summary.get('qtee_f2_transport_ready')}`"
+        )
+    if verdict.get("error"):
+        lines.append(f"- **Error**: `{verdict['error']}`")
+
+    timeline = verdict.get("timeline") or []
+    if timeline:
+        lines.append("")
+        lines.append("## Multi-Sample Soak Timeline")
+        lines.append("| # | Verdict | GPS State | Fix | TTFF | Duty | Ring | SNR(mdb) | SPI Ref | LUN5 | SEP |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for t in timeline:
+            duty_s = f"{t['duty_interval_ms']}ms/a{t['duty_accuracy']}" if t.get("duty_interval_ms") is not None else "n/a"
+            ring_s = f"{t['ring_active_readers']}/4(d={t['ring_drops']})" if t.get("ring_active_readers") is not None else "n/a"
+            lines.append(
+                f"| {t.get('sample')} | {t.get('verdict')} | `{t.get('gps_state')}` | "
+                f"{t.get('fix_valid')}/{t.get('fix_ind')} | {t.get('ttff_ms')}ms | {duty_s} | "
+                f"{ring_s} | {t.get('snr_mdb')} | {t.get('spi_clk_ref')} | {t.get('lun5_touched')} | {t.get('sep_apple_pay')} |"
+            )
+
+    profiles_map = verdict.get("profiles") or {}
+    if profiles_map:
+        lines.append("")
+        lines.append("## Profile Results")
+        lines.append("| Profile | Verdict | Passed | Failed |")
+        lines.append("| --- | --- | --- | --- |")
+        for pname, pinfo in profiles_map.items():
+            lines.append(
+                f"| `{pname}` | **{pinfo.get('verdict')}** | {pinfo.get('checks_passed')} | {pinfo.get('checks_failed')} |"
+            )
+
+    neg_guards = verdict.get("negative_guards") or {}
+    if neg_guards:
+        lines.append("")
+        lines.append("## Negative Tamper Guards")
+        lines.append("| Scenario | Outcome |")
+        lines.append("| --- | --- |")
+        for k, v in neg_guards.items():
+            lines.append(f"| `{k}` | **{v}** |")
+
+    checks = verdict.get("checks") or []
+    if checks:
+        lines.append("")
+        lines.append("## Invariant Checks")
+        lines.append("| Check | Status | Detail |")
+        lines.append("| --- | --- | --- |")
+        for c in checks:
+            st = "PASS" if c.get("ok") else "FAIL"
+            det = str(c.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| `{c.get('name')}` | **{st}** | `{det}` |")
+
+    return ("\n".join(lines) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _write_reports(verdict: dict[str, Any], json_out: str | None, html_out: str | None, md_out: str | None) -> str:
+    out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
+    if json_out:
+        Path(json_out).write_text(out_s, encoding="utf-8", newline="\n")
+    if html_out:
+        Path(html_out).write_text(render_html_report(verdict), encoding="utf-8", newline="\n")
+    if md_out:
+        Path(md_out).write_text(render_markdown_report(verdict), encoding="utf-8", newline="\n")
+    return out_s
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live acceptance verifier (Wave 6-7)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak acceptance verifier (Wave 6-8)."
     )
-    src = ap.add_mutually_exclusive_group(required=True)
+    src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "boot-safe", "qtee-ready", "gps-fix", "gps-indoor-lp", "degraded-offline"),
-        help="Run deterministic offline fixture & negative tamper guard suite (host CI).",
+        choices=(
+            "all",
+            "boot-safe",
+            "qtee-ready",
+            "gps-fix",
+            "gps-indoor-lp",
+            "degraded-offline",
+            "series-all",
+            "series-boot-soak",
+            "series-outdoor-nav",
+            "series-indoor-outdoor",
+            "series-qtee-handoff",
+        ),
+        help="Run deterministic single-sample or multi-sample soak fixture suite (host CI).",
     )
     src.add_argument(
         "--stdin",
         action="store_true",
-        help="Read combined probe-qtee / fp-f2-status / hw.nx789j_gps_probe (+ optional fp/gnssd) from stdin.",
+        help="Read single combined probe-qtee / fp-f2-status / hw.nx789j_gps_probe (+ optional fp/gnssd) from stdin.",
     )
     src.add_argument(
         "--files",
@@ -956,29 +1756,61 @@ def main(argv: list[str] | None = None) -> int:
         help="Read individual captured text files (--probe-qtee-file, --fp-f2-file, --gps-probe-file).",
     )
     src.add_argument(
+        "--series-file",
+        help="Read multi-sample soak capture file (JSON array, NDJSON, or `--- SAMPLE ---` delimited text).",
+    )
+    src.add_argument(
+        "--series-stdin",
+        action="store_true",
+        help="Read multi-sample soak capture stream from stdin.",
+    )
+    src.add_argument(
         "--com7",
-        help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.",
+        help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification (combine with --com7-series N for soak).",
     )
 
+    ap.add_argument(
+        "--com7-series",
+        type=int,
+        help="Run N strictly read-only soak captures over --com7 PORT (or --port COM7) spaced by --interval-ms.",
+    )
+    ap.add_argument("--port", default="COM7", help="Serial port when using standalone --com7-series N (default: COM7).")
+    ap.add_argument("--interval-ms", type=int, default=1000, help="Interval in ms between soak captures (100..60000).")
     ap.add_argument("--probe-qtee-file", help="Captured `redwood_bio_ctl probe-qtee` output.")
     ap.add_argument("--fp-f2-file", help="Captured `redwood_bio_ctl fp-f2-status` output.")
     ap.add_argument("--gps-probe-file", help="Captured `sysctl -n hw.nx789j_gps_probe` output.")
     ap.add_argument("--fp-probe-file", help="Optional captured `sysctl -n hw.nx789j_fp_probe` output.")
     ap.add_argument("--gnssd-diag-file", help="Optional captured `redwood_gnssd --diag-ro` output.")
-    ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 mode).")
+    ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 / --com7-series mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
         default="any",
-        help="Expected operational profile to enforce.",
+        help="Expected operational profile for single-sample modes.",
+    )
+    ap.add_argument(
+        "--expect-series",
+        choices=VALID_SERIES_PROFILES,
+        default="any",
+        help="Expected soak profile for series modes.",
     )
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
+    ap.add_argument("--report-html", help="Optional path to write zero-dependency offline HTML5 dashboard.")
+    ap.add_argument("--report-md", help="Optional path to write pure-LF Markdown diagnostic report.")
     args = ap.parse_args(argv)
+
+    if not any((args.offline_fixture, args.stdin, args.files, args.series_file, args.series_stdin, args.com7, args.com7_series is not None)):
+        ap.error("one of --offline-fixture, --stdin, --files, --series-file, --series-stdin, --com7, --com7-series is required")
+    if args.com7_series is not None and any((args.offline_fixture, args.stdin, args.files, args.series_file, args.series_stdin)):
+        ap.error("--com7-series may only be used standalone or paired with --com7 PORT")
 
     try:
         if args.offline_fixture:
-            verdict = run_offline_suite(args.offline_fixture)
+            if args.offline_fixture.startswith("series-"):
+                verdict = run_offline_series_suite(args.offline_fixture)
+            else:
+                verdict = run_offline_suite(args.offline_fixture)
         elif args.stdin:
             sec = extract_sections_from_stream(sys.stdin.read())
             qtee_txt = Path(args.probe_qtee_file).read_text(encoding="utf-8") if args.probe_qtee_file else sec["probe_qtee"]
@@ -994,24 +1826,29 @@ def main(argv: list[str] | None = None) -> int:
             fp_txt = Path(args.fp_probe_file).read_text(encoding="utf-8") if args.fp_probe_file else None
             gn_txt = Path(args.gnssd_diag_file).read_text(encoding="utf-8") if args.gnssd_diag_file else None
             verdict = verify_capture(qtee_txt, f2_txt, gps_txt, fp_txt, gn_txt, expect_profile=args.expect_profile)
+        elif args.series_file:
+            samples = parse_series_stream(Path(args.series_file).read_text(encoding="utf-8"))
+            verdict = verify_series(samples, expect_series=args.expect_series, interval_ms=args.interval_ms)
+        elif args.series_stdin:
+            samples = parse_series_stream(sys.stdin.read())
+            verdict = verify_series(samples, expect_series=args.expect_series, interval_ms=args.interval_ms)
+        elif args.com7_series is not None:
+            port = args.com7 if args.com7 else args.port
+            verdict = run_com7_series(port, args.com7_series, args.interval_ms, args.hot_py, args.expect_series, args.timeout)
         else:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
         verdict = {
-            "schema": VERIFY_SCHEMA,
+            "schema": SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA,
             "verdict": "FAIL",
             "readonly": True,
             "error": str(exc),
         }
-        out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
-        if args.json_out:
-            Path(args.json_out).write_text(out_s, encoding="utf-8", newline="\n")
+        out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md)
         sys.stdout.write(out_s)
         return 2
 
-    out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
-    if args.json_out:
-        Path(args.json_out).write_text(out_s, encoding="utf-8", newline="\n")
+    out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md)
     sys.stdout.write(out_s)
     return 0 if verdict.get("verdict") == "PASS" else 1
 

@@ -918,41 +918,135 @@ def check_asan_ubsan() -> dict[str, str]:
 
 
 def check_verify_live_e2e(e2e: dict[str, str]) -> None:
-    print("[4/6] Running verify_bio_gnss_live.py offline fixtures + C->Python E2E check...")
-    r = subprocess.run(
-        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
-        capture_output=True,
-        text=True,
-    )
-    assert r.returncode == 0, f"verify_bio_gnss_live offline-fixture failed: {r.stdout}\n{r.stderr}"
-    verdict = json.loads(r.stdout)
-    assert verdict["verdict"] == "PASS" and verdict["checks_failed"] == 0 and verdict["readonly"] is True
-    assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
-
-    if "qtee_caps" in e2e and "fp_probe" in e2e:
-        stream = "\n".join([
-            e2e["qtee_caps"],
-            "fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)",
-            "ufp_lockout: strikes=0/5 locked=0 verifies=0 hbm_timeouts=0",
-            e2e["qtee_caps"],
-            e2e["fp_probe"],
-            "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
-            "loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) "
-            "supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f "
-            "orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=0,pos=0) "
-            "eng=off s2=0 rx=10/0 tx=10/0 fix=0/0 ttff=0ms areq=0 xto=0 "
-            "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0)",
-        ])
-        r2 = subprocess.run(
-            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "qtee-ready"],
-            input=stream,
+    print("[4/6] Running verify_bio_gnss_live.py single + series soak + HTML/MD/XSS + C->Python E2E...")
+    with tempfile.TemporaryDirectory(prefix="bio_gnss_w8_") as td:
+        td_p = Path(td)
+        html_single = td_p / "single.html"
+        md_single = td_p / "single.md"
+        r = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "all",
+                "--report-html", str(html_single),
+                "--report-md", str(md_single),
+            ],
             capture_output=True,
             text=True,
         )
-        assert r2.returncode == 0, f"C->Py E2E qtee-ready failed: {r2.stdout}\n{r2.stderr}"
-        v2 = json.loads(r2.stdout)
-        assert v2["verdict"] == "PASS" and v2["summary"]["qtee_f2_transport_ready"] is True
-    print(f"  PASS: verify_bio_gnss_live.py ({verdict['checks_passed']} checks, 7/7 negative guards CAUGHT, C->Py E2E PASS)")
+        assert r.returncode == 0, f"verify_bio_gnss_live offline-fixture all failed: {r.stdout}\n{r.stderr}"
+        verdict = json.loads(r.stdout)
+        assert verdict["verdict"] == "PASS" and verdict["checks_failed"] == 0 and verdict["readonly"] is True
+        assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+        assert b"\r" not in html_single.read_bytes() and b"\r" not in md_single.read_bytes()
+
+        # Wave 8: Multi-sample soak suite (--offline-fixture series-all) + offline HTML/MD reports
+        html_series = td_p / "series.html"
+        md_series = td_p / "series.md"
+        rs = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "series-all",
+                "--report-html", str(html_series),
+                "--report-md", str(md_series),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert rs.returncode == 0, f"verify_bio_gnss_live series-all failed: {rs.stdout}\n{rs.stderr}"
+        vs = json.loads(rs.stdout)
+        assert vs["schema"] == "nx789j.bio_gnss.series.v1" and vs["verdict"] == "PASS"
+        assert vs["checks_failed"] == 0 and vs["readonly"] is True
+        assert len(vs["negative_guards"]) == 8 and all(v == "CAUGHT" for v in vs["negative_guards"].values())
+
+        h_bytes = html_series.read_bytes()
+        m_bytes = md_series.read_bytes()
+        assert b"\r" not in h_bytes and b"\r" not in m_bytes, "CRLF detected in HTML/MD report"
+        h_txt = h_bytes.decode("utf-8")
+        assert "<svg " in h_txt and "<script" not in h_txt.lower()
+        assert "http://" not in h_txt and "https://" not in h_txt, "External CDN/URL forbidden in offline HTML"
+
+        # Explicit XSS escaping check via render_html_report
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("verify_bio_gnss_live_mod", str(VERIFY_LIVE_PY))
+        assert spec is not None and spec.loader is not None
+        vmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vmod)
+        xss_html = vmod.render_html_report({
+            "schema": "nx789j.bio_gnss.verify.v1",
+            "verdict": "FAIL",
+            "readonly": True,
+            "profile": '<script>alert("p")</script>',
+            "error": '<img src=x onerror="alert(1)">',
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "checks": [{"name": "xss_probe", "ok": False, "detail": '<script>alert("xss")</script>'}],
+        })
+        assert "<script>" not in xss_html and "&lt;script&gt;" in xss_html
+        assert "<img " not in xss_html and "&lt;img " in xss_html
+        assert "\r" not in xss_html
+
+        if "qtee_caps" in e2e and "fp_probe" in e2e:
+            base_gps = (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) "
+                "supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f "
+                "orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=off s2=0 rx={rx}/0 tx={tx}/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0)"
+            )
+            stream = "\n".join([
+                e2e["qtee_caps"],
+                "fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)",
+                "ufp_lockout: strikes=0/5 locked=0 verifies=0 hbm_timeouts=0",
+                e2e["qtee_caps"],
+                e2e["fp_probe"],
+                base_gps.format(rx=10, tx=10),
+            ])
+            r2 = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "qtee-ready"],
+                input=stream,
+                capture_output=True,
+                text=True,
+            )
+            assert r2.returncode == 0, f"C->Py E2E qtee-ready failed: {r2.stdout}\n{r2.stderr}"
+            v2 = json.loads(r2.stdout)
+            assert v2["verdict"] == "PASS" and v2["summary"]["qtee_f2_transport_ready"] is True
+
+            # C->Python 3-sample JSON --series-file soak E2E
+            series_samples = []
+            for k in range(3):
+                series_samples.append({
+                    "probe_qtee": e2e["qtee_caps"],
+                    "fp_f2_status": (
+                        "fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)\n"
+                        f"ufp_lockout: strikes=0/5 locked=0 verifies={k} hbm_timeouts=0\n"
+                        + e2e["qtee_caps"]
+                    ),
+                    "fp_probe": e2e["fp_probe"],
+                    "gps_probe": base_gps.format(rx=10 + k * 2, tx=10 + k * 2),
+                })
+            sfile = td_p / "qtee_soak.json"
+            sfile.write_text(json.dumps(series_samples), encoding="utf-8", newline="\n")
+            r3 = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--series-file", str(sfile),
+                    "--expect-series", "series-qtee-handoff",
+                    "--interval-ms", "500",
+                    "--report-html", str(td_p / "qtee_soak.html"),
+                    "--report-md", str(td_p / "qtee_soak.md"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            assert r3.returncode == 0, f"C->Py series-qtee-handoff failed: {r3.stdout}\n{r3.stderr}"
+            v3 = json.loads(r3.stdout)
+            assert v3["schema"] == "nx789j.bio_gnss.series.v1" and v3["verdict"] == "PASS"
+            assert v3["summary"]["zero_spi_clk_leak"] is True and v3["summary"]["qtee_f2_transport_ready"] is True
+    print(
+        f"  PASS: verify_bio_gnss_live.py (single {verdict['checks_passed']} + series {vs['checks_passed']} checks, "
+        f"7/7+8/8 negative guards CAUGHT, XSS escaped, HTML/MD pure LF, C->Py E2E PASS)"
+    )
 
 
 def check_arm64e_cross_compile() -> None:

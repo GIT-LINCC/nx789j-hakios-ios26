@@ -537,7 +537,7 @@ static void test_wave6_ttff_agnss_watchdog_and_per_pid_ring(void) {
     assert(c101 == 4u && c202 == 4u);
     assert(ev.type == RW_GPS_EVENT_TYPE_POSITION && ev.lat_e7 == 399042111LL);
 
-    /* 7. Wave 7: rw_gps_format_probe_ex exposes duty=(interval,acc) + per-PID ring(r=act/4,drop=N) */
+    /* 7. Wave 7-8: rw_gps_format_probe_ex exposes duty=(interval,acc) + per-PID ring(r=act/4,drop=N) */
     st.stage2_active = true;
     char pbuf[640];
     assert(rw_gps_format_probe_ex(&st, &ring, pbuf, sizeof(pbuf)) > 120u);
@@ -546,11 +546,22 @@ static void test_wave6_ttff_agnss_watchdog_and_per_pid_ring(void) {
     assert(strstr(pbuf, "ring(r=2/4,drop=0)") != NULL);
     printf("E2E_GPS_PROBE_FIX: %s\n", pbuf);
 
-    /* Indoor low-power duty-cycle snapshot (5000ms, LOW=1, streaming_no_fix, 1 reader) */
+    /* Wave 8: Monotonic outdoor follow-up fix sample (t2: fix=2/2, rx/tx advancing) */
+    struct rw_gps_probe_state st_fix2 = st;
+    st_fix2.pos_fix_cnt = st.pos_fix_cnt + 1u;
+    st_fix2.pos_ind_cnt = st.pos_ind_cnt + 1u;
+    st_fix2.rx_packets = st.rx_packets + 4u;
+    st_fix2.tx_packets = st.tx_packets + 1u;
+    assert(rw_gps_format_probe_ex(&st_fix2, &ring, pbuf, sizeof(pbuf)) > 120u);
+    printf("E2E_GPS_PROBE_FIX2: %s\n", pbuf);
+
+    /* Indoor low-power duty-cycle snapshot (t0: 5000ms, LOW=1, streaming_no_fix, 1 reader) */
     rw_gps_ring_release_pid(&ring, 202);
     struct rw_gps_probe_state st_lp = st;
     st_lp.pos_fix_cnt = 0u;
-    st_lp.pos_ind_cnt = 3u;
+    st_lp.pos_ind_cnt = 1u;
+    st_lp.rx_packets = (st.rx_packets > 2u) ? (st.rx_packets - 2u) : st.rx_packets;
+    st_lp.tx_packets = (st.tx_packets > 1u) ? (st.tx_packets - 1u) : st.tx_packets;
     st_lp.last_ttff_ms = 0u;
     st_lp.desired_min_interval_ms = 5000u;
     st_lp.desired_accuracy_level = (uint8_t)RW_GPS_ACCURACY_LOW;
@@ -1022,9 +1033,13 @@ def check_asan_ubsan_c_tests() -> None:
             print("STDOUT:\n" + run2.stdout + "\nSTDERR:\n" + run2.stderr)
             raise AssertionError(f"userland host C test execution failed (rc={run2.returncode})")
 
-        # 3c. Wave 7 C -> Python E2E verification through verify_bio_gnss_live.py --stdin
+        # 3c. Wave 7-8 C -> Python E2E verification (single + multi-sample indoor->outdoor soak + HTML/MD)
         gps_fix_line = next(
             (ln.split("E2E_GPS_PROBE_FIX: ", 1)[1].strip() for ln in run1.stdout.splitlines() if ln.startswith("E2E_GPS_PROBE_FIX: ")),
+            None,
+        )
+        gps_fix2_line = next(
+            (ln.split("E2E_GPS_PROBE_FIX2: ", 1)[1].strip() for ln in run1.stdout.splitlines() if ln.startswith("E2E_GPS_PROBE_FIX2: ")),
             None,
         )
         gps_lp_line = next(
@@ -1035,7 +1050,7 @@ def check_asan_ubsan_c_tests() -> None:
             (ln.split("E2E_GNSSD_DIAG: ", 1)[1].strip() for ln in run2.stdout.splitlines() if ln.startswith("E2E_GNSSD_DIAG: ")),
             None,
         )
-        assert gps_fix_line and gps_lp_line and gnssd_diag_line, "missing Wave 7 C->Py E2E lines"
+        assert gps_fix_line and gps_fix2_line and gps_lp_line and gnssd_diag_line, "missing Wave 7-8 C->Py E2E lines"
         if VERIFY_LIVE_PY.is_file():
             bio_hdr = "\n".join([
                 "QTEE_CAPS: probed=1 smcinvoke(0x32000600)=1 shm_bridge(0x02000c1e)=1 "
@@ -1053,7 +1068,49 @@ def check_asan_ubsan_c_tests() -> None:
                 assert vr.returncode == 0, f"verify_bio_gnss_live E2E ({prof}) failed:\n{vr.stdout}\n{vr.stderr}"
                 vd = json.loads(vr.stdout)
                 assert vd["verdict"] == "PASS" and vd["checks_failed"] == 0 and vd["summary"]["lun5_safe"] is True
-    print("  PASS: ASan+UBSan kernel + userland C unit tests + verify_bio_gnss_live.py C->Py E2E 100% passed")
+
+            # Multi-sample C->Py indoor->outdoor adaptive duty recovery soak via `--- SAMPLE ---`
+            soak_html = td_p / "gps_soak.html"
+            soak_md = td_p / "gps_soak.md"
+            soak_stream = "\n--- SAMPLE ---\n".join([
+                f"{bio_hdr}\n{gps_lp_line}\n{gnssd_diag_line}",
+                f"{bio_hdr}\n{gps_fix_line}\n{gnssd_diag_line}",
+                f"{bio_hdr}\n{gps_fix2_line}\n{gnssd_diag_line}",
+            ])
+            vsr = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--series-stdin",
+                    "--expect-series", "series-indoor-outdoor",
+                    "--interval-ms", "1000",
+                    "--report-html", str(soak_html),
+                    "--report-md", str(soak_md),
+                ],
+                input=soak_stream,
+                capture_output=True,
+                text=True,
+            )
+            assert vsr.returncode == 0, f"C->Py indoor->outdoor soak failed:\n{vsr.stdout}\n{vsr.stderr}"
+            vsd = json.loads(vsr.stdout)
+            assert vsd["schema"] == "nx789j.bio_gnss.series.v1" and vsd["verdict"] == "PASS"
+            assert vsd["summary"]["duty_transitions"] == 1 and vsd["summary"]["fix_delta"] == 2
+            assert vsd["summary"]["lun5_safe"] is True
+            assert b"\r" not in soak_html.read_bytes() and b"\r" not in soak_md.read_bytes()
+            assert "<svg " in soak_html.read_text(encoding="utf-8")
+
+            # Negative C->Py counter-regression soak MUST FAIL cleanly (rc=1)
+            bad_soak = "\n--- SAMPLE ---\n".join([
+                f"{bio_hdr}\n{gps_fix2_line}\n{gnssd_diag_line}",
+                f"{bio_hdr}\n{gps_fix_line}\n{gnssd_diag_line}",
+            ])
+            vneg = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--expect-series", "series-outdoor-nav"],
+                input=bad_soak,
+                capture_output=True,
+                text=True,
+            )
+            assert vneg.returncode == 1 and json.loads(vneg.stdout)["verdict"] == "FAIL"
+    print("  PASS: ASan+UBSan kernel + userland C unit tests + verify_bio_gnss_live.py single/series C->Py E2E 100% passed")
 
 
 def check_23g90_assets_and_dsc() -> None:
