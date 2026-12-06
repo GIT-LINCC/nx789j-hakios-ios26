@@ -331,6 +331,7 @@ for req in \
   "$SYNC/userland/inject_fp26.c" \
   "$SYNC/userland/inject_chrono26.c" \
   "$SYNC/userland/inject_poster26.c" \
+  "$SYNC/userland/inject_ne26.c" \
   "$SYNC/userland/inject_bb26.c" \
   "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
@@ -707,6 +708,25 @@ strings "$BIN_OUT/libredwood26_bio.dylib" | grep -q "LAContext"
 ! strings "$BIN_OUT/libredwood26_bio.dylib" | grep -qi "annibale"
 echo "  [10g/18] redwood_bio_ctl ($(stat -c%s "$BIN_OUT/redwood_bio_ctl") B) + libredwood26_bio.dylib ($(stat -c%s "$BIN_OUT/libredwood26_bio.dylib") B) OK"
 
+# 2.10g2 arm64e libredwood26_ne.dylib (v54: opt-in default-OFF nehelper VPN save compat when no passcode/SEP)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Oz -dynamiclib -Wall -Wextra -Wformat=2 -Werror \
+  -install_name /redwood/lib/libredwood26_ne.dylib \
+  -framework CoreFoundation -lobjc \
+  "$USR/inject_ne26.c" -o "$BIN_OUT/libredwood26_ne.dylib"
+strip -x "$BIN_OUT/libredwood26_ne.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood26_ne.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood26_ne.dylib"
+file "$BIN_OUT/libredwood26_ne.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood26_ne.dylib" | grep -q "/redwood/lib/libredwood26_ne.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood26_ne.dylib" | grep -q "PrivateFrameworks"
+strings "$BIN_OUT/libredwood26_ne.dylib" | grep -q "NEUserNotification"
+strings "$BIN_OUT/libredwood26_ne.dylib" | grep -q "shouldPromptForLocalAuthentication"
+strings "$BIN_OUT/libredwood26_ne.dylib" | grep -q "ne_vpn_compat"
+! strings "$BIN_OUT/libredwood26_ne.dylib" | grep -qi "annibale"
+NE_ZLIB="$(python3 -c 'import sys, zlib; data = open(sys.argv[1], "rb").read(); z = len(zlib.compress(data, 9)); assert z <= 12288, f"ne_dylib zlib={{z}} > 12288"; print(z)' "$BIN_OUT/libredwood26_ne.dylib")"
+echo "  [10g2/19] libredwood26_ne.dylib (arm64e PAC00 opt-in nehelper compat) OK ($(stat -c%s "$BIN_OUT/libredwood26_ne.dylib") B, zlib=${{NE_ZLIB}} B <= 12288)"
+
 # 2.10h arm64e redwood_anisetted (v47: clean-room MIT apple-auth + MbedTLS loopback 127.0.0.1:6969 Anisette daemon)
 ANI_DEPS="$SYSOPT/deps"
 test -s "$ANI_DEPS/arm64e/libapple_auth_adi_arm64e.a"
@@ -835,6 +855,7 @@ install -m 0755 "$BIN_OUT/libredwood26_poster.dylib" "$STAGE/lib/libredwood26_po
 install -m 0755 "$BIN_OUT/libredwood26_store.dylib" "$STAGE/lib/libredwood26_store.dylib"
 install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
 install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
+install -m 0755 "$BIN_OUT/libredwood26_ne.dylib" "$STAGE/lib/libredwood26_ne.dylib"
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
 install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
@@ -1127,28 +1148,37 @@ if sys.argv[3]:
         ic_txt = ic_txt + " ; " + amx_entry
     assert amx_entry in ic_txt
     assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
-store_entry = (
+old_store_entry = (
     "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
     "AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd appleaccountd akd mobileactivationd Maps"
 )
+store_entry = old_store_entry + " Preferences"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
+ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
 if store_entry not in ic_txt:
-    ic_txt = ic_txt + " ; " + store_entry
+    if old_store_entry in ic_txt:
+        ic_txt = ic_txt.replace(old_store_entry, store_entry, 1)
+    else:
+        ic_txt = ic_txt + " ; " + store_entry
 if bio_entry not in ic_txt:
     ic_txt = ic_txt + " ; " + bio_entry
+if ne_entry not in ic_txt:
+    ic_txt = ic_txt + " ; " + ne_entry
 assert settings_entry_v29 in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_settings.dylib") == 1
 assert fp_entry in ic_txt
 assert bb_entry in ic_txt
 assert store_entry in ic_txt
 assert bio_entry in ic_txt
+assert ne_entry in ic_txt
 assert ic_txt.count("/redwood/lib/libredwood26_fp.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_bb.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_store.dylib") == 1
 assert ic_txt.count("/redwood/lib/libredwood26_bio.dylib") == 1
+assert ic_txt.count("/redwood/lib/libredwood26_ne.dylib") == 1
 assert len(ic_txt) < 4000, f"inject.conf too long: {{len(ic_txt)}} >= 4000 B"
 ic_p.write_text(ic_txt + "\n", encoding="utf-8")
 print(f"  etc/inject.conf updated OK ({{len(ic_txt)}} B stripped / {{len(ic_txt)+1}} B with LF < 4000 B)")
@@ -1207,6 +1237,7 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $
 "$CODESIGN" -v "$STAGE/lib/libredwood26_poster.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_store.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bio.dylib"
+"$CODESIGN" -v "$STAGE/lib/libredwood26_ne.dylib"
 "$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
@@ -1493,6 +1524,8 @@ meta = {{
     "corespotlightservice_staged": (stage / "LaunchDaemons/com.apple.corespotlightservice.plist").is_file(),
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
+    "ne_dylib_sha": sha(stage / "lib/libredwood26_ne.dylib"),
+    "ne_dylib_bytes": (stage / "lib/libredwood26_ne.dylib").stat().st_size,
     "audiomxd_dylib_sha": sha(stage / "lib/libredwood26_audiomxd.dylib") if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else "",
     "audiomxd_dylib_bytes": (stage / "lib/libredwood26_audiomxd.dylib").stat().st_size if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else 0,
     "commcenter_sha": sha(stage / "bin/CommCenter"),

@@ -58,6 +58,7 @@ static bool g_is_appstore = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
+static bool g_is_preferences = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_needs_kc_compat = false;
@@ -709,6 +710,21 @@ hook_fp_devtype(id self, SEL _cmd)
 	return @"REDWOOD-STORE-CLIENT";
 }
 
+/*
+ * accountsd-specific -[AMSUserAgent _sharedComponentFairPlayDeviceType]:
+ * 23G90 AppleMediaServices (0x1932ea7a0) formats "dt:%lu" or returns nil when
+ * AMSFairPlayGetDeviceType fails (-42184). Returning nil directly suppresses the
+ * -42184 FairPlay error while keeping the authentic Accounts/113 iOS/26.6.2 UA intact.
+ */
+static id (*orig_fp_devtype_acd)(id, SEL);
+static id
+hook_fp_devtype_accountsd(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return nil;
+}
+
 static id
 rw_account_continue_block(id self, SEL _cmd, id block)
 {
@@ -838,11 +854,87 @@ hook_mreq_setURL(id self, SEL _cmd, NSURL *url)
 	rw_apply_request_flags(self, url);
 }
 
-/* Capture storefront apiToken from AMSURLSession task completion */
+static NSString *rw_anisette_configured_url(void);
+
+/*
+ * accountsd MZAuth legacy SAP v200 compatibility rewrite:
+ * Strictly scoped to g_is_accountsd + active anisette_url + POST https://auth.itunes.apple.com/auth/v1/native.
+ * Preserves all AMSURLRequestEncoder headers (X-Apple-AMD*, X-Apple-ActionSignature, X-Apple-GS-Token,
+ * x-apple-age-area-compliance-id), cookies, and HTTP body verbatim on a mutableCopy.
+ */
+static volatile int g_auth_native_log_cnt = 0;
+
+static id
+rw_rewrite_accountsd_auth_request(id req)
+{
+	if (!g_is_accountsd || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
+		return req;
+	}
+	NSURLRequest *urlReq = (NSURLRequest *)req;
+	NSURL *url = urlReq.URL;
+	NSString *method = urlReq.HTTPMethod;
+	NSString *host = url.host;
+	NSString *path = url.path;
+	if (url == nil || method == nil || host == nil || path == nil) {
+		return req;
+	}
+	/* Fast-path non-target requests without touching filesystem */
+	if (rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+	        method.UTF8String, host.UTF8String, path.UTF8String) == RW_AUTH_NATIVE_OFF) {
+		return req;
+	}
+	if (rw_anisette_configured_url() == nil) {
+		return req;
+	}
+	rw_auth_native_mode_t rawMode = rw_auth_native_read_mode_uid(RW_AUTH_NATIVE_MODE_PATH, (uid_t)0);
+	rw_auth_native_mode_t effMode = rw_auth_native_should_rewrite(
+	    g_is_accountsd, true, rawMode, method.UTF8String, host.UTF8String, path.UTF8String);
+	if (effMode == RW_AUTH_NATIVE_FAST) {
+		NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+		if (comps == nil) {
+			return req;
+		}
+		comps.path = @"/auth/v1/native/fast";
+		NSURL *newURL = comps.URL;
+		if (newURL == nil) {
+			return req;
+		}
+		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		if (mreq == nil) {
+			return req;
+		}
+		mreq.URL = newURL;
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[accountsd]: auth_native mode=fast path=/auth/v1/native -> /auth/v1/native/fast\n");
+		}
+		return mreq;
+	}
+	if (effMode == RW_AUTH_NATIVE_ITUNES_UA) {
+		NSMutableURLRequest *mreq = [urlReq mutableCopy];
+		if (mreq == nil) {
+			return req;
+		}
+		[mreq setValue:@RW_AUTH_NATIVE_ITUNES_UA_STR forHTTPHeaderField:@"User-Agent"];
+		if (__atomic_load_n(&g_auth_native_log_cnt, __ATOMIC_RELAXED) < 4 &&
+		    __atomic_fetch_add(&g_auth_native_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[accountsd]: auth_native mode=itunes-ua path=/auth/v1/native ua=iTunes/12.13\n");
+		}
+		return mreq;
+	}
+	return req;
+}
+
+/* Capture storefront apiToken (non-accountsd) or rewrite accountsd /auth/v1/native on AMSURLSession */
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
 hook_sess_create(id self, SEL _cmd, id req, unsigned long long sp, id activity, id h1, id h2)
 {
+	if (g_is_accountsd) {
+		id effReq = rw_rewrite_accountsd_auth_request(req);
+		orig_sess_create(self, _cmd, effReq, sp, activity, h1, h2);
+		return;
+	}
 	NSURL *u = [req respondsToSelector:@selector(URL)] ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	if (us != nil && [us containsString:@"apiToken"] && h2 != nil) {
@@ -1025,6 +1117,7 @@ install_store_hooks(void)
 		return;
 	}
 	static bool done_acd = false;
+	static bool done_acd_ams = false;
 	static bool done_ams = false;
 	static bool done_req = false;
 	static bool done_shim = false;
@@ -1035,6 +1128,20 @@ install_store_hooks(void)
 			done_acd = true;
 			rw_log("redwood_store[accountsd]: hooked ACDDatabaseConnection\n");
 		}
+	}
+	if (g_is_accountsd && !done_acd_ams && objc_getClass("AMSURLSession") != Nil) {
+		done_acd_ams = true;
+		int cnt = 0;
+		cnt += rw_hook_method("AMSURLSession",
+		    "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:",
+		    false, (IMP)hook_sess_create, (IMP *)&orig_sess_create) ? 1 : 0;
+		cnt += rw_hook_method("AMSDefaults", "enableRemoteSecuritySigning", true,
+		    (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
+		cnt += rw_hook_method("AMSURLRequestEncoder", "enableRemoteSecuritySigning", false,
+		    (IMP)hook_no_remote_signing, NULL) ? 1 : 0;
+		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false,
+		    (IMP)hook_fp_devtype_accountsd, (IMP *)&orig_fp_devtype_acd) ? 1 : 0;
+		rw_log("redwood_store[accountsd]: auth_native/AMS hooks installed (%d)\n", cnt);
 	}
 	if (!done_req) {
 		if (rw_hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", false,
@@ -1933,14 +2040,11 @@ rw_fetch_store_amd_headers(void)
 	    ![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0) {
 		return nil;
 	}
-	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:4];
-	out[@"X-Apple-AMD"] = otp;
-	out[@"X-Apple-AMD-M"] = mid;
-	id ri = dict[@"X-Apple-AMD-RINFO"];
-	if ([ri isKindOfClass:[NSString class]] && [(NSString *)ri length] > 0) {
-		out[@"X-Apple-AMD-RINFO"] = ri;
-	}
-	return out;
+	/* Stock 23G90 AMSAnisette +_headersForRequest:account:type: (type == 2) emits ONLY X-Apple-AMD and X-Apple-AMD-M. */
+	return @{
+		@"X-Apple-AMD": otp,
+		@"X-Apple-AMD-M": mid,
+	};
 }
 
 /* AMSAnisette class hooks (+headersForRequest:account:type:bag:, +_headersForRequest:account:type:,
@@ -2243,6 +2347,210 @@ hook_ak_add_anisette_hdrs(id self, SEL _cmd)
 	orig_ak_add_anisette_hdrs(self, _cmd);
 }
 
+/* BEGIN RW_V54_AUTH_LOGIC */
+typedef enum {
+	RW_APS_ACTION_PASSTHROUGH = 0,
+	RW_APS_ACTION_FAST_NIL = 1,
+} rw_aps_action_t;
+
+typedef enum {
+	RW_AA_PROV_PASSTHROUGH = 0,
+	RW_AA_PROV_NIL_NO_DSID = 1,
+	RW_AA_PROV_RELAY_DICT = 2,
+} rw_aa_prov_action_t;
+
+static inline rw_aps_action_t
+rw_akd_aps_token_decide(bool in_probe, bool has_ivars, bool has_queue, bool has_conn, bool has_token)
+{
+	if (in_probe || !has_ivars || !has_queue) {
+		return RW_APS_ACTION_PASSTHROUGH;
+	}
+	if (has_conn && has_token) {
+		return RW_APS_ACTION_PASSTHROUGH;
+	}
+	return RW_APS_ACTION_FAST_NIL;
+}
+
+static inline rw_aa_prov_action_t
+rw_aa_dev_prov_decide(bool anisette_enabled, bool has_dsid_ivar, bool dsid_nonnil,
+    size_t mid_len, size_t otp_len)
+{
+	if (!anisette_enabled) {
+		return RW_AA_PROV_PASSTHROUGH;
+	}
+	if (has_dsid_ivar && !dsid_nonnil) {
+		return RW_AA_PROV_NIL_NO_DSID;
+	}
+	if (mid_len > 0 && otp_len > 0) {
+		return RW_AA_PROV_RELAY_DICT;
+	}
+	return RW_AA_PROV_PASSTHROUGH;
+}
+
+static inline bool
+rw_aa_should_skip_absinthe(bool anisette_enabled, bool has_completion)
+{
+	return anisette_enabled && has_completion;
+}
+
+static inline bool
+rw_proc_wants_aa_hooks(const char *proc)
+{
+	if (proc == NULL) {
+		return false;
+	}
+	return strcmp(proc, "Preferences") == 0 ||
+	    strcmp(proc, "appleaccountd") == 0 ||
+	    strcmp(proc, "accountsd") == 0;
+}
+
+static inline bool
+rw_proc_is_preferences_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "Preferences") == 0;
+}
+/* END RW_V54_AUTH_LOGIC */
+
+/*
+ * akd: -[AKAppleIDPushHelperService _publicAPSToken] fast-nil guard.
+ * 23G90 akd (0x100195ea4 / sub_1001964d8) calls dispatch_sync(_pushServiceQueue, ...) and
+ * waits up to AKTimeout (30s) on _apsTokenSemaphore whenever _apsConnection != nil and
+ * [_apsConnection publicToken] == nil. Probe [_apsConnection publicToken] on _pushServiceQueue:
+ * if non-nil, pass through 100% to orig (zero regression if APNs works); if nil, return nil
+ * immediately (identical return value to post-30s timeout without touching AKTimeout).
+ */
+static NSData *(*orig_ak_public_aps_token)(id, SEL);
+static _Thread_local int t_in_ak_aps_probe = 0;
+static uint32_t g_ak_aps_skip_log_cnt = 0;
+
+static NSData *
+hook_ak_public_aps_token(id self, SEL _cmd)
+{
+	if (t_in_ak_aps_probe > 0) {
+		return orig_ak_public_aps_token(self, _cmd);
+	}
+	Class cls = object_getClass(self);
+	Ivar q_ivar = cls != Nil ? class_getInstanceVariable(cls, "_pushServiceQueue") : NULL;
+	Ivar conn_ivar = cls != Nil ? class_getInstanceVariable(cls, "_apsConnection") : NULL;
+	bool has_ivars = (q_ivar != NULL && conn_ivar != NULL &&
+	    ivar_getOffset(q_ivar) > 0 && ivar_getOffset(conn_ivar) > 0);
+	if (!has_ivars) {
+		return orig_ak_public_aps_token(self, _cmd);
+	}
+	id q_obj = object_getIvar(self, q_ivar);
+	if (q_obj == nil) {
+		return orig_ak_public_aps_token(self, _cmd);
+	}
+	dispatch_queue_t q = (dispatch_queue_t)q_obj;
+	__block bool has_conn = false;
+	__block bool has_tok = false;
+	SEL pub_sel = sel_registerName("publicToken");
+
+	t_in_ak_aps_probe++;
+	const char *cur_lbl = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+	const char *q_lbl = dispatch_queue_get_label(q);
+	if (cur_lbl != NULL && q_lbl != NULL && q_lbl[0] != '\0' && strcmp(cur_lbl, q_lbl) == 0) {
+		id conn = object_getIvar(self, conn_ivar);
+		has_conn = (conn != nil);
+		if (conn != nil && [conn respondsToSelector:pub_sel]) {
+			NSData *tok = ((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel);
+			has_tok = (tok != nil);
+		}
+	} else {
+		dispatch_sync(q, ^{
+			id conn = object_getIvar(self, conn_ivar);
+			has_conn = (conn != nil);
+			if (conn != nil && [conn respondsToSelector:pub_sel]) {
+				NSData *tok = ((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel);
+				has_tok = (tok != nil);
+			}
+		});
+	}
+	t_in_ak_aps_probe--;
+
+	if (rw_akd_aps_token_decide(false, true, true, has_conn, has_tok) == RW_APS_ACTION_PASSTHROUGH) {
+		return orig_ak_public_aps_token(self, _cmd);
+	}
+	if (__atomic_fetch_add(&g_ak_aps_skip_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+		rw_log("redwood_store[akd]: _publicAPSToken fast-nil (conn=%d, skip 30s APSTokenPopulate wait)\n",
+		    has_conn ? 1 : 0);
+	}
+	return nil;
+}
+
+/*
+ * AppleAccount (Preferences / appleaccountd / accountsd):
+ * 23G90 -[AADeviceProvisioningSession deviceProvisioningInfo] (0x1b953417c) calls static
+ * CoreADI _qi864985u0 in-process and returns @{@"mid_data": b64NSString, @"otp_data": b64NSString}
+ * consumed by addProvisioningInfoToURLRequest:sendEmptyValues: (X-Apple-MD-M / X-Apple-MD) and
+ * addProvisioningInfoToAARequest:withFallback:. Relay paired GSA MID/OTP when opt-in enabled.
+ */
+static NSDictionary *(*orig_aa_dev_prov_info)(id, SEL);
+static uint32_t g_aa_prov_log_cnt = 0;
+
+static NSDictionary *
+hook_aa_dev_prov_info(id self, SEL _cmd)
+{
+	bool enabled = (rw_anisette_configured_url() != nil);
+	if (!enabled) {
+		return orig_aa_dev_prov_info(self, _cmd);
+	}
+	Class cls = object_getClass(self);
+	Ivar dsid_ivar = cls != Nil ? class_getInstanceVariable(cls, "_dsid") : NULL;
+	bool has_dsid_ivar = (dsid_ivar != NULL && ivar_getOffset(dsid_ivar) > 0);
+	bool dsid_nonnil = has_dsid_ivar ? (object_getIvar(self, dsid_ivar) != nil) : true;
+	if (has_dsid_ivar && !dsid_nonnil) {
+		return nil;
+	}
+	NSDictionary *hdrs = rw_fetch_anisette_headers();
+	NSString *mid = [hdrs[@"X-Apple-I-MD-M"] isKindOfClass:[NSString class]] ? hdrs[@"X-Apple-I-MD-M"] : nil;
+	NSString *otp = [hdrs[@"X-Apple-I-MD"] isKindOfClass:[NSString class]] ? hdrs[@"X-Apple-I-MD"] : nil;
+	rw_aa_prov_action_t act = rw_aa_dev_prov_decide(enabled, has_dsid_ivar, dsid_nonnil,
+	    mid != nil ? (size_t)mid.length : 0, otp != nil ? (size_t)otp.length : 0);
+	if (act == RW_AA_PROV_NIL_NO_DSID) {
+		return nil;
+	}
+	if (act == RW_AA_PROV_RELAY_DICT) {
+		if (__atomic_fetch_add(&g_aa_prov_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AADeviceProvisioningSession relay OK (mid_len=%lu otp_len=%lu)\n",
+			    g_proc, (unsigned long)mid.length, (unsigned long)otp.length);
+		}
+		return @{
+			@"mid_data": mid,
+			@"otp_data": otp,
+		};
+	}
+	return orig_aa_dev_prov_info(self, _cmd);
+}
+
+/*
+ * AppleAccount (Preferences / appleaccountd / accountsd):
+ * 23G90 -[AAURLSessionContext _additionalAbsintheHeadersForData:withFlowID:completion:] (0x1b950dfd0)
+ * runs in-process static NAC _KxmB0CKvgWt (fails -42184) and its callback (0x1b950e0b8) injects
+ * poison header X-MMe-Nas-E: -42184. Caller's completion block_invoke_2 (0x1b950de68) calls
+ * dispatch_sync(self->_signingQueue, ...), so invoke completion(nil, nil) asynchronously to
+ * guarantee zero deadlock while cleanly omitting X-MMe-Nas-E.
+ */
+static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
+static uint32_t g_aa_absinthe_log_cnt = 0;
+
+static void
+hook_aa_absinthe_hdrs(id self, SEL _cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
+{
+	if (rw_aa_should_skip_absinthe(rw_anisette_configured_url() != nil, completion != nil)) {
+		if (__atomic_fetch_add(&g_aa_absinthe_log_cnt, 1, __ATOMIC_RELAXED) < 4) {
+			rw_log("redwood_store[%s]: AAURLSessionContext skip local Absinthe (omit X-MMe-Nas-E)\n",
+			    g_proc);
+		}
+		void (^cb)(NSDictionary *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+	orig_aa_absinthe_hdrs(self, _cmd, data, flowID, completion);
+}
+
 static void
 install_anisette_hooks(void)
 {
@@ -2252,6 +2560,33 @@ install_anisette_hooks(void)
 	static bool done_ams_ani = false;
 	static bool done_ams_kb = false;
 	static bool done_req_ani = false;
+	static bool done_akd_aps = false;
+	static bool done_aa_prov = false;
+	static bool done_aa_abs = false;
+
+	if (g_is_akd && !done_akd_aps && objc_getClass("AKAppleIDPushHelperService") != Nil) {
+		done_akd_aps = true;
+		if (rw_hook_method("AKAppleIDPushHelperService", "_publicAPSToken",
+		        false, (IMP)hook_ak_public_aps_token, (IMP *)&orig_ak_public_aps_token)) {
+			rw_log("redwood_store[akd]: AKAppleIDPushHelperService _publicAPSToken fast-nil guard armed\n");
+		}
+	}
+	if (rw_proc_wants_aa_hooks(g_proc)) {
+		if (!done_aa_prov && objc_getClass("AADeviceProvisioningSession") != Nil) {
+			done_aa_prov = true;
+			if (rw_hook_method("AADeviceProvisioningSession", "deviceProvisioningInfo",
+			        false, (IMP)hook_aa_dev_prov_info, (IMP *)&orig_aa_dev_prov_info)) {
+				rw_log("redwood_store[%s]: AADeviceProvisioningSession opt-in relay armed\n", g_proc);
+			}
+		}
+		if (!done_aa_abs && objc_getClass("AAURLSessionContext") != Nil) {
+			done_aa_abs = true;
+			if (rw_hook_method("AAURLSessionContext", "_additionalAbsintheHeadersForData:withFlowID:completion:",
+			        false, (IMP)hook_aa_absinthe_hdrs, (IMP *)&orig_aa_absinthe_hdrs)) {
+				rw_log("redwood_store[%s]: AAURLSessionContext opt-in Absinthe skip armed\n", g_proc);
+			}
+		}
+	}
 
 	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
 		done_nat = true;
@@ -2327,7 +2662,7 @@ install_anisette_hooks(void)
 			rw_log("redwood_store[%s]: NSMutableURLRequest ak_addAnisetteHeaders paired relay armed\n", g_proc);
 		}
 	}
-	if (!done_ams_ani && objc_getClass("AMSAnisette") != Nil) {
+	if (!done_ams_ani && !g_is_preferences && objc_getClass("AMSAnisette") != Nil) {
 		done_ams_ani = true;
 		int cnt = 0;
 		cnt += rw_hook_method("AMSAnisette", "headersForRequest:account:type:bag:",
@@ -2367,6 +2702,11 @@ static void
 rw_install_all_objc_hooks(void)
 {
 	pthread_mutex_lock(&g_store_hook_lock);
+	if (g_is_preferences) {
+		install_anisette_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
 	try_hook_pat();
 	install_mescal_hooks();
 	install_store_hooks();
@@ -2382,7 +2722,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 		return;
 	}
 	/* RedwoodMetal.bundle is MH_BUNDLE (no LC_ID_DYLIB), so probe NBFunction before LC_ID_DYLIB scan */
-	if (!__atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE)) {
+	if (!g_is_preferences && !__atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE)) {
 		try_hook_metal_vfx();
 	}
 	const struct load_command *cmd = (const struct load_command *)((const struct mach_header_64 *)hdr + 1);
@@ -2399,10 +2739,20 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	const char *base = strrchr(name, '/');
 	base = base != NULL ? base + 1 : name;
+	if (g_is_preferences) {
+		if (strcmp(base, "AppleAccount") == 0 || strcmp(base, "AuthKit") == 0) {
+			rw_install_all_objc_hooks();
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				rw_install_all_objc_hooks();
+			});
+		}
+		return;
+	}
 	if (strcmp(base, "NetworkServiceProxy") == 0 ||
 	    strcmp(base, "AppleMediaServices") == 0 ||
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
+	    strcmp(base, "AppleAccount") == 0 ||
 	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0) {
 		rw_install_all_objc_hooks();
@@ -2442,10 +2792,17 @@ redwood_store26_init(void)
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
+	g_is_preferences = rw_proc_is_preferences_only(g_proc);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	if (g_is_mad) {
 		install_mad_hooks();
+		return;
+	}
+	if (g_is_preferences) {
+		rw_log("redwood_store[Preferences]: loaded (aa_anisette_only=1)\n");
+		rw_install_all_objc_hooks();
+		_dyld_register_func_for_add_image(rw_image_added);
 		return;
 	}
 	g_is_store_proc = g_is_appstore || g_is_accountsd ||

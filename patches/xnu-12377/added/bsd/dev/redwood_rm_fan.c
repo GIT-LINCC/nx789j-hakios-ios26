@@ -51,6 +51,7 @@ extern int hakios_dada_cpu_soc_temp_dc(void) __attribute__((weak));
 
 void redwood_rm_fan_init(void);
 void redwood_rm_fan_quiesce(void);
+int redwood_rm_fan_active_duty(void);
 
 static int say(const char *fmt, ...) __printflike(1, 2);
 
@@ -451,6 +452,48 @@ fan_dual_thermal_curve_duty(int mode, int batt_dc, int soc_dc, int *batt_duty_io
 	return (sd > bd) ? sd : bd;
 }
 
+/* ---- Pure v54 fan policy (manual override + screen-off thermal curve) ---- */
+static inline int __attribute__((unused))
+fan_effective_duty_v54(int manual_duty, int auto_mode, int auto_duty)
+{
+	/*
+	 * v54 policy:
+	 *   1. Manual constant mode (manual_duty > 0): strictly obeys manual_duty,
+	 *      ignoring thermal curves AND screen on/off state until user stops or
+	 *      switches back to auto mode.
+	 *   2. Auto thermal mode (auto_mode > 0 && manual_duty == 0): follows battery
+	 *      + SoC dual thermal hysteresis curve regardless of screen on/off state.
+	 *   3. OFF (manual_duty == 0 && auto_mode == 0): 0% silent.
+	 */
+	if (manual_duty > 0) {
+		return (manual_duty > 100) ? 100 : manual_duty;
+	}
+	if (auto_mode > 0 && auto_duty > 0) {
+		return (auto_duty > 100) ? 100 : auto_duty;
+	}
+	return 0;
+}
+
+static inline uint32_t __attribute__((unused))
+fan_idle_wait_ms_v54(bool panel_off, int auto_mode, int manual_duty)
+{
+	/*
+	 * Idle poll interval when !g_running:
+	 *   - Full OFF (auto_mode == 0 && manual_duty == 0): 10 s deep sleep (0.1 Hz).
+	 *   - Screen-off auto thermal standby (panel_off && auto_mode > 0): 5 s
+	 *     thermal sampling (balances dark-screen power and timely cooling).
+	 *   - Screen-on auto/manual standby: 1 s poll.
+	 */
+	if (auto_mode <= 0 && manual_duty <= 0) {
+		return 10000u;
+	}
+	if (panel_off) {
+		return 5000u;
+	}
+	return 1000u;
+}
+/* ---- End pure v54 fan policy ---- */
+
 /* ---- Driver state & SPMI safety helpers ---------------------------------------------------------- */
 
 struct fan_periph {
@@ -567,6 +610,16 @@ redwood_rm_fan_panel_wake(void)
 		return;
 	}
 	fan_signal_worker();
+}
+
+int
+redwood_rm_fan_active_duty(void)
+{
+	if (!g_running || g_leaving) {
+		return 0;
+	}
+	int duty = g_active_duty;
+	return (duty < 0) ? 0 : (duty > 100 ? 100 : duty);
 }
 
 static void
@@ -1098,13 +1151,19 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 		int manual = g_target_duty;
 		int auto_mode = g_auto_mode;
 		int auto_duty = 0;
-		int want, eff_duty;
+		int eff_duty;
 
 		if (g_broken) {
 			wait_ms(1000u);
 			continue;
 		}
-		if (auto_mode > 0) {
+		if (manual > 0) {
+			/* Manual constant speed ignores thermal curve and screen on/off state. */
+			g_auto_batt_duty = 0;
+			g_auto_soc_duty = 0;
+			auto_duty = 0;
+		} else if (auto_mode > 0) {
+			/* Auto thermal mode follows dual battery + SoC curve on both screen-on and screen-off. */
 			int temp_dc = -2730;
 			int soc_dc = (hakios_dada_cpu_soc_temp_dc != NULL) ? hakios_dada_cpu_soc_temp_dc() : -2730;
 			int bd = g_auto_batt_duty;
@@ -1130,15 +1189,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 			g_auto_soc_duty = 0;
 		}
 		g_auto_duty = auto_duty;
-		want = (auto_duty > manual) ? auto_duty : manual;
-
-		if (panel_off && want > 0) {
-			g_paused_dark = true;
-			eff_duty = 0;
-		} else {
-			g_paused_dark = false;
-			eff_duty = want;
-		}
+		g_paused_dark = false;
+		eff_duty = fan_effective_duty_v54(manual, auto_mode, auto_duty);
 
 		lck_mtx_lock(&fan_lock);
 		if (eff_duty != g_active_duty || (g_cfg_dirty && eff_duty > 0)) {
@@ -1158,8 +1210,8 @@ fan_thread(__unused void *param, __unused wait_result_t result)
 			fan_wait_interruptible(1000u);
 		} else {
 			tach_div = 0;
-			/* Dark paused or idle OFF & auto==0: 10s deep sleep (0.1 Hz; instant wake on sysctl or panel-on). */
-			fan_wait_interruptible((!panel_off && (auto_mode > 0 || manual > 0)) ? 1000u : 10000u);
+			/* OFF: 10s deep sleep; dark auto standby: 5s thermal poll; bright standby: 1s. */
+			fan_wait_interruptible(fan_idle_wait_ms_v54(panel_off, auto_mode, manual));
 		}
 	}
 	thread_terminate(current_thread());
@@ -1294,12 +1346,13 @@ sysctl_nx789j_fan_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			lck_mtx_unlock(&fan_lock);
 		}
 	}
-	if (batt_dc <= -2000) {
+	/* Always refresh live battery telemetry when querying stats (keeps manual/OFF mode temps fresh). */
+	{
 		struct hakios_battmgr_telem telem;
 		hakios_battmgr_telemetry(&telem);
 		if (telem.raw_batt_deci_c > -2000) {
 			batt_dc = telem.raw_batt_deci_c;
-		} else if (batt_c > -200) {
+		} else if (batt_dc <= -2000 && batt_c > -200) {
 			batt_dc = batt_c * 10;
 		}
 	}

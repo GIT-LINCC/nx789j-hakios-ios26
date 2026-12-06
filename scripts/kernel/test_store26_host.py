@@ -62,8 +62,22 @@ def gate1_static_and_lf() -> None:
     assert "rw_build_ak_baa_attestation_data" in mtxt and "AKBAAAttestationData" in mtxt
     assert "updateFromAnisetteData:" in mtxt and "setClientOrHostExcludesBAA:" in mtxt
     assert "attestationDataForDevice:withRequest:completion:" in mtxt and "legacyAnisetteDataForDSID:device:completion:" in mtxt
+    assert "RW_AUTH_NATIVE_MODE_PATH" in mtxt and "rw_rewrite_accountsd_auth_request" in mtxt
+    assert "hook_fp_devtype_accountsd" in mtxt and "/auth/v1/native/fast" in mtxt
+    assert 'out[@"X-Apple-AMD-RINFO"]' not in mtxt
+    assert "AKAppleIDPushHelperService" in mtxt and "_publicAPSToken" in mtxt
+    assert "hook_ak_public_aps_token" in mtxt and "_pushServiceQueue" in mtxt and "_apsConnection" in mtxt
+    assert "class_getInstanceVariable" in mtxt and "ivar_getOffset" in mtxt and "object_getIvar" in mtxt
+    assert "t_in_ak_aps_probe" in mtxt and "dispatch_queue_get_label" in mtxt
+    assert "AADeviceProvisioningSession" in mtxt and "deviceProvisioningInfo" in mtxt and "hook_aa_dev_prov_info" in mtxt
+    assert '@"mid_data": mid' in mtxt and '@"otp_data": otp' in mtxt and '"_dsid"' in mtxt
+    assert "AAURLSessionContext" in mtxt and "_additionalAbsintheHeadersForData:withFlowID:completion:" in mtxt
+    assert "hook_aa_absinthe_hdrs" in mtxt and "g_is_preferences" in mtxt and '!g_is_preferences' in mtxt
+    assert 'strcmp(base, "AppleAccount") == 0' in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
+    anih_txt = ani_h.read_text(encoding="utf-8")
+    assert "rw_auth_native_read_mode_uid" in anih_txt and "rw_auth_native_should_rewrite" in anih_txt
 
     sapd_plist = REPO / "userland/com.redwood.sapd.plist"
     assert sapd_plist.is_file() and b"\r\n" not in sapd_plist.read_bytes()
@@ -93,10 +107,13 @@ def gate1_static_and_lf() -> None:
     pack_txt = PACK_PY.read_text(encoding="utf-8")
     assert "libredwood26_store.dylib" in pack_txt
     assert "libredwood26_bio.dylib" in pack_txt
+    assert "libredwood26_ne.dylib" in pack_txt
+    assert "inject_ne26.c" in pack_txt
     assert "itunesstored" in pack_txt and "amsengagementd" in pack_txt and "storekitd" in pack_txt
     assert "com.redwood.sapd.plist" in pack_txt
     assert "com.apple.akd.plist" in pack_txt and "patch_akd_plist" in pack_txt
     assert "mobileactivationd" in pack_txt and "appleaccountd" in pack_txt
+    assert 'store_entry = old_store_entry + " Preferences"' in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
     bio_m = REPO / "userland/inject_bio26.m"
     assert bio_m.is_file() and b"\r\n" not in bio_m.read_bytes()
@@ -105,14 +122,25 @@ def gate1_static_and_lf() -> None:
     assert "canEvaluateCorePolicy:error:" in biotxt
     assert "appstored" in biotxt and "amsaccountsd" in biotxt and "storekitd" in biotxt
     assert "LocalAuthentication.framework/LocalAuthentication" in biotxt
+    ne_c = REPO / "userland/inject_ne26.c"
+    assert ne_c.is_file() and b"\r\n" not in ne_c.read_bytes()
+    netxt = ne_c.read_text(encoding="utf-8")
+    assert "annibale" not in netxt.lower()
+    assert "NEUserNotification" in netxt and "shouldPromptForLocalAuthentication" in netxt
+    assert "RW_NE_FLAG_PATH_PRIMARY" in netxt and "fstat(fd, &st)" in netxt
+    assert "O_NOFOLLOW | O_NONBLOCK" in netxt and "invalidate" in netxt
+    assert "O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK" in netxt
     print("  PASS: static & LF hygiene verified")
 
 
 def gate2_asan_token_extractor(cc: str) -> None:
     print("[2/3] Running ASan+UBSan host unit tests for apiToken extractor & Anisette URL/rinfo parser...")
     c_code = r"""
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "redwood_anisette_util.h"
 
@@ -223,6 +251,89 @@ int main(void) {
     assert(rw_anisette_check_kbsync_json_body(kb_ok, strlen(kb_ok), &hkb, &kbytes) == true && hkb && kbytes == 212ULL);
     const char *kb_short = "{\"kbsync\":\"short\",\"bytes\":212}";
     assert(rw_anisette_check_kbsync_json_body(kb_short, strlen(kb_short), &hkb, &kbytes) == false && !hkb);
+
+    /* v54 accountsd /auth/v1/native compat mode parser & request matcher */
+    assert(rw_auth_native_parse_mode("fast\n", 5) == RW_AUTH_NATIVE_FAST);
+    assert(rw_auth_native_parse_mode("  FAST \r\n", 9) == RW_AUTH_NATIVE_FAST);
+    assert(rw_auth_native_parse_mode("itunes-ua\n", 10) == RW_AUTH_NATIVE_ITUNES_UA);
+    assert(rw_auth_native_parse_mode("iTunes-UA", 9) == RW_AUTH_NATIVE_ITUNES_UA);
+    assert(rw_auth_native_parse_mode("off\n", 4) == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_parse_mode("0", 1) == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_parse_mode("", 0) == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_parse_mode("# fast", 6) == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_parse_mode("garbage_mode", 12) == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_parse_mode("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", 28) == RW_AUTH_NATIVE_OFF);
+
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_FAST);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_ITUNES_UA,
+        "post", "AUTH.ITUNES.APPLE.COM", "/auth/v1/native") == RW_AUTH_NATIVE_ITUNES_UA);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_OFF,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(false, true, RW_AUTH_NATIVE_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(true, false, RW_AUTH_NATIVE_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+        "GET", "auth.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+        "POST", "buy.itunes.apple.com", "/auth/v1/native") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/otp/1.5/finish") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native/fast") == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_should_rewrite(true, true, RW_AUTH_NATIVE_FAST,
+        "POST", "auth.itunes.apple.com", "/auth/v1/native/") == RW_AUTH_NATIVE_OFF);
+
+#ifndef _WIN32
+    /* C1 fstat validator + real FS tests for auth_native_mode.txt */
+    assert(rw_auth_native_validate_stat(S_IFREG | 0644, 0, 5, 0));
+    assert(!rw_auth_native_validate_stat(S_IFREG | 0644, 501, 5, 0));
+    assert(!rw_auth_native_validate_stat(S_IFREG | 0664, 0, 5, 0));
+    assert(!rw_auth_native_validate_stat(S_IFREG | 0646, 0, 5, 0));
+    assert(!rw_auth_native_validate_stat(S_IFREG | 0644, 0, 65, 0));
+    assert(!rw_auth_native_validate_stat(S_IFIFO | 0644, 0, 5, 0));
+
+    char adir[] = "/tmp/rw_auth_mode_XXXXXX";
+    assert(mkdtemp(adir) != NULL);
+    uid_t auid = geteuid();
+    uid_t awrong = (auid == 0) ? (uid_t)501 : (uid_t)0;
+    char p_miss[256], p_fast[256], p_ua[256], p_off[256], p_grp[256], p_big[256], p_sym[256], p_fifo[256];
+    snprintf(p_miss, sizeof(p_miss), "%s/missing.txt", adir);
+    snprintf(p_fast, sizeof(p_fast), "%s/fast.txt", adir);
+    snprintf(p_ua, sizeof(p_ua), "%s/ua.txt", adir);
+    snprintf(p_off, sizeof(p_off), "%s/off.txt", adir);
+    snprintf(p_grp, sizeof(p_grp), "%s/grp.txt", adir);
+    snprintf(p_big, sizeof(p_big), "%s/big.txt", adir);
+    snprintf(p_sym, sizeof(p_sym), "%s/sym.txt", adir);
+    snprintf(p_fifo, sizeof(p_fifo), "%s/fifo.txt", adir);
+
+    {
+        int fd;
+        fd = open(p_fast, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "fast\n", 5) == 5 && fchmod(fd, 0644) == 0); close(fd);
+        fd = open(p_ua, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "itunes-ua\n", 10) == 10 && fchmod(fd, 0644) == 0); close(fd);
+        fd = open(p_off, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "off\n", 4) == 4 && fchmod(fd, 0644) == 0); close(fd);
+        fd = open(p_grp, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, "fast\n", 5) == 5 && fchmod(fd, 0664) == 0); close(fd);
+        char b80[80]; memset(b80, 'a', sizeof(b80)); memcpy(b80, "fast\n", 5);
+        fd = open(p_big, O_WRONLY | O_CREAT | O_TRUNC, 0600); assert(fd >= 0 && write(fd, b80, sizeof(b80)) == (ssize_t)sizeof(b80) && fchmod(fd, 0644) == 0); close(fd);
+        assert(symlink(p_fast, p_sym) == 0);
+        assert(mkfifo(p_fifo, 0644) == 0);
+    }
+
+    assert(rw_auth_native_read_mode_uid(p_miss, auid) == RW_AUTH_NATIVE_FAST);      /* missing -> default fast */
+    assert(rw_auth_native_read_mode_uid(p_fast, auid) == RW_AUTH_NATIVE_FAST);
+    assert(rw_auth_native_read_mode_uid(p_ua, auid) == RW_AUTH_NATIVE_ITUNES_UA);
+    assert(rw_auth_native_read_mode_uid(p_off, auid) == RW_AUTH_NATIVE_OFF);
+    assert(rw_auth_native_read_mode_uid(p_fast, awrong) == RW_AUTH_NATIVE_OFF);     /* non-root rejected */
+    assert(rw_auth_native_read_mode_uid(p_grp, auid) == RW_AUTH_NATIVE_OFF);        /* group-writable rejected */
+    assert(rw_auth_native_read_mode_uid(p_big, auid) == RW_AUTH_NATIVE_OFF);        /* > 64 B rejected */
+    assert(rw_auth_native_read_mode_uid(p_sym, auid) == RW_AUTH_NATIVE_OFF);        /* symlink rejected (ELOOP) */
+    assert(rw_auth_native_read_mode_uid(p_fifo, auid) == RW_AUTH_NATIVE_OFF);       /* FIFO rejected */
+    assert(rw_auth_native_read_mode_uid(adir, auid) == RW_AUTH_NATIVE_OFF);         /* dir rejected */
+
+    unlink(p_fast); unlink(p_ua); unlink(p_off); unlink(p_grp); unlink(p_big);
+    unlink(p_sym); unlink(p_fifo); rmdir(adir);
+#endif
     puts("ASAN_TOKEN_EXTRACTOR_OK");
     return 0;
 }
@@ -238,6 +349,236 @@ int main(void) {
         r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
         assert "ASAN_TOKEN_EXTRACTOR_OK" in r.stdout
     print("  PASS: ASan+UBSan apiToken + Anisette URL/rinfo parsers verified")
+
+
+def gate2b_asan_ne26(cc: str) -> None:
+    print("[2b/3] Running ASan+UBSan host unit tests for inject_ne26.c (decision matrix + C1 fstat/root/FIFO/symlink gate)...")
+    c_code = r"""
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#define RW_NE_HOST_TEST 1
+#include "inject_ne26.c"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#ifndef _WIN32
+static void write_flag_file(const char *path, const char *content, size_t len, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    if (len > 0) {
+        assert(write(fd, content, len) == (ssize_t)len);
+    }
+    assert(fchmod(fd, mode) == 0);
+    close(fd);
+}
+#endif
+
+int main(void) {
+    /* 1. Process scoping: strictly nehelper only */
+    assert(rw_ne_is_target_process("nehelper"));
+    assert(!rw_ne_is_target_process("Preferences"));
+    assert(!rw_ne_is_target_process("SpringBoard"));
+    assert(!rw_ne_is_target_process("nesessionmanager"));
+    assert(!rw_ne_is_target_process("neagent"));
+    assert(!rw_ne_is_target_process(""));
+    assert(!rw_ne_is_target_process(NULL));
+
+    /* 2. Flag parser: opt-in only, whitespace tolerant, default OFF */
+    assert(!rw_ne_parse_flag_text(NULL, 0));
+    assert(!rw_ne_parse_flag_text("", 0));
+    assert(!rw_ne_parse_flag_text("0\n", 2));
+    assert(!rw_ne_parse_flag_text("off\n", 4));
+    assert(!rw_ne_parse_flag_text("false", 5));
+    assert(!rw_ne_parse_flag_text("no", 2));
+    assert(!rw_ne_parse_flag_text("   \n\t", 5));
+    assert(rw_ne_parse_flag_text("1", 1));
+    assert(rw_ne_parse_flag_text("1\n", 2));
+    assert(rw_ne_parse_flag_text("  1 \r\n", 6));
+    assert(rw_ne_parse_flag_text("on\n", 3));
+    assert(rw_ne_parse_flag_text("true\n", 5));
+    assert(rw_ne_parse_flag_text("yes", 3));
+
+    /* 3. Decision matrix: ONLY skip when flag=ON + orig=YES + MKB=3 + can=NO + LA/-10 */
+    assert(rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        false, true, 3, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, false, 3, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 0, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 1, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 2, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, -1, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, true, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -8));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -1));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "OtherDomain", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, NULL, -10));
+
+#ifndef _WIN32
+    /* 4. C1 fstat validator unit tests */
+    assert(rw_ne_validate_flag_stat(S_IFREG | 0644, 0, 2, 0));
+    assert(rw_ne_validate_flag_stat(S_IFREG | 0600, 0, 256, 0));
+    assert(!rw_ne_validate_flag_stat(S_IFREG | 0644, 501, 2, 0));      /* non-root rejected */
+    assert(!rw_ne_validate_flag_stat(S_IFREG | 0664, 0, 2, 0));        /* group-writable rejected */
+    assert(!rw_ne_validate_flag_stat(S_IFREG | 0646, 0, 2, 0));        /* world-writable rejected */
+    assert(!rw_ne_validate_flag_stat(S_IFREG | 0644, 0, 0, 0));        /* empty rejected */
+    assert(!rw_ne_validate_flag_stat(S_IFREG | 0644, 0, 257, 0));      /* oversized > 256 B rejected */
+    assert(!rw_ne_validate_flag_stat(S_IFIFO | 0644, 0, 2, 0));        /* FIFO rejected */
+    assert(!rw_ne_validate_flag_stat(S_IFDIR | 0755, 0, 64, 0));       /* directory rejected */
+
+    /* 5. Real filesystem C1 tests (valid file, non-matching uid, group/world-writable, symlink, FIFO, oversized) */
+    char dir[] = "/tmp/rw_ne26_test_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    uid_t my_uid = geteuid();
+    uid_t wrong_uid = (my_uid == 0) ? (uid_t)501 : (uid_t)0;
+
+    char p_ok[256], p_off[256], p_grp[256], p_oth[256], p_big[256], p_sym[256], p_fifo[256];
+    snprintf(p_ok, sizeof(p_ok), "%s/ok", dir);
+    snprintf(p_off, sizeof(p_off), "%s/off", dir);
+    snprintf(p_grp, sizeof(p_grp), "%s/grp", dir);
+    snprintf(p_oth, sizeof(p_oth), "%s/oth", dir);
+    snprintf(p_big, sizeof(p_big), "%s/big", dir);
+    snprintf(p_sym, sizeof(p_sym), "%s/sym", dir);
+    snprintf(p_fifo, sizeof(p_fifo), "%s/fifo", dir);
+
+    write_flag_file(p_ok, "1\n", 2, 0644);
+    write_flag_file(p_off, "0\n", 2, 0644);
+    write_flag_file(p_grp, "1\n", 2, 0664);
+    write_flag_file(p_oth, "1\n", 2, 0646);
+    char big_buf[300];
+    memset(big_buf, '1', sizeof(big_buf));
+    big_buf[0] = '1'; big_buf[1] = '\n';
+    write_flag_file(p_big, big_buf, sizeof(big_buf), 0644);
+    assert(symlink(p_ok, p_sym) == 0);
+    assert(mkfifo(p_fifo, 0644) == 0);
+
+    assert(rw_ne_read_flag_file_uid(p_ok, my_uid) == true);
+    assert(rw_ne_read_flag_file_uid(p_ok, wrong_uid) == false);    /* non-root / wrong uid rejected */
+    assert(rw_ne_read_flag_file_uid(p_off, my_uid) == false);      /* explicit off rejected */
+    assert(rw_ne_read_flag_file_uid(p_grp, my_uid) == false);      /* group-writable rejected */
+    assert(rw_ne_read_flag_file_uid(p_oth, my_uid) == false);      /* world-writable rejected */
+    assert(rw_ne_read_flag_file_uid(p_big, my_uid) == false);      /* > 256 B rejected */
+    assert(rw_ne_read_flag_file_uid(p_sym, my_uid) == false);      /* symlink rejected via O_NOFOLLOW */
+    assert(rw_ne_read_flag_file_uid(p_fifo, my_uid) == false);     /* FIFO non-blocking + !S_ISREG rejected */
+    assert(rw_ne_read_flag_file_uid(dir, my_uid) == false);        /* directory rejected */
+    assert(rw_ne_read_flag_file_uid(NULL, my_uid) == false);
+
+    unlink(p_ok); unlink(p_off); unlink(p_grp); unlink(p_oth);
+    unlink(p_big); unlink(p_sym); unlink(p_fifo); rmdir(dir);
+#endif
+
+    puts("ASAN_NE26_HOST_PASS");
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t_ne26.c"
+        exe = Path(td) / "t_ne26"
+        src.write_text(c_code, encoding="utf-8")
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Wformat=2", "-Werror", f"-I{REPO / 'userland'}"]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        assert "ASAN_NE26_HOST_PASS" in r.stdout
+    print("  PASS: ASan+UBSan inject_ne26.c decision matrix + C1 fstat/root/FIFO/symlink gate verified")
+
+
+def gate2c_asan_auth_compat(cc: str) -> None:
+    print("[2c/3] Running ASan+UBSan host unit tests for akd _publicAPSToken & AppleAccount/Preferences hooks...")
+    mtxt = STORE_M.read_text(encoding="utf-8")
+    start_tag = "/* BEGIN RW_V54_AUTH_LOGIC */"
+    end_tag = "/* END RW_V54_AUTH_LOGIC */"
+    i0 = mtxt.index(start_tag)
+    i1 = mtxt.index(end_tag, i0) + len(end_tag)
+    logic_c = mtxt[i0:i1]
+    c_code = (
+        "#include <assert.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n\n"
+        + logic_c
+        + r"""
+
+int main(void) {
+    /* 1. akd -[AKAppleIDPushHelperService _publicAPSToken] decision matrix */
+    /* Reentrant probe / missing ivars / nil queue must always passthrough to orig */
+    assert(rw_akd_aps_token_decide(true, true, true, false, false) == RW_APS_ACTION_PASSTHROUGH);
+    assert(rw_akd_aps_token_decide(false, false, true, false, false) == RW_APS_ACTION_PASSTHROUGH);
+    assert(rw_akd_aps_token_decide(false, true, false, false, false) == RW_APS_ACTION_PASSTHROUGH);
+    /* Non-nil connection AND non-nil token must 100% passthrough (zero regression if APNs works) */
+    assert(rw_akd_aps_token_decide(false, true, true, true, true) == RW_APS_ACTION_PASSTHROUGH);
+    /* Nil connection or nil token skips 30s APSTokenPopulate semaphore wait */
+    assert(rw_akd_aps_token_decide(false, true, true, true, false) == RW_APS_ACTION_FAST_NIL);
+    assert(rw_akd_aps_token_decide(false, true, true, false, false) == RW_APS_ACTION_FAST_NIL);
+    assert(rw_akd_aps_token_decide(false, true, true, false, true) == RW_APS_ACTION_FAST_NIL);
+
+    /* 2. AppleAccount -[AADeviceProvisioningSession deviceProvisioningInfo] decision matrix */
+    /* Opt-out: strictly passthrough when anisette URL is not configured */
+    assert(rw_aa_dev_prov_decide(false, true, true, 24, 24) == RW_AA_PROV_PASSTHROUGH);
+    assert(rw_aa_dev_prov_decide(false, true, false, 24, 24) == RW_AA_PROV_PASSTHROUGH);
+    /* Match 23G90 0x1b95341a8: nil _dsid returns nil immediately */
+    assert(rw_aa_dev_prov_decide(true, true, false, 24, 24) == RW_AA_PROV_NIL_NO_DSID);
+    /* Valid MID+OTP strings relay @{mid_data, otp_data}; incomplete/empty falls back to orig */
+    assert(rw_aa_dev_prov_decide(true, true, true, 24, 24) == RW_AA_PROV_RELAY_DICT);
+    assert(rw_aa_dev_prov_decide(true, false, false, 24, 24) == RW_AA_PROV_RELAY_DICT);
+    assert(rw_aa_dev_prov_decide(true, true, true, 0, 24) == RW_AA_PROV_PASSTHROUGH);
+    assert(rw_aa_dev_prov_decide(true, true, true, 24, 0) == RW_AA_PROV_PASSTHROUGH);
+    assert(rw_aa_dev_prov_decide(true, true, true, 0, 0) == RW_AA_PROV_PASSTHROUGH);
+
+    /* 3. AppleAccount -[AAURLSessionContext _additionalAbsintheHeadersForData:withFlowID:completion:] */
+    assert(rw_aa_should_skip_absinthe(true, true) == true);
+    assert(rw_aa_should_skip_absinthe(false, true) == false);
+    assert(rw_aa_should_skip_absinthe(true, false) == false);
+    assert(rw_aa_should_skip_absinthe(false, false) == false);
+
+    /* 4. Process scoping: AppleAccount hooks & Preferences strict isolation */
+    assert(rw_proc_wants_aa_hooks("Preferences") == true);
+    assert(rw_proc_wants_aa_hooks("appleaccountd") == true);
+    assert(rw_proc_wants_aa_hooks("accountsd") == true);
+    assert(rw_proc_wants_aa_hooks("akd") == false);
+    assert(rw_proc_wants_aa_hooks("AppStore") == false);
+    assert(rw_proc_wants_aa_hooks("mobileactivationd") == false);
+    assert(rw_proc_wants_aa_hooks("Weather") == false);
+    assert(rw_proc_wants_aa_hooks("") == false);
+    assert(rw_proc_wants_aa_hooks(NULL) == false);
+
+    assert(rw_proc_is_preferences_only("Preferences") == true);
+    assert(rw_proc_is_preferences_only("Preferencesd") == false);
+    assert(rw_proc_is_preferences_only("appleaccountd") == false);
+    assert(rw_proc_is_preferences_only("accountsd") == false);
+    assert(rw_proc_is_preferences_only("akd") == false);
+    assert(rw_proc_is_preferences_only(NULL) == false);
+
+    puts("ASAN_AUTH_COMPAT_OK");
+    return 0;
+}
+"""
+    )
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t_auth.c"
+        exe = Path(td) / "t_auth"
+        src.write_text(c_code, encoding="utf-8")
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+        assert "ASAN_AUTH_COMPAT_OK" in r.stdout
+    print("  PASS: ASan+UBSan akd _publicAPSToken + AppleAccount/Preferences decision matrix verified")
 
 
 def gate3_pack_ast_check() -> None:
@@ -294,12 +635,34 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.bird" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
-    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v47 valid")
+    # Verify inject.conf store_entry upgrade keeps single store dylib, includes Preferences, and stays < 4000 B
+    old_store = (
+        "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
+        "AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd appleaccountd akd mobileactivationd Maps"
+    )
+    new_store = old_store + " Preferences"
+    base_ic = (
+        "/redwood/lib/libredwood26_t112.dylib SpringBoard ; "
+        "/redwood/lib/libredwood26_settings.dylib Preferences Passwords ; "
+        "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview VoiceMemos ; "
+        "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper ; "
+        "/redwood/lib/libredwood26_audiomxd.dylib audiomxd ; "
+        + old_store
+        + " ; /redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences appstored amsaccountsd amsengagementd storekitd itunesstored ; "
+        "/redwood/lib/libredwood26_ne.dylib nehelper"
+    )
+    upgraded = base_ic.replace(old_store, new_store, 1)
+    assert upgraded.count("/redwood/lib/libredwood26_store.dylib") == 1
+    assert new_store in upgraded and len(upgraded) < 4000
+    print(f"  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v47 + inject.conf ({len(upgraded)} B < 4000 B) valid")
 
 
 def main() -> int:
     gate1_static_and_lf()
-    gate2_asan_token_extractor(pick_cc())
+    cc = pick_cc()
+    gate2_asan_token_extractor(cc)
+    gate2b_asan_ne26(cc)
+    gate2c_asan_auth_compat(cc)
     gate3_pack_ast_check()
     print("TEST_STORE26_HOST_PASS")
     return 0

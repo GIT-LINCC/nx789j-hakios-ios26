@@ -67,7 +67,10 @@ def test_static_invariants() -> None:
     # W6-3
     assert "eff_busy >= 550u || busy_sum >= 950u" in cpu_s
     assert "eff_busy >= 350u || busy_sum >= 650u" in cpu_s
-    assert "hakios_psci_set_interactive(!panel_dark && (boosted || gpu_busy >= 100u), panel_dark);" in cpu_s
+    assert (
+        "hakios_psci_set_interactive(!panel_dark && (boosted || gpu_busy >= 100u), panel_dark);" in cpu_s
+        or "dada_psci_interactive_v54(eff_mode, panel_dark, touch_stage, gpu_busy, gpu_ema)" in cpu_s
+    )
 
     print(f"  [1/3] Static LF=clean, branding & Wave-6 source invariants PASS ({len(files)} files)")
 

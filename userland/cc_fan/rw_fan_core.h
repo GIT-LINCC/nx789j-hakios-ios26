@@ -22,12 +22,18 @@
 extern "C" {
 #endif
 
+#define RW_FAN_DUTY_LOW 45
+#define RW_FAN_DUTY_MID 75
+#define RW_FAN_DUTY_MAX 100
+
 typedef enum {
 	RW_FAN_MODE_OFF    = 0, /* auto=0, duty=0 */
-	RW_FAN_MODE_QUIET  = 1, /* auto=1, duty=0 (quiet hysteresis thermal curve) */
-	RW_FAN_MODE_PERF   = 2, /* auto=2, duty=0 (performance hysteresis thermal curve) */
-	RW_FAN_MODE_MAX    = 3, /* auto=0, duty=100 (forced 100% full speed) */
-	RW_FAN_MODE_MANUAL = 4, /* auto=0, 1..99% manual duty set externally */
+	RW_FAN_MODE_QUIET  = 1, /* auto=1, duty=0 (legacy quiet auto thermal curve) */
+	RW_FAN_MODE_PERF   = 2, /* auto=2, duty=0 (smart auto thermal curve, screen on/off) */
+	RW_FAN_MODE_MAX    = 3, /* auto=0, duty=100 (manual constant 100%, ignores thermal curve) */
+	RW_FAN_MODE_MANUAL = 4, /* auto=0, custom 1..99% manual duty (other than 45/75) */
+	RW_FAN_MODE_LOW    = 5, /* auto=0, duty=45 (manual constant 45%, ignores thermal curve) */
+	RW_FAN_MODE_MID    = 6, /* auto=0, duty=75 (manual constant 75%, ignores thermal curve) */
 } rw_fan_mode_t;
 
 typedef struct {
@@ -192,23 +198,36 @@ rw_fan_classify_mode(const rw_fan_telemetry_t *t)
 	if (t == NULL || !t->valid) {
 		return RW_FAN_MODE_OFF;
 	}
-	/* In redwood_rm_fan.c, want = max(auto_duty, target_duty), so target>=100 is always Max. */
-	if (t->target_duty >= 100) {
+	/*
+	 * v54 kernel policy: manual constant duty (target_duty > 0) ALWAYS overrides
+	 * thermal curves and screen on/off state.
+	 */
+	if (t->target_duty >= RW_FAN_DUTY_MAX) {
 		return RW_FAN_MODE_MAX;
 	}
-	if (t->target_duty > 0 && t->auto_mode == 0) {
-		return RW_FAN_MODE_MANUAL;
+	if (t->target_duty == RW_FAN_DUTY_MID) {
+		return RW_FAN_MODE_MID;
 	}
-	if (t->auto_mode == 1) {
-		return RW_FAN_MODE_QUIET;
-	}
-	if (t->auto_mode == 2) {
-		return RW_FAN_MODE_PERF;
+	if (t->target_duty == RW_FAN_DUTY_LOW) {
+		return RW_FAN_MODE_LOW;
 	}
 	if (t->target_duty > 0) {
 		return RW_FAN_MODE_MANUAL;
 	}
+	if (t->auto_mode == 2) {
+		return RW_FAN_MODE_PERF;
+	}
+	if (t->auto_mode == 1) {
+		return RW_FAN_MODE_QUIET;
+	}
 	return RW_FAN_MODE_OFF;
+}
+
+static inline bool
+rw_fan_is_manual_mode(rw_fan_mode_t mode)
+{
+	return mode == RW_FAN_MODE_LOW || mode == RW_FAN_MODE_MID ||
+	    mode == RW_FAN_MODE_MAX || mode == RW_FAN_MODE_MANUAL;
 }
 
 static inline bool
@@ -220,16 +239,28 @@ rw_fan_is_active(const rw_fan_telemetry_t *t)
 static inline bool
 rw_fan_is_valid_on_mode(rw_fan_mode_t mode)
 {
-	return mode == RW_FAN_MODE_QUIET || mode == RW_FAN_MODE_PERF || mode == RW_FAN_MODE_MAX;
+	return mode == RW_FAN_MODE_QUIET || mode == RW_FAN_MODE_PERF ||
+	    mode == RW_FAN_MODE_LOW || mode == RW_FAN_MODE_MID || mode == RW_FAN_MODE_MAX;
+}
+
+static inline rw_fan_mode_t
+rw_fan_normalize_saved_on_mode(rw_fan_mode_t mode)
+{
+	if (mode == RW_FAN_MODE_PERF || mode == RW_FAN_MODE_LOW ||
+	    mode == RW_FAN_MODE_MID || mode == RW_FAN_MODE_MAX) {
+		return mode;
+	}
+	/* Upgrade legacy QUIET (1) or invalid values to Smart Auto (PERF, auto=2). */
+	return RW_FAN_MODE_PERF;
 }
 
 static inline rw_fan_mode_t
 rw_fan_remember_on_mode(rw_fan_mode_t selected, rw_fan_mode_t prev_saved)
 {
 	if (rw_fan_is_valid_on_mode(selected)) {
-		return selected;
+		return rw_fan_normalize_saved_on_mode(selected);
 	}
-	return rw_fan_is_valid_on_mode(prev_saved) ? prev_saved : RW_FAN_MODE_QUIET;
+	return rw_fan_normalize_saved_on_mode(prev_saved);
 }
 
 static inline rw_fan_mode_t
@@ -238,15 +269,17 @@ rw_fan_next_toggle_mode(rw_fan_mode_t current, rw_fan_mode_t last_on_mode)
 	if (current != RW_FAN_MODE_OFF) {
 		return RW_FAN_MODE_OFF;
 	}
-	return rw_fan_is_valid_on_mode(last_on_mode) ? last_on_mode : RW_FAN_MODE_QUIET;
+	return rw_fan_normalize_saved_on_mode(last_on_mode);
 }
 
 /*
  * Translate a mode into safe sysctl write order for redwood_rm_fan.c:
  *   - OFF:   auto=0 first, then duty=0 (duty_first=false)
- *   - QUIET: duty=0 first, then auto=1 (duty_first=true, clears any manual override first!)
- *   - PERF:  duty=0 first, then auto=2 (duty_first=true)
- *   - MAX:   auto=0 first, then duty=100 (duty_first=false)
+ *   - QUIET: duty=0 first, then auto=1 (duty_first=true, clears manual override first!)
+ *   - PERF:  duty=0 first, then auto=2 (duty_first=true, Smart Auto thermal curve)
+ *   - LOW:   auto=0 first, then duty=45 (duty_first=false, manual constant)
+ *   - MID:   auto=0 first, then duty=75 (duty_first=false, manual constant)
+ *   - MAX:   auto=0 first, then duty=100 (duty_first=false, manual constant)
  */
 static inline bool
 rw_fan_mode_to_sysctls(rw_fan_mode_t mode, int *auto_out, int *duty_out, bool *duty_first_out)
@@ -270,9 +303,19 @@ rw_fan_mode_to_sysctls(rw_fan_mode_t mode, int *auto_out, int *duty_out, bool *d
 		*duty_out = 0;
 		*duty_first_out = true;
 		return true;
+	case RW_FAN_MODE_LOW:
+		*auto_out = 0;
+		*duty_out = RW_FAN_DUTY_LOW;
+		*duty_first_out = false;
+		return true;
+	case RW_FAN_MODE_MID:
+		*auto_out = 0;
+		*duty_out = RW_FAN_DUTY_MID;
+		*duty_first_out = false;
+		return true;
 	case RW_FAN_MODE_MAX:
 		*auto_out = 0;
-		*duty_out = 100;
+		*duty_out = RW_FAN_DUTY_MAX;
 		*duty_first_out = false;
 		return true;
 	default:
@@ -286,7 +329,9 @@ rw_fan_mode_cli_name(rw_fan_mode_t mode)
 	switch (mode) {
 	case RW_FAN_MODE_OFF:   return "off";
 	case RW_FAN_MODE_QUIET: return "quiet";
-	case RW_FAN_MODE_PERF:  return "perf";
+	case RW_FAN_MODE_PERF:  return "auto";
+	case RW_FAN_MODE_LOW:   return "low";
+	case RW_FAN_MODE_MID:   return "mid";
 	case RW_FAN_MODE_MAX:   return "max";
 	default:                return NULL;
 	}
@@ -307,8 +352,14 @@ rw_fanctl_parse_args(int argc, const char *const *argv, int *auto_out, int *duty
 		if (strcmp(argv[1], "quiet") == 0) {
 			return rw_fan_mode_to_sysctls(RW_FAN_MODE_QUIET, auto_out, duty_out, duty_first_out);
 		}
-		if (strcmp(argv[1], "perf") == 0) {
+		if (strcmp(argv[1], "perf") == 0 || strcmp(argv[1], "auto") == 0) {
 			return rw_fan_mode_to_sysctls(RW_FAN_MODE_PERF, auto_out, duty_out, duty_first_out);
+		}
+		if (strcmp(argv[1], "low") == 0) {
+			return rw_fan_mode_to_sysctls(RW_FAN_MODE_LOW, auto_out, duty_out, duty_first_out);
+		}
+		if (strcmp(argv[1], "mid") == 0) {
+			return rw_fan_mode_to_sysctls(RW_FAN_MODE_MID, auto_out, duty_out, duty_first_out);
 		}
 		if (strcmp(argv[1], "max") == 0) {
 			return rw_fan_mode_to_sysctls(RW_FAN_MODE_MAX, auto_out, duty_out, duty_first_out);
@@ -376,20 +427,34 @@ rw_fan_format_compact_value(const rw_fan_telemetry_t *t, bool zh, char *buf, siz
 		break;
 	case RW_FAN_MODE_QUIET:
 		if (t->running && t->rpm > 0u) {
-			(void)snprintf(buf, cap, zh ? "静音 · %u RPM" : "Quiet · %u RPM", t->rpm);
+			(void)snprintf(buf, cap, zh ? "静音温控 · %u RPM" : "Quiet · %u RPM", t->rpm);
 		} else if (t->running) {
-			(void)snprintf(buf, cap, zh ? "静音 · %d%%" : "Quiet · %d%%", t->duty);
+			(void)snprintf(buf, cap, zh ? "静音温控 · %d%%" : "Quiet · %d%%", t->duty);
 		} else {
 			(void)snprintf(buf, cap, "%s", zh ? "静音待命" : "Quiet Standby");
 		}
 		break;
 	case RW_FAN_MODE_PERF:
 		if (t->running && t->rpm > 0u) {
-			(void)snprintf(buf, cap, zh ? "性能 · %u RPM" : "Perf · %u RPM", t->rpm);
+			(void)snprintf(buf, cap, zh ? "温控 · %u RPM" : "Auto · %u RPM", t->rpm);
 		} else if (t->running) {
-			(void)snprintf(buf, cap, zh ? "性能 · %d%%" : "Perf · %d%%", t->duty);
+			(void)snprintf(buf, cap, zh ? "温控 · %d%%" : "Auto · %d%%", t->duty);
 		} else {
-			(void)snprintf(buf, cap, "%s", zh ? "性能待命" : "Perf Standby");
+			(void)snprintf(buf, cap, "%s", zh ? "温控待命" : "Auto Standby");
+		}
+		break;
+	case RW_FAN_MODE_LOW:
+		if (t->rpm > 0u) {
+			(void)snprintf(buf, cap, zh ? "低速 · %u RPM" : "Low · %u RPM", t->rpm);
+		} else {
+			(void)snprintf(buf, cap, "%s", zh ? "低速 45%" : "Low 45%");
+		}
+		break;
+	case RW_FAN_MODE_MID:
+		if (t->rpm > 0u) {
+			(void)snprintf(buf, cap, zh ? "中速 · %u RPM" : "Mid · %u RPM", t->rpm);
+		} else {
+			(void)snprintf(buf, cap, "%s", zh ? "中速 75%" : "Mid 75%");
 		}
 		break;
 	case RW_FAN_MODE_MAX:
@@ -439,16 +504,21 @@ rw_fan_format_expanded_subtitle(const rw_fan_telemetry_t *t, bool zh, char *buf,
 	}
 
 	mode = rw_fan_classify_mode(t);
-	if (t->dark_pause) {
-		(void)snprintf(head, sizeof(head), "%s", zh ? "息屏暂停" : "Paused (Screen Off)");
-	} else if (t->running) {
+	if (t->running) {
+		const char *tag = rw_fan_is_manual_mode(mode)
+		    ? (zh ? "恒速" : "Const")
+		    : (zh ? "温控" : "Auto");
 		if (t->rpm > 0u) {
-			(void)snprintf(head, sizeof(head), "%u RPM · %d%%", t->rpm, t->duty);
+			(void)snprintf(head, sizeof(head), "%u RPM · %d%% %s", t->rpm, t->duty, tag);
 		} else {
-			(void)snprintf(head, sizeof(head), zh ? "启动中 · %d%%" : "Spinning up · %d%%", t->duty);
+			(void)snprintf(head, sizeof(head), zh ? "启动中 · %d%% %s" : "Spinning up · %d%% %s",
+			    t->duty, tag);
 		}
 	} else if (mode == RW_FAN_MODE_QUIET || mode == RW_FAN_MODE_PERF) {
 		(void)snprintf(head, sizeof(head), "%s", zh ? "温控待命" : "Auto Standby");
+	} else if (rw_fan_is_manual_mode(mode)) {
+		(void)snprintf(head, sizeof(head), zh ? "启动中 · %d%% 恒速" : "Starting · %d%% Const",
+		    t->target_duty);
 	} else {
 		(void)snprintf(head, sizeof(head), "%s", zh ? "已关闭" : "Off");
 	}

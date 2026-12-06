@@ -2025,7 +2025,7 @@ void hotd_prune_tracev3_dir(const char *dir_path, uint32_t keep_count, struct ho
             int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
             if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
             struct stat est;
-            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode)) continue;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != dst.st_dev) continue;
             snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
             ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
             count++;
@@ -2134,7 +2134,7 @@ void hotd_prune_systemstats_dir(const char *dir_path, uint32_t keep_count, struc
             int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
             if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
             struct stat est;
-            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode)) continue;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != dst.st_dev) continue;
             snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
             ents[count].mtime = est.st_mtime;
             ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
@@ -2177,6 +2177,211 @@ void hotd_prune_systemstats_dir(const char *dir_path, uint32_t keep_count, struc
     if (stats_out != NULL) *stats_out = st;
 }
 
+/* ========================================================================== *
+ * v54 Boot-Time Bounded coresymbolicationd Cache Watermark Reset             *
+ * On 5.5 GiB HFS+ /private/var (no APFS F_PUNCHHOLE/purgeable), the mmap     *
+ * symbol cache under /private/var/root/Library/Caches/com.apple.coresymb*    *
+ * grows monotonically (observed 171 MiB). When total regular-file bytes      *
+ * exceed watermark_bytes pre-launchd, unlink top-level regular files on the  *
+ * same filesystem (preserving directory/mode, never following symlinks or    *
+ * descending into subdirs); coresymbolicationd resets cleanly on demand.     *
+ * ========================================================================== */
+#ifdef HOTD_HOST_TEST
+void hotd_prune_coresymbolication_cache(const char *dir_path, uint64_t watermark_bytes,
+    struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_coresymbolication_cache(const char *dir_path, uint64_t watermark_bytes,
+    struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || watermark_bytes == 0ULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t dir_dev = dst.st_dev;
+
+    uint64_t total_bytes = 0ULL;
+    uint32_t reg_count = 0u;
+    DIR *d = opendir(dir_path);
+    if (d == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    struct dirent *de;
+    char full[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+        struct stat est;
+        if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != dir_dev) continue;
+        uint64_t sz = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+        if (UINT64_MAX - total_bytes < sz) {
+            total_bytes = UINT64_MAX;
+        } else {
+            total_bytes += sz;
+        }
+        reg_count++;
+    }
+    closedir(d);
+
+    if (total_bytes <= watermark_bytes) {
+        st.kept_files = reg_count;
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    d = opendir(dir_path);
+    if (d != NULL) {
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != dir_dev) continue;
+            uint64_t sz = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            if (unlink(full) == 0) {
+                st.pruned_files++;
+                st.freed_bytes += sz;
+            } else {
+                st.kept_files++;
+            }
+        }
+        closedir(d);
+    }
+
+    if (st.pruned_files > 0u) {
+        klog("hotd: coresym-gc dir=%s total=%llu KiB wm=%llu KiB pruned=%u freed=%llu KiB\n",
+            dir_path,
+            (unsigned long long)(total_bytes / 1024ULL),
+            (unsigned long long)(watermark_bytes / 1024ULL),
+            st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
+/* ========================================================================== *
+ * v54 Boot-Time Bounded CrashReporter Retention Cap (top-level .ips/.crash)  *
+ * Strictly matches non-hidden top-level regular files ending in .ips,        *
+ * .ips.synced, .crash, or .diag on the same filesystem (never descends into  *
+ * subdirs or follows symlinks); keeps newest keep_count by (mtime, name).    *
+ * ========================================================================== */
+static bool hotd_has_suffix(const char *s, size_t len, const char *suf)
+{
+    size_t slen = strlen(suf);
+    return len > slen && strcmp(s + (len - slen), suf) == 0;
+}
+
+static bool hotd_is_crash_report_name(const char *name)
+{
+    if (name == NULL || name[0] == '\0' || name[0] == '.') return false;
+    size_t len = strlen(name);
+    if (len < 5u || len >= 192u) return false;
+    if (strchr(name, '/') != NULL) return false;
+    return hotd_has_suffix(name, len, ".ips") ||
+           hotd_has_suffix(name, len, ".ips.synced") ||
+           hotd_has_suffix(name, len, ".crash") ||
+           hotd_has_suffix(name, len, ".diag");
+}
+
+#ifdef HOTD_HOST_TEST
+void hotd_prune_crash_reports_dir(const char *dir_path, uint32_t keep_count,
+    struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_crash_reports_dir(const char *dir_path, uint32_t keep_count,
+    struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || keep_count == 0u) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+    dev_t dir_dev = dst.st_dev;
+
+    struct cr_ent {
+        char     name[192];
+        time_t   mtime;
+        uint64_t size;
+    };
+    const uint32_t max_ents = 1024u;
+    struct cr_ent *ents = (struct cr_ent *)calloc(max_ents, sizeof(*ents));
+    if (ents == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    uint32_t count = 0u;
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < max_ents) {
+            if (!hotd_is_crash_report_name(de->d_name)) continue;
+            if (strlen(de->d_name) >= sizeof(ents[0].name)) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode) || est.st_dev != dir_dev) continue;
+            snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
+            ents[count].mtime = est.st_mtime;
+            ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            count++;
+        }
+        closedir(d);
+    }
+
+    for (uint32_t i = 1u; i < count; i++) {
+        struct cr_ent key = ents[i];
+        uint32_t j = i;
+        while (j > 0u) {
+            bool newer = (key.mtime > ents[j - 1u].mtime) ||
+                         (key.mtime == ents[j - 1u].mtime && strcmp(key.name, ents[j - 1u].name) > 0);
+            if (!newer) break;
+            ents[j] = ents[j - 1u];
+            j--;
+        }
+        ents[j] = key;
+    }
+
+    st.kept_files = count < keep_count ? count : keep_count;
+    char target[512];
+    for (uint32_t i = keep_count; i < count; i++) {
+        int tn = snprintf(target, sizeof(target), "%s/%s", dir_path, ents[i].name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target)) continue;
+        if (unlink(target) == 0) {
+            st.pruned_files++;
+            st.freed_bytes += ents[i].size;
+        }
+    }
+
+    free(ents);
+    if (st.pruned_files > 0u) {
+        klog("hotd: crash-gc dir=%s kept=%u pruned=%u freed=%llu KiB\n",
+            dir_path, st.kept_files, st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
 #ifndef HOTD_HOST_TEST
 int main(int argc, char **argv)
 {
@@ -2200,13 +2405,20 @@ int main(int argc, char **argv)
         } else {
             klog("hotd: audio-clock[pre-launchd] incomplete; deferring swift-clock sentinel to daemon\n");
         }
-        /* Reclaim stale GPU runtime-* shader caches, cap sapd.log & bound logd tracev3 before launchd */
+        /* Reclaim stale GPU runtime-* shader caches, cap logs & bound diagnostic/symbol caches before launchd */
         hotd_prune_stale_gpu_caches("/private/var/mobile/Library/Caches", NULL);
         (void)hotd_rotate_oversized_log("/private/var/sapd.log", 2ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL);
+        (void)hotd_rotate_oversized_log("/private/var/anisetted.log", 2ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL);
+        (void)hotd_rotate_oversized_log("/private/var/hakios_clash/clashmgr.log", 2ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL);
+        (void)hotd_rotate_oversized_log("/private/var/hakios_clash/mihomo.log", 2ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL);
         hotd_prune_tracev3_dir("/private/var/db/diagnostics/Persist", 4u, NULL);
         hotd_prune_tracev3_dir("/private/var/db/diagnostics/Special", 8u, NULL);
         hotd_prune_tracev3_dir("/private/var/db/diagnostics/Signpost", 4u, NULL);
+        hotd_prune_tracev3_dir("/private/var/db/diagnostics/HighVolume", 2u, NULL);
         hotd_prune_systemstats_dir("/private/var/db/systemstats", 6u, NULL);
+        hotd_prune_coresymbolication_cache("/private/var/root/Library/Caches/com.apple.coresymbolicationd",
+            32ULL * 1024ULL * 1024ULL, NULL);
+        hotd_prune_crash_reports_dir("/private/var/mobile/Library/Logs/CrashReporter", 24u, NULL);
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);

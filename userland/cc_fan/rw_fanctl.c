@@ -8,8 +8,11 @@
  *
  * Allowed commands ONLY:
  *   rw-fanctl off
+ *   rw-fanctl auto
  *   rw-fanctl quiet
  *   rw-fanctl perf
+ *   rw-fanctl low
+ *   rw-fanctl mid
  *   rw-fanctl max
  *   rw-fanctl duty <0..100>
  *   rw-fanctl stats
@@ -52,7 +55,7 @@ main(int argc, char **argv)
 	}
 
 	if (!rw_fanctl_parse_args(argc, (const char *const *)argv, &auto_val, &duty_val, &duty_first)) {
-		fprintf(stderr, "usage: rw-fanctl {off|quiet|perf|max|duty <0..100>|stats}\n");
+		fprintf(stderr, "usage: rw-fanctl {off|auto|quiet|perf|low|mid|max|duty <0..100>|stats}\n");
 		return 2;
 	}
 

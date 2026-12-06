@@ -155,7 +155,10 @@ def test_static_invariants(patched_cpu_c: Path, sysopt_repo: Path | None, in_tre
 
     # Preserve ALL existing Wave-3/4/6/7/t130 static invariants verbatim!
     assert "touch_boost_ms = 1500, gpu_boost = 10;" in cpu_s
-    assert "hakios_psci_set_interactive(!panel_dark && (boosted || gpu_busy >= 100u), panel_dark);" in cpu_s
+    assert (
+        "hakios_psci_set_interactive(!panel_dark && (boosted || gpu_busy >= 100u), panel_dark);" in cpu_s
+        or "dada_psci_interactive_v54(eff_mode, panel_dark, touch_stage, gpu_busy, gpu_ema)" in cpu_s
+    )
     assert "dada_cpu_effective_boost_khz(" in cpu_s
     assert "dada_cpu_anti_hitch_target_khz(" in cpu_s
     assert "dada_cpu_down_hyst_ticks(" in cpu_s

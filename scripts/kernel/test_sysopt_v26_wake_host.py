@@ -235,7 +235,7 @@ def test_static_invariants() -> None:
     assert "delay_for_interval(10000, NSEC_PER_MSEC);" in net_s
     assert "if (tick % 6 == 0 && total != said)" in net_s
     assert "void\nredwood_rm_fan_panel_wake(void)" in fan_s
-    assert "(!panel_off && (auto_mode > 0 || manual > 0)) ? 1000u : 10000u" in fan_s
+    assert "fan_idle_wait_ms_v54(panel_off, auto_mode, manual)" in fan_s
 
     # Verify thermal sampling safety in governor when sleeping 2000 ms
     assert "if (ticks % 5 == 0 || sleep_ms >= 1000u)" in cpu_s

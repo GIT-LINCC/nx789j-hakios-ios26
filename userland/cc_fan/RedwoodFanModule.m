@@ -9,11 +9,13 @@
  *       * Returns a fresh RWFanModuleViewController per contentViewControllerForContext:
  *         (matches stock CCUILowPowerModule so Control Gallery preview & CC grid never collide)
  *   - View controller: RWFanModuleViewController : CCUIMenuModuleViewController
- *       * Single tap: toggles Off <-> last active mode (default Quiet Auto), with SF Symbol
- *         fan / fan.fill, mode color accent, and native CCUIStatusUpdate banner.
- *       * Long press: expands native iOS 26 Liquid Glass menu with 4 modes
- *         (Off / Quiet Auto / Performance Auto / Max 100%), trailing checkmark, and live
- *         RPM / duty / SoC & battery temperature in the header subtitle.
+ *       * Single tap: toggles Off <-> last active mode (default Smart Auto, remembers
+ *         Smart Auto or any manual constant speed), with SF Symbol fan / fan.fill,
+ *         mode color accent, and native CCUIStatusUpdate banner.
+ *       * Long press: expands native iOS 26 Liquid Glass menu with 5 modes
+ *         (Off / Smart Auto / Low 45% / Medium 75% / Max 100%), clearly separating
+ *         screen-on+off thermal curve from constant-speed manual override, with
+ *         trailing checkmark and live RPM / duty / SoC & battery temp subtitle.
  *   - Zero dark-screen wakeup / zero idle timer guarantee:
  *       * NO timer exists while collapsed, dismissed, or screen-off.
  *       * 1 Hz telemetry poll runs on a serial background queue ONLY while expanded
@@ -185,11 +187,11 @@ rw_fan_load_last_on_mode(void)
 		if ([val isKindOfClass:[NSNumber class]]) {
 			int m = [val intValue];
 			if (rw_fan_is_valid_on_mode((rw_fan_mode_t)m)) {
-				return (rw_fan_mode_t)m;
+				return rw_fan_normalize_saved_on_mode((rw_fan_mode_t)m);
 			}
 		}
 	}
-	return RW_FAN_MODE_QUIET;
+	return RW_FAN_MODE_PERF;
 }
 
 static void
@@ -395,7 +397,7 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	BOOL zh = rw_fan_is_zh();
 	self.title = zh ? @"散热风扇" : @"Cooling Fan";
 	self.valueText = zh ? @"关闭" : @"Off";
-	self.selectedValueText = zh ? @"静音待命" : @"Quiet Standby";
+	self.selectedValueText = zh ? @"温控待命" : @"Auto Standby";
 	self.subtitle = zh ? @"正在读取风扇状态…" : @"Reading fan telemetry…";
 
 	self.glyphImage = rw_fan_symbol(@"fan", @"fanblades", 24.0, UIImageSymbolWeightMedium);
@@ -404,8 +406,8 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 
 	self.useTrailingCheckmarkLayout = YES;
 	self.indentation = 0;
-	self.minimumMenuItems = 4;
-	self.visibleMenuItems = 4.0;
+	self.minimumMenuItems = 5;
+	self.visibleMenuItems = 5.0;
 
 	[self _rebuildMenuItems];
 	[self _registerStateNotifyIfNeeded];
@@ -561,12 +563,15 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 - (UIColor *)_accentColorForMode:(rw_fan_mode_t)mode
 {
 	switch (mode) {
-	case RW_FAN_MODE_PERF:
+	case RW_FAN_MODE_LOW:
+		return [UIColor systemTealColor];
+	case RW_FAN_MODE_MID:
 		return [UIColor systemOrangeColor];
 	case RW_FAN_MODE_MAX:
 		return [UIColor systemRedColor];
 	case RW_FAN_MODE_MANUAL:
-		return [UIColor systemTealColor];
+		return [UIColor systemIndigoColor];
+	case RW_FAN_MODE_PERF:
 	case RW_FAN_MODE_QUIET:
 	case RW_FAN_MODE_OFF:
 	default:
@@ -580,14 +585,18 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	case RW_FAN_MODE_OFF:
 		return zh ? @"散热风扇：已关闭" : @"Cooling Fan: Off";
 	case RW_FAN_MODE_QUIET:
-		return zh ? @"散热风扇：静音自动" : @"Cooling Fan: Quiet Auto";
+		return zh ? @"散热风扇：静音温控" : @"Cooling Fan: Quiet Auto";
 	case RW_FAN_MODE_PERF:
-		return zh ? @"散热风扇：性能自动" : @"Cooling Fan: Performance";
+		return zh ? @"散热风扇：智能温控" : @"Cooling Fan: Smart Auto";
+	case RW_FAN_MODE_LOW:
+		return zh ? @"散热风扇：低速 45%（恒速）" : @"Cooling Fan: Low 45% (Const)";
+	case RW_FAN_MODE_MID:
+		return zh ? @"散热风扇：中速 75%（恒速）" : @"Cooling Fan: Medium 75% (Const)";
 	case RW_FAN_MODE_MAX:
-		return zh ? @"散热风扇：满速 100%" : @"Cooling Fan: Max 100%";
+		return zh ? @"散热风扇：满速 100%（恒速）" : @"Cooling Fan: Max 100% (Const)";
 	case RW_FAN_MODE_MANUAL:
 	default:
-		return zh ? @"散热风扇：手动" : @"Cooling Fan: Manual";
+		return zh ? @"散热风扇：手动恒速" : @"Cooling Fan: Manual";
 	}
 }
 
@@ -612,9 +621,9 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 			optimistic.running = false;
 			optimistic.duty = 0;
 			optimistic.rpm = 0;
-		} else if (mode == RW_FAN_MODE_MAX) {
+		} else if (duty_v > 0) {
 			optimistic.running = true;
-			optimistic.duty = 100;
+			optimistic.duty = duty_v;
 		}
 	}
 	[self _applyTelemetrySnapshot:&optimistic];
@@ -732,31 +741,39 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 	                                           selected:(cur == RW_FAN_MODE_OFF)
 	                                               mode:RW_FAN_MODE_OFF];
 
-	CCUIMenuModuleItem *quietItem = [self _makeItemWithId:@"rw.fan.quiet"
-	                                                title:zh ? @"静音自动" : @"Quiet Auto"
-	                                             subtitle:zh ? @"温控曲线 1（电池 38°C / SoC 68°C 起转）" : @"Thermal curve 1 (38°C batt / 68°C SoC)"
-	                                           symbolName:@"leaf.fill"
-	                                             fallback:@"fan"
-	                                             selected:(cur == RW_FAN_MODE_QUIET)
-	                                                 mode:RW_FAN_MODE_QUIET];
-
-	CCUIMenuModuleItem *perfItem = [self _makeItemWithId:@"rw.fan.perf"
-	                                               title:zh ? @"性能自动" : @"Performance Auto"
-	                                            subtitle:zh ? @"温控曲线 2（电池 35°C / SoC 58°C 起转）" : @"Thermal curve 2 (35°C batt / 58°C SoC)"
-	                                          symbolName:@"flame.fill"
-	                                            fallback:@"fan.fill"
-	                                            selected:(cur == RW_FAN_MODE_PERF)
+	CCUIMenuModuleItem *autoItem = [self _makeItemWithId:@"rw.fan.auto"
+	                                               title:zh ? @"智能温控" : @"Smart Auto"
+	                                            subtitle:zh ? @"亮/息屏按温控启停（电池 35°C / SoC 58°C）" : @"Thermal curve screen on/off (35°C batt / 58°C SoC)"
+	                                          symbolName:@"thermometer.medium"
+	                                            fallback:@"leaf.fill"
+	                                            selected:(cur == RW_FAN_MODE_PERF || cur == RW_FAN_MODE_QUIET)
 	                                                mode:RW_FAN_MODE_PERF];
 
+	CCUIMenuModuleItem *lowItem = [self _makeItemWithId:@"rw.fan.low"
+	                                              title:zh ? @"低速 45%" : @"Low 45%"
+	                                           subtitle:zh ? @"无视温控 · 45% 恒速（息屏不停）" : @"Ignores thermal curve · Constant 45%"
+	                                         symbolName:@"fan"
+	                                           fallback:@"wind"
+	                                           selected:(cur == RW_FAN_MODE_LOW)
+	                                               mode:RW_FAN_MODE_LOW];
+
+	CCUIMenuModuleItem *midItem = [self _makeItemWithId:@"rw.fan.mid"
+	                                              title:zh ? @"中速 75%" : @"Medium 75%"
+	                                           subtitle:zh ? @"无视温控 · 75% 恒速（息屏不停）" : @"Ignores thermal curve · Constant 75%"
+	                                         symbolName:@"fan.fill"
+	                                           fallback:@"wind"
+	                                           selected:(cur == RW_FAN_MODE_MID)
+	                                               mode:RW_FAN_MODE_MID];
+
 	CCUIMenuModuleItem *maxItem = [self _makeItemWithId:@"rw.fan.max"
-	                                              title:zh ? @"满速散热 (100%)" : @"Max Speed (100%)"
-	                                           subtitle:zh ? @"强制 100% 全速主动散热" : @"Force 100% maximum fan speed"
-	                                         symbolName:@"wind"
-	                                           fallback:@"fan.fill"
+	                                              title:zh ? @"满速 100%" : @"Max 100%"
+	                                           subtitle:zh ? @"无视温控 · 100% 恒速（息屏不停）" : @"Ignores thermal curve · Constant 100%"
+	                                         symbolName:@"flame.fill"
+	                                           fallback:@"wind"
 	                                           selected:(cur == RW_FAN_MODE_MAX)
 	                                               mode:RW_FAN_MODE_MAX];
 
-	[self setMenuItems:@[offItem, quietItem, perfItem, maxItem]];
+	[self setMenuItems:@[offItem, autoItem, lowItem, midItem, maxItem]];
 	_lastMenuMode = cur;
 	_menuZh = zh;
 	_menuBuilt = YES;
@@ -787,8 +804,8 @@ rw_fan_apply_mode_blocking(rw_fan_mode_t mode)
 - (NSString *)moduleDescription
 {
 	return rw_fan_is_zh()
-	    ? @"控制红魔主动散热风扇开关、静音/性能温控曲线与满速散热"
-	    : @"Control RedMagic active cooling fan modes and speed";
+	    ? @"控制红魔主动散热风扇开关、智能温控与手动恒速档位"
+	    : @"Control RedMagic active cooling fan smart auto and manual speeds";
 }
 
 - (UIViewController<CCUIContentModuleContentViewController> *)contentViewControllerForContext:(CCUIContentModuleContext *)context

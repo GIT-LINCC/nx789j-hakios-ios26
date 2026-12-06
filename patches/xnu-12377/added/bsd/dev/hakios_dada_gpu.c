@@ -1054,6 +1054,8 @@ static TUNABLE(uint32_t, gpu_active_hold_ms, "dadagpu_active_hold_ms", 400);   /
 static TUNABLE(uint32_t, gpu_active_hot_dc, "dadagpu_floor_hot_dc", 810);      /* thermal cutoff in 0.1 C (default 81.0 C < dadahot 85 C) */
 static TUNABLE(uint32_t, gpu_splash_zc_cfg, "dadascan_zc", 0);                 /* opt-in zero-copy DPU splash scanout probe (0=off until verified) */
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw, gpu_splash_zc_ok;
+static volatile uint32_t gpu_submit_inflight;
+static volatile uint64_t gpu_slumber_entries, gpu_slumber_wakes;
 static uint32_t gpu_cur_speed = 1;
 static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
@@ -2845,18 +2847,32 @@ extern void dada_gpu_report(const char *why);
 static void
 gpu_oob_wake_locked(void)
 {
-	if (!gpu_slumbering) {
+	if (!__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	uint32_t granted = 0;
+	uint64_t spin_t0 = mach_absolute_time(), spin_limit = 0;
+	nanoseconds_to_absolutetime(50ULL * NSEC_PER_USEC, &spin_limit);
 	Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 30);
+	/* Fast sub-50us poll catches typical 20-50us IFPC wake without a timer quantum hitch. */
+	while (!(granted & (1u << 31))) {
+		granted = G(G8_GMU_GMU2HOST_INTR_INFO);
+		if ((granted & (1u << 31)) || (mach_absolute_time() - spin_t0) >= spin_limit) {
+			break;
+		}
+		__builtin_arm_yield();
+	}
 	for (int i = 0; i < 500 && !(granted & (1u << 31)); i++) {
-		sleep_us(100);
+		sleep_us(50);
 		granted = G(G8_GMU_GMU2HOST_INTR_INFO);
 	}
 	Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
-	gpu_slumbering = false;
-	say("IFPC wake (g2h %08x gx %08x)\n", granted, rd(gpu + GX_GDSCR_OFFSET));
+	__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
+	uint64_t wakes = __atomic_add_fetch(&gpu_slumber_wakes, 1ull, __ATOMIC_RELAXED);
+	if (wakes <= 8ull) {
+		say("IFPC wake #%llu (g2h %08x gx %08x)\n", (unsigned long long)wakes, granted,
+		    rd(gpu + GX_GDSCR_OFFSET));
+	}
 }
 
 /* Pure-integer progressive poll curve for preemption thread (host-testable, FP_ARITH=0). */
@@ -3336,12 +3352,21 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot;
 
 	submit_ring = 0;
-	if (gpu_idle_bw) {
+	__atomic_add_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
+	/* Wake GX IFPC slumber BEFORE restoring HFI perf/bus vote so GMU/GX order matches governor wake. */
+	if (__atomic_load_n(&gpu_slumbering, __ATOMIC_SEQ_CST)) {
+		lck_mtx_lock(preempt_lock);
+		if (__atomic_load_n(&gpu_slumbering, __ATOMIC_SEQ_CST)) {
+			gpu_oob_wake_locked();
+		}
+		lck_mtx_unlock(preempt_lock);
+	}
+	if (__atomic_load_n(&gpu_idle_bw, __ATOMIC_SEQ_CST)) {
 		extern bool hakios_dada_gpu_set_idle_bw(bool idle);
 		(void)hakios_dada_gpu_set_idle_bw(false);
 	}
 	lck_mtx_lock(preempt_lock);
-	if (gpu_slumbering) {
+	if (__atomic_load_n(&gpu_slumbering, __ATOMIC_SEQ_CST)) {
 		gpu_oob_wake_locked();
 	}
 	for (int i = 0; i < 20000; i++) {
@@ -3360,6 +3385,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	}
 	if (room < wanted) {
 		lck_mtx_unlock(preempt_lock);
+		__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 		return 0;
 	}
 	times_add();
@@ -3443,6 +3469,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring_flush(r, start_pos);
 	preempt_trigger();
 	lck_mtx_unlock(preempt_lock);
+	__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 	thread_wakeup((event_t)&preempt_poller);
 	return ticket;
 }
@@ -3456,6 +3483,11 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (preempt_on) {
 		return submit_rings(addresses, words, count);
 	}
+	__atomic_add_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&gpu_idle_bw, __ATOMIC_SEQ_CST)) {
+		extern bool hakios_dada_gpu_set_idle_bw(bool idle);
+		(void)hakios_dada_gpu_set_idle_bw(false);
+	}
 	for (int i = 0; i < 20000; i++) {
 		room = (G(G8_CP_RB_RPTR) + RING_WORDS - ring_at - 1) % RING_WORDS;
 		if (room >= wanted) {
@@ -3464,6 +3496,7 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 		sleep_us(100);
 	}
 	if (room < wanted) {
+		__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 		return 0;
 	}
 	times_add();
@@ -3513,6 +3546,7 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
 	ring_flush_block_range(&core_ring, start_pos, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
+	__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 	return fence;
 }
 
@@ -3930,27 +3964,6 @@ hakios_dada_gpu_speeds(uint32_t *mhz, uint32_t max)
 	return GPU_SPEEDS;
 }
 
-static bool
-gpu_send_vote(uint32_t freq_idx, uint32_t bw_idx)
-{
-	uint32_t vote[4] = { 0, 1, freq_idx, bw_idx };
-	bool ok;
-
-	if (!core_powered || !gmu_runs) {
-		return false;
-	}
-	if (gpu_speed_lock == NULL) {
-		gpu_speed_grp = lck_grp_alloc_init("dada gpu speed", LCK_GRP_ATTR_NULL);
-		gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
-	}
-	lck_mtx_lock(gpu_speed_lock);
-	hfi_quiet = true;
-	ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
-	hfi_quiet = false;
-	lck_mtx_unlock(gpu_speed_lock);
-	return ok;
-}
-
 /* Pure-integer dynamic active-render GPU floor with tunable thermal cutoff (host-testable, FP_ARITH=0):
  * holds >=607 MHz (bus 6) for >=1.5 ms bursts and >=734 MHz (bus 8 + ACV) for >=3.0 ms bursts
  * while bright-screen & below hot_dc (default 81.0 C, clamped 60.0..84.0 C, safely below dadahot=85.0 C). */
@@ -4117,7 +4130,7 @@ gpu_apply_effective_speed(uint32_t requested)
 	hfi_quiet = false;
 	if (ok) {
 		gpu_cur_speed = eff;
-		gpu_idle_bw = false;
+		__atomic_store_n(&gpu_idle_bw, false, __ATOMIC_RELEASE);
 	}
 	lck_mtx_unlock(gpu_speed_lock);
 	return ok;
@@ -4179,14 +4192,15 @@ static int
 sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[384];
+	char buf[448];
 	uint32_t idx = gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 0;
 	uint32_t bus = gpu_bus_index(idx);
 	uint32_t bus_kbps = bus < (sizeof(ddr_kbps) / sizeof(ddr_kbps[0])) ? ddr_kbps[bus] : 0;
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u cur_mhz=%u idx=%u/%u max_mhz=%u bus=%u bus_kbps=%u busy_us=%llu "
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
-	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u",
+	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u "
+	    "slumb_e=%llu slumb_w=%llu",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
@@ -4194,7 +4208,11 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)gpu_total_preempts, core_scratch_nc != 0 ? 1u : 0u,
 	    (unsigned long long)ring_partial_flushes,
 	    gpu_speed_mhz_at(gpu_min_idx), gpu_speed_mhz_at(gpu_max_idx), gpu_speed_mhz_at(gpu_lock_idx),
-	    gpu_slumbering ? 1u : 0u, gpu_idle_bw ? 1u : 0u, gpu_active_hot_dc, gpu_splash_zc_ok ? 1u : 0u);
+	    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    __atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    gpu_active_hot_dc, gpu_splash_zc_ok ? 1u : 0u,
+	    (unsigned long long)__atomic_load_n(&gpu_slumber_entries, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_slumber_wakes, __ATOMIC_RELAXED));
 
 	if (len < 0) {
 		return EINVAL;
@@ -4208,7 +4226,29 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_gpu_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_gpu_stats, "A", "NX789J Adreno 830 live clock, bus, submission and tuning telemetry");
 
-/* Drop/restore GMU RPMh DDR/LLCC/ACV bandwidth vote (bw=0 = 0 KB/s, releases SH0/MC0/ACV during screen-off idle) */
+uint64_t hakios_dada_gpu_total_submits(void);
+uint64_t
+hakios_dada_gpu_total_submits(void)
+{
+	return __atomic_load_n(&gpu_total_submits[0], __ATOMIC_RELAXED) +
+	       __atomic_load_n(&gpu_total_submits[1], __ATOMIC_RELAXED);
+}
+
+bool hakios_dada_gpu_is_slumbering(void);
+bool
+hakios_dada_gpu_is_slumbering(void)
+{
+	return __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE);
+}
+
+bool hakios_dada_gpu_is_idle_bw(void);
+bool
+hakios_dada_gpu_is_idle_bw(void)
+{
+	return __atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE);
+}
+
+/* Drop/restore GMU RPMh DDR/LLCC/ACV bandwidth vote (bw=0 = 0 KB/s, Dekker race-free under gpu_speed_lock) */
 bool hakios_dada_gpu_set_idle_bw(bool idle);
 bool
 hakios_dada_gpu_set_idle_bw(bool idle)
@@ -4216,15 +4256,40 @@ hakios_dada_gpu_set_idle_bw(bool idle)
 	if (!core_powered || !gmu_runs) {
 		return false;
 	}
-	if (idle == gpu_idle_bw) {
-		return true;
-	}
 	if (idle) {
-		if (gpu_send_vote(1, 0)) {
-			gpu_idle_bw = true;
+		if (gpu_speed_lock == NULL) {
+			gpu_speed_grp = lck_grp_alloc_init("dada gpu speed", LCK_GRP_ATTR_NULL);
+			gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
+		}
+		lck_mtx_lock(gpu_speed_lock);
+		if (__atomic_load_n(&gpu_idle_bw, __ATOMIC_SEQ_CST)) {
+			lck_mtx_unlock(gpu_speed_lock);
 			return true;
 		}
-		return false;
+		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u || !all_done()) {
+			lck_mtx_unlock(gpu_speed_lock);
+			return false;
+		}
+		/* Dekker protocol: publish gpu_idle_bw=true BEFORE re-checking inflight & sending HFI so a
+		 * concurrent submit either aborts us before HFI or blocks on gpu_speed_lock and wakes immediately. */
+		__atomic_store_n(&gpu_idle_bw, true, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u || !all_done()) {
+			__atomic_store_n(&gpu_idle_bw, false, __ATOMIC_RELEASE);
+			lck_mtx_unlock(gpu_speed_lock);
+			return false;
+		}
+		uint32_t vote[4] = { 0, 1, 1, 0 };
+		hfi_quiet = true;
+		bool ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
+		hfi_quiet = false;
+		if (!ok) {
+			__atomic_store_n(&gpu_idle_bw, false, __ATOMIC_RELEASE);
+		}
+		lck_mtx_unlock(gpu_speed_lock);
+		return ok;
+	}
+	if (!__atomic_load_n(&gpu_idle_bw, __ATOMIC_SEQ_CST)) {
+		return true;
 	}
 	uint32_t req = (gpu_last_requested_speed >= 1 && gpu_last_requested_speed < GPU_SPEEDS)
 	    ? gpu_last_requested_speed
@@ -4232,7 +4297,7 @@ hakios_dada_gpu_set_idle_bw(bool idle)
 	return gpu_apply_effective_speed(req);
 }
 
-/* Screen-off IFPC GX power collapse (opt-in dadagpu_ifpc=1): release OOB_GPU when panel off & idle; re-acquire on wake/submit */
+/* IFPC GX power collapse (dadagpu_ifpc=1): release OOB_GPU when idle (dark or bright true-idle); re-acquire on wake/submit */
 bool hakios_dada_gpu_set_slumber(bool sleep);
 bool
 hakios_dada_gpu_set_slumber(bool sleep)
@@ -4242,19 +4307,24 @@ hakios_dada_gpu_set_slumber(bool sleep)
 	}
 	lck_mtx_lock(preempt_lock);
 	if (sleep) {
-		if (gpu_slumbering) {
+		if (__atomic_load_n(&gpu_slumbering, __ATOMIC_SEQ_CST)) {
 			lck_mtx_unlock(preempt_lock);
 			return true;
 		}
-		if (!all_done() || preempt_state != PREEMPT_NONE) {
+		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u ||
+		    !all_done() || preempt_state != PREEMPT_NONE) {
 			lck_mtx_unlock(preempt_lock);
 			return false;
 		}
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
-		gpu_slumbering = true;
+		__atomic_store_n(&gpu_slumbering, true, __ATOMIC_SEQ_CST);
+		uint64_t entries = __atomic_add_fetch(&gpu_slumber_entries, 1ull, __ATOMIC_RELAXED);
 		lck_mtx_unlock(preempt_lock);
-		sleep_ms(15);
-		say("IFPC screen-off slumber entered (gx %08x)\n", rd(gpu + GX_GDSCR_OFFSET));
+		if (entries <= 4ull) {
+			sleep_ms(15);
+			say("IFPC slumber entered #%llu (gx %08x)\n", (unsigned long long)entries,
+			    rd(gpu + GX_GDSCR_OFFSET));
+		}
 		return true;
 	} else {
 		gpu_oob_wake_locked();

@@ -7,13 +7,28 @@
 #ifndef REDWOOD_ANISETTE_UTIL_H
 #define REDWOOD_ANISETTE_UTIL_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
-#define RW_ANISETTE_URL_PATH      "/private/var/hakios_sapd/anisette_url.txt"
-#define RW_ANISETTE_DEFAULT_RINFO 17106176ULL
+#define RW_ANISETTE_URL_PATH          "/private/var/hakios_sapd/anisette_url.txt"
+#define RW_ANISETTE_DEFAULT_RINFO     17106176ULL
+#define RW_AUTH_NATIVE_MODE_PATH      "/private/var/hakios_sapd/auth_native_mode.txt"
+#define RW_AUTH_NATIVE_MODE_MAX_BYTES 64
+#define RW_AUTH_NATIVE_ITUNES_UA_STR  "iTunes/12.13 (Macintosh; OS X 14.5)"
+
+typedef enum {
+	RW_AUTH_NATIVE_OFF       = 0,
+	RW_AUTH_NATIVE_FAST      = 1,
+	RW_AUTH_NATIVE_ITUNES_UA = 2,
+} rw_auth_native_mode_t;
 
 static inline bool
 rw_anisette_sanitize_url(const char *raw, char *out, size_t cap)
@@ -251,5 +266,118 @@ rw_anisette_check_kbsync_json_body(const char *body, size_t body_len,
 	if (bytes_out != NULL) *bytes_out = nbytes;
 	return has_kb && nbytes >= 64ULL;
 }
+
+static inline int
+rw_ascii_tolower(int c)
+{
+	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static inline bool
+rw_ascii_streq_ci(const char *a, const char *b)
+{
+	if (a == NULL || b == NULL) return false;
+	while (*a != '\0' && *b != '\0') {
+		if (rw_ascii_tolower((unsigned char)*a) != rw_ascii_tolower((unsigned char)*b)) {
+			return false;
+		}
+		a++;
+		b++;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+/* Parse auth_native_mode.txt content into explicit mode; unrecognized/malformed text fails closed to OFF. */
+static inline rw_auth_native_mode_t
+rw_auth_native_parse_mode(const char *raw, size_t len)
+{
+	char tok[24];
+	size_t i = 0u, n = 0u;
+
+	if (raw == NULL || len == 0u) return RW_AUTH_NATIVE_OFF;
+	while (i < len && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) {
+		i++;
+	}
+	if (i >= len || raw[i] == '#') return RW_AUTH_NATIVE_OFF;
+	while (i < len && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\r' && raw[i] != '\n' && raw[i] != '\0') {
+		if (n + 1u >= sizeof(tok)) return RW_AUTH_NATIVE_OFF;
+		tok[n++] = raw[i++];
+	}
+	tok[n] = '\0';
+	if (rw_ascii_streq_ci(tok, "fast")) return RW_AUTH_NATIVE_FAST;
+	if (rw_ascii_streq_ci(tok, "itunes-ua")) return RW_AUTH_NATIVE_ITUNES_UA;
+	return RW_AUTH_NATIVE_OFF;
+}
+
+static inline rw_auth_native_mode_t
+rw_auth_native_should_rewrite(
+    bool is_accountsd,
+    bool anisette_enabled,
+    rw_auth_native_mode_t mode,
+    const char *http_method,
+    const char *host,
+    const char *path)
+{
+	if (!is_accountsd || !anisette_enabled) return RW_AUTH_NATIVE_OFF;
+	if (mode != RW_AUTH_NATIVE_FAST && mode != RW_AUTH_NATIVE_ITUNES_UA) return RW_AUTH_NATIVE_OFF;
+	if (!rw_ascii_streq_ci(http_method, "POST")) return RW_AUTH_NATIVE_OFF;
+	if (!rw_ascii_streq_ci(host, "auth.itunes.apple.com")) return RW_AUTH_NATIVE_OFF;
+	if (path == NULL || strcmp(path, "/auth/v1/native") != 0) return RW_AUTH_NATIVE_OFF;
+	return mode;
+}
+
+#ifndef _WIN32
+static inline bool
+rw_auth_native_validate_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_uid)
+{
+	if (!S_ISREG(mode)) return false;
+	if (uid != expected_uid) return false;
+	if ((mode & (mode_t)0022) != 0) return false;
+	if (size <= 0 || size > (off_t)RW_AUTH_NATIVE_MODE_MAX_BYTES) return false;
+	return true;
+}
+
+/*
+ * Read auth_native_mode.txt with C1 security invariants:
+ * - Missing file (ENOENT) -> default RW_AUTH_NATIVE_FAST (caller still gates on anisette_url active).
+ * - Symlink (ELOOP), non-root, group/world-writable, FIFO, directory, oversized (>64 B), or I/O error
+ *   -> fail-closed RW_AUTH_NATIVE_OFF.
+ */
+static inline rw_auth_native_mode_t
+rw_auth_native_read_mode_uid(const char *path, uid_t expected_uid)
+{
+	char buf[RW_AUTH_NATIVE_MODE_MAX_BYTES + 1];
+	struct stat st;
+	int fd;
+	size_t total = 0u;
+
+	if (path == NULL || path[0] == '\0') return RW_AUTH_NATIVE_OFF;
+	do {
+		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	} while (fd < 0 && errno == EINTR);
+	if (fd < 0) {
+		return (errno == ENOENT) ? RW_AUTH_NATIVE_FAST : RW_AUTH_NATIVE_OFF;
+	}
+	if (fstat(fd, &st) != 0 ||
+	    !rw_auth_native_validate_stat(st.st_mode, st.st_uid, st.st_size, expected_uid)) {
+		close(fd);
+		return RW_AUTH_NATIVE_OFF;
+	}
+	while (total < (size_t)RW_AUTH_NATIVE_MODE_MAX_BYTES) {
+		ssize_t r = read(fd, buf + total, (size_t)RW_AUTH_NATIVE_MODE_MAX_BYTES - total);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			close(fd);
+			return RW_AUTH_NATIVE_OFF;
+		}
+		if (r == 0) break;
+		total += (size_t)r;
+	}
+	close(fd);
+	if (total == 0u) return RW_AUTH_NATIVE_OFF;
+	buf[total] = '\0';
+	return rw_auth_native_parse_mode(buf, total);
+}
+#endif /* !_WIN32 */
 
 #endif /* REDWOOD_ANISETTE_UTIL_H */
