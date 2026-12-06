@@ -224,7 +224,10 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.AMPIDService" in srp.JETSAM_SYSTEM_XPCSERVICE_UPDATES
     assert "com.apple.widgetkit-extension" in srp.JETSAM_EXTENSION_UPDATES
     assert "com.apple.akd" in srp.JETSAM_DAEMON_UPDATES
-    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v45 valid")
+    assert "com.apple.mediaplaybackd" in srp.JETSAM_DAEMON_UPDATES
+    assert "com.apple.cloudd" in srp.JETSAM_DAEMON_UPDATES
+    assert "com.apple.bird" in srp.JETSAM_DAEMON_UPDATES
+    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v46 valid")
 
 
 def main() -> int:

@@ -291,6 +291,19 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "ActiveSoftMemoryLimit": 48,
         "InactiveHardMemoryLimit": 32,
     },
+    # v46: prevent mediaplaybackd InactiveHard 25 MiB bug-298 kill after video playback (ActiveSoft=2300 preserved)
+    # and protect iCloud / iCloud Drive sign-in daemons (cloudd 24/24, bird 12/12) on 8 GiB NX789J
+    "com.apple.mediaplaybackd": {
+        "InactiveHardMemoryLimit": 160,
+    },
+    "com.apple.cloudd": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+    },
+    "com.apple.bird": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
 }
 
 JETSAM_EXTENSION_UPDATES: dict[str, dict[str, Any]] = {
@@ -841,9 +854,12 @@ def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         ("com.apple.amsengagementd", 64, 48),
         ("com.apple.storekitd", 48, 32),
         ("com.apple.jetpackassetd", 48, 32),
+        ("com.apple.cloudd", 64, 48),
+        ("com.apple.bird", 48, 32),
     ):
         assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["ActiveSoftMemoryLimit"], soft_min)
         assert _limit_ge(v4_ver["Daemon"]["Override"][dname]["InactiveHardMemoryLimit"], hard_min)
+    assert _limit_ge(v4_ver["Daemon"]["Override"]["com.apple.mediaplaybackd"]["InactiveHardMemoryLimit"], 160)
     if has_ext_section:
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["ActiveHardMemoryLimit"], 64)
         assert _limit_ge(v4_ver["Extension"]["Override"]["com.apple.fileprovider-nonui"]["InactiveHardMemoryLimit"], 48)
