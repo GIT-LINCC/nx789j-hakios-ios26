@@ -4899,6 +4899,23 @@ sp_shutdown_m4_still_if_active(void)
 	pthread_mutex_unlock(&g_swreg_lock);
 }
 
+/* Soft-knee freerun LTM203/SWTMC ADRC ceiling (without HW IFE LTMDC spatial stats):
+ * preserves 1:1 up to 1.80x, then gently compresses above 1.80x with 0.50x slope up to 2.40x
+ * (aligning route=2 MFNR & 1F M4 midtone exposure with Stage 3 DeghostHDR & Stock Android),
+ * while cam3ad_m4_build_live_scene() keeps ofe_drc_gain_dark <= 1.45x to block black washout. */
+static inline float
+sp_clamp_freerun_adrc(float raw_drc)
+{
+	if (!isfinite(raw_drc) || raw_drc < 1.0f) {
+		return 1.0f;
+	}
+	if (raw_drc <= 1.80f) {
+		return raw_drc;
+	}
+	float k = 1.80f + 0.50f * (raw_drc - 1.80f);
+	return (k > 2.40f) ? 2.40f : k;
+}
+
 static bool
 sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera_frame *f,
     const uint8_t *raw, bool hw_isz_2x, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
@@ -4932,12 +4949,9 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	req.sensor_id    = f->sensor;
 	req.sensor_gain  = sensor_gain;
 	req.digital_gain = dig;
-	/* Match proven SPG3/SPG4 freerun LTM203 ceiling (<=1.80x without HW LTMDC spatial stats):
-	 * prevents ADRC=3.00 from lifting black levels +1.35 EV and blowing out shadow noise. */
-	float m4_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 0.0f;
-	if (m4_drc > 1.80f) {
-		m4_drc = 1.80f;
-	}
+	/* Soft-knee freerun LTM203 ADRC ceiling (1:1 up to 1.80x, 0.50x slope up to 2.40x):
+	 * restores Stock Android indoor midtone brightness without lifting dark blacks. */
+	float m4_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? sp_clamp_freerun_adrc(isp->drc) : 0.0f;
 	req.drc_gain     = m4_drc;
 	if (r_g > 0.25f && b_g > 0.25f) {
 		req.wb_r = r_g / g_g;
@@ -5143,12 +5157,13 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 		req.wb_g = 1.0f;
 		req.wb_b = b_g / g_g;
 	}
-	/* Non-HDR M3+M4 MFNR / Bypass feeds adrc_gain straight into freerun M4 OFE+IPE680 LTM203:
-	 * enforce the proven <=1.80x ceiling (v9_all 8.69/10 parity), while preserving full raw ADRC
-	 * for DeghostHDR (num_short > 0), whose Stage 3 tone-mapper compresses M4 drc <= 1.35x. */
+	/* Non-HDR M3+M4 MFNR / Bypass feeds adrc_gain into freerun M4 OFE+IPE680 LTM203:
+	 * apply soft-knee ceiling <= 2.40x (matching Stage 3 DeghostHDR & Stock Android),
+	 * while preserving full raw ADRC for DeghostHDR (num_short > 0) whose Stage 3 tone-mapper
+	 * applies raw_adrc and compresses M4 drc <= 1.35x. */
 	float m3_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	if (num_short == 0u && m3_drc > 1.80f) {
-		m3_drc = 1.80f;
+	if (num_short == 0u) {
+		m3_drc = sp_clamp_freerun_adrc(m3_drc);
 	}
 	req.adrc_gain  = m3_drc;
 	req.hdr_gain   = (num_short > 0u && isfinite(hdr_gain) && hdr_gain > 1.0f) ? hdr_gain : 1.0f;

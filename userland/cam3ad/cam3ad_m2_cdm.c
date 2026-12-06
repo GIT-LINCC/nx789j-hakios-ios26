@@ -3179,22 +3179,26 @@ cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
 	}
 
 	/* Without live hardware IFE LTMDC spatial stats (pLTMStats == NULL), OFEHWLSWTMC +
-	 * IPE680 LTM203 execute in freerun global-boost mode: cap ADRC <= 1.85f and
-	 * ofe_drc_gain_dark <= 1.50f (Stock Android camx_r1 max 1.4978, seq=69 1.015/1.218)
-	 * so ADRC=3.00 / dark_boost=3.00 never washes out dark shadows by +1.35 EV. */
+	 * IPE680 LTM203 execute in freerun global-boost mode: apply a smooth soft-knee above
+	 * 1.85f (0.50x slope, ceiling 2.40f) for raw live-3A ADRC (and hard-cap caller-supplied
+	 * params->drc_gain <= 2.40f without double-compressing), while strictly clamping
+	 * ofe_drc_gain_dark <= 1.45f (Stock Android camx_r1 1.20..1.49) to block black washout. */
 	float drc = 1.25f;
 	if (params != NULL && m4_finite_in(params->drc_gain, 1.0f, 8.0f)) {
-		drc = params->drc_gain;
+		drc = (params->drc_gain > 2.40f) ? 2.40f : params->drc_gain;
 	} else if (has_3a && m4_finite_in(live_3a->adrc_gain, 1.0f, 8.0f)) {
 		drc = live_3a->adrc_gain;
-	}
-	if (drc > 1.85f) {
-		drc = 1.85f;
+		if (drc > 1.85f) {
+			drc = 1.85f + 0.50f * (drc - 1.85f);
+			if (drc > 2.40f) {
+				drc = 2.40f;
+			}
+		}
 	}
 	out_scene->drc_gain = drc;
 	out_scene->drc_gain_dark = 1.0f;
 	if (has_3a && m4_finite_in(live_3a->dark_boost, 1.0f, 4.0f)) {
-		out_scene->ofe_drc_gain_dark = (live_3a->dark_boost > 1.50f) ? 1.50f : live_3a->dark_boost;
+		out_scene->ofe_drc_gain_dark = (live_3a->dark_boost > 1.45f) ? 1.45f : live_3a->dark_boost;
 	} else {
 		out_scene->ofe_drc_gain_dark = 1.0f;
 	}

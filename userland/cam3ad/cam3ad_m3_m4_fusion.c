@@ -539,11 +539,21 @@ cam3ad_m3_refine_handoff_from_quality(
 		has_metric = true;
 	}
 
-	/* Measured RAW Bayer SNR gain (only when anchor has real measurable noise >= 0.5 DN) */
+	/* Measured RAW Bayer noise reduction (only when anchor has real measurable noise >= 0.5 DN).
+	 * For Stage 3 RawHDR / DeghostHDR, ADRC tone-mapping scales both signal and noise upward, so
+	 * qual->snr_gain_db reports signal-normalized SNR while qual->fused_noise_std holds the true
+	 * post-tonemap pixel noise amplitude entering M4 IPE680 ANR142: use anchor_std/fused_std so
+	 * M4 never under-denoises ADRC-lifted shadows! */
 	if (isfinite(qual->anchor_noise_std) && qual->anchor_noise_std >= 0.5f &&
 	    isfinite(qual->snr_gain_db)) {
-		const float snr_lin = (qual->snr_gain_db > 0.0f) ? powf(10.0f, qual->snr_gain_db * 0.05f) : 1.0f;
-		const float s_div = fmaxf(1.0f, snr_lin);
+		float s_div = 1.0f;
+		if ((route == CAM3AD_M3_ROUTE_STAGE3_HDR || route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&
+		    isfinite(qual->fused_noise_std) && qual->fused_noise_std > 1e-4f) {
+			s_div = fmaxf(1.0f, qual->anchor_noise_std / qual->fused_noise_std);
+		} else {
+			const float snr_lin = (qual->snr_gain_db > 0.0f) ? powf(10.0f, qual->snr_gain_db * 0.05f) : 1.0f;
+			s_div = fmaxf(1.0f, snr_lin);
+		}
 		if (s_div < meas_div) meas_div = s_div;
 		has_metric = true;
 	}
@@ -1613,7 +1623,6 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
     uint16_t *out_raw, cam3ad_m3_raw_quality_t *out_qual)
 {
 	(void)iso_short;
-	(void)adrc_gain;
 	if (normal_frames == NULL || short_frames == NULL || out_raw == NULL ||
 	    num_normal < 1u || num_normal > CAM3AD_M3_MAX_NORMAL_FRAMES ||
 	    num_short < 1u || num_short > CAM3AD_M3_MAX_SHORT_FRAMES ||
@@ -1626,6 +1635,16 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	if (out_qual != NULL) memset(out_qual, 0, sizeof(*out_qual));
 
 	const float eff_hdr_gain = (isfinite(hdr_gain) && hdr_gain > 1.25f) ? hdr_gain : 4.0f;
+	/* Honor QTI AEC ADRC gain (matching Stock libmfnr_network.so::tone_map_raw hdr_gain * adrc_gain)
+	 * coordinated with Step 7 cam3ad_m3_compute_m4_handoff() post-HDR M4 drc compression so total
+	 * Stage 3 * M4 midtone exposure matches Stock Android seamlessly without -1.3 EV underexposure. */
+	const float eff_adrc = m3_clamp_f(isfinite(adrc_gain) ? adrc_gain : 1.0f, 1.0f, 3.0f);
+	const float m4_drc_post = m3_clamp_f(1.0f + (eff_adrc - 1.0f) / fmaxf(eff_hdr_gain, 2.0f), 1.0f, 1.35f);
+	const float target_tot_drc = (eff_adrc <= 1.80f)
+	    ? eff_adrc
+	    : fminf(2.70f, 1.80f + 0.70f * (eff_adrc - 1.80f));
+	const float raw_adrc = fmaxf(1.0f, target_tot_drc / m4_drc_post);
+	float mean_sig_gain = raw_adrc;
 	const int w = (int)width;
 	const int h = (int)height;
 	const int w2 = w >> 1;
@@ -1939,12 +1958,13 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 			}
 			if (err != CAM3AD_CL_SUCCESS) rc = -16;
 
-			/* Generate 4 virtual exposures: gain0=1.0 (highlights), gain_i=sqrt(G), gain1=G (normal), gain2=G*lift */
+			/* Generate 4 Stock virtual exposures scaled by raw_adrc:
+			 * gain0=1.0 (highlights), gain_i=sqrt(G*raw_adrc), gain1=G*raw_adrc (ADRC-lifted normal), gain2=gain1*lift */
 			if (rc == 0) {
-				float g0 = 1.0f;
-				float gi = sqrtf(eff_hdr_gain);
-				float g1 = eff_hdr_gain;
-				float g2v = eff_hdr_gain * (is_night_hdr ? 1.45f : 1.15f);
+				float g0  = 1.0f;
+				float g1  = eff_hdr_gain * raw_adrc;
+				float gi  = sqrtf(g0 * g1);
+				float g2v = g1 * (is_night_hdr ? 1.25f : 1.10f);
 				void *k_gen = r.create_kernel(r.program, "gen_merge_inputs", &err);
 				if (k_gen != NULL && err == CAM3AD_CL_SUCCESS) {
 					r.set_arg_svm(k_gen, 0u, tm_in);
@@ -2070,7 +2090,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 				} else {
 					float g0 = 1.0f;
 					float isp_g = 1.0f;
-					float max_g = eff_hdr_gain * (is_night_hdr ? 1.5f : 1.25f);
+					float max_g = eff_hdr_gain * raw_adrc * (is_night_hdr ? 1.45f : 1.30f);
 					float min_v = 16.0f;
 					void *kt = r.create_kernel(r.program, "tm_ratio", &err);
 					if (kt != NULL && err == CAM3AD_CL_SUCCESS) {
@@ -2091,18 +2111,133 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 					if (err != CAM3AD_CL_SUCCESS) {
 						rc = -26;
 					} else {
-						/* Apply smooth linear tone-map gain to hdr_f32 Bayer -> 10-bit out_raw */
-						const float ratio_scale = max_g / 65535.0f;
-						for (size_t i = 0u; i < npix; i++) {
-							float lin = fmaxf(hdr_f32[i] - black_level, 0.0f);
-							float g_px = (float)ratio_u16[i] * ratio_scale;
-							/* Preserve highlight shoulder roll-off so recovered highlights stay crisp & unclipped */
-							float mapped = lin * g_px;
-							if (mapped > w_b * 0.85f) {
-								float excess = (mapped - w_b * 0.85f) / (w_b * 0.15f);
-								mapped = w_b * (0.85f + 0.145f * (excess / (1.0f + excess)));
+						/* Pass A: Measure 99.9th-percentile highlight peak L_hi in normal-exposure linear units
+						 * [1.0 .. eff_hdr_gain] directly from linear hdr_f32 (note: gen_merge_inputs updates
+						 * tm_in in-place to gamma space, so we compute linear WB-weighted quad luma here).
+						 * clip=0% scenes (L_hi=1.0) use full 10-bit range; HDR scenes reserve exact shoulder. */
+						uint32_t hist[256];
+						memset(hist, 0, sizeof(hist));
+						uint64_t hist_total = 0ULL;
+						const float inv_wb = 1.0f / w_b;
+						const float norm_scale = inv_wb * eff_hdr_gain;
+						const float bin_scale = 255.0f / eff_hdr_gain;
+						for (int qy = 0; qy < h2; qy += 2) {
+							const size_t r0 = (size_t)(qy * 2) * (size_t)w;
+							const size_t r1 = r0 + (size_t)w;
+							for (int qx = 0; qx < w2; qx += 2) {
+								const size_t x0 = (size_t)(qx * 2);
+								const float c0 = fmaxf(hdr_f32[r0 + x0]      - black_level, 0.0f);
+								const float c1 = fmaxf(hdr_f32[r0 + x0 + 1u] - black_level, 0.0f);
+								const float c2 = fmaxf(hdr_f32[r1 + x0]      - black_level, 0.0f);
+								const float c3 = fmaxf(hdr_f32[r1 + x0 + 1u] - black_level, 0.0f);
+								const float rmax = fmaxf(fmaxf(c0, c1), fmaxf(c2, c3));
+								const float w0 = c0 * wb_local[0];
+								const float w1 = c1 * wb_local[1];
+								const float w2 = c2 * wb_local[2];
+								const float w3 = c3 * wb_local[3];
+								const float wb_avg = 0.25f * (w0 + w1 + w2 + w3);
+								const float wb_max = fmaxf(fmaxf(w0, w1), fmaxf(w2, w3));
+								const float lum_lin = 0.70f * wb_avg + 0.30f * wb_max;
+								const float x_norm = fmaxf(rmax, lum_lin) * norm_scale;
+								int b = (int)(x_norm * bin_scale);
+								if (b < 0) b = 0;
+								if (b > 255) b = 255;
+								hist[b]++;
+								hist_total++;
 							}
-							out_raw[i] = m3_round_clamp_u16(mapped + black_level, white_level);
+						}
+						float L_hi = 1.0f;
+						if (hist_total > 0ULL) {
+							const uint64_t thr999 = (hist_total * 999ULL) / 1000ULL;
+							uint64_t acc = 0ULL;
+							for (int b = 0; b < 256; b++) {
+								acc += hist[b];
+								if (acc >= thr999) {
+									L_hi = ((float)b + 0.5f) / bin_scale;
+									break;
+								}
+							}
+						}
+						L_hi = m3_clamp_f(L_hi, 1.0f, eff_hdr_gain);
+						const float y_hi = 0.94f;
+						const float k_sh = fmaxf(0.0f, (raw_adrc / y_hi) - (1.0f / L_hi));
+
+						/* Pass B: Apply strictly monotonic C1 rational ADRC curve + zero-DC Stock Laplacian
+						 * micro-contrast uniformly across all 4 signed Bayer pixels of each 2x2 quad:
+						 *  - Eliminates Mertens non-monotonic solarization & -1.3 EV exposure crush;
+						 *  - Preserves exact R:Gr:Gb:B white-balance ratios in shadows/midtones/highlights;
+						 *  - Signed (hdr_f32 - bl) scaling keeps sub-black dark read noise zero-mean (no cast). */
+						double sig_gain_sum = 0.0;
+						uint64_t sig_gain_cnt = 0ULL;
+						for (int qy = 0; qy < h2; qy++) {
+							const size_t r0 = (size_t)(qy * 2) * (size_t)w;
+							const size_t r1 = r0 + (size_t)w;
+							const int qy_m = (qy >= 8) ? (qy - 8) : 0;
+							const int qy_p = (qy + 8 < h2) ? (qy + 8) : (h2 - 1);
+							const size_t rm = (size_t)(qy_m * 2) * (size_t)w;
+							const size_t rp = (size_t)(qy_p * 2) * (size_t)w;
+							for (int qx = 0; qx < w2; qx++) {
+								const size_t x0 = (size_t)(qx * 2);
+								const float s0 = hdr_f32[r0 + x0]      - black_level;
+								const float s1 = hdr_f32[r0 + x0 + 1u] - black_level;
+								const float s2 = hdr_f32[r1 + x0]      - black_level;
+								const float s3 = hdr_f32[r1 + x0 + 1u] - black_level;
+								const float c0 = fmaxf(s0, 0.0f);
+								const float c1 = fmaxf(s1, 0.0f);
+								const float c2 = fmaxf(s2, 0.0f);
+								const float c3 = fmaxf(s3, 0.0f);
+								const float rmax = fmaxf(fmaxf(c0, c1), fmaxf(c2, c3));
+								const float rmax_norm = rmax * norm_scale;
+								const float w0 = c0 * wb_local[0];
+								const float w1 = c1 * wb_local[1];
+								const float w2 = c2 * wb_local[2];
+								const float w3 = c3 * wb_local[3];
+								const float wb_avg = 0.25f * (w0 + w1 + w2 + w3);
+								const float wb_max = fmaxf(fmaxf(w0, w1), fmaxf(w2, w3));
+								const float lum_lin = 0.70f * wb_avg + 0.30f * wb_max;
+								const float x_norm = fmaxf(rmax, lum_lin) * norm_scale;
+
+								float g_base = raw_adrc / (1.0f + k_sh * x_norm);
+								float y_base = x_norm * g_base;
+								if (y_base > y_hi && x_norm > 1e-6f) {
+									float ex = y_base - y_hi;
+									float y_cap = y_hi + 0.045f * (ex / (0.045f + ex));
+									g_base = y_cap / x_norm;
+								}
+
+								float g_norm = g_base;
+								if (x_norm > 0.05f) {
+									const int qx_m = (qx >= 8) ? (qx - 8) : 0;
+									const int qx_p = (qx + 8 < w2) ? (qx + 8) : (w2 - 1);
+									const float r_cur = (float)ratio_u16[r0 + x0];
+									const float r_avg = 0.25f * (
+									    (float)ratio_u16[r0 + (size_t)(qx_m * 2)] +
+									    (float)ratio_u16[r0 + (size_t)(qx_p * 2)] +
+									    (float)ratio_u16[rm + x0] +
+									    (float)ratio_u16[rp + x0]);
+									if (r_avg > 16.0f) {
+										float local_mod = m3_clamp_f(r_cur / r_avg, 0.90f, 1.12f);
+										float detail_amt = m3_clamp_f((x_norm - 0.05f) / 0.15f, 0.0f, 1.0f);
+										g_norm = g_base * (1.0f + detail_amt * (local_mod - 1.0f));
+									}
+								}
+								if (rmax_norm * g_norm > 0.975f && rmax_norm > 1e-6f) {
+									g_norm = 0.975f / rmax_norm;
+								}
+								if (x_norm >= 0.005f && x_norm <= 0.35f) {
+									sig_gain_sum += (double)g_norm;
+									sig_gain_cnt++;
+								}
+
+								const float g_hdr = g_norm * eff_hdr_gain;
+								out_raw[r0 + x0]      = m3_round_clamp_u16(s0 * g_hdr + black_level, white_level);
+								out_raw[r0 + x0 + 1u] = m3_round_clamp_u16(s1 * g_hdr + black_level, white_level);
+								out_raw[r1 + x0]      = m3_round_clamp_u16(s2 * g_hdr + black_level, white_level);
+								out_raw[r1 + x0 + 1u] = m3_round_clamp_u16(s3 * g_hdr + black_level, white_level);
+							}
+						}
+						if (sig_gain_cnt > 0ULL) {
+							mean_sig_gain = m3_clamp_f((float)(sig_gain_sum / (double)sig_gain_cnt), 0.5f, 4.0f);
 						}
 					}
 					m3_svm_free(&r, ratio_u16);
@@ -2136,7 +2271,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 		out_qual->anchor_noise_std = anchor_std;
 		out_qual->fused_noise_std = fused_std;
 		out_qual->snr_gain_db = (anchor_std > 1e-4f && fused_std > 1e-4f)
-		    ? 20.0f * log10f(anchor_std / fused_std) : 0.0f;
+		    ? 20.0f * log10f((anchor_std * mean_sig_gain) / fused_std) : 0.0f;
 		out_qual->mean_fusion_weight = (num_normal >= 2u) ? mfnr_q.mean_fusion_weight : 1.0f;
 		const double ghost_pct_half = (npix2 > 0u) ? (100.0 * (double)ghost_half_px / (double)npix2) : 0.0;
 		const double ghost_pct_mm = (npix4 > 0u) ? (100.0 * (double)mismatch_ghost_px / (double)npix4) : 0.0;

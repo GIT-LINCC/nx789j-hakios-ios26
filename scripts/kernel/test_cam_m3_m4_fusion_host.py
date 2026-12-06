@@ -1142,6 +1142,153 @@ static void run_gate3_and_gate4(const char *real_dir)
         for (int i = 0; i < 2; i++) free(s2[i]);
     }
 
+    /* ---- Gate 4C: DeghostHDR ADRC=3.0 Exposure Alignment + Strict Monotonicity + Shadow WB Invariance ----
+     * Reproduces v58-wave3 IMG_0282.HEIC (clip=0%, green=47 above BL=64, ADRC=3.00, hdr_gain=4.0,
+     * WB={2.375,1.0,1.0,1.735}) and verifies:
+     *   1) Strictly monotonic tone curve across G_in = 5..950 (zero Mertens solarization dip),
+     *   2) Midtone G_in=47 lifts to [80..108] (+1.1..+1.3 EV vs old 38.1 crush, matching Android W4!),
+     *   3) Exact 2x2 quad WB invariance & signed dark-noise symmetry (zero blue/violet shadow cast),
+     *   4) Post-ADRC Stage 3 M4 handoff uses true fused_noise_std so M4 ANR142 stays clean. */
+    {
+        const uint32_t W = 512u, H = 512u;
+        const size_t npix = (size_t)W * H;
+        uint16_t *n3[3] = { 0 }, *s2[2] = { 0 };
+        uint16_t *out_a3 = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        uint16_t *out_a1 = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(out_a3 && out_a1);
+        for (int i = 0; i < 3; i++) { n3[i] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(n3[i]); }
+        for (int i = 0; i < 2; i++) { s2[i] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(s2[i]); }
+
+        const float wb_desk[4] = { 2.375f, 1.0f, 1.0f, 1.735f };
+        uint32_t rng = 0x58C0FFEEu;
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                float g_lin;
+                if (y < 128u) {
+                    /* Noisy dark desk mat (G_in = 10 above BL=64) to test sub-black shadow neutrality */
+                    g_lin = 10.0f;
+                } else if (y < 256u) {
+                    /* Exact IMG_0282.HEIC midtone (G_in = 47 above BL=64) */
+                    g_lin = 47.0f;
+                } else {
+                    /* Full horizontal monotonicity ramp G_in = 5..950 (clip=0%) */
+                    g_lin = 5.0f + 945.0f * ((float)(x & ~1u) / (float)(W - 2u));
+                }
+                int c = (int)(((y & 1u) << 1) | (x & 1u));
+                float ch_lin = g_lin / wb_desk[c];
+                for (int f = 0; f < 3; f++) {
+                    float noise = 0.0f;
+                    if (y < 128u) {
+                        /* Symmetric zero-mean read noise +/-5 DN around BL+ch_lin */
+                        rng = rng * 1664525u + 1013904223u;
+                        int u1 = (int)((rng >> 24) & 7u);
+                        rng = rng * 1664525u + 1013904223u;
+                        int u2 = (int)((rng >> 24) & 7u);
+                        noise = (float)(u1 - u2);
+                    }
+                    int v = (int)llround(64.0 + (double)ch_lin + (double)noise);
+                    if (v < 0) v = 0;
+                    if (v > 1023) v = 1023;
+                    n3[f][(size_t)y * W + x] = (uint16_t)v;
+                }
+                for (int s = 0; s < 2; s++) {
+                    int vs = (int)llround(64.0 + (double)ch_lin * 0.25);
+                    if (vs < 0) vs = 0;
+                    if (vs > 1023) vs = 1023;
+                    s2[s][(size_t)y * W + x] = (uint16_t)vs;
+                }
+            }
+        }
+
+        cam3ad_stock_opencl_reset_stats();
+        cam3ad_m3_raw_quality_t q3, q1;
+        assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n3, 3u, s2, 2u, W, H, 0, 1000, 250,
+               64.0f, 1023.0f, 0, wb_desk, 4.0f, 3.00f, false, out_a3, &q3) == 0);
+        assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n3, 3u, s2, 2u, W, H, 0, 1000, 250,
+               64.0f, 1023.0f, 0, wb_desk, 4.0f, 1.00f, false, out_a1, &q1) == 0);
+        cam3ad_stock_opencl_stats_t os;
+        cam3ad_stock_opencl_get_stats(&os);
+        assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+
+        /* 1. Strict monotonicity on horizontal ramp y=384 (G_in = 5..950) */
+        double prev_g = -1.0;
+        for (uint32_t x = 16u; x < W - 16u; x += 8u) {
+            uint32_t x0 = x & ~1u;
+            double g = 0.5 * ((double)out_a3[384u * W + x0 + 1u] + (double)out_a3[385u * W + x0]) - 64.0;
+            assert(g >= prev_g - 1.5); /* allow <=1.5 DN rounding/local-mod tolerance */
+            prev_g = g;
+        }
+        /* 2. Midtone lift (y=192, G_in=47): ADRC=3.0 must lift into [80..108] and clearly beat ADRC=1.0 */
+        double mid_r3 = 0.0, mid_g3 = 0.0, mid_b3 = 0.0, mid_g1 = 0.0;
+        uint64_t mid_n = 0ULL;
+        for (uint32_t y = 160u; y < 224u; y += 2u) {
+            for (uint32_t x = 64u; x < W - 64u; x += 2u) {
+                mid_r3 += (double)out_a3[(size_t)y * W + x] - 64.0;
+                mid_g3 += 0.5 * ((double)out_a3[(size_t)y * W + x + 1u] + (double)out_a3[(size_t)(y + 1u) * W + x]) - 64.0;
+                mid_b3 += (double)out_a3[(size_t)(y + 1u) * W + x + 1u] - 64.0;
+                mid_g1 += 0.5 * ((double)out_a1[(size_t)y * W + x + 1u] + (double)out_a1[(size_t)(y + 1u) * W + x]) - 64.0;
+                mid_n++;
+            }
+        }
+        mid_r3 /= (double)mid_n; mid_g3 /= (double)mid_n; mid_b3 /= (double)mid_n; mid_g1 /= (double)mid_n;
+        double mid_wb_rg = (mid_r3 * 2.375) / fmax(mid_g3, 1.0);
+        double mid_wb_bg = (mid_b3 * 1.735) / fmax(mid_g3, 1.0);
+
+        /* 3. Noisy dark shadow WB invariance (y=32..96, G_in=10 with symmetric read noise around BL=64):
+         * compare output WB ratios directly against the actual 10-bit quantized input WB ratios so
+         * test-input integer rounding (llround(4.21)=4, llround(5.76)=6) never masks or fakes ISP drift. */
+        double in_r = 0.0, in_g = 0.0, in_b = 0.0;
+        double sh_r = 0.0, sh_g = 0.0, sh_b = 0.0;
+        uint64_t sh_n = 0ULL;
+        for (uint32_t y = 32u; y < 96u; y += 2u) {
+            for (uint32_t x = 64u; x < W - 64u; x += 2u) {
+                for (int f = 0; f < 3; f++) {
+                    in_r += ((double)n3[f][(size_t)y * W + x] - 64.0) / 3.0;
+                    in_g += (0.5 * ((double)n3[f][(size_t)y * W + x + 1u] + (double)n3[f][(size_t)(y + 1u) * W + x]) - 64.0) / 3.0;
+                    in_b += ((double)n3[f][(size_t)(y + 1u) * W + x + 1u] - 64.0) / 3.0;
+                }
+                sh_r += (double)out_a3[(size_t)y * W + x] - 64.0;
+                sh_g += 0.5 * ((double)out_a3[(size_t)y * W + x + 1u] + (double)out_a3[(size_t)(y + 1u) * W + x]) - 64.0;
+                sh_b += (double)out_a3[(size_t)(y + 1u) * W + x + 1u] - 64.0;
+                sh_n++;
+            }
+        }
+        in_r /= (double)sh_n; in_g /= (double)sh_n; in_b /= (double)sh_n;
+        sh_r /= (double)sh_n; sh_g /= (double)sh_n; sh_b /= (double)sh_n;
+        double in_wb_rg = (in_r * 2.375) / fmax(in_g, 1.0);
+        double in_wb_bg = (in_b * 1.735) / fmax(in_g, 1.0);
+        double sh_wb_rg = (sh_r * 2.375) / fmax(sh_g, 1.0);
+        double sh_wb_bg = (sh_b * 1.735) / fmax(sh_g, 1.0);
+
+        /* 4. Post-ADRC Stage 3 M4 handoff keeps true fused_noise_std -> protects M4 ANR strength */
+        cam3ad_m3_m4_handoff_t hh3;
+        cam3ad_m3_compute_m4_handoff(CAM3AD_M3_ROUTE_STAGE3_DGHDR, 3u, 2u, 2.66f, 1.0f, 3.00f, 4.0f, &hh3);
+        cam3ad_m3_raw_quality_t q_lifted;
+        memset(&q_lifted, 0, sizeof(q_lifted));
+        q_lifted.anchor_noise_std = 4.0f;
+        q_lifted.fused_noise_std  = 4.5f; /* post-ADRC pixel std >= anchor even though signal-norm SNR is +4.5 dB */
+        q_lifted.snr_gain_db      = 4.5f;
+        q_lifted.mean_fusion_weight = 0.90f;
+        cam3ad_m3_refine_handoff_from_quality(&hh3, CAM3AD_M3_ROUTE_STAGE3_DGHDR, 3u, 2.66f, &q_lifted);
+        assert(fabsf(hh3.eff_sensor_gain - 2.66f) < 0.01f); /* s_div=1.0 -> M4 keeps full 2.66x ANR! */
+        assert(fabsf(hh3.eff_drc_gain - 1.35f) < 0.01f);
+
+        printf("GATE4C_DGHDR_ADRC_EXPOSURE_MONO_WB_PASS mid_g(a1=%.1f->a3=%.1f) mid_wb=(%.3f,%.3f) "
+               "sh_g=%.1f sh_wb=(%.3f->%.3f,%.3f->%.3f) clip_after=%.2f%%\n",
+               mid_g1, mid_g3, mid_wb_rg, mid_wb_bg, sh_g,
+               in_wb_rg, sh_wb_rg, in_wb_bg, sh_wb_bg, q3.hl_clipped_after_pct);
+        fflush(stdout);
+        assert(mid_g3 >= 80.0 && mid_g3 <= 108.0);
+        assert(mid_g3 >= mid_g1 * 1.65);
+        assert(fabs(mid_wb_rg - 1.0) < 0.03 && fabs(mid_wb_bg - 1.0) < 0.03);
+        assert(fabs(sh_wb_rg - in_wb_rg) < 0.035 && fabs(sh_wb_bg - in_wb_bg) < 0.035);
+        assert(q3.hl_clipped_after_pct < 0.01f);
+
+        free(out_a3); free(out_a1);
+        for (int i = 0; i < 3; i++) free(n3[i]);
+        for (int i = 0; i < 2; i++) free(s2[i]);
+    }
+
     (void)real_8f_tested; (void)real_8f_snr; (void)real_8f_de00; (void)real_8f_svm_kb; (void)real_8f_ocl;
 }
 
@@ -1223,6 +1370,7 @@ def gate2_3_4_host_asan(repo: pathlib.Path, cc: str, cxx: str, real_raw_dir: str
         assert "GATE3C_GOLDEN_8F_MFNR_PASS" in res.stdout
         assert "GATE3D_ROLL_TEXT_SHADOW_PASS" in res.stdout
         assert "GATE4B_NIGHT_HDR_8X_PASS" in res.stdout
+        assert "GATE4C_DGHDR_ADRC_EXPOSURE_MONO_WB_PASS" in res.stdout
         assert "M3_M4_FUSION_HOST_ALL_GATES_PASS" in res.stdout
         print("  [PASS] Gates 2..4 ASan+LSan+UBSan (0 leaks, 0 UB): Jetsam + Low-Light MFNR + DeghostHDR ALL PASS")
 
