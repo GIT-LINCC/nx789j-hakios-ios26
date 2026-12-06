@@ -436,6 +436,7 @@ for req in \
   "$SYNC/userland/redwood_fp_f2.c" \
   "$SYNC/userland/redwood_fp_f2.h" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
+  "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
   "$SYNC/scripts/userland/build_inject26_t112.py" \
   "$SYNC/scripts/userland/build_settings_fix_t113.py" \
   "$SYNC/scripts/pack/sysopt_rootfs_patch.py"; do
@@ -1015,11 +1016,17 @@ install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
 install -m 0755 "$BIN_OUT/libredwood-vt.dylib" "$STAGE/lib/libredwood-vt.dylib"
-mkdir -p "$STAGE/videodecoders" "$STAGE/videoencoders"
+mkdir -p "$STAGE/videodecoders" "$STAGE/videoencoders" "$STAGE/vision"
 ln -sfn /redwood/lib/libredwood-vt.dylib "$STAGE/videodecoders/H8.videodecoder"
 ln -sfn /redwood/lib/libredwood-vt.dylib "$STAGE/videoencoders/HEVCH9.videoencoder"
+PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/gen_vision_mrc_model.py" \
+  --out-dir "$STAGE/vision"
+test -s "$STAGE/vision/mrcdetector.espresso.net"
+test -s "$STAGE/vision/mrcdetector.espresso.shape"
+test -s "$STAGE/vision/mrcdetector.espresso.weights_nonane"
 grep -qa "VideoDecoders" "$STAGE/sbin/init"
 grep -qa "VideoEncoders" "$STAGE/sbin/init"
+grep -qa "Vision.framework" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/iris_enc_test" "$STAGE/bin/iris_enc_test"
 install -m 0755 "$BIN_OUT/iris_dec_test" "$STAGE/bin/iris_dec_test"
 install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"

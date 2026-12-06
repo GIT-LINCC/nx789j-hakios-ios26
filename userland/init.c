@@ -2619,10 +2619,12 @@ main(int argc, char **argv, char **envp)
 			}
 		}
 		/*
-		 * Non-destructive union bindfs overlays for native VideoToolbox HW plugin
-		 * discovery (/System/Library/VideoDecoders/H8.videodecoder and
-		 * /System/Library/VideoEncoders/HEVCH9.videoencoder -> /redwood/lib/libredwood-vt.dylib).
-		 * MNT_UNION keeps underlying stock files such as AV1SW.metallib visible.
+		 * Non-destructive union bindfs overlays for:
+		 *  - native VideoToolbox HW plugin discovery (/System/Library/VideoDecoders/H8.videodecoder
+		 *    and /System/Library/VideoEncoders/HEVCH9.videoencoder -> /redwood/lib/libredwood-vt.dylib),
+		 *  - Vision.framework CPU/Metal mrcdetector.espresso.{net,shape,weights_nonane} bridge
+		 *    (enables VNDetectBarcodesRequest Rev 2/3/4 via native Quagga without H18 ANE).
+		 * MNT_UNION keeps all underlying stock files (AV1SW.metallib, Vision Info.plist/metallibs) visible.
 		 */
 		static const struct {
 			const char *rel;
@@ -2630,6 +2632,7 @@ main(int argc, char **argv, char **envp)
 		} vt_union_binds[] = {
 			{ "/videodecoders", "/System/Library/VideoDecoders" },
 			{ "/videoencoders", "/System/Library/VideoEncoders" },
+			{ "/vision", "/System/Library/Frameworks/Vision.framework" },
 		};
 		for (i = 0; i < sizeof(vt_union_binds) / sizeof(vt_union_binds[0]); i++) {
 			const char *from = in_image(vt_union_binds[i].rel);
