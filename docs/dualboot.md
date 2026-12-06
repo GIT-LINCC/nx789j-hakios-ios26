@@ -41,9 +41,11 @@ dualboot/
 ├── uefi/
 │   └── BootManagerLib/              # 覆盖至 uefi-nx789j 的交互式双系统 UEFI 库
 │       ├── BootManagerLib.inf
-│       ├── XnuLoader.c              # 双系统主循环、LUN 4 UFS 只读加载 XNUP、第二屏硬件重启
+│       ├── DualBootHandoff.h        # v9 64 字节交接契约、完整性校验与重叠边界检查（共享单测）
+│       ├── DirectAndroidHandoff.S   # v9 EL1 原地直启汇编（GICv3/Timer 静默、PoC+LoC 清刷、0xA75FE000 跳板）
+│       ├── XnuLoader.c              # 双系统主循环、v9 免重启直启 Android、LUN 4 UFS 延迟加载 XNUP、第二屏重启
 │       ├── VisorUi.h / VisorUi.c    # 120 Hz DPU 双缓冲渲染引擎（MD3 + 钛银暗黑液态玻璃 + 按压动效）
-│       ├── NxTouch.h / NxTouch.c    # Goodix GT9916 SPI + RPMh 裸机 250 Hz 触控驱动
+│       ├── NxTouch.h / NxTouch.c    # Goodix GT9916 SPI + RPMh 裸机 250 Hz 触控驱动与零残留反初始化
 │       ├── VisorFontSans.c          # 子像素抗锯齿无衬线字库
 │       ├── VisorFontMono.c          # JetBrains Mono 等宽字库（BSD-2-Clause，源自 Visor-BootManager）
 │       └── VisorIcons.c             # 抗锯齿 Android / Apple / Power 图标
@@ -57,7 +59,12 @@ dualboot/
 
 ## 三、工作原理简述
 
-1. **启动 Android 15**：菜单在 `0xA75FF000` 与 `0xA7FFF000` 两处安全物理内存写入 16 份带汉明容错（`≤ 24/128 bit`）的 128-bit 魔数并触发 `VIRT_WDT` 热重启；`BootShim.Dualboot.S` 重启命中魔数后立即擦除双备份魔数，经 `0xA764A000` 位置无关跳板将你原厂 Android GKI 内核完整搬运至精确 `0xA8000000`、清空 `.bss` 并冲刷缓存，原封不动启动 Android 15。
+1. **启动 Android 15（v9 免重启内存原地直启 `< 1 s`，热重启自动兜底）**：
+   - `BootShim.Dualboot.S` 进入 `SILICIUM_UEFI.fd` 前，在 `UEFI_FD_Reserved` 保留地址 `0xA75FF800` 写入带魔数（`"NXDBHFV9"`）与 64-bit 雪崩校验和的 64 字节 `DUALBOOT_HANDOFF` 结构体（记录原厂 ABL `fdt_pa`、`shim_head_pa`、`android_offset`、`android_bytes`、`android_image_size`、`fdt_total_size`）并刷出 D-Cache；
+   - 进入菜单时**延迟 UFS 预检**（未选 iOS 前零触碰 UFSHCI 与 `APPS_SMMU`），同时为 `NxSmmuConfigureSid60()` 提供精确反向还原 `NxSmmuRestoreSid60()`；
+   - 选择 **Android 15**（或 8 秒倒计时到期）时，`DualBootToAndroidDirect()` 校验交接块魔数/校验和、FDT `0xD00DFEED`、内核 `"ARM\x64"` 与 `initrd`/FDT 无重叠后，依次执行 `NxTouchDeinit()`（静默 QUP1 SE4 SPI/DMA 中断、复位 GT9916 清除 SRAM 补丁并复原 TLMM 与新增 GCC 投票）、`VisorUiDeinit(Ui, TRUE)`（切回 60 Hz、复原 `0xFC800000` SSPP 过渡帧并冲刷至 PoC、还原 `Display_Reserved` 为 `WT|XP`、释放全部 51 MiB UI 缓冲）、`NxSmmuRestoreSid60()` 与 `gBS->ExitBootServices()`；
+   - `DirectAndroidHandoff.S` 严格遵循 Linux `Documentation/arch/arm64/booting.rst`：关 DAIF、停 `CNTP_CTL_EL0`/`CNTV_CTL_EL0`、静默 GICv3（`ICC_IGRPEN1_EL1=0`、仅在 `GICD_CTLR.DS==1` 时写 `ICC_IGRPEN0_EL1` 避免高通 TZ 下 NS-EL1 陷阱、清并去激活当前 CPU GICR PPI 与全部 GICD SPI）、将原厂 GKI 内核重叠安全搬运至 `0xA8000000` 并清零 `.bss`、执行 VA `dc civac`（PoC）+ 关 `C` 位后全级 `dc cisw`（LoC）清除 UEFI 残留脏行、关 `M`/`I` + `tlbi vmalle1` + `ic iallu`，经位于 `UEFI_FD_Reserved`（避开实时 `UEFI_Stack 0xA760D000..0xA764D000`）的 `0xA75FE000` 独立 PIC 跳板以 `x0=fdt_pa, x1=x2=x3=0` 直接跳转 `0xA8000000` 续启 Android 15；
+   - 若上述任一预检或 `ExitBootServices()` 失败，自动无缝回落 `DualBootToAndroidFallback()`（`0xA75FF000`/`0xA7FFF000` 双 16 份汉明容错 Cookie + `VIRT_WDT` 动态等待 `WaitMs + 500 ms` 热重启兜底）。
 2. **启动 iOS 26.6.2（零残留交接）**：
    - 双引导菜单的 5 块 UI 帧缓冲（约 51 MiB）优先从 **4 GiB 以上**常规内存分配，绝不挤占或碎片化 4 GiB 以下仅 171 MiB 的 `DXE_Heap`；
    - 菜单通过裸机只读 UFSHCI（`0x01D84000` + SMMU SID `0x60`）读取 `LUN 4 vendor_boot_a` 中的 `XNUP` 载荷到 `0xA8000000`（实时刷新进度条）后，立即完整复原 UFSHCI 寄存器（`UTRLBA/UTRLBAU/UTRLRSR/UTRIACR/AHIT/IE`）并释放 UFS DMA 缓冲；

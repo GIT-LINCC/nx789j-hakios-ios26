@@ -2040,7 +2040,8 @@ VisorUiDeinit (
     if (Dpu->Pending) { (VOID)DpuFlushTaken (Dpu, 40000U); Dpu->Pending = FALSE; }
     if (Ctx->BackBuf != NULL) {
       CopyRowsToScanout (Ctx->Fb, Ctx->Stride, Ctx->BackBuf, Ctx->Width, 0, (INT32)Ctx->Height);
-      WriteBackDataCacheRange (Ctx->Fb, (UINTN)Ctx->Stride * 4U * Ctx->Height);
+      WriteBackInvalidateDataCacheRange (Ctx->Fb, (UINTN)Ctx->Stride * 4U * Ctx->Height);
+      __asm__ volatile ("dsb sy" ::: "memory");
     }
     for (UINT32 p = 0; p < 10U; p++) {
       if ((Dpu->PipeMask & (1U << p)) != 0U) {
@@ -2051,6 +2052,9 @@ VisorUiDeinit (
     DpuKick (Dpu);
     (VOID)DpuFlushTaken (Dpu, 40000U);
     Dpu->Shown = -1; Dpu->Ready = FALSE;
+  } else if (Ctx->Fb != NULL && Ctx->Stride != 0U && Ctx->Height != 0U) {
+    WriteBackInvalidateDataCacheRange (Ctx->Fb, (UINTN)Ctx->Stride * 4U * Ctx->Height);
+    __asm__ volatile ("dsb sy" ::: "memory");
   }
 
   /* Restore Display_Reserved offscreen DPU buffer pages back to original WT | XP attribute */

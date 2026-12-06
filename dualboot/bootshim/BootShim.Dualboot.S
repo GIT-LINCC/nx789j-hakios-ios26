@@ -1,7 +1,11 @@
 /*
- * BootShim.Dualboot.S (v2) - RedMagic 10 Pro (NX789J, SM8750)
- * Relocates stock Android 15 GKI kernel to exact 0xA8000000 via 0xA764A000 trampoline
- * so Android always starts at exact 2 MiB-aligned stock load address regardless of ABL's gzip base!
+ * BootShim.Dualboot.S (v9) - RedMagic 10 Pro (NX789J, SM8750)
+ * - Records a 64-byte validated DUALBOOT_HANDOFF block at 0xA75FF800 before entering
+ *   SILICIUM_UEFI.fd so the UEFI menu can hand off directly to Android 15 in-place (< 1s,
+ *   zero warm reboot) while keeping the proven dual-cookie + VIRT_WDT reboot path as fallback.
+ * - Preserves offline charger (act=C) and GKI v4 Recovery/Fastbootd (act=R) passthrough.
+ * - Relocates stock Android 15 GKI kernel to exact 0xA8000000 via 0xA764A000 trampoline
+ *   on warm-reboot/passthrough paths regardless of ABL's gzip base.
  */
 
 #ifndef ANDROID_KERNEL_OFFSET
@@ -18,6 +22,9 @@
 #endif
 #ifndef DUALBOOT_COOKIE_A
 #define DUALBOOT_COOKIE_A     0xA75FF000
+#endif
+#ifndef DUALBOOT_HANDOFF_PA
+#define DUALBOOT_HANDOFF_PA   0xA75FF800
 #endif
 #ifndef DUALBOOT_COOKIE_B
 #define DUALBOOT_COOKIE_B     0xA7FFF000
@@ -118,6 +125,9 @@ _BootUefi:
   mov   w23, #'U'
   bl    _LogShimRamoops
 
+  /* Persist validated 64-byte direct-boot handoff struct at DUALBOOT_HANDOFF_PA (0xA75FF800) */
+  bl    _WriteHandoff
+
   /* Copy SILICIUM_UEFI.fd from (_Head + 0x1000) -> FD_BASE (0xA7100000) */
   ldr   x10, =FD_BASE
   add   x11, x20, #0x1000
@@ -134,6 +144,66 @@ _BootUefi:
   isb
   mov   x0, x19
   br    x5
+
+/* Write 64-byte DUALBOOT_HANDOFF struct to DUALBOOT_HANDOFF_PA (0xA75FF800) & clean D-cache:
+ *   +0x00: magic              (0x395646484244584E = "NXDBHFV9")
+ *   +0x08: fdt_pa             (x19)
+ *   +0x10: shim_head_pa       (x20)
+ *   +0x18: android_offset     (ANDROID_KERNEL_OFFSET)
+ *   +0x20: android_bytes      (ANDROID_KERNEL_BYTES)
+ *   +0x28: android_image_size (ANDROID_IMAGE_SIZE)
+ *   +0x30: fdt_total_size     (be32(*(fdt_pa + 4)) if valid 0xD00DFEED FDT, else 0)
+ *   +0x38: checksum           (64-bit avalanche hash over +0x00..+0x30)
+ */
+_WriteHandoff:
+  mov   x28, x30
+  mov   x16, xzr
+  cbz   x19, 1f
+  tst   x19, #3
+  b.ne  1f
+  ldr   x11, =0x80000000
+  cmp   x19, x11
+  b.lo  1f
+  ldr   x11, =0xFFE00000
+  cmp   x19, x11
+  b.hs  1f
+  ldr   w12, [x19, #0]
+  rev   w12, w12
+  ldr   w13, =0xD00DFEED
+  cmp   w12, w13
+  b.ne  1f
+  ldr   w16, [x19, #4]
+  rev   w16, w16
+1:
+  ldr   x10, =DUALBOOT_HANDOFF_PA
+  ldr   x11, =0x395646484244584E
+  str   x11, [x10, #0x00]
+  str   x19, [x10, #0x08]
+  str   x20, [x10, #0x10]
+  ldr   x11, =ANDROID_KERNEL_OFFSET
+  str   x11, [x10, #0x18]
+  ldr   x11, =ANDROID_KERNEL_BYTES
+  str   x11, [x10, #0x20]
+  ldr   x11, =ANDROID_IMAGE_SIZE
+  str   x11, [x10, #0x28]
+  str   x16, [x10, #0x30]
+
+  ldr   x11, =0x9E3779B97F4A7C15
+  ldr   x12, =0xBF58476D1CE4E5B9
+  mov   x13, x10
+  mov   w14, #7
+2:
+  ldr   x15, [x13], #8
+  eor   x11, x11, x15
+  mul   x11, x11, x12
+  eor   x11, x11, x11, lsr #31
+  subs  w14, w14, #1
+  b.ne  2b
+  str   x11, [x10, #0x38]
+
+  mov   x11, #64
+  bl    _CleanDcacheRange
+  ret   x28
 
 /* Copy PIC trampoline to SHIM_TRAMPOLINE_PA (0xA764A000) so we can safely relocate
  * stock Android GKI kernel from (x20 + 0x400000) to EXACT 0xA8000000 even if x20 == 0xA8000000! */

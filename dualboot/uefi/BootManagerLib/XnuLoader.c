@@ -1,9 +1,11 @@
 /**
-  NX789J Route-1 Dual-Boot Core v8 (120Hz Interactive Touch + Multi-Page Menu)
-  - Proven DualBootToAndroid() (dual 16-copy cookies @ 0xA75FF000 & 0xA7FFF000 + VIRT_WDT)
+  NX789J Route-1 Dual-Boot Core v9 (In-Place Direct Android 15 Boot + 120Hz Interactive Menu)
+  - DualBootToAndroidDirect(): < 1s zero-reboot in-place ARM64 Linux handoff (booting.rst)
+    using 64-byte BootShim handoff @ 0xA75FF800, GICv3/Timer quiesce, and 0xA75FE000 PIC trampoline
+  - Automatic DualBootToAndroidFallback(): dual 16-copy cookies @ 0xA75FF000 & 0xA7FFF000 + VIRT_WDT
+  - Zero dirty UFS/SMMU on menu entry (deferred UFS probe + exact NxSmmuRestoreSid60())
   - Proven DualBootToIos() (bare-metal read-only UFSHCI 0x01D84000 + SMMU SID 0x60 + live UFS progress)
-  - Proven DualBootPowerOff() (HVC PSCI_SYSTEM_OFF 0x84000008)
-  - Page 2 Hardware Reboot Modes (PMK8550 SDAM 0x71:0x48 Recovery/Fastboot, SCM EDL 9008, Cold Reset)
+  - Proven DualBootPowerOff() & Page 2 Hardware Reboot Modes (Recovery/Fastboot/EDL/Cold Reset)
   - Decoupled 120Hz Dual-Design-Language UI (VisorUi.c) & Goodix GT9916 Live Touch (NxTouch.c)
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -26,6 +28,7 @@
 #include "XnuLoader.h"
 #include "VisorUi.h"
 #include "NxTouch.h"
+#include "DualBootHandoff.h"
 
 #define DUALBOOT_COOKIE_A    0xA75FF000ULL
 #define DUALBOOT_COOKIE_B    0xA7FFF000ULL
@@ -133,11 +136,16 @@ STATIC VOID ClearDloadAndSdi (VOID) {
   (VOID)SmcCall4 (scm_base | 0x0110ULL, 2ULL, 0ULL, 0ULL, &r1);
 }
 
-STATIC VOID DualBootToAndroid (VOID) {
+STATIC VOID NxDelayUs (UINT64 Us);
+
+STATIC VOID DualBootToAndroidFallback (VOID) {
   volatile UINT64 *BankA = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_A;
   volatile UINT64 *BankB = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_B;
-  LogRaw ("[DualBoot-v8] Booting Android 15: arming dual 16-copy cookies @ 0x%lx & 0x%lx\r\n",
-          DUALBOOT_COOKIE_A, DUALBOOT_COOKIE_B);
+  BOOLEAN BsAlive = (gST != NULL && gST->BootServices != NULL);
+  if (BsAlive) {
+    LogRaw ("[DualBoot-v9] Android warm-reboot fallback: arming dual 16-copy cookies @ 0x%lx & 0x%lx\r\n",
+            DUALBOOT_COOKIE_A, DUALBOOT_COOKIE_B);
+  }
   for (UINTN i = 0; i < DUALBOOT_SLOTS; i++) {
     BankA[i * 2 + 0] = DUALBOOT_MAGIC_LO;
     BankA[i * 2 + 1] = DUALBOOT_MAGIC_HI;
@@ -157,15 +165,25 @@ STATIC VOID DualBootToAndroid (VOID) {
   }
   UINT64 rc = SmcCall4 (VIRT_WDT_CONTROL, 3ULL, 0ULL, 0ULL, NULL);
   UINT64 rp = SmcCall4 (VIRT_WDT_PET, 0ULL, 0ULL, 0ULL, NULL);
-  LogRaw ("[DualBoot-v8] VIRT_WDT(%lu ms): set=%lx ctl=%lx pet=%lx\r\n", WaitMs, rt, rc, rp);
-  if (rt == 0ULL && rc == 0ULL && rp == 0ULL) gBS->Stall (4000000);
+  UINT64 StallUs = DualBootFallbackWdtStallUs (WaitMs);
+  if (BsAlive) {
+    LogRaw ("[DualBoot-v9] VIRT_WDT(%lu ms, stall=%lu ms): set=%lx ctl=%lx pet=%lx\r\n",
+            WaitMs, StallUs / 1000ULL, rt, rc, rp);
+  }
+  if (rt == 0ULL && rc == 0ULL && rp == 0ULL) {
+    if (BsAlive) gBS->Stall ((UINTN)StallUs);
+    else NxDelayUs (StallUs);
+  }
   (VOID)HvcCall3 (PSCI_SYSTEM_RESET2, 0ULL, 0ULL);
-  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  (VOID)HvcCall3 (0x84000009ULL, 0ULL, 0ULL);
+  if (gRT != NULL) {
+    gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  }
   for (;;) {}
 }
 
 STATIC VOID DualBootPowerOff (VOID) {
-  LogRaw ("[DualBoot-v8] Powering off via HVC PSCI_SYSTEM_OFF...\r\n");
+  LogRaw ("[DualBoot-v9] Powering off via HVC PSCI_SYSTEM_OFF...\r\n");
   ClearDloadAndSdi ();
   (VOID)HvcCall3 (PSCI_SYSTEM_OFF, 0ULL, 0ULL);
   gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
@@ -181,6 +199,11 @@ STATIC BOOLEAN  mUfsSaved = FALSE;
 STATIC BOOLEAN  mUfsActive = FALSE;
 STATIC UINT32   mFwUtrlba = 0, mFwUtrlbau = 0, mFwUtrlrsr = 0;
 STATIC UINT32   mFwIe = 0, mFwAhit = 0, mFwUtriacr = 0;
+STATIC BOOLEAN  mSmmuModified = FALSE;
+STATIC BOOLEAN  mSmmuReused = FALSE;
+STATIC UINT32   mSmmuSlot = 0U, mSmmuBank = 0U, mSmmuCbOff = 0U;
+STATIC UINT32   mSmmuOrigSmr = 0U, mSmmuOrigS2cr = 0U;
+STATIC UINT32   mSmmuOrigCbar = 0U, mSmmuOrigCba2r = 0U, mSmmuOrigCbSctlr = 0U;
 
 STATIC UINT64 NxTicksFromUs (UINT64 Us) {
   UINT64 Freq = READ_SYSREG (CNTFRQ_EL0);
@@ -235,6 +258,29 @@ STATIC BOOLEAN HcWaitReg (UINT32 Off, UINT32 Mask, UINT32 Want, UINT64 TimeoutUs
   }
 }
 
+STATIC VOID NxSmmuRestoreSid60 (VOID) {
+  if (!mSmmuModified) return;
+  if (!NxEnsureMmioMapped (NX_SMMU_PA, NX_SMMU_MAP_SIZE)) return;
+  /* Reverse ARM SMMUv2 order: disable/restore SMR route first, then S2CR, CBAR, CB_SCTLR, CBA2R */
+  if (!mSmmuReused) {
+    SmWr (0x800U + 4U * mSmmuSlot, mSmmuOrigSmr);
+    SmWr (0xC00U + 4U * mSmmuSlot, mSmmuOrigS2cr);
+    SmWr (0x1000U + 4U * mSmmuBank, mSmmuOrigCbar);
+    SmWr (mSmmuCbOff, mSmmuOrigCbSctlr);
+  }
+  SmWr (0x1800U + 4U * mSmmuBank, mSmmuOrigCba2r);
+  SmWr (0x68U, 0xFFFFFFFFU);
+  SmWr (0x70U, 0xFFFFFFFFU);
+  UINT64 St = READ_SYSREG (CNTVCT_EL0), Lim = NxTicksFromUs (100000);
+  while ((SmRd (0x74U) & 1U) != 0U) {
+    if (READ_SYSREG (CNTVCT_EL0) - St >= Lim) break;
+    NxDelayUs (10);
+  }
+  LogRaw ("[DualBoot-v9] SMMU sid=0x60 restored (slot=%u bank=%u smr=%08x s2cr=%08x)\r\n",
+          mSmmuSlot, mSmmuBank, mSmmuOrigSmr, mSmmuOrigS2cr);
+  mSmmuModified = FALSE;
+}
+
 STATIC BOOLEAN NxSmmuConfigureSid60 (VOID) {
   UINT32 Idr0 = SmRd (0x20U), Idr1 = SmRd (0x24U), Idr2 = SmRd (0x28U);
   if (!(Idr0 & (1U << 30)) || !(Idr2 & (1U << 12))) return FALSE;
@@ -263,13 +309,31 @@ STATIC BOOLEAN NxSmmuConfigureSid60 (VOID) {
     if (Bad || Slot == 0xFFFFFFFFU) continue;
     UINT32 Cb = (Pages + Bank) * 4096U;
     UINT32 Sctlr = SmRd (Cb);
-    if ((Sctlr & 1U) || (Reuse && (Sctlr != 0 || SmRd (0x1000U + 4U * Bank) != 0x10000U ||
-        (SmRd (0x1800U + 4U * Bank) & ~1U) != 0))) continue;
+    UINT32 OrigSmr = SmRd (0x800U + 4U * Slot);
+    UINT32 OrigS2cr = SmRd (0xC00U + 4U * Slot);
+    UINT32 OrigCbar = SmRd (0x1000U + 4U * Bank);
+    UINT32 OrigCba2r = SmRd (0x1800U + 4U * Bank);
+    if ((Sctlr & 1U) || (Reuse && (Sctlr != 0 || OrigCbar != 0x10000U || (OrigCba2r & ~1U) != 0))) continue;
+    if (!mSmmuModified && (!Reuse || OrigCba2r != 1U)) {
+      mSmmuModified    = TRUE;
+      mSmmuReused      = Reuse;
+      mSmmuSlot        = Slot;
+      mSmmuBank        = Bank;
+      mSmmuCbOff       = Cb;
+      mSmmuOrigSmr     = OrigSmr;
+      mSmmuOrigS2cr    = OrigS2cr;
+      mSmmuOrigCbar    = OrigCbar;
+      mSmmuOrigCba2r   = OrigCba2r;
+      mSmmuOrigCbSctlr = Sctlr;
+    }
     if (!Reuse) SmWr (Cb, 0);
-    if (SmRd (Cb) != 0) return FALSE;
+    if (SmRd (Cb) != 0) { NxSmmuRestoreSid60 (); return FALSE; }
     if (SmRd (0x1800U + 4U * Bank) != 1U) SmWr (0x1800U + 4U * Bank, 1U);
     if (!Reuse) SmWr (0x1000U + 4U * Bank, 0x10000U);
-    if (SmRd (0x1800U + 4U * Bank) != 1U || SmRd (0x1000U + 4U * Bank) != 0x10000U) return FALSE;
+    if (SmRd (0x1800U + 4U * Bank) != 1U || SmRd (0x1000U + 4U * Bank) != 0x10000U) {
+      NxSmmuRestoreSid60 ();
+      return FALSE;
+    }
     if (!Reuse) {
       SmWr (0xC00U + 4U * Slot, Bank);
       SmWr (0x800U + 4U * Slot, 0x80000000U | NX_UFS_STREAM_ID);
@@ -278,7 +342,7 @@ STATIC BOOLEAN NxSmmuConfigureSid60 (VOID) {
     SmWr (0x70U, 0xFFFFFFFFU);
     UINT64 St = READ_SYSREG (CNTVCT_EL0), Lim = NxTicksFromUs (100000);
     while ((SmRd (0x74U) & 1U) != 0) {
-      if (READ_SYSREG (CNTVCT_EL0) - St >= Lim) return FALSE;
+      if (READ_SYSREG (CNTVCT_EL0) - St >= Lim) { NxSmmuRestoreSid60 (); return FALSE; }
       NxDelayUs (10);
     }
     LogRaw ("[DualBoot-UFS] SMMU sid=0x60 slot=%u bank=%u reuse=%u OK\r\n", Slot, Bank, Reuse ? 1 : 0);
@@ -555,9 +619,10 @@ LoadXnupFromLun4VendorBootA (
   *XnupSizeOut = XSize;
   if (!LoadFullPayload) {
     NxUfsRestore ();
+    NxSmmuRestoreSid60 ();
     NxUfsFreeDma ();
     AsciiSPrint (DiagBuf, DiagCap, "HakiOS XNU  \xB7  vendor_boot_a (%u MB)", (XSize + 524288U) / 1048576U);
-    LogRaw ("[DualBoot-v8r3] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
+    LogRaw ("[DualBoot-v9] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
     return TRUE;
   }
 
@@ -590,7 +655,7 @@ LoadXnupFromLun4VendorBootA (
   if (ZeroTail > 0) ZeroMem ((UINT8 *)(UINTN)XNU_PAYLOAD_BASE + TotalBytes, ZeroTail);
   WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)XNU_PAYLOAD_BASE,
                                      ALIGN_VALUE ((UINTN)TotalBytes + ZeroTail, 64));
-  LogRaw ("[DualBoot-v8] Loaded %u B XNUP & restored UFSHCI OK!\r\n", (UINT32)TotalBytes);
+  LogRaw ("[DualBoot-v9] Loaded %u B XNUP & restored UFSHCI OK!\r\n", (UINT32)TotalBytes);
   return TRUE;
 }
 
@@ -615,7 +680,7 @@ STATIC BOOLEAN WriteQcomRestartReason (UINT8 Reason) {
   if (!NxEnsureMmioMapped (SPMI_ARB_CORE, 0x3000ULL) ||
       !NxEnsureMmioMapped (SPMI_ARB_CFG,  0x4000ULL) ||
       !NxEnsureMmioMapped (SPMI_ARB_OBS,  0x8000ULL)) {
-    LogRaw ("[DualBoot-v8] SPMI arbiter MMIO map failed\r\n");
+    LogRaw ("[DualBoot-v9] SPMI arbiter MMIO map failed\r\n");
     return FALSE;
   }
 
@@ -629,14 +694,14 @@ STATIC BOOLEAN WriteQcomRestartReason (UINT8 Reason) {
     }
   }
   if (Apid == 0xFFFFFFFFU) {
-    LogRaw ("[DualBoot-v8] SDAM 0x71 APID not found\r\n");
+    LogRaw ("[DualBoot-v9] SDAM 0x71 APID not found\r\n");
     return FALSE;
   }
 
   UINT64 ObsCh = SPMI_ARB_OBS + 0x20ULL * Apid;
   UINT64 WrCh  = SPMI_ARB_CHNLS + 0x1000ULL * Apid;
   if (!NxEnsureMmioMapped (WrCh, 0x1000ULL)) {
-    LogRaw ("[DualBoot-v8] SDAM 0x71 write channel map failed\r\n");
+    LogRaw ("[DualBoot-v9] SDAM 0x71 write channel map failed\r\n");
     return FALSE;
   }
 
@@ -677,7 +742,7 @@ STATIC BOOLEAN WriteQcomRestartReason (UINT8 Reason) {
     }
     gBS->Stall (1);
   }
-  LogRaw ("[DualBoot-v8] SDAM71:0x48 apid=%u reason=0x%02x (%02x -> %02x, rb=%02x, ok=%u)\r\n",
+  LogRaw ("[DualBoot-v9] SDAM71:0x48 apid=%u reason=0x%02x (%02x -> %02x, rb=%02x, ok=%u)\r\n",
           Apid, Reason, OldVal, NewVal, RbVal, Ok ? 1 : 0);
   return Ok;
 }
@@ -711,7 +776,7 @@ STATIC VOID DualBootToEdl (VOID) {
   if (R0 != 0ULL) {
     R0 = SmcCall4 (scm_base | 0x0110ULL, 2ULL, 1ULL, 0ULL, NULL);
   }
-  LogRaw ("[DualBoot-v8] Entering EDL 9008 (scm=%lx tcsr_wr_r0=%lx)...\r\n", scm_base, R0);
+  LogRaw ("[DualBoot-v9] Entering EDL 9008 (scm=%lx tcsr_wr_r0=%lx)...\r\n", scm_base, R0);
   gBS->Stall (40000);
   (VOID)HvcCall3 (PSCI_SYSTEM_RESET2, 0ULL, 0ULL);
   (VOID)HvcCall3 (PSCI_SYSTEM_RESET_COLD, 0ULL, 0ULL);
@@ -725,17 +790,223 @@ STATIC VOID VerifyLowDmaHeadroom (VOID) {
   EFI_STATUS ProbeSt = gBS->AllocatePages (AllocateMaxAddress, EfiLoaderData, LowDmaPages, &ProbeAddr);
   if (!EFI_ERROR (ProbeSt)) {
     gBS->FreePages (ProbeAddr, LowDmaPages);
-    LogRaw ("[DualBoot-v8r3] Pre-handoff 128 MiB <4G lowdma self-test: PASS (pa=0x%lx)\r\n", ProbeAddr);
+    LogRaw ("[DualBoot-v9] Pre-handoff 128 MiB <4G lowdma self-test: PASS (pa=0x%lx)\r\n", ProbeAddr);
   } else {
-    LogRaw ("[DualBoot-v8r3] WARNING: Pre-handoff 128 MiB <4G lowdma self-test FAILED (%r)!\r\n", ProbeSt);
+    LogRaw ("[DualBoot-v9] WARNING: Pre-handoff 128 MiB <4G lowdma self-test FAILED (%r)!\r\n", ProbeSt);
   }
+}
+
+/* ========================================================================= */
+/* DualBoot v9: In-Place Direct ARM64 Linux Boot for Android 15 (< 1s)       */
+/* Strictly follows Linux Documentation/arch/arm64/booting.rst; automatically */
+/* falls back to DualBootToAndroidFallback() if any precheck fails.          */
+/* ========================================================================= */
+
+STATIC BOOLEAN DualBootRangeMapped (UINT64 Base, UINT64 Size) {
+  if (Size == 0ULL || Base > (~0ULL - Size)) return FALSE;
+  UINT64 End = Base + Size;
+  if (!NxPaMapped (Base) || !NxPaMapped (End - 1ULL)) return FALSE;
+  for (UINT64 Cur = (Base & ~0x1FFFFFULL) + 0x200000ULL; Cur < End; Cur += 0x200000ULL) {
+    if (!NxPaMapped (Cur)) return FALSE;
+  }
+  return TRUE;
+}
+
+STATIC UINT64 FindCurrentCpuGicrBase (VOID) {
+  if (!NxPaMapped (DUALBOOT_GICR_BASE)) return 0ULL;
+  UINT64 Mpidr  = READ_SYSREG (MPIDR_EL1);
+  UINT32 CpuAff = (UINT32)((Mpidr & 0x00FFFFFFULL) | ((Mpidr >> 8) & 0xFF000000ULL));
+  UINT64 Base   = DUALBOOT_GICR_BASE;
+  for (UINT32 i = 0; i < 16U; i++) {
+    if (!NxPaMapped (Base) || !NxPaMapped (Base + 0x10000ULL)) break;
+    UINT64 Typer = *(volatile UINT64 *)(UINTN)(Base + 0x08ULL);
+    UINT32 Aff   = (UINT32)(Typer >> 32);
+    if (Aff == CpuAff) return Base;
+    if ((Typer & (1ULL << 4)) != 0ULL) break; /* GICR_TYPER.Last */
+    Base += ((Typer & (1ULL << 1)) != 0ULL) ? 0x40000ULL : 0x20000ULL;
+  }
+  return 0ULL;
+}
+
+STATIC VOID ReadFdtInitrdRange (IN CONST VOID *Fdt, OUT UINT64 *StartOut, OUT UINT64 *EndOut) {
+  *StartOut = 0ULL;
+  *EndOut   = 0ULL;
+  if (Fdt == NULL || FdtCheckHeader (Fdt) != 0) return;
+  INT32 Chosen = FdtPathOffset (Fdt, "/chosen");
+  if (Chosen < 0) return;
+  INT32 LenS = 0, LenE = 0;
+  CONST VOID *PropS = FdtGetProp (Fdt, Chosen, "linux,initrd-start", &LenS);
+  CONST VOID *PropE = FdtGetProp (Fdt, Chosen, "linux,initrd-end", &LenE);
+  if (PropS == NULL || PropE == NULL) return;
+  UINT64 S = 0ULL, E = 0ULL;
+  if (LenS == 8)      S = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)PropS));
+  else if (LenS == 4) S = (UINT64)SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)PropS));
+  else return;
+  if (LenE == 8)      E = SwapBytes64 (ReadUnaligned64 ((CONST UINT64 *)PropE));
+  else if (LenE == 4) E = (UINT64)SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)PropE));
+  else return;
+  if (E > S) {
+    *StartOut = S;
+    *EndOut   = E;
+  }
+}
+
+STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
+  CONST CHAR8      *Err         = "unknown";
+  DUALBOOT_HANDOFF  Handoff;
+  UINT64            SrcPa       = 0ULL;
+  UINT64            CopyBytes   = 0ULL;
+  UINT64            InitrdStart = 0ULL;
+  UINT64            InitrdEnd   = 0ULL;
+  UINT64            CurEl       = READ_SYSREG (CurrentEL);
+  UINT64            SelfAddr    = (UINT64)(UINTN)&DualBootDirectEnterAsm;
+
+  ZeroMem (&Handoff, sizeof (Handoff));
+
+  if (CurEl != 4ULL) {
+    Err = "not EL1";
+    goto Fallback;
+  }
+  if (gImageHandle == NULL) {
+    Err = "null gImageHandle";
+    goto Fallback;
+  }
+  if (!NxPaMapped (DUALBOOT_HANDOFF_PA)) {
+    Err = "handoff page unmapped";
+    goto Fallback;
+  }
+
+  CopyMem (&Handoff, (CONST VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (Handoff));
+  if (!DualBootValidateHandoffHeader (&Handoff, &SrcPa, &CopyBytes, &Err)) {
+    goto Fallback;
+  }
+  if (!DualBootRangeMapped (Handoff.FdtPa, Handoff.FdtTotalSize)) {
+    Err = "FDT range unmapped";
+    goto Fallback;
+  }
+  if (!DualBootRangeMapped (SrcPa, CopyBytes)) {
+    Err = "Android kernel src unmapped";
+    goto Fallback;
+  }
+  if (!DualBootRangeMapped (DUALBOOT_ANDROID_TARGET_PA, Handoff.AndroidImageSize)) {
+    Err = "Android kernel dst unmapped";
+    goto Fallback;
+  }
+  if (!DualBootRangeMapped (DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE)) {
+    Err = "trampoline page unmapped";
+    goto Fallback;
+  }
+  if (DualBootRangesOverlap (SelfAddr, 0x2000ULL, DUALBOOT_ANDROID_TARGET_PA,
+                             DUALBOOT_KERNEL_WIN_END - DUALBOOT_ANDROID_TARGET_PA) ||
+      DualBootRangesOverlap (SelfAddr, 0x2000ULL, DUALBOOT_DIRECT_TRAMP_PA,
+                             DUALBOOT_DIRECT_TRAMP_SIZE)) {
+    Err = "entry code overlaps target";
+    goto Fallback;
+  }
+
+  UINT32 FdtMagicBe   = SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)(UINTN)Handoff.FdtPa));
+  UINT32 FdtHdrSizeBe = SwapBytes32 (ReadUnaligned32 ((CONST UINT32 *)(UINTN)(Handoff.FdtPa + 4ULL)));
+  UINT32 KernMagic    = ReadUnaligned32 ((CONST UINT32 *)(UINTN)(SrcPa + 0x38ULL));
+  UINT64 KernTextOff  = ReadUnaligned64 ((CONST UINT64 *)(UINTN)(SrcPa + 0x08ULL));
+  UINT64 KernImgSize  = ReadUnaligned64 ((CONST UINT64 *)(UINTN)(SrcPa + 0x10ULL));
+  ReadFdtInitrdRange ((CONST VOID *)(UINTN)Handoff.FdtPa, &InitrdStart, &InitrdEnd);
+
+  if (!DualBootValidateLiveTargets (&Handoff, FdtMagicBe, FdtHdrSizeBe,
+                                    KernMagic, KernTextOff, KernImgSize,
+                                    InitrdStart, InitrdEnd, &Err)) {
+    goto Fallback;
+  }
+
+  UINT64 GicdBase = NxPaMapped (DUALBOOT_GICD_BASE) ? DUALBOOT_GICD_BASE : 0ULL;
+  UINT64 GicrBase = FindCurrentCpuGicrBase ();
+
+  /* Quiesce all menu peripherals & release all UEFI temporary allocations cleanly */
+  NxTouchDeinit ();
+  VisorUiDeinit (Ui, TRUE);
+  NxUfsRestore ();
+  NxSmmuRestoreSid60 ();
+  NxUfsFreeDma ();
+
+  DUALBOOT_DIRECT_ARGS Args;
+  Args.DstPa        = DUALBOOT_ANDROID_TARGET_PA;
+  Args.SrcPa        = SrcPa;
+  Args.CopyBytes    = CopyBytes;
+  Args.ImageSize    = Handoff.AndroidImageSize;
+  Args.FdtPa        = Handoff.FdtPa;
+  Args.FdtTotalSize = Handoff.FdtTotalSize;
+  Args.TrampolinePa = DUALBOOT_DIRECT_TRAMP_PA;
+  Args.GicdBase     = GicdBase;
+  Args.GicrBase     = GicrBase;
+  Args.HandoffPa    = DUALBOOT_HANDOFF_PA;
+
+  LogRaw ("[DualBoot-v9] Direct Android handoff: src=0x%lx->0x%lx copy=%lu span=0x%lx fdt=0x%lx(%lu) initrd=0x%lx..0x%lx gicd=0x%lx gicr=0x%lx tramp=0x%lx\r\n",
+          Args.SrcPa, Args.DstPa, Args.CopyBytes, Args.ImageSize,
+          Args.FdtPa, Args.FdtTotalSize, InitrdStart, InitrdEnd,
+          Args.GicdBase, Args.GicrBase, Args.TrampolinePa);
+
+  /* Standard UEFI ExitBootServices() retry loop (zero logging/allocations between GetMemoryMap & EBS) */
+  UINTN                  MapSize  = 0;
+  UINTN                  MapKey   = 0;
+  UINTN                  DescSize = 0;
+  UINT32                 DescVer  = 0;
+  EFI_MEMORY_DESCRIPTOR *Map      = NULL;
+  UINTN                  Capacity = 0;
+  EFI_STATUS             St;
+
+  St = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+  if (St != EFI_BUFFER_TOO_SMALL || DescSize == 0) {
+    LogRaw ("[DualBoot-v9] GetMemoryMap probe failed (%r); falling back\r\n", St);
+    DualBootToAndroidFallback ();
+  }
+  Capacity = MapSize + 16U * DescSize;
+  Map = (EFI_MEMORY_DESCRIPTOR *)AllocatePool (Capacity);
+  if (Map == NULL) {
+    LogRaw ("[DualBoot-v9] OOM for ExitBootServices map; falling back\r\n");
+    DualBootToAndroidFallback ();
+  }
+
+  for (UINTN Attempt = 0; Attempt < 5U; Attempt++) {
+    MapSize = Capacity;
+    St = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVer);
+    if (St == EFI_BUFFER_TOO_SMALL) {
+      FreePool (Map);
+      Capacity = MapSize + 16U * DescSize;
+      Map = (EFI_MEMORY_DESCRIPTOR *)AllocatePool (Capacity);
+      if (Map == NULL) break;
+      continue;
+    }
+    if (EFI_ERROR (St)) break;
+    St = gBS->ExitBootServices (gImageHandle, MapKey);
+    if (!EFI_ERROR (St)) {
+      /* Point of no return: BootServices terminated; execute EL1 ARM64 Linux handoff */
+      DualBootDirectEnterAsm (&Args);
+      for (;;) {}
+    }
+    if (St != EFI_INVALID_PARAMETER) break;
+  }
+
+  if (gST != NULL && gST->BootServices != NULL) {
+    if (Map != NULL) FreePool (Map);
+    LogRaw ("[DualBoot-v9] ExitBootServices failed (%r); falling back\r\n", St);
+  }
+  DualBootToAndroidFallback ();
+
+Fallback:
+  LogRaw ("[DualBoot-v9] Direct Android precheck failed (%a); falling back to warm reboot\r\n", Err);
+  NxTouchDeinit ();
+  VisorUiDeinit (Ui, FALSE);
+  NxUfsRestore ();
+  NxSmmuRestoreSid60 ();
+  NxUfsFreeDma ();
+  DualBootToAndroidFallback ();
 }
 
 STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UINTN DiagCap) {
   UINT32 XSize = 0;
   if (!LoadXnupFromLun4VendorBootA (TRUE, UiCtx, &XSize, DiagBuf, DiagCap)) {
+    NxSmmuRestoreSid60 ();
     NxUfsFreeDma ();
-    LogRaw ("[DualBoot-v8r3] DualBootToIos failed: %a\r\n", DiagBuf);
+    LogRaw ("[DualBoot-v9] DualBootToIos failed: %a\r\n", DiagBuf);
     return FALSE;
   }
   VisorUiUpdateStatus (UiCtx, VISOR_PAGE_MAIN, 1, -1, 0, "Starting HakiOS loader.efi...", 100);
@@ -815,9 +1086,7 @@ STATIC VOID ExecuteSelection (
   if (*Page == VISOR_PAGE_MAIN) {
     if (*Sel == 0U) {
       VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0, -1, 0, "Booting Android 15...", 100);
-      NxTouchDeinit ();
-      VisorUiDeinit (Ui, FALSE);
-      DualBootToAndroid ();
+      DualBootToAndroidDirect (Ui);
     } else if (*Sel == 1U) {
       VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 1, -1, 0, "Loading iOS 26.6.2 from UFS...  0%", 0);
       if (!DualBootToIos (Ui, ErrMsg, ErrCap)) {
@@ -904,12 +1173,17 @@ VOID XnuLoaderMain (VOID) {
     Stride = Gop->Mode->Info->PixelsPerScanLine;
   }
 
-  CHAR8   PreSub[96];
-  UINT32  XSize = 0;
-  BOOLEAN PreOk = LoadXnupFromLun4VendorBootA (FALSE, NULL, &XSize, PreSub, sizeof (PreSub));
+  /* Defer UFS/SMMU access until iOS is actually selected so Android 15 direct boot sees 0 dirty UFS/SMMU! */
+  CONST CHAR8 *PreSub = "HakiOS XNU  \xB7  vendor_boot_a";
+  BOOLEAN DirectReady = FALSE;
+  if (NxPaMapped (DUALBOOT_HANDOFF_PA)) {
+    DUALBOOT_HANDOFF HProbe;
+    CopyMem (&HProbe, (CONST VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (HProbe));
+    DirectReady = DualBootValidateHandoffHeader (&HProbe, NULL, NULL, NULL);
+  }
 
   VISOR_UI_CTX Ui;
-  VisorUiInit (&Ui, Fb, Width, Height, Stride, PreOk, PreSub);
+  VisorUiInit (&Ui, Fb, Width, Height, Stride, TRUE, PreSub);
 
   EFI_INPUT_KEY DummyKey;
   while (PollKey (&DummyKey)) {}
@@ -926,10 +1200,11 @@ VOID XnuLoaderMain (VOID) {
 
   /* 2. Bring up Goodix GT9916 live 250Hz touch right after Frame 1 */
   Ui.TouchReady = NxTouchInit (Width, Height);
-  LogRaw ("[DualBoot-v8r3] 120Hz Interactive M3-Ripple + Apple-Titanium-Glass (%ux%u) dpu=%u hz=%u wc=%u touch=%u fb_hi=%u\r\n",
+  LogRaw ("[DualBoot-v9] 120Hz Interactive Menu (%ux%u) dpu=%u hz=%u wc=%u touch=%u fb_hi=%u direct_android=%u\r\n",
           Width, Height, Ui.Dpu.Ready ? 1 : 0, Ui.Dpu.MeasuredHz,
           Ui.Dpu.BufIsWc ? 1 : 0, Ui.TouchReady ? 1 : 0,
-          ((UINT64)(UINTN)Ui.BackBuf >= 0x100000000ULL) ? 1 : 0);
+          ((UINT64)(UINTN)Ui.BackBuf >= 0x100000000ULL) ? 1 : 0,
+          DirectReady ? 1 : 0);
 
   UINT64 Freq = READ_SYSREG (CNTFRQ_EL0);
   if (Freq == 0ULL) Freq = 19200000ULL;
@@ -1051,9 +1326,7 @@ VOID XnuLoaderMain (VOID) {
       CountdownMs = MaxCountdownMs - (INT32)ElapsedMs;
       if (CountdownMs <= 0) {
         VisorUiUpdateStatus (&Ui, VISOR_PAGE_MAIN, 0, -1, 0, "Auto-booting Android 15...", 100);
-        NxTouchDeinit ();
-        VisorUiDeinit (&Ui, FALSE);
-        DualBootToAndroid ();
+        DualBootToAndroidDirect (&Ui);
       } else {
         VisorUiUpdateStatus (&Ui, Page, Sel, CountdownMs, MaxCountdownMs, NULL, -1);
         if (!Ui.Dpu.Ready) gBS->Stall (4000);

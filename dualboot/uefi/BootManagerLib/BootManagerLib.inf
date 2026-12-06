@@ -22,8 +22,12 @@
   VisorIcons.c
   NxTouch.c
 
+[Sources.AARCH64]
+  DirectAndroidHandoff.S
+
 [Packages]
   MdePkg/MdePkg.dec
+  ArmPkg/ArmPkg.dec
   PcBdsPkg/PcBdsPkg.dec
   MsCorePkg/MsCorePkg.dec
   MsGraphicsPkg/MsGraphicsPkg.dec

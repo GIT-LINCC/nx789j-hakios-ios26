@@ -108,6 +108,7 @@
 #define GENI_M_IRQ_STATUS       (SE_PHYS + 0x610ULL)
 #define GENI_M_IRQ_EN           (SE_PHYS + 0x614ULL)
 #define GENI_M_IRQ_CLEAR        (SE_PHYS + 0x618ULL)
+#define GENI_S_IRQ_EN           (SE_PHYS + 0x644ULL)
 #define GENI_S_IRQ_CLEAR        (SE_PHYS + 0x648ULL)
 #define GENI_TX_FIFO            (SE_PHYS + 0x700ULL)
 #define GENI_RX_FIFO            (SE_PHYS + 0x780ULL)
@@ -176,6 +177,11 @@ STATIC struct {
 STATIC BOOLEAN mReady;
 STATIC BOOLEAN mUseBitbang;
 STATIC BOOLEAN mIntLatched;
+STATIC BOOLEAN mHwSaved;
+STATIC BOOLEAN mClocksVoted;
+STATIC UINT32  mOrigGccVote;
+STATIC UINT32  mOrigGpioCfg[6];
+STATIC UINT32  mOrigGpioIntrCfg;
 STATIC UINT32  mBitbangIn = PIN_MISO, mBitbangOut = PIN_MOSI;
 STATIC UINT32  mFifoDepth;
 STATIC UINT32  mSeSourceHz, mSeClockSel;
@@ -340,6 +346,7 @@ STATIC UINT32 RcgRate (UINT32 Cfg, UINT32 M, UINT32 NotNMinusM) {
 }
 
 STATIC BOOLEAN ClocksOn (VOID) {
+  mClocksVoted = TRUE;
   Wr32 (GCC_VOTE, Rd32 (GCC_VOTE) | VOTE_QUP1_CORE_2X | VOTE_QUP1_CORE | VOTE_QUP1_M_AHB | VOTE_QUP1_S_AHB);
   if ((Rd32 (GCC_QUP1_S4_DFSR) & 1U) != 0U) {
     mSeSourceHz = 0U;
@@ -705,6 +712,18 @@ NxTouchInit (
     return FALSE;
   }
 
+  if (!mHwSaved) {
+    mOrigGccVote     = Rd32 (GCC_VOTE);
+    mOrigGpioCfg[0]  = Rd32 (GPIO_CFG (PIN_MISO));
+    mOrigGpioCfg[1]  = Rd32 (GPIO_CFG (PIN_MOSI));
+    mOrigGpioCfg[2]  = Rd32 (GPIO_CFG (PIN_CLK));
+    mOrigGpioCfg[3]  = Rd32 (GPIO_CFG (PIN_CS));
+    mOrigGpioCfg[4]  = Rd32 (GPIO_CFG (PIN_RESET));
+    mOrigGpioCfg[5]  = Rd32 (GPIO_CFG (PIN_INT));
+    mOrigGpioIntrCfg = Rd32 (GPIO_INTR_CFG (PIN_INT));
+    mHwSaved         = TRUE;
+  }
+
   GpioOutput (PIN_RESET, FALSE, PULL_UP, 8U);
   GpioCfg (PIN_INT, 0U, PULL_UP, 8U, FALSE);
   SuppliesOn ();
@@ -727,7 +746,7 @@ NxTouchInit (
       Probed = GoodixProbe ();
     }
   }
-  if (!Probed) return FALSE;
+  if (!Probed) { NxTouchDeinit (); return FALSE; }
 
   GoodixEnterTouchMode ();
 
@@ -922,17 +941,51 @@ NxTouchDeinit (
   )
 {
   if (mIntLatched) {
-    UINT32 Cfg = Rd32 (GPIO_INTR_CFG (PIN_INT));
-    Wr32 (GPIO_INTR_CFG (PIN_INT), Cfg & ~0x1FU);
+    UINT32 RestoreCfg = mHwSaved ? mOrigGpioIntrCfg : (Rd32 (GPIO_INTR_CFG (PIN_INT)) & ~0x1FU);
+    Wr32 (GPIO_INTR_CFG (PIN_INT), RestoreCfg);
     Wr32 (GPIO_INTR_STATUS (PIN_INT), 0U);
     mIntLatched = FALSE;
   }
-  if (mReady && !mUseBitbang) {
-    /* Leave QUP1 SE4 GENI SPI completely quiet with zero pending IRQs before handing off to XNU */
+  if (mClocksVoted) {
+    /* Quiesce QUP1 SE4 GENI SPI & DMA IRQs completely before OS handoff (Android 15 or XNU) */
+    for (UINT32 i = 0; i < 200U && (Rd32 (GENI_STATUS) & 1U) != 0U; i++) {
+      SleepUs (100);
+    }
+    if ((Rd32 (GENI_STATUS) & 1U) != 0U) {
+      GeniRecover ();
+    }
+    Wr32 (SE_GSI_EVENT_EN, 0U);
     Wr32 (GENI_M_IRQ_EN, 0U);
+    Wr32 (GENI_S_IRQ_EN, 0U);
     Wr32 (SE_IRQ_EN, 0U);
     Wr32 (GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
     Wr32 (GENI_S_IRQ_CLEAR, 0xFFFFFFFFU);
+    Wr32 (SE_DMA_TX_IRQ_CLR, 0xFFFFFFFFU);
+    Wr32 (SE_DMA_RX_IRQ_CLR, 0xFFFFFFFFU);
   }
-  mReady = FALSE;
+  if (mHwSaved) {
+    /* Hold GT9916 in hardware reset briefly to wipe SRAM patch & stop INT pulses, then restore TLMM */
+    GpioOutput (PIN_RESET, FALSE, PULL_DOWN, 2U);
+    SleepMs (2);
+    Wr32 (GPIO_CFG (PIN_MISO),  mOrigGpioCfg[0]);
+    Wr32 (GPIO_CFG (PIN_MOSI),  mOrigGpioCfg[1]);
+    Wr32 (GPIO_CFG (PIN_CLK),   mOrigGpioCfg[2]);
+    Wr32 (GPIO_CFG (PIN_CS),    mOrigGpioCfg[3]);
+    Wr32 (GPIO_CFG (PIN_RESET), mOrigGpioCfg[4]);
+    Wr32 (GPIO_CFG (PIN_INT),   mOrigGpioCfg[5]);
+    Wr32 (GPIO_INTR_STATUS (PIN_INT), 0U);
+    if (mClocksVoted) {
+      CONST UINT32 QupVotes = VOTE_QUP1_CORE_2X | VOTE_QUP1_CORE | VOTE_QUP1_M_AHB |
+                              VOTE_QUP1_S_AHB | VOTE_QUP1_S4;
+      UINT32 AddedVotes = QupVotes & ~mOrigGccVote;
+      if (AddedVotes != 0U) {
+        Wr32 (GCC_VOTE, Rd32 (GCC_VOTE) & ~AddedVotes);
+      }
+      mClocksVoted = FALSE;
+    }
+    mHwSaved = FALSE;
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+  mFingerDown = FALSE;
+  mReady      = FALSE;
 }
