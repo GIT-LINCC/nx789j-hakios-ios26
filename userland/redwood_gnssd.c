@@ -447,16 +447,33 @@ rw_gnssd_should_inject_xtra(uint16_t orbits_valid_hours, uint64_t last_inject_ms
  * Strictly read-only in-memory EKF ZUPT / covariance-floor / adaptive duty-cycle diagnostic
  * formatter (used by `redwood_gnssd --diag-ro` and host C->Python E2E verification).
  */
+static inline void
+rw_gnssd_diag_ingest_nmea_body(struct rw_gnss_multiband *mb, const char *body, uint64_t now_ms)
+{
+	char line[160];
+	uint8_t csum = 0u;
+	size_t i;
+
+	for (i = 0u; body[i] != '\0'; i++) {
+		csum ^= (uint8_t)body[i];
+	}
+	if (snprintf(line, sizeof(line), "$%s*%02X", body, (unsigned)csum) > 0) {
+		(void)rw_gnss_multiband_ingest_nmea(mb, line, now_ms);
+	}
+}
+
 static inline size_t
 rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, size_t cap)
 {
-	struct rw_gnss_ekf ekf;
-	struct rw_gnss_band_summary band;
+	struct rw_gnss_ekf ekf, ekf_tun;
+	struct rw_gnss_band_summary band, b_open, b_cyn;
+	struct rw_gnss_multiband mb_open, mb_cyn;
 	struct rw_gnss_ekf_output out;
 	uint32_t da_ms = 0u, dlp_ms = 0u;
 	uint8_t da_acc = 0u, dlp_acc = 0u;
 	uint32_t p_idle, p_move, p_zupt, p_lp;
-	bool zupt_ok = false, cov_ok = false;
+	bool zupt_ok = false, cov_ok = false, canyon_ok = false, tunnel_ok = false;
+	double max_tun_step = 0.0;
 	int n;
 
 	if (buf == NULL || cap == 0u) {
@@ -477,6 +494,7 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 	band.constellation_count = 3u;
 	band.total_tracked = 14u;
 	band.hdop = 0.9;
+	band.eff_hacc_scale = 0.65;
 	(void)rw_gnss_ekf_update_gnss(&ekf, &band, 31.230416, 121.473701, true, 12.0, 2.5, 4.0,
 	    0.05, -1.0, 1000ULL);
 	for (uint64_t t = 1050ULL; t <= 1600ULL; t += 50ULL) {
@@ -491,10 +509,68 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 	}
 	cov_ok = (ekf.P[0][0] >= 0.64 && ekf.P[1][1] >= 0.64);
 
+	/* Wave 11: pure-RAM urban-canyon L1+L5 C/N0+elevation & 4-epoch tunnel-exit self-check */
+	rw_gnss_multiband_init(&mb_open);
+	rw_gnssd_diag_ingest_nmea_body(&mb_open,
+	    "GPGSV,1,1,04,01,55,120,40,02,62,210,41,03,48,300,39,04,45,045,40,1", 1000ULL);
+	rw_gnssd_diag_ingest_nmea_body(&mb_open,
+	    "GPGSV,1,1,03,01,55,120,38,02,62,210,39,03,48,300,37,8", 1000ULL);
+	rw_gnssd_diag_ingest_nmea_body(&mb_open,
+	    "GNGSA,A,3,01,02,03,04,,,,,,,,,1.4,0.9,1.1", 1000ULL);
+	rw_gnss_multiband_summarize(&mb_open, 1200ULL, &b_open);
+
+	rw_gnss_multiband_init(&mb_cyn);
+	rw_gnssd_diag_ingest_nmea_body(&mb_cyn,
+	    "GPGSV,1,1,04,05,12,080,18,06,14,190,19,07,11,260,17,08,15,340,20,1", 1000ULL);
+	rw_gnssd_diag_ingest_nmea_body(&mb_cyn,
+	    "GNGSA,A,3,05,06,07,08,,,,,,,,,5.2,3.8,3.6", 1000ULL);
+	rw_gnss_multiband_summarize(&mb_cyn, 1200ULL, &b_cyn);
+
+	canyon_ok = (b_open.dual_freq_lock && b_open.eff_hacc_scale <= 0.75 &&
+	    !b_cyn.dual_freq_lock && b_cyn.canyon_multipath_risk >= 0.70 &&
+	    b_cyn.eff_hacc_scale >= 1.85);
+
+	rw_gnss_ekf_init(&ekf_tun);
+	const double dlat_m = 1.0 / 111132.0;
+	for (int s = 0; s < 4; s++) {
+		(void)rw_gnss_ekf_update_gnss(&ekf_tun, &b_open, 31.230000 + (12.0 * (double)s) * dlat_m,
+		    121.473701, true, 15.0, 2.5, 4.0, 12.0, 0.0, 1000ULL + (uint64_t)(s * 1000));
+	}
+	(void)rw_gnss_ekf_predict_imu(&ekf_tun, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.09, 0.0, 0.0, 4000ULL);
+	for (uint64_t t = 4050ULL; t <= 9000ULL; t += 50ULL) {
+		double ax_b = (t <= 4450ULL) ? 7.6 : 0.0;
+		(void)rw_gnss_ekf_predict_imu(&ekf_tun, ax_b, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.09, 0.0, 0.0, t);
+	}
+	for (int k = 0; k < 5; k++) {
+		uint64_t ts = 9000ULL + (uint64_t)(k * 1000);
+		if (k > 0) {
+			for (uint64_t ti = ts - 950ULL; ti <= ts; ti += 50ULL) {
+				(void)rw_gnss_ekf_predict_imu(&ekf_tun, 0.0, 0.0, RW_EKF_GRAVITY_MPS2,
+				    true, 0.09, 0.0, 0.0, ti);
+			}
+		}
+		double pe = ekf_tun.x[0], pn = ekf_tun.x[1];
+		(void)rw_gnss_ekf_update_gnss(&ekf_tun, &b_open, 31.230000 + (12.0 * (double)(8 + k)) * dlat_m,
+		    121.473701, true, 15.0, 2.5, 4.0, 12.0, 0.0, ts);
+		double st = sqrt((ekf_tun.x[0] - pe) * (ekf_tun.x[0] - pe) +
+		                 (ekf_tun.x[1] - pn) * (ekf_tun.x[1] - pn));
+		if (st > max_tun_step) {
+			max_tun_step = st;
+		}
+	}
+	if (rw_gnss_ekf_get_output(&ekf_tun, &b_open, 13000ULL, &out)) {
+		double ferr = rw_gnssd_haversine_m(31.230000 + (12.0 * 12.0) * dlat_m, 121.473701,
+		    out.lat_deg, out.lon_deg);
+		tunnel_ok = (ekf_tun.tunnel_exit_count == 1u && ekf_tun.tunnel_exit_epochs == 0u &&
+		    max_tun_step > 0.1 && max_tun_step <= 6.8 && ferr < 3.0 &&
+		    ekf_tun.P[0][0] >= 0.64 && ekf_tun.P[1][1] >= 0.64);
+	}
+
 	n = snprintf(buf, cap,
 	    "GNSSD_RO_DIAG: loc_found=%u stage2=%u lun5_touched=%u fix_cnt=%u "
 	    "duty_active=(%ums,acc=%u) duty_indoor_lp=(%ums,acc=%u) "
-	    "poll_ms=(idle=%u,move=%u,zupt=%u,lp=%u) ekf_zupt_ok=%u ekf_cov_floor_ok=%u",
+	    "poll_ms=(idle=%u,move=%u,zupt=%u,lp=%u) ekf_zupt_ok=%u ekf_cov_floor_ok=%u "
+	    "ekf_canyon_ok=%u ekf_tunnel_ok=%u canyon_scale=%.2f/%.2f tunnel_max_step=%.2fm",
 	    gst != NULL ? (unsigned)gst->loc_found : 0u,
 	    gst != NULL ? (unsigned)gst->stage2_active : 0u,
 	    gst != NULL ? (unsigned)gst->lun5_touched : 0u,
@@ -502,7 +578,9 @@ rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, s
 	    (unsigned)da_ms, (unsigned)da_acc,
 	    (unsigned)dlp_ms, (unsigned)dlp_acc,
 	    (unsigned)p_idle, (unsigned)p_move, (unsigned)p_zupt, (unsigned)p_lp,
-	    zupt_ok ? 1u : 0u, cov_ok ? 1u : 0u);
+	    zupt_ok ? 1u : 0u, cov_ok ? 1u : 0u,
+	    canyon_ok ? 1u : 0u, tunnel_ok ? 1u : 0u,
+	    b_open.eff_hacc_scale, b_cyn.eff_hacc_scale, max_tun_step);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
@@ -810,7 +888,7 @@ main(int argc, char **argv)
 
 	if (diag_ro) {
 		struct redwood_gps_ioctl_status gst_ro;
-		char diag_buf[384];
+		char diag_buf[512];
 		memset(&gst_ro, 0, sizeof(gst_ro));
 		int rfd = open(RW_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK);
 		if (rfd >= 0) {

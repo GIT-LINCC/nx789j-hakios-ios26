@@ -917,18 +917,20 @@ static void test_wave6_ekf_drift_suppression_and_gnssd_power(void) {
     assert(!rw_gnssd_should_inject_xtra(0u, 10000ULL, 120000ULL));     /* < 5m cooldown -> skip */
     assert(rw_gnssd_should_inject_xtra(0u, 10000ULL, 320000ULL));      /* >= 5m -> allow */
 
-    /* 4. Wave 7: zero-write GNSSD_RO_DIAG self-check (EKF ZUPT + cov floor + adaptive duty) */
+    /* 4. Wave 7+11: zero-write GNSSD_RO_DIAG self-check (ZUPT + cov floor + canyon + tunnel) */
     struct redwood_gps_ioctl_status gst_ro;
     memset(&gst_ro, 0, sizeof(gst_ro));
     gst_ro.loc_found = 1u;
     gst_ro.stage2_active = 1u;
     gst_ro.pos_fix_cnt = 1u;
     gst_ro.lun5_touched = 0u;
-    char diag_line[384];
-    assert(rw_gnssd_format_ro_diag(&gst_ro, diag_line, sizeof(diag_line)) > 80u);
+    char diag_line[512];
+    assert(rw_gnssd_format_ro_diag(&gst_ro, diag_line, sizeof(diag_line)) > 110u);
     assert(strstr(diag_line, "lun5_touched=0") != NULL);
     assert(strstr(diag_line, "duty_indoor_lp=(5000ms,acc=1)") != NULL);
     assert(strstr(diag_line, "ekf_zupt_ok=1 ekf_cov_floor_ok=1") != NULL);
+    assert(strstr(diag_line, "ekf_canyon_ok=1 ekf_tunnel_ok=1") != NULL);
+    assert(strstr(diag_line, "canyon_scale=") != NULL && strstr(diag_line, "tunnel_max_step=") != NULL);
     printf("E2E_GNSSD_DIAG: %s\n", diag_line);
 }
 
@@ -1060,11 +1062,213 @@ static void test_wave10_urban_canyon_cn0_and_tunnel_exit_ekf(void) {
            lateral_err, pre_exit_err, max_single_jump, final_err, portal_pull);
 }
 
+static bool rw_test_cov_is_spd(const double P[6][6]) {
+    double L[6][6];
+    memset(L, 0, sizeof(L));
+    for (int i = 0; i < 6; i++) {
+        for (int j = 0; j < 6; j++) {
+            if (!isfinite(P[i][j])) {
+                return false;
+            }
+            if (fabs(P[i][j] - P[j][i]) > 1e-5) {
+                return false;
+            }
+        }
+        if (P[i][i] < 1e-5 || P[i][i] > 1e7) {
+            return false;
+        }
+    }
+    /* Full 6x6 Cholesky factorization P = L * L^T proves strict positive definiteness */
+    for (int i = 0; i < 6; i++) {
+        for (int j = 0; j <= i; j++) {
+            double sum = P[i][j];
+            for (int k = 0; k < j; k++) {
+                sum -= L[i][k] * L[j][k];
+            }
+            if (i == j) {
+                if (!isfinite(sum) || sum <= 1e-8) {
+                    return false;
+                }
+                L[i][j] = sqrt(sum);
+            } else {
+                L[i][j] = sum / L[j][j];
+            }
+        }
+    }
+    return true;
+}
+
+static uint64_t rw_fuzz_xorshift64(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *st = x;
+    return x;
+}
+
+static double rw_fuzz_unit(uint64_t *st) {
+    /* Uniform in [-1.0, +1.0] */
+    uint64_t v = rw_fuzz_xorshift64(st) >> 11;
+    return ((double)v / (double)(1ULL << 52)) - 1.0;
+}
+
+static void test_wave11_ekf_50k_spd_fuzz(void) {
+    struct rw_gnss_ekf ekf;
+    struct rw_gnss_ekf_output out;
+    struct rw_gnss_band_summary b_open, b_cyn, b_l5;
+    rw_gnss_ekf_init(&ekf);
+
+    memset(&b_open, 0, sizeof(b_open));
+    b_open.dual_freq_lock = true;
+    b_open.l5_tracked = 4u;
+    b_open.total_tracked = 14u;
+    b_open.constellation_count = 3u;
+    b_open.hdop = 0.9;
+    b_open.eff_hacc_scale = 0.60;
+
+    memset(&b_cyn, 0, sizeof(b_cyn));
+    b_cyn.dual_freq_lock = false;
+    b_cyn.l5_tracked = 0u;
+    b_cyn.total_tracked = 5u;
+    b_cyn.constellation_count = 1u;
+    b_cyn.hdop = 3.6;
+    b_cyn.canyon_multipath_risk = 0.85;
+    b_cyn.eff_hacc_scale = 2.15;
+
+    memset(&b_l5, 0, sizeof(b_l5));
+    b_l5.dual_freq_lock = true;
+    b_l5.l5_tracked = 3u;
+    b_l5.total_tracked = 9u;
+    b_l5.constellation_count = 2u;
+    b_l5.hdop = 1.6;
+    b_l5.canyon_multipath_risk = 0.25;
+    b_l5.eff_hacc_scale = 0.80;
+
+    double true_lat = 31.230416;
+    double true_lon = 121.473701;
+    double true_alt = 18.0;
+    const double dlat_m = 1.0 / 111132.0;
+    const double dlon_m = 1.0 / (111320.0 * cos(true_lat * M_PI / 180.0));
+    uint64_t now_ms = 1000ULL;
+    uint64_t rng = 0x51A7F00D2026ULL;
+    uint32_t zupt_hits = 0u, baro_steps = 0u, spoof_injected = 0u, gnss_ok = 0u;
+    double base_pa = 101120.0;
+
+    /* Seed initial lock */
+    assert(rw_gnss_ekf_update_gnss(&ekf, &b_open, true_lat, true_lon, true, true_alt, 2.5, 4.0, 10.0, 0.0, now_ms));
+    assert(rw_test_cov_is_spd(ekf.P));
+
+    /*
+     * 50,000-step deterministic long-haul stress fuzz (~45 min mixed driving & walking):
+     * Cycles through 5 realistic regimes every 500 steps:
+     *   0: Open highway L1+L5 dual-freq (14 m/s North-East)
+     *   1: Deep tunnel GNSS blackout (4..10 s IMU DR coast with bias + exit convergence)
+     *   2: Severe L1 urban canyon (12..35 m multipath scatter + periodic L5 rescue)
+     *   3: Stationary ZUPT traffic stop (zero speed + +-4 m multipath jitter + +-400 Pa door-slam baro spikes)
+     *   4: Adversarial spoof/glitches (500 m single-epoch jumps + NaN/Inf/out-of-range API calls)
+     */
+    for (uint32_t step = 0u; step < 50000u; step++) {
+        uint32_t regime = (step / 250u) % 5u;
+        uint32_t sub = step % 250u;
+        uint64_t dt_ms = 50ULL;
+        now_ms += dt_ms;
+
+        if (regime == 3u) {
+            /* Stationary ZUPT regime */
+            assert(rw_gnss_ekf_predict_imu(&ekf, 0.02 * rw_fuzz_unit(&rng), 0.02 * rw_fuzz_unit(&rng),
+                RW_EKF_GRAVITY_MPS2 + 0.03 * rw_fuzz_unit(&rng), true, 0.01, 0.01, 0.01, now_ms));
+            if (ekf.zupt_active) {
+                zupt_hits++;
+            }
+        } else {
+            double spd = (regime == 2u) ? 6.0 : 14.0;
+            true_lat += (spd * 0.05) * dlat_m;
+            true_lon += (0.25 * spd * 0.05) * dlon_m;
+            double ax = (regime == 1u && sub < 10u) ? 5.5 : (0.3 * rw_fuzz_unit(&rng));
+            double ay = 0.3 * rw_fuzz_unit(&rng);
+            double az = RW_EKF_GRAVITY_MPS2 + 0.4 * rw_fuzz_unit(&rng);
+            double gz = 0.04 * rw_fuzz_unit(&rng);
+            assert(rw_gnss_ekf_predict_imu(&ekf, ax, ay, az, true, 0.12, 0.02, gz, now_ms));
+        }
+
+        /* Barometer update every 10 steps, including +-450 Pa cabin-pressure / door-slam transients */
+        if ((step % 10u) == 0u) {
+            double dp = ((step % 130u) == 0u) ? (450.0 * (rw_fuzz_unit(&rng) >= 0.0 ? 1.0 : -1.0)) : (4.0 * rw_fuzz_unit(&rng));
+            if ((step % 130u) == 0u) {
+                baro_steps++;
+            }
+            (void)rw_gnss_ekf_update_baro(&ekf, base_pa + dp, now_ms);
+        }
+
+        /* GNSS measurement update at 1 Hz (every 20 steps), suppressed during tunnel interior */
+        if ((step % 20u) == 0u) {
+            bool in_tunnel_blackout = (regime == 1u && sub >= 20u && sub < 140u);
+            if (!in_tunnel_blackout) {
+                const struct rw_gnss_band_summary *bs = &b_open;
+                double lat_m = true_lat, lon_m = true_lon, hacc = 2.5, spd = 14.0, hdg = 14.0;
+                if (regime == 2u) {
+                    bs = ((sub % 60u) < 40u) ? &b_cyn : &b_l5;
+                    double mp = (bs == &b_cyn) ? 24.0 : 4.5;
+                    lat_m += (mp * rw_fuzz_unit(&rng)) * dlat_m;
+                    lon_m += (mp * rw_fuzz_unit(&rng)) * dlon_m;
+                    hacc = (bs == &b_cyn) ? 6.0 : 3.0;
+                    spd = 6.0;
+                } else if (regime == 3u) {
+                    lat_m += (3.5 * rw_fuzz_unit(&rng)) * dlat_m;
+                    lon_m += (3.5 * rw_fuzz_unit(&rng)) * dlon_m;
+                    hacc = 3.5;
+                    spd = 0.2;
+                    hdg = -1.0;
+                } else if (regime == 4u && (sub == 40u || sub == 120u || sub == 200u)) {
+                    /* Inject single-frame 500 m spoof spike -> must be NIS-rejected without breaking SPD */
+                    lon_m += 500.0 * dlon_m;
+                    spoof_injected++;
+                }
+                if (rw_gnss_ekf_update_gnss(&ekf, bs, lat_m, lon_m, true, true_alt + 1.5 * rw_fuzz_unit(&rng),
+                        hacc, 4.5, spd, hdg, now_ms)) {
+                    gnss_ok++;
+                    assert(ekf.P[0][0] >= 0.64 && ekf.P[1][1] >= 0.64);
+                }
+            }
+        }
+
+        /* Adversarial non-finite / out-of-range inputs every 500 steps must safely return false */
+        if ((step % 500u) == 250u) {
+            assert(!rw_gnss_ekf_update_gnss(&ekf, &b_open, NAN, true_lon, true, 10.0, 2.0, 4.0, 5.0, 0.0, now_ms));
+            assert(!rw_gnss_ekf_update_baro(&ekf, 100.0, now_ms));
+            assert(!rw_gnss_ekf_predict_imu(&ekf, INFINITY, 0.0, 9.8, false, 0.0, 0.0, 0.0, now_ms));
+        }
+
+        /* Strict per-step state finiteness & full 6x6 Cholesky positive-definiteness proof */
+        for (int k = 0; k < 6; k++) {
+            assert(isfinite(ekf.x[k]));
+        }
+        assert(rw_test_cov_is_spd(ekf.P));
+
+        if ((step % 50u) == 0u) {
+            assert(rw_gnss_ekf_get_output(&ekf, &b_open, now_ms, &out));
+            assert(isfinite(out.lat_deg) && out.lat_deg >= -90.0 && out.lat_deg <= 90.0);
+            assert(isfinite(out.lon_deg) && out.lon_deg >= -180.0 && out.lon_deg <= 180.0);
+            assert(isfinite(out.hacc_m) && out.hacc_m > 0.0 && out.hacc_m < 10000.0);
+            assert(isfinite(out.vacc_m) && out.vacc_m > 0.0 && out.vacc_m < 10000.0);
+        }
+    }
+
+    assert(gnss_ok >= 1500u);
+    assert(ekf.tunnel_exit_count >= 25u);
+    assert(ekf.nis_rejections >= 25u);
+    assert(zupt_hits >= 5000u && baro_steps >= 200u && spoof_injected >= 50u);
+    printf("WAVE11_50K_FUZZ_PASS: steps=50000 gnss_ok=%u tunnels=%u nis_rej=%u zupt=%u baro_steps=%u reanchors=%u\n",
+           gnss_ok, ekf.tunnel_exit_count, ekf.nis_rejections, zupt_hits, baro_steps, ekf.reanchor_count);
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
     test_wave6_ekf_drift_suppression_and_gnssd_power();
     test_wave10_urban_canyon_cn0_and_tunnel_exit_ekf();
+    test_wave11_ekf_50k_spd_fuzz();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }

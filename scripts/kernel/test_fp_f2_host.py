@@ -1426,10 +1426,99 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         after_cnt = len([ln for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
         assert after_cnt == before_cnt, "refused write command must NEVER spawn hot.py!"
 
+        # Wave 11: --offline-fixture diff-all + --compare BASE CUR (PASS=RC0, REGRESS=RC2) + HTML/MD XSS
+        diff_html = td_p / "diff_all.html"
+        diff_md = td_p / "diff_all.md"
+        r_diff_all = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "diff-all",
+                "--report-html", str(diff_html),
+                "--report-md", str(diff_md),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_diff_all.returncode == 0, f"diff-all failed: {r_diff_all.stdout}\n{r_diff_all.stderr}"
+        v_diff = json.loads(r_diff_all.stdout)
+        assert v_diff["schema"] == "nx789j.bio_gnss.diff.v1" and v_diff["verdict"] == "PASS"
+        assert v_diff["checks_failed"] == 0 and len(v_diff["negative_guards"]) == 6
+        assert all(v == "CAUGHT" for v in v_diff["negative_guards"].values())
+        d_html_txt = diff_html.read_text(encoding="utf-8")
+        d_md_txt = diff_md.read_text(encoding="utf-8")
+        assert "<svg " in d_html_txt and "<script" not in d_html_txt.lower()
+        assert "http://" not in d_html_txt and "https://" not in d_html_txt
+        assert "\r" not in d_html_txt and "\r" not in d_md_txt
+
+        # Real file-to-file --compare BASE CUR (PASS -> RC=0; safety regression -> RC=2; XSS escaped)
+        base_f = td_p / "base_fix.json"
+        cur_ok_f = td_p / "cur_ok.json"
+        cur_bad_f = td_p / "cur_lun5_bad.json"
+        xss_name_f = td_p / "cur_<script>alert(1)</script>.json"
+        r_b = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "gps-fix", "--json-out", str(base_f)],
+            capture_output=True, text=True,
+        )
+        assert r_b.returncode == 0
+        cur_ok_obj = json.loads(base_f.read_text(encoding="utf-8"))
+        cur_ok_obj["parsed"]["gps_probe"]["ttff_ms"] = 2400
+        cur_ok_f.write_text(json.dumps(cur_ok_obj, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+        cmp_ok_html = td_p / "cmp_ok.html"
+        cmp_ok_md = td_p / "cmp_ok.md"
+        r_cmp_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(base_f), str(cur_ok_f),
+                "--report-html", str(cmp_ok_html),
+                "--report-md", str(cmp_ok_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_cmp_ok.returncode == 0, f"--compare PASS failed: {r_cmp_ok.stdout}\n{r_cmp_ok.stderr}"
+        v_cmp_ok = json.loads(r_cmp_ok.stdout)
+        assert v_cmp_ok["verdict"] == "PASS" and v_cmp_ok["summary"]["improvement_count"] >= 1
+
+        cur_bad_obj = json.loads(base_f.read_text(encoding="utf-8"))
+        cur_bad_obj["verdict"] = "FAIL"
+        cur_bad_obj["checks_failed"] = 1
+        cur_bad_obj["summary"]["lun5_safe"] = False
+        cur_bad_f.write_text(json.dumps(cur_bad_obj, indent=2) + "\n", encoding="utf-8", newline="\n")
+        cmp_bad_html = td_p / "cmp_bad.html"
+        r_cmp_bad = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(base_f), str(cur_bad_f),
+                "--report-html", str(cmp_bad_html),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_cmp_bad.returncode == 2, f"--compare regression MUST exit RC=2, got {r_cmp_bad.returncode}"
+        v_cmp_bad = json.loads(r_cmp_bad.stdout)
+        assert v_cmp_bad["verdict"] == "FAIL" and v_cmp_bad["summary"]["safety_regression_count"] >= 1
+
+        # XSS check on compare_reports labels & --compare mutual exclusion with --com7
+        xss_diff = vmod.compare_reports(
+            json.loads(base_f.read_text(encoding="utf-8")),
+            cur_bad_obj,
+            base_label="<script>xss_base()</script>",
+            cur_label='"><img src=x onerror=alert(1)>',
+        )
+        xss_html = vmod.render_html_report(xss_diff)
+        assert "<script>xss_base()" not in xss_html and "<img src=x" not in xss_html
+        assert "&lt;script&gt;xss_base()" in xss_html
+
+        r_mutex = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_f), str(cur_ok_f), "--com7", "COM7"],
+            capture_output=True, text=True,
+        )
+        assert r_mutex.returncode == 2, f"--compare + --com7 must be rejected, got {r_mutex.returncode}"
+        _ = xss_name_f
+
     print(
         f"  PASS: verify_bio_gnss_live.py (single {verdict['checks_passed']} + series {vs['checks_passed']} + "
-        f"serial {v_ser['checks_passed']} checks, 7+8+6 negative guards CAUGHT, 12/12 write-cmd refusals, "
-        f"mock --com7-series 3x5 PASS, XSS escaped, C->Py E2E PASS)"
+        f"serial {v_ser['checks_passed']} + diff {v_diff['checks_passed']} checks, 7+8+6+6 negative guards CAUGHT, "
+        f"12/12 write-cmd refusals, mock --com7-series 3x5 PASS, --compare RC=0/RC=2 & XSS escaped, C->Py E2E PASS)"
     )
 
 

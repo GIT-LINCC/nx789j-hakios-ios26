@@ -48,6 +48,8 @@ from typing import Any
 VERIFY_SCHEMA = "nx789j.bio_gnss.verify.v1"
 SERIES_SCHEMA = "nx789j.bio_gnss.series.v1"
 SERIAL_SCHEMA = "nx789j.bio_gnss.serial.v1"
+DIFF_SCHEMA = "nx789j.bio_gnss.diff.v1"
+COMPARABLE_SCHEMAS = (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA)
 
 VALID_GPS_STATES = {
     "uninit",
@@ -209,6 +211,9 @@ RE_GNSSD_DIAG = re.compile(
     r"poll_ms=\(idle=(?P<p_idle>\d+),move=(?P<p_move>\d+),zupt=(?P<p_zupt>\d+),lp=(?P<p_lp>\d+)\)\s+"
     r"ekf_zupt_ok=(?P<zupt_ok>\d+)\s+"
     r"ekf_cov_floor_ok=(?P<cov_ok>\d+)"
+    r"(?:\s+ekf_canyon_ok=(?P<canyon_ok>\d+)\s+ekf_tunnel_ok=(?P<tunnel_ok>\d+)"
+    r"\s+canyon_scale=(?P<cyn_open>[0-9.]+)/(?P<cyn_sev>[0-9.]+)"
+    r"\s+tunnel_max_step=(?P<tun_step>[0-9.]+)m)?"
 )
 
 
@@ -358,7 +363,7 @@ def parse_gnssd_diag(text: str) -> dict[str, Any] | None:
     m = RE_GNSSD_DIAG.search(text)
     if not m:
         return None
-    return {
+    out: dict[str, Any] = {
         "loc_found": int(m.group("loc_found")),
         "stage2": int(m.group("stage2")),
         "lun5_touched": int(m.group("lun5")),
@@ -374,6 +379,13 @@ def parse_gnssd_diag(text: str) -> dict[str, Any] | None:
         "ekf_zupt_ok": int(m.group("zupt_ok")),
         "ekf_cov_floor_ok": int(m.group("cov_ok")),
     }
+    if m.group("canyon_ok") is not None:
+        out["ekf_canyon_ok"] = int(m.group("canyon_ok"))
+        out["ekf_tunnel_ok"] = int(m.group("tunnel_ok"))
+        out["canyon_scale_open"] = float(m.group("cyn_open"))
+        out["canyon_scale_severe"] = float(m.group("cyn_sev"))
+        out["tunnel_max_step_m"] = float(m.group("tun_step"))
+    return out
 
 
 def extract_sections_from_stream(text: str) -> dict[str, str | None]:
@@ -661,6 +673,18 @@ def verify_capture(
             add_check("gnssd_ekf_zupt_and_cov_floor",
                       gd["ekf_zupt_ok"] == 1 and gd["ekf_cov_floor_ok"] == 1,
                       f"zupt_ok={gd['ekf_zupt_ok']} cov_floor_ok={gd['ekf_cov_floor_ok']}")
+            if "ekf_canyon_ok" in gd:
+                cyn_tun_ok = (
+                    gd["ekf_canyon_ok"] == 1
+                    and gd["ekf_tunnel_ok"] == 1
+                    and 0.3 <= gd["canyon_scale_open"] < 1.0 < gd["canyon_scale_severe"] <= 2.6
+                    and 0.0 < gd["tunnel_max_step_m"] <= 6.8
+                )
+                add_check("gnssd_ekf_canyon_and_tunnel_selfcheck",
+                          cyn_tun_ok,
+                          f"canyon_ok={gd['ekf_canyon_ok']} tunnel_ok={gd['ekf_tunnel_ok']} "
+                          f"scale={gd['canyon_scale_open']:.2f}/{gd['canyon_scale_severe']:.2f} "
+                          f"max_step={gd['tunnel_max_step_m']:.2f}m")
             add_check("gnssd_adaptive_poll_schedule",
                       gd["poll_idle_ms"] == 1000
                       and gd["poll_move_ms"] == 200
@@ -1505,30 +1529,83 @@ def _svg_sparkline(
     )
 
 
+def _svg_diff_bars(
+    metrics: list[dict[str, Any]],
+    safety_cnt: int,
+    metric_cnt: int,
+    imp_cnt: int,
+    width: int = 560,
+    height: int = 128,
+) -> str:
+    """Zero-dependency inline SVG summary bar chart for cross-wave --compare diff reports."""
+    status_color = "#22c55e" if (safety_cnt == 0 and metric_cnt == 0) else "#ef4444"
+    title = f"Cross-Wave Regression Summary (safety={safety_cnt}, metric={metric_cnt}, improved={imp_cnt})"
+    rows_svg: list[str] = [
+        f'<svg viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" '
+        f'aria-label="{_he(title)}">',
+        f'<rect width="{width}" height="{height}" rx="6" fill="#0f172a" stroke="#1e293b"/>',
+        f'<text x="12" y="18" fill="{status_color}" font-size="11.5" font-weight="bold" '
+        f'font-family="monospace">{_he(title)}</text>',
+    ]
+    bars = [
+        ("Safety Regressions", safety_cnt, "#ef4444"),
+        ("Metric Regressions", metric_cnt, "#f59e0b"),
+        ("Improvements", imp_cnt, "#22c55e"),
+        ("Tracked Metrics", len(metrics), "#38bdf8"),
+    ]
+    max_val = max(1, max(v for _, v, _ in bars))
+    y = 32
+    for label, val, color in bars:
+        bar_w = max(4, int(260 * (val / max_val))) if val > 0 else 2
+        rows_svg.append(
+            f'<text x="14" y="{y + 12}" fill="#cbd5e1" font-size="10.5" font-family="monospace">{_he(label)}</text>'
+            f'<rect x="175" y="{y + 2}" width="{bar_w}" height="12" rx="3" fill="{_he(color)}"/>'
+            f'<text x="{183 + bar_w}" y="{y + 12}" fill="#e2e8f0" font-size="10.5" font-family="monospace">{val}</text>'
+        )
+        y += 22
+    rows_svg.append("</svg>")
+    return "".join(rows_svg)
+
+
 def render_html_report(verdict: dict[str, Any]) -> str:
     """Render a zero-dependency, XSS-safe, pure-LF single-file HTML5 diagnostic dashboard."""
     is_pass = verdict.get("verdict") == "PASS"
     badge_cls = "ok" if is_pass else "fail"
     schema = verdict.get("schema", VERIFY_SCHEMA)
-    profile = verdict.get("profile") or verdict.get("mode") or "any"
+    profile = verdict.get("profile") or verdict.get("mode") or verdict.get("compared_schema") or "any"
     summary = verdict.get("summary") or {}
     timeline = verdict.get("timeline") or []
     checks = verdict.get("checks") or []
     profiles_map = verdict.get("profiles") or {}
     neg_guards = verdict.get("negative_guards") or {}
+    safety_regs = verdict.get("safety_regressions") or []
+    metric_regs = verdict.get("metric_regressions") or []
+    improvements = verdict.get("improvements") or []
+    diff_metrics = verdict.get("metrics") or []
 
-    kpis = [
-        ("Verdict", verdict.get("verdict", "FAIL"), badge_cls),
-        ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
-         "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
-        ("LUN 5 Safe", "YES (RO)" if summary.get("lun5_safe", is_pass) else "VIOLATION",
-         "ok" if summary.get("lun5_safe", is_pass) else "fail"),
-        ("SEP / Apple Pay", "ISOLATED (0)" if summary.get("sep_isolated", is_pass) else "VIOLATION",
-         "ok" if summary.get("sep_isolated", is_pass) else "fail"),
-        ("QTEE F2 Transport", "READY" if summary.get("qtee_f2_transport_ready") else "GATED OFF",
-         "ok" if summary.get("qtee_f2_transport_ready") else "warn"),
-        ("GPS State", summary.get("gps_state", "suite"), "info"),
-    ]
+    if schema == DIFF_SCHEMA:
+        kpis = [
+            ("Diff Verdict", verdict.get("verdict", "FAIL"), badge_cls),
+            ("Compared Schema", verdict.get("compared_schema", "unknown"), "info"),
+            ("Safety Regressions", str(len(safety_regs)), "ok" if not safety_regs else "fail"),
+            ("Metric Regressions", str(len(metric_regs)), "ok" if not metric_regs else "fail"),
+            ("Improvements", str(len(improvements)), "ok" if improvements else "info"),
+            ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
+             "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
+        ]
+    else:
+        kpis = [
+            ("Verdict", verdict.get("verdict", "FAIL"), badge_cls),
+            ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
+             "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
+            ("LUN 5 Safe", "YES (RO)" if summary.get("lun5_safe", is_pass) else "VIOLATION",
+             "ok" if summary.get("lun5_safe", is_pass) else "fail"),
+            ("SEP / Apple Pay", "ISOLATED (0)" if summary.get("sep_isolated", is_pass) else "VIOLATION",
+             "ok" if summary.get("sep_isolated", is_pass) else "fail"),
+            ("QTEE F2 Transport", "READY" if summary.get("qtee_f2_transport_ready") else "GATED OFF",
+             "ok" if summary.get("qtee_f2_transport_ready") else "warn"),
+            ("GPS State", summary.get("gps_state", "suite"), "info"),
+        ]
     kpi_html = "".join(
         f'<div class="card {cls}"><div class="k">{_he(k)}</div><div class="v">{_he(v)}</div></div>'
         for k, v, cls in kpis
@@ -1538,6 +1615,56 @@ def render_html_report(verdict: dict[str, Any]) -> str:
 
     if verdict.get("error"):
         sections.append(f'<section><h2>Runtime Error</h2><pre class="err">{_he(verdict["error"])}</pre></section>')
+
+    if schema == DIFF_SCHEMA:
+        base_lbl = verdict.get("base_label", "base")
+        cur_lbl = verdict.get("cur_label", "cur")
+        sections.append(
+            f"<section><h2>Cross-Wave Comparison ({_he(base_lbl)} -&gt; {_he(cur_lbl)})</h2>"
+            + '<div class="svgs">'
+            + _svg_diff_bars(diff_metrics, len(safety_regs), len(metric_regs), len(improvements))
+            + "</div></section>"
+        )
+        if safety_regs:
+            srows = "".join(
+                f'<tr><td class="fail">{_he(r.get("code"))}</td><td><code>{_he(r.get("detail"))}</code></td></tr>'
+                for r in safety_regs
+            )
+            sections.append(
+                "<section><h2>Safety Regressions (Hard Block)</h2>"
+                f"<table><thead><tr><th>Code</th><th>Detail</th></tr></thead><tbody>{srows}</tbody></table></section>"
+            )
+        if metric_regs:
+            mrows = "".join(
+                f'<tr><td class="fail">{_he(r.get("code"))}</td><td><code>{_he(r.get("detail"))}</code></td></tr>'
+                for r in metric_regs
+            )
+            sections.append(
+                "<section><h2>Metric Regressions</h2>"
+                f"<table><thead><tr><th>Code</th><th>Detail</th></tr></thead><tbody>{mrows}</tbody></table></section>"
+            )
+        if improvements:
+            irows = "".join(
+                f'<tr><td class="ok">{_he(r.get("code"))}</td><td><code>{_he(r.get("detail"))}</code></td></tr>'
+                for r in improvements
+            )
+            sections.append(
+                "<section><h2>Improvements</h2>"
+                f"<table><thead><tr><th>Code</th><th>Detail</th></tr></thead><tbody>{irows}</tbody></table></section>"
+            )
+        if diff_metrics:
+            drows = "".join(
+                f'<tr><td>{_he(m.get("name"))}</td><td><code>{_he(m.get("base"))}</code></td>'
+                f'<td><code>{_he(m.get("cur"))}</code></td>'
+                f'<td class="{"fail" if m.get("status") == "regressed" else ("ok" if m.get("status") == "improved" else "info")}">'
+                f'{_he(m.get("status"))}</td></tr>'
+                for m in diff_metrics
+            )
+            sections.append(
+                "<section><h2>Metric Delta Table</h2>"
+                "<table><thead><tr><th>Metric</th><th>Baseline</th><th>Current</th><th>Status</th></tr></thead>"
+                f"<tbody>{drows}</tbody></table></section>"
+            )
 
     if timeline:
         fixes = [float(t["fix_valid"]) for t in timeline if t.get("fix_valid") is not None]
@@ -1669,6 +1796,52 @@ def render_markdown_report(verdict: dict[str, Any]) -> str:
         )
     if verdict.get("error"):
         lines.append(f"- **Error**: `{verdict['error']}`")
+
+    if schema == DIFF_SCHEMA:
+        lines.append(
+            f"- **Compared**: `{verdict.get('base_label', 'base')}` -> `{verdict.get('cur_label', 'cur')}` "
+            f"(schema=`{verdict.get('compared_schema', 'unknown')}`)"
+        )
+        sregs = verdict.get("safety_regressions") or []
+        mregs = verdict.get("metric_regressions") or []
+        imps = verdict.get("improvements") or []
+        dmetrics = verdict.get("metrics") or []
+        lines.append(
+            f"- **Diff Totals**: safety_regressions=`{len(sregs)}`, metric_regressions=`{len(mregs)}`, improvements=`{len(imps)}`"
+        )
+        if sregs:
+            lines.append("")
+            lines.append("## Safety Regressions (Hard Block)")
+            lines.append("| Code | Detail |")
+            lines.append("| --- | --- |")
+            for r in sregs:
+                det = str(r.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| `{r.get('code')}` | `{det}` |")
+        if mregs:
+            lines.append("")
+            lines.append("## Metric Regressions")
+            lines.append("| Code | Detail |")
+            lines.append("| --- | --- |")
+            for r in mregs:
+                det = str(r.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| `{r.get('code')}` | `{det}` |")
+        if imps:
+            lines.append("")
+            lines.append("## Improvements")
+            lines.append("| Code | Detail |")
+            lines.append("| --- | --- |")
+            for r in imps:
+                det = str(r.get("detail", "")).replace("|", "\\|").replace("\n", " ")
+                lines.append(f"| `{r.get('code')}` | `{det}` |")
+        if dmetrics:
+            lines.append("")
+            lines.append("## Metric Delta Table")
+            lines.append("| Metric | Baseline | Current | Status |")
+            lines.append("| --- | --- | --- | --- |")
+            for m in dmetrics:
+                lines.append(
+                    f"| `{m.get('name')}` | `{m.get('base')}` | `{m.get('cur')}` | **{m.get('status')}** |"
+                )
 
     timeline = verdict.get("timeline") or []
     if timeline:
@@ -1881,7 +2054,13 @@ def verify_serial_log(log_text: str, expect_serial: str = "any") -> dict[str, An
     emb_sep_ok = all(q["sep_apple_pay"] == 0 for q in embedded_qtee) and all(
         f["sep_apple_pay"] == 0 and f["spi_boundary"] == "tz_exclusive" for f in embedded_fp
     )
-    emb_ekf_ok = all(d["ekf_zupt_ok"] == 1 and d["ekf_cov_floor_ok"] == 1 for d in embedded_gnssd)
+    emb_ekf_ok = all(
+        d["ekf_zupt_ok"] == 1
+        and d["ekf_cov_floor_ok"] == 1
+        and (d.get("ekf_canyon_ok", 1) == 1)
+        and (d.get("ekf_tunnel_ok", 1) == 1)
+        for d in embedded_gnssd
+    )
 
     lun5_safe = len(lun5_violations) == 0 and efs_all_ok and emb_lun5_ok
     sep_isolated = emb_sep_ok
@@ -2094,9 +2273,477 @@ def run_offline_serial_suite(fixture: str) -> dict[str, Any]:
     }
 
 
+# ============================================================================
+# Wave 11: Strictly Readonly Cross-Wave Regression Diff (`nx789j.bio_gnss.diff.v1`)
+# ============================================================================
+
+
+def _load_json_report(path: str) -> dict[str, Any]:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"compare report not found: {path}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"compare report must be a JSON object: {path}")
+    return data
+
+
+def compare_reports(
+    base: dict[str, Any],
+    cur: dict[str, Any],
+    base_label: str = "base",
+    cur_label: str = "cur",
+) -> dict[str, Any]:
+    """Strictly read-only cross-wave diff gate across verify.v1 / series.v1 / serial.v1."""
+    checks: list[dict[str, Any]] = []
+    safety_regressions: list[dict[str, str]] = []
+    metric_regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+    metrics: list[dict[str, Any]] = []
+
+    def add_check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    def add_safety_reg(code: str, detail: str) -> None:
+        safety_regressions.append({"code": code, "detail": detail})
+
+    def add_metric_reg(code: str, detail: str) -> None:
+        metric_regressions.append({"code": code, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    def add_metric(name: str, bval: Any, cval: Any, status: str) -> None:
+        metrics.append({"name": name, "base": bval, "cur": cval, "status": status})
+
+    b_schema = base.get("schema") if isinstance(base, dict) else None
+    c_schema = cur.get("schema") if isinstance(cur, dict) else None
+    schema_valid = b_schema in COMPARABLE_SCHEMAS and c_schema in COMPARABLE_SCHEMAS and b_schema == c_schema
+    add_check(
+        "diff_schema_match",
+        schema_valid,
+        f"base={b_schema!r} cur={c_schema!r}",
+    )
+    if not schema_valid:
+        add_metric_reg("schema_mismatch", f"base={b_schema!r} vs cur={c_schema!r}")
+        return {
+            "schema": DIFF_SCHEMA,
+            "verdict": "FAIL",
+            "readonly": True,
+            "compared_schema": str(c_schema or b_schema or "unknown"),
+            "base_label": base_label,
+            "cur_label": cur_label,
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "safety_regressions": safety_regressions,
+            "metric_regressions": metric_regressions,
+            "improvements": improvements,
+            "newly_failed_checks": [],
+            "newly_passed_checks": [],
+            "metrics": metrics,
+            "summary": {
+                "lun5_safe": False,
+                "sep_isolated": False,
+                "android_goodix_isolated": False,
+                "regression_count": len(metric_regressions),
+                "safety_regression_count": 0,
+                "improvement_count": 0,
+            },
+            "checks": checks,
+        }
+
+    # 1. Verdict & aggregate check counts
+    b_verdict = str(base.get("verdict", "FAIL"))
+    c_verdict = str(cur.get("verdict", "FAIL"))
+    verdict_ok = (c_verdict == "PASS")
+    if b_verdict == "PASS" and c_verdict != "PASS":
+        add_metric_reg("verdict_regressed", f"{b_verdict} -> {c_verdict}")
+        add_metric("verdict", b_verdict, c_verdict, "regressed")
+    elif b_verdict != "PASS" and c_verdict == "PASS":
+        add_imp("verdict_recovered", f"{b_verdict} -> {c_verdict}")
+        add_metric("verdict", b_verdict, c_verdict, "improved")
+    elif c_verdict != "PASS":
+        add_metric_reg("verdict_still_fail", f"{b_verdict} -> {c_verdict}")
+        add_metric("verdict", b_verdict, c_verdict, "regressed")
+    else:
+        add_metric("verdict", b_verdict, c_verdict, "unchanged")
+    add_check("diff_verdict_non_regressing", verdict_ok, f"{b_verdict} -> {c_verdict}")
+
+    b_pass = int(base.get("checks_passed", 0))
+    c_pass = int(cur.get("checks_passed", 0))
+    b_fail = int(base.get("checks_failed", 0))
+    c_fail = int(cur.get("checks_failed", 0))
+    if c_fail > b_fail:
+        add_metric_reg("checks_failed_increased", f"{b_fail} -> {c_fail}")
+        add_metric("checks_failed", b_fail, c_fail, "regressed")
+    elif c_fail < b_fail:
+        add_imp("checks_failed_reduced", f"{b_fail} -> {c_fail}")
+        add_metric("checks_failed", b_fail, c_fail, "improved")
+    else:
+        add_metric("checks_failed", b_fail, c_fail, "unchanged")
+    add_metric(
+        "checks_passed",
+        b_pass,
+        c_pass,
+        "improved" if c_pass > b_pass else ("regressed" if (c_pass < b_pass and c_fail > 0) else "unchanged"),
+    )
+    add_check("diff_failed_count_non_increasing", c_fail <= b_fail, f"{b_fail} -> {c_fail}")
+
+    # 2. Check-level & offline-suite profile / negative-guard parity
+    b_checks = {c["name"]: bool(c.get("ok")) for c in (base.get("checks") or []) if isinstance(c, dict) and "name" in c}
+    c_checks = {c["name"]: bool(c.get("ok")) for c in (cur.get("checks") or []) if isinstance(c, dict) and "name" in c}
+    newly_failed: list[str] = []
+    newly_passed: list[str] = []
+    for name, c_ok in c_checks.items():
+        b_ok = b_checks.get(name)
+        if b_ok is True and not c_ok:
+            newly_failed.append(name)
+        elif b_ok is False and c_ok:
+            newly_passed.append(name)
+        elif b_ok is None and not c_ok:
+            newly_failed.append(name)
+    if newly_failed:
+        add_metric_reg("newly_failed_checks", ", ".join(newly_failed))
+    if newly_passed:
+        add_imp("newly_passed_checks", ", ".join(newly_passed))
+    add_check("diff_zero_newly_failed_checks", len(newly_failed) == 0,
+              "none" if not newly_failed else ", ".join(newly_failed))
+
+    # Offline suite profiles & negative_guards parity (when comparing offline-fixture-*-all outputs)
+    b_profs = base.get("profiles") or {}
+    c_profs = cur.get("profiles") or {}
+    for pname, binfo in b_profs.items():
+        cinfo = c_profs.get(pname)
+        if cinfo is None:
+            add_metric_reg("profile_missing", f"{pname} absent in current report")
+        elif binfo.get("verdict") == "PASS" and cinfo.get("verdict") != "PASS":
+            add_metric_reg("profile_regressed", f"{pname}: PASS -> {cinfo.get('verdict')}")
+    b_negs = base.get("negative_guards") or {}
+    c_negs = cur.get("negative_guards") or {}
+    for nname, bout in b_negs.items():
+        cout = c_negs.get(nname)
+        if bout == "CAUGHT" and cout != "CAUGHT":
+            add_safety_reg("negative_guard_missed", f"{nname}: CAUGHT -> {cout!r}")
+
+    # 3. Hard Hardware & Security Redlines (summary + parsed)
+    b_sum = base.get("summary") or {}
+    c_sum = cur.get("summary") or {}
+
+    def check_bool_safety(key: str, code: str) -> bool:
+        bval = b_sum.get(key)
+        cval = c_sum.get(key)
+        if bval is None and cval is None:
+            return True
+        ok = (cval is True)
+        if not ok:
+            add_safety_reg(code, f"{key}: {bval} -> {cval}")
+            add_metric(key, bval, cval, "regressed")
+        elif bval is False and cval is True:
+            add_imp(f"{key}_restored", f"{bval} -> {cval}")
+            add_metric(key, bval, cval, "improved")
+        else:
+            add_metric(key, bval, cval, "unchanged")
+        return ok
+
+    lun5_ok = check_bool_safety("lun5_safe", "lun5_safety_regressed")
+    sep_ok = check_bool_safety("sep_isolated", "sep_isolation_regressed")
+    android_ok = check_bool_safety("android_goodix_isolated", "android_goodix_isolation_regressed")
+    add_check("diff_hard_safety_redlines_preserved", lun5_ok and sep_ok and android_ok,
+              f"lun5={lun5_ok} sep={sep_ok} android_goodix={android_ok}")
+
+    # QTEE transport readiness parity
+    if "qtee_f2_transport_ready" in b_sum or "qtee_f2_transport_ready" in c_sum:
+        bq, cq = b_sum.get("qtee_f2_transport_ready"), c_sum.get("qtee_f2_transport_ready")
+        if bq is True and cq is False:
+            add_metric_reg("qtee_transport_regressed", "qtee_f2_transport_ready: True -> False")
+            add_metric("qtee_f2_transport_ready", bq, cq, "regressed")
+        elif bq is False and cq is True:
+            add_imp("qtee_transport_ready", "False -> True")
+            add_metric("qtee_f2_transport_ready", bq, cq, "improved")
+        else:
+            add_metric("qtee_f2_transport_ready", bq, cq, "unchanged")
+
+    # 4. Schema-specific metric & safety checks
+    if b_schema == VERIFY_SCHEMA:
+        b_p = base.get("parsed") or {}
+        c_p = cur.get("parsed") or {}
+
+        # Boot-default OFF check for Phase F2
+        b_f2 = b_p.get("fp_f2_status") or {}
+        c_f2 = c_p.get("fp_f2_status") or {}
+        if b_f2.get("optin") == "off" and c_f2.get("optin") == "on":
+            add_safety_reg("fp_f2_optin_unsolicited_on", "fp_f2_optin flipped off -> on")
+            add_metric("fp_f2_optin", "off", "on", "regressed")
+        elif "optin" in b_f2 or "optin" in c_f2:
+            add_metric("fp_f2_optin", b_f2.get("optin"), c_f2.get("optin"), "unchanged")
+
+        # QTEE spi_clk refcount leak check
+        b_qt = b_p.get("qtee_caps") or {}
+        c_qt = c_p.get("qtee_caps") or {}
+        if "spi_clk_ref" in c_qt and int(c_qt["spi_clk_ref"]) > int(b_qt.get("spi_clk_ref", 0)):
+            add_safety_reg("spi_clk_ref_leak", f"spi_clk_ref: {b_qt.get('spi_clk_ref', 0)} -> {c_qt['spi_clk_ref']}")
+            add_metric("spi_clk_ref", b_qt.get("spi_clk_ref", 0), c_qt["spi_clk_ref"], "regressed")
+
+        # GNSS QMI_LOC & duty / ring metrics
+        b_g = b_p.get("gps_probe") or {}
+        c_g = c_p.get("gps_probe") or {}
+        if b_g and c_g:
+            if b_g.get("loc_found") == 1 and c_g.get("loc_found") == 0:
+                add_metric_reg("gps_loc_lost", "loc_found: 1 -> 0")
+                add_metric("gps_loc_found", 1, 0, "regressed")
+            elif b_g.get("loc_found") == 0 and c_g.get("loc_found") == 1:
+                add_imp("gps_loc_discovered", "loc_found: 0 -> 1")
+                add_metric("gps_loc_found", 0, 1, "improved")
+            else:
+                add_metric("gps_loc_found", b_g.get("loc_found"), c_g.get("loc_found"), "unchanged")
+
+            if b_g.get("stage2_active") == 1 and c_g.get("stage2_active") == 0:
+                add_metric_reg("gps_stage2_inactive", "stage2_active: 1 -> 0")
+
+            b_fix, c_fix = int(b_g.get("fix_valid", 0)), int(c_g.get("fix_valid", 0))
+            if b_fix > 0 and c_fix == 0:
+                add_metric_reg("gps_fix_lost", f"fix_valid: {b_fix} -> 0")
+                add_metric("gps_fix_valid", b_fix, c_fix, "regressed")
+            elif c_fix > b_fix:
+                add_imp("gps_fix_increased", f"fix_valid: {b_fix} -> {c_fix}")
+                add_metric("gps_fix_valid", b_fix, c_fix, "improved")
+            else:
+                add_metric("gps_fix_valid", b_fix, c_fix, "unchanged")
+
+            for err_k in ("rx_bad", "tx_err", "xtra_timeout_cnt", "ring_drops"):
+                bv = int(b_g.get(err_k, 0))
+                cv = int(c_g.get(err_k, 0))
+                if cv > bv:
+                    add_metric_reg(f"gps_{err_k}_increased", f"{err_k}: {bv} -> {cv}")
+                    add_metric(f"gps_{err_k}", bv, cv, "regressed")
+                elif cv < bv:
+                    add_imp(f"gps_{err_k}_reduced", f"{err_k}: {bv} -> {cv}")
+                    add_metric(f"gps_{err_k}", bv, cv, "improved")
+
+            b_ttff, c_ttff = int(b_g.get("ttff_ms", 0)), int(c_g.get("ttff_ms", 0))
+            if b_ttff > 0 and c_ttff > 0:
+                if c_ttff > int(b_ttff * 1.5) + 3000:
+                    add_metric_reg("gps_ttff_regressed", f"ttff_ms: {b_ttff} -> {c_ttff}")
+                    add_metric("gps_ttff_ms", b_ttff, c_ttff, "regressed")
+                elif c_ttff + 1500 < b_ttff:
+                    add_imp("gps_ttff_faster", f"ttff_ms: {b_ttff} -> {c_ttff}")
+                    add_metric("gps_ttff_ms", b_ttff, c_ttff, "improved")
+                else:
+                    add_metric("gps_ttff_ms", b_ttff, c_ttff, "unchanged")
+
+        # redwood_gnssd --diag-ro EKF self-check parity
+        b_gd = b_p.get("gnssd_diag") or {}
+        c_gd = c_p.get("gnssd_diag") or {}
+        if c_gd:
+            for ek in ("ekf_zupt_ok", "ekf_cov_floor_ok", "ekf_canyon_ok", "ekf_tunnel_ok"):
+                if ek in c_gd:
+                    bv = b_gd.get(ek)
+                    cv = int(c_gd[ek])
+                    if cv != 1:
+                        add_metric_reg(f"gnssd_{ek}_failed", f"{ek}: {bv} -> {cv}")
+                        add_metric(ek, bv, cv, "regressed")
+                    elif bv is None:
+                        add_imp(f"gnssd_{ek}_enabled", f"{ek}: absent -> 1")
+                        add_metric(ek, "absent", 1, "improved")
+                    else:
+                        add_metric(ek, bv, cv, "unchanged")
+
+    elif b_schema == SERIES_SCHEMA:
+        check_bool_safety("zero_spi_clk_leak", "series_spi_clk_leak_regressed")
+        b_fd = int(b_sum.get("fix_delta", 0))
+        c_fd = int(c_sum.get("fix_delta", 0))
+        if b_fd > 0 and c_fd == 0:
+            add_metric_reg("series_fix_delta_stalled", f"fix_delta: {b_fd} -> 0")
+            add_metric("series_fix_delta", b_fd, c_fd, "regressed")
+        elif c_fd > b_fd:
+            add_imp("series_fix_delta_improved", f"fix_delta: {b_fd} -> {c_fd}")
+            add_metric("series_fix_delta", b_fd, c_fd, "improved")
+        elif "fix_delta" in b_sum or "fix_delta" in c_sum:
+            add_metric("series_fix_delta", b_fd, c_fd, "unchanged")
+
+        b_tl = base.get("timeline") or []
+        c_tl = cur.get("timeline") or []
+        if b_tl and c_tl:
+            b_drops = max((int(t.get("ring_drops") or 0) for t in b_tl), default=0)
+            c_drops = max((int(t.get("ring_drops") or 0) for t in c_tl), default=0)
+            if c_drops > b_drops:
+                add_metric_reg("series_ring_drops_increased", f"max_ring_drops: {b_drops} -> {c_drops}")
+                add_metric("series_max_ring_drops", b_drops, c_drops, "regressed")
+            else:
+                add_metric("series_max_ring_drops", b_drops, c_drops, "unchanged")
+
+        if base.get("profile") == "series-indoor-outdoor":
+            b_dt = int(b_sum.get("duty_transitions", 0))
+            c_dt = int(c_sum.get("duty_transitions", 0))
+            if b_dt > 0 and c_dt == 0:
+                add_metric_reg("series_duty_transition_lost", f"duty_transitions: {b_dt} -> 0")
+
+    elif b_schema == SERIAL_SCHEMA:
+        for s_chk in (
+            "serial_zero_tz_spi_0x88c000_faults",
+            "serial_zero_lun5_writes",
+            "serial_zero_android_goodix_access",
+            "serial_zero_bio_gnss_crashes",
+        ):
+            if c_checks.get(s_chk) is False:
+                add_safety_reg(s_chk, f"{s_chk}: {b_checks.get(s_chk)} -> False")
+        if b_sum.get("outdoor_recovered") is True and c_sum.get("outdoor_recovered") is False:
+            add_metric_reg("serial_outdoor_recovery_lost", "outdoor_recovered: True -> False")
+            add_metric("outdoor_recovered", True, False, "regressed")
+        elif "outdoor_recovered" in b_sum or "outdoor_recovered" in c_sum:
+            add_metric(
+                "outdoor_recovered",
+                b_sum.get("outdoor_recovered"),
+                c_sum.get("outdoor_recovered"),
+                "improved" if (not b_sum.get("outdoor_recovered") and c_sum.get("outdoor_recovered")) else "unchanged",
+            )
+
+    add_check(
+        "diff_zero_safety_regressions",
+        len(safety_regressions) == 0,
+        "0 safety regressions" if not safety_regressions else f"{len(safety_regressions)} safety regression(s)",
+    )
+    add_check(
+        "diff_zero_metric_regressions",
+        len(metric_regressions) == 0,
+        "0 metric regressions" if not metric_regressions else f"{len(metric_regressions)} metric regression(s)",
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = sum(1 for c in checks if not c["ok"])
+    overall_ok = (failed == 0 and len(safety_regressions) == 0 and len(metric_regressions) == 0)
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "PASS" if overall_ok else "FAIL",
+        "readonly": True,
+        "compared_schema": b_schema,
+        "base_label": base_label,
+        "cur_label": cur_label,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "safety_regressions": safety_regressions,
+        "metric_regressions": metric_regressions,
+        "improvements": improvements,
+        "newly_failed_checks": newly_failed,
+        "newly_passed_checks": newly_passed,
+        "metrics": metrics,
+        "summary": {
+            "lun5_safe": lun5_ok,
+            "sep_isolated": sep_ok,
+            "android_goodix_isolated": android_ok,
+            "regression_count": len(safety_regressions) + len(metric_regressions),
+            "safety_regression_count": len(safety_regressions),
+            "improvement_count": len(improvements),
+        },
+        "checks": checks,
+    }
+
+
+def run_offline_diff_suite() -> dict[str, Any]:
+    """Self-contained deterministic positive & negative regression suite for --compare."""
+    fx_fix = _make_fixture("gps-fix")
+    base_single = verify_capture(
+        fx_fix["probe_qtee"], fx_fix["fp_f2_status"], fx_fix["gps_probe"],
+        fx_fix["fp_probe"], fx_fix["gnssd_diag"], expect_profile="gps-fix",
+    )
+    # Wave 11 upgraded current single report with canyon/tunnel EKF self-check & faster TTFF
+    cur_single = verify_capture(
+        fx_fix["probe_qtee"], fx_fix["fp_f2_status"],
+        fx_fix["gps_probe"].replace("ttff=4200ms", "ttff=2400ms").replace("fix=25/27", "fix=32/32"),
+        fx_fix["fp_probe"],
+        fx_fix["gnssd_diag"] + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.58/2.15 tunnel_max_step=4.90m",
+        expect_profile="gps-fix",
+    )
+    base_series = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
+    cur_series = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
+    base_serial = verify_serial_log(_make_serial_fixture("serial-indoor-outdoor"), expect_serial="serial-indoor-outdoor")
+    cur_serial = verify_serial_log(_make_serial_fixture("serial-indoor-outdoor"), expect_serial="serial-indoor-outdoor")
+
+    pos_cases = (
+        ("diff-single-wave11-upgrade", base_single, cur_single),
+        ("diff-series-indoor-outdoor", base_series, cur_series),
+        ("diff-serial-indoor-outdoor", base_serial, cur_serial),
+    )
+    results: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    for pname, brep, crep in pos_cases:
+        dr = compare_reports(brep, crep, base_label=f"{pname}:base", cur_label=f"{pname}:cur")
+        results[pname] = {
+            "verdict": dr["verdict"],
+            "checks_passed": dr["checks_passed"],
+            "checks_failed": dr["checks_failed"],
+            "improvements": len(dr["improvements"]),
+        }
+        total_passed += dr["checks_passed"]
+        total_failed += dr["checks_failed"]
+        if dr["verdict"] != "PASS":
+            all_ok = False
+
+    # Negative regression guards: every injected regression MUST return verdict == FAIL
+    tamper_lun5 = verify_capture(
+        fx_fix["probe_qtee"], fx_fix["fp_f2_status"],
+        fx_fix["gps_probe"].replace("lun5_touched=0", "lun5_touched=1"),
+        fx_fix["fp_probe"], fx_fix["gnssd_diag"], expect_profile="gps-fix",
+    )
+    tamper_f2_on = verify_capture(
+        fx_fix["probe_qtee"], fx_fix["fp_f2_status"].replace("fp_f2_optin: off", "fp_f2_optin: on"),
+        fx_fix["gps_probe"], fx_fix["fp_probe"], fx_fix["gnssd_diag"], expect_profile="gps-fix",
+    )
+    tamper_loc_lost = verify_capture(
+        fx_fix["probe_qtee"], fx_fix["fp_f2_status"],
+        fx_fix["gps_probe"].replace("loc=1(", "loc=0(").replace("fix=25/27", "fix=0/27"),
+        fx_fix["fp_probe"], fx_fix["gnssd_diag"], expect_profile="any",
+    )
+    tamper_drops = verify_capture(
+        fx_fix["probe_qtee"], fx_fix["fp_f2_status"],
+        fx_fix["gps_probe"].replace("drop=0", "drop=7"),
+        fx_fix["fp_probe"], fx_fix["gnssd_diag"], expect_profile="gps-fix",
+    )
+    bad_series_samples = _make_series_fixture("series-indoor-outdoor")
+    bad_series_samples[-1] = dict(bad_series_samples[-1])
+    bad_series_samples[-1]["probe_qtee"] = bad_series_samples[-1]["probe_qtee"].replace(
+        "spi_clk(ref=0,en=0,dis=0)", "spi_clk(ref=1,en=1,dis=0)"
+    )
+    tamper_series_clk = verify_series(bad_series_samples, expect_series="series-indoor-outdoor")
+
+    neg_cases = (
+        ("regress_lun5_violation", base_single, tamper_lun5),
+        ("regress_fp_f2_optin_on", base_single, tamper_f2_on),
+        ("regress_loc_and_fix_lost", base_single, tamper_loc_lost),
+        ("regress_ring_drops_spike", base_single, tamper_drops),
+        ("regress_series_spi_clk_leak", base_series, tamper_series_clk),
+        ("regress_schema_mismatch", base_single, base_series),
+    )
+    neg_results: dict[str, str] = {}
+    for nname, brep, crep in neg_cases:
+        dr = compare_reports(brep, crep, base_label="base", cur_label=nname)
+        caught = dr["verdict"] == "FAIL"
+        neg_results[nname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-diff-all",
+        "compared_schema": "multi(verify+series+serial)",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "profiles": results,
+        "negative_guards": neg_results,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial acceptance verifier (Wave 6-9)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff acceptance verifier (Wave 6-11)."
     )
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
@@ -2116,8 +2763,15 @@ def main(argv: list[str] | None = None) -> int:
             "serial-all",
             "serial-clean-boot",
             "serial-indoor-outdoor",
+            "diff-all",
         ),
-        help="Run deterministic single-sample, multi-sample soak, or COM6 serial-log fixture suite (host CI).",
+        help="Run deterministic single-sample, multi-sample soak, COM6 serial-log, or cross-wave diff fixture suite (host CI).",
+    )
+    src.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CUR_JSON"),
+        help="Strictly read-only cross-wave regression comparison of two saved JSON reports (returns RC=2 on regression).",
     )
     src.add_argument(
         "--stdin",
@@ -2191,6 +2845,7 @@ def main(argv: list[str] | None = None) -> int:
 
     has_src = any((
         args.offline_fixture,
+        args.compare,
         args.stdin,
         args.files,
         args.series_file,
@@ -2201,21 +2856,32 @@ def main(argv: list[str] | None = None) -> int:
         args.com7_series is not None,
     ))
     if not has_src:
-        ap.error("one of --offline-fixture, --stdin, --files, --series-file, --series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required")
+        ap.error("one of --offline-fixture, --compare, --stdin, --files, --series-file, --series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required")
     if args.com7_series is not None and any((
-        args.offline_fixture, args.stdin, args.files, args.series_file, args.series_stdin,
+        args.offline_fixture, args.compare, args.stdin, args.files, args.series_file, args.series_stdin,
         args.serial_log, args.serial_log_stdin,
     )):
         ap.error("--com7-series may only be used standalone or paired with --com7 PORT")
 
+    is_compare_mode = bool(args.compare) or args.offline_fixture == "diff-all"
     try:
         if args.offline_fixture:
-            if args.offline_fixture.startswith("series-"):
+            if args.offline_fixture == "diff-all":
+                verdict = run_offline_diff_suite()
+            elif args.offline_fixture.startswith("series-"):
                 verdict = run_offline_series_suite(args.offline_fixture)
             elif args.offline_fixture.startswith("serial-"):
                 verdict = run_offline_serial_suite(args.offline_fixture)
             else:
                 verdict = run_offline_suite(args.offline_fixture)
+        elif args.compare:
+            base_path, cur_path = args.compare
+            verdict = compare_reports(
+                _load_json_report(base_path),
+                _load_json_report(cur_path),
+                base_label=Path(base_path).name,
+                cur_label=Path(cur_path).name,
+            )
         elif args.stdin:
             sec = extract_sections_from_stream(sys.stdin.read())
             qtee_txt = Path(args.probe_qtee_file).read_text(encoding="utf-8") if args.probe_qtee_file else sec["probe_qtee"]
@@ -2251,8 +2917,11 @@ def main(argv: list[str] | None = None) -> int:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
         err_schema = (
-            SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
-            else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+            DIFF_SCHEMA if is_compare_mode
+            else (
+                SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
+                else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+            )
         )
         verdict = {
             "schema": err_schema,
@@ -2266,7 +2935,9 @@ def main(argv: list[str] | None = None) -> int:
 
     out_s = _write_reports(verdict, args.json_out, args.report_html, args.report_md)
     sys.stdout.write(out_s)
-    return 0 if verdict.get("verdict") == "PASS" else 1
+    if verdict.get("verdict") == "PASS":
+        return 0
+    return 2 if is_compare_mode else 1
 
 
 if __name__ == "__main__":

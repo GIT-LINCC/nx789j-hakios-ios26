@@ -1069,15 +1069,6 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	rw_gnss_ekf_scalar_update(ekf, 0, zE, r_h_eff);
 	rw_gnss_ekf_scalar_update(ekf, 1, zN, r_h_eff);
 
-	/*
-	 * Correlated GNSS error floor: real GNSS errors are temporally correlated (ionosphere /
-	 * multipath). Prevent P[0][0], P[1][1] from collapsing to 0.04 m^2 over long stationary
-	 * locks, which would otherwise trigger false Mahalanobis NIS rejections on departure.
-	 */
-	double min_corr_var = fmax(0.64, fmin(25.0, (0.35 * eff_hacc) * (0.35 * eff_hacc)));
-	if (ekf->P[0][0] < min_corr_var) ekf->P[0][0] = min_corr_var;
-	if (ekf->P[1][1] < min_corr_var) ekf->P[1][1] = min_corr_var;
-
 	if (has_alt && isfinite(alt_m)) {
 		rw_gnss_ekf_scalar_update(ekf, 2, zU, eff_vacc * eff_vacc);
 		/* Slowly calibrate barometer QNH offset using trusted 3D GNSS altitude */
@@ -1135,6 +1126,17 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 			rw_gnss_ekf_scalar_update(ekf, 4, 0.0, 0.25);
 		}
 	}
+
+	/*
+	 * Correlated GNSS error floor (applied AFTER position + altitude + Doppler velocity updates):
+	 * Real GNSS errors are temporally correlated (ionosphere / multipath). Applying the diagonal
+	 * floor after Doppler fusion prevents P[0][3]/P[1][4] velocity cross-covariance updates from
+	 * collapsing P[0][0]/P[1][1] below 0.64 m^2, while adding delta*e_i*e_i^T strictly preserves
+	 * 6x6 symmetric positive definiteness.
+	 */
+	double min_corr_var = fmax(0.64, fmin(25.0, (0.35 * eff_hacc) * (0.35 * eff_hacc)));
+	if (ekf->P[0][0] < min_corr_var) ekf->P[0][0] = min_corr_var;
+	if (ekf->P[1][1] < min_corr_var) ekf->P[1][1] = min_corr_var;
 
 	/* Re-anchor local ENU origin if moved > 50 km from reference */
 	if (sqrt(ekf->x[0] * ekf->x[0] + ekf->x[1] * ekf->x[1]) > RW_EKF_REANCHOR_DIST_M) {
