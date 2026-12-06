@@ -182,6 +182,67 @@ void cam_zoom_ctrl_init(struct cam_zoom_ctrl *zc, uint32_t initial_sensor);
 void cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
     float cur_lux, const float cur_wb[3], float cur_drc, struct cam_zoom_decision *out);
 
+/*
+ * Spectrally-aligned seamless zoom handoff step: identical hysteresis, dwell guard, dark-scene
+ * guard, and 2x ISZ band state machine as cam_zoom_ctrl_step(), but converts start_wb across
+ * physical lenses (OV50D40 <-> OV50E40) using the Stock Chromatix refPtV1 spectral curve at
+ * cur_cct so switching 0.5x <-> 1.0x produces zero cyan/green color flash.
+ */
+void cam_zoom_ctrl_step_spectral(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
+    float cur_lux, float cur_cct, const float cur_wb[3], float cur_drc,
+    struct cam_zoom_decision *out);
+
+/*
+ * 4-Sensor Stock Chromatix refPtV1 spectral calibration & cross-sensor handoff helpers
+ * (verified verbatim from com.zte.tuned.zte_{ov02f10,ov50e40,ov16a1q,ov50d40}_aston.bin):
+ *   - sensor 0: OV02F10 Rear Macro  (D50 rg=0.613004, bg=0.743699)
+ *   - sensor 1: OV50E40 Rear Wide   (D50 rg=0.344022, bg=0.586789)
+ *   - sensor 2: OV16A1Q Front UDC   (D50 rg=0.660929, bg=0.375669)
+ *   - sensor 3: OV50D40 Rear UW     (D50 rg=0.524047, bg=0.708586)
+ */
+bool  cam_sensor_golden_ref_at_cct(uint32_t sensor, float cct, float *out_rg, float *out_bg);
+float cam_sensor_estimate_cct_from_wb(uint32_t sensor, const float wb[3]);
+bool  cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_hint,
+    const float src_wb[3], float dst_wb[3]);
+float cam_sensor_ev_ratio(uint32_t src_sensor, uint32_t dst_sensor);
+
+/*
+ * Compute residual digital crop zoom for OV50E40 2x ISZ:
+ *   - When hw_isz_active == true (sensor delivers native 2.0x hardware optical crop), divides
+ *     requested_zoom by 2.0f (clamped >= 1.0f) to prevent 2x*2x=4x double-cropping.
+ *   - When hw_isz_active == false (binned 12.5MP mode), returns max(1.0f, requested_zoom).
+ */
+float cam_isz_effective_sub_zoom(float requested_zoom, bool hw_isz_active);
+
+/*
+ * Cross-sensor warm-start handoff payload for seamless discrete stream transitions (0.5x <-> 1x):
+ * transfers spectrally-converted AWB gains, optically EV-scaled exposure product (exp_ns, gain_x),
+ * and scene lux/CCT/DRC while clearing incompatible source CCM.
+ */
+struct cam_warm_handoff_in {
+	uint32_t src_sensor;
+	uint32_t dst_sensor;
+	uint64_t src_exp_ns;
+	float    src_gain_x;
+	float    src_wb[3];
+	float    src_lux;
+	float    src_cct;
+	float    src_drc;
+};
+
+struct cam_warm_handoff_out {
+	uint64_t dst_exp_ns;
+	float    dst_gain_x;
+	float    dst_wb[3];
+	float    dst_lux;
+	float    dst_cct;
+	float    dst_drc;
+	float    ev_ratio;
+	bool     cross_sensor;
+};
+
+bool cam_warm_handoff_transfer(const struct cam_warm_handoff_in *in, struct cam_warm_handoff_out *out);
+
 /* ============================================================================
  * 4. DNG 1.4 / ProRAW Standard Encapsulation
  * ============================================================================ */

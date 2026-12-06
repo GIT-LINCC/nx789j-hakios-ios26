@@ -493,7 +493,18 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
 					float w_bg = tiles[med_idx].sb / tiles[med_idx].sg;
 					float c_rg = tiles[cool_idx].sr / tiles[cool_idx].sg;
 					float c_bg = tiles[cool_idx].sb / tiles[cool_idx].sg;
-					if (w_rg >= 0.39f && w_bg <= 0.56f && c_bg >= 0.59f && c_rg <= 0.41f) {
+					float rg50 = 0.344022f, bg50 = 0.586789f;
+					if (isp != NULL && isp->tuning != NULL && isp->tuning->refs >= 3u &&
+					    isp->tuning->ref[2][0] >= 0.20f && isp->tuning->ref[2][1] >= 0.15f) {
+						rg50 = isp->tuning->ref[2][0];
+						bg50 = isp->tuning->ref[2][1];
+					}
+					float w_rg_thr = rg50 * 1.1336f;
+					float w_bg_thr = bg50 * 0.9543f;
+					float c_bg_thr = bg50 * 1.0055f;
+					float c_rg_thr = rg50 * 1.1918f;
+					if (w_rg >= w_rg_thr && w_bg <= w_bg_thr &&
+					    c_bg >= c_bg_thr && c_rg <= c_rg_thr) {
 						double gg[2] = { 0, 0 }, gg_w = 0;
 						double gn[2] = { 0, 0 }, gn_w = 0;
 						uint32_t g_gcnt = 0, g_ncnt = 0;
@@ -1746,14 +1757,30 @@ render_line_rot90(const struct isp *isp, const struct redwood_camera_frame *f, c
 	if (ch > eff_h) {
 		ch = eff_h;
 	}
-	uint32_t u0 = (eff_w - cw) / 2, v0 = (eff_h - ch) / 2;
+	bool ccw = (isp->rotate_deg == 270);
+	int32_t u0_i = (int32_t)((eff_w - cw) / 2u);
+	int32_t v0_i = (int32_t)((eff_h - ch) / 2u);
+	if (isp->eis_dx != 0.0f && isfinite(isp->eis_dx) && eff_h > ch) {
+		int32_t dv = (int32_t)lroundf(ccw ? -isp->eis_dx : isp->eis_dx);
+		int32_t vhi = (int32_t)(eff_h - ch);
+		v0_i += dv;
+		if (v0_i < 0) v0_i = 0;
+		if (v0_i > vhi) v0_i = vhi;
+	}
+	if (isp->eis_dy != 0.0f && isfinite(isp->eis_dy) && eff_w > cw) {
+		int32_t du = (int32_t)lroundf(ccw ? isp->eis_dy : -isp->eis_dy);
+		int32_t uhi = (int32_t)(eff_w - cw);
+		u0_i += du;
+		if (u0_i < 0) u0_i = 0;
+		if (u0_i > uhi) u0_i = uhi;
+	}
+	uint32_t u0 = (uint32_t)u0_i, v0 = (uint32_t)v0_i;
 	uint32_t pv = v0 + (uint32_t)((uint64_t)row * ch / height);
 	if (pv >= eff_h) {
 		pv = eff_h - 1;
 	}
-	bool ccw = (isp->rotate_deg == 270);
 	uint32_t cx = ccw ? (cells_w - 1 - pv) : pv;
-	float u_pos = cells_w > 1 ? (float)cx / (cells_w - 1) : 0.0f;
+	bool has_rs = (fabsf(isp->rs_skew_x) > 0.05f || fabsf(isp->rs_skew_y) > 0.05f);
 	int r, b;
 	struct pipe p;
 
@@ -1766,17 +1793,30 @@ render_line_rot90(const struct isp *isp, const struct redwood_camera_frame *f, c
 		if (pu >= eff_w) {
 			pu = eff_w - 1;
 		}
-		uint32_t cy = ccw ? pu : (cells_h - 1 - pu);
-		const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+		uint32_t cy_base = ccw ? pu : (cells_h - 1 - pu);
+		uint32_t cx_use = cx, cy_use = cy_base;
+		if (has_rs) {
+			float ynorm = cells_h > 1u ? ((float)cy_base / (float)(cells_h - 1u) - 0.5f) : 0.0f;
+			int32_t sx = (int32_t)cx + (int32_t)lroundf(ynorm * isp->rs_skew_x);
+			int32_t sy = (int32_t)cy_base + (int32_t)lroundf(ynorm * isp->rs_skew_y);
+			if (sx < 0) sx = 0;
+			if (sx >= (int32_t)cells_w) sx = (int32_t)cells_w - 1;
+			if (sy < 0) sy = 0;
+			if (sy >= (int32_t)cells_h) sy = (int32_t)cells_h - 1;
+			cx_use = (uint32_t)sx;
+			cy_use = (uint32_t)sy;
+		}
+		const uint8_t *top = raw + (size_t)cy_use * 2 * f->stride;
 		int v[4], g = 0;
 		float gains[3] = { 1, 1, 1 };
 
-		cell(top, f->stride, cx, f->black, v);
+		cell(top, f->stride, cx_use, f->black, v);
 		for (int j = 0; j < 4; j++) {
 			g += j != r && j != b ? v[j] : 0;
 		}
 		if (isp->lsc.on) {
-			lsc_at(isp, u_pos, cells_h > 1 ? (float)cy / (cells_h - 1) : 0.0f, gains);
+			float u_pos = cells_w > 1u ? (float)cx_use / (float)(cells_w - 1u) : 0.0f;
+			lsc_at(isp, u_pos, cells_h > 1 ? (float)cy_use / (cells_h - 1) : 0.0f, gains);
 		}
 		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * x);
 	}
@@ -4040,7 +4080,7 @@ tune_blend_ccm(const struct isp_tune_set *set, float lux_index, float cct, float
 		uint32_t nkeep = 0;
 		for (uint32_t ci = 0; ci < set->light[l].ccts && ci < TUNE_CCTS; ci++) {
 			const float *m = set->light[l].v[ci];
-			if (m[2] > 0.20f && m[7] < -1.25f) {
+			if (m[2] > 0.20f && m[7] < -1.20f) {
 				continue;
 			}
 			keep[nkeep] = ci;
@@ -4468,7 +4508,8 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		}
 	}
 
-	/* 2. Estimate OLED diffraction veiling-glare floor (gentler at high ISO to preserve shadow cleanliness). */
+	/* 2. Estimate OLED diffraction veiling-glare floor calibrated to Stock defg_data.txt lux/gain taper
+	 *    (daylight/bright <=2.5x: 1.00, indoor 6x: 0.62, dark >=14x: 0.25 matching 0.81->0.50->0.20). */
 	float gain_x = 1.0f;
 	if (f != NULL && f->gain_unity > 0u && f->gain > 0u) {
 		gain_x = (float)f->gain / (float)f->gain_unity;
@@ -4476,10 +4517,45 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 	if (isp != NULL && isfinite(isp->digital) && isp->digital > 1.0f) {
 		gain_x *= isp->digital;
 	}
-	float iso_atten = (gain_x > 8.0f) ? 0.55f : ((gain_x > 4.0f) ? 0.78f : 1.0f);
+	float iso_atten = 1.0f;
+	if (gain_x >= 14.0f) {
+		iso_atten = 0.25f;
+	} else if (gain_x > 6.0f) {
+		iso_atten = 0.62f - ((gain_x - 6.0f) / 8.0f) * (0.62f - 0.25f);
+	} else if (gain_x > 2.5f) {
+		iso_atten = 1.00f - ((gain_x - 2.5f) / 3.5f) * (1.00f - 0.62f);
+	}
 
-	int contrast_span = p98 - p2;
-	int excess_veil = p2 - (ymin + 4);
+	/* Backlight flare guard: detect clipped bright window/lamp behind subject (>15% near ymax)
+	 * and anchor veil estimate to local 2nd-darkest cell so dark hair/eyes never crush. */
+	uint32_t bright_cnt = 0u;
+	int hi_start = (ymax - 8 > 0) ? (ymax - 8) : 0;
+	for (int i = hi_start; i < 256; i++) {
+		bright_cnt += hist[i];
+	}
+	bool backlit_flare = (p98 >= ymax - 8) && (bright_cnt * 100u > total * 15u);
+	int eff_p2 = p2;
+	if (backlit_flare) {
+		int dark1 = ymax, dark2 = ymax;
+		for (int gy = 0; gy < 12; gy++) {
+			for (int gx = 0; gx < 16; gx++) {
+				if (grid_cnt[gy][gx] == 0u) continue;
+				int m = (int)(grid_sum[gy][gx] / grid_cnt[gy][gx]);
+				if (m < dark1) {
+					dark2 = dark1;
+					dark1 = m;
+				} else if (m < dark2) {
+					dark2 = m;
+				}
+			}
+		}
+		if (dark2 < eff_p2) {
+			eff_p2 = dark2;
+		}
+	}
+
+	int contrast_span = p98 - eff_p2;
+	int excess_veil = eff_p2 - (ymin + 4);
 	int max_veil = contrast_span / 5;
 	if (max_veil > 26) max_veil = 26;
 	if (max_veil < 0) max_veil = 0;
@@ -4487,22 +4563,41 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 	if (excess_veil > max_veil) excess_veil = max_veil;
 
 	float veil_sub = (float)excess_veil * 0.65f * iso_atten;
-	float stretch_den = (float)yspan - veil_sub;
-	if (stretch_den < 64.0f) {
-		stretch_den = 64.0f;
+	if (backlit_flare && veil_sub > 14.0f * iso_atten) {
+		veil_sub = 14.0f * iso_atten;
+	}
+
+	/* C0-continuous strictly-monotonic quadratic soft shadow toe: removes OLED haze while
+	 * preserving fine tonal gradations in dark hair/shadows (zero hard black crush). */
+	float knee = veil_sub * 1.35f;
+	if (knee > (float)yspan * 0.35f) {
+		knee = (float)yspan * 0.35f;
+	}
+	float toe_y = 0.20f * knee;
+	float lin_span_in = (float)yspan - knee;
+	float lin_span_out = (float)yspan - toe_y;
+	if (lin_span_in < 32.0f) {
+		lin_span_in = 32.0f;
 	}
 
 	uint8_t y_lut[256];
 	for (int i = 0; i < 256; i++) {
-		float v = (float)(i - ymin) - veil_sub;
-		if (v < 0.0f) {
-			/* Soft shadow toe avoids hard black crush under OLED veil subtraction */
-			v = 0.0f;
+		float x = (float)(i - ymin);
+		float out_f;
+		if (x <= 0.0f) {
+			out_f = (float)ymin;
+		} else if (veil_sub > 0.5f && knee > 1.0f && x < knee) {
+			float u = x / knee;
+			out_f = (float)ymin + toe_y * u * u;
+		} else if (veil_sub > 0.5f && knee > 1.0f) {
+			out_f = (float)ymin + toe_y + ((x - knee) / lin_span_in) * lin_span_out;
+		} else {
+			out_f = (float)i;
 		}
-		float out_f = (float)ymin + (v * (float)yspan) / stretch_den;
 		int oi = (int)(out_f + 0.5f);
 		if (oi < ymin) oi = ymin;
 		if (oi > ymax) oi = ymax;
+		if (i > 0 && oi < (int)y_lut[i - 1]) oi = (int)y_lut[i - 1];
 		y_lut[i] = (uint8_t)oi;
 	}
 
@@ -4510,28 +4605,35 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 	uint8_t bg_grid[12][16];
 	for (int gy = 0; gy < 12; gy++) {
 		for (int gx = 0; gx < 16; gx++) {
-			uint32_t m = grid_cnt[gy][gx] > 0u ? (grid_sum[gy][gx] / grid_cnt[gy][gx]) : (uint32_t)ymin;
+			uint32_t m = grid_cnt[gy][gx] > 0u
+			    ? ((grid_sum[gy][gx] + (grid_cnt[gy][gx] >> 1)) / grid_cnt[gy][gx])
+			    : (uint32_t)ymin;
 			if (m > 255u) m = 255u;
 			bg_grid[gy][gx] = y_lut[m];
 		}
 	}
 	int local_k = (int)(36.0f * iso_atten + 0.5f); /* ~0.14x local contrast lift (stock clahe_strength=0.5) */
 
-	/* Precompute 15 horizontal segment boundaries & fixed-point inverse spans once per frame (0 divs in pixel loop) */
-	uint32_t seg_x[16];
-	int32_t inv_span_q16[15];
-	for (uint32_t gx = 0u; gx < 15u; gx++) {
-		seg_x[gx] = (gx * (width - 1u)) / 15u;
+	/* Precompute cell-centered CLAHE tile knots (17 segments: left border, 15 cell-center spans, right border) */
+	uint32_t seg_x[18];
+	int32_t inv_span_q16[17];
+	seg_x[0] = 0u;
+	for (uint32_t gx = 0u; gx < 16u; gx++) {
+		seg_x[gx + 1u] = ((2u * gx + 1u) * width) / 32u;
 	}
-	seg_x[15] = width;
-	for (uint32_t gx = 0u; gx < 15u; gx++) {
-		uint32_t span = seg_x[gx + 1u] - seg_x[gx];
-		inv_span_q16[gx] = (span > 0u) ? (int32_t)(65536u / span) : 0;
+	seg_x[17] = width;
+	for (uint32_t s = 0u; s < 17u; s++) {
+		uint32_t span = seg_x[s + 1u] - seg_x[s];
+		inv_span_q16[s] = (span > 0u) ? (int32_t)(65536u / span) : 0;
 	}
-#if CAM_ISP_NEON
-	const int16x8_t v_sub_q4 = vdupq_n_s16((int16_t)(((float)ymin + veil_sub) * 16.0f + 0.5f));
-	const int16x4_t v_scale_q11 = vdup_n_s16((int16_t)(((float)yspan / stretch_den) * 2048.0f + 0.5f));
-	const int16x8_t v_zero = vdupq_n_s16(0);
+#if CAM_ISP_NEON && defined(__aarch64__)
+	const uint8x16x4_t v_lut0 = {{ vld1q_u8(y_lut +   0), vld1q_u8(y_lut +  16), vld1q_u8(y_lut +  32), vld1q_u8(y_lut +  48) }};
+	const uint8x16x4_t v_lut1 = {{ vld1q_u8(y_lut +  64), vld1q_u8(y_lut +  80), vld1q_u8(y_lut +  96), vld1q_u8(y_lut + 112) }};
+	const uint8x16x4_t v_lut2 = {{ vld1q_u8(y_lut + 128), vld1q_u8(y_lut + 144), vld1q_u8(y_lut + 160), vld1q_u8(y_lut + 176) }};
+	const uint8x16x4_t v_lut3 = {{ vld1q_u8(y_lut + 192), vld1q_u8(y_lut + 208), vld1q_u8(y_lut + 224), vld1q_u8(y_lut + 240) }};
+	const uint8x8_t v_c64  = vdup_n_u8(64u);
+	const uint8x8_t v_c128 = vdup_n_u8(128u);
+	const uint8x8_t v_c192 = vdup_n_u8(192u);
 	const int16x8_t v_ymin = vdupq_n_s16((int16_t)ymin);
 	const int16x8_t v_ymax = vdupq_n_s16((int16_t)ymax);
 	const int16x8_t v_localk = vdupq_n_s16((int16_t)local_k);
@@ -4540,7 +4642,10 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 #endif
 	for (uint32_t row = 0u; row < height; row++) {
 		uint8_t *yr = y + (size_t)row * y_stride;
-		uint32_t fy_q8 = (row * 11u * 256u) / (height > 1u ? (height - 1u) : 1u);
+		int32_t fy_s = (int32_t)(((uint64_t)row * 12ULL * 256ULL) / (uint64_t)height) - 128;
+		if (fy_s < 0) fy_s = 0;
+		if (fy_s > 11 * 256) fy_s = 11 * 256;
+		uint32_t fy_q8 = (uint32_t)fy_s;
 		uint32_t gy0 = fy_q8 >> 8;
 		uint32_t gy1 = (gy0 < 11u) ? (gy0 + 1u) : 11u;
 		int wy = (int)(fy_q8 & 255u);
@@ -4549,28 +4654,32 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		for (int gx = 0; gx < 16; gx++) {
 			row_knot[gx] = ((int)bg_grid[gy0][gx] * inv_wy + (int)bg_grid[gy1][gx] * wy + 128) >> 8;
 		}
-		for (uint32_t gx = 0u; gx < 15u; gx++) {
-			uint32_t col = seg_x[gx];
-			uint32_t col_end = seg_x[gx + 1u];
-			int32_t bg_q16 = (int32_t)row_knot[gx] << 16;
-			int32_t bg_step = (int32_t)(row_knot[gx + 1u] - row_knot[gx]) * inv_span_q16[gx];
-#if CAM_ISP_NEON
+		for (uint32_t s = 0u; s < 17u; s++) {
+			uint32_t col = seg_x[s];
+			uint32_t col_end = seg_x[s + 1u];
+			uint32_t k0 = (s == 0u) ? 0u : (s - 1u);
+			uint32_t k1 = (s >= 16u) ? 15u : s;
+			int32_t bg_q16 = ((int32_t)row_knot[k0] << 16) + 32768;
+			int32_t bg_step = (int32_t)(row_knot[k1] - row_knot[k0]) * inv_span_q16[s];
+#if CAM_ISP_NEON && defined(__aarch64__)
 			if (col + 8u <= col_end) {
 				int32x4_t v_bg_lo = { bg_q16, bg_q16 + bg_step, bg_q16 + 2 * bg_step, bg_q16 + 3 * bg_step };
 				int32x4_t v_bg_hi = { bg_q16 + 4 * bg_step, bg_q16 + 5 * bg_step,
 				                      bg_q16 + 6 * bg_step, bg_q16 + 7 * bg_step };
 				int32x4_t v_step8 = vdupq_n_s32(bg_step * 8);
 				for (; col + 8u <= col_end; col += 8u) {
+					/* Bit-exact 256-entry ARMv8 TBL lookup (0 LSB drift vs scalar y_lut) */
 					uint8x8_t v_in8 = vld1_u8(yr + col);
-					int16x8_t v_in16 = vreinterpretq_s16_u16(vmovl_u8(v_in8));
-					int16x8_t v_q4 = vmaxq_s16(vsubq_s16(vshlq_n_s16(v_in16, 4), v_sub_q4), v_zero);
-					int16x4_t b_lo = vrshrn_n_s32(vmull_s16(vget_low_s16(v_q4), v_scale_q11), 15);
-					int16x4_t b_hi = vrshrn_n_s32(vmull_s16(vget_high_s16(v_q4), v_scale_q11), 15);
-					int16x8_t v_base = vminq_s16(vaddq_s16(vcombine_s16(b_lo, b_hi), v_ymin), v_ymax);
+					uint8x8_t v_base8 = vorr_u8(
+					    vorr_u8(vqtbl4_u8(v_lut0, v_in8),
+					            vqtbl4_u8(v_lut1, vsub_u8(v_in8, v_c64))),
+					    vorr_u8(vqtbl4_u8(v_lut2, vsub_u8(v_in8, v_c128)),
+					            vqtbl4_u8(v_lut3, vsub_u8(v_in8, v_c192))));
+					int16x8_t v_base = vreinterpretq_s16_u16(vmovl_u8(v_base8));
 					int16x8_t v_bg = vcombine_s16(vshrn_n_s32(v_bg_lo, 16), vshrn_n_s32(v_bg_hi, 16));
 					v_bg_lo = vaddq_s32(v_bg_lo, v_step8);
 					v_bg_hi = vaddq_s32(v_bg_hi, v_step8);
-					int16x8_t v_delta = vshrq_n_s16(vmulq_s16(vsubq_s16(v_base, v_bg), v_localk), 8);
+					int16x8_t v_delta = vrshrq_n_s16(vmulq_s16(vsubq_s16(v_base, v_bg), v_localk), 8);
 					v_delta = vmaxq_s16(vminq_s16(v_delta, v_p16), v_m16);
 					int16x8_t v_out = vmaxq_s16(vminq_s16(vaddq_s16(v_base, v_delta), v_ymax), v_ymin);
 					vst1_u8(yr + col, vqmovun_s16(v_out));
@@ -4582,7 +4691,7 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 				int base = (int)y_lut[yr[col]];
 				int bg = bg_q16 >> 16;
 				bg_q16 += bg_step;
-				int delta = ((base - bg) * local_k) >> 8;
+				int delta = ((base - bg) * local_k + 128) >> 8;
 				if (delta > 16) delta = 16;
 				else if (delta < -16) delta = -16;
 				int out = base + delta;
@@ -4593,8 +4702,8 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		}
 	}
 
-	/* 4. Mild chroma restoration for OLED-diffraction desaturation (capped <= 1.12x to keep skin natural). */
-	float uv_scale = 1.0f + 0.10f * (veil_sub / 16.0f);
+	/* 4. Mild ISO-tapered chroma restoration for OLED-diffraction desaturation (capped <= 1.12x to keep skin natural). */
+	float uv_scale = 1.0f + 0.10f * (veil_sub / 16.0f) * iso_atten;
 	if (uv_scale > 1.12f) uv_scale = 1.12f;
 	if (uv_scale > 1.01f) {
 		uint8_t uv_lut[256];
@@ -5626,15 +5735,30 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	float tan_hfov = tanf(half_fov_rad);
 	float focal_cells = (tan_hfov > 0.05f) ? ((0.5f * cells_w) / tan_hfov) : (cells_w * 0.72f);
 
-	/* Angular motion projection: yaw (wy) -> horizontal shift, pitch (wx) -> vertical shift */
-	float dx = -focal_cells * h2y;
-	float dy = -focal_cells * h2x;
+	/* Angular motion projection into RAW sensor cell coordinates:
+	 *   - Rear Wide (s1) & Rear Ultra-Wide (s3): yaw (wy) -> -cx, pitch (wx) -> -cy
+	 *   - Front UDC (s2, facing -Z, mounted 270 deg landscape -> rot90 portrait):
+	 *     pitch (wx) -> -cx, yaw (wy) -> +cy */
+	float dx, dy;
 	float rs_x = 0.0f, rs_y = 0.0f;
-	if (rs_n > 0u) {
-		float wy_avg = rs_sum_y / (float)rs_n;
-		float wx_avg = rs_sum_x / (float)rs_n;
-		rs_x = -focal_cells * wy_avg * t_ro;
-		rs_y = -focal_cells * wx_avg * t_ro;
+	if (f->sensor == 2u) {
+		dx = -focal_cells * h2x;
+		dy =  focal_cells * h2y;
+		if (rs_n > 0u) {
+			float wy_avg = rs_sum_y / (float)rs_n;
+			float wx_avg = rs_sum_x / (float)rs_n;
+			rs_x = -focal_cells * wx_avg * t_ro;
+			rs_y =  focal_cells * wy_avg * t_ro;
+		}
+	} else {
+		dx = -focal_cells * h2y;
+		dy = -focal_cells * h2x;
+		if (rs_n > 0u) {
+			float wy_avg = rs_sum_y / (float)rs_n;
+			float wx_avg = rs_sum_x / (float)rs_n;
+			rs_x = -focal_cells * wy_avg * t_ro;
+			rs_y = -focal_cells * wx_avg * t_ro;
+		}
 	}
 
 	/* Jointly clamp RS skew and global shift so |dx| + 0.5*|rs_x| <= max_shift_x on every row */
@@ -5658,6 +5782,62 @@ isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camera_fra
 	if (out_dy != NULL) *out_dy = dy;
 	if (out_rs_x != NULL) *out_rs_x = rs_x;
 	if (out_rs_y != NULL) *out_rs_y = rs_y;
+	return true;
+}
+
+bool
+isp_eis_policy_for_sensor(uint32_t sensor, uint32_t width, uint32_t height,
+    uint32_t fps_milli, bool turned, int rotate_deg, bool video_rec_allowed,
+    int stab_mode, bool action_env, struct isp_eis_policy *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	out->min_zoom = 1.0f;
+	out->default_readout_sec = (sensor == 1u) ? 0.01637f : 0.0280f;
+
+	if (!video_rec_allowed || turned || fps_milli >= 100000u ||
+	    width < 1920u || height < 1080u) {
+		return false;
+	}
+	bool sensor_ok = false;
+	if (sensor == 1u || sensor == 3u) {
+		sensor_ok = (rotate_deg == 0);
+	} else if (sensor == 2u) {
+		sensor_ok = (rotate_deg == 0 || rotate_deg == 90 || rotate_deg == 270);
+	}
+	if (!sensor_ok) {
+		return false;
+	}
+
+	out->eligible = true;
+	out->want_action = (stab_mode >= 3) || action_env;
+	if (out->want_action) {
+		out->min_zoom = 1.18f;
+		if (sensor == 3u) {
+			out->max_shift_x_cap = 160.0f;
+			out->max_shift_y_cap = 120.0f;
+		} else if (sensor == 2u) {
+			out->max_shift_x_cap = 96.0f;
+			out->max_shift_y_cap = 72.0f;
+		} else {
+			out->max_shift_x_cap = 144.0f;
+			out->max_shift_y_cap = 112.0f;
+		}
+	} else {
+		out->min_zoom = 1.066389f;
+		if (sensor == 3u) {
+			out->max_shift_x_cap = 56.0f;
+			out->max_shift_y_cap = 56.0f;
+		} else if (sensor == 2u) {
+			out->max_shift_x_cap = 40.0f;
+			out->max_shift_y_cap = 40.0f;
+		} else {
+			out->max_shift_x_cap = 48.0f;
+			out->max_shift_y_cap = 48.0f;
+		}
+	}
 	return true;
 }
 

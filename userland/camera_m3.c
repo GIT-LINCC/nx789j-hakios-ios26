@@ -481,9 +481,216 @@ cam_zoom_ctrl_init(struct cam_zoom_ctrl *zc, uint32_t initial_sensor)
 	zc->start_drc = 1.0f;
 }
 
-void
-cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
-    float cur_lux, const float cur_wb[3], float cur_drc, struct cam_zoom_decision *out)
+/* ============================================================================
+ * 3b. 4-Sensor Stock Chromatix refPtV1 Spectral Calibration & Cross-Sensor Handoff
+ * ============================================================================ */
+
+struct cam_sensor_ref_pt {
+	float cct;
+	float rg;
+	float bg;
+};
+
+/*
+ * Verbatim Planckian anchors (A 2856K, TL84/4150K, D50 5000K, D65 6500K) extracted from
+ * NX789J Stock Chromatix V5.0.7.3 refPtV1 binaries:
+ *   - com.zte.tuned.zte_ov02f10_aston.bin (sensor 0 Rear Macro)
+ *   - com.zte.tuned.zte_ov50e40_aston.bin (sensor 1 Rear Wide 1x / 2x ISZ)
+ *   - com.zte.tuned.zte_ov16a1q_aston.bin (sensor 2 Front UDC)
+ *   - com.zte.tuned.zte_ov50d40_aston.bin (sensor 3 Rear Ultra-Wide 0.5x)
+ */
+static const struct cam_sensor_ref_pt k_stock_ref_pts[4][4] = {
+	{ /* sensor 0: OV02F10 Rear Macro */
+		{ 2856.0f, 1.040750f, 0.461620f },
+		{ 4150.0f, 0.716914f, 0.638868f },
+		{ 5000.0f, 0.613004f, 0.743699f },
+		{ 6500.0f, 0.593302f, 0.788048f },
+	},
+	{ /* sensor 1: OV50E40 Rear Wide */
+		{ 2856.0f, 0.676044f, 0.322111f },
+		{ 4150.0f, 0.422943f, 0.515462f },
+		{ 5000.0f, 0.344022f, 0.586789f },
+		{ 6500.0f, 0.333278f, 0.629903f },
+	},
+	{ /* sensor 2: OV16A1Q Front UDC (through OLED display stack) */
+		{ 2856.0f, 1.165801f, 0.280482f },
+		{ 4150.0f, 0.787832f, 0.339449f },
+		{ 5000.0f, 0.660929f, 0.375669f },
+		{ 6500.0f, 0.626846f, 0.379157f },
+	},
+	{ /* sensor 3: OV50D40 Rear Ultra-Wide */
+		{ 2856.0f, 0.856383f, 0.471533f },
+		{ 4150.0f, 0.612474f, 0.638968f },
+		{ 5000.0f, 0.524047f, 0.708586f },
+		{ 6500.0f, 0.465000f, 0.763600f },
+	},
+};
+
+bool
+cam_sensor_golden_ref_at_cct(uint32_t sensor, float cct, float *out_rg, float *out_bg)
+{
+	if (sensor > 3u || out_rg == NULL || out_bg == NULL) {
+		return false;
+	}
+	const struct cam_sensor_ref_pt *pts = k_stock_ref_pts[sensor];
+	float c = isfinite(cct) ? cct : 5000.0f;
+	if (c <= pts[0].cct) {
+		*out_rg = pts[0].rg;
+		*out_bg = pts[0].bg;
+		return true;
+	}
+	if (c >= pts[3].cct) {
+		*out_rg = pts[3].rg;
+		*out_bg = pts[3].bg;
+		return true;
+	}
+	for (uint32_t i = 0u; i < 3u; i++) {
+		if (c <= pts[i + 1u].cct) {
+			float lc0 = logf(pts[i].cct);
+			float lc1 = logf(pts[i + 1u].cct);
+			float u = (lc1 > lc0 + 1e-6f) ? ((logf(c) - lc0) / (lc1 - lc0)) : 0.0f;
+			u = m3_clampf(u, 0.0f, 1.0f);
+			*out_rg = expf(logf(pts[i].rg) * (1.0f - u) + logf(pts[i + 1u].rg) * u);
+			*out_bg = expf(logf(pts[i].bg) * (1.0f - u) + logf(pts[i + 1u].bg) * u);
+			return true;
+		}
+	}
+	*out_rg = pts[2].rg;
+	*out_bg = pts[2].bg;
+	return true;
+}
+
+float
+cam_sensor_estimate_cct_from_wb(uint32_t sensor, const float wb[3])
+{
+	if (sensor > 3u || wb == NULL || !isfinite(wb[0]) || !isfinite(wb[2]) ||
+	    wb[0] <= 0.1f || wb[2] <= 0.1f) {
+		return 5000.0f;
+	}
+	/* White-patch sensor chromaticity ratio: bg/rg = (1/wb_b)/(1/wb_r) = wb_r/wb_b */
+	float log_br = logf(wb[0] / wb[2]);
+	const struct cam_sensor_ref_pt *pts = k_stock_ref_pts[sensor];
+	float k[4];
+	for (uint32_t i = 0u; i < 4u; i++) {
+		k[i] = logf(pts[i].bg / pts[i].rg);
+	}
+	if (log_br <= k[0]) return pts[0].cct;
+	if (log_br >= k[3]) return pts[3].cct;
+	for (uint32_t i = 0u; i < 3u; i++) {
+		if (log_br <= k[i + 1u]) {
+			float denom = k[i + 1u] - k[i];
+			float u = (denom > 1e-6f) ? ((log_br - k[i]) / denom) : 0.0f;
+			u = m3_clampf(u, 0.0f, 1.0f);
+			return expf(logf(pts[i].cct) * (1.0f - u) + logf(pts[i + 1u].cct) * u);
+		}
+	}
+	return 5000.0f;
+}
+
+bool
+cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_hint,
+    const float src_wb[3], float dst_wb[3])
+{
+	if (src_sensor > 3u || dst_sensor > 3u || src_wb == NULL || dst_wb == NULL) {
+		return false;
+	}
+	float sr = (isfinite(src_wb[0]) && src_wb[0] >= 0.25f) ? src_wb[0] : 1.0f;
+	float sb = (isfinite(src_wb[2]) && src_wb[2] >= 0.25f) ? src_wb[2] : 1.0f;
+	if (src_sensor == dst_sensor) {
+		dst_wb[0] = m3_clampf(sr, 0.50f, 5.50f);
+		dst_wb[1] = 1.0f;
+		dst_wb[2] = m3_clampf(sb, 0.50f, 5.50f);
+		return true;
+	}
+	float cct = (isfinite(cct_hint) && cct_hint >= 1800.0f && cct_hint <= 12000.0f)
+	    ? cct_hint : cam_sensor_estimate_cct_from_wb(src_sensor, src_wb);
+	float rg_src = 0.0f, bg_src = 0.0f, rg_dst = 0.0f, bg_dst = 0.0f;
+	if (!cam_sensor_golden_ref_at_cct(src_sensor, cct, &rg_src, &bg_src) ||
+	    !cam_sensor_golden_ref_at_cct(dst_sensor, cct, &rg_dst, &bg_dst) ||
+	    rg_dst <= 0.01f || bg_dst <= 0.01f) {
+		return false;
+	}
+	/* wb_dst / wb_src = (1/rg_dst)/(1/rg_src) = rg_src / rg_dst */
+	dst_wb[0] = m3_clampf(sr * (rg_src / rg_dst), 0.50f, 5.50f);
+	dst_wb[1] = 1.0f;
+	dst_wb[2] = m3_clampf(sb * (bg_src / bg_dst), 0.50f, 5.50f);
+	return true;
+}
+
+float
+cam_sensor_ev_ratio(uint32_t src_sensor, uint32_t dst_sensor)
+{
+	if (src_sensor == dst_sensor) {
+		return 1.0f;
+	}
+	if (src_sensor == 3u && dst_sensor == 1u) {
+		return CAM_ZOOM_UW_TO_WIDE_EV_RATIO;
+	}
+	if (src_sensor == 1u && dst_sensor == 3u) {
+		return CAM_ZOOM_WIDE_TO_UW_EV_RATIO;
+	}
+	return 1.0f;
+}
+
+float
+cam_isz_effective_sub_zoom(float requested_zoom, bool hw_isz_active)
+{
+	float z = (isfinite(requested_zoom) && requested_zoom >= 1.0f) ? requested_zoom : 1.0f;
+	if (hw_isz_active) {
+		float rem = z * 0.5f;
+		return (rem < 1.0f) ? 1.0f : rem;
+	}
+	return z;
+}
+
+bool
+cam_warm_handoff_transfer(const struct cam_warm_handoff_in *in, struct cam_warm_handoff_out *out)
+{
+	if (in == NULL || out == NULL || in->src_sensor > 3u || in->dst_sensor > 3u ||
+	    in->src_exp_ns < 10000ULL || !isfinite(in->src_gain_x) || in->src_gain_x < 0.5f) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	float ev_ratio = cam_sensor_ev_ratio(in->src_sensor, in->dst_sensor);
+	double scaled_ev_ns = (double)in->src_exp_ns * (double)in->src_gain_x * (double)ev_ratio;
+	/* Keep shutter near source integration time and absorb EV ratio in gain (clamped safely) */
+	double dst_exp_ns = (double)in->src_exp_ns;
+	double dst_gain = scaled_ev_ns / dst_exp_ns;
+	if (dst_gain < 1.0) {
+		dst_exp_ns = scaled_ev_ns;
+		dst_gain = 1.0;
+	} else if (dst_gain > 32.0) {
+		dst_exp_ns = scaled_ev_ns / 32.0;
+		dst_gain = 32.0;
+	}
+	if (dst_exp_ns < 50000.0) {
+		dst_exp_ns = 50000.0;
+	}
+	if (dst_exp_ns > 100000000.0) {
+		dst_exp_ns = 100000000.0;
+	}
+	out->dst_exp_ns = (uint64_t)(dst_exp_ns + 0.5);
+	out->dst_gain_x = (float)dst_gain;
+	if (!cam_convert_wb_cross_sensor(in->src_sensor, in->dst_sensor, in->src_cct,
+	    in->src_wb, out->dst_wb)) {
+		out->dst_wb[0] = 1.0f;
+		out->dst_wb[1] = 1.0f;
+		out->dst_wb[2] = 1.0f;
+	}
+	out->dst_lux = isfinite(in->src_lux) ? in->src_lux : -1.0f;
+	out->dst_cct = (isfinite(in->src_cct) && in->src_cct >= 1500.0f)
+	    ? in->src_cct : cam_sensor_estimate_cct_from_wb(in->src_sensor, in->src_wb);
+	out->dst_drc = (isfinite(in->src_drc) && in->src_drc >= 1.0f && in->src_drc <= 3.0f)
+	    ? in->src_drc : 1.0f;
+	out->ev_ratio = ev_ratio;
+	out->cross_sensor = (in->src_sensor != in->dst_sensor);
+	return true;
+}
+
+static void
+cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
+    float cur_lux, float cur_cct, bool spectral_convert, const float cur_wb[3], float cur_drc,
+    struct cam_zoom_decision *out)
 {
 	if (zc == NULL || out == NULL) return;
 	memset(out, 0, sizeof(*out));
@@ -499,8 +706,9 @@ cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_
 	bool dwell_ok = !zc->has_switched || (now_ms >= zc->last_switch_ms &&
 	    (now_ms - zc->last_switch_ms) >= CAM_ZOOM_MIN_DWELL_MS);
 
-	uint32_t want_sensor = zc->active_sensor;
-	if (zc->active_sensor == 3u) {
+	uint32_t prev_sensor = zc->active_sensor;
+	uint32_t want_sensor = prev_sensor;
+	if (prev_sensor == 3u) {
 		/* Currently Ultra-Wide (0.5x..0.99x): hand off to Main at >= 1.00x */
 		if (z >= CAM_ZOOM_UW_TO_WIDE_THR) {
 			if (dwell_ok) {
@@ -524,9 +732,9 @@ cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_
 		}
 	}
 
-	bool switched = (want_sensor != zc->active_sensor);
+	bool switched = (want_sensor != prev_sensor);
 	if (switched) {
-		float ev_ratio = (want_sensor == 1u) ? CAM_ZOOM_UW_TO_WIDE_EV_RATIO : CAM_ZOOM_WIDE_TO_UW_EV_RATIO;
+		float ev_ratio = cam_sensor_ev_ratio(prev_sensor, want_sensor);
 		zc->active_sensor = want_sensor;
 		zc->last_switch_ms = now_ms;
 		zc->has_switched = true;
@@ -534,9 +742,14 @@ cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_
 		zc->trans_step = 0u;
 		zc->trans_total = CAM_ZOOM_TRANSITION_FRAMES;
 		zc->start_ev_scale = ev_ratio;
-		zc->start_wb[0] = wb_in[0];
-		zc->start_wb[1] = wb_in[1];
-		zc->start_wb[2] = wb_in[2];
+		if (spectral_convert) {
+			(void)cam_convert_wb_cross_sensor(prev_sensor, want_sensor, cur_cct,
+			    wb_in, zc->start_wb);
+		} else {
+			zc->start_wb[0] = wb_in[0];
+			zc->start_wb[1] = wb_in[1];
+			zc->start_wb[2] = wb_in[2];
+		}
 		zc->start_drc = drc_in;
 	}
 
@@ -575,6 +788,23 @@ cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_
 	out->smooth_wb[1] = 1.0f;
 	out->smooth_wb[2] = zc->start_wb[2] * (1.0f - alpha) + wb_in[2] * alpha;
 	out->smooth_drc   = zc->start_drc   * (1.0f - alpha) + drc_in   * alpha;
+}
+
+void
+cam_zoom_ctrl_step(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
+    float cur_lux, const float cur_wb[3], float cur_drc, struct cam_zoom_decision *out)
+{
+	cam_zoom_ctrl_step_impl(zc, requested_zoom, now_ms, cur_lux, 5000.0f, false,
+	    cur_wb, cur_drc, out);
+}
+
+void
+cam_zoom_ctrl_step_spectral(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
+    float cur_lux, float cur_cct, const float cur_wb[3], float cur_drc,
+    struct cam_zoom_decision *out)
+{
+	cam_zoom_ctrl_step_impl(zc, requested_zoom, now_ms, cur_lux, cur_cct, true,
+	    cur_wb, cur_drc, out);
 }
 
 /* ============================================================================

@@ -1078,11 +1078,20 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 		otp.entries[0].rg = 0.415445f;
 		otp.entries[0].bg = 0.472141f;
 	} else {
+		/* Per-sensor Stock Chromatix refPtV1 D50 (5000K) golden white points (otp.count=0 => golden mode) */
 		otp.count = 0;
 		otp.entries[0].isAvailable = 0;
 		otp.entries[0].cct = 5000;
-		otp.entries[0].rg = 0.50f;
-		otp.entries[0].bg = 0.50f;
+		if (sid == 3u) {        /* Rear UltraWide OV50D40 */
+			otp.entries[0].rg = 0.524047f;
+			otp.entries[0].bg = 0.708586f;
+		} else if (sid == 2u) { /* Front UDC OV16A1Q */
+			otp.entries[0].rg = 0.660929f;
+			otp.entries[0].bg = 0.375669f;
+		} else {                /* Rear Macro OV02F10 */
+			otp.entries[0].rg = 0.613004f;
+			otp.entries[0].bg = 0.743699f;
+		}
 	}
 	st->last_otp_rg = otp.entries[0].rg;
 	st->last_otp_bg = otp.entries[0].bg;

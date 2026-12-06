@@ -59,12 +59,20 @@ def run_static_gates() -> None:
     torch_src = (ROOT / "patches/xnu-12377/added/bsd/dev/redwood_torch.c").read_text("utf-8")
     assert "nx_spec_macro" in cam_src, "Missing nx_spec_macro (OV02F10 sensor=0)"
     assert "nx_spec_wide_night" in cam_src, "Missing nx_spec_wide_night (OV50E40 Mode 3)"
+    assert "nx_spec_wide_isz2x" in cam_src, "Missing nx_spec_wide_isz2x (OV50E40 Mode 0 CSID 2x crop)"
+    assert "S3_CSID_RDI0_HCROP" in cam_src and "S3_CSID_RDI0_VCROP" in cam_src, "Missing CSID-Lite0 RDI0 crop regs"
+    assert "REDWOOD_CAM_INFO_FLAG_ISZ_2X" in cam_src, "Missing REDWOOD_CAM_INFO_FLAG_ISZ_2X export"
     assert "nx_spec_ultra_night" in cam_src, "Missing nx_spec_ultra_night (OV50D40 Mode 2)"
     assert "nx_live_started_valid" in cam_src, "Missing nx_live_started_valid for sensor=0"
     assert "nx_live_eeprom_probe_secondary_locked" in cam_src, "Missing secondary EEPROM probe"
     assert "s3b_ov02f10_stream" in cam_src and "s3b_csiphy0_up" in cam_src
     assert "ml_io_unmap(" not in torch_src, "Forbidden ml_io_unmap in redwood_torch.c"
     assert "TORCHIOC_FLASH_STROBE" in torch_src and "TORCHIOC_G_CAPS" in torch_src
+    stream_src = (ROOT / "userland/camera_device_stream.inc").read_text("utf-8")
+    assert "CAM3AD_CLIENT_HAS_UDC_DEHAZE" in stream_src, "Missing #815 UDC RPC hook guard"
+    assert "cam_zoom_ctrl_step_spectral" in stream_src, "Missing spectral zoom handoff wiring"
+    assert "isp_eis_policy_for_sensor" in stream_src, "Missing multi-sensor EIS policy wiring"
+    assert "cam_warm_load_or_cross_sensor" in stream_src, "Missing cross-sensor warm handoff wiring"
 
     # Verify Path B1 plist protection (mkcameraresources.py not broken)
     mkcam = (ROOT / "scripts/userland/mkcameraresources.py").read_text("utf-8")
@@ -730,9 +738,9 @@ int main(void) {
 		}
 		struct mock_swreg_ctx ctx = {
 			.anchor = 6u,
-			/* frames 0,1 blurry; frame 2 rejected; frames 3,4,5,7 sharp & accepted! */
+			/* frames 0,1 blurry (<90% anchor); frame 2 rejected; frames 3,4,5,7 sharp (>=90%) & accepted! */
 			.acc   = { true,  true,  false, true,  true,  true,  true,  true  },
-			.sharp = { 40.0f, 50.0f, 95.0f, 88.0f, 96.0f, 82.0f, 100.0f, 91.0f },
+			.sharp = { 40.0f, 50.0f, 95.0f, 93.0f, 98.0f, 91.0f, 100.0f, 95.0f },
 			.disp  = { 3.0f,  4.0f,  99.0f, 1.5f,  0.8f,  2.1f,  0.0f,   1.2f  },
 		};
 		struct spg4_burst_align_result res;
@@ -757,7 +765,140 @@ int main(void) {
 	/* ---- 7. Flash Photometry Solver ---- */
 	test_flash_photometry();
 
-	printf("[PASS] Suite 3: Real camera_isp.c + camera_isp_spectra.c + 4-sensor tables (7/7 suites, ASan+UBSan clean)\n");
+	/* ---- 8. OV50E40 Mode 0 (50MP QBC Remosaic) Table & CSID-Lite0 2x Crop Geometry ---- */
+	{
+		assert(sizeof(nx_ov50e40_mode0) / sizeof(nx_ov50e40_mode0[0]) == 352u);
+		/* Verify key 50MP Mode 0 timing/remosaic regs: 0x3808=0x20 (8192), 0x380a=0x18 (6144), 0x5000=0x5b */
+		bool got_w = false, got_h = false, got_remosaic = false, got_fll = false;
+		for (size_t i = 0; i < sizeof(nx_ov50e40_mode0) / sizeof(nx_ov50e40_mode0[0]); i++) {
+			if (nx_ov50e40_mode0[i].reg == 0x3808u && nx_ov50e40_mode0[i].val == 0x20u) got_w = true;
+			if (nx_ov50e40_mode0[i].reg == 0x380au && nx_ov50e40_mode0[i].val == 0x18u) got_h = true;
+			if (nx_ov50e40_mode0[i].reg == 0x5000u && nx_ov50e40_mode0[i].val == 0x5bu) got_remosaic = true;
+			if (nx_ov50e40_mode0[i].reg == 0x380eu && nx_ov50e40_mode0[i].val == 0x1au) got_fll = true;
+		}
+		assert(got_w && got_h && got_remosaic && got_fll);
+		/* Verify CSID-Lite0 RDI0 center-crop register packing (inclusive end << 16 | start) */
+		uint32_t xs = 2048u, xe = 6143u, ys = 1536u, ye = 4607u;
+		assert((xs % 4u) == 0u && (ys % 4u) == 0u);
+		assert((xe - xs + 1u) == 4096u && (ye - ys + 1u) == 3072u);
+		assert((((xe & 0x3fffu) << 16) | xs) == 0x17ff0800u);
+		assert((((ye & 0x3fffu) << 16) | ys) == 0x11ff0600u);
+		assert((REDWOOD_CAM_INFO_FLAG_ISZ_2X & (REDWOOD_CAM_INFO_FLAG_ISZ_2X - 1u)) == 0u);
+	}
+
+	/* ---- 9. Upgraded UDC Dehaze (Soft Shadow Toe, High-ISO Taper, Backlight Guard, Monotonic LUT) ---- */
+	{
+		const uint32_t W = 256u, H = 192u;
+		uint8_t *y_lo = calloc(H, W), *uv_lo = calloc(H / 2u, W);
+		uint8_t *y_hi = calloc(H, W), *uv_hi = calloc(H / 2u, W);
+		uint8_t *y_bl = calloc(H, W), *uv_bl = calloc(H / 2u, W);
+		/* Smooth 0..255 horizontal ramp on hazy base (40..220) to verify strict monotonicity & soft shadow toe */
+		for (uint32_t r = 0; r < H; r++) {
+			for (uint32_t c = 0; c < W; c++) {
+				uint8_t v = (uint8_t)(40u + (c * 180u) / (W - 1u));
+				y_lo[r * W + c] = v;
+				y_hi[r * W + c] = v;
+				/* Backlit scene: top 25% clipped window (254), bottom 75% hazy subject (52..160) */
+				y_bl[r * W + c] = (r < H / 4u) ? 254u : (uint8_t)(52u + (c * 108u) / (W - 1u));
+			}
+		}
+		memset(uv_lo, 128, (size_t)(H / 2u) * W);
+		memset(uv_hi, 128, (size_t)(H / 2u) * W);
+		memset(uv_bl, 128, (size_t)(H / 2u) * W);
+
+		struct isp isp_lo, isp_hi;
+		struct redwood_camera_frame f_lo, f_hi;
+		isp_init(&isp_lo); isp_init(&isp_hi);
+		memset(&f_lo, 0, sizeof(f_lo)); memset(&f_hi, 0, sizeof(f_hi));
+		f_lo.sensor = 2u; f_lo.gain_unity = 256u; f_lo.gain = 256u;  /* 1x ISO */
+		f_hi.sensor = 2u; f_hi.gain_unity = 256u; f_hi.gain = 4096u; /* 16x ISO */
+
+		isp_apply_udc_dehaze_nv12(&isp_lo, &f_lo, y_lo, W, uv_lo, W, W, H, false);
+		isp_apply_udc_dehaze_nv12(&isp_hi, &f_hi, y_hi, W, uv_hi, W, W, H, false);
+		isp_apply_udc_dehaze_nv12(&isp_lo, &f_lo, y_bl, W, uv_bl, W, W, H, false);
+
+		/* Strictly non-decreasing across entire ramp + zero flat black crush in shadows */
+		for (uint32_t c = 1; c < W; c++) {
+			assert(y_lo[(H / 2u) * W + c] >= y_lo[(H / 2u) * W + c - 1u]);
+			assert(y_hi[(H / 2u) * W + c] >= y_hi[(H / 2u) * W + c - 1u]);
+		}
+		assert(y_lo[(H / 2u) * W + 0] > 0u);  /* soft quadratic shadow toe preserves detail, never crushes to 0 */
+		/* High-ISO taper (defg_data.txt): 16x gain MUST pull shadows less aggressively than 1x gain */
+		assert(y_hi[(H / 2u) * W + 0] > y_lo[(H / 2u) * W + 0]);
+		/* Backlit scene: highlights remain unclipped & shadows still gently dehazed */
+		assert(y_bl[8u * W + 64u] >= 245u && y_bl[(H * 3u / 4u) * W + 0] < 52u);
+
+		isp_destroy(&isp_lo); isp_destroy(&isp_hi);
+		free(y_lo); free(uv_lo); free(y_hi); free(uv_hi); free(y_bl); free(uv_bl);
+	}
+
+	/* ---- 10. Multi-Sensor EIS Policy (s1 Wide, s2 Front UDC rot90/270, s3 UW) + Rotated Action EIS Render ---- */
+	{
+		struct isp_eis_policy pol;
+		/* Rear Wide s1 4K30 Standard & Action */
+		assert(isp_eis_policy_for_sensor(1u, 4096u, 3072u, 30000u, false, 0, true, 1, false, &pol));
+		assert(pol.eligible && !pol.want_action && fabsf(pol.min_zoom - 1.066389f) < 1e-4f);
+		assert(isp_eis_policy_for_sensor(1u, 4096u, 3072u, 60000u, false, 0, true, 4, false, &pol));
+		assert(pol.eligible && pol.want_action && fabsf(pol.min_zoom - 1.18f) < 1e-4f);
+		/* Rear Ultra-Wide s3 4K30 & 4K60 */
+		assert(isp_eis_policy_for_sensor(3u, 4096u, 3072u, 30000u, false, 0, true, 1, false, &pol));
+		assert(pol.eligible && !pol.want_action && pol.max_shift_x_cap == 56.0f);
+		assert(isp_eis_policy_for_sensor(3u, 3840u, 2160u, 60000u, false, 0, true, 3, false, &pol));
+		assert(pol.eligible && pol.want_action && pol.max_shift_x_cap == 160.0f);
+		/* Front UDC s2 (2304x1728 @ 30fps, rotated 90 & 270 deg) */
+		assert(isp_eis_policy_for_sensor(2u, 2304u, 1728u, 30000u, false, 90, true, 1, false, &pol));
+		assert(pol.eligible && !pol.want_action && pol.max_shift_x_cap == 40.0f);
+		assert(isp_eis_policy_for_sensor(2u, 2304u, 1728u, 30000u, false, 270, true, 4, false, &pol));
+		assert(pol.eligible && pol.want_action && pol.max_shift_x_cap == 96.0f);
+		/* Reject Macro s0, HFR >=100fps, turned=true, and non-video */
+		assert(!isp_eis_policy_for_sensor(0u, 1600u, 1200u, 30000u, false, 0, true, 1, false, &pol));
+		assert(!isp_eis_policy_for_sensor(1u, 3840u, 2160u, 120000u, false, 0, true, 1, false, &pol));
+		assert(!isp_eis_policy_for_sensor(2u, 2304u, 1728u, 30000u, true, 90, true, 1, false, &pol));
+		assert(!isp_eis_policy_for_sensor(3u, 4096u, 3072u, 30000u, false, 0, false, 4, false, &pol));
+
+		/* Drive isp_action_eis_update on Front UDC s2 + isp_render_nv12 with rotate_deg=90 & 270 under ASan */
+		const uint32_t RW = 256u, RH = 192u, RSTR = (RW * 5u) / 4u;
+		uint8_t *raw = calloc(RH, RSTR);
+		for (uint32_t y = 0; y < RH; y++) {
+			for (uint32_t b = 0; b < RSTR; b++) {
+				raw[y * RSTR + b] = (uint8_t)(48u + ((y + b) & 63u));
+			}
+		}
+		struct redwood_camera_frame f2;
+		memset(&f2, 0, sizeof(f2));
+		f2.sensor = 2u; f2.width = RW; f2.height = RH; f2.stride = RSTR;
+		f2.bayer = 2u; f2.black = 64u; f2.line_ns = 15000u; f2.frame_lines = 1800u;
+		struct isp_action_eis ae2;
+		isp_action_eis_reset(&ae2, 77.3f, 0.0280f);
+		float dx = 0.0f, dy = 0.0f, rsx = 0.0f, rsy = 0.0f;
+		uint64_t t0 = 1000000000ULL;
+		for (uint32_t fi = 0u; fi < 6u; fi++) {
+			uint64_t tf = t0 + (uint64_t)fi * 33333333ULL;
+			for (uint32_t gi = 1u; gi <= 6u; gi++) {
+				isp_action_eis_push_gyro(&ae2, tf - (6u - gi) * 5000000ULL, 0.35f, -0.25f, 0.05f);
+			}
+			assert(isp_action_eis_update(&ae2, &f2, raw, tf, 1.18f, 16.0f, 12.0f, &dx, &dy, &rsx, &rsy));
+		}
+		assert(ae2.gyro_active && isfinite(dx) && isfinite(dy) && isfinite(rsx) && isfinite(rsy));
+		assert(fabsf(dx) <= 16.01f && fabsf(dy) <= 12.01f);
+		assert(fabsf(rsx) > 0.05f && fabsf(rsy) > 0.05f);
+
+		const uint32_t OW = 144u, OH = 192u;
+		uint8_t *oy = calloc(OH, OW), *ouv = calloc(OH / 2u, OW);
+		struct isp r_isp;
+		isp_init(&r_isp);
+		r_isp.zoom = 1.18f;
+		r_isp.eis_dx = dx; r_isp.eis_dy = dy;
+		r_isp.rs_skew_x = rsx; r_isp.rs_skew_y = rsy;
+		r_isp.rotate_deg = 90;
+		isp_render_nv12(&r_isp, &f2, raw, oy, OW, ouv, OW, OW, OH, 0, OH, true);
+		r_isp.rotate_deg = 270;
+		isp_render_nv12(&r_isp, &f2, raw, oy, OW, ouv, OW, OW, OH, 0, OH, false);
+		isp_destroy(&r_isp);
+		free(oy); free(ouv); free(raw);
+	}
+
+	printf("[PASS] Suite 3: Real camera_isp.c + camera_isp_spectra.c + 4-sensor tables (10/10 suites, ASan+UBSan clean)\n");
 	return 0;
 }
 '''

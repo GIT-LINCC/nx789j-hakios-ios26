@@ -555,6 +555,101 @@ test_flash_exposure_and_wb(void)
 	printf("[PASS] Suite 7: Calibrated PM8550 Flash Exposure & EEPROM-Anchored WB Solver (IMG_0225 replay clean)\n");
 }
 
+static void test_multicam_spectral_handoff_and_isz(void)
+{
+	/* 1. Verify verbatim 4-sensor Stock Chromatix refPtV1 golden refs at D50 (5000K) */
+	float rg = 0.0f, bg = 0.0f;
+	assert(cam_sensor_golden_ref_at_cct(0u, 5000.0f, &rg, &bg));
+	assert(fabsf(rg - 0.613004f) < 1e-4f && fabsf(bg - 0.743699f) < 1e-4f); /* OV02F10 */
+	assert(cam_sensor_golden_ref_at_cct(1u, 5000.0f, &rg, &bg));
+	assert(fabsf(rg - 0.344022f) < 1e-4f && fabsf(bg - 0.586789f) < 1e-4f); /* OV50E40 */
+	assert(cam_sensor_golden_ref_at_cct(2u, 5000.0f, &rg, &bg));
+	assert(fabsf(rg - 0.660929f) < 1e-4f && fabsf(bg - 0.375669f) < 1e-4f); /* OV16A1Q */
+	assert(cam_sensor_golden_ref_at_cct(3u, 5000.0f, &rg, &bg));
+	assert(fabsf(rg - 0.524047f) < 1e-4f && fabsf(bg - 0.708586f) < 1e-4f); /* OV50D40 */
+	assert(!cam_sensor_golden_ref_at_cct(4u, 5000.0f, &rg, &bg));
+
+	/* 2. Exact cross-sensor WB round-trip < 0.1% across all 4x4 sensor pairs and CCTs 2856..6500K */
+	const float ccts[4] = { 2856.0f, 4150.0f, 5000.0f, 6500.0f };
+	for (uint32_t ci = 0u; ci < 4u; ci++) {
+		for (uint32_t s = 0u; s < 4u; s++) {
+			float srg, sbg;
+			assert(cam_sensor_golden_ref_at_cct(s, ccts[ci], &srg, &sbg));
+			float wb_s[3] = { 1.0f / srg, 1.0f, 1.0f / sbg };
+			/* CCT estimation on golden neutral WB recovers anchor CCT accurately */
+			float est = cam_sensor_estimate_cct_from_wb(s, wb_s);
+			assert(fabsf(est - ccts[ci]) < 60.0f);
+			for (uint32_t d = 0u; d < 4u; d++) {
+				float wb_d[3] = { 0 }, wb_rt[3] = { 0 };
+				assert(cam_convert_wb_cross_sensor(s, d, ccts[ci], wb_s, wb_d));
+				assert(cam_convert_wb_cross_sensor(d, s, ccts[ci], wb_d, wb_rt));
+				assert(fabsf(wb_rt[0] - wb_s[0]) / wb_s[0] < 0.001f);
+				assert(fabsf(wb_rt[1] - 1.0f) < 1e-5f);
+				assert(fabsf(wb_rt[2] - wb_s[2]) / wb_s[2] < 0.001f);
+			}
+		}
+	}
+
+	/* 3. Verify UW(s3) -> Main(s1) D50 conversion factor (~1.5233x R, ~1.2076x B) */
+	float wb_uw_d50[3] = { 1.0f / 0.524047f, 1.0f, 1.0f / 0.708586f };
+	float wb_wide_d50[3] = { 0 };
+	assert(cam_convert_wb_cross_sensor(3u, 1u, 5000.0f, wb_uw_d50, wb_wide_d50));
+	assert(fabsf((wb_wide_d50[0] / wb_uw_d50[0]) - 1.5233f) < 0.01f);
+	assert(fabsf((wb_wide_d50[2] / wb_uw_d50[2]) - 1.2076f) < 0.01f);
+
+	/* 4. Verify cam_zoom_ctrl_step_spectral converts start_wb spectrally across 0.5x -> 1.0x */
+	struct cam_zoom_ctrl zc;
+	struct cam_zoom_decision dec;
+	cam_zoom_ctrl_init(&zc, 3u);
+	cam_zoom_ctrl_step_spectral(&zc, 0.50f, 1000ULL, 220.0f, 5000.0f, wb_uw_d50, 1.20f, &dec);
+	assert(dec.active_sensor == 3u && !dec.sensor_switched);
+	cam_zoom_ctrl_step_spectral(&zc, 1.05f, 1500ULL, 220.0f, 5000.0f, wb_uw_d50, 1.20f, &dec);
+	assert(dec.sensor_switched && dec.active_sensor == 1u && dec.in_transition);
+	/* At transition frame 0 (alpha=0), smooth_wb MUST match converted OV50E40 D50 WB (~2.907), NOT raw UW (~1.908)! */
+	assert(fabsf(dec.smooth_wb[0] - wb_wide_d50[0]) < 0.05f);
+	assert(fabsf(dec.smooth_wb[2] - wb_wide_d50[2]) < 0.05f);
+	assert(fabsf(dec.smooth_ev_scale - CAM_ZOOM_UW_TO_WIDE_EV_RATIO) < 0.02f);
+
+	/* 5. Verify cam_isz_effective_sub_zoom prevents 2x*2x=4x double-crop when HW ISZ 2x is active */
+	assert(fabsf(cam_isz_effective_sub_zoom(2.0f, false) - 2.0f) < 1e-4f);
+	assert(fabsf(cam_isz_effective_sub_zoom(2.0f, true)  - 1.0f) < 1e-4f);
+	assert(fabsf(cam_isz_effective_sub_zoom(2.5f, true)  - 1.25f) < 1e-4f);
+	assert(fabsf(cam_isz_effective_sub_zoom(1.5f, true)  - 1.0f) < 1e-4f);
+
+	/* 6. Verify cam_warm_handoff_transfer (UW <-> Main EV scaling + spectral WB) */
+	struct cam_warm_handoff_in hi;
+	struct cam_warm_handoff_out ho;
+	memset(&hi, 0, sizeof(hi));
+	hi.src_sensor = 3u;
+	hi.dst_sensor = 1u;
+	hi.src_exp_ns = 20000000ULL;
+	hi.src_gain_x = 4.0f;
+	hi.src_wb[0] = wb_uw_d50[0]; hi.src_wb[1] = 1.0f; hi.src_wb[2] = wb_uw_d50[2];
+	hi.src_lux = 260.0f;
+	hi.src_cct = 5000.0f;
+	hi.src_drc = 1.35f;
+	assert(cam_warm_handoff_transfer(&hi, &ho));
+	assert(ho.cross_sensor);
+	assert(fabsf(ho.ev_ratio - CAM_ZOOM_UW_TO_WIDE_EV_RATIO) < 0.01f);
+	double src_ev = (double)hi.src_exp_ns * (double)hi.src_gain_x;
+	double dst_ev = (double)ho.dst_exp_ns * (double)ho.dst_gain_x;
+	assert(fabs((dst_ev / src_ev) - (double)CAM_ZOOM_UW_TO_WIDE_EV_RATIO) < 0.02);
+	assert(fabsf(ho.dst_wb[0] - wb_wide_d50[0]) < 0.05f);
+	assert(fabsf(ho.dst_wb[2] - wb_wide_d50[2]) < 0.05f);
+	assert(fabsf(ho.dst_drc - 1.35f) < 1e-4f);
+
+	/* Reverse direction Main -> UW boosts EV by ~1.923x */
+	hi.src_sensor = 1u; hi.dst_sensor = 3u;
+	hi.src_exp_ns = 10000000ULL; hi.src_gain_x = 2.0f;
+	hi.src_wb[0] = wb_wide_d50[0]; hi.src_wb[2] = wb_wide_d50[2];
+	assert(cam_warm_handoff_transfer(&hi, &ho));
+	assert(fabsf(ho.ev_ratio - CAM_ZOOM_WIDE_TO_UW_EV_RATIO) < 0.02f);
+	assert(fabsf(ho.dst_wb[0] - wb_uw_d50[0]) < 0.05f);
+	assert(fabsf(ho.dst_wb[2] - wb_uw_d50[2]) < 0.05f);
+
+	printf("[PASS] Suite 8: 4-Sensor Stock Spectral WB/EV Handoff & OV50E40 2x ISZ Readiness\n");
+}
+
 int main(int argc, char **argv)
 {
 	const char *tmp_dir = (argc > 1) ? argv[1] : "/tmp";
@@ -564,7 +659,8 @@ int main(int argc, char **argv)
 	test_dng_14_all_sensors(tmp_dir);
 	test_panorama_fsm();
 	test_flash_exposure_and_wb();
-	printf("[ALL PASS] NX789J Camera Phase M3 Host ASan+LSan+UBSan Suite (7/7 suites clean)\n");
+	test_multicam_spectral_handoff_and_isz();
+	printf("[ALL PASS] NX789J Camera Phase M3 Host ASan+LSan+UBSan Suite (8/8 suites clean)\n");
 	return 0;
 }
 '''

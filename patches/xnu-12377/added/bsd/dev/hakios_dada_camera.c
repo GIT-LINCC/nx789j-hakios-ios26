@@ -3038,6 +3038,12 @@ nx789j_probe_stage2_thread(void *arg __unused, wait_result_t w __unused)
 #define S3_CSID_RDI0_BYTES_PONG         0x524u
 #define S3_CSID_RDI0_DEBUG_CAMIF1       0x538u
 #define S3_CSID_RDI0_DEBUG_CAMIF0       0x53cu
+#define S3_CSID_RDI0_HCROP              0x550u /* cam_ife_csid_lite880.h: ((end & 0x3fff) << 16) | start */
+#define S3_CSID_RDI0_VCROP              0x554u /* cam_ife_csid_lite880.h: ((end & 0x3fff) << 16) | start */
+#define S3_CSID_RDI0_PIX_DROP_PATTERN   0x558u
+#define S3_CSID_RDI0_PIX_DROP_PERIOD    0x55cu
+#define S3_CSID_RDI0_LINE_DROP_PATTERN  0x560u
+#define S3_CSID_RDI0_LINE_DROP_PERIOD   0x564u
 #define S3_CSID_RDI1_CFG0               0x600u
 #define S3_CSID_RDI1_CTRL               0x604u
 #define S3_CSID_RDI1_CFG1               0x610u
@@ -6487,12 +6493,17 @@ struct nx_live_sensor_spec {
 	uint8_t         addr7;
 	uint16_t        id_reg;
 	uint16_t        id_expected;
-	uint32_t        tbl_id;         /* sensor mode table selector (1/4/7/8 for OV50E40; 0/1 for OV50D40) */
+	uint32_t        tbl_id;         /* sensor mode table selector (0/1/2/3/4/7/8 for OV50E40; 0/1/2 for OV50D40) */
 	uint32_t        vbi_vcm_steps;  /* max DW9784 soft-steps per VBI so slewing fits inside frame VBI */
 	uint32_t        pd_width;       /* optional CSID RDI1 2PD stream width (0 = no hardware PDAF) */
 	uint32_t        pd_height;
 	uint32_t        pd_stride;
 	uint32_t        pd_bytes;
+	bool            csid_crop_en;   /* CSID-Lite 0 RDI0 hardware H/V crop (decode_fmt=RAW10 + MIPI pack) */
+	uint16_t        crop_x_start;   /* Inclusive start pixel (4-pixel aligned for Bayer + MIPI RAW10) */
+	uint16_t        crop_x_end;     /* Inclusive end pixel (output width = end - start + 1) */
+	uint16_t        crop_y_start;   /* Inclusive start line (2-line aligned for Bayer phase) */
+	uint16_t        crop_y_end;     /* Inclusive end line (output height = end - start + 1) */
 };
 
 static const struct nx_live_sensor_spec nx_spec_macro = {
@@ -6527,6 +6538,28 @@ static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
 	.tbl_id = 1u, .vbi_vcm_steps = 8u,
 	.pd_width = 4096u, .pd_height = 768u, .pd_stride = 5120u, .pd_bytes = 3932160u,
+};
+
+static const struct nx_live_sensor_spec nx_spec_wide_isz2x = {
+	.sensor = 1u, .name = "OV50E40-ISZ2x-M0",
+	/* Stock Mode 0 (8192x6144@20fps 50MP on-chip QBC Remosaic, same 1931 MHz 3-trio C-PHY)
+	 * + CSID-Lite 0 RDI0 hardware center crop [2048..6143] x [1536..4607] -> true 12.5MP 1x1 2x zoom! */
+	.width = 4096u, .height = 3072u, .stride = 5120u, .frame_bytes = 15728640u,
+	.bayer = 0u, .black = 64u, .line_ns = 7334u, /* llp=550, vt_pclk=74.998MHz, fll=6818 -> 20.00fps */
+	.gain_unity = 256u, .gain_max = 16320u,
+	.fll_min = 6818u, .fll_max = 65534u, .margin = 16u, .fps_milli = 20000u,
+	.init_vts = 6818u, .init_exp = 3408u, .init_gain = 768u,
+	.phy_idx = 2u, .is_cphy = true, .lane_en = 0x2au, .enable_skew = false,
+	.settle_default = 28u, .rx_cfg0 = S3B2_CSID_RX_CFG0_CSIPHY2_3TRIO,
+	.mclk_idx = 2u, .mclk_rcg = S2_MCLK2_RCG, .mclk_cbcr = S2_MCLK2_CBCR,
+	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
+	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
+	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
+	.tbl_id = 0u, .vbi_vcm_steps = 8u,
+	.pd_width = 0u, .pd_height = 0u, .pd_stride = 0u, .pd_bytes = 0u,
+	.csid_crop_en = true,
+	.crop_x_start = 2048u, .crop_x_end = 6143u,
+	.crop_y_start = 1536u, .crop_y_end = 4607u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_night = {
@@ -6974,6 +7007,9 @@ nx_live_norm_mode(uint32_t sensor, uint32_t raw_mode)
 		if (raw_mode == 720240u) {
 			return 720240u;
 		}
+		if (raw_mode == 200u) {
+			return 200u;
+		}
 		if (raw_mode == 10u) {
 			return 10u;
 		}
@@ -7020,6 +7056,9 @@ nx_live_spec_for_mode(uint32_t sensor, uint32_t mode)
 	default:
 		if (m == 720240u) {
 			return &nx_spec_wide_720p240;
+		}
+		if (m == 200u) {
+			return &nx_spec_wide_isz2x;
 		}
 		if (m == 10u) {
 			return &nx_spec_wide_night;
@@ -8736,10 +8775,27 @@ nx_live_isp_arm_locked(const struct nx_live_sensor_spec *sp, uint64_t slot_pa, u
 	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG0, sp->rx_cfg0);
 	wr(s3_csid_va + S3_CSID_CSI2_RX_CFG1, 1u | (1u << 6)); /* ECC_CORRECTION_EN | MISR_EN */
 
+	uint32_t rdi0_decode = sp->csid_crop_en ? 0x2u : 0xfu; /* 0x2=MIPI RAW10 pixel decode for crop; 0xf=payload-only */
 	uint32_t rdi0_cfg0 = (1u << 5) | (1u << 6) | (1u << 8) |
-	    (0xfu << 12) | (0x2bu << 16) | (0u << 22) | (0u << 27);
+	    (rdi0_decode << 12) | (0x2bu << 16) | (0u << 22) | (0u << 27);
+	uint32_t rdi0_cfg1 = (1u << 15);
+	if (sp->csid_crop_en) {
+		rdi0_cfg1 |= (1u << 8) | (1u << 7); /* RDI_CFG1_CROP_V_EN | RDI_CFG1_CROP_H_EN (MIPI RAW10 pack) */
+	}
 	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0);
-	wr(s3_csid_va + S3_CSID_RDI0_CFG1, 1u << 15);
+	wr(s3_csid_va + S3_CSID_RDI0_CFG1, rdi0_cfg1);
+	if (sp->csid_crop_en) {
+		uint32_t hcrop = (((uint32_t)sp->crop_x_end & 0x3fffu) << 16) |
+		    ((uint32_t)sp->crop_x_start & 0xffffu);
+		uint32_t vcrop = (((uint32_t)sp->crop_y_end & 0x3fffu) << 16) |
+		    ((uint32_t)sp->crop_y_start & 0xffffu);
+		wr(s3_csid_va + S3_CSID_RDI0_HCROP, hcrop);
+		wr(s3_csid_va + S3_CSID_RDI0_VCROP, vcrop);
+		wr(s3_csid_va + S3_CSID_RDI0_PIX_DROP_PATTERN, 0u);
+		wr(s3_csid_va + S3_CSID_RDI0_PIX_DROP_PERIOD, 1u);
+		wr(s3_csid_va + S3_CSID_RDI0_LINE_DROP_PATTERN, 0u);
+		wr(s3_csid_va + S3_CSID_RDI0_LINE_DROP_PERIOD, 1u);
+	}
 	wr(s3_csid_va + S3_CSID_RDI0_ERR_RECOVERY_CFG0, 9u);
 	wr(s3_csid_va + S3_CSID_RDI0_CTRL, 0u);
 	wr(s3_csid_va + S3_CSID_RDI0_CFG0, rdi0_cfg0 | (1u << 31));
@@ -9233,6 +9289,13 @@ nx_live_start_locked(void)
 			if (!nx_live_write_reg16_table(&nx_live_bus, sp->addr7,
 			    nx_ov50e40_mode2, (unsigned)(sizeof(nx_ov50e40_mode2) / sizeof(nx_ov50e40_mode2[0])),
 			    "ov50e40_mode2")) {
+				nx_live_err = 20u;
+				goto fail;
+			}
+		} else if (sp->tbl_id == 0u) {
+			if (!nx_live_write_reg16_table(&nx_live_bus, sp->addr7,
+			    nx_ov50e40_mode0, (unsigned)(sizeof(nx_ov50e40_mode0) / sizeof(nx_ov50e40_mode0[0])),
+			    "ov50e40_mode0")) {
 				nx_live_err = 20u;
 				goto fail;
 			}
@@ -9923,7 +9986,8 @@ nx_live_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, 
 		    REDWOOD_CAM_INFO_FLAG_MACRO_DETECTED |
 		    REDWOOD_CAM_INFO_FLAG_LONG_EXP |
 		    (nx_live_af_enable != 0u ? REDWOOD_CAM_INFO_FLAG_AF_VCM : 0u) |
-		    ((nx_live_pdaf_enable != 0u && sp->pd_bytes != 0u) ? REDWOOD_CAM_INFO_FLAG_PDAF_2PD : 0u);
+		    ((nx_live_pdaf_enable != 0u && sp->pd_bytes != 0u) ? REDWOOD_CAM_INFO_FLAG_PDAF_2PD : 0u) |
+		    (sp->csid_crop_en ? REDWOOD_CAM_INFO_FLAG_ISZ_2X : 0u);
 		info->wide_chip_id = NX_S0_ID_EXPECTED;
 		info->front_chip_id = NX_S1_ID_EXPECTED;
 		info->wide_slave = NX_S0_I2C_ADDR7;

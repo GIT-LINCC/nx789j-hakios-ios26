@@ -560,6 +560,7 @@ struct stream {
 	struct cam_gyro_tracker gyro_tracker;
 	struct cam_zsl_ring     zsl_ring;
 	struct cam_zoom_ctrl    zoom_ctrl;
+	bool                    isz_active;
 	struct cam_pano_ctx     pano_ctx;
 	/* Opt-in Live Photo circular timeline ring (REDWOOD_LIVE_PHOTO=1; 90 frames = 3s @ 30fps) */
 	struct {

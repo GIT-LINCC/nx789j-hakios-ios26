@@ -152,6 +152,10 @@ def main():
     m16a = V5073Module(CAM_DIR / "com.zte.sensormodule.zte_ov16a1q_aston.bin")
     m50d = V5073Module(CAM_DIR / "com.zte.sensormodule.zte_ov50d40_aston.bin")
 
+    ov50e_m0 = m50e.mode_regs(0)
+    assert (ov50e_m0["w"], ov50e_m0["h"], ov50e_m0["cfa"], ov50e_m0["lanes"], ov50e_m0["is3ph"]) == (8192, 6144, 4, 3, 1)
+    assert len(ov50e_m0["regs"]) == 352 and ov50e_m0["llp"] == 550 and ov50e_m0["fll"] == 6818
+
     ov50e_m1 = m50e.mode_regs(1)
     assert (ov50e_m1["w"], ov50e_m1["h"], ov50e_m1["cfa"], ov50e_m1["lanes"], ov50e_m1["is3ph"]) == (4096, 3072, 4, 3, 1)
     assert len(ov50e_m1["regs"]) == 352
@@ -296,6 +300,7 @@ struct nx_cam_reg16 {{
 #define NX_DW9784_SOFT_STEP             32u     /* Max logical DAC delta per soft-landing step (64 hw codes) */
 #define NX_DW9784_STEP_US               300u    /* Settling interval between soft-landing steps */
 
+{fmt_reg16_table("nx_ov50e40_mode0", ov50e_m0["regs"], "OV50E40_ASTON mode 0: 8192x6144 50MP on-chip QBC Remosaic RAW10 3-trio C-PHY (llp=550, fll=6818@20.00fps, 1931MHz)")}
 {fmt_reg16_table("nx_ov50e40_mode1", ov50e_m1["regs"], "OV50E40_ASTON mode 1: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=6250@30.00fps + 4096x768 2PD)")}
 {fmt_reg16_table("nx_ov50e40_mode2", ov50e_m2["regs"], "OV50E40_ASTON mode 2: 4096x3072 RAW10 3-trio C-PHY (llp=400, fll=3128@60.00fps + 4096x768 2PD, 4K60/1080p60 w/ PDAF)")}
 {fmt_reg16_table("nx_ov50e40_mode3", ov50e_m3["regs"], "OV50E40_ASTON mode 3: 4096x3072 RAW10 3-trio C-PHY Night LongExp (llp=1650, fll=4544@10.00fps, line_ns=22007, max 1.44s)")}
@@ -310,6 +315,7 @@ struct nx_cam_reg16 {{
 """
     OUT_HDR.write_text(hdr, encoding="utf-8", newline="\n")
     print(f"GENERATED {OUT_HDR} ({len(hdr):,} B)")
+    print(f"  ov50e40_mode0 : {len(ov50e_m0['regs'])} regs ({ov50e_m0['w']}x{ov50e_m0['h']} fps={ov50e_m0['fps']:.2f})")
     print(f"  ov50e40_mode1 : {len(ov50e_m1['regs'])} regs ({ov50e_m1['w']}x{ov50e_m1['h']} fps={ov50e_m1['fps']:.2f})")
     print(f"  ov50e40_mode2 : {len(ov50e_m2['regs'])} regs ({ov50e_m2['w']}x{ov50e_m2['h']} fps={ov50e_m2['fps']:.2f})")
     print(f"  ov50e40_mode3 : {len(ov50e_m3['regs'])} regs ({ov50e_m3['w']}x{ov50e_m3['h']} fps={ov50e_m3['fps']:.2f})")

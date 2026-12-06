@@ -398,6 +398,55 @@ preview_tnr_copy_piece(void *context, size_t i)
 }
 
 static void
+stream_apply_udc_dehaze(const struct isp *isp, const struct redwood_camera_frame *f,
+    uint8_t *yp, size_t ys, uint8_t *cp, size_t cs,
+    uint32_t width, uint32_t height, bool video_range, bool is_still)
+{
+	char dbuf[16];
+	const char *dv = rigging_switch_value("REDWOOD_UDC_DEHAZE",
+	    "/private/var/tmp/redwood_udc_dehaze", dbuf, sizeof(dbuf));
+	if (dv != NULL && dv[0] == '0') {
+		return;
+	}
+#ifdef CAM3AD_CLIENT_HAS_UDC_DEHAZE
+	if (is_still && !rigging_switch_on("REDWOOD_UDC_DEHAZE_NEON_ONLY",
+	    "/private/var/tmp/redwood_udc_dehaze_neon_only") &&
+	    ys <= (size_t)UINT32_MAX && cs <= (size_t)UINT32_MAX) {
+		static pthread_mutex_t udc_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
+		static struct cam3ad_client udc_rpc_client;
+		static bool udc_rpc_inited = false;
+		uint32_t preset = 1u; /* Stock FULL: sat=1.00, roi_reserve=0.85, manual=0.00 */
+		char pbuf[16];
+		const char *pv = rigging_switch_value("REDWOOD_UDC_DEHAZE_PRESET",
+		    "/private/var/tmp/redwood_udc_dehaze_preset", pbuf, sizeof(pbuf));
+		if (pv != NULL && pv[0] == '0') {
+			preset = 0u; /* Stock LIGHT */
+		}
+		uint32_t proc_us = 0u;
+		bool ok = false;
+		pthread_mutex_lock(&udc_rpc_lock);
+		if (!udc_rpc_inited) {
+			cam3ad_client_init(&udc_rpc_client);
+			udc_rpc_inited = true;
+		}
+		if (!cam3ad_client_is_disabled(&udc_rpc_client)) {
+			ok = cam3ad_client_udc_dehaze_nv12(&udc_rpc_client, f->sequence,
+			    yp, (uint32_t)ys, cp, (uint32_t)cs, width, height, preset, &proc_us);
+		}
+		pthread_mutex_unlock(&udc_rpc_lock);
+		if (ok) {
+			say("udc: stock libdehaze_nvx.so still ok (seq=%llu %ux%u preset=%u %uus)",
+			    (unsigned long long)f->sequence, width, height, preset, proc_us);
+			return;
+		}
+	}
+#else
+	(void)is_still;
+#endif
+	isp_apply_udc_dehaze_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+}
+
+static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still,
     int color_space, const uint8_t *const *burst_raws, uint32_t burst_count)
@@ -543,14 +592,12 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 
-		/* Front UDC (OV16A1Q) OLED veiling-glare dehaze (opt-out via REDWOOD_UDC_DEHAZE=0) */
-		if (f->sensor == 2u) {
-			char dbuf[16];
-			const char *dv = rigging_switch_value("REDWOOD_UDC_DEHAZE",
-			    "/private/var/tmp/redwood_udc_dehaze", dbuf, sizeof(dbuf));
-			if (dv == NULL || dv[0] != '0') {
-				isp_apply_udc_dehaze_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
-			}
+		/* Front UDC (OV16A1Q) OLED veiling-glare dehaze:
+		 *   - Still capture: try Stock libdehaze_nvx.so via cam3ad RPC (when compiled in), falling
+		 *     back seamlessly to upgraded Stock-calibrated NEON isp_apply_udc_dehaze_nv12().
+		 *   - Preview/Video: fast <2 ms NEON isp_apply_udc_dehaze_nv12() for locked 30.0 fps. */
+		if (f->sensor == 2u && !direct_p010) {
+			stream_apply_udc_dehaze(isp, f, yp, ys, cp, cs, width, height, video_range, job.still);
 		}
 		if (job.still) {
 			if (!used_spectra && !used_gpu) {
@@ -2450,6 +2497,8 @@ stream_desired_hw_mode(struct stream *s)
 	double max_fps = 30.0, max_allowed = 0.0, eff_fps;
 	int32_t max_out_w = 0;
 	bool want_night = false;
+	bool want_isz = false;
+	bool vid_rec = false;
 	float cur_lux = 0.0f;
 
 	if (sensor == 0u || sensor == 2u) {
@@ -2459,6 +2508,8 @@ stream_desired_hw_mode(struct stream *s)
 	max_fps = s->max_fps;
 	max_allowed = s->max_allowed_fps;
 	want_night = s->still_night_wanted;
+	want_isz = s->isz_active;
+	vid_rec = s->video_recording;
 	cur_lux = s->last_lux;
 	for (int i = 0; i < 2; i++) {
 		CFDictionaryRef oc = s->out[i].config;
@@ -2490,6 +2541,11 @@ stream_desired_hw_mode(struct stream *s)
 	}
 	if (eff_fps > 35.0) {
 		return max_out_w >= 2560 ? 4060u : 60u;
+	}
+	/* Opt-in true 12.5MP 1x1 2x ISZ via OV50E40 Mode 0 (50MP QBC Remosaic) + CSID-Lite0 RDI0 crop */
+	if (want_isz && !vid_rec && cur_lux < 370.0f &&
+	    rigging_switch_on("REDWOOD_ISZ_2X", "/private/var/tmp/redwood_isz_2x")) {
+		return 200u;
 	}
 	/* Optional 60fps 12MP Photo viewfinder via OV50E40 mode 2 (4096x3072@60fps + 2PD PDAF, fll_min=3128) */
 	if (rigging_switch_on("REDWOOD_PHOTO_60FPS", "/private/var/tmp/redwood_photo_60fps")) {
@@ -2757,9 +2813,14 @@ cam_warm_save(uint32_t sensor, uint32_t active_mode, const struct redwood_camera
 	pthread_mutex_unlock(&g_cam_warm_lock);
 }
 
+#define CAM_WARM_CROSS_TTL_NS (10ULL * 1000000000ULL)
+
 static bool
-cam_warm_load(uint32_t sensor, struct cam_warm_state *out)
+cam_warm_load_or_cross_sensor(uint32_t sensor, struct cam_warm_state *out, bool *cross_sensor_out)
 {
+	if (cross_sensor_out != NULL) {
+		*cross_sensor_out = false;
+	}
 	if (out == NULL) {
 		return false;
 	}
@@ -2768,13 +2829,71 @@ cam_warm_load(uint32_t sensor, struct cam_warm_state *out)
 		return false;
 	}
 	uint64_t now = stream_now_ns();
+	uint32_t peer = (sensor == 1u) ? 3u : ((sensor == 3u) ? 1u : 0u);
+	struct cam_warm_state own, pw;
+	memset(&own, 0, sizeof(own));
+	memset(&pw, 0, sizeof(pw));
+
 	pthread_mutex_lock(&g_cam_warm_lock);
-	struct cam_warm_state w = g_cam_warm_cache[sensor];
+	own = g_cam_warm_cache[sensor];
+	if (peer >= 1u && peer <= 3u) {
+		pw = g_cam_warm_cache[peer];
+	}
 	pthread_mutex_unlock(&g_cam_warm_lock);
-	if (!w.valid || now < w.saved_ns || (now - w.saved_ns) > CAM_WARM_TTL_NS) {
+
+	bool own_fresh = own.valid && now >= own.saved_ns && (now - own.saved_ns) <= CAM_WARM_TTL_NS;
+	bool peer_fresh = (peer != 0u) && pw.valid && now >= pw.saved_ns &&
+	    (now - pw.saved_ns) <= CAM_WARM_CROSS_TTL_NS;
+	bool use_peer = peer_fresh && (!own_fresh || pw.saved_ns > own.saved_ns);
+
+	if (use_peer) {
+		struct cam_warm_handoff_in hi;
+		struct cam_warm_handoff_out ho;
+		memset(&hi, 0, sizeof(hi));
+		hi.src_sensor = peer;
+		hi.dst_sensor = sensor;
+		hi.src_exp_ns = pw.exp_ns;
+		hi.src_gain_x = pw.gain_x;
+		hi.src_wb[0] = pw.wb[0];
+		hi.src_wb[1] = pw.wb[1];
+		hi.src_wb[2] = pw.wb[2];
+		hi.src_lux = pw.lux;
+		hi.src_cct = pw.cct;
+		hi.src_drc = pw.drc;
+		if (cam_warm_handoff_transfer(&hi, &ho)) {
+			struct cam_warm_state syn;
+			memset(&syn, 0, sizeof(syn));
+			/* Preserve dst sensor's cached timing/AF anchor when previously seen */
+			if (own.valid && own.line_ns > 0u && own.fll_min > own.margin) {
+				syn = own;
+			} else {
+				syn.active_mode = ~0u;
+			}
+			syn.valid = true;
+			syn.saved_ns = pw.saved_ns;
+			syn.sensor = sensor;
+			syn.exp_ns = ho.dst_exp_ns;
+			syn.gain_x = ho.dst_gain_x;
+			syn.frame_ns = 0ULL;
+			syn.wb[0] = ho.dst_wb[0];
+			syn.wb[1] = ho.dst_wb[1];
+			syn.wb[2] = ho.dst_wb[2];
+			syn.has_ccm = false; /* never carry source sensor CCM across OV50D40 <-> OV50E40 */
+			syn.lux = ho.dst_lux;
+			syn.cct = ho.dst_cct;
+			syn.drc = ho.dst_drc;
+			syn.lowlight_30fps = pw.lowlight_30fps;
+			*out = syn;
+			if (cross_sensor_out != NULL) {
+				*cross_sensor_out = true;
+			}
+			return true;
+		}
+	}
+	if (!own_fresh) {
 		return false;
 	}
-	*out = w;
+	*out = own;
 	return true;
 }
 
@@ -2956,7 +3075,9 @@ worker(void *context)
 			}
 		}
 	}
-	isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, 0.01637f);
+	float eis_default_ro = (s->camera->sensor == 1u) ? 0.01637f : 0.0280f;
+	float saved_zoom_base_digital = 0.0f;
+	isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
 	isp_av_sync_reset(&av_sync, 33333333ULL, 2000000LL);
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -3041,10 +3162,18 @@ worker(void *context)
 	s->exif_mode = orient_exif_mode();
 	init_max_fps = s->max_fps;
 	pthread_mutex_unlock(&s->lock);
-	if (cam_warm_load(s->camera->sensor, &warm_snap)) {
+	bool warm_cross_sensor = false;
+	if (cam_warm_load_or_cross_sensor(s->camera->sensor, &warm_snap, &warm_cross_sensor)) {
 		bool init_dyn = (active_mode == 4060u && init_max_fps <= 35.0);
 		warm_exp_applied = cam_warm_apply_pre(device, s->camera->sensor, active_mode,
 		    &profile, init_dyn, &warm_snap, &isp, &af, &lux, &cct, &auto_fps);
+		if (warm_cross_sensor) {
+			say("stream: cross-sensor warm handoff -> s%u (pre_exp=%u wb=%.2f/%.2f lux=%.0f cct=%.0fK)",
+			    s->camera->sensor, warm_exp_applied ? 1u : 0u,
+			    warm_snap.wb[0], warm_snap.wb[2],
+			    warm_snap.lux >= 0.0f ? warm_snap.lux : 0.0f,
+			    warm_snap.cct >= 1500.0f ? warm_snap.cct : 0.0f);
+		}
 	}
 	if (s->exif_mode > 0) {
 		say("stream: photographs ExifOrientation fixed at %d", s->exif_mode);
@@ -3052,6 +3181,10 @@ worker(void *context)
 		say("stream: photographs ExifOrientation auto from DeviceOrientation");
 	}
 	while (s->state == CAM_STREAM_ACTIVE) {
+		if (saved_zoom_base_digital > 0.0f) {
+			isp.digital = saved_zoom_base_digital;
+			saved_zoom_base_digital = 0.0f;
+		}
 		uint32_t want_mode = stream_desired_hw_mode(s);
 		if (want_mode != active_mode) {
 			struct redwood_camera_profile next_prof;
@@ -3107,7 +3240,7 @@ worker(void *context)
 			cam3ad.session_ready = false;
 			applied_ois_mode = -1;
 			isp_eis_reset(&eis);
-			isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, 0.01637f);
+			isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
 			isp_av_sync_reset(&av_sync,
 			    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
 			    2000000LL);
@@ -3117,7 +3250,7 @@ worker(void *context)
 			memset(&auto_fps, 0, sizeof(auto_fps));
 			memset(&warm_snap, 0, sizeof(warm_snap));
 			warm_exp_applied = false;
-			if (cam_warm_load(s->camera->sensor, &warm_snap)) {
+			if (cam_warm_load_or_cross_sensor(s->camera->sensor, &warm_snap, NULL)) {
 				pthread_mutex_lock(&s->lock);
 				double sw_max_fps = s->max_fps;
 				pthread_mutex_unlock(&s->lock);
@@ -3527,21 +3660,36 @@ worker(void *context)
 			}
 			isp.zoom = stream_normalize_front_zoom(s->camera->sensor, s->zoom, front_raw_zoom, front_zbase);
 		}
-		/* Phase M3: Seamless multi-lens zoom handoff controller (0.5x UW <-> 1x Main <-> 2x ISZ <-> 10x) */
+		/* Phase M3 + Multi-Cam Align: Spectrally-aligned seamless zoom handoff (0.5x UW <-> 1x Main <-> 2x ISZ) */
+		float zoom_ev_mult = 1.0f;
+		bool zoom_isz_want = false;
 		if (s->camera->sensor == 1u || s->camera->sensor == 3u) {
 			uint64_t now_ms_z = (uint64_t)((double)now * (double)tb.numer / (double)tb.denom / 1e6);
 			struct cam_zoom_decision zdec;
-			cam_zoom_ctrl_step(&s->zoom_ctrl, s->zoom, now_ms_z, lux, isp.wb, isp.drc, &zdec);
+			cam_zoom_ctrl_step_spectral(&s->zoom_ctrl, s->zoom, now_ms_z, lux, cct, isp.wb, isp.drc, &zdec);
 			if (zdec.in_transition) {
 				isp.wb[0] = zdec.smooth_wb[0];
 				isp.wb[1] = 1.0f;
 				isp.wb[2] = zdec.smooth_wb[2];
 				isp_set_drc_direct(&isp, zdec.smooth_drc);
+				if (!used_stock_aec && isfinite(zdec.smooth_ev_scale) &&
+				    zdec.smooth_ev_scale >= 0.50f && zdec.smooth_ev_scale <= 2.00f) {
+					float ev_s = zdec.smooth_ev_scale;
+					if (ev_s < 0.65f) ev_s = 0.65f;
+					if (ev_s > 1.55f) ev_s = 1.55f;
+					zoom_ev_mult = ev_s;
+				}
+			}
+			zoom_isz_want = zdec.isz_active;
+			if (s->camera->sensor == 1u) {
+				bool hw_isz_2x = (profile.info_flags & REDWOOD_CAM_INFO_FLAG_ISZ_2X) != 0u;
+				isp.zoom = cam_isz_effective_sub_zoom(isp.zoom, hw_isz_2x);
 			}
 			if (zdec.sensor_switched) {
-				say("zoom-handoff: req=%.2fx -> s%u sub=%.2fx isz=%u ev_scale=%.2f (switches=%u hyst_blk=%u)",
+				say("zoom-handoff: req=%.2fx -> s%u sub=%.2fx isz=%u ev_scale=%.2f wb=%.2f/%.2f (switches=%u hyst_blk=%u)",
 				    zdec.requested_zoom, zdec.active_sensor, zdec.sensor_sub_zoom,
 				    zdec.isz_active ? 1u : 0u, zdec.smooth_ev_scale,
+				    zdec.smooth_wb[0], zdec.smooth_wb[2],
 				    s->zoom_ctrl.switch_count, s->zoom_ctrl.hysteresis_blocked);
 			}
 		}
@@ -3571,6 +3719,13 @@ worker(void *context)
 		if (run_3a && !used_stock_aec && !eff_ae_lock && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
+		if (zoom_ev_mult != 1.0f && isfinite(isp.digital) && isp.digital > 0.0f) {
+			saved_zoom_base_digital = isp.digital;
+			float dg = isp.digital * zoom_ev_mult;
+			if (dg < 0.50f) dg = 0.50f;
+			if (dg > 2.00f) dg = 2.00f;
+			isp.digital = dg;
+		}
 		mark[2] = mach_absolute_time();
 		bool af_now, af_win_changed = false, af_lock_after = false, af_locked, video_rec;
 		float af_win[4];
@@ -3582,6 +3737,7 @@ worker(void *context)
 		}
 		s->last_lux = lux;
 		s->last_cct = cct;
+		s->isz_active = zoom_isz_want;
 		s->last_af_sharpness = af.sharpness;
 		s->last_af_pos = af.at;
 		s->last_af_settled = af.settled;
@@ -3618,14 +3774,14 @@ worker(void *context)
 				}
 			}
 		}
-		/* Phase V3 Pillar 3: Action Mode Gyro 2nd-Order HPF EIS + Rolling-Shutter Skew Compensation
-		 * (on-demand SSC gyro 200 Hz via /dev/redwood-sensors, 1.18x overscan; auto-released on stop),
-		 * falling back to standard 1.066389x visual Video EIS when Action Mode is not active. */
-		bool eis_eligible = video_rec && !video_eis_off && f->sensor == 1u &&
-		    profile.fps_milli < 100000u && !isp.turned && isp.rotate_deg == 0 &&
-		    f->width >= 3840u && f->height >= 2160u;
-		bool want_action = eis_eligible && (stab_mode_snap >= 3 || action_mode_env);
-		if (want_action) {
+		/* Phase V3 Pillar 3 + Multi-Cam Align: Standard & Action Mode Gyro 2nd-Order HPF EIS +
+		 * Rolling-Shutter Skew Compensation across Rear Wide (s1), Rear Ultra-Wide (s3), and
+		 * Front UDC (s2, rotated 90/270 deg). */
+		struct isp_eis_policy eis_pol;
+		(void)isp_eis_policy_for_sensor(f->sensor, f->width, f->height, profile.fps_milli,
+		    isp.turned, isp.rotate_deg, video_rec && !video_eis_off, stab_mode_snap,
+		    action_mode_env, &eis_pol);
+		if (eis_pol.eligible && eis_pol.want_action) {
 			if (gyro_fd < 0) {
 				gyro_fd = open(REDWOOD_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 			}
@@ -3637,8 +3793,8 @@ worker(void *context)
 				if (ioctl(gyro_fd, SNSIOC_GYRO_CTL, &gctl) == 0) {
 					gyro_acquired = true;
 					gyro_seq = 0;
-					say("stream: Action Mode SSC gyro acquired (refs=%u, rate=%u mHz)",
-					    gctl.active_refs, gctl.applied_mhz);
+					say("stream: Action Mode SSC gyro acquired (s%u refs=%u, rate=%u mHz)",
+					    f->sensor, gctl.active_refs, gctl.applied_mhz);
 				}
 			}
 			if (gyro_fd >= 0 && gyro_acquired) {
@@ -3656,8 +3812,8 @@ worker(void *context)
 					}
 				}
 			}
-			if (isp.zoom < 1.18f) {
-				isp.zoom = 1.18f;
+			if (isp.zoom < eis_pol.min_zoom) {
+				isp.zoom = eis_pol.min_zoom;
 			}
 			float cells_w = (float)(f->width / 2u);
 			float cells_h = (float)(f->height / 2u);
@@ -3665,8 +3821,8 @@ worker(void *context)
 			float eff_h = cells_h / isp.zoom;
 			float max_sx = (cells_w - eff_w) * 0.5f;
 			float max_sy = (cells_h - eff_h) * 0.5f;
-			if (max_sx > 144.0f) max_sx = 144.0f;
-			if (max_sy > 112.0f) max_sy = 112.0f;
+			if (max_sx > eis_pol.max_shift_x_cap) max_sx = eis_pol.max_shift_x_cap;
+			if (max_sy > eis_pol.max_shift_y_cap) max_sy = eis_pol.max_shift_y_cap;
 			if (!isp_action_eis_update(&action_eis, f, raw, raw_pts_ns, isp.zoom, max_sx, max_sy,
 			    &isp.eis_dx, &isp.eis_dy, &isp.rs_skew_x, &isp.rs_skew_y)) {
 				isp.eis_dx = 0.0f;
@@ -3678,13 +3834,13 @@ worker(void *context)
 			if (gyro_acquired || gyro_fd >= 0) {
 				stream_gyro_release(&gyro_fd, &gyro_acquired);
 				gyro_seq = 0;
-				isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, 0.01637f);
+				isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
 			}
 			isp.rs_skew_x = 0.0f;
 			isp.rs_skew_y = 0.0f;
-			if (eis_eligible) {
-				if (isp.zoom < 1.066389f) {
-					isp.zoom = 1.066389f;
+			if (eis_pol.eligible) {
+				if (isp.zoom < eis_pol.min_zoom) {
+					isp.zoom = eis_pol.min_zoom;
 				}
 				float cells_w = (float)(f->width / 2u);
 				float cells_h = (float)(f->height / 2u);
@@ -3692,8 +3848,8 @@ worker(void *context)
 				float eff_h = cells_h / isp.zoom;
 				float max_sx = (cells_w - eff_w) * 0.5f;
 				float max_sy = (cells_h - eff_h) * 0.5f;
-				if (max_sx > 48.0f) max_sx = 48.0f;
-				if (max_sy > 48.0f) max_sy = 48.0f;
+				if (max_sx > eis_pol.max_shift_x_cap) max_sx = eis_pol.max_shift_x_cap;
+				if (max_sy > eis_pol.max_shift_y_cap) max_sy = eis_pol.max_shift_y_cap;
 				if (!isp_eis_update(&eis, f, raw, isp.zoom, max_sx, max_sy, &isp.eis_dx, &isp.eis_dy)) {
 					isp.eis_dx = 0.0f;
 					isp.eis_dy = 0.0f;
@@ -4254,6 +4410,7 @@ stream_stop(CMBaseObjectRef o)
 	s->still_dng_wanted = false;
 	s->still_zsl_wanted = false;
 	s->pano_active = false;
+	s->isz_active = false;
 	s->stills_wanted = 0;
 	s->still_wait_frames = 0;
 	s->still_af_retried = false;

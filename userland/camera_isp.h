@@ -319,6 +319,23 @@ bool isp_action_eis_update(struct isp_action_eis *ae, const struct redwood_camer
     const uint8_t *raw, uint64_t frame_ns, float zoom, float max_shift_x, float max_shift_y,
     float *out_dx, float *out_dy, float *out_rs_x, float *out_rs_y);
 
+/*
+ * Multi-sensor Video EIS & Action Mode eligibility and overscan/readout policy covering
+ * Rear Wide (OV50E40 s1), Rear Ultra-Wide (OV50D40 s3), and Front UDC (OV16A1Q s2, rotated 90/270).
+ */
+struct isp_eis_policy {
+	bool  eligible;
+	bool  want_action;
+	float min_zoom;
+	float max_shift_x_cap;
+	float max_shift_y_cap;
+	float default_readout_sec;
+};
+
+bool isp_eis_policy_for_sensor(uint32_t sensor, uint32_t width, uint32_t height,
+    uint32_t fps_milli, bool turned, int rotate_deg, bool video_rec_allowed,
+    int stab_mode, bool action_env, struct isp_eis_policy *out);
+
 /* ---- Phase V3 Pillar 4: 4K30/60 Bounded-Drift A/V PTS Tracker (<= 2 ms wall-clock lock) ------------ */
 
 struct isp_av_sync {

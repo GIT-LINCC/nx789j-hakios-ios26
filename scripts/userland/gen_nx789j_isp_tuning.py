@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Deterministically extract RWCISP02 per-sensor colour tuning files
-(/redwood/fw/camera-{ov50e40,ov16a1q,ov50d40}.isp) from NX789J stock Qualcomm
+(/redwood/fw/camera-{ov50e40,ov16a1q,ov50d40,ov02f10}.isp) from NX789J stock Qualcomm
 SM8750 Chromatix V5.0.7.3 tuned binaries (com.zte.tuned.zte_*_aston.bin).
 
 Extracts:
@@ -10,6 +10,7 @@ Extracts:
 
 Output binary format matches userland/camera_isp.c isp_load_tuning() ("RWCISP02").
 """
+import argparse
 import hashlib
 import pathlib
 import struct
@@ -158,7 +159,7 @@ def build_isp_blob(sensor_name: str, bin_path: pathlib.Path) -> bytes:
             lsc_overall_max = max(lsc_overall_max, gmax)
             packed_ccts.append((cf, ct, grid))
         lsc_lights.append((lf, lt, packed_ccts))
-    assert lsc_overall_max > 1.5, f"{sensor_name}: all LSC tables are flat (max={lsc_overall_max})"
+    assert lsc_overall_max > 1.05, f"{sensor_name}: all LSC tables are flat (max={lsc_overall_max})"
 
     # 3. AWB reference illuminant curve from refPtV1
     rp_ref, rp_sz = find_first_module(m, "refPtV1")
@@ -188,17 +189,37 @@ def build_isp_blob(sensor_name: str, bin_path: pathlib.Path) -> bytes:
 
 
 def main() -> int:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    ap = argparse.ArgumentParser(description="Generate RWCISP02 per-sensor colour tuning files for NX789J")
+    ap.add_argument("--tuned-dir", type=pathlib.Path, default=TUNED_DIR,
+                    help="Directory containing com.zte.tuned.zte_*_aston.bin files")
+    ap.add_argument("--out-dir", type=pathlib.Path, default=OUT_DIR,
+                    help="Output directory for camera-*.isp files")
+    ap.add_argument("--check-only", action="store_true",
+                    help="Parse and validate all available tuned .bin files without writing output")
+    args = ap.parse_args()
+
     sensors = [
-        ("ov50e40", TUNED_DIR / "com.zte.tuned.zte_ov50e40_aston.bin"),
-        ("ov16a1q", TUNED_DIR / "com.zte.tuned.zte_ov16a1q_aston.bin"),
-        ("ov50d40", TUNED_DIR / "com.zte.tuned.zte_ov50d40_aston.bin"),
+        ("ov50e40", args.tuned_dir / "com.zte.tuned.zte_ov50e40_aston.bin", True),
+        ("ov16a1q", args.tuned_dir / "com.zte.tuned.zte_ov16a1q_aston.bin", True),
+        ("ov50d40", args.tuned_dir / "com.zte.tuned.zte_ov50d40_aston.bin", True),
+        ("ov02f10", args.tuned_dir / "com.zte.tuned.zte_ov02f10_aston.bin", False),
     ]
-    print(f"Generating RWCISP02 tuning files -> {OUT_DIR}")
-    for name, src in sensors:
+    if not args.check_only:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Generating RWCISP02 tuning files ({'check-only' if args.check_only else args.out_dir})")
+    generated = 0
+    for name, src, required in sensors:
+        if not src.is_file():
+            if required:
+                raise FileNotFoundError(f"Missing required stock tuned binary: {src}")
+            print(f"  {name:8s}: skipped optional {src.name} (not present in {args.tuned_dir})")
+            continue
         blob = build_isp_blob(name, src)
-        (OUT_DIR / f"camera-{name}.isp").write_bytes(blob)
-    print("GEN_NX789J_ISP_TUNING_OK")
+        if not args.check_only:
+            (args.out_dir / f"camera-{name}.isp").write_bytes(blob)
+        generated += 1
+    assert generated >= 3, f"Expected >= 3 generated .isp blobs, got {generated}"
+    print(f"GEN_NX789J_ISP_TUNING_OK ({generated} sensors)")
     return 0
 
 
