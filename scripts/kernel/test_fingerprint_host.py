@@ -396,11 +396,99 @@ static void test_wave6_qtee_probe_spiclk_and_per_pid_ring(void) {
     rw_fp_ring_release_pid(&ring, 202);
 }
 
+struct mock_smc64_hw {
+    int32_t  rc64;
+    int32_t  rc32;
+    bool     shm_ok;
+    uint32_t calls64;
+    uint32_t calls32;
+    uint32_t avail_calls;
+};
+
+static bool hw64_scm_is_call_avail(void *ctx, uint32_t fn_id) {
+    struct mock_smc64_hw *m = (struct mock_smc64_hw *)ctx;
+    m->avail_calls++;
+    /* Mirrors real SM8750: IS_CALL_AVAIL covers OWNER_SIP (SHM_BRIDGE), NOT OWNER_TRUSTED_OS (SMCINVOKE) */
+    if (fn_id == RW_FP_QCOM_SMC_SHM_ENABLE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_DELETE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_CREATE) {
+        return m->shm_ok;
+    }
+    return false;
+}
+
+static bool hw64_scm_probe_qtee_invoke(void *ctx, uint32_t fn_id, int32_t *raw_rc_out) {
+    struct mock_smc64_hw *m = (struct mock_smc64_hw *)ctx;
+    int32_t rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+    if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE_64) {
+        m->calls64++;
+        rc = m->rc64;
+    } else if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE) {
+        m->calls32++;
+        rc = m->rc32;
+    } else {
+        return false;
+    }
+    if (raw_rc_out != NULL) {
+        *raw_rc_out = rc;
+    }
+    return (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED && rc != RW_FP_QCOM_SCM_EOPNOTSUPP);
+}
+
+static void test_wave12_smc64_qtee_empty_buf_probe(void) {
+    struct rw_fp_hw_ops ops64 = k_mock_ops;
+    ops64.scm_is_call_avail = hw64_scm_is_call_avail;
+    ops64.scm_probe_qtee_invoke = hw64_scm_probe_qtee_invoke;
+
+    /* Case A: Real SM8750 path — SMC64 0x72000600 empty-buf returns -2 (EINVAL_ARG) -> QTEE ALIVE! */
+    struct rw_fp_state st;
+    struct mock_smc64_hw m;
+    struct redwood_fp_qtee_caps qc;
+    char pbuf[512];
+
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc64 = -2; /* QCOM_SCM_EINVAL_ARG: syscall handler ran & rejected empty buf -> alive! */
+    m.rc32 = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops64, &m, &qc);
+    assert(sizeof(qc) == 64u);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_SMC64 && qc.smcinvoke_probe_rc == -2);
+    assert(m.calls64 == 1u && m.calls32 == 0u && m.avail_calls == 3u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee(probed=1,smc=1,shm=1)") != NULL);
+    assert(strstr(pbuf, "qtee_probe=(m=1,rc=-2)") != NULL);
+
+    /* Case B: SMC64 returns -4 (EOPNOTSUPP), SMC32 0x32000600 returns -2 -> fallback to SMC32 alive */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc64 = RW_FP_QCOM_SCM_EOPNOTSUPP;
+    m.rc32 = -2;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops64, &m, &qc);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_SMC32 && qc.smcinvoke_probe_rc == -2);
+    assert(m.calls64 == 1u && m.calls32 == 1u);
+
+    /* Case C: Both SMC64 & SMC32 return -4/-1 -> honestly report smcinvoke_avail=0, shm=1 */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc64 = RW_FP_QCOM_SCM_EOPNOTSUPP;
+    m.rc32 = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops64, &m, &qc);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 0u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_SMC64 && qc.smcinvoke_probe_rc == -4);
+    assert(qc.sep_apple_pay_supported == 0u);
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
     test_biometrickit_hal_and_sep_boundary();
     test_wave6_qtee_probe_spiclk_and_per_pid_ring();
+    test_wave12_smc64_qtee_empty_buf_probe();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }

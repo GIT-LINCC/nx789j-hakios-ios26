@@ -1319,13 +1319,13 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
             )
             assert r_sf.returncode == 0 and json.loads(r_sf.stdout)["verdict"] == "PASS"
 
-        # Wave 9b: Deterministic mock-subprocess --com7 & --com7-series test + write-command refusal guard
+        # Wave 9b + 12: Deterministic REAL scripts/host/hot.py protocol mock (sysctl raw NUL + run [exit=0])
         cmd_log = td_p / "mock_hot_cmds.log"
         counter_file = td_p / "mock_hot_cnt.txt"
         mock_qtee = e2e.get(
             "qtee_caps",
             "QTEE_CAPS: probed=1 smcinvoke(0x32000600)=1 shm_bridge(0x02000c1e)=1 "
-            "apploader_uid=0x7a dma_max=0xffffffff spi_clk(ref=0,en=0,dis=0) sep_apple_pay=0",
+            "apploader_uid=0x7a dma_max=0xffffffff spi_clk(ref=0,en=0,dis=0) sep_apple_pay=0 probe(m=1,rc=-2)",
         )
         mock_fp = e2e.get(
             "fp_probe",
@@ -1333,44 +1333,50 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
             "qsee_ta=goodixfp.mdt(14629056B) sep_apple_pay=0 gpios(pwr=214,rst=78,irq=99) "
             "ufp=(608,2024,r=120) pwr=off finger=absent "
             "hbm(en=0,act=0,dbv=0x3ff,max=800ms,on=0,to=0) irq(low=0,cnt=0) "
-            "rst=0 down=0 hold=0 tz_denied=0 qtee(probed=1,smc=1,shm=1) spi_clk=0/0",
+            "rst=0 down=0 hold=0 tz_denied=0 qtee(probed=1,smc=1,shm=1) spi_clk=0/0 qtee_probe=(m=1,rc=-2)",
         )
         mock_hot = td_p / "mock_hot.py"
         mock_hot.write_text(
-            "import sys\n"
+            "import json, sys\n"
             "from pathlib import Path\n"
             f"CMD_LOG = Path({str(cmd_log)!r})\n"
             f"CNT_F = Path({str(counter_file)!r})\n"
             "args = sys.argv[1:]\n"
-            "assert args[0] == '--port' and args[2] == 'exec', f'bad args: {args}'\n"
-            "cmd = args[3]\n"
+            "assert args[0] == '--port' and args[2] in ('sysctl', 'run'), f'non-real hot.py args: {args}'\n"
+            "sub = args[2]\n"
+            "rest = args[3:]\n"
             "with CMD_LOG.open('a', encoding='utf-8') as f:\n"
-            "    f.write(cmd + '\\n')\n"
+            "    f.write(json.dumps([sub] + rest) + '\\n')\n"
             "step = int(CNT_F.read_text()) if CNT_F.exists() else 0\n"
-            "if 'probe-qtee' in cmd:\n"
+            "if sub == 'run' and rest == ['/redwood/bin/redwood_bio_ctl', 'probe-qtee']:\n"
             "    step += 1\n"
             "    CNT_F.write_text(str(step))\n"
             f"    print({mock_qtee!r})\n"
-            "elif 'fp-f2-status' in cmd:\n"
+            "    print('[exit=0]')\n"
+            "elif sub == 'run' and rest == ['/redwood/bin/redwood_bio_ctl', 'fp-f2-status']:\n"
             "    print('fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)')\n"
             "    print(f'ufp_lockout: strikes=0/5 locked=0 verifies={step} hbm_timeouts=0')\n"
             f"    print({mock_qtee!r})\n"
-            "elif 'hw.nx789j_gps_probe' in cmd:\n"
-            "    print(f'state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro '\n"
-            "          f'loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) '\n"
-            "          f'supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f '\n"
-            "          f'orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=0,pos=0) '\n"
-            "          f'eng=off s2=0 rx={10 + step * 2}/0 tx={10 + step * 2}/0 fix=0/0 ttff=0ms areq=0 xto=0 '\n"
-            "          f'pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=1/4,drop=0)')\n"
-            "elif 'hw.nx789j_fp_probe' in cmd:\n"
-            f"    print({mock_fp!r})\n"
-            "elif '--diag-ro' in cmd:\n"
-            "    if step == 2:\n"
-            "        pass  # Simulate Wave 6 gnssd binary absent --diag-ro (graceful skip)\n"
-            "    else:\n"
+            "    print('[exit=0]')\n"
+            "elif sub == 'sysctl' and rest == ['hw.nx789j_gps_probe']:\n"
+            "    payload = (\n"
+            "        f'state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro '\n"
+            "        f'loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) '\n"
+            "        f'supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f '\n"
+            "        f'orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=0,pos=0) '\n"
+            "        f'eng=off s2=0 rx={10 + step * 2}/0 tx={10 + step * 2}/0 fix=0/0 ttff=0ms areq=0 xto=0 '\n"
+            "        f'pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=1/4,drop=0)'\n"
+            "    ).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + payload + b'\\x00\\n')\n"
+            "elif sub == 'sysctl' and rest == ['hw.nx789j_fp_probe']:\n"
+            f"    sys.stdout.buffer.write(b'status=0: ' + {mock_fp!r}.encode('utf-8') + b'\\x00\\n')\n"
+            "elif sub == 'run' and len(rest) == 3 and rest[0] == '/var/jb/usr/bin/sh' and rest[1] == '-c' and '--diag-ro' in rest[2]:\n"
+            "    if step != 2:\n"
             "        print('GNSSD_RO_DIAG: loc_found=1 stage2=0 lun5_touched=0 fix_cnt=0 '\n"
             "              'duty_active=(1000ms,acc=3) duty_indoor_lp=(5000ms,acc=1) '\n"
-            "              'poll_ms=(idle=1000,move=200,zupt=500,lp=1000) ekf_zupt_ok=1 ekf_cov_floor_ok=1')\n"
+            "              'poll_ms=(idle=1000,move=200,zupt=500,lp=1000) ekf_zupt_ok=1 ekf_cov_floor_ok=1 '\n"
+            "              'ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m')\n"
+            "    print('[exit=0]')\n"
             "else:\n"
             "    sys.exit(99)\n",
             encoding="utf-8",
@@ -1395,12 +1401,12 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         v_c7s = json.loads(r_c7s.stdout)
         assert v_c7s["schema"] == "nx789j.bio_gnss.series.v1" and v_c7s["verdict"] == "PASS"
         assert v_c7s["sample_count"] == 3 and v_c7s["summary"]["zero_spi_clk_leak"] is True
-        exec_cmds = [ln.strip() for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        assert len(exec_cmds) == 15, f"expected 3*5=15 readonly commands, got {len(exec_cmds)}"
-        for ec in exec_cmds:
-            vmod._assert_readonly_cmd(ec)
+        exec_argvs = [json.loads(ln) for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(exec_argvs) == 15, f"expected 3*5=15 real hot.py readonly calls, got {len(exec_argvs)}"
+        for ea in exec_argvs:
+            vmod._assert_readonly_hot_argv(ea)
 
-        # Write-command refusal guard: 12 dangerous write commands MUST raise RuntimeError BEFORE subprocess
+        # Write-command refusal guard: 12 shell strings + 10 real hot.py write argvs + bad ports MUST raise BEFORE subprocess
         forbidden_cmds = (
             "sysctl -w hw.nx789j_gps_ctrl=1",
             "redwood_bio_ctl enroll-face",
@@ -1415,7 +1421,7 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
             "devmem 0x88c000",
             "echo 1 > /tmp/tamper",
         )
-        before_cnt = len(exec_cmds)
+        before_cnt = len(exec_argvs)
         for bad_cmd in forbidden_cmds:
             refused = False
             try:
@@ -1423,6 +1429,35 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
             except RuntimeError:
                 refused = True
             assert refused, f"write command was NOT refused: {bad_cmd}"
+
+        forbidden_hot_argvs = (
+            ("sysctl", "hw.nx789j_gps_probe", "1"),
+            ("sysctl", "hw.nx789j_gps_ctrl=1"),
+            ("sysctl", "hw.nx789j_fp_ctrl"),
+            ("push", "/tmp/a", "/redwood/bin/redwood_bio_ctl"),
+            ("respring",),
+            ("revert", "/redwood/bin/redwood_bio_ctl"),
+            ("tunnel", "2222", "22"),
+            ("run", "/redwood/bin/redwood_bio_ctl", "enroll-face"),
+            ("run", "/var/jb/usr/bin/sh", "-c", "dd if=/dev/zero of=/dev/block/sdf"),
+            ("exec", "sysctl -n hw.nx789j_gps_probe"),
+        )
+        for bad_argv in forbidden_hot_argvs:
+            refused = False
+            try:
+                vmod._run_readonly_hot_argv(mock_hot, "COM7", bad_argv, 5)
+            except RuntimeError:
+                refused = True
+            assert refused, f"hot.py write argv was NOT refused: {bad_argv}"
+
+        for bad_port in ("COM7; rm -rf /", "../etc/passwd", "COM0", ""):
+            refused = False
+            try:
+                vmod._run_readonly_hot_argv(mock_hot, bad_port, ("sysctl", "hw.nx789j_gps_probe"), 5)
+            except ValueError:
+                refused = True
+            assert refused, f"invalid serial port was NOT refused: {bad_port!r}"
+
         after_cnt = len([ln for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
         assert after_cnt == before_cnt, "refused write command must NEVER spawn hot.py!"
 

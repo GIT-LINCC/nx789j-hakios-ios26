@@ -71,6 +71,8 @@ VALID_PROFILES = (
     "gps-fix",
     "gps-indoor-lp",
     "degraded-offline",
+    "v58w6-live-baseline",
+    "qtee-smc64-probed",
 )
 
 VALID_SERIES_PROFILES = (
@@ -95,7 +97,7 @@ EXPECTED_IOS_GOODIX_STORE = "/private/var/hakios/goodix/"
 EXPECTED_UFP_MAX_STRIKES = 5
 EXPECTED_GPS_MAX_READERS = 4
 
-# Strictly read-only commands used in --com7 mode.
+# Strictly read-only commands used in --com7 mode (aligned with real scripts/host/hot.py protocol).
 READONLY_PROBE_QTEE_CMD = (
     "if [ -x /redwood/bin/redwood_bio_ctl ]; then /redwood/bin/redwood_bio_ctl probe-qtee; "
     "else redwood_bio_ctl probe-qtee; fi"
@@ -107,9 +109,22 @@ READONLY_FP_F2_STATUS_CMD = (
 READONLY_GPS_PROBE_CMD = "sysctl -n hw.nx789j_gps_probe"
 READONLY_FP_PROBE_CMD = "sysctl -n hw.nx789j_fp_probe"
 READONLY_GNSSD_DIAG_CMD = (
+    "PATH=/redwood/bin:/var/jb/usr/bin:/usr/bin:/bin; "
     "if [ -x /redwood/bin/redwood_gnssd ] && grep -qa GNSSD_RO_DIAG /redwood/bin/redwood_gnssd 2>/dev/null; "
     "then /redwood/bin/redwood_gnssd --diag-ro; fi"
 )
+
+# Exact real scripts/host/hot.py readonly argv whitelist (zero shell needed for bio_ctl & sysctl!)
+ALLOWED_HOT_SYSCTLS = ("hw.nx789j_gps_probe", "hw.nx789j_fp_probe")
+READONLY_HOT_PROBE_QTEE_ARGV = ("run", "/redwood/bin/redwood_bio_ctl", "probe-qtee")
+READONLY_HOT_FP_F2_STATUS_ARGV = ("run", "/redwood/bin/redwood_bio_ctl", "fp-f2-status")
+READONLY_HOT_GNSSD_DIAG_ARGV = ("run", "/var/jb/usr/bin/sh", "-c", READONLY_GNSSD_DIAG_CMD)
+ALLOWED_HOT_RUN_ARGVS = (
+    READONLY_HOT_PROBE_QTEE_ARGV,
+    READONLY_HOT_FP_F2_STATUS_ARGV,
+    READONLY_HOT_GNSSD_DIAG_ARGV,
+)
+RE_VALID_PORT = re.compile(r"^(?:COM[1-9]\d{0,2}|/dev/(?:tty|cu)\.[A-Za-z0-9._-]+|/dev/tty(?:USB|ACM|S)\d+)$", re.I)
 
 FORBIDDEN_CMD_TOKENS = (
     "sysctl -w",
@@ -128,6 +143,8 @@ FORBIDDEN_CMD_TOKENS = (
     "/dev/block/sdf",
     "modemst",
     "0x88c000",
+    "0x1ee",
+    "s7i",
 )
 
 RE_QTEE_CAPS = re.compile(
@@ -139,6 +156,7 @@ RE_QTEE_CAPS = re.compile(
     r"dma_max=0x(?P<dma_max>[0-9a-fA-F]+)\s+"
     r"spi_clk\(ref=(?P<ref>\d+),en=(?P<en>\d+),dis=(?P<dis>\d+)\)\s+"
     r"sep_apple_pay=(?P<sep>\d+)"
+    r"(?:\s+probe\(m=(?P<probe_m>\d+),rc=(?P<probe_rc>-?\d+)\))?"
 )
 
 RE_FP_F2_OPTIN = re.compile(
@@ -169,6 +187,7 @@ RE_FP_PROBE = re.compile(
     r"tz_denied=(?P<tz_denied>\d+)"
     r"(?:\s+qtee\(probed=(?P<q_probed>\d+),smc=(?P<q_smc>\d+),shm=(?P<q_shm>\d+)\)\s+"
     r"spi_clk=(?P<clk_en>\d+)/(?P<clk_dis>\d+))?"
+    r"(?:\s+qtee_probe=\(m=(?P<qp_m>\d+),rc=(?P<qp_rc>-?\d+)\))?"
 )
 
 RE_GPS_PROBE = re.compile(
@@ -221,7 +240,7 @@ def parse_qtee_caps(text: str) -> dict[str, Any] | None:
     m = RE_QTEE_CAPS.search(text)
     if not m:
         return None
-    return {
+    out: dict[str, Any] = {
         "probed": int(m.group("probed")),
         "smcinvoke_call_id": int(m.group("smc_id"), 16),
         "smcinvoke_avail": int(m.group("smc_avail")),
@@ -234,6 +253,10 @@ def parse_qtee_caps(text: str) -> dict[str, Any] | None:
         "spi_clk_dis": int(m.group("dis")),
         "sep_apple_pay": int(m.group("sep")),
     }
+    if m.group("probe_m") is not None:
+        out["probe_method"] = int(m.group("probe_m"))
+        out["probe_rc"] = int(m.group("probe_rc"))
+    return out
 
 
 def parse_fp_f2_status(text: str) -> dict[str, Any] | None:
@@ -292,6 +315,9 @@ def parse_fp_probe(text: str) -> dict[str, Any] | None:
         out["qtee_shm"] = int(m.group("q_shm"))
         out["spi_clk_en"] = int(m.group("clk_en"))
         out["spi_clk_dis"] = int(m.group("clk_dis"))
+    if m.group("qp_m") is not None:
+        out["qtee_probe_method"] = int(m.group("qp_m"))
+        out["qtee_probe_rc"] = int(m.group("qp_rc"))
     return out
 
 
@@ -661,6 +687,26 @@ def verify_capture(
             add_check("profile_gps_degraded_offline",
                       gps["state"] in ("idle", "waiting_loc", "ro_blocked_offline", "ro_ok_offline"),
                       f"state={gps['state']} dms_op={gps['dms_op']}")
+        elif expect_profile == "v58w6-live-baseline":
+            # Exact #1081 live NX789J SM8750 v58-wave6 baseline: shm_bridge=1, smcinvoke=0 (legacy SIP probe), mpss=inactive, lun5=0
+            add_check("profile_v58w6_live_hardware_facts",
+                      gps["subsys"] in ("inactive", "bound")
+                      and gps["lun5_touched"] == 0
+                      and qtee is not None
+                      and qtee["shm_bridge_avail"] == 1
+                      and qtee["sep_apple_pay"] == 0,
+                      f"subsys={gps['subsys']} shm={qtee['shm_bridge_avail'] if qtee else None} "
+                      f"smc={qtee['smcinvoke_avail'] if qtee else None}")
+        elif expect_profile == "qtee-smc64-probed":
+            add_check("profile_qtee_smc64_empty_buf_alive",
+                      qtee is not None
+                      and qtee["smcinvoke_avail"] == 1
+                      and qtee["shm_bridge_avail"] == 1
+                      and qtee.get("probe_method") in (1, 2)
+                      and qtee.get("probe_rc") not in (None, -1, -4),
+                      f"smc={qtee['smcinvoke_avail'] if qtee else None} "
+                      f"m={qtee.get('probe_method') if qtee else None} "
+                      f"rc={qtee.get('probe_rc') if qtee else None}")
 
     # ---- 5. Optional redwood_gnssd --diag-ro validation (EKF ZUPT + adaptive duty cycle) ----
     if gnssd_diag_text and gnssd_diag_text.strip():
@@ -812,6 +858,42 @@ def _make_fixture(profile: str) -> dict[str, str]:
             ),
             "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0),
         }
+    if profile == "v58w6-live-baseline":
+        # Verbatim #1081 live NX789J v58-wave6 telemetry (shm_bridge=1 confirmed on SM8750, mpss inactive, lun5=0)
+        q = qtee_base.format(smc=0, shm=1, en=0, dis=0)
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=0, shm=1, en=0, dis=0),
+            "gps_probe": (
+                "state=idle subsys=mpss(inactive) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=0(0:0,v0.0) cdfw=0 slim=0 dms_op=-1 ro(tx=0x0,resp=0x0,ind=0x0,off=0x0) "
+                "supp=0B(ss=0) lock=unk(0) opmode=unk(0) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=unk s2=0 rx=0/0 tx=0/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=0, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
+        }
+    if profile == "qtee-smc64-probed":
+        # Wave 12 SM8750 empty-buffer SMC64 0x72000600 probe (raw_rc=-2 EINVAL_ARG -> handler ALIVE)
+        q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=1,rc=-2)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=1, shm=1, en=0, dis=0) + " qtee_probe=(m=1,rc=-2)",
+            "gps_probe": (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) "
+                "supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f "
+                "orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=1,pos=0) "
+                "eng=off s2=0 rx=12/0 tx=12/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=1/4,drop=0)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
+        }
     raise ValueError(f"Unknown fixture profile: {profile}")
 
 
@@ -823,7 +905,15 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             fx["fp_probe"], fx["gnssd_diag"], expect_profile=fixture,
         )
 
-    profiles = ("boot-safe", "qtee-ready", "gps-fix", "gps-indoor-lp", "degraded-offline")
+    profiles = (
+        "boot-safe",
+        "qtee-ready",
+        "gps-fix",
+        "gps-indoor-lp",
+        "degraded-offline",
+        "v58w6-live-baseline",
+        "qtee-smc64-probed",
+    )
     results: dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -931,6 +1021,7 @@ def _find_hot_py(explicit: str | None) -> Path:
         raise FileNotFoundError(f"Specified hot.py not found: {explicit}")
     repo_root = Path(__file__).resolve().parents[2]
     for cand in (
+        repo_root / "scripts" / "host" / "hot.py",
         repo_root / "scripts" / "hot.py",
         repo_root / "tools" / "hot.py",
         Path("hot.py"),
@@ -940,6 +1031,13 @@ def _find_hot_py(explicit: str | None) -> Path:
     raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin")
 
 
+def _validate_serial_port(port: str) -> str:
+    s = (port or "").strip()
+    if not s or not RE_VALID_PORT.match(s):
+        raise ValueError(f"Refusing invalid serial port {port!r}")
+    return s
+
+
 def _assert_readonly_cmd(cmd: str) -> None:
     low = cmd.lower()
     for bad in FORBIDDEN_CMD_TOKENS:
@@ -947,29 +1045,99 @@ def _assert_readonly_cmd(cmd: str) -> None:
             raise RuntimeError(f"Refusing non-readonly command containing {bad!r}: {cmd}")
 
 
-def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int, optional: bool = False) -> str:
-    """Execute a strictly read-only command via hot.py over COM7 (zero writes ever)."""
-    _assert_readonly_cmd(cmd)
+def _assert_readonly_hot_argv(hot_argv: tuple[str, ...] | list[str]) -> None:
+    """Strict exact-whitelist guard for real scripts/host/hot.py argv invocations (zero writes ever)."""
+    tup = tuple(hot_argv)
+    if not tup:
+        raise RuntimeError("Refusing empty hot.py argv")
+    sub = tup[0]
+    if sub == "sysctl":
+        if len(tup) != 2 or "=" in tup[1] or tup[1] not in ALLOWED_HOT_SYSCTLS:
+            raise RuntimeError(f"Refusing non-readonly hot.py sysctl argv: {tup!r}")
+        return
+    if sub == "run":
+        if tup not in ALLOWED_HOT_RUN_ARGVS:
+            raise RuntimeError(f"Refusing non-whitelisted hot.py run argv: {tup!r}")
+        for tok in tup[1:]:
+            _assert_readonly_cmd(tok)
+        return
+    raise RuntimeError(f"Refusing non-readonly hot.py subcommand {sub!r}: {tup!r}")
+
+
+def _clean_hot_output(raw_bytes: bytes, mode: str) -> str:
+    """Decode raw hot.py bytes safely (strips NUL padding from sysctl, ANSI ESC, status=0:, [exit=0])."""
+    text = raw_bytes.replace(b"\x00", b"").decode("utf-8", errors="replace")
+    text = RE_ANSI_ESC.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    if mode == "sysctl":
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        cleaned: list[str] = []
+        for ln in lines:
+            m = re.match(r"^status=(\d+):\s*(.*)$", ln)
+            if m:
+                if int(m.group(1)) != 0:
+                    return ""
+                if m.group(2).strip():
+                    cleaned.append(m.group(2).strip())
+            else:
+                cleaned.append(ln)
+        return "\n".join(cleaned)
+    if mode == "run":
+        lines = text.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines and re.match(r"^\[exit=-?\d+\]$", lines[-1].strip()):
+            lines.pop()
+        return "\n".join(lines).strip()
+    return text.strip()
+
+
+def _run_readonly_hot_argv(
+    hot_py: Path,
+    port: str,
+    hot_argv: tuple[str, ...] | list[str],
+    timeout_s: int,
+    optional: bool = False,
+) -> str:
+    """Execute a strictly whitelisted read-only real scripts/host/hot.py invocation over COM7."""
+    valid_port = _validate_serial_port(port)
+    _assert_readonly_hot_argv(hot_argv)
     proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "exec", cmd],
+        [sys.executable, str(hot_py), "--port", valid_port, *hot_argv],
         capture_output=True,
-        text=True,
         timeout=timeout_s,
     )
-    if proc.returncode != 0 and not proc.stdout.strip():
+    out = _clean_hot_output(proc.stdout or b"", mode=hot_argv[0])
+    if proc.returncode != 0 and not out:
         if optional:
             return ""
-        raise RuntimeError(f"COM7 read-only command failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+        err_s = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"COM7 read-only hot.py {hot_argv[0]} failed (rc={proc.returncode}): {err_s}")
+    return out
+
+
+def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int, optional: bool = False) -> str:
+    """Backcompat wrapper mapping known readonly commands onto real scripts/host/hot.py argv."""
+    _assert_readonly_cmd(cmd)
+    if cmd == READONLY_GPS_PROBE_CMD:
+        return _run_readonly_hot_argv(hot_py, port, ("sysctl", "hw.nx789j_gps_probe"), timeout_s, optional=optional)
+    if cmd == READONLY_FP_PROBE_CMD:
+        return _run_readonly_hot_argv(hot_py, port, ("sysctl", "hw.nx789j_fp_probe"), timeout_s, optional=optional)
+    if cmd == READONLY_PROBE_QTEE_CMD:
+        return _run_readonly_hot_argv(hot_py, port, READONLY_HOT_PROBE_QTEE_ARGV, timeout_s, optional=optional)
+    if cmd == READONLY_FP_F2_STATUS_CMD:
+        return _run_readonly_hot_argv(hot_py, port, READONLY_HOT_FP_F2_STATUS_ARGV, timeout_s, optional=optional)
+    if cmd == READONLY_GNSSD_DIAG_CMD:
+        return _run_readonly_hot_argv(hot_py, port, READONLY_HOT_GNSSD_DIAG_ARGV, timeout_s, optional=optional)
+    raise RuntimeError(f"Refusing non-whitelisted COM7 command: {cmd}")
 
 
 def _capture_com7_once(hot_py: Path, port: str, timeout_s: int) -> dict[str, str | None]:
-    """Capture one strictly read-only snapshot over COM7."""
-    qtee_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PROBE_QTEE_CMD, timeout_s)
-    f2_out = _run_readonly_com7_cmd(hot_py, port, READONLY_FP_F2_STATUS_CMD, timeout_s)
-    gps_out = _run_readonly_com7_cmd(hot_py, port, READONLY_GPS_PROBE_CMD, timeout_s)
-    fp_out = _run_readonly_com7_cmd(hot_py, port, READONLY_FP_PROBE_CMD, timeout_s, optional=True)
-    gnssd_out = _run_readonly_com7_cmd(hot_py, port, READONLY_GNSSD_DIAG_CMD, timeout_s, optional=True)
+    """Capture one strictly read-only snapshot over COM7 using real scripts/host/hot.py protocol."""
+    qtee_out = _run_readonly_hot_argv(hot_py, port, READONLY_HOT_PROBE_QTEE_ARGV, timeout_s)
+    f2_out = _run_readonly_hot_argv(hot_py, port, READONLY_HOT_FP_F2_STATUS_ARGV, timeout_s)
+    gps_out = _run_readonly_hot_argv(hot_py, port, ("sysctl", "hw.nx789j_gps_probe"), timeout_s)
+    fp_out = _run_readonly_hot_argv(hot_py, port, ("sysctl", "hw.nx789j_fp_probe"), timeout_s, optional=True)
+    gnssd_out = _run_readonly_hot_argv(hot_py, port, READONLY_HOT_GNSSD_DIAG_ARGV, timeout_s, optional=True)
     if "GNSSD_RO_DIAG:" not in gnssd_out:
         gnssd_out = ""
     return {
@@ -2755,6 +2923,8 @@ def main(argv: list[str] | None = None) -> int:
             "gps-fix",
             "gps-indoor-lp",
             "degraded-offline",
+            "v58w6-live-baseline",
+            "qtee-smc64-probed",
             "series-all",
             "series-boot-soak",
             "series-outdoor-nav",

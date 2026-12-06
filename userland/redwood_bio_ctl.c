@@ -46,7 +46,9 @@ struct rw_fp_qtee_caps_local {
 	uint32_t spi_clk_disable_count;
 	uint64_t dma_max_phys_addr;
 	uint32_t sep_apple_pay_supported;
-	uint32_t reserved[3];
+	uint32_t smcinvoke_probe_method;
+	int32_t  smcinvoke_probe_rc;
+	uint32_t reserved;
 };
 _Static_assert(sizeof(struct rw_fp_qtee_caps_local) == 64u, "rw_fp_qtee_caps_local must be 64 B");
 
@@ -215,13 +217,25 @@ cmd_probe_qtee(void)
 		printf("QTEE_PROBE_FAIL: ioctl RC=%d (%s)\n", rc, strerror(errno));
 		return 1;
 	}
-	printf("QTEE_CAPS: probed=%u smcinvoke(0x%08x)=%u shm_bridge(0x%08x)=%u "
-	       "apploader_uid=0x%x dma_max=0x%llx spi_clk(ref=%u,en=%u,dis=%u) sep_apple_pay=%u\n",
-	    qc.probed, qc.smcinvoke_call_id, qc.smcinvoke_avail,
-	    qc.shm_bridge_create_id, qc.shm_bridge_avail,
-	    qc.qseecompat_apploader_uid, (unsigned long long)qc.dma_max_phys_addr,
-	    qc.spi_clk_refcnt, qc.spi_clk_enable_count, qc.spi_clk_disable_count,
-	    qc.sep_apple_pay_supported);
+	if (qc.smcinvoke_probe_method != 0u) {
+		printf("QTEE_CAPS: probed=%u smcinvoke(0x%08x)=%u shm_bridge(0x%08x)=%u "
+		       "apploader_uid=0x%x dma_max=0x%llx spi_clk(ref=%u,en=%u,dis=%u) sep_apple_pay=%u "
+		       "probe(m=%u,rc=%d)\n",
+		    qc.probed, qc.smcinvoke_call_id, qc.smcinvoke_avail,
+		    qc.shm_bridge_create_id, qc.shm_bridge_avail,
+		    qc.qseecompat_apploader_uid, (unsigned long long)qc.dma_max_phys_addr,
+		    qc.spi_clk_refcnt, qc.spi_clk_enable_count, qc.spi_clk_disable_count,
+		    qc.sep_apple_pay_supported,
+		    qc.smcinvoke_probe_method, (int)qc.smcinvoke_probe_rc);
+	} else {
+		printf("QTEE_CAPS: probed=%u smcinvoke(0x%08x)=%u shm_bridge(0x%08x)=%u "
+		       "apploader_uid=0x%x dma_max=0x%llx spi_clk(ref=%u,en=%u,dis=%u) sep_apple_pay=%u\n",
+		    qc.probed, qc.smcinvoke_call_id, qc.smcinvoke_avail,
+		    qc.shm_bridge_create_id, qc.shm_bridge_avail,
+		    qc.qseecompat_apploader_uid, (unsigned long long)qc.dma_max_phys_addr,
+		    qc.spi_clk_refcnt, qc.spi_clk_enable_count, qc.spi_clk_disable_count,
+		    qc.sep_apple_pay_supported);
+	}
 	return 0;
 }
 
