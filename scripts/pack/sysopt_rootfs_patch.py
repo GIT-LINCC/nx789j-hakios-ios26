@@ -177,6 +177,95 @@ PROTECTED_APS_DAEMON_LABELS = frozenset({
     "com.apple.deviceaccessd",
 })
 
+# v56: Proven post-sign-in charging CloudKit 4097 / DASD CPU storm non-core daemons (#843).
+# With com.apple.cloudd sunk by com.redwood.xpc-sink (ImmediateRejectServices), these daemons
+# are woken via local XPC / -idswake / accounts-support after Apple ID sign-in and spin in an
+# infinite CKErrorDomain Code=6 (4097) -> dasd reschedule loop (20+ min CPU in 10 min, loadavg 25..41).
+# None of these 13 daemons is required by App Store, Settings, Camera, Push/Sign-In, Location,
+# Sharing, or Spotlight. Double-barrier disable (Disabled=True + MachServices stripped) is also
+# immune to stale /private/var/db/com.apple.xpc.launchd/disabled*.plist overrides on HFSX var_store.
+CLOUDKIT_STORM_DISABLE_FILES = (
+    # 8 real-device v55-all post-sign-in stormers (#843):
+    "com.apple.homed.plist",
+    "com.apple.financed.plist",
+    "com.apple.Maps.mapssyncd.plist",
+    "com.apple.voicebankingd.plist",
+    "com.apple.StatusKitAgent.plist",
+    "com.apple.transparencyd.plist",
+    "com.apple.Maps.pushdaemon.plist",
+    "com.apple.maps.destinationd.plist",
+    # 2 orphan CloudKit/CoreData-CloudKit DASD retry amplifiers (100% unused when cloudd is sunk):
+    "com.apple.ckdiscretionaryd.plist",
+    "com.apple.coredatad.plist",
+    # 3 direct HomeKit / KeyTransparency companion daemons (prevent secondary wakeups):
+    "com.apple.homeenergyd.plist",
+    "com.apple.homeeventsd.plist",
+    "com.apple.transparencyStaticKey.plist",
+)
+
+CLOUDKIT_STORM_DISABLE_LABELS = frozenset({
+    "com.apple.homed",
+    "com.apple.financed",
+    "com.apple.Maps.mapssyncd",
+    "com.apple.voicebankingd",
+    "com.apple.StatusKitAgent",
+    "com.apple.transparencyd",
+    "com.apple.Maps.mapspushd",
+    "com.apple.maps.destinationd",
+    "com.apple.ckdiscretionaryd",
+    "com.apple.coredatad",
+    "com.apple.homeenergyd",
+    "com.apple.homeeventsd",
+    "com.apple.transparencyStaticKey",
+})
+
+# Hard non-regression guard: daemons backing App Store, Settings, Camera, Push/Sign-In,
+# Location, Sharing, Spotlight, Telephony, Audio, or system core must NEVER be disabled by v56.
+PROTECTED_CORE_DAEMON_LABELS = PROTECTED_APS_DAEMON_LABELS | frozenset({
+    "com.apple.backboardd",
+    "com.apple.runningboardd",
+    "com.apple.cameracaptured",
+    "com.apple.assetsd",
+    "com.apple.mediaserverd",
+    "com.apple.audiomxd",
+    "com.apple.locationd",
+    "com.apple.geod",
+    "com.apple.navd",
+    "com.apple.sharingd",
+    "com.apple.FileProvider",
+    "com.apple.quicklook.ThumbnailsAgent",
+    "com.apple.searchd",
+    "com.apple.corespotlightservice",
+    "com.apple.wifid",
+    "com.apple.bluetoothd",
+    "com.apple.nsurlsessiond",
+    "com.apple.lsd",
+    "com.apple.containermanagerd",
+    "com.apple.nehelper",
+    "com.apple.dasd",
+    "com.apple.mobileactivationd",
+    "com.apple.donotdisturbd",
+})
+
+SEARCHD_REQUIRED_MACH_SERVICES = (
+    "com.apple.searchd",
+    "com.apple.spotlight.SearchAgent",
+    "com.apple.spotlight.IndexAgent",
+    "com.apple.spotlight.IndexDelegateAgent",
+)
+
+SEARCHD_STRIP_MACH_SERVICES = frozenset({
+    "com.apple.searchd.background",
+})
+
+DASD_REQUIRED_MACH_SERVICES = (
+    "com.apple.duetactivityscheduler",
+    "com.apple.dasd.end-prewarm",
+)
+
+STORM_DAEMON_THROTTLE_SECS = 60
+STORM_DAEMON_EXIT_TIMEOUT_SECS = 5
+
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
     "ActiveSoftMemoryLimit": 4608,
@@ -711,8 +800,13 @@ def _is_aps_mach_service(name: str) -> bool:
     return ".aps" in low or low.startswith("com.apple.aps.")
 
 
+def _is_idswake_mach_service(name: str) -> bool:
+    low = name.lower()
+    return low.endswith("-idswake") or ".alloy." in low
+
+
 def patch_strip_noncore_aps_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
-    """Strip only *.aps push-wakeup MachServices from non-core cloud daemons while keeping all local XPC."""
+    """Strip *.aps and *-idswake push-wakeup MachServices from non-core cloud daemons while keeping local XPC."""
     orig = plistlib.loads(raw_bytes)
     if not isinstance(orig, dict) or not orig.get("Label"):
         raise ValueError("input plist missing Label")
@@ -726,25 +820,30 @@ def patch_strip_noncore_aps_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, An
 
     patched = copy.deepcopy(orig)
     removed_keys: list[str] = []
-    for k in ("KeepAlive", "LaunchEvents", "PublishesEvents"):
+    for k in ("KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
         if k in patched:
             patched.pop(k, None)
             removed_keys.append(k)
 
     kept_ms: dict[str, Any] = {}
     removed_aps: list[str] = []
+    removed_idswake: list[str] = []
     for svc, val in orig_ms.items():
         if _is_aps_mach_service(svc):
             removed_aps.append(svc)
+        elif _is_idswake_mach_service(svc):
+            removed_idswake.append(svc)
         else:
             kept_ms[svc] = val
     if not kept_ms:
-        raise ValueError(f"{label} would have zero local MachServices left after APS strip")
+        raise ValueError(f"{label} would have zero local MachServices left after APS/IDS strip")
 
     patched["MachServices"] = kept_ms
     patched["RunAtLoad"] = False
     patched["EnablePressuredExit"] = True
     patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = max(int(patched.get("ThrottleInterval", 0) or 0), STORM_DAEMON_THROTTLE_SECS)
+    patched["ExitTimeOut"] = int(patched.get("ExitTimeOut") or STORM_DAEMON_EXIT_TIMEOUT_SECS)
 
     out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
     check = plistlib.loads(out)
@@ -752,11 +851,12 @@ def patch_strip_noncore_aps_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, An
     assert check["RunAtLoad"] is False
     assert check["EnablePressuredExit"] is True
     assert check["EnableTransactions"] is True
-    assert all(not _is_aps_mach_service(s) for s in check["MachServices"])
+    assert all(not _is_aps_mach_service(s) and not _is_idswake_mach_service(s) for s in check["MachServices"])
     assert len(check["MachServices"]) >= 1
     return out, {
         "label": label,
         "removed_aps": sorted(removed_aps),
+        "removed_idswake": sorted(removed_idswake),
         "removed_keys": removed_keys,
         "mach_services_orig": len(orig_ms),
         "mach_services_kept": len(check["MachServices"]),
@@ -764,7 +864,7 @@ def patch_strip_noncore_aps_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, An
 
 
 def patch_homed_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
-    """Sanitize com.apple.homed.plist: EnablePressuredExit=True + strip APS push wakeups (keep local XPC)."""
+    """Sanitize com.apple.homed.plist: EnablePressuredExit=True + strip APS/IDS wakeups (keep local XPC)."""
     orig = plistlib.loads(raw_bytes)
     if not isinstance(orig, dict) or orig.get("Label") != "com.apple.homed":
         raise ValueError("input plist is not com.apple.homed")
@@ -773,6 +873,231 @@ def patch_homed_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     rep["enable_pressured_exit_was"] = was_pe
     rep["enable_pressured_exit"] = True
     return out, rep
+
+
+def patch_disable_cloudkit_storm_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Double-barrier disable a non-core CloudKit storm LaunchDaemon plist (idempotent & reversible).
+
+    Sets Disabled=True + RunAtLoad=False and strips MachServices and all event/timer launch triggers
+    so the daemon cannot be cold-spawned by accountsd, identityservicesd, dasd, or stale HFSX
+    /private/var/db/com.apple.xpc.launchd/disabled*.plist entries while cloudd is sunk.
+    Strictly refuses any protected core daemon (App Store, Settings, Camera, Auth/Push, Location,
+    Sharing, Spotlight, Telephony, Audio, Redwood).
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or not orig.get("Label"):
+        raise ValueError("input plist missing Label")
+    label = str(orig["Label"])
+    if label in PROTECTED_CORE_DAEMON_LABELS or label.startswith("com.redwood."):
+        raise AssertionError(f"refusing to disable protected core daemon {label}")
+
+    orig_ms = orig.get("MachServices")
+    orig_ms_count = len(orig_ms) if isinstance(orig_ms, dict) else 0
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in (
+        "MachServices",
+        "KeepAlive",
+        "LaunchEvents",
+        "PublishesEvents",
+        "BackgroundTasks",
+        "AppIntents",
+        "StartInterval",
+        "StartCalendarInterval",
+    ):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    patched["Disabled"] = True
+    patched["RunAtLoad"] = False
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == label
+    assert check["Disabled"] is True
+    assert check["RunAtLoad"] is False
+    for k in ("MachServices", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        assert k not in check
+
+    return out, {
+        "label": label,
+        "policy": "disabled",
+        "disabled": True,
+        "run_at_load": False,
+        "removed_keys": removed_keys,
+        "mach_services_removed": orig_ms_count,
+    }
+
+
+def patch_searchd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize com.apple.searchd.plist: preserve foreground Spotlight, strip charging background endpoint."""
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.searchd":
+        raise ValueError("input plist is not com.apple.searchd")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.searchd.plist missing MachServices")
+    missing_req = [s for s in SEARCHD_REQUIRED_MACH_SERVICES if s not in orig_ms]
+    if missing_req:
+        raise ValueError(f"com.apple.searchd.plist missing required Spotlight MachServices: {missing_req}")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("Disabled", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    kept_ms = {svc: val for svc, val in orig_ms.items() if svc not in SEARCHD_STRIP_MACH_SERVICES}
+    dropped_ms = sorted(svc for svc in orig_ms if svc in SEARCHD_STRIP_MACH_SERVICES)
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = STORM_DAEMON_THROTTLE_SECS
+    patched["ExitTimeOut"] = STORM_DAEMON_EXIT_TIMEOUT_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.searchd"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == STORM_DAEMON_THROTTLE_SECS
+    assert check["ExitTimeOut"] == STORM_DAEMON_EXIT_TIMEOUT_SECS
+    for req in SEARCHD_REQUIRED_MACH_SERVICES:
+        assert req in check["MachServices"], f"missing required Spotlight MachService {req}"
+    for dropped in SEARCHD_STRIP_MACH_SERVICES:
+        assert dropped not in check["MachServices"]
+
+    return out, {
+        "label": check["Label"],
+        "policy": "on-demand",
+        "run_at_load": False,
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "dropped_services": dropped_ms,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
+
+
+def patch_dasd_plist(raw_bytes: bytes, mode: str = "throttle") -> tuple[bytes, dict[str, Any]]:
+    """Harden com.apple.dasd.plist without breaking App Store / nsurlsessiond scheduling.
+
+    Modes:
+      - "throttle" (default): preserves BOTH com.apple.duetactivityscheduler and
+        com.apple.dasd.end-prewarm MachServices, demotes ProcessType Interactive -> Background,
+        enforces Nice=10 + LowPriorityIO/LowPriorityBackgroundIO, strips PublishesEvents
+        (com.apple.bg.system.task) so dasd cannot cold-spawn charging maintenance tasks via
+        launchd event streams, and sets RunAtLoad=False / ThrottleInterval=60 / ExitTimeOut=5.
+      - "stock": leaves com.apple.dasd.plist unmodified (instant rollback).
+      - "disable": explicit A/B opt-in double-barrier disable (not recommended as default).
+    """
+    if mode not in ("throttle", "stock", "disable"):
+        raise ValueError(f"unsupported dasd mode: {mode!r}")
+
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.dasd":
+        raise ValueError("input plist is not com.apple.dasd")
+
+    orig_ms = orig.get("MachServices")
+    if mode == "stock":
+        return raw_bytes, {
+            "label": "com.apple.dasd",
+            "mode": "stock",
+            "mach_services_kept": len(orig_ms) if isinstance(orig_ms, dict) else 0,
+        }
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    if mode == "disable":
+        for k in ("MachServices", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+            if k in patched:
+                patched.pop(k, None)
+                removed_keys.append(k)
+        patched["Disabled"] = True
+        patched["RunAtLoad"] = False
+        patched["StandardOutPath"] = "/dev/null"
+        patched["StandardErrorPath"] = "/dev/null"
+        out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+        check = plistlib.loads(out)
+        assert check["Disabled"] is True and "MachServices" not in check
+        return out, {
+            "label": "com.apple.dasd",
+            "mode": "disable",
+            "disabled": True,
+            "removed_keys": removed_keys,
+            "mach_services_kept": 0,
+        }
+
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.dasd.plist missing MachServices")
+    missing_req = [s for s in DASD_REQUIRED_MACH_SERVICES if s not in orig_ms]
+    if missing_req:
+        raise ValueError(f"com.apple.dasd.plist missing required MachServices: {missing_req}")
+
+    for k in ("Disabled", "KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    patched["ProcessType"] = "Background"
+    patched["Nice"] = 10
+    patched["LowPriorityIO"] = True
+    patched["LowPriorityBackgroundIO"] = True
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = STORM_DAEMON_THROTTLE_SECS
+    patched["ExitTimeOut"] = STORM_DAEMON_EXIT_TIMEOUT_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.dasd"
+    assert check.get("Disabled") is not True
+    assert check["ProcessType"] == "Background"
+    assert check["Nice"] == 10
+    assert check["LowPriorityIO"] is True
+    assert check["LowPriorityBackgroundIO"] is True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == STORM_DAEMON_THROTTLE_SECS
+    assert check["ExitTimeOut"] == STORM_DAEMON_EXIT_TIMEOUT_SECS
+    for k in ("KeepAlive", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        assert k not in check
+    for req in DASD_REQUIRED_MACH_SERVICES:
+        assert req in check["MachServices"], f"missing required dasd MachService {req}"
+
+    return out, {
+        "label": check["Label"],
+        "mode": "throttle",
+        "process_type": check["ProcessType"],
+        "nice": check["Nice"],
+        "low_priority_io": check["LowPriorityIO"],
+        "run_at_load": False,
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "mach_services_kept": len(check["MachServices"]),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
 
 
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
@@ -1010,6 +1335,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     keepalive_daemons: list[str] = []
     run_at_load_daemons: list[str] = []
     respawn_risks: list[dict[str, Any]] = []
+    disabled_daemons: list[str] = []
     plist_count = 0
 
     for p in sorted(ld_dir.glob("*.plist")):
@@ -1025,6 +1351,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
         plist_count += 1
         label = str(d.get("Label") or p.stem)
         if d.get("Disabled") is True:
+            disabled_daemons.append(label)
             continue
         if d.get("RunAtLoad") is True:
             run_at_load_daemons.append(label)
@@ -1087,6 +1414,26 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "ThrottleInterval": d.get("ThrottleInterval", 10),
                     "mach_services": sorted(ms_dict.keys()),
                 })
+        elif label == "com.apple.dasd":
+            if d.get("ProcessType") == "Interactive" or d.get("PublishesEvents") or d.get("KeepAlive"):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "dasd_interactive_or_bg_task_storm_risk",
+                    "ProcessType": d.get("ProcessType"),
+                    "PublishesEvents": d.get("PublishesEvents"),
+                    "KeepAlive": d.get("KeepAlive"),
+                })
+        elif label == "com.apple.searchd":
+            ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            bad_bg = [s for s in ms_dict if s in SEARCHD_STRIP_MACH_SERVICES]
+            if bad_bg or d.get("RunAtLoad") is True or d.get("KeepAlive") or d.get("LaunchEvents"):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "searchd_background_wakeup_risk",
+                    "background_services": bad_bg,
+                    "RunAtLoad": d.get("RunAtLoad"),
+                    "KeepAlive": d.get("KeepAlive"),
+                })
         elif label in V29_FORBIDDEN_DAEMON_LABELS:
             respawn_risks.append({
                 "label": label,
@@ -1100,11 +1447,17 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     all_overlaps = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
     # Stock iOS plists legitimately share system-app MachServices across boot shells
     # (SpringBoard / ClarityBoard / checkerboard / devicerecoveryassistant).
-    # Strictly forbid ANY collision involving com.apple.bluetoothd, com.apple.sharingd,
-    # com.apple.corespotlightservice, or com.redwood.* (incl. xpc-sink)!
+    # Strictly forbid ANY collision involving guarded system daemons or com.redwood.* (incl. xpc-sink)!
     def _is_guarded_owner(label: str) -> bool:
         return (
-            label in ("com.apple.bluetoothd", "com.apple.sharingd", "com.apple.corespotlightservice", "com.apple.akd")
+            label in (
+                "com.apple.bluetoothd",
+                "com.apple.sharingd",
+                "com.apple.corespotlightservice",
+                "com.apple.akd",
+                "com.apple.searchd",
+                "com.apple.dasd",
+            )
             or label.startswith("com.redwood.")
         )
 
@@ -1116,6 +1469,8 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     stock_overlaps_count = len(all_overlaps) - len(collisions)
     return {
         "plist_count": plist_count,
+        "disabled_count": len(disabled_daemons),
+        "cloudkit_storm_disabled": sorted(lbl for lbl in disabled_daemons if lbl in CLOUDKIT_STORM_DISABLE_LABELS),
         "run_at_load_count": len(run_at_load_daemons),
         "keepalive_count": len(keepalive_daemons),
         "mach_services_total": len(mach_owners),
@@ -1129,14 +1484,30 @@ def apply_to_launch_daemons_dir(
     ld_dir: Path,
     bt_mode: str = "on-demand",
     dry_run: bool = False,
+    cloudkit_storm_mode: str = "disable",
+    dasd_mode: str = "throttle",
+    searchd_mode: str = "on-demand",
 ) -> dict[str, Any]:
-    """Apply LaunchDaemons (bluetoothd, sharingd) and Jetsam V53 optimizations to a staged directory."""
+    """Apply LaunchDaemons (bluetoothd, sharingd, CloudKit storm v56, dasd, searchd) and Jetsam V53 tuning."""
+    if cloudkit_storm_mode not in ("disable", "prune-only", "off"):
+        raise ValueError(f"unsupported cloudkit_storm_mode: {cloudkit_storm_mode!r}")
+    if searchd_mode not in ("on-demand", "off"):
+        raise ValueError(f"unsupported searchd_mode: {searchd_mode!r}")
+
     btd_path = ld_dir / "com.apple.bluetoothd.plist"
     sharingd_path = ld_dir / "com.apple.sharingd.plist"
     css_path = ld_dir / "com.apple.corespotlightservice.plist"
     homed_path = ld_dir / "com.apple.homed.plist"
+    dasd_path = ld_dir / "com.apple.dasd.plist"
+    searchd_path = ld_dir / "com.apple.searchd.plist"
     jetsam_path = ld_dir / "com.apple.jetsamproperties.V53.plist"
-    result: dict[str, Any] = {"ld_dir": str(ld_dir), "dry_run": dry_run}
+    result: dict[str, Any] = {
+        "ld_dir": str(ld_dir),
+        "dry_run": dry_run,
+        "cloudkit_storm_mode": cloudkit_storm_mode,
+        "dasd_mode": dasd_mode,
+        "searchd_mode": searchd_mode,
+    }
 
     if btd_path.is_file():
         new_btd, btd_rep = patch_bluetoothd_plist(btd_path.read_bytes(), mode=bt_mode)
@@ -1165,27 +1536,69 @@ def apply_to_launch_daemons_dir(
     else:
         result["corespotlightservice"] = {"skipped": "file_not_found"}
 
-    if homed_path.is_file():
+    disable_set = set(CLOUDKIT_STORM_DISABLE_FILES) if cloudkit_storm_mode == "disable" else set()
+
+    cloudkit_disabled: dict[str, Any] = {}
+    if cloudkit_storm_mode == "disable":
+        for fname in CLOUDKIT_STORM_DISABLE_FILES:
+            p = ld_dir / fname
+            if p.is_file():
+                new_b, rep = patch_disable_cloudkit_storm_plist(p.read_bytes())
+                if not dry_run:
+                    p.write_bytes(new_b)
+                    os.chmod(p, 0o644)
+                cloudkit_disabled[fname] = rep
+    result["cloudkit_storm_disabled"] = cloudkit_disabled
+
+    if "com.apple.homed.plist" in cloudkit_disabled:
+        result["homed"] = cloudkit_disabled["com.apple.homed.plist"]
+    elif cloudkit_storm_mode == "prune-only" and homed_path.is_file():
         new_hm, hm_rep = patch_homed_plist(homed_path.read_bytes())
         if not dry_run:
             homed_path.write_bytes(new_hm)
             os.chmod(homed_path, 0o644)
         result["homed"] = hm_rep
+    elif cloudkit_storm_mode == "off" and homed_path.is_file():
+        result["homed"] = {"skipped": "mode_off"}
     else:
         result["homed"] = {"skipped": "file_not_found"}
 
     aps_pruned: dict[str, Any] = {}
-    for fname in NONCORE_APS_PRUNE_FILES:
-        if fname == "com.apple.homed.plist":
-            continue
-        p = ld_dir / fname
-        if p.is_file():
-            new_b, rep = patch_strip_noncore_aps_plist(p.read_bytes())
-            if not dry_run:
-                p.write_bytes(new_b)
-                os.chmod(p, 0o644)
-            aps_pruned[fname] = rep
+    if cloudkit_storm_mode != "off":
+        for fname in NONCORE_APS_PRUNE_FILES:
+            if fname == "com.apple.homed.plist" or fname in disable_set:
+                continue
+            p = ld_dir / fname
+            if p.is_file():
+                raw = p.read_bytes()
+                if plistlib.loads(raw).get("Disabled") is True:
+                    continue
+                new_b, rep = patch_strip_noncore_aps_plist(raw)
+                if not dry_run:
+                    p.write_bytes(new_b)
+                    os.chmod(p, 0o644)
+                aps_pruned[fname] = rep
     result["noncore_aps_pruned"] = aps_pruned
+
+    if dasd_path.is_file():
+        new_dasd, dasd_rep = patch_dasd_plist(dasd_path.read_bytes(), mode=dasd_mode)
+        if not dry_run and dasd_mode != "stock":
+            dasd_path.write_bytes(new_dasd)
+            os.chmod(dasd_path, 0o644)
+        result["dasd"] = dasd_rep
+    else:
+        result["dasd"] = {"skipped": "file_not_found"}
+
+    if searchd_path.is_file() and searchd_mode == "on-demand":
+        new_sd2, sd2_rep = patch_searchd_plist(searchd_path.read_bytes())
+        if not dry_run:
+            searchd_path.write_bytes(new_sd2)
+            os.chmod(searchd_path, 0o644)
+        result["searchd"] = sd2_rep
+    elif searchd_path.is_file():
+        result["searchd"] = {"skipped": "mode_off"}
+    else:
+        result["searchd"] = {"skipped": "file_not_found"}
 
     if jetsam_path.is_file():
         new_jet, jet_rep = patch_jetsam_v53_plist(jetsam_path.read_bytes())
@@ -1203,13 +1616,31 @@ def apply_to_launch_daemons_dir(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="NX789J iOS 26.6.2 Wave-2 LaunchDaemons + Jetsam V53 optimizer")
+    ap = argparse.ArgumentParser(description="NX789J iOS 26.6.2 Wave-2..v56 LaunchDaemons + Jetsam V53 optimizer")
     ap.add_argument("--launch-daemons-dir", type=Path, required=True, help="Path to staged LaunchDaemons directory")
     ap.add_argument(
         "--bt-mode",
         choices=("on-demand", "keep-run-at-load"),
         default="on-demand",
         help="bluetoothd launch policy (default: on-demand, zero idle boot spawn)",
+    )
+    ap.add_argument(
+        "--cloudkit-storm-mode",
+        choices=("disable", "prune-only", "off"),
+        default="disable",
+        help="v56 CloudKit 4097 storm non-core daemon policy (default: disable; prune-only/off for rollback)",
+    )
+    ap.add_argument(
+        "--dasd-mode",
+        choices=("throttle", "stock", "disable"),
+        default="throttle",
+        help="v56 dasd policy (default: throttle Background+Nice=10+no bg.system.task, keeps MachServices)",
+    )
+    ap.add_argument(
+        "--searchd-mode",
+        choices=("on-demand", "off"),
+        default="on-demand",
+        help="v56 searchd policy (default: on-demand, keeps 7 foreground Spotlight services, strips .background)",
     )
     ap.add_argument("--dry-run", action="store_true", help="Validate and print planned diff without modifying files")
     ap.add_argument("--verify-only", action="store_true", help="Audit LaunchDaemons dir for collisions & respawn risks")
@@ -1224,7 +1655,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 1 if (rep["mach_collisions"] or rep["respawn_risks"]) else 0
 
-    rep = apply_to_launch_daemons_dir(args.launch_daemons_dir, bt_mode=args.bt_mode, dry_run=args.dry_run)
+    rep = apply_to_launch_daemons_dir(
+        args.launch_daemons_dir,
+        bt_mode=args.bt_mode,
+        dry_run=args.dry_run,
+        cloudkit_storm_mode=args.cloudkit_storm_mode,
+        dasd_mode=args.dasd_mode,
+        searchd_mode=args.searchd_mode,
+    )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0
 
