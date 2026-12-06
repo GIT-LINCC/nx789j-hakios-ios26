@@ -1388,12 +1388,34 @@ hook_ams_anisette_hdrs(id self, SEL _cmd, id req, id account, long type, id bag)
 	return orig_ams_anisette_hdrs(self, _cmd, req, account, type, bag);
 }
 
+/* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
+static void (*orig_ak_add_anisette_hdrs)(id, SEL);
+static void
+hook_ak_add_anisette_hdrs(id self, SEL _cmd)
+{
+	if (rw_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSDictionary *hdrs = rw_fetch_anisette_headers();
+		if (hdrs != nil) {
+			NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+			for (NSString *k in hdrs) {
+				id v = hdrs[k];
+				if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+					[mreq setValue:(NSString *)v forHTTPHeaderField:k];
+				}
+			}
+			return;
+		}
+	}
+	orig_ak_add_anisette_hdrs(self, _cmd);
+}
+
 static void
 install_anisette_hooks(void)
 {
 	static bool done_nat = false;
 	static bool done_apc = false;
 	static bool done_ams_ani = false;
+	static bool done_req_ani = false;
 
 	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
 		done_nat = true;
@@ -1424,6 +1446,13 @@ install_anisette_hooks(void)
 		cnt += rw_hook_method("AKAnisetteProvisioningController", "provisionWithCompletion:",
 		    false, (IMP)hook_apc_prov_comp, (IMP *)&orig_apc_prov_comp) ? 1 : 0;
 		rw_log("redwood_store[%s]: AKAnisetteProvisioningController opt-in relay armed (%d)\n", g_proc, cnt);
+	}
+	if (!done_req_ani && objc_getClass("AKAnisetteData") != Nil) {
+		if (rw_hook_method("NSMutableURLRequest", "ak_addAnisetteHeaders",
+		        false, (IMP)hook_ak_add_anisette_hdrs, (IMP *)&orig_ak_add_anisette_hdrs)) {
+			done_req_ani = true;
+			rw_log("redwood_store[%s]: NSMutableURLRequest ak_addAnisetteHeaders paired relay armed\n", g_proc);
+		}
 	}
 	if (!done_ams_ani && objc_getClass("AMSAnisette") != Nil) {
 		done_ams_ani = true;

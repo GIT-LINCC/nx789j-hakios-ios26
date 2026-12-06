@@ -49,6 +49,7 @@ def gate1_static_and_lf() -> None:
     assert "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in mtxt
     assert "AKNativeAnisetteService" in mtxt and "AKAnisetteProvisioningController" in mtxt
     assert "AMSAnisette" in mtxt and "RW_ANISETTE_URL_PATH" in mtxt
+    assert "ak_addAnisetteHeaders" in mtxt and "hook_ak_add_anisette_hdrs" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 

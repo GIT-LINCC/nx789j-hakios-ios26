@@ -1955,6 +1955,119 @@ bool hotd_rotate_oversized_log(const char *path, uint64_t max_bytes, uint64_t ke
     return ok;
 }
 
+/* ========================================================================== *
+ * v41 Boot-Time Bounded logd diagnostics tracev3 Retention Cap               *
+ * Runs ONCE in --patch-clocks-only BEFORE launchd starts logd so the 5.5 GiB *
+ * HFS+ /private/var partition never fills with hundreds of MiB of old logs.  *
+ * Keeps newest keep_count monotonic <hex>.tracev3 files; NEVER touches       *
+ * timesync/, uuidtext/, version.plist, or any symlink.                       *
+ * ========================================================================== */
+struct hotd_tracev3_stats {
+    uint32_t kept_files;
+    uint32_t pruned_files;
+    uint64_t freed_bytes;
+};
+
+static bool hotd_is_tracev3_name(const char *name)
+{
+    if (name == NULL) return false;
+    size_t len = strlen(name);
+    if (len < 16u || len > 40u) return false;
+    if (strcmp(name + (len - 8u), ".tracev3") != 0) return false;
+    size_t hlen = len - 8u;
+    for (size_t i = 0; i < hlen; i++) {
+        char c = name[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+#ifdef HOTD_HOST_TEST
+void hotd_prune_tracev3_dir(const char *dir_path, uint32_t keep_count, struct hotd_tracev3_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_tracev3_dir(const char *dir_path, uint32_t keep_count, struct hotd_tracev3_stats *stats_out)
+{
+    struct hotd_tracev3_stats st;
+    memset(&st, 0, sizeof(st));
+    if (dir_path == NULL || dir_path[0] == '\0' || keep_count == 0u) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(dir_path, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct tv3_ent {
+        char     name[48];
+        uint64_t size;
+    };
+    const uint32_t max_ents = 512u;
+    struct tv3_ent *ents = (struct tv3_ent *)calloc(max_ents, sizeof(*ents));
+    if (ents == NULL) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    uint32_t count = 0u;
+    DIR *d = opendir(dir_path);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < max_ents) {
+            if (!hotd_is_tracev3_name(de->d_name)) continue;
+            if (strlen(de->d_name) >= sizeof(ents[0].name)) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISREG(est.st_mode)) continue;
+            snprintf(ents[count].name, sizeof(ents[count].name), "%s", de->d_name);
+            ents[count].size = est.st_size > 0 ? (uint64_t)est.st_size : 0ULL;
+            count++;
+        }
+        closedir(d);
+    }
+
+    /* Sort descending by (strlen, strcmp) so highest sequence numbers come first */
+    for (uint32_t i = 1u; i < count; i++) {
+        struct tv3_ent key = ents[i];
+        size_t klen = strlen(key.name);
+        uint32_t j = i;
+        while (j > 0u) {
+            size_t plen = strlen(ents[j - 1u].name);
+            bool newer = (klen > plen) || (klen == plen && strcmp(key.name, ents[j - 1u].name) > 0);
+            if (!newer) break;
+            ents[j] = ents[j - 1u];
+            j--;
+        }
+        ents[j] = key;
+    }
+
+    st.kept_files = count < keep_count ? count : keep_count;
+    char target[512];
+    for (uint32_t i = keep_count; i < count; i++) {
+        int tn = snprintf(target, sizeof(target), "%s/%s", dir_path, ents[i].name);
+        if (tn <= 0 || (size_t)tn >= sizeof(target)) continue;
+        if (unlink(target) == 0) {
+            st.pruned_files++;
+            st.freed_bytes += ents[i].size;
+        }
+    }
+
+    free(ents);
+    if (st.pruned_files > 0u) {
+        klog("hotd: tracev3-gc dir=%s kept=%u pruned=%u freed=%llu KiB\n",
+            dir_path, st.kept_files, st.pruned_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
 #ifndef HOTD_HOST_TEST
 int main(int argc, char **argv)
 {
@@ -1978,9 +2091,12 @@ int main(int argc, char **argv)
         } else {
             klog("hotd: audio-clock[pre-launchd] incomplete; deferring swift-clock sentinel to daemon\n");
         }
-        /* Reclaim stale GPU runtime-* shader caches & cap oversized sapd.log before launchd starts */
+        /* Reclaim stale GPU runtime-* shader caches, cap sapd.log & bound logd tracev3 before launchd */
         hotd_prune_stale_gpu_caches("/private/var/mobile/Library/Caches", NULL);
         (void)hotd_rotate_oversized_log("/private/var/sapd.log", 2ULL * 1024ULL * 1024ULL, 64ULL * 1024ULL);
+        hotd_prune_tracev3_dir("/private/var/db/diagnostics/Persist", 4u, NULL);
+        hotd_prune_tracev3_dir("/private/var/db/diagnostics/Special", 8u, NULL);
+        hotd_prune_tracev3_dir("/private/var/db/diagnostics/Signpost", 4u, NULL);
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);

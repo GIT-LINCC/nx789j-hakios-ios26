@@ -199,6 +199,38 @@ int main(void) {
     /* Already rotated -> idempotent no-op */
     assert(hotd_rotate_oversized_log(big_log, 16384ULL, 4096ULL) == false);
 
+    /* Pass 5: v41 Bounded diagnostics tracev3 pruning (highest-seq kept, non-hex & symlink untouched) */
+    char diag_p[320];
+    snprintf(diag_p, sizeof(diag_p), "%s/Persist", base);
+    mkdir_p(diag_p);
+    char tv[384];
+    for (int seq = 0x170; seq <= 0x176; seq++) {
+        snprintf(tv, sizeof(tv), "%s/%016x.tracev3", diag_p, seq);
+        write_dummy(tv, 4096, 1700001000 + seq);
+    }
+    char non_hex[384], non_tv3[384], sym_tv3[384];
+    snprintf(non_hex, sizeof(non_hex), "%s/nothex_keep_0001.tracev3", diag_p);
+    snprintf(non_tv3, sizeof(non_tv3), "%s/version.plist", diag_p);
+    snprintf(sym_tv3, sizeof(sym_tv3), "%s/0000000000000100.tracev3", diag_p);
+    write_dummy(non_hex, 512, 1700000500);
+    write_dummy(non_tv3, 256, 1700000500);
+    assert(symlink(victim_file, sym_tv3) == 0);
+
+    struct hotd_tracev3_stats tst;
+    hotd_prune_tracev3_dir(diag_p, 3u, &tst);
+    /* 7 real files -> keep 0x176, 0x175, 0x174; prune 0x170..0x173 (4 files * 4096 = 16384 B) */
+    assert(tst.kept_files == 3u && tst.pruned_files == 4u && tst.freed_bytes == 16384ULL);
+    snprintf(tv, sizeof(tv), "%s/0000000000000176.tracev3", diag_p); assert(exists_lstat(tv));
+    snprintf(tv, sizeof(tv), "%s/0000000000000175.tracev3", diag_p); assert(exists_lstat(tv));
+    snprintf(tv, sizeof(tv), "%s/0000000000000174.tracev3", diag_p); assert(exists_lstat(tv));
+    snprintf(tv, sizeof(tv), "%s/0000000000000173.tracev3", diag_p); assert(!exists_lstat(tv));
+    snprintf(tv, sizeof(tv), "%s/0000000000000170.tracev3", diag_p); assert(!exists_lstat(tv));
+    assert(exists_lstat(non_hex) && exists_lstat(non_tv3));
+    assert(exists_lstat(sym_tv3) && exists_lstat(victim_file));
+    /* Idempotent second pass */
+    hotd_prune_tracev3_dir(diag_p, 3u, &tst);
+    assert(tst.kept_files == 3u && tst.pruned_files == 0u && tst.freed_bytes == 0ULL);
+
     /* Cleanup temp test root */
     (void)hotd_rm_tree_safe(base, 0, NULL, NULL, NULL);
     printf("HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS\n");
