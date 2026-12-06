@@ -32,6 +32,7 @@ Gates:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -3396,6 +3397,126 @@ test_v58_wave8_ul_batch_and_volte_imm(void)
 	printf("  [PASS] Suite S: v58-wave8 pdp_ip0 multi-TRE UL CH_DOORBELL coalescing, zero-batch VoLTE/<128B & C->Py live stats E2E\n");
 }
 
+static void
+test_v58_wave9_timeseries_telemetry_e2e(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct v23_wake_ctx tx_wc;
+	struct v23_wake_ctx rx_wc;
+	static uint8_t s_ul_pkts[8][1400];
+	char sbuf[512];
+
+	hakios_ipa_reset_for_test();
+	emu_init(e, 0u);
+	e->now_ms_val = 40000ULL;
+	memset(&tx_wc, 0, sizeof(tx_wc));
+	memset(&rx_wc, 0, sizeof(rx_wc));
+	build_ops(&ops);
+
+	assert(hakios_ipa_init(&ops, e) == 0);
+	hakios_ipa_set_rx_cb(emu_rx_cb, e);
+	hakios_ipa_set_tx_wake_cb(v23_rx_irq_wake_cb, &tx_wc);
+	hakios_ipa_set_rx_irq_wake_cb(v23_rx_irq_wake_cb, &rx_wc);
+	assert(hakios_ipa_hw_start() == 0);
+
+	hakios_ipa_on_mpss_qmi_server(0u, 99u, true);
+	uint8_t qmsg[64];
+	uint8_t rsp_tlvs[11] = {
+		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x12u, 0x01u, 0x00u, 0x00u,
+	};
+	size_t qlen = build_qmi_msg(qmsg, HAKIOS_QMI_CTRL_RSP, 1u,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp_tlvs, sizeof(rsp_tlvs));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qmsg, qlen) == 0);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+
+	const uint8_t *ptrs[8];
+	size_t lens[8];
+	for (uint32_t i = 0u; i < 8u; i++) {
+		make_ipv4_udp(s_ul_pkts[i], sizeof(s_ul_pkts[i]), (uint8_t)(0x60u + i));
+		ptrs[i] = s_ul_pkts[i];
+		lens[i] = sizeof(s_ul_pkts[i]);
+	}
+
+	uint8_t ip4[64], sip6[80], rtp6[80];
+	make_ipv4_udp(ip4, sizeof(ip4), 0x51u);
+	make_ipv6_udp_ports(sip6, sizeof(sip6), 5060u, 5060u, 0x52u);
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 20000u, 20002u, 0x53u);
+
+	uint8_t agg2[256], agg4[512], qsip[128], qrtp[128];
+	size_t a2off = 0u, a4off = 0u, qsipl = 0u, qrtpl = 0u;
+	for (uint32_t k = 0u; k < 2u; k++) {
+		size_t fl = 0u;
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, ip4, sizeof(ip4),
+		    agg2 + a2off, sizeof(agg2) - a2off, &fl) == 0);
+		a2off += fl;
+	}
+	for (uint32_t k = 0u; k < 4u; k++) {
+		size_t fl = 0u;
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, ip4, sizeof(ip4),
+		    agg4 + a4off, sizeof(agg4) - a4off, &fl) == 0);
+		a4off += fl;
+	}
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, sip6, sizeof(sip6), qsip, sizeof(qsip), &qsipl) == 0);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6), qrtp, sizeof(qrtp), &qrtpl) == 0);
+
+	/* Sample 0 (t=40000ms): baseline idle pdp_ip0 traffic, 0 pdp_ip1 yet */
+	assert(hakios_ipa_data_send(1u, s_ul_pkts[0], 1400u) == 0);
+	emu_inject_modem_rx(e, agg2, a2off);
+	assert(hakios_ipa_poll() == 2u);
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	printf("LIVE_IPA_SERIES_SAMPLE: %s\n", sbuf);
+
+	/* Sample 1 (t=40500ms): 8-pkt 5G UL bulk burst + 4-pkt RX agg */
+	e->now_ms_val = 40500ULL;
+	uint32_t sent = 0u;
+	assert(ipa_data_send_batch_host(1u, ptrs, lens, 8u, &sent) == 0 && sent == 8u);
+	emu_inject_modem_rx(e, agg4, a4off);
+	assert(hakios_ipa_poll() == 9u);
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	printf("LIVE_IPA_SERIES_SAMPLE: %s\n", sbuf);
+
+	/* Sample 2 (t=50000ms): dark-screen SIP INVITE wake (+3ms lat) + 1 VoLTE TX + 8-pkt 5G UL */
+	e->now_ms_val = 50000ULL;
+	assert(hakios_ipa_gsi_irq_arm());
+	emu_inject_modem_rx(e, qsip, qsipl);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	assert(hakios_ipa_gsi_irq_disarm());
+	e->now_ms_val = 50003ULL;
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.pdp1_wake_sig_cnt == 1u && g_ipa.pdp1_wake_lat_max_ms == 3u);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(ipa_data_send_batch_host(1u, ptrs, lens, 8u, &sent) == 0 && sent == 8u);
+	assert(hakios_ipa_poll() == 9u);
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	printf("LIVE_IPA_SERIES_SAMPLE: %s\n", sbuf);
+
+	/* Sample 3 (t=50023..50043ms): steady VoLTE 20ms RTP (g60==0) + 2 VoLTE TX + 8-pkt 5G UL */
+	e->now_ms_val = 50023ULL;
+	emu_inject_modem_rx(e, qrtp, qrtpl);
+	assert(hakios_ipa_poll() == 1u);
+	e->now_ms_val = 50043ULL;
+	emu_inject_modem_rx(e, qrtp, qrtpl);
+	assert(hakios_ipa_poll() == 1u);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(ipa_data_send_batch_host(1u, ptrs, lens, 8u, &sent) == 0 && sent == 8u);
+	assert(hakios_ipa_poll() == 10u);
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w8(ub=3/21/8,vi=3)") != NULL);
+	printf("LIVE_IPA_SERIES_SAMPLE: %s\n", sbuf);
+
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	hakios_ipa_set_tx_wake_cb(NULL, NULL);
+	hakios_ipa_set_rx_irq_wake_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite T: v58-wave9 4-stage monotonic 5G UL + dark-wake SIP + steady VoLTE C->Py time-series E2E\n");
+}
+
 int
 main(void)
 {
@@ -3416,6 +3537,7 @@ main(void)
 	test_v58_wave6_throughput_mbuf_coalesce_and_quiesce();
 	test_v58_wave7_batch_volte_wake_and_qmap_fc();
 	test_v58_wave8_ul_batch_and_volte_imm();
+	test_v58_wave9_timeseries_telemetry_e2e();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -3900,7 +4022,7 @@ def run_dsds_bb_asan_tests() -> None:
             raise AssertionError(f"DSDS host ASan+UBSan run failed (rc={run.returncode})")
 
 
-def run_asan_ubsan_tests() -> str | None:
+def run_asan_ubsan_tests() -> tuple[str | None, list[str]]:
     print("[3/5] Compiling & running M4 ASan + LSan + UBSan host model tests...")
     clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
     assert clang is not None, "no host C compiler found"
@@ -3932,21 +4054,26 @@ def run_asan_ubsan_tests() -> str | None:
             print("HOST RUN STDERR:\n" + run.stderr)
             raise AssertionError(f"M4 host ASan+UBSan run failed (rc={run.returncode})")
         live_sample: str | None = None
+        series_samples: list[str] = []
         for ln in run.stdout.splitlines():
             if ln.startswith("LIVE_IPA_STATS_SAMPLE: "):
                 live_sample = ln.split("LIVE_IPA_STATS_SAMPLE: ", 1)[1].strip()
+            elif ln.startswith("LIVE_IPA_SERIES_SAMPLE: "):
+                series_samples.append(ln.split("LIVE_IPA_SERIES_SAMPLE: ", 1)[1].strip())
         assert live_sample is not None, "Suite S did not emit LIVE_IPA_STATS_SAMPLE"
-        return live_sample
+        assert len(series_samples) == 4, f"Suite T expected 4 LIVE_IPA_SERIES_SAMPLE lines, got {len(series_samples)}"
+        return live_sample, series_samples
 
 
-def run_verify_live_e2e_tests(live_ipa_sample: str | None) -> None:
-    print("[3c/5] Running Wave 8 verify_baseband_live.py offline fixtures & C->Py E2E telemetry verification...")
+def run_verify_live_e2e_tests(live_ipa_sample: str | None, series_samples: list[str]) -> None:
+    print("[3c/5] Running Wave 8/9 verify_baseband_live.py fixtures, time-series E2E, readonly guard & HTML/MD reports...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
+    # 1. Offline fixtures (9 single + 6 series = 15/15)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -3955,8 +4082,19 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None) -> None:
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 9 and fx_obj["matched"] == 9
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 15 and fx_obj["matched"] == 15
+    assert fx_obj["single_total"] == 9 and fx_obj["series_total"] == 6
 
+    fx_s = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx_s.returncode == 0
+    fx_sobj = json.loads(fx_s.stdout)
+    assert fx_sobj["status"] == "PASS" and fx_sobj["total"] == 6 and fx_sobj["matched"] == 6
+
+    # 2. Wave 8 single-snapshot C->Py E2E
     assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
     e2e = subprocess.run(
         [
@@ -3981,7 +4119,138 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None) -> None:
     assert e2e_obj["ipa"]["w8"]["ul_max_batch"] == 8
     assert e2e_obj["ipa"]["w8"]["volte_imm"] == 4
 
-    # Fail-closed zero-PII guard test on real C telemetry output
+    # 3. Wave 9 4-stage real C->Py time-series E2E + offline HTML/MD report generation
+    assert len(series_samples) == 4, "missing 4 Suite T series samples"
+    series_stdin = "\n".join(f"hw.nx789j_ipa_stats: {ln}" for ln in series_samples) + "\n"
+    with tempfile.TemporaryDirectory(prefix="bb_live_rep_") as td:
+        td_p = Path(td)
+        rep_html = td_p / "baseband_morning_report.html"
+        rep_md = td_p / "baseband_morning_report.md"
+        for prof in ("bulk-5g-upload", "volte-active", "dark-wake-volte"):
+            cmd = [
+                sys.executable,
+                str(VERIFY_LIVE_PY),
+                "--series-stdin",
+                "--ipa-only",
+                "--interval-ms",
+                "500",
+                "--expect-profile",
+                prof,
+                "--json",
+            ]
+            if prof == "bulk-5g-upload":
+                cmd.extend(["--report-html", str(rep_html), "--report-md", str(rep_md)])
+            srun = subprocess.run(cmd, input=series_stdin, capture_output=True, text=True)
+            assert srun.returncode == 0, f"C->Py series E2E ({prof}) failed (rc={srun.returncode}): {srun.stdout}\n{srun.stderr}"
+            sobj = json.loads(srun.stdout)
+            assert sobj["schema"] == "nx789j.baseband.series.v1"
+            assert sobj["status"] == "PASS" and sobj["sample_count"] == 4
+            assert sobj["monotonic_ok"] is True and sobj["volte_jitter_ok"] is True
+            assert sobj["gsi_irq_clean"] is True and sobj["zero_pii_ok"] is True
+            assert sobj["summary"]["total_delta_ul_batches"] == 3
+            assert sobj["summary"]["total_delta_ul_db_saved"] == 21
+            assert sobj["summary"]["total_delta_volte_imm"] == 3
+            assert sobj["summary"]["max_pdp1_wake_lat_ms"] == 3
+            assert sobj["summary"]["max_pdp1_gap_ms"] == 20
+
+        # Validate generated offline HTML5 dashboard & Markdown report (pure LF, inline SVG, zero external deps/JS)
+        html_raw = rep_html.read_bytes()
+        md_raw = rep_md.read_bytes()
+        assert b"\r" not in html_raw, "CR found in generated HTML report"
+        assert b"\r" not in md_raw, "CR found in generated Markdown report"
+        html_txt = html_raw.decode("utf-8")
+        md_txt = md_raw.decode("utf-8")
+        assert "<!DOCTYPE html>" in html_txt and "<svg " in html_txt and "<polyline " in html_txt
+        assert "nx789j.baseband.series.v1" in html_txt
+        assert "<script" not in html_txt.lower(), "forbidden <script> tag in offline HTML report"
+        assert "http://" not in html_txt and "https://" not in html_txt, "external URL found in offline HTML report"
+        assert "# NX789J Baseband Verification Report (`PASS`)" in md_txt and "| S3 |" in md_txt
+
+        # 4. Fail-closed counter regression on reversed real C samples [S3, S0]
+        rev_stdin = f"hw.nx789j_ipa_stats: {series_samples[3]}\nhw.nx789j_ipa_stats: {series_samples[0]}\n"
+        rev_run = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--ipa-only", "--json"],
+            input=rev_stdin,
+            capture_output=True,
+            text=True,
+        )
+        assert rev_run.returncode == 2
+        rev_obj = json.loads(rev_run.stdout)
+        assert rev_obj["status"] == "FAIL" and rev_obj["monotonic_ok"] is False
+
+        # 5. Direct Python API checks: readonly command guard, mock --com7-series & strict XSS escaping
+        spec = importlib.util.spec_from_file_location("verify_baseband_live_mod", str(VERIFY_LIVE_PY))
+        assert spec is not None and spec.loader is not None
+        vmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vmod)
+
+        vmod.assert_readonly_command(vmod.READONLY_SYSCTL_CMD)
+        vmod.assert_readonly_command("sysctl hw.nx789j_ipa_stats")
+        for bad_cmd in (
+            "sysctl -w hw.nx789j_ipa_ul_batch=0",
+            "sysctl hw.nx789j_ipa_stats; reboot",
+            "dd if=/dev/zero of=/dev/block/sdf bs=4096 count=1",
+            "killall CommCenter",
+            "sysctl hw.unknown_write_key",
+            "sysctl hw.nx789j_ipa_stats > /tmp/x",
+        ):
+            rejected = False
+            try:
+                vmod.assert_readonly_command(bad_cmd)
+            except ValueError:
+                rejected = True
+            assert rejected, f"readonly guard failed to reject dangerous command: {bad_cmd}"
+
+        # Mock --com7-series transport capture (zero real COM7 access)
+        mock_cmds: list[str] = []
+        mock_qmi = vmod._base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)")
+
+        def fake_runner(_port: str, _hot: str, cmd_str: str) -> tuple[int, str, str]:
+            idx = len(mock_cmds)
+            mock_cmds.append(cmd_str)
+            out = (
+                f"hw.nx789j_bb_qmi_stats: {mock_qmi}\n"
+                f"hw.nx789j_ipa_stats: {series_samples[idx]}\n"
+            )
+            return 0, out, ""
+
+        mock_html = td_p / "mock_com7_series.html"
+        m_rc = vmod.collect_com7_series(
+            "COM7_MOCK",
+            "tools/hot.py",
+            4,
+            500,
+            "bulk-5g-upload",
+            False,
+            True,
+            mock_html,
+            None,
+            runner=fake_runner,
+            sleeper=lambda _s: None,
+        )
+        assert m_rc == 0 and len(mock_cmds) == 4 and all(c == vmod.READONLY_SYSCTL_CMD for c in mock_cmds)
+        assert mock_html.is_file() and b"\r" not in mock_html.read_bytes()
+
+        # Strict XSS escaping check in render_report_html()
+        xss_html = vmod.render_report_html(
+            {
+                "schema": vmod.VERIFY_SCHEMA,
+                "status": "FAIL",
+                "profile": '<script>alert("xss")</script>',
+                "readonly": True,
+                "lun5_touched": False,
+                "zero_pii_ok": True,
+                "errors": ['<img src=x onerror="alert(1)">'],
+                "warnings": [],
+                "ipa": {},
+                "qmi": {},
+            }
+        )
+        assert "<script>" not in xss_html and "<img " not in xss_html
+        assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_html
+        assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in xss_html
+
+    # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
         input=f"hw.nx789j_ipa_stats: {live_ipa_sample} imsi=460011234567890\n",
@@ -3991,7 +4260,10 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None) -> None:
     assert pii_neg.returncode == 2, f"expected fail-closed rc=2 on PII injection, got {pii_neg.returncode}"
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
-    print("  PASS: verify_baseband_live.py (py_compile OK, 9/9 offline fixtures, C->Py bulk-5g-upload E2E PASS, PII fail-closed PASS)")
+    print(
+        "  PASS: verify_baseband_live.py (py_compile OK, 15/15 offline fixtures, C->Py 4-stage series E2E PASS, "
+        "mock --com7-series PASS, readonly guard 6/6 rejected, offline HTML/MD pure-LF+SVG+XSS PASS, PII fail-closed PASS)"
+    )
 
 
 def resolve_xnu_obj() -> Path | None:
@@ -4128,9 +4400,9 @@ def print_digests() -> None:
 def main() -> int:
     check_pure_lf()
     check_static_invariants()
-    live_ipa_sample = run_asan_ubsan_tests()
+    live_ipa_sample, series_samples = run_asan_ubsan_tests()
     run_dsds_bb_asan_tests()
-    run_verify_live_e2e_tests(live_ipa_sample)
+    run_verify_live_e2e_tests(live_ipa_sample, series_samples)
     check_xnu_shadow_compile()
     print_digests()
     print("\nALL 5/5 IPA V5.5 M4 HOST & XNU VERIFICATION GATES PASSED!")

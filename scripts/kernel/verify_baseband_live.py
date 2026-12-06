@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write readonly live & offline acceptance verifier for NX789J Cellular Baseband (Wave 6-8).
+"""Zero-write readonly live, time-series & offline acceptance verifier for NX789J Cellular Baseband (Wave 6-9).
 
 Strictly READ-ONLY: NEVER writes any sysctl, NEVER touches LUN 5 (/dev/block/sdf),
 boot_b/vendor_boot_b, or flashes/reboots the device. Zero PII (enforces strict
@@ -9,30 +9,54 @@ Validates:
   - hw.nx789j_bb_qmi_stats: svc(...), ms(...), ims(...), a1pt(...), dsds(...), wk(...)
   - hw.nx789j_ipa_stats: en/st/ver/qmap/smmu/qmi/tx/rx/pdp/pdp1/gsi_irq/pdp1_gap/w6/w7/w8
   - Optional hw.nx789j_bb_stats & runtime policy sysctls (dsds_policy, irq_coalesce, ul_batch)
+  - Multi-sample time-series invariants (nx789j.baseband.series.v1):
+    * Per-sample full validation & zero-PII guard
+    * Monotonic IPA & QMI counters (zero regression)
+    * VoLTE pdp_ip1 zero new >60 ms jitter gaps
+    * DSDS 0x004B stability under constant SIM mask (anti-thrash)
+    * Zero GSI IRQ storm / error-log across all samples
+  - Zero-dependency offline HTML (--report-html) & Markdown (--report-md) morning diagnostic
+    dashboards with inline SVG charts, strict html.escape XSS safety & pure LF.
 
 Modes:
-  --offline-fixture <all|healthy-single-sim|healthy-dual-sim|volte-active|bulk-5g-upload|
-                     qmap-fc-backpressure|dark-wake-volte|fail-storm-degraded|
-                     fail-pii-leak|fail-missing-w8>
+  --offline-fixture <all|single-all|series-all|<single-name>|<series-name>>
   --stdin [--expect-profile PROFILE] [--ipa-only] [--json]
+  --series PATH | --series-stdin [--interval-ms MS] [--expect-profile PROFILE] [--ipa-only] [--json]
   --qmi-stats-file PATH --ipa-stats-file PATH [--bb-stats-file PATH] [--expect-profile PROFILE]
   --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE] [--json]
+  --com7-series N [--com7 COM7] [--interval-ms MS] [--hot-py PATH] [--expect-profile PROFILE] [--json]
+  [--report-html PATH] [--report-md PATH]
 
 Exit codes:
   0 = PASS (all invariants & requested profile satisfied)
-  2 = FAIL (schema, safety, zero-PII, or profile invariant violation)
+  2 = FAIL (schema, safety, zero-PII, series, or profile invariant violation)
 """
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
+import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 VERIFY_SCHEMA = "nx789j.baseband.verify.v1"
+SERIES_SCHEMA = "nx789j.baseband.series.v1"
+
+ALLOWED_SYSCTL_KEYS = frozenset(
+    {
+        "hw.nx789j_bb_stats",
+        "hw.nx789j_bb_qmi_stats",
+        "hw.nx789j_ipa_stats",
+        "hw.nx789j_bb_dsds_policy",
+        "hw.nx789j_ipa_irq_coalesce",
+        "hw.nx789j_ipa_ul_batch",
+    }
+)
 
 READONLY_SYSCTL_CMD = (
     "sysctl hw.nx789j_bb_stats hw.nx789j_bb_qmi_stats hw.nx789j_ipa_stats "
@@ -51,6 +75,76 @@ VALID_PROFILES = (
 
 PII_KEY_RE = re.compile(r"\b(?:imei|iccid|imsi|msisdn|subscriber_id)\s*=", re.IGNORECASE)
 PII_DIGITS_RE = re.compile(r"(?<![0-9A-Fa-fxX])(?:\d{15}|\d{19,20})(?![0-9A-Fa-f])")
+
+FORBIDDEN_CMD_META = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r", "=")
+FORBIDDEN_CMD_WORDS = frozenset(
+    {
+        "-w",
+        "dd",
+        "kill",
+        "killall",
+        "launchctl",
+        "reboot",
+        "halt",
+        "shutdown",
+        "nvram",
+        "rm",
+        "mv",
+        "cp",
+        "chmod",
+        "chown",
+        "touch",
+        "tee",
+        "lun5",
+        "sdf",
+        "modemst1",
+        "modemst2",
+        "fsg",
+        "fsc",
+    }
+)
+
+IPA_MONOTONIC_FIELDS: tuple[tuple[str, str], ...] = (
+    ("traffic", "tx_pkts"),
+    ("traffic", "tx_bytes"),
+    ("traffic", "rx_pkts"),
+    ("traffic", "rx_bytes"),
+    ("pdp1", "tx_pkts"),
+    ("pdp1", "rx_pkts"),
+    ("w6", "db_batched_saved"),
+    ("w7", "rx_batch_submits"),
+    ("w7", "rx_batch_multi"),
+    ("w8", "ul_batches"),
+    ("w8", "ul_db_saved"),
+    ("w8", "volte_imm"),
+)
+
+QMI_MONOTONIC_FIELDS: tuple[tuple[str, str], ...] = (
+    ("dsds", "auto_4b_triggers"),
+    ("wk", "voice_ind_cnt"),
+    ("wk", "wms_ind_cnt"),
+    ("wk", "dark_voice_wakes"),
+)
+
+
+def assert_readonly_command(cmd: str) -> None:
+    """Fail-closed whitelist guard ensuring COM7 telemetry capture can NEVER mutate device state."""
+    if not isinstance(cmd, str) or not cmd.strip():
+        raise ValueError("readonly_guard_rejected: empty_command")
+    for meta in FORBIDDEN_CMD_META:
+        if meta in cmd:
+            raise ValueError(f"readonly_guard_rejected: forbidden_shell_token({meta!r})")
+    low = cmd.lower()
+    if "/dev/block/sdf" in low or "boot_b" in low or "vendor_boot_b" in low:
+        raise ValueError("readonly_guard_rejected: forbidden_partition_path")
+    tokens = shlex.split(cmd)
+    if len(tokens) < 2 or tokens[0] != "sysctl":
+        raise ValueError("readonly_guard_rejected: only_readonly_sysctl_allowed")
+    for tok in tokens[1:]:
+        if tok.lower() in FORBIDDEN_CMD_WORDS or tok.startswith("-"):
+            raise ValueError(f"readonly_guard_rejected: forbidden_flag_or_word({tok})")
+        if tok not in ALLOWED_SYSCTL_KEYS:
+            raise ValueError(f"readonly_guard_rejected: non_allowlisted_sysctl({tok})")
 
 
 def check_zero_pii(raw_text: str) -> list[str]:
@@ -298,7 +392,6 @@ def evaluate_snapshot(
         ipa_parsed, ierrs = parse_ipa_stats(ipa_text)
         errors.extend(ierrs)
 
-    # Core IPA invariants (apply whenever IPA block parsed)
     core = ipa_parsed.get("core", {})
     irq = ipa_parsed.get("irq", {})
     girq = ipa_parsed.get("gsi_irq", {})
@@ -333,7 +426,6 @@ def evaluate_snapshot(
         if w8["ul_batches"] > 0 and w8["ul_db_saved"] < w8["ul_batches"]:
             errors.append("inconsistent_ul_batch_db_saved")
 
-    # Core DSDS invariants
     dsds = qmi_parsed.get("dsds", {})
     wk = qmi_parsed.get("wk", {})
     if dsds:
@@ -345,7 +437,6 @@ def evaluate_snapshot(
             if dsds["applied_mask"] != 1 and dsds["call_defer_cnt"] == 0:
                 errors.append(f"single_sim_dsds_not_armed(tgt=0x{dsds['applied_mask']:x})")
 
-    # Profile-specific assertions
     if expect_profile == "healthy-single-sim":
         if dsds.get("sim_present_mask") != 1 or dsds.get("sim_absent_mask") != 2:
             errors.append("profile_single_sim_mask_mismatch")
@@ -374,7 +465,7 @@ def evaluate_snapshot(
         if w7.get("wm_throttles", 0) < 1:
             errors.append("profile_volte_wm_not_exercised")
     elif expect_profile == "dark-wake-volte":
-        if wk.get("dark_voice_wakes", 0) < 1:
+        if not ipa_only and wk.get("dark_voice_wakes", 0) < 1:
             errors.append("profile_dark_voice_wake_not_observed")
         if w7.get("pdp1_wake_sig", 0) < 1 or w7.get("pdp1_wake_lat_max_ms", 9999) > 100:
             errors.append("profile_dark_pdp1_sig_wake_failed")
@@ -418,6 +509,657 @@ def split_combined_sysctl_text(raw: str) -> tuple[str | None, str | None, str | 
     return bb_line, qmi_line, ipa_line
 
 
+def parse_series_text(raw: str) -> list[dict[str, Any]]:
+    """Parse multi-sample telemetry from JSON array, NDJSON, --- SAMPLE --- blocks, or repeated sysctl lines."""
+    stripped = raw.strip()
+    if not stripped:
+        return []
+
+    if stripped.startswith("["):
+        arr = json.loads(stripped)
+        if not isinstance(arr, list):
+            raise ValueError("series_json_root_must_be_list")
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(arr):
+            if not isinstance(item, dict):
+                raise ValueError(f"series_json_item_not_object[{idx}]")
+            out.append(
+                {
+                    "bb": item.get("bb"),
+                    "qmi": item.get("qmi"),
+                    "ipa": item.get("ipa"),
+                    "ts_ms": item.get("ts_ms"),
+                    "label": item.get("label", f"S{idx}"),
+                }
+            )
+        return out
+
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if lines and all(ln.startswith("{") and ln.endswith("}") for ln in lines):
+        out = []
+        for idx, ln in enumerate(lines):
+            item = json.loads(ln)
+            if not isinstance(item, dict):
+                raise ValueError(f"series_ndjson_item_not_object[{idx}]")
+            out.append(
+                {
+                    "bb": item.get("bb"),
+                    "qmi": item.get("qmi"),
+                    "ipa": item.get("ipa"),
+                    "ts_ms": item.get("ts_ms"),
+                    "label": item.get("label", f"S{idx}"),
+                }
+            )
+        return out
+
+    # Explicit divider mode (--- SAMPLE --- / === SAMPLE ===)
+    if re.search(r"^(?:---|===)\s*SAMPLE\b", stripped, flags=re.MULTILINE):
+        blocks = re.split(r"^(?:---|===)\s*SAMPLE[^\n]*$", stripped, flags=re.MULTILINE)
+        out = []
+        for b in blocks:
+            bt = b.strip()
+            if not bt:
+                continue
+            bb, qmi, ipa = split_combined_sysctl_text(bt)
+            if bb or qmi or ipa:
+                out.append({"bb": bb, "qmi": qmi, "ipa": ipa, "label": f"S{len(out)}"})
+        return out
+
+    # Implicit multi-sample line grouping: flush when ipa/qmi/bb line repeats
+    samples: list[dict[str, Any]] = []
+    cur: dict[str, Any] = {"bb": None, "qmi": None, "ipa": None}
+
+    def flush_cur() -> None:
+        if cur["bb"] is not None or cur["qmi"] is not None or cur["ipa"] is not None:
+            samples.append(
+                {
+                    "bb": cur["bb"],
+                    "qmi": cur["qmi"],
+                    "ipa": cur["ipa"],
+                    "label": f"S{len(samples)}",
+                }
+            )
+            cur["bb"] = None
+            cur["qmi"] = None
+            cur["ipa"] = None
+
+    for ln in lines:
+        bb, qmi, ipa = split_combined_sysctl_text(ln)
+        if ipa is not None:
+            if cur["ipa"] is not None:
+                flush_cur()
+            cur["ipa"] = ipa
+        elif qmi is not None:
+            if cur["qmi"] is not None:
+                flush_cur()
+            cur["qmi"] = qmi
+        elif bb is not None:
+            if cur["bb"] is not None:
+                flush_cur()
+            cur["bb"] = bb
+    flush_cur()
+    return samples
+
+
+def _nested_int(obj: dict[str, Any], sec: str, key: str, default: int = 0) -> int:
+    sub = obj.get(sec)
+    if isinstance(sub, dict) and key in sub:
+        return int(sub[key])
+    return default
+
+
+def evaluate_series(
+    samples: list[dict[str, Any]],
+    *,
+    expect_profile: str = "any",
+    ipa_only: bool = False,
+    interval_ms: int = 0,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    warnings: list[str] = []
+    per_sample: list[dict[str, Any]] = []
+    timeline: list[dict[str, Any]] = []
+
+    if len(samples) < 2:
+        errors.append(f"series_requires_at_least_2_samples(got={len(samples)})")
+
+    monotonic_ok = True
+    volte_jitter_ok = True
+    dsds_stable_ok = True
+    gsi_irq_clean = True
+    zero_pii_ok = True
+
+    const_sim_mask_flips = 0
+    const_sim_4b_delta = 0
+
+    for idx, sm in enumerate(samples):
+        res = evaluate_snapshot(
+            sm.get("qmi"),
+            sm.get("ipa"),
+            sm.get("bb"),
+            expect_profile="any",
+            ipa_only=ipa_only,
+        )
+        per_sample.append(res)
+        if not res["zero_pii_ok"]:
+            zero_pii_ok = False
+        for e in res["errors"]:
+            errors.append(f"s{idx}:{e}")
+        for w in res["warnings"]:
+            warnings.append(f"s{idx}:{w}")
+
+        ipa = res.get("ipa", {})
+        qmi = res.get("qmi", {})
+        girq = ipa.get("gsi_irq", {})
+        irq = ipa.get("irq", {})
+        if girq.get("storm", 0) != 0 or girq.get("attached", 1) != 1 or irq.get("gsi_err_log", 0) != 0:
+            gsi_irq_clean = False
+
+        tx_pkts = _nested_int(ipa, "traffic", "tx_pkts")
+        tx_bytes = _nested_int(ipa, "traffic", "tx_bytes")
+        rx_pkts = _nested_int(ipa, "traffic", "rx_pkts")
+        rx_bytes = _nested_int(ipa, "traffic", "rx_bytes")
+        pdp1_tx = _nested_int(ipa, "pdp1", "tx_pkts")
+        pdp1_rx = _nested_int(ipa, "pdp1", "rx_pkts")
+        ul_batches = _nested_int(ipa, "w8", "ul_batches")
+        ul_db_saved = _nested_int(ipa, "w8", "ul_db_saved")
+        volte_imm = _nested_int(ipa, "w8", "volte_imm")
+        pdp1_g60 = _nested_int(ipa, "gsi_irq", "pdp1_gaps_gt60ms")
+        pdp1_gap_max = _nested_int(ipa, "gsi_irq", "pdp1_gap_max_ms")
+        pdp1_wake_lat = _nested_int(ipa, "w7", "pdp1_wake_lat_max_ms")
+
+        point: dict[str, Any] = {
+            "index": idx,
+            "label": str(sm.get("label") or f"S{idx}"),
+            "ts_ms": sm.get("ts_ms", idx * interval_ms),
+            "status": res["status"],
+            "tx_pkts": tx_pkts,
+            "tx_bytes": tx_bytes,
+            "rx_pkts": rx_pkts,
+            "rx_bytes": rx_bytes,
+            "pdp1_tx_pkts": pdp1_tx,
+            "pdp1_rx_pkts": pdp1_rx,
+            "ul_batches": ul_batches,
+            "ul_db_saved": ul_db_saved,
+            "volte_imm": volte_imm,
+            "pdp1_gap_max_ms": pdp1_gap_max,
+            "pdp1_gaps_gt60ms": pdp1_g60,
+            "pdp1_wake_lat_max_ms": pdp1_wake_lat,
+            "delta_tx_pkts": 0,
+            "delta_rx_pkts": 0,
+            "delta_ul_db_saved": 0,
+            "delta_volte_imm": 0,
+        }
+
+        if idx > 0:
+            prev_res = per_sample[idx - 1]
+            prev_ipa = prev_res.get("ipa", {})
+            prev_qmi = prev_res.get("qmi", {})
+
+            point["delta_tx_pkts"] = tx_pkts - _nested_int(prev_ipa, "traffic", "tx_pkts")
+            point["delta_rx_pkts"] = rx_pkts - _nested_int(prev_ipa, "traffic", "rx_pkts")
+            point["delta_ul_db_saved"] = ul_db_saved - _nested_int(prev_ipa, "w8", "ul_db_saved")
+            point["delta_volte_imm"] = volte_imm - _nested_int(prev_ipa, "w8", "volte_imm")
+
+            # 1. Monotonic IPA counters
+            for sec, key in IPA_MONOTONIC_FIELDS:
+                if sec in ipa and sec in prev_ipa:
+                    cur_v = int(ipa[sec].get(key, 0))
+                    prv_v = int(prev_ipa[sec].get(key, 0))
+                    if cur_v < prv_v:
+                        monotonic_ok = False
+                        errors.append(f"series_counter_regressed(ipa.{sec}.{key}:{prv_v}->{cur_v}@s{idx})")
+
+            # 2. Monotonic QMI counters & DSDS 0x004B stability
+            if not ipa_only and qmi and prev_qmi:
+                for sec, key in QMI_MONOTONIC_FIELDS:
+                    if sec in qmi and sec in prev_qmi:
+                        cur_v = int(qmi[sec].get(key, 0))
+                        prv_v = int(prev_qmi[sec].get(key, 0))
+                        if cur_v < prv_v:
+                            monotonic_ok = False
+                            errors.append(f"series_qmi_counter_regressed(qmi.{sec}.{key}:{prv_v}->{cur_v}@s{idx})")
+
+                cur_d = qmi.get("dsds", {})
+                prv_d = prev_qmi.get("dsds", {})
+                if cur_d and prv_d:
+                    same_sim = (
+                        cur_d.get("sim_present_mask") == prv_d.get("sim_present_mask")
+                        and cur_d.get("sim_absent_mask") == prv_d.get("sim_absent_mask")
+                    )
+                    if same_sim:
+                        if cur_d.get("applied_mask") != prv_d.get("applied_mask"):
+                            const_sim_mask_flips += 1
+                        d4b = int(cur_d.get("auto_4b_triggers", 0)) - int(prv_d.get("auto_4b_triggers", 0))
+                        if d4b > 0:
+                            const_sim_4b_delta += d4b
+
+            # 3. VoLTE pdp_ip1 >60ms jitter gap delta check
+            prev_g60 = _nested_int(prev_ipa, "gsi_irq", "pdp1_gaps_gt60ms")
+            if pdp1_g60 > prev_g60:
+                volte_jitter_ok = False
+                errors.append(f"series_volte_jitter_gap_gt60ms_increased(+{pdp1_g60 - prev_g60}@s{idx})")
+
+        timeline.append(point)
+
+    if const_sim_mask_flips >= 2:
+        dsds_stable_ok = False
+        errors.append(f"series_dsds_applied_mask_oscillation(flips={const_sim_mask_flips})")
+    if const_sim_4b_delta >= 2:
+        dsds_stable_ok = False
+        errors.append(f"series_dsds_004b_thrashing(+{const_sim_4b_delta})")
+
+    first_res = per_sample[0] if per_sample else {}
+    last_res = per_sample[-1] if per_sample else {}
+    first_ipa = first_res.get("ipa", {})
+    last_ipa = last_res.get("ipa", {})
+    last_qmi = last_res.get("qmi", {})
+
+    total_d_tx = _nested_int(last_ipa, "traffic", "tx_pkts") - _nested_int(first_ipa, "traffic", "tx_pkts")
+    total_d_rx = _nested_int(last_ipa, "traffic", "rx_pkts") - _nested_int(first_ipa, "traffic", "rx_pkts")
+    total_d_ub = _nested_int(last_ipa, "w8", "ul_batches") - _nested_int(first_ipa, "w8", "ul_batches")
+    total_d_db = _nested_int(last_ipa, "w8", "ul_db_saved") - _nested_int(first_ipa, "w8", "ul_db_saved")
+    total_d_vi = _nested_int(last_ipa, "w8", "volte_imm") - _nested_int(first_ipa, "w8", "volte_imm")
+    total_d_p1_tx = _nested_int(last_ipa, "pdp1", "tx_pkts") - _nested_int(first_ipa, "pdp1", "tx_pkts")
+    total_d_p1_rx = _nested_int(last_ipa, "pdp1", "rx_pkts") - _nested_int(first_ipa, "pdp1", "rx_pkts")
+
+    # Series-level profile progression & final-state checks
+    if per_sample and expect_profile != "any":
+        if expect_profile == "bulk-5g-upload":
+            if total_d_tx <= 0:
+                errors.append("series_profile_bulk_no_tx_progress")
+            if total_d_ub < 1 or total_d_db < 1:
+                errors.append("series_profile_bulk_ul_batch_no_progress")
+            if _nested_int(last_ipa, "w7", "rx_batch_multi") < 1:
+                errors.append("series_profile_bulk_rx_batch_inactive")
+        elif expect_profile == "volte-active":
+            if total_d_p1_tx < 1 or total_d_p1_rx < 1:
+                errors.append("series_profile_volte_no_pdp1_progress")
+            if total_d_vi < 1:
+                errors.append("series_profile_volte_imm_no_progress")
+            if _nested_int(last_ipa, "gsi_irq", "pdp1_gaps_gt60ms") != 0:
+                volte_jitter_ok = False
+                errors.append("series_profile_volte_nonzero_gt60ms_gaps")
+        elif expect_profile == "dark-wake-volte":
+            if _nested_int(last_ipa, "w7", "pdp1_wake_sig") < 1:
+                errors.append("series_profile_dark_wake_no_sig")
+            if _nested_int(last_ipa, "w7", "pdp1_wake_lat_max_ms", 9999) > 100:
+                errors.append("series_profile_dark_wake_latency_gt100ms")
+            if not ipa_only and _nested_int(last_qmi, "wk", "dark_voice_wakes") < 1:
+                errors.append("series_profile_dark_wake_no_voice_ind")
+        else:
+            last_sm = samples[-1]
+            prof_chk = evaluate_snapshot(
+                last_sm.get("qmi"),
+                last_sm.get("ipa"),
+                last_sm.get("bb"),
+                expect_profile=expect_profile,
+                ipa_only=ipa_only,
+            )
+            for pe in prof_chk["errors"]:
+                if pe.startswith("profile_"):
+                    errors.append(f"series_{pe}")
+
+    mc_hits = _nested_int(last_ipa, "w6", "rx_mbuf_hits")
+    mc_miss = _nested_int(last_ipa, "w6", "rx_mbuf_misses")
+    rb_sub = _nested_int(last_ipa, "w7", "rx_batch_submits")
+    rb_mul = _nested_int(last_ipa, "w7", "rx_batch_multi")
+    last_tx = _nested_int(last_ipa, "traffic", "tx_pkts")
+    last_db_sav = _nested_int(last_ipa, "w8", "ul_db_saved")
+
+    summary = {
+        "total_delta_tx_pkts": total_d_tx,
+        "total_delta_rx_pkts": total_d_rx,
+        "total_delta_ul_batches": total_d_ub,
+        "total_delta_ul_db_saved": total_d_db,
+        "total_delta_volte_imm": total_d_vi,
+        "ul_db_save_pct": round((100.0 * last_db_sav / max(1, last_tx)), 1),
+        "rx_cache_hit_pct": round((100.0 * mc_hits / max(1, mc_hits + mc_miss)), 1),
+        "rx_multi_batch_pct": round((100.0 * rb_mul / max(1, rb_sub)), 1),
+        "max_pdp1_wake_lat_ms": max((p["pdp1_wake_lat_max_ms"] for p in timeline), default=0),
+        "max_pdp1_gap_ms": max((p["pdp1_gap_max_ms"] for p in timeline), default=0),
+    }
+
+    status = "PASS" if not errors else "FAIL"
+    return {
+        "schema": SERIES_SCHEMA,
+        "status": status,
+        "profile": expect_profile,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": zero_pii_ok,
+        "sample_count": len(samples),
+        "interval_ms": interval_ms,
+        "monotonic_ok": monotonic_ok,
+        "volte_jitter_ok": volte_jitter_ok,
+        "dsds_stable_ok": dsds_stable_ok,
+        "gsi_irq_clean": gsi_irq_clean,
+        "errors": errors,
+        "warnings": warnings,
+        "summary": summary,
+        "timeline": timeline,
+        "latest": last_res,
+    }
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _render_series_svg(timeline: list[dict[str, Any]]) -> str:
+    w, h = 760, 220
+    pl, pr, pt, pb = 54, 24, 24, 34
+    cw, ch = w - pl - pr, h - pt - pb
+    if len(timeline) < 2:
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="No series data">'
+            f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a"/>'
+            f'<text x="380" y="114" text-anchor="middle" fill="#94a3b8" font-size="13">'
+            f'Insufficient samples for timeline chart</text></svg>'
+        )
+
+    deltas = timeline[1:]
+    series_defs = [
+        ("delta_tx_pkts", "#38bdf8", "dTX pkts"),
+        ("delta_rx_pkts", "#34d399", "dRX pkts"),
+        ("delta_ul_db_saved", "#a78bfa", "dUL DB saved"),
+        ("delta_volte_imm", "#fbbf24", "dVoLTE imm"),
+    ]
+    max_v = max(1, max(max(0, int(p.get(k, 0))) for p in deltas for k, _, _ in series_defs))
+
+    lines: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Baseband Delta Timeline">',
+        f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a" stroke="#1e293b"/>',
+    ]
+    for step in range(5):
+        gy = pt + (ch * step) / 4.0
+        gv = int(round(max_v * (4 - step) / 4.0))
+        lines.append(f'<line x1="{pl}" y1="{gy:.1f}" x2="{w - pr}" y2="{gy:.1f}" stroke="#1e293b" stroke-width="1"/>')
+        lines.append(f'<text x="{pl - 8}" y="{gy + 4:.1f}" text-anchor="end" fill="#64748b" font-size="10">{gv}</text>')
+
+    n = len(deltas)
+    x_coords = [pl + (cw * i / max(1, n - 1)) if n > 1 else pl + cw / 2.0 for i in range(n)]
+    for i, p in enumerate(deltas):
+        lbl = _esc(f"{timeline[i]['label']}->{p['label']}")
+        lines.append(
+            f'<text x="{x_coords[i]:.1f}" y="{h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">{lbl}</text>'
+        )
+
+    for key, color, _name in series_defs:
+        pts: list[str] = []
+        for i, p in enumerate(deltas):
+            val = max(0, int(p.get(key, 0)))
+            py = pt + ch - (ch * val / max_v)
+            pts.append(f"{x_coords[i]:.1f},{py:.1f}")
+        lines.append(
+            f'<polyline fill="none" stroke="{color}" stroke-width="2.4" stroke-linejoin="round" '
+            f'points="{" ".join(pts)}"/>'
+        )
+        for i, p in enumerate(deltas):
+            val = max(0, int(p.get(key, 0)))
+            py = pt + ch - (ch * val / max_v)
+            lines.append(f'<circle cx="{x_coords[i]:.1f}" cy="{py:.1f}" r="3.5" fill="{color}"/>')
+
+    lx = pl
+    for _key, color, name in series_defs:
+        lines.append(f'<rect x="{lx}" y="6" width="10" height="10" rx="2" fill="{color}"/>')
+        lines.append(f'<text x="{lx + 14}" y="15" fill="#cbd5e1" font-size="11">{_esc(name)}</text>')
+        lx += 126
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+def _render_kpi_bars_svg(bars: list[tuple[str, float, str, str]]) -> str:
+    w, row_h = 760, 36
+    h = 24 + len(bars) * row_h
+    lines: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Baseband Offload & Latency Gauges">',
+        f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a" stroke="#1e293b"/>',
+    ]
+    for i, (label, pct, text_val, color) in enumerate(bars):
+        y = 18 + i * row_h
+        clamped = max(0.0, min(100.0, pct))
+        bw = 420.0 * clamped / 100.0
+        lines.append(f'<text x="16" y="{y + 15}" fill="#cbd5e1" font-size="12">{_esc(label)}</text>')
+        lines.append(f'<rect x="210" y="{y + 3}" width="420" height="16" rx="4" fill="#1e293b"/>')
+        lines.append(f'<rect x="210" y="{y + 3}" width="{bw:.1f}" height="16" rx="4" fill="{color}"/>')
+        lines.append(f'<text x="642" y="{y + 15}" fill="#f8fafc" font-size="12">{_esc(text_val)}</text>')
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+def render_report_html(payload: dict[str, Any]) -> str:
+    """Render a zero-dependency, pure-LF, XSS-escaped single-file offline HTML5 baseband dashboard."""
+    schema = str(payload.get("schema", VERIFY_SCHEMA))
+    status = str(payload.get("status", "FAIL"))
+    badge_bg = "#065f46" if status == "PASS" else "#7f1d1d"
+    badge_fg = "#6ee7b7" if status == "PASS" else "#fca5a5"
+    profile = str(payload.get("profile", payload.get("mode", "any")))
+
+    latest = payload.get("latest") if schema == SERIES_SCHEMA else payload
+    if not isinstance(latest, dict):
+        latest = {}
+    ipa = latest.get("ipa", {}) if isinstance(latest.get("ipa"), dict) else {}
+    qmi = latest.get("qmi", {}) if isinstance(latest.get("qmi"), dict) else {}
+
+    tx_pkts = _nested_int(ipa, "traffic", "tx_pkts")
+    rx_pkts = _nested_int(ipa, "traffic", "rx_pkts")
+    ul_batches = _nested_int(ipa, "w8", "ul_batches")
+    ul_db_saved = _nested_int(ipa, "w8", "ul_db_saved")
+    volte_imm = _nested_int(ipa, "w8", "volte_imm")
+    mc_hit = _nested_int(ipa, "w6", "rx_mbuf_hits")
+    mc_mis = _nested_int(ipa, "w6", "rx_mbuf_misses")
+    rb_sub = _nested_int(ipa, "w7", "rx_batch_submits")
+    rb_mul = _nested_int(ipa, "w7", "rx_batch_multi")
+    p1_lat = _nested_int(ipa, "w7", "pdp1_wake_lat_max_ms")
+    p1_gap = _nested_int(ipa, "gsi_irq", "pdp1_gap_max_ms")
+    p1_g60 = _nested_int(ipa, "gsi_irq", "pdp1_gaps_gt60ms")
+    dsds = qmi.get("dsds", {}) if isinstance(qmi.get("dsds"), dict) else {}
+
+    cache_pct = round(100.0 * mc_hit / max(1, mc_hit + mc_mis), 1)
+    rx_mul_pct = round(100.0 * rb_mul / max(1, rb_sub), 1)
+    ul_sav_pct = round(100.0 * ul_db_saved / max(1, tx_pkts), 1)
+
+    if schema == SERIES_SCHEMA:
+        svg_block = _render_series_svg(payload.get("timeline", []))
+    else:
+        lat_pct = max(0.0, min(100.0, 100.0 - (p1_lat / 5.0)))
+        svg_block = _render_kpi_bars_svg(
+            [
+                ("RX Mbuf Cache Hit", cache_pct, f"{cache_pct:.1f}% ({mc_hit}/{mc_hit + mc_mis})", "#34d399"),
+                ("RX Multi-Pkt Batch", rx_mul_pct, f"{rx_mul_pct:.1f}% ({rb_mul}/{rb_sub})", "#38bdf8"),
+                ("UL Doorbell Savings", ul_sav_pct, f"{ul_sav_pct:.1f}% (saved={ul_db_saved})", "#a78bfa"),
+                ("VoLTE Wake Margin", lat_pct, f"{p1_lat} ms / 500 ms max", "#fbbf24"),
+            ]
+        )
+
+    extra_table_html = ""
+    if schema == SERIES_SCHEMA:
+        rows = []
+        for p in payload.get("timeline", []):
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(p.get('label'))}</td>"
+                f"<td>{_esc(p.get('status'))}</td>"
+                f"<td>{_esc(p.get('tx_pkts'))} (+{_esc(p.get('delta_tx_pkts'))})</td>"
+                f"<td>{_esc(p.get('rx_pkts'))} (+{_esc(p.get('delta_rx_pkts'))})</td>"
+                f"<td>{_esc(p.get('ul_batches'))} / saved {_esc(p.get('ul_db_saved'))} (+{_esc(p.get('delta_ul_db_saved'))})</td>"
+                f"<td>{_esc(p.get('volte_imm'))} (+{_esc(p.get('delta_volte_imm'))})</td>"
+                f"<td>{_esc(p.get('pdp1_gap_max_ms'))} ms (g60={_esc(p.get('pdp1_gaps_gt60ms'))})</td>"
+                "</tr>"
+            )
+        extra_table_html = (
+            "<h2>Time-Series Samples</h2>"
+            "<table><thead><tr>"
+            "<th>Sample</th><th>Status</th><th>TX Pkts</th><th>RX Pkts</th>"
+            "<th>W8 UL Batch</th><th>VoLTE Imm</th><th>VoLTE Gap</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    elif payload.get("mode") == "offline-fixture":
+        rows = []
+        for r in payload.get("results", []):
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(r.get('fixture'))}</td>"
+                f"<td>{_esc(r.get('schema'))}</td>"
+                f"<td>{_esc(r.get('status'))}</td>"
+                f"<td>{'PASS' if r.get('expect_pass') else 'FAIL'}</td>"
+                f"<td>{'MATCH' if r.get('fixture_matched') else 'MISMATCH'}</td>"
+                f"<td>{_esc(len(r.get('errors', [])))}</td>"
+                "</tr>"
+            )
+        extra_table_html = (
+            "<h2>Offline Fixture Matrix</h2>"
+            "<table><thead><tr>"
+            "<th>Fixture</th><th>Schema</th><th>Verdict</th><th>Expected</th><th>Result</th><th>Errors</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+
+    errs = payload.get("errors", [])
+    warns = payload.get("warnings", [])
+    err_items = "".join(f"<li>{_esc(e)}</li>" for e in errs) or "<li>None (0 errors)</li>"
+    warn_items = "".join(f"<li>{_esc(w)}</li>" for w in warns) or "<li>None (0 warnings)</li>"
+
+    dsds_desc = (
+        f"pol={dsds.get('policy')} sim=0x{int(dsds.get('sim_present_mask', 0)):x}/"
+        f"0x{int(dsds.get('sim_absent_mask', 0)):x} tgt=0x{int(dsds.get('applied_mask', 0)):x} "
+        f"4b={dsds.get('auto_4b_triggers')}"
+        if dsds
+        else "IPA-only mode (no QMI stats)"
+    )
+
+    out = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NX789J Cellular Baseband Diagnostic Report ({_esc(status)})</title>
+<style>
+body{{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;line-height:1.45}}
+.wrap{{max-width:960px;margin:0 auto}}
+.hdr{{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #1e293b;padding-bottom:14px;margin-bottom:18px}}
+.badge{{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:700;font-size:13px;background:{badge_bg};color:{badge_fg}}}
+.pills{{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px}}
+.pill{{background:#0f172a;border:1px solid #1e293b;border-radius:6px;padding:4px 10px;font-size:12px;color:#94a3b8}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:20px}}
+.card{{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px}}
+.card h3{{margin:0 0 6px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#94a3b8}}
+.card .v{{font-size:20px;font-weight:700;color:#f8fafc}}
+.card .s{{font-size:12px;color:#94a3b8;margin-top:4px}}
+h2{{font-size:15px;color:#cbd5e1;margin:20px 0 10px}}
+table{{width:100%;border-collapse:collapse;background:#0f172a;border:1px solid #1e293b;border-radius:8px;overflow:hidden;font-size:12px}}
+th,td{{text-align:left;padding:8px 10px;border-bottom:1px solid #1e293b}}
+th{{background:#1e293b;color:#cbd5e1}}
+ul{{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:12px 26px;font-size:12px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <div>
+      <h1 style="margin:0;font-size:20px">NX789J SM8750 Baseband Diagnostic Dashboard</h1>
+      <div style="font-size:12px;color:#94a3b8">Schema: {_esc(schema)} &middot; Profile: {_esc(profile)}</div>
+    </div>
+    <span class="badge">{_esc(status)}</span>
+  </div>
+  <div class="pills">
+    <span class="pill">READ-ONLY: {_esc(payload.get("readonly", True))}</span>
+    <span class="pill">LUN5 TOUCHED: {_esc(payload.get("lun5_touched", False))}</span>
+    <span class="pill">ZERO-PII: {_esc(payload.get("zero_pii_ok", True))}</span>
+    <span class="pill">SAMPLES: {_esc(payload.get("sample_count", payload.get("total", 1)))}</span>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h3>IPA v5.5 Data Plane</h3>
+      <div class="v">{_esc(tx_pkts)} TX / {_esc(rx_pkts)} RX</div>
+      <div class="s">W8 UL batches={_esc(ul_batches)}, DB saved={_esc(ul_db_saved)} ({_esc(ul_sav_pct)}%)</div>
+    </div>
+    <div class="card">
+      <h3>RX Offload</h3>
+      <div class="v">{_esc(cache_pct)}% Cache Hit</div>
+      <div class="s">ifnet_input_extended multi={_esc(rx_mul_pct)}% ({_esc(rb_mul)}/{_esc(rb_sub)})</div>
+    </div>
+    <div class="card">
+      <h3>VoLTE pdp_ip1</h3>
+      <div class="v">{_esc(volte_imm)} Imm TX</div>
+      <div class="s">max gap={_esc(p1_gap)} ms (g60={_esc(p1_g60)}), wake lat={_esc(p1_lat)} ms</div>
+    </div>
+    <div class="card">
+      <h3>DSDS 0x004B Guard</h3>
+      <div class="v">{_esc("STABLE" if payload.get("dsds_stable_ok", True) else "THRASH")}</div>
+      <div class="s">{_esc(dsds_desc)}</div>
+    </div>
+  </div>
+  <h2>Telemetry Visualization</h2>
+  {svg_block}
+  {extra_table_html}
+  <h2>Errors</h2>
+  <ul>{err_items}</ul>
+  <h2>Warnings</h2>
+  <ul>{warn_items}</ul>
+</div>
+</body>
+</html>
+"""
+    return out.replace("\r\n", "\n").replace("\r", "")
+
+
+def render_report_md(payload: dict[str, Any]) -> str:
+    """Render a concise pure-LF Markdown summary for overnight pipeline logs."""
+    schema = str(payload.get("schema", VERIFY_SCHEMA))
+    status = str(payload.get("status", "FAIL"))
+    profile = str(payload.get("profile", payload.get("mode", "any")))
+    lines = [
+        f"# NX789J Baseband Verification Report (`{status}`)",
+        "",
+        f"- **Schema**: `{schema}`",
+        f"- **Profile**: `{profile}`",
+        f"- **Safety**: `readonly={payload.get('readonly', True)}`, `lun5_touched={payload.get('lun5_touched', False)}`, `zero_pii_ok={payload.get('zero_pii_ok', True)}`",
+    ]
+    if schema == SERIES_SCHEMA:
+        sm = payload.get("summary", {})
+        lines.extend(
+            [
+                f"- **Series Invariants**: `samples={payload.get('sample_count')}`, `monotonic_ok={payload.get('monotonic_ok')}`, `volte_jitter_ok={payload.get('volte_jitter_ok')}`, `dsds_stable_ok={payload.get('dsds_stable_ok')}`, `gsi_irq_clean={payload.get('gsi_irq_clean')}`",
+                f"- **Deltas**: `dTX={sm.get('total_delta_tx_pkts')}`, `dRX={sm.get('total_delta_rx_pkts')}`, `dUL_batches={sm.get('total_delta_ul_batches')}`, `dUL_db_saved={sm.get('total_delta_ul_db_saved')}`, `dVoLTE_imm={sm.get('total_delta_volte_imm')}`",
+                "",
+                "| Sample | Status | TX (dTX) | RX (dRX) | W8 UL Batch / DB Saved | VoLTE Imm | Gap Max (g60) |",
+                "| :--- | :--- | ---: | ---: | :--- | ---: | :--- |",
+            ]
+        )
+        for p in payload.get("timeline", []):
+            lines.append(
+                f"| {p['label']} | {p['status']} | {p['tx_pkts']} (+{p['delta_tx_pkts']}) | "
+                f"{p['rx_pkts']} (+{p['delta_rx_pkts']}) | {p['ul_batches']} / {p['ul_db_saved']} (+{p['delta_ul_db_saved']}) | "
+                f"{p['volte_imm']} (+{p['delta_volte_imm']}) | {p['pdp1_gap_max_ms']} ms (g60={p['pdp1_gaps_gt60ms']}) |"
+            )
+    elif payload.get("mode") == "offline-fixture":
+        lines.append(f"- **Offline Fixtures**: `{payload.get('matched')}/{payload.get('total')}` matched")
+    else:
+        ipa = payload.get("ipa", {})
+        lines.append(
+            f"- **IPA**: `tx={_nested_int(ipa, 'traffic', 'tx_pkts')}`, `rx={_nested_int(ipa, 'traffic', 'rx_pkts')}`, "
+            f"`w8_ub={_nested_int(ipa, 'w8', 'ul_batches')}/{_nested_int(ipa, 'w8', 'ul_db_saved')}`, `volte_imm={_nested_int(ipa, 'w8', 'volte_imm')}`"
+        )
+
+    errs = payload.get("errors", [])
+    warns = payload.get("warnings", [])
+    lines.extend(["", f"- **Errors ({len(errs)})**: `{errs}`", f"- **Warnings ({len(warns)})**: `{warns}`", ""])
+    return "\n".join(lines).replace("\r\n", "\n").replace("\r", "")
+
+
+def write_optional_reports(payload: dict[str, Any], html_path: Path | None, md_path: Path | None) -> None:
+    if html_path is not None:
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_bytes(render_report_html(payload).encode("utf-8"))
+    if md_path is not None:
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_bytes(render_report_md(payload).encode("utf-8"))
+
+
 def _base_qmi(dsds: str, wk: str = "wk(v=0,s=0,dv=0,g=0)") -> str:
     return (
         "svc(wds=12/12/0 dms=8/8/0 nas=40/40/0 qos=0/0/0 wms=4/4/0 voi=6/6/0 "
@@ -431,6 +1173,8 @@ def _base_qmi(dsds: str, wk: str = "wk(v=0,s=0,dv=0,g=0)") -> str:
 
 def _base_ipa(
     *,
+    tx: str = "tx(2400/3200000B,d=0)",
+    rx: str = "rx(2400/3200000B,d=0)",
     pdp1: str = "pdp1(tx=40/3200B,rx=40/3200B)",
     girq: str = "gsi_irq(h=128,a=1,s=0,sp=0,un=0,rec=0) rx_mb=24 pdp1_gap(max=22,g60=0)",
     irq: str = "irq(g=128,i=2,err=0x0)",
@@ -441,7 +1185,7 @@ def _base_ipa(
     return (
         "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=28,pg=64) uc=1 smp2p=1 "
         f"qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=2) flt(2/2) cmd(5/0) {irq} "
-        "tx(2400/3200000B,d=0) rx(2400/3200000B,d=0) ctrl(2/2) "
+        f"{tx} {rx} ctrl(2/2) "
         f"pdp(v4=0x1,v6=0x3,mtu=1500/1428/1500/1500) {pdp1} dad=1 "
         f"{girq} {w6} {w7} {w8}"
     )
@@ -526,13 +1270,200 @@ OFFLINE_FIXTURES: dict[str, dict[str, Any]] = {
 }
 
 
-def run_offline_fixtures(name: str, as_json: bool) -> int:
-    targets = list(OFFLINE_FIXTURES.keys()) if name == "all" else [name]
+SERIES_FIXTURES: dict[str, dict[str, Any]] = {
+    "series-5g-upload": {
+        "expect_pass": True,
+        "profile": "bulk-5g-upload",
+        "interval_ms": 500,
+        "samples": [
+            {
+                "label": f"S{i}",
+                "ts_ms": i * 500,
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+                "ipa": _base_ipa(
+                    tx=f"tx({1000 + i * 640}/{(1000 + i * 640) * 1400}B,d=0)",
+                    rx=f"rx({800 + i * 320}/{(800 + i * 320) * 1200}B,d=0)",
+                    w6=f"w6(db={500 + i * 300},mc={800 + i * 320}/0,csk={10 + i * 12},ew=0)",
+                    w7=f"w7(b={80 + i * 24}/{60 + i * 20}/24,fc=0/0/0,wm=0,p1w=0/0/0)",
+                    w8=f"w8(ub={20 + i * 80}/{140 + i * 560}/8,vi=0)",
+                ),
+            }
+            for i in range(4)
+        ],
+    },
+    "series-volte-steady": {
+        "expect_pass": True,
+        "profile": "volte-active",
+        "interval_ms": 500,
+        "samples": [
+            {
+                "label": f"S{i}",
+                "ts_ms": i * 500,
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=1,em=0)", f"wk(v={2 + i},s=0,dv=1,g=12000)"),
+                "ipa": _base_ipa(
+                    tx=f"tx({2000 + i * 120}/{(2000 + i * 120) * 400}B,d=0)",
+                    rx=f"rx({2000 + i * 120}/{(2000 + i * 120) * 400}B,d=0)",
+                    pdp1=f"pdp1(tx={50 + i * 25}/{(50 + i * 25) * 80}B,rx={50 + i * 25}/{(50 + i * 25) * 80}B)",
+                    girq="gsi_irq(h=240,a=1,s=0,sp=0,un=0,rec=0) rx_mb=16 pdp1_gap(max=22,g60=0)",
+                    w7=f"w7(b={100 + i * 20}/{60 + i * 10}/16,fc=0/0/0,wm={i},p1w=1/1/3)",
+                    w8=f"w8(ub={10 + i * 4}/{50 + i * 20}/8,vi={50 + i * 25})",
+                ),
+            }
+            for i in range(4)
+        ],
+    },
+    "series-dark-wake": {
+        "expect_pass": True,
+        "profile": "dark-wake-volte",
+        "interval_ms": 1000,
+        "samples": [
+            {
+                "label": "S0_idle",
+                "ts_ms": 0,
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)", "wk(v=0,s=0,dv=0,g=0)"),
+                "ipa": _base_ipa(
+                    tx="tx(100/12000B,d=0)",
+                    rx="rx(100/12000B,d=0)",
+                    pdp1="pdp1(tx=2/160B,rx=2/160B)",
+                    w7="w7(b=20/8/8,fc=0/0/0,wm=0,p1w=0/0/0)",
+                    w8="w8(ub=2/6/4,vi=2)",
+                ),
+            },
+            {
+                "label": "S1_invite",
+                "ts_ms": 1000,
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)", "wk(v=1,s=0,dv=1,g=42000)"),
+                "ipa": _base_ipa(
+                    tx="tx(108/16000B,d=0)",
+                    rx="rx(112/18000B,d=0)",
+                    pdp1="pdp1(tx=6/960B,rx=8/1600B)",
+                    w7="w7(b=24/10/8,fc=0/0/0,wm=0,p1w=1/1/4)",
+                    w8="w8(ub=2/6/4,vi=6)",
+                ),
+            },
+            {
+                "label": "S2_call",
+                "ts_ms": 2000,
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=1,em=0)", "wk(v=3,s=0,dv=1,g=42000)"),
+                "ipa": _base_ipa(
+                    tx="tx(160/32000B,d=0)",
+                    rx="rx(164/34000B,d=0)",
+                    pdp1="pdp1(tx=56/4960B,rx=58/5600B)",
+                    w7="w7(b=44/18/8,fc=0/0/0,wm=0,p1w=1/1/4)",
+                    w8="w8(ub=3/9/4,vi=56)",
+                ),
+            },
+        ],
+    },
+    "series-fail-counter-regress": {
+        "expect_pass": False,
+        "profile": "any",
+        "interval_ms": 500,
+        "samples": [
+            {
+                "label": "S0",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+                "ipa": _base_ipa(tx="tx(2400/3200000B,d=0)", w8="w8(ub=32/224/8,vi=40)"),
+            },
+            {
+                "label": "S1_regress",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+                "ipa": _base_ipa(tx="tx(1200/1600000B,d=0)", w8="w8(ub=10/70/8,vi=40)"),
+            },
+        ],
+    },
+    "series-fail-volte-jitter": {
+        "expect_pass": False,
+        "profile": "volte-active",
+        "interval_ms": 500,
+        "samples": [
+            {
+                "label": "S0",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=1,em=0)"),
+                "ipa": _base_ipa(
+                    pdp1="pdp1(tx=50/4000B,rx=50/4000B)",
+                    girq="gsi_irq(h=200,a=1,s=0,sp=0,un=0,rec=0) rx_mb=16 pdp1_gap(max=22,g60=0)",
+                    w8="w8(ub=10/50/8,vi=50)",
+                ),
+            },
+            {
+                "label": "S1_jitter",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=1,em=0)"),
+                "ipa": _base_ipa(
+                    pdp1="pdp1(tx=75/6000B,rx=75/6000B)",
+                    girq="gsi_irq(h=240,a=1,s=0,sp=0,un=0,rec=0) rx_mb=16 pdp1_gap(max=118,g60=2)",
+                    w8="w8(ub=12/60/8,vi=75)",
+                ),
+            },
+        ],
+    },
+    "series-fail-dsds-thrash": {
+        "expect_pass": False,
+        "profile": "any",
+        "interval_ms": 500,
+        "samples": [
+            {
+                "label": "S0",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
+                "ipa": _base_ipa(),
+            },
+            {
+                "label": "S1_flip1",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x3,t=2,d=1,em=1)"),
+                "ipa": _base_ipa(),
+            },
+            {
+                "label": "S2_flip2",
+                "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=4,d=1,em=2)"),
+                "ipa": _base_ipa(),
+            },
+        ],
+    },
+}
+
+
+def run_offline_fixtures(
+    name: str,
+    as_json: bool,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+) -> int:
+    single_targets: list[str] = []
+    series_targets: list[str] = []
+    if name == "all":
+        single_targets = list(OFFLINE_FIXTURES.keys())
+        series_targets = list(SERIES_FIXTURES.keys())
+    elif name == "single-all":
+        single_targets = list(OFFLINE_FIXTURES.keys())
+    elif name == "series-all":
+        series_targets = list(SERIES_FIXTURES.keys())
+    elif name in OFFLINE_FIXTURES:
+        single_targets = [name]
+    elif name in SERIES_FIXTURES:
+        series_targets = [name]
+    else:
+        raise ValueError(f"unknown_offline_fixture({name})")
+
     results: list[dict[str, Any]] = []
     all_ok = True
-    for k in targets:
+    for k in single_targets:
         fx = OFFLINE_FIXTURES[k]
         res = evaluate_snapshot(fx.get("qmi"), fx.get("ipa"), fx.get("bb"), expect_profile=fx["profile"])
+        matched = (res["status"] == "PASS") == bool(fx["expect_pass"])
+        res["fixture"] = k
+        res["expect_pass"] = fx["expect_pass"]
+        res["fixture_matched"] = matched
+        if not matched:
+            all_ok = False
+        results.append(res)
+
+    for k in series_targets:
+        fx = SERIES_FIXTURES[k]
+        res = evaluate_series(
+            fx["samples"],
+            expect_profile=fx["profile"],
+            interval_ms=int(fx.get("interval_ms", 500)),
+        )
         matched = (res["status"] == "PASS") == bool(fx["expect_pass"])
         res["fixture"] = k
         res["expect_pass"] = fx["expect_pass"]
@@ -545,61 +1476,195 @@ def run_offline_fixtures(name: str, as_json: bool) -> int:
         "schema": VERIFY_SCHEMA,
         "mode": "offline-fixture",
         "status": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
         "total": len(results),
+        "single_total": len(single_targets),
+        "series_total": len(series_targets),
         "matched": sum(1 for r in results if r["fixture_matched"]),
         "results": results,
     }
+    write_optional_reports(summary, html_path, md_path)
     if as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
         for r in results:
             tag = "PASS" if r["fixture_matched"] else "FAIL"
             print(
-                f"  [{tag}] fixture={r['fixture']:22s} verdict={r['status']:4s} "
+                f"  [{tag}] fixture={r['fixture']:28s} verdict={r['status']:4s} "
                 f"expect={'PASS' if r['expect_pass'] else 'FAIL':4s} errs={len(r['errors'])}"
             )
         print(f"BASEBAND_LIVE_VERIFY_FIXTURES_{summary['status']} ({summary['matched']}/{summary['total']})")
     return 0 if all_ok else 2
 
 
-def run_com7_readonly(port: str, hot_py: str, profile: str, as_json: bool) -> int:
-    cmd = [sys.executable, hot_py, "--port", port, "run", READONLY_SYSCTL_CMD]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if proc.returncode != 0:
+def _default_com7_runner(port: str, hot_py: str, cmd_str: str) -> tuple[int, str, str]:
+    assert_readonly_command(cmd_str)
+    cmd = [sys.executable, hot_py, "--port", port, "run", cmd_str]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def run_com7_readonly(
+    port: str,
+    hot_py: str,
+    profile: str,
+    as_json: bool,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+    runner: Callable[[str, str, str], tuple[int, str, str]] = _default_com7_runner,
+) -> int:
+    assert_readonly_command(READONLY_SYSCTL_CMD)
+    rc, stdout, stderr = runner(port, hot_py, READONLY_SYSCTL_CMD)
+    if rc != 0:
         err_obj = {
             "schema": VERIFY_SCHEMA,
             "mode": "com7-readonly",
             "status": "FAIL",
-            "errors": [f"com7_readonly_cmd_failed(rc={proc.returncode})"],
-            "stderr": proc.stderr.strip()[:400],
+            "readonly": True,
+            "lun5_touched": False,
+            "errors": [f"com7_readonly_cmd_failed(rc={rc})"],
+            "stderr": stderr.strip()[:400],
         }
+        write_optional_reports(err_obj, html_path, md_path)
         print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
         return 2
-    bb, qmi, ipa = split_combined_sysctl_text(proc.stdout)
+    bb, qmi, ipa = split_combined_sysctl_text(stdout)
     res = evaluate_snapshot(qmi, ipa, bb, expect_profile=profile)
     res["mode"] = "com7-readonly"
+    write_optional_reports(res, html_path, md_path)
     print(json.dumps(res, indent=2, sort_keys=True) if as_json else f"VERDICT={res['status']} errors={res['errors']}")
     return 0 if res["status"] == "PASS" else 2
 
 
+def collect_com7_series(
+    port: str,
+    hot_py: str,
+    count: int,
+    interval_ms: int,
+    profile: str,
+    ipa_only: bool,
+    as_json: bool,
+    html_path: Path | None = None,
+    md_path: Path | None = None,
+    runner: Callable[[str, str, str], tuple[int, str, str]] = _default_com7_runner,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> int:
+    if count < 2 or count > 60:
+        raise ValueError(f"com7_series_count_out_of_range(2..60, got={count})")
+    if interval_ms < 100 or interval_ms > 60000:
+        raise ValueError(f"com7_series_interval_out_of_range(100..60000ms, got={interval_ms})")
+
+    samples: list[dict[str, Any]] = []
+    for idx in range(count):
+        assert_readonly_command(READONLY_SYSCTL_CMD)
+        rc, stdout, stderr = runner(port, hot_py, READONLY_SYSCTL_CMD)
+        if rc != 0:
+            err_obj = {
+                "schema": SERIES_SCHEMA,
+                "mode": "com7-series-readonly",
+                "status": "FAIL",
+                "readonly": True,
+                "lun5_touched": False,
+                "sample_count": len(samples),
+                "errors": [f"com7_series_capture_failed(sample={idx},rc={rc})"],
+                "stderr": stderr.strip()[:400],
+            }
+            write_optional_reports(err_obj, html_path, md_path)
+            print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
+            return 2
+        bb, qmi, ipa = split_combined_sysctl_text(stdout)
+        samples.append({"label": f"S{idx}", "ts_ms": idx * interval_ms, "bb": bb, "qmi": qmi, "ipa": ipa})
+        if idx + 1 < count:
+            sleeper(interval_ms / 1000.0)
+
+    res = evaluate_series(samples, expect_profile=profile, ipa_only=ipa_only, interval_ms=interval_ms)
+    res["mode"] = "com7-series-readonly"
+    write_optional_reports(res, html_path, md_path)
+    if as_json:
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        print(
+            f"BASEBAND_SERIES_VERIFY_{res['status']} samples={res['sample_count']} "
+            f"profile={res['profile']} errors={res['errors']}"
+        )
+    return 0 if res["status"] == "PASS" else 2
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry verifier")
-    ap.add_argument("--offline-fixture", choices=["all", *OFFLINE_FIXTURES.keys()])
-    ap.add_argument("--stdin", action="store_true", help="Read combined sysctl lines from stdin")
+    fixture_choices = [
+        "all",
+        "single-all",
+        "series-all",
+        *OFFLINE_FIXTURES.keys(),
+        *SERIES_FIXTURES.keys(),
+    ]
+    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry & time-series verifier")
+    ap.add_argument("--offline-fixture", choices=fixture_choices)
+    ap.add_argument("--stdin", action="store_true", help="Read combined single-snapshot sysctl lines from stdin")
+    ap.add_argument("--series", type=Path, help="Read multi-sample time-series file (JSON array, NDJSON, or text)")
+    ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample time-series from stdin")
     ap.add_argument("--qmi-stats-file", type=Path)
     ap.add_argument("--ipa-stats-file", type=Path)
     ap.add_argument("--bb-stats-file", type=Path)
     ap.add_argument("--com7", type=str, help="Read-only COM7 port (e.g. COM7)")
+    ap.add_argument("--com7-series", type=int, help="Capture N readonly time-series samples over --com7 (2..60)")
+    ap.add_argument("--interval-ms", type=int, default=500, help="Interval between time-series samples in ms (default 500)")
     ap.add_argument("--hot-py", type=str, default="tools/hot.py")
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any")
     ap.add_argument("--ipa-only", action="store_true", help="Validate hw.nx789j_ipa_stats only")
+    ap.add_argument("--report-html", type=Path, help="Write zero-dependency offline HTML5 diagnostic dashboard")
+    ap.add_argument("--report-md", type=Path, help="Write concise pure-LF Markdown summary report")
     ap.add_argument("--json", action="store_true", help="Emit machine-parseable JSON verdict")
     args = ap.parse_args()
 
     if args.offline_fixture:
-        return run_offline_fixtures(args.offline_fixture, args.json)
+        return run_offline_fixtures(args.offline_fixture, args.json, args.report_html, args.report_md)
+
+    if args.com7_series is not None:
+        port = args.com7 or "COM7"
+        return collect_com7_series(
+            port,
+            args.hot_py,
+            args.com7_series,
+            args.interval_ms,
+            args.expect_profile,
+            args.ipa_only,
+            args.json,
+            args.report_html,
+            args.report_md,
+        )
+
     if args.com7:
-        return run_com7_readonly(args.com7, args.hot_py, args.expect_profile, args.json)
+        return run_com7_readonly(
+            args.com7,
+            args.hot_py,
+            args.expect_profile,
+            args.json,
+            args.report_html,
+            args.report_md,
+        )
+
+    if args.series is not None or args.series_stdin:
+        raw_series = sys.stdin.read() if args.series_stdin else args.series.read_text(encoding="utf-8")
+        samples = parse_series_text(raw_series)
+        res = evaluate_series(
+            samples,
+            expect_profile=args.expect_profile,
+            ipa_only=args.ipa_only,
+            interval_ms=args.interval_ms,
+        )
+        res["mode"] = "series-stdin" if args.series_stdin else "series-file"
+        write_optional_reports(res, args.report_html, args.report_md)
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(
+                f"BASEBAND_SERIES_VERIFY_{res['status']} samples={res['sample_count']} "
+                f"profile={res['profile']} errors={res['errors']}"
+            )
+        return 0 if res["status"] == "PASS" else 2
 
     bb_t: str | None = None
     qmi_t: str | None = None
@@ -614,13 +1679,17 @@ def main() -> int:
         ipa_t = args.ipa_stats_file.read_text(encoding="utf-8").strip()
 
     if bb_t is None and qmi_t is None and ipa_t is None:
-        ap.error("Specify one of --offline-fixture, --stdin, --com7, or --ipa-stats-file/--qmi-stats-file")
+        ap.error("Specify one of --offline-fixture, --stdin, --series, --series-stdin, --com7, --com7-series, or stats files")
 
     res = evaluate_snapshot(qmi_t, ipa_t, bb_t, expect_profile=args.expect_profile, ipa_only=args.ipa_only)
+    write_optional_reports(res, args.report_html, args.report_md)
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
-        print(f"BASEBAND_LIVE_VERIFY_{res['status']} profile={res['profile']} errors={res['errors']} warnings={res['warnings']}")
+        print(
+            f"BASEBAND_LIVE_VERIFY_{res['status']} profile={res['profile']} "
+            f"errors={res['errors']} warnings={res['warnings']}"
+        )
     return 0 if res["status"] == "PASS" else 2
 
 

@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave8`）
+> 最后核验与更新：2026-12-07（`v58-wave9`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -31,6 +31,9 @@
 - **Wave 8（`v58-wave8`）硬件安全 `pdp_ip0` 上行多 TRE 门铃合批 + 零写入只读基带验收 CLI**：
   - **SM8750 `EP 2` 硬件安全约束实证与上行门铃合批（`hakios_ipa_v55.c`）**：经核验 `AP_MODEM_TX`（`EP 2` / GSI `Ch 11`）在原厂 `ipam.ko` 与 Linux 主线均运行于 `ENDP_INIT_AGGR=BYPASS(0)`（每 TRE 严格承载 1 个 QMAPv5 帧，严禁单缓冲多帧拼接或设置 `BEI` 跳过完成事件）；Wave 8 在保持 1 帧/TRE 与 `IEOT` 精确回收不变的前提下，将 `ipa_pdp_output()` 升级为单次 `ipa_tx_lock()` 窗口内最多消费 `IPA_UL_BATCH_MAX_PKTS=8` 个 `mbuf_nextpkt` 链包，并将 `pdp_ip0`（`>=128 B`）连续大包合并至 **单次 GSI `CH_DOORBELL` MMIO**（峰值上传减少最多 8x 门铃与锁竞争），同时保证 `pdp_ip1` VoLTE RTP/SIP、QMAP 控制帧、`<128 B` 小包、`ENOBUFS` 及 `hakios_ipa_poll()` 均即时零延迟刷出；新增运行期开关 `hw.nx789j_ipa_ul_batch`（`0=off, 1=auto`）与 `w8(ub=...,vi=...)` 遥测。
   - **零写入只读基带自动化验收工具（`scripts/kernel/verify_baseband_live.py`）**：严格只读、零 `LUN 5` 触碰、零 PII 守卫，支持 `--offline-fixture all`（9 组离线正/负夹具）、`--stdin`（C 驱动真实遥测端到端管道校验）与 `--com7`（通过 `tools/hot.py` 仅执行只读 `sysctl` 采集），输出 `nx789j.baseband.verify.v1` 结构化 JSON 判决。
+- **Wave 9（`v58-wave9`）只读多帧时序基带校验（`nx789j.baseband.series.v1`）+ 零外链离线 HTML/MD 清晨诊断看板**：
+  - **多帧时序不变量引擎（`scripts/kernel/verify_baseband_live.py`）**：新增 `--series` / `--series-stdin` / `--com7-series <N> --interval-ms <ms>` 与 `assert_readonly_command()` 白名单守卫（拒绝一切写 `sysctl -w` / shell 元字符 / `LUN 5` / `boot_b` 路径），严格校验跨帧 IPA/QMI 计数单调性、VoLTE `pdp_ip1` 零新增 `>60 ms` 抖动、恒定 SIM 掩码下 DSDS `0x004B` 稳态防抖及零 GSI IRQ 风暴；离线夹具扩充至 **15 组**（9 单帧 + 6 多帧时序）。
+  - **离线 HTML5/Markdown 诊断看板**：新增 `--report-html`（内联 SVG 吞吐/门铃合批/VoLTE 时序折线与 KPI 卡片，严格 `html.escape` XSS 防护、零外部 CDN/JS、纯 LF）与 `--report-md`，并在 `test_ipa_v55_host.py` 新增 **Suite T** 真实 4 阶段 C→Py 时序 E2E 闭环验证（同步记录 `#993` 用户态 `supportedPDPContextCount 10->4` 与 VoNR/EPS Fallback 全链路对齐结论）。
 
 ---
 
@@ -51,6 +54,6 @@
    - `sysctl hw.nx789j_bb_qmi_stats`：含 `dsds(p=<policy>,sim=<pres>/<abs>,srv=<s0>/<s1>,tgt=<applied>,t=<4b_cnt>,d=<call_defer>,em=<sub1_emerg>)` 与 `wk(v=<voice_ind>,s=<wms_ind>,dv=<dark_voice_wakes>,g=<max_gap_ms>)`。
    - `sysctl hw.nx789j_ipa_stats`：含 `w6(db=<saved>,mc=<hit>/<miss>,csk=<coalesce_skips>,ew=<enobufs_wakes>)`、`w7(b=<submits>/<multi>/<max_pkts>,fc=<dis>/<en>/<drops>,wm=<volte_wm_throttles>,p1w=<wakes>/<sig>/<max_lat_ms>)` 与 `w8(ub=<ul_batches>/<db_saved>/<max_batch>,vi=<volte_imm>)`。
    - 运行期 A/B 调优开关（无需修改 `cmdline`）：`hw.nx789j_bb_dsds_policy`（`0..4`）、`hw.nx789j_ipa_irq_coalesce`（`0..1`）与 `hw.nx789j_ipa_ul_batch`（`0..1`）。
-   - 一键零写只读验收：`python3 scripts/kernel/verify_baseband_live.py --offline-fixture all --json` / `--com7 COM7 --expect-profile healthy-single-sim --json`。
+   - 一键零写只读验收：`python3 scripts/kernel/verify_baseband_live.py --offline-fixture all --json` / `--com7-series 6 --interval-ms 500 --expect-profile bulk-5g-upload --report-html baseband_report.html --report-md baseband_report.md --json`。
 2. **后续演进候选**：
    - 结合 `v58-wave6`/`v58-wave7`/`v58-wave8` 实机回采的 `verify_baseband_live.py` 遥测快照，开展 5G 满载上传并发 VoLTE 通话压测、暗屏来电延迟统计与双卡弱网 `policy=1` vs `4` 功耗/抖动闭环调优。
