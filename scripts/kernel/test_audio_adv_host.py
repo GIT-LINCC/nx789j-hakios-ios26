@@ -1004,6 +1004,101 @@ main(void)
 		printf("C2PY_AUDIO_DSP:%s\n", dsp_buf);
 	}
 
+	/* 11. Wave-8: 50,000-step deterministic ASan+UBSan Audio/AEC/DSP/Ref-Ring/5-Way-Route fuzz */
+	{
+		uint32_t rng = 0x41554438u;
+		uint64_t ref_wr = 4096ULL, ref_cur = 3136ULL;
+		struct redwood_speaker_dsp_state fdsp;
+		struct redwood_speaker_dsp_config fdcfg;
+		struct hakios_dada_aec_state faec;
+		redwood_speaker_dsp_reset(&fdsp, REDWOOD_DSP_PRESET_MUSIC);
+		hakios_dada_aec_reset(&faec);
+		uint32_t dsp_blocks = 0u, aec_blocks = 0u;
+
+		for (uint32_t step = 0u; step < 50000u; step++) {
+			rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+
+			/* 11a. Ref-ring lag clamp & underflow guard (every step = 50,000x) */
+			uint32_t adv_wr = (rng & 0x1fffu);
+			ref_wr += adv_wr;
+			if ((rng & 0x3fu) == 0u) {
+				/* Inject cursor > written wrap/underflow edge */
+				ref_cur = ref_wr + 1u + (rng & 0xffu);
+			}
+			uint32_t want = 1u + ((rng >> 13) % 960u);
+			uint32_t got = hakios_dada_ref_ring_adjust(ref_wr, &ref_cur, want);
+			assert(got <= want && ref_cur <= ref_wr);
+			assert((ref_wr - ref_cur) <= 1920ULL);
+			ref_cur += got;
+
+			/* 11b. 5-way route arbitration + M7 voice params + effective_below (every step = 50,000x) */
+			struct hakios_dada_route_plan frp;
+			struct hakios_dada_voice_params fvp;
+			uint32_t r_in = (rng >> 8) % 7u;
+			uint32_t vm_in = (rng >> 11) & 3u;
+			hakios_dada_audio_plan_route(r_in, vm_in, &frp);
+			assert(frp.route <= 4u && frp.speaker_hw_route <= 2u);
+			hakios_dada_voice_params_for(vm_in, &fvp);
+			if (vm_in == 1u || vm_in == 2u) {
+				assert(fvp.loopback_budget_ms == 100u);
+			}
+			uint32_t base_b = (rng >> 16) % 240u;
+			uint32_t ios_ex = (rng >> 24) & 63u;
+			uint32_t eff = hakios_dada_effective_below(base_b, frp.speaker_hw_route, vm_in, ios_ex);
+			assert(eff <= base_b + ios_ex);
+
+			/* 11c. Speaker DSP delay=0..8 + preset switching + full-scale stress (5,000 blocks) */
+			if ((step % 10u) == 0u) {
+				uint32_t pr = (rng >> 2) & 3u;
+				redwood_speaker_dsp_default_config(pr, &fdcfg);
+				fdcfg.delay_l = (rng >> 4) % 9u;
+				fdcfg.delay_r = (rng >> 8) % 9u;
+				redwood_speaker_dsp_set_config(&fdsp, &fdcfg);
+				int16_t spcm[32];
+				for (int i = 0; i < 32; i++) {
+					rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+					spcm[i] = (i < 4) ? ((i & 1) ? 32767 : -32768) : (int16_t)(rng & 0xffffu);
+				}
+				redwood_speaker_dsp_process(&fdsp, spcm, 16u);
+				assert(fdsp.cfg.delay_l <= REDWOOD_DSP_MAX_DELAY && fdsp.cfg.delay_r <= REDWOOD_DSP_MAX_DELAY);
+				assert(fdsp.stats.frames == (uint64_t)(dsp_blocks + 1u) * 16u);
+				assert(fdsp.stats.clipped_samples == 0u);
+				if (fdsp.cfg.drc_enable != 0u) {
+					for (int i = 0; i < 32; i++) {
+						int32_t a = spcm[i] < 0 ? -(int32_t)spcm[i] : (int32_t)spcm[i];
+						assert(a <= (int32_t)REDWOOD_DSP_DEFAULT_CEILING);
+					}
+				}
+				dsp_blocks++;
+			}
+
+			/* 11d. Fixed-point Q15 NLMS AEC + 150 Hz HPF + Dual-Beam mix (5,000 blocks) */
+			if ((step % 10u) == 5u) {
+				struct redwood_aec_config fac;
+				fac.enable = 1u;
+				fac.hpf_enable = (rng & 1u);
+				fac.step_shift = 1u + ((rng >> 1) % 5u);
+				fac.dtd_thresh_q8 = 128u + ((rng >> 4) % 120u);
+				int16_t far_b[32], near_b[32], stereo_b[64], mono_b[32];
+				for (int i = 0; i < 32; i++) {
+					rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+					far_b[i] = (int16_t)(rng & 0x7fffu) - 16384;
+					near_b[i] = (int16_t)((rng >> 16) & 0xffffu);
+					stereo_b[2 * i] = (i == 0) ? -32768 : far_b[i];
+					stereo_b[2 * i + 1] = (i == 0) ? -32768 : near_b[i];
+				}
+				hakios_dada_mic_dual_beam_mix(stereo_b, mono_b, 32u);
+				hakios_dada_aec_process(&faec, &fac, far_b, near_b, 32u);
+				assert(faec.x_pos < HAKIOS_AEC_TAPS);
+				assert(hakios_dada_aec_erle_x10(&faec) <= 900u);
+				aec_blocks++;
+			}
+		}
+		assert(dsp_blocks == 5000u && aec_blocks == 5000u);
+		printf("  [PASS] Wave-8 50,000-step Audio ref-ring/route/DSP(%u)/AEC(%u) fuzz (ASan+UBSan clean)\n",
+		    dsp_blocks, aec_blocks);
+	}
+
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
 	return 0;
 }
@@ -2124,7 +2219,50 @@ def run_daudio_asan_tests() -> None:
             input=json.dumps(pii_bundle), capture_output=True, text=True, check=False,
         )
         assert p_pii.returncode == 1 and json.loads(p_pii.stdout)["zero_pii_ok"] is False
-        print(f"  [PASS] Wave-7 real C->Python Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) + verifier all ({o_all['checks_passed']}/0) + series-all ({o_ser['checks_passed']}/0) + zero-CDN HTML/MD + XSS/PII OK")
+
+        # Wave-8: COM6 serial-all replay audit + cross-wave `--compare BASE CUR` (PASS rc=0 & regression rc=2)
+        sl_html = td_p / "w8_serial.html"
+        sl_md = td_p / "w8_serial.md"
+        p_sl = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "serial-all", "--json", "--report-html", str(sl_html), "--report-md", str(sl_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_sl.returncode == 0, f"verifier --offline-fixture serial-all failed:\n{p_sl.stdout}\n{p_sl.stderr}"
+        o_sl = json.loads(p_sl.stdout)
+        assert o_sl["schema"] == "nx789j.btaudio_iris.serial.v1" and o_sl["verdict"] == "PASS"
+        sl_html_raw = sl_html.read_bytes()
+        assert b"\r" not in sl_html_raw and b"\r" not in sl_md.read_bytes()
+        sl_txt = sl_html_raw.decode("utf-8")
+        assert "COM6 Serial Boot Timeline" in sl_txt and "http://" not in sl_txt and "https://" not in sl_txt and "<script" not in sl_txt.lower()
+        assert "02:78:9e:a9:ab:0a" not in sl_txt
+
+        base_json = td_p / "w8_base.json"
+        cur_bad_json = td_p / "w8_bad.json"
+        diff_html = td_p / "w8_diff.html"
+        diff_md = td_p / "w8_diff.md"
+        base_json.write_text(p_c2py.stdout, encoding="utf-8")
+        p_cmp_ok = subprocess.run(
+            [sys.executable, str(verifier), "--compare", str(base_json), str(base_json), "--report-html", str(diff_html), "--report-md", str(diff_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cmp_ok.returncode == 0 and json.loads(p_cmp_ok.stdout)["schema"] == "nx789j.btaudio_iris.diff.v1"
+        bad_v = json.loads(p_c2py.stdout)
+        bad_v["shared_rails_touched"] = 1
+        bad_v["telemetry"]["audio_adv"]["aec_erle_x10"] = 200
+        cur_bad_json.write_text(json.dumps(bad_v, indent=2) + "\n", encoding="utf-8")
+        p_cmp_bad = subprocess.run(
+            [sys.executable, str(verifier), "--compare", str(base_json), str(cur_bad_json), "--report-html", str(diff_html), "--report-md", str(diff_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cmp_bad.returncode == 2, f"Expected --compare regression rc=2, got {p_cmp_bad.returncode}"
+        o_diff = json.loads(p_cmp_bad.stdout)
+        assert o_diff["verdict"] == "FAIL" and len(o_diff["regressions"]) >= 2
+        assert b"\r" not in diff_html.read_bytes() and b"\r" not in diff_md.read_bytes()
+        print(
+            f"  [PASS] Wave-7/8 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
+            f"+ verifier all({o_all['checks_passed']}/0) + series-all({o_ser['checks_passed']}/0) "
+            f"+ serial-all({o_sl['checks_passed']}/0) + compare(rc=0/2) + zero-CDN HTML/MD + XSS/PII OK"
+        )
 
 
 def run_plugin_asan_stress_tests() -> None:

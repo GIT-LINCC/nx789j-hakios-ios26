@@ -1079,6 +1079,177 @@ int main(void) {
         assert(rfsm.active_bt_route == BT_AUDIO_ROUTE_BT_HFP && rfsm.switches == 1u);
     }
 
+    /* 16. Wave-8: 50,000-step deterministic ASan+UBSan state-machine fuzz
+     *     (H4 split-chunk TX framing + ACL/SCO/ISO handle lifecycle + voice pump cap + BlueTool route FSM rollback) */
+    {
+        uint32_t rng = 0x57415638u;
+        struct redwood_bt_h4_tx_state ftx;
+        struct redwood_bt_rx_filter_state frx;
+        struct bt_route_fsm frfsm;
+        memset(&ftx, 0, sizeof(ftx));
+        memset(&frx, 0, sizeof(frx));
+        memset(&frfsm, 0, sizeof(frfsm));
+        uint8_t cur_route = BT_AUDIO_ROUTE_SPEAKER;
+        uint32_t h4_pkts_fuzz = 0u;
+        uint32_t rx_evts_fuzz = 0u;
+        uint32_t route_rollbacks = 0u;
+
+        for (uint32_t step = 0u; step < 50000u; step++) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            uint32_t op = rng % 5u;
+
+            if (op == 0u || op == 1u) {
+                /* Arbitrary split-chunk H4 TX packet (CMD / A2DP AAC / SCO / ISO) */
+                uint8_t pkt[56];
+                uint32_t plen = 0u;
+                uint32_t kind = (rng >> 4) & 3u;
+                uint16_t hdl = (uint16_t)(0x0010u + ((rng >> 8) & 7u));
+                if (kind == 0u) {
+                    uint8_t pl = (uint8_t)((rng >> 12) & 7u);
+                    pkt[0] = QCA_HCI_PKT_CMD;
+                    pkt[1] = (uint8_t)((rng >> 16) & 0xffu);
+                    pkt[2] = (uint8_t)(0x0cu | ((rng >> 20) & 0x03u));
+                    pkt[3] = pl;
+                    for (uint8_t k = 0; k < pl; k++) pkt[4u + k] = (uint8_t)(k ^ step);
+                    plen = 4u + pl;
+                } else if (kind == 1u) {
+                    /* 48-byte A2DP AAC ACL packet */
+                    memset(pkt, 0, 48u);
+                    pkt[0] = QCA_HCI_PKT_ACL;
+                    pkt[1] = (uint8_t)(hdl & 0xffu);
+                    pkt[2] = (uint8_t)(0x20u | ((hdl >> 8) & 0x0fu));
+                    pkt[3] = 43u; pkt[4] = 0u;
+                    pkt[5] = 39u; pkt[6] = 0u;
+                    pkt[7] = 0x45u; pkt[8] = 0x00u;
+                    pkt[9] = 0x80u; pkt[10] = 96u;
+                    pkt[21] = 0x47u; pkt[22] = 0xfcu;
+                    plen = 48u;
+                } else if (kind == 2u) {
+                    uint8_t sl = (uint8_t)(4u + ((rng >> 12) & 15u));
+                    pkt[0] = QCA_HCI_PKT_SCO;
+                    pkt[1] = (uint8_t)(hdl & 0xffu);
+                    pkt[2] = (uint8_t)((hdl >> 8) & 0x0fu);
+                    pkt[3] = sl;
+                    memset(pkt + 4u, 0x55, sl);
+                    plen = 4u + sl;
+                } else {
+                    uint16_t il = (uint16_t)(4u + ((rng >> 12) & 15u));
+                    pkt[0] = QCA_HCI_PKT_ISO;
+                    pkt[1] = (uint8_t)(hdl & 0xffu);
+                    pkt[2] = (uint8_t)((hdl >> 8) & 0x0fu);
+                    pkt[3] = (uint8_t)(il & 0xffu);
+                    pkt[4] = (uint8_t)((il >> 8) & 0x3fu);
+                    memset(pkt + 5u, 0xaa, il);
+                    plen = 5u + il;
+                }
+                uint32_t off = 0u;
+                while (off < plen) {
+                    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                    uint32_t ch = 1u + (rng % 7u);
+                    if (ch > plen - off) ch = plen - off;
+                    uint32_t fspan = 0u;
+                    bool fis_cmd = false;
+                    uint32_t sub = 0u;
+                    while (sub < ch) {
+                        assert(redwood_bt_h4_tx_step(&ftx, pkt + off + sub, ch - sub, &fspan, &fis_cmd));
+                        assert(fspan > 0u && fspan <= (ch - sub));
+                        assert(ftx.hdr_got <= sizeof(ftx.hdr_buf));
+                        sub += fspan;
+                    }
+                    off += ch;
+                }
+                assert(ftx.rem_bytes == 0u && ftx.hdr_got == 0u);
+                h4_pkts_fuzz++;
+            } else if (op == 2u || op == 3u) {
+                /* Random HCI RX ACL/SCO/ISO connect, disconnect & LE adv split across 1..5 byte chunks */
+                uint8_t ev[24];
+                uint32_t elen = 0u;
+                uint16_t hdl = (uint16_t)(0x0010u + ((rng >> 8) & 15u));
+                uint32_t ek = (rng >> 4) & 3u;
+                if (ek == 0u) {
+                    /* Connection Complete (ACL) */
+                    memset(ev, 0, 14u);
+                    ev[0] = 0x04u; ev[1] = 0x03u; ev[2] = 0x0bu; ev[3] = 0x00u;
+                    ev[4] = (uint8_t)(hdl & 0xffu); ev[5] = (uint8_t)(hdl >> 8);
+                    ev[12] = 0x01u;
+                    elen = 14u;
+                } else if (ek == 1u) {
+                    /* Synchronous Connection Complete (eSCO) */
+                    memset(ev, 0, 20u);
+                    ev[0] = 0x04u; ev[1] = 0x2cu; ev[2] = 0x11u; ev[3] = 0x00u;
+                    ev[4] = (uint8_t)(hdl & 0xffu); ev[5] = (uint8_t)(hdl >> 8);
+                    ev[12] = 0x02u; ev[19] = (uint8_t)(2u + (rng & 1u));
+                    elen = 20u;
+                } else if (ek == 2u) {
+                    /* Disconnection Complete */
+                    ev[0] = 0x04u; ev[1] = 0x05u; ev[2] = 0x04u; ev[3] = 0x00u;
+                    ev[4] = (uint8_t)(hdl & 0xffu); ev[5] = (uint8_t)(hdl >> 8); ev[6] = 0x13u;
+                    elen = 7u;
+                } else {
+                    /* LE Adv Report */
+                    uint8_t adv_e[16] = { 0x04, 0x3e, 13, 0x02, 0x01, 0x00, 0x01, 1,2,3,4,5,6, 0x01, 0xaa, (uint8_t)(int8_t)-62 };
+                    memcpy(ev, adv_e, 16u);
+                    elen = 16u;
+                }
+                uint32_t off = 0u;
+                while (off < elen) {
+                    uint32_t ch = 1u + ((rng >> (off & 7u)) % 5u);
+                    if (ch > elen - off) ch = elen - off;
+                    redwood_bt_filter_rx_stream(&frx, ev + off, ch);
+                    off += ch;
+                }
+                assert(frx.acl_handle_cnt <= REDWOOD_BT_MAX_ACL_HANDLES);
+                assert(frx.sco_handle_cnt <= REDWOOD_BT_MAX_SCO_HANDLES);
+                assert(frx.iso_handle_cnt <= REDWOOD_BT_MAX_ISO_HANDLES);
+                for (uint8_t a = 0; a < frx.acl_handle_cnt; a++) {
+                    for (uint8_t b = a + 1u; b < frx.acl_handle_cnt; b++) {
+                        assert(frx.acl_handles[a] != frx.acl_handles[b]);
+                    }
+                }
+                bool has_voice = (frx.sco_handle_cnt != 0u || frx.iso_handle_cnt != 0u);
+                uint32_t req_sleep = 1000u + (rng % 200000u);
+                uint32_t capped = bt_pump_voice_cap_us(req_sleep, has_voice);
+                if (has_voice) {
+                    assert(capped <= 4000u && capped <= req_sleep);
+                } else {
+                    assert(capped == req_sleep);
+                }
+                rx_evts_fuzz++;
+            } else {
+                /* BlueTool 5-way route FSM + random sysctl failure rollback */
+                struct bt_audio_link_state flnk;
+                memset(&flnk, 0, sizeof(flnk));
+                flnk.serving = (rng & 8u) ? 1u : 0u;
+                flnk.acl = frx.acl_handle_cnt;
+                flnk.sco = frx.sco_handle_cnt;
+                flnk.iso = frx.iso_handle_cnt;
+                flnk.a2dp = (flnk.serving && flnk.acl > 0u && ((rng >> 4) & 1u)) ? 1u : 0u;
+                flnk.hint = (flnk.sco > 0u || flnk.iso > 0u) ? 3u : (flnk.a2dp ? 2u : 0u);
+                struct bt_route_fsm fsave = frfsm;
+                bool fapply = false;
+                uint32_t ftgt = cur_route;
+                bluetool_bt_audio_route_step(&frfsm, &flnk, cur_route, &fapply, &ftgt);
+                assert(ftgt <= BT_AUDIO_ROUTE_USBC);
+                if (fapply) {
+                    int rc = ((rng >> 6) & 3u) == 0u ? -1 : 0;
+                    bluetool_bt_audio_route_commit(&frfsm, &fsave, rc);
+                    if (rc != 0) {
+                        assert(memcmp(&frfsm, &fsave, sizeof(frfsm)) == 0);
+                        route_rollbacks++;
+                    } else {
+                        cur_route = (uint8_t)ftgt;
+                    }
+                }
+                assert(frfsm.active_bt_route == 0u ||
+                       frfsm.active_bt_route == BT_AUDIO_ROUTE_BT_A2DP ||
+                       frfsm.active_bt_route == BT_AUDIO_ROUTE_BT_HFP);
+            }
+        }
+        assert(h4_pkts_fuzz > 15000u && rx_evts_fuzz > 15000u && route_rollbacks > 100u);
+        printf("[PASS] Wave-8 50,000-step BT H4-split/ACL-SCO-ISO/voice-cap/route-FSM fuzz (h4=%u rx=%u rollbacks=%u, ASan+UBSan clean)\n",
+               h4_pkts_fuzz, rx_evts_fuzz, route_rollbacks);
+    }
+
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
     return 0;
 }

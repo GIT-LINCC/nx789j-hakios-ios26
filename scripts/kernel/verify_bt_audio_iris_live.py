@@ -25,8 +25,10 @@ Modes:
 Schemas:
   - Single-shot: "nx789j.btaudio_iris.verify.v1"
   - Time-series: "nx789j.btaudio_iris.series.v1"
-Auto-discovered by scripts/cam_eval/fleet_dashboard.py (--run-all-offline-ci & --run-live-com7).
-Exit codes: 0 = PASS, 1 = FAIL, 2 = invalid arguments / readonly violation.
+  - Serial log:  "nx789j.btaudio_iris.serial.v1"
+  - Cross-wave:  "nx789j.btaudio_iris.diff.v1"
+Auto-discovered by scripts/cam_eval/fleet_dashboard.py (--run-all-offline-ci, --run-live-com7 & --serial-log).
+Exit codes: 0 = PASS, 1 = FAIL, 2 = regression (--compare) / invalid arguments / readonly violation.
 """
 from __future__ import annotations
 
@@ -42,6 +44,8 @@ from typing import Any, Callable, Sequence
 
 SINGLE_SCHEMA = "nx789j.btaudio_iris.verify.v1"
 SERIES_SCHEMA = "nx789j.btaudio_iris.series.v1"
+SERIAL_SCHEMA = "nx789j.btaudio_iris.serial.v1"
+DIFF_SCHEMA = "nx789j.btaudio_iris.diff.v1"
 
 CORE_REQUIRED_SYSCTLS: tuple[str, ...] = (
     "hw.nx789j_bt_stats",
@@ -70,6 +74,8 @@ ROUTE_NAMES: dict[int, str] = {
 BT_STATES = frozenset({"idle", "probing", "ready", "off", "error"})
 VALID_PROFILES = ("any", "boot-idle", "bt-a2dp", "hfp-call", "earpiece-call", "iris-video")
 VALID_SERIES_PROFILES = ("any", "a2dp-disconnect", "hfp-call-soak", "iris-session-lifecycle")
+VALID_SERIAL_PROFILES = ("any", "clean-boot", "a2dp-hfp-active", "iris-video")
+MAC_ADDR_RE = re.compile(r"\b[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\b")
 
 LIVE_PORT_RE = re.compile(
     r"^(?:COM\d{1,3}|/dev/(?:tty(?:USB|ACM|S)\d+|(?:tty|cu)\.[A-Za-z0-9._-]+))$",
@@ -129,23 +135,28 @@ def assert_readonly_com7_argv(argv: Sequence[str]) -> None:
             raise ValueError(f"READONLY_VIOLATION: forbidden token in COM7 argv: {argv!r}")
 
 
-def _strip_sysctl_prefix(line: str, expected_name: str = "") -> str:
+def _strip_sysctl_prefix(line: str, expected_name: str = "", strip_nul: bool = True) -> str:
     """Normalize hot.py (`status=0: ...`), `sysctl` (`hw.foo: ...`), or raw lines."""
-    s = line.strip()
-    m_hot = re.match(r"^status\s*=\s*(-?\d+)\s*:\s*(.*)$", s)
+    s = line.rstrip("\r\n")
+    if strip_nul:
+        s = s.replace("\x00", "").strip()
+    m_hot = re.match(r"^status\s*=\s*(-?\d+)\s*:\s?(.*)$", s, flags=re.DOTALL)
     if m_hot:
         st = int(m_hot.group(1))
         if st != 0:
-            raise ValueError(f"hot.py sysctl returned non-zero status={st}: {m_hot.group(2)}")
-        s = m_hot.group(2).strip()
+            raise ValueError(f"hot.py sysctl returned non-zero status={st}: {m_hot.group(2).replace(chr(0), '')}")
+        s = m_hot.group(2).strip() if strip_nul else m_hot.group(2)
     if expected_name:
         if s.startswith(expected_name + ":"):
-            return s[len(expected_name) + 1:].strip()
+            rest = s[len(expected_name) + 1:]
+            return rest.strip() if strip_nul else rest.lstrip(" ")
         if s.startswith(expected_name + "="):
-            return s[len(expected_name) + 1:].strip()
-    m_gen = re.match(r"^hw\.nx789j_[a-z0-9_]+\s*[:=]\s*(.*)$", s)
-    if m_gen:
-        return m_gen.group(1).strip()
+            rest = s[len(expected_name) + 1:]
+            return rest.strip() if strip_nul else rest.lstrip(" ")
+    if strip_nul:
+        m_gen = re.match(r"^hw\.nx789j_[a-z0-9_]+\s*[:=]\s*(.*)$", s)
+        if m_gen:
+            return m_gen.group(1).strip()
     return s
 
 
@@ -314,8 +325,13 @@ def parse_bt_audio_link(line: str) -> dict[str, int]:
 
 
 def parse_audio_route(line: str) -> int:
-    """Parse verbatim `hw.nx789j_audio_route` integer (0..4)."""
-    s = _strip_sysctl_prefix(line, "hw.nx789j_audio_route")
+    """Parse verbatim `hw.nx789j_audio_route` integer (0..4), including hot.py raw 4-byte LE int."""
+    s_raw = _strip_sysctl_prefix(line, "hw.nx789j_audio_route", strip_nul=False)
+    if "\x00" in s_raw:
+        raw_b = s_raw.encode("latin-1", errors="ignore")
+        if len(raw_b) in (4, 8):
+            return int.from_bytes(raw_b, "little", signed=True)
+    s = s_raw.replace("\x00", "").strip()
     toks = s.split()
     if not toks:
         raise ValueError("hw.nx789j_audio_route is empty")
@@ -600,6 +616,7 @@ def verify_snapshot(
             "zero_pii_ok": zero_pii_ok,
             "lun5_touched": False,
             "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
             "mode": source,
             "profile": profile,
             "checks_passed": sum(1 for c in checks if c["pass"]),
@@ -629,6 +646,7 @@ def verify_snapshot(
             "zero_pii_ok": zero_pii_ok,
             "lun5_touched": False,
             "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
             "mode": source,
             "profile": profile,
             "checks_passed": sum(1 for c in checks if c["pass"]),
@@ -853,6 +871,7 @@ def verify_snapshot(
     c_pass = sum(1 for c in checks if c["pass"])
     c_fail = len(checks) - c_pass
     verdict = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    iris_dma_leak = int(iris["dma_live"] or 0) if (iris["active"] == 0 and iris["dma_live"] is not None) else 0
     return {
         "schema": SINGLE_SCHEMA,
         "verdict": verdict,
@@ -860,6 +879,7 @@ def verify_snapshot(
         "zero_pii_ok": zero_pii_ok,
         "lun5_touched": False,
         "shared_rails_touched": bt["shared_rails_touched"],
+        "iris_dma_leak": iris_dma_leak,
         "mode": source,
         "profile": profile,
         "checks_passed": c_pass,
@@ -1032,6 +1052,7 @@ def verify_series(
     c_pass = sum(1 for c in checks if c["pass"])
     c_fail = len(checks) - c_pass
     verdict = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    max_dma_leak = max((int(r.get("iris_dma_leak") or 0) for r in per_sample), default=0)
     return {
         "schema": SERIES_SCHEMA,
         "verdict": verdict,
@@ -1039,6 +1060,7 @@ def verify_series(
         "zero_pii_ok": all_zero_pii,
         "lun5_touched": False,
         "shared_rails_touched": max_shared_rails,
+        "iris_dma_leak": max_dma_leak,
         "mode": source,
         "series_profile": series_profile,
         "sample_count": len(samples),
@@ -1080,10 +1102,21 @@ def _run_readonly_com7_sysctl(
     safe_name = assert_readonly_sysctl_name(sysctl_name)
     argv = [sys.executable, str(hot_py), "--port", safe_port, "sysctl", safe_name]
     assert_readonly_com7_argv(argv)
-    proc = runner(argv, capture_output=True, text=True, timeout=timeout_s, shell=False)
+    if runner is subprocess.run:
+        proc = runner(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            shell=False,
+        )
+    else:
+        proc = runner(argv, capture_output=True, text=True, timeout=timeout_s, shell=False)
     if proc.returncode != 0:
         raise RuntimeError(f"hot.py sysctl {safe_name} failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:160]}")
-    return (proc.stdout or "").strip()
+    return (proc.stdout or "").rstrip("\r\n")
 
 
 def capture_com7_snapshot(
@@ -1622,7 +1655,12 @@ def _run_mock_com7_selftest(is_series: bool) -> tuple[bool, str]:
         name = argv[5]
         queried.append(name)
         val = fix.get(name, "")
-        return subprocess.CompletedProcess(argv, 0, stdout=f"status=0: {val}\n" if val else "", stderr="")
+        if name == "hw.nx789j_audio_route" and val:
+            # Mirror real hotd/hot.py raw 4-byte LE SYSCTL_INT wire format
+            raw_le = int(val).to_bytes(4, "little", signed=True).decode("latin-1")
+            return subprocess.CompletedProcess(argv, 0, stdout=f"status=0: {raw_le}\n", stderr="")
+        # Mirror real hotd/hot.py trailing NUL byte on SYSCTL_PROC strings
+        return subprocess.CompletedProcess(argv, 0, stdout=f"status=0: {val}\x00\n" if val else "", stderr="")
 
     res = run_com7_single(
         port="COM7",
@@ -1635,10 +1673,506 @@ def _run_mock_com7_selftest(is_series: bool) -> tuple[bool, str]:
     return ok, f"verdict={res['verdict']} queries={len(queried)} readonly=True"
 
 
+# ---- Wave-8 COM6 Serial Boot-Log Replay Audit (`nx789j.btaudio_iris.serial.v1`) ----
+
+def _redact_mac(line: str) -> str:
+    return MAC_ADDR_RE.sub("<mac-redacted>", line)
+
+
+def verify_serial_log(
+    log_text: str,
+    serial_profile: str = "any",
+    source: str = "serial-log",
+) -> dict[str, Any]:
+    """Read-only COM6 boot/runtime serial log replay audit across BT, Audio/Speaker & Iris VPU."""
+    if serial_profile not in VALID_SERIAL_PROFILES:
+        raise ValueError(f"unsupported serial profile: {serial_profile!r}")
+
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    warnings: list[str] = []
+    timeline: list[dict[str, Any]] = []
+
+    def rec(name: str, ok: bool, detail: str, warn_only: bool = False) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            if warn_only:
+                warnings.append(f"{name}: {detail}")
+            else:
+                failures.append(f"{name}: {detail}")
+
+    pii_hits: list[str] = []
+    for label, pat in PII_OR_FORBIDDEN_PATTERNS:
+        if pat.search(log_text):
+            pii_hits.append(label)
+    zero_pii_ok = len(pii_hits) == 0
+    rec("serial_zero_pii_hygiene", zero_pii_ok, "clean" if zero_pii_ok else f"matched={pii_hits}")
+
+    bt_armed = False
+    bt_ready = False
+    bt_shared_rails_max = 0
+    bt_hwe_cnt = 0
+    bt_spmi_faults = 0
+    bt_a2dp_or_sco_evts = 0
+
+    spk_configured = False
+    spk_chip_id_seen = False
+    spk_rcv_prof_seen = False
+    spk_i2c_nack_cnt = 0
+    spk_emergency_pd_cnt = 0
+    spk_bus_busy_cnt = 0
+    spk_rcv_reject_cnt = 0
+
+    audio_smmu_or_gpr_faults = 0
+    audio_ready_lines = 0
+
+    iris_psc_ok = 0
+    iris_close_ok = 0
+    iris_enc_ok = 0
+    iris_fatal_cnt = 0
+    iris_dma_leak_cnt = 0
+
+    re_shared = re.compile(r"shared_rails_touched=(\d+)")
+    re_bt_hwe = re.compile(r"bt:\s*s3\s+rx\s+HCI\s+Hardware\s+Error", re.I)
+    re_bt_spmi_bad = re.compile(r"bt:.*(?:spmi.*(?:fail|broken|err)|r41.*(?:mutat|mismatch|bad))", re.I)
+    re_audio_bad = re.compile(r"daudio:.*(?:smmu.*fail|gpr.*timeout|fatal|abort|panic)", re.I)
+    re_iris_fatal = re.compile(r"iris:.*(?:fatal|panic|smmu\s+fault|pas\s+auth\s+fail|hfi\s+sys\s+error|iova.*zero)", re.I)
+    re_iris_leak = re.compile(r"iris:.*(?:dma[_\s]?leak|dma_live=[1-9])", re.I)
+
+    for lineno, raw_ln in enumerate(log_text.splitlines(), start=1):
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        low = ln.lower()
+
+        m_sr = re_shared.search(ln)
+        if m_sr:
+            val = int(m_sr.group(1))
+            if val > bt_shared_rails_max:
+                bt_shared_rails_max = val
+            if val != 0:
+                timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
+
+        if "bt:" in low:
+            if "stage 3 armed" in low and "0 boot hw writes" in low:
+                bt_armed = True
+                timeline.append({"line": lineno, "track": "bt", "severity": "INFO", "summary": "BT Stage 3 armed (0 boot hw writes)"})
+            elif "stage 2 ready" in low:
+                bt_ready = True
+                timeline.append({"line": lineno, "track": "bt", "severity": "INFO", "summary": _redact_mac(ln[:140])})
+            elif "s3 conn/audio hci cmd" in low or "a2dp" in low or "sco" in low:
+                bt_a2dp_or_sco_evts += 1
+            if re_bt_hwe.search(ln):
+                bt_hwe_cnt += 1
+                timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
+            if re_bt_spmi_bad.search(ln):
+                bt_spmi_faults += 1
+                timeline.append({"line": lineno, "track": "bt", "severity": "FAIL", "summary": _redact_mac(ln[:140])})
+
+        if "speaker:" in low:
+            if "chip id 0x2013" in low or "aw88261" in low:
+                spk_chip_id_seen = True
+            if "both amplifiers are configured" in low:
+                spk_configured = True
+                timeline.append({"line": lineno, "track": "audio", "severity": "INFO", "summary": "AW88261 dual amplifiers configured"})
+            if "receiver profile (profile=10)" in low:
+                spk_rcv_prof_seen = True
+                timeline.append({"line": lineno, "track": "audio", "severity": "INFO", "summary": "AW88261 Receiver profile=10 loaded"})
+            if "not acknowledged" in low:
+                spk_i2c_nack_cnt += 1
+                timeline.append({"line": lineno, "track": "audio", "severity": "FAIL", "summary": ln[:140]})
+            if "both amplifiers are powered down at once" in low:
+                spk_emergency_pd_cnt += 1
+                timeline.append({"line": lineno, "track": "audio", "severity": "FAIL", "summary": ln[:140]})
+            if "i2c bus is not at rest" in low:
+                spk_bus_busy_cnt += 1
+                timeline.append({"line": lineno, "track": "audio", "severity": "FAIL", "summary": ln[:140]})
+            if "receiver profile rejected" in low:
+                spk_rcv_reject_cnt += 1
+                timeline.append({"line": lineno, "track": "audio", "severity": "FAIL", "summary": ln[:140]})
+
+        if "daudio:" in low:
+            if re_audio_bad.search(ln):
+                audio_smmu_or_gpr_faults += 1
+                timeline.append({"line": lineno, "track": "audio", "severity": "FAIL", "summary": ln[:140]})
+            elif "ready" in low or "started" in low or "adsp" in low or "route" in low:
+                audio_ready_lines += 1
+
+        if "iris:" in low:
+            if "dec psc ok" in low:
+                iris_psc_ok += 1
+                timeline.append({"line": lineno, "track": "iris", "severity": "INFO", "summary": ln[:140]})
+            if "close ok" in low:
+                iris_close_ok += 1
+                timeline.append({"line": lineno, "track": "iris", "severity": "INFO", "summary": ln[:140]})
+            if "enc" in low and ("ok" in low or "ready" in low):
+                iris_enc_ok += 1
+                timeline.append({"line": lineno, "track": "iris", "severity": "INFO", "summary": ln[:140]})
+            if re_iris_fatal.search(ln):
+                iris_fatal_cnt += 1
+                timeline.append({"line": lineno, "track": "iris", "severity": "FAIL", "summary": ln[:140]})
+            if re_iris_leak.search(ln):
+                iris_dma_leak_cnt += 1
+                timeline.append({"line": lineno, "track": "iris", "severity": "FAIL", "summary": ln[:140]})
+
+    rec("serial_bt_shared_rails_zero", bt_shared_rails_max == 0, f"max_shared_rails_touched={bt_shared_rails_max}")
+    rec("serial_bt_zero_hw_errors", bt_hwe_cnt == 0, f"hci_hw_errors={bt_hwe_cnt}")
+    rec("serial_bt_zero_spmi_faults", bt_spmi_faults == 0, f"spmi_or_r41_faults={bt_spmi_faults}")
+    rec(
+        "serial_speaker_zero_hw_faults",
+        spk_i2c_nack_cnt == 0 and spk_emergency_pd_cnt == 0 and spk_bus_busy_cnt == 0 and spk_rcv_reject_cnt == 0,
+        f"i2c_nack={spk_i2c_nack_cnt} emerg_pd={spk_emergency_pd_cnt} bus_busy={spk_bus_busy_cnt} rcv_rej={spk_rcv_reject_cnt}",
+    )
+    rec("serial_audio_zero_smmu_gpr_faults", audio_smmu_or_gpr_faults == 0, f"audio_faults={audio_smmu_or_gpr_faults}")
+    rec(
+        "serial_iris_zero_fatal_and_leak",
+        iris_fatal_cnt == 0 and iris_dma_leak_cnt == 0,
+        f"iris_fatal={iris_fatal_cnt} iris_dma_leak={iris_dma_leak_cnt} psc_ok={iris_psc_ok} close_ok={iris_close_ok}",
+    )
+
+    if serial_profile == "clean-boot":
+        rec(
+            "serial_profile_clean_boot",
+            (bt_armed or bt_ready) and spk_configured,
+            f"bt_armed={bt_armed} bt_ready={bt_ready} spk_configured={spk_configured} chip_2013={spk_chip_id_seen}",
+        )
+    elif serial_profile == "a2dp-hfp-active":
+        rec(
+            "serial_profile_a2dp_hfp",
+            bt_ready and bt_a2dp_or_sco_evts >= 1 and spk_configured,
+            f"bt_ready={bt_ready} bt_audio_evts={bt_a2dp_or_sco_evts} spk_configured={spk_configured}",
+        )
+    elif serial_profile == "iris-video":
+        rec(
+            "serial_profile_iris_video",
+            (iris_psc_ok >= 1 or iris_enc_ok >= 1) and iris_close_ok >= 1,
+            f"psc_ok={iris_psc_ok} enc_ok={iris_enc_ok} close_ok={iris_close_ok}",
+        )
+
+    c_pass = sum(1 for c in checks if c["pass"])
+    c_fail = len(checks) - c_pass
+    verdict = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": verdict,
+        "readonly": True,
+        "zero_pii_ok": zero_pii_ok,
+        "lun5_touched": False,
+        "shared_rails_touched": bt_shared_rails_max,
+        "iris_dma_leak": iris_dma_leak_cnt,
+        "mode": source,
+        "serial_profile": serial_profile,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "failures": failures,
+        "warnings": warnings,
+        "checks": checks,
+        "summary": {
+            "bt_armed": bt_armed,
+            "bt_ready": bt_ready,
+            "bt_hwe": bt_hwe_cnt,
+            "spk_configured": spk_configured,
+            "spk_rcv_prof": spk_rcv_prof_seen,
+            "audio_ready_lines": audio_ready_lines,
+            "iris_psc_ok": iris_psc_ok,
+            "iris_enc_ok": iris_enc_ok,
+            "iris_close_ok": iris_close_ok,
+            "iris_fatal": iris_fatal_cnt,
+        },
+        "timeline": timeline[:64],
+    }
+
+
+def build_serial_fixtures() -> dict[str, tuple[str, str]]:
+    """Deterministic healthy COM6 serial boot/runtime log fixtures."""
+    clean_boot = "\n".join([
+        "bt: NX789J QCC2072 Stage 3 armed (0 boot hw writes; auto post-Wi-Fi + bluetoothd)",
+        "speaker: the amplifier bottom: chip ID 0x2013, AW88261",
+        "speaker: the amplifier top: chip ID 0x2013, AW88261",
+        "speaker: the amplifier top: Receiver profile (profile=10) of 42 registers; RCV_MODE=1, -13.500 dB (0x006c)",
+        "speaker: BOTH AMPLIFIERS ARE CONFIGURED as Android's Music profile has them: powered down, muted, at the lowest volume",
+        "daudio: ADSP audio graphs ready (48 kHz stereo)",
+        "bt: BT_EN(0x58a) apid=629 owner=0 type=0x10 sub=0x13 r41=0x02 writable=1",
+        "bt: Stage 2 READY (baud=3200000, patch=gngbtfw20.mbn, nvm=gngbtnv20.b24, shared_rails_touched=0)",
+        "bt: BD_ADDR 02:78:9e:a9:ab:0a (nvm_default=0, derived=1)",
+    ])
+    a2dp_hfp = clean_boot + "\n" + "\n".join([
+        "bt: s3 conn/audio HCI cmd 0x0428 (plen=2)",
+        "daudio: route switch speaker -> bt_hfp clean (depop=0)",
+    ])
+    iris_vid = clean_boot + "\n" + "\n".join([
+        "iris: dec psc ok sid=1 codec=2 coded=3840x2176 disp=3840x2160 10bit=1 min=12 y=7680x2176",
+        "iris: enc runtime params ok sid=2 bitrate=20000000 gop=60 rc=cbr",
+        "iris: close ok slot=1 wire=1 dom=0",
+        "iris: close ok slot=2 wire=2 dom=1",
+    ])
+    return {
+        "serial-clean-boot": ("clean-boot", clean_boot),
+        "serial-a2dp-hfp-active": ("a2dp-hfp-active", a2dp_hfp),
+        "serial-iris-video": ("iris-video", iris_vid),
+    }
+
+
+def build_negative_serial_fixtures() -> dict[str, tuple[str, str, str]]:
+    """Deterministic tampered COM6 logs (all must FAIL -> CAUGHT)."""
+    base = build_serial_fixtures()["serial-clean-boot"][1]
+    return {
+        "neg_serial_bt_shared_rail": (
+            "clean-boot",
+            base.replace("shared_rails_touched=0", "shared_rails_touched=1"),
+            "serial_bt_shared_rails_zero",
+        ),
+        "neg_serial_bt_hwe": (
+            "clean-boot",
+            base + "\nbt: s3 rx HCI Hardware Error (0x10, code=0x2a)",
+            "serial_bt_zero_hw_errors",
+        ),
+        "neg_serial_speaker_i2c_nack": (
+            "clean-boot",
+            base + "\nspeaker: the amplifier top: 0x04 <- 0x0001 NOT ACKNOWLEDGED",
+            "serial_speaker_zero_hw_faults",
+        ),
+        "neg_serial_speaker_emergency_pd": (
+            "clean-boot",
+            base + "\nspeaker: fault: BOTH AMPLIFIERS ARE POWERED DOWN AT ONCE (0x04: amplifier power-down)",
+            "serial_speaker_zero_hw_faults",
+        ),
+        "neg_serial_iris_smmu_fault": (
+            "any",
+            base + "\niris: fatal SMMU fault on domain=0 iova=0x0",
+            "serial_iris_zero_fatal_and_leak",
+        ),
+        "neg_serial_pii_leak": (
+            "any",
+            base + "\nbt: debug imsi=460001234567890",
+            "serial_zero_pii_hygiene",
+        ),
+    }
+
+
+# ---- Wave-8 Cross-Wave Read-Only Regression Diff (`nx789j.btaudio_iris.diff.v1`) ----
+
+def _verdict_rank(v: Any) -> int:
+    s = str(v or "").upper()
+    if s == "PASS":
+        return 2
+    if s == "WARN":
+        return 1
+    return 0
+
+
+def compare_verdicts(
+    base_obj: dict[str, Any],
+    cur_obj: dict[str, Any],
+    base_label: str = "base",
+    cur_label: str = "cur",
+) -> dict[str, Any]:
+    """Compare two readonly verdict JSON payloads (`verify.v1` / `series.v1` / `serial.v1`)."""
+    base_schema = str(base_obj.get("schema") or "")
+    cur_schema = str(cur_obj.get("schema") or "")
+    allowed_schemas = (SINGLE_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA)
+    if base_schema not in allowed_schemas or cur_schema not in allowed_schemas:
+        raise ValueError(f"unsupported schema(s) for --compare: base={base_schema!r}, cur={cur_schema!r}")
+    if base_schema != cur_schema:
+        raise ValueError(f"schema mismatch in --compare: base={base_schema!r} vs cur={cur_schema!r}")
+
+    regressions: list[str] = []
+    improvements: list[str] = []
+    deltas: list[dict[str, Any]] = []
+
+    def add_delta(metric: str, bval: Any, cval: Any, status: str, detail: str) -> None:
+        deltas.append({"metric": metric, "base": bval, "cur": cval, "status": status, "detail": detail})
+        if status == "REGRESSION":
+            regressions.append(f"{metric}: {detail}")
+        elif status == "IMPROVED":
+            improvements.append(f"{metric}: {detail}")
+
+    # 1. Hard safety redlines
+    for key, safe_val in (
+        ("readonly", True),
+        ("zero_pii_ok", True),
+        ("lun5_touched", False),
+        ("shared_rails_touched", 0),
+        ("iris_dma_leak", 0),
+    ):
+        bv = base_obj.get(key, safe_val)
+        cv = cur_obj.get(key, safe_val)
+        if cv != safe_val:
+            add_delta(f"safety.{key}", bv, cv, "REGRESSION", f"{bv} -> {cv} (expected {safe_val})")
+        elif bv != safe_val and cv == safe_val:
+            add_delta(f"safety.{key}", bv, cv, "IMPROVED", f"repaired {bv} -> {cv}")
+        else:
+            add_delta(f"safety.{key}", bv, cv, "OK", f"unchanged ({cv})")
+
+    # 2. Overall verdict
+    bv_str, cv_str = str(base_obj.get("verdict") or "FAIL"), str(cur_obj.get("verdict") or "FAIL")
+    br, cr = _verdict_rank(bv_str), _verdict_rank(cv_str)
+    if cr < br or cr == 0:
+        add_delta("verdict", bv_str, cv_str, "REGRESSION", f"{bv_str} -> {cv_str}")
+    elif cr > br:
+        add_delta("verdict", bv_str, cv_str, "IMPROVED", f"{bv_str} -> {cv_str}")
+    else:
+        add_delta("verdict", bv_str, cv_str, "OK", f"steady {cv_str}")
+
+    # 3. Checks passed/failed counts
+    b_fail, c_fail = int(base_obj.get("checks_failed") or 0), int(cur_obj.get("checks_failed") or 0)
+    b_pass, c_pass = int(base_obj.get("checks_passed") or 0), int(cur_obj.get("checks_passed") or 0)
+    if c_fail > b_fail:
+        add_delta("checks_failed", b_fail, c_fail, "REGRESSION", f"+{c_fail - b_fail} new failures")
+    elif c_fail < b_fail:
+        add_delta("checks_failed", b_fail, c_fail, "IMPROVED", f"{b_fail} -> {c_fail}")
+    else:
+        add_delta("checks_failed", b_fail, c_fail, "OK", f"steady ({c_fail})")
+
+    if c_pass < b_pass:
+        add_delta("checks_passed", b_pass, c_pass, "REGRESSION", f"dropped {b_pass} -> {c_pass}")
+    elif c_pass > b_pass:
+        add_delta("checks_passed", b_pass, c_pass, "IMPROVED", f"expanded {b_pass} -> {c_pass}")
+    else:
+        add_delta("checks_passed", b_pass, c_pass, "OK", f"steady ({c_pass})")
+
+    # 4. Negative tamper guard parity
+    b_ng = base_obj.get("negative_guards") if isinstance(base_obj.get("negative_guards"), dict) else {}
+    c_ng = cur_obj.get("negative_guards") if isinstance(cur_obj.get("negative_guards"), dict) else {}
+    for gname, gstat in b_ng.items():
+        cur_stat = c_ng.get(gname)
+        if gstat == "CAUGHT" and cur_stat != "CAUGHT":
+            add_delta(f"neg_guard.{gname}", gstat, cur_stat, "REGRESSION", f"lost tamper guard ({gstat} -> {cur_stat})")
+
+    # 5. Deep single-shot telemetry regressions (BT HWE/loss, AEC ERLE, Iris latency/DMA)
+    b_tel = base_obj.get("telemetry") if isinstance(base_obj.get("telemetry"), dict) else {}
+    c_tel = cur_obj.get("telemetry") if isinstance(cur_obj.get("telemetry"), dict) else {}
+    if b_tel and c_tel:
+        b_hwe = int((b_tel.get("bt") or {}).get("s3", {}).get("hwe", 0))
+        c_hwe = int((c_tel.get("bt") or {}).get("s3", {}).get("hwe", 0))
+        if c_hwe > b_hwe:
+            add_delta("bt.hwe", b_hwe, c_hwe, "REGRESSION", f"HCI hardware errors rose {b_hwe} -> {c_hwe}")
+        b_lost = int((b_tel.get("bt") or {}).get("rx", {}).get("lost", 0))
+        c_lost = int((c_tel.get("bt") or {}).get("rx", {}).get("lost", 0))
+        if c_lost > b_lost:
+            add_delta("bt.rx_lost", b_lost, c_lost, "REGRESSION", f"BT RX loss rose {b_lost} -> {c_lost}")
+
+        b_adv = b_tel.get("audio_adv") or {}
+        c_adv = c_tel.get("audio_adv") or {}
+        if int(b_adv.get("aec_f", 0)) >= 25 and int(c_adv.get("aec_f", 0)) >= 25:
+            b_erle = int(b_adv.get("aec_erle_x10", 0))
+            c_erle = int(c_adv.get("aec_erle_x10", 0))
+            if b_erle - c_erle > 30:
+                add_delta("audio.aec_erle_db", b_erle / 10.0, c_erle / 10.0, "REGRESSION", f"ERLE dropped {b_erle / 10.0:.1f} -> {c_erle / 10.0:.1f} dB")
+            elif c_erle - b_erle >= 30:
+                add_delta("audio.aec_erle_db", b_erle / 10.0, c_erle / 10.0, "IMPROVED", f"ERLE rose {b_erle / 10.0:.1f} -> {c_erle / 10.0:.1f} dB")
+            else:
+                add_delta("audio.aec_erle_db", b_erle / 10.0, c_erle / 10.0, "OK", f"{b_erle / 10.0:.1f} -> {c_erle / 10.0:.1f} dB")
+
+        b_ir = b_tel.get("iris") or {}
+        c_ir = c_tel.get("iris") or {}
+        for fld in ("enc_avg_us", "dec_avg_us"):
+            bv_u = int(b_ir.get(fld, 0))
+            cv_u = int(c_ir.get(fld, 0))
+            if bv_u > 0 and cv_u > 0:
+                if cv_u > bv_u + 500 and cv_u * 10 > bv_u * 13:
+                    add_delta(f"iris.{fld}", bv_u, cv_u, "REGRESSION", f"latency regressed {bv_u} -> {cv_u} us")
+                elif cv_u + 500 < bv_u and cv_u * 10 < bv_u * 8:
+                    add_delta(f"iris.{fld}", bv_u, cv_u, "IMPROVED", f"latency improved {bv_u} -> {cv_u} us")
+
+    c_ok = sum(1 for d in deltas if d["status"] != "REGRESSION")
+    c_reg = len(regressions)
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "FAIL" if regressions else "PASS",
+        "readonly": True,
+        "zero_pii_ok": bool(cur_obj.get("zero_pii_ok", True)),
+        "lun5_touched": bool(cur_obj.get("lun5_touched", False)),
+        "shared_rails_touched": int(cur_obj.get("shared_rails_touched") or 0),
+        "iris_dma_leak": int(cur_obj.get("iris_dma_leak") or 0),
+        "mode": f"compare:{base_label}->{cur_label}",
+        "compared_schema": cur_schema,
+        "base_label": base_label,
+        "cur_label": cur_label,
+        "checks_passed": c_ok,
+        "checks_failed": c_reg,
+        "failures": regressions,
+        "warnings": [],
+        "regressions": regressions,
+        "improvements": improvements,
+        "deltas": deltas,
+    }
+
+
+def _run_compare_selftest() -> tuple[int, list[str]]:
+    """Verify cross-wave `--compare` catches regressions & passes steady/improved snapshots."""
+    earp_fix = build_single_fixtures()["earpiece-call"][1]
+    base_res = verify_snapshot(earp_fix, profile="earpiece-call", source="wave7")
+    errors: list[str] = []
+    tested = 0
+
+    # 1. Identical -> PASS
+    tested += 1
+    d_same = compare_verdicts(base_res, base_res, "wave7", "wave8")
+    if d_same["verdict"] != "PASS" or d_same["regressions"]:
+        errors.append(f"compare_same_failed:{d_same['regressions']}")
+
+    # 2. AEC ERLE improved -> PASS + IMPROVED
+    tested += 1
+    imp_fix = dict(earp_fix)
+    imp_fix["hw.nx789j_audio_adv_stats"] = _make_audio_adv(
+        route=1, rchg=4, spk_route=1, mic_mode=2, mic_ch=2, mic_hw_ch=2,
+        aec_cfg=1, aec_mic=1, aec_f=600, aec_dtd=9, aec_erle_x10=640, ref_act=1,
+    )
+    d_imp = compare_verdicts(base_res, verify_snapshot(imp_fix, profile="earpiece-call", source="wave8"), "wave7", "wave8")
+    if d_imp["verdict"] != "PASS" or not d_imp["improvements"]:
+        errors.append("compare_improved_not_detected")
+
+    # 3. AEC ERLE dropped > 3.0 dB -> FAIL
+    tested += 1
+    drop_fix = dict(earp_fix)
+    drop_fix["hw.nx789j_audio_adv_stats"] = _make_audio_adv(
+        route=1, rchg=4, spk_route=1, mic_mode=2, mic_ch=2, mic_hw_ch=2,
+        aec_cfg=1, aec_mic=1, aec_f=600, aec_dtd=9, aec_erle_x10=420, ref_act=1,
+    )
+    d_drop = compare_verdicts(base_res, verify_snapshot(drop_fix, profile="earpiece-call", source="wave8"), "wave7", "wave8")
+    if d_drop["verdict"] != "FAIL" or not any("audio.aec_erle_db" in r for r in d_drop["regressions"]):
+        errors.append("compare_erle_drop_missed")
+
+    # 4. Shared rail touched -> FAIL
+    tested += 1
+    sr_fix = dict(earp_fix)
+    sr_fix["hw.nx789j_bt_stats"] = _make_bt_stats(shared_rails=1)
+    d_sr = compare_verdicts(base_res, verify_snapshot(sr_fix, profile="earpiece-call", source="wave8"), "wave7", "wave8")
+    if d_sr["verdict"] != "FAIL" or not any("safety.shared_rails_touched" in r for r in d_sr["regressions"]):
+        errors.append("compare_shared_rail_missed")
+
+    # 5. Iris idle DMA leak -> FAIL
+    tested += 1
+    lk_fix = dict(earp_fix)
+    lk_fix["hw.nx789j_iris_diag"] = _make_iris_diag(fw=1, hw=1, active=0, rpmh_active=0, dma_live=2)
+    d_lk = compare_verdicts(base_res, verify_snapshot(lk_fix, profile="earpiece-call", source="wave8"), "wave7", "wave8")
+    if d_lk["verdict"] != "FAIL" or not any("safety.iris_dma_leak" in r for r in d_lk["regressions"]):
+        errors.append("compare_iris_dma_leak_missed")
+
+    # 6. Iris latency regression > 30% -> FAIL
+    tested += 1
+    v_fix = build_single_fixtures()["iris-video"][1]
+    v_base = verify_snapshot(v_fix, profile="iris-video", source="wave7")
+    v_slow = dict(v_fix)
+    v_slow["hw.nx789j_iris_diag"] = _make_iris_diag(
+        fw=1, hw=1, active=1,
+        enc_sess=2, enc_frames=360, enc_avg_us=6500, enc_max_us=11000,
+        dec_sess=1, dec_frames=180, dec_avg_us=2200, dec_max_us=5100,
+        rpmh_active=1, dma_live=14,
+    )
+    d_lat = compare_verdicts(v_base, verify_snapshot(v_slow, profile="iris-video", source="wave8"), "wave7", "wave8")
+    if d_lat["verdict"] != "FAIL" or not any("iris.enc_avg_us" in r for r in d_lat["regressions"]):
+        errors.append("compare_iris_latency_missed")
+
+    return tested, errors
+
+
 def run_offline_fixture(name: str) -> dict[str, Any]:
-    """Run deterministic offline single-shot or multi-sample CI fixture(s)."""
+    """Run deterministic offline single-shot, multi-sample, or serial CI fixture(s)."""
     singles = build_single_fixtures()
     series_map = build_series_fixtures()
+    serial_map = build_serial_fixtures()
 
     if name == "all":
         profiles_out: dict[str, Any] = {}
@@ -1679,6 +2213,11 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
         total_fail += len(ro_errors)
         failures.extend(ro_errors)
 
+        cmp_tested, cmp_errors = _run_compare_selftest()
+        total_pass += cmp_tested - len(cmp_errors)
+        total_fail += len(cmp_errors)
+        failures.extend(cmp_errors)
+
         mock_ok, mock_detail = _run_mock_com7_selftest(is_series=False)
         if mock_ok:
             total_pass += 1
@@ -1693,6 +2232,7 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "zero_pii_ok": True,
             "lun5_touched": False,
             "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
             "mode": "offline-fixture:all",
             "profile": "all",
             "checks_passed": total_pass,
@@ -1702,6 +2242,7 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "profiles": profiles_out,
             "negative_guards": neg_guards,
             "readonly_guard_checks": ro_tested,
+            "compare_selftest_checks": cmp_tested,
             "mock_com7_single": mock_detail,
         }
 
@@ -1754,6 +2295,7 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "zero_pii_ok": True,
             "lun5_touched": False,
             "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
             "mode": "offline-fixture:series-all",
             "series_profile": "series-all",
             "sample_count": sum(len(v[1]) for v in series_map.values()),
@@ -1766,12 +2308,67 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "mock_com7_series": mock_detail,
         }
 
+    if name == "serial-all":
+        scenarios_out = {}
+        failures = []
+        total_pass = 0
+        total_fail = 0
+        merged_timeline: list[dict[str, Any]] = []
+        for sname, (sprof, slog) in serial_map.items():
+            res = verify_serial_log(slog, serial_profile=sprof, source=f"offline-serial:{sname}")
+            scenarios_out[sname] = {
+                "verdict": res["verdict"],
+                "checks_passed": res["checks_passed"],
+                "checks_failed": res["checks_failed"],
+                "summary": res["summary"],
+                "timeline_events": len(res["timeline"]),
+            }
+            if not merged_timeline:
+                merged_timeline = res["timeline"]
+            total_pass += res["checks_passed"]
+            total_fail += res["checks_failed"]
+            if res["verdict"] != "PASS":
+                failures.append(f"serial_{sname}_failed: {res['failures']}")
+
+        neg_guards = {}
+        for nname, (sprof, slog, exp_fail) in build_negative_serial_fixtures().items():
+            res = verify_serial_log(slog, serial_profile=sprof, source=f"offline-serial-neg:{nname}")
+            caught = res["verdict"] == "FAIL" and any(exp_fail in f for f in res["failures"])
+            neg_guards[nname] = "CAUGHT" if caught else "MISSED"
+            if caught:
+                total_pass += 1
+            else:
+                total_fail += 1
+                failures.append(f"negative_serial_missed:{nname} (expected {exp_fail}, got {res['failures']})")
+
+        return {
+            "schema": SERIAL_SCHEMA,
+            "verdict": "PASS" if not failures else "FAIL",
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
+            "mode": "offline-fixture:serial-all",
+            "serial_profile": "serial-all",
+            "checks_passed": total_pass,
+            "checks_failed": total_fail,
+            "failures": failures,
+            "warnings": [],
+            "scenarios": scenarios_out,
+            "negative_guards": neg_guards,
+            "timeline": merged_timeline,
+        }
+
     if name in singles:
         prof, bundle = singles[name]
         return verify_snapshot(bundle, profile=prof, source=f"offline-fixture:{name}")
     if name in series_map:
         sprof, slist = series_map[name]
         return verify_series(slist, series_profile=sprof, source=f"offline-fixture:{name}")
+    if name in serial_map:
+        sprof, slog = serial_map[name]
+        return verify_serial_log(slog, serial_profile=sprof, source=f"offline-fixture:{name}")
     raise ValueError(f"unknown offline fixture: {name!r}")
 
 
@@ -1783,6 +2380,34 @@ def _esc(val: Any) -> str:
 
 def _render_inline_svg(result: dict[str, Any]) -> str:
     """Render compact inline SVG chart (zero external assets, strictly escaped)."""
+    # 1. Serial boot timeline SVG
+    if result.get("schema") == SERIAL_SCHEMA and isinstance(result.get("timeline"), list) and result["timeline"]:
+        evts = result["timeline"][:16]
+        w, h = 680, 120
+        track_y = {"bt": 42, "audio": 68, "iris": 94}
+        track_col = {"bt": "#38bdf8", "audio": "#34d399", "iris": "#f59e0b"}
+        dots: list[str] = []
+        n = len(evts)
+        for i, ev in enumerate(evts):
+            x = 76 + (570 * i / max(1, n - 1)) if n > 1 else 360
+            tr = str(ev.get("track") or "bt")
+            y = track_y.get(tr, 42)
+            col = "#ef4444" if ev.get("severity") == "FAIL" else track_col.get(tr, "#38bdf8")
+            dots.append(f'  <circle cx="{x:.1f}" cy="{y}" r="5.5" fill="{col}"><title>L{_esc(ev.get("line"))}: {_esc(ev.get("summary"))}</title></circle>')
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="COM6 Boot Timeline">\n'
+            f'  <rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a"/>\n'
+            '  <text x="16" y="20" fill="#e2e8f0" font-size="11" font-family="monospace">COM6 Serial Boot Timeline (BT / Audio / Iris)</text>\n'
+            '  <line x1="70" y1="42" x2="656" y2="42" stroke="#1e293b" stroke-width="2"/>\n'
+            '  <line x1="70" y1="68" x2="656" y2="68" stroke="#1e293b" stroke-width="2"/>\n'
+            '  <line x1="70" y1="94" x2="656" y2="94" stroke="#1e293b" stroke-width="2"/>\n'
+            '  <text x="16" y="46" fill="#38bdf8" font-size="10" font-family="monospace">BT</text>\n'
+            '  <text x="16" y="72" fill="#34d399" font-size="10" font-family="monospace">AUDIO</text>\n'
+            '  <text x="16" y="98" fill="#f59e0b" font-size="10" font-family="monospace">IRIS</text>\n'
+            + "\n".join(dots) + "\n"
+            '</svg>'
+        )
+
     rows = result.get("samples_summary")
     if not rows and isinstance(result.get("scenarios"), dict):
         # Pick the HFP soak or first scenario for visual waveform
@@ -1849,7 +2474,13 @@ def render_report_html(result: dict[str, Any]) -> str:
     svg = _render_inline_svg(result)
 
     rows_html: list[str] = []
-    if isinstance(result.get("profiles"), dict):
+    if isinstance(result.get("deltas"), list):
+        for d in result["deltas"]:
+            rows_html.append(
+                f"<tr><td><code>{_esc(d.get('metric'))}</code></td><td>{_esc(d.get('status'))}</td>"
+                f"<td>{_esc(d.get('base'))} -&gt; {_esc(d.get('cur'))}</td><td>{_esc(d.get('detail'))}</td></tr>"
+            )
+    elif isinstance(result.get("profiles"), dict):
         for pname, pinfo in result["profiles"].items():
             rows_html.append(
                 f"<tr><td>{_esc(pname)}</td><td>{_esc(pinfo.get('verdict'))}</td>"
@@ -1858,10 +2489,15 @@ def render_report_html(result: dict[str, Any]) -> str:
             )
     elif isinstance(result.get("scenarios"), dict):
         for sname, sinfo in result["scenarios"].items():
+            extra = (
+                f"samples={_esc(sinfo.get('sample_count'))}"
+                if "sample_count" in sinfo
+                else f"events={_esc(sinfo.get('timeline_events', 0))}"
+            )
             rows_html.append(
                 f"<tr><td>{_esc(sname)}</td><td>{_esc(sinfo.get('verdict'))}</td>"
                 f"<td>{_esc(sinfo.get('checks_passed'))}/{_esc(sinfo.get('checks_failed'))}</td>"
-                f"<td>samples={_esc(sinfo.get('sample_count'))}</td></tr>"
+                f"<td>{extra}</td></tr>"
             )
     elif isinstance(result.get("checks"), list):
         for c in result["checks"]:
@@ -1931,7 +2567,12 @@ def render_report_markdown(result: dict[str, Any]) -> str:
         f"- **Checks**: `{result.get('checks_passed')}` passed, `{result.get('checks_failed')}` failed",
         "",
     ]
-    if isinstance(result.get("profiles"), dict):
+    if isinstance(result.get("deltas"), list):
+        lines.append("| Metric | Status | Base -> Cur | Detail |")
+        lines.append("| --- | --- | --- | --- |")
+        for d in result["deltas"]:
+            lines.append(f"| `{d.get('metric')}` | **{d.get('status')}** | `{d.get('base')}` -> `{d.get('cur')}` | {d.get('detail')} |")
+    elif isinstance(result.get("profiles"), dict):
         lines.append("| Profile | Verdict | Pass/Fail | Route | AEC ERLE | Iris DMA Live |")
         lines.append("| --- | --- | --- | --- | --- | --- |")
         for k, v in result["profiles"].items():
@@ -1940,11 +2581,12 @@ def render_report_markdown(result: dict[str, Any]) -> str:
                 f"| `{v.get('route')}` | {v.get('aec_erle_db')} dB | `{v.get('iris_dma_live')}` |"
             )
     elif isinstance(result.get("scenarios"), dict):
-        lines.append("| Scenario | Verdict | Samples | Pass/Fail |")
+        lines.append("| Scenario | Verdict | Pass/Fail | Info |")
         lines.append("| --- | --- | --- | --- |")
         for k, v in result["scenarios"].items():
+            info = f"samples={v.get('sample_count')}" if "sample_count" in v else f"events={v.get('timeline_events', 0)}"
             lines.append(
-                f"| `{k}` | **{v.get('verdict')}** | {v.get('sample_count')} | {v.get('checks_passed')}/{v.get('checks_failed')} |"
+                f"| `{k}` | **{v.get('verdict')}** | {v.get('checks_passed')}/{v.get('checks_failed')} | {info} |"
             )
     elif isinstance(result.get("checks"), list):
         lines.append("| Check | Status | Detail |")
@@ -1977,8 +2619,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     fixture_choices = (
         "all",
         "series-all",
+        "serial-all",
         *build_single_fixtures().keys(),
         *build_series_fixtures().keys(),
+        *build_serial_fixtures().keys(),
     )
     ap = argparse.ArgumentParser(
         description="Strictly read-only zero-write verifier for NX789J BT / Audio-AEC / Iris VPU."
@@ -1987,12 +2631,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument(
         "--offline-fixture",
         choices=fixture_choices,
-        help="Run deterministic offline CI fixtures (use 'all' for single-shot or 'series-all' for soak series).",
+        metavar="NAME",
+        help="Run offline CI: all, series-all, serial-all, or case.",
     )
     src.add_argument("--stdin", action="store_true", help="Read single sysctl bundle from stdin.")
     src.add_argument("--bundle-file", help="Read single sysctl bundle from file.")
     src.add_argument("--series-file", help="Read multi-sample series (JSON/NDJSON/--- SAMPLE ---) from file.")
     src.add_argument("--series-stdin", action="store_true", help="Read multi-sample series from stdin.")
+    src.add_argument("--serial-log", metavar="PATH", help="Read-only COM6 boot/runtime serial log file audit.")
+    src.add_argument("--serial-stdin", action="store_true", help="Read-only COM6 serial log audit from stdin.")
+    src.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CUR_JSON"), help="Cross-wave readonly regression diff between two verdict JSON files.")
     src.add_argument("--com7", metavar="PORT", help="Strictly read-only live COM7 collection via whitelisted hot.py sysctl.")
 
     ap.add_argument("--com7-series", type=int, metavar="N", help="With --com7, collect N readonly soak samples (2..120).")
@@ -2001,6 +2649,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument("--profile", choices=VALID_PROFILES, default="any", help="Single-shot operational profile to enforce.")
     ap.add_argument("--series-profile", choices=VALID_SERIES_PROFILES, default="any", help="Multi-sample soak profile to enforce.")
+    ap.add_argument("--serial-profile", choices=VALID_SERIAL_PROFILES, default="any", help="COM6 serial log profile to enforce.")
     ap.add_argument("--json", action="store_true", help="Emit strict RFC 8259 JSON verdict to stdout (default).")
     ap.add_argument("--json-out", help="Write strict JSON verdict to file (pure LF).")
     ap.add_argument("--report-html", help="Write zero-CDN self-contained offline HTML5 report (pure LF, XSS-safe).")
@@ -2011,6 +2660,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    is_compare = bool(args.compare)
     try:
         if args.offline_fixture:
             result = run_offline_fixture(args.offline_fixture)
@@ -2026,6 +2676,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.series_stdin:
             raw = sys.stdin.read()
             result = verify_series(parse_series_stream(raw), series_profile=args.series_profile, source="series-stdin")
+        elif args.serial_log:
+            raw = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
+            result = verify_serial_log(raw, serial_profile=args.serial_profile, source=f"serial-log:{args.serial_log}")
+        elif args.serial_stdin:
+            raw = sys.stdin.read()
+            result = verify_serial_log(raw, serial_profile=args.serial_profile, source="serial-stdin")
+        elif args.compare:
+            base_p, cur_p = Path(args.compare[0]), Path(args.compare[1])
+            base_obj = json.loads(base_p.read_text(encoding="utf-8"))
+            cur_obj = json.loads(cur_p.read_text(encoding="utf-8"))
+            result = compare_verdicts(base_obj, cur_obj, base_label=base_p.name, cur_label=cur_p.name)
         elif args.com7:
             if args.com7_series is not None:
                 result = run_com7_series(
@@ -2046,14 +2707,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             ap.error("no input source selected")
             return 2
-    except ValueError as exc:
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        err_schema = (
+            DIFF_SCHEMA if is_compare
+            else (SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
+                  else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series) else SINGLE_SCHEMA))
+        )
         err_payload = {
-            "schema": SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series) else SINGLE_SCHEMA,
+            "schema": err_schema,
             "verdict": "FAIL",
             "readonly": True,
             "zero_pii_ok": True,
             "lun5_touched": False,
             "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
             "mode": "error",
             "checks_passed": 0,
             "checks_failed": 1,
@@ -2078,7 +2745,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.report_md:
         _write_pure_lf(args.report_md, render_report_markdown(result))
     sys.stdout.write(out_json)
-    return 0 if result["verdict"] in ("PASS", "WARN") else 1
+    if result["verdict"] in ("PASS", "WARN"):
+        return 0
+    return 2 if is_compare else 1
 
 
 if __name__ == "__main__":
