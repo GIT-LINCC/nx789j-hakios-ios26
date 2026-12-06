@@ -31,6 +31,7 @@ from typing import Any
 
 SCHEMA_VERSION = "nx789j.usbnfc.verify.v1"
 SERIES_SCHEMA_VERSION = "nx789j.usbnfc.series.v1"
+SERIAL_SCHEMA_VERSION = "nx789j.usbnfc.serial.v1"
 
 # Stock nx789j-stock.dts qcom,battery_charger qcom,thermal-mitigation 6-tier table (mA)
 STOCK_THERMAL_LEVELS: dict[int, tuple[str, int]] = {
@@ -1030,13 +1031,263 @@ def _svg_series_chart(timeline: list[dict[str, Any]]) -> str:
     return "\n".join(s for s in lines if s)
 
 
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def verify_serial_log(
+    log_text: str,
+    *,
+    allow_boot_probe: bool = False,
+    source: str = "serial-log",
+) -> dict[str, Any]:
+    """Strictly read-only COM6 boot-log replay audit for NX789J USB-C DRD/xHCI & NFC."""
+    lines = log_text.splitlines()
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+    fault_hits: list[dict[str, Any]] = []
+
+    def rec(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(code)
+
+    milestone_pats: dict[str, re.Pattern[str]] = {
+        "drd_ready_device": re.compile(
+            r"redwood-usb-drd:\s*/dev/redwood-usb-drd\s+ready\s*\(default\s+DEVICE,\s*COM6/COM7\s+preserved\)"
+        ),
+        "usb_data_ready": re.compile(
+            r"redwood-usb:\s*/dev/redwood-usb\s+ready"
+        ),
+        "nfc_ready_standby": re.compile(
+            r"redwood-nfc:\s*/dev/redwood-nfc\s+ready\s*\(standby"
+        ),
+    }
+    milestones: dict[str, int | None] = {k: None for k in milestone_pats}
+
+    fault_pats: list[tuple[str, re.Pattern[str]]] = [
+        ("SERIAL_NFC_TLMM_MAP_FAIL", re.compile(r"redwood-nfc:\s*failed to map SM8750 TLMM")),
+        ("SERIAL_NFC_STANDBY_CLEAN", re.compile(r"redwood-nfc:\s*boot probe\b")),
+        ("SERIAL_USB_DATA_READY", re.compile(r"redwood-usb:\s*cannot create /dev/redwood-usb")),
+        ("SERIAL_XHCI_DMA_CONTIG", re.compile(r"redwood-xhci:\s*static DMA arena is not physically contiguous")),
+        ("SERIAL_ZERO_USB2_LPM", re.compile(r"\busb2_lpm=1\b|\bENBLSLPM\b.*(?:enabled|=1)|enabling\s+USB2\s+LPM", re.IGNORECASE)),
+        ("SERIAL_ZERO_FORBIDDEN_PMIC", re.compile(r"(?:ppid\s*[:=]\s*0x1ee|PPID\s+0x1ee|spmi\s+write.*0x1ee|\bs7i\b.*(?:write|disable|off)|pmic_wr=[1-9]\d*|i2c_wr=[1-9]\d*)", re.IGNORECASE)),
+        ("SERIAL_ZERO_SMMU_FAULT", re.compile(r"(?:(?:dwc3|usb|xhci|nfc).*smmu.*fault|smmu.*fault.*(?:dwc3|usb|xhci|sid=0x40)|s3a_sf=0x[1-9a-fA-F])", re.IGNORECASE)),
+        ("SERIAL_COM6_COM7_INTACT", re.compile(r"(?:qcom_usb_debug.*(?:REFUSED|IO_FAILED|stop_failed=1)|COM[67].*(?:lost|dropped|dead)|redwood-usb-drd.*rollback)", re.IGNORECASE)),
+        ("SERIAL_ZERO_KERNEL_PANIC", re.compile(r"(?:panic\(cpu\s+\d+|Debugger called:|Kernel Panic|redwood-(?:nfc|usb|xhci).*(?:panic|crash))", re.IGNORECASE)),
+    ]
+    hits_by_code: dict[str, list[dict[str, Any]]] = {code: [] for code, _ in fault_pats}
+    clean_lines: list[str] = []
+
+    for lineno, raw_ln in enumerate(lines, start=1):
+        ln = _ANSI_ESC_RE.sub("", raw_ln).strip()
+        if not ln:
+            continue
+        clean_lines.append(ln)
+        for mkey, mpat in milestone_pats.items():
+            if milestones[mkey] is None and mpat.search(ln):
+                milestones[mkey] = lineno
+        for fcode, fpat in fault_pats:
+            if fcode == "SERIAL_NFC_STANDBY_CLEAN" and allow_boot_probe:
+                continue
+            if fpat.search(ln):
+                hit = {"code": fcode, "line_no": lineno, "text": ln[:180]}
+                hits_by_code[fcode].append(hit)
+                fault_hits.append(hit)
+
+    rec("SERIAL_LOG_NONEMPTY", len(clean_lines) > 0, f"lines={len(lines)}")
+    rec("SERIAL_DRD_DEFAULT_DEVICE_READY", milestones["drd_ready_device"] is not None,
+        f"line={milestones['drd_ready_device']}")
+    rec("SERIAL_USB_DATA_READY",
+        milestones["usb_data_ready"] is not None and not hits_by_code["SERIAL_USB_DATA_READY"],
+        f"line={milestones['usb_data_ready']} errs={len(hits_by_code['SERIAL_USB_DATA_READY'])}")
+    rec("SERIAL_NFC_STANDBY_READY", milestones["nfc_ready_standby"] is not None,
+        f"line={milestones['nfc_ready_standby']}")
+
+    for fcode, _ in fault_pats:
+        if fcode == "SERIAL_USB_DATA_READY":
+            continue
+        hits = hits_by_code[fcode]
+        rec(fcode, len(hits) == 0,
+            "clean (0 matches)" if not hits else f"{len(hits)} match(es), first line {hits[0]['line_no']}: {hits[0]['text']}")
+
+    # Validate any embedded sysctl lines if present in the boot log
+    embedded = extract_bundle_lines("\n".join(clean_lines))
+    if embedded:
+        emb_lpm_ok = True
+        emb_wr_ok = True
+        if "hw.nx789j_usb_drd_stats" in embedded:
+            try:
+                emb_lpm_ok = parse_usb_drd_stats(embedded["hw.nx789j_usb_drd_stats"])["usb2_lpm"] == 0
+            except ValueError:
+                emb_lpm_ok = False
+        if "hw.nx789j_usb_pd_stats" in embedded:
+            try:
+                emb_wr_ok = emb_wr_ok and (parse_usb_pd_stats(embedded["hw.nx789j_usb_pd_stats"])["pmic_wr"] == 0)
+            except ValueError:
+                emb_wr_ok = False
+        if "hw.nx789j_nfc_probe" in embedded:
+            try:
+                emb_wr_ok = emb_wr_ok and (parse_nfc_probe(embedded["hw.nx789j_nfc_probe"])["i2c_wr"] == 0)
+            except ValueError:
+                emb_wr_ok = False
+        if "hw.nx789j_chg_thermal" in embedded:
+            try:
+                emb_wr_ok = emb_wr_ok and (parse_chg_thermal(embedded["hw.nx789j_chg_thermal"])["pmic_wr"] == 0)
+            except ValueError:
+                emb_wr_ok = False
+        rec("SERIAL_EMBEDDED_SYSCTL_REDLINES", emb_lpm_ok and emb_wr_ok,
+            f"embedded_keys={sorted(embedded.keys())} lpm_ok={emb_lpm_ok} wr_ok={emb_wr_ok}")
+
+    summary = {
+        "lines_scanned": len(lines),
+        "milestones_present": sum(1 for v in milestones.values() if v is not None),
+        "milestones_total": len(milestones),
+        "fault_count": len(fault_hits),
+        "com6_com7_preserved": milestones["drd_ready_device"] is not None and not hits_by_code["SERIAL_COM6_COM7_INTACT"],
+        "nfc_standby_clean": milestones["nfc_ready_standby"] is not None and not hits_by_code["SERIAL_NFC_STANDBY_CLEAN"],
+        "max_usb2_lpm": 1 if hits_by_code["SERIAL_ZERO_USB2_LPM"] else 0,
+        "max_pmic_wr": 1 if hits_by_code["SERIAL_ZERO_FORBIDDEN_PMIC"] else 0,
+        "max_nfc_i2c_wr": 1 if hits_by_code["SERIAL_ZERO_FORBIDDEN_PMIC"] else 0,
+        "com6_com7_intact": milestones["drd_ready_device"] is not None and not hits_by_code["SERIAL_COM6_COM7_INTACT"],
+    }
+    passed = sum(1 for c in checks if c["ok"])
+    uniq_fails = sorted(set(failures))
+    verdict = "PASS" if not uniq_fails else "FAIL"
+    return {
+        "schema": SERIAL_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "serial-log",
+        "source": source,
+        "verdict": verdict,
+        "pmic_writes": summary["max_pmic_wr"],
+        "checks_passed": passed,
+        "checks_failed": len(checks) - passed,
+        "checks_total": len(checks),
+        "failed_codes": uniq_fails,
+        "failures": uniq_fails,
+        "milestones": milestones,
+        "fault_hits": fault_hits,
+        "summary": summary,
+        "checks": checks,
+    }
+
+
+def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
+    """Return {name: (boot_log_text, expect_pass, expected_fail_code)} for COM6 replay CI."""
+    clean_cold = "\n".join([
+        "[0.112] QcomUsbDebug: DWC3 active (SMMU SID 0x40 bypass, COM6/COM7 online)",
+        "[0.415] \x1b[32mredwood-usb: /dev/redwood-usb ready (high-speed Port 1 data pipe)\x1b[0m",
+        "[0.422] redwood-usb-drd: /dev/redwood-usb-drd ready (default DEVICE, COM6/COM7 preserved)",
+        "[0.438] redwood-nfc: /dev/redwood-nfc ready (standby, SN300 0x28 / ST21NFC 0x08 auto-probe)",
+        "[2.890] SpringBoard[65]: boot complete, usb2_lpm=0 pmic_wr=0 i2c_wr=0",
+    ]) + "\n"
+
+    clean_otg = clean_cold + "\n".join([
+        "[18.100] redwood-xhci: port 1 -> slot 1 vid=0781 pid=5567 speed=4 msc=1 hid=0 uac2=0",
+        "[18.120] redwood-xhci: registered read-only USB Mass Storage block device /dev/rusb0",
+        "[24.005] redwood-usb-drd: returned to DEVICE role, COM6/COM7 resumed cleanly",
+        "hw.nx789j_nfc_probe: sda=1 scl=1 ven=0 clkreq=0 irq=0 egpio=0x1f sn300_ack=0 st21_ack=0 hint=none i2c_wr=0",
+        "hw.nx789j_usb_pd_stats: online=1 proto=PD_PPS pps=1 epr=0 live_mv=18120 live_ma=4350 live_mw=78822 neg_mv=18200 neg_ma=4400 neg_mw=80080 max_mv=21000 max_ma=5000 max_w=105 icl_ma=4400 pdo_pos=4 src_pdos=5 pps_pdos=2 cc=CC2 temp_dc=315 rdo=0x40071c58 pmic_wr=0",
+    ]) + "\n"
+
+    return {
+        "serial-cold-boot-pass": (clean_cold, True, None),
+        "serial-otg-clean-boot-pass": (clean_otg, True, None),
+        "serial-fault-missing-drd-ready": (
+            clean_cold.replace(
+                "redwood-usb-drd: /dev/redwood-usb-drd ready (default DEVICE, COM6/COM7 preserved)",
+                "redwood-usb-drd: skipped",
+            ),
+            False,
+            "SERIAL_DRD_DEFAULT_DEVICE_READY",
+        ),
+        "serial-fault-nfc-boot-probe": (
+            clean_cold + "[0.440] redwood-nfc: boot probe rc=-19 chip=none addr=0x0 ver=0x0 mfr=0x0\n",
+            False,
+            "SERIAL_NFC_STANDBY_CLEAN",
+        ),
+        "serial-fault-usb2-lpm": (
+            clean_cold + "[1.100] dwc3: warning usb2_lpm=1 ENBLSLPM enabled\n",
+            False,
+            "SERIAL_ZERO_USB2_LPM",
+        ),
+        "serial-fault-pmic-0x1ee": (
+            clean_cold + "[1.200] spmi write ppid=0x1ee reg=0x46 val=0x01\n",
+            False,
+            "SERIAL_ZERO_FORBIDDEN_PMIC",
+        ),
+        "serial-fault-smmu-fault": (
+            clean_cold + "[3.450] arm-smmu: dwc3 smmu fault sid=0x40 iova=0x90000000\n",
+            False,
+            "SERIAL_ZERO_SMMU_FAULT",
+        ),
+        "serial-fault-com6-rollback": (
+            clean_cold + "[3.800] redwood-usb-drd: host start failed, rollback to DEVICE\n",
+            False,
+            "SERIAL_COM6_COM7_INTACT",
+        ),
+        "serial-fault-kernel-panic": (
+            clean_cold + "[4.000] panic(cpu 0 caller 0xfffffe00): redwood-usb-drd fault\n",
+            False,
+            "SERIAL_ZERO_KERNEL_PANIC",
+        ),
+        "serial-fault-embedded-sysctl": (
+            clean_cold + "hw.nx789j_usb_drd_stats: role=device corrupted_truncated_line\n",
+            False,
+            "SERIAL_EMBEDDED_SYSCTL_REDLINES",
+        ),
+    }
+
+
+def run_serial_offline_fixture_suite(name: str) -> dict[str, Any]:
+    sfix = build_serial_offline_fixtures()
+    guard_ok, guard_errs = run_readonly_guard_selftest()
+    if name != "serial-all":
+        log_txt, _, _ = sfix[name]
+        return verify_serial_log(log_txt, source=f"offline-fixture:{name}")
+
+    results: list[dict[str, Any]] = []
+    all_ok = len(guard_errs) == 0
+    total_assertions = guard_ok
+    for fname, (log_txt, expect_pass, expected_code) in sfix.items():
+        res = verify_serial_log(log_txt, source=f"offline-fixture:{fname}")
+        total_assertions += res["checks_total"]
+        if expect_pass:
+            matched = res["verdict"] == "PASS"
+        else:
+            matched = res["verdict"] == "FAIL" and (expected_code in res["failed_codes"])
+        if not matched:
+            all_ok = False
+        results.append({
+            "fixture": fname,
+            "expect_pass": expect_pass,
+            "expected_fail_code": expected_code,
+            "verdict": res["verdict"],
+            "failed_codes": res["failed_codes"],
+            "matched": matched,
+        })
+    return {
+        "schema": SERIAL_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "serial-all",
+        "source": "offline-fixture:serial-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly_guard_checks": guard_ok,
+        "readonly_guard_errors": guard_errs,
+        "fixtures_passed": sum(1 for r in results if r["matched"]),
+        "fixtures_total": len(results),
+        "assertions_total": total_assertions,
+        "results": results,
+    }
+
+
 def render_report_md(verdict_obj: dict[str, Any]) -> str:
-    """Render pure-LF offline Markdown diagnostic report for single-shot or series verdicts."""
+    """Render pure-LF offline Markdown diagnostic report for single-shot, series, or serial-log verdicts."""
     schema = verdict_obj.get("schema", "")
     verdict = verdict_obj.get("verdict", "UNKNOWN")
     source = verdict_obj.get("source", "")
     lines = [
-        f"# NX789J USB-C & NFC Read-Only Verification Report",
+        "# NX789J USB-C & NFC Read-Only Verification Report",
         "",
         f"- **Schema**: `{schema}`",
         f"- **Verdict**: **{verdict}** (`readonly={verdict_obj.get('readonly')}`)",
@@ -1049,7 +1300,21 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
         lines.append(f"- **Failed Codes**: `{', '.join(str(x) for x in failed)}`")
     lines.append("")
 
-    if "summary" in verdict_obj:
+    if "milestones" in verdict_obj:
+        s = verdict_obj.get("summary", {})
+        lines.extend([
+            "## COM6 Boot-Log Audit Summary",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Lines Scanned | `{s.get('lines_scanned')}` |",
+            f"| Boot Milestones | `{s.get('milestones_present')}/{s.get('milestones_total')}` |",
+            f"| COM6/COM7 Preserved | `{s.get('com6_com7_preserved')}` |",
+            f"| NFC Standby Clean | `{s.get('nfc_standby_clean')}` |",
+            f"| Fault Matches | `{s.get('fault_count')}` |",
+            "",
+        ])
+    elif "summary" in verdict_obj:
         s = verdict_obj["summary"]
         lines.extend([
             "## Soak Summary",
@@ -1096,7 +1361,20 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
     source = e(str(verdict_obj.get("source", "")))
 
     kpi_html = ""
-    if "summary" in verdict_obj:
+    if "milestones" in verdict_obj:
+        s = verdict_obj.get("summary", {})
+        cards = [
+            ("COM6/COM7", "PRESERVED" if s.get("com6_com7_preserved") else "REGRESSION"),
+            ("NFC Standby", "CLEAN" if s.get("nfc_standby_clean") else "VIOLATION"),
+            ("Milestones", f"{s.get('milestones_present')}/{s.get('milestones_total')}"),
+            ("Fault Hits", str(s.get("fault_count"))),
+            ("Lines Scanned", str(s.get("lines_scanned"))),
+        ]
+        kpi_html = '<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+            for k, v in cards
+        ) + "</div>"
+    elif "summary" in verdict_obj:
         s = verdict_obj["summary"]
         cards = [
             ("COM6/COM7", "INTACT" if s.get("com6_com7_intact") else "DROPPED"),
@@ -1188,11 +1466,14 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     sfix = build_series_offline_fixtures()
     if name == "series-all" or name in sfix:
         return run_series_offline_fixture_suite(name)
+    serfix = build_serial_offline_fixtures()
+    if name == "serial-all" or name in serfix:
+        return run_serial_offline_fixture_suite(name)
     fixtures = build_offline_fixtures()
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            all_names = ", ".join(["all", "series-all", *fixtures.keys(), *sfix.keys()])
+            all_names = ", ".join(["all", "series-all", "serial-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
             raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
@@ -1233,10 +1514,12 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only USB-C & NFC live verifier")
-    ap.add_argument("--offline-fixture", help="Run deterministic offline fixture ('all', 'series-all', or name)")
+    ap.add_argument("--offline-fixture", help="Offline fixture: all, series-all, serial-all, or name")
     ap.add_argument("--stdin", action="store_true", help="Read combined sysctl output from stdin")
     ap.add_argument("--bundle-file", help="Read combined sysctl output from file")
     ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
+    ap.add_argument("--serial-log", help="Read-only COM6 boot-log file to audit for USB-C DRD/xHCI & NFC milestones/faults")
+    ap.add_argument("--allow-boot-probe", action="store_true", help="Permit explicit nfc_ctl boot probe lines in --serial-log")
     ap.add_argument("--nfc-probe", help="File containing hw.nx789j_nfc_probe")
     ap.add_argument("--usb-drd", help="File containing hw.nx789j_usb_drd_stats")
     ap.add_argument("--usb-pd", help="File containing hw.nx789j_usb_pd_stats")
@@ -1264,6 +1547,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
+    elif args.serial_log:
+        log_txt = sys.stdin.read() if args.serial_log == "-" else Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
+        out = verify_serial_log(log_txt, allow_boot_probe=args.allow_boot_probe, source=f"serial-log:{args.serial_log}")
     elif args.series_file:
         samples = parse_series_text(Path(args.series_file).read_text(encoding="utf-8"))
         out = verify_series(samples, allow_host=args.allow_host, source=f"series-file:{args.series_file}")
@@ -1296,7 +1582,7 @@ def main(argv: list[str] | None = None) -> int:
                 txt = Path(path).read_text(encoding="utf-8").strip()
                 raw_lines[key] = txt.splitlines()[-1] if txt else ""
         if not raw_lines:
-            ap.error("provide --offline-fixture, --series-file, --stdin, --bundle-file, --com7, or sysctl files")
+            ap.error("provide --offline-fixture, --serial-log, --series-file, --stdin, --bundle-file, --com7, or sysctl files")
         out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=source)
 
     payload = json.dumps(out, indent=2, sort_keys=False) + "\n"

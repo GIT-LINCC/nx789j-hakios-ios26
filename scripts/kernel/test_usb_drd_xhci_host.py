@@ -1663,9 +1663,91 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         capture_output=True, text=True, check=False,
     )
     assert r_rng.returncode == 2
+
+    # 6. Wave-9: COM6 boot-log replay audit (--offline-fixture serial-all, --serial-log, --allow-boot-probe, HTML/MD, fleet discovery)
+    r_hlp = subprocess.run(
+        [sys.executable, str(verify_py), "--help"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "--serial-log" in r_hlp.stdout and "serial-all" in r_hlp.stdout
+
+    r_lfix = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "serial-all"],
+        capture_output=True, text=True, check=True,
+    )
+    j_lfix = json.loads(r_lfix.stdout)
+    assert j_lfix["schema"] == "nx789j.usbnfc.serial.v1" and j_lfix["readonly"] is True
+    assert j_lfix["verdict"] == "PASS" and j_lfix["fixtures_passed"] == j_lfix["fixtures_total"] == 10
+
+    com6_clean = tmpdir / "com6_cold_boot.log"
+    com6_html = tmpdir / "com6_audit.html"
+    com6_md = tmpdir / "com6_audit.md"
+    com6_clean.write_text(
+        "[0.100] QcomUsbDebug: DWC3 active (SMMU SID 0x40 bypass, COM6/COM7 online)\n"
+        "[0.415] \x1b[32mredwood-usb: /dev/redwood-usb ready (high-speed Port 1 data pipe)\x1b[0m\n"
+        "[0.422] redwood-usb-drd: /dev/redwood-usb-drd ready (default DEVICE, COM6/COM7 preserved)\n"
+        "[0.438] redwood-nfc: /dev/redwood-nfc ready (standby, SN300 0x28 / ST21NFC 0x08 auto-probe)\n"
+        "[2.010] redwood-xhci: registered read-only USB Mass Storage block device /dev/rusb0\n",
+        encoding="utf-8",
+    )
+    r_serlog = subprocess.run(
+        [sys.executable, str(verify_py), "--serial-log", str(com6_clean),
+         "--report-html", str(com6_html), "--report-md", str(com6_md)],
+        capture_output=True, text=True, check=True,
+    )
+    j_serlog = json.loads(r_serlog.stdout)
+    assert j_serlog["schema"] == "nx789j.usbnfc.serial.v1" and j_serlog["readonly"] is True
+    assert j_serlog["verdict"] == "PASS" and j_serlog["checks_failed"] == 0
+    assert j_serlog["summary"]["milestones_present"] == 3 and j_serlog["summary"]["com6_com7_preserved"] is True
+    assert j_serlog["summary"]["nfc_standby_clean"] is True and j_serlog["summary"]["fault_count"] == 0
+    ch_raw, cm_raw = com6_html.read_bytes(), com6_md.read_bytes()
+    assert b"\r" not in ch_raw and b"\r" not in cm_raw
+    ch_txt, cm_txt = ch_raw.decode("utf-8"), cm_raw.decode("utf-8")
+    assert "nx789j.usbnfc.serial.v1" in ch_txt and "PRESERVED" in ch_txt
+    assert "http://" not in ch_txt.replace("http://www.w3.org/2000/svg", "") and "https://" not in ch_txt
+    assert "## COM6 Boot-Log Audit Summary" in cm_txt
+
+    # Faulty COM6 log with boot probe -> FAIL unless --allow-boot-probe is explicitly passed
+    com6_probe = tmpdir / "com6_boot_probe.log"
+    com6_probe.write_text(
+        com6_clean.read_text(encoding="utf-8")
+        + "[0.440] redwood-nfc: boot probe rc=-19 chip=none addr=0x0 ver=0x0 mfr=0x0\n",
+        encoding="utf-8",
+    )
+    r_pfail = subprocess.run(
+        [sys.executable, str(verify_py), "--serial-log", str(com6_probe)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_pfail.returncode == 1
+    j_pfail = json.loads(r_pfail.stdout)
+    assert j_pfail["verdict"] == "FAIL" and "SERIAL_NFC_STANDBY_CLEAN" in j_pfail["failed_codes"]
+    assert "SERIAL_NFC_STANDBY_CLEAN" in j_pfail["failures"]
+    r_pok = subprocess.run(
+        [sys.executable, str(verify_py), "--serial-log", str(com6_probe), "--allow-boot-probe"],
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(r_pok.stdout)["verdict"] == "PASS"
+
+    # Faulty COM6 log with forbidden PMIC 0x1ee + USB2 LPM -> FAIL with both redline codes
+    com6_redline = tmpdir / "com6_redline.log"
+    com6_redline.write_text(
+        com6_clean.read_text(encoding="utf-8")
+        + "[1.111] dwc3: usb2_lpm=1 ENBLSLPM enabled\n"
+        + "[1.222] spmi write ppid=0x1ee reg=0x46 val=0x01\n",
+        encoding="utf-8",
+    )
+    r_rf = subprocess.run(
+        [sys.executable, str(verify_py), "--serial-log", str(com6_redline)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_rf.returncode == 1
+    j_rf = json.loads(r_rf.stdout)
+    assert "SERIAL_ZERO_USB2_LPM" in j_rf["failed_codes"] and "SERIAL_ZERO_FORBIDDEN_PMIC" in j_rf["failed_codes"]
+
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-8 E2E: 12/12 single ({j_fix['assertions_total']}) + "
-        f"8/8 series ({j_sfix['assertions_total']}) + 6-step C->Py + HTML/MD XSS + mock --com7-series PASS"
+        f"[PASS] verify_usb_nfc_live.py Wave-9 E2E: 12/12 single ({j_fix['assertions_total']}) + "
+        f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
+        f"6-step C->Py + COM6 replay + HTML/MD XSS + mock --com7-series PASS"
     )
 
 
