@@ -67,6 +67,11 @@
 #define RWNFC_T3T_SVC_NDEF_RO       0x000bu
 #define RWNFC_T3T_SVC_NDEF_RW       0x0009u
 
+/* T5T (NFC-V / ISO 15693-3) Request Flags & Commands */
+#define RWNFC_T5T_FLAG_HIGH_RATE    0x02u
+#define RWNFC_T5T_CMD_READ_SINGLE   0x20u
+#define RWNFC_T5T_CMD_WRITE_SINGLE  0x21u
+
 /* Mirror of kernel ioctl ABI from redwood_nfc.h */
 struct rwnfc_tag_info_u {
 	uint8_t  valid;
@@ -113,12 +118,26 @@ struct rwnfc_xchg_u {
 	uint8_t  rx[RWNFC_NCI_MAX_FRAME];
 };
 
+struct rwnfc_probe_ro_u {
+	uint32_t sda_level;
+	uint32_t scl_level;
+	uint32_t ven_level;
+	uint32_t clkreq_level;
+	uint32_t irq_level;
+	uint32_t egpio_mask;
+	uint32_t sn300_ack;
+	uint32_t st21_ack;
+	uint32_t chip_hint;
+	uint32_t i2c_writes;
+};
+
 #define RWNFC_IOC_GET_INFO          _IOR('N', 1, struct rwnfc_info_u)
 #define RWNFC_IOC_POWER             _IOW('N', 2, uint32_t)
 #define RWNFC_IOC_NCI_INIT          _IOR('N', 3, struct rwnfc_info_u)
 #define RWNFC_IOC_DISCOVER          _IOW('N', 4, uint32_t)
 #define RWNFC_IOC_XCHG_NCI          _IOWR('N', 5, struct rwnfc_xchg_u)
 #define RWNFC_IOC_GET_TAG           _IOR('N', 6, struct rwnfc_tag_info_u)
+#define RWNFC_IOC_PROBE_RO          _IOR('N', 7, struct rwnfc_probe_ro_u)
 
 /* Transport vtable (binds to /dev/redwood-nfc or host ASan+UBSan mock cards) */
 struct rwnfc_bridge_ops {
@@ -167,15 +186,44 @@ struct rwnfc_t3t_aib {
 	uint16_t checksum;
 };
 
-/* NDEF Well-Known URI Identifier Code prefixes (NFC Forum URI RTD) */
+/* Complete NFC Forum URI RTD Identifier Code table (0x00..0x23, 36 prefixes) */
 static const char *const ndef_uri_prefixes[] = {
-	"",
-	"http://www.",
-	"https://www.",
-	"http://",
-	"https://",
-	"tel:",
-	"mailto:",
+	"",                             /* 0x00 */
+	"http://www.",                  /* 0x01 */
+	"https://www.",                 /* 0x02 */
+	"http://",                      /* 0x03 */
+	"https://",                     /* 0x04 */
+	"tel:",                         /* 0x05 */
+	"mailto:",                      /* 0x06 */
+	"ftp://anonymous:anonymous@",   /* 0x07 */
+	"ftp://ftp.",                   /* 0x08 */
+	"ftps://",                      /* 0x09 */
+	"sftp://",                      /* 0x0A */
+	"smb://",                       /* 0x0B */
+	"nfs://",                       /* 0x0C */
+	"ftp://",                       /* 0x0D */
+	"dav://",                       /* 0x0E */
+	"news:",                        /* 0x0F */
+	"telnet://",                    /* 0x10 */
+	"imap:",                        /* 0x11 */
+	"rtsp://",                      /* 0x12 */
+	"urn:",                         /* 0x13 */
+	"pop:",                         /* 0x14 */
+	"sip:",                         /* 0x15 */
+	"sips:",                        /* 0x16 */
+	"tftp:",                        /* 0x17 */
+	"btspp://",                     /* 0x18 */
+	"btl2cap://",                   /* 0x19 */
+	"btgoep://",                    /* 0x1A */
+	"tcpobex://",                   /* 0x1B */
+	"irdaobex://",                  /* 0x1C */
+	"file://",                      /* 0x1D */
+	"urn:epc:id:",                  /* 0x1E */
+	"urn:epc:tag:",                 /* 0x1F */
+	"urn:epc:pat:",                 /* 0x20 */
+	"urn:epc:raw:",                 /* 0x21 */
+	"urn:epc:",                     /* 0x22 */
+	"urn:nfc:",                     /* 0x23 */
 };
 
 struct rwnfc_ndef_parsed {
@@ -1145,7 +1193,177 @@ rwnfc_t3t_write_ndef(struct rwnfc_bridge_ctx *b, const uint8_t idm[8],
 }
 
 /* ========================================================================== */
-/* Unified Tag NDEF Read / Write Dispatcher (Type-A / Type-B / Type-F)        */
+/* NFC Forum Type 5 Tag (T5T — ISO/IEC 15693-3 / NFC-V) NDEF Read & Write     */
+/* ========================================================================== */
+
+static int
+t5t_read_block(struct rwnfc_bridge_ctx *b, uint8_t block, uint8_t out4[4], uint32_t timeout_ms)
+{
+	uint8_t cmd[3] = { RWNFC_T5T_FLAG_HIGH_RATE, RWNFC_T5T_CMD_READ_SINGLE, block };
+	uint8_t rsp[16];
+	uint32_t rlen = 0u;
+	int rc = rwnfc_nci_data_transceive(b, cmd, sizeof(cmd), rsp, sizeof(rsp), &rlen, timeout_ms);
+	if (rc != 0 || rlen < 5u) {
+		return rc != 0 ? rc : -EIO;
+	}
+	/* ISO 15693 response flags byte 0: bit 0 = error flag (must be 0). */
+	if ((rsp[0] & 0x01u) != 0u) {
+		return -EIO;
+	}
+	/* Optional trailing NCI Frame RF status byte at rsp[5] when rlen >= 6. */
+	if (rlen >= 6u && rsp[5] != 0x00u) {
+		return -EIO;
+	}
+	memcpy(out4, rsp + 1u, 4u);
+	return 0;
+}
+
+static int
+t5t_write_block(struct rwnfc_bridge_ctx *b, uint8_t block, const uint8_t data4[4], uint32_t timeout_ms)
+{
+	uint8_t cmd[7] = {
+		RWNFC_T5T_FLAG_HIGH_RATE, RWNFC_T5T_CMD_WRITE_SINGLE, block,
+		data4[0], data4[1], data4[2], data4[3]
+	};
+	uint8_t rsp[8];
+	uint32_t rlen = 0u;
+	int rc = rwnfc_nci_data_transceive(b, cmd, sizeof(cmd), rsp, sizeof(rsp), &rlen, timeout_ms);
+	if (rc != 0 || rlen < 1u) {
+		return rc != 0 ? rc : -EIO;
+	}
+	if ((rsp[0] & 0x01u) != 0u) {
+		return -EIO;
+	}
+	return 0;
+}
+
+int
+rwnfc_t5t_read_ndef(struct rwnfc_bridge_ctx *b, uint8_t *ndef_out, uint32_t cap,
+                    uint32_t *len_out, uint32_t timeout_ms)
+{
+	if (b == NULL || ndef_out == NULL || len_out == NULL) {
+		return -EINVAL;
+	}
+	*len_out = 0u;
+	uint8_t cc[4];
+	int rc = t5t_read_block(b, 0u, cc, timeout_ms);
+	if (rc != 0) {
+		return rc;
+	}
+	/* NFC Forum T5T CC Block 0: [0]=0xE1 (1-byte addr), [1]=ver+access, [2]=MLEN (x8 B), [3]=feat */
+	if (cc[0] != 0xe1u) {
+		return -ENODATA;
+	}
+	if (((cc[1] >> 2) & 0x03u) != 0x00u) {
+		return -EACCES;
+	}
+	uint32_t data_bytes = (uint32_t)cc[2] * 8u;
+	if (data_bytes < 4u) {
+		return -ENODATA;
+	}
+	if (data_bytes > RWNFC_MAX_NDEF_BUF) {
+		data_bytes = RWNFC_MAX_NDEF_BUF;
+	}
+	uint32_t max_blks = (data_bytes + 3u) / 4u;
+	if (max_blks > 254u) {
+		max_blks = 254u;
+	}
+	uint8_t raw[RWNFC_MAX_NDEF_BUF];
+	uint32_t pos = 0u;
+	for (uint32_t blk = 1u; blk <= max_blks && pos < data_bytes; blk++) {
+		uint8_t tmp[4];
+		rc = t5t_read_block(b, (uint8_t)blk, tmp, timeout_ms);
+		if (rc != 0) {
+			break;
+		}
+		uint32_t cpy = (data_bytes - pos < 4u) ? (data_bytes - pos) : 4u;
+		memcpy(raw + pos, tmp, cpy);
+		pos += cpy;
+	}
+	if (pos < 3u) {
+		return -EIO;
+	}
+	uint32_t i = 0u;
+	while (i < pos) {
+		uint8_t t = raw[i++];
+		if (t == 0x00u) continue;
+		if (t == 0xfeu) break;
+		if (i >= pos) return -EIO;
+		uint32_t l = raw[i++];
+		if (l == 0xffu) {
+			if (i + 2u > pos) return -EIO;
+			l = u_rd_be16(raw + i);
+			i += 2u;
+		}
+		if (i + l > pos) return -EIO;
+		if (t == 0x03u) {
+			if (l > cap) return -EMSGSIZE;
+			memcpy(ndef_out, raw + i, l);
+			*len_out = l;
+			return 0;
+		}
+		i += l;
+	}
+	return -ENODATA;
+}
+
+int
+rwnfc_t5t_write_ndef(struct rwnfc_bridge_ctx *b, const uint8_t *ndef, uint32_t ndef_len,
+                     uint32_t timeout_ms)
+{
+	if (b == NULL || ndef == NULL || ndef_len == 0u || ndef_len > RWNFC_MAX_NDEF_BUF - 8u) {
+		return -EINVAL;
+	}
+	uint8_t cc[4];
+	int rc = t5t_read_block(b, 0u, cc, timeout_ms);
+	if (rc != 0) {
+		return rc;
+	}
+	if (cc[0] != 0xe1u) {
+		return -ENODEV;
+	}
+	if ((cc[1] & 0x03u) != 0x00u) {
+		return -EROFS; /* T5T write-locked / read-only */
+	}
+	uint32_t capacity = (uint32_t)cc[2] * 8u;
+	uint32_t hdr_len = (ndef_len < 0xffu) ? 2u : 4u;
+	uint32_t total = hdr_len + ndef_len + 1u;
+	if (total > capacity || total > RWNFC_MAX_NDEF_BUF) {
+		return -ENOSPC;
+	}
+
+	uint8_t tlv[RWNFC_MAX_NDEF_BUF + 4u];
+	memset(tlv, 0, sizeof(tlv));
+	uint32_t p = 0u;
+	tlv[p++] = 0x03u;
+	if (ndef_len < 0xffu) {
+		tlv[p++] = (uint8_t)ndef_len;
+	} else {
+		tlv[p++] = 0xffu;
+		tlv[p++] = (uint8_t)((ndef_len >> 8) & 0xffu);
+		tlv[p++] = (uint8_t)(ndef_len & 0xffu);
+	}
+	memcpy(tlv + p, ndef, ndef_len);
+	p += ndef_len;
+	tlv[p++] = 0xfeu;
+
+	uint32_t padded = (p + 3u) & ~3u;
+	if ((padded / 4u) > 254u) {
+		return -ENOSPC;
+	}
+	uint8_t blk = 1u;
+	for (uint32_t off = 0u; off < padded; off += 4u) {
+		rc = t5t_write_block(b, blk, tlv + off, timeout_ms);
+		if (rc != 0) {
+			return rc;
+		}
+		blk++;
+	}
+	return 0;
+}
+
+/* ========================================================================== */
+/* Unified Tag NDEF Read / Write Dispatcher (Type-A / Type-B / Type-F / T5T)  */
 /* ========================================================================== */
 
 int
@@ -1164,6 +1382,9 @@ rwnfc_tag_read_ndef(struct rwnfc_bridge_ctx *b, const struct rwnfc_tag_info_u *t
 	}
 	if (tag->rf_protocol == RWNFC_U_PROTO_T3T && tag->rf_tech_mode == RWNFC_U_TECH_F && tag->uid_len >= 8u) {
 		return rwnfc_t3t_read_ndef(b, tag->uid, ndef_out, cap, len_out, timeout_ms);
+	}
+	if (tag->rf_protocol == RWNFC_U_PROTO_T5T && tag->rf_tech_mode == RWNFC_U_TECH_V) {
+		return rwnfc_t5t_read_ndef(b, ndef_out, cap, len_out, timeout_ms);
 	}
 	return -ENOTSUP;
 }
@@ -1184,6 +1405,9 @@ rwnfc_tag_write_ndef(struct rwnfc_bridge_ctx *b, const struct rwnfc_tag_info_u *
 	}
 	if (tag->rf_protocol == RWNFC_U_PROTO_T3T && tag->rf_tech_mode == RWNFC_U_TECH_F && tag->uid_len >= 8u) {
 		return rwnfc_t3t_write_ndef(b, tag->uid, ndef, ndef_len, timeout_ms);
+	}
+	if (tag->rf_protocol == RWNFC_U_PROTO_T5T && tag->rf_tech_mode == RWNFC_U_TECH_V) {
+		return rwnfc_t5t_write_ndef(b, ndef, ndef_len, timeout_ms);
 	}
 	return -ENOTSUP;
 }
@@ -1441,6 +1665,117 @@ rwnfc_format_tag_json(const struct rwnfc_tag_info_u *tag, const struct rwnfc_nde
 	    tag->seq, uid_hex, tech, tag->rf_protocol, tag->sak);
 }
 
+static int
+parse_hex_bytes_u(const char *hex, uint8_t *out, size_t cap, uint32_t *len_out)
+{
+	if (hex == NULL || out == NULL || len_out == NULL) {
+		return -EINVAL;
+	}
+	size_t hlen = strlen(hex);
+	if (hlen < 8u || (hlen & 1u) != 0u || (hlen / 2u) > cap) {
+		return -EINVAL;
+	}
+	for (size_t i = 0u; i < hlen; i += 2u) {
+		unsigned byte = 0u;
+		if (sscanf(hex + i, "%2x", &byte) != 1) {
+			return -EINVAL;
+		}
+		out[i / 2u] = (uint8_t)byte;
+	}
+	*len_out = (uint32_t)(hlen / 2u);
+	return 0;
+}
+
+/*
+ * 23G90 CoreNFC-aligned line-oriented IPC handler (/var/run/redwood_nfc.sock):
+ * Bridges CoreNFC Reader Session capabilities (com.apple.nfcd.service.corenfc)
+ * while strictly blocking Apple Pay / SEP / Stockholm eSE / EMV AIDs.
+ */
+int
+rwnfc_ipc_handle_line(struct rwnfc_bridge_ctx *b,
+                      const struct rwnfc_info_u *info,
+                      const struct rwnfc_tag_info_u *last_tag,
+                      const struct rwnfc_ndef_parsed *last_ndef,
+                      const char *line, char *resp, size_t resp_cap)
+{
+	if (line == NULL || resp == NULL || resp_cap < 64u) {
+		return -EINVAL;
+	}
+	char cmd[640];
+	size_t n = strlen(line);
+	while (n > 0u && (line[n - 1u] == '\n' || line[n - 1u] == '\r' || line[n - 1u] == ' ')) {
+		n--;
+	}
+	if (n == 0u || n >= sizeof(cmd)) {
+		return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"bad_request\"}\n");
+	}
+	memcpy(cmd, line, n);
+	cmd[n] = '\0';
+
+	if (strcmp(cmd, "PING") == 0) {
+		return snprintf(resp, resp_cap,
+		    "{\"ok\":true,\"service\":\"com.apple.nfcd.service.corenfc\",\"bridge\":\"redwood-nfcd-bridge\"}\n");
+	}
+	if (strcmp(cmd, "STATUS") == 0) {
+		uint32_t chip = info ? info->chip_type : 0u;
+		uint32_t addr = info ? info->i2c_addr : 0u;
+		uint32_t nci  = info ? info->nci_version : 0u;
+		uint32_t mfr  = info ? info->mfr_id : 0u;
+		bool avail = (info != NULL && info->nci_ready != 0u);
+		return snprintf(resp, resp_cap,
+		    "{\"ok\":true,\"readingAvailable\":%s,\"chip\":%u,\"addr\":\"%#x\","
+		    "\"nci\":\"%#x\",\"mfr\":\"%#x\","
+		    "\"techs\":[\"ISO14443A\",\"ISO14443B\",\"FeliCa\",\"ISO15693\"],"
+		    "\"applePayBlocked\":true}\n",
+		    avail ? "true" : "false", chip, addr, nci, mfr);
+	}
+	if (strcmp(cmd, "TAG") == 0) {
+		if (last_tag == NULL || !last_tag->valid) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"no_tag\"}\n");
+		}
+		return rwnfc_format_tag_json(last_tag, (last_ndef && last_ndef->valid) ? last_ndef : NULL,
+		                             resp, resp_cap);
+	}
+	if (strncmp(cmd, "APDU ", 5u) == 0) {
+		if (b == NULL) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"no_bridge\"}\n");
+		}
+		uint8_t abuf[512];
+		uint32_t alen = 0u;
+		if (parse_hex_bytes_u(cmd + 5u, abuf, sizeof(abuf), &alen) != 0) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"bad_hex\"}\n");
+		}
+		struct rwnfc_apdu_rsp arsp;
+		int rc = rwnfc_apdu_transceive(b, abuf, alen, &arsp, 500u);
+		if (rc == -EPERM) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"blocked_aid\"}\n");
+		}
+		if (rc != 0) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"apdu_err\",\"rc\":%d}\n", rc);
+		}
+		return snprintf(resp, resp_cap, "{\"ok\":true,\"sw\":\"%02X%02X\",\"len\":%u}\n",
+		    arsp.sw1, arsp.sw2, arsp.data_len);
+	}
+	if (strncmp(cmd, "WRITE_URI ", 10u) == 0 || strncmp(cmd, "WRITE_TEXT ", 11u) == 0) {
+		if (b == NULL || last_tag == NULL || !last_tag->valid) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"no_tag\"}\n");
+		}
+		uint8_t enc[RWNFC_MAX_NDEF_BUF];
+		uint32_t enc_len = 0u;
+		int rc = (cmd[6] == 'U') ?
+		    rwnfc_encode_ndef_uri(cmd + 10u, enc, sizeof(enc), &enc_len) :
+		    rwnfc_encode_ndef_text("en", cmd + 11u, enc, sizeof(enc), &enc_len);
+		if (rc == 0) {
+			rc = rwnfc_tag_write_ndef(b, last_tag, enc, enc_len, 500u);
+		}
+		if (rc != 0) {
+			return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"write_err\",\"rc\":%d}\n", rc);
+		}
+		return snprintf(resp, resp_cap, "{\"ok\":true,\"written\":%u}\n", enc_len);
+	}
+	return snprintf(resp, resp_cap, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n");
+}
+
 /* ========================================================================== */
 /* Production /dev/redwood-nfc CLI & Daemon Entrypoint                        */
 /* ========================================================================== */
@@ -1502,28 +1837,35 @@ fd_nci_recv(void *cookie, uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint32
 }
 
 static int
-parse_hex_bytes(const char *hex, uint8_t *out, size_t cap, uint32_t *len_out)
+open_ipc_server(const char *path)
 {
-	size_t hlen = strlen(hex);
-	if (hlen < 8u || (hlen & 1u) != 0u || (hlen / 2u) > cap) {
-		return -EINVAL;
+	int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (sfd < 0) {
+		return -1;
 	}
-	for (size_t i = 0u; i < hlen; i += 2u) {
-		unsigned byte = 0u;
-		if (sscanf(hex + i, "%2x", &byte) != 1) {
-			return -EINVAL;
-		}
-		out[i / 2u] = (uint8_t)byte;
+	int fl = fcntl(sfd, F_GETFL, 0);
+	if (fl >= 0) {
+		(void)fcntl(sfd, F_SETFL, fl | O_NONBLOCK);
 	}
-	*len_out = (uint32_t)(hlen / 2u);
-	return 0;
+	(void)unlink(path);
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 4) < 0) {
+		close(sfd);
+		return -1;
+	}
+	return sfd;
 }
 
 int
 main(int argc, char **argv)
 {
 	bool one_shot_probe = false;
+	bool one_shot_probe_ro = false;
 	bool do_ndef_read = false;
+	bool serve_ipc = false;
 	unsigned int timeout_sec = 0u;
 	const char *write_uri = NULL;
 	const char *write_text = NULL;
@@ -1532,8 +1874,12 @@ main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--probe") == 0) {
 			one_shot_probe = true;
+		} else if (strcmp(argv[i], "--probe-ro") == 0) {
+			one_shot_probe_ro = true;
 		} else if (strcmp(argv[i], "--read") == 0) {
 			do_ndef_read = true;
+		} else if (strcmp(argv[i], "--serve") == 0) {
+			serve_ipc = true;
 		} else if (strcmp(argv[i], "--timeout") == 0 && i + 1 < argc) {
 			char *endp = NULL;
 			unsigned long v = strtoul(argv[++i], &endp, 10);
@@ -1560,6 +1906,22 @@ main(int argc, char **argv)
 	if (fd < 0) {
 		fprintf(stderr, "redwood-nfcd-bridge: open %s failed: %s\n", RWNFC_DEV_PATH, strerror(errno));
 		return 1;
+	}
+
+	if (one_shot_probe_ro) {
+		struct rwnfc_probe_ro_u pr;
+		memset(&pr, 0, sizeof(pr));
+		if (ioctl(fd, RWNFC_IOC_PROBE_RO, &pr) < 0) {
+			fprintf(stderr, "redwood-nfcd-bridge: RO probe failed: %s\n", strerror(errno));
+			close(fd);
+			return 2;
+		}
+		printf("redwood-nfcd-bridge: ro_probe sda=%u scl=%u ven=%u clkreq=%u irq=%u "
+		       "egpio=%#x sn300_ack=%u st21_ack=%u hint=%u i2c_wr=%u\n",
+		    pr.sda_level, pr.scl_level, pr.ven_level, pr.clkreq_level, pr.irq_level,
+		    pr.egpio_mask, pr.sn300_ack, pr.st21_ack, pr.chip_hint, pr.i2c_writes);
+		close(fd);
+		return 0;
 	}
 
 	struct rwnfc_info_u info;
@@ -1598,14 +1960,36 @@ main(int argc, char **argv)
 		return 3;
 	}
 
+	int sfd = serve_ipc ? open_ipc_server(RWNFC_SOCK_PATH) : -1;
 	uint64_t deadline_ms = (timeout_sec > 0u) ?
 	    (mono_now_ms() + (uint64_t)timeout_sec * 1000ULL) : 0ULL;
 	bool timed_out = false;
 	uint32_t last_seq = 0u;
+	struct rwnfc_tag_info_u last_tag;
+	struct rwnfc_ndef_parsed last_nd;
+	memset(&last_tag, 0, sizeof(last_tag));
+	memset(&last_nd, 0, sizeof(last_nd));
+
 	for (;;) {
 		if (deadline_ms != 0ULL && mono_now_ms() >= deadline_ms) {
 			timed_out = true;
 			break;
+		}
+		if (sfd >= 0) {
+			int cfd = accept(sfd, NULL, NULL);
+			if (cfd >= 0) {
+				char req[640], resp[768];
+				ssize_t n = read(cfd, req, sizeof(req) - 1u);
+				if (n > 0) {
+					req[n] = '\0';
+					int rlen = rwnfc_ipc_handle_line(&bctx, &info, &last_tag, &last_nd,
+					                                 req, resp, sizeof(resp));
+					if (rlen > 0) {
+						(void)write(cfd, resp, (size_t)rlen);
+					}
+				}
+				close(cfd);
+			}
 		}
 		uint8_t frame[RWNFC_NCI_MAX_FRAME];
 		ssize_t r = read(fd, frame, sizeof(frame));
@@ -1620,6 +2004,7 @@ main(int argc, char **argv)
 		memset(&tag, 0, sizeof(tag));
 		if (ioctl(fd, RWNFC_IOC_GET_TAG, &tag) == 0 && tag.valid && tag.seq != last_seq) {
 			last_seq = tag.seq;
+			last_tag = tag;
 			struct rwnfc_ndef_parsed nd;
 			memset(&nd, 0, sizeof(nd));
 
@@ -1627,7 +2012,7 @@ main(int argc, char **argv)
 				uint8_t apdu_buf[512];
 				uint32_t apdu_len = 0u;
 				struct rwnfc_apdu_rsp arsp;
-				if (parse_hex_bytes(raw_apdu_hex, apdu_buf, sizeof(apdu_buf), &apdu_len) == 0 &&
+				if (parse_hex_bytes_u(raw_apdu_hex, apdu_buf, sizeof(apdu_buf), &apdu_len) == 0 &&
 				    rwnfc_apdu_transceive(&bctx, apdu_buf, apdu_len, &arsp, 500u) == 0) {
 					printf("apdu_sw=%02X%02X len=%u\n", arsp.sw1, arsp.sw2, arsp.data_len);
 				}
@@ -1646,13 +2031,15 @@ main(int argc, char **argv)
 				break;
 			}
 			if (do_ndef_read || tag.rf_protocol == RWNFC_U_PROTO_ISO_DEP ||
-			    tag.rf_protocol == RWNFC_U_PROTO_T2T || tag.rf_protocol == RWNFC_U_PROTO_T3T) {
+			    tag.rf_protocol == RWNFC_U_PROTO_T2T || tag.rf_protocol == RWNFC_U_PROTO_T3T ||
+			    tag.rf_protocol == RWNFC_U_PROTO_T5T) {
 				uint8_t ndef_raw[RWNFC_MAX_NDEF_BUF];
 				uint32_t ndef_len = 0u;
 				if (rwnfc_tag_read_ndef(&bctx, &tag, ndef_raw, sizeof(ndef_raw), &ndef_len, 500u) == 0) {
 					(void)rwnfc_parse_ndef_tlv(ndef_raw, ndef_len, &nd);
 				}
 			}
+			last_nd = nd;
 			char json[512];
 			if (rwnfc_format_tag_json(&tag, nd.valid ? &nd : NULL, json, sizeof(json)) > 0) {
 				fputs(json, stdout);
@@ -1664,6 +2051,10 @@ main(int argc, char **argv)
 		}
 	}
 
+	if (sfd >= 0) {
+		close(sfd);
+		(void)unlink(RWNFC_SOCK_PATH);
+	}
 	en = 0u;
 	(void)ioctl(fd, RWNFC_IOC_DISCOVER, &en);
 	(void)ioctl(fd, RWNFC_IOC_POWER, &en);

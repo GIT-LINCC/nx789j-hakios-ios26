@@ -27,6 +27,7 @@
 #include <pexpert/qcom_usb_debug.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/hakios_rpmh.h>
 #include <sys/proc.h>
 #include <sys/redwood_input.h>
 #include <sys/sysctl.h>
@@ -35,6 +36,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool hakios_soc_is_sm8750(void);
 extern void loader_log_putc(char c);
+extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 
 typedef void (*redwood_adsp_pmic_rx_t)(const uint8_t *data, uint32_t length);
 extern bool redwood_adsp_pmic_glink_is_open(void);
@@ -105,6 +107,18 @@ rwdrd_ctx_init(struct rwdrd_ctx *ctx, const struct rwdrd_ops *ops)
 	ctx->pd.cc_orient = -1;
 	ctx->pd.typec_compliant = -1;
 	ctx->pd.pmic_writes = 0u;
+	ctx->thermal.level = RWPD_THERM_NORMAL;
+	ctx->thermal.batt_deci_c = -2730;
+	ctx->thermal.target_fcc_ma = 13000u;
+	ctx->thermal.pmic_writes = 0u;
+}
+
+bool
+rwdrd_gsnpsid_valid(uint32_t gsnpsid)
+{
+	/* Accept Synopsys DWC3 (0x5533), DWC31 (0x3331), and DWC32 (0x3332) core IDs */
+	uint32_t fam = gsnpsid & 0xffff0000u;
+	return fam == 0x55330000u || fam == 0x33310000u || fam == 0x33320000u;
 }
 
 /* Strict SPMI peripheral & register whitelist (mirrors redwood_rm_fan / redwood_bt discipline) */
@@ -257,6 +271,14 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 	if (owner == RWDRD_GLINK_OWNER_USBC) {
 		if (opcode == RWDRD_UCSI_NOTIFY_IND) {
 			ctx->ucsi.notify_count++;
+			/* Issue strictly read-only UCSI buffer read (0 PMIC writes) on DSP notify */
+			if (ctx->ops.glink_send != NULL) {
+				uint8_t rreq[16];
+				uint32_t rlen = rwdrd_build_ucsi_read_req(rreq, sizeof(rreq));
+				if (rlen > 0u && ctx->ops.glink_send(ctx->ops.cookie, rreq, rlen) == 0) {
+					ctx->ucsi_auto_reads++;
+				}
+			}
 		} else if (opcode == RWDRD_UCSI_READ_BUF_REQ && len >= 12u + RWDRD_UCSI_BUF_V1_SIZE + 4u) {
 			/* struct ucsi_read_buf_resp_msg (v1 48 B or v2 528 B) */
 			uint32_t buf_sz = (len >= 12u + RWDRD_UCSI_BUF_V2_SIZE + 4u) ?
@@ -267,10 +289,20 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 			if (ctx->ucsi.last_ret_code == 0u) {
 				ctx->ucsi.version = rd_le16(ubuf + 0);
 				ctx->ucsi.cci = rd_le32(ubuf + 4);
-				/* Parse GET_CONNECTOR_STATUS in MESSAGE_IN (offset 16) when CCI length >= 9 */
 				uint32_t cci_len = (ctx->ucsi.cci >> 8) & 0xffu;
-				if (cci_len >= 9u && (16u + 9u) <= buf_sz) {
-					rwpd_ingest_ucsi_con_status(ctx, ubuf + 16u, cci_len <= (buf_sz - 16u) ? cci_len : (buf_sz - 16u));
+				if (ctx->ucsi_pending_cmd == RWPD_UCSI_CMD_GET_PDOS &&
+				    cci_len >= 4u && cci_len <= 16u && (cci_len & 3u) == 0u &&
+				    (16u + cci_len) <= buf_sz) {
+					uint32_t raw_pdos[4];
+					uint8_t n_pdos = (uint8_t)(cci_len / 4u);
+					for (uint8_t i = 0u; i < n_pdos; i++) {
+						raw_pdos[i] = rd_le32(ubuf + 16u + (uint32_t)i * 4u);
+					}
+					rwpd_ingest_ucsi_pdos(ctx, raw_pdos, n_pdos, true);
+					ctx->ucsi_pending_cmd = 0u;
+				} else if (cci_len >= 9u && (16u + 9u) <= buf_sz) {
+					rwpd_ingest_ucsi_con_status(ctx, ubuf + 16u,
+					    cci_len <= (buf_sz - 16u) ? cci_len : (buf_sz - 16u));
 				}
 			}
 		}
@@ -312,6 +344,16 @@ dwc3_set_prtcap(struct rwdrd_ctx *ctx, uint32_t prtcap_bits)
 }
 
 static void
+dwc3_ensure_no_usb2_lpm(struct rwdrd_ctx *ctx)
+{
+	/* Hard redline: NEVER enable USB2 LPM (GUSB2PHYCFG0.ENBLSLPM bit 8 must stay 0). */
+	uint32_t g2 = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0);
+	if ((g2 & RWDRD_GUSB2_ENBLSLPM) != 0u) {
+		ctx->ops.dwc3_wr32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~RWDRD_GUSB2_ENBLSLPM);
+	}
+}
+
+static void
 rollback_to_device(struct rwdrd_ctx *ctx)
 {
 	ctx->rollbacks++;
@@ -320,6 +362,7 @@ rollback_to_device(struct rwdrd_ctx *ctx)
 		ctx->host_active = false;
 	}
 	if (ctx->ops.dwc3_rd32 != NULL && ctx->ops.dwc3_wr32 != NULL) {
+		dwc3_ensure_no_usb2_lpm(ctx);
 		dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
 	}
 	(void)rwdrd_set_eusb2_repeater_mode(ctx, false);
@@ -353,6 +396,13 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 	}
 
 	if (target == RWDRD_ROLE_HOST) {
+		/* Step 0: Qualify live DWC3 GSNPSID BEFORE touching COM6/COM7 device engine */
+		uint32_t snpsid = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GSNPSID);
+		if (!rwdrd_gsnpsid_valid(snpsid)) {
+			ctx->last_err = -ENODEV;
+			return -ENODEV;
+		}
+
 		/* Step 1: Pause COM6/COM7 DWC3 device core while keeping SMMU SID 0x40 bypass */
 		if (ctx->ops.suspend_device != NULL) {
 			if (ctx->ops.suspend_device(ctx->ops.cookie) == 0) {
@@ -383,7 +433,7 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 		enum rwdrd_orient orient = rwdrd_detect_orientation(ctx);
 		(void)rwdrd_apply_qmp_orientation(ctx, orient);
 
-		/* Step 5: Keep PHYs awake and switch DWC3_GCTL.PRTCAPDIR -> HOST (1) */
+		/* Step 5: Keep PHYs awake (USB2 LPM strictly disabled) and switch PRTCAPDIR -> HOST (1) */
 		uint32_t g2 = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0);
 		ctx->ops.dwc3_wr32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0,
 		    g2 & ~(RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM));
@@ -421,6 +471,7 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 		}
 		ctx->host_active = false;
 	}
+	dwc3_ensure_no_usb2_lpm(ctx);
 	dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
 	(void)rwdrd_set_eusb2_repeater_mode(ctx, false);
 	if (ctx->qscratch_vbus_saved && ctx->ops.qscratch_rd32 != NULL && ctx->ops.qscratch_wr32 != NULL) {
@@ -441,6 +492,67 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 	ctx->switches_to_dev++;
 	ctx->last_err = 0;
 	return 0;
+}
+
+/*
+ * Opt-in DRP Auto Role Arbiter (active ONLY when policy_mode == RWDRD_ROLE_AUTO).
+ * Safety design:
+ *   - Requires 2 consecutive OTG Source observations (and !online sink) to enter HOST;
+ *   - Returns IMMEDIATELY to DEVICE on disconnect or Sink/PC attach so COM6/COM7 recovers.
+ */
+int
+rwdrd_eval_auto_role(struct rwdrd_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return -EINVAL;
+	}
+	if (ctx->policy_mode != RWDRD_ROLE_AUTO) {
+		return 0;
+	}
+	bool sink_attached = (ctx->battmgr_scope == 1) || (ctx->battmgr_online != 0) ||
+	    (ctx->ucsi.connected != 0u && ctx->ucsi.power_dir == 0u);
+	bool source_otg = !sink_attached &&
+	    ((ctx->battmgr_scope == 2) ||
+	     (ctx->ucsi.connected != 0u && ctx->ucsi.power_dir == 1u && ctx->ucsi.partner_type == 2u));
+
+	if (source_otg) {
+		if (ctx->drp_host_streak < 2u) {
+			ctx->drp_host_streak++;
+		}
+		if (ctx->drp_host_streak >= 2u && ctx->current_role != RWDRD_ROLE_HOST) {
+			int rc = rwdrd_switch_role(ctx, RWDRD_ROLE_HOST);
+			if (rc == 0) {
+				ctx->drp_auto_host_switches++;
+			}
+			return rc;
+		}
+		return 0;
+	}
+	/* Disconnected or Sink/PC attached: immediately fail-safe back to DEVICE (COM6/COM7) */
+	ctx->drp_host_streak = 0u;
+	if (ctx->current_role == RWDRD_ROLE_HOST) {
+		int rc = rwdrd_switch_role(ctx, RWDRD_ROLE_DEVICE);
+		if (rc == 0) {
+			ctx->drp_auto_dev_switches++;
+		}
+		return rc;
+	}
+	return 0;
+}
+
+int
+rwdrd_set_policy(struct rwdrd_ctx *ctx, enum rwdrd_role policy)
+{
+	if (ctx == NULL ||
+	    (policy != RWDRD_ROLE_DEVICE && policy != RWDRD_ROLE_HOST && policy != RWDRD_ROLE_AUTO)) {
+		return -EINVAL;
+	}
+	ctx->policy_mode = policy;
+	ctx->drp_host_streak = 0u;
+	if (policy == RWDRD_ROLE_DEVICE || policy == RWDRD_ROLE_HOST) {
+		return rwdrd_switch_role(ctx, policy);
+	}
+	return rwdrd_eval_auto_role(ctx);
 }
 
 void
@@ -815,6 +927,132 @@ rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap)
 	return (int)used;
 }
 
+/*
+ * NX789J Fast-Charge Thermal-Throttling Policy (strictly read-only, 0 PMIC writes).
+ * Grounded in nx789j-stock.dts qcom,battery_charger qcom,thermal-mitigation steps:
+ *   L0=13000mA, L1=6000mA (0x5b8d80), L2=4000mA (0x3d0900),
+ *   L3=2000mA (0x1e8480), L4=1000mA (0x0f4240), L5=300mA (0x0493e0).
+ * Upward steps apply immediately for battery safety; downward recovery requires
+ * 1.5..2.0 C hysteresis to prevent charging-current oscillation.
+ */
+static const uint32_t rwpd_therm_fcc_ma[6] = {
+	13000u, 6000u, 4000u, 2000u, 1000u, 300u
+};
+
+static const char *
+rwpd_therm_level_name(uint32_t lv)
+{
+	switch (lv) {
+	case RWPD_THERM_NORMAL:   return "normal";
+	case RWPD_THERM_MILD:     return "mild";
+	case RWPD_THERM_WARM:     return "warm";
+	case RWPD_THERM_HOT:      return "hot";
+	case RWPD_THERM_SEVERE:   return "severe";
+	case RWPD_THERM_CRITICAL: return "critical";
+	default:                  return "unknown";
+	}
+}
+
+void
+rwpd_eval_thermal_policy(struct rwpd_thermal_policy *tp, int32_t batt_deci_c, int32_t batt_health,
+                         bool panel_dark, bool online, int32_t max_ma, int32_t icl_ma, int32_t live_ma)
+{
+	if (tp == NULL) {
+		return;
+	}
+	uint32_t prev = tp->level;
+	if (prev > RWPD_THERM_CRITICAL) {
+		prev = RWPD_THERM_NORMAL;
+	}
+
+	bool health_fault = (batt_health == 2 || batt_health == 4 || batt_health == 6 || batt_health == 13);
+	bool temp_valid = (batt_deci_c > -2700 && batt_deci_c < 1500);
+	int32_t l1_enter = panel_dark ? 380 : 360;  /* 38.0 C dark / 36.0 C bright */
+	int32_t l1_exit  = panel_dark ? 360 : 340;  /* 2.0 C hysteresis */
+
+	/* 1. Compute upward target level from current temp & JEITA health */
+	uint32_t up = RWPD_THERM_NORMAL;
+	if (health_fault || (temp_valid && (batt_deci_c >= 470 || batt_deci_c < 50))) {
+		up = RWPD_THERM_CRITICAL;
+	} else if (temp_valid && batt_deci_c >= 445) {
+		up = RWPD_THERM_SEVERE;
+	} else if (temp_valid && batt_deci_c >= 425) {
+		up = RWPD_THERM_HOT;
+	} else if (temp_valid && batt_deci_c >= 400) {
+		up = RWPD_THERM_WARM;
+	} else if (temp_valid && batt_deci_c >= l1_enter) {
+		up = RWPD_THERM_MILD;
+	}
+
+	/* 2. Apply asymmetric hysteresis (step up immediately, step down only past exit margin) */
+	uint32_t next = prev;
+	if (up > prev) {
+		next = up;
+	} else if (up < prev) {
+		if (!temp_valid && !health_fault) {
+			next = RWPD_THERM_NORMAL;
+		} else {
+			/* Step down across each cleared hysteresis boundary */
+			while (next > up) {
+				bool clear = false;
+				if (next == RWPD_THERM_CRITICAL) {
+					clear = !health_fault && temp_valid && batt_deci_c >= 100 && batt_deci_c <= 445;
+				} else if (next == RWPD_THERM_SEVERE) {
+					clear = batt_deci_c <= 425;
+				} else if (next == RWPD_THERM_HOT) {
+					clear = batt_deci_c <= 405;
+				} else if (next == RWPD_THERM_WARM) {
+					clear = batt_deci_c <= 385;
+				} else if (next == RWPD_THERM_MILD) {
+					clear = batt_deci_c <= l1_exit;
+				}
+				if (!clear) {
+					break;
+				}
+				next--;
+			}
+		}
+	}
+
+	if (next != prev) {
+		tp->transitions++;
+	}
+	tp->level = next;
+	tp->batt_deci_c = temp_valid ? batt_deci_c : -2730;
+	tp->batt_health = batt_health;
+	tp->panel_dark = panel_dark ? 1u : 0u;
+	tp->charging = online ? 1u : 0u;
+	tp->target_fcc_ma = rwpd_therm_fcc_ma[next];
+	tp->live_icl_ma = (online && icl_ma > 0) ? (uint32_t)icl_ma : 0u;
+	tp->live_ma = (online && live_ma > 0) ? (uint32_t)live_ma : 0u;
+	tp->adsp_throttling = (online && max_ma > 0 && icl_ma > 0 && (icl_ma + 100 < max_ma)) ? 1u : 0u;
+	tp->over_budget_ma = (online && live_ma > (int32_t)tp->target_fcc_ma) ?
+	    (uint32_t)(live_ma - (int32_t)tp->target_fcc_ma) : 0u;
+	tp->pmic_writes = 0u; /* Invariant: strictly read-only */
+}
+
+int
+rwpd_format_thermal_policy(const struct rwpd_thermal_policy *tp, char *dst, size_t cap)
+{
+	if (tp == NULL || dst == NULL || cap < 64u) {
+		return -EINVAL;
+	}
+	char tbuf[16];
+	if (tp->batt_deci_c <= -2700) {
+		snprintf(tbuf, sizeof(tbuf), "na");
+	} else {
+		int32_t neg = tp->batt_deci_c < 0;
+		int32_t a = neg ? -tp->batt_deci_c : tp->batt_deci_c;
+		snprintf(tbuf, sizeof(tbuf), "%s%d.%d", neg ? "-" : "", (int)(a / 10), (int)(a % 10));
+	}
+	return snprintf(dst, cap,
+	    "level=%u(%s) batt_c=%s health=%d dark=%u chg=%u cap_ma=%u icl_ma=%u live_ma=%u "
+	    "adsp_throt=%u over_ma=%u trans=%u pmic_wr=%u",
+	    tp->level, rwpd_therm_level_name(tp->level), tbuf, tp->batt_health,
+	    tp->panel_dark, tp->charging, tp->target_fcc_ma, tp->live_icl_ma, tp->live_ma,
+	    tp->adsp_throttling, tp->over_budget_ma, tp->transitions, tp->pmic_writes);
+}
+
 /* ========================================================================== */
 /* XNU Kernel Glue (MMIO / SPMI PPID 0x7FD / devfs / sysctl / quiesce)        */
 /* ========================================================================== */
@@ -1071,6 +1309,9 @@ redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online)
 	rwdrd_kern.battmgr_scope = usb_scope;
 	rwdrd_kern.battmgr_cc_orient = cc_orient;
 	rwdrd_kern.battmgr_online = usb_online;
+	if (rwdrd_kern.policy_mode == RWDRD_ROLE_AUTO) {
+		(void)rwdrd_eval_auto_role(&rwdrd_kern);
+	}
 	lck_mtx_unlock(&rwdrd_lock);
 }
 
@@ -1082,9 +1323,18 @@ redwood_usb_drd_on_battmgr_pd(int online, int real_type, int adap_type, int usb_
 	if (!rwdrd_ready) {
 		return;
 	}
+	struct hakios_battmgr_telem telem;
+	bzero(&telem, sizeof(telem));
+	telem.raw_batt_deci_c = -2730;
+	telem.chgr_state = -1;
+	hakios_battmgr_telemetry(&telem);
+	bool panel_dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+
 	lck_mtx_lock(&rwdrd_lock);
 	rwpd_ingest_battmgr(&rwdrd_kern, online, real_type, adap_type, usb_type,
 	    vbus_mv, curr_ma, vmax_mv, cmax_ma, icl_ma, temp_dc, cc_orient, typec_comp);
+	rwpd_eval_thermal_policy(&rwdrd_kern.thermal, telem.raw_batt_deci_c, telem.batt_health,
+	    panel_dark, online != 0, cmax_ma, icl_ma, curr_ma);
 	lck_mtx_unlock(&rwdrd_lock);
 }
 
@@ -1164,6 +1414,30 @@ SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_pd_pps_active, CTLTYPE_INT | CTLFLAG_RD | 
     0, 3, sysctl_nx789j_usb_pd_int, "I", "NX789J read-only USB-PD PPS active flag (0/1)");
 
 static int
+sysctl_nx789j_chg_thermal(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                          struct sysctl_req *req)
+{
+	struct rwpd_thermal_policy snap;
+	char buf[256];
+
+	lck_mtx_lock(&rwdrd_lock);
+	snap = rwdrd_kern.thermal;
+	lck_mtx_unlock(&rwdrd_lock);
+
+	int len = rwpd_format_thermal_policy(&snap, buf, sizeof(buf));
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_chg_thermal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_chg_thermal, "A", "NX789J read-only fast-charge thermal-throttling policy (0 PMIC writes)");
+
+static int
 sysctl_nx789j_usb_drd_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
                             struct sysctl_req *req)
 {
@@ -1205,24 +1479,25 @@ sysctl_nx789j_usb_role(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 {
 	int val = 0;
 	lck_mtx_lock(&rwdrd_lock);
-	val = (int)rwdrd_kern.current_role;
+	val = (rwdrd_kern.policy_mode == RWDRD_ROLE_AUTO) ? (int)RWDRD_ROLE_AUTO : (int)rwdrd_kern.current_role;
 	lck_mtx_unlock(&rwdrd_lock);
 
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err != 0 || req->newptr == USER_ADDR_NULL) {
 		return err;
 	}
-	if (!rwdrd_ready || (val != RWDRD_ROLE_DEVICE && val != RWDRD_ROLE_HOST)) {
+	if (!rwdrd_ready ||
+	    (val != RWDRD_ROLE_DEVICE && val != RWDRD_ROLE_HOST && val != RWDRD_ROLE_AUTO)) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&rwdrd_lock);
-	int rc = rwdrd_switch_role(&rwdrd_kern, (enum rwdrd_role)val);
+	int rc = rwdrd_set_policy(&rwdrd_kern, (enum rwdrd_role)val);
 	lck_mtx_unlock(&rwdrd_lock);
 	return rc < 0 ? -rc : 0;
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_usb_role, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_nx789j_usb_role, "I", "NX789J USB-C DRD role (0=device COM6/COM7, 1=host xHCI)");
+    0, 0, sysctl_nx789j_usb_role, "I", "NX789J USB-C DRD role (0=device COM6/COM7, 1=host xHCI, 2=auto DRP)");
 
 static int
 rwdrd_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
@@ -1250,11 +1525,11 @@ rwdrd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 		return 0;
 	case RWDRD_IOC_SET_ROLE: {
 		uint32_t role = *(uint32_t *)(void *)data;
-		if (role != RWDRD_ROLE_DEVICE && role != RWDRD_ROLE_HOST) {
+		if (role != RWDRD_ROLE_DEVICE && role != RWDRD_ROLE_HOST && role != RWDRD_ROLE_AUTO) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&rwdrd_lock);
-		int rc = rwdrd_switch_role(&rwdrd_kern, (enum rwdrd_role)role);
+		int rc = rwdrd_set_policy(&rwdrd_kern, (enum rwdrd_role)role);
 		lck_mtx_unlock(&rwdrd_lock);
 		return rc < 0 ? -rc : 0;
 	}
@@ -1270,6 +1545,11 @@ rwdrd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 	case RWDRD_IOC_GET_PD_TELEM:
 		lck_mtx_lock(&rwdrd_lock);
 		*(struct rwpd_telem *)(void *)data = rwdrd_kern.pd;
+		lck_mtx_unlock(&rwdrd_lock);
+		return 0;
+	case RWDRD_IOC_GET_THERMAL_POLICY:
+		lck_mtx_lock(&rwdrd_lock);
+		*(struct rwpd_thermal_policy *)(void *)data = rwdrd_kern.thermal;
 		lck_mtx_unlock(&rwdrd_lock);
 		return 0;
 	default:
@@ -1342,9 +1622,15 @@ redwood_usb_drd_quiesce(void)
 		return;
 	}
 	redwood_adsp_pmic_glink_set_usbc_rx(NULL);
+	rwdrd_kern.policy_mode = RWDRD_ROLE_DEVICE;
+	rwdrd_kern.drp_host_streak = 0u;
 	if (rwdrd_kern.current_role == RWDRD_ROLE_HOST) {
 		redwood_xhci_kernel_quiesce();
 		if (drd_dwc3_va != 0) {
+			uint32_t g2 = kmmio_rd(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0);
+			if ((g2 & RWDRD_GUSB2_ENBLSLPM) != 0u) {
+				kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~RWDRD_GUSB2_ENBLSLPM);
+			}
 			uint32_t gctl = kmmio_rd(drd_dwc3_va + RWDRD_DWC3_GCTL);
 			kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GCTL,
 			    (gctl & ~RWDRD_GCTL_PRTCAP_MASK) | RWDRD_GCTL_PRTCAP_DEVICE);

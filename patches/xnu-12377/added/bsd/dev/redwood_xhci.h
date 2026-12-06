@@ -102,6 +102,7 @@
 #define RXHCI_TRB_DISABLE_SLOT      10u
 #define RXHCI_TRB_ADDRESS_DEV       11u
 #define RXHCI_TRB_CONFIG_EP         12u
+#define RXHCI_TRB_EVAL_CTX          13u
 #define RXHCI_TRB_NOOP_CMD          23u
 #define RXHCI_TRB_TRANSFER_EVT      32u
 #define RXHCI_TRB_CMD_COMP_EVT      33u
@@ -128,6 +129,7 @@
 
 /* Completion codes */
 #define RXHCI_CC_SUCCESS            1u
+#define RXHCI_CC_STALL              6u
 #define RXHCI_CC_SHORT_PACKET       13u
 
 /* DMA arena budget: 256 KiB contiguous, 4 KiB aligned */
@@ -183,14 +185,15 @@ struct rxhci_usb_dev_info {
 	uint8_t  ep0_mps;
 	uint8_t  config_val;
 
-	/* Mass Storage (BOT/SCSI) */
+	/* Mass Storage (BOT/SCSI, 64-bit LBA for >2 TiB NVMe USB-C SSDs) */
 	bool     has_msc;
+	bool     msc_use_16;
 	uint8_t  msc_ifnum;
 	uint8_t  msc_ep_in;
 	uint8_t  msc_ep_out;
 	uint16_t msc_mps_in;
 	uint16_t msc_mps_out;
-	uint32_t msc_blocks;
+	uint64_t msc_blocks;
 	uint32_t msc_block_size;
 	char     msc_vendor[9];
 	char     msc_product[17];
@@ -269,6 +272,7 @@ struct rxhci_state {
 	struct rxhci_ring ep0_ring[RXHCI_MAX_DEV_SLOTS];
 	struct rxhci_ring bulk_in_ring[RXHCI_MAX_DEV_SLOTS];
 	struct rxhci_ring bulk_out_ring[RXHCI_MAX_DEV_SLOTS];
+	struct rxhci_ring intr_in_ring[RXHCI_MAX_DEV_SLOTS];
 
 	struct rxhci_usb_dev_info devs[RXHCI_MAX_DEV_SLOTS];
 	uint32_t  cmd_count;
@@ -298,15 +302,26 @@ int  rxhci_bulk_xfer(struct rxhci_state *hc, uint8_t slot, uint8_t ep_addr,
 void rxhci_parse_config_descriptors(const uint8_t *cfg, size_t cfg_len,
                                     struct rxhci_usb_dev_info *info);
 
-/* USB Mass Storage BOT/SCSI */
+/* USB Mass Storage BOT/SCSI (10-byte & 16-byte >2 TiB + recovery) */
 int  rxhci_msc_inquiry(struct rxhci_state *hc, uint8_t slot);
 int  rxhci_msc_test_unit_ready(struct rxhci_state *hc, uint8_t slot);
+int  rxhci_msc_request_sense(struct rxhci_state *hc, uint8_t slot,
+                             uint8_t *sense_key_out, uint8_t *asc_out);
+int  rxhci_msc_bot_reset(struct rxhci_state *hc, uint8_t slot);
+int  rxhci_msc_ready_wait(struct rxhci_state *hc, uint8_t slot, uint32_t max_retries);
 int  rxhci_msc_read_capacity10(struct rxhci_state *hc, uint8_t slot,
                                uint32_t *blocks_out, uint32_t *blk_size_out);
+int  rxhci_msc_read_capacity16(struct rxhci_state *hc, uint8_t slot,
+                               uint64_t *blocks_out, uint32_t *blk_size_out);
 int  rxhci_msc_read10(struct rxhci_state *hc, uint8_t slot,
                       uint32_t lba, uint16_t blocks, void *buf, size_t buf_cap);
+int  rxhci_msc_read16(struct rxhci_state *hc, uint8_t slot,
+                      uint64_t lba, uint16_t blocks, void *buf, size_t buf_cap);
 int  rxhci_msc_write10(struct rxhci_state *hc, uint8_t slot,
                        uint32_t lba, uint16_t blocks, const void *buf, size_t buf_len);
+
+/* USB Audio Class 2.0 (UAC2) safe streaming interface toggle (mute alt 0 on stop) */
+int  rxhci_uac2_select_streaming(struct rxhci_state *hc, uint8_t slot, bool enable);
 
 /* USB HID Boot Report Decoders */
 uint32_t rxhci_hid_decode_boot_kbd(const uint8_t prev[8], const uint8_t cur[8],

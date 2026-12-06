@@ -61,18 +61,30 @@ def test_static_redlines():
         assert "ml_io_unmap(" not in nocmt, f"Forbidden ml_io_unmap in {p.name}"
         assert not re.search(r"\b(float|double)\b", nocmt), f"FP type found in {p.name}"
 
-    # Verify Flash LED 0x1ee hard-skip & strictly read-only hw.nx789j_usb_pd_* sysctls
+    # Verify Flash LED 0x1ee hard-skip, GSNPSID/USB2-LPM guards & strictly RO sysctls
     drd_txt = DRD_C.read_text(encoding="utf-8")
     assert "RWDRD_PPID_FLASH_FORBIDDEN" in drd_txt
     assert "RWDRD_ROLE_DEVICE" in drd_txt
+    assert "RWDRD_DWC3_GSNPSID" in drd_txt
+    assert "dwc3_ensure_no_usb2_lpm" in drd_txt
     for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
-                 "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active"):
+                 "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active",
+                 "nx789j_chg_thermal"):
         m = re.search(rf"SYSCTL_PROC\(_hw,\s*OID_AUTO,\s*{node},\s*([^,]+),", drd_txt)
         assert m is not None, f"Missing sysctl hw.{node}"
         assert "CTLFLAG_RD" in m.group(1) and "CTLFLAG_RW" not in m.group(1), (
             f"hw.{node} MUST be strictly read-only (CTLFLAG_RD): {m.group(1)}"
         )
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee guard, 6x RO hw.nx789j_usb_pd_*")
+
+    # Verify rusb_strategy() takes rxhci_lock BEFORE dereferencing rxhci_kern.devs[]
+    xhci_txt = XHCI_C.read_text(encoding="utf-8")
+    m_strat = re.search(r"rusb_strategy\(struct buf \*bp\)\s*\{(.+?)\n\}", xhci_txt, flags=re.S)
+    assert m_strat is not None, "Missing rusb_strategy() in redwood_xhci.c"
+    body = m_strat.group(1)
+    assert body.index("lck_mtx_lock(&rxhci_lock)") < body.index("rxhci_kern.devs["), (
+        "rusb_strategy() MUST lock rxhci_lock before accessing rxhci_kern.devs[]"
+    )
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, 0x1ee/GSNPSID/LPM/lock guards, 7x RO sysctls")
 
 
 HARNESS_C = r"""
@@ -108,6 +120,26 @@ struct mock_xhci {
 	uint8_t  cmd_ccs;
 	uint32_t evt_enq;
 	uint8_t  evt_pcs;
+	uint32_t ep0_deq[RXHCI_MAX_DEV_SLOTS];
+	uint8_t  ep0_ccs[RXHCI_MAX_DEV_SLOTS];
+	uint32_t bin_deq[RXHCI_MAX_DEV_SLOTS];
+	uint8_t  bin_ccs[RXHCI_MAX_DEV_SLOTS];
+	uint32_t bout_deq[RXHCI_MAX_DEV_SLOTS];
+	uint8_t  bout_ccs[RXHCI_MAX_DEV_SLOTS];
+
+	/* Wave 6 mock overrides & protocol audit counters */
+	const uint8_t *custom_dev_desc;
+	uint32_t       custom_dev_desc_len;
+	const uint8_t *custom_cfg_desc;
+	uint32_t       custom_cfg_desc_len;
+	uint8_t        port1_reset_speed; /* 0 -> default HIGH */
+	uint32_t       wpr_count;
+	uint32_t       eval_ctx_count;
+	uint32_t       config_ep_add_flags;
+	uint32_t       set_iface_count;
+	uint16_t       last_set_iface_alt;
+	uint32_t       bomsr_count;
+	uint32_t       clear_halt_count;
 
 	/* Fake MSC Flash Drive on Port 1 (Slot 1) */
 	uint8_t  msc_disk[1024u * 512u];
@@ -117,6 +149,9 @@ struct mock_xhci {
 	uint8_t  msc_pending_dir;
 	uint8_t  msc_stage; /* 0=idle/cbw, 1=data, 2=csw */
 	uint32_t msc_write_cmds;
+	bool     msc_4tb_mode;
+	bool     msc_tur_ua_once;
+	uint64_t msc_last_read16_lba;
 
 	bool     fail_halt;
 };
@@ -178,6 +213,11 @@ mock_process_cmd_ring(struct mock_xhci *m)
 		uint8_t slot_out = RXHCI_TRB_GET_SLOT(t->control);
 		if (type == RXHCI_TRB_ENABLE_SLOT) {
 			slot_out = 1u;
+		} else if (type == RXHCI_TRB_EVAL_CTX) {
+			m->eval_ctx_count++;
+		} else if (type == RXHCI_TRB_CONFIG_EP && t->param != 0ULL) {
+			const uint32_t *icc = (const uint32_t *)(const void *)dma_ptr(m, t->param);
+			m->config_ep_add_flags = icc[1];
 		}
 		mock_push_evt(m, tdma, (RXHCI_CC_SUCCESS << 24),
 		    RXHCI_TRB_TYPE(RXHCI_TRB_CMD_COMP_EVT) | RXHCI_TRB_SLOT(slot_out));
@@ -188,16 +228,14 @@ static void
 mock_process_ep0(struct mock_xhci *m, uint8_t slot)
 {
 	/* EP0 ring sits at DMA_OFF_EP0_RING_BASE (0x8000) + (slot-1)*4096 */
-	static uint32_t ep0_deq[RXHCI_MAX_DEV_SLOTS];
-	static uint8_t ep0_ccs[RXHCI_MAX_DEV_SLOTS] = { 1, 1, 1, 1 };
 	uint64_t rbase = m->dma_addr + 0x8000u + (uint64_t)(slot - 1u) * 4096ULL;
 	struct rxhci_trb *ring = (struct rxhci_trb *)(void *)dma_ptr(m, rbase);
 
 	uint64_t setup = 0ULL;
 	uint64_t data_dma = 0ULL;
 	uint32_t data_len = 0u;
-	uint32_t *deq = &ep0_deq[slot - 1u];
-	uint8_t *ccs = &ep0_ccs[slot - 1u];
+	uint32_t *deq = &m->ep0_deq[slot - 1u];
+	uint8_t *ccs = &m->ep0_ccs[slot - 1u];
 
 	for (;;) {
 		struct rxhci_trb *t = &ring[*deq];
@@ -220,6 +258,7 @@ mock_process_ep0(struct mock_xhci *m, uint8_t slot)
 			data_dma = t->param;
 			data_len = t->status & 0x1ffffu;
 		} else if (type == RXHCI_TRB_STATUS) {
+			uint8_t bm = (uint8_t)(setup & 0xffu);
 			uint8_t req = (uint8_t)((setup >> 8) & 0xffu);
 			uint16_t val = (uint16_t)((setup >> 16) & 0xffffu);
 			uint32_t resid = 0u;
@@ -227,17 +266,28 @@ mock_process_ep0(struct mock_xhci *m, uint8_t slot)
 				const uint8_t *src = NULL;
 				uint32_t slen = 0u;
 				if ((val >> 8) == 1u) {
-					src = fake_msc_dev_desc;
-					slen = sizeof(fake_msc_dev_desc);
+					src = m->custom_dev_desc ? m->custom_dev_desc : fake_msc_dev_desc;
+					slen = m->custom_dev_desc ? m->custom_dev_desc_len : (uint32_t)sizeof(fake_msc_dev_desc);
 				} else if ((val >> 8) == 2u) {
-					src = fake_msc_cfg_desc;
-					slen = sizeof(fake_msc_cfg_desc);
+					src = m->custom_cfg_desc ? m->custom_cfg_desc : fake_msc_cfg_desc;
+					slen = m->custom_cfg_desc ? m->custom_cfg_desc_len : (uint32_t)sizeof(fake_msc_cfg_desc);
 				}
 				if (src != NULL) {
 					uint32_t cpy = data_len < slen ? data_len : slen;
 					memcpy(dma_ptr(m, data_dma), src, cpy);
 					resid = data_len - cpy;
 				}
+			} else if (bm == 0x01u && req == 0x0bu) {
+				/* SET_INTERFACE (e.g. UAC2 streaming alt select / mute alt 0) */
+				m->set_iface_count++;
+				m->last_set_iface_alt = val;
+			} else if (bm == 0x21u && req == 0xffu) {
+				/* MSC Bulk-Only Mass Storage Reset */
+				m->bomsr_count++;
+				m->msc_stage = 0u;
+			} else if (bm == 0x02u && req == 0x01u && val == 0u) {
+				/* CLEAR_FEATURE(ENDPOINT_HALT) */
+				m->clear_halt_count++;
 			}
 			mock_push_evt(m, tdma, (RXHCI_CC_SUCCESS << 24) | resid,
 			    RXHCI_TRB_TYPE(RXHCI_TRB_TRANSFER_EVT) | RXHCI_TRB_SLOT(slot) | (1u << 16));
@@ -248,14 +298,11 @@ mock_process_ep0(struct mock_xhci *m, uint8_t slot)
 static void
 mock_process_bulk(struct mock_xhci *m, uint8_t slot, uint32_t dci)
 {
-	static uint32_t bin_deq[RXHCI_MAX_DEV_SLOTS], bout_deq[RXHCI_MAX_DEV_SLOTS];
-	static uint8_t bin_ccs[RXHCI_MAX_DEV_SLOTS] = { 1, 1, 1, 1 };
-	static uint8_t bout_ccs[RXHCI_MAX_DEV_SLOTS] = { 1, 1, 1, 1 };
 	bool is_in = (dci & 1u) != 0u;
 	uint64_t rbase = m->dma_addr + (is_in ? 0xc000u : 0x10000u) + (uint64_t)(slot - 1u) * 4096ULL;
 	struct rxhci_trb *ring = (struct rxhci_trb *)(void *)dma_ptr(m, rbase);
-	uint32_t *deq = is_in ? &bin_deq[slot - 1u] : &bout_deq[slot - 1u];
-	uint8_t *ccs = is_in ? &bin_ccs[slot - 1u] : &bout_ccs[slot - 1u];
+	uint32_t *deq = is_in ? &m->bin_deq[slot - 1u] : &m->bout_deq[slot - 1u];
+	uint8_t *ccs = is_in ? &m->bin_ccs[slot - 1u] : &m->bout_ccs[slot - 1u];
 
 	for (;;) {
 		struct rxhci_trb *t = &ring[*deq];
@@ -298,16 +345,37 @@ mock_process_bulk(struct mock_xhci *m, uint8_t slot, uint32_t dci)
 				memset(buf, 0, len);
 				memcpy(buf + 8, "SanDisk ", 8u);
 				memcpy(buf + 16, "Ultra Fit       ", 16u);
+			} else if (op == 0x03u && len >= 18u) {
+				/* REQUEST SENSE: Unit Attention (SK=0x06, ASC=0x28) */
+				memset(buf, 0, len);
+				buf[0] = 0x70u; buf[2] = 0x06u; buf[12] = 0x28u;
 			} else if (op == 0x25u && len >= 8u) {
-				/* last LBA = 1023, blk_size = 512 */
-				buf[0] = 0; buf[1] = 0; buf[2] = 0x03; buf[3] = 0xff;
+				if (m->msc_4tb_mode) {
+					buf[0] = 0xffu; buf[1] = 0xffu; buf[2] = 0xffu; buf[3] = 0xffu;
+				} else {
+					/* last LBA = 1023, blk_size = 512 */
+					buf[0] = 0; buf[1] = 0; buf[2] = 0x03; buf[3] = 0xff;
+				}
 				buf[4] = 0; buf[5] = 0; buf[6] = 0x02; buf[7] = 0x00;
+			} else if (op == 0x9eu && len >= 32u) {
+				/* READ CAPACITY(16): 4 TiB (last_lba = 0x1FFFFFFFF -> 0x200000000 blocks) */
+				memset(buf, 0, len);
+				buf[3] = 0x01u; buf[4] = 0xffu; buf[5] = 0xffu; buf[6] = 0xffu; buf[7] = 0xffu;
+				buf[10] = 0x02u; buf[11] = 0x00u; /* 512 B */
 			} else if (op == 0x28u) {
 				uint32_t lba = ((uint32_t)m->msc_pending_cdb[2] << 24) |
 				               ((uint32_t)m->msc_pending_cdb[3] << 16) |
 				               ((uint32_t)m->msc_pending_cdb[4] << 8) |
 				               (uint32_t)m->msc_pending_cdb[5];
 				memcpy(buf, m->msc_disk + lba * 512u, len);
+			} else if (op == 0x88u) {
+				/* READ(16) */
+				uint64_t lba = 0ULL;
+				for (int i = 0; i < 8; i++) {
+					lba = (lba << 8) | m->msc_pending_cdb[2 + i];
+				}
+				m->msc_last_read16_lba = lba;
+				memcpy(buf, m->msc_disk + (lba & 0x3ffULL) * 512u, len);
 			}
 			m->msc_stage = 2u;
 		} else if (is_in && m->msc_stage == 2u && len == 13u) {
@@ -317,7 +385,12 @@ mock_process_bulk(struct mock_xhci *m, uint8_t slot, uint32_t dci)
 			buf[6] = (uint8_t)((m->msc_pending_tag >> 16) & 0xffu);
 			buf[7] = (uint8_t)((m->msc_pending_tag >> 24) & 0xffu);
 			buf[8] = buf[9] = buf[10] = buf[11] = 0u;
-			buf[12] = 0u; /* Command Passed */
+			if (m->msc_pending_cdb[0] == 0x00u && m->msc_tur_ua_once) {
+				m->msc_tur_ua_once = false;
+				buf[12] = 1u; /* Check Condition / Unit Attention */
+			} else {
+				buf[12] = 0u; /* Command Passed */
+			}
 			m->msc_stage = 0u;
 		}
 		mock_push_evt(m, tdma, (RXHCI_CC_SUCCESS << 24),
@@ -366,6 +439,11 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 			m->cmd_ccs = 1u;
 			m->evt_enq = 0u;
 			m->evt_pcs = 1u;
+			for (unsigned s = 0u; s < RXHCI_MAX_DEV_SLOTS; s++) {
+				m->ep0_deq[s] = 0u; m->ep0_ccs[s] = 1u;
+				m->bin_deq[s] = 0u; m->bin_ccs[s] = 1u;
+				m->bout_deq[s] = 0u; m->bout_ccs[s] = 1u;
+			}
 		} else if ((val & RXHCI_CMD_RS) != 0u) {
 			m->regs[(cap + RXHCI_OP_USBSTS) / 4u] &= ~RXHCI_STS_HCH;
 		} else if (!m->fail_halt) {
@@ -380,10 +458,17 @@ mx_wr32(void *c, uint32_t off, uint32_t val)
 	} else if (off == rt + RXHCI_RT_ERDP(0)) {
 		m->erdp = ((uint64_t)m->regs[(off + 4u) / 4u] << 32) | val;
 	} else if (off == cap + RXHCI_OP_PORTSC(1)) {
-		if ((val & RXHCI_PORTSC_PR) != 0u) {
-			m->regs[off / 4u] = (val & ~(RXHCI_PORTSC_PR | RXHCI_PORTSC_W1C_MASK)) |
+		uint8_t spd = m->port1_reset_speed ? m->port1_reset_speed : RXHCI_SPEED_HIGH;
+		if ((val & RXHCI_PORTSC_WPR) != 0u) {
+			m->wpr_count++;
+			m->regs[off / 4u] = (val & ~(RXHCI_PORTSC_WPR | RXHCI_PORTSC_PR |
+			    RXHCI_PORTSC_PLS_MASK | RXHCI_PORTSC_W1C_MASK)) |
 			    RXHCI_PORTSC_CCS | RXHCI_PORTSC_PED | RXHCI_PORTSC_PP |
-			    (RXHCI_SPEED_HIGH << RXHCI_PORTSC_SPEED_SHIFT) | RXHCI_PORTSC_PRC;
+			    ((uint32_t)spd << RXHCI_PORTSC_SPEED_SHIFT) | RXHCI_PORTSC_WRC | RXHCI_PORTSC_PRC;
+		} else if ((val & RXHCI_PORTSC_PR) != 0u) {
+			m->regs[off / 4u] = (val & ~(RXHCI_PORTSC_PR | RXHCI_PORTSC_PLS_MASK | RXHCI_PORTSC_W1C_MASK)) |
+			    RXHCI_PORTSC_CCS | RXHCI_PORTSC_PED | RXHCI_PORTSC_PP |
+			    ((uint32_t)spd << RXHCI_PORTSC_SPEED_SHIFT) | RXHCI_PORTSC_PRC;
 		}
 	} else if (off >= db && off < db + 0x40u) {
 		uint8_t slot = (uint8_t)((off - db) / 4u);
@@ -535,6 +620,7 @@ test_hid_and_uac2_parsers(void)
 /* ======================== Mock SM8750 DRD + PMIC GLink ======================= */
 
 struct mock_drd {
+	uint32_t dwc3_gsnpsid;
 	uint32_t dwc3_gctl;
 	uint32_t dwc3_gusb2;
 	uint32_t dwc3_gusb3;
@@ -548,14 +634,27 @@ struct mock_drd {
 	bool     fail_start_host;
 	int      suspend_calls;
 	int      resume_calls;
+	uint32_t glink_send_count;
+	uint32_t glink_last_opcode;
 };
 
 static uint32_t md_dwc3_rd(void *c, uint32_t o) {
 	struct mock_drd *d = (struct mock_drd *)c;
+	if (o == RWDRD_DWC3_GSNPSID) return d->dwc3_gsnpsid;
 	if (o == RWDRD_DWC3_GCTL) return d->dwc3_gctl;
 	if (o == RWDRD_DWC3_GUSB2PHYCFG0) return d->dwc3_gusb2;
 	if (o == RWDRD_DWC3_GUSB3PIPECTL0) return d->dwc3_gusb3;
 	return 0u;
+}
+static int md_glink_send(void *c, const void *buf, uint32_t len) {
+	struct mock_drd *d = (struct mock_drd *)c;
+	const uint8_t *p = (const uint8_t *)buf;
+	d->glink_send_count++;
+	if (len >= 12u) {
+		d->glink_last_opcode = (uint32_t)p[8] | ((uint32_t)p[9] << 8) |
+		                       ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 24);
+	}
+	return 0;
 }
 static void md_dwc3_wr(void *c, uint32_t o, uint32_t v) {
 	struct mock_drd *d = (struct mock_drd *)c;
@@ -598,6 +697,7 @@ test_drd_glink_and_rollback(void)
 
 	struct mock_drd md;
 	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x33313930u; /* DWC31 1.90a */
 	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
 	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
 	md.dwc3_gusb3 = RWDRD_GUSB3_SUSPHY;
@@ -1069,6 +1169,277 @@ test_usb_pd_pps_readonly_telemetry(void)
 	printf("[PASS] Read-only USB-PD 3.0/3.1 PPS & EPR AVS telemetry (0 PMIC writes) verified\n");
 }
 
+/* ====== Wave-6: GSNPSID / Opt-In DRP AUTO / UCSI Auto-Read / USB2 LPM ====== */
+
+static void
+test_drd_wave6_gsnpsid_auto_drp_and_ucsi_pdo(void)
+{
+	/* 1. GSNPSID qualification helper (DWC3 / DWC31 / DWC32) */
+	assert(rwdrd_gsnpsid_valid(0x5533330au));
+	assert(rwdrd_gsnpsid_valid(0x33313930u));
+	assert(rwdrd_gsnpsid_valid(0x33323030u));
+	assert(!rwdrd_gsnpsid_valid(0x00000000u));
+	assert(!rwdrd_gsnpsid_valid(0xffffffffu));
+	assert(!rwdrd_gsnpsid_valid(0xdeadbeefu));
+
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0xffffffffu; /* Unclocked / dead MMIO window */
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID;
+
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+
+	/* 2. Bad GSNPSID MUST fail BEFORE suspend_device() -> COM6/COM7 100% untouched! */
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == -ENODEV);
+	assert(md.suspend_calls == 0 && !md.dev_suspended && ctx.current_role == RWDRD_ROLE_DEVICE);
+
+	/* 3. Opt-in DRP AUTO role arbiter: default policy_mode == DEVICE ignores OTG signals */
+	md.dwc3_gsnpsid = 0x33313930u;
+	ctx.battmgr_scope = 2; /* Source / OTG */
+	ctx.battmgr_online = 0;
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.drp_host_streak == 0u);
+
+	/* Enable AUTO policy: requires 2 consecutive OTG observations before entering HOST */
+	assert(rwdrd_set_policy(&ctx, RWDRD_ROLE_AUTO) == 0);
+	assert(ctx.policy_mode == RWDRD_ROLE_AUTO && ctx.current_role == RWDRD_ROLE_DEVICE &&
+	       ctx.drp_host_streak == 1u);
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_HOST && ctx.drp_auto_host_switches == 1u);
+	assert((md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u); /* USB2 LPM hard-disabled */
+
+	/* Simulate rogue ENBLSLPM bit set before return to DEVICE: must be cleared on return! */
+	md.dwc3_gusb2 |= RWDRD_GUSB2_ENBLSLPM;
+	/* Unplug or Sink/PC attach -> IMMEDIATE 1-step fail-safe back to DEVICE (COM6/COM7) */
+	ctx.battmgr_scope = 1;
+	ctx.battmgr_online = 1;
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.drp_auto_dev_switches == 1u &&
+	       ctx.drp_host_streak == 0u && !md.dev_suspended);
+	assert((md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+
+	/* 4. UCSI_NOTIFY_IND auto-issues strictly read-only UCSI_READ_BUF_REQ */
+	uint8_t ntf[12];
+	memset(ntf, 0, sizeof(ntf));
+	ntf[0] = (uint8_t)(32779u & 0xffu); ntf[1] = (uint8_t)(32779u >> 8);
+	ntf[4] = 2u; ntf[8] = RWDRD_UCSI_NOTIFY_IND;
+	rwdrd_pmic_glink_rx(&ctx, ntf, sizeof(ntf));
+	assert(ctx.ucsi.notify_count == 1u && ctx.ucsi_auto_reads == 1u);
+	assert(md.glink_send_count == 1u && md.glink_last_opcode == RWDRD_UCSI_READ_BUF_REQ);
+
+	/* 5. UCSI GET_PDOS response auto-decoding inside rwdrd_pmic_glink_rx() */
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+	uint8_t presp[12u + 48u + 4u];
+	memset(presp, 0, sizeof(presp));
+	presp[0] = (uint8_t)(32779u & 0xffu); presp[1] = (uint8_t)(32779u >> 8);
+	presp[4] = 1u; presp[8] = RWDRD_UCSI_READ_BUF_REQ;
+	presp[12] = 0x20u; presp[13] = 0x01u;
+	presp[12 + 5] = 12u; /* 3 PDOs = 12 bytes */
+	uint32_t pdos[3] = {
+		(100u << 10) | 300u, /* 5V 3A */
+		(180u << 10) | 300u, /* 9V 3A */
+		(3u << 30) | (0u << 28) | (210u << 17) | (33u << 8) | 100u, /* PPS 3.3-21V 5A */
+	};
+	for (int i = 0; i < 3; i++) {
+		uint8_t *q = presp + 12u + 16u + i * 4;
+		q[0] = (uint8_t)pdos[i]; q[1] = (uint8_t)(pdos[i] >> 8);
+		q[2] = (uint8_t)(pdos[i] >> 16); q[3] = (uint8_t)(pdos[i] >> 24);
+	}
+	rwdrd_pmic_glink_rx(&ctx, presp, sizeof(presp));
+	assert(ctx.ucsi_pending_cmd == 0u && ctx.pd.src_pdo_count == 3u && ctx.pd.pps_pdo_count == 1u);
+	assert(ctx.pd.src_pdos[2].max_mv == 21000u && ctx.pd.src_pdos[2].max_ma == 5000u);
+	printf("[PASS] Wave-6 DRD GSNPSID guard, opt-in DRP AUTO, USB2 LPM=0 & UCSI auto-PDO verified\n");
+}
+
+/* == Wave-6: xHCI >2TiB SSD, BOT Recovery, SuperSpeed WPR & Composite UAC2+HID == */
+
+static void
+test_xhci_wave6_4tb_composite_dac_and_recovery(void)
+{
+	/* Part A: SuperSpeed Warm Port Reset + 4 TiB NVMe USB-C SSD (READ CAPACITY 16 + READ 16 + UA + BOT reset) */
+	struct mock_xhci m;
+	memset(&m, 0, sizeof(m));
+	m.regs[RXHCI_CAP_CAPLENGTH / 4u] = (0x0110u << 16) | 0x20u;
+	m.regs[RXHCI_CAP_HCSPARAMS1 / 4u] = (2u << 24) | (3u << 8) | 32u;
+	m.regs[RXHCI_CAP_HCSPARAMS2 / 4u] = (4u << 27);
+	m.regs[RXHCI_CAP_HCCPARAMS1 / 4u] = (1u << 0) | (1u << 2);
+	m.regs[RXHCI_CAP_DBOFF / 4u] = 0x0480u;
+	m.regs[RXHCI_CAP_RTSOFF / 4u] = 0x0440u;
+	m.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] = RXHCI_STS_HCH;
+	m.regs[(0x20u + RXHCI_OP_PAGESIZE) / 4u] = 1u;
+	/* Port 1 stuck in USB3 SuperSpeed Polling (PLS=7) -> requires Warm Port Reset (WPR)! */
+	m.regs[(0x20u + RXHCI_OP_PORTSC(1)) / 4u] =
+	    RXHCI_PORTSC_CCS | RXHCI_PORTSC_PP | (7u << 5) | (RXHCI_SPEED_SUPER << RXHCI_PORTSC_SPEED_SHIFT);
+	m.port1_reset_speed = RXHCI_SPEED_SUPER;
+	m.msc_4tb_mode = true;
+	m.msc_tur_ua_once = true;
+	memcpy(m.msc_disk + 5u * 512u, "NX789J-WAVE6-4TB-NVME-OK", 24u);
+
+	uint8_t *arena = NULL;
+	assert(posix_memalign((void **)&arena, 4096u, RXHCI_DMA_BYTES) == 0);
+	m.dma_cpu = arena;
+	m.dma_addr = 0x91000000ULL;
+
+	struct rxhci_ops ops = {
+		.cookie = &m, .read32 = mx_rd32, .write32 = mx_wr32,
+		.delay_us = mx_delay, .barrier = mx_barrier, .dma_sync = mx_sync,
+	};
+	struct rxhci_state hc;
+	assert(rxhci_init(&hc, &ops, arena, m.dma_addr, RXHCI_DMA_BYTES) == 0);
+
+	uint8_t slot = 0u;
+	assert(rxhci_enumerate_port(&hc, 1u, &slot) == 0);
+	assert(slot == 1u && m.wpr_count == 1u && hc.devs[0].speed == RXHCI_SPEED_SUPER);
+
+	/* Unit Attention on first TUR -> ready_wait issues REQUEST SENSE + retries TUR cleanly */
+	assert(rxhci_msc_ready_wait(&hc, slot, 3u) == 0);
+	assert(!m.msc_tur_ua_once);
+
+	/* READ CAPACITY(10) returns 0xFFFFFFFF -> auto-chains READ CAPACITY(16) -> 4 TiB! */
+	uint32_t blks32 = 0u, bsz = 0u;
+	assert(rxhci_msc_read_capacity10(&hc, slot, &blks32, &bsz) == 0);
+	assert(blks32 == 0xffffffffu && bsz == 512u);
+	assert(hc.devs[0].msc_use_16 && hc.devs[0].msc_blocks == 0x200000000ULL);
+
+	/* READ(16) above 2 TiB boundary (LBA 0x100000005ULL) */
+	uint8_t sec[512];
+	assert(rxhci_msc_read16(&hc, slot, 0x100000005ULL, 1u, sec, sizeof(sec)) == 0);
+	assert(m.msc_last_read16_lba == 0x100000005ULL);
+	assert(memcmp(sec, "NX789J-WAVE6-4TB-NVME-OK", 24u) == 0);
+
+	/* BOT Bulk-Only Reset Recovery (BOMSR + CLEAR_HALT on both bulk EPs) */
+	assert(rxhci_msc_bot_reset(&hc, slot) == 0);
+	assert(m.bomsr_count == 1u && m.clear_halt_count == 2u);
+	assert(rxhci_halt(&hc) == 0);
+
+	/* Part B: Full-Speed Composite USB-C UAC2 DAC (multi-alt) + HID Volume Keys */
+	static const uint8_t fs_dac_dev[18] = {
+		18, 1, 0x00, 0x02, 0xef, 0x02, 0x01, 64, /* bMaxPacketSize0=64 on Full-Speed -> EVAL_CTX! */
+		0xac, 0x05, 0x0a, 0x11, 0x00, 0x01, 1, 2, 3, 1
+	};
+	static const uint8_t comp_dac_cfg[] = {
+		9, 2, 101, 0, 3, 1, 0, 0x80, 50,
+		9, 4, 0, 0, 0, 0x01, 0x01, 0x20, 0, /* AC iface 0 */
+		9, 4, 1, 1, 2, 0x01, 0x02, 0x20, 0, /* AS iface 1 alt 1: 2ch 24-bit PCM */
+		16, 0x24, 0x01, 1, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0,
+		6, 0x24, 0x02, 1, 3, 24,
+		7, 5, 0x01, 0x05, 0x20, 0x01, 1,    /* Isoch OUT EP 0x01 MPS=288 */
+		7, 5, 0x82, 0x05, 0xc0, 0x00, 1,    /* Isoch IN  EP 0x82 MPS=192 */
+		9, 4, 1, 2, 1, 0x01, 0x02, 0x20, 0, /* AS iface 1 alt 2: 32-bit DSD (must NOT clobber alt 1!) */
+		6, 0x24, 0x02, 1, 4, 32,
+		7, 5, 0x01, 0x05, 0x00, 0x02, 1,
+		9, 4, 2, 0, 1, 0x03, 0x00, 0x00, 0, /* HID Consumer Control iface 2 */
+		7, 5, 0x83, 0x03, 8, 0, 8,          /* Intr IN EP 0x83 (DCI 7) */
+	};
+	memset(&m, 0, sizeof(m));
+	m.regs[RXHCI_CAP_CAPLENGTH / 4u] = (0x0110u << 16) | 0x20u;
+	m.regs[RXHCI_CAP_HCSPARAMS1 / 4u] = (2u << 24) | (3u << 8) | 32u;
+	m.regs[RXHCI_CAP_HCSPARAMS2 / 4u] = (4u << 27);
+	m.regs[RXHCI_CAP_HCCPARAMS1 / 4u] = (1u << 0) | (1u << 2);
+	m.regs[RXHCI_CAP_DBOFF / 4u] = 0x0480u;
+	m.regs[RXHCI_CAP_RTSOFF / 4u] = 0x0440u;
+	m.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] = RXHCI_STS_HCH;
+	m.regs[(0x20u + RXHCI_OP_PAGESIZE) / 4u] = 1u;
+	m.regs[(0x20u + RXHCI_OP_PORTSC(1)) / 4u] = RXHCI_PORTSC_CCS | RXHCI_PORTSC_PP;
+	m.port1_reset_speed = RXHCI_SPEED_FULL;
+	m.custom_dev_desc = fs_dac_dev;
+	m.custom_dev_desc_len = sizeof(fs_dac_dev);
+	m.custom_cfg_desc = comp_dac_cfg;
+	m.custom_cfg_desc_len = sizeof(comp_dac_cfg);
+	m.dma_cpu = arena;
+	m.dma_addr = 0x91000000ULL;
+
+	assert(rxhci_init(&hc, &ops, arena, m.dma_addr, RXHCI_DMA_BYTES) == 0);
+	assert(rxhci_enumerate_port(&hc, 1u, &slot) == 0);
+	assert(m.eval_ctx_count == 1u); /* Full-Speed EP0 MPS 8->64 EVALUATE_CONTEXT verified! */
+	assert(hc.devs[0].has_uac2 && hc.devs[0].has_hid);
+	assert(hc.devs[0].uac2_as_alt == 1u && hc.devs[0].uac2_bit_res == 24u && hc.devs[0].uac2_mps_out == 288u);
+	/* CONFIG_EP must configure Slot(0) + Isoch OUT EP1(DCI 2) + Isoch IN EP2(DCI 5) + HID Intr IN EP3(DCI 7)! */
+	assert((m.config_ep_add_flags & ((1u << 0) | (1u << 2) | (1u << 5) | (1u << 7))) ==
+	       ((1u << 0) | (1u << 2) | (1u << 5) | (1u << 7)));
+	assert(rxhci_uac2_select_streaming(&hc, slot, true) == 0 && m.last_set_iface_alt == 1u);
+	assert(rxhci_uac2_select_streaming(&hc, slot, false) == 0 && m.last_set_iface_alt == 0u);
+	assert(m.set_iface_count == 2u && m.hilo_violations == 0u);
+	assert(rxhci_halt(&hc) == 0);
+	free(arena);
+	printf("[PASS] Wave-6 xHCI 4TiB READ(16), UA/BOT recovery, SS WPR, FS EVAL_CTX & Composite UAC2+HID verified\n");
+}
+
+/* ===== Wave-6: Read-Only Fast-Charge Thermal-Throttling Policy (Stock DT) ===== */
+
+static void
+test_fast_charge_thermal_policy_hysteresis(void)
+{
+	struct rwpd_thermal_policy tp;
+	memset(&tp, 0, sizeof(tp));
+
+	/* 1. Bright vs dark screen L1 derating: 36.5 C triggers MILD (6000mA) bright, stays NORMAL dark */
+	rwpd_eval_thermal_policy(&tp, 365, 1, true, true, 5000, 5000, 4400);
+	assert(tp.level == RWPD_THERM_NORMAL && tp.target_fcc_ma == 13000u && tp.pmic_writes == 0u);
+	rwpd_eval_thermal_policy(&tp, 365, 1, false, true, 5000, 5000, 4400);
+	assert(tp.level == RWPD_THERM_MILD && tp.target_fcc_ma == 6000u && tp.transitions == 1u);
+
+	/* 2. Hysteresis hold: 35.0 C bright stays L1 MILD (does NOT flap until <= 34.0 C) */
+	rwpd_eval_thermal_policy(&tp, 350, 1, false, true, 5000, 5000, 4000);
+	assert(tp.level == RWPD_THERM_MILD && tp.transitions == 1u);
+
+	/* 3. Step up across all 6 stock DT mitigation tiers + over_budget & ADSP throttle flags */
+	rwpd_eval_thermal_policy(&tp, 400, 1, false, true, 5000, 4000, 4400);
+	assert(tp.level == RWPD_THERM_WARM && tp.target_fcc_ma == 4000u &&
+	       tp.adsp_throttling == 1u && tp.over_budget_ma == 400u);
+	rwpd_eval_thermal_policy(&tp, 425, 1, false, true, 5000, 2000, 3500);
+	assert(tp.level == RWPD_THERM_HOT && tp.target_fcc_ma == 2000u && tp.over_budget_ma == 1500u);
+	rwpd_eval_thermal_policy(&tp, 445, 1, false, true, 5000, 1000, 1000);
+	assert(tp.level == RWPD_THERM_SEVERE && tp.target_fcc_ma == 1000u && tp.over_budget_ma == 0u);
+	rwpd_eval_thermal_policy(&tp, 470, 1, false, true, 5000, 500, 500);
+	assert(tp.level == RWPD_THERM_CRITICAL && tp.target_fcc_ma == 300u && tp.over_budget_ma == 200u);
+
+	/* 4. Step down strictly respects exit hysteresis margins */
+	rwpd_eval_thermal_policy(&tp, 450, 1, false, true, 5000, 500, 300);
+	assert(tp.level == RWPD_THERM_CRITICAL); /* Still above 44.5 C clear threshold */
+	rwpd_eval_thermal_policy(&tp, 445, 1, false, true, 5000, 1000, 900);
+	assert(tp.level == RWPD_THERM_SEVERE && tp.target_fcc_ma == 1000u);
+	rwpd_eval_thermal_policy(&tp, 425, 1, false, true, 5000, 2000, 1800);
+	assert(tp.level == RWPD_THERM_HOT && tp.target_fcc_ma == 2000u);
+	rwpd_eval_thermal_policy(&tp, 405, 1, false, true, 5000, 3000, 2500);
+	assert(tp.level == RWPD_THERM_WARM && tp.target_fcc_ma == 4000u);
+	rwpd_eval_thermal_policy(&tp, 385, 1, false, true, 5000, 4500, 4000);
+	assert(tp.level == RWPD_THERM_MILD && tp.target_fcc_ma == 6000u);
+	rwpd_eval_thermal_policy(&tp, 340, 1, false, true, 5000, 5000, 4400);
+	assert(tp.level == RWPD_THERM_NORMAL && tp.target_fcc_ma == 13000u);
+
+	/* 5. JEITA cold (< 5.0 C) locks CRITICAL until >= 10.0 C; health=2 OVERHEAT forces CRITICAL */
+	rwpd_eval_thermal_policy(&tp, 40, 1, true, true, 5000, 500, 300);
+	assert(tp.level == RWPD_THERM_CRITICAL && tp.target_fcc_ma == 300u);
+	rwpd_eval_thermal_policy(&tp, 80, 1, true, true, 5000, 500, 300);
+	assert(tp.level == RWPD_THERM_CRITICAL); /* Must wait until >= 10.0 C */
+	rwpd_eval_thermal_policy(&tp, 120, 1, true, true, 5000, 5000, 3000);
+	assert(tp.level == RWPD_THERM_NORMAL);
+	rwpd_eval_thermal_policy(&tp, 300, 2, true, true, 5000, 500, 300); /* OVERHEAT health fault */
+	assert(tp.level == RWPD_THERM_CRITICAL && tp.target_fcc_ma == 300u);
+
+	char fmt[256];
+	assert(rwpd_format_thermal_policy(&tp, fmt, sizeof(fmt)) > 0);
+	assert(strstr(fmt, "level=5(critical)") != NULL && strstr(fmt, "cap_ma=300") != NULL &&
+	       strstr(fmt, "pmic_wr=0") != NULL);
+	assert(tp.pmic_writes == 0u);
+	printf("[PASS] Wave-6 Fast-Charge Thermal-Throttling Policy (stock DT 6-tier hysteresis, 0 PMIC wr) verified\n");
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -1076,6 +1447,9 @@ int main(void)
 	test_drd_glink_and_rollback();
 	test_usb_host_class_framework();
 	test_usb_pd_pps_readonly_telemetry();
+	test_drd_wave6_gsnpsid_auto_drp_and_ucsi_pdo();
+	test_xhci_wave6_4tb_composite_dac_and_recovery();
+	test_fast_charge_thermal_policy_hysteresis();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

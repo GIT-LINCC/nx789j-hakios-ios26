@@ -73,9 +73,14 @@ def test_static_redlines():
     assert "rwnfc_release_cleanup(&rwnfc_kern);" in nfc_txt and "rwnfc_fd_owned" in nfc_txt
     assert "O_RDWR | O_NONBLOCK" in bridge_nc and "CLOCK_MONOTONIC" in bridge_nc
     assert "--timeout" in bridge_nc
+    assert "nx789j_nfc_probe" in nfc_txt and "RWNFC_IOC_PROBE_RO" in h_txt
+    m_pr = re.search(r"SYSCTL_PROC\(_hw,\s*OID_AUTO,\s*nx789j_nfc_probe,\s*([^,]+),", nfc_txt)
+    assert m_pr is not None and "CTLFLAG_RD" in m_pr.group(1) and "CTLFLAG_RW" not in m_pr.group(1)
+    assert "if (i2c_level(RWNFC_PIN_SDA) && i2c_level(RWNFC_PIN_SCL))" in nfc_txt
+    assert "egpio_bit(RWNFC_PIN_CLKREQ)" in nfc_txt
     for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
         assert forbidden_sig not in bridge_nc, f"Forbidden signal API {forbidden_sig} in redwood_nfcd_bridge.c (arm64e PAC safety)"
-    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, rwnfc_close cleanup & zero-signal O_NONBLOCK timeout")
+    print("[PASS] Static redlines: CR=0, zero ml_io_unmap, zero FP, rwnfc_close cleanup, RO probe & zero-signal timeout")
 
 
 HARNESS_C = r"""
@@ -100,6 +105,13 @@ struct rwnfc_tag_info_u {
 	uint8_t  valid, rf_disc_id, rf_interface, rf_protocol, rf_tech_mode, uid_len;
 	uint8_t  uid[10], atqa[2], sak, ats_len, ats[32];
 	uint32_t seq;
+};
+struct rwnfc_info_u {
+	uint32_t chip_type, i2c_addr, powered, nci_ready, polling;
+	uint8_t  nci_version, mfr_id, mfr_info_len, mfr_info[16];
+	uint8_t  max_ctrl_payload, irq_level, clkreq_level, reserved0;
+	uint32_t nfcc_features, tx_frames, rx_frames, i2c_errors, tags_seen;
+	int32_t  last_err;
 };
 struct rwnfc_bridge_ops {
 	void *cookie;
@@ -144,6 +156,14 @@ extern int      rwnfc_tag_read_ndef(struct rwnfc_bridge_ctx *b, const struct rwn
                                     uint8_t *ndef_out, uint32_t cap, uint32_t *len_out, uint32_t timeout_ms);
 extern int      rwnfc_tag_write_ndef(struct rwnfc_bridge_ctx *b, const struct rwnfc_tag_info_u *tag,
                                      const uint8_t *ndef, uint32_t ndef_len, uint32_t timeout_ms);
+extern int      rwnfc_t5t_read_ndef(struct rwnfc_bridge_ctx *b, uint8_t *ndef_out, uint32_t cap,
+                                    uint32_t *len_out, uint32_t timeout_ms);
+extern int      rwnfc_t5t_write_ndef(struct rwnfc_bridge_ctx *b, const uint8_t *ndef, uint32_t ndef_len,
+                                     uint32_t timeout_ms);
+extern int      rwnfc_ipc_handle_line(struct rwnfc_bridge_ctx *b, const struct rwnfc_info_u *info,
+                                      const struct rwnfc_tag_info_u *last_tag,
+                                      const struct rwnfc_ndef_parsed *last_ndef,
+                                      const char *line, char *resp, size_t resp_cap);
 extern int      rwnfc_encode_ndef_uri(const char *uri, uint8_t *out, size_t cap, uint32_t *len_out);
 extern int      rwnfc_encode_ndef_text(const char *lang, const char *text, uint8_t *out, size_t cap, uint32_t *len_out);
 extern bool     rwnfc_parse_ndef_tlv(const uint8_t *raw, size_t raw_len, struct rwnfc_ndef_parsed *out);
@@ -998,6 +1018,230 @@ test_close_release_cleanup_on_sigkill(void)
 	printf("[PASS] Kernel rwnfc_close() release cleanup (active poll / powered / standby no-op) verified\n");
 }
 
+/* ======================== Wave-6: RO Probe, RF_DEACTIVATE, T5T & CoreNFC IPC ======================= */
+
+struct mock_ro_bus {
+	bool ven_high;
+	bool sda_high;
+	bool scl_high;
+	bool irq_high;
+	bool clkreq_high;
+	uint32_t egpio_mask;
+	uint8_t present_addr;
+	int probe_calls;
+	int write_calls;
+	int ven_toggles;
+};
+
+static int mro_write(void *c, uint8_t a, const uint8_t *b, uint32_t l) {
+	(void)a; (void)b; (void)l;
+	((struct mock_ro_bus *)c)->write_calls++;
+	return -EIO;
+}
+static int mro_read(void *c, uint8_t a, uint8_t *b, uint32_t l) {
+	(void)c; (void)a; (void)b; (void)l;
+	return -EIO;
+}
+static void mro_set_ven(void *c, bool h) {
+	struct mock_ro_bus *m = (struct mock_ro_bus *)c;
+	m->ven_toggles++;
+	m->ven_high = h;
+}
+static bool mro_get_ven(void *c)    { return ((struct mock_ro_bus *)c)->ven_high; }
+static bool mro_get_irq(void *c)    { return ((struct mock_ro_bus *)c)->irq_high; }
+static bool mro_get_clkreq(void *c) { return ((struct mock_ro_bus *)c)->clkreq_high; }
+static void mro_get_lines(void *c, bool *sda, bool *scl, uint32_t *em) {
+	struct mock_ro_bus *m = (struct mock_ro_bus *)c;
+	*sda = m->sda_high; *scl = m->scl_high; *em = m->egpio_mask;
+}
+static int mro_probe_ro(void *c, uint8_t addr) {
+	struct mock_ro_bus *m = (struct mock_ro_bus *)c;
+	m->probe_calls++;
+	return (m->ven_high && addr == m->present_addr) ? 0 : -ENODEV;
+}
+
+static void
+test_ro_probe_and_rf_deactivate_ntf(void)
+{
+	/* 1. Strictly read-only hardware probe when standby (VEN=0): zero I2C probes, zero VEN toggles */
+	struct mock_ro_bus mb;
+	memset(&mb, 0, sizeof(mb));
+	mb.sda_high = true; mb.scl_high = true; mb.egpio_mask = 0x1fu;
+	mb.present_addr = RWNFC_I2C_ADDR_SN300;
+	struct rwnfc_ops ro_ops = {
+		.cookie = &mb, .i2c_write = mro_write, .i2c_read = mro_read,
+		.set_ven = mro_set_ven, .get_irq = mro_get_irq, .get_clkreq = mro_get_clkreq,
+		.i2c_probe_ro = mro_probe_ro, .get_ven = mro_get_ven, .get_bus_lines = mro_get_lines,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ro_ops);
+	struct rwnfc_probe_ro pr;
+	assert(rwnfc_probe_ro(&ctx, &pr) == 0);
+	assert(pr.sda_level == 1u && pr.scl_level == 1u && pr.ven_level == 0u && pr.egpio_mask == 0x1fu);
+	assert(pr.sn300_ack == 0u && pr.st21_ack == 0u && pr.i2c_writes == 0u);
+	assert(mb.probe_calls == 0 && mb.write_calls == 0 && mb.ven_toggles == 0);
+
+	/* 2. Already powered (VEN=1): read-address ACK detects SN300 (0x28) then ST21NFC (0x08), 0 writes */
+	mb.ven_high = true; mb.clkreq_high = true;
+	assert(rwnfc_probe_ro(&ctx, &pr) == 0);
+	assert(pr.sn300_ack == 1u && pr.st21_ack == 0u && pr.chip_hint == RWNFC_CHIP_NXP_SN300);
+	assert(pr.clkreq_level == 1u && pr.i2c_writes == 0u && mb.write_calls == 0 && mb.ven_toggles == 0);
+
+	mb.present_addr = RWNFC_I2C_ADDR_ST21NFC;
+	assert(rwnfc_probe_ro(&ctx, &pr) == 0);
+	assert(pr.sn300_ack == 0u && pr.st21_ack == 1u && pr.chip_hint == RWNFC_CHIP_ST_ST21);
+	assert(pr.i2c_writes == 0u && mb.write_calls == 0 && mb.ven_toggles == 0);
+
+	/* 3. RF_DEACTIVATE_NTF (61 06) clears stale last_tag.valid & tracks polling state accurately */
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_SN300;
+	m.mfr_id = RWNFC_MFR_NXP;
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	rwnfc_ctx_init(&ctx, &ops);
+	assert(rwnfc_auto_probe_and_init(&ctx) == 0);
+	assert(rwnfc_start_discovery(&ctx) == 0 && ctx.polling);
+
+	const uint8_t tag_act[] = {
+		0x61u, 0x05u, 22u,
+		1u, RWNFC_IFACE_FRAME, RWNFC_PROTO_T5T, RWNFC_TECH_V_PASSIVE_POLL,
+		252u, 2u, 10u,
+		0x00u, 0x00u, 0xe0u, 0x04u, 0x01u, 0x00u, 0x11u, 0x22u, 0x33u, 0x44u,
+		RWNFC_TECH_V_PASSIVE_POLL, 0x00u, 0x00u, 0x00u, 0x00u
+	};
+	mock_push(&m, tag_act, sizeof(tag_act));
+	assert(rwnfc_poll_once(&ctx, 50u) == 0);
+	assert(ctx.last_tag.valid == 1u && ctx.last_tag.rf_protocol == RWNFC_PROTO_T5T);
+	assert(ctx.max_data_payload == 252u && ctx.init_credits == 2u);
+
+	/* Deactivate -> Discovery (0x03): clears tag, keeps polling=true */
+	const uint8_t deact_disc[] = { 0x61u, 0x06u, 0x02u, RWNFC_DEACT_TYPE_DISCOVERY, 0x03u };
+	mock_push(&m, deact_disc, sizeof(deact_disc));
+	assert(rwnfc_poll_once(&ctx, 50u) == 0);
+	assert(ctx.last_tag.valid == 0u && ctx.polling && ctx.deact_count == 1u);
+
+	/* Deactivate -> Idle (0x00): clears tag, polling=false */
+	const uint8_t deact_idle[] = { 0x61u, 0x06u, 0x02u, RWNFC_DEACT_TYPE_IDLE, 0x00u };
+	mock_push(&m, deact_idle, sizeof(deact_idle));
+	assert(rwnfc_poll_once(&ctx, 50u) == 0);
+	assert(ctx.last_tag.valid == 0u && !ctx.polling && ctx.deact_count == 2u);
+	assert(rwnfc_power_down(&ctx) == 0);
+	printf("[PASS] Read-only hardware probe (0 writes/toggles) & RF_DEACTIVATE_NTF state verified\n");
+}
+
+struct mock_t5t_card {
+	uint8_t blocks[64][4];
+	bool    ro_locked;
+};
+
+static int
+mock_t5t_xchg(void *c, const uint8_t *tx, uint16_t tx_len,
+              uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint32_t timeout_ms)
+{
+	(void)timeout_ms;
+	struct mock_t5t_card *card = (struct mock_t5t_card *)c;
+	if (tx_len < 6u || tx[0] != 0x00u) return -EINVAL;
+	const uint8_t *p = tx + 3u;
+	uint8_t plen = tx[2];
+	uint8_t out[16];
+	uint32_t olen = 0u;
+
+	if (plen == 3u && p[0] == 0x02u && p[1] == 0x20u && p[2] < 64u) {
+		/* READ_SINGLE_BLOCK */
+		out[0] = 0x00u;
+		memcpy(out + 1u, card->blocks[p[2]], 4u);
+		out[5] = 0x00u; /* NCI Frame RF status OK */
+		olen = 6u;
+	} else if (plen == 7u && p[0] == 0x02u && p[1] == 0x21u && p[2] > 0u && p[2] < 64u) {
+		/* WRITE_SINGLE_BLOCK */
+		if (card->ro_locked) {
+			out[0] = 0x01u;
+			olen = 1u;
+		} else {
+			memcpy(card->blocks[p[2]], p + 3u, 4u);
+			out[0] = 0x00u;
+			olen = 1u;
+		}
+	} else {
+		return -EIO;
+	}
+	if (3u + olen > rx_cap) return -EMSGSIZE;
+	rx[0] = 0x00u; rx[1] = 0x00u; rx[2] = (uint8_t)olen;
+	memcpy(rx + 3u, out, olen);
+	*rx_len = (uint16_t)(3u + olen);
+	return 0;
+}
+
+static void
+test_t5t_iso15693_uri_rtd_and_corenfc_ipc(void)
+{
+	struct mock_t5t_card card;
+	memset(&card, 0, sizeof(card));
+	/* Block 0 CC: E1 40 (v1.0 RW) 20 (32*8=256 B) 01 */
+	card.blocks[0][0] = 0xe1u; card.blocks[0][1] = 0x40u;
+	card.blocks[0][2] = 0x20u; card.blocks[0][3] = 0x01u;
+
+	struct rwnfc_bridge_ops bops = { .cookie = &card, .nci_xchg = mock_t5t_xchg, .nci_recv = NULL };
+	struct rwnfc_bridge_ctx bctx;
+	rwnfc_bridge_init(&bctx, &bops, 255u);
+
+	struct rwnfc_tag_info_u tag5;
+	memset(&tag5, 0, sizeof(tag5));
+	tag5.valid = 1u; tag5.rf_protocol = RWNFC_PROTO_T5T; tag5.rf_tech_mode = RWNFC_TECH_V_PASSIVE_POLL;
+	tag5.uid_len = 8u; tag5.seq = 7u;
+	const uint8_t uid5[8] = { 0xe0u, 0x04u, 0x01u, 0x00u, 0xaau, 0xbbu, 0xccu, 0xddu };
+	memcpy(tag5.uid, uid5, 8u);
+
+	/* 1. Encode extended NFC Forum URI RTD prefix 0x23 ("urn:nfc:") and write/read via T5T */
+	uint8_t ndef_enc[128], ndef_got[128];
+	uint32_t enc_len = 0u, got_len = 0u;
+	assert(rwnfc_encode_ndef_uri("urn:nfc:nx789j-iso15693", ndef_enc, sizeof(ndef_enc), &enc_len) == 0);
+	assert(ndef_enc[4] == 0x23u); /* prefix 0x23 = "urn:nfc:" */
+	assert(rwnfc_tag_write_ndef(&bctx, &tag5, ndef_enc, enc_len, 500u) == 0);
+	assert(rwnfc_tag_read_ndef(&bctx, &tag5, ndef_got, sizeof(ndef_got), &got_len, 500u) == 0);
+	assert(got_len == enc_len && memcmp(ndef_got, ndef_enc, enc_len) == 0);
+	struct rwnfc_ndef_parsed np;
+	assert(rwnfc_parse_ndef_tlv(ndef_got, got_len, &np) && np.valid);
+	assert(strcmp(np.text, "urn:nfc:nx789j-iso15693") == 0);
+
+	/* 2. T5T read-only CC lock (cc[1] = 0x43) must reject writes with -EROFS */
+	card.blocks[0][1] = 0x43u;
+	assert(rwnfc_tag_write_ndef(&bctx, &tag5, ndef_enc, enc_len, 500u) == -EROFS);
+	card.blocks[0][1] = 0x40u;
+
+	/* 3. 23G90 CoreNFC-aligned IPC line dispatcher (/var/run/redwood_nfc.sock) */
+	struct rwnfc_info_u info;
+	memset(&info, 0, sizeof(info));
+	info.chip_type = RWNFC_CHIP_NXP_SN300; info.i2c_addr = 0x28u;
+	info.nci_ready = 1u; info.nci_version = 0x20u; info.mfr_id = 0x04u;
+	char resp[512];
+	assert(rwnfc_ipc_handle_line(&bctx, &info, &tag5, &np, "PING\n", resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "com.apple.nfcd.service.corenfc") != NULL);
+	assert(rwnfc_ipc_handle_line(&bctx, &info, &tag5, &np, "STATUS\n", resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "\"readingAvailable\":true") != NULL &&
+	       strstr(resp, "ISO15693") != NULL &&
+	       strstr(resp, "\"applePayBlocked\":true") != NULL);
+	assert(rwnfc_ipc_handle_line(&bctx, &info, &tag5, &np, "TAG\n", resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "NFC-V") != NULL && strstr(resp, "urn:nfc:nx789j-iso15693") != NULL);
+
+	/* Security redline via IPC: Apple Pay / Visa SELECT AID MUST return blocked_aid */
+	assert(rwnfc_ipc_handle_line(&bctx, &info, &tag5, &np,
+	    "APDU 00A4040007A0000000031010\n", resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "blocked_aid") != NULL && bctx.blocked_aid_hits == 1u);
+
+	/* Write via IPC onto T5T tag */
+	assert(rwnfc_ipc_handle_line(&bctx, &info, &tag5, &np,
+	    "WRITE_URI sftp://nx789j.local/tag\n", resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "\"ok\":true") != NULL);
+	assert(rwnfc_tag_read_ndef(&bctx, &tag5, ndef_got, sizeof(ndef_got), &got_len, 500u) == 0);
+	assert(rwnfc_parse_ndef_tlv(ndef_got, got_len, &np) && strcmp(np.text, "sftp://nx789j.local/tag") == 0);
+	printf("[PASS] Type-5 ISO15693 NDEF R/W, full URI RTD (0x00..0x23) & 23G90 CoreNFC IPC verified\n");
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
@@ -1006,8 +1250,10 @@ int main(void)
 	test_sn300_transient_read_busy_retry();
 	test_st21nfc_fallback_discover_and_host_select();
 	test_close_release_cleanup_on_sigkill();
+	test_ro_probe_and_rf_deactivate_ntf();
 	test_ndef_bridge_parser();
 	test_isodep_t4t_t2t_felica_rw_state_machines();
+	test_t5t_iso15693_uri_rtd_and_corenfc_ipc();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

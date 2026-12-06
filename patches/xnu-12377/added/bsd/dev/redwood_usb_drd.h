@@ -27,6 +27,7 @@
 #define  RWDRD_GCTL_PRTCAP_MASK     (3u << 12)
 #define  RWDRD_GCTL_PRTCAP_HOST     (1u << 12)
 #define  RWDRD_GCTL_PRTCAP_DEVICE   (2u << 12)
+#define RWDRD_DWC3_GSNPSID          0xc120u /* DWC3 0x5533xxxx / DWC31 0x3331xxxx / DWC32 0x3332xxxx */
 #define RWDRD_DWC3_GUSB2PHYCFG0     0xc200u
 #define  RWDRD_GUSB2_SUSPHY         (1u << 6)
 #define  RWDRD_GUSB2_ENBLSLPM       (1u << 8)
@@ -146,6 +147,36 @@ struct rwpd_telem {
 	uint32_t pmic_writes;       /* Invariant: MUST remain 0 forever! */
 };
 
+/*
+ * Read-Only NX789J Fast-Charge Thermal-Throttling Policy (pmic_writes ALWAYS 0).
+ * Grounded in nx789j-stock.dts qcom,battery_charger qcom,thermal-mitigation steps:
+ *   13000 -> 6000 -> 4000 -> 2000 -> 1000 -> 300 mA with 1.5..2.0 C hysteresis and
+ *   2.0 C screen-on derating (matching qcom,display-panels charger coupling).
+ */
+enum rwpd_thermal_level {
+	RWPD_THERM_NORMAL   = 0,
+	RWPD_THERM_MILD     = 1,
+	RWPD_THERM_WARM     = 2,
+	RWPD_THERM_HOT      = 3,
+	RWPD_THERM_SEVERE   = 4,
+	RWPD_THERM_CRITICAL = 5,
+};
+
+struct rwpd_thermal_policy {
+	uint32_t level;             /* enum rwpd_thermal_level (hysteresis-protected) */
+	int32_t  batt_deci_c;       /* uncapped ADSP raw battery temp (0.1 C), -2730 if unknown */
+	int32_t  batt_health;       /* Linux POWER_SUPPLY_HEALTH_* */
+	uint32_t panel_dark;        /* 1=dark, 0=bright */
+	uint32_t charging;          /* 1=external charger online */
+	uint32_t target_fcc_ma;     /* recommended thermal current cap (mA, stock DT table) */
+	uint32_t live_icl_ma;       /* observed ADSP USB ICL (mA) */
+	uint32_t live_ma;           /* observed ADSP VBUS current (mA) */
+	uint32_t adsp_throttling;   /* 1 when ADSP ICL is actively below negotiated max_ma */
+	uint32_t over_budget_ma;    /* excess mA when live_ma > target_fcc_ma */
+	uint32_t transitions;       /* count of hysteresis level changes */
+	uint32_t pmic_writes;       /* Invariant: MUST remain 0 forever! */
+};
+
 /* USB-C role & orientation enums */
 enum rwdrd_role {
 	RWDRD_ROLE_DEVICE = 0,
@@ -243,25 +274,35 @@ struct rwdrd_ctx {
 	uint32_t         switches_to_host;
 	uint32_t         switches_to_dev;
 	uint32_t         rollbacks;
+	uint32_t         ucsi_auto_reads;
+	uint32_t         drp_auto_host_switches;
+	uint32_t         drp_auto_dev_switches;
+	uint8_t          drp_host_streak;
+	uint8_t          ucsi_pending_cmd;
+	uint8_t          drp_reserved[2];
 	int32_t          last_err;
 	struct rwdrd_ucsi_state    ucsi;
 	struct rwdrd_altmode_state altmode;
 	struct rwpd_telem          pd;
+	struct rwpd_thermal_policy thermal;
 };
 
 /* Core DRD & PMIC GLink API (dual-build kernel + host unit test) */
 void rwdrd_ctx_init(struct rwdrd_ctx *ctx, const struct rwdrd_ops *ops);
+bool rwdrd_gsnpsid_valid(uint32_t gsnpsid);
 bool rwdrd_spmi_reg_allowed(uint16_t ppid, uint8_t reg);
 int  rwdrd_set_eusb2_repeater_mode(struct rwdrd_ctx *ctx, bool host_mode);
 int  rwdrd_apply_qmp_orientation(struct rwdrd_ctx *ctx, enum rwdrd_orient orient);
 enum rwdrd_orient rwdrd_detect_orientation(struct rwdrd_ctx *ctx);
 int  rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target);
+int  rwdrd_set_policy(struct rwdrd_ctx *ctx, enum rwdrd_role policy);
+int  rwdrd_eval_auto_role(struct rwdrd_ctx *ctx);
 void rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len);
 uint32_t rwdrd_build_ucsi_read_req(uint8_t *out, uint32_t cap);
 uint32_t rwdrd_build_ucsi_write_req(uint8_t *out, uint32_t cap, const uint8_t *ucsi_buf, uint32_t ucsi_len);
 void rwdrd_snapshot_status(struct rwdrd_ctx *ctx, struct rwdrd_status *out);
 
-/* Read-Only USB-PD / PPS Fast-Charge Telemetry API (ZERO PMIC writes!) */
+/* Read-Only USB-PD / PPS Fast-Charge Telemetry & Thermal Policy API (ZERO PMIC writes!) */
 bool rwpd_decode_pdo(uint32_t raw_pdo, struct rwpd_pdo_info *out);
 bool rwpd_decode_rdo(uint32_t raw_rdo, const struct rwpd_pdo_info *src_pdos, uint8_t src_cnt,
                      struct rwpd_rdo_info *out);
@@ -270,17 +311,21 @@ void rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, u
 void rwpd_ingest_battmgr(struct rwdrd_ctx *ctx, int online, int real_type, int adap_type, int usb_type,
                          int vbus_mv, int curr_ma, int vmax_mv, int cmax_ma, int icl_ma,
                          int temp_dc, int cc_orient, int typec_comp);
+void rwpd_eval_thermal_policy(struct rwpd_thermal_policy *tp, int32_t batt_deci_c, int32_t batt_health,
+                              bool panel_dark, bool online, int32_t max_ma, int32_t icl_ma, int32_t live_ma);
 uint32_t rwpd_build_ucsi_get_pdos_cmd(uint8_t *cmd8, uint8_t connector, bool partner,
                                       uint8_t offset, uint8_t num_pdos, bool source);
 int  rwpd_format_stats(const struct rwpd_telem *t, char *dst, size_t cap);
 int  rwpd_format_caps(const struct rwpd_telem *t, char *dst, size_t cap);
+int  rwpd_format_thermal_policy(const struct rwpd_thermal_policy *tp, char *dst, size_t cap);
 
 #ifdef KERNEL
 #include <sys/ioccom.h>
-#define RWDRD_IOC_GET_STATUS        _IOR('D', 1, struct rwdrd_status)
-#define RWDRD_IOC_SET_ROLE          _IOW('D', 2, uint32_t)
-#define RWDRD_IOC_UCSI_POLL         _IO('D', 3)
-#define RWDRD_IOC_GET_PD_TELEM      _IOR('D', 4, struct rwpd_telem)
+#define RWDRD_IOC_GET_STATUS         _IOR('D', 1, struct rwdrd_status)
+#define RWDRD_IOC_SET_ROLE           _IOW('D', 2, uint32_t)
+#define RWDRD_IOC_UCSI_POLL          _IO('D', 3)
+#define RWDRD_IOC_GET_PD_TELEM       _IOR('D', 4, struct rwpd_telem)
+#define RWDRD_IOC_GET_THERMAL_POLICY _IOR('D', 5, struct rwpd_thermal_policy)
 
 void redwood_usb_drd_init(void);
 void redwood_usb_drd_quiesce(void);

@@ -66,6 +66,12 @@
 #define RWNFC_OID_RF_INTF_ACTIVATED 0x05u
 #define RWNFC_OID_RF_DEACTIVATE     0x06u
 
+/* NCI RF_DEACTIVATE_NTF / CMD deactivation types (NCI 2.0 Table 80) */
+#define RWNFC_DEACT_TYPE_IDLE       0x00u
+#define RWNFC_DEACT_TYPE_SLEEP      0x01u
+#define RWNFC_DEACT_TYPE_SLEEP_AF   0x02u
+#define RWNFC_DEACT_TYPE_DISCOVERY  0x03u
+
 /* NCI Status Codes */
 #define RWNFC_STATUS_OK             0x00u
 #define RWNFC_STATUS_REJECTED       0x01u
@@ -150,6 +156,20 @@ struct rwnfc_xchg {
 	uint8_t  rx[RWNFC_NCI_MAX_FRAME];
 };
 
+/* Strictly read-only hardware bus/GPIO probe snapshot (0 VEN toggles, 0 I2C writes) */
+struct rwnfc_probe_ro {
+	uint32_t sda_level;
+	uint32_t scl_level;
+	uint32_t ven_level;
+	uint32_t clkreq_level;
+	uint32_t irq_level;
+	uint32_t egpio_mask;        /* bit0=SDA32, bit1=SCL33, bit2=VEN34, bit3=CLKREQ35, bit4=IRQ75 */
+	uint32_t sn300_ack;         /* 1 if 0x28 ACKed read-address probe (only when ven_level==1) */
+	uint32_t st21_ack;          /* 1 if 0x08 ACKed read-address probe (only when ven_level==1) */
+	uint32_t chip_hint;         /* enum rwnfc_chip_type */
+	uint32_t i2c_writes;        /* Invariant: MUST remain 0 for read-only probe! */
+};
+
 /* Platform HAL for clean-room kernel + ASan/UBSan host tests */
 struct rwnfc_ops {
 	void *cookie;
@@ -159,6 +179,10 @@ struct rwnfc_ops {
 	bool (*get_irq)(void *cookie);
 	bool (*get_clkreq)(void *cookie);
 	void (*delay_ms)(void *cookie, uint32_t ms);
+	/* Optional Wave-6 read-only probe hooks (NULL-safe for legacy mock ops) */
+	int  (*i2c_probe_ro)(void *cookie, uint8_t addr);
+	bool (*get_ven)(void *cookie);
+	void (*get_bus_lines)(void *cookie, bool *sda_high, bool *scl_high, uint32_t *egpio_mask);
 };
 
 struct rwnfc_ctx {
@@ -174,12 +198,15 @@ struct rwnfc_ctx {
 	uint8_t  mfr_info_len;
 	uint8_t  mfr_info[16];
 	uint8_t  max_ctrl_payload;
+	uint8_t  max_data_payload;
+	uint8_t  init_credits;
 	uint32_t nfcc_features;
 
 	uint32_t tx_frames;
 	uint32_t rx_frames;
 	uint32_t i2c_errors;
 	uint32_t tags_seen;
+	uint32_t deact_count;
 	int32_t  last_err;
 
 	struct rwnfc_tag_info last_tag;
@@ -201,6 +228,7 @@ struct rwnfc_ctx {
 /* Core NCI 2.0 & dual-chip auto-probe API */
 void rwnfc_ctx_init(struct rwnfc_ctx *ctx, const struct rwnfc_ops *ops);
 bool rwnfc_validate_frame(const uint8_t *buf, uint32_t len);
+int  rwnfc_probe_ro(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *out);
 int  rwnfc_hw_reset(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip);
 int  rwnfc_power_down(struct rwnfc_ctx *ctx);
 void rwnfc_release_cleanup(struct rwnfc_ctx *ctx);
@@ -226,6 +254,7 @@ void rwnfc_snapshot_info(struct rwnfc_ctx *ctx, struct rwnfc_info *out);
 #define RWNFC_IOC_DISCOVER          _IOW('N', 4, uint32_t)
 #define RWNFC_IOC_XCHG_NCI          _IOWR('N', 5, struct rwnfc_xchg)
 #define RWNFC_IOC_GET_TAG           _IOR('N', 6, struct rwnfc_tag_info)
+#define RWNFC_IOC_PROBE_RO          _IOR('N', 7, struct rwnfc_probe_ro)
 
 void redwood_nfc_init(void);
 void redwood_nfc_quiesce(void);

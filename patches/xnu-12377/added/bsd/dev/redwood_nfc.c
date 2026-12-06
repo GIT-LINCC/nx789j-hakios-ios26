@@ -382,6 +382,68 @@ rwnfc_parse_rf_activated_ntf(const uint8_t *frame, uint32_t len, struct rwnfc_ta
 	return true;
 }
 
+static void
+rwnfc_handle_deactivate_ntf(struct rwnfc_ctx *ctx, const uint8_t *frame, uint32_t len)
+{
+	/* NCI 2.0 RF_DEACTIVATE_NTF: [61 06 02 deact_type deact_reason] */
+	if (ctx == NULL || frame == NULL || len < 5u ||
+	    frame[0] != 0x61u || frame[1] != RWNFC_OID_RF_DEACTIVATE) {
+		return;
+	}
+	uint8_t deact_type = frame[3];
+	ctx->last_tag.valid = 0u;
+	ctx->disc_pending = false;
+	ctx->deact_count++;
+	if (deact_type == RWNFC_DEACT_TYPE_IDLE) {
+		ctx->polling = false;
+	} else if (deact_type == RWNFC_DEACT_TYPE_DISCOVERY) {
+		ctx->polling = true;
+	}
+}
+
+int
+rwnfc_probe_ro(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *out)
+{
+	if (ctx == NULL || out == NULL) {
+		return -EINVAL;
+	}
+	memset(out, 0, sizeof(*out));
+	/* Strictly read-only: NEVER toggle VEN and NEVER issue an I2C write! */
+	out->i2c_writes = 0u;
+	out->sda_level = 1u;
+	out->scl_level = 1u;
+	if (ctx->ops.get_bus_lines != NULL) {
+		bool sda = true, scl = true;
+		uint32_t emask = 0u;
+		ctx->ops.get_bus_lines(ctx->ops.cookie, &sda, &scl, &emask);
+		out->sda_level = sda ? 1u : 0u;
+		out->scl_level = scl ? 1u : 0u;
+		out->egpio_mask = emask;
+	}
+	out->ven_level = (ctx->ops.get_ven != NULL) ?
+	    (ctx->ops.get_ven(ctx->ops.cookie) ? 1u : 0u) :
+	    (ctx->powered ? 1u : 0u);
+	out->clkreq_level = (ctx->ops.get_clkreq != NULL && ctx->ops.get_clkreq(ctx->ops.cookie)) ? 1u : 0u;
+	out->irq_level = (ctx->ops.get_irq != NULL && ctx->ops.get_irq(ctx->ops.cookie)) ? 1u : 0u;
+	out->chip_hint = (uint32_t)ctx->chip_type;
+
+	/* Only probe I2C read-address ACK if chip VEN is already high (zero standby bus touches). */
+	if (out->ven_level != 0u && ctx->ops.i2c_probe_ro != NULL) {
+		if (ctx->ops.i2c_probe_ro(ctx->ops.cookie, RWNFC_I2C_ADDR_SN300) == 0) {
+			out->sn300_ack = 1u;
+		}
+		if (ctx->ops.i2c_probe_ro(ctx->ops.cookie, RWNFC_I2C_ADDR_ST21NFC) == 0) {
+			out->st21_ack = 1u;
+		}
+		if (out->sn300_ack) {
+			out->chip_hint = (uint32_t)RWNFC_CHIP_NXP_SN300;
+		} else if (out->st21_ack) {
+			out->chip_hint = (uint32_t)RWNFC_CHIP_ST_ST21;
+		}
+	}
+	return 0;
+}
+
 int
 rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
                uint8_t *rsp, uint32_t rsp_cap, uint32_t *rsp_len, uint32_t timeout_ms)
@@ -425,7 +487,7 @@ rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
 			}
 			return 0;
 		}
-		/* Interleaved NTF: handle CORE_RESET_NTF / RF_INTF_ACTIVATED_NTF and enqueue for userspace */
+		/* Interleaved NTF: handle CORE_RESET / RF_INTF_ACTIVATED / RF_DEACTIVATE and enqueue */
 		if (mt == RWNFC_NCI_MT_NTF) {
 			if (gid == RWNFC_NCI_GID_CORE && oid == RWNFC_OID_CORE_RESET) {
 				parse_core_reset_ntf(ctx, rsp, got);
@@ -434,7 +496,13 @@ rwnfc_xchg_cmd(struct rwnfc_ctx *ctx, const uint8_t *cmd, uint32_t cmd_len,
 				if (rwnfc_parse_rf_activated_ntf(rsp, got, &tag)) {
 					tag.seq = ++ctx->tags_seen;
 					ctx->last_tag = tag;
+					if (got >= 9u) {
+						ctx->max_data_payload = rsp[7];
+						ctx->init_credits = rsp[8];
+					}
 				}
+			} else if (gid == RWNFC_NCI_GID_RF && oid == RWNFC_OID_RF_DEACTIVATE) {
+				rwnfc_handle_deactivate_ntf(ctx, rsp, got);
 			}
 		}
 		(void)rwnfc_rxq_push(ctx, rsp, got);
@@ -467,6 +535,7 @@ try_probe_chip(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip, uint8_t addr)
 
 	/* Send CORE_RESET_CMD (Keep Config = 0x00) */
 	static const uint8_t core_reset_cmd[4] = { 0x20u, RWNFC_OID_CORE_RESET, 0x01u, 0x00u };
+	uint32_t rx_before_reset = ctx->rx_frames;
 	rc = rwnfc_xchg_cmd(ctx, core_reset_cmd, sizeof(core_reset_cmd), frame, sizeof(frame), &flen, 100u);
 	if (rc != 0) {
 		return rc;
@@ -479,10 +548,16 @@ try_probe_chip(struct rwnfc_ctx *ctx, enum rwnfc_chip_type chip, uint8_t addr)
 		/* NCI 1.x CORE_RESET_RSP: [40 00 03 status nci_ver cfg_status] */
 		ctx->nci_version = frame[4];
 	} else {
-		/* NCI 2.0+: wait for CORE_RESET_NTF [60 00 ...] */
-		uint32_t nlen = 0u;
-		if (rwnfc_recv_frame(ctx, frame, sizeof(frame), &nlen, 100u) == 0) {
-			parse_core_reset_ntf(ctx, frame, nlen);
+		/*
+		 * NCI 2.0+: CORE_RESET_CMD always triggers a fresh CORE_RESET_NTF [60 00 ...]
+		 * after the 4-byte CORE_RESET_RSP. Consume it now (unless already delivered
+		 * interleaved during rwnfc_xchg_cmd above) so it never leaks into rxq.
+		 */
+		if (ctx->rx_frames <= rx_before_reset + 1u) {
+			uint32_t nlen = 0u;
+			if (rwnfc_recv_frame(ctx, frame, sizeof(frame), &nlen, 100u) == 0) {
+				parse_core_reset_ntf(ctx, frame, nlen);
+			}
 		}
 		if (ctx->nci_version == 0u) {
 			ctx->nci_version = 0x20u;
@@ -725,7 +800,13 @@ rwnfc_poll_once(struct rwnfc_ctx *ctx, uint32_t timeout_ms)
 		if (rwnfc_parse_rf_activated_ntf(frame, flen, &tag)) {
 			tag.seq = ++ctx->tags_seen;
 			ctx->last_tag = tag;
+			if (flen >= 9u) {
+				ctx->max_data_payload = frame[7];
+				ctx->init_credits = frame[8];
+			}
 		}
+	} else if (mt == RWNFC_NCI_MT_NTF && gid == RWNFC_NCI_GID_RF && oid == RWNFC_OID_RF_DEACTIVATE) {
+		rwnfc_handle_deactivate_ntf(ctx, frame, flen);
 	}
 	(void)rwnfc_rxq_push(ctx, frame, flen);
 	if (mt == RWNFC_NCI_MT_NTF && gid == RWNFC_NCI_GID_RF && oid == RWNFC_OID_RF_DISCOVER_SELECT) {
@@ -858,6 +939,9 @@ i2c_start(void)
 static void
 i2c_stop(void)
 {
+	/* Ensure SCL is LOW before pulling SDA LOW so we never emit a spurious START condition. */
+	i2c_line(RWNFC_PIN_SCL, false);
+	tlmm_spin_us(NFC_I2C_HALF_US);
 	i2c_line(RWNFC_PIN_SDA, false);
 	tlmm_spin_us(NFC_I2C_HALF_US);
 	(void)i2c_scl_high();
@@ -872,6 +956,10 @@ i2c_bus_recover(void)
 	i2c_line(RWNFC_PIN_SDA, true);
 	i2c_line(RWNFC_PIN_SCL, true);
 	tlmm_spin_us(NFC_I2C_HALF_US);
+	/* Healthy idle bus (both SDA & SCL HIGH): do NOT emit clock pulses or a STOP glitch! */
+	if (i2c_level(RWNFC_PIN_SDA) && i2c_level(RWNFC_PIN_SCL)) {
+		return;
+	}
 	for (uint32_t n = 0u; n < 9u && !i2c_level(RWNFC_PIN_SDA); n++) {
 		i2c_line(RWNFC_PIN_SCL, false);
 		tlmm_spin_us(NFC_I2C_HALF_US);
@@ -995,12 +1083,79 @@ k_nfc_get_irq(void *c)
 	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_IRQ)) & 1u) != 0u;
 }
 
+static int
+k_nfc_i2c_probe_ro(void *c, uint8_t addr)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return -ENODEV;
+	}
+	/* Strictly read-only address ACK probe: START + (addr<<1)|1, read 1 dummy byte w/ NACK, STOP. */
+	uint32_t saved_sda = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SDA));
+	uint32_t saved_scl = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_SCL));
+	i2c_bus_recover();
+	i2c_start();
+	bool ok = i2c_put_byte((uint8_t)((addr << 1) | 1u));
+	if (ok) {
+		(void)i2c_get_byte(false);
+	}
+	i2c_stop();
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SDA), saved_sda);
+	tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_SCL), saved_scl);
+	return ok ? 0 : -ENODEV;
+}
+
+static bool
+k_nfc_get_ven(void *c)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		return false;
+	}
+	uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_VEN));
+	uint32_t io = tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_VEN));
+	return ((cfg & NFC_CFG_OE) != 0u) ? ((io & 2u) != 0u) : ((io & 1u) != 0u);
+}
+
+static void
+k_nfc_get_bus_lines(void *c, bool *sda_high, bool *scl_high, uint32_t *egpio_mask)
+{
+	(void)c;
+	if (nfc_tlmm == 0) {
+		if (sda_high) *sda_high = false;
+		if (scl_high) *scl_high = false;
+		if (egpio_mask) *egpio_mask = 0u;
+		return;
+	}
+	if (sda_high) *sda_high = (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_SDA)) & 1u) != 0u;
+	if (scl_high) *scl_high = (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_SCL)) & 1u) != 0u;
+	if (egpio_mask) {
+		static const unsigned pins[5] = {
+			RWNFC_PIN_SDA, RWNFC_PIN_SCL, RWNFC_PIN_VEN, RWNFC_PIN_CLKREQ, RWNFC_PIN_IRQ
+		};
+		uint32_t m = 0u;
+		for (unsigned i = 0u; i < 5u; i++) {
+			if ((tlmm_rd(NFC_GPIO_CFG(pins[i])) & NFC_CFG_EGPIO_PRESENT) != 0u) {
+				m |= (1u << i);
+			}
+		}
+		*egpio_mask = m;
+	}
+}
+
 static bool
 k_nfc_get_clkreq(void *c)
 {
 	(void)c;
 	if (nfc_tlmm == 0) {
 		return false;
+	}
+	/* Enforce GPIO35 as input + bias-disable + APPS eGPIO matching nfc_enable_active */
+	uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ));
+	uint32_t want = NFC_CFG_PULL_NONE | egpio_bit(RWNFC_PIN_CLKREQ);
+	uint32_t mask = 3u | (0xfu << 2) | NFC_CFG_OE | NFC_CFG_EGPIO_ENABLE;
+	if ((cfg & mask) != (want & mask)) {
+		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ), want);
 	}
 	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_CLKREQ)) & 1u) != 0u;
 }
@@ -1055,6 +1210,33 @@ sysctl_nx789j_nfc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_nfc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_nfc_stats, "A", "NX789J NFC (SN300/ST21NFC) NCI 2.0 telemetry (read-only)");
+
+static int
+sysctl_nx789j_nfc_probe(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+                        struct sysctl_req *req)
+{
+	struct rwnfc_probe_ro pr;
+	char buf[256];
+
+	lck_mtx_lock(&rwnfc_lock);
+	(void)rwnfc_probe_ro(&rwnfc_kern, &pr);
+	lck_mtx_unlock(&rwnfc_lock);
+
+	int len = snprintf(buf, sizeof(buf),
+	    "sda=%u scl=%u ven=%u clkreq=%u irq=%u egpio=%#x sn300_ack=%u st21_ack=%u hint=%s i2c_wr=%u",
+	    pr.sda_level, pr.scl_level, pr.ven_level, pr.clkreq_level, pr.irq_level,
+	    pr.egpio_mask, pr.sn300_ack, pr.st21_ack, chip_name(pr.chip_hint), pr.i2c_writes);
+	if (len < 0) {
+		return EINVAL;
+	}
+	if ((size_t)len >= sizeof(buf)) {
+		len = (int)sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_hw, OID_AUTO, nx789j_nfc_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_nx789j_nfc_probe, "A", "NX789J NFC read-only hardware bus/GPIO probe (0 VEN toggles, 0 I2C writes)");
 
 static int
 sysctl_nx789j_nfc_ctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -1238,6 +1420,11 @@ rwnfc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 		*(struct rwnfc_tag_info *)(void *)data = rwnfc_kern.last_tag;
 		lck_mtx_unlock(&rwnfc_lock);
 		return 0;
+	case RWNFC_IOC_PROBE_RO:
+		lck_mtx_lock(&rwnfc_lock);
+		rc = rwnfc_probe_ro(&rwnfc_kern, (struct rwnfc_probe_ro *)(void *)data);
+		lck_mtx_unlock(&rwnfc_lock);
+		return rc < 0 ? -rc : 0;
 	default:
 		return ENOTTY;
 	}
@@ -1269,13 +1456,16 @@ redwood_nfc_init(void)
 		return;
 	}
 	struct rwnfc_ops ops = {
-		.cookie     = NULL,
-		.i2c_write  = k_nfc_i2c_write,
-		.i2c_read   = k_nfc_i2c_read,
-		.set_ven    = k_nfc_set_ven,
-		.get_irq    = k_nfc_get_irq,
-		.get_clkreq = k_nfc_get_clkreq,
-		.delay_ms   = k_nfc_delay_ms,
+		.cookie        = NULL,
+		.i2c_write     = k_nfc_i2c_write,
+		.i2c_read      = k_nfc_i2c_read,
+		.set_ven       = k_nfc_set_ven,
+		.get_irq       = k_nfc_get_irq,
+		.get_clkreq    = k_nfc_get_clkreq,
+		.delay_ms      = k_nfc_delay_ms,
+		.i2c_probe_ro  = k_nfc_i2c_probe_ro,
+		.get_ven       = k_nfc_get_ven,
+		.get_bus_lines = k_nfc_get_bus_lines,
 	};
 	lck_mtx_lock(&rwnfc_lock);
 	rwnfc_ctx_init(&rwnfc_kern, &ops);

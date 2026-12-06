@@ -75,13 +75,16 @@ _Static_assert(sizeof(struct rxhci_erst_entry) == 16u, "xHCI ERST entry must be 
 #define DMA_OFF_BOUT_RING_BASE  0x10000u    /* 4 KiB * 4 slots */
 #define DMA_OFF_BOUNCE          0x14000u    /* 64 KiB bounce buffer */
 #define DMA_OFF_SCRATCH_PAGES   0x24000u    /* 16 * 4 KiB = 64 KiB */
-#define DMA_OFF_END             0x34000u    /* 208 KiB <= 256 KiB */
+#define DMA_OFF_INTR_RING_BASE  0x34000u    /* 4 KiB * 4 slots (HID / UAC2) */
+#define DMA_OFF_END             0x38000u    /* 224 KiB <= 256 KiB */
 
 _Static_assert(DMA_OFF_END <= RXHCI_DMA_BYTES, "DMA layout exceeds RXHCI_DMA_BYTES");
 
 /* USB standard request codes */
+#define USB_REQ_CLEAR_FEATURE   0x01u
 #define USB_REQ_GET_DESCRIPTOR  0x06u
 #define USB_REQ_SET_CONFIG      0x09u
+#define USB_REQ_SET_INTERFACE   0x0bu
 #define USB_DESC_DEVICE         0x01u
 #define USB_DESC_CONFIG         0x02u
 #define USB_DESC_INTERFACE      0x04u
@@ -427,6 +430,7 @@ rxhci_init(struct rxhci_state *hc, const struct rxhci_ops *ops,
 		ring_init(&hc->ep0_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_EP0_RING_BASE + s * 4096u);
 		ring_init(&hc->bulk_in_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_BIN_RING_BASE + s * 4096u);
 		ring_init(&hc->bulk_out_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_BOUT_RING_BASE + s * 4096u);
+		ring_init(&hc->intr_in_ring[s], hc->dma_cpu, hc->dma_addr, DMA_OFF_INTR_RING_BASE + s * 4096u);
 	}
 
 	struct rxhci_erst_entry *erst = (struct rxhci_erst_entry *)(void *)(hc->dma_cpu + DMA_OFF_ERST);
@@ -513,12 +517,15 @@ rxhci_port_reset(struct rxhci_state *hc, uint8_t port1, uint8_t *speed_out)
 	}
 	uint8_t spd = (uint8_t)((sc & RXHCI_PORTSC_SPEED_MASK) >> RXHCI_PORTSC_SPEED_SHIFT);
 	if ((sc & RXHCI_PORTSC_PED) == 0u) {
-		/* Issue Port Reset (USB2) or Warm Port Reset (USB3) while clearing change bits */
-		uint32_t w = (sc & ~RXHCI_PORTSC_W1C_MASK) | RXHCI_PORTSC_PP | RXHCI_PORTSC_PR;
+		uint32_t pls = (sc & RXHCI_PORTSC_PLS_MASK) >> 5;
+		bool warm = (spd >= RXHCI_SPEED_SUPER) && (pls == 6u || pls == 7u || pls == 10u);
+		uint32_t rst_bit = warm ? RXHCI_PORTSC_WPR : RXHCI_PORTSC_PR;
+		/* Issue Port Reset (USB2) or Warm Port Reset (USB3 error/inactive PLS) */
+		uint32_t w = (sc & ~RXHCI_PORTSC_W1C_MASK) | RXHCI_PORTSC_PP | rst_bit;
 		op_wr32(hc, RXHCI_OP_PORTSC(port1), w);
 		for (uint32_t i = 0u; i < 2000u; i++) {
 			sc = op_rd32(hc, RXHCI_OP_PORTSC(port1));
-			if ((sc & RXHCI_PORTSC_PR) == 0u && (sc & RXHCI_PORTSC_PED) != 0u) {
+			if ((sc & (RXHCI_PORTSC_PR | RXHCI_PORTSC_WPR)) == 0u && (sc & RXHCI_PORTSC_PED) != 0u) {
 				break;
 			}
 			hc_delay(hc, 100u);
@@ -527,9 +534,9 @@ rxhci_port_reset(struct rxhci_state *hc, uint8_t port1, uint8_t *speed_out)
 			hc->last_err = -ETIMEDOUT;
 			return -ETIMEDOUT;
 		}
-		/* Clear PRC / CSC status bits */
+		/* Clear WRC / PRC / CSC status bits */
 		op_wr32(hc, RXHCI_OP_PORTSC(port1),
-		    (sc & ~RXHCI_PORTSC_W1C_MASK) | RXHCI_PORTSC_PRC | RXHCI_PORTSC_CSC);
+		    (sc & ~RXHCI_PORTSC_W1C_MASK) | RXHCI_PORTSC_WRC | RXHCI_PORTSC_PRC | RXHCI_PORTSC_CSC);
 		spd = (uint8_t)((sc & RXHCI_PORTSC_SPEED_MASK) >> RXHCI_PORTSC_SPEED_SHIFT);
 	}
 	if (speed_out != NULL) {
@@ -738,17 +745,21 @@ rxhci_parse_config_descriptors(const uint8_t *cfg, size_t cfg_len,
 				if (cur_sub == 0x01u) {
 					info->uac2_ac_ifnum = cur_if;
 				} else if (cur_sub == 0x02u && cur_alt > 0u) {
-					info->uac2_as_ifnum = cur_if;
-					info->uac2_as_alt = cur_alt;
+					/* Preserve first valid stereo/mono PCM streaming alt when higher alts follow */
+					if (info->uac2_as_alt == 0u || info->uac2_ep_out == 0u) {
+						info->uac2_as_ifnum = cur_if;
+						info->uac2_as_alt = cur_alt;
+					}
 				}
 			}
 		} else if (dtype == USB_DESC_CS_INTERFACE && cur_cls == RXHCI_CLASS_AUDIO &&
-		           cur_sub == 0x02u && dlen >= 6u) {
+		           cur_sub == 0x02u && cur_alt > 0u && dlen >= 6u) {
+			bool match_alt = (cur_if == info->uac2_as_ifnum && cur_alt == info->uac2_as_alt);
 			uint8_t sub_type = cfg[pos + 2u];
-			if (sub_type == 0x01u && dlen >= 16u) {
+			if (match_alt && sub_type == 0x01u && dlen >= 16u) {
 				/* UAC2 AS_GENERAL: bNrChannels at offset 10 */
 				info->uac2_channels = cfg[pos + 10u];
-			} else if (sub_type == 0x02u && dlen >= 6u) {
+			} else if (match_alt && sub_type == 0x02u && dlen >= 6u) {
 				/* UAC2 FORMAT_TYPE I: bSubslotSize at +4, bBitResolution at +5 */
 				info->uac2_subslot_bytes = cfg[pos + 4u];
 				info->uac2_bit_res = cfg[pos + 5u];
@@ -771,11 +782,13 @@ rxhci_parse_config_descriptors(const uint8_t *cfg, size_t cfg_len,
 				info->hid_ep_in = ep_addr;
 				info->hid_mps_in = mps;
 				info->hid_interval = interval;
-			} else if (cur_cls == RXHCI_CLASS_AUDIO && cur_sub == 0x02u && bm_attr == 1u) {
+			} else if (cur_cls == RXHCI_CLASS_AUDIO && cur_sub == 0x02u && cur_alt > 0u && bm_attr == 1u) {
 				if ((ep_addr & 0x80u) != 0u) {
-					info->uac2_ep_in = ep_addr;
-					info->uac2_mps_in = mps;
-				} else {
+					if (info->uac2_ep_in == 0u) {
+						info->uac2_ep_in = ep_addr;
+						info->uac2_mps_in = mps;
+					}
+				} else if (cur_if == info->uac2_as_ifnum && cur_alt == info->uac2_as_alt) {
 					info->uac2_ep_out = ep_addr;
 					info->uac2_mps_out = mps;
 				}
@@ -794,17 +807,19 @@ configure_bulk_intr_eps(struct rxhci_state *hc, struct rxhci_usb_dev_info *dev)
 
 	memset(hc->dma_cpu + DMA_OFF_INPUT_CTX, 0, 4096u);
 
-	/* Helper pairs: (ep_addr, ep_type, mps, interval, ring_dma) */
+	/* Helper tuples: (ep_addr, ep_type, mps, interval, ring_dma)
+	 * xHCI EP types: 1=IsochOut, 2=BulkOut, 5=IsochIn, 6=BulkIn, 7=IntrIn.
+	 * Supports composite devices (e.g. UAC2 DAC + HID volume keys, or MSC + HID). */
 	struct {
 		uint8_t  addr;
-		uint8_t  type; /* 2=BulkOut, 6=BulkIn, 7=IntrIn */
+		uint8_t  type;
 		uint16_t mps;
 		uint8_t  interval;
 		uint64_t ring_dma;
-	} eps[3];
+	} eps[4];
 	uint32_t n_eps = 0u;
 
-	if (dev->has_msc && dev->msc_ep_in != 0u && dev->msc_ep_out != 0u) {
+	if (dev->has_msc && dev->msc_ep_in != 0u && dev->msc_ep_out != 0u && n_eps + 2u <= 4u) {
 		eps[n_eps].addr = dev->msc_ep_in;
 		eps[n_eps].type = 6u; /* Bulk IN */
 		eps[n_eps].mps = dev->msc_mps_in ? dev->msc_mps_in : 512u;
@@ -818,13 +833,32 @@ configure_bulk_intr_eps(struct rxhci_state *hc, struct rxhci_usb_dev_info *dev)
 		eps[n_eps].interval = 0u;
 		eps[n_eps].ring_dma = hc->bulk_out_ring[slot - 1u].dma;
 		n_eps++;
-	} else if (dev->has_hid && dev->hid_ep_in != 0u) {
+	}
+	if (dev->has_hid && dev->hid_ep_in != 0u && n_eps < 4u) {
 		eps[n_eps].addr = dev->hid_ep_in;
 		eps[n_eps].type = 7u; /* Interrupt IN */
 		eps[n_eps].mps = dev->hid_mps_in ? dev->hid_mps_in : 8u;
 		eps[n_eps].interval = dev->hid_interval ? dev->hid_interval : 4u;
-		eps[n_eps].ring_dma = hc->bulk_in_ring[slot - 1u].dma;
+		eps[n_eps].ring_dma = hc->intr_in_ring[slot - 1u].dma;
 		n_eps++;
+	}
+	if (dev->has_uac2 && !dev->has_msc) {
+		if (dev->uac2_ep_out != 0u && n_eps < 4u) {
+			eps[n_eps].addr = dev->uac2_ep_out;
+			eps[n_eps].type = 1u; /* Isochronous OUT */
+			eps[n_eps].mps = dev->uac2_mps_out ? dev->uac2_mps_out : 192u;
+			eps[n_eps].interval = 1u;
+			eps[n_eps].ring_dma = hc->bulk_out_ring[slot - 1u].dma;
+			n_eps++;
+		}
+		if (dev->uac2_ep_in != 0u && n_eps < 4u) {
+			eps[n_eps].addr = dev->uac2_ep_in;
+			eps[n_eps].type = 5u; /* Isochronous IN */
+			eps[n_eps].mps = dev->uac2_mps_in ? dev->uac2_mps_in : 192u;
+			eps[n_eps].interval = 1u;
+			eps[n_eps].ring_dma = hc->bulk_in_ring[slot - 1u].dma;
+			n_eps++;
+		}
 	}
 	if (n_eps == 0u) {
 		return 0;
@@ -832,19 +866,20 @@ configure_bulk_intr_eps(struct rxhci_state *hc, struct rxhci_usb_dev_info *dev)
 
 	for (uint32_t i = 0u; i < n_eps; i++) {
 		uint8_t dci = ep_addr_to_dci(eps[i].addr);
-		if (dci < 2u || dci > 31u) {
+		if (dci < 2u || dci > 31u || (add_flags & (1u << dci)) != 0u) {
 			continue;
 		}
 		add_flags |= (1u << dci);
 		if (dci > max_dci) {
 			max_dci = dci;
 		}
+		uint32_t cerr = (eps[i].type == 1u || eps[i].type == 5u) ? 0u : 3u;
 		uint32_t *epc = (uint32_t *)(void *)input_ctx_entry(hc, (uint32_t)dci + 1u);
 		epc[0] = ((uint32_t)eps[i].interval << 16);
-		epc[1] = (3u << 1) | ((uint32_t)eps[i].type << 3) | ((uint32_t)eps[i].mps << 16);
+		epc[1] = (cerr << 1) | ((uint32_t)eps[i].type << 3) | ((uint32_t)eps[i].mps << 16);
 		epc[2] = (uint32_t)(eps[i].ring_dma & 0xffffffffu) | 1u; /* DCS=1 */
 		epc[3] = (uint32_t)(eps[i].ring_dma >> 32);
-		epc[4] = eps[i].mps;
+		epc[4] = eps[i].mps | ((eps[i].type == 1u || eps[i].type == 5u) ? ((uint32_t)eps[i].mps << 16) : 0u);
 	}
 
 	uint32_t *icc = (uint32_t *)(void *)input_ctx_entry(hc, 0u);
@@ -936,6 +971,18 @@ rxhci_enumerate_port(struct rxhci_state *hc, uint8_t port1, uint8_t *slot_out)
 	dev->vid = (uint16_t)dev_desc[8] | ((uint16_t)dev_desc[9] << 8);
 	dev->pid = (uint16_t)dev_desc[10] | ((uint16_t)dev_desc[11] << 8);
 
+	/* 4b. Full-Speed devices that advertise bMaxPacketSize0 != 8 require Evaluate Context */
+	if (speed == RXHCI_SPEED_FULL && dev->ep0_mps != 0u && dev->ep0_mps != mps0 && dev->ep0_mps <= 64u) {
+		memset(hc->dma_cpu + DMA_OFF_INPUT_CTX, 0, 4096u);
+		uint32_t *eicc = (uint32_t *)(void *)input_ctx_entry(hc, 0u);
+		eicc[1] = (1u << 1); /* A1 = EP0 only */
+		uint32_t *eep0 = (uint32_t *)(void *)input_ctx_entry(hc, 2u);
+		eep0[1] = (3u << 1) | (4u << 3) | ((uint32_t)dev->ep0_mps << 16);
+		hc_sync(hc, hc->dma_cpu + DMA_OFF_INPUT_CTX, 4096u, RXHCI_SYNC_TO_DEV);
+		(void)submit_cmd(hc, hc->dma_addr + DMA_OFF_INPUT_CTX, 0u,
+		    RXHCI_TRB_TYPE(RXHCI_TRB_EVAL_CTX) | RXHCI_TRB_SLOT(slot), NULL);
+	}
+
 	/* 5. GET_DESCRIPTOR (Configuration header 9 B -> full configuration <= 512 B) */
 	uint8_t cfg_buf[512];
 	memset(cfg_buf, 0, sizeof(cfg_buf));
@@ -993,6 +1040,12 @@ get_be32(const uint8_t *p)
 {
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
 	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t
+get_be64(const uint8_t *p)
+{
+	return ((uint64_t)get_be32(p) << 32) | (uint64_t)get_be32(p + 4u);
 }
 
 static int
@@ -1072,6 +1125,104 @@ rxhci_msc_test_unit_ready(struct rxhci_state *hc, uint8_t slot)
 }
 
 int
+rxhci_msc_request_sense(struct rxhci_state *hc, uint8_t slot,
+                        uint8_t *sense_key_out, uint8_t *asc_out)
+{
+	uint8_t cdb[6] = { 0x03u, 0u, 0u, 0u, 18u, 0u };
+	uint8_t resp[18];
+	memset(resp, 0, sizeof(resp));
+	int rc = msc_bot_cmd(hc, slot, cdb, sizeof(cdb), true, resp, sizeof(resp));
+	if (rc != 0) {
+		return rc;
+	}
+	if (sense_key_out != NULL) {
+		*sense_key_out = resp[2] & 0x0fu;
+	}
+	if (asc_out != NULL) {
+		*asc_out = resp[12];
+	}
+	return 0;
+}
+
+int
+rxhci_msc_bot_reset(struct rxhci_state *hc, uint8_t slot)
+{
+	if (hc == NULL || slot == 0u || slot > RXHCI_MAX_DEV_SLOTS) {
+		return -EINVAL;
+	}
+	struct rxhci_usb_dev_info *dev = &hc->devs[slot - 1u];
+	if (!dev->present || !dev->has_msc) {
+		return -ENODEV;
+	}
+	/* Bulk-Only Mass Storage Reset (BOMSR) + CLEAR_FEATURE(ENDPOINT_HALT) on IN & OUT */
+	int rc = rxhci_control_xfer(hc, slot, 0x21u, 0xffu, 0u, dev->msc_ifnum, 0u, NULL, NULL);
+	if (rc != 0) {
+		return rc;
+	}
+	if (dev->msc_ep_in != 0u) {
+		(void)rxhci_control_xfer(hc, slot, 0x02u, USB_REQ_CLEAR_FEATURE, 0u, dev->msc_ep_in, 0u, NULL, NULL);
+	}
+	if (dev->msc_ep_out != 0u) {
+		(void)rxhci_control_xfer(hc, slot, 0x02u, USB_REQ_CLEAR_FEATURE, 0u, dev->msc_ep_out, 0u, NULL, NULL);
+	}
+	return 0;
+}
+
+int
+rxhci_msc_ready_wait(struct rxhci_state *hc, uint8_t slot, uint32_t max_retries)
+{
+	uint32_t tries = (max_retries == 0u) ? 1u : (max_retries > 8u ? 8u : max_retries);
+	for (uint32_t i = 0u; i < tries; i++) {
+		int rc = rxhci_msc_test_unit_ready(hc, slot);
+		if (rc == 0) {
+			return 0;
+		}
+		uint8_t sk = 0u, asc = 0u;
+		if (rxhci_msc_request_sense(hc, slot, &sk, &asc) == 0 && (sk == 0x06u || sk == 0x02u)) {
+			/* Unit Attention (0x06) or Becoming Ready (0x02): retry after brief settle */
+			hc_delay(hc, 2000u);
+			continue;
+		}
+		return rc;
+	}
+	return -EBUSY;
+}
+
+int
+rxhci_msc_read_capacity16(struct rxhci_state *hc, uint8_t slot,
+                          uint64_t *blocks_out, uint32_t *blk_size_out)
+{
+	/* SCSI Service Action In(16): 0x9E / SA 0x10 = READ CAPACITY(16), alloc 32 bytes */
+	uint8_t cdb[16];
+	memset(cdb, 0, sizeof(cdb));
+	cdb[0] = 0x9eu;
+	cdb[1] = 0x10u;
+	cdb[13] = 32u;
+	uint8_t resp[32];
+	memset(resp, 0, sizeof(resp));
+	int rc = msc_bot_cmd(hc, slot, cdb, sizeof(cdb), true, resp, sizeof(resp));
+	if (rc != 0) {
+		return rc;
+	}
+	uint64_t last_lba = get_be64(resp + 0);
+	uint32_t blk_sz = get_be32(resp + 8);
+	if (blk_sz == 0u || (blk_sz & 511u) != 0u || blk_sz > 4096u || last_lba == UINT64_MAX) {
+		return -EIO;
+	}
+	struct rxhci_usb_dev_info *dev = &hc->devs[slot - 1u];
+	dev->msc_blocks = last_lba + 1ULL;
+	dev->msc_block_size = blk_sz;
+	dev->msc_use_16 = true;
+	if (blocks_out != NULL) {
+		*blocks_out = dev->msc_blocks;
+	}
+	if (blk_size_out != NULL) {
+		*blk_size_out = blk_sz;
+	}
+	return 0;
+}
+
+int
 rxhci_msc_read_capacity10(struct rxhci_state *hc, uint8_t slot,
                           uint32_t *blocks_out, uint32_t *blk_size_out)
 {
@@ -1084,14 +1235,31 @@ rxhci_msc_read_capacity10(struct rxhci_state *hc, uint8_t slot,
 	}
 	uint32_t last_lba = get_be32(resp + 0);
 	uint32_t blk_sz = get_be32(resp + 4);
+	if (last_lba == 0xffffffffu) {
+		/* SBC-3 >2 TiB drive: auto-upgrade to READ CAPACITY(16) without 32-bit overflow! */
+		uint64_t blks64 = 0ULL;
+		uint32_t bsz16 = 0u;
+		rc = rxhci_msc_read_capacity16(hc, slot, &blks64, &bsz16);
+		if (rc != 0) {
+			return rc;
+		}
+		if (blocks_out != NULL) {
+			*blocks_out = (blks64 > 0xffffffffULL) ? 0xffffffffu : (uint32_t)blks64;
+		}
+		if (blk_size_out != NULL) {
+			*blk_size_out = bsz16;
+		}
+		return 0;
+	}
 	if (blk_sz == 0u || (blk_sz & 511u) != 0u || blk_sz > 4096u) {
 		return -EIO;
 	}
 	struct rxhci_usb_dev_info *dev = &hc->devs[slot - 1u];
-	dev->msc_blocks = last_lba + 1u;
+	dev->msc_blocks = (uint64_t)last_lba + 1ULL;
 	dev->msc_block_size = blk_sz;
+	dev->msc_use_16 = false;
 	if (blocks_out != NULL) {
-		*blocks_out = dev->msc_blocks;
+		*blocks_out = (uint32_t)dev->msc_blocks;
 	}
 	if (blk_size_out != NULL) {
 		*blk_size_out = blk_sz;
@@ -1112,7 +1280,7 @@ rxhci_msc_read10(struct rxhci_state *hc, uint8_t slot,
 	if (total > buf_cap || total > RXHCI_BOUNCE_BYTES) {
 		return -EINVAL;
 	}
-	if (dev->msc_blocks != 0u && ((uint64_t)lba + (uint64_t)blocks > (uint64_t)dev->msc_blocks)) {
+	if (dev->msc_blocks != 0ULL && ((uint64_t)lba + (uint64_t)blocks > dev->msc_blocks)) {
 		return -EINVAL;
 	}
 	uint8_t cdb[10];
@@ -1125,6 +1293,53 @@ rxhci_msc_read10(struct rxhci_state *hc, uint8_t slot,
 	cdb[7] = (uint8_t)(blocks >> 8);
 	cdb[8] = (uint8_t)(blocks & 0xffu);
 	return msc_bot_cmd(hc, slot, cdb, sizeof(cdb), true, buf, (uint32_t)total);
+}
+
+int
+rxhci_msc_read16(struct rxhci_state *hc, uint8_t slot,
+                 uint64_t lba, uint16_t blocks, void *buf, size_t buf_cap)
+{
+	if (hc == NULL || slot == 0u || slot > RXHCI_MAX_DEV_SLOTS || blocks == 0u || buf == NULL) {
+		return -EINVAL;
+	}
+	struct rxhci_usb_dev_info *dev = &hc->devs[slot - 1u];
+	uint32_t blk_sz = dev->msc_block_size ? dev->msc_block_size : 512u;
+	uint64_t total = (uint64_t)blocks * (uint64_t)blk_sz;
+	if (total > buf_cap || total > RXHCI_BOUNCE_BYTES) {
+		return -EINVAL;
+	}
+	if (dev->msc_blocks != 0ULL && (lba > dev->msc_blocks || (uint64_t)blocks > dev->msc_blocks - lba)) {
+		return -EINVAL;
+	}
+	uint8_t cdb[16];
+	memset(cdb, 0, sizeof(cdb));
+	cdb[0] = 0x88u; /* READ(16) */
+	cdb[2] = (uint8_t)(lba >> 56);
+	cdb[3] = (uint8_t)(lba >> 48);
+	cdb[4] = (uint8_t)(lba >> 40);
+	cdb[5] = (uint8_t)(lba >> 32);
+	cdb[6] = (uint8_t)(lba >> 24);
+	cdb[7] = (uint8_t)(lba >> 16);
+	cdb[8] = (uint8_t)(lba >> 8);
+	cdb[9] = (uint8_t)(lba & 0xffu);
+	cdb[12] = (uint8_t)(blocks >> 8);
+	cdb[13] = (uint8_t)(blocks & 0xffu);
+	return msc_bot_cmd(hc, slot, cdb, sizeof(cdb), true, buf, (uint32_t)total);
+}
+
+int
+rxhci_uac2_select_streaming(struct rxhci_state *hc, uint8_t slot, bool enable)
+{
+	if (hc == NULL || !hc->running || slot == 0u || slot > RXHCI_MAX_DEV_SLOTS) {
+		return -EINVAL;
+	}
+	struct rxhci_usb_dev_info *dev = &hc->devs[slot - 1u];
+	if (!dev->present || !dev->has_uac2 || dev->uac2_as_alt == 0u) {
+		return -ENODEV;
+	}
+	uint16_t alt = enable ? (uint16_t)dev->uac2_as_alt : 0u;
+	return rxhci_control_xfer(hc, slot, 0x01u, USB_REQ_SET_INTERFACE,
+	                          alt, dev->uac2_as_ifnum, 0u, NULL, NULL);
 }
 
 int
@@ -1341,23 +1556,14 @@ rusb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
 static void
 rusb_strategy(struct buf *bp)
 {
-	if (rxhci_msc_slot == 0u || !rxhci_kern.running) {
-		buf_seterror(bp, ENXIO);
-		buf_biodone(bp);
-		return;
-	}
 	if (!(buf_flags(bp) & B_READ)) {
 		buf_seterror(bp, EROFS);
 		buf_biodone(bp);
 		return;
 	}
-	uint32_t bsz = rxhci_kern.devs[rxhci_msc_slot - 1u].msc_block_size;
-	if (bsz == 0u) {
-		bsz = 512u;
-	}
 	uint32_t count = buf_count(bp);
 	daddr64_t blkno = buf_blkno(bp);
-	if (count == 0u || (count % bsz) != 0u || count > RXHCI_BOUNCE_BYTES || blkno < 0) {
+	if (count == 0u || count > RXHCI_BOUNCE_BYTES || blkno < 0) {
 		buf_seterror(bp, EINVAL);
 		buf_biodone(bp);
 		return;
@@ -1369,8 +1575,23 @@ rusb_strategy(struct buf *bp)
 		return;
 	}
 	lck_mtx_lock(&rxhci_lock);
-	int rc = rxhci_msc_read10(&rxhci_kern, rxhci_msc_slot, (uint32_t)blkno,
-	    (uint16_t)(count / bsz), data, count);
+	uint8_t slot = rxhci_msc_slot;
+	int rc;
+	if (slot == 0u || slot > RXHCI_MAX_DEV_SLOTS || !rxhci_kern.running) {
+		rc = -ENXIO;
+	} else {
+		struct rxhci_usb_dev_info *di = &rxhci_kern.devs[slot - 1u];
+		uint32_t bsz = di->msc_block_size ? di->msc_block_size : 512u;
+		if ((count % bsz) != 0u) {
+			rc = -EINVAL;
+		} else if (di->msc_use_16 || (uint64_t)blkno >= 0x100000000ULL) {
+			rc = rxhci_msc_read16(&rxhci_kern, slot, (uint64_t)blkno,
+			    (uint16_t)(count / bsz), data, count);
+		} else {
+			rc = rxhci_msc_read10(&rxhci_kern, slot, (uint32_t)blkno,
+			    (uint16_t)(count / bsz), data, count);
+		}
+	}
 	lck_mtx_unlock(&rxhci_lock);
 	buf_unmap(bp);
 	if (rc != 0) {
@@ -1384,34 +1605,44 @@ rusb_strategy(struct buf *bp)
 static int
 rusb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
 {
-	if (rxhci_msc_slot == 0u) {
+	int err = 0;
+	lck_mtx_lock(&rxhci_lock);
+	uint8_t slot = rxhci_msc_slot;
+	if (slot == 0u || slot > RXHCI_MAX_DEV_SLOTS || !rxhci_kern.running) {
+		lck_mtx_unlock(&rxhci_lock);
 		return ENXIO;
 	}
-	struct rxhci_usb_dev_info *di = &rxhci_kern.devs[rxhci_msc_slot - 1u];
+	struct rxhci_usb_dev_info *di = &rxhci_kern.devs[slot - 1u];
 	uint32_t bsz = di->msc_block_size ? di->msc_block_size : 512u;
 	switch (cmd) {
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)(void *)data = bsz;
-		return 0;
+		break;
 	case DKIOCGETBLOCKCOUNT:
-		*(uint64_t *)(void *)data = (uint64_t)di->msc_blocks;
-		return 0;
+		*(uint64_t *)(void *)data = di->msc_blocks;
+		break;
 	case DKIOCISWRITABLE:
 		*(uint32_t *)(void *)data = rxhci_kern.msc_readonly ? 0u : 1u;
-		return 0;
+		break;
 	default:
-		return ENOTTY;
+		err = ENOTTY;
+		break;
 	}
+	lck_mtx_unlock(&rxhci_lock);
+	return err;
 }
 
 static int
 rusb_psize(__unused dev_t dev)
 {
-	if (rxhci_msc_slot == 0u || !rxhci_kern.running) {
-		return -1;
+	int ret = -1;
+	lck_mtx_lock(&rxhci_lock);
+	if (rxhci_msc_slot != 0u && rxhci_msc_slot <= RXHCI_MAX_DEV_SLOTS && rxhci_kern.running) {
+		uint32_t bsz = rxhci_kern.devs[rxhci_msc_slot - 1u].msc_block_size;
+		ret = (int)(bsz ? bsz : 512u);
 	}
-	uint32_t bsz = rxhci_kern.devs[rxhci_msc_slot - 1u].msc_block_size;
-	return (int)(bsz ? bsz : 512u);
+	lck_mtx_unlock(&rxhci_lock);
+	return ret;
 }
 
 static const struct bdevsw rusb_bdevsw = {
@@ -1475,6 +1706,7 @@ redwood_xhci_kernel_start(void *mmio_va)
 				    p, slot, di->vid, di->pid, di->speed, di->has_msc, di->has_hid, di->has_uac2);
 				if (di->has_msc && rxhci_msc_slot == 0u) {
 					if (rxhci_msc_inquiry(&rxhci_kern, slot) == 0 &&
+					    rxhci_msc_ready_wait(&rxhci_kern, slot, 3u) == 0 &&
 					    rxhci_msc_read_capacity10(&rxhci_kern, slot, NULL, NULL) == 0) {
 						rxhci_msc_slot = slot;
 						register_msc_bdev_once();
@@ -1491,6 +1723,13 @@ int
 redwood_xhci_kernel_stop(void)
 {
 	lck_mtx_lock(&rxhci_lock);
+	if (rxhci_kern.initialized && rxhci_kern.running) {
+		for (uint8_t s = 1u; s <= RXHCI_MAX_DEV_SLOTS; s++) {
+			if (rxhci_kern.devs[s - 1u].present && rxhci_kern.devs[s - 1u].has_uac2) {
+				(void)rxhci_uac2_select_streaming(&rxhci_kern, s, false);
+			}
+		}
+	}
 	rxhci_msc_slot = 0u;
 	int rc = rxhci_kern.initialized ? rxhci_halt(&rxhci_kern) : 0;
 	lck_mtx_unlock(&rxhci_lock);
