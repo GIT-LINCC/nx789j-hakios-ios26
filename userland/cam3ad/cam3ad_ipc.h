@@ -376,9 +376,11 @@ typedef struct {
 	float    wb_b;            /* +0x3c: <=0 => cam3ad live AWB B gain */
 	float    lux_index;       /* +0x40: <=0 => cam3ad live AECXCore last_lux */
 	float    cct;             /* +0x44: <1500 => cam3ad live AWB last_cct */
-	float    led_sensitivity; /* +0x48: flash LED sensitivity (0 if !flash) */
-	uint32_t led_idx;         /* +0x4c: flash LED index */
-	uint32_t reserved[4];     /* +0x50..+0x5f */
+	float    led_sensitivity;  /* +0x48: flash LED sensitivity (0 if !flash) */
+	uint32_t led_idx;          /* +0x4c: flash LED index */
+	uint32_t sensor_id;        /* +0x50: 0 => cam3ad active_sensor_id; 1=OV50E40 Wide, 3=OV50D40 UltraWide */
+	float    bls_digital_gain; /* +0x54: optional CG142 residual digital gain (<=0 => inherit digital_gain) */
+	uint32_t reserved[2];      /* +0x58..+0x5f */
 } cam3ad_render_still_req_t;
 
 typedef struct {
@@ -417,6 +419,8 @@ typedef struct {
 } cam3ad_still_shutdown_resp_t;
 
 _Static_assert(sizeof(cam3ad_render_still_req_t) == 96u, "cam3ad_render_still_req_t must be 96 bytes");
+_Static_assert(offsetof(cam3ad_render_still_req_t, sensor_id) == 0x50u, "sensor_id @+0x50");
+_Static_assert(offsetof(cam3ad_render_still_req_t, bls_digital_gain) == 0x54u, "bls_digital_gain @+0x54");
 _Static_assert(sizeof(cam3ad_render_still_resp_t) == 112u, "cam3ad_render_still_resp_t must be 112 bytes");
 _Static_assert(sizeof(cam3ad_still_shutdown_resp_t) == 16u, "cam3ad_still_shutdown_resp_t must be 16 bytes");
 _Static_assert(sizeof(cam3ad_eval_isp_resp_t) == 1296u, "cam3ad_eval_isp_resp_t must be 1296 bytes");

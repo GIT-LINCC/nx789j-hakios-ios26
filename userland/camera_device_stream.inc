@@ -3903,8 +3903,11 @@ worker(void *context)
 			s->still_wait_frames = 0u;
 			s->still_af_retried = false;
 		}
+		bool prefer_m4_still = (s->stills_wanted > 0 && !hold_still) &&
+		    isp_spectra_should_prefer_m4_still(&isp, f, s->still_night_wanted,
+		        s->flash_lit || isp.flash_on);
 		bool want_mfnr_burst = !in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
-		    !s->still_redeye_wanted && !s->flash_lit &&
+		    !prefer_m4_still && !s->still_redeye_wanted && !s->flash_lit &&
 		    f->sensor == 1u && f->width == 4096u && f->height == 3072u && f->stride == 5120u &&
 		    (f->bayer & 3u) == 0u && !isp.turned && isp.rotate_deg == 0 && isp.zoom <= 2.55f &&
 		    isp_spectra_mfnr_available();

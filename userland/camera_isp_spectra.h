@@ -511,6 +511,38 @@ void spg4_eval_stock_nr_asf_profile(float eff_iso, float drc_gain, bool is_mfnr,
     struct spg4_nr_asf_profile *out);
 bool spg4_nr_target_applies(const struct spg_nr_target *t, bool filter_stage, uint32_t stage_idx);
 
+/* ---- M4 Smart Scene Routing & Default-Enable Guardrails (Host-Testable Pure-C) ---- */
+#define REDWOOD_M4_DEFAULT_MAX_ISO         640.0f
+#define REDWOOD_M4_DEFAULT_FAIL_THRESHOLD  2u
+
+typedef struct sp_m4_route_input {
+	uint32_t sensor_id;         /* 1=OV50E40 Wide, 3=OV50D40 UltraWide, 0=Macro, 2=Front */
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t bayer;             /* 0=RGGB */
+	bool     turned;
+	int      rotate_deg;
+	float    zoom;
+	float    eff_iso;           /* effective noise ISO */
+	bool     is_night;
+	bool     is_flash;
+	bool     m4_enabled;
+	bool     m4_breaker_tripped;
+	bool     m4_force_all;      /* REDWOOD_M4_FORCE_ALL=1 A/B override */
+	bool     mfnr_available;
+	float    max_iso;           /* <=0 => REDWOOD_M4_DEFAULT_MAX_ISO (640.0f) */
+} sp_m4_route_input_t;
+
+typedef enum sp_m4_route_decision {
+	SP_M4_ROUTE_FALLBACK = 0,   /* SPG3 / GPU / CPU fallback */
+	SP_M4_ROUTE_M4       = 1,   /* M4 Dynamic Stock OFE+IPE680 (~74ms warm) */
+	SP_M4_ROUTE_MFNR     = 2,   /* 5F/8F Hardware MFNR (SPG4) */
+} sp_m4_route_decision_t;
+
+sp_m4_route_decision_t sp_m4_decide_still_route(const sp_m4_route_input_t *in);
+bool sp_m4_breaker_record(uint32_t *consec_fails, bool *tripped, uint32_t threshold, bool ok);
+
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
 /*
  * Phase N4 dual-exposure HDR still render: performs zero-halo Bayer-domain long+short fusion
@@ -522,10 +554,19 @@ bool isp_spectra_render_still_hdr_nv12(const struct isp *isp, const struct redwo
     uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
 /*
- * Return true if M4 Dynamic Stock OFE+IPE680 still pipeline is enabled via runtime toggle
- * (REDWOOD_M4_STILL=1 or /private/var/tmp/redwood_m4_still present & != '0'; default OFF).
+ * Return true if M4 Dynamic Stock OFE+IPE680 still pipeline is enabled (default ON when Stock
+ * vendor libraries are present; instant kill-switch via REDWOOD_M4_STILL=0 or
+ * /private/var/tmp/redwood_m4_off or '0' in /private/var/tmp/redwood_m4_still).
  */
 bool isp_spectra_m4_enabled(void);
+
+/*
+ * Smart scene router: return true when this shutter capture should take the single-frame M4
+ * Dynamic Stock OFE+IPE680 path (~74 ms warm) instead of starting a 5F/8F MFNR burst
+ * (bright/mid-light native 1x OV50E40 with ISO <= max_iso, or UltraWide OV50D40 4096x3072).
+ */
+bool isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_camera_frame *f,
+    bool is_night, bool is_flash);
 
 /*
  * Return true if 5-frame hardware MFNR SPG4 atlas is present and enabled (kill-switch off).

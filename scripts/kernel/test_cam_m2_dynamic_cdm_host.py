@@ -1806,6 +1806,111 @@ test_cdm_substream_prefix_merge_and_canonical_sort(void)
 	printf("  [PASS] #715 CDM prefix-subset merge (36B<->24B) + invalid-tail reject + canonical (hdl,off) sort (0 leaks)\n");
 }
 
+static void
+test_cg142_tintless_and_bayer_abi(void)
+{
+	/* Verify binary-verified CG142 (+0x178/+0x1cc..+0x1eb/+0x22c..+0x238),
+	 * LSC502 Tintless232 (+0x0d0..+0x0e7/+0x8f0..+0x907 & 0x54020 B stats),
+	 * Bayer inverse mapping (libcamxofehwl.so:0x38a58), and OV50D40 SensorMode=0. */
+	assert(sizeof(cam3ad_ofe_hwl_execute_in_t) == 0xc38u);
+	assert(sizeof(cam3ad_ofe_tintless_stats_t) == 0x54020u);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessAwbGains)           == 0x00d0u);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessAwbScale)           == 0x00dcu);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, dynamicBlackLevelShort)     == 0x01ccu);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, dynamicBlackLevelLong)      == 0x01dcu);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawBoostMode)           == 0x022cu);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawSensitivityBoostPct) == 0x0230u);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawDigitalGainF)        == 0x0234u);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawInternalGainF)       == 0x0238u);
+	assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStats)             == 0x08f0u);
+
+	/* Binary-verified inverse of libcamxofehwl.so:0x38a58 & libhwliqinterface2.so:0x750e0 */
+	assert(cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(0u) == 3u); /* RGGB -> FW 0 */
+	assert(cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(1u) == 2u); /* GRBG -> FW 1 */
+	assert(cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(2u) == 0u); /* GBRG -> FW 2 */
+	assert(cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(3u) == 1u); /* BGGR -> FW 3 */
+
+	cam3ad_chi_tuning_mode_param_t tm_wide, tm_uw;
+	cam3ad_m2_init_tuning_mode_for_sensor(1u, &tm_wide);
+	cam3ad_m2_init_tuning_mode_for_sensor(3u, &tm_uw);
+	assert(tm_wide.modes[1].subMode == 1u && tm_wide.modes[2].subMode == 1u);
+	assert(tm_uw.modes[1].subMode   == 0u && tm_uw.modes[2].subMode   == 1u);
+
+	/* Pack 64x48 BG grid -> 0x54020 B Tintless stats */
+	cam3ad_m2_bg_cell_in_t *bg = (cam3ad_m2_bg_cell_in_t *)calloc(CAM3AD_OFE_TINTLESS_GRID_CELLS, sizeof(*bg));
+	cam3ad_ofe_tintless_stats_t *tl = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*tl));
+	assert(bg != NULL && tl != NULL);
+	/* Empty grid must return 0 and clear BG_VALID flag */
+	assert(cam3ad_m2_pack_tintless_stats_from_bg(bg, 16384u, tl) == 0ULL);
+	assert(tl->flags == 0u);
+
+	for (uint32_t i = 0u; i < CAM3AD_OFE_TINTLESS_GRID_CELLS; i++) {
+		bg[i].r_sum     = 2000u + (i & 0xffu);
+		bg[i].b_sum     = 1800u + (i & 0x7fu);
+		bg[i].gr_sum    = 3200u + (i & 0x3fu);
+		bg[i].gb_sum    = 3190u + (i & 0x3fu);
+		bg[i].valid_cnt = 16u;
+		bg[i].sat_cnt   = (i == 100u) ? 4u : 0u;
+	}
+	uint64_t h1 = cam3ad_m2_pack_tintless_stats_from_bg(bg, 16384u, tl);
+	assert(h1 != 0ULL && tl->flags == CAM3AD_OFE_TINTLESS_FLAG_BG_VALID);
+	assert(tl->satLimitR == 16384u && tl->satLimitB == 16384u &&
+	       tl->satLimitGr == 16384u && tl->satLimitGb == 16384u);
+	assert(tl->cells[0].nonSat.rSum == 2000ULL && tl->cells[0].nonSat.rCount == 16u);
+	assert(tl->cells[100].sat.rCount == 4u && tl->cells[100].sat.rSum == 4ULL * 16383ULL);
+	bg[42].r_sum += 1u;
+	uint64_t h2 = cam3ad_m2_pack_tintless_stats_from_bg(bg, 16384u, tl);
+	assert(h2 != 0ULL && h2 != h1);
+
+	/* Verify decoupled CG142 blsDigitalGain + postRaw* + dynamicBL + pTintlessStats in OFEExecuteIn */
+	cam3ad_m2_scene_cfg_t sc;
+	cam3ad_m2_scene_slotb_seq69(&sc);
+	assert(sc.digital_gain == 1.0f);
+	assert(sc.bls_digital_gain > 1.006f && sc.bls_digital_gain < 1.007f);
+	sc.post_raw_boost_mode = 3u;
+	sc.post_raw_sensitivity_boost_pct = 105;
+	sc.post_raw_digital_gain = 1.05f;
+	sc.post_raw_internal_gain = 1.02f;
+	sc.has_dynamic_black_level = true;
+	sc.dynamic_black_level[0] = 64.0f;
+	sc.dynamic_black_level[1] = 64.5f;
+	sc.dynamic_black_level[2] = 64.25f;
+	sc.dynamic_black_level[3] = 64.0f;
+	sc.p_tintless_stats = tl;
+	sc.tintless_hash = h2;
+
+	cam3ad_ofe_sensor_mode_t sm;
+	memset(&sm, 0, sizeof(sm));
+	sm.sensorPixelFormat = 3u;
+	sm.width = 4096u; sm.height = 3072u;
+	sm.cropRight = 4095u; sm.cropBottom = 3071u;
+	sm.rawBitWidth = 10u;
+	cam3ad_camx_image_format_t fmt0;
+	assert(cam3ad_m2_init_image_format_fallback(&fmt0, 4096u, 3072u, CAM3AD_CAMX_FMT_MIPI_RAW10) == 0);
+	int32_t fence = 1;
+	void *dummy_buf = (void *)(uintptr_t)0x12340000ULL;
+	cam3ad_ofe_exec_port_t in_io[1] = { { CAM3AD_OFE_IN_PORT_RAW, 0u, dummy_buf, NULL } };
+	cam3ad_ofe_exec_out_port_t out_io[1] = { { CAM3AD_OFE_OUT_PORT_VIDEO_FULL, 0u, &dummy_buf, &fence, 1u, 0u } };
+	cam3ad_m2_ofe_exec_scratch_t *scr = (cam3ad_m2_ofe_exec_scratch_t *)calloc(1u, sizeof(*scr));
+	cam3ad_ofe_hwl_execute_in_t *ein = (cam3ad_ofe_hwl_execute_in_t *)calloc(1u, sizeof(*ein));
+	assert(scr != NULL && ein != NULL);
+	assert(cam3ad_m2_build_ofe_execute_in(&sc, &tm_wide, (void *)(uintptr_t)0x55550000ULL,
+	    &sm, &fmt0, in_io, 1u, out_io, 1u, scr, ein) == 0);
+	assert(ein->digitalGain == 1.0f && ein->drcOrDigitalGain == 1.0f);
+	assert(ein->blsDigitalGain == sc.bls_digital_gain);
+	assert(ein->postRawBoostMode == 3u && ein->postRawSensitivityBoostPct == 105);
+	assert(ein->postRawDigitalGainF == 1.05f && ein->postRawInternalGainF == 1.02f);
+	assert(ein->dynamicBlackLevelShort[1] == 64.5f && ein->dynamicBlackLevelLong[2] == 64.25f);
+	assert(ein->pTintlessStats == tl);
+	assert(ein->tintlessAwbGains[0] == sc.awb_gain_r && ein->tintlessAwbScale[1] == 1.0f);
+
+	free(ein);
+	free(scr);
+	free(tl);
+	free(bg);
+	printf("  [PASS] #809 CG142 (+0x178/+0x1cc/+0x22c..+0x238) + LSC502 Tintless232 (0x54020 B) + Bayer/UW ABI\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1818,6 +1923,7 @@ main(int argc, char **argv)
 	test_indirect_cdm_substream_capture_and_dump(argv[2]);
 	test_stock_icp_opcode_and_33stream_ipe_regression();
 	test_cdm_substream_prefix_merge_and_canonical_sort();
+	test_cg142_tintless_and_bayer_abi();
 	printf("ALL_CAM_M2_DYNAMIC_CDM_C_TESTS_PASS\n");
 	return 0;
 }
@@ -1895,7 +2001,9 @@ def gate1_hygiene_and_anti_shadowing(repo: Path) -> None:
     assert r'\"cdm_streams\": [' in m2_c and r'\"dmi_luts\": [' in m2_c and r'\"clk_bw\":' in m2_c, "m2_cdm_manifest.json must export indirect cdm_streams, dmi_luts, and clk_bw"
     assert "arena->tuning.isTuningValid = 1u;" in m2_c, "IPETuningData+0x00 must set isTuningValid=1"
     assert "arena->tuning.pTuningModeData = &arena->tuning_mode_storage;" in m2_c, "IPETuningData+0x08 must point OUTSIDE IPETuningData (fixes +0x30/+0x38 clobber @ 0x125768!)"
-    assert "out->blsDigitalGain        = dig_gain;" in m2_c, "OFEExecuteIn+0x178 blsDigitalGain must be populated (fixes CG142 0x00d270/74=0!)"
+    assert "out->blsDigitalGain        = bls_dig_gain;" in m2_c, "OFEExecuteIn+0x178 blsDigitalGain must be populated (decoupled CG142 gain!)"
+    assert "cam3ad_m2_pack_tintless_stats_from_bg" in m2_c and "cam3ad_ofe_tintless_stats_t" in spec_h, "LSC502 Tintless232 0x54020 B ABI & packer missing"
+    assert "cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer" in m2_c and "postRawSensitivityBoostPct" in spec_h, "Bayer inverse table & CG142 postRaw fields missing"
     assert "out->isAutoWBCCMode        = 1u;" in m2_c, "OFEExecuteIn+0x204 isAutoWBCCMode must be 1u (fixes WB14 0x00d868/6c/70=0!)"
     assert "out->luxIndex              = lux_val;" in m2_c and "out->drcGainDark           = ofe_drc_dark;" in m2_c and "out->scaleRatioWB          = 1.0f;" in m2_c, "OFEExecuteIn SWTMC fields (+0xb8/+0xc0/+0xc8/+0xcc/+0x1b4) must be populated for GTM133/LTM203"
     assert "CAM3AD_IPE_ICA_VERSION_43" in m2_c and "CAM3AD_IPE_ICA_VERSION_43" in ipe_h, "pIQModuleICAData+0x00 must set ICA version 43 (0x2b, fixes Invalid ICA Version 0!)"

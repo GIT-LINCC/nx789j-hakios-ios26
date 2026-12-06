@@ -3294,6 +3294,72 @@ spg4_nr_target_applies(const struct spg_nr_target *t, bool filter_stage, uint32_
 	return true;
 }
 
+sp_m4_route_decision_t
+sp_m4_decide_still_route(const sp_m4_route_input_t *in)
+{
+	if (in == NULL) {
+		return SP_M4_ROUTE_FALLBACK;
+	}
+	const bool geom_ok = (in->width == 4096u && in->height == 3072u &&
+	    in->stride == 5120u && (in->bayer & 3u) == 0u &&
+	    !in->turned && in->rotate_deg == 0);
+	const bool zoom_1x = (!isfinite(in->zoom) || in->zoom <= 1.01f);
+	const bool zoom_mfnr = (!isfinite(in->zoom) || in->zoom <= 2.55f);
+	const bool m4_sensor_ok = (in->sensor_id == 1u || in->sensor_id == 3u);
+	const bool m4_can_run = in->m4_enabled && !in->m4_breaker_tripped &&
+	    m4_sensor_ok && geom_ok && zoom_1x;
+
+	if (in->sensor_id == 3u) {
+		/* UltraWide OV50D40 4096x3072: SPG4 MFNR is OV50E40-only, so route native 1x UW
+		 * straight to M4 Dynamic Stock OFE+IPE680 (with fail-closed GPU/CPU fallback). */
+		return m4_can_run ? SP_M4_ROUTE_M4 : SP_M4_ROUTE_FALLBACK;
+	}
+	if (in->sensor_id != 1u) {
+		return SP_M4_ROUTE_FALLBACK;
+	}
+
+	const bool mfnr_can_run = in->mfnr_available && geom_ok && zoom_mfnr && !in->is_flash;
+	if (m4_can_run && in->m4_force_all) {
+		return SP_M4_ROUTE_M4;
+	}
+	const float max_iso = (isfinite(in->max_iso) && in->max_iso > 0.0f)
+	    ? in->max_iso : REDWOOD_M4_DEFAULT_MAX_ISO;
+	const bool m4_sweet_spot = !in->is_night && !in->is_flash &&
+	    (!isfinite(in->eff_iso) || in->eff_iso <= max_iso);
+	if (m4_can_run && m4_sweet_spot) {
+		return SP_M4_ROUTE_M4;
+	}
+	if (mfnr_can_run) {
+		return SP_M4_ROUTE_MFNR;
+	}
+	if (m4_can_run) {
+		return SP_M4_ROUTE_M4;
+	}
+	return SP_M4_ROUTE_FALLBACK;
+}
+
+bool
+sp_m4_breaker_record(uint32_t *consec_fails, bool *tripped, uint32_t threshold, bool ok)
+{
+	if (consec_fails == NULL || tripped == NULL) {
+		return false;
+	}
+	const uint32_t lim = (threshold > 0u) ? threshold : REDWOOD_M4_DEFAULT_FAIL_THRESHOLD;
+	if (ok) {
+		*consec_fails = 0u;
+		return false;
+	}
+	if (*consec_fails < 0xffffffffu) {
+		(*consec_fails)++;
+	}
+	bool newly_tripped = false;
+	if (!*tripped && *consec_fails >= lim) {
+		*tripped = true;
+		newly_tripped = true;
+	}
+	return newly_tripped;
+}
+
 /* ---- Live iOS /dev/redwood-spectra Execution Engine ----------------------------------------- */
 
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
@@ -3400,10 +3466,29 @@ sp_resolve_spg4_path(void)
 	return NULL;
 }
 
+static bool
+sp_m4_stock_assets_present(void)
+{
+	if (access("/private/var/hakios/cam3a/libcamxofehwl.so", R_OK) == 0 &&
+	    access("/private/var/hakios/cam3a/libcamxhwlipedriver.so", R_OK) == 0) {
+		return true;
+	}
+	if (access("/private/var/tmp/cam3a/libcamxofehwl.so", R_OK) == 0 &&
+	    access("/private/var/tmp/cam3a/libcamxhwlipedriver.so", R_OK) == 0) {
+		return true;
+	}
+	return false;
+}
+
 bool
 isp_spectra_m4_enabled(void)
 {
 	if (spectra_isp_kill_switch_off()) {
+		return false;
+	}
+	/* Instant zero-reboot kill-switch file: `touch /private/var/tmp/redwood_m4_off` */
+	struct stat off_st;
+	if (stat("/private/var/tmp/redwood_m4_off", &off_st) == 0) {
 		return false;
 	}
 	const char *env = getenv("REDWOOD_M4_STILL");
@@ -3415,16 +3500,32 @@ isp_spectra_m4_enabled(void)
 		char b[8] = { 0 };
 		ssize_t n = read(kfd, b, sizeof(b) - 1);
 		close(kfd);
-		/* Empty file (`touch /private/var/tmp/redwood_m4_still`) or non-'0' content enables M4 */
+		/* Empty file (`touch /private/var/tmp/redwood_m4_still`) or non-'0' content enables M4;
+		 * writing '0' disables M4 immediately without reboot. */
 		return (n <= 0 || b[0] != '0');
 	}
-	return false;
+	/* Default ON when genuine Stock OFE+IPE680 vendor libraries are deployed (fail-closed if absent). */
+	return sp_m4_stock_assets_present();
+}
+
+static float
+sp_m4_max_iso(void)
+{
+	const char *env = getenv("REDWOOD_M4_MAX_ISO");
+	if (env != NULL && env[0] != '\0') {
+		char *endp = NULL;
+		float v = strtof(env, &endp);
+		if (endp != env && isfinite(v) && v >= 50.0f && v <= 25600.0f) {
+			return v;
+		}
+	}
+	return REDWOOD_M4_DEFAULT_MAX_ISO;
 }
 
 static bool
-isp_spectra_m4_keep_mfnr(void)
+sp_m4_force_all(void)
 {
-	const char *env = getenv("REDWOOD_M4_KEEP_MFNR");
+	const char *env = getenv("REDWOOD_M4_FORCE_ALL");
 	return (env != NULL && env[0] != '\0' && env[0] != '0');
 }
 
@@ -3432,11 +3533,6 @@ bool
 isp_spectra_mfnr_available(void)
 {
 	if (spectra_mfnr_kill_switch_off()) {
-		return false;
-	}
-	/* When runtime M4 Dynamic Stock OFE+IPE680 toggle is ON, route shutter captures to
-	 * isp_spectra_render_still_nv12() -> M4 unless REDWOOD_M4_KEEP_MFNR=1 is explicitly set. */
-	if (isp_spectra_m4_enabled() && !isp_spectra_m4_keep_mfnr()) {
 		return false;
 	}
 	pthread_mutex_lock(&g_sp.lock);
@@ -4111,7 +4207,52 @@ static pthread_mutex_t g_swreg_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cam3ad_client g_swreg_cli;
 static bool g_swreg_cli_inited = false;
 static bool g_m4_still_active = false;
+static uint32_t g_m4_consec_fails = 0u;
+static bool g_m4_breaker_tripped = false;
+static bool g_m4_uw_tuning_missing = false;
 static uint64_t g_swreg_seq = 0ULL;
+
+bool
+isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_camera_frame *f,
+    bool is_night, bool is_flash)
+{
+	if (isp == NULL || f == NULL || !isp_spectra_m4_enabled()) {
+		return false;
+	}
+	pthread_mutex_lock(&g_swreg_lock);
+	bool breaker = g_m4_breaker_tripped;
+	bool uw_miss = g_m4_uw_tuning_missing;
+	pthread_mutex_unlock(&g_swreg_lock);
+	if (breaker || (f->sensor == 3u && uw_miss)) {
+		return false;
+	}
+	float sensor_gain = (f->gain_unity > 0u && f->gain > 0u)
+	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	if (want_drc > 1.80f) want_drc = 1.80f;
+	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
+
+	sp_m4_route_input_t rin;
+	memset(&rin, 0, sizeof(rin));
+	rin.sensor_id          = f->sensor;
+	rin.width              = f->width;
+	rin.height             = f->height;
+	rin.stride             = f->stride;
+	rin.bayer              = f->bayer & 3u;
+	rin.turned             = isp->turned;
+	rin.rotate_deg         = isp->rotate_deg;
+	rin.zoom               = isp->zoom;
+	rin.eff_iso            = eff_iso;
+	rin.is_night           = is_night;
+	rin.is_flash           = is_flash;
+	rin.m4_enabled         = true;
+	rin.m4_breaker_tripped = false;
+	rin.m4_force_all       = sp_m4_force_all();
+	rin.mfnr_available     = isp_spectra_mfnr_available();
+	rin.max_iso            = sp_m4_max_iso();
+	return (sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+}
 
 static void
 sp_shutdown_m4_still_if_active(void)
@@ -4157,6 +4298,7 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	req.stride       = f->stride;
 	req.raw_bytes    = f->stride * f->height;
 	req.bayer        = f->bayer & 3u;
+	req.sensor_id    = f->sensor;
 	req.sensor_gain  = sensor_gain;
 	req.digital_gain = dig;
 	req.drc_gain     = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 0.0f;
@@ -4210,11 +4352,32 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 		g_m4_still_active = false;
 		ok = false;
 	}
+	bool newly_tripped = false;
+	uint32_t fails_after = 0u;
+	bool uw_miss_now = false;
+	if (ok) {
+		(void)sp_m4_breaker_record(&g_m4_consec_fails, &g_m4_breaker_tripped,
+		    REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, true);
+	} else if (f->sensor == 3u && resp.status == -6) {
+		/* UltraWide OV50D40 tuning .bin absent on device: fail-closed for UW without
+		 * tripping the main Wide OV50E40 M4 circuit breaker. */
+		g_m4_uw_tuning_missing = true;
+		uw_miss_now = true;
+	} else {
+		newly_tripped = sp_m4_breaker_record(&g_m4_consec_fails, &g_m4_breaker_tripped,
+		    REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, false);
+		fails_after = g_m4_consec_fails;
+	}
 	pthread_mutex_unlock(&g_swreg_lock);
 
 	if (!ok) {
-		redwood_camera_say("spectra-m4: fallback to legacy SPG3 (status=%d err=%#x/%#x fsr=%#x pf=%#x)",
-		    resp.status, resp.ofe_err, resp.ipe_err, resp.smmu_fsr, resp.pfault_info);
+		if (uw_miss_now) {
+			redwood_camera_say("spectra-m4: UltraWide sid=3 tuning absent (status=-6); using GPU/CPU fallback");
+		} else {
+			redwood_camera_say("spectra-m4: sid=%u fallback to legacy ISP (status=%d err=%#x/%#x fsr=%#x pf=%#x fails=%u%s)",
+			    f->sensor, resp.status, resp.ofe_err, resp.ipe_err, resp.smmu_fsr, resp.pfault_info,
+			    fails_after, newly_tripped ? " BREAKER_TRIPPED" : "");
+		}
 		return false;
 	}
 
@@ -4222,8 +4385,8 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra-m4: Dynamic Stock OFE+IPE680 shot #%u %ux%u OK in %.1f ms (warm=%u OFE=%.1fms IPE=%.1fms ipc=%.1fms, 3a[lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f], hw_bufs=%u rss=%uKB)",
-	    resp.shot_seq, width, height, total_ms, resp.warm_reused,
+	redwood_camera_say("spectra-m4: Dynamic Stock OFE+IPE680 shot #%u sid=%u %ux%u OK in %.1f ms (warm=%u OFE=%.1fms IPE=%.1fms ipc=%.1fms, 3a[lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f], hw_bufs=%u rss=%uKB)",
+	    resp.shot_seq, f->sensor, width, height, total_ms, resp.warm_reused,
 	    (double)resp.ofe_rtt_us / 1000.0, (double)resp.ipe_rtt_us / 1000.0,
 	    (double)resp.total_us / 1000.0,
 	    resp.used_lux, resp.used_cct, resp.used_gain, resp.used_drc,
@@ -4716,8 +4879,14 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	if (spectra_isp_kill_switch_off()) {
 		return false;
 	}
-	/* Target OV50E40 Rear Wide 12MP native RGGB MIPI_RAW10 full-FOV still capture. */
-	if (f->sensor != 1u || f->width != 4096u || f->height != 3072u ||
+	/* Non-Spectra sensors (Front UDC OV16A1Q sid=2, Macro OV02F10 sid=0): tear down any
+	 * lingering M4 /dev/redwood-spectra handle so titan_top_gdsc stays clean and use GPU/CPU. */
+	if (f->sensor != 1u && f->sensor != 3u) {
+		sp_shutdown_m4_still_if_active();
+		return false;
+	}
+	/* Target 12MP native RGGB MIPI_RAW10 full-FOV still capture (OV50E40 Wide sid=1 & OV50D40 UW sid=3). */
+	if (f->width != 4096u || f->height != 3072u ||
 	    f->stride != 5120u || (f->bayer & 3u) != 0u) {
 		return false;
 	}
@@ -4736,13 +4905,24 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	}
 	uint64_t t0 = mach_absolute_time();
 
-	/* M4 Phase 2 Dynamic Stock OFE+IPE680 production still path (runtime toggle, default OFF; 1x native FOV).
-	 * On any error, >1x zoom, or when toggled OFF, falls back transparently to legacy SPG3 / GPU / CPU! */
-	if (isp_spectra_m4_enabled() && (!isfinite(isp->zoom) || isp->zoom <= 1.01f)) {
+	pthread_mutex_lock(&g_swreg_lock);
+	bool m4_breaker = g_m4_breaker_tripped;
+	bool m4_uw_miss = g_m4_uw_tuning_missing;
+	pthread_mutex_unlock(&g_swreg_lock);
+
+	/* M4 Dynamic Stock OFE+IPE680 production still path (default ON with smart routing,
+	 * circuit breaker & instant kill-switch; native 1x FOV on OV50E40 Wide & OV50D40 UltraWide). */
+	if (isp_spectra_m4_enabled() && !m4_breaker &&
+	    !(f->sensor == 3u && m4_uw_miss) &&
+	    (!isfinite(isp->zoom) || isp->zoom <= 1.01f)) {
 		if (sp_render_still_m4_via_cam3ad(isp, f, raw, y, y_stride, uv, uv_stride,
 		    width, height, video_range, t0, tb, spectra_ms_out)) {
 			return true;
 		}
+	}
+	/* Legacy SPG3 golden blob is OV50E40-only: never feed OV50D40 UltraWide RAW into OV50E40 SPG3! */
+	if (f->sensor != 1u) {
+		return false;
 	}
 	/* Ensure cam3ad releases /dev/redwood-spectra before legacy SPG3 opens it (hot A/B safe). */
 	sp_shutdown_m4_still_if_active();
@@ -4998,6 +5178,9 @@ isp_spectra_shutdown(void)
 	pthread_mutex_unlock(&g_sp.lock);
 
 	pthread_mutex_lock(&g_swreg_lock);
+	g_m4_consec_fails = 0u;
+	g_m4_breaker_tripped = false;
+	g_m4_uw_tuning_missing = false;
 	if (g_swreg_cli_inited) {
 		cam3ad_client_close(&g_swreg_cli);
 		g_swreg_cli_inited = false;

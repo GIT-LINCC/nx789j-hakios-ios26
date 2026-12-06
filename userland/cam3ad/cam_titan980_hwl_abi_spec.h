@@ -309,6 +309,54 @@ _Static_assert(offsetof(cam3ad_ofe_geolib_in_port_t, pImageFormat) == 0x08u, "pI
 _Static_assert(offsetof(cam3ad_ofe_geolib_in_port_t, pImageBuffer) == 0x20u, "pImageBuffer @+0x20");
 _Static_assert(offsetof(cam3ad_ofe_geolib_in_port_t, isEnabled)    == 0x28u, "isEnabled @+0x28");
 
+/* Binary-verified LSC502 Tintless232 64x48 Bayer Grid stats payload (0x54020 B = 344,096 B).
+ * Verified across:
+ *   - libcamxofehwl.so:0x9eb80..0x9ebe0 (OFEHWLLSC502 reads OFEExecuteIn+0x8f0 pTintlessStats)
+ *   - libhwliqinterface2.so:0x23d908..0x23d930 (satLimit @+0x0c..+0x18) & 0x23e1b4 (memcpy 0x54020 B)
+ *   - libcamxtintlessalgo.so:0xab98..0xadc4 (flags bit 1 @+0x00, 3072 cells x 2 banks x 56 B @+0x20) */
+#define CAM3AD_OFE_TINTLESS_GRID_COLS      64u
+#define CAM3AD_OFE_TINTLESS_GRID_ROWS      48u
+#define CAM3AD_OFE_TINTLESS_GRID_CELLS     (CAM3AD_OFE_TINTLESS_GRID_COLS * CAM3AD_OFE_TINTLESS_GRID_ROWS)
+#define CAM3AD_OFE_TINTLESS_FLAG_BG_VALID  0x02u
+
+typedef struct cam3ad_ofe_tintless_bg_bank {
+	uint64_t reserved00; /* +0x00 (x9 = cell_base + 0x28 -> rSum @ bank+0x08) */
+	uint64_t rSum;       /* +0x08 */
+	uint64_t bSum;       /* +0x10 */
+	uint64_t grSum;      /* +0x18 */
+	uint64_t gbSum;      /* +0x20 */
+	uint64_t reserved28; /* +0x28 */
+	uint16_t rCount;     /* +0x30 */
+	uint16_t bCount;     /* +0x32 */
+	uint16_t grCount;    /* +0x34 */
+	uint16_t gbCount;    /* +0x36 */
+} cam3ad_ofe_tintless_bg_bank_t;
+
+typedef struct cam3ad_ofe_tintless_bg_cell {
+	cam3ad_ofe_tintless_bg_bank_t nonSat; /* +0x00..+0x37 (56 B) */
+	cam3ad_ofe_tintless_bg_bank_t sat;    /* +0x38..+0x6f (56 B) */
+} cam3ad_ofe_tintless_bg_cell_t;
+
+typedef struct cam3ad_ofe_tintless_stats {
+	uint8_t                       flags;      /* +0x00: bit 1 (0x02) = valid BG stats */
+	uint8_t                       pad01[11];  /* +0x01..+0x0b */
+	uint32_t                      satLimitR;  /* +0x0c: e.g. 16384u (uqsub 1 -> 16383) */
+	uint32_t                      satLimitB;  /* +0x10 */
+	uint32_t                      satLimitGr; /* +0x14 */
+	uint32_t                      satLimitGb; /* +0x18 */
+	uint32_t                      pad1c;      /* +0x1c */
+	cam3ad_ofe_tintless_bg_cell_t cells[CAM3AD_OFE_TINTLESS_GRID_CELLS]; /* +0x20..+0x5401f */
+} cam3ad_ofe_tintless_stats_t;
+
+_Static_assert(sizeof(cam3ad_ofe_tintless_bg_bank_t) == 0x38u,    "Tintless BG bank must be 56 B (0x38)");
+_Static_assert(sizeof(cam3ad_ofe_tintless_bg_cell_t) == 0x70u,    "Tintless BG cell must be 112 B (0x70)");
+_Static_assert(sizeof(cam3ad_ofe_tintless_stats_t)   == 0x54020u, "Tintless stats must be 344,096 B (0x54020)");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, rSum)   == 0x08u, "rSum @+0x08");
+_Static_assert(offsetof(cam3ad_ofe_tintless_bg_bank_t, rCount) == 0x30u, "rCount @+0x30");
+_Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, flags)     == 0x00u, "flags @+0x00");
+_Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, satLimitR) == 0x0cu, "satLimitR @+0x0c");
+_Static_assert(offsetof(cam3ad_ofe_tintless_stats_t, cells)     == 0x20u, "cells @+0x20");
+
 typedef struct cam3ad_ofe_hwl_execute_in {
 	uint32_t                              isRealTime;           /* +0x0000 */
 	uint32_t                              isMultiCamera;        /* +0x0004 (Node::IsMultiCamera()) */
@@ -358,7 +406,11 @@ typedef struct cam3ad_ofe_hwl_execute_in {
 	float                                 lscDrcGain;           /* +0x00c4 (LSC502 @ 0x9ebf8) */
 	float                                 drcGain;              /* +0x00c8 (SWTMC ldp s3,s4 @ 0xa6494) */
 	float                                 drcGainDark;          /* +0x00cc (SWTMC ldp s3,s4 @ 0xa6494) */
-	uint8_t                               reserved00d0[0x30];   /* +0x00d0..+0x00ff */
+	/* Binary-verified @ camxofelsc502.cpp (libcamxofehwl.so:0x9eb80..0x9ebdc):
+	 * LSC502 Tintless232 AWB gain & scale pairs copied when pTintlessStats != NULL. */
+	float                                 tintlessAwbGains[3];  /* +0x00d0..+0x00db (R/G/B) */
+	float                                 tintlessAwbScale[3];  /* +0x00dc..+0x00e7 (R/G/B scale) */
+	uint8_t                               reserved00e8[0x18];   /* +0x00e8..+0x00ff */
 	/* Binary-verified @ lsc502 (0x9eee0..0x9ef3c), wb14 (0xa7fa8..0xa820c) & OFENode (0xac90c0..0xac9ccc): */
 	float                                 digitalGain;          /* +0x0100 (>= 1.0f; lsc502 & wb14 predictive gain) */
 	uint8_t                               reserved0104[0x64];   /* +0x0104..+0x0167 */
@@ -391,14 +443,28 @@ typedef struct cam3ad_ofe_hwl_execute_in {
 	float                                 satZoomScale;         /* +0x01c0 (written @ 0xac1138) */
 	uint32_t                              longResidualOffset;   /* +0x01c4 (BLS131 pass 0x15 @ 0x8d694) */
 	uint32_t                              shortResidualOffset;  /* +0x01c8 (BLS131 pass 0x11 @ 0x8d65c) */
-	uint8_t                               reserved01cc[0x34];   /* +0x01cc..+0x01ff */
+	/* Binary-verified @ camxofecg142.cpp (libcamxofehwl.so:0x8f8fc..0x8f95c):
+	 * Optional per-channel dynamic black level override (0 => use Chromatix static BL). */
+	float                                 dynamicBlackLevelShort[4]; /* +0x01cc..+0x01db */
+	float                                 dynamicBlackLevelLong[4];  /* +0x01dc..+0x01eb */
+	uint8_t                               reserved01ec[0x14];        /* +0x01ec..+0x01ff */
 	/* Binary-verified #666 @ camxofewb14.cpp (0xa8168..0xa81b8 & 0xa7f88..0xa7f94) & cc131 (0x8e658..0x8e68c):
 	 * When isAutoWBCCMode (+0x204) == 0 && +0x2c8 == 0, WB14 enters manual mode (3) and loads
 	 * zeroed wbManualGainG/B/R (+0x2b8/+0x2c0/+0x2b4), zeroing 0x00d868/0x00d86c/0x00d870!
 	 * Setting isAutoWBCCMode=1, ccManualMode=0, wbManualMode=0 unlocks Auto AWB + Auto CC131! */
 	uint32_t                              ccManualMode;         /* +0x0200 (0u = Auto CC131 @ 0x8e68c) */
 	uint8_t                               isAutoWBCCMode;       /* +0x0204 (1u = Auto WB14/CC131 @ 0xa8168 & 0x8e658) */
-	uint8_t                               reserved0205[0xab];   /* +0x0205..+0x02af */
+	uint8_t                               reserved0205[0x27];   /* +0x0205..+0x022b */
+	/* Binary-verified @ camxofecg142.cpp (libcamxofehwl.so:0x8f100..0x8f1fc & 0x8fa7c..0x8faa8):
+	 *   +0x022c postRawBoostMode: 3 -> override blsDigitalGain with postRawDigitalGainF (+0x0234)
+	 *   +0x0230 postRawSensitivityBoostPct: >= 1 -> override blsDigitalGain = pct / 100.0f
+	 *   +0x0234 postRawDigitalGainF: float gain override when postRawBoostMode == 3
+	 *   +0x0238 postRawInternalGainF: float internal post-raw gain (* 100 -> CG142 internal +0x28) */
+	uint32_t                              postRawBoostMode;          /* +0x022c */
+	int32_t                               postRawSensitivityBoostPct;/* +0x0230 */
+	float                                 postRawDigitalGainF;       /* +0x0234 */
+	float                                 postRawInternalGainF;      /* +0x0238 */
+	uint8_t                               reserved023c[0x74];        /* +0x023c..+0x02af */
 	uint32_t                              wbManualMode;         /* +0x02b0 (0u = Auto AWB @ 0xa81b8) */
 	float                                 wbManualGainR;        /* +0x02b4 (manual fallback @ 0xa7f94) */
 	float                                 wbManualGainG;        /* +0x02b8 (manual fallback @ 0xa7f88) */
@@ -408,8 +474,10 @@ typedef struct cam3ad_ofe_hwl_execute_in {
 	uint64_t                              satTransformPtr;      /* +0x08e0 (written @ 0xac1130) */
 	uint32_t                              lscSensorCropValid;   /* +0x08e8 (1u @ 0xacaba0; enters lsc502 @ 0x9f10c) */
 	uint32_t                              pad08ec;              /* +0x08ec..+0x08ef */
-	void                                 *pTintlessStats;       /* +0x08f0 (LSC502 Tintless @ 0x9ebe0; NULL offline) */
-	uint8_t                               reserved08f8[0x40];   /* +0x08f8..+0x0937 */
+	const cam3ad_ofe_tintless_stats_t    *pTintlessStats;       /* +0x08f0 (LSC502 Tintless @ 0x9ebe0; NULL offline) */
+	const cam3ad_ofe_tintless_stats_t    *pTintlessStatsExp1;   /* +0x08f8 (optional HDR exp1) */
+	const cam3ad_ofe_tintless_stats_t    *pTintlessStatsExp2;   /* +0x0900 (optional HDR exp2) */
+	uint8_t                               reserved0908[0x30];   /* +0x0908..+0x0937 */
 	void                                 *pLTMStats;            /* +0x0938 (SWTMC LTM stats @ 0xa6478; NULL offline) */
 	uint32_t                              numExtraConfigs;      /* +0x0940 */
 	uint32_t                              pad0944;              /* +0x0944 */
@@ -481,6 +549,8 @@ _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, prevLuxIndex)              
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, lscDrcGain)                 == 0x00c4u, "lscDrcGain @+0xc4");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, drcGain)                    == 0x00c8u, "drcGain @+0xc8");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, drcGainDark)                == 0x00ccu, "drcGainDark @+0xcc");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessAwbGains)           == 0x00d0u, "tintlessAwbGains @+0xd0");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, tintlessAwbScale)           == 0x00dcu, "tintlessAwbScale @+0xdc");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, digitalGain)                == 0x0100u, "digitalGain @+0x100");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, awbGainG)                   == 0x0168u, "awbGainG @+0x168");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, awbGainB)                   == 0x016cu, "awbGainB @+0x16c");
@@ -499,14 +569,22 @@ _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, drcOrDigitalGain)          
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, satZoomScale)               == 0x01c0u, "satZoomScale @+0x1c0");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, longResidualOffset)         == 0x01c4u, "longResidualOffset @+0x1c4");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, shortResidualOffset)        == 0x01c8u, "shortResidualOffset @+0x1c8");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, dynamicBlackLevelShort)     == 0x01ccu, "dynamicBlackLevelShort @+0x1cc");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, dynamicBlackLevelLong)      == 0x01dcu, "dynamicBlackLevelLong @+0x1dc");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, ccManualMode)               == 0x0200u, "ccManualMode @+0x200");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, isAutoWBCCMode)             == 0x0204u, "isAutoWBCCMode @+0x204");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawBoostMode)           == 0x022cu, "postRawBoostMode @+0x22c");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawSensitivityBoostPct) == 0x0230u, "postRawSensitivityBoostPct @+0x230");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawDigitalGainF)        == 0x0234u, "postRawDigitalGainF @+0x234");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, postRawInternalGainF)       == 0x0238u, "postRawInternalGainF @+0x238");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualMode)               == 0x02b0u, "wbManualMode @+0x2b0");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualGainR)              == 0x02b4u, "wbManualGainR @+0x2b4");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualGainG)              == 0x02b8u, "wbManualGainG @+0x2b8");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, wbManualGainB)              == 0x02c0u, "wbManualGainB @+0x2c0");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, lscSensorCropValid)         == 0x08e8u, "lscSensorCropValid @+0x8e8");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStats)             == 0x08f0u, "pTintlessStats @+0x8f0");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStatsExp1)         == 0x08f8u, "pTintlessStatsExp1 @+0x8f8");
+_Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pTintlessStatsExp2)         == 0x0900u, "pTintlessStatsExp2 @+0x900");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pLTMStats)                  == 0x0938u, "pLTMStats @+0x938");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pSensorMode)                == 0x0950u, "pSensorMode @+0x950");
 _Static_assert(offsetof(cam3ad_ofe_hwl_execute_in_t, pExtraIQ0958)               == 0x0958u, "pExtraIQ0958 @+0x958");

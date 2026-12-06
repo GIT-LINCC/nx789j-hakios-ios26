@@ -75,6 +75,8 @@ cam3ad_m2_scene_default(cam3ad_m2_scene_cfg_t *cfg)
 	cfg->ipe_profile = CAM3AD_IPE_PROFILE_DEFAULT;
 	cfg->fps = 30u;
 	cfg->camera_id = 0u;
+	cfg->sensor_id = 1u;
+	cfg->bayer_order = 0u;
 	cfg->request_id = 1ULL;
 	cfg->mfnr_frame_idx = 0u;
 	cfg->mfnr_total_frames = 1u;
@@ -113,6 +115,10 @@ cam3ad_m2_scene_slotb_seq69(cam3ad_m2_scene_cfg_t *cfg)
 	cfg->drc_gain_dark     = 1.000000f; /* Slot B IPE IQSetupTriggerData L156289 */
 	cfg->ofe_drc_gain_dark = 1.217867f; /* Slot B OFE SWTMC L156208 */
 	cfg->digital_gain      = 1.0f;
+	/* Exact Slot B seq=69 CG142 analog-gain quantization residual (libcamxofehwl.so:0x8ee98 +
+	 * libhwliqinterface2.so:0x1f60c4 -> round(1024 * 16383/(16383-1024) * 1.00616) = 1099),
+	 * decoupled from WB14 digitalGain (1.0f) so WB14 0x00d4d0 stays bit-exact! */
+	cfg->bls_digital_gain  = 1.00616f;
 	cfg->cct               = 4385.0f;
 	cfg->awb_gain_r        = 2.090427f;
 	cfg->awb_gain_g        = 1.000000f;
@@ -252,6 +258,96 @@ cam3ad_m2_init_tuning_mode_default(cam3ad_chi_tuning_mode_param_t *out)
 	out->modes[1].subMode = 1u; /* SensorMode = 1 (4096x3072) */
 	out->modes[2].subMode = 1u; /* Usecase = 1 (Snapshot) */
 	out->modes[3].subMode = 2u; /* Feature1 = 2 (ADRCLuxFaceCap) */
+}
+
+void
+cam3ad_m2_init_tuning_mode_for_sensor(uint32_t sensor_id, cam3ad_chi_tuning_mode_param_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	cam3ad_m2_init_tuning_mode_default(out);
+	/* Stock NX789J OV50D40 UltraWide 4096x3072 uses SensorMode 0 (tbl_id=0),
+	 * while OV50E40 Wide 4096x3072 uses SensorMode 1 (tbl_id=1). */
+	if (sensor_id == 3u) {
+		out->modes[1].subMode = 0u;
+	}
+}
+
+uint32_t
+cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(uint32_t bayer)
+{
+	/* Binary-verified across libcamxofehwl.so:0x38a58 & libhwliqinterface2.so:0x750e0:
+	 *   CamX PixelFormat 0->FW 2 (GBRG), 1->FW 3 (BGGR), 2->FW 1 (GRBG), 3->FW 0 (RGGB).
+	 * Inverse from redwood f->bayer (0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR): */
+	static const uint32_t k_bayer_to_camx_pixfmt[4] = { 3u, 2u, 0u, 1u };
+	return k_bayer_to_camx_pixfmt[bayer & 3u];
+}
+
+static uint64_t
+m2_fnv1a64_bytes(uint64_t h, const void *data, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)data;
+	for (size_t i = 0u; i < len; i++) {
+		h ^= (uint64_t)p[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+uint64_t
+cam3ad_m2_pack_tintless_stats_from_bg(const cam3ad_m2_bg_cell_in_t *cells_3072,
+    uint32_t sat_limit, cam3ad_ofe_tintless_stats_t *out)
+{
+	if (cells_3072 == NULL || out == NULL) {
+		return 0ULL;
+	}
+	memset(out, 0, sizeof(*out));
+	const uint32_t slim = (sat_limit >= 256u && sat_limit <= 65536u) ? sat_limit : 16384u;
+	const uint64_t sat_val = (uint64_t)(slim - 1u);
+	uint64_t total_cnt = 0ULL;
+
+	out->flags      = CAM3AD_OFE_TINTLESS_FLAG_BG_VALID;
+	out->satLimitR  = slim;
+	out->satLimitB  = slim;
+	out->satLimitGr = slim;
+	out->satLimitGb = slim;
+
+	uint64_t h = 14695981039346656037ULL;
+	h = m2_fnv1a64_bytes(h, &slim, sizeof(slim));
+	for (uint32_t i = 0u; i < CAM3AD_OFE_TINTLESS_GRID_CELLS; i++) {
+		const cam3ad_m2_bg_cell_in_t *c = &cells_3072[i];
+		cam3ad_ofe_tintless_bg_cell_t *dst = &out->cells[i];
+		if (c->valid_cnt > 0u) {
+			dst->nonSat.rSum    = (uint64_t)c->r_sum;
+			dst->nonSat.bSum    = (uint64_t)c->b_sum;
+			dst->nonSat.grSum   = (uint64_t)c->gr_sum;
+			dst->nonSat.gbSum   = (uint64_t)c->gb_sum;
+			dst->nonSat.rCount  = c->valid_cnt;
+			dst->nonSat.bCount  = c->valid_cnt;
+			dst->nonSat.grCount = c->valid_cnt;
+			dst->nonSat.gbCount = c->valid_cnt;
+			total_cnt += (uint64_t)c->valid_cnt;
+		}
+		if (c->sat_cnt > 0u) {
+			uint64_t ssum = (uint64_t)c->sat_cnt * sat_val;
+			dst->sat.rSum    = ssum;
+			dst->sat.bSum    = ssum;
+			dst->sat.grSum   = ssum;
+			dst->sat.gbSum   = ssum;
+			dst->sat.rCount  = c->sat_cnt;
+			dst->sat.bCount  = c->sat_cnt;
+			dst->sat.grCount = c->sat_cnt;
+			dst->sat.gbCount = c->sat_cnt;
+			total_cnt += (uint64_t)c->sat_cnt;
+		}
+		h = m2_fnv1a64_bytes(h, c, sizeof(*c));
+	}
+	if (total_cnt == 0ULL) {
+		out->flags = 0u;
+		return 0ULL;
+	}
+	return (h != 0ULL) ? h : 1ULL;
 }
 
 static void
@@ -433,6 +529,8 @@ cam3ad_m2_build_ofe_execute_in(const cam3ad_m2_scene_cfg_t *scene,
 	    ? scene->ofe_drc_gain_dark : 1.0f;
 	float dig_gain = (isfinite(scene->digital_gain) && scene->digital_gain >= 1.0f && scene->digital_gain <= 8.0f)
 	    ? scene->digital_gain : 1.0f;
+	float bls_dig_gain = (isfinite(scene->bls_digital_gain) && scene->bls_digital_gain >= 0.5f && scene->bls_digital_gain <= 16.0f)
+	    ? scene->bls_digital_gain : dig_gain;
 	/* Allow R/B gains down to 0.5x for warm tungsten (2400K-2800K) and deep blue scenes (matching cam3ad_main.c) */
 	float awb_r    = (isfinite(scene->awb_gain_r) && scene->awb_gain_r >= 0.5f && scene->awb_gain_r <= 8.0f)
 	    ? scene->awb_gain_r : 1.8f;
@@ -498,7 +596,7 @@ cam3ad_m2_build_ofe_execute_in(const cam3ad_m2_scene_cfg_t *scene,
 	out->awbGainB              = awb_b;
 	out->awbGainR              = awb_r;
 	out->awbCCT                = cct_val;
-	out->blsDigitalGain        = dig_gain; /* +0x0178: CG142 @ 0x8ee98 (fixes 0x00d270/0x00d274=0!) */
+	out->blsDigitalGain        = bls_dig_gain; /* +0x0178: CG142 @ 0x8ee98 (decoupled from WB14 digitalGain!) */
 	out->sensorCropFullWidth   = w;
 	out->sensorCropFullHeight  = h;
 	out->sensorCropOutWidth    = w;
@@ -516,15 +614,40 @@ cam3ad_m2_build_ofe_execute_in(const cam3ad_m2_scene_cfg_t *scene,
 	out->satZoomScale          = 1.0f;
 	out->longResidualOffset    = 0u;
 	out->shortResidualOffset   = 0u;
+	if (scene->has_dynamic_black_level) {
+		for (int c = 0; c < 4; c++) {
+			float bl = (isfinite(scene->dynamic_black_level[c]) && scene->dynamic_black_level[c] >= 0.0f)
+			    ? scene->dynamic_black_level[c] : 0.0f;
+			out->dynamicBlackLevelShort[c] = bl;
+			out->dynamicBlackLevelLong[c]  = bl;
+		}
+	}
 	out->ccManualMode          = 0u;       /* +0x0200: Auto CC131 (@ 0x8e68c) */
 	out->isAutoWBCCMode        = 1u;       /* +0x0204: Auto WB14/CC131 (@ 0xa8168 & 0x8e658; fixes 0x00d868..70=0!) */
-	out->wbManualMode          = 0u;       /* +0x02b0: Auto AWB (@ 0xa81b8) */
-	out->wbManualGainR         = awb_r;    /* +0x02b4: Manual WB fallback (@ 0xa7f94) */
-	out->wbManualGainG         = awb_g;    /* +0x02b8: Manual WB fallback (@ 0xa7f88) */
-	out->wbManualGainB         = awb_b;    /* +0x02c0: Manual WB fallback (@ 0xa7f90) */
-	out->lscSensorCropValid    = 1u;
-	out->pTintlessStats        = NULL;
-	out->pLTMStats             = NULL;
+	out->postRawBoostMode           = scene->post_raw_boost_mode;
+	out->postRawSensitivityBoostPct = scene->post_raw_sensitivity_boost_pct;
+	out->postRawDigitalGainF        = (isfinite(scene->post_raw_digital_gain) && scene->post_raw_digital_gain > 0.0f)
+	    ? scene->post_raw_digital_gain : 0.0f;
+	out->postRawInternalGainF       = (isfinite(scene->post_raw_internal_gain) && scene->post_raw_internal_gain > 0.0f)
+	    ? scene->post_raw_internal_gain : 0.0f;
+	out->wbManualMode               = 0u;  /* +0x02b0: Auto AWB (@ 0xa81b8) */
+	out->wbManualGainR              = awb_r; /* +0x02b4: Manual WB fallback (@ 0xa7f94) */
+	out->wbManualGainG              = awb_g; /* +0x02b8: Manual WB fallback (@ 0xa7f88) */
+	out->wbManualGainB              = awb_b; /* +0x02c0: Manual WB fallback (@ 0xa7f90) */
+	out->lscSensorCropValid         = 1u;
+	if (scene->p_tintless_stats != NULL &&
+	    (scene->p_tintless_stats->flags & CAM3AD_OFE_TINTLESS_FLAG_BG_VALID) != 0u) {
+		out->tintlessAwbGains[0] = awb_r;
+		out->tintlessAwbGains[1] = awb_g;
+		out->tintlessAwbGains[2] = awb_b;
+		out->tintlessAwbScale[0] = 1.0f;
+		out->tintlessAwbScale[1] = 1.0f;
+		out->tintlessAwbScale[2] = 1.0f;
+		out->pTintlessStats      = scene->p_tintless_stats;
+	} else {
+		out->pTintlessStats      = NULL;
+	}
+	out->pLTMStats                  = NULL;
 	/* Binary-verified @ 0x8de98, 0x8f224, 0x8f6b4, 0x92e74, 0x9f1bc, 0xa5cb4 & 0x9de2c (k=20):
 	 * Unconditionally dereferenced (NO cbz!) by OFE IQ modules for +0x00 Bayer, +0x60 rawBitWidth,
 	 * AND k=20 reads u32 [pSensorMode + 0x888]! Back with 0x900 B zeroed buffer to eliminate stack OOB! */
@@ -2976,6 +3099,18 @@ cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
 		if (params->frame_id > 0ULL) {
 			out_scene->request_id = params->frame_id;
 		}
+		if (params->sensor_id >= 1u && params->sensor_id <= 3u) {
+			out_scene->sensor_id = params->sensor_id;
+		}
+		out_scene->bayer_order = params->bayer_order & 3u;
+		if (m4_finite_in(params->bls_digital_gain, 0.5f, 16.0f)) {
+			out_scene->bls_digital_gain = params->bls_digital_gain;
+		}
+		if (params->p_tintless_stats != NULL &&
+		    (params->p_tintless_stats->flags & CAM3AD_OFE_TINTLESS_FLAG_BG_VALID) != 0u) {
+			out_scene->p_tintless_stats = params->p_tintless_stats;
+			out_scene->tintless_hash    = params->tintless_hash ? params->tintless_hash : 1ULL;
+		}
 	}
 
 	const bool has_3a = (live_3a != NULL && live_3a->valid);
@@ -3132,9 +3267,21 @@ cam3ad_m4_session_close(cam3ad_m4_session_t *sess)
 	memset(sess, 0, sizeof(*sess));
 }
 
+bool
+cam3ad_m4_should_idle_shutdown(bool rt_active, bool has_shm, uint64_t now_us,
+    uint64_t last_activity_us, uint32_t timeout_sec)
+{
+	if ((!rt_active && !has_shm) || timeout_sec == 0u || last_activity_us == 0ULL || now_us < last_activity_us) {
+		return false;
+	}
+	const uint64_t timeout_us = (uint64_t)timeout_sec * 1000000ULL;
+	return (now_us - last_activity_us) >= timeout_us;
+}
+
 int
-cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
-    const cam3ad_m2_hwl_ops_t *ops, uint32_t width, uint32_t height, uint32_t out_format)
+cam3ad_m4_session_open_ex(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
+    const cam3ad_m2_hwl_ops_t *ops, uint32_t width, uint32_t height, uint32_t out_format,
+    uint32_t bayer_order)
 {
 	if (sess == NULL || csl == NULL || ops == NULL ||
 	    ops->ofe_obj == NULL || ops->ofe_finalize == NULL ||
@@ -3163,6 +3310,7 @@ cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
 	sess->width = w;
 	sess->height = h;
 	sess->out_format = disp_fmt;
+	sess->bayer_order = bayer_order & 3u;
 
 	cam3ad_m2_scene_cfg_t init_scene;
 	cam3ad_m2_scene_default(&init_scene);
@@ -3270,7 +3418,7 @@ cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
 
 	/* 4. Configure & acquire OFE (icp1) ONCE */
 	cam3ad_csl_shim_set_default_core(csl, CAM3AD_CSL_CORE_ICP1_OFE);
-	sess->ofe_sensor_mode.sensorPixelFormat = 3u; /* FW BayerOrder 0 (RGGB) */
+	sess->ofe_sensor_mode.sensorPixelFormat = cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(sess->bayer_order);
 	sess->ofe_sensor_mode.width = w;
 	sess->ofe_sensor_mode.height = h;
 	sess->ofe_sensor_mode.cropLeft = 0u;
@@ -3361,6 +3509,13 @@ cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
 	return 0;
 }
 
+int
+cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
+    const cam3ad_m2_hwl_ops_t *ops, uint32_t width, uint32_t height, uint32_t out_format)
+{
+	return cam3ad_m4_session_open_ex(sess, csl, ops, width, height, out_format, 0u);
+}
+
 void
 cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
     const cam3ad_m2_scene_cfg_t *scene,
@@ -3394,20 +3549,43 @@ cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
 	    "ofe_prev_trigger_cur size must match scratch->trigger_prev");
 	memcpy(scratch->trigger_prev, sess->ofe_prev_trigger_cur, sizeof(scratch->trigger_prev));
 
+	const uint32_t cur_sid   = scene->sensor_id ? scene->sensor_id : 1u;
+	const uint32_t cur_bayer = scene->bayer_order & 3u;
 	const bool geom_same = (sess->ofe_prev_width == scene->width &&
 	                        sess->ofe_prev_height == scene->height &&
-	                        sess->ofe_prev_raw_format == scene->raw_format);
+	                        sess->ofe_prev_raw_format == scene->raw_format &&
+	                        sess->ofe_prev_sensor_id == cur_sid &&
+	                        sess->ofe_prev_bayer_order == cur_bayer);
 	const bool do_reconfig = force_reconfig || !geom_same;
 	exec_in->reconfigFlags = do_reconfig ? 1u : 0u;
 
 	const bool tmode_same = (tmode != NULL &&
 	    memcmp(&sess->ofe_prev_tmode, tmode, sizeof(*tmode)) == 0);
+	const bool cur_has_tintless = (exec_in->pTintlessStats != NULL);
+	const uint64_t cur_tl_hash  = cur_has_tintless ? (scene->tintless_hash ? scene->tintless_hash : 1ULL) : 0ULL;
+	bool dyn_bl_changed = (scene->has_dynamic_black_level != sess->ofe_prev_has_dyn_bl);
+	if (!dyn_bl_changed && scene->has_dynamic_black_level) {
+		for (int c = 0; c < 4; c++) {
+			if (fabsf(exec_in->dynamicBlackLevelShort[c] - sess->ofe_prev_dyn_bl[c]) > 1e-4f) {
+				dyn_bl_changed = true;
+				break;
+			}
+		}
+	}
 	const bool scalar_changed =
-	    (fabsf(exec_in->awbGainR     - sess->ofe_prev_awb_r)    > 1e-4f) ||
-	    (fabsf(exec_in->awbGainG     - sess->ofe_prev_awb_g)    > 1e-4f) ||
-	    (fabsf(exec_in->awbGainB     - sess->ofe_prev_awb_b)    > 1e-4f) ||
-	    (fabsf(exec_in->digitalGain  - sess->ofe_prev_dig_gain) > 1e-4f) ||
-	    (fabsf(exec_in->drcGainDark  - sess->ofe_prev_drc_dark) > 1e-4f);
+	    (fabsf(exec_in->awbGainR       - sess->ofe_prev_awb_r)        > 1e-4f) ||
+	    (fabsf(exec_in->awbGainG       - sess->ofe_prev_awb_g)        > 1e-4f) ||
+	    (fabsf(exec_in->awbGainB       - sess->ofe_prev_awb_b)        > 1e-4f) ||
+	    (fabsf(exec_in->digitalGain    - sess->ofe_prev_dig_gain)     > 1e-4f) ||
+	    (fabsf(exec_in->blsDigitalGain - sess->ofe_prev_bls_dig_gain) > 1e-4f) ||
+	    (fabsf(exec_in->drcGainDark    - sess->ofe_prev_drc_dark)     > 1e-4f) ||
+	    (exec_in->postRawBoostMode != sess->ofe_prev_post_raw_mode) ||
+	    (exec_in->postRawSensitivityBoostPct != sess->ofe_prev_post_raw_pct) ||
+	    (fabsf(exec_in->postRawDigitalGainF  - sess->ofe_prev_post_raw_dig) > 1e-4f) ||
+	    (fabsf(exec_in->postRawInternalGainF - sess->ofe_prev_post_raw_int) > 1e-4f) ||
+	    dyn_bl_changed ||
+	    (cur_has_tintless != sess->ofe_prev_has_tintless) ||
+	    (cur_tl_hash != sess->ofe_prev_tintless_hash);
 	const bool do_ftune = force_tuning || do_reconfig || !tmode_same || scalar_changed;
 	exec_in->forceTuningUpdate = do_ftune ? 1u : 0u;
 }
@@ -3426,6 +3604,8 @@ cam3ad_m2_can_ofe_warm_replay(const cam3ad_m4_session_t *sess,
 	const char *reason = "invalid";
 	bool eligible = false;
 
+	const uint32_t cur_sid   = (scene != NULL && scene->sensor_id != 0u) ? scene->sensor_id : 1u;
+	const uint32_t cur_bayer = (scene != NULL) ? (scene->bayer_order & 3u) : 0u;
 	if (sess == NULL || scene == NULL || scratch == NULL || exec_in == NULL) {
 		reason = "invalid_args";
 	} else if (!fast_reuse_enabled) {
@@ -3441,7 +3621,9 @@ cam3ad_m2_can_ofe_warm_replay(const cam3ad_m4_session_t *sess,
 	} else if (sess->ofe_prev_width != scene->width ||
 	           sess->ofe_prev_height != scene->height ||
 	           sess->ofe_prev_raw_format != scene->raw_format ||
-	           sess->ofe_prev_camera_id != scene->camera_id) {
+	           sess->ofe_prev_camera_id != scene->camera_id ||
+	           sess->ofe_prev_sensor_id != cur_sid ||
+	           sess->ofe_prev_bayer_order != cur_bayer) {
 		reason = "geom";
 	} else if (sess->ofe_prev_tdm != tdm) {
 		reason = "tdm";
@@ -3455,6 +3637,17 @@ cam3ad_m2_can_ofe_warm_replay(const cam3ad_m4_session_t *sess,
 				break;
 			}
 		}
+		bool dyn_bl_diff = (scene->has_dynamic_black_level != sess->ofe_prev_has_dyn_bl);
+		if (!dyn_bl_diff && scene->has_dynamic_black_level) {
+			for (int c = 0; c < 4; c++) {
+				if (exec_in->dynamicBlackLevelShort[c] != sess->ofe_prev_dyn_bl[c]) {
+					dyn_bl_diff = true;
+					break;
+				}
+			}
+		}
+		const bool cur_has_tintless = (exec_in->pTintlessStats != NULL);
+		const uint64_t cur_tl_hash  = cur_has_tintless ? (scene->tintless_hash ? scene->tintless_hash : 1ULL) : 0ULL;
 		if (trig_diff) {
 			reason = "trigger_delta";
 		} else if (exec_in->luxIndex     != sess->ofe_prev_lux ||
@@ -3468,6 +3661,16 @@ cam3ad_m2_can_ofe_warm_replay(const cam3ad_m4_session_t *sess,
 		           exec_in->digitalGain  != sess->ofe_prev_dig_gain ||
 		           exec_in->drcGainDark  != sess->ofe_prev_drc_dark) {
 			reason = "scalar_delta";
+		} else if (exec_in->blsDigitalGain             != sess->ofe_prev_bls_dig_gain ||
+		           exec_in->postRawBoostMode           != sess->ofe_prev_post_raw_mode ||
+		           exec_in->postRawSensitivityBoostPct != sess->ofe_prev_post_raw_pct ||
+		           exec_in->postRawDigitalGainF        != sess->ofe_prev_post_raw_dig ||
+		           exec_in->postRawInternalGainF       != sess->ofe_prev_post_raw_int ||
+		           dyn_bl_diff) {
+			reason = "cg142_delta";
+		} else if (cur_has_tintless != sess->ofe_prev_has_tintless ||
+		           cur_tl_hash != sess->ofe_prev_tintless_hash) {
+			reason = "tintless_delta";
 		} else if (!cam3ad_csl_shim_has_warm_replay(sess->csl, CAM3AD_CSL_CORE_ICP1_OFE)) {
 			reason = "csl_not_ready";
 		} else {
@@ -3523,6 +3726,12 @@ cam3ad_m4_session_render_frame(cam3ad_m4_session_t *sess, const cam3ad_m2_scene_
 	ofe_scene.ipe_out_format = sess->out_format;
 	ofe_scene.ds_format = CAM3AD_CAMX_FMT_PD10;
 	ofe_scene.request_id = (uint64_t)sess->shot_seq;
+	if (ofe_scene.sensor_id == 0u) {
+		ofe_scene.sensor_id = 1u;
+	}
+	ofe_scene.bayer_order = ofe_scene.bayer_order & 3u;
+	cam3ad_m2_init_tuning_mode_for_sensor(ofe_scene.sensor_id, &sess->tmode);
+	sess->ofe_sensor_mode.sensorPixelFormat = cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(ofe_scene.bayer_order);
 	res->used_scene = ofe_scene;
 	res->shot_seq = sess->shot_seq;
 	res->out_width = sess->width;
@@ -3673,6 +3882,8 @@ cam3ad_m4_session_render_frame(cam3ad_m4_session_t *sess, const cam3ad_m2_scene_
 		sess->ofe_prev_height     = ofe_scene.height;
 		sess->ofe_prev_raw_format = ofe_scene.raw_format;
 		sess->ofe_prev_camera_id  = ofe_scene.camera_id;
+		sess->ofe_prev_sensor_id  = ofe_scene.sensor_id;
+		sess->ofe_prev_bayer_order = ofe_scene.bayer_order;
 		sess->ofe_prev_tdm        = tdm;
 		sess->ofe_prev_tmode      = sess->tmode;
 		sess->ofe_prev_lux        = sess->ofe_exec_in->luxIndex;
@@ -3684,7 +3895,18 @@ cam3ad_m4_session_render_frame(cam3ad_m4_session_t *sess, const cam3ad_m2_scene_
 		sess->ofe_prev_awb_g      = sess->ofe_exec_in->awbGainG;
 		sess->ofe_prev_awb_b      = sess->ofe_exec_in->awbGainB;
 		sess->ofe_prev_dig_gain   = sess->ofe_exec_in->digitalGain;
+		sess->ofe_prev_bls_dig_gain = sess->ofe_exec_in->blsDigitalGain;
 		sess->ofe_prev_drc_dark   = sess->ofe_exec_in->drcGainDark;
+		sess->ofe_prev_post_raw_mode = sess->ofe_exec_in->postRawBoostMode;
+		sess->ofe_prev_post_raw_pct  = sess->ofe_exec_in->postRawSensitivityBoostPct;
+		sess->ofe_prev_post_raw_dig  = sess->ofe_exec_in->postRawDigitalGainF;
+		sess->ofe_prev_post_raw_int  = sess->ofe_exec_in->postRawInternalGainF;
+		sess->ofe_prev_has_dyn_bl    = ofe_scene.has_dynamic_black_level;
+		memcpy(sess->ofe_prev_dyn_bl, sess->ofe_exec_in->dynamicBlackLevelShort,
+		    sizeof(sess->ofe_prev_dyn_bl));
+		sess->ofe_prev_has_tintless  = (sess->ofe_exec_in->pTintlessStats != NULL);
+		sess->ofe_prev_tintless_hash = sess->ofe_prev_has_tintless
+		    ? (ofe_scene.tintless_hash ? ofe_scene.tintless_hash : 1ULL) : 0ULL;
 		memcpy(sess->ofe_prev_trigger_cur, sess->ofe_scratch->trigger_cur,
 		    sizeof(sess->ofe_prev_trigger_cur));
 	}
@@ -4561,7 +4783,7 @@ m4_live_render_still_sequential(bionic_elf_ctx_t *elf, cam3ad_csl_shim_ctx_t *cs
 	}
 
 	cam3ad_chi_tuning_mode_param_t tmode;
-	cam3ad_m2_init_tuning_mode_default(&tmode);
+	cam3ad_m2_init_tuning_mode_for_sensor(scene->sensor_id, &tmode);
 
 	/* Phase 1: OFE */
 	{
@@ -4571,7 +4793,7 @@ m4_live_render_still_sequential(bionic_elf_ctx_t *elf, cam3ad_csl_shim_ctx_t *cs
 		memset(&smode, 0, sizeof(smode));
 		memset(in_p, 0, sizeof(in_p));
 		memset(out_p, 0, sizeof(out_p));
-		smode.sensorPixelFormat = 3u;
+		smode.sensorPixelFormat = cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(scene->bayer_order);
 		smode.width = w;
 		smode.height = h;
 		smode.cropRight = w - 1u;
@@ -4829,7 +5051,8 @@ cam3ad_m4_live_render_still(cam3ad_m4_live_runtime_t *rt, bionic_elf_ctx_t *elf,
 	if (!want_seq) {
 		if (rt->active && rt->sess.open &&
 		    (rt->sess.width != scene.width || rt->sess.height != scene.height ||
-		     rt->sess.out_format != scene.ipe_out_format)) {
+		     rt->sess.out_format != scene.ipe_out_format ||
+		     rt->sess.bayer_order != (scene.bayer_order & 3u))) {
 			cam3ad_m4_live_shutdown(rt, csl, ofehwl, ipehwl, NULL, NULL);
 		}
 		if (!rt->active) {
@@ -4918,8 +5141,8 @@ cam3ad_m4_live_render_still(cam3ad_m4_live_runtime_t *rt, bionic_elf_ctx_t *elf,
 				ops.ipe_process_req   = stock_ipe_process_req_tramp;
 				ops.ipe_req_done      = stock_ipe_req_done_tramp;
 				ops.ipe_deactivate    = stock_ipe_deactivate_tramp;
-				rc_sess = cam3ad_m4_session_open(&rt->sess, csl, &ops,
-				    scene.width, scene.height, scene.ipe_out_format);
+				rc_sess = cam3ad_m4_session_open_ex(&rt->sess, csl, &ops,
+				    scene.width, scene.height, scene.ipe_out_format, scene.bayer_order);
 			}
 			if (rc_sess != 0) {
 				fprintf(stderr,

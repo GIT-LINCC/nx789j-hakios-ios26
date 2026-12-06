@@ -306,6 +306,14 @@ typedef struct {
 	int                  swreg_shm_fd;
 	uint8_t             *m4_shm;
 	int                  m4_shm_fd;
+	cam3ad_bg_cell_t    *last_bg_grid;
+	bool                 has_last_bg_grid;
+	uint32_t             last_bg_sensor_id;
+	cam3ad_ofe_tintless_stats_t *m4_tintless_buf;
+	bool                 tintless_lib_checked;
+	bool                 tintless_lib_present;
+	uint64_t             m4_last_activity_us;
+	uint32_t             m4_idle_timeout_sec;
 
 	/* Session tracking */
 	uint32_t             last_sensor_id;
@@ -630,13 +638,14 @@ cam3ad_load_libs(cam3ad_state_t *st, const char *lib_dir)
 
 	st->awb_grid  = calloc(CAM3AD_BG_CELLS, sizeof(awb_bg_grid_56_t));
 	st->aec_grid  = calloc(CAM3AD_BG_CELLS, sizeof(awb_bg_grid_56_t));
+	st->last_bg_grid = calloc(CAM3AD_BG_CELLS, sizeof(cam3ad_bg_cell_t));
 	st->aec_out0  = calloc(1, 2048);
 	st->aec_out1  = calloc(1, 512);
 	st->pd_plain16 = malloc(4096u * 768u * sizeof(uint16_t));
 	st->pd_out    = calloc(1, 0x10000);
 	st->pd_cal    = calloc(1, 0x1400);
 	st->pd_init_p = calloc(1, 0x3200);
-	if (!st->awb_grid || !st->aec_grid || !st->aec_out0 || !st->aec_out1 ||
+	if (!st->awb_grid || !st->aec_grid || !st->last_bg_grid || !st->aec_out0 || !st->aec_out1 ||
 	    !st->pd_plain16 || !st->pd_out || !st->pd_cal || !st->pd_init_p) {
 		fprintf(stderr, "cam3ad: OOM allocating scratch buffers\n");
 		return -6;
@@ -898,6 +907,13 @@ cam3ad_set_aec_fps_range(aec_handle_t *aec, float fps_min, float fps_max)
 	(void)aec->SetParam(aec, &l);
 }
 
+_Static_assert(sizeof(cam3ad_bg_cell_t) == sizeof(cam3ad_m2_bg_cell_in_t), "bg cell size parity");
+_Static_assert(offsetof(cam3ad_bg_cell_t, r_sum) == offsetof(cam3ad_m2_bg_cell_in_t, r_sum), "r_sum parity");
+_Static_assert(offsetof(cam3ad_bg_cell_t, valid_cnt) == offsetof(cam3ad_m2_bg_cell_in_t, valid_cnt), "valid_cnt parity");
+_Static_assert(offsetof(cam3ad_bg_cell_t, sat_cnt) == offsetof(cam3ad_m2_bg_cell_in_t, sat_cnt), "sat_cnt parity");
+
+static void cam3ad_m4_teardown_all(cam3ad_state_t *st, uint32_t *out_shots, uint32_t *out_bufs);
+
 static void
 cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_reset_resp_t *resp)
 {
@@ -972,6 +988,14 @@ cam3ad_handle_reset(cam3ad_state_t *st, const cam3ad_reset_req_t *req, cam3ad_re
 	}
 
 	uint32_t sid = (req->sensor_id <= 3u) ? req->sensor_id : 1u;
+	st->has_last_bg_grid = false;
+	if (sid != 1u && sid != 3u && (st->m4_rt.active || st->m4_shm != NULL)) {
+		uint32_t m4_shots = 0u, m4_bufs = 0u;
+		cam3ad_m4_teardown_all(st, &m4_shots, &m4_bufs);
+		fprintf(stderr, "cam3ad: M4 auto-teardown on switch to non-M4 sensor=%u (shots=%u hw_bufs=%u rss=%uKB)\n",
+		    sid, m4_shots, m4_bufs, cam3ad_m4_get_rss_kb());
+		fflush(stderr);
+	}
 	if (!cam3ad_ensure_sensor_tuning(st, sid)) {
 		resp->status = -3;
 		fprintf(stderr, "cam3ad: RESET sensor=%u tuning unavailable; client should use C ISP\n", sid);
@@ -1331,6 +1355,11 @@ cam3ad_handle_step_3a(cam3ad_state_t *st, const cam3ad_step_3a_req_t *req, cam3a
 	 * separate AEC_BG (CGTh=15999, restores bright sat_cnt) + EV-bias scaling for AEC */
 	float bias = (isfinite(req->exposure_bias) && req->exposure_bias >= 0.125f && req->exposure_bias <= 8.0f)
 	    ? req->exposure_bias : 1.0f;
+	if (st->last_bg_grid != NULL) {
+		memcpy(st->last_bg_grid, req->grid, sizeof(req->grid));
+		st->has_last_bg_grid = true;
+		st->last_bg_sensor_id = st->active_sensor_id;
+	}
 	expand_bg_grid(req->grid, st->awb_grid, 1.0f, false, 15344ULL);
 
 	awb_bg_stats_slot_t slots[4];
@@ -2090,6 +2119,35 @@ release_m4_shm(cam3ad_state_t *st)
 }
 
 static void
+cam3ad_m4_teardown_all(cam3ad_state_t *st, uint32_t *out_shots, uint32_t *out_bufs)
+{
+	cam3ad_m4_live_shutdown(&st->m4_rt, st->csl_shim, &st->ofehwl, &st->ipehwl, out_shots, out_bufs);
+	release_m4_shm(st);
+	if (st->m4_tintless_buf != NULL) {
+		free(st->m4_tintless_buf);
+		st->m4_tintless_buf = NULL;
+	}
+	st->m4_last_activity_us = 0ULL;
+}
+
+static bool
+cam3ad_m4_tintless_available(cam3ad_state_t *st)
+{
+	const char *env = getenv("CAM3AD_M4_TINTLESS");
+	if (env != NULL && env[0] == '0') {
+		return false;
+	}
+	if (!st->tintless_lib_checked) {
+		st->tintless_lib_checked = true;
+		char p[512];
+		snprintf(p, sizeof(p), "%s/libcamxtintlessalgo.so", st->lib_dir);
+		struct stat sb;
+		st->tintless_lib_present = (stat(p, &sb) == 0 && sb.st_size > 0);
+	}
+	return st->tintless_lib_present;
+}
+
+static void
 cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *req,
     cam3ad_render_still_resp_t *resp)
 {
@@ -2098,10 +2156,25 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 		resp->status = -1;
 		return;
 	}
+	uint32_t sid = (req->sensor_id >= 1u && req->sensor_id <= 3u)
+	    ? req->sensor_id : ((st->sessions > 0u) ? st->active_sensor_id : 1u);
+	if (sid != 1u && sid != 3u) {
+		if (st->m4_rt.active || st->m4_shm != NULL) {
+			cam3ad_m4_teardown_all(st, NULL, NULL);
+		}
+		resp->status = -5;
+		return;
+	}
 	if (req->width != 4096u || req->height != 3072u || req->stride < 5120u ||
-	    req->raw_bytes < req->stride * req->height || req->raw_bytes > CAM3AD_M4_SHM_BYTES ||
-	    (req->bayer & 3u) != 0u) {
+	    req->raw_bytes < req->stride * req->height || req->raw_bytes > CAM3AD_M4_SHM_BYTES) {
 		resp->status = -2;
+		return;
+	}
+	void *use_tdm = (sid == 1u)
+	    ? st->tdm
+	    : (cam3ad_ensure_sensor_tuning(st, sid) ? st->sensor_tuning[sid].tdm : NULL);
+	if (use_tdm == NULL) {
+		resp->status = -6;
 		return;
 	}
 	if (ensure_m4_shm(st) != 0) {
@@ -2111,28 +2184,47 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 
 	cam3ad_m4_shot_params_t sp;
 	memset(&sp, 0, sizeof(sp));
-	sp.frame_id        = req->frame_id;
-	sp.exp_time_ns     = req->exp_time_ns;
-	sp.width           = req->width;
-	sp.height          = req->height;
-	sp.stride          = req->stride;
-	sp.out_format      = ((req->flags & CAM3AD_RENDER_STILL_F_NV21) != 0u)
+	sp.frame_id         = req->frame_id;
+	sp.exp_time_ns      = req->exp_time_ns;
+	sp.width            = req->width;
+	sp.height           = req->height;
+	sp.stride           = req->stride;
+	sp.out_format       = ((req->flags & CAM3AD_RENDER_STILL_F_NV21) != 0u)
 	    ? CAM3AD_CAMX_FMT_NV21 : CAM3AD_CAMX_FMT_NV12;
-	sp.sensor_gain     = req->sensor_gain;
-	sp.digital_gain    = req->digital_gain;
-	sp.drc_gain        = req->drc_gain;
-	sp.wb_r            = req->wb_r;
-	sp.wb_g            = req->wb_g;
-	sp.wb_b            = req->wb_b;
-	sp.lux_index       = req->lux_index;
-	sp.cct             = req->cct;
-	sp.flash_on        = (req->flags & CAM3AD_RENDER_STILL_F_FLASH_ON) != 0u;
-	sp.led_sensitivity = req->led_sensitivity;
-	sp.led_idx         = req->led_idx;
+	sp.sensor_id        = sid;
+	sp.bayer_order      = req->bayer & 3u;
+	sp.sensor_gain      = req->sensor_gain;
+	sp.digital_gain     = req->digital_gain;
+	sp.bls_digital_gain = req->bls_digital_gain;
+	sp.drc_gain         = req->drc_gain;
+	sp.wb_r             = req->wb_r;
+	sp.wb_g             = req->wb_g;
+	sp.wb_b             = req->wb_b;
+	sp.lux_index        = req->lux_index;
+	sp.cct              = req->cct;
+	sp.flash_on         = (req->flags & CAM3AD_RENDER_STILL_F_FLASH_ON) != 0u;
+	sp.led_sensitivity  = req->led_sensitivity;
+	sp.led_idx          = req->led_idx;
+
+	if (cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
+	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
+		if (st->m4_tintless_buf == NULL) {
+			st->m4_tintless_buf = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*st->m4_tintless_buf));
+		}
+		if (st->m4_tintless_buf != NULL) {
+			uint64_t tl_hash = cam3ad_m2_pack_tintless_stats_from_bg(
+			    (const cam3ad_m2_bg_cell_in_t *)(const void *)st->last_bg_grid,
+			    16384u, st->m4_tintless_buf);
+			if (tl_hash != 0ULL) {
+				sp.p_tintless_stats = st->m4_tintless_buf;
+				sp.tintless_hash    = tl_hash;
+			}
+		}
+	}
 
 	cam3ad_m4_live_3a_t l3a;
 	memset(&l3a, 0, sizeof(l3a));
-	l3a.valid          = st->has_live_3a;
+	l3a.valid          = st->has_live_3a && (st->active_sensor_id == sid);
 	l3a.exp_time_ns    = st->last_aec_exp_ns;
 	l3a.gain           = st->last_aec_gain;
 	l3a.digital_gain   = (st->last_digital_gain >= 1.0f) ? st->last_digital_gain : 1.0f;
@@ -2149,7 +2241,7 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 	const bool force_seq = (req->flags & CAM3AD_RENDER_STILL_F_SEQUENTIAL) != 0u;
 	cam3ad_m4_shot_result_t sr;
 	int rc = cam3ad_m4_live_render_still(&st->m4_rt, &st->elf, st->csl_shim,
-	    &st->ofehwl, &st->ipehwl, &st->hwliq, st->tdm, st->lib_dir,
+	    &st->ofehwl, &st->ipehwl, &st->hwliq, use_tdm, st->lib_dir,
 	    &sp, &l3a, st->m4_shm, req->raw_bytes, st->m4_shm, CAM3AD_M4_SHM_BYTES,
 	    st->verbose, force_seq, &sr);
 
@@ -2180,18 +2272,21 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 
 	if (resp->status == 0) {
 		st->frames_render_still++;
+		st->m4_last_activity_us = mono_us();
+	} else if (!st->m4_rt.active) {
+		cam3ad_m4_teardown_all(st, NULL, NULL);
 	}
 	uint32_t ofe_cpu_us = (sr.ofe_total_us > sr.ofe_rtt_us + sr.ofe_sync_us)
 	    ? (sr.ofe_total_us - sr.ofe_rtt_us - sr.ofe_sync_us) : 0u;
 	fprintf(stderr,
-	    "cam3ad: M4_RENDER_STILL shot=#%u status=%d warm=%u ofe=%.1fms(cpu=%.1f[pre=%.1f/dn=%.1f/r=%d/ft=%d]) "
+	    "cam3ad: M4_RENDER_STILL shot=#%u sid=%u tl=%u status=%d warm=%u ofe=%.1fms(cpu=%.1f[pre=%.1f/dn=%.1f/r=%d/ft=%d/rep=%d]) "
 	    "ipe=%.1fms tot=%.1fms 3a(lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f) hw_bufs=%u rss=%uKB\n",
-	    resp->shot_seq, resp->status, resp->warm_reused,
+	    resp->shot_seq, sid, (sp.p_tintless_stats != NULL) ? 1u : 0u, resp->status, resp->warm_reused,
 	    (double)resp->ofe_rtt_us / 1000.0,
 	    (double)ofe_cpu_us / 1000.0,
 	    (double)sr.ofe_pre_submit_us / 1000.0,
 	    (double)sr.ofe_done_us / 1000.0,
-	    sr.ofe_reconfig ? 1 : 0, sr.ofe_force_tuning ? 1 : 0,
+	    sr.ofe_reconfig ? 1 : 0, sr.ofe_force_tuning ? 1 : 0, sr.ofe_replay_hit ? 1 : 0,
 	    (double)resp->ipe_rtt_us / 1000.0,
 	    (double)resp->total_us / 1000.0,
 	    resp->used_lux, resp->used_cct, resp->used_gain, resp->used_drc,
@@ -2204,8 +2299,7 @@ cam3ad_handle_still_shutdown(cam3ad_state_t *st, cam3ad_still_shutdown_resp_t *r
 {
 	memset(resp, 0, sizeof(*resp));
 	uint32_t served = 0u, hw_bufs = 0u;
-	cam3ad_m4_live_shutdown(&st->m4_rt, st->csl_shim, &st->ofehwl, &st->ipehwl, &served, &hw_bufs);
-	release_m4_shm(st);
+	cam3ad_m4_teardown_all(st, &served, &hw_bufs);
 	resp->status = 0;
 	resp->shots_served = served;
 	resp->live_hw_bufs = hw_bufs;
@@ -3414,6 +3508,21 @@ main(int argc, char **argv)
 	st->pd_shm_fd = -1;
 	st->swreg_shm_fd = -1;
 	st->m4_shm_fd = -1;
+	st->m4_idle_timeout_sec = 10u;
+	{
+		const char *idle_env = getenv("CAM3AD_M4_IDLE_TIMEOUT_SEC");
+		if (idle_env != NULL && idle_env[0] != '\0') {
+			char *endp = NULL;
+			long v = strtol(idle_env, &endp, 10);
+			if (endp != idle_env && (endp == NULL || *endp == '\0')) {
+				if (v <= 0L) {
+					st->m4_idle_timeout_sec = 0u;
+				} else if (v >= 2L && v <= 600L) {
+					st->m4_idle_timeout_sec = (uint32_t)v;
+				}
+			}
+		}
+	}
 	st->enable_ofehwl = do_ofehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec;
 	st->enable_ipehwl = do_ipehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec;
 	st->enable_m2_cdm = do_m2_cdm_selftest || do_m4_hw_exec || cam3ad_m2_cdm_feature_enabled();
@@ -3570,6 +3679,20 @@ main(int argc, char **argv)
 			usleep(20000);
 			continue;
 		}
+		if (st->m4_rt.active || st->m4_shm != NULL) {
+			uint64_t now_us = mono_us();
+			if (cam3ad_m4_should_idle_shutdown(st->m4_rt.active, st->m4_shm != NULL,
+			    now_us, st->m4_last_activity_us, st->m4_idle_timeout_sec)) {
+				double idle_s = (now_us >= st->m4_last_activity_us)
+				    ? ((double)(now_us - st->m4_last_activity_us) * 1e-6) : 0.0;
+				uint32_t served = 0u, hw_bufs = 0u;
+				cam3ad_m4_teardown_all(st, &served, &hw_bufs);
+				fprintf(stderr,
+				    "cam3ad: M4 idle auto-shutdown after %.1fs (shots=%u live_hw_bufs=%u rss=%uKB)\n",
+				    idle_s, served, hw_bufs, cam3ad_m4_get_rss_kb());
+				fflush(stderr);
+			}
+		}
 		if (pr == 0) continue;
 
 		if ((pfds[0].revents & POLLIN) != 0) {
@@ -3623,8 +3746,9 @@ main(int argc, char **argv)
 	free(req_storage);
 	close(lfd);
 	(void)unlink(CAM3AD_SOCK_PATH);
-	cam3ad_m4_live_shutdown(&st->m4_rt, st->csl_shim, &st->ofehwl, &st->ipehwl, NULL, NULL);
-	release_m4_shm(st);
+	cam3ad_m4_teardown_all(st, NULL, NULL);
+	free(st->last_bg_grid);
+	st->last_bg_grid = NULL;
 	if (st->swreg_shm != NULL) munmap(st->swreg_shm, CAM3AD_SWREG_SHM_BYTES);
 	if (st->swreg_shm_fd >= 0) close(st->swreg_shm_fd);
 	if (st->pd_shm != NULL) munmap(st->pd_shm, CAM3AD_PD_SHM_BYTES);

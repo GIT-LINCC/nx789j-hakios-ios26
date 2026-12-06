@@ -1932,6 +1932,242 @@ test_m4_phase2_ofe_warm_fast_reuse(void)
 	printf("[M4-TEST] test_m4_phase2_ofe_warm_fast_reuse PASS (13-shot bit-exact replay + 3A fallback + fault recovery + UAF guard)\n");
 }
 
+static void
+test_m4_default_enable_routing_multisensor_and_idle(void)
+{
+	/* 1. Smart scene routing decision matrix (sp_m4_decide_still_route) */
+	sp_m4_route_input_t rin;
+	memset(&rin, 0, sizeof(rin));
+	rin.sensor_id      = 1u;
+	rin.width          = 4096u;
+	rin.height         = 3072u;
+	rin.stride         = 5120u;
+	rin.bayer          = 0u;
+	rin.zoom           = 1.0f;
+	rin.eff_iso        = 100.0f;
+	rin.m4_enabled     = true;
+	rin.mfnr_available = true;
+	rin.max_iso        = 640.0f;
+
+	/* Daylight & mid-light native 1x -> M4 (~74 ms warm) */
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+	rin.eff_iso = 640.0f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+
+	/* High ISO (> 640) -> 5F MFNR */
+	rin.eff_iso = 641.0f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_MFNR);
+	rin.eff_iso = 1600.0f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_MFNR);
+
+	/* m4_force_all override forces M4 even at high ISO */
+	rin.m4_force_all = true;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+	rin.m4_force_all = false;
+
+	/* Night mode (even at low ISO) -> 8F MFNR */
+	rin.eff_iso = 200.0f;
+	rin.is_night = true;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_MFNR);
+	rin.is_night = false;
+
+	/* Flash native 1x -> M4 (with live Flash triggers; MFNR is disabled on flash!) */
+	rin.is_flash = true;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+	rin.is_flash = false;
+
+	/* Digital zoom 2x -> 5F MFNR (or fallback SPG3 when MFNR unavailable) */
+	rin.zoom = 2.0f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_MFNR);
+	rin.mfnr_available = false;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+	rin.mfnr_available = true;
+	rin.zoom = 1.0f;
+
+	/* Kill-switch / circuit breaker -> MFNR (or fallback SPG3 if no MFNR) */
+	rin.m4_enabled = false;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_MFNR);
+	rin.mfnr_available = false;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+	rin.m4_enabled = true;
+	rin.mfnr_available = true;
+	rin.m4_breaker_tripped = true;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_MFNR);
+	rin.m4_breaker_tripped = false;
+
+	/* UltraWide OV50D40 (sensor=3, 4096x3072): M4 across ISOs; fallback on zoom/disabled/breaker */
+	rin.sensor_id = 3u;
+	rin.eff_iso = 100.0f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+	rin.eff_iso = 1600.0f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+	rin.zoom = 1.5f;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+	rin.zoom = 1.0f;
+	rin.m4_enabled = false;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+	rin.m4_enabled = true;
+
+	/* Front UDC (sensor=2), Macro (sensor=0), and rotated frames -> FALLBACK */
+	rin.sensor_id = 2u;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+	rin.sensor_id = 0u;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+	rin.sensor_id = 1u;
+	rin.rotate_deg = 90;
+	assert(sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_FALLBACK);
+
+	/* 2. Circuit breaker (2 consecutive failures -> trip; success resets counter) */
+	uint32_t cf = 0u;
+	bool tripped = false;
+	assert(!sp_m4_breaker_record(&cf, &tripped, REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, false));
+	assert(cf == 1u && !tripped);
+	assert(!sp_m4_breaker_record(&cf, &tripped, REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, true));
+	assert(cf == 0u && !tripped);
+	assert(!sp_m4_breaker_record(&cf, &tripped, REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, false));
+	assert(cf == 1u && !tripped);
+	assert(sp_m4_breaker_record(&cf, &tripped, REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, false));
+	assert(cf == 2u && tripped);
+	assert(!sp_m4_breaker_record(&cf, &tripped, REDWOOD_M4_DEFAULT_FAIL_THRESHOLD, false));
+	assert(cf == 3u && tripped);
+
+	/* 3. Idle auto-shutdown threshold (>= 10s reclaims SMMU + shm RSS) */
+	const uint64_t t_base = 50000000ULL;
+	assert(!cam3ad_m4_should_idle_shutdown(false, false, t_base + 20000000ULL, t_base, 10u));
+	assert(!cam3ad_m4_should_idle_shutdown(true,  true,  t_base + 20000000ULL, t_base, 0u));
+	assert(!cam3ad_m4_should_idle_shutdown(true,  true,  t_base + 9999999ULL,  t_base, 10u));
+	assert( cam3ad_m4_should_idle_shutdown(true,  true,  t_base + 10000000ULL, t_base, 10u));
+	assert( cam3ad_m4_should_idle_shutdown(false, true,  t_base + 10000001ULL, t_base, 10u));
+	assert(!cam3ad_m4_should_idle_shutdown(true,  true,  t_base - 1ULL,        t_base, 10u));
+
+	/* 4. Joint warm OFE replay + CG142 + Tintless232 + Multi-Sensor OV50D40 (sid=3) regression */
+	assert(unsetenv("CAM3AD_M4_OFE_FAST_REUSE") == 0);
+	assert(unsetenv("CAM3AD_M4_OFE_REPLAY_CAPTURE_SHOT") == 0);
+	assert(unsetenv("CAM3AD_M4_OFE_FORCE_RECONFIG") == 0);
+	assert(unsetenv("CAM3AD_M4_OFE_FORCE_TUNING") == 0);
+
+	const uint32_t w = 256u, h = 192u;
+	struct mock_spectra_dev dev;
+	mock_dev_init(&dev, w, h);
+	cam3ad_spectra_io_ops_t io = {
+		.user_ctx = &dev, .open_fn = mock_open, .close_fn = mock_close, .ioctl_fn = mock_ioctl,
+	};
+	cam3ad_spectra_exec_ctx_t exec;
+	assert(cam3ad_spectra_exec_init(&exec, "/dev/redwood-spectra", &io) == CAM3AD_SPECTRA_OK);
+	exec.shutdown_on_destroy = true;
+	assert(cam3ad_spectra_exec_boot(&exec, SPECTRA_CORE_MASK_ALL) == CAM3AD_SPECTRA_OK);
+	cam3ad_csl_hw_backend_t hw_be;
+	assert(cam3ad_spectra_exec_make_csl_backend(&exec, &hw_be) == CAM3AD_SPECTRA_OK);
+	cam3ad_csl_shim_ctx_t *csl = cam3ad_csl_shim_create();
+	assert(csl != NULL);
+	assert(cam3ad_csl_shim_set_hw_backend(csl, &hw_be) == CAM3AD_CSL_SUCCESS);
+
+	struct mock_ofe_obj ofe;
+	struct mock_ipe_drv ipe;
+	memset(&ofe, 0, sizeof(ofe));
+	memset(&ipe, 0, sizeof(ipe));
+	ofe.simulate_iq_cache_hit = true;
+	ofe.use_full_cmd0_size = true;
+
+	cam3ad_m2_hwl_ops_t ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.ofe_obj         = &ofe;
+	ops.ofe_finalize    = mock_ofe_finalize;
+	ops.ofe_setup_dev   = mock_ofe_setup;
+	ops.ofe_execute     = mock_ofe_execute;
+	ops.ofe_req_done    = mock_ofe_req_done;
+	ops.ofe_release_dev = mock_ofe_release;
+	ops.ipe_driver      = &ipe;
+	ops.ipe_config_io   = mock_ipe_config_io;
+	ops.ipe_activate    = mock_ipe_activate;
+	ops.ipe_process_req = mock_ipe_process;
+	ops.ipe_req_done    = mock_ipe_req_done;
+	ops.ipe_deactivate  = mock_ipe_deactivate;
+
+	cam3ad_m4_session_t sess;
+	assert(cam3ad_m4_session_open_ex(&sess, csl, &ops, w, h, CAM3AD_CAMX_FMT_NV12, 0u) == 0);
+	const uint32_t base_hw = dev.live_bufs;
+
+	uint8_t *raw_in   = (uint8_t *)calloc(1u, sess.raw_bytes);
+	uint8_t *nv12_out = (uint8_t *)calloc(1u, sess.out_bytes);
+	cam3ad_m2_bg_cell_in_t *bg = (cam3ad_m2_bg_cell_in_t *)calloc(CAM3AD_OFE_TINTLESS_GRID_CELLS, sizeof(*bg));
+	cam3ad_ofe_tintless_stats_t *tl = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*tl));
+	assert(raw_in && nv12_out && bg && tl);
+	assert(cam3ad_m4_generate_synthetic_raw10(raw_in, w, h, sess.raw_stride) == 0);
+	for (uint32_t i = 0u; i < CAM3AD_OFE_TINTLESS_GRID_CELLS; i++) {
+		bg[i].r_sum = 1000u + i; bg[i].b_sum = 900u + i;
+		bg[i].gr_sum = 1500u + i; bg[i].gb_sum = 1500u + i;
+		bg[i].valid_cnt = 12u;
+	}
+	uint64_t tl_h1 = cam3ad_m2_pack_tintless_stats_from_bg(bg, 16384u, tl);
+	assert(tl_h1 != 0ULL);
+
+	int tdm_wide_dummy = 1, tdm_uw_dummy = 3;
+	cam3ad_m2_scene_cfg_t sc;
+	cam3ad_m2_scene_slotb_seq69(&sc);
+	sc.width = w; sc.height = h; sc.ipe_out_format = CAM3AD_CAMX_FMT_NV12;
+	sc.sensor_id = 1u; sc.bayer_order = 0u;
+	sc.p_tintless_stats = tl; sc.tintless_hash = tl_h1;
+
+	cam3ad_m4_shot_result_t sr;
+	/* Shot #1: Wide OV50E40 cold Stock */
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(sr.ofe_reconfig && sr.ofe_force_tuning && !sr.ofe_replay_hit && ofe.exec_calls == 1u);
+	assert(sess.tmode.modes[1].subMode == 1u && sess.ofe_exec_in->pTintlessStats == tl);
+
+	/* Shot #2: identical -> warm replay HIT */
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(!sr.ofe_reconfig && !sr.ofe_force_tuning && sr.ofe_replay_hit && ofe.exec_calls == 1u);
+
+	/* Shot #3: CG142 bls_digital_gain delta -> replay MISS (cg142_delta), ft=1, Stock re-runs */
+	sc.bls_digital_gain = 1.0125f;
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(!sr.ofe_reconfig && sr.ofe_force_tuning && !sr.ofe_replay_hit && ofe.exec_calls == 2u);
+	assert(sess.ofe_exec_in->blsDigitalGain == 1.0125f && sess.ofe_exec_in->digitalGain == 1.0f);
+
+	/* Shot #4: settled -> warm replay HIT */
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(sr.ofe_replay_hit && ofe.exec_calls == 2u);
+
+	/* Shot #5: Tintless BG stats delta -> replay MISS (tintless_delta), ft=1 */
+	bg[10].r_sum += 7u;
+	uint64_t tl_h2 = cam3ad_m2_pack_tintless_stats_from_bg(bg, 16384u, tl);
+	assert(tl_h2 != tl_h1);
+	sc.tintless_hash = tl_h2;
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(!sr.ofe_reconfig && sr.ofe_force_tuning && !sr.ofe_replay_hit && ofe.exec_calls == 3u);
+
+	/* Shot #6: settled -> warm replay HIT */
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(sr.ofe_replay_hit && ofe.exec_calls == 3u);
+
+	/* Shot #7: Switch to UltraWide OV50D40 (sid=3, tdm_uw) -> SensorMode=0, r=1, ft=1, rep=0! */
+	sc.sensor_id = 3u;
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_uw_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(sr.ofe_reconfig && sr.ofe_force_tuning && !sr.ofe_replay_hit && ofe.exec_calls == 4u);
+	assert(sess.tmode.modes[1].subMode == 0u);
+
+	/* Shot #8: settled on OV50D40 -> warm replay HIT! */
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_uw_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(!sr.ofe_reconfig && !sr.ofe_force_tuning && sr.ofe_replay_hit && ofe.exec_calls == 4u);
+
+	/* Shot #9: Switch back to Wide OV50E40 (sid=1, tdm_wide) -> SensorMode=1, r=1, ft=1, rep=0! */
+	sc.sensor_id = 1u;
+	assert(cam3ad_m4_session_render_frame(&sess, &sc, &tdm_wide_dummy, raw_in, sess.raw_bytes, nv12_out, sess.out_bytes, &sr) == 0 && sr.ok);
+	assert(sr.ofe_reconfig && sr.ofe_force_tuning && !sr.ofe_replay_hit && ofe.exec_calls == 5u);
+	assert(sess.tmode.modes[1].subMode == 1u);
+	assert(dev.live_bufs == base_hw);
+
+	cam3ad_m4_session_close(&sess);
+	free(tl); free(bg); free(nv12_out); free(raw_in);
+	assert(cam3ad_csl_shim_set_hw_backend(csl, NULL) == CAM3AD_CSL_SUCCESS);
+	cam3ad_csl_shim_destroy(csl);
+	cam3ad_spectra_exec_destroy(&exec);
+	assert(dev.live_handles == 0u && dev.live_bufs == 0u && !dev.open);
+	mock_dev_cleanup(&dev);
+	printf("[M4-TEST] test_m4_default_enable_routing_multisensor_and_idle PASS (12-scene routing + breaker + 10s idle + 9-shot CG142/Tintless/OV50D40 replay)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1943,6 +2179,7 @@ main(int argc, char **argv)
 	test_m4_phase2_ipe_4slot_recycle_regression();
 	test_m4_phase2_ofe_warm_cache_and_telemetry();
 	test_m4_phase2_ofe_warm_fast_reuse();
+	test_m4_default_enable_routing_multisensor_and_idle();
 	printf("CAM_M4_HW_EXEC_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -1997,13 +2234,21 @@ def check_static_hygiene(repo: Path) -> None:
         "--m4-hw-exec", "--m4-raw10", "--m4-synthetic-raw", "--m4-out-nv12",
         "--m4-warmup-frames", "--m4-repeat", "--m4-scene", "--m2-cdm-selftest",
         "CAM3AD_OP_RENDER_STILL", "CAM3AD_OP_STILL_SHUTDOWN",
+        "CAM3AD_M4_IDLE_TIMEOUT_SEC", "cam3ad_m4_should_idle_shutdown",
+        "sensor_tuning[sid].tdm", "cam3ad_m2_pack_tintless_stats_from_bg",
     ]:
         assert flag in main_txt, f"M4 symbol/flag {flag} missing in cam3ad_main.c"
 
     sp_c = (repo / "userland/camera_isp_spectra.c").read_text(encoding="utf-8")
-    for sym in ["isp_spectra_m4_enabled", "sp_render_still_m4_via_cam3ad", "sp_shutdown_m4_still_if_active", "/private/var/tmp/redwood_m4_still"]:
+    for sym in [
+        "isp_spectra_m4_enabled", "sp_render_still_m4_via_cam3ad", "sp_shutdown_m4_still_if_active",
+        "/private/var/tmp/redwood_m4_still", "/private/var/tmp/redwood_m4_off",
+        "sp_m4_decide_still_route", "sp_m4_breaker_record", "isp_spectra_should_prefer_m4_still",
+    ]:
         assert sym in sp_c, f"M4 production integration {sym} missing in camera_isp_spectra.c"
-    print("[Gate 1] Static hygiene & M4 Phase 1+2 CLI/RPC/runtime wiring PASS")
+    stream_inc = (repo / "userland/camera_device_stream.inc").read_text(encoding="utf-8")
+    assert "isp_spectra_should_prefer_m4_still(" in stream_inc, "camera_device_stream.inc must route via isp_spectra_should_prefer_m4_still"
+    print("[Gate 1] Static hygiene & M4 Phase 1+2+Default-Enable CLI/RPC/runtime wiring PASS")
 
 
 def run_host_asan(repo: Path) -> None:

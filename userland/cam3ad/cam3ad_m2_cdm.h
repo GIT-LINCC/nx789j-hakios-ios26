@@ -307,6 +307,8 @@ typedef struct cam3ad_m2_scene_cfg {
 	uint32_t ipe_profile;      /* default CAM3AD_IPE_PROFILE_DEFAULT (0u -> Pass ID 5 IPEGenericPassDefault: full NPS+PPS, no port 43) */
 	uint32_t fps;              /* default 30 */
 	uint32_t camera_id;        /* default 0 (OV50E40 main wide) */
+	uint32_t sensor_id;        /* 0/1 = OV50E40 Wide (SensorMode 1), 3 = OV50D40 UltraWide (SensorMode 0) */
+	uint32_t bayer_order;      /* 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR (mapped via cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer) */
 	uint64_t request_id;       /* default 1 */
 	uint32_t mfnr_frame_idx;   /* 0 = 1F / anchor, 1..4 = MFNR merge */
 	uint32_t mfnr_total_frames;/* 1 = 1F, 5 = 5F-MFNR */
@@ -317,7 +319,16 @@ typedef struct cam3ad_m2_scene_cfg {
 	float    drc_gain;
 	float    drc_gain_dark;    /* IPE AEC +0xd8 DRCGainDark (Slot B seq=71: 1.000000f) */
 	float    ofe_drc_gain_dark;/* OFE SWTMC +0x0cc DRCGainDark (Slot B seq=69: 1.217867f) */
-	float    digital_gain;     /* default 1.0f (decoupled from drc_gain; OFE +0x100/+0x178/+0x1bc) */
+	float    digital_gain;     /* default 1.0f (decoupled from drc_gain; OFE +0x100/+0x1bc) */
+	float    bls_digital_gain; /* optional CG142 +0x178 residual digital gain (<=0 => inherit digital_gain) */
+	uint32_t post_raw_boost_mode;           /* CG142 +0x22c (3 => use post_raw_digital_gain) */
+	int32_t  post_raw_sensitivity_boost_pct;/* CG142 +0x230 (>=1 => pct/100.0f override) */
+	float    post_raw_digital_gain;         /* CG142 +0x234 */
+	float    post_raw_internal_gain;        /* CG142 +0x238 */
+	bool     has_dynamic_black_level;       /* true => populate CG142 +0x1cc..+0x1eb dynamicBlackLevel[4] */
+	float    dynamic_black_level[4];
+	const cam3ad_ofe_tintless_stats_t *p_tintless_stats; /* optional non-owning LSC502 Tintless232 stats */
+	uint64_t tintless_hash;                 /* FNV-1a 64-bit digest of p_tintless_stats (0 when NULL) */
 	float    cct;
 	float    awb_gain_r;       /* default 1.8f (Slot B seq=69: 2.090427f) */
 	float    awb_gain_g;       /* default 1.0f (Slot B seq=69: 1.000000f) */
@@ -525,6 +536,32 @@ int32_t cam3ad_m2_init_image_format_fallback(cam3ad_camx_image_format_t *fmt,
 /* Populate Stock RedMagic 10 Pro ChiTuningModeParameter (numModes=7, sensor=1, usecase=1 Snapshot, feature1=2). */
 void cam3ad_m2_init_tuning_mode_default(cam3ad_chi_tuning_mode_param_t *out);
 
+/* Sensor-aware ChiTuningModeParameter: OV50D40 UltraWide (sensor_id=3) selects SensorMode 0 (4096x3072),
+ * while OV50E40 Wide (sensor_id=0/1) preserves SensorMode 1 (4096x3072). */
+void cam3ad_m2_init_tuning_mode_for_sensor(uint32_t sensor_id, cam3ad_chi_tuning_mode_param_t *out);
+
+/* Binary-verified Bayer order -> CamX OFE sensorPixelFormat inverse table
+ * (libcamxofehwl.so:0x38a58 & libhwliqinterface2.so:0x750e0:
+ *  redwood bayer 0=RGGB->3, 1=GRBG->2, 2=GBRG->0, 3=BGGR->1). */
+uint32_t cam3ad_m2_ofe_sensor_pixel_fmt_from_bayer(uint32_t bayer);
+
+/* Decoupled 20-byte BG grid cell matching cam3ad_bg_cell_t (verified via _Static_assert in cam3ad_main.c). */
+typedef struct cam3ad_m2_bg_cell_in {
+	uint32_t r_sum;
+	uint32_t b_sum;
+	uint32_t gr_sum;
+	uint32_t gb_sum;
+	uint16_t valid_cnt;
+	uint16_t sat_cnt;
+} cam3ad_m2_bg_cell_in_t;
+
+_Static_assert(sizeof(cam3ad_m2_bg_cell_in_t) == 20u, "cam3ad_m2_bg_cell_in_t must be 20 B");
+
+/* Pack live 64x48 14-bit BG stats grid into Stock 0x54020-byte LSC502 Tintless232 payload and return
+ * a deterministic non-zero FNV-1a 64-bit digest (0 if inputs are NULL or all cells empty). */
+uint64_t cam3ad_m2_pack_tintless_stats_from_bg(const cam3ad_m2_bg_cell_in_t *cells_3072,
+    uint32_t sat_limit, cam3ad_ofe_tintless_stats_t *out);
+
 /* Extract live TMC/Gamma/UVGamma/GTM handoff blobs from OFEExecuteOut (+0x3b8/+0x3c0/+0x23d0/+0x25d8). */
 void cam3ad_m2_extract_ofe_handoff(const cam3ad_ofe_hwl_execute_out_t *ofe_out,
     cam3ad_m2_ofe_to_ipe_handoff_t *handoff);
@@ -631,8 +668,11 @@ typedef struct cam3ad_m4_shot_params {
 	uint32_t height;
 	uint32_t stride;
 	uint32_t out_format;      /* 0 => NV12 (default for live camera), or NV12/NV21 */
+	uint32_t sensor_id;       /* 0/1 => OV50E40 Wide, 3 => OV50D40 UltraWide */
+	uint32_t bayer_order;     /* 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR */
 	float    sensor_gain;
 	float    digital_gain;
+	float    bls_digital_gain;/* optional CG142 +0x178 residual digital gain (<=0 => digital_gain) */
 	float    drc_gain;
 	float    wb_r;
 	float    wb_g;
@@ -642,6 +682,8 @@ typedef struct cam3ad_m4_shot_params {
 	bool     flash_on;
 	float    led_sensitivity;
 	uint32_t led_idx;
+	const cam3ad_ofe_tintless_stats_t *p_tintless_stats; /* optional LSC502 Tintless232 stats */
+	uint64_t tintless_hash;
 } cam3ad_m4_shot_params_t;
 
 /* Per-shot warm-session execution telemetry */
@@ -694,6 +736,7 @@ typedef struct cam3ad_m4_session {
 	uint32_t                        width;
 	uint32_t                        height;
 	uint32_t                        out_format;
+	uint32_t                        bayer_order;
 	uint32_t                        raw_stride;
 	uint32_t                        raw_bytes;
 	uint32_t                        out_stride;
@@ -728,6 +771,8 @@ typedef struct cam3ad_m4_session {
 	uint32_t                        ofe_prev_height;
 	uint32_t                        ofe_prev_raw_format;
 	uint32_t                        ofe_prev_camera_id;
+	uint32_t                        ofe_prev_sensor_id;
+	uint32_t                        ofe_prev_bayer_order;
 	void                           *ofe_prev_tdm;
 	cam3ad_chi_tuning_mode_param_t  ofe_prev_tmode;
 	float                           ofe_prev_lux;
@@ -739,7 +784,16 @@ typedef struct cam3ad_m4_session {
 	float                           ofe_prev_awb_g;
 	float                           ofe_prev_awb_b;
 	float                           ofe_prev_dig_gain;
+	float                           ofe_prev_bls_dig_gain;
 	float                           ofe_prev_drc_dark;
+	uint32_t                        ofe_prev_post_raw_mode;
+	int32_t                         ofe_prev_post_raw_pct;
+	float                           ofe_prev_post_raw_dig;
+	float                           ofe_prev_post_raw_int;
+	bool                            ofe_prev_has_dyn_bl;
+	float                           ofe_prev_dyn_bl[4];
+	bool                            ofe_prev_has_tintless;
+	uint64_t                        ofe_prev_tintless_hash;
 	float                           ofe_prev_trigger_cur[128];
 } cam3ad_m4_session_t;
 
@@ -769,8 +823,13 @@ uint32_t cam3ad_m4_get_rss_kb(void);
 bool     cam3ad_m4_parse_scene_arg(const char *arg, cam3ad_m2_scene_cfg_t *out_scene);
 void     cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
              const cam3ad_m4_live_3a_t *live_3a, cam3ad_m2_scene_cfg_t *out_scene);
+int      cam3ad_m4_session_open_ex(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
+             const cam3ad_m2_hwl_ops_t *ops, uint32_t width, uint32_t height, uint32_t out_format,
+             uint32_t bayer_order);
 int      cam3ad_m4_session_open(cam3ad_m4_session_t *sess, cam3ad_csl_shim_ctx_t *csl,
              const cam3ad_m2_hwl_ops_t *ops, uint32_t width, uint32_t height, uint32_t out_format);
+bool     cam3ad_m4_should_idle_shutdown(bool rt_active, bool has_shm, uint64_t now_us,
+             uint64_t last_activity_us, uint32_t timeout_sec);
 int      cam3ad_m4_session_render_frame(cam3ad_m4_session_t *sess, const cam3ad_m2_scene_cfg_t *scene,
              void *tdm, const uint8_t *raw10_in, uint32_t raw10_bytes,
              uint8_t *nv12_out, uint32_t nv12_cap, cam3ad_m4_shot_result_t *res);
