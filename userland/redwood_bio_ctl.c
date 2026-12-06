@@ -23,6 +23,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "redwood_anisette_util.h"
 #include "redwood_bio_cam.h"
 #include "redwood_bio_ui_geom.h"
 
@@ -234,6 +235,19 @@ cmd_doctor(void)
 	}
 	printf("storefront: %s\n", sf);
 
+	char ani_raw[320] = "", ani_clean[320] = "";
+	bool ani_on = false;
+	int afd = open(RW_ANISETTE_URL_PATH, O_RDONLY);
+	if (afd >= 0) {
+		ssize_t n = read(afd, ani_raw, sizeof(ani_raw) - 1u);
+		close(afd);
+		if (n > 0) {
+			ani_raw[n] = '\0';
+			ani_on = rw_anisette_sanitize_url(ani_raw, ani_clean, sizeof(ani_clean));
+		}
+	}
+	printf("anisette_relay: %s\n", ani_on ? ani_clean : "off (opt-in via redwood_bio_ctl anisette <url>)");
+
 	bool sub_ok = (access("/var/jb/usr/lib/libsubstrate.dylib", R_OK) == 0);
 	printf("akd_kc_substrate: %s (/var/jb/usr/lib/libsubstrate.dylib)\n", sub_ok ? "PASS" : "MISSING");
 	if (!sub_ok) warnings++;
@@ -356,6 +370,52 @@ main(int argc, char **argv)
 		printf("CLEAR_FACE_OK\n");
 		return 0;
 	}
+	if (strcmp(cmd, "anisette") == 0) {
+		if (argc < 3) {
+			char raw[320] = "", clean[320] = "";
+			int fd = open(RW_ANISETTE_URL_PATH, O_RDONLY);
+			if (fd >= 0) {
+				ssize_t n = read(fd, raw, sizeof(raw) - 1u);
+				close(fd);
+				if (n > 0) {
+					raw[n] = '\0';
+					if (rw_anisette_sanitize_url(raw, clean, sizeof(clean))) {
+						printf("ANISETTE_RELAY=%s\n", clean);
+						return 0;
+					}
+				}
+			}
+			printf("ANISETTE_RELAY=off\n");
+			return 0;
+		}
+		if (strcmp(argv[2], "off") == 0) {
+			unlink(RW_ANISETTE_URL_PATH);
+			printf("ANISETTE_RELAY_SET=off\n");
+			return 0;
+		}
+		char clean[320] = "";
+		if (!rw_anisette_sanitize_url(argv[2], clean, sizeof(clean))) {
+			printf("Invalid Anisette URL (use http://host:port or https://host/path or off)\n");
+			return 2;
+		}
+		(void)mkdir("/private/var/hakios_sapd", 0755);
+		int fd = open(RW_ANISETTE_URL_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd < 0) {
+			perror("open anisette_url.txt");
+			return 3;
+		}
+		size_t clen = strlen(clean);
+		ssize_t w1 = write(fd, clean, clen);
+		ssize_t w2 = write(fd, "\n", 1);
+		(void)fchmod(fd, 0644);
+		(void)fchown(fd, RW_BIO_MOBILE_UID, RW_BIO_MOBILE_GID);
+		close(fd);
+		if (w1 != (ssize_t)clen || w2 != 1) {
+			return 3;
+		}
+		printf("ANISETTE_RELAY_SET=%s\n", clean);
+		return 0;
+	}
 	if (strcmp(cmd, "mode") == 0 && argc >= 3) {
 		const char *m = argv[2];
 		int mrc = rw_bio_write_mode_file(m);
@@ -400,6 +460,6 @@ main(int argc, char **argv)
 		close(fd);
 		return got_hold ? 0 : 1;
 	}
-	printf("Usage: redwood_bio_ctl <status|doctor|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode>\n");
+	printf("Usage: redwood_bio_ctl <status|doctor|anisette|probe-front|enroll-face|verify-face|unlock-face|clear-face|test-ufp|mode>\n");
 	return 2;
 }

@@ -47,6 +47,10 @@ def gate1_static_and_lf() -> None:
     assert "Placeholder.mill" in mtxt
     assert "_addiTunesStoreAccountType" in mtxt
     assert "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" in mtxt
+    assert "AKNativeAnisetteService" in mtxt and "AKAnisetteProvisioningController" in mtxt
+    assert "AMSAnisette" in mtxt and "RW_ANISETTE_URL_PATH" in mtxt
+    ani_h = REPO / "userland/redwood_anisette_util.h"
+    assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 
     sapd_plist = REPO / "userland/com.redwood.sapd.plist"
     assert sapd_plist.is_file() and b"\r\n" not in sapd_plist.read_bytes()
@@ -73,11 +77,12 @@ def gate1_static_and_lf() -> None:
 
 
 def gate2_asan_token_extractor(cc: str) -> None:
-    print("[2/3] Running ASan+UBSan host unit test for apiToken JSON string extractor...")
+    print("[2/3] Running ASan+UBSan host unit tests for apiToken extractor & Anisette URL/rinfo parser...")
     c_code = r"""
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "redwood_anisette_util.h"
 
 static size_t extract_longest_quoted(const char *body, char *out, size_t out_cap) {
     size_t best_len = 0;
@@ -114,6 +119,27 @@ int main(void) {
     /* Oversized string exceeding out_cap must not overflow */
     char tiny[32];
     assert(extract_longest_quoted(json, tiny, sizeof(tiny)) == 0);
+
+    /* v40 Anisette URL sanitizer & routingInfo parser */
+    char u[128];
+    assert(rw_anisette_sanitize_url("  http://192.168.1.13:6969 \r\n", u, sizeof(u)) == true);
+    assert(strcmp(u, "http://192.168.1.13:6969") == 0);
+    assert(rw_anisette_sanitize_url("https://ani.local/v3/get_headers\n", u, sizeof(u)) == true);
+    assert(strcmp(u, "https://ani.local/v3/get_headers") == 0);
+    assert(rw_anisette_sanitize_url("off\n", u, sizeof(u)) == false);
+    assert(rw_anisette_sanitize_url("OFF", u, sizeof(u)) == false);
+    assert(rw_anisette_sanitize_url("# http://commented:6969", u, sizeof(u)) == false);
+    assert(rw_anisette_sanitize_url("file:///etc/passwd", u, sizeof(u)) == false);
+    assert(rw_anisette_sanitize_url("http://", u, sizeof(u)) == false);
+    assert(rw_anisette_sanitize_url("http://bad host:6969", u, sizeof(u)) == false);
+    assert(rw_anisette_sanitize_url("http://127.0.0.1:6969", u, 10) == false);
+
+    assert(rw_anisette_parse_rinfo("17106176") == 17106176ULL);
+    assert(rw_anisette_parse_rinfo(" 50660608 ") == 50660608ULL);
+    assert(rw_anisette_parse_rinfo(NULL) == RW_ANISETTE_DEFAULT_RINFO);
+    assert(rw_anisette_parse_rinfo("") == RW_ANISETTE_DEFAULT_RINFO);
+    assert(rw_anisette_parse_rinfo("notanumber") == RW_ANISETTE_DEFAULT_RINFO);
+    assert(rw_anisette_parse_rinfo("99999999999999999999999999999999") == RW_ANISETTE_DEFAULT_RINFO);
     puts("ASAN_TOKEN_EXTRACTOR_OK");
     return 0;
 }
@@ -122,13 +148,13 @@ int main(void) {
         src = Path(td) / "t.c"
         exe = Path(td) / "t"
         src.write_text(c_code, encoding="utf-8")
-        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror"]
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{REPO / 'userland'}"]
         if os.name != "nt":
             flags += ["-fsanitize=address,undefined"]
         subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
         assert "ASAN_TOKEN_EXTRACTOR_OK" in r.stdout
-    print("  PASS: ASan+UBSan apiToken extractor verified")
+    print("  PASS: ASan+UBSan apiToken + Anisette URL/rinfo parsers verified")
 
 
 def gate3_pack_ast_check() -> None:

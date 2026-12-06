@@ -34,6 +34,8 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include "redwood_anisette_util.h"
+
 #define SAPD_SIGN_URL "http://127.0.0.1:8099/sign"
 #define DEFAULT_STOREFRONT "143465-19,29"
 
@@ -1070,6 +1072,369 @@ install_akd_kc_hooks(void)
 }
 
 /* ============================================================================
+ * PART 4: Opt-in Anisette-v3 HTTP Relay (AKNativeAnisetteService /
+ *         AKAnisetteProvisioningController / AMSAnisette)
+ *
+ * Default OFF (when /private/var/hakios_sapd/anisette_url.txt is absent or
+ * "off", 100% passthrough to Apple's original implementation).
+ * ============================================================================ */
+
+typedef id (*rw_objc_init_fn_t)(__attribute__((ns_consumed)) id, SEL) __attribute__((ns_returns_retained));
+static _Thread_local int t_in_anisette_fetch = 0;
+
+static NSString *
+rw_anisette_configured_url(void)
+{
+	char raw[320] = "";
+	char clean[320] = "";
+	int fd = open(RW_ANISETTE_URL_PATH, O_RDONLY);
+	if (fd < 0) {
+		return nil;
+	}
+	ssize_t n = read(fd, raw, sizeof(raw) - 1u);
+	close(fd);
+	if (n <= 0) {
+		return nil;
+	}
+	raw[n] = '\0';
+	if (!rw_anisette_sanitize_url(raw, clean, sizeof(clean))) {
+		return nil;
+	}
+	return [NSString stringWithUTF8String:clean];
+}
+
+static NSDictionary *
+rw_fetch_anisette_headers(void)
+{
+	if (t_in_anisette_fetch > 0) {
+		return nil;
+	}
+	NSString *urlStr = rw_anisette_configured_url();
+	if (urlStr == nil) {
+		return nil;
+	}
+	NSURL *url = [NSURL URLWithString:urlStr];
+	if (url == nil) {
+		return nil;
+	}
+
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+	__block NSData *respData = nil;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSessionDataTask *task = [rw_sapd_session() dataTaskWithRequest:req
+	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+		(void)err;
+		long status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+		if (status == 200 && body.length > 0 && body.length <= 65536) {
+			respData = body;
+		}
+		dispatch_semaphore_signal(sem);
+	}];
+	[task resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC));
+	t_in_anisette_fetch--;
+
+	if (respData == nil) {
+		return nil;
+	}
+	id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return nil;
+	}
+	NSDictionary *dict = (NSDictionary *)parsed;
+	id otp = dict[@"X-Apple-I-MD"];
+	id mid = dict[@"X-Apple-I-MD-M"];
+	if (![otp isKindOfClass:[NSString class]] || [(NSString *)otp length] == 0 ||
+	    ![mid isKindOfClass:[NSString class]] || [(NSString *)mid length] == 0) {
+		return nil;
+	}
+
+	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:10];
+	static NSString *const kCopyKeys[] = {
+		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
+		@"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO", @"X-MMe-Client-Info",
+		@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-Locale",
+	};
+	for (size_t i = 0; i < sizeof(kCopyKeys) / sizeof(kCopyKeys[0]); i++) {
+		id v = dict[kCopyKeys[i]];
+		if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+			out[kCopyKeys[i]] = v;
+		} else if ([v isKindOfClass:[NSNumber class]]) {
+			out[kCopyKeys[i]] = [(NSNumber *)v stringValue];
+		}
+	}
+	if (out[@"X-Apple-I-MD-RINFO"] == nil) {
+		out[@"X-Apple-I-MD-RINFO"] = [NSString stringWithFormat:@"%llu", (unsigned long long)RW_ANISETTE_DEFAULT_RINFO];
+	}
+	return out;
+}
+
+static id
+rw_build_ak_anisette_data(NSDictionary *hdrs)
+{
+	if (hdrs == nil) {
+		return nil;
+	}
+	Class cls = objc_getClass("AKAnisetteData");
+	if (cls == Nil) {
+		return nil;
+	}
+	id allocObj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	id data = allocObj != nil ? ((rw_objc_init_fn_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+	if (data == nil) {
+		return nil;
+	}
+	NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+	NSString *otp = hdrs[@"X-Apple-I-MD"];
+	NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"];
+	uint64_t rinfo = rw_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+
+	((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setMachineID:"), mid);
+	((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setOneTimePassword:"), otp);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(data, sel_registerName("setRoutingInfo:"), rinfo);
+	return data;
+}
+
+/* AKNativeAnisetteService hooks (inside akd) */
+static void (*orig_nat_fetch)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_nat_fetch(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			NSDictionary *hdrs = rw_fetch_anisette_headers();
+			id akd = rw_build_ak_anisette_data(hdrs);
+			if (akd != nil) {
+				rw_log("redwood_store[%s]: AKNativeAnisetteService relay OK (rinfo=%s)\n",
+				    g_proc, ((NSString *)hdrs[@"X-Apple-I-MD-RINFO"]).UTF8String);
+				completion(akd, nil);
+				return;
+			}
+			orig_nat_fetch(self, _cmd, prov, completion);
+		});
+		return;
+	}
+	orig_nat_fetch(self, _cmd, prov, completion);
+}
+
+static void (*orig_nat_prov)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_nat_prov(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_nat_prov(self, _cmd, completion);
+		});
+		return;
+	}
+	orig_nat_prov(self, _cmd, completion);
+}
+
+static void (*orig_nat_sync)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_nat_sync(id self, SEL _cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_nat_sync(self, _cmd, simData, completion);
+		});
+		return;
+	}
+	orig_nat_sync(self, _cmd, simData, completion);
+}
+
+/* AKAnisetteProvisioningController hooks (client-side AuthKit.framework) */
+static id (*orig_apc_data_err)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_apc_data_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (rw_anisette_configured_url() != nil) {
+		id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	return orig_apc_data_err(self, _cmd, error);
+}
+
+static void (*orig_apc_data_comp)(id, SEL, void (^)(id, NSError *));
+static void
+hook_apc_data_comp(id self, SEL _cmd, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_apc_data_comp(self, _cmd, completion);
+		});
+		return;
+	}
+	orig_apc_data_comp(self, _cmd, completion);
+}
+
+static id (*orig_apc_req_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_apc_req_err(id self, SEL _cmd, id req, NSError *__autoreleasing *error)
+{
+	if (rw_anisette_configured_url() != nil) {
+		id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	return orig_apc_req_err(self, _cmd, req, error);
+}
+
+static void (*orig_apc_req_comp)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_apc_req_comp(id self, SEL _cmd, id req, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_apc_req_comp(self, _cmd, req, completion);
+		});
+		return;
+	}
+	orig_apc_req_comp(self, _cmd, req, completion);
+}
+
+static id (*orig_apc_fetch_err)(id, SEL, BOOL, NSError *__autoreleasing *);
+static id
+hook_apc_fetch_err(id self, SEL _cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+	if (rw_anisette_configured_url() != nil) {
+		id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	return orig_apc_fetch_err(self, _cmd, prov, error);
+}
+
+static void (*orig_apc_fetch_comp)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_apc_fetch_comp(id self, SEL _cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = rw_build_ak_anisette_data(rw_fetch_anisette_headers());
+			if (akd != nil) {
+				completion(akd, nil);
+				return;
+			}
+			orig_apc_fetch_comp(self, _cmd, prov, completion);
+		});
+		return;
+	}
+	orig_apc_fetch_comp(self, _cmd, prov, completion);
+}
+
+static void (*orig_apc_prov_comp)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_apc_prov_comp(id self, SEL _cmd, void (^completion)(BOOL, NSError *))
+{
+	if (completion != nil && rw_anisette_configured_url() != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (rw_fetch_anisette_headers() != nil) {
+				completion(YES, nil);
+				return;
+			}
+			orig_apc_prov_comp(self, _cmd, completion);
+		});
+		return;
+	}
+	orig_apc_prov_comp(self, _cmd, completion);
+}
+
+/* AMSAnisette class hook (+headersForRequest:account:type:bag:) */
+static id (*orig_ams_anisette_hdrs)(id, SEL, id, id, long, id);
+static id
+hook_ams_anisette_hdrs(id self, SEL _cmd, id req, id account, long type, id bag)
+{
+	if (rw_anisette_configured_url() != nil) {
+		NSDictionary *hdrs = rw_fetch_anisette_headers();
+		Class promiseCls = objc_getClass("AMSPromise");
+		if (hdrs != nil && promiseCls != Nil) {
+			id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), hdrs);
+			if (p != nil) {
+				return p;
+			}
+		}
+	}
+	return orig_ams_anisette_hdrs(self, _cmd, req, account, type, bag);
+}
+
+static void
+install_anisette_hooks(void)
+{
+	static bool done_nat = false;
+	static bool done_apc = false;
+	static bool done_ams_ani = false;
+
+	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
+		done_nat = true;
+		int cnt = 0;
+		cnt += rw_hook_method("AKNativeAnisetteService", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:",
+		    false, (IMP)hook_nat_fetch, (IMP *)&orig_nat_fetch) ? 1 : 0;
+		cnt += rw_hook_method("AKNativeAnisetteService", "provisionAnisetteWithCompletion:",
+		    false, (IMP)hook_nat_prov, (IMP *)&orig_nat_prov) ? 1 : 0;
+		cnt += rw_hook_method("AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:",
+		    false, (IMP)hook_nat_sync, (IMP *)&orig_nat_sync) ? 1 : 0;
+		rw_log("redwood_store[%s]: AKNativeAnisetteService opt-in relay armed (%d)\n", g_proc, cnt);
+	}
+	if (!done_apc && objc_getClass("AKAnisetteProvisioningController") != Nil) {
+		done_apc = true;
+		int cnt = 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "anisetteDataWithError:",
+		    false, (IMP)hook_apc_data_err, (IMP *)&orig_apc_data_err) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "anisetteDataWithCompletion:",
+		    false, (IMP)hook_apc_data_comp, (IMP *)&orig_apc_data_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "anisetteDataForURLRequest:error:",
+		    false, (IMP)hook_apc_req_err, (IMP *)&orig_apc_req_err) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "anisetteDataForURLRequest:completion:",
+		    false, (IMP)hook_apc_req_comp, (IMP *)&orig_apc_req_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:error:",
+		    false, (IMP)hook_apc_fetch_err, (IMP *)&orig_apc_fetch_err) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:",
+		    false, (IMP)hook_apc_fetch_comp, (IMP *)&orig_apc_fetch_comp) ? 1 : 0;
+		cnt += rw_hook_method("AKAnisetteProvisioningController", "provisionWithCompletion:",
+		    false, (IMP)hook_apc_prov_comp, (IMP *)&orig_apc_prov_comp) ? 1 : 0;
+		rw_log("redwood_store[%s]: AKAnisetteProvisioningController opt-in relay armed (%d)\n", g_proc, cnt);
+	}
+	if (!done_ams_ani && objc_getClass("AMSAnisette") != Nil) {
+		done_ams_ani = true;
+		if (rw_hook_method("AMSAnisette", "headersForRequest:account:type:bag:",
+		        true, (IMP)hook_ams_anisette_hdrs, (IMP *)&orig_ams_anisette_hdrs)) {
+			rw_log("redwood_store[%s]: AMSAnisette opt-in relay armed (1)\n", g_proc);
+		}
+	}
+}
+
+/* ============================================================================
  * dyld image callback & constructor
  * ============================================================================ */
 
@@ -1082,6 +1447,7 @@ rw_install_all_objc_hooks(void)
 	try_hook_pat();
 	install_mescal_hooks();
 	install_store_hooks();
+	install_anisette_hooks();
 	pthread_mutex_unlock(&g_store_hook_lock);
 }
 
@@ -1113,6 +1479,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	if (strcmp(base, "NetworkServiceProxy") == 0 ||
 	    strcmp(base, "AppleMediaServices") == 0 ||
 	    strcmp(base, "AccountsDaemon") == 0 ||
+	    strcmp(base, "AuthKit") == 0 ||
 	    strcmp(base, "iTunesStore") == 0) {
 		rw_install_all_objc_hooks();
 		/* Retry once asynchronously in case dyld4 delayed-dlopen mapped ObjC classes after add_image */
