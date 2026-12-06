@@ -53,6 +53,8 @@ def gate1_static_and_lf() -> None:
     assert "AKAnisetteProvisioningService" in mtxt and "hook_svc_fetch" in mtxt
     assert "should_hactivate" in mtxt and "MobileActivationDaemon" in mtxt and "mobileactivationd" in mtxt
     assert "g_needs_kc_compat" in mtxt and "g_is_appleaccountd" in mtxt and "!g_is_accountsd" in mtxt
+    assert "ams_isLocalAccount" in mtxt and "rw_fetch_store_amd_headers" in mtxt
+    assert "legacyAnisetteDataForDSID:withCompletion:" in mtxt and "_fetchAnisetteDataAndProvisionIfNecessary:error:" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 
@@ -67,6 +69,7 @@ def gate1_static_and_lf() -> None:
     assert ani_plist.is_file() and b"\r\n" not in ani_plist.read_bytes()
     amtxt = ani_mm.read_text(encoding="utf-8")
     assert "INADDR_LOOPBACK" in amtxt and "midFinishProvisioning" in amtxt and "apple_auth::ProfilePlatform::mac" in amtxt
+    assert "apple_auth::ProfileKind::store" in amtxt and "X-Apple-AMD-M" in amtxt and "/store" in amtxt
     assert "annibale" not in amtxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt

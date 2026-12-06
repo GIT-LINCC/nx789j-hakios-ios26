@@ -287,8 +287,8 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "InactiveHardMemoryLimit": 48,
     },
     "com.apple.amsengagementd": {
-        "ActiveSoftMemoryLimit": 64,
-        "InactiveHardMemoryLimit": 48,
+        "ActiveSoftMemoryLimit": 128,
+        "InactiveHardMemoryLimit": 96,
     },
     "com.apple.storekitd": {
         "ActiveSoftMemoryLimit": 48,

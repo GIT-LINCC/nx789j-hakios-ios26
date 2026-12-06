@@ -49,9 +49,12 @@
 #define RW_ANI_DEFAULT_PORT      6969u
 #define RW_ANI_DEFAULT_STATE_DIR "/private/var/hakios_sapd/adi"
 #define RW_ANI_PROFILE_NAME      "adi.pb"
+#define RW_ANI_STORE_PROF_NAME   "adi.pb"
 #define RW_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define RW_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
 #define RW_ANI_PROV_APP_NAME     "Setup"
+#define RW_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
+#define RW_ANI_STORE_FINISH_URL  "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
 #define RW_ANI_DEFAULT_RINFO     "17106176"
 
 static volatile sig_atomic_t g_stop = 0;
@@ -307,6 +310,46 @@ discover_ipv4_dns_servers(void)
 	return servers;
 }
 
+struct BadIpEntry {
+	uint32_t addr;
+	time_t   until;
+};
+static BadIpEntry g_bad_ips[16];
+static pthread_mutex_t g_bad_ip_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool
+is_bad_ip(struct in_addr a)
+{
+	time_t now = time(NULL);
+	bool bad = false;
+	pthread_mutex_lock(&g_bad_ip_mu);
+	for (size_t i = 0; i < sizeof(g_bad_ips) / sizeof(g_bad_ips[0]); i++) {
+		if (g_bad_ips[i].addr == a.s_addr && g_bad_ips[i].until > now) {
+			bad = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_bad_ip_mu);
+	return bad;
+}
+
+static void
+mark_bad_ip(struct in_addr a)
+{
+	time_t now = time(NULL);
+	pthread_mutex_lock(&g_bad_ip_mu);
+	size_t slot = 0;
+	for (size_t i = 0; i < sizeof(g_bad_ips) / sizeof(g_bad_ips[0]); i++) {
+		if (g_bad_ips[i].addr == a.s_addr || g_bad_ips[i].until <= now) {
+			slot = i;
+			break;
+		}
+	}
+	g_bad_ips[slot].addr = a.s_addr;
+	g_bad_ips[slot].until = now + 600;
+	pthread_mutex_unlock(&g_bad_ip_mu);
+}
+
 static int
 connect_nonblock_ms(struct in_addr addr, uint16_t port, int timeout_ms)
 {
@@ -401,8 +444,14 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	if (u.query.length) path = [path stringByAppendingFormat:@"?%@", u.query];
 
 	std::vector<struct in_addr> ips;
-	for (const auto &srv : discover_ipv4_dns_servers()) {
+	auto servers = discover_ipv4_dns_servers();
+	for (const auto &srv : servers) {
 		udp_dns_a_all(srv.c_str(), host.UTF8String, ips);
+		size_t good = 0;
+		for (const auto &ip : ips) {
+			if (!is_bad_ip(ip)) good++;
+		}
+		if (good >= 2u) break;
 	}
 	if (ips.empty()) {
 		struct addrinfo hints, *res = NULL;
@@ -419,10 +468,16 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 
 	int fd = -1;
 	char ipbuf[64] = "";
-	for (const auto &ip : ips) {
-		inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
-		fd = connect_nonblock_ms(ip, 443, 3000);
-		if (fd >= 0) break;
+	/* Pass 1: try non-blacklisted IPs first (1.8s fast failover); Pass 2: fallback to blacklisted IPs if all failed */
+	for (int pass = 0; pass < 2 && fd < 0; pass++) {
+		for (const auto &ip : ips) {
+			bool bad = is_bad_ip(ip);
+			if ((pass == 0 && bad) || (pass == 1 && !bad)) continue;
+			inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
+			fd = connect_nonblock_ms(ip, 443, 1800);
+			if (fd >= 0) break;
+			if (pass == 0) mark_bad_ip(ip);
+		}
 	}
 	if (fd < 0) {
 		fprintf(stderr, "[redwood_anisetted] connect failed for %s (%zu candidates)\n", host.UTF8String, ips.size());
@@ -524,20 +579,29 @@ struct AnisetteState {
 	apple_auth::HardwareId hw{};
 	std::string device_id;
 	std::string local_user_hash;
+	std::string store_guid;
 	std::string routing_info = RW_ANI_DEFAULT_RINFO;
 	std::unique_ptr<apple_auth::Profile> profile;
+	std::unique_ptr<apple_auth::Profile> store_profile;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
+	std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
 
 	void ensure_identity_locked(void) {
-		if (!device_id.empty() && !local_user_hash.empty()) return;
-		arc4random_buf(hw.data(), hw.size());
-		uint8_t lu_raw[32];
-		arc4random_buf(lu_raw, sizeof(lu_raw));
-		local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
-		device_id = [[[NSUUID UUID] UUIDString] UTF8String];
-		routing_info = RW_ANI_DEFAULT_RINFO;
+		if (device_id.empty() || local_user_hash.empty()) {
+			arc4random_buf(hw.data(), hw.size());
+			uint8_t lu_raw[32];
+			arc4random_buf(lu_raw, sizeof(lu_raw));
+			local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
+			device_id = [[[NSUUID UUID] UUIDString] UTF8String];
+			routing_info = RW_ANI_DEFAULT_RINFO;
+		}
+		if (store_guid.empty()) {
+			uint8_t g_raw[6];
+			arc4random_buf(g_raw, sizeof(g_raw));
+			store_guid = bytes_to_hex(g_raw, sizeof(g_raw), true);
+		}
 	}
 
 	bool save_meta_locked(void) const {
@@ -545,6 +609,7 @@ struct AnisetteState {
 			@"hw_hex": [NSString stringWithUTF8String:bytes_to_hex(hw.data(), hw.size(), false).c_str()],
 			@"device_id": [NSString stringWithUTF8String:device_id.c_str()],
 			@"local_user_hash": [NSString stringWithUTF8String:local_user_hash.c_str()],
+			@"store_guid": [NSString stringWithUTF8String:store_guid.c_str()],
 			@"rinfo": [NSString stringWithUTF8String:routing_info.c_str()],
 		};
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
@@ -563,6 +628,7 @@ struct AnisetteState {
 		NSString *hwHex = d[@"hw_hex"];
 		NSString *devId = d[@"device_id"];
 		NSString *lu = d[@"local_user_hash"];
+		NSString *sg = d[@"store_guid"];
 		NSString *ri = d[@"rinfo"];
 		if (![hwHex isKindOfClass:[NSString class]] || ![devId isKindOfClass:[NSString class]] ||
 		    ![lu isKindOfClass:[NSString class]]) {
@@ -573,23 +639,38 @@ struct AnisetteState {
 		hw = parsed_hw;
 		device_id = devId.UTF8String;
 		local_user_hash = lu.UTF8String;
+		if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
+			store_guid = sg.UTF8String;
+		}
 		if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
 			routing_info = ri.UTF8String;
 		}
 
 		std::vector<uint8_t> pb;
-		if (!read_whole_file(prof_path(), pb, 65536u)) {
-			return;
+		if (read_whole_file(prof_path(), pb, 65536u)) {
+			try {
+				auto p = apple_auth::Profile::import_file(
+				    apple_auth::ByteView(pb.data(), pb.size()), hw, RW_ANI_PROFILE_NAME);
+				profile = std::make_unique<apple_auth::Profile>(std::move(p));
+				fprintf(stderr, "[redwood_anisetted] loaded persisted ADI profile (%zu B, rinfo=%s)\n",
+				    pb.size(), routing_info.c_str());
+			} catch (const std::exception &e) {
+				fprintf(stderr, "[redwood_anisetted] persisted profile invalid (%s), will re-provision on demand\n", e.what());
+				profile.reset();
+			}
 		}
-		try {
-			auto p = apple_auth::Profile::import_file(
-			    apple_auth::ByteView(pb.data(), pb.size()), hw, RW_ANI_PROFILE_NAME);
-			profile = std::make_unique<apple_auth::Profile>(std::move(p));
-			fprintf(stderr, "[redwood_anisetted] loaded persisted ADI profile (%zu B, rinfo=%s)\n",
-			    pb.size(), routing_info.c_str());
-		} catch (const std::exception &e) {
-			fprintf(stderr, "[redwood_anisetted] persisted profile invalid (%s), will re-provision on demand\n", e.what());
-			profile.reset();
+
+		std::vector<uint8_t> spb;
+		if (read_whole_file(store_prof_path(), spb, 65536u)) {
+			try {
+				auto sp = apple_auth::Profile::import_file(
+				    apple_auth::ByteView(spb.data(), spb.size()), hw, RW_ANI_STORE_PROF_NAME);
+				store_profile = std::make_unique<apple_auth::Profile>(std::move(sp));
+				fprintf(stderr, "[redwood_anisetted] loaded persisted Store AMD profile (%zu B)\n", spb.size());
+			} catch (const std::exception &e) {
+				fprintf(stderr, "[redwood_anisetted] persisted Store profile invalid (%s), will re-provision on demand\n", e.what());
+				store_profile.reset();
+			}
 		}
 	}
 
@@ -730,14 +811,141 @@ struct AnisetteState {
 		return out;
 	}
 
+	bool provision_store_locked(bool force_reset) {
+		if (force_reset) {
+			store_profile.reset();
+			unlink(store_prof_path().c_str());
+		}
+		if (store_profile) return true;
+
+		(void)mkdir("/private/var/hakios_sapd", 0755);
+		(void)mkdir(state_dir.c_str(), 0700);
+		(void)chmod(state_dir.c_str(), 0700);
+		ensure_identity_locked();
+
+		NSMutableDictionary *hdrs = [@{
+			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
+			@"Content-Type": @"application/x-www-form-urlencoded",
+			@"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id.c_str()],
+			@"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash.c_str()],
+			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
+			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
+			@"X-Apple-I-Client-Time": [NSString stringWithUTF8String:iso_utc_now().c_str()],
+			@"X-Apple-I-TimeZone": @"UTC",
+			@"X-Apple-Locale": @"en_US",
+		} mutableCopy];
+
+		long st = 0;
+		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
+		if (st != 200 || !bagData.length) {
+			fprintf(stderr, "[redwood_anisetted] store lookup failed http=%ld\n", st);
+			return false;
+		}
+		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
+		NSDictionary *urls = [bagPl isKindOfClass:[NSDictionary class]] ? bagPl[@"urls"] : nil;
+		NSString *startUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midStartProvisioning"] : nil;
+		if (!startUrl.length) {
+			return false;
+		}
+
+		hdrs[@"X-Apple-I-Client-Time"] = [NSString stringWithUTF8String:iso_utc_now().c_str()];
+		NSString *startXml = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
+		NSData *spimResp = https_apple_ipv4(@"POST", startUrl, hdrs, [startXml dataUsingEncoding:NSUTF8StringEncoding], &st);
+		if (st != 200 || !spimResp.length) {
+			fprintf(stderr, "[redwood_anisetted] store midStartProvisioning failed http=%ld\n", st);
+			return false;
+		}
+		NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:NULL error:nil];
+		NSString *spimB64 = [spimPl isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"][@"spim"] : nil;
+		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
+		if (!spim.length) return false;
+
+		try {
+			apple_auth::ProvisioningSession ps(
+			    apple_auth::ByteView((const uint8_t *)spim.bytes, spim.length),
+			    hw, (uint32_t)time(NULL), apple_auth::ProfileKind::store);
+			std::string cpimB64 = apple_auth::base64(ps.request());
+
+			NSDictionary *storeHdrs = @{
+				@"User-Agent": @RW_ANI_STORE_USER_AGENT,
+				@"Content-Type": @"application/x-apple-plist",
+				@"Accept-Language": @"en-US",
+			};
+			NSString *endXml = [NSString stringWithFormat:
+			    @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+			    "<plist version=\"1.0\"><dict>"
+			    "<key>clientData</key><string>%s</string>"
+			    "<key>guid</key><string>%s</string>"
+			    "</dict></plist>", cpimB64.c_str(), store_guid.c_str()];
+			NSData *endResp = https_apple_ipv4(@"POST", @RW_ANI_STORE_FINISH_URL, storeHdrs,
+			    [endXml dataUsingEncoding:NSUTF8StringEncoding], &st);
+			if (st != 200 || !endResp.length) {
+				fprintf(stderr, "[redwood_anisetted] store amd-finish-provisioning failed http=%ld\n", st);
+				return false;
+			}
+			NSDictionary *endPl = [NSPropertyListSerialization propertyListWithData:endResp options:0 format:NULL error:nil];
+			NSString *siB64 = [endPl isKindOfClass:[NSDictionary class]] ? endPl[@"settingInfo"] : nil;
+			NSString *tkB64 = [endPl isKindOfClass:[NSDictionary class]] ? endPl[@"transportKey"] : nil;
+			NSData *si = [siB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:siB64 options:0] : nil;
+			NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
+			if (!si.length || tk.length != 16) {
+				fprintf(stderr, "[redwood_anisetted] store invalid settingInfo/transportKey\n");
+				return false;
+			}
+
+			apple_auth::Block tkBlk{};
+			memcpy(tkBlk.data(), tk.bytes, 16);
+			auto p = ps.finish(apple_auth::ByteView((const uint8_t *)si.bytes, si.length), tkBlk);
+			auto blob = p.export_file(hw, RW_ANI_STORE_PROF_NAME);
+			(void)save_meta_locked();
+			(void)atomic_write_file(store_prof_path(), blob.data(), blob.size(), 0600);
+			store_profile = std::make_unique<apple_auth::Profile>(std::move(p));
+			fprintf(stderr, "[redwood_anisetted] provisioned Store AMD OK (blob=%zu B)\n", blob.size());
+			return true;
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] store provision exception: %s\n", e.what());
+			return false;
+		}
+	}
+
+	std::string build_store_headers_json(bool force_reprovision) {
+		pthread_mutex_lock(&mu);
+		bool ok = provision_store_locked(force_reprovision);
+		std::string out;
+		if (ok && store_profile) {
+			try {
+				std::string mid = store_profile->machine_id_header();
+				std::string otp = store_profile->otp_header(apple_auth::time_counter(time(NULL)));
+				NSDictionary *d = @{
+					@"X-Apple-AMD": [NSString stringWithUTF8String:otp.c_str()],
+					@"X-Apple-AMD-M": [NSString stringWithUTF8String:mid.c_str()],
+					@"X-Apple-AMD-RINFO": [NSString stringWithUTF8String:routing_info.c_str()],
+				};
+				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+				if (json.length) {
+					out.assign((const char *)json.bytes, json.length);
+				}
+			} catch (const std::exception &e) {
+				fprintf(stderr, "[redwood_anisetted] store otp error: %s\n", e.what());
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		return out;
+	}
+
 	std::string build_health_json(void) {
 		pthread_mutex_lock(&mu);
 		bool prov = (profile != nullptr);
+		bool sprov = (store_profile != nullptr);
 		std::string ri = routing_info;
 		pthread_mutex_unlock(&mu);
-		char buf[192];
-		snprintf(buf, sizeof(buf), "{\"status\":\"ok\",\"provisioned\":%s,\"rinfo\":\"%s\",\"version\":\"%s\"}",
-		    prov ? "true" : "false", ri.c_str(), apple_auth::version());
+		char buf[256];
+		snprintf(buf, sizeof(buf),
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"rinfo\":\"%s\",\"version\":\"%s\"}",
+		    prov ? "true" : "false", sprov ? "true" : "false", ri.c_str(), apple_auth::version());
 		return std::string(buf);
 	}
 };
@@ -804,6 +1012,16 @@ handle_client(int cfd)
 			return;
 		}
 		bool reprov = (strcmp(path, "/reprovision") == 0 || strstr(path, "reprovision=1") != NULL);
+		if (strncmp(path, "/store", 6) == 0 && (path[6] == '\0' || path[6] == '?')) {
+			std::string body = g_state.build_store_headers_json(reprov);
+			if (!body.empty()) {
+				send_http_json(cfd, 200, "OK", body);
+			} else {
+				send_http_json(cfd, 503, "Service Unavailable", "{\"error\":\"store_provision_failed\"}");
+			}
+			close(cfd);
+			return;
+		}
 		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
 			std::string body = g_state.build_headers_json(reprov);
 			if (!body.empty()) {

@@ -723,8 +723,8 @@ xnu-clang++ -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
 "$CODESIGN" -v "$BIN_OUT/redwood_anisetted"
 file "$BIN_OUT/redwood_anisetted" | grep -q "arm64e (caps: PAC00)"
 ! "$OTOOL_BIN" -L "$BIN_OUT/redwood_anisetted" | grep -q "PrivateFrameworks"
-strings "$BIN_OUT/redwood_anisetted" | grep -q "midFinishProvisioning"
-! strings "$BIN_OUT/redwood_anisetted" | grep -qi "annibale"
+grep -qa "midFinishProvisioning" "$BIN_OUT/redwood_anisetted"
+! grep -qia "annibale" "$BIN_OUT/redwood_anisetted"
 echo "  [10h/18] redwood_anisetted (arm64e PAC00 clean-room MIT apple-auth loopback daemon) OK ($(stat -c%s "$BIN_OUT/redwood_anisetted") B)"
 
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
