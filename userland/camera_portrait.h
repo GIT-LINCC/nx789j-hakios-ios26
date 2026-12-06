@@ -100,6 +100,18 @@ void camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, ui
     const uint8_t *coarse_mask, uint32_t mw, uint32_t mh,
     float *out_a, float *out_b, uint32_t radius, float eps);
 
+/*
+ * 3-Channel YCbCr Color Guided Filter (He et al. TPAMI 2013 Eq. 19-21): solves exact 3x3
+ * SPD local color covariance so BOTH luma edges (hair/glasses) AND iso-luma color contours
+ * (blue shirt vs green foliage, warm skin vs mid-gray wall) snap cleanly to full-res edges.
+ * Full-res evaluation: alpha = clamp(ay*(Y/255) + au*((U-128)/255) + av*((V-128)/255) + b, 0, 1).
+ */
+void camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t *guide_u,
+    const uint8_t *guide_v, uint32_t gw, uint32_t gh,
+    const uint8_t *coarse_mask, uint32_t mw, uint32_t mh,
+    float *out_ay, float *out_au, float *out_av, float *out_b,
+    uint32_t radius, float eps);
+
 /* Releases cached Vision VNSession resources & temporal preview mask buffers. */
 void camera_portrait_release_resources(void);
 

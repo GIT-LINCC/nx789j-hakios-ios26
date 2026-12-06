@@ -147,10 +147,18 @@ uint32_t cam_zsl_ring_extract_burst(struct cam_zsl_ring *ring, uint64_t shutter_
 #define CAM_ZOOM_ISZ_OFF_THR            1.90f
 #define CAM_ZOOM_MIN_DWELL_MS           180u
 #define CAM_ZOOM_TRANSITION_FRAMES      8u
+#define CAM_ZOOM_ISZ_TRANSITION_FRAMES  4u
 
-/* Calibrated NX789J optical sensitivity ratio: OV50E40 (f/1.88, 2.0um) / OV50D40 (f/2.20, 1.224um) */
+/* Calibrated NX789J optical sensitivity ratios (relative to OV50E40 1x binned f/1.88 2.0um = 1.00):
+ *   - sensor 3 (OV50D40 UW f/2.20 1.224um):    0.520
+ *   - sensor 1 (OV50E40 Wide 1x f/1.88 2.0um): 1.000
+ *   - sensor 1 (OV50E40 ISZ 2x Mode 0 QBC):    0.893 (1.12x EV step vs binned Mode 1)
+ *   - sensor 2 (OV16A1Q Front UDC via OLED):   0.280
+ *   - sensor 0 (OV02F10 Macro f/2.40 1.75um):  0.470 */
 #define CAM_ZOOM_UW_TO_WIDE_EV_RATIO    0.52f
 #define CAM_ZOOM_WIDE_TO_UW_EV_RATIO    (1.0f / CAM_ZOOM_UW_TO_WIDE_EV_RATIO)
+#define CAM_ZOOM_WIDE_TO_ISZ_EV_RATIO   1.12f
+#define CAM_ZOOM_ISZ_TO_WIDE_EV_RATIO   (1.0f / CAM_ZOOM_WIDE_TO_ISZ_EV_RATIO)
 
 struct cam_zoom_decision {
 	uint32_t active_sensor;          /* 3 = Rear Ultra-Wide (OV50D40), 1 = Rear Wide (OV50E40) */
@@ -208,6 +216,8 @@ float cam_sensor_estimate_cct_from_wb(uint32_t sensor, const float wb[3]);
 bool  cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_hint,
     const float src_wb[3], float dst_wb[3]);
 float cam_sensor_ev_ratio(uint32_t src_sensor, uint32_t dst_sensor);
+/* Full 4-sensor + OV50E40 2x ISZ mode optical sensitivity EV multiplier (dst_EV / src_EV). */
+float cam_sensor_ev_ratio_ex(uint32_t src_sensor, bool src_isz, uint32_t dst_sensor, bool dst_isz);
 
 /*
  * Compute residual digital crop zoom for OV50E40 2x ISZ:

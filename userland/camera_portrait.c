@@ -17,6 +17,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreVideo/CoreVideo.h>
@@ -929,7 +933,8 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 		float soft = bg_col_dist[i] * conn_gate;
 		sy[i] = (uint8_t)(soft * 255.0f + 0.5f);
 	}
-	/* Morphological closing (3x3 dilate then 3x3 erode) fills tiny interior holes (eyes/glasses/buttons) */
+	/* Morphological closing (3x3 dilate then 3x3 erode) bridges 1px rim gaps, then border BFS
+	 * topological hole fill closes larger interior holes (eyeglass lenses, eyes, buttons). */
 	for (uint32_t r = 0u; r < mask_h; r++) {
 		for (uint32_t c = 0u; c < mask_w; c++) {
 			uint8_t mx = 0u;
@@ -943,10 +948,9 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 					if (v > mx) mx = v;
 				}
 			}
-			su[r * mask_w + c] = mx;
+			su[(size_t)r * mask_w + c] = mx;
 		}
 	}
-	uint64_t fg_sum = 0ULL;
 	for (uint32_t r = 0u; r < mask_h; r++) {
 		for (uint32_t c = 0u; c < mask_w; c++) {
 			uint8_t mn = 255u;
@@ -961,8 +965,60 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 				}
 			}
 			out_mask[(size_t)r * mask_w + c] = mn;
-			fg_sum += mn;
 		}
+	}
+
+	/* Topological interior hole fill (O(N) border flood-fill): any background region (<128)
+	 * unreachable from the image border is enclosed inside the subject (e.g. eyeglass lenses). */
+	uint32_t *bfs_q = (uint32_t *)malloc(n * sizeof(uint32_t));
+	if (bfs_q != NULL) {
+		uint8_t *vis = sv; /* reuse scratch buffer sv[n] */
+		memset(vis, 0, n);
+		uint32_t qh = 0u, qt = 0u;
+		for (uint32_t c = 0u; c < mask_w; c++) {
+			uint32_t top = c;
+			uint32_t bot = (mask_h - 1u) * mask_w + c;
+			if (out_mask[top] < 128u && !vis[top]) { vis[top] = 1u; bfs_q[qt++] = top; }
+			if (out_mask[bot] < 128u && !vis[bot]) { vis[bot] = 1u; bfs_q[qt++] = bot; }
+		}
+		for (uint32_t r = 1u; r + 1u < mask_h; r++) {
+			uint32_t lft = r * mask_w;
+			uint32_t rgt = r * mask_w + (mask_w - 1u);
+			if (out_mask[lft] < 128u && !vis[lft]) { vis[lft] = 1u; bfs_q[qt++] = lft; }
+			if (out_mask[rgt] < 128u && !vis[rgt]) { vis[rgt] = 1u; bfs_q[qt++] = rgt; }
+		}
+		while (qh < qt) {
+			uint32_t cur = bfs_q[qh++];
+			uint32_t cr = cur / mask_w;
+			uint32_t cc = cur - cr * mask_w;
+			if (cc > 0u) {
+				uint32_t nb = cur - 1u;
+				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+			}
+			if (cc + 1u < mask_w) {
+				uint32_t nb = cur + 1u;
+				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+			}
+			if (cr > 0u) {
+				uint32_t nb = cur - mask_w;
+				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+			}
+			if (cr + 1u < mask_h) {
+				uint32_t nb = cur + mask_w;
+				if (!vis[nb] && out_mask[nb] < 128u) { vis[nb] = 1u; bfs_q[qt++] = nb; }
+			}
+		}
+		for (size_t i = 0; i < n; i++) {
+			if (out_mask[i] < 128u && !vis[i]) {
+				out_mask[i] = 255u;
+			}
+		}
+		free(bfs_q);
+	}
+
+	uint64_t fg_sum = 0ULL;
+	for (size_t i = 0; i < n; i++) {
+		fg_sum += out_mask[i];
 	}
 
 	float fg_ratio = (float)fg_sum / (255.0f * (float)n);
@@ -986,7 +1042,10 @@ box_filter_f32(const float *src, float *dst, float *tmp, uint32_t w, uint32_t h,
 	const int iw = (int)w;
 	const int ih = (int)h;
 
-	/* Horizontal pass with O(1) sliding double accumulator */
+	/* Horizontal pass with branchless interior O(1) sliding double accumulator */
+	const int mid_lo = (ir < iw) ? ir : iw;
+	const int mid_hi = (iw - ir - 1 > mid_lo) ? (iw - ir - 1) : mid_lo;
+	const double inv_full = 1.0 / (double)(2 * ir + 1);
 	for (int row = 0; row < ih; row++) {
 		const float *sr = src + (size_t)row * w;
 		float *tr = tmp + (size_t)row * w;
@@ -995,7 +1054,16 @@ box_filter_f32(const float *src, float *dst, float *tmp, uint32_t w, uint32_t h,
 		for (int c = 0; c <= right_init; c++) {
 			acc += (double)sr[c];
 		}
-		for (int c = 0; c < iw; c++) {
+		for (int c = 0; c < mid_lo; c++) {
+			int hi = (c + ir < iw - 1) ? (c + ir) : (iw - 1);
+			tr[c] = (float)(acc / (double)(hi + 1));
+			if (c + ir + 1 < iw) acc += (double)sr[c + ir + 1];
+		}
+		for (int c = mid_lo; c < mid_hi; c++) {
+			tr[c] = (float)(acc * inv_full);
+			acc += (double)sr[c + ir + 1] - (double)sr[c - ir];
+		}
+		for (int c = mid_hi; c < iw; c++) {
 			int lo = (c - ir > 0) ? (c - ir) : 0;
 			int hi = (c + ir < iw - 1) ? (c + ir) : (iw - 1);
 			tr[c] = (float)(acc / (double)(hi - lo + 1));
@@ -1004,7 +1072,48 @@ box_filter_f32(const float *src, float *dst, float *tmp, uint32_t w, uint32_t h,
 		}
 	}
 
-	/* Vertical pass */
+	/* Vertical pass: row-major streaming double accumulator (100% sequential L1 cache & SIMD!) */
+	if (iw <= 512) {
+		double col_acc[512];
+		memset(col_acc, 0, (size_t)iw * sizeof(double));
+		int bot_init = (ir < ih - 1) ? ir : (ih - 1);
+		for (int row = 0; row <= bot_init; row++) {
+			const float *tr = tmp + (size_t)row * w;
+			for (int c = 0; c < iw; c++) {
+				col_acc[c] += (double)tr[c];
+			}
+		}
+		for (int row = 0; row < ih; row++) {
+			int lo = (row - ir > 0) ? (row - ir) : 0;
+			int hi = (row + ir < ih - 1) ? (row + ir) : (ih - 1);
+			double inv_cnt = 1.0 / (double)(hi - lo + 1);
+			float *dr = dst + (size_t)row * w;
+			for (int c = 0; c < iw; c++) {
+				dr[c] = (float)(col_acc[c] * inv_cnt);
+			}
+			bool has_add = (row + ir + 1 < ih);
+			bool has_sub = (row - ir >= 0);
+			if (has_add && has_sub) {
+				const float *ar = tmp + (size_t)(row + ir + 1) * w;
+				const float *sr = tmp + (size_t)(row - ir) * w;
+				for (int c = 0; c < iw; c++) {
+					col_acc[c] += (double)ar[c] - (double)sr[c];
+				}
+			} else if (has_add) {
+				const float *ar = tmp + (size_t)(row + ir + 1) * w;
+				for (int c = 0; c < iw; c++) {
+					col_acc[c] += (double)ar[c];
+				}
+			} else if (has_sub) {
+				const float *sr = tmp + (size_t)(row - ir) * w;
+				for (int c = 0; c < iw; c++) {
+					col_acc[c] -= (double)sr[c];
+				}
+			}
+		}
+		return;
+	}
+
 	for (int col = 0; col < iw; col++) {
 		double acc = 0.0;
 		int bot_init = (ir < ih - 1) ? ir : (ih - 1);
@@ -1086,6 +1195,150 @@ camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, uint32_
 	free(buf);
 }
 
+void
+camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t *guide_u,
+    const uint8_t *guide_v, uint32_t gw, uint32_t gh,
+    const uint8_t *coarse_mask, uint32_t mw, uint32_t mh,
+    float *out_ay, float *out_au, float *out_av, float *out_b,
+    uint32_t radius, float eps)
+{
+	if (guide_y == NULL || coarse_mask == NULL ||
+	    out_ay == NULL || out_au == NULL || out_av == NULL || out_b == NULL ||
+	    gw < 4u || gh < 4u || mw < 2u || mh < 2u) {
+		return;
+	}
+	if (guide_u == NULL || guide_v == NULL) {
+		memset(out_au, 0, (size_t)gw * gh * sizeof(float));
+		memset(out_av, 0, (size_t)gw * gh * sizeof(float));
+		camera_portrait_refine_guided_matte(guide_y, gw, gh, coarse_mask, mw, mh,
+		    out_ay, out_b, radius, eps);
+		return;
+	}
+	if (radius < 1u) radius = 1u;
+	if (radius > 16u) radius = 16u;
+	if (!isfinite(eps) || eps < 1e-5f) eps = 0.0015f;
+
+	const size_t n = (size_t)gw * gh;
+	/* 17 working float planes (~3.3 MiB at 256x192, ~7.5 MiB at 384x288; freed before bokeh!) */
+	float *buf = (float *)malloc(n * 17u * sizeof(float));
+	if (buf == NULL) {
+		memset(out_au, 0, n * sizeof(float));
+		memset(out_av, 0, n * sizeof(float));
+		camera_portrait_refine_guided_matte(guide_y, gw, gh, coarse_mask, mw, mh,
+		    out_ay, out_b, radius, eps);
+		return;
+	}
+	float *IY   = buf + n *  0u;
+	float *IU   = buf + n *  1u;
+	float *IV   = buf + n *  2u;
+	float *P    = buf + n *  3u;
+	float *mY   = buf + n *  4u;
+	float *mU   = buf + n *  5u;
+	float *mV   = buf + n *  6u;
+	float *mP   = buf + n *  7u;
+	float *vYY  = buf + n *  8u;
+	float *vYU  = buf + n *  9u;
+	float *vYV  = buf + n * 10u;
+	float *vUU  = buf + n * 11u;
+	float *vUV  = buf + n * 12u;
+	float *vVV  = buf + n * 13u;
+	float *cYP  = buf + n * 14u;
+	float *cUP  = buf + n * 15u;
+	float *tmp  = buf + n * 16u;
+
+	/* Scale chroma channels by 1.5x so iso-luma color contours (e.g. blue shirt vs green foliage)
+	 * carry equal statistical weight to luma edges; fold 1.5x back into out_au/out_av below. */
+	const float inv255 = 1.0f / 255.0f;
+	const float c_gain = 1.5f;
+	const float c_scale = c_gain * inv255;
+	for (size_t i = 0; i < n; i++) {
+		IY[i] = (float)guide_y[i] * inv255;
+		IU[i] = ((float)guide_u[i] - 128.0f) * c_scale;
+		IV[i] = ((float)guide_v[i] - 128.0f) * c_scale;
+	}
+	upsample_mask_bilinear_f32(coarse_mask, mw, mh, P, gw, gh);
+
+	box_filter_f32(IY, mY, tmp, gw, gh, radius);
+	box_filter_f32(IU, mU, tmp, gw, gh, radius);
+	box_filter_f32(IV, mV, tmp, gw, gh, radius);
+	box_filter_f32(P,  mP, tmp, gw, gh, radius);
+
+	/* 6 symmetric covariance terms of I=(Y,U,V) + 3 cross-covariance terms with P */
+	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * IY[i];
+	box_filter_f32(out_ay, vYY, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * IU[i];
+	box_filter_f32(out_ay, vYU, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * IV[i];
+	box_filter_f32(out_ay, vYV, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IU[i] * IU[i];
+	box_filter_f32(out_ay, vUU, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IU[i] * IV[i];
+	box_filter_f32(out_ay, vUV, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IV[i] * IV[i];
+	box_filter_f32(out_ay, vVV, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IY[i] * P[i];
+	box_filter_f32(out_ay, cYP, tmp, gw, gh, radius);
+
+	for (size_t i = 0; i < n; i++) out_ay[i] = IU[i] * P[i];
+	box_filter_f32(out_ay, cUP, tmp, gw, gh, radius);
+
+	/* Reuse out_av temporarily for cVP */
+	for (size_t i = 0; i < n; i++) out_ay[i] = IV[i] * P[i];
+	box_filter_f32(out_ay, out_av, tmp, gw, gh, radius);
+
+	/* Solve exact 3x3 symmetric SPD linear system (Sigma + eps*I) * [aY, aU, aV]^T = cov(I, P) */
+	for (size_t i = 0; i < n; i++) {
+		float s00 = vYY[i] - mY[i] * mY[i] + eps;
+		float s01 = vYU[i] - mY[i] * mU[i];
+		float s02 = vYV[i] - mY[i] * mV[i];
+		float s11 = vUU[i] - mU[i] * mU[i] + eps;
+		float s12 = vUV[i] - mU[i] * mV[i];
+		float s22 = vVV[i] - mV[i] * mV[i] + eps;
+
+		float cy = cYP[i] - mY[i] * mP[i];
+		float cu = cUP[i] - mU[i] * mP[i];
+		float cv = out_av[i] - mV[i] * mP[i];
+
+		float c00 = s11 * s22 - s12 * s12;
+		float c01 = s12 * s02 - s01 * s22;
+		float c02 = s01 * s12 - s11 * s02;
+		float c11 = s00 * s22 - s02 * s02;
+		float c12 = s01 * s02 - s00 * s12;
+		float c22 = s00 * s11 - s01 * s01;
+		float det = s00 * c00 + s01 * c01 + s02 * c02;
+
+		float ay_v = 0.0f, au_v = 0.0f, av_v = 0.0f;
+		if (det > 1e-12f) {
+			float inv_det = 1.0f / det;
+			ay_v = (c00 * cy + c01 * cu + c02 * cv) * inv_det;
+			au_v = (c01 * cy + c11 * cu + c12 * cv) * inv_det;
+			av_v = (c02 * cy + c12 * cu + c22 * cv) * inv_det;
+		} else {
+			ay_v = cy / (s00 > eps ? s00 : eps);
+		}
+		float b_v = mP[i] - (ay_v * mY[i] + au_v * mU[i] + av_v * mV[i]);
+		/* Store raw coefficients in IY, IU, IV, P before final r_avg box smoothing;
+		 * fold chroma scale c_gain back into au/av so caller evaluates directly with (U-128)/255! */
+		IY[i] = ay_v;
+		IU[i] = au_v * c_gain;
+		IV[i] = av_v * c_gain;
+		P[i]  = b_v;
+	}
+
+	uint32_t r_avg = (radius > 3u) ? (radius / 2u) : radius;
+	box_filter_f32(IY, out_ay, tmp, gw, gh, r_avg);
+	box_filter_f32(IU, out_au, tmp, gw, gh, r_avg);
+	box_filter_f32(IV, out_av, tmp, gw, gh, r_avg);
+	box_filter_f32(P,  out_b,  tmp, gw, gh, r_avg);
+	free(buf);
+}
+
 /* ---- Step 3: Foreground-Excluded Two-Layer Optical Circular-Disk Bokeh Renderer ------------------- */
 
 struct disk_tap {
@@ -1122,8 +1375,13 @@ build_circular_disk(struct disk_tap *taps, uint32_t max_taps, float radius)
 	return cnt;
 }
 
+/*
+ * Interleaved float4 AoS (wy, wu, wv, ww) normalized circular-disk bokeh convolution.
+ * Uses ARM64 NEON vld1q_f32 + vfmaq_n_f32 (4 channels in 1 instruction, 1 cache line per tap)
+ * and auto-vectorizes cleanly to SSE/AVX on x86_64 hosts.
+ */
 static void
-convolve_disk_normalized(const float *wy, const float *wu, const float *wv, const float *ww,
+convolve_disk_normalized_aos(const float *xyzw,
     const uint8_t *raw_y, const uint8_t *raw_u, const uint8_t *raw_v,
     uint8_t *out_y, uint8_t *out_u, uint8_t *out_v,
     uint32_t w, uint32_t h, const struct disk_tap *taps, uint32_t ntaps)
@@ -1131,13 +1389,13 @@ convolve_disk_normalized(const float *wy, const float *wu, const float *wv, cons
 	const int iw = (int)w;
 	const int ih = (int)h;
 	int max_r = 0;
-	int32_t tap_off[81];
+	int32_t tap_off4[81];
 	for (uint32_t t = 0u; t < ntaps; t++) {
 		int ax = taps[t].dx < 0 ? -taps[t].dx : taps[t].dx;
 		int ay = taps[t].dy < 0 ? -taps[t].dy : taps[t].dy;
 		if (ax > max_r) max_r = ax;
 		if (ay > max_r) max_r = ay;
-		tap_off[t] = (int32_t)taps[t].dy * iw + (int32_t)taps[t].dx;
+		tap_off4[t] = ((int32_t)taps[t].dy * iw + (int32_t)taps[t].dx) * 4;
 	}
 
 	for (int r = 0; r < ih; r++) {
@@ -1145,22 +1403,31 @@ convolve_disk_normalized(const float *wy, const float *wu, const float *wv, cons
 		size_t row_base = (size_t)r * w;
 		for (int c = 0; c < iw; c++) {
 			size_t oidx = row_base + (size_t)c;
-			float sy = 0.0f, su = 0.0f, sv = 0.0f, sw = 0.0f;
+			float sy, su, sv, sw;
 			if (r_in && c >= max_r && c < iw - max_r) {
-				/* Branch-free interior fast path (~95% of pixels) */
-				const float *py = wy + oidx;
-				const float *pu = wu + oidx;
-				const float *pv = wv + oidx;
-				const float *pw = ww + oidx;
+				const float *base = xyzw + oidx * 4u;
+#if defined(__aarch64__)
+				float32x4_t acc = vdupq_n_f32(0.0f);
 				for (uint32_t t = 0u; t < ntaps; t++) {
-					int32_t off = tap_off[t];
-					float tw = taps[t].w;
-					sy += tw * py[off];
-					su += tw * pu[off];
-					sv += tw * pv[off];
-					sw += tw * pw[off];
+					acc = vfmaq_n_f32(acc, vld1q_f32(base + tap_off4[t]), taps[t].w);
 				}
+				sy = vgetq_lane_f32(acc, 0);
+				su = vgetq_lane_f32(acc, 1);
+				sv = vgetq_lane_f32(acc, 2);
+				sw = vgetq_lane_f32(acc, 3);
+#else
+				sy = 0.0f; su = 0.0f; sv = 0.0f; sw = 0.0f;
+				for (uint32_t t = 0u; t < ntaps; t++) {
+					const float *p = base + tap_off4[t];
+					float tw = taps[t].w;
+					sy += tw * p[0];
+					su += tw * p[1];
+					sv += tw * p[2];
+					sw += tw * p[3];
+				}
+#endif
 			} else {
+				sy = 0.0f; su = 0.0f; sv = 0.0f; sw = 0.0f;
 				for (uint32_t t = 0u; t < ntaps; t++) {
 					int nr = r + (int)taps[t].dy;
 					int nc = c + (int)taps[t].dx;
@@ -1168,12 +1435,12 @@ convolve_disk_normalized(const float *wy, const float *wu, const float *wv, cons
 					else if (nr >= ih) nr = ih - 1;
 					if (nc < 0) nc = 0;
 					else if (nc >= iw) nc = iw - 1;
-					size_t idx = (size_t)nr * w + (size_t)nc;
+					const float *p = xyzw + ((size_t)nr * w + (size_t)nc) * 4u;
 					float tw = taps[t].w;
-					sy += tw * wy[idx];
-					su += tw * wu[idx];
-					sv += tw * wv[idx];
-					sw += tw * ww[idx];
+					sy += tw * p[0];
+					su += tw * p[1];
+					sv += tw * p[2];
+					sw += tw * p[3];
 				}
 			}
 			if (sw > 1e-3f) {
@@ -1182,13 +1449,88 @@ convolve_disk_normalized(const float *wy, const float *wu, const float *wv, cons
 				out_u[oidx] = clamp_u8_p((int)(128.0f + su * inv + 0.5f));
 				out_v[oidx] = clamp_u8_p((int)(128.0f + sv * inv + 0.5f));
 			} else {
-				/* Deep interior of solid foreground (alpha ~ 1.0): never blended */
 				out_y[oidx] = raw_y[oidx];
 				out_u[oidx] = raw_u[oidx];
 				out_v[oidx] = raw_v[oidx];
 			}
 		}
 	}
+}
+
+/* 2-pass Chamfer foreground distance map -> smooth optical depth-of-field CoC falloff [0..255] */
+static void
+build_distance_coc_map(const uint8_t *fg_bin, uint8_t *coc_out, uint32_t w, uint32_t h)
+{
+	const size_t n = (size_t)w * h;
+	uint16_t *dist = (uint16_t *)malloc(n * sizeof(uint16_t));
+	if (dist == NULL) {
+		memset(coc_out, 255, n);
+		return;
+	}
+	const uint16_t INF16 = 30000u;
+	for (size_t i = 0; i < n; i++) {
+		dist[i] = fg_bin[i] ? 0u : INF16;
+	}
+	/* Forward pass (3-4 Chamfer: orthogonal +3, diagonal +4) */
+	for (uint32_t r = 0u; r < h; r++) {
+		for (uint32_t c = 0u; c < w; c++) {
+			size_t idx = (size_t)r * w + c;
+			uint16_t d = dist[idx];
+			if (d == 0u) continue;
+			if (c > 0u) {
+				uint16_t v = (uint16_t)(dist[idx - 1u] + 3u);
+				if (v < d) d = v;
+			}
+			if (r > 0u) {
+				uint16_t v = (uint16_t)(dist[idx - w] + 3u);
+				if (v < d) d = v;
+				if (c > 0u) {
+					uint16_t vd = (uint16_t)(dist[idx - w - 1u] + 4u);
+					if (vd < d) d = vd;
+				}
+				if (c + 1u < w) {
+					uint16_t vd = (uint16_t)(dist[idx - w + 1u] + 4u);
+					if (vd < d) d = vd;
+				}
+			}
+			dist[idx] = d;
+		}
+	}
+	/* Backward pass */
+	for (int r = (int)h - 1; r >= 0; r--) {
+		for (int c = (int)w - 1; c >= 0; c--) {
+			size_t idx = (size_t)r * w + (size_t)c;
+			uint16_t d = dist[idx];
+			if (d == 0u) continue;
+			if (c + 1 < (int)w) {
+				uint16_t v = (uint16_t)(dist[idx + 1u] + 3u);
+				if (v < d) d = v;
+			}
+			if (r + 1 < (int)h) {
+				uint16_t v = (uint16_t)(dist[idx + w] + 3u);
+				if (v < d) d = v;
+				if (c + 1 < (int)w) {
+					uint16_t vd = (uint16_t)(dist[idx + w + 1u] + 4u);
+					if (vd < d) d = vd;
+				}
+				if (c > 0) {
+					uint16_t vd = (uint16_t)(dist[idx + w - 1u] + 4u);
+					if (vd < d) d = vd;
+				}
+			}
+			dist[idx] = d;
+		}
+	}
+
+	/* Map distance [0 .. ~7% of min(w,h)] smoothly to [0.25 .. 1.0] (B_mid -> B_far optical falloff) */
+	float max_d = fmaxf(9.0f, 0.07f * (float)(w < h ? w : h) * 3.0f);
+	float inv_max = 1.0f / max_d;
+	for (size_t i = 0; i < n; i++) {
+		float t = clampf_p((float)dist[i] * inv_max, 0.0f, 1.0f);
+		float s = 0.25f + 0.75f * (t * t * (3.0f - 2.0f * t));
+		coc_out[i] = (uint8_t)(s * 255.0f + 0.5f);
+	}
+	free(dist);
 }
 
 struct coord_lut {
@@ -1240,7 +1582,7 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 {
 	const bool is_still = ((uint64_t)width * height > 2500000ULL);
 
-	/* 1. Guided filter working grid (<=384 still, <=256 preview; preserves exact aspect ratio) */
+	/* 1. 3-Channel YCbCr Guided Filter working grid (<=384 still, <=256 preview; exact aspect) */
 	const uint32_t max_g = is_still ? 384u : 256u;
 	uint32_t gw = width, gh = height;
 	if (gw >= gh && gw > max_g) {
@@ -1254,74 +1596,91 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 	if (gh < 16u) gh = 16u;
 
 	const size_t gn = (size_t)gw * gh;
-	uint8_t *guide_y = (uint8_t *)malloc(gn);
-	float *ga = (float *)malloc(gn * 2u * sizeof(float));
-	if (guide_y == NULL || ga == NULL) {
-		free(guide_y);
-		free(ga);
+	uint8_t *guide_yuv = (uint8_t *)malloc(gn * 3u);
+	float *gcoef = (float *)malloc(gn * 4u * sizeof(float));
+	if (guide_yuv == NULL || gcoef == NULL) {
+		free(guide_yuv);
+		free(gcoef);
 		return false;
 	}
-	float *gb = ga + gn;
+	uint8_t *guide_y = guide_yuv + gn * 0u;
+	uint8_t *guide_u = guide_yuv + gn * 1u;
+	uint8_t *guide_v = guide_yuv + gn * 2u;
+	float *gay = gcoef + gn * 0u;
+	float *gau = gcoef + gn * 1u;
+	float *gav = gcoef + gn * 2u;
+	float *gb  = gcoef + gn * 3u;
 
 	uint64_t t_ref0 = portrait_now_us();
 	if (refine_guided) {
-		downsample_nv12_planes(y, y_stride, NULL, 0u, width, height, guide_y, NULL, NULL, gw, gh);
+		downsample_nv12_planes(y, y_stride, uv, uv_stride, width, height,
+		    guide_y, guide_u, guide_v, gw, gh);
 		/* Scale guided filter radius to coarse-mask cell size so low-res neural masks snap onto
-		 * true full-res hair/contour edges while high-res masks stay crisp without over-blurring. */
+		 * true full-res hair/contour/color edges while high-res masks stay crisp. */
 		uint32_t scale_x = (gw + mw - 1u) / mw;
 		uint32_t scale_y = (gh + mh - 1u) / mh;
 		uint32_t scale = (scale_x > scale_y) ? scale_x : scale_y;
 		uint32_t g_rad = (scale <= 2u) ? 3u : (scale + 2u);
 		if (g_rad > 12u) g_rad = 12u;
-		camera_portrait_refine_guided_matte(guide_y, gw, gh, coarse_mask, mw, mh, ga, gb, g_rad, 0.0015f);
+		camera_portrait_refine_guided_matte_ycbcr(guide_y, guide_u, guide_v, gw, gh,
+		    coarse_mask, mw, mh, gay, gau, gav, gb, g_rad, 0.0015f);
 
-		/* For low-res coarse masks (e.g. Vision Fast / 48x36..256x192 upscaled >=3x), run a tight
-		 * second guided snap pass to pull shifted coarse contours cleanly onto 1-pixel hair edges. */
+		/* For low-res coarse masks (upscaled >=3x), run a tight 2nd color-guided snap pass
+		 * to pull shifted coarse contours cleanly onto 1-pixel hair, glasses & clothing edges. */
 		if (scale >= 3u) {
 			uint8_t *mid_mask = (uint8_t *)malloc(gn);
 			if (mid_mask != NULL) {
 				const float inv255_g = 1.0f / 255.0f;
 				for (size_t i = 0; i < gn; i++) {
-					float q1 = clampf_p(ga[i] * ((float)guide_y[i] * inv255_g) + gb[i], 0.0f, 1.0f);
+					float q1 = clampf_p(
+					    gay[i] * ((float)guide_y[i] * inv255_g) +
+					    gau[i] * (((float)guide_u[i] - 128.0f) * inv255_g) +
+					    gav[i] * (((float)guide_v[i] - 128.0f) * inv255_g) +
+					    gb[i], 0.0f, 1.0f);
 					float q_snap = smoothstep_p(0.18f, 0.72f, q1);
 					mid_mask[i] = (uint8_t)(q_snap * 255.0f + 0.5f);
 				}
-				camera_portrait_refine_guided_matte(guide_y, gw, gh, mid_mask, gw, gh, ga, gb, 4u, 0.0012f);
+				camera_portrait_refine_guided_matte_ycbcr(guide_y, guide_u, guide_v, gw, gh,
+				    mid_mask, gw, gh, gay, gau, gav, gb, 4u, 0.0012f);
 				free(mid_mask);
 			}
 		}
 	} else {
-		memset(ga, 0, gn * sizeof(float));
+		memset(gay, 0, gn * 3u * sizeof(float));
 		upsample_mask_bilinear_f32(coarse_mask, mw, mh, gb, gw, gh);
 	}
 	uint64_t t_ref1 = portrait_now_us();
 	if (refine_us_out != NULL) {
 		*refine_us_out = (t_ref1 >= t_ref0) ? (uint32_t)(t_ref1 - t_ref0) : 0u;
 	}
-	free(guide_y);
+	free(guide_yuv);
 
-	/* 2. Background bokeh pyramid grid (long edge <= 480 for <15ms optical disk blur & <6 MiB scratch) */
-	uint32_t div = 2u;
-	while ((width / div > 480u || height / div > 480u) && div < 8u) {
-		div *= 2u;
+	/* 2. Background bokeh pyramid grid: <=224 long edge for live 30fps preview, <=448 for 12MP still */
+	const uint32_t max_bok = is_still ? 448u : 224u;
+	uint32_t dw = width / 2u;
+	uint32_t dh = height / 2u;
+	if (dw >= dh && dw > max_bok) {
+		dh = (uint32_t)(((uint64_t)dh * max_bok) / dw);
+		dw = max_bok;
+	} else if (dh > dw && dh > max_bok) {
+		dw = (uint32_t)(((uint64_t)dw * max_bok) / dh);
+		dh = max_bok;
 	}
-	uint32_t dw = width / div;
-	uint32_t dh = height / div;
 	if (dw < 16u) dw = 16u;
 	if (dh < 16u) dh = 16u;
 
 	const size_t dn = (size_t)dw * dh;
-	uint8_t *pyr_u8 = (uint8_t *)malloc(dn * 9u); /* raw(3) + mid(3) + far(3) */
-	float *pyr_f32 = (float *)malloc(dn * 4u * sizeof(float)); /* wy, wu, wv, ww */
+	uint8_t *pyr_u8 = (uint8_t *)malloc(dn * 11u); /* raw(3) + mid(3) + far(3) + fg_bin(1) + coc_map(1) */
+	float *bg_xyzw = (float *)malloc(dn * 4u * sizeof(float)); /* interleaved float4 AoS */
 	struct coord_lut *gx_lut = (struct coord_lut *)malloc((size_t)width * sizeof(struct coord_lut));
 	struct coord_lut *gy_lut = (struct coord_lut *)malloc((size_t)height * sizeof(struct coord_lut));
 	struct coord_lut *bx_lut = (struct coord_lut *)malloc((size_t)width * sizeof(struct coord_lut));
 	struct coord_lut *by_lut = (struct coord_lut *)malloc((size_t)height * sizeof(struct coord_lut));
-	if (pyr_u8 == NULL || pyr_f32 == NULL ||
+	if (pyr_u8 == NULL || bg_xyzw == NULL ||
 	    gx_lut == NULL || gy_lut == NULL || bx_lut == NULL || by_lut == NULL) {
-		free(ga);
+		free(gcoef);
 		free(pyr_u8);
-		free(pyr_f32);
+		free(bg_xyzw);
 		free(gx_lut);
 		free(gy_lut);
 		free(bx_lut);
@@ -1329,32 +1688,30 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 		return false;
 	}
 
-	uint8_t *raw_y = pyr_u8 + dn * 0u;
-	uint8_t *raw_u = pyr_u8 + dn * 1u;
-	uint8_t *raw_v = pyr_u8 + dn * 2u;
-	uint8_t *mid_y = pyr_u8 + dn * 3u;
-	uint8_t *mid_u = pyr_u8 + dn * 4u;
-	uint8_t *mid_v = pyr_u8 + dn * 5u;
-	uint8_t *far_y = pyr_u8 + dn * 6u;
-	uint8_t *far_u = pyr_u8 + dn * 7u;
-	uint8_t *far_v = pyr_u8 + dn * 8u;
-	float *bg_wy = pyr_f32 + dn * 0u;
-	float *bg_wu = pyr_f32 + dn * 1u;
-	float *bg_wv = pyr_f32 + dn * 2u;
-	float *bg_ww = pyr_f32 + dn * 3u;
+	uint8_t *raw_y   = pyr_u8 + dn *  0u;
+	uint8_t *raw_u   = pyr_u8 + dn *  1u;
+	uint8_t *raw_v   = pyr_u8 + dn *  2u;
+	uint8_t *mid_y   = pyr_u8 + dn *  3u;
+	uint8_t *mid_u   = pyr_u8 + dn *  4u;
+	uint8_t *mid_v   = pyr_u8 + dn *  5u;
+	uint8_t *far_y   = pyr_u8 + dn *  6u;
+	uint8_t *far_u   = pyr_u8 + dn *  7u;
+	uint8_t *far_v   = pyr_u8 + dn *  8u;
+	uint8_t *fg_bin  = pyr_u8 + dn *  9u;
+	uint8_t *coc_map = pyr_u8 + dn * 10u;
 
 	uint64_t t_bok0 = portrait_now_us();
 	downsample_nv12_planes(y, y_stride, uv, uv_stride, width, height, raw_y, raw_u, raw_v, dw, dh);
 
-	/* Evaluate refined guided alpha on the bokeh grid to build strictly foreground-excluded weights! */
+	/* Evaluate 3-channel refined alpha on the bokeh grid to build strictly foreground-excluded weights! */
 	struct coord_lut *dgx = (struct coord_lut *)malloc((size_t)dw * sizeof(struct coord_lut));
 	struct coord_lut *dgy = (struct coord_lut *)malloc((size_t)dh * sizeof(struct coord_lut));
 	if (dgx == NULL || dgy == NULL) {
 		free(dgx);
 		free(dgy);
-		free(ga);
+		free(gcoef);
 		free(pyr_u8);
-		free(pyr_f32);
+		free(bg_xyzw);
 		free(gx_lut);
 		free(gy_lut);
 		free(bx_lut);
@@ -1366,17 +1723,22 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 
 	const float inv255 = 1.0f / 255.0f;
 	for (uint32_t r = 0u; r < dh; r++) {
-		const float *ar0 = ga + (size_t)dgy[r].i0 * gw;
-		const float *ar1 = ga + (size_t)dgy[r].i1 * gw;
-		const float *br0 = gb + (size_t)dgy[r].i0 * gw;
-		const float *br1 = gb + (size_t)dgy[r].i1 * gw;
+		size_t gy0_off = (size_t)dgy[r].i0 * gw;
+		size_t gy1_off = (size_t)dgy[r].i1 * gw;
 		float wy = (float)dgy[r].w_q8 * (1.0f / 256.0f);
 		for (uint32_t c = 0u; c < dw; c++) {
 			size_t idx = (size_t)r * dw + c;
-			float a_coef = bilerp_f32_q8(ar0, ar1, &dgx[c], wy);
-			float b_coef = bilerp_f32_q8(br0, br1, &dgx[c], wy);
+			float ay_c = bilerp_f32_q8(gay + gy0_off, gay + gy1_off, &dgx[c], wy);
+			float au_c = bilerp_f32_q8(gau + gy0_off, gau + gy1_off, &dgx[c], wy);
+			float av_c = bilerp_f32_q8(gav + gy0_off, gav + gy1_off, &dgx[c], wy);
+			float b_c  = bilerp_f32_q8(gb  + gy0_off, gb  + gy1_off, &dgx[c], wy);
 			float y_val = (float)raw_y[idx];
-			float fg = clampf_p(a_coef * (y_val * inv255) + b_coef, 0.0f, 1.0f);
+			float u_rel = (float)raw_u[idx] - 128.0f;
+			float v_rel = (float)raw_v[idx] - 128.0f;
+			float fg = clampf_p(
+			    ay_c * (y_val * inv255) + au_c * (u_rel * inv255) + av_c * (v_rel * inv255) + b_c,
+			    0.0f, 1.0f);
+			fg_bin[idx] = (fg >= 0.45f) ? 1u : 0u;
 
 			/* Strictly zero foreground skin/hair weight (alpha >= 0.74 -> w_bg = 0.0) prevents spill! */
 			float w_bg = clampf_p(1.0f - 1.35f * fg, 0.0f, 1.0f);
@@ -1386,167 +1748,207 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 				w_spec = 1.0f + 0.70f * hi * hi;
 			}
 			float we = w_bg * w_spec;
-			bg_wy[idx] = y_val * we;
-			bg_wu[idx] = ((float)raw_u[idx] - 128.0f) * we;
-			bg_wv[idx] = ((float)raw_v[idx] - 128.0f) * we;
-			bg_ww[idx] = we;
+			float *dst4 = bg_xyzw + idx * 4u;
+			dst4[0] = y_val * we;
+			dst4[1] = u_rel * we;
+			dst4[2] = v_rel * we;
+			dst4[3] = we;
 		}
 	}
 	free(dgx);
 	free(dgy);
 
-	/* 3. Two-layer circular aperture PSF bokeh: B_mid (R=1.8) and B_far (R=3.5..4.0) */
+	/* 3. Smooth optical distance-falloff CoC map + two-layer SIMD circular-disk PSF bokeh */
+	build_distance_coc_map(fg_bin, coc_map, dw, dh);
+
 	struct disk_tap mid_taps[25];
 	struct disk_tap far_taps[81];
-	uint32_t n_mid = build_circular_disk(mid_taps, 25u, 1.8f);
-	float far_r = (width >= 480u) ? 4.0f : 3.5f;
+	uint32_t n_mid = build_circular_disk(mid_taps, 25u, is_still ? 1.8f : 1.5f);
+	float far_r = is_still ? 4.0f : ((width >= 480u) ? 3.2f : 3.5f);
 	uint32_t n_far = build_circular_disk(far_taps, 81u, far_r);
 
-	convolve_disk_normalized(bg_wy, bg_wu, bg_wv, bg_ww, raw_y, raw_u, raw_v,
+	convolve_disk_normalized_aos(bg_xyzw, raw_y, raw_u, raw_v,
 	    mid_y, mid_u, mid_v, dw, dh, mid_taps, n_mid);
-	convolve_disk_normalized(bg_wy, bg_wu, bg_wv, bg_ww, raw_y, raw_u, raw_v,
+	convolve_disk_normalized_aos(bg_xyzw, raw_y, raw_u, raw_v,
 	    far_y, far_u, far_v, dw, dh, far_taps, n_far);
 
-	/* 4. Full-resolution progressive Sharp -> B_mid -> B_far compositing with guided 1px edge matte */
+	/* 4. Fused single-pass 2x2 Q16 integer Y+UV compositing:
+	 *    - Reads original unmodified (Y00,Y01,Y10,Y11,U,V) together for exact 3-ch guided matte;
+	 *    - Zero floating-point ops inside the full-res pixel loop;
+	 *    - Skips entire 2x2 pure-foreground blocks in 1 branch (bit-exact skin/hair/eyes!). */
 	build_coord_lut(gx_lut, width, gw);
 	build_coord_lut(gy_lut, height, gh);
 	build_coord_lut(bx_lut, width, dw);
 	build_coord_lut(by_lut, height, dh);
 
-	/*
-	 * Snapshot original Y for the 2x2 UV conservative foreground matte before overwriting Y in-place?
-	 * Better: composite UV FIRST while Y is still unmodified (exact original luma for guided matte!),
-	 * then composite Y in-place! ZERO extra 12MP buffer allocation!
-	 */
 	const uint32_t uv_h = height / 2u;
 	const uint32_t uv_w = width / 2u;
 	const float inv_h = 1.0f / (float)height;
-
-	for (uint32_t ur = 0u; ur < uv_h; ur++) {
-		uint32_t r0 = ur * 2u;
-		uint32_t r1 = (r0 + 1u < height) ? (r0 + 1u) : (height - 1u);
-		const uint8_t *yr0 = y + (size_t)r0 * y_stride;
-		const uint8_t *yr1 = y + (size_t)r1 * y_stride;
-		uint8_t *cr = uv + (size_t)ur * uv_stride;
-
-		const float *ar0 = ga + (size_t)gy_lut[r0].i0 * gw;
-		const float *ar1 = ga + (size_t)gy_lut[r0].i1 * gw;
-		const float *br0 = gb + (size_t)gy_lut[r0].i0 * gw;
-		const float *br1 = gb + (size_t)gy_lut[r0].i1 * gw;
-		float gwy = (float)gy_lut[r0].w_q8 * (1.0f / 256.0f);
-
-		uint32_t by0 = by_lut[r0].i0, by1 = by_lut[r0].i1, bwy = by_lut[r0].w_q8;
-		const uint8_t *mu0 = mid_u + (size_t)by0 * dw, *mu1 = mid_u + (size_t)by1 * dw;
-		const uint8_t *mv0 = mid_v + (size_t)by0 * dw, *mv1 = mid_v + (size_t)by1 * dw;
-		const uint8_t *fu0 = far_u + (size_t)by0 * dw, *fu1 = far_u + (size_t)by1 * dw;
-		const uint8_t *fv0 = far_v + (size_t)by0 * dw, *fv1 = far_v + (size_t)by1 * dw;
-
-		/* Gentle vertical optical depth-plane modulation (slightly deeper blur above/behind subject) */
-		float ny = (float)r0 * inv_h;
-		float depth_mod = 1.0f + 0.10f * clampf_p(focus_cy - ny, -0.5f, 0.5f);
-
-		for (uint32_t uc = 0u; uc < uv_w; uc++) {
-			uint32_t c0 = uc * 2u;
-			uint32_t c1 = (c0 + 1u < width) ? (c0 + 1u) : (width - 1u);
-			float a_coef = bilerp_f32_q8(ar0, ar1, &gx_lut[c0], gwy);
-			float b_coef = bilerp_f32_q8(br0, br1, &gx_lut[c0], gwy);
-
-			/* Conservative 2x2 foreground protection + matte confidence ramp: locks solid FG to 1.0 & pure BG to 0.0 */
-			float f00 = clampf_p((a_coef * ((float)yr0[c0] * inv255) + b_coef - 0.08f) * (1.0f / 0.84f), 0.0f, 1.0f);
-			float f01 = clampf_p((a_coef * ((float)yr0[c1] * inv255) + b_coef - 0.08f) * (1.0f / 0.84f), 0.0f, 1.0f);
-			float f10 = clampf_p((a_coef * ((float)yr1[c0] * inv255) + b_coef - 0.08f) * (1.0f / 0.84f), 0.0f, 1.0f);
-			float f11 = clampf_p((a_coef * ((float)yr1[c1] * inv255) + b_coef - 0.08f) * (1.0f / 0.84f), 0.0f, 1.0f);
-			float fg_max = fmaxf(fmaxf(f00, f01), fmaxf(f10, f11));
-			float fg_avg = 0.25f * (f00 + f01 + f10 + f11);
-			float fg = (fg_max > 0.70f) ? fg_max : fg_avg;
-
-			float bg_amt = clampf_p((1.0f - fg) * strength * depth_mod, 0.0f, 1.0f);
-			if (bg_amt <= 0.004f) {
-				continue;
-			}
-			const struct coord_lut *bx = &bx_lut[c0];
-			uint32_t u_mid = bilerp_u8_q8(mu0, mu1, bx, bwy);
-			uint32_t v_mid = bilerp_u8_q8(mv0, mv1, bx, bwy);
-			uint32_t u_far = bilerp_u8_q8(fu0, fu1, bx, bwy);
-			uint32_t v_far = bilerp_u8_q8(fv0, fv1, bx, bwy);
-			/* Progressive CoC: smooth B_mid -> B_far blur radius, then Porter-Duff alpha-over sharp FG */
-			uint32_t coc = (uint32_t)(clampf_p((1.0f - fg) * 2.0f, 0.0f, 1.0f) * 256.0f + 0.5f);
-			if (coc > 256u) coc = 256u;
-			uint32_t bu = (u_mid * (256u - coc) + u_far * coc + 128u) >> 8;
-			uint32_t bv = (v_mid * (256u - coc) + v_far * coc + 128u) >> 8;
-			uint32_t a = (uint32_t)(bg_amt * 256.0f + 0.5f);
-			if (a > 256u) a = 256u;
-			cr[c0] = (uint8_t)((cr[c0] * (256u - a) + bu * a + 128u) >> 8);
-			cr[c0 + 1u] = (uint8_t)((cr[c0 + 1u] * (256u - a) + bv * a + 128u) >> 8);
-		}
-	}
-
-	/* Now composite full-resolution Y in-place using pre-interpolated scanline Q16 guided matte (0 float in inner loop) */
-	int32_t *row_aq16 = (int32_t *)malloc((size_t)gw * 2u * sizeof(int32_t));
-	if (row_aq16 != NULL) {
-		int32_t *row_bq16 = row_aq16 + gw;
+	int32_t *row_q16 = (int32_t *)malloc((size_t)gw * 4u * sizeof(int32_t));
+	if (row_q16 != NULL) {
+		int32_t *row_ay16 = row_q16 + gw * 0u;
+		int32_t *row_au16 = row_q16 + gw * 1u;
+		int32_t *row_av16 = row_q16 + gw * 2u;
+		int32_t *row_b16  = row_q16 + gw * 3u;
 		const float a_scale = 65536.0f / (255.0f * 0.84f);
 		const float b_scale = 65536.0f / 0.84f;
-		for (uint32_t row = 0u; row < height; row++) {
-			uint8_t *yr = y + (size_t)row * y_stride;
-			const float *ar0 = ga + (size_t)gy_lut[row].i0 * gw;
-			const float *ar1 = ga + (size_t)gy_lut[row].i1 * gw;
-			const float *br0 = gb + (size_t)gy_lut[row].i0 * gw;
-			const float *br1 = gb + (size_t)gy_lut[row].i1 * gw;
-			float gwy = (float)gy_lut[row].w_q8 * (1.0f / 256.0f);
+
+		for (uint32_t ur = 0u; ur < uv_h; ur++) {
+			uint32_t r0 = ur * 2u;
+			uint32_t r1 = (r0 + 1u < height) ? (r0 + 1u) : (height - 1u);
+			uint8_t *yr0 = y + (size_t)r0 * y_stride;
+			uint8_t *yr1 = y + (size_t)r1 * y_stride;
+			uint8_t *cr  = uv + (size_t)ur * uv_stride;
+
+			size_t g0_off = (size_t)gy_lut[r0].i0 * gw;
+			size_t g1_off = (size_t)gy_lut[r0].i1 * gw;
+			float gwy = (float)gy_lut[r0].w_q8 * (1.0f / 256.0f);
 			float igwy = 1.0f - gwy;
 			for (uint32_t g = 0u; g < gw; g++) {
-				float av = clampf_p(ar0[g] * igwy + ar1[g] * gwy, -12.0f, 12.0f);
-				float bv = clampf_p(br0[g] * igwy + br1[g] * gwy, -12.0f, 12.0f);
-				row_aq16[g] = (int32_t)(av * a_scale);
-				row_bq16[g] = (int32_t)((bv - 0.08f) * b_scale);
+				float ayv = clampf_p(gay[g0_off + g] * igwy + gay[g1_off + g] * gwy, -12.0f, 12.0f);
+				float auv = clampf_p(gau[g0_off + g] * igwy + gau[g1_off + g] * gwy, -12.0f, 12.0f);
+				float avv = clampf_p(gav[g0_off + g] * igwy + gav[g1_off + g] * gwy, -12.0f, 12.0f);
+				float bv  = clampf_p(gb[g0_off + g]  * igwy + gb[g1_off + g]  * gwy, -12.0f, 12.0f);
+				row_ay16[g] = (int32_t)(ayv * a_scale);
+				row_au16[g] = (int32_t)(auv * a_scale);
+				row_av16[g] = (int32_t)(avv * a_scale);
+				row_b16[g]  = (int32_t)((bv - 0.08f) * b_scale);
 			}
 
-			uint32_t by0 = by_lut[row].i0, by1 = by_lut[row].i1, bwy = by_lut[row].w_q8;
-			const uint8_t *my0 = mid_y + (size_t)by0 * dw, *my1 = mid_y + (size_t)by1 * dw;
-			const uint8_t *fy0 = far_y + (size_t)by0 * dw, *fy1 = far_y + (size_t)by1 * dw;
+			uint32_t by0 = by_lut[r0].i0, by1 = by_lut[r0].i1, bwy0 = by_lut[r0].w_q8;
+			uint32_t by0b = by_lut[r1].i0, by1b = by_lut[r1].i1, bwy1 = by_lut[r1].w_q8;
+			const uint8_t *my0  = mid_y + (size_t)by0  * dw, *my1  = mid_y + (size_t)by1  * dw;
+			const uint8_t *fy0  = far_y + (size_t)by0  * dw, *fy1  = far_y + (size_t)by1  * dw;
+			const uint8_t *my0b = mid_y + (size_t)by0b * dw, *my1b = mid_y + (size_t)by1b * dw;
+			const uint8_t *fy0b = far_y + (size_t)by0b * dw, *fy1b = far_y + (size_t)by1b * dw;
+			const uint8_t *mu0  = mid_u + (size_t)by0  * dw, *mu1  = mid_u + (size_t)by1  * dw;
+			const uint8_t *mv0  = mid_v + (size_t)by0  * dw, *mv1  = mid_v + (size_t)by1  * dw;
+			const uint8_t *fu0  = far_u + (size_t)by0  * dw, *fu1  = far_u + (size_t)by1  * dw;
+			const uint8_t *fv0  = far_v + (size_t)by0  * dw, *fv1  = far_v + (size_t)by1  * dw;
+			const uint8_t *coc_row = coc_map + (size_t)by0 * dw;
 
-			float ny = (float)row * inv_h;
+			float ny = (float)r0 * inv_h;
 			float depth_mod = 1.0f + 0.10f * clampf_p(focus_cy - ny, -0.5f, 0.5f);
 			uint32_t str_q8 = (uint32_t)(clampf_p(strength * depth_mod, 0.0f, 1.0f) * 256.0f + 0.5f);
 			if (str_q8 > 256u) str_q8 = 256u;
 
-			for (uint32_t col = 0u; col < width; col++) {
-				const struct coord_lut *gx = &gx_lut[col];
+			for (uint32_t uc = 0u; uc < uv_w; uc++) {
+				uint32_t c0 = uc * 2u;
+				uint32_t c1 = (c0 + 1u < width) ? (c0 + 1u) : (width - 1u);
+				const struct coord_lut *gx = &gx_lut[c0];
 				int32_t wx = (int32_t)gx->w_q8;
 				int32_t iwx = 256 - wx;
-				int32_t a16 = (row_aq16[gx->i0] * iwx + row_aq16[gx->i1] * wx) >> 8;
-				int32_t b16 = (row_bq16[gx->i0] * iwx + row_bq16[gx->i1] * wx) >> 8;
-				uint32_t y_orig = yr[col];
-				int32_t fg16 = a16 * (int32_t)y_orig + b16;
-				if (fg16 >= 65280) {
-					continue; /* Pure foreground: bit-exact sharp! */
-				}
-				uint32_t fg_q8 = (fg16 <= 0) ? 0u : (uint32_t)((fg16 + 128) >> 8);
-				if (fg_q8 >= 255u) {
+				uint32_t gi0 = gx->i0, gi1 = gx->i1;
+				int32_t ay16 = (row_ay16[gi0] * iwx + row_ay16[gi1] * wx) >> 8;
+				int32_t au16 = (row_au16[gi0] * iwx + row_au16[gi1] * wx) >> 8;
+				int32_t av16 = (row_av16[gi0] * iwx + row_av16[gi1] * wx) >> 8;
+				int32_t b16  = (row_b16[gi0]  * iwx + row_b16[gi1]  * wx) >> 8;
+
+				int32_t du = (int32_t)cr[c0] - 128;
+				int32_t dv = (int32_t)cr[c0 + 1u] - 128;
+				int32_t cb16 = au16 * du + av16 * dv + b16;
+
+				uint32_t y00 = yr0[c0], y01 = yr0[c1];
+				uint32_t y10 = yr1[c0], y11 = yr1[c1];
+				int32_t f00 = ay16 * (int32_t)y00 + cb16;
+				int32_t f01 = ay16 * (int32_t)y01 + cb16;
+				int32_t f10 = ay16 * (int32_t)y10 + cb16;
+				int32_t f11 = ay16 * (int32_t)y11 + cb16;
+
+				/* Fast path: entire 2x2 quad is solid foreground -> bit-exact untouched! */
+				if (f00 >= 65280 && f01 >= 65280 && f10 >= 65280 && f11 >= 65280) {
 					continue;
 				}
-				uint32_t inv_fg = 256u - fg_q8;
-				uint32_t a = (inv_fg * str_q8 + 128u) >> 8;
-				if (a == 0u) {
-					continue;
+
+				uint32_t q00 = (f00 <= 0) ? 0u : ((f00 >= 65536) ? 256u : (uint32_t)((f00 + 128) >> 8));
+				uint32_t q01 = (f01 <= 0) ? 0u : ((f01 >= 65536) ? 256u : (uint32_t)((f01 + 128) >> 8));
+				uint32_t q10 = (f10 <= 0) ? 0u : ((f10 >= 65536) ? 256u : (uint32_t)((f10 + 128) >> 8));
+				uint32_t q11 = (f11 <= 0) ? 0u : ((f11 >= 65536) ? 256u : (uint32_t)((f11 + 128) >> 8));
+
+				const struct coord_lut *bx0 = &bx_lut[c0];
+				const struct coord_lut *bx1 = &bx_lut[c1];
+				uint32_t coc_d = (uint32_t)coc_row[bx0->i0];
+				if (coc_d == 255u) coc_d = 256u;
+
+				/* Composite 4 Y pixels with distance-falloff CoC + Porter-Duff alpha-over */
+				uint32_t inv00 = 256u - q00;
+				if (inv00 > 1u) {
+					uint32_t a = (inv00 * str_q8 + 128u) >> 8;
+					if (a > 0u) {
+						if (a > 256u) a = 256u;
+						uint32_t yf = bilerp_u8_q8(fy0, fy1, bx0, bwy0);
+						uint32_t coc = (inv00 < 128u) ? ((inv00 << 1) * coc_d >> 8) : coc_d;
+						uint32_t bv = (coc >= 252u) ? yf
+						    : ((bilerp_u8_q8(my0, my1, bx0, bwy0) * (256u - coc) + yf * coc + 128u) >> 8);
+						yr0[c0] = (uint8_t)((y00 * (256u - a) + bv * a + 128u) >> 8);
+					}
 				}
-				if (a > 256u) a = 256u;
-				const struct coord_lut *bx = &bx_lut[col];
-				uint32_t yf = bilerp_u8_q8(fy0, fy1, bx, bwy);
-				uint32_t by_val;
-				if (inv_fg >= 128u) {
-					/* Pure / far background (coc == 1.0): skip mid_y interpolation completely! */
-					by_val = yf;
-				} else {
-					uint32_t ym = bilerp_u8_q8(my0, my1, bx, bwy);
-					uint32_t coc = inv_fg << 1;
-					by_val = (ym * (256u - coc) + yf * coc + 128u) >> 8;
+				uint32_t inv01 = 256u - q01;
+				if (inv01 > 1u) {
+					uint32_t a = (inv01 * str_q8 + 128u) >> 8;
+					if (a > 0u) {
+						if (a > 256u) a = 256u;
+						uint32_t yf = bilerp_u8_q8(fy0, fy1, bx1, bwy0);
+						uint32_t coc = (inv01 < 128u) ? ((inv01 << 1) * coc_d >> 8) : coc_d;
+						uint32_t bv = (coc >= 252u) ? yf
+						    : ((bilerp_u8_q8(my0, my1, bx1, bwy0) * (256u - coc) + yf * coc + 128u) >> 8);
+						yr0[c1] = (uint8_t)((y01 * (256u - a) + bv * a + 128u) >> 8);
+					}
 				}
-				yr[col] = (uint8_t)((y_orig * (256u - a) + by_val * a + 128u) >> 8);
+				uint32_t inv10 = 256u - q10;
+				if (inv10 > 1u && r1 != r0) {
+					uint32_t a = (inv10 * str_q8 + 128u) >> 8;
+					if (a > 0u) {
+						if (a > 256u) a = 256u;
+						uint32_t yf = bilerp_u8_q8(fy0b, fy1b, bx0, bwy1);
+						uint32_t coc = (inv10 < 128u) ? ((inv10 << 1) * coc_d >> 8) : coc_d;
+						uint32_t bv = (coc >= 252u) ? yf
+						    : ((bilerp_u8_q8(my0b, my1b, bx0, bwy1) * (256u - coc) + yf * coc + 128u) >> 8);
+						yr1[c0] = (uint8_t)((y10 * (256u - a) + bv * a + 128u) >> 8);
+					}
+				}
+				uint32_t inv11 = 256u - q11;
+				if (inv11 > 1u && r1 != r0) {
+					uint32_t a = (inv11 * str_q8 + 128u) >> 8;
+					if (a > 0u) {
+						if (a > 256u) a = 256u;
+						uint32_t yf = bilerp_u8_q8(fy0b, fy1b, bx1, bwy1);
+						uint32_t coc = (inv11 < 128u) ? ((inv11 << 1) * coc_d >> 8) : coc_d;
+						uint32_t bv = (coc >= 252u) ? yf
+						    : ((bilerp_u8_q8(my0b, my1b, bx1, bwy1) * (256u - coc) + yf * coc + 128u) >> 8);
+						yr1[c1] = (uint8_t)((y11 * (256u - a) + bv * a + 128u) >> 8);
+					}
+				}
+
+				/* Conservative 2x2 UV chroma protection: keeps skin/hair chroma 100% spill-free */
+				uint32_t qmax = q00;
+				if (q01 > qmax) qmax = q01;
+				if (q10 > qmax) qmax = q10;
+				if (q11 > qmax) qmax = q11;
+				uint32_t q_uv = (qmax > 179u) ? qmax : ((q00 + q01 + q10 + q11 + 2u) >> 2);
+				uint32_t inv_uv = 256u - q_uv;
+				uint32_t a_uv = (inv_uv * str_q8 + 128u) >> 8;
+				if (a_uv > 0u) {
+					if (a_uv > 256u) a_uv = 256u;
+					uint32_t uf = bilerp_u8_q8(fu0, fu1, bx0, bwy0);
+					uint32_t vf = bilerp_u8_q8(fv0, fv1, bx0, bwy0);
+					uint32_t coc = (inv_uv < 128u) ? ((inv_uv << 1) * coc_d >> 8) : coc_d;
+					uint32_t bu, bv;
+					if (coc >= 252u) {
+						bu = uf;
+						bv = vf;
+					} else {
+						uint32_t um = bilerp_u8_q8(mu0, mu1, bx0, bwy0);
+						uint32_t vm = bilerp_u8_q8(mv0, mv1, bx0, bwy0);
+						bu = (um * (256u - coc) + uf * coc + 128u) >> 8;
+						bv = (vm * (256u - coc) + vf * coc + 128u) >> 8;
+					}
+					cr[c0]      = (uint8_t)((cr[c0]      * (256u - a_uv) + bu * a_uv + 128u) >> 8);
+					cr[c0 + 1u] = (uint8_t)((cr[c0 + 1u] * (256u - a_uv) + bv * a_uv + 128u) >> 8);
+				}
 			}
 		}
-		free(row_aq16);
+		free(row_q16);
 	}
 
 	uint64_t t_bok1 = portrait_now_us();
@@ -1554,9 +1956,9 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 		*bokeh_us_out = (t_bok1 >= t_bok0) ? (uint32_t)(t_bok1 - t_bok0) : 0u;
 	}
 
-	free(ga);
+	free(gcoef);
 	free(pyr_u8);
-	free(pyr_f32);
+	free(bg_xyzw);
 	free(gx_lut);
 	free(gy_lut);
 	free(bx_lut);

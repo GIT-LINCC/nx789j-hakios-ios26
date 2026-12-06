@@ -437,4 +437,21 @@ void isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv,
     uint32_t width, uint32_t height, bool video_range, float strength,
     struct isp_udc_glare_diag *diag_out);
 
+/* Zero-malloc OLED diffraction purple/magenta highlight-edge fringe suppressor on NV12
+ * (disjoint Cb>132 && Cr>132 quadrant; 0.00 LSB drift on human skin and mid-tone purple objects). */
+void isp_apply_udc_defringe_nv12(const uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, float strength);
+
+/* Verbatim Stock librmMug-lib.so / defg_data.txt Block 1 (Front UDC OV16A1Q, Lux 100/280/350/410)
+ * zero-HTP real-time anti-veil LUT (clip_mode=1) + 3x3 tile CLAHE (STOCK_UDC_MATH_SPEC.md §2). */
+struct isp_udc_rmmug_params {
+	float low_pct;
+	float high_pct;
+	float clahe_clip_limit;
+};
+
+void isp_udc_rmmug_params_for_lux(float lux_index, struct isp_udc_rmmug_params *out);
+void isp_apply_udc_rmmug_nv12(uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    bool video_range, float lux_index);
+
 #endif

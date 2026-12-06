@@ -578,12 +578,36 @@ cam_sensor_golden_ref_at_cct(uint32_t sensor, float cct, float *out_rg, float *o
 	}
 	const struct cam_sensor_ref_pt *pts = k_stock_ref_pts[sensor];
 	float c = isfinite(cct) ? cct : 5000.0f;
-	if (c <= pts[0].cct) {
+	/* Bounded log-Planckian extrapolation for warm indoor [2000K..2856K) and open shade
+	 * (6500K..9000K]; bit-exact piecewise log interpolation inside [2856K..6500K]. */
+	if (c < pts[0].cct) {
+		float cc = m3_clampf(c, 2000.0f, pts[0].cct);
+		float lc0 = logf(pts[0].cct);
+		float lc1 = logf(pts[1].cct);
+		float u = (lc1 > lc0 + 1e-6f) ? ((logf(cc) - lc0) / (lc1 - lc0)) : 0.0f; /* u <= 0 */
+		float rg = expf(logf(pts[0].rg) + (logf(pts[1].rg) - logf(pts[0].rg)) * u);
+		float bg = expf(logf(pts[0].bg) + (logf(pts[1].bg) - logf(pts[0].bg)) * u);
+		*out_rg = m3_clampf(rg, 0.12f, 2.50f);
+		*out_bg = m3_clampf(bg, 0.12f, 2.50f);
+		return true;
+	}
+	if (c == pts[0].cct) {
 		*out_rg = pts[0].rg;
 		*out_bg = pts[0].bg;
 		return true;
 	}
-	if (c >= pts[3].cct) {
+	if (c > pts[3].cct) {
+		float cc = m3_clampf(c, pts[3].cct, 9000.0f);
+		float lc2 = logf(pts[2].cct);
+		float lc3 = logf(pts[3].cct);
+		float u = (lc3 > lc2 + 1e-6f) ? ((logf(cc) - lc3) / (lc3 - lc2)) : 0.0f; /* u >= 0 */
+		float rg = expf(logf(pts[3].rg) + (logf(pts[3].rg) - logf(pts[2].rg)) * u);
+		float bg = expf(logf(pts[3].bg) + (logf(pts[3].bg) - logf(pts[2].bg)) * u);
+		*out_rg = m3_clampf(rg, 0.12f, 2.50f);
+		*out_bg = m3_clampf(bg, 0.12f, 2.50f);
+		return true;
+	}
+	if (c == pts[3].cct) {
 		*out_rg = pts[3].rg;
 		*out_bg = pts[3].bg;
 		return true;
@@ -618,8 +642,22 @@ cam_sensor_estimate_cct_from_wb(uint32_t sensor, const float wb[3])
 	for (uint32_t i = 0u; i < 4u; i++) {
 		k[i] = logf(pts[i].bg / pts[i].rg);
 	}
-	if (log_br <= k[0]) return pts[0].cct;
-	if (log_br >= k[3]) return pts[3].cct;
+	if (log_br < k[0]) {
+		float denom = k[1] - k[0];
+		if (denom <= 1e-6f) return pts[0].cct;
+		float u = (log_br - k[0]) / denom; /* u < 0 */
+		float cct = expf(logf(pts[0].cct) + (logf(pts[1].cct) - logf(pts[0].cct)) * u);
+		return m3_clampf(cct, 2000.0f, pts[0].cct);
+	}
+	if (log_br == k[0]) return pts[0].cct;
+	if (log_br > k[3]) {
+		float denom = k[3] - k[2];
+		if (denom <= 1e-6f) return pts[3].cct;
+		float u = (log_br - k[3]) / denom; /* u > 0 */
+		float cct = expf(logf(pts[3].cct) + (logf(pts[3].cct) - logf(pts[2].cct)) * u);
+		return m3_clampf(cct, pts[3].cct, 9000.0f);
+	}
+	if (log_br == k[3]) return pts[3].cct;
 	for (uint32_t i = 0u; i < 3u; i++) {
 		if (log_br <= k[i + 1u]) {
 			float denom = k[i + 1u] - k[i];
@@ -646,8 +684,22 @@ cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_
 		dst_wb[2] = m3_clampf(sb, 0.50f, 5.50f);
 		return true;
 	}
-	float cct = (isfinite(cct_hint) && cct_hint >= 1800.0f && cct_hint <= 12000.0f)
-	    ? cct_hint : cam_sensor_estimate_cct_from_wb(src_sensor, src_wb);
+	float est_cct = cam_sensor_estimate_cct_from_wb(src_sensor, src_wb);
+	float cct;
+	if (isfinite(cct_hint) && cct_hint >= 1800.0f && cct_hint <= 12000.0f) {
+		/* Stale-CCT consistency guard: preserve caller hint within +-1200K of WB-implied CCT,
+		 * and smoothly blend toward WB-implied CCT when hint diverges strongly (e.g. stale 6500K
+		 * hint carried into a 2800K tungsten room). */
+		float diff = fabsf(cct_hint - est_cct);
+		if (diff > 1200.0f) {
+			float w_est = m3_clampf((diff - 1200.0f) / 1200.0f, 0.0f, 0.85f);
+			cct = expf(logf(cct_hint) * (1.0f - w_est) + logf(est_cct) * w_est);
+		} else {
+			cct = cct_hint;
+		}
+	} else {
+		cct = est_cct;
+	}
 	float rg_src = 0.0f, bg_src = 0.0f, rg_dst = 0.0f, bg_dst = 0.0f;
 	if (!cam_sensor_golden_ref_at_cct(src_sensor, cct, &rg_src, &bg_src) ||
 	    !cam_sensor_golden_ref_at_cct(dst_sensor, cct, &rg_dst, &bg_dst) ||
@@ -661,19 +713,46 @@ cam_convert_wb_cross_sensor(uint32_t src_sensor, uint32_t dst_sensor, float cct_
 	return true;
 }
 
+static float
+cam_sensor_rel_sensitivity(uint32_t sensor, bool isz_2x)
+{
+	switch (sensor) {
+	case 0u: return 0.470f; /* OV02F10 Rear Macro (f/2.40, 1.75um) */
+	case 1u: return isz_2x ? (1.0f / CAM_ZOOM_WIDE_TO_ISZ_EV_RATIO) : 1.000f; /* OV50E40 Wide / ISZ */
+	case 2u: return 0.280f; /* OV16A1Q Front UDC (f/2.00 through BOE OLED aperture) */
+	case 3u: return CAM_ZOOM_UW_TO_WIDE_EV_RATIO; /* OV50D40 Rear UW (f/2.20, 1.224um) */
+	default: return 1.000f;
+	}
+}
+
+float
+cam_sensor_ev_ratio_ex(uint32_t src_sensor, bool src_isz, uint32_t dst_sensor, bool dst_isz)
+{
+	if (src_sensor > 3u || dst_sensor > 3u) {
+		return 1.0f;
+	}
+	bool si = (src_sensor == 1u) && src_isz;
+	bool di = (dst_sensor == 1u) && dst_isz;
+	if (src_sensor == dst_sensor && si == di) {
+		return 1.0f;
+	}
+	/* Exact identities for canonical UW <-> Wide pairs */
+	if (src_sensor == 3u && dst_sensor == 1u && !di) {
+		return CAM_ZOOM_UW_TO_WIDE_EV_RATIO;
+	}
+	if (src_sensor == 1u && !si && dst_sensor == 3u) {
+		return CAM_ZOOM_WIDE_TO_UW_EV_RATIO;
+	}
+	float s_src = cam_sensor_rel_sensitivity(src_sensor, si);
+	float s_dst = cam_sensor_rel_sensitivity(dst_sensor, di);
+	/* More sensitive dst needs proportionally less exposure (dst_EV / src_EV = s_src / s_dst). */
+	return m3_clampf(s_src / s_dst, 0.20f, 5.00f);
+}
+
 float
 cam_sensor_ev_ratio(uint32_t src_sensor, uint32_t dst_sensor)
 {
-	if (src_sensor == dst_sensor) {
-		return 1.0f;
-	}
-	if (src_sensor == 3u && dst_sensor == 1u) {
-		return CAM_ZOOM_UW_TO_WIDE_EV_RATIO;
-	}
-	if (src_sensor == 1u && dst_sensor == 3u) {
-		return CAM_ZOOM_WIDE_TO_UW_EV_RATIO;
-	}
-	return 1.0f;
+	return cam_sensor_ev_ratio_ex(src_sensor, false, dst_sensor, false);
 }
 
 float
@@ -751,6 +830,24 @@ cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t
 	    (now_ms - zc->last_switch_ms) >= CAM_ZOOM_MIN_DWELL_MS);
 
 	uint32_t prev_sensor = zc->active_sensor;
+	bool prev_isz = zc->isz_active;
+	bool prev_in_trans = (zc->trans_total > 0u && zc->trans_step < zc->trans_total);
+	float cur_ev_inflight = 1.0f;
+	float cur_wb_inflight[3] = { wb_in[0], 1.0f, wb_in[2] };
+	float cur_drc_inflight = drc_in;
+	if (prev_in_trans) {
+		float tp = (float)zc->trans_step / (float)zc->trans_total;
+		float ap = tp * tp * (3.0f - 2.0f * tp);
+		float sev = (isfinite(zc->start_ev_scale) && zc->start_ev_scale > 0.1f) ? zc->start_ev_scale : 1.0f;
+		float sw0 = (isfinite(zc->start_wb[0]) && zc->start_wb[0] > 0.25f) ? zc->start_wb[0] : wb_in[0];
+		float sw2 = (isfinite(zc->start_wb[2]) && zc->start_wb[2] > 0.25f) ? zc->start_wb[2] : wb_in[2];
+		cur_ev_inflight = expf(logf(sev) * (1.0f - ap));
+		cur_wb_inflight[0] = expf(logf(sw0) * (1.0f - ap) + logf(wb_in[0]) * ap);
+		cur_wb_inflight[1] = 1.0f;
+		cur_wb_inflight[2] = expf(logf(sw2) * (1.0f - ap) + logf(wb_in[2]) * ap);
+		cur_drc_inflight = zc->start_drc * (1.0f - ap) + drc_in * ap;
+	}
+
 	uint32_t want_sensor = prev_sensor;
 	if (prev_sensor == 3u) {
 		/* Currently Ultra-Wide (0.5x..0.99x): hand off to Main at >= 1.00x */
@@ -776,37 +873,60 @@ cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t
 		}
 	}
 
+	/* 2x ISZ optical crop band hysteresis on Main sensor (1.98x on, 1.90x off, capped <= 2.55x) */
+	bool want_isz = prev_isz;
+	if (want_sensor != 1u || z > 2.55f) {
+		want_isz = false;
+	} else if (!want_isz && z >= CAM_ZOOM_ISZ_ON_THR) {
+		want_isz = true;
+	} else if (want_isz && z <= CAM_ZOOM_ISZ_OFF_THR) {
+		want_isz = false;
+	}
+
 	bool switched = (want_sensor != prev_sensor);
 	if (switched) {
-		float ev_ratio = cam_sensor_ev_ratio(prev_sensor, want_sensor);
+		float ev_ratio = cam_sensor_ev_ratio_ex(prev_sensor, prev_isz, want_sensor, want_isz);
 		zc->active_sensor = want_sensor;
+		zc->isz_active = want_isz;
 		zc->last_switch_ms = now_ms;
 		zc->has_switched = true;
 		zc->switch_count++;
 		zc->trans_step = 0u;
 		zc->trans_total = CAM_ZOOM_TRANSITION_FRAMES;
-		zc->start_ev_scale = ev_ratio;
+		/* Fold in-flight EV scale when a rapid bounce interrupts an active transition */
+		zc->start_ev_scale = prev_in_trans
+		    ? m3_clampf(cur_ev_inflight * ev_ratio, 0.35f, 2.80f)
+		    : ev_ratio;
+		const float *wb_src = prev_in_trans ? cur_wb_inflight : wb_in;
 		if (spectral_convert) {
 			(void)cam_convert_wb_cross_sensor(prev_sensor, want_sensor, cur_cct,
-			    wb_in, zc->start_wb);
+			    wb_src, zc->start_wb);
 		} else {
-			zc->start_wb[0] = wb_in[0];
-			zc->start_wb[1] = wb_in[1];
-			zc->start_wb[2] = wb_in[2];
+			zc->start_wb[0] = wb_src[0];
+			zc->start_wb[1] = 1.0f;
+			zc->start_wb[2] = wb_src[2];
 		}
-		zc->start_drc = drc_in;
+		zc->start_drc = prev_in_trans ? cur_drc_inflight : drc_in;
+	} else if (want_sensor == 1u && want_isz != prev_isz) {
+		/* Seamless 4-frame micro-ramp across OV50E40 1x binned <-> 2x ISZ QBC remosaic
+		 * (keeps physical switch_count & sensor_switched untouched). */
+		float ev_ratio = cam_sensor_ev_ratio_ex(1u, prev_isz, 1u, want_isz);
+		zc->isz_active = want_isz;
+		zc->trans_step = 0u;
+		zc->trans_total = CAM_ZOOM_ISZ_TRANSITION_FRAMES;
+		zc->start_ev_scale = prev_in_trans
+		    ? m3_clampf(cur_ev_inflight * ev_ratio, 0.35f, 2.80f)
+		    : ev_ratio;
+		const float *wb_src = prev_in_trans ? cur_wb_inflight : wb_in;
+		zc->start_wb[0] = wb_src[0];
+		zc->start_wb[1] = 1.0f;
+		zc->start_wb[2] = wb_src[2];
+		zc->start_drc = prev_in_trans ? cur_drc_inflight : drc_in;
+	} else {
+		zc->isz_active = want_isz;
 	}
 
-	/* 2x ISZ optical crop band hysteresis on Main sensor (1.98x on, 1.90x off, capped <= 2.55x) */
-	if (zc->active_sensor != 1u || z > 2.55f) {
-		zc->isz_active = false;
-	} else if (!zc->isz_active && z >= CAM_ZOOM_ISZ_ON_THR) {
-		zc->isz_active = true;
-	} else if (zc->isz_active && z <= CAM_ZOOM_ISZ_OFF_THR) {
-		zc->isz_active = false;
-	}
-
-	/* Smooth cubic-step AE/AWB/DRC ramp across lens handoff */
+	/* Smooth cubic-step log-domain AE/AWB/DRC ramp across lens/ISZ handoff */
 	float alpha = 1.0f;
 	bool in_trans = false;
 	if (zc->trans_total > 0u && zc->trans_step < zc->trans_total) {
@@ -827,11 +947,24 @@ cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t
 	}
 	out->in_transition = in_trans;
 	out->transition_alpha = alpha;
-	out->smooth_ev_scale = zc->start_ev_scale * (1.0f - alpha) + 1.0f * alpha;
-	out->smooth_wb[0] = zc->start_wb[0] * (1.0f - alpha) + wb_in[0] * alpha;
-	out->smooth_wb[1] = 1.0f;
-	out->smooth_wb[2] = zc->start_wb[2] * (1.0f - alpha) + wb_in[2] * alpha;
-	out->smooth_drc   = zc->start_drc   * (1.0f - alpha) + drc_in   * alpha;
+	if (!in_trans) {
+		out->smooth_ev_scale = 1.0f;
+		out->smooth_wb[0] = wb_in[0];
+		out->smooth_wb[1] = 1.0f;
+		out->smooth_wb[2] = wb_in[2];
+		out->smooth_drc   = drc_in;
+	} else {
+		/* Geometric (log-domain) interpolation keeps EV steps perceptually uniform in stops
+		 * and keeps AWB gains strictly on the log-Planckian locus without tint excursions. */
+		float sev = (isfinite(zc->start_ev_scale) && zc->start_ev_scale > 0.1f) ? zc->start_ev_scale : 1.0f;
+		float sw0 = (isfinite(zc->start_wb[0]) && zc->start_wb[0] > 0.25f) ? zc->start_wb[0] : wb_in[0];
+		float sw2 = (isfinite(zc->start_wb[2]) && zc->start_wb[2] > 0.25f) ? zc->start_wb[2] : wb_in[2];
+		out->smooth_ev_scale = expf(logf(sev) * (1.0f - alpha));
+		out->smooth_wb[0] = expf(logf(sw0) * (1.0f - alpha) + logf(wb_in[0]) * alpha);
+		out->smooth_wb[1] = 1.0f;
+		out->smooth_wb[2] = expf(logf(sw2) * (1.0f - alpha) + logf(wb_in[2]) * alpha);
+		out->smooth_drc   = zc->start_drc * (1.0f - alpha) + drc_in * alpha;
+	}
 }
 
 void

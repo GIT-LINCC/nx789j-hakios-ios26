@@ -454,14 +454,198 @@ test_suite5_fallbacks_and_kill_switch(void)
 	free(y); free(uv);
 }
 
+static void
+test_suite7_glasses_hole_fill(void)
+{
+	/* Subject wearing dark-framed eyeglasses whose enclosed lenses reflect bright background color
+	 * (same luma/chroma as background!): topological border-BFS hole fill MUST keep lenses sharp
+	 * foreground (no blurry background holes punched through the wearer's eyes!). */
+	const uint32_t W = 320u, H = 240u;
+	uint8_t *y = calloc(H, W), *uv = calloc(H / 2u, W);
+	assert(y && uv);
+
+	for (uint32_t r = 0; r < H; r++) {
+		float ny = (float)r / (float)H;
+		for (uint32_t c = 0; c < W; c++) {
+			float nx = (float)c / (float)W;
+			/* Background: bright sky-like green-cyan (Y=200, U=120, V=112) */
+			int yv = 200, u = 120, v = 112;
+			/* Head oval centered at (0.50, 0.45) */
+			float hx = (nx - 0.50f) / 0.16f;
+			float hy = (ny - 0.45f) / 0.22f;
+			if (hx * hx + hy * hy <= 1.0f) {
+				yv = 165; u = 104; v = 158; /* Warm skin */
+			}
+			/* Dark eyeglasses frames + enclosed bright lenses (same color as background!) */
+			float lx = (nx - 0.435f) / 0.042f, ly = (ny - 0.43f) / 0.036f;
+			float rx = (nx - 0.565f) / 0.042f, ry = (ny - 0.43f) / 0.036f;
+			float ld = lx * lx + ly * ly;
+			float rd = rx * rx + ry * ry;
+			if ((ld <= 1.45f && ld > 0.72f) || (rd <= 1.45f && rd > 0.72f) ||
+			    (fabsf(ny - 0.43f) < 0.012f && nx >= 0.47f && nx <= 0.53f)) {
+				yv = 28; u = 128; v = 128; /* Dark glasses rim & bridge */
+			} else if (ld <= 0.72f || rd <= 0.72f) {
+				yv = 200; u = 120; v = 112; /* Transparent bright sky reflection inside lens! */
+			}
+			y[(size_t)r * W + c] = (uint8_t)yv;
+			if ((r & 1u) == 0u && (c & 1u) == 0u) {
+				uv[(size_t)(r / 2u) * W + c + 0u] = (uint8_t)u;
+				uv[(size_t)(r / 2u) * W + c + 1u] = (uint8_t)v;
+			}
+		}
+	}
+
+	uint8_t *seg = calloc(96u, 128u);
+	assert(seg);
+	float fg_ratio = 0.0f, sep_score = 0.0f;
+	assert(camera_portrait_segment_geodesic_nv12(y, W, uv, W, W, H, 0.50f, 0.45f,
+	    seg, 128u, 96u, &fg_ratio, &sep_score));
+
+	/* Check both lens centers are solidly filled as foreground (>= 200) while outer corners stay 0 */
+	uint32_t l_cx = (uint32_t)(0.435f * 128.0f), l_cy = (uint32_t)(0.43f * 96.0f);
+	uint32_t r_cx = (uint32_t)(0.565f * 128.0f), r_cy = (uint32_t)(0.43f * 96.0f);
+	uint8_t l_val = seg[(size_t)l_cy * 128u + l_cx];
+	uint8_t r_val = seg[(size_t)r_cy * 128u + r_cx];
+	uint8_t bg_val = seg[4u * 128u + 4u];
+	printf("  [7] Eyeglasses topological hole-fill: left_lens=%u right_lens=%u corner_bg=%u\n",
+	    l_val, r_val, bg_val);
+	assert(l_val >= 200u && r_val >= 200u);
+	assert(bg_val <= 20u);
+
+	free(seg); free(y); free(uv);
+}
+
+static void
+test_suite8_isoluma_color_guided_matte(void)
+{
+	/* Strict iso-luminance boundary (BOTH FG & BG have identical Y=96!):
+	 * Left FG = vivid blue jacket (Y=96, U=192, V=96); Right BG = vivid green foliage (Y=96, U=80, V=96).
+	 * 1-channel luma Guided Filter is completely blind to this edge; 3-channel YCbCr Color Guided
+	 * Filter MUST snap the 6px-shifted coarse mask crisply onto the true x=160 contour! */
+	const uint32_t W = 320u, H = 240u;
+	const uint32_t MW = 40u, MH = 30u;
+	uint8_t *gy = calloc(H, W), *gu = calloc(H, W), *gv = calloc(H, W);
+	uint8_t *coarse = calloc(MH, MW);
+	float *a1 = calloc((size_t)W * H, sizeof(float));
+	float *b1 = calloc((size_t)W * H, sizeof(float));
+	float *ay = calloc((size_t)W * H, sizeof(float));
+	float *au = calloc((size_t)W * H, sizeof(float));
+	float *av = calloc((size_t)W * H, sizeof(float));
+	float *b3 = calloc((size_t)W * H, sizeof(float));
+	assert(gy && gu && gv && coarse && a1 && b1 && ay && au && av && b3);
+
+	for (uint32_t r = 0; r < H; r++) {
+		for (uint32_t c = 0; c < W; c++) {
+			bool fg = (c < 160u);
+			gy[(size_t)r * W + c] = 96u; /* EXACT identical luma across entire frame! */
+			gu[(size_t)r * W + c] = fg ? 192u : 80u;
+			gv[(size_t)r * W + c] = 96u;
+		}
+	}
+	/* Coarse mask deliberately under-segmented by 3px (edge at x=157 instead of x=160) */
+	for (uint32_t mr = 0; mr < MH; mr++) {
+		for (uint32_t mc = 0; mc < MW; mc++) {
+			float full_c = ((float)mc + 0.5f) * (float)W / (float)MW;
+			coarse[(size_t)mr * MW + mc] = (full_c < 157.0f) ? 255u : 0u;
+		}
+	}
+
+	camera_portrait_refine_guided_matte(gy, W, H, coarse, MW, MH, a1, b1, 16u, 0.002f);
+	camera_portrait_refine_guided_matte_ycbcr(gy, gu, gv, W, H, coarse, MW, MH, ay, au, av, b3, 16u, 0.002f);
+
+	/* Measure edge snap across true iso-luma contour x=160 (FG x=156..159 vs BG x=161..164) */
+	double sum_luma_fg = 0.0, sum_luma_bg = 0.0, sum_color_fg = 0.0, sum_color_bg = 0.0;
+	int cnt = 0, bcnt = 0;
+	const float inv255 = 1.0f / 255.0f;
+	for (uint32_t r = 32u; r < H - 32u; r++) {
+		for (uint32_t c = 156u; c < 160u; c++) {
+			size_t idx = (size_t)r * W + c;
+			float yf = (float)gy[idx] * inv255;
+			float uf = ((float)gu[idx] - 128.0f) * inv255;
+			float vf = ((float)gv[idx] - 128.0f) * inv255;
+			float ml = a1[idx] * yf + b1[idx];
+			float mc = ay[idx] * yf + au[idx] * uf + av[idx] * vf + b3[idx];
+			if (ml < 0.0f) ml = 0.0f; else if (ml > 1.0f) ml = 1.0f;
+			if (mc < 0.0f) mc = 0.0f; else if (mc > 1.0f) mc = 1.0f;
+			sum_luma_fg  += ml * 255.0;
+			sum_color_fg += mc * 255.0;
+			cnt++;
+		}
+		for (uint32_t c = 161u; c < 165u; c++) {
+			size_t idx = (size_t)r * W + c;
+			float yf = (float)gy[idx] * inv255;
+			float uf = ((float)gu[idx] - 128.0f) * inv255;
+			float vf = ((float)gv[idx] - 128.0f) * inv255;
+			float ml = a1[idx] * yf + b1[idx];
+			float mc = ay[idx] * yf + au[idx] * uf + av[idx] * vf + b3[idx];
+			if (ml < 0.0f) ml = 0.0f; else if (ml > 1.0f) ml = 1.0f;
+			if (mc < 0.0f) mc = 0.0f; else if (mc > 1.0f) mc = 1.0f;
+			sum_luma_bg  += ml * 255.0;
+			sum_color_bg += mc * 255.0;
+			bcnt++;
+		}
+	}
+	double luma_fg = sum_luma_fg / cnt, luma_bg = sum_luma_bg / bcnt;
+	double color_fg = sum_color_fg / cnt, color_bg = sum_color_bg / bcnt;
+	double luma_step = luma_fg - luma_bg;
+	double color_step = color_fg - color_bg;
+	printf("  [8] Iso-luma Y=96 color-boundary matte: 1ch_luma=%.1f/%.1f (step=%.1f) vs 3ch_YCbCr=%.1f/%.1f (step=%.1f)\n",
+	    luma_fg, luma_bg, luma_step, color_fg, color_bg, color_step);
+	assert(color_step > luma_step + 110.0); /* 3-ch YCbCr snaps crisply onto the chroma contour! */
+	assert(color_fg >= 170.0);              /* Missed iso-luma FG strip recovered cleanly */
+	assert(color_bg <= 25.0);               /* Immediate BG cleanly rejected with near-zero bleed */
+
+	free(gy); free(gu); free(gv); free(coarse);
+	free(a1); free(b1); free(ay); free(au); free(av); free(b3);
+}
+
+static void
+test_suite9_distance_falloff_bokeh(void)
+{
+	/* Verify realistic optical distance-falloff depth gradient:
+	 * Left FG (x < 128), Right BG (x >= 128) with uniform high-freq checkerboard.
+	 * Near-subject BG (x=134..148) MUST show gentler mid-CoC transition than far BG (x=220..296)! */
+	const uint32_t W = 320u, H = 240u;
+	uint8_t *y = calloc(H, W), *uv = calloc(H / 2u, W), *mask = calloc(60u, 80u);
+	assert(y && uv && mask);
+
+	for (uint32_t r = 0; r < H; r++) {
+		for (uint32_t c = 0; c < W; c++) {
+			bool fg = (c < 128u);
+			y[(size_t)r * W + c] = fg ? 185u : (uint8_t)((((r / 4u) ^ (c / 4u)) & 1u) ? 210u : 45u);
+		}
+	}
+	memset(uv, 128, (size_t)(H / 2u) * W);
+	for (uint32_t mr = 0; mr < 60u; mr++) {
+		for (uint32_t mc = 0; mc < 80u; mc++) {
+			mask[(size_t)mr * 80u + mc] = (mc < 32u) ? 255u : 0u;
+		}
+	}
+
+	double e_orig = region_edge_energy(y, W, 220u, 32u, 296u, 208u);
+	assert(camera_portrait_apply_with_mask_nv12(y, W, uv, W, W, H, mask, 80u, 60u, 0.2f, 0.5f, 1.0f, true));
+	double e_near = region_edge_energy(y, W, 134u, 32u, 146u, 208u);
+	double e_far  = region_edge_energy(y, W, 220u, 32u, 296u, 208u);
+	printf("  [9] Optical distance-falloff CoC gradient: orig=%.2f -> near_BG=%.2f -> far_BG=%.2f\n",
+	    e_orig, e_near, e_far);
+	assert(e_far < e_orig * 0.35);  /* Far background strongly blurred */
+	assert(e_near < e_orig * 0.85); /* Near background genuinely softened */
+	assert(e_near > e_far * 1.15);  /* Smooth optical CoC falloff: near softer than far! */
+
+	free(y); free(uv); free(mask);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Track C2 Portrait Segmentation & Optical Bokeh Host Suite ===\n");
+	printf("=== NX789J v58 Wave 6 Portrait Segmentation, 3-Ch YCbCr Matte & Optical Bokeh Host Suite ===\n");
 	test_suite2_person_portrait_vs_ellipse();
 	test_suite3_guided_filter_edge_lock();
 	test_suite4_anti_spill_chroma_and_420v_range();
 	test_suite5_fallbacks_and_kill_switch();
+	test_suite7_glasses_hole_fill();
+	test_suite8_isoluma_color_guided_matte();
+	test_suite9_distance_falloff_bokeh();
 	printf("TEST_CAM_V58_PORTRAIT_HOST_ALL_PASS\n");
 	return 0;
 }
@@ -521,6 +705,7 @@ def run_static_gates(repo: pathlib.Path) -> None:
         "VNComputeStageMain",
         "releaseCachedResources",
         "camera_portrait_refine_guided_matte",
+        "camera_portrait_refine_guided_matte_ycbcr",
         "camera_portrait_segment_geodesic_nv12",
     ):
         assert required in p_src, f"Missing required portrait token in camera_portrait.c: {required}"
@@ -595,7 +780,7 @@ def main() -> int:
         subprocess.run(wcmd, check=True)
         subprocess.run([str(wexe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Track C2 Portrait Host ASan+LSan+UBSan Suite (6/6 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 6 Portrait Host ASan+LSan+UBSan Suite (9/9 gates clean)")
     return 0
 
 

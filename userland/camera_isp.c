@@ -4594,6 +4594,14 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		} else {
 			out_f = (float)i;
 		}
+		/* Backlit face mid-shadow fill: smooth strictly-monotonic parabolic lift above x=56
+		 * (preserves deep shadow dehaze at x<=56 & highlight headroom near ymax). */
+		if (backlit_flare && x > 56.0f && x < (float)yspan * 0.90f) {
+			float tm = (x - 56.0f) / ((float)yspan * 0.90f - 56.0f);
+			if (tm > 0.0f && tm < 1.0f) {
+				out_f += 15.0f * iso_atten * (4.0f * tm * (1.0f - tm));
+			}
+		}
 		int oi = (int)(out_f + 0.5f);
 		if (oi < ymin) oi = ymin;
 		if (oi > ymax) oi = ymax;
@@ -4702,45 +4710,55 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 		}
 	}
 
-	/* 4. Mild ISO-tapered chroma restoration for OLED-diffraction desaturation (capped <= 1.12x to keep skin natural). */
+	/* 4. Skin-protected, purple-fringe-safe chroma restoration for OLED-diffraction desaturation:
+	 *    - Normal colors: capped <= 1.12x
+	 *    - Skin quadrant (Cb < 128 && Cr > 132): damped to <= 1.065x to keep skin natural
+	 *    - OLED purple/magenta diffraction quadrant (Cb > 132 && Cr > 132): NEVER boosted! */
 	float uv_scale = 1.0f + 0.10f * (veil_sub / 16.0f) * iso_atten;
 	if (uv_scale > 1.12f) uv_scale = 1.12f;
 	if (uv_scale > 1.01f) {
+		float skin_scale = 1.0f + 0.60f * (uv_scale - 1.0f);
+		if (skin_scale > 1.065f) skin_scale = 1.065f;
 		uint8_t uv_lut[256];
+		uint8_t skin_lut[256];
 		for (int i = 0; i < 256; i++) {
 			float d = ((float)i - 128.0f) * uv_scale + 128.0f;
 			int oi = (int)(d + 0.5f);
 			if (oi < cmin) oi = cmin;
 			if (oi > cmax) oi = cmax;
 			uv_lut[i] = (uint8_t)oi;
+
+			float ds = ((float)i - 128.0f) * skin_scale + 128.0f;
+			int os = (int)(ds + 0.5f);
+			if (os < cmin) os = cmin;
+			if (os > cmax) os = cmax;
+			skin_lut[i] = (uint8_t)os;
 		}
 		uint32_t uv_h = height / 2u;
 		uint32_t uv_w = width & ~1u;
-#if CAM_ISP_NEON
-		const int16x8_t v_128 = vdupq_n_s16(128);
-		const int16x8_t v_uvs_q7 = vdupq_n_s16((int16_t)(uv_scale * 128.0f + 0.5f));
-		const int16x8_t v_cmin = vdupq_n_s16((int16_t)cmin);
-		const int16x8_t v_cmax = vdupq_n_s16((int16_t)cmax);
-#endif
 		for (uint32_t row = 0u; row < uv_h; row++) {
 			uint8_t *cr = uv + (size_t)row * uv_stride;
-			uint32_t col = 0u;
-#if CAM_ISP_NEON
-			for (; col + 16u <= uv_w; col += 16u) {
-				uint8x16_t v = vld1q_u8(cr + col);
-				int16x8_t lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v)));
-				int16x8_t hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(v)));
-				lo = vaddq_s16(vrshrq_n_s16(vmulq_s16(vsubq_s16(lo, v_128), v_uvs_q7), 7), v_128);
-				hi = vaddq_s16(vrshrq_n_s16(vmulq_s16(vsubq_s16(hi, v_128), v_uvs_q7), 7), v_128);
-				lo = vmaxq_s16(vminq_s16(lo, v_cmax), v_cmin);
-				hi = vmaxq_s16(vminq_s16(hi, v_cmax), v_cmin);
-				vst1q_u8(cr + col, vcombine_u8(vqmovun_s16(lo), vqmovun_s16(hi)));
-			}
-#endif
-			for (; col < uv_w; col++) {
-				cr[col] = uv_lut[cr[col]];
+			for (uint32_t col = 0u; col + 1u < uv_w; col += 2u) {
+				uint8_t cb = cr[col + 0u];
+				uint8_t crv = cr[col + 1u];
+				if (cb > 132u && crv > 132u) {
+					continue; /* never boost OLED purple diffraction fringe */
+				}
+				if (cb < 128u && crv > 132u) {
+					cr[col + 0u] = skin_lut[cb];
+					cr[col + 1u] = skin_lut[crv];
+				} else {
+					cr[col + 0u] = uv_lut[cb];
+					cr[col + 1u] = uv_lut[crv];
+				}
 			}
 		}
+	}
+
+	/* 5. Backlit / high-contrast highlight-edge OLED purple-fringe suppression (0 LSB on skin). */
+	if (backlit_flare || p98 >= ymax - 28) {
+		float df_str = (backlit_flare ? 0.85f : 0.65f) * iso_atten;
+		isp_apply_udc_defringe_nv12(y, y_stride, uv, uv_stride, width, height, video_range, df_str);
 	}
 }
 
@@ -5257,7 +5275,7 @@ isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size
 		}
 	}
 
-	/* 4. Gentle skin-safe chroma saturation recovery where bloom veil washed out color. */
+	/* 4. Skin-safe chroma recovery + OLED purple-fringe suppression inside bloom halos. */
 	const uint32_t uv_h = height >> 1;
 	const uint32_t uv_w = width & ~1u;
 	for (uint32_t ur = 0u; ur < uv_h; ur++) {
@@ -5274,6 +5292,22 @@ isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size
 			if (y_loc < 18.0f || y_loc > 0.88f * yspan) continue;
 			int cb = (int)cr[uc + 0u];
 			int crv = (int)cr[uc + 1u];
+			if (cb > 132 && crv > 132) {
+				/* OLED diffraction purple/magenta halo: attenuate toward neutral instead of boosting! */
+				int db = cb - 128;
+				int dr = crv - 128;
+				int pmin = (db < dr) ? db : dr;
+				float pf = udc_clampf(((float)pmin - 4.0f) / 10.0f, 0.0f, 1.0f);
+				float halo_w = udc_clampf((vraw - 2.0f) / 10.0f, 0.25f, 1.0f);
+				float atten = 1.0f - 0.72f * eff_str * halo_w * pf;
+				int ncb = (int)((float)db * atten + 128.5f);
+				int ncr = (int)((float)dr * atten + 128.5f);
+				if (ncb < cmin) ncb = cmin; else if (ncb > cmax) ncb = cmax;
+				if (ncr < cmin) ncr = cmin; else if (ncr > cmax) ncr = cmax;
+				cr[uc + 0u] = (uint8_t)ncb;
+				cr[uc + 1u] = (uint8_t)ncr;
+				continue;
+			}
 			bool skin_quad = (cb < 128 && crv > 132);
 			float max_boost = skin_quad ? 1.12f : 1.24f;
 			float boost = 1.0f + 0.35f * (vraw / fmaxf(y_loc, 36.0f));
@@ -5287,6 +5321,9 @@ isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size
 		}
 	}
 
+	/* 5. Pixel-accurate highlight-edge purple-fringe suppression around bright glare cores. */
+	isp_apply_udc_defringe_nv12(y, y_stride, uv, uv_stride, width, height, video_range, eff_str * 0.85f);
+
 	if (diag_out != NULL) {
 		diag_out->applied = (sup_px > 0u);
 		diag_out->peak_veil_sub = peak_sub;
@@ -5294,6 +5331,256 @@ isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size
 		    ? (float)(sum_sub / ((double)width * (double)height)) : 0.0f;
 		diag_out->bright_cells = bright_cells;
 		diag_out->suppressed_pixels = sup_px;
+	}
+}
+
+void
+isp_apply_udc_defringe_nv12(const uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, float strength)
+{
+	if (y == NULL || uv == NULL || width < 16u || height < 16u ||
+	    y_stride < width || uv_stride < width || !(strength > 0.01f)) {
+		return;
+	}
+	const float eff_str = udc_clampf(strength, 0.0f, 1.0f);
+	const int ymax = video_range ? 235 : 255;
+	const int cmin = video_range ? 16 : 0;
+	const int cmax = video_range ? 240 : 255;
+	const int hi_thr = ymax - 36; /* Highlight threshold (219 in 420f, 199 in 420v) */
+	const int hi_lo  = hi_thr - 16;
+
+	const uint32_t uv_h = height >> 1;
+	const uint32_t uv_w = width & ~1u;
+	const int iw = (int)width;
+	const int ih = (int)height;
+
+	/* 13-point local luma probe (center + cardinal +-2,+-6 + diagonal +-4 full-res px):
+	 * detects bright highlight borders within the physical BOE OLED +-1st-order diffraction skirt
+	 * while guaranteeing exact 0.00 LSB drift on human skin (Cb<=128) and mid-tone purple objects. */
+	static const int k_dx[12] = { -6, -2,  2,  6,  0,  0,  0,  0, -4,  4, -4,  4 };
+	static const int k_dy[12] = {  0,  0,  0,  0, -6, -2,  2,  6, -4, -4,  4,  4 };
+
+	for (uint32_t ur = 0u; ur < uv_h; ur++) {
+		uint8_t *cr = uv + (size_t)ur * uv_stride;
+		const int ry = (int)(ur * 2u);
+		const uint8_t *y_cur = y + (size_t)ry * y_stride;
+		for (uint32_t uc = 0u; uc + 1u < uv_w; uc += 2u) {
+			int cb = (int)cr[uc + 0u];
+			int crv = (int)cr[uc + 1u];
+			/* Fast skip (~95% of frame, including 100% of human skin Cb<=126):
+			 * only the disjoint OLED purple/magenta diffraction quadrant (Cb>132 && Cr>132). */
+			if (cb <= 132 || crv <= 132) {
+				continue;
+			}
+			const int cx = (int)uc;
+			int lmin = (int)y_cur[cx];
+			int lmax = lmin;
+			for (int k = 0; k < 12; k++) {
+				int sy = ry + k_dy[k];
+				int sx = cx + k_dx[k];
+				if (sy < 0) sy = 0; else if (sy >= ih) sy = ih - 1;
+				if (sx < 0) sx = 0; else if (sx >= iw) sx = iw - 1;
+				int v = (int)y[(size_t)sy * y_stride + (size_t)sx];
+				if (v < lmin) lmin = v;
+				if (v > lmax) lmax = v;
+			}
+			if (lmax <= hi_lo) {
+				continue; /* Mid-tone purple object far from highlights: 0.00 LSB drift! */
+			}
+			int span = lmax - lmin;
+			if (span < 28) {
+				continue; /* Flat uniform bright purple area (not a contrast fringe): untouched */
+			}
+			int db = cb - 128;
+			int dr = crv - 128;
+			int pmin = (db < dr) ? db : dr;
+			float w_hi   = udc_clampf((float)(lmax - hi_lo) / 24.0f, 0.0f, 1.0f);
+			float w_edge = udc_clampf((float)(span - 28) / 40.0f, 0.0f, 1.0f);
+			float w_purp = udc_clampf((float)(pmin - 4) / 10.0f, 0.0f, 1.0f);
+			float atten  = 1.0f - 0.82f * eff_str * w_hi * w_edge * w_purp;
+			int ncb = (int)((float)db * atten + 128.5f);
+			int ncr = (int)((float)dr * atten + 128.5f);
+			if (ncb < cmin) ncb = cmin; else if (ncb > cmax) ncb = cmax;
+			if (ncr < cmin) ncr = cmin; else if (ncr > cmax) ncr = cmax;
+			cr[uc + 0u] = (uint8_t)ncb;
+			cr[uc + 1u] = (uint8_t)ncr;
+		}
+	}
+}
+
+void
+isp_udc_rmmug_params_for_lux(float lux_index, struct isp_udc_rmmug_params *out)
+{
+	if (out == NULL) return;
+	/* Verbatim NX789J /vendor/etc/camera/defg_data.txt Block 1 (OV16A1Q Front UDC, camera_id=1) */
+	static const float k_lux[4]   = { 100.0f, 280.0f, 350.0f, 410.0f };
+	static const float k_low[4]   = {   0.04f,  0.05f,  0.03f,  0.01f };
+	static const float k_high[4]  = {   0.98f,  0.99f,  0.98f,  0.99f };
+	static const float k_clahe[4] = {   0.81f,  0.81f,  0.50f,  0.20f };
+
+	float lx = isfinite(lux_index) ? lux_index : 280.0f;
+	if (lx <= k_lux[0]) {
+		out->low_pct = k_low[0];
+		out->high_pct = k_high[0];
+		out->clahe_clip_limit = k_clahe[0];
+		return;
+	}
+	if (lx >= k_lux[3]) {
+		out->low_pct = k_low[3];
+		out->high_pct = k_high[3];
+		out->clahe_clip_limit = k_clahe[3];
+		return;
+	}
+	for (int i = 0; i < 3; i++) {
+		if (lx <= k_lux[i + 1]) {
+			float u = (lx - k_lux[i]) / (k_lux[i + 1] - k_lux[i]);
+			out->low_pct = k_low[i] + (k_low[i + 1] - k_low[i]) * u;
+			out->high_pct = k_high[i] + (k_high[i + 1] - k_high[i]) * u;
+			out->clahe_clip_limit = k_clahe[i] + (k_clahe[i + 1] - k_clahe[i]) * u;
+			return;
+		}
+	}
+	out->low_pct = k_low[1];
+	out->high_pct = k_high[1];
+	out->clahe_clip_limit = k_clahe[1];
+}
+
+void
+isp_apply_udc_rmmug_nv12(uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    bool video_range, float lux_index)
+{
+	if (y == NULL || width < 18u || height < 18u || y_stride < width) {
+		return;
+	}
+	struct isp_udc_rmmug_params p;
+	isp_udc_rmmug_params_for_lux(lux_index, &p);
+
+	const int ymin = video_range ? 16 : 0;
+	const int ymax = video_range ? 235 : 255;
+	const float yspan = (float)(ymax - ymin);
+	const float span_pct = (p.high_pct > p.low_pct + 0.05f) ? (p.high_pct - p.low_pct) : 0.90f;
+
+	/* Step 1: Exact librmMug-lib.so clip_mode=1 linear black-veil stretch LUT */
+	uint8_t stretch_lut[256];
+	for (int i = 0; i < 256; i++) {
+		float xn = ((float)(i - ymin)) / yspan;
+		float yn = (xn - p.low_pct) / span_pct;
+		if (yn < 0.0f) yn = 0.0f;
+		else if (yn > 1.0f) yn = 1.0f;
+		int oi = ymin + (int)(yn * yspan + 0.5f);
+		if (oi < ymin) oi = ymin; else if (oi > ymax) oi = ymax;
+		stretch_lut[i] = (uint8_t)oi;
+	}
+
+	/* Step 2: Apply stretch LUT in-place while accumulating exact 3x3 tile histograms (zero malloc) */
+	uint32_t tile_hist[3][3][256];
+	uint32_t tile_cnt[3][3];
+	memset(tile_hist, 0, sizeof(tile_hist));
+	memset(tile_cnt, 0, sizeof(tile_cnt));
+
+	for (uint32_t row = 0u; row < height; row++) {
+		uint8_t *yr = y + (size_t)row * y_stride;
+		uint32_t ty = (row * 3u) / height;
+		if (ty >= 3u) ty = 2u;
+		for (uint32_t col = 0u; col < width; col++) {
+			uint8_t v = stretch_lut[yr[col]];
+			yr[col] = v;
+			uint32_t tx = (col * 3u) / width;
+			if (tx >= 3u) tx = 2u;
+			tile_hist[ty][tx][v]++;
+			tile_cnt[ty][tx]++;
+		}
+	}
+
+	/* Step 3: Build clipped 3x3 CLAHE tile CDF LUTs (exact OpenCV/librmMug tileGridSize=(3,3)) */
+	uint8_t tile_lut[3][3][256];
+	const int nbins = ymax - ymin + 1;
+	for (uint32_t ty = 0u; ty < 3u; ty++) {
+		for (uint32_t tx = 0u; tx < 3u; tx++) {
+			uint32_t total = tile_cnt[ty][tx];
+			if (total == 0u) {
+				for (int i = 0; i < 256; i++) tile_lut[ty][tx][i] = (uint8_t)i;
+				continue;
+			}
+			/* Match librmMug-lib.so gentle clipLimit (<1.0 decays local gain cleanly in dark rooms) */
+			uint32_t avg_bin = (total + (uint32_t)nbins - 1u) / (uint32_t)nbins;
+			float clip_f = p.clahe_clip_limit * (float)avg_bin;
+			uint32_t clip_lim = (clip_f >= 1.0f) ? (uint32_t)(clip_f + 0.5f) : 1u;
+			/* Blend raw histogram toward uniform by clahe_clip_limit when clip_limit < 1.0 so
+			 * dark scenes (clahe_clip=0.20) smoothly approach identity instead of flat over-equalizing */
+			uint32_t excess = 0u;
+			uint32_t h[256];
+			for (int i = 0; i < 256; i++) h[i] = 0u;
+			for (int i = ymin; i <= ymax; i++) {
+				uint32_t c = tile_hist[ty][tx][i];
+				if (c > clip_lim) {
+					excess += c - clip_lim;
+					h[i] = clip_lim;
+				} else {
+					h[i] = c;
+				}
+			}
+			uint32_t redist = excess / (uint32_t)nbins;
+			uint32_t rem = excess - redist * (uint32_t)nbins;
+			for (int i = ymin; i <= ymax; i++) {
+				h[i] += redist;
+			}
+			if (rem > 0u) {
+				/* Uniform Bresenham-stride residual distribution (matches OpenCV CLAHE, 0 low-bin bias) */
+				uint32_t acc_r = 0u;
+				for (int i = ymin; i <= ymax && rem > 0u; i++) {
+					acc_r += rem;
+					if (acc_r >= (uint32_t)nbins) {
+						acc_r -= (uint32_t)nbins;
+						h[i]++;
+					}
+				}
+			}
+			/* Blend CDF with identity LUT proportional to min(clahe_clip_limit, 1.0) * 0.45 for natural tones */
+			float clahe_w = udc_clampf(p.clahe_clip_limit, 0.0f, 1.0f) * 0.45f;
+			uint32_t cdf = 0u;
+			for (int i = 0; i < 256; i++) {
+				if (i < ymin) {
+					tile_lut[ty][tx][i] = (uint8_t)ymin;
+				} else if (i > ymax) {
+					tile_lut[ty][tx][i] = (uint8_t)ymax;
+				} else {
+					cdf += h[i];
+					float eq = (float)ymin + ((float)cdf / (float)total) * yspan;
+					float bl = (float)i * (1.0f - clahe_w) + eq * clahe_w;
+					int oi = (int)(bl + 0.5f);
+					if (oi < ymin) oi = ymin; else if (oi > ymax) oi = ymax;
+					tile_lut[ty][tx][i] = (uint8_t)oi;
+				}
+			}
+		}
+	}
+
+	/* Step 4: Bilinear 4-tile synthesis across Y plane (zero block seams) */
+	for (uint32_t row = 0u; row < height; row++) {
+		uint8_t *yr = y + (size_t)row * y_stride;
+		float fy = (((float)row + 0.5f) * 3.0f) / (float)height - 0.5f;
+		if (fy < 0.0f) fy = 0.0f; else if (fy > 2.0f) fy = 2.0f;
+		int ty0 = (int)fy;
+		int ty1 = (ty0 < 2) ? (ty0 + 1) : 2;
+		int wy_q8 = (int)((fy - (float)ty0) * 256.0f + 0.5f);
+		int iwy = 256 - wy_q8;
+
+		for (uint32_t col = 0u; col < width; col++) {
+			float fx = (((float)col + 0.5f) * 3.0f) / (float)width - 0.5f;
+			if (fx < 0.0f) fx = 0.0f; else if (fx > 2.0f) fx = 2.0f;
+			int tx0 = (int)fx;
+			int tx1 = (tx0 < 2) ? (tx0 + 1) : 2;
+			int wx_q8 = (int)((fx - (float)tx0) * 256.0f + 0.5f);
+			int iwx = 256 - wx_q8;
+
+			uint8_t v = yr[col];
+			int top = ((int)tile_lut[ty0][tx0][v] * iwx + (int)tile_lut[ty0][tx1][v] * wx_q8 + 128) >> 8;
+			int bot = ((int)tile_lut[ty1][tx0][v] * iwx + (int)tile_lut[ty1][tx1][v] * wx_q8 + 128) >> 8;
+			int out = (top * iwy + bot * wy_q8 + 128) >> 8;
+			if (out < ymin) out = ymin; else if (out > ymax) out = ymax;
+			yr[col] = (uint8_t)out;
+		}
 	}
 }
 
