@@ -597,15 +597,31 @@ cam3ad_m2_build_ofe_execute_in(const cam3ad_m2_scene_cfg_t *scene,
 	out->awbGainR              = awb_r;
 	out->awbCCT                = cct_val;
 	out->blsDigitalGain        = bls_dig_gain; /* +0x0178: CG142 @ 0x8ee98 (decoupled from WB14 digitalGain!) */
-	out->sensorCropFullWidth   = w;
-	out->sensorCropFullHeight  = h;
-	out->sensorCropOutWidth    = w;
-	out->sensorCropOutHeight   = h;
-	out->sensorCropOffsetX     = 0u;
-	out->sensorCropOffsetY     = 0u;
-	out->sensorCropScaleX      = 1u;
-	out->sensorCropScaleY      = 1u;
-	out->sensorCropBinning     = 1u;
+	if (scene->is_isz_2x) {
+		/* True 2x In-Sensor Zoom (OV50E40 Mode 0 8192x6144 QBC Remosaic + CSID-Lite0
+		 * center crop [2048..6143] x [1536..4607] -> 4096x3072): binary-verified
+		 * libcamxofehwl.so OFEHWLLSC502 (0x9dddc..0x9de3c, 0x9ef54..0x9f114) resamples
+		 * the full-sensor 17x13 Chromatix LSC mesh onto the center 50% sub-grid. */
+		out->sensorCropFullWidth   = w * 2u;
+		out->sensorCropFullHeight  = h * 2u;
+		out->sensorCropOutWidth    = w;
+		out->sensorCropOutHeight   = h;
+		out->sensorCropOffsetX     = w / 2u;
+		out->sensorCropOffsetY     = h / 2u;
+		out->sensorCropScaleX      = 1u;
+		out->sensorCropScaleY      = 1u;
+		out->sensorCropBinning     = 1u;
+	} else {
+		out->sensorCropFullWidth   = w;
+		out->sensorCropFullHeight  = h;
+		out->sensorCropOutWidth    = w;
+		out->sensorCropOutHeight   = h;
+		out->sensorCropOffsetX     = 0u;
+		out->sensorCropOffsetY     = 0u;
+		out->sensorCropScaleX      = 1u;
+		out->sensorCropScaleY      = 1u;
+		out->sensorCropBinning     = 1u;
+	}
 	out->highlightKeepEnable   = 0u;       /* +0x01ac: SWTMC @ 0xa6530 */
 	out->gtmCompensationEnable = 0u;       /* +0x01ad: SWTMC @ 0xa653c */
 	out->scaleRatioWB          = 1.0f;     /* +0x01b4: SWTMC @ 0xa6484 */
@@ -3103,6 +3119,7 @@ cam3ad_m4_build_live_scene(const cam3ad_m4_shot_params_t *params,
 			out_scene->sensor_id = params->sensor_id;
 		}
 		out_scene->bayer_order = params->bayer_order & 3u;
+		out_scene->is_isz_2x   = params->is_isz_2x;
 		if (m4_finite_in(params->bls_digital_gain, 0.5f, 16.0f)) {
 			out_scene->bls_digital_gain = params->bls_digital_gain;
 		}
@@ -3555,7 +3572,8 @@ cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,
 	                        sess->ofe_prev_height == scene->height &&
 	                        sess->ofe_prev_raw_format == scene->raw_format &&
 	                        sess->ofe_prev_sensor_id == cur_sid &&
-	                        sess->ofe_prev_bayer_order == cur_bayer);
+	                        sess->ofe_prev_bayer_order == cur_bayer &&
+	                        sess->ofe_prev_is_isz_2x == scene->is_isz_2x);
 	const bool do_reconfig = force_reconfig || !geom_same;
 	exec_in->reconfigFlags = do_reconfig ? 1u : 0u;
 
@@ -3625,6 +3643,8 @@ cam3ad_m2_can_ofe_warm_replay(const cam3ad_m4_session_t *sess,
 	           sess->ofe_prev_sensor_id != cur_sid ||
 	           sess->ofe_prev_bayer_order != cur_bayer) {
 		reason = "geom";
+	} else if (sess->ofe_prev_is_isz_2x != scene->is_isz_2x) {
+		reason = "isz_crop";
 	} else if (sess->ofe_prev_tdm != tdm) {
 		reason = "tdm";
 	} else if (tmode == NULL || memcmp(&sess->ofe_prev_tmode, tmode, sizeof(*tmode)) != 0) {
@@ -3884,6 +3904,7 @@ cam3ad_m4_session_render_frame(cam3ad_m4_session_t *sess, const cam3ad_m2_scene_
 		sess->ofe_prev_camera_id  = ofe_scene.camera_id;
 		sess->ofe_prev_sensor_id  = ofe_scene.sensor_id;
 		sess->ofe_prev_bayer_order = ofe_scene.bayer_order;
+		sess->ofe_prev_is_isz_2x  = ofe_scene.is_isz_2x;
 		sess->ofe_prev_tdm        = tdm;
 		sess->ofe_prev_tmode      = sess->tmode;
 		sess->ofe_prev_lux        = sess->ofe_exec_in->luxIndex;

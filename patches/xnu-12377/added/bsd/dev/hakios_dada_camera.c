@@ -6504,6 +6504,7 @@ struct nx_live_sensor_spec {
 	uint16_t        crop_x_end;     /* Inclusive end pixel (output width = end - start + 1) */
 	uint16_t        crop_y_start;   /* Inclusive start line (2-line aligned for Bayer phase) */
 	uint16_t        crop_y_end;     /* Inclusive end line (output height = end - start + 1) */
+	uint32_t        sensor_height;  /* Active sensor readout lines before CSID V-crop (0 => height) */
 };
 
 static const struct nx_live_sensor_spec nx_spec_macro = {
@@ -6560,6 +6561,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_isz2x = {
 	.csid_crop_en = true,
 	.crop_x_start = 2048u, .crop_x_end = 6143u,
 	.crop_y_start = 1536u, .crop_y_end = 4607u,
+	.sensor_height = 6144u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_night = {
@@ -7148,7 +7150,14 @@ nx_live_clamp_exp(const struct nx_live_sensor_spec *sp, uint32_t lines, uint32_t
 	if (exp > vts - sp->margin) {
 		exp = vts - sp->margin;
 	}
-	if (sp->sensor == 2u) {
+	if (sp->sensor == 1u && sp->tbl_id == 0u) {
+		/* Stock com.zte.sensor.ov50e40_aston.so CalculateExposure (0x61c8..0x627c):
+		 * Mode 0 (50MP QBC Remosaic) requires 4-line aligned exposure >= 8 lines. */
+		exp &= ~3u;
+		if (exp < 8u) {
+			exp = 8u;
+		}
+	} else if (sp->sensor == 2u) {
 		exp &= ~1u;
 		if (exp < 8u) {
 			exp = 8u;
@@ -7199,14 +7208,18 @@ nx_live_sensor_apply_exp(const struct nx_live_sensor_spec *sp, const struct s2_b
 		    s2_i2c_write(bus, sp->addr7, 0xfdu, 1u, 0x00u);
 	}
 	if (sp->sensor == 1u) {
-		/* OV50E40: verified com.zte.sensor.ov50e40_aston.so FillExposureSettings */
+		/* OV50E40: verified com.zte.sensor.ov50e40_aston.so FillExposureSettings (0x6948..0x69a0):
+		 * 0x3506 is ONLY programmed for binned modes (resolutionIndex != 0); Mode 0 (50MP QBC)
+		 * keeps its init register 0x3506=0x58 and skips 0x3506 during exposure updates! */
 		uint8_t r3506 = (gain >= 0x0400u) ? 0xfbu : 0xf9u;
 		bool ok = true;
 		if (grouphold) {
 			ok = s2_i2c_write(bus, sp->addr7, 0x3208u, 2u, 0x00u);
 		}
+		if (sp->tbl_id != 0u) {
+			ok = ok && s2_i2c_write(bus, sp->addr7, 0x3506u, 2u, r3506);
+		}
 		ok = ok &&
-		    s2_i2c_write(bus, sp->addr7, 0x3506u, 2u, r3506) &&
 		    s2_i2c_write(bus, sp->addr7, 0x3840u, 2u, (uint8_t)((vts >> 16) & 0xffu)) &&
 		    s2_i2c_write(bus, sp->addr7, 0x380eu, 2u, (uint8_t)((vts >> 8) & 0xffu)) &&
 		    s2_i2c_write(bus, sp->addr7, 0x380fu, 2u, (uint8_t)(vts & 0xffu)) &&
@@ -9462,8 +9475,9 @@ nx_live_compute_vbi_timing(uint32_t cur_vts, uint32_t height, uint32_t line_ns, 
 	if (readout_us < 2500u) {
 		readout_us = 2500u;
 	}
-	if (readout_us > 25000u) {
-		readout_us = 25000u;
+	uint32_t max_readout_us = (height > 4096u) ? 55000u : 25000u;
+	if (readout_us > max_readout_us) {
+		readout_us = max_readout_us;
 	}
 	uint32_t poll_us = (vbi_us < 800u || fps_milli >= 200000u) ? 50u :
 	    (fps_milli >= 100000u ? 80u : (fps_milli >= 60000u ? 150u : 500u));
@@ -9497,6 +9511,43 @@ nx_live_guard_ov50e40_exp_vts(uint32_t written_exp, uint32_t fll_max,
 	uint32_t vts = (*req_vts_io) & ~1u;
 	uint32_t max_exp = (written_exp > exp) ? written_exp : exp;
 	uint32_t min_vts = (max_exp + 5u) & ~1u;
+	if (min_vts > fll_max) {
+		min_vts = fll_max & ~1u;
+	}
+	uint32_t defer = 0u;
+	if (vts < min_vts) {
+		defer = vts;
+		vts = min_vts;
+	}
+	*req_exp_io = exp;
+	*req_vts_io = vts;
+	if (defer_vts_out != NULL) {
+		*defer_vts_out = defer;
+	}
+}
+
+/*
+ * Mode-aware OV50E40 FLL/exposure guard (preserves 5-arg nx_live_guard_ov50e40_exp_vts ABI):
+ *   - Mode 0 (tbl_id == 0, 50MP QBC Remosaic 2x ISZ): 4-line aligned exposure >= 8 lines and
+ *     respects margin (16 lines) per Stock com.zte.sensor.ov50e40_aston.so CalculateExposure.
+ *   - All binned modes (tbl_id != 0): delegates directly to nx_live_guard_ov50e40_exp_vts().
+ */
+static void
+nx_live_guard_ov50e40_exp_vts_mode(uint32_t written_exp, uint32_t fll_max, uint32_t tbl_id,
+    uint32_t margin, uint32_t *req_vts_io, uint32_t *req_exp_io, uint32_t *defer_vts_out)
+{
+	if (tbl_id != 0u) {
+		nx_live_guard_ov50e40_exp_vts(written_exp, fll_max, req_vts_io, req_exp_io, defer_vts_out);
+		return;
+	}
+	uint32_t exp = (*req_exp_io) & ~3u;
+	if (exp < 8u) {
+		exp = 8u;
+	}
+	uint32_t vts = (*req_vts_io) & ~1u;
+	uint32_t max_exp = (written_exp > exp) ? written_exp : exp;
+	uint32_t m = (margin >= 4u) ? margin : 16u;
+	uint32_t min_vts = (max_exp + m + 1u) & ~1u;
 	if (min_vts > fll_max) {
 		min_vts = fll_max & ~1u;
 	}
@@ -9592,8 +9643,8 @@ nx_live_capture_one_locked(void)
 		     req_gain != nx_live_written_gain)) {
 			uint32_t defer_vts = 0u;
 			if (sp->sensor == 1u) {
-				nx_live_guard_ov50e40_exp_vts(nx_live_written_exp, sp->fll_max,
-				    &req_vts, &req_exp, &defer_vts);
+				nx_live_guard_ov50e40_exp_vts_mode(nx_live_written_exp, sp->fll_max,
+				    sp->tbl_id, sp->margin, &req_vts, &req_exp, &defer_vts);
 			}
 			if (!nx_live_sensor_apply_exp(sp, &nx_live_bus, req_vts, req_exp, req_gain, true)) {
 				say("live: %s group-hold exposure I2C FAILED (vts=%u exp=%u gain=%#x)\n",
@@ -9627,8 +9678,9 @@ nx_live_capture_one_locked(void)
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
 			uint32_t cur_vts_vcm = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
+			uint32_t active_h_vcm = sp->sensor_height ? sp->sensor_height : sp->height;
 			uint32_t vbi_budget = sp->vbi_vcm_steps ? sp->vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS;
-			nx_live_compute_vbi_timing(cur_vts_vcm, sp->height, sp->line_ns, sp->fps_milli,
+			nx_live_compute_vbi_timing(cur_vts_vcm, active_h_vcm, sp->line_ns, sp->fps_milli,
 			    sp->vbi_vcm_steps, NULL, NULL, NULL, NULL, NULL, &vbi_budget);
 			if (nx_live_vcm_walk_budget_locked(req_focus, vbi_budget)) {
 				nx_live_staged_focus = nx_live_vcm_pos;
@@ -9651,8 +9703,9 @@ nx_live_capture_one_locked(void)
 	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
 	uint32_t soft_rec_cnt = 0u;
 	uint32_t cur_vts = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
+	uint32_t active_h = sp->sensor_height ? sp->sensor_height : sp->height;
 	uint32_t eof_wait_us = 0u, eof_step_us = 100u, readout_us = 0u, poll_us = 500u;
-	nx_live_compute_vbi_timing(cur_vts, sp->height, sp->line_ns, sp->fps_milli, sp->vbi_vcm_steps,
+	nx_live_compute_vbi_timing(cur_vts, active_h, sp->line_ns, sp->fps_milli, sp->vbi_vcm_steps,
 	    NULL, &eof_wait_us, &eof_step_us, &readout_us, &poll_us, NULL);
 	uint64_t deadline = 0;
 	int err = ETIMEDOUT;

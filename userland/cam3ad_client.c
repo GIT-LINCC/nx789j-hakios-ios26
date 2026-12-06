@@ -149,6 +149,66 @@ cam3ad_lsc_set_q10(cam3ad_lsc_table_t *out,
 	return true;
 }
 
+bool
+cam3ad_lsc_crop_center_50_q10(const cam3ad_lsc_table_t *src, cam3ad_lsc_table_t *dst)
+{
+	if (src == NULL || dst == NULL || !src->valid) {
+		return false;
+	}
+	/*
+	 * Full 17x13 mesh spans [0..16] x [0..12]. Center 50% ([0.25..0.75]^2) maps
+	 * destination knot (x, y) -> exact source coordinate (4 + x/2, 3 + y/2):
+	 *   - x even: sx0 = 4 + x/2, fx = 0;  x odd: sx0 = 4 + x/2, fx = 0.5 (midpoint)
+	 *   - y even: sy0 = 3 + y/2, fy = 0;  y odd: sy0 = 3 + y/2, fy = 0.5 (midpoint)
+	 * Exact integer arithmetic gives zero rounding drift and bit-exact unity preservation.
+	 */
+	cam3ad_lsc_table_t tmp;
+	memset(&tmp, 0, sizeof(tmp));
+	for (uint32_t c = 0u; c < CAM3AD_LSC_CHANNELS; c++) {
+		for (uint32_t y = 0u; y < CAM3AD_LSC_GRID_H; y++) {
+			const uint32_t sy0 = 3u + (y >> 1);
+			const uint32_t sy1 = sy0 + (y & 1u);
+			for (uint32_t x = 0u; x < CAM3AD_LSC_GRID_W; x++) {
+				const uint32_t sx0 = 4u + (x >> 1);
+				const uint32_t sx1 = sx0 + (x & 1u);
+				const uint32_t v00 = src->gain[c][sy0][sx0];
+				const uint32_t v01 = src->gain[c][sy0][sx1];
+				const uint32_t v10 = src->gain[c][sy1][sx0];
+				const uint32_t v11 = src->gain[c][sy1][sx1];
+				const uint32_t avg = (v00 + v01 + v10 + v11 + 2u) >> 2;
+				tmp.gain[c][y][x] = clamp_lsc_q10(avg);
+			}
+		}
+	}
+	tmp.valid = true;
+	*dst = tmp;
+	return true;
+}
+
+void
+cam3ad_lsc_crop_center_50_rgb_f32(float gain[3][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W])
+{
+	if (gain == NULL) {
+		return;
+	}
+	float tmp[3][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W];
+	for (uint32_t c = 0u; c < 3u; c++) {
+		for (uint32_t y = 0u; y < CAM3AD_LSC_GRID_H; y++) {
+			const uint32_t sy0 = 3u + (y >> 1);
+			const uint32_t sy1 = sy0 + (y & 1u);
+			for (uint32_t x = 0u; x < CAM3AD_LSC_GRID_W; x++) {
+				const uint32_t sx0 = 4u + (x >> 1);
+				const uint32_t sx1 = sx0 + (x & 1u);
+				const float v = 0.25f * (
+				    gain[c][sy0][sx0] + gain[c][sy0][sx1] +
+				    gain[c][sy1][sx0] + gain[c][sy1][sx1]);
+				tmp[c][y][x] = (isfinite(v) && v > 0.0f) ? v : 1.0f;
+			}
+		}
+	}
+	memcpy(gain, tmp, sizeof(tmp));
+}
+
 static inline uint16_t
 rd_u16_be(const uint8_t *p)
 {

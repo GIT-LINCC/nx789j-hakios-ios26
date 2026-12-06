@@ -2235,6 +2235,7 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 	sp.flash_on         = (req->flags & CAM3AD_RENDER_STILL_F_FLASH_ON) != 0u;
 	sp.led_sensitivity  = req->led_sensitivity;
 	sp.led_idx          = req->led_idx;
+	sp.is_isz_2x        = (sid == 1u) && ((req->flags & CAM3AD_RENDER_STILL_F_ISZ_2X) != 0u);
 
 	if (cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
 	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
@@ -2577,8 +2578,10 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	cam3ad_state_t *st = (cam3ad_state_t *)u;
 	if (st == NULL || st->csl_shim == NULL) return -30;
 
-	/* Map M3 XML camera_id (0=OV50E40 Wide, 2=OV50D40 UW) -> runtime sensor_id (1=Wide, 3=UW). */
+	/* Map M3 XML camera_id (0=OV50E40 Wide, 2=OV50D40 UW, 30=OV50E40 2x ISZ) -> runtime sensor_id (1=Wide, 3=UW). */
 	const uint32_t sid = (orig_req->camera_id == 2u) ? 3u : 1u;
+	const bool is_isz_2x = (sid == 1u) &&
+	    (orig_req->camera_id == 30u || (orig_req->flags & CAM3AD_M3_MF_F_ISZ_2X) != 0u);
 	void *use_tdm = (sid == 1u)
 	    ? st->tdm
 	    : (cam3ad_ensure_sensor_tuning(st, sid) ? st->sensor_tuning[sid].tdm : NULL);
@@ -2615,6 +2618,7 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	sp.cct             = orig_req->cct;
 	sp.flash_on        = (orig_req->flags & CAM3AD_M3_MF_F_FLASH_ON) != 0u;
 	sp.led_sensitivity = orig_req->led_sensitivity;
+	sp.is_isz_2x       = is_isz_2x;
 
 	if (cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
 	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {

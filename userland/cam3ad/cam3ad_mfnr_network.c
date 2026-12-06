@@ -48,14 +48,14 @@ static const cam3ad_mfnr_stock_noise_profile_t k_stock_profiles[] = {
 		.max_analog_iso = 1000, .num_w = 5, .num_h = 4,
 		.min_net_ratio = 0.90f, .clahe_strength = 1.0f,
 	},
-	/* camera_id=30: OV50E40 2x ISZ crop */
+	/* camera_id=30: OV50E40 2x ISZ crop (verified verbatim from Stock mfnr_network_denoise_config.xml) */
 	{
 		.camera_id = CAM3AD_MFNR_CAM_ISZ_OV50E40,
 		.k1 = 0.002552345824f, .k2 = -0.100975914710f,
-		.s1 = 9.41247502e-7f,  .s2 = 0.002762405421f, .s3 = 0.484221209f,
+		.s1 = 3.764990007e-6f, .s2 = 0.011049621686f, .s3 = 1.936884837f,
 		.black_level = 64.0f,  .white_level = 1023.0f,
-		.max_analog_iso = 6400, .num_w = 4, .num_h = 3,
-		.min_net_ratio = 0.85f, .clahe_strength = 1.0f,
+		.max_analog_iso = 1000, .num_w = 5, .num_h = 4,
+		.min_net_ratio = 0.90f, .clahe_strength = 1.0f,
 	},
 };
 

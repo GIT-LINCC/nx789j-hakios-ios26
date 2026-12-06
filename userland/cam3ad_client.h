@@ -16,6 +16,7 @@
 #define CAM3AD_CLIENT_HAS_UDC_DEHAZE_EX   1
 #define CAM3AD_CLIENT_HAS_UDC_STAGEB      1
 #define CAM3AD_CLIENT_HAS_RENDER_STILL_MF 1
+#define CAM3AD_CLIENT_HAS_ISZ2X_LSC       1
 
 /* Stock Titan 980 / mc_tfe980 FrontEndLSC mesh (4 Bayer channels x 17x13, UQ6.10: 1024 == 1.0x) */
 #define CAM3AD_LSC_GRID_W         17u
@@ -88,6 +89,20 @@ void cam3ad_lsc_init_ov50e40_ofe_hw(cam3ad_lsc_table_t *out);
 /* Populate a 4x17x13 FrontEndLSC table from explicit UQ6.10 gains (clamped to [0.5x..8.0x]). */
 bool cam3ad_lsc_set_q10(cam3ad_lsc_table_t *out,
     const uint16_t gain_q10[CAM3AD_LSC_CHANNELS][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W]);
+
+/*
+ * Bilinearly resample a full-frame 17x13 LSC mesh onto its center 50% sub-grid
+ * ([0.25..0.75] x [0.25..0.75], matching OV50E40 Mode 0 2x ISZ crop [2048..6143] x [1536..4607]).
+ * Safe for in-place operation (dst == src). Preserves unity tables bit-for-bit.
+ */
+bool cam3ad_lsc_crop_center_50_q10(const cam3ad_lsc_table_t *src, cam3ad_lsc_table_t *dst);
+
+/*
+ * In-place bilinear center-50% crop for RGB float32 3x13x17 viewfinder/GPU/CPU ISP LSC tables
+ * (matching isp.lsc.gain[3][13][17] without touching camera_isp.{h,c}).
+ */
+void cam3ad_lsc_crop_center_50_rgb_f32(
+    float gain[3][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W]);
 
 /*
  * Parse OV50E40 factory EEPROM LSC section (0x0024 flag, 0x0025..0x070c 4x17x13 u16, 0x070d sum8).

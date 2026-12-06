@@ -69,6 +69,7 @@ typedef enum {
 #define CAM3AD_M3_MF_F_OCL_KERNEL_ONLY (1u << 3) /* Force deterministic Stock-OpenCL C engine (host/fallback) */
 #define CAM3AD_M3_MF_F_SKIP_M4_ISP   (1u << 4) /* Raw-only mode: return packed fused RAW10 without M4 ISP */
 #define CAM3AD_M3_MF_F_KEEP_M4_WARM  (1u << 5) /* Hint: keep M4 warm if Jetsam budget permits */
+#define CAM3AD_M3_MF_F_ISZ_2X        (1u << 6) /* v58: 2x ISZ center crop -> camera_id=30 + OFE LSC502 sensorCrop */
 
 #define CAM3AD_M3_RESP_F_M4_PARKED       (1u << 0) /* M4 warm session was cleanly parked to stay < Soft limit */
 #define CAM3AD_M3_RESP_F_SHM_PURGED      (1u << 1) /* Multi-frame SHM was MADV_DONTNEED + ftruncate(0) */

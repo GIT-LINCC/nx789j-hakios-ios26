@@ -46,6 +46,7 @@
 #define CAM3AD_RENDER_STILL_F_FLASH_ON   (1u << 0)
 #define CAM3AD_RENDER_STILL_F_NV21       (1u << 1) /* 0 = NV12 (default), 1 = NV21 */
 #define CAM3AD_RENDER_STILL_F_SEQUENTIAL (1u << 2) /* force sequential OFE->IPE teardown mode */
+#define CAM3AD_RENDER_STILL_F_ISZ_2X     (1u << 3) /* v58: OV50E40 Mode 0 2x ISZ center crop -> OFE LSC502 sensorCrop */
 
 #define CAM3AD_SWREG_IPC_MAX_FRAMES  8u
 #define CAM3AD_SWREG_F_SELECT_ANCHOR (1u << 0)

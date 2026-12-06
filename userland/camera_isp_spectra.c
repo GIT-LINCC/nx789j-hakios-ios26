@@ -3450,6 +3450,55 @@ sp_m3_calc_short_exposure(uint32_t base_lines, uint32_t base_gain, uint32_t gain
 	return (short_ev > 0.0) ? (float)(base_ev / short_ev) : 1.0f;
 }
 
+uint32_t
+sp_m3_camera_id_for_sensor(uint32_t sensor_id, bool hw_isz_2x)
+{
+	if (sensor_id == 3u) {
+		return 2u; /* Stock XML camera_id=2: OV50D40 Ultra-Wide */
+	}
+	if (sensor_id == 1u && hw_isz_2x) {
+		return 30u; /* Stock XML camera_id=30: OV50E40 2x ISZ Mode 0 crop */
+	}
+	return 0u; /* Stock XML camera_id=0: OV50E40 Main Wide */
+}
+
+bool
+sp_isz2x_parse_kill_switch(const char *env_val, bool off_file_exists, const char *flag_file_val)
+{
+	if (off_file_exists) {
+		return false;
+	}
+	if (env_val != NULL && env_val[0] != '\0') {
+		return (env_val[0] != '0');
+	}
+	if (flag_file_val != NULL && flag_file_val[0] != '\0') {
+		return (flag_file_val[0] != '0');
+	}
+	/* v58: Graduated default ON (instant kill-switch via REDWOOD_ISZ_2X=0 or redwood_isz_2x_off). */
+	return true;
+}
+
+bool
+sp_isz2x_should_activate(bool want_isz, bool vid_rec, bool hold_mode, float cur_lux,
+    bool currently_isz, bool enabled)
+{
+	/* Never thrash Mode 1 <-> Mode 0 mid-shutter, mid-MFNR/HDR burst, or during flash metering. */
+	if (hold_mode) {
+		return currently_isz;
+	}
+	if (!enabled || !want_isz || vid_rec) {
+		return false;
+	}
+	/* Require valid converged lux >= 0.0f; apply 370 / 395 hysteresis to stop boundary chatter. */
+	if (!isfinite(cur_lux) || cur_lux < 0.0f) {
+		return false;
+	}
+	if (currently_isz) {
+		return cur_lux <= REDWOOD_ISZ_2X_EXIT_LUX;
+	}
+	return cur_lux < REDWOOD_ISZ_2X_ENTER_LUX;
+}
+
 void
 sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *out)
 {
@@ -3511,6 +3560,11 @@ sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *
 		    ? in->uw_max_m4_1f_iso : REDWOOD_M3_UW_DEFAULT_MAX_1F_ISO;
 		adrc_thr = (isfinite(in->uw_hdr_adrc_thresh) && in->uw_hdr_adrc_thresh > 1.0f)
 		    ? in->uw_hdr_adrc_thresh : REDWOOD_M3_UW_DEFAULT_HDR_ADRC;
+	} else if (in->sensor_id == 1u && in->hw_isz_2x) {
+		max_iso = (isfinite(in->isz_max_m4_1f_iso) && in->isz_max_m4_1f_iso > 0.0f)
+		    ? in->isz_max_m4_1f_iso : REDWOOD_M3_ISZ_DEFAULT_MAX_1F_ISO;
+		adrc_thr = (isfinite(in->hdr_adrc_thresh) && in->hdr_adrc_thresh > 1.0f)
+		    ? in->hdr_adrc_thresh : REDWOOD_M3_MF_DEFAULT_HDR_ADRC;
 	} else {
 		max_iso = (isfinite(in->max_m4_1f_iso) && in->max_m4_1f_iso > 0.0f)
 		    ? in->max_m4_1f_iso : REDWOOD_M4_DEFAULT_MAX_ISO;
@@ -3943,6 +3997,38 @@ sp_m3_uw_max_iso(void)
 		}
 	}
 	return REDWOOD_M3_UW_DEFAULT_MAX_1F_ISO;
+}
+
+bool
+isp_spectra_isz2x_enabled(void)
+{
+	struct stat off_st;
+	bool off_exists = (stat("/private/var/tmp/redwood_isz_2x_off", &off_st) == 0);
+	const char *env = getenv("REDWOOD_ISZ_2X");
+	char fbuf[8] = { 0 };
+	int kfd = open("/private/var/tmp/redwood_isz_2x", O_RDONLY);
+	if (kfd >= 0) {
+		ssize_t n = read(kfd, fbuf, sizeof(fbuf) - 1);
+		close(kfd);
+		if (n <= 0) {
+			fbuf[0] = '\0';
+		}
+	}
+	return sp_isz2x_parse_kill_switch(env, off_exists, fbuf[0] != '\0' ? fbuf : NULL);
+}
+
+static float
+sp_m3_isz_max_iso(void)
+{
+	const char *env = getenv("REDWOOD_M3_ISZ_MAX_1F_ISO");
+	if (env != NULL && env[0] != '\0') {
+		char *endp = NULL;
+		float v = strtof(env, &endp);
+		if (endp != env && isfinite(v) && v >= 50.0f && v <= 25600.0f) {
+			return v;
+		}
+	}
+	return REDWOOD_M3_ISZ_DEFAULT_MAX_1F_ISO;
 }
 
 static sp_m3_force_mode_t
@@ -4673,8 +4759,8 @@ static bool g_m3_mf_breaker_tripped = false;
 static uint64_t g_swreg_seq = 0ULL;
 
 void
-isp_spectra_plan_m3_still_route(const struct isp *isp, const struct redwood_camera_frame *f,
-    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye,
+isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye, bool hw_isz_2x,
     sp_m3_route_decision_t *dec_out)
 {
 	if (dec_out == NULL) {
@@ -4734,12 +4820,23 @@ isp_spectra_plan_m3_still_route(const struct isp *isp, const struct redwood_came
 	rin.m4_uw_tuning_missing = uw_miss;
 	rin.uw_max_m4_1f_iso     = sp_m3_uw_max_iso();
 	rin.uw_hdr_adrc_thresh   = REDWOOD_M3_UW_DEFAULT_HDR_ADRC;
+	rin.hw_isz_2x            = (f->sensor == 1u) && hw_isz_2x;
+	rin.isz_max_m4_1f_iso    = sp_m3_isz_max_iso();
 	sp_m3_decide_still_route(&rin, dec_out);
 }
 
+void
+isp_spectra_plan_m3_still_route(const struct isp *isp, const struct redwood_camera_frame *f,
+    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye,
+    sp_m3_route_decision_t *dec_out)
+{
+	isp_spectra_plan_m3_still_route_ex(isp, f, hl_clip_pct, is_night, is_flash, is_redeye,
+	    false, dec_out);
+}
+
 bool
-isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_camera_frame *f,
-    bool is_night, bool is_flash)
+isp_spectra_should_prefer_m4_still_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+    bool is_night, bool is_flash, bool hw_isz_2x)
 {
 	if (isp == NULL || f == NULL || !isp_spectra_m4_enabled()) {
 		return false;
@@ -4758,6 +4855,7 @@ isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_c
 	if (want_drc > 1.80f) want_drc = 1.80f;
 	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
 
+	const bool isz_on = (f->sensor == 1u) && hw_isz_2x;
 	sp_m4_route_input_t rin;
 	memset(&rin, 0, sizeof(rin));
 	rin.sensor_id          = f->sensor;
@@ -4773,10 +4871,18 @@ isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_c
 	rin.is_flash           = is_flash;
 	rin.m4_enabled         = true;
 	rin.m4_breaker_tripped = false;
-	rin.m4_force_all       = sp_m4_force_all();
-	rin.mfnr_available     = isp_spectra_mfnr_available();
-	rin.max_iso            = sp_m4_max_iso();
+	rin.m4_force_all       = sp_m4_force_all() || isz_on;
+	/* Never route 2x ISZ into legacy full-frame SPG4 (which has 1x 3.0x corner LSC baked in). */
+	rin.mfnr_available     = isz_on ? false : isp_spectra_mfnr_available();
+	rin.max_iso            = isz_on ? sp_m3_isz_max_iso() : sp_m4_max_iso();
 	return (sp_m4_decide_still_route(&rin) == SP_M4_ROUTE_M4);
+}
+
+bool
+isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_camera_frame *f,
+    bool is_night, bool is_flash)
+{
+	return isp_spectra_should_prefer_m4_still_ex(isp, f, is_night, is_flash, false);
 }
 
 static void
@@ -4795,7 +4901,7 @@ sp_shutdown_m4_still_if_active(void)
 
 static bool
 sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera_frame *f,
-    const uint8_t *raw, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    const uint8_t *raw, bool hw_isz_2x, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, uint64_t t0,
     mach_timebase_info_data_t tb, double *spectra_ms_out)
 {
@@ -4842,6 +4948,9 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	const char *seq_env = getenv("REDWOOD_M4_SEQUENTIAL");
 	if (seq_env != NULL && seq_env[0] != '\0' && seq_env[0] != '0') {
 		req.flags |= CAM3AD_RENDER_STILL_F_SEQUENTIAL;
+	}
+	if (hw_isz_2x && f->sensor == 1u) {
+		req.flags |= CAM3AD_RENDER_STILL_F_ISZ_2X;
 	}
 
 	cam3ad_render_still_resp_t resp;
@@ -4910,8 +5019,8 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
-	redwood_camera_say("spectra-m4: Dynamic Stock OFE+IPE680 shot #%u sid=%u %ux%u OK in %.1f ms (warm=%u OFE=%.1fms IPE=%.1fms ipc=%.1fms, 3a[lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f], hw_bufs=%u rss=%uKB)",
-	    resp.shot_seq, f->sensor, width, height, total_ms, resp.warm_reused,
+	redwood_camera_say("spectra-m4: Dynamic Stock OFE+IPE680 shot #%u sid=%u isz=%u %ux%u OK in %.1f ms (warm=%u OFE=%.1fms IPE=%.1fms ipc=%.1fms, 3a[lux=%.1f cct=%.0f g=%.2f drc=%.2f wb=%.3f/%.3f], hw_bufs=%u rss=%uKB)",
+	    resp.shot_seq, f->sensor, (hw_isz_2x && f->sensor == 1u) ? 1u : 0u, width, height, total_ms, resp.warm_reused,
 	    (double)resp.ofe_rtt_us / 1000.0, (double)resp.ipe_rtt_us / 1000.0,
 	    (double)resp.total_us / 1000.0,
 	    resp.used_lux, resp.used_cct, resp.used_gain, resp.used_drc,
@@ -4920,9 +5029,9 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 }
 
 bool
-isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwood_camera_frame *f,
     const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
-    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night,
+    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night, bool hw_isz_2x,
     uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
 {
@@ -4992,8 +5101,13 @@ isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_
 
 	cam3ad_m3_mf_req_t req;
 	memset(&req, 0, sizeof(req));
-	/* Map runtime sensor_id -> Stock XML camera_id: 1=OV50E40 Wide -> 0, 3=OV50D40 UW -> 2. */
+	/* Map runtime sensor_id + hw_isz_2x -> Stock XML camera_id:
+	 *   sid=1 (Wide) -> 0, sid=1+ISZ -> 30, sid=3 (OV50D40 UW) -> 2. */
+	const bool isz_on   = (f->sensor == 1u) && hw_isz_2x;
 	req.camera_id       = (f->sensor == 3u) ? 2u : 0u;
+	if (isz_on) {
+		req.camera_id = sp_m3_camera_id_for_sensor(f->sensor, true);
+	}
 	req.route           = (uint32_t)CAM3AD_M3_ROUTE_AUTO;
 	req.width           = f->width;
 	req.height          = f->height;
@@ -5004,6 +5118,9 @@ isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_
 	req.num_normal      = num_normal;
 	req.num_short       = num_short;
 	req.total_shm_bytes = total_frames * raw_bytes;
+	if (isz_on) {
+		req.flags |= CAM3AD_M3_MF_F_ISZ_2X;
+	}
 	if (is_night) {
 		req.flags |= CAM3AD_M3_MF_F_NIGHT_MODE;
 	}
@@ -5129,6 +5246,18 @@ isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_
 	    resp.m3_snr_gain_db, resp.m3_hl_recovery_pct, resp.m3_ghost_reject_pct,
 	    resp.m3_svm_peak_kb, resp.peak_rss_kb, resp.predicted_peak_mb, resp.resp_flags);
 	return true;
+}
+
+bool
+isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
+    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
+{
+	return isp_spectra_render_still_m3_mf_nv12_ex(isp, f, raw_frames, num_normal, num_short,
+	    frame_metas, hdr_gain, is_night, false, y, y_stride, uv, uv_stride,
+	    width, height, video_range, spectra_ms_out);
 }
 
 static bool
@@ -5606,8 +5735,8 @@ isp_spectra_render_still_mfnr_nv12(const struct isp *isp, const struct redwood_c
 }
 
 bool
-isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
-    const uint8_t *raw, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+isp_spectra_render_still_nv12_ex(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *raw, bool hw_isz_2x, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
 {
 	if (isp == NULL || f == NULL || raw == NULL || y == NULL || uv == NULL) {
@@ -5648,17 +5777,20 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	pthread_mutex_unlock(&g_swreg_lock);
 
 	/* M4 Dynamic Stock OFE+IPE680 production still path (default ON with smart routing,
-	 * circuit breaker & instant kill-switch; native 1x FOV on OV50E40 Wide & OV50D40 UltraWide). */
+	 * circuit breaker & instant kill-switch; native 1x FOV on OV50E40 Wide, 2x ISZ Mode 0,
+	 * & OV50D40 UltraWide). */
 	if (isp_spectra_m4_enabled() && !m4_breaker &&
 	    !(f->sensor == 3u && m4_uw_miss) &&
 	    (!isfinite(isp->zoom) || isp->zoom <= 1.01f)) {
-		if (sp_render_still_m4_via_cam3ad(isp, f, raw, y, y_stride, uv, uv_stride,
+		if (sp_render_still_m4_via_cam3ad(isp, f, raw, hw_isz_2x, y, y_stride, uv, uv_stride,
 		    width, height, video_range, t0, tb, spectra_ms_out)) {
 			return true;
 		}
 	}
-	/* Legacy SPG3 golden blob is OV50E40-only: never feed OV50D40 UltraWide RAW into OV50E40 SPG3! */
-	if (f->sensor != 1u) {
+	/* Legacy SPG3 golden blob has full-frame 1x OV50E40 LSC (3.0x corner gain) baked in:
+	 * never feed OV50D40 UltraWide OR 2x ISZ cropped frames into full-frame SPG3!
+	 * Returning false falls back cleanly to GPU/CPU ISP which carries center-50% cropped isp.lsc. */
+	if (f->sensor != 1u || hw_isz_2x) {
 		return false;
 	}
 	/* Ensure cam3ad releases /dev/redwood-spectra before legacy SPG3 opens it (hot A/B safe). */
@@ -5861,6 +5993,15 @@ isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera
 	    nisp_ok ? "live" : "off", used_live_cc141 ? 1u : 0u, live_ltm_writes, live_nr_writes,
 	    nisp.ok_mask, nisp.proc_us);
 	return true;
+}
+
+bool
+isp_spectra_render_still_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *raw, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
+{
+	return isp_spectra_render_still_nv12_ex(isp, f, raw, false, y, y_stride, uv, uv_stride,
+	    width, height, video_range, spectra_ms_out);
 }
 
 bool

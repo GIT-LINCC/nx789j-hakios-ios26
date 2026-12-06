@@ -338,6 +338,7 @@ typedef struct cam3ad_m2_scene_cfg {
 	bool     flash_on;         /* true when flash strobe fired on this shot */
 	float    led_sensitivity;  /* Stock CAM3AD_TRIG_LED_SENSITIVITY (0.0f when !flash_on) */
 	uint32_t led_idx;          /* Stock CAM3AD_TRIG_LED_IDX (0u when !flash_on) */
+	bool     is_isz_2x;        /* v58: OV50E40 Mode 0 2x ISZ center crop -> OFE LSC502 sensorCrop */
 } cam3ad_m2_scene_cfg_t;
 
 /* Full 10-opcode Titan 980 CDM stream audit result */
@@ -684,6 +685,7 @@ typedef struct cam3ad_m4_shot_params {
 	uint32_t led_idx;
 	const cam3ad_ofe_tintless_stats_t *p_tintless_stats; /* optional LSC502 Tintless232 stats */
 	uint64_t tintless_hash;
+	bool     is_isz_2x;        /* v58: OV50E40 Mode 0 2x ISZ center crop -> OFE LSC502 sensorCrop */
 } cam3ad_m4_shot_params_t;
 
 /* Per-shot warm-session execution telemetry */
@@ -795,6 +797,7 @@ typedef struct cam3ad_m4_session {
 	bool                            ofe_prev_has_tintless;
 	uint64_t                        ofe_prev_tintless_hash;
 	float                           ofe_prev_trigger_cur[128];
+	bool                            ofe_prev_is_isz_2x;
 } cam3ad_m4_session_t;
 
 void     cam3ad_m2_apply_ofe_warm_state(const cam3ad_m4_session_t *sess,

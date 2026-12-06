@@ -542,6 +542,7 @@ struct still_m3_mf_desc {
 	uint32_t                  num_short;
 	float                     hdr_gain;
 	bool                      is_night;
+	bool                      hw_isz_2x;
 	const sp_m3_frame_meta_t *metas;
 };
 
@@ -677,15 +678,16 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 		if (job.still) {
+			const bool still_isz_2x = (m3_desc != NULL && m3_desc->hw_isz_2x);
 			if (m3_desc != NULL && m3_desc->mode != SP_M3_STILL_NONE &&
 			    burst_raws != NULL && m3_desc->num_normal >= 1u &&
 			    burst_count == m3_desc->num_normal + m3_desc->num_short) {
-				used_mfnr = isp_spectra_render_still_m3_mf_nv12(isp, f, burst_raws,
+				used_mfnr = isp_spectra_render_still_m3_mf_nv12_ex(isp, f, burst_raws,
 				    m3_desc->num_normal, m3_desc->num_short, m3_desc->metas,
-				    m3_desc->hdr_gain, m3_desc->is_night,
+				    m3_desc->hdr_gain, m3_desc->is_night, still_isz_2x,
 				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				used_spectra = used_mfnr;
-				if (!used_spectra && m3_desc->num_short > 0u) {
+				if (!used_spectra && !still_isz_2x && m3_desc->num_short > 0u) {
 					/* M3 DeghostHDR failed: fall back to Phase N4 Bayer dual-exp HDR (normal0+short0)
 					 * instead of feeding mismatched short frames into equal-exposure SPG4 MFNR. */
 					used_spectra = isp_spectra_render_still_hdr_nv12(isp, f,
@@ -693,15 +695,15 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 					    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				}
 			}
-			if (!used_spectra && f->sensor == 1u && burst_raws != NULL && burst_count >= 5u &&
+			if (!used_spectra && f->sensor == 1u && burst_raws != NULL && !still_isz_2x && burst_count >= 5u &&
 			    (m3_desc == NULL || m3_desc->num_short == 0u)) {
 				used_mfnr = isp_spectra_render_still_mfnr_nv12(isp, f, burst_raws, burst_count,
 				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				used_spectra = used_mfnr;
 			}
 			if (!used_spectra) {
-				used_spectra = isp_spectra_render_still_nv12(isp, f, active_raw, yp, ys, cp, cs,
-				    width, height, video_range, &gpu_ms);
+				used_spectra = isp_spectra_render_still_nv12_ex(isp, f, active_raw, still_isz_2x,
+				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 			}
 		}
 		/* Only invoke GPU Vulkan ISP for stills; preview/120fps HFR runs in still-only mode,
@@ -1180,6 +1182,7 @@ struct still_job {
 	uint32_t        burst_short_base_off; /* frame-slot offset in burst_buf for short[0] */
 	float           burst_hdr_gain;
 	bool            burst_night_mode;
+	bool            hw_isz_2x;       /* v58: OV50E40 Mode 0 2x ISZ center crop active on this shot */
 	sp_m3_frame_meta_t burst_metas[SPG4_MAX_RAW_FRAMES];
 	bool            save_dng;        /* Phase M3: also write standard DNG 1.4 / ProRAW file */
 };
@@ -1270,6 +1273,7 @@ still_run(void *context)
 		uint32_t bcnt = 0u;
 		struct still_m3_mf_desc m3_desc;
 		memset(&m3_desc, 0, sizeof(m3_desc));
+		m3_desc.hw_isz_2x = j->hw_isz_2x;
 		if (j->m3_mf_mode != SP_M3_STILL_NONE && j->burst_buf != NULL && j->burst_raw_bytes > 0u &&
 		    j->burst_normal_count >= 1u &&
 		    j->burst_normal_count + j->burst_short_count <= SPG4_MAX_RAW_FRAMES) {
@@ -1296,7 +1300,7 @@ still_run(void *context)
 		}
 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true, 0,
 		    bcnt >= 2u ? burst_ptrs : NULL, bcnt,
-		    (m3_desc.mode != SP_M3_STILL_NONE && bcnt >= 2u) ? &m3_desc : NULL);
+		    ((m3_desc.mode != SP_M3_STILL_NONE && bcnt >= 2u) || j->hw_isz_2x) ? &m3_desc : NULL);
 		if (j->save_dng && j->frame_bytes > f->header_bytes) {
 			struct cam_dng_params dp;
 			memset(&dp, 0, sizeof(dp));
@@ -2721,7 +2725,7 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const 
 }
 
 static uint32_t
-stream_desired_hw_mode(struct stream *s)
+stream_desired_hw_mode(struct stream *s, uint32_t active_mode, bool hold_mode)
 {
 	uint32_t sensor = s->camera->sensor;
 	double max_fps = 30.0, max_allowed = 0.0, eff_fps;
@@ -2729,7 +2733,8 @@ stream_desired_hw_mode(struct stream *s)
 	bool want_night = false;
 	bool want_isz = false;
 	bool vid_rec = false;
-	float cur_lux = 0.0f;
+	bool still_or_flash_busy = false;
+	float cur_lux = -1.0f;
 
 	if (sensor == 0u || sensor == 2u) {
 		return 0u;
@@ -2740,6 +2745,7 @@ stream_desired_hw_mode(struct stream *s)
 	want_night = s->still_night_wanted;
 	want_isz = s->isz_active;
 	vid_rec = s->video_recording;
+	still_or_flash_busy = s->flash_lit || (s->stills_wanted > 0);
 	cur_lux = s->last_lux;
 	for (int i = 0; i < 2; i++) {
 		CFDictionaryRef oc = s->out[i].config;
@@ -2772,9 +2778,11 @@ stream_desired_hw_mode(struct stream *s)
 	if (eff_fps > 35.0) {
 		return max_out_w >= 2560 ? 4060u : 60u;
 	}
-	/* Opt-in true 12.5MP 1x1 2x ISZ via OV50E40 Mode 0 (50MP QBC Remosaic) + CSID-Lite0 RDI0 crop */
-	if (want_isz && !vid_rec && cur_lux < 370.0f &&
-	    rigging_switch_on("REDWOOD_ISZ_2X", "/private/var/tmp/redwood_isz_2x")) {
+	/* v58 graduated default ON: true 12.5MP 1x1 2x ISZ via OV50E40 Mode 0 (50MP QBC Remosaic) +
+	 * CSID-Lite0 RDI0 center crop with 370/395 lux hysteresis, burst/shutter hold guard, and
+	 * instant kill-switch (REDWOOD_ISZ_2X=0 or /private/var/tmp/redwood_isz_2x_off). */
+	if (sp_isz2x_should_activate(want_isz, vid_rec, hold_mode || still_or_flash_busy,
+	    cur_lux, active_mode == 200u, isp_spectra_isz2x_enabled())) {
 		return 200u;
 	}
 	/* Optional 60fps 12MP Photo viewfinder via OV50E40 mode 2 (4096x3072@60fps + 2PD PDAF, fll_min=3128) */
@@ -2825,25 +2833,44 @@ stream_lsc_float_to_q10(float g)
 
 static void
 stream_update_fe_lsc(const struct isp *isp, uint32_t sensor_id, float lux, float cct,
-    bool *probed_static, const char **lsc_src, float *last_lux, float *last_cct,
-    cam3ad_lsc_table_t *lsc_out)
+    bool hw_isz_2x, bool isp_lsc_already_cropped, bool *probed_static, bool *isz_state,
+    const char **lsc_src, float *last_lux, float *last_cct, cam3ad_lsc_table_t *lsc_out)
 {
+	const bool isz = (sensor_id == 1u) && hw_isz_2x;
+	if (isz_state != NULL && isz != *isz_state) {
+		*isz_state = isz;
+		*probed_static = false;
+		*lsc_src = NULL;
+		*last_lux = -1000.0f;
+		*last_cct = -1000.0f;
+		lsc_out->valid = false;
+	}
 	if (!*probed_static) {
 		*probed_static = true;
 		if (sensor_id == 1u) {
 			if (stream_load_eeprom_lsc_file(lsc_out)) {
-				*lsc_src = "eeprom";
+				if (isz) {
+					(void)cam3ad_lsc_crop_center_50_q10(lsc_out, lsc_out);
+					*lsc_src = "eeprom-isz2x";
+				} else {
+					*lsc_src = "eeprom";
+				}
 				return;
 			}
 			/* Align FrontEndLSC 100% with Titan 980 SPG4 Stage 0 OFE_LSC (R/G=1.0462, B/G=0.9802),
 			 * eliminating the -3.3% B/G mismatch from uncalibrated lsc502_tfe_v2 tuning! */
 			cam3ad_lsc_init_ov50e40_ofe_hw(lsc_out);
-			*lsc_src = "ofe_hw";
+			if (isz) {
+				(void)cam3ad_lsc_crop_center_50_q10(lsc_out, lsc_out);
+				*lsc_src = "ofe_hw-isz2x";
+			} else {
+				*lsc_src = "ofe_hw";
+			}
 			return;
 		}
 	}
 	if (*lsc_src != NULL && lsc_out->valid &&
-	    (strcmp(*lsc_src, "eeprom") == 0 || strcmp(*lsc_src, "ofe_hw") == 0)) {
+	    (strncmp(*lsc_src, "eeprom", 6) == 0 || strncmp(*lsc_src, "ofe_hw", 6) == 0)) {
 		return;
 	}
 	float use_lux = (lux >= 0.0f && isfinite(lux)) ? lux : 250.0f;
@@ -2882,9 +2909,14 @@ stream_update_fe_lsc(const struct isp *isp, uint32_t sensor_id, float lux, float
 				}
 			}
 			if (cam3ad_lsc_set_q10(lsc_out, q10)) {
+				if (isz) {
+					(void)cam3ad_lsc_crop_center_50_q10(lsc_out, lsc_out);
+					*lsc_src = "tuning-isz2x";
+				} else {
+					*lsc_src = "tuning";
+				}
 				*last_lux = use_lux;
 				*last_cct = use_cct;
-				*lsc_src = "tuning";
 				return;
 			}
 		}
@@ -2900,9 +2932,12 @@ stream_update_fe_lsc(const struct isp *isp, uint32_t sensor_id, float lux, float
 			}
 		}
 		if (cam3ad_lsc_set_q10(lsc_out, q10)) {
+			if (isz && !isp_lsc_already_cropped) {
+				(void)cam3ad_lsc_crop_center_50_q10(lsc_out, lsc_out);
+			}
 			*last_lux = use_lux;
 			*last_cct = use_cct;
-			*lsc_src = "tuning";
+			*lsc_src = isz ? "tuning-isz2x" : "tuning";
 		}
 	}
 }
@@ -3314,15 +3349,20 @@ worker(void *context)
 	struct cam3ad_client cam3ad;
 	cam3ad_lsc_table_t fe_lsc;
 	bool fe_lsc_probed_static = false;
+	bool fe_lsc_isz_state = false;
 	const char *fe_lsc_src = NULL;
 	float fe_lsc_last_lux = -1000.0f;
 	float fe_lsc_last_cct = -1000.0f;
+	float isp_lsc_full_rgb[3][CAM3AD_LSC_GRID_H][CAM3AD_LSC_GRID_W];
+	bool isp_lsc_full_valid = false;
+	bool isp_lsc_isz_applied = false;
 	cam3ad_bg_cell_t *bg_grid = malloc(sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
 	cam3ad_bg_cell_t *aec_bg_grid = malloc(sizeof(cam3ad_bg_cell_t) * CAM3AD_BG_CELLS);
-	uint32_t active_mode = stream_desired_hw_mode(s);
+	uint32_t active_mode = stream_desired_hw_mode(s, 0u, false);
 	int device = camera_native_open_mode(s->camera->sensor, active_mode, &profile);
 
 	memset(&fe_lsc, 0, sizeof(fe_lsc));
+	memset(isp_lsc_full_rgb, 0, sizeof(isp_lsc_full_rgb));
 	cam3ad_client_init(&cam3ad);
 	af.cam3ad = &cam3ad;
 	af.far_min = AF_FAR_MIN_DEFAULT;
@@ -3420,7 +3460,8 @@ worker(void *context)
 			isp.digital = saved_zoom_base_digital;
 			saved_zoom_base_digital = 0.0f;
 		}
-		uint32_t want_mode = stream_desired_hw_mode(s);
+		uint32_t want_mode = stream_desired_hw_mode(s, active_mode,
+		    burst_have > 0u || hdr_brk.active);
 		if (want_mode != active_mode) {
 			struct redwood_camera_profile next_prof;
 			if (have_last_warm_frame && !s->flash_lit) {
@@ -3503,9 +3544,10 @@ worker(void *context)
 				warm_exp_applied = cam_warm_apply_pre(device, s->camera->sensor, active_mode,
 				    &profile, sw_dyn, &warm_snap, &isp, &af, &lux, &cct, &auto_fps);
 			}
-			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u)",
+			say("stream: hot-switched sensor %u -> mode %u (%ux%u @ %.2f fps, pdaf=%u isz=%u)",
 			    s->camera->sensor, active_mode, profile.width, profile.height,
-			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u);
+			    profile.fps_milli / 1000.0, af.pd_enabled ? 1u : 0u,
+			    (profile.info_flags & REDWOOD_CAM_INFO_FLAG_ISZ_2X) != 0u ? 1u : 0u);
 		}
 		uint64_t asked = mach_absolute_time();
 
@@ -3567,14 +3609,24 @@ worker(void *context)
 		    (eff_fps_milli >= 100000u ? 4u : (eff_fps_milli >= 55000u ? 2u : 1u));
 		bool in_mfnr_burst = (burst_have > 0u);
 		bool sensor_changed = (f->sensor != tuned_for);
+		const bool cur_hw_isz_2x = (f->sensor == 1u) &&
+		    ((profile.info_flags & REDWOOD_CAM_INFO_FLAG_ISZ_2X) != 0u);
 		bool flash_busy = false;
 		double max_fps_cur = 30.0;
 
 		if (sensor_changed) {
 			tuned_for = f->sensor;
 			load_tuning(&isp, f->sensor);
+			if (isp.lsc.on) {
+				memcpy(isp_lsc_full_rgb, isp.lsc.gain, sizeof(isp_lsc_full_rgb));
+				isp_lsc_full_valid = true;
+			} else {
+				isp_lsc_full_valid = false;
+			}
+			isp_lsc_isz_applied = false;
 			memset(&fe_lsc, 0, sizeof(fe_lsc));
 			fe_lsc_probed_static = false;
+			fe_lsc_isz_state = cur_hw_isz_2x;
 			fe_lsc_src = NULL;
 			fe_lsc_last_lux = -1000.0f;
 			fe_lsc_last_cct = -1000.0f;
@@ -3721,7 +3773,8 @@ worker(void *context)
 				float fps_max = profile.fps_milli > 0u ? ((float)profile.fps_milli / 1000.0f) : 30.0f;
 				float fps_min = photo_60fps_dyn ? 30.0f : ((profile.fps_milli >= 55000u) ? fps_max : 10.0f);
 				cam3ad_reset_resp_t rr;
-				stream_update_fe_lsc(&isp, f->sensor, lux, cct, &fe_lsc_probed_static, &fe_lsc_src,
+				stream_update_fe_lsc(&isp, f->sensor, lux, cct, cur_hw_isz_2x, isp_lsc_isz_applied,
+				    &fe_lsc_probed_static, &fe_lsc_isz_state, &fe_lsc_src,
 				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
 				if (cam3ad_client_reset(&cam3ad, f, &af.eep, af.eep_loaded,
 				    fps_min, fps_max, &rr)) {
@@ -3749,7 +3802,8 @@ worker(void *context)
 						ae_pend = true;
 					}
 				}
-				stream_update_fe_lsc(&isp, f->sensor, lux, cct, &fe_lsc_probed_static, &fe_lsc_src,
+				stream_update_fe_lsc(&isp, f->sensor, lux, cct, cur_hw_isz_2x, isp_lsc_isz_applied,
+				    &fe_lsc_probed_static, &fe_lsc_isz_state, &fe_lsc_src,
 				    &fe_lsc_last_lux, &fe_lsc_last_cct, &fe_lsc);
 				uint32_t bhist_y[CAM3AD_BHIST_BINS];
 				const cam3ad_bg_cell_t *send_aec_grid = NULL;
@@ -3887,7 +3941,21 @@ worker(void *context)
 				if (used_stock_ccm) {
 					memcpy(isp.ccm, saved_ccm, sizeof(isp.ccm));
 				}
+				if (isp.lsc.on) {
+					memcpy(isp_lsc_full_rgb, isp.lsc.gain, sizeof(isp_lsc_full_rgb));
+					isp_lsc_full_valid = true;
+				} else {
+					isp_lsc_full_valid = false;
+				}
+				isp_lsc_isz_applied = false;
 			}
+		}
+		if (isp_lsc_full_valid && isp.lsc.on && cur_hw_isz_2x != isp_lsc_isz_applied) {
+			memcpy(isp.lsc.gain, isp_lsc_full_rgb, sizeof(isp_lsc_full_rgb));
+			if (cur_hw_isz_2x) {
+				cam3ad_lsc_crop_center_50_rgb_f32(isp.lsc.gain);
+			}
+			isp_lsc_isz_applied = cur_hw_isz_2x;
 		}
 		{
 			bool front_raw_zoom = (s->camera->sensor == 2u) &&
@@ -4308,16 +4376,19 @@ worker(void *context)
 		sp_m3_route_decision_t m3_dec;
 		memset(&m3_dec, 0, sizeof(m3_dec));
 		if (!in_mfnr_burst && s->stills_wanted > 0 && !hold_still) {
-			isp_spectra_plan_m3_still_route(&isp, f, last_bhist_clip_pct,
+			isp_spectra_plan_m3_still_route_ex(&isp, f, last_bhist_clip_pct,
 			    s->still_night_wanted, s->flash_lit || isp.flash_on,
-			    s->still_redeye_wanted, &m3_dec);
+			    s->still_redeye_wanted, cur_hw_isz_2x, &m3_dec);
 		}
 		bool want_m3_burst = (m3_dec.mode != SP_M3_STILL_NONE);
 		bool prefer_m4_still = !want_m3_burst && (s->stills_wanted > 0 && !hold_still) &&
-		    isp_spectra_should_prefer_m4_still(&isp, f, s->still_night_wanted,
-		        s->flash_lit || isp.flash_on);
+		    (cur_hw_isz_2x
+		        ? isp_spectra_should_prefer_m4_still_ex(&isp, f, s->still_night_wanted,
+		            s->flash_lit || isp.flash_on, true)
+		        : isp_spectra_should_prefer_m4_still(&isp, f, s->still_night_wanted,
+		            s->flash_lit || isp.flash_on));
 		bool want_mfnr_burst = want_m3_burst ||
-		    (!in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
+		    (!in_mfnr_burst && !cur_hw_isz_2x && s->stills_wanted > 0 && !hold_still &&
 		    !prefer_m4_still && !s->still_redeye_wanted && !s->flash_lit &&
 		    f->sensor == 1u && f->width == 4096u && f->height == 3072u && f->stride == 5120u &&
 		    (f->bayer & 3u) == 0u && !isp.turned && isp.rotate_deg == 0 && isp.zoom <= 2.55f &&
@@ -4355,6 +4426,7 @@ worker(void *context)
 			if (still) {
 				struct still_job *j = still_prepare(s, out, &isp, f, (uint32_t)bytes, metadata);
 				if (j != NULL) {
+					j->hw_isz_2x = cur_hw_isz_2x;
 					uint32_t rbytes = f->stride * f->height;
 					uint8_t *bbuf = NULL;
 					if (want_mfnr_burst && (size_t)f->header_bytes + rbytes <= bytes) {
