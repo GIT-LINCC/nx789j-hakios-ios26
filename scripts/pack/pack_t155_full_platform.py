@@ -421,14 +421,15 @@ xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
 "$CODESIGN" -f -s - --entitlements "$USR/cam3ad/cam3ad.entitlements" "$BIN_OUT/cam3ad"
 "$CODESIGN" -v "$BIN_OUT/cam3ad"
 file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
-! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
-strings "$BIN_OUT/cam3ad" | grep -q "ltm203_ofe_v2"
-strings "$BIN_OUT/cam3ad" | grep -q "m0-closure-selftest"
-strings "$BIN_OUT/cam3ad" | grep -q "m2-cdm-selftest"
-strings "$BIN_OUT/cam3ad" | grep -q "m4-hw-exec"
-strings "$BIN_OUT/cam3ad" | grep -q "m3-m4-fusion-selftest"
-strings "$BIN_OUT/cam3ad" | grep -q "custom-x18-abi"
-test "$(strings "$BIN_OUT/cam3ad" | grep -c "ltm203_ipe_v2" || true)" -eq 0
+! grep -qia "annibale" "$BIN_OUT/cam3ad"
+grep -qa "ltm203_ofe_v2" "$BIN_OUT/cam3ad"
+grep -qa "m0-closure-selftest" "$BIN_OUT/cam3ad"
+grep -qa "m2-cdm-selftest" "$BIN_OUT/cam3ad"
+grep -qa "m4-hw-exec" "$BIN_OUT/cam3ad"
+grep -qa "libdehaze_nvx.so" "$BIN_OUT/cam3ad"
+grep -qa "libmfnr_network.so" "$BIN_OUT/cam3ad"
+grep -qa "custom-x18-abi" "$BIN_OUT/cam3ad"
+test "$(grep -ca "ltm203_ipe_v2" "$BIN_OUT/cam3ad" || true)" -eq 0
 echo "  [2/9] cam3ad (15-TU arm64 M0+M3+M4+UDC+x18-abi ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
 # 2.3 10-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374+#803 Iris VDEC)
@@ -492,11 +493,11 @@ for sym in \
   _pdaf_needs_glitch_confirm; do
   echo "$TORCH_SYMS" | grep -q "$sym" || {{ echo "MISSING SYM in torch26: $sym" >&2; exit 1; }}
 done
-strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "t156-v53-front-fov1x-v2"
-strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "pend=%u"
-strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "ofe_hw"
-strings "$BIN_OUT/libredwood-torch26.dylib" | grep -q "warm-start"
-! strings "$BIN_OUT/libredwood-torch26.dylib" | grep -qi "annibale"
+grep -qa "t156-v53-front-fov1x-v2" "$BIN_OUT/libredwood-torch26.dylib"
+grep -qa "pend=%u" "$BIN_OUT/libredwood-torch26.dylib"
+grep -qa "ofe_hw" "$BIN_OUT/libredwood-torch26.dylib"
+grep -qa "warm-start" "$BIN_OUT/libredwood-torch26.dylib"
+! grep -qia "annibale" "$BIN_OUT/libredwood-torch26.dylib"
 echo "  [3/12] libredwood-torch26.dylib (10-TU arm64e M3+V3+N4+v12+IrisVDEC 25/25 syms) OK ($(stat -c%s "$BIN_OUT/libredwood-torch26.dylib") B)"
 
 # 2.4 4-TU arm64e iris_enc_test (Iris HFR L5.2)
