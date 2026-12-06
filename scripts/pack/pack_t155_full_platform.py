@@ -341,7 +341,7 @@ for tok in add_args:
 cmd = " ".join(tokens)
 req_list = [
     "mpss_probe=6", "bb_efs=1", "bb=1", "bb_ipa=1", "bb_fake_boot=1",
-    "fb_threads=4", "nx789j_bl=900", "nxlog-id=t155fp",
+    "nxlog-id=t155fp",
     "ufs=2", "ufs_write=1", "var_store=1", "var_fs=hfs",
     "caenv=CA_DISABLE_INLINE_SDFS=1",
 ]
@@ -1774,7 +1774,7 @@ for tok in add_args:
 cmd = " ".join(tokens)
 req_list = [
     "mpss_probe=6", "bb_efs=1", "bb=1", "bb_ipa=1", "bb_fake_boot=1",
-    "fb_threads=4", "nx789j_bl=900", "nxlog-id=t155fp",
+    "nxlog-id=t155fp",
     "ufs=2", "ufs_write=1", "var_store=1", "var_fs=hfs",
     "caenv=CA_DISABLE_INLINE_SDFS=1",
 ]
