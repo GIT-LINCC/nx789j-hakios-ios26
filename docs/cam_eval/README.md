@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`), [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/triage/dashboard/blind-audit bridge), [`scripts/cam_eval/verify_cam_live.py`](../../scripts/cam_eval/verify_cam_live.py) (zero-write read-only live daemon/kernel contract verifier, `nx789j.cam.{verify,series}.v1`), & [`scripts/cam_eval/fleet_dashboard.py`](../../scripts/cam_eval/fleet_dashboard.py) (multi-subsystem morning fleet health & camera IQ aggregator, `nx789j.fleet.dashboard.v1`)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (80 deterministic synthetic + CLI + HEIC + `--compare` + `--compare --exif-audit` + `--compare-batch` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--com7`/`hot.py run` + `--series` + `--serial-log` + `--diag-json` + `--compare`/`diff-all` + `--report-html/md` + `fleet_dashboard` + `--run-all-offline-ci`/`--include-diffs` + `--run-live-com7`/`--com7-retries` + `nx789j.cam_iq.compare_batch.v1` + `--compare-fleet` + `--fleet-trend` + `--export-bundle` + `--verify-bundle` + `*.diff.v1` + `wave_pipeline --exif-audit` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (84 deterministic synthetic + CLI + HEIC + `--compare` + `--compare --exif-audit` + `--compare-batch` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `--dashboard` + `--exif-audit` + `verify_cam_live` + `--com7`/`hot.py run` + `nx789j.cam3ad.diag.v1` + lazy-idle 3A + `--series` + `--serial-log` + `--diag-json` + `--compare`/`diff-all` + `--report-html/md` + `fleet_dashboard` + `--run-all-offline-ci`/`--include-diffs` + `--run-live-com7`/`--com7-retries`/KPI + `nx789j.cam_iq.compare_batch.v1` + `--compare-fleet` + `--fleet-trend` + `--export-bundle` + `--verify-bundle` + first-class `*.diff.v1` + `wave_pipeline --exif-audit` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -183,7 +183,7 @@ python3 scripts/cam_eval/fleet_dashboard.py --offline-fixture all
 python3 scripts/cam_eval/fleet_dashboard.py --run-all-offline-ci --html-out out/ci_fleet.html --md-out out/ci_fleet.md --json-out out/ci_fleet.json --fail-on-regression
 python3 scripts/cam_eval/fleet_dashboard.py --compare-fleet out/prev_fleet.json out/ci_fleet.json --html-out out/fleet_diff.html --md-out out/fleet_diff.md --fail-on-regression
 python3 scripts/cam_eval/fleet_dashboard.py --fleet-trend-dir out/fleet_waves --html-out out/fleet_trend.html --md-out out/fleet_trend.md --csv-out out/fleet_trend.csv --json-out out/fleet_trend.json --fail-on-regression
-python3 scripts/cam_eval/fleet_dashboard.py --run-all-offline-ci --include-diffs --wave-name v58-wave25 --export-bundle out/morning_bundle --fail-on-regression
+python3 scripts/cam_eval/fleet_dashboard.py --run-all-offline-ci --include-diffs --wave-name v58-wave26 --export-bundle out/morning_bundle --fail-on-regression
 python3 scripts/cam_eval/fleet_dashboard.py --verify-bundle out/morning_bundle --require-pass --md-out out/bundle_verify.md
 python3 scripts/cam_eval/fleet_dashboard.py --serial-log out/com6_boot.log --html-out out/boot_fleet.html --md-out out/boot_fleet.md --fail-on-regression
 python3 scripts/cam_eval/fleet_dashboard.py --run-live-com7 COM7 --hot-py scripts/host/hot.py --com7-retries 2 --include-series 3 --save-verdicts-dir out/live_verdicts --html-out out/live_fleet.html --md-out out/live_fleet.md
@@ -194,8 +194,9 @@ python3 scripts/cam_eval/fleet_dashboard.py \
   --json-out out/morning_fleet.json \
   --fail-on-regression
 ```
-- `fleet_dashboard.py --fleet-dir` also auto-ingests `eval_iq.py --compare-batch` (`nx789j.cam_iq.compare_batch.v1`) outputs into P1 action-item gating, HTML/Markdown executive tables, and `bundle_manifest.json` (`camera_batch_verdict`).
-- `--run-live-com7` automatically resolves `scripts/host/hot.py`, retries transient serial-busy/timeout glitches up to `--com7-retries N` (`0..3`, never retrying real contract `FAIL`s), and renders per-subsystem sequential timing/exit-code telemetry in HTML and Markdown.
+- `fleet_dashboard.py --fleet-dir` also auto-ingests `eval_iq.py --compare-batch` (`nx789j.cam_iq.compare_batch.v1`) and first-class per-subsystem `*.diff.v1` contracts (with safety-invariant breach gating) into HTML/Markdown executive tables and `bundle_manifest.json`.
+- `--run-live-com7` automatically resolves `scripts/host/hot.py`, retries transient serial-busy/timeout glitches up to `--com7-retries N` (`0..3`, never retrying real contract `FAIL`s), and renders per-subsystem sequential timing/retry/timeout KPI cards & telemetry tables in HTML, Markdown, and `bundle_manifest.json`.
+- `verify_cam_live.py` validates full `cam3ad --diag-json` (`nx789j.cam3ad.diag.v1`: `job_pool_supported`, `svm_cache_bytes==0`, `ocl_kernels>=32`, `jetsam_{soft,hard}_mb`, `neon_kernels>=6`, `resident_threads==0`), Wave 8 `--ping` extended keys, and healthy pre-camera-open lazy-idle 3A state (`libs=1 && sessions=0 && awb=aec=pdlib=0`).
 
 ---
 

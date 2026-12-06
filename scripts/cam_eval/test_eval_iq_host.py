@@ -3782,6 +3782,192 @@ class TestEvalIQ(unittest.TestCase):
             self.assertNotIn("http://", ht)
             self.assertNotIn("https://", ht)
 
+    def test_81_verify_cam_live_wave8_diag_json_v1_and_ping_ext_contract(self) -> None:
+        import verify_cam_live as vcl
+
+        _, stats, ps, crashes, log, prof = vcl._make_fixture("post-capture")
+        ping_ext = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=2 f3a=480 fpd=460 "
+            "neon=1 workers=4 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        diag_good = {
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 6,
+            "max_workers": 4,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+            "daemon_ping_ok": True,
+            "daemon_m3_status_ok": True,
+            "daemon_svm_live_kb": 0,
+            "daemon_cur_rss_kb": 42000,
+            "daemon_mf_shots": 3,
+        }
+        res_ok = vcl.verify_camera_live(
+            ping_ext, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(diag_good)
+        )
+        self.assertEqual(res_ok["verdict"], "PASS", res_ok)
+        self.assertEqual(res_ok["parsed"]["ping"]["job_pool"], 1)
+        self.assertEqual(res_ok["parsed"]["ping"]["workers"], 4)
+        self.assertEqual(res_ok["parsed"]["diag_json"]["schema"], "nx789j.cam3ad.diag.v1")
+        self.assertEqual(res_ok["parsed"]["diag_json"]["svm_cache_bytes"], 0)
+        self.assertEqual(res_ok["parsed"]["diag_json"]["ocl_kernels"], 32)
+        self.assertEqual(res_ok["parsed"]["diag_json"]["jetsam_hard_mb"], 512)
+        chk_names = {c["name"] for c in res_ok["checks"]}
+        self.assertIn("cam3ad_ping_extended_ready", chk_names)
+
+        # Negative guards: SVM cache leak, job_pool disabled, ocl_kernels<32, low Jetsam, ping thread leak
+        for mut in (
+            {"svm_cache_bytes": 25165824},
+            {"job_pool_supported": False},
+            {"ocl_kernels": 16},
+            {"jetsam_hard_mb": 256},
+            {"neon_kernels": 2},
+            {"readonly": False},
+        ):
+            bad_d = dict(diag_good, **mut)
+            r_bad = vcl.verify_camera_live(
+                ping_ext, stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(bad_d)
+            )
+            self.assertEqual(r_bad["verdict"], "FAIL", f"Should fail for {mut}")
+            diff_bad = vcl.compare_camera_reports(res_ok, r_bad)
+            self.assertEqual(diff_bad["verdict"], "REGRESSED", f"Diff should catch {mut}")
+
+        r_ping_leak = vcl.verify_camera_live(
+            ping_ext.replace("resident_threads=0", "resident_threads=2"),
+            stats, ps, crashes, log, expect_profile=prof, diag_json_text=json.dumps(diag_good),
+        )
+        self.assertEqual(r_ping_leak["verdict"], "FAIL")
+
+    def test_82_verify_cam_live_lazy_idle_3a_compat_and_guards(self) -> None:
+        import verify_cam_live as vcl
+
+        _, stats_idle, ps, crashes, log, _ = vcl._make_fixture("boot-idle")
+        lazy_ping = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0 "
+            "neon=1 workers=4 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        # Healthy before first camera open under both 'any' and 'boot-idle'
+        for prof in ("any", "boot-idle"):
+            r_ok = vcl.verify_camera_live(lazy_ping, stats_idle, ps, crashes, log, expect_profile=prof)
+            self.assertEqual(r_ok["verdict"], "PASS", f"lazy-idle should PASS for {prof}: {r_ok}")
+            c3a = next(c for c in r_ok["checks"] if c["name"] == "cam3ad_3a_libs_ready")
+            self.assertIn("mode=lazy-idle", c3a["detail"])
+
+        # Strict guards: MUST FAIL if libs=0, sessions>0 with 3A=0, partial 3A init, or streaming profile
+        for bad_ping, prof in (
+            ("CAM3AD_PING_OK status=0 libs=0 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n", "boot-idle"),
+            ("CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=1 f3a=0 fpd=0\n", "any"),
+            ("CAM3AD_PING_OK status=0 libs=1 awb=1 aec=0 pdlib=1 sessions=0 f3a=0 fpd=0\n", "boot-idle"),
+            (lazy_ping, "streaming-1x"),
+        ):
+            r_bad = vcl.verify_camera_live(bad_ping, stats_idle, ps, crashes, log, expect_profile=prof)
+            self.assertEqual(r_bad["verdict"], "FAIL", f"Guard missed for {bad_ping!r} / {prof}")
+
+        # Cross-wave diff must NOT false-alarm on valid lazy-idle, but MUST catch libs 1->0
+        p_pc, s_pc, ps_pc, cr_pc, lg_pc, prof_pc = vcl._make_fixture("post-capture")
+        base_pc = vcl.verify_camera_live(p_pc, s_pc, ps_pc, cr_pc, lg_pc, expect_profile=prof_pc)
+        cand_idle = vcl.verify_camera_live(lazy_ping, stats_idle, ps, crashes, log, expect_profile="boot-idle")
+        d_idle = vcl.compare_camera_reports(base_pc, cand_idle)
+        c_rate = next(c for c in d_idle["checks"] if c["name"] == "diff_frame_and_3a_rate_not_regressed")
+        self.assertTrue(c_rate["pass"], c_rate)
+
+        cand_nolibs = vcl.verify_camera_live(
+            lazy_ping.replace("libs=1", "libs=0"), stats_idle, ps, crashes, log, expect_profile="boot-idle"
+        )
+        d_nolibs = vcl.compare_camera_reports(base_pc, cand_nolibs)
+        self.assertEqual(d_nolibs["verdict"], "REGRESSED")
+
+    def test_83_fleet_first_class_diff_registry_and_safety_breach_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        # 7 first-class diff schemas with diverse PASS verdict tokens (NO_REGRESSION / IMPROVED / PASS)
+        diff_inputs = [
+            ("efsgate_diff", {"schema": "nx789j.efsgate.diff.v1", "verdict": "PASS", "has_regression": False, "readonly": True, "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True, "checks_passed": 32, "checks_failed": 0}),
+            ("gpu_diff", {"schema": "nx789j.gpu.diff.v1", "diff_verdict": "NO_REGRESSION", "readonly": True, "checks_passed": 12, "checks_failed": 0}),
+            ("sysopt_diff", {"schema": "nx789j.sysopt.diff.v1", "verdict": "IMPROVED", "readonly": True, "checks_passed": 15, "checks_failed": 0, "improvements": ["CMDLINE_SAVED_8B"]}),
+            ("btaudio_diff", {"schema": "nx789j.btaudio_iris.diff.v1", "verdict": "PASS", "readonly": True, "checks_passed": 10, "checks_failed": 0}),
+            ("usbnfc_diff", {"schema": "nx789j.usbnfc.diff.v1", "verdict": "PASS", "readonly": True, "checks_passed": 14, "checks_failed": 0}),
+            ("bb_ul_diff", {"schema": "nx789j.bb_userland.diff.v1", "verdict": "NO_REGRESSION", "readonly": True, "checks_passed": 11, "checks_failed": 0}),
+            ("bio_diff", {"schema": "nx789j.bio_gnss.diff.v1", "verdict": "PASS", "readonly": True, "checks_passed": 9, "checks_failed": 0}),
+        ]
+        f_ok = fd.build_fleet_summary(diff_inputs)
+        self.assertEqual(f_ok["verdict"], "PASS", f_ok)
+        self.assertTrue(f_ok["safety_invariants_ok"])
+        self.assertEqual(f_ok["counts"]["diffs_pass"], 7)
+        self.assertEqual(f_ok["counts"]["diffs_regressed"], 0)
+        names = {d["domain"]: d["name"] for d in f_ok["subsystem_diffs"]}
+        self.assertIn("EFS Gate", names["efsgate"])
+        self.assertIn("GPU", names["gpu"])
+
+        # Safety breach inside a diff contract MUST flip safety_invariants_ok=False & emit P0_CRITICAL
+        breach_diff = {
+            "schema": "nx789j.efsgate.diff.v1",
+            "verdict": "PASS",
+            "readonly": True,
+            "lun5_touched": True,
+            "zero_pii_ok": True,
+            "checks_passed": 32,
+            "checks_failed": 0,
+        }
+        f_bad = fd.build_fleet_summary([("efsgate_breach", breach_diff)])
+        self.assertEqual(f_bad["verdict"], "FAIL")
+        self.assertFalse(f_bad["safety_invariants_ok"])
+        self.assertEqual(f_bad["counts"]["p0_critical"], 1)
+        self.assertIn("LUN5_WRITE_VIOLATION", f_bad["action_items"][0]["detail"])
+
+    def test_84_fleet_live_com7_kpi_summary_html_md_and_bundle_manifest(self) -> None:
+        import fleet_dashboard as fd
+
+        lv_runs = [
+            {"tag": "scripts/cam_eval/verify_cam_live.py:com7", "schema": "nx789j.cam.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 3, "retried": True, "elapsed_ms": 1420, "error_summary": "ok"},
+            {"tag": "userland/cc_fan/verify_cc_fan_live.py:com7", "schema": "nx789j.fan.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 1, "retried": False, "elapsed_ms": 380, "error_summary": "ok"},
+            {"tag": "scripts/kernel/verify_mpss_<script>slow()</script>_live.py:com7", "schema": "nx789j.mpss.verify.v1", "verdict": "FAIL", "rc": 124, "attempts": 1, "retried": False, "elapsed_ms": 45000, "error_summary": "live_com7_timeout(>45s) on COM7"},
+        ]
+        kpi = fd.summarize_live_com7_runs(lv_runs)
+        self.assertEqual(kpi["jobs_total"], 3)
+        self.assertEqual(kpi["jobs_pass"], 2)
+        self.assertEqual(kpi["jobs_fail"], 1)
+        self.assertEqual(kpi["jobs_retried"], 1)
+        self.assertEqual(kpi["total_retries"], 2)
+        self.assertEqual(kpi["timeouts"], 1)
+        self.assertEqual(kpi["total_elapsed_ms"], 46800)
+        self.assertEqual(kpi["max_elapsed_ms"], 45000)
+        self.assertIn("verify_mpss_", kpi["slowest_job"])
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        fleet = fd.build_fleet_summary(green_in)
+        fleet["live_com7_runs"] = lv_runs
+        fleet["live_com7_summary"] = kpi
+        md = fd.render_fleet_markdown(fleet)
+        ht = fd.render_fleet_html(fleet)
+        self.assertIn("COM7 Run KPI", md)
+        self.assertIn("46800 ms", md)
+        self.assertIn("Live COM7 Telemetry", ht)
+        self.assertIn("retried=1 (retries=2), timeouts=1", ht)
+        self.assertNotIn("<script>slow()</script>", ht)
+        self.assertIn("&lt;script&gt;slow()&lt;/script&gt;", ht)
+        self.assertNotIn("\r", ht)
+        self.assertNotIn("http://", ht)
+        self.assertNotIn("https://", ht)
+
+        with tempfile.TemporaryDirectory(prefix="test_w26_bundle_") as td:
+            bdir = pathlib.Path(td) / "bundle"
+            man = fd.export_morning_bundle(fleet=fleet, bundle_dir=bdir, wave_name="v58-w26")
+            self.assertEqual(man["live_com7_summary"]["total_elapsed_ms"], 46800)
+            self.assertEqual(man["live_com7_summary"]["timeouts"], 1)
+            bres = fd.verify_morning_bundle(bdir, require_pass=True)
+            self.assertEqual(bres["verdict"], "PASS", bres)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

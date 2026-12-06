@@ -149,7 +149,7 @@ def _parse_int(val: str, base: int = 10) -> Optional[int]:
 
 
 def parse_cam3ad_ping(text: str) -> Dict[str, Any]:
-    """Parse verbatim `cam3ad --ping` output."""
+    """Parse verbatim `cam3ad --ping` output (including Wave 8+ extended NEON/job_pool/M3/M4 keys)."""
     out: Dict[str, Any] = {
         "present": False,
         "ok_banner": False,
@@ -161,8 +161,18 @@ def parse_cam3ad_ping(text: str) -> Dict[str, Any]:
         "sessions": None,
         "f3a": None,
         "fpd": None,
+        "neon": None,
+        "workers": None,
+        "job_pool": None,
+        "m3_ready": None,
+        "m4_ready": None,
+        "resident_threads": None,
         "error_line": None,
     }
+    int_keys = (
+        "status", "libs", "awb", "aec", "pdlib", "sessions", "f3a", "fpd",
+        "neon", "workers", "job_pool", "m3_ready", "m4_ready", "resident_threads",
+    )
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -174,7 +184,7 @@ def parse_cam3ad_ping(text: str) -> Dict[str, Any]:
                 if "=" not in tok:
                     continue
                 k, v = tok.split("=", 1)
-                if k in ("status", "libs", "awb", "aec", "pdlib", "sessions", "f3a", "fpd"):
+                if k in int_keys:
                     out[k] = _parse_int(v)
             return out
         if "cam3ad --ping:" in line and ("failed" in line.lower() or "error" in line.lower()):
@@ -322,15 +332,32 @@ def parse_log_errors(text: str) -> Dict[str, Any]:
 
 
 def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
-    """Parse optional read-only `cam3ad --diag-json` NEON / M3 / M4 readiness JSON."""
+    """Parse optional read-only `cam3ad --diag-json` (`nx789j.cam3ad.diag.v1`) NEON/job_pool/SVM/M3/M4 JSON."""
     out: Dict[str, Any] = {
         "present": False,
         "valid_json": False,
+        "schema": None,
+        "readonly": None,
+        "arch": None,
         "status": None,
         "neon_enabled": None,
+        "neon_kernels": None,
+        "max_workers": None,
+        "job_pool_supported": None,
+        "resident_threads": None,
+        "svm_cache_bytes": None,
+        "ocl_kernels": None,
         "m3_ready": None,
         "m4_ready": None,
-        "resident_threads": None,
+        "jetsam_soft_mb": None,
+        "jetsam_hard_mb": None,
+        "stock_libs_present": None,
+        "stock_libs_checked": None,
+        "daemon_ping_ok": None,
+        "daemon_m3_status_ok": None,
+        "daemon_svm_live_kb": None,
+        "daemon_cur_rss_kb": None,
+        "daemon_mf_shots": None,
         "raw": None,
     }
     raw = text.strip()
@@ -351,6 +378,13 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
     out["present"] = True
     out["valid_json"] = True
     out["raw"] = obj
+    if isinstance(obj.get("schema"), str):
+        out["schema"] = obj["schema"]
+    if "readonly" in obj:
+        out["readonly"] = bool(obj["readonly"])
+    if isinstance(obj.get("arch"), str):
+        out["arch"] = obj["arch"]
+
     if "status" in obj:
         out["status"] = obj["status"]
     elif "ok" in obj:
@@ -362,8 +396,10 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
         if k in obj:
             out["neon_enabled"] = bool(obj[k])
             break
-    if out["neon_enabled"] is None and isinstance(obj.get("neon_kernels"), int):
-        out["neon_enabled"] = obj["neon_kernels"] > 0
+    if isinstance(obj.get("neon_kernels"), int) and not isinstance(obj.get("neon_kernels"), bool):
+        out["neon_kernels"] = obj["neon_kernels"]
+    if out["neon_enabled"] is None and isinstance(out["neon_kernels"], int):
+        out["neon_enabled"] = out["neon_kernels"] > 0
 
     for k in ("m3_ready", "m3_ok", "m3"):
         if k in obj:
@@ -374,9 +410,28 @@ def parse_cam3ad_diag_json(text: str) -> Dict[str, Any]:
             out["m4_ready"] = bool(obj[k])
             break
     for k in ("resident_threads", "worker_pool_resident_threads"):
-        if k in obj and isinstance(obj[k], int):
+        if k in obj and isinstance(obj[k], int) and not isinstance(obj[k], bool):
             out["resident_threads"] = obj[k]
             break
+    if "job_pool_supported" in obj:
+        out["job_pool_supported"] = bool(obj["job_pool_supported"])
+    for ik in (
+        "max_workers",
+        "svm_cache_bytes",
+        "ocl_kernels",
+        "jetsam_soft_mb",
+        "jetsam_hard_mb",
+        "stock_libs_present",
+        "stock_libs_checked",
+        "daemon_svm_live_kb",
+        "daemon_cur_rss_kb",
+        "daemon_mf_shots",
+    ):
+        if ik in obj and isinstance(obj[ik], int) and not isinstance(obj[ik], bool):
+            out[ik] = obj[ik]
+    for bk in ("daemon_ping_ok", "daemon_m3_status_ok"):
+        if bk in obj:
+            out[bk] = bool(obj[bk])
     return out
 
 
@@ -458,11 +513,42 @@ def verify_camera_live(
         bool(ping["ok_banner"] and ping["status"] == 0),
         f"banner={ping['ok_banner']} status={ping['status']} err={ping['error_line']}",
     )
+    active_3a_ok = (ping["libs"] == 1 and ping["awb"] == 1 and ping["aec"] == 1 and ping["pdlib"] == 1)
+    # Before the first camera session opens, cam3ad loads Stock .so libraries (libs=1) and
+    # lazily initializes AWB/AEC/PDLib instances on first OP_RESET (sessions=0, awb=aec=pdlib=0).
+    lazy_idle_3a_ok = (
+        ping["libs"] == 1
+        and ping["sessions"] == 0
+        and (ping["f3a"] or 0) == 0
+        and (ping["fpd"] or 0) == 0
+        and ping["awb"] == 0
+        and ping["aec"] == 0
+        and ping["pdlib"] == 0
+        and expect_profile in ("any", "boot-idle")
+    )
     _chk(
         "cam3ad_3a_libs_ready",
-        ping["libs"] == 1 and ping["awb"] == 1 and ping["aec"] == 1 and ping["pdlib"] == 1,
-        f"libs={ping['libs']} awb={ping['awb']} aec={ping['aec']} pdlib={ping['pdlib']}",
+        active_3a_ok or lazy_idle_3a_ok,
+        f"libs={ping['libs']} awb={ping['awb']} aec={ping['aec']} pdlib={ping['pdlib']} "
+        f"sessions={ping['sessions']} mode={'active' if active_3a_ok else ('lazy-idle' if lazy_idle_3a_ok else 'not-ready')}",
     )
+    has_ping_ext = any(
+        ping.get(k) is not None for k in ("workers", "job_pool", "m3_ready", "m4_ready", "resident_threads")
+    )
+    if has_ping_ext:
+        ping_ext_ok = (
+            (ping["workers"] is None or ping["workers"] >= 1)
+            and (ping["job_pool"] is None or ping["job_pool"] == 1)
+            and (ping["m3_ready"] is None or ping["m3_ready"] == 1)
+            and (ping["m4_ready"] is None or ping["m4_ready"] == 1)
+            and (ping["resident_threads"] is None or ping["resident_threads"] == 0)
+        )
+        _chk(
+            "cam3ad_ping_extended_ready",
+            ping_ext_ok,
+            f"neon={ping['neon']} workers={ping['workers']} job_pool={ping['job_pool']} "
+            f"m3={ping['m3_ready']} m4={ping['m4_ready']} resident_threads={ping['resident_threads']}",
+        )
 
     # 2. hw.nx789j_cam_stats kernel contract
     _chk("cam_stats_present", bool(stats["present"]), f"dev={stats.get('dev')} state={stats.get('state')}")
@@ -526,21 +612,39 @@ def verify_camera_live(
         f"hw_faults={log_err['hw_faults']} crash_markers={log_err['crash_markers']}",
     )
 
-    # 4b. Optional cam3ad --diag-json NEON / M3 / M4 & zero-resident-thread check
+    # 4b. Optional cam3ad --diag-json (`nx789j.cam3ad.diag.v1`) NEON / job_pool / SVM / OCL / Jetsam / M3 / M4 check
     if diag["present"]:
+        j_soft = diag["jetsam_soft_mb"]
+        j_hard = diag["jetsam_hard_mb"]
+        jetsam_ok = (
+            (j_soft is None or j_soft >= 256)
+            and (j_hard is None or j_hard >= 384)
+            and (j_soft is None or j_hard is None or j_hard >= j_soft)
+        )
         diag_ok = (
             bool(diag["valid_json"])
             and diag["status"] == 0
+            and (diag["schema"] is None or diag["schema"] == "nx789j.cam3ad.diag.v1")
+            and (diag["readonly"] is not False)
             and (diag["neon_enabled"] is not False)
+            and (diag["neon_kernels"] is None or (not diag["neon_enabled"]) or diag["neon_kernels"] >= 6)
+            and (diag["max_workers"] is None or diag["max_workers"] >= 1)
+            and (diag["job_pool_supported"] is not False)
+            and (diag["resident_threads"] is None or diag["resident_threads"] == 0)
+            and (diag["svm_cache_bytes"] is None or diag["svm_cache_bytes"] == 0)
+            and (diag["ocl_kernels"] is None or diag["ocl_kernels"] >= 32)
             and (diag["m3_ready"] is not False)
             and (diag["m4_ready"] is not False)
-            and (diag["resident_threads"] is None or diag["resident_threads"] == 0)
+            and jetsam_ok
         )
         _chk(
             "cam3ad_diag_neon_m3_m4_ready",
             diag_ok,
-            f"valid={diag['valid_json']} status={diag['status']} neon={diag['neon_enabled']} "
-            f"m3={diag['m3_ready']} m4={diag['m4_ready']} resident_threads={diag['resident_threads']}",
+            f"valid={diag['valid_json']} schema={diag['schema']} status={diag['status']} "
+            f"neon={diag['neon_enabled']}(k={diag['neon_kernels']}) job_pool={diag['job_pool_supported']} "
+            f"svm_cache={diag['svm_cache_bytes']} ocl_k={diag['ocl_kernels']} "
+            f"jetsam={j_soft}/{j_hard}MB m3={diag['m3_ready']} m4={diag['m4_ready']} "
+            f"resident_threads={diag['resident_threads']}",
         )
 
     # 5. Profile-specific invariants
@@ -1413,12 +1517,12 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
         block_code="IDLE_DMA_CAMCC_LEAK",
     )
 
-    # 5. cam3ad --diag-json NEON / M3 / M4 readiness & resident_threads == 0 non-regression
+    # 5. cam3ad --diag-json NEON / job_pool / SVM cache / OCL / Jetsam / M3 / M4 & resident_threads == 0 non-regression
     b_diag = b_parsed.get("diag_json") if isinstance(b_parsed.get("diag_json"), dict) else {}
     c_diag = c_parsed.get("diag_json") if isinstance(c_parsed.get("diag_json"), dict) else {}
     diag_bad: List[str] = []
     if c_diag.get("present"):
-        for flag in ("neon_enabled", "m3_ready", "m4_ready"):
+        for flag in ("neon_enabled", "job_pool_supported", "m3_ready", "m4_ready"):
             bv = b_diag.get(flag) if b_diag.get("present") else None
             cv = c_diag.get(flag)
             if cv is False:
@@ -1431,13 +1535,34 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
         bthr = b_diag.get("resident_threads") if b_diag.get("present") else 0
         if cthr is not None and int(cthr) != 0:
             diag_bad.append(f"resident_threads:{bthr}->{cthr}")
+        csvm = c_diag.get("svm_cache_bytes")
+        if csvm is not None and int(csvm) != 0:
+            diag_bad.append(f"svm_cache_bytes={csvm}(>0)")
+        cocl = c_diag.get("ocl_kernels")
+        if cocl is not None and int(cocl) < 32:
+            diag_bad.append(f"ocl_kernels={cocl}(<32)")
+        bnk = b_diag.get("neon_kernels") if b_diag.get("present") else None
+        cnk = c_diag.get("neon_kernels")
+        if isinstance(cnk, int) and c_diag.get("neon_enabled") is True and cnk < 6:
+            diag_bad.append(f"neon_kernels={cnk}(<6)")
+        elif isinstance(bnk, int) and isinstance(cnk, int):
+            if cnk < bnk:
+                diag_bad.append(f"neon_kernels:{bnk}->{cnk}")
+            elif cnk > bnk:
+                improvements.append(f"DIAG_NEON_KERNELS({bnk}->{cnk})")
+        cjsoft = c_diag.get("jetsam_soft_mb")
+        cjhard = c_diag.get("jetsam_hard_mb")
+        if (cjsoft is not None and int(cjsoft) < 256) or (cjhard is not None and int(cjhard) < 384):
+            diag_bad.append(f"jetsam={cjsoft}/{cjhard}MB")
     elif b_diag.get("present") and c_diag and not c_diag.get("present"):
         diag_bad.append("diag_json_lost")
     _chk(
         "diff_cam3ad_diag_neon_m3_m4_not_regressed",
         len(diag_bad) == 0,
         f"diag_issues={diag_bad}" if diag_bad else (
-            f"neon={c_diag.get('neon_enabled')} m3={c_diag.get('m3_ready')} m4={c_diag.get('m4_ready')} threads={c_diag.get('resident_threads')}"
+            f"neon={c_diag.get('neon_enabled')}(k={c_diag.get('neon_kernels')}) job_pool={c_diag.get('job_pool_supported')} "
+            f"svm_cache={c_diag.get('svm_cache_bytes')} ocl_k={c_diag.get('ocl_kernels')} "
+            f"m3={c_diag.get('m3_ready')} m4={c_diag.get('m4_ready')} threads={c_diag.get('resident_threads')}"
             if c_diag.get("present")
             else "diag_json optional/absent in both"
         ),
@@ -1462,14 +1587,23 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
     else:
         b_ping = b_parsed.get("ping") if isinstance(b_parsed.get("ping"), dict) else {}
         c_ping = c_parsed.get("ping") if isinstance(c_parsed.get("ping"), dict) else {}
+        c_lazy_idle = (
+            c_ping.get("libs") == 1
+            and c_ping.get("sessions") == 0
+            and (c_ping.get("f3a") or 0) == 0
+            and (c_ping.get("fpd") or 0) == 0
+            and c_ping.get("awb") == 0
+            and c_ping.get("aec") == 0
+            and c_ping.get("pdlib") == 0
+        )
         lost_caps = [
             k for k in ("libs", "awb", "aec", "pdlib")
-            if b_ping.get(k) == 1 and c_ping.get(k) == 0
+            if b_ping.get(k) == 1 and c_ping.get(k) == 0 and (k == "libs" or not c_lazy_idle)
         ]
         if lost_caps:
             rate_ok = False
             rate_detail = f"cam3ad ping capabilities lost: {lost_caps}"
-        elif c_ping.get("ok") is False and b_ping.get("ok") is True:
+        elif c_ping.get("ok_banner") is False and b_ping.get("ok_banner") is True:
             rate_ok = False
             rate_detail = "cam3ad --ping regressed OK->FAIL"
     _chk(
@@ -1506,7 +1640,23 @@ def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[s
 
 def run_offline_diff_suite() -> Dict[str, Any]:
     """Deterministic CI suite testing cross-wave camera diff (2 healthy + 5 negative regression guards)."""
-    good_diag = json.dumps({"status": 0, "neon_enabled": True, "neon_kernels": 6, "m3_ready": True, "m4_ready": True, "resident_threads": 0})
+    good_diag = json.dumps({
+        "schema": "nx789j.cam3ad.diag.v1",
+        "readonly": True,
+        "status": 0,
+        "arch": "arm64",
+        "neon_enabled": True,
+        "neon_kernels": 6,
+        "max_workers": 4,
+        "job_pool_supported": True,
+        "resident_threads": 0,
+        "svm_cache_bytes": 0,
+        "ocl_kernels": 32,
+        "m3_ready": True,
+        "m4_ready": True,
+        "jetsam_soft_mb": 384,
+        "jetsam_hard_mb": 512,
+    })
     p, s, ps, c, lg, prof = _make_fixture("post-capture")
     base_ok = verify_camera_live(p, s, ps, c, lg, expect_profile=prof, diag_json_text=good_diag)
     base_no_diag = verify_camera_live(p, s, ps, c, lg, expect_profile=prof)

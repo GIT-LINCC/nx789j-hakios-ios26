@@ -103,6 +103,26 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.dualboot.serial.v1": ("dualboot_serial", "DualBoot v10 COM6 Boot & Serial Log", 0),
 }
 
+SUBSYSTEM_DIFF_META: Dict[str, Tuple[str, str, int]] = {
+    # schema -> (domain, Display Name, P0 criticality on non-safety regression: 0=P0/P1, 1=P1)
+    "nx789j.cam.diff.v1": ("cam", "Camera Live & Series Diff", 0),
+    "nx789j.cam_video_arkit.diff.v1": ("cam_video_arkit", "Camera Video / ARKit Diff", 1),
+    "nx789j.sensors_arkit.diff.v1": ("sensors_arkit", "9-DoF IMU / ARKit Diff", 1),
+    "nx789j.gpu.diff.v1": ("gpu", "GPU RedwoodMetal / Turnip Diff", 0),
+    "nx789j.sysopt.diff.v1": ("sysopt", "System cmdline / VSync / Power Diff", 0),
+    "nx789j.fan.diff.v1": ("fan", "Cooling Fan PWM / Thermal Diff", 0),
+    "nx789j.baseband.diff.v1": ("baseband", "Baseband IPA / QMI / VoLTE Diff", 0),
+    "nx789j.mpss.compare.v1": ("mpss", "MPSS SMEM / GLINK / RMTFS Diff", 0),
+    "nx789j.mpss.diff.v1": ("mpss", "MPSS SMEM / GLINK / RMTFS Diff", 0),
+    "nx789j.efsgate.diff.v1": ("efsgate", "EFS Gate / LUN 5 Protection Diff", 0),
+    "nx789j.bb_userland.diff.v1": ("bb_userland", "CommCenter / IPTelephony Diff", 1),
+    "nx789j.btaudio_iris.diff.v1": ("btaudio_iris", "BT / Audio AEC / Iris VT Diff", 0),
+    "nx789j.usbnfc.diff.v1": ("usbnfc", "USB-C DRP / NFC / Thermal Diff", 1),
+    "nx789j.bio_gnss.diff.v1": ("bio_gnss", "Goodix Bio / GNSS EKF Diff", 1),
+    "nx789j.store.diff.v1": ("store", "App Store Anisette / Install Diff", 1),
+    "nx789j.dualboot.diff.v1": ("dualboot", "DualBoot v10 Slot-A Preflight Diff", 0),
+}
+
 
 def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
     """Build a concise one-line telemetry highlight specific to each subsystem contract."""
@@ -336,16 +356,43 @@ def normalize_subsystem_diff(obj: Dict[str, Any], source: str = "") -> Optional[
     if schema == FLEET_DIFF_SCHEMA:
         return None
 
-    parts = schema.split(".")
-    dom = parts[1] if len(parts) >= 2 else "unknown"
-    raw_ver = str(obj.get("verdict") or obj.get("status") or "").upper()
+    if schema in SUBSYSTEM_DIFF_META:
+        dom, display_name, crit = SUBSYSTEM_DIFF_META[schema]
+    else:
+        parts = schema.split(".")
+        dom = parts[1] if len(parts) >= 2 else "unknown"
+        display_name = f"Cross-Wave Diff ({dom})"
+        crit = 1
+
+    raw_ver = str(obj.get("verdict") or obj.get("diff_verdict") or obj.get("status") or "").upper()
     if "overall_pass" in obj:
         ok = bool(obj["overall_pass"])
+    elif obj.get("has_regression") is True:
+        ok = False
+    elif raw_ver in ("PASS", "OK", "CLEAN", "NO_REGRESSION", "IMPROVED"):
+        ok = True
+    elif raw_ver == "" and obj.get("has_regression") is False:
+        ok = True
     else:
-        ok = raw_ver in ("PASS", "OK", "CLEAN")
+        ok = False
+    if obj.get("has_regression") is True:
+        ok = False
+
+    safety_breaches: List[str] = []
+    if obj.get("readonly") is False:
+        safety_breaches.append("NON_READONLY_DIFF")
+    if obj.get("lun5_touched") is True:
+        safety_breaches.append("LUN5_WRITE_VIOLATION")
+    if obj.get("zero_pii_ok") is False:
+        safety_breaches.append("PII_LEAK_DETECTED")
+    if obj.get("boot_b_intact") is False:
+        safety_breaches.append("SLOT_B_CORRUPTED")
+    if safety_breaches:
+        ok = False
+
     verdict = "PASS" if ok else (raw_ver if raw_ver in ("REGRESSED", "FAIL") else "REGRESSED")
 
-    blocking: List[str] = []
+    blocking: List[str] = list(safety_breaches)
     for k in ("blocking_reasons", "failures", "errors"):
         vals = obj.get(k)
         if isinstance(vals, list):
@@ -367,15 +414,70 @@ def normalize_subsystem_diff(obj: Dict[str, Any], source: str = "") -> Optional[
 
     return {
         "domain": dom,
+        "name": display_name,
+        "criticality": crit,
         "schema": schema,
         "verdict": verdict,
         "overall_pass": ok,
         "readonly": bool(obj.get("readonly", True)),
+        "safety_breaches": safety_breaches,
         "checks_passed": int(c_pass),
         "checks_failed": int(c_fail),
         "blocking_reasons": blocking,
         "improvements": improvements,
         "source": source,
+    }
+
+
+def summarize_live_com7_runs(live_runs: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute aggregate timing, retry, exit-code & timeout KPIs for sequential `--run-live-com7` runs."""
+    jobs_total = len(live_runs)
+    jobs_pass = 0
+    jobs_warn = 0
+    jobs_fail = 0
+    jobs_retried = 0
+    total_attempts = 0
+    total_retries = 0
+    timeouts = 0
+    total_elapsed_ms = 0
+    max_elapsed_ms = 0
+    slowest_job = ""
+    for lr in live_runs:
+        if not isinstance(lr, dict):
+            continue
+        v = str(lr.get("verdict") or "UNKNOWN").upper()
+        if v in ("PASS", "OK"):
+            jobs_pass += 1
+        elif v == "WARN":
+            jobs_warn += 1
+        else:
+            jobs_fail += 1
+        att = max(1, int(lr.get("attempts") or 1))
+        total_attempts += att
+        if att > 1 or bool(lr.get("retried")):
+            jobs_retried += 1
+            total_retries += max(0, att - 1)
+        rc = int(lr.get("rc") or 0)
+        err_s = str(lr.get("error_summary") or "").lower()
+        if rc == 124 or "timeout" in err_s:
+            timeouts += 1
+        ems = max(0, int(lr.get("elapsed_ms") or 0))
+        total_elapsed_ms += ems
+        if ems >= max_elapsed_ms:
+            max_elapsed_ms = ems
+            slowest_job = str(lr.get("tag") or "")
+    return {
+        "jobs_total": jobs_total,
+        "jobs_pass": jobs_pass,
+        "jobs_warn": jobs_warn,
+        "jobs_fail": jobs_fail,
+        "jobs_retried": jobs_retried,
+        "total_attempts": total_attempts,
+        "total_retries": total_retries,
+        "timeouts": timeouts,
+        "total_elapsed_ms": total_elapsed_ms,
+        "max_elapsed_ms": max_elapsed_ms,
+        "slowest_job": slowest_job,
     }
 
 
@@ -413,7 +515,11 @@ def build_fleet_summary(
         subsystems_by_key.values(),
         key=lambda r: (order_keys.index(r["key"]) if r["key"] in order_keys else 999, r["key"]),
     )
-    subsystem_diffs = sorted(diffs_by_schema.values(), key=lambda d: d["domain"])
+    diff_order = list(SUBSYSTEM_DIFF_META.keys())
+    subsystem_diffs = sorted(
+        diffs_by_schema.values(),
+        key=lambda d: (diff_order.index(d["schema"]) if d["schema"] in diff_order else 999, d["domain"], d["schema"]),
+    )
 
     cam_bundle = iq.build_dashboard_bundle(cam_inputs, log_text=log_text, scene_filter=scene_filter) if cam_inputs else None
 
@@ -448,10 +554,12 @@ def build_fleet_summary(
     for sd in subsystem_diffs:
         if not sd["overall_pass"]:
             joined_b = " ".join(sd["blocking_reasons"]).upper()
-            is_p0 = any(tok in joined_b for tok in ("LUN5", "PII", "SLOT_B", "TAMPER", "SMMU", "CRASH"))
+            is_p0 = bool(sd.get("safety_breaches")) or any(
+                tok in joined_b for tok in ("LUN5", "PII", "SLOT_B", "TAMPER", "SMMU", "CRASH")
+            )
             actions.append({
                 "severity": "P0_CRITICAL" if is_p0 else "P1_HIGH",
-                "domain": f"Cross-Wave Diff ({sd['domain']})",
+                "domain": sd.get("name") or f"Cross-Wave Diff ({sd['domain']})",
                 "code": f"{sd['domain'].upper()}_DIFF_REGRESSED",
                 "detail": "; ".join(sd["blocking_reasons"][:3]) or f"{sd['schema']} reported regression",
             })
@@ -508,7 +616,9 @@ def build_fleet_summary(
     diffs_pass = sum(1 for d in subsystem_diffs if d["overall_pass"])
     diffs_reg = len(subsystem_diffs) - diffs_pass
     p01_cnt = sum(1 for a in actions if a["severity"] in ("P0_CRITICAL", "P1_HIGH"))
-    safety_ok = all(not s["safety_breaches"] for s in subsystems)
+    safety_ok = all(not s["safety_breaches"] for s in subsystems) and all(
+        not d.get("safety_breaches") for d in subsystem_diffs
+    )
 
     if fail_cnt > 0 or diffs_reg > 0 or cb_regressed > 0 or p01_cnt > 0 or not safety_ok:
         fleet_status = "FAIL"
@@ -591,8 +701,9 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
         ])
         for d in sdiffs:
             notes = d["blocking_reasons"][:3] if d["blocking_reasons"] else ([f"+{x}" for x in d["improvements"][:3]] or ["none"])
+            d_lbl = d.get("name") or d["domain"]
             lines.append(
-                f"| `{d['domain']}` | `{d['schema']}` | **{d['verdict']}** "
+                f"| {d_lbl} (`{d['domain']}`) | `{d['schema']}` | **{d['verdict']}** "
                 f"| {d['checks_passed']}/{d['checks_failed']} | {'; '.join(notes)} |"
             )
 
@@ -613,9 +724,16 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
 
     lv_runs = fleet.get("live_com7_runs") or []
     if lv_runs:
+        lv_sum = fleet.get("live_com7_summary") or summarize_live_com7_runs(lv_runs)
         lines.extend([
             "",
             "## Live COM7 Sequential Execution Telemetry",
+            (
+                f"- **COM7 Run KPI**: `{lv_sum['jobs_pass']}/{lv_sum['jobs_total']} PASS` "
+                f"(`warn={lv_sum['jobs_warn']}`, `fail={lv_sum['jobs_fail']}`) | "
+                f"Retried: `{lv_sum['jobs_retried']}` (`retries={lv_sum['total_retries']}`, `timeouts={lv_sum['timeouts']}`) | "
+                f"Total Wall: `{lv_sum['total_elapsed_ms']} ms` (slowest: `{lv_sum['max_elapsed_ms']} ms` `{lv_sum['slowest_job'] or '-'}`)"
+            ),
             "| # | Job | Schema | Verdict | RC | Attempts | Elapsed (ms) | Note |",
             "| ---: | --- | --- | :---: | ---: | ---: | ---: | --- |",
         ])
@@ -690,7 +808,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             dcls = "pill-ok" if d["overall_pass"] else "pill-p0"
             notes = d["blocking_reasons"][:3] if d["blocking_reasons"] else ([f"+{x}" for x in d["improvements"][:3]] or ["none"])
             d_rows.append(
-                f"<tr><td><b>{esc(d['domain'], quote=True)}</b><br/><code>{esc(d['schema'], quote=True)}</code></td>"
+                f"<tr><td><b>{esc(str(d.get('name') or d['domain']), quote=True)}</b><br/><code>{esc(d['schema'], quote=True)}</code></td>"
                 f"<td><span class='pill {dcls}'>{esc(d['verdict'], quote=True)}</span></td>"
                 f"<td>{d['checks_passed']} / {d['checks_failed']}</td>"
                 f"<td>{esc('; '.join(notes), quote=True)}</td></tr>"
@@ -727,8 +845,16 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
 
     # 2d. Live COM7 sequential execution timing & exit telemetry
     live_runs_section = ""
+    live_kpi_card = ""
     lv_runs = fleet.get("live_com7_runs") or []
     if lv_runs:
+        lv_sum = fleet.get("live_com7_summary") or summarize_live_com7_runs(lv_runs)
+        lv_cls = "kpi-ok" if lv_sum["jobs_fail"] == 0 else "kpi-bad"
+        live_kpi_card = (
+            f"<div class=\"kpi {lv_cls}\"><div class=\"kpi-lbl\">Live COM7 Telemetry</div>"
+            f"<div class=\"kpi-val\">{lv_sum['jobs_pass']} / {lv_sum['jobs_total']} · {lv_sum['total_elapsed_ms']} ms</div>"
+            f"<div class=\"kpi-sub\">retried={lv_sum['jobs_retried']} (retries={lv_sum['total_retries']}), timeouts={lv_sum['timeouts']}</div></div>"
+        )
         lv_rows = []
         for i, lr in enumerate(lv_runs, 1):
             v_str = str(lr.get("verdict") or "UNKNOWN").upper()
@@ -741,8 +867,17 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
                 f"<td>{int(lr.get('elapsed_ms', 0))} ms</td>"
                 f"<td>{esc(str(lr.get('error_summary') or 'ok'), quote=True)}</td></tr>"
             )
+        lv_bar = (
+            f"<div class=\"kpi-sub\" style=\"margin-bottom:10px;\">"
+            f"Jobs: <b>{lv_sum['jobs_pass']}/{lv_sum['jobs_total']} PASS</b> (warn={lv_sum['jobs_warn']}, fail={lv_sum['jobs_fail']}) | "
+            f"Retried: <b>{lv_sum['jobs_retried']}</b> (retries={lv_sum['total_retries']}, timeouts={lv_sum['timeouts']}) | "
+            f"Wall: <b>{lv_sum['total_elapsed_ms']} ms</b> (slowest: {lv_sum['max_elapsed_ms']} ms <code>{esc(str(lv_sum['slowest_job'] or '-'), quote=True)}</code>)"
+            f"</div>"
+        )
         live_runs_section = (
-            "<section class=\"card\"><h2>Live COM7 Sequential Execution Telemetry</h2><div class=\"tbl-wrap\"><table>"
+            "<section class=\"card\"><h2>Live COM7 Sequential Execution Telemetry</h2>"
+            + lv_bar
+            + "<div class=\"tbl-wrap\"><table>"
             "<thead><tr><th>#</th><th>Job</th><th>Schema</th><th>Verdict</th><th>RC</th><th>Attempts</th><th>Elapsed</th><th>Diagnostic</th></tr></thead>"
             "<tbody>" + "\n".join(lv_rows) + "</tbody></table></div></section>\n"
         )
@@ -814,7 +949,8 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Camera Best ObjParity</div><div class=\"kpi-val\">{esc(best_kpi)}</div><div class=\"kpi-sub\">Wave: {esc(best_wave)}</div></div>"
         f"<div class=\"kpi {saf_cls}\"><div class=\"kpi-lbl\">Safety Invariants</div><div class=\"kpi-val\">{'100% INTACT' if fleet['safety_invariants_ok'] else 'BREACH'}</div><div class=\"kpi-sub\">RO / Zero-PII / Zero-LUN5 / Slot-B</div></div>"
         f"<div class=\"kpi {blk_cls}\"><div class=\"kpi-lbl\">P0 / P1 Blockers</div><div class=\"kpi-val\">{c['p0_critical']} P0 · {c['p1_high']} P1</div><div class=\"kpi-sub\">{c['p2_medium']} P2 warning/advisory</div></div>"
-        "</div>\n"
+        + live_kpi_card
+        + "</div>\n"
         "<section class=\"card\"><h2>Subsystem Pass / Warn / Fail Matrix</h2><div class=\"tbl-wrap\"><table>"
         "<thead><tr><th>Subsystem &amp; Contract</th><th>Status</th><th>Safety</th><th>Checks (P/F)</th><th>Key Telemetry</th><th>Top Issue</th></tr></thead>"
         "<tbody>" + "\n".join(sub_rows) + "</tbody></table></div></section>\n"
@@ -2598,6 +2734,7 @@ def export_morning_bundle(
         "camera_batch_verdict": (fleet_obj.get("camera_batch_diff") or {}).get("verdict"),
         "cam_batch_compared": fleet_obj.get("counts", {}).get("cam_batch_compared", 0),
         "cam_batch_regressed": fleet_obj.get("counts", {}).get("cam_batch_regressed", 0),
+        "live_com7_summary": fleet_obj.get("live_com7_summary"),
         "safety_invariants_ok": bool(fleet_obj.get("safety_invariants_ok", False)),
         "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
         "artifacts": artifacts,
@@ -3003,6 +3140,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fleet["offline_ci_runs"] = ci_runs
     if live_runs:
         fleet["live_com7_runs"] = live_runs
+        fleet["live_com7_summary"] = summarize_live_com7_runs(live_runs)
     if serial_runs:
         fleet["serial_log_runs"] = serial_runs
     md = render_fleet_markdown(fleet, title=args.title)
