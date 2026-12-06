@@ -2113,6 +2113,147 @@ class TestEvalIQ(unittest.TestCase):
         self.assertEqual(obj["verdict"], "PASS")
         self.assertIsNone(fd._parse_json_from_stdout("not json at all"))
 
+    def test_45_fleet_live_com7_readonly_and_port_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        for ok_port in ("COM7", "com12", "/dev/ttyUSB0", "/dev/ttyACM1", "/dev/cu.usbmodem14101"):
+            fd.assert_valid_serial_port(ok_port)
+        for bad_port in ("", "COM7; rm -rf /", "COM7 && reboot", "$(whoami)", "COM7 | tee x", "COM9999"):
+            with self.assertRaises(ValueError, msg=f"Should reject port {bad_port!r}"):
+                fd.assert_valid_serial_port(bad_port)
+
+        good_script = pathlib.Path("scripts/cam_eval/verify_cam_live.py")
+        fd.assert_live_com7_args_readonly(good_script, ["--com7", "COM7", "--timeout", "15"])
+        fd.assert_live_com7_args_readonly(good_script, ["--com7-series", "3", "--port", "COM7"])
+
+        with self.assertRaises(RuntimeError):
+            fd.assert_live_com7_args_readonly(pathlib.Path("scripts/host/hot.py"), ["--com7", "COM7"])
+        for bad_args in (
+            ["--com7", "COM7", "--write"],
+            ["--com7", "COM7", "--reboot"],
+            ["--com7", "COM7", "--selftest"],
+            ["--com7", "COM7", "--allow-host"],
+            ["--com7", "COM7", "sysctl -w x=1"],
+            ["--com7", "COM7", "rwtouch"],
+            ["--offline-fixture", "all"],
+        ):
+            with self.assertRaises(RuntimeError, msg=f"Should reject args {bad_args!r}"):
+                fd.assert_live_com7_args_readonly(good_script, bad_args)
+
+    def test_46_fleet_live_com7_sequential_mock_transport_and_archive(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_live_com7_seq_") as td:
+            root = pathlib.Path(td) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            # Dialect A: combined --com7 PORT --com7-series N --timeout SEC
+            (root / "scripts" / "verify_one_live.py").write_text(
+                "import argparse\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--com7')\n"
+                "ap.add_argument('--com7-series', type=int)\n"
+                "ap.add_argument('--interval-ms', type=int)\n"
+                "ap.add_argument('--hot-py')\n"
+                "ap.add_argument('--timeout', type=int)\n"
+                "ap.parse_args()\n",
+                encoding="utf-8",
+            )
+            # Dialect B: mutually-exclusive --com7-series N --port PORT --timeout-sec SEC --json
+            (root / "scripts" / "verify_two_live.py").write_text(
+                "import argparse\n"
+                "ap = argparse.ArgumentParser()\n"
+                "g = ap.add_mutually_exclusive_group()\n"
+                "g.add_argument('--com7')\n"
+                "g.add_argument('--com7-series', type=int)\n"
+                "ap.add_argument('--port')\n"
+                "ap.add_argument('--interval-ms', type=int)\n"
+                "ap.add_argument('--hot-py')\n"
+                "ap.add_argument('--timeout-sec', type=int)\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "ap.parse_args()\n",
+                encoding="utf-8",
+            )
+
+            seen_calls: list = []
+            in_flight = {"n": 0, "max": 0}
+            def _mock_runner(script: pathlib.Path, args: list, _wall: int):
+                in_flight["n"] += 1
+                in_flight["max"] = max(in_flight["max"], in_flight["n"])
+                seen_calls.append((script.name, list(args)))
+                dom = "one" if "one" in script.name else "two"
+                is_ser = "--com7-series" in args
+                sch = f"nx789j.{dom}.{'series' if is_ser else 'verify'}.v1"
+                out = json.dumps({"schema": sch, "verdict": "PASS", "readonly": True, "checks_passed": 8, "checks_failed": 0})
+                in_flight["n"] -= 1
+                return 0, out, ""
+
+            arch = pathlib.Path(td) / "archived_verdicts"
+            res, meta = fd.run_live_com7_fleet(
+                repo_root=root, port="COM7", hot_py=pathlib.Path("hot.py"),
+                include_series=3, interval_ms=250, timeout_s=12,
+                save_verdicts_dir=arch, runner_fn=_mock_runner,
+            )
+            self.assertEqual(in_flight["max"], 1, "COM7 fleet runner MUST be strictly sequential!")
+            self.assertEqual(len(seen_calls), 4)
+            # Check exact dialect handling
+            by_call = {(n, "--com7-series" in a): a for n, a in seen_calls}
+            self.assertIn("--com7", by_call[("verify_one_live.py", True)])
+            self.assertIn("--timeout", by_call[("verify_one_live.py", True)])
+            self.assertNotIn("--com7", by_call[("verify_two_live.py", True)])
+            self.assertIn("--port", by_call[("verify_two_live.py", True)])
+            self.assertIn("--timeout-sec", by_call[("verify_two_live.py", True)])
+            self.assertIn("--json", by_call[("verify_two_live.py", True)])
+            self.assertEqual(len(list(arch.glob("*.json"))), 4)
+
+            fleet = fd.build_fleet_summary(res)
+            self.assertEqual(fleet["verdict"], "PASS")
+            self.assertEqual(fleet["counts"]["subsystems_pass"], 4)
+
+    def test_47_fleet_live_com7_timeout_and_crash_resilience(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_live_com7_resil_") as td:
+            root = pathlib.Path(td) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            for name in ("verify_a_live.py", "verify_b_live.py", "verify_c_live.py"):
+                (root / "scripts" / name).write_text(
+                    "import argparse\nap = argparse.ArgumentParser()\nap.add_argument('--com7')\nap.parse_args()\n",
+                    encoding="utf-8",
+                )
+
+            def _flaky_runner(script: pathlib.Path, args: list, wall: int):
+                if script.name == "verify_a_live.py":
+                    raise subprocess.TimeoutExpired(cmd=[str(script)], timeout=wall)
+                if script.name == "verify_b_live.py":
+                    return 1, "serial read broken", "COM7 disconnected"
+                return 0, json.dumps({"schema": "nx789j.c.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 6, "checks_failed": 0}), ""
+
+            res, meta = fd.run_live_com7_fleet(repo_root=root, port="COM7", runner_fn=_flaky_runner)
+            self.assertEqual(len(meta), 3)
+            fleet = fd.build_fleet_summary(res)
+            self.assertEqual(fleet["verdict"], "FAIL")
+            self.assertEqual(fleet["counts"]["subsystems_pass"], 1)
+            self.assertEqual(fleet["counts"]["subsystems_fail"], 2)
+            all_fail_txt = " ".join(a["detail"] for a in fleet["action_items"])
+            self.assertIn("live_com7_timeout", all_fail_txt)
+            self.assertIn("live_com7_invalid_json", all_fail_txt)
+
+    def test_48_fleet_live_com7_only_filter_and_unsafe_port_cli_reject(self) -> None:
+        import fleet_dashboard as fd
+
+        jobs = fd.discover_live_com7_jobs(
+            repo_root=THIS_DIR.parents[1], port="COM7", include_series=3, only_filter=["cam"],
+        )
+        self.assertEqual(len(jobs), 2)
+        self.assertTrue(all("verify_cam_live.py" in j["tag"] for j in jobs))
+
+        r_bad = subprocess.run(
+            [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--run-live-com7", "COM7;reboot"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_bad.returncode, 0)
+        self.assertIn("Invalid or unsafe serial port", r_bad.stderr)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

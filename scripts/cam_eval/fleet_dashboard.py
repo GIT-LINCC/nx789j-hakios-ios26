@@ -36,7 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 THIS_DIR = pathlib.Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -726,6 +726,245 @@ def run_all_offline_ci(repo_root: pathlib.Path, timeout_s: int = 30) -> Tuple[Li
     return results, meta
 
 
+LIVE_PORT_RE = re.compile(r"^(?:COM\d{1,3}|/dev/(?:tty(?:USB|ACM|S)\d+|(?:tty|cu)\.[A-Za-z0-9._-]+))$", re.I)
+
+FORBIDDEN_LIVE_ARG_TOKENS = (
+    "--write",
+    "--flash",
+    "--reboot",
+    "--reset",
+    "--selftest",
+    "--set",
+    "--kill",
+    "--allow-host",
+    "sysctl -w",
+    "rwtouch",
+    "nvram",
+    "fastboot",
+    "lun5",
+    ";",
+    "|",
+    "&",
+    "`",
+    "$(",
+)
+
+
+def assert_valid_serial_port(port: str) -> None:
+    """Validate serial port identifier contains zero shell metacharacters."""
+    if not port or not LIVE_PORT_RE.match(port.strip()):
+        raise ValueError(f"Invalid or unsafe serial port identifier: {port!r}")
+
+
+def assert_live_com7_args_readonly(script: pathlib.Path, args: Sequence[str]) -> None:
+    """Strict read-only guard: only allow `verify*_live.py` with zero write/mutation args."""
+    if not (script.name.startswith("verify") and script.name.endswith("_live.py")):
+        raise RuntimeError(f"Refusing non-verifier script in live COM7 mode: {script}")
+    joined = " ".join(str(a) for a in args).lower()
+    for bad in FORBIDDEN_LIVE_ARG_TOKENS:
+        if bad in joined:
+            raise RuntimeError(f"Refusing non-readonly live COM7 argument (matched {bad!r}): {args}")
+    if "--com7" not in args and "--com7-series" not in args:
+        raise RuntimeError(f"Live COM7 job missing --com7 / --com7-series flag: {args}")
+
+
+def discover_live_com7_jobs(
+    repo_root: pathlib.Path,
+    port: str,
+    hot_py: Optional[pathlib.Path] = None,
+    include_series: int = 0,
+    interval_ms: int = 500,
+    timeout_s: int = 20,
+    only_filter: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Auto-discover strictly read-only live COM7 invocations for all `verify*_live.py` scripts."""
+    assert_valid_serial_port(port)
+    skip_dirs = {".git", "__pycache__", "build", "out", "scratch", "tmp"}
+    only_set = {x.strip().lower() for x in (only_filter or []) if x.strip()}
+    jobs: List[Dict[str, Any]] = []
+    if not repo_root.exists():
+        return jobs
+
+    scripts: List[pathlib.Path] = []
+    for p in sorted(repo_root.rglob("verify*_live.py")):
+        if not p.is_file():
+            continue
+        rel_parts = set(p.relative_to(repo_root).parts[:-1])
+        if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
+            continue
+        dom = re.sub(r"^verify_|_live\.py$", "", p.name).lower()
+        if only_set and dom not in only_set and p.stem.lower() not in only_set:
+            continue
+        scripts.append(p)
+
+    for script in scripts:
+        rel = script.relative_to(repo_root).as_posix()
+        try:
+            hproc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=10)
+            htxt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+        except Exception:
+            continue
+        if "--com7" not in htxt:
+            continue
+
+        has_json_flag = bool(re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M))
+        has_hot_py = "--hot-py" in htxt
+        has_timeout = bool(re.search(r"(?:^|[\s,\[])--timeout(?=$|[\s,\]])", htxt, re.M))
+        has_timeout_sec = "--timeout-sec" in htxt
+        has_com7_series = "--com7-series" in htxt
+        has_port_flag = bool(re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M))
+        has_interval = "--interval-ms" in htxt
+
+        common: List[str] = []
+        if hot_py is not None and has_hot_py:
+            common.extend(["--hot-py", str(hot_py)])
+        if has_timeout:
+            common.extend(["--timeout", str(timeout_s)])
+        elif has_timeout_sec:
+            common.extend(["--timeout-sec", str(timeout_s)])
+        if has_json_flag:
+            common.append("--json")
+
+        # 1. Single-shot live check
+        single_args = ["--com7", port] + list(common)
+        assert_live_com7_args_readonly(script, single_args)
+        jobs.append({
+            "tag": f"{rel}:com7",
+            "script": script,
+            "args": single_args,
+            "is_series": False,
+        })
+
+        # 2. Optional multi-sample sequential series check (`--include-series N >= 2`)
+        if include_series >= 2 and has_com7_series:
+            if has_port_flag:
+                # e.g. verify_cc_fan_live.py: --com7-series N --port COM7 (mutually exclusive with --com7)
+                ser_args = ["--com7-series", str(include_series), "--port", port]
+            else:
+                # e.g. verify_cam_live.py / verify_mpss_live.py: --com7 COM7 --com7-series N
+                ser_args = ["--com7", port, "--com7-series", str(include_series)]
+            if has_interval:
+                ser_args.extend(["--interval-ms", str(interval_ms)])
+            ser_args.extend(common)
+            assert_live_com7_args_readonly(script, ser_args)
+            jobs.append({
+                "tag": f"{rel}:com7-series",
+                "script": script,
+                "args": ser_args,
+                "is_series": True,
+            })
+
+    return jobs
+
+
+def run_live_com7_fleet(
+    repo_root: pathlib.Path,
+    port: str,
+    hot_py: Optional[pathlib.Path] = None,
+    include_series: int = 0,
+    interval_ms: int = 500,
+    timeout_s: int = 20,
+    inter_job_delay_ms: int = 150,
+    save_verdicts_dir: Optional[pathlib.Path] = None,
+    only_filter: Optional[Sequence[str]] = None,
+    runner_fn: Optional[Callable[[pathlib.Path, List[str], int], Tuple[int, str, str]]] = None,
+) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Strictly SEQUENTIAL read-only COM7 live fleet runner (zero serial contention, zero writes)."""
+    jobs = discover_live_com7_jobs(
+        repo_root=repo_root,
+        port=port,
+        hot_py=hot_py,
+        include_series=include_series,
+        interval_ms=interval_ms,
+        timeout_s=timeout_s,
+        only_filter=only_filter,
+    )
+    results: List[Tuple[str, Dict[str, Any]]] = []
+    meta: List[Dict[str, Any]] = []
+    if save_verdicts_dir is not None:
+        save_verdicts_dir.mkdir(parents=True, exist_ok=True)
+
+    for idx, job in enumerate(jobs):
+        script = pathlib.Path(job["script"])
+        args = list(job["args"])
+        tag = str(job["tag"])
+        is_ser = bool(job["is_series"])
+        assert_live_com7_args_readonly(script, args)
+
+        # Allow generous wall timeout for multi-sample series (N * interval + per-cmd budget)
+        wall_timeout = max(timeout_s * 3, 45) + (
+            int(include_series * max(interval_ms, 100) / 1000.0) + 15 if is_ser else 0
+        )
+        t0 = time.monotonic()
+        dom = re.sub(r"^verify_|_live\.py$", "", script.name) or "unknown"
+        fallback_schema = f"nx789j.{dom}.{'series' if is_ser else 'verify'}.v1"
+
+        try:
+            if runner_fn is not None:
+                rc, stdout, stderr = runner_fn(script, args, wall_timeout)
+            else:
+                proc = subprocess.run(
+                    [sys.executable, str(script)] + args,
+                    capture_output=True, text=True, timeout=wall_timeout,
+                )
+                rc, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+            parsed = _parse_json_from_stdout(stdout)
+            if parsed is not None:
+                parsed["_live_elapsed_ms"] = elapsed_ms
+                if rc != 0 and str(parsed.get("verdict") or parsed.get("status") or "").upper() in ("", "PASS", "OK"):
+                    parsed["verdict"] = "FAIL"
+                    parsed.setdefault("failures", []).append(f"live_nonzero_rc={rc}")
+                payload = parsed
+            else:
+                payload = {
+                    "schema": fallback_schema,
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "mode": "live-com7-series" if is_ser else "live-com7",
+                    "failures": [f"live_com7_invalid_json(rc={rc}): {(stderr or stdout).strip()[:180]}"],
+                    "_live_elapsed_ms": elapsed_ms,
+                }
+        except subprocess.TimeoutExpired:
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+            payload = {
+                "schema": fallback_schema,
+                "verdict": "FAIL",
+                "readonly": True,
+                "mode": "live-com7-series" if is_ser else "live-com7",
+                "failures": [f"live_com7_timeout(>{wall_timeout}s) on {port}"],
+                "_live_elapsed_ms": elapsed_ms,
+            }
+        except Exception as exc:
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+            payload = {
+                "schema": fallback_schema,
+                "verdict": "FAIL",
+                "readonly": True,
+                "mode": "live-com7-series" if is_ser else "live-com7",
+                "failures": [f"live_com7_exception: {exc}"],
+                "_live_elapsed_ms": elapsed_ms,
+            }
+
+        results.append((tag, payload))
+        meta.append({
+            "tag": tag,
+            "schema": payload.get("schema") or fallback_schema,
+            "verdict": payload.get("verdict") or payload.get("status") or "UNKNOWN",
+            "elapsed_ms": payload.get("_live_elapsed_ms", 0),
+            "sequential_index": idx,
+        })
+        if save_verdicts_dir is not None:
+            safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") + ".json"
+            (save_verdicts_dir / safe_name).write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+        if idx + 1 < len(jobs) and inter_job_delay_ms > 0 and runner_fn is None:
+            time.sleep(inter_job_delay_ms / 1000.0)
+
+    return results, meta
+
+
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
     """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
     cam_live = vcl.run_offline_suite("post-capture")
@@ -871,8 +1110,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="Auto-discover and run every readonly verify_*_live.py --offline-fixture & verify_v10_slot_a.py across the repo",
     )
-    ap.add_argument("--repo-root", type=pathlib.Path, default=None, help="Repository root for --run-all-offline-ci (default: auto)")
-    ap.add_argument("--ci-timeout", type=int, default=30, help="Per-verifier timeout seconds for --run-all-offline-ci (default: 30)")
+    ap.add_argument("--repo-root", type=pathlib.Path, default=None, help="Repository root for --run-all-offline-ci / --run-live-com7 (default: auto)")
+    ap.add_argument("--ci-timeout", type=int, default=30, help="Per-verifier timeout seconds (default: 30)")
+    ap.add_argument(
+        "--run-live-com7",
+        metavar="PORT",
+        help="Sequentially run every discovered readonly verify*_live.py over serial PORT (e.g. COM7; zero writes, zero concurrency)",
+    )
+    ap.add_argument("--hot-py", type=pathlib.Path, default=None, help="Path to hot.py for --run-live-com7")
+    ap.add_argument("--include-series", type=int, default=0, help="Also run --com7-series N (N>=2) on verifiers that support it")
+    ap.add_argument("--interval-ms", type=int, default=500, help="Sample interval ms for --include-series (default: 500)")
+    ap.add_argument("--inter-job-delay-ms", type=int, default=150, help="Pause ms between sequential COM7 verifiers (default: 150)")
+    ap.add_argument("--save-verdicts-dir", type=pathlib.Path, default=None, help="Optional dir to archive raw per-subsystem live JSON verdicts")
+    ap.add_argument("--only", default=None, help="Optional comma-separated subsystem filter for --run-live-com7 (e.g. cam,fan,mpss)")
     ap.add_argument("--fleet-dir", type=pathlib.Path, help="Directory to scan recursively for verifier & wave JSONs")
     ap.add_argument("--input", action="append", type=pathlib.Path, default=[], help="Explicit JSON report path (repeatable)")
     ap.add_argument("--triage-log", type=pathlib.Path, help="Optional camera log for correlated triage")
@@ -891,21 +1141,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     inputs: List[Tuple[str, Dict[str, Any]]] = []
     ci_runs: List[Dict[str, Any]] = []
+    live_runs: List[Dict[str, Any]] = []
     if args.run_all_offline_ci:
         root = args.repo_root or THIS_DIR.parents[1]
         ci_in, ci_runs = run_all_offline_ci(root, timeout_s=args.ci_timeout)
         inputs.extend(ci_in)
+    if args.run_live_com7:
+        root = args.repo_root or THIS_DIR.parents[1]
+        only_list = [x.strip() for x in args.only.split(",")] if args.only else None
+        lv_in, live_runs = run_live_com7_fleet(
+            repo_root=root,
+            port=args.run_live_com7,
+            hot_py=args.hot_py,
+            include_series=args.include_series,
+            interval_ms=args.interval_ms,
+            timeout_s=args.ci_timeout,
+            inter_job_delay_ms=args.inter_job_delay_ms,
+            save_verdicts_dir=args.save_verdicts_dir,
+            only_filter=only_list,
+        )
+        inputs.extend(lv_in)
     if args.fleet_dir:
         inputs.extend(discover_fleet_inputs(args.fleet_dir))
     for fp in args.input:
         inputs.append((fp.stem, json.loads(fp.read_text(encoding="utf-8"))))
     if not inputs:
-        ap.error("Specify --offline-fixture all, --run-all-offline-ci, --fleet-dir DIR, or at least one --input PATH")
+        ap.error("Specify --offline-fixture all, --run-all-offline-ci, --run-live-com7 PORT, --fleet-dir DIR, or at least one --input PATH")
 
     log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
     fleet = build_fleet_summary(inputs, log_text=log_txt, scene_filter=args.scene)
     if ci_runs:
         fleet["offline_ci_runs"] = ci_runs
+    if live_runs:
+        fleet["live_com7_runs"] = live_runs
     md = render_fleet_markdown(fleet, title=args.title)
     print(md)
 
