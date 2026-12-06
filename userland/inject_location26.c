@@ -34,6 +34,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__clang__) && !defined(RW_LOCATION_HOST_TEST)
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+#endif
+
 /* Full 6-DOF ENU IMU/Baro EKF + L1/L5 NMEA 4.11 parser runs centrally inside
  * redwood_gnssd so we never duplicate 6x6 matrices across every injected client
  * process (locationd/Compass/Maps/Weather) and keep libredwood26_location.dylib
@@ -70,6 +74,35 @@ struct rw_loc_sensor_event {
 
 _Static_assert(sizeof(struct rw_loc_sensor_event) == 32u, "redwood_sensor_event ABI must be 32 B");
 
+/* Shared on-demand IMU sequence ring ABI (matches bsd/dev/redwood_sensors.h verbatim). */
+#define RW_LOC_IMU_BATCH_MAX            32u
+
+struct rw_loc_imu_sample {
+	uint64_t timestamp_abs;
+	int32_t  v0;
+	int32_t  v1;
+	int32_t  v2;
+	int32_t  accuracy;
+};
+
+struct rw_loc_imu_ctl {
+	uint32_t enable;                /* 0=release, 1=acquire, 2=update/keepalive */
+	uint32_t rate_hz;
+	uint32_t active_refs;
+	uint32_t applied_mhz;
+};
+
+struct rw_loc_imu_batch {
+	uint64_t since_seq;
+	uint32_t count;
+	uint32_t dropped;
+	struct rw_loc_imu_sample samples[RW_LOC_IMU_BATCH_MAX];
+};
+
+_Static_assert(sizeof(struct rw_loc_imu_sample) == 24u, "rw_loc_imu_sample ABI must be 24 B");
+_Static_assert(sizeof(struct rw_loc_imu_ctl) == 16u, "rw_loc_imu_ctl ABI must be 16 B");
+_Static_assert(sizeof(struct rw_loc_imu_batch) == 784u, "rw_loc_imu_batch ABI must be 784 B");
+
 /*
  * Exact 23G90 CoreLocation.framework CLClientHeading struct layout verified from DSC __objc_methtype:
  *   {?="x"d"y"d"z"d"magneticHeading"d"trueHeading"d"accuracy"d"timestamp"d
@@ -91,6 +124,54 @@ struct rw_cl_client_heading {
 };
 
 _Static_assert(sizeof(struct rw_cl_client_heading) == 88u, "23G90 CLClientHeading ABI must be 88 B");
+
+/*
+ * Exact 23G90 CoreMotion.framework -[CMDeviceMotion initWithDeviceMotion:internal:timestamp:] ABI
+ * verified directly from DSC disassembly (0x19c616db8..0x19c6172ac):
+ *   @128@0:8{?={?=dddd}{?=fff}{?=fff}{?=fff}iBBBfBBi}16{?=f{?=fff}}104d120
+ * Note: internal CMAttitude quaternion layout stores scalar w FIRST: {w, x, y, z}
+ * (verified in sub_19c61721c / sub_19c617228 / sub_19c6172a0!).
+ */
+struct rw_cm_quat {
+	double w, x, y, z;
+};
+
+struct rw_cm_vec3f {
+	float x, y, z;
+};
+
+struct rw_cm_device_motion_arg {
+	struct rw_cm_quat  quaternion;
+	struct rw_cm_vec3f userAcceleration;
+	struct rw_cm_vec3f rotationRate;
+	struct rw_cm_vec3f magneticField;
+	int32_t            magneticFieldCalibrationLevel;
+	uint8_t            doingYawCorrection;
+	uint8_t            doingBiasEstimation;
+	uint8_t            isInitialized;
+	uint8_t            _pad0;
+	float              heading;
+	uint8_t            fusedWithVision;
+	uint8_t            usingVisionCorrections;
+	uint8_t            _pad1[2];
+	int32_t            sensorLocation;
+};
+
+struct rw_cm_device_motion_internal_arg {
+	float              headingAccuracy;
+	struct rw_cm_vec3f magnetometerBiasEstimateVariance;
+};
+
+_Static_assert(sizeof(struct rw_cm_device_motion_arg) == 88u, "23G90 CMDeviceMotion arg ABI must be 88 B");
+_Static_assert(sizeof(struct rw_cm_device_motion_internal_arg) == 16u, "23G90 CMDeviceMotion internal ABI must be 16 B");
+
+static inline bool
+rw_loc_verify_dm_type_encoding(const char *enc)
+{
+	return enc != NULL &&
+	       strstr(enc, "{?={?=dddd}{?=fff}{?=fff}{?=fff}iBBBfBBi}") != NULL &&
+	       strstr(enc, "{?=f{?=fff}}") != NULL;
+}
 
 /* ---- Process gating (pure helper, host-tested) ---- */
 
@@ -246,6 +327,8 @@ rw_wmm2025_declination_deg(double lat_deg, double lon_deg)
 
 #define RW_MAG_FIELD_MIN_UT             10.0    /* below 10 uT -> invalid / shielded */
 #define RW_MAG_FIELD_MAX_UT             150.0   /* above 150 uT -> strong local magnet interference */
+#define RW_MAG_RAW_HI_TRIGGER_UT        80.0    /* >80 uT exceeds Earth field (~25..65 uT) -> force hard-iron cal even if a==3 */
+#define RW_MAG_RAW_MAX_UT               300.0   /* hard ceiling rejecting gross local magnet saturation */
 #define RW_ACCEL_MIN_G                  0.35    /* reject free-fall / severe shock */
 #define RW_ACCEL_MAX_G                  2.20
 #define RW_COMP_HARD_IRON_SPAN_UT       15.0    /* min axis span before trusting adaptive bias */
@@ -309,7 +392,7 @@ rw_compass_update_location(struct rw_compass_state *st, double lat_deg, double l
 	st->has_location = true;
 }
 
-static inline void
+static __attribute__((unused)) void
 rw_compass_update_accel_mg(struct rw_compass_state *st, int32_t ax_mg, int32_t ay_mg, int32_t az_mg)
 {
 	double ax, ay, az, mag;
@@ -337,7 +420,7 @@ rw_compass_update_accel_mg(struct rw_compass_state *st, int32_t ax_mg, int32_t a
 	}
 }
 
-static inline bool
+static __attribute__((unused)) bool
 rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t my_mut, int32_t mz_mut,
     int32_t accuracy)
 {
@@ -355,7 +438,7 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
 	}
 	/* Reject gross local magnetic saturation (> 300 uT raw) before contaminating hard-iron min/max */
 	double raw_norm = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
-	if (raw_norm < 1.0 || raw_norm > 300.0) {
+	if (raw_norm < 1.0 || raw_norm > RW_MAG_RAW_MAX_UT) {
 		return false;
 	}
 
@@ -366,33 +449,44 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
 	st->has_mag = true;
 	st->mag_samples++;
 
-	/* Update running min/max ONLY when SSC reports uncalibrated/low accuracy (< 3) */
-	if (accuracy < 3) {
-		if (!st->minmax_init) {
-			for (int i = 0; i < 3; i++) {
-				st->min_m[i] = m[i];
-				st->max_m[i] = m[i];
-			}
-			st->minmax_init = true;
+	/*
+	 * Update running hard-iron min/max whenever SSC reports uncalibrated accuracy (< 3)
+	 * OR when raw |B| exceeds Earth's natural geomagnetic envelope (> 80 uT, e.g. NX789J
+	 * ak0991x chassis Z-offset ~173 uT reported with accuracy=3).
+	 */
+	if (accuracy < 3 || raw_norm > RW_MAG_RAW_HI_TRIGGER_UT || st->minmax_init) {
+		if (accuracy >= 3 && raw_norm <= RW_MAG_RAW_HI_TRIGGER_UT && !st->bias_valid) {
+			/* Cleanly calibrated Earth-envelope reading with no prior bias needed */
+			st->bias_m[0] = 0.0;
+			st->bias_m[1] = 0.0;
+			st->bias_m[2] = 0.0;
+			st->minmax_init = false;
 		} else {
-			for (int i = 0; i < 3; i++) {
-				if (m[i] < st->min_m[i]) st->min_m[i] = m[i];
-				if (m[i] > st->max_m[i]) st->max_m[i] = m[i];
+			if (!st->minmax_init) {
+				for (int i = 0; i < 3; i++) {
+					st->min_m[i] = m[i];
+					st->max_m[i] = m[i];
+				}
+				st->minmax_init = true;
+			} else {
+				for (int i = 0; i < 3; i++) {
+					if (m[i] < st->min_m[i]) st->min_m[i] = m[i];
+					if (m[i] > st->max_m[i]) st->max_m[i] = m[i];
+				}
 			}
-		}
-		span_x = st->max_m[0] - st->min_m[0];
-		span_y = st->max_m[1] - st->min_m[1];
-		span_z = st->max_m[2] - st->min_m[2];
-		if (span_x >= RW_COMP_HARD_IRON_SPAN_UT &&
-		    span_y >= RW_COMP_HARD_IRON_SPAN_UT) {
-			st->bias_m[0] = 0.5 * (st->min_m[0] + st->max_m[0]);
-			st->bias_m[1] = 0.5 * (st->min_m[1] + st->max_m[1]);
-			st->bias_m[2] = (span_z >= RW_COMP_HARD_IRON_SPAN_UT) ?
-			    0.5 * (st->min_m[2] + st->max_m[2]) : 0.0;
-			st->bias_valid = true;
+			span_x = st->max_m[0] - st->min_m[0];
+			span_y = st->max_m[1] - st->min_m[1];
+			span_z = st->max_m[2] - st->min_m[2];
+			if (span_x >= RW_COMP_HARD_IRON_SPAN_UT &&
+			    span_y >= RW_COMP_HARD_IRON_SPAN_UT) {
+				st->bias_m[0] = 0.5 * (st->min_m[0] + st->max_m[0]);
+				st->bias_m[1] = 0.5 * (st->min_m[1] + st->max_m[1]);
+				st->bias_m[2] = (span_z >= RW_COMP_HARD_IRON_SPAN_UT) ?
+				    0.5 * (st->min_m[2] + st->max_m[2]) : 0.0;
+				st->bias_valid = true;
+			}
 		}
 	} else {
-		/* SSC already delivered calibrated microteslas; clear soft bias */
 		st->bias_m[0] = 0.0;
 		st->bias_m[1] = 0.0;
 		st->bias_m[2] = 0.0;
@@ -421,9 +515,9 @@ rw_compass_update_mag_mut(struct rw_compass_state *st, int32_t mx_mut, int32_t m
  *   camera/-Z faces North): we smoothly project the reference axis from +Y (flat) to -Z (vertical)
  *   matching Apple Compass.app's seamless flat-to-upright transition!
  */
-static inline bool
-rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
-    double cf_abs_time, struct rw_cl_client_heading *out)
+static __attribute__((unused)) bool
+rw_compass_compute_heading_ex(struct rw_compass_state *st, int32_t heading_orient,
+    double cf_abs_time, struct rw_cl_client_heading *out, double enu_opt[9])
 {
 	double mx, my, mz, b_norm;
 	double gx, gy, gz, g_norm;
@@ -441,7 +535,7 @@ rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
 	my = st->raw_my_ut - (st->bias_valid ? st->bias_m[1] : 0.0);
 	mz = st->raw_mz_ut - (st->bias_valid ? st->bias_m[2] : 0.0);
 	b_norm = sqrt(mx * mx + my * my + mz * mz);
-	if (!isfinite(b_norm) || b_norm < RW_MAG_FIELD_MIN_UT || b_norm > RW_MAG_FIELD_MAX_UT) {
+	if (!isfinite(b_norm) || b_norm < RW_MAG_FIELD_MIN_UT || b_norm > RW_MAG_RAW_MAX_UT) {
 		return false;
 	}
 
@@ -458,6 +552,18 @@ rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
 	gx /= g_norm;
 	gy /= g_norm;
 	gz /= g_norm;
+
+	/*
+	 * Horizontal component B_horiz = |B - (B.g)g| is invariant to a constant Z-axis hard-iron
+	 * chassis offset (such as NX789J's ~169 uT fan/speaker Z bias while |B_horiz| ~= 39 uT).
+	 * Reject gross horizontal interference (> 150 uT) or weak horizontal field (< 5 uT).
+	 */
+	double b_up = mx * gx + my * gy + mz * gz;
+	double b_horiz = sqrt(fmax(0.0, b_norm * b_norm - b_up * b_up));
+	bool z_offset_pending = (b_norm > RW_MAG_FIELD_MAX_UT);
+	if (z_offset_pending && (b_horiz < RW_MAG_FIELD_MIN_UT || b_horiz > RW_MAG_FIELD_MAX_UT)) {
+		return false;
+	}
 
 	/* E = normalize(B x g) */
 	ex = my * gz - mz * gy;
@@ -522,17 +628,15 @@ rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
 	st->last_mag_heading = smooth_deg;
 
 	/* Inclination (dip angle): positive downward in Northern hemisphere */
-	double b_up = mx * gx + my * gy + mz * gz;
-	double b_horiz = sqrt(fmax(0.0, b_norm * b_norm - b_up * b_up));
 	incl_deg = atan2(-b_up, b_horiz) * (180.0 / M_PI);
 
-	if (st->mag_accuracy >= 3) {
+	if (!z_offset_pending && st->mag_accuracy >= 3) {
 		acc_deg = 8.0;
 		cal = 3;
-	} else if (st->mag_accuracy == 2 || st->bias_valid) {
+	} else if (!z_offset_pending && (st->mag_accuracy == 2 || st->bias_valid)) {
 		acc_deg = 12.0;
 		cal = 2;
-	} else if (st->mag_accuracy == 1) {
+	} else if (z_offset_pending || st->mag_accuracy == 1) {
 		acc_deg = 20.0;
 		cal = 1;
 	} else {
@@ -558,6 +662,101 @@ rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
 	out->inclination = incl_deg;
 	out->calibration = cal;
 	out->headingMode = 0;
+	if (enu_opt != NULL) {
+		enu_opt[0] = nx;  enu_opt[1] = ny;  enu_opt[2] = nz;
+		enu_opt[3] = -ex; enu_opt[4] = -ey; enu_opt[5] = -ez;
+		enu_opt[6] = gx;  enu_opt[7] = gy;  enu_opt[8] = gz;
+	}
+	return true;
+}
+
+static inline bool
+rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
+    double cf_abs_time, struct rw_cl_client_heading *out)
+{
+	return rw_compass_compute_heading_ex(st, heading_orient, cf_abs_time, out, NULL);
+}
+
+/*
+ * Convert a proper 3x3 Device->Reference rotation matrix R (det=+1) to unit quaternion
+ * {w, x, y, z} matching 23G90 CoreMotion CMAttitudeInternal (sub_19c617228 / sub_19c6172a0):
+ *   R[2] = (2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x*x + y*y)) -> fGravity = -R[2].
+ */
+static __attribute__((unused)) struct rw_cm_quat
+rw_compass_rot_to_quat(const double r[3][3])
+{
+	double c[4];
+	double tr = r[0][0] + r[1][1] + r[2][2];
+	double d, inv;
+
+	if (tr > 0.0) {
+		d = 1.0 + tr;
+		c[0] = d;
+		c[1] = r[2][1] - r[1][2];
+		c[2] = r[0][2] - r[2][0];
+		c[3] = r[1][0] - r[0][1];
+	} else if (r[0][0] >= r[1][1] && r[0][0] >= r[2][2]) {
+		d = 1.0 + r[0][0] - r[1][1] - r[2][2];
+		c[0] = r[2][1] - r[1][2];
+		c[1] = d;
+		c[2] = r[0][1] + r[1][0];
+		c[3] = r[0][2] + r[2][0];
+	} else if (r[1][1] >= r[2][2]) {
+		d = 1.0 + r[1][1] - r[0][0] - r[2][2];
+		c[0] = r[0][2] - r[2][0];
+		c[1] = r[0][1] + r[1][0];
+		c[2] = d;
+		c[3] = r[1][2] + r[2][1];
+	} else {
+		d = 1.0 + r[2][2] - r[0][0] - r[1][1];
+		c[0] = r[1][0] - r[0][1];
+		c[1] = r[0][2] + r[2][0];
+		c[2] = r[1][2] + r[2][1];
+		c[3] = d;
+	}
+	/* All 4 branches are proportional to (4*q_k)*q -> single sqrt normalization suffices! */
+	inv = sqrt(c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3]);
+	if (isfinite(inv) && inv > 1e-12) {
+		inv = 1.0 / inv;
+		return (struct rw_cm_quat){ c[0] * inv, c[1] * inv, c[2] * inv, c[3] * inv };
+	}
+	return (struct rw_cm_quat){ 1.0, 0.0, 0.0, 0.0 };
+}
+
+/*
+ * Build exact 23G90 CMDeviceMotion + internal structs from current tilt + magnetometer state.
+ * Rotation frame matches Apple CMAttitudeReferenceFrameXMagneticNorthZVertical:
+ *   Row 0 = North, Row 1 = West (-East), Row 2 = Up -> CoreMotion fGravity = -Up = (-gx,-gy,-gz).
+ */
+static __attribute__((unused)) bool
+rw_compass_compute_device_motion(struct rw_compass_state *st, bool want_true_north,
+    struct rw_cm_device_motion_arg *out_dm, struct rw_cm_device_motion_internal_arg *out_int)
+{
+	struct rw_cl_client_heading ch;
+	double r[3][3];
+	double hdeg;
+
+	if (st == NULL || out_dm == NULL || out_int == NULL) {
+		return false;
+	}
+	if (!rw_compass_compute_heading_ex(st, RW_CL_ORIENT_PORTRAIT, 0.0, &ch, &r[0][0])) {
+		return false;
+	}
+	hdeg = (want_true_north && ch.trueHeading >= 0.0) ? ch.trueHeading : ch.magneticHeading;
+	memset(out_dm, 0, sizeof(*out_dm));
+	out_dm->quaternion = rw_compass_rot_to_quat(r);
+	out_dm->magneticField.x = (float)ch.x;
+	out_dm->magneticField.y = (float)ch.y;
+	out_dm->magneticField.z = (float)ch.z;
+	out_dm->magneticFieldCalibrationLevel = (ch.calibration > 0) ? ch.calibration : 1;
+	out_dm->doingYawCorrection = 1u;
+	out_dm->doingBiasEstimation = 1u;
+	out_dm->isInitialized = 1u;
+	out_dm->heading = (float)hdeg;
+	out_dm->sensorLocation = 0;
+
+	memset(out_int, 0, sizeof(*out_int));
+	out_int->headingAccuracy = (float)ch.accuracy;
 	return true;
 }
 
@@ -565,7 +764,7 @@ rw_compass_compute_heading(struct rw_compass_state *st, int32_t heading_orient,
  * Parse optional `mag_ut=(mx,my,mz,a=N)` and `accel_mg=(ax,ay,az,a=N)` tokens from
  * `hw.nx789j_sensor_stats` as a zero-overhead fallback if /dev/redwood-sensors does not emit EVT_MAG.
  */
-static inline bool
+static __attribute__((unused)) bool
 rw_parse_sensor_stats_mag(const char *stats, int32_t *mx_mut, int32_t *my_mut,
     int32_t *mz_mut, int32_t *acc_out)
 {
@@ -846,7 +1045,7 @@ rw_loc_fusion_ingest_baro(struct rw_loc_fusion_state *st, double pressure_pa, ui
 }
 #endif /* RW_LOC_HAS_EMBEDDED_EKF */
 
-static inline double
+static __attribute__((unused)) double
 rw_haversine_m(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_deg)
 {
 	double dlat = (lat2_deg - lat1_deg) * (M_PI / 180.0);
@@ -861,7 +1060,7 @@ rw_haversine_m(double lat1_deg, double lon1_deg, double lat2_deg, double lon2_de
 	return 2.0 * 6371000.0 * asin(sqrt(a));
 }
 
-static inline bool
+static __attribute__((unused)) bool
 rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gps_event *ev,
     uint64_t now_mono_ms)
 {
@@ -1079,10 +1278,15 @@ rw_loc_fusion_select(const struct rw_loc_fusion_state *st, uint64_t now_mono_ms,
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+
+#define RW_LOC_SNSIOC_MAG_CTL           _IOWR('S', 3, struct rw_loc_imu_ctl)
+#define RW_LOC_SNSIOC_G_MAG_BATCH       _IOWR('S', 4, struct rw_loc_imu_batch)
+#define RW_LOC_SNSIOC_G_ACCEL_BATCH     _IOWR('S', 6, struct rw_loc_imu_batch)
 
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -1204,6 +1408,7 @@ rw_locationd_init(void)
 /* ---- Role 2: Compass / Maps / Weather tilt-compensated ak0991x CLHeading bridge ---- */
 
 #define RW_MAX_HEADING_MANAGERS 16u
+#define RW_MAX_CM_MANAGERS      8u
 
 struct rw_mgr_slot {
 	uintptr_t mgr_key;                    /* identity tag matching (uintptr_t)mgr */
@@ -1213,18 +1418,30 @@ struct rw_mgr_slot {
 	bool      native_seen;                /* set true if locationd itself delivers native heading */
 };
 
+struct rw_cm_slot {
+	uintptr_t mgr_key;
+	uint64_t  ref_frame;                  /* CMAttitudeReferenceFrame (8 = TrueNorth) */
+	bool      native_seen;                /* set true once native CoreMotion returns heading >= 0 */
+};
+
 static os_unfair_lock g_loc_lock = OS_UNFAIR_LOCK_INIT;
+static bool g_state_inited = false;
 static bool g_cl_hooked = false;
 static bool g_heading_abi_ok = false;
+static bool g_cm_hooked = false;
+static bool g_dm_abi_ok = false;
 static struct rw_reader_ctl g_reader_ctl;
 static struct rw_mgr_slot g_mgrs[RW_MAX_HEADING_MANAGERS];
+static struct rw_cm_slot g_cm_mgrs[RW_MAX_CM_MANAGERS];
 static struct rw_compass_state g_compass;
 static struct rw_loc_fusion_state g_fusion;
 
-typedef BOOL (*fn_cls_bool_t)(id, SEL);
-typedef void (*fn_void_t)(id, SEL);
-typedef void (*fn_void_id_t)(id, SEL, id);
-typedef id   (*fn_id_t)(id, SEL);
+typedef BOOL     (*fn_cls_bool_t)(id, SEL);
+typedef uint64_t (*fn_cls_u64_t)(id, SEL);
+typedef void     (*fn_void_t)(id, SEL);
+typedef void     (*fn_void_id_t)(id, SEL, id);
+typedef void     (*fn_void_u64_t)(id, SEL, uint64_t);
+typedef id       (*fn_id_t)(id, SEL);
 
 static fn_cls_bool_t g_orig_cls_heading_avail = NULL;
 static fn_cls_bool_t g_orig_inst_heading_avail = NULL;
@@ -1233,6 +1450,14 @@ static fn_void_t     g_orig_stop_heading = NULL;
 static fn_id_t       g_orig_get_heading = NULL;
 static fn_void_id_t  g_orig_on_client_heading = NULL;
 static fn_void_t     g_orig_dealloc = NULL;
+
+static fn_cls_bool_t g_orig_cm_avail = NULL;
+static fn_cls_u64_t  g_orig_cm_frames = NULL;
+static fn_void_t     g_orig_cm_start = NULL;
+static fn_void_u64_t g_orig_cm_start_ref = NULL;
+static fn_void_t     g_orig_cm_stop = NULL;
+static fn_id_t       g_orig_cm_dm = NULL;
+static fn_void_t     g_orig_cm_dealloc = NULL;
 
 static bool
 rw_sensors_available_on_device(void)
@@ -1259,6 +1484,11 @@ rw_active_mgr_count_locked(void)
 	unsigned n = 0u;
 	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
 		if (g_mgrs[i].mgr_key != 0u) {
+			n++;
+		}
+	}
+	for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
+		if (g_cm_mgrs[i].mgr_key != 0u && !g_cm_mgrs[i].native_seen) {
 			n++;
 		}
 	}
@@ -1482,6 +1712,34 @@ rw_mono_uptime_ms(void)
 	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
 }
 
+static bool
+rw_poll_imu_batch(int fd, unsigned long cmd, uint64_t *seq, bool is_mag)
+{
+	struct rw_loc_imu_batch batch;
+	bool got = false;
+
+	memset(&batch, 0, sizeof(batch));
+	batch.since_seq = *seq;
+	if (ioctl(fd, cmd, &batch) != 0 || batch.count == 0u) {
+		return false;
+	}
+	uint32_t cnt = (batch.count <= RW_LOC_IMU_BATCH_MAX) ? batch.count : RW_LOC_IMU_BATCH_MAX;
+	*seq = batch.since_seq;
+	os_unfair_lock_lock(&g_loc_lock);
+	for (uint32_t i = 0u; i < cnt; i++) {
+		const struct rw_loc_imu_sample *s = &batch.samples[i];
+		if (is_mag) {
+			if (rw_compass_update_mag_mut(&g_compass, s->v0, s->v1, s->v2, s->accuracy)) {
+				got = true;
+			}
+		} else {
+			rw_compass_update_accel_mg(&g_compass, s->v0, s->v1, s->v2);
+		}
+	}
+	os_unfair_lock_unlock(&g_loc_lock);
+	return got;
+}
+
 static void *
 rw_compass_reader_thread(void *arg)
 {
@@ -1490,13 +1748,21 @@ rw_compass_reader_thread(void *arg)
 	int32_t last_orient = RW_CL_ORIENT_PORTRAIT;
 	bool has_last_emit = false;
 	uint64_t last_emit_mono_ms = 0u;
-	bool dev_mag_seen = false;
+	bool mag_ctl_held = false;
+	uint64_t accel_seq = 0ULL;
+	uint64_t mag_seq = 0ULL;
 	char stats_buf[1280];
 
 	(void)arg;
 	pthread_setname_np("redwood compass");
 
 	fd = open(RW_LOC_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK);
+	if (fd >= 0) {
+		struct rw_loc_imu_ctl ctl = { .enable = 1u, .rate_hz = 50u };
+		if (ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl) == 0) {
+			mag_ctl_held = true;
+		}
+	}
 	gps_fd = open(RW_LOC_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK);
 
 	for (;;) {
@@ -1512,8 +1778,7 @@ rw_compass_reader_thread(void *arg)
 			struct rw_loc_gps_event gev;
 			uint64_t now_g_ms = rw_mono_uptime_ms();
 			for (int gburst = 0; gburst < 8; gburst++) {
-				ssize_t gnr = read(gps_fd, &gev, sizeof(gev));
-				if (gnr != (ssize_t)sizeof(gev)) {
+				if (read(gps_fd, &gev, sizeof(gev)) != (ssize_t)sizeof(gev)) {
 					break;
 				}
 				os_unfair_lock_lock(&g_loc_lock);
@@ -1526,49 +1791,12 @@ rw_compass_reader_thread(void *arg)
 		}
 
 		bool updated_mag = false;
-		if (fd >= 0) {
-			struct rw_loc_sensor_event ev;
-			for (int burst = 0; burst < 32; burst++) {
-				ssize_t nr = read(fd, &ev, sizeof(ev));
-				if (nr != (ssize_t)sizeof(ev)) {
-					break;
-				}
-				os_unfair_lock_lock(&g_loc_lock);
-				if (ev.type == RW_LOC_SENSOR_EVT_ACCEL) {
-					rw_compass_update_accel_mg(&g_compass, ev.v0, ev.v1, ev.v2);
-#if RW_LOC_HAS_EMBEDDED_EKF
-					if (g_fusion.ekf_enabled) {
-						(void)rw_loc_fusion_ingest_imu(&g_fusion,
-						    (double)ev.v0 * (RW_EKF_GRAVITY_MPS2 / 1000.0),
-						    (double)ev.v1 * (RW_EKF_GRAVITY_MPS2 / 1000.0),
-						    (double)ev.v2 * (RW_EKF_GRAVITY_MPS2 / 1000.0),
-						    false, 0.0, 0.0, 0.0, rw_mono_uptime_ms());
-					}
-#endif
-				} else if (ev.type == RW_LOC_SENSOR_EVT_ORIENTATION) {
-					uint32_t o = ev.flags & 0xFFu;
-					if (o >= 1u && o <= 4u) {
-						last_orient = (int32_t)o;
-					}
-					rw_compass_update_accel_mg(&g_compass, ev.v0, ev.v1, ev.v2);
-				} else if (ev.type == RW_LOC_SENSOR_EVT_MAG) {
-					dev_mag_seen = true;
-					if (rw_compass_update_mag_mut(&g_compass, ev.v0, ev.v1, ev.v2,
-					    (int32_t)(ev.flags & 0xFFu))) {
-						updated_mag = true;
-					}
-#if RW_LOC_HAS_EMBEDDED_EKF
-				} else if (ev.type == RW_EKF_SENSOR_EVT_BARO) {
-					(void)rw_loc_fusion_ingest_baro(&g_fusion, (double)ev.v0,
-					    rw_mono_uptime_ms());
-#endif
-				}
-				os_unfair_lock_unlock(&g_loc_lock);
-			}
-		}
-
-		/* Sysctl telemetry fallback if /dev/redwood-sensors is not streaming EVT_MAG */
-		if (!dev_mag_seen) {
+		/* Non-destructive sequence-ring ioctls: zero contention with backboardd's evt_ring read(). */
+		if (fd >= 0 && mag_ctl_held) {
+			(void)rw_poll_imu_batch(fd, RW_LOC_SNSIOC_G_ACCEL_BATCH, &accel_seq, false);
+			updated_mag = rw_poll_imu_batch(fd, RW_LOC_SNSIOC_G_MAG_BATCH, &mag_seq, true);
+		} else {
+			/* Sysctl telemetry fallback if running on an older kernel without SNSIOC_MAG_CTL */
 			size_t slen = sizeof(stats_buf) - 1u;
 			if (sysctlbyname("hw.nx789j_sensor_stats", stats_buf, &slen, NULL, 0) == 0 && slen > 0u) {
 				int32_t ax = 0, ay = 0, az = 0, mx = 0, my = 0, mz = 0, macc = 0;
@@ -1578,33 +1806,32 @@ rw_compass_reader_thread(void *arg)
 					rw_compass_update_accel_mg(&g_compass, ax, ay, az);
 				}
 				if (rw_parse_sensor_stats_mag(stats_buf, &mx, &my, &mz, &macc)) {
-					if (rw_compass_update_mag_mut(&g_compass, mx, my, mz, macc)) {
-						updated_mag = true;
-					}
+					updated_mag = rw_compass_update_mag_mut(&g_compass, mx, my, mz, macc);
 				}
 				os_unfair_lock_unlock(&g_loc_lock);
 			}
 		}
 
-		if (updated_mag) {
-			uint64_t now_mono_ms = rw_mono_uptime_ms();
-			if (rw_rate_limit_allow(&has_last_emit, &last_emit_mono_ms, now_mono_ms, 100ULL)) {
-				CFAbsoluteTime now_cf = CFAbsoluteTimeGetCurrent();
-				struct rw_cl_client_heading ch;
-				bool ok;
-				os_unfair_lock_lock(&g_loc_lock);
-				ok = rw_compass_compute_heading(&g_compass, last_orient, (double)now_cf, &ch);
-				os_unfair_lock_unlock(&g_loc_lock);
-				if (ok) {
-					rw_dispatch_heading_on_main(ch);
-				}
+		if (updated_mag &&
+		    rw_rate_limit_allow(&has_last_emit, &last_emit_mono_ms, rw_mono_uptime_ms(), 100ULL)) {
+			struct rw_cl_client_heading ch;
+			os_unfair_lock_lock(&g_loc_lock);
+			bool ok = rw_compass_compute_heading(&g_compass, last_orient,
+			    (double)CFAbsoluteTimeGetCurrent(), &ch);
+			os_unfair_lock_unlock(&g_loc_lock);
+			if (ok) {
+				rw_dispatch_heading_on_main(ch);
 			}
 		}
 
-		usleep(100000u); /* 10 Hz max cadence while active; exits atomically when active_cnt==0 */
+		usleep(50000u);
 	}
 
 	if (fd >= 0) {
+		if (mag_ctl_held) {
+			struct rw_loc_imu_ctl ctl = { .enable = 0u };
+			(void)ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl);
+		}
 		close(fd);
 	}
 	if (gps_fd >= 0) {
@@ -1629,6 +1856,36 @@ rw_inst_heading_available(id self, SEL cmd)
 		return YES;
 	}
 	return (g_heading_abi_ok && rw_sensors_available_on_device()) ? YES : NO;
+}
+
+static void
+rw_maybe_spawn_reader_thread(bool start_thread)
+{
+	if (!start_thread) {
+		return;
+	}
+	pthread_t th;
+	if (pthread_create(&th, NULL, rw_compass_reader_thread, NULL) == 0) {
+		pthread_detach(th);
+	} else {
+		os_unfair_lock_lock(&g_loc_lock);
+		g_reader_ctl.running = false;
+		os_unfair_lock_unlock(&g_loc_lock);
+	}
+}
+
+static void
+rw_cl_detach(id self)
+{
+	id old_h;
+
+	os_unfair_lock_lock(&g_loc_lock);
+	old_h = rw_remove_mgr_locked(self);
+	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
+	os_unfair_lock_unlock(&g_loc_lock);
+	if (old_h != nil) {
+		((void (*)(id, SEL))objc_msgSend)(old_h, sel_registerName("release"));
+	}
 }
 
 static void
@@ -1666,32 +1923,13 @@ rw_start_updating_heading(id self, SEL cmd)
 	}
 	start_thread = rw_reader_ctl_on_start(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
-
-	if (start_thread) {
-		pthread_t th;
-		if (pthread_create(&th, NULL, rw_compass_reader_thread, NULL) == 0) {
-			pthread_detach(th);
-		} else {
-			os_unfair_lock_lock(&g_loc_lock);
-			g_reader_ctl.running = false;
-			os_unfair_lock_unlock(&g_loc_lock);
-		}
-	}
+	rw_maybe_spawn_reader_thread(start_thread);
 }
 
 static void
 rw_stop_updating_heading(id self, SEL cmd)
 {
-	id old_h;
-
-	os_unfair_lock_lock(&g_loc_lock);
-	old_h = rw_remove_mgr_locked(self);
-	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
-	os_unfair_lock_unlock(&g_loc_lock);
-
-	if (old_h != nil) {
-		((void (*)(id, SEL))objc_msgSend)(old_h, sel_registerName("release"));
-	}
+	rw_cl_detach(self);
 	if (g_orig_stop_heading != NULL) {
 		g_orig_stop_heading(self, cmd);
 	}
@@ -1700,16 +1938,7 @@ rw_stop_updating_heading(id self, SEL cmd)
 static void
 rw_mgr_dealloc(id self, SEL cmd)
 {
-	id old_h;
-
-	os_unfair_lock_lock(&g_loc_lock);
-	old_h = rw_remove_mgr_locked(self);
-	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
-	os_unfair_lock_unlock(&g_loc_lock);
-
-	if (old_h != nil) {
-		((void (*)(id, SEL))objc_msgSend)(old_h, sel_registerName("release"));
-	}
+	rw_cl_detach(self);
 	if (g_orig_dealloc != NULL) {
 		g_orig_dealloc(self, cmd);
 	}
@@ -1756,6 +1985,20 @@ rw_on_client_event_heading(id self, SEL cmd, id evt)
 	}
 }
 
+static IMP
+rw_swizzle(Class cls, bool is_cls, const char *sel_name, IMP imp, int *cnt)
+{
+	SEL s = sel_registerName(sel_name);
+	Method m = is_cls ? class_getClassMethod(cls, s) : class_getInstanceMethod(cls, s);
+	if (m == NULL) {
+		return NULL;
+	}
+	if (cnt != NULL) {
+		(*cnt)++;
+	}
+	return method_setImplementation(m, imp);
+}
+
 static void
 rw_try_hook_corelocation(void)
 {
@@ -1776,43 +2019,230 @@ rw_try_hook_corelocation(void)
 	    rw_loc_verify_heading_type_encoding(method_getTypeEncoding(m_init_h));
 
 	int hooks = 0;
-	Method m;
-	if ((m = class_getClassMethod(clm, sel_registerName("headingAvailable"))) != NULL) {
-		g_orig_cls_heading_avail = (fn_cls_bool_t)method_setImplementation(m, (IMP)rw_cls_heading_available);
-		hooks++;
-	}
-	if ((m = class_getInstanceMethod(clm, sel_registerName("headingAvailable"))) != NULL) {
-		g_orig_inst_heading_avail = (fn_cls_bool_t)method_setImplementation(m, (IMP)rw_inst_heading_available);
-		hooks++;
-	}
-	if ((m = class_getInstanceMethod(clm, sel_registerName("startUpdatingHeading"))) != NULL) {
-		g_orig_start_heading = (fn_void_t)method_setImplementation(m, (IMP)rw_start_updating_heading);
-		hooks++;
-	}
-	if ((m = class_getInstanceMethod(clm, sel_registerName("stopUpdatingHeading"))) != NULL) {
-		g_orig_stop_heading = (fn_void_t)method_setImplementation(m, (IMP)rw_stop_updating_heading);
-		hooks++;
-	}
-	if ((m = class_getInstanceMethod(clm, sel_registerName("heading"))) != NULL) {
-		g_orig_get_heading = (fn_id_t)method_setImplementation(m, (IMP)rw_get_heading);
-		hooks++;
-	}
-	if ((m = class_getInstanceMethod(clm, sel_registerName("onClientEventHeading:"))) != NULL) {
-		g_orig_on_client_heading = (fn_void_id_t)method_setImplementation(m, (IMP)rw_on_client_event_heading);
-		hooks++;
-	}
-	if ((m = class_getInstanceMethod(clm, sel_registerName("dealloc"))) != NULL) {
-		g_orig_dealloc = (fn_void_t)method_setImplementation(m, (IMP)rw_mgr_dealloc);
-		hooks++;
-	}
+	g_orig_cls_heading_avail  = (fn_cls_bool_t)rw_swizzle(clm, true,  "headingAvailable",       (IMP)rw_cls_heading_available,  &hooks);
+	g_orig_inst_heading_avail = (fn_cls_bool_t)rw_swizzle(clm, false, "headingAvailable",       (IMP)rw_inst_heading_available, &hooks);
+	g_orig_start_heading      = (fn_void_t)    rw_swizzle(clm, false, "startUpdatingHeading",   (IMP)rw_start_updating_heading, &hooks);
+	g_orig_stop_heading       = (fn_void_t)    rw_swizzle(clm, false, "stopUpdatingHeading",    (IMP)rw_stop_updating_heading,  &hooks);
+	g_orig_get_heading        = (fn_id_t)      rw_swizzle(clm, false, "heading",                (IMP)rw_get_heading,            &hooks);
+	g_orig_on_client_heading  = (fn_void_id_t) rw_swizzle(clm, false, "onClientEventHeading:",  (IMP)rw_on_client_event_heading,&hooks);
+	g_orig_dealloc            = (fn_void_t)    rw_swizzle(clm, false, "dealloc",                (IMP)rw_mgr_dealloc,            &hooks);
 
-	rw_compass_init(&g_compass);
-	rw_loc_fusion_init(&g_fusion);
+	if (!g_state_inited) {
+		rw_compass_init(&g_compass);
+		rw_loc_fusion_init(&g_fusion);
+		g_state_inited = true;
+	}
 	g_cl_hooked = true;
 	os_unfair_lock_unlock(&g_loc_lock);
 
 	say("[redwood26-location] %s CoreLocation heading bridge armed (hooks=%d, abi88=%d)\n",
 	    getprogname() ? getprogname() : "?", hooks, g_heading_abi_ok ? 1 : 0);
+}
+
+/* ---- Native-yielding CMMotionManager DeviceMotion fallback (Compass / Maps / Weather) ---- */
+
+static void
+rw_cm_detach(id mgr)
+{
+	uintptr_t key = (uintptr_t)mgr;
+
+	os_unfair_lock_lock(&g_loc_lock);
+	for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
+		if (g_cm_mgrs[i].mgr_key == key && key != 0u) {
+			g_cm_mgrs[i].mgr_key = 0u;
+			g_cm_mgrs[i].ref_frame = 0u;
+			g_cm_mgrs[i].native_seen = false;
+			break;
+		}
+	}
+	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
+	os_unfair_lock_unlock(&g_loc_lock);
+}
+
+static void
+rw_cm_start_common(id self, uint64_t ref_frame)
+{
+	bool start_thread = false;
+	uintptr_t key = (uintptr_t)self;
+
+	if (!g_dm_abi_ok || self == nil) {
+		return;
+	}
+	os_unfair_lock_lock(&g_loc_lock);
+	int slot = -1;
+	for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
+		if (g_cm_mgrs[i].mgr_key == key) {
+			slot = (int)i;
+			break;
+		}
+		if (slot < 0 && g_cm_mgrs[i].mgr_key == 0u) {
+			slot = (int)i;
+		}
+	}
+	if (slot >= 0) {
+		g_cm_mgrs[slot].mgr_key = key;
+		g_cm_mgrs[slot].ref_frame = ref_frame;
+		g_cm_mgrs[slot].native_seen = false;
+	}
+	start_thread = rw_reader_ctl_on_start(&g_reader_ctl, rw_active_mgr_count_locked());
+	os_unfair_lock_unlock(&g_loc_lock);
+	rw_maybe_spawn_reader_thread(start_thread);
+}
+
+static BOOL
+rw_cm_is_dm_available(id self, SEL cmd)
+{
+	return (g_orig_cm_avail != NULL && g_orig_cm_avail(self, cmd)) ||
+	       (g_dm_abi_ok && rw_sensors_available_on_device());
+}
+
+static uint64_t
+rw_cm_avail_ref_frames(id self, SEL cmd)
+{
+	uint64_t orig = (g_orig_cm_frames != NULL) ? g_orig_cm_frames(self, cmd) : 0ULL;
+	return (g_dm_abi_ok && rw_sensors_available_on_device()) ? (orig | 0xFULL) : orig;
+}
+
+static void
+rw_cm_start_dm(id self, SEL cmd)
+{
+	if (g_orig_cm_start != NULL) {
+		g_orig_cm_start(self, cmd);
+	}
+	rw_cm_start_common(self, 4ULL);
+}
+
+static void
+rw_cm_start_dm_ref(id self, SEL cmd, uint64_t ref_frame)
+{
+	if (g_orig_cm_start_ref != NULL) {
+		g_orig_cm_start_ref(self, cmd, ref_frame);
+	}
+	rw_cm_start_common(self, ref_frame);
+}
+
+static void
+rw_cm_stop_dm(id self, SEL cmd)
+{
+	rw_cm_detach(self);
+	if (g_orig_cm_stop != NULL) {
+		g_orig_cm_stop(self, cmd);
+	}
+}
+
+static void
+rw_cm_dealloc(id self, SEL cmd)
+{
+	rw_cm_detach(self);
+	if (g_orig_cm_dealloc != NULL) {
+		g_orig_cm_dealloc(self, cmd);
+	}
+}
+
+static id
+rw_cm_get_device_motion(id self, SEL cmd)
+{
+	id native_dm = (g_orig_cm_dm != NULL) ? g_orig_cm_dm(self, cmd) : nil;
+	uintptr_t key = (uintptr_t)self;
+
+	if (native_dm != nil) {
+		double nh = ((double (*)(id, SEL))objc_msgSend)(native_dm, sel_registerName("heading"));
+		if (isfinite(nh) && nh >= 0.0) {
+			os_unfair_lock_lock(&g_loc_lock);
+			for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
+				if (g_cm_mgrs[i].mgr_key == key && key != 0u) {
+					g_cm_mgrs[i].native_seen = true;
+					break;
+				}
+			}
+			rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
+			os_unfair_lock_unlock(&g_loc_lock);
+			return native_dm;
+		}
+	}
+	if (!g_dm_abi_ok || self == nil) {
+		return native_dm;
+	}
+
+	bool active = false;
+	bool want_true = false;
+	struct rw_cm_device_motion_arg dm_arg;
+	struct rw_cm_device_motion_internal_arg dm_int;
+	bool ok = false;
+
+	os_unfair_lock_lock(&g_loc_lock);
+	for (unsigned i = 0u; i < RW_MAX_CM_MANAGERS; i++) {
+		if (g_cm_mgrs[i].mgr_key == key && key != 0u) {
+			active = true;
+			want_true = (g_cm_mgrs[i].ref_frame == 8ULL);
+			break;
+		}
+	}
+	if (active) {
+		ok = rw_compass_compute_device_motion(&g_compass, want_true, &dm_arg, &dm_int);
+	}
+	os_unfair_lock_unlock(&g_loc_lock);
+	if (!ok) {
+		return native_dm;
+	}
+
+	Class dm_cls = objc_getClass("CMDeviceMotion");
+	if (dm_cls == Nil) {
+		return native_dm;
+	}
+	id obj = ((id (*)(Class, SEL))objc_msgSend)(dm_cls, sel_registerName("alloc"));
+	if (obj == nil) {
+		return native_dm;
+	}
+	double ts_s = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+	obj = ((id (*)(id, SEL, struct rw_cm_device_motion_arg,
+	    struct rw_cm_device_motion_internal_arg, double))objc_msgSend)(
+	    obj, sel_registerName("initWithDeviceMotion:internal:timestamp:"), dm_arg, dm_int, ts_s);
+	if (obj == nil) {
+		return native_dm;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
+}
+
+static void
+rw_try_hook_coremotion(void)
+{
+	os_unfair_lock_lock(&g_loc_lock);
+	if (g_cm_hooked) {
+		os_unfair_lock_unlock(&g_loc_lock);
+		return;
+	}
+	Class cmm = objc_getClass("CMMotionManager");
+	Class cmdm = objc_getClass("CMDeviceMotion");
+	if (cmm == Nil || cmdm == Nil) {
+		os_unfair_lock_unlock(&g_loc_lock);
+		return;
+	}
+
+	Method m_init_dm = class_getInstanceMethod(cmdm,
+	    sel_registerName("initWithDeviceMotion:internal:timestamp:"));
+	g_dm_abi_ok = (m_init_dm != NULL) &&
+	    rw_loc_verify_dm_type_encoding(method_getTypeEncoding(m_init_dm));
+
+	int hooks = 0;
+	g_orig_cm_avail     = (fn_cls_bool_t)rw_swizzle(cmm, false, "isDeviceMotionAvailable",                      (IMP)rw_cm_is_dm_available, &hooks);
+	g_orig_cm_frames    = (fn_cls_u64_t) rw_swizzle(cmm, true,  "availableAttitudeReferenceFrames",             (IMP)rw_cm_avail_ref_frames,&hooks);
+	g_orig_cm_start     = (fn_void_t)    rw_swizzle(cmm, false, "startDeviceMotionUpdates",                     (IMP)rw_cm_start_dm,        &hooks);
+	g_orig_cm_start_ref = (fn_void_u64_t)rw_swizzle(cmm, false, "startDeviceMotionUpdatesUsingReferenceFrame:", (IMP)rw_cm_start_dm_ref,    &hooks);
+	g_orig_cm_stop      = (fn_void_t)    rw_swizzle(cmm, false, "stopDeviceMotionUpdates",                      (IMP)rw_cm_stop_dm,         &hooks);
+	g_orig_cm_dm        = (fn_id_t)      rw_swizzle(cmm, false, "deviceMotion",                                 (IMP)rw_cm_get_device_motion,&hooks);
+	g_orig_cm_dealloc   = (fn_void_t)    rw_swizzle(cmm, false, "dealloc",                                      (IMP)rw_cm_dealloc,         &hooks);
+
+	if (!g_state_inited) {
+		rw_compass_init(&g_compass);
+		rw_loc_fusion_init(&g_fusion);
+		g_state_inited = true;
+	}
+	g_cm_hooked = true;
+	os_unfair_lock_unlock(&g_loc_lock);
+
+	say("[redwood26-location] %s CoreMotion fallback armed (hooks=%d, dm_abi=%d)\n",
+	    getprogname() ? getprogname() : "?", hooks, g_dm_abi_ok ? 1 : 0);
 }
 
 static void
@@ -1822,6 +2252,9 @@ rw_location_add_image_cb(const struct mach_header *header, intptr_t slide)
 	(void)slide;
 	if (!g_cl_hooked) {
 		rw_try_hook_corelocation();
+	}
+	if (!g_cm_hooked) {
+		rw_try_hook_coremotion();
 	}
 }
 
@@ -1834,10 +2267,15 @@ rw_location26_init(void)
 		rw_locationd_init();
 	} else if (role == RW_LOC_ROLE_CLIENT_APP) {
 		rw_try_hook_corelocation();
-		if (!g_cl_hooked) {
+		rw_try_hook_coremotion();
+		if (!g_cl_hooked || !g_cm_hooked) {
 			_dyld_register_func_for_add_image(rw_location_add_image_cb);
 		}
 	}
 }
 
 #endif /* !RW_LOCATION_HOST_TEST */
+
+#if defined(__clang__) && !defined(RW_LOCATION_HOST_TEST)
+#pragma clang attribute pop
+#endif

@@ -1904,8 +1904,8 @@ OBJ  = BASE / "xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837"
 SNS_JSON = OBJ / "bsd/DEVELOPMENT/redwood_sensors.o.json"
 BL_JSON  = OBJ / "iokit/DEVELOPMENT/MiniAppleARMBacklight.cpo.json"
 MACH_K   = OBJ / "mach.development.bcm2837"
-LLVM_NM  = shutil.which("llvm-nm") or "/usr/local/bin/llvm-nm"
-OBJDUMP  = shutil.which("llvm-objdump") or "/usr/local/bin/llvm-objdump"
+LLVM_NM  = shutil.which("llvm-nm") or shutil.which("llvm-nm-18") or "/usr/local/bin/llvm-nm"
+OBJDUMP  = shutil.which("llvm-objdump") or shutil.which("llvm-objdump-18") or "/usr/local/bin/llvm-objdump"
 
 FP_RE = re.compile(r"\\t(?:fadd|fsub|fmul|fdiv|fmadd|fmsub|fnmadd|fnmsub|fcvt|scvtf|ucvtf|fcmp|fcmpe|fsqrt|fneg|fabs)\\b")
 

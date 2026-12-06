@@ -227,6 +227,72 @@ struct rw_gyro_batch {
 #define SNSIOC_GYRO_CTL                 _IOWR('S', 1, struct rw_gyro_ctl)
 #define SNSIOC_G_GYRO_BATCH             _IOWR('S', 2, struct rw_gyro_batch)
 
+/*
+ * On-demand Magnetometer (ak0991x) & High-Rate Accelerometer (CoreMotion / Compass / ARKit VIO)
+ * non-destructive sequence rings. Disjoint from legacy evt_ring so backboardd orientation reads
+ * are never flooded and idle / panel-dark power draw stays strictly zero.
+ */
+#define RW_MAG_RING_SIZE                64u     /* power of two (~0.6..6.4 s @ 10..100 Hz) */
+#define RW_MAG_BATCH_MAX                32u
+#define RW_SENSOR_MAG_HZ_MIN            5u
+#define RW_SENSOR_MAG_HZ_MAX            100u
+#define RW_SENSOR_MAG_HZ_DEFAULT        50u
+
+struct rw_mag_sample {
+	uint64_t timestamp_abs;                 /* mach_absolute_time() on SSC sample arrival */
+	int32_t  mx_mut;                        /* magnetic field X in milli-uT */
+	int32_t  my_mut;                        /* magnetic field Y in milli-uT */
+	int32_t  mz_mut;                        /* magnetic field Z in milli-uT */
+	int32_t  accuracy;                      /* SSC accuracy 0..3 */
+};
+
+struct rw_mag_ctl {
+	uint32_t enable;                        /* in: 0=release ref, 1=acquire ref, 2=update/keepalive */
+	uint32_t rate_hz;                       /* in: desired rate 5..100 Hz (0=default 50) */
+	uint32_t active_refs;                   /* out: active client reference count */
+	uint32_t applied_mhz;                   /* out: active SSC mag rate in milli-Hz */
+};
+
+struct rw_mag_batch {
+	uint64_t since_seq;                     /* in: last seen seq (0=latest); out: newest seq */
+	uint32_t count;                         /* out: valid samples copied (<= RW_MAG_BATCH_MAX) */
+	uint32_t dropped;                       /* out: ring overwrites / gap count */
+	struct rw_mag_sample samples[RW_MAG_BATCH_MAX];
+};
+
+#define RW_ACCEL_RING_SIZE              128u    /* power of two (~640 ms @ 200 Hz) */
+#define RW_ACCEL_BATCH_MAX              32u
+#define RW_SENSOR_ACCEL_HIGH_HZ_MIN     20u
+#define RW_SENSOR_ACCEL_HIGH_HZ_MAX     200u
+#define RW_SENSOR_ACCEL_HIGH_HZ_DEFAULT 100u
+
+struct rw_accel_sample {
+	uint64_t timestamp_abs;                 /* mach_absolute_time() on SSC sample arrival */
+	int32_t  ax_mg;                         /* acceleration X in milli-g (Android/QSH sign) */
+	int32_t  ay_mg;                         /* acceleration Y in milli-g */
+	int32_t  az_mg;                         /* acceleration Z in milli-g */
+	int32_t  accuracy;                      /* SSC accuracy 0..3 */
+};
+
+struct rw_accel_ctl {
+	uint32_t enable;                        /* in: 0=release ref, 1=acquire ref, 2=update/keepalive */
+	uint32_t rate_hz;                       /* in: desired rate 20..200 Hz (0=default 100) */
+	uint32_t active_refs;                   /* out: active client reference count */
+	uint32_t applied_mhz;                   /* out: active SSC accel rate in milli-Hz */
+};
+
+struct rw_accel_batch {
+	uint64_t since_seq;                     /* in: last seen seq (0=latest); out: newest seq */
+	uint32_t count;                         /* out: valid samples copied (<= RW_ACCEL_BATCH_MAX) */
+	uint32_t dropped;                       /* out: ring overwrites / gap count */
+	struct rw_accel_sample samples[RW_ACCEL_BATCH_MAX];
+};
+
+#define SNSIOC_MAG_CTL                  _IOWR('S', 3, struct rw_mag_ctl)
+#define SNSIOC_G_MAG_BATCH              _IOWR('S', 4, struct rw_mag_batch)
+#define SNSIOC_ACCEL_CTL                _IOWR('S', 5, struct rw_accel_ctl)
+#define SNSIOC_G_ACCEL_BATCH            _IOWR('S', 6, struct rw_accel_batch)
+
 /* ---- Decoded QMI & Protobuf structures (fixed size, zero heap) ---- */
 
 struct rw_ssc_suid {
@@ -359,7 +425,11 @@ void rw_ssc_apply_mount_matrix_mrad(const int32_t mat_q16[9],
          int32_t rx_mrad, int32_t ry_mrad, int32_t rz_mrad,
          int32_t *ox_mrad, int32_t *oy_mrad, int32_t *oz_mrad);
 uint32_t rw_ssc_pick_accel_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
+uint32_t rw_ssc_pick_accel_high_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
 uint32_t rw_ssc_pick_gyro_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
+uint32_t rw_ssc_pick_mag_rate_milli_hz(const struct rw_ssc_attr_info *attr, uint32_t target_hz);
+uint32_t rw_sensors_effective_accel_hz(uint32_t base_hz, uint32_t accel_client_refs, uint32_t accel_target_hz);
+uint32_t rw_sensors_effective_mag_hz(bool sysctl_mag_on, uint32_t mag_client_refs, uint32_t mag_target_hz);
 uint32_t rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
              bool user_override, uint32_t cur_mask);
 

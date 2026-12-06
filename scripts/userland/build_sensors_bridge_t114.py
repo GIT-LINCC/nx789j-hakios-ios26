@@ -191,6 +191,48 @@ rw_sensors_mg_to_apple_g(int32_t mg)
 	return -(double)mg / 1000.0;
 }
 
+/*
+ * Verified against 23G90 CoreMotion (0x19c63edfc) + ARKitCore ARIOMotionSensor (0x1c528c67c)
+ * and ARMotionSensor (0x1c52911e8): IOHIDEventCreateGyroEvent takes rad/s directly in the same
+ * right-handed device frame (+X right, +Y up, +Z out of screen).
+ */
+static inline double
+rw_sensors_mrad_to_apple_rad(int32_t mrad)
+{
+	return (double)mrad / 1000.0;
+}
+
+/*
+ * Verified against 23G90 CoreMotion CLMagnetometer/CLCompass6 (0x19c8625d0..0x19c8626a0):
+ * IOHIDEventCreateCompassEvent (kIOHIDEventTypeCompass=0x15) on {0xFF0C, 0x0004} takes uT.
+ */
+static inline double
+rw_sensors_mut_to_apple_ut(int32_t mut)
+{
+	return (double)mut / 1000.0;
+}
+
+/*
+ * Convert IOHID ReportInterval (microseconds) to bounded kernel sensor Hz.
+ * Returns 0 when interval_us == 0 (client stopped / idle -> zero ADSP power).
+ */
+static inline uint32_t
+rw_sensors_interval_us_to_hz(uint32_t interval_us, uint32_t min_hz, uint32_t max_hz)
+{
+	uint32_t hz;
+
+	if (interval_us == 0u) {
+		return 0u;
+	}
+	hz = (1000000u + (interval_us / 2u)) / interval_us;
+	if (hz < min_hz) {
+		hz = min_hz;
+	} else if (hz > max_hz) {
+		hz = max_hz;
+	}
+	return hz;
+}
+
 static inline const char *
 rw_sensors_orient_label(uint32_t orient)
 {
@@ -247,7 +289,50 @@ rw_bb_clamp_edr_headroom(float h)
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+/* Matches bsd/dev/redwood_sensors.h on-demand IMU ring ioctl ABI verbatim. */
+#define RW_IMU_BATCH_MAX                32u
+#define RW_IMU_ACCEL_HZ_MIN             20u
+#define RW_IMU_ACCEL_HZ_MAX             200u
+#define RW_IMU_GYRO_HZ_MIN              50u
+#define RW_IMU_GYRO_HZ_MAX              200u
+#define RW_IMU_MAG_HZ_MIN               10u
+#define RW_IMU_MAG_HZ_MAX               100u
+
+struct rw_imu_sample {
+	uint64_t timestamp_abs;
+	int32_t  v0;
+	int32_t  v1;
+	int32_t  v2;
+	int32_t  accuracy;
+};
+
+struct rw_imu_ctl {
+	uint32_t enable;
+	uint32_t rate_hz;
+	uint32_t active_refs;
+	uint32_t applied_mhz;
+};
+
+struct rw_imu_batch {
+	uint64_t since_seq;
+	uint32_t count;
+	uint32_t dropped;
+	struct rw_imu_sample samples[RW_IMU_BATCH_MAX];
+};
+
+_Static_assert(sizeof(struct rw_imu_sample) == 24u, "rw_imu_sample ABI must be 24 B");
+_Static_assert(sizeof(struct rw_imu_ctl) == 16u, "rw_imu_ctl ABI must be 16 B");
+_Static_assert(sizeof(struct rw_imu_batch) == 784u, "rw_imu_batch ABI must be 784 B");
+
+#define RW_SNSIOC_GYRO_CTL              _IOWR('S', 1, struct rw_imu_ctl)
+#define RW_SNSIOC_G_GYRO_BATCH          _IOWR('S', 2, struct rw_imu_batch)
+#define RW_SNSIOC_MAG_CTL               _IOWR('S', 3, struct rw_imu_ctl)
+#define RW_SNSIOC_G_MAG_BATCH           _IOWR('S', 4, struct rw_imu_batch)
+#define RW_SNSIOC_ACCEL_CTL             _IOWR('S', 5, struct rw_imu_ctl)
+#define RW_SNSIOC_G_ACCEL_BATCH         _IOWR('S', 6, struct rw_imu_batch)
 
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -274,7 +359,7 @@ typedef IOHIDServiceClientRef (*fn_vhid_create_t)(IOHIDEventSystemClientRef, CFD
 typedef Boolean (*fn_vhid_remove_t)(IOHIDServiceClientRef);
 typedef Boolean (*fn_vhid_dispatch_t)(IOHIDServiceClientRef, IOHIDEventRef);
 typedef IOHIDEventRef (*fn_ev_create_orient_usage_t)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
-typedef IOHIDEventRef (*fn_ev_create_accel_t)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+typedef IOHIDEventRef (*fn_ev_create_motion3_t)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 typedef void (*fn_ev_set_int_t)(IOHIDEventRef, uint32_t, CFIndex);
 
 struct rw_hid_api {
@@ -284,20 +369,42 @@ struct rw_hid_api {
 	fn_vhid_remove_t           vhid_remove;
 	fn_vhid_dispatch_t         vhid_dispatch;
 	fn_ev_create_orient_usage_t ev_orient_usage;
-	fn_ev_create_accel_t       ev_accel;
+	fn_ev_create_motion3_t     ev_accel;
+	fn_ev_create_motion3_t     ev_gyro;
+	fn_ev_create_motion3_t     ev_compass;
 	fn_ev_set_int_t            ev_set_int;
 };
 
+#define RW_VHID_SLOT_ACCEL              0u
+#define RW_VHID_SLOT_GYRO               1u
+#define RW_VHID_SLOT_MAG                2u
+#define RW_VHID_SLOT_COUNT              3u
+
 struct rw_vhid_svc_ctx {
 	CFMutableDictionaryRef properties;
-	volatile bool opened;
+	volatile bool          opened;
+	uint32_t               slot;
+	uint32_t               min_hz;
+	uint32_t               max_hz;
+	uint32_t               report_interval_us;
+	uint32_t               desired_hz;
+	bool                   reporting_enabled;
+	IOHIDServiceClientRef  svc;
 };
 
 #define RW_HID_CLIENT_SIMPLE            4
 #define RW_HID_CLIENT_RATE_CONTROLLED   3
 #define RW_HID_PAGE_APPLE_VENDOR        0xFF00
-#define RW_HID_USAGE_MOTION             0x0003  /* BKOrientationManager matcher 0x10009aca8 */
+#define RW_HID_PAGE_APPLE_SENSOR        0xFF0C  /* CLIoHidInterface {65292, 4} Magnetometer/Compass */
+#define RW_HID_USAGE_MOTION             0x0003  /* BKOrientationManager + CLIoHidInterface/ARIOMotionSensor Accel */
+#define RW_HID_USAGE_GYRO               0x0009  /* CLIoHidInterface + ARIOMotionSensor Gyro */
+#define RW_HID_USAGE_COMPASS            0x0004  /* CLIoHidInterface Compass/Magnetometer */
 #define RW_HID_FIELD_IS_BUILT_IN        0x0004u
+
+static pthread_mutex_t g_imu_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_imu_cond = PTHREAD_COND_INITIALIZER;
+static struct rw_vhid_svc_ctx g_vhid_ctxs[RW_VHID_SLOT_COUNT];
+static struct rw_hid_api g_hid_api;
 
 static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -349,15 +456,22 @@ static CFTypeRef
 rw_vhid_copy_property(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key)
 {
 	struct rw_vhid_svc_ctx *ctx = (struct rw_vhid_svc_ctx *)refcon;
-	CFTypeRef val;
+	CFTypeRef val = NULL;
 
 	(void)target;
 	(void)service;
-	if (ctx == NULL || ctx->properties == NULL || key == NULL) {
+	if (ctx == NULL || key == NULL) {
 		return NULL;
 	}
-	val = CFDictionaryGetValue(ctx->properties, key);
-	return val != NULL ? CFRetain(val) : NULL;
+	pthread_mutex_lock(&g_imu_lock);
+	if (ctx->properties != NULL) {
+		val = CFDictionaryGetValue(ctx->properties, key);
+		if (val != NULL) {
+			CFRetain(val);
+		}
+	}
+	pthread_mutex_unlock(&g_imu_lock);
+	return val;
 }
 
 static Boolean
@@ -365,15 +479,56 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
     CFStringRef key, CFTypeRef value)
 {
 	struct rw_vhid_svc_ctx *ctx = (struct rw_vhid_svc_ctx *)refcon;
+	bool notify_pump = false;
 
 	(void)target;
 	(void)service;
-	if (ctx != NULL && key != NULL && value != NULL &&
+	if (ctx == NULL || key == NULL) {
+		return true;
+	}
+	pthread_mutex_lock(&g_imu_lock);
+	if (ctx->properties != NULL) {
+		if (value != NULL) {
+			CFDictionarySetValue(ctx->properties, key, value);
+		} else {
+			CFDictionaryRemoveValue(ctx->properties, key);
+		}
+	}
+	if (value != NULL &&
 	    CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
 	    CFGetTypeID(value) == CFBooleanGetTypeID() &&
 	    CFBooleanGetValue((CFBooleanRef)value)) {
 		ctx->opened = true;
+	} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		int64_t num = 0;
+		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num)) {
+			if (CFEqual(key, CFSTR("ReportInterval")) ||
+			    CFEqual(key, CFSTR("ReportIntervalUS"))) {
+				uint32_t iv = (num <= 0) ? 0u :
+				    (num > 10000000LL ? 10000000u : (uint32_t)num);
+				uint32_t nhz = ctx->reporting_enabled ?
+				    rw_sensors_interval_us_to_hz(iv, ctx->min_hz, ctx->max_hz) : 0u;
+				ctx->report_interval_us = iv;
+				if (nhz != ctx->desired_hz) {
+					ctx->desired_hz = nhz;
+					notify_pump = true;
+				}
+			} else if (CFEqual(key, CFSTR("SensorPropertyReportingState"))) {
+				bool en = (num != 0);
+				uint32_t nhz = en ?
+				    rw_sensors_interval_us_to_hz(ctx->report_interval_us, ctx->min_hz, ctx->max_hz) : 0u;
+				ctx->reporting_enabled = en;
+				if (nhz != ctx->desired_hz) {
+					ctx->desired_hz = nhz;
+					notify_pump = true;
+				}
+			}
+		}
 	}
+	if (notify_pump) {
+		pthread_cond_signal(&g_imu_cond);
+	}
+	pthread_mutex_unlock(&g_imu_lock);
 	return true;
 }
 
@@ -394,7 +549,9 @@ rw_resolve_hid_api(struct rw_hid_api *api)
 	api->vhid_remove     = (fn_vhid_remove_t)dlsym(RTLD_DEFAULT, "IOHIDVirtualServiceClientRemove");
 	api->vhid_dispatch   = (fn_vhid_dispatch_t)dlsym(RTLD_DEFAULT, "IOHIDVirtualServiceClientDispatchEvent");
 	api->ev_orient_usage = (fn_ev_create_orient_usage_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDeviceOrientationEventWithUsage");
-	api->ev_accel        = (fn_ev_create_accel_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateAccelerometerEvent");
+	api->ev_accel        = (fn_ev_create_motion3_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateAccelerometerEvent");
+	api->ev_gyro         = (fn_ev_create_motion3_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateGyroEvent");
+	api->ev_compass      = (fn_ev_create_motion3_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateCompassEvent");
 	api->ev_set_int      = (fn_ev_set_int_t)dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
 }
 
@@ -404,30 +561,17 @@ rw_cf_int(int v)
 	return CFNumberCreate(NULL, kCFNumberIntType, &v);
 }
 
-static IOHIDServiceClientRef
-rw_create_motion_vhid_service(const struct rw_hid_api *api, IOHIDEventSystemClientRef *client_out)
+static CFMutableDictionaryRef
+rw_build_vhid_props(int page, int usage, CFStringRef product)
 {
-	static const int types[2] = { RW_HID_CLIENT_SIMPLE, RW_HID_CLIENT_RATE_CONTROLLED };
-	struct rw_vhid_svc_ctx *ctx;
 	CFMutableDictionaryRef props, pair;
 	CFNumberRef page_num, usage_num, zero_num;
 	CFArrayRef pairs;
-	IOHIDEventSystemClientRef client = NULL;
-	IOHIDServiceClientRef svc = NULL;
-	dispatch_queue_t q;
 
-	if (api->client_create == NULL || api->client_sched == NULL ||
-	    api->vhid_create == NULL || api->vhid_remove == NULL) {
-		return NULL;
-	}
-	ctx = (struct rw_vhid_svc_ctx *)calloc(1, sizeof(*ctx));
-	if (ctx == NULL) {
-		return NULL;
-	}
 	props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	pair = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	page_num = rw_cf_int(RW_HID_PAGE_APPLE_VENDOR);
-	usage_num = rw_cf_int(RW_HID_USAGE_MOTION);
+	page_num = rw_cf_int(page);
+	usage_num = rw_cf_int(usage);
 	zero_num = rw_cf_int(0);
 	if (props == NULL || pair == NULL || page_num == NULL || usage_num == NULL || zero_num == NULL) {
 		if (props != NULL) CFRelease(props);
@@ -435,7 +579,6 @@ rw_create_motion_vhid_service(const struct rw_hid_api *api, IOHIDEventSystemClie
 		if (page_num != NULL) CFRelease(page_num);
 		if (usage_num != NULL) CFRelease(usage_num);
 		if (zero_num != NULL) CFRelease(zero_num);
-		free(ctx);
 		return NULL;
 	}
 	CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_num);
@@ -453,51 +596,238 @@ rw_create_motion_vhid_service(const struct rw_hid_api *api, IOHIDEventSystemClie
 	CFDictionarySetValue(props, CFSTR("Built-In"), kCFBooleanTrue);
 	CFDictionarySetValue(props, CFSTR("Transport"), CFSTR("SSC"));
 	CFDictionarySetValue(props, CFSTR("Manufacturer"), CFSTR("redwood"));
-	CFDictionarySetValue(props, CFSTR("Product"), CFSTR("Redwood motion"));
+	CFDictionarySetValue(props, CFSTR("Product"), product);
 	CFDictionarySetValue(props, CFSTR("VendorID"), zero_num);
 	CFDictionarySetValue(props, CFSTR("ProductID"), zero_num);
+	CFDictionarySetValue(props, CFSTR("ReportInterval"), zero_num);
+	CFDictionarySetValue(props, CFSTR("BatchInterval"), zero_num);
 	CFRelease(pair);
 	CFRelease(page_num);
 	CFRelease(usage_num);
 	CFRelease(zero_num);
-	ctx->properties = props;
+	return props;
+}
 
+static IOHIDServiceClientRef
+rw_attach_one_vhid(const struct rw_hid_api *api, IOHIDEventSystemClientRef client,
+    struct rw_vhid_svc_ctx *ctx, int page, int usage, CFStringRef product,
+    uint32_t slot, uint32_t min_hz, uint32_t max_hz)
+{
+	CFMutableDictionaryRef props = rw_build_vhid_props(page, usage, product);
+	IOHIDServiceClientRef svc = NULL;
+
+	if (props == NULL) {
+		return NULL;
+	}
+	pthread_mutex_lock(&g_imu_lock);
+	ctx->properties = props;
+	ctx->opened = false;
+	ctx->slot = slot;
+	ctx->min_hz = min_hz;
+	ctx->max_hz = max_hz;
+	ctx->report_interval_us = 0u;
+	ctx->desired_hz = 0u;
+	ctx->reporting_enabled = true;
+	ctx->svc = NULL;
+	pthread_mutex_unlock(&g_imu_lock);
+
+	for (int attempt = 0; attempt < 8; attempt++) {
+		ctx->opened = false;
+		svc = api->vhid_create(client, props, &g_vhid_cbs, NULL, ctx);
+		if (svc == NULL) {
+			break;
+		}
+		for (int t = 0; t < 10 && !ctx->opened; t++) {
+			usleep(100000u);
+		}
+		if (ctx->opened) {
+			break;
+		}
+		(void)api->vhid_remove(svc);
+		CFRelease(svc);
+		svc = NULL;
+	}
+	if (svc != NULL) {
+		pthread_mutex_lock(&g_imu_lock);
+		ctx->svc = svc;
+		pthread_mutex_unlock(&g_imu_lock);
+	} else {
+		pthread_mutex_lock(&g_imu_lock);
+		ctx->properties = NULL;
+		pthread_mutex_unlock(&g_imu_lock);
+		CFRelease(props);
+	}
+	return svc;
+}
+
+static IOHIDEventSystemClientRef
+rw_create_sensor_vhid_services(const struct rw_hid_api *api)
+{
+	static const int types[2] = { RW_HID_CLIENT_SIMPLE, RW_HID_CLIENT_RATE_CONTROLLED };
+	IOHIDEventSystemClientRef client = NULL;
+	dispatch_queue_t q;
+
+	if (api->client_create == NULL || api->client_sched == NULL ||
+	    api->vhid_create == NULL || api->vhid_remove == NULL) {
+		return NULL;
+	}
 	q = dispatch_queue_create("redwood.sensors.hid", NULL);
-	for (unsigned ti = 0; ti < 2u && svc == NULL; ti++) {
+	for (unsigned ti = 0; ti < 2u; ti++) {
 		client = api->client_create(NULL, types[ti], NULL);
 		if (client == NULL) {
 			continue;
 		}
 		api->client_sched(client, q);
-		for (int attempt = 0; attempt < 8; attempt++) {
-			ctx->opened = false;
-			svc = api->vhid_create(client, props, &g_vhid_cbs, NULL, ctx);
-			if (svc == NULL) {
+		if (rw_attach_one_vhid(api, client, &g_vhid_ctxs[RW_VHID_SLOT_ACCEL],
+		    RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_MOTION, CFSTR("Redwood motion"),
+		    RW_VHID_SLOT_ACCEL, RW_IMU_ACCEL_HZ_MIN, RW_IMU_ACCEL_HZ_MAX) != NULL) {
+			break;
+		}
+		CFRelease(client);
+		client = NULL;
+	}
+	if (client == NULL) {
+		return NULL;
+	}
+	(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[RW_VHID_SLOT_GYRO],
+	    RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_GYRO, CFSTR("Redwood gyro"),
+	    RW_VHID_SLOT_GYRO, RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX);
+	(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[RW_VHID_SLOT_MAG],
+	    RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_COMPASS, CFSTR("Redwood compass"),
+	    RW_VHID_SLOT_MAG, RW_IMU_MAG_HZ_MIN, RW_IMU_MAG_HZ_MAX);
+	return client;
+}
+
+static void *
+rw_imu_pump_thread(void *arg)
+{
+	static const unsigned long kCtlCmd[RW_VHID_SLOT_COUNT] = {
+		RW_SNSIOC_ACCEL_CTL, RW_SNSIOC_GYRO_CTL, RW_SNSIOC_MAG_CTL
+	};
+	static const unsigned long kBatchCmd[RW_VHID_SLOT_COUNT] = {
+		RW_SNSIOC_G_ACCEL_BATCH, RW_SNSIOC_G_GYRO_BATCH, RW_SNSIOC_G_MAG_BATCH
+	};
+	uint32_t active_hz[RW_VHID_SLOT_COUNT] = { 0u, 0u, 0u };
+	uint64_t since_seq[RW_VHID_SLOT_COUNT] = { 0ULL, 0ULL, 0ULL };
+	int fd = -1;
+
+	(void)arg;
+	pthread_setname_np("redwood imu");
+	fd = open(RW_SENSORS_DEVICE_PATH, O_RDONLY);
+	if (fd < 0) {
+		return NULL;
+	}
+
+	for (;;) {
+		uint32_t want_hz[RW_VHID_SLOT_COUNT];
+		IOHIDServiceClientRef svcs[RW_VHID_SLOT_COUNT];
+		bool any_active = false;
+
+		pthread_mutex_lock(&g_imu_lock);
+		for (;;) {
+			bool busy = false;
+			for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
+				want_hz[i] = g_vhid_ctxs[i].desired_hz;
+				svcs[i] = g_vhid_ctxs[i].svc;
+				if (want_hz[i] != 0u || active_hz[i] != 0u) {
+					busy = true;
+				}
+			}
+			if (busy) {
 				break;
 			}
-			for (int t = 0; t < 10 && !ctx->opened; t++) {
-				usleep(100000u);
-			}
-			if (ctx->opened) {
-				break;
-			}
-			(void)api->vhid_remove(svc);
-			CFRelease(svc);
-			svc = NULL;
+			pthread_cond_wait(&g_imu_cond, &g_imu_lock);
 		}
-		if (svc == NULL) {
-			CFRelease(client);
-			client = NULL;
+		pthread_mutex_unlock(&g_imu_lock);
+
+		bool ctl_failed = false;
+		for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
+			if (want_hz[i] != active_hz[i]) {
+				struct rw_imu_ctl ctl;
+				uint32_t prev_hz = active_hz[i];
+				memset(&ctl, 0, sizeof(ctl));
+				if (want_hz[i] == 0u) {
+					ctl.enable = 0u;
+					ctl.rate_hz = 0u;
+					(void)ioctl(fd, kCtlCmd[i], &ctl);
+					active_hz[i] = 0u;
+					since_seq[i] = 0ULL;
+				} else {
+					ctl.enable = (active_hz[i] == 0u) ? 1u : 2u;
+					ctl.rate_hz = want_hz[i];
+					if (ioctl(fd, kCtlCmd[i], &ctl) == 0) {
+						active_hz[i] = want_hz[i];
+					} else {
+						ctl_failed = true;
+					}
+				}
+				if (active_hz[i] != prev_hz) {
+					say("[redwood26-sensors] imu slot=%u hz=%u->%u\n",
+					    i, prev_hz, active_hz[i]);
+				}
+			}
+			if (active_hz[i] != 0u) {
+				any_active = true;
+			}
 		}
+
+		if (!any_active) {
+			if (ctl_failed) {
+				usleep(200000u);
+			}
+			continue;
+		}
+
+		for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
+			struct rw_imu_batch batch;
+			fn_ev_create_motion3_t mk = (i == RW_VHID_SLOT_ACCEL) ? g_hid_api.ev_accel :
+			    (i == RW_VHID_SLOT_GYRO) ? g_hid_api.ev_gyro : g_hid_api.ev_compass;
+			if (active_hz[i] == 0u || svcs[i] == NULL || mk == NULL ||
+			    g_hid_api.vhid_dispatch == NULL) {
+				continue;
+			}
+			memset(&batch, 0, sizeof(batch));
+			batch.since_seq = since_seq[i];
+			if (ioctl(fd, kBatchCmd[i], &batch) != 0) {
+				continue;
+			}
+			since_seq[i] = batch.since_seq;
+			if (batch.count > RW_IMU_BATCH_MAX) {
+				batch.count = RW_IMU_BATCH_MAX;
+			}
+			for (uint32_t k = 0u; k < batch.count; k++) {
+				const struct rw_imu_sample *s = &batch.samples[k];
+				uint64_t ts = s->timestamp_abs ? s->timestamp_abs : mach_absolute_time();
+				double x, y, z;
+				IOHIDEventRef hev;
+
+				if (i == RW_VHID_SLOT_ACCEL) {
+					x = rw_sensors_mg_to_apple_g(s->v0);
+					y = rw_sensors_mg_to_apple_g(s->v1);
+					z = rw_sensors_mg_to_apple_g(s->v2);
+				} else if (i == RW_VHID_SLOT_GYRO) {
+					x = rw_sensors_mrad_to_apple_rad(s->v0);
+					y = rw_sensors_mrad_to_apple_rad(s->v1);
+					z = rw_sensors_mrad_to_apple_rad(s->v2);
+				} else {
+					x = rw_sensors_mut_to_apple_ut(s->v0);
+					y = rw_sensors_mut_to_apple_ut(s->v1);
+					z = rw_sensors_mut_to_apple_ut(s->v2);
+				}
+				hev = mk(NULL, ts, x, y, z, 0u);
+				if (hev != NULL) {
+					if (g_hid_api.ev_set_int != NULL) {
+						g_hid_api.ev_set_int(hev, RW_HID_FIELD_IS_BUILT_IN, 1);
+					}
+					(void)g_hid_api.vhid_dispatch(svcs[i], hev);
+					CFRelease(hev);
+				}
+			}
+		}
+		usleep(10000u);
 	}
-	if (svc != NULL && client_out != NULL) {
-		*client_out = client;
-	}
-	if (svc == NULL) {
-		CFRelease(props);
-		free(ctx);
-	}
-	return svc;
+	close(fd);
+	return NULL;
 }
 
 static id
@@ -530,7 +860,6 @@ rw_read_notify_state(int *tok, const char *name)
 static void *
 rw_sensors_bridge_thread(void *arg)
 {
-	struct rw_hid_api api;
 	IOHIDEventSystemClientRef hid_client = NULL;
 	IOHIDServiceClientRef motion_svc = NULL;
 	SEL s_system = sel_registerName("system");
@@ -540,6 +869,7 @@ rw_sensors_bridge_thread(void *arg)
 	int eff_tok = NOTIFY_TOKEN_INVALID;
 	unsigned orient_sent = 0u;
 	id hid_iface = nil;
+	pthread_t imu_thr;
 
 	(void)arg;
 	pthread_setname_np("redwood sensors");
@@ -567,10 +897,16 @@ rw_sensors_bridge_thread(void *arg)
 		}
 	}
 
-	rw_resolve_hid_api(&api);
-	motion_svc = rw_create_motion_vhid_service(&api, &hid_client);
-	say("[redwood26-sensors] ready: dev=%d bkhid=%p vhid=%p\n",
-	    fd, (void *)hid_iface, (void *)motion_svc);
+	rw_resolve_hid_api(&g_hid_api);
+	hid_client = rw_create_sensor_vhid_services(&g_hid_api);
+	motion_svc = g_vhid_ctxs[RW_VHID_SLOT_ACCEL].svc;
+	if (hid_client != NULL && pthread_create(&imu_thr, NULL, rw_imu_pump_thread, NULL) == 0) {
+		pthread_detach(imu_thr);
+	}
+	say("[redwood26-sensors] ready: dev=%d bkhid=%p vhid=(a=%p g=%p m=%p)\n",
+	    fd, (void *)hid_iface, (void *)g_vhid_ctxs[RW_VHID_SLOT_ACCEL].svc,
+	    (void *)g_vhid_ctxs[RW_VHID_SLOT_GYRO].svc,
+	    (void *)g_vhid_ctxs[RW_VHID_SLOT_MAG].svc);
 	(void)hid_client;
 
 	for (;;) {
@@ -611,15 +947,15 @@ rw_sensors_bridge_thread(void *arg)
 				((void (*)(id, SEL, id, long long))objc_msgSend)(
 				    hid_iface, s_recv_orient, sys, (long long)orient);
 				via = "BKHIDSystemInterface";
-			} else if (motion_svc != NULL && api.ev_orient_usage != NULL && api.vhid_dispatch != NULL) {
+			} else if (motion_svc != NULL && g_hid_api.ev_orient_usage != NULL && g_hid_api.vhid_dispatch != NULL) {
 				uint32_t usage = rw_sensors_orient_to_hid_usage(orient);
 				uint64_t ts = ev.timestamp_abs ? ev.timestamp_abs : mach_absolute_time();
-				IOHIDEventRef hev = api.ev_orient_usage(NULL, ts, usage, 0u);
+				IOHIDEventRef hev = g_hid_api.ev_orient_usage(NULL, ts, usage, 0u);
 				if (hev != NULL) {
-					if (api.ev_set_int != NULL) {
-						api.ev_set_int(hev, RW_HID_FIELD_IS_BUILT_IN, 1);
+					if (g_hid_api.ev_set_int != NULL) {
+						g_hid_api.ev_set_int(hev, RW_HID_FIELD_IS_BUILT_IN, 1);
 					}
-					(void)api.vhid_dispatch(motion_svc, hev);
+					(void)g_hid_api.vhid_dispatch(motion_svc, hev);
 					CFRelease(hev);
 					via = "IOHIDVirtualService";
 				}
@@ -636,17 +972,17 @@ rw_sensors_bridge_thread(void *arg)
 				    via, (unsigned long long)raw_st, (unsigned long long)eff_st, orient_sent);
 			}
 		} else if (ev.type == RW_SENSOR_EVT_ACCEL) {
-			if (motion_svc != NULL && api.ev_accel != NULL && api.vhid_dispatch != NULL) {
+			if (motion_svc != NULL && g_hid_api.ev_accel != NULL && g_hid_api.vhid_dispatch != NULL) {
 				uint64_t ts = ev.timestamp_abs ? ev.timestamp_abs : mach_absolute_time();
-				IOHIDEventRef aev = api.ev_accel(NULL, ts,
+				IOHIDEventRef aev = g_hid_api.ev_accel(NULL, ts,
 				    rw_sensors_mg_to_apple_g(ev.v0),
 				    rw_sensors_mg_to_apple_g(ev.v1),
 				    rw_sensors_mg_to_apple_g(ev.v2), 0u);
 				if (aev != NULL) {
-					if (api.ev_set_int != NULL) {
-						api.ev_set_int(aev, RW_HID_FIELD_IS_BUILT_IN, 1);
+					if (g_hid_api.ev_set_int != NULL) {
+						g_hid_api.ev_set_int(aev, RW_HID_FIELD_IS_BUILT_IN, 1);
 					}
-					(void)api.vhid_dispatch(motion_svc, aev);
+					(void)g_hid_api.vhid_dispatch(motion_svc, aev);
 					CFRelease(aev);
 				}
 			}
@@ -1226,7 +1562,7 @@ def main() -> int:
             "xnu-clang", "-arch", "arm64e",
             "-isysroot", str(IOS_SDK),
             "-miphoneos-version-min=17.0",
-            "-Os", "-fblocks", "-dynamiclib",
+            "-Oz", "-fblocks", "-dynamiclib",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
             "-install_name", "/redwood/lib/libredwood26_sensors.dylib",
             "-framework", "CoreFoundation",
@@ -1235,6 +1571,7 @@ def main() -> int:
             str(src_c),
         ])
 
+    run(["strip", "-x", str(out_dylib)])
     run(["codesign", "-f", "-s", "-", str(out_dylib)])
     run(["codesign", "-v", str(out_dylib)])
     os.chmod(out_dylib, 0o755)
@@ -1261,6 +1598,11 @@ def main() -> int:
         "IOHIDVirtualServiceClientCreateWithCallbacks",
         "IOHIDEventCreateDeviceOrientationEventWithUsage",
         "IOHIDEventCreateAccelerometerEvent",
+        "IOHIDEventCreateGyroEvent",
+        "IOHIDEventCreateCompassEvent",
+        "Redwood gyro",
+        "Redwood compass",
+        "ReportInterval",
         "com.apple.backboardd.rawOrientation",
         "com.apple.backboardd.orientation",
         "SBTraitsEmbeddedDisplayPipelineManager",
