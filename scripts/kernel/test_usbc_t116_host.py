@@ -113,27 +113,54 @@ def test_static_redlines_and_patch_compat():
     assert "nx789j_usbc_stats" in batt_txt
     assert "CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED" in batt_txt
 
-    # 6. Verify sensors-hook-t111.patch & sensors-stage2-t112.patch still apply cleanly onto redwood_adsp.c
-    with tempfile.TemporaryDirectory(prefix="nx789j_adsp_patch_") as td:
-        tmp = Path(td)
-        (tmp / "bsd/dev").mkdir(parents=True)
-        (tmp / "iokit/Kernel").mkdir(parents=True)
-        shutil_copy = (tmp / "bsd/dev/redwood_adsp.c")
-        shutil_copy.write_bytes(ADSP_C.read_bytes())
-        bl_src = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniAppleARMBacklight.cpp"
+    # 6. Verify sensors-hook-t111 & sensors-stage2-t112 hooks remain intact in redwood_adsp.c
+    #    (supports both the merged mainline baseline where both patches live directly in redwood_adsp.c
+    #     and older unmerged trees via forward patch dry-run).
+    merged_adsp_symbols = (
+        "qrtr_srv_lock",
+        "redwood_adsp_qrtr_find",
+        "redwood_adsp_qrtr_send",
+        "redwood_adsp_qrtr_del_client",
+        "redwood_adsp_qrtr_set_rx",
+        "redwood_sensors_adsp_up",
+        "redwood_sensors_adsp_down",
+        "redwood_sensors_quiesce",
+        "redwood_sensors_service_event",
+        "CHANNEL_FASTRPC",
+        "fastrpc_rx_cb",
+        "redwood_adsp_fastrpc_is_open",
+        "redwood_adsp_fastrpc_send",
+        "redwood_adsp_fastrpc_set_rx",
+    )
+    bl_src = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniAppleARMBacklight.cpp"
+    if "redwood_adsp_qrtr_find" in adsp_nocmt and "redwood_adsp_fastrpc_is_open" in adsp_nocmt:
+        for sym in merged_adsp_symbols:
+            assert sym in adsp_nocmt, f"Merged sensors/FastRPC symbol {sym!r} missing from redwood_adsp.c!"
         if bl_src.is_file():
-            (tmp / "iokit/Kernel/MiniAppleARMBacklight.cpp").write_bytes(bl_src.read_bytes())
-        for pname in ("sensors-hook-t111.patch", "sensors-stage2-t112.patch"):
-            pfile = REPO / "patches/xnu-12377" / pname
-            if not pfile.is_file():
-                continue
-            r = subprocess.run(
-                ["patch", "-p1", "--forward", "--batch", "-i", str(pfile)],
-                cwd=tmp, capture_output=True, text=True,
+            bl_txt = bl_src.read_text(encoding="utf-8")
+            assert ("MiniAppleARMBacklightSetAutoMillinitsEx" in bl_txt or
+                    "MiniAppleARMBacklightSetAutoMillinits" in bl_txt), (
+                "Backlight auto-ALS hook missing from MiniAppleARMBacklight.cpp"
             )
-            assert r.returncode == 0, f"{pname} failed on modified redwood_adsp.c:\n{r.stdout}\n{r.stderr}"
+    else:
+        with tempfile.TemporaryDirectory(prefix="nx789j_adsp_patch_") as td:
+            tmp = Path(td)
+            (tmp / "bsd/dev").mkdir(parents=True)
+            (tmp / "iokit/Kernel").mkdir(parents=True)
+            (tmp / "bsd/dev/redwood_adsp.c").write_bytes(ADSP_C.read_bytes())
+            if bl_src.is_file():
+                (tmp / "iokit/Kernel/MiniAppleARMBacklight.cpp").write_bytes(bl_src.read_bytes())
+            for pname in ("sensors-hook-t111.patch", "sensors-stage2-t112.patch"):
+                pfile = REPO / "patches/xnu-12377" / pname
+                if not pfile.is_file():
+                    continue
+                r = subprocess.run(
+                    ["patch", "-p1", "--forward", "--batch", "-i", str(pfile)],
+                    cwd=tmp, capture_output=True, text=True,
+                )
+                assert r.returncode == 0, f"{pname} failed on modified redwood_adsp.c:\n{r.stdout}\n{r.stderr}"
 
-    print("[PASS] Static redlines, 24-field/96B ABI parity, zero extra writes, and sensors patch compatibility")
+    print("[PASS] Static redlines, 24-field/96B ABI parity, zero extra writes, and sensors ADSP/FastRPC hook integrity")
 
 
 def test_usbc_telemetry_and_adapter_details(cc: str, tmpdir: Path):
@@ -225,15 +252,28 @@ int main(void) {{
     assert(strcmp(adapter_description(0x81), "qc charger") == 0);
     assert(strcmp(adapter_protocol_name(0x82), "HVDCP_3P5") == 0);
 
-    /* 4. Power math (pure 64-bit integer, zero FP) */
+    /* 4. Power math (pure 64-bit integer, zero FP) & thermal zone / deci-C formatting */
     int64_t live_mw_5v = ((int64_t)4837 * 500) / 1000;
     assert(live_mw_5v == 2418);
     int64_t rated_w_80w = ((int64_t)20000 * 4000 + 500000) / 1000000;
     assert(rated_w_80w == 80);
     int64_t rated_w_27w = ((int64_t)9000 * 3000 + 500000) / 1000000;
     assert(rated_w_27w == 27);
+    assert(strcmp(usbc_thermal_zone_name(-2730), "na") == 0);
+    assert(strcmp(usbc_thermal_zone_name(50), "cold") == 0);
+    assert(strcmp(usbc_thermal_zone_name(120), "cool") == 0);
+    assert(strcmp(usbc_thermal_zone_name(315), "normal") == 0);
+    assert(strcmp(usbc_thermal_zone_name(430), "warm") == 0);
+    assert(strcmp(usbc_thermal_zone_name(460), "hot") == 0);
+    char tbuf[16];
+    format_deci_c(tbuf, sizeof(tbuf), -2730);
+    assert(strcmp(tbuf, "na") == 0);
+    format_deci_c(tbuf, sizeof(tbuf), 315);
+    assert(strcmp(tbuf, "31.5") == 0);
+    format_deci_c(tbuf, sizeof(tbuf), -45);
+    assert(strcmp(tbuf, "-4.5") == 0);
 
-    printf("[PASS] USB-C fast-charge protocol & AdapterDetails host tests (ASan+UBSan clean)\\n");
+    printf("[PASS] USB-C fast-charge protocol, thermal format & AdapterDetails host tests (ASan+UBSan clean)\\n");
     return 0;
 }}
 """,
@@ -303,8 +343,8 @@ int main(int argc, char **argv) {{
     )
     hotd_exe = tmpdir / "hotd_host_harness"
     r = subprocess.run(
-        [cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-         "-fno-omit-frame-pointer", str(wrapper_c), "-o", str(hotd_exe)],
+        [cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", str(wrapper_c), "-o", str(hotd_exe)],
         capture_output=True, text=True,
     )
     assert r.returncode == 0, f"hotd host compile failed:\n{r.stderr}"

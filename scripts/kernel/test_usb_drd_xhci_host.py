@@ -1520,6 +1520,218 @@ test_wave7_usb2_lpm_telemetry_and_c_to_py_contract(void)
 	printf("[PASS] Wave-7/8 usb2_lpm telemetry & verbatim 6-step C->Python sysctl contract verified\n");
 }
 
+/* ==== Wave-10: 50,000-Step Deterministic DRD / xHCI / Thermal ASan+UBSan Fuzz ==== */
+
+static uint64_t
+fuzz_next_u64(uint64_t *st)
+{
+	uint64_t x = *st;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	*st = x;
+	return x;
+}
+
+static void
+test_wave10_50k_drd_xhci_thermal_fuzz(void)
+{
+	uint64_t rng = 0x584e3738394a5730ULL;
+
+	/* Part A: 20,000 steps DRP (DEVICE<->HOST<->AUTO) + UCSI/AltMode + LPM=0 + COM6/COM7 invariants */
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x33313930u;
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY;
+	md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID;
+	struct rwdrd_ops dops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx dctx;
+	rwdrd_ctx_init(&dctx, &dops);
+	uint32_t drp_switches = 0u, drp_rollbacks = 0u, ucsi_pkts = 0u;
+	for (uint32_t step = 0u; step < 20000u; step++) {
+		uint64_t r = fuzz_next_u64(&rng);
+		uint32_t act = (uint32_t)(r % 7u);
+		if (act == 0u) {
+			/* Randomly toggle policy between DEVICE / HOST / AUTO with rogue ENBLSLPM & start_host faults */
+			enum rwdrd_role pol = (enum rwdrd_role)((r >> 8) % 3u);
+			md.fail_start_host = ((r >> 16) & 7u) == 0u;
+			md.dwc3_gsnpsid = (((r >> 20) & 31u) == 0u) ? 0xffffffffu : 0x33313930u;
+			if (((r >> 25) & 3u) == 0u) md.dwc3_gusb2 |= RWDRD_GUSB2_ENBLSLPM;
+			enum rwdrd_role prev_role = dctx.current_role;
+			uint32_t prev_rb = dctx.rollbacks;
+			(void)rwdrd_set_policy(&dctx, pol);
+			if (dctx.current_role != prev_role || dctx.rollbacks > prev_rb) {
+				if (dctx.current_role != prev_role) drp_switches++;
+				assert((md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+			}
+			if (dctx.rollbacks > prev_rb) drp_rollbacks++;
+			md.fail_start_host = false;
+			md.dwc3_gsnpsid = 0x33313930u;
+			md.dwc3_gusb2 &= ~RWDRD_GUSB2_ENBLSLPM;
+		} else if (act == 1u) {
+			dctx.battmgr_scope = (int)((r >> 8) % 3u);
+			dctx.battmgr_online = (int)((r >> 12) & 1u);
+			md.gpio61 = (uint32_t)((r >> 13) & 1u);
+			enum rwdrd_role prev_role = dctx.current_role;
+			(void)rwdrd_eval_auto_role(&dctx);
+			if (dctx.current_role != prev_role) {
+				drp_switches++;
+				assert((md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+			}
+		} else if (act == 2u) {
+			/* Feed random UCSI / AltMode PMIC-GLink frames (including truncated lengths) */
+			uint8_t pkt[72];
+			uint32_t plen = (uint32_t)((r >> 8) % sizeof(pkt));
+			for (uint32_t j = 0u; j < plen; j++) pkt[j] = (uint8_t)(fuzz_next_u64(&rng) & 0xffu);
+			if (plen >= 12u) {
+				uint16_t owner = ((r >> 16) & 1u) ? 32779u : 32782u;
+				pkt[0] = (uint8_t)(owner & 0xffu); pkt[1] = (uint8_t)(owner >> 8);
+				pkt[4] = (uint8_t)(((r >> 18) & 1u) ? 1u : 2u);
+				pkt[8] = (owner == 32779u)
+				    ? (uint8_t)(((r >> 20) & 1u) ? RWDRD_UCSI_NOTIFY_IND : RWDRD_UCSI_READ_BUF_REQ)
+				    : 0x10u;
+			}
+			rwdrd_pmic_glink_rx(&dctx, pkt, plen);
+			ucsi_pkts++;
+		} else if (act == 3u) {
+			/* Strictly read-only battmgr PD telemetry update (0 PMIC writes) */
+			int32_t on = (int32_t)((r >> 8) & 1u);
+			int32_t mv = on ? (5000 + (int32_t)((r >> 10) % 16000u)) : 0;
+			int32_t ma = on ? (500 + (int32_t)((r >> 24) % 4500u)) : 0;
+			rwpd_ingest_battmgr(&dctx, on, on ? 8 : 0, on ? 6 : 0, on ? 5 : 0,
+			    mv, ma, 21000, 5000, 4400, 300 + (int32_t)((r >> 36) % 150u), 2, 1);
+		} else if (act == 4u) {
+			/* Always verify SPMI forbidden PPIDs remain hard-denied */
+			uint16_t bad_ppid = ((r >> 8) & 1u) ? 0x1eeu : 0x726u;
+			assert(!rwdrd_spmi_reg_allowed(bad_ppid, (uint8_t)(r >> 16)));
+		} else if (act == 5u) {
+			/* Return to safe DEVICE role & verify COM6/COM7 + USB2 LPM=0 */
+			assert(rwdrd_switch_role(&dctx, RWDRD_ROLE_DEVICE) == 0);
+			assert((md.dwc3_gusb2 & RWDRD_GUSB2_ENBLSLPM) == 0u);
+		} else {
+			/* Format telemetry strings under churn */
+			struct rwdrd_status st;
+			rwdrd_snapshot_status(&dctx, &st);
+			char buf[384];
+			assert(rwdrd_format_drd_stats(&st, rwdrd_read_usb2_lpm(&dctx), 0u, 0u, buf, sizeof(buf)) > 0);
+			assert(rwpd_format_stats(&dctx.pd, buf, sizeof(buf)) > 0);
+		}
+		/* Hard invariants on EVERY step */
+		assert(dctx.pd.pmic_writes == 0u);
+		if (dctx.current_role == RWDRD_ROLE_DEVICE) {
+			assert(!md.dev_suspended && !md.host_running);
+		} else {
+			assert(dctx.current_role == RWDRD_ROLE_HOST && md.dev_suspended && md.host_running);
+		}
+	}
+	assert(rwdrd_switch_role(&dctx, RWDRD_ROLE_DEVICE) == 0);
+	assert(drp_switches > 500u && drp_rollbacks > 50u && ucsi_pkts > 2000u);
+
+	/* Part B: 15,000 steps xHCI TRB ring wrap + random HID/UAC2/MBR/GPT parser fuzz */
+	struct mock_xhci mx;
+	memset(&mx, 0, sizeof(mx));
+	mx.regs[RXHCI_CAP_CAPLENGTH / 4u] = (0x0110u << 16) | 0x20u;
+	mx.regs[RXHCI_CAP_HCSPARAMS1 / 4u] = (2u << 24) | (3u << 8) | 32u;
+	mx.regs[RXHCI_CAP_HCSPARAMS2 / 4u] = (4u << 27);
+	mx.regs[RXHCI_CAP_HCCPARAMS1 / 4u] = (1u << 0) | (1u << 2);
+	mx.regs[RXHCI_CAP_DBOFF / 4u] = 0x0480u;
+	mx.regs[RXHCI_CAP_RTSOFF / 4u] = 0x0440u;
+	mx.regs[(0x20u + RXHCI_OP_USBSTS) / 4u] = RXHCI_STS_HCH;
+	mx.regs[(0x20u + RXHCI_OP_PAGESIZE) / 4u] = 1u;
+	uint8_t *arena = NULL;
+	assert(posix_memalign((void **)&arena, 4096u, RXHCI_DMA_BYTES) == 0);
+	mx.dma_cpu = arena;
+	mx.dma_addr = 0x92000000ULL;
+	struct rxhci_ops xops = {
+		.cookie = &mx, .read32 = mx_rd32, .write32 = mx_wr32,
+		.delay_us = mx_delay, .barrier = mx_barrier, .dma_sync = mx_sync,
+	};
+	struct rxhci_state xhc;
+	assert(rxhci_init(&xhc, &xops, arena, mx.dma_addr, RXHCI_DMA_BYTES) == 0);
+	uint32_t noop_ok = 0u;
+	for (uint32_t step = 0u; step < 15000u; step++) {
+		uint64_t r = fuzz_next_u64(&rng);
+		uint32_t kind = (uint32_t)(r % 4u);
+		if (kind == 0u) {
+			/* >3,700 consecutive No-Op TRBs -> >58 full Link TRB ring wraps & cycle flips! */
+			assert(rxhci_noop_selftest(&xhc) == 0);
+			noop_ok++;
+		} else if (kind == 1u) {
+			uint8_t rbuf[96];
+			uint32_t rlen = (uint32_t)((r >> 8) % sizeof(rbuf));
+			for (uint32_t j = 0u; j < rlen; j++) rbuf[j] = (uint8_t)(fuzz_next_u64(&rng) & 0xffu);
+			struct rxhci_usb_dev_info info;
+			memset(&info, 0, sizeof(info));
+			rxhci_parse_config_descriptors(rbuf, rlen, &info);
+		} else if (kind == 2u) {
+			uint8_t hbuf[64];
+			uint32_t hlen = (uint32_t)((r >> 8) % sizeof(hbuf));
+			for (uint32_t j = 0u; j < hlen; j++) hbuf[j] = (uint8_t)(fuzz_next_u64(&rng) & 0xffu);
+			struct qusb_hid_dev hd;
+			memset(&hd, 0, sizeof(hd));
+			(void)qusb_hid_parse_report_desc(&hd, hbuf, hlen);
+			struct qusb_gamepad_state gp;
+			(void)qusb_hid_decode_gamepad(&hd, hbuf, hlen, &gp);
+		} else {
+			uint8_t sbuf[512];
+			memset(sbuf, 0, sizeof(sbuf));
+			uint32_t fill = (uint32_t)((r >> 8) % 64u);
+			for (uint32_t j = 0u; j < fill; j++) sbuf[j] = (uint8_t)(fuzz_next_u64(&rng) & 0xffu);
+			if ((r >> 16) & 1u) { sbuf[510] = 0x55u; sbuf[511] = 0xaau; }
+			struct qusb_msc_partition parts[4];
+			uint8_t pcnt = 0u;
+			(void)qusb_msc_parse_mbr(sbuf, sizeof(sbuf), parts, 4u, &pcnt);
+			assert(pcnt <= 4u);
+		}
+		assert(mx.hilo_violations == 0u);
+	}
+	assert(noop_ok > 3000u && xhc.noop_passed == noop_ok);
+	assert(rxhci_halt(&xhc) == 0);
+	free(arena);
+
+	/* Part C: 15,000 steps 6-tier Fast-Charge Thermal Policy hysteresis fuzz (0 PMIC writes!) */
+	static const uint32_t stock_caps[6] = { 13000u, 6000u, 4000u, 2000u, 1000u, 300u };
+	struct rwpd_thermal_policy tp;
+	memset(&tp, 0, sizeof(tp));
+	uint32_t prev_trans = 0u;
+	for (uint32_t step = 0u; step < 15000u; step++) {
+		uint64_t r = fuzz_next_u64(&rng);
+		int32_t temp_dc = -50 + (int32_t)(r % 600u); /* -5.0 C .. +54.9 C */
+		int32_t health = (((r >> 12) % 32u) == 0u) ? 2 : 1;
+		bool dark = ((r >> 18) & 1u) != 0u;
+		bool chg = ((r >> 19) & 1u) != 0u;
+		int32_t icl = 500 + (int32_t)((r >> 20) % 5000u);
+		int32_t live = (int32_t)((r >> 34) % 5500u);
+		rwpd_eval_thermal_policy(&tp, temp_dc, health, dark, chg, 5000, icl, live);
+		assert(tp.pmic_writes == 0u);
+		assert(tp.level <= RWPD_THERM_CRITICAL);
+		assert(tp.target_fcc_ma == stock_caps[tp.level]);
+		assert(tp.transitions >= prev_trans);
+		prev_trans = tp.transitions;
+		if (health == 2 || temp_dc < 50) {
+			assert(tp.level == RWPD_THERM_CRITICAL && tp.target_fcc_ma == 300u);
+		}
+		if ((step & 255u) == 0u) {
+			char tbuf[256];
+			assert(rwpd_format_thermal_policy(&tp, tbuf, sizeof(tbuf)) > 0);
+			assert(strstr(tbuf, "pmic_wr=0") != NULL);
+		}
+	}
+	printf("[PASS] Wave-10 50,000-step deterministic fuzz (20k DRP/UCSI [%u sw/%u rb] + 15k xHCI [%u noop] + 15k thermal) ASan+UBSan clean\n",
+	    drp_switches, drp_rollbacks, noop_ok);
+}
+
 int main(void)
 {
 	test_xhci_full_stack();
@@ -1531,6 +1743,7 @@ int main(void)
 	test_xhci_wave6_4tb_composite_dac_and_recovery();
 	test_fast_charge_thermal_policy_hysteresis();
 	test_wave7_usb2_lpm_telemetry_and_c_to_py_contract();
+	test_wave10_50k_drd_xhci_thermal_fuzz();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -1539,14 +1752,14 @@ int main(void)
 
 def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     verify_py = REPO / "scripts/kernel/verify_usb_nfc_live.py"
-    # 1. Single-shot offline fixtures (12/12 + 17 readonly-guard checks)
+    # 1. Single-shot offline fixtures (14/14 incl. live NX789J v58w6 calibration + 17 readonly-guard checks)
     r_fix = subprocess.run(
         [sys.executable, str(verify_py), "--offline-fixture", "all"],
         capture_output=True, text=True, check=True,
     )
     j_fix = json.loads(r_fix.stdout)
     assert j_fix["schema"] == "nx789j.usbnfc.verify.v1" and j_fix["readonly"] is True
-    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 12
+    assert j_fix["verdict"] == "PASS" and j_fix["fixtures_passed"] == j_fix["fixtures_total"] == 14
 
     # 2. Multi-sample series offline fixtures (8/8 + 17 readonly-guard checks)
     r_sfix = subprocess.run(
@@ -1608,7 +1821,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     html_txt = html_raw.decode("utf-8")
     md_txt = md_raw.decode("utf-8")
     assert "<svg " in html_txt and "<polyline " in html_txt and "nx789j.usbnfc.series.v1" in html_txt
-    assert "http://" not in html_txt.replace("http://www.w3.org/2000/svg", "") and "https://" not in html_txt
+    assert "http://" not in html_txt and "https://" not in html_txt
     assert "## Soak Summary" in md_txt and "## Sample Timeline" in md_txt
 
     # Verify strict html.escape XSS immunity via direct render_report_html check
@@ -1627,17 +1840,19 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     cmd_log = tmpdir / "mock_hot_cmds.txt"
     ndjson_out = tmpdir / "com7_archive.ndjson"
     mock_hot.write_text(
-        "import sys, pathlib\n"
-        "cmd = sys.argv[-1]\n"
-        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as f: f.write(cmd + '\\n')\n"
+        "import sys\n"
+        "assert len(sys.argv) == 5 and sys.argv[1] == '--port' and sys.argv[3] == 'sysctl', sys.argv\n"
+        "key = sys.argv[4]\n"
+        "assert '=' not in key and key.startswith('hw.nx789j_'), key\n"
+        f"with open({str(cmd_log)!r}, 'a', encoding='utf-8') as f: f.write('sysctl ' + key + '\\n')\n"
         "M = {\n"
-        "  'hw.nx789j_nfc_probe': 'sda=1 scl=1 ven=0 clkreq=0 irq=0 egpio=0x1f sn300_ack=0 st21_ack=0 hint=none i2c_wr=0',\n"
-        "  'hw.nx789j_usb_drd_stats': 'role=device policy=0 cc=1 gpio61=0 scope=1 dev_susp=0 host=0 rptr=0 sw_host=0 sw_dev=0 rollbacks=0 ucsi_ntf=0 alt_ntf=0 svid=0x0 dp_pin=0x0 hpd=0 xhci_noop=0 xhci_ports=0 usb2_lpm=0 err=0',\n"
-        "  'hw.nx789j_usb_pd_stats': 'online=0 proto=NONE pps=0 epr=0 live_mv=0 live_ma=0 live_mw=0 neg_mv=0 neg_ma=0 neg_mw=0 max_mv=0 max_ma=0 max_w=0 icl_ma=0 pdo_pos=0 src_pdos=0 pps_pdos=0 cc=open temp_dc=-2730 rdo=0x0 pmic_wr=0',\n"
-        "  'hw.nx789j_chg_thermal': 'level=0(normal) batt_c=29.5 health=1 dark=0 chg=0 cap_ma=13000 icl_ma=0 live_ma=0 adsp_throt=0 over_ma=0 trans=0 pmic_wr=0',\n"
+        "  'hw.nx789j_nfc_probe': 'sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0',\n"
+        "  'hw.nx789j_usb_drd_stats': 'role=device policy=0 cc=2 gpio61=1 scope=1 dev_susp=0 host=0 rptr=0 sw_host=0 sw_dev=0 rollbacks=0 ucsi_ntf=0 alt_ntf=0 svid=0x0 dp_pin=0x0 hpd=0 xhci_noop=0 xhci_ports=0 usb2_lpm=0 err=0',\n"
+        "  'hw.nx789j_usb_pd_stats': 'online=1 proto=SDP pps=0 epr=0 live_mv=5000 live_ma=494 live_mw=2470 neg_mv=5000 neg_ma=500 neg_mw=2500 max_mv=5000 max_ma=500 max_w=3 icl_ma=500 pdo_pos=1 src_pdos=1 pps_pdos=0 cc=CC2 temp_dc=400 rdo=0x0 pmic_wr=0',\n"
+        "  'hw.nx789j_chg_thermal': 'level=2(warm) batt_c=40.0 health=1 dark=1 chg=1 cap_ma=4000 icl_ma=500 live_ma=494 adsp_throt=1 over_ma=0 trans=2 pmic_wr=0',\n"
         "  'hw.nx789j_nfc_stats': 'chip=none addr=0x0 pwr=0 nci=0 poll=0 ver=0x0 mfr=0x0 max_ctrl=0 irq=0 clkreq=0 feat=0x0 tx=0 rx=0 i2c_err=0 tags=0 err=0',\n"
         "}\n"
-        "print(M[cmd.split()[-1]])\n",
+        "print('status=0: ' + M[key] + '\\x00')\n",
         encoding="utf-8",
     )
     r_c7 = subprocess.run(
@@ -1648,7 +1863,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     j_c7 = json.loads(r_c7.stdout)
     assert j_c7["schema"] == "nx789j.usbnfc.series.v1" and j_c7["verdict"] == "PASS" and j_c7["summary"]["samples"] == 3
     ran_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
-    assert len(ran_cmds) == 15 and all(c.startswith("sysctl -n hw.nx789j_") for c in ran_cmds)
+    assert len(ran_cmds) == 15 and all(c.startswith("sysctl hw.nx789j_") and "=" not in c for c in ran_cmds)
     nd_lines = ndjson_out.read_text(encoding="utf-8").splitlines()
     assert len(nd_lines) == 3 and b"\r" not in ndjson_out.read_bytes()
     # Replay archived NDJSON via --series-file
@@ -1704,7 +1919,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     assert b"\r" not in ch_raw and b"\r" not in cm_raw
     ch_txt, cm_txt = ch_raw.decode("utf-8"), cm_raw.decode("utf-8")
     assert "nx789j.usbnfc.serial.v1" in ch_txt and "PRESERVED" in ch_txt
-    assert "http://" not in ch_txt.replace("http://www.w3.org/2000/svg", "") and "https://" not in ch_txt
+    assert "http://" not in ch_txt and "https://" not in ch_txt
     assert "## COM6 Boot-Log Audit Summary" in cm_txt
 
     # Faulty COM6 log with boot probe -> FAIL unless --allow-boot-probe is explicitly passed
@@ -1744,10 +1959,80 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     j_rf = json.loads(r_rf.stdout)
     assert "SERIAL_ZERO_USB2_LPM" in j_rf["failed_codes"] and "SERIAL_ZERO_FORBIDDEN_PMIC" in j_rf["failed_codes"]
 
+    # 7. Wave-10: Cross-wave readonly --compare BASE CUR & --offline-fixture diff-all
+    r_dfix = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "diff-all"],
+        capture_output=True, text=True, check=True,
+    )
+    j_dfix = json.loads(r_dfix.stdout)
+    assert j_dfix["schema"] == "nx789j.usbnfc.diff.v1" and j_dfix["readonly"] is True
+    assert j_dfix["verdict"] == "PASS" and j_dfix["fixtures_passed"] == j_dfix["fixtures_total"] == 4
+
+    base_j = tmpdir / "base_series.json"
+    cur_same_j = tmpdir / "cur_same_series.json"
+    cur_imp_j = tmpdir / "cur_imp_series.json"
+    cur_reg_j = tmpdir / "cur_reg_series.json"
+    diff_html = tmpdir / "diff_report.html"
+    diff_md = tmpdir / "diff_report.md"
+    base_j.write_text(json.dumps(j_ser, indent=2), encoding="utf-8")
+    cur_same_j.write_text(json.dumps(j_ser, indent=2), encoding="utf-8")
+
+    # 7a. Unchanged -> rc=0, status=UNCHANGED
+    r_cmp0 = subprocess.run(
+        [sys.executable, str(verify_py), "--compare", str(base_j), str(cur_same_j)],
+        capture_output=True, text=True, check=True,
+    )
+    j_cmp0 = json.loads(r_cmp0.stdout)
+    assert j_cmp0["schema"] == "nx789j.usbnfc.diff.v1" and j_cmp0["readonly"] is True
+    assert j_cmp0["status"] == "UNCHANGED" and j_cmp0["verdict"] == "PASS" and j_cmp0["regression_count"] == 0
+
+    # 7b. Improved thermal headroom (max level 3->2, min cap 2000->4000) -> rc=0, status=IMPROVED
+    j_imp = json.loads(json.dumps(j_ser))
+    j_imp["summary"]["thermal_level_max"] = 2
+    j_imp["summary"]["cap_ma_min"] = 4000
+    cur_imp_j.write_text(json.dumps(j_imp, indent=2), encoding="utf-8")
+    r_cmp_imp = subprocess.run(
+        [sys.executable, str(verify_py), "--compare", str(base_j), str(cur_imp_j)],
+        capture_output=True, text=True, check=True,
+    )
+    j_cmp_imp = json.loads(r_cmp_imp.stdout)
+    assert j_cmp_imp["status"] == "IMPROVED" and j_cmp_imp["verdict"] == "PASS" and j_cmp_imp["improvement_count"] >= 2
+
+    # 7c. Regressed (usb2_lpm=1, pmic_wr=1, com6 drop, thermal L4, +4C rise) -> rc=2, status=REGRESSED + HTML/MD
+    j_reg = json.loads(json.dumps(j_ser))
+    j_reg["verdict"] = "FAIL"
+    j_reg["failed_codes"] = ["SERIES_SUSTAINED_USB2_LPM_ZERO"]
+    j_reg["summary"]["max_usb2_lpm"] = 1
+    j_reg["summary"]["max_pmic_wr"] = 1
+    j_reg["summary"]["com6_com7_intact"] = False
+    j_reg["summary"]["thermal_level_max"] = 4
+    j_reg["summary"]["cap_ma_min"] = 1000
+    j_reg["summary"]["batt_c_max"] = float(j_ser["summary"]["batt_c_max"]) + 4.5
+    cur_reg_j.write_text(json.dumps(j_reg, indent=2), encoding="utf-8")
+    r_cmp_reg = subprocess.run(
+        [sys.executable, str(verify_py), "--compare", str(base_j), str(cur_reg_j),
+         "--report-html", str(diff_html), "--report-md", str(diff_md)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r_cmp_reg.returncode == 2
+    j_cmp_reg = json.loads(r_cmp_reg.stdout)
+    assert j_cmp_reg["status"] == "REGRESSED" and j_cmp_reg["verdict"] == "FAIL"
+    for req_code in ("VERDICT_REGRESSION", "USB2_LPM_REGRESSION", "PMIC_WRITE_REGRESSION",
+                     "COM6_COM7_DROP_REGRESSION", "THERMAL_TIER_REGRESSION",
+                     "THERMAL_CAP_REGRESSION", "BATT_TEMP_RISE_REGRESSION"):
+        assert req_code in j_cmp_reg["failed_codes"], f"Missing diff regression {req_code}: {j_cmp_reg['failed_codes']}"
+    dh_raw, dm_raw = diff_html.read_bytes(), diff_md.read_bytes()
+    assert b"\r" not in dh_raw and b"\r" not in dm_raw
+    dh_txt, dm_txt = dh_raw.decode("utf-8"), dm_raw.decode("utf-8")
+    assert "nx789j.usbnfc.diff.v1" in dh_txt and "Cross-Wave Metric Comparison" in dh_txt and "USB2_LPM_REGRESSION" in dh_txt
+    assert "http://" not in dh_txt and "https://" not in dh_txt
+    assert "## Cross-Wave Regression Diff Summary" in dm_txt and "## Regressions" in dm_txt
+
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-9 E2E: 12/12 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-10 E2E: 14/14 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
-        f"6-step C->Py + COM6 replay + HTML/MD XSS + mock --com7-series PASS"
+        f"4/4 diff ({j_dfix['assertions_total']}) + --compare (UNCHANGED/IMPROVED/REGRESSED rc=2) + "
+        f"6-step C->Py + COM6 replay + HTML/MD XSS PASS"
     )
 
 
@@ -1772,8 +2057,11 @@ def main() -> int:
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run_c = subprocess.run([str(exe)], env=env, capture_output=True, text=True, check=True)
+        run_c = subprocess.run([str(exe)], env=env, capture_output=True, text=True, check=False)
         sys.stdout.write(run_c.stdout)
+        if run_c.returncode != 0:
+            sys.stderr.write(run_c.stderr)
+            raise subprocess.CalledProcessError(run_c.returncode, run_c.args, run_c.stdout, run_c.stderr)
         test_verify_usb_nfc_live_e2e(run_c.stdout, tmp)
     return 0
 

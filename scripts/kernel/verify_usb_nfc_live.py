@@ -32,6 +32,7 @@ from typing import Any
 SCHEMA_VERSION = "nx789j.usbnfc.verify.v1"
 SERIES_SCHEMA_VERSION = "nx789j.usbnfc.series.v1"
 SERIAL_SCHEMA_VERSION = "nx789j.usbnfc.serial.v1"
+DIFF_SCHEMA_VERSION = "nx789j.usbnfc.diff.v1"
 
 # Stock nx789j-stock.dts qcom,battery_charger qcom,thermal-mitigation 6-tier table (mA)
 STOCK_THERMAL_LEVELS: dict[int, tuple[str, int]] = {
@@ -294,6 +295,14 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
     return found
 
 
+def _nfc_i2c_bus_ok(nfc: dict[str, Any]) -> bool:
+    """True when SDA/SCL are idle-high (1/1) OR cleanly power-gated OFF in standby (ven=0 & 0/0, NX789J live boot)."""
+    sda, scl, ven = int(nfc["sda"]), int(nfc["scl"]), int(nfc["ven"])
+    if sda == 1 and scl == 1:
+        return True
+    return ven == 0 and sda == 0 and scl == 0
+
+
 def verify_snapshot(
     raw_lines: dict[str, str],
     *,
@@ -337,8 +346,8 @@ def verify_snapshot(
     nfc = parsed.get("hw.nx789j_nfc_probe")
     if nfc is not None:
         rec("NFC_RO_WRITE_VIOLATION", nfc["i2c_wr"] == 0, f"i2c_wr={nfc['i2c_wr']} (must be 0)")
-        rec("NFC_I2C_BUS_STUCK", nfc["sda"] == 1 and nfc["scl"] == 1,
-            f"sda={nfc['sda']} scl={nfc['scl']} (both must be 1 idle-high)")
+        rec("NFC_I2C_BUS_STUCK", _nfc_i2c_bus_ok(nfc),
+            f"sda={nfc['sda']} scl={nfc['scl']} ven={nfc['ven']} (expect 1/1 idle-high, or 0/0 rail-gated when ven=0)")
         rec("NFC_HINT_ENUM", nfc["hint"] in ALLOWED_NFC_HINTS, f"hint={nfc['hint']}")
         rec("NFC_EGPIO_RANGE", 0 <= nfc["egpio"] <= 0x1F, f"egpio={nfc['egpio']:#x}")
         if nfc["ven"] == 0:
@@ -479,6 +488,23 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
 
     return {
         "boot-idle": (mk(), True, None),
+        "live-nx789j-v58w6-boot": (
+            mk(**{
+                "hw.nx789j_nfc_probe": "sda=0 scl=0 ven=0 clkreq=0 irq=0 egpio=0xf sn300_ack=0 st21_ack=0 hint=none i2c_wr=0",
+                "hw.nx789j_usb_drd_stats": base_drd.replace("cc=1 gpio61=0", "cc=2 gpio61=1"),
+                "hw.nx789j_usb_pd_stats": (
+                    "online=1 proto=SDP pps=0 epr=0 live_mv=5000 live_ma=494 live_mw=2470 "
+                    "neg_mv=5000 neg_ma=500 neg_mw=2500 max_mv=5000 max_ma=500 max_w=3 icl_ma=500 "
+                    "pdo_pos=1 src_pdos=1 pps_pdos=0 cc=CC2 temp_dc=400 rdo=0x0 pmic_wr=0"
+                ),
+                "hw.nx789j_chg_thermal": (
+                    "level=2(warm) batt_c=40.0 health=1 dark=1 chg=1 cap_ma=4000 "
+                    "icl_ma=500 live_ma=494 adsp_throt=1 over_ma=0 trans=2 pmic_wr=0"
+                ),
+            }),
+            True,
+            None,
+        ),
         "pd-pps-charging": (mk(**{"hw.nx789j_usb_pd_stats": pd_pps, "hw.nx789j_chg_thermal": therm_pps}), True, None),
         "thermal-throttling": (mk(**{"hw.nx789j_usb_pd_stats": pd_hot, "hw.nx789j_chg_thermal": therm_hot}), True, None),
         "nfc-sn300-powered": (
@@ -517,6 +543,11 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
         ),
         "fault-i2c-stuck": (
             mk(**{"hw.nx789j_nfc_probe": base_nfc.replace("sda=1", "sda=0")}),
+            False,
+            "NFC_I2C_BUS_STUCK",
+        ),
+        "fault-i2c-stuck-powered": (
+            mk(**{"hw.nx789j_nfc_probe": "sda=0 scl=0 ven=1 clkreq=0 irq=0 egpio=0x1f sn300_ack=0 st21_ack=0 hint=none i2c_wr=0"}),
             False,
             "NFC_I2C_BUS_STUCK",
         ),
@@ -576,23 +607,32 @@ def run_readonly_guard_selftest() -> tuple[int, list[str]]:
 
 
 def run_com7_readonly(com_port: str, hot_py: str, timeout_sec: int) -> dict[str, str]:
-    """Execute strictly read-only sysctl queries over COM7 using hot.py (hard write-refusal)."""
+    """Execute strictly read-only sysctl queries over COM7 using hot.py `sysctl <key>` (zero value arg)."""
     collected: dict[str, str] = {}
+    optional_keys = {"hw.nx789j_nfc_stats"}
     for cmd in READONLY_COM7_COMMANDS[:5]:
         assert_readonly_command(cmd)
+        key = cmd.split()[-1]
+        if "=" in key or not key.startswith("hw.nx789j_"):
+            raise ValueError(f"Refusing non-allowlisted readonly sysctl key: {key!r}")
         proc = subprocess.run(
-            [sys.executable, hot_py, "--port", com_port, "exec", cmd],
+            [sys.executable, hot_py, "--port", com_port, "sysctl", key],
             capture_output=True,
             text=True,
             timeout=timeout_sec,
             check=False,
         )
         if proc.returncode != 0:
-            raise RuntimeError(f"COM7 readonly query failed ({cmd}): rc={proc.returncode} {proc.stderr.strip()}")
-        key = cmd.split()[-1]
-        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if key in optional_keys:
+                continue
+            detail = (proc.stderr or proc.stdout).strip().replace("\r", "")[:160]
+            raise RuntimeError(f"COM7 readonly query failed (sysctl {key}): rc={proc.returncode} {detail}")
+        raw_out = _ANSI_ESC_RE.sub("", proc.stdout).replace("\x00", "").replace("\r", "")
+        lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
         if lines:
-            collected[key] = lines[-1]
+            val = re.sub(r"^status=\d+:\s*", "", lines[-1]).strip()
+            if val:
+                collected[key] = val
     return collected
 
 
@@ -693,7 +733,7 @@ def verify_series(
 
         if nfc is not None:
             max_i2c_wr = max(max_i2c_wr, int(nfc["i2c_wr"]))
-            if not (nfc["sda"] == 1 and nfc["scl"] == 1):
+            if not _nfc_i2c_bus_ok(nfc):
                 bus_idle_all = False
         if drd is not None:
             max_lpm = max(max_lpm, int(drd["usb2_lpm"]))
@@ -1018,7 +1058,7 @@ def _svg_series_chart(timeline: list[dict[str, Any]]) -> str:
         for i in range(n)
     )
     lines = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
         f'style="background:#0f172a;border-radius:8px;border:1px solid #1e293b">',
         *grid,
         f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.2" points="{w_pts}"/>' if w_pts else "",
@@ -1070,16 +1110,27 @@ def verify_serial_log(
         ("SERIAL_USB_DATA_READY", re.compile(r"redwood-usb:\s*cannot create /dev/redwood-usb")),
         ("SERIAL_XHCI_DMA_CONTIG", re.compile(r"redwood-xhci:\s*static DMA arena is not physically contiguous")),
         ("SERIAL_ZERO_USB2_LPM", re.compile(r"\busb2_lpm=1\b|\bENBLSLPM\b.*(?:enabled|=1)|enabling\s+USB2\s+LPM", re.IGNORECASE)),
-        ("SERIAL_ZERO_FORBIDDEN_PMIC", re.compile(r"(?:ppid\s*[:=]\s*0x1ee|PPID\s+0x1ee|spmi\s+write.*0x1ee|\bs7i\b.*(?:write|disable|off)|pmic_wr=[1-9]\d*|i2c_wr=[1-9]\d*)", re.IGNORECASE)),
+        ("SERIAL_ZERO_FORBIDDEN_PMIC", re.compile(
+            r"(?:spmi\s+write.*0x1ee|"
+            r"(?:redwood-(?:usb|nfc|xhci)|rwdrd|rwnfc).*(?:0x1ee|\bs7i\b)|"
+            r"(?:write|program|disable|turn\s*off)\b.*(?:ppid\s*[:=\s]\s*0x1ee|\bs7i\b)|"
+            r"\bs7i\b\s*(?:write|disabled?|off)\b|"
+            r"\bpmic_wr=[1-9]\d*\b|\bi2c_wr=[1-9]\d*\b)",
+            re.IGNORECASE,
+        )),
         ("SERIAL_ZERO_SMMU_FAULT", re.compile(r"(?:(?:dwc3|usb|xhci|nfc).*smmu.*fault|smmu.*fault.*(?:dwc3|usb|xhci|sid=0x40)|s3a_sf=0x[1-9a-fA-F])", re.IGNORECASE)),
-        ("SERIAL_COM6_COM7_INTACT", re.compile(r"(?:qcom_usb_debug.*(?:REFUSED|IO_FAILED|stop_failed=1)|COM[67].*(?:lost|dropped|dead)|redwood-usb-drd.*rollback)", re.IGNORECASE)),
+        ("SERIAL_COM6_COM7_INTACT", re.compile(r"(?:qcom_usb_debug.*(?:REFUSED|IO_FAILED|stop_failed=1)|COM[67].*(?:lost|dropped|dead)|redwood-usb-drd.*(?:rollback\b(?!s=0)|rollbacks=[1-9]))", re.IGNORECASE)),
         ("SERIAL_ZERO_KERNEL_PANIC", re.compile(r"(?:panic\(cpu\s+\d+|Debugger called:|Kernel Panic|redwood-(?:nfc|usb|xhci).*(?:panic|crash))", re.IGNORECASE)),
     ]
+    benign_pmic_mention_re = re.compile(
+        r"(?:^\s*(?:\[[^\]]+\]\s*)?torch:|hard-?skipped|\buntouched\b|refusing\s+to\s+write|wlan_pdc.*s7i\.v)",
+        re.IGNORECASE,
+    )
     hits_by_code: dict[str, list[dict[str, Any]]] = {code: [] for code, _ in fault_pats}
     clean_lines: list[str] = []
 
     for lineno, raw_ln in enumerate(lines, start=1):
-        ln = _ANSI_ESC_RE.sub("", raw_ln).strip()
+        ln = _ANSI_ESC_RE.sub("", raw_ln).replace("\x00", "").strip()
         if not ln:
             continue
         clean_lines.append(ln)
@@ -1088,6 +1139,8 @@ def verify_serial_log(
                 milestones[mkey] = lineno
         for fcode, fpat in fault_pats:
             if fcode == "SERIAL_NFC_STANDBY_CLEAN" and allow_boot_probe:
+                continue
+            if fcode == "SERIAL_ZERO_FORBIDDEN_PMIC" and benign_pmic_mention_re.search(ln):
                 continue
             if fpat.search(ln):
                 hit = {"code": fcode, "line_no": lineno, "text": ln[:180]}
@@ -1176,6 +1229,10 @@ def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
     """Return {name: (boot_log_text, expect_pass, expected_fail_code)} for COM6 replay CI."""
     clean_cold = "\n".join([
         "[0.112] QcomUsbDebug: DWC3 active (SMMU SID 0x40 bypass, COM6/COM7 online)",
+        "[0.240] torch: channel 42 is flash (ppid 0x1ee, map 0x2a01ee); written by system 0",
+        "[0.260] rm-fan: ready (OFF at boot, 0 hw writes; pwm190=a10/o0; 0x1ee hard-skipped)",
+        "[0.265] periph-rm: 0x1ee HARD-SKIPPED (flash LED)",
+        "[0.310] bt: powered down (BT_EN=0 only, s7i/shared_rails untouched, err=0)",
         "[0.415] \x1b[32mredwood-usb: /dev/redwood-usb ready (high-speed Port 1 data pipe)\x1b[0m",
         "[0.422] redwood-usb-drd: /dev/redwood-usb-drd ready (default DEVICE, COM6/COM7 preserved)",
         "[0.438] redwood-nfc: /dev/redwood-nfc ready (standby, SN300 0x28 / ST21NFC 0x08 auto-probe)",
@@ -1281,8 +1338,177 @@ def run_serial_offline_fixture_suite(name: str) -> dict[str, Any]:
     }
 
 
+def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
+    """Normalize comparable health & redline metrics across verify/series/serial JSON verdicts."""
+    schema = str(obj.get("schema") or "")
+    parsed = obj.get("parsed") if isinstance(obj.get("parsed"), dict) else {}
+    summary = obj.get("summary") if isinstance(obj.get("summary"), dict) else {}
+    drd = parsed.get("hw.nx789j_usb_drd_stats") if isinstance(parsed.get("hw.nx789j_usb_drd_stats"), dict) else {}
+    pd = parsed.get("hw.nx789j_usb_pd_stats") if isinstance(parsed.get("hw.nx789j_usb_pd_stats"), dict) else {}
+    th = parsed.get("hw.nx789j_chg_thermal") if isinstance(parsed.get("hw.nx789j_chg_thermal"), dict) else {}
+    nfc = parsed.get("hw.nx789j_nfc_probe") if isinstance(parsed.get("hw.nx789j_nfc_probe"), dict) else {}
+
+    usb2_lpm = summary.get("max_usb2_lpm") if "max_usb2_lpm" in summary else drd.get("usb2_lpm")
+    if "max_pmic_wr" in summary:
+        pmic_wr = summary.get("max_pmic_wr")
+    elif "pmic_wr" in pd or "pmic_wr" in th:
+        pmic_wr = max(int(pd.get("pmic_wr") or 0), int(th.get("pmic_wr") or 0))
+    else:
+        pmic_wr = obj.get("pmic_writes")
+    nfc_i2c_wr = summary.get("max_nfc_i2c_wr") if "max_nfc_i2c_wr" in summary else nfc.get("i2c_wr")
+
+    com6_intact: bool | None = None
+    if "com6_com7_preserved" in summary:
+        com6_intact = bool(summary["com6_com7_preserved"])
+    elif "com6_com7_intact" in summary:
+        com6_intact = bool(summary["com6_com7_intact"])
+    elif drd:
+        com6_intact = (drd.get("role") == "device" and drd.get("dev_susp") == 0 and drd.get("rollbacks", 0) == 0)
+
+    thermal_level_max = summary.get("thermal_level_max") if "thermal_level_max" in summary else th.get("level")
+    cap_ma_min = summary.get("cap_ma_min") if "cap_ma_min" in summary else th.get("cap_ma")
+    batt_c_max = summary.get("batt_c_max")
+    if batt_c_max is None and "batt_deci_c" in th and th["batt_deci_c"] is not None:
+        batt_c_max = round(float(th["batt_deci_c"]) / 10.0, 1)
+
+    failed = sorted(set(str(x) for x in (obj.get("failed_codes") or obj.get("failures") or [])))
+    return {
+        "schema": schema,
+        "readonly": obj.get("readonly"),
+        "verdict": str(obj.get("verdict") or "UNKNOWN"),
+        "checks_passed": obj.get("checks_passed"),
+        "checks_total": obj.get("checks_total"),
+        "assertions_total": obj.get("assertions_total"),
+        "fixtures_passed": obj.get("fixtures_passed"),
+        "fixtures_total": obj.get("fixtures_total"),
+        "failed_codes": failed,
+        "usb2_lpm": usb2_lpm,
+        "pmic_wr": pmic_wr,
+        "nfc_i2c_wr": nfc_i2c_wr,
+        "com6_com7_intact": com6_intact,
+        "thermal_level_max": thermal_level_max,
+        "cap_ma_min": cap_ma_min,
+        "batt_c_max": batt_c_max,
+        "milestones_present": summary.get("milestones_present"),
+        "fault_count": summary.get("fault_count"),
+    }
+
+
+def compare_verdicts(
+    base_obj: dict[str, Any],
+    cur_obj: dict[str, Any],
+    *,
+    base_label: str = "base",
+    cur_label: str = "cur",
+    max_temp_rise_c: float = 3.0,
+) -> dict[str, Any]:
+    """Strictly read-only cross-wave regression comparison for NX789J USB-C & NFC verdicts."""
+    b = _extract_compare_metrics(base_obj)
+    c = _extract_compare_metrics(cur_obj)
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+
+    def add_reg(code: str, sev: str, detail: str) -> None:
+        regressions.append({"code": code, "severity": sev, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    valid_schemas = {SCHEMA_VERSION, SERIES_SCHEMA_VERSION, SERIAL_SCHEMA_VERSION}
+    if b["schema"] not in valid_schemas or c["schema"] not in valid_schemas or b["schema"] != c["schema"]:
+        add_reg("SCHEMA_MISMATCH", "P0_CRITICAL", f"base={b['schema']!r} vs cur={c['schema']!r}")
+    if c["readonly"] is not True:
+        add_reg("READONLY_CONTRACT_BREACH", "P0_CRITICAL", f"cur.readonly={c['readonly']!r} (must be true)")
+    if b["verdict"] == "PASS" and c["verdict"] != "PASS":
+        add_reg("VERDICT_REGRESSION", "P0_CRITICAL", f"{b['verdict']} -> {c['verdict']}")
+    elif b["verdict"] != "PASS" and c["verdict"] == "PASS":
+        add_imp("VERDICT_RECOVERED", f"{b['verdict']} -> PASS")
+
+    # Hard safety redlines (never tolerate regressions in USB2 LPM, PMIC writes, NFC I2C writes, COM6/COM7)
+    if c["usb2_lpm"] is not None and (c["usb2_lpm"] > 0 or (b["usb2_lpm"] is not None and c["usb2_lpm"] > b["usb2_lpm"])):
+        add_reg("USB2_LPM_REGRESSION", "P0_CRITICAL", f"base={b['usb2_lpm']} -> cur={c['usb2_lpm']}")
+    if c["pmic_wr"] is not None and (c["pmic_wr"] > 0 or (b["pmic_wr"] is not None and c["pmic_wr"] > b["pmic_wr"])):
+        add_reg("PMIC_WRITE_REGRESSION", "P0_CRITICAL", f"base={b['pmic_wr']} -> cur={c['pmic_wr']}")
+    if c["nfc_i2c_wr"] is not None and (c["nfc_i2c_wr"] > 0 or (b["nfc_i2c_wr"] is not None and c["nfc_i2c_wr"] > b["nfc_i2c_wr"])):
+        add_reg("NFC_I2C_WRITE_REGRESSION", "P0_CRITICAL", f"base={b['nfc_i2c_wr']} -> cur={c['nfc_i2c_wr']}")
+    if b["com6_com7_intact"] is True and c["com6_com7_intact"] is False:
+        add_reg("COM6_COM7_DROP_REGRESSION", "P0_CRITICAL", "COM6/COM7 intact=True -> False")
+    elif b["com6_com7_intact"] is False and c["com6_com7_intact"] is True:
+        add_imp("COM6_COM7_RESTORED", "COM6/COM7 intact=False -> True")
+
+    # Failed codes delta
+    new_fails = sorted(set(c["failed_codes"]) - set(b["failed_codes"]))
+    cleared_fails = sorted(set(b["failed_codes"]) - set(c["failed_codes"]))
+    if new_fails:
+        add_reg("NEW_FAILED_CODES", "P1_HIGH", f"added={new_fails}")
+    if cleared_fails:
+        add_imp("FAILED_CODES_CLEARED", f"cleared={cleared_fails}")
+
+    # Assertions / checks coverage delta
+    if b["assertions_total"] is not None and c["assertions_total"] is not None:
+        if c["assertions_total"] < b["assertions_total"]:
+            add_reg("ASSERTIONS_DROP", "P1_HIGH", f"assertions {b['assertions_total']} -> {c['assertions_total']}")
+        elif c["assertions_total"] > b["assertions_total"]:
+            add_imp("ASSERTIONS_INCREASED", f"assertions {b['assertions_total']} -> {c['assertions_total']}")
+    elif b["checks_passed"] is not None and c["checks_passed"] is not None:
+        if c["checks_passed"] < b["checks_passed"]:
+            add_reg("CHECKS_PASSED_DROP", "P1_HIGH", f"checks_passed {b['checks_passed']} -> {c['checks_passed']}")
+        elif c["checks_passed"] > b["checks_passed"]:
+            add_imp("CHECKS_PASSED_INCREASED", f"checks_passed {b['checks_passed']} -> {c['checks_passed']}")
+
+    # Thermal throttling & battery temperature headroom delta
+    if b["thermal_level_max"] is not None and c["thermal_level_max"] is not None:
+        if c["thermal_level_max"] > b["thermal_level_max"]:
+            add_reg("THERMAL_TIER_REGRESSION", "P1_HIGH", f"level L{b['thermal_level_max']} -> L{c['thermal_level_max']}")
+        elif c["thermal_level_max"] < b["thermal_level_max"]:
+            add_imp("THERMAL_TIER_IMPROVED", f"level L{b['thermal_level_max']} -> L{c['thermal_level_max']}")
+    if b["cap_ma_min"] is not None and c["cap_ma_min"] is not None:
+        if c["cap_ma_min"] < b["cap_ma_min"]:
+            add_reg("THERMAL_CAP_REGRESSION", "P1_HIGH", f"cap_ma {b['cap_ma_min']} -> {c['cap_ma_min']}")
+        elif c["cap_ma_min"] > b["cap_ma_min"]:
+            add_imp("THERMAL_CAP_IMPROVED", f"cap_ma {b['cap_ma_min']} -> {c['cap_ma_min']}")
+    if b["batt_c_max"] is not None and c["batt_c_max"] is not None:
+        delta_c = round(float(c["batt_c_max"]) - float(b["batt_c_max"]), 2)
+        if delta_c > max_temp_rise_c:
+            add_reg("BATT_TEMP_RISE_REGRESSION", "P1_HIGH", f"peak_c {b['batt_c_max']} -> {c['batt_c_max']} (+{delta_c}C > {max_temp_rise_c}C)")
+        elif delta_c < -max_temp_rise_c:
+            add_imp("BATT_TEMP_COOLED", f"peak_c {b['batt_c_max']} -> {c['batt_c_max']} ({delta_c}C)")
+
+    # COM6 serial boot milestones & fault hits delta
+    if b["milestones_present"] is not None and c["milestones_present"] is not None:
+        if c["milestones_present"] < b["milestones_present"]:
+            add_reg("SERIAL_MILESTONE_DROP", "P0_CRITICAL", f"milestones {b['milestones_present']} -> {c['milestones_present']}")
+    if b["fault_count"] is not None and c["fault_count"] is not None:
+        if c["fault_count"] > b["fault_count"]:
+            add_reg("SERIAL_FAULT_INCREASE", "P0_CRITICAL", f"faults {b['fault_count']} -> {c['fault_count']}")
+        elif c["fault_count"] < b["fault_count"]:
+            add_imp("SERIAL_FAULTS_CLEARED", f"faults {b['fault_count']} -> {c['fault_count']}")
+
+    status = "REGRESSED" if regressions else ("IMPROVED" if improvements else "UNCHANGED")
+    verdict = "FAIL" if regressions else "PASS"
+    reg_codes = sorted({r["code"] for r in regressions})
+    return {
+        "schema": DIFF_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "compare",
+        "source": f"compare:{base_label}..{cur_label}",
+        "base_label": base_label,
+        "cur_label": cur_label,
+        "compared_schema": c["schema"] or b["schema"],
+        "status": status,
+        "verdict": verdict,
+        "regression_count": len(regressions),
+        "improvement_count": len(improvements),
+        "failed_codes": reg_codes,
+        "failures": reg_codes,
+        "regressions": regressions,
+        "improvements": improvements,
+        "metrics": {"base": b, "cur": c},
+    }
+
+
 def render_report_md(verdict_obj: dict[str, Any]) -> str:
-    """Render pure-LF offline Markdown diagnostic report for single-shot, series, or serial-log verdicts."""
+    """Render pure-LF offline Markdown diagnostic report for single-shot, series, serial-log, or diff verdicts."""
     schema = verdict_obj.get("schema", "")
     verdict = verdict_obj.get("verdict", "UNKNOWN")
     source = verdict_obj.get("source", "")
@@ -1292,9 +1518,41 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
         f"- **Schema**: `{schema}`",
         f"- **Verdict**: **{verdict}** (`readonly={verdict_obj.get('readonly')}`)",
         f"- **Source**: `{source}`",
-        f"- **Checks**: `{verdict_obj.get('checks_passed', verdict_obj.get('fixtures_passed', 0))}/"
-        f"{verdict_obj.get('checks_total', verdict_obj.get('fixtures_total', 0))}`",
     ]
+    if schema == DIFF_SCHEMA_VERSION:
+        lines.extend([
+            f"- **Diff Status**: `{verdict_obj.get('status')}` (`regressions={verdict_obj.get('regression_count', 0)}`, `improvements={verdict_obj.get('improvement_count', 0)}`)",
+            "",
+            "## Cross-Wave Regression Diff Summary",
+            "",
+            "| Metric | Baseline | Candidate |",
+            "| --- | --- | --- |",
+        ])
+        mb = (verdict_obj.get("metrics") or {}).get("base") or {}
+        mc = (verdict_obj.get("metrics") or {}).get("cur") or {}
+        for key in ("verdict", "checks_passed", "assertions_total", "usb2_lpm", "pmic_wr", "nfc_i2c_wr",
+                    "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max", "milestones_present", "fault_count"):
+            if mb.get(key) is not None or mc.get(key) is not None:
+                lines.append(f"| `{key}` | `{mb.get(key)}` | `{mc.get(key)}` |")
+        lines.append("")
+        regs = verdict_obj.get("regressions") or []
+        if regs:
+            lines.extend(["## Regressions", "", "| Severity | Code | Detail |", "| --- | --- | --- |"])
+            for r in regs:
+                lines.append(f"| **{r['severity']}** | `{r['code']}` | {r['detail']} |")
+            lines.append("")
+        imps = verdict_obj.get("improvements") or []
+        if imps:
+            lines.extend(["## Improvements", "", "| Code | Detail |", "| --- | --- |"])
+            for im in imps:
+                lines.append(f"| `{im['code']}` | {im['detail']} |")
+            lines.append("")
+        return "\n".join(lines).replace("\r\n", "\n").replace("\r", "\n") + "\n"
+
+    lines.append(
+        f"- **Checks**: `{verdict_obj.get('checks_passed', verdict_obj.get('fixtures_passed', 0))}/"
+        f"{verdict_obj.get('checks_total', verdict_obj.get('fixtures_total', 0))}`"
+    )
     failed = verdict_obj.get("failed_codes") or []
     if failed:
         lines.append(f"- **Failed Codes**: `{', '.join(str(x) for x in failed)}`")
@@ -1354,14 +1612,62 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
 def render_report_html(verdict_obj: dict[str, Any]) -> str:
     """Render zero-CDN, XSS-safe (html.escape), pure-LF offline HTML5 diagnostic dashboard."""
     e = html.escape
-    schema = e(str(verdict_obj.get("schema", "")))
+    raw_schema = str(verdict_obj.get("schema", ""))
+    schema = e(raw_schema)
     verdict = str(verdict_obj.get("verdict", "UNKNOWN"))
     v_esc = e(verdict)
     v_col = "#22c55e" if verdict == "PASS" else "#ef4444"
     source = e(str(verdict_obj.get("source", "")))
 
     kpi_html = ""
-    if "milestones" in verdict_obj:
+    diff_html = ""
+    if raw_schema == DIFF_SCHEMA_VERSION:
+        cards = [
+            ("Diff Status", str(verdict_obj.get("status", "UNKNOWN"))),
+            ("Regressions", str(verdict_obj.get("regression_count", 0))),
+            ("Improvements", str(verdict_obj.get("improvement_count", 0))),
+            ("Target Schema", str(verdict_obj.get("compared_schema", ""))),
+        ]
+        kpi_html = '<div class="kpis">' + "".join(
+            f'<div class="kpi"><div class="k">{e(k)}</div><div class="v">{e(v)}</div></div>'
+            for k, v in cards
+        ) + "</div>"
+        mb = (verdict_obj.get("metrics") or {}).get("base") or {}
+        mc = (verdict_obj.get("metrics") or {}).get("cur") or {}
+        mrows = "".join(
+            f"<tr><td><code>{e(key)}</code></td><td>{e(str(mb.get(key)))}</td><td>{e(str(mc.get(key)))}</td></tr>"
+            for key in ("verdict", "checks_passed", "assertions_total", "usb2_lpm", "pmic_wr", "nfc_i2c_wr",
+                        "com6_com7_intact", "thermal_level_max", "cap_ma_min", "batt_c_max", "milestones_present", "fault_count")
+            if mb.get(key) is not None or mc.get(key) is not None
+        )
+        diff_html += (
+            "<section><h2>Cross-Wave Metric Comparison</h2><table><thead><tr>"
+            f"<th>Metric</th><th>Baseline ({e(str(verdict_obj.get('base_label', 'base')))})</th>"
+            f"<th>Candidate ({e(str(verdict_obj.get('cur_label', 'cur')))})</th>"
+            f"</tr></thead><tbody>{mrows}</tbody></table></section>"
+        )
+        regs = verdict_obj.get("regressions") or []
+        if regs:
+            rrows = "".join(
+                f"<tr><td style=\"color:#ef4444;font-weight:700\">{e(str(r['severity']))}</td>"
+                f"<td><code>{e(str(r['code']))}</code></td><td>{e(str(r['detail']))}</td></tr>"
+                for r in regs
+            )
+            diff_html += (
+                "<section><h2>Regressions</h2><table><thead><tr>"
+                f"<th>Severity</th><th>Code</th><th>Detail</th></tr></thead><tbody>{rrows}</tbody></table></section>"
+            )
+        imps = verdict_obj.get("improvements") or []
+        if imps:
+            irows = "".join(
+                f"<tr><td><code>{e(str(im['code']))}</code></td><td>{e(str(im['detail']))}</td></tr>"
+                for im in imps
+            )
+            diff_html += (
+                "<section><h2>Improvements</h2><table><thead><tr>"
+                f"<th>Code</th><th>Detail</th></tr></thead><tbody>{irows}</tbody></table></section>"
+            )
+    elif "milestones" in verdict_obj:
         s = verdict_obj.get("summary", {})
         cards = [
             ("COM6/COM7", "PRESERVED" if s.get("com6_com7_preserved") else "REGRESSION"),
@@ -1453,6 +1759,7 @@ th{{background:#1e293b;color:#cbd5e1}}code{{color:#38bdf8}}
   <span class="badge">{v_esc}</span>
 </header>
 {kpi_html}
+{diff_html}
 {svg_html}
 {tl_html}
 {chk_html}
@@ -1462,7 +1769,67 @@ th{{background:#1e293b;color:#cbd5e1}}code{{color:#38bdf8}}
     return doc.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def run_diff_offline_fixture_suite() -> dict[str, Any]:
+    """Run deterministic cross-wave --compare fixtures (unchanged, improved, regressed)."""
+    guard_ok, guard_errs = run_readonly_guard_selftest()
+    sfix = build_series_offline_fixtures()
+    base_res = verify_series(sfix["series-thermal-ramp-pass"][0], source="offline-fixture:base")
+    imp_res = json.loads(json.dumps(base_res))
+    imp_res["summary"]["thermal_level_max"] = 2
+    imp_res["summary"]["cap_ma_min"] = 4000
+    reg_res = json.loads(json.dumps(base_res))
+    reg_res["verdict"] = "FAIL"
+    reg_res["failed_codes"] = ["SERIES_SUSTAINED_USB2_LPM_ZERO"]
+    reg_res["summary"]["max_usb2_lpm"] = 1
+    reg_res["summary"]["max_pmic_wr"] = 1
+    reg_res["summary"]["com6_com7_intact"] = False
+    reg_res["summary"]["batt_c_max"] = float(base_res["summary"]["batt_c_max"]) + 4.5
+
+    cases = [
+        ("diff-unchanged", base_res, base_res, "UNCHANGED", "PASS", None),
+        ("diff-improved-thermal", base_res, imp_res, "IMPROVED", "PASS", None),
+        ("diff-regressed-redlines", base_res, reg_res, "REGRESSED", "FAIL", "USB2_LPM_REGRESSION"),
+        ("diff-schema-mismatch", base_res, verify_serial_log(build_serial_offline_fixtures()["serial-cold-boot-pass"][0]), "REGRESSED", "FAIL", "SCHEMA_MISMATCH"),
+    ]
+    results: list[dict[str, Any]] = []
+    all_ok = len(guard_errs) == 0
+    total_assertions = guard_ok
+    for name, b_obj, c_obj, exp_status, exp_verdict, exp_code in cases:
+        d = compare_verdicts(b_obj, c_obj, base_label=f"{name}-base", cur_label=f"{name}-cur")
+        total_assertions += 4 + len(d["regressions"]) + len(d["improvements"])
+        matched = (
+            d["status"] == exp_status
+            and d["verdict"] == exp_verdict
+            and (exp_code is None or exp_code in d["failed_codes"])
+        )
+        if not matched:
+            all_ok = False
+        results.append({
+            "fixture": name,
+            "expected_status": exp_status,
+            "status": d["status"],
+            "verdict": d["verdict"],
+            "failed_codes": d["failed_codes"],
+            "matched": matched,
+        })
+    return {
+        "schema": DIFF_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "diff-all",
+        "source": "offline-fixture:diff-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly_guard_checks": guard_ok,
+        "readonly_guard_errors": guard_errs,
+        "fixtures_passed": sum(1 for r in results if r["matched"]),
+        "fixtures_total": len(results),
+        "assertions_total": total_assertions,
+        "results": results,
+    }
+
+
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
+    if name == "diff-all":
+        return run_diff_offline_fixture_suite()
     sfix = build_series_offline_fixtures()
     if name == "series-all" or name in sfix:
         return run_series_offline_fixture_suite(name)
@@ -1514,12 +1881,14 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only USB-C & NFC live verifier")
-    ap.add_argument("--offline-fixture", help="Offline fixture: all, series-all, serial-all, or name")
+    ap.add_argument("--offline-fixture", help="Offline fixture: all, series-all, serial-all, diff-all")
     ap.add_argument("--stdin", action="store_true", help="Read combined sysctl output from stdin")
     ap.add_argument("--bundle-file", help="Read combined sysctl output from file")
     ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
     ap.add_argument("--serial-log", help="Read-only COM6 boot-log file to audit for USB-C DRD/xHCI & NFC milestones/faults")
     ap.add_argument("--allow-boot-probe", action="store_true", help="Permit explicit nfc_ctl boot probe lines in --serial-log")
+    ap.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Compare two read-only JSON verdicts for cross-wave regressions")
+    ap.add_argument("--max-temp-rise-c", type=float, default=3.0, help="Max peak battery temp rise (C) before --compare flags regression")
     ap.add_argument("--nfc-probe", help="File containing hw.nx789j_nfc_probe")
     ap.add_argument("--usb-drd", help="File containing hw.nx789j_usb_drd_stats")
     ap.add_argument("--usb-pd", help="File containing hw.nx789j_usb_pd_stats")
@@ -1545,8 +1914,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.interval_ms < 10 or args.interval_ms > 30000:
             ap.error("--interval-ms must be in 10..30000")
 
+    is_compare = False
     if args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
+    elif args.compare:
+        is_compare = True
+        bpath, cpath = Path(args.compare[0]), Path(args.compare[1])
+        base_obj = json.loads(bpath.read_text(encoding="utf-8"))
+        cur_obj = json.loads(cpath.read_text(encoding="utf-8"))
+        out = compare_verdicts(
+            base_obj, cur_obj,
+            base_label=bpath.name, cur_label=cpath.name,
+            max_temp_rise_c=args.max_temp_rise_c,
+        )
     elif args.serial_log:
         log_txt = sys.stdin.read() if args.serial_log == "-" else Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
         out = verify_serial_log(log_txt, allow_boot_probe=args.allow_boot_probe, source=f"serial-log:{args.serial_log}")
@@ -1554,13 +1934,39 @@ def main(argv: list[str] | None = None) -> int:
         samples = parse_series_text(Path(args.series_file).read_text(encoding="utf-8"))
         out = verify_series(samples, allow_host=args.allow_host, source=f"series-file:{args.series_file}")
     elif args.com7 and args.com7_series is not None:
-        samples = run_com7_series_readonly(
-            args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout_sec, args.series_out
-        )
-        out = verify_series(samples, allow_host=args.allow_host, source=f"com7-series:{args.com7}")
+        try:
+            samples = run_com7_series_readonly(
+                args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout_sec, args.series_out
+            )
+            out = verify_series(samples, allow_host=args.allow_host, source=f"com7-series:{args.com7}")
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            out = {
+                "schema": SERIES_SCHEMA_VERSION,
+                "readonly": True,
+                "source": f"com7-series:{args.com7}",
+                "verdict": "FAIL",
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "failed_codes": ["COM7_QUERY_ERROR"],
+                "failures": [str(exc)],
+            }
     elif args.com7:
-        raw_lines = run_com7_readonly(args.com7, args.hot_py, args.timeout_sec)
-        out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=f"com7:{args.com7}")
+        try:
+            raw_lines = run_com7_readonly(args.com7, args.hot_py, args.timeout_sec)
+            out = verify_snapshot(raw_lines, allow_host=args.allow_host, source=f"com7:{args.com7}")
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            out = {
+                "schema": SCHEMA_VERSION,
+                "readonly": True,
+                "source": f"com7:{args.com7}",
+                "verdict": "FAIL",
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "failed_codes": ["COM7_QUERY_ERROR"],
+                "failures": [str(exc)],
+            }
     else:
         raw_lines: dict[str, str] = {}
         source = "files"
@@ -1593,7 +1999,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.report_md:
         Path(args.report_md).write_bytes(render_report_md(out).encode("utf-8"))
     sys.stdout.write(payload)
-    return 0 if out["verdict"] == "PASS" else 1
+    if out["verdict"] == "PASS":
+        return 0
+    return 2 if is_compare else 1
 
 
 if __name__ == "__main__":

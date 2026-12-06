@@ -1369,6 +1369,197 @@ test_serve_backpressure_idle_and_multitag_cleanup(void)
 	printf("[PASS] Wave-7 --serve 4-slot backpressure, client/daemon idle timeout & multi-tag cleanup verified\n");
 }
 
+/* ====== Wave-10: 50,000-Step Deterministic NCI 2.0 / RO-Probe / --serve Fuzz ====== */
+
+static uint64_t
+nfc_fuzz_u64(uint64_t *st)
+{
+	uint64_t x = *st;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	*st = x;
+	return x;
+}
+
+static void
+test_wave10_50k_nfc_nci_state_machine_fuzz(void)
+{
+	uint64_t rng = 0x4e4643534e333030ULL;
+
+	/* Part A: 25,000 steps kernel NCI 2.0 + I2C retry/0x7E/RF_DEACTIVATE/release_cleanup + RO probe */
+	struct mock_nfc m;
+	memset(&m, 0, sizeof(m));
+	m.active_addr = RWNFC_I2C_ADDR_SN300;
+	m.mfr_id = RWNFC_MFR_NXP;
+	struct rwnfc_ops ops = {
+		.cookie = &m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ops);
+
+	struct mock_ro_bus mb;
+	memset(&mb, 0, sizeof(mb));
+	mb.sda_high = true; mb.scl_high = true; mb.egpio_mask = 0x1fu;
+	mb.present_addr = RWNFC_I2C_ADDR_SN300;
+	struct rwnfc_ops ro_ops = {
+		.cookie = &mb, .i2c_write = mro_write, .i2c_read = mro_read,
+		.set_ven = mro_set_ven, .get_irq = mro_get_irq, .get_clkreq = mro_get_clkreq,
+		.i2c_probe_ro = mro_probe_ro, .get_ven = mro_get_ven, .get_bus_lines = mro_get_lines,
+	};
+	struct rwnfc_ctx ro_ctx;
+	rwnfc_ctx_init(&ro_ctx, &ro_ops);
+
+	uint32_t probes_ok = 0u, deacts_seen = 0u, ro_checks = 0u;
+	for (uint32_t step = 0u; step < 25000u; step++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		uint32_t act = (uint32_t)(r % 8u);
+		if (act == 0u) {
+			/* Switch chip variant (SN300 / ST21NFC / dead bus) with transient NACK / 0xFF / 0x7E */
+			uint32_t sel = (uint32_t)((r >> 8) % 3u);
+			m.active_addr = (sel == 0u) ? RWNFC_I2C_ADDR_SN300 : ((sel == 1u) ? RWNFC_I2C_ADDR_ST21NFC : 0x7fu);
+			m.mfr_id = (sel == 1u) ? RWNFC_MFR_ST : RWNFC_MFR_NXP;
+			m.inject_st_idle = (sel == 1u);
+			m.busy_nack_left = (int)((r >> 12) % 3u);
+			m.busy_ff_left = (int)((r >> 15) % 2u);
+			m.reject_nfcv_disc = ((r >> 17) & 1u) != 0u;
+			int rc = rwnfc_auto_probe_and_init(&ctx);
+			if (sel == 2u) {
+				assert(rc == -ENODEV && !ctx.powered && !m.ven_high && !ctx.nci_ready);
+			} else {
+				assert(rc == 0 && ctx.powered && ctx.nci_ready && m.ven_high);
+				probes_ok++;
+			}
+		} else if (act == 1u && ctx.nci_ready) {
+			(void)rwnfc_start_discovery(&ctx);
+		} else if (act == 2u && ctx.nci_ready && m.q_count < 12u) {
+			/* Push RF_INTF_ACTIVATED_NTF (T2T / ISO-DEP / T5T) */
+			uint8_t proto = ((r >> 8) % 3u == 0u) ? RWNFC_PROTO_T2T : (((r >> 8) % 3u == 1u) ? RWNFC_PROTO_ISO_DEP : RWNFC_PROTO_T5T);
+			uint8_t tech = (proto == RWNFC_PROTO_T5T) ? RWNFC_TECH_V_PASSIVE_POLL : RWNFC_TECH_A_PASSIVE_POLL;
+			uint8_t ntf[25] = {
+				0x61u, 0x05u, 22u,
+				1u, (proto == RWNFC_PROTO_ISO_DEP) ? RWNFC_IFACE_ISO_DEP : RWNFC_IFACE_FRAME, proto, tech,
+				252u, 2u, 10u,
+				0x00u, 0x04u, 0x04u, (uint8_t)(r >> 16), (uint8_t)(r >> 24), (uint8_t)(r >> 32), (uint8_t)(r >> 40),
+				0x01u, 0x00u, 0x00u,
+				tech, 0x00u, 0x00u, 0x00u, 0x00u
+			};
+			mock_push(&m, ntf, sizeof(ntf));
+			assert(rwnfc_poll_once(&ctx, 50u) == 0);
+			assert(ctx.last_tag.valid == 1u);
+		} else if (act == 3u && ctx.nci_ready && m.q_count < 12u) {
+			/* Push RF_DEACTIVATE_NTF (Idle/Sleep/Sleep_AF/Discovery): MUST clear last_tag.valid! */
+			uint8_t dtype = (uint8_t)((r >> 8) & 3u);
+			uint8_t dntf[5] = { 0x61u, 0x06u, 0x02u, dtype, (uint8_t)((r >> 12) & 3u) };
+			mock_push(&m, dntf, sizeof(dntf));
+			uint32_t prev_d = ctx.deact_count;
+			assert(rwnfc_poll_once(&ctx, 50u) == 0);
+			assert(ctx.last_tag.valid == 0u && ctx.deact_count == prev_d + 1u);
+			if (dtype == RWNFC_DEACT_TYPE_IDLE) assert(!ctx.polling);
+			deacts_seen++;
+		} else if (act == 4u && ctx.nci_ready && m.q_count < 12u) {
+			/* Push CORE_RESET_NTF or CORE_CONN_CREDITS_NTF */
+			if ((r >> 8) & 1u) {
+				uint8_t cr[6] = { 0x60u, 0x00u, 0x03u, 0x02u, 0x00u, 0x01u };
+				mock_push(&m, cr, sizeof(cr));
+			} else {
+				uint8_t cc[6] = { 0x60u, 0x06u, 0x03u, 0x01u, 0x00u, 0x01u };
+				mock_push(&m, cc, sizeof(cc));
+			}
+			(void)rwnfc_poll_once(&ctx, 20u);
+		} else if (act == 5u) {
+			/* Abrupt SIGKILL release cleanup -> MUST always leave VEN low & standby */
+			rwnfc_release_cleanup(&ctx);
+			assert(!ctx.powered && !ctx.polling && !ctx.nci_ready && !m.ven_high);
+		} else if (act == 6u) {
+			/* Strictly read-only probe: 0 I2C writes, 0 VEN toggles across all states! */
+			mb.ven_high = ((r >> 8) & 1u) != 0u;
+			mb.present_addr = ((r >> 9) & 1u) ? RWNFC_I2C_ADDR_SN300 : RWNFC_I2C_ADDR_ST21NFC;
+			struct rwnfc_probe_ro pr;
+			assert(rwnfc_probe_ro(&ro_ctx, &pr) == 0);
+			assert(pr.i2c_writes == 0u && mb.write_calls == 0 && mb.ven_toggles == 0);
+			ro_checks++;
+		} else {
+			/* Drain RX ring safely */
+			struct rwnfc_nci_frame fr;
+			(void)rwnfc_rxq_pop(&ctx, &fr);
+			assert(ctx.rx_head < RWNFC_RX_QUEUE_SLOTS && ctx.rx_tail < RWNFC_RX_QUEUE_SLOTS);
+		}
+	}
+	rwnfc_release_cleanup(&ctx);
+	assert(!ctx.powered && !m.ven_high && probes_ok > 500u && deacts_seen > 500u && ro_checks > 2000u);
+
+	/* Part B: 25,000 steps NDEF TLV/URI/Text parser + Apple Pay AID guard + --serve 4-slot IPC fuzz */
+	struct rwnfc_serve_state sv;
+	uint64_t now_ms = 1000ULL;
+	rwnfc_serve_init(&sv, now_ms, 5000ULL, 3000ULL, 60000ULL);
+	struct rwnfc_info_u info;
+	memset(&info, 0, sizeof(info));
+	info.chip_type = RWNFC_CHIP_NXP_SN300; info.i2c_addr = 0x28u;
+	info.nci_ready = 1u; info.nci_version = 0x20u; info.mfr_id = 0x04u;
+	static const uint8_t blocked_aids[4][14] = {
+		{ 0xa0u, 0x00u, 0x00u, 0x00u, 0x03u, 0x10u, 0x10u },                         /* Visa */
+		{ 0xa0u, 0x00u, 0x00u, 0x00u, 0x04u, 0x10u, 0x10u },                         /* Mastercard */
+		{ '2','P','A','Y','.','S','Y','S','.','D','D','F','0','1' },                 /* PPSE */
+		{ 'O','S','E','.','V','A','S','.','0','1' },                                 /* Apple VAS */
+	};
+	static const size_t blocked_lens[4] = { 7u, 7u, 14u, 10u };
+
+	for (uint32_t step = 0u; step < 25000u; step++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		now_ms += (r % 400u);
+		uint32_t act = (uint32_t)((r >> 10) % 5u);
+		if (act == 0u) {
+			/* Fuzz NDEF TLV parser with arbitrary/malformed bytes */
+			uint8_t raw[96];
+			uint32_t rlen = (uint32_t)((r >> 14) % sizeof(raw));
+			for (uint32_t j = 0u; j < rlen; j++) raw[j] = (uint8_t)(nfc_fuzz_u64(&rng) & 0xffu);
+			struct rwnfc_ndef_parsed np;
+			(void)rwnfc_parse_ndef_tlv(raw, rlen, &np);
+		} else if (act == 1u) {
+			/* Apple Pay / EMV / VAS AID guard MUST never fail open */
+			uint32_t idx = (uint32_t)((r >> 14) & 3u);
+			assert(rwnfc_aid_is_blocked(blocked_aids[idx], blocked_lens[idx]));
+		} else if (act == 2u) {
+			/* Bounded 4-client --serve accept & release churn */
+			int slot = rwnfc_serve_accept_slot(&sv, (int)(20u + (step & 63u)), now_ms);
+			assert(sv.active_clients <= RWNFC_IPC_MAX_CLIENTS);
+			if (slot >= 0) {
+				char resp[768];
+				static const char *cmds[4] = { "PING\n", "STATUS\n", "TAG\n", "DEACTIVATE\n" };
+				const char *c = cmds[(r >> 16) & 3u];
+				int rl = rwnfc_serve_feed_client(&sv, (uint32_t)slot, (const uint8_t *)c, strlen(c),
+				    now_ms, NULL, &info, resp, sizeof(resp));
+				assert(rl > 0);
+				if ((r >> 20) & 1u) rwnfc_serve_release_slot(&sv, (uint32_t)slot);
+			} else {
+				assert(slot == -EBUSY);
+			}
+		} else if (act == 3u) {
+			/* Multi-tag activation & deactivation transitions */
+			struct rwnfc_tag_info_u t;
+			memset(&t, 0, sizeof(t));
+			t.valid = 1u; t.seq = step + 1u; t.rf_protocol = RWNFC_PROTO_T2T; t.uid_len = 4u;
+			t.uid[0] = (uint8_t)(r & 0xffu);
+			rwnfc_serve_on_tag_activated(&sv, &t, NULL, now_ms);
+			if ((r >> 16) & 1u) {
+				rwnfc_serve_on_deactivate(&sv, now_ms);
+				assert(!sv.last_tag.valid);
+			}
+		} else {
+			/* Housekeeping idle client eviction + stale tag eviction */
+			int ev_fds[4] = { -1, -1, -1, -1 };
+			uint32_t ev_cnt = 0u;
+			(void)rwnfc_serve_housekeep(&sv, now_ms, ev_fds, 4u, &ev_cnt);
+			assert(ev_cnt <= RWNFC_IPC_MAX_CLIENTS && sv.active_clients <= RWNFC_IPC_MAX_CLIENTS);
+		}
+	}
+	printf("[PASS] Wave-10 50,000-step deterministic NFC NCI 2.0 / RO-probe / --serve fuzz (%u probes, %u deacts, %u RO) ASan+UBSan clean\n",
+	    probes_ok, deacts_seen, ro_checks);
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
@@ -1382,6 +1573,7 @@ int main(void)
 	test_isodep_t4t_t2t_felica_rw_state_machines();
 	test_t5t_iso15693_uri_rtd_and_corenfc_ipc();
 	test_serve_backpressure_idle_and_multitag_cleanup();
+	test_wave10_50k_nfc_nci_state_machine_fuzz();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
