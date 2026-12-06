@@ -28,6 +28,7 @@ if str(THIS_DIR) not in sys.path:
 import eval_iq as iq  # noqa: E402
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".heic", ".heif", ".tif", ".tiff", ".webp"}
+VIDEO_EXTS = {".mov", ".mp4", ".m4v", ".mkv"}
 
 
 def classify_lens_from_file(path: pathlib.Path, exif: Optional[Dict[str, Any]] = None) -> str:
@@ -116,6 +117,8 @@ def run_wave_pipeline(
     make_blind: bool = True,
     crop_size: int = 512,
     seed: Optional[int] = None,
+    video_path: Optional[pathlib.Path] = None,
+    video_mode: str = "standard",
 ) -> Dict[str, Any]:
     """Execute the full automated wave evaluation & verdict pipeline."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -199,7 +202,25 @@ def run_wave_pipeline(
         if not mc["overall_pass"]:
             verdict["gate_failures"].append(f"MULTICAM_FAIL(score={mc['multicam_score_10']:.2f})")
 
-    if not selected:
+    # 4. Optional video stream audit (explicit --video or newest .mov/.mp4 in wave_dir)
+    vpath = video_path
+    if vpath is None and wave_dir.exists():
+        vids = sorted(
+            (p for p in wave_dir.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTS),
+            key=lambda p: (p.stat().st_mtime, p.name),
+        )
+        if vids:
+            vpath = vids[-1]
+    verdict["video"] = None
+    if vpath is not None and vpath.exists():
+        vrep = iq.evaluate_video(vpath, video_mode=video_mode)
+        (out_dir / "video_audit.json").write_text(json.dumps(vrep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        verdict["video"] = vrep
+        md_sections.append(iq.format_video_markdown(vrep))
+        if not vrep["overall_pass"]:
+            verdict["gate_failures"].append(f"VIDEO_FAIL(score={vrep['video_score_10']:.2f})")
+
+    if not selected and verdict["video"] is None:
         verdict["gate_failures"].append("NO_CAPTURES_FOUND")
 
     verdict["overall_pass"] = len(verdict["gate_failures"]) == 0
@@ -227,6 +248,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-blind", action="store_true", help="Skip generating anonymized blind-audit crops")
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop size for blind package (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind audit")
+    ap.add_argument("--video", type=pathlib.Path, help="Optional video clip or frame dir to audit alongside photos")
+    ap.add_argument("--video-mode", choices=("standard", "zoom_ramp"), default="standard", help="Video audit profile")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if any verdict gate fails")
     args = ap.parse_args(argv)
 
@@ -241,6 +264,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         make_blind=not args.no_blind,
         crop_size=args.crop_size,
         seed=args.seed,
+        video_path=args.video,
+        video_mode=args.video_mode,
     )
     print(v["markdown"])
     if args.fail_on_regression and not v["overall_pass"]:

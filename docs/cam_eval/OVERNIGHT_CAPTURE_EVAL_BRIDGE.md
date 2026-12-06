@@ -64,6 +64,7 @@ python3 scripts/cam_eval/wave_pipeline.py \
 | `eval_1x.json` | Full 1x Main objective metrics vs Android Stock (becomes `--baseline-json` for wave `N+1`!) |
 | `regression_diff.json` | Automated `--compare` delta vs wave `N-1` (`DEV_ABS`, `SHADOW_WB_DRIFT`, `MTF50_DROP`, `HLCLIP_REG`, `CRUSH_REG`, `NOISE_REG`, `GHOST_REG`, `PARITY_DROP`) |
 | `multicam.json` | FOV-matched `0.5x -> 1x -> 2x` ΔEV / ΔAWB (`ΔCb/ΔCr`, `ΔR/G%`, `ΔB/G%`, `ΔCCT/mired`) / ISZ sharpness step + Front UDC haze/purple-fringe audit |
+| `video_audit.json` | Optional `--video` audit (auto-runs if `.mov`/`.mp4` present in `--wave-dir`): `dt p95/p99`, dropped/frozen frames, AE/AWB flicker, AF hunting cycles & Magnifier `zoom_step_smoothness_10` |
 | `blind_audit/` + `blind_audit_SEALED_KEY.json` | EXIF-stripped anonymized `sample_S*_full.png`, 5 shared-ROI 1:1 crops, and `blind_contact_grid.png` ready to hand to a fresh blind reviewer (key kept strictly outside `blind_audit/`) |
 
 ---

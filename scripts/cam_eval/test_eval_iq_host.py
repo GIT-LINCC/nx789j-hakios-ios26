@@ -655,6 +655,190 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("LOG_ERRORS", gf)
             self.assertIn("REGRESSION_DIFF_FAIL", gf)
 
+    def _make_zoom_target_master(self, size: int = 768) -> np.ndarray:
+        """Rich multi-scale texture scene (concentric rings + radial spokes + grid) for zoom tracking."""
+        yy, xx = np.mgrid[0:size, 0:size].astype(np.float64)
+        cy = cx = size * 0.5
+        dy, dx = yy - cy, xx - cx
+        r = np.hypot(dy, dx)
+        th = np.arctan2(dy, dx)
+        # Multi-frequency radial + angular features + crisp grid lines
+        pat = (
+            128.0
+            + 42.0 * np.sin(0.18 * r)
+            + 28.0 * np.cos(10.0 * th) * np.sin(0.09 * r)
+            + 24.0 * (((np.floor(xx / 24.0) + np.floor(yy / 24.0)) % 2) * 2.0 - 1.0)
+        )
+        u8 = np.clip(np.rint(pat), 16, 240).astype(np.uint8)
+        return np.stack([u8, u8, u8], axis=-1)
+
+    def _render_zoomed_frame(self, master: np.ndarray, zoom: float, out_sz: int = 240) -> np.ndarray:
+        ms = master.shape[0]
+        span = max(32, int(round(ms / max(zoom, 1.0))))
+        y0 = (ms - span) // 2
+        x0 = (ms - span) // 2
+        crop = master[y0 : y0 + span, x0 : x0 + span, :]
+        return np.asarray(Image.fromarray(crop).resize((out_sz, out_sz), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+    def test_16_video_pacing_drops_flicker_and_af_hunting(self) -> None:
+        base = self._make_zoom_target_master(320)[40:280, 40:280, :]  # 240x240 crisp texture
+        n = 36
+        # 1) Clean 60fps video with slow smooth linear exposure ramp (+0.3 EV over clip -> zero high-pass flicker!)
+        clean_frames = []
+        clean_ts = [i / 60.0 for i in range(n)]
+        lin_b = iq.srgb_to_linear(base.astype(np.float64) / 255.0)
+        for i in range(n):
+            gain = 1.0 + 0.25 * (i / float(n - 1))
+            f = np.clip(np.rint(_linear_to_srgb(np.clip(lin_b * gain, 0.0, 1.0)) * 255.0), 0, 255).astype(np.uint8)
+            clean_frames.append(f)
+        rep_ok = iq.analyze_video_frames(clean_frames, clean_ts, target_fps=60.0)
+        self.assertTrue(rep_ok["overall_pass"], rep_ok)
+        self.assertEqual(rep_ok["dropped_frames"], 0)
+        self.assertLess(rep_ok["flicker_ev_p95"], 0.015)
+        self.assertEqual(rep_ok["af_hunting_cycles"], 0)
+        self.assertGreaterEqual(rep_ok["video_score_10"], 9.5)
+
+        # 2) Bad 60fps clip: PTS drops + alternating AE/AWB flicker + 3-cycle AF focus hunting
+        blur_u8 = np.stack([
+            np.clip(np.rint(_gauss_blur_2d(base[:, :, c].astype(np.float64), 3.0)), 0, 255).astype(np.uint8)
+            for c in range(3)
+        ], axis=-1)
+        bad_frames = []
+        bad_ts = []
+        t = 0.0
+        for i in range(n):
+            # Inject 3 dropped-frame hitches (50ms / 66.7ms)
+            if i in (8, 18, 28):
+                t += 0.0667
+            elif i > 0:
+                t += 1.0 / 60.0
+            bad_ts.append(t)
+            # 3 cycles of sharp <-> blur (period 10 frames -> ~3.5 cycles across 36 frames)
+            src = blur_u8 if ((i // 5) % 2 == 1) else base
+            lin = iq.srgb_to_linear(src.astype(np.float64) / 255.0)
+            # Alternating +/-0.25 EV flicker + warm/cool AWB flicker
+            ev_g = 1.18 if (i % 2 == 0) else 0.82
+            r_g = 1.12 if (i % 2 == 0) else 0.88
+            b_g = 0.88 if (i % 2 == 0) else 1.12
+            lin[:, :, 0] *= ev_g * r_g
+            lin[:, :, 1] *= ev_g
+            lin[:, :, 2] *= ev_g * b_g
+            f = np.clip(np.rint(_linear_to_srgb(np.clip(lin, 0.0, 1.0)) * 255.0), 0, 255).astype(np.uint8)
+            bad_frames.append(f)
+
+        rep_bad = iq.analyze_video_frames(bad_frames, bad_ts, target_fps=60.0)
+        self.assertFalse(rep_bad["overall_pass"])
+        flags = " ".join(rep_bad["failures"])
+        for tag in ("FRAME_PACING_JITTER", "FRAME_DROPS", "AE_FLICKER", "AWB_FLICKER", "AF_HUNTING"):
+            self.assertIn(tag, flags, f"Missing {tag} in {flags}")
+
+    def test_17_video_stepless_vs_stepped_magnifier_zoom(self) -> None:
+        master = self._make_zoom_target_master(768)
+        n = 36
+        ts = [i / 60.0 for i in range(n)]
+
+        # 1) Smooth stepless continuous exponential zoom ramp: 1.0x -> 2.5x
+        smooth_frames = [self._render_zoomed_frame(master, 2.5 ** (i / float(n - 1)), out_sz=240) for i in range(n)]
+        rep_smooth = iq.analyze_video_frames(smooth_frames, ts, target_fps=60.0, video_mode="zoom_ramp")
+        self.assertTrue(rep_smooth["overall_pass"], rep_smooth)
+        self.assertTrue(rep_smooth["zoom_active"])
+        self.assertGreater(rep_smooth["zoom_span_ratio"], 2.0)
+        self.assertLess(rep_smooth["zoom_stall_pct"], 10.0)
+        self.assertGreaterEqual(rep_smooth["zoom_step_smoothness_10"], 8.0)
+
+        # 2) Stepped/stuttering Magnifier zoom (holds identical zoom for 4 frames, then jumps!)
+        stepped_frames = [
+            self._render_zoomed_frame(master, 2.5 ** (((i // 4) * 4) / float(n - 1)), out_sz=240)
+            for i in range(n)
+        ]
+        rep_step = iq.analyze_video_frames(stepped_frames, ts, target_fps=60.0, video_mode="zoom_ramp")
+        self.assertFalse(rep_step["overall_pass"], rep_step)
+        self.assertTrue(rep_step["zoom_active"])
+        flags = " ".join(rep_step["failures"])
+        self.assertIn("FROZEN_STUTTER", flags)
+        self.assertIn("ZOOM_STEPPED_STALL", flags)
+        self.assertIn("ZOOM_JERK_HITCH", flags)
+        self.assertLess(rep_step["zoom_step_smoothness_10"], 5.0)
+
+    def test_18_video_cli_frame_dir_and_real_mp4_e2e(self) -> None:
+        master = self._make_zoom_target_master(640)
+        n = 24
+        with tempfile.TemporaryDirectory(prefix="test_vid_cli_") as td:
+            tdp = pathlib.Path(td)
+            smooth_dir = tdp / "smooth_seq"
+            step_dir = tdp / "step_seq"
+            smooth_dir.mkdir()
+            step_dir.mkdir()
+            for i in range(n):
+                f_sm = self._render_zoomed_frame(master, 2.0 ** (i / float(n - 1)), out_sz=200)
+                f_st = self._render_zoomed_frame(master, 2.0 ** (((i // 4) * 4) / float(n - 1)), out_sz=200)
+                Image.fromarray(f_sm).save(smooth_dir / f"frame_{i:04d}.png")
+                Image.fromarray(f_st).save(step_dir / f"frame_{i:04d}.png")
+            ts_list = [i / 60.0 for i in range(n)]
+            (smooth_dir / "timestamps.json").write_text(json.dumps(ts_list), encoding="utf-8")
+            (step_dir / "timestamps.json").write_text(json.dumps(ts_list), encoding="utf-8")
+
+            j_ok = tdp / "vid_ok.json"
+            m_ok = tdp / "vid_ok.md"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--video", str(smooth_dir),
+                    "--target-fps", "60",
+                    "--video-mode", "zoom_ramp",
+                    "--json-out", str(j_ok),
+                    "--md-out", str(m_ok),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertTrue(json.loads(j_ok.read_text(encoding="utf-8"))["overall_pass"])
+            self.assertIn("Video Stream Objective Audit", m_ok.read_text(encoding="utf-8"))
+
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--video", str(step_dir),
+                    "--target-fps", "60",
+                    "--video-mode", "zoom_ramp",
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+
+            # Real MP4 encode -> ffprobe + ffmpeg decode E2E when ffmpeg/ffprobe are installed
+            if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+                mp4_path = tdp / "smooth_60fps.mp4"
+                enc = subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-framerate", "60",
+                        "-i", str(smooth_dir / "frame_%04d.png"),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16",
+                        str(mp4_path),
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(enc.returncode, 0, enc.stderr)
+                j_mp4 = tdp / "mp4.json"
+                r_mp4 = subprocess.run(
+                    [
+                        sys.executable, str(THIS_DIR / "eval_iq.py"),
+                        "--video", str(mp4_path),
+                        "--video-mode", "zoom_ramp",
+                        "--json-out", str(j_mp4),
+                        "--fail-on-regression",
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r_mp4.returncode, 0, r_mp4.stdout + r_mp4.stderr)
+                rep_mp4 = json.loads(j_mp4.read_text(encoding="utf-8"))
+                self.assertTrue(rep_mp4["overall_pass"])
+                self.assertAlmostEqual(rep_mp4["effective_fps"], 60.0, delta=2.0)
+                self.assertTrue(rep_mp4["zoom_active"])
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

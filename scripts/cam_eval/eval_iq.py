@@ -1713,9 +1713,537 @@ def format_multicam_markdown(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Video Stream Objective Audit Engine (--video: 4K60 / 1080p60 / Magnifier Zoom)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class VideoThresholds:
+    max_dt_p99_ratio: float = 1.75
+    max_drop_pct: float = 2.0
+    max_freeze_pct: float = 5.0
+    max_flicker_ev_p95: float = 0.06
+    max_flicker_ev_max: float = 0.15
+    max_awb_jitter: float = 1.20
+    max_af_hunting_cycles: int = 1
+    max_zoom_stall_pct: float = 20.0
+    max_zoom_jerk_ratio: float = 0.90
+    max_zoom_single_jump_ratio: float = 1.12
+
+
+def _parse_ffprobe_rate(rate_str: str) -> float:
+    if not rate_str or rate_str == "0/0":
+        return 0.0
+    if "/" in rate_str:
+        num, den = rate_str.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(rate_str)
+    except ValueError:
+        return 0.0
+
+
+def _probe_video_stream(path: pathlib.Path, max_frames: int = 360) -> Tuple[Dict[str, Any], List[float]]:
+    """Use ffprobe to extract stream metadata and exact per-frame pts_time timestamps."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise RuntimeError("ffprobe is required to inspect video files (install ffmpeg/ffprobe or pass a frame directory)")
+    s_cmd = [
+        ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,codec_name,avg_frame_rate,r_frame_rate,nb_frames,duration",
+        "-of", "json", str(path),
+    ]
+    sr = subprocess.run(s_cmd, capture_output=True, text=True, check=False)
+    if sr.returncode != 0:
+        raise RuntimeError(f"ffprobe stream inspection failed on {path}: {sr.stderr.strip()}")
+    s_info = (json.loads(sr.stdout).get("streams") or [{}])[0]
+    fps_avg = _parse_ffprobe_rate(str(s_info.get("avg_frame_rate", "")))
+    fps_r = _parse_ffprobe_rate(str(s_info.get("r_frame_rate", "")))
+    declared_fps = fps_avg if fps_avg > 1.0 else (fps_r if fps_r > 1.0 else 30.0)
+    meta = {
+        "width": int(s_info.get("width") or 0),
+        "height": int(s_info.get("height") or 0),
+        "codec": str(s_info.get("codec_name") or "unknown"),
+        "declared_fps": round(declared_fps, 3),
+        "duration_s": float(s_info.get("duration") or 0.0),
+    }
+
+    p_cmd = [
+        ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "frame=best_effort_timestamp_time,pkt_pts_time",
+        "-read_intervals", f"%+#{max_frames}",
+        "-of", "csv=p=0", str(path),
+    ]
+    pr = subprocess.run(p_cmd, capture_output=True, text=True, check=False)
+    pts: List[float] = []
+    if pr.returncode == 0:
+        for ln in pr.stdout.splitlines():
+            toks = [t.strip() for t in ln.split(",") if t.strip() and t.strip() != "N/A"]
+            if toks:
+                try:
+                    pts.append(float(toks[0]))
+                except ValueError:
+                    pass
+    return meta, pts[:max_frames]
+
+
+def load_video_frames(
+    path: pathlib.Path,
+    max_frames: int = 360,
+    analyze_width: int = 480,
+    target_fps: Optional[float] = None,
+) -> Tuple[List[np.ndarray], List[float], Dict[str, Any]]:
+    """Load frames + per-frame timestamps from a video file (ffmpeg/ffprobe) or image directory."""
+    if path.is_dir():
+        exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+        files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in exts)[:max_frames]
+        if len(files) < 2:
+            raise RuntimeError(f"Frame directory {path} contains fewer than 2 images")
+        frames: List[np.ndarray] = []
+        src_w = src_h = 0
+        for idx, fp in enumerate(files):
+            with Image.open(fp) as im:
+                im_rgb = ImageOps.exif_transpose(im).convert("RGB")
+                if idx == 0:
+                    src_w, src_h = im_rgb.size
+                if analyze_width > 0 and im_rgb.width > analyze_width:
+                    nh = max(32, int(round(im_rgb.height * (analyze_width / float(im_rgb.width)))) & ~1)
+                    im_rgb = im_rgb.resize((analyze_width, nh), Image.Resampling.BILINEAR)
+                frames.append(np.asarray(im_rgb, dtype=np.uint8))
+        ts_path = path / "timestamps.json"
+        fps_use = float(target_fps) if (target_fps and target_fps > 0) else 60.0
+        if ts_path.exists():
+            raw_ts = json.loads(ts_path.read_text(encoding="utf-8"))
+            ts_list = [float(x) for x in raw_ts][: len(frames)]
+        else:
+            ts_list = [i / fps_use for i in range(len(frames))]
+        meta = {
+            "width": src_w,
+            "height": src_h,
+            "codec": "image_sequence",
+            "declared_fps": round(fps_use, 3),
+            "duration_s": round(ts_list[-1] - ts_list[0], 3) if len(ts_list) >= 2 else 0.0,
+        }
+        return frames, ts_list, meta
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to decode video files")
+    meta, pts = _probe_video_stream(path, max_frames=max_frames)
+    src_w = meta["width"]
+    src_h = meta["height"]
+    if src_w <= 0 or src_h <= 0:
+        raise RuntimeError(f"Could not determine video dimensions for {path}")
+    out_w = min(src_w, analyze_width) if analyze_width > 0 else src_w
+    out_w = max(32, out_w & ~1)
+    out_h = max(32, int(round(src_h * (out_w / float(src_w)))) & ~1)
+
+    cmd = [
+        ffmpeg, "-v", "error", "-i", str(path),
+        "-vsync", "0",
+        "-vframes", str(max_frames),
+        "-vf", f"scale={out_w}:{out_h}:flags=bilinear",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg decode failed for {path}: {res.stderr.decode('utf-8', 'replace').strip()}")
+    frame_bytes = out_w * out_h * 3
+    n_dec = len(res.stdout) // frame_bytes
+    if n_dec < 2:
+        raise RuntimeError(f"Decoded fewer than 2 frames from {path}")
+    buf = np.frombuffer(res.stdout[: n_dec * frame_bytes], dtype=np.uint8).reshape(n_dec, out_h, out_w, 3)
+    frames = [buf[i].copy() for i in range(n_dec)]
+    fps_use = float(target_fps) if (target_fps and target_fps > 0) else float(meta["declared_fps"] or 30.0)
+    if len(pts) < n_dec:
+        pts = [i / fps_use for i in range(n_dec)]
+    else:
+        pts = pts[:n_dec]
+    return frames, pts, meta
+
+
+class _LogPolarZoomTracker:
+    """Fast bilinear log-polar sampler + radial phase-correlation zoom ratio estimator."""
+
+    def __init__(self, h: int, w: int, n_r: int = 128, n_th: int = 64):
+        self.h = h
+        self.w = w
+        self.n_r = n_r
+        self.n_th = n_th
+        r_min = max(4.0, 0.06 * min(h, w))
+        r_max = max(r_min + 8.0, 0.46 * min(h, w))
+        self.d_log_r = math.log(r_max / r_min) / float(n_r - 1)
+        radii = np.exp(np.linspace(math.log(r_min), math.log(r_max), n_r, dtype=np.float32))
+        thetas = np.linspace(0.0, 2.0 * math.pi, n_th, endpoint=False, dtype=np.float32)
+        cy = (h - 1) * 0.5
+        cx = (w - 1) * 0.5
+        yy = cy + radii[:, None] * np.sin(thetas[None, :])
+        xx = cx + radii[:, None] * np.cos(thetas[None, :])
+        self.y0 = np.clip(np.floor(yy).astype(np.int32), 0, h - 2)
+        self.x0 = np.clip(np.floor(xx).astype(np.int32), 0, w - 2)
+        self.wy = (yy - self.y0).astype(np.float32)
+        self.wx = (xx - self.x0).astype(np.float32)
+        self.win = np.hanning(n_r - 1).astype(np.float32)[:, None]
+
+    def sample_radial_grad(self, y_plane: np.ndarray) -> np.ndarray:
+        v00 = y_plane[self.y0, self.x0]
+        v01 = y_plane[self.y0, self.x0 + 1]
+        v10 = y_plane[self.y0 + 1, self.x0]
+        v11 = y_plane[self.y0 + 1, self.x0 + 1]
+        lp = (
+            v00 * (1.0 - self.wy) * (1.0 - self.wx)
+            + v01 * (1.0 - self.wy) * self.wx
+            + v10 * self.wy * (1.0 - self.wx)
+            + v11 * self.wy * self.wx
+        )
+        # Radial derivative removes DC illumination / AE flicker bias cleanly
+        dl = np.diff(lp, axis=0)
+        dl = dl - np.mean(dl, axis=0, keepdims=True)
+        return dl * self.win
+
+    def estimate_log_zoom(self, g0: np.ndarray, g1: np.ndarray) -> Tuple[float, float]:
+        """Return (log(z_t / z_{t-1}), correlation_peak) via 1D radial FFT phase correlation."""
+        f0 = np.fft.rfft(g0, axis=0)
+        f1 = np.fft.rfft(g1, axis=0)
+        cross = np.sum(f1 * np.conj(f0), axis=1)
+        mag = np.abs(cross)
+        if float(np.max(mag)) < 1e-6:
+            return 0.0, 0.0
+        cps = cross / (mag + 1e-6)
+        corr = np.fft.irfft(cps, n=g0.shape[0])
+        n = corr.size
+        max_shift = min(24, n // 4)
+        # Search only physically plausible shifts [-max_shift .. +max_shift]
+        idxs = list(range(0, max_shift + 1)) + list(range(n - max_shift, n))
+        best_i = max(idxs, key=lambda idx: float(corr[idx]))
+        peak = float(corr[best_i])
+        # Parabolic sub-bin refinement
+        c_prev = float(corr[(best_i - 1) % n])
+        c_mid = peak
+        c_next = float(corr[(best_i + 1) % n])
+        denom = c_prev - 2.0 * c_mid + c_next
+        sub = float(np.clip(0.5 * (c_prev - c_next) / denom, -0.5, 0.5)) if abs(denom) > 1e-9 else 0.0
+        signed = float(best_i - n) if best_i > n // 2 else float(best_i)
+        return (signed + sub) * self.d_log_r, peak
+
+
+def _count_af_hunting(sharp_series: np.ndarray) -> Tuple[int, int]:
+    """Count significant peak/trough sharpness reversals (>=10% relative swing)."""
+    n = sharp_series.size
+    if n < 5:
+        return 0, 0
+    med = float(np.median(sharp_series))
+    if med <= 1e-5:
+        return 0, 0
+    # Light 3-point smooth to reject single-frame shot noise
+    sm = np.convolve(np.pad(sharp_series, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")
+    swing_thr = 0.10 * med
+    direction = 0  # +1 rising, -1 falling
+    ext_val = float(sm[0])
+    reversals = 0
+    for v in sm[1:]:
+        vf = float(v)
+        if direction == 0:
+            if vf >= ext_val + swing_thr:
+                direction = 1
+                ext_val = vf
+            elif vf <= ext_val - swing_thr:
+                direction = -1
+                ext_val = vf
+        elif direction == 1:
+            if vf > ext_val:
+                ext_val = vf
+            elif vf <= ext_val - swing_thr:
+                direction = -1
+                ext_val = vf
+                reversals += 1
+        else:
+            if vf < ext_val:
+                ext_val = vf
+            elif vf >= ext_val + swing_thr:
+                direction = 1
+                ext_val = vf
+                reversals += 1
+    return reversals, reversals // 2
+
+
+def analyze_video_frames(
+    frames: Sequence[np.ndarray],
+    timestamps_s: Sequence[float],
+    target_fps: float = 60.0,
+    thresholds: Optional[VideoThresholds] = None,
+    video_mode: str = "standard",
+    stream_meta: Optional[Dict[str, Any]] = None,
+    source_path: str = "",
+) -> Dict[str, Any]:
+    """Compute objective pacing, AE flicker, AF hunting & stepless zoom smoothness metrics."""
+    thr = thresholds or VideoThresholds()
+    n = len(frames)
+    if n < 2:
+        raise ValueError("analyze_video_frames requires at least 2 frames")
+    pts = np.asarray(timestamps_s[:n], dtype=np.float64)
+    dts_ms = np.diff(pts) * 1000.0
+    pos_dts = dts_ms[dts_ms > 0.01]
+    nom_ms = 1000.0 / max(target_fps, 1.0)
+    if pos_dts.size > 0:
+        dt_mean = float(np.mean(pos_dts))
+        dt_std = float(np.std(pos_dts))
+        dt_p50 = float(np.percentile(pos_dts, 50.0))
+        dt_p95 = float(np.percentile(pos_dts, 95.0))
+        dt_p99 = float(np.percentile(pos_dts, 99.0))
+        dt_max = float(np.max(pos_dts))
+        eff_fps = 1000.0 / max(dt_mean, 1e-3)
+        dropped = int(np.sum(np.maximum(0, np.rint(pos_dts / nom_ms).astype(np.int64) - 1)[pos_dts > 1.55 * nom_ms]))
+        drop_pct = 100.0 * dropped / float(max(n + dropped - 1, 1))
+    else:
+        dt_mean = dt_p50 = dt_p95 = dt_p99 = dt_max = nom_ms
+        dt_std = 0.0
+        eff_fps = target_fps
+        dropped = 0
+        drop_pct = 0.0
+
+    h, w = frames[0].shape[:2]
+    cy0, cy1 = int(0.20 * h), int(0.80 * h)
+    cx0, cx1 = int(0.20 * w), int(0.80 * w)
+    tracker = _LogPolarZoomTracker(h, w)
+
+    lin_means = np.zeros(n, dtype=np.float64)
+    cb_means = np.zeros(n, dtype=np.float64)
+    cr_means = np.zeros(n, dtype=np.float64)
+    sharp_norm = np.zeros(n, dtype=np.float64)
+    frame_mad = np.zeros(n - 1, dtype=np.float64)
+    log_zooms = np.zeros(n - 1, dtype=np.float64)
+    zoom_peaks = np.zeros(n - 1, dtype=np.float64)
+
+    prev_y: Optional[np.ndarray] = None
+    prev_lp: Optional[np.ndarray] = None
+    for i, rgb in enumerate(frames):
+        y, cb, cr = rgb_to_ycbcr_bt601(rgb)
+        lin = srgb_to_linear(rgb.astype(np.float32) / 255.0)
+        lin_y = 0.2126 * lin[:, :, 0] + 0.7152 * lin[:, :, 1] + 0.0722 * lin[:, :, 2]
+        lin_means[i] = max(float(np.mean(lin_y)), 1e-5)
+        cb_means[i] = float(np.mean(cb))
+        cr_means[i] = float(np.mean(cr))
+
+        yc = y[cy0:cy1, cx0:cx1]
+        _, _, mag = _sobel_gradients(yc)
+        sharp_norm[i] = float(np.mean(mag)) / max(float(np.std(yc)), 4.0)
+
+        cur_lp = tracker.sample_radial_grad(y)
+        if prev_y is not None and prev_lp is not None:
+            mad = float(np.mean(np.abs(y - prev_y)))
+            frame_mad[i - 1] = mad
+            if mad < 0.35:
+                log_zooms[i - 1] = 0.0
+                zoom_peaks[i - 1] = 1.0
+            else:
+                lz, pk = tracker.estimate_log_zoom(prev_lp, cur_lp)
+                log_zooms[i - 1] = lz if pk >= 0.08 else 0.0
+                zoom_peaks[i - 1] = pk
+        prev_y = y
+        prev_lp = cur_lp
+
+    # Duplicate/frozen frame detection (only meaningful when clip actually contains motion/zoom;
+    # use p90 / max so severe >75% stutter holds still recognize that the clip is non-static!)
+    clip_has_motion = bool(
+        frame_mad.size > 0
+        and (float(np.percentile(frame_mad, 90.0)) >= 1.2 or float(np.max(frame_mad)) >= 3.0)
+    )
+    frozen_dups = int(np.sum(frame_mad < 0.35)) if clip_has_motion else 0
+    freeze_pct = 100.0 * frozen_dups / float(max(n - 1, 1))
+    hitch_intervals = int(np.sum((dts_ms > 1.55 * nom_ms) | ((frame_mad < 0.35) if clip_has_motion else False)))
+    hitch_pct = 100.0 * hitch_intervals / float(max(n - 1, 1))
+
+    # AE exposure flicker & AWB jitter via high-pass 2nd-difference (immune to smooth pans/ramps)
+    log2_luma = np.log2(lin_means)
+    if n >= 3:
+        hp_ev = log2_luma[1:-1] - 0.5 * (log2_luma[:-2] + log2_luma[2:])
+        flicker_rms = float(np.sqrt(np.mean(hp_ev ** 2)))
+        flicker_p95 = float(np.percentile(np.abs(hp_ev), 95.0))
+        flicker_max = float(np.max(np.abs(hp_ev)))
+        hp_cb = cb_means[1:-1] - 0.5 * (cb_means[:-2] + cb_means[2:])
+        hp_cr = cr_means[1:-1] - 0.5 * (cr_means[:-2] + cr_means[2:])
+        awb_jitter = float(math.hypot(float(np.sqrt(np.mean(hp_cb ** 2))), float(np.sqrt(np.mean(hp_cr ** 2)))))
+    else:
+        flicker_rms = flicker_p95 = flicker_max = awb_jitter = 0.0
+
+    # AF hunting / focus breathing
+    af_reversals, af_cycles = _count_af_hunting(sharp_norm)
+    sharp_med = float(np.median(sharp_norm))
+    sharp_min_ratio = float(np.min(sharp_norm)) / max(sharp_med, 1e-5)
+
+    # Continuous zoom ramp smoothness (Magnifier rapid slider drag & pinch zoom)
+    cum_log_z = np.concatenate([[0.0], np.cumsum(log_zooms)])
+    zoom_span = float(math.exp(float(np.max(cum_log_z) - np.min(cum_log_z))))
+    # Identify active zoom intervals (where local 5-frame window has net zoom velocity)
+    win_k = min(5, max(1, log_zooms.size))
+    local_v = np.convolve(np.abs(log_zooms), np.ones(win_k) / float(win_k), mode="same")
+    active_mask = local_v >= 0.004
+    zoom_active = bool(zoom_span >= 1.15 or (video_mode == "zoom_ramp" and int(np.sum(active_mask)) >= 4))
+
+    if zoom_active and int(np.sum(active_mask)) >= 4:
+        act_v = log_zooms[active_mask]
+        abs_act = np.abs(act_v)
+        zoom_stall_pct = 100.0 * float(np.mean(abs_act < 0.0025))
+        nonzero_v = abs_act[abs_act >= 0.0025]
+        med_step = float(np.median(nonzero_v)) if nonzero_v.size > 0 else 0.0
+        jerk = np.abs(np.diff(act_v)) if act_v.size >= 2 else np.zeros(1)
+        jerk_p95 = float(np.percentile(jerk, 95.0))
+        jerk_ratio = jerk_p95 / max(float(np.mean(abs_act)), 0.004)
+        max_jump_ratio = float(math.exp(float(np.max(abs_act))))
+        # 0..10 smoothness score (10 = perfectly stepless; drops on stalls/jerks)
+        s_stall = float(np.clip(10.0 - max(0.0, zoom_stall_pct - 5.0) * 0.22, 0.0, 10.0))
+        s_jerk = float(np.clip(10.0 - max(0.0, jerk_ratio - 0.30) * 6.0, 0.0, 10.0))
+        zoom_smoothness_10 = round(0.55 * s_stall + 0.45 * s_jerk, 2)
+    else:
+        zoom_stall_pct = 0.0
+        med_step = 0.0
+        jerk_ratio = 0.0
+        max_jump_ratio = 1.0
+        zoom_smoothness_10 = 10.0
+
+    # Gates & composite score
+    failures: List[str] = []
+    if dt_p99 > thr.max_dt_p99_ratio * nom_ms:
+        failures.append(f"FRAME_PACING_JITTER(p99={dt_p99:.1f}ms>{thr.max_dt_p99_ratio * nom_ms:.1f}ms)")
+    if drop_pct > thr.max_drop_pct:
+        failures.append(f"FRAME_DROPS({dropped}f/{drop_pct:.1f}%>{thr.max_drop_pct:.1f}%)")
+    if freeze_pct > thr.max_freeze_pct:
+        failures.append(f"FROZEN_STUTTER({frozen_dups}f/{freeze_pct:.1f}%>{thr.max_freeze_pct:.1f}%)")
+    if flicker_p95 > thr.max_flicker_ev_p95 or flicker_max > thr.max_flicker_ev_max:
+        failures.append(f"AE_FLICKER(p95={flicker_p95:.3f}EV,max={flicker_max:.3f}EV)")
+    if awb_jitter > thr.max_awb_jitter:
+        failures.append(f"AWB_FLICKER(rms={awb_jitter:.2f}>{thr.max_awb_jitter:.2f})")
+    if af_cycles > thr.max_af_hunting_cycles:
+        failures.append(f"AF_HUNTING(cycles={af_cycles}>{thr.max_af_hunting_cycles})")
+    if zoom_active:
+        if zoom_stall_pct > thr.max_zoom_stall_pct:
+            failures.append(f"ZOOM_STEPPED_STALL({zoom_stall_pct:.1f}%>{thr.max_zoom_stall_pct:.1f}%)")
+        if jerk_ratio > thr.max_zoom_jerk_ratio:
+            failures.append(f"ZOOM_JERK_HITCH(jerk={jerk_ratio:.2f}>{thr.max_zoom_jerk_ratio:.2f})")
+        if max_jump_ratio > thr.max_zoom_single_jump_ratio and math.exp(med_step) < 1.05:
+            failures.append(f"ZOOM_STEP_JUMP(max={max_jump_ratio:.2f}x)")
+
+    s_pace = float(np.clip(10.0 - max(0.0, dt_p99 / nom_ms - 1.15) * 4.5 - drop_pct * 0.8 - freeze_pct * 0.4, 0.0, 10.0))
+    s_ae = float(np.clip(10.0 - flicker_p95 * 60.0 - max(0.0, awb_jitter - 0.3) * 3.0, 0.0, 10.0))
+    s_af = float(np.clip(10.0 - af_cycles * 3.0, 0.0, 10.0))
+    subs = {
+        "pacing": round(s_pace, 2),
+        "ae_awb_stability": round(s_ae, 2),
+        "af_stability": round(s_af, 2),
+        "zoom_smoothness": zoom_smoothness_10,
+    }
+    score_10 = round(sum(subs.values()) / float(len(subs)), 2)
+
+    return {
+        "mode": "video",
+        "video_mode": video_mode,
+        "path": source_path,
+        "stream": stream_meta or {"width": w, "height": h, "codec": "array", "declared_fps": target_fps},
+        "frames_analyzed": n,
+        "target_fps": round(target_fps, 3),
+        "effective_fps": round(eff_fps, 2),
+        "dt_mean_ms": round(dt_mean, 2),
+        "dt_std_ms": round(dt_std, 2),
+        "dt_p50_ms": round(dt_p50, 2),
+        "dt_p95_ms": round(dt_p95, 2),
+        "dt_p99_ms": round(dt_p99, 2),
+        "dt_max_ms": round(dt_max, 2),
+        "dropped_frames": dropped,
+        "drop_pct": round(drop_pct, 2),
+        "frozen_dup_frames": frozen_dups,
+        "freeze_pct": round(freeze_pct, 2),
+        "hitch_pct": round(hitch_pct, 2),
+        "flicker_ev_rms": round(flicker_rms, 4),
+        "flicker_ev_p95": round(flicker_p95, 4),
+        "flicker_ev_max": round(flicker_max, 4),
+        "awb_jitter_cb_cr": round(awb_jitter, 3),
+        "sharpness_median": round(sharp_med, 4),
+        "sharpness_min_ratio": round(sharp_min_ratio, 3),
+        "af_hunting_reversals": af_reversals,
+        "af_hunting_cycles": af_cycles,
+        "zoom_active": zoom_active,
+        "zoom_span_ratio": round(zoom_span, 3),
+        "zoom_stall_pct": round(zoom_stall_pct, 2),
+        "zoom_jerk_ratio": round(jerk_ratio, 3),
+        "zoom_max_step_ratio": round(max_jump_ratio, 3),
+        "zoom_step_smoothness_10": zoom_smoothness_10,
+        "subscores": subs,
+        "video_score_10": score_10,
+        "overall_pass": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def evaluate_video(
+    video_path: pathlib.Path,
+    target_fps: Optional[float] = None,
+    max_frames: int = 360,
+    analyze_width: int = 480,
+    video_mode: str = "standard",
+    thresholds: Optional[VideoThresholds] = None,
+) -> Dict[str, Any]:
+    """Load and objectively audit a video file or frame directory."""
+    frames, pts, meta = load_video_frames(
+        video_path, max_frames=max_frames, analyze_width=analyze_width, target_fps=target_fps
+    )
+    fps_use = float(target_fps) if (target_fps and target_fps > 0) else float(meta.get("declared_fps") or 30.0)
+    return analyze_video_frames(
+        frames,
+        pts,
+        target_fps=fps_use,
+        thresholds=thresholds,
+        video_mode=video_mode,
+        stream_meta=meta,
+        source_path=str(video_path),
+    )
+
+
+def format_video_markdown(rep: Dict[str, Any]) -> str:
+    """Format video objective audit report as Markdown."""
+    verdict = "PASS" if rep["overall_pass"] else f"FAIL ({len(rep['failures'])} issue(s))"
+    st = rep["stream"]
+    z_info = (
+        f"span={rep['zoom_span_ratio']:.2f}x, stall={rep['zoom_stall_pct']:.1f}%, jerk={rep['zoom_jerk_ratio']:.2f} ({rep['zoom_step_smoothness_10']:.1f}/10)"
+        if rep["zoom_active"]
+        else "static (10.0/10)"
+    )
+    flags = ", ".join(rep["failures"]) if rep["failures"] else "none"
+    lines = [
+        f"### Video Stream Objective Audit — **{verdict}** (`Score={rep['video_score_10']:.2f}/10`, mode=`{rep['video_mode']}`)",
+        "| Stream | Frames | FPS (Eff/Tgt) | dt p50/p95/p99 (ms) | Drops / Freeze | Flicker EV (p95/max) | AWB Jitter | AF Hunt | Zoom Smoothness | Flags |",
+        "| --- | ---: | :---: | :---: | :---: | :---: | ---: | :---: | :---: | --- |",
+        f"| {st.get('width', 0)}x{st.get('height', 0)} {st.get('codec', '')} | {rep['frames_analyzed']} "
+        f"| {rep['effective_fps']:.1f} / {rep['target_fps']:.1f} "
+        f"| {rep['dt_p50_ms']:.1f} / {rep['dt_p95_ms']:.1f} / {rep['dt_p99_ms']:.1f} "
+        f"| {rep['dropped_frames']} ({rep['drop_pct']:.1f}%) / {rep['frozen_dup_frames']} ({rep['freeze_pct']:.1f}%) "
+        f"| {rep['flicker_ev_p95']:.3f} / {rep['flicker_ev_max']:.3f} "
+        f"| {rep['awb_jitter_cb_cr']:.2f} | {rep['af_hunting_cycles']} cyc | {z_info} | {flags} |",
+    ]
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation, MultiCam consistency, regression diff & blind-audit crop generator"
+        description="Automated multi-scene Camera IQ evaluation, MultiCam consistency, video audit, regression diff & blind-audit crop generator"
+    )
+    ap.add_argument(
+        "--video",
+        type=pathlib.Path,
+        help="Run objective video stream audit on a .mov/.mp4 file or frame directory (pacing, drops, flicker, AF hunting, stepless zoom)",
+    )
+    ap.add_argument("--target-fps", type=float, default=None, help="Override target FPS for --video (default: auto from stream)")
+    ap.add_argument("--max-frames", type=int, default=360, help="Max frames to analyze in --video (default: 360)")
+    ap.add_argument("--analyze-width", type=int, default=480, help="Analysis width for --video pixel metrics (default: 480)")
+    ap.add_argument(
+        "--video-mode",
+        choices=("standard", "zoom_ramp"),
+        default="standard",
+        help="Video audit profile ('zoom_ramp' enforces Magnifier/pinch stepless zoom checks)",
     )
     ap.add_argument(
         "--multicam",
@@ -1781,6 +2309,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.video:
+        vrep = evaluate_video(
+            args.video,
+            target_fps=args.target_fps,
+            max_frames=args.max_frames,
+            analyze_width=args.analyze_width,
+            video_mode=args.video_mode,
+        )
+        md = format_video_markdown(vrep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(vrep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not vrep["overall_pass"]:
+            return 2
+        return 0
 
     if args.multicam or args.multicam_manifest:
         mthr = MulticamThresholds(
@@ -1898,7 +2446,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, or --multicam-manifest is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, or --video is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]
