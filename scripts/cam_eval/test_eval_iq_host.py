@@ -3543,6 +3543,245 @@ class TestEvalIQ(unittest.TestCase):
             self.assertNotIn("<script>cb()</script>", ht)
             self.assertIn("&lt;script&gt;cb()&lt;/script&gt;", ht)
 
+    def test_77_fleet_live_com7_transient_retry_recovery_and_timing_table(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_com7_retry_") as td:
+            repo = pathlib.Path(td) / "repo"
+            (repo / "scripts").mkdir(parents=True)
+            stub = (
+                "import argparse\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--com7')\n"
+                "ap.add_argument('--hot-py')\n"
+                "ap.add_argument('--timeout')\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "ap.parse_args()\n"
+            )
+            (repo / "scripts" / "verify_alpha_live.py").write_text(stub, encoding="utf-8")
+            (repo / "scripts" / "verify_beta_live.py").write_text(stub, encoding="utf-8")
+
+            calls: dict = {"alpha": 0, "beta": 0}
+            in_flight = 0
+            max_in_flight = 0
+
+            def mock_runner(script: pathlib.Path, args: list, wall_timeout: int):
+                nonlocal in_flight, max_in_flight
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    if "alpha" in script.name:
+                        calls["alpha"] += 1
+                        if calls["alpha"] == 1:
+                            raise subprocess.TimeoutExpired(cmd=[str(script)], timeout=wall_timeout)
+                        if calls["alpha"] == 2:
+                            return (1, "", "PermissionError: Access is denied on COM7")
+                        return (
+                            0,
+                            json.dumps({
+                                "schema": "nx789j.alpha.verify.v1",
+                                "verdict": "PASS",
+                                "readonly": True,
+                                "checks_passed": 5,
+                                "checks_failed": 0,
+                            }),
+                            "",
+                        )
+                    calls["beta"] += 1
+                    return (
+                        1,
+                        json.dumps({
+                            "schema": "nx789j.beta.verify.v1",
+                            "verdict": "FAIL",
+                            "readonly": True,
+                            "checks_passed": 3,
+                            "checks_failed": 1,
+                            "failures": ["real_hw_err <script>err()</script>"],
+                        }),
+                        "",
+                    )
+                finally:
+                    in_flight -= 1
+
+            res, meta = fd.run_live_com7_fleet(
+                repo_root=repo,
+                port="COM7",
+                com7_retries=2,
+                inter_job_delay_ms=0,
+                runner_fn=mock_runner,
+            )
+            self.assertEqual(max_in_flight, 1)
+            self.assertEqual(len(meta), 2)
+            by_tag = {m["tag"]: m for m in meta}
+            m_alpha = next(v for k, v in by_tag.items() if "alpha" in k)
+            m_beta = next(v for k, v in by_tag.items() if "beta" in k)
+            self.assertEqual(m_alpha["verdict"], "PASS")
+            self.assertEqual(m_alpha["attempts"], 3)
+            self.assertTrue(m_alpha["retried"])
+            self.assertEqual(m_alpha["rc"], 0)
+            # Real parseable contract FAIL MUST NOT be retried
+            self.assertEqual(m_beta["verdict"], "FAIL")
+            self.assertEqual(m_beta["attempts"], 1)
+            self.assertFalse(m_beta["retried"])
+            self.assertEqual(m_beta["rc"], 1)
+
+            fleet = fd.build_fleet_summary(res)
+            fleet["live_com7_runs"] = meta
+            md = fd.render_fleet_markdown(fleet)
+            ht = fd.render_fleet_html(fleet)
+            self.assertIn("Live COM7 Sequential Execution Telemetry", md)
+            self.assertIn("Live COM7 Sequential Execution Telemetry", ht)
+            self.assertIn("verify_alpha_live.py:com7", ht)
+            self.assertNotIn("<script>err()</script>", ht)
+            self.assertIn("&lt;script&gt;err()&lt;/script&gt;", ht)
+            self.assertNotIn("\r", ht)
+            self.assertNotIn("http://", ht)
+            self.assertNotIn("https://", ht)
+
+    def test_78_fleet_live_com7_hot_py_preflight_resolution_and_missing_reject(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_com7_hotpy_") as td:
+            repo = pathlib.Path(td) / "repo"
+            (repo / "scripts" / "host").mkdir(parents=True)
+            hot_stub = repo / "scripts" / "host" / "hot.py"
+            hot_stub.write_text("# stub hot.py\n", encoding="utf-8")
+            (repo / "scripts" / "verify_demo_live.py").write_text(
+                "import argparse\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--com7')\n"
+                "ap.add_argument('--hot-py')\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "ap.parse_args()\n",
+                encoding="utf-8",
+            )
+            resolved = fd.resolve_live_hot_py(repo)
+            self.assertEqual(resolved, hot_stub)
+
+            seen_args: list = []
+
+            def rec_runner(script: pathlib.Path, args: list, wall_timeout: int):
+                seen_args.append(list(args))
+                return (0, json.dumps({"schema": "nx789j.demo.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 2, "checks_failed": 0}), "")
+
+            fd.run_live_com7_fleet(repo_root=repo, port="COM7", runner_fn=rec_runner)
+            self.assertEqual(len(seen_args), 1)
+            self.assertIn("--hot-py", seen_args[0])
+            self.assertIn(str(hot_stub), seen_args[0])
+
+            missing = repo / "does_not_exist_hot.py"
+            with self.assertRaises(FileNotFoundError):
+                fd.resolve_live_hot_py(repo, explicit=missing, require_exists=True)
+
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--run-live-com7", "COM7", "--hot-py", str(missing), "--repo-root", str(repo),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--hot-py not found", r.stderr)
+
+    def test_79_fleet_camera_batch_diff_v1_ingestion_and_html_md_render(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fleet_cb_ok_") as td:
+            tdp = pathlib.Path(td)
+            bdir, cdir, fdir = tdp / "base", tdp / "cand", tdp / "fleet"
+            bdir.mkdir(); cdir.mkdir(); fdir.mkdir()
+            ex_good = {"mode": "exif_audit", "overall_pass": True, "mean_exif_score_10": 10.0, "files": [{"filename": "1x.heic", "make": "Apple", "model": "iPhone 17 Pro", "lens_model": "back", "focal_length_mm": 6.77, "focal_length_35mm": 24.0, "f_number": 1.78, "exposure_time_s": 0.016, "iso": 160, "datetime": "2026:12:07 07:00:00", "color_profile": "Display P3", "is_display_p3": True, "exif_score_10": 10.0, "failures": []}]}
+            base_files = {
+                "eval_1x.json": {"reference": "Stock", "samples": [{"label": "Stock", "parity_score_10": 10.0}, {"label": "iOS", "delta_ev_lin_mean": -0.08, "shadow_cast_norm": 1.2, "mtf50_center": 0.43, "noise_sigma_y": 1.0, "parity_score_10": 9.20}]},
+                "multicam.json": {"mode": "multicam", "overall_pass": True, "multicam_score_10": 9.30, "failures": []},
+                "video_audit.json": {"mode": "video", "overall_pass": True, "video_score_10": 9.40, "drop_pct": 0.0, "freeze_pct": 0.0, "af_hunting_cycles": 0, "failures": []},
+                "portrait.json": {"mode": "portrait", "overall_pass": True, "portrait_score_10": 9.15, "edge_halo_width_px": 2.0, "failures": []},
+                "raw_audit.json": {"mode": "raw_audit", "overall_pass": True, "raw_score_10": 9.50, "defect_cluster_count": 0, "failures": []},
+                "exif_audit.json": ex_good,
+            }
+            cand_files = json.loads(json.dumps(base_files))
+            cand_files["eval_1x.json"]["samples"][1]["parity_score_10"] = 9.55
+            for fn, obj in base_files.items():
+                (bdir / fn).write_text(json.dumps(obj), encoding="utf-8")
+            for fn, obj in cand_files.items():
+                (cdir / fn).write_text(json.dumps(obj), encoding="utf-8")
+
+            cb_rep = iq.compare_wave_dirs(bdir, cdir, require_p3=True)
+            (fdir / "cam_batch_diff.json").write_text(json.dumps(cb_rep), encoding="utf-8")
+            (fdir / "fan_verify.json").write_text(
+                json.dumps({"schema": "nx789j.fan.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 10, "checks_failed": 0}),
+                encoding="utf-8",
+            )
+
+            bun = tdp / "bundle_cb"
+            h_out, m_out, j_out = tdp / "f.html", tdp / "f.md", tdp / "f.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(fdir), "--wave-name", "v58-w25",
+                    "--export-bundle", str(bun),
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "PASS")
+            self.assertEqual(fj["counts"]["cam_batch_compared"], 6)
+            self.assertEqual(fj["counts"]["cam_batch_regressed"], 0)
+            self.assertEqual(fj["camera_batch_diff"]["schema"], "nx789j.cam_iq.compare_batch.v1")
+            self.assertIn("Camera Multi-Modality Cross-Wave Batch Diff", h_out.read_text(encoding="utf-8"))
+            self.assertIn("Camera 6-Modality Cross-Wave Batch Diff", m_out.read_text(encoding="utf-8"))
+            man = json.loads((bun / "bundle_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(man["camera_batch_verdict"], "PASS")
+            self.assertEqual(man["cam_batch_compared"], 6)
+            self.assertEqual(man["cam_batch_regressed"], 0)
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bun), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+
+    def test_80_fleet_camera_batch_diff_v1_regression_gate_and_xss_exit2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fleet_cb_bad_") as td:
+            tdp = pathlib.Path(td)
+            bdir, cdir, fdir = tdp / "base", tdp / "cand", tdp / "fleet"
+            bdir.mkdir(); cdir.mkdir(); fdir.mkdir()
+            (bdir / "video_audit.json").write_text(json.dumps({"mode": "video", "overall_pass": True, "video_score_10": 9.4, "drop_pct": 0.0, "freeze_pct": 0.0, "af_hunting_cycles": 0, "failures": []}), encoding="utf-8")
+            (bdir / "raw_audit.json").write_text(json.dumps({"mode": "raw_audit", "overall_pass": True, "raw_score_10": 9.5, "defect_cluster_count": 0, "failures": []}), encoding="utf-8")
+            # Candidate regresses video with XSS payload and omits raw_audit
+            (cdir / "video_audit.json").write_text(json.dumps({"mode": "video", "overall_pass": False, "video_score_10": 7.2, "drop_pct": 4.5, "freeze_pct": 2.0, "af_hunting_cycles": 3, "failures": ["DROP <script>cbd()</script>"]}), encoding="utf-8")
+
+            cb_rep = iq.compare_wave_dirs(bdir, cdir)
+            (fdir / "cam_batch_diff.json").write_text(json.dumps(cb_rep), encoding="utf-8")
+            (fdir / "fan_verify.json").write_text(
+                json.dumps({"schema": "nx789j.fan.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 10, "checks_failed": 0}),
+                encoding="utf-8",
+            )
+
+            h_out, j_out = tdp / "bad_f.html", tdp / "bad_f.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(fdir), "--html-out", str(h_out), "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "FAIL")
+            self.assertFalse(fj["overall_pass"])
+            self.assertGreaterEqual(fj["counts"]["cam_batch_regressed"], 2)
+            codes = {a["code"] for a in fj["action_items"] if a["severity"] == "P1_HIGH"}
+            self.assertIn("CAM_BATCH_VIDEO_REGRESSED", codes)
+            self.assertIn("CAM_BATCH_RAW_AUDIT_REGRESSED", codes)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>cbd()</script>", ht)
+            self.assertIn("&lt;script&gt;cbd()&lt;/script&gt;", ht)
+            self.assertNotIn("\r", ht)
+            self.assertNotIn("http://", ht)
+            self.assertNotIn("https://", ht)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

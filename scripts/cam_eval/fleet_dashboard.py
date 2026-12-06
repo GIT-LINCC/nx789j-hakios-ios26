@@ -53,6 +53,7 @@ FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
 FLEET_TREND_SCHEMA = "nx789j.fleet.trend.v1"
 FLEET_BUNDLE_SCHEMA = "nx789j.fleet.bundle.v1"
 FLEET_BUNDLE_VERIFY_SCHEMA = "nx789j.fleet.bundle_verify.v1"
+CAM_BATCH_DIFF_SCHEMA = "nx789j.cam_iq.compare_batch.v1"
 
 SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
@@ -386,10 +387,14 @@ def build_fleet_summary(
     """Aggregate all subsystem contracts, `*.diff.v1` regression gates & camera IQ reports."""
     subsystems_by_key: Dict[str, Dict[str, Any]] = {}
     diffs_by_schema: Dict[str, Dict[str, Any]] = {}
+    cam_batch_diff: Optional[Dict[str, Any]] = None
     cam_inputs: List[Tuple[str, Dict[str, Any]]] = []
 
     for tag, obj in inputs:
         if not isinstance(obj, dict):
+            continue
+        if str(obj.get("schema") or "") == CAM_BATCH_DIFF_SCHEMA:
+            cam_batch_diff = obj
             continue
         diff_row = normalize_subsystem_diff(obj, source=tag)
         if diff_row is not None:
@@ -451,6 +456,30 @@ def build_fleet_summary(
                 "detail": "; ".join(sd["blocking_reasons"][:3]) or f"{sd['schema']} reported regression",
             })
 
+    cb_compared = 0
+    cb_regressed = 0
+    if isinstance(cam_batch_diff, dict):
+        cb_sm = cam_batch_diff.get("summary") or {}
+        cb_compared = int(cb_sm.get("modalities_compared") or len(cam_batch_diff.get("modalities") or []))
+        cb_regressed = int(cb_sm.get("regressed") or 0) + int(cb_sm.get("missing") or 0)
+        if not cam_batch_diff.get("overall_pass", True):
+            for mod in cam_batch_diff.get("modalities") or []:
+                if isinstance(mod, dict) and mod.get("outcome") in ("REGRESSED", "MISSING"):
+                    mk = str(mod.get("modality") or "cam")
+                    actions.append({
+                        "severity": "P1_HIGH",
+                        "domain": f"Camera Batch Diff ({mod.get('label', mk)})",
+                        "code": f"CAM_BATCH_{mk.upper()}_REGRESSED",
+                        "detail": "; ".join(mod.get("reasons") or ["modality regressed"])[:240],
+                    })
+            if not any(a["code"].startswith("CAM_BATCH_") for a in actions):
+                actions.append({
+                    "severity": "P1_HIGH",
+                    "domain": "Camera Batch Diff",
+                    "code": "CAM_BATCH_REGRESSED",
+                    "detail": "; ".join(cam_batch_diff.get("blocking_reasons") or ["batch regression detected"])[:240],
+                })
+
     if cam_bundle is not None:
         tr = cam_bundle.get("triage") or {}
         for s in tr.get("suspects", []):
@@ -481,7 +510,7 @@ def build_fleet_summary(
     p01_cnt = sum(1 for a in actions if a["severity"] in ("P0_CRITICAL", "P1_HIGH"))
     safety_ok = all(not s["safety_breaches"] for s in subsystems)
 
-    if fail_cnt > 0 or diffs_reg > 0 or p01_cnt > 0 or not safety_ok:
+    if fail_cnt > 0 or diffs_reg > 0 or cb_regressed > 0 or p01_cnt > 0 or not safety_ok:
         fleet_status = "FAIL"
     elif warn_cnt > 0 or len(actions) > 0:
         fleet_status = "WARN"
@@ -502,12 +531,15 @@ def build_fleet_summary(
             "diffs_total": len(subsystem_diffs),
             "diffs_pass": diffs_pass,
             "diffs_regressed": diffs_reg,
+            "cam_batch_compared": cb_compared,
+            "cam_batch_regressed": cb_regressed,
             "p0_critical": sum(1 for a in actions if a["severity"] == "P0_CRITICAL"),
             "p1_high": sum(1 for a in actions if a["severity"] == "P1_HIGH"),
             "p2_medium": sum(1 for a in actions if a["severity"] == "P2_MEDIUM"),
         },
         "subsystems": subsystems,
         "subsystem_diffs": subsystem_diffs,
+        "camera_batch_diff": cam_batch_diff,
         "action_items": actions,
         "camera_dashboard": cam_bundle,
     }
@@ -562,6 +594,35 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
             lines.append(
                 f"| `{d['domain']}` | `{d['schema']}` | **{d['verdict']}** "
                 f"| {d['checks_passed']}/{d['checks_failed']} | {'; '.join(notes)} |"
+            )
+
+    cb_diff = fleet.get("camera_batch_diff")
+    if isinstance(cb_diff, dict) and cb_diff.get("modalities"):
+        lines.extend([
+            "",
+            f"## Camera 6-Modality Cross-Wave Batch Diff (`{cb_diff.get('verdict', 'UNKNOWN')}`)",
+            "| Modality | Score/10 (Base -> Cand / d) | Outcome | Reasons / Improvements |",
+            "| --- | :---: | :---: | --- |",
+        ])
+        for r in cb_diff.get("modalities", []):
+            bs = f"{r['base_score_10']:.2f}" if r.get("base_score_10") is not None else "-"
+            cs = f"{r['cand_score_10']:.2f}" if r.get("cand_score_10") is not None else "-"
+            ds = f" ({r['delta']:+.2f})" if r.get("delta") is not None else ""
+            notes = (r.get("reasons") or [])[:3] or ([f"+{x}" for x in (r.get("improvements") or [])[:3]] or ["none"])
+            lines.append(f"| **{r.get('label', r.get('modality'))}** (`{r.get('modality')}`) | {bs} -> {cs}{ds} | **{r.get('outcome')}** | {'; '.join(notes)} |")
+
+    lv_runs = fleet.get("live_com7_runs") or []
+    if lv_runs:
+        lines.extend([
+            "",
+            "## Live COM7 Sequential Execution Telemetry",
+            "| # | Job | Schema | Verdict | RC | Attempts | Elapsed (ms) | Note |",
+            "| ---: | --- | --- | :---: | ---: | ---: | ---: | --- |",
+        ])
+        for i, lr in enumerate(lv_runs, 1):
+            lines.append(
+                f"| {i} | `{lr.get('tag', '')}` | `{lr.get('schema', '')}` | **{lr.get('verdict', '')}** "
+                f"| {lr.get('rc', 0)} | {lr.get('attempts', 1)} | {lr.get('elapsed_ms', 0)} | {lr.get('error_summary') or 'ok'} |"
             )
 
     cb = fleet.get("camera_dashboard")
@@ -640,6 +701,52 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
             "<tbody>" + "\n".join(d_rows) + "</tbody></table></div></section>\n"
         )
 
+    # 2c. Camera 6-modality batch diff (`nx789j.cam_iq.compare_batch.v1`)
+    cb_diff_section = ""
+    cb_diff = fleet.get("camera_batch_diff")
+    if isinstance(cb_diff, dict) and cb_diff.get("modalities"):
+        cb_rows = []
+        for r in cb_diff.get("modalities", []):
+            oc = str(r.get("outcome") or "PASS")
+            ccls = "pill-p0" if oc in ("REGRESSED", "MISSING") else ("pill-ok" if oc in ("PASS", "IMPROVED") else "pill-p2")
+            bs = f"{r['base_score_10']:.2f}" if r.get("base_score_10") is not None else "-"
+            cs = f"{r['cand_score_10']:.2f}" if r.get("cand_score_10") is not None else "-"
+            ds = f" ({r['delta']:+.2f})" if r.get("delta") is not None else ""
+            notes = (r.get("reasons") or [])[:3] or ([f"+{x}" for x in (r.get("improvements") or [])[:3]] or ["none"])
+            cb_rows.append(
+                f"<tr><td><b>{esc(str(r.get('label', r.get('modality'))), quote=True)}</b> <code>{esc(str(r.get('modality', '')), quote=True)}</code></td>"
+                f"<td>{esc(bs, quote=True)} &rarr; <b>{esc(cs, quote=True)}</b>{esc(ds, quote=True)}</td>"
+                f"<td><span class='pill {ccls}'>{esc(oc, quote=True)}</span></td>"
+                f"<td>{esc('; '.join(notes), quote=True)}</td></tr>"
+            )
+        cb_diff_section = (
+            f"<section class=\"card\"><h2>Camera Multi-Modality Cross-Wave Batch Diff (<code>{CAM_BATCH_DIFF_SCHEMA}</code> — {esc(str(cb_diff.get('verdict', '')), quote=True)})</h2>"
+            "<div class=\"tbl-wrap\"><table><thead><tr><th>Modality</th><th>Score/10</th><th>Outcome</th><th>Reasons / Improvements</th></tr></thead>"
+            "<tbody>" + "\n".join(cb_rows) + "</tbody></table></div></section>\n"
+        )
+
+    # 2d. Live COM7 sequential execution timing & exit telemetry
+    live_runs_section = ""
+    lv_runs = fleet.get("live_com7_runs") or []
+    if lv_runs:
+        lv_rows = []
+        for i, lr in enumerate(lv_runs, 1):
+            v_str = str(lr.get("verdict") or "UNKNOWN").upper()
+            lcls = "pill-ok" if v_str in ("PASS", "OK") else ("pill-p1" if v_str == "WARN" else "pill-p0")
+            lv_rows.append(
+                f"<tr><td>{i}</td><td><code>{esc(str(lr.get('tag', '')), quote=True)}</code></td>"
+                f"<td><code>{esc(str(lr.get('schema', '')), quote=True)}</code></td>"
+                f"<td><span class='pill {lcls}'>{esc(v_str, quote=True)}</span></td>"
+                f"<td>{int(lr.get('rc', 0))}</td><td>{int(lr.get('attempts', 1))}</td>"
+                f"<td>{int(lr.get('elapsed_ms', 0))} ms</td>"
+                f"<td>{esc(str(lr.get('error_summary') or 'ok'), quote=True)}</td></tr>"
+            )
+        live_runs_section = (
+            "<section class=\"card\"><h2>Live COM7 Sequential Execution Telemetry</h2><div class=\"tbl-wrap\"><table>"
+            "<thead><tr><th>#</th><th>Job</th><th>Schema</th><th>Verdict</th><th>RC</th><th>Attempts</th><th>Elapsed</th><th>Diagnostic</th></tr></thead>"
+            "<tbody>" + "\n".join(lv_rows) + "</tbody></table></div></section>\n"
+        )
+
     # 3. Camera IQ Trend SVG + Subscore bars (if camera data present)
     cam_section = ""
     if led.get("rows") or cb.get("latest_subscores"):
@@ -715,6 +822,8 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         "<thead><tr><th>#</th><th>Severity</th><th>Domain</th><th>Code</th><th>Evidence &amp; Action</th></tr></thead>"
         "<tbody>" + "\n".join(act_rows) + "</tbody></table></div></section>\n"
         + diff_section
+        + cb_diff_section
+        + live_runs_section
         + cam_section + "\n"
         + "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py (zero external assets).</footer>\n"
         + "</div></body>\n</html>\n"
@@ -737,7 +846,7 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
         mode = str(obj.get("mode") or "")
         is_contract = (
             schema.startswith("nx789j.")
-            and (".verify." in schema or ".series." in schema or ".serial." in schema or ".diff." in schema or ".compare." in schema)
+            and (".verify." in schema or ".series." in schema or ".serial." in schema or ".diff." in schema or ".compare." in schema or schema == CAM_BATCH_DIFF_SCHEMA)
             and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA)
         )
         is_cam = (
@@ -1114,6 +1223,71 @@ def discover_live_com7_jobs(
     return jobs
 
 
+def resolve_live_hot_py(
+    repo_root: pathlib.Path,
+    explicit: Optional[pathlib.Path] = None,
+    require_exists: bool = True,
+) -> Optional[pathlib.Path]:
+    """Read-only preflight resolution for `hot.py` before running sequential `--run-live-com7` jobs."""
+    if explicit is not None:
+        hp = pathlib.Path(explicit)
+        if require_exists and not hp.is_file():
+            raise FileNotFoundError(f"--hot-py not found: {hp}")
+        return hp
+    for rel in ("scripts/host/hot.py", "scripts/hot.py", "tools/hot.py"):
+        cand = repo_root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _is_transient_com7_error(
+    rc: int,
+    stdout: str,
+    stderr: str,
+    parsed: Optional[Dict[str, Any]],
+    timed_out: bool,
+) -> bool:
+    """Return True ONLY for transient serial-busy/timeout/transport glitches; NEVER retry real contract FAILs."""
+    if timed_out:
+        return True
+    if parsed is not None:
+        return False
+    blob = ((stderr or "") + "\n" + (stdout or "")).lower()
+    if not blob.strip():
+        return True
+    non_transient = (
+        "syntaxerror",
+        "indentationerror",
+        "modulenotfounderror",
+        "importerror",
+        "unrecognized arguments",
+        "invalid choice",
+    )
+    if any(tok in blob for tok in non_transient):
+        return False
+    transient_tokens = (
+        "busy",
+        "access is denied",
+        "permissionerror",
+        "serialexception",
+        "clearcommerror",
+        "timed out",
+        "timeout",
+        "hotr",
+        "crc",
+        "eof",
+        "broken pipe",
+        "disconnected",
+        "in use",
+        "device not ready",
+        "com",
+    )
+    return (rc != 0 and any(tok in blob for tok in transient_tokens)) or any(
+        tok in blob for tok in ("access is denied", "permissionerror", "serialexception", "timed out", "busy")
+    )
+
+
 def run_live_com7_fleet(
     repo_root: pathlib.Path,
     port: str,
@@ -1124,13 +1298,20 @@ def run_live_com7_fleet(
     inter_job_delay_ms: int = 150,
     save_verdicts_dir: Optional[pathlib.Path] = None,
     only_filter: Optional[Sequence[str]] = None,
+    com7_retries: int = 0,
     runner_fn: Optional[Callable[[pathlib.Path, List[str], int], Tuple[int, str, str]]] = None,
 ) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
     """Strictly SEQUENTIAL read-only COM7 live fleet runner (zero serial contention, zero writes)."""
+    max_retries = max(0, min(3, int(com7_retries)))
+    resolved_hot = resolve_live_hot_py(
+        repo_root=repo_root,
+        explicit=hot_py,
+        require_exists=(hot_py is not None and runner_fn is None),
+    )
     jobs = discover_live_com7_jobs(
         repo_root=repo_root,
         port=port,
-        hot_py=hot_py,
+        hot_py=resolved_hot,
         include_series=include_series,
         interval_ms=interval_ms,
         timeout_s=timeout_s,
@@ -1156,65 +1337,99 @@ def run_live_com7_fleet(
         dom = re.sub(r"^verify_|_live\.py$", "", script.name) or "unknown"
         fallback_schema = f"nx789j.{dom}.{'series' if is_ser else 'verify'}.v1"
 
-        try:
-            if runner_fn is not None:
-                rc, stdout, stderr = runner_fn(script, args, wall_timeout)
-            else:
-                proc = subprocess.run(
-                    [sys.executable, str(script)] + args,
-                    capture_output=True, text=True, timeout=wall_timeout,
-                )
-                rc, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
-            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
-            parsed = _parse_json_from_stdout(stdout)
-            if parsed is not None:
-                parsed["_live_elapsed_ms"] = elapsed_ms
-                if rc != 0 and str(parsed.get("verdict") or parsed.get("status") or "").upper() in ("", "PASS", "OK"):
-                    parsed["verdict"] = "FAIL"
-                    parsed.setdefault("failures", []).append(f"live_nonzero_rc={rc}")
-                payload = parsed
-            else:
+        attempts = 0
+        last_rc = 0
+        err_summary = ""
+        payload: Dict[str, Any] = {}
+
+        for attempt in range(1, max_retries + 2):
+            attempts = attempt
+            timed_out = False
+            rc = 0
+            stdout = ""
+            stderr = ""
+            parsed: Optional[Dict[str, Any]] = None
+            try:
+                if runner_fn is not None:
+                    rc, stdout, stderr = runner_fn(script, args, wall_timeout)
+                else:
+                    proc = subprocess.run(
+                        [sys.executable, str(script)] + args,
+                        capture_output=True, text=True, timeout=wall_timeout,
+                    )
+                    rc, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
+                last_rc = int(rc)
+                parsed = _parse_json_from_stdout(stdout)
+                if parsed is not None:
+                    if rc != 0 and str(parsed.get("verdict") or parsed.get("status") or "").upper() in ("", "PASS", "OK"):
+                        parsed["verdict"] = "FAIL"
+                        parsed.setdefault("failures", []).append(f"live_nonzero_rc={rc}")
+                    payload = parsed
+                    f_list = payload.get("failures") or payload.get("errors") or []
+                    err_summary = "; ".join(str(x) for x in f_list[:2]) if isinstance(f_list, list) and f_list else ""
+                    break
+                diag = (stderr or stdout).strip()[:180]
+                err_summary = f"live_com7_invalid_json(rc={rc}): {diag}"
                 payload = {
                     "schema": fallback_schema,
                     "verdict": "FAIL",
                     "readonly": True,
                     "mode": "live-com7-series" if is_ser else "live-com7",
-                    "failures": [f"live_com7_invalid_json(rc={rc}): {(stderr or stdout).strip()[:180]}"],
-                    "_live_elapsed_ms": elapsed_ms,
+                    "failures": [err_summary],
                 }
-        except subprocess.TimeoutExpired:
-            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
-            payload = {
-                "schema": fallback_schema,
-                "verdict": "FAIL",
-                "readonly": True,
-                "mode": "live-com7-series" if is_ser else "live-com7",
-                "failures": [f"live_com7_timeout(>{wall_timeout}s) on {port}"],
-                "_live_elapsed_ms": elapsed_ms,
-            }
-        except Exception as exc:
-            elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
-            payload = {
-                "schema": fallback_schema,
-                "verdict": "FAIL",
-                "readonly": True,
-                "mode": "live-com7-series" if is_ser else "live-com7",
-                "failures": [f"live_com7_exception: {exc}"],
-                "_live_elapsed_ms": elapsed_ms,
-            }
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                last_rc = 124
+                err_summary = f"live_com7_timeout(>{wall_timeout}s) on {port}"
+                payload = {
+                    "schema": fallback_schema,
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "mode": "live-com7-series" if is_ser else "live-com7",
+                    "failures": [err_summary],
+                }
+            except Exception as exc:
+                last_rc = 1
+                err_summary = f"live_com7_exception: {exc}"
+                payload = {
+                    "schema": fallback_schema,
+                    "verdict": "FAIL",
+                    "readonly": True,
+                    "mode": "live-com7-series" if is_ser else "live-com7",
+                    "failures": [err_summary],
+                }
+
+            if attempt <= max_retries and _is_transient_com7_error(last_rc, stdout, stderr, parsed, timed_out):
+                if runner_fn is None and inter_job_delay_ms > 0:
+                    time.sleep(min(1.0, (inter_job_delay_ms * attempt) / 1000.0))
+                continue
+            break
+
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+        payload["_live_elapsed_ms"] = elapsed_ms
+        payload["_live_attempts"] = attempts
+        payload["_live_rc"] = last_rc
+
+        verdict_val = str(payload.get("verdict") or payload.get("status") or "UNKNOWN")
+        if not err_summary:
+            err_summary = "ok" if verdict_val.upper() in ("PASS", "OK") else "fail"
 
         results.append((tag, payload))
         meta.append({
             "tag": tag,
             "schema": payload.get("schema") or fallback_schema,
-            "verdict": payload.get("verdict") or payload.get("status") or "UNKNOWN",
-            "elapsed_ms": payload.get("_live_elapsed_ms", 0),
+            "verdict": verdict_val,
+            "rc": last_rc,
+            "attempts": attempts,
+            "retried": attempts > 1,
+            "elapsed_ms": elapsed_ms,
+            "error_summary": err_summary,
             "sequential_index": idx,
         })
         if save_verdicts_dir is not None:
             safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", tag).strip("_") + ".json"
             (save_verdicts_dir / safe_name).write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
             )
         if idx + 1 < len(jobs) and inter_job_delay_ms > 0 and runner_fn is None:
             time.sleep(inter_job_delay_ms / 1000.0)
@@ -2380,6 +2595,9 @@ def export_morning_bundle(
         "diffs_pass": fleet_obj.get("counts", {}).get("diffs_pass", 0),
         "diffs_total": fleet_obj.get("counts", {}).get("diffs_total", 0),
         "diffs_regressed": fleet_obj.get("counts", {}).get("diffs_regressed", 0),
+        "camera_batch_verdict": (fleet_obj.get("camera_batch_diff") or {}).get("verdict"),
+        "cam_batch_compared": fleet_obj.get("counts", {}).get("cam_batch_compared", 0),
+        "cam_batch_regressed": fleet_obj.get("counts", {}).get("cam_batch_regressed", 0),
         "safety_invariants_ok": bool(fleet_obj.get("safety_invariants_ok", False)),
         "artifact_count": len(artifacts) + 1,  # includes bundle_manifest.json
         "artifacts": artifacts,
@@ -2647,6 +2865,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--include-series", type=int, default=0, help="Also run --com7-series N (N>=2) on verifiers that support it")
     ap.add_argument("--interval-ms", type=int, default=500, help="Sample interval ms for --include-series (default: 500)")
     ap.add_argument("--inter-job-delay-ms", type=int, default=150, help="Pause ms between sequential COM7 verifiers (default: 150)")
+    ap.add_argument("--com7-retries", type=int, default=0, help="Max sequential retries (0..3) on transient COM7 serial-busy/timeout errors (default: 0)")
     ap.add_argument("--save-verdicts-dir", type=pathlib.Path, default=None, help="Optional dir to archive raw per-subsystem live JSON verdicts")
     ap.add_argument("--only", default=None, help="Optional comma-separated subsystem filter for --run-live-com7 (e.g. cam,fan,mpss)")
     ap.add_argument(
@@ -2753,17 +2972,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.run_live_com7:
         root = args.repo_root or THIS_DIR.parents[1]
         only_list = [x.strip() for x in args.only.split(",")] if args.only else None
-        lv_in, live_runs = run_live_com7_fleet(
-            repo_root=root,
-            port=args.run_live_com7,
-            hot_py=args.hot_py,
-            include_series=args.include_series,
-            interval_ms=args.interval_ms,
-            timeout_s=args.ci_timeout,
-            inter_job_delay_ms=args.inter_job_delay_ms,
-            save_verdicts_dir=args.save_verdicts_dir,
-            only_filter=only_list,
-        )
+        try:
+            lv_in, live_runs = run_live_com7_fleet(
+                repo_root=root,
+                port=args.run_live_com7,
+                hot_py=args.hot_py,
+                include_series=args.include_series,
+                interval_ms=args.interval_ms,
+                timeout_s=args.ci_timeout,
+                inter_job_delay_ms=args.inter_job_delay_ms,
+                save_verdicts_dir=args.save_verdicts_dir,
+                only_filter=only_list,
+                com7_retries=args.com7_retries,
+            )
+        except FileNotFoundError as exc:
+            ap.error(str(exc))
         inputs.extend(lv_in)
     if args.fleet_dir:
         inputs.extend(discover_fleet_inputs(args.fleet_dir))
