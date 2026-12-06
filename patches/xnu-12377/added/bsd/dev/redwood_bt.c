@@ -5178,12 +5178,10 @@ sysctl_nx789j_bt_nvm(__unused struct sysctl_oid *oidp, __unused void *arg1,
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_nvm, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_bt_nvm, "A", "NX789J QCC2072 BT NVM extension override (auto|b24|b2d|b2e|bin)");
 
-static int BT_COLD
-sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
-    __unused int arg2, struct sysctl_req *req)
+size_t BT_COLD
+redwood_bt_format_stats(char *buf, size_t cap)
 {
 	static const char *const state_names[5] = { "idle", "probing", "ready", "off", "error" };
-	char buf[1280];
 	size_t pos = 0;
 	uint32_t supp_p = 0, ref_cnt = 0, adv_cnt = 0, inq_cnt = 0, inq_comp = 0;
 	uint32_t h4_ok = 0, h4_resync = 0;
@@ -5192,6 +5190,11 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	uint16_t ref_op = 0;
 	uint8_t ref_st = 0;
 	int adv_best = -127, adv_last = -127, inq_best = -127, inq_last = -127;
+
+	if (buf == NULL || cap == 0) {
+		return 0;
+	}
+	buf[0] = '\0';
 
 	lck_mtx_lock(&g_bt_lock);
 	lck_mtx_lock(&g_h4_lock);
@@ -5226,14 +5229,14 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	lck_mtx_unlock(&g_h4_lock);
 
 	const char *st_s = (g_bt.state <= REDWOOD_BT_STATE_ERROR) ? state_names[g_bt.state] : "unk";
-	pos = buf_append(buf, sizeof(buf), pos,
+	pos = buf_append(buf, cap, pos,
 	    "state=%s mode=%u err=%d phase=%s "
 	    "bt_en(f=%u,a=%u,o=%u,r41=%#04x,on=%u,up=%u,dn=%u,rt=%u,brk=%u) sw_ctrl=%u ",
 	    st_s, g_bt.last_mode, g_bt.last_err, g_bt.phase[0] ? g_bt.phase : "idle",
 	    g_bt.bten_found ? 1u : 0u, (unsigned)g_bt.bten_apid, (unsigned)g_bt.bten_owner,
 	    (unsigned)g_bt.bten_r41_saved, g_bt.bten_on ? 1u : 0u, g_bt.power_up_cnt,
 	    g_bt.power_dn_cnt, g_bt.bringup_retries, g_bt.spmi_broken ? 1u : 0u, g_bt.sw_ctrl_level);
-	pos = buf_append(buf, sizeof(buf), pos,
+	pos = buf_append(buf, cap, pos,
 	    "se14(map=%u,fw=%#x,p=%u,txd=%u,rxd=%u,baud=%u,os=%u,div=%u,peri=%u,fb=%u) "
 	    "chip(ok=%u,prod=%#x,soc=%#x,rom=%#x,patch=%#x,sv=%#x,rv=%02x,pq=%u,bid=%#x/%u) ",
 	    g_bt.se14_mapped ? 1u : 0u, g_bt.se14_fw, g_bt.se14_proto, g_bt.tx_fifo_depth,
@@ -5243,7 +5246,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    (unsigned)g_bt.ver.rom_ver, (unsigned)g_bt.ver.patch_ver, g_bt.ver.soc_ver,
 	    (unsigned)g_bt.ver.rom_ver_byte, g_bt.ver.peach_no_fc48 ? 1u : 0u,
 	    (unsigned)g_bt.board_id, g_bt.bid_ok ? 1u : 0u);
-	pos = buf_append(buf, sizeof(buf), pos,
+	pos = buf_append(buf, cap, pos,
 	    "fw(part=%s,patch=%s/%uB/%us/m%u,nvm=%s/%uB/%us,rf=86:%02x%02x/222:%u/267:%u:%04x) "
 	    "hci(rst=%u,ver=%u,rev=%#x,lmp=%u,mfg=%#06x,sub=%#x) ",
 	    g_bt_fat.ready ? g_bt_fat.part : "none",
@@ -5257,7 +5260,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    (unsigned)g_bt.local_ver.hci_ver, (unsigned)g_bt.local_ver.hci_rev,
 	    (unsigned)g_bt.local_ver.lmp_ver, (unsigned)g_bt.local_ver.manufacturer,
 	    (unsigned)g_bt.local_ver.lmp_subver);
-	pos = buf_append(buf, sizeof(buf), pos,
+	pos = buf_append(buf, cap, pos,
 	    "bdaddr=%02x:%02x:%02x:%02x:%02x:%02x(ok=%u,def=%u,drv=%u) "
 	    "rx(tot=%u,lost=%u,ibs=%u) le(rep=%u,dev=%u) "
 	    "rssi(adv=%d/%d,inq=%d/%d) ",
@@ -5267,7 +5270,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.rx_bytes_total, g_bt.rx_lost, g_bt.rx_ibs_dropped,
 	    g_bt.le_reports, g_bt.le_devices,
 	    adv_best, adv_last, inq_best, inq_last);
-	pos = buf_append(buf, sizeof(buf), pos,
+	pos = buf_append(buf, cap, pos,
 	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,",
 	    g_bt.s3_enabled ? 1u : 0u, __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE), g_bt.s3_kctl_conns,
@@ -5275,7 +5278,7 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.s3_vsc_answered, g_bt.s3_lpcore_vsc, g_bt.s3_scan_cmds,
 	    (unsigned)g_bt.s3_scan_enabled, g_bt.s3_inq_cmds, inq_comp,
 	    (unsigned)g_bt.s3_scan_en_mode);
-	pos = buf_append(buf, sizeof(buf), pos,
+	pos = buf_append(buf, cap, pos,
 	    "adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
 	    "aud(acl=%u,sco=%u,iso=%u,am=%u,cmd=%u,rst=%u,hid=%u,nrdy=%u,kw=%u) "
 	    "shared_rails_touched=%u",
@@ -5287,14 +5290,46 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.s3_tx_not_ready, g_bt.s3_kctl_waits,
 	    g_bt.shared_rails_touched);
 	if (g_bt.build_info[0] != '\0') {
-		pos = buf_append(buf, sizeof(buf), pos, " build=\"%s\"", g_bt.build_info);
+		pos = buf_append(buf, cap, pos, " build=\"%s\"", g_bt.build_info);
 	}
 	lck_mtx_unlock(&g_bt_lock);
+	return pos;
+}
+
+static int BT_COLD
+sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char buf[1280];
+	size_t pos = redwood_bt_format_stats(buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, pos + 1u);
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_nx789j_bt_stats, "A", "NX789J QCC2072 BT Stage 2/3 status & telemetry");
+
+size_t
+redwood_bt_format_audio_link(const struct redwood_bt_audio_link *lnk, char *buf, size_t cap)
+{
+	int len;
+
+	if (lnk == NULL || buf == NULL || cap == 0) {
+		return 0;
+	}
+	len = snprintf(buf, cap,
+	    "srv=%u acl=%u sco=%u iso=%u a2dp=%u a2dp_codec=%u hfp_codec=%u hint=%u "
+	    "acl_tx=%u sco_tx=%u a2dp_tx=%u",
+	    (unsigned)lnk->serving, (unsigned)lnk->acl_active_cnt,
+	    (unsigned)lnk->sco_active_cnt, (unsigned)lnk->iso_active_cnt,
+	    (unsigned)lnk->a2dp_active, (unsigned)lnk->a2dp_codec,
+	    (unsigned)lnk->hfp_codec, (unsigned)lnk->route_hint,
+	    lnk->acl_tx_pkts, lnk->sco_tx_pkts, lnk->a2dp_tx_pkts);
+	if (len < 0) {
+		buf[0] = '\0';
+		return 0;
+	}
+	return ((size_t)len >= cap) ? (cap - 1u) : (size_t)len;
+}
 
 static int
 sysctl_nx789j_bt_audio_link SYSCTL_HANDLER_ARGS
@@ -5302,24 +5337,11 @@ sysctl_nx789j_bt_audio_link SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	struct redwood_bt_audio_link lnk;
 	char buf[224];
-	int len;
+	size_t len;
 
 	redwood_bt_get_audio_link(&lnk);
-	len = snprintf(buf, sizeof(buf),
-	    "srv=%u acl=%u sco=%u iso=%u a2dp=%u a2dp_codec=%u hfp_codec=%u hint=%u "
-	    "acl_tx=%u sco_tx=%u a2dp_tx=%u",
-	    (unsigned)lnk.serving, (unsigned)lnk.acl_active_cnt,
-	    (unsigned)lnk.sco_active_cnt, (unsigned)lnk.iso_active_cnt,
-	    (unsigned)lnk.a2dp_active, (unsigned)lnk.a2dp_codec,
-	    (unsigned)lnk.hfp_codec, (unsigned)lnk.route_hint,
-	    lnk.acl_tx_pkts, lnk.sco_tx_pkts, lnk.a2dp_tx_pkts);
-	if (len < 0) {
-		len = 0;
-	}
-	if ((size_t)len >= sizeof(buf)) {
-		len = (int)(sizeof(buf) - 1u);
-	}
-	return SYSCTL_OUT(req, buf, (size_t)len + 1u);
+	len = redwood_bt_format_audio_link(&lnk, buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, len + 1u);
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_bt_audio_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

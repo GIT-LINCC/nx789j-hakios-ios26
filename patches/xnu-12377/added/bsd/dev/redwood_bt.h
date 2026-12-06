@@ -432,6 +432,8 @@ bool     redwood_bt_sk_is_serving(void);   /* true when QCC2072 is ready & activ
 void     redwood_bt_sk_put(const uint8_t *p, uint32_t n);
 uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most);
 void     redwood_bt_get_audio_link(struct redwood_bt_audio_link *out);
+size_t   redwood_bt_format_stats(char *buf, size_t cap);
+size_t   redwood_bt_format_audio_link(const struct redwood_bt_audio_link *lnk, char *buf, size_t cap);
 
 bool     redwood_bt_is_ready(void);
 bool     redwood_bt_get_bdaddr(uint8_t out_display[6]);

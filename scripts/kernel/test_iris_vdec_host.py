@@ -21,6 +21,7 @@
          contract, empty finish_delayed_frames no-op, REDWOOD_IRIS_DEC=0 kill-switch
   3. Hygiene audit (pure LF CR=0, zero stale 'annibale' strings across all Iris files).
 """
+import json
 import os
 import pathlib
 import subprocess
@@ -729,6 +730,10 @@ static void test_kernel_decoder_suite(void) {
 	assert(IRIS_IOVA_RAW_SESSION_STRIDE == 0x18000000u);
 	assert(IRIS_SMMU_MAX_TABLES >= 1024u);
 	assert(IRIS_IOVA_RAW_BASE + IRIS_MAX_SESSIONS * IRIS_IOVA_RAW_SESSION_STRIDE <= 0xe0000000u);
+	g_iris.last_error = 0;
+	char c2py_iris[384];
+	assert(iris_format_diag(c2py_iris, sizeof(c2py_iris)) > 20u);
+	printf("C2PY_IRIS_S0:%s\n", c2py_iris);
 	struct iris_session_params sp13;
 	memset(&sp13, 0, sizeof(sp13));
 	sp13.codec_type = IRIS_CODEC_HEVC;
@@ -764,12 +769,21 @@ static void test_kernel_decoder_suite(void) {
 	assert(req.flags == IRIS_FRAME_DECODED && req.out_tag == 1302ULL);
 	assert(uhd_y[(size_t)2159u * 7680u + 7679u] == 0x6cu);
 	assert(uhd_uv[(size_t)1079u * 7680u + 7679u] == 0x93u);
+	assert(iris_format_diag(c2py_iris, sizeof(c2py_iris)) > 20u);
+	printf("C2PY_IRIS_S1:%s\n", c2py_iris);
 	free(uhd_y);
 	free(uhd_uv);
 	uint32_t sid13 = sp13.session_id;
 	mock_auto_reply_close(s13);
 	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid13, 0, &proc1) == 0);
 	assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u && g_mock_iova_zero_hits == 0u);
+	assert(iris_format_diag(c2py_iris, sizeof(c2py_iris)) > 20u);
+	printf("C2PY_IRIS_S2:%s\n", c2py_iris);
+	/* Wave-7 negative C->Py contract: simulated idle DMA leak must report dma_live=1 */
+	g_iris.sessions[0].bitstream.kva = (vm_offset_t)0x1000u;
+	assert(iris_format_diag(c2py_iris, sizeof(c2py_iris)) > 20u);
+	printf("C2PY_IRIS_LEAK:%s\n", c2py_iris);
+	g_iris.sessions[0].bitstream.kva = 0;
 	printf("  [PASS] kernel-13: 4K 10-bit HEVC Main10 (12 DPB + 12 RAW, 320MiB/384MiB IOVA) + full P010 copyout + 0 leaks\n");
 
 	free(out_y);
@@ -1541,12 +1555,66 @@ def main() -> int:
         ]
         subprocess.run(cmd_a, check=True)
         r_a = subprocess.run([str(ka_bin)], capture_output=True, text=True)
+        c2py_iris: dict[str, str] = {}
         if r_a.stdout:
-            print(r_a.stdout.strip())
+            for ln in r_a.stdout.strip().splitlines():
+                matched_tag = False
+                for tag in ("C2PY_IRIS_S0", "C2PY_IRIS_S1", "C2PY_IRIS_S2", "C2PY_IRIS_LEAK"):
+                    if ln.startswith(tag + ":"):
+                        c2py_iris[tag] = ln[len(tag) + 1:]
+                        matched_tag = True
+                        break
+                if not matched_tag:
+                    print(ln)
         if r_a.stderr:
             print(r_a.stderr.strip(), file=sys.stderr)
         assert r_a.returncode == 0, f"Suite A failed rc={r_a.returncode}"
         assert "SUITE_A_KERNEL_PASS" in r_a.stdout
+        assert len(c2py_iris) == 4, f"Missing C2PY_IRIS snapshots: {sorted(c2py_iris.keys())}"
+
+        # Wave-7 real C->Python Iris lifecycle (0 -> active -> 0, dma_live=0) & idle DMA leak guard
+        verifier = repo / "scripts/kernel/verify_bt_audio_iris_live.py"
+        assert verifier.is_file()
+        bt_idle = (
+            "state=ready mode=3 err=0 phase=ready "
+            "bt_en(f=1,a=629,o=0,r41=0x02,on=1,up=1,dn=0,rt=0,brk=0) sw_ctrl=0 "
+            "se14(map=1,fw=0x206,p=2,txd=48,rxd=48,baud=3200000,os=16,div=2,peri=1,fb=0) "
+            "chip(ok=1,prod=0x21,soc=0x40210200,rom=0x200,patch=0x0,sv=0x2000200,rv=20,pq=1,bid=0x2a/1) "
+            "fw(part=bluetooth_b,patch=gngbtfw20.mbn/165000B/675s/m3,nvm=gngbtnv20.b2a/3100B/13s,rf=86:0000/222:0/267:0:0000) "
+            "hci(rst=1,ver=13,rev=0x2000,lmp=13,mfg=0x001d,sub=0x2) "
+            "bdaddr=02:00:00:00:00:01(ok=1,def=0,drv=1) "
+            "rx(tot=4096,lost=0,ibs=0) le(rep=0,dev=0) rssi(adv=-127/-127,inq=-127/-127) "
+            "s3(en=1,srv=1,kctl=1/1,tx=64/2048B,rx=4096B,vsc=2,lp=1,sc=0/0,iq=0/0,se=3,"
+            "adv=0,inq=0,h4=64/0,acl=0/0,sco=0/0,iso=0/0,hwe=0,p18=1,ref=0/0x0:0x0) "
+            "aud(acl=0,sco=0,iso=0,am=0,cmd=0,rst=1,hid=0,nrdy=0,kw=0) shared_rails_touched=0"
+        )
+        base_env = {
+            "hw.nx789j_bt_stats": bt_idle,
+            "hw.nx789j_bt_audio_link": "srv=1 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=0 sco_tx=0 a2dp_tx=0",
+            "hw.nx789j_audio_route": "0",
+            "hw.nx789j_audio_adv_stats": "route=0 rchg=1 spk_route=0 mic_mode=0 mic_ch=1 mic_hw_ch=1 amic=3/1 aec=1/0 aec_f=0 aec_dtd=0 aec_erle_x10=0 ref_act=0 bt_srv=1 bt_acl=0 bt_sco=0 bt_iso=0 bt_air=0",
+        }
+        ser_payload = [
+            {**base_env, "hw.nx789j_iris_diag": c2py_iris["C2PY_IRIS_S0"]},
+            {**base_env, "hw.nx789j_iris_diag": c2py_iris["C2PY_IRIS_S1"]},
+            {**base_env, "hw.nx789j_iris_diag": c2py_iris["C2PY_IRIS_S2"]},
+        ]
+        p_is = subprocess.run(
+            [sys.executable, str(verifier), "--series-stdin", "--series-profile", "iris-session-lifecycle", "--json"],
+            input=json.dumps(ser_payload), capture_output=True, text=True, check=False,
+        )
+        assert p_is.returncode == 0, f"Iris C->Py lifecycle series failed:\n{p_is.stdout}\n{p_is.stderr}"
+        assert json.loads(p_is.stdout)["verdict"] == "PASS"
+
+        p_lk = subprocess.run(
+            [sys.executable, str(verifier), "--stdin", "--json"],
+            input=json.dumps({**base_env, "hw.nx789j_iris_diag": c2py_iris["C2PY_IRIS_LEAK"]}),
+            capture_output=True, text=True, check=False,
+        )
+        assert p_lk.returncode == 1, f"Iris C->Py DMA leak guard missed:\n{p_lk.stdout}"
+        lk_obj = json.loads(p_lk.stdout)
+        assert any("iris_idle_zero_dma_leak" in f for f in lk_obj["failures"]), lk_obj["failures"]
+        print("  [PASS] Wave-7 real C->Python Iris E2E (0->active->0 lifecycle PASS + real dma_live=1 leak CAUGHT)")
 
         ub_src = tdp / "test_user_vdec.c"
         ub_bin = tdp / "test_user_vdec"

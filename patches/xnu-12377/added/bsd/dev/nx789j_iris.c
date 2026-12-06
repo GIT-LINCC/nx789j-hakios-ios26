@@ -359,19 +359,43 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 	return err;
 }
 
-#ifndef NX789J_IRIS_HOST_TEST
-
-static int
-sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
-    struct sysctl_req *req)
+static uint32_t
+iris_count_session_dma_live_locked(void)
 {
-	char buf[320];
-	uint32_t active = 0;
+	uint32_t live = 0;
+
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		const struct iris_session *s = &g_iris.sessions[i];
+		if (s->bitstream.kva != 0) live++;
+		if (s->intern_bin.kva != 0) live++;
+		if (s->intern_comv.kva != 0) live++;
+		if (s->intern_non_comv.kva != 0) live++;
+		if (s->intern_line.kva != 0) live++;
+		if (s->intern_persist.kva != 0) live++;
+		if (s->intern_dpb.kva != 0) live++;
+		for (uint32_t j = 0; j < IRIS_ENC_BS_POOL_COUNT; j++) {
+			if (s->enc_bs[j].kva != 0) live++;
+		}
+		for (uint32_t j = 0; j < IRIS_RAW_POOL_MAX; j++) {
+			if (s->raw[j].kva != 0) live++;
+		}
+	}
+	return live;
+}
+
+size_t
+iris_format_diag(char *buf, size_t cap)
+{
+	uint32_t active = 0, dma_live = 0;
 	uint64_t enc_frames = 0, enc_avg_us = 0, dec_frames = 0, dec_avg_us = 0;
 	uint32_t enc_max_us = 0, dec_max_us = 0, enc_sess = 0, dec_sess = 0;
 	bool fw = false, hw = false, rpmh_act = false;
 	int last_err = 0;
+	int n;
 
+	if (buf == NULL || cap == 0) {
+		return 0;
+	}
 	iris_lock_acquire();
 	fw = g_iris.fw_present;
 	hw = g_iris.hw_ready;
@@ -390,14 +414,31 @@ sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 			active++;
 		}
 	}
+	dma_live = iris_count_session_dma_live_locked();
 	iris_lock_release();
 
-	snprintf(buf, sizeof(buf),
-	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u",
+	n = snprintf(buf, cap,
+	    "fw=%u hw=%u active=%u enc_sess=%u enc_frames=%llu enc_avg_us=%llu enc_max_us=%u dec_sess=%u dec_frames=%llu last_err=%d dec_avg_us=%llu dec_max_us=%u rpmh_active=%u dma_live=%u",
 	    fw ? 1u : 0u, hw ? 1u : 0u, active, enc_sess,
 	    (unsigned long long)enc_frames, (unsigned long long)enc_avg_us, enc_max_us,
 	    dec_sess, (unsigned long long)dec_frames, last_err,
-	    (unsigned long long)dec_avg_us, dec_max_us, rpmh_act ? 1u : 0u);
+	    (unsigned long long)dec_avg_us, dec_max_us, rpmh_act ? 1u : 0u, dma_live);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
+#ifndef NX789J_IRIS_HOST_TEST
+
+static int
+sysctl_nx789j_iris_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char buf[352];
+
+	(void)iris_format_diag(buf, sizeof(buf));
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
 

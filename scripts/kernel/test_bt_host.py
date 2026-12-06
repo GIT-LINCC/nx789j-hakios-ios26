@@ -9,10 +9,12 @@
     (3.2 Mbps fast path, Peach no-0xFC48 automatic fallback to 115200, clean power-off, panic quiesce)
 """
 from pathlib import Path
+import json
 import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parents[2]
@@ -22,6 +24,7 @@ BTSK_C_PATH = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_btsk.c"
 HOOK_PATH = REPO / "patches/xnu-12377/bt-hook-t111.patch"
 STAGE3_PATCH_PATH = REPO / "patches/xnu-12377/bt-stage3-t112.patch"
 BLUETOOL_PATH = REPO / "userland/bluetool_nx789j.c"
+VERIFIER_PATH = REPO / "scripts/kernel/verify_bt_audio_iris_live.py"
 SELF_PATH = Path(__file__).resolve()
 
 BT_H = BT_H_PATH.read_text(encoding="utf-8")
@@ -78,12 +81,15 @@ def run_c_test(name: str, code: str):
         res = subprocess.run([str(exe)], capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-        print(res.stdout.strip())
+        for ln in res.stdout.strip().splitlines():
+            if not ln.startswith("C2PY_"):
+                print(ln)
+        return res.stdout
 
 
 def test_static_redlines():
     # 1. Pure LF (CR=0) on all Stage 2 + Stage 3 deliverables
-    for p in (BT_H_PATH, BT_C_PATH, BTSK_C_PATH, HOOK_PATH, STAGE3_PATCH_PATH, BLUETOOL_PATH, SELF_PATH):
+    for p in (BT_H_PATH, BT_C_PATH, BTSK_C_PATH, HOOK_PATH, STAGE3_PATCH_PATH, BLUETOOL_PATH, VERIFIER_PATH, SELF_PATH):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR found in {p}"
 
@@ -1089,7 +1095,9 @@ def test_suite_fat_and_stage2_mock():
     # Remove SYSCTL_PROC macros & sysctl handlers that reference XNU struct sysctl_oid / struct sysctl_req
     cut_sysctl = body.index("/* ========================================================================== */\n/* Sysctls:")
     cut_life = body.index("/* ========================================================================== */\n/* Lifecycle hooks")
-    body_mock = body[:cut_sysctl] + body[cut_life:]
+    fmt_stats_fn = extract_func(BT_C, "size_t BT_COLD\nredwood_bt_format_stats(")
+    fmt_link_fn = extract_func(BT_C, "size_t\nredwood_bt_format_audio_link(")
+    body_mock = body[:cut_sysctl] + "\n" + fmt_stats_fn + "\n" + fmt_link_fn + "\n" + body[cut_life:]
     # Remove XNU-only attributes/builtins
     body_mock = body_mock.replace("__unused ", "")
     body_mock = body_mock.replace("__printflike(1, 2)", "")
@@ -2076,6 +2084,11 @@ int main(void) {
         assert(alink.a2dp_active == 0u && alink.a2dp_codec == REDWOOD_BT_A2DP_CODEC_NONE &&
                alink.hfp_codec == REDWOOD_BT_HFP_CODEC_NONE &&
                alink.route_hint == REDWOOD_BT_ROUTE_HINT_LOCAL);
+
+        /* Wave-7 C->Py negative contract snapshot (captures real hwe=1 from Case 3 Hardware Error 0x10) */
+        char c2py_hwe[1280];
+        redwood_bt_format_stats(c2py_hwe, sizeof(c2py_hwe));
+        printf("C2PY_BT_STATS_HWE:%s\n", c2py_hwe);
     }
 
     /* Case 4: Clean power-down clears g_bt_serving, lowers ONLY BT_EN, preserves 0x41 */
@@ -2153,6 +2166,47 @@ int main(void) {
     g_bt.nvm_override[0] = '\0';
     mock_chip_board_id = 0x002au;
 
+    /* Wave-7 C->Py positive contract: emit real redwood_bt_format_stats + redwood_bt_format_audio_link
+     * across A2DP active -> per-handle A2DP disconnect (keeping BLE ACL alive) on fresh clean state */
+    {
+        struct redwood_bt_audio_link alink7;
+        char c2py_s[1280], c2py_l[256];
+        uint8_t drain7[128];
+        uint8_t ev_acl_a[14] = { 0x04, 0x03, 0x0b, 0x00, 0x15, 0x00, 1,2,3,4,5,6, 0x01, 0x00 };
+        uint8_t ev_acl_b[14] = { 0x04, 0x03, 0x0b, 0x00, 0x16, 0x00, 6,5,4,3,2,1, 0x01, 0x00 };
+        uint8_t acl_a2dp7[48];
+        memset(acl_a2dp7, 0, sizeof(acl_a2dp7));
+        acl_a2dp7[0] = QCA_HCI_PKT_ACL;
+        acl_a2dp7[1] = 0x15; acl_a2dp7[2] = 0x20;
+        acl_a2dp7[3] = 43u; acl_a2dp7[4] = 0u;
+        acl_a2dp7[5] = 39u; acl_a2dp7[6] = 0u;
+        acl_a2dp7[7] = 0x45; acl_a2dp7[8] = 0x00;
+        acl_a2dp7[9] = 0x80; acl_a2dp7[10] = 96u;
+        acl_a2dp7[21] = 0x47; acl_a2dp7[22] = 0xfc;
+        q_push(ev_acl_a, sizeof(ev_acl_a));
+        q_push(ev_acl_b, sizeof(ev_acl_b));
+        assert(bt_se14_pull() == sizeof(ev_acl_a) + sizeof(ev_acl_b));
+        assert(redwood_bt_sk_take(drain7, sizeof(drain7)) == sizeof(ev_acl_a) + sizeof(ev_acl_b));
+        redwood_bt_sk_put(acl_a2dp7, sizeof(acl_a2dp7));
+        redwood_bt_get_audio_link(&alink7);
+        assert(alink7.serving == 1u && alink7.acl_active_cnt == 2u && alink7.a2dp_active == 1u);
+        redwood_bt_format_stats(c2py_s, sizeof(c2py_s));
+        redwood_bt_format_audio_link(&alink7, c2py_l, sizeof(c2py_l));
+        printf("C2PY_BT_STATS_A2DP:%s\n", c2py_s);
+        printf("C2PY_BT_LINK_A2DP:%s\n", c2py_l);
+
+        uint8_t ev_disc_a[7] = { 0x04, 0x05, 0x04, 0x00, 0x15, 0x00, 0x13 };
+        q_push(ev_disc_a, sizeof(ev_disc_a));
+        assert(bt_se14_pull() == sizeof(ev_disc_a));
+        assert(redwood_bt_sk_take(drain7, sizeof(drain7)) == sizeof(ev_disc_a));
+        redwood_bt_get_audio_link(&alink7);
+        assert(alink7.acl_active_cnt == 1u && alink7.a2dp_active == 0u);
+        redwood_bt_format_stats(c2py_s, sizeof(c2py_s));
+        redwood_bt_format_audio_link(&alink7, c2py_l, sizeof(c2py_l));
+        printf("C2PY_BT_STATS_DISC:%s\n", c2py_s);
+        printf("C2PY_BT_LINK_DISC:%s\n", c2py_l);
+    }
+
     /* Case 7: IRQ-off / panic redwood_bt_quiesce() -> ZERO sleeps, ZERO blocking locks, serving=0, BT_EN=0 */
     int spmi_ops_before = mock_spmi_lock_ops;
     int mtx_ops_before = mock_mtx_lock_ops;
@@ -2175,7 +2229,54 @@ int main(void) {
     return 0;
 }
 '''
-    run_c_test("stage2_mock", code)
+    out_txt = run_c_test("stage2_mock", code)
+
+    # Wave-7 real C -> Python E2E verification through verify_bt_audio_iris_live.py
+    c2py: dict[str, str] = {}
+    for ln in out_txt.splitlines():
+        for key in ("C2PY_BT_STATS_A2DP", "C2PY_BT_LINK_A2DP", "C2PY_BT_STATS_DISC", "C2PY_BT_LINK_DISC", "C2PY_BT_STATS_HWE"):
+            if ln.startswith(key + ":"):
+                c2py[key] = ln[len(key) + 1:]
+    assert len(c2py) == 5, f"Missing C2PY BT snapshots: {sorted(c2py.keys())}"
+    iris_idle = "fw=1 hw=0 active=0 enc_sess=0 enc_frames=0 enc_avg_us=0 enc_max_us=0 dec_sess=0 dec_frames=0 last_err=0 dec_avg_us=0 dec_max_us=0 rpmh_active=0 dma_live=0"
+    s_a2dp = {
+        "hw.nx789j_bt_stats": c2py["C2PY_BT_STATS_A2DP"],
+        "hw.nx789j_bt_audio_link": c2py["C2PY_BT_LINK_A2DP"],
+        "hw.nx789j_audio_route": "2",
+        "hw.nx789j_audio_adv_stats": "route=2 rchg=2 spk_route=0 mic_mode=0 mic_ch=1 mic_hw_ch=1 amic=3/1 aec=1/0 aec_f=0 aec_dtd=0 aec_erle_x10=0 ref_act=0 bt_srv=1 bt_acl=2 bt_sco=0 bt_iso=0 bt_air=0",
+        "hw.nx789j_iris_diag": iris_idle,
+    }
+    s_disc = {
+        "hw.nx789j_bt_stats": c2py["C2PY_BT_STATS_DISC"],
+        "hw.nx789j_bt_audio_link": c2py["C2PY_BT_LINK_DISC"],
+        "hw.nx789j_audio_route": "0",
+        "hw.nx789j_audio_adv_stats": "route=0 rchg=3 spk_route=0 mic_mode=0 mic_ch=1 mic_hw_ch=1 amic=3/1 aec=1/0 aec_f=0 aec_dtd=0 aec_erle_x10=0 ref_act=0 bt_srv=1 bt_acl=1 bt_sco=0 bt_iso=0 bt_air=0",
+        "hw.nx789j_iris_diag": iris_idle,
+    }
+    p1 = subprocess.run(
+        [sys.executable, str(VERIFIER_PATH), "--stdin", "--profile", "bt-a2dp", "--json"],
+        input=json.dumps(s_a2dp), capture_output=True, text=True, check=False,
+    )
+    assert p1.returncode == 0, f"BT C->Py bt-a2dp failed:\n{p1.stdout}\n{p1.stderr}"
+    assert json.loads(p1.stdout)["verdict"] == "PASS"
+
+    p2 = subprocess.run(
+        [sys.executable, str(VERIFIER_PATH), "--series-stdin", "--series-profile", "a2dp-disconnect", "--json"],
+        input=json.dumps([s_a2dp, s_disc]), capture_output=True, text=True, check=False,
+    )
+    assert p2.returncode == 0, f"BT C->Py a2dp-disconnect series failed:\n{p2.stdout}\n{p2.stderr}"
+    assert json.loads(p2.stdout)["verdict"] == "PASS"
+
+    s_hwe = dict(s_disc)
+    s_hwe["hw.nx789j_bt_stats"] = c2py["C2PY_BT_STATS_HWE"]
+    p3 = subprocess.run(
+        [sys.executable, str(VERIFIER_PATH), "--stdin", "--json"],
+        input=json.dumps(s_hwe), capture_output=True, text=True, check=False,
+    )
+    assert p3.returncode == 1, f"BT C->Py HWE negative guard missed:\n{p3.stdout}"
+    obj_hwe = json.loads(p3.stdout)
+    assert any("bt_zero_hw_errors" in f for f in obj_hwe["failures"]), obj_hwe["failures"]
+    print("[PASS] Wave-7 real C->Python BT E2E (bt-a2dp PASS + a2dp-disconnect series PASS + real hwe=1 CAUGHT)")
 
 
 def test_suite_btsk_host():

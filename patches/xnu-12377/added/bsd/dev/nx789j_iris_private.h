@@ -587,5 +587,6 @@ int  iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req
 int  iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_runtime_params *req);
 int  iris_hfi_session_flush(struct iris_session *s);
 int  iris_hfi_session_close(struct iris_session *s);
+size_t iris_format_diag(char *buf, size_t cap);
 
 #endif /* _BSD_DEV_NX789J_IRIS_PRIVATE_H_ */

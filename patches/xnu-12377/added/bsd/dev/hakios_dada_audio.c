@@ -45,6 +45,7 @@
 #else
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #endif
 #include "redwood_speaker_dsp.h"
@@ -776,6 +777,102 @@ hakios_dada_amp_watcher_sleep_ms(bool amps_on, uint32_t vmode,
 		return AMP_WATCH_ACTIVE_MS;
 	}
 	return AMP_WATCH_IDLE_MS;
+}
+
+struct hakios_dada_adv_snapshot {
+	uint32_t route;
+	uint32_t rchg;
+	uint32_t spk_route;
+	uint32_t mic_mode;
+	uint32_t mic_ch;
+	uint32_t mic_hw_ch;
+	uint32_t primary_amic;
+	uint32_t secondary_amic;
+	uint32_t aec_enable;
+	uint32_t mic_aec_enable;
+	uint64_t aec_frames;
+	uint32_t aec_dtd;
+	uint32_t aec_erle_x10;
+	uint32_t ref_active;
+	uint32_t bt_srv;
+	uint32_t bt_acl;
+	uint32_t bt_sco;
+	uint32_t bt_iso;
+	uint32_t bt_air;
+};
+
+struct hakios_dada_dsp_snapshot {
+	struct redwood_speaker_dsp_config cfg;
+	struct redwood_speaker_dsp_stats  stats;
+	uint32_t depop_mode;
+	uint32_t depop_transitions;
+	uint32_t depop_silent;
+	uint32_t vdl_enable;
+	uint32_t vdl_gain_rcv;
+	uint32_t vdl_gain_spk;
+	struct redwood_voice_dl_stats     vdl_stats;
+};
+
+size_t hakios_dada_format_audio_adv_stats(const struct hakios_dada_adv_snapshot *s, char *buf, size_t cap);
+size_t hakios_dada_format_audio_dsp_stats(const struct hakios_dada_dsp_snapshot *s, char *buf, size_t cap);
+
+size_t
+hakios_dada_format_audio_adv_stats(const struct hakios_dada_adv_snapshot *s, char *buf, size_t cap)
+{
+	int n;
+
+	if (s == NULL || buf == NULL || cap == 0) {
+		return 0;
+	}
+	n = snprintf(buf, cap,
+	    "route=%u rchg=%u spk_route=%u mic_mode=%u mic_ch=%u mic_hw_ch=%u amic=%u/%u "
+	    "aec=%u/%u aec_f=%llu aec_dtd=%u aec_erle_x10=%u ref_act=%u "
+	    "bt_srv=%u bt_acl=%u bt_sco=%u bt_iso=%u bt_air=%u",
+	    s->route, s->rchg, s->spk_route,
+	    s->mic_mode, s->mic_ch, s->mic_hw_ch,
+	    s->primary_amic, s->secondary_amic,
+	    s->aec_enable, s->mic_aec_enable,
+	    (unsigned long long)s->aec_frames,
+	    s->aec_dtd, s->aec_erle_x10, s->ref_active,
+	    s->bt_srv, s->bt_acl, s->bt_sco, s->bt_iso, s->bt_air);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
+size_t
+hakios_dada_format_audio_dsp_stats(const struct hakios_dada_dsp_snapshot *s, char *buf, size_t cap)
+{
+	int n;
+
+	if (s == NULL || buf == NULL || cap == 0) {
+		return 0;
+	}
+	n = snprintf(buf, cap,
+	    "preset=%u eq=%u drc=%u stereo=%u trim=%u/%u width=%u delay=%u/%u "
+	    "frames=%llu drc_f=%llu lim=%llu clip=%llu min_g=%u pin=%u pout=%u "
+	    "depop_mode=%u depop_tr=%u depop_sil=%u "
+	    "vdl_en=%u vdl_g=%u/%u vdl_f=%llu vdl_pin=%u vdl_pout=%u vdl_lim=%llu vdl_clip=%llu",
+	    s->cfg.preset, s->cfg.eq_enable, s->cfg.drc_enable, s->cfg.stereo_enable,
+	    s->cfg.trim_l_q15, s->cfg.trim_r_q15, s->cfg.width_q15, s->cfg.delay_l, s->cfg.delay_r,
+	    (unsigned long long)s->stats.frames,
+	    (unsigned long long)s->stats.drc_active_frames,
+	    (unsigned long long)s->stats.limiter_hits,
+	    (unsigned long long)s->stats.clipped_samples,
+	    s->stats.min_gain_q15, s->stats.peak_in, s->stats.peak_out,
+	    s->depop_mode, s->depop_transitions, s->depop_silent,
+	    s->vdl_enable, s->vdl_gain_rcv, s->vdl_gain_spk,
+	    (unsigned long long)s->vdl_stats.frames,
+	    s->vdl_stats.peak_in, s->vdl_stats.peak_out,
+	    (unsigned long long)s->vdl_stats.limiter_hits,
+	    (unsigned long long)s->vdl_stats.clipped_samples);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }
 
 /*
@@ -4367,28 +4464,33 @@ sysctl_nx789j_audio_adv_stats(__unused struct sysctl_oid *oidp, __unused void *a
 	struct redwood_mic_config mc;
 	struct redwood_aec_config ac;
 	struct redwood_bt_audio_link bt;
-	int n;
+	struct hakios_dada_adv_snapshot snap;
 	size_t len;
 
 	hakios_dada_audio_get_mic_config(&mc);
 	hakios_dada_audio_get_aec_config(&ac);
 	redwood_bt_get_audio_link(&bt);
-	n = snprintf(buf, sizeof(buf),
-	    "route=%u rchg=%u spk_route=%u mic_mode=%u mic_ch=%u mic_hw_ch=%u amic=%u/%u "
-	    "aec=%u/%u aec_f=%llu aec_dtd=%u aec_erle_x10=%u ref_act=%u "
-	    "bt_srv=%u bt_acl=%u bt_sco=%u bt_iso=%u bt_air=%u",
-	    hakios_dada_audio_get_route(),
-	    __atomic_load_n(&route_changes, __ATOMIC_RELAXED),
-	    nx_aw88261 ? redwood_speaker_get_route() : 0u,
-	    mc.mode, mc.channels, __atomic_load_n(&mic_hw_channels, __ATOMIC_ACQUIRE),
-	    mc.primary_amic, mc.secondary_amic,
-	    ac.enable, mc.aec_enable,
-	    (unsigned long long)aec_state.frames_processed,
-	    aec_state.dtd_triggers,
-	    hakios_dada_aec_erle_x10(&aec_state),
-	    __atomic_load_n(&ref_active, __ATOMIC_ACQUIRE),
-	    bt.serving, bt.acl_active_cnt, bt.sco_active_cnt, bt.iso_active_cnt, bt.sco_air_mode);
-	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	memset(&snap, 0, sizeof(snap));
+	snap.route = hakios_dada_audio_get_route();
+	snap.rchg = __atomic_load_n(&route_changes, __ATOMIC_RELAXED);
+	snap.spk_route = nx_aw88261 ? redwood_speaker_get_route() : 0u;
+	snap.mic_mode = mc.mode;
+	snap.mic_ch = mc.channels;
+	snap.mic_hw_ch = __atomic_load_n(&mic_hw_channels, __ATOMIC_ACQUIRE);
+	snap.primary_amic = mc.primary_amic;
+	snap.secondary_amic = mc.secondary_amic;
+	snap.aec_enable = ac.enable;
+	snap.mic_aec_enable = mc.aec_enable;
+	snap.aec_frames = aec_state.frames_processed;
+	snap.aec_dtd = aec_state.dtd_triggers;
+	snap.aec_erle_x10 = hakios_dada_aec_erle_x10(&aec_state);
+	snap.ref_active = __atomic_load_n(&ref_active, __ATOMIC_ACQUIRE);
+	snap.bt_srv = bt.serving;
+	snap.bt_acl = bt.acl_active_cnt;
+	snap.bt_sco = bt.sco_active_cnt;
+	snap.bt_iso = bt.iso_active_cnt;
+	snap.bt_air = bt.sco_air_mode;
+	len = hakios_dada_format_audio_adv_stats(&snap, buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, len + 1);
 }
 
@@ -4424,31 +4526,20 @@ static int
 sysctl_nx789j_audio_dsp_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	char buf[480];
-	struct redwood_speaker_dsp_config cfg;
-	int n;
+	struct hakios_dada_dsp_snapshot snap;
 	size_t len;
 
-	hakios_dada_audio_get_dsp_config(&cfg);
-	n = snprintf(buf, sizeof(buf),
-	    "preset=%u eq=%u drc=%u stereo=%u trim=%u/%u width=%u delay=%u/%u "
-	    "frames=%llu drc_f=%llu lim=%llu clip=%llu min_g=%u pin=%u pout=%u "
-	    "depop_mode=%u depop_tr=%u depop_sil=%u "
-	    "vdl_en=%u vdl_g=%u/%u vdl_f=%llu vdl_pin=%u vdl_pout=%u vdl_lim=%llu vdl_clip=%llu",
-	    cfg.preset, cfg.eq_enable, cfg.drc_enable, cfg.stereo_enable,
-	    cfg.trim_l_q15, cfg.trim_r_q15, cfg.width_q15, cfg.delay_l, cfg.delay_r,
-	    (unsigned long long)spk_dsp.stats.frames,
-	    (unsigned long long)spk_dsp.stats.drc_active_frames,
-	    (unsigned long long)spk_dsp.stats.limiter_hits,
-	    (unsigned long long)spk_dsp.stats.clipped_samples,
-	    spk_dsp.stats.min_gain_q15, spk_dsp.stats.peak_in, spk_dsp.stats.peak_out,
-	    spk_depop.mode, spk_depop.transitions,
-	    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE),
-	    voice_dl_enable, voice_dl_gain_rcv, voice_dl_gain_spk,
-	    (unsigned long long)voice_dl.stats.frames,
-	    voice_dl.stats.peak_in, voice_dl.stats.peak_out,
-	    (unsigned long long)voice_dl.stats.limiter_hits,
-	    (unsigned long long)voice_dl.stats.clipped_samples);
-	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
+	memset(&snap, 0, sizeof(snap));
+	hakios_dada_audio_get_dsp_config(&snap.cfg);
+	snap.stats = spk_dsp.stats;
+	snap.depop_mode = spk_depop.mode;
+	snap.depop_transitions = spk_depop.transitions;
+	snap.depop_silent = __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE);
+	snap.vdl_enable = voice_dl_enable;
+	snap.vdl_gain_rcv = voice_dl_gain_rcv;
+	snap.vdl_gain_spk = voice_dl_gain_spk;
+	snap.vdl_stats = voice_dl.stats;
+	len = hakios_dada_format_audio_dsp_stats(&snap, buf, sizeof(buf));
 	return SYSCTL_OUT(req, buf, len + 1);
 }
 

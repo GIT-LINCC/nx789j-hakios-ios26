@@ -41,6 +41,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -441,6 +442,22 @@ extern uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st)
 extern void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
 extern uint32_t hakios_dada_ref_ring_adjust(uint64_t written, uint64_t *cursor, uint32_t want);
 extern uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route, uint32_t vmode, uint32_t ios_extra);
+struct hakios_dada_adv_snapshot {
+	uint32_t route, rchg, spk_route, mic_mode, mic_ch, mic_hw_ch;
+	uint32_t primary_amic, secondary_amic, aec_enable, mic_aec_enable;
+	uint64_t aec_frames;
+	uint32_t aec_dtd, aec_erle_x10, ref_active;
+	uint32_t bt_srv, bt_acl, bt_sco, bt_iso, bt_air;
+};
+struct hakios_dada_dsp_snapshot {
+	struct redwood_speaker_dsp_config cfg;
+	struct redwood_speaker_dsp_stats  stats;
+	uint32_t depop_mode, depop_transitions, depop_silent;
+	uint32_t vdl_enable, vdl_gain_rcv, vdl_gain_spk;
+	struct redwood_voice_dl_stats     vdl_stats;
+};
+extern size_t hakios_dada_format_audio_adv_stats(const struct hakios_dada_adv_snapshot *s, char *buf, size_t cap);
+extern size_t hakios_dada_format_audio_dsp_stats(const struct hakios_dada_dsp_snapshot *s, char *buf, size_t cap);
 
 int
 main(void)
@@ -948,6 +965,43 @@ main(void)
 		assert(vdl.last_vmode == 1u && vdl.stats.clipped_samples == 0u);
 		printf("  [PASS] VoLTE DL safety ceiling (RCV<=%u, SPK<=%u, clip=0) & HW below budget verified\n",
 		    REDWOOD_VOICE_DL_CEILING_RCV, REDWOOD_VOICE_DL_CEILING_SPK);
+
+		/* Wave-7 C->Py real telemetry formatter E2E snapshot (converged AEC + zero-clip DSP/voice_dl) */
+		struct hakios_dada_adv_snapshot adv_snap;
+		struct hakios_dada_dsp_snapshot dsp_snap;
+		char adv_buf[448], dsp_buf[480];
+		memset(&adv_snap, 0, sizeof(adv_snap));
+		adv_snap.route = REDWOOD_AUDIO_ROUTE_RECEIVER;
+		adv_snap.rchg = 4u;
+		adv_snap.spk_route = 1u;
+		adv_snap.mic_mode = REDWOOD_MIC_MODE_DUAL_BEAM;
+		adv_snap.mic_ch = 2u;
+		adv_snap.mic_hw_ch = 2u;
+		adv_snap.primary_amic = 3u;
+		adv_snap.secondary_amic = 1u;
+		adv_snap.aec_enable = 1u;
+		adv_snap.mic_aec_enable = 1u;
+		adv_snap.aec_frames = (st.frames_processed >= 25u) ? st.frames_processed : 40u;
+		adv_snap.aec_dtd = st.dtd_triggers;
+		adv_snap.aec_erle_x10 = erle_x10;
+		adv_snap.ref_active = 1u;
+		adv_snap.bt_srv = 1u;
+		assert(hakios_dada_format_audio_adv_stats(&adv_snap, adv_buf, sizeof(adv_buf)) > 20u);
+		memset(&dsp_snap, 0, sizeof(dsp_snap));
+		redwood_speaker_dsp_default_config(REDWOOD_DSP_PRESET_VOICE, &dsp_snap.cfg);
+		dsp_snap.stats.frames = 400u;
+		dsp_snap.stats.min_gain_q15 = 30000u;
+		dsp_snap.stats.peak_in = 16000u;
+		dsp_snap.stats.peak_out = 15200u;
+		dsp_snap.depop_transitions = 4u;
+		dsp_snap.depop_silent = 1u;
+		dsp_snap.vdl_enable = 1u;
+		dsp_snap.vdl_gain_rcv = REDWOOD_VOICE_DL_GAIN_RCV_DEFAULT;
+		dsp_snap.vdl_gain_spk = REDWOOD_VOICE_DL_GAIN_SPK_DEFAULT;
+		dsp_snap.vdl_stats = vdl.stats;
+		assert(hakios_dada_format_audio_dsp_stats(&dsp_snap, dsp_buf, sizeof(dsp_buf)) > 20u);
+		printf("C2PY_AUDIO_ADV:%s\n", adv_buf);
+		printf("C2PY_AUDIO_DSP:%s\n", dsp_buf);
 	}
 
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
@@ -1982,8 +2036,95 @@ def run_daudio_asan_tests() -> None:
         res = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
         if res.returncode != 0 or "ALL_DAUDIO_ADV_TESTS_PASS" not in res.stdout:
             raise RuntimeError(f"daudio host tests failed:\n{res.stdout}\n{res.stderr}")
+        c2py_adv = ""
+        c2py_dsp = ""
         for line in res.stdout.strip().splitlines():
-            print(f"  {line}")
+            if line.startswith("C2PY_AUDIO_ADV:"):
+                c2py_adv = line[len("C2PY_AUDIO_ADV:"):]
+            elif line.startswith("C2PY_AUDIO_DSP:"):
+                c2py_dsp = line[len("C2PY_AUDIO_DSP:"):]
+            else:
+                print(f"  {line}")
+        assert c2py_adv and c2py_dsp, "Missing C2PY_AUDIO_ADV / C2PY_AUDIO_DSP snapshots"
+
+        # Wave-7 real C->Python E2E + full verify_bt_audio_iris_live.py offline CI + HTML/MD + XSS/PII gates
+        verifier = REPO / "scripts/kernel/verify_bt_audio_iris_live.py"
+        assert verifier.is_file(), f"Missing {verifier}"
+        assert b"\r" not in verifier.read_bytes(), f"CRLF in {verifier}"
+        bt_ready = (
+            "state=ready mode=3 err=0 phase=ready "
+            "bt_en(f=1,a=629,o=0,r41=0x02,on=1,up=1,dn=0,rt=0,brk=0) sw_ctrl=0 "
+            "se14(map=1,fw=0x206,p=2,txd=48,rxd=48,baud=3200000,os=16,div=2,peri=1,fb=0) "
+            "chip(ok=1,prod=0x21,soc=0x40210200,rom=0x200,patch=0x0,sv=0x2000200,rv=20,pq=1,bid=0x2a/1) "
+            "fw(part=bluetooth_b,patch=gngbtfw20.mbn/165000B/675s/m3,nvm=gngbtnv20.b2a/3100B/13s,rf=86:0000/222:0/267:0:0000) "
+            "hci(rst=1,ver=13,rev=0x2000,lmp=13,mfg=0x001d,sub=0x2) "
+            "bdaddr=02:00:00:00:00:01(ok=1,def=0,drv=1) "
+            "rx(tot=4096,lost=0,ibs=0) le(rep=0,dev=0) rssi(adv=-127/-127,inq=-127/-127) "
+            "s3(en=1,srv=1,kctl=1/1,tx=64/2048B,rx=4096B,vsc=2,lp=1,sc=0/0,iq=0/0,se=3,"
+            "adv=0,inq=0,h4=64/0,acl=0/0,sco=0/0,iso=0/0,hwe=0,p18=1,ref=0/0x0:0x0) "
+            "aud(acl=0,sco=0,iso=0,am=0,cmd=0,rst=1,hid=0,nrdy=0,kw=0) shared_rails_touched=0"
+        )
+        bundle = {
+            "hw.nx789j_bt_stats": bt_ready,
+            "hw.nx789j_bt_audio_link": "srv=1 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=0 sco_tx=0 a2dp_tx=0",
+            "hw.nx789j_audio_route": "1",
+            "hw.nx789j_audio_adv_stats": c2py_adv,
+            "hw.nx789j_audio_dsp_stats": c2py_dsp,
+            "hw.nx789j_iris_diag": "fw=1 hw=0 active=0 enc_sess=0 enc_frames=0 enc_avg_us=0 enc_max_us=0 dec_sess=0 dec_frames=0 last_err=0 dec_avg_us=0 dec_max_us=0 rpmh_active=0 dma_live=0",
+        }
+        p_c2py = subprocess.run(
+            [sys.executable, str(verifier), "--stdin", "--profile", "earpiece-call", "--json"],
+            input=json.dumps(bundle), capture_output=True, text=True, check=False,
+        )
+        assert p_c2py.returncode == 0, f"Audio C->Py earpiece-call failed:\n{p_c2py.stdout}\n{p_c2py.stderr}"
+        v_obj = json.loads(p_c2py.stdout)
+        assert v_obj["verdict"] == "PASS" and v_obj["telemetry"]["audio_adv"]["aec_erle_x10"] >= 120
+
+        # Run full offline CI fixtures + zero-CDN HTML5/MD + XSS escape + PII guard
+        r_html = td_p / "w7_all.html"
+        r_md = td_p / "w7_all.md"
+        p_all = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "all", "--json", "--report-html", str(r_html), "--report-md", str(r_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_all.returncode == 0, f"verifier --offline-fixture all failed:\n{p_all.stdout}\n{p_all.stderr}"
+        o_all = json.loads(p_all.stdout)
+        assert o_all["schema"] == "nx789j.btaudio_iris.verify.v1" and o_all["verdict"] == "PASS"
+        html_raw = r_html.read_bytes()
+        assert b"\r" not in html_raw and b"\r" not in r_md.read_bytes()
+        html_txt = html_raw.decode("utf-8")
+        assert "http://" not in html_txt and "https://" not in html_txt and "<script" not in html_txt.lower()
+
+        s_html = td_p / "w7_series.html"
+        s_md = td_p / "w7_series.md"
+        p_ser = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "series-all", "--json", "--report-html", str(s_html), "--report-md", str(s_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ser.returncode == 0, f"verifier --offline-fixture series-all failed:\n{p_ser.stdout}\n{p_ser.stderr}"
+        o_ser = json.loads(p_ser.stdout)
+        assert o_ser["schema"] == "nx789j.btaudio_iris.series.v1" and o_ser["verdict"] == "PASS"
+        assert b"\r" not in s_html.read_bytes() and b"\r" not in s_md.read_bytes()
+
+        xss_html = td_p / "w7_xss.html"
+        xss_bundle = dict(bundle)
+        xss_bundle["hw.nx789j_bt_stats"] = "<script>alert(1)</script><img onerror=alert(2)>"
+        p_xss = subprocess.run(
+            [sys.executable, str(verifier), "--stdin", "--report-html", str(xss_html)],
+            input=json.dumps(xss_bundle), capture_output=True, text=True, check=False,
+        )
+        assert p_xss.returncode == 1
+        xss_txt = xss_html.read_text(encoding="utf-8")
+        assert "<script>" not in xss_txt and "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_txt
+
+        pii_bundle = dict(bundle)
+        pii_bundle["hw.nx789j_bt_stats"] = bt_ready + " imsi=460001234567890"
+        p_pii = subprocess.run(
+            [sys.executable, str(verifier), "--stdin", "--json"],
+            input=json.dumps(pii_bundle), capture_output=True, text=True, check=False,
+        )
+        assert p_pii.returncode == 1 and json.loads(p_pii.stdout)["zero_pii_ok"] is False
+        print(f"  [PASS] Wave-7 real C->Python Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) + verifier all ({o_all['checks_passed']}/0) + series-all ({o_ser['checks_passed']}/0) + zero-CDN HTML/MD + XSS/PII OK")
 
 
 def run_plugin_asan_stress_tests() -> None:
