@@ -55,6 +55,9 @@ def gate1_static_and_lf() -> None:
     assert "g_needs_kc_compat" in mtxt and "g_is_appleaccountd" in mtxt and "!g_is_accountsd" in mtxt
     assert "ams_isLocalAccount" in mtxt and "rw_fetch_store_amd_headers" in mtxt
     assert "legacyAnisetteDataForDSID:withCompletion:" in mtxt and "_fetchAnisetteDataAndProvisionIfNecessary:error:" in mtxt
+    assert "SSVFairPlaySAPSession" in mtxt and "AMSKeybag" in mtxt and "rw_fetch_local_kbsync" in mtxt
+    assert "_headersForRequest:account:type:" in mtxt and "_provisionMachineWithActionData:type:account:bag:" in mtxt
+    assert "_syncMachineWithActionData:type:account:bag:" in mtxt and "importKeybagWithData:error:" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 
@@ -70,6 +73,7 @@ def gate1_static_and_lf() -> None:
     amtxt = ani_mm.read_text(encoding="utf-8")
     assert "INADDR_LOOPBACK" in amtxt and "midFinishProvisioning" in amtxt and "apple_auth::ProfilePlatform::mac" in amtxt
     assert "apple_auth::ProfileKind::store" in amtxt and "X-Apple-AMD-M" in amtxt and "/store" in amtxt
+    assert "apple_auth::generate_kbsync" in amtxt and "/kbsync" in amtxt
     assert "annibale" not in amtxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
@@ -185,6 +189,31 @@ int main(void) {
     const char *v3_bad = "{\"X-Apple-I-MD-M\":\"M1\",\"X-Apple-I-MD\":\"\"}";
     assert(rw_anisette_check_json_body(v3_bad, strlen(v3_bad), &mid, &otp, &lu, &rinfo) == false);
     assert(mid && !otp);
+
+    /* v49 loopback check, strict u64 dsid, Store AMD & kbsync JSON validators */
+    assert(rw_anisette_is_loopback_url("http://127.0.0.1:6969") == true);
+    assert(rw_anisette_is_loopback_url("http://localhost:6969") == true);
+    assert(rw_anisette_is_loopback_url("http://192.168.1.13:6969") == false);
+    assert(rw_anisette_is_loopback_url("https://127.0.0.1:6969") == false);
+
+    uint64_t dsid = 0;
+    assert(rw_anisette_parse_u64_strict("12345678901234", &dsid) == true && dsid == 12345678901234ULL);
+    assert(rw_anisette_parse_u64_strict("0", &dsid) == false);
+    assert(rw_anisette_parse_u64_strict("123abc", &dsid) == false);
+    assert(rw_anisette_parse_u64_strict("999999999999999999999999", &dsid) == false);
+
+    bool amdm = false, amd = false;
+    const char *st_ok = "{\"X-Apple-AMD\":\"AAAABBBB\",\"X-Apple-AMD-M\":\"CCCCDDDD\"}";
+    assert(rw_anisette_check_store_json_body(st_ok, strlen(st_ok), &amdm, &amd) == true && amdm && amd);
+    const char *st_bad = "{\"X-Apple-AMD-M\":\"CCCCDDDD\"}";
+    assert(rw_anisette_check_store_json_body(st_bad, strlen(st_bad), &amdm, &amd) == false && amdm && !amd);
+
+    bool hkb = false;
+    uint64_t kbytes = 0;
+    const char *kb_ok = "{\"kbsync\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"bytes\":212,\"dsid\":\"1\"}";
+    assert(rw_anisette_check_kbsync_json_body(kb_ok, strlen(kb_ok), &hkb, &kbytes) == true && hkb && kbytes == 212ULL);
+    const char *kb_short = "{\"kbsync\":\"short\",\"bytes\":212}";
+    assert(rw_anisette_check_kbsync_json_body(kb_short, strlen(kb_short), &hkb, &kbytes) == false && !hkb);
     puts("ASAN_TOKEN_EXTRACTOR_OK");
     return 0;
 }

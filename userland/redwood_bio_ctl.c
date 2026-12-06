@@ -214,14 +214,11 @@ probe_sapd_loopback(int *http_status_out, size_t *sig_bytes_out)
 }
 
 static bool
-probe_anisette_http(const char *url, int *http_code_out, bool *has_mid_out,
-    bool *has_otp_out, bool *has_lu_out, uint64_t *rinfo_out)
+probe_http_get_body(const char *url, int *http_code_out, char *body_out, size_t body_cap, size_t *body_len_out)
 {
 	if (http_code_out != NULL) *http_code_out = 0;
-	if (has_mid_out != NULL) *has_mid_out = false;
-	if (has_otp_out != NULL) *has_otp_out = false;
-	if (has_lu_out != NULL) *has_lu_out = false;
-	if (rinfo_out != NULL) *rinfo_out = RW_ANISETTE_DEFAULT_RINFO;
+	if (body_len_out != NULL) *body_len_out = 0u;
+	if (body_out != NULL && body_cap > 0u) body_out[0] = '\0';
 
 	char host[128], path[192], port_s[16];
 	uint16_t port = 0u;
@@ -294,7 +291,65 @@ probe_anisette_http(const char *url, int *http_code_out, bool *has_mid_out,
 		return false;
 	}
 	const char *body = (const char *)(resp + (total - blen));
+	if (body_out != NULL && body_cap > 1u) {
+		size_t cp = blen < body_cap - 1u ? blen : body_cap - 1u;
+		memcpy(body_out, body, cp);
+		body_out[cp] = '\0';
+		if (body_len_out != NULL) *body_len_out = cp;
+	} else if (body_len_out != NULL) {
+		*body_len_out = blen;
+	}
+	return true;
+}
+
+static bool
+probe_anisette_http(const char *url, int *http_code_out, bool *has_mid_out,
+    bool *has_otp_out, bool *has_lu_out, uint64_t *rinfo_out)
+{
+	if (has_mid_out != NULL) *has_mid_out = false;
+	if (has_otp_out != NULL) *has_otp_out = false;
+	if (has_lu_out != NULL) *has_lu_out = false;
+	if (rinfo_out != NULL) *rinfo_out = RW_ANISETTE_DEFAULT_RINFO;
+	char body[4096];
+	size_t blen = 0u;
+	if (!probe_http_get_body(url, http_code_out, body, sizeof(body), &blen)) {
+		return false;
+	}
 	return rw_anisette_check_json_body(body, blen, has_mid_out, has_otp_out, has_lu_out, rinfo_out);
+}
+
+static bool
+probe_store_amd_http(const char *base_url, int *http_code_out, bool *has_mid_out, bool *has_otp_out)
+{
+	if (has_mid_out != NULL) *has_mid_out = false;
+	if (has_otp_out != NULL) *has_otp_out = false;
+	char full[384], body[4096];
+	size_t blen = strlen(base_url);
+	while (blen > 0u && base_url[blen - 1u] == '/') blen--;
+	int n = snprintf(full, sizeof(full), "%.*s/store", (int)blen, base_url);
+	if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+	size_t rlen = 0u;
+	if (!probe_http_get_body(full, http_code_out, body, sizeof(body), &rlen)) {
+		return false;
+	}
+	return rw_anisette_check_store_json_body(body, rlen, has_mid_out, has_otp_out);
+}
+
+static bool
+probe_kbsync_http(const char *base_url, int *http_code_out, bool *has_kb_out, uint64_t *bytes_out)
+{
+	if (has_kb_out != NULL) *has_kb_out = false;
+	if (bytes_out != NULL) *bytes_out = 0ULL;
+	char full[384], body[4096];
+	size_t blen = strlen(base_url);
+	while (blen > 0u && base_url[blen - 1u] == '/') blen--;
+	int n = snprintf(full, sizeof(full), "%.*s/kbsync?dsid=1", (int)blen, base_url);
+	if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+	size_t rlen = 0u;
+	if (!probe_http_get_body(full, http_code_out, body, sizeof(body), &rlen)) {
+		return false;
+	}
+	return rw_anisette_check_kbsync_json_body(body, rlen, has_kb_out, bytes_out);
 }
 
 static int
@@ -341,6 +396,19 @@ cmd_doctor(void)
 		    aok ? "PASS" : "FAIL", ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0,
 		    (unsigned long long)arinfo);
 		if (!aok) warnings++;
+		if (rw_anisette_is_loopback_url(ani_clean)) {
+			int shttp = 0, khttp = 0;
+			bool smid = false, sotp = false, has_kb = false;
+			uint64_t kb_bytes = 0ULL;
+			bool sok = probe_store_amd_http(ani_clean, &shttp, &smid, &sotp);
+			printf("anisette_store_live: %s (http=%d amd_m=%d amd=%d)\n",
+			    sok ? "PASS" : "FAIL", shttp, smid ? 1 : 0, sotp ? 1 : 0);
+			if (!sok) warnings++;
+			bool kok = probe_kbsync_http(ani_clean, &khttp, &has_kb, &kb_bytes);
+			printf("anisette_kbsync_live: %s (http=%d bytes=%llu)\n",
+			    kok ? "PASS" : "FAIL", khttp, (unsigned long long)kb_bytes);
+			if (!kok) warnings++;
+		}
 	}
 
 	bool sub_ok = (access("/var/jb/usr/lib/libsubstrate.dylib", R_OK) == 0);
@@ -510,6 +578,18 @@ main(int argc, char **argv)
 			    (unsigned long long)arinfo);
 			return aok ? 0 : 1;
 		}
+		if (strcmp(argv[2], "reprovision-store") == 0) {
+			int shttp = 0;
+			bool smid = false, sotp = false;
+			char body[4096];
+			size_t rlen = 0u;
+			bool sok = probe_http_get_body("http://127.0.0.1:6969/store?reprovision=1",
+			    &shttp, body, sizeof(body), &rlen) &&
+			    rw_anisette_check_store_json_body(body, rlen, &smid, &sotp);
+			printf("ANISETTE_REPROVISION_STORE_%s http=%d amd_m=%d amd=%d\n",
+			    sok ? "PASS" : "FAIL", shttp, smid ? 1 : 0, sotp ? 1 : 0);
+			return sok ? 0 : 1;
+		}
 		const char *url_arg = strcmp(argv[2], "local") == 0 ? "http://127.0.0.1:6969" : argv[2];
 		char clean[320] = "";
 		if (!rw_anisette_sanitize_url(url_arg, clean, sizeof(clean))) {
@@ -568,7 +648,20 @@ main(int argc, char **argv)
 		printf("ANISETTE_TEST_%s url=%s http=%d mid=%d otp=%d lu=%d rinfo=%llu\n",
 		    aok ? "PASS" : "FAIL", url, ahttp, amid ? 1 : 0, aotp ? 1 : 0, alu ? 1 : 0,
 		    (unsigned long long)arinfo);
-		return aok ? 0 : 1;
+		bool all_ok = aok;
+		if (rw_anisette_is_loopback_url(url)) {
+			int shttp = 0, khttp = 0;
+			bool smid = false, sotp = false, has_kb = false;
+			uint64_t kb_bytes = 0ULL;
+			bool sok = probe_store_amd_http(url, &shttp, &smid, &sotp);
+			printf("ANISETTE_STORE_TEST_%s http=%d amd_m=%d amd=%d\n",
+			    sok ? "PASS" : "FAIL", shttp, smid ? 1 : 0, sotp ? 1 : 0);
+			bool kok = probe_kbsync_http(url, &khttp, &has_kb, &kb_bytes);
+			printf("ANISETTE_KBSYNC_TEST_%s http=%d bytes=%llu\n",
+			    kok ? "PASS" : "FAIL", khttp, (unsigned long long)kb_bytes);
+			all_ok = all_ok && sok && kok;
+		}
+		return all_ok ? 0 : 1;
 	}
 	if (strcmp(cmd, "mode") == 0 && argc >= 3) {
 		const char *m = argv[2];

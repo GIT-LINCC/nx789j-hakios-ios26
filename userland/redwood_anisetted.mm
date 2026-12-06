@@ -21,6 +21,7 @@
 #import <Foundation/Foundation.h>
 #include <Security/Security.h>
 #include <apple_auth/core.hpp>
+#include <apple_auth/store_core.hpp>
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -936,6 +937,57 @@ struct AnisetteState {
 		return out;
 	}
 
+	std::string build_kbsync_json(uint64_t dsid, const std::string &hw_hex_opt) {
+		if (dsid == 0ULL) return "";
+		std::string guid_hex;
+		pthread_mutex_lock(&mu);
+		bool had_guid = !store_guid.empty();
+		ensure_identity_locked();
+		if (!had_guid) {
+			(void)mkdir("/private/var/hakios_sapd", 0755);
+			(void)mkdir(state_dir.c_str(), 0700);
+			(void)chmod(state_dir.c_str(), 0700);
+			(void)save_meta_locked();
+		}
+		guid_hex = store_guid;
+		pthread_mutex_unlock(&mu);
+
+		std::vector<uint8_t> hw_bytes;
+		std::string used_hex;
+		if (hw_hex_opt.size() == 12u || hw_hex_opt.size() == 40u) {
+			hw_bytes.resize(hw_hex_opt.size() / 2u);
+			if (hex_to_bytes(hw_hex_opt.c_str(), hw_bytes.data(), hw_bytes.size())) {
+				used_hex = hw_hex_opt;
+			} else {
+				hw_bytes.clear();
+			}
+		}
+		if (hw_bytes.empty()) {
+			hw_bytes.resize(6u);
+			if (!hex_to_bytes(guid_hex.c_str(), hw_bytes.data(), 6u)) {
+				return "";
+			}
+			used_hex = guid_hex;
+		}
+		try {
+			auto pkt = apple_auth::generate_kbsync(dsid, apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()));
+			std::string b64 = apple_auth::base64(pkt);
+			NSDictionary *d = @{
+				@"kbsync": [NSString stringWithUTF8String:b64.c_str()],
+				@"bytes": @(pkt.size()),
+				@"dsid": [NSString stringWithFormat:@"%llu", (unsigned long long)dsid],
+				@"guid": [NSString stringWithUTF8String:used_hex.c_str()],
+			};
+			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			if (json.length) {
+				return std::string((const char *)json.bytes, json.length);
+			}
+		} catch (const std::exception &e) {
+			fprintf(stderr, "[redwood_anisetted] kbsync error: %s\n", e.what());
+		}
+		return "";
+	}
+
 	std::string build_health_json(void) {
 		pthread_mutex_lock(&mu);
 		bool prov = (profile != nullptr);
@@ -944,7 +996,7 @@ struct AnisetteState {
 		pthread_mutex_unlock(&mu);
 		char buf[256];
 		snprintf(buf, sizeof(buf),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"rinfo\":\"%s\",\"version\":\"%s\"}",
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"kbsync\":true,\"rinfo\":\"%s\",\"version\":\"%s\"}",
 		    prov ? "true" : "false", sprov ? "true" : "false", ri.c_str(), apple_auth::version());
 		return std::string(buf);
 	}
@@ -1008,6 +1060,55 @@ handle_client(int cfd)
 		}
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		if (strncmp(path, "/kbsync", 7) == 0 && (path[7] == '\0' || path[7] == '?')) {
+			uint64_t dsid = 0ULL;
+			std::string hw_opt;
+			const char *q = strchr(path, '?');
+			if (q != NULL) {
+				q++;
+				while (*q != '\0') {
+					const char *amp = strchr(q, '&');
+					size_t plen = amp != NULL ? (size_t)(amp - q) : strlen(q);
+					if (plen > 5u && strncmp(q, "dsid=", 5u) == 0) {
+						char dbuf[32];
+						size_t vlen = plen - 5u;
+						if (vlen > 0u && vlen < sizeof(dbuf)) {
+							memcpy(dbuf, q + 5u, vlen);
+							dbuf[vlen] = '\0';
+							uint64_t val = 0ULL;
+							bool ok_num = true;
+							for (size_t i = 0u; i < vlen; i++) {
+								if (dbuf[i] < '0' || dbuf[i] > '9') { ok_num = false; break; }
+								uint64_t d = (uint64_t)(dbuf[i] - '0');
+								if (val > (UINT64_MAX - d) / 10ULL) { ok_num = false; break; }
+								val = val * 10ULL + d;
+							}
+							if (ok_num) dsid = val;
+						}
+					} else if (plen > 3u && strncmp(q, "hw=", 3u) == 0) {
+						size_t vlen = plen - 3u;
+						if (vlen == 12u || vlen == 40u) {
+							hw_opt.assign(q + 3u, vlen);
+						}
+					}
+					if (!amp) break;
+					q = amp + 1;
+				}
+			}
+			if (dsid == 0ULL) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
+				close(cfd);
+				return;
+			}
+			std::string body = g_state.build_kbsync_json(dsid, hw_opt);
+			if (!body.empty()) {
+				send_http_json(cfd, 200, "OK", body);
+			} else {
+				send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"kbsync_failed\"}");
+			}
 			close(cfd);
 			return;
 		}

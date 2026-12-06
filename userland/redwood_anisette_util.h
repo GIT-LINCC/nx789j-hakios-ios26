@@ -200,4 +200,56 @@ rw_anisette_check_json_body(const char *body, size_t body_len,
 	return mid && otp;
 }
 
+static inline bool
+rw_anisette_is_loopback_url(const char *url)
+{
+	if (url == NULL) return false;
+	return (strncmp(url, "http://127.0.0.1:", 17u) == 0 ||
+	        strncmp(url, "http://localhost:", 17u) == 0);
+}
+
+static inline bool
+rw_anisette_parse_u64_strict(const char *s, uint64_t *out)
+{
+	if (out != NULL) *out = 0ULL;
+	if (s == NULL || *s < '0' || *s > '9') return false;
+	uint64_t val = 0ULL;
+	while (*s >= '0' && *s <= '9') {
+		uint64_t d = (uint64_t)(*s - '0');
+		if (val > (UINT64_MAX - d) / 10ULL) return false;
+		val = val * 10ULL + d;
+		s++;
+	}
+	if (*s != '\0' || val == 0ULL) return false;
+	if (out != NULL) *out = val;
+	return true;
+}
+
+static inline bool
+rw_anisette_check_store_json_body(const char *body, size_t body_len,
+    bool *has_amd_m_out, bool *has_amd_out)
+{
+	char tmp[96];
+	bool mid = rw_anisette_find_json_value(body, body_len, "X-Apple-AMD-M", tmp, sizeof(tmp));
+	bool otp = rw_anisette_find_json_value(body, body_len, "X-Apple-AMD", tmp, sizeof(tmp));
+	if (has_amd_m_out != NULL) *has_amd_m_out = mid;
+	if (has_amd_out != NULL) *has_amd_out = otp;
+	return mid && otp;
+}
+
+static inline bool
+rw_anisette_check_kbsync_json_body(const char *body, size_t body_len,
+    bool *has_kbsync_out, uint64_t *bytes_out)
+{
+	char kb[384], bstr[32];
+	bool has_kb = rw_anisette_find_json_value(body, body_len, "kbsync", kb, sizeof(kb)) && strlen(kb) >= 64u;
+	uint64_t nbytes = 0ULL;
+	if (rw_anisette_find_json_value(body, body_len, "bytes", bstr, sizeof(bstr))) {
+		(void)rw_anisette_parse_u64_strict(bstr, &nbytes);
+	}
+	if (has_kbsync_out != NULL) *has_kbsync_out = has_kb;
+	if (bytes_out != NULL) *bytes_out = nbytes;
+	return has_kb && nbytes >= 64ULL;
+}
+
 #endif /* REDWOOD_ANISETTE_UTIL_H */

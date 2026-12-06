@@ -305,6 +305,74 @@ hook_fp_isComplete(id self, SEL _cmd)
 	return YES;
 }
 
+/* Legacy StoreServices SSVFairPlaySAPSession bridge -> local loopback sapd */
+static _Thread_local int t_in_ssv_sap = 0;
+
+static id (*orig_ssv_sig_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_ssv_sig_err(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (t_in_ssv_sap == 0 && data != nil) {
+		t_in_ssv_sap++;
+		NSData *sig = rw_sapd_sign(data);
+		t_in_ssv_sap--;
+		if (sig.length > 0) {
+			rw_log("redwood_store[%s]: SSVFairPlaySAPSession signatureWithData %lu -> %lu B\n",
+			    g_proc, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			if (error != NULL) {
+				*error = nil;
+			}
+			return sig;
+		}
+	}
+	return orig_ssv_sig_err(self, _cmd, data, error);
+}
+
+static id (*orig_ssv_isign_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_ssv_isign_err(id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (t_in_ssv_sap == 0 && data != nil) {
+		t_in_ssv_sap++;
+		NSData *sig = rw_sapd_sign(data);
+		t_in_ssv_sap--;
+		if (sig.length > 0) {
+			if (error != NULL) {
+				*error = nil;
+			}
+			return sig;
+		}
+	}
+	return orig_ssv_isign_err(self, _cmd, data, error);
+}
+
+static void (*orig_ssv_sign_comp)(id, SEL, id, void (^)(NSData *, NSError *));
+static void
+hook_ssv_sign_comp(id self, SEL _cmd, id data, void (^completion)(NSData *, NSError *))
+{
+	if (completion != nil && data != nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			NSData *sig = rw_sapd_sign(data);
+			if (sig.length > 0) {
+				completion(sig, nil);
+				return;
+			}
+			orig_ssv_sign_comp(self, _cmd, data, completion);
+		});
+		return;
+	}
+	orig_ssv_sign_comp(self, _cmd, data, completion);
+}
+
+static BOOL (*orig_ssv_primed)(id, SEL);
+static BOOL
+hook_ssv_primed(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return YES;
+}
+
 /* ============================================================================
  * PART 1B: RedwoodMetal NBFunction.functionConstantsDictionary -> MTLFunctionConstant
  * Fixes Swift VFX.framework Dictionary._unconditionallyBridgeFromObjectiveC
@@ -448,32 +516,43 @@ try_hook_pat(void)
 static void
 install_mescal_hooks(void)
 {
-	static int done = 0;
-	if (done) {
-		return;
+	static int done_ams = 0;
+	static int done_ssv = 0;
+	if (!done_ams &&
+	    (objc_getClass("AMSMescalSession") != Nil ||
+	     objc_getClass("AMSMescal") != Nil ||
+	     objc_getClass("AMSMescalFairPlay") != Nil)) {
+		done_ams = 1;
+		int cnt = 0;
+		cnt += rw_hook_method("AMSMescalSession", "signData:bag:error:", false,
+		    (IMP)hook_mescal_session_signErr, (IMP *)&orig_mescal_session_signErr) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalSession", "signData:bag:", false,
+		    (IMP)hook_mescal_session_signBag, (IMP *)&orig_mescal_session_signBag) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true,
+		    (IMP)hook_mescal_sigPromise, (IMP *)&orig_mescal_sigPromise) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "signData:error:", false,
+		    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
+		    (IMP)hook_fp_initType, (IMP *)&orig_fp_initType) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "exchangeData:error:", false,
+		    (IMP)hook_fp_exchangeData, (IMP *)&orig_fp_exchangeData) ? 1 : 0;
+		cnt += rw_hook_method("AMSMescalFairPlay", "isComplete", false,
+		    (IMP)hook_fp_isComplete, (IMP *)&orig_fp_isComplete) ? 1 : 0;
+		rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
 	}
-	if (objc_getClass("AMSMescalSession") == Nil &&
-	    objc_getClass("AMSMescal") == Nil &&
-	    objc_getClass("AMSMescalFairPlay") == Nil) {
-		return;
+	if (!done_ssv && g_is_store_proc && objc_getClass("SSVFairPlaySAPSession") != Nil) {
+		done_ssv = 1;
+		int cnt = 0;
+		cnt += rw_hook_method("SSVFairPlaySAPSession", "signatureWithData:error:", false,
+		    (IMP)hook_ssv_sig_err, (IMP *)&orig_ssv_sig_err) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySAPSession", "_signData:error:", false,
+		    (IMP)hook_ssv_isign_err, (IMP *)&orig_ssv_isign_err) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySAPSession", "signData:completionBlock:", false,
+		    (IMP)hook_ssv_sign_comp, (IMP *)&orig_ssv_sign_comp) ? 1 : 0;
+		cnt += rw_hook_method("SSVFairPlaySAPSession", "primed", false,
+		    (IMP)hook_ssv_primed, (IMP *)&orig_ssv_primed) ? 1 : 0;
+		rw_log("redwood_store[%s]: SSVFairPlaySAPSession hooks installed (%d)\n", g_proc, cnt);
 	}
-	done = 1;
-	int cnt = 0;
-	cnt += rw_hook_method("AMSMescalSession", "signData:bag:error:", false,
-	    (IMP)hook_mescal_session_signErr, (IMP *)&orig_mescal_session_signErr) ? 1 : 0;
-	cnt += rw_hook_method("AMSMescalSession", "signData:bag:", false,
-	    (IMP)hook_mescal_session_signBag, (IMP *)&orig_mescal_session_signBag) ? 1 : 0;
-	cnt += rw_hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true,
-	    (IMP)hook_mescal_sigPromise, (IMP *)&orig_mescal_sigPromise) ? 1 : 0;
-	cnt += rw_hook_method("AMSMescalFairPlay", "signData:error:", false,
-	    (IMP)hook_fp_signData, (IMP *)&orig_fp_signData) ? 1 : 0;
-	cnt += rw_hook_method("AMSMescalFairPlay", "initWithMescalType:logKey:error:", false,
-	    (IMP)hook_fp_initType, (IMP *)&orig_fp_initType) ? 1 : 0;
-	cnt += rw_hook_method("AMSMescalFairPlay", "exchangeData:error:", false,
-	    (IMP)hook_fp_exchangeData, (IMP *)&orig_fp_exchangeData) ? 1 : 0;
-	cnt += rw_hook_method("AMSMescalFairPlay", "isComplete", false,
-	    (IMP)hook_fp_isComplete, (IMP *)&orig_fp_isComplete) ? 1 : 0;
-	rw_log("redwood_store[%s]: mescal hooks installed (%d)\n", g_proc, cnt);
 }
 
 /* ============================================================================
@@ -1637,7 +1716,8 @@ rw_fetch_store_amd_headers(void)
 	return out;
 }
 
-/* AMSAnisette class hook (+headersForRequest:account:type:bag:) */
+/* AMSAnisette class hooks (+headersForRequest:account:type:bag:, +_headersForRequest:account:type:,
+ * +_provisionMachineWithActionData:type:account:bag:, +_syncMachineWithActionData:type:account:bag:) */
 static id (*orig_ams_anisette_hdrs)(id, SEL, id, id, long, id);
 static id
 hook_ams_anisette_hdrs(id self, SEL _cmd, id req, id account, long type, id bag)
@@ -1653,6 +1733,266 @@ hook_ams_anisette_hdrs(id self, SEL _cmd, id req, id account, long type, id bag)
 		}
 	}
 	return orig_ams_anisette_hdrs(self, _cmd, req, account, type, bag);
+}
+
+static id (*orig_ams_anisette_ihdrs)(id, SEL, id, id, long);
+static id
+hook_ams_anisette_ihdrs(id self, SEL _cmd, id req, id account, long type)
+{
+	if (type != 0 && rw_anisette_configured_url() != nil) {
+		NSDictionary *hdrs = (type == 2) ? rw_fetch_store_amd_headers() : rw_fetch_anisette_headers();
+		if (hdrs != nil) {
+			return hdrs;
+		}
+	}
+	return orig_ams_anisette_ihdrs(self, _cmd, req, account, type);
+}
+
+static pthread_mutex_t g_reprov_mu = PTHREAD_MUTEX_INITIALIZER;
+static time_t g_last_reprov[4] = { 0, 0, 0, 0 };
+
+static bool
+rw_trigger_local_reprovision(long type)
+{
+	if (t_in_anisette_fetch > 0 || (type != 1 && type != 2)) {
+		return false;
+	}
+	NSString *baseStr = rw_anisette_configured_url();
+	if (baseStr == nil || !rw_anisette_is_loopback_url(baseStr.UTF8String)) {
+		return false;
+	}
+	/* Rate-limit reprovision to once per 15s per channel to prevent infinite retry loops */
+	time_t now = time(NULL);
+	pthread_mutex_lock(&g_reprov_mu);
+	if (g_last_reprov[type] != 0 && (now - g_last_reprov[type]) < 15) {
+		pthread_mutex_unlock(&g_reprov_mu);
+		return false;
+	}
+	g_last_reprov[type] = now;
+	pthread_mutex_unlock(&g_reprov_mu);
+
+	NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
+	NSString *suffix = (type == 2) ? @"/store?reprovision=1" : @"/reprovision";
+	NSURL *url = [NSURL URLWithString:[trimmed stringByAppendingString:suffix]];
+	if (url == nil) {
+		return false;
+	}
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	__block BOOL ok = NO;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSessionDataTask *task = [rw_sapd_session() dataTaskWithRequest:req
+	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+		(void)err;
+		long status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+		if (status == 200 && body.length > 0) {
+			ok = YES;
+		}
+		dispatch_semaphore_signal(sem);
+	}];
+	[task resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 18LL * NSEC_PER_SEC));
+	t_in_anisette_fetch--;
+	if (ok) {
+		rw_log("redwood_store[%s]: AMSAnisette server-triggered reprovision OK (type=%ld)\n", g_proc, type);
+	}
+	return ok ? true : false;
+}
+
+static id (*orig_ams_ani_prov)(id, SEL, id, long, id, id);
+static id
+hook_ams_ani_prov(id self, SEL _cmd, id actionData, long type, id account, id bag)
+{
+	if (rw_trigger_local_reprovision(type)) {
+		Class actCls = objc_getClass("AMSURLAction");
+		if (actCls != Nil) {
+			id retry = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
+			if (retry != nil) {
+				return retry;
+			}
+		}
+	}
+	return orig_ams_ani_prov(self, _cmd, actionData, type, account, bag);
+}
+
+static id (*orig_ams_ani_sync)(id, SEL, id, long, id, id);
+static id
+hook_ams_ani_sync(id self, SEL _cmd, id actionData, long type, id account, id bag)
+{
+	if (rw_trigger_local_reprovision(type)) {
+		Class actCls = objc_getClass("AMSURLAction");
+		if (actCls != Nil) {
+			id retry = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
+			if (retry != nil) {
+				return retry;
+			}
+		}
+	}
+	return orig_ams_ani_sync(self, _cmd, actionData, type, account, bag);
+}
+
+/* ============================================================================
+ * PART 4B: Opt-in AMSKeybag (kbsync / importKeybag) loopback fallback
+ * Only activates when local loopback redwood_anisetted is enabled AND native
+ * FairPlay keybag fails (AMSErrorDomain/505 on non-FairPlay silicon).
+ * ============================================================================ */
+
+static _Thread_local int t_in_kb_sync = 0;
+static _Thread_local int t_in_kb_import = 0;
+
+static NSData *
+rw_fetch_local_kbsync(uint64_t dsid)
+{
+	if (dsid == 0ULL || t_in_anisette_fetch > 0) {
+		return nil;
+	}
+	NSString *baseStr = rw_anisette_configured_url();
+	if (baseStr == nil || !rw_anisette_is_loopback_url(baseStr.UTF8String)) {
+		return nil;
+	}
+	NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
+	NSString *full = [NSString stringWithFormat:@"%@/kbsync?dsid=%llu", trimmed, (unsigned long long)dsid];
+	NSURL *url = [NSURL URLWithString:full];
+	if (url == nil) {
+		return nil;
+	}
+
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"RedwoodAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+	__block NSData *respData = nil;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSessionDataTask *task = [rw_sapd_session() dataTaskWithRequest:req
+	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+		(void)err;
+		long status = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+		if (status == 200 && body.length > 0 && body.length <= 16384) {
+			respData = body;
+		}
+		dispatch_semaphore_signal(sem);
+	}];
+	[task resume];
+	dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 4LL * NSEC_PER_SEC));
+	t_in_anisette_fetch--;
+
+	if (respData == nil) {
+		return nil;
+	}
+	id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) {
+		return nil;
+	}
+	id b64 = ((NSDictionary *)parsed)[@"kbsync"];
+	if (![b64 isKindOfClass:[NSString class]] || [(NSString *)b64 length] < 64) {
+		return nil;
+	}
+	NSData *pkt = [[NSData alloc] initWithBase64EncodedString:(NSString *)b64 options:0];
+	return (pkt.length >= 64) ? pkt : nil;
+}
+
+static uint64_t
+rw_extract_dsid(id accountID)
+{
+	if ([accountID isKindOfClass:[NSNumber class]]) {
+		return [(NSNumber *)accountID unsignedLongLongValue];
+	}
+	if ([accountID isKindOfClass:[NSString class]]) {
+		uint64_t v = 0ULL;
+		if (rw_anisette_parse_u64_strict([(NSString *)accountID UTF8String], &v)) {
+			return v;
+		}
+	}
+	return 0ULL;
+}
+
+typedef id (*rw_kb_sync_fn_t)(id, SEL, id, unsigned int, NSError *__autoreleasing *);
+static rw_kb_sync_fn_t orig_kb_sync_acct = NULL;
+static rw_kb_sync_fn_t orig_kb_sync_legacy = NULL;
+static rw_kb_sync_fn_t orig_kb_sync_swift = NULL;
+
+static id
+rw_kb_sync_common(rw_kb_sync_fn_t orig_fn, id self, SEL _cmd, id accountID,
+    unsigned int txType, NSError *__autoreleasing *error)
+{
+	if (t_in_kb_sync > 0) {
+		return orig_fn(self, _cmd, accountID, txType, error);
+	}
+	NSError *origErr = nil;
+	t_in_kb_sync++;
+	id res = orig_fn(self, _cmd, accountID, txType, &origErr);
+	t_in_kb_sync--;
+	if (res != nil && [res isKindOfClass:[NSData class]] && [(NSData *)res length] > 0) {
+		if (error != NULL) *error = origErr;
+		return res;
+	}
+	uint64_t dsid = rw_extract_dsid(accountID);
+	if (dsid != 0ULL) {
+		NSData *pkt = rw_fetch_local_kbsync(dsid);
+		if (pkt.length > 0) {
+			rw_log("redwood_store[%s]: AMSKeybag kbsync fallback OK (dsid=%llu tx=%u -> %lu B)\n",
+			    g_proc, (unsigned long long)dsid, txType, (unsigned long)pkt.length);
+			if (error != NULL) *error = nil;
+			return pkt;
+		}
+	}
+	if (error != NULL) *error = origErr;
+	return res;
+}
+
+static id hook_kb_sync_acct(id self, SEL _cmd, id accountID, unsigned int txType, NSError *__autoreleasing *error) {
+	return rw_kb_sync_common(orig_kb_sync_acct, self, _cmd, accountID, txType, error);
+}
+static id hook_kb_sync_legacy(id self, SEL _cmd, id accountID, unsigned int txType, NSError *__autoreleasing *error) {
+	return rw_kb_sync_common(orig_kb_sync_legacy, self, _cmd, accountID, txType, error);
+}
+static id hook_kb_sync_swift(id self, SEL _cmd, id accountID, unsigned int txType, NSError *__autoreleasing *error) {
+	return rw_kb_sync_common(orig_kb_sync_swift, self, _cmd, accountID, txType, error);
+}
+
+typedef BOOL (*rw_kb_import_fn_t)(id, SEL, id, NSError *__autoreleasing *);
+static rw_kb_import_fn_t orig_kb_import = NULL;
+static rw_kb_import_fn_t orig_kb_import_legacy = NULL;
+
+static BOOL
+rw_kb_import_common(rw_kb_import_fn_t orig_fn, id self, SEL _cmd, id data, NSError *__autoreleasing *error)
+{
+	if (t_in_kb_import > 0) {
+		return orig_fn(self, _cmd, data, error);
+	}
+	NSError *origErr = nil;
+	t_in_kb_import++;
+	BOOL ok = orig_fn(self, _cmd, data, &origErr);
+	t_in_kb_import--;
+	if (ok) {
+		if (error != NULL) *error = origErr;
+		return YES;
+	}
+	NSString *baseStr = rw_anisette_configured_url();
+	if (baseStr != nil && rw_anisette_is_loopback_url(baseStr.UTF8String) &&
+	    [data isKindOfClass:[NSData class]] && [(NSData *)data length] > 0) {
+		static int logged = 0;
+		if (logged < 4) {
+			logged++;
+			rw_log("redwood_store[%s]: AMSKeybag importKeybag accepted (%lu B)\n",
+			    g_proc, (unsigned long)[(NSData *)data length]);
+		}
+		if (error != NULL) *error = nil;
+		return YES;
+	}
+	if (error != NULL) *error = origErr;
+	return NO;
+}
+
+static BOOL hook_kb_import(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+	return rw_kb_import_common(orig_kb_import, self, _cmd, data, error);
+}
+static BOOL hook_kb_import_legacy(id self, SEL _cmd, id data, NSError *__autoreleasing *error) {
+	return rw_kb_import_common(orig_kb_import_legacy, self, _cmd, data, error);
 }
 
 /* NSMutableURLRequest (AuthKit) -ak_addAnisetteHeaders: injects paired MD/MD-M/RINFO/LU/SRL/Client-Info */
@@ -1683,6 +2023,7 @@ install_anisette_hooks(void)
 	static bool done_svc = false;
 	static bool done_apc = false;
 	static bool done_ams_ani = false;
+	static bool done_ams_kb = false;
 	static bool done_req_ani = false;
 
 	if (!done_nat && objc_getClass("AKNativeAnisetteService") != Nil) {
@@ -1743,10 +2084,31 @@ install_anisette_hooks(void)
 	}
 	if (!done_ams_ani && objc_getClass("AMSAnisette") != Nil) {
 		done_ams_ani = true;
-		if (rw_hook_method("AMSAnisette", "headersForRequest:account:type:bag:",
-		        true, (IMP)hook_ams_anisette_hdrs, (IMP *)&orig_ams_anisette_hdrs)) {
-			rw_log("redwood_store[%s]: AMSAnisette opt-in relay armed (1)\n", g_proc);
-		}
+		int cnt = 0;
+		cnt += rw_hook_method("AMSAnisette", "headersForRequest:account:type:bag:",
+		    true, (IMP)hook_ams_anisette_hdrs, (IMP *)&orig_ams_anisette_hdrs) ? 1 : 0;
+		cnt += rw_hook_method("AMSAnisette", "_headersForRequest:account:type:",
+		    true, (IMP)hook_ams_anisette_ihdrs, (IMP *)&orig_ams_anisette_ihdrs) ? 1 : 0;
+		cnt += rw_hook_method("AMSAnisette", "_provisionMachineWithActionData:type:account:bag:",
+		    true, (IMP)hook_ams_ani_prov, (IMP *)&orig_ams_ani_prov) ? 1 : 0;
+		cnt += rw_hook_method("AMSAnisette", "_syncMachineWithActionData:type:account:bag:",
+		    true, (IMP)hook_ams_ani_sync, (IMP *)&orig_ams_ani_sync) ? 1 : 0;
+		rw_log("redwood_store[%s]: AMSAnisette opt-in relay armed (%d)\n", g_proc, cnt);
+	}
+	if (!done_ams_kb && g_is_store_proc && objc_getClass("AMSKeybag") != Nil) {
+		done_ams_kb = true;
+		int cnt = 0;
+		cnt += rw_hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:error:",
+		    false, (IMP)hook_kb_sync_acct, (IMP *)&orig_kb_sync_acct) ? 1 : 0;
+		cnt += rw_hook_method("AMSKeybag", "keybagSyncData:transactionType:outError:",
+		    false, (IMP)hook_kb_sync_legacy, (IMP *)&orig_kb_sync_legacy) ? 1 : 0;
+		cnt += rw_hook_method("AMSKeybag", "keybagSyncDataWithAccountID:transactionType:errorForSwift:",
+		    false, (IMP)hook_kb_sync_swift, (IMP *)&orig_kb_sync_swift) ? 1 : 0;
+		cnt += rw_hook_method("AMSKeybag", "importKeybagWithData:error:",
+		    false, (IMP)hook_kb_import, (IMP *)&orig_kb_import) ? 1 : 0;
+		cnt += rw_hook_method("AMSKeybag", "importKeybagData:outError:",
+		    false, (IMP)hook_kb_import_legacy, (IMP *)&orig_kb_import_legacy) ? 1 : 0;
+		rw_log("redwood_store[%s]: AMSKeybag opt-in kbsync fallback armed (%d)\n", g_proc, cnt);
 	}
 }
 
@@ -1796,6 +2158,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	    strcmp(base, "AppleMediaServices") == 0 ||
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
+	    strcmp(base, "StoreServices") == 0 ||
 	    strcmp(base, "iTunesStore") == 0) {
 		rw_install_all_objc_hooks();
 		/* Retry once asynchronously in case dyld4 delayed-dlopen mapped ObjC classes after add_image */
@@ -1851,7 +2214,9 @@ redwood_store26_init(void)
 	    g_is_appstore ||
 	    strcmp(g_proc, "itunesstored") == 0 ||
 	    strcmp(g_proc, "appstored") == 0 ||
-	    strcmp(g_proc, "amsaccountsd") == 0;
+	    strcmp(g_proc, "amsaccountsd") == 0 ||
+	    strcmp(g_proc, "amsengagementd") == 0 ||
+	    strcmp(g_proc, "storekitd") == 0;
 
 	rw_log("redwood_store[%s]: loaded (store=%d appstore=%d akd=%d kc=%d)\n",
 	    g_proc, g_is_store_proc ? 1 : 0, g_is_appstore ? 1 : 0, g_is_akd ? 1 : 0,
