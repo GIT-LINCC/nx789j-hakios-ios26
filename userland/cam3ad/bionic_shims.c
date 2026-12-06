@@ -1540,7 +1540,11 @@ bionic_shim_sscanf_aapcs64_test(const char *str, const char *fmt, void *out0, vo
 static int
 bionic_android_log_vprint(int prio, const char *tag, const char *fmt, const struct aapcs64_va_list *ap)
 {
-	if (g_camx_log_level == 0 || (prio < 5 && g_camx_log_level < 2)) return 0;
+	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
+	if (g_camx_log_level == 0 ||
+	    (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2)) {
+		return 0;
+	}
 	char buf[1024];
 	int n = bionic_vsnprintf(buf, sizeof(buf), fmt, ap);
 	fprintf(stderr, "[ALOG/%d %s] %s\n", prio, tag ? tag : "", buf);
@@ -1588,7 +1592,11 @@ aapcs64_alog_impl(struct aapcs64_reg_frame *f)
 	int prio = (int)f->x[0];
 	const char *tag = (const char *)(uintptr_t)f->x[1];
 	const char *fmt = (const char *)(uintptr_t)f->x[2];
-	if (g_camx_log_level == 0 || (prio < 5 && g_camx_log_level < 2)) return 0;
+	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
+	if (g_camx_log_level == 0 ||
+	    (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2)) {
+		return 0;
+	}
 	char buf[1024];
 	int n = aapcs64_vformat(buf, sizeof(buf), fmt, make_va_from_frame(f, 3));
 	fprintf(stderr, "[ALOG/%d %s] %s\n", prio, tag ? tag : "", buf);
@@ -1711,10 +1719,11 @@ bionic_android_set_abort_message(const char *msg)
 static int
 bionic_android_log_print(int prio, const char *tag, const char *fmt, ...)
 {
-	if (prio < 5 && g_camx_log_level < 2) {
+	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
+	if (g_camx_log_level == 0) {
 		return 0;
 	}
-	if (g_camx_log_level == 0) {
+	if (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2) {
 		return 0;
 	}
 	va_list ap;
@@ -2711,6 +2720,9 @@ static int camx_hashmap_put(void *vhm, void *key, void *val)
 
 static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 {
+	/* Binary-verified in libcamxcommonutils.so @0x31bbc & libcamxcoreutils.so @0xeaf40..0xeaf48:
+	 * NULL args return 4 (CamxResultEInvalidArg); absent key MUST return 6 (CamxResultENoSuch),
+	 * which Packet::AddCmdBufferReference checks via `cmp w0, #0x6` to recurse into child CmdBuffers! */
 	const camx_hashmap_t *hm = (const camx_hashmap_t *)vhm;
 	if (hm == NULL || key == NULL || out_val == NULL) return 4;
 	const void *kp = camx_hm_key_ptr(hm, &key);
@@ -2720,11 +2732,13 @@ static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 			return 0; /* CamxResultSuccess */
 		}
 	}
-	return 4; /* CamxResultENoSuch */
+	return 6; /* CamxResultENoSuch */
 }
 
 static int camx_hashmap_get_in_place(const void *vhm, void *key, void **pp_val)
 {
+	/* Binary-verified in libcamxcommonutils.so @0x31bbc:
+	 * NULL args return 4 (CamxResultEInvalidArg); absent key returns 6 (CamxResultENoSuch). */
 	const camx_hashmap_t *hm = (const camx_hashmap_t *)vhm;
 	if (pp_val != NULL) *pp_val = NULL;
 	if (hm == NULL || key == NULL || pp_val == NULL) return 4;
@@ -2732,10 +2746,10 @@ static int camx_hashmap_get_in_place(const void *vhm, void *key, void **pp_val)
 	for (size_t i = 0; i < hm->count; i++) {
 		if (memcmp(hm->entries[i].key_bytes, kp, hm->eff_key_size) == 0) {
 			*pp_val = hm->entries[i].val_bytes;
-			return 0;
+			return 0; /* CamxResultSuccess */
 		}
 	}
-	return 6;
+	return 6; /* CamxResultENoSuch */
 }
 
 static int camx_hashmap_remove(void *vhm, void *key)
