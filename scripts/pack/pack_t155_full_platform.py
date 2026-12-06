@@ -56,6 +56,8 @@ EXPECTED_METAL_GPU8_SHA = "d1712e5bcb5cb88f9a734ed29f2c982276a33c4813a044ebc7d8d
 EXPECTED_TURNIP_GPU9_SHA = "9c2a8aa9476a008d45a2b4aae0452c93bf363e1770fbe0e5fc97d13ba5f4035c"
 EXPECTED_METAL_GPU9_SHA = "50cd7b062dc04c9cae18789b96c8a883c1ddf2865c84fb1bd96d427da176490c"
 EXPECTED_METAL_GPU10_SHA = "c4263015dafb796db400aa7d45a4ceba90d027de7f363931f855b5de2d54df96"
+EXPECTED_TURNIP_GPU14_SHA = "ca946f47d85db7c7828953544e879559a3b4e1e750b61f6d4754fb354b9b8a8a"
+EXPECTED_METAL_GPU18_SHA = "716572e6c49c9522efe5eaecb2b94371399359f281253e87102a8f1ceb4c2853"
 EXPECTED_NFCD_BRIDGE_V17_SHA = "417534fe04060a3ab6d406c657dbde96ff70c7cb63eddb048a5a7a31e95e093c"
 EXPECTED_NFCD_BRIDGE_V18_SHA = "5511e2363784843882ff855814b35d29fc66f7f982b39ed98c56354cc9172da7"
 EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a268f925fe396732d"
@@ -320,6 +322,12 @@ for req in \
   "$SYNC/userland/com.redwood.cam3ad.plist" \
   "$SYNC/userland/cam3ad/cam3ad_main.c" \
   "$SYNC/userland/cam3ad/cam3ad_m2_cdm.c" \
+  "$SYNC/userland/cam3ad/cam3ad_udc_dehaze.c" \
+  "$SYNC/userland/cam3ad/cam3ad_stock_opencl_shim.c" \
+  "$SYNC/userland/cam3ad/cam3ad_mfnr_network.c" \
+  "$SYNC/userland/cam3ad/cam3ad_m3_m4_fusion.c" \
+  "$SYNC/userland/cam3ad/cam3ad.entitlements" \
+  "$SYNC/scripts/userland/gen_nx789j_isp_tuning.py" \
   "$SYNC/userland/camera_device.c" \
   "$SYNC/userland/camera_m3.c" \
   "$SYNC/userland/camera_m3.h" \
@@ -390,7 +398,7 @@ for libname in \
 done
 echo "  [1b/13] hotd (arm64e PAC00 + 4 v22 VoLTE/VPIO 19.2MHz libs) OK ($(stat -c%s "$BIN_OUT/hotd") B)"
 
-# 2.2 11-TU arm64 cam3ad (t155 N3b ltm_v=1 + multi-cam per-sensor Chromatix + M4 Phase 2 Dynamic OFE+IPE680)
+# 2.2 15-TU arm64 cam3ad (t155 N3b ltm_v=1 + multi-cam Chromatix + M4 Dynamic OFE+IPE680 + Step1 UDC Dehaze + Step2 M3/M4 MFNR/DeghostHDR)
 xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -std=c11 -O2 -Wall -Wextra -Werror \
   -I"$SYS_INC" -I"$USR/cam3ad" -I"$USR" \
@@ -403,10 +411,14 @@ xnu-clang -arch arm64 -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   "$USR/cam3ad/cam3ad_csl_shim.c" \
   "$USR/cam3ad/cam3ad_spectra_exec.c" \
   "$USR/cam3ad/cam3ad_swreg.c" \
+  "$USR/cam3ad/cam3ad_udc_dehaze.c" \
+  "$USR/cam3ad/cam3ad_stock_opencl_shim.c" \
+  "$USR/cam3ad/cam3ad_mfnr_network.c" \
+  "$USR/cam3ad/cam3ad_m3_m4_fusion.c" \
   "$USR/cam3ad/bionic_elf.c" \
   "$USR/cam3ad/bionic_shims.c" \
-  -lm -o "$BIN_OUT/cam3ad"
-"$CODESIGN" -f -s - "$BIN_OUT/cam3ad"
+  -lm -lz -lpthread -o "$BIN_OUT/cam3ad"
+"$CODESIGN" -f -s - --entitlements "$USR/cam3ad/cam3ad.entitlements" "$BIN_OUT/cam3ad"
 "$CODESIGN" -v "$BIN_OUT/cam3ad"
 file "$BIN_OUT/cam3ad" | grep -q "64-bit arm64 executable"
 ! strings "$BIN_OUT/cam3ad" | grep -qi "annibale"
@@ -414,8 +426,10 @@ strings "$BIN_OUT/cam3ad" | grep -q "ltm203_ofe_v2"
 strings "$BIN_OUT/cam3ad" | grep -q "m0-closure-selftest"
 strings "$BIN_OUT/cam3ad" | grep -q "m2-cdm-selftest"
 strings "$BIN_OUT/cam3ad" | grep -q "m4-hw-exec"
+strings "$BIN_OUT/cam3ad" | grep -q "m3-m4-fusion-selftest"
+strings "$BIN_OUT/cam3ad" | grep -q "custom-x18-abi"
 test "$(strings "$BIN_OUT/cam3ad" | grep -c "ltm203_ipe_v2" || true)" -eq 0
-echo "  [2/9] cam3ad (11-TU arm64 M0+M4+ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
+echo "  [2/9] cam3ad (15-TU arm64 M0+M3+M4+UDC+x18-abi ltm203_ofe_v2=OK ltm203_ipe_v2=0) OK ($(stat -c%s "$BIN_OUT/cam3ad") B)"
 
 # 2.3 10-TU arm64e libredwood-torch26.dylib (N4+V3+M3+#352+#358+#372+#374+#803 Iris VDEC)
 printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture_stub.c"
@@ -460,6 +474,8 @@ for sym in \
   _spg4_mfnr_noise_iso \
   _spg4_verify_ds4_warp_residual \
   _cam3ad_client_step_3a_full \
+  _cam3ad_client_udc_dehaze_nv12 \
+  _isp_eis_policy_for_sensor \
   _cam3ad_lsc_init_ov50e40_ofe_hw \
   _cam_dng_validate_buffer \
   _cam_flash_solve_main_exposure \
@@ -851,6 +867,18 @@ for p in plists:
 assert len(depth_zoom_vals) >= 1, "No MaxContinuousZoomFactorForDepthDataDelivery found in V53 plists"
 print(f"  V53 19 plists Front 1.0x FOV audit OK (SmartFraming={{sf}}, BaseZoom={{bz}}, MaxContinuousZoomFactorForDepthDataDelivery={{depth_zoom_vals}})")
 PYV53
+
+# 3a-0b. Regenerate ALL 4-camera RWCISP02 tuning files (ov50e40, ov16a1q, ov50d40, ov02f10) into $STAGE/fw
+if [ -d "/root/hakios-nx789j-cammulti/bins" ]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 "$SYNC/scripts/userland/gen_nx789j_isp_tuning.py" \
+    --tuned-dir "/root/hakios-nx789j-cammulti/bins" \
+    --out-dir "$STAGE/fw"
+  for sname in ov50e40 ov16a1q ov50d40 ov02f10; do
+    test -s "$STAGE/fw/camera-${{sname}}.isp"
+    head -c 8 "$STAGE/fw/camera-${{sname}}.isp" | grep -q "RWCISP02"
+  done
+  echo "  4-cam RWCISP02 .isp files generated & verified OK (ov50e40, ov16a1q, ov50d40, ov02f10)"
+fi
 
 # 3a. Install all 12 merged & freshly signed userland binaries
 install -m 0755 "$BIN_OUT/init_perf1" "$STAGE/sbin/init"
@@ -1548,8 +1576,16 @@ meta = {{
     "corespotlightservice_staged": (stage / "LaunchDaemons/com.apple.corespotlightservice.plist").is_file(),
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
+    "store_dylib_sha": sha(stage / "lib/libredwood26_store.dylib"),
+    "store_dylib_bytes": (stage / "lib/libredwood26_store.dylib").stat().st_size,
+    "anisetted_sha": sha(stage / "bin/redwood_anisetted"),
+    "anisetted_bytes": (stage / "bin/redwood_anisetted").stat().st_size,
     "ne_dylib_sha": sha(stage / "lib/libredwood26_ne.dylib"),
     "ne_dylib_bytes": (stage / "lib/libredwood26_ne.dylib").stat().st_size,
+    "isp_ov02f10_sha": sha(stage / "fw/camera-ov02f10.isp") if (stage / "fw/camera-ov02f10.isp").is_file() else "",
+    "isp_ov50e40_sha": sha(stage / "fw/camera-ov50e40.isp") if (stage / "fw/camera-ov50e40.isp").is_file() else "",
+    "isp_ov50d40_sha": sha(stage / "fw/camera-ov50d40.isp") if (stage / "fw/camera-ov50d40.isp").is_file() else "",
+    "isp_ov16a1q_sha": sha(stage / "fw/camera-ov16a1q.isp") if (stage / "fw/camera-ov16a1q.isp").is_file() else "",
     "audiomxd_dylib_sha": sha(stage / "lib/libredwood26_audiomxd.dylib") if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else "",
     "audiomxd_dylib_bytes": (stage / "lib/libredwood26_audiomxd.dylib").stat().st_size if (stage / "lib/libredwood26_audiomxd.dylib").is_file() else 0,
     "commcenter_sha": sha(stage / "bin/CommCenter"),
@@ -1808,6 +1844,16 @@ def main(argv: list[str] | None = None) -> int:
         "settings_dylib_bytes": rmeta.get("settings_dylib_bytes", 0),
         "bb_dylib_sha": rmeta["bb_dylib_sha"],
         "bb_dylib_bytes": rmeta["bb_dylib_bytes"],
+        "store_dylib_sha": rmeta.get("store_dylib_sha", ""),
+        "store_dylib_bytes": rmeta.get("store_dylib_bytes", 0),
+        "anisetted_sha": rmeta.get("anisetted_sha", ""),
+        "anisetted_bytes": rmeta.get("anisetted_bytes", 0),
+        "ne_dylib_sha": rmeta.get("ne_dylib_sha", ""),
+        "ne_dylib_bytes": rmeta.get("ne_dylib_bytes", 0),
+        "isp_ov02f10_sha": rmeta.get("isp_ov02f10_sha", ""),
+        "isp_ov50e40_sha": rmeta.get("isp_ov50e40_sha", ""),
+        "isp_ov50d40_sha": rmeta.get("isp_ov50d40_sha", ""),
+        "isp_ov16a1q_sha": rmeta.get("isp_ov16a1q_sha", ""),
         "audiomxd_dylib_sha": rmeta.get("audiomxd_dylib_sha", ""),
         "audiomxd_dylib_bytes": rmeta.get("audiomxd_dylib_bytes", 0),
         "commcenter_sha": rmeta["commcenter_sha"],
