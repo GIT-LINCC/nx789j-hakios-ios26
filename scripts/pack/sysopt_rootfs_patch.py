@@ -574,6 +574,22 @@ def patch_akd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     return out, report
 
 
+def patch_homed_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Add EnablePressuredExit=True to com.apple.homed.plist so idle 70 MiB HomeKitDaemon can cleanly exit."""
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.homed":
+        raise ValueError("input plist is not com.apple.homed")
+    patched = dict(orig)
+    was_pe = bool(patched.get("EnablePressuredExit", False))
+    patched["EnablePressuredExit"] = True
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.homed"
+    assert check["EnablePressuredExit"] is True
+    assert check.get("MachServices") == orig.get("MachServices")
+    return out, {"label": "com.apple.homed", "enable_pressured_exit_was": was_pe, "enable_pressured_exit": True}
+
+
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Apply 8 GiB NX789J Jetsam budget tuning to com.apple.jetsamproperties.V53.plist (bplist00)."""
     orig = plistlib.loads(raw_bytes)
@@ -880,6 +896,7 @@ def apply_to_launch_daemons_dir(
     btd_path = ld_dir / "com.apple.bluetoothd.plist"
     sharingd_path = ld_dir / "com.apple.sharingd.plist"
     css_path = ld_dir / "com.apple.corespotlightservice.plist"
+    homed_path = ld_dir / "com.apple.homed.plist"
     jetsam_path = ld_dir / "com.apple.jetsamproperties.V53.plist"
     result: dict[str, Any] = {"ld_dir": str(ld_dir), "dry_run": dry_run}
 
@@ -909,6 +926,15 @@ def apply_to_launch_daemons_dir(
         result["corespotlightservice"] = css_rep
     else:
         result["corespotlightservice"] = {"skipped": "file_not_found"}
+
+    if homed_path.is_file():
+        new_hm, hm_rep = patch_homed_plist(homed_path.read_bytes())
+        if not dry_run:
+            homed_path.write_bytes(new_hm)
+            os.chmod(homed_path, 0o644)
+        result["homed"] = hm_rep
+    else:
+        result["homed"] = {"skipped": "file_not_found"}
 
     if jetsam_path.is_file():
         new_jet, jet_rep = patch_jetsam_v53_plist(jetsam_path.read_bytes())

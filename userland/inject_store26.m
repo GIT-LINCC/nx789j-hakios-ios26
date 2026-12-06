@@ -58,6 +58,7 @@ static bool g_is_appstore = false;
 static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_akd = false;
+static bool g_is_mad = false;
 
 static void
 rw_log(const char *fmt, ...)
@@ -1072,6 +1073,68 @@ install_akd_kc_hooks(void)
 }
 
 /* ============================================================================
+ * PART 3B: mobileactivationd local activation state (strictly scoped to mad)
+ * ============================================================================ */
+
+static BOOL (*orig_mad_should_hactivate)(id, SEL);
+static BOOL
+hook_mad_should_hactivate(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	static int logged = 0;
+	if (!logged) {
+		logged = 1;
+		rw_log("redwood_store[mobileactivationd]: -[DeviceType should_hactivate] -> YES\n");
+	}
+	return YES;
+}
+
+static void (*orig_mad_get_state)(id, SEL, void (^)(id, id));
+static void
+hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id))
+{
+	if (completion == nil) {
+		orig_mad_get_state(self, _cmd, completion);
+		return;
+	}
+	void (^wrapped)(id, id) = ^(id state, id err) {
+		if ([state isKindOfClass:[NSDictionary class]]) {
+			NSDictionary *d = (NSDictionary *)state;
+			id cur = d[@"ActivationState"];
+			if ([cur isKindOfClass:[NSString class]] && [(NSString *)cur isEqualToString:@"Activated"] && err == nil) {
+				completion(state, nil);
+				return;
+			}
+			NSMutableDictionary *md = [d mutableCopy];
+			md[@"ActivationState"] = @"Activated";
+			completion(md, nil);
+			return;
+		}
+		if ([state isKindOfClass:[NSString class]]) {
+			completion(@"Activated", nil);
+			return;
+		}
+		completion(state != nil ? state : @"Activated", state != nil ? err : nil);
+	};
+	orig_mad_get_state(self, _cmd, wrapped);
+}
+
+static void
+install_mad_hooks(void)
+{
+	if (!g_is_mad) {
+		return;
+	}
+	int cnt = 0;
+	cnt += rw_hook_method("DeviceType", "should_hactivate", false,
+	    (IMP)hook_mad_should_hactivate, (IMP *)&orig_mad_should_hactivate) ? 1 : 0;
+	cnt += rw_hook_method("MobileActivationDaemon", "getActivationStateWithCompletionBlock:", false,
+	    (IMP)hook_mad_get_state, (IMP *)&orig_mad_get_state) ? 1 : 0;
+	rw_log("redwood_store[mobileactivationd]: local activation hooks armed (%d)\n", cnt);
+}
+
+/* ============================================================================
  * PART 4: Opt-in Anisette-v3 HTTP Relay (AKNativeAnisetteService /
  *         AKAnisetteProvisioningController / AMSAnisette)
  *
@@ -1615,6 +1678,11 @@ redwood_store26_init(void)
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
+	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
+	if (g_is_mad) {
+		install_mad_hooks();
+		return;
+	}
 	g_is_store_proc = g_is_appstore || g_is_accountsd ||
 	    strcmp(g_proc, "appstored") == 0 ||
 	    strcmp(g_proc, "amsaccountsd") == 0 ||

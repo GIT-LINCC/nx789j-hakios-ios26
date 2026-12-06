@@ -51,6 +51,7 @@ def gate1_static_and_lf() -> None:
     assert "AMSAnisette" in mtxt and "RW_ANISETTE_URL_PATH" in mtxt
     assert "ak_addAnisetteHeaders" in mtxt and "hook_ak_add_anisette_hdrs" in mtxt
     assert "AKAnisetteProvisioningService" in mtxt and "hook_svc_fetch" in mtxt
+    assert "should_hactivate" in mtxt and "MobileActivationDaemon" in mtxt and "mobileactivationd" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
 
@@ -68,6 +69,7 @@ def gate1_static_and_lf() -> None:
     assert "itunesstored" in pack_txt and "amsengagementd" in pack_txt and "storekitd" in pack_txt
     assert "com.redwood.sapd.plist" in pack_txt
     assert "com.apple.akd.plist" in pack_txt and "patch_akd_plist" in pack_txt
+    assert "mobileactivationd" in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
     bio_m = REPO / "userland/inject_bio26.m"
     assert bio_m.is_file() and b"\r\n" not in bio_m.read_bytes()
@@ -185,7 +187,13 @@ def gate3_pack_ast_check() -> None:
     assert out_d["RunAtLoad"] is False and out_d["EnablePressuredExit"] is True
     assert "LaunchEvents" not in out_d and "KeepAlive" not in out_d
     assert rep["mach_services_kept"] == 3 and "com.apple.ak.anisette.xpc" in rep["kept_services"]
-    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist sanitizer valid")
+    hm_b, hm_rep = srp.patch_homed_plist(plistlib.dumps({
+        "Label": "com.apple.homed",
+        "MachServices": {"com.apple.homed.xpc": True},
+    }))
+    hm_d = plistlib.loads(hm_b)
+    assert hm_d["EnablePressuredExit"] is True and hm_rep["enable_pressured_exit"] is True
+    print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist valid")
 
 
 def main() -> int:

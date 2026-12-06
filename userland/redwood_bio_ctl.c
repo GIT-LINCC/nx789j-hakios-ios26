@@ -256,7 +256,7 @@ cmd_doctor(void)
 	printf("akd_daemon_plist: %s (/System/Library/LaunchDaemons/com.apple.akd.plist)\n", akd_pl ? "PASS" : "MISSING");
 	if (!akd_pl) warnings++;
 
-	bool ic_store = false, ic_bio = false, ic_safe = true;
+	bool ic_store = false, ic_mad = false, ic_bio = false, ic_safe = true;
 	int ifd = open("/redwood/etc/inject.conf", O_RDONLY);
 	if (ifd >= 0) {
 		char ic[4096];
@@ -268,6 +268,7 @@ cmd_doctor(void)
 			            strstr(ic, "itunesstored") != NULL &&
 			            strstr(ic, "storekitd") != NULL &&
 			            strstr(ic, "amsengagementd") != NULL);
+			ic_mad = (strstr(ic, "mobileactivationd") != NULL);
 			const char *bio_p = strstr(ic, "libredwood26_bio.dylib");
 			if (bio_p != NULL) {
 				ic_bio = true;
@@ -286,9 +287,9 @@ cmd_doctor(void)
 			}
 		}
 	}
-	printf("inject_conf: store=%s bio=%s bio_sep_isolated=%s\n",
-	    ic_store ? "OK" : "MISSING", ic_bio ? "OK" : "MISSING", ic_safe ? "YES" : "VIOLATION");
-	if (!ic_store || !ic_bio || !ic_safe) warnings++;
+	printf("inject_conf: store=%s mad=%s bio=%s bio_sep_isolated=%s\n",
+	    ic_store ? "OK" : "MISSING", ic_mad ? "OK" : "MISSING", ic_bio ? "OK" : "MISSING", ic_safe ? "YES" : "VIOLATION");
+	if (!ic_store || !ic_mad || !ic_bio || !ic_safe) warnings++;
 
 	struct stat shm_st;
 	if (lstat("/private/var/tmp/cam3ad_m4.shm", &shm_st) == 0) {
