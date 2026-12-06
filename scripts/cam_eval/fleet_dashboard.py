@@ -52,12 +52,19 @@ FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
 FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
 FLEET_TREND_SCHEMA = "nx789j.fleet.trend.v1"
 FLEET_BUNDLE_SCHEMA = "nx789j.fleet.bundle.v1"
+FLEET_BUNDLE_VERIFY_SCHEMA = "nx789j.fleet.bundle_verify.v1"
 
 SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
     "nx789j.cam.verify.v1": ("cam_live", "Camera Live Daemon & dcam", 0),
     "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
     "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
+    "nx789j.cam_video_arkit.verify.v1": ("cam_video_arkit", "Camera Video / HDR / ARKit Intrinsics", 1),
+    "nx789j.cam_video_arkit.series.v1": ("cam_video_arkit_series", "Camera Video / ARKit Time-Series", 1),
+    "nx789j.cam_video_arkit.serial.v1": ("cam_video_arkit_serial", "Camera Video / ARKit Serial Log", 1),
+    "nx789j.sensors_arkit.verify.v1": ("sensors_arkit", "9-DoF IMU / Compass / ARKit HID Bridge", 1),
+    "nx789j.sensors_arkit.series.v1": ("sensors_arkit_series", "IMU / Compass / ARKit Time-Series", 1),
+    "nx789j.sensors_arkit.serial.v1": ("sensors_arkit_serial", "IMU / Compass / ARKit Serial Log", 1),
     "nx789j.gpu.verify.v1": ("gpu", "GPU RedwoodMetal / Turnip A830", 0),
     "nx789j.gpu.series.v1": ("gpu_series", "GPU Time-Series GMEM / Fault Soak", 0),
     "nx789j.gpu.serial.v1": ("gpu_serial", "GPU COM6 Boot & Serial Log", 0),
@@ -84,6 +91,9 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     "nx789j.bio_gnss.verify.v1": ("bio_gnss", "Goodix Bio / GNSS EKF", 1),
     "nx789j.bio_gnss.series.v1": ("bio_gnss_series", "Bio / GNSS Time-Series Soak", 1),
     "nx789j.bio_gnss.serial.v1": ("bio_gnss_serial", "Bio / GNSS COM6 Boot & Serial Log", 1),
+    "nx789j.store.verify.v1": ("store", "App Store Anisette / Path-B Install", 1),
+    "nx789j.store.series.v1": ("store_series", "App Store Session Leak Soak", 1),
+    "nx789j.store.serial.v1": ("store_serial", "App Store COM6 & Install Serial Log", 1),
     "nx789j.dualboot.verify.v1": ("dualboot", "DualBoot v10 Slot-A Preflight", 0),
     "nx789j.dualboot.serial.v1": ("dualboot_serial", "DualBoot v10 COM6 Boot & Serial Log", 0),
 }
@@ -135,6 +145,8 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
     if schema in ("nx789j.bio_gnss.verify.v1", "nx789j.bio_gnss.series.v1", "nx789j.bio_gnss.serial.v1"):
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, lun5={obj.get('lun5_touched', False)}"
+    if schema in ("nx789j.store.verify.v1", "nx789j.store.series.v1", "nx789j.store.serial.v1"):
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}, zero_pii={obj.get('zero_pii_ok', True)}"
     if schema in ("nx789j.fan.serial.v1",):
         ng = obj.get("negative_guards") or {}
         if ng:
@@ -311,17 +323,73 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
     }
 
 
+def normalize_subsystem_diff(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
+    """Normalize any per-subsystem `nx789j.<domain>.{diff,compare}.v*` cross-wave regression report."""
+    schema = str(obj.get("schema") or "")
+    if not (schema.startswith("nx789j.") and (".diff." in schema or ".compare." in schema)):
+        return None
+    if schema == FLEET_DIFF_SCHEMA:
+        return None
+
+    parts = schema.split(".")
+    dom = parts[1] if len(parts) >= 2 else "unknown"
+    raw_ver = str(obj.get("verdict") or obj.get("status") or "").upper()
+    if "overall_pass" in obj:
+        ok = bool(obj["overall_pass"])
+    else:
+        ok = raw_ver in ("PASS", "OK", "CLEAN")
+    verdict = "PASS" if ok else (raw_ver if raw_ver in ("REGRESSED", "FAIL") else "REGRESSED")
+
+    blocking: List[str] = []
+    for k in ("blocking_reasons", "failures", "errors"):
+        vals = obj.get(k)
+        if isinstance(vals, list):
+            for x in vals:
+                sx = str(x)
+                if sx and sx not in blocking:
+                    blocking.append(sx)
+    improvements = [str(x) for x in (obj.get("improvements") or []) if x]
+
+    c_pass = obj.get("checks_passed")
+    c_fail = obj.get("checks_failed")
+    if c_pass is None or c_fail is None:
+        if isinstance(obj.get("checks"), list):
+            c_pass = sum(1 for c in obj["checks"] if isinstance(c, dict) and (c.get("pass") if "pass" in c else c.get("ok", False)))
+            c_fail = len(obj["checks"]) - c_pass
+        else:
+            c_pass = 1 if ok else 0
+            c_fail = 0 if ok else max(1, len(blocking))
+
+    return {
+        "domain": dom,
+        "schema": schema,
+        "verdict": verdict,
+        "overall_pass": ok,
+        "readonly": bool(obj.get("readonly", True)),
+        "checks_passed": int(c_pass),
+        "checks_failed": int(c_fail),
+        "blocking_reasons": blocking,
+        "improvements": improvements,
+        "source": source,
+    }
+
+
 def build_fleet_summary(
     inputs: Sequence[Tuple[str, Dict[str, Any]]],
     log_text: Optional[str] = None,
     scene_filter: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Aggregate all subsystem contracts & camera IQ reports into a unified fleet summary."""
+    """Aggregate all subsystem contracts, `*.diff.v1` regression gates & camera IQ reports."""
     subsystems_by_key: Dict[str, Dict[str, Any]] = {}
+    diffs_by_schema: Dict[str, Dict[str, Any]] = {}
     cam_inputs: List[Tuple[str, Dict[str, Any]]] = []
 
     for tag, obj in inputs:
         if not isinstance(obj, dict):
+            continue
+        diff_row = normalize_subsystem_diff(obj, source=tag)
+        if diff_row is not None:
+            diffs_by_schema[diff_row["schema"]] = diff_row
             continue
         norm = normalize_subsystem_verdict(obj, source=tag)
         if norm is not None:
@@ -336,10 +404,11 @@ def build_fleet_summary(
         subsystems_by_key.values(),
         key=lambda r: (order_keys.index(r["key"]) if r["key"] in order_keys else 999, r["key"]),
     )
+    subsystem_diffs = sorted(diffs_by_schema.values(), key=lambda d: d["domain"])
 
     cam_bundle = iq.build_dashboard_bundle(cam_inputs, log_text=log_text, scene_filter=scene_filter) if cam_inputs else None
 
-    # Build unified prioritized action items across all subsystems + camera triage
+    # Build unified prioritized action items across all subsystems + subsystem diffs + camera triage
     actions: List[Dict[str, Any]] = []
     for sub in subsystems:
         if sub["safety_breaches"]:
@@ -367,6 +436,17 @@ def build_fleet_summary(
                 "detail": detail,
             })
 
+    for sd in subsystem_diffs:
+        if not sd["overall_pass"]:
+            joined_b = " ".join(sd["blocking_reasons"]).upper()
+            is_p0 = any(tok in joined_b for tok in ("LUN5", "PII", "SLOT_B", "TAMPER", "SMMU", "CRASH"))
+            actions.append({
+                "severity": "P0_CRITICAL" if is_p0 else "P1_HIGH",
+                "domain": f"Cross-Wave Diff ({sd['domain']})",
+                "code": f"{sd['domain'].upper()}_DIFF_REGRESSED",
+                "detail": "; ".join(sd["blocking_reasons"][:3]) or f"{sd['schema']} reported regression",
+            })
+
     if cam_bundle is not None:
         tr = cam_bundle.get("triage") or {}
         for s in tr.get("suspects", []):
@@ -392,10 +472,12 @@ def build_fleet_summary(
     pass_cnt = sum(1 for s in subsystems if s["status"] == "PASS")
     warn_cnt = sum(1 for s in subsystems if s["status"] == "WARN")
     fail_cnt = sum(1 for s in subsystems if s["status"] == "FAIL")
+    diffs_pass = sum(1 for d in subsystem_diffs if d["overall_pass"])
+    diffs_reg = len(subsystem_diffs) - diffs_pass
     p01_cnt = sum(1 for a in actions if a["severity"] in ("P0_CRITICAL", "P1_HIGH"))
     safety_ok = all(not s["safety_breaches"] for s in subsystems)
 
-    if fail_cnt > 0 or p01_cnt > 0 or not safety_ok:
+    if fail_cnt > 0 or diffs_reg > 0 or p01_cnt > 0 or not safety_ok:
         fleet_status = "FAIL"
     elif warn_cnt > 0 or len(actions) > 0:
         fleet_status = "WARN"
@@ -413,11 +495,15 @@ def build_fleet_summary(
             "subsystems_pass": pass_cnt,
             "subsystems_warn": warn_cnt,
             "subsystems_fail": fail_cnt,
+            "diffs_total": len(subsystem_diffs),
+            "diffs_pass": diffs_pass,
+            "diffs_regressed": diffs_reg,
             "p0_critical": sum(1 for a in actions if a["severity"] == "P0_CRITICAL"),
             "p1_high": sum(1 for a in actions if a["severity"] == "P1_HIGH"),
             "p2_medium": sum(1 for a in actions if a["severity"] == "P2_MEDIUM"),
         },
         "subsystems": subsystems,
+        "subsystem_diffs": subsystem_diffs,
         "action_items": actions,
         "camera_dashboard": cam_bundle,
     }
@@ -458,6 +544,21 @@ def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight 
         lines.append(f"| {i} | **{a['severity']}** | {a['domain']} | `{a['code']}` | {a['detail']} |")
     if not fleet["action_items"]:
         lines.append("| - | **OK** | Fleet | `NONE` | All inspected subsystems and camera IQ gates nominal |")
+
+    sdiffs = fleet.get("subsystem_diffs") or []
+    if sdiffs:
+        lines.extend([
+            "",
+            "## Cross-Wave Subsystem Diff Gates (`*.diff.v1`)",
+            "| Domain | Schema | Verdict | Checks (P/F) | Blocking Reasons / Improvements |",
+            "| --- | --- | :---: | :---: | --- |",
+        ])
+        for d in sdiffs:
+            notes = d["blocking_reasons"][:3] if d["blocking_reasons"] else ([f"+{x}" for x in d["improvements"][:3]] or ["none"])
+            lines.append(
+                f"| `{d['domain']}` | `{d['schema']}` | **{d['verdict']}** "
+                f"| {d['checks_passed']}/{d['checks_failed']} | {'; '.join(notes)} |"
+            )
 
     cb = fleet.get("camera_dashboard")
     if isinstance(cb, dict):
@@ -514,6 +615,26 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         )
     if not act_rows:
         act_rows.append("<tr><td colspan='5' class='ok-row'>0 blockers and 0 warnings across all subsystems &amp; camera IQ gates.</td></tr>")
+
+    # 2b. Per-subsystem cross-wave diff gates (`*.diff.v1`)
+    diff_section = ""
+    sdiffs = fleet.get("subsystem_diffs") or []
+    if sdiffs:
+        d_rows = []
+        for d in sdiffs:
+            dcls = "pill-ok" if d["overall_pass"] else "pill-p0"
+            notes = d["blocking_reasons"][:3] if d["blocking_reasons"] else ([f"+{x}" for x in d["improvements"][:3]] or ["none"])
+            d_rows.append(
+                f"<tr><td><b>{esc(d['domain'], quote=True)}</b><br/><code>{esc(d['schema'], quote=True)}</code></td>"
+                f"<td><span class='pill {dcls}'>{esc(d['verdict'], quote=True)}</span></td>"
+                f"<td>{d['checks_passed']} / {d['checks_failed']}</td>"
+                f"<td>{esc('; '.join(notes), quote=True)}</td></tr>"
+            )
+        diff_section = (
+            "<section class=\"card\"><h2>Cross-Wave Subsystem Diff Gates (<code>*.diff.v1</code>)</h2><div class=\"tbl-wrap\"><table>"
+            "<thead><tr><th>Domain &amp; Schema</th><th>Verdict</th><th>Checks (P/F)</th><th>Blocking Reasons / Improvements</th></tr></thead>"
+            "<tbody>" + "\n".join(d_rows) + "</tbody></table></div></section>\n"
+        )
 
     # 3. Camera IQ Trend SVG + Subscore bars (if camera data present)
     cam_section = ""
@@ -589,6 +710,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
         "<section class=\"card\"><h2>Top Prioritized Action Items</h2><div class=\"tbl-wrap\"><table>"
         "<thead><tr><th>#</th><th>Severity</th><th>Domain</th><th>Code</th><th>Evidence &amp; Action</th></tr></thead>"
         "<tbody>" + "\n".join(act_rows) + "</tbody></table></div></section>\n"
+        + diff_section
         + cam_section + "\n"
         + "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py (zero external assets).</footer>\n"
         + "</div></body>\n</html>\n"
@@ -596,7 +718,7 @@ def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Mast
 
 
 def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
-    """Recursively discover NX789J verifier contracts & camera wave reports inside a directory."""
+    """Recursively discover NX789J verifier contracts, `*.diff.v1` gates & camera wave reports inside a directory."""
     found: List[Tuple[str, Dict[str, Any]]] = []
     for fp in sorted(fleet_dir.rglob("*.json")):
         if not fp.is_file() or fp.name.endswith("_SEALED_KEY.json"):
@@ -609,7 +731,11 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
             continue
         schema = str(obj.get("schema") or "")
         mode = str(obj.get("mode") or "")
-        is_contract = schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema or ".serial." in schema) and schema != FLEET_SCHEMA
+        is_contract = (
+            schema.startswith("nx789j.")
+            and (".verify." in schema or ".series." in schema or ".serial." in schema or ".diff." in schema or ".compare." in schema)
+            and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA)
+        )
         is_cam = (
             ("wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj))
             or mode in ("trend", "triage", "multicam", "video", "portrait", "raw_audit", "exif_audit")
@@ -1905,6 +2031,195 @@ def verify_bundle_checksums(bundle_dir: pathlib.Path) -> Tuple[bool, List[str]]:
     return len(errors) == 0, errors
 
 
+def verify_morning_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only integrity, anti-tamper, zero-CDN/zero-script & pure-LF auditor (`nx789j.fleet.bundle_verify.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    required_core = (
+        "fleet_dashboard.html", "fleet_summary.md", "fleet_summary.json",
+        "fleet_trend.html", "fleet_trend.md", "fleet_trend.csv", "fleet_trend.json",
+        "bundle_manifest.json", "SHA256SUMS.txt",
+    )
+
+    # 1. Directory, core files & manifest structure
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in required_core if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == FLEET_BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. Cryptographic SHA256SUMS.txt & manifest artifacts consistency
+    sums_ok, sums_errs = verify_bundle_checksums(bundle_dir) if bundle_dir.is_dir() else (False, ["BUNDLE_DIR_NOT_FOUND"])
+    man_mismatches: List[str] = []
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_mismatches.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or ""):
+                man_mismatches.append(f"MISMATCH:{rel}")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        sums_ok and len(man_mismatches) == 0,
+        f"sums_errs={sums_errs[:4]} manifest_mismatches={man_mismatches[:4]}",
+    )
+
+    # 3. Zero untracked rogue files inside bundle_dir
+    untracked: List[str] = []
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if bundle_dir.is_dir() and sums_path.is_file():
+        listed = set()
+        for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = ln.split("  ", 1)
+            if len(parts) == 2:
+                listed.add(parts[1].strip())
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    _chk(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and sums_path.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: List[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. Zero external URLs & zero <script> tags in all HTML artifacts
+    html_issues: List[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk(
+        "html_zero_external_urls_and_scripts",
+        html_checked >= 2 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. Core JSON contracts parseable & readonly=true
+    json_issues: List[str] = []
+    expected_schemas = [
+        ("fleet_summary.json", FLEET_SCHEMA),
+        ("fleet_trend.json", FLEET_TREND_SCHEMA),
+    ]
+    if (bundle_dir / "fleet_diff.json").is_file():
+        expected_schemas.append(("fleet_diff.json", FLEET_DIFF_SCHEMA))
+    for fname, exp_sch in expected_schemas:
+        fp = bundle_dir / fname
+        if not fp.is_file():
+            json_issues.append(f"{fname}:missing")
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+            if obj.get("schema") != exp_sch:
+                json_issues.append(f"{fname}:bad_schema({obj.get('schema')})")
+            if obj.get("readonly") is not True:
+                json_issues.append(f"{fname}:not_readonly")
+        except Exception as exc:
+            json_issues.append(f"{fname}:parse_err({exc})")
+    _chk(
+        "json_contracts_parseable_and_readonly",
+        len(json_issues) == 0,
+        f"checked={len(expected_schemas)} issues={json_issues[:5]}",
+    )
+
+    # 7. Safety invariants intact (& optional --require-pass verdict gate)
+    saf_ok = bool(man.get("safety_invariants_ok")) if man_ok else False
+    ver_ok = bool(man.get("overall_pass")) if man_ok else False
+    gate_ok = saf_ok and (ver_ok if require_pass else True)
+    _chk(
+        "manifest_safety_and_verdict_gate",
+        gate_ok,
+        f"safety_invariants_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0)
+    return {
+        "schema": FLEET_BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def render_bundle_verify_markdown(res: Dict[str, Any], title: str = "NX789J Morning Bundle Integrity Audit") -> str:
+    """Render concise Markdown summary for `--verify-bundle`."""
+    lines = [
+        f"# {title}",
+        f"- **Verdict**: **{res['verdict']}** | **Schema**: `{res['schema']}` | **Wave**: `{res.get('wave_name')}` | **Checks**: `{res['checks_passed']}/{res['checks_passed'] + res['checks_failed']}` | **Artifacts**: `{res.get('artifact_count', 0)}`",
+        "",
+        "| Check | Result | Detail |",
+        "| --- | :---: | --- |",
+    ]
+    for c in res.get("checks", []):
+        lines.append(f"| `{c['name']}` | **{'PASS' if c['pass'] else 'FAIL'}** | {c['detail']} |")
+    return "\n".join(lines) + "\n"
+
+
 def export_morning_bundle(
     fleet: Dict[str, Any],
     bundle_dir: pathlib.Path,
@@ -2178,12 +2493,13 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
     checks["multi_wave_fleet_trend_and_xss"] = "PASS" if tr_ok else "FAIL"
     ok = ok and tr_ok
 
-    # One-shot morning bundle + SHA256SUMS.txt verification
+    # One-shot morning bundle + SHA256SUMS.txt + --verify-bundle audit
     with tempfile.TemporaryDirectory(prefix="fleet_fix_bundle_") as td:
         bdir = pathlib.Path(td) / "morning"
         export_morning_bundle(w1_base, bdir, wave_name="v58-wave1")
         man2 = export_morning_bundle(w2_grow, bdir, wave_name="v58-wave2")
         sums_ok, sums_err = verify_bundle_checksums(bdir)
+        bv = verify_morning_bundle(bdir, require_pass=True)
         b_ok = (
             man2["schema"] == FLEET_BUNDLE_SCHEMA
             and man2["overall_pass"] is True
@@ -2191,6 +2507,8 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
             and man2["waves_in_trend"] == 2
             and sums_ok
             and not sums_err
+            and bv["overall_pass"] is True
+            and bv["checks_failed"] == 0
             and (bdir / "fleet_dashboard.html").is_file()
             and (bdir / "fleet_diff.html").is_file()
             and (bdir / "fleet_trend.html").is_file()
@@ -2199,6 +2517,27 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
         )
     checks["morning_bundle_export_and_sha256"] = "PASS" if b_ok else "FAIL"
     ok = ok and b_ok
+
+    # Per-subsystem *.diff.v1 aggregation check
+    cam_diff_ok = {
+        "schema": "nx789j.cam.diff.v1", "verdict": "PASS", "overall_pass": True,
+        "readonly": True, "checks_passed": 6, "checks_failed": 0, "blocking_reasons": [], "improvements": ["DIAG_NEON_ENABLED"],
+    }
+    bb_diff_bad = {
+        "schema": "nx789j.baseband.diff.v1", "verdict": "REGRESSED", "overall_pass": False,
+        "readonly": True, "checks_passed": 4, "checks_failed": 1, "blocking_reasons": ["LUN5_WRITE_REGRESSION"],
+    }
+    f_d_ok = build_fleet_summary(green_in[:2] + [("cam_diff", cam_diff_ok)])
+    f_d_bad = build_fleet_summary(green_in[:2] + [("bb_diff", bb_diff_bad)])
+    sd_ok = (
+        f_d_ok["verdict"] == "PASS"
+        and f_d_ok["counts"]["diffs_pass"] == 1
+        and f_d_bad["verdict"] == "FAIL"
+        and f_d_bad["counts"]["diffs_regressed"] == 1
+        and any(a["severity"] == "P0_CRITICAL" and a["code"] == "BASEBAND_DIFF_REGRESSED" for a in f_d_bad["action_items"])
+    )
+    checks["subsystem_diff_v1_aggregation"] = "PASS" if sd_ok else "FAIL"
+    ok = ok and sd_ok
 
     return {
         "schema": FLEET_SCHEMA,
@@ -2268,6 +2607,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--title", default="NX789J Overnight Master Fleet Dashboard", help="Dashboard title")
     ap.add_argument("--wave-name", default=None, help="Wave identifier for fleet summary & --export-bundle (e.g. v58-wave22)")
     ap.add_argument("--export-bundle", type=pathlib.Path, default=None, help="One-shot morning archive dir (fleet + diff + trend HTML/MD/CSV/JSON + SHA256SUMS.txt)")
+    ap.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Strictly read-only integrity/SHA256/pure-LF/zero-CDN/zero-script audit of an exported morning bundle dir")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle_manifest.overall_pass == true")
     ap.add_argument("--history-dir", type=pathlib.Path, default=None, help="Snapshot history directory for --export-bundle (default: <bundle-dir>/history)")
     ap.add_argument("--prev-fleet", type=pathlib.Path, default=None, help="Optional baseline nx789j.fleet.dashboard.v1 JSON for --export-bundle regression diff")
     ap.add_argument("--html-out", type=pathlib.Path, help="Write single-file offline HTML5 fleet dashboard")
@@ -2275,6 +2616,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if fleet verdict is FAIL")
     args = ap.parse_args(argv)
+
+    if args.verify_bundle:
+        bres = verify_morning_bundle(args.verify_bundle, require_pass=args.require_pass)
+        out_txt = json.dumps(bres, indent=2, ensure_ascii=False)
+        print(out_txt)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(out_txt + "\n", encoding="utf-8", newline="\n")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(render_bundle_verify_markdown(bres), encoding="utf-8", newline="\n")
+        return 0 if bres["overall_pass"] else 2
 
     if args.fleet_trend or args.fleet_trend_dir:
         t_entries: List[Tuple[str, Dict[str, Any]]] = []

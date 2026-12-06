@@ -3163,6 +3163,183 @@ class TestEvalIQ(unittest.TestCase):
             ok_s, err_s = fd.verify_bundle_checksums(bdir)
             self.assertTrue(ok_s, err_s)
 
+    def test_69_verify_cam_live_compare_diff_all_and_cli_exit2(self) -> None:
+        import verify_cam_live as vcl
+
+        # 1) --offline-fixture diff-all
+        r_all = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "diff-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+        da = json.loads(r_all.stdout)
+        self.assertEqual(da["schema"], "nx789j.cam.diff.v1")
+        self.assertEqual(da["verdict"], "PASS")
+        self.assertEqual(da["checks_failed"], 0)
+        self.assertEqual(set(da["negative_guards"].values()), {"CAUGHT"})
+
+        # 2) CLI --compare PASS (improved NEON/M3/M4 diag) & REGRESSED (exit 2)
+        p, s, ps, c, lg, prof = vcl._make_fixture("post-capture")
+        good_diag = json.dumps({"status": 0, "neon_enabled": True, "m3_ready": True, "m4_ready": True, "resident_threads": 0})
+        bad_diag = json.dumps({"status": 0, "neon_enabled": False, "m3_ready": True, "m4_ready": False, "resident_threads": 3})
+        b_no_diag = vcl.verify_camera_live(p, s, ps, c, lg, expect_profile=prof)
+        c_good = vcl.verify_camera_live(p, s, ps, c, lg, expect_profile=prof, diag_json_text=good_diag)
+        c_bad = vcl.verify_camera_live(p, s, ps, c, lg, expect_profile=prof, diag_json_text=bad_diag)
+
+        with tempfile.TemporaryDirectory(prefix="test_vcl_cmp_") as td:
+            tdp = pathlib.Path(td)
+            pb, pcg, pcb = tdp / "base.json", tdp / "cand_good.json", tdp / "cand_bad.json"
+            pb.write_text(json.dumps(b_no_diag), encoding="utf-8")
+            pcg.write_text(json.dumps(c_good), encoding="utf-8")
+            pcb.write_text(json.dumps(c_bad), encoding="utf-8")
+            h_ok, m_ok = tdp / "diff_ok.html", tdp / "diff_ok.md"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--compare", str(pb), str(pcg),
+                    "--report-html", str(h_ok), "--report-md", str(m_ok),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            j_ok = json.loads(r_ok.stdout)
+            self.assertTrue(j_ok["overall_pass"])
+            self.assertTrue(any("DIAG_NEON_ENABLED" in x for x in j_ok["improvements"]))
+            h_txt = h_ok.read_text(encoding="utf-8")
+            self.assertNotIn("\r", h_txt)
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertIn("<svg ", h_txt)
+            self.assertIn("Improvements", h_txt)
+            self.assertIn("Cross-Wave Diff", m_ok.read_text(encoding="utf-8"))
+
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--compare", str(pcg), str(pcb)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            j_bad = json.loads(r_bad.stdout)
+            self.assertEqual(j_bad["verdict"], "REGRESSED")
+            self.assertTrue(any("CAM3AD_DIAG_REGRESSED" in b for b in j_bad["blocking_reasons"]))
+
+    def test_70_fleet_verify_bundle_clean_and_all_tamper_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        f_ok = fd.build_fleet_summary(green_in)
+        with tempfile.TemporaryDirectory(prefix="test_fleet_vb_") as td:
+            tdp = pathlib.Path(td)
+            bdir = tdp / "bundle_clean"
+            fd.export_morning_bundle(f_ok, bdir, wave_name="v58-w23")
+            m_out = tdp / "vb.md"
+            r0 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--verify-bundle", str(bdir), "--require-pass", "--md-out", str(m_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r0.returncode, 0, r0.stdout + r0.stderr)
+            v0 = json.loads(r0.stdout)
+            self.assertEqual(v0["schema"], "nx789j.fleet.bundle_verify.v1")
+            self.assertTrue(v0["overall_pass"])
+            self.assertEqual(v0["checks_passed"], 7)
+            self.assertIn("Morning Bundle Integrity Audit", m_out.read_text(encoding="utf-8"))
+
+            # Tamper 1: Rogue untracked file
+            b_rogue = tdp / "bundle_rogue"
+            fd.export_morning_bundle(f_ok, b_rogue, wave_name="v58-w23")
+            (b_rogue / "rogue.txt").write_text("injected\n", encoding="utf-8", newline="\n")
+            r1 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(b_rogue)], capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 2)
+            self.assertTrue(any("no_untracked_files_in_bundle" in f for f in json.loads(r1.stdout)["failures"]))
+
+            # Tamper 2: CRLF injected into text artifact
+            b_crlf = tdp / "bundle_crlf"
+            fd.export_morning_bundle(f_ok, b_crlf, wave_name="v58-w23")
+            (b_crlf / "fleet_summary.md").write_bytes((b_crlf / "fleet_summary.md").read_bytes().replace(b"\n", b"\r\n"))
+            r2 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(b_crlf)], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 2)
+            self.assertTrue(any("pure_lf_all_text_artifacts" in f for f in json.loads(r2.stdout)["failures"]))
+
+            # Tamper 3: <script> + external URL injected into HTML
+            b_xss = tdp / "bundle_xss"
+            fd.export_morning_bundle(f_ok, b_xss, wave_name="v58-w23")
+            html_p = b_xss / "fleet_dashboard.html"
+            html_p.write_text(html_p.read_text(encoding="utf-8") + "<script>alert(1)</script>https://evil.example\n", encoding="utf-8", newline="\n")
+            r3 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(b_xss)], capture_output=True, text=True)
+            self.assertEqual(r3.returncode, 2)
+            fails3 = " ".join(json.loads(r3.stdout)["failures"])
+            self.assertIn("html_zero_external_urls_and_scripts", fails3)
+            self.assertIn("sha256sums_and_manifest_verified", fails3)
+
+    def test_71_fleet_subsystem_diff_v1_aggregation_and_xss_escape(self) -> None:
+        import verify_cam_live as vcl
+
+        p, s, ps, c, lg, prof = vcl._make_fixture("post-capture")
+        cam_rep = vcl.verify_camera_live(p, s, ps, c, lg, expect_profile=prof)
+        cam_diff_ok = vcl.compare_camera_reports(cam_rep, cam_rep)
+        store_diff_ok = {
+            "schema": "nx789j.store.diff.v1", "verdict": "PASS", "overall_pass": True,
+            "readonly": True, "checks_passed": 8, "checks_failed": 0, "blocking_reasons": [], "improvements": ["GATE2B_FASTER"],
+        }
+        bb_diff_bad = {
+            "schema": "nx789j.baseband.diff.v1", "verdict": "REGRESSED", "overall_pass": False,
+            "readonly": True, "checks_passed": 5, "checks_failed": 1,
+            "blocking_reasons": ["LUN5_BREACH <script>d()</script>"],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="test_fleet_sdiff_") as td:
+            tdp = pathlib.Path(td)
+            fdir = tdp / "in_ok"; fdir.mkdir()
+            (fdir / "cam_live.json").write_text(json.dumps(cam_rep), encoding="utf-8")
+            (fdir / "cam_diff.json").write_text(json.dumps(cam_diff_ok), encoding="utf-8")
+            (fdir / "store_diff.json").write_text(json.dumps(store_diff_ok), encoding="utf-8")
+            h_ok, j_ok = tdp / "ok.html", tdp / "ok.json"
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--fleet-dir", str(fdir), "--html-out", str(h_ok), "--json-out", str(j_ok), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            fj_ok = json.loads(j_ok.read_text(encoding="utf-8"))
+            self.assertEqual(fj_ok["counts"]["diffs_pass"], 2)
+            self.assertIn("Cross-Wave Subsystem Diff Gates", h_ok.read_text(encoding="utf-8"))
+
+            # Add regressed diff with XSS + LUN5 -> MUST exit 2 & escape XSS!
+            (fdir / "bb_diff.json").write_text(json.dumps(bb_diff_bad), encoding="utf-8")
+            h_bad, j_bad = tdp / "bad.html", tdp / "bad.json"
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--fleet-dir", str(fdir), "--html-out", str(h_bad), "--json-out", str(j_bad), "--fail-on-regression"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            fj_bad = json.loads(j_bad.read_text(encoding="utf-8"))
+            self.assertEqual(fj_bad["counts"]["diffs_regressed"], 1)
+            self.assertTrue(any(a["severity"] == "P0_CRITICAL" and a["code"] == "BASEBAND_DIFF_REGRESSED" for a in fj_bad["action_items"]))
+            hb = h_bad.read_text(encoding="utf-8")
+            self.assertNotIn("<script>d()</script>", hb)
+            self.assertIn("&lt;script&gt;d()&lt;/script&gt;", hb)
+
+    def test_72_fleet_store_first_class_normalizer_and_pii_guard(self) -> None:
+        import fleet_dashboard as fd
+
+        for sch, key in (
+            ("nx789j.store.verify.v1", "store"),
+            ("nx789j.store.series.v1", "store_series"),
+            ("nx789j.store.serial.v1", "store_serial"),
+        ):
+            n = fd.normalize_subsystem_verdict({"schema": sch, "verdict": "PASS", "readonly": True, "zero_pii_ok": True, "checks_passed": 14, "checks_failed": 0})
+            self.assertEqual(n["key"], key)
+            self.assertEqual(n["status"], "PASS")
+            self.assertIn("zero_pii=True", n["highlight"])
+
+        f_pii = fd.build_fleet_summary([
+            ("store", {"schema": "nx789j.store.verify.v1", "verdict": "PASS", "readonly": True, "zero_pii_ok": False, "checks_passed": 10, "checks_failed": 0}),
+        ])
+        self.assertEqual(f_pii["verdict"], "FAIL")
+        self.assertFalse(f_pii["safety_invariants_ok"])
+        self.assertTrue(any("PII_LEAK_DETECTED" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_pii["action_items"]))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

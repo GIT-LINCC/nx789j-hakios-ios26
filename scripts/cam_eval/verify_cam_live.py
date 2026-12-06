@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 VERIFY_SCHEMA = "nx789j.cam.verify.v1"
 SERIES_SCHEMA = "nx789j.cam.series.v1"
 SERIAL_SCHEMA = "nx789j.cam.serial.v1"
+DIFF_SCHEMA = "nx789j.cam.diff.v1"
 
 VALID_PROFILES = (
     "any",
@@ -57,6 +58,7 @@ ALL_FIXTURES = (
     "all",
     "series-all",
     "serial-all",
+    "diff-all",
     "boot-idle",
     "streaming-1x",
     "post-capture",
@@ -672,6 +674,8 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         return run_offline_series_suite()
     if fixture == "serial-all":
         return run_offline_serial_suite()
+    if fixture == "diff-all":
+        return run_offline_diff_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
@@ -1276,6 +1280,294 @@ def run_offline_serial_suite() -> Dict[str, Any]:
     }
 
 
+def _extract_cam_error_counters(rep: Dict[str, Any]) -> Dict[str, int]:
+    """Extract hardware error counters uniformly from verify / series / serial reports."""
+    parsed = rep.get("parsed") if isinstance(rep.get("parsed"), dict) else {}
+    stats = parsed.get("stats") if isinstance(parsed.get("stats"), dict) else {}
+    out: Dict[str, int] = {}
+    for k in ("live_err", "pd_err", "live_wdog", "live_ovf", "s3a_sf", "s3a_err", "s3b_err"):
+        if k in stats and stats[k] is not None:
+            out[k] = int(stats[k])
+    if not out and isinstance(rep.get("timeline"), list) and rep["timeline"]:
+        last = rep["timeline"][-1]
+        if isinstance(last, dict):
+            for k in ("live_err", "pd_err"):
+                if k in last and last[k] is not None:
+                    out[k] = int(last[k])
+    return out
+
+
+def compare_camera_reports(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[str, Any]:
+    """Read-only cross-wave regression comparison for verify / series / serial camera JSONs (`nx789j.cam.diff.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str, block_code: Optional[str] = None) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            blocking.append(f"{block_code or name}: {detail}")
+
+    b_ver = str(base.get("verdict") or "FAIL").upper()
+    c_ver = str(cand.get("verdict") or "FAIL").upper()
+    b_sch = str(base.get("schema") or VERIFY_SCHEMA)
+    c_sch = str(cand.get("schema") or VERIFY_SCHEMA)
+
+    # 1. Verdict & check count non-regression
+    ver_ok = (c_ver == "PASS")
+    if b_ver != "PASS" and c_ver == "PASS":
+        improvements.append(f"VERDICT_RECOVERED({b_ver}->PASS)")
+    _chk(
+        "diff_verdict_not_regressed",
+        ver_ok,
+        f"base={b_ver} cand={c_ver}",
+        block_code="VERDICT_REGRESSED",
+    )
+
+    bp = int(base.get("checks_passed") or 0)
+    cp = int(cand.get("checks_passed") or 0)
+    bf = int(base.get("checks_failed") or 0)
+    cf = int(cand.get("checks_failed") or 0)
+    cnt_ok = (cf <= bf) and (cf == 0 or c_ver == "PASS") and (bp == 0 or cp >= bp)
+    if cp > bp and cf == 0:
+        improvements.append(f"CHECKS_EXPANDED({bp}->{cp})")
+    _chk(
+        "diff_checks_not_dropped",
+        cnt_ok,
+        f"passed={bp}->{cp} failed={bf}->{cf}",
+        block_code="CHECKS_REGRESSED",
+    )
+
+    # 2. Zero new HW error counters (live_err, pd_err, live_wdog, live_ovf, s3a_sf, s3a_err, s3b_err)
+    b_errs = _extract_cam_error_counters(base)
+    c_errs = _extract_cam_error_counters(cand)
+    err_growth: List[str] = []
+    for k in sorted(set(b_errs.keys()) | set(c_errs.keys())):
+        bv = b_errs.get(k, 0)
+        cv = c_errs.get(k, 0)
+        if cv > bv or (cv > 0 and bv == 0):
+            err_growth.append(f"{k}:{bv}->{cv}")
+    _chk(
+        "diff_zero_new_hw_errors",
+        len(err_growth) == 0,
+        f"growth={err_growth}" if err_growth else "all HW error counters <= baseline (0 new)",
+        block_code="NEW_HW_ERRORS",
+    )
+
+    # 3. Zero new crashes & fsbp_Autofocus -12780 errors
+    b_parsed = base.get("parsed") if isinstance(base.get("parsed"), dict) else {}
+    c_parsed = cand.get("parsed") if isinstance(cand.get("parsed"), dict) else {}
+    b_cr = len(b_parsed.get("crashes") or [])
+    c_cr = len(c_parsed.get("crashes") or [])
+    b_af = int((b_parsed.get("log") or {}).get("af_12780_errors") or 0) if isinstance(b_parsed.get("log"), dict) else 0
+    c_af = int((c_parsed.get("log") or {}).get("af_12780_errors") or 0) if isinstance(c_parsed.get("log"), dict) else 0
+    # Also inspect serial check failures if comparing serial reports
+    c_ser_bad = [
+        f for f in (cand.get("failures") or [])
+        if any(tok in str(f) for tok in ("serial_zero_panics_and_crashes", "serial_zero_fsbp_autofocus_12780", "serial_zero_smmu_faults"))
+    ]
+    cr_ok = (c_cr <= b_cr and c_cr == 0) and (c_af <= b_af and c_af == 0) and (len(c_ser_bad) == 0)
+    _chk(
+        "diff_zero_new_crashes_and_12780",
+        cr_ok,
+        f"crashes={b_cr}->{c_cr} af_12780={b_af}->{c_af} serial_faults={len(c_ser_bad)}",
+        block_code="NEW_CRASH_OR_AF12780",
+    )
+
+    # 4. Idle DMA / CamCC leak closure
+    c_stats = c_parsed.get("stats") if isinstance(c_parsed.get("stats"), dict) else {}
+    c_live_on = c_stats.get("live_on")
+    c_dma = int(c_stats.get("dma_held") or 0)
+    c_cc_a = int(c_stats.get("camcc_a") or 0)
+    c_cc_b = int(c_stats.get("camcc_b") or 0)
+    leak_ok = True
+    leak_detail = "idle closure nominal"
+    if c_live_on == 0 and (c_dma > 0 or c_cc_a > 0 or c_cc_b > 0):
+        leak_ok = False
+        leak_detail = f"idle leak: dma_held={c_dma} camcc={c_cc_a}/{c_cc_b}"
+    elif any("dma_leak" in str(f) or "idle_zero_dma" in str(f) for f in (cand.get("failures") or [])):
+        leak_ok = False
+        leak_detail = "candidate reported idle DMA/CamCC leak"
+    _chk(
+        "diff_idle_dma_and_camcc_closure",
+        leak_ok,
+        leak_detail,
+        block_code="IDLE_DMA_CAMCC_LEAK",
+    )
+
+    # 5. cam3ad --diag-json NEON / M3 / M4 readiness & resident_threads == 0 non-regression
+    b_diag = b_parsed.get("diag_json") if isinstance(b_parsed.get("diag_json"), dict) else {}
+    c_diag = c_parsed.get("diag_json") if isinstance(c_parsed.get("diag_json"), dict) else {}
+    diag_bad: List[str] = []
+    if c_diag.get("present"):
+        for flag in ("neon_enabled", "m3_ready", "m4_ready"):
+            bv = b_diag.get(flag) if b_diag.get("present") else None
+            cv = c_diag.get(flag)
+            if cv is False:
+                diag_bad.append(f"{flag}:{bv}->{cv}")
+            elif bv is False and cv is True:
+                improvements.append(f"DIAG_{flag.upper()}_ENABLED")
+            elif bv is None and cv is True and not b_diag.get("present"):
+                improvements.append(f"DIAG_{flag.upper()}_VERIFIED")
+        cthr = c_diag.get("resident_threads")
+        bthr = b_diag.get("resident_threads") if b_diag.get("present") else 0
+        if cthr is not None and int(cthr) != 0:
+            diag_bad.append(f"resident_threads:{bthr}->{cthr}")
+    elif b_diag.get("present") and c_diag and not c_diag.get("present"):
+        diag_bad.append("diag_json_lost")
+    _chk(
+        "diff_cam3ad_diag_neon_m3_m4_not_regressed",
+        len(diag_bad) == 0,
+        f"diag_issues={diag_bad}" if diag_bad else (
+            f"neon={c_diag.get('neon_enabled')} m3={c_diag.get('m3_ready')} m4={c_diag.get('m4_ready')} threads={c_diag.get('resident_threads')}"
+            if c_diag.get("present")
+            else "diag_json optional/absent in both"
+        ),
+        block_code="CAM3AD_DIAG_REGRESSED",
+    )
+
+    # 6. Frame / 3A streaming progression & ping health non-regression
+    rate_ok = True
+    rate_detail = "streaming / 3A progression nominal"
+    b_df = base.get("live_frames_delta")
+    c_df = cand.get("live_frames_delta")
+    if b_df is not None and c_df is not None:
+        bi, ci = int(b_df), int(c_df)
+        if bi >= 20 and (ci == 0 or ci < int(bi * 0.5)):
+            rate_ok = False
+            rate_detail = f"series live_frames_delta dropped {bi}->{ci}"
+        elif ci > bi:
+            improvements.append(f"SERIES_FRAMES_DELTA({bi}->{ci})")
+            rate_detail = f"series live_frames_delta={bi}->{ci}"
+        else:
+            rate_detail = f"series live_frames_delta={bi}->{ci}"
+    else:
+        b_ping = b_parsed.get("ping") if isinstance(b_parsed.get("ping"), dict) else {}
+        c_ping = c_parsed.get("ping") if isinstance(c_parsed.get("ping"), dict) else {}
+        lost_caps = [
+            k for k in ("libs", "awb", "aec", "pdlib")
+            if b_ping.get(k) == 1 and c_ping.get(k) == 0
+        ]
+        if lost_caps:
+            rate_ok = False
+            rate_detail = f"cam3ad ping capabilities lost: {lost_caps}"
+        elif c_ping.get("ok") is False and b_ping.get("ok") is True:
+            rate_ok = False
+            rate_detail = "cam3ad --ping regressed OK->FAIL"
+    _chk(
+        "diff_frame_and_3a_rate_not_regressed",
+        rate_ok,
+        rate_detail,
+        block_code="FRAME_OR_3A_REGRESSED",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0)
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "base_schema": b_sch,
+        "cand_schema": c_sch,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "blocking_reasons": blocking,
+        "improvements": improvements,
+        "deltas": {
+            "verdict": [b_ver, c_ver],
+            "checks_passed": [bp, cp, cp - bp],
+            "checks_failed": [bf, cf, cf - bf],
+            "live_frames_delta": [b_df, c_df] if (b_df is not None or c_df is not None) else None,
+        },
+        "checks": checks,
+        "failures": list(blocking),
+    }
+
+
+def run_offline_diff_suite() -> Dict[str, Any]:
+    """Deterministic CI suite testing cross-wave camera diff (2 healthy + 5 negative regression guards)."""
+    good_diag = json.dumps({"status": 0, "neon_enabled": True, "neon_kernels": 6, "m3_ready": True, "m4_ready": True, "resident_threads": 0})
+    p, s, ps, c, lg, prof = _make_fixture("post-capture")
+    base_ok = verify_camera_live(p, s, ps, c, lg, expect_profile=prof, diag_json_text=good_diag)
+    base_no_diag = verify_camera_live(p, s, ps, c, lg, expect_profile=prof)
+
+    pos_cases = [
+        ("diff-clean-parity", base_ok, base_ok),
+        ("diff-improved-diag", base_no_diag, base_ok),
+    ]
+    pos_res: Dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    for name, b_obj, c_obj in pos_cases:
+        d = compare_camera_reports(b_obj, c_obj)
+        pos_res[name] = {
+            "verdict": d["verdict"],
+            "checks_passed": d["checks_passed"],
+            "checks_failed": d["checks_failed"],
+            "improvements": d["improvements"],
+        }
+        total_passed += d["checks_passed"]
+        total_failed += d["checks_failed"]
+        if not d["overall_pass"]:
+            all_ok = False
+
+    # 5 Negative Regression Guards (ALL MUST BE CAUGHT!)
+    # N1: New HW error counters
+    fp_d, fs_d, fps_d, fc_d, fl_d, _ = _make_fixture("fault-dcam")
+    cand_hw_err = verify_camera_live(fp_d, fs_d, fps_d, fc_d, fl_d)
+    # N2: New crash
+    fp_c, fs_c, fps_c, fc_c, fl_c, _ = _make_fixture("fault-crash")
+    cand_crash = verify_camera_live(fp_c, fs_c, fps_c, fc_c, fl_c)
+    # N3: cam3ad NEON disabled + resident_threads leak
+    bad_diag = json.dumps({"status": 0, "neon_enabled": False, "m3_ready": True, "m4_ready": False, "resident_threads": 4})
+    cand_diag_bad = verify_camera_live(p, s, ps, c, lg, expect_profile=prof, diag_json_text=bad_diag)
+    # N4: Idle DMA/CamCC leak
+    pi, si, psi, ci, li, profi = _make_fixture("boot-idle")
+    base_idle = verify_camera_live(pi, si, psi, ci, li, expect_profile=profi)
+    cand_leak = verify_camera_live(pi, si.replace("dma_held=0", "dma_held=2").replace("camcc=0/0", "camcc=1/0"), psi, ci, li, expect_profile=profi)
+    # N5: Series frame stall (black-screen regression)
+    s_good = verify_camera_series(
+        [_make_series_snapshot(live_on=1, live_frames=100 + 30 * k, s0=100 + 30 * k, f3a=96 + 29 * k) for k in range(5)],
+        expect_mode="streaming",
+    )
+    s_stall = verify_camera_series(
+        [_make_series_snapshot(live_on=1, live_frames=100, s0=100, f3a=96) for _ in range(5)],
+        expect_mode="streaming",
+    )
+
+    neg_cases = [
+        ("fault-new-hw-err", base_ok, cand_hw_err),
+        ("fault-new-crash", base_ok, cand_crash),
+        ("fault-diag-neon-thread-leak", base_ok, cand_diag_bad),
+        ("fault-idle-dma-leak", base_idle, cand_leak),
+        ("fault-series-frame-stall", s_good, s_stall),
+    ]
+    neg_res: Dict[str, str] = {}
+    for name, b_obj, c_obj in neg_cases:
+        d = compare_camera_reports(b_obj, c_obj)
+        caught = (not d["overall_pass"]) and (d["verdict"] == "REGRESSED")
+        neg_res[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-diff-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": pos_res,
+        "negative_guards": neg_res,
+    }
+
+
 def _render_series_timeline_svg(timeline: Sequence[Dict[str, int]]) -> str:
     """Render zero-dependency inline SVG chart of `live_frames` & `cam3ad f3a` progression."""
     if not timeline:
@@ -1357,6 +1649,13 @@ def render_report_markdown(res: Dict[str, Any], title: str = "NX789J Camera Live
         lines.append(
             f"- **COM6 Boot Replay**: `stages={res.get('stages_seen')}`, `live_ready={res.get('live_ready')}`, "
             f"`dma_pool={res.get('dma_pool_reserved')}`, `starts={res.get('stream_starts')}`, `powerdowns={res.get('powerdowns')}`"
+        )
+    if isinstance(res.get("deltas"), dict):
+        dl = res["deltas"]
+        imps = res.get("improvements") or []
+        lines.append(
+            f"- **Cross-Wave Diff**: `verdict={dl.get('verdict')}`, `checks_passed={dl.get('checks_passed')}`, "
+            f"`improvements={imps if imps else 'none'}`"
         )
 
     if isinstance(res.get("checks"), list) and res["checks"]:
@@ -1443,6 +1742,10 @@ def render_report_html(res: Dict[str, Any], title: str = "NX789J Camera Live Hea
             "<thead><tr><th>Guard</th><th>Status</th></tr></thead>"
             "<tbody>" + "\n".join(rows) + "</tbody></table></div></section>"
         )
+
+    if isinstance(res.get("improvements"), list) and res["improvements"]:
+        items = "".join(f"<li><code>{esc(x)}</code></li>" for x in res["improvements"])
+        sections.append(f"<section class='card'><h2>Improvements</h2><ul>{items}</ul></section>")
 
     if isinstance(res.get("failures"), list) and res["failures"]:
         items = "".join(f"<li><code>{esc(f)}</code></li>" for f in res["failures"])
@@ -1539,6 +1842,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="Zero-write read-only NX789J live camera contract verifier (nx789j.cam.verify.v1)"
     )
+    ap.add_argument("--compare", nargs=2, type=pathlib.Path, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave diff between two verify_cam_live JSON reports (nx789j.cam.diff.v1; exits 2 on regression)")
     ap.add_argument("--offline-fixture", choices=ALL_FIXTURES, help="Run deterministic offline CI fixture suite")
     ap.add_argument("--stdin", action="store_true", help="Read combined camera telemetry stream from stdin")
     ap.add_argument("--bundle-file", type=pathlib.Path, help="Read combined camera telemetry stream from file")
@@ -1566,7 +1870,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--report-title", default="NX789J Camera Live Health Diagnostic Report", help="Custom title for --report-html/--report-md")
     args = ap.parse_args(argv)
 
-    if args.offline_fixture:
+    if args.compare:
+        b_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
+        c_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
+        res = compare_camera_reports(b_obj, c_obj)
+    elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
     elif args.serial_log:
         raw_ser = args.serial_log.read_text(encoding="utf-8", errors="replace")
@@ -1634,6 +1942,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_markdown(res, title=args.report_title), encoding="utf-8", newline="\n")
+    if args.compare:
+        return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
 
 
