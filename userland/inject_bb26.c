@@ -88,6 +88,15 @@
  *      - Disable simultaneous dual-SIM 5G SA assumption (default ON; restore with HAKIOS_BB_DSDS_DUAL_SA=1):
  *        Override capabilities::ct::supportsSimultaneousNRStandaloneInDualSIMMode()
  *        (0x1cde305a4, framed u8) from 1 -> 0 so WRM DDS arbitration aligns with SM8750 DSDS.
+ *   6. Wave 7 23G90 Multi-PDP / MMS Slot Alignment (CommCenter only; ZERO new boot-args,
+ *      ZERO new DYLD_INTERPOSE entries; env-overridable via HAKIOS_BB_PDP_COUNT):
+ *      - Align supportedPDPContextCount() (0x1cde14468, framed u64) from stock V53 10 -> 4
+ *        (matching kernel HAKIOS_IPA_PDP_MAX = QMUX_WDS_PDP_MAX = 4, pdp_ip0..pdp_ip3 <->
+ *        mux_id 1..4) so Chinese carrier MMS APNs (cmwap/3gwap/CTWAP) under DSDS/Hotspot
+ *        never spill onto nonexistent pdp_ip4..9 (mux_id 5..10) and instead reuse/preempt
+ *        within live kernel ifnets. Set HAKIOS_BB_PDP_COUNT=0 to keep stock 10.
+ *      - capabilities::ct::supportsVoNR() (0x1cde2fdd0) already returns 1 on V53AP (0xA4)
+ *        and is deliberately left untouched along with carrier IMSConfig.Signaling.
  */
 
 #include <stdbool.h>
@@ -113,6 +122,9 @@
 #define RW_BB26_CAP_PROLOGUE_INSNS     7u
 #define RW_BB26_CAP_FRAMED_INSNS       13u
 #define RW_BB26_CAP_MAX_DATA_SPAN      0x10000u /* guard & flag live in same __DATA_DIRTY segment */
+#define RW_BB26_PDP_COUNT_DEFAULT      4u       /* matches HAKIOS_IPA_PDP_MAX = QMUX_WDS_PDP_MAX = 4 */
+#define RW_BB26_PDP_COUNT_MIN          1u
+#define RW_BB26_PDP_COUNT_MAX          10u      /* stock V53AP supportedPDPContextCount() */
 #define RW_BB26_FF_PROLOGUE_INSNS      22u
 #define RW_BB26_FF_MAX_DATA_SPAN       64u      /* g_has_env_overrides (+0x6d0) & g_once (+0x6d8) */
 #define RW_BB26_FF_SKYWALK_DOMAIN      "ipTelephony"
@@ -139,15 +151,16 @@
 #define RW_BB26_LIBCXX_REL_SHARED_SYM  "_ZNSt3__119__shared_weak_count16__release_sharedEv"
 
 typedef struct {
-	bool fake_boot;
-	bool ap_media_stack;
-	bool block_resets;
-	bool disable_panic_on_reset;
-	bool no_esim;
-	bool disable_skywalk;
-	bool sms_fallback;
-	bool disable_pkt_filter;
-	bool disable_dsds_dual_sa;
+	bool     fake_boot;
+	bool     ap_media_stack;
+	bool     block_resets;
+	bool     disable_panic_on_reset;
+	bool     no_esim;
+	bool     disable_skywalk;
+	bool     sms_fallback;
+	bool     disable_pkt_filter;
+	bool     disable_dsds_dual_sa;
+	uint32_t pdp_count; /* 0 = keep stock 10; 1..10 = override supportedPDPContextCount() */
 } rw_bb26_policy_t;
 
 typedef struct {
@@ -322,6 +335,7 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	out->sms_fallback = true;
 	out->disable_pkt_filter = true;
 	out->disable_dsds_dual_sa = true;
+	out->pdp_count = RW_BB26_PDP_COUNT_DEFAULT;
 
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_fake_boot", &v)) {
 		out->fake_boot = v;
@@ -380,6 +394,44 @@ rw_bb26_resolve_wave6_env(const char *env_sms_fallback, const char *env_pkt_filt
 	}
 	if (rw_bb26_parse_env_bool(env_dsds_dual_sa, &v)) {
 		out->disable_dsds_dual_sa = !v;
+	}
+}
+
+static bool
+rw_bb26_parse_env_u32_range(const char *env_val, uint32_t min_val, uint32_t max_val, uint32_t *out_val)
+{
+	uint64_t acc = 0uLL;
+
+	if (env_val == NULL || env_val[0] == '\0' || out_val == NULL || min_val > max_val) {
+		return false;
+	}
+	for (const char *p = env_val; *p != '\0'; p++) {
+		if (*p < '0' || *p > '9') {
+			return false;
+		}
+		acc = acc * 10uLL + (uint64_t)(unsigned char)(*p - '0');
+		if (acc > (uint64_t)max_val) {
+			return false;
+		}
+	}
+	if (acc < (uint64_t)min_val) {
+		return false;
+	}
+	*out_val = (uint32_t)acc;
+	return true;
+}
+
+/* Wave 7 env-only PDP context cap (ZERO new kern.bootargs tokens; 0 disables -> stock 10) */
+static void
+rw_bb26_resolve_wave7_env(const char *env_pdp_count, rw_bb26_policy_t *out)
+{
+	uint32_t v = 0u;
+
+	if (out == NULL) {
+		return;
+	}
+	if (rw_bb26_parse_env_u32_range(env_pdp_count, 0u, RW_BB26_PDP_COUNT_MAX, &v)) {
+		out->pdp_count = v;
 	}
 }
 
@@ -1984,6 +2036,7 @@ rw_bb26_init(void)
 	    getenv("HAKIOS_BB_NO_ESIM"), getenv("HAKIOS_BB_SKYWALK"), &pol);
 	rw_bb26_resolve_wave6_env(getenv("HAKIOS_BB_SMS_FALLBACK"), getenv("HAKIOS_BB_PKT_FILTER"),
 	    getenv("HAKIOS_BB_DSDS_DUAL_SA"), &pol);
+	rw_bb26_resolve_wave7_env(getenv("HAKIOS_BB_PDP_COUNT"), &pol);
 
 	bool is_cc = rw_bb26_is_commcenter(prog);
 	bool enable_ap_hooks = pol.ap_media_stack && is_cc;
@@ -1991,11 +2044,13 @@ rw_bb26_init(void)
 	bool enable_sms_fallback = pol.sms_fallback && is_cc;
 	bool enable_no_pkt_filter = pol.disable_pkt_filter && is_cc;
 	bool enable_no_dsds_dual_sa = pol.disable_dsds_dual_sa && is_cc;
+	uint32_t effective_pdp_count = is_cc ? pol.pdp_count : 0u;
 
-	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d sms_fb=%d no_pkt_flt=%d no_dual_sa=%d\n",
+	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d sms_fb=%d no_pkt_flt=%d no_dual_sa=%d pdp_cap=%u\n",
 	    prog, (int)getpid(), (int)pol.fake_boot, (int)enable_ap_hooks, (int)pol.block_resets,
 	    (int)pol.disable_panic_on_reset, (int)pol.no_esim, (int)enable_skywalk_fix,
-	    (int)enable_sms_fallback, (int)enable_no_pkt_filter, (int)enable_no_dsds_dual_sa);
+	    (int)enable_sms_fallback, (int)enable_no_pkt_filter, (int)enable_no_dsds_dual_sa,
+	    (unsigned)effective_pdp_count);
 
 	rw_bb26_log_mobilegestalt();
 
@@ -2050,6 +2105,15 @@ rw_bb26_init(void)
 		 */
 		rw_bb26_override_capability_scalar("_ZN12capabilities2ct45supportsSimultaneousNRStandaloneInDualSIMModeEv",
 		    "capabilities::ct::supportsSimultaneousNRStandaloneInDualSIMMode", 1u, 0uLL);
+	}
+	if (effective_pdp_count >= RW_BB26_PDP_COUNT_MIN && effective_pdp_count <= RW_BB26_PDP_COUNT_MAX) {
+		/*
+		 * Wave 7: Align CommCenter supportedPDPContextCount() (stock V53=10) with NX789J
+		 * kernel HAKIOS_IPA_PDP_MAX = QMUX_WDS_PDP_MAX = 4 (pdp_ip0..pdp_ip3 <-> mux_id 1..4)
+		 * so MMS APNs (cmwap/3gwap/CTWAP) under DSDS/Hotspot never spill to dead pdp_ip4..9.
+		 */
+		rw_bb26_override_capability_scalar("_ZN12capabilities2ct24supportedPDPContextCountEv",
+		    "capabilities::ct::supportedPDPContextCount", 8u, (uint64_t)effective_pdp_count);
 	}
 }
 
@@ -2923,7 +2987,80 @@ main(void)
 		}
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 12 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6, ASan+LSan+UBSan clean)\n");
+	/* 13. Wave 7: Multi-PDP / MMS slot alignment (supportedPDPContextCount 10 -> 4, env-only) */
+	{
+		/* 13a. Policy default=4, zero boot-arg footprint, fail-closed env parsing */
+		rw_bb26_policy_t w7pol;
+		rw_bb26_resolve_policy("bb_pdp_count=0 bb_pdp_count=8",
+		    NULL, NULL, NULL, NULL, NULL, NULL, &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == RW_BB26_PDP_COUNT_DEFAULT);
+
+		rw_bb26_resolve_wave7_env(NULL, &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env("", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env("-1", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env("+4", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env("11", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env("4x", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env(" 4", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+		rw_bb26_resolve_wave7_env("999999999999999999999", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+
+		rw_bb26_resolve_wave7_env("0", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 0u);
+		rw_bb26_resolve_wave7_env("1", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 1u);
+		rw_bb26_resolve_wave7_env("6", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 6u);
+		rw_bb26_resolve_wave7_env("10", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 10u);
+		/* Invalid value after valid override keeps existing value (fail-closed) */
+		rw_bb26_resolve_wave7_env("abc", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 10u);
+		rw_bb26_resolve_wave7_env("4", &w7pol);
+		ASSERT_TRUE(w7pol.pdp_count == 4u);
+
+		/* 13b. Exact 23G90 framed u64 prologue: capabilities::ct::supportedPDPContextCount() @ 0x1cde14468 */
+		rw_bb26_cap_scalar_cache_t sc;
+		const uint32_t pdp_cnt_insns[RW_BB26_CAP_FRAMED_INSNS] = {
+			0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+			0xf00f94a8u, 0x910a2108u, 0x38bfc108u, 0x360000c8u,
+			0xf00f94a8u, 0xf9414100u, 0xa9417bfdu, 0xa8c24ff4u,
+			0xd65f0fffu
+		};
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde14468uLL, pdp_cnt_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab288uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0ab280uLL);
+		ASSERT_TRUE(sc.value_width == 8u);
+		/* ASLR slide invariance (+0x26000000) */
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde14468uLL + 0x26000000uLL, pdp_cnt_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab288uLL + 0x26000000uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0ab280uLL + 0x26000000uLL);
+		ASSERT_TRUE(sc.value_width == 8u);
+		/* Reject tampering on ANY single instruction of the 13-word prologue */
+		for (size_t i = 0; i < RW_BB26_CAP_FRAMED_INSNS; i++) {
+			uint32_t bad[RW_BB26_CAP_FRAMED_INSNS];
+			memcpy(bad, pdp_cnt_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_cap_framed_scalar_cache(0x1cde14468uLL, bad, &sc));
+		}
+		/* Atomic 64-bit override 10 -> 4 semantics */
+		uint8_t g8 = 0u;
+		uint64_t v8 = 10uLL;
+		ASSERT_TRUE(!rw_bb26_apply_cap_override_scalar(&g8, &v8, 8u, 4uLL));
+		ASSERT_TRUE(v8 == 10uLL);
+		g8 = 1u;
+		ASSERT_TRUE(rw_bb26_apply_cap_override_scalar(&g8, &v8, 8u, 4uLL));
+		ASSERT_TRUE(v8 == 4uLL);
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 13 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6+Wave7, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 
