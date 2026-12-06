@@ -40,9 +40,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import py_compile
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -57,6 +59,7 @@ QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
 BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
 IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
 GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
+VERIFY_LIVE_PY = REPO / "scripts/kernel/verify_mpss_live.py"
 THIS_PY = Path(__file__).resolve()
 
 
@@ -714,6 +717,21 @@ test_m2_summary_privacy_and_format(void)
 	assert(!mpss_m2_selfcheck_is_ok(&m2.health));
 	m2.health.glink_broken = false;
 	assert(mpss_m2_selfcheck_is_ok(&m2.health));
+
+	/* Emit real C mpss_m2_format_summary() vectors for Wave 8 verify_mpss_live.py C->Python E2E check */
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_LIVE_E2E_DARK_PASS:%s\n", buf);
+
+	m2.health.sub1_ims_before = -1;
+	m2.health.sub1_ims_after = -1;
+	m2.health.sub1_skipped = 1U;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_LIVE_E2E_SSIM_PASS:%s\n", buf);
+
+	m2.health.proxy_held_mask = MPSS_PROXY_CX | MPSS_PROXY_MSS;
+	m2.health.gl_partial_cnt = 1U;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_LIVE_E2E_LEAK_FAIL:%s\n", buf);
 
 	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb & Wave 7 chk()) & privacy hygiene (%zu B)\n", strlen(buf));
 }
@@ -1522,10 +1540,10 @@ main(void)
 
 def check_pure_lf() -> None:
     print("[1/5] Checking pure LF (CR=0) across M2 owned files...")
-    for p in (MODEM_C, THIS_PY):
+    for p in (MODEM_C, THIS_PY, VERIFY_LIVE_PY):
         assert p.is_file(), f"missing file: {p}"
         assert b"\r" not in p.read_bytes(), f"CR byte found in {p}"
-    print("  PASS: hakios_nx789j_modem.c & test_mpss_m2_host.py are pure LF")
+    print("  PASS: hakios_nx789j_modem.c, test_mpss_m2_host.py & verify_mpss_live.py are pure LF")
 
 
 def check_static_invariants() -> None:
@@ -1674,10 +1692,50 @@ def run_asan_ubsan_tests() -> None:
         env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
-        print(run.stdout, end="")
+        e2e_lines: dict[str, str] = {}
+        for ln in run.stdout.splitlines():
+            if ln.startswith("M2_LIVE_E2E_"):
+                tag, val = ln.split(":", 1)
+                e2e_lines[tag] = val
+            else:
+                print(ln)
         if run.returncode != 0 or "ALL_MPSS_M2_HOST_TESTS_PASS" not in run.stdout:
             print("HOST RUN STDERR:\n" + run.stderr)
             raise AssertionError(f"M2 host ASan+UBSan run failed (rc={run.returncode})")
+
+    # Wave 8: verify_mpss_live.py offline fixture suite + C -> Python live format E2E contract check
+    py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
+    v_all = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
+        capture_output=True, text=True, check=False,
+    )
+    assert v_all.returncode == 0, f"verify_mpss_live.py --offline-fixture all failed:\n{v_all.stdout}\n{v_all.stderr}"
+    v_doc = json.loads(v_all.stdout)
+    assert v_doc["schema"] == "nx789j.mpss.verify.v1" and v_doc["verdict"] == "PASS" and v_doc["readonly"] is True
+    assert v_doc["checks_failed"] == 0 and v_doc["checks_passed"] >= 90
+    assert all(v == "CAUGHT" for v in v_doc["negative_guards"].values())
+
+    for tag, prof, want_rc, want_verdict in (
+        ("M2_LIVE_E2E_DARK_PASS", "dark-soak", 0, "PASS"),
+        ("M2_LIVE_E2E_SSIM_PASS", "single-sim-skip", 0, "PASS"),
+        ("M2_LIVE_E2E_LEAK_FAIL", "healthy-resident", 1, "FAIL"),
+    ):
+        assert tag in e2e_lines, f"missing C->Python E2E vector {tag}"
+        p_e2e = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--expect-profile", prof],
+            input=f"hw.nx789j_mpss_m2: {e2e_lines[tag]}\n",
+            capture_output=True, text=True, check=False,
+        )
+        assert p_e2e.returncode == want_rc, f"E2E {tag} rc={p_e2e.returncode} != {want_rc}:\n{p_e2e.stdout}"
+        e2e_doc = json.loads(p_e2e.stdout)
+        assert e2e_doc["schema"] == "nx789j.mpss.verify.v1" and e2e_doc["verdict"] == want_verdict
+        if want_verdict == "FAIL":
+            failed_names = {c["name"] for c in e2e_doc["checks"] if not c["ok"]}
+            assert "chk_proxy_votes_released" in failed_names and "chk_zero_leaked_buffers" in failed_names
+    print(
+        f"  [PASS] Wave 8 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + 3/3 C->Python E2E format parity"
+    )
 
 
 def check_xnu_shadow_compile() -> None:
@@ -1842,7 +1900,7 @@ def check_xnu_shadow_compile() -> None:
 
 def print_digests() -> None:
     print("[5/5] M2 owned file sizes & SHA-256 digests:")
-    for p in (MODEM_C, THIS_PY):
+    for p in (MODEM_C, THIS_PY, VERIFY_LIVE_PY):
         h = hashlib.sha256(p.read_bytes()).hexdigest()
         print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
 

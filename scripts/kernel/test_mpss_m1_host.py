@@ -56,6 +56,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import py_compile
 import re
 import shutil
 import subprocess
@@ -75,6 +76,7 @@ QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
 BB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
 IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
 GPS_PATCH = REPO / "patches/xnu-12377/gps-hook-t116.patch"
+VERIFY_LIVE_PY = REPO / "scripts/kernel/verify_mpss_live.py"
 THIS_PY = Path(__file__).resolve()
 
 
@@ -1788,11 +1790,14 @@ main(void)
 
 def check_pure_lf() -> None:
     print("[1/5] Checking pure LF (CR=0) across all M1 owned files...")
-    for p in (TFTP_H, TFTP_C, MODEM_C, THIS_PY):
+    owned = [TFTP_H, TFTP_C, MODEM_C, THIS_PY]
+    if VERIFY_LIVE_PY.is_file():
+        owned.append(VERIFY_LIVE_PY)
+    for p in owned:
         assert p.is_file(), f"missing owned file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
-    print("  PASS: all 4 owned files are pure LF (0 CR bytes)")
+    print(f"  PASS: all {len(owned)} owned files are pure LF (0 CR bytes)")
 
 
 def check_static_invariants() -> None:
@@ -1872,6 +1877,15 @@ def check_static_invariants() -> None:
     assert "mpss_m1_rmtfs_on_peer_gone(" in modem_code
     assert "mpss_tftp_guard_before_poll(" in modem_code
     assert "mpss_tftp_guard_after_poll(" in modem_code
+
+    # 3e. Wave 8 readonly live verifier hygiene & zero-write invariant
+    assert VERIFY_LIVE_PY.is_file(), "missing Wave 8 scripts/kernel/verify_mpss_live.py!"
+    py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
+    vtxt = VERIFY_LIVE_PY.read_text(encoding="utf-8")
+    assert "annibale" not in vtxt.lower(), "verify_mpss_live.py: forbidden reference identifier!"
+    assert "redwood_ufs_write" not in vtxt and "sysctl -w" not in vtxt, "verify_mpss_live.py must be strictly readonly!"
+    assert 'VERIFY_SCHEMA = "nx789j.mpss.verify.v1"' in vtxt
+    assert "READONLY_ALLOWED_SYSCTLS" in vtxt
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:
@@ -2133,9 +2147,10 @@ def check_xnu_shadow_compile() -> None:
 
 def print_digests() -> None:
     print("[5/5] Owned file sizes & SHA-256 digests:")
-    for p in (TFTP_H, TFTP_C, MODEM_C, THIS_PY):
-        h = hashlib.sha256(p.read_bytes()).hexdigest()
-        print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
+    for p in (TFTP_H, TFTP_C, MODEM_C, THIS_PY, VERIFY_LIVE_PY):
+        if p.is_file():
+            h = hashlib.sha256(p.read_bytes()).hexdigest()
+            print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
     print("  bsd/conf/files required line: bsd/dev/hakios_nx789j_tftp.c\tstandard")
 
 
