@@ -480,9 +480,8 @@ iris_psc_index(uint32_t type)
 }
 
 static uint32_t
-iris_qc08c_size(const struct iris_session *s)
+iris_qc08c_size_wh(uint32_t w, uint32_t h)
 {
-	uint32_t w = s->y_stride, h = s->y_scanlines;
 	uint32_t y = iris_align(w * h, 4096u);
 	uint32_t uv = iris_align(w * iris_align(h / 2u, 32u), 4096u);
 	uint32_t ym = iris_align(iris_align((w + 31u) / 32u, 64u) *
@@ -490,6 +489,32 @@ iris_qc08c_size(const struct iris_session *s)
 	uint32_t uvm = iris_align(iris_align((w / 2u + 15u) / 16u, 64u) *
 	    iris_align((h / 2u + 7u) / 8u, 16u), 4096u);
 	return iris_align(y + uv + ym + uvm, 4096u);
+}
+
+static uint32_t
+iris_qc08c_size(const struct iris_session *s)
+{
+	return iris_qc08c_size_wh(s->y_stride, s->y_scanlines);
+}
+
+/*
+ * Upstream Linux drivers/media/platform/qcom/iris/iris_buffer.c: iris_yuv_buffer_size_qc10c().
+ * Split-mode 10-bit HEVC Main10 internal DPB uses TP10_UBWC (QC10C), ~34% smaller than
+ * P010-width QC08C so 4K Main10 fits cleanly inside IRIS_IOVA_SESSION_STRIDE.
+ */
+static uint32_t
+iris_qc10c_size_wh(uint32_t coded_w, uint32_t coded_h)
+{
+	uint32_t w = ((iris_align(coded_w, 128u) + 191u) / 192u) * 192u;
+	uint32_t h = iris_align(coded_h, 32u);
+	uint32_t ym_stride = iris_align((w + 47u) / 48u, 64u);
+	uint32_t ym = iris_align(ym_stride * iris_align((h + 3u) / 4u, 16u), 4096u);
+	uint32_t y_stride = iris_align((w * 4u) / 3u, 256u);
+	uint32_t y = iris_align(y_stride * iris_align(h, 16u), 4096u);
+	uint32_t uvm_stride = iris_align((((w + 1u) >> 1) + 23u) / 24u, 64u);
+	uint32_t uvm = iris_align(uvm_stride * iris_align((((h + 1u) >> 1) + 3u) / 4u, 16u), 4096u);
+	uint32_t uv = iris_align(y_stride * iris_align((h + 1u) >> 1, 16u), 4096u);
+	return iris_align(ym + y + uvm + uv, 4096u);
 }
 
 static void
@@ -598,17 +623,30 @@ iris_dec_start_port(struct iris_session *s, uint32_t port)
 }
 
 static bool
-iris_dec_psc_geometry_ok(const struct iris_session *s)
+iris_dec_psc_geometry_ok(const struct iris_session *s, int *reason_out)
 {
 	uint32_t coded_w = s->psc_values[PSC_RES] >> 16;
 	uint32_t coded_h = s->psc_values[PSC_RES] & 0xffffu;
 	uint32_t right = s->psc_values[PSC_CROP_RB] >> 16;
 	uint32_t bottom = s->psc_values[PSC_CROP_RB] & 0xffffu;
+	uint32_t ctu = s->codec_type == IRIS_CODEC_HEVC ? 64u : 16u;
 
-	if (s->psc_values[PSC_CROP_LT] != 0 || coded_w < s->width || coded_h < s->height ||
-	    coded_w - s->width != right || coded_h - s->height != bottom ||
-	    iris_align(coded_w, 128u) != s->y_stride || iris_align(coded_h, 32u) != s->y_scanlines ||
-	    iris_align(coded_h / 2u, 16u) != s->uv_scanlines) {
+	if (s->psc_values[PSC_CROP_LT] != 0) {
+		if (reason_out != NULL) *reason_out = 1;
+		return false;
+	}
+	if (coded_w < s->width || coded_h < s->height ||
+	    (coded_w & 1u) != 0 || (coded_h & 1u) != 0 ||
+	    coded_w > IRIS_MAX_WIDTH + 64u || coded_h > IRIS_MAX_HEIGHT + 64u) {
+		if (reason_out != NULL) *reason_out = 2;
+		return false;
+	}
+	bool exact_crop = (right <= coded_w && bottom <= coded_h &&
+	    coded_w - right == s->width && coded_h - bottom == s->height);
+	bool uncropped_ctu_pad = (right == 0 && bottom == 0 &&
+	    coded_w <= iris_align(s->width, ctu) && coded_h <= iris_align(s->height, ctu));
+	if (!exact_crop && !uncropped_ctu_pad) {
+		if (reason_out != NULL) *reason_out = 3;
 		return false;
 	}
 	uint32_t sizes[6];
@@ -618,52 +656,86 @@ iris_dec_psc_geometry_ok(const struct iris_session *s)
 	};
 	for (uint32_t i = 0; i < 5u; i++) {
 		if (sizes[i] > bufs[i]->size) {
+			if (reason_out != NULL) *reason_out = 10 + (int)i;
 			return false;
 		}
 	}
+	if (reason_out != NULL) *reason_out = 0;
 	return true;
 }
 
 static int
 iris_dec_start_output(struct iris_session *s)
 {
+	/*
+	 * Match upstream Linux drivers/media/platform/qcom/iris: require geometry/depth/count
+	 * (and progressive coded_frames for H.264); optional metadata (tier/color/profile/level/poc)
+	 * default to 0 if omitted by the bitstream SPS/VUI.
+	 */
 	uint32_t required = (1u << PSC_RES) | (1u << PSC_CROP_LT) | (1u << PSC_DEPTH) |
-	    (1u << PSC_MIN_COUNT) | (1u << PSC_PROFILE) | (1u << PSC_LEVEL) | (1u << PSC_COLOR);
-	required |= s->codec_type == IRIS_CODEC_H264 ?
-	    (1u << PSC_CODED) | (1u << PSC_POC) : (1u << PSC_TIER);
+	    (1u << PSC_MIN_COUNT);
+	if (s->codec_type == IRIS_CODEC_H264) {
+		required |= (1u << PSC_CODED);
+	}
 	uint32_t count = s->psc_values[PSC_MIN_COUNT];
 	bool is_10bit = s->codec_type == IRIS_CODEC_HEVC && s->psc_values[PSC_DEPTH] == 0x000a000au;
 	bool depth_ok = s->psc_values[PSC_DEPTH] == 0x00080008u || is_10bit;
 	uint32_t coded_w = s->psc_values[PSC_RES] >> 16;
+	uint32_t coded_h = s->psc_values[PSC_RES] & 0xffffu;
+	int geom_reason = 0;
+	bool geom_ok = ((s->psc_seen & required) == required) && iris_dec_psc_geometry_ok(s, &geom_reason);
 
-	if ((s->psc_seen & required) != required || !iris_dec_psc_geometry_ok(s) ||
+	if ((s->psc_seen & required) != required || !geom_ok ||
 	    !depth_ok || count == 0 || count > IRIS_RAW_POOL_MAX ||
-	    s->raw_frame_size == 0 || s->dpb_frame_size == 0 ||
-	    (uint64_t)s->raw_frame_size * count > IRIS_IOVA_RAW_SESSION_STRIDE ||
 	    (s->codec_type == IRIS_CODEC_H264 && (s->psc_values[PSC_CODED] & 1u) == 0)) {
+		iris_say("dec psc reject sid=%u codec=%u seen=0x%x req=0x%x coded=%ux%u disp=%ux%u crop=0x%x/0x%x depth=0x%x min=%u geom=%d\n",
+		    s->wire_session_id, s->codec_type, s->psc_seen, required,
+		    coded_w, coded_h, s->width, s->height,
+		    s->psc_values[PSC_CROP_LT], s->psc_values[PSC_CROP_RB],
+		    s->psc_values[PSC_DEPTH], count, geom_reason);
 		s->psc_rejected = true;
 		return EOPNOTSUPP;
 	}
+
 	uint32_t raw_target = count < IRIS_RAW_POOL_COUNT ? IRIS_RAW_POOL_COUNT : count;
 	uint32_t intern_base = IRIS_IOVA_INTERNAL_BASE + (s->session_id - 1u) * IRIS_IOVA_SESSION_STRIDE;
-	if (is_10bit) {
-		uint32_t y_stride = iris_align(coded_w * 2u, 256u);
-		uint32_t raw_size = iris_align(y_stride * s->y_scanlines + y_stride * s->uv_scanlines, (uint32_t)PAGE_SIZE);
-		uint32_t old_stride = s->y_stride;
-		s->y_stride = y_stride;
-		uint32_t dpb_frame = iris_qc08c_size(s);
-		s->y_stride = old_stride;
+	uint32_t new_y_stride = is_10bit ? iris_align(coded_w * 2u, 256u) : iris_align(coded_w, 128u);
+	uint32_t new_y_scanlines = iris_align(coded_h, 32u);
+	uint32_t new_uv_stride = new_y_stride;
+	uint32_t new_uv_scanlines = iris_align(coded_h / 2u, 16u);
+	uint32_t new_raw_size = iris_align(new_y_stride * new_y_scanlines +
+	    new_uv_stride * new_uv_scanlines, (uint32_t)PAGE_SIZE);
+	uint32_t new_dpb_frame = is_10bit ?
+	    iris_qc10c_size_wh(coded_w, coded_h) :
+	    iris_qc08c_size_wh(new_y_stride, new_y_scanlines);
+
+	if (new_raw_size == 0 || new_dpb_frame == 0 ||
+	    (uint64_t)new_raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE) {
+		iris_say("dec psc raw bounds sid=%u coded=%ux%u 10bit=%u raw_sz=%u cnt=%u\n",
+		    s->wire_session_id, coded_w, coded_h, is_10bit ? 1u : 0u, new_raw_size, raw_target);
+		s->psc_rejected = true;
+		return EOPNOTSUPP;
+	}
+
+	bool reconfig_raw = is_10bit ||
+	    new_y_stride != s->y_stride || new_y_scanlines != s->y_scanlines ||
+	    new_uv_stride != s->uv_stride || new_uv_scanlines != s->uv_scanlines ||
+	    new_raw_size != s->raw_frame_size || new_dpb_frame != s->dpb_frame_size;
+
+	if (reconfig_raw) {
 		uint32_t dpb_cnt = raw_target > IRIS_DPB_POOL_COUNT ? raw_target : IRIS_DPB_POOL_COUNT;
-		uint64_t dpb_bytes = (uint64_t)dpb_frame * dpb_cnt;
+		uint64_t dpb_bytes = (uint64_t)new_dpb_frame * dpb_cnt;
 		uint32_t dpb_iova = s->intern_dpb.iova;
-		if (raw_size == 0 || dpb_frame == 0 || dpb_bytes > IRIS_IOVA_SESSION_STRIDE ||
-		    (uint64_t)raw_size * raw_target > IRIS_IOVA_RAW_SESSION_STRIDE ||
-		    dpb_iova < intern_base) {
+		if (dpb_bytes > IRIS_IOVA_SESSION_STRIDE || dpb_iova < intern_base) {
+			iris_say("dec psc dpb bounds sid=%u dpb_bytes=%llu iova=0x%x\n",
+			    s->wire_session_id, (unsigned long long)dpb_bytes, dpb_iova);
 			s->psc_rejected = true;
 			return EOPNOTSUPP;
 		}
 		uint32_t dpb_sz = iris_align((uint32_t)dpb_bytes, 65536u);
 		if ((uint64_t)(dpb_iova - intern_base) + dpb_sz > IRIS_IOVA_SESSION_STRIDE) {
+			iris_say("dec psc dpb iova overflow sid=%u off=0x%x sz=0x%x\n",
+			    s->wire_session_id, dpb_iova - intern_base, dpb_sz);
 			s->psc_rejected = true;
 			return EOPNOTSUPP;
 		}
@@ -673,11 +745,13 @@ iris_dec_start_output(struct iris_session *s)
 			s->raw_state[i] = IRIS_BUF_HOST;
 		}
 		s->raw_count = 0;
-		s->y_stride = y_stride;
-		s->uv_stride = y_stride;
-		s->raw_frame_size = raw_size;
-		s->dpb_frame_size = dpb_frame;
-		s->is_10bit = true;
+		s->y_stride = new_y_stride;
+		s->uv_stride = new_uv_stride;
+		s->y_scanlines = new_y_scanlines;
+		s->uv_scanlines = new_uv_scanlines;
+		s->raw_frame_size = new_raw_size;
+		s->dpb_frame_size = new_dpb_frame;
+		s->is_10bit = is_10bit;
 		if (!iris_dma_alloc_map(&s->intern_dpb, dpb_iova, dpb_sz, false)) return ENOMEM;
 	} else if (count > IRIS_DPB_POOL_COUNT) {
 		uint64_t dpb_bytes = (uint64_t)s->dpb_frame_size * count;
@@ -707,6 +781,9 @@ iris_dec_start_output(struct iris_session *s)
 	}
 	s->dec_out_head = 0;
 	s->dec_out_tail = 0;
+	iris_say("dec psc ok sid=%u codec=%u coded=%ux%u disp=%ux%u 10bit=%u min=%u y=%ux%u\n",
+	    s->wire_session_id, s->codec_type, coded_w, coded_h, s->width, s->height,
+	    s->is_10bit ? 1u : 0u, count, s->y_stride, s->y_scanlines);
 	struct iris_pkt_buf b;
 	pkt_begin(&b, s->wire_session_id);
 	uint32_t hfi_y = s->is_10bit ? (s->y_stride / 2u) : s->y_stride;
@@ -1059,8 +1136,16 @@ iris_hfi_dec_session_open(struct iris_session *s)
 	s->uv_scanlines = iris_align(s->height / 2u, 16u);
 	s->raw_frame_size = iris_align(s->y_stride * s->y_scanlines + s->uv_stride * s->uv_scanlines, (uint32_t)PAGE_SIZE);
 	s->dpb_frame_size = iris_qc08c_size(s);
+	/*
+	 * Allocate input-port internal buffers (BIN/COMV/NON_COMV/LINE/PERSIST) using the codec's
+	 * max CTU alignment (64 for HEVC, 16 for H.264) so SPS coded sizes like 1280x736 (32-CTU)
+	 * or 1280x768 (64-CTU) for 720p HEVC never fail PSC against undersized OPEN allocations.
+	 */
+	uint32_t ctu = s->codec_type == IRIS_CODEC_HEVC ? 64u : 16u;
+	uint32_t alloc_w = iris_align(s->width, ctu);
+	uint32_t alloc_h = iris_align(s->height, ctu);
 	uint32_t sizes[6];
-	iris_dec_internal_sizes(s, s->width, s->height, sizes);
+	iris_dec_internal_sizes(s, alloc_w, alloc_h, sizes);
 	uint64_t total = 0;
 	for (uint32_t i = 0; i < 6u; i++) total += sizes[i];
 	if (total > IRIS_IOVA_SESSION_STRIDE ||

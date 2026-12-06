@@ -225,6 +225,8 @@ static uint32_t mock_cmdq_pop(uint8_t *dst, uint32_t cap) {
 	return dwords * 4u;
 }
 
+static uint32_t g_mock_last_stride_scan[2];
+
 static void mock_drain_cmdq_all(uint32_t *last_drain_id, uint32_t *last_color_fmt) {
 	uint8_t buf[2048];
 	uint32_t len;
@@ -239,13 +241,17 @@ static void mock_drain_cmdq_all(uint32_t *last_drain_id, uint32_t *last_color_fm
 			if (p->type == HFI_PROP_COLOR_FORMAT && last_color_fmt && p->size >= sizeof(*p) + 4u) {
 				memcpy(last_color_fmt, (const uint8_t *)p + sizeof(*p), 4u);
 			}
+			if (p->type == HFI_PROP_LINEAR_STRIDE_SCANLINE && p->size >= sizeof(*p) + 8u) {
+				memcpy(g_mock_last_stride_scan, (const uint8_t *)p + sizeof(*p), 8u);
+			}
 			off += p->size;
 		}
 	}
 }
 
-static void mock_push_psc(uint32_t wire_sid, uint32_t codec, uint32_t coded_w, uint32_t coded_h,
-    uint32_t crop_lt, uint32_t crop_rb, uint32_t depth, uint32_t min_cnt, uint32_t coded_frames) {
+static void mock_push_psc_ex(uint32_t wire_sid, uint32_t codec, uint32_t coded_w, uint32_t coded_h,
+    uint32_t crop_lt, uint32_t crop_rb, uint32_t depth, uint32_t min_cnt, uint32_t coded_frames,
+    bool omit_optional) {
 	struct iris_pkt_buf m;
 	mock_pkt_begin(&m, wire_sid);
 	mock_pkt_add(&m, HFI_CMD_SETTINGS_CHANGE, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_NONE, HFI_PORT_BITSTREAM, NULL, 0);
@@ -254,16 +260,25 @@ static void mock_push_psc(uint32_t wire_sid, uint32_t codec, uint32_t coded_w, u
 	mock_pkt_add(&m, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_U64, HFI_PORT_BITSTREAM, crop, 8u);
 	mock_pkt_add_u32(&m, HFI_PROP_LUMA_CHROMA_BIT_DEPTH, 0, HFI_PAYLOAD_32_PACKED, HFI_PORT_BITSTREAM, depth);
 	mock_pkt_add_u32(&m, HFI_PROP_BUFFER_FW_MIN_OUTPUT_COUNT, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, min_cnt);
-	mock_pkt_add_u32(&m, HFI_PROP_PROFILE, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, 4u);
-	mock_pkt_add_u32(&m, HFI_PROP_LEVEL, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, 41u);
-	mock_pkt_add_u32(&m, HFI_PROP_SIGNAL_COLOR_INFO, 0, HFI_PAYLOAD_32_PACKED, HFI_PORT_BITSTREAM, 0x21202u);
+	if (!omit_optional) {
+		mock_pkt_add_u32(&m, HFI_PROP_PROFILE, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, 4u);
+		mock_pkt_add_u32(&m, HFI_PROP_LEVEL, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, 41u);
+		mock_pkt_add_u32(&m, HFI_PROP_SIGNAL_COLOR_INFO, 0, HFI_PAYLOAD_32_PACKED, HFI_PORT_BITSTREAM, 0x21202u);
+	}
 	if (codec == IRIS_CODEC_H264) {
 		mock_pkt_add_u32(&m, HFI_PROP_CODED_FRAMES, 0, HFI_PAYLOAD_32_PACKED, HFI_PORT_BITSTREAM, coded_frames);
-		mock_pkt_add_u32(&m, HFI_PROP_PIC_ORDER_CNT_TYPE, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0u);
-	} else {
+		if (!omit_optional) {
+			mock_pkt_add_u32(&m, HFI_PROP_PIC_ORDER_CNT_TYPE, 0, HFI_PAYLOAD_U32, HFI_PORT_BITSTREAM, 0u);
+		}
+	} else if (!omit_optional) {
 		mock_pkt_add_u32(&m, HFI_PROP_TIER, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_BITSTREAM, 0u);
 	}
 	mock_msgq_push(&m);
+}
+
+static void mock_push_psc(uint32_t wire_sid, uint32_t codec, uint32_t coded_w, uint32_t coded_h,
+    uint32_t crop_lt, uint32_t crop_rb, uint32_t depth, uint32_t min_cnt, uint32_t coded_frames) {
+	mock_push_psc_ex(wire_sid, codec, coded_w, coded_h, crop_lt, crop_rb, depth, min_cnt, coded_frames, false);
 }
 
 static void mock_push_bs_return(struct iris_session *s, uint32_t idx) {
@@ -585,6 +600,128 @@ static void test_kernel_decoder_suite(void) {
 	assert(g_iris.rpmh_active == false && g_mock_rpmh_off_calls == 1u);
 	assert(g_mock_dma_live == 0u);
 	printf("  [PASS] kernel-9: Multi-session close + RPMh idle transition (0->1->1->0) + 0 DMA leaks\n");
+
+	/* 10. Exact v55-all Live Regression: 1280x720 HEVC 32-CTU coded=1280x736 bottom=16 (+ optional PSC omitted) */
+	struct iris_session_params sp10;
+	memset(&sp10, 0, sizeof(sp10));
+	sp10.codec_type = IRIS_CODEC_HEVC;
+	sp10.width = 1280u;
+	sp10.height = 720u;
+	sp10.domain = IRIS_DOMAIN_DECODER;
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp10, 0, &proc1) == 0);
+	struct iris_session *s10 = &g_iris.sessions[sp10.session_id - 1u];
+	mock_drain_cmdq_all(NULL, NULL);
+	mock_push_psc_ex(s10->wire_session_id, IRIS_CODEC_HEVC, 1280u, 736u, 0u, 16u, 0x00080008u, 4u, 0u, true);
+	mock_push_bs_return(s10, 0u);
+	memset(&req, 0, sizeof(req));
+	req.session_id = sp10.session_id;
+	req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+	req.input_len = sizeof(bs_in);
+	req.in_tag = 1001ULL;
+	req.out_user_y = (uint64_t)(uintptr_t)out_y;
+	req.out_user_uv = (uint64_t)(uintptr_t)out_uv;
+	req.out_stride = 1280u;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	assert(s10->y_stride == 1280u && s10->y_scanlines == 736u && s10->uv_scanlines == 368u && !s10->is_10bit);
+	mock_push_bs_return(s10, 1u);
+	mock_fill_raw_and_push(s10, 0u, 1002ULL, 0x5au, 0xa5u, 0u, false, 0u);
+	req.in_tag = 1002ULL;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	assert(req.flags == IRIS_FRAME_DECODED && out_y[719u * 1280u + 1279u] == 0x5au && out_uv[359u * 1280u + 1279u] == 0xa5u);
+	uint32_t sid10 = sp10.session_id;
+	mock_auto_reply_close(s10);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid10, 0, &proc1) == 0);
+	assert(g_mock_dma_live == 0u);
+	printf("  [PASS] kernel-10: HEVC 720p 32-CTU (coded=1280x736 bottom=16 + omitted tier/color) PASS\n");
+
+	/* 11. 64-CTU HEVC 1280x720 -> coded=1280x768 bottom=48 dynamic RAW/DPB reconfig + uncropped CTU + reject bad res */
+	struct iris_session_params sp11;
+	memset(&sp11, 0, sizeof(sp11));
+	sp11.codec_type = IRIS_CODEC_HEVC;
+	sp11.width = 1280u;
+	sp11.height = 720u;
+	sp11.domain = IRIS_DOMAIN_DECODER;
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp11, 0, &proc1) == 0);
+	struct iris_session *s11 = &g_iris.sessions[sp11.session_id - 1u];
+	mock_drain_cmdq_all(NULL, NULL);
+	memset(g_mock_last_stride_scan, 0, sizeof(g_mock_last_stride_scan));
+	mock_push_psc(s11->wire_session_id, IRIS_CODEC_HEVC, 1280u, 768u, 0u, 48u, 0x00080008u, 5u, 0u);
+	mock_push_bs_return(s11, 0u);
+	memset(&req, 0, sizeof(req));
+	req.session_id = sp11.session_id;
+	req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+	req.input_len = sizeof(bs_in);
+	req.in_tag = 1101ULL;
+	req.out_user_y = (uint64_t)(uintptr_t)out_y;
+	req.out_user_uv = (uint64_t)(uintptr_t)out_uv;
+	req.out_stride = 1280u;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	mock_drain_cmdq_all(NULL, NULL);
+	assert(s11->y_stride == 1280u && s11->y_scanlines == 768u && s11->uv_scanlines == 384u);
+	assert(g_mock_last_stride_scan[0] == ((1280u << 16) | 768u));
+	assert(g_mock_last_stride_scan[1] == ((1280u << 16) | 384u));
+	mock_push_bs_return(s11, 1u);
+	mock_fill_raw_and_push(s11, 0u, 1102ULL, 0x33u, 0x77u, 0u, false, 0u);
+	req.in_tag = 1102ULL;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	assert(req.flags == IRIS_FRAME_DECODED && out_y[719u * 1280u + 1279u] == 0x33u && out_uv[359u * 1280u + 1279u] == 0x77u);
+	uint32_t sid11 = sp11.session_id;
+	mock_auto_reply_close(s11);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid11, 0, &proc1) == 0);
+
+	/* 11b: Uncropped CTU padding (1280x736 crop_rb=0) allowed; mismatched 1920x1080 strictly rejected */
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp11, 0, &proc1) == 0);
+	s11 = &g_iris.sessions[sp11.session_id - 1u];
+	mock_drain_cmdq_all(NULL, NULL);
+	mock_push_psc(s11->wire_session_id, IRIS_CODEC_HEVC, 1280u, 736u, 0u, 0u, 0x00080008u, 4u, 0u);
+	mock_push_bs_return(s11, 0u);
+	req.session_id = sp11.session_id;
+	req.in_tag = 1103ULL;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	sid11 = sp11.session_id;
+	mock_auto_reply_close(s11);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid11, 0, &proc1) == 0);
+
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp11, 0, &proc1) == 0);
+	s11 = &g_iris.sessions[sp11.session_id - 1u];
+	mock_drain_cmdq_all(NULL, NULL);
+	mock_push_psc(s11->wire_session_id, IRIS_CODEC_HEVC, 1920u, 1088u, 0u, 0u, 0x00080008u, 4u, 0u);
+	req.session_id = sp11.session_id;
+	req.in_tag = 1104ULL;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == EOPNOTSUPP);
+	sid11 = sp11.session_id;
+	mock_auto_reply_close(s11);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid11, 0, &proc1) == 0);
+	assert(g_mock_dma_live == 0u);
+	printf("  [PASS] kernel-11: HEVC 64-CTU (768 dynamic RAW/DPB reconfig) + uncropped CTU pad + mismatch reject\n");
+
+	/* 12. 4K 10-bit HEVC Main10 (3840x2160 -> 3840x2176 bottom=16, min=8) QC10C DPB budget inside 256 MiB */
+	struct iris_session_params sp12;
+	memset(&sp12, 0, sizeof(sp12));
+	sp12.codec_type = IRIS_CODEC_HEVC;
+	sp12.width = 3840u;
+	sp12.height = 2160u;
+	sp12.domain = IRIS_DOMAIN_DECODER;
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp12, 0, &proc1) == 0);
+	struct iris_session *s12 = &g_iris.sessions[sp12.session_id - 1u];
+	mock_drain_cmdq_all(NULL, NULL);
+	mock_push_psc(s12->wire_session_id, IRIS_CODEC_HEVC, 3840u, 2176u, 0u, 16u, 0x000a000au, 8u, 0u);
+	mock_push_bs_return(s12, 0u);
+	memset(&req, 0, sizeof(req));
+	req.session_id = sp12.session_id;
+	req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+	req.input_len = sizeof(bs_in);
+	req.in_tag = 1201ULL;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	assert(s12->is_10bit == true && s12->dpb_count == 8u && s12->raw_count == 8u);
+	assert(s12->dpb_frame_size == 16818176u); /* Exact Linux QC10C 3840x2176 */
+	assert(s12->intern_dpb.iova >= IRIS_IOVA_INTERNAL_BASE && g_mock_iova_zero_hits == 0);
+	uint32_t sid12 = sp12.session_id;
+	mock_auto_reply_close(s12);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid12, 0, &proc1) == 0);
+	assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u);
+	printf("  [PASS] kernel-12: 4K 10-bit HEVC Main10 (3840x2176, 8 DPB QC10C=%u B) fits 256MiB IOVA + 0 leaks\n",
+	    16818176u);
 
 	free(out_y);
 	free(out_uv);
