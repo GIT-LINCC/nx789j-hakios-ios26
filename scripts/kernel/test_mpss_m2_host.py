@@ -733,6 +733,44 @@ test_m2_summary_privacy_and_format(void)
 	mpss_m2_format_summary(&m2, buf, sizeof(buf));
 	printf("M2_LIVE_E2E_LEAK_FAIL:%s\n", buf);
 
+	/* Wave 9: emit real C multi-sample dark->wake->dark series + leaking-growth negative series */
+	m2.health.proxy_held_mask = 0U;
+	m2.health.gl_partial_cnt = 0U;
+	m2.health.sub1_ims_before = 1;
+	m2.health.sub1_ims_after = 0;
+	m2.health.sub1_skipped = 0U;
+	m2.health.dark_backoff = false;
+	m2.health.ipa_dark_idle = false;
+	m2.health.gl_reaps_reconn = 0U;
+	m2.health.tftp_stall_resets = 0U;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_SERIES_E2E_GOOD:%s\n", buf);
+
+	m2.health.dark_backoff = true;
+	m2.health.ipa_dark_idle = true;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_SERIES_E2E_GOOD:%s\n", buf);
+
+	m2.health.gl_reaps_reconn = 1U;
+	m2.health.tftp_stall_resets = 1U;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_SERIES_E2E_GOOD:%s\n", buf);
+
+	m2.health.dark_backoff = false;
+	m2.health.ipa_dark_idle = false;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_SERIES_E2E_GOOD:%s\n", buf);
+
+	/* Negative series: starts healthy, then leaks gl_partial_cnt=1 & proxy_held=0x3 */
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_SERIES_E2E_BAD:%s\n", buf);
+	m2.health.dark_backoff = true;
+	m2.health.ipa_dark_idle = true;
+	m2.health.gl_partial_cnt = 1U;
+	m2.health.proxy_held_mask = MPSS_PROXY_CX | MPSS_PROXY_MSS;
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	printf("M2_SERIES_E2E_BAD:%s\n", buf);
+
 	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb & Wave 7 chk()) & privacy hygiene (%zu B)\n", strlen(buf));
 }
 
@@ -1693,17 +1731,23 @@ def run_asan_ubsan_tests() -> None:
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
         e2e_lines: dict[str, str] = {}
+        series_good: list[str] = []
+        series_bad: list[str] = []
         for ln in run.stdout.splitlines():
             if ln.startswith("M2_LIVE_E2E_"):
                 tag, val = ln.split(":", 1)
                 e2e_lines[tag] = val
+            elif ln.startswith("M2_SERIES_E2E_GOOD:"):
+                series_good.append(ln.split(":", 1)[1])
+            elif ln.startswith("M2_SERIES_E2E_BAD:"):
+                series_bad.append(ln.split(":", 1)[1])
             else:
                 print(ln)
         if run.returncode != 0 or "ALL_MPSS_M2_HOST_TESTS_PASS" not in run.stdout:
             print("HOST RUN STDERR:\n" + run.stderr)
             raise AssertionError(f"M2 host ASan+UBSan run failed (rc={run.returncode})")
 
-    # Wave 8: verify_mpss_live.py offline fixture suite + C -> Python live format E2E contract check
+    # Wave 8/9: verify_mpss_live.py offline single+series suite + C -> Python live format E2E checks
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
     v_all = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
@@ -1712,8 +1756,17 @@ def run_asan_ubsan_tests() -> None:
     assert v_all.returncode == 0, f"verify_mpss_live.py --offline-fixture all failed:\n{v_all.stdout}\n{v_all.stderr}"
     v_doc = json.loads(v_all.stdout)
     assert v_doc["schema"] == "nx789j.mpss.verify.v1" and v_doc["verdict"] == "PASS" and v_doc["readonly"] is True
-    assert v_doc["checks_failed"] == 0 and v_doc["checks_passed"] >= 90
+    assert v_doc["checks_failed"] == 0 and v_doc["checks_passed"] >= 180
     assert all(v == "CAUGHT" for v in v_doc["negative_guards"].values())
+
+    v_ser = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all"],
+        capture_output=True, text=True, check=False,
+    )
+    assert v_ser.returncode == 0, f"verify_mpss_live.py --offline-fixture series-all failed:\n{v_ser.stdout}\n{v_ser.stderr}"
+    vs_doc = json.loads(v_ser.stdout)
+    assert vs_doc["schema"] == "nx789j.mpss.series.v1" and vs_doc["verdict"] == "PASS" and vs_doc["readonly"] is True
+    assert vs_doc["checks_failed"] == 0 and all(v == "CAUGHT" for v in vs_doc["negative_guards"].values())
 
     for tag, prof, want_rc, want_verdict in (
         ("M2_LIVE_E2E_DARK_PASS", "dark-soak", 0, "PASS"),
@@ -1732,9 +1785,38 @@ def run_asan_ubsan_tests() -> None:
         if want_verdict == "FAIL":
             failed_names = {c["name"] for c in e2e_doc["checks"] if not c["ok"]}
             assert "chk_proxy_votes_released" in failed_names and "chk_zero_leaked_buffers" in failed_names
+
+    assert len(series_good) == 4 and len(series_bad) == 2
+    good_delim = "\n--- SAMPLE ---\n".join(
+        f"hw.nx789j_mpss_m2: {line}\nhw.nx789j_mpss_verify_efs: 0" for line in series_good
+    )
+    p_sg = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "dark-wake-cycle"],
+        input=good_delim + "\n",
+        capture_output=True, text=True, check=False,
+    )
+    assert p_sg.returncode == 0, f"C->Py good series E2E failed:\n{p_sg.stdout}\n{p_sg.stderr}"
+    sg_doc = json.loads(p_sg.stdout)
+    assert sg_doc["schema"] == "nx789j.mpss.series.v1" and sg_doc["verdict"] == "PASS" and sg_doc["sample_count"] == 4
+
+    bad_ndjson = "\n".join(
+        json.dumps({"m2": f"hw.nx789j_mpss_m2: {line}", "efs_rc": 0, "ts_ms": i * 1000})
+        for i, line in enumerate(series_bad)
+    ) + "\n"
+    p_sb = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin", "--series-profile", "dark-wake-cycle"],
+        input=bad_ndjson,
+        capture_output=True, text=True, check=False,
+    )
+    assert p_sb.returncode == 1, f"C->Py bad series E2E should fail:\n{p_sb.stdout}"
+    sb_doc = json.loads(p_sb.stdout)
+    assert sb_doc["schema"] == "nx789j.mpss.series.v1" and sb_doc["verdict"] == "FAIL"
+    bad_chk_names = {c["name"] for c in sb_doc["checks"] if not c["ok"]}
+    assert "sustained_proxy_released" in bad_chk_names and "zero_leaked_buffer_growth" in bad_chk_names
+
     print(
-        f"  [PASS] Wave 8 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + 3/3 C->Python E2E format parity"
+        f"  [PASS] Wave 8/9 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + 5/5 C->Python single+series E2E parity"
     )
 
 

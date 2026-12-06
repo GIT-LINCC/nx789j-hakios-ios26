@@ -1885,7 +1885,8 @@ def check_static_invariants() -> None:
     assert "annibale" not in vtxt.lower(), "verify_mpss_live.py: forbidden reference identifier!"
     assert "redwood_ufs_write" not in vtxt and "sysctl -w" not in vtxt, "verify_mpss_live.py must be strictly readonly!"
     assert 'VERIFY_SCHEMA = "nx789j.mpss.verify.v1"' in vtxt
-    assert "READONLY_ALLOWED_SYSCTLS" in vtxt
+    assert 'SERIES_SCHEMA = "nx789j.mpss.series.v1"' in vtxt
+    assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:

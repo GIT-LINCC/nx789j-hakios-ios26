@@ -14,10 +14,12 @@ Parses:
 Emits a strict RFC 8259 JSON verdict (`schema="nx789j.mpss.verify.v1"`).
 
 Modes:
-  --offline-fixture <all|healthy-resident|dark-soak|ssr-recovered|dsds-active|single-sim-skip|handover-fallback>
+  --offline-fixture <all|series-all|healthy-resident|dark-soak|ssr-recovered|dsds-active|single-sim-skip|handover-fallback>
   --stdin [--expect-profile PROFILE] [--m1-file PATH] [--m2-file PATH] [--efs-rc INT]
   --m2-file PATH [--m1-file PATH] [--efs-rc INT] [--expect-profile PROFILE]
-  --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE] [--timeout SEC]
+  --series-file PATH [--series-profile PROFILE] [--max-ssr-delta N]
+  --series-stdin [--series-profile PROFILE] [--max-ssr-delta N]
+  --com7 COM7 [--com7-series N --interval-ms MS] [--hot-py PATH] [--expect-profile PROFILE] [--timeout SEC]
 """
 from __future__ import annotations
 
@@ -26,10 +28,12 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 VERIFY_SCHEMA = "nx789j.mpss.verify.v1"
+SERIES_SCHEMA = "nx789j.mpss.series.v1"
 SSR_TOTAL_CAP = 16
 
 VALID_PROFILES = (
@@ -40,6 +44,13 @@ VALID_PROFILES = (
     "dsds-active",
     "single-sim-skip",
     "handover-fallback",
+)
+
+VALID_SERIES_PROFILES = (
+    "any",
+    "dark-wake-cycle",
+    "long-soak-dark",
+    "ssr-recovery-transition",
 )
 
 # Strictly whitelisted read-only sysctl names for --com7 mode (never pass a value argument!).
@@ -691,7 +702,535 @@ def run_com7_live(
     return verify_mpss_snapshot(m1_out, m2_out, efs_rc, expect_profile=expect_profile)
 
 
+def run_com7_series(
+    port: str,
+    count: int,
+    interval_ms: int,
+    hot_py_arg: str | None,
+    series_profile: str,
+    timeout_s: int,
+    max_ssr_delta: int = 1,
+    runner=subprocess.run,
+    sleeper=time.sleep,
+) -> dict[str, Any]:
+    """Read-only multi-sample soak capture over COM7 via whitelisted hot.py `sysctl`."""
+    if not (2 <= count <= 120):
+        raise ValueError(f"--com7-series count must be in 2..120 (got {count})")
+    if not (50 <= interval_ms <= 60000):
+        raise ValueError(f"--interval-ms must be in 50..60000 (got {interval_ms})")
+    hot_py = _find_hot_py(hot_py_arg)
+    samples: list[dict[str, Any]] = []
+    for idx in range(count):
+        m1_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_m1", timeout_s, runner=runner)
+        m2_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_m2", timeout_s, runner=runner)
+        efs_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner)
+        samples.append({
+            "m1": m1_out,
+            "m2": m2_out,
+            "efs_rc": parse_verify_efs(efs_out),
+            "ts_ms": idx * interval_ms,
+        })
+        if idx + 1 < count:
+            sleeper(interval_ms / 1000.0)
+    return verify_mpss_series(samples, series_profile=series_profile, max_ssr_delta=max_ssr_delta)
+
+
+def parse_mpss_series_stream(text: str) -> list[dict[str, Any]]:
+    """Parse multi-sample MPSS capture from JSON array, NDJSON, or `--- SAMPLE ---` delimited text."""
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Empty series input stream")
+
+    def normalize_obj(obj: Any, idx: int) -> dict[str, Any]:
+        if not isinstance(obj, dict):
+            raise ValueError(f"Series item #{idx} must be a JSON object")
+        m1 = obj.get("m1")
+        m2 = obj.get("m2")
+        efs_rc = obj.get("efs_rc")
+        if isinstance(efs_rc, str):
+            efs_rc = parse_verify_efs(efs_rc)
+        elif efs_rc is not None and (not isinstance(efs_rc, int) or isinstance(efs_rc, bool)):
+            raise ValueError(f"Series item #{idx} has invalid efs_rc={efs_rc!r}")
+        ts_ms = obj.get("ts_ms")
+        if ts_ms is not None and (not isinstance(ts_ms, int) or isinstance(ts_ms, bool)):
+            raise ValueError(f"Series item #{idx} has invalid ts_ms={ts_ms!r}")
+        return {"m1": m1, "m2": m2, "efs_rc": efs_rc, "ts_ms": ts_ms}
+
+    # Format 1: JSON array
+    if stripped.startswith("["):
+        arr = json.loads(stripped)
+        if not isinstance(arr, list):
+            raise ValueError("Expected JSON array for series input")
+        return [normalize_obj(item, i) for i, item in enumerate(arr)]
+
+    # Format 2: NDJSON (every non-empty line is a JSON object)
+    non_empty = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if non_empty and all(ln.startswith("{") and ln.endswith("}") for ln in non_empty):
+        return [normalize_obj(json.loads(ln), i) for i, ln in enumerate(non_empty)]
+
+    # Format 3: Delimited text blocks (`--- SAMPLE ---` or `=== SAMPLE ===`)
+    blocks = re.split(r"(?m)^\s*(?:---+|===+)\s*SAMPLE[^\n]*?(?:---+|===+)?\s*$", stripped)
+    samples: list[dict[str, Any]] = []
+    for blk in blocks:
+        b = blk.strip()
+        if not b:
+            continue
+        em1, em2, eefs = extract_mpss_stream(b)
+        if em1 is not None or em2 is not None:
+            samples.append({"m1": em1, "m2": em2, "efs_rc": eefs, "ts_ms": None})
+    if not samples:
+        raise ValueError("No valid MPSS samples found in series stream")
+    return samples
+
+
+def verify_mpss_series(
+    samples: list[dict[str, Any]],
+    series_profile: str = "any",
+    max_ssr_delta: int = 1,
+) -> dict[str, Any]:
+    """Validate multi-sample MPSS soak series invariants and return `nx789j.mpss.series.v1` JSON."""
+    checks: list[dict[str, Any]] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    add("series_min_samples", len(samples) >= 2, f"samples={len(samples)} (need >=2)")
+    if len(samples) < 2:
+        passed = sum(1 for c in checks if c["ok"])
+        return {
+            "schema": SERIES_SCHEMA,
+            "verdict": "FAIL",
+            "readonly": True,
+            "profile": series_profile,
+            "sample_count": len(samples),
+            "checks_passed": passed,
+            "checks_failed": len(checks) - passed,
+            "checks": checks,
+        }
+
+    frame_verdicts: list[dict[str, Any]] = []
+    parsed_m1: list[dict[str, Any] | None] = []
+    parsed_m2: list[dict[str, Any] | None] = []
+    efs_rcs: list[int | None] = []
+    ts_list: list[int | None] = []
+
+    for i, item in enumerate(samples):
+        m1_txt = item.get("m1")
+        m2_txt = item.get("m2")
+        efs_rc = item.get("efs_rc")
+        ts_list.append(item.get("ts_ms"))
+        fv = verify_mpss_snapshot(m1_txt, m2_txt, efs_rc, expect_profile="any")
+        frame_verdicts.append({
+            "index": i,
+            "verdict": fv["verdict"],
+            "checks_passed": fv["checks_passed"],
+            "checks_failed": fv["checks_failed"],
+        })
+        m1_d = None
+        m2_d = None
+        if m1_txt is not None:
+            try:
+                m1_d = parse_mpss_m1(m1_txt)
+            except Exception:
+                m1_d = None
+        if m2_txt is not None:
+            try:
+                m2_d = parse_mpss_m2(m2_txt)
+            except Exception:
+                m2_d = None
+        parsed_m1.append(m1_d)
+        parsed_m2.append(m2_d)
+        eff_efs = efs_rc if efs_rc is not None else (m1_d["efs"]["verify_rc"] if m1_d else None)
+        efs_rcs.append(eff_efs)
+
+    bad_frames = [f["index"] for f in frame_verdicts if f["verdict"] != "PASS"]
+    add("all_frames_valid", len(bad_frames) == 0,
+        f"all {len(samples)} frames PASS" if not bad_frames else f"failed frame indices: {bad_frames}")
+
+    # 1. Monotonic timestamps (if supplied) & M1 up_s
+    ts_errs: list[str] = []
+    prev_ts: int | None = None
+    for i, ts in enumerate(ts_list):
+        if ts is not None:
+            if prev_ts is not None and ts < prev_ts:
+                ts_errs.append(f"f{i}:{ts}<{prev_ts}")
+            prev_ts = ts
+    up_errs: list[str] = []
+    prev_up: int | None = None
+    for i, m1_d in enumerate(parsed_m1):
+        if m1_d is not None:
+            u = m1_d["up_s"]
+            if prev_up is not None and u < prev_up:
+                up_errs.append(f"f{i}:{u}<{prev_up}")
+            prev_up = u
+    add("monotonic_uptime_s", len(ts_errs) == 0 and len(up_errs) == 0,
+        "up_s/ts strictly non-decreasing" if not (ts_errs or up_errs) else f"ts={ts_errs} up_s={up_errs}")
+
+    # 2. Monotonic lifetime counters across frames
+    cnt_errs: list[str] = []
+    m1_keys = (
+        ("ssr", "crashes"), ("ssr", "total_restarts"), ("ssr", "healthy_resets"),
+        ("proxy", "drop_retries"), ("proxy", "ce0_brackets"),
+        ("tftp", "rrq"), ("tftp", "rrq_done"), ("tftp", "wrq"), ("tftp", "wrq_done"),
+        ("rmtfs", "opens"), ("rmtfs", "rd_ops"), ("rmtfs", "wr_ops"),
+    )
+    prev_m1: dict[str, Any] | None = None
+    for i, m1_d in enumerate(parsed_m1):
+        if m1_d is not None and prev_m1 is not None:
+            for sec, k in m1_keys:
+                if sec in m1_d and sec in prev_m1 and m1_d[sec][k] < prev_m1[sec][k]:
+                    cnt_errs.append(f"f{i}:m1.{sec}.{k}({m1_d[sec][k]}<{prev_m1[sec][k]})")
+        if m1_d is not None:
+            prev_m1 = m1_d
+
+    chk_mono_keys = (
+        "ssr_crashes", "ssr_total_restarts", "ssr_healthy_resets",
+        "proxy_drop_retries", "ce0_brackets",
+        "gl_reaps_reconn", "rmtfs_reaps", "tftp_stall_resets",
+    )
+    prev_chk: dict[str, Any] | None = None
+    for i, m2_d in enumerate(parsed_m2):
+        chk = m2_d["chk"] if m2_d is not None else None
+        if chk is not None and prev_chk is not None:
+            for k in chk_mono_keys:
+                if chk[k] < prev_chk[k]:
+                    cnt_errs.append(f"f{i}:chk.{k}({chk[k]}<{prev_chk[k]})")
+        if chk is not None:
+            prev_chk = chk
+    add("monotonic_lifecycle_counters", len(cnt_errs) == 0,
+        "all lifetime counters non-decreasing" if not cnt_errs else ", ".join(cnt_errs[:8]))
+
+    # 3. Sustained proxy_held == 0x0 across all frames
+    proxy_bad: list[str] = []
+    for i in range(len(samples)):
+        if parsed_m1[i] is not None and parsed_m1[i]["proxy"]["held_mask"] != 0:
+            proxy_bad.append(f"f{i}:m1=0x{parsed_m1[i]['proxy']['held_mask']:x}")
+        if parsed_m2[i] is not None and parsed_m2[i]["chk"]["proxy_held"] != 0:
+            proxy_bad.append(f"f{i}:m2=0x{parsed_m2[i]['chk']['proxy_held']:x}")
+    add("sustained_proxy_released", len(proxy_bad) == 0,
+        "proxy_held==0x0 across all frames" if not proxy_bad else ", ".join(proxy_bad))
+
+    # 4. Sustained SUB 1 quiesce stability (stays done, never reverts ims_en 0 -> 1)
+    sub1_bad: list[str] = []
+    prev_en_after: int | None = None
+    for i, m2_d in enumerate(parsed_m2):
+        if m2_d is None:
+            continue
+        chk = m2_d["chk"]
+        if chk["sub1_phase"] != "done" or (chk["sub1_en_after"] != 0 and chk["sub1_skipped"] != 1):
+            sub1_bad.append(f"f{i}:{chk['sub1_phase']}/{chk['sub1_en_after']}/sk{chk['sub1_skipped']}")
+        if prev_en_after == 0 and chk["sub1_en_after"] == 1:
+            sub1_bad.append(f"f{i}:ims_en_reverted_0->1")
+        prev_en_after = chk["sub1_en_after"]
+    add("sustained_sub1_stable", len(sub1_bad) == 0,
+        "SUB 1 quiesce stable across all frames" if not sub1_bad else ", ".join(sub1_bad))
+
+    # 5. Sustained EFS LUN 5 zero-write cleanliness
+    efs_bad = [f"f{i}:{rc}" for i, rc in enumerate(efs_rcs) if rc is not None and rc != 0]
+    add("sustained_efs_lun5_clean", len(efs_bad) == 0,
+        "efs_verify_rc==0 across all frames" if not efs_bad else ", ".join(efs_bad))
+
+    # 6. Zero leaked-buffer growth across all frames
+    leak_bad: list[str] = []
+    for i, m2_d in enumerate(parsed_m2):
+        if m2_d is None:
+            continue
+        chk = m2_d["chk"]
+        if chk["leak"] != 0 or chk["gl_rx_qlen"] != 0 or chk["gl_partial_cnt"] != 0 or chk["gl_stale_tx_cnt"] != 0 or chk["tftp_pend_err"] != 0:
+            leak_bad.append(f"f{i}:leak={chk['leak']}")
+    add("zero_leaked_buffer_growth", len(leak_bad) == 0,
+        "0 leaked buffers across all frames" if not leak_bad else ", ".join(leak_bad))
+
+    # 7. Zero SSR storm (bounded delta crashes & restarts, ce0 bracket parity on SSR)
+    valid_chks = [m["chk"] for m in parsed_m2 if m is not None]
+    valid_m1s = [m for m in parsed_m1 if m is not None]
+    if valid_chks:
+        ssr_c_delta = valid_chks[-1]["ssr_crashes"] - valid_chks[0]["ssr_crashes"]
+        ssr_tot_delta = valid_chks[-1]["ssr_total_restarts"] - valid_chks[0]["ssr_total_restarts"]
+        ce0_delta = valid_chks[-1]["ce0_brackets"] - valid_chks[0]["ce0_brackets"]
+        max_tot = valid_chks[-1]["ssr_total_restarts"]
+    elif valid_m1s:
+        ssr_c_delta = valid_m1s[-1]["ssr"]["crashes"] - valid_m1s[0]["ssr"]["crashes"]
+        ssr_tot_delta = valid_m1s[-1]["ssr"]["total_restarts"] - valid_m1s[0]["ssr"]["total_restarts"]
+        ce0_delta = valid_m1s[-1]["proxy"]["ce0_brackets"] - valid_m1s[0]["proxy"]["ce0_brackets"]
+        max_tot = valid_m1s[-1]["ssr"]["total_restarts"]
+    else:
+        ssr_c_delta = 0
+        ssr_tot_delta = 0
+        ce0_delta = 0
+        max_tot = 0
+
+    ssr_storm_ok = (
+        0 <= ssr_c_delta <= max_ssr_delta
+        and 0 <= ssr_tot_delta <= max_ssr_delta
+        and max_tot <= SSR_TOTAL_CAP
+        and (ssr_tot_delta == 0 or ce0_delta >= ssr_tot_delta)
+    )
+    add("zero_ssr_storm", ssr_storm_ok,
+        f"delta_c={ssr_c_delta} delta_tot={ssr_tot_delta} max_delta={max_ssr_delta} delta_ce0={ce0_delta} tot={max_tot}/{SSR_TOTAL_CAP}")
+
+    # 8. Optional series-profile assertions
+    if series_profile == "dark-wake-cycle" and valid_chks:
+        saw_dark = any(c["dark_backoff"] == 1 and c["ipa_dark_idle"] == 1 for c in valid_chks)
+        saw_wake = any(c["dark_backoff"] == 0 and c["ipa_dark_idle"] == 0 for c in valid_chks)
+        add("profile_dark_wake_cycle", saw_dark and saw_wake and ssr_c_delta == 0,
+            f"saw_dark={saw_dark} saw_wake={saw_wake} ssr_c_delta={ssr_c_delta}")
+    elif series_profile == "long-soak-dark" and valid_chks:
+        all_dark = all(c["dark_backoff"] == 1 and c["ipa_dark_idle"] == 1 for c in valid_chks)
+        up_adv = (len(valid_m1s) < 2) or (valid_m1s[-1]["up_s"] > valid_m1s[0]["up_s"])
+        add("profile_long_soak_dark", all_dark and up_adv and ssr_c_delta == 0,
+            f"all_dark={all_dark} up_adv={up_adv} ssr_c_delta={ssr_c_delta}")
+    elif series_profile == "ssr-recovery-transition" and valid_chks:
+        add("profile_ssr_recovery_transition",
+            ssr_tot_delta == 1 and ce0_delta >= 1 and valid_chks[-1]["ok"] == 1,
+            f"delta_tot={ssr_tot_delta} delta_ce0={ce0_delta} final_ok={valid_chks[-1]['ok']}")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
+        "readonly": True,
+        "profile": series_profile,
+        "sample_count": len(samples),
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "frames": frame_verdicts,
+        "deltas": {
+            "ssr_crashes": ssr_c_delta,
+            "ssr_total_restarts": ssr_tot_delta,
+            "ce0_brackets": ce0_delta,
+            "up_s": (valid_m1s[-1]["up_s"] - valid_m1s[0]["up_s"]) if len(valid_m1s) >= 2 else None,
+        },
+    }
+
+
+def _make_custom_frame(**overrides: Any) -> dict[str, Any]:
+    """Generate a single consistent (m1, m2, efs_rc, ts_ms) dict for series fixtures."""
+    cfg = {
+        "state": "running", "up_s": 100, "ts_ms": 0,
+        "ssr_c": 0, "ssr_r": 0, "ssr_max": 3, "ssr_tot": 0, "ssr_hr": 0,
+        "efs_rdy": 1, "efs_vrc": 0,
+        "proxy_held": 0, "ho": 1, "fb": 0, "dr": 0, "ce0": 0,
+        "sub1_long": "done", "sub1_short": "done", "sub1_b": 1, "sub1_a": 0, "sub1_sk": 0,
+        "dark": 0, "ipm": 0,
+        "glq": 0, "glf": 0, "glt": 0, "glr": 0,
+        "rmt_open": 0, "rmt_reaps": 0,
+        "tftp_act": 0, "tftp_perr": 0, "tftp_rst": 0,
+        "crash": "clean",
+    }
+    cfg.update(overrides)
+    leak = cfg["glq"] + cfg["glf"] + cfg["glt"] + cfg["tftp_perr"]
+    chk_ok = 1 if (cfg["proxy_held"] == 0 and cfg["sub1_short"] == "done" and leak == 0) else 0
+    m1 = (
+        f"hw.nx789j_mpss_m1: state={cfg['state']} keep=1 up_s={cfg['up_s']} "
+        f"ssr(c={cfg['ssr_c']},r={cfg['ssr_r']}/{cfg['ssr_max']},tot={cfg['ssr_tot']},hr={cfg['ssr_hr']}) "
+        f"efs(rdy={cfg['efs_rdy']},vrc={cfg['efs_vrc']}) "
+        f"proxy(held=0x{cfg['proxy_held']:x},ho={cfg['ho']},fb={cfg['fb']},dr={cfg['dr']},ce0b={cfg['ce0']}) "
+        "dms(op=0/ONLINE,tr=1,p=4,off=0x0,hwr=0) "
+        "tftp(rrq=18/18,wrq=2/2,err=0,rej=0,req=0,tx=131072B,rx=4096B) "
+        "dhms(u=23552/28576K,s=4,q=7,a=4,f=0) "
+        "rmtfs(o=4,a=4,r=64/262144B,w=8/32768B,e=0) "
+        "ssreq(rx=0,pr=0) servreg(reg=1,i=1,a=1,st=0x7fffffff) "
+        "ims(st=done,en=1->0,v=1->1,reg=2->0,r=0) "
+        f"sub1(st={cfg['sub1_long']},en={cfg['sub1_b']}->{cfg['sub1_a']},sk={cfg['sub1_sk']}) "
+        f"crash={cfg['crash']}"
+    )
+    m2 = (
+        "hw.nx789j_mpss_m2: active=1 prov_en=0 dms_on=0/0/-1 bb=1 "
+        "uim(ok=1,fmt=ext,cards=2,st=1,err=0,val=1,busy=0,gw=0x0000/0x0100,usim=1,app_st=4,pin=disabled,prov=deny_disabled,att=0,rc=-1/-1,ind=2) "
+        "nas(ok=1,reg=1/registered,cs=1,ps=1,rat=NR5G-NSA,plmn=460-00,oper=CMCC,srv=g0/w0/l2/n2,dom=3,endc=1/0,lte=-93/-9/-0.5,nr=-88/-11/18.4,rx=4/4/4) "
+        f"chk(ok={chk_ok},proxy=0x{cfg['proxy_held']:x}/ho{cfg['ho']}/fb{cfg['fb']}/r{cfg['dr']}/ce0={cfg['ce0']},"
+        f"sub1={cfg['sub1_short']}/{cfg['sub1_b']}->{cfg['sub1_a']}/sk{cfg['sub1_sk']},"
+        f"ssr={cfg['ssr_c']}/{cfg['ssr_tot']}/hr{cfg['ssr_hr']},"
+        f"dark={cfg['dark']}/ipm{cfg['ipm']},"
+        f"leak={leak}/glq{cfg['glq']}/glf{cfg['glf']}/glt{cfg['glt']}/glr{cfg['glr']}/"
+        f"rmt{cfg['rmt_open']}/{cfg['rmt_reaps']}/"
+        f"tftp{cfg['tftp_act']}/{cfg['tftp_perr']}/{cfg['tftp_rst']})"
+    )
+    return {"m1": m1, "m2": m2, "efs_rc": int(cfg["efs_vrc"]), "ts_ms": int(cfg["ts_ms"])}
+
+
+def _make_series_fixture(profile: str) -> list[dict[str, Any]]:
+    if profile == "dark-wake-cycle":
+        return [
+            _make_custom_frame(up_s=120, ts_ms=0, dark=0, ipm=0),
+            _make_custom_frame(up_s=420, ts_ms=300000, dark=1, ipm=1),
+            _make_custom_frame(up_s=1020, ts_ms=900000, dark=1, ipm=1, glr=1, rmt_reaps=1, tftp_rst=1),
+            _make_custom_frame(up_s=1080, ts_ms=960000, dark=0, ipm=0, glr=1, rmt_reaps=1, tftp_rst=1),
+            _make_custom_frame(up_s=1680, ts_ms=1560000, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1),
+        ]
+    if profile == "long-soak-dark":
+        return [
+            _make_custom_frame(up_s=600, ts_ms=0, dark=1, ipm=1),
+            _make_custom_frame(up_s=1800, ts_ms=1200000, dark=1, ipm=1, rmt_reaps=1),
+            _make_custom_frame(up_s=3000, ts_ms=2400000, dark=1, ipm=1, glr=1, rmt_reaps=2),
+            _make_custom_frame(up_s=4200, ts_ms=3600000, dark=1, ipm=1, glr=1, rmt_reaps=2, tftp_rst=1),
+        ]
+    if profile == "ssr-recovery-transition":
+        return [
+            _make_custom_frame(up_s=200, ts_ms=0, dark=0, ipm=0, ssr_c=0, ssr_r=0, ssr_tot=0, ssr_hr=0, ce0=0),
+            _make_custom_frame(up_s=500, ts_ms=300000, dark=1, ipm=1, ssr_c=0, ssr_r=0, ssr_tot=0, ssr_hr=0, ce0=0),
+            _make_custom_frame(up_s=520, ts_ms=320000, dark=0, ipm=0, ssr_c=1, ssr_r=1, ssr_tot=1, ssr_hr=0, dr=1, ce0=1, crash="recovered_fatal"),
+            _make_custom_frame(up_s=900, ts_ms=700000, dark=1, ipm=1, ssr_c=1, ssr_r=0, ssr_tot=1, ssr_hr=1, dr=1, ce0=1, crash="recovered_fatal"),
+        ]
+    raise ValueError(f"Unknown series fixture profile: {profile}")
+
+
+def run_offline_series_suite() -> dict[str, Any]:
+    series_results: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+
+    for prof in ("dark-wake-cycle", "long-soak-dark", "ssr-recovery-transition"):
+        frames = _make_series_fixture(prof)
+        # Round-trip through delimited text AND NDJSON parsers to validate both wire encodings
+        ndjson = "\n".join(json.dumps(f, separators=(",", ":")) for f in frames) + "\n"
+        parsed = parse_mpss_series_stream(ndjson)
+        res = verify_mpss_series(parsed, series_profile=prof)
+        series_results[prof] = {
+            "verdict": res["verdict"],
+            "sample_count": res["sample_count"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+        }
+        total_passed += res["checks_passed"]
+        total_failed += res["checks_failed"]
+        if res["verdict"] != "PASS":
+            all_ok = False
+
+    # Delimited `--- SAMPLE ---` parser + mock `--com7-series 3 --interval-ms 200` readonly capture
+    mock_frames = _make_series_fixture("dark-wake-cycle")[:3]
+    delim_txt = "\n--- SAMPLE ---\n".join(
+        f"{f['m1']}\n{f['m2']}\nhw.nx789j_mpss_verify_efs: {f['efs_rc']}" for f in mock_frames
+    )
+    delim_res = verify_mpss_series(parse_mpss_series_stream(delim_txt), series_profile="dark-wake-cycle")
+    series_results["delimited-text-roundtrip"] = {
+        "verdict": delim_res["verdict"],
+        "sample_count": delim_res["sample_count"],
+        "checks_passed": delim_res["checks_passed"],
+        "checks_failed": delim_res["checks_failed"],
+    }
+    total_passed += delim_res["checks_passed"]
+    total_failed += delim_res["checks_failed"]
+    if delim_res["verdict"] != "PASS":
+        all_ok = False
+
+    call_idx = 0
+    mock_cmds: list[list[str]] = []
+    sleeps: list[float] = []
+
+    def series_mock_runner(argv: list[str], **_kwargs: Any) -> Any:
+        nonlocal call_idx
+        mock_cmds.append(argv)
+        frame = mock_frames[call_idx // 3]
+        call_idx += 1
+        name = argv[-1]
+        if name == "hw.nx789j_mpss_m1":
+            out = "status=0: " + _strip_sysctl_prefix(frame["m1"], name)
+        elif name == "hw.nx789j_mpss_m2":
+            out = "status=0: " + _strip_sysctl_prefix(frame["m2"], name)
+        elif name == "hw.nx789j_mpss_verify_efs":
+            out = f"status=0: {frame['efs_rc']}"
+        else:
+            raise AssertionError(f"Unexpected sysctl: {name}")
+        return subprocess.CompletedProcess(argv, 0, stdout=out + "\n", stderr="")
+
+    com7_s_res = run_com7_series(
+        "COM7", 3, 200, str(Path(__file__).resolve()), "dark-wake-cycle", 5,
+        runner=series_mock_runner, sleeper=lambda sec: sleeps.append(sec),
+    )
+    com7_s_ok = (
+        com7_s_res["verdict"] == "PASS"
+        and len(mock_cmds) == 9
+        and len(sleeps) == 2
+        and all(abs(s - 0.2) < 1e-6 for s in sleeps)
+        and all(len(c) == 6 and c[4] == "sysctl" and c[5] in READONLY_ALLOWED_SYSCTLS for c in mock_cmds)
+    )
+    series_results["com7-series-mock-readonly"] = {
+        "verdict": "PASS" if com7_s_ok else "FAIL",
+        "sample_count": com7_s_res["sample_count"],
+        "checks_passed": com7_s_res["checks_passed"] + (1 if com7_s_ok else 0),
+        "checks_failed": com7_s_res["checks_failed"] + (0 if com7_s_ok else 1),
+    }
+    total_passed += series_results["com7-series-mock-readonly"]["checks_passed"]
+    total_failed += series_results["com7-series-mock-readonly"]["checks_failed"]
+    if not com7_s_ok:
+        all_ok = False
+
+    # 7 Negative series tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
+    neg_cases: list[tuple[str, list[dict[str, Any]], str]] = [
+        (
+            "tamper_series_uptime_regression",
+            [_make_custom_frame(up_s=420, ts_ms=0), _make_custom_frame(up_s=300, ts_ms=1000)],
+            "any",
+        ),
+        (
+            "tamper_series_counter_regression",
+            [_make_custom_frame(up_s=100, glr=2, tftp_rst=2), _make_custom_frame(up_s=200, glr=1, tftp_rst=1)],
+            "any",
+        ),
+        (
+            "tamper_series_proxy_relapse",
+            [_make_custom_frame(up_s=100, dark=1, ipm=1), _make_custom_frame(up_s=200, dark=0, ipm=0, proxy_held=3)],
+            "dark-wake-cycle",
+        ),
+        (
+            "tamper_series_sub1_regression",
+            [
+                _make_custom_frame(up_s=100, sub1_long="done", sub1_short="done", sub1_b=1, sub1_a=0),
+                _make_custom_frame(up_s=200, sub1_long="imss_bind", sub1_short="bind", sub1_b=-1, sub1_a=-1),
+            ],
+            "any",
+        ),
+        (
+            "tamper_series_leak_growth",
+            [_make_custom_frame(up_s=100, glf=0, tftp_perr=0), _make_custom_frame(up_s=200, glf=1, tftp_perr=1)],
+            "any",
+        ),
+        (
+            "tamper_series_ssr_storm",
+            [
+                _make_custom_frame(up_s=100, ssr_c=0, ssr_r=0, ssr_tot=0, ce0=0),
+                _make_custom_frame(up_s=120, ssr_c=1, ssr_r=1, ssr_tot=1, ce0=1),
+                _make_custom_frame(up_s=140, ssr_c=3, ssr_r=3, ssr_tot=3, ce0=3),
+            ],
+            "any",
+        ),
+        (
+            "tamper_series_efs_corrupted_midrun",
+            [_make_custom_frame(up_s=100, efs_vrc=0), _make_custom_frame(up_s=200, efs_vrc=-5)],
+            "any",
+        ),
+    ]
+    neg_results: dict[str, str] = {}
+    for name, frames, prof in neg_cases:
+        r = verify_mpss_series(frames, series_profile=prof)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": SERIES_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-series-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "series": series_results,
+        "negative_guards": neg_results,
+    }
+
+
 def run_offline_suite(fixture: str) -> dict[str, Any]:
+    if fixture == "series-all":
+        return run_offline_series_suite()
     if fixture != "all":
         m1, m2, efs_rc = _make_fixture(fixture)
         return verify_mpss_snapshot(m1, m2, efs_rc, expect_profile=fixture)
@@ -845,6 +1384,13 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         total_failed += 1
         all_ok = False
 
+    series_suite = run_offline_series_suite()
+    total_passed += series_suite["checks_passed"]
+    total_failed += series_suite["checks_failed"]
+    if series_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(series_suite["negative_guards"])
+
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
@@ -853,38 +1399,56 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "checks_passed": total_passed,
         "checks_failed": total_failed,
         "profiles": results,
+        "series": series_suite["series"],
         "negative_guards": neg_results,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-8).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-9).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "healthy-resident", "dark-soak", "ssr-recovered", "dsds-active", "single-sim-skip", "handover-fallback"),
+        choices=("all", "series-all", "healthy-resident", "dark-soak", "ssr-recovered", "dsds-active", "single-sim-skip", "handover-fallback"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read hw.nx789j_mpss_{m1,m2,verify_efs} capture from stdin.")
     src.add_argument("--m2-file", help="Path to captured hw.nx789j_mpss_m2 output file.")
+    src.add_argument("--series-file", metavar="PATH", help="Path to multi-sample JSON/NDJSON/delimited MPSS capture.")
+    src.add_argument("--series-stdin", action="store_true", help="Read multi-sample MPSS soak series from stdin.")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
     ap.add_argument("--m1-file", help="Optional path to captured hw.nx789j_mpss_m1 output file.")
     ap.add_argument("--efs-rc", type=int, help="Optional integer output of hw.nx789j_mpss_verify_efs (0=CLEAN).")
+    ap.add_argument("--com7-series", type=int, metavar="N", help="When used with --com7, collect N readonly soak samples (2..120).")
+    ap.add_argument("--interval-ms", type=int, default=1000, help="Delay between --com7-series samples in ms (50..60000).")
     ap.add_argument("--hot-py", help="Explicit path to scripts/host/hot.py (for --com7 mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
         default="any",
-        help="Expected operational profile to enforce.",
+        help="Expected single-sample operational profile to enforce.",
     )
+    ap.add_argument(
+        "--series-profile",
+        choices=VALID_SERIES_PROFILES,
+        default="any",
+        help="Expected multi-sample soak profile to enforce.",
+    )
+    ap.add_argument("--max-ssr-delta", type=int, default=1, help="Max allowed new SSR crashes/restarts across a soak series.")
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     args = ap.parse_args(argv)
 
     try:
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
+        elif args.series_file:
+            samples = parse_mpss_series_stream(Path(args.series_file).read_text(encoding="utf-8"))
+            verdict = verify_mpss_series(samples, series_profile=args.series_profile, max_ssr_delta=args.max_ssr_delta)
+        elif args.series_stdin:
+            samples = parse_mpss_series_stream(sys.stdin.read())
+            verdict = verify_mpss_series(samples, series_profile=args.series_profile, max_ssr_delta=args.max_ssr_delta)
         elif args.stdin:
             em1, em2, eefs = extract_mpss_stream(sys.stdin.read())
             m1_txt = Path(args.m1_file).read_text(encoding="utf-8").strip() if args.m1_file else em1
@@ -894,11 +1458,16 @@ def main(argv: list[str] | None = None) -> int:
             m2_txt = Path(args.m2_file).read_text(encoding="utf-8").strip()
             m1_txt = Path(args.m1_file).read_text(encoding="utf-8").strip() if args.m1_file else None
             verdict = verify_mpss_snapshot(m1_txt, m2_txt, args.efs_rc, expect_profile=args.expect_profile)
+        elif args.com7_series is not None:
+            verdict = run_com7_series(
+                args.com7, args.com7_series, args.interval_ms, args.hot_py,
+                args.series_profile, args.timeout, max_ssr_delta=args.max_ssr_delta,
+            )
         else:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
         verdict = {
-            "schema": VERIFY_SCHEMA,
+            "schema": SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA,
             "verdict": "FAIL",
             "readonly": True,
             "error": str(exc),
