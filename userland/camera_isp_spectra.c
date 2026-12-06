@@ -3360,6 +3360,334 @@ sp_m4_breaker_record(uint32_t *consec_fails, bool *tripped, uint32_t threshold, 
 	return newly_tripped;
 }
 
+/* ---- v56 M3+M4 Multi-Frame Fusion Auto-Routing & HDR Bracket State Machine (Host-Testable) ---- */
+
+sp_m3_force_mode_t
+sp_m3_parse_force_mode(const char *s)
+{
+	if (s == NULL || s[0] == '\0') {
+		return SP_M3_FORCE_AUTO;
+	}
+	if (s[0] == '0' || strcmp(s, "off") == 0 || strcmp(s, "OFF") == 0 || strcmp(s, "none") == 0) {
+		return SP_M3_FORCE_OFF;
+	}
+	if (strcmp(s, "mfnr") == 0 || strcmp(s, "MFNR") == 0 || strcmp(s, "night") == 0) {
+		return SP_M3_FORCE_MFNR;
+	}
+	if (strcmp(s, "hdr") == 0 || strcmp(s, "HDR") == 0 || strcmp(s, "dghdr") == 0) {
+		return SP_M3_FORCE_HDR;
+	}
+	return SP_M3_FORCE_AUTO;
+}
+
+float
+sp_m3_bhist_highlight_clip_pct(const uint32_t *bhist_y, uint32_t num_bins)
+{
+	if (bhist_y == NULL || num_bins < 32u) {
+		return 0.0f;
+	}
+	/* Top 1.56% of 10-bit linear range (16 of 1024 bins, i.e. >= 1008 DN) detects true specular /
+	 * sky highlight clipping without false-triggering on bright well-exposed diffuse whites. */
+	uint32_t top_bins = num_bins / 64u;
+	if (top_bins < 2u) {
+		top_bins = 2u;
+	}
+	uint64_t total = 0ULL;
+	uint64_t top = 0ULL;
+	const uint32_t split = num_bins - top_bins;
+	for (uint32_t i = 0u; i < num_bins; i++) {
+		total += (uint64_t)bhist_y[i];
+		if (i >= split) {
+			top += (uint64_t)bhist_y[i];
+		}
+	}
+	if (total == 0ULL) {
+		return 0.0f;
+	}
+	return (float)(100.0 * (double)top / (double)total);
+}
+
+float
+sp_m3_calc_short_exposure(uint32_t base_lines, uint32_t base_gain, uint32_t gain_unity,
+    float target_ratio, uint32_t *short_lines_out, uint32_t *short_gain_out)
+{
+	if (short_lines_out != NULL) *short_lines_out = base_lines;
+	if (short_gain_out != NULL) *short_gain_out = base_gain;
+	if (base_lines < 4u || base_gain == 0u) {
+		return 1.0f;
+	}
+	float ratio = (isfinite(target_ratio) && target_ratio > 1.0f) ? target_ratio : 4.0f;
+	if (ratio < 1.5f) ratio = 1.5f;
+	if (ratio > 8.0f) ratio = 8.0f;
+
+	uint32_t s_gain = base_gain;
+	uint32_t s_lines = base_lines;
+	float rem = ratio;
+
+	/* Drop analog gain toward 1x first so short bracket enjoys lower read/shot noise. */
+	if (gain_unity > 0u && base_gain > gain_unity) {
+		float gain_ratio = (float)base_gain / (float)gain_unity;
+		float g_drop = (gain_ratio < rem) ? gain_ratio : rem;
+		uint32_t ng = (uint32_t)lroundf((float)base_gain / g_drop);
+		if (ng < gain_unity) ng = gain_unity;
+		if (ng > base_gain) ng = base_gain;
+		s_gain = ng;
+		float g_actual = (float)base_gain / (float)s_gain;
+		if (g_actual > 1.0f) {
+			rem = ratio / g_actual;
+		}
+	}
+	if (rem > 1.02f) {
+		uint32_t nl = (uint32_t)lroundf((float)base_lines / rem);
+		if (nl < 4u) nl = 4u;
+		if (nl > base_lines) nl = base_lines;
+		s_lines = nl;
+	}
+	if (short_lines_out != NULL) *short_lines_out = s_lines;
+	if (short_gain_out != NULL) *short_gain_out = s_gain;
+	double base_ev = (double)base_lines * (double)base_gain;
+	double short_ev = (double)s_lines * (double)s_gain;
+	return (short_ev > 0.0) ? (float)(base_ev / short_ev) : 1.0f;
+}
+
+void
+sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->mode = SP_M3_STILL_NONE;
+	out->target_hdr_ratio = 1.0f;
+	if (in == NULL) {
+		return;
+	}
+	if (!in->m3_mf_enabled || in->m3_breaker_tripped ||
+	    in->force_mode == SP_M3_FORCE_OFF ||
+	    !in->m4_enabled || in->m4_breaker_tripped ||
+	    in->is_flash || in->is_redeye) {
+		return;
+	}
+	/* M3+M4 multi-frame targets native 1x OV50E40 4096x3072 RGGB (M4 Dual-ICP is native 1x;
+	 * >1.01x digital zoom stays on legacy SPG4 MFNR up to 2.55x, and UW sid=3 stays on 1F M4). */
+	if (in->sensor_id != 1u ||
+	    in->width != 4096u || in->height != 3072u || in->stride != 5120u ||
+	    (in->bayer & 3u) != 0u || in->turned || in->rotate_deg != 0 ||
+	    (isfinite(in->zoom) && in->zoom > 1.01f)) {
+		return;
+	}
+
+	uint32_t sl = 0u, sg = 0u;
+	float max_ratio = (in->gain > 0u && in->gain_unity > 0u)
+	    ? sp_m3_calc_short_exposure(in->exposure_lines, in->gain, in->gain_unity, 4.0f, &sl, &sg)
+	    : ((in->exposure_lines >= REDWOOD_M3_MF_DEFAULT_MIN_HDR_LINES) ? 4.0f : 1.0f);
+	const bool hdr_headroom_ok = (max_ratio >= 1.80f);
+
+	if (in->force_mode == SP_M3_FORCE_HDR && hdr_headroom_ok) {
+		out->mode = SP_M3_STILL_HDR_DGHDR_M4;
+		out->target_normal = REDWOOD_M3_MF_HDR_NORMAL_FRAMES;
+		out->target_short = REDWOOD_M3_MF_HDR_SHORT_FRAMES;
+		out->total_frames = out->target_normal + out->target_short;
+		out->target_hdr_ratio = 4.0f;
+		return;
+	}
+	if (in->force_mode == SP_M3_FORCE_MFNR || in->force_mode == SP_M3_FORCE_HDR) {
+		out->mode = SP_M3_STILL_MFNR_M4;
+		out->target_normal = in->is_night ? 8u : 5u;
+		out->target_short = 0u;
+		out->total_frames = out->target_normal;
+		out->target_hdr_ratio = 1.0f;
+		return;
+	}
+
+	const float max_iso = (isfinite(in->max_m4_1f_iso) && in->max_m4_1f_iso > 0.0f)
+	    ? in->max_m4_1f_iso : REDWOOD_M4_DEFAULT_MAX_ISO;
+	const float adrc_thr = (isfinite(in->hdr_adrc_thresh) && in->hdr_adrc_thresh > 1.0f)
+	    ? in->hdr_adrc_thresh : REDWOOD_M3_MF_DEFAULT_HDR_ADRC;
+	const float clip_thr = (isfinite(in->hdr_clip_thresh) && in->hdr_clip_thresh > 0.0f)
+	    ? in->hdr_clip_thresh : REDWOOD_M3_MF_DEFAULT_HDR_CLIP_PCT;
+
+	const bool hdr_scene = in->m3_hdr_enabled && hdr_headroom_ok &&
+	    ((isfinite(in->adrc_gain) && in->adrc_gain >= adrc_thr) ||
+	     (isfinite(in->hl_clip_pct) && in->hl_clip_pct >= clip_thr));
+	const bool lowlight_scene = in->is_night ||
+	    (isfinite(in->eff_iso) && in->eff_iso > max_iso);
+
+	if (in->is_night && hdr_scene) {
+		/* High-contrast Night scene (neon signs + dark streets): 4N Night MFNR + 2S DeghostHDR. */
+		out->mode = SP_M3_STILL_HDR_DGHDR_M4;
+		out->target_normal = REDWOOD_M3_MF_HDR_NORMAL_FRAMES;
+		out->target_short = REDWOOD_M3_MF_HDR_SHORT_FRAMES;
+		out->total_frames = out->target_normal + out->target_short;
+		out->target_hdr_ratio = 4.0f;
+		return;
+	}
+	if (lowlight_scene) {
+		/* Low-light (5F) or Night (8F) MFNR -> M3 Stock OpenCL -> M4 Dual-ICP OFE+IPE680. */
+		out->mode = SP_M3_STILL_MFNR_M4;
+		out->target_normal = in->is_night ? 8u : 5u;
+		out->target_short = 0u;
+		out->total_frames = out->target_normal;
+		out->target_hdr_ratio = 1.0f;
+		return;
+	}
+	if (hdr_scene) {
+		/* Bright / backlit high-contrast scene: 4N+2S DeghostHDR -> M4 Dual-ICP. */
+		out->mode = SP_M3_STILL_HDR_DGHDR_M4;
+		out->target_normal = REDWOOD_M3_MF_HDR_NORMAL_FRAMES;
+		out->target_short = REDWOOD_M3_MF_HDR_SHORT_FRAMES;
+		out->total_frames = out->target_normal + out->target_short;
+		out->target_hdr_ratio = 4.0f;
+		return;
+	}
+	/* Normal well-lit low-contrast scene: keep ultra-fast ~74ms 1F M4 Dynamic Stock OFE+IPE680! */
+}
+
+static void
+sp_m3_fill_frame_meta(sp_m3_frame_meta_t *m, uint32_t lines, uint32_t gain, uint32_t gain_unity,
+    uint32_t line_ns, float digital_gain, uint32_t is_short)
+{
+	float sg = (gain_unity > 0u && gain > 0u) ? ((float)gain / (float)gain_unity) : 1.0f;
+	float dg = (isfinite(digital_gain) && digital_gain >= 1.0f) ? digital_gain : 1.0f;
+	m->exp_time_ns = (uint64_t)lines * (uint64_t)line_ns;
+	m->sensor_gain = sg;
+	m->digital_gain = dg;
+	int32_t iso = (int32_t)lroundf(100.0f * sg * dg);
+	m->iso = (iso > 0) ? iso : 100;
+	m->is_short = is_short;
+}
+
+bool
+sp_m3_hdr_bracket_begin(sp_m3_hdr_bracket_state_t *st, uint32_t target_normal, uint32_t target_short,
+    uint32_t base_lines, uint32_t base_gain, uint32_t base_vts, uint32_t gain_unity, uint32_t line_ns,
+    float digital_gain, float target_ratio)
+{
+	if (st == NULL || target_normal < 1u || target_normal > SPG4_MAX_RAW_FRAMES ||
+	    target_short < 1u || target_short > 2u ||
+	    target_normal + target_short > SPG4_MAX_RAW_FRAMES ||
+	    base_lines < 4u || base_gain == 0u) {
+		return false;
+	}
+	uint32_t sl = 0u, sg = 0u;
+	float expected_ratio = sp_m3_calc_short_exposure(base_lines, base_gain, gain_unity,
+	    target_ratio, &sl, &sg);
+	if (expected_ratio < 1.80f) {
+		return false;
+	}
+	memset(st, 0, sizeof(*st));
+	st->active = true;
+	st->target_normal = target_normal;
+	st->target_short = target_short;
+	st->normal_have = 1u; /* Anchor normal frame 0 is already captured at shutter */
+	st->short_have = 0u;
+	st->base_lines = base_lines;
+	st->base_gain = base_gain;
+	st->base_vts = base_vts;
+	st->gain_unity = gain_unity;
+	st->line_ns = line_ns;
+	st->short_lines = sl;
+	st->short_gain = sg;
+	st->base_ev = (double)base_lines * (double)base_gain;
+	st->measured_hdr_ratio = expected_ratio;
+	sp_m3_fill_frame_meta(&st->normal_metas[0], base_lines, base_gain, gain_unity,
+	    line_ns, digital_gain, 0u);
+	return true;
+}
+
+uint32_t
+sp_m3_hdr_bracket_step(sp_m3_hdr_bracket_state_t *st, uint32_t cur_lines, uint32_t cur_gain,
+    uint32_t cur_line_ns, float digital_gain, uint32_t *store_slot_out)
+{
+	if (store_slot_out != NULL) *store_slot_out = 0u;
+	if (st == NULL || !st->active) {
+		return SP_M3_BRK_NONE;
+	}
+	const uint32_t lns = (cur_line_ns > 0u) ? cur_line_ns : st->line_ns;
+	const double cur_ev = (double)cur_lines * (double)cur_gain;
+	const double ratio_to_base = (st->base_ev > 0.0) ? (cur_ev / st->base_ev) : 1.0;
+
+	/* Trigger short exposure command after 2nd normal frame (or earlier if target_normal<=2)
+	 * so the 2-frame OV50E40 pipeline latency overlaps normal frames #3 & #4 cleanly. */
+	const uint32_t send_trigger_n = (st->target_normal >= 3u) ? 2u : 1u;
+	uint32_t act = SP_M3_BRK_NONE;
+
+	if (ratio_to_base <= 0.55 && st->short_cmd_sent) {
+		/* Verified short-exposure frame echoed by sensor hardware! */
+		if (st->short_have < st->target_short) {
+			uint32_t sslot = st->short_have;
+			sp_m3_fill_frame_meta(&st->short_metas[sslot], cur_lines, cur_gain,
+			    st->gain_unity, lns, digital_gain, 1u);
+			if (cur_ev > 0.0 && st->base_ev > 0.0) {
+				float mr = (float)(st->base_ev / cur_ev);
+				if (st->short_have == 0u) {
+					st->measured_hdr_ratio = mr;
+				} else {
+					st->measured_hdr_ratio = 0.5f * (st->measured_hdr_ratio + mr);
+				}
+			}
+			st->short_have++;
+			if (store_slot_out != NULL) *store_slot_out = sslot;
+			act |= SP_M3_BRK_STORE_SHORT;
+		}
+		if (st->short_have >= st->target_short) {
+			st->active = false;
+			if (st->need_restore_exp) {
+				st->need_restore_exp = false;
+				act |= SP_M3_BRK_RESTORE_BASE_EXP;
+			}
+			act |= SP_M3_BRK_COMPLETE;
+		}
+		return act;
+	}
+
+	if (ratio_to_base >= 0.70 && st->normal_have < st->target_normal && st->short_have == 0u) {
+		/* Normal-exposure frame still needed for the N-frame base stack. */
+		uint32_t nslot = st->normal_have;
+		sp_m3_fill_frame_meta(&st->normal_metas[nslot], cur_lines, cur_gain,
+		    st->gain_unity, lns, digital_gain, 0u);
+		st->normal_have++;
+		if (store_slot_out != NULL) *store_slot_out = nslot;
+		act |= SP_M3_BRK_STORE_NORMAL;
+		if (!st->short_cmd_sent && st->normal_have >= send_trigger_n) {
+			st->short_cmd_sent = true;
+			st->need_restore_exp = true;
+			act |= SP_M3_BRK_SEND_SHORT_EXP;
+		}
+		return act;
+	}
+
+	/* Otherwise: exposure transition frame or normal frame arriving while waiting for -2EV echo. */
+	act |= SP_M3_BRK_SKIP_TRANSITION;
+	if (!st->short_cmd_sent) {
+		st->short_cmd_sent = true;
+		st->need_restore_exp = true;
+		act |= SP_M3_BRK_SEND_SHORT_EXP;
+	}
+	st->wait_frames++;
+	if (st->wait_frames >= REDWOOD_M3_MF_HDR_WAIT_MAX_FRAMES) {
+		/* Bounded wait expired: cleanly finish with captured frames (downgrades to MFNR if short==0). */
+		st->active = false;
+		if (st->need_restore_exp) {
+			st->need_restore_exp = false;
+			act |= SP_M3_BRK_RESTORE_BASE_EXP;
+		}
+		act |= SP_M3_BRK_COMPLETE;
+	}
+	return act;
+}
+
+bool
+sp_m3_hdr_bracket_abort(sp_m3_hdr_bracket_state_t *st)
+{
+	if (st == NULL) {
+		return false;
+	}
+	bool need_restore = st->active && st->need_restore_exp;
+	st->active = false;
+	st->need_restore_exp = false;
+	return need_restore;
+}
+
 /* ---- Live iOS /dev/redwood-spectra Execution Engine ----------------------------------------- */
 
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
@@ -3527,6 +3855,91 @@ sp_m4_force_all(void)
 {
 	const char *env = getenv("REDWOOD_M4_FORCE_ALL");
 	return (env != NULL && env[0] != '\0' && env[0] != '0');
+}
+
+bool
+isp_spectra_m3_mf_enabled(void)
+{
+	if (!isp_spectra_m4_enabled()) {
+		return false;
+	}
+	/* Instant zero-reboot kill-switch file: `touch /private/var/tmp/redwood_m3_mf_off` */
+	struct stat off_st;
+	if (stat("/private/var/tmp/redwood_m3_mf_off", &off_st) == 0) {
+		return false;
+	}
+	const char *env = getenv("REDWOOD_CAM_M3_MF");
+	if (env != NULL && env[0] != '\0') {
+		return (env[0] != '0');
+	}
+	int kfd = open("/private/var/tmp/redwood_m3_mf", O_RDONLY);
+	if (kfd >= 0) {
+		char b[8] = { 0 };
+		ssize_t n = read(kfd, b, sizeof(b) - 1);
+		close(kfd);
+		return (n <= 0 || b[0] != '0');
+	}
+	/* Default ON whenever M4 Stock assets + 15-TU cam3ad op=10 are enabled (fail-closed if M4 off). */
+	return true;
+}
+
+bool
+isp_spectra_m3_hdr_enabled(void)
+{
+	if (!isp_spectra_m3_mf_enabled()) {
+		return false;
+	}
+	struct stat off_st;
+	if (stat("/private/var/tmp/redwood_m3_hdr_off", &off_st) == 0) {
+		return false;
+	}
+	const char *env = getenv("REDWOOD_CAM_M3_HDR");
+	if (env != NULL && env[0] != '\0') {
+		return (env[0] != '0');
+	}
+	return true;
+}
+
+static sp_m3_force_mode_t
+sp_m3_read_force_mode(void)
+{
+	const char *env = getenv("REDWOOD_CAM_M3_MF_FORCE");
+	if (env != NULL && env[0] != '\0') {
+		return sp_m3_parse_force_mode(env);
+	}
+	int kfd = open("/private/var/tmp/redwood_m3_mf_force", O_RDONLY);
+	if (kfd >= 0) {
+		char b[24] = { 0 };
+		ssize_t n = read(kfd, b, sizeof(b) - 1);
+		close(kfd);
+		if (n > 0) {
+			while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r' || b[n - 1] == ' ')) {
+				b[--n] = '\0';
+			}
+			return sp_m3_parse_force_mode(b);
+		}
+	}
+	return SP_M3_FORCE_AUTO;
+}
+
+static bool
+sp_m3_prefer_stock_so_engine(void)
+{
+	const char *env = getenv("REDWOOD_CAM_M3_MF_ENGINE");
+	if (env != NULL && (strcmp(env, "stock") == 0 || strcmp(env, "auto") == 0)) {
+		return true;
+	}
+	int kfd = open("/private/var/tmp/redwood_m3_mf_engine", O_RDONLY);
+	if (kfd >= 0) {
+		char b[16] = { 0 };
+		ssize_t n = read(kfd, b, sizeof(b) - 1);
+		close(kfd);
+		if (n >= 4 && (strncmp(b, "stock", 5) == 0 || strncmp(b, "auto", 4) == 0)) {
+			return true;
+		}
+	}
+	/* Default: deterministic 32-kernel Stock OpenCL C engine (0 GPU-delegate risk & -20 MiB RSS). */
+	return false;
 }
 
 bool
@@ -4210,7 +4623,69 @@ static bool g_m4_still_active = false;
 static uint32_t g_m4_consec_fails = 0u;
 static bool g_m4_breaker_tripped = false;
 static bool g_m4_uw_tuning_missing = false;
+static uint32_t g_m3_mf_consec_fails = 0u;
+static bool g_m3_mf_breaker_tripped = false;
 static uint64_t g_swreg_seq = 0ULL;
+
+void
+isp_spectra_plan_m3_still_route(const struct isp *isp, const struct redwood_camera_frame *f,
+    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye,
+    sp_m3_route_decision_t *dec_out)
+{
+	if (dec_out == NULL) {
+		return;
+	}
+	memset(dec_out, 0, sizeof(*dec_out));
+	dec_out->mode = SP_M3_STILL_NONE;
+	dec_out->target_hdr_ratio = 1.0f;
+	if (isp == NULL || f == NULL) {
+		return;
+	}
+	const bool m4_on = isp_spectra_m4_enabled();
+	const bool m3_on = isp_spectra_m3_mf_enabled();
+	if (!m4_on || !m3_on) {
+		return;
+	}
+	pthread_mutex_lock(&g_swreg_lock);
+	const bool m4_brk = g_m4_breaker_tripped;
+	const bool m3_brk = g_m3_mf_breaker_tripped;
+	pthread_mutex_unlock(&g_swreg_lock);
+
+	float sensor_gain = (f->gain_unity > 0u && f->gain > 0u)
+	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float raw_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	float clamp_drc = (raw_drc > 1.80f) ? 1.80f : raw_drc;
+	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, clamp_drc);
+
+	sp_m3_route_input_t rin;
+	memset(&rin, 0, sizeof(rin));
+	rin.sensor_id          = f->sensor;
+	rin.width              = f->width;
+	rin.height             = f->height;
+	rin.stride             = f->stride;
+	rin.bayer              = f->bayer & 3u;
+	rin.turned             = isp->turned;
+	rin.rotate_deg         = isp->rotate_deg;
+	rin.zoom               = isp->zoom;
+	rin.eff_iso            = eff_iso;
+	rin.max_m4_1f_iso      = sp_m4_max_iso();
+	rin.adrc_gain          = raw_drc;
+	rin.hl_clip_pct        = isfinite(hl_clip_pct) ? hl_clip_pct : 0.0f;
+	rin.exposure_lines     = f->exposure_lines;
+	rin.gain               = f->gain;
+	rin.gain_unity         = f->gain_unity;
+	rin.is_night           = is_night;
+	rin.is_flash           = is_flash;
+	rin.is_redeye          = is_redeye;
+	rin.m4_enabled         = m4_on;
+	rin.m4_breaker_tripped = m4_brk;
+	rin.m3_mf_enabled      = m3_on;
+	rin.m3_hdr_enabled     = isp_spectra_m3_hdr_enabled();
+	rin.m3_breaker_tripped = m3_brk;
+	rin.force_mode         = sp_m3_read_force_mode();
+	sp_m3_decide_still_route(&rin, dec_out);
+}
 
 bool
 isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_camera_frame *f,
@@ -4391,6 +4866,200 @@ sp_render_still_m4_via_cam3ad(const struct isp *isp, const struct redwood_camera
 	    (double)resp.total_us / 1000.0,
 	    resp.used_lux, resp.used_cct, resp.used_gain, resp.used_drc,
 	    resp.used_wb_r, resp.used_wb_b, resp.live_hw_bufs, resp.rss_kb);
+	return true;
+}
+
+bool
+isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
+    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out)
+{
+	const uint32_t total_frames = num_normal + num_short;
+	if (isp == NULL || f == NULL || raw_frames == NULL || y == NULL || uv == NULL ||
+	    num_normal < 1u || num_short > CAM3AD_M3_MAX_SHORT_FRAMES ||
+	    total_frames < 1u || total_frames > CAM3AD_M3_MAX_TOTAL_FRAMES) {
+		return false;
+	}
+	if (!isp_spectra_m3_mf_enabled()) {
+		return false;
+	}
+	if (f->sensor != 1u || f->width != 4096u || f->height != 3072u ||
+	    f->stride != 5120u || (f->bayer & 3u) != 0u) {
+		return false;
+	}
+	if (isp->turned || isp->rotate_deg != 0 || (isfinite(isp->zoom) && isp->zoom > 1.01f)) {
+		return false;
+	}
+	if (width < 2048u || height < 1536u || width > 4096u || height > 3072u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < width || uv_stride < width) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < total_frames; i++) {
+		if (raw_frames[i] == NULL) {
+			return false;
+		}
+	}
+
+	pthread_mutex_lock(&g_swreg_lock);
+	const bool m3_brk = g_m3_mf_breaker_tripped || g_m4_breaker_tripped;
+	pthread_mutex_unlock(&g_swreg_lock);
+	if (m3_brk) {
+		return false;
+	}
+
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	uint64_t t0 = mach_absolute_time();
+
+	/* Guarantee exclusive /dev/redwood-spectra ownership: release any legacy SPG handle first. */
+	pthread_mutex_lock(&g_sp.lock);
+	if (g_sp.hw_mode != SP_MODE_NONE || g_sp.fd >= 0) {
+		redwood_camera_say("spectra-m3: releasing legacy SPG handle (mode=%d) before M3+M4 handoff",
+		    (int)g_sp.hw_mode);
+		sp_teardown_hw_locked();
+	}
+	pthread_mutex_unlock(&g_sp.lock);
+
+	const uint32_t raw_bytes = f->stride * f->height;
+	float sensor_gain = (f->gain_unity > 0u && f->gain > 0u)
+	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+	float dig = (isp->digital >= 1.0f && isfinite(isp->digital)) ? isp->digital : 1.0f;
+	float r_g = (isp->wb[0] > 0.25f && isfinite(isp->wb[0])) ? isp->wb[0] : 0.0f;
+	float g_g = (isp->wb[1] > 0.25f && isfinite(isp->wb[1])) ? isp->wb[1] : 1.0f;
+	float b_g = (isp->wb[2] > 0.25f && isfinite(isp->wb[2])) ? isp->wb[2] : 0.0f;
+
+	cam3ad_m3_mf_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.camera_id       = 0u; /* Stock XML camera_id=0 => OV50E40 Wide (sensor_id=1) */
+	req.route           = (uint32_t)CAM3AD_M3_ROUTE_AUTO;
+	req.width           = f->width;
+	req.height          = f->height;
+	req.stride          = f->stride;
+	req.bayer           = f->bayer & 3u;
+	req.black_level     = (f->black > 0u) ? f->black : 64u;
+	req.white_level     = 1023u;
+	req.num_normal      = num_normal;
+	req.num_short       = num_short;
+	req.total_shm_bytes = total_frames * raw_bytes;
+	if (is_night) {
+		req.flags |= CAM3AD_M3_MF_F_NIGHT_MODE;
+	}
+	if (isp->flash_lit || isp->flash_on) {
+		req.flags |= CAM3AD_M3_MF_F_FLASH_ON;
+		req.led_sensitivity = (isp->led_sensitivity > 0.01f && isfinite(isp->led_sensitivity))
+		    ? isp->led_sensitivity : 1.0f;
+	}
+	if (!sp_m3_prefer_stock_so_engine()) {
+		req.flags |= CAM3AD_M3_MF_F_OCL_KERNEL_ONLY;
+	}
+	if (r_g > 0.25f && b_g > 0.25f) {
+		req.wb_r = r_g / g_g;
+		req.wb_g = 1.0f;
+		req.wb_b = b_g / g_g;
+	}
+	req.adrc_gain  = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
+	req.hdr_gain   = (num_short > 0u && isfinite(hdr_gain) && hdr_gain > 1.0f) ? hdr_gain : 1.0f;
+	req.zoom_ratio = (isfinite(isp->zoom) && isp->zoom >= 1.0f) ? isp->zoom : 1.0f;
+
+	for (uint32_t i = 0u; i < total_frames; i++) {
+		cam3ad_m3_mf_frame_slot_t *sl = &req.slots[i];
+		sl->shm_offset  = i * raw_bytes;
+		sl->byte_length = raw_bytes;
+		if (frame_metas != NULL) {
+			sl->exp_time_ns  = frame_metas[i].exp_time_ns;
+			sl->sensor_gain  = frame_metas[i].sensor_gain;
+			sl->digital_gain = (frame_metas[i].digital_gain >= 1.0f) ? frame_metas[i].digital_gain : 1.0f;
+			sl->iso          = (frame_metas[i].iso > 0) ? frame_metas[i].iso : 100;
+			sl->is_short     = (i >= num_normal) ? 1u : frame_metas[i].is_short;
+		} else {
+			sl->exp_time_ns  = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+			sl->sensor_gain  = sensor_gain;
+			sl->digital_gain = dig;
+			int32_t iso = (int32_t)lroundf(100.0f * sensor_gain * dig);
+			sl->iso          = (iso > 0) ? iso : 100;
+			sl->is_short     = (i >= num_normal) ? 1u : 0u;
+		}
+	}
+
+	cam3ad_m3_mf_resp_t resp;
+	memset(&resp, 0, sizeof(resp));
+	const uint8_t *nv12_ptr = NULL;
+
+	pthread_mutex_lock(&g_swreg_lock);
+	if (!g_swreg_cli_inited) {
+		cam3ad_client_init(&g_swreg_cli);
+		g_swreg_cli_inited = true;
+	}
+	req.frame_id = ++g_swreg_seq;
+	bool ok = cam3ad_client_render_still_mf_m4shm(&g_swreg_cli, &req, raw_frames, total_frames,
+	    &resp, &nv12_ptr);
+	if (ok && nv12_ptr != NULL &&
+	    resp.out_width >= width && resp.out_height >= height) {
+		g_m4_still_active = ((resp.resp_flags & CAM3AD_M3_RESP_F_USED_M4_ICP) != 0u);
+		uint32_t src_stride = (resp.out_stride >= resp.out_width) ? resp.out_stride : resp.out_width;
+		uint32_t src_slice  = resp.out_height;
+		if (src_stride > 0u && resp.out_bytes >= src_stride * src_slice * 3u / 2u) {
+			uint32_t inferred_slice = (resp.out_bytes * 2u) / (3u * src_stride);
+			if (inferred_slice >= resp.out_height &&
+			    inferred_slice <= resp.out_height + 128u &&
+			    (size_t)src_stride * (size_t)inferred_slice * 3u / 2u == (size_t)resp.out_bytes) {
+				src_slice = inferred_slice;
+			}
+		}
+		uint32_t uv_off = src_stride * src_slice;
+		size_t need_bytes = (size_t)uv_off + (size_t)src_stride * (size_t)(src_slice / 2u);
+		if (need_bytes <= (size_t)resp.out_bytes) {
+			if (resp.out_format == 0x04u) {
+				spg3_copy_nv21_to_nv12_crop(nv12_ptr, resp.out_width, resp.out_height,
+				    src_stride, uv_off, y, y_stride, uv, uv_stride, width, height, video_range);
+			} else {
+				spg3_copy_nv12_to_nv12_crop(nv12_ptr, resp.out_width, resp.out_height,
+				    src_stride, uv_off, y, y_stride, uv, uv_stride, width, height, video_range);
+			}
+		} else {
+			ok = false;
+		}
+	} else {
+		g_m4_still_active = false;
+		ok = false;
+	}
+
+	bool newly_tripped = false;
+	uint32_t fails_after = 0u;
+	if (ok) {
+		(void)sp_m4_breaker_record(&g_m3_mf_consec_fails, &g_m3_mf_breaker_tripped,
+		    REDWOOD_M3_MF_DEFAULT_FAIL_THRESH, true);
+	} else {
+		newly_tripped = sp_m4_breaker_record(&g_m3_mf_consec_fails, &g_m3_mf_breaker_tripped,
+		    REDWOOD_M3_MF_DEFAULT_FAIL_THRESH, false);
+		fails_after = g_m3_mf_consec_fails;
+	}
+	pthread_mutex_unlock(&g_swreg_lock);
+
+	if (!ok) {
+		redwood_camera_say("spectra-m3: op=10 MF fusion failed (N=%u+%u status=%d route=%u fails=%u%s); falling back to legacy SPG4/HDR/1F",
+		    num_normal, num_short, resp.status, resp.route_used,
+		    fails_after, newly_tripped ? " M3_BREAKER_TRIPPED" : "");
+		return false;
+	}
+
+	double total_ms = (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6;
+	if (spectra_ms_out != NULL) {
+		*spectra_ms_out = total_ms;
+	}
+	redwood_camera_say("spectra-m3: M3+M4 fusion OK route=%u N=%u+%u (used=%u+%u) %ux%u in %.1f ms "
+	    "(m3=%.1fms m4=%.1fms ipc=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB flags=%#x)",
+	    resp.route_used, num_normal, num_short, resp.normal_used, resp.short_used,
+	    width, height, total_ms,
+	    (double)(resp.m3_unpack_us + resp.m3_algo_us + resp.m3_pack_us) / 1000.0,
+	    (double)resp.m4_isp_us / 1000.0, (double)resp.total_us / 1000.0,
+	    resp.m3_snr_gain_db, resp.m3_hl_recovery_pct, resp.m3_ghost_reject_pct,
+	    resp.m3_svm_peak_kb, resp.peak_rss_kb, resp.predicted_peak_mb, resp.resp_flags);
 	return true;
 }
 
@@ -5181,6 +5850,8 @@ isp_spectra_shutdown(void)
 	g_m4_consec_fails = 0u;
 	g_m4_breaker_tripped = false;
 	g_m4_uw_tuning_missing = false;
+	g_m3_mf_consec_fails = 0u;
+	g_m3_mf_breaker_tripped = false;
 	if (g_swreg_cli_inited) {
 		cam3ad_client_close(&g_swreg_cli);
 		g_swreg_cli_inited = false;

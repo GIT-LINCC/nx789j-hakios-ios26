@@ -2483,8 +2483,7 @@ static bool     m3_m4_cb_is_warm(void *u) { return ((cam3ad_state_t *)u)->m4_rt.
 static int      m3_m4_cb_park_warm(void *u)
 {
 	cam3ad_state_t *st = (cam3ad_state_t *)u;
-	cam3ad_m4_live_shutdown(&st->m4_rt, st->csl_shim, &st->ofehwl, &st->ipehwl, NULL, NULL);
-	release_m4_shm(st);
+	cam3ad_m4_teardown_all(st, NULL, NULL);
 	return 0;
 }
 static void     m3_m4_cb_release_shm(void *u) { release_m3_mf_shm((cam3ad_state_t *)u); }
@@ -2496,7 +2495,25 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
     uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt)
 {
 	cam3ad_state_t *st = (cam3ad_state_t *)u;
-	if (st == NULL || st->csl_shim == NULL || st->tdm == NULL) return -30;
+	if (st == NULL || st->csl_shim == NULL) return -30;
+
+	/* Map M3 XML camera_id (0=OV50E40 Wide, 2=OV50D40 UW) -> runtime sensor_id (1=Wide, 3=UW). */
+	const uint32_t sid = (orig_req->camera_id == 2u) ? 3u : 1u;
+	void *use_tdm = (sid == 1u)
+	    ? st->tdm
+	    : (cam3ad_ensure_sensor_tuning(st, sid) ? st->sensor_tuning[sid].tdm : NULL);
+	if (use_tdm == NULL) return -30;
+
+	/* Lazily (re-)map st->m4_shm AFTER M3 has freed all multi-frame RAW16 buffers & parked M4:
+	 * prevents dangling pointer SIGSEGV when park_m4_warm() unmaps st->m4_shm before M3! */
+	uint8_t *dst_ptr = nv12_out;
+	uint32_t dst_cap = nv12_cap;
+	if (dst_ptr == NULL) {
+		if (ensure_m4_shm(st) != 0) return -32;
+		dst_ptr = st->m4_shm;
+		dst_cap = CAM3AD_M4_SHM_BYTES;
+	}
+
 	cam3ad_m4_shot_params_t sp;
 	memset(&sp, 0, sizeof(sp));
 	sp.frame_id        = orig_req->frame_id;
@@ -2506,6 +2523,8 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	sp.stride          = orig_req->stride;
 	sp.out_format      = ((orig_req->flags & CAM3AD_M3_MF_F_NV21_OUT) != 0u)
 	    ? CAM3AD_CAMX_FMT_NV21 : CAM3AD_CAMX_FMT_NV12;
+	sp.sensor_id       = sid;
+	sp.bayer_order     = orig_req->bayer & 3u;
 	sp.sensor_gain     = hoff->eff_sensor_gain;
 	sp.digital_gain    = hoff->eff_digital_gain;
 	sp.drc_gain        = hoff->eff_drc_gain;
@@ -2517,9 +2536,25 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	sp.flash_on        = (orig_req->flags & CAM3AD_M3_MF_F_FLASH_ON) != 0u;
 	sp.led_sensitivity = orig_req->led_sensitivity;
 
+	if (cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
+	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
+		if (st->m4_tintless_buf == NULL) {
+			st->m4_tintless_buf = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*st->m4_tintless_buf));
+		}
+		if (st->m4_tintless_buf != NULL) {
+			uint64_t tl_hash = cam3ad_m2_pack_tintless_stats_from_bg(
+			    (const cam3ad_m2_bg_cell_in_t *)(const void *)st->last_bg_grid,
+			    16384u, st->m4_tintless_buf);
+			if (tl_hash != 0ULL) {
+				sp.p_tintless_stats = st->m4_tintless_buf;
+				sp.tintless_hash    = tl_hash;
+			}
+		}
+	}
+
 	cam3ad_m4_live_3a_t l3a;
 	memset(&l3a, 0, sizeof(l3a));
-	l3a.valid          = st->has_live_3a;
+	l3a.valid          = st->has_live_3a && (st->active_sensor_id == sid);
 	l3a.exp_time_ns    = st->last_aec_exp_ns;
 	l3a.gain           = st->last_aec_gain;
 	l3a.digital_gain   = (st->last_digital_gain >= 1.0f) ? st->last_digital_gain : 1.0f;
@@ -2535,10 +2570,16 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 
 	cam3ad_m4_shot_result_t sr;
 	int rc = cam3ad_m4_live_render_still(&st->m4_rt, &st->elf, st->csl_shim,
-	    &st->ofehwl, &st->ipehwl, &st->hwliq, st->tdm, st->lib_dir,
-	    &sp, &l3a, fused_raw10, fused_raw10_bytes, nv12_out, nv12_cap,
+	    &st->ofehwl, &st->ipehwl, &st->hwliq, use_tdm, st->lib_dir,
+	    &sp, &l3a, fused_raw10, fused_raw10_bytes, dst_ptr, dst_cap,
 	    st->verbose, false, &sr);
-	if (rc != 0 || !sr.ok) return (rc != 0) ? rc : -31;
+	if (rc != 0 || !sr.ok) {
+		if (!st->m4_rt.active) {
+			cam3ad_m4_teardown_all(st, NULL, NULL);
+		}
+		return (rc != 0) ? rc : -31;
+	}
+	st->m4_last_activity_us = mono_us();
 	*out_bytes = sr.out_bytes;
 	*out_stride = sr.out_stride;
 	*out_fmt = sr.out_format;
@@ -2568,11 +2609,6 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) { resp->status = -2; return; }
 
 	const bool skip_m4 = (req->flags & CAM3AD_M3_MF_F_SKIP_M4_ISP) != 0u;
-	if (!skip_m4 && ensure_m4_shm(st) != 0) {
-		release_m3_mf_shm(st);
-		resp->status = -3;
-		return;
-	}
 
 	cam3ad_m3_m4_fusion_ops_t ops;
 	memset(&ops, 0, sizeof(ops));
@@ -2584,7 +2620,9 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	ops.stock_mfnr_ctx = st->mfnr_ctx.initialized ? (void *)&st->mfnr_ctx : NULL;
 	ops.render_m4_still = m3_m4_cb_render_still;
 
-	uint8_t *out_dst = skip_m4 ? NULL : st->m4_shm;
+	/* When !skip_m4, pass NULL out_dst so m3_m4_cb_render_still maps st->m4_shm lazily AFTER M3
+	 * frees all RAW16 frames (zero dangling pointer after park_m4_warm & saves 20 MiB at M3 peak). */
+	uint8_t *out_dst = NULL;
 	uint32_t out_cap = skip_m4 ? (req->stride * req->height) : CAM3AD_M4_SHM_BYTES;
 	uint8_t *raw_tmp = NULL;
 	if (skip_m4) {
@@ -2611,6 +2649,16 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		free(raw_tmp);
 	}
 	if (resp->status == 0) st->frames_m3_mf++;
+	fprintf(stderr,
+	    "cam3ad: M3_MF_STILL route=%u N=%u+%u status=%d flags=%#x m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
+	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB\n",
+	    resp->route_used, resp->normal_used, resp->short_used, resp->status, resp->resp_flags,
+	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
+	    (double)resp->m3_unpack_us / 1000.0, (double)resp->m3_algo_us / 1000.0,
+	    (double)resp->m3_pack_us / 1000.0, (double)resp->m4_isp_us / 1000.0,
+	    (double)resp->total_us / 1000.0, resp->m3_snr_gain_db, resp->m3_hl_recovery_pct,
+	    resp->m3_ghost_reject_pct, resp->m3_svm_peak_kb, resp->peak_rss_kb, resp->predicted_peak_mb);
+	fflush(stderr);
 }
 
 static void

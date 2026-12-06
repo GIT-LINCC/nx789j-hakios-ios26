@@ -1735,7 +1735,8 @@ cam3ad_m3_m4_execute_multiframe(
     uint8_t *out_buf, uint32_t out_cap,
     cam3ad_m3_mf_resp_t *resp_out)
 {
-	if (req == NULL || mf_shm_base == NULL || out_buf == NULL || resp_out == NULL) {
+	const bool skip_m4_check = (req != NULL) && ((req->flags & CAM3AD_M3_MF_F_SKIP_M4_ISP) != 0u);
+	if (req == NULL || mf_shm_base == NULL || resp_out == NULL || (skip_m4_check && out_buf == NULL)) {
 		return -1;
 	}
 	memset(resp_out, 0, sizeof(*resp_out));

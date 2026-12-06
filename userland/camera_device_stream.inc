@@ -446,10 +446,20 @@ stream_apply_udc_dehaze(const struct isp *isp, const struct redwood_camera_frame
 	isp_apply_udc_dehaze_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
 }
 
+struct still_m3_mf_desc {
+	sp_m3_still_mode_t        mode;
+	uint32_t                  num_normal;
+	uint32_t                  num_short;
+	float                     hdr_gain;
+	bool                      is_night;
+	const sp_m3_frame_meta_t *metas;
+};
+
 static void
 render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t width, uint32_t height,
     const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, bool still,
-    int color_space, const uint8_t *const *burst_raws, uint32_t burst_count)
+    int color_space, const uint8_t *const *burst_raws, uint32_t burst_count,
+    const struct still_m3_mf_desc *m3_desc)
 {
 	enum isp_hdr_mode hdr_mode = hdr_mode_for_color_space(color_space, pf);
 	bool direct_p010 = (!still && (pf == PF_X420 || pf == PF_XF20));
@@ -507,7 +517,24 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 		if (job.still) {
-			if (burst_raws != NULL && burst_count >= 5u) {
+			if (m3_desc != NULL && m3_desc->mode != SP_M3_STILL_NONE &&
+			    burst_raws != NULL && m3_desc->num_normal >= 1u &&
+			    burst_count == m3_desc->num_normal + m3_desc->num_short) {
+				used_mfnr = isp_spectra_render_still_m3_mf_nv12(isp, f, burst_raws,
+				    m3_desc->num_normal, m3_desc->num_short, m3_desc->metas,
+				    m3_desc->hdr_gain, m3_desc->is_night,
+				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
+				used_spectra = used_mfnr;
+				if (!used_spectra && m3_desc->num_short > 0u) {
+					/* M3 DeghostHDR failed: fall back to Phase N4 Bayer dual-exp HDR (normal0+short0)
+					 * instead of feeding mismatched short frames into equal-exposure SPG4 MFNR. */
+					used_spectra = isp_spectra_render_still_hdr_nv12(isp, f,
+					    burst_raws[0], burst_raws[m3_desc->num_normal], m3_desc->hdr_gain,
+					    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
+				}
+			}
+			if (!used_spectra && burst_raws != NULL && burst_count >= 5u &&
+			    (m3_desc == NULL || m3_desc->num_short == 0u)) {
 				used_mfnr = isp_spectra_render_still_mfnr_nv12(isp, f, burst_raws, burst_count,
 				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				used_spectra = used_mfnr;
@@ -855,7 +882,7 @@ deliver_ex(struct stream *s, struct output *out, const struct isp *isp, const st
 		}
 	}
 	if (!reused) {
-		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, color_space, NULL, 0u);
+		render_picture(out, pb, pf, width, height, isp, f, raw, is_still, color_space, NULL, 0u, NULL);
 	}
 	if (!is_still && (is_nv12_8 || is_p010) && save_out != NULL && save_out->pb == NULL) {
 		save_out->pb = CVPixelBufferRetain(pb);
@@ -968,9 +995,16 @@ struct still_job {
 	int             slot_idx;
 	CMTime          pts;
 	uint64_t        enqueued;
-	uint8_t        *burst_buf;       /* extra (burst_count-1) RAW10 frames for MFNR; NULL for 1F */
+	uint8_t        *burst_buf;       /* extra (burst_count-1) RAW10 frames for MFNR/HDR; NULL for 1F */
 	uint32_t        burst_raw_bytes; /* bytes per RAW10 frame */
-	uint32_t        burst_count;     /* 5 for MFNR, 1 for 1F */
+	uint32_t        burst_count;     /* total frames: 5/8 MFNR, 4N+2S DeghostHDR, or 1 for 1F */
+	sp_m3_still_mode_t m3_mf_mode;   /* v56 M3+M4 route (NONE = legacy SPG4/1F) */
+	uint32_t        burst_normal_count;
+	uint32_t        burst_short_count;
+	uint32_t        burst_short_base_off; /* frame-slot offset in burst_buf for short[0] */
+	float           burst_hdr_gain;
+	bool            burst_night_mode;
+	sp_m3_frame_meta_t burst_metas[SPG4_MAX_RAW_FRAMES];
 	bool            save_dng;        /* Phase M3: also write standard DNG 1.4 / ProRAW file */
 };
 
@@ -1058,7 +1092,26 @@ still_run(void *context)
 		    j->burst_count > 1u ? j->burst_count : 1u);
 		const uint8_t *burst_ptrs[SPG4_MAX_RAW_FRAMES] = { raw };
 		uint32_t bcnt = 0u;
-		if (j->burst_count >= 5u && j->burst_count <= SPG4_MAX_RAW_FRAMES &&
+		struct still_m3_mf_desc m3_desc;
+		memset(&m3_desc, 0, sizeof(m3_desc));
+		if (j->m3_mf_mode != SP_M3_STILL_NONE && j->burst_buf != NULL && j->burst_raw_bytes > 0u &&
+		    j->burst_normal_count >= 1u &&
+		    j->burst_normal_count + j->burst_short_count <= SPG4_MAX_RAW_FRAMES) {
+			for (uint32_t bi = 1u; bi < j->burst_normal_count; bi++) {
+				burst_ptrs[bi] = j->burst_buf + (size_t)(bi - 1u) * j->burst_raw_bytes;
+			}
+			for (uint32_t si = 0u; si < j->burst_short_count; si++) {
+				burst_ptrs[j->burst_normal_count + si] =
+				    j->burst_buf + (size_t)(j->burst_short_base_off + si) * j->burst_raw_bytes;
+			}
+			bcnt = j->burst_normal_count + j->burst_short_count;
+			m3_desc.mode       = j->m3_mf_mode;
+			m3_desc.num_normal = j->burst_normal_count;
+			m3_desc.num_short  = j->burst_short_count;
+			m3_desc.hdr_gain   = j->burst_hdr_gain;
+			m3_desc.is_night   = j->burst_night_mode;
+			m3_desc.metas      = j->burst_metas;
+		} else if (j->burst_count >= 5u && j->burst_count <= SPG4_MAX_RAW_FRAMES &&
 		    j->burst_buf != NULL && j->burst_raw_bytes > 0u) {
 			for (uint32_t bi = 1u; bi < j->burst_count; bi++) {
 				burst_ptrs[bi] = j->burst_buf + (size_t)(bi - 1u) * j->burst_raw_bytes;
@@ -1066,7 +1119,8 @@ still_run(void *context)
 			bcnt = j->burst_count;
 		}
 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true, 0,
-		    bcnt >= 5u ? burst_ptrs : NULL, bcnt);
+		    bcnt >= 2u ? burst_ptrs : NULL, bcnt,
+		    (m3_desc.mode != SP_M3_STILL_NONE && bcnt >= 2u) ? &m3_desc : NULL);
 		if (j->save_dng && j->frame_bytes > f->header_bytes) {
 			struct cam_dng_params dp;
 			memset(&dp, 0, sizeof(dp));
@@ -3136,12 +3190,16 @@ worker(void *context)
 	mach_timebase_info_data_t tb;
 	uint64_t got = 0, pace_from = 0, longest = 0, work = 0, rendering = 0;
 	uint32_t pace_frames = 0, skipped = 0, last_sequence = 0;
-	/* Zero-idle-RAM 5F (normal) / 8F (Night) burst RAW10 collection state for Titan 980 hardware MFNR */
+	/* Zero-idle-RAM 5F/8F MFNR & 4N+2S DeghostHDR burst RAW10 collection state (v56 M3+M4 + SPG4 fallback) */
 	struct still_job *burst_jobs[OUTPUTS];
 	unsigned burst_job_count = 0u;
 	unsigned burst_have = 0u;
 	unsigned burst_target = 5u;
 	uint32_t burst_raw_bytes = 0u;
+	sp_m3_still_mode_t burst_m3_mode = SP_M3_STILL_NONE;
+	sp_m3_hdr_bracket_state_t hdr_brk;
+	memset(&hdr_brk, 0, sizeof(hdr_brk));
+	float last_bhist_clip_pct = 0.0f;
 	uint32_t cam3ad_failed_sensor = ~0u;
 	bool live_photo_on = rigging_switch_on("REDWOOD_LIVE_PHOTO", "/private/var/tmp/redwood_live_photo");
 	cam3ad_step_3a_resp_t last_aec_log;
@@ -3192,11 +3250,20 @@ worker(void *context)
 				cam_warm_save(s->camera->sensor, active_mode, &last_warm_frame, &isp,
 				    lux, cct, &af, auto_fps.lowlight_30fps);
 			}
+			if (sp_m3_hdr_bracket_abort(&hdr_brk)) {
+				struct redwood_camera_command rc_exp = { 0 };
+				rc_exp.command = REDWOOD_CAMERA_EXPOSURE;
+				rc_exp.a = hdr_brk.base_lines;
+				rc_exp.b = hdr_brk.base_gain;
+				rc_exp.c = hdr_brk.base_vts;
+				(void)write(device, &rc_exp, sizeof(rc_exp));
+			}
 			for (unsigned bk = 0u; bk < burst_job_count; bk++) {
 				still_free(burst_jobs[bk]);
 			}
 			burst_job_count = 0u;
 			burst_have = 0u;
+			burst_m3_mode = SP_M3_STILL_NONE;
 			if (s->still_queue != NULL) {
 				dispatch_sync(s->still_queue, ^{});
 			}
@@ -3516,6 +3583,7 @@ worker(void *context)
 					cam3ad_extract_awbbg_bhist_raw10(raw, f->width, f->height, f->stride, f->bayer, f->black,
 					    bg_grid, bhist_y);
 				}
+				last_bhist_clip_pct = sp_m3_bhist_highlight_clip_pct(bhist_y, CAM3AD_BHIST_BINS);
 				if (skip_legacy_measure) {
 					fill_isp_stats_from_bg(bg_grid, &st);
 				}
@@ -4059,15 +4127,26 @@ worker(void *context)
 			s->still_wait_frames = 0u;
 			s->still_af_retried = false;
 		}
-		bool prefer_m4_still = (s->stills_wanted > 0 && !hold_still) &&
+		sp_m3_route_decision_t m3_dec;
+		memset(&m3_dec, 0, sizeof(m3_dec));
+		if (!in_mfnr_burst && s->stills_wanted > 0 && !hold_still) {
+			isp_spectra_plan_m3_still_route(&isp, f, last_bhist_clip_pct,
+			    s->still_night_wanted, s->flash_lit || isp.flash_on,
+			    s->still_redeye_wanted, &m3_dec);
+		}
+		bool want_m3_burst = (m3_dec.mode != SP_M3_STILL_NONE);
+		bool prefer_m4_still = !want_m3_burst && (s->stills_wanted > 0 && !hold_still) &&
 		    isp_spectra_should_prefer_m4_still(&isp, f, s->still_night_wanted,
 		        s->flash_lit || isp.flash_on);
-		bool want_mfnr_burst = !in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
+		bool want_mfnr_burst = want_m3_burst ||
+		    (!in_mfnr_burst && s->stills_wanted > 0 && !hold_still &&
 		    !prefer_m4_still && !s->still_redeye_wanted && !s->flash_lit &&
 		    f->sensor == 1u && f->width == 4096u && f->height == 3072u && f->stride == 5120u &&
 		    (f->bayer & 3u) == 0u && !isp.turned && isp.rotate_deg == 0 && isp.zoom <= 2.55f &&
-		    isp_spectra_mfnr_available();
-		if (want_mfnr_burst) {
+		    isp_spectra_mfnr_available());
+		if (want_m3_burst) {
+			burst_target = m3_dec.total_frames;
+		} else if (want_mfnr_burst) {
 			burst_target = s->still_night_wanted ? 8u : 5u;
 		}
 		bool gave_still = false;
@@ -4107,6 +4186,22 @@ worker(void *context)
 						j->burst_buf = bbuf;
 						j->burst_raw_bytes = rbytes;
 						j->burst_count = burst_target;
+						j->m3_mf_mode = want_m3_burst ? m3_dec.mode : SP_M3_STILL_NONE;
+						j->burst_night_mode = s->still_night_wanted;
+						j->burst_hdr_gain = want_m3_burst ? m3_dec.target_hdr_ratio : 1.0f;
+						j->burst_short_base_off = (m3_dec.mode == SP_M3_STILL_HDR_DGHDR_M4 && m3_dec.target_normal > 0u)
+						    ? (m3_dec.target_normal - 1u) : 0u;
+						{
+							float sg0 = (f->gain_unity > 0u && f->gain > 0u)
+							    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+							float dg0 = (isfinite(isp.digital) && isp.digital >= 1.0f) ? isp.digital : 1.0f;
+							int32_t iso0 = (int32_t)lroundf(100.0f * sg0 * dg0);
+							j->burst_metas[0].exp_time_ns  = (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+							j->burst_metas[0].sensor_gain  = sg0;
+							j->burst_metas[0].digital_gain = dg0;
+							j->burst_metas[0].iso          = (iso0 > 0) ? iso0 : 100;
+							j->burst_metas[0].is_short     = 0u;
+						}
 						memcpy(s->still_pool[j->slot_idx].buf, buffer, j->frame_bytes);
 						burst_jobs[burst_job_count++] = j;
 						burst_raw_bytes = rbytes;
@@ -4167,35 +4262,171 @@ worker(void *context)
 		}
 		if (!in_mfnr_burst && burst_job_count > 0u) {
 			burst_have = 1u;
-			say("still MFNR burst started: frame 1/%u (seq=%llu, 3A/AF locked)",
-			    burst_target, (unsigned long long)f->sequence);
+			burst_m3_mode = want_m3_burst ? m3_dec.mode : SP_M3_STILL_NONE;
+			if (burst_m3_mode == SP_M3_STILL_HDR_DGHDR_M4) {
+				if (sp_m3_hdr_bracket_begin(&hdr_brk, m3_dec.target_normal, m3_dec.target_short,
+				    f->exposure_lines, f->gain, f->frame_lines, f->gain_unity, f->line_ns,
+				    isp.digital, m3_dec.target_hdr_ratio)) {
+					say("still M3+M4 DeghostHDR bracket started: %uN+%uS (seq=%llu exp=%u gain=%#x -> short=%u/%#x adrc=%.2f clip=%.1f%%)",
+					    m3_dec.target_normal, m3_dec.target_short, (unsigned long long)f->sequence,
+					    hdr_brk.base_lines, hdr_brk.base_gain, hdr_brk.short_lines, hdr_brk.short_gain,
+					    isp.drc, last_bhist_clip_pct);
+				} else {
+					burst_m3_mode = SP_M3_STILL_MFNR_M4;
+					burst_target = m3_dec.target_normal;
+					for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+						burst_jobs[bk]->m3_mf_mode = SP_M3_STILL_MFNR_M4;
+						burst_jobs[bk]->burst_count = burst_target;
+						burst_jobs[bk]->burst_hdr_gain = 1.0f;
+					}
+					say("still M3+M4 MFNR burst started (HDR headroom fallback): frame 1/%u (seq=%llu)",
+					    burst_target, (unsigned long long)f->sequence);
+				}
+			} else if (burst_m3_mode == SP_M3_STILL_MFNR_M4) {
+				say("still M3+M4 MFNR burst started: frame 1/%u (seq=%llu, night=%u, adrc=%.2f, 3A/AF locked)",
+				    burst_target, (unsigned long long)f->sequence, s->still_night_wanted ? 1u : 0u, isp.drc);
+			} else {
+				say("still MFNR burst started: frame 1/%u (seq=%llu, 3A/AF locked)",
+				    burst_target, (unsigned long long)f->sequence);
+			}
 		} else if (in_mfnr_burst && burst_job_count > 0u) {
 			bool frame_ok = (f->sensor == 1u && f->width == 4096u && f->height == 3072u &&
 			    f->stride == 5120u && (size_t)f->header_bytes + burst_raw_bytes <= bytes);
-			if (frame_ok && burst_have < burst_target) {
-				size_t dst_off = (size_t)(burst_have - 1u) * (size_t)burst_raw_bytes;
-				for (unsigned bk = 0u; bk < burst_job_count; bk++) {
-					memcpy(burst_jobs[bk]->burst_buf + dst_off, raw, burst_raw_bytes);
+			if (burst_m3_mode == SP_M3_STILL_HDR_DGHDR_M4 && hdr_brk.active) {
+				bool brk_done = false;
+				if (!frame_ok) {
+					if (sp_m3_hdr_bracket_abort(&hdr_brk)) {
+						memset(&c, 0, sizeof(c));
+						c.command = REDWOOD_CAMERA_EXPOSURE;
+						c.a = hdr_brk.base_lines;
+						c.b = hdr_brk.base_gain;
+						c.c = hdr_brk.base_vts;
+						(void)write(device, &c, sizeof(c));
+					}
+					for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+						free(burst_jobs[bk]->burst_buf);
+						burst_jobs[bk]->burst_buf = NULL;
+						burst_jobs[bk]->burst_count = 1u;
+						burst_jobs[bk]->m3_mf_mode = SP_M3_STILL_NONE;
+						burst_jobs[bk]->burst_normal_count = 0u;
+						burst_jobs[bk]->burst_short_count = 0u;
+					}
+					brk_done = true;
+				} else {
+					uint32_t store_slot = 0u;
+					uint32_t act = sp_m3_hdr_bracket_step(&hdr_brk, f->exposure_lines,
+					    f->gain, f->line_ns, isp.digital, &store_slot);
+					if ((act & SP_M3_BRK_STORE_NORMAL) != 0u && store_slot >= 1u) {
+						size_t dst_off = (size_t)(store_slot - 1u) * (size_t)burst_raw_bytes;
+						for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+							memcpy(burst_jobs[bk]->burst_buf + dst_off, raw, burst_raw_bytes);
+						}
+					} else if ((act & SP_M3_BRK_STORE_SHORT) != 0u) {
+						for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+							size_t dst_off = (size_t)(burst_jobs[bk]->burst_short_base_off + store_slot) *
+							    (size_t)burst_raw_bytes;
+							memcpy(burst_jobs[bk]->burst_buf + dst_off, raw, burst_raw_bytes);
+						}
+					}
+					if ((act & SP_M3_BRK_SEND_SHORT_EXP) != 0u) {
+						memset(&c, 0, sizeof(c));
+						c.command = REDWOOD_CAMERA_EXPOSURE;
+						c.a = hdr_brk.short_lines;
+						c.b = hdr_brk.short_gain;
+						c.c = hdr_brk.base_vts;
+						(void)write(device, &c, sizeof(c));
+					}
+					if ((act & SP_M3_BRK_RESTORE_BASE_EXP) != 0u) {
+						memset(&c, 0, sizeof(c));
+						c.command = REDWOOD_CAMERA_EXPOSURE;
+						c.a = hdr_brk.base_lines;
+						c.b = hdr_brk.base_gain;
+						c.c = hdr_brk.base_vts;
+						(void)write(device, &c, sizeof(c));
+					}
+					burst_have = hdr_brk.normal_have + hdr_brk.short_have;
+					if ((act & SP_M3_BRK_COMPLETE) != 0u) {
+						const uint32_t nn = hdr_brk.normal_have;
+						const uint32_t ns = hdr_brk.short_have;
+						for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+							struct still_job *bj = burst_jobs[bk];
+							bj->burst_normal_count = nn;
+							bj->burst_short_count  = ns;
+							bj->burst_count        = nn + ns;
+							bj->burst_hdr_gain     = (ns > 0u) ? hdr_brk.measured_hdr_ratio : 1.0f;
+							bj->m3_mf_mode         = (ns > 0u)
+							    ? SP_M3_STILL_HDR_DGHDR_M4 : SP_M3_STILL_MFNR_M4;
+							for (uint32_t mi = 0u; mi < nn && mi < SPG4_MAX_RAW_FRAMES; mi++) {
+								bj->burst_metas[mi] = hdr_brk.normal_metas[mi];
+							}
+							for (uint32_t si = 0u; si < ns && (nn + si) < SPG4_MAX_RAW_FRAMES; si++) {
+								bj->burst_metas[nn + si] = hdr_brk.short_metas[si];
+							}
+						}
+						say("still M3+M4 DeghostHDR bracket complete: %uN+%uS ratio=%.2fx (wait=%u, last seq=%llu); dispatching",
+						    nn, ns, hdr_brk.measured_hdr_ratio, hdr_brk.wait_frames,
+						    (unsigned long long)f->sequence);
+						brk_done = true;
+					}
 				}
-				burst_have++;
+				if (brk_done) {
+					for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+						ready_bursts[ready_burst_count++] = burst_jobs[bk];
+					}
+					burst_job_count = 0u;
+					burst_have = 0u;
+					burst_m3_mode = SP_M3_STILL_NONE;
+					gave_still = true;
+				}
 			} else {
-				/* Geometry changed mid-burst: drop extra frames cleanly and dispatch anchor as 1F */
-				for (unsigned bk = 0u; bk < burst_job_count; bk++) {
-					free(burst_jobs[bk]->burst_buf);
-					burst_jobs[bk]->burst_buf = NULL;
-					burst_jobs[bk]->burst_count = 1u;
+				if (frame_ok && burst_have < burst_target) {
+					size_t dst_off = (size_t)(burst_have - 1u) * (size_t)burst_raw_bytes;
+					float sgi = (f->gain_unity > 0u && f->gain > 0u)
+					    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+					float dgi = (isfinite(isp.digital) && isp.digital >= 1.0f) ? isp.digital : 1.0f;
+					int32_t isoi = (int32_t)lroundf(100.0f * sgi * dgi);
+					for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+						memcpy(burst_jobs[bk]->burst_buf + dst_off, raw, burst_raw_bytes);
+						if (burst_have < SPG4_MAX_RAW_FRAMES) {
+							burst_jobs[bk]->burst_metas[burst_have].exp_time_ns  =
+							    (uint64_t)f->exposure_lines * (uint64_t)f->line_ns;
+							burst_jobs[bk]->burst_metas[burst_have].sensor_gain  = sgi;
+							burst_jobs[bk]->burst_metas[burst_have].digital_gain = dgi;
+							burst_jobs[bk]->burst_metas[burst_have].iso          = (isoi > 0) ? isoi : 100;
+							burst_jobs[bk]->burst_metas[burst_have].is_short     = 0u;
+						}
+					}
+					burst_have++;
+				} else {
+					/* Geometry changed mid-burst: drop extra frames cleanly and dispatch anchor as 1F */
+					for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+						free(burst_jobs[bk]->burst_buf);
+						burst_jobs[bk]->burst_buf = NULL;
+						burst_jobs[bk]->burst_count = 1u;
+						burst_jobs[bk]->m3_mf_mode = SP_M3_STILL_NONE;
+						burst_jobs[bk]->burst_normal_count = 0u;
+						burst_jobs[bk]->burst_short_count = 0u;
+					}
+					burst_have = burst_target;
 				}
-				burst_have = burst_target;
-			}
-			if (burst_have >= burst_target) {
-				for (unsigned bk = 0u; bk < burst_job_count; bk++) {
-					ready_bursts[ready_burst_count++] = burst_jobs[bk];
+				if (burst_have >= burst_target) {
+					for (unsigned bk = 0u; bk < burst_job_count; bk++) {
+						if (burst_jobs[bk]->m3_mf_mode != SP_M3_STILL_NONE &&
+						    burst_jobs[bk]->burst_buf != NULL) {
+							burst_jobs[bk]->burst_normal_count = burst_target;
+							burst_jobs[bk]->burst_short_count  = 0u;
+						}
+						ready_bursts[ready_burst_count++] = burst_jobs[bk];
+					}
+					burst_job_count = 0u;
+					burst_have = 0u;
+					burst_m3_mode = SP_M3_STILL_NONE;
+					gave_still = true;
+					say("still %s burst complete: %u frames captured (last seq=%llu); dispatching",
+					    (ready_burst_count > 0u && ready_bursts[0]->m3_mf_mode != SP_M3_STILL_NONE)
+					        ? "M3+M4 MFNR" : "MFNR",
+					    burst_target, (unsigned long long)f->sequence);
 				}
-				burst_job_count = 0u;
-				burst_have = 0u;
-				gave_still = true;
-				say("still MFNR burst complete: %u frames captured (last seq=%llu); dispatching",
-				    burst_target, (unsigned long long)f->sequence);
 			}
 		}
 		mark[4] = mach_absolute_time();
@@ -4293,11 +4524,20 @@ worker(void *context)
 		cam_warm_save(s->camera->sensor, active_mode, &last_warm_frame, &isp,
 		    lux, cct, &af, auto_fps.lowlight_30fps);
 	}
+	if (sp_m3_hdr_bracket_abort(&hdr_brk)) {
+		struct redwood_camera_command rc_exp = { 0 };
+		rc_exp.command = REDWOOD_CAMERA_EXPOSURE;
+		rc_exp.a = hdr_brk.base_lines;
+		rc_exp.b = hdr_brk.base_gain;
+		rc_exp.c = hdr_brk.base_vts;
+		(void)write(device, &rc_exp, sizeof(rc_exp));
+	}
 	for (unsigned bk = 0u; bk < burst_job_count; bk++) {
 		still_free(burst_jobs[bk]);
 	}
 	burst_job_count = 0u;
 	burst_have = 0u;
+	burst_m3_mode = SP_M3_STILL_NONE;
 	if (s->still_queue != NULL) {
 		dispatch_sync(s->still_queue, ^{});
 	}

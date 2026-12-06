@@ -1743,6 +1743,36 @@ cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t 
 }
 
 bool
+cam3ad_client_render_still_mf_m4shm(struct cam3ad_client *c, const cam3ad_m3_mf_req_t *req,
+    const uint8_t *const *raw10_frames, uint32_t num_frames,
+    cam3ad_m3_mf_resp_t *resp_out, const uint8_t **nv12_ptr_out)
+{
+	if (nv12_ptr_out != NULL) *nv12_ptr_out = NULL;
+	if (c == NULL || req == NULL || raw10_frames == NULL || resp_out == NULL ||
+	    num_frames < 1u || num_frames > CAM3AD_M3_MAX_TOTAL_FRAMES ||
+	    req->total_shm_bytes == 0u || cam3ad_client_is_disabled(c)) {
+		return false;
+	}
+	/* Release any prior c->m4_shm mapping BEFORE RPC: cam3ad may park M4 (ftruncate(m4_shm,0))
+	 * during M3 peak and re-expand it for post-M3 M4 ISP; unmapping prevents stale-page SIGBUS. */
+	cam3ad_client_unmap_m4_shm(c);
+	if (!cam3ad_client_render_still_mf(c, req, raw10_frames, num_frames, resp_out, NULL, 0u)) {
+		return false;
+	}
+	if (resp_out->out_format == 1u || resp_out->out_bytes == 0u ||
+	    resp_out->out_bytes > CAM3AD_M4_SHM_BYTES) {
+		return false;
+	}
+	if (!cam3ad_client_map_m4_shm(c)) {
+		return false;
+	}
+	if (nv12_ptr_out != NULL) {
+		*nv12_ptr_out = c->m4_shm;
+	}
+	return true;
+}
+
+bool
 cam3ad_client_m3_status(struct cam3ad_client *c, cam3ad_m3_status_resp_t *resp_out)
 {
 	if (c == NULL || resp_out == NULL || cam3ad_client_is_disabled(c)) return false;

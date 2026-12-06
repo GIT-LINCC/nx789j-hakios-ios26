@@ -543,6 +543,116 @@ typedef enum sp_m4_route_decision {
 sp_m4_route_decision_t sp_m4_decide_still_route(const sp_m4_route_input_t *in);
 bool sp_m4_breaker_record(uint32_t *consec_fails, bool *tripped, uint32_t threshold, bool ok);
 
+/* ---- v56 M3+M4 Multi-Frame Fusion Auto-Routing & HDR Bracket Guardrails (Host-Testable Pure-C) ---- */
+#define REDWOOD_M3_MF_DEFAULT_HDR_ADRC      1.45f  /* Stock AECXCore ADRC >= 1.45x => high-contrast HDR */
+#define REDWOOD_M3_MF_DEFAULT_HDR_CLIP_PCT  1.50f  /* >= 1.5% BHIST top-bin highlight clip => HDR */
+#define REDWOOD_M3_MF_DEFAULT_MIN_HDR_LINES 16u    /* Need >= 16 lines so -2EV short >= 4 lines */
+#define REDWOOD_M3_MF_DEFAULT_FAIL_THRESH   2u     /* Independent M3+M4 circuit breaker threshold */
+#define REDWOOD_M3_MF_HDR_NORMAL_FRAMES     4u     /* Stock DeghostHDR 4 normal frames */
+#define REDWOOD_M3_MF_HDR_SHORT_FRAMES      2u     /* Stock DeghostHDR 2 short frames (-2EV) */
+#define REDWOOD_M3_MF_HDR_WAIT_MAX_FRAMES   8u     /* Max sensor frames to wait for -2EV readback */
+
+typedef enum sp_m3_still_mode {
+	SP_M3_STILL_NONE         = 0, /* Stay on existing v55 1F M4 or legacy SPG4 MFNR path */
+	SP_M3_STILL_MFNR_M4      = 1, /* Low-Light (5F) or Night (8F) burst -> op=10 M3 MFNR -> M4 */
+	SP_M3_STILL_HDR_DGHDR_M4 = 2, /* High-Contrast 4N+2S bracket -> op=10 M3 DeghostHDR -> M4 */
+} sp_m3_still_mode_t;
+
+typedef enum sp_m3_force_mode {
+	SP_M3_FORCE_AUTO = 0,
+	SP_M3_FORCE_OFF  = 1,
+	SP_M3_FORCE_MFNR = 2,
+	SP_M3_FORCE_HDR  = 3,
+} sp_m3_force_mode_t;
+
+typedef struct sp_m3_route_input {
+	uint32_t           sensor_id;         /* 1=OV50E40 Wide (M3+M4), 3=OV50D40 UW (1F M4) */
+	uint32_t           width;
+	uint32_t           height;
+	uint32_t           stride;
+	uint32_t           bayer;             /* 0=RGGB */
+	bool               turned;
+	int                rotate_deg;
+	float              zoom;              /* Native 1x (<= 1.01f) required for M4 Dual-ICP */
+	float              eff_iso;
+	float              max_m4_1f_iso;     /* <=0 => REDWOOD_M4_DEFAULT_MAX_ISO (640.0f) */
+	float              adrc_gain;         /* Stock AECXCore ADRC (>=1.0) */
+	float              hl_clip_pct;       /* BHIST top-bin highlight clip % [0..100] */
+	uint32_t           exposure_lines;    /* Current sensor exposure lines */
+	uint32_t           gain;              /* Current sensor gain register */
+	uint32_t           gain_unity;        /* 1x sensor gain register */
+	bool               is_night;
+	bool               is_flash;
+	bool               is_redeye;
+	bool               m4_enabled;
+	bool               m4_breaker_tripped;
+	bool               m3_mf_enabled;     /* Master switch: REDWOOD_CAM_M3_MF != 0 */
+	bool               m3_hdr_enabled;    /* HDR sub-switch: REDWOOD_CAM_M3_HDR != 0 */
+	bool               m3_breaker_tripped;
+	sp_m3_force_mode_t force_mode;        /* REDWOOD_CAM_M3_MF_FORCE=auto|off|mfnr|hdr */
+	float              hdr_adrc_thresh;   /* <=0 => REDWOOD_M3_MF_DEFAULT_HDR_ADRC */
+	float              hdr_clip_thresh;   /* <=0 => REDWOOD_M3_MF_DEFAULT_HDR_CLIP_PCT */
+} sp_m3_route_input_t;
+
+typedef struct sp_m3_route_decision {
+	sp_m3_still_mode_t mode;
+	uint32_t           target_normal;     /* 5 (low-light), 8 (night), 4 (HDR), 0 (none) */
+	uint32_t           target_short;      /* 0 (MFNR), 2 (DeghostHDR), 0 (none) */
+	uint32_t           total_frames;      /* target_normal + target_short (<= 8) */
+	float              target_hdr_ratio;  /* 4.0f (-2EV) for HDR, 1.0f otherwise */
+} sp_m3_route_decision_t;
+
+typedef struct sp_m3_frame_meta {
+	uint64_t exp_time_ns;
+	float    sensor_gain;
+	float    digital_gain;
+	int32_t  iso;
+	uint32_t is_short;
+} sp_m3_frame_meta_t;
+
+/* Action flags returned by sp_m3_hdr_bracket_step() */
+#define SP_M3_BRK_NONE             0u
+#define SP_M3_BRK_STORE_NORMAL     (1u << 0) /* Copy frame into burst_buf[(store_slot-1)*rbytes] */
+#define SP_M3_BRK_STORE_SHORT      (1u << 1) /* Copy frame into burst_buf[(short_base+store_slot)*rbytes] */
+#define SP_M3_BRK_SKIP_TRANSITION  (1u << 2) /* Exposure transition / extra frame; do not store */
+#define SP_M3_BRK_SEND_SHORT_EXP   (1u << 3) /* Write REDWOOD_CAMERA_EXPOSURE(short_lines, short_gain, base_vts) */
+#define SP_M3_BRK_RESTORE_BASE_EXP (1u << 4) /* Write REDWOOD_CAMERA_EXPOSURE(base_lines, base_gain, base_vts) */
+#define SP_M3_BRK_COMPLETE         (1u << 5) /* Burst ready for dispatch (check short_have for HDR vs MFNR) */
+
+typedef struct sp_m3_hdr_bracket_state {
+	bool               active;
+	uint32_t           target_normal;
+	uint32_t           target_short;
+	uint32_t           normal_have;
+	uint32_t           short_have;
+	uint32_t           wait_frames;
+	bool               short_cmd_sent;
+	bool               need_restore_exp;
+	uint32_t           base_lines;
+	uint32_t           base_gain;
+	uint32_t           base_vts;
+	uint32_t           gain_unity;
+	uint32_t           line_ns;
+	uint32_t           short_lines;
+	uint32_t           short_gain;
+	double             base_ev;
+	float              measured_hdr_ratio;
+	sp_m3_frame_meta_t normal_metas[SPG4_MAX_RAW_FRAMES];
+	sp_m3_frame_meta_t short_metas[2];
+} sp_m3_hdr_bracket_state_t;
+
+sp_m3_force_mode_t sp_m3_parse_force_mode(const char *s);
+float sp_m3_bhist_highlight_clip_pct(const uint32_t *bhist_y, uint32_t num_bins);
+float sp_m3_calc_short_exposure(uint32_t base_lines, uint32_t base_gain, uint32_t gain_unity,
+    float target_ratio, uint32_t *short_lines_out, uint32_t *short_gain_out);
+void sp_m3_decide_still_route(const sp_m3_route_input_t *in, sp_m3_route_decision_t *out);
+bool sp_m3_hdr_bracket_begin(sp_m3_hdr_bracket_state_t *st, uint32_t target_normal, uint32_t target_short,
+    uint32_t base_lines, uint32_t base_gain, uint32_t base_vts, uint32_t gain_unity, uint32_t line_ns,
+    float digital_gain, float target_ratio);
+uint32_t sp_m3_hdr_bracket_step(sp_m3_hdr_bracket_state_t *st, uint32_t cur_lines, uint32_t cur_gain,
+    uint32_t cur_line_ns, float digital_gain, uint32_t *store_slot_out);
+bool sp_m3_hdr_bracket_abort(sp_m3_hdr_bracket_state_t *st);
+
 #ifndef CAMERA_ISP_SPECTRA_HOST_TEST
 /*
  * Phase N4 dual-exposure HDR still render: performs zero-halo Bayer-domain long+short fusion
@@ -567,6 +677,35 @@ bool isp_spectra_m4_enabled(void);
  */
 bool isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redwood_camera_frame *f,
     bool is_night, bool is_flash);
+
+/*
+ * Return true if v56 M3+M4 multi-frame still fusion (CAM3AD_OP_RENDER_STILL_MF) is enabled
+ * (default ON when M4 Stock assets are present; instant kill-switch via REDWOOD_CAM_M3_MF=0
+ * or /private/var/tmp/redwood_m3_mf_off or '0' in /private/var/tmp/redwood_m3_mf).
+ */
+bool isp_spectra_m3_mf_enabled(void);
+bool isp_spectra_m3_hdr_enabled(void);
+
+/*
+ * Plan v56 M3+M4 multi-frame capture for this shutter press (Night/Low-Light MFNR or
+ * High-Contrast 4N+2S DeghostHDR). Outputs SP_M3_STILL_NONE for normal well-lit 1F M4 shots
+ * or when disabled/tripped/incompatible.
+ */
+void isp_spectra_plan_m3_still_route(const struct isp *isp, const struct redwood_camera_frame *f,
+    float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye,
+    sp_m3_route_decision_t *dec_out);
+
+/*
+ * Execute v56 M3+M4 Multi-Frame Fusion (Low-Light/Night MFNR or 4N+2S DeghostHDR) via
+ * CAM3AD_OP_RENDER_STILL_MF (op=10) with zero-copy M4 SHM readback and strict <384 MiB Jetsam
+ * budget discipline. Returns false on any error/timeout/kill-switch so caller transparently falls
+ * back to legacy SPG4 MFNR (for equal-exposure bursts) or Phase N4 dual-exp HDR / 1F M4!
+ */
+bool isp_spectra_render_still_m3_mf_nv12(const struct isp *isp, const struct redwood_camera_frame *f,
+    const uint8_t *const *raw_frames, uint32_t num_normal, uint32_t num_short,
+    const sp_m3_frame_meta_t *frame_metas, float hdr_gain, bool is_night,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
 
 /*
  * Return true if 5-frame hardware MFNR SPG4 atlas is present and enabled (kill-switch off).

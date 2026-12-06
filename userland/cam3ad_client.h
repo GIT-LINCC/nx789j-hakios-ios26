@@ -249,6 +249,16 @@ bool cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_r
     const uint8_t *const *raw10_frames, uint32_t num_frames,
     cam3ad_m3_mf_resp_t *resp_out, uint8_t *out_buf, uint32_t out_cap);
 
+/*
+ * Zero-copy variant of cam3ad_client_render_still_mf for cameracaptured: unmaps stale c->m4_shm
+ * before RPC (SIGBUS-safe across M4 park/truncate), runs op=10, then remaps c->m4_shm and exposes
+ * *nv12_ptr_out directly without a 20 MiB heap bounce allocation!
+ */
+#define CAM3AD_CLIENT_HAS_RENDER_STILL_MF_M4SHM 1
+bool cam3ad_client_render_still_mf_m4shm(struct cam3ad_client *c, const cam3ad_m3_mf_req_t *req,
+    const uint8_t *const *raw10_frames, uint32_t num_frames,
+    cam3ad_m3_mf_resp_t *resp_out, const uint8_t **nv12_ptr_out);
+
 /* Query M3 runtime status, 32/32 OpenCL kernels & Jetsam headroom via CAM3AD_OP_M3_STATUS (op=11). */
 bool cam3ad_client_m3_status(struct cam3ad_client *c, cam3ad_m3_status_resp_t *resp_out);
 
