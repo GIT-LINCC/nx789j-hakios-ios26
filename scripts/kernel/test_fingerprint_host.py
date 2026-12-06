@@ -483,12 +483,197 @@ static void test_wave12_smc64_qtee_empty_buf_probe(void) {
     assert(qc.sep_apple_pay_supported == 0u);
 }
 
+static uint64_t fp_fuzz_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static void test_wave13_fp_50k_concurrent_fuzz(void) {
+    struct rw_fp_state st;
+    struct rw_fp_ring ring;
+    struct mock_hw hw;
+    struct mock_smc64_hw qm;
+    struct rw_fp_hw_ops ops = k_mock_ops;
+    struct rw_bio_hal hal;
+    struct cb_log log;
+    struct mock_qsee qsee;
+    struct redwood_fp_event ev;
+    struct redwood_fp_qtee_caps qc;
+    char pbuf[512];
+
+    rw_fp_state_reset(&st);
+    rw_fp_ring_reset(&ring);
+    memset(&hw, 0, sizeof(hw));
+    hw.dbv = 0x0420u;
+    memset(&qm, 0, sizeof(qm));
+    qm.rc64 = -2;
+    qm.rc32 = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+    qm.shm_ok = true;
+    memset(&log, 0, sizeof(log));
+    memset(&qsee, 0, sizeof(qsee));
+    qsee.loaded = true;
+    rw_bio_hal_init(&hal, NULL, on_bio_evt, &log);
+    rw_bio_hal_attach_qsee(&hal, &k_qsee_ops, &qsee);
+
+    struct rw_fp_hw_ops ops_qtee = k_mock_ops;
+    ops_qtee.scm_is_call_avail = hw64_scm_is_call_avail;
+    ops_qtee.scm_probe_qtee_invoke = hw64_scm_probe_qtee_invoke;
+
+    uint64_t rng = 0xF1B02026CAFEULL;
+    uint64_t now_ms = 1000ULL;
+    uint32_t hbm_to_seen = 0u, clk_ebusy_seen = 0u, tz_denies = 0u, sep_denies = 0u;
+    uint32_t evts_popped = 0u, cleanups = 0u;
+
+    /* 50,000-step deterministic ASan+UBSan concurrent Phase F1 + HBM + SPI clk + 4-PID ring + HAL fuzz */
+    for (uint32_t step = 0u; step < 50000u; step++) {
+        uint64_t r = fp_fuzz_rng(&rng);
+        uint32_t dt = (uint32_t)(1u + (r % 250u));
+        now_ms += dt;
+        uint32_t op = (uint32_t)((r >> 8) % 16u);
+
+        switch (op) {
+        case 0u: { /* Power ON / OFF */
+            bool on = ((r >> 16) & 1u) != 0u;
+            assert(rw_fp_power_ctrl(&st, &ring, &ops, &hw, on, now_ms, now_ms) == 0);
+            if (!on) {
+                assert(st.spi_clk_refcnt == 0u && !st.hbm_active);
+            }
+            break;
+        }
+        case 1u: { /* Reset pulse */
+            int rc = rw_fp_reset_pulse(&st, &ring, &ops, &hw, now_ms, now_ms);
+            assert(rc == (st.power_state == (uint32_t)RW_FP_PWR_OFF ? ENODEV : 0));
+            break;
+        }
+        case 2u: { /* HBM policy clamping across extreme values [0..10000ms] */
+            bool en = ((r >> 16) & 1u) != 0u;
+            uint32_t max_ms = (uint32_t)((r >> 20) % 10000u);
+            assert(rw_fp_set_hbm_policy(&st, en, max_ms) == 0);
+            assert(st.hbm_max_pulse_ms >= 100u && st.hbm_max_pulse_ms <= RW_FP_HBM_MAX_MS);
+            break;
+        }
+        case 3u: case 4u: case 5u: { /* UFP touch: center / perimeter / tiny noise / outside / lift */
+            bool down = ((r >> 16) % 3u) != 0u;
+            uint16_t x = (uint16_t)(520u + ((r >> 20) % 240u));
+            uint16_t y = (uint16_t)(1920u + ((r >> 28) % 260u));
+            uint16_t maj = (uint16_t)((r >> 36) % 90u);
+            bool was_hbm = st.hbm_active;
+            (void)rw_fp_on_touch(&st, &ring, &ops, &hw, x, y, maj, down, now_ms, now_ms);
+            if (hw.panel_off && !was_hbm) {
+                assert(!st.hbm_active); /* NEVER ignite HBM while panel is off */
+            }
+            break;
+        }
+        case 6u: { /* Panel ON/OFF toggle + poll tick (burn-in & panel-off shutoff watchdog) */
+            hw.panel_off = ((r >> 16) & 1u) != 0u;
+            hw.irq_low = ((r >> 17) & 1u) != 0u;
+            (void)rw_fp_poll_tick(&st, &ring, &ops, &hw, now_ms, now_ms);
+            if (hw.panel_off) {
+                assert(!st.hbm_active); /* panel-off immediately drops active HBM */
+            }
+            break;
+        }
+        case 7u: case 8u: { /* SPI clock nested bracketing + overflow EBUSY conservation */
+            bool en = ((r >> 16) & 1u) != 0u;
+            int rc = rw_fp_spi_clk_ctrl(&st, en);
+            if (en && st.power_state == (uint32_t)RW_FP_PWR_OFF) {
+                assert(rc == ENODEV);
+            } else if (rc == EBUSY) {
+                clk_ebusy_seen++;
+                assert(st.spi_clk_refcnt == 16u);
+            } else {
+                assert(rc == 0);
+            }
+            break;
+        }
+        case 9u: { /* Writer close cleanup MUST unconditionally unwind HBM + SPI clk */
+            rw_fp_release_writer_cleanup(&st, &ring, &ops, &hw, now_ms, now_ms);
+            assert(!st.hbm_active && st.spi_clk_refcnt == 0u);
+            cleanups++;
+            break;
+        }
+        case 10u: { /* Multi-PID ring consumer (6 PIDs exercising 4-slot LRU eviction + release) */
+            int32_t pid = (int32_t)(100 + ((r >> 16) % 6u));
+            if (((r >> 20) & 3u) == 0u) {
+                rw_fp_ring_release_pid(&ring, pid);
+            } else {
+                for (int k = 0; k < 4 && rw_fp_ring_pop_for_pid(&ring, pid, &ev); k++) {
+                    assert(ev.magic == RW_FP_EVENT_MAGIC && ev.version == RW_FP_EVENT_VERSION);
+                    (void)rw_bio_hal_consume_fp_event(&hal, &ev);
+                    evts_popped++;
+                }
+            }
+            break;
+        }
+        case 11u: { /* TrustZone AC_TZ SPI boundary violation MUST ALWAYS return EACCES */
+            assert(rw_fp_probe_spi_boundary(&st, &ring, now_ms, now_ms) == EACCES);
+            tz_denies++;
+            break;
+        }
+        case 12u: { /* Opt-in QTEE SMC64 probe (cached after first call, SEP=0 invariant) */
+            rw_fp_probe_qtee_caps(&st, &ops_qtee, &qm, &qc);
+            assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+            assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_SMC64 && qc.smcinvoke_probe_rc == -2);
+            assert(qc.sep_apple_pay_supported == 0u && qc.dma_max_phys_addr == 0xFFFFFFFFULL);
+            assert(qm.calls64 == 1u && qm.calls32 == 0u);
+            break;
+        }
+        case 13u: { /* BiometricKit HAL local unlock + lockout + Apple Pay/SEP hard deny */
+            assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPLE_PAY) == RW_BIO_ERR_SEP_REQUIRED);
+            assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_SEP_KEYCHAIN) == RW_BIO_ERR_SEP_REQUIRED);
+            sep_denies += 2u;
+            qsee.next_match = ((r >> 16) & 1u) != 0u;
+            qsee.next_id = 1u + (uint32_t)((r >> 18) % 3u);
+            if (hal.locked_out) {
+                rw_bio_hal_clear_lockout_after_passcode(&hal);
+            }
+            (void)rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK);
+            break;
+        }
+        case 14u: { /* Long dwell poll tick to trigger HBM burn-in timeout */
+            now_ms += 1600ULL;
+            (void)rw_fp_poll_tick(&st, &ring, &ops, &hw, now_ms, now_ms);
+            assert(!st.hbm_active); /* >1500ms MUST shut off HBM */
+            break;
+        }
+        default: { /* Periodic probe string formatting & invariants */
+            size_t n = rw_fp_format_probe(&st, pbuf, sizeof(pbuf));
+            assert(n > 60u && n < sizeof(pbuf));
+            assert(strstr(pbuf, "sep_apple_pay=0") != NULL);
+            assert(strstr(pbuf, "spi_boundary=tz_exclusive") != NULL);
+            break;
+        }
+        }
+
+        /* Per-step strict hardware & conservation invariants */
+        assert(st.spi_tz_exclusive);
+        assert(st.spi_clk_refcnt <= 16u);
+        assert(st.spi_clk_enable_count >= st.spi_clk_disable_count);
+        assert((st.spi_clk_enable_count - st.spi_clk_disable_count) == st.spi_clk_refcnt);
+        if (st.power_state == (uint32_t)RW_FP_PWR_OFF) {
+            assert(st.spi_clk_refcnt == 0u);
+        }
+    }
+
+    hbm_to_seen = st.hbm_timeout_count;
+    assert(st.ufp_down_count >= 500u && hbm_to_seen >= 20u && tz_denies >= 1500u);
+    assert(sep_denies >= 3000u && evts_popped >= 1000u && cleanups >= 1500u);
+    (void)clk_ebusy_seen;
+    printf("WAVE13_FP_50K_FUZZ_PASS: steps=50000 down=%u hbm_to=%u tz_den=%u sep_den=%u cleanups=%u popped=%u\n",
+           st.ufp_down_count, hbm_to_seen, tz_denies, sep_denies, cleanups, evts_popped);
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
     test_biometrickit_hal_and_sep_boundary();
     test_wave6_qtee_probe_spiclk_and_per_pid_ring();
     test_wave12_smc64_qtee_empty_buf_probe();
+    test_wave13_fp_50k_concurrent_fuzz();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }
@@ -557,7 +742,7 @@ def check_asan_ubsan_c_tests() -> None:
         cmd = [
             cc, "-std=c11", "-O2", "-g",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-I", str(FP_H.parent),
             "-I", str(HAL_H.parent),
             str(FP_C), str(HAL_C), str(h), "-o", str(exe),

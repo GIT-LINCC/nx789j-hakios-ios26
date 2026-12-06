@@ -452,9 +452,10 @@ rw_fp_spi_clk_ctrl(struct rw_fp_state *st, bool enable)
 		if (st->power_state == (uint32_t)RW_FP_PWR_OFF) {
 			return ENODEV;
 		}
-		if (st->spi_clk_refcnt < 16u) {
-			st->spi_clk_refcnt++;
+		if (st->spi_clk_refcnt >= 16u) {
+			return EBUSY;
 		}
+		st->spi_clk_refcnt++;
 		st->spi_clk_enable_count++;
 		return 0;
 	}
@@ -677,11 +678,16 @@ rw_fp_poll_tick(struct rw_fp_state *st, struct rw_fp_ring *ring,
 	if (st == NULL) {
 		return false;
 	}
-	/* 1. Anti-burn-in HBM timeout watchdog */
-	if (st->hbm_active && now_ms >= st->hbm_on_ms &&
-	    (now_ms - st->hbm_on_ms) >= st->hbm_max_pulse_ms) {
-		fp_hbm_disable(st, ring, ops, ops_ctx, true, now_ms, ts_abs);
-		changed = true;
+	/* 1. Anti-burn-in HBM timeout watchdog & immediate panel-off shutoff */
+	if (st->hbm_active) {
+		if (ops != NULL && ops->panel_is_off != NULL && ops->panel_is_off(ops_ctx)) {
+			fp_hbm_disable(st, ring, ops, ops_ctx, false, now_ms, ts_abs);
+			changed = true;
+		} else if (now_ms >= st->hbm_on_ms &&
+		    (now_ms - st->hbm_on_ms) >= st->hbm_max_pulse_ms) {
+			fp_hbm_disable(st, ring, ops, ops_ctx, true, now_ms, ts_abs);
+			changed = true;
+		}
 	}
 	/* 2. Dwell-hold promotion if touch driver only sends edge updates */
 	if (st->finger_state == (uint32_t)RW_FP_FINGER_DOWN &&
