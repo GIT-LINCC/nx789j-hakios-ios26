@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-12).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-13).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl diag`, and optional raw
@@ -11,6 +11,8 @@ register. Consumes `rw-fanctl json`, `rw-fanctl diag`, and optional raw
     degradation, wear/thrash telemetry)
   - 100% parity between `rw-fanctl json` and `rw-fanctl diag` outputs
   - Multi-sample time-series invariants (--series / --series-stdin / --com7-series)
+  - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
+    SVG, zero external CDN/JS, strict html.escape XSS safety) & Markdown (--report-md)
 
 Modes:
   --offline-fixture <all|series|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
@@ -24,6 +26,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import subprocess
 import sys
@@ -976,6 +979,7 @@ def run_com7_series_live(
     timeout_s: int,
     assume_unplugged: bool = False,
     series_out: str | None = None,
+    captured_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read-only live multi-sample time-series capture over COM7 (Wave 12)."""
     if count < 2 or count > 60:
@@ -1010,6 +1014,13 @@ def run_com7_series_live(
                 ],
             }
         samples.append(jline)
+        if captured_out is not None:
+            try:
+                obj = json.loads(jline)
+                if isinstance(obj, dict):
+                    captured_out.append(obj)
+            except Exception:
+                pass
         if i + 1 < count:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             rem_s = (interval_ms - elapsed_ms) / 1000.0
@@ -1028,8 +1039,344 @@ def run_com7_series_live(
     return verdict
 
 
+def _esc(val: Any) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _fmt_dc(dc: Any) -> str:
+    if _is_strict_int(dc):
+        return f"{dc / 10.0:.1f} C"
+    return "n/a"
+
+
+def _render_svg_waveform(samples: list[dict[str, Any]]) -> str:
+    """Render self-contained inline dual-axis Duty (%) + RPM SVG chart (zero JS/CDN)."""
+    valid_samples = [
+        s for s in samples
+        if isinstance(s, dict) and _is_strict_int(s.get("duty")) and _is_strict_int(s.get("rpm"))
+    ]
+    if not valid_samples:
+        return (
+            '<svg viewBox="0 0 720 110" width="100%" role="img" aria-label="No telemetry waveform">'
+            '<rect x="0" y="0" width="720" height="110" rx="10" fill="#0f172a"/>'
+            '<text x="360" y="60" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="13">'
+            'No numeric telemetry samples available for waveform chart</text></svg>'
+        )
+
+    if len(valid_samples) == 1:
+        s = valid_samples[0]
+        duty = max(0, min(100, s["duty"]))
+        rpm = max(0, min(60000, s["rpm"]))
+        rpm_pct = min(100.0, (rpm / 23000.0) * 100.0)
+        d_w = int(round(duty * 4.8))
+        r_w = int(round(rpm_pct * 4.8))
+        return (
+            '<svg viewBox="0 0 720 140" width="100%" role="img" aria-label="Fan snapshot gauges">'
+            '<rect x="0" y="0" width="720" height="140" rx="10" fill="#0f172a"/>'
+            '<text x="20" y="28" fill="#e2e8f0" font-family="sans-serif" font-size="13" font-weight="600">'
+            'Single-Snapshot Telemetry Gauge</text>'
+            '<text x="20" y="62" fill="#38bdf8" font-family="monospace" font-size="12">PWM Duty</text>'
+            '<rect x="120" y="48" width="480" height="18" rx="4" fill="#1e293b"/>'
+            f'<rect x="120" y="48" width="{d_w}" height="18" rx="4" fill="#38bdf8"/>'
+            f'<text x="612" y="62" fill="#e2e8f0" font-family="monospace" font-size="12">{duty}%</text>'
+            '<text x="20" y="102" fill="#fbbf24" font-family="monospace" font-size="12">Hall RPM</text>'
+            '<rect x="120" y="88" width="480" height="18" rx="4" fill="#1e293b"/>'
+            f'<rect x="120" y="88" width="{r_w}" height="18" rx="4" fill="#fbbf24"/>'
+            f'<text x="612" y="102" fill="#e2e8f0" font-family="monospace" font-size="12">{rpm} RPM</text>'
+            '</svg>'
+        )
+
+    w, h = 720, 250
+    pl, pr, pt, pb = 54, 68, 34, 34
+    cw = w - pl - pr
+    ch = h - pt - pb
+    n = len(valid_samples)
+    peak_rpm = max(s["rpm"] for s in valid_samples)
+    rpm_ceil = max(24000, ((peak_rpm + 3999) // 4000) * 4000)
+
+    def px(i: int) -> float:
+        return pl + (cw * i) / max(1, n - 1)
+
+    def py_duty(d: int) -> float:
+        return pt + ch - (ch * max(0, min(100, d))) / 100.0
+
+    def py_rpm(r: int) -> float:
+        return pt + ch - (ch * max(0, min(rpm_ceil, r))) / float(rpm_ceil)
+
+    parts: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Dual-axis Duty and RPM waveform">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#0f172a"/>',
+        '<text x="20" y="21" fill="#e2e8f0" font-family="sans-serif" font-size="12" font-weight="600">'
+        'Dual-Axis Waveform: PWM Duty (%) vs Hall Tachometer (RPM)</text>',
+        '<rect x="470" y="11" width="12" height="4" fill="#38bdf8"/>'
+        '<text x="486" y="17" fill="#38bdf8" font-family="monospace" font-size="11">Duty (%)</text>',
+        '<rect x="565" y="11" width="12" height="4" fill="#fbbf24"/>'
+        '<text x="581" y="17" fill="#fbbf24" font-family="monospace" font-size="11">RPM</text>',
+    ]
+
+    for pct in (0, 25, 50, 75, 100):
+        y = py_duty(pct)
+        rpm_lbl = int(round((rpm_ceil * pct) / 100.0))
+        parts.append(f'<line x1="{pl}" y1="{y:.1f}" x2="{w - pr}" y2="{y:.1f}" stroke="#1e293b" stroke-width="1"/>')
+        parts.append(
+            f'<text x="{pl - 8}" y="{y + 4:.1f}" text-anchor="end" fill="#38bdf8" font-family="monospace" font-size="10">{pct}%</text>'
+        )
+        parts.append(
+            f'<text x="{w - pr + 8}" y="{y + 4:.1f}" text-anchor="start" fill="#fbbf24" font-family="monospace" font-size="10">{rpm_lbl}</text>'
+        )
+
+    if any(s.get("low_batt_cap") for s in valid_samples):
+        y65 = py_duty(65)
+        parts.append(
+            f'<line x1="{pl}" y1="{y65:.1f}" x2="{w - pr}" y2="{y65:.1f}" stroke="#f87171" stroke-width="1" stroke-dasharray="4,3"/>'
+        )
+        parts.append(
+            f'<text x="{pl + 6}" y="{y65 - 4:.1f}" fill="#f87171" font-family="monospace" font-size="10">Low-Batt Cap 65%</text>'
+        )
+
+    duty_pts = " ".join(f"{px(i):.1f},{py_duty(s['duty']):.1f}" for i, s in enumerate(valid_samples))
+    rpm_pts = " ".join(f"{px(i):.1f},{py_rpm(s['rpm']):.1f}" for i, s in enumerate(valid_samples))
+    parts.append(f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="{duty_pts}"/>')
+    parts.append(f'<polyline fill="none" stroke="#fbbf24" stroke-width="2" stroke-dasharray="5,3" points="{rpm_pts}"/>')
+
+    for i, s in enumerate(valid_samples):
+        x = px(i)
+        yd = py_duty(s["duty"])
+        yr = py_rpm(s["rpm"])
+        tip = _esc(f"t{i}: duty={s['duty']}% rpm={s['rpm']} mode={s.get('mode','?')} status={s.get('status','?')}")
+        parts.append(f'<circle cx="{x:.1f}" cy="{yd:.1f}" r="3.2" fill="#38bdf8"><title>{tip}</title></circle>')
+        parts.append(f'<circle cx="{x:.1f}" cy="{yr:.1f}" r="2.8" fill="#fbbf24"><title>{tip}</title></circle>')
+        if n <= 16 or i in (0, n // 2, n - 1):
+            parts.append(
+                f'<text x="{x:.1f}" y="{h - 12}" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="10">t{i}</text>'
+            )
+
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | None = None) -> str:
+    """Render standalone zero-CDN XSS-safe dark HTML diagnostic report (pure LF)."""
+    v_str = str(verdict.get("verdict", "FAIL"))
+    badge_bg = "#16a34a" if v_str == "PASS" else "#dc2626"
+    mode = verdict.get("mode") or verdict.get("profile") or "single"
+    passed = verdict.get("checks_passed", 0)
+    failed = verdict.get("checks_failed", 0)
+    sample_list = samples if samples is not None else []
+    if not sample_list and isinstance(verdict.get("telemetry"), dict):
+        sample_list = [verdict["telemetry"]]
+
+    svg_html = _render_svg_waveform(sample_list)
+
+    cards: list[tuple[str, str]] = [
+        ("Verdict", v_str),
+        ("Mode", str(mode)),
+        ("Read-Only Guard", "ENFORCED" if verdict.get("readonly") else "UNKNOWN"),
+        ("Checks", f"{passed} PASS / {failed} FAIL"),
+    ]
+    summary = verdict.get("summary")
+    telem = verdict.get("telemetry")
+    if isinstance(summary, dict):
+        cards.extend([
+            ("Duty Range", f"{summary.get('duty_min', 0)}% .. {summary.get('duty_max', 0)}%"),
+            ("RPM Range", f"{summary.get('rpm_min', 0)} .. {summary.get('rpm_max', 0)}"),
+            ("Max Slew", f"+{summary.get('max_up_delta', 0)}% / -{summary.get('max_down_delta', 0)}%"),
+            ("Final Status / Spin", f"{summary.get('final_status', '?')} / {summary.get('final_spin_min', 0)} min"),
+        ])
+    elif isinstance(telem, dict):
+        cards.extend([
+            ("Status / Mode", f"{telem.get('status', '?')} / {telem.get('mode', '?')}"),
+            ("PWM / RPM", f"{telem.get('duty', 0)}% / {telem.get('rpm', 0)} RPM"),
+            ("Thermal", f"SoC {_fmt_dc(telem.get('soc_dc'))} | Batt {_fmt_dc(telem.get('batt_dc'))}"),
+            ("Wear / Advice", f"spin={telem.get('spin_min', 0)}m | {telem.get('advice', '?')}"),
+        ])
+
+    card_html = "".join(
+        f'<div class="card"><div class="lbl">{_esc(k)}</div><div class="val">{_esc(v)}</div></div>'
+        for k, v in cards
+    )
+
+    err_html = ""
+    if verdict.get("error"):
+        err_html = f'<div class="err"><strong>Error:</strong> {_esc(verdict["error"])}</div>'
+
+    tables_html: list[str] = []
+    if isinstance(verdict.get("checks"), list) and verdict["checks"]:
+        rows = "".join(
+            f'<tr><td>{_esc(c.get("name"))}</td>'
+            f'<td class="{"ok" if c.get("ok") else "bad"}">{"PASS" if c.get("ok") else "FAIL"}</td>'
+            f'<td>{_esc(c.get("detail", ""))}</td></tr>'
+            for c in verdict["checks"]
+        )
+        tables_html.append(
+            '<h2>Verification Checks</h2>'
+            '<table><thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
+    if isinstance(verdict.get("profiles"), dict):
+        rows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("checks_passed", 0))} pass / {_esc(v.get("checks_failed", 0))} fail</td></tr>'
+            for k, v in verdict["profiles"].items()
+        )
+        tables_html.append(
+            '<h2>Offline Profiles</h2>'
+            '<table><thead><tr><th>Profile</th><th>Verdict</th><th>Counts</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
+    if isinstance(verdict.get("series"), dict):
+        rows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("sample_count", 0))} samples ({_esc(v.get("checks_passed", 0))} pass)</td></tr>'
+            for k, v in verdict["series"].items()
+        )
+        tables_html.append(
+            '<h2>Time-Series Suites</h2>'
+            '<table><thead><tr><th>Suite</th><th>Verdict</th><th>Samples</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
+    if isinstance(verdict.get("negative_guards"), dict):
+        rows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v == "CAUGHT" else "bad"}">{_esc(v)}</td></tr>'
+            for k, v in verdict["negative_guards"].items()
+        )
+        tables_html.append(
+            '<h2>Negative Tamper Guards</h2>'
+            '<table><thead><tr><th>Tamper Case</th><th>Guard</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        "<title>NX789J Cooling Fan Verification Report</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#020617;color:#e2e8f0;font-family:-apple-system,Segoe UI,sans-serif;}\n"
+        ".wrap{max-width:920px;margin:0 auto;}\n"
+        ".hdr{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;}\n"
+        ".badge{padding:6px 14px;border-radius:999px;font-weight:700;color:#fff;font-size:13px;}\n"
+        ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:16px 0;}\n"
+        ".card{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:12px 14px;}\n"
+        ".lbl{color:#94a3b8;font-size:11px;text-transform:uppercase;letter-spacing:.04em;}\n"
+        ".val{margin-top:6px;font-size:15px;font-weight:600;font-family:monospace;}\n"
+        ".err{background:#450a0a;border:1px solid #dc2626;border-radius:8px;padding:12px;margin:12px 0;font-family:monospace;}\n"
+        "h1{margin:0;font-size:20px;} h2{margin:22px 0 10px;font-size:15px;color:#cbd5e1;}\n"
+        "table{width:100%;border-collapse:collapse;background:#0f172a;border-radius:10px;overflow:hidden;font-size:13px;}\n"
+        "th,td{padding:8px 12px;border-bottom:1px solid #1e293b;text-align:left;font-family:monospace;}\n"
+        "th{background:#1e293b;color:#cbd5e1;} .ok{color:#4ade80;font-weight:700;} .bad{color:#f87171;font-weight:700;}\n"
+        ".foot{margin-top:20px;color:#64748b;font-size:11px;font-family:monospace;}\n"
+        "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        f'<div class="hdr"><h1>NX789J Cooling Fan Verification Report</h1>'
+        f'<span class="badge" style="background:{badge_bg}">{_esc(v_str)}</span></div>\n'
+        f"{err_html}\n"
+        f'<div class="grid">{card_html}</div>\n'
+        f'<div class="chart">{svg_html}</div>\n'
+        f'{"".join(tables_html)}\n'
+        f'<div class="foot">schema={_esc(verdict.get("schema", VERIFY_SCHEMA))} | readonly={_esc(verdict.get("readonly", True))}</div>\n'
+        "</div>\n</body>\n</html>\n"
+    )
+
+
+def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]] | None = None) -> str:
+    """Render self-contained GitHub-Flavored Markdown verification report (pure LF)."""
+    v_str = str(verdict.get("verdict", "FAIL"))
+    mode = verdict.get("mode") or verdict.get("profile") or "single"
+    lines = [
+        f"# NX789J Cooling Fan Verification Report ({v_str})",
+        "",
+        f"- **Schema**: `{verdict.get('schema', VERIFY_SCHEMA)}`",
+        f"- **Verdict**: **{v_str}** (`readonly={verdict.get('readonly', True)}`)",
+        f"- **Mode**: `{mode}`",
+        f"- **Checks**: `{verdict.get('checks_passed', 0)} PASS` / `{verdict.get('checks_failed', 0)} FAIL`",
+    ]
+    if verdict.get("error"):
+        lines.append(f"- **Error**: `{verdict['error']}`")
+
+    summary = verdict.get("summary")
+    if isinstance(summary, dict):
+        lines.extend([
+            "",
+            "## Waveform Summary",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Duty Range | `{summary.get('duty_min', 0)}% .. {summary.get('duty_max', 0)}%` |",
+            f"| RPM Range | `{summary.get('rpm_min', 0)} .. {summary.get('rpm_max', 0)} RPM` |",
+            f"| Max Slew | `+{summary.get('max_up_delta', 0)}% / -{summary.get('max_down_delta', 0)}%` |",
+            f"| Status Transitions | `{summary.get('status_transitions', 0)}` |",
+            f"| Final Status / Spin | `{summary.get('final_status', '?')}` / `{summary.get('final_spin_min', 0)} min` |",
+        ])
+
+    sample_list = samples if samples is not None else []
+    if not sample_list and isinstance(verdict.get("telemetry"), dict):
+        sample_list = [verdict["telemetry"]]
+    if sample_list:
+        lines.extend([
+            "",
+            "## Telemetry Samples",
+            "",
+            "| # | Status | Mode | Duty | RPM | SoC | Batt | SOC% | LowBatt | SpinMin |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for idx, s in enumerate(sample_list):
+            if not isinstance(s, dict):
+                continue
+            bsoc = "n/a" if s.get("batt_soc") is None else f"{s.get('batt_soc')}%"
+            lines.append(
+                f"| t{idx} | `{s.get('status', '?')}` | `{s.get('mode', '?')}` | "
+                f"`{s.get('duty', 0)}%` | `{s.get('rpm', 0)}` | `{_fmt_dc(s.get('soc_dc'))}` | "
+                f"`{_fmt_dc(s.get('batt_dc'))}` | `{bsoc}` | `{s.get('low_batt_cap', False)}` | "
+                f"`{s.get('spin_min', 0)}` |"
+            )
+
+    if isinstance(verdict.get("checks"), list) and verdict["checks"]:
+        lines.extend([
+            "",
+            "## Verification Checks",
+            "",
+            "| Check | Result | Detail |",
+            "| --- | --- | --- |",
+        ])
+        for c in verdict["checks"]:
+            res = "PASS" if c.get("ok") else "FAIL"
+            det = str(c.get("detail", "")).replace("|", "\\|")
+            lines.append(f"| `{c.get('name', '?')}` | **{res}** | {det} |")
+
+    if isinstance(verdict.get("profiles"), dict):
+        lines.extend(["", "## Offline Profiles", "", "| Profile | Verdict | Checks |", "| --- | --- | --- |"])
+        for k, v in verdict["profiles"].items():
+            lines.append(f"| `{k}` | **{v.get('verdict')}** | `{v.get('checks_passed', 0)}/{v.get('checks_failed', 0)}` |")
+
+    if isinstance(verdict.get("negative_guards"), dict):
+        lines.extend(["", "## Negative Tamper Guards", "", "| Tamper Case | Guard |", "| --- | --- |"])
+        for k, v in verdict["negative_guards"].items():
+            lines.append(f"| `{k}` | **{v}** |")
+
+    return "\n".join(lines) + "\n"
+
+
+def _write_optional_outputs(
+    verdict: dict[str, Any],
+    report_samples: list[dict[str, Any]],
+    json_out: str | None,
+    report_html: str | None,
+    report_md: str | None,
+) -> str:
+    out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
+    if json_out:
+        Path(json_out).write_text(out_s, encoding="utf-8", newline="\n")
+    if report_html:
+        Path(report_html).write_text(render_report_html(verdict, report_samples), encoding="utf-8", newline="\n")
+    if report_md:
+        Path(report_md).write_text(render_report_markdown(verdict, report_samples), encoding="utf-8", newline="\n")
+    return out_s
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-12).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-13).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -1071,11 +1418,20 @@ def main(argv: list[str] | None = None) -> int:
         help="Expected operational profile to enforce.",
     )
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
+    ap.add_argument("--report-html", help="Optional path to write standalone offline HTML report with inline dual-axis SVG.")
+    ap.add_argument("--report-md", help="Optional path to write GitHub-Flavored Markdown verification report.")
     args = ap.parse_args(argv)
 
+    report_samples: list[dict[str, Any]] = []
     try:
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
+            if args.offline_fixture in ("all", "series"):
+                pos_s, _ = _make_series_fixtures()
+                q_lines, _ = pos_s["series_quiet_ramp_and_cooldown"]
+                report_samples = [json.loads(x) for x in q_lines]
+            elif isinstance(verdict.get("telemetry"), dict):
+                report_samples = [verdict["telemetry"]]
         elif args.com7_series is not None:
             verdict = run_com7_series_live(
                 count=args.com7_series,
@@ -1085,13 +1441,28 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=args.timeout,
                 assume_unplugged=args.assume_unplugged,
                 series_out=args.series_out,
+                captured_out=report_samples,
             )
         elif args.series:
             lines = parse_series_stream(Path(args.series).read_text(encoding="utf-8"))
             verdict = verify_series(lines, sample_interval_ms=args.interval_ms, assume_unplugged=args.assume_unplugged)
+            for ln in lines:
+                try:
+                    o = json.loads(ln)
+                    if isinstance(o, dict):
+                        report_samples.append(o)
+                except Exception:
+                    pass
         elif args.series_stdin:
             lines = parse_series_stream(sys.stdin.read())
             verdict = verify_series(lines, sample_interval_ms=args.interval_ms, assume_unplugged=args.assume_unplugged)
+            for ln in lines:
+                try:
+                    o = json.loads(ln)
+                    if isinstance(o, dict):
+                        report_samples.append(o)
+                except Exception:
+                    pass
         elif args.stdin:
             stream = sys.stdin.read()
             jline, diag_inline, stats_inline = extract_json_and_diag_from_stream(stream)
@@ -1116,15 +1487,11 @@ def main(argv: list[str] | None = None) -> int:
             "readonly": True,
             "error": str(exc),
         }
-        out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
-        if args.json_out:
-            Path(args.json_out).write_text(out_s, encoding="utf-8", newline="\n")
+        out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
         sys.stdout.write(out_s)
         return 2
 
-    out_s = json.dumps(verdict, ensure_ascii=False, indent=2) + "\n"
-    if args.json_out:
-        Path(args.json_out).write_text(out_s, encoding="utf-8", newline="\n")
+    out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
     sys.stdout.write(out_s)
     return 0 if verdict.get("verdict") == "PASS" else 1
 

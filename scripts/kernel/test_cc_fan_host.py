@@ -1438,6 +1438,71 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_c7oob.returncode == 2 and json.loads(r_c7oob.stdout)["verdict"] == "FAIL"
 
+        # Wave-13 --report-html & --report-md across offline-all, --series, single-sample, and hostile XSS input
+        all_html = tdp / "all.html"
+        all_md = tdp / "all.md"
+        r_all_rep = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "all",
+                "--report-html", str(all_html),
+                "--report-md", str(all_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_all_rep.returncode == 0
+        ah_raw = all_html.read_bytes()
+        am_raw = all_md.read_bytes()
+        assert b"\r" not in ah_raw and b"\r" not in am_raw, "CR byte detected in generated HTML/MD report!"
+        ah = ah_raw.decode("utf-8")
+        am = am_raw.decode("utf-8")
+        assert "<!DOCTYPE html>" in ah and "<svg " in ah and "<polyline " in ah and "</svg>" in ah
+        assert "Duty (%)" in ah and "RPM" in ah and "Offline Profiles" in ah and "Negative Tamper Guards" in ah
+        assert "<script" not in ah.lower() and "http://" not in ah and "https://" not in ah
+        assert "# NX789J Cooling Fan Verification Report (PASS)" in am and "## Telemetry Samples" in am
+
+        ser_html = tdp / "series.html"
+        ser_md = tdp / "series.md"
+        r_ser_rep = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--series", str(sfile),
+                "--report-html", str(ser_html),
+                "--report-md", str(ser_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ser_rep.returncode == 0
+        sh = ser_html.read_text(encoding="utf-8")
+        sm = ser_md.read_text(encoding="utf-8")
+        assert "<polyline " in sh and "0% .. 55%" in sh and "<script" not in sh.lower()
+        assert "## Waveform Summary" in sm and "0% .. 55%" in sm
+
+        # Single-sample gauge SVG report
+        sng_html = tdp / "single.html"
+        sng_md = tdp / "single.md"
+        r_sng = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--stdin", "--report-html", str(sng_html), "--report-md", str(sng_md),
+            ],
+            input=json.dumps(overheat_lb) + "\n", capture_output=True, text=True,
+        )
+        assert r_sng.returncode == 0
+        snh = sng_html.read_text(encoding="utf-8")
+        assert "Single-Snapshot Telemetry Gauge" in snh and "22000 RPM" in snh and "<script" not in snh.lower()
+
+        # Hostile XSS injection in malformed stream must be escaped cleanly in --report-html
+        xss_html = tdp / "xss.html"
+        r_xss = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--report-html", str(xss_html)],
+            input='{"schema":"<script>alert(1)</script>","valid":true}\n',
+            capture_output=True, text=True,
+        )
+        assert r_xss.returncode in (1, 2)
+        xh = xss_html.read_text(encoding="utf-8")
+        assert "<script" not in xh.lower() and "&lt;script&gt;alert(1)&lt;/script&gt;" in xh
+
     # Direct allowlist security test on _run_readonly_com7_cmd
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
@@ -1462,8 +1527,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     v_src = VERIFY_LIVE_PY.read_text(encoding="utf-8")
     assert "ALLOWED_READONLY_COM7_CMDS" in v_src and "--com7-series" in v_src and "run_com7_series_live(" in v_src
     assert "--series" in v_src and "verify_series(" in v_src
+    assert "--report-html" in v_src and "--report-md" in v_src and "html.escape" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series + 7 tamper + C->Py E2E + mock --com7-series + allowlist)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series + 7 tamper + C->Py E2E + mock --com7-series + HTML/MD SVG + XSS)")
 
 
 def run_static_audits() -> None:
