@@ -38,6 +38,9 @@ def gate1_static_no_create_la_context() -> None:
     assert 'sel_registerName("invalidate")' in txt
     assert 'sel_registerName("release")' in txt
     assert "NEUserNotification" in txt and "shouldPromptForLocalAuthentication" in txt
+    assert "RW_LA_ERR_INVALID_CTX" in txt and "(-10L)" in txt
+    assert "RW_LA_ERR_UNKNOWN" in txt and "(-1000L)" in txt
+    assert "RW_LA_ERR_PASSCODE_NOT_SET" in txt and "(-5L)" in txt
 
     pack_txt = PACK_PY.read_text(encoding="utf-8")
     assert "libredwood26_ne.dylib" in pack_txt and "inject_ne26.c" in pack_txt
@@ -392,6 +395,45 @@ int main(void) {
     g_mock_can_eval = YES;
     assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == YES);
     assert(g_alloc_calls == 1 && g_invalidate_calls == 1 && g_release_calls == 1 && g_live_la_objects == 0);
+
+    /* 6b2: flag ON + MKB=3 + LA/-1000 (Stage 2 MiniACM LAErrorUnknown) -> returns NO, balanced */
+    reset_counters();
+    g_mock_flag_on = true;
+    g_mock_orig_ret = YES;
+    g_mock_mkb_state = 3;
+    g_mock_can_eval = NO;
+    g_mock_err_dom = "com.apple.LocalAuthentication";
+    g_mock_err_code = -1000L;
+    assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == NO);
+    assert(g_alloc_calls == 1 && g_can_eval_calls == 1 && g_invalidate_calls == 1 && g_release_calls == 1 && g_live_la_objects == 0 && g_pool_depth == 0);
+
+    /* 6b3: flag ON + MKB=3 + LA/-5 (LAErrorPasscodeNotSet) -> returns NO, balanced */
+    reset_counters();
+    g_mock_err_code = -5L;
+    assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == NO);
+    assert(g_alloc_calls == 1 && g_can_eval_calls == 1 && g_invalidate_calls == 1 && g_release_calls == 1 && g_live_la_objects == 0 && g_pool_depth == 0);
+
+    /* 6b4: MKB=0 (passcode set) + LA/-1000 -> fail-closed YES, 0 LAContext alloc */
+    reset_counters();
+    g_mock_mkb_state = 0;
+    g_mock_err_code = -1000L;
+    assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == YES);
+    assert(g_alloc_calls == 0 && g_live_la_objects == 0 && g_pool_depth == 0);
+
+    /* 6b5: MKB=3 + wrong domain + code -1000 -> fail-closed YES, balanced */
+    reset_counters();
+    g_mock_mkb_state = 3;
+    g_mock_err_dom = "com.apple.OtherDomain";
+    g_mock_err_code = -1000L;
+    assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == YES);
+    assert(g_alloc_calls == 1 && g_invalidate_calls == 1 && g_release_calls == 1 && g_live_la_objects == 0 && g_pool_depth == 0);
+    g_mock_err_dom = "com.apple.LocalAuthentication";
+
+    /* 6b6: MKB=3 + LA/-1 (LAErrorAuthenticationFailed) -> fail-closed YES, balanced */
+    reset_counters();
+    g_mock_err_code = -1L;
+    assert(hook_should_prompt_local_auth((id)&kClsNEUserNotification, "shouldPromptForLocalAuthentication") == YES);
+    assert(g_alloc_calls == 1 && g_invalidate_calls == 1 && g_release_calls == 1 && g_live_la_objects == 0 && g_pool_depth == 0);
 
     /* 6g: MKB=3 + LAContext init fails (nil) -> fail-closed YES, 0 release on nil, 0 leaks */
     reset_counters();

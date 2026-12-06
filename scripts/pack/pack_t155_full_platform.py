@@ -833,6 +833,10 @@ strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "MTLFunctionConstantIntern
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "exchangeData:error:"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "Placeholder.mill"
 strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "_addiTunesStoreAccountType"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "FKPaymentTransactionProcessor"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "PDMerchantTokenMetadataCache"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "PDFinanceSyncManager"
+strings "$BIN_OUT/libredwood26_store.dylib" | grep -q "_queue_canInitializeContainer"
 ! strings "$BIN_OUT/libredwood26_store.dylib" | grep -qi "annibale"
 echo "  [10f/18] libredwood26_store.dylib (arm64e PAC00 + Weather/VFX/AppStore sapd Mescal + catalog + akd) OK ($(stat -c%s "$BIN_OUT/libredwood26_store.dylib") B)"
 
@@ -1392,19 +1396,22 @@ if sys.argv[3]:
         ic_txt = ic_txt + " ; " + amx_entry
     assert amx_entry in ic_txt
     assert ic_txt.count("/redwood/lib/libredwood26_audiomxd.dylib") == 1
-old_store_entry = (
+old_store_entry_v1 = (
     "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
     "AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd appleaccountd akd mobileactivationd Maps"
 )
-store_entry = old_store_entry + " Preferences"
+old_store_entry_v2 = old_store_entry_v1 + " Preferences"
+store_entry = old_store_entry_v2 + " passd"
 bio_entry = (
     "/redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences "
     "appstored amsaccountsd amsengagementd storekitd itunesstored"
 )
 ne_entry = "/redwood/lib/libredwood26_ne.dylib nehelper"
 if store_entry not in ic_txt:
-    if old_store_entry in ic_txt:
-        ic_txt = ic_txt.replace(old_store_entry, store_entry, 1)
+    if old_store_entry_v2 in ic_txt:
+        ic_txt = ic_txt.replace(old_store_entry_v2, store_entry, 1)
+    elif old_store_entry_v1 in ic_txt:
+        ic_txt = ic_txt.replace(old_store_entry_v1, store_entry, 1)
     else:
         ic_txt = ic_txt + " ; " + store_entry
 if bio_entry not in ic_txt:

@@ -15,6 +15,12 @@
  *      - ISAMSBagShim absinthe-requests fallback rules for 2FA compatibility.
  *   3. akd compatibility: optional MSHookFunction protection-class mapping (akpu/SecAccessControl -> cku)
  *      strictly limited to akd so local keychain writes succeed without hardware passcode wrapping.
+ *   4. passd compatibility (strictly scoped to passd only):
+ *      - Prevents FinanceKit/CoreDataProvider.swift:34 SIGTRAP(5) crash when com.apple.financed
+ *        is disabled under v56 CloudKit storm remediation (FKPaymentTransactionProcessor,
+ *        PDMerchantTokenMetadataCache, PDFinanceSyncManager).
+ *      - Disables PDCloudStoreContainer initialization via Apple's built-in
+ *        _queue_canInitializeContainer gate (zero CKError 4097 storm against sunk cloudd).
  */
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
@@ -59,6 +65,7 @@ static bool g_is_store_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_appleaccountd = false;
 static bool g_is_preferences = false;
+static bool g_is_passd = false;
 static bool g_is_akd = false;
 static bool g_is_mad = false;
 static bool g_needs_kc_compat = false;
@@ -136,6 +143,12 @@ static inline bool
 rw_proc_is_preferences_only(const char *proc)
 {
 	return proc != NULL && strcmp(proc, "Preferences") == 0;
+}
+
+static inline bool
+rw_proc_is_passd_only(const char *proc)
+{
+	return proc != NULL && strcmp(proc, "passd") == 0;
 }
 
 static inline rw_ams_ani_mode_t
@@ -3222,6 +3235,152 @@ install_anisette_hooks(void)
 }
 
 /* ============================================================================
+ * PART 5: passd FinanceKit SIGTRAP & CloudStore 4097 guard (strictly g_is_passd)
+ * ============================================================================ */
+
+static id
+hook_passd_fk_make_tx_proc(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return nil;
+}
+
+/* ARC-safe init ABI: consumes +1 self from alloc and returns nil (+1 retained). */
+__attribute__((ns_returns_retained))
+static id
+hook_passd_fk_tx_proc_init(__attribute__((ns_consumed)) id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return nil;
+}
+
+static void
+hook_passd_void_noop(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+}
+
+static void
+hook_passd_void_noop2(id self, SEL _cmd, id a1, id a2)
+{
+	(void)self;
+	(void)_cmd;
+	(void)a1;
+	(void)a2;
+}
+
+static BOOL
+hook_passd_bool_yes_err(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	(void)self;
+	(void)_cmd;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+static BOOL
+hook_passd_bool_yes_arg_err(id self, SEL _cmd, id arg, NSError *__autoreleasing *error)
+{
+	(void)self;
+	(void)_cmd;
+	(void)arg;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+static BOOL
+hook_passd_bool_no(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static void
+install_passd_hooks(void)
+{
+	if (!g_is_passd) {
+		return;
+	}
+	static bool done_fk = false;
+	static bool done_mt = false;
+	static bool done_fs = false;
+	static bool done_cs = false;
+
+	/* 1. Primary boot SIGTRAP(5) fix: PDServer -> +[FKPaymentTransactionProcessor makeTransactionProcessor]
+	 *    -> FinanceKit/CoreDataProvider.swift:34 try! against disabled com.apple.financed. */
+	if (!done_fk && objc_getClass("FKPaymentTransactionProcessor") != Nil) {
+		done_fk = true;
+		int cnt = 0;
+		cnt += rw_hook_method("FKPaymentTransactionProcessor", "makeTransactionProcessor",
+		    true, (IMP)hook_passd_fk_make_tx_proc, NULL) ? 1 : 0;
+		cnt += rw_hook_method("FKPaymentTransactionProcessor", "init",
+		    false, (IMP)hook_passd_fk_tx_proc_init, NULL) ? 1 : 0;
+		rw_log("redwood_store[passd]: FKPaymentTransactionProcessor guard armed (%d)\n", cnt);
+	}
+	/* 2. Secondary CoreDataProvider.background traps: all 5 direct callers in passd live in
+	 *    PDMerchantTokenMetadataCache (setup/refresh/delete/update/upcoming-payment notifications). */
+	if (!done_mt && objc_getClass("PDMerchantTokenMetadataCache") != Nil) {
+		done_mt = true;
+		int cnt = 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache", "startRefreshingMetadata",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache", "enqueueResetRequestIfNecessary",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache",
+		    "performScheduledActivityWithIdentifier:activityCriteria:",
+		    false, (IMP)hook_passd_void_noop2, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache",
+		    "updateMetadataInFinanceWithMerchantTokens:error:",
+		    false, (IMP)hook_passd_bool_yes_arg_err, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache",
+		    "deleteMetadataInFinanceForMerchantTokenWithIdentifier:error:",
+		    false, (IMP)hook_passd_bool_yes_arg_err, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache",
+		    "deleteAllMetadataInFinanceWithError:",
+		    false, (IMP)hook_passd_bool_yes_err, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache",
+		    "deleteUsageMetadataInFinanceWithError:",
+		    false, (IMP)hook_passd_bool_yes_err, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDMerchantTokenMetadataCache",
+		    "scheduleUpcomingPaymentNotificationsAtDate:error:",
+		    false, (IMP)hook_passd_bool_yes_arg_err, NULL) ? 1 : 0;
+		rw_log("redwood_store[passd]: PDMerchantTokenMetadataCache guard armed (%d)\n", cnt);
+	}
+	/* 3. Suppress PDFinanceSyncManager 8x XPC retry & retryTimer spin against disabled financed. */
+	if (!done_fs && objc_getClass("PDFinanceSyncManager") != Nil) {
+		done_fs = true;
+		int cnt = 0;
+		cnt += rw_hook_method("PDFinanceSyncManager", "setNeedsSync",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDFinanceSyncManager", "syncIfNeeded",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDFinanceSyncManager", "sync",
+		    false, (IMP)hook_passd_void_noop, NULL) ? 1 : 0;
+		rw_log("redwood_store[passd]: PDFinanceSyncManager guard armed (%d)\n", cnt);
+	}
+	/* 4. Suppress CKError 4097 CloudKit init storms via Apple's built-in _queue_canInitializeContainer gate. */
+	if (!done_cs && objc_getClass("PDCloudStoreContainer") != Nil) {
+		done_cs = true;
+		int cnt = 0;
+		cnt += rw_hook_method("PDCloudStoreContainer", "_queue_canInitializeContainer",
+		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDPassCloudStoreContainer", "_queue_canInitializeContainer",
+		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
+		cnt += rw_hook_method("PDApplePayCloudStoreContainer", "_queue_canInitializeContainer",
+		    false, (IMP)hook_passd_bool_no, NULL) ? 1 : 0;
+		rw_log("redwood_store[passd]: PDCloudStoreContainer guard armed (%d)\n", cnt);
+	}
+}
+
+/* ============================================================================
  * dyld image callback & constructor
  * ============================================================================ */
 
@@ -3231,6 +3390,11 @@ static void
 rw_install_all_objc_hooks(void)
 {
 	pthread_mutex_lock(&g_store_hook_lock);
+	if (g_is_passd) {
+		install_passd_hooks();
+		pthread_mutex_unlock(&g_store_hook_lock);
+		return;
+	}
 	if (g_is_preferences) {
 		install_anisette_hooks();
 		pthread_mutex_unlock(&g_store_hook_lock);
@@ -3251,7 +3415,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 		return;
 	}
 	/* RedwoodMetal.bundle is MH_BUNDLE (no LC_ID_DYLIB), so probe NBFunction before LC_ID_DYLIB scan */
-	if (!g_is_preferences && !__atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE)) {
+	if (!g_is_preferences && !g_is_passd && !__atomic_load_n(&g_metal_vfx_hooked, __ATOMIC_ACQUIRE)) {
 		try_hook_metal_vfx();
 	}
 	const struct load_command *cmd = (const struct load_command *)((const struct mach_header_64 *)hdr + 1);
@@ -3268,6 +3432,12 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	const char *base = strrchr(name, '/');
 	base = base != NULL ? base + 1 : name;
+	if (g_is_passd) {
+		if (strcmp(base, "FinanceKit") == 0) {
+			rw_install_all_objc_hooks();
+		}
+		return;
+	}
 	if (g_is_preferences) {
 		if (strcmp(base, "AppleAccount") == 0 || strcmp(base, "AuthKit") == 0) {
 			rw_install_all_objc_hooks();
@@ -3323,10 +3493,17 @@ redwood_store26_init(void)
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 	g_is_preferences = rw_proc_is_preferences_only(g_proc);
+	g_is_passd = rw_proc_is_passd_only(g_proc);
 	g_is_akd = (strcmp(g_proc, "akd") == 0);
 	g_is_mad = (strcmp(g_proc, "mobileactivationd") == 0);
 	if (g_is_mad) {
 		install_mad_hooks();
+		return;
+	}
+	if (g_is_passd) {
+		rw_log("redwood_store[passd]: loaded (passd_finance_cloud_guard=1)\n");
+		rw_install_all_objc_hooks();
+		_dyld_register_func_for_add_image(rw_image_added);
 		return;
 	}
 	if (g_is_preferences) {

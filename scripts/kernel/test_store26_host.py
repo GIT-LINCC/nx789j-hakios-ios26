@@ -94,6 +94,14 @@ def gate1_static_and_lf() -> None:
     assert "ASDPurchaseManager" in mtxt and "startPurchase:withResultHandler:" in mtxt
     assert "AMSPurchaseRequestEncoder" in mtxt and "encodeRequest" in mtxt
     assert 'strcmp(base, "AppStoreDaemon") == 0' in mtxt
+    # v58-wave2 (#895): passd FinanceKit SIGTRAP + CloudStore 4097 guard (strictly g_is_passd only)
+    assert "rw_proc_is_passd_only" in mtxt and "g_is_passd" in mtxt
+    assert "FKPaymentTransactionProcessor" in mtxt and "makeTransactionProcessor" in mtxt
+    assert "hook_passd_fk_tx_proc_init" in mtxt
+    assert "PDMerchantTokenMetadataCache" in mtxt and "startRefreshingMetadata" in mtxt
+    assert "deleteAllMetadataInFinanceWithError:" in mtxt and "deleteUsageMetadataInFinanceWithError:" in mtxt
+    assert "PDFinanceSyncManager" in mtxt and "PDCloudStoreContainer" in mtxt
+    assert "_queue_canInitializeContainer" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -144,7 +152,7 @@ def gate1_static_and_lf() -> None:
     assert "com.apple.passd.plist" in pack_txt and "sanitize_passd_plist" in pack_txt
     assert "com.apple.passd.in-app-payment" in pack_txt and "com.apple.passd.payment" in pack_txt and "com.apple.passd.library" in pack_txt
     assert "mobileactivationd" in pack_txt and "appleaccountd" in pack_txt
-    assert 'store_entry = old_store_entry + " Preferences"' in pack_txt
+    assert 'store_entry = old_store_entry_v2 + " passd"' in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
     bio_m = REPO / "userland/inject_bio26.m"
     assert bio_m.is_file() and b"\r\n" not in bio_m.read_bytes()
@@ -167,6 +175,7 @@ def gate1_static_and_lf() -> None:
     assert "RTLD_LAZY | RTLD_GLOBAL" in netxt
     assert "rw_ne_alloc_init_la_context" in netxt
     assert 'sel_registerName("release")' in netxt
+    assert "RW_LA_ERR_UNKNOWN" in netxt and "RW_LA_ERR_PASSCODE_NOT_SET" in netxt
     print("  PASS: static & LF hygiene verified")
 
 
@@ -437,31 +446,57 @@ int main(void) {
     assert(rw_ne_parse_flag_text("true\n", 5));
     assert(rw_ne_parse_flag_text("yes", 3));
 
-    /* 3. Decision matrix: ONLY skip when flag=ON + orig=YES + MKB=3 + can=NO + LA/-10 */
+    /* 3. Decision matrix: ONLY skip when flag=ON + orig=YES + MKB=3 + can=NO + LA/{-10,-1000,-5} */
     assert(rw_ne_should_skip_local_auth_no_passcode(
         true, true, 3, false, "com.apple.LocalAuthentication", -10));
+    assert(rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -1000));
+    assert(rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -5));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
         false, true, 3, false, "com.apple.LocalAuthentication", -10));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
+        false, true, 3, false, "com.apple.LocalAuthentication", -1000));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        false, true, 3, false, "com.apple.LocalAuthentication", -5));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, false, 3, false, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, false, 3, false, "com.apple.LocalAuthentication", -1000));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 0, false, "com.apple.LocalAuthentication", -10));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 0, false, "com.apple.LocalAuthentication", -1000));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 0, false, "com.apple.LocalAuthentication", -5));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 1, false, "com.apple.LocalAuthentication", -10));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
-        true, true, 2, false, "com.apple.LocalAuthentication", -10));
+        true, true, 2, false, "com.apple.LocalAuthentication", -1000));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
-        true, true, -1, false, "com.apple.LocalAuthentication", -10));
+        true, true, -1, false, "com.apple.LocalAuthentication", -1000));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 3, true, "com.apple.LocalAuthentication", -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, true, "com.apple.LocalAuthentication", -1000));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, true, "com.apple.LocalAuthentication", -5));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 3, false, "com.apple.LocalAuthentication", -8));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 3, false, "com.apple.LocalAuthentication", -1));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -2));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "com.apple.LocalAuthentication", -4));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 3, false, "OtherDomain", -10));
     assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, "OtherDomain", -1000));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
         true, true, 3, false, NULL, -10));
+    assert(!rw_ne_should_skip_local_auth_no_passcode(
+        true, true, 3, false, NULL, -1000));
 
 #ifndef _WIN32
     /* 4. C1 fstat validator unit tests */
@@ -599,7 +634,17 @@ int main(void) {
     assert(rw_proc_is_preferences_only("appleaccountd") == false);
     assert(rw_proc_is_preferences_only("accountsd") == false);
     assert(rw_proc_is_preferences_only("akd") == false);
+    assert(rw_proc_is_preferences_only("passd") == false);
     assert(rw_proc_is_preferences_only(NULL) == false);
+    assert(rw_proc_wants_aa_hooks("passd") == false);
+
+    assert(rw_proc_is_passd_only("passd") == true);
+    assert(rw_proc_is_passd_only("passd2") == false);
+    assert(rw_proc_is_passd_only("Passbook") == false);
+    assert(rw_proc_is_passd_only("Preferences") == false);
+    assert(rw_proc_is_passd_only("AppStore") == false);
+    assert(rw_proc_is_passd_only("") == false);
+    assert(rw_proc_is_passd_only(NULL) == false);
 
     /* 5. AMSAnisette type==1 (X-Apple-MD/M) vs type==2 (X-Apple-AMD/M) vs passthrough */
     assert(rw_ams_anisette_decide(false, 1L) == RW_AMS_ANI_PASSTHROUGH);
@@ -912,25 +957,28 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.bird" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
-    # Verify inject.conf store_entry upgrade keeps single store dylib, includes Preferences, and stays < 4000 B
-    old_store = (
+    # Verify inject.conf store_entry upgrade keeps single store dylib, includes Preferences + passd, and stays < 4000 B
+    old_store_v1 = (
         "/redwood/lib/libredwood26_store.dylib Weather WeatherWidget weatherd "
         "AppStore appstored amsaccountsd amsengagementd storekitd itunesstored jetpackassetd accountsd appleaccountd akd mobileactivationd Maps"
     )
-    new_store = old_store + " Preferences"
+    old_store_v2 = old_store_v1 + " Preferences"
+    new_store = old_store_v2 + " passd"
     base_ic = (
         "/redwood/lib/libredwood26_t112.dylib SpringBoard ; "
         "/redwood/lib/libredwood26_settings.dylib Preferences Passwords ; "
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview VoiceMemos ; "
         "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper ; "
         "/redwood/lib/libredwood26_audiomxd.dylib audiomxd ; "
-        + old_store
+        + old_store_v1
         + " ; /redwood/lib/libredwood26_bio.dylib AppStore Passwords Preferences appstored amsaccountsd amsengagementd storekitd itunesstored ; "
         "/redwood/lib/libredwood26_ne.dylib nehelper"
     )
-    upgraded = base_ic.replace(old_store, new_store, 1)
+    upgraded = base_ic.replace(old_store_v1, new_store, 1)
     assert upgraded.count("/redwood/lib/libredwood26_store.dylib") == 1
     assert new_store in upgraded and len(upgraded) < 4000
+    upgraded_from_v2 = base_ic.replace(old_store_v1, old_store_v2, 1).replace(old_store_v2, new_store, 1)
+    assert upgraded_from_v2 == upgraded
 
     # v58 (#883): Verify sanitize_passd_plist strips all 20 non-payment services & background wakeups
     import pack_t155_full_platform as pfp

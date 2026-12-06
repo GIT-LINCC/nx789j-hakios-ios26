@@ -6,13 +6,15 @@
  *
  * Root cause fixed:
  *   On NX789J without Apple SEP / device passcode (MKBGetDeviceLockState(NULL) == 3),
- *   coreauthd returns LAErrorInvalidContext (-10) instead of LAErrorPasscodeNotSet (-5)
- *   for -[LAContext canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:].
+ *   coreauthd returns LAErrorInvalidContext (-10, pre-Stage2) or LAErrorUnknown (-1000,
+ *   Stage 2 MiniAppleCredentialManager "ACM verification of DeviceOwnerAuthentication
+ *   on ACMContext N failed: -7") instead of LAErrorPasscodeNotSet (-5) for
+ *   -[LAContext canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:].
  *   Inside nehelper, +[NEUserNotification shouldPromptForLocalAuthentication] (0x1bd3402ac)
- *   checks strictly `err.code == -5` (`cmn x0, #0x5`). Because -10 != -5, it returns YES,
+ *   checks strictly `err.code == -5` (`cmn x0, #0x5`). Because -10/-1000 != -5, it returns YES,
  *   deferring VPN save to Preferences (LocalAuthenticationTrigger) where
  *   +[NEUserNotification promptForLocalAuthenticationWithReason:...] fails immediately
- *   with -10 and Preferences bounces back to the caller app via SBSLaunchApplicationWithIdentifier,
+ *   and Preferences bounces back to the caller app via SBSLaunchApplicationWithIdentifier,
  *   causing an endless "Allow -> Settings -> bounce back" loop without saving.
  *
  * Safety & reversibility invariants:
@@ -26,7 +28,8 @@
  *     (`rm -f ...`) takes effect immediately with no reboot or nehelper restart required.
  *   - Fail-closed: NEVER bypasses Apple's "Allow / Don't Allow" consent dialog; NEVER activates
  *     when a device passcode is set (MKBGetDeviceLockState != 3), when LAContext can evaluate,
- *     or when LAContext returns any error other than com.apple.LocalAuthentication code -10.
+ *     or when LAContext returns any error other than com.apple.LocalAuthentication codes
+ *     -10 (LAErrorInvalidContext), -1000 (LAErrorUnknown), or -5 (LAErrorPasscodeNotSet).
  */
 #include <errno.h>
 #include <stdbool.h>
@@ -44,9 +47,11 @@
 #define RW_NE_FLAG_MAX_BYTES     256
 #define RW_LA_FRAMEWORK_PATH     "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication"
 #define RW_LA_ERROR_DOMAIN       "com.apple.LocalAuthentication"
-#define RW_LA_POLICY_OWNER_AUTH  2L
-#define RW_LA_ERR_INVALID_CTX    (-10L)
-#define RW_MKB_LOCK_DISABLED     3
+#define RW_LA_POLICY_OWNER_AUTH     2L
+#define RW_LA_ERR_PASSCODE_NOT_SET  (-5L)
+#define RW_LA_ERR_INVALID_CTX       (-10L)
+#define RW_LA_ERR_UNKNOWN           (-1000L)
+#define RW_MKB_LOCK_DISABLED        3
 
 /* ---- Pure decision helpers (shared verbatim with host ASan+UBSan unit tests) ---- */
 
@@ -104,7 +109,9 @@ rw_ne_should_skip_local_auth_no_passcode(
 	if (la_err_domain == NULL || strcmp(la_err_domain, RW_LA_ERROR_DOMAIN) != 0) {
 		return false;
 	}
-	return la_err_code == RW_LA_ERR_INVALID_CTX;
+	return la_err_code == RW_LA_ERR_INVALID_CTX ||
+	       la_err_code == RW_LA_ERR_UNKNOWN ||
+	       la_err_code == RW_LA_ERR_PASSCODE_NOT_SET;
 }
 
 #ifndef _WIN32
