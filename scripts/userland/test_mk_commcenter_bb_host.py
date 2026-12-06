@@ -98,8 +98,17 @@ def check_hygiene(repo_root: Path) -> None:
     assert "rw_bb26_verify_enter" in cxx_txt and "rw_bb26_verify_leave" in cxx_txt
     assert "g_cb_verify_depth" in c_txt
     assert mcc.COMMCENTER_BASE_SHOULD_AP_SYM in c_txt
+    # Wave 6 static checks: zero new boot-args, real framed capability symbols & SMS fallback
+    assert "_ZN12capabilities5radio25getPacketFilteringVersionEv" in c_txt
+    assert "_ZN12capabilities2ct45supportsSimultaneousNRStandaloneInDualSIMModeEv" in c_txt
+    assert "TransportFallback" in c_txt
+    for forbidden_ba in ("\"bb_sms_fallback\"", "\"bb_pkt_filter\"", "\"bb_dsds_dual_sa\""):
+        assert forbidden_ba not in c_txt, f"Wave 6 violation: new boot-arg token forbidden: {forbidden_ba}"
+    w6_doc = repo_root / "docs/baseband/wave6_23g90_commcenter_re.md"
+    if w6_doc.is_file():
+        assert b"\r" not in w6_doc.read_bytes(), f"CR byte found in {w6_doc}"
 
-    print("[PASS] 1. Hygiene & D4-1/D4-2 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 7 cold hooks + verify guard + NoSkywalk)")
+    print("[PASS] 1. Hygiene & D4-1/D4-2/Wave6 static checks (pure LF CR=0, O_NOFOLLOW|O_CLOEXEC|0644, 7 cold hooks + verify guard + NoSkywalk + Wave6)")
 
 
 def test_real_commcenter_e2e(re_dir: Path, work_dir: Path, host_bin: Path) -> dict:
@@ -366,6 +375,24 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
                 0xD65F0FFF,
             ),
         ),
+        "getPacketFilteringVersion": (
+            0x1CDE144E4,
+            (
+                0xD503237F, 0xA9BE4FF4, 0xA9017BFD, 0x910043FD,
+                0xF00F94A8, 0x91282108, 0x38BFC108, 0x360000C8,
+                0xF00F94A8, 0xB9498900, 0xA9417BFD, 0xA8C24FF4,
+                0xD65F0FFF,
+            ),
+        ),
+        "supportsSimultaneousNRStandaloneInDualSIMMode": (
+            0x1CDE305A4,
+            (
+                0xD503237F, 0xA9BE4FF4, 0xA9017BFD, 0x910043FD,
+                0xF00F93C8, 0x91158108, 0x38BFC108, 0x360000C8,
+                0xD00F93C8, 0x397C7500, 0xA9417BFD, 0xA8C24FF4,
+                0xD65F0FFF,
+            ),
+        ),
     }
     for name, (va, words) in expected_framed.items():
         off = text_fileoff + (va - text_vmaddr)
@@ -472,7 +499,7 @@ def test_libtelephony_cap_prologues_match_real_binary(re_dir: Path) -> None:
 
     ff_tag = "+ 1 featureflags 22-insn" if ff_checked else "(DSC optional)"
     ipt_tag = "+ 4 libIPTelephony prologues & 5 offsets" if ipt_checked else "(libIPTelephony optional)"
-    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 2 framed eSIM/Vinyl {ff_tag} {ipt_tag})")
+    print(f"[PASS] 4. Real 23G90 prologues match inject_bb26.c (3 bool + 4 framed eSIM/Vinyl/Wave6 {ff_tag} {ipt_tag})")
 
 
 def test_inject_bb26_host_and_arm64e(
@@ -515,7 +542,7 @@ def test_inject_bb26_host_and_arm64e(
             env=host_env,
         )
         res = run_cmd([str(host_bin_exe)], env=host_env)
-        assert "[PASS] inject_bb26 host unit tests (all 11 suites" in res.stdout, res.stdout
+        assert "[PASS] inject_bb26 host unit tests (all 12 suites" in res.stdout, res.stdout
 
     # 5b. Authoritative arm64e dylib build + tapi-tbd v4 stubs + x8 sret disasm + chained-fixups + codesign audit
     dylib_info = mcc.build_inject_bb26(repo_root, out_dir, host_bin=host_bin, ios_sdk=ios_sdk)
@@ -543,7 +570,7 @@ def test_inject_bb26_host_and_arm64e(
     assert mcc.sha256_bytes((out_dir / "libredwood26_bb.dylib").read_bytes()) == dylib_info["sha256"]
 
     print(
-        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (11/11) + arm64e dylib build/sign/audit OK "
+        f"[PASS] 5. inject_bb26 host ASan+LSan+UBSan (12/12) + arm64e dylib build/sign/audit OK "
         f"({dylib_info['size']} B, 7 interpose / 112 B, x8 sret verified, sha256={dylib_info['sha256'][:16]}...)"
     )
     return dylib_info

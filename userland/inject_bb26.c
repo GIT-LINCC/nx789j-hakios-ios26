@@ -74,6 +74,20 @@
  *        __DATA_DIRTY g_has_env_overrides=1 if dispatch_once already ran before constructor.
  *      - Belt #2 (covers CommCenter GOT directly): DYLD_INTERPOSE(_os_feature_enabled_impl)
  *        returning false for ("ipTelephony", "PSVoiceOnApUseSkywalk").
+ *   5. Wave 6 23G90 CommCenter Reliability & DSDS Hygiene (CommCenter only; ZERO new
+ *      boot-args, ZERO new DYLD_INTERPOSE entries; env-overridable via HAKIOS_BB_*):
+ *      - SMS TransportFallback (default ON; disable with HAKIOS_BB_SMS_FALLBACK=0):
+ *        In 23G90 Unicom_cn / ChinaTelecom_USIM_cn / CBN_cn bundles, IMSConfig.SMS
+ *        sets TransportFallback=False (or omits it). When an existing IMSConfig["SMS"]
+ *        subdict is loaded outside VerifyCarrierBundleSignature, force TransportFallback=true
+ *        so failed IMS SIP MESSAGE cleanly falls back to 3GPP NAS (WMS 0x0020).
+ *      - Disable Apple dormancy packet filtering (default ON; restore with HAKIOS_BB_PKT_FILTER=1):
+ *        Override capabilities::radio::getPacketFilteringVersion() (0x1cde144e4, framed u32)
+ *        from 3 -> 0 so QMIDormancyCommandDriver takes its clean no-op branch instead of
+ *        sending unsupported Apple WDS 0x5559/0x555C/0x5564 drop-filter requests on sleep.
+ *      - Disable simultaneous dual-SIM 5G SA assumption (default ON; restore with HAKIOS_BB_DSDS_DUAL_SA=1):
+ *        Override capabilities::ct::supportsSimultaneousNRStandaloneInDualSIMMode()
+ *        (0x1cde305a4, framed u8) from 1 -> 0 so WRM DDS arbitration aligns with SM8750 DSDS.
  */
 
 #include <stdbool.h>
@@ -131,6 +145,9 @@ typedef struct {
 	bool disable_panic_on_reset;
 	bool no_esim;
 	bool disable_skywalk;
+	bool sms_fallback;
+	bool disable_pkt_filter;
+	bool disable_dsds_dual_sa;
 } rw_bb26_policy_t;
 
 typedef struct {
@@ -141,7 +158,7 @@ typedef struct {
 typedef struct {
 	uint64_t guard_addr;
 	uint64_t value_addr;
-	uint8_t  value_width; /* 4 (ldr w0) or 8 (ldr x0) */
+	uint8_t  value_width; /* 1 (ldrb w0), 4 (ldr w0), or 8 (ldr x0) */
 } rw_bb26_cap_scalar_cache_t;
 
 typedef struct {
@@ -302,6 +319,9 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	out->disable_panic_on_reset = true;
 	out->no_esim = true;
 	out->disable_skywalk = true;
+	out->sms_fallback = true;
+	out->disable_pkt_filter = true;
+	out->disable_dsds_dual_sa = true;
 
 	if (rw_bb26_parse_bootarg_bool(bootargs, "bb_fake_boot", &v)) {
 		out->fake_boot = v;
@@ -339,6 +359,27 @@ rw_bb26_resolve_policy(const char *bootargs, const char *env_fake_boot, const ch
 	}
 	if (rw_bb26_parse_env_bool(env_skywalk, &v)) {
 		out->disable_skywalk = !v;
+	}
+}
+
+/* Wave 6 env-only overrides (ZERO new kern.bootargs tokens; cmdline budget preserved) */
+static void
+rw_bb26_resolve_wave6_env(const char *env_sms_fallback, const char *env_pkt_filter,
+    const char *env_dsds_dual_sa, rw_bb26_policy_t *out)
+{
+	bool v = false;
+
+	if (out == NULL) {
+		return;
+	}
+	if (rw_bb26_parse_env_bool(env_sms_fallback, &v)) {
+		out->sms_fallback = v;
+	}
+	if (rw_bb26_parse_env_bool(env_pkt_filter, &v)) {
+		out->disable_pkt_filter = !v;
+	}
+	if (rw_bb26_parse_env_bool(env_dsds_dual_sa, &v)) {
+		out->disable_dsds_dual_sa = !v;
 	}
 }
 
@@ -564,7 +605,8 @@ rw_bb26_apply_cap_override_raw(volatile uint8_t *guard_ptr, volatile uint8_t *fl
  *   [6]  ldaprb w8, [x8]              (0x38bfc108)
  *   [7]  tbz    w8, #0, <init_label>  (forward branch)
  *   [8]  adrp   x8, <val_page>
- *   [9]  ldr    w0, [x8, #imm12*4]    (width=4) OR ldr x0, [x8, #imm12*8] (width=8)
+ *   [9]  ldrb   w0, [x8, #imm12]      (width=1) OR
+ *        ldr    w0, [x8, #imm12*4]    (width=4) OR ldr x0, [x8, #imm12*8] (width=8)
  *   [10] ldp    x29, x30, [sp, #16]   (0xa9417bfd)
  *   [11] ldp    x20, x19, [sp], #32   (0xa8c24ff4)
  *   [12] retab                        (0xd65f0fff)
@@ -608,7 +650,10 @@ rw_bb26_decode_cap_framed_scalar_cache(uint64_t fn_pc, const uint32_t insns[RW_B
 	if (!rw_bb26_decode_adrp_x8(fn_pc + 32u, insns[8], &val_page)) {
 		return false;
 	}
-	if ((insns[9] & 0xFFC003FFu) == 0xB9400100u) {
+	if ((insns[9] & 0xFFC003FFu) == 0x39400100u) {
+		val_off = (insns[9] >> 10) & 0xFFFu;
+		width = 1u;
+	} else if ((insns[9] & 0xFFC003FFu) == 0xB9400100u) {
 		val_off = ((insns[9] >> 10) & 0xFFFu) * 4u;
 		width = 4u;
 	} else if ((insns[9] & 0xFFC003FFu) == 0xF9400100u) {
@@ -644,13 +689,16 @@ static bool
 rw_bb26_apply_cap_override_scalar(volatile uint8_t *guard_ptr, volatile void *val_ptr,
     uint8_t width, uint64_t desired)
 {
-	if (guard_ptr == NULL || val_ptr == NULL || (width != 4u && width != 8u)) {
+	if (guard_ptr == NULL || val_ptr == NULL || (width != 1u && width != 4u && width != 8u)) {
 		return false;
 	}
 	if ((__atomic_load_n(guard_ptr, __ATOMIC_ACQUIRE) & 1u) == 0u) {
 		return false;
 	}
-	if (width == 4u) {
+	if (width == 1u) {
+		__atomic_store_n((volatile uint8_t *)val_ptr, desired != 0uLL ? (uint8_t)1u : (uint8_t)0u,
+		    __ATOMIC_RELEASE);
+	} else if (width == 4u) {
 		__atomic_store_n((volatile uint32_t *)val_ptr, (uint32_t)desired, __ATOMIC_RELEASE);
 	} else {
 		__atomic_store_n((volatile uint64_t *)val_ptr, desired, __ATOMIC_RELEASE);
@@ -1025,7 +1073,9 @@ rw_bb26_alias_rtp_controllers_raw(rw_bb26_ctrl_map_t *map, void (*release_fn)(vo
  * ------------------------------------------------------------------------- */
 
 static int g_ap_media_active;
+static int g_sms_fallback_active;
 static uint32_t g_ims_patch_count;
+static uint32_t g_sms_fallback_patch_count;
 static uint32_t g_verify_bypass_count;
 static _Thread_local uint32_t g_cb_verify_depth;
 
@@ -1098,7 +1148,7 @@ static const int kCFTypeDictionaryValueCallBacks = 1;
 #define kCFBooleanTrue ((CFBooleanRef)&g_mock_true)
 #define kCFBooleanFalse ((CFBooleanRef)&g_mock_false)
 
-static struct mock_cf_obj g_mock_str_pool[32];
+static struct mock_cf_obj g_mock_str_pool[64];
 static size_t g_mock_str_pool_used;
 
 static CFStringRef
@@ -1109,7 +1159,7 @@ mock_cfstr(const char *s)
 			return &g_mock_str_pool[i];
 		}
 	}
-	if (g_mock_str_pool_used >= 32u) {
+	if (g_mock_str_pool_used >= 64u) {
 		abort();
 	}
 	struct mock_cf_obj *o = &g_mock_str_pool[g_mock_str_pool_used++];
@@ -1360,7 +1410,9 @@ rw_bb26_clone_or_create_subdict(CFDictionaryRef parent, CFStringRef key)
 CFTypeRef
 rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 {
-	if (__builtin_expect(plist == NULL || __atomic_load_n(&g_ap_media_active, __ATOMIC_ACQUIRE) == 0, 1)) {
+	bool do_ap = __atomic_load_n(&g_ap_media_active, __ATOMIC_ACQUIRE) != 0;
+	bool do_sms = __atomic_load_n(&g_sms_fallback_active, __ATOMIC_ACQUIRE) != 0;
+	if (__builtin_expect(plist == NULL || (!do_ap && !do_sms), 1)) {
 		return plist;
 	}
 	/*
@@ -1388,6 +1440,13 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		return plist;
 	}
 
+	/* Wave 6: only mutate IMSConfig["SMS"] when the plist already carries an SMS subdict */
+	CFTypeRef orig_sms = CFDictionaryGetValue((CFDictionaryRef)orig_ims, CFSTR("SMS"));
+	bool patch_sms = do_sms && orig_sms != NULL && CFGetTypeID(orig_sms) == CFDictionaryGetTypeID();
+	if (!do_ap && !patch_sms) {
+		return plist;
+	}
+
 	CFMutableDictionaryRef root_mut = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, root);
 	if (root_mut == NULL) {
 		return plist;
@@ -1399,13 +1458,27 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		return plist;
 	}
 
-	CFMutableDictionaryRef media_mut = rw_bb26_clone_or_create_subdict(ims_mut, CFSTR("Media"));
-	CFMutableDictionaryRef voap_mut = media_mut != NULL
-	    ? rw_bb26_clone_or_create_subdict(media_mut, CFSTR("VoiceOnAP"))
-	    : NULL;
-	CFMutableDictionaryRef int_mut = rw_bb26_clone_or_create_subdict(ims_mut, CFSTR("Internal"));
+	CFMutableDictionaryRef media_mut = NULL;
+	CFMutableDictionaryRef voap_mut = NULL;
+	CFMutableDictionaryRef int_mut = NULL;
+	CFMutableDictionaryRef sms_mut = NULL;
 
-	if (media_mut == NULL || voap_mut == NULL || int_mut == NULL) {
+	if (do_ap) {
+		media_mut = rw_bb26_clone_or_create_subdict(ims_mut, CFSTR("Media"));
+		voap_mut = media_mut != NULL
+		    ? rw_bb26_clone_or_create_subdict(media_mut, CFSTR("VoiceOnAP"))
+		    : NULL;
+		int_mut = rw_bb26_clone_or_create_subdict(ims_mut, CFSTR("Internal"));
+	}
+	if (patch_sms) {
+		sms_mut = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)orig_sms);
+	}
+
+	if ((do_ap && (media_mut == NULL || voap_mut == NULL || int_mut == NULL)) ||
+	    (patch_sms && sms_mut == NULL)) {
+		if (sms_mut != NULL) {
+			CFRelease(sms_mut);
+		}
 		if (int_mut != NULL) {
 			CFRelease(int_mut);
 		}
@@ -1420,18 +1493,28 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		return plist;
 	}
 
-	/* 1. Override Default.bundle/overrides_V53_V54_V57.plist EnableAPOnlyMode = False -> True */
-	CFDictionarySetValue(voap_mut, CFSTR("EnableAPOnlyMode"), kCFBooleanTrue);
-	CFDictionarySetValue(media_mut, CFSTR("VoiceOnAP"), voap_mut);
-	CFRelease(voap_mut);
-	CFDictionarySetValue(ims_mut, CFSTR("Media"), media_mut);
-	CFRelease(media_mut);
+	if (do_ap) {
+		/* 1. Override Default.bundle/overrides_V53_V54_V57.plist EnableAPOnlyMode = False -> True */
+		CFDictionarySetValue(voap_mut, CFSTR("EnableAPOnlyMode"), kCFBooleanTrue);
+		CFDictionarySetValue(media_mut, CFSTR("VoiceOnAP"), voap_mut);
+		CFRelease(voap_mut);
+		CFDictionarySetValue(ims_mut, CFSTR("Media"), media_mut);
+		CFRelease(media_mut);
 
-	/* 2. Override ImsDefaultPrefs UseAPMediaStack = false -> true and AllowRTPStackHandover = true -> false */
-	CFDictionarySetValue(int_mut, CFSTR("UseAPMediaStack"), kCFBooleanTrue);
-	CFDictionarySetValue(int_mut, CFSTR("AllowRTPStackHandover"), kCFBooleanFalse);
-	CFDictionarySetValue(ims_mut, CFSTR("Internal"), int_mut);
-	CFRelease(int_mut);
+		/* 2. Override ImsDefaultPrefs UseAPMediaStack = false -> true and AllowRTPStackHandover = true -> false */
+		CFDictionarySetValue(int_mut, CFSTR("UseAPMediaStack"), kCFBooleanTrue);
+		CFDictionarySetValue(int_mut, CFSTR("AllowRTPStackHandover"), kCFBooleanFalse);
+		CFDictionarySetValue(ims_mut, CFSTR("Internal"), int_mut);
+		CFRelease(int_mut);
+	}
+	uint32_t sms_cnt = 0u;
+	if (patch_sms) {
+		/* 3. Wave 6: Enable IMS->NAS SMS fallback on Unicom_cn / ChinaTelecom_USIM_cn / CBN_cn */
+		CFDictionarySetValue(sms_mut, CFSTR("TransportFallback"), kCFBooleanTrue);
+		CFDictionarySetValue(ims_mut, CFSTR("SMS"), sms_mut);
+		CFRelease(sms_mut);
+		sms_cnt = __atomic_add_fetch(&g_sms_fallback_patch_count, 1u, __ATOMIC_RELAXED);
+	}
 
 	CFDictionarySetValue(root_mut, CFSTR("IMSConfig"), ims_mut);
 	CFRelease(ims_mut);
@@ -1440,10 +1523,12 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	CFRelease(plist);
 
 	uint32_t cnt = __atomic_add_fetch(&g_ims_patch_count, 1u, __ATOMIC_RELAXED);
-	bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u EnableAPOnlyMode=true UseAPMediaStack=true AllowRTPStackHandover=false)\n",
-	    src != NULL ? src : "?", cnt);
+	bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u ap=%d sms_fb=%u)\n",
+	    src != NULL ? src : "?", cnt, do_ap ? 1 : 0, sms_cnt);
 #ifndef RW_BB26_HOST_TEST
-	rw_bb26_maybe_nudge_rtp_guard(true);
+	if (do_ap) {
+		rw_bb26_maybe_nudge_rtp_guard(true);
+	}
 #endif
 	return root_mut;
 }
@@ -1815,7 +1900,18 @@ rw_bb26_override_capability_scalar(const char *dlsym_name, const char *label, ui
 
 	uint64_t before;
 	uint64_t after;
-	if (expected_width == 4u) {
+	if (expected_width == 1u) {
+		typedef uint8_t (*cap_u8_fn_t)(void);
+		cap_u8_fn_t fn = (cap_u8_fn_t)sym;
+		before = (uint64_t)fn();
+		if (!rw_bb26_apply_cap_override_scalar((volatile uint8_t *)(uintptr_t)cache.guard_addr,
+		    (volatile void *)(uintptr_t)cache.value_addr, 1u, desired)) {
+			bb_log("hakios-bb: %s guard uninitialized at 0x%llx (skipped)\n", label,
+			    (unsigned long long)cache.guard_addr);
+			return;
+		}
+		after = (uint64_t)fn();
+	} else if (expected_width == 4u) {
 		typedef uint32_t (*cap_u32_fn_t)(void);
 		cap_u32_fn_t fn = (cap_u32_fn_t)sym;
 		before = (uint64_t)fn();
@@ -1826,7 +1922,7 @@ rw_bb26_override_capability_scalar(const char *dlsym_name, const char *label, ui
 			return;
 		}
 		after = (uint64_t)fn();
-	} else {
+	} else if (expected_width == 8u) {
 		typedef uint64_t (*cap_u64_fn_t)(void);
 		cap_u64_fn_t fn = (cap_u64_fn_t)sym;
 		before = fn();
@@ -1837,6 +1933,9 @@ rw_bb26_override_capability_scalar(const char *dlsym_name, const char *label, ui
 			return;
 		}
 		after = fn();
+	} else {
+		bb_log("hakios-bb: %s unsupported scalar width=%u (skipped)\n", label, (unsigned)expected_width);
+		return;
 	}
 
 	bb_log("hakios-bb: %s %llu -> %llu (val=0x%llx width=%u guard=0x%llx)\n", label,
@@ -1883,16 +1982,26 @@ rw_bb26_init(void)
 	rw_bb26_resolve_policy(bootargs, getenv("HAKIOS_BB_FAKE_BOOT"), getenv("HAKIOS_BB_AP_MEDIA"),
 	    getenv("HAKIOS_BB_BLOCK_RESETS"), getenv("HAKIOS_BB_PANIC_ON_RESET"),
 	    getenv("HAKIOS_BB_NO_ESIM"), getenv("HAKIOS_BB_SKYWALK"), &pol);
+	rw_bb26_resolve_wave6_env(getenv("HAKIOS_BB_SMS_FALLBACK"), getenv("HAKIOS_BB_PKT_FILTER"),
+	    getenv("HAKIOS_BB_DSDS_DUAL_SA"), &pol);
 
-	bool enable_ap_hooks = pol.ap_media_stack && rw_bb26_is_commcenter(prog);
-	bool enable_skywalk_fix = pol.disable_skywalk && rw_bb26_is_commcenter(prog);
+	bool is_cc = rw_bb26_is_commcenter(prog);
+	bool enable_ap_hooks = pol.ap_media_stack && is_cc;
+	bool enable_skywalk_fix = pol.disable_skywalk && is_cc;
+	bool enable_sms_fallback = pol.sms_fallback && is_cc;
+	bool enable_no_pkt_filter = pol.disable_pkt_filter && is_cc;
+	bool enable_no_dsds_dual_sa = pol.disable_dsds_dual_sa && is_cc;
 
-	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d\n",
+	bb_log("hakios-bb: init proc=%s pid=%d fake_boot=%d ap_media=%d block_resets=%d no_reset_panic=%d no_esim=%d no_skywalk=%d sms_fb=%d no_pkt_flt=%d no_dual_sa=%d\n",
 	    prog, (int)getpid(), (int)pol.fake_boot, (int)enable_ap_hooks, (int)pol.block_resets,
-	    (int)pol.disable_panic_on_reset, (int)pol.no_esim, (int)enable_skywalk_fix);
+	    (int)pol.disable_panic_on_reset, (int)pol.no_esim, (int)enable_skywalk_fix,
+	    (int)enable_sms_fallback, (int)enable_no_pkt_filter, (int)enable_no_dsds_dual_sa);
 
 	rw_bb26_log_mobilegestalt();
 
+	if (enable_sms_fallback) {
+		__atomic_store_n(&g_sms_fallback_active, 1, __ATOMIC_RELEASE);
+	}
 	if (enable_ap_hooks) {
 		__atomic_store_n(&g_ap_media_active, 1, __ATOMIC_RELEASE);
 		rw_bb26_init_ipt_rtp_guard();
@@ -1924,6 +2033,23 @@ rw_bb26_init(void)
 		    "capabilities::ct::getProvisioningProfileSupport", 4u, 0uLL);
 		rw_bb26_override_capability_scalar("_ZN12capabilities2ct23supportedVinylSlotCountEv",
 		    "capabilities::ct::supportedVinylSlotCount", 8u, 0uLL);
+	}
+	if (enable_no_pkt_filter) {
+		/*
+		 * Wave 6: SM8750 MPSS has no Apple WDS 0x5559/0x555C/0x5564 dormancy packet filter.
+		 * Setting getPacketFilteringVersion -> 0 makes QMIDormancyCommandDriver take its
+		 * native clean no-op path (0x23e190074) on dark-screen sleep/wake transitions.
+		 */
+		rw_bb26_override_capability_scalar("_ZN12capabilities5radio25getPacketFilteringVersionEv",
+		    "capabilities::radio::getPacketFilteringVersion", 4u, 0uLL);
+	}
+	if (enable_no_dsds_dual_sa) {
+		/*
+		 * Wave 6: Prevent CommCenter WRM DDS arbitration (0x1008f6c18/0x100907a00) from
+		 * assuming simultaneous dual-SIM 5G SA on SM8750 when secondary SIM is idle/inactive.
+		 */
+		rw_bb26_override_capability_scalar("_ZN12capabilities2ct45supportsSimultaneousNRStandaloneInDualSIMModeEv",
+		    "capabilities::ct::supportsSimultaneousNRStandaloneInDualSIMMode", 1u, 0uLL);
 	}
 }
 
@@ -2207,9 +2333,10 @@ main(void)
 		ASSERT_TRUE(g_mock_cf_live_objs == 0);
 	}
 
-	/* 5e. Disabled gate (g_ap_media_active=0) passes IMSConfig through untouched */
+	/* 5e. Disabled gate (g_ap_media_active=0, g_sms_fallback_active=0) passes IMSConfig through untouched */
 	{
 		__atomic_store_n(&g_ap_media_active, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_sms_fallback_active, 0, __ATOMIC_RELEASE);
 		uint32_t before_cnt = g_ims_patch_count;
 		CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
 		CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
@@ -2624,7 +2751,179 @@ main(void)
 		ASSERT_TRUE(n_bb.ctrl_ptr == bb_obj && ap3.shared_owners == 0);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 11 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia, ASan+LSan+UBSan clean)\n");
+	/* 12. Wave 6: SMS TransportFallback + framed u32 getPacketFilteringVersion + framed u8 DSDS Dual-SA */
+	{
+		/* 12a. Wave 6 policy defaults & env-only overrides (zero boot-arg footprint) */
+		rw_bb26_policy_t w6pol;
+		rw_bb26_resolve_policy("bb_sms_fallback=0 bb_pkt_filter=1 bb_dsds_dual_sa=1",
+		    NULL, NULL, NULL, NULL, NULL, NULL, &w6pol);
+		ASSERT_TRUE(w6pol.sms_fallback == true);
+		ASSERT_TRUE(w6pol.disable_pkt_filter == true);
+		ASSERT_TRUE(w6pol.disable_dsds_dual_sa == true);
+
+		rw_bb26_resolve_wave6_env("invalid", "maybe", "2", &w6pol);
+		ASSERT_TRUE(w6pol.sms_fallback == true);
+		ASSERT_TRUE(w6pol.disable_pkt_filter == true);
+		ASSERT_TRUE(w6pol.disable_dsds_dual_sa == true);
+
+		rw_bb26_resolve_wave6_env("0", "1", "true", &w6pol);
+		ASSERT_TRUE(w6pol.sms_fallback == false);
+		ASSERT_TRUE(w6pol.disable_pkt_filter == false);
+		ASSERT_TRUE(w6pol.disable_dsds_dual_sa == false);
+
+		rw_bb26_resolve_wave6_env("true", "0", "false", &w6pol);
+		ASSERT_TRUE(w6pol.sms_fallback == true);
+		ASSERT_TRUE(w6pol.disable_pkt_filter == true);
+		ASSERT_TRUE(w6pol.disable_dsds_dual_sa == true);
+
+		/* 12b. Real 23G90 framed prologues: getPacketFilteringVersion (u32) & supportsSimultaneousNRStandaloneInDualSIMMode (u8) */
+		rw_bb26_cap_scalar_cache_t sc;
+		const uint32_t pkt_flt_insns[RW_BB26_CAP_FRAMED_INSNS] = {
+			0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+			0xf00f94a8u, 0x91282108u, 0x38bfc108u, 0x360000c8u,
+			0xf00f94a8u, 0xb9498900u, 0xa9417bfdu, 0xa8c24ff4u,
+			0xd65f0fffu
+		};
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde144e4uLL, pkt_flt_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0aba08uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0ab988uLL);
+		ASSERT_TRUE(sc.value_width == 4u);
+
+		const uint32_t dual_sa_insns[RW_BB26_CAP_FRAMED_INSNS] = {
+			0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+			0xf00f93c8u, 0x91158108u, 0x38bfc108u, 0x360000c8u,
+			0xd00f93c8u, 0x397c7500u, 0xa9417bfdu, 0xa8c24ff4u,
+			0xd65f0fffu
+		};
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde305a4uLL, dual_sa_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab560uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0aaf1duLL);
+		ASSERT_TRUE(sc.value_width == 1u);
+		/* ASLR slide invariance (+0x22000000) */
+		ASSERT_TRUE(rw_bb26_decode_cap_framed_scalar_cache(0x1cde305a4uLL + 0x22000000uLL, dual_sa_insns, &sc));
+		ASSERT_TRUE(sc.guard_addr == 0x1ed0ab560uLL + 0x22000000uLL);
+		ASSERT_TRUE(sc.value_addr == 0x1ed0aaf1duLL + 0x22000000uLL);
+		ASSERT_TRUE(sc.value_width == 1u);
+		/* Reject tampering on ANY single word of framed u8 prologue */
+		for (size_t i = 0; i < RW_BB26_CAP_FRAMED_INSNS; i++) {
+			uint32_t bad[RW_BB26_CAP_FRAMED_INSNS];
+			memcpy(bad, dual_sa_insns, sizeof(bad));
+			bad[i] = 0xd503201fu;
+			ASSERT_TRUE(!rw_bb26_decode_cap_framed_scalar_cache(0x1cde305a4uLL, bad, &sc));
+		}
+		/* Atomic 1-byte framed bool override semantics */
+		uint8_t g1 = 0u;
+		uint8_t v1 = 1u;
+		ASSERT_TRUE(!rw_bb26_apply_cap_override_scalar(&g1, &v1, 1u, 0uLL));
+		ASSERT_TRUE(v1 == 1u);
+		g1 = 1u;
+		ASSERT_TRUE(rw_bb26_apply_cap_override_scalar(&g1, &v1, 1u, 0uLL));
+		ASSERT_TRUE(v1 == 0u);
+		ASSERT_TRUE(rw_bb26_apply_cap_override_scalar(&g1, &v1, 1u, 7uLL));
+		ASSERT_TRUE(v1 == 1u);
+
+		/* 12c. SMS TransportFallback patching: Chinese carrier bundles vs non-SMS plists vs VerifyGuard */
+		__atomic_store_n(&g_ap_media_active, 1, __ATOMIC_RELEASE);
+		__atomic_store_n(&g_sms_fallback_active, 1, __ATOMIC_RELEASE);
+		g_sms_fallback_patch_count = 0u;
+		g_mock_cf_live_objs = 0;
+
+		/* Unicom_cn: TransportFallback=False -> True, allowCSFBInVolteMode preserved */
+		{
+			CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFDictionarySetValue(sms, CFSTR("TransportFallback"), kCFBooleanFalse);
+			CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanTrue);
+			CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+			CFRelease(sms);
+			CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+			CFRelease(ims);
+
+			CFDictionaryRef out = (CFDictionaryRef)rw_bb26_patch_ims_config_plist(root, "Unicom_cn");
+			ASSERT_TRUE(out != NULL && g_sms_fallback_patch_count == 1u);
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(out, CFSTR("IMSConfig"));
+			CFDictionaryRef o_sms = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("SMS"));
+			ASSERT_TRUE(o_sms != NULL);
+			ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("TransportFallback")) == kCFBooleanTrue);
+			ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("allowCSFBInVolteMode")) == kCFBooleanTrue);
+			CFRelease(out);
+			ASSERT_TRUE(g_mock_cf_live_objs == 0);
+		}
+
+		/* CBN_cn: IMSConfig.SMS exists without TransportFallback -> added as True; Default without SMS -> SMS NOT created */
+		{
+			CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFDictionarySetValue(sms, CFSTR("allowCSFBInVolteMode"), kCFBooleanFalse);
+			CFDictionarySetValue(ims, CFSTR("SMS"), sms);
+			CFRelease(sms);
+			CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+			CFRelease(ims);
+
+			CFDictionaryRef out = (CFDictionaryRef)rw_bb26_patch_ims_config_plist(root, "CBN_cn");
+			ASSERT_TRUE(out != NULL && g_sms_fallback_patch_count == 2u);
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(out, CFSTR("IMSConfig"));
+			CFDictionaryRef o_sms = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("SMS"));
+			ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("TransportFallback")) == kCFBooleanTrue);
+			ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("allowCSFBInVolteMode")) == kCFBooleanFalse);
+			CFRelease(out);
+			ASSERT_TRUE(g_mock_cf_live_objs == 0);
+		}
+
+		/* Non-SMS override plist (Default overrides): must NOT synthesize an SMS subdict */
+		{
+			CFMutableDictionaryRef root = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef ims = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFDictionarySetValue(root, CFSTR("IMSConfig"), ims);
+			CFRelease(ims);
+
+			CFDictionaryRef out = (CFDictionaryRef)rw_bb26_patch_ims_config_plist(root, "overrides_V53");
+			ASSERT_TRUE(out != NULL && g_sms_fallback_patch_count == 2u);
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(out, CFSTR("IMSConfig"));
+			ASSERT_TRUE(CFDictionaryGetValue(o_ims, CFSTR("SMS")) == NULL);
+			CFRelease(out);
+			ASSERT_TRUE(g_mock_cf_live_objs == 0);
+		}
+
+		/* SMS-only mode (ap_media=0, sms_fallback=1): patches SMS dict without touching Media/Internal, zero-copy on non-SMS */
+		{
+			__atomic_store_n(&g_ap_media_active, 0, __ATOMIC_RELEASE);
+			CFMutableDictionaryRef no_sms = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef ims0 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFDictionarySetValue(no_sms, CFSTR("IMSConfig"), ims0);
+			CFRelease(ims0);
+			ASSERT_TRUE(rw_bb26_patch_ims_config_plist(no_sms, "sms_only_skip") == no_sms);
+			CFRelease(no_sms);
+
+			CFMutableDictionaryRef ctcc = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef ims1 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFMutableDictionaryRef sms1 = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+			CFDictionarySetValue(sms1, CFSTR("TransportFallback"), kCFBooleanFalse);
+			CFDictionarySetValue(ims1, CFSTR("SMS"), sms1);
+			CFRelease(sms1);
+			CFDictionarySetValue(ctcc, CFSTR("IMSConfig"), ims1);
+			CFRelease(ims1);
+
+			/* VerifyCarrierBundleSignature guard also protects SMS-only mode */
+			rw_bb26_verify_enter();
+			ASSERT_TRUE(rw_bb26_patch_ims_config_plist(ctcc, "verify_ctcc") == ctcc);
+			rw_bb26_verify_leave();
+
+			CFDictionaryRef out = (CFDictionaryRef)rw_bb26_patch_ims_config_plist(ctcc, "CTCC_sms_only");
+			ASSERT_TRUE(out != NULL && out != ctcc && g_sms_fallback_patch_count == 3u);
+			CFDictionaryRef o_ims = (CFDictionaryRef)CFDictionaryGetValue(out, CFSTR("IMSConfig"));
+			CFDictionaryRef o_sms = (CFDictionaryRef)CFDictionaryGetValue(o_ims, CFSTR("SMS"));
+			ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("TransportFallback")) == kCFBooleanTrue);
+			ASSERT_TRUE(CFDictionaryGetValue(o_ims, CFSTR("Media")) == NULL);
+			ASSERT_TRUE(CFDictionaryGetValue(o_ims, CFSTR("Internal")) == NULL);
+			CFRelease(out);
+			ASSERT_TRUE(g_mock_cf_live_objs == 0);
+		}
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 12 suites, D4-1 IMSConfig+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 
