@@ -1118,7 +1118,109 @@ def gate2e_verify_store_install_live() -> None:
         assert obj_ser["readonly"] is True and obj_ser["verdict"] == "PASS"
         assert all(v == "CAUGHT" for v in obj_ser["negative_guards"].values())
 
-        # 3. --stdin labeled text bundle round-trip + XSS escape guard on malicious input
+        # 2b. --offline-fixture series-all + HTML/MD inline SVG timeline report
+        ser_html = tdp / "store_series.html"
+        ser_md = tdp / "store_series.md"
+        r_series = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "series-all",
+                "--json",
+                "--report-html",
+                str(ser_html),
+                "--report-md",
+                str(ser_md),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_series = json.loads(r_series.stdout)
+        assert obj_series["schema"] == "nx789j.store.series.v1"
+        assert obj_series["readonly"] is True and obj_series["verdict"] == "PASS"
+        assert obj_series["zero_pii_ok"] is True and obj_series["sample_count"] >= 4
+        assert len(obj_series["negative_guards"]) == 6
+        assert all(v == "CAUGHT" for v in obj_series["negative_guards"].values())
+        ser_html_b = ser_html.read_bytes()
+        ser_md_b = ser_md.read_bytes()
+        assert b"\r" not in ser_html_b and b"\r" not in ser_md_b
+        ser_html_s = ser_html_b.decode("utf-8")
+        assert "<polyline " in ser_html_s and "<script" not in ser_html_s.lower()
+        assert "http://" not in ser_html_s and "https://" not in ser_html_s
+        assert "## Multi-Sample Timeline" in ser_md_b.decode("utf-8")
+
+        # 2c. --offline-fixture diff-all + live --compare CLI (rc=0 unchanged, rc=2 regression)
+        r_diff_all = subprocess.run(
+            [sys.executable, str(vscript), "--offline-fixture", "diff-all", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_diff_all = json.loads(r_diff_all.stdout)
+        assert obj_diff_all["schema"] == "nx789j.store.diff.v1"
+        assert obj_diff_all["readonly"] is True and obj_diff_all["verdict"] == "PASS"
+        assert len(obj_diff_all["negative_guards"]) == 6
+        assert all(v == "CAUGHT" for v in obj_diff_all["negative_guards"].values())
+
+        r_h = subprocess.run(
+            [sys.executable, str(vscript), "--offline-fixture", "healthy", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        base_j = tdp / "base.json"
+        cand_ok_j = tdp / "cand_ok.json"
+        cand_bad_j = tdp / "cand_bad.json"
+        base_j.write_text(r_h.stdout, encoding="utf-8")
+        cand_ok_j.write_text(r_h.stdout, encoding="utf-8")
+        bad_obj = json.loads(r_h.stdout)
+        bad_obj["verdict"] = "FAIL"
+        bad_obj["zero_pii_ok"] = False
+        bad_obj["checks_failed"] = 1
+        bad_obj["telemetry"]["secret_leaks"] = ["RAW_STORE_COOKIE_TOKEN"]
+        bad_obj["telemetry"]["crashes"] = ["installd(pid=99,sig=11)"]
+        cand_bad_j.write_text(json.dumps(bad_obj), encoding="utf-8")
+
+        diff_html = tdp / "store_diff.html"
+        diff_md = tdp / "store_diff.md"
+        r_cmp_ok = subprocess.run(
+            [sys.executable, str(vscript), "--compare", str(base_j), str(cand_ok_j), "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(r_cmp_ok.stdout)["outcome"] == "UNCHANGED"
+
+        r_cmp_reg = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--compare",
+                str(base_j),
+                str(cand_bad_j),
+                "--json",
+                "--report-html",
+                str(diff_html),
+                "--report-md",
+                str(diff_md),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert r_cmp_reg.returncode == 2, f"Expected rc=2 on regression, got {r_cmp_reg.returncode}"
+        reg_obj = json.loads(r_cmp_reg.stdout)
+        assert reg_obj["schema"] == "nx789j.store.diff.v1" and reg_obj["regressed"] is True
+        reg_codes = {r["code"] for r in reg_obj["regressions"]}
+        assert {"VERDICT_REGRESSION", "NEW_SECRET_LEAK", "NEW_DAEMON_CRASH"}.issubset(reg_codes)
+        diff_html_b = diff_html.read_bytes()
+        diff_md_b = diff_md.read_bytes()
+        assert b"\r" not in diff_html_b and b"\r" not in diff_md_b
+        assert "<script" not in diff_html_b.decode("utf-8").lower()
+        assert "## Cross-Wave Diff Summary" in diff_md_b.decode("utf-8")
+
+        # 3. --stdin & --series-stdin round-trips + XSS escape guard on malicious input
         bundle_txt = (
             "=== ANISETTED_HEALTH ===\n"
             '{"status":"ok","provisioned":true,"store_provisioned":true,"md_v1":true,"kbsync":true,"rinfo":"17106176"}\n'
@@ -1144,6 +1246,18 @@ def gate2e_verify_store_install_live() -> None:
         )
         obj_in = json.loads(r_in.stdout)
         assert obj_in["verdict"] == "PASS" and obj_in["zero_pii_ok"] is True
+
+        sample_stream = f"--- SAMPLE 0 ---\n{bundle_txt}\n--- SAMPLE 1 ---\n{bundle_txt}\n"
+        r_ser_in = subprocess.run(
+            [sys.executable, str(vscript), "--series-stdin", "--strict-app", "com.google.gemini"],
+            input=sample_stream,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_ser_in = json.loads(r_ser_in.stdout)
+        assert obj_ser_in["schema"] == "nx789j.store.series.v1" and obj_ser_in["verdict"] == "PASS"
+        assert obj_ser_in["sample_count"] == 2
 
         xss_html = tdp / "xss_report.html"
         xss_in = json.dumps({
@@ -1174,10 +1288,12 @@ def gate2e_verify_store_install_live() -> None:
             if fd is not None:
                 n_all = fd.normalize_subsystem_verdict(obj_all, source="verify_store_install_live.py:all")
                 n_ser = fd.normalize_subsystem_verdict(obj_ser, source="verify_store_install_live.py:serial-all")
+                n_series = fd.normalize_subsystem_verdict(obj_series, source="verify_store_install_live.py:series-all")
                 assert n_all is not None and n_all["status"] == "PASS" and n_all["safety_breaches"] == []
                 assert n_ser is not None and n_ser["status"] == "PASS" and n_ser["safety_breaches"] == []
+                assert n_series is not None and n_series["status"] == "PASS" and n_series["safety_breaches"] == []
 
-    print("  PASS: verify_store_install_live.py (all + serial-all + 9/9 neg guards + 21/21 RO guards + XSS + fleet_dashboard) verified")
+    print("  PASS: verify_store_install_live.py (all + series-all + serial-all + diff-all + --compare rc=2 + XSS + fleet_dashboard) verified")
 
 
 def gate3_pack_ast_check() -> None:

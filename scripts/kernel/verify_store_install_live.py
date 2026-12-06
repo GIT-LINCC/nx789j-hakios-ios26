@@ -17,14 +17,17 @@ Validates the full v58-wave6a 3-gate App Store pipeline (zero device mutation):
       * Strictly readonly=true, lun5_touched=false, boot_b_intact=true
 
 Input modes:
-  1. --offline-fixture <all|healthy|stage2-fallback|serial-all|negative-all>
+  1. --offline-fixture <all|healthy|stage2-fallback|series-all|serial-all|diff-all|negative-all>
   2. --stdin / --input <path>        (structured JSON snapshot or labeled text bundle)
-  3. --serial-log <path> / --serial-stdin  (COM6/console boot + download/install replay audit)
-  4. --com7 <COMx> [--hot-py <path>] [--timeout-sec <sec>]  (strict read-only live COM7 collection)
+  3. --series-file <path> / --series-stdin  (multi-sample retry/session-leak soak audit)
+  4. --serial-log <path> / --serial-stdin  (COM6/console boot + download/install replay audit)
+  5. --com7 <COMx> [--com7-series <N> --interval-ms <ms>] [--hot-py <path>] [--timeout-sec <sec>]
+  6. --compare <BASE_JSON> <CAND_JSON>     (cross-wave regression diff gate, rc=2 on regression)
 
-Outputs RFC 8259 JSON with schema "nx789j.store.verify.v1" (or "nx789j.store.serial.v1" for --serial-log).
+Outputs RFC 8259 JSON with schema "nx789j.store.verify.v1", "nx789j.store.series.v1",
+"nx789j.store.serial.v1", or "nx789j.store.diff.v1".
 Optional --report-html PATH and --report-md PATH export self-contained zero-CDN XSS-safe offline reports.
-Exit code: 0 = PASS, 1 = FAIL, 2 = invalid CLI usage.
+Exit code: 0 = PASS, 1 = FAIL, 2 = cross-wave regression / invalid CLI usage.
 """
 from __future__ import annotations
 
@@ -34,11 +37,20 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA_VERSION = "nx789j.store.verify.v1"
+SERIES_SCHEMA_VERSION = "nx789j.store.series.v1"
 SERIAL_SCHEMA_VERSION = "nx789j.store.serial.v1"
+DIFF_SCHEMA_VERSION = "nx789j.store.diff.v1"
+
+# Matches userland/redwood_anisetted.mm bounded session & MD profile caps
+MAX_ANISETTED_MD_CACHE = 16
+MAX_ANISETTED_PROV_SESSIONS = 16
+MAX_ANISETTED_RSS_GROWTH_KB = 65536
+MAX_ANISETTED_RSS_RATIO = 3.0
 
 # Strictly read-only COM7 command allowlist (exact single commands, zero pipes/redirections/writes)
 READONLY_COM7_COMMANDS: Tuple[str, ...] = (
@@ -555,6 +567,343 @@ def collect_com7_snapshot(
     }
 
 
+def parse_series_stream(text: str) -> List[Dict[str, Any]]:
+    """Parse JSON array, NDJSON, or `--- SAMPLE ---` delimited text bundles into snapshot list."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        arr = json.loads(stripped)
+        if not isinstance(arr, list):
+            raise ValueError("JSON series root must be an array")
+        return [parse_text_bundle(x) if isinstance(x, str) else dict(x) for x in arr if isinstance(x, (dict, str))]
+
+    if re.search(r"^(?:---|===)\s*SAMPLE\b", stripped, re.MULTILINE):
+        chunks = re.split(r"^(?:---|===)\s*SAMPLE[^\n]*\n?", stripped, flags=re.MULTILINE)
+        return [parse_text_bundle(ch) for ch in chunks if ch.strip()]
+
+    # Try NDJSON (one JSON object per non-empty line)
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if lines and all(ln.startswith("{") for ln in lines):
+        out: List[Dict[str, Any]] = []
+        for ln in lines:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                out.append(obj)
+        return out
+
+    return [parse_text_bundle(stripped)]
+
+
+def verify_store_series(
+    samples: Sequence[Dict[str, Any]],
+    mode: str = "series",
+    strict_app: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Multi-sample retry/cancel/install soak & redwood_anisetted session-leak verifier."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    warnings: List[str] = []
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        checks.append(_make_check(name, ok, detail))
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    n = len(samples)
+    add("series_sample_count", n >= 2, f"samples={n} (need >= 2)")
+    if n == 0:
+        return {
+            "schema": SERIES_SCHEMA_VERSION,
+            "readonly": True,
+            "mode": mode,
+            "verdict": "FAIL",
+            "overall_pass": False,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "boot_b_intact": True,
+            "sample_count": 0,
+            "checks_passed": 0,
+            "checks_failed": 1,
+            "checks": checks,
+            "failures": failures,
+            "warnings": warnings,
+            "timeline": [],
+        }
+
+    timeline: List[Dict[str, Any]] = []
+    all_zero_pii = True
+    all_frames_ok = True
+    max_md_cnt = 0
+    max_prov_cnt = 0
+    rss_vals: List[int] = []
+    rewrite_counts: List[int] = []
+    bundle_counts: List[int] = []
+    frame_fail_details: List[str] = []
+
+    for idx, snap in enumerate(samples):
+        res = verify_store_snapshot(snap, mode=f"{mode}[{idx}]", strict_app=strict_app)
+        tel = res.get("telemetry") or {}
+        health = snap.get("anisetted_health") if isinstance(snap.get("anisetted_health"), dict) else {}
+        md_cnt = int(health.get("md_count") or 0)
+        prov_cnt = int(health.get("prov_sessions", health.get("active_sessions", 0)) or 0)
+        rss_raw = health.get("rss_kb", snap.get("anisetted_rss_kb"))
+        rss_kb = int(rss_raw) if isinstance(rss_raw, (int, float)) and rss_raw > 0 else 0
+        rw_cnt = len(tel.get("rewrites") or [])
+        b_cnt = int(tel.get("bundles_count") or 0)
+
+        max_md_cnt = max(max_md_cnt, md_cnt)
+        max_prov_cnt = max(max_prov_cnt, prov_cnt)
+        if rss_kb > 0:
+            rss_vals.append(rss_kb)
+        rewrite_counts.append(rw_cnt)
+        bundle_counts.append(b_cnt)
+
+        if not res["zero_pii_ok"]:
+            all_zero_pii = False
+        if res["verdict"] != "PASS":
+            all_frames_ok = False
+            frame_fail_details.append(f"frame[{idx}]: {'; '.join(res['failures'][:2])}")
+
+        timeline.append({
+            "index": idx,
+            "verdict": res["verdict"],
+            "zero_pii_ok": res["zero_pii_ok"],
+            "md_count": md_cnt,
+            "prov_sessions": prov_cnt,
+            "rss_kb": rss_kb,
+            "rewrites": rw_cnt,
+            "bundles": b_cnt,
+            "fatal_errors": len(tel.get("fatal_errors") or []),
+            "crashes": len(tel.get("crashes") or []),
+        })
+
+    add(
+        "series_zero_secret_and_pii_leak",
+        all_zero_pii,
+        f"0 secret/cookie/token/signed-URL leaks across {n} samples"
+        if all_zero_pii
+        else "SECRET_LEAK_DETECTED in one or more series samples",
+    )
+    add(
+        "series_all_samples_pass",
+        all_frames_ok,
+        f"{n}/{n} samples PASS (Gate 1+2a+2b + loopback + 0 crashes)"
+        if all_frames_ok
+        else f"failed samples: {frame_fail_details[:3]}",
+    )
+
+    md_ok = 0 <= max_md_cnt <= MAX_ANISETTED_MD_CACHE
+    add(
+        "series_anisetted_md_cache_bounded",
+        md_ok,
+        f"max md_count={max_md_cnt} (cap={MAX_ANISETTED_MD_CACHE})",
+    )
+
+    prov_ok = 0 <= max_prov_cnt <= MAX_ANISETTED_PROV_SESSIONS
+    add(
+        "series_anisetted_prov_sessions_bounded",
+        prov_ok,
+        f"max prov_sessions={max_prov_cnt} (cap={MAX_ANISETTED_PROV_SESSIONS})",
+    )
+
+    rss_ok = True
+    rss_detail = "rss_kb telemetry not reported (optional)"
+    if len(rss_vals) >= 2:
+        first_rss = rss_vals[0]
+        peak_rss = max(rss_vals)
+        growth = peak_rss - first_rss
+        ratio = peak_rss / max(1, first_rss)
+        rss_ok = (growth <= MAX_ANISETTED_RSS_GROWTH_KB) and (ratio <= MAX_ANISETTED_RSS_RATIO)
+        rss_detail = f"start={first_rss}KB peak={peak_rss}KB growth=+{growth}KB ratio={ratio:.2f}x"
+    add("series_anisetted_rss_no_leak", rss_ok, rss_detail)
+
+    mono_rw = all(rewrite_counts[i] >= rewrite_counts[i - 1] for i in range(1, len(rewrite_counts)))
+    add(
+        "series_rewrites_monotonic",
+        mono_rw,
+        f"rewrites={rewrite_counts}" if mono_rw else f"rewrite count regressed: {rewrite_counts}",
+    )
+
+    mono_bundles = all(bundle_counts[i] >= bundle_counts[i - 1] for i in range(1, len(bundle_counts)))
+    add(
+        "series_bundles_non_decreasing",
+        mono_bundles,
+        f"bundles={bundle_counts}" if mono_bundles else f"installed bundle count dropped: {bundle_counts}",
+    )
+
+    c_pass = sum(1 for c in checks if c["pass"])
+    c_fail = len(checks) - c_pass
+    verdict = "PASS" if (c_fail == 0 and all_zero_pii) else "FAIL"
+
+    return {
+        "schema": SERIES_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": mode,
+        "verdict": verdict,
+        "overall_pass": verdict == "PASS",
+        "zero_pii_ok": all_zero_pii,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "sample_count": n,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "checks": checks,
+        "failures": failures,
+        "warnings": warnings,
+        "timeline": timeline,
+        "summary": {
+            "max_md_count": max_md_cnt,
+            "max_prov_sessions": max_prov_cnt,
+            "peak_rss_kb": max(rss_vals) if rss_vals else 0,
+            "total_rewrites_last": rewrite_counts[-1] if rewrite_counts else 0,
+            "bundles_last": bundle_counts[-1] if bundle_counts else 0,
+        },
+    }
+
+
+def collect_com7_series(
+    port: str,
+    count: int,
+    interval_ms: int = 500,
+    hot_py: Optional[Path] = None,
+    timeout_sec: int = 15,
+    runner_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
+) -> List[Dict[str, Any]]:
+    """Collect N strictly read-only Store snapshots sequentially over COM7."""
+    assert_valid_serial_port(port)
+    if count < 2 or count > 60:
+        raise ValueError(f"com7-series count must be in [2..60], got {count}")
+    if interval_ms < 10 or interval_ms > 60000:
+        raise ValueError(f"interval-ms must be in [10..60000], got {interval_ms}")
+    samples: List[Dict[str, Any]] = []
+    for i in range(count):
+        samples.append(collect_com7_snapshot(port, hot_py=hot_py, timeout_sec=timeout_sec, runner_fn=runner_fn))
+        if i + 1 < count and runner_fn is None:
+            time.sleep(interval_ms / 1000.0)
+    return samples
+
+
+def compare_store_verdicts(
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    base_label: str = "base",
+    cand_label: str = "candidate",
+) -> Dict[str, Any]:
+    """Cross-wave Store verdict regression diff gate (nx789j.store.diff.v1; rc=2 on regression)."""
+    rank = {"PASS": 2, "WARN": 1, "FAIL": 0}
+    b_ver = str(base.get("verdict") or "FAIL").upper()
+    c_ver = str(cand.get("verdict") or "FAIL").upper()
+    b_pass = int(base.get("checks_passed") or 0)
+    c_pass = int(cand.get("checks_passed") or 0)
+    b_fail = int(base.get("checks_failed") or 0)
+    c_fail = int(cand.get("checks_failed") or 0)
+
+    b_tel = base.get("telemetry") if isinstance(base.get("telemetry"), dict) else {}
+    c_tel = cand.get("telemetry") if isinstance(cand.get("telemetry"), dict) else {}
+
+    regressions: List[Dict[str, str]] = []
+    improvements: List[Dict[str, str]] = []
+
+    def add_reg(code: str, detail: str) -> None:
+        regressions.append({"code": code, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    if rank.get(c_ver, 0) < rank.get(b_ver, 0):
+        add_reg("VERDICT_REGRESSION", f"verdict {b_ver} -> {c_ver}")
+    elif rank.get(c_ver, 0) > rank.get(b_ver, 0):
+        add_imp("VERDICT_IMPROVED", f"verdict {b_ver} -> {c_ver}")
+
+    if cand.get("readonly") is False:
+        add_reg("SAFETY_NON_READONLY", "candidate verdict reported readonly=false")
+    if cand.get("lun5_touched") is True:
+        add_reg("SAFETY_LUN5_TOUCHED", "candidate verdict reported lun5_touched=true")
+    if cand.get("boot_b_intact") is False:
+        add_reg("SAFETY_SLOT_B_MUTATED", "candidate verdict reported boot_b_intact=false")
+
+    b_pii = base.get("zero_pii_ok", True) is not False
+    c_pii = cand.get("zero_pii_ok", True) is not False
+    if not c_pii:
+        add_reg("NEW_SECRET_LEAK", f"candidate zero_pii_ok=false leaks={c_tel.get('secret_leaks', cand.get('secret_leaks', []))}")
+    elif not b_pii and c_pii:
+        add_imp("SECRET_LEAK_FIXED", "zero_pii_ok restored false -> true")
+
+    if c_fail > b_fail:
+        add_reg("CHECKS_FAILED_INCREASED", f"checks_failed {b_fail} -> {c_fail}")
+    elif c_fail < b_fail:
+        add_imp("CHECKS_FAILED_REDUCED", f"checks_failed {b_fail} -> {c_fail}")
+
+    if c_pass < b_pass and b_ver == "PASS":
+        add_reg("CHECKS_PASSED_DROP", f"checks_passed {b_pass} -> {c_pass}")
+    elif c_pass > b_pass:
+        add_imp("CHECKS_PASSED_INCREASED", f"checks_passed {b_pass} -> {c_pass}")
+
+    # Per-check PASS -> FAIL regression audit
+    b_checks = {str(c.get("name")): bool(c.get("pass")) for c in (base.get("checks") or []) if isinstance(c, dict) and c.get("name")}
+    c_checks = {str(c.get("name")): bool(c.get("pass")) for c in (cand.get("checks") or []) if isinstance(c, dict) and c.get("name")}
+    for cname, b_ok in b_checks.items():
+        if cname in c_checks:
+            if b_ok and not c_checks[cname]:
+                add_reg("GATE_CHECK_REGRESSION", f"check `{cname}` regressed PASS -> FAIL")
+            elif not b_ok and c_checks[cname]:
+                add_imp("GATE_CHECK_FIXED", f"check `{cname}` fixed FAIL -> PASS")
+
+    # Telemetry-level Gate 1 / 2a / 2b / crash / anisetted diff
+    b_fatal = set(str(x) for x in (b_tel.get("fatal_errors") or base.get("fatal_errors") or []))
+    c_fatal = set(str(x) for x in (c_tel.get("fatal_errors") or cand.get("fatal_errors") or []))
+    new_fatal = sorted(c_fatal - b_fatal)
+    if new_fatal:
+        add_reg("NEW_FATAL_STORE_ERROR", f"new fatal Store/MI error(s): {new_fatal}")
+    fixed_fatal = sorted(b_fatal - c_fatal)
+    if fixed_fatal:
+        add_imp("FATAL_STORE_ERROR_FIXED", f"resolved fatal Store/MI error(s): {fixed_fatal}")
+
+    b_crash = set(str(x) for x in (b_tel.get("crashes") or []))
+    c_crash = set(str(x) for x in (c_tel.get("crashes") or []))
+    new_crash = sorted(c_crash - b_crash)
+    if new_crash:
+        add_reg("NEW_DAEMON_CRASH", f"new Store/MI daemon crash(es): {new_crash}")
+
+    if b_tel.get("anisetted_healthy") is True and c_tel.get("anisetted_healthy") is False:
+        add_reg("ANISETTED_HEALTH_REGRESSION", "redwood_anisetted regressed healthy -> unhealthy")
+
+    b_rw = len(b_tel.get("rewrites") or base.get("rewrites") or [])
+    c_rw = len(c_tel.get("rewrites") or cand.get("rewrites") or [])
+    if b_rw > 0 and c_rw == 0:
+        add_reg("GATE1_REWRITE_LOST", f"plaintext IPA rewrites dropped {b_rw} -> 0")
+    elif b_rw == 0 and c_rw > 0:
+        add_imp("GATE1_REWRITE_RESTORED", f"plaintext IPA rewrites {b_rw} -> {c_rw}")
+
+    regressed = len(regressions) > 0
+    outcome = "REGRESSED" if regressed else ("IMPROVED" if improvements else "UNCHANGED")
+    verdict = "FAIL" if regressed else "PASS"
+
+    return {
+        "schema": DIFF_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "compare",
+        "verdict": verdict,
+        "overall_pass": not regressed,
+        "regressed": regressed,
+        "outcome": outcome,
+        "zero_pii_ok": c_pii,
+        "lun5_touched": bool(cand.get("lun5_touched", False)),
+        "boot_b_intact": cand.get("boot_b_intact", True) is not False,
+        "base": {"label": base_label, "schema": base.get("schema", "-"), "verdict": b_ver, "checks_passed": b_pass, "checks_failed": b_fail},
+        "candidate": {"label": cand_label, "schema": cand.get("schema", "-"), "verdict": c_ver, "checks_passed": c_pass, "checks_failed": c_fail},
+        "delta_checks_passed": c_pass - b_pass,
+        "delta_checks_failed": c_fail - b_fail,
+        "checks_passed": 0 if regressed else max(1, len(improvements) + 1),
+        "checks_failed": len(regressions),
+        "regressions": regressions,
+        "improvements": improvements,
+        "failures": [f"{r['code']}: {r['detail']}" for r in regressions],
+        "warnings": [],
+    }
+
+
 def _healthy_inject_conf() -> str:
     return (
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider runningboardd "
@@ -675,12 +1024,219 @@ FORBIDDEN_COM7_TEST_CMDS: Tuple[str, ...] = (
 )
 
 
+def _build_series_retry_fixture() -> List[Dict[str, Any]]:
+    """4-sample multi-download / cancel / retry soak with bounded sessions & stable RSS."""
+    s0 = _base_healthy_snapshot(stage2=False)
+    s0["anisetted_health"] = dict(s0["anisetted_health"], md_count=1, prov_sessions=1, rss_kb=14200)
+
+    s1 = _base_healthy_snapshot(stage2=False)
+    s1["anisetted_health"] = dict(s1["anisetted_health"], md_count=2, prov_sessions=2, rss_kb=14800)
+    s1["logs"] += (
+        "redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 http=200 fail=9610 dp=0 cookies=6 -> try buyProduct\n"
+        "redwood_store[appstored]: plaintext IPA rewrite OK "
+        "(src=ConfiguratorBuy item=6477489729 bytes=144068326 disk=432204978 chunks=14 sinf=1072)\n"
+    )
+    s1["containers"] = list(s0["containers"]) + ["8C123B05-5E9D-4F3A-8B22-145087478400/App2.app"]
+
+    s2 = _base_healthy_snapshot(stage2=False)
+    s2["anisetted_health"] = dict(s2["anisetted_health"], md_count=2, prov_sessions=1, rss_kb=15100)
+    s2["logs"] = s1["logs"] + (
+        "redwood_store[appstored]: plaintext IPA rewrite OK "
+        "(src=DownloadDispatch item=310633997 bytes=95200128 disk=285600384 chunks=10 sinf=1072)\n"
+    )
+    s2["containers"] = list(s1["containers"]) + ["9D234C06-6F0E-4A4B-9C33-310633997000/App3.app"]
+
+    s3 = dict(s2)
+    s3["anisetted_health"] = dict(s2["anisetted_health"], md_count=2, prov_sessions=0, rss_kb=14950)
+    return [s0, s1, s2, s3]
+
+
+def _run_series_all_fixtures() -> Dict[str, Any]:
+    """Run positive multi-sample retry/soak + 6 negative session/leak/regression guards."""
+    scenarios: Dict[str, str] = {}
+    neg_guards: Dict[str, str] = {}
+    failures: List[str] = []
+    passed = 0
+
+    pos_retry = verify_store_series(_build_series_retry_fixture(), mode="series-multi-download-retry", strict_app="com.google.gemini")
+    scenarios["series_multi_download_retry"] = pos_retry["verdict"]
+    passed += pos_retry["checks_passed"]
+    if pos_retry["verdict"] != "PASS":
+        failures.append(f"series_multi_download_retry: {pos_retry['failures']}")
+
+    # 5-frame steady soak via NDJSON + --- SAMPLE --- parser round-trip
+    base4 = _build_series_retry_fixture()
+    soak5 = base4 + [dict(base4[-1])]
+    ndjson_txt = "\n".join(json.dumps(x) for x in soak5) + "\n"
+    parsed_nd = parse_series_stream(ndjson_txt)
+    pos_soak = verify_store_series(parsed_nd, mode="series-soak-ndjson")
+    scenarios["series_soak_ndjson"] = pos_soak["verdict"]
+    passed += pos_soak["checks_passed"]
+    if pos_soak["verdict"] != "PASS" or len(parsed_nd) != 5:
+        failures.append(f"series_soak_ndjson: {pos_soak['failures']}")
+
+    # Mock --com7-series 3-frame readonly collection
+    idx_box = [0]
+    mock_cmds = [0]
+
+    def mock_ser_runner(cmd: str, _timeout: int) -> Tuple[int, str, str]:
+        mock_cmds[0] += 1
+        frame = base4[min(idx_box[0] // len(READONLY_COM7_COMMANDS), len(base4) - 1)]
+        idx_box[0] += 1
+        if "/health" in cmd:
+            return 0, json.dumps(frame["anisetted_health"]), ""
+        if "anisette_url.txt" in cmd:
+            return 0, frame["anisette_url"], ""
+        if "storefront.txt" in cmd:
+            return 0, frame["storefront"], ""
+        if "inject.conf" in cmd:
+            return 0, frame["inject_conf"], ""
+        if "Bundle/Application" in cmd:
+            return 0, "\n".join(frame["containers"]), ""
+        if "ps -ax" in cmd:
+            return 0, frame["ps"], ""
+        if "store_console.log" in cmd:
+            return 0, frame["logs"], ""
+        return 0, "", ""
+
+    com7_s = collect_com7_series("COM7", count=3, interval_ms=50, runner_fn=mock_ser_runner)
+    pos_com7_s = verify_store_series(com7_s, mode="com7-series-mock-readonly")
+    scenarios["com7_series_mock_readonly"] = pos_com7_s["verdict"]
+    passed += pos_com7_s["checks_passed"]
+    if pos_com7_s["verdict"] != "PASS" or mock_cmds[0] != 3 * len(READONLY_COM7_COMMANDS):
+        failures.append(f"com7_series_mock_readonly failed (cmds={mock_cmds[0]})")
+
+    # 6 Negative series tamper guards
+    neg_cases: List[Tuple[str, List[Dict[str, Any]], str]] = []
+
+    c1 = _build_series_retry_fixture()
+    c1[2] = dict(c1[2], logs=c1[2]["logs"] + "\nCookie: mz_at_ssl-42=LEAKEDRETRYCOOKIE123456\n")
+    neg_cases.append(("series_neg_mid_secret_leak", c1, "series_zero_secret_and_pii_leak"))
+
+    c2 = _build_series_retry_fixture()
+    c2[2] = dict(c2[2], anisetted_health=dict(c2[2]["anisetted_health"], md_count=17, prov_sessions=17))
+    neg_cases.append(("series_neg_session_leak_overflow", c2, "series_anisetted_md_cache_bounded"))
+
+    c3 = _build_series_retry_fixture()
+    c3[0] = dict(c3[0], anisetted_health=dict(c3[0]["anisetted_health"], rss_kb=14000))
+    c3[3] = dict(c3[3], anisetted_health=dict(c3[3]["anisetted_health"], rss_kb=96000))
+    neg_cases.append(("series_neg_rss_leak_runaway", c3, "series_anisetted_rss_no_leak"))
+
+    c4 = _build_series_retry_fixture()
+    c4[2] = dict(c4[2], logs=c4[2]["logs"] + "\nappstored: AMSErrorDomain Code=505 FairPlay -42184\n")
+    neg_cases.append(("series_neg_mid_ams505_regression", c4, "series_all_samples_pass"))
+
+    c5 = _build_series_retry_fixture()
+    c5[2] = dict(c5[2], crash_log="[redwood26_fp] crash proc=installd pid=777 sig=11 addr=0x0\n")
+    neg_cases.append(("series_neg_mid_installd_crash", c5, "series_all_samples_pass"))
+
+    c6 = _build_series_retry_fixture()
+    c6[1] = dict(c6[1], anisette_url="http://10.0.0.99:6969")
+    neg_cases.append(("series_neg_mid_non_loopback", c6, "series_all_samples_pass"))
+
+    for nname, nsamples, exp_check in neg_cases:
+        nres = verify_store_series(nsamples, mode=nname)
+        failed_names = {c["name"] for c in nres["checks"] if not c["pass"]}
+        caught = (nres["verdict"] == "FAIL") and (exp_check in failed_names)
+        if "secret" in nname:
+            caught = caught and (nres["zero_pii_ok"] is False)
+        neg_guards[nname] = "CAUGHT" if caught else "MISSED"
+        passed += 1
+        if not caught:
+            failures.append(f"series negative guard missed: {nname} (expected {exp_check}, got {failed_names})")
+
+    all_ok = len(failures) == 0
+    return {
+        "schema": SERIES_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "series-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "sample_count": len(pos_retry["timeline"]),
+        "checks_passed": passed if all_ok else max(0, passed - len(failures)),
+        "checks_failed": len(failures),
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+        "timeline": pos_retry["timeline"],
+        "failures": failures,
+        "warnings": [],
+    }
+
+
+def _run_diff_all_fixtures() -> Dict[str, Any]:
+    """Run deterministic cross-wave --compare positive, improved, and regression fixtures."""
+    base_ok = verify_store_snapshot(_base_healthy_snapshot(stage2=False), mode="wave6a")
+    cand_same = verify_store_snapshot(_base_healthy_snapshot(stage2=False), mode="wave7")
+    base_fail = verify_store_snapshot(_negative_fixtures()["neg_dpinfo_not_rewritten"][0], mode="wave5")
+
+    d_same = compare_store_verdicts(base_ok, cand_same, "wave6a", "wave7")
+    d_imp = compare_store_verdicts(base_fail, cand_same, "wave5", "wave7")
+
+    scenarios = {
+        "diff_unchanged_pass": "PASS" if (not d_same["regressed"] and d_same["outcome"] == "UNCHANGED") else "FAIL",
+        "diff_fail_to_pass_improved": "PASS" if (not d_imp["regressed"] and d_imp["outcome"] == "IMPROVED") else "FAIL",
+    }
+    failures: List[str] = []
+    for k, v in scenarios.items():
+        if v != "PASS":
+            failures.append(f"diff positive scenario failed: {k}")
+
+    neg_guards: Dict[str, str] = {}
+    neg_targets = (
+        ("diff_reg_secret_leak", "neg_secret_cookie_leak", "NEW_SECRET_LEAK"),
+        ("diff_reg_ams505_dpinfo", "neg_dpinfo_not_rewritten", "GATE1_REWRITE_LOST"),
+        ("diff_reg_hfsx_enotsup", "neg_hfsx_dp_enotsup", "NEW_FATAL_STORE_ERROR"),
+        ("diff_reg_sinf_120", "neg_sinf_code_120", "NEW_FATAL_STORE_ERROR"),
+        ("diff_reg_installd_crash", "neg_installd_crash", "NEW_DAEMON_CRASH"),
+        ("diff_reg_anisetted_down", "neg_anisetted_unprovisioned", "ANISETTED_HEALTH_REGRESSION"),
+    )
+    nfix = _negative_fixtures()
+    for gname, nkey, exp_code in neg_targets:
+        cand_bad = verify_store_snapshot(nfix[nkey][0], mode=gname)
+        diff_r = compare_store_verdicts(base_ok, cand_bad, "wave6a", gname)
+        codes = {r["code"] for r in diff_r["regressions"]}
+        caught = diff_r["regressed"] and (exp_code in codes)
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if not caught:
+            failures.append(f"diff regression guard missed: {gname} (expected {exp_code}, got {codes})")
+
+    all_ok = len(failures) == 0
+    total_checks = len(scenarios) + len(neg_guards)
+    return {
+        "schema": DIFF_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "diff-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "regressed": not all_ok,
+        "outcome": "UNCHANGED" if all_ok else "REGRESSED",
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "checks_passed": total_checks if all_ok else max(0, total_checks - len(failures)),
+        "checks_failed": len(failures),
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+        "regressions": [],
+        "improvements": d_imp["improvements"],
+        "failures": failures,
+        "warnings": [],
+    }
+
+
 def run_offline_fixtures(which: str) -> Dict[str, Any]:
-    """Run deterministic positive, negative tamper, mock-COM7, and write-refusal offline CI suite."""
+    """Run deterministic positive, negative tamper, mock-COM7, series, diff, and write-refusal CI suite."""
     if which == "healthy":
         return verify_store_snapshot(_base_healthy_snapshot(stage2=False), mode="offline-healthy")
     if which == "stage2-fallback":
         return verify_store_snapshot(_base_healthy_snapshot(stage2=True), mode="offline-stage2-fallback")
+    if which == "series-all":
+        return _run_series_all_fixtures()
+    if which == "diff-all":
+        return _run_diff_all_fixtures()
     if which == "serial-all":
         pos_s1 = verify_store_serial_log(_base_healthy_snapshot(stage2=False)["logs"], mode="serial-clean")
         pos_s2 = verify_store_serial_log(_base_healthy_snapshot(stage2=True)["logs"], mode="serial-stage2")
@@ -832,6 +1388,42 @@ def _render_svg_status_bar(c_pass: int, c_fail: int, verdict: str) -> str:
     )
 
 
+def _render_svg_series_timeline(timeline: Sequence[Dict[str, Any]]) -> str:
+    """Pure inline dark SVG multi-sample soak chart (Rewrites + RSS/Sessions)."""
+    w, h = 640, 170
+    pad_l, pad_r, pad_t, pad_b = 46, 20, 26, 28
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+    n = max(1, len(timeline))
+    max_rw = max(1, max(int(t.get("rewrites") or 0) for t in timeline))
+    max_md = max(1, max(int(t.get("md_count") or 0) for t in timeline))
+    rw_pts: List[str] = []
+    md_pts: List[str] = []
+    dots: List[str] = []
+    for i, t in enumerate(timeline):
+        x = pad_l + (plot_w * i / max(1, n - 1)) if n > 1 else (pad_l + plot_w / 2.0)
+        y_rw = pad_t + plot_h - (plot_h * int(t.get("rewrites") or 0) / max_rw)
+        y_md = pad_t + plot_h - (plot_h * int(t.get("md_count") or 0) / max(max_md, MAX_ANISETTED_MD_CACHE))
+        rw_pts.append(f"{x:.1f},{y_rw:.1f}")
+        md_pts.append(f"{x:.1f},{y_md:.1f}")
+        ok = str(t.get("verdict") or "") == "PASS"
+        col = "#22c55e" if ok else "#ef4444"
+        dots.append(f'<circle cx="{x:.1f}" cy="{y_rw:.1f}" r="4" fill="{col}"/>')
+    return (
+        f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img">'
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a"/>'
+        f'<text x="16" y="18" fill="#e2e8f0" font-family="monospace" font-size="12">'
+        f'Store Retry &amp; Session Soak Timeline ({n} samples | cyan=rewrites, amber=md_count/16)</text>'
+        f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" fill="#1e293b" rx="4"/>'
+        f'<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="{" ".join(rw_pts)}"/>'
+        f'<polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4,3" points="{" ".join(md_pts)}"/>'
+        f'{"".join(dots)}'
+        f'<text x="{pad_l}" y="{h - 8}" fill="#94a3b8" font-family="monospace" font-size="11">t0</text>'
+        f'<text x="{w - pad_r - 24}" y="{h - 8}" fill="#94a3b8" font-family="monospace" font-size="11">t{n - 1}</text>'
+        "</svg>"
+    )
+
+
 def render_report_markdown(result: Dict[str, Any]) -> str:
     verdict = str(result.get("verdict") or "UNKNOWN")
     lines = [
@@ -843,6 +1435,42 @@ def render_report_markdown(result: Dict[str, Any]) -> str:
         f"- **Safety Invariants**: `readonly={result.get('readonly')}` | `zero_pii_ok={result.get('zero_pii_ok')}` | `lun5_touched={result.get('lun5_touched')}` | `boot_b_intact={result.get('boot_b_intact')}`",
         "",
     ]
+    if result.get("schema") == DIFF_SCHEMA_VERSION and isinstance(result.get("base"), dict):
+        b = result["base"]
+        c = result["candidate"]
+        lines.extend([
+            "## Cross-Wave Diff Summary",
+            f"- **Outcome**: **{result.get('outcome', '-')}** (`regressed={result.get('regressed')}`)",
+            f"- **Base ({b.get('label')})**: `{b.get('verdict')}` ({b.get('checks_passed')}/{b.get('checks_failed')})",
+            f"- **Candidate ({c.get('label')})**: `{c.get('verdict')}` ({c.get('checks_passed')}/{c.get('checks_failed')})",
+            f"- **Delta**: `checks_passed={result.get('delta_checks_passed', 0):+d}`, `checks_failed={result.get('delta_checks_failed', 0):+d}`",
+            "",
+        ])
+        regs = result.get("regressions") or []
+        if regs:
+            lines.extend(["### Regressions", "| Code | Detail |", "| --- | --- |"])
+            for r in regs:
+                lines.append(f"| `{r.get('code')}` | {r.get('detail')} |")
+            lines.append("")
+        imps = result.get("improvements") or []
+        if imps:
+            lines.extend(["### Improvements", "| Code | Detail |", "| --- | --- |"])
+            for im in imps:
+                lines.append(f"| `{im.get('code')}` | {im.get('detail')} |")
+            lines.append("")
+    tl = result.get("timeline")
+    if isinstance(tl, list) and tl:
+        lines.extend([
+            "## Multi-Sample Timeline",
+            "| # | Verdict | Rewrites | Bundles | md_count | prov_sessions | RSS (KB) | Fatal | Crashes |",
+            "| ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for t in tl:
+            lines.append(
+                f"| {t.get('index')} | **{t.get('verdict')}** | {t.get('rewrites')} | {t.get('bundles')} | "
+                f"{t.get('md_count')} | {t.get('prov_sessions')} | {t.get('rss_kb')} | {t.get('fatal_errors')} | {t.get('crashes')} |"
+            )
+        lines.append("")
     checks = result.get("checks")
     if isinstance(checks, list) and checks:
         lines.extend([
@@ -879,6 +1507,8 @@ def render_report_html(result: Dict[str, Any]) -> str:
     c_pass = int(result.get("checks_passed") or 0)
     c_fail = int(result.get("checks_failed") or 0)
     svg = _render_svg_status_bar(c_pass, c_fail, verdict)
+    tl = result.get("timeline")
+    tl_svg = f"<div style='margin-top:12px'>{_render_svg_series_timeline(tl)}</div>" if isinstance(tl, list) and tl else ""
     badge_bg = "#166534" if verdict == "PASS" else "#991b1b"
 
     rows_html: List[str] = []
@@ -891,10 +1521,14 @@ def render_report_html(result: Dict[str, Any]) -> str:
                 f"<td><b>{esc(st)}</b></td><td>{esc(c.get('detail', ''))}</td></tr>"
             )
     else:
+        for r in (result.get("regressions") or []):
+            rows_html.append(f"<tr><td><code>{esc(r.get('code'))}</code></td><td><b>REGRESSED</b></td><td>{esc(r.get('detail'))}</td></tr>")
+        for im in (result.get("improvements") or []):
+            rows_html.append(f"<tr><td><code>{esc(im.get('code'))}</code></td><td><b>IMPROVED</b></td><td>{esc(im.get('detail'))}</td></tr>")
         for k, v in (result.get("profiles") or {}).items():
             rows_html.append(f"<tr><td><code>{esc(k)}</code></td><td><b>{esc(v)}</b></td><td>positive profile</td></tr>")
         for k, v in (result.get("scenarios") or {}).items():
-            rows_html.append(f"<tr><td><code>{esc(k)}</code></td><td><b>{esc(v)}</b></td><td>serial scenario</td></tr>")
+            rows_html.append(f"<tr><td><code>{esc(k)}</code></td><td><b>{esc(v)}</b></td><td>scenario</td></tr>")
         for k, v in (result.get("negative_guards") or {}).items():
             rows_html.append(f"<tr><td><code>{esc(k)}</code></td><td><b>{esc(v)}</b></td><td>negative tamper guard</td></tr>")
 
@@ -919,7 +1553,7 @@ def render_report_html(result: Dict[str, Any]) -> str:
         f"Mode: <code>{esc(result.get('mode', '-'))}</code> | "
         f"RO: <code>{esc(result.get('readonly'))}</code> | "
         f"Zero-PII: <code>{esc(result.get('zero_pii_ok'))}</code></p>"
-        f"<div>{svg}</div>"
+        f"<div>{svg}</div>{tl_svg}"
         "<h2>Verification Matrix</h2>"
         "<table><thead><tr><th>Gate / Guard</th><th>Status</th><th>Detail</th></tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody></table>"
@@ -940,14 +1574,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "healthy", "stage2-fallback", "serial-all", "negative-all"),
-        help="Run deterministic offline CI fixtures (all / serial-all auto-discovered by fleet_dashboard.py)",
+        choices=("all", "series-all", "serial-all", "diff-all", "healthy", "stage2-fallback", "negative-all"),
+        metavar="FIXTURE",
+        help="Offline CI fixtures: all, series-all, serial-all, diff-all, healthy, stage2-fallback, negative-all",
     )
     src.add_argument("--stdin", action="store_true", help="Read JSON or labeled text bundle from stdin")
     src.add_argument("--input", type=Path, help="Read JSON or labeled text bundle from file")
+    src.add_argument("--series-file", type=Path, help="Read multi-sample JSON/NDJSON/SAMPLE soak stream from file")
+    src.add_argument("--series-stdin", action="store_true", help="Read multi-sample soak stream from stdin")
     src.add_argument("--serial-log", type=Path, help="Audit captured COM6/console boot + Store log file")
     src.add_argument("--serial-stdin", action="store_true", help="Audit COM6/console Store log from stdin")
     src.add_argument("--com7", type=str, help="Collect strictly read-only live telemetry from COM7 port")
+    src.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CAND_JSON"),
+        type=Path,
+        help="Cross-wave regression diff gate (nx789j.store.diff.v1; exits 2 on regression)",
+    )
+    ap.add_argument("--com7-series", type=int, default=0, help="Collect N read-only samples over --com7 (2..60)")
+    ap.add_argument("--interval-ms", type=int, default=500, help="Interval in ms between --com7-series samples")
     ap.add_argument("--hot-py", type=Path, default=None, help="Path to tools/hot.py for --com7")
     ap.add_argument("--timeout-sec", type=int, default=15, help="Per-command timeout in seconds for --com7")
     ap.add_argument("--strict-app", type=str, default=None, help="Require target bundle ID in logs/containers")
@@ -960,30 +1606,68 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    exit_code = 0
 
     try:
         if args.offline_fixture:
             result = run_offline_fixtures(args.offline_fixture)
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
+        elif args.compare is not None:
+            base_p, cand_p = args.compare
+            base_obj = json.loads(base_p.read_text(encoding="utf-8"))
+            cand_obj = json.loads(cand_p.read_text(encoding="utf-8"))
+            result = compare_store_verdicts(base_obj, cand_obj, base_p.name, cand_p.name)
+            exit_code = 2 if result.get("regressed") else 0
+        elif args.series_file is not None:
+            samples = parse_series_stream(args.series_file.read_text(encoding="utf-8", errors="replace"))
+            result = verify_store_series(samples, mode="series-file", strict_app=args.strict_app)
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
+        elif args.series_stdin:
+            samples = parse_series_stream(sys.stdin.read())
+            result = verify_store_series(samples, mode="series-stdin", strict_app=args.strict_app)
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.serial_log is not None:
             txt = args.serial_log.read_text(encoding="utf-8", errors="replace")
             result = verify_store_serial_log(txt, mode="serial-log")
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.serial_stdin:
             txt = sys.stdin.read()
             result = verify_store_serial_log(txt, mode="serial-stdin")
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.stdin:
             snap = parse_text_bundle(sys.stdin.read())
             result = verify_store_snapshot(snap, mode="stdin", strict_app=args.strict_app)
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.input is not None:
             snap = parse_text_bundle(args.input.read_text(encoding="utf-8", errors="replace"))
             result = verify_store_snapshot(snap, mode="input-file", strict_app=args.strict_app)
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
         elif args.com7:
-            snap = collect_com7_snapshot(args.com7, hot_py=args.hot_py, timeout_sec=args.timeout_sec)
-            result = verify_store_snapshot(snap, mode="live-com7", strict_app=args.strict_app)
+            if args.com7_series >= 2:
+                samples = collect_com7_series(
+                    args.com7,
+                    count=args.com7_series,
+                    interval_ms=args.interval_ms,
+                    hot_py=args.hot_py,
+                    timeout_sec=args.timeout_sec,
+                )
+                result = verify_store_series(samples, mode="live-com7-series", strict_app=args.strict_app)
+            else:
+                snap = collect_com7_snapshot(args.com7, hot_py=args.hot_py, timeout_sec=args.timeout_sec)
+                result = verify_store_snapshot(snap, mode="live-com7", strict_app=args.strict_app)
+            exit_code = 0 if result.get("verdict") == "PASS" else 1
         else:
             return 2
     except Exception as exc:
+        err_schema = (
+            DIFF_SCHEMA_VERSION if args.compare is not None
+            else (
+                SERIES_SCHEMA_VERSION if (args.series_file or args.series_stdin or args.com7_series >= 2)
+                else (SERIAL_SCHEMA_VERSION if (args.serial_log or args.serial_stdin) else SCHEMA_VERSION)
+            )
+        )
         result = {
-            "schema": SERIAL_SCHEMA_VERSION if (args.serial_log or args.serial_stdin) else SCHEMA_VERSION,
+            "schema": err_schema,
             "readonly": True,
             "mode": "error",
             "verdict": "FAIL",
@@ -996,6 +1680,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "failures": [f"verifier_exception: {exc}"],
             "warnings": [],
         }
+        exit_code = 1
 
     if args.report_html is not None:
         _write_pure_lf(args.report_html, render_report_html(result))
@@ -1003,7 +1688,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         _write_pure_lf(args.report_md, render_report_markdown(result))
 
     sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
-    return 0 if result.get("verdict") == "PASS" else 1
+    return exit_code
 
 
 if __name__ == "__main__":
