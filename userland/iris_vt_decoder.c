@@ -901,11 +901,23 @@ static Boolean
 iris_dec_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_format)
 {
 	struct iris_vt_decoder *dec = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(decoder);
-	if (dec == NULL || new_format == NULL) {
+	if (dec == NULL || !dec->lock_init || new_format == NULL) {
 		return false;
 	}
+	pthread_mutex_lock(&dec->lock);
+	bool accept = false;
+	if (dec->fd < 0 || dec->session_id == 0) {
+		goto out;
+	}
 	if (CMFormatDescriptionGetMediaSubType(new_format) != dec->codec) {
-		return false;
+		goto out;
+	}
+	if (iris_dec_format_full_range(new_format) != dec->full_range) {
+		goto out;
+	}
+	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
+	if ((uint32_t)dims.width != dec->width || (uint32_t)dims.height != dec->height) {
+		goto out;
 	}
 	uint8_t new_depth = 8u;
 	CFDataRef cfg = iris_dec_codec_config(new_format, dec->iris_codec);
@@ -914,20 +926,39 @@ iris_dec_vt_can_accept_format(CFTypeRef decoder, CMFormatDescriptionRef new_form
 		size_t len = (size_t)CFDataGetLength(cfg);
 		if (dec->iris_codec == IRIS_CODEC_H264) {
 			if (!iris_dec_avcc_profile_supported(ptr, len)) {
-				return false;
+				goto out;
 			}
 		} else {
 			if (!iris_dec_hvcc_format_supported(ptr, len, iris_dec_p010_allowed(), &new_depth) ||
 			    new_depth != dec->bit_depth) {
-				return false;
+				goto out;
 			}
 		}
+		/*
+		 * Reject same-resolution SPS/PPS/VPS changes (e.g. HLS/DASH/WeChat ABR switches)
+		 * so VideoToolbox calls reset_format() and refreshes dec->param_annexb cleanly.
+		 */
+		uint8_t *tmp_ps = (uint8_t *)malloc(IRIS_DEC_PARAM_CAP);
+		if (tmp_ps == NULL) {
+			goto out;
+		}
+		uint8_t new_nal_sz = 0;
+		size_t new_ps_len = 0;
+		bool parsed = (dec->iris_codec == IRIS_CODEC_H264) ?
+		    iris_dec_parse_avcc(ptr, len, &new_nal_sz, tmp_ps, IRIS_DEC_PARAM_CAP, &new_ps_len) :
+		    iris_dec_parse_hvcc(ptr, len, &new_nal_sz, tmp_ps, IRIS_DEC_PARAM_CAP, &new_ps_len);
+		if (parsed && new_nal_sz == dec->nal_len_size && new_ps_len == dec->param_annexb_len &&
+		    (new_ps_len == 0 ||
+		     (dec->param_annexb != NULL && memcmp(tmp_ps, dec->param_annexb, new_ps_len) == 0))) {
+			accept = true;
+		}
+		free(tmp_ps);
+	} else {
+		accept = (dec->param_annexb_len == 0);
 	}
-	if (iris_dec_format_full_range(new_format) != dec->full_range) {
-		return false;
-	}
-	CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions((CMVideoFormatDescriptionRef)new_format);
-	return (uint32_t)dims.width == dec->width && (uint32_t)dims.height == dec->height;
+out:
+	pthread_mutex_unlock(&dec->lock);
+	return accept ? true : false;
 }
 
 static OSStatus
@@ -1157,7 +1188,6 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 		status = kVTVideoDecoderBadDataErr;
 		goto failed;
 	}
-	dec->sent_params = true;
 
 	uint64_t tag = ++dec->next_tag;
 	if (tag == 0) {
@@ -1178,6 +1208,9 @@ iris_dec_vt_decode_frame(CFTypeRef decoder, VTDecodeFrameRef frame_ref,
 		}
 		pthread_mutex_unlock(&dec->lock);
 		return status;
+	}
+	if (prepend) {
+		dec->sent_params = true;
 	}
 
 	/* Only poll again when the kernel reports additional ready frame(s) in its FIFO. */

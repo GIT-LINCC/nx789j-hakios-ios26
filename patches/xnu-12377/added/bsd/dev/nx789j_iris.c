@@ -288,6 +288,7 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		case IRIS_IOC_OPEN_SESSION:
 		case IRIS_IOC_DECODE_FRAME:
 		case IRIS_IOC_ENCODE_FRAME:
+		case IRIS_IOC_SET_ENC_PARAM:
 		case IRIS_IOC_FLUSH_SESSION:
 		case IRIS_IOC_CLOSE_SESSION:
 			return EINVAL;
@@ -316,6 +317,13 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		struct iris_encode_frame *req = (struct iris_encode_frame *)data;
 		struct iris_session *s = iris_find_session(req->session_id, pid);
 		err = (s != NULL && s->domain == IRIS_DOMAIN_ENCODER) ? iris_hfi_encode_frame(s, req) : EINVAL;
+		break;
+	}
+	case IRIS_IOC_SET_ENC_PARAM: {
+		const struct iris_enc_runtime_params *req = (const struct iris_enc_runtime_params *)data;
+		struct iris_session *s = iris_find_session(req->session_id, pid);
+		err = (s != NULL && s->domain == IRIS_DOMAIN_ENCODER) ?
+		    iris_hfi_enc_set_runtime_params(s, req) : EINVAL;
 		break;
 	}
 	case IRIS_IOC_FLUSH_SESSION: {

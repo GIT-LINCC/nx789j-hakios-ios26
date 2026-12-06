@@ -584,6 +584,7 @@ bool iris_hfi_sys_init(void);
 int  iris_hfi_session_open(struct iris_session *s);
 int  iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req);
 int  iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req);
+int  iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_runtime_params *req);
 int  iris_hfi_session_flush(struct iris_session *s);
 int  iris_hfi_session_close(struct iris_session *s);
 

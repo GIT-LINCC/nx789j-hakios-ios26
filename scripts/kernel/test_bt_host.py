@@ -307,8 +307,10 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static bool\nbt_handle_list_remove("),
         extract_func(BT_C, "static void\nredwood_bt_rx_filter_clear_links("),
         extract_func(BT_C, "static void\nredwood_bt_filter_rx_stream("),
+        extract_func(BT_C, "static inline uint32_t\nbt_pump_voice_cap_us("),
         extract_func(BLUETOOL_C, "static bool\nbluetool_plist_needs_upgrade("),
         BLUETOOL_C[BLUETOOL_C.index("enum bt_wait_action {"):BLUETOOL_C.index("static bool\nensure_kernel_bt_ready(")],
+        extract_func(BLUETOOL_C, "static void\nbluetool_bt_audio_route_commit("),
     ]
 
     code = r'''
@@ -1002,6 +1004,73 @@ int main(void) {
         struct bt_audio_link_state s_down = { .serving = 0u };
         bluetool_bt_audio_route_step(&fsm, &s_down, cur_route, &apply, &target);
         assert(apply && target == BT_AUDIO_ROUTE_RECEIVER);
+    }
+
+    /* 15. Wave-6 BT reliability: split H4 TX header buffering, dark HFP/ISO voice cap & BlueTool FSM rollback */
+    {
+        /* 15a. Split 5-byte ACL header across 2 chunks ([2 B] + [3 B + 4 B pay] + [7 B pay]) followed by VSC */
+        struct redwood_bt_h4_tx_state txst;
+        memset(&txst, 0, sizeof(txst));
+        uint8_t acl_and_vsc[16 + 5] = {
+            0x02, 0x0b, 0x20, 0x0b, 0x00,             /* 5 B ACL header (11 B payload -> 16 B total) */
+            0x01, 0xd7, 0xfd, 0x01, 0x42, 0xaa, 0xbb, /* payload starting with VSC-like bytes! */
+            0xcc, 0xdd, 0xee, 0xff,
+            0x01, 0xd7, 0xfd, 0x01, 0x77              /* real trailing VSC after ACL ends */
+        };
+        uint32_t span = 0;
+        bool is_cmd = false;
+        /* Chunk 1: first 2 bytes of ACL header only */
+        assert(redwood_bt_h4_tx_step(&txst, acl_and_vsc, 2u, &span, &is_cmd));
+        assert(span == 2u && !is_cmd && txst.hdr_got == 2u && txst.hdr_need == 5u && txst.acl_pkts == 0u);
+        /* Chunk 2: remaining 3 header bytes + 4 payload bytes */
+        assert(redwood_bt_h4_tx_step(&txst, acl_and_vsc + 2u, 7u, &span, &is_cmd));
+        assert(span == 7u && !is_cmd && txst.hdr_got == 0u && txst.acl_pkts == 1u &&
+               txst.acl_bytes == 9u && txst.rem_bytes == 7u && txst.rem_type == QCA_HCI_PKT_ACL);
+        /* Chunk 3: remaining 7 ACL payload bytes + 5-byte VSC coalesced */
+        assert(redwood_bt_h4_tx_step(&txst, acl_and_vsc + 9u, 12u, &span, &is_cmd));
+        assert(span == 7u && !is_cmd && txst.rem_bytes == 0u && txst.acl_bytes == 16u);
+        assert(redwood_bt_h4_tx_step(&txst, acl_and_vsc + 16u, 5u, &span, &is_cmd));
+        assert(span == 5u && is_cmd);
+
+        /* 15b. Split 4-byte CMD header ([1 B] + [2 B] + [3 B]) followed by complete HCI_Reset */
+        uint8_t split_cmd[6 + 4] = {
+            0x01, 0x01, 0x04, 0x02, 0xaa, 0xbb,
+            0x01, 0x03, 0x0c, 0x00
+        };
+        assert(redwood_bt_h4_tx_step(&txst, split_cmd, 1u, &span, &is_cmd));
+        assert(span == 1u && !is_cmd && txst.hdr_got == 1u && txst.hdr_need == 4u);
+        assert(redwood_bt_h4_tx_step(&txst, split_cmd + 1u, 2u, &span, &is_cmd));
+        assert(span == 2u && !is_cmd && txst.hdr_got == 3u);
+        assert(redwood_bt_h4_tx_step(&txst, split_cmd + 3u, 7u, &span, &is_cmd));
+        assert(span == 3u && !is_cmd && txst.hdr_got == 0u && txst.rem_bytes == 0u);
+        assert(redwood_bt_h4_tx_step(&txst, split_cmd + 6u, 4u, &span, &is_cmd));
+        assert(span == 4u && is_cmd);
+
+        /* 15c. Dark-screen HFP SCO / LE Audio ISO voice pump cap (<= 4 ms, 0 leeway) vs idle preservation */
+        assert(bt_pump_voice_cap_us(45000u, true) == 4000u);
+        assert(bt_pump_voice_cap_us(200000u, true) == 4000u);
+        assert(bt_pump_voice_cap_us(1000u, true) == 1000u);
+        assert(bt_pump_voice_cap_us(200000u, false) == 200000u);
+        assert(bt_pump_voice_cap_us(45000u, false) == 45000u);
+
+        /* 15d. BlueTool sysctlbyname failure rolls back FSM cleanly so next tick retries */
+        struct bt_route_fsm rfsm, saved;
+        memset(&rfsm, 0, sizeof(rfsm));
+        struct bt_audio_link_state s_hfp2 = { .serving = 1u, .acl = 1u, .sco = 1u, .hfp_codec = 2u, .hint = 3u };
+        bool apply2 = false;
+        uint32_t target2 = BT_AUDIO_ROUTE_SPEAKER;
+        saved = rfsm;
+        bluetool_bt_audio_route_step(&rfsm, &s_hfp2, BT_AUDIO_ROUTE_SPEAKER, &apply2, &target2);
+        assert(apply2 && target2 == BT_AUDIO_ROUTE_BT_HFP && rfsm.active_bt_route == BT_AUDIO_ROUTE_BT_HFP);
+        /* Simulate sysctl failure -> rollback restores active_bt_route=0 and switches=0 */
+        bluetool_bt_audio_route_commit(&rfsm, &saved, -1);
+        assert(rfsm.active_bt_route == 0u && rfsm.switches == 0u);
+        /* Next tick retries and succeeds */
+        saved = rfsm;
+        bluetool_bt_audio_route_step(&rfsm, &s_hfp2, BT_AUDIO_ROUTE_SPEAKER, &apply2, &target2);
+        assert(apply2 && target2 == BT_AUDIO_ROUTE_BT_HFP);
+        bluetool_bt_audio_route_commit(&rfsm, &saved, 0);
+        assert(rfsm.active_bt_route == BT_AUDIO_ROUTE_BT_HFP && rfsm.switches == 1u);
     }
 
     printf("[PASS] Suite 1 QCA protocol, baudrate, TLV/ELF/NVM, RF-NVM, A2DP/HFP router & Stage 3 VSC/BlueTool (ASan+UBSan clean)\n");
@@ -1969,6 +2038,31 @@ int main(void) {
         redwood_bt_get_audio_link(&alink);
         assert(alink.a2dp_active == 1u && alink.a2dp_codec == REDWOOD_BT_A2DP_CODEC_AAC &&
                alink.route_hint == REDWOOD_BT_ROUTE_HINT_A2DP);
+
+        /* Wave-6 BT-2: Coexisting BLE peripheral (handle=0x000c) stays connected while A2DP headset (0x000b)
+         * disconnects -> a2dp_active MUST clear immediately (ZERO 2.75 s dead-silence leak!) */
+        uint8_t ev_ble_acl[14] = { 0x04, 0x03, 0x0b, 0x00, 0x0c, 0x00, 7, 8, 9, 10, 11, 12, 0x01, 0x00 };
+        q_push(ev_ble_acl, sizeof(ev_ble_acl));
+        assert(bt_se14_pull() == sizeof(ev_ble_acl));
+        assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == sizeof(ev_ble_acl));
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.acl_active_cnt == 2u && alink.a2dp_active == 1u);
+
+        uint8_t ev_disc_a2dp[7] = { 0x04, 0x05, 0x04, 0x00, 0x0b, 0x00, 0x13 };
+        q_push(ev_disc_a2dp, sizeof(ev_disc_a2dp));
+        assert(bt_se14_pull() == sizeof(ev_disc_a2dp));
+        assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == sizeof(ev_disc_a2dp));
+        redwood_bt_get_audio_link(&alink);
+        assert(alink.acl_active_cnt == 1u); /* BLE peripheral 0x000c still connected */
+        assert(alink.a2dp_active == 0u && alink.a2dp_codec == REDWOOD_BT_A2DP_CODEC_NONE &&
+               alink.route_hint == REDWOOD_BT_ROUTE_HINT_LOCAL);
+
+        /* Wave-6 BT-4a: SE14 RX engine cancelled/inactive -> bt_se14_pull() auto-rearms UART_START_READ_CMD */
+        *(uint32_t *)(mock_se14 + SE_GENI_S_IRQ_STATUS) = GENI_IRQ_CMD_CANCEL;
+        *(uint32_t *)(mock_se14 + SE_GENI_S_CMD0) = 0u;
+        assert(bt_se14_pull() == 0u);
+        assert(*(uint32_t *)(mock_se14 + SE_GENI_S_CMD0) == UART_START_READ_CMD);
+        assert(*(uint32_t *)(mock_se14 + SE_GENI_S_IRQ_STATUS) == 0u);
 
         /* Host HCI_Reset (0x0c03) clears all stale ACL/SCO/ISO handles & A2DP active state immediately */
         uint8_t hci_rst_cmd[4] = { 0x01, 0x03, 0x0c, 0x00 };

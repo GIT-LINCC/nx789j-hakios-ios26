@@ -439,6 +439,7 @@ extern void hakios_dada_aec_process(struct hakios_dada_aec_state *st, const stru
     const int16_t *far_ref, int16_t *near_inout, uint32_t frames);
 extern uint32_t hakios_dada_aec_erle_x10(const struct hakios_dada_aec_state *st);
 extern void hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint32_t frames);
+extern uint32_t hakios_dada_ref_ring_adjust(uint64_t written, uint64_t *cursor, uint32_t want);
 extern uint32_t hakios_dada_effective_below(uint32_t base_below, uint32_t spk_hw_route, uint32_t vmode, uint32_t ios_extra);
 
 int
@@ -565,6 +566,42 @@ main(void)
 	assert(st.dtd_triggers > dtd_before);
 	assert(memcmp(w_before, st.w, sizeof(w_before)) == 0); /* converged weights preserved during double-talk! */
 
+	/* 4b. Wave-6 AUD-2: 150 Hz HPF zero negative-DC limit cycle on silence after negative transient */
+	{
+		struct hakios_dada_aec_state hst;
+		struct redwood_aec_config hac = { .enable = 1u, .hpf_enable = 1u, .step_shift = 3u, .dtd_thresh_q8 = 218u };
+		hakios_dada_aec_reset(&hst);
+		int16_t zref[960] = { 0 };
+		int16_t neg_imp[960];
+		for (int i = 0; i < 960; i++) neg_imp[i] = (i < 16) ? -12000 : 0;
+		hakios_dada_aec_process(&hst, &hac, zref, neg_imp, 960u);
+		int16_t sil[960] = { 0 };
+		hakios_dada_aec_process(&hst, &hac, zref, sil, 960u);
+		memset(sil, 0, sizeof(sil));
+		hakios_dada_aec_process(&hst, &hac, zref, sil, 960u);
+		assert(hst.hpf_y1 == 0);
+		for (int i = 860; i < 960; i++) {
+			assert(sil[i] == 0); /* ZERO -50 LSB DC floor bias! */
+		}
+	}
+
+	/* 4c. Wave-6 AUD-1: Speaker reference ring lag strictly bounded <= 40 ms (2 periods) for VPIO/AEC */
+	{
+		uint64_t cur = 0ULL;
+		/* 125 ms stale cursor (written=6000, cursor=0) snaps tightly to 20 ms behind DAC (written-960) */
+		uint32_t got = hakios_dada_ref_ring_adjust(6000ULL, &cur, 480u);
+		assert(cur == 6000ULL - 960ULL && got == 480u);
+		/* Normal steady-state lag (1440 frames = 30 ms <= 40 ms) advances smoothly without snapping */
+		cur = 6000ULL - 1440ULL;
+		got = hakios_dada_ref_ring_adjust(6000ULL, &cur, 480u);
+		assert(cur == 6000ULL - 1440ULL && got == 480u);
+		/* Underflow/wrap guard: cursor > written recovers safely */
+		cur = 9000ULL;
+		got = hakios_dada_ref_ring_adjust(600ULL, &cur, 480u);
+		assert(cur == 0ULL && got == 480u);
+		printf("  [PASS] Wave-6 AEC HPF 0-DC-bias + ref-ring <=40ms lag cap verified\n");
+	}
+
 	/* 5. Dual-mic primary-focused beamformer (0.75 * Bottom + 0.25 * Top, zero overflow UB) */
 	int16_t st_in[6] = { 8000, 4000, -32768, -32768, 32767, 32767 };
 	int16_t bm_out[3] = { 0 };
@@ -690,6 +727,30 @@ main(void)
 		imp[0] = 12000; imp[1] = 12000;
 		redwood_speaker_dsp_process(&dsp, imp, 8u);
 		assert(imp[1] == 12000 && imp[0] == 0 && imp[2] == 0 && imp[4] == 0 && imp[6] == 12000);
+
+		/* Wave-6 AUD-3: Max micro-delay delay_l=8 MUST delay by exact 8 samples (no modulo-8 overwrite to 0!) */
+		redwood_speaker_dsp_reset(&dsp, REDWOOD_DSP_PRESET_MUSIC);
+		cfg.trim_l_q15 = 32768u; cfg.trim_r_q15 = 32768u; cfg.width_q15 = 32768u;
+		cfg.delay_l = 8u; cfg.delay_r = 0u;
+		redwood_speaker_dsp_set_config(&dsp, &cfg);
+		int16_t imp8[32];
+		memset(imp8, 0, sizeof(imp8));
+		imp8[0] = 12000; imp8[1] = 12000;
+		redwood_speaker_dsp_process(&dsp, imp8, 16u);
+		assert(imp8[1] == 12000);
+		for (int i = 0; i < 8; i++) {
+			assert(imp8[2 * i] == 0);
+		}
+		assert(imp8[2 * 8] == 12000);
+		/* Changing delay_l clears stale delay_buf samples cleanly */
+		cfg.delay_l = 4u;
+		redwood_speaker_dsp_set_config(&dsp, &cfg);
+		int16_t zbuf[16];
+		memset(zbuf, 0, sizeof(zbuf));
+		redwood_speaker_dsp_process(&dsp, zbuf, 8u);
+		for (int i = 0; i < 16; i++) {
+			assert(zbuf[i] == 0);
+		}
 	}
 
 	/* 8. Stereo-Linked Soft-Knee DRC + Zero-Clipping Peak Limiter under full-scale + EQ boost stress */
@@ -1514,6 +1575,47 @@ main(void)
 		g_capture_audio_writes = false;
 		g_mock_bt_audio_link[0] = '\0';
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+
+		/* 6b. Wave-6 AUD-5: Background GetZeroTimeStamp() 3-tick BT exit debounce (prevents 100ms flicker pops) */
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		Float64 z_st = 0.0;
+		UInt64 z_ht = 0, z_sd = 0;
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=1 sco_tx=0 a2dp_tx=1");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED); /* > 100 ms @ 24 MHz */
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 2u); /* Immediate 0-tick entry into BT_A2DP */
+
+		/* Brief 2-tick a2dp=0 flicker with srv=1 MUST stay on BT_A2DP (0 speaker pop!) */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=2 sco_tx=0 a2dp_tx=1");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 2u);
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 2u);
+
+		/* 3rd consecutive drop exits smoothly to SPEAKER */
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 0u);
+
+		/* Controller down (srv=0) exits BT_HFP IMMEDIATELY without waiting 3 ticks */
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=3 sco_tx=3 a2dp_tx=1");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 3u);
+		snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+		    "srv=0 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=3 sco_tx=3 a2dp_tx=1");
+		__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+		assert((*drv)->GetZeroTimeStamp(drv, OBJ_SPEAKER, 1, &z_st, &z_ht, &z_sd) == 0);
+		assert(redwood_audio_test_get_route() == 0u);
+
+		g_mock_bt_audio_link[0] = '\0';
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+		printf("  [PASS] Wave-6 HAL background BT 3-tick exit debounce & srv=0 immediate recovery verified\n");
 	}
 
 	/* 7. Audit regression lock: LATENCY_MIC_STR_NORMAL == 480u (50 ms normal A/V sync),

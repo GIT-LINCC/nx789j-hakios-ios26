@@ -404,7 +404,10 @@ static bool bt_a2dp_active_cached;
 static bool usbc_audio_present_cached;
 static uint32_t bt_a2dp_codec_cached;
 static uint32_t bt_hfp_codec_cached;
+static uint32_t bt_hfp_drop_cnt;
+static uint32_t bt_a2dp_drop_cnt;
 static UInt64 bt_poll_last_ticks;
+#define BT_LINK_EXIT_DEBOUNCE_TICKS     3u
 
 /*
  * Lock-free user-space de-pop crossfade ramp (480 samples = 10 ms @ 48 kHz) for OBJECT_SPEAKER_OUTPUT:
@@ -524,14 +527,42 @@ poll_bt_audio_link_locked(bool force)
 		bt_a2dp_active_cached = false;
 		bt_a2dp_codec_cached = 0u;
 		bt_hfp_codec_cached = 0u;
+		bt_hfp_drop_cnt = 0u;
+		bt_a2dp_drop_cnt = 0u;
 		return;
 	}
 	buf[len < sizeof(buf) ? len : sizeof(buf) - 1u] = '\0';
 	uint32_t srv = parse_kv_u32_local(buf, "srv=");
 	uint32_t sco = parse_kv_u32_local(buf, "sco=");
 	uint32_t a2dp = parse_kv_u32_local(buf, "a2dp=");
-	bt_hfp_active_cached = (srv != 0u && sco > 0u);
-	bt_a2dp_active_cached = (srv != 0u && a2dp != 0u);
+	bool raw_hfp = (srv != 0u && sco > 0u);
+	bool raw_a2dp = (srv != 0u && a2dp != 0u);
+	if (force || srv == 0u) {
+		bt_hfp_active_cached = raw_hfp;
+		bt_a2dp_active_cached = raw_a2dp;
+		bt_hfp_drop_cnt = 0u;
+		bt_a2dp_drop_cnt = 0u;
+	} else {
+		/* Immediate entry on rising edge; 3-tick (~300 ms) debounce on background drop to avoid pops. */
+		if (raw_hfp) {
+			bt_hfp_active_cached = true;
+			bt_hfp_drop_cnt = 0u;
+		} else if (bt_hfp_active_cached) {
+			if (++bt_hfp_drop_cnt >= BT_LINK_EXIT_DEBOUNCE_TICKS) {
+				bt_hfp_active_cached = false;
+				bt_hfp_drop_cnt = 0u;
+			}
+		}
+		if (raw_a2dp) {
+			bt_a2dp_active_cached = true;
+			bt_a2dp_drop_cnt = 0u;
+		} else if (bt_a2dp_active_cached) {
+			if (++bt_a2dp_drop_cnt >= BT_LINK_EXIT_DEBOUNCE_TICKS) {
+				bt_a2dp_active_cached = false;
+				bt_a2dp_drop_cnt = 0u;
+			}
+		}
+	}
 	bt_a2dp_codec_cached = bt_a2dp_active_cached ? parse_kv_u32_local(buf, "a2dp_codec=") : 0u;
 	bt_hfp_codec_cached = bt_hfp_active_cached ? parse_kv_u32_local(buf, "hfp_codec=") : 0u;
 }
@@ -2371,6 +2402,8 @@ redwood_audio_test_reset(void)
 	usbc_audio_present_cached = false;
 	bt_a2dp_codec_cached = 0u;
 	bt_hfp_codec_cached = 0u;
+	bt_hfp_drop_cnt = 0u;
+	bt_a2dp_drop_cnt = 0u;
 	bt_poll_last_ticks = 0;
 	__atomic_store_n(&spk_ramp_want_open, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&spk_ramp_reset_in, 0u, __ATOMIC_RELEASE);

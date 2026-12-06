@@ -318,6 +318,11 @@ struct redwood_bt_h4_tx_state {
 	uint32_t rem_bytes;     /* remaining continuation bytes of active split frame */
 	uint8_t  rem_type;      /* active continuation H4 packet type */
 	uint8_t  a2dp_codec;    /* REDWOOD_BT_A2DP_CODEC_* last detected on TX ACL */
+	uint8_t  hdr_buf[5];    /* buffered partial H4 header across split TX writes */
+	uint8_t  hdr_got;       /* partial header bytes buffered in hdr_buf (0..4) */
+	uint8_t  hdr_need;      /* total header bytes required (4=CMD/SCO, 5=ACL/ISO) */
+	uint8_t  has_a2dp_handle; /* 1 when a2dp_acl_handle tracks active A2DP ACL handle */
+	uint16_t a2dp_acl_handle; /* 12-bit HCI ACL handle carrying A2DP media */
 	uint32_t acl_pkts;      /* TX ACL packets (A2DP/HID/L2CAP/SDP) */
 	uint32_t acl_bytes;     /* TX ACL bytes */
 	uint32_t a2dp_pkts;     /* TX ACL packets carrying A2DP RTP media (SBC/AAC) */

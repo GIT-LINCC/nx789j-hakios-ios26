@@ -257,6 +257,10 @@ redwood_speaker_dsp_set_config(struct redwood_speaker_dsp_state *st,
 	if (clean.preset != st->cfg.preset) {
 		memset(st->bq, 0, sizeof(st->bq));
 	}
+	if (clean.delay_l != st->cfg.delay_l || clean.delay_r != st->cfg.delay_r) {
+		memset(st->delay_buf, 0, sizeof(st->delay_buf));
+		st->delay_pos = 0u;
+	}
 	st->cfg = clean;
 }
 
@@ -342,8 +346,8 @@ redwood_speaker_dsp_process(struct redwood_speaker_dsp_state *st, int16_t *pcm, 
 			sr = (int32_t)redwood_dsp_rshift_sym((int64_t)sr * (int64_t)trim_r, 15u);
 
 			uint32_t wpos = st->delay_pos & (REDWOOD_DSP_MAX_DELAY - 1u);
-			st->delay_buf[0][wpos] = sl;
-			st->delay_buf[1][wpos] = sr;
+			int32_t dl_in = sl;
+			int32_t dr_in = sr;
 			if (st->cfg.delay_l > 0u) {
 				uint32_t rpos = (st->delay_pos - st->cfg.delay_l) & (REDWOOD_DSP_MAX_DELAY - 1u);
 				sl = st->delay_buf[0][rpos];
@@ -352,6 +356,8 @@ redwood_speaker_dsp_process(struct redwood_speaker_dsp_state *st, int16_t *pcm, 
 				uint32_t rpos = (st->delay_pos - st->cfg.delay_r) & (REDWOOD_DSP_MAX_DELAY - 1u);
 				sr = st->delay_buf[1][rpos];
 			}
+			st->delay_buf[0][wpos] = dl_in;
+			st->delay_buf[1][wpos] = dr_in;
 			st->delay_pos++;
 		}
 

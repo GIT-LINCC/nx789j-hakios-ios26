@@ -709,7 +709,9 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		uint32_t uv_rows = s->height / 2u;
 
 		if (req->in_y_stride == s->y_stride) {
-			int err = copyin((user_addr_t)req->in_user_y, dst_y, (size_t)s->y_stride * s->height);
+			/* Copy exact active span so trailing padding on the last row never faults on a guard page. */
+			size_t y_copy_bytes = (size_t)(s->height - 1u) * s->y_stride + row_bytes;
+			int err = copyin((user_addr_t)req->in_user_y, dst_y, y_copy_bytes);
 			if (err != 0) {
 				return err;
 			}
@@ -723,7 +725,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			}
 		}
 		if (req->in_uv_stride == s->uv_stride) {
-			int err = copyin((user_addr_t)req->in_user_uv, dst_uv, (size_t)s->uv_stride * uv_rows);
+			size_t uv_copy_bytes = (size_t)(uv_rows - 1u) * s->uv_stride + row_bytes;
+			int err = copyin((user_addr_t)req->in_user_uv, dst_uv, uv_copy_bytes);
 			if (err != 0) {
 				return err;
 			}
@@ -811,6 +814,62 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 	    s->draining, s->drain_ack, s->drain_last);
 	iris_drain_dbgq();
 	return ETIMEDOUT;
+}
+
+int
+iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_runtime_params *req)
+{
+	if (s == NULL || req == NULL || s->domain != IRIS_DOMAIN_ENCODER || !s->opened) {
+		return EINVAL;
+	}
+	if (s->error != 0) {
+		return s->error;
+	}
+	if (s->draining) {
+		return EBUSY;
+	}
+	uint32_t next_br = req->bitrate_bps;
+	uint32_t next_gop = req->gop_frames;
+	if (next_br == 0u && next_gop == 0u) {
+		return 0;
+	}
+	if (next_br != 0u) {
+		if (next_br < 200000u) next_br = 200000u;
+		if (next_br > 120000000u) next_br = 120000000u;
+	}
+	if (next_gop > 600u) {
+		next_gop = 600u;
+	}
+
+	struct iris_pkt_buf b;
+	pkt_begin(&b, s->wire_session_id);
+	if (next_br != 0u) {
+		if (!pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, HFI_HOST_FLAGS_NONE,
+		    HFI_PAYLOAD_U32, HFI_PORT_RAW, next_br)) {
+			return EIO;
+		}
+		if (s->enc_rc_mode == IRIS_RC_MODE_CBR &&
+		    !pkt_add_u32(&b, HFI_PROP_TOTAL_PEAK_BITRATE, HFI_HOST_FLAGS_NONE,
+		        HFI_PAYLOAD_U32, HFI_PORT_RAW, next_br)) {
+			return EIO;
+		}
+	}
+	if (next_gop != 0u) {
+		if (!pkt_add_u32(&b, HFI_PROP_MAX_GOP_FRAMES, HFI_HOST_FLAGS_NONE,
+		    HFI_PAYLOAD_U32, HFI_PORT_RAW, next_gop)) {
+			return EIO;
+		}
+	}
+	if (!iris_cmdq_write(&b)) {
+		return EIO;
+	}
+	if (next_br != 0u) {
+		s->enc_bitrate = next_br;
+	}
+	if (next_gop != 0u) {
+		s->enc_gop = next_gop;
+	}
+	return 0;
 }
 
 #endif /* !NX789J_IRIS_HOST_TEST */

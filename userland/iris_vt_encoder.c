@@ -1008,6 +1008,25 @@ iris_vt_refresh_color_space_locked(struct iris_vt_encoder *enc)
 	enc->color_space = next_cs;
 }
 
+static void
+iris_vt_enc_push_runtime_params_locked(struct iris_vt_encoder *enc,
+    uint32_t bitrate_bps, uint32_t gop_frames)
+{
+	if (!enc->hw_opened || enc->frames_in == 0 || enc->fd < 0 || enc->session_id == 0) {
+		return;
+	}
+	if (bitrate_bps == 0u && gop_frames == 0u) {
+		return;
+	}
+	struct iris_enc_runtime_params rp;
+	memset(&rp, 0, sizeof(rp));
+	rp.session_id = enc->session_id;
+	rp.bitrate_bps = bitrate_bps;
+	rp.gop_frames = gop_frames;
+	/* Best-effort dynamic update (silently tolerated if running on older kernel returning ENOTTY). */
+	(void)iris_enc_sys_ioctl(enc->fd, IRIS_IOC_SET_ENC_PARAM, &rp);
+}
+
 static OSStatus
 iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, CFTypeRef val)
 {
@@ -1022,7 +1041,26 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 			uint32_t next_br = (uint32_t)br;
 			if (enc->hw_opened && enc->frames_in == 0 && next_br != enc->bitrate_bps) {
 				iris_enc_close_hw_locked(enc);
+			} else if (enc->hw_opened && enc->frames_in > 0 && next_br != enc->bitrate_bps) {
+				iris_vt_enc_push_runtime_params_locked(enc, next_br, 0u);
 			}
+			enc->bitrate_bps = next_br;
+		}
+		return noErr;
+	}
+	if (CFEqual(key, CFSTR("ConstantBitRate"))) {
+		double br = 0;
+		if (iris_cf_number_to_double(val, &br) && br > 0) {
+			if (br < 200000.0) br = 200000.0;
+			if (br > 120000000.0) br = 120000000.0;
+			uint32_t next_br = (uint32_t)br;
+			if (enc->hw_opened && enc->frames_in == 0 &&
+			    (next_br != enc->bitrate_bps || enc->rc_mode != IRIS_RC_MODE_CBR)) {
+				iris_enc_close_hw_locked(enc);
+			} else if (enc->hw_opened && enc->frames_in > 0 && next_br != enc->bitrate_bps) {
+				iris_vt_enc_push_runtime_params_locked(enc, next_br, 0u);
+			}
+			enc->rc_mode = IRIS_RC_MODE_CBR;
 			enc->bitrate_bps = next_br;
 		}
 		return noErr;
@@ -1046,6 +1084,9 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 			uint32_t next_gop = gop > 600.0 ? 600u : (uint32_t)(gop + 0.5);
 			if (enc->hw_opened && enc->frames_in == 0 && next_gop != enc->gop_frames) {
 				iris_enc_close_hw_locked(enc);
+			} else if (enc->hw_opened && enc->frames_in > 0 &&
+			    next_gop > 0u && next_gop != enc->gop_frames) {
+				iris_vt_enc_push_runtime_params_locked(enc, 0u, next_gop);
 			}
 			enc->gop_frames = next_gop;
 		}
@@ -1056,6 +1097,13 @@ iris_vt_enc_apply_property_locked(struct iris_vt_encoder *enc, CFStringRef key, 
 		if (iris_cf_number_to_double(val, &sec) && sec >= 0) {
 			if (enc->hw_opened && enc->frames_in == 0 && sec != enc->gop_duration_sec) {
 				iris_enc_close_hw_locked(enc);
+			} else if (enc->hw_opened && enc->frames_in > 0 &&
+			    sec != enc->gop_duration_sec && enc->gop_frames == 0u && sec > 0.0) {
+				uint32_t fps = enc->fps ? enc->fps : 30u;
+				uint32_t dyn_gop = iris_enc_compute_gop_frames(0u, sec, fps);
+				if (dyn_gop > 0u) {
+					iris_vt_enc_push_runtime_params_locked(enc, 0u, dyn_gop);
+				}
 			}
 			enc->gop_duration_sec = sec;
 		}
@@ -1270,6 +1318,13 @@ iris_vt_enc_copy_property(CFTypeRef obj, CFStringRef key, CFAllocatorRef allocat
 		*(CFTypeRef *)out_val = CFNumberCreate(allocator, kCFNumberSInt32Type, &br);
 		return noErr;
 	}
+	if (CFEqual(key, CFSTR("ConstantBitRate"))) {
+		pthread_mutex_lock(&enc->lock);
+		int32_t cbr = (enc->rc_mode == IRIS_RC_MODE_CBR) ? (int32_t)enc->bitrate_bps : 0;
+		pthread_mutex_unlock(&enc->lock);
+		*(CFTypeRef *)out_val = CFNumberCreate(allocator, kCFNumberSInt32Type, &cbr);
+		return noErr;
+	}
 	if (CFEqual(key, kVTCompressionPropertyKey_ExpectedFrameRate)) {
 		pthread_mutex_lock(&enc->lock);
 		int32_t fps = (int32_t)(enc->fps != 0 ? enc->fps : 30u);
@@ -1371,7 +1426,7 @@ iris_vt_enc_copy_supported_properties(CFTypeRef encoder, CFDictionaryRef *out_pr
 	if (out_props == NULL) {
 		return paramErr;
 	}
-	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 24,
+	CFMutableDictionaryRef dict = CFDictionaryCreateMutable(kCFAllocatorDefault, 32,
 	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	if (dict == NULL) {
 		return memFullErr;
@@ -1386,6 +1441,7 @@ iris_vt_enc_copy_supported_properties(CFTypeRef encoder, CFDictionaryRef *out_pr
 
 	const CFStringRef rw_keys[] = {
 		kVTCompressionPropertyKey_AverageBitRate,
+		CFSTR("ConstantBitRate"),
 		kVTCompressionPropertyKey_DataRateLimits,
 		kVTCompressionPropertyKey_ExpectedFrameRate,
 		kVTCompressionPropertyKey_MaxKeyFrameInterval,
@@ -1563,6 +1619,20 @@ iris_vt_enc_encode_frame(CFTypeRef encoder, VTEncodeFrameRef frame_ref,
 	uint32_t want_full_range = (pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
 	    pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) ? 1u : 0u;
 	bool want_10bit = is_p010_10;
+	size_t pb_w = CVPixelBufferGetWidth(image_buffer);
+	size_t pb_h = CVPixelBufferGetHeight(image_buffer);
+	if ((pb_w != 0u && pb_w < (size_t)enc->width) || (pb_h != 0u && pb_h < (size_t)enc->height)) {
+		iris_enc_log("iris_vt_enc[%d]: pixel buffer %zux%zu smaller than session %ux%u\n",
+		    getpid(), pb_w, pb_h, enc->width, enc->height);
+		status = paramErr;
+		goto failed_emit;
+	}
+	if (enc->hw_opened && enc->frames_in > 0 && enc->is_10bit != want_10bit) {
+		iris_enc_log("iris_vt_enc[%d]: mid-stream bit-depth switch %u -> %u rejected\n",
+		    getpid(), enc->is_10bit ? 10u : 8u, want_10bit ? 10u : 8u);
+		status = paramErr;
+		goto failed_emit;
+	}
 	if (enc->frames_in == 0) {
 		iris_vt_adopt_pixel_buffer_attachments_locked(enc, image_buffer);
 	}

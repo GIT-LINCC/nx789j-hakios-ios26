@@ -140,6 +140,7 @@ static int iris_enc_take_output(struct iris_session *s, struct iris_encode_frame
 static uint32_t iris_enc_queued_raw_count(const struct iris_session *s) { (void)s; return 0; }
 static int iris_enc_finish_drain(struct iris_session *s) { (void)s; return 0; }
 int iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *r) { (void)s; (void)r; return EOPNOTSUPP; }
+int iris_hfi_enc_set_runtime_params(struct iris_session *s, const struct iris_enc_runtime_params *r) { (void)s; (void)r; return EOPNOTSUPP; }
 
 #include "nx789j_iris.c"
 #include "nx789j_iris_hfi.c"
@@ -1332,6 +1333,27 @@ static void test_vt_decoder_lifecycle(void) {
 	fmt_odd.dims.width = 1281;
 	assert(!iris_dec_vt_can_accept_format(obj, &fmt_odd));
 
+	/* Wave-6 IRIS-1: Same-resolution identical avcC accepted, changed SPS/PPS rejected cleanly */
+	assert(iris_dec_vt_can_accept_format(obj, &fmt_ok));
+	uint8_t avcc_diff[] = { 1, 100, 0, 31, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0, 0x20, 1, 0, 3, 0x68, 0xee, 0x3d };
+	struct mock_data d_avcc_diff = { { MK_MAGIC, MK_DATA, 100 }, avcc_diff, sizeof(avcc_diff) };
+	struct mock_dict atoms_diff = { { MK_MAGIC, MK_DICT, 100 }, { CFSTR("avcC") }, { &d_avcc_diff }, 1 };
+	struct mock_fmt fmt_diff_sps = { { MK_MAGIC, MK_FMT, 100 }, kCMVideoCodecType_H264, { 1280, 720 }, &atoms_diff, false };
+	assert(!iris_dec_vt_can_accept_format(obj, &fmt_diff_sps));
+
+	/* Wave-6 IRIS-1b: Failed first frame MUST NOT mark sent_params=true so retry still prepends SPS/PPS */
+	{
+		struct iris_vt_decoder *dst = (struct iris_vt_decoder *)CMBaseObjectGetDerivedStorage(obj);
+		uint8_t p_bytes[] = { 0, 0, 0, 4, 0x41, 9, 8, 7 }; /* non-IDR P slice */
+		struct mock_block blkp = { { MK_MAGIC, MK_BLOCK, 100 }, p_bytes, sizeof(p_bytes), false };
+		struct mock_sample smpp = { { MK_MAGIC, MK_SAMPLE, 100 }, &blkp, NULL };
+		VTDecodeInfoFlags fail_fl = 0;
+		g_mock_decode_mode = 2; /* force EIO */
+		g_emit_count = 0;
+		assert(iris_dec_vt_decode_frame(obj, (VTDecodeFrameRef)(uintptr_t)99u, &smpp, 0, &fail_fl) == kVTVideoDecoderBadDataErr);
+		assert(!dst->sent_params); /* Still false after EIO! */
+	}
+
 	/* Empty finish_delayed_frames is a zero-ioctl no-op */
 	assert(iris_dec_vt_finish_delayed_frames(obj) == noErr);
 	assert(g_ioctl_drain_cnt == 0 && g_ioctl_flush_cnt == 0);
@@ -1389,8 +1411,9 @@ static void test_vt_decoder_lifecycle(void) {
 	assert(iris_dec_vt_start_session(obj10, borrowed_sess, &fmt10) == noErr);
 	assert(g_last_pb_fmt == (int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
 
-	/* Clean invalidate + finalize -> 0 CF leaks, 0 non-CF retain aborts */
+	/* Clean invalidate + finalize -> invalidated session MUST return false for can_accept_format + 0 CF leaks */
 	assert(iris_dec_vt_invalidate(obj) == noErr);
+	assert(!iris_dec_vt_can_accept_format(obj, &fmt_ok));
 	iris_dec_vt_finalize(obj);
 	CFRelease(obj);
 	assert(iris_dec_vt_invalidate(obj10) == noErr);

@@ -522,9 +522,12 @@ hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_a
 		int32_t near_in = (int32_t)near_inout[n];
 		int32_t d;
 
-		/* 1. Optional 150 Hz first-order high-pass filter (alpha = 32113/32768 = 0.9800) */
+		/* 1. Optional 150 Hz first-order high-pass filter (alpha = 32113/32768 = 0.9800, trunc-toward-zero -> 0 DC limit cycle) */
 		if (do_hpf) {
-			int32_t y = near_in - st->hpf_x1 + (int32_t)(((int64_t)32113 * (int64_t)st->hpf_y1) >> 15);
+			int64_t hpf_prod = (int64_t)32113 * (int64_t)st->hpf_y1;
+			int32_t hpf_decay = (hpf_prod >= 0) ? (int32_t)(hpf_prod >> 15) :
+			    -(int32_t)((-hpf_prod) >> 15);
+			int32_t y = near_in - st->hpf_x1 + hpf_decay;
 			if (y > 65536) {
 				y = 65536;
 			} else if (y < -65536) {
@@ -562,7 +565,7 @@ hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_a
 			}
 		}
 
-		int32_t y_hat = (int32_t)(acc >> 15);
+		int32_t y_hat = (int32_t)redwood_dsp_rshift_sym(acc, 15u);
 		int32_t err = d - y_hat;
 		int16_t err16 = sat_i16(err);
 		near_inout[n] = err16;
@@ -597,8 +600,9 @@ hakios_dada_aec_process(struct hakios_dada_aec_state *st, const struct redwood_a
 			idx = st->x_pos;
 			for (uint32_t k = 0; k < HAKIOS_AEC_TAPS; k++) {
 				int32_t xk = (int32_t)st->x[idx];
-				int32_t dw = (int32_t)((step_q24 * (int64_t)xk) >> 16);
-				int32_t wk = st->w[k] + dw;
+				int32_t dw = (int32_t)redwood_dsp_rshift_sym(step_q24 * (int64_t)xk, 16u);
+				int32_t leak = (int32_t)redwood_dsp_rshift_sym((int64_t)st->w[k], 15u);
+				int32_t wk = st->w[k] - leak + dw;
 
 				if (wk > 65536) {
 					wk = 65536;
@@ -653,6 +657,29 @@ hakios_dada_mic_dual_beam_mix(const int16_t *stereo_in, int16_t *mono_out, uint3
 
 		mono_out[i] = sat_i16(v);
 	}
+}
+
+/*
+ * Bound speaker reference ring lag for VPIO & kernel AEC:
+ *   - Snaps stale cursor back within 20..40 ms (1..2 periods) of live DAC output
+ *     instead of drifting up to 150 ms stale after call transitions or pauses.
+ *   - Guards against cursor > written under reset/wrap conditions.
+ */
+uint32_t
+hakios_dada_ref_ring_adjust(uint64_t written, uint64_t *cursor, uint32_t want)
+{
+	if (cursor == NULL || want == 0u) {
+		return 0u;
+	}
+	uint64_t keep = (want > PERIOD_FRAMES) ? (uint64_t)want : (uint64_t)PERIOD_FRAMES;
+	if (keep > written) {
+		keep = written;
+	}
+	if (*cursor > written || (written - *cursor) > (uint64_t)(2u * PERIOD_FRAMES)) {
+		*cursor = written - keep;
+	}
+	uint64_t avail = written - *cursor;
+	return (avail > want) ? want : (uint32_t)avail;
 }
 
 /*
@@ -934,19 +961,12 @@ ref_ring_pull_mono(int16_t *dst, uint32_t want, uint64_t *cursor)
 	}
 	lck_spin_lock(&ref_lock);
 	uint64_t w = ref_written;
-	uint64_t avail = w - *cursor;
-	if (avail > REF_RING_FRAMES - PERIOD_FRAMES) {
-		*cursor = w - want;
-		avail = want;
-	}
-	if (avail > want) {
-		avail = want;
-	}
-	for (uint32_t i = 0; i < (uint32_t)avail; i++) {
+	uint32_t avail = hakios_dada_ref_ring_adjust(w, cursor, want);
+	for (uint32_t i = 0; i < avail; i++) {
 		dst[i] = ref_ring[(*cursor + i) & (REF_RING_FRAMES - 1u)];
 	}
 	*cursor += avail;
-	got = (uint32_t)avail;
+	got = avail;
 	lck_spin_unlock(&ref_lock);
 	return got;
 }
@@ -1767,9 +1787,9 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			    eff_below % 8 * 125, cur_route, vmode);
 		}
 		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
-			/* Wait up to 25 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
+			/* Wait up to 40 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
 			if (amps_on && __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) &&
-			    !__atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) && depop_wait_ticks < 5u) {
+			    !__atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) && depop_wait_ticks < 8u) {
 				depop_wait_ticks++;
 				delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
 				continue;
@@ -3308,7 +3328,7 @@ hakios_dada_audio_set_aec_config(const struct redwood_aec_config *cfg)
 	next.enable = cfg->enable ? 1u : 0u;
 	next.hpf_enable = cfg->hpf_enable ? 1u : 0u;
 	next.step_shift = (cfg->step_shift >= 1u && cfg->step_shift <= 6u) ? cfg->step_shift : 3u;
-	next.dtd_thresh_q8 = (cfg->dtd_thresh_q8 >= 32u && cfg->dtd_thresh_q8 <= 512u) ? cfg->dtd_thresh_q8 : 154u;
+	next.dtd_thresh_q8 = (cfg->dtd_thresh_q8 >= 32u && cfg->dtd_thresh_q8 <= 512u) ? cfg->dtd_thresh_q8 : 218u;
 
 	lck_spin_lock(&cfg_lock);
 	aec_cfg = next;
@@ -3693,7 +3713,17 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 						aec_now.enable = 1u;
 					}
 					if (plan.channels >= 2u) {
-						if (run_aec) {
+						bool beam_aec = (run_aec && cfg.mode == REDWOOD_MIC_MODE_DUAL_BEAM);
+						if (beam_aec) {
+							/* Beamform L+R BEFORE AEC so mic_dev_read() never re-injects 25% raw R echo. */
+							for (uint32_t i = 0; i < nframes; i++) {
+								int32_t bl = (int32_t)x[2u * i];
+								int32_t br = (int32_t)x[2u * i + 1u];
+								aec_near_tmp[i] = sat_i16((3 * bl + br) / 4);
+							}
+							hakios_dada_aec_process(&aec_state, &aec_now,
+							    aec_ref_tmp, aec_near_tmp, nframes);
+						} else if (run_aec) {
 							for (uint32_t i = 0; i < nframes; i++) {
 								aec_near_tmp[i] = x[2u * i];
 							}
@@ -3702,7 +3732,7 @@ mic_ios_thread(void *arg __unused, wait_result_t wr_ __unused)
 						}
 						for (uint32_t i = 0; i < nframes; i++) {
 							int16_t l = run_aec ? aec_near_tmp[i] : x[2u * i];
-							int16_t r = x[2u * i + 1u];
+							int16_t r = beam_aec ? aec_near_tmp[i] : x[2u * i + 1u];
 							int32_t al = l < 0 ? -(int32_t)l : (int32_t)l;
 							int32_t ar = r < 0 ? -(int32_t)r : (int32_t)r;
 							uint64_t idx = (at + i) % MRING_FRAMES;

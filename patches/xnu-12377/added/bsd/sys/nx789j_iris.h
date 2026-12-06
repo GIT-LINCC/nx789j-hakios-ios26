@@ -120,12 +120,20 @@ struct iris_encode_frame {
 	uint32_t encode_us;         /* Out: hardware encode round-trip time in microseconds */
 };
 
+struct iris_enc_runtime_params {
+	uint32_t session_id;
+	uint32_t bitrate_bps;       /* 0 = unchanged */
+	uint32_t gop_frames;        /* 0 = unchanged */
+	uint32_t flags;             /* reserved (0) */
+};
+
 #define IRIS_IOC_OPEN_SESSION   _IOWR('V', 1, struct iris_session_params)
 #define IRIS_IOC_DECODE_FRAME   _IOWR('V', 2, struct iris_decode_frame)
 #define IRIS_IOC_CLOSE_SESSION  _IOW('V', 3, uint32_t)
 #define IRIS_IOC_GET_INFO       _IOR('V', 4, struct iris_device_info)
 #define IRIS_IOC_FLUSH_SESSION  _IOW('V', 5, uint32_t)
 #define IRIS_IOC_ENCODE_FRAME   _IOWR('V', 6, struct iris_encode_frame)
+#define IRIS_IOC_SET_ENC_PARAM  _IOW('V', 7, struct iris_enc_runtime_params)
 
 #ifdef KERNEL
 void nx789j_iris_init(void);

@@ -843,6 +843,15 @@ write_bt_audio_state_file(uint32_t route, const struct bt_audio_link_state *lnk)
 	}
 }
 
+/* Roll back optimistic FSM transition when sysctlbyname("hw.nx789j_audio_route") fails. */
+static void
+bluetool_bt_audio_route_commit(struct bt_route_fsm *fsm, const struct bt_route_fsm *prev, int sysctl_rc)
+{
+	if (fsm != NULL && prev != NULL && sysctl_rc != 0) {
+		*fsm = *prev;
+	}
+}
+
 static void
 bt_audio_route_poll_tick(void)
 {
@@ -867,6 +876,7 @@ bt_audio_route_poll_tick(void)
 	if (sysctlbyname("hw.nx789j_audio_route", &cur_route, &rlen, NULL, 0) != 0) {
 		return;
 	}
+	struct bt_route_fsm prev_fsm = g_bt_route_fsm;
 	bluetool_bt_audio_route_step(&g_bt_route_fsm, &lnk, cur_route, &apply, &target);
 	if (apply) {
 		int next_r = (int)target;
@@ -876,6 +886,8 @@ bt_audio_route_poll_tick(void)
 		if (rc == 0) {
 			cur_route = target;
 			write_bt_audio_state_file(target, &lnk);
+		} else {
+			bluetool_bt_audio_route_commit(&g_bt_route_fsm, &prev_fsm, rc);
 		}
 	}
 	if (g_route_timer != NULL) {

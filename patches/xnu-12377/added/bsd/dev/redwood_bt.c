@@ -1136,6 +1136,52 @@ redwood_bt_h4_tx_step(struct redwood_bt_h4_tx_state *st, const uint8_t *buf, uin
 		return true;
 	}
 
+	if (st->hdr_got > 0) {
+		uint32_t need_more = (uint32_t)st->hdr_need - (uint32_t)st->hdr_got;
+		if (rem < need_more) {
+			memcpy(st->hdr_buf + st->hdr_got, buf, rem);
+			st->hdr_got = (uint8_t)(st->hdr_got + rem);
+			if (span_len_out != NULL) {
+				*span_len_out = rem;
+			}
+			return true;
+		}
+		memcpy(st->hdr_buf + st->hdr_got, buf, need_more);
+		uint8_t htype = st->hdr_buf[0];
+		uint32_t flen = st->hdr_need;
+		if (htype == QCA_HCI_PKT_CMD || htype == QCA_HCI_PKT_SCO) {
+			flen = 4u + (uint32_t)st->hdr_buf[3];
+		} else if (htype == QCA_HCI_PKT_ACL) {
+			flen = 5u + (uint32_t)bt_le16(st->hdr_buf + 3u);
+		} else if (htype == QCA_HCI_PKT_ISO) {
+			flen = 5u + (uint32_t)(bt_le16(st->hdr_buf + 3u) & 0x3fffu);
+		}
+		uint32_t pay_len = flen > (uint32_t)st->hdr_need ? (flen - (uint32_t)st->hdr_need) : 0u;
+		uint32_t rem_pay = rem - need_more;
+		uint32_t take_pay = pay_len <= rem_pay ? pay_len : rem_pay;
+		uint32_t take_cur = need_more + take_pay;
+		uint32_t total_so_far = (uint32_t)st->hdr_got + take_cur;
+		if (htype == QCA_HCI_PKT_ACL) {
+			st->acl_pkts++;
+			st->acl_bytes += total_so_far;
+		} else if (htype == QCA_HCI_PKT_SCO) {
+			st->sco_pkts++;
+			st->sco_bytes += total_so_far;
+		} else if (htype == QCA_HCI_PKT_ISO) {
+			st->iso_pkts++;
+		}
+		st->hdr_got = 0;
+		st->hdr_need = 0;
+		if (pay_len > take_pay) {
+			st->rem_bytes = pay_len - take_pay;
+			st->rem_type = htype;
+		}
+		if (span_len_out != NULL) {
+			*span_len_out = take_cur;
+		}
+		return true;
+	}
+
 	uint8_t ptype = buf[0];
 	if (ptype == QCA_HCI_PKT_CMD && rem >= 4u) {
 		uint32_t flen = 4u + (uint32_t)buf[3];
@@ -1193,6 +1239,24 @@ redwood_bt_h4_tx_step(struct redwood_bt_h4_tx_state *st, const uint8_t *buf, uin
 		}
 		if (span_len_out != NULL) {
 			*span_len_out = take;
+		}
+		return true;
+	}
+	if ((ptype == QCA_HCI_PKT_CMD || ptype == QCA_HCI_PKT_SCO) && rem < 4u) {
+		memcpy(st->hdr_buf, buf, rem);
+		st->hdr_got = (uint8_t)rem;
+		st->hdr_need = 4u;
+		if (span_len_out != NULL) {
+			*span_len_out = rem;
+		}
+		return true;
+	}
+	if ((ptype == QCA_HCI_PKT_ACL || ptype == QCA_HCI_PKT_ISO) && rem < 5u) {
+		memcpy(st->hdr_buf, buf, rem);
+		st->hdr_got = (uint8_t)rem;
+		st->hdr_need = 5u;
+		if (span_len_out != NULL) {
+			*span_len_out = rem;
 		}
 		return true;
 	}
@@ -1357,6 +1421,21 @@ redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
 		}
 		i += 1u + flen;
 	}
+}
+
+static bool
+bt_handle_list_contains(const uint16_t *list, uint8_t cnt, uint8_t cap, uint16_t handle)
+{
+	if (list == NULL) {
+		return false;
+	}
+	uint8_t n = cnt < cap ? cnt : cap;
+	for (uint8_t i = 0; i < n; i++) {
+		if (list[i] == handle) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static void
@@ -3037,7 +3116,10 @@ bt_se14_pull(void)
 		hw_err_logged++;
 		say("bt: s3 rx HCI Hardware Error (0x10, code=%#04x)\n", (unsigned)dlog.ev_type);
 	}
-	if ((mmio_rd32(g_se14 + SE_GENI_S_IRQ_STATUS) & GENI_IRQ_CMD_DONE) != 0 &&
+	uint32_t s_irq = mmio_rd32(g_se14 + SE_GENI_S_IRQ_STATUS);
+	bool rx_stalled = (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) != 0 &&
+	    (mmio_rd32(g_se14 + SE_GENI_STATUS) & GENI_S_CMD_ACTIVE) == 0);
+	if (((s_irq & (GENI_IRQ_CMD_DONE | GENI_IRQ_CMD_CANCEL | GENI_IRQ_CMD_ABORT)) != 0 || rx_stalled) &&
 	    (mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x1ffffffu) == 0) {
 		mmio_wr32(g_se14 + SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
 		mmio_wr32(g_se14 + SE_GENI_S_CMD0, UART_START_READ_CMD);
@@ -3742,6 +3824,8 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		lck_mtx_lock(&g_h4_lock);
 		redwood_bt_rx_filter_clear_links(&g_h4_rx_filter);
 		g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
+		g_h4_tx_state.has_a2dp_handle = 0u;
+		g_h4_tx_state.a2dp_acl_handle = 0u;
 		lck_mtx_unlock(&g_h4_lock);
 		__atomic_store_n(&g_bt_a2dp_last_at, 0ULL, __ATOMIC_RELEASE);
 		if (g_bt.s3_hci_resets <= 8u) {
@@ -3844,7 +3928,7 @@ bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 		bool was_cont = false;
 
 		lck_mtx_lock(&g_h4_lock);
-		was_cont = (g_h4_tx_state.rem_bytes > 0);
+		was_cont = (g_h4_tx_state.rem_bytes > 0 || g_h4_tx_state.hdr_got > 0);
 		bool stepped = redwood_bt_h4_tx_step(&g_h4_tx_state, cur, rem, &span, &is_cmd);
 		lck_mtx_unlock(&g_h4_lock);
 		if (!stepped || span == 0) {
@@ -3861,9 +3945,17 @@ bt_h4_dispatch_tx(const uint8_t *p, uint32_t n)
 			uint8_t a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
 			if (!was_cont && cur[0] == QCA_HCI_PKT_ACL &&
 			    redwood_bt_inspect_acl_audio(cur, span, &a2dp_codec)) {
+				uint16_t acl_h = bt_le16(cur + 1u) & 0x0fffu;
 				lck_mtx_lock(&g_h4_lock);
 				g_h4_tx_state.a2dp_pkts++;
 				g_h4_tx_state.a2dp_codec = a2dp_codec;
+				if (bt_handle_list_contains(g_h4_rx_filter.acl_handles,
+				    g_h4_rx_filter.acl_handle_cnt, REDWOOD_BT_MAX_ACL_HANDLES, acl_h)) {
+					g_h4_tx_state.a2dp_acl_handle = acl_h;
+					g_h4_tx_state.has_a2dp_handle = 1u;
+				} else {
+					g_h4_tx_state.has_a2dp_handle = 0u;
+				}
 				lck_mtx_unlock(&g_h4_lock);
 				__atomic_store_n(&g_bt_a2dp_last_at, mach_absolute_time(), __ATOMIC_RELEASE);
 			}
@@ -3915,9 +4007,15 @@ redwood_bt_sk_take(uint8_t *p, uint32_t most)
 	bool clear_a2dp = false;
 	if (taken != 0) {
 		redwood_bt_filter_rx_stream(&g_h4_rx_filter, p, taken);
-		if (g_h4_rx_filter.acl_handle_cnt == 0 &&
-		    g_h4_tx_state.a2dp_codec != REDWOOD_BT_A2DP_CODEC_NONE) {
+		bool a2dp_gone = (g_h4_rx_filter.acl_handle_cnt == 0) ||
+		    (g_h4_tx_state.has_a2dp_handle != 0u &&
+		     !bt_handle_list_contains(g_h4_rx_filter.acl_handles,
+		         g_h4_rx_filter.acl_handle_cnt, REDWOOD_BT_MAX_ACL_HANDLES,
+		         g_h4_tx_state.a2dp_acl_handle));
+		if (a2dp_gone && g_h4_tx_state.a2dp_codec != REDWOOD_BT_A2DP_CODEC_NONE) {
 			g_h4_tx_state.a2dp_codec = REDWOOD_BT_A2DP_CODEC_NONE;
+			g_h4_tx_state.has_a2dp_handle = 0u;
+			g_h4_tx_state.a2dp_acl_handle = 0u;
 			clear_a2dp = true;
 		}
 	}
@@ -4527,6 +4625,15 @@ bt_pump_dark_leeway_us(uint32_t sleep_us, bool dark, bool coalesce)
 }
 /* ---- End pure v26 BT dark detached-link cadence & coalescing leeway ---- */
 
+/* Cap pump wait to 4 ms (0 leeway) whenever HFP SCO or LE Audio ISO is active, even screen-off. */
+static inline uint32_t
+bt_pump_voice_cap_us(uint32_t sleep_us, bool has_voice_link)
+{
+	return (has_voice_link && sleep_us > 4000u) ? 4000u : sleep_us;
+}
+
+static volatile uint32_t g_bt_cdev_active;
+
 static void
 bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 {
@@ -4545,6 +4652,7 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		uint32_t pulled = 0;
 		bool has_data = false;
 		bool has_active_link = false;
+		bool has_voice_link = false;
 
 		if (lck_mtx_try_lock(&g_bt_lock)) {
 			if (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) &&
@@ -4561,9 +4669,9 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		lck_mtx_lock(&g_h4_lock);
 		has_data = (g_h4_in != g_h4_out);
-		has_active_link = (g_h4_rx_filter.acl_handle_cnt != 0u ||
-		    g_h4_rx_filter.sco_handle_cnt != 0u ||
+		has_voice_link = (g_h4_rx_filter.sco_handle_cnt != 0u ||
 		    g_h4_rx_filter.iso_handle_cnt != 0u);
+		has_active_link = (g_h4_rx_filter.acl_handle_cnt != 0u || has_voice_link);
 		lck_mtx_unlock(&g_h4_lock);
 
 		if (pulled != 0) {
@@ -4576,12 +4684,14 @@ bt_pump_thread(__unused void *arg, __unused wait_result_t wres)
 		uint64_t now = mach_absolute_time();
 		uint64_t last_io = __atomic_load_n(&g_bt_last_io_at, __ATOMIC_ACQUIRE);
 		bool recent_io = (pulled != 0) || (now >= last_io && (now - last_io) < active_window);
-		bool client_attached = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 || g_bt.s3_cdev_opens != 0);
+		bool client_attached = (__atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE) != 0 ||
+		    __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE) != 0);
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
 		bool coalesce = (v26_coal != 0u);
 		uint32_t base_us = bt_pump_sleep_us(pulled, recent_io, client_attached, dark);
 		uint32_t sleep_us = bt_pump_sleep_us_v26(base_us, pulled, recent_io, client_attached,
 		    dark, has_active_link, dark_idle_ms);
+		sleep_us = bt_pump_voice_cap_us(sleep_us, has_voice_link);
 		if (sleep_us <= 1000u) {
 			bt_sleep_us(sleep_us);
 		} else {
@@ -4613,6 +4723,19 @@ bt_kctl_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unit
 			say("bt: s3 kctl connect timed out waiting for QCC2072 (state=%u)\n", (unsigned)g_bt.state);
 			return ENXIO;
 		}
+	}
+	/* Drain stale UART RX FIFO bytes from any prior daemon session before resetting H4 state. */
+	if (lck_mtx_try_lock(&g_bt_lock)) {
+		if (__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) &&
+		    g_bt.state == REDWOOD_BT_STATE_READY && g_se14 != 0) {
+			for (uint32_t d = 0; d < 256u; d++) {
+				if ((mmio_rd32(g_se14 + SE_GENI_RX_FIFO_STATUS) & 0x0fffffffu) == 0) {
+					break;
+				}
+				(void)mmio_rd32(g_se14 + SE_GENI_RX_FIFO);
+			}
+		}
+		lck_mtx_unlock(&g_bt_lock);
 	}
 	g_bt_kctl_unit = sac->sc_unit;
 	*unitinfo = NULL;
@@ -4717,12 +4840,21 @@ bt_dev_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct
 		}
 		bt_sleep_ms(50u);
 	}
-	return __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE) ? 0 : ENXIO;
+	if (!__atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE)) {
+		return ENXIO;
+	}
+	__atomic_add_fetch(&g_bt_cdev_active, 1u, __ATOMIC_ACQ_REL);
+	return 0;
 }
 
 static int
 bt_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	uint32_t cur = __atomic_load_n(&g_bt_cdev_active, __ATOMIC_ACQUIRE);
+	while (cur > 0u &&
+	    !__atomic_compare_exchange_n(&g_bt_cdev_active, &cur, cur - 1u, false,
+	        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+	}
 	return 0;
 }
 
@@ -5096,28 +5228,24 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	const char *st_s = (g_bt.state <= REDWOOD_BT_STATE_ERROR) ? state_names[g_bt.state] : "unk";
 	pos = buf_append(buf, sizeof(buf), pos,
 	    "state=%s mode=%u err=%d phase=%s "
-	    "bt_en(f=%u,a=%u,o=%u,r41=%#04x,on=%u,up=%u,dn=%u,rt=%u,brk=%u) sw_ctrl=%u "
-	    "se14(map=%u,fw=%#x,p=%u,txd=%u,rxd=%u,baud=%u,os=%u,div=%u,peri=%u,fb=%u) "
-	    "chip(ok=%u,prod=%#x,soc=%#x,rom=%#x,patch=%#x,sv=%#x,rv=%02x,pq=%u,bid=%#x/%u) "
-	    "fw(part=%s,patch=%s/%uB/%us/m%u,nvm=%s/%uB/%us,rf=86:%02x%02x/222:%u/267:%u:%04x) "
-	    "hci(rst=%u,ver=%u,rev=%#x,lmp=%u,mfg=%#06x,sub=%#x) "
-	    "bdaddr=%02x:%02x:%02x:%02x:%02x:%02x(ok=%u,def=%u,drv=%u) "
-	    "rx(tot=%u,lost=%u,ibs=%u) le(rep=%u,dev=%u) "
-	    "rssi(adv=%d/%d,inq=%d/%d) "
-	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
-	    "aud(acl=%u,sco=%u,iso=%u,am=%u,cmd=%u,rst=%u,hid=%u,nrdy=%u,kw=%u) "
-	    "shared_rails_touched=%u",
+	    "bt_en(f=%u,a=%u,o=%u,r41=%#04x,on=%u,up=%u,dn=%u,rt=%u,brk=%u) sw_ctrl=%u ",
 	    st_s, g_bt.last_mode, g_bt.last_err, g_bt.phase[0] ? g_bt.phase : "idle",
 	    g_bt.bten_found ? 1u : 0u, (unsigned)g_bt.bten_apid, (unsigned)g_bt.bten_owner,
 	    (unsigned)g_bt.bten_r41_saved, g_bt.bten_on ? 1u : 0u, g_bt.power_up_cnt,
-	    g_bt.power_dn_cnt, g_bt.bringup_retries, g_bt.spmi_broken ? 1u : 0u, g_bt.sw_ctrl_level,
+	    g_bt.power_dn_cnt, g_bt.bringup_retries, g_bt.spmi_broken ? 1u : 0u, g_bt.sw_ctrl_level);
+	pos = buf_append(buf, sizeof(buf), pos,
+	    "se14(map=%u,fw=%#x,p=%u,txd=%u,rxd=%u,baud=%u,os=%u,div=%u,peri=%u,fb=%u) "
+	    "chip(ok=%u,prod=%#x,soc=%#x,rom=%#x,patch=%#x,sv=%#x,rv=%02x,pq=%u,bid=%#x/%u) ",
 	    g_bt.se14_mapped ? 1u : 0u, g_bt.se14_fw, g_bt.se14_proto, g_bt.tx_fifo_depth,
 	    g_bt.rx_fifo_depth, g_bt.baud_active, g_bt.oversampling, g_bt.clk_div,
 	    g_bt.peri_baud_ok ? 1u : 0u, g_bt.baud_fallback_115200 ? 1u : 0u,
 	    g_bt.ver_ok ? 1u : 0u, g_bt.ver.product_id, g_bt.ver.soc_id,
 	    (unsigned)g_bt.ver.rom_ver, (unsigned)g_bt.ver.patch_ver, g_bt.ver.soc_ver,
 	    (unsigned)g_bt.ver.rom_ver_byte, g_bt.ver.peach_no_fc48 ? 1u : 0u,
-	    (unsigned)g_bt.board_id, g_bt.bid_ok ? 1u : 0u,
+	    (unsigned)g_bt.board_id, g_bt.bid_ok ? 1u : 0u);
+	pos = buf_append(buf, sizeof(buf), pos,
+	    "fw(part=%s,patch=%s/%uB/%us/m%u,nvm=%s/%uB/%us,rf=86:%02x%02x/222:%u/267:%u:%04x) "
+	    "hci(rst=%u,ver=%u,rev=%#x,lmp=%u,mfg=%#06x,sub=%#x) ",
 	    g_bt_fat.ready ? g_bt_fat.part : "none",
 	    g_bt.patch_name[0] ? g_bt.patch_name : "none", g_bt.patch_bytes, g_bt.patch_segs,
 	    (unsigned)g_bt.patch_dnld_mode,
@@ -5128,19 +5256,30 @@ sysctl_nx789j_bt_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	    g_bt.hci_reset_ok ? 1u : 0u,
 	    (unsigned)g_bt.local_ver.hci_ver, (unsigned)g_bt.local_ver.hci_rev,
 	    (unsigned)g_bt.local_ver.lmp_ver, (unsigned)g_bt.local_ver.manufacturer,
-	    (unsigned)g_bt.local_ver.lmp_subver,
+	    (unsigned)g_bt.local_ver.lmp_subver);
+	pos = buf_append(buf, sizeof(buf), pos,
+	    "bdaddr=%02x:%02x:%02x:%02x:%02x:%02x(ok=%u,def=%u,drv=%u) "
+	    "rx(tot=%u,lost=%u,ibs=%u) le(rep=%u,dev=%u) "
+	    "rssi(adv=%d/%d,inq=%d/%d) ",
 	    g_bt.bdaddr_disp[0], g_bt.bdaddr_disp[1], g_bt.bdaddr_disp[2],
 	    g_bt.bdaddr_disp[3], g_bt.bdaddr_disp[4], g_bt.bdaddr_disp[5],
 	    g_bt.bdaddr_ok ? 1u : 0u, g_bt.bdaddr_is_default ? 1u : 0u, g_bt.bdaddr_derived ? 1u : 0u,
 	    g_bt.rx_bytes_total, g_bt.rx_lost, g_bt.rx_ibs_dropped,
 	    g_bt.le_reports, g_bt.le_devices,
-	    adv_best, adv_last, inq_best, inq_last,
+	    adv_best, adv_last, inq_best, inq_last);
+	pos = buf_append(buf, sizeof(buf), pos,
+	    "s3(en=%u,srv=%u,kctl=%u/%u,tx=%u/%uB,rx=%uB,vsc=%u,lp=%u,sc=%u/%u,iq=%u/%u,se=%u,",
 	    g_bt.s3_enabled ? 1u : 0u, __atomic_load_n(&g_bt_serving, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&g_bt_kctl_up, __ATOMIC_ACQUIRE), g_bt.s3_kctl_conns,
 	    g_bt.s3_sk_tx_pkts, g_bt.s3_sk_tx_bytes, g_bt.s3_sk_rx_bytes,
 	    g_bt.s3_vsc_answered, g_bt.s3_lpcore_vsc, g_bt.s3_scan_cmds,
 	    (unsigned)g_bt.s3_scan_enabled, g_bt.s3_inq_cmds, inq_comp,
-	    (unsigned)g_bt.s3_scan_en_mode, adv_cnt, inq_cnt, h4_ok, h4_resync,
+	    (unsigned)g_bt.s3_scan_en_mode);
+	pos = buf_append(buf, sizeof(buf), pos,
+	    "adv=%u,inq=%u,h4=%u/%u,acl=%u/%u,sco=%u/%u,iso=%u/%u,hwe=%u,p18=%u,ref=%u/%#x:%#x) "
+	    "aud(acl=%u,sco=%u,iso=%u,am=%u,cmd=%u,rst=%u,hid=%u,nrdy=%u,kw=%u) "
+	    "shared_rails_touched=%u",
+	    adv_cnt, inq_cnt, h4_ok, h4_resync,
 	    acl_tx, acl_rx, sco_tx, sco_rx, iso_tx, iso_rx, hwe_cnt,
 	    supp_p, ref_cnt, (unsigned)ref_op, (unsigned)ref_st,
 	    (unsigned)acl_cnt, (unsigned)sco_cnt, (unsigned)iso_cnt, (unsigned)sco_am,
@@ -5295,8 +5434,12 @@ redwood_bt_get_audio_link(struct redwood_bt_audio_link *out)
 		out->sco_air_mode = g_h4_rx_filter.sco_air_mode;
 		out->sco_link_type = g_h4_rx_filter.sco_link_type;
 	}
-	a2dp_live = (out->serving != 0 && out->acl_active_cnt > 0 && last_a2dp != 0 &&
-	    now >= last_a2dp && (now - last_a2dp) <= a2dp_win_ticks);
+	bool a2dp_handle_alive = (g_h4_tx_state.has_a2dp_handle == 0u) ||
+	    bt_handle_list_contains(g_h4_rx_filter.acl_handles,
+	        g_h4_rx_filter.acl_handle_cnt, REDWOOD_BT_MAX_ACL_HANDLES,
+	        g_h4_tx_state.a2dp_acl_handle);
+	a2dp_live = (out->serving != 0 && out->acl_active_cnt > 0 && a2dp_handle_alive &&
+	    last_a2dp != 0 && now >= last_a2dp && (now - last_a2dp) <= a2dp_win_ticks);
 	out->a2dp_active = a2dp_live ? 1u : 0u;
 	out->a2dp_codec = a2dp_live ? g_h4_tx_state.a2dp_codec : REDWOOD_BT_A2DP_CODEC_NONE;
 	out->hfp_codec = redwood_bt_compute_hfp_codec(out->sco_active_cnt, out->sco_air_mode);

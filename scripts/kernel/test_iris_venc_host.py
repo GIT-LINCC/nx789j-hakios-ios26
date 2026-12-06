@@ -533,6 +533,8 @@ static CFTypeRef CFArrayGetValueAtIndex(CFArrayRef a, CFIndex i) { return a->ite
 
 /* CoreVideo shims */
 static OSType CVPixelBufferGetPixelFormatType(CVImageBufferRef pb) { return pb->pf; }
+static size_t CVPixelBufferGetWidth(CVImageBufferRef pb) { return pb->w; }
+static size_t CVPixelBufferGetHeight(CVImageBufferRef pb) { return pb->h; }
 static CVReturn CVPixelBufferLockBaseAddress(CVImageBufferRef pb, uint64_t fl) { (void)pb; (void)fl; return kCVReturnSuccess; }
 static CVReturn CVPixelBufferUnlockBaseAddress(CVImageBufferRef pb, uint64_t fl) { (void)pb; (void)fl; return kCVReturnSuccess; }
 static void *CVPixelBufferGetBaseAddressOfPlane(CVImageBufferRef pb, size_t idx) { return idx == 0 ? pb->y_ptr : pb->uv_ptr; }
@@ -699,6 +701,8 @@ VTEncoderSessionCreateVideoFormatDescription(VTEncoderSessionRef s, CMVideoCodec
 static struct {
 	uint32_t open_calls;
 	struct iris_session_params last_open;
+	uint32_t rt_param_calls;
+	struct iris_enc_runtime_params last_rt_param;
 	uint32_t encode_calls;
 	uint32_t drain_calls;
 	bool     draining;
@@ -777,6 +781,12 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 	if (cmd == IRIS_IOC_CLOSE_SESSION) {
 		g_mock.draining = false;
 		g_mock.has_queued = false;
+		return 0;
+	}
+	if (cmd == IRIS_IOC_SET_ENC_PARAM) {
+		const struct iris_enc_runtime_params *rp = (const struct iris_enc_runtime_params *)arg;
+		g_mock.rt_param_calls++;
+		g_mock.last_rt_param = *rp;
 		return 0;
 	}
 	if (cmd == IRIS_IOC_ENCODE_FRAME) {
@@ -1089,9 +1099,67 @@ test_gap_b_encoder_lifecycle(void)
 	CFRelease(pq_pb);
 	if (g_mock.last_fmt) { CFRelease(g_mock.last_fmt); g_mock.last_fmt = NULL; }
 	destroy_encoder(enc_obj);
+
+	/* 2g: Wave-6 IRIS-2 + IRIS-3: ConstantBitRate (CBR/STAGE_1), mid-stream runtime bitrate/GOP ioctl,
+	 *     mid-stream 8-bit->10-bit mismatch guard, and undersized CVPixelBuffer rejection! */
+	memset(&g_mock, 0, sizeof(g_mock));
+	assert(iris_encoder_create_instance(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &enc_obj) == noErr);
+	assert(iris_vt_enc_start_session(enc_obj, (VTEncoderSessionRef)0x1, (CMVideoDimensions){ 1920, 1080 }, NULL) == noErr);
+	{
+		int32_t cbr8m = 8000000;
+		CFNumberRef cf_cbr = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &cbr8m);
+		assert(iris_vt_enc_set_property(enc_obj, CFSTR("ConstantBitRate"), cf_cbr) == noErr);
+		CFRelease(cf_cbr);
+
+		CFTypeRef cbr_rd = NULL;
+		int32_t cbr_val = 0;
+		assert(iris_vt_enc_copy_property(enc_obj, CFSTR("ConstantBitRate"), kCFAllocatorDefault, &cbr_rd) == noErr);
+		assert(CFNumberGetValue((CFNumberRef)cbr_rd, kCFNumberSInt32Type, &cbr_val) && cbr_val == 8000000);
+		CFRelease(cbr_rd);
+
+		/* Undersized CVPixelBuffer (640x360 < 1920x1080) MUST fail with paramErr before touching kernel */
+		struct mock_cf_pixelbuf *small_pb = make_pb(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+		    640, 360, 1920, dummy_y, dummy_uv);
+		assert(iris_vt_enc_encode_frame(enc_obj, (VTEncodeFrameRef)0x30, small_pb, &pts0, &dur, NULL, &ifl) == paramErr);
+		assert(g_mock.open_calls == 0 && g_mock.encode_calls == 0);
+		CFRelease(small_pb);
+
+		/* First valid 8-bit frame opens HW in IRIS_RC_MODE_CBR with 8 Mbps */
+		struct mock_cf_pixelbuf *nv12_pb = make_pb(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+		    1920, 1080, 1920, dummy_y, dummy_uv);
+		assert(iris_vt_enc_encode_frame(enc_obj, (VTEncodeFrameRef)0x31, nv12_pb, &pts0, &dur, NULL, &ifl) == noErr);
+		assert(g_mock.open_calls == 1 && g_mock.last_open.rc_mode == IRIS_RC_MODE_CBR &&
+		    g_mock.last_open.bitrate_bps == 8000000u);
+
+		/* Mid-stream ConstantBitRate -> 4 Mbps and MaxKeyFrameInterval -> 60 push IRIS_IOC_SET_ENC_PARAM live! */
+		int32_t cbr4m = 4000000, gop60 = 60;
+		CFNumberRef cf_cbr4 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &cbr4m);
+		CFNumberRef cf_gop60 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop60);
+		assert(iris_vt_enc_set_property(enc_obj, CFSTR("ConstantBitRate"), cf_cbr4) == noErr);
+		assert(g_mock.rt_param_calls == 1 && g_mock.last_rt_param.bitrate_bps == 4000000u &&
+		    g_mock.last_rt_param.gop_frames == 0u);
+		assert(iris_vt_enc_set_property(enc_obj, kVTCompressionPropertyKey_MaxKeyFrameInterval, cf_gop60) == noErr);
+		assert(g_mock.rt_param_calls == 2 && g_mock.last_rt_param.gop_frames == 60u);
+		CFRelease(cf_cbr4);
+		CFRelease(cf_gop60);
+
+		/* Mid-stream 8-bit -> 10-bit pixel buffer mismatch MUST reject cleanly with paramErr (0 kernel DMA corruption) */
+		struct mock_cf_pixelbuf *p010_mid = make_pb(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+		    1920, 1080, 3840, dummy_y, dummy_uv);
+		uint32_t ec_before = g_mock.encode_calls;
+		assert(iris_vt_enc_encode_frame(enc_obj, (VTEncodeFrameRef)0x32, p010_mid, &pts1, &dur, NULL, &ifl) == paramErr);
+		assert(g_mock.encode_calls == ec_before);
+		assert((ifl & kVTEncodeInfo_FrameDropped) != 0u);
+		CFRelease(p010_mid);
+
+		assert(iris_vt_enc_complete_frames(enc_obj, NULL) == noErr);
+		CFRelease(nv12_pb);
+		if (g_mock.last_fmt) { CFRelease(g_mock.last_fmt); g_mock.last_fmt = NULL; }
+	}
+	destroy_encoder(enc_obj);
 	assert(g_cf_alloc_live == 0);
 
-	printf("  [PASS] Gap (b) iris_vt_encoder.c lifecycle (dims/Main10/P010-HLG/CVBuf-PQ/stride/EOS-flush, 0 CF leaks)\n");
+	printf("  [PASS] Gap (b) iris_vt_encoder.c lifecycle + Wave-6 CBR/runtime-param/10bit-guard/dims (0 CF leaks)\n");
 }
 
 int
