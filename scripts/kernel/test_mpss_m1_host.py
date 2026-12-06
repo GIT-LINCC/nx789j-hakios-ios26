@@ -1472,6 +1472,154 @@ test_v23_ipa_rpmh_and_irq_idle(void)
 	printf("  [PASS] v23 IPA RPMh IP0/CN0 fix, dark-idle SN0/SH0/MC0 PM & 30->80 ms GSI-IRQ idle cadence\n");
 }
 
+static void
+test_w6_proxy_and_ssr_policy(void)
+{
+	/* 1. Upstream cmd_db BCM kbps conversion fallback & clamp */
+	assert(mpss_proxy_bcm_vote_or_fallback(0U) == MPSS_PROXY_BW_FALLBACK_VOTE);
+	assert(mpss_proxy_bcm_vote_or_fallback(333U) == 333U);
+	assert(mpss_proxy_bcm_vote_or_fallback(MPSS_IPA_BCM_VOTE_MAX) == MPSS_IPA_BCM_VOTE_MAX);
+	assert(mpss_proxy_bcm_vote_or_fallback(MPSS_IPA_BCM_VOTE_MAX + 500U) == MPSS_IPA_BCM_VOTE_MAX);
+
+	/* 2. Partial RPMh unvote preserves failed bits for retry instead of leaking CX/MSS/CE0 */
+	uint32_t held = MPSS_PROXY_ALL;
+	uint32_t dropped = 0U, failed = 0U;
+	mpss_proxy_apply_drop_result(&held, MPSS_PROXY_ALL, MPSS_PROXY_MC0 | MPSS_PROXY_SH0 | MPSS_PROXY_CE0,
+	    &dropped, &failed);
+	assert(dropped == (MPSS_PROXY_MC0 | MPSS_PROXY_SH0 | MPSS_PROXY_CE0));
+	assert(failed == (MPSS_PROXY_CX | MPSS_PROXY_MSS));
+	assert(held == (MPSS_PROXY_CX | MPSS_PROXY_MSS));
+	mpss_proxy_apply_drop_result(&held, MPSS_PROXY_ALL, MPSS_PROXY_CX | MPSS_PROXY_MSS, &dropped, &failed);
+	assert(dropped == (MPSS_PROXY_CX | MPSS_PROXY_MSS) && failed == 0U && held == 0U);
+
+	/* 3. Handover / post-auth CE0 / retry / 10 s safety-fallback proxy state machine */
+	struct mpss_proxy_tracker pt;
+	memset(&pt, 0, sizeof(pt));
+	mpss_proxy_tracker_begin_attempt(&pt);
+	pt.held_mask = MPSS_PROXY_ALL;
+	/* FATAL + HANDOVER set simultaneously MUST NOT be treated as healthy handover */
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_HANDOVER | MPSS_SMP2P_MASK_FATAL,
+	    true, true, 1000ULL) == MPSS_PROXY_ACT_NONE);
+	assert(!pt.handover_seen && pt.held_mask == MPSS_PROXY_ALL);
+	/* Not ready & no handover -> keep all boot proxy votes */
+	assert(mpss_proxy_handover_eval(&pt, 0U, false, false, 1000ULL) == MPSS_PROXY_ACT_NONE);
+	/* READY observed without HANDOVER yet -> drop CE0 (crypto_ddr) immediately after auth */
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, false, 1200ULL) ==
+	    MPSS_PROXY_ACT_DROP_CE0_POST_AUTH);
+	mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_CE0, MPSS_PROXY_CE0, &dropped, &failed);
+	assert(pt.held_mask == (MPSS_PROXY_ALL & ~MPSS_PROXY_CE0));
+	/* Subsequent READY polls without HANDOVER and !glink_open MUST NOT trigger fallback even after 20 s */
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, false, 25000ULL) == MPSS_PROXY_ACT_NONE);
+	/* Clean HANDOVER -> immediate DROP_ALL_HANDOVER */
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY | MPSS_SMP2P_MASK_HANDOVER,
+	    true, true, 25100ULL) == MPSS_PROXY_ACT_DROP_ALL_HANDOVER);
+	assert(pt.handover_seen && pt.drop_retries == 0U);
+	/* Simulate partial RPMh busy (MSS stayed held): throttled <250ms, retried >=250ms */
+	mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_ALL, MPSS_PROXY_CX | MPSS_PROXY_MC0 | MPSS_PROXY_SH0,
+	    &dropped, &failed);
+	assert(pt.held_mask == MPSS_PROXY_MSS);
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY | MPSS_SMP2P_MASK_HANDOVER,
+	    true, true, 25349ULL) == MPSS_PROXY_ACT_NONE);
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY | MPSS_SMP2P_MASK_HANDOVER,
+	    true, true, 25350ULL) == MPSS_PROXY_ACT_DROP_ALL_HANDOVER);
+	assert(pt.drop_retries == 1U);
+	mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_ALL, MPSS_PROXY_MSS, &dropped, &failed);
+	assert(pt.held_mask == 0U);
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY | MPSS_SMP2P_MASK_HANDOVER,
+	    true, true, 26000ULL) == MPSS_PROXY_ACT_NONE);
+
+	/* 10 s safety fallback when READY && glink_open && !FATAL but HANDOVER never toggled */
+	mpss_proxy_tracker_begin_attempt(&pt);
+	pt.held_mask = MPSS_PROXY_ALL;
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, true, 5000ULL) ==
+	    MPSS_PROXY_ACT_DROP_CE0_POST_AUTH);
+	mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_CE0, MPSS_PROXY_CE0, &dropped, &failed);
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, true, 14999ULL) == MPSS_PROXY_ACT_NONE);
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, true, 15000ULL) ==
+	    MPSS_PROXY_ACT_DROP_ALL_FALLBACK);
+	assert(pt.fallback_dropped);
+	/* Retry fallback after 250 ms if bits still held */
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, true, 15249ULL) == MPSS_PROXY_ACT_NONE);
+	assert(mpss_proxy_handover_eval(&pt, MPSS_SMP2P_MASK_READY, true, true, 15250ULL) ==
+	    MPSS_PROXY_ACT_DROP_ALL_FALLBACK);
+
+	/* 4. PAS active mask fail-closed: clear bit ONLY when SCM_PAS_SHUTDOWN succeeds (eff == 0) */
+	uint32_t pmask = MPSS_PAS_ACTIVE_CORE | MPSS_PAS_ACTIVE_DTB | MPSS_PAS_ACTIVE_IPA;
+	assert(mpss_pas_active_mask_after_shutdown(pmask, MPSS_PAS_ACTIVE_CORE, -1) == pmask);
+	assert(mpss_pas_active_mask_after_shutdown(pmask, MPSS_PAS_ACTIVE_CORE, 2) == pmask);
+	pmask = mpss_pas_active_mask_after_shutdown(pmask, MPSS_PAS_ACTIVE_CORE, 0);
+	assert(pmask == (MPSS_PAS_ACTIVE_DTB | MPSS_PAS_ACTIVE_IPA));
+	pmask = mpss_pas_active_mask_after_shutdown(pmask, MPSS_PAS_ACTIVE_DTB, 0);
+	assert(pmask == MPSS_PAS_ACTIVE_IPA);
+
+	/* 5. SMP2P STOP_REQ gating (never send to FATAL Q6; allow orderly or non-fatal GLINK-broken fault) */
+	assert(!mpss_ssr_should_try_smp2p_stop(-1, false, false, false, false));
+	assert(!mpss_ssr_should_try_smp2p_stop(400, true, true, false, false));
+	assert(!mpss_ssr_should_try_smp2p_stop(400, true, true, true, false));
+	assert(!mpss_ssr_should_try_smp2p_stop(400, false, false, false, true));
+	assert(mpss_ssr_should_try_smp2p_stop(400, false, false, false, false));
+	assert(mpss_ssr_should_try_smp2p_stop(400, false, true, true, false));
+	assert(!mpss_ssr_should_try_smp2p_stop(400, false, true, false, false));
+
+	/* 6. Bounded SSR policy: all 7 deny reasons, exponential backoff, 5-min healthy reset & total cap */
+	struct mpss_ssr_tracker st;
+	uint32_t backoff = 0U;
+	enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+
+	mpss_ssr_tracker_reset(&st);
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, 300, 10000ULL, 0, 0, false, true, true, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_STOP_REQ && backoff == 0U && strcmp(mpss_ssr_deny_name(deny), "halted(stop_req)") == 0);
+
+	mpss_ssr_tracker_reset(&st);
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, -1, 0ULL, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_NOT_READY);
+
+	mpss_ssr_tracker_reset(&st);
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, 300, 10000ULL, -1, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_SHUTDOWN_FAIL);
+
+	mpss_ssr_tracker_reset(&st);
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, 300, 10000ULL, 0, 0, true, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_PAS_STILL_ACTIVE);
+
+	mpss_ssr_tracker_reset(&st);
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, 300, 10000ULL, 0, 0, false, false, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_DSM_UNASSIGN_FAIL);
+
+	/* Consecutive crash backoff: 500 -> 1500 -> 3000 ms, then 4th within short uptime denied */
+	mpss_ssr_tracker_reset(&st);
+	assert(mpss_ssr_policy_eval(&st, true, true, false, 300, 5000ULL, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_ALLOW && backoff == MPSS_SSR_BACKOFF_0_MS && st.window_restarts == 1U && st.total_crashes == 1U);
+	assert(mpss_ssr_policy_eval(&st, true, true, false, 300, 5000ULL, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_ALLOW && backoff == MPSS_SSR_BACKOFF_1_MS && st.window_restarts == 2U);
+	assert(mpss_ssr_policy_eval(&st, true, true, false, 300, 5000ULL, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_ALLOW && backoff == MPSS_SSR_BACKOFF_MAX_MS && st.window_restarts == 3U);
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, 300, 5000ULL, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_WINDOW_EXHAUSTED && backoff == 0U && st.total_restarts == 3U);
+
+	/* 5-minute healthy uptime resets burst window while preserving total_restarts up to MPSS_SSR_TOTAL_CAP */
+	assert(mpss_ssr_policy_eval(&st, true, true, false, 300, MPSS_SSR_HEALTHY_UPTIME_MS, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_ALLOW && backoff == MPSS_SSR_BACKOFF_0_MS &&
+	    st.window_restarts == 1U && st.healthy_resets == 1U && st.total_restarts == 4U);
+
+	/* SSREQ peripheral restart is counted separately and stays at short 500 ms backoff */
+	assert(mpss_ssr_policy_eval(&st, false, false, true, 300, 10000ULL, 0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_ALLOW && backoff == MPSS_SSR_BACKOFF_0_MS &&
+	    st.ssreq_restarts == 1U && st.window_restarts == 2U && st.total_restarts == 5U);
+
+	/* Absolute per-boot total safety cap (MPSS_SSR_TOTAL_CAP = 16) halts even after healthy resets */
+	while (st.total_restarts < MPSS_SSR_TOTAL_CAP) {
+		assert(mpss_ssr_policy_eval(&st, true, true, false, 300, MPSS_SSR_HEALTHY_UPTIME_MS,
+		    0, 0, false, true, false, 3U, &backoff, &deny));
+	}
+	assert(!mpss_ssr_policy_eval(&st, true, true, false, 300, MPSS_SSR_HEALTHY_UPTIME_MS,
+	    0, 0, false, true, false, 3U, &backoff, &deny));
+	assert(deny == MPSS_SSR_DENY_TOTAL_CAP && backoff == 0U &&
+	    strcmp(mpss_ssr_deny_name(deny), "halted(total_cap)") == 0);
+
+	printf("  [PASS] Wave 6 MPSS proxy handover/CE0-bracket/retry + fail-closed PAS mask + bounded SSR policy\n");
+}
+
 int
 main(void)
 {
@@ -1482,6 +1630,7 @@ main(void)
 	test_ssreq_servreg_dms();
 	test_screen_off_idle_backoff();
 	test_v23_ipa_rpmh_and_irq_idle();
+	test_w6_proxy_and_ssr_policy();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -1547,6 +1696,24 @@ def check_static_invariants() -> None:
     assert '"IP0"' not in pm_fn_body and '"CN0"' not in pm_fn_body, (
         "m1_ipa_rpmh_set_dark_idle must NEVER drop IP0 or CN0 while IPA HW is active!"
     )
+
+    # 3c. Wave 6 proxy handover/CE0 shutdown bracket, fail-closed PAS active mask & bounded SSR invariants
+    pas_shut_m = re.search(r"static int32_t\nmpss_pas_shutdown_one\(.*?\n\}\n", modem_code, flags=re.S)
+    assert pas_shut_m is not None, "mpss_pas_shutdown_one not found!"
+    pas_shut_body = pas_shut_m.group(0)
+    assert "if (eff == 0)" in pas_shut_body and "active_bit" in pas_shut_body, (
+        "mpss_pas_shutdown_one must ONLY clear mpss_pas_active_mask bit when eff == 0!"
+    )
+    assert pas_shut_body.index("SCM_PAS_SHUTDOWN") < pas_shut_body.index("if (eff == 0)"), (
+        "mpss_pas_shutdown_one must check eff == 0 AFTER SCM_PAS_SHUTDOWN!"
+    )
+    assert "mpss_proxy_handover_eval(" in modem_code
+    assert "mpss_m1_ce0_bracket(" in modem_code
+    assert "mpss_ssr_policy_eval(" in modem_code
+    assert "mpss_ssr_should_try_smp2p_stop(" in modem_code
+    assert 'mpss_m1_drop_proxy(&ctx->proxy_tr.held_mask, "final-cleanup")' in modem_code
+    assert "MPSS_PROXY_BOOT_KBPS" in modem_code
+    assert "QMI_IMS_SUB_SECONDARY" in modem_code
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:

@@ -2114,7 +2114,7 @@ mpss_pas_shutdown_one(const char *label, uint32_t pas_id, uint32_t active_bit,
 	if (retries_out != NULL) {
 		*retries_out = 0;
 	}
-	if ((__atomic_fetch_and(&mpss_pas_active_mask, ~active_bit, __ATOMIC_ACQ_REL) & active_bit) == 0U) {
+	if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & active_bit) == 0U) {
 		return 0;
 	}
 	rc = scm_raw(SCM_PAS_SHUTDOWN, SCM_ONE_VALUE, pas_id, 0, 0, 0, &ans);
@@ -2135,13 +2135,21 @@ mpss_pas_shutdown_one(const char *label, uint32_t pas_id, uint32_t active_bit,
 		if (retries_out != NULL) {
 			*retries_out = retries;
 		}
-		say("mpss-l2:   %s (PAS 0x%x): PAS_SHUTDOWN final rc=%d ans=0x%llx (first=%d, retries=%u, %llu ms)\n",
+		if (eff == 0) {
+			__atomic_fetch_and(&mpss_pas_active_mask, ~active_bit, __ATOMIC_RELEASE);
+		}
+		say("mpss-l2:   %s (PAS 0x%x): PAS_SHUTDOWN final rc=%d ans=0x%llx (first=%d, retries=%u, %llu ms%s)\n",
 		    label, pas_id, rc, (unsigned long long)ans, first_eff, retries,
-		    (unsigned long long)(now_ms() - t0));
+		    (unsigned long long)(now_ms() - t0),
+		    eff == 0 ? "" : ", active_bit HELD to protect carveout/DSM");
 		return eff;
 	}
-	say("mpss-l2:   %s (PAS 0x%x): PAS_SHUTDOWN rc=%d ans=0x%llx\n",
-	    label, pas_id, rc, (unsigned long long)ans);
+	if (eff == 0) {
+		__atomic_fetch_and(&mpss_pas_active_mask, ~active_bit, __ATOMIC_RELEASE);
+	}
+	say("mpss-l2:   %s (PAS 0x%x): PAS_SHUTDOWN rc=%d ans=0x%llx%s\n",
+	    label, pas_id, rc, (unsigned long long)ans,
+	    eff == 0 ? "" : " (FAILED: active_bit HELD)");
 	return eff;
 }
 
@@ -6147,6 +6155,296 @@ mpss_ipa_pm_eval(struct mpss_ipa_pm_state *pm, bool pm_enabled, bool ipa_hw_star
 	return MPSS_IPA_PM_NOOP;
 }
 
+/* ---- Wave 6: Upstream-First MPSS Proxy Vote Drop, CE0 Lifecycle & Bounded SSR Policy (pure-logic) ---- */
+
+#define MPSS_PROXY_CX                   (1U << 0)
+#define MPSS_PROXY_MSS                  (1U << 1)
+#define MPSS_PROXY_MC0                  (1U << 2)
+#define MPSS_PROXY_SH0                  (1U << 3)
+#define MPSS_PROXY_CE0                  (1U << 4)
+#define MPSS_PROXY_ALL                  (MPSS_PROXY_CX | MPSS_PROXY_MSS | MPSS_PROXY_MC0 | MPSS_PROXY_SH0 | MPSS_PROXY_CE0)
+#define MPSS_PROXY_BOOT_KBPS            1600000ULL /* Upstream SM8750 rproc_ddr / crypto_ddr boot bandwidth */
+#define MPSS_PROXY_BW_FALLBACK_VOTE     0x1000U
+#define MPSS_PROXY_DROP_RETRY_MS        250ULL
+#define MPSS_PROXY_HANDOVER_FALLBACK_MS 10000ULL   /* Matches upstream Linux Q6V5_HANDOVER_TIMEOUT (10 s) */
+#define MPSS_SMP2P_MASK_FATAL           (1U << 0)
+#define MPSS_SMP2P_MASK_READY           (1U << 1)
+#define MPSS_SMP2P_MASK_HANDOVER        (1U << 2)
+
+static inline uint32_t
+mpss_proxy_bcm_vote_or_fallback(uint32_t kbps_vote)
+{
+	if (kbps_vote == 0U) {
+		return MPSS_PROXY_BW_FALLBACK_VOTE;
+	}
+	return (kbps_vote > MPSS_IPA_BCM_VOTE_MAX) ? MPSS_IPA_BCM_VOTE_MAX : kbps_vote;
+}
+
+/*
+ * Clear ONLY proxy bits whose RPMh unvote call succeeded, preserving failed bits in *held_mask
+ * so the resident loop / teardown retries them instead of leaking CX TURBO / MSS NOM_L1 / CE0.
+ */
+static inline void
+mpss_proxy_apply_drop_result(uint32_t *held_mask, uint32_t req_bits, uint32_t ok_bits,
+    uint32_t *dropped_out, uint32_t *failed_out)
+{
+	uint32_t cur = (held_mask != NULL) ? (*held_mask & MPSS_PROXY_ALL) : 0U;
+	uint32_t attempted = cur & req_bits;
+	uint32_t dropped = attempted & ok_bits;
+	uint32_t failed = attempted & ~ok_bits;
+
+	if (held_mask != NULL) {
+		*held_mask = cur & ~dropped;
+	}
+	if (dropped_out != NULL) {
+		*dropped_out = dropped;
+	}
+	if (failed_out != NULL) {
+		*failed_out = failed;
+	}
+}
+
+enum mpss_proxy_action {
+	MPSS_PROXY_ACT_NONE = 0,
+	MPSS_PROXY_ACT_DROP_CE0_POST_AUTH = 1,
+	MPSS_PROXY_ACT_DROP_ALL_HANDOVER = 2,
+	MPSS_PROXY_ACT_DROP_ALL_FALLBACK = 3,
+};
+
+struct mpss_proxy_tracker {
+	uint32_t held_mask;
+	bool     handover_seen;
+	bool     fallback_dropped;
+	uint64_t ready_ms_ts;
+	uint64_t last_drop_try_ms;
+	uint32_t drop_retries;
+	uint32_t drop_failures;
+	uint32_t ce0_shutdown_brackets;
+};
+
+static inline void
+mpss_proxy_tracker_begin_attempt(struct mpss_proxy_tracker *st)
+{
+	if (st == NULL) {
+		return;
+	}
+	st->handover_seen = false;
+	st->fallback_dropped = false;
+	st->ready_ms_ts = 0ULL;
+	st->last_drop_try_ms = 0ULL;
+}
+
+/*
+ * Upstream Linux qcom_q6v5_pas.c / qcom_q6v5.c handover proxy release state machine:
+ *   1. Never treat HANDOVER as valid if FATAL is also set (crash path owns teardown drop).
+ *   2. Once (smp2p_val & (HANDOVER | FATAL)) == HANDOVER, drop all held proxy votes immediately,
+ *      retrying any transient RPMh-busy residual bits every >= 250 ms until held_mask == 0.
+ *   3. Once READY is observed without HANDOVER yet, drop crypto_ddr (CE0) immediately since TZ
+ *      PAS authentication is already complete.
+ *   4. Safety fallback: if READY && GLINK open && !FATAL for >= 10 s without HANDOVER bit,
+ *      drop remaining proxy votes so CX/MSS/MC0/SH0 cannot remain permanently pinned.
+ */
+static inline enum mpss_proxy_action
+mpss_proxy_handover_eval(struct mpss_proxy_tracker *st, uint32_t smp2p_val,
+    bool ready_seen, bool glink_open, uint64_t now)
+{
+	if (st == NULL || (st->held_mask & MPSS_PROXY_ALL) == 0U) {
+		return MPSS_PROXY_ACT_NONE;
+	}
+	if ((smp2p_val & MPSS_SMP2P_MASK_FATAL) != 0U) {
+		return MPSS_PROXY_ACT_NONE;
+	}
+	bool ho_now = ((smp2p_val & (MPSS_SMP2P_MASK_HANDOVER | MPSS_SMP2P_MASK_FATAL)) ==
+	    MPSS_SMP2P_MASK_HANDOVER);
+	if (ho_now || st->handover_seen) {
+		if (!st->handover_seen) {
+			st->handover_seen = true;
+			st->last_drop_try_ms = now;
+			return MPSS_PROXY_ACT_DROP_ALL_HANDOVER;
+		}
+		if (st->last_drop_try_ms == 0ULL ||
+		    (now >= st->last_drop_try_ms && (now - st->last_drop_try_ms) >= MPSS_PROXY_DROP_RETRY_MS)) {
+			st->last_drop_try_ms = now;
+			st->drop_retries++;
+			return MPSS_PROXY_ACT_DROP_ALL_HANDOVER;
+		}
+		return MPSS_PROXY_ACT_NONE;
+	}
+	if (!ready_seen) {
+		return MPSS_PROXY_ACT_NONE;
+	}
+	if (st->ready_ms_ts == 0ULL) {
+		st->ready_ms_ts = now;
+	}
+	if (glink_open && now >= st->ready_ms_ts &&
+	    (now - st->ready_ms_ts) >= MPSS_PROXY_HANDOVER_FALLBACK_MS) {
+		if (!st->fallback_dropped) {
+			st->fallback_dropped = true;
+			st->last_drop_try_ms = now;
+			return MPSS_PROXY_ACT_DROP_ALL_FALLBACK;
+		}
+		if (st->last_drop_try_ms == 0ULL ||
+		    (now >= st->last_drop_try_ms && (now - st->last_drop_try_ms) >= MPSS_PROXY_DROP_RETRY_MS)) {
+			st->last_drop_try_ms = now;
+			st->drop_retries++;
+			return MPSS_PROXY_ACT_DROP_ALL_FALLBACK;
+		}
+		return MPSS_PROXY_ACT_NONE;
+	}
+	if ((st->held_mask & MPSS_PROXY_CE0) != 0U) {
+		if (st->last_drop_try_ms == 0ULL ||
+		    (now >= st->last_drop_try_ms && (now - st->last_drop_try_ms) >= MPSS_PROXY_DROP_RETRY_MS)) {
+			st->last_drop_try_ms = now;
+			return MPSS_PROXY_ACT_DROP_CE0_POST_AUTH;
+		}
+	}
+	return MPSS_PROXY_ACT_NONE;
+}
+
+#ifndef MPSS_PAS_ACTIVE_CORE
+#define MPSS_PAS_ACTIVE_CORE            (1U << 0)
+#define MPSS_PAS_ACTIVE_DTB             (1U << 1)
+#define MPSS_PAS_ACTIVE_IPA             (1U << 2)
+#endif
+
+static inline __attribute__((unused)) uint32_t
+mpss_pas_active_mask_after_shutdown(uint32_t cur_mask, uint32_t active_bit, int32_t shutdown_eff)
+{
+	return (shutdown_eff == 0) ? (cur_mask & ~active_bit) : cur_mask;
+}
+
+/*
+ * Upstream Linux qcom_q6v5.c stop boundary:
+ *   - Hardware FATAL: never send SSCTL or SMP2P STOP_REQ to a crashed Q6.
+ *   - Orderly shutdown OR host-side GLINK-broken fault with FATAL clear: try bounded SMP2P STOP_REQ
+ *     before PAS_SHUTDOWN so Q6 can flush cleanly when still responsive.
+ */
+static inline bool
+mpss_ssr_should_try_smp2p_stop(int32_t ready_ms, bool fatal, bool crashed,
+    bool glink_broken, bool ssctl_acked)
+{
+	if (ready_ms < 0 || fatal || ssctl_acked) {
+		return false;
+	}
+	return (!crashed) || glink_broken;
+}
+
+#define MPSS_SSR_HEALTHY_UPTIME_MS      300000ULL /* 5 min healthy resident uptime resets burst window */
+#define MPSS_SSR_TOTAL_CAP              16U       /* Absolute per-boot restart safety ceiling */
+#define MPSS_SSR_BACKOFF_0_MS           500U
+#define MPSS_SSR_BACKOFF_1_MS           1500U
+#define MPSS_SSR_BACKOFF_MAX_MS         3000U
+
+enum mpss_ssr_deny_reason {
+	MPSS_SSR_ALLOW = 0,
+	MPSS_SSR_DENY_STOP_REQ = 1,
+	MPSS_SSR_DENY_NOT_READY = 2,
+	MPSS_SSR_DENY_SHUTDOWN_FAIL = 3,
+	MPSS_SSR_DENY_PAS_STILL_ACTIVE = 4,
+	MPSS_SSR_DENY_DSM_UNASSIGN_FAIL = 5,
+	MPSS_SSR_DENY_WINDOW_EXHAUSTED = 6,
+	MPSS_SSR_DENY_TOTAL_CAP = 7,
+};
+
+struct mpss_ssr_tracker {
+	uint32_t                  total_crashes;
+	uint32_t                  ssreq_restarts;
+	uint32_t                  total_restarts;
+	uint32_t                  window_restarts;
+	uint32_t                  healthy_resets;
+	uint32_t                  last_backoff_ms;
+	enum mpss_ssr_deny_reason last_deny;
+};
+
+static inline const char *
+mpss_ssr_deny_name(enum mpss_ssr_deny_reason r)
+{
+	switch (r) {
+	case MPSS_SSR_ALLOW:                  return "restarting";
+	case MPSS_SSR_DENY_STOP_REQ:          return "halted(stop_req)";
+	case MPSS_SSR_DENY_NOT_READY:         return "halted(not_ready)";
+	case MPSS_SSR_DENY_SHUTDOWN_FAIL:     return "halted(pas_shutdown_err)";
+	case MPSS_SSR_DENY_PAS_STILL_ACTIVE:  return "halted(pas_active)";
+	case MPSS_SSR_DENY_DSM_UNASSIGN_FAIL: return "halted(dsm_unassign_err)";
+	case MPSS_SSR_DENY_WINDOW_EXHAUSTED:  return "halted(window_limit)";
+	case MPSS_SSR_DENY_TOTAL_CAP:         return "halted(total_cap)";
+	default:                              return "halted";
+	}
+}
+
+static inline void
+mpss_ssr_tracker_reset(struct mpss_ssr_tracker *st)
+{
+	if (st != NULL) {
+		memset(st, 0, sizeof(*st));
+	}
+}
+
+static inline bool
+mpss_ssr_policy_eval(struct mpss_ssr_tracker *st, bool crashed, bool fatal, bool ssreq_restart,
+    int32_t ready_ms, uint64_t session_uptime_ms, int32_t shut_core, int32_t shut_dtb,
+    bool pas_core_or_dtb_active, bool dsm_unassigned_ok, bool stop_req, uint32_t ssr_max,
+    uint32_t *backoff_ms_out, enum mpss_ssr_deny_reason *deny_out)
+{
+	bool ssreq_only = ssreq_restart && !crashed && !fatal;
+	enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+	uint32_t backoff = 0U;
+
+	if (st == NULL) {
+		if (backoff_ms_out != NULL) *backoff_ms_out = 0U;
+		if (deny_out != NULL) *deny_out = MPSS_SSR_DENY_STOP_REQ;
+		return false;
+	}
+	if (ssreq_only) {
+		st->ssreq_restarts++;
+	} else {
+		st->total_crashes++;
+	}
+	if (ready_ms >= 0 && session_uptime_ms >= MPSS_SSR_HEALTHY_UPTIME_MS &&
+	    st->window_restarts > 0U) {
+		st->window_restarts = 0U;
+		st->healthy_resets++;
+	}
+
+	if (stop_req) {
+		deny = MPSS_SSR_DENY_STOP_REQ;
+	} else if (ready_ms < 0) {
+		deny = MPSS_SSR_DENY_NOT_READY;
+	} else if (shut_core != 0 || shut_dtb != 0) {
+		deny = MPSS_SSR_DENY_SHUTDOWN_FAIL;
+	} else if (pas_core_or_dtb_active) {
+		deny = MPSS_SSR_DENY_PAS_STILL_ACTIVE;
+	} else if (!dsm_unassigned_ok) {
+		deny = MPSS_SSR_DENY_DSM_UNASSIGN_FAIL;
+	} else if (st->window_restarts >= ssr_max) {
+		deny = MPSS_SSR_DENY_WINDOW_EXHAUSTED;
+	} else if (st->total_restarts >= MPSS_SSR_TOTAL_CAP) {
+		deny = MPSS_SSR_DENY_TOTAL_CAP;
+	}
+
+	st->last_deny = deny;
+	if (deny != MPSS_SSR_ALLOW) {
+		st->last_backoff_ms = 0U;
+		if (backoff_ms_out != NULL) *backoff_ms_out = 0U;
+		if (deny_out != NULL) *deny_out = deny;
+		return false;
+	}
+
+	if (ssreq_only || st->window_restarts == 0U) {
+		backoff = MPSS_SSR_BACKOFF_0_MS;
+	} else if (st->window_restarts == 1U) {
+		backoff = MPSS_SSR_BACKOFF_1_MS;
+	} else {
+		backoff = MPSS_SSR_BACKOFF_MAX_MS;
+	}
+	st->window_restarts++;
+	st->total_restarts++;
+	st->last_backoff_ms = backoff;
+	if (backoff_ms_out != NULL) *backoff_ms_out = backoff;
+	if (deny_out != NULL) *deny_out = MPSS_SSR_ALLOW;
+	return true;
+}
+
 /* ==========================================================================================
  * M2 SIM/UIM READINESS + NAS NETWORK DIAGNOSTICS (mpss_probe=6, PURE-LOGIC KERNEL + HOST TEST)
  *
@@ -8163,11 +8461,16 @@ mpss_m4_smoke_format_status(const struct mpss_ipa_smoke_info *s, char *buf, size
 #define QMI_IMSA_BIND_SUB              0x0033U /* TLV 0x10 u32 sub_type (0=PRIMARY) */
 
 #define QMI_IMS_SUB_PRIMARY            0U
+#define QMI_IMS_SUB_SECONDARY          1U
+#define QMI_IMS_ERR_INVALID_ARG        0x0010U /* 16 */
 #define QMI_IMS_ERR_NO_EFFECT          0x001AU /* 26 */
+#define QMI_IMS_ERR_INVALID_ID         0x0029U /* 41 */
+#define QMI_IMS_ERR_NOT_SUPPORTED      0x005EU /* 94 */
 #define MPSS_IMS_STEP_TMO_MS           2000ULL
 #define MPSS_IMS_RETRY_BACKOFF_MS      1000ULL
 #define MPSS_IMS_POST_SETTLE_MS        500ULL
 #define MPSS_IMS_MAX_RETRIES           5U
+#define MPSS_IMS_SUB1_MAX_RETRIES      1U
 
 struct mpss_imss_svc_info {
 	bool     valid;
@@ -8235,6 +8538,10 @@ enum mpss_ims_action {
 
 struct mpss_ims_quiesce {
 	enum mpss_ims_phase       phase;
+	uint32_t                  sub_type;       /* 0=PRIMARY (SUB 0), 1=SECONDARY (SUB 1) */
+	bool                      skip_imsa;      /* true on SUB 1: skip read-only IMSA telemetry */
+	bool                      skipped_unavail;/* true on SUB 1 when secondary sub is absent/unsupported */
+	uint8_t                   max_retries;    /* 0 -> MPSS_IMS_MAX_RETRIES */
 	bool                      inflight;
 	bool                      imss_bound;
 	bool                      imsa_bound;
@@ -8310,17 +8617,58 @@ mpss_imsa_status_init(struct mpss_imsa_status *st)
 }
 
 static void
-mpss_ims_quiesce_reset(struct mpss_ims_quiesce *st)
+mpss_ims_quiesce_reset_sub(struct mpss_ims_quiesce *st, uint32_t sub_type)
 {
 	if (st == NULL) {
 		return;
 	}
 	memset(st, 0, sizeof(*st));
 	st->phase = MPSS_IMS_P_IMSS_BIND;
+	st->sub_type = sub_type;
+	if (sub_type != QMI_IMS_SUB_PRIMARY) {
+		st->skip_imsa = true;
+		st->max_retries = MPSS_IMS_SUB1_MAX_RETRIES;
+	} else {
+		st->max_retries = MPSS_IMS_MAX_RETRIES;
+	}
 	mpss_imss_svc_info_init(&st->imss_before);
 	mpss_imss_svc_info_init(&st->imss_after);
 	mpss_imsa_status_init(&st->imsa_before);
 	mpss_imsa_status_init(&st->imsa_after);
+}
+
+static void
+mpss_ims_quiesce_reset(struct mpss_ims_quiesce *st)
+{
+	mpss_ims_quiesce_reset_sub(st, QMI_IMS_SUB_PRIMARY);
+}
+
+static inline uint8_t
+mpss_ims_retry_limit(const struct mpss_ims_quiesce *st)
+{
+	if (st == NULL || st->max_retries == 0U) {
+		return MPSS_IMS_MAX_RETRIES;
+	}
+	return st->max_retries;
+}
+
+static inline bool
+mpss_ims_sub1_should_start(const struct mpss_ims_quiesce *sub0)
+{
+	if (sub0 == NULL) {
+		return false;
+	}
+	return sub0->phase == MPSS_IMS_P_DONE || sub0->phase == MPSS_IMS_P_FAILED;
+}
+
+static inline bool
+mpss_ims_is_nonfatal_sub1_bind_err(uint16_t res, uint16_t err)
+{
+	if (res == 0U) {
+		return false;
+	}
+	return err == QMI_IMS_ERR_INVALID_ID || err == QMI_IMS_ERR_NOT_SUPPORTED ||
+	    err == QMI_IMS_ERR_INVALID_ARG;
 }
 
 static bool
@@ -8625,10 +8973,15 @@ mpss_ims_quiesce_eval(struct mpss_ims_quiesce *st, bool enabled, bool imss_found
 				st->next_try_ms = now;
 				return MPSS_IMS_ACT_NONE;
 			}
-			if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			if (st->retries < mpss_ims_retry_limit(st)) {
 				st->retries++;
 				st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
 				return MPSS_IMS_ACT_TIMEOUT_RETRY;
+			}
+			if (st->sub_type != QMI_IMS_SUB_PRIMARY) {
+				st->skipped_unavail = true;
+				st->phase = MPSS_IMS_P_DONE;
+				return MPSS_IMS_ACT_DONE_SKIPPED;
 			}
 			st->phase = MPSS_IMS_P_FAILED;
 			return MPSS_IMS_ACT_GIVE_UP;
@@ -8647,7 +9000,7 @@ mpss_ims_quiesce_eval(struct mpss_ims_quiesce *st, bool enabled, bool imss_found
 	case MPSS_IMS_P_IMSS_PRE_GET:
 		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_PRE_GET, now) : MPSS_IMS_ACT_NONE;
 	case MPSS_IMS_P_IMSA_BIND:
-		if (imsa_found) {
+		if (!st->skip_imsa && imsa_found) {
 			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_BIND, now);
 		}
 		if (!st->set_needed) {
@@ -8657,7 +9010,7 @@ mpss_ims_quiesce_eval(struct mpss_ims_quiesce *st, bool enabled, bool imss_found
 		st->phase = MPSS_IMS_P_IMSS_SET;
 		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_SET, now) : MPSS_IMS_ACT_NONE;
 	case MPSS_IMS_P_IMSA_PRE_REG:
-		if (imsa_found && st->imsa_bound) {
+		if (!st->skip_imsa && imsa_found && st->imsa_bound) {
 			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_PRE_REG, now);
 		}
 		if (!st->set_needed) {
@@ -8667,7 +9020,7 @@ mpss_ims_quiesce_eval(struct mpss_ims_quiesce *st, bool enabled, bool imss_found
 		st->phase = MPSS_IMS_P_IMSS_SET;
 		return imss_found ? mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_SET, now) : MPSS_IMS_ACT_NONE;
 	case MPSS_IMS_P_IMSA_PRE_SVC:
-		if (imsa_found && st->imsa_bound) {
+		if (!st->skip_imsa && imsa_found && st->imsa_bound) {
 			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_PRE_SVC, now);
 		}
 		if (!st->set_needed) {
@@ -8689,13 +9042,13 @@ mpss_ims_quiesce_eval(struct mpss_ims_quiesce *st, bool enabled, bool imss_found
 		}
 		return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSS_POST_GET, now);
 	case MPSS_IMS_P_IMSA_POST_REG:
-		if (imsa_found && st->imsa_bound) {
+		if (!st->skip_imsa && imsa_found && st->imsa_bound) {
 			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_POST_REG, now);
 		}
 		st->phase = MPSS_IMS_P_DONE;
 		return MPSS_IMS_ACT_DONE_OK;
 	case MPSS_IMS_P_IMSA_POST_SVC:
-		if (imsa_found && st->imsa_bound) {
+		if (!st->skip_imsa && imsa_found && st->imsa_bound) {
 			return mpss_ims_issue_step(st, MPSS_IMS_ACT_IMSA_POST_SVC, now);
 		}
 		st->phase = MPSS_IMS_P_DONE;
@@ -8722,9 +9075,12 @@ mpss_ims_quiesce_on_tx_err(struct mpss_ims_quiesce *st, uint64_t now)
 		st->next_try_ms = now;
 		return;
 	}
-	if (st->retries < MPSS_IMS_MAX_RETRIES) {
+	if (st->retries < mpss_ims_retry_limit(st)) {
 		st->retries++;
 		st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+	} else if (st->sub_type != QMI_IMS_SUB_PRIMARY) {
+		st->skipped_unavail = true;
+		st->phase = MPSS_IMS_P_DONE;
 	} else {
 		st->phase = MPSS_IMS_P_FAILED;
 	}
@@ -8758,9 +9114,16 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 		if (parsed && ((res == 0U && serr <= 0) || (res == 1U && err == QMI_IMS_ERR_NO_EFFECT))) {
 			st->imss_bound = true;
 			st->phase = MPSS_IMS_P_IMSS_PRE_GET;
-		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+		} else if (st->sub_type != QMI_IMS_SUB_PRIMARY &&
+		    parsed && mpss_ims_is_nonfatal_sub1_bind_err(res, err)) {
+			st->skipped_unavail = true;
+			st->phase = MPSS_IMS_P_DONE;
+		} else if (st->retries < mpss_ims_retry_limit(st)) {
 			st->retries++;
 			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else if (st->sub_type != QMI_IMS_SUB_PRIMARY) {
+			st->skipped_unavail = true;
+			st->phase = MPSS_IMS_P_DONE;
 		} else {
 			st->phase = MPSS_IMS_P_FAILED;
 		}
@@ -8779,10 +9142,21 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 		st->imss_before = info;
 		if (parsed && info.valid) {
 			st->set_needed = (info.ims_en != 0);
-			st->phase = MPSS_IMS_P_IMSA_BIND;
-		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			if (st->skip_imsa) {
+				st->phase = st->set_needed ? MPSS_IMS_P_IMSS_SET : MPSS_IMS_P_DONE;
+			} else {
+				st->phase = MPSS_IMS_P_IMSA_BIND;
+			}
+		} else if (st->sub_type != QMI_IMS_SUB_PRIMARY &&
+		    parsed && mpss_ims_is_nonfatal_sub1_bind_err(res, err)) {
+			st->skipped_unavail = true;
+			st->phase = MPSS_IMS_P_DONE;
+		} else if (st->retries < mpss_ims_retry_limit(st)) {
 			st->retries++;
 			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else if (st->sub_type != QMI_IMS_SUB_PRIMARY) {
+			st->skipped_unavail = true;
+			st->phase = MPSS_IMS_P_DONE;
 		} else {
 			st->phase = MPSS_IMS_P_FAILED;
 		}
@@ -8835,9 +9209,12 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 			st->set_done = true;
 			st->phase = MPSS_IMS_P_POST_SETTLE;
 			st->next_try_ms = now + MPSS_IMS_POST_SETTLE_MS;
-		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+		} else if (st->retries < mpss_ims_retry_limit(st)) {
 			st->retries++;
 			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
+		} else if (st->sub_type != QMI_IMS_SUB_PRIMARY) {
+			st->skipped_unavail = true;
+			st->phase = MPSS_IMS_P_DONE;
 		} else {
 			st->phase = MPSS_IMS_P_FAILED;
 		}
@@ -8855,12 +9232,12 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 		serr = info.settings_err;
 		st->imss_after = info;
 		if (parsed && info.valid) {
-			st->phase = st->imsa_bound ? MPSS_IMS_P_IMSA_POST_REG : MPSS_IMS_P_DONE;
-		} else if (st->retries < MPSS_IMS_MAX_RETRIES) {
+			st->phase = (!st->skip_imsa && st->imsa_bound) ? MPSS_IMS_P_IMSA_POST_REG : MPSS_IMS_P_DONE;
+		} else if (st->retries < mpss_ims_retry_limit(st)) {
 			st->retries++;
 			st->next_try_ms = now + MPSS_IMS_RETRY_BACKOFF_MS;
 		} else {
-			st->phase = st->imsa_bound ? MPSS_IMS_P_IMSA_POST_REG : MPSS_IMS_P_DONE;
+			st->phase = (!st->skip_imsa && st->imsa_bound) ? MPSS_IMS_P_IMSA_POST_REG : MPSS_IMS_P_DONE;
 		}
 		break;
 	}
@@ -8910,12 +9287,17 @@ struct mpss_m1_summary {
 	uint32_t ssr_max;
 	uint32_t ssr_crashes;
 	uint32_t ssr_restarts;
+	uint32_t ssr_total_restarts;
+	uint32_t ssr_healthy_resets;
 	uint64_t boot_ms;
 	uint64_t up_ms;
 	bool     efs_ready;
 	int32_t  efs_verify_rc;
 	uint32_t proxy_held_mask;
 	bool     handover_seen;
+	bool     proxy_fallback;
+	uint32_t proxy_drop_retries;
+	uint32_t proxy_ce0_brackets;
 	int32_t  dms_op_mode;
 	uint32_t dms_transitions;
 	uint32_t dms_polls;
@@ -8949,6 +9331,10 @@ struct mpss_m1_summary {
 	int32_t  ims_reg_before;
 	int32_t  ims_reg_after;
 	uint8_t  ims_retries;
+	uint8_t  sub1_ims_phase;
+	int8_t   sub1_ims_en_before;
+	int8_t   sub1_ims_en_after;
+	uint8_t  sub1_ims_skipped;
 	char     crash_reason[256];
 };
 
@@ -8963,6 +9349,8 @@ static struct mpss_m1_summary m1_stats = {
 	.ims_volte_after = -1,
 	.ims_reg_before = -1,
 	.ims_reg_after = -1,
+	.sub1_ims_en_before = -1,
+	.sub1_ims_en_after = -1,
 };
 
 static int32_t
@@ -9006,17 +9394,19 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 		}
 	}
 	snprintf(buf, sizeof(buf),
-	    "state=%s keep=%u up_s=%llu ssr(c=%u,r=%u/%u) efs(rdy=%u,vrc=%d) proxy(held=0x%x,ho=%u) "
+	    "state=%s keep=%u up_s=%llu ssr(c=%u,r=%u/%u,tot=%u,hr=%u) efs(rdy=%u,vrc=%d) proxy(held=0x%x,ho=%u,fb=%u,dr=%u,ce0b=%u) "
 	    "dms(op=%d/%s,tr=%u,p=%u,off=0x%x,hwr=%u) "
 	    "tftp(rrq=%u/%u,wrq=%u/%u,err=%u,rej=%u,req=%u,tx=%lluB,rx=%lluB) "
 	    "dhms(u=%llu/%lluK,s=%u,q=%u,a=%u,f=%u) "
 	    "rmtfs(o=%u,a=%u,r=%u/%lluB,w=%u/%lluB,e=%u) "
 	    "ssreq(rx=%u,pr=%u) servreg(reg=%u,i=%u,a=%u,st=0x%x) "
-	    "ims(st=%s,en=%d->%d,v=%d->%d,reg=%d->%d,r=%u) crash=%s",
+	    "ims(st=%s,en=%d->%d,v=%d->%d,reg=%d->%d,r=%u) "
+	    "sub1(st=%s,en=%d->%d,sk=%u) crash=%s",
 	    s.state, s.keep, (unsigned long long)up_s,
-	    s.ssr_crashes, s.ssr_restarts, s.ssr_max,
+	    s.ssr_crashes, s.ssr_restarts, s.ssr_max, s.ssr_total_restarts, s.ssr_healthy_resets,
 	    s.efs_ready ? 1U : 0U, s.efs_verify_rc,
-	    s.proxy_held_mask, s.handover_seen ? 1U : 0U,
+	    s.proxy_held_mask, s.handover_seen ? 1U : 0U, s.proxy_fallback ? 1U : 0U,
+	    s.proxy_drop_retries, s.proxy_ce0_brackets,
 	    s.dms_op_mode, mpss_m1_dms_op_name(s.dms_op_mode), s.dms_transitions, s.dms_polls,
 	    s.dms_offline_reason, s.dms_hw_restricted,
 	    s.tftp.rrq_cnt, s.tftp.rrq_done, s.tftp.wrq_cnt, s.tftp.wrq_done,
@@ -9033,6 +9423,8 @@ sysctl_nx789j_mpss_m1(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	    (int)s.ims_en_before, (int)s.ims_en_after,
 	    (int)s.ims_volte_before, (int)s.ims_volte_after,
 	    s.ims_reg_before, s.ims_reg_after, (unsigned)s.ims_retries,
+	    mpss_ims_phase_name((enum mpss_ims_phase)s.sub1_ims_phase),
+	    (int)s.sub1_ims_en_before, (int)s.sub1_ims_en_after, (unsigned)s.sub1_ims_skipped,
 	    s.crash_reason[0] ? s.crash_reason : "clean");
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
@@ -9311,6 +9703,9 @@ struct mpss_m1_ctx {
 	uint32_t                 imsa_node;
 	uint32_t                 imsa_port;
 	struct mpss_ims_quiesce  ims;
+	struct mpss_ims_quiesce  ims_sub1;
+	struct mpss_proxy_tracker proxy_tr;
+	struct mpss_ssr_tracker  ssr_tr;
 	struct mpss_ipa_smoke_info smoke;
 	struct mpss_m4_wda_fmt   smoke_wda_get_fmt;
 	struct mpss_bb_ready_gate bb_ready_gate;
@@ -9554,12 +9949,6 @@ m1_cb_rmtfs_barrier(__unused void *arg)
 }
 
 /* Per-client RPMh proxy vote helpers (drops ONLY HAKIOS_RPMH_CLIENT_MODEM; shared rails untouched) */
-#define MPSS_PROXY_CX   (1U << 0)
-#define MPSS_PROXY_MSS  (1U << 1)
-#define MPSS_PROXY_MC0  (1U << 2)
-#define MPSS_PROXY_SH0  (1U << 3)
-#define MPSS_PROXY_CE0  (1U << 4)
-
 static uint32_t
 mpss_m1_vote_proxy(void)
 {
@@ -9567,6 +9956,9 @@ mpss_m1_vote_proxy(void)
 	uint32_t acv_on = (1U << 30) | (1U << 29) | (1U << 14) | 1U;
 	/* Re-assert ACV on every boot (dgpu bus level 0 can overwrite shared ACV OFF) */
 	bool acv_ok = hakios_rpmh_write("ACV", acv_on);
+	uint32_t mc_bw = mpss_proxy_bcm_vote_or_fallback(hakios_rpmh_bcm_kbps("MC0", MPSS_PROXY_BOOT_KBPS, 0U));
+	uint32_t sh_bw = mpss_proxy_bcm_vote_or_fallback(hakios_rpmh_bcm_kbps("SH0", MPSS_PROXY_BOOT_KBPS, 0U));
+	uint32_t ce_bw = mpss_proxy_bcm_vote_or_fallback(hakios_rpmh_bcm_kbps("CE0", MPSS_PROXY_BOOT_KBPS, 0U));
 
 	if (hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "cx.lvl", HAKIOS_RPMPD_LEVEL_TURBO)) {
 		held |= MPSS_PROXY_CX;
@@ -9574,48 +9966,96 @@ mpss_m1_vote_proxy(void)
 	if (hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "mss.lvl", HAKIOS_RPMPD_LEVEL_NOM_L1)) {
 		held |= MPSS_PROXY_MSS;
 	}
-	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "MC0", 0x1000U, 0x1000U, true)) {
+	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "MC0", mc_bw, mc_bw, true)) {
 		held |= MPSS_PROXY_MC0;
 	}
-	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "SH0", 0x1000U, 0x1000U, true)) {
+	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "SH0", sh_bw, sh_bw, true)) {
 		held |= MPSS_PROXY_SH0;
 	}
-	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", 0x1000U, 0x1000U, false)) {
+	if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", ce_bw, ce_bw, false)) {
 		held |= MPSS_PROXY_CE0;
 	}
-	say("mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x%x (cx=%u mss=%u MC0=%u SH0=%u CE0=%u ACV=%u)\n",
+	say("mpss-m1:   per-client RPMh proxy voted (MODEM slot): held=0x%x (cx=%u mss=%u MC0=%u(%u) SH0=%u(%u) CE0=%u(%u) ACV=%u)\n",
 	    held, (held & MPSS_PROXY_CX) ? 1U : 0U, (held & MPSS_PROXY_MSS) ? 1U : 0U,
-	    (held & MPSS_PROXY_MC0) ? 1U : 0U, (held & MPSS_PROXY_SH0) ? 1U : 0U,
-	    (held & MPSS_PROXY_CE0) ? 1U : 0U, acv_ok ? 1U : 0U);
+	    (held & MPSS_PROXY_MC0) ? 1U : 0U, mc_bw, (held & MPSS_PROXY_SH0) ? 1U : 0U, sh_bw,
+	    (held & MPSS_PROXY_CE0) ? 1U : 0U, ce_bw, acv_ok ? 1U : 0U);
 	return held;
+}
+
+static bool
+mpss_m1_drop_proxy_bits(uint32_t *held_mask, uint32_t drop_bits, const char *reason, uint32_t *fail_cnt_out)
+{
+	if (held_mask == NULL) {
+		return true;
+	}
+	uint32_t prev = *held_mask & MPSS_PROXY_ALL;
+	uint32_t req = prev & drop_bits;
+	uint32_t ok_bits = 0U, dropped = 0U, failed = 0U;
+
+	if (req == 0U) {
+		return (*held_mask & MPSS_PROXY_ALL) == 0U;
+	}
+	if ((req & MPSS_PROXY_CE0) != 0U &&
+	    hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", 0U, 0U, false)) {
+		ok_bits |= MPSS_PROXY_CE0;
+	}
+	if ((req & MPSS_PROXY_SH0) != 0U &&
+	    hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "SH0", 0U, 0U, true)) {
+		ok_bits |= MPSS_PROXY_SH0;
+	}
+	if ((req & MPSS_PROXY_MC0) != 0U &&
+	    hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "MC0", 0U, 0U, true)) {
+		ok_bits |= MPSS_PROXY_MC0;
+	}
+	if ((req & MPSS_PROXY_MSS) != 0U &&
+	    hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "mss.lvl", HAKIOS_RPMPD_LEVEL_OFF)) {
+		ok_bits |= MPSS_PROXY_MSS;
+	}
+	if ((req & MPSS_PROXY_CX) != 0U &&
+	    hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "cx.lvl", HAKIOS_RPMPD_LEVEL_OFF)) {
+		ok_bits |= MPSS_PROXY_CX;
+	}
+	mpss_proxy_apply_drop_result(held_mask, req, ok_bits, &dropped, &failed);
+	if (failed != 0U && fail_cnt_out != NULL) {
+		(*fail_cnt_out)++;
+	}
+	say("mpss-m1:   per-client RPMh proxy drop (%s, prev=0x%x dropped=0x%x rem=0x%x%s)\n",
+	    reason != NULL ? reason : "stop", prev, dropped, *held_mask,
+	    failed != 0U ? ", retry-pending" : "; shared Wi-Fi/ADSP/GPU rails preserved");
+	return (*held_mask & req) == 0U;
 }
 
 static void
 mpss_m1_drop_proxy(uint32_t *held_mask, const char *reason)
 {
-	uint32_t mask = *held_mask;
-
-	if (mask == 0U) {
+	if (held_mask == NULL || *held_mask == 0U) {
 		return;
 	}
-	if ((mask & MPSS_PROXY_CE0) != 0U) {
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", 0U, 0U, false);
+	(void)mpss_m1_drop_proxy_bits(held_mask, *held_mask, reason, NULL);
+}
+
+/* Upstream Linux qcom_q6v5_pas.c (sm8750 decrypt_shutdown=true): bracket PAS_SHUTDOWN with crypto_ddr (CE0) */
+static bool
+mpss_m1_ce0_bracket(bool enable, uint32_t *held_mask)
+{
+	if (held_mask == NULL) {
+		return false;
 	}
-	if ((mask & MPSS_PROXY_SH0) != 0U) {
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "SH0", 0U, 0U, false);
+	if (enable) {
+		if ((*held_mask & MPSS_PROXY_CE0) != 0U) {
+			return false;
+		}
+		uint32_t ce_bw = mpss_proxy_bcm_vote_or_fallback(hakios_rpmh_bcm_kbps("CE0", MPSS_PROXY_BOOT_KBPS, 0U));
+		if (hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "CE0", ce_bw, ce_bw, false)) {
+			*held_mask |= MPSS_PROXY_CE0;
+			return true;
+		}
+		return false;
 	}
-	if ((mask & MPSS_PROXY_MC0) != 0U) {
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_MODEM, "MC0", 0U, 0U, false);
+	if ((*held_mask & MPSS_PROXY_CE0) != 0U) {
+		(void)mpss_m1_drop_proxy_bits(held_mask, MPSS_PROXY_CE0, "post-pas-shutdown", NULL);
 	}
-	if ((mask & MPSS_PROXY_MSS) != 0U) {
-		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "mss.lvl", HAKIOS_RPMPD_LEVEL_OFF);
-	}
-	if ((mask & MPSS_PROXY_CX) != 0U) {
-		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_MODEM, "cx.lvl", HAKIOS_RPMPD_LEVEL_OFF);
-	}
-	*held_mask = 0U;
-	say("mpss-m1:   per-client RPMh proxy dropped (%s, prev=0x%x; shared Wi-Fi/ADSP/GPU rails preserved)\n",
-	    reason != NULL ? reason : "stop", mask);
+	return true;
 }
 
 /* Announce all M1 APPS-side QRTR servers: pd-mapper(64), rmtfs(14), dhms(52), ssreq(53), tftp(4096 x 16) */
@@ -11131,11 +11571,19 @@ mpss_m4_smoke_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	}
 }
 
-/* ---- P0-2 Tier 1: Zero-EFS Modem IMS Quiesce runtime driver (IMSS svc=18 + IMSA svc=33) ---- */
+/* ---- P0-2 Tier 1: Zero-EFS Modem IMS Quiesce runtime driver (IMSS svc=18 + IMSA svc=33, SUB 0 -> SUB 1) ---- */
 
 static void
 mpss_ims_log_done(const struct mpss_ims_quiesce *st, const char *reason)
 {
+	if (st->sub_type != QMI_IMS_SUB_PRIMARY) {
+		say("mpss-ims[sub%u]: done (%s: ims_en %d->%d volte %d->%d skipped=%u retries=%u)\n",
+		    st->sub_type, reason != NULL ? reason : "ok",
+		    (int)st->imss_before.ims_en, (int)st->imss_after.ims_en,
+		    (int)st->imss_before.volte, (int)st->imss_after.volte,
+		    st->skipped_unavail ? 1U : 0U, (unsigned)st->retries);
+		return;
+	}
 	say("mpss-ims:  done (%s: ims_en %d->%d volte %d->%d reg %d->%d retries=%u)\n",
 	    reason != NULL ? reason : "ok",
 	    (int)st->imss_before.ims_en, (int)st->imss_after.ims_en,
@@ -11145,7 +11593,7 @@ mpss_ims_log_done(const struct mpss_ims_quiesce *st, const char *reason)
 }
 
 static void
-mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
+mpss_ims_quiesce_step_one(struct mpss_m1_ctx *ctx, struct mpss_ims_quiesce *st, uint64_t now)
 {
 	uint8_t pkt[24];
 	uint32_t plen = 7U;
@@ -11153,30 +11601,32 @@ mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	uint32_t dnode = ctx->imss_node;
 	uint32_t dport = ctx->imss_port;
 	uint16_t msg_id = 0U;
-	enum mpss_ims_phase prev_phase = ctx->ims.phase;
-	enum mpss_ims_action act = mpss_ims_quiesce_eval(&ctx->ims, ctx->ims_quiesce_en,
+	enum mpss_ims_phase prev_phase = st->phase;
+	enum mpss_ims_action act = mpss_ims_quiesce_eval(st, ctx->ims_quiesce_en,
 	    ctx->imss_found, ctx->imsa_found, now);
 
 	if (act == MPSS_IMS_ACT_NONE) {
 		return;
 	}
 	if (act == MPSS_IMS_ACT_TIMEOUT_RETRY) {
-		say("mpss-ims:  step=%s timeout -> retry #%u in %llu ms\n",
-		    mpss_ims_phase_name(prev_phase), (unsigned)ctx->ims.retries,
+		say("mpss-ims%s:  step=%s timeout -> retry #%u in %llu ms\n",
+		    st->sub_type == QMI_IMS_SUB_PRIMARY ? "" : "[sub1]",
+		    mpss_ims_phase_name(prev_phase), (unsigned)st->retries,
 		    (unsigned long long)MPSS_IMS_RETRY_BACKOFF_MS);
 		return;
 	}
 	if (act == MPSS_IMS_ACT_DONE_SKIPPED) {
-		mpss_ims_log_done(&ctx->ims, "already_disabled");
+		mpss_ims_log_done(st, st->skipped_unavail ? "sub_unavail" : "already_disabled");
 		return;
 	}
 	if (act == MPSS_IMS_ACT_DONE_OK) {
-		mpss_ims_log_done(&ctx->ims, "quiesced");
+		mpss_ims_log_done(st, "quiesced");
 		return;
 	}
 	if (act == MPSS_IMS_ACT_GIVE_UP) {
-		say("mpss-ims:  give_up at step=%s after %u retries (non-fatal)\n",
-		    mpss_ims_phase_name(prev_phase), (unsigned)ctx->ims.retries);
+		say("mpss-ims%s:  give_up at step=%s after %u retries (non-fatal)\n",
+		    st->sub_type == QMI_IMS_SUB_PRIMARY ? "" : "[sub1]",
+		    mpss_ims_phase_name(prev_phase), (unsigned)st->retries);
 		return;
 	}
 
@@ -11184,8 +11634,8 @@ mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	switch (act) {
 	case MPSS_IMS_ACT_IMSS_BIND:
 		msg_id = QMI_IMSS_BIND_SUB;
-		if (!mpss_ims_encode_imss_bind(QMI_IMS_SUB_PRIMARY, pkt, (uint32_t)sizeof(pkt), &plen)) {
-			mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+		if (!mpss_ims_encode_imss_bind(st->sub_type, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_ims_quiesce_on_tx_err(st, now);
 			return;
 		}
 		break;
@@ -11197,7 +11647,7 @@ mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	case MPSS_IMS_ACT_IMSS_SET:
 		msg_id = QMI_IMSS_SET_SVC_ENABLE;
 		if (!mpss_ims_encode_imss_set_disable_keep_volte(pkt, (uint32_t)sizeof(pkt), &plen)) {
-			mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+			mpss_ims_quiesce_on_tx_err(st, now);
 			return;
 		}
 		break;
@@ -11206,8 +11656,8 @@ mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
 		dnode = ctx->imsa_node;
 		dport = ctx->imsa_port;
 		msg_id = QMI_IMSA_BIND_SUB;
-		if (!mpss_ims_encode_imsa_bind(QMI_IMS_SUB_PRIMARY, pkt, (uint32_t)sizeof(pkt), &plen)) {
-			mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+		if (!mpss_ims_encode_imsa_bind(st->sub_type, pkt, (uint32_t)sizeof(pkt), &plen)) {
+			mpss_ims_quiesce_on_tx_err(st, now);
 			return;
 		}
 		break;
@@ -11232,18 +11682,33 @@ mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
 	}
 
 	int rc = m1_send_qmi(m1_cb_qmi_tx, ctx, lport, dnode, dport, QMI_FLAG_REQ,
-	    ctx->ims.pending_txn, msg_id, pkt, plen);
+	    st->pending_txn, msg_id, pkt, plen);
 	if (rc != 0) {
-		say("mpss-ims:  tx err step=%s msg=0x%04x rc=%d\n",
-		    mpss_ims_phase_name(ctx->ims.phase), (unsigned)msg_id, rc);
-		mpss_ims_quiesce_on_tx_err(&ctx->ims, now);
+		say("mpss-ims%s:  tx err step=%s msg=0x%04x rc=%d\n",
+		    st->sub_type == QMI_IMS_SUB_PRIMARY ? "" : "[sub1]",
+		    mpss_ims_phase_name(st->phase), (unsigned)msg_id, rc);
+		mpss_ims_quiesce_on_tx_err(st, now);
 	}
+}
+
+static void
+mpss_ims_quiesce_step(struct mpss_m1_ctx *ctx, uint64_t now)
+{
+	if (!mpss_ims_sub1_should_start(&ctx->ims)) {
+		mpss_ims_quiesce_step_one(ctx, &ctx->ims, now);
+		return;
+	}
+	/* Sequential SUB 1 (SECONDARY) quiesce shares QRTR_LOCAL_PORT_IMSS with zero extra client slot */
+	mpss_ims_quiesce_step_one(ctx, &ctx->ims_sub1, now);
 }
 
 static void
 mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uint32_t src_port,
     uint8_t flags, uint16_t txn, uint16_t msg_id, const uint8_t *tlvs, uint32_t tlv_len, uint64_t now)
 {
+	struct mpss_ims_quiesce *st = ctx->ims_sub1.inflight ? &ctx->ims_sub1 : &ctx->ims;
+	const char *sub_tag = (st->sub_type == QMI_IMS_SUB_PRIMARY) ? "" : "[sub1]";
+
 	if (!is_imsa) {
 		if (!ctx->imss_found || src_node != ctx->imss_node || src_port != ctx->imss_port) {
 			return;
@@ -11251,10 +11716,10 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 		if (flags == QMI_FLAG_IND && msg_id == QMI_IMSS_SVC_ENABLE_IND) {
 			struct mpss_imss_svc_info ind;
 			if (mpss_ims_parse_imss_ind(tlvs, tlv_len, &ind)) {
-				ctx->ims.ind_cnt++;
-				if (ctx->ims.ind_cnt <= 8U) {
-					say("mpss-ims:  imss ind(0x0091 #%u) volte=%d ims_en=%d\n",
-					    ctx->ims.ind_cnt, (int)ind.volte, (int)ind.ims_en);
+				st->ind_cnt++;
+				if (st->ind_cnt <= 8U) {
+					say("mpss-ims%s:  imss ind(0x0091 #%u) volte=%d ims_en=%d\n",
+					    sub_tag, st->ind_cnt, (int)ind.volte, (int)ind.ims_en);
 				}
 			}
 			return;
@@ -11268,68 +11733,71 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 		return;
 	}
 
-	enum mpss_ims_phase prev_phase = ctx->ims.phase;
+	enum mpss_ims_phase prev_phase = st->phase;
 	bool parsed = false;
 	uint16_t res = 1U, err = 0U;
 	int32_t serr = -1;
-	if (!mpss_ims_quiesce_on_rsp(&ctx->ims, is_imsa, txn, msg_id, tlvs, tlv_len, now,
+	if (!mpss_ims_quiesce_on_rsp(st, is_imsa, txn, msg_id, tlvs, tlv_len, now,
 	    &parsed, &res, &err, &serr)) {
 		return;
 	}
 
 	switch (prev_phase) {
 	case MPSS_IMS_P_IMSS_BIND:
-		say("mpss-ims:  imss bind(sub=0) %s (res=%u err=%u serr=%d)\n",
-		    ctx->ims.imss_bound ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr);
+		say("mpss-ims%s:  imss bind(sub=%u) %s (res=%u err=%u serr=%d)\n",
+		    sub_tag, st->sub_type,
+		    st->imss_bound ? "OK" : (st->skipped_unavail ? "SKIP" : "ERR"),
+		    (unsigned)res, (unsigned)err, serr);
 		break;
 	case MPSS_IMS_P_IMSS_PRE_GET:
-		say("mpss-ims:  imss get(before) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
-		    (unsigned)ctx->ims.imss_before.res, (unsigned)ctx->ims.imss_before.err,
-		    ctx->ims.imss_before.settings_err, (int)ctx->ims.imss_before.volte,
-		    (int)ctx->ims.imss_before.ims_en, (int)ctx->ims.imss_before.vt,
-		    (int)ctx->ims.imss_before.wfc, (int)ctx->ims.imss_before.sms);
+		say("mpss-ims%s:  imss get(before) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
+		    sub_tag, (unsigned)st->imss_before.res, (unsigned)st->imss_before.err,
+		    st->imss_before.settings_err, (int)st->imss_before.volte,
+		    (int)st->imss_before.ims_en, (int)st->imss_before.vt,
+		    (int)st->imss_before.wfc, (int)st->imss_before.sms);
 		break;
 	case MPSS_IMS_P_IMSA_BIND:
-		say("mpss-ims:  imsa bind(sub=0) %s (res=%u err=%u)\n",
-		    ctx->ims.imsa_bound ? "OK" : "SKIP", (unsigned)res, (unsigned)err);
+		say("mpss-ims%s:  imsa bind(sub=%u) %s (res=%u err=%u)\n",
+		    sub_tag, st->sub_type, st->imsa_bound ? "OK" : "SKIP", (unsigned)res, (unsigned)err);
 		break;
 	case MPSS_IMS_P_IMSA_PRE_SVC:
-		say("mpss-ims:  imsa(before) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
-		    ctx->ims.imsa_before.reg_state, ctx->ims.imsa_before.reg_tech,
-		    (unsigned)ctx->ims.imsa_before.reg_err_code,
-		    ctx->ims.imsa_before.voice_st, ctx->ims.imsa_before.voice_tech,
-		    ctx->ims.imsa_before.sms_st, ctx->ims.imsa_before.sms_tech,
-		    ctx->ims.imsa_before.vt_st);
+		say("mpss-ims%s:  imsa(before) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
+		    sub_tag, st->imsa_before.reg_state, st->imsa_before.reg_tech,
+		    (unsigned)st->imsa_before.reg_err_code,
+		    st->imsa_before.voice_st, st->imsa_before.voice_tech,
+		    st->imsa_before.sms_st, st->imsa_before.sms_tech,
+		    st->imsa_before.vt_st);
 		break;
 	case MPSS_IMS_P_IMSS_SET:
-		say("mpss-ims:  imss set(0x008F volte=1 ims_en=0) %s (res=%u err=%u serr=%d)\n",
-		    ctx->ims.set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr);
+		say("mpss-ims%s:  imss set(0x008F volte=1 ims_en=0) %s (res=%u err=%u serr=%d)\n",
+		    sub_tag, st->set_done ? "OK" : "ERR", (unsigned)res, (unsigned)err, serr);
 		break;
 	case MPSS_IMS_P_IMSS_POST_GET:
-		say("mpss-ims:  imss get(after) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
-		    (unsigned)ctx->ims.imss_after.res, (unsigned)ctx->ims.imss_after.err,
-		    ctx->ims.imss_after.settings_err, (int)ctx->ims.imss_after.volte,
-		    (int)ctx->ims.imss_after.ims_en, (int)ctx->ims.imss_after.vt,
-		    (int)ctx->ims.imss_after.wfc, (int)ctx->ims.imss_after.sms);
+		say("mpss-ims%s:  imss get(after) res=%u err=%u serr=%d volte=%d ims_en=%d vt=%d wfc=%d sms=%d\n",
+		    sub_tag, (unsigned)st->imss_after.res, (unsigned)st->imss_after.err,
+		    st->imss_after.settings_err, (int)st->imss_after.volte,
+		    (int)st->imss_after.ims_en, (int)st->imss_after.vt,
+		    (int)st->imss_after.wfc, (int)st->imss_after.sms);
 		break;
 	case MPSS_IMS_P_IMSA_POST_SVC:
-		say("mpss-ims:  imsa(after) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
-		    ctx->ims.imsa_after.reg_state, ctx->ims.imsa_after.reg_tech,
-		    (unsigned)ctx->ims.imsa_after.reg_err_code,
-		    ctx->ims.imsa_after.voice_st, ctx->ims.imsa_after.voice_tech,
-		    ctx->ims.imsa_after.sms_st, ctx->ims.imsa_after.sms_tech,
-		    ctx->ims.imsa_after.vt_st);
+		say("mpss-ims%s:  imsa(after) reg=%d tech=%d errc=%u svc(v=%d/t=%d sms=%d/t=%d vt=%d)\n",
+		    sub_tag, st->imsa_after.reg_state, st->imsa_after.reg_tech,
+		    (unsigned)st->imsa_after.reg_err_code,
+		    st->imsa_after.voice_st, st->imsa_after.voice_tech,
+		    st->imsa_after.sms_st, st->imsa_after.sms_tech,
+		    st->imsa_after.vt_st);
 		break;
 	default:
 		(void)parsed;
 		break;
 	}
 
-	if (prev_phase != MPSS_IMS_P_DONE && ctx->ims.phase == MPSS_IMS_P_DONE) {
-		mpss_ims_log_done(&ctx->ims, ctx->ims.set_done ? "quiesced" : "already_disabled");
-	} else if (prev_phase != MPSS_IMS_P_FAILED && ctx->ims.phase == MPSS_IMS_P_FAILED) {
-		say("mpss-ims:  give_up at step=%s after %u retries (non-fatal)\n",
-		    mpss_ims_phase_name(prev_phase), (unsigned)ctx->ims.retries);
+	if (prev_phase != MPSS_IMS_P_DONE && st->phase == MPSS_IMS_P_DONE) {
+		mpss_ims_log_done(st, st->set_done ? "quiesced" :
+		    (st->skipped_unavail ? "sub_unavail" : "already_disabled"));
+	} else if (prev_phase != MPSS_IMS_P_FAILED && st->phase == MPSS_IMS_P_FAILED) {
+		say("mpss-ims%s:  give_up at step=%s after %u retries (non-fatal)\n",
+		    sub_tag, mpss_ims_phase_name(prev_phase), (unsigned)st->retries);
 	}
 }
 
@@ -11623,6 +12091,15 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		m1_stats.ims_reg_before = ctx->ims.imsa_before.reg_state;
 		m1_stats.ims_reg_after = ctx->ims.imsa_after.reg_state;
 		m1_stats.ims_retries = ctx->ims.retries;
+		m1_stats.sub1_ims_phase = (uint8_t)ctx->ims_sub1.phase;
+		m1_stats.sub1_ims_en_before = ctx->ims_sub1.imss_before.ims_en;
+		m1_stats.sub1_ims_en_after = ctx->ims_sub1.imss_after.ims_en;
+		m1_stats.sub1_ims_skipped = ctx->ims_sub1.skipped_unavail ? 1U : 0U;
+		m1_stats.ssr_total_restarts = ctx->ssr_tr.total_restarts;
+		m1_stats.ssr_healthy_resets = ctx->ssr_tr.healthy_resets;
+		m1_stats.proxy_fallback = ctx->proxy_tr.fallback_dropped;
+		m1_stats.proxy_drop_retries = ctx->proxy_tr.drop_retries;
+		m1_stats.proxy_ce0_brackets = ctx->proxy_tr.ce0_shutdown_brackets;
 
 		/* Mirror key counters into hw.nx789j_mpss_stats and hw.nx789j_mpss_m2 */
 		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
@@ -11736,9 +12213,6 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	bool adsp_ssctl_used = false;
 	uint32_t smp2p_out_off = 0U;
 	bool smp2p_agreed = false, smp2p_racks = false, smp2p_acked = false;
-	uint32_t ssr_crashes = 0U, ssr_restarts = 0U;
-	uint32_t proxy_held = 0U;
-	bool handover_seen = false;
 	uint64_t t_m1_start = now_ms();
 	int32_t last_ready_ms = -1;
 	bool last_fatal = false;
@@ -11971,6 +12445,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		    ctx->rmtfs_bounce, (uint32_t)sizeof(ctx->rmtfs_bounce));
 		mpss_m1_ssreq_init(&ctx->ssreq, m1_cb_qmi_tx, m1_cb_log, ctx);
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
+		mpss_ssr_tracker_reset(&ctx->ssr_tr);
 	}
 	if (bb_bridge) {
 		(void)hakios_bb_bridge_start();
@@ -12023,13 +12498,13 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		bool fatal = false, crashed = false, ssreq_restart = false, ssctl_acked = false;
 		bool wait_restart_toggle = false, prev_rdone = false, wait_ipa_stale = false;
 		uint32_t prev_ipa_val = 0U;
-		uint64_t t_boot = 0ULL;
+		uint64_t t_boot = 0ULL, t_sess_start = 0ULL;
 
 		if (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U) {
 			break;
 		}
 		crash_buf[0] = '\0';
-		handover_seen = false;
+		mpss_proxy_tracker_begin_attempt(&ctx->proxy_tr);
 		io_zero_wcomb(rmtfs_map.va, (size_t)MPSS_RMTFS_MEM_SIZE);
 		dsb_sy();
 
@@ -12085,6 +12560,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->imss_found = false;
 		ctx->imsa_found = false;
 		mpss_ims_quiesce_reset(&ctx->ims);
+		mpss_ims_quiesce_reset_sub(&ctx->ims_sub1, QMI_IMS_SUB_SECONDARY);
 		memset(&ctx->smoke_wda_get_fmt, 0, sizeof(ctx->smoke_wda_get_fmt));
 		memset(&ctx->bb_ready_gate, 0, sizeof(ctx->bb_ready_gate));
 		ctx->bb_ssr_online_sent = false;
@@ -12117,8 +12593,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			}
 		}
 
-		/* Vote MPSS's own per-client RPMh proxy votes + AOP load_state=on */
-		proxy_held = mpss_m1_vote_proxy();
+		/* Vote MPSS's own per-client RPMh proxy votes + AOP load_state=on (OR preserves any prior residual bit) */
+		ctx->proxy_tr.held_mask |= mpss_m1_vote_proxy();
 		aop_on = hakios_aop_send("{class: image, res: load_state, name: modem, val: on}");
 		say("mpss-m1:   boot #%u: AOP load_state=on=%s\n", attempt, aop_on ? "OK" : "FAIL");
 
@@ -12328,15 +12804,21 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				goto attempt_teardown;
 			}
 			if ((cur_state & SMP2P_BIT_READY) != 0U) {
-				ready_ms = (int32_t)(now_ms() - t_boot);
+				uint64_t t_rdy = now_ms();
+				ready_ms = (int32_t)(t_rdy - t_boot);
 				last_ready_ms = ready_ms;
 				/* Immediately hand IPCC client 2 draining to redwood_adsp.c doorbells() */
 				hakios_mpss_state = 1;
 				say("mpss-m1:   boot #%u MPSS READY in %d ms (hakios_mpss_state=1)\n", attempt, ready_ms);
 				mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_POWERUP, true, 50U, &adsp_ssctl_used);
-				if ((cur_state & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
-					handover_seen = true;
-					mpss_m1_drop_proxy(&proxy_held, "handover");
+				enum mpss_proxy_action pact = mpss_proxy_handover_eval(&ctx->proxy_tr,
+				    cur_state, true, false, t_rdy);
+				if (pact == MPSS_PROXY_ACT_DROP_ALL_HANDOVER) {
+					(void)mpss_m1_drop_proxy_bits(&ctx->proxy_tr.held_mask,
+					    MPSS_PROXY_ALL, "handover", &ctx->proxy_tr.drop_failures);
+				} else if (pact == MPSS_PROXY_ACT_DROP_CE0_POST_AUTH) {
+					(void)mpss_m1_drop_proxy_bits(&ctx->proxy_tr.held_mask,
+					    MPSS_PROXY_CE0, "post-auth-ce0", &ctx->proxy_tr.drop_failures);
 				}
 				break;
 			}
@@ -12409,6 +12891,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 
 			/* ---- Resident service event loop (no 15/20 s hard timeout when mpss_keep=1) ---- */
 			uint64_t t_sess = now_ms(), t_open = 0ULL;
+			t_sess_start = t_sess;
 			uint64_t t_last_smp2p = t_sess, t_last_hb = t_sess, t_last_sync = t_sess;
 			uint64_t bounded_deadline = (keep == 0U) ? (t_sess + (uint64_t)timeout_s * 1000ULL) : 0ULL;
 			struct mpss_m1_idle_state idle_st;
@@ -12421,8 +12904,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			mpss_ipa_pm_reset(&ctx->ipa_pm, t_sess);
 			__atomic_store_n(&mpss_m1_wake_pending, 0U, __ATOMIC_RELEASE);
 
-			mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ssr_crashes, ssr_restarts,
-			    t_m1_start, 0ULL, efs_ready, proxy_held, handover_seen, ready_ms, false, "");
+			mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ctx->ssr_tr.total_crashes,
+			    ctx->ssr_tr.window_restarts, t_m1_start, 0ULL, efs_ready,
+			    ctx->proxy_tr.held_mask, ctx->proxy_tr.handover_seen, ready_ms, false, "");
 
 			while (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U && !glp->broken) {
 				uint64_t now = now_ms();
@@ -12533,11 +13017,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					bool ipa_dpm_ok = mpss_m4_ipa_is_data_ready(ctx) && ctx->dpm_opened;
 					bool ssr_online_hold = false;
 
-					if (ssr_restarts > 0U) {
+					if (ctx->ssr_tr.total_restarts > 0U) {
 						bool efs_ok = ctx->efs_ready && hakios_bb_efs_ready();
 						bool want_online = hakios_bb_bridge_want_online_after_ssr();
 						enum mpss_bb_ssr_online_action sact = mpss_bb_ssr_dms_online_eval(
-						    true, ssr_restarts, qmip->dms_found, core_ok,
+						    true, ctx->ssr_tr.total_restarts, qmip->dms_found, core_ok,
 						    ctx->ipa_enabled, ipa_dpm_ok, efs_ok, want_online,
 						    ctx->bb_ssr_online_sent, ctx->bb_ssr_online_done,
 						    ctx->bb_ssr_online_sent_ms, now);
@@ -12719,9 +13203,20 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 								}
 								break;
 							}
-							if ((sv & SMP2P_BIT_HANDOVER) != 0U && proxy_held != 0U) {
-								handover_seen = true;
-								mpss_m1_drop_proxy(&proxy_held, "handover");
+							if (ctx->proxy_tr.held_mask != 0U) {
+								enum mpss_proxy_action pact = mpss_proxy_handover_eval(
+								    &ctx->proxy_tr, sv, true, glp->open, now);
+								if (pact == MPSS_PROXY_ACT_DROP_ALL_HANDOVER) {
+									(void)mpss_m1_drop_proxy_bits(&ctx->proxy_tr.held_mask,
+									    MPSS_PROXY_ALL, "handover", &ctx->proxy_tr.drop_failures);
+								} else if (pact == MPSS_PROXY_ACT_DROP_CE0_POST_AUTH) {
+									(void)mpss_m1_drop_proxy_bits(&ctx->proxy_tr.held_mask,
+									    MPSS_PROXY_CE0, "post-auth-ce0", &ctx->proxy_tr.drop_failures);
+								} else if (pact == MPSS_PROXY_ACT_DROP_ALL_FALLBACK) {
+									(void)mpss_m1_drop_proxy_bits(&ctx->proxy_tr.held_mask,
+									    MPSS_PROXY_ALL, "handover-timeout-fallback",
+									    &ctx->proxy_tr.drop_failures);
+								}
 							}
 						}
 					}
@@ -12730,8 +13225,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Sync live sysctl every 1 s; print concise heartbeat every 30 s */
 				if (now - t_last_sync >= 1000ULL) {
 					t_last_sync = now;
-					mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ssr_crashes, ssr_restarts,
-					    t_m1_start, 0ULL, efs_ready, proxy_held, handover_seen, ready_ms, fatal, crash_buf);
+					mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ctx->ssr_tr.total_crashes,
+					    ctx->ssr_tr.window_restarts, t_m1_start, 0ULL, efs_ready,
+					    ctx->proxy_tr.held_mask, ctx->proxy_tr.handover_seen, ready_ms, fatal, crash_buf);
 				}
 				if (now - t_last_hb >= 30000ULL) {
 					t_last_hb = now;
@@ -12904,8 +13400,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			gl_cleanup(glp);
 		}
 
-		/* Fallback SMP2P stop when orderly shutdown did not receive SSCTL ACK */
-		if (ready_ms >= 0 && !fatal && !crashed && !ssctl_acked && smp2p_out_off != 0U) {
+		/* Fallback SMP2P stop when orderly shutdown or host-side GLINK fault occurred without FATAL */
+		if (mpss_ssr_should_try_smp2p_stop(ready_ms, fatal, crashed, ctx->gl.broken, ssctl_acked) &&
+		    smp2p_out_off != 0U) {
 			uint32_t val_off = smp2p_out_off + SMP2P_OFF_VALUE(0);
 			uint32_t prev_v = smem_rd32((const volatile uint8_t *)smem_va, smem_sz, val_off);
 			smem_wr32((volatile uint8_t *)smem_va, smem_sz, val_off, prev_v | SMP2P_BIT_STOP_REQ);
@@ -12918,8 +13415,15 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				    smem_peek_ro((const volatile uint8_t *)smem_va, smem_sz, smp2p_in_off, &in_w, sizeof(in_w)) &&
 				    in_w.magic == SMP2P_MAGIC) {
 					int e = smp2p_find_entry(&in_w, "slave-kernel");
-					if (e >= 0 && (in_w.entry[e].value & (SMP2P_BIT_STOP_ACK | SMP2P_BIT_SHUTDOWN_ACK)) != 0U) {
-						break;
+					if (e >= 0) {
+						uint32_t sv = in_w.entry[e].value;
+						if ((sv & SMP2P_BIT_FATAL) != 0U) {
+							fatal = true;
+							break;
+						}
+						if ((sv & (SMP2P_BIT_STOP_ACK | SMP2P_BIT_SHUTDOWN_ACK)) != 0U) {
+							break;
+						}
 					}
 				}
 				sleep_ms(10);
@@ -12963,7 +13467,12 @@ attempt_teardown:
 		if (mod_loaded) {
 			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, true, 150U, &adsp_ssctl_used);
 		}
+		bool ce0_bracketed = false;
 		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) != 0U) {
+			if (mod_loaded && mpss_m1_ce0_bracket(true, &ctx->proxy_tr.held_mask)) {
+				ce0_bracketed = true;
+				ctx->proxy_tr.ce0_shutdown_brackets++;
+			}
 			shut_core = mpss_pas_shutdown_one("modem", MPSS_PAS_CORE, MPSS_PAS_ACTIVE_CORE,
 			    mod_loaded, &shut_retries);
 		}
@@ -12971,7 +13480,13 @@ attempt_teardown:
 			shut_dtb = mpss_pas_shutdown_one("modem_dtb", MPSS_PAS_DTB, MPSS_PAS_ACTIVE_DTB,
 			    false, NULL);
 		}
-		if (shut_core == 0) {
+		if (ce0_bracketed) {
+			(void)mpss_m1_ce0_bracket(false, &ctx->proxy_tr.held_mask);
+		}
+		bool pas_core_dtb_clear = ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) &
+		    (MPSS_PAS_ACTIVE_CORE | MPSS_PAS_ACTIVE_DTB)) == 0U);
+		if (shut_core == 0 &&
+		    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) == 0U) {
 			/* Zero GLINK SMEM descriptor while MPSS is 100% stopped so next boot starts clean */
 			uint32_t gdesc_sz = 0U;
 			uint32_t gdesc_off = mpss_smem_find_item((const volatile uint8_t *)smem_va, smem_sz,
@@ -12996,15 +13511,13 @@ attempt_teardown:
 		}
 		/* Stock qcom_q6v5_pas.ko adsp_stop(): unassign & zero exclusive DSM1/DSM2 (MSS_MSA -> HLOS) */
 		bool dsm_unassigned_ok = true;
-		if (dsm_assigned && shut_core == 0 && shut_dtb == 0 &&
-		    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) &
-		        (MPSS_PAS_ACTIVE_CORE | MPSS_PAS_ACTIVE_DTB)) == 0U) {
+		if (dsm_assigned && shut_core == 0 && shut_dtb == 0 && pas_core_dtb_clear) {
 			dsm_unassigned_ok = mpss_dsm_unassign_to_hlos(stage_base, true);
 			if (dsm_unassigned_ok) {
 				dsm_assigned = false;
 			}
 		}
-		mpss_m1_drop_proxy(&proxy_held, (crashed || fatal) ? "crash-teardown" : "shutdown");
+		mpss_m1_drop_proxy(&ctx->proxy_tr.held_mask, (crashed || fatal) ? "crash-teardown" : "shutdown");
 
 		/* Disable IPCC client 2 signals and let redwood_adsp.c drain any final doorbell */
 		wr32(ipcc_va + IPCC_REG_DISABLE, (IPCC_CLIENT_MPSS << 16) | IPCC_SIG_SMP2P);
@@ -13014,7 +13527,9 @@ attempt_teardown:
 		hakios_mpss_state = -1;
 
 		/* Bust TCSR SMEM hwspinlock #3 ONLY after MPSS is stopped if crashed MPSS still held it */
-		if (shut_core == 0 && tcsr_va != 0) {
+		if (shut_core == 0 &&
+		    (__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) == 0U &&
+		    tcsr_va != 0) {
 			lck_mtx_lock(&redwood_smem_alloc_lock);
 			uint32_t owner = rd32(tcsr_va);
 			if (owner == NX_TCSR_LOCK_OWNER_MPSS) {
@@ -13025,8 +13540,8 @@ attempt_teardown:
 			lck_mtx_unlock(&redwood_smem_alloc_lock);
 		}
 
-		/* Return all DHMS memshare slabs to HLOS once MPSS is cleanly stopped */
-		if (shut_core == 0 || !mod_loaded) {
+		/* Return all DHMS memshare slabs to HLOS ONLY once MPSS PAS core is 100% stopped */
+		if ((__atomic_load_n(&mpss_pas_active_mask, __ATOMIC_ACQUIRE) & MPSS_PAS_ACTIVE_CORE) == 0U) {
 			uint32_t rel = mpss_m1_dhms_release_all(&ctx->dhms, true);
 			if (rel > 0U) {
 				say("mpss-m1:   dhms returned %u slab(s) to HLOS\n", rel);
@@ -13037,20 +13552,27 @@ attempt_teardown:
 			if (ctx->bb_bridge_active) {
 				hakios_bb_bridge_ssr_notify();
 			}
-			ssr_crashes++;
-			bool can_restart = (ready_ms >= 0) && (shut_core == 0) && (shut_dtb == 0) &&
-			    dsm_unassigned_ok &&
-			    (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) == 0U) &&
-			    (ssr_restarts < ssr_max);
-			say("mpss-m1:   SSR %s #%u handled (ready_ms=%d ssctl=%u shut=%d/%d restarts=%u/%u -> %s)\n",
+			uint64_t t_td = now_ms();
+			uint64_t sess_uptime_ms = (t_sess_start != 0ULL && t_td >= t_sess_start) ?
+			    (t_td - t_sess_start) : 0ULL;
+			uint32_t backoff_ms = 0U;
+			enum mpss_ssr_deny_reason deny_reason = MPSS_SSR_ALLOW;
+			bool stop_req = (__atomic_load_n(&mpss_m1_stop_req, __ATOMIC_ACQUIRE) != 0U);
+			bool can_restart = mpss_ssr_policy_eval(&ctx->ssr_tr, crashed, fatal, ssreq_restart,
+			    ready_ms, sess_uptime_ms, shut_core, shut_dtb, !pas_core_dtb_clear,
+			    dsm_unassigned_ok, stop_req, ssr_max, &backoff_ms, &deny_reason);
+			say("mpss-m1:   SSR %s #%u handled (ready_ms=%d up_s=%llu ssctl=%u shut=%d/%d win=%u/%u tot=%u hr=%u backoff=%ums -> %s)\n",
 			    (ssreq_restart && !crashed && !fatal) ? "ssreq" : "crash",
-			    ssr_crashes, ready_ms, ssctl_acked ? 1U : 0U, shut_core, shut_dtb,
-			    ssr_restarts, ssr_max, can_restart ? "restarting" : "halted");
+			    (ssreq_restart && !crashed && !fatal) ? ctx->ssr_tr.ssreq_restarts : ctx->ssr_tr.total_crashes,
+			    ready_ms, (unsigned long long)(sess_uptime_ms / 1000ULL),
+			    ssctl_acked ? 1U : 0U, shut_core, shut_dtb,
+			    ctx->ssr_tr.window_restarts, ssr_max, ctx->ssr_tr.total_restarts,
+			    ctx->ssr_tr.healthy_resets, backoff_ms, mpss_ssr_deny_name(deny_reason));
 			if (can_restart) {
-				ssr_restarts++;
-				mpss_m1_sync_stats(ctx, "ssr_restarting", keep, ssr_max, ssr_crashes, ssr_restarts,
-				    t_m1_start, 0ULL, efs_ready, 0U, false, ready_ms, fatal, crash_buf);
-				sleep_ms(500);
+				mpss_m1_sync_stats(ctx, "ssr_restarting", keep, ssr_max, ctx->ssr_tr.total_crashes,
+				    ctx->ssr_tr.window_restarts, t_m1_start, 0ULL, efs_ready,
+				    ctx->proxy_tr.held_mask, false, ready_ms, fatal, crash_buf);
+				(void)mpss_m1_wait_ms_leeway(backoff_ms, 0U);
 				continue;
 			}
 		}
@@ -13058,6 +13580,9 @@ attempt_teardown:
 	}
 
 final_cleanup:
+	if (ctx != NULL && ctx->proxy_tr.held_mask != 0U) {
+		mpss_m1_drop_proxy(&ctx->proxy_tr.held_mask, "final-cleanup");
+	}
 	redwood_gps_unbind_transport();
 	if (ctx != NULL) {
 		m1_gps_tx_reset(ctx);
@@ -13123,10 +13648,19 @@ final_cleanup:
 	mpss_iomap_close(&smem_map);
 
 	(void)mpss_m1_verify_efs("shutdown");
-	const char *final_st = (last_fatal && ssr_restarts >= ssr_max) ? "ssr_exhausted" :
+	bool ssr_exhausted = (ctx != NULL) &&
+	    (ctx->ssr_tr.last_deny == MPSS_SSR_DENY_WINDOW_EXHAUSTED ||
+	     ctx->ssr_tr.last_deny == MPSS_SSR_DENY_TOTAL_CAP);
+	const char *final_st = ((last_fatal || (ctx != NULL && ctx->ssr_tr.total_crashes > 0U)) && ssr_exhausted) ?
+	    "ssr_exhausted" :
 	    ((ctx != NULL && ctx->qmi.dms_op_mode == 0) ? "m1_online_stopped" : "m1_stopped");
-	mpss_m1_sync_stats(ctx, final_st, keep, ssr_max, ssr_crashes, ssr_restarts,
-	    t_m1_start, now_ms(), efs_ready, proxy_held, handover_seen, last_ready_ms, last_fatal, crash_buf);
+	mpss_m1_sync_stats(ctx, final_st, keep, ssr_max,
+	    ctx != NULL ? ctx->ssr_tr.total_crashes : 0U,
+	    ctx != NULL ? ctx->ssr_tr.window_restarts : 0U,
+	    t_m1_start, now_ms(), efs_ready,
+	    ctx != NULL ? ctx->proxy_tr.held_mask : 0U,
+	    ctx != NULL ? ctx->proxy_tr.handover_seen : false,
+	    last_ready_ms, last_fatal, crash_buf);
 
 	if (ctx != NULL) {
 		kfree_data(ctx, sizeof(*ctx));

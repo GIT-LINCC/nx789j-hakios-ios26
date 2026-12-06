@@ -1367,7 +1367,85 @@ test_p0_ims_quiesce_codecs_and_sm(void)
 		    sm.imss_before.ims_en == -1 && sm.imsa_before.reg_state == -1);
 	}
 
-	printf("  [PASS] P0-2 Tier 1 QMI IMSS(18)+IMSA(33) wire codecs, +1 TLV shift, zero-PII parsers & retry/SSR SM\n");
+	/* 7. Wave 6 DSDS SUB 1 (QMI_IMS_SUB_SECONDARY) sequential quiesce & single-SIM non-fatal skip */
+	{
+		static const uint8_t ok_tlv[] = { 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		static const uint8_t err_inv_id[] = { 0x02, 0x04, 0x00, 0x01, 0x00, 0x29, 0x00 }; /* INVALID_ID */
+		static const uint8_t err_not_sup[] = { 0x02, 0x04, 0x00, 0x01, 0x00, 0x5E, 0x00 }; /* NOT_SUPPORTED */
+		static const uint8_t pre_on[] = {
+			0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x11, 0x01, 0x00, 0x01, 0x19, 0x01, 0x00, 0x01,
+		};
+		static const uint8_t post_off[] = {
+			0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x11, 0x01, 0x00, 0x01, 0x19, 0x01, 0x00, 0x00,
+		};
+		struct mpss_ims_quiesce sub0, sub1;
+		mpss_ims_quiesce_reset(&sub0);
+		mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+
+		/* SUB 1 MUST wait until SUB 0 finishes (DONE or FAILED) before sharing QRTR_LOCAL_PORT_IMSS */
+		assert(!mpss_ims_sub1_should_start(&sub0));
+		sub0.phase = MPSS_IMS_P_IMSS_SET;
+		assert(!mpss_ims_sub1_should_start(&sub0));
+		sub0.phase = MPSS_IMS_P_DONE;
+		assert(mpss_ims_sub1_should_start(&sub0));
+		sub0.phase = MPSS_IMS_P_FAILED;
+		assert(mpss_ims_sub1_should_start(&sub0));
+
+		/* Dual-SIM happy path: SUB 1 binds SECONDARY, skips IMSA, disables ims_en 1->0, verifies post-get */
+		assert(sub1.sub_type == QMI_IMS_SUB_SECONDARY && sub1.skip_imsa && sub1.max_retries == 1U);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 5000ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		uint8_t bbuf[24];
+		uint32_t blen = 0U;
+		assert(mpss_ims_encode_imss_bind(sub1.sub_type, bbuf, sizeof(bbuf), &blen) && blen == 14U && bbuf[10] == 1U);
+		assert(mpss_ims_quiesce_on_rsp(&sub1, false, sub1.pending_txn, QMI_IMSS_BIND_SUB,
+		    ok_tlv, sizeof(ok_tlv), 5010ULL, NULL, NULL, NULL, NULL));
+		assert(sub1.imss_bound && sub1.phase == MPSS_IMS_P_IMSS_PRE_GET);
+
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 5020ULL) == MPSS_IMS_ACT_IMSS_PRE_GET);
+		assert(mpss_ims_quiesce_on_rsp(&sub1, false, sub1.pending_txn, QMI_IMSS_GET_SVC_ENABLE,
+		    pre_on, sizeof(pre_on), 5030ULL, NULL, NULL, NULL, NULL));
+		/* skip_imsa jumps straight to IMSS_SET (zero IMSA round-trips for SUB 1) */
+		assert(sub1.set_needed && sub1.phase == MPSS_IMS_P_IMSS_SET);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 5040ULL) == MPSS_IMS_ACT_IMSS_SET);
+		assert(mpss_ims_quiesce_on_rsp(&sub1, false, sub1.pending_txn, QMI_IMSS_SET_SVC_ENABLE,
+		    ok_tlv, sizeof(ok_tlv), 5050ULL, NULL, NULL, NULL, NULL));
+		assert(sub1.set_done && sub1.phase == MPSS_IMS_P_POST_SETTLE);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 5549ULL) == MPSS_IMS_ACT_NONE);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 5550ULL) == MPSS_IMS_ACT_IMSS_POST_GET);
+		assert(mpss_ims_quiesce_on_rsp(&sub1, false, sub1.pending_txn, QMI_IMSS_GET_SVC_ENABLE,
+		    post_off, sizeof(post_off), 5560ULL, NULL, NULL, NULL, NULL));
+		assert(sub1.phase == MPSS_IMS_P_DONE && !sub1.skipped_unavail &&
+		    sub1.imss_before.ims_en == 1 && sub1.imss_after.ims_en == 0);
+
+		/* Single-SIM fast non-fatal skip on BIND_SUB INVALID_ID (0x0029) & NOT_SUPPORTED (0x005E) */
+		mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 6000ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_on_rsp(&sub1, false, sub1.pending_txn, QMI_IMSS_BIND_SUB,
+		    err_inv_id, sizeof(err_inv_id), 6010ULL, NULL, NULL, NULL, NULL));
+		assert(sub1.phase == MPSS_IMS_P_DONE && sub1.skipped_unavail && sub1.retries == 0U);
+
+		mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 6100ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_on_rsp(&sub1, false, sub1.pending_txn, QMI_IMSS_BIND_SUB,
+		    err_not_sup, sizeof(err_not_sup), 6110ULL, NULL, NULL, NULL, NULL));
+		assert(sub1.phase == MPSS_IMS_P_DONE && sub1.skipped_unavail && sub1.retries == 0U);
+
+		/* Single-SIM silent timeout on SUB 1: bounded 1 retry -> non-fatal DONE_SKIPPED (never FAILED) */
+		mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 7000ULL) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, 7000ULL + MPSS_IMS_STEP_TMO_MS) ==
+		    MPSS_IMS_ACT_TIMEOUT_RETRY);
+		assert(sub1.retries == 1U);
+		uint64_t t2 = 7000ULL + MPSS_IMS_STEP_TMO_MS + MPSS_IMS_RETRY_BACKOFF_MS;
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, t2) == MPSS_IMS_ACT_IMSS_BIND);
+		assert(mpss_ims_quiesce_eval(&sub1, true, true, true, t2 + MPSS_IMS_STEP_TMO_MS) ==
+		    MPSS_IMS_ACT_DONE_SKIPPED);
+		assert(sub1.phase == MPSS_IMS_P_DONE && sub1.skipped_unavail);
+	}
+
+	printf("  [PASS] P0-2 Tier 1 QMI IMSS(18)+IMSA(33) wire codecs, SUB 0->SUB 1 DSDS quiesce, zero-PII parsers & SSR SM\n");
 }
 
 int
@@ -1471,6 +1549,10 @@ def check_static_invariants() -> None:
     assert "QMI_IMSS_BIND_SUB" in code and "QMI_IMSA_BIND_SUB" in code
     assert "mpss_ims_quiesce_step(" in in_loop
     assert in_loop.index("mpss_ims_quiesce_step(") < in_loop.index("mpss_m2_bb_should_yield_qmi(")
+    # Wave 6 DSDS SUB 1 IMS quiesce + fail-closed PAS shutdown invariants
+    assert "QMI_IMS_SUB_SECONDARY" in code and "mpss_ims_quiesce_reset_sub(" in in_loop
+    assert "mpss_ims_sub1_should_start(" in code
+    assert "mpss_proxy_handover_eval(" in in_loop and "mpss_ssr_policy_eval(" in in_loop
 
     if "redwood_gps_init(" in code:
         for req_hook in (
