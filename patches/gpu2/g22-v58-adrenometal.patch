@@ -1,0 +1,573 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -3885,7 +3885,11 @@
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
+  if(![(id)state isKindOfClass:[NBComputePipeline class]]){[self.commandBuffer refuse:@"foreign compute pipeline"];return;}
+  [self.commandBuffer own:state];
+- ENCODE([self check:nmb_compute_set_pipeline(self.handle,[(NBComputePipeline *)state handle]) what:"setComputePipelineState"]);
++ __unsafe_unretained NBEncoder *enc=self;
++ NmbComputePipeline *pHandle=[(NBComputePipeline *)state handle];
++ encodeLaterPinned(enc,[enc,pHandle]{
++  encCheck(enc,nmb_compute_set_pipeline(enc->_handle,pHandle),"setComputePipelineState");
++ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+ - (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:0];}
+ - (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:0];}
+@@ -3906,12 +3910,19 @@
+  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] lodMin:a[k] max:b[k] index:r.location+k stage:0];
+ }
+ - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
+- ENCODE([self check:nmb_compute_set_threadgroup_memory(self.handle,(uint32_t)n,(uint32_t)i) what:"setThreadgroupMemoryLength"]);
++ __unsafe_unretained NBEncoder *enc=self;
++ const uint32_t len=(uint32_t)n,idx=(uint32_t)i;
++ encodeLaterPinned(enc,[enc,len,idx]{
++  encCheck(enc,nmb_compute_set_threadgroup_memory(enc->_handle,len,idx),"setThreadgroupMemoryLength");
++ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+ - (void)dispatch:(MTLSize)size group:(MTLSize)group threads:(bool)threads {
+  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+  const std::array<uint64_t,3> s={size.width,size.height,size.depth},g={group.width,group.height,group.depth};
+- ENCODE([self check:nmb_compute_dispatch(self.handle,s.data(),g.data(),threads) what:"dispatch"]);
++ __unsafe_unretained NBEncoder *enc=self;
++ encodeLaterPinned(enc,[enc,s,g,threads]{
++  encCheck(enc,nmb_compute_dispatch(enc->_handle,s.data(),g.data(),threads),"dispatch");
++ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+ - (void)dispatchThreads:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:true];}
+ - (void)dispatchThreadgroups:(MTLSize)t threadsPerThreadgroup:(MTLSize)g {[self dispatch:t group:g threads:false];}
+@@ -3920,7 +3931,11 @@
+  [self.commandBuffer own:buffer];
+  gDispatches++;self.commandBuffer->encodedWork.dispatches++;
+  const std::array<uint64_t,3> g={group.width,group.height,group.depth};
+- ENCODE([self check:nmb_compute_dispatch_indirect(self.handle,[(NBBuffer *)buffer handle],offset,g.data()) what:"indirect dispatch"]);
++ __unsafe_unretained NBEncoder *enc=self;
++ NmbBuffer *bHandle=[(NBBuffer *)buffer handle];
++ encodeLaterPinned(enc,[enc,bHandle,offset,g]{
++  encCheck(enc,nmb_compute_dispatch_indirect(enc->_handle,bHandle,offset,g.data()),"indirect dispatch");
++ },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+ }
+ @end
+ 
+@@ -4732,54 +4747,70 @@
+ }
+ 
+ // Retain the surface's colour-space description and serialized-property hash with each sample.
+-// M4.7 Switch S4: POD-clean NBRenderEncoder object pool (dlsym objc_constructInstance/objc_destructInstance,
+-// thread-local 1-slot fast cache + 256-slot shared pool, void* ABI to bypass ARC retain/super-dealloc).
++// M4.7 Switch S4 + G22-v58 (M22-1): POD-clean 3-class encoder object pool (Render/Compute/Blit:
++// dlsym objc_constructInstance/objc_destructInstance, thread-local 1-slot fast cache per class +
++// 256-slot shared freelist per class, void* ABI to bypass ARC retain/super-dealloc).
+ namespace m47_pool {
+ using ConstructFn = void *(*)(Class, void *);
+ using DestructFn = void *(*)(void *);
++static constexpr int kNumPools = 3;
+ static ConstructFn gConstruct = nullptr;
+ static DestructFn gDestruct = nullptr;
+-static Class gEncClass = nil;
+-static size_t gEncSize = 0;
+-static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
+-static void *gFree[256] = {};
+-static uint32_t gFreeCount = 0;
+-static std::atomic<uint64_t> gMade{0}, gHits{0};
++struct PoolSlot {
++ Class cls = nil;
++ size_t size = 0;
++ os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++ void *freeList[256] = {};
++ uint32_t freeCount = 0;
++ std::atomic<uint64_t> made{0}, hits{0};
++};
++static PoolSlot gPools[kNumPools];
++static inline int poolIndexForClass(Class cls) {
++ if (__builtin_expect(cls == gPools[0].cls, 1)) return 0;
++ if (cls == gPools[1].cls) return 1;
++ if (cls == gPools[2].cls) return 2;
++ return -1;
++}
+ struct TlsSlot {
+- void *block = nullptr;
++ void *blocks[kNumPools] = {};
+  ~TlsSlot() {
+-  if (!block) return;
+-  os_unfair_lock_lock(&gLock);
+-  if (gFreeCount < 256) gFree[gFreeCount++] = block;
+-  else free(block);
+-  os_unfair_lock_unlock(&gLock);
+-  block = nullptr;
++  for (int i = 0; i < kNumPools; ++i) {
++   void *block = blocks[i];
++   if (!block) continue;
++   os_unfair_lock_lock(&gPools[i].lock);
++   if (gPools[i].freeCount < 256) gPools[i].freeList[gPools[i].freeCount++] = block;
++   else free(block);
++   os_unfair_lock_unlock(&gPools[i].lock);
++   blocks[i] = nullptr;
++  }
+  }
+ };
+ static thread_local TlsSlot tSlot;
+ static void *pooledAlloc(void *self, SEL, void *) {
+  Class cls = (__bridge Class)self;
+- if (__builtin_expect(cls != gEncClass, 0)) {
++ const int idx = poolIndexForClass(cls);
++ if (__builtin_expect(idx < 0, 0)) {
+   void *raw = calloc(1, class_getInstanceSize(cls));
+   return raw ? gConstruct(cls, raw) : nullptr;
+  }
+- void *block = tSlot.block;
++ PoolSlot &slot = gPools[idx];
++ void *block = tSlot.blocks[idx];
+  if (block) {
+-  tSlot.block = nullptr;
+-  gHits.fetch_add(1, std::memory_order_relaxed);
+-  memset(block, 0, gEncSize);
++  tSlot.blocks[idx] = nullptr;
++  slot.hits.fetch_add(1, std::memory_order_relaxed);
++  memset(block, 0, slot.size);
+   return gConstruct(cls, block);
+  }
+- os_unfair_lock_lock(&gLock);
+- if (gFreeCount > 0) block = gFree[--gFreeCount];
+- os_unfair_lock_unlock(&gLock);
++ os_unfair_lock_lock(&slot.lock);
++ if (slot.freeCount > 0) block = slot.freeList[--slot.freeCount];
++ os_unfair_lock_unlock(&slot.lock);
+  if (block) {
+-  gHits.fetch_add(1, std::memory_order_relaxed);
+-  memset(block, 0, gEncSize);
++  slot.hits.fetch_add(1, std::memory_order_relaxed);
++  memset(block, 0, slot.size);
+  } else {
+-  block = calloc(1, gEncSize);
++  block = calloc(1, slot.size);
+   if (!block) return nullptr;
+-  gMade.fetch_add(1, std::memory_order_relaxed);
++  slot.made.fetch_add(1, std::memory_order_relaxed);
+  }
+  return gConstruct(cls, block);
+ }
+@@ -4788,11 +4819,13 @@
+  nbEncoderCleanup(e);
+  Class cls = object_getClass((__bridge id)self);
+  gDestruct(self);
+- if (__builtin_expect(cls != gEncClass, 0)) { free(self); return; }
+- if (!tSlot.block) { tSlot.block = self; return; }
+- os_unfair_lock_lock(&gLock);
+- if (gFreeCount < 256) { gFree[gFreeCount++] = self; os_unfair_lock_unlock(&gLock); return; }
+- os_unfair_lock_unlock(&gLock);
++ const int idx = poolIndexForClass(cls);
++ if (__builtin_expect(idx < 0, 0)) { free(self); return; }
++ if (!tSlot.blocks[idx]) { tSlot.blocks[idx] = self; return; }
++ PoolSlot &slot = gPools[idx];
++ os_unfair_lock_lock(&slot.lock);
++ if (slot.freeCount < 256) { slot.freeList[slot.freeCount++] = self; os_unfair_lock_unlock(&slot.lock); return; }
++ os_unfair_lock_unlock(&slot.lock);
+  free(self);
+ }
+ static void initOnce() {
+@@ -4800,15 +4833,19 @@
+  std::call_once(once, [] {
+   auto cFn = reinterpret_cast<ConstructFn>(dlsym(RTLD_DEFAULT, "objc_constructInstance"));
+   auto dFn = reinterpret_cast<DestructFn>(dlsym(RTLD_DEFAULT, "objc_destructInstance"));
+-  Class cls = [NBRenderEncoder class];
+-  if (!cFn || !dFn || !cls) return;
++  Class classes[kNumPools] = {[NBRenderEncoder class], [NBComputeEncoder class], [NBBlitEncoder class]};
++  if (!cFn || !dFn) return;
+   gConstruct = cFn;
+   gDestruct = dFn;
+-  gEncClass = cls;
+-  gEncSize = class_getInstanceSize(cls);
+-  class_addMethod(cls, sel_registerName("dealloc"), reinterpret_cast<IMP>(pooledDealloc), "v@:");
+-  class_addMethod(object_getClass((id)cls), sel_registerName("allocWithZone:"),
+-                  reinterpret_cast<IMP>(pooledAlloc), "@@:^{_NSZone=}");
++  for (int i = 0; i < kNumPools; ++i) {
++   Class cls = classes[i];
++   if (!cls) continue;
++   gPools[i].cls = cls;
++   gPools[i].size = class_getInstanceSize(cls);
++   class_addMethod(cls, sel_registerName("dealloc"), reinterpret_cast<IMP>(pooledDealloc), "v@:");
++   class_addMethod(object_getClass((id)cls), sel_registerName("allocWithZone:"),
++                   reinterpret_cast<IMP>(pooledAlloc), "@@:^{_NSZone=}");
++  }
+  });
+ }
+ } // namespace m47_pool
+@@ -4990,21 +5027,110 @@
+  return encoder;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
++ if(self.committed){[self refuse:@"computeCommandEncoder after commit"];return nil;}
+  NmbCommandBuffer *handle=_handle;
+- return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
++ m47_pool::initOnce();
++ NBComputeEncoder *encoder=[NBComputeEncoder new];
++ encoder.commandBuffer=self;
++ if(!gEncodeThread || onEncodeQueue()) {
++  NmbEncoder *eh=nmb_compute_encoder_new(handle);
++  if(__builtin_expect(!eh,0))[self refuse:[NSString stringWithFormat:@"computeCommandEncoder: %@",lastError()]];
++  encoder->_handle=eh;
++ } else if(__builtin_expect(!diagOn(),1)) {
++  EncodeBatch *b=ensureBatch();
++  b->pin(self);
++  b->pin(encoder);
++  __unsafe_unretained NBCommandBuffer *cb=self;
++  __unsafe_unretained NBComputeEncoder *enc=encoder;
++  b->add([cb,enc,handle]{
++   NmbEncoder *eh=nmb_compute_encoder_new(handle);
++   if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"computeCommandEncoder: %@",lastError()]];
++   enc->_handle=eh;
++  });
++  if(b->count>=128)encodeFlush();
++ } else {
++  ENCODE(NmbEncoder *eh=nmb_compute_encoder_new(handle);
++         if(!eh)[self refuse:[NSString stringWithFormat:@"computeCommandEncoder: %@",lastError()]];
++         encoder->_handle=eh);
++ }
++ _dumpKernels++;
++ if(_dumpPending.count) {
++  if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
++  [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
++ }
++ return (id<MTLComputeCommandEncoder>)encoder;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
++ if(self.committed){[self refuse:@"computeCommandEncoderWithDispatchType after commit"];return nil;}
+  NmbCommandBuffer *handle=_handle;
+- NBComputeEncoder *encoder=[NBComputeEncoder new];encoder.dispatch=type;
+- return [self encoder:encoder make:^{return nmb_compute_encoder_with_dispatch(handle,type);} what:@"computeCommandEncoderWithDispatchType"];
++ m47_pool::initOnce();
++ NBComputeEncoder *encoder=[NBComputeEncoder new];
++ encoder.dispatch=type;
++ encoder.commandBuffer=self;
++ if(!gEncodeThread || onEncodeQueue()) {
++  NmbEncoder *eh=nmb_compute_encoder_with_dispatch(handle,type);
++  if(__builtin_expect(!eh,0))[self refuse:[NSString stringWithFormat:@"computeCommandEncoderWithDispatchType: %@",lastError()]];
++  encoder->_handle=eh;
++ } else if(__builtin_expect(!diagOn(),1)) {
++  EncodeBatch *b=ensureBatch();
++  b->pin(self);
++  b->pin(encoder);
++  __unsafe_unretained NBCommandBuffer *cb=self;
++  __unsafe_unretained NBComputeEncoder *enc=encoder;
++  b->add([cb,enc,handle,type]{
++   NmbEncoder *eh=nmb_compute_encoder_with_dispatch(handle,type);
++   if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"computeCommandEncoderWithDispatchType: %@",lastError()]];
++   enc->_handle=eh;
++  });
++  if(b->count>=128)encodeFlush();
++ } else {
++  ENCODE(NmbEncoder *eh=nmb_compute_encoder_with_dispatch(handle,type);
++         if(!eh)[self refuse:[NSString stringWithFormat:@"computeCommandEncoderWithDispatchType: %@",lastError()]];
++         encoder->_handle=eh);
++ }
++ _dumpKernels++;
++ if(_dumpPending.count) {
++  if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
++  [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
++ }
++ return (id<MTLComputeCommandEncoder>)encoder;
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)d {
+  return [self computeCommandEncoderWithDispatchType:d?d.dispatchType:MTLDispatchTypeSerial];
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
++ if(self.committed){[self refuse:@"blitCommandEncoder after commit"];return nil;}
+  gBlits++;encodedWork.blits++;
+  NmbCommandBuffer *handle=_handle;
+- return [self encoder:[NBBlitEncoder new] make:^{return nmb_blit_encoder_new(handle);} what:@"blitCommandEncoder"];
++ m47_pool::initOnce();
++ NBBlitEncoder *encoder=[NBBlitEncoder new];
++ encoder.commandBuffer=self;
++ if(!gEncodeThread || onEncodeQueue()) {
++  NmbEncoder *eh=nmb_blit_encoder_new(handle);
++  if(__builtin_expect(!eh,0))[self refuse:[NSString stringWithFormat:@"blitCommandEncoder: %@",lastError()]];
++  encoder->_handle=eh;
++ } else if(__builtin_expect(!diagOn(),1)) {
++  EncodeBatch *b=ensureBatch();
++  b->pin(self);
++  b->pin(encoder);
++  __unsafe_unretained NBCommandBuffer *cb=self;
++  __unsafe_unretained NBBlitEncoder *enc=encoder;
++  b->add([cb,enc,handle]{
++   NmbEncoder *eh=nmb_blit_encoder_new(handle);
++   if(__builtin_expect(!eh,0))[cb refuse:[NSString stringWithFormat:@"blitCommandEncoder: %@",lastError()]];
++   enc->_handle=eh;
++  });
++  if(b->count>=128)encodeFlush();
++ } else {
++  ENCODE(NmbEncoder *eh=nmb_blit_encoder_new(handle);
++         if(!eh)[self refuse:[NSString stringWithFormat:@"blitCommandEncoder: %@",lastError()]];
++         encoder->_handle=eh);
++ }
++ if(_dumpPending.count) {
++  if(!_dumpTargets)_dumpTargets=[NSMutableArray array];
++  [_dumpTargets addObjectsFromArray:_dumpPending];encoder.dumpEntries=_dumpPending;_dumpPending=nil;
++ }
++ return (id<MTLBlitCommandEncoder>)encoder;
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)d {
+  (void)d;
+--- a/PrimeShaders.h
++++ b/PrimeShaders.h
+@@ -67,12 +67,28 @@
+     }
+     return lines;
+ }
++// G22-v58 (M22-3): Preserve explicit Tier-1/2/3 priority order (instead of alphabetical std::set)
++// while deduplicating identical entries.
++static std::vector<std::string> readOrderedLines(const std::string &path) {
++    std::vector<std::string> lines;
++    std::set<std::string> dedup;
++    if (FILE *f = fopen(path.c_str(), "r")) {
++        char line[1024];
++        while (fgets(line, sizeof line, f)) {
++            line[strcspn(line, "\r\n")] = 0;
++            if (line[0] && dedup.insert(line).second) lines.emplace_back(line);
++        }
++        fclose(f);
++    }
++    return lines;
++}
+ // The same list carried in this executable's __DATA,__primelist section (build-adreno-metal-plugin.py), for a render server whose sandbox
+ // refuses to read the file beside the bundle.
+-static std::set<std::string> embeddedLines() {
+-    std::set<std::string> lines;
++static std::vector<std::string> embeddedOrderedLines() {
++    std::vector<std::string> lines;
++    std::set<std::string> dedup;
+     Dl_info info = {};
+-    if (!dladdr(reinterpret_cast<const void *>(&embeddedLines), &info) || !info.dli_fbase) return lines;
++    if (!dladdr(reinterpret_cast<const void *>(&embeddedOrderedLines), &info) || !info.dli_fbase) return lines;
+     unsigned long size = 0;
+     const uint8_t *data = getsectiondata(static_cast<const struct mach_header_64 *>(info.dli_fbase), "__DATA", "__primelist", &size);
+     if (!data) return lines;
+@@ -80,7 +96,12 @@
+     for (size_t at = 0; at < text.size();) {
+         size_t end = text.find('\n', at);
+         if (end == std::string::npos) end = text.size();
+-        if (end > at) lines.insert(text.substr(at, end - at));
++        size_t len = end - at;
++        if (len > 0 && text[at + len - 1] == '\r') --len;
++        if (len > 0) {
++            std::string entry = text.substr(at, len);
++            if (dedup.insert(entry).second) lines.push_back(std::move(entry));
++        }
+         at = end + 1;
+     }
+     return lines;
+@@ -109,23 +130,28 @@
+ static std::vector<std::string> libraries(const std::string &listPath, std::string &note) {
+     std::vector<std::string> found;
+     std::set<std::pair<dev_t, ino_t>> seen;
+-    unsigned lines = 0, failed = 0, invalid = 0;
++    unsigned lines = 0, failed = 0, invalid = 0, optSkipped = 0;
+     int lastErrno = 0;
+-    std::set<std::string> list = listPath.empty() ? std::set<std::string>() : readLines(listPath);
++    std::vector<std::string> list = listPath.empty() ? std::vector<std::string>() : readOrderedLines(listPath);
+     const char *source = listPath.empty() ? "(none)" : listPath.c_str();
+-    if (list.empty()) {list = embeddedLines(); source = "embedded";}
++    if (list.empty()) {list = embeddedOrderedLines(); source = "embedded";}
+     const bool inventory = !list.empty();
+-    for (const std::string &path : list) {
++    for (const std::string &entry : list) {
+         ++lines;
++        const bool optional = !entry.empty() && entry[0] == '?';
++        const std::string path = optional ? entry.substr(1) : entry;
+         struct stat st = {};
+-        if (path.empty() || path[0] != '/') {++invalid; continue;}
+-        if (stat(path.c_str(), &st) != 0) {++failed; lastErrno = errno; continue;}
+-        if (!S_ISREG(st.st_mode)) {++invalid; continue;}
++        if (path.empty() || path[0] != '/') {if (!optional) ++invalid; continue;}
++        if (stat(path.c_str(), &st) != 0) {
++            if (optional) {++optSkipped; continue;}
++            ++failed; lastErrno = errno; continue;
++        }
++        if (!S_ISREG(st.st_mode)) {if (!optional) ++invalid; continue;}
+         if (seen.insert({st.st_dev, st.st_ino}).second) found.push_back(path);
+     }
+-    char line[200];
+-    snprintf(line, sizeof line, "list %s lines=%u kept=%zu stat-failed=%u errno=%d invalid=%u inventory=%u", source, lines,
+-             found.size(), failed, lastErrno, invalid, inventory ? 1u : 0u);
++    char line[240];
++    snprintf(line, sizeof line, "list %s lines=%u kept=%zu stat-failed=%u opt-skip=%u errno=%d invalid=%u inventory=%u", source, lines,
++             found.size(), failed, optSkipped, lastErrno, invalid, inventory ? 1u : 0u);
+     note = line;
+     native_prime_inventory_failed = failed + invalid + (inventory ? 0u : 1u);
+     for (const char *root : kRoots) {
+@@ -406,6 +432,7 @@
+         native_prime_compiling = 0;
+         if (!lib) return path + " library refused: " + (error ? error.localizedDescription.UTF8String : "no error");
+         NSArray<NSString *> *names = lib.functionNames;
++        NSSet<NSString *> *nameSet = [NSSet setWithArray:names];
+         NSArray<NSString *> *entries = [lib respondsToSelector:@selector(nb_primeFunctionNames)] ? [(NSObject *)lib nb_primeFunctionNames] : names;
+         for (NSString *name in entries) {
+             @autoreleasepool {
+@@ -453,10 +480,11 @@
+                         // The fragment function of the same stem under the libraries' usual spellings; without one the pipeline still
+                         // rasterizes (Metal refuses an unrasterized pipeline whose vertex function returns a position, int-245: 732 refusals).
+                         static NSString *const kPairs[][2] = {{@"_vert_", @"_frag_"}, {@"_vertex", @"_fragment"}, {@"Vertex", @"Fragment"},
+-                                                              {@"vertex", @"fragment"}, {@"_vs", @"_fs"}, {@"_vert", @"_frag"}, {@"VS", @"PS"}};
++                                                              {@"vertex", @"fragment"}, {@"_vs", @"_fs"}, {@"_vert", @"_frag"}, {@"VS", @"PS"},
++                                                              {@"Vert", @"Frag"}, {@"vs_", @"fs_"}, {@"VS_", @"FS_"}, {@"_vsh", @"_fsh"}};
+                         for (const auto &pair : kPairs) {
+                             NSString *fragment = [name stringByReplacingOccurrencesOfString:pair[0] withString:pair[1]];
+-                            if (![fragment isEqualToString:name] && [names containsObject:fragment]) {
++                            if (![fragment isEqualToString:name] && [nameSet containsObject:fragment]) {
+                                 d.fragmentFunction = defaultFunction(lib, fragment, zeroed);
+                                 if (d.fragmentFunction) break;
+                             }
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -2973,14 +2973,45 @@
+     release(queue)
+ }
+ 
++static OWNER_VEC_POOL: Mutex<Vec<Vec<Owner>>> = Mutex::new(Vec::new());
++const OWNER_VEC_POOL_CAP: usize = 32;
++const OWNER_VEC_INIT_CAP: usize = 32;
++const OWNER_VEC_MAX_RETAIN_CAP: usize = 256;
++
++fn take_owner_vec() -> Vec<Owner> {
++    if let Ok(mut pool) = OWNER_VEC_POOL.lock() {
++        if let Some(v) = pool.pop() {
++            return v;
++        }
++    }
++    Vec::with_capacity(OWNER_VEC_INIT_CAP)
++}
++
++fn recycle_owner_vec(mut v: Vec<Owner>) {
++    v.clear();
++    if v.capacity() > 0 && v.capacity() <= OWNER_VEC_MAX_RETAIN_CAP {
++        if let Ok(mut pool) = OWNER_VEC_POOL.lock() {
++            if pool.len() < OWNER_VEC_POOL_CAP {
++                pool.push(v);
++            }
++        }
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_command_buffer_new(queue: *mut NmbQueue) -> *mut NmbCommandBuffer {
+     guard(std::ptr::null_mut(), || {
+         let queue = &get(queue)?.0;
+         let command = queue.command_buffer().map_err(e("command buffer"))?;
+-        let owners = Arc::new(Mutex::new(Vec::<Owner>::new()));
++        let owners = Arc::new(Mutex::new(take_owner_vec()));
+         let held = owners.clone();
+-        command.add_completed_handler(move |_| held.lock().unwrap_or_else(|e| e.into_inner()).clear()).map_err(e("resource retirement"))?;
++        command.add_completed_handler(move |_| {
++            let taken = {
++                let mut guard = held.lock().unwrap_or_else(|e| e.into_inner());
++                std::mem::take(&mut *guard)
++            };
++            recycle_owner_vec(taken);
++        }).map_err(e("resource retirement"))?;
+         Ok(boxed(NmbCommandBuffer(command, queue.device().clone(),
+             COMMAND_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), owners, queue.clone(), Mutex::new(None))))
+     })
+@@ -3408,6 +3439,14 @@
+         let d = get(descriptor)?;
+         let mut pass = RenderPassDescriptor::default();
+         for (slot, a) in pass.color_attachments.iter_mut().zip(d.colors.iter()) {
++            if a.texture.is_null() && a.resolve_texture.is_null()
++                && a.load == 0 && a.store == 0
++                && a.level == 0 && a.slice == 0 && a.depth_plane == 0
++                && a.resolve_level == 0 && a.resolve_slice == 0 && a.resolve_depth_plane == 0
++                && a.clear == [0.0; 4]
++            {
++                continue;
++            }
+             slot.texture = texture_of(a)?;
+             slot.resolve_texture = optional(a.resolve_texture)?.map(|t| t.0.live().map(|t| (**t).clone())).transpose()?;
+             slot.resolve_level = narrow(a.resolve_level)?;
+@@ -4747,6 +4786,33 @@
+ }
+ 
+ #[cfg(test)]
++mod owner_pool_tests {
++    use super::*;
++
++    #[test]
++    fn owner_vec_pool_reuses_warm_capacity_and_drops_oversized() {
++        let mut v = take_owner_vec();
++        assert!(v.capacity() >= OWNER_VEC_INIT_CAP);
++        v.push(Arc::new(42u32));
++        let ptr_before = v.as_ptr();
++        recycle_owner_vec(v);
++
++        let v2 = take_owner_vec();
++        assert!(v2.is_empty());
++        assert_eq!(v2.as_ptr(), ptr_before);
++        recycle_owner_vec(v2);
++
++        // Oversized vector must NOT be retained in pool
++        let huge: Vec<Owner> = Vec::with_capacity(OWNER_VEC_MAX_RETAIN_CAP + 64);
++        let huge_ptr = huge.as_ptr();
++        recycle_owner_vec(huge);
++        let popped = take_owner_vec();
++        assert_ne!(popped.as_ptr(), huge_ptr);
++        recycle_owner_vec(popped);
++    }
++}
++
++#[cfg(test)]
+ mod worker_start_tests {
+     use super::*;
+     use std::sync::atomic::{AtomicUsize, Ordering};
+--- a/bridge/NativeMetalBufferArena.rs
++++ b/bridge/NativeMetalBufferArena.rs
+@@ -49,17 +49,25 @@
+         if length <= GRANULE / 2 {
+             let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+             chunks.retain(|chunk| chunk.strong_count() != 0);
+-            for chunk in chunks
+-                .iter()
+-                .filter_map(Weak::upgrade)
+-                .filter(|chunk| chunk.class == class)
+-            {
++            // G22-v58 (M22-2): Scan newest/MRU chunks first (reverse order) and promote
++            // the winning chunk to the back so full older chunks are never re-locked O(N).
++            for idx in (0..chunks.len()).rev() {
++                let Some(chunk) = chunks[idx].upgrade() else {
++                    continue;
++                };
++                if chunk.class != class {
++                    continue;
++                }
+                 let place = chunk
+                     .places
+                     .lock()
+                     .unwrap_or_else(|e| e.into_inner())
+                     .reserve(length, ALIGNMENT, None, chunk.capacity);
+                 if let Ok((id, offset)) = place {
++                    let last = chunks.len() - 1;
++                    if idx != last {
++                        chunks.swap(idx, last);
++                    }
+                     return Ok(Arc::new(Allocation { chunk, id, offset }));
+                 }
+             }
+@@ -96,3 +104,22 @@
+         places: Mutex::default(),
+     }))
+ }
++
++
++#[cfg(test)]
++mod mru_tests {
++    use super::*;
++
++    #[test]
++    fn mru_swap_keeps_active_chunk_at_back() {
++        let mut order = vec![10u32, 20, 30, 40];
++        let last = order.len() - 1;
++        // Simulate hitting index 1 during reverse scan and promoting it to MRU back
++        let idx = 1usize;
++        if idx != last {
++            order.swap(idx, last);
++        }
++        assert_eq!(order[last], 20);
++        assert_eq!(order.into_iter().rev().next(), Some(20));
++    }
++}

@@ -1,0 +1,1036 @@
+--- a/src/freedreno/fdl/freedreno_layout.h
++++ b/src/freedreno/fdl/freedreno_layout.h
+@@ -65,13 +65,13 @@
+ #define FDL_MAX_MIP_LEVELS 15
+ 
+ struct fdl_slice {
+-   uint32_t offset; /* offset of first layer in slice */
+-   uint32_t size0;  /* size of first layer in slice */
++   uint64_t offset; /* offset of first layer in slice */
++   uint64_t size0;  /* size of first layer in slice */
+ };
+ 
+ /* parameters for explicit (imported) layout */
+ struct fdl_explicit_layout {
+-   uint32_t offset;
++   uint64_t offset;
+    uint32_t pitch;
+ };
+ 
+@@ -206,7 +206,7 @@
+    return align(u_minify(layout->ubwc_width0, level), RGB_TILE_WIDTH_ALIGNMENT);
+ }
+ 
+-static inline uint32_t
++static inline uint64_t
+ fdl_layer_stride(const struct fdl_layout *layout, unsigned level)
+ {
+    if (layout->layer_first)
+@@ -231,7 +231,7 @@
+    return fdl2_pitch(layout, level) >> fdl_cpp_shift(layout);
+ }
+ 
+-static inline uint32_t
++static inline uint64_t
+ fdl_surface_offset(const struct fdl_layout *layout, unsigned level,
+                    unsigned layer)
+ {
+@@ -239,7 +239,7 @@
+    return slice->offset + fdl_layer_stride(layout, level) * layer;
+ }
+ 
+-static inline uint32_t
++static inline uint64_t
+ fdl_ubwc_offset(const struct fdl_layout *layout, unsigned level, unsigned layer)
+ {
+    const struct fdl_slice *slice = &layout->ubwc_slices[level];
+@@ -275,7 +275,7 @@
+    return false;
+ }
+ 
+-static inline uint32_t
++static inline uint64_t
+ fdl_sparse_miptail_offset(const struct fdl_layout *layout)
+ {
+    assert(layout->layer_first);
+@@ -286,7 +286,7 @@
+       return layout->slices[layout->mip_tail_first_lod].offset;
+ }
+ 
+-static inline uint32_t
++static inline uint64_t
+ fdl_sparse_miptail_size(const struct fdl_layout *layout)
+ {
+    assert(layout->layer_first);
+--- a/src/freedreno/fdl/freedreno_layout.c
++++ b/src/freedreno/fdl/freedreno_layout.c
+@@ -48,8 +48,8 @@
+ 
+       fprintf(
+          stderr,
+-         "%s: %ux%ux%u@%ux%u:\t%2u: stride=%4u, size=%6u,%6u, "
+-         "aligned_height=%3u, offset=0x%x,0x%x, layersz %5" PRIu64 ",%5" PRIu64 " %s %s\n",
++         "%s: %ux%ux%u@%ux%u:\t%2u: stride=%4u, size=%6" PRIu64 ",%6" PRIu64 ", "
++         "aligned_height=%3" PRIu64 ", offset=0x%" PRIx64 ",0x%" PRIx64 ", layersz %5" PRIu64 ",%5" PRIu64 " %s %s\n",
+          util_format_name(layout->format), u_minify(layout->width0, level),
+          u_minify(layout->height0, level), u_minify(layout->depth0, level),
+          layout->cpp, layout->nr_samples, level, fdl_pitch(layout, level),
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -99,7 +99,8 @@
+                   const struct fdl_image_params *params,
+                   const struct fdl_explicit_layout *explicit_layout)
+ {
+-   uint32_t offset = 0, heightalign;
++   uint64_t offset = 0;
++   uint32_t heightalign;
+    uint32_t ubwc_blockwidth, ubwc_blockheight;
+    uint32_t sparse_blockwidth, sparse_blockheight;
+ 
+@@ -223,7 +224,7 @@
+    if (explicit_layout) {
+       offset = explicit_layout->offset;
+       layout->pitch0 = explicit_layout->pitch;
+-      if (align(layout->pitch0, 1 << layout->pitchalign) != layout->pitch0)
++      if (!util_is_aligned(layout->pitch0, 1u << layout->pitchalign))
+          return false;
+    }
+ 
+@@ -252,7 +253,7 @@
+       layout->ubwc_layer_size = 0;
+    }
+ 
+-   uint32_t min_3d_layer_size = 0;
++   uint64_t min_3d_layer_size = 0;
+    bool in_sparse_miptail = false;
+ 
+    for (uint32_t level = 0; level < params->mip_levels; level++) {
+@@ -294,6 +295,8 @@
+ 
+       slice->offset = offset + layout->size;
+ 
++      uint64_t level_size = (uint64_t)nblocksy * pitch;
++
+       /* 1d array and 2d array textures must all have the same layer size for
+        * each miplevel on a6xx.  For 3D, the layer size automatically reduces
+        * until the value we specify in TEX_CONST_3_MIN_LAYERSZ, which is used to
+@@ -301,30 +304,29 @@
+        */
+       if (params->is_3d) {
+          if (level == 0) {
+-            slice->size0 = align(nblocksy * pitch, 4096);
++            slice->size0 = align64(level_size, 4096);
+          } else if (min_3d_layer_size) {
+             slice->size0 = min_3d_layer_size;
+          } else {
+             /* Note: level * 2 for minifying in both X and Y. */
+-            slice->size0 = u_minify(layout->slices[0].size0, level * 2);
++            slice->size0 = MAX2(1ull, layout->slices[0].size0 >> (level * 2));
+ 
+             /* If this level didn't reduce the pitch by half, then fix it up,
+              * and this is the end of layer size reduction.
+              */
+-            uint32_t pitch = fdl_pitch(layout, level);
+             if (pitch != fdl_pitch(layout, level - 1) / 2)
+-               min_3d_layer_size = slice->size0 = nblocksy * pitch;
++               min_3d_layer_size = slice->size0 = level_size;
+ 
+             /* If the height wouldn't be aligned, stay aligned instead */
+-            if (slice->size0 < nblocksy * pitch)
+-               min_3d_layer_size = slice->size0 = nblocksy * pitch;
++            if (slice->size0 < level_size)
++               min_3d_layer_size = slice->size0 = level_size;
+ 
+             /* If the size would become un-page-aligned, stay aligned instead. */
+-            if (align(slice->size0, 4096) != slice->size0)
+-               min_3d_layer_size = slice->size0 = align(slice->size0, 4096);
++            if (align64(slice->size0, 4096) != slice->size0)
++               min_3d_layer_size = slice->size0 = align64(slice->size0, 4096);
+          }
+       } else {
+-         slice->size0 = nblocksy * pitch;
++         slice->size0 = level_size;
+       }
+ 
+       layout->size += slice->size0 * depth * layers_in_level;
+@@ -338,7 +340,7 @@
+             align(u_minify(ubwc_height0, level), ubwc_tile_height_alignment);
+ 
+          ubwc_slice->size0 =
+-            align(meta_pitch * meta_height, UBWC_PLANE_SIZE_ALIGNMENT);
++            align64((uint64_t)meta_pitch * meta_height, UBWC_PLANE_SIZE_ALIGNMENT);
+          ubwc_slice->offset = offset + layout->ubwc_layer_size;
+          layout->ubwc_layer_size += ubwc_slice->size0;
+       }
+@@ -361,7 +363,7 @@
+           * offset is controlled by the HW. The partial block before the
+           * miptail will only be partially mapped.
+           */
+-         uint32_t mip_tail_size = fdl_sparse_miptail_size(layout);
++         uint64_t mip_tail_size = fdl_sparse_miptail_size(layout);
+ 
+          /* Vulkan CTS requires that as the image size decreases, the
+           * memory requirements always decrease or stay the same. If there
+@@ -376,7 +378,7 @@
+          assert(mip_tail_size % 4096 == 0);
+ 
+          layout->layer_size +=
+-            (sparse_blocksize - mip_tail_size) % sparse_blocksize;
++            align64(mip_tail_size, sparse_blocksize) - mip_tail_size;
+       }
+ 
+       layout->size = layout->layer_size * params->array_size;
+--- a/src/freedreno/fdl/fd6_view.cc
++++ b/src/freedreno/fdl/fd6_view.cc
+@@ -635,9 +635,7 @@
+       descriptor[1] = A8XX_TEX_MEMOBJ_1_BASE_HI(iova >> 32) |
+                       A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER) |
+                       A8XX_TEX_MEMOBJ_1_STRUCTSIZETEXELS(struct_size_texels);
+-      descriptor[2] = A8XX_TEX_MEMOBJ_2_WIDTH(elements & ((1 << 15) - 1)) |
+-                      A8XX_TEX_MEMOBJ_2_HEIGHT(elements >> 15) |
+-                      A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE);
++      descriptor[2] = A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS(elements);
+       descriptor[3] = A8XX_TEX_MEMOBJ_3_FMT(fd6_texture_format(buffer_format, TILE6_LINEAR, false)) |
+                       A8XX_TEX_MEMOBJ_3_SWAP(fd6_texture_swap(buffer_format, TILE6_LINEAR, false)) |
+                       fdl6_texswiz<CHIP>(&args, false);
+--- a/src/freedreno/common/freedreno_gpu_event.h
++++ b/src/freedreno/common/freedreno_gpu_event.h
+@@ -51,6 +51,8 @@
+     FD_CCU_RESOLVE,
+     FD_LABEL,
+     FD_DUMMY_EVENT,
++    FD_SUBPASS_FENCE,
++    FD_SUBPASS_SLICE_FENCE,
+ 
+     FD_GPU_EVENT_MAX,
+ };
+@@ -96,7 +98,7 @@
+ };
+ 
+ template <chip CHIP>
+-constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A7XX)>[FD_GPU_EVENT_MAX] = {
++constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP == A7XX)>[FD_GPU_EVENT_MAX] = {
+     {WRITE_PRIMITIVE_COUNTS, false},  /* FD_WRITE_PRIMITIVE_COUNTS */
+     {START_PRIMITIVE_CTRS, false},    /* FD_START_PRIMITIVE_CTRS */
+     {STOP_PRIMITIVE_CTRS, false},     /* FD_STOP_PRIMITIVE_CTRS */
+@@ -126,6 +128,42 @@
+     {CCU_RESOLVE, false},             /* FD_CCU_RESOLVE */
+     {DEBUG_LABEL, false},             /* FD_LABEL */
+     {DUMMY_EVENT, false},             /* FD_DUMMY_EVENT */
++    {SUBPASS_FENCE, false},           /* FD_SUBPASS_FENCE */
++};
++
++template <chip CHIP>
++constexpr inline struct fd_gpu_event_info fd_gpu_events<chip_range(CHIP >= A8XX)>[FD_GPU_EVENT_MAX] = {
++    {WRITE_PRIMITIVE_COUNTS, false},  /* FD_WRITE_PRIMITIVE_COUNTS */
++    {START_PRIMITIVE_CTRS, false},    /* FD_START_PRIMITIVE_CTRS */
++    {STOP_PRIMITIVE_CTRS, false},     /* FD_STOP_PRIMITIVE_CTRS */
++    {START_FRAGMENT_CTRS, false},     /* FD_START_FRAGMENT_CTRS */
++    {STOP_FRAGMENT_CTRS, false},      /* FD_STOP_FRAGMENT_CTRS */
++    {START_COMPUTE_CTRS, false},      /* FD_START_COMPUTE_CTRS */
++    {STOP_COMPUTE_CTRS, false},       /* FD_STOP_COMPUTE_CTRS */
++    {ZPASS_DONE, false},              /* FD_ZPASS_DONE */
++    {RB_DONE_TS, true},               /* FD_RB_DONE */
++    {FLUSH_SO_0, false},              /* FD_FLUSH_SO_0 */
++    {FLUSH_SO_1, false},              /* FD_FLUSH_SO_1 */
++    {FLUSH_SO_2, false},              /* FD_FLUSH_SO_2 */
++    {FLUSH_SO_3, false},              /* FD_FLUSH_SO_3 */
++    {CACHE_CLEAN, false},             /* FD_CACHE_CLEAN */
++    {CACHE_INVALIDATE7, false},       /* FD_CACHE_INVALIDATE */
++    {CCU_INVALIDATE_DEPTH, false},    /* FD_CCU_INVALIDATE_DEPTH */
++    {CCU_INVALIDATE_COLOR, false},    /* FD_CCU_INVALIDATE_COLOR */
++    {CCU_RESOLVE_CLEAN, false},       /* FD_CCU_CLEAN_BLIT_CACHE */
++    {CCU_CLEAN_DEPTH, false},         /* FD_CCU_CLEAN_DEPTH */
++    {CCU_CLEAN_COLOR, false},         /* FD_CCU_CLEAN_COLOR */
++    {LRZ_CLEAR, false},               /* FD_LRZ_CLEAR */
++    {LRZ_FLIP_BUFFER, false},         /* FD_LRZ_FLIP */
++    {LRZ_CACHE_FLUSH, false},         /* FD_LRZ_FLUSH */
++    {LRZ_CACHE_INVALIDATE, false},    /* FD_LRZ_INVALIDATE */
++    {VSC_BINNING_START, false},       /* FD_VSC_BINNING_START */
++    {VSC_BINNING_END, false},         /* FD_VSC_BINNING_END */
++    {CCU_RESOLVE, false},             /* FD_CCU_RESOLVE */
++    {DEBUG_LABEL, false},             /* FD_LABEL */
++    {DUMMY_EVENT, false},             /* FD_DUMMY_EVENT */
++    {SUBPASS_FENCE, false},           /* FD_SUBPASS_FENCE */
++    {SUBPASS_SLICE_FENCE, false},     /* FD_SUBPASS_SLICE_FENCE */
+ };
+ 
+ #endif
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -477,6 +477,8 @@
+       /* QCTDD10982019 (Mesa 791d6d0f): first a8xx gen (a830) calculates pvtmem address
+        * using wave128, so driver must double per_sp_size in per-wave layout. */
+       bool has_double_pvtmem_size_quirk;
++      /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN (Mesa 5efaa4a7) */
++      bool subpass_fence_cleans_resolve;
+       /* Mesa 8d91b023: per-stage L1 descriptor prefetch caps (measured on a740/a750/a830). */
+       uint32_t max_desc_prefetches_fs;
+       uint32_t max_desc_prefetches_non_fs;
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -859,6 +859,7 @@
+         has_sw_fuse = True,
+         has_rt_workaround = True,
+         has_alias_rt = True,
++        subpass_fence_cleans_resolve = True,
+         has_abs_bin_mask = True,
+         new_control_regs = True,
+         has_hw_bin_scaling = True,
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -760,6 +760,9 @@
+          if (image->vk.mip_levels != 1 ||
+             image->vk.array_layers != 1 ||
+             image->vk.extent.depth != 1)
++            return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
++
++         if (plane_layouts[i].rowPitch > UINT32_MAX)
+             return vk_error(device, VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT);
+ 
+          plane_layout.offset = plane_layouts[i].offset;
+@@ -861,10 +864,10 @@
+        * add offset manually for extra layouts for planes
+        */
+       if (!plane_layouts && i > 0) {
+-         uint32_t offset = ALIGN_POT(image->total_size, 4096);
+-         for (int i = 0; i < image->vk.mip_levels; i++) {
+-            layout->slices[i].offset += offset;
+-            layout->ubwc_slices[i].offset += offset;
++         uint64_t offset = align64(image->total_size, 4096);
++         for (int level = 0; level < image->vk.mip_levels; level++) {
++            layout->slices[level].offset += offset;
++            layout->ubwc_slices[level].offset += offset;
+          }
+          layout->size += offset;
+       }
+@@ -913,6 +916,9 @@
+       image->total_size = image->subsampled_metadata_offset +
+          image->vk.array_layers * sizeof(struct tu_subsampled_metadata);
+    }
++
++   if (image->total_size > UINT32_MAX)
++      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+    return VK_SUCCESS;
+ }
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3558,6 +3558,25 @@
+ }
+ 
+ static VkResult
++tu_check_heap_budget(struct tu_device *dev, uint64_t size, bool is_lazy)
++{
++   struct tu_memory_heap *mem_heap = &dev->physical_device->heap;
++   uint64_t aligned_size = align64(size, os_page_size);
++   if (size > mem_heap->size || aligned_size < size ||
++       aligned_size > mem_heap->size)
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Allocation size exceeds heap size");
++
++   uint64_t mem_heap_used = p_atomic_read(&mem_heap->used);
++   if (mem_heap_used > mem_heap->size ||
++       (!is_lazy && aligned_size > mem_heap->size - mem_heap_used))
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "Out of heap memory");
++
++   return VK_SUCCESS;
++}
++
++static VkResult
+ tu_create_memory(struct tu_device *device,
+                  struct tu_device_memory **mem_out,
+                  VkMemoryPropertyFlags mem_property,
+@@ -3565,6 +3584,11 @@
+                  VkDeviceSize size,
+                  const char *name)
+ {
++   bool is_lazy = mem_property & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
++   VkResult result = tu_check_heap_budget(device, size, is_lazy);
++   if (result != VK_SUCCESS)
++      return result;
++
+    struct tu_device_memory *mem =
+       (struct tu_device_memory *) vk_object_zalloc(
+          &device->vk, NULL, sizeof(*mem), VK_OBJECT_TYPE_DEVICE_MEMORY);
+@@ -3576,8 +3600,8 @@
+    mem->size = size;
+    mem->refcnt = 1;
+ 
+-   VkResult result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+-                                     size, 0, name);
++   result = _tu_init_memory(device, mem, mem_property, alloc_flags,
++                            size, 0, name);
+ 
+    if (result != VK_SUCCESS) {
+       vk_object_free(&device->vk, NULL, mem);
+@@ -3677,11 +3701,17 @@
+    VkResult result;
+ 
+    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+-
+-   struct tu_memory_heap *mem_heap = &device->physical_device->heap;
+-   uint64_t mem_heap_used = p_atomic_read(&mem_heap->used);
+-   if (mem_heap_used > mem_heap->size)
+-      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   assert(pAllocateInfo->memoryTypeIndex <
++          device->physical_device->memory.type_count);
++
++   VkMemoryPropertyFlags mem_property =
++      device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
++   bool is_lazy = mem_property & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
++   result = tu_check_heap_budget(device, pAllocateInfo->allocationSize, is_lazy);
++   if (result != VK_SUCCESS) {
++      tu_memory_emit_report(device, /* mem */ NULL, pAllocateInfo, result);
++      return result;
++   }
+ 
+    mem = (struct tu_device_memory *) vk_device_memory_create(
+       &device->vk, pAllocateInfo, pAllocator, sizeof(*mem));
+@@ -3777,8 +3807,6 @@
+       if (device->bo_sizes)
+          snprintf(name, ARRAY_SIZE(name), "vkAllocateMemory(%ldkb)",
+                   (long)DIV_ROUND_UP(pAllocateInfo->allocationSize, 1024));
+-      VkMemoryPropertyFlags mem_property =
+-         device->physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
+ 
+       result = _tu_init_memory(device, mem, mem_property, alloc_flags,
+                                pAllocateInfo->allocationSize, client_address,
+@@ -3878,15 +3906,18 @@
+    VkResult result = VK_SUCCESS;
+    mtx_lock(&mem->lazy_mutex);
+    if (!mem->lazy_initialized) {
+-      char name[64] = "lazy vkAllocateMemory()";
+-      if (dev->bo_sizes)
+-         snprintf(name, ARRAY_SIZE(name), "lazy vkAllocateMemory(%ldkb)",
+-                  (long)DIV_ROUND_UP(mem->size, 1024));
+-      result =
+-         tu_bo_init_new_explicit_iova(dev, &mem->vk.base,
+-                                      &mem->bo, mem->size, 0, 0,
+-                                      TU_BO_ALLOC_NO_FLAGS,
+-                                      &mem->lazy_vma, name);
++      result = tu_check_heap_budget(dev, mem->size, false);
++      if (result == VK_SUCCESS) {
++         char name[64] = "lazy vkAllocateMemory()";
++         if (dev->bo_sizes)
++            snprintf(name, ARRAY_SIZE(name), "lazy vkAllocateMemory(%ldkb)",
++                     (long)DIV_ROUND_UP(mem->size, 1024));
++         result =
++            tu_bo_init_new_explicit_iova(dev, &mem->vk.base,
++                                         &mem->bo, mem->size, 0, 0,
++                                         TU_BO_ALLOC_NO_FLAGS,
++                                         &mem->lazy_vma, name);
++      }
+       mem->lazy_initialized = true;
+ 
+       if (result == VK_SUCCESS) {
+@@ -4111,7 +4142,9 @@
+        */
+       vk_image_init(&device->vk, &images[i].vk, &image_info);
+ 
+-      TU_CALLX(device, tu_image_init)(device, &images[i], &image_info, DRM_FORMAT_MOD_INVALID, NULL);
++      VkResult res = TU_CALLX(device, tu_image_init)(device, &images[i], &image_info, DRM_FORMAT_MOD_INVALID, NULL);
++      if (res != VK_SUCCESS)
++         return res;
+ 
+       if (is_ds) {
+          depth_size = align64(depth_size, images[i].layout[0].base_align);
+--- a/src/freedreno/vulkan/tu_pass.h
++++ b/src/freedreno/vulkan/tu_pass.h
+@@ -32,6 +32,8 @@
+    VkAccessFlags2 dst_access_mask;
+    VkAccessFlags3KHR dst_access_mask2;
+    bool incoherent_ccu_color, incoherent_ccu_depth;
++   bool non_fb_local;
++   bool read_only_input_attachments;
+ };
+ 
+ struct tu_subpass_attachment
+--- a/src/freedreno/vulkan/tu_pass.cc
++++ b/src/freedreno/vulkan/tu_pass.cc
+@@ -57,6 +57,11 @@
+          dst_access_mask2 = access3->dstAccessMask3;
+       }
+    }
++
++   /* Dependencies with an EXTERNAL destination need a full WFI, but others
++    * don't unless there's a non-framebuffer-local dependency.
++    */
++   bool non_fb_local = dst == VK_SUBPASS_EXTERNAL;
+ 
+    /* We can conceptually break down the process of rewriting a sysmem
+     * renderpass into a gmem one into two parts:
+@@ -82,13 +87,16 @@
+     */
+ 
+    if (!vk_subpass_dependency_is_fb_local(dep, src_stage_mask, dst_stage_mask)) {
++      non_fb_local = false;
+       perf_debug((struct tu_device *)pass->base.device, "Disabling gmem rendering due to invalid subpass dependency");
+       for (int i = 0; i < ARRAY_SIZE(pass->gmem_pixels); i++)
+          pass->gmem_pixels[i] = 0;
+    }
+ 
+    struct tu_subpass_barrier *dst_barrier;
+-   if (dst == VK_SUBPASS_EXTERNAL) {
++   if (src == VK_SUBPASS_EXTERNAL) {
++      dst_barrier = &pass->subpasses[0].start_barrier;
++   } else if (dst == VK_SUBPASS_EXTERNAL) {
+       dst_barrier = &pass->end_barrier;
+    } else {
+       dst_barrier = &pass->subpasses[dst].start_barrier;
+@@ -100,6 +108,25 @@
+    dst_barrier->dst_access_mask |= dst_access_mask;
+    dst_barrier->src_access_mask2 |= src_access_mask2;
+    dst_barrier->dst_access_mask2 |= dst_access_mask2;
++   dst_barrier->non_fb_local |= non_fb_local;
++
++   /* Check if INPUT_ATTACHMENT_READ_BIT in the barrier could refer to a
++    * read-only input attachment, i.e. an input attachment which does not come
++    * from GMEM.
++    */
++   if (dst != VK_SUBPASS_EXTERNAL) {
++      for (unsigned i = dst; i < pass->subpass_count; i++) {
++         const struct tu_subpass *subpass = &pass->subpasses[i];
++         for (unsigned j = 0; j < subpass->input_count; j++) {
++            if (!subpass->input_attachments[j].patch_input_gmem) {
++               dst_barrier->read_only_input_attachments = true;
++               break;
++            }
++         }
++      }
++   } else {
++      dst_barrier->read_only_input_attachments = true;
++   }
+ }
+ 
+ /* We currently only care about undefined layouts, because we have to
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -116,6 +116,12 @@
+          /* If per_layer_viewport is true, the maximum number of layers written to.
+           */
+          uint8_t max_fdm_layers;
++
++         /* Whether there are read-only input attachments, i.e. input
++          * attachments that are not patched to read from GMEM. Only used for
++          * dynamic rendering.
++          */
++         bool read_only_input_attachments;
+       } fs;
+    };
+ };
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3371,6 +3371,10 @@
+       shader->fs.max_fdm_layers = key->max_fdm_layers;
+    }
+ 
++   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
++       key->read_only_input_attachments)
++      shader->fs.read_only_input_attachments = true;
++
+    for (unsigned i = 0; i < layout->num_sets; i++) {
+       if (layout->set[i].layout) {
+          shader->dynamic_descriptor_sizes[i] =
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -2440,8 +2440,8 @@
+       return;
+ 
+    if ((dst_va & 63) || (size & 63)) {
+-      tu_flush_for_access(&cmd->state.cache, TU_ACCESS_NONE,
+-                          TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
++      tu_flush_for_access<CHIP>(&cmd->state.cache, TU_ACCESS_NONE,
++                                TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
+       /* Wait for invalidations to land. */
+       cmd->state.cache.flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+       tu_emit_cache_flush<CHIP>(cmd);
+@@ -2455,9 +2455,9 @@
+                                     bool unaligned_store)
+ {
+    if (unaligned_store) {
+-      tu_flush_for_access(&cmd->state.cache,
+-                          TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
+-                          TU_ACCESS_NONE);
++      tu_flush_for_access<CHIP>(&cmd->state.cache,
++                                TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
++                                TU_ACCESS_NONE);
+    }
+ }
+ 
+@@ -4844,7 +4844,8 @@
+       }
+    }
+ 
+-   tu_flush_for_access(&cmd->state.renderpass_cache, TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
++   tu_flush_for_access<CHIP>(&cmd->state.renderpass_cache,
++                             TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
+ 
+    trace_end_gmem_clear(&cmd->rp_trace, cs);
+ }
+@@ -5360,8 +5361,8 @@
+       }
+    }
+ 
+-   tu_flush_for_access(&cmd->state.renderpass_cache,
+-                       TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
++   TU_CALLX(cmd->device, tu_flush_for_access)(
++      &cmd->state.renderpass_cache, TU_ACCESS_BLIT_WRITE_GMEM, TU_ACCESS_NONE);
+ 
+    trace_end_generic_clear(&cmd->rp_trace, cs);
+ }
+@@ -5556,8 +5557,8 @@
+       event_blit_run<CHIP>(cmd, cs, attachment, &blt_view, separate_stencil);
+    }
+ 
+-   tu_flush_for_access(&cmd->state.cache, TU_ACCESS_BLIT_WRITE_GMEM,
+-                       TU_ACCESS_NONE);
++   tu_flush_for_access<CHIP>(&cmd->state.cache, TU_ACCESS_BLIT_WRITE_GMEM,
++                             TU_ACCESS_NONE);
+ }
+ 
+ static bool
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -239,6 +239,9 @@
+    TU_CMD_FLAG_BLIT_CACHE_CLEAN = 1 << 11,
+    TU_CMD_FLAG_RTU_INVALIDATE = 1 << 12,
+    TU_CMD_FLAG_WAIT_FOR_BR = 1 << 13,
++   TU_CMD_FLAG_CACHE_INVALIDATE_GMEM = 1 << 14,
++   TU_CMD_FLAG_SUBPASS_SLICE_FENCE = 1 << 15,
++   TU_CMD_FLAG_SUBPASS_FENCE = 1 << 16,
+ 
+    TU_CMD_FLAG_ALL_CLEAN =
+       TU_CMD_FLAG_CCU_CLEAN_DEPTH |
+@@ -253,6 +256,7 @@
+       TU_CMD_FLAG_CCU_INVALIDATE_DEPTH |
+       TU_CMD_FLAG_CCU_INVALIDATE_COLOR |
+       TU_CMD_FLAG_CACHE_INVALIDATE |
++      TU_CMD_FLAG_CACHE_INVALIDATE_GMEM |
+       TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE |
+       TU_CMD_FLAG_CCHE_INVALIDATE |
+       /* Treat CP_WAIT_FOR_ME as a "cache" that needs to be invalidated when a
+@@ -329,6 +333,16 @@
+ 
+    /* Track whether conditional predicate for COND_REG_EXEC is changed in draw_cs */
+    bool draw_cs_writes_to_cond_pred;
++
++   /* Track whether there has been a pipeline barrier in the subpass with an
++    * INPUT_ATTACHMENT_READ destination access.
++    */
++   bool input_attachment_read_barrier;
++
++   /* Track whether any FS have used dynamic rendering with read-only input
++    * attachments.
++    */
++   bool read_only_input_attachments;
+ 
+    uint32_t drawcall_count;
+    /* G13/v27 (OPT-LOCAL-READ-GMEM): in-pass BY_REGION barriers targeting
+@@ -854,6 +868,7 @@
+                     struct tu_cs *cs,
+                     enum fd_gpu_event event);
+ 
++template <chip CHIP>
+ void
+ tu_flush_for_access(struct tu_cache_state *cache,
+                     enum tu_cmd_access_mask src_mask,
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -403,12 +403,37 @@
+    if (flushes & TU_CMD_FLAG_CACHE_INVALIDATE)
+       tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
+    if (flushes & TU_CMD_FLAG_BINDLESS_DESCRIPTOR_INVALIDATE) {
+-      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-            .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-            .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-      ));
+-   }
+-   if (CHIP >= A7XX && flushes & TU_CMD_FLAG_BLIT_CACHE_CLEAN)
++      if (CHIP < A8XX) {
++         tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++               .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
++               .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
++         ));
++      }
++      tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++      tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++   }
++
++   /* SUBPASS_SLICE_FENCE is a weaker version of:
++    * - CACHE_INVALIDATE (only invalidate UCHE GMEM aperture)
++    * - WAIT_FOR_IDLE (only make FS executions within a slice wait for RB done)
++    * We split the functionality in two flags. For each flag, if we already
++    * needed the stronger flush/wait, we can ignore it.
++    */
++   bool emit_cache_invalidate_gmem =
++      (flushes & TU_CMD_FLAG_CACHE_INVALIDATE_GMEM) &&
++      !(flushes & TU_CMD_FLAG_CACHE_INVALIDATE);
++   bool emit_subpass_wait =
++       (flushes & (TU_CMD_FLAG_SUBPASS_SLICE_FENCE |
++                   TU_CMD_FLAG_SUBPASS_FENCE)) &&
++        !(flushes & TU_CMD_FLAG_WAIT_FOR_IDLE);
++   bool emit_subpass_fence = emit_cache_invalidate_gmem || emit_subpass_wait;
++
++   if (CHIP >= A7XX && (flushes & TU_CMD_FLAG_BLIT_CACHE_CLEAN) &&
++       /* On newer HW SUBPASS_FENCE implicitly waits for resolve events to
++        * finish, so we don't need this if we're emitting it.
++        */
++       (!emit_subpass_fence ||
++         !cmd_buffer->device->physical_device->info->props.subpass_fence_cleans_resolve))
+       /* On A7XX, blit cache flushes are required to ensure blit writes are visible
+        * via UCHE. This isn't necessary on A6XX, all writes should be visible implictly.
+        */
+@@ -427,6 +452,28 @@
+       tu_emit_rt_workaround<CHIP>(cmd_buffer, cs);
+    if (flushes & TU_CMD_FLAG_WAIT_MEM_WRITES)
+       tu_cs_emit_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
++   if (emit_subpass_fence) {
++      /* Emit the stronger flushes in sysmem mode. We need this from
++       * experimentation.
++       */
++      tu_cond_exec_start(cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
++                             CP_COND_REG_EXEC_0_SYSMEM);
++      if (emit_cache_invalidate_gmem)
++         tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_CACHE_INVALIDATE);
++      if (emit_subpass_wait)
++         tu_cs_emit_wfi(cs);
++      tu_cond_exec_end(cs);
++
++      if (CHIP >= A8XX) {
++         tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_LABEL);
++         tu_emit_event_write<CHIP>(cmd_buffer, cs,
++                                   (flushes & TU_CMD_FLAG_SUBPASS_FENCE) ?
++                                   FD_SUBPASS_FENCE : FD_SUBPASS_SLICE_FENCE);
++         tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_LABEL);
++      } else {
++         tu_emit_event_write<CHIP>(cmd_buffer, cs, FD_SUBPASS_FENCE);
++      }
++   }
+    if (flushes & TU_CMD_FLAG_WAIT_FOR_IDLE)
+       tu_cs_emit_wfi(cs);
+    if (flushes & TU_CMD_FLAG_WAIT_FOR_ME)
+@@ -3961,6 +4008,19 @@
+    const struct tu_vsc_config *vsc = tu_vsc_config(cmd, tiling);
+    const struct tu_image_view *fdm = NULL;
+ 
++   /* For dynamic rendering, if we have read-only input attachments that are
++    * read at any point after an INPUT_ATTACHMENT_READ barrier, we may have to
++    * emit a CACHE_INVALIDATE before the whole render pass. This is because
++    * inside the render pass we will only emit a SUBPASS_FENCE, and unlike
++    * with classic renderpasses, we don't know whether there are read-only
++    * input attachments when emitting the barrier.
++    */
++   if (cmd->state.rp.read_only_input_attachments &&
++       cmd->state.rp.input_attachment_read_barrier) {
++      tu_flush_for_access<CHIP>(&cmd->state.cache, TU_ACCESS_NONE,
++                                TU_ACCESS_UCHE_READ);
++   }
++
+    /* Preamble save/restore for BINs doesn't handle PC_TESS_BASE, so we
+     * assume that PC_TESS_BASE is invalid after any GMEM pass.
+     */
+@@ -5797,6 +5857,7 @@
+    }
+ }
+ 
++template <chip CHIP>
+ void
+ tu_flush_for_access(struct tu_cache_state *cache,
+                     enum tu_cmd_access_mask src_mask,
+@@ -5883,6 +5944,18 @@
+     */
+    if (dst_mask & TU_ACCESS_CCHE_READ) {
+       flush_bits |= TU_CMD_FLAG_CCHE_INVALIDATE;
++   }
++
++   if (dst_mask & TU_ACCESS_UCHE_READ_GMEM) {
++      /* On a7xx+, use SUBPASS_FENCE (SUBPASS_SLICE_FENCE on a8xx) which
++       * guarantees accesses for GMEM accesses through UCHE instead of
++       * invalidating all of UCHE.
++       */
++      if (CHIP >= A7XX) {
++         flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE_GMEM;
++      } else {
++         flush_bits |= TU_CMD_FLAG_CACHE_INVALIDATE;
++      }
+    }
+ 
+    /* The blit cache is a special case dependency between CP_EVENT_WRITE::BLIT
+@@ -5914,6 +5987,7 @@
+    cache->flush_bits |= flush_bits;
+    cache->pending_flush_bits &= ~flush_bits;
+ }
++TU_GENX(tu_flush_for_access);
+ 
+ /* When translating Vulkan access flags to which cache is accessed
+  * (CCU/UCHE/sysmem), we should take into account both the access flags and
+@@ -6007,7 +6081,6 @@
+                        VK_ACCESS_2_INDEX_READ_BIT |
+                        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                        VK_ACCESS_2_UNIFORM_READ_BIT |
+-                       VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_2_SHADER_READ_BIT |
+                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+@@ -6046,8 +6119,6 @@
+                        VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT,
+                        SHADER_STAGES)) {
+        mask |= TU_ACCESS_UCHE_READ_GMEM;
+-       if (sparse_aliasing)
+-          mask |= TU_ACCESS_UCHE_INCOHERENT_READ;
+    }
+ 
+    if (gfx_read_access(flags, stages,
+@@ -6286,7 +6357,8 @@
+ template <chip CHIP>
+ static void
+ tu_flush_for_stage(struct tu_cache_state *cache,
+-                   enum tu_stage src_stage, enum tu_stage dst_stage)
++                   enum tu_stage src_stage, enum tu_stage dst_stage,
++                   bool by_region)
+ {
+    /* Even if the source is the host or CP, the destination access could
+     * generate invalidates that we have to wait to complete.
+@@ -6296,8 +6368,8 @@
+       src_stage = TU_STAGE_BR;
+ 
+    if (src_stage >= dst_stage) {
+-      cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+       if (dst_stage <= TU_STAGE_BV) {
++         cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+          cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_BR;
+ 
+          /* Extending on the comment in vk2tu_single_stage(), up to a8xx,
+@@ -6313,6 +6385,11 @@
+             else
+                cache->pending_flush_bits |= TU_CMD_FLAG_WAIT_FOR_ME;
+          }
++      } else {
++         if (CHIP >= A7XX && by_region)
++            cache->flush_bits |= TU_CMD_FLAG_SUBPASS_SLICE_FENCE;
++         else
++            cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+       }
+    }
+ }
+@@ -6330,6 +6407,8 @@
+    dst->sysmem_single_prim_mode |= src->sysmem_single_prim_mode;
+    dst->draw_cs_writes_to_cond_pred |= src->draw_cs_writes_to_cond_pred;
+    dst->shared_viewport |= src->shared_viewport;
++   dst->read_only_input_attachments |= src->read_only_input_attachments;
++   dst->input_attachment_read_barrier |= src->input_attachment_read_barrier;
+ 
+    dst->drawcall_bandwidth_per_sample_sum +=
+       src->drawcall_bandwidth_per_sample_sum;
+@@ -6727,11 +6806,29 @@
+    if (barrier->incoherent_ccu_depth)
+       src_flags |= TU_ACCESS_CCU_DEPTH_INCOHERENT_WRITE;
+ 
+-   tu_flush_for_access(cache, src_flags, dst_flags);
++   /* If there may be accesses to input attachments not in GMEM, expand the
++    * invalidate to all of UCHE.
++    */
++   if (barrier->read_only_input_attachments &&
++       (dst_flags & TU_ACCESS_UCHE_READ_GMEM)) {
++      if (cmd_buffer->device->vk.enabled_features.sparseResidencyAliased)
++         dst_flags |= TU_ACCESS_UCHE_INCOHERENT_READ;
++      else
++         dst_flags |= TU_ACCESS_UCHE_READ;
++   }
++
++   tu_flush_for_access<CHIP>(cache, src_flags, dst_flags);
+ 
+    enum tu_stage src_stage = vk2tu_src_stage(cmd_buffer->device, src_stage_vk);
+    enum tu_stage dst_stage = vk2tu_dst_stage(cmd_buffer->device, dst_stage_vk);
+-   tu_flush_for_stage<CHIP>(cache, src_stage, dst_stage);
++   tu_flush_for_stage<CHIP>(cache, src_stage, dst_stage, !barrier->non_fb_local);
++
++   /* An input attachment that is not in GMEM is read from sysmem, earlier subpass may have stored it with a CCU_RESOLVE
++    * event. SUBPASS_SLICE_FENCE does not seem to wait for CCU_RESOLVE, but SUBPASS_FENCE does. (Mesa MR !46139)
++    */
++   if (barrier->read_only_input_attachments && (dst_flags & TU_ACCESS_UCHE_READ_GMEM) &&
++       (cache->flush_bits & TU_CMD_FLAG_SUBPASS_SLICE_FENCE))
++      cache->flush_bits |= TU_CMD_FLAG_SUBPASS_FENCE;
+ }
+ 
+ template <chip CHIP>
+@@ -7119,6 +7216,22 @@
+    }
+ }
+ 
++/* Sometimes, due to feedback loops, input attachments may read the result of
++ * clears or resolve events without any intervening draw that would otherwise
++ * require a pipeline barrier/dependency. When this happens we have to
++ * invalidate ourselves.
++ */
++template <chip CHIP>
++static void
++tu_feedback_invalidate(struct tu_cmd_buffer *cmd)
++{
++   tu_flush_for_access<CHIP>(&cmd->state.renderpass_cache,
++                             TU_ACCESS_BLIT_WRITE_GMEM,
++                             TU_ACCESS_UCHE_READ_GMEM);
++   tu_flush_for_stage<CHIP>(&cmd->state.renderpass_cache,
++                            TU_STAGE_BR, TU_STAGE_BR, true);
++}
++
+ template <chip CHIP>
+ VKAPI_ATTR void VKAPI_CALL
+ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+@@ -7207,9 +7320,7 @@
+    cmd->state.renderpass_cache.flush_bits = 0;
+ 
+    if (pass->subpasses[0].feedback_invalidate) {
+-      cmd->state.renderpass_cache.flush_bits |=
+-         TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_BLIT_CACHE_CLEAN |
+-         TU_CMD_FLAG_WAIT_FOR_IDLE;
++      tu_feedback_invalidate<CHIP>(cmd);
+    }
+ 
+    tu_lrz_begin_renderpass<CHIP>(cmd);
+@@ -7510,8 +7621,8 @@
+     */
+    if (cmd->device->physical_device->info->chip == 6) {
+       struct tu_cache_state *cache = &cmd->state.renderpass_cache;
+-      tu_flush_for_access(cache, TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
+-                          TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
++      tu_flush_for_access<CHIP>(cache, TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE,
++                                TU_ACCESS_CCU_COLOR_INCOHERENT_WRITE);
+       cache->flush_bits |= TU_CMD_FLAG_WAIT_FOR_IDLE;
+    }
+ }
+@@ -7641,9 +7752,7 @@
+    tu_subpass_barrier<CHIP>(cmd, &cmd->state.subpass->start_barrier, false);
+ 
+    if (cmd->state.subpass->feedback_invalidate) {
+-      cmd->state.renderpass_cache.flush_bits |=
+-         TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_BLIT_CACHE_CLEAN |
+-         TU_CMD_FLAG_WAIT_FOR_IDLE;
++      tu_feedback_invalidate<CHIP>(cmd);
+    }
+ 
+    tu_fill_render_pass_state(&cmd->state.vk_rp,
+@@ -8528,10 +8637,14 @@
+       tu6_emit_fs_params(cmd);
+ }
+ 
++template <chip CHIP>
+ static void
+ tu_flush_dynamic_input_attachments(struct tu_cmd_buffer *cmd)
+ {
+    struct tu_shader *fs = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++
++   if (fs->fs.read_only_input_attachments)
++      cmd->state.rp.read_only_input_attachments = true;
+ 
+    if (!fs->fs.dynamic_input_attachments_used)
+       return;
+@@ -8542,9 +8655,7 @@
+     * but for dynamic renderpasses.
+     */
+    if (!cmd->state.blit_cache_cleaned) {
+-      cmd->state.renderpass_cache.flush_bits |=
+-         TU_CMD_FLAG_CACHE_INVALIDATE | TU_CMD_FLAG_BLIT_CACHE_CLEAN |
+-         TU_CMD_FLAG_WAIT_FOR_IDLE;
++      tu_feedback_invalidate<CHIP>(cmd);
+    }
+ }
+ 
+@@ -8603,7 +8714,7 @@
+       rp->drawcall_bandwidth_per_sample_sum += stencil_bandwidth * 2;
+ 
+    if (cmd->state.dirty & TU_CMD_DIRTY_FS)
+-      tu_flush_dynamic_input_attachments(cmd);
++      tu_flush_dynamic_input_attachments<CHIP>(cmd);
+ 
+    tu_emit_cache_flush_renderpass<CHIP>(cmd);
+ 
+@@ -10651,6 +10762,7 @@
+       }
+    }
+ 
++   bool by_region = false;
+    if (cmd->state.pass) {
+       const VkPipelineStageFlags framebuffer_space_stages =
+          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+@@ -10682,14 +10794,28 @@
+           (dstStage & ~framebuffer_space_stages)) {
+          cmd->state.rp.disable_gmem = true;
+          cmd->state.rp.gmem_disable_reason = "Non-framebuffer-space barrier";
+-      } else if (dst_flags & TU_ACCESS_UCHE_READ_GMEM) {
+-         /* G13/v27 (OPT-LOCAL-READ-GMEM): count GMEM-safe BY_REGION local-read barriers. */
+-         cmd->state.rp.local_read_barriers++;
++         by_region = false;
++      } else {
++         by_region = true;
++         if (dst_flags & TU_ACCESS_UCHE_READ_GMEM) {
++            /* G13/v27 (OPT-LOCAL-READ-GMEM): count GMEM-safe BY_REGION local-read barriers. */
++            cmd->state.rp.local_read_barriers++;
++         }
+       }
+    }
+ 
+    struct tu_cache_state *cache =
+-      cmd->state.pass  ? &cmd->state.renderpass_cache : &cmd->state.cache;
++      cmd->state.pass ? &cmd->state.renderpass_cache : &cmd->state.cache;
++
++   /* Assume that pipeline barriers outside of the renderpass that use
++    * INPUT_ATTACHMENT_READ_BIT refer to read-only input attachments.
++    */
++   if (!cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM)) {
++      if (cmd->device->vk.enabled_features.sparseResidencyAliased)
++         dst_flags |= TU_ACCESS_UCHE_INCOHERENT_READ;
++      else
++         dst_flags |= TU_ACCESS_UCHE_READ;
++   }
+ 
+    /* a750 has a HW bug where writing a UBWC compressed image with a compute
+     * shader followed by reading it as a texture (or readonly image) requires
+@@ -10720,12 +10846,16 @@
+       cache->pending_flush_bits &= ~TU_CMD_FLAG_CACHE_CLEAN;
+    }
+ 
+-   tu_flush_for_access(cache, src_flags, dst_flags);
++   if (cmd->state.pass && (dst_flags & TU_ACCESS_UCHE_READ_GMEM))
++      cmd->state.rp.input_attachment_read_barrier = true;
++
++   TU_CALLX(cmd->device, tu_flush_for_access)(cache, src_flags, dst_flags);
+ 
+    if (!no_sync) {
+       enum tu_stage src_stage = vk2tu_src_stage(cmd->device, srcStage);
+       enum tu_stage dst_stage = vk2tu_dst_stage(cmd->device, dstStage);
+-      TU_CALLX(cmd->device, tu_flush_for_stage)(cache, src_stage, dst_stage);
++      TU_CALLX(cmd->device, tu_flush_for_stage)(cache, src_stage, dst_stage,
++                                                by_region);
+    }
+ }
+ 
+@@ -10921,7 +11051,7 @@
+     * Flush CCU in order to make the results of previous transfer
+     * operation visible to CP.
+     */
+-   tu_flush_for_access(cache, TU_ACCESS_NONE, TU_ACCESS_SYSMEM_WRITE);
++   tu_flush_for_access<CHIP>(cache, TU_ACCESS_NONE, TU_ACCESS_SYSMEM_WRITE);
+ 
+    /* Flags that only require a top-of-pipe event. DrawIndirect parameters are
+     * read by the CP, so the draw indirect stage counts as top-of-pipe too.
+@@ -10969,7 +11099,7 @@
+    }
+ 
+    /* Make sure the result of this write is visible to others. */
+-   tu_flush_for_access(cache, TU_ACCESS_CP_WRITE, TU_ACCESS_NONE);
++   tu_flush_for_access<CHIP>(cache, TU_ACCESS_CP_WRITE, TU_ACCESS_NONE);
+ }
+ TU_GENX(tu_CmdWriteBufferMarker2AMD);
+ 
+@@ -10995,5 +11125,6 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
+    struct tu_cache_state *cache = &cmd->state.cache;
+-   tu_flush_for_access(cache, TU_ACCESS_CP_WRITE, (enum tu_cmd_access_mask)0);
+-}
++   TU_CALLX(cmd->device, tu_flush_for_access)(cache, TU_ACCESS_CP_WRITE,
++                                              (enum tu_cmd_access_mask)0);
++}
