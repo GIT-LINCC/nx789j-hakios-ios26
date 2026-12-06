@@ -217,7 +217,115 @@ enum rw_fp_f2_status {
 	RW_FP_F2_ERR_KEYMASTER_REQ      = -13,          /* keymaster64 HMAC provisioning not ready */
 	RW_FP_F2_ERR_TA_FAILED          = -14,          /* TA returned non-zero gf_error */
 	RW_FP_F2_ERR_CAPACITY           = -15,          /* > 5 enrolled templates */
+	RW_FP_F2_ERR_QTEE_NOT_READY     = -16,          /* live probe-qtee has not confirmed SMCINVOKE+SHM_BRIDGE */
+	RW_FP_F2_ERR_DMA_UNSAFE         = -17,          /* >=4 GiB, unaligned, overflow, or overlapping DMA */
+	RW_FP_F2_ERR_BUFFER_TOO_SMALL   = -18,          /* SHM buffer cannot hold marshaled MINK packet */
 	RW_FP_F2_ERR_NO_MATCH           = RW_BIO_ERR_NO_MATCH,
+};
+
+/*
+ * Wave 7: Upstream Linux qcom_tzmem / qcom_scm SHM_BRIDGE + smcinvoke MINK wire ABI
+ * (drivers/firmware/qcom/qcom_tzmem.c, qcom_scm.c, drivers/soc/qcom/smcinvoke.c).
+ * STRICTLY GATED OFF AT BOOT until live `redwood_bio_ctl probe-qtee` confirms both
+ * SMCINVOKE (0x32000600) and SHM_BRIDGE (0x02000C1E) availability on SM8750 QTEE.
+ */
+#define RW_GF95_QCOM_PAGE_SIZE          4096u
+#define RW_GF95_QCOM_SHM_MAX_BYTES      (16u * 1024u * 1024u) /* 16 MiB cap (covers 13.95 MiB TA + sbuf) */
+#define RW_GF95_QCOM_SCM_PERM_EXEC      0x1u
+#define RW_GF95_QCOM_SCM_PERM_WRITE     0x2u
+#define RW_GF95_QCOM_SCM_PERM_READ      0x4u
+#define RW_GF95_QCOM_SCM_PERM_RW        (RW_GF95_QCOM_SCM_PERM_READ | RW_GF95_QCOM_SCM_PERM_WRITE)
+#define RW_GF95_QCOM_SCM_VMID_HLOS      0x3u
+#define RW_GF95_QCOM_SHM_NUM_VM_SHIFT   9u              /* upstream QCOM_SHM_BRIDGE_NUM_VM_SHIFT */
+#define RW_GF95_QCOM_SHM_MAX_VMS        4u
+#define RW_GF95_QCOM_SMC64_SHM_ENABLE   0x42000C1Cu
+#define RW_GF95_QCOM_SMC64_SHM_DELETE   0x42000C1Du
+#define RW_GF95_QCOM_SMC64_SHM_CREATE   0x42000C1Eu
+#define RW_GF95_QCOM_SCM_ARGS_SHM_NEW   0x00000004u     /* QCOM_SCM_ARGS(4, VAL, VAL, VAL, VAL) */
+#define RW_GF95_QCOM_SCM_ARGS_SHM_DEL   0x00000001u     /* QCOM_SCM_ARGS(1, VAL) */
+#define RW_GF95_QCOM_SCM_ARGS_SMCINVOKE 0x00000224u     /* QCOM_SCM_ARGS(4, RW, VAL, RW, VAL) */
+#define RW_GF95_SMCINVOKE_ARG_ALIGN     8u              /* SMCINVOKE_ARGS_ALIGN_SIZE */
+#define RW_GF95_SMCINVOKE_MAX_ARGS      16u
+#define RW_GF95_SMCINVOKE_ROOT_OBJ      0u
+#define RW_GF95_SMCINVOKE_RESULT_OK     0
+#define RW_GF95_SMCINVOKE_RESULT_INB    3               /* SMCINVOKE_RESULT_INBOUND_REQ_NEEDED */
+#define RW_GF95_QSEECOMPAT_COUNTS_OPEN  0x1001u         /* IClientEnv_OP_open: 1 BI, 0 BO, 0 OI, 1 OO */
+
+/* Upstream drivers/soc/qcom/smcinvoke.c wire structs */
+struct rw_gf95_smcinvoke_msg_hdr {
+	uint32_t tzhandle;
+	uint32_t op;
+	uint32_t counts;
+};
+_Static_assert(sizeof(struct rw_gf95_smcinvoke_msg_hdr) == 12u, "smcinvoke_msg_hdr must be 12 B");
+
+struct rw_gf95_smcinvoke_buf_hdr {
+	uint32_t offset;
+	uint32_t size;
+};
+_Static_assert(sizeof(struct rw_gf95_smcinvoke_buf_hdr) == 8u, "smcinvoke_buf_hdr must be 8 B");
+
+union rw_gf95_smcinvoke_tz_arg {
+	struct rw_gf95_smcinvoke_buf_hdr b;
+	uint32_t                         tzhandle;
+	uint64_t                         raw;
+};
+_Static_assert(sizeof(union rw_gf95_smcinvoke_tz_arg) == 8u, "smcinvoke_tz_arg must be 8 B");
+
+/* Boot-default OFF runtime gate armed ONLY after live probe-qtee confirms QTEE capabilities */
+struct rw_fp_f2_qtee_gate {
+	bool     initialized;
+	bool     explicit_opt_in;
+	bool     probed;
+	bool     smcinvoke_avail;
+	bool     shm_bridge_avail;
+	bool     armed;                                 /* true ONLY when opt-in + probed + both avail */
+	uint64_t dma_max_phys;                          /* strictly <= 0xFFFFFFFFULL (<4 GiB) */
+};
+
+/* Pre-encoded low-4GiB contiguous DMA & SHM_BRIDGE create/delete SCM descriptor */
+struct rw_gf95_shm_bridge_desc {
+	uint64_t phys_addr;
+	uint32_t size_bytes;
+	uint32_t ns_perm;
+	uint32_t s_perm;
+	uint32_t num_ns_vms;
+	uint16_t ns_vmids[RW_GF95_QCOM_SHM_MAX_VMS];
+	uint32_t create_smc_id;                         /* 0x42000C1E */
+	uint32_t create_arginfo;                        /* 0x00000004 */
+	uint64_t pfn_and_ns_perm;                       /* phys_addr | ns_perm */
+	uint64_t ipfn_and_s_perm;                       /* phys_addr | s_perm */
+	uint64_t size_and_flags;                        /* size_bytes | (num_ns_vms << 9) */
+	uint64_t ns_vmids_packed;                       /* 16-bit packed VMIDs */
+	uint32_t delete_smc_id;                         /* 0x42000C1D */
+	uint32_t delete_arginfo;                        /* 0x00000001 */
+	uint64_t bridge_handle;                         /* non-zero once activated by QTEE */
+	bool     active;
+};
+
+struct rw_gf95_smcinvoke_buf_slice {
+	const void *ptr;
+	uint32_t    len;
+};
+
+struct rw_gf95_smcinvoke_out_slice {
+	void    *ptr;
+	uint32_t cap;
+	uint32_t actual_len;
+};
+
+/* Ready-to-dispatch SMCINVOKE_TZ_CMD (0x32000600) SCM call descriptor */
+struct rw_gf95_smcinvoke_invoke_desc {
+	uint32_t smc_id;                                /* 0x32000600 */
+	uint32_t arginfo;                               /* 0x00000224 */
+	uint64_t args[4];                               /* [0]=in_pa [1]=in_len [2]=out_pa [3]=out_len */
+	uint64_t in_bridge_handle;
+	uint64_t out_bridge_handle;
+	uint32_t tzhandle;
+	uint32_t op;
+	uint32_t counts;
+	uint32_t in_msg_bytes;
+	uint32_t out_msg_bytes;
 };
 
 enum rw_fp_f2_transport_kind {
@@ -331,5 +439,51 @@ int  rw_fp_f2_on_ta_notify(struct rw_fp_f2_client *c, const struct rw_gf95_msg *
 struct rw_bio_qsee_ops rw_fp_f2_make_qsee_ops(void);
 
 size_t rw_fp_f2_format_status(const struct rw_fp_f2_client *c, char *buf, size_t cap);
+
+/* ---- Wave 7: Low-4GiB SHM_BRIDGE & SMCINVOKE descriptor builder API (boot-default OFF) ---- */
+
+void rw_fp_f2_qtee_gate_init(struct rw_fp_f2_qtee_gate *gate);
+int  rw_fp_f2_qtee_gate_apply_caps(struct rw_fp_f2_qtee_gate *gate,
+    const struct redwood_fp_qtee_caps *caps, bool explicit_opt_in);
+void rw_fp_f2_qtee_gate_disarm(struct rw_fp_f2_qtee_gate *gate);
+
+bool rw_fp_f2_validate_dma_region(uint64_t phys_addr, uint32_t size_bytes, uint64_t max_phys);
+bool rw_fp_f2_dma_regions_overlap(const struct rw_gf95_shm_bridge_desc *a,
+    const struct rw_gf95_shm_bridge_desc *b);
+
+int  rw_fp_f2_build_shm_bridge_create(const struct rw_fp_f2_qtee_gate *gate,
+    uint64_t phys_addr, uint32_t size_bytes, uint32_t ns_perm, uint32_t s_perm,
+    const uint16_t *vmids_opt, uint32_t num_vms, struct rw_gf95_shm_bridge_desc *out_desc);
+int  rw_fp_f2_shm_bridge_activate(struct rw_gf95_shm_bridge_desc *desc, uint64_t bridge_handle);
+int  rw_fp_f2_build_shm_bridge_delete(const struct rw_gf95_shm_bridge_desc *desc,
+    uint32_t *out_smc_id, uint32_t *out_arginfo, uint64_t *out_handle);
+void rw_fp_f2_shm_bridge_teardown(struct rw_gf95_shm_bridge_desc *desc, void *mapped_va_opt);
+
+int  rw_fp_f2_marshal_smcinvoke_req(const struct rw_fp_f2_qtee_gate *gate,
+    uint32_t tzhandle, uint32_t op,
+    const struct rw_gf95_smcinvoke_buf_slice *bi, uint8_t n_bi,
+    const uint32_t *bo_caps, uint8_t n_bo,
+    const uint32_t *oi_handles, uint8_t n_oi,
+    uint8_t n_oo,
+    const struct rw_gf95_shm_bridge_desc *in_shm, void *in_buf,
+    const struct rw_gf95_shm_bridge_desc *out_shm, void *out_buf,
+    struct rw_gf95_smcinvoke_invoke_desc *out_desc);
+
+int  rw_fp_f2_unmarshal_smcinvoke_resp(const void *out_buf, uint32_t out_len,
+    uint8_t n_bo, struct rw_gf95_smcinvoke_out_slice *bo_out,
+    uint8_t n_oo, uint32_t *oo_handles_out,
+    int32_t *out_tz_result);
+
+int  rw_fp_f2_build_qseecompat_open_loader(const struct rw_fp_f2_qtee_gate *gate,
+    const struct rw_gf95_shm_bridge_desc *in_shm, void *in_buf,
+    const struct rw_gf95_shm_bridge_desc *out_shm, void *out_buf,
+    struct rw_gf95_smcinvoke_invoke_desc *out_desc);
+
+int  rw_fp_f2_build_qseecompat_mod_cmd(const struct rw_fp_f2_qtee_gate *gate,
+    uint32_t ta_tzhandle, const void *cmd_buf, uint32_t cmd_len, uint32_t resp_cap,
+    const uint32_t mem_obj_handles_opt[4],
+    const struct rw_gf95_shm_bridge_desc *in_shm, void *in_buf,
+    const struct rw_gf95_shm_bridge_desc *out_shm, void *out_buf,
+    struct rw_gf95_smcinvoke_invoke_desc *out_desc);
 
 #endif /* _USERLAND_REDWOOD_FP_F2_H_ */

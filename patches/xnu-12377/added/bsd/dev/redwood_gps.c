@@ -2310,9 +2310,11 @@ gps_engine_str(uint32_t eng)
 }
 
 size_t
-rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap)
+rw_gps_format_probe_ex(const struct rw_gps_probe_state *st, const struct rw_gps_ring *ring,
+    char *buf, size_t cap)
 {
 	int n;
+	uint32_t duty_ms, duty_acc, active_readers = 0u, ring_drops = 0u;
 
 	if (buf == NULL || cap == 0u) {
 		return 0u;
@@ -2320,6 +2322,20 @@ rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap)
 	if (st == NULL) {
 		buf[0] = '\0';
 		return 0u;
+	}
+
+	duty_ms = (st->desired_min_interval_ms != 0u) ? st->desired_min_interval_ms : 1000u;
+	duty_acc = (st->desired_accuracy_level >= (uint8_t)RW_GPS_ACCURACY_LOW &&
+	    st->desired_accuracy_level <= (uint8_t)RW_GPS_ACCURACY_HIGH) ?
+	    (uint32_t)st->desired_accuracy_level : (uint32_t)RW_GPS_ACCURACY_HIGH;
+
+	if (ring != NULL) {
+		for (uint32_t i = 0u; i < RW_GPS_MAX_READERS; i++) {
+			if (ring->readers[i].active) {
+				active_readers++;
+			}
+		}
+		ring_drops = ring->evt_drops;
 	}
 
 	n = snprintf(buf, cap,
@@ -2330,7 +2346,8 @@ rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap)
 	    "orbits=%u/%u(valid=%uh,xtra=%u/%u) "
 	    "assist(utc=%u,pos=%u) "
 	    "eng=%s s2=%u rx=%u/%u tx=%u/%u fix=%u/%u ttff=%ums areq=%u xto=%u "
-	    "pos=(%lld,%lld,u=%dmm,alt=%dmm) sv=(%u/%u,snr=%dmdb)",
+	    "pos=(%lld,%lld,u=%dmm,alt=%dmm) sv=(%u/%u,snr=%dmdb) "
+	    "duty=(%ums,acc=%u) ring(r=%u/%u,drop=%u)",
 	    rw_gps_state_verdict(st),
 	    st->transport_bound ? "bound" : (st->loc_found ? "seen" : "inactive"),
 	    st->lun5_touched ? 1u : 0u,
@@ -2353,12 +2370,20 @@ rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap)
 	    (long long)st->last_pos.lat_e7, (long long)st->last_pos.lon_e7,
 	    st->last_pos.hor_unc_mm, st->last_pos.alt_msl_mm,
 	    (unsigned)st->last_sv.tracking_count, (unsigned)st->last_sv.count,
-	    st->last_sv.max_snr_mdb);
+	    st->last_sv.max_snr_mdb,
+	    duty_ms, duty_acc,
+	    active_readers, (unsigned)RW_GPS_MAX_READERS, ring_drops);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
 	}
 	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
+size_t
+rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap)
+{
+	return rw_gps_format_probe_ex(st, NULL, buf, cap);
 }
 
 /* ========================================================================== *
@@ -2691,11 +2716,11 @@ static int
 sysctl_nx789j_gps_probe(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
-	char buf[512];
+	char buf[640];
 
 	lck_mtx_lock(&gps_lock);
 	gps_ensure_init_locked();
-	(void)rw_gps_format_probe(&g_gps_state, buf, sizeof(buf));
+	(void)rw_gps_format_probe_ex(&g_gps_state, &g_gps_ring, buf, sizeof(buf));
 	lck_mtx_unlock(&gps_lock);
 
 	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);

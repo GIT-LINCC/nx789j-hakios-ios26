@@ -49,6 +49,7 @@ HAL_H = REPO / "userland/redwood_bio_hal.h"
 HAL_C = REPO / "userland/redwood_bio_hal.c"
 F2_H = REPO / "userland/redwood_fp_f2.h"
 F2_C = REPO / "userland/redwood_fp_f2.c"
+VERIFY_LIVE_PY = REPO / "scripts/userland/verify_bio_gnss_live.py"
 THIS_PY = Path(__file__).resolve()
 
 C_HARNESS = r"""
@@ -612,11 +613,232 @@ static void test_wave6_delmar_pipeline_and_qtee_abi(void) {
     for (size_t i = 0; i < sizeof(sec); i++) assert(sec[i] == 0u);
 }
 
+static bool mock_scm_avail_both(void *ctx, uint32_t fn_id) {
+    (void)ctx;
+    return (fn_id == RW_FP_QCOM_SMC_SMCINVOKE ||
+            fn_id == RW_FP_QCOM_SMC_SHM_CREATE ||
+            fn_id == RW_FP_QCOM_SMC_SHM_DELETE ||
+            fn_id == RW_FP_QCOM_SMC_SHM_ENABLE);
+}
+
+static void test_wave7_shm_bridge_and_smcinvoke_builder(void) {
+    struct rw_fp_f2_qtee_gate gate;
+    struct redwood_fp_qtee_caps qcaps;
+    struct rw_gf95_shm_bridge_desc in_shm, out_shm, bad_shm;
+    struct rw_gf95_smcinvoke_invoke_desc inv;
+    uint8_t in_buf[8192];
+    uint8_t out_buf[8192];
+
+    /* 1. Boot-default OFF: gate MUST start disarmed and reject every SHM_BRIDGE / SMCINVOKE build */
+    rw_fp_f2_qtee_gate_init(&gate);
+    assert(gate.initialized && !gate.armed && !gate.explicit_opt_in);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &in_shm) == RW_FP_F2_ERR_DISABLED);
+
+    /* 2. Live probe-qtee capability gating: partial/unprobed/SEP-spoofed/no-opt-in MUST NOT arm */
+    memset(&qcaps, 0, sizeof(qcaps));
+    qcaps.abi_version = 1u;
+    qcaps.probed = 0u;
+    qcaps.smcinvoke_call_id = RW_FP_QCOM_SMC_SMCINVOKE;
+    qcaps.shm_bridge_create_id = RW_FP_QCOM_SMC_SHM_CREATE;
+    qcaps.qseecompat_apploader_uid = RW_FP_QTEE_APPLOADER_UID;
+    qcaps.smcinvoke_avail = 1u;
+    qcaps.shm_bridge_avail = 1u;
+    qcaps.dma_max_phys_addr = RW_FP_QTEE_DMA_MAX_PHYS;
+    qcaps.sep_apple_pay_supported = 0u;
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_ERR_QTEE_NOT_READY && !gate.armed);
+
+    qcaps.probed = 1u;
+    qcaps.shm_bridge_avail = 0u;
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_ERR_QTEE_NOT_READY && !gate.armed);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &in_shm) == RW_FP_F2_ERR_QTEE_NOT_READY);
+
+    qcaps.shm_bridge_avail = 1u;
+    qcaps.sep_apple_pay_supported = 1u; /* hard SEP redline */
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_ERR_SEP_REQUIRED && !gate.armed);
+
+    qcaps.sep_apple_pay_supported = 0u;
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, false) == RW_FP_F2_ERR_DISABLED && !gate.armed);
+
+    /* Real kernel probe_qtee_caps populates exact struct -> explicit opt-in arms gate */
+    struct rw_fp_state fp_st;
+    rw_fp_state_reset(&fp_st);
+    struct rw_fp_hw_ops qops = k_hw_ops;
+    qops.scm_is_call_avail = mock_scm_avail_both;
+    rw_fp_probe_qtee_caps(&fp_st, &qops, NULL, &qcaps);
+    assert(qcaps.probed == 1u && qcaps.smcinvoke_avail == 1u && qcaps.shm_bridge_avail == 1u);
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_OK && gate.armed);
+
+    /* Emit real C-formatted QTEE_CAPS + hw.nx789j_fp_probe for Python verifier E2E check */
+    char fp_probe_line[512];
+    assert(rw_fp_format_probe(&fp_st, fp_probe_line, sizeof(fp_probe_line)) > 80u);
+    printf("E2E_QTEE_CAPS: QTEE_CAPS: probed=%u smcinvoke(0x%08x)=%u shm_bridge(0x%08x)=%u "
+           "apploader_uid=0x%x dma_max=0x%llx spi_clk(ref=%u,en=%u,dis=%u) sep_apple_pay=%u\n",
+        qcaps.probed, qcaps.smcinvoke_call_id, qcaps.smcinvoke_avail,
+        qcaps.shm_bridge_create_id, qcaps.shm_bridge_avail,
+        qcaps.qseecompat_apploader_uid, (unsigned long long)qcaps.dma_max_phys_addr,
+        qcaps.spi_clk_refcnt, qcaps.spi_clk_enable_count, qcaps.spi_clk_disable_count,
+        qcaps.sep_apple_pay_supported);
+    printf("E2E_FP_PROBE: %s\n", fp_probe_line);
+
+    /* 3. Low-4GiB contiguous DMA & 4 KiB page-alignment / W^X / VMID boundary matrix */
+    /* Exact top valid low-4GiB page (0xFFFFF000 + 0x1000 == 0x100000000) passes */
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0xFFFFF000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_OK);
+    /* Crossing 4 GiB, >= 4 GiB, unaligned phys/size, zero, > 16 MiB MUST fail */
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0xFFFFF000ULL, 8192u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_ERR_DMA_UNSAFE);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x100000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_ERR_DMA_UNSAFE);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000800ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_ERR_DMA_UNSAFE);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4097u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_ERR_DMA_UNSAFE);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_ERR_DMA_UNSAFE);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 32u * 1024u * 1024u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &bad_shm) == RW_FP_F2_ERR_DMA_UNSAFE);
+    /* W^X EXEC permission forbidden */
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW | RW_GF95_QCOM_SCM_PERM_EXEC, RW_GF95_QCOM_SCM_PERM_RW,
+        NULL, 0u, &bad_shm) == RW_FP_F2_ERR_INVALID_ARG);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_EXEC,
+        NULL, 0u, &bad_shm) == RW_FP_F2_ERR_INVALID_ARG);
+    /* Duplicate / zero / oversized VMID list rejected */
+    const uint16_t dup_vms[2] = { 3u, 3u };
+    const uint16_t zero_vms[1] = { 0u };
+    const uint16_t multi_vms[2] = { RW_GF95_QCOM_SCM_VMID_HLOS, 0x2Cu };
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, dup_vms, 2u, &bad_shm) == RW_FP_F2_ERR_INVALID_ARG);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, zero_vms, 1u, &bad_shm) == RW_FP_F2_ERR_INVALID_ARG);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, multi_vms, 2u, &bad_shm) == RW_FP_F2_OK);
+    assert(bad_shm.num_ns_vms == 2u &&
+           bad_shm.size_and_flags == (4096ULL | (2ULL << RW_GF95_QCOM_SHM_NUM_VM_SHIFT)) &&
+           bad_shm.ns_vmids_packed == 0x002C0003ULL);
+
+    /* 4. Build & activate paired low-4GiB IN/OUT SHM bridges (8 KiB each, exact upstream register encoding) */
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 8192u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &in_shm) == RW_FP_F2_OK);
+    assert(in_shm.create_smc_id == RW_GF95_QCOM_SMC64_SHM_CREATE && in_shm.create_arginfo == 4u);
+    assert(in_shm.pfn_and_ns_perm == 0x88000006ULL && in_shm.ipfn_and_s_perm == 0x88000006ULL);
+    assert(in_shm.size_and_flags == (8192ULL | (1ULL << 9)) && in_shm.ns_vmids_packed == 3ULL);
+
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88002000ULL, 8192u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &out_shm) == RW_FP_F2_OK);
+    assert(!rw_fp_f2_dma_regions_overlap(&in_shm, &out_shm));
+
+    /* Unactivated SHM bridge MUST fail marshal */
+    assert(rw_fp_f2_build_qseecompat_open_loader(&gate, &in_shm, in_buf, &out_shm, out_buf, &inv) == RW_FP_F2_ERR_QTEE_NOT_READY);
+
+    assert(rw_fp_f2_shm_bridge_activate(&in_shm, 0xB1000001ULL) == RW_FP_F2_OK);
+    assert(rw_fp_f2_shm_bridge_activate(&out_shm, 0xB1000002ULL) == RW_FP_F2_OK);
+
+    /* Overlapping IN/OUT SHM regions MUST be rejected */
+    struct rw_gf95_shm_bridge_desc ovl_shm;
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88001000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &ovl_shm) == RW_FP_F2_OK);
+    assert(rw_fp_f2_shm_bridge_activate(&ovl_shm, 0xB1000003ULL) == RW_FP_F2_OK);
+    assert(rw_fp_f2_dma_regions_overlap(&in_shm, &ovl_shm));
+    assert(rw_fp_f2_build_qseecompat_open_loader(&gate, &in_shm, in_buf, &ovl_shm, out_buf, &inv) == RW_FP_F2_ERR_DMA_UNSAFE);
+
+    /* 5. QSEECOMPAT open loader (CQSEEComCompatAppLoader_UID = 0x7A) + round-trip unmarshal */
+    memset(in_buf, 0xDE, sizeof(in_buf));
+    memset(out_buf, 0xAD, sizeof(out_buf));
+    assert(rw_fp_f2_build_qseecompat_open_loader(&gate, &in_shm, in_buf, &out_shm, out_buf, &inv) == RW_FP_F2_OK);
+    assert(inv.smc_id == RW_FP_QCOM_SMC_SMCINVOKE && inv.arginfo == RW_GF95_QCOM_SCM_ARGS_SMCINVOKE);
+    assert(inv.args[0] == 0x88000000ULL && inv.args[1] == inv.in_msg_bytes);
+    assert(inv.args[2] == 0x88002000ULL && inv.args[3] == inv.out_msg_bytes);
+    assert(inv.tzhandle == 0u && inv.op == 0u && inv.counts == RW_GF95_QSEECOMPAT_COUNTS_OPEN);
+    assert(rd32(in_buf + 0u) == 0u && rd32(in_buf + 4u) == 0u && rd32(in_buf + 8u) == 0x1001u);
+    uint32_t bi0_off = rd32(in_buf + 12u);
+    uint32_t bi0_len = rd32(in_buf + 16u);
+    assert((bi0_off % 8u) == 0u && bi0_len == 4u && rd32(in_buf + bi0_off) == RW_GF95_QSEECOMPAT_LOADER_UID);
+
+    /* Mock QTEE response returning loader handle 0x10042 */
+    memset(out_buf, 0, 64u);
+    wr32(out_buf + 0u, 0u);          /* tz_res = OK */
+    wr32(out_buf + 4u, 0u);
+    wr32(out_buf + 8u, 0x1001u);     /* counts: 1 OO */
+    wr32(out_buf + 12u, 0x10042u);   /* oo[0] = loader tzhandle */
+    uint32_t loader_h = 0u;
+    int32_t tz_res = -1;
+    assert(rw_fp_f2_unmarshal_smcinvoke_resp(out_buf, inv.out_msg_bytes, 0u, NULL, 1u, &loader_h, &tz_res) == RW_FP_F2_OK);
+    assert(tz_res == 0 && loader_h == 0x10042u);
+
+    /* 6. QSEECOMPAT modified command (counts=0x0424) wrapping 40 B GET_AUTH_ID + BO round-trip */
+    uint8_t ta_cmd[RW_GF95_TA_LEN_AUTH_ID];
+    memset(ta_cmd, 0, sizeof(ta_cmd));
+    wr32(ta_cmd + 4u, RW_GF95_TA_TARGET_CORE);
+    wr32(ta_cmd + 8u, RW_GF95_TA_CMD_GET_AUTH_ID);
+    const uint32_t mem_objs[4] = { 0x2001u, 0u, 0u, 0u };
+    assert(rw_fp_f2_build_qseecompat_mod_cmd(&gate, 0x10099u, ta_cmd, sizeof(ta_cmd), 64u, mem_objs,
+        &in_shm, in_buf, &out_shm, out_buf, &inv) == RW_FP_F2_OK);
+    assert(inv.tzhandle == 0x10099u && inv.counts == RW_GF95_QSEECOMPAT_COUNTS_MCMD);
+    assert(rd32(in_buf + 12u + 6u * 8u) == 0x2001u); /* oi[0] placed after 4 BI + 2 BO */
+
+    /* Build mock QTEE response with 2 BO slices */
+    memset(out_buf, 0, 256u);
+    wr32(out_buf + 0u, 0u);
+    wr32(out_buf + 8u, RW_GF95_QSEECOMPAT_COUNTS_MCMD);
+    wr32(out_buf + 12u, 32u); wr32(out_buf + 16u, 40u);  /* bo[0] @ 32, len 40 */
+    wr32(out_buf + 20u, 80u); wr32(out_buf + 24u, 64u);  /* bo[1] @ 80, len 64 */
+    wr64(out_buf + 32u + 0x20u, 0xAABBCCDDEEFF0011ULL);  /* auth_id */
+    uint8_t resp0[64], resp1[64];
+    struct rw_gf95_smcinvoke_out_slice bo_out[2] = {
+        { .ptr = resp0, .cap = sizeof(resp0), .actual_len = 0u },
+        { .ptr = resp1, .cap = sizeof(resp1), .actual_len = 0u },
+    };
+    assert(rw_fp_f2_unmarshal_smcinvoke_resp(out_buf, inv.out_msg_bytes, 2u, bo_out, 0u, NULL, &tz_res) == RW_FP_F2_OK);
+    assert(tz_res == 0 && bo_out[0].actual_len == 40u && bo_out[1].actual_len == 64u);
+    assert(rd64(resp0 + 0x20u) == 0xAABBCCDDEEFF0011ULL);
+
+    /* 7. Buffer-too-small & malformed response fuzzing (uint32 wraparound, OOB, non-zero tz_res) */
+    struct rw_gf95_shm_bridge_desc tiny_shm;
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88004000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &tiny_shm) == RW_FP_F2_OK);
+    assert(rw_fp_f2_shm_bridge_activate(&tiny_shm, 0xB1000004ULL) == RW_FP_F2_OK);
+    /* Full 4096 B resp_cap + 64 B mod_wrap + msg header exceeds 4096 B single page */
+    assert(rw_fp_f2_build_qseecompat_mod_cmd(&gate, 0x10099u, ta_cmd, sizeof(ta_cmd),
+        RW_GF95_QSEECOM_SBUF_SIZE, NULL, &in_shm, in_buf, &tiny_shm, out_buf, &inv) == RW_FP_F2_ERR_BUFFER_TOO_SMALL);
+
+    /* uint32 offset+size wraparound in response */
+    wr32(out_buf + 12u, 0xFFFFFFF0u); wr32(out_buf + 16u, 0x20u);
+    assert(rw_fp_f2_unmarshal_smcinvoke_resp(out_buf, 256u, 2u, bo_out, 0u, NULL, &tz_res) == RW_FP_F2_ERR_BUFFER_TOO_SMALL);
+    /* offset inside header table */
+    wr32(out_buf + 12u, 8u); wr32(out_buf + 16u, 16u);
+    assert(rw_fp_f2_unmarshal_smcinvoke_resp(out_buf, 256u, 2u, bo_out, 0u, NULL, &tz_res) == RW_FP_F2_ERR_BUFFER_TOO_SMALL);
+    /* Non-zero QTEE result (INBOUND_REQ=3) */
+    wr32(out_buf + 0u, (uint32_t)RW_GF95_SMCINVOKE_RESULT_INB);
+    assert(rw_fp_f2_unmarshal_smcinvoke_resp(out_buf, 256u, 2u, bo_out, 0u, NULL, &tz_res) == RW_FP_F2_ERR_TA_FAILED);
+    assert(tz_res == RW_GF95_SMCINVOKE_RESULT_INB);
+
+    /* 8. SHM_BRIDGE delete descriptor + secret zeroization teardown + disarm */
+    uint32_t del_smc = 0u, del_arg = 0u;
+    uint64_t del_h = 0ULL;
+    assert(rw_fp_f2_build_shm_bridge_delete(&in_shm, &del_smc, &del_arg, &del_h) == RW_FP_F2_OK);
+    assert(del_smc == RW_GF95_QCOM_SMC64_SHM_DELETE && del_arg == 1u && del_h == 0xB1000001ULL);
+    rw_fp_f2_shm_bridge_teardown(&in_shm, in_buf);
+    rw_fp_f2_shm_bridge_teardown(&out_shm, out_buf);
+    assert(!in_shm.active && in_shm.bridge_handle == 0ULL && in_shm.phys_addr == 0ULL);
+    for (size_t i = 0; i < sizeof(in_buf); i++) assert(in_buf[i] == 0u);
+    for (size_t i = 0; i < sizeof(out_buf); i++) assert(out_buf[i] == 0u);
+
+    rw_fp_f2_qtee_gate_disarm(&gate);
+    assert(!gate.armed);
+    assert(rw_fp_f2_build_shm_bridge_create(&gate, 0x88000000ULL, 4096u,
+        RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &in_shm) == RW_FP_F2_ERR_DISABLED);
+}
+
 int main(void) {
     test_boot_disabled_and_security_guards();
     test_enroll_hat_and_template_lifecycle();
     test_end_to_end_f1_f2_biometrickit_and_burnin();
     test_wave6_delmar_pipeline_and_qtee_abi();
+    test_wave7_shm_bridge_and_smcinvoke_builder();
     printf("FP_F2_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -636,15 +858,15 @@ def pick_host_cc() -> str | None:
 
 
 def check_pure_lf() -> None:
-    print("[1/5] Checking pure LF (CR=0) across Phase F2 owned files...")
-    for p in (FP_H, FP_C, HAL_H, HAL_C, F2_H, F2_C, THIS_PY):
+    print("[1/6] Checking pure LF (CR=0) across Phase F2 & verifier owned files...")
+    for p in (FP_H, FP_C, HAL_H, HAL_C, F2_H, F2_C, VERIFY_LIVE_PY, THIS_PY):
         assert p.is_file(), f"missing file: {p}"
         assert b"\r" not in p.read_bytes(), f"CR byte in {p}"
-    print("  PASS: 7/7 files are pure LF (CR=0)")
+    print("  PASS: 8/8 files are pure LF (CR=0)")
 
 
 def check_static_security() -> None:
-    print("[2/5] Checking Phase F2 security & hardware boundary invariants...")
+    print("[2/6] Checking Phase F2 security & hardware boundary invariants...")
     src = F2_H.read_text(encoding="utf-8") + "\n" + F2_C.read_text(encoding="utf-8")
     nocmt = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
     nocmt = re.sub(r"//[^\n]*", " ", nocmt)
@@ -652,18 +874,20 @@ def check_static_security() -> None:
         assert bad not in nocmt, f"forbidden token {bad} in redwood_fp_f2"
     assert "c->enabled = false;" in src
     assert "c->spi_tz_exclusive = true;" in src
+    assert "gate->armed = false;" in src
     assert "RW_FP_F2_ERR_SEP_REQUIRED" in nocmt
     assert "RW_GF95_IOS_STORE_ROOT" in nocmt
     assert 'strncmp(path, "/data/", 6u) == 0' in nocmt
-    print("  PASS: boot-default OFF, AC_TZ SPI guard, iOS storage isolation, zero SEP/LUN5 bypass")
+    print("  PASS: boot-default OFF (F2 + QTEE gate), AC_TZ SPI guard, iOS storage isolation, zero SEP/LUN5 bypass")
 
 
-def check_asan_ubsan() -> None:
-    print("[3/5] Running ASan + UBSan Phase F1+F2+BiometricKit Mock TA host unit tests...")
+def check_asan_ubsan() -> dict[str, str]:
+    print("[3/6] Running ASan + UBSan Phase F1+F2+SHM_BRIDGE/SMCINVOKE host unit tests...")
+    e2e: dict[str, str] = {}
     cc = pick_host_cc()
     if cc is None:
         print("  SKIP (no host C compiler on this OS; run on xiaoxin)")
-        return
+        return e2e
     with tempfile.TemporaryDirectory(prefix="fp_f2_host_") as td:
         h = Path(td) / "harness.c"
         exe = Path(td) / "fp_f2_test"
@@ -684,11 +908,55 @@ def check_asan_ubsan() -> None:
         if run.returncode != 0 or "FP_F2_HOST_TESTS_PASS" not in run.stdout:
             print("STDOUT:\n" + run.stdout + "\nSTDERR:\n" + run.stderr)
             raise AssertionError(f"execution failed rc={run.returncode}")
-    print("  PASS: ASan+UBSan Phase F2 Mock TA + F1/BiometricKit integration 100% passed")
+        for line in run.stdout.splitlines():
+            if line.startswith("E2E_QTEE_CAPS: "):
+                e2e["qtee_caps"] = line.split("E2E_QTEE_CAPS: ", 1)[1].strip()
+            elif line.startswith("E2E_FP_PROBE: "):
+                e2e["fp_probe"] = line.split("E2E_FP_PROBE: ", 1)[1].strip()
+    print("  PASS: ASan+UBSan Phase F2 + SHM_BRIDGE/SMCINVOKE + BiometricKit integration 100% passed")
+    return e2e
+
+
+def check_verify_live_e2e(e2e: dict[str, str]) -> None:
+    print("[4/6] Running verify_bio_gnss_live.py offline fixtures + C->Python E2E check...")
+    r = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0, f"verify_bio_gnss_live offline-fixture failed: {r.stdout}\n{r.stderr}"
+    verdict = json.loads(r.stdout)
+    assert verdict["verdict"] == "PASS" and verdict["checks_failed"] == 0 and verdict["readonly"] is True
+    assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
+
+    if "qtee_caps" in e2e and "fp_probe" in e2e:
+        stream = "\n".join([
+            e2e["qtee_caps"],
+            "fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)",
+            "ufp_lockout: strikes=0/5 locked=0 verifies=0 hbm_timeouts=0",
+            e2e["qtee_caps"],
+            e2e["fp_probe"],
+            "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+            "loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) "
+            "supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f "
+            "orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=0,pos=0) "
+            "eng=off s2=0 rx=10/0 tx=10/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+            "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0)",
+        ])
+        r2 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "qtee-ready"],
+            input=stream,
+            capture_output=True,
+            text=True,
+        )
+        assert r2.returncode == 0, f"C->Py E2E qtee-ready failed: {r2.stdout}\n{r2.stderr}"
+        v2 = json.loads(r2.stdout)
+        assert v2["verdict"] == "PASS" and v2["summary"]["qtee_f2_transport_ready"] is True
+    print(f"  PASS: verify_bio_gnss_live.py ({verdict['checks_passed']} checks, 7/7 negative guards CAUGHT, C->Py E2E PASS)")
 
 
 def check_arm64e_cross_compile() -> None:
-    print("[4/5] Cross-compiling userland/redwood_fp_f2.c + redwood_bio_hal.c (arm64e iOS 26 -Werror)...")
+    print("[5/6] Cross-compiling userland/redwood_fp_f2.c + redwood_bio_hal.c (arm64e iOS 26 -Werror)...")
     sdk = BASE / "sdk/iPhoneOS.sdk"
     cc = BASE / "host-bin/xnu-clang"
     if not ON_LINUX or not sdk.is_dir() or not cc.is_file():
@@ -713,9 +981,9 @@ def check_arm64e_cross_compile() -> None:
 
 
 def print_digests() -> None:
-    print("[5/5] Digest summary:")
+    print("[6/6] Digest summary:")
     out = {}
-    for p in (F2_H, F2_C, THIS_PY):
+    for p in (F2_H, F2_C, VERIFY_LIVE_PY, THIS_PY):
         data = p.read_bytes()
         out[str(p.relative_to(REPO))] = {
             "bytes": len(data),
@@ -727,7 +995,8 @@ def print_digests() -> None:
 def main() -> int:
     check_pure_lf()
     check_static_security()
-    check_asan_ubsan()
+    e2e = check_asan_ubsan()
+    check_verify_live_e2e(e2e)
     check_arm64e_cross_compile()
     print_digests()
     print("ALL_FP_F2_GATES_PASS")

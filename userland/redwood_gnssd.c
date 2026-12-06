@@ -443,6 +443,73 @@ rw_gnssd_should_inject_xtra(uint16_t orbits_valid_hours, uint64_t last_inject_ms
 	return true;
 }
 
+/*
+ * Strictly read-only in-memory EKF ZUPT / covariance-floor / adaptive duty-cycle diagnostic
+ * formatter (used by `redwood_gnssd --diag-ro` and host C->Python E2E verification).
+ */
+static inline size_t
+rw_gnssd_format_ro_diag(const struct redwood_gps_ioctl_status *gst, char *buf, size_t cap)
+{
+	struct rw_gnss_ekf ekf;
+	struct rw_gnss_band_summary band;
+	struct rw_gnss_ekf_output out;
+	uint32_t da_ms = 0u, dlp_ms = 0u;
+	uint8_t da_acc = 0u, dlp_acc = 0u;
+	uint32_t p_idle, p_move, p_zupt, p_lp;
+	bool zupt_ok = false, cov_ok = false;
+	int n;
+
+	if (buf == NULL || cap == 0u) {
+		return 0u;
+	}
+
+	rw_gnssd_compute_mpss_duty(1000u, true, 0ULL, &da_ms, &da_acc);
+	rw_gnssd_compute_mpss_duty(1000u, false, RW_GNSSD_INDOOR_LP_THRESH_MS + 5000ULL, &dlp_ms, &dlp_acc);
+	p_idle = rw_gnssd_compute_poll_sleep_ms(false, false, false, false, 0ULL);
+	p_move = rw_gnssd_compute_poll_sleep_ms(true, true, true, false, 0ULL);
+	p_zupt = rw_gnssd_compute_poll_sleep_ms(true, true, true, true, 0ULL);
+	p_lp   = rw_gnssd_compute_poll_sleep_ms(true, true, false, false, RW_GNSSD_INDOOR_LP_THRESH_MS + 5000ULL);
+
+	rw_gnss_ekf_init(&ekf);
+	memset(&band, 0, sizeof(band));
+	band.dual_freq_lock = true;
+	band.l5_tracked = 4u;
+	band.constellation_count = 3u;
+	band.total_tracked = 14u;
+	band.hdop = 0.9;
+	(void)rw_gnss_ekf_update_gnss(&ekf, &band, 31.230416, 121.473701, true, 12.0, 2.5, 4.0,
+	    0.05, -1.0, 1000ULL);
+	for (uint64_t t = 1050ULL; t <= 1600ULL; t += 50ULL) {
+		(void)rw_gnss_ekf_predict_imu(&ekf, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.0, 0.0, 0.0, t);
+	}
+	if (rw_gnss_ekf_get_output(&ekf, &band, 1600ULL, &out)) {
+		zupt_ok = out.zupt_active;
+	}
+	for (uint64_t k = 1u; k <= 20u; k++) {
+		(void)rw_gnss_ekf_update_gnss(&ekf, &band, 31.230416, 121.473701, true, 12.0, 0.5, 1.0,
+		    0.02, -1.0, 1600ULL + k * 1000ULL);
+	}
+	cov_ok = (ekf.P[0][0] >= 0.64 && ekf.P[1][1] >= 0.64);
+
+	n = snprintf(buf, cap,
+	    "GNSSD_RO_DIAG: loc_found=%u stage2=%u lun5_touched=%u fix_cnt=%u "
+	    "duty_active=(%ums,acc=%u) duty_indoor_lp=(%ums,acc=%u) "
+	    "poll_ms=(idle=%u,move=%u,zupt=%u,lp=%u) ekf_zupt_ok=%u ekf_cov_floor_ok=%u",
+	    gst != NULL ? (unsigned)gst->loc_found : 0u,
+	    gst != NULL ? (unsigned)gst->stage2_active : 0u,
+	    gst != NULL ? (unsigned)gst->lun5_touched : 0u,
+	    gst != NULL ? (unsigned)gst->pos_fix_cnt : 0u,
+	    (unsigned)da_ms, (unsigned)da_acc,
+	    (unsigned)dlp_ms, (unsigned)dlp_acc,
+	    (unsigned)p_idle, (unsigned)p_move, (unsigned)p_zupt, (unsigned)p_lp,
+	    zupt_ok ? 1u : 0u, cov_ok ? 1u : 0u);
+	if (n < 0) {
+		buf[0] = '\0';
+		return 0u;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
+}
+
 /* ========================================================================== *
  * Darwin / iOS 26 Runtime Daemon (skipped in host ASan+UBSan unit tests)     *
  * ========================================================================== */
@@ -722,6 +789,7 @@ main(int argc, char **argv)
 	uint32_t op_mode = (uint32_t)RW_GPS_OPMODE_STANDALONE;
 	uint32_t interval_ms = 1000u;
 	bool enable_sim = true;
+	bool diag_ro = false;
 	int fd;
 	id sim_mgr = nil;
 	struct rw_gnssd_sim_fsm fsm;
@@ -733,9 +801,25 @@ main(int argc, char **argv)
 			op_mode = (uint32_t)RW_GPS_OPMODE_MSB;
 		} else if (strcmp(argv[i], "--no-sim") == 0) {
 			enable_sim = false;
+		} else if (strcmp(argv[i], "--diag-ro") == 0) {
+			diag_ro = true;
 		} else if (strcmp(argv[i], "--interval-ms") == 0 && i + 1 < argc) {
 			interval_ms = (uint32_t)strtoul(argv[++i], NULL, 10);
 		}
+	}
+
+	if (diag_ro) {
+		struct redwood_gps_ioctl_status gst_ro;
+		char diag_buf[384];
+		memset(&gst_ro, 0, sizeof(gst_ro));
+		int rfd = open(RW_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK);
+		if (rfd >= 0) {
+			(void)ioctl(rfd, RW_GPS_IOC_GET_STATUS, &gst_ro);
+			close(rfd);
+		}
+		(void)rw_gnssd_format_ro_diag(&gst_ro, diag_buf, sizeof(diag_buf));
+		printf("%s\n", diag_buf);
+		return 0;
 	}
 
 	signal(SIGINT, gnssd_on_signal);

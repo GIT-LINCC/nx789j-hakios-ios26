@@ -655,6 +655,8 @@ int rw_gps_state_query_orbits_validity(struct rw_gps_probe_state *st, rw_gps_tx_
 void rw_gps_state_fill_status(const struct rw_gps_probe_state *st, struct redwood_gps_ioctl_status *out);
 bool rw_gps_state_fill_last_fix(const struct rw_gps_probe_state *st, struct redwood_gps_event *out);
 const char *rw_gps_state_verdict(const struct rw_gps_probe_state *st);
+size_t rw_gps_format_probe_ex(const struct rw_gps_probe_state *st, const struct rw_gps_ring *ring,
+    char *buf, size_t cap);
 size_t rw_gps_format_probe(const struct rw_gps_probe_state *st, char *buf, size_t cap);
 
 /* ---- XNU kernel integration entry points ---- */

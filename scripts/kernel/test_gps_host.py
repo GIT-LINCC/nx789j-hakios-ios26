@@ -48,6 +48,7 @@ GPS_DOC = REPO / "docs/gps_t116.md"
 INJECT_LOC_C = REPO / "userland/inject_location26.c"
 GNSSD_C = REPO / "userland/redwood_gnssd.c"
 GNSS_EKF_H = REPO / "userland/redwood_gnss_ekf.h"
+VERIFY_LIVE_PY = REPO / "scripts/userland/verify_bio_gnss_live.py"
 THIS_PY = Path(__file__).resolve()
 
 C_HARNESS_KERNEL = r"""
@@ -535,8 +536,31 @@ static void test_wave6_ttff_agnss_watchdog_and_per_pid_ring(void) {
     while (rw_gps_ring_pop_event_for_pid(&ring, 202, &ev)) c202++;
     assert(c101 == 4u && c202 == 4u);
     assert(ev.type == RW_GPS_EVENT_TYPE_POSITION && ev.lat_e7 == 399042111LL);
-    rw_gps_ring_release_pid(&ring, 101);
+
+    /* 7. Wave 7: rw_gps_format_probe_ex exposes duty=(interval,acc) + per-PID ring(r=act/4,drop=N) */
+    st.stage2_active = true;
+    char pbuf[640];
+    assert(rw_gps_format_probe_ex(&st, &ring, pbuf, sizeof(pbuf)) > 120u);
+    assert(strstr(pbuf, "lun5_touched=0") != NULL);
+    assert(strstr(pbuf, "duty=(1000ms,acc=3)") != NULL);
+    assert(strstr(pbuf, "ring(r=2/4,drop=0)") != NULL);
+    printf("E2E_GPS_PROBE_FIX: %s\n", pbuf);
+
+    /* Indoor low-power duty-cycle snapshot (5000ms, LOW=1, streaming_no_fix, 1 reader) */
     rw_gps_ring_release_pid(&ring, 202);
+    struct rw_gps_probe_state st_lp = st;
+    st_lp.pos_fix_cnt = 0u;
+    st_lp.pos_ind_cnt = 3u;
+    st_lp.last_ttff_ms = 0u;
+    st_lp.desired_min_interval_ms = 5000u;
+    st_lp.desired_accuracy_level = (uint8_t)RW_GPS_ACCURACY_LOW;
+    assert(rw_gps_format_probe_ex(&st_lp, &ring, pbuf, sizeof(pbuf)) > 120u);
+    assert(strstr(pbuf, "state=streaming_no_fix") != NULL);
+    assert(strstr(pbuf, "duty=(5000ms,acc=1)") != NULL);
+    assert(strstr(pbuf, "ring(r=1/4,drop=0)") != NULL);
+    printf("E2E_GPS_PROBE_LP: %s\n", pbuf);
+
+    rw_gps_ring_release_pid(&ring, 101);
 }
 
 int main(void) {
@@ -881,6 +905,20 @@ static void test_wave6_ekf_drift_suppression_and_gnssd_power(void) {
     assert(rw_gnssd_should_inject_xtra(2u, 0ULL, 10000ULL));           /* expiring -> inject */
     assert(!rw_gnssd_should_inject_xtra(0u, 10000ULL, 120000ULL));     /* < 5m cooldown -> skip */
     assert(rw_gnssd_should_inject_xtra(0u, 10000ULL, 320000ULL));      /* >= 5m -> allow */
+
+    /* 4. Wave 7: zero-write GNSSD_RO_DIAG self-check (EKF ZUPT + cov floor + adaptive duty) */
+    struct redwood_gps_ioctl_status gst_ro;
+    memset(&gst_ro, 0, sizeof(gst_ro));
+    gst_ro.loc_found = 1u;
+    gst_ro.stage2_active = 1u;
+    gst_ro.pos_fix_cnt = 1u;
+    gst_ro.lun5_touched = 0u;
+    char diag_line[384];
+    assert(rw_gnssd_format_ro_diag(&gst_ro, diag_line, sizeof(diag_line)) > 80u);
+    assert(strstr(diag_line, "lun5_touched=0") != NULL);
+    assert(strstr(diag_line, "duty_indoor_lp=(5000ms,acc=1)") != NULL);
+    assert(strstr(diag_line, "ekf_zupt_ok=1 ekf_cov_floor_ok=1") != NULL);
+    printf("E2E_GNSSD_DIAG: %s\n", diag_line);
 }
 
 int main(void) {
@@ -895,11 +933,11 @@ int main(void) {
 
 def check_pure_lf() -> None:
     print("[1/7] Checking pure LF (CR=0) across GNSS/location owned files...")
-    for p in (GPS_H, GPS_C, GPS_PATCH, GPS_DOC, INJECT_LOC_C, GNSSD_C, GNSS_EKF_H, THIS_PY):
+    for p in (GPS_H, GPS_C, GPS_PATCH, GPS_DOC, INJECT_LOC_C, GNSSD_C, GNSS_EKF_H, VERIFY_LIVE_PY, THIS_PY):
         assert p.is_file(), f"missing owned file: {p}"
         data = p.read_bytes()
         assert b"\r" not in data, f"CR found in {p}"
-    print("  PASS: 8/8 GNSS/location files are pure LF (CR=0)")
+    print("  PASS: 9/9 GNSS/location files are pure LF (CR=0)")
 
 
 def check_static_invariants() -> None:
@@ -983,7 +1021,39 @@ def check_asan_ubsan_c_tests() -> None:
         if run2.returncode != 0 or "GPS_USERLAND_HOST_TESTS_PASS" not in run2.stdout:
             print("STDOUT:\n" + run2.stdout + "\nSTDERR:\n" + run2.stderr)
             raise AssertionError(f"userland host C test execution failed (rc={run2.returncode})")
-    print("  PASS: ASan+UBSan kernel + userland C unit tests 100% passed")
+
+        # 3c. Wave 7 C -> Python E2E verification through verify_bio_gnss_live.py --stdin
+        gps_fix_line = next(
+            (ln.split("E2E_GPS_PROBE_FIX: ", 1)[1].strip() for ln in run1.stdout.splitlines() if ln.startswith("E2E_GPS_PROBE_FIX: ")),
+            None,
+        )
+        gps_lp_line = next(
+            (ln.split("E2E_GPS_PROBE_LP: ", 1)[1].strip() for ln in run1.stdout.splitlines() if ln.startswith("E2E_GPS_PROBE_LP: ")),
+            None,
+        )
+        gnssd_diag_line = next(
+            (ln.split("E2E_GNSSD_DIAG: ", 1)[1].strip() for ln in run2.stdout.splitlines() if ln.startswith("E2E_GNSSD_DIAG: ")),
+            None,
+        )
+        assert gps_fix_line and gps_lp_line and gnssd_diag_line, "missing Wave 7 C->Py E2E lines"
+        if VERIFY_LIVE_PY.is_file():
+            bio_hdr = "\n".join([
+                "QTEE_CAPS: probed=1 smcinvoke(0x32000600)=1 shm_bridge(0x02000c1e)=1 "
+                "apploader_uid=0x7a dma_max=0xffffffff spi_clk(ref=0,en=0,dis=0) sep_apple_pay=0",
+                "fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)",
+                "ufp_lockout: strikes=0/5 locked=0 verifies=0 hbm_timeouts=0",
+            ])
+            for prof, gline in (("gps-fix", gps_fix_line), ("gps-indoor-lp", gps_lp_line)):
+                vr = subprocess.run(
+                    [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", prof],
+                    input=f"{bio_hdr}\n{gline}\n{gnssd_diag_line}\n",
+                    capture_output=True,
+                    text=True,
+                )
+                assert vr.returncode == 0, f"verify_bio_gnss_live E2E ({prof}) failed:\n{vr.stdout}\n{vr.stderr}"
+                vd = json.loads(vr.stdout)
+                assert vd["verdict"] == "PASS" and vd["checks_failed"] == 0 and vd["summary"]["lun5_safe"] is True
+    print("  PASS: ASan+UBSan kernel + userland C unit tests + verify_bio_gnss_live.py C->Py E2E 100% passed")
 
 
 def check_23g90_assets_and_dsc() -> None:
