@@ -31,7 +31,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
@@ -266,13 +268,184 @@ static int   bionic_pthread_key_delete(int bkey) { return pthread_key_delete((pt
 static void *bionic_pthread_getspecific(int bkey) { return pthread_getspecific((pthread_key_t)(unsigned int)bkey); }
 static int   bionic_pthread_setspecific(int bkey, const void *v) { return pthread_setspecific((pthread_key_t)(unsigned int)bkey, v); }
 
+/* ---- 1b. Safe Bionic pthread_rwlock_t (56B) & pthread_attr_t (48B) overlays ---- */
+#define BIONIC_RWL_MAGIC  0x4252574cu /* "BRWL" */
+#define BIONIC_ATTR_MAGIC 0x42415452u /* "BATR" */
+
+struct bionic_rwlock_slot {
+	uint32_t          init_word;
+	uint32_t          magic;
+	pthread_rwlock_t *real;
+};
+
+struct bionic_pthread_attr_slot {
+	uint32_t magic;
+	uint32_t pad;
+	void    *stack_base;
+	size_t   stack_size;
+};
+
+static pthread_rwlock_t *
+bionic_rwlock_ensure(void *vrw)
+{
+	struct bionic_rwlock_slot *s = (struct bionic_rwlock_slot *)vrw;
+	if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == BIONIC_RWL_MAGIC && s->real != NULL) {
+		return s->real;
+	}
+	pthread_mutex_lock(&g_bionic_init_mtx);
+	if (s->magic != BIONIC_RWL_MAGIC || s->real == NULL) {
+		pthread_rwlock_t *rw = calloc(1, sizeof(pthread_rwlock_t));
+		if (rw != NULL) {
+			pthread_rwlock_init(rw, NULL);
+			s->real = rw;
+			__atomic_store_n(&s->magic, BIONIC_RWL_MAGIC, __ATOMIC_RELEASE);
+		}
+	}
+	pthread_rwlock_t *ret = s->real;
+	pthread_mutex_unlock(&g_bionic_init_mtx);
+	return ret;
+}
+
+int
+bionic_shim_pthread_rwlock_init(void *vrw, const void *attr)
+{
+	(void)attr;
+	if (vrw == NULL) return EINVAL;
+	struct bionic_rwlock_slot *s = (struct bionic_rwlock_slot *)vrw;
+	memset(s, 0, sizeof(*s));
+	return bionic_rwlock_ensure(vrw) != NULL ? 0 : ENOMEM;
+}
+
+int
+bionic_shim_pthread_rwlock_destroy(void *vrw)
+{
+	if (vrw == NULL) return EINVAL;
+	struct bionic_rwlock_slot *s = (struct bionic_rwlock_slot *)vrw;
+	if (__atomic_load_n(&s->magic, __ATOMIC_ACQUIRE) == BIONIC_RWL_MAGIC && s->real != NULL) {
+		pthread_rwlock_t *rw = s->real;
+		s->real = NULL;
+		__atomic_store_n(&s->magic, 0u, __ATOMIC_RELEASE);
+		int rc = pthread_rwlock_destroy(rw);
+		free(rw);
+		return rc;
+	}
+	return 0;
+}
+
+int
+bionic_shim_pthread_rwlock_rdlock(void *vrw)
+{
+	if (vrw == NULL) return EINVAL;
+	pthread_rwlock_t *rw = bionic_rwlock_ensure(vrw);
+	return rw != NULL ? pthread_rwlock_rdlock(rw) : ENOMEM;
+}
+
+int
+bionic_shim_pthread_rwlock_wrlock(void *vrw)
+{
+	if (vrw == NULL) return EINVAL;
+	pthread_rwlock_t *rw = bionic_rwlock_ensure(vrw);
+	return rw != NULL ? pthread_rwlock_wrlock(rw) : ENOMEM;
+}
+
+int
+bionic_shim_pthread_rwlock_unlock(void *vrw)
+{
+	if (vrw == NULL) return EINVAL;
+	pthread_rwlock_t *rw = bionic_rwlock_ensure(vrw);
+	return rw != NULL ? pthread_rwlock_unlock(rw) : EINVAL;
+}
+
+int
+bionic_shim_pthread_attr_init(void *vattr)
+{
+	if (vattr == NULL) return EINVAL;
+	struct bionic_pthread_attr_slot *a = (struct bionic_pthread_attr_slot *)vattr;
+	memset(a, 0, sizeof(*a));
+	a->magic = BIONIC_ATTR_MAGIC;
+	a->stack_base = NULL;
+	a->stack_size = 2u * 1024u * 1024u;
+	return 0;
+}
+
+int
+bionic_shim_pthread_attr_destroy(void *vattr)
+{
+	if (vattr == NULL) return EINVAL;
+	struct bionic_pthread_attr_slot *a = (struct bionic_pthread_attr_slot *)vattr;
+	a->magic = 0u;
+	return 0;
+}
+
+int
+bionic_shim_pthread_attr_setstacksize(void *vattr, size_t stacksize)
+{
+	if (vattr == NULL || stacksize < 16384u) return EINVAL;
+	struct bionic_pthread_attr_slot *a = (struct bionic_pthread_attr_slot *)vattr;
+	a->magic = BIONIC_ATTR_MAGIC;
+	a->stack_size = stacksize;
+	return 0;
+}
+
+int
+bionic_shim_pthread_attr_getstack(const void *vattr, void **stackaddr, size_t *stacksize)
+{
+	if (vattr == NULL) return EINVAL;
+	const struct bionic_pthread_attr_slot *a = (const struct bionic_pthread_attr_slot *)vattr;
+	if (a->magic != BIONIC_ATTR_MAGIC) {
+		if (stackaddr != NULL) *stackaddr = NULL;
+		if (stacksize != NULL) *stacksize = 2u * 1024u * 1024u;
+		return 0;
+	}
+	if (stackaddr != NULL) *stackaddr = a->stack_base;
+	if (stacksize != NULL) *stacksize = a->stack_size;
+	return 0;
+}
+
+int
+bionic_shim_pthread_getattr_np(pthread_t thread, void *vattr)
+{
+	if (vattr == NULL) return EINVAL;
+	struct bionic_pthread_attr_slot *a = (struct bionic_pthread_attr_slot *)vattr;
+	memset(a, 0, sizeof(*a));
+	a->magic = BIONIC_ATTR_MAGIC;
+#ifdef __APPLE__
+	size_t sz = pthread_get_stacksize_np(thread);
+	void *top = pthread_get_stackaddr_np(thread);
+	if (sz == 0u) sz = 2u * 1024u * 1024u;
+	a->stack_size = sz;
+	a->stack_base = (top != NULL) ? (void *)((uintptr_t)top - sz) : NULL;
+	return 0;
+#else
+	pthread_attr_t host_attr;
+	if (pthread_getattr_np(thread, &host_attr) != 0) {
+		a->stack_size = 2u * 1024u * 1024u;
+		a->stack_base = NULL;
+		return 0;
+	}
+	void *base = NULL;
+	size_t sz = 0u;
+	(void)pthread_attr_getstack(&host_attr, &base, &sz);
+	pthread_attr_destroy(&host_attr);
+	a->stack_base = base;
+	a->stack_size = sz ? sz : (2u * 1024u * 1024u);
+	return 0;
+#endif
+}
+
 static int
 bionic_pthread_create(pthread_t *th, const void *battr, void *(*fn)(void *), void *arg)
 {
-	(void)battr;
+	size_t req_stack = 2u * 1024u * 1024u;
+	if (battr != NULL) {
+		const struct bionic_pthread_attr_slot *a = (const struct bionic_pthread_attr_slot *)battr;
+		if (a->magic == BIONIC_ATTR_MAGIC && a->stack_size > req_stack) {
+			req_stack = (a->stack_size <= 8u * 1024u * 1024u) ? a->stack_size : (8u * 1024u * 1024u);
+		}
+	}
 	pthread_attr_t da;
 	pthread_attr_init(&da);
-	pthread_attr_setstacksize(&da, 2u * 1024u * 1024u);
+	pthread_attr_setstacksize(&da, req_stack);
 	int rc = pthread_create(th, &da, fn, arg);
 	pthread_attr_destroy(&da);
 	return rc;
@@ -409,88 +582,209 @@ bionic_shim_resolve_vendor_path_in_dir(const char *path, const char *search_dir,
 	return path;
 }
 
-static const char *
-bionic_resolve_vendor_path(const char *path, char *out_buf, size_t out_sz)
+const char *
+bionic_shim_remap_path(const char *path, char *buf, size_t buf_sz)
 {
-	const char *sdir = (g_shim_ctx != NULL && g_shim_ctx->search_dir[0] != '\0')
-	    ? g_shim_ctx->search_dir : NULL;
-	return bionic_shim_resolve_vendor_path_in_dir(path, sdir, out_buf, out_sz);
+	if (path == NULL || buf == NULL || buf_sz < 32u) return path;
+	static const char k_cache_pfx[] = "/data/vendor/camera/";
+	if (strcmp(path, "/data/vendor/camera") == 0 ||
+	    strcmp(path, k_cache_pfx) == 0) {
+#ifdef __APPLE__
+		snprintf(buf, buf_sz, "/private/var/tmp");
+#else
+		snprintf(buf, buf_sz, "/tmp");
+#endif
+		return buf;
+	}
+	if (strncmp(path, k_cache_pfx, sizeof(k_cache_pfx) - 1u) == 0) {
+		const char *rest = path + (sizeof(k_cache_pfx) - 1u);
+#ifdef __APPLE__
+		snprintf(buf, buf_sz, "/private/var/tmp/mfnr_cache_%s", rest);
+#else
+		snprintf(buf, buf_sz, "/tmp/mfnr_cache_%s", rest);
+#endif
+		return buf;
+	}
+	static const char k_local_tmp[] = "/data/local/tmp/";
+	if (strncmp(path, k_local_tmp, sizeof(k_local_tmp) - 1u) == 0) {
+		const char *rest = path + (sizeof(k_local_tmp) - 1u);
+#ifdef __APPLE__
+		snprintf(buf, buf_sz, "/private/var/tmp/%s", rest);
+#else
+		snprintf(buf, buf_sz, "/tmp/%s", rest);
+#endif
+		return buf;
+	}
+	static const char k_etc_pfx[] = "/vendor/etc/camera/";
+	if (strncmp(path, k_etc_pfx, sizeof(k_etc_pfx) - 1u) == 0 &&
+	    g_shim_ctx != NULL && g_shim_ctx->search_dir[0] != '\0') {
+		const char *rest = path + (sizeof(k_etc_pfx) - 1u);
+		snprintf(buf, buf_sz, "%s/etc_camera/%s", g_shim_ctx->search_dir, rest);
+		return buf;
+	}
+	if (g_shim_ctx != NULL && g_shim_ctx->search_dir[0] != '\0') {
+		return bionic_shim_resolve_vendor_path_in_dir(path, g_shim_ctx->search_dir, buf, buf_sz);
+	}
+	return path;
+}
+
+static FILE *
+bionic_fopen(const char *path, const char *mode)
+{
+	if (path == NULL || mode == NULL) return NULL;
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	return fopen(p, mode);
 }
 
 static int
-bionic_open(const char *path, int bflags, ...)
+bionic_access(const char *path, int amode)
 {
+	if (path == NULL) return -1;
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	return access(p, amode);
+}
+
+/* Non-variadic register-exact open/openat/fcntl (avoids Darwin ARM64 stack-vararg mismatch!) */
+static int
+bionic_open(const char *path, int bflags, int mode)
+{
+	if (path == NULL) { errno = EINVAL; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
 	int df = translate_bionic_oflags(bflags);
-	mode_t mode = 0;
-	if (df & O_CREAT) {
-		va_list ap;
-		va_start(ap, bflags);
-		mode = (mode_t)va_arg(ap, int);
-		va_end(ap);
-	}
-	char alt[512];
-	const char *eff = ((df & O_ACCMODE) == O_RDONLY)
-	    ? bionic_resolve_vendor_path(path, alt, sizeof(alt)) : path;
-	return open(eff, df, mode);
+	return open(p, df, (df & O_CREAT) ? (mode_t)mode : (mode_t)0);
 }
 
 static int
 bionic_open_2(const char *path, int bflags)
 {
-	int df = translate_bionic_oflags(bflags);
-	char alt[512];
-	const char *eff = ((df & O_ACCMODE) == O_RDONLY)
-	    ? bionic_resolve_vendor_path(path, alt, sizeof(alt)) : path;
-	return open(eff, df, 0);
+	if (path == NULL) { errno = EINVAL; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	return open(p, translate_bionic_oflags(bflags), 0);
 }
 
 static int
-bionic_openat(int dirfd, const char *path, int bflags, ...)
+bionic_openat(int dirfd, const char *path, int bflags, int mode)
 {
+	if (path == NULL) { errno = EINVAL; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
 	int df = translate_bionic_oflags(bflags);
-	mode_t mode = 0;
-	if (df & O_CREAT) {
-		va_list ap;
-		va_start(ap, bflags);
-		mode = (mode_t)va_arg(ap, int);
-		va_end(ap);
-	}
-	return openat(dirfd, path, df, mode);
+	return openat(dirfd, p, df, (df & O_CREAT) ? (mode_t)mode : (mode_t)0);
 }
 
 static int
-bionic_fcntl(int fd, int bcmd, ...)
+bionic_fcntl(int fd, int bcmd, uintptr_t arg)
 {
-	va_list ap;
-	va_start(ap, bcmd);
-	int rc = -1;
 	switch (bcmd) {
-	case 0: /* F_DUPFD */
-		rc = fcntl(fd, F_DUPFD, va_arg(ap, int));
-		break;
-	case 1: /* F_GETFD */
-		rc = fcntl(fd, F_GETFD);
-		break;
-	case 2: /* F_SETFD */
-		rc = fcntl(fd, F_SETFD, va_arg(ap, int));
-		break;
-	case 3: { /* F_GETFL */
+	case 0: return fcntl(fd, F_DUPFD, (int)arg);
+	case 1: return fcntl(fd, F_GETFD);
+	case 2: return fcntl(fd, F_SETFD, (int)arg);
+	case 3: {
 		int df = fcntl(fd, F_GETFL);
-		rc = (df >= 0) ? translate_darwin_to_bionic_oflags(df) : df;
-		break;
+		return (df >= 0) ? translate_darwin_to_bionic_oflags(df) : df;
 	}
-	case 4: /* F_SETFL */
-		rc = fcntl(fd, F_SETFL, translate_bionic_oflags(va_arg(ap, int)));
-		break;
-	case 1030: /* Linux F_DUPFD_CLOEXEC */
-		rc = fcntl(fd, F_DUPFD_CLOEXEC, va_arg(ap, int));
-		break;
+	case 4:    return fcntl(fd, F_SETFL, translate_bionic_oflags((int)arg));
+	case 1030: return fcntl(fd, F_DUPFD_CLOEXEC, (int)arg);
 	default:
 		errno = ENOSYS;
-		rc = -1;
-		break;
+		return -1;
 	}
-	va_end(ap);
+}
+
+/* Exact 128-byte Android Bionic AArch64 struct stat (vs 144-byte Darwin arm64 struct stat) */
+struct bionic_stat_aarch64 {
+	uint64_t st_dev;         /* +0x00 */
+	uint64_t st_ino;         /* +0x08 */
+	uint32_t st_mode;        /* +0x10 */
+	uint32_t st_nlink;       /* +0x14 */
+	uint32_t st_uid;         /* +0x18 */
+	uint32_t st_gid;         /* +0x1c */
+	uint64_t st_rdev;        /* +0x20 */
+	uint64_t __pad1;         /* +0x28 */
+	int64_t  st_size;        /* +0x30 */
+	int32_t  st_blksize;     /* +0x38 */
+	int32_t  __pad2;         /* +0x3c */
+	int64_t  st_blocks;      /* +0x40 */
+	int64_t  st_atime_sec;   /* +0x48 */
+	int64_t  st_atime_nsec;  /* +0x50 */
+	int64_t  st_mtime_sec;   /* +0x58 */
+	int64_t  st_mtime_nsec;  /* +0x60 */
+	int64_t  st_ctime_sec;   /* +0x68 */
+	int64_t  st_ctime_nsec;  /* +0x70 */
+	uint32_t __unused4;      /* +0x78 */
+	uint32_t __unused5;      /* +0x7c */
+};
+_Static_assert(sizeof(struct bionic_stat_aarch64) == 128u, "Bionic AArch64 struct stat must be 128 bytes");
+_Static_assert(offsetof(struct bionic_stat_aarch64, st_size) == 0x30u, "Bionic AArch64 st_size at +0x30");
+
+static void
+bionic_copy_stat_to_aarch64(const struct stat *src, void *dst_128b)
+{
+	struct bionic_stat_aarch64 b;
+	memset(&b, 0, sizeof(b));
+	b.st_dev     = (uint64_t)src->st_dev;
+	b.st_ino     = (uint64_t)src->st_ino;
+	b.st_mode    = (uint32_t)src->st_mode;
+	b.st_nlink   = (uint32_t)src->st_nlink;
+	b.st_uid     = (uint32_t)src->st_uid;
+	b.st_gid     = (uint32_t)src->st_gid;
+	b.st_rdev    = (uint64_t)src->st_rdev;
+	b.st_size    = (int64_t)src->st_size;
+	b.st_blksize = (int32_t)src->st_blksize;
+	b.st_blocks  = (int64_t)src->st_blocks;
+#ifdef __APPLE__
+	b.st_atime_sec  = (int64_t)src->st_atimespec.tv_sec;
+	b.st_atime_nsec = (int64_t)src->st_atimespec.tv_nsec;
+	b.st_mtime_sec  = (int64_t)src->st_mtimespec.tv_sec;
+	b.st_mtime_nsec = (int64_t)src->st_mtimespec.tv_nsec;
+	b.st_ctime_sec  = (int64_t)src->st_ctimespec.tv_sec;
+	b.st_ctime_nsec = (int64_t)src->st_ctimespec.tv_nsec;
+#else
+	b.st_atime_sec  = (int64_t)src->st_atim.tv_sec;
+	b.st_atime_nsec = (int64_t)src->st_atim.tv_nsec;
+	b.st_mtime_sec  = (int64_t)src->st_mtim.tv_sec;
+	b.st_mtime_nsec = (int64_t)src->st_mtim.tv_nsec;
+	b.st_ctime_sec  = (int64_t)src->st_ctim.tv_sec;
+	b.st_ctime_nsec = (int64_t)src->st_ctim.tv_nsec;
+#endif
+	memcpy(dst_128b, &b, sizeof(b));
+}
+
+int
+bionic_shim_stat_aarch64(const char *path, void *bionic_st_128b)
+{
+	if (path == NULL || bionic_st_128b == NULL) { errno = EFAULT; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	struct stat hst;
+	int rc = stat(p, &hst);
+	if (rc == 0) bionic_copy_stat_to_aarch64(&hst, bionic_st_128b);
+	return rc;
+}
+
+int
+bionic_shim_fstat_aarch64(int fd, void *bionic_st_128b)
+{
+	if (bionic_st_128b == NULL) { errno = EFAULT; return -1; }
+	struct stat hst;
+	int rc = fstat(fd, &hst);
+	if (rc == 0) bionic_copy_stat_to_aarch64(&hst, bionic_st_128b);
+	return rc;
+}
+
+static int
+bionic_lstat_aarch64(const char *path, void *bionic_st_128b)
+{
+	if (path == NULL || bionic_st_128b == NULL) { errno = EFAULT; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	struct stat hst;
+	int rc = lstat(p, &hst);
+	if (rc == 0) bionic_copy_stat_to_aarch64(&hst, bionic_st_128b);
 	return rc;
 }
 
@@ -536,6 +830,259 @@ static size_t bionic_strlcat_chk(char *dst, const char *src, size_t sz, size_t d
 static char  *bionic_strchr_chk(const char *s, int c, size_t slen) { (void)slen; return strchr(s, c); }
 static char  *bionic_strrchr_chk(const char *s, int c, size_t slen) { (void)slen; return strrchr(s, c); }
 static ssize_t bionic_write_chk(int fd, const void *buf, size_t count, size_t buflen) { (void)buflen; return write(fd, buf, count); }
+static ssize_t bionic_read_chk(int fd, void *buf, size_t count, size_t buflen) { (void)buflen; return read(fd, buf, count); }
+static size_t  bionic_fread_chk(void *ptr, size_t size, size_t count, FILE *fp, size_t buflen)
+{
+	(void)buflen;
+	FILE *nfp = bionic_norm_fp(fp);
+	return nfp != NULL ? fread(ptr, size, count, nfp) : 0u;
+}
+static int     bionic_ferror(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? ferror(nfp) : 1; }
+static int     bionic_fileno(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fileno(nfp) : -1; }
+static int     bionic_fclose(FILE *fp)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	if (nfp == NULL) return EOF;
+	if (nfp == stdin || nfp == stdout || nfp == stderr) return fflush(nfp);
+	return fclose(nfp);
+}
+static int     bionic_feof(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? feof(nfp) : 1; }
+static int     bionic_fflush(FILE *fp) { return fflush(fp != NULL ? bionic_norm_fp(fp) : NULL); }
+static int     bionic_fgetc(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fgetc(nfp) : EOF; }
+static char   *bionic_fgets(char *s, int n, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fgets(s, n, nfp) : NULL; }
+static int     bionic_fputc(int c, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fputc(c, nfp) : EOF; }
+static int     bionic_fputs(const char *s, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fputs(s, nfp) : EOF; }
+static size_t  bionic_fread(void *p, size_t sz, size_t n, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fread(p, sz, n, nfp) : 0u; }
+static int     bionic_fseek(FILE *fp, long off, int w) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fseek(nfp, off, w) : -1; }
+static int     bionic_fseeko(FILE *fp, off_t off, int w) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fseeko(nfp, off, w) : -1; }
+static long    bionic_ftell(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? ftell(nfp) : -1L; }
+static off_t   bionic_ftello(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? ftello(nfp) : (off_t)-1; }
+static size_t  bionic_fwrite(const void *p, size_t sz, size_t n, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fwrite(p, sz, n, nfp) : 0u; }
+static int     bionic_getc(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? getc(nfp) : EOF; }
+static void    bionic_rewind(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); if (nfp != NULL) rewind(nfp); }
+static int     bionic_ungetc(int c, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? ungetc(c, nfp) : EOF; }
+static wint_t  bionic_fputwc(wchar_t c, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? fputwc(c, nfp) : WEOF; }
+static wint_t  bionic_getwc(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? getwc(nfp) : WEOF; }
+static wint_t  bionic_ungetwc(wint_t c, FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp != NULL ? ungetwc(c, nfp) : WEOF; }
+static int     bionic_mkstemp(char *tmpl)
+{
+	if (tmpl == NULL) { errno = EINVAL; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(tmpl, remapped, sizeof(remapped));
+	if (p == tmpl) {
+		return mkstemp(tmpl);
+	}
+	int fd = mkstemp(remapped);
+	if (fd >= 0 && strlen(remapped) <= strlen(tmpl)) {
+		strcpy(tmpl, remapped);
+	}
+	return fd;
+}
+static locale_t
+bionic_newlocale(int bmask, const char *locale, locale_t base)
+{
+	/* Translate Android Bionic LC_*_MASK (LC_ALL_MASK=0x1FBF, bit0=CTYPE..bit5=MESSAGES)
+	 * to host Darwin/POSIX LC_*_MASK (Darwin LC_ALL_MASK=0x3F, bit0=COLLATE, bit1=CTYPE..). */
+	int hmask = 0;
+	if ((bmask & ~0x3F) != 0) {
+		hmask = LC_ALL_MASK;
+	} else {
+		if (bmask & (1 << 0)) hmask |= LC_CTYPE_MASK;
+		if (bmask & (1 << 1)) hmask |= LC_NUMERIC_MASK;
+		if (bmask & (1 << 2)) hmask |= LC_TIME_MASK;
+		if (bmask & (1 << 3)) hmask |= LC_COLLATE_MASK;
+		if (bmask & (1 << 4)) hmask |= LC_MONETARY_MASK;
+		if (bmask & (1 << 5)) hmask |= LC_MESSAGES_MASK;
+	}
+	if (hmask == 0) hmask = LC_ALL_MASK;
+	const char *loc = (locale != NULL) ? locale : "C";
+	locale_t res = newlocale(hmask, loc, base);
+	if (res == (locale_t)0 && strcmp(loc, "C") != 0) {
+		res = newlocale(hmask, "C", base);
+	}
+	return res;
+}
+static void
+bionic_freelocale(locale_t loc)
+{
+	if (loc != (locale_t)0) {
+		freelocale(loc);
+	}
+}
+static char *
+bionic_setlocale(int bcat, const char *locale)
+{
+	/* Android Bionic: 0=CTYPE, 1=NUMERIC, 2=TIME, 3=COLLATE, 4=MONETARY, 5=MESSAGES, 6=ALL */
+	int hcat = LC_ALL;
+	switch (bcat) {
+	case 0: hcat = LC_CTYPE; break;
+	case 1: hcat = LC_NUMERIC; break;
+	case 2: hcat = LC_TIME; break;
+	case 3: hcat = LC_COLLATE; break;
+	case 4: hcat = LC_MONETARY; break;
+	case 5: hcat = LC_MESSAGES; break;
+	case 6: hcat = LC_ALL; break;
+	default: hcat = LC_ALL; break;
+	}
+	return setlocale(hcat, locale);
+}
+static void
+bionic_syslog(int prio, const char *fmt)
+{
+	if (fmt != NULL && g_camx_log_level >= 1) {
+		fprintf(stderr, "[bionic syslog prio=%d] %s\n", prio, fmt);
+		fflush(stderr);
+	}
+}
+static int     bionic_fseeko64(FILE *fp, int64_t off, int whence)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	return nfp != NULL ? fseeko(nfp, (off_t)off, whence) : -1;
+}
+static int64_t bionic_ftello64(FILE *fp)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	return nfp != NULL ? (int64_t)ftello(nfp) : -1;
+}
+
+/* Bionic mmap/madvise/mremap/memalign translation (Linux MAP_ANONYMOUS=0x20 vs Darwin MAP_ANON=0x1000) */
+void *
+bionic_shim_mmap(void *addr, size_t len, int prot, int bflags, int fd, off_t off)
+{
+	int hflags = 0;
+	if (bflags & 0x01) hflags |= MAP_SHARED;
+	if (bflags & 0x02) hflags |= MAP_PRIVATE;
+	if (bflags & 0x10) hflags |= MAP_FIXED;
+	if (bflags & 0x20) {
+#ifdef MAP_ANONYMOUS
+		hflags |= MAP_ANONYMOUS;
+#else
+		hflags |= MAP_ANON;
+#endif
+	}
+	return mmap(addr, len, prot, hflags, fd, off);
+}
+
+int
+bionic_shim_madvise(void *addr, size_t len, int badvice)
+{
+	int hadv = MADV_NORMAL;
+	switch (badvice) {
+	case 0: hadv = MADV_NORMAL; break;
+	case 1: hadv = MADV_RANDOM; break;
+	case 2: hadv = MADV_SEQUENTIAL; break;
+	case 3: hadv = MADV_WILLNEED; break;
+	case 4: hadv = MADV_DONTNEED; break;
+	default: return 0; /* benign hint ignored on Darwin */
+	}
+	return madvise(addr, len, hadv);
+}
+
+static void *
+bionic_mremap(void *old_addr, size_t old_size, size_t new_size, int flags, ...)
+{
+	(void)old_addr; (void)old_size; (void)new_size; (void)flags;
+	errno = ENOSYS;
+	return MAP_FAILED;
+}
+
+void *
+bionic_shim_memalign(size_t alignment, size_t size)
+{
+	if (alignment < sizeof(void *)) {
+		alignment = sizeof(void *);
+	}
+	/* Round up non-power-of-2 alignments safely */
+	if ((alignment & (alignment - 1u)) != 0u) {
+		size_t p = sizeof(void *);
+		while (p < alignment && p < (1u << 20)) p <<= 1;
+		alignment = p;
+	}
+	void *ptr = NULL;
+	if (posix_memalign(&ptr, alignment, size ? size : 1u) != 0) {
+		return NULL;
+	}
+	return ptr;
+}
+
+/* Bionic AArch64 fenv_t is 8 bytes { uint32_t fpcr; uint32_t fpsr; } vs Darwin arm64 16 bytes! */
+struct bionic_fenv_8b {
+	uint32_t fpcr;
+	uint32_t fpsr;
+};
+
+int
+bionic_shim_fegetenv(void *bionic_fenv_8b)
+{
+	if (bionic_fenv_8b == NULL) return -1;
+	struct bionic_fenv_8b fe = { 0u, 0u };
+#if defined(__aarch64__)
+	uint64_t fpcr = 0u, fpsr = 0u;
+	__asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+	__asm__ volatile("mrs %0, fpsr" : "=r"(fpsr));
+	fe.fpcr = (uint32_t)fpcr;
+	fe.fpsr = (uint32_t)fpsr;
+#endif
+	memcpy(bionic_fenv_8b, &fe, sizeof(fe));
+	return 0;
+}
+
+int
+bionic_shim_fesetenv(const void *bionic_fenv_8b)
+{
+	if (bionic_fenv_8b == NULL) return -1;
+	struct bionic_fenv_8b fe;
+	memcpy(&fe, bionic_fenv_8b, sizeof(fe));
+#if defined(__aarch64__)
+	uint64_t fpcr = (uint64_t)fe.fpcr;
+	uint64_t fpsr = (uint64_t)fe.fpsr;
+	__asm__ volatile("msr fpcr, %0" : : "r"(fpcr));
+	__asm__ volatile("msr fpsr, %0" : : "r"(fpsr));
+#else
+	(void)fe;
+#endif
+	return 0;
+}
+
+/* Explicit function wrappers for macro-backed ctype/math/unwind symbols across glibc & Darwin */
+static int   bionic_isspace(int c) { return isspace(c); }
+static int   bionic_tolower(int c) { return tolower(c); }
+static int   bionic_toupper(int c) { return toupper(c); }
+static int   bionic_isdigit_l(int c, locale_t l) { return isdigit_l(c, l); }
+static int   bionic_islower_l(int c, locale_t l) { return islower_l(c, l); }
+static int   bionic_isupper_l(int c, locale_t l) { return isupper_l(c, l); }
+static int   bionic_isxdigit_l(int c, locale_t l) { return isxdigit_l(c, l); }
+static int   bionic_tolower_l(int c, locale_t l) { return tolower_l(c, l); }
+static int   bionic_toupper_l(int c, locale_t l) { return toupper_l(c, l); }
+static float bionic_erfcf(float x) { return erfcf(x); }
+static float bionic_expm1f(float x) { return expm1f(x); }
+static float bionic_hypotf(float x, float y) { return hypotf(x, y); }
+static double bionic_log1p(double x) { return log1p(x); }
+static long  bionic_lrint(double x) { return lrint(x); }
+static long  bionic_lrintf(float x) { return lrintf(x); }
+static float bionic_nanf(const char *tag) { return nanf(tag ? tag : ""); }
+static float bionic_nextafterf(float x, float y) { return nextafterf(x, y); }
+static int   bionic_dl_iterate_phdr(int (*cb)(void *, size_t, void *), void *data)
+{
+	(void)cb; (void)data;
+	return 0;
+}
+static int
+bionic_xsi_strerror_r(int errnum, char *buf, size_t buflen)
+{
+	if (buf == NULL || buflen == 0u) return EINVAL;
+#ifdef __APPLE__
+	return strerror_r(errnum, buf, buflen);
+#else
+	const char *msg = strerror_r(errnum, buf, buflen);
+	if (msg != NULL && msg != buf) {
+		size_t n = strnlen(msg, buflen - 1u);
+		memcpy(buf, msg, n);
+		buf[n] = '\0';
+	}
+	return 0;
+#endif
+}
 
 /* ---- 2b. AAPCS64 (Linux/Android) va_list <-> Darwin ARM64 variadic formatter bridge ----
  * On Android AAPCS64, `va_list` is a 32-byte struct pointing to register save areas
@@ -825,6 +1372,196 @@ aapcs64_snprintf_impl(struct aapcs64_reg_frame *f)
 }
 
 static int __attribute__((used))
+aapcs64_sprintf_impl(struct aapcs64_reg_frame *f)
+{
+	char *dst = (char *)(uintptr_t)f->x[0];
+	const char *fmt = (const char *)(uintptr_t)f->x[1];
+	return aapcs64_vformat(dst, 65536u, fmt, make_va_from_frame(f, 2));
+}
+
+static int __attribute__((used))
+aapcs64_fscanf_impl(struct aapcs64_reg_frame *f)
+{
+	FILE *fp = bionic_norm_fp((FILE *)(uintptr_t)f->x[0]);
+	const char *fmt = (const char *)(uintptr_t)f->x[1];
+	if (fp == NULL || fmt == NULL) return EOF;
+	struct aapcs64_va_list ap = make_va_from_frame(f, 2);
+	int matched = 0;
+	const char *p = fmt;
+	while (*p != '\0') {
+		if (isspace((unsigned char)*p)) {
+			int ch;
+			while ((ch = fgetc(fp)) != EOF && isspace(ch)) {}
+			if (ch != EOF) ungetc(ch, fp);
+			while (isspace((unsigned char)*p)) p++;
+			continue;
+		}
+		if (*p != '%') {
+			int ch = fgetc(fp);
+			if (ch == EOF) return matched ? matched : EOF;
+			if (ch != (unsigned char)*p) { ungetc(ch, fp); break; }
+			p++;
+			continue;
+		}
+		const char *spec_start = p++;
+		int suppress = 0;
+		if (*p == '*') { suppress = 1; p++; }
+		while (*p >= '0' && *p <= '9') p++;
+		while (*p == 'h' || *p == 'l' || *p == 'z' || *p == 'j' || *p == 't') p++;
+		char conv = *p ? *p++ : '\0';
+		if (conv == '%') {
+			int ch = fgetc(fp);
+			if (ch != '%') { if (ch != EOF) ungetc(ch, fp); break; }
+			continue;
+		}
+		char spec[32];
+		size_t slen = (size_t)(p - spec_start);
+		if (slen >= sizeof(spec)) break;
+		memcpy(spec, spec_start, slen);
+		spec[slen] = '\0';
+		if (suppress) {
+			int dummy = 0;
+			if (fscanf(fp, spec, &dummy) == EOF) return matched ? matched : EOF;
+			continue;
+		}
+		void *out_ptr = (void *)(uintptr_t)aapcs64_va_arg_u64(&ap);
+		if (out_ptr == NULL) break;
+		int r = fscanf(fp, spec, out_ptr);
+		if (r == EOF) return matched ? matched : EOF;
+		if (r < 1) break;
+		matched++;
+	}
+	return matched;
+}
+
+static int
+aapcs64_vsscanf_core(const char *str, const char *fmt, struct aapcs64_va_list *ap)
+{
+	if (str == NULL || fmt == NULL || ap == NULL) return EOF;
+	const char *s = str;
+	const char *p = fmt;
+	int matched = 0;
+
+	while (*p != '\0') {
+		if (isspace((unsigned char)*p)) {
+			while (isspace((unsigned char)*s)) s++;
+			while (isspace((unsigned char)*p)) p++;
+			continue;
+		}
+		if (*p != '%') {
+			if (*s == '\0') return matched ? matched : EOF;
+			if (*s != *p) break;
+			s++;
+			p++;
+			continue;
+		}
+		const char *spec_start = p++;
+		int suppress = 0;
+		if (*p == '*') { suppress = 1; p++; }
+		while (*p >= '0' && *p <= '9') p++;
+		while (*p == 'h' || *p == 'l' || *p == 'z' || *p == 'j' || *p == 't' || *p == 'L') p++;
+		char conv = *p ? *p++ : '\0';
+		if (conv == '\0') break;
+		if (conv == '%') {
+			if (*s != '%') break;
+			s++;
+			continue;
+		}
+		if (conv == '[') {
+			if (*p == '^') p++;
+			if (*p == ']') p++;
+			while (*p != '\0' && *p != ']') p++;
+			if (*p == ']') p++;
+		}
+		if (conv == 'n') {
+			if (!suppress) {
+				int *np = (int *)(uintptr_t)aapcs64_va_arg_u64(ap);
+				if (np != NULL) *np = (int)(s - str);
+			}
+			continue;
+		}
+
+		char spec[48];
+		size_t slen = (size_t)(p - spec_start);
+		if (slen + 3u >= sizeof(spec)) break;
+		memcpy(spec, spec_start, slen);
+		spec[slen + 0u] = '%';
+		spec[slen + 1u] = 'n';
+		spec[slen + 2u] = '\0';
+
+		int consumed = -1;
+		if (suppress) {
+			int r = sscanf(s, spec, &consumed);
+			if (r == EOF && consumed < 0) return matched ? matched : EOF;
+			if (consumed < 0) break;
+			s += consumed;
+			continue;
+		}
+		void *out_ptr = (void *)(uintptr_t)aapcs64_va_arg_u64(ap);
+		if (out_ptr == NULL) break;
+		int r = sscanf(s, spec, out_ptr, &consumed);
+		if (r == EOF) return matched ? matched : EOF;
+		if (r < 1 || consumed < 0) break;
+		s += consumed;
+		matched++;
+	}
+	return matched;
+}
+
+static int
+bionic_vsscanf(const char *str, const char *fmt, const struct aapcs64_va_list *ap)
+{
+	if (str == NULL || fmt == NULL || ap == NULL) return EOF;
+	struct aapcs64_va_list local_ap = *ap;
+	return aapcs64_vsscanf_core(str, fmt, &local_ap);
+}
+
+static int __attribute__((used))
+aapcs64_sscanf_impl(struct aapcs64_reg_frame *f)
+{
+	const char *str = (const char *)(uintptr_t)f->x[0];
+	const char *fmt = (const char *)(uintptr_t)f->x[1];
+	struct aapcs64_va_list ap = make_va_from_frame(f, 2);
+	return aapcs64_vsscanf_core(str, fmt, &ap);
+}
+
+int
+bionic_shim_sscanf_aapcs64_test(const char *str, const char *fmt, void *out0, void *out1)
+{
+	struct aapcs64_reg_frame f;
+	memset(&f, 0, sizeof(f));
+	f.x[0] = (uint64_t)(uintptr_t)str;
+	f.x[1] = (uint64_t)(uintptr_t)fmt;
+	f.x[2] = (uint64_t)(uintptr_t)out0;
+	f.x[3] = (uint64_t)(uintptr_t)out1;
+	return aapcs64_sscanf_impl(&f);
+}
+
+static int
+bionic_android_log_vprint(int prio, const char *tag, const char *fmt, const struct aapcs64_va_list *ap)
+{
+	if (g_camx_log_level == 0 || (prio < 5 && g_camx_log_level < 2)) return 0;
+	char buf[1024];
+	int n = bionic_vsnprintf(buf, sizeof(buf), fmt, ap);
+	fprintf(stderr, "[ALOG/%d %s] %s\n", prio, tag ? tag : "", buf);
+	return n;
+}
+
+#if !defined(__aarch64__) || !defined(__APPLE__)
+static int
+bionic_fscanf_host(FILE *fp, const char *fmt, ...)
+{
+	FILE *nfp = bionic_norm_fp(fp);
+	if (nfp == NULL || fmt == NULL) return EOF;
+	va_list ap;
+	va_start(ap, fmt);
+	int r = vfscanf(nfp, fmt, ap);
+	va_end(ap);
+	return r;
+}
+#endif
+
+static int __attribute__((used))
 aapcs64_printf_impl(struct aapcs64_reg_frame *f)
 {
 	const char *fmt = (const char *)(uintptr_t)f->x[0];
@@ -851,11 +1588,7 @@ aapcs64_alog_impl(struct aapcs64_reg_frame *f)
 	int prio = (int)f->x[0];
 	const char *tag = (const char *)(uintptr_t)f->x[1];
 	const char *fmt = (const char *)(uintptr_t)f->x[2];
-	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
-	if (g_camx_log_level == 0 ||
-	    (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2)) {
-		return 0;
-	}
+	if (g_camx_log_level == 0 || (prio < 5 && g_camx_log_level < 2)) return 0;
 	char buf[1024];
 	int n = aapcs64_vformat(buf, sizeof(buf), fmt, make_va_from_frame(f, 3));
 	fprintf(stderr, "[ALOG/%d %s] %s\n", prio, tag ? tag : "", buf);
@@ -918,6 +1651,9 @@ __asm__( \
 extern int sym_name(void)
 
 DEFINE_AAPCS64_VARARG_THUNK(bionic_snprintf_thunk, aapcs64_snprintf_impl);
+DEFINE_AAPCS64_VARARG_THUNK(bionic_sprintf_thunk, aapcs64_sprintf_impl);
+DEFINE_AAPCS64_VARARG_THUNK(bionic_fscanf_thunk, aapcs64_fscanf_impl);
+DEFINE_AAPCS64_VARARG_THUNK(bionic_sscanf_thunk, aapcs64_sscanf_impl);
 DEFINE_AAPCS64_VARARG_THUNK(bionic_printf_thunk, aapcs64_printf_impl);
 DEFINE_AAPCS64_VARARG_THUNK(bionic_fprintf_thunk, aapcs64_fprintf_impl);
 DEFINE_AAPCS64_VARARG_THUNK(bionic_alog_thunk, aapcs64_alog_impl);
@@ -975,11 +1711,10 @@ bionic_android_set_abort_message(const char *msg)
 static int
 bionic_android_log_print(int prio, const char *tag, const char *fmt, ...)
 {
-	int is_striping = (tag != NULL && strcmp(tag, "STRIPINGLIB") == 0);
-	if (g_camx_log_level == 0) {
+	if (prio < 5 && g_camx_log_level < 2) {
 		return 0;
 	}
-	if (prio < (is_striping ? 4 : 5) && g_camx_log_level < 2) {
+	if (g_camx_log_level == 0) {
 		return 0;
 	}
 	va_list ap;
@@ -1138,6 +1873,81 @@ bionic_shim_dlerror(void)
 	return g_bionic_dlerr_buf;
 }
 
+/* ---- Virtual shared library registry (e.g. libOpenCL.so -> native C/NEON shim) ---- */
+#define BIONIC_MAX_VIRTUAL_LIBS 8
+struct bionic_virtual_lib {
+	char                    soname[64];
+	bionic_virtual_dlsym_fn lookup_fn;
+	bool                    active;
+};
+static struct bionic_virtual_lib g_virtual_libs[BIONIC_MAX_VIRTUAL_LIBS];
+static pthread_mutex_t g_virtual_libs_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+int
+bionic_shims_register_virtual_lib(const char *soname, bionic_virtual_dlsym_fn lookup_fn)
+{
+	if (soname == NULL || soname[0] == '\0' || lookup_fn == NULL) {
+		return -1;
+	}
+	pthread_mutex_lock(&g_virtual_libs_mtx);
+	for (int i = 0; i < BIONIC_MAX_VIRTUAL_LIBS; i++) {
+		if (g_virtual_libs[i].active && strcmp(g_virtual_libs[i].soname, soname) == 0) {
+			g_virtual_libs[i].lookup_fn = lookup_fn;
+			pthread_mutex_unlock(&g_virtual_libs_mtx);
+			return 0;
+		}
+	}
+	for (int i = 0; i < BIONIC_MAX_VIRTUAL_LIBS; i++) {
+		if (!g_virtual_libs[i].active) {
+			size_t n = strnlen(soname, sizeof(g_virtual_libs[i].soname) - 1u);
+			memcpy(g_virtual_libs[i].soname, soname, n);
+			g_virtual_libs[i].soname[n] = '\0';
+			g_virtual_libs[i].lookup_fn = lookup_fn;
+			g_virtual_libs[i].active = true;
+			pthread_mutex_unlock(&g_virtual_libs_mtx);
+			return 0;
+		}
+	}
+	pthread_mutex_unlock(&g_virtual_libs_mtx);
+	return -1;
+}
+
+void
+bionic_shims_clear_virtual_libs(void)
+{
+	pthread_mutex_lock(&g_virtual_libs_mtx);
+	memset(g_virtual_libs, 0, sizeof(g_virtual_libs));
+	pthread_mutex_unlock(&g_virtual_libs_mtx);
+}
+
+static struct bionic_virtual_lib *
+bionic_find_virtual_lib_by_name(const char *name)
+{
+	if (name == NULL || name[0] == '\0') return NULL;
+	pthread_mutex_lock(&g_virtual_libs_mtx);
+	for (int i = 0; i < BIONIC_MAX_VIRTUAL_LIBS; i++) {
+		if (g_virtual_libs[i].active && strcmp(g_virtual_libs[i].soname, name) == 0) {
+			struct bionic_virtual_lib *v = &g_virtual_libs[i];
+			pthread_mutex_unlock(&g_virtual_libs_mtx);
+			return v;
+		}
+	}
+	pthread_mutex_unlock(&g_virtual_libs_mtx);
+	return NULL;
+}
+
+static struct bionic_virtual_lib *
+bionic_as_virtual_lib_handle(const void *handle)
+{
+	if (handle == NULL) return NULL;
+	for (int i = 0; i < BIONIC_MAX_VIRTUAL_LIBS; i++) {
+		if ((const void *)&g_virtual_libs[i] == handle && g_virtual_libs[i].active) {
+			return &g_virtual_libs[i];
+		}
+	}
+	return NULL;
+}
+
 static bool
 bionic_is_valid_mod_handle(const bionic_elf_ctx_t *ctx, const void *handle)
 {
@@ -1152,16 +1962,24 @@ bionic_is_valid_mod_handle(const bionic_elf_ctx_t *ctx, const void *handle)
 	return false;
 }
 
-static void *
-bionic_dlopen(const char *path, int flags)
+void *
+bionic_shim_dlopen(const char *path, int flags)
 {
 	(void)flags;
-	if (g_shim_ctx == NULL || path == NULL || path[0] == '\0') {
+	if (path == NULL || path[0] == '\0') {
 		bionic_set_dlerror("dlopen: invalid path '%s'", path);
 		return NULL;
 	}
 	const char *base = strrchr(path, '/');
 	const char *name = base ? base + 1 : path;
+	struct bionic_virtual_lib *vlib = bionic_find_virtual_lib_by_name(name);
+	if (vlib != NULL) {
+		return vlib;
+	}
+	if (g_shim_ctx == NULL) {
+		bionic_set_dlerror("dlopen: loader not initialized for '%s'", name);
+		return NULL;
+	}
 	size_t nlen = strlen(name);
 	void *m = NULL;
 	if (nlen >= 3 && strcmp(name + nlen - 3, ".so") == 0) {
@@ -1180,12 +1998,26 @@ bionic_dlopen(const char *path, int flags)
 	return m;
 }
 
+static void *
+bionic_dlopen(const char *path, int flags)
+{
+	return bionic_shim_dlopen(path, flags);
+}
+
 void *
 bionic_shim_dlsym(void *handle, const char *sym)
 {
 	if (sym == NULL || sym[0] == '\0') {
 		bionic_set_dlerror("dlsym: invalid symbol '%s'", sym);
 		return NULL;
+	}
+	struct bionic_virtual_lib *vlib = bionic_as_virtual_lib_handle(handle);
+	if (vlib != NULL) {
+		void *vp = vlib->lookup_fn(sym);
+		if (vp == NULL) {
+			bionic_set_dlerror("dlsym: virtual symbol not found '%s'", sym);
+		}
+		return vp;
 	}
 	if (g_shim_ctx == NULL) {
 		bionic_set_dlerror("dlsym: loader not initialized for '%s'", sym);
@@ -1215,6 +2047,9 @@ bionic_shim_dlsym(void *handle, const char *sym)
 int
 bionic_shim_dlclose(void *handle)
 {
+	if (bionic_as_virtual_lib_handle(handle) != NULL) {
+		return 0;
+	}
 	if (handle == NULL || !bionic_is_valid_mod_handle(g_shim_ctx, handle)) {
 		bionic_set_dlerror("dlclose: invalid module handle (%s)", handle ? "ENOENT" : "NULL");
 		return -1;
@@ -1245,14 +2080,94 @@ bionic_shim_gettid(void)
 	return bionic_cxa_gettid_impl();
 }
 
-long
-bionic_shim_syscall(long number, ...)
+/* 64-bucket POSIX futex implementation for Android XNNPACK pthreadpool & Intel TBB (Linux __NR_futex=98) */
+#define BIONIC_FUTEX_BUCKETS 64u
+struct bionic_futex_bucket {
+	pthread_mutex_t mtx;
+	pthread_cond_t  cnd;
+};
+static struct bionic_futex_bucket g_bionic_futex[BIONIC_FUTEX_BUCKETS];
+static pthread_once_t g_bionic_futex_once = PTHREAD_ONCE_INIT;
+
+static void
+bionic_futex_init_buckets(void)
 {
-	/* Linux AArch64 syscall numbers used by Android Bionic libc++ / OpenCV / QTI .so binaries:
-	 *   172=__NR_getpid, 173=__NR_getppid, 174=__NR_getuid, 175=__NR_geteuid, 178=__NR_gettid.
-	 * Returning -1 for SYS_gettid (178) made libc++.so::__cxa_guard_acquire see identical
-	 * owner_tid == my_tid == -1 across worker threads and abort on concurrent static init! */
+	for (size_t i = 0u; i < BIONIC_FUTEX_BUCKETS; i++) {
+		pthread_mutex_init(&g_bionic_futex[i].mtx, NULL);
+		pthread_cond_init(&g_bionic_futex[i].cnd, NULL);
+	}
+}
+
+static long
+bionic_futex_impl(uint32_t *uaddr, int futex_op, uint32_t val, const struct timespec *timeout)
+{
+	if (uaddr == NULL) {
+		errno = EFAULT;
+		return -1L;
+	}
+	pthread_once(&g_bionic_futex_once, bionic_futex_init_buckets);
+	const size_t idx = (size_t)((((uintptr_t)uaddr >> 2) * 2654435761u) & (BIONIC_FUTEX_BUCKETS - 1u));
+	struct bionic_futex_bucket *b = &g_bionic_futex[idx];
+	const int cmd = futex_op & 0x7f; /* strip FUTEX_PRIVATE_FLAG (0x80) & FUTEX_CLOCK_REALTIME (0x100) */
+
+	if (cmd == 0 /* FUTEX_WAIT */ || cmd == 9 /* FUTEX_WAIT_BITSET */) {
+		pthread_mutex_lock(&b->mtx);
+		if (__atomic_load_n(uaddr, __ATOMIC_SEQ_CST) != val) {
+			pthread_mutex_unlock(&b->mtx);
+			errno = EAGAIN;
+			return -1L;
+		}
+		int rc = 0;
+		if (timeout == NULL) {
+			rc = pthread_cond_wait(&b->cnd, &b->mtx);
+		} else {
+			struct timespec abs_ts;
+			if (cmd == 9) {
+				abs_ts = *timeout;
+			} else {
+				clock_gettime(CLOCK_REALTIME, &abs_ts);
+				abs_ts.tv_sec += timeout->tv_sec;
+				abs_ts.tv_nsec += timeout->tv_nsec;
+				if (abs_ts.tv_nsec >= 1000000000L) {
+					abs_ts.tv_sec += 1;
+					abs_ts.tv_nsec -= 1000000000L;
+				}
+			}
+			rc = pthread_cond_timedwait(&b->cnd, &b->mtx, &abs_ts);
+		}
+		pthread_mutex_unlock(&b->mtx);
+		if (rc == ETIMEDOUT) {
+			errno = ETIMEDOUT;
+			return -1L;
+		}
+		return 0L;
+	}
+
+	if (cmd == 1 /* FUTEX_WAKE */ || cmd == 10 /* FUTEX_WAKE_BITSET */) {
+		pthread_mutex_lock(&b->mtx);
+		/* Always broadcast bucket to prevent lost wakeups across hash-colliding addresses */
+		pthread_cond_broadcast(&b->cnd);
+		pthread_mutex_unlock(&b->mtx);
+		return (val > 0u) ? (long)val : 1L;
+	}
+
+	errno = ENOSYS;
+	return -1L;
+}
+
+long
+bionic_shim_syscall6(long number, long a1, long a2, long a3, long a4, long a5, long a6)
+{
+	(void)a5; (void)a6;
+	/* Linux AArch64 syscall numbers used by Android Bionic libc++ / XNNPACK / Halide / TBB / QTI .so:
+	 *   98=__NR_futex, 113=__NR_clock_gettime, 172=__NR_getpid, 173=__NR_getppid,
+	 *   174=__NR_getuid, 175=__NR_geteuid, 178=__NR_gettid, 278=__NR_getrandom. */
 	switch (number) {
+	case 98L: /* __NR_futex */
+		return bionic_futex_impl((uint32_t *)(uintptr_t)a1, (int)a2, (uint32_t)a3,
+		    (const struct timespec *)(uintptr_t)a4);
+	case 113L: /* __NR_clock_gettime */
+		return (long)bionic_clock_gettime((int)a1, (struct timespec *)(uintptr_t)a2);
 	case 178L: /* __NR_gettid */
 		return (long)bionic_shim_gettid();
 	case 172L: /* __NR_getpid */
@@ -1263,10 +2178,27 @@ bionic_shim_syscall(long number, ...)
 		return (long)getuid();
 	case 175L: /* __NR_geteuid */
 		return (long)geteuid();
+	case 278L: { /* __NR_getrandom */
+		uint8_t *dst = (uint8_t *)(uintptr_t)a1;
+		size_t len = (size_t)a2;
+		if (dst == NULL) { errno = EFAULT; return -1L; }
+#ifdef __APPLE__
+		arc4random_buf(dst, len);
+#else
+		for (size_t i = 0u; i < len; i++) dst[i] = (uint8_t)((i * 131u + 17u) ^ 0x5Au);
+#endif
+		return (long)len;
+	}
 	default:
 		errno = ENOSYS;
-		return -1;
+		return -1L;
 	}
+}
+
+long
+bionic_shim_syscall(long number, ...)
+{
+	return bionic_shim_syscall6(number, 0L, 0L, 0L, 0L, 0L, 0L);
 }
 
 int
@@ -1364,6 +2296,9 @@ static void camx_mutex_destroy(void *vm)
 		free(m);
 	}
 }
+static void camx_mutex_lock(void *vm)    { if (vm) pthread_mutex_lock(&((camx_mutex_t *)vm)->mtx); }
+static void camx_mutex_unlock(void *vm)  { if (vm) pthread_mutex_unlock(&((camx_mutex_t *)vm)->mtx); }
+static int  camx_mutex_trylock(void *vm) { return vm ? (pthread_mutex_trylock(&((camx_mutex_t *)vm)->mtx) == 0 ? 1 : 0) : 0; }
 static void *camx_mutex_get_native_handle(void *vm)
 {
 	camx_mutex_t *m = (camx_mutex_t *)vm;
@@ -1378,9 +2313,7 @@ static void *camx_cond_create(const char *name)
 {
 	(void)name;
 	camx_cond_t *c = (camx_cond_t *)calloc(1u, sizeof(*c));
-	if (c == NULL) {
-		return NULL;
-	}
+	if (c == NULL) return NULL;
 	if (pthread_cond_init(&c->cond, NULL) != 0) {
 		free(c);
 		return NULL;
@@ -1424,7 +2357,6 @@ static int32_t camx_cond_timedwait(void *vc, void *vmtx, uint32_t timeout_ms)
 	return (rc == ETIMEDOUT) ? 12 : 1;
 }
 
-/* M2a: OfflineDump / tinyxml2 no-op fallbacks closing libcamxcoreutils.so 100% (0 UNDEF) */
 static void   *camx_offline_dump_get_inst(int dump_type) { (void)dump_type; return NULL; }
 static int32_t camx_offline_dump_status(void *self) { (void)self; return 0; }
 static int32_t camx_offline_dump_data(void *self, const char *p, size_t n, const uint8_t *d, uint32_t f)
@@ -1436,18 +2368,8 @@ static void    m2_tinyxml_doc_ctor(void *self, bool proc, int ws) { (void)self; 
 static int32_t m2_tinyxml_load_file(void *self, const char *fn) { (void)self; (void)fn; return 3; }
 static void   *m2_tinyxml_ret_null(const void *self, const char *name) { (void)self; (void)name; return NULL; }
 static const char *m2_tinyxml_get_text(const void *self) { (void)self; return NULL; }
-static void camx_mutex_lock(void *vm)    { if (vm) pthread_mutex_lock(&((camx_mutex_t *)vm)->mtx); }
-static void camx_mutex_unlock(void *vm)  { if (vm) pthread_mutex_unlock(&((camx_mutex_t *)vm)->mtx); }
-static int  camx_mutex_trylock(void *vm) { return vm ? (pthread_mutex_trylock(&((camx_mutex_t *)vm)->mtx) == 0 ? 1 : 0) : 0; }
 
-static FILE *
-camx_os_fopen(const char *path, const char *mode)
-{
-	char alt[512];
-	const char *eff = (mode != NULL && mode[0] == 'r')
-	    ? bionic_resolve_vendor_path(path, alt, sizeof(alt)) : path;
-	return fopen(eff, mode);
-}
+static FILE  *camx_os_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 static size_t camx_os_fread(void *ptr, size_t buf_sz, size_t elem_sz, size_t n, FILE *fp)
 {
 	if (fp == NULL || ptr == NULL || elem_sz == 0) return 0;
@@ -1625,20 +2547,17 @@ static char *camx_os_strtok_r(char *str, const char *delim, char **saveptr)
 {
 	return strtok_r(str, delim, saveptr);
 }
-static size_t
-camx_os_get_file_size(const char *path)
+static size_t camx_os_get_file_size(const char *path)
 {
 	if (path == NULL) return 0;
-	char alt[512];
-	const char *eff = bionic_resolve_vendor_path(path, alt, sizeof(alt));
 	struct stat st;
-	if (stat(eff, &st) != 0 || st.st_size < 0) return 0;
+	if (stat(path, &st) != 0 || st.st_size < 0) return 0;
 	return (size_t)st.st_size;
 }
 static int   camx_os_fseek(FILE *fp, long off, int whence) { return fp ? fseek(fp, off, whence) : -1; }
-static long  camx_os_ftell(FILE *fp) { return fp ? ftell(fp) : -1L; }
-static int   camx_os_fflush(FILE *fp) { return fp ? fflush(fp) : 0; }
-static int   camx_os_fileno(FILE *fp) { return fp ? fileno(fp) : -1; }
+static long  camx_os_ftell(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp ? ftell(nfp) : -1L; }
+static int   camx_os_fflush(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp ? fflush(nfp) : 0; }
+static int   camx_os_fileno(FILE *fp) { FILE *nfp = bionic_norm_fp(fp); return nfp ? fileno(nfp) : -1; }
 static void  camx_os_raise_abort(void) { abort(); }
 static void  camx_log_update_info(void *dbg_info, int flags) { (void)dbg_info; (void)flags; }
 static void  camx_update_assert_mask(uint32_t mask) { (void)mask; }
@@ -1646,9 +2565,7 @@ static void  camx_update_assert_mask(uint32_t mask) { (void)mask; }
 static void
 camx_os_get_property_list(void (*cb)(const char *key, const char *val, void *cookie), void *cookie)
 {
-	if (cb == NULL) {
-		return;
-	}
+	if (cb == NULL) return;
 	for (size_t i = 0; i < sizeof(k_nx789j_props) / sizeof(k_nx789j_props[0]); i++) {
 		cb(k_nx789j_props[i].key, k_nx789j_props[i].val, cookie);
 	}
@@ -1659,18 +2576,10 @@ camx_os_get_files_from_path(const char *path, size_t max_name_len, char *out_fil
     const char *p0, const char *p1, const char *p2, const char *p3, const char *p4)
 {
 	(void)path; (void)max_name_len; (void)p0; (void)p1; (void)p2; (void)p3; (void)p4;
-	if (out_files != NULL && max_name_len > 0u) {
-		out_files[0] = '\0';
-	}
+	if (out_files != NULL && max_name_len > 0u) out_files[0] = '\0';
 	return 0u;
 }
 
-/*
- * M2a: Minimal no-op Gralloc / AIDL / HIDL / sphal stubs closing libcamximageformatutils.so.
- * Pure format/UBWC math functions (GetPlaneSize, GetTotalSize, GetUBWCTileInfo,
- * GetUBWCMetadataSize, InitializeFormatParams, IsUBWC, IsUHDResolution) never invoke Gralloc;
- * these stubs exist solely so bionic_elf_load("libcamximageformatutils.so") resolves with 0 UNDEFs.
- */
 static void  m2_aibinder_dec_strong(void *b) { (void)b; }
 static void *m2_asvc_get(const char *name) { (void)name; return NULL; }
 static void  m2_astatus_delete(void *s) { (void)s; }
@@ -1679,7 +2588,6 @@ static void  m2_aidl_from_binder(const void *sp)
 {
 	(void)sp;
 #if defined(__aarch64__)
-	/* AAPCS64 indirect return for std::shared_ptr<T> (16B) arrives in x8 */
 	__asm__ volatile("cbz x8, 1f\n stp xzr, xzr, [x8]\n 1:\n" ::: "memory");
 #endif
 }
@@ -1687,32 +2595,20 @@ static int32_t m2_mapper_get_from_desc(void) { return -1; }
 static void  m2_hidl_str_ctor(void *self, const void *arg)
 {
 	(void)arg;
-	if (self != NULL) {
-		memset(self, 0, 16u);
-	}
+	if (self != NULL) memset(self, 0, 16u);
 }
 static void  m2_hidl_str_dtor(void *self) { (void)self; }
 static void  m2_hidl_ret_dtor(void *self) { (void)self; }
 static void *m2_load_sphal_lib(const char *name, int flag) { (void)name; (void)flag; return NULL; }
 static void *m2_native_handle_create(int num_fds, int num_ints)
 {
-	if (num_fds < 0 || num_ints < 0 || num_fds > 16 || num_ints > 256) {
-		return NULL;
-	}
+	if (num_fds < 0 || num_ints < 0 || num_fds > 16 || num_ints > 256) return NULL;
 	size_t bytes = sizeof(int) * (3u + (size_t)num_fds + (size_t)num_ints);
 	int *h = (int *)calloc(1u, bytes);
-	if (h != NULL) {
-		h[0] = (int)bytes;
-		h[1] = num_fds;
-		h[2] = num_ints;
-	}
+	if (h != NULL) { h[0] = (int)bytes; h[1] = num_fds; h[2] = num_ints; }
 	return h;
 }
-static int m2_native_handle_delete(void *h)
-{
-	free(h);
-	return 0;
-}
+static int m2_native_handle_delete(void *h) { free(h); return 0; }
 static int   camx_os_strnicmp(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n); }
 static uint32_t camx_atomic_inc_u(volatile uint32_t *p) { return __atomic_add_fetch(p, 1u, __ATOMIC_SEQ_CST); }
 static uint32_t camx_atomic_dec_u(volatile uint32_t *p) { return __atomic_sub_fetch(p, 1u, __ATOMIC_SEQ_CST); }
@@ -1815,9 +2711,6 @@ static int camx_hashmap_put(void *vhm, void *key, void *val)
 
 static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 {
-	/* Binary-verified in libcamxcommonutils.so @0x31bbc & libcamxcoreutils.so @0xeaf40..0xeaf48:
-	 * NULL args return 4 (CamxResultEInvalidArg); absent key MUST return 6 (CamxResultENoSuch),
-	 * which Packet::AddCmdBufferReference checks via `cmp w0, #0x6` to recurse into child CmdBuffers! */
 	const camx_hashmap_t *hm = (const camx_hashmap_t *)vhm;
 	if (hm == NULL || key == NULL || out_val == NULL) return 4;
 	const void *kp = camx_hm_key_ptr(hm, &key);
@@ -1827,13 +2720,11 @@ static int camx_hashmap_get(const void *vhm, void *key, void *out_val)
 			return 0; /* CamxResultSuccess */
 		}
 	}
-	return 6; /* CamxResultENoSuch */
+	return 4; /* CamxResultENoSuch */
 }
 
 static int camx_hashmap_get_in_place(const void *vhm, void *key, void **pp_val)
 {
-	/* Binary-verified in libcamxcommonutils.so @0x31bbc:
-	 * NULL args return 4 (CamxResultEInvalidArg); absent key returns 6 (CamxResultENoSuch). */
 	const camx_hashmap_t *hm = (const camx_hashmap_t *)vhm;
 	if (pp_val != NULL) *pp_val = NULL;
 	if (hm == NULL || key == NULL || pp_val == NULL) return 4;
@@ -1841,10 +2732,10 @@ static int camx_hashmap_get_in_place(const void *vhm, void *key, void **pp_val)
 	for (size_t i = 0; i < hm->count; i++) {
 		if (memcmp(hm->entries[i].key_bytes, kp, hm->eff_key_size) == 0) {
 			*pp_val = hm->entries[i].val_bytes;
-			return 0; /* CamxResultSuccess */
+			return 0;
 		}
 	}
-	return 6; /* CamxResultENoSuch */
+	return 6;
 }
 
 static int camx_hashmap_remove(void *vhm, void *key)
@@ -1993,12 +2884,35 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("pthread_join",              pthread_join);
 	ADD_CORE("pthread_detach",            pthread_detach);
 	ADD_CORE("pthread_self",              pthread_self);
+	ADD_CORE("pthread_equal",             pthread_equal);
+	ADD_CORE("pthread_rwlock_init",       bionic_shim_pthread_rwlock_init);
+	ADD_CORE("pthread_rwlock_destroy",    bionic_shim_pthread_rwlock_destroy);
+	ADD_CORE("pthread_rwlock_rdlock",     bionic_shim_pthread_rwlock_rdlock);
+	ADD_CORE("pthread_rwlock_wrlock",     bionic_shim_pthread_rwlock_wrlock);
+	ADD_CORE("pthread_rwlock_unlock",     bionic_shim_pthread_rwlock_unlock);
+	ADD_CORE("pthread_attr_init",         bionic_shim_pthread_attr_init);
+	ADD_CORE("pthread_attr_destroy",      bionic_shim_pthread_attr_destroy);
+	ADD_CORE("pthread_attr_setstacksize", bionic_shim_pthread_attr_setstacksize);
+	ADD_CORE("pthread_attr_getstack",     bionic_shim_pthread_attr_getstack);
+	ADD_CORE("pthread_getattr_np",        bionic_shim_pthread_getattr_np);
 
 	ADD_CORE("clock_gettime",             bionic_clock_gettime);
+	ADD_CORE("fopen",                     bionic_fopen);
 	ADD_CORE("open",                      bionic_open);
 	ADD_CORE("__open_2",                  bionic_open_2);
 	ADD_CORE("openat",                    bionic_openat);
 	ADD_CORE("fcntl",                     bionic_fcntl);
+	ADD_CORE("stat",                      bionic_shim_stat_aarch64);
+	ADD_CORE("fstat",                     bionic_shim_fstat_aarch64);
+	ADD_CORE("lstat",                     bionic_lstat_aarch64);
+	ADD_CORE("mmap",                      bionic_shim_mmap);
+	ADD_CORE("mprotect",                  mprotect);
+	ADD_CORE("munmap",                    munmap);
+	ADD_CORE("madvise",                   bionic_shim_madvise);
+	ADD_CORE("mremap",                    bionic_mremap);
+	ADD_CORE("memalign",                  bionic_shim_memalign);
+	ADD_CORE("fegetenv",                  bionic_shim_fegetenv);
+	ADD_CORE("fesetenv",                  bionic_shim_fesetenv);
 	ADD_CORE("getauxval",                 bionic_getauxval);
 	ADD_CORE("sysconf",                   bionic_sysconf);
 	ADD_CORE("__errno",                   bionic_errno);
@@ -2014,23 +2928,99 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("__strchr_chk",              bionic_strchr_chk);
 	ADD_CORE("__strrchr_chk",             bionic_strrchr_chk);
 	ADD_CORE("__write_chk",               bionic_write_chk);
+	ADD_CORE("__read_chk",                bionic_read_chk);
+	ADD_CORE("__fread_chk",               bionic_fread_chk);
+	ADD_CORE("ferror",                    bionic_ferror);
+	ADD_CORE("fileno",                    bionic_fileno);
+	ADD_CORE("fclose",                    bionic_fclose);
+	ADD_CORE("feof",                      bionic_feof);
+	ADD_CORE("fflush",                    bionic_fflush);
+	ADD_CORE("fgetc",                     bionic_fgetc);
+	ADD_CORE("fgets",                     bionic_fgets);
+	ADD_CORE("fputc",                     bionic_fputc);
+	ADD_CORE("fputs",                     bionic_fputs);
+	ADD_CORE("fread",                     bionic_fread);
+	ADD_CORE("fseek",                     bionic_fseek);
+	ADD_CORE("fseeko",                    bionic_fseeko);
+	ADD_CORE("ftell",                     bionic_ftell);
+	ADD_CORE("ftello",                    bionic_ftello);
+	ADD_CORE("fwrite",                    bionic_fwrite);
+	ADD_CORE("getc",                      bionic_getc);
+	ADD_CORE("rewind",                    bionic_rewind);
+	ADD_CORE("ungetc",                    bionic_ungetc);
+	ADD_CORE("fputwc",                    bionic_fputwc);
+	ADD_CORE("getwc",                     bionic_getwc);
+	ADD_CORE("ungetwc",                   bionic_ungetwc);
+	ADD_CORE("mkstemp",                   bionic_mkstemp);
+	ADD_CORE("newlocale",                 bionic_newlocale);
+	ADD_CORE("freelocale",                bionic_freelocale);
+	ADD_CORE("setlocale",                 bionic_setlocale);
+	ADD_CORE("syslog",                    bionic_syslog);
+	ADD_CORE("fseeko64",                  bionic_fseeko64);
+	ADD_CORE("ftello64",                  bionic_ftello64);
 	ADD_CORE("__vsnprintf_chk",           bionic_vsnprintf_chk);
 	ADD_CORE("vsnprintf",                 bionic_vsnprintf);
 	ADD_CORE("vfprintf",                  bionic_vfprintf);
 	ADD_CORE("vdprintf",                  bionic_vdprintf);
 	ADD_CORE("vasprintf",                 bionic_vasprintf);
+	ADD_CORE("__android_log_vprint",      bionic_android_log_vprint);
+	ADD_CORE("vsscanf",                   bionic_vsscanf);
 #if defined(__aarch64__) && defined(__APPLE__)
 	ADD_CORE("snprintf",                  bionic_snprintf_thunk);
+	ADD_CORE("sprintf",                   bionic_sprintf_thunk);
+	ADD_CORE("fscanf",                    bionic_fscanf_thunk);
+	ADD_CORE("sscanf",                    bionic_sscanf_thunk);
 	ADD_CORE("printf",                    bionic_printf_thunk);
 	ADD_CORE("fprintf",                   bionic_fprintf_thunk);
 	ADD_CORE("__android_log_print",       bionic_alog_thunk);
 #else
 	ADD_CORE("snprintf",                  snprintf);
+	ADD_CORE("sprintf",                   sprintf);
+	ADD_CORE("fscanf",                    bionic_fscanf_host);
+	ADD_CORE("sscanf",                    sscanf);
 	ADD_CORE("printf",                    printf);
 	ADD_CORE("fprintf",                   fprintf);
 	ADD_CORE("__android_log_print",       bionic_android_log_print);
 #endif
 	ADD_CORE("__gnu_strerror_r",          bionic_gnu_strerror_r);
+	ADD_CORE("strerror_r",                bionic_xsi_strerror_r);
+	ADD_CORE("dl_iterate_phdr",           bionic_dl_iterate_phdr);
+	ADD_CORE("isspace",                   bionic_isspace);
+	ADD_CORE("tolower",                   bionic_tolower);
+	ADD_CORE("toupper",                   bionic_toupper);
+	ADD_CORE("isdigit_l",                 bionic_isdigit_l);
+	ADD_CORE("islower_l",                 bionic_islower_l);
+	ADD_CORE("isupper_l",                 bionic_isupper_l);
+	ADD_CORE("isxdigit_l",                bionic_isxdigit_l);
+	ADD_CORE("tolower_l",                 bionic_tolower_l);
+	ADD_CORE("toupper_l",                 bionic_toupper_l);
+	ADD_CORE("erfcf",                     bionic_erfcf);
+	ADD_CORE("expm1f",                    bionic_expm1f);
+	ADD_CORE("hypotf",                    bionic_hypotf);
+	ADD_CORE("log1p",                     bionic_log1p);
+	ADD_CORE("lrint",                     bionic_lrint);
+	ADD_CORE("lrintf",                    bionic_lrintf);
+	ADD_CORE("nanf",                      bionic_nanf);
+	ADD_CORE("nextafterf",                bionic_nextafterf);
+	ADD_CORE("access",                    bionic_access);
+	ADD_CORE("atof",                      atof);
+	ADD_CORE("bsearch",                   bsearch);
+	ADD_CORE("exit",                      exit);
+	ADD_CORE("flock",                     flock);
+	ADD_CORE("fsync",                     fsync);
+	ADD_CORE("getpagesize",               getpagesize);
+	ADD_CORE("getuid",                    getuid);
+	ADD_CORE("setenv",                    setenv);
+	ADD_CORE("strcpy",                    strcpy);
+	ADD_CORE("strdup",                    strdup);
+	ADD_CORE("strerror",                  strerror);
+	ADD_CORE("strftime",                  strftime);
+	ADD_CORE("strncpy",                   strncpy);
+	ADD_CORE("strspn",                    strspn);
+	ADD_CORE("time",                      time);
+	ADD_CORE("wmemcpy",                   wmemcpy);
+	ADD_CORE("wmemmove",                  wmemmove);
+	ADD_CORE("wmemset",                   wmemset);
 	ADD_CORE("__assert",                  bionic_assert);
 	ADD_CORE("__assert2",                 bionic_assert2);
 	ADD_CORE("android_set_abort_message", bionic_android_set_abort_message);
@@ -2053,7 +3043,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("dladdr",                    bionic_dladdr);
 	ADD_CORE("sendfile",                  bionic_sendfile);
 	ADD_CORE("gettid",                    bionic_shim_gettid);
-	ADD_CORE("syscall",                   bionic_shim_syscall);
+	ADD_CORE("syscall",                   bionic_shim_syscall6);
 	ADD_CORE("__cxa_guard_acquire",       bionic_shim_cxa_guard_acquire);
 	ADD_CORE("__cxa_guard_release",       bionic_shim_cxa_guard_release);
 	ADD_CORE("__cxa_guard_abort",         bionic_shim_cxa_guard_abort);
@@ -2069,28 +3059,26 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		"posix_memalign", "qsort", "realloc",
 		"__stack_chk_fail",
 		"memchr", "memcmp", "memcpy", "memmove", "memset",
-		"strchr", "strcmp", "strerror", "strlcat", "strlcpy", "strlen", "strncmp", "strnlen",
+		"strchr", "strcmp", "strlcat", "strlcpy", "strlen", "strncmp", "strnlen",
 		"strrchr", "strstr", "strtok_r",
 		"strtod", "strtof", "strtol", "strtold", "strtoll", "strtoul", "strtoull",
 		"strtod_l", "strtof_l", "strtold_l", "strtoll_l", "strtoull_l",
 		"strcoll_l", "strftime_l", "strxfrm_l",
-		"fclose", "feof", "fflush", "fgetc", "fgets", "fopen", "fputc", "fputs", "fread",
-		"fseek", "fseeko", "ftell", "ftello", "fwrite", "getc", "getline", "mkstemp",
-		"putchar", "puts", "remove", "rename", "rewind", "sscanf", "ungetc", "vsscanf",
+		"getline", "putchar", "puts", "remove", "rename",
 		/* Wide / locale */
-		"btowc", "fputwc", "freelocale", "getwc", "localeconv", "mbrlen", "mbrtowc",
-		"mbsnrtowcs", "mbsrtowcs", "mbtowc", "newlocale", "setlocale", "swprintf",
-		"towlower_l", "towupper_l", "ungetwc", "uselocale", "wcrtomb", "wcscoll_l",
+		"btowc", "localeconv", "mbrlen", "mbrtowc",
+		"mbsnrtowcs", "mbsrtowcs", "mbtowc", "swprintf",
+		"towlower_l", "towupper_l", "uselocale", "wcrtomb", "wcscoll_l",
 		"wcslen", "wcsnrtombs", "wcstod", "wcstof", "wcstol", "wcstold", "wcstoll",
 		"wcstoul", "wcstoull", "wcsxfrm_l", "wctob", "wmemchr", "wmemcmp",
 		"iswalpha_l", "iswblank_l", "iswcntrl_l", "iswdigit_l", "iswlower_l",
 		"iswprint_l", "iswpunct_l", "iswspace_l", "iswupper_l", "iswxdigit_l",
 		/* POSIX / time / syslog */
-		"access", "chdir", "close", "closedir", "closelog", "fchmod", "fchmodat", "fdopendir",
-		"fstat", "ftruncate", "getcwd", "getpid", "gettimeofday", "ioctl", "link",
-		"localtime", "localtime_r", "lstat", "mkdir", "nanosleep", "opendir", "openlog",
+		"chdir", "close", "closedir", "closelog", "fchmod", "fchmodat", "fdopendir",
+		"ftruncate", "getcwd", "getpid", "gettimeofday", "ioctl", "link",
+		"localtime", "localtime_r", "mkdir", "nanosleep", "opendir", "openlog",
 		"pathconf", "read", "readdir", "readlink", "realpath", "rmdir", "sched_yield",
-		"stat", "statvfs", "symlink", "syslog", "truncate", "unlink", "unlinkat",
+		"statvfs", "symlink", "truncate", "unlink", "unlinkat",
 		"usleep", "utimensat", "write",
 		/* Math */
 		"acos", "acosf", "asin", "asinf", "atan", "atanf", "atan2", "atan2f",

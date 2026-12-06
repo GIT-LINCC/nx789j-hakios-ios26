@@ -1,0 +1,331 @@
+/*
+ * cam3ad_m3_m4_fusion.h — M3 Multi-Frame Computational Photography (Low-Light MFNR +
+ * RawHDR / DeghostHDR + UDC Dehaze) fused with M4 Dual-ICP (OFE + IPE680) under strict
+ * Jetsam Zero-Kill memory budgeting (< 384 MiB ActiveSoft / < 512 MiB InactiveHard).
+ *
+ * Strictly non-overlapping with mainline sysopt (4f453e4) cam3ad_ipc.h ops 1..8
+ * and M2/M4 isolated files (cam3ad_ofehwl.*, cam3ad_ipehwl.*, cam3ad_csl_shim.*, cam3ad_m2_cdm.*).
+ *
+ * Pure C11 / C++17 ABI header with static assertions.
+ */
+#ifndef CAM3AD_M3_M4_FUSION_H
+#define CAM3AD_M3_M4_FUSION_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#define CAM3AD_M3F_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#else
+#define CAM3AD_M3F_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#endif
+
+/* ---- Non-Overlapping IPC Opcodes atop mainline sysopt (4f453e4) ops 1..8 ---- */
+#define CAM3AD_OP_UDC_DEHAZE       9u  /* Step 1: Pure-CPU Stock libdehaze_nvx.so NV12/NV21 dehaze */
+#define CAM3AD_OP_RENDER_STILL_MF  10u /* Step 2: M3 Multi-Frame MFNR / RawHDR / DeghostHDR -> M4 Dual-ICP */
+#define CAM3AD_OP_M3_STATUS        11u /* Query M3 4-lib status, 32/32 OpenCL kernels & Jetsam headroom */
+
+/* ---- Lazy SHM Paths & Zero-Idle Caps ---- */
+#define CAM3AD_UDC_SHM_PATH        "/private/var/tmp/cam3ad_udc.shm"
+#define CAM3AD_UDC_SHM_BYTES       (20u * 1024u * 1024u) /* Up to 16MP NV12; ftruncate(0) after shot */
+#define CAM3AD_M3_MF_SHM_PATH      "/private/var/tmp/cam3ad_m3_mf.shm"
+#define CAM3AD_M3_RAW10_SLOT_BYTES 15728640u /* 4096 * 3072 * 5 / 4 = 15.0 MiB exact */
+#define CAM3AD_M3_MAX_NORMAL_FRAMES 8u
+#define CAM3AD_M3_MAX_SHORT_FRAMES  2u
+#define CAM3AD_M3_MAX_TOTAL_FRAMES  8u /* Hard cap: 8F Night MFNR or 4N+2S DeghostHDR */
+
+/* ---- Jetsam Guard Constants (aligned with V53 plist: ActiveSoft=384 MiB, InactiveHard=512 MiB) ---- */
+#define CAM3AD_M3_JETSAM_SOFT_MB        384u
+#define CAM3AD_M3_JETSAM_HARD_MB        512u
+#define CAM3AD_M3_JETSAM_SAFE_TARGET_MB 368u /* 16 MiB cushion under ActiveSoft, 144 MiB under Hard */
+#define CAM3AD_M3_M4_WARM_RSS_EST_MB    125u /* Measured M4 warm OFE+IPE680 + 6 SMMU DMA buffers */
+#define CAM3AD_M3_STATIC_LIBS_MB        22u  /* Binary-verified PT_LOAD: 12.35+3.43+4.00+1.72 = 21.5 MiB */
+
+/* ---- M3 Multi-Frame Computational Routes ---- */
+typedef enum {
+	CAM3AD_M3_ROUTE_AUTO         = 0, /* Auto-select from frame counts + ISO/ADRC/HDR ratio */
+	CAM3AD_M3_ROUTE_STAGE1_AI_1F = 1, /* 1F High-ISO AI RAW Denoise -> M4 */
+	CAM3AD_M3_ROUTE_STAGE2_MFNR  = 2, /* 2..8F Low-Light / Night RAW MFNR -> M4 */
+	CAM3AD_M3_ROUTE_STAGE3_HDR   = 3, /* N normal + 1 short RawHDR -> M4 */
+	CAM3AD_M3_ROUTE_STAGE3_DGHDR = 4, /* N normal + 2 short DeghostHDR -> M4 */
+	CAM3AD_M3_ROUTE_BYPASS_1F    = 5, /* Direct 1F passthrough to M4 (no M3 Raw compute) */
+} cam3ad_m3_route_t;
+
+/* ---- Request / Response Flags ---- */
+#define CAM3AD_UDC_F_FAST_PRESET     (1u << 0) /* 0=FULL (1.0/0.85/0.0), 1=FAST (1.0/1.0/0.0) */
+#define CAM3AD_UDC_F_HAS_ROI         (1u << 1) /* Use roi_left/top/right/bottom instead of {-1,-1,-1,-1} */
+#define CAM3AD_UDC_F_CUSTOM_PARAMS   (1u << 2) /* Use explicit sat/roi_reserve/manual_add floats */
+#define CAM3AD_UDC_F_NV21            (1u << 3) /* 0=NV12, 1=NV21 */
+
+#define CAM3AD_M3_MF_F_NIGHT_MODE    (1u << 0) /* Select Night XML + strong MFNR noise model */
+#define CAM3AD_M3_MF_F_FLASH_ON      (1u << 1)
+#define CAM3AD_M3_MF_F_NV21_OUT      (1u << 2) /* 0=NV12, 1=NV21 */
+#define CAM3AD_M3_MF_F_OCL_KERNEL_ONLY (1u << 3) /* Force deterministic Stock-OpenCL C engine (host/fallback) */
+#define CAM3AD_M3_MF_F_SKIP_M4_ISP   (1u << 4) /* Raw-only mode: return packed fused RAW10 without M4 ISP */
+#define CAM3AD_M3_MF_F_KEEP_M4_WARM  (1u << 5) /* Hint: keep M4 warm if Jetsam budget permits */
+
+#define CAM3AD_M3_RESP_F_M4_PARKED       (1u << 0) /* M4 warm session was cleanly parked to stay < Soft limit */
+#define CAM3AD_M3_RESP_F_SHM_PURGED      (1u << 1) /* Multi-frame SHM was MADV_DONTNEED + ftruncate(0) */
+#define CAM3AD_M3_RESP_F_FRAMES_CAPPED   (1u << 2) /* Burst N was auto-reduced to obey Jetsam ceiling */
+#define CAM3AD_M3_RESP_F_USED_STOCK_SO   (1u << 3) /* Executed genuine Stock libmfnr_network.so */
+#define CAM3AD_M3_RESP_F_USED_STOCK_OCL  (1u << 4) /* Executed bit-exact Stock 32-kernel OpenCL C engine */
+#define CAM3AD_M3_RESP_F_USED_M4_ICP     (1u << 5) /* Executed M4 Dual-ICP OFE+IPE680 stage */
+#define CAM3AD_M3_RESP_F_ZERO_SVM_LEAK   (1u << 6) /* Confirmed OpenCL svm_live_bytes == 0 && buf_live_bytes == 0 */
+
+/* ---- 1. Step 1 Wire ABI: CAM3AD_OP_UDC_DEHAZE (op=9) ---- */
+typedef struct cam3ad_udc_dehaze_req {
+	uint64_t frame_id;             /* +0x00 */
+	uint32_t width;                /* +0x08: even >= 16 (e.g. 2320 or 4096) */
+	uint32_t height;               /* +0x0c: even >= 16 (e.g. 1744 or 3072) */
+	uint32_t stride;               /* +0x10: >= width (tight contiguous width preferred) */
+	uint32_t total_bytes;          /* +0x14: <= CAM3AD_UDC_SHM_BYTES */
+	uint32_t flags;                /* +0x18: CAM3AD_UDC_F_* */
+	int32_t  roi_left;             /* +0x1c */
+	int32_t  roi_top;              /* +0x20 */
+	int32_t  roi_right;            /* +0x24 */
+	int32_t  roi_bottom;           /* +0x28 */
+	float    sat_max_strength;     /* +0x2c: default 1.00f */
+	float    roi_reserve_strength; /* +0x30: FULL 0.85f / FAST 1.00f */
+	float    manual_add_strength;  /* +0x34: default 0.00f */
+	uint32_t reserved[2];          /* +0x38..+0x3f */
+} cam3ad_udc_dehaze_req_t;
+
+typedef struct cam3ad_udc_dehaze_resp {
+	int32_t  status;           /* +0x00: 0 = ok (in-place output in cam3ad_udc.shm), <0 = fallback to NEON */
+	uint32_t proc_us;          /* +0x04 */
+	uint32_t used_stock_so;    /* +0x08: 1 = genuine libdehaze_nvx.so */
+	uint32_t rss_kb;           /* +0x0c */
+	uint64_t frames_processed; /* +0x10 */
+	uint32_t reserved[2];      /* +0x18..+0x1f */
+} cam3ad_udc_dehaze_resp_t;
+
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_udc_dehaze_req_t) == 64u, "cam3ad_udc_dehaze_req_t must be 64 B");
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_udc_dehaze_resp_t) == 32u, "cam3ad_udc_dehaze_resp_t must be 32 B");
+
+/* ---- 2. Step 2 Wire ABI: CAM3AD_OP_RENDER_STILL_MF (op=10) ---- */
+typedef struct cam3ad_m3_mf_frame_slot {
+	uint32_t shm_offset;   /* +0x00: byte offset inside cam3ad_m3_mf.shm */
+	uint32_t byte_length;  /* +0x04: packed MIPI RAW10 bytes (e.g. 15,728,640) */
+	uint64_t exp_time_ns;  /* +0x08: exact sensor integration time ns */
+	float    sensor_gain;  /* +0x10: linear analog gain */
+	float    digital_gain; /* +0x14: linear digital gain (>= 1.0f) */
+	int32_t  iso;          /* +0x18: integer ISO (e.g. 100..12800) */
+	uint32_t is_short;     /* +0x1c: 0=normal exposure, 1=short bracket frame */
+} cam3ad_m3_mf_frame_slot_t;
+
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_m3_mf_frame_slot_t) == 32u, "cam3ad_m3_mf_frame_slot_t must be 32 B");
+
+typedef struct cam3ad_m3_mf_req {
+	uint64_t frame_id;           /* +0x00 */
+	uint32_t camera_id;          /* +0x08: 0=OV50E40, 1=OV16A1Q, 2=OV50D40, 3=Macro, 30=ISZ */
+	uint32_t route;              /* +0x0c: cam3ad_m3_route_t */
+	uint32_t width;              /* +0x10: multiple of 8 (4096) */
+	uint32_t height;             /* +0x14: multiple of 8 (3072) */
+	uint32_t stride;             /* +0x18: packed MIPI RAW10 stride (>= width*5/4 = 5120) */
+	uint32_t bayer;              /* +0x1c: 0=RGGB */
+	uint32_t black_level;        /* +0x20: default 64 */
+	uint32_t white_level;        /* +0x24: default 1023 */
+	uint32_t num_normal;         /* +0x28: 1..8 */
+	uint32_t num_short;          /* +0x2c: 0..2 (total <= 8) */
+	uint32_t total_shm_bytes;    /* +0x30: exact bytes written in cam3ad_m3_mf.shm */
+	uint32_t flags;              /* +0x34: CAM3AD_M3_MF_F_* */
+	float    lux_index;          /* +0x38: <=0 => cam3ad live AECXCore */
+	float    cct;                /* +0x3c: <1500 => cam3ad live AWB */
+	float    wb_r;               /* +0x40 */
+	float    wb_g;               /* +0x44 */
+	float    wb_b;               /* +0x48 */
+	float    adrc_gain;          /* +0x4c: >=1.0f */
+	float    hdr_gain;           /* +0x50: normal/short EV ratio (e.g. 4.0f) */
+	float    zoom_ratio;         /* +0x54: >=1.0f */
+	float    preview_brightness; /* +0x58: for Stock DeghostHDR packing */
+	float    led_sensitivity;    /* +0x5c */
+	cam3ad_m3_mf_frame_slot_t slots[CAM3AD_M3_MAX_TOTAL_FRAMES]; /* +0x60..+0x15f (256 B) */
+	uint32_t reserved[8];        /* +0x160..+0x17f */
+} cam3ad_m3_mf_req_t;
+
+typedef struct cam3ad_m3_mf_resp {
+	int32_t  status;             /* +0x00: 0=ok (NV12 in cam3ad_m4.shm, or RAW10 if SKIP_M4_ISP) */
+	uint32_t route_used;         /* +0x04: actual cam3ad_m3_route_t executed */
+	uint32_t resp_flags;         /* +0x08: CAM3AD_M3_RESP_F_* */
+	uint32_t normal_used;        /* +0x0c: actual normal frames fused (after Jetsam budget cap) */
+	uint32_t short_used;         /* +0x10: actual short frames fused */
+	uint32_t out_width;          /* +0x14 */
+	uint32_t out_height;         /* +0x18 */
+	uint32_t out_stride;         /* +0x1c */
+	uint32_t out_bytes;          /* +0x20 */
+	uint32_t out_format;         /* +0x24: 3=NV12, 4=NV21, 1=MIPI_RAW10 */
+	uint32_t m3_unpack_us;       /* +0x28 */
+	uint32_t m3_algo_us;         /* +0x2c */
+	uint32_t m3_pack_us;         /* +0x30 */
+	uint32_t m4_isp_us;          /* +0x34 */
+	uint32_t total_us;           /* +0x38 */
+	uint32_t peak_rss_kb;        /* +0x3c */
+	uint32_t m3_svm_peak_kb;     /* +0x40 */
+	uint32_t predicted_peak_mb;  /* +0x44 */
+	float    post_m3_eff_gain;   /* +0x48: modulated gain handed to M4 OFE+IPE680 */
+	float    post_m3_drc_gain;   /* +0x4c: modulated ADRC handed to M4 OFE+IPE680 */
+	float    m3_snr_gain_db;     /* +0x50: measured/estimated RAW SNR gain (dB) */
+	float    m3_hl_recovery_pct; /* +0x54: % of clipped normal pixels recovered by short HDR */
+	float    m3_ghost_reject_pct;/* +0x58: % of tiles/pixels masked by motion/ghost rejection */
+	uint32_t ocl_dispatches;     /* +0x5c: total Stock OpenCL kernel dispatches */
+} cam3ad_m3_mf_resp_t;
+
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_m3_mf_req_t) == 384u, "cam3ad_m3_mf_req_t must be 384 B");
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_m3_mf_resp_t) == 96u, "cam3ad_m3_mf_resp_t must be 96 B");
+
+/* ---- 3. CAM3AD_OP_M3_STATUS (op=11) ---- */
+typedef struct cam3ad_m3_status_resp {
+	int32_t  status;           /* +0x00 */
+	uint32_t udc_ready;        /* +0x04: 1 = libdehaze_nvx.so loaded */
+	uint32_t mfnr_ready;       /* +0x08: 1 = libmfnr_network.so + TFLite loaded */
+	uint32_t hdr_ready;        /* +0x0c: 1 = Stage 3 RawHDR/DeghostHDR symbols ready */
+	uint32_t ocl_kernels;      /* +0x10: 32 */
+	uint32_t cur_rss_kb;       /* +0x14 */
+	uint32_t svm_live_kb;      /* +0x18 */
+	uint32_t svm_peak_kb;      /* +0x1c */
+	uint32_t jetsam_soft_mb;   /* +0x20: 384 */
+	uint32_t jetsam_hard_mb;   /* +0x24: 512 */
+	uint64_t mf_shots_served;  /* +0x28 */
+	uint64_t udc_frames_served;/* +0x30 */
+	uint32_t reserved[2];      /* +0x38..+0x3f */
+} cam3ad_m3_status_resp_t;
+
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_m3_status_resp_t) == 64u, "cam3ad_m3_status_resp_t must be 64 B");
+
+/* ---- Jetsam Budget Planner Structs ---- */
+typedef struct cam3ad_m3_jetsam_plan {
+	cam3ad_m3_route_t route;
+	uint32_t          eff_normal_frames;
+	uint32_t          eff_short_frames;
+	bool              frames_capped;
+	bool              need_park_m4_warm;
+	bool              need_purge_mf_shm_early;
+	uint32_t          raw16_frames_mb;
+	uint32_t          m3_internal_mb;
+	uint32_t          predicted_peak_mb;
+	uint32_t          soft_headroom_mb;
+	uint32_t          hard_headroom_mb;
+	size_t            ocl_mem_limit_bytes;
+	bool              within_soft_limit;
+	bool              within_hard_limit;
+} cam3ad_m3_jetsam_plan_t;
+
+/* ---- Post-M3 -> M4 Scene Handoff ---- */
+typedef struct cam3ad_m3_m4_handoff {
+	float eff_sensor_gain;
+	float eff_drc_gain;
+	float eff_digital_gain;
+	float expected_snr_gain_db;
+} cam3ad_m3_m4_handoff_t;
+
+/* ---- Decoupled M3+M4 Runtime Callbacks (zero hard link to cam3ad_m2_cdm.c!) ---- */
+typedef struct cam3ad_m3_m4_fusion_ops {
+	void *user_ctx;
+	/* Query current process RSS in KiB (NULL => OS proc/rusage probe) */
+	uint32_t (*get_rss_kb)(void *user_ctx);
+	/* Query whether M4 warm dual-ICP session is currently holding ~125 MiB DMA/HWL RAM */
+	bool (*is_m4_warm_active)(void *user_ctx);
+	/* Synchronously park/shutdown M4 warm dual-ICP BEFORE M3 large-burst allocations */
+	int (*park_m4_warm)(void *user_ctx);
+	/* Immediately MADV_DONTNEED + munmap + ftruncate(0) multi-frame packed RAW10 SHM after unpack */
+	void (*release_mf_shm)(void *user_ctx);
+	/* Optional genuine Stock libmfnr_network.so context (void* to cam3ad_mfnr_ctx_t; NULL => Stock OCL C engine) */
+	void *stock_mfnr_ctx;
+	/* Render single fused MIPI RAW10 buffer via M4 Dual-ICP OFE+IPE680 into nv12_out */
+	int (*render_m4_still)(void *user_ctx,
+	    const cam3ad_m3_mf_req_t *orig_req,
+	    const cam3ad_m3_m4_handoff_t *handoff,
+	    const uint8_t *fused_raw10, uint32_t fused_raw10_bytes,
+	    uint8_t *nv12_out, uint32_t nv12_cap,
+	    uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt);
+} cam3ad_m3_m4_fusion_ops_t;
+
+/* ---- Quality Telemetry from Stock-OpenCL End-to-End Raw Engines ---- */
+typedef struct cam3ad_m3_raw_quality {
+	float    anchor_noise_std;
+	float    fused_noise_std;
+	float    snr_gain_db;
+	float    mean_fusion_weight;
+	float    ghost_rejected_pct;
+	float    hl_clipped_before_pct;
+	float    hl_clipped_after_pct;
+	float    hl_recovered_pct;
+	uint32_t ocl_dispatches;
+	uint32_t ocl_svm_peak_kb;
+} cam3ad_m3_raw_quality_t;
+
+/* ---- Public Pure-C API ---- */
+
+/* Route auto-selection aligned with Stock RedMagic 10 Pro adaptive_shutter logic */
+cam3ad_m3_route_t cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req);
+
+/* Binary-verified Jetsam zero-kill memory planner (enforces < 384 MiB Soft / << 512 MiB Hard) */
+int cam3ad_m3_plan_jetsam_budget(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    cam3ad_m3_jetsam_plan_t *out_plan);
+
+/* Compute post-M3 -> M4 OFE+IPE680 effective gain & ADRC handoff (prevents double-NR / double-LTM) */
+void cam3ad_m3_compute_m4_handoff(
+    cam3ad_m3_route_t route,
+    uint32_t normal_used, uint32_t short_used,
+    float sensor_gain, float digital_gain, float adrc_gain, float hdr_gain,
+    cam3ad_m3_m4_handoff_t *out_handoff);
+
+/* Bit-exact MIPI CSI-2 10-bit packed RAW10 <-> 10-bit uint16_t unpack / pack */
+int cam3ad_m3_unpack_mipi_raw10(
+    const uint8_t *raw10, uint32_t width, uint32_t height, uint32_t stride,
+    uint16_t *out_u16);
+
+int cam3ad_m3_pack_mipi_raw10(
+    const uint16_t *in_u16, uint32_t width, uint32_t height, uint32_t dst_stride,
+    uint8_t *out_raw10);
+
+/* End-to-End Stock-OpenCL-Kernel Low-Light Multi-Frame RAW MFNR Engine:
+ * Runs Stock cal_mean_down -> cal_tile_var -> tile block-match alignment ->
+ * cal_alt_mean_down -> temporal_tile_fusion_rate -> robust Bayer merge ->
+ * defective_pixel_correction via cam3ad_stock_opencl_shim (exact 5 MFNR kernels). */
+int cam3ad_m3_exec_stock_ocl_mfnr_raw(
+    uint16_t *const *frames, uint32_t num_frames,
+    uint32_t width, uint32_t height,
+    int32_t camera_id, int32_t mode_id, int32_t iso,
+    float black_level, float white_level, int32_t cfa,
+    uint16_t *out_raw, cam3ad_m3_raw_quality_t *out_qual);
+
+/* End-to-End Stock-OpenCL-Kernel High-Dynamic-Range Bright/Night DeghostHDR Engine:
+ * Runs Stock MFNR on normal frames (if N>=2), then Stock cal_max_gray ->
+ * cal_init_surround_merge_weight -> raw_to_wb -> cal_mismatch_mask -> cal_ghost_mask ->
+ * ghost_fix -> mean_blur_5_{landscape,portrait} -> low_deghost_merge (if 2 short) ->
+ * hdr_merge -> tone_map_raw_preprocess -> multi-scale exposure/tone compression ->
+ * gen_merge_inputs -> 10-bit fused RAW16! */
+int cam3ad_m3_exec_stock_ocl_hdr_raw(
+    uint16_t *const *normal_frames, uint32_t num_normal,
+    uint16_t *const *short_frames, uint32_t num_short,
+    uint32_t width, uint32_t height,
+    int32_t camera_id, int32_t iso_normal, int32_t iso_short,
+    float black_level, float white_level, int32_t cfa,
+    const float wb4[4], float hdr_gain, float adrc_gain, bool is_night_hdr,
+    uint16_t *out_raw, cam3ad_m3_raw_quality_t *out_qual);
+
+/* Unified M3+M4 Multi-Frame Orchestrator (Jetsam guard -> M4 park -> unpack + SHM purge ->
+ * M3 Stock .so or Stock OCL engine -> pack RAW10 + free M3 -> M4 Dual-ICP -> NV12) */
+int cam3ad_m3_m4_execute_multiframe(
+    const cam3ad_m3_m4_fusion_ops_t *ops,
+    const cam3ad_m3_mf_req_t *req,
+    const uint8_t *mf_shm_base, size_t mf_shm_bytes,
+    uint8_t *out_buf, uint32_t out_cap,
+    cam3ad_m3_mf_resp_t *resp_out);
+
+/* Query current OS resident set size (KiB) on Darwin or Linux */
+uint32_t cam3ad_m3_get_rss_kb(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CAM3AD_M3_M4_FUSION_H */

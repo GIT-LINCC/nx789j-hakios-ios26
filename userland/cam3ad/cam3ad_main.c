@@ -22,6 +22,8 @@
 #include "cam3ad_ofehwl.h"
 #include "cam3ad_spectra_exec.h"
 #include "cam3ad_swreg.h"
+#include "cam3ad_udc_dehaze.h"
+#include "cam3ad_m3_m4_fusion.h"
 #include "cam3ad_ipc.h"
 
 #include <errno.h>
@@ -360,6 +362,12 @@ typedef struct {
 	cam3ad_m4_live_runtime_t m4_rt;
 	cam3ad_swreg_ctx_t   swreg;
 	bool                 swreg_tried;
+	/* Step 1 Pure-CPU UDC Dehaze (lazy init, 0 idle footprint) */
+	cam3ad_udc_dehaze_ctx_t udc_dehaze;
+	bool                 udc_dehaze_tried;
+	uint8_t             *udc_shm;
+	int                  udc_shm_fd;
+	uint64_t             frames_udc_dehaze;
 	char                 lib_dir[256];
 	bool                 enable_ofehwl;
 	bool                 enable_ipehwl;
@@ -2310,6 +2318,107 @@ cam3ad_handle_still_shutdown(cam3ad_state_t *st, cam3ad_still_shutdown_resp_t *r
 	fflush(stderr);
 }
 
+static void
+release_udc_shm(cam3ad_state_t *st)
+{
+	if (st->udc_shm != NULL) {
+		(void)madvise(st->udc_shm, CAM3AD_UDC_SHM_BYTES, MADV_DONTNEED);
+		(void)munmap(st->udc_shm, CAM3AD_UDC_SHM_BYTES);
+		st->udc_shm = NULL;
+	}
+	if (st->udc_shm_fd >= 0) {
+		(void)ftruncate(st->udc_shm_fd, 0);
+		close(st->udc_shm_fd);
+		st->udc_shm_fd = -1;
+	}
+}
+
+static int
+map_udc_shm(cam3ad_state_t *st, size_t need_bytes)
+{
+	if (need_bytes == 0u || need_bytes > CAM3AD_UDC_SHM_BYTES) return -1;
+	if (st->udc_shm != NULL) return 0;
+	int fd = open(CAM3AD_UDC_SHM_PATH, O_RDWR | O_CREAT, 0666);
+	if (fd < 0) return -1;
+	(void)fchmod(fd, 0666);
+	struct stat sb;
+	if (fstat(fd, &sb) != 0 || (size_t)sb.st_size < need_bytes) {
+		close(fd);
+		return -1;
+	}
+	void *p = mmap(NULL, CAM3AD_UDC_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) {
+		close(fd);
+		return -1;
+	}
+	st->udc_shm_fd = fd;
+	st->udc_shm = (uint8_t *)p;
+	return 0;
+}
+
+static void
+cam3ad_handle_udc_dehaze(cam3ad_state_t *st, const cam3ad_udc_dehaze_req_t *req,
+    cam3ad_udc_dehaze_resp_t *resp)
+{
+	memset(resp, 0, sizeof(*resp));
+	uint64_t t0 = mono_us();
+	if (!st->libs_loaded || req->width < 16u || req->height < 16u ||
+	    (req->width & 1u) != 0u || (req->height & 1u) != 0u) {
+		resp->status = -1;
+		return;
+	}
+	const uint64_t tight_bytes = (uint64_t)req->width * (uint64_t)req->height * 3ULL / 2ULL;
+	if (req->total_bytes < tight_bytes || req->total_bytes > CAM3AD_UDC_SHM_BYTES) {
+		resp->status = -2;
+		return;
+	}
+	if (!st->udc_dehaze.initialized && !st->udc_dehaze_tried) {
+		st->udc_dehaze_tried = true;
+		(void)cam3ad_udc_dehaze_init(&st->udc_dehaze, &st->elf);
+	}
+	if (!st->udc_dehaze.initialized) {
+		resp->status = -3;
+		return;
+	}
+	if (map_udc_shm(st, req->total_bytes) != 0) {
+		resp->status = -4;
+		return;
+	}
+	cam3ad_udc_dehaze_params_t params;
+	if ((req->flags & CAM3AD_UDC_F_CUSTOM_PARAMS) != 0u) {
+		params.sat_max_strength = req->sat_max_strength;
+		params.roi_reserve_strength = req->roi_reserve_strength;
+		params.manual_add_strength = req->manual_add_strength;
+	} else {
+		cam3ad_udc_dehaze_preset_t p = ((req->flags & CAM3AD_UDC_F_FAST_PRESET) != 0u)
+		    ? CAM3AD_UDC_DEHAZE_PRESET_FAST : CAM3AD_UDC_DEHAZE_PRESET_FULL;
+		cam3ad_udc_dehaze_preset_params(p, &params);
+	}
+	nx_dehaze_roi_t roi;
+	const nx_dehaze_roi_t *roi_ptr = NULL;
+	if ((req->flags & CAM3AD_UDC_F_HAS_ROI) != 0u) {
+		roi.left = req->roi_left; roi.top = req->roi_top;
+		roi.right = req->roi_right; roi.bottom = req->roi_bottom;
+		roi_ptr = &roi;
+	}
+	int rc = cam3ad_udc_dehaze_process_nvx(&st->udc_dehaze, st->udc_shm, st->udc_shm,
+	    (int32_t)req->width, (int32_t)req->height, roi_ptr, &params);
+	if (st->udc_shm != NULL) {
+		(void)munmap(st->udc_shm, CAM3AD_UDC_SHM_BYTES);
+		st->udc_shm = NULL;
+	}
+	if (st->udc_shm_fd >= 0) {
+		close(st->udc_shm_fd);
+		st->udc_shm_fd = -1;
+	}
+	resp->status = rc;
+	resp->proc_us = (uint32_t)(mono_us() - t0);
+	resp->used_stock_so = (rc == 0 && !st->udc_dehaze.using_mock) ? 1u : 0u;
+	resp->rss_kb = cam3ad_m4_get_rss_kb();
+	if (rc == 0) st->frames_udc_dehaze++;
+	resp->frames_processed = st->frames_udc_dehaze;
+}
+
 static int
 setup_listen_sock(void)
 {
@@ -2348,6 +2457,7 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 		cam3ad_swreg_req_t        swreg;
 		cam3ad_eval_isp_req_t     eval_isp;
 		cam3ad_render_still_req_t render_still;
+		cam3ad_udc_dehaze_req_t   udc_dehaze;
 	};
 	union req_u *req_buf = (union req_u *)req_storage;
 
@@ -2436,6 +2546,14 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 		cam3ad_still_shutdown_resp_t resp;
 		cam3ad_handle_still_shutdown(st, &resp);
 		cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_STILL_SHUTDOWN, sizeof(resp) };
+		if (write_all(cfd, &rh, sizeof(rh)) != 0 || write_all(cfd, &resp, sizeof(resp)) != 0) return -1;
+		return 0;
+	}
+	if (hdr.op == CAM3AD_OP_UDC_DEHAZE && hdr.payload_bytes == sizeof(cam3ad_udc_dehaze_req_t)) {
+		if (read_all(cfd, &req_buf->udc_dehaze, sizeof(req_buf->udc_dehaze)) != 0) return -1;
+		cam3ad_udc_dehaze_resp_t resp;
+		cam3ad_handle_udc_dehaze(st, &req_buf->udc_dehaze, &resp);
+		cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_UDC_DEHAZE, sizeof(resp) };
 		if (write_all(cfd, &rh, sizeof(rh)) != 0 || write_all(cfd, &resp, sizeof(resp)) != 0) return -1;
 		return 0;
 	}
@@ -3523,6 +3641,7 @@ main(int argc, char **argv)
 			}
 		}
 	}
+	st->udc_shm_fd = -1;
 	st->enable_ofehwl = do_ofehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec;
 	st->enable_ipehwl = do_ipehwl_selftest || do_native_isp_selftest || do_m2_cdm_selftest || do_m4_hw_exec;
 	st->enable_m2_cdm = do_m2_cdm_selftest || do_m4_hw_exec || cam3ad_m2_cdm_feature_enabled();
@@ -3666,6 +3785,7 @@ main(int argc, char **argv)
 	if (sizeof(cam3ad_swreg_req_t) > req_sz) req_sz = sizeof(cam3ad_swreg_req_t);
 	if (sizeof(cam3ad_eval_isp_req_t) > req_sz) req_sz = sizeof(cam3ad_eval_isp_req_t);
 	if (sizeof(cam3ad_render_still_req_t) > req_sz) req_sz = sizeof(cam3ad_render_still_req_t);
+	if (sizeof(cam3ad_udc_dehaze_req_t) > req_sz) req_sz = sizeof(cam3ad_udc_dehaze_req_t);
 	void *req_storage = malloc(req_sz);
 	if (req_storage == NULL) {
 		close(lfd);
@@ -3749,6 +3869,8 @@ main(int argc, char **argv)
 	cam3ad_m4_teardown_all(st, NULL, NULL);
 	free(st->last_bg_grid);
 	st->last_bg_grid = NULL;
+	release_udc_shm(st);
+	cam3ad_udc_dehaze_destroy(&st->udc_dehaze);
 	if (st->swreg_shm != NULL) munmap(st->swreg_shm, CAM3AD_SWREG_SHM_BYTES);
 	if (st->swreg_shm_fd >= 0) close(st->swreg_shm_fd);
 	if (st->pd_shm != NULL) munmap(st->pd_shm, CAM3AD_PD_SHM_BYTES);

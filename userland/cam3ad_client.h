@@ -10,6 +10,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "cam3ad/cam3ad_ipc.h"
+#include "cam3ad/cam3ad_m3_m4_fusion.h"
+
+#define CAM3AD_CLIENT_HAS_UDC_DEHAZE 1
 
 /* Stock Titan 980 / mc_tfe980 FrontEndLSC mesh (4 Bayer channels x 17x13, UQ6.10: 1024 == 1.0x) */
 #define CAM3AD_LSC_GRID_W         17u
@@ -63,6 +66,8 @@ struct cam3ad_client {
 	uint32_t ok_swreg;
 	uint32_t ok_eval_isp;
 	uint32_t ok_render_still;
+	uint32_t ok_udc_dehaze;
+	char     udc_shm_path[128];   /* optional override; empty -> CAM3AD_UDC_SHM_PATH */
 };
 
 /* Initialize a unity (1.0x = 1024 Q10) 4x17x13 FrontEndLSC table. */
@@ -221,5 +226,17 @@ bool cam3ad_client_render_still_m4(struct cam3ad_client *c, const cam3ad_render_
  * MUST be invoked before /dev/redwood-camera collapses titan_top_gdsc or before SPG3/SPG4 opens Spectra!
  */
 bool cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown_resp_t *resp_out);
+
+
+/*
+ * Step 1 Pure-CPU Stock UDC Dehaze (libdehaze_nvx.so) via CAM3AD_OP_UDC_DEHAZE (op=9).
+ * Independent of 3A session_ready (safe on dedicated still_queue cam3ad_client instance).
+ * Handles arbitrary y_stride >= width & uv_stride >= width; returns true ONLY when genuine
+ * Stock libdehaze_nvx.so succeeds, leaving caller buffers untouched on failure for NEON fallback.
+ * preset: 1 (or 0) = Stock FULL (1.0/0.85/0.0), 2 = Stock FAST (1.0/1.0/0.0).
+ */
+bool cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
+    uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset, uint32_t *proc_us_out);
 
 #endif /* CAM3AD_CLIENT_H */
