@@ -1319,6 +1319,7 @@ STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UIN
 
 STATIC DUALBOOT_INPUT_GUARD    mInputGuard;
 STATIC DUALBOOT_SAFE_REC_STATE mSafeRec;
+STATIC DUALBOOT_LOG_VIEW       mDiagLogView;
 
 STATIC BOOLEAN PollKeyRaw (OUT EFI_INPUT_KEY *KeyOut) {
   if (gST && gST->ConIn && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, KeyOut))) return TRUE;
@@ -1369,6 +1370,48 @@ STATIC BOOLEAN PollEvent (OUT VISOR_INPUT_EVENT *EvOut) {
     return TRUE;
   }
   return FALSE;
+}
+
+STATIC VOID ShowLastBootLogModal (
+  IN OUT VISOR_UI_CTX       *Ui,
+  IN     UINT32             Page,
+  IN     UINT32             Sel,
+  IN     INT32              MaxCountdownMs,
+  OUT    VISOR_INPUT_EVENT  *PendingEv,
+  OUT    BOOLEAN            *HasPendingEv
+  )
+{
+  /* Strictly zero-write: renders pre-captured read-only RAMOOPS snapshot without LogRaw or I/O */
+  VisorUiRenderLogModal (
+    Ui,
+    mDiagLogView.Severity,
+    mDiagLogView.HeaderMeta,
+    mDiagLogView.LineCount,
+    &mDiagLogView.Lines[0][0],
+    DUALBOOT_LOG_VIEW_LINE_CAP,
+    mDiagLogView.LineSev,
+    mDiagLogView.HighlightIdx
+    );
+
+  EFI_INPUT_KEY DrainKey;
+  while (PollKeyRaw (&DrainKey)) {}
+  UINT32 DummyX = 0U, DummyY = 0U;
+  if (Ui->TouchReady) {
+    while (NxTouchPollTap (&DummyX, &DummyY)) {}
+  }
+  gBS->Stall (160000);
+  while (PollKeyRaw (&DrainKey)) {}
+
+  for (;;) {
+    EFI_INPUT_KEY K;
+    if (PollKeyRaw (&K)) break;
+    if (Ui->TouchReady && NxTouchPollTap (&DummyX, &DummyY)) break;
+    gBS->Stall (8000);
+  }
+
+  while (PollKeyRaw (&DrainKey)) {}
+  DualBootInputGuardReset (&mInputGuard, NxNowUs ());
+  VisorUiRender (Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
 }
 
 STATIC VOID ExecuteSelection (
@@ -1434,6 +1477,8 @@ STATIC VOID ExecuteSelection (
       VisorUiDeinit (Ui, FALSE);
       DualBootToMode (0x00U);
     } else if (*Sel == 5U) {
+      ShowLastBootLogModal (Ui, *Page, *Sel, MaxCountdownMs, PendingEv, HasPendingEv);
+    } else if (*Sel == 6U) {
       *Page = VISOR_PAGE_MAIN;
       *Sel  = 0U;
       DualBootInputMarkPageSwitch (&mInputGuard, NxNowUs ());
@@ -1455,7 +1500,14 @@ STATIC VOID HandleTapAction (
   )
 {
   UINT64  NowUs = NxNowUs ();
-  BOOLEAN IsPageNav = (*Page == VISOR_PAGE_MAIN && Hit == 3) || (*Page == VISOR_PAGE_MODES && Hit == 5);
+  if (*Page == VISOR_PAGE_MAIN && Hit == VISOR_HIT_DIAG_BADGE) {
+    if (Ui->DiagSeverity > 0U && DualBootTouchActionAllow (&mInputGuard, FALSE, NowUs)) {
+      mSafeRec.Armed = FALSE;
+      ShowLastBootLogModal (Ui, *Page, *Sel, MaxCountdownMs, PendingEv, HasPendingEv);
+    }
+    return;
+  }
+  BOOLEAN IsPageNav = (*Page == VISOR_PAGE_MAIN && Hit == 3) || (*Page == VISOR_PAGE_MODES && Hit == 6);
   BOOLEAN IsSameCard = (!IsPageNav && (UINT32)Hit == *Sel);
   if (!DualBootTouchActionAllow (&mInputGuard, IsSameCard, NowUs)) {
     return;
@@ -1464,8 +1516,8 @@ STATIC VOID HandleTapAction (
   if (*Page == VISOR_PAGE_MAIN && Hit == 3) {
     *Sel = 3U;
     ExecuteSelection (Ui, Page, Sel, MaxCountdownMs, ErrMsg, ErrCap, PendingEv, HasPendingEv);
-  } else if (*Page == VISOR_PAGE_MODES && Hit == 5) {
-    *Sel = 5U;
+  } else if (*Page == VISOR_PAGE_MODES && Hit == 6) {
+    *Sel = 6U;
     ExecuteSelection (Ui, Page, Sel, MaxCountdownMs, ErrMsg, ErrCap, PendingEv, HasPendingEv);
   } else if ((UINT32)Hit != *Sel) {
     *Sel = (UINT32)Hit;
@@ -1561,11 +1613,18 @@ STATIC BOOLEAN CheckBootEntrySafeTrigger (IN OUT VISOR_UI_CTX *Ui, IN INT32 MaxC
   }
 }
 
-STATIC BOOLEAN ProbeRamoopsDiagRo (OUT DUALBOOT_DIAG_SUMMARY *DiagOut) {
+STATIC BOOLEAN ProbeRamoopsDiagRo (
+  OUT DUALBOOT_DIAG_SUMMARY  *DiagOut,
+  OUT DUALBOOT_LOG_VIEW      *LogViewOut
+  )
+{
   if (DiagOut == NULL) return FALSE;
   ZeroMem (DiagOut, sizeof (*DiagOut));
   DiagOut->LastShimAct = '?';
   DiagOut->PrevShimAct = '?';
+  if (LogViewOut != NULL) {
+    DualBootExtractLogViewRo (NULL, 0U, DiagOut, LogViewOut);
+  }
 
   /* Strictly zero-write read-only check on Ramoops (0xE4A00000..0xE4C00000, UNCACHED Reserv) */
   if (!NxPaMapped (DUALBOOT_RAMOOPS_PA) ||
@@ -1576,12 +1635,13 @@ STATIC BOOLEAN ProbeRamoopsDiagRo (OUT DUALBOOT_DIAG_SUMMARY *DiagOut) {
   UINT8 *Scratch = (UINT8 *)AllocatePool (DUALBOOT_RAMOOPS_SCAN_MAX);
   if (Scratch == NULL) return FALSE;
 
-  BOOLEAN Ok = DualBootScanRamoopsRingRo (
+  BOOLEAN Ok = DualBootScanRamoopsWithLogViewRo (
                  (CONST UINT8 *)(UINTN)DUALBOOT_RAMOOPS_PA,
                  (UINT64)DUALBOOT_RAMOOPS_SIZE,
                  Scratch,
                  DUALBOOT_RAMOOPS_SCAN_MAX,
-                 DiagOut
+                 DiagOut,
+                 LogViewOut
                  );
   FreePool (Scratch);
   return Ok;
@@ -1610,7 +1670,7 @@ VOID XnuLoaderMain (VOID) {
   Telem.ActiveSlot = '?';
 
   DUALBOOT_DIAG_SUMMARY Diag;
-  (VOID)ProbeRamoopsDiagRo (&Diag);
+  (VOID)ProbeRamoopsDiagRo (&Diag, &mDiagLogView);
 
   DUALBOOT_HANDOFF HProbe;
   ZeroMem (&HProbe, sizeof (HProbe));
@@ -1625,6 +1685,7 @@ VOID XnuLoaderMain (VOID) {
   ProbeSpmiObserverRo ();
   Telem.ChgrProbed = ReadChgrStateRo (&Telem.ChgrState);
   DualBootFinalizeDiagSummary (&Diag, &Telem, NULL);
+  DualBootFormatLogViewHeader (&Diag, &mDiagLogView);
 
   CHAR8 PillBuf[96];
   DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
@@ -1680,6 +1741,7 @@ VOID XnuLoaderMain (VOID) {
     Telem.BootBSafe = SlotMeta.SlotB.Present && SlotMeta.SlotB.Successful && !SlotMeta.SlotB.Unbootable;
     DualBootFormatTelemetryPill (&Telem, PillBuf, (UINT32)sizeof (PillBuf));
     DualBootFinalizeDiagSummary (&Diag, &Telem, &SlotMeta);
+    DualBootFormatLogViewHeader (&Diag, &mDiagLogView);
     VisorUiSetDiagBadge (&Ui, Diag.Severity, Diag.BadgeText, FALSE);
     VisorUiSetTelemetry (&Ui, PillBuf, NULL, NULL, TRUE);
   }
@@ -1808,7 +1870,16 @@ VOID XnuLoaderMain (VOID) {
 
       if (Lv.JustDown && !Lv.MultiTouchSeen) {
         INT32 Hit = VisorUiHitTest (Page, Lv.X, Lv.Y);
-        if (Hit >= 0) {
+        if (Hit == VISOR_HIT_DIAG_BADGE) {
+          if (Page == VISOR_PAGE_MAIN && Ui.DiagSeverity > 0U) {
+            mSafeRec.Armed = FALSE;
+            PressHit       = Hit;
+            PressFx        = (INT32)Lv.X;
+            PressFy        = (INT32)Lv.Y;
+            PressStartUs   = Lv.DownUs;
+            continue;
+          }
+        } else if (Hit >= 0) {
           mSafeRec.Armed = FALSE;
           PressHit       = Hit;
           PressFx        = (INT32)Lv.X;
@@ -1823,6 +1894,9 @@ VOID XnuLoaderMain (VOID) {
           PressHit = -1;
           continue;
         }
+        if (PressHit == VISOR_HIT_DIAG_BADGE) {
+          continue;
+        }
         PressFx = (INT32)Lv.X;
         PressFy = (INT32)Lv.Y;
         UINT32 ElapsedMs = (Lv.NowUs >= PressStartUs) ? (UINT32)((Lv.NowUs - PressStartUs) / 1000ULL) : 16U;
@@ -1834,6 +1908,12 @@ VOID XnuLoaderMain (VOID) {
         BOOLEAN Valid   = Lv.IsCleanTap && (UpHit == SavedHit);
         PressHit        = -1;
 
+        if (SavedHit == VISOR_HIT_DIAG_BADGE) {
+          if (Valid) {
+            HandleTapAction (&Ui, &Page, &Sel, SavedHit, MaxCountdownMs, ErrMsg, sizeof (ErrMsg), &PendingEv, &HasPendingEv);
+          }
+          continue;
+        }
         if (Valid) {
           /* Commit live pressed frame into BackBuf so 120Hz morph flows right out of the press! */
           VisorUiEndPress (&Ui, TRUE);

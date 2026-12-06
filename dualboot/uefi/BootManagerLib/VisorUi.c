@@ -1026,7 +1026,16 @@ STATIC CONST M3_PALETTE *GetM3Palette (UINT32 Page, UINT32 Sel) {
   if (Sel == 2U) return &mPalAmber;    /* Fastboot / Bootloader */
   if (Sel == 3U) return &mPalOrange;   /* EDL 9008 */
   if (Sel == 4U) return &mPalPurple;   /* Reboot Menu */
+  if (Sel == 5U) return &mPalBlue;     /* Last Boot Log (RO) */
   return &mPalGreen;                   /* Back */
+}
+
+STATIC VOID DrawLogIcon (UINT32 *Buf, UINT32 W, UINT32 H, INT32 Cx, INT32 Cy, INT32 Sz, VCOL C, UINT32 Alpha) {
+  INT32 Half = Sz / 2;
+  StrokeRoundRectBuf (Buf, W, H, Cx - Half, Cy - Half, Sz, Sz, 8, 3, C, Alpha);
+  FillRoundRectBuf   (Buf, W, H, Cx - Half + 8, Cy - 10, Sz - 16, 4, 2, C, Alpha);
+  FillRoundRectBuf   (Buf, W, H, Cx - Half + 8, Cy - 2,  Sz - 16, 4, 2, C, Alpha);
+  FillRoundRectBuf   (Buf, W, H, Cx - Half + 8, Cy + 6,  (Sz * 55) / 100, 4, 2, C, Alpha);
 }
 
 STATIC VOID FillM3Backdrop (UINT32 *Buf, UINT32 W, UINT32 H, CONST M3_PALETTE *P) {
@@ -1270,25 +1279,46 @@ STATIC VOID BuildPageModesM3 (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Sel) {
     }
   }
 
-  /* Back Pill (Sel == 5) */
-  INT32 Px = 338, Py = 1668, Pw = 540, Ph = 108;
-  BOOLEAN ActBack = (Sel == 5U);
-  FillRoundRectBuf   (Buf, W, H, Px, Py, Pw, Ph, 54, ActBack ? P->PrimaryCont : P->SurfContHigh, 255);
-  StrokeRoundRectBuf (Buf, W, H, Px, Py, Pw, Ph, 54, 2, ActBack ? P->Primary : P->OutlineVar, ActBack ? 205 : 185);
-  if (ActBack) {
-    FillCircleBuf     (Buf, W, H, Px + 64, Py + Ph / 2, 34, P->Primary, 255);
-    DrawBackArrowIcon (Buf, W, H, Px + 64, Py + Ph / 2, 40, P->OnPrimary, 255);
-    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", Px + 126, Py + 34, P->OnPrimaryCont, 35, 255);
+  /* Bottom Dual Pill Row: Left = Last Boot Log (RO) (Sel == 5), Right = Back to Menu (Sel == 6) */
+  INT32 Py = 1668, Pw = 500, Ph = 112, PxL = 92, PxR = 624;
+  BOOLEAN ActLog  = (Sel == 5U);
+  BOOLEAN ActBack = (Sel == 6U);
+
+  /* Left Pill: Last Boot Log (RO) */
+  FillRoundRectBuf   (Buf, W, H, PxL, Py, Pw, Ph, 56, ActLog ? P->PrimaryCont : P->SurfContHigh, 255);
+  StrokeRoundRectBuf (Buf, W, H, PxL, Py, Pw, Ph, 56, 2, ActLog ? P->Primary : P->OutlineVar, ActLog ? 205 : 185);
+  if (ActLog) {
+    FillCircleBuf (Buf, W, H, PxL + 60, Py + Ph / 2, 34, P->Primary, 255);
+    DrawLogIcon   (Buf, W, H, PxL + 60, Py + Ph / 2, 34, P->OnPrimary, 255);
+    DrawTextBuf   (Ctx, Buf, &gVisorFontSans, "Last Boot Log", PxL + 114, Py + 36, P->OnPrimaryCont, 34, 255);
+    StrokeRoundRectBuf (Buf, W, H, PxL + Pw - 62, Py + Ph / 2 - 14, 28, 28, 14, 3, P->Primary, 255);
+    FillCircleBuf      (Buf, W, H, PxL + Pw - 48, Py + Ph / 2, 6, P->Primary, 255);
   } else {
-    DrawBackArrowIcon (Buf, W, H, Px + 136, Py + Ph / 2, 38, P->Primary, 235);
-    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", Px + 184, Py + 35, P->OnSurface, 33, 225);
+    VCOL IcCol = (Ctx->DiagSeverity >= 2U) ? (VCOL){ 0xFF, 0x6B, 0x62 } :
+                 (Ctx->DiagSeverity == 1U) ? (VCOL){ 0xF5, 0xC4, 0x51 } : P->Primary;
+    DrawLogIcon (Buf, W, H, PxL + 84, Py + Ph / 2, 34, IcCol, 235);
+    DrawTextBuf (Ctx, Buf, &gVisorFontSans, "Last Boot Log", PxL + 122, Py + 37, P->OnSurface, 33, 225);
+  }
+
+  /* Right Pill: Back to Menu */
+  FillRoundRectBuf   (Buf, W, H, PxR, Py, Pw, Ph, 56, ActBack ? P->PrimaryCont : P->SurfContHigh, 255);
+  StrokeRoundRectBuf (Buf, W, H, PxR, Py, Pw, Ph, 56, 2, ActBack ? P->Primary : P->OutlineVar, ActBack ? 205 : 185);
+  if (ActBack) {
+    FillCircleBuf     (Buf, W, H, PxR + 60, Py + Ph / 2, 34, P->Primary, 255);
+    DrawBackArrowIcon (Buf, W, H, PxR + 60, Py + Ph / 2, 38, P->OnPrimary, 255);
+    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", PxR + 116, Py + 36, P->OnPrimaryCont, 34, 255);
+    StrokeRoundRectBuf (Buf, W, H, PxR + Pw - 62, Py + Ph / 2 - 14, 28, 28, 14, 3, P->Primary, 255);
+    FillCircleBuf      (Buf, W, H, PxR + Pw - 48, Py + Ph / 2, 6, P->Primary, 255);
+  } else {
+    DrawBackArrowIcon (Buf, W, H, PxR + 104, Py + Ph / 2, 36, P->Primary, 235);
+    DrawTextBuf       (Ctx, Buf, &gVisorFontSans, "Back to Menu", PxR + 148, Py + 37, P->OnSurface, 33, 225);
   }
 
   /* Bottom M3 Status Container Shell */
   FillRoundRectBuf   (Buf, W, H, 138, 2060, 940, 152, 48, P->SurfCont, 255);
   StrokeRoundRectBuf (Buf, W, H, 138, 2060, 940, 152, 48, 2, P->OutlineVar, 185);
 
-  DrawM3Hints (Ctx, Buf, P, ActBack ? "Return" : "Confirm");
+  DrawM3Hints (Ctx, Buf, P, ActBack ? "Return" : (ActLog ? "View" : "Confirm"));
 }
 
 /* Pre-baked Page 0 Sel 1: Minimalist Apple Dark Titanium + Subtle Liquid Glass (No Wallpaper) */
@@ -1415,6 +1445,7 @@ STATIC VOID DrawDynamicStatus (
     else if (Sel == 2U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Reboot Fastboot");
     else if (Sel == 3U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Enter EDL 9008");
     else if (Sel == 4U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  Cold Reboot");
+    else if (Sel == 5U) AsciiStrCpyS (Status, sizeof (Status), "Tap again or POWER  ->  View Last Boot Log (RO)");
     else                AsciiStrCpyS (Status, sizeof (Status), "Return to Startup Options");
   }
 
@@ -1633,7 +1664,11 @@ STATIC BOOLEAN GetItemRect (
     return TRUE;
   }
   if (Idx == 5) {
-    *X = 338; *Y = 1668; *W = 540; *H = 108; *R = 54;
+    *X = 92; *Y = 1668; *W = 500; *H = 112; *R = 56;
+    return TRUE;
+  }
+  if (Idx == 6) {
+    *X = 624; *Y = 1668; *W = 500; *H = 112; *R = 56;
     return TRUE;
   }
   return FALSE;
@@ -1910,6 +1945,8 @@ VisorUiHitTest (
   )
 {
   if (Page == VISOR_PAGE_MAIN) {
+    /* Optional diagnostic badge tap (y=600..676) -> direct 1-tap Last Boot Log (RO) modal */
+    if (X >= 60U && X <= 1156U && Y >= 600U && Y <= 676U) return VISOR_HIT_DIAG_BADGE;
     /* Card 0: Android 15 (92..1124, 720..1006) */
     if (X >= 72U && X <= 1144U && Y >= 705U && Y <= 1020U) return 0;
     /* Card 1: iOS 26.6.2 (92..1124, 1044..1330) */
@@ -1921,15 +1958,17 @@ VisorUiHitTest (
     return -1;
   }
 
-  /* Page 1: Other Modes (5 cards + Back pill) */
+  /* Page 1: Other Modes (5 cards + Last Boot Log pill + Back pill) */
   if (X >= 72U && X <= 1144U) {
     for (UINT32 k = 0; k < 5U; k++) {
       UINT32 Y0 = 544U + k * 216U;
       if (Y >= Y0 - 8U && Y <= Y0 + 204U) return (INT32)k;
     }
   }
-  /* Back Pill (338..878, 1668..1776) */
-  if (X >= 290U && X <= 926U && Y >= 1640U && Y <= 1810U) return 5;
+  /* Left Pill: Last Boot Log (RO) (92..592, 1668..1780) */
+  if (X >= 72U && X <= 604U && Y >= 1640U && Y <= 1810U) return 5;
+  /* Right Pill: Back to Menu (624..1124, 1668..1780) */
+  if (X >= 612U && X <= 1144U && Y >= 1640U && Y <= 1810U) return 6;
   return -1;
 }
 
@@ -2202,6 +2241,117 @@ VisorUiSetDiagBadge (
   if (LiveRepaint) {
     RepaintTelemetryAndDiagBand (Ctx);
   }
+}
+
+VOID
+VisorUiRenderLogModal (
+  IN OUT VISOR_UI_CTX  *Ctx,
+  IN     UINT8         Severity,
+  IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        LineCount,
+  IN     CONST CHAR8   *LinesFlat OPTIONAL,
+  IN     UINT32        LineStride,
+  IN     CONST UINT8   *LineSev OPTIONAL,
+  IN     INT32         HighlightIdx
+  )
+{
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  UINT32 W = Ctx->Width, H = Ctx->Height;
+  UINTN  FbBytes = (UINTN)W * H * sizeof (UINT32);
+  CONST M3_PALETTE *P = (Severity >= 2U) ? &mPalRed : ((Severity == 1U) ? &mPalAmber : &mPalBlue);
+  UINT32 *Buf = Ctx->TargetBuf;
+
+  /* 1. Dimmed calm dark backdrop (reuses TargetBuf -> zero extra page allocations!) */
+  FillM3Backdrop (Buf, W, H, P);
+
+  /* 2. Outer Modal Card */
+  INT32 Mx = 56, My = 300, Mw = (INT32)W - 112, Mh = 1860, Mr = 48;
+  FillRoundRectBuf   (Buf, W, H, Mx, My, Mw, Mh, Mr, P->SurfCont, 250);
+  StrokeRoundRectBuf (Buf, W, H, Mx, My, Mw, Mh, Mr, 2, P->Primary, 175);
+
+  /* Header section */
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "ZERO-WRITE  \xB7  0xE4A00000 DBGC  \xB7  READ-ONLY",
+                       Mx, Mw, My + 52, P->Primary, 21, 235);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Last Boot Log (RO)",
+                       Mx, Mw, My + 96, P->OnSurface, 64, 255);
+  if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
+    UINTN Hw = TextWidthPx (&gVisorFontMono, HeaderMeta, 20);
+    INT32 Pw = (INT32)Hw + 52;
+    if (Pw > Mw - 64) Pw = Mw - 64;
+    INT32 Px = Mx + (Mw - Pw) / 2;
+    FillRoundRectBuf   (Buf, W, H, Px, My + 188, Pw, 44, 22, P->SurfContHigh, 240);
+    StrokeRoundRectBuf (Buf, W, H, Px, My + 188, Pw, 44, 22, 1, P->OutlineVar, 200);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, HeaderMeta, Px, Pw, My + 200, P->OnSurfaceVar, 20, 240);
+  }
+
+  /* 3. Monospace 12-line terminal pane */
+  INT32 Tx = Mx + 32, Ty = My + 266, Tw = Mw - 64, Th = 1364;
+  VCOL  TermBg = { 0x0C, 0x10, 0x15 };
+  FillRoundRectBuf   (Buf, W, H, Tx, Ty, Tw, Th, 32, TermBg, 255);
+  StrokeRoundRectBuf (Buf, W, H, Tx, Ty, Tw, Th, 32, 2, P->OutlineVar, 180);
+
+  if (LineCount == 0U || LinesFlat == NULL || LineStride == 0U) {
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "No valid DBGC ring buffer found at 0xE4A00000",
+                         Tx, Tw, Ty + Th / 2 - 26, P->OnSurfaceVar, 23, 225);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "(Cold DRAM or cleared persistent_ram header)",
+                         Tx, Tw, Ty + Th / 2 + 16, P->Outline, 20, 210);
+  } else {
+    UINT32 Show = (LineCount > 12U) ? 12U : LineCount;
+    INT32  RowH = 106;
+    INT32  RowY = Ty + 44;
+    INT32  MaxTextW = Tw - 116;
+
+    for (UINT32 i = 0U; i < Show; i++) {
+      INT32  Ry = RowY + (INT32)i * RowH;
+      UINT8  Lsev = (LineSev != NULL) ? LineSev[i] : 0U;
+      BOOLEAN IsHi = ((INT32)i == HighlightIdx) || (Lsev >= 2U);
+
+      if (Lsev >= 2U || (INT32)i == HighlightIdx) {
+        VCOL HiBg = (Lsev >= 2U) ? (VCOL){ 0x46, 0x13, 0x16 } : (VCOL){ 0x3C, 0x2B, 0x0A };
+        VCOL HiBd = (Lsev >= 2U) ? (VCOL){ 0xFF, 0x6B, 0x62 } : (VCOL){ 0xF5, 0xC4, 0x51 };
+        FillRoundRectBuf   (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 14, 16, HiBg, 225);
+        StrokeRoundRectBuf (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 14, 16, 1, HiBd, 185);
+      } else if ((i & 1U) == 1U) {
+        FillRoundRectBuf (Buf, W, H, Tx + 18, Ry, Tw - 36, RowH - 14, 16, (VCOL){ 0x14, 0x1A, 0x22 }, 190);
+      }
+
+      CHAR8 NumBuf[8];
+      AsciiSPrint (NumBuf, sizeof (NumBuf), "%02u", i + 1U);
+      VCOL NumCol = IsHi ? P->Primary : P->Outline;
+      DrawTextBuf (Ctx, Buf, &gVisorFontMono, NumBuf, Tx + 36, Ry + 32, NumCol, 20, 220);
+
+      CHAR8 Fit[80];
+      CONST CHAR8 *SrcLine = LinesFlat + (UINTN)i * LineStride;
+      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, sizeof (Fit) - 1U);
+      UINTN Flen = AsciiStrLen (Fit);
+      while (Flen > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 21) > MaxTextW) {
+        Flen--;
+        Fit[Flen] = 0;
+        if (Flen >= 3U) {
+          Fit[Flen - 3U] = '.';
+          Fit[Flen - 2U] = '.';
+          Fit[Flen - 1U] = '.';
+        }
+      }
+      VCOL TxtCol = (Lsev >= 2U) ? (VCOL){ 0xFF, 0xDA, 0xD6 } :
+                    (Lsev == 1U) ? (VCOL){ 0xFF, 0xE5, 0xA8 } : (VCOL){ 0xE2, 0xE6, 0xEC };
+      DrawTextBuf (Ctx, Buf, &gVisorFontMono, Fit, Tx + 86, Ry + 31, TxtCol, 21, 245);
+    }
+  }
+
+  /* 4. Bottom Dismiss Pill */
+  INT32 Bx = (INT32)W / 2 - 280, By = My + Mh - 170, Bw = 560, Bh = 104;
+  FillRoundRectBuf   (Buf, W, H, Bx, By, Bw, Bh, 52, P->PrimaryCont, 255);
+  StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
+
+  if (Ctx->FromBuf != NULL) {
+    CopyMem (Ctx->FromBuf, Ctx->BackBuf, FbBytes);
+    (VOID)PresentMorph120 (Ctx, Ctx->FromBuf, Buf, NULL, NULL);
+  } else {
+    PresentFullFrame (Ctx, Buf, TRUE);
+  }
+  CopyMem (Ctx->BackBuf, Buf, FbBytes);
 }
 
 VOID

@@ -226,6 +226,9 @@ typedef struct {
 } DUALBOOT_SAFE_REC_STATE;
 
 /* Zero-write pre-boot RAMOOPS / XNU panic diagnostic summary */
+#define DUALBOOT_LOG_VIEW_MAX_LINES  12U
+#define DUALBOOT_LOG_VIEW_LINE_CAP   68U
+
 typedef struct {
   DB_BOOL  RamoopsValid;
   DB_U32   RingStart;
@@ -245,6 +248,18 @@ typedef struct {
   char     BadgeText[88];     /* Formatted on-screen pill string (empty if Severity == NONE) */
   char     SerialLine[208];   /* Formatted single-line zero-self-echo serial summary */
 } DUALBOOT_DIAG_SUMMARY;
+
+/* On-demand zero-write 12-line diagnostic log view for VisorUi modal overlay */
+typedef struct {
+  DB_BOOL  Valid;
+  DB_U8    Severity;
+  DB_U32   LineCount;         /* 0..DUALBOOT_LOG_VIEW_MAX_LINES */
+  DB_U32   TotalSourceLines;
+  DB_I32   HighlightIdx;      /* 0..LineCount-1 index of primary panic/error line, or -1 */
+  char     HeaderMeta[88];
+  char     Lines[DUALBOOT_LOG_VIEW_MAX_LINES][DUALBOOT_LOG_VIEW_LINE_CAP];
+  DB_U8    LineSev[DUALBOOT_LOG_VIEW_MAX_LINES];
+} DUALBOOT_LOG_VIEW;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
@@ -1676,6 +1691,229 @@ DualBootFinalizeDiagSummary (
     Sp = DualBootBufAppendStr (D->SerialLine, (DB_U32)sizeof (D->SerialLine), Sp, "\"");
   }
   (void)Sp;
+}
+
+static inline DB_U8
+DualBootClassifyLogLineSev (
+  const DB_U8  *Line,
+  DB_U32       Len
+  )
+{
+  if (Line == NULL || Len == 0U) return DB_DIAG_SEV_NONE;
+  if (DualBootBytesFindSubstr (Line, Len, "== EARLY PANIC:", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "== PANIC:", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "== PANIC ==", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "panic(cpu ", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Debugger called:", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Kernel data abort", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Kernel instruction abort", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Kernel SError", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Watchdog timeout", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "--- panic buffer ---", NULL)) {
+    return DB_DIAG_SEV_PANIC;
+  }
+  if (DualBootBytesFindSubstr (Line, Len, "Direct Android precheck failed", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "ExitBootServices failed", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "DualBootToIos failed:", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "xnuloader: fatal", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "loader.efi not found", NULL)) {
+    return DB_DIAG_SEV_WARN;
+  }
+  return DB_DIAG_SEV_NONE;
+}
+
+/* Format zero-write modal header metadata from finalized summary */
+static inline void
+DualBootFormatLogViewHeader (
+  const DUALBOOT_DIAG_SUMMARY  *D,
+  DUALBOOT_LOG_VIEW            *View
+  )
+{
+  if (View == NULL) return;
+  View->HeaderMeta[0] = '\0';
+  if (D == NULL || !D->RamoopsValid) {
+    View->Severity = DB_DIAG_SEV_NONE;
+    DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), 0U,
+                          "RO RAMOOPS  \xB7  NO VALID DBGC  \xB7  COLD DRAM");
+    return;
+  }
+  View->Severity = D->Severity;
+  DB_U32  Pos = 0U;
+  Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "DBGC ");
+  Pos = DualBootBufAppendU32 (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos,
+                              (D->RingSize + 1023U) / 1024U);
+  Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "KB  \xB7  ");
+  if (D->Kind == DB_DIAG_KIND_XNU_PANIC) {
+    Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "XNU PANIC");
+  } else if (D->Kind == DB_DIAG_KIND_TRIAL_A_FAILED) {
+    Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "SLOT A TRIAL FAIL");
+  } else if (D->Kind == DB_DIAG_KIND_BOOT_ERROR) {
+    Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "PREV BOOT ERR");
+  } else {
+    Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "CLEAN");
+  }
+  if (D->SlotAFailedTrial) {
+    Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "  \xB7  SLOT A TRY=0");
+  } else {
+    Pos = DualBootBufAppendStr (View->HeaderMeta, (DB_U32)sizeof (View->HeaderMeta), Pos, "  \xB7  ZERO-WRITE");
+  }
+  (void)Pos;
+}
+
+/* Strictly read-only, zero-heap 12-line diagnostic window extractor over a
+ * linearized RAMOOPS tail. Anchors around the last panic/error line (3 lines
+ * before + anchor + up to 8 lines after), or takes the last 12 lines when clean.
+ * Never mutates LogBuf and excludes self-echo [DualBoot-Diag] lines. */
+static inline void
+DualBootExtractLogViewRo (
+  const DB_U8                  *LogBuf,
+  DB_U32                       LogLen,
+  const DUALBOOT_DIAG_SUMMARY  *Diag,
+  DUALBOOT_LOG_VIEW            *ViewOut
+  )
+{
+  if (ViewOut == NULL) return;
+  DB_U8  *Z = (DB_U8 *)ViewOut;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*ViewOut); i++) Z[i] = 0U;
+  ViewOut->HighlightIdx = -1;
+  DualBootFormatLogViewHeader (Diag, ViewOut);
+  if (LogBuf == NULL || LogLen == 0U) return;
+
+  /* Locate previous boot segment [ScopeStart .. ScopeEnd), falling back to full tail on cold boot */
+  DB_BOOL  HaveCur = DB_FALSE, CurDb = DB_FALSE, HavePrev = DB_FALSE;
+  DB_U32   CurPos  = 0U, PrevPos = 0U;
+  DB_U32   Off = 0U;
+  while (Off < LogLen) {
+    DB_U32  End = Off;
+    while (End < LogLen && LogBuf[End] != '\n' && LogBuf[End] != '\0') End++;
+    DB_U32  Len = End - Off;
+    while (Len > 0U && LogBuf[Off + Len - 1U] == '\r') Len--;
+    const DB_U8  *Line = LogBuf + Off;
+    if (Len > 0U && !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL)) {
+      if (DualBootBytesFindSubstr (Line, Len, "[DB_SHIM]", NULL)) {
+        if (HaveCur) { PrevPos = CurPos; HavePrev = DB_TRUE; }
+        CurPos = Off; HaveCur = DB_TRUE; CurDb = DB_TRUE;
+      } else if (DualBootBytesFindSubstr (Line, Len, "[BootShim]", NULL)) {
+        if (HaveCur) { PrevPos = CurPos; HavePrev = DB_TRUE; }
+        CurPos = Off; HaveCur = DB_TRUE; CurDb = DB_FALSE;
+      }
+    }
+    Off = (End < LogLen) ? (End + 1U) : LogLen;
+  }
+
+  DB_U32  ScopeStart = 0U, ScopeEnd = LogLen;
+  if (HaveCur && CurDb) {
+    ScopeStart = HavePrev ? PrevPos : 0U;
+    ScopeEnd   = CurPos;
+  } else if (HaveCur) {
+    ScopeStart = CurPos;
+    ScopeEnd   = LogLen;
+  }
+
+  /* Pass A: count sanitized non-empty non-echo lines & locate anchor line ordinal */
+  DB_U32  TotalLines    = 0U;
+  DB_I32  LastPanicOrd  = -1;
+  DB_I32  LastWarnOrd   = -1;
+  char    TmpLine[DUALBOOT_LOG_VIEW_LINE_CAP];
+
+  for (DB_U32 TryFallback = 0U; TryFallback < 2U; TryFallback++) {
+    TotalLines   = 0U;
+    LastPanicOrd = -1;
+    LastWarnOrd  = -1;
+    Off = ScopeStart;
+    while (Off < ScopeEnd) {
+      DB_U32  End = Off;
+      while (End < ScopeEnd && LogBuf[End] != '\n' && LogBuf[End] != '\0') End++;
+      DB_U32  Len = End - Off;
+      while (Len > 0U && LogBuf[Off + Len - 1U] == '\r') Len--;
+      const DB_U8  *Line = LogBuf + Off;
+      if (Len > 0U &&
+          !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
+          !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL)) {
+        DualBootCopySanitizedExcerpt (Line, Len, TmpLine, (DB_U32)sizeof (TmpLine));
+        if (TmpLine[0] != '\0') {
+          DB_U8  Sev = DualBootClassifyLogLineSev (Line, Len);
+          if (Sev == DB_DIAG_SEV_PANIC)     LastPanicOrd = (DB_I32)TotalLines;
+          else if (Sev == DB_DIAG_SEV_WARN) LastWarnOrd  = (DB_I32)TotalLines;
+          TotalLines++;
+        }
+      }
+      Off = (End < ScopeEnd) ? (End + 1U) : ScopeEnd;
+    }
+    if (TotalLines > 0U || (ScopeStart == 0U && ScopeEnd == LogLen)) break;
+    /* Previous boot segment empty (cold boot): fall back to showing current boot tail */
+    ScopeStart = 0U;
+    ScopeEnd   = LogLen;
+  }
+
+  ViewOut->TotalSourceLines = TotalLines;
+  if (TotalLines == 0U) return;
+
+  DB_I32  AnchorOrd = (LastPanicOrd >= 0) ? LastPanicOrd : LastWarnOrd;
+  DB_U32  WinStart  = 0U;
+  DB_U32  WinEnd    = TotalLines;
+  if (AnchorOrd >= 0) {
+    WinStart = ((DB_U32)AnchorOrd > 3U) ? ((DB_U32)AnchorOrd - 3U) : 0U;
+    WinEnd   = WinStart + DUALBOOT_LOG_VIEW_MAX_LINES;
+    if (WinEnd > TotalLines) {
+      WinEnd   = TotalLines;
+      WinStart = (WinEnd > DUALBOOT_LOG_VIEW_MAX_LINES) ? (WinEnd - DUALBOOT_LOG_VIEW_MAX_LINES) : 0U;
+    }
+  } else if (TotalLines > DUALBOOT_LOG_VIEW_MAX_LINES) {
+    WinStart = TotalLines - DUALBOOT_LOG_VIEW_MAX_LINES;
+    WinEnd   = TotalLines;
+  }
+
+  /* Pass B: materialize [WinStart .. WinEnd) into ViewOut->Lines */
+  DB_U32  Ord = 0U;
+  DB_U32  OutIdx = 0U;
+  Off = ScopeStart;
+  while (Off < ScopeEnd && OutIdx < DUALBOOT_LOG_VIEW_MAX_LINES) {
+    DB_U32  End = Off;
+    while (End < ScopeEnd && LogBuf[End] != '\n' && LogBuf[End] != '\0') End++;
+    DB_U32  Len = End - Off;
+    while (Len > 0U && LogBuf[Off + Len - 1U] == '\r') Len--;
+    const DB_U8  *Line = LogBuf + Off;
+    if (Len > 0U &&
+        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
+        !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL)) {
+      DualBootCopySanitizedExcerpt (Line, Len, TmpLine, (DB_U32)sizeof (TmpLine));
+      if (TmpLine[0] != '\0') {
+        if (Ord >= WinStart && Ord < WinEnd) {
+          DualBootBufAppendStr (ViewOut->Lines[OutIdx], DUALBOOT_LOG_VIEW_LINE_CAP, 0U, TmpLine);
+          ViewOut->LineSev[OutIdx] = DualBootClassifyLogLineSev (Line, Len);
+          if ((DB_I32)Ord == AnchorOrd) ViewOut->HighlightIdx = (DB_I32)OutIdx;
+          OutIdx++;
+        }
+        Ord++;
+      }
+    }
+    Off = (End < ScopeEnd) ? (End + 1U) : ScopeEnd;
+  }
+  ViewOut->LineCount = OutIdx;
+  ViewOut->Valid     = (OutIdx > 0U) ? DB_TRUE : DB_FALSE;
+}
+
+/* Convenience read-only entry scanning raw RAMOOPS ring into BOTH summary & 12-line view */
+static inline DB_BOOL
+DualBootScanRamoopsWithLogViewRo (
+  const DB_U8            *Ring,
+  DB_U64                 RingTotalBytes,
+  DB_U8                  *ScratchBuf,
+  DB_U32                 ScratchCap,
+  DUALBOOT_DIAG_SUMMARY  *DiagOut,
+  DUALBOOT_LOG_VIEW      *ViewOut
+  )
+{
+  DB_BOOL  Ok = DualBootScanRamoopsRingRo (Ring, RingTotalBytes, ScratchBuf, ScratchCap, DiagOut);
+  if (ViewOut != NULL) {
+    if (Ok && DiagOut != NULL) {
+      DualBootExtractLogViewRo (ScratchBuf, DiagOut->ScannedBytes, DiagOut, ViewOut);
+    } else {
+      DualBootExtractLogViewRo (NULL, 0U, DiagOut, ViewOut);
+    }
+  }
+  return Ok;
 }
 
 #ifndef DUALBOOT_HOST_TEST

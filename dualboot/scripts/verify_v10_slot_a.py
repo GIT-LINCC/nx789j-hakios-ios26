@@ -347,12 +347,241 @@ def decode_ramoops_bytes(raw: bytes) -> Tuple[str, Dict[str, Any]]:
     }
 
 
+VALID_DIAG_SEVS = ("NONE", "WARN", "PANIC")
+VALID_DIAG_KINDS = ("NONE", "CLEAN", "XNU_PANIC", "TRIAL_A_FAIL", "BOOT_ERR")
+RE_DIAG_LINE = re.compile(
+    r"\[DualBoot-Diag\]\s+ro=(\d+)\s+dbgc=(\d+)\s+size=(\d+)\s+prev=(\d+)\s+"
+    r"sev=([A-Z]+)\s+kind=([A-Z0-9_]+)\s+a_try0=(\d+)\s+shim=([A-Z?]/[A-Z?])"
+    r'(?:\s+summary="([^"]*)")?\s*$'
+)
+
+
+def parse_dualboot_diag_lines(log_text: str) -> Dict[str, Any]:
+    """Strictly parse and validate every [DualBoot-Diag] line in a boot/CDC log."""
+    records: List[Dict[str, Any]] = []
+    schema_errors: List[str] = []
+    for lineno, raw_ln in enumerate(log_text.splitlines(), 1):
+        if "[DualBoot-Diag]" not in raw_ln:
+            continue
+        idx = raw_ln.find("[DualBoot-Diag]")
+        tail = raw_ln[idx:].strip()
+        m = RE_DIAG_LINE.match(tail)
+        if not m:
+            schema_errors.append(f"L{lineno}: malformed [DualBoot-Diag] line: {tail[:120]}")
+            continue
+        ro = int(m.group(1))
+        dbgc = int(m.group(2))
+        size = int(m.group(3))
+        prev = int(m.group(4))
+        sev = m.group(5)
+        kind = m.group(6)
+        a_try0 = int(m.group(7))
+        shim = m.group(8)
+        summary = m.group(9) or ""
+
+        rec = {
+            "line": lineno,
+            "ro": ro,
+            "dbgc": dbgc,
+            "size": size,
+            "prev": prev,
+            "sev": sev,
+            "kind": kind,
+            "a_try0": a_try0,
+            "shim": shim,
+            "summary": summary,
+        }
+        if ro != 1:
+            schema_errors.append(f"L{lineno}: zero-write violation (ro={ro} != 1)")
+        if dbgc not in (0, 1):
+            schema_errors.append(f"L{lineno}: invalid dbgc={dbgc}")
+        if sev not in VALID_DIAG_SEVS:
+            schema_errors.append(f"L{lineno}: invalid sev={sev!r}")
+        if kind not in VALID_DIAG_KINDS:
+            schema_errors.append(f"L{lineno}: invalid kind={kind!r}")
+        if a_try0 not in (0, 1):
+            schema_errors.append(f"L{lineno}: invalid a_try0={a_try0}")
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in summary):
+            schema_errors.append(f"L{lineno}: non-printable character in [DualBoot-Diag] summary")
+        records.append(rec)
+
+    return {
+        "count": len(records),
+        "records": records,
+        "latest": records[-1] if records else None,
+        "all_zero_write": bool(records) and all(r["ro"] == 1 for r in records),
+        "panic_count": sum(1 for r in records if r["sev"] == "PANIC"),
+        "warn_count": sum(1 for r in records if r["sev"] == "WARN"),
+        "trial_a_fail_count": sum(1 for r in records if r["a_try0"] == 1 and r["sev"] != "NONE"),
+        "schema_errors": schema_errors,
+    }
+
+
+class ChunkedReplayTransport:
+    """Deterministic strictly read-only byte-stream transport for offline CDC/serial replay."""
+
+    def __init__(self, payload: bytes, chunk_size: int = 64):
+        if chunk_size < 1:
+            raise ValueError("chunk_size must be >= 1")
+        self._payload = payload
+        self._chunk_size = chunk_size
+        self._pos = 0
+        self.closed = False
+        self.writes_attempted = 0
+
+    def read(self, size: int = 4096) -> bytes:
+        if self.closed or self._pos >= len(self._payload):
+            return b""
+        n = min(size, self._chunk_size, len(self._payload) - self._pos)
+        out = self._payload[self._pos : self._pos + n]
+        self._pos += n
+        return out
+
+    def write(self, _data: bytes) -> int:
+        self.writes_attempted += 1
+        raise PermissionError("Serial/USB-CDC diagnostic capture transport is strictly read-only")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class PosixReadOnlySerialPort:
+    """Zero-dependency POSIX read-only serial/USB-CDC reader (termios raw + select)."""
+
+    def __init__(self, device: str, timeout_ms: int = 50):
+        import select
+        import termios
+
+        self._select = select
+        self._timeout_s = max(0.005, timeout_ms / 1000.0)
+        self._fd = os.open(device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            attrs = termios.tcgetattr(self._fd)
+            attrs[0] = 0
+            attrs[1] = 0
+            attrs[2] = (attrs[2] & ~termios.CSIZE) | termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0
+            termios.tcsetattr(self._fd, termios.TCSANOW, attrs)
+        except Exception:
+            pass
+
+    def read(self, size: int = 4096) -> bytes:
+        if self._fd < 0:
+            return b""
+        rlist, _, _ = self._select.select([self._fd], [], [], self._timeout_s)
+        if not rlist:
+            return b""
+        try:
+            return os.read(self._fd, size)
+        except BlockingIOError:
+            return b""
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+
+
+def open_readonly_serial_port(port_spec: str, repo_root: Path, timeout_ms: int = 50) -> Tuple[Any, str]:
+    """Open a live serial / USB-CDC console port strictly for read-only capture."""
+    host_scripts = repo_root / "scripts" / "host"
+    if host_scripts.is_dir() and str(host_scripts) not in sys.path:
+        sys.path.insert(0, str(host_scripts))
+
+    resolved_port = port_spec
+    if port_spec.lower() == "auto":
+        try:
+            import usb_cdc_terminal_v2  # type: ignore
+
+            ports = usb_cdc_terminal_v2.list_serial_ports()
+            cand = [p["port"] for p in ports if p.get("match_qud") or p.get("role") == "console"]
+            if not cand:
+                raise RuntimeError(f"No QUD USB-CDC console port found (ports={ports})")
+            resolved_port = cand[0]
+        except Exception as exc:
+            raise RuntimeError(f"Auto USB-CDC console discovery failed: {exc}") from exc
+
+    if os.name == "nt":
+        import usb_cdc_terminal_v2  # type: ignore
+
+        return usb_cdc_terminal_v2.open_port(resolved_port, timeout_ms=timeout_ms, buf_bytes=262144), resolved_port
+
+    return PosixReadOnlySerialPort(resolved_port, timeout_ms=timeout_ms), resolved_port
+
+
+def capture_serial_stream(
+    transport: Any,
+    duration_sec: float = 20.0,
+    stop_markers: Optional[Tuple[str, ...]] = None,
+    capture_out: Optional[Path] = None,
+    max_bytes: int = 4 * 1024 * 1024,
+    eof_on_empty: bool = False,
+) -> Tuple[str, Dict[str, Any]]:
+    """Capture a serial / USB-CDC byte stream read-only with line-buffered early stop."""
+    t0 = time.monotonic()
+    deadline = t0 + max(0.1, duration_sec)
+    raw = bytearray()
+    line_buf = bytearray()
+    chunks_read = 0
+    stopped_on: Optional[str] = None
+
+    try:
+        while time.monotonic() < deadline and len(raw) < max_bytes:
+            chunk = transport.read(min(4096, max_bytes - len(raw)))
+            if not chunk:
+                if eof_on_empty:
+                    break
+                time.sleep(0.01)
+                continue
+            chunks_read += 1
+            raw.extend(chunk)
+            if stop_markers:
+                line_buf.extend(chunk)
+                while b"\n" in line_buf:
+                    idx = line_buf.index(b"\n")
+                    ln = bytes(line_buf[:idx]).decode("utf-8", errors="replace")
+                    del line_buf[: idx + 1]
+                    for mk in stop_markers:
+                        if mk in ln:
+                            stopped_on = mk
+                            break
+                    if stopped_on is not None:
+                        break
+                if stopped_on is not None:
+                    break
+    finally:
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+    raw_bytes = bytes(raw)
+    if capture_out is not None:
+        capture_out.parent.mkdir(parents=True, exist_ok=True)
+        capture_out.write_bytes(raw_bytes)
+
+    elapsed = round(time.monotonic() - t0, 4)
+    text = raw_bytes.decode("utf-8", errors="replace")
+    meta = {
+        "bytes_captured": len(raw_bytes),
+        "chunks_read": chunks_read,
+        "elapsed_sec": elapsed,
+        "stopped_on_marker": stopped_on,
+        "raw_sha256": sha256_bytes(raw_bytes),
+        "zero_writes": getattr(transport, "writes_attempted", 0) == 0,
+    }
+    if capture_out is not None:
+        meta["capture_out"] = str(capture_out)
+    return text, meta
+
+
 def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str, Any]:
-    """Validate DualBoot v10 serial / RAMOOPS log markers against expected boot outcome."""
+    """Validate DualBoot v10 serial / RAMOOPS / USB-CDC log markers against expected boot outcome."""
     lines = log_text.splitlines()
     shim_acts: List[str] = []
     menu_info: Optional[Dict[str, Any]] = None
-    diag_info: Optional[Dict[str, Any]] = None
+    diag_struct = parse_dualboot_diag_lines(log_text)
+    diag_info: Optional[Dict[str, Any]] = diag_struct["latest"]
     prejump_pass = False
     direct_handoff = False
     precheck_failed: List[str] = []
@@ -370,11 +599,6 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         r"dpu=(\d+)\s+hz=(\d+)\s+touch=(\d+)\s+slot=([AB?])\s+tries=(\d+)\s+ok=(\d+)\s+"
         r"batt=(-?\d+)%\((-?\d+)mV\)\s+chg=(\d+)\s+direct=(\d+)"
     )
-    re_diag = re.compile(
-        r"\[DualBoot-Diag\]\s+ro=(\d+)\s+dbgc=(\d+)\s+size=(\d+)\s+prev=(\d+)\s+"
-        r"sev=([A-Z]+)\s+kind=([A-Z0-9_]+)\s+a_try0=(\d+)\s+shim=([A-Z?]/[A-Z?])"
-        r'(?:\s+summary="([^"]*)")?'
-    )
 
     last_shim_idx = -1
     for idx, ln in enumerate(lines):
@@ -383,19 +607,6 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
 
     for idx, ln in enumerate(lines):
         if "[DualBoot-Diag]" in ln:
-            md = re_diag.search(ln)
-            if md:
-                diag_info = {
-                    "ro": int(md.group(1)),
-                    "dbgc": int(md.group(2)),
-                    "size": int(md.group(3)),
-                    "prev": int(md.group(4)),
-                    "sev": md.group(5),
-                    "kind": md.group(6),
-                    "a_try0": int(md.group(7)),
-                    "shim": md.group(8),
-                    "summary": md.group(9) or "",
-                }
             continue
 
         ms = re_shim.search(ln)
@@ -454,10 +665,12 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         errors.append("Missing '[DB_SHIM] ... act=...' entry marker")
     if menu_info is None:
         errors.append("Missing '[DualBoot-v10] 120Hz Menu (...)' telemetry banner")
+    if diag_struct["schema_errors"]:
+        errors.extend(diag_struct["schema_errors"])
     if diag_info is None:
         errors.append("Missing '[DualBoot-Diag] ro=1 ...' zero-write pre-boot diagnostic line")
-    elif diag_info["ro"] != 1:
-        errors.append(f"[DualBoot-Diag] ro flag is not 1: {diag_info}")
+    elif not diag_struct["all_zero_write"]:
+        errors.append(f"[DualBoot-Diag] zero-write check failed: {diag_struct['records']}")
 
     if precheck_failed:
         errors.append(f"Direct Android precheck failed: {precheck_failed[-1]}")
@@ -495,6 +708,7 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         "shim_acts": shim_acts,
         "menu": menu_info,
         "diag": diag_info,
+        "diag_struct": diag_struct,
         "prejump_pass": prejump_pass,
         "direct_handoff": direct_handoff,
         "warm_fallback": warm_fallback,
@@ -728,6 +942,31 @@ def run_live_slot_a_trial(
     subprocess.run(deploy_cmd, check=True)
     report["live"] = {"serial": serial, "pre_b_hashes": pre_hashes, "deployed_slot_a": True}
 
+    if not args.no_reboot and args.serial_port:
+        stop_mks: Optional[Tuple[str, ...]] = None
+        if args.expect_outcome == "direct-android":
+            stop_mks = ("[DualBoot-v10] Direct Android handoff:",)
+        elif args.expect_outcome == "ios":
+            stop_mks = ("Starting HakiOS loader.efi",)
+        elif args.expect_outcome in ("menu", "panic-badge"):
+            stop_mks = ("[DualBoot-Diag]",)
+        try:
+            transport, resolved_port = open_readonly_serial_port(args.serial_port, repo_root)
+            print(f"[verify-v10] Capturing read-only serial/USB-CDC from {resolved_port} ({args.capture_sec}s)...", flush=True)
+            cdc_txt, cdc_meta = capture_serial_stream(
+                transport,
+                duration_sec=args.capture_sec,
+                stop_markers=stop_mks,
+                capture_out=args.capture_out,
+                eof_on_empty=False,
+            )
+            cdc_meta["port"] = resolved_port
+            report["live"]["serial_capture"] = cdc_meta
+            if cdc_txt:
+                report["live"]["serial_log_audit"] = analyze_v10_boot_log(cdc_txt, expect_outcome=args.expect_outcome)
+        except Exception as exc:
+            report["live"]["serial_capture_error"] = str(exc)
+
     if not args.no_reboot and args.wait_return_sec > 0:
         print(f"[verify-v10] Waiting up to {args.wait_return_sec}s for NX789J return to Android _b...", flush=True)
         deadline = time.monotonic() + args.wait_return_sec
@@ -787,6 +1026,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--serial-log", type=Path, default=None, help="Optional captured serial/UEFI text log to analyze")
     ap.add_argument("--ramoops-bin", type=Path, default=None, help="Optional raw 0xE4A00000 DBGC or pstore dump to analyze")
     ap.add_argument(
+        "--replay-stream",
+        type=Path,
+        default=None,
+        help="Offline deterministic chunked replay of a captured serial/USB-CDC byte stream (zero device access)",
+    )
+    ap.add_argument(
+        "--replay-chunk-bytes",
+        type=int,
+        default=64,
+        help="Chunk size in bytes for --replay-stream fragmentation tests (default: 64)",
+    )
+    ap.add_argument(
+        "--serial-port",
+        default=None,
+        help="Live read-only serial/USB-CDC port (COMx, /dev/ttyACMx, or 'auto'; requires --live)",
+    )
+    ap.add_argument("--capture-sec", type=float, default=20.0, help="Read-only serial/CDC capture timeout seconds")
+    ap.add_argument("--capture-out", type=Path, default=None, help="Save raw captured/replayed serial bytes to path")
+    ap.add_argument(
         "--expect-outcome",
         choices=("any", "menu", "direct-android", "ios", "panic-badge"),
         default="any",
@@ -839,6 +1097,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception as exc:
                 report["ramoops_audit"] = {"ok": False, "errors": [str(exc)]}
                 report["ok"] = False
+
+    if args.serial_port is not None and not args.live:
+        raise SystemExit("Refusing --serial-port in --offline mode (use --replay-stream for offline testing, or pass --live --confirm-slot-a-live).")
+
+    if args.replay_stream is not None:
+        if not args.replay_stream.is_file():
+            report["replay_audit"] = {"ok": False, "errors": [f"Missing --replay-stream: {args.replay_stream}"]}
+            report["ok"] = False
+        else:
+            stop_mks: Optional[Tuple[str, ...]] = None
+            if args.expect_outcome == "direct-android":
+                stop_mks = ("[DualBoot-v10] Direct Android handoff:",)
+            elif args.expect_outcome == "ios":
+                stop_mks = ("Starting HakiOS loader.efi",)
+            transport = ChunkedReplayTransport(args.replay_stream.read_bytes(), chunk_size=args.replay_chunk_bytes)
+            rtxt, rmeta = capture_serial_stream(
+                transport,
+                duration_sec=args.capture_sec,
+                stop_markers=stop_mks,
+                capture_out=args.capture_out,
+                eof_on_empty=True,
+            )
+            report["replay_meta"] = rmeta
+            if not rmeta["zero_writes"]:
+                report["ok"] = False
+            combined_log += rtxt + "\n"
 
     if combined_log and report["ok"]:
         log_res = analyze_v10_boot_log(combined_log, expect_outcome=args.expect_outcome)

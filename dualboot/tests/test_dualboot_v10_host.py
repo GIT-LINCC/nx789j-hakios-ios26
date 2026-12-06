@@ -626,6 +626,107 @@ static void test_ramoops_zero_write_diag_and_badge(void) {
   printf("[PASS] zero-write RAMOOPS DBGC diagnostics, wraparound, self-echo immunity & panic badge (7 suites)\n");
 }
 
+static void test_ramoops_12line_log_view_ro(void) {
+  const uint32_t RING_SZ = 8192U;
+  uint8_t *ring = (uint8_t *)malloc(RING_SZ);
+  uint8_t *ref  = (uint8_t *)malloc(RING_SZ);
+  uint8_t *scr  = (uint8_t *)malloc(RING_SZ);
+  assert(ring && ref && scr);
+
+  DUALBOOT_DIAG_SUMMARY diag;
+  DUALBOOT_LOG_VIEW view;
+  DUALBOOT_TELEMETRY tel;
+  DUALBOOT_GPT_SLOT_META meta;
+  memset(&tel, 0, sizeof(tel));
+  memset(&meta, 0, sizeof(meta));
+  tel.ActiveSlot = 'B';
+  meta.Valid = true;
+  meta.SlotA.Present = true; meta.SlotA.Successful = false; meta.SlotA.TriesRemaining = 0U;
+  meta.SlotB.Present = true; meta.SlotB.Successful = true;  meta.SlotB.TriesRemaining = 7U;
+
+  /* 1. Panic-anchored 20-line wrapped DBGC ring (self-echo excluded, strict zero-write) */
+  char buf[4096];
+  size_t p = 0;
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  for (int i = 1; i <= 10; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "ctx-line-%02d ok\n", i);
+  }
+  /* Inject self-echo [DualBoot-Diag] line right before panic: MUST be excluded from view! */
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "[DualBoot-Diag] ro=1 dbgc=1 size=9 prev=0 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U\n");
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "== PANIC: AMFI: No PMGR?\x02 ==\n");
+  for (int i = 12; i <= 20; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "after-line-%02d trace\n", i);
+  }
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\nDXE current\n");
+
+  build_dbgc_ring(ring, RING_SZ, buf, (RING_SZ - 12U) - 180U);
+  memcpy(ref, ring, RING_SZ);
+  assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  assert(memcmp(ring, ref, RING_SZ) == 0); /* STRICT ZERO-WRITE PROOF */
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  DualBootFormatLogViewHeader(&diag, &view);
+
+  assert(view.Valid && view.LineCount == 12U);
+  assert(view.HighlightIdx == 3);
+  assert(view.LineSev[3] == DB_DIAG_SEV_PANIC);
+  assert(strstr(view.Lines[0], "ctx-line-08") != NULL);
+  assert(strstr(view.Lines[3], "AMFI: No PMGR?") != NULL);
+  assert(strstr(view.Lines[11], "after-line-19") != NULL);
+  assert(strstr(view.HeaderMeta, "XNU PANIC") != NULL);
+  assert(strstr(view.HeaderMeta, "SLOT A TRY=0") != NULL);
+  for (uint32_t i = 0; i < view.LineCount; i++) {
+    assert(strstr(view.Lines[i], "[DualBoot-Diag]") == NULL);
+  }
+
+  /* 2. Panic at the very last line of 18-line log -> pulls 11 prior context lines to fill 12 */
+  p = 0;
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  for (int i = 1; i <= 16; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "pre-%02d\n", i);
+  }
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "panic(cpu 0 caller 0x1234): tail crash\n");
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  build_dbgc_ring(ring, RING_SZ, buf, 64U);
+  assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  assert(view.Valid && view.LineCount == 12U && view.HighlightIdx == 11);
+  assert(strstr(view.Lines[11], "tail crash") != NULL);
+
+  /* 3. Clean 25-line previous boot -> takes exact last 12 lines */
+  p = 0;
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  for (int i = 1; i <= 24; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "clean-line-%02d\n", i);
+  }
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  build_dbgc_ring(ring, RING_SZ, buf, 12U);
+  meta.SlotA.Successful = true; meta.SlotA.TriesRemaining = 7U;
+  assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  DualBootFormatLogViewHeader(&diag, &view);
+  assert(view.Valid && view.LineCount == 12U && view.HighlightIdx == -1);
+  assert(strstr(view.Lines[0], "clean-line-13") != NULL);
+  assert(strstr(view.Lines[11], "clean-line-24") != NULL);
+  assert(strstr(view.HeaderMeta, "CLEAN") != NULL);
+  assert(strstr(view.HeaderMeta, "ZERO-WRITE") != NULL);
+
+  /* 4. Cold boot fallback -> shows current boot lines so modal is never blank */
+  const char *cold = "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\nUEFI init 1\nUEFI init 2\nUEFI init 3\n";
+  build_dbgc_ring(ring, RING_SZ, cold, 0U);
+  assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  assert(view.Valid && view.LineCount == 4U && strstr(view.Lines[0], "[DB_SHIM]") != NULL);
+
+  /* 5. Corrupt DBGC -> safe empty view */
+  ring[0] ^= 0xFFU;
+  assert(!DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  assert(!view.Valid && view.LineCount == 0U && view.HighlightIdx == -1);
+  assert(strstr(view.HeaderMeta, "NO VALID DBGC") != NULL);
+
+  free(ring);
+  free(ref);
+  free(scr);
+  printf("[PASS] on-demand zero-write 12-line RAMOOPS log view extractor (5 suites)\n");
+}
+
 int main(void) {
   test_memory_map_validation();
   test_fdt_blob_validation();
@@ -633,6 +734,7 @@ int main(void) {
   test_smem_battery_slot_gpt_and_telemetry();
   test_input_debounce_and_safe_recovery();
   test_ramoops_zero_write_diag_and_badge();
+  test_ramoops_12line_log_view_ro();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
 }
@@ -836,7 +938,68 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r4.returncode != 0 and "--confirm-slot-a-live" in r4.stderr
 
-    print("[PASS] verify_v10_slot_a.py offline image/FD/stock/DBGC/panic-badge/negative & live-refusal tests")
+        # 5. Offline chunked USB-CDC/serial stream replay (19B chunks, early-stop, structured [DualBoot-Diag])
+        replay_stream = tmp / "cdc_replay.bin"
+        cap_out = tmp / "cdc_captured.bin"
+        replay_json = tmp / "replay_verdict.json"
+        replay_bytes = (
+            b"[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\r\n"
+            b"== PANIC: AMFI: No PMGR? ==\r\n"
+            b'[DualBoot-Diag] ro=1 dbgc=1 size=4200 prev=1800 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary="AMFI: No PMGR?"\r\n'
+            b"[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\r\n"
+            b"[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=91%(4210mV) chg=0 direct=1\r\n"
+            b"[DualBoot-Diag] ro=1 dbgc=1 size=4900 prev=600 sev=NONE kind=CLEAN a_try0=0 shim=U/U\r\n"
+            b"[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=48 fdt=v17(871741B) kern=ARM64(flags=0xa,img=0x22d0000) initrd=40MB gicd=0x16000000 gicr=0x16080000 sp=0xa764b000\r\n"
+            b"[DualBoot-v10] Direct Android handoff: src=0xa8400000->0xa8000000 copy=35904000 span=0x22d0000 fdt=0xab000000 tramp=0xa75fe000\r\n"
+            b"TRAILING_POST_HANDOFF_SHOULD_NOT_BE_READ_PAST_EARLY_STOP\r\n"
+        )
+        replay_stream.write_bytes(replay_bytes)
+        r5 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--replay-stream", str(replay_stream),
+                "--replay-chunk-bytes", "19",
+                "--capture-out", str(cap_out),
+                "--expect-outcome", "direct-android",
+                "--json-out", str(replay_json),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_SLOT_A_OFFLINE_PASS" in r5.stdout
+        rv = json.loads(replay_json.read_text(encoding="utf-8"))
+        assert rv["ok"] is True
+        assert rv["replay_meta"]["zero_writes"] is True
+        assert rv["replay_meta"]["chunks_read"] > 10
+        assert rv["replay_meta"]["stopped_on_marker"] == "[DualBoot-v10] Direct Android handoff:"
+        assert b"TRAILING_POST_HANDOFF" not in cap_out.read_bytes()
+        assert rv["log_audit"]["diag_struct"]["count"] == 2
+        assert rv["log_audit"]["diag_struct"]["all_zero_write"] is True
+        assert rv["log_audit"]["diag_struct"]["panic_count"] == 1
+        assert rv["log_audit"]["diag_struct"]["trial_a_fail_count"] == 1
+
+        # 6. Negative test: malformed [DualBoot-Diag] schema (ro=0 zero-write violation) MUST fail
+        bad_diag = tmp / "bad_diag.log"
+        bad_diag.write_text(
+            "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+            "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=91%(4210mV) chg=0 direct=1\n"
+            "[DualBoot-Diag] ro=0 dbgc=1 size=400 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=U/U\n",
+            encoding="utf-8",
+        )
+        r6 = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(bad_diag)],
+            capture_output=True, text=True,
+        )
+        assert r6.returncode != 0 and "zero-write violation" in r6.stderr
+
+        # 7. Negative test: --serial-port refused in --offline mode (zero hardware touch)
+        r7 = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-port", "COM6"],
+            capture_output=True, text=True,
+        )
+        assert r7.returncode != 0 and "Refusing --serial-port in --offline" in r7.stderr
+
+    print("[PASS] verify_v10_slot_a.py offline image/FD/stock/DBGC/chunked-replay/schema-check & live-refusal tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -905,7 +1068,9 @@ def main() -> int:
         assert b"Safe Android (Warm)" in raw, "Missing Safe Android (Warm) entry in BdsDxe.efi!"
         assert b"[DualBoot-Diag] ro=1" in raw, "Missing zero-write [DualBoot-Diag] serial summary in BdsDxe.efi!"
         assert b"XNU PANIC (A TRY=0)" in raw, "Missing XNU panic/tries==0 diagnostic badge in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], panic badge, Safe Android, FP_ARITH=0")
+        assert b"Last Boot Log (RO)" in raw, "Missing on-demand 12-line Last Boot Log (RO) modal in BdsDxe.efi!"
+        assert b"ZERO-WRITE" in raw, "Missing ZERO-WRITE header label in BdsDxe.efi!"
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], panic badge, 12-line RO modal, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0
