@@ -305,6 +305,35 @@ typedef struct {
   DB_U8    LineTone[DUALBOOT_PREFLIGHT_DETAIL_LINES];
 } DUALBOOT_PREFLIGHT_DETAIL;
 
+/* Zero-write, zero-heap live UEFI MemoryMap & <4 GiB LowDMA summary (Modal Page 2) */
+#define DUALBOOT_LOWDMA_REQ_MIB             128U
+#define DUALBOOT_LOW4G_LIMIT                0x100000000ULL
+#define DUALBOOT_MEMMAP_MAX_DESCS           4096U
+
+typedef struct {
+  DB_BOOL  Valid;
+  DB_U32   DescCount;
+  DB_U32   DescSize;
+  DB_U32   TotalConvMib;
+  DB_U32   LowConvMib;
+  DB_U64   LowMaxContigBase;
+  DB_U32   LowMaxContigMib;
+  DB_BOOL  LowDmaOk;          /* LowMaxContigMib >= DUALBOOT_LOWDMA_REQ_MIB (128 MiB) */
+  DB_U32   HighConvMib;
+  DB_U32   ReservDescCount;
+  DB_U32   RtDescCount;
+  DB_U32   MmioDescCount;
+  DB_BOOL  KernelWinClean;    /* 0xA8000000..+KernelWinSpan covered & zero RT/MMIO */
+  DB_U64   KernelWinSpan;
+  DB_BOOL  TrampWinClean;     /* 0xA75FE000 (4K) covered & zero RT/MMIO */
+  DB_BOOL  FdtWinChecked;
+  DB_BOOL  FdtWinClean;       /* H->FdtPa..+FdtTotalSize covered & zero RT/MMIO */
+  DB_U64   FdtPa;
+  DB_U64   LiveSp;
+  DB_BOOL  SpSafe;            /* LiveSp != 0 && disjoint from trampoline & kernel window */
+  DB_BOOL  AllClean;          /* Valid && LowDmaOk && KernelWinClean && TrampWinClean && Fdt && SpSafe */
+} DUALBOOT_MEMMAP_SUMMARY;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert (sizeof (DUALBOOT_HANDOFF) == 64, "DUALBOOT_HANDOFF must be 64 bytes");
 _Static_assert (sizeof (DUALBOOT_DIRECT_ARGS) == 80, "DUALBOOT_DIRECT_ARGS must be 80 bytes");
@@ -2355,6 +2384,391 @@ DualBootFormatPreflightDetailRo (
   /* Row 9: Static hardware redline guard summary */
   Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U,
                               "GUARD  : RAMOOPS=0xE4A00000(RO)  LUN5=OFF  UFS_WR=0  1EE=0");
+  Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  Row++;
+
+  (void)Pos;
+  Out->LineCount = Row;
+}
+
+static inline DB_U64
+DualBootSatAddU64 (
+  DB_U64  A,
+  DB_U64  B
+  )
+{
+  return (A > (~0ULL - B)) ? (~0ULL) : (A + B);
+}
+
+/* Strictly read-only, alignment-safe, zero-heap live UEFI MemoryMap & <4 GiB LowDMA analyzer.
+ * Summarizes conventional RAM headroom (<4G vs >=4G), merges adjacent/overlapping <4G conventional
+ * spans to check HakiOS loader.efi's 128 MiB lowdma requirement, counts Reserv/Runtime/MMIO entries,
+ * and checks Kernel/Trampoline/FDT/SP cleanliness without mutating MapBytes. */
+static inline DB_BOOL
+DualBootSummarizeMemoryMapRo (
+  const DB_U8               *MapBytes,
+  DB_U64                    MapSize,
+  DB_U64                    DescSize,
+  const DUALBOOT_HANDOFF    *H,
+  DB_U64                    LiveSp,
+  DUALBOOT_MEMMAP_SUMMARY   *Out
+  )
+{
+  if (Out == NULL) return DB_FALSE;
+  DB_U8  *ZeroP = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) {
+    ZeroP[i] = 0U;
+  }
+  Out->LiveSp = LiveSp;
+
+  if (MapBytes == NULL || DescSize < sizeof (DUALBOOT_MEM_DESC) || (DescSize & 7ULL) != 0ULL ||
+      MapSize < DescSize || (MapSize % DescSize) != 0ULL) {
+    return DB_FALSE;
+  }
+  DB_U64  RawCount = MapSize / DescSize;
+  if (RawCount == 0ULL || RawCount > (DB_U64)DUALBOOT_MEMMAP_MAX_DESCS) {
+    return DB_FALSE;
+  }
+
+  Out->Valid     = DB_TRUE;
+  Out->DescCount = (DB_U32)RawCount;
+  Out->DescSize  = (DB_U32)((DescSize > 0xFFFFFFFFULL) ? 0xFFFFFFFFULL : DescSize);
+
+  /* Track up to 64 <4 GiB conventional spans on stack for O(N) adjacent-span coalescing */
+  DB_U64  LoS[64];
+  DB_U64  LoE[64];
+  DB_U32  LoCnt = 0U;
+
+  DB_U64  TotalConvBytes = 0ULL;
+  DB_U64  LowConvBytes   = 0ULL;
+  DB_U64  HighConvBytes  = 0ULL;
+
+  for (DB_U64 Off = 0ULL; Off + DescSize <= MapSize; Off += DescSize) {
+    const DB_U8  *P        = MapBytes + Off;
+    DB_U32        DType    = DualBootReadLe32 (P + 0);
+    DB_U64        DStart   = DualBootReadLe64 (P + 8);
+    DB_U64        NumPages = DualBootReadLe64 (P + 24);
+
+    if (DType == DB_MEM_RESERVED) {
+      Out->ReservDescCount++;
+    } else if (DType == DB_MEM_RT_CODE || DType == DB_MEM_RT_DATA) {
+      Out->RtDescCount++;
+    } else if (DType == DB_MEM_MMIO || DType == DB_MEM_MMIO_PORT) {
+      Out->MmioDescCount++;
+    }
+
+    if (NumPages == 0ULL || NumPages > (0x000FFFFFFFFFFFFFULL >> 12)) {
+      continue;
+    }
+    DB_U64  DLen = NumPages << 12;
+    if (DStart > (~0ULL - DLen)) {
+      continue;
+    }
+    DB_U64  DEnd = DStart + DLen;
+
+    if (DType != DB_MEM_CONVENTIONAL) {
+      continue;
+    }
+
+    TotalConvBytes = DualBootSatAddU64 (TotalConvBytes, DLen);
+
+    if (DStart < DUALBOOT_LOW4G_LIMIT) {
+      DB_U64  SegS = DStart;
+      DB_U64  SegE = (DEnd < DUALBOOT_LOW4G_LIMIT) ? DEnd : DUALBOOT_LOW4G_LIMIT;
+      DB_U64  SegL = SegE - SegS;
+      LowConvBytes = DualBootSatAddU64 (LowConvBytes, SegL);
+
+      DB_BOOL  Merged = DB_FALSE;
+      for (DB_U32 k = 0U; k < LoCnt; k++) {
+        if (SegS <= LoE[k] && SegE >= LoS[k]) {
+          if (SegS < LoS[k]) LoS[k] = SegS;
+          if (SegE > LoE[k]) LoE[k] = SegE;
+          Merged = DB_TRUE;
+          break;
+        }
+      }
+      if (!Merged) {
+        if (LoCnt < 64U) {
+          LoS[LoCnt] = SegS;
+          LoE[LoCnt] = SegE;
+          LoCnt++;
+        } else {
+          DB_U32  MinIdx = 0U;
+          DB_U64  MinLen = LoE[0] - LoS[0];
+          for (DB_U32 k = 1U; k < 64U; k++) {
+            DB_U64  KL = LoE[k] - LoS[k];
+            if (KL < MinLen) {
+              MinLen = KL;
+              MinIdx = k;
+            }
+          }
+          if (SegL > MinLen) {
+            LoS[MinIdx] = SegS;
+            LoE[MinIdx] = SegE;
+          }
+        }
+      }
+    }
+
+    if (DEnd > DUALBOOT_LOW4G_LIMIT) {
+      DB_U64  HiS = (DStart > DUALBOOT_LOW4G_LIMIT) ? DStart : DUALBOOT_LOW4G_LIMIT;
+      HighConvBytes = DualBootSatAddU64 (HighConvBytes, DEnd - HiS);
+    }
+  }
+
+  /* Sort collected <4 GiB conventional spans by base PA and coalesce any chained neighbors */
+  for (DB_U32 i = 1U; i < LoCnt; i++) {
+    DB_U64  Ks = LoS[i];
+    DB_U64  Ke = LoE[i];
+    DB_U32  j  = i;
+    while (j > 0U && LoS[j - 1U] > Ks) {
+      LoS[j] = LoS[j - 1U];
+      LoE[j] = LoE[j - 1U];
+      j--;
+    }
+    LoS[j] = Ks;
+    LoE[j] = Ke;
+  }
+
+  DB_U64  BestBase = 0ULL;
+  DB_U64  BestLen  = 0ULL;
+  if (LoCnt > 0U) {
+    DB_U64  CurS = LoS[0];
+    DB_U64  CurE = LoE[0];
+    for (DB_U32 i = 1U; i < LoCnt; i++) {
+      if (LoS[i] <= CurE) {
+        if (LoE[i] > CurE) CurE = LoE[i];
+      } else {
+        if ((CurE - CurS) > BestLen) {
+          BestLen  = CurE - CurS;
+          BestBase = CurS;
+        }
+        CurS = LoS[i];
+        CurE = LoE[i];
+      }
+    }
+    if ((CurE - CurS) > BestLen) {
+      BestLen  = CurE - CurS;
+      BestBase = CurS;
+    }
+  }
+
+  DB_U64  TotMib = TotalConvBytes >> 20;
+  DB_U64  LowMib = LowConvBytes >> 20;
+  DB_U64  HiMib  = HighConvBytes >> 20;
+  DB_U64  MaxMib = BestLen >> 20;
+
+  Out->TotalConvMib     = (TotMib > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (DB_U32)TotMib;
+  Out->LowConvMib       = (LowMib > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (DB_U32)LowMib;
+  Out->HighConvMib      = (HiMib  > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (DB_U32)HiMib;
+  Out->LowMaxContigBase = BestBase;
+  Out->LowMaxContigMib  = (MaxMib > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (DB_U32)MaxMib;
+  Out->LowDmaOk         = (Out->LowMaxContigMib >= DUALBOOT_LOWDMA_REQ_MIB) ? DB_TRUE : DB_FALSE;
+
+  DB_U64  KernSpan = 0x04000000ULL; /* Default 64 MiB probe inside Kernel Reserv [0xA8000000..0xB8000000) */
+  if (H != NULL && DualBootValidateHandoffHeader (H, NULL, NULL, NULL)) {
+    KernSpan           = H->AndroidImageSize;
+    Out->FdtWinChecked = DB_TRUE;
+    Out->FdtPa         = H->FdtPa;
+    Out->FdtWinClean   = DualBootMemRangeCoveredClean (
+                           MapBytes, MapSize, DescSize,
+                           H->FdtPa, H->FdtTotalSize, DB_TRUE
+                           );
+  }
+  Out->KernelWinSpan  = KernSpan;
+  Out->KernelWinClean = DualBootMemRangeCoveredClean (
+                          MapBytes, MapSize, DescSize,
+                          DUALBOOT_ANDROID_TARGET_PA, KernSpan, DB_TRUE
+                          );
+  Out->TrampWinClean  = DualBootMemRangeCoveredClean (
+                          MapBytes, MapSize, DescSize,
+                          DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE, DB_TRUE
+                          );
+
+  if (LiveSp != 0ULL) {
+    DB_U64  SpPage = LiveSp & ~0xFFFULL;
+    DB_BOOL OvTr   = DualBootRangesOverlap (SpPage, 0x4000ULL, DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE);
+    DB_BOOL OvKn   = DualBootRangesOverlap (SpPage, 0x4000ULL, DUALBOOT_ANDROID_TARGET_PA, KernSpan);
+    Out->SpSafe    = (!OvTr && !OvKn) ? DB_TRUE : DB_FALSE;
+  } else {
+    Out->SpSafe    = DB_FALSE;
+  }
+
+  Out->AllClean = (Out->Valid &&
+                   Out->LowDmaOk &&
+                   Out->KernelWinClean &&
+                   Out->TrampWinClean &&
+                   (!Out->FdtWinChecked || Out->FdtWinClean) &&
+                   Out->SpSafe) ? DB_TRUE : DB_FALSE;
+  return DB_TRUE;
+}
+
+/* Format 10 zero-write, zero-heap detail rows for VisorUi Modal Page 2: Memory Map & LowDMA (RO) */
+static inline void
+DualBootFormatMemMapDetailRo (
+  const DUALBOOT_MEMMAP_SUMMARY  *M,
+  DUALBOOT_PREFLIGHT_DETAIL      *Out
+  )
+{
+  if (Out == NULL) return;
+  DB_U8  *ZeroP = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) {
+    ZeroP[i] = 0U;
+  }
+
+  DB_BOOL  Ok = (M != NULL && M->Valid) ? DB_TRUE : DB_FALSE;
+  Out->DirectReady = (Ok && M->AllClean) ? DB_TRUE : DB_FALSE;
+
+  DB_U32  Hm = 0U;
+  if (!Ok) {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "UEFI MemoryMap (RO)  \xB7  UNAVAILABLE");
+  } else if (M->AllClean) {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "UEFI MMAP OK  \xB7  LOWDMA <4G >=128M  \xB7  ZERO RT/MMIO");
+  } else if (!M->LowDmaOk) {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "UEFI MMAP WARN  \xB7  LOWDMA <4G TIGHT (<128M)");
+  } else {
+    Hm = DualBootBufAppendStr (Out->HeaderMeta, (DB_U32)sizeof (Out->HeaderMeta), Hm,
+                               "UEFI MMAP WARN  \xB7  TARGET WINDOW / SP CONFLICT");
+  }
+  (void)Hm;
+
+  const DB_U32  Cap = DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP;
+  DB_U32  Row = 0U;
+  DB_U32  Pos = 0U;
+
+  /* Row 0: Descriptor count, size, total conventional MiB */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "MAP    : ");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "descs=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->DescCount);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  descSz=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->DescSize);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "B  conv=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->TotalConvMib);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " MiB");
+    Out->LineTone[Row] = DB_PF_TONE_OK;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "gBS->GetMemoryMap() snapshot unavailable");
+    Out->LineTone[Row] = DB_PF_TONE_FAIL;
+  }
+  Row++;
+
+  /* Row 1: <4 GiB largest contiguous conventional span vs loader.efi 128 MiB lowdma req */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "LOWDMA : ");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "<4G maxContig=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->LowMaxContigMib);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " MiB (req 128M)  -> ");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, M->LowDmaOk ? "OK" : "TIGHT");
+    Out->LineTone[Row] = M->LowDmaOk ? DB_PF_TONE_OK
+                                     : ((M->LowMaxContigMib > 0U) ? DB_PF_TONE_WARN : DB_PF_TONE_FAIL);
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 2: <4 GiB total conventional MiB & best contiguous base PA */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "LOW4G  : ");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "conv=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->LowConvMib);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " MiB  bestBase=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, M->LowMaxContigBase, 8U);
+    Out->LineTone[Row] = M->LowDmaOk ? DB_PF_TONE_OK : DB_PF_TONE_WARN;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 3: >=4 GiB conventional MiB (where VisorUi offscreen pages live) */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "HIGH4G : ");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, ">=4G conv=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->HighConvMib);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " MiB  (VisorUi offscreen pool)");
+    Out->LineTone[Row] = (M->HighConvMib >= 64U) ? DB_PF_TONE_OK : DB_PF_TONE_NEUTRAL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 4: Reserved / Runtime / MMIO descriptor counts */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "TYPES  : ");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "Reserv=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->ReservDescCount);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  Runtime=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->RtDescCount);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  MMIO=");
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, M->MmioDescCount);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  (RO scan)");
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+  }
+  Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  Row++;
+
+  /* Row 5: Kernel Reserv window 0xA8000000..+span clean coverage */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "KERN   : 0xA8000000 +");
+  if (Ok) {
+    DB_U32  SpanMib = (DB_U32)((M->KernelWinSpan + 524288ULL) >> 20);
+    Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, SpanMib);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "M  clean=");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, M->KernelWinClean ? "OK  (no RT/MMIO)" : "CONFLICT");
+    Out->LineTone[Row] = M->KernelWinClean ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "?  clean=N/A");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 6: Independent 4 KiB Trampoline 0xA75FE000 clean coverage */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "TRAMP  : 0xA75FE000 (4K)  clean=");
+  if (Ok) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, M->TrampWinClean ? "OK  (no RT/MMIO)" : "CONFLICT");
+    Out->LineTone[Row] = M->TrampWinClean ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
+    Out->LineTone[Row] = DB_PF_TONE_WARN;
+  }
+  Row++;
+
+  /* Row 7: FDT window clean coverage (when 0xA75FF800 handoff valid) */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "FDT    : ");
+  if (Ok && M->FdtWinChecked) {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "pa=");
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, M->FdtPa, 8U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  clean=");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, M->FdtWinClean ? "OK  (no RT/MMIO)" : "CONFLICT");
+    Out->LineTone[Row] = M->FdtWinClean ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "handoff N/A (FDT range check skipped)");
+    Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
+  }
+  Row++;
+
+  /* Row 8: Live SP address & disjointness from Trampoline / Kernel target */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "STACK  : liveSP=");
+  if (M != NULL && M->LiveSp != 0ULL) {
+    Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, M->LiveSp, 8U);
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "  disjoint=");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, M->SpSafe ? "OK" : "CONFLICT");
+    Out->LineTone[Row] = M->SpSafe ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+  } else {
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "0x00000000  disjoint=FAIL");
+    Out->LineTone[Row] = DB_PF_TONE_FAIL;
+  }
+  Row++;
+
+  /* Row 9: Zero-write / zero-leak mode invariant */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U,
+                              "MODE   : GetMemoryMap RO snapshot  (0 writes, 0 leak)");
   Out->LineTone[Row] = DB_PF_TONE_NEUTRAL;
   Row++;
 

@@ -1469,6 +1469,47 @@ STATIC VOID ShowLastBootLogModal (
   VisorUiRender (Ui, Page, Sel, -1, MaxCountdownMs, NULL, -1, TRUE, PollEvent, PendingEv, HasPendingEv);
 }
 
+STATIC BOOLEAN CaptureMemMapSummaryRo (
+  IN  CONST DUALBOOT_HANDOFF     *H OPTIONAL,
+  OUT DUALBOOT_MEMMAP_SUMMARY    *Out
+  )
+{
+  if (Out == NULL) return FALSE;
+  UINT64  LiveSp = 0ULL;
+  __asm__ volatile ("mov %0, sp" : "=r" (LiveSp));
+  (VOID)DualBootSummarizeMemoryMapRo (NULL, 0ULL, 0ULL, H, LiveSp, Out);
+
+  UINTN       MapSize  = 0;
+  UINTN       MapKey   = 0;
+  UINTN       DescSize = 0;
+  UINT32      DescVer  = 0;
+  EFI_STATUS  St       = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+  if (St != EFI_BUFFER_TOO_SMALL || DescSize < sizeof (DUALBOOT_MEM_DESC)) {
+    return FALSE;
+  }
+
+  BOOLEAN  Ok = FALSE;
+  for (UINTN Try = 0U; Try < 2U; Try++) {
+    UINTN  Cap = MapSize + 16U * DescSize;
+    UINT8  *Buf = (UINT8 *)AllocatePool (Cap);
+    if (Buf == NULL) {
+      return FALSE;
+    }
+    MapSize = Cap;
+    St = gBS->GetMemoryMap (&MapSize, (EFI_MEMORY_DESCRIPTOR *)Buf, &MapKey, &DescSize, &DescVer);
+    if (!EFI_ERROR (St)) {
+      Ok = DualBootSummarizeMemoryMapRo (Buf, (UINT64)MapSize, (UINT64)DescSize, H, LiveSp, Out);
+      FreePool (Buf);
+      return Ok;
+    }
+    FreePool (Buf);
+    if (St != EFI_BUFFER_TOO_SMALL) {
+      break;
+    }
+  }
+  return FALSE;
+}
+
 STATIC VOID ShowPreflightDetailModal (
   IN OUT VISOR_UI_CTX       *Ui,
   IN     UINT32             Page,
@@ -1478,22 +1519,35 @@ STATIC VOID ShowPreflightDetailModal (
   OUT    BOOLEAN            *HasPendingEv
   )
 {
-  /* Strictly zero-write, zero-heap read-only detail view of 0xA75FF800 Handoff + LUN 4 GPT */
-  DUALBOOT_PREFLIGHT_DETAIL Detail;
+  /* Strictly zero-write, zero-persistent-heap 2-page read-only detail modal:
+   *   Page 0: 0xA75FF800 Handoff + LUN 4 GPT Slot A/B & vendor_boot_a
+   *   Page 1: Live UEFI GetMemoryMap() + <4 GiB LowDMA (128 MiB) & target window audit */
+  CONST DUALBOOT_HANDOFF    *HPtr = mLastPreflight.HandoffMapped ? &mLastHandoff : NULL;
+  DUALBOOT_PREFLIGHT_DETAIL  Pages[2];
+  DUALBOOT_MEMMAP_SUMMARY    MemSum;
+
   DualBootFormatPreflightDetailRo (
-    mLastPreflight.HandoffMapped ? &mLastHandoff : NULL,
+    HPtr,
     &mLastPreflight,
     mHaveLastSlotMeta ? &mLastSlotMeta : NULL,
-    &Detail
+    &Pages[0]
     );
+  (VOID)CaptureMemMapSummaryRo (HPtr, &MemSum);
+  DualBootFormatMemMapDetailRo (&MemSum, &Pages[1]);
+
+  UINT32  CurPage   = 0U;
+  CONST UINT32 PageCount = 2U;
+
   VisorUiRenderPreflightModal (
     Ui,
-    Detail.DirectReady,
-    Detail.HeaderMeta,
-    Detail.LineCount,
-    &Detail.Lines[0][0],
+    Pages[CurPage].DirectReady,
+    Pages[CurPage].HeaderMeta,
+    CurPage,
+    PageCount,
+    Pages[CurPage].LineCount,
+    &Pages[CurPage].Lines[0][0],
     DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP,
-    Detail.LineTone,
+    Pages[CurPage].LineTone,
     TRUE
     );
 
@@ -1509,8 +1563,51 @@ STATIC VOID ShowPreflightDetailModal (
 
   for (;;) {
     EFI_INPUT_KEY K;
-    if (PollKey (&K)) break;
-    if (Ui->TouchReady && NxTouchPollTap (&TapX, &TapY)) break;
+    if (PollKey (&K)) {
+      if (K.ScanCode == SCAN_UP || K.ScanCode == SCAN_DOWN) {
+        UINT32 NextPage = DualBootLogViewStepPage (CurPage, PageCount, (K.ScanCode == SCAN_UP) ? -1 : 1);
+        if (NextPage != CurPage) {
+          CurPage = NextPage;
+          VisorUiRenderPreflightModal (
+            Ui,
+            Pages[CurPage].DirectReady,
+            Pages[CurPage].HeaderMeta,
+            CurPage,
+            PageCount,
+            Pages[CurPage].LineCount,
+            &Pages[CurPage].Lines[0][0],
+            DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP,
+            Pages[CurPage].LineTone,
+            FALSE
+            );
+        }
+        continue;
+      }
+      break;
+    }
+    if (Ui->TouchReady && NxTouchPollTap (&TapX, &TapY)) {
+      INT32 Act = VisorUiLogModalHitTest (TapX, TapY, PageCount);
+      if (Act != 0) {
+        UINT32 NextPage = DualBootLogViewStepPage (CurPage, PageCount, Act);
+        if (NextPage != CurPage) {
+          CurPage = NextPage;
+          VisorUiRenderPreflightModal (
+            Ui,
+            Pages[CurPage].DirectReady,
+            Pages[CurPage].HeaderMeta,
+            CurPage,
+            PageCount,
+            Pages[CurPage].LineCount,
+            &Pages[CurPage].Lines[0][0],
+            DUALBOOT_PREFLIGHT_DETAIL_LINE_CAP,
+            Pages[CurPage].LineTone,
+            FALSE
+            );
+        }
+        continue;
+      }
+      break;
+    }
     gBS->Stall (8000);
   }
 

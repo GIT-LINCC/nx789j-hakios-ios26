@@ -2469,6 +2469,8 @@ VisorUiRenderPreflightModal (
   IN OUT VISOR_UI_CTX  *Ctx,
   IN     BOOLEAN       DirectReady,
   IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        PageIdx,
+  IN     UINT32        PageCount,
   IN     UINT32        LineCount,
   IN     CONST CHAR8   *LinesFlat OPTIONAL,
   IN     UINT32        LineStride,
@@ -2477,6 +2479,8 @@ VisorUiRenderPreflightModal (
   )
 {
   if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  if (PageCount == 0U) PageCount = 1U;
+  if (PageIdx >= PageCount) PageIdx = PageCount - 1U;
   UINT32 W = Ctx->Width, H = Ctx->Height;
   UINTN  FbBytes = (UINTN)W * H * sizeof (UINT32);
   CONST M3_PALETTE *P = DirectReady ? &mPalGreen : &mPalAmber;
@@ -2489,11 +2493,17 @@ VisorUiRenderPreflightModal (
   FillRoundRectBuf   (Buf, W, H, Mx, My, Mw, Mh, Mr, P->SurfCont, 250);
   StrokeRoundRectBuf (Buf, W, H, Mx, My, Mw, Mh, Mr, 2, P->Primary, 175);
 
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono,
-                       "ZERO-WRITE  \xB7  0xA75FF800 HANDOFF + LUN 4 GPT",
-                       Mx, Mw, My + 52, P->Primary, 21, 235);
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Preflight & GPT Detail (RO)",
-                       Mx, Mw, My + 96, P->OnSurface, 60, 255);
+  CHAR8 SubBanner[96];
+  if (PageCount > 1U) {
+    AsciiSPrint (SubBanner, sizeof (SubBanner),
+                 "ZERO-WRITE  \xB7  0xA75FF800 + UEFI MMAP  \xB7  PAGE %u/%u (VOL+/-)",
+                 PageIdx + 1U, PageCount);
+  } else {
+    AsciiStrCpyS (SubBanner, sizeof (SubBanner), "ZERO-WRITE  \xB7  0xA75FF800 HANDOFF + LUN 4 GPT");
+  }
+  CONST CHAR8 *Title = (PageIdx == 0U) ? "Preflight & GPT Detail (RO)" : "Memory Map & LowDMA (RO)";
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, SubBanner, Mx, Mw, My + 52, P->Primary, 21, 235);
+  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, Title, Mx, Mw, My + 96, P->OnSurface, 60, 255);
   if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
     UINTN Hw = TextWidthPx (&gVisorFontMono, HeaderMeta, 20);
     INT32 Pw = (INT32)Hw + 52;
@@ -2554,10 +2564,28 @@ VisorUiRenderPreflightModal (
     }
   }
 
-  INT32 By = My + Mh - 170, Bh = 104, Bx = (INT32)W / 2 - 280, Bw = 560;
-  FillRoundRectBuf   (Buf, W, H, Bx, By, Bw, Bh, 52, P->PrimaryCont, 255);
-  StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
-  DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
+  INT32 By = My + Mh - 170, Bh = 104;
+  if (PageCount > 1U) {
+    BOOLEAN HasPrev = (PageIdx > 0U);
+    BOOLEAN HasNext = (PageIdx + 1U < PageCount);
+
+    FillRoundRectBuf   (Buf, W, H, 92, By, 184, Bh, 52, P->SurfContHigh, HasPrev ? 255 : 130);
+    StrokeRoundRectBuf (Buf, W, H, 92, By, 184, Bh, 52, 2, HasPrev ? P->Primary : P->OutlineVar, HasPrev ? 200 : 120);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "< Prev", 92, 184, By + 38, HasPrev ? P->OnSurface : P->Outline, 24, HasPrev ? 245 : 140);
+
+    FillRoundRectBuf   (Buf, W, H, 308, By, 600, Bh, 52, P->PrimaryCont, 255);
+    StrokeRoundRectBuf (Buf, W, H, 308, By, 600, Bh, 52, 2, P->Primary, 210);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (POWER / TAP)", 308, 600, By + 32, P->OnPrimaryCont, 33, 255);
+
+    FillRoundRectBuf   (Buf, W, H, 940, By, 184, Bh, 52, P->SurfContHigh, HasNext ? 255 : 130);
+    StrokeRoundRectBuf (Buf, W, H, 940, By, 184, Bh, 52, 2, HasNext ? P->Primary : P->OutlineVar, HasNext ? 200 : 120);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, "Next >", 940, 184, By + 38, HasNext ? P->OnSurface : P->Outline, 24, HasNext ? 245 : 140);
+  } else {
+    INT32 Bx = (INT32)W / 2 - 280, Bw = 560;
+    FillRoundRectBuf   (Buf, W, H, Bx, By, Bw, Bh, 52, P->PrimaryCont, 255);
+    StrokeRoundRectBuf (Buf, W, H, Bx, By, Bw, Bh, 52, 2, P->Primary, 210);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Close  (ANY KEY / TAP)", Bx, Bw, By + 32, P->OnPrimaryCont, 34, 255);
+  }
 
   if (Animate && Ctx->FromBuf != NULL) {
     CopyMem (Ctx->FromBuf, Ctx->BackBuf, FbBytes);

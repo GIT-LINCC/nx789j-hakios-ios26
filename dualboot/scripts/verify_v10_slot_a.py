@@ -574,13 +574,37 @@ RE_DIAG_LINE = re.compile(
     r"sev=([A-Z]+)\s+kind=([A-Z0-9_]+)\s+a_try0=(\d+)\s+shim=([A-Z?]/[A-Z?])"
     r'(?:\s+summary="([^"]*)")?\s*$'
 )
+RE_ANSI_OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+RE_ANSI_CSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+RE_ANSI_ESC2 = re.compile(r"\x1b[@-Z\\-_]")
+RE_RAW_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SINGLE_SLOT_XNU_TOKENS: Tuple[str, ...] = (
+    "[BootShim]",
+    "Darwin Kernel Version",
+    "== XNULOADER/XNU ==",
+    "hakios:",
+    "xnuloader:",
+    "nxlog-id=",
+)
+
+
+def sanitize_serial_log_text(text: str) -> Tuple[str, Dict[str, int]]:
+    """Strip ANSI CSI/OSC escapes, NUL bytes, and raw serial control chars while keeping LF & printable text."""
+    norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    ansi_stripped = 0
+    for rx in (RE_ANSI_OSC, RE_ANSI_CSI, RE_ANSI_ESC2):
+        norm, n = rx.subn("", norm)
+        ansi_stripped += n
+    norm, ctrl_stripped = RE_RAW_CTRL.subn("", norm)
+    return norm, {"ansi_stripped": ansi_stripped, "ctrl_stripped": ctrl_stripped}
 
 
 def parse_dualboot_diag_lines(log_text: str) -> Dict[str, Any]:
     """Strictly parse and validate every [DualBoot-Diag] line in a boot/CDC log."""
+    clean_text, _san = sanitize_serial_log_text(log_text)
     records: List[Dict[str, Any]] = []
     schema_errors: List[str] = []
-    for lineno, raw_ln in enumerate(log_text.splitlines(), 1):
+    for lineno, raw_ln in enumerate(clean_text.splitlines(), 1):
         if "[DualBoot-Diag]" not in raw_ln:
             continue
         idx = raw_ln.find("[DualBoot-Diag]")
@@ -796,11 +820,17 @@ def capture_serial_stream(
 
 
 def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str, Any]:
-    """Validate DualBoot v10 serial / RAMOOPS / USB-CDC log markers against expected boot outcome."""
-    lines = log_text.splitlines()
+    """Validate DualBoot v10 serial / RAMOOPS / USB-CDC log markers against expected boot outcome.
+
+    Sanitizes ANSI escapes, NULs, and raw COM6 control bytes before parsing. When expect_outcome == 'any'
+    and a real single-slot XNU COM6 capture contains zero DualBoot v10 markers but valid XNU/BootShim
+    markers, classifies it as 'single-slot-xnu-passthrough' and still strictly enforces zero XNU panics.
+    """
+    clean_text, sanitization = sanitize_serial_log_text(log_text)
+    lines = clean_text.splitlines()
     shim_acts: List[str] = []
     menu_info: Optional[Dict[str, Any]] = None
-    diag_struct = parse_dualboot_diag_lines(log_text)
+    diag_struct = parse_dualboot_diag_lines(clean_text)
     diag_info: Optional[Dict[str, Any]] = diag_struct["latest"]
     prejump_pass = False
     direct_handoff = False
@@ -812,6 +842,8 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
     ios_failed: List[str] = []
     prior_panics: List[str] = []
     current_panics: List[str] = []
+    single_slot_markers: List[str] = []
+    warnings: List[str] = []
 
     re_shim = re.compile(r"\[DB_SHIM\].*\bact=([A-Z])")
     re_menu = re.compile(
@@ -833,6 +865,9 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
     for idx, ln in enumerate(lines):
         if "[DualBoot-Diag]" in ln:
             continue
+        for tok in SINGLE_SLOT_XNU_TOKENS:
+            if tok in ln and tok not in single_slot_markers:
+                single_slot_markers.append(tok)
         mp = re_preflight.search(ln)
         if mp:
             preflight_info = {
@@ -892,6 +927,8 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
                 "Debugger called:",
                 "Kernel data abort",
                 "Kernel instruction abort",
+                "Kernel SError",
+                "Watchdog timeout",
             )
         ):
             if last_shim_idx >= 0 and idx < last_shim_idx:
@@ -899,53 +936,86 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
             else:
                 current_panics.append(ln.strip())
 
+    has_dualboot_markers = bool(
+        shim_acts
+        or menu_info is not None
+        or diag_info is not None
+        or preflight_info is not None
+        or prejump_pass
+        or direct_handoff
+        or warm_fallback
+        or ios_lowdma_pass
+        or ios_start_loader
+        or precheck_failed
+        or ebs_failed
+        or ios_failed
+        or diag_struct["schema_errors"]
+    )
+    is_single_slot_passthrough = (
+        expect_outcome == "any" and not has_dualboot_markers and bool(single_slot_markers)
+    )
+
     errors: List[str] = []
-    if not shim_acts:
-        errors.append("Missing '[DB_SHIM] ... act=...' entry marker")
-    if menu_info is None:
-        errors.append("Missing '[DualBoot-v10] 120Hz Menu (...)' telemetry banner")
-    if diag_struct["schema_errors"]:
-        errors.extend(diag_struct["schema_errors"])
-    if diag_info is None:
-        errors.append("Missing '[DualBoot-Diag] ro=1 ...' zero-write pre-boot diagnostic line")
-    elif not diag_struct["all_zero_write"]:
-        errors.append(f"[DualBoot-Diag] zero-write check failed: {diag_struct['records']}")
-    if preflight_info is not None and preflight_info["ro"] != 1:
-        errors.append(f"[DualBoot-Preflight] zero-write check failed: ro={preflight_info['ro']}")
+    if is_single_slot_passthrough:
+        dualboot_mode = "single-slot-xnu-passthrough"
+        warnings.append(
+            "Single-slot XNU COM6 boot log detected without DualBoot v10 menu markers "
+            f"(matched {', '.join(single_slot_markers[:3])}); verified 0 XNU panics"
+        )
+        if current_panics:
+            errors.append(f"XNU panic detected in single-slot COM6 log: {current_panics[-1]}")
+    else:
+        dualboot_mode = "dualboot-v10" if has_dualboot_markers else "unknown"
+        if not shim_acts:
+            errors.append("Missing '[DB_SHIM] ... act=...' entry marker")
+        if menu_info is None:
+            errors.append("Missing '[DualBoot-v10] 120Hz Menu (...)' telemetry banner")
+        if diag_struct["schema_errors"]:
+            errors.extend(diag_struct["schema_errors"])
+        if diag_info is None:
+            errors.append("Missing '[DualBoot-Diag] ro=1 ...' zero-write pre-boot diagnostic line")
+        elif not diag_struct["all_zero_write"]:
+            errors.append(f"[DualBoot-Diag] zero-write check failed: {diag_struct['records']}")
+        if preflight_info is not None and preflight_info["ro"] != 1:
+            errors.append(f"[DualBoot-Preflight] zero-write check failed: ro={preflight_info['ro']}")
 
-    if precheck_failed:
-        errors.append(f"Direct Android precheck failed: {precheck_failed[-1]}")
-    if ebs_failed:
-        errors.append(f"ExitBootServices failed: {ebs_failed[-1]}")
-    if ios_failed:
-        errors.append(f"DualBootToIos failed: {ios_failed[-1]}")
+        if precheck_failed:
+            errors.append(f"Direct Android precheck failed: {precheck_failed[-1]}")
+        if ebs_failed:
+            errors.append(f"ExitBootServices failed: {ebs_failed[-1]}")
+        if ios_failed:
+            errors.append(f"DualBootToIos failed: {ios_failed[-1]}")
 
-    if expect_outcome == "direct-android":
-        if "U" not in shim_acts:
-            errors.append("Expected BootShim act=U before menu")
-        if not prejump_pass:
-            errors.append("Missing '[DualBoot-v10] Pre-jump verify PASS:'")
-        if not direct_handoff:
-            errors.append("Missing '[DualBoot-v10] Direct Android handoff:'")
-        if warm_fallback:
-            errors.append("Unexpected warm-reboot fallback during direct-android verification")
-        if current_panics:
-            errors.append(f"Unexpected current-session XNU panic line in log: {current_panics[-1]}")
-    elif expect_outcome == "ios":
-        if not ios_lowdma_pass:
-            errors.append("Missing 'Pre-handoff 128 MiB <4G lowdma self-test: PASS'")
-        if current_panics:
-            errors.append(f"XNU panic detected in iOS trial log: {current_panics[-1]}")
-    elif expect_outcome == "panic-badge":
-        if diag_info is None or diag_info["sev"] not in ("PANIC", "WARN"):
-            errors.append(f"Expected [DualBoot-Diag] sev=PANIC|WARN, got {diag_info}")
-    elif expect_outcome in ("menu", "any"):
-        if current_panics:
-            errors.append(f"Unexpected current-session XNU panic in log: {current_panics[-1]}")
+        if expect_outcome == "direct-android":
+            if "U" not in shim_acts:
+                errors.append("Expected BootShim act=U before menu")
+            if not prejump_pass:
+                errors.append("Missing '[DualBoot-v10] Pre-jump verify PASS:'")
+            if not direct_handoff:
+                errors.append("Missing '[DualBoot-v10] Direct Android handoff:'")
+            if warm_fallback:
+                errors.append("Unexpected warm-reboot fallback during direct-android verification")
+            if current_panics:
+                errors.append(f"Unexpected current-session XNU panic line in log: {current_panics[-1]}")
+        elif expect_outcome == "ios":
+            if not ios_lowdma_pass:
+                errors.append("Missing 'Pre-handoff 128 MiB <4G lowdma self-test: PASS'")
+            if current_panics:
+                errors.append(f"XNU panic detected in iOS trial log: {current_panics[-1]}")
+        elif expect_outcome == "panic-badge":
+            if diag_info is None or diag_info["sev"] not in ("PANIC", "WARN"):
+                errors.append(f"Expected [DualBoot-Diag] sev=PANIC|WARN, got {diag_info}")
+        elif expect_outcome in ("menu", "any"):
+            if current_panics:
+                errors.append(f"Unexpected current-session XNU panic in log: {current_panics[-1]}")
 
     return {
         "ok": len(errors) == 0,
         "expect_outcome": expect_outcome,
+        "dualboot_mode": dualboot_mode,
+        "sanitization": sanitization,
+        "single_slot_markers": single_slot_markers,
+        "warnings": warnings,
         "shim_acts": shim_acts,
         "menu": menu_info,
         "preflight": preflight_info,
@@ -1517,8 +1587,10 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
     if isinstance(lg, dict):
         diag = lg.get("diag") or {}
         pf = lg.get("preflight") or {}
+        san = lg.get("sanitization") or {}
         rows = [
-            ("Expected Outcome", lg.get("expect_outcome", "any")),
+            ("Expected Outcome / Mode", f"{lg.get('expect_outcome', 'any')} | mode={lg.get('dualboot_mode', 'dualboot-v10')}"),
+            ("COM6 Sanitization", f"ansi_stripped={san.get('ansi_stripped', 0)} ctrl_stripped={san.get('ctrl_stripped', 0)}"),
             ("BootShim Acts", ", ".join(lg.get("shim_acts", [])) or "none"),
             ("Direct Android Handoff", f"prejump={lg.get('prejump_pass', False)} direct={lg.get('direct_handoff', False)} warm_fallback={lg.get('warm_fallback', False)}"),
             ("[DualBoot-Diag]", f"ro={diag.get('ro', '-')} sev={diag.get('sev', '-')} kind={diag.get('kind', '-')} summary={diag.get('summary', '-')}"),
@@ -1932,6 +2004,24 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=0 slotB_safe=1 vba=1\n"
         '[DualBoot-Diag] ro=1 dbgc=1 size=9000 prev=4000 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary="AMFI: No PMGR?"\n'
     )
+    mixed_com6_ansi_log = (
+        "\x1b]0;NX789J COM6\x07"
+        "[00:00.102] \x1b[36m[DB_SHIM]\x1b[0m x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\r\n"
+        "[00:00.418] \x00\x1b[1;32m[DualBoot-v10]\x1b[0m 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=89%(4160mV) chg=1 direct=1\r\n"
+        "[00:00.422] \x1b[32m[DualBoot-Preflight]\x1b[0m ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\r\n"
+        "[00:00.425] \x1b[33m[DualBoot-Diag]\x1b[0m ro=1 dbgc=1 size=2048 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\x07\r\n"
+        "[00:01.005] Pre-handoff 128 MiB <4G lowdma self-test: PASS\r\n"
+        "[00:01.012] Starting HakiOS loader.efi\r\n"
+        "[00:02.310] == XNULOADER/XNU ==\r\n"
+        "[00:02.840] \x1b[35mDarwin Kernel Version 25.4.0: root:xnu-nx789j/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+        "[00:03.112] hakios: multi-subsystem bringup healthy (0 panics)\r\n"
+    )
+    single_slot_xnu_log = (
+        "\x1b[2J\x1b[H[00:00.050] [BootShim] nx789j single-slot v58-wave6 entry\r\n"
+        "[00:00.380] \x00== XNULOADER/XNU ==\r\n"
+        "[00:01.120] \x1b[32mDarwin Kernel Version 25.4.0: v58-wave6/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+        "[00:02.040] hakios: springboard ready (single-slot clean boot)\r\n"
+    )
 
     profiles: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
@@ -1962,7 +2052,7 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         arts = _build_fixture_artifacts(tmp)
 
         want_profiles = (
-            ("direct-android", "ios", "panic-badge")
+            ("direct-android", "ios", "panic-badge", "serial-mixed-com6-ansi", "serial-single-slot-xnu")
             if fixture_name in ("all", "serial-all")
             else (fixture_name,)
         )
@@ -2016,6 +2106,44 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             checks_passed += 1 if ok else 0
             checks_failed += 0 if ok else 1
 
+        if "serial-mixed-com6-ansi" in want_profiles:
+            la = analyze_v10_boot_log(mixed_com6_ansi_log, expect_outcome="ios")
+            san = la.get("sanitization") or {}
+            ok = (
+                bool(la["ok"])
+                and la.get("dualboot_mode") == "dualboot-v10"
+                and bool(la["ios_lowdma_pass"])
+                and bool(la["ios_start_loader"])
+                and int(san.get("ansi_stripped", 0)) >= 8
+                and int(san.get("ctrl_stripped", 0)) >= 2
+            )
+            if not ok:
+                errors.extend(f"[serial-mixed-com6-ansi] {e}" for e in (la["errors"] or ["sanitization/mode assertion failed"]))
+            profiles["serial-mixed-com6-ansi"] = {
+                "ok": ok,
+                "detail": f"ANSI({san.get('ansi_stripped', 0)})+CTRL({san.get('ctrl_stripped', 0)})+DualBoot+XNU",
+            }
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
+        if "serial-single-slot-xnu" in want_profiles:
+            la = analyze_v10_boot_log(single_slot_xnu_log, expect_outcome="any")
+            san = la.get("sanitization") or {}
+            ok = (
+                bool(la["ok"])
+                and la.get("dualboot_mode") == "single-slot-xnu-passthrough"
+                and la["current_panics_count"] == 0
+                and int(san.get("ansi_stripped", 0)) >= 4
+            )
+            if not ok:
+                errors.extend(f"[serial-single-slot-xnu] {e}" for e in (la["errors"] or ["single-slot passthrough assertion failed"]))
+            profiles["serial-single-slot-xnu"] = {
+                "ok": ok,
+                "detail": "single-slot-xnu-passthrough(0-panic)",
+            }
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
         # 2. Hardware & LUN 4 GPT safety invariants (non-serial-only modes)
         if not is_serial_only:
             sa = verify_slot_a_safety_invariants(repo_root)
@@ -2036,6 +2164,7 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 ("neg_preflight_ro0", direct_log.replace("[DualBoot-Preflight] ro=1", "[DualBoot-Preflight] ro=0"), "direct-android"),
                 ("neg_unexpected_warm_fallback", direct_log + "Android warm-reboot fallback: forced\n", "direct-android"),
                 ("neg_current_xnu_panic", direct_log + "== PANIC: fatal current session ==\n", "direct-android"),
+                ("neg_single_slot_xnu_panic", single_slot_xnu_log + "[00:04.200] panic(cpu 0 caller 0xfffffff0): single-slot fatal\r\n", "any"),
             )
             for gname, bad_txt, exp in serial_negs:
                 la_bad = analyze_v10_boot_log(bad_txt, expect_outcome=exp)

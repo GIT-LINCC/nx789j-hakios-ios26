@@ -212,12 +212,14 @@ VisorUiLogModalHitTest (
   IN UINT32  PageCount
   );
 
-/* Render zero-write, zero-heap Page 1 tap-to-inspect Preflight & GPT Detail (RO) modal */
+/* Render zero-write, zero-heap paginated Page 1 tap-to-inspect Preflight & MemoryMap (RO) modal */
 VOID
 VisorUiRenderPreflightModal (
   IN OUT VISOR_UI_CTX  *Ctx,
   IN     BOOLEAN       DirectReady,
   IN     CONST CHAR8   *HeaderMeta OPTIONAL,
+  IN     UINT32        PageIdx,
+  IN     UINT32        PageCount,
   IN     UINT32        LineCount,
   IN     CONST CHAR8   *LinesFlat OPTIONAL,
   IN     UINT32        LineStride,

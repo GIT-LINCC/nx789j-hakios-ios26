@@ -890,6 +890,102 @@ static void test_live_preflight_evaluator_ro(void) {
   printf("[PASS] zero-write live Direct-Android Handoff & Slot-A Preflight evaluator (6+1 suites)\n");
 }
 
+static void test_memmap_summary_and_page2_detail_ro(void) {
+  DUALBOOT_HANDOFF h = make_valid_handoff();
+  h.FdtPa        = 0x9FA00000ULL;
+  h.FdtTotalSize = 0x100000ULL;
+  h.Checksum     = DualBootHandoffChecksum(&h);
+
+  /* 1. Healthy map: unsorted split adjacent <4G conventional (80M + 80M = 160M >= 128M),
+   *    plus a descriptor spanning across the 4 GiB boundary (16M below + 64M above),
+   *    plus >=4G 4096M VisorUi pool, plus Reserv/RT/MMIO, clean Kernel/Tramp/FDT & safe SP. */
+  DUALBOOT_MEM_DESC m_ok[10];
+  memset(m_ok, 0, sizeof(m_ok));
+  m_ok[0] = (DUALBOOT_MEM_DESC){ DB_MEM_CONVENTIONAL, 0, 0x85000000ULL, 0, (80ULL << 20) >> 12, 0 };
+  m_ok[1] = (DUALBOOT_MEM_DESC){ DB_MEM_CONVENTIONAL, 0, 0x80000000ULL, 0, (80ULL << 20) >> 12, 0 }; /* adjacent -> 160M @ 0x80000000 */
+  m_ok[2] = (DUALBOOT_MEM_DESC){ DB_MEM_BS_DATA,      0, 0xA7400000ULL, 0, (2ULL  << 20) >> 12, 0 }; /* UEFI_FD_Reserved + Trampoline */
+  m_ok[3] = (DUALBOOT_MEM_DESC){ DB_MEM_RESERVED,     0, 0x9F000000ULL, 0, (16ULL << 20) >> 12, 0 }; /* FDT @ 0x9FA00000 */
+  m_ok[4] = (DUALBOOT_MEM_DESC){ DB_MEM_RESERVED,     0, 0xA8000000ULL, 0, (256ULL << 20) >> 12, 0 }; /* Kernel Reserv */
+  m_ok[5] = (DUALBOOT_MEM_DESC){ DB_MEM_RT_DATA,      0, 0xB9000000ULL, 0, (1ULL  << 20) >> 12, 0 };
+  m_ok[6] = (DUALBOOT_MEM_DESC){ DB_MEM_RT_CODE,      0, 0xB9200000ULL, 0, (1ULL  << 20) >> 12, 0 };
+  m_ok[7] = (DUALBOOT_MEM_DESC){ DB_MEM_MMIO,         0, 0x16000000ULL, 0, (1ULL  << 20) >> 12, 0 };
+  m_ok[8] = (DUALBOOT_MEM_DESC){ DB_MEM_CONVENTIONAL, 0, 0xFF000000ULL, 0, (80ULL << 20) >> 12, 0 }; /* 16M <4G + 64M >=4G */
+  m_ok[9] = (DUALBOOT_MEM_DESC){ DB_MEM_CONVENTIONAL, 0, 0x180000000ULL, 0, (4096ULL << 20) >> 12, 0 };
+
+  DUALBOOT_MEM_DESC m_ref[10];
+  memcpy(m_ref, m_ok, sizeof(m_ok));
+
+  DUALBOOT_MEMMAP_SUMMARY sum;
+  DUALBOOT_PREFLIGHT_DETAIL det;
+  assert(DualBootSummarizeMemoryMapRo((const uint8_t *)m_ok, sizeof(m_ok), sizeof(DUALBOOT_MEM_DESC),
+                                      &h, 0xA764B000ULL, &sum));
+  assert(memcmp(m_ok, m_ref, sizeof(m_ok)) == 0); /* Strict zero-write */
+  assert(sum.Valid && sum.DescCount == 10U && sum.DescSize == sizeof(DUALBOOT_MEM_DESC));
+  assert(sum.LowMaxContigBase == 0x80000000ULL && sum.LowMaxContigMib == 160U && sum.LowDmaOk);
+  assert(sum.LowConvMib == 176U);
+  assert(sum.HighConvMib == 4160U);
+  assert(sum.TotalConvMib == 4336U);
+  assert(sum.ReservDescCount == 2U && sum.RtDescCount == 2U && sum.MmioDescCount == 1U);
+  assert(sum.KernelWinClean && sum.TrampWinClean && sum.FdtWinChecked && sum.FdtWinClean && sum.SpSafe && sum.AllClean);
+
+  DualBootFormatMemMapDetailRo(&sum, &det);
+  assert(det.DirectReady && det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+  assert(strstr(det.HeaderMeta, "UEFI MMAP OK") != NULL);
+  assert(strstr(det.Lines[0], "descs=10") != NULL && strstr(det.Lines[0], "conv=4336 MiB") != NULL);
+  assert(strstr(det.Lines[1], "maxContig=160 MiB") != NULL && strstr(det.Lines[1], "-> OK") != NULL && det.LineTone[1] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[2], "0x80000000") != NULL);
+  assert(strstr(det.Lines[3], "4160 MiB") != NULL && det.LineTone[3] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[4], "Reserv=2") != NULL && strstr(det.Lines[4], "Runtime=2") != NULL && strstr(det.Lines[4], "MMIO=1") != NULL);
+  assert(strstr(det.Lines[5], "clean=OK") != NULL && det.LineTone[5] == DB_PF_TONE_OK);
+  assert(strstr(det.Lines[6], "0xA75FE000") != NULL && strstr(det.Lines[6], "clean=OK") != NULL);
+  assert(strstr(det.Lines[7], "0x9FA00000") != NULL && strstr(det.Lines[7], "clean=OK") != NULL);
+  assert(strstr(det.Lines[8], "0xA764B000") != NULL && strstr(det.Lines[8], "disjoint=OK") != NULL);
+  assert(strstr(det.Lines[9], "0 writes, 0 leak") != NULL);
+
+  /* 2. Tight <4G lowdma (<128 MiB -> TIGHT warning, AllClean=false) */
+  DUALBOOT_MEM_DESC m_tight[10];
+  memcpy(m_tight, m_ok, sizeof(m_ok));
+  m_tight[0].NumberOfPages = (48ULL << 20) >> 12;
+  m_tight[1].NumberOfPages = (48ULL << 20) >> 12; /* gap between 0x83000000 and 0x85000000 -> maxContig=48M */
+  assert(DualBootSummarizeMemoryMapRo((const uint8_t *)m_tight, sizeof(m_tight), sizeof(DUALBOOT_MEM_DESC),
+                                      &h, 0xA764B000ULL, &sum));
+  assert(!sum.LowDmaOk && sum.LowMaxContigMib == 48U && !sum.AllClean);
+  DualBootFormatMemMapDetailRo(&sum, &det);
+  assert(!det.DirectReady && strstr(det.HeaderMeta, "TIGHT") != NULL);
+  assert(strstr(det.Lines[1], "-> TIGHT") != NULL && det.LineTone[1] == DB_PF_TONE_WARN);
+
+  /* 3. RT collision in Kernel target window -> KernelWinClean=false, AllClean=false */
+  DUALBOOT_MEM_DESC m_rt[10];
+  memcpy(m_rt, m_ok, sizeof(m_ok));
+  m_rt[4].Type = DB_MEM_RT_DATA;
+  assert(DualBootSummarizeMemoryMapRo((const uint8_t *)m_rt, sizeof(m_rt), sizeof(DUALBOOT_MEM_DESC),
+                                      &h, 0xA764B000ULL, &sum));
+  assert(!sum.KernelWinClean && !sum.AllClean);
+  DualBootFormatMemMapDetailRo(&sum, &det);
+  assert(strstr(det.Lines[5], "CONFLICT") != NULL && det.LineTone[5] == DB_PF_TONE_FAIL);
+
+  /* 4. Live SP overlaps Trampoline 0xA75FE000 -> SpSafe=false */
+  assert(DualBootSummarizeMemoryMapRo((const uint8_t *)m_ok, sizeof(m_ok), sizeof(DUALBOOT_MEM_DESC),
+                                      &h, 0xA75FE800ULL, &sum));
+  assert(!sum.SpSafe && !sum.AllClean);
+  DualBootFormatMemMapDetailRo(&sum, &det);
+  assert(strstr(det.Lines[8], "CONFLICT") != NULL && det.LineTone[8] == DB_PF_TONE_FAIL);
+
+  /* 5. Handoff == NULL skips FDT check cleanly & unaligned DescSize rejected without UB */
+  assert(DualBootSummarizeMemoryMapRo((const uint8_t *)m_ok, sizeof(m_ok), sizeof(DUALBOOT_MEM_DESC),
+                                      NULL, 0xA764B000ULL, &sum));
+  assert(sum.Valid && !sum.FdtWinChecked && sum.AllClean);
+  DualBootFormatMemMapDetailRo(&sum, &det);
+  assert(strstr(det.Lines[7], "handoff N/A") != NULL);
+
+  assert(!DualBootSummarizeMemoryMapRo((const uint8_t *)m_ok, sizeof(m_ok), 44ULL, &h, 0xA764B000ULL, &sum));
+  assert(!sum.Valid);
+  DualBootFormatMemMapDetailRo(&sum, &det);
+  assert(!det.DirectReady && strstr(det.HeaderMeta, "UNAVAILABLE") != NULL);
+
+  printf("[PASS] zero-write UEFI MemoryMap & <4G LowDMA (128M) Page 2 summary + formatter (5 suites)\n");
+}
+
 static uint64_t fuzz_xorshift64(uint64_t *s) {
   uint64_t x = *s;
   x ^= x >> 12;
@@ -926,7 +1022,7 @@ static void test_fuzz_20k_parsers_ro(void) {
   uint8_t *fdt      = (uint8_t *)malloc(512U);
   assert(ring && ring_ref && scr && gpt && gpt_ref && fdt);
 
-  uint32_t ramoops_valid_hits = 0U, handoff_valid_hits = 0U, gpt_valid_hits = 0U;
+  uint32_t ramoops_valid_hits = 0U, handoff_valid_hits = 0U, gpt_valid_hits = 0U, memmap_valid_hits = 0U;
 
   /* Explicit GPT EntLba multiplication overflow guard test (caught before fuzz loop) */
   {
@@ -1067,16 +1163,39 @@ static void test_fuzz_20k_parsers_ro(void) {
       if (DualBootParseGptSlotMeta(gpt, gsz, sec, &meta)) gpt_valid_hits++;
       assert(memcmp(gpt, gpt_ref, gsz) == 0);
     } else if (kind == 3U) {
-      /* Fuzz UEFI MemoryMap verifier with arbitrary descriptors, overflow page counts, bad DescSize */
+      /* Fuzz UEFI MemoryMap verifier + Page 2 LowDMA summarizer + formatter (strict RO & alignment-safe) */
       DUALBOOT_MEM_DESC descs[12];
+      DUALBOOT_MEM_DESC descs_ref[12];
       fuzz_fill_bytes(&rng, (uint8_t *)descs, sizeof(descs));
       uint32_t nd = (uint32_t)(fuzz_xorshift64(&rng) % 13U);
       uint64_t dsz = (kstep % 5U == 0U) ? (fuzz_xorshift64(&rng) % 64U) : (uint64_t)sizeof(DUALBOOT_MEM_DESC);
+      if ((kstep % 4U) == 0U && nd >= 2U) {
+        dsz = (uint64_t)sizeof(DUALBOOT_MEM_DESC);
+        descs[0].Type = DB_MEM_CONVENTIONAL;
+        descs[0].PhysicalStart = 0x80000000ULL + ((fuzz_xorshift64(&rng) & 0xFFULL) << 12);
+        descs[0].NumberOfPages = 1U + (fuzz_xorshift64(&rng) % 65536ULL);
+        descs[1].Type = DB_MEM_RESERVED;
+        descs[1].PhysicalStart = 0xA8000000ULL;
+        descs[1].NumberOfPages = (256ULL << 20) >> 12;
+      }
+      memcpy(descs_ref, descs, sizeof(descs));
       const char *err = NULL;
-      (void)DualBootValidateMemoryMap((const uint8_t *)descs, (uint64_t)nd * sizeof(DUALBOOT_MEM_DESC), dsz,
+      uint64_t mbytes = (uint64_t)nd * sizeof(DUALBOOT_MEM_DESC);
+      (void)DualBootValidateMemoryMap((const uint8_t *)descs, mbytes, dsz,
                                       0xA8000000ULL, 0x022D0000ULL, 0xA8400000ULL, 0x0223D600ULL,
                                       0x9FA00000ULL, 0x100000ULL, 0xB0000000ULL, 0xB2800000ULL,
                                       DUALBOOT_DIRECT_TRAMP_PA, 0xAC000000ULL, 0xA764B000ULL, NULL, &err);
+      DUALBOOT_MEMMAP_SUMMARY msum;
+      DUALBOOT_PREFLIGHT_DETAIL mdet;
+      DUALBOOT_HANDOFF mh = make_valid_handoff();
+      if (DualBootSummarizeMemoryMapRo((const uint8_t *)descs, mbytes, dsz,
+                                       ((kstep & 1U) == 0U) ? &mh : NULL,
+                                       ((kstep % 3U) == 0U) ? 0ULL : 0xA764B000ULL, &msum)) {
+        memmap_valid_hits++;
+      }
+      DualBootFormatMemMapDetailRo(&msum, &mdet);
+      assert(mdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+      assert(memcmp(descs, descs_ref, sizeof(descs)) == 0);
     } else {
       /* Fuzz bootconfig slot parser & SMEM battery parser */
       uint8_t txt[160];
@@ -1093,15 +1212,15 @@ static void test_fuzz_20k_parsers_ro(void) {
     }
   }
 
-  assert(ramoops_valid_hits > 0U && handoff_valid_hits > 0U && gpt_valid_hits > 0U);
+  assert(ramoops_valid_hits > 0U && handoff_valid_hits > 0U && gpt_valid_hits > 0U && memmap_valid_hits > 0U);
   free(ring);
   free(ring_ref);
   free(scr);
   free(gpt);
   free(gpt_ref);
   free(fdt);
-  printf("[PASS] 20,000-step ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u valid hits, 0 UB/OOB/writes)\n",
-         ramoops_valid_hits, handoff_valid_hits, gpt_valid_hits);
+  printf("[PASS] 20,000-step ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u, memmap=%u valid hits, 0 UB/OOB/writes)\n",
+         ramoops_valid_hits, handoff_valid_hits, gpt_valid_hits, memmap_valid_hits);
 }
 
 int main(void) {
@@ -1113,6 +1232,7 @@ int main(void) {
   test_ramoops_zero_write_diag_and_badge();
   test_ramoops_36line_paged_log_view_ro();
   test_live_preflight_evaluator_ro();
+  test_memmap_summary_and_page2_detail_ro();
   test_fuzz_20k_parsers_ro();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
@@ -1139,7 +1259,7 @@ def check_static_safety(repo_root: Path) -> None:
     targets = list((repo_root / "dualboot").rglob("*")) + [repo_root / "docs" / "dualboot.md"]
     bad_crlf = []
     for p in targets:
-        if not p.is_file() or p.suffix in (".bin", ".img", ".fd", ".o", ".obj", ".elf"):
+        if "__pycache__" in p.parts or not p.is_file() or p.suffix in (".bin", ".img", ".fd", ".o", ".obj", ".elf", ".pyc"):
             continue
         raw = p.read_bytes()
         if b"\r" in raw:
@@ -1610,16 +1730,16 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f15 = json.loads(r15.stdout)
         assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
-        assert f15["checks_passed"] == 14 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["checks_passed"] == 17 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
         assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
-        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 3
-        assert len(f15["negative_guards"]) == 8 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 5
+        assert len(f15["negative_guards"]) == 9 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
         md_bytes = fx_md.read_bytes()
         assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
         fh_bytes = fx_html.read_bytes()
         assert b"\r" not in fh_bytes and b"Offline Fixture Profiles" in fh_bytes and b"<script" not in fh_bytes.lower()
 
-        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (3 profiles + 4 guards)
+        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (5 profiles + 5 guards)
         ser_md = tmp / "fixture_serial.md"
         r16 = subprocess.run(
             [
@@ -1633,8 +1753,9 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f16 = json.loads(r16.stdout)
         assert f16["schema"] == "nx789j.dualboot.serial.v1" and f16["verdict"] == "PASS" and f16["readonly"] is True
-        assert f16["checks_passed"] == 7 and f16["checks_failed"] == 0
-        assert len(f16["negative_guards"]) == 4 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
+        assert f16["checks_passed"] == 10 and f16["checks_failed"] == 0
+        assert len(f16["profiles"]) == 5 and all(p["ok"] for p in f16["profiles"].values())
+        assert len(f16["negative_guards"]) == 5 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
         assert b"nx789j.dualboot.serial.v1" in ser_md.read_bytes()
 
         # 17. Individual fixtures direct-android / ios / panic-badge ALL PASS
@@ -1781,7 +1902,93 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r24.returncode != 0 and "Refusing --compare-preflight" in r24.stderr
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/diff.v1/fixtures/MD+HTML-XSS/bundle/XNUP/handoff/DBGC/replay & refusal tests")
+        # 25. Real mixed COM6 (DualBoot + XNU) with ANSI CSI/OSC, NUL & raw ctrl bytes -> PASS + stats
+        mixed_com6 = tmp / "mixed_com6_ansi.log"
+        mixed_com6.write_bytes(
+            b"\x1b]0;COM6 NX789J\x07"
+            b"[00:00.100] \x1b[36m[DB_SHIM]\x1b[0m x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\r\n"
+            b"[00:00.410] \x00\x08\x1b[1;32m[DualBoot-v10]\x1b[0m 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=89%(4160mV) chg=1 direct=1\r\n"
+            b"[00:00.415] \x1b[32m[DualBoot-Preflight]\x1b[0m ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\r\n"
+            b"[00:00.420] \x1b[33m[DualBoot-Diag]\x1b[0m ro=1 dbgc=1 size=2048 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\x07\r\n"
+            b"[00:01.000] Pre-handoff 128 MiB <4G lowdma self-test: PASS\r\n"
+            b"[00:01.010] Starting HakiOS loader.efi\r\n"
+            b"[00:02.800] \x1b[35mDarwin Kernel Version 25.4.0: root:xnu-nx789j/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+            b"[00:03.100] hakios: bringup ok\r\n"
+        )
+        mixed_html = tmp / "mixed_com6.html"
+        r25 = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--serial-log", str(mixed_com6),
+                "--expect-outcome", "ios",
+                "--json",
+                "--report-html", str(mixed_html),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j25 = json.loads(r25.stdout)
+        assert j25["verdict"] == "PASS" and j25["log_audit"]["dualboot_mode"] == "dualboot-v10"
+        assert j25["log_audit"]["sanitization"]["ansi_stripped"] >= 8
+        assert j25["log_audit"]["sanitization"]["ctrl_stripped"] >= 3
+        assert b"COM6 Sanitization" in mixed_html.read_bytes()
+
+        # 26. Clean single-slot v58-wave6 XNU COM6 log -> passthrough PASS (expect=any), FAIL on explicit outcome or panic or garbage
+        ss_clean = tmp / "single_slot_v58.log"
+        ss_clean.write_bytes(
+            b"\x1b[2J\x1b[H[00:00.050] [BootShim] nx789j single-slot v58-wave6\r\n"
+            b"[00:00.380] \x00== XNULOADER/XNU ==\r\n"
+            b"[00:01.120] \x1b[32mDarwin Kernel Version 25.4.0: v58-wave6/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+            b"[00:02.040] hakios: springboard ready\r\n"
+        )
+        r26a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(ss_clean), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j26a = json.loads(r26a.stdout)
+        assert j26a["verdict"] == "PASS" and j26a["log_audit"]["dualboot_mode"] == "single-slot-xnu-passthrough"
+        assert j26a["log_audit"]["current_panics_count"] == 0 and len(j26a["log_audit"]["warnings"]) == 1
+
+        # Explicit expect_outcome="direct-android" MUST reject single-slot log
+        r26b = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline", "--repo-root", str(repo),
+                "--serial-log", str(ss_clean), "--expect-outcome", "direct-android", "--json",
+            ],
+            capture_output=True, text=True,
+        )
+        assert r26b.returncode != 0 and json.loads(r26b.stdout)["verdict"] == "FAIL"
+
+        # Single-slot XNU panic MUST still FAIL
+        ss_panic = tmp / "single_slot_panic.log"
+        ss_panic.write_bytes(ss_clean.read_bytes() + b"[00:04.100] panic(cpu 0 caller 0xfffffff0): test fatal\r\n")
+        r26c = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(ss_panic), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r26c.returncode != 0 and json.loads(r26c.stdout)["verdict"] == "FAIL"
+
+        # Empty / garbage serial log MUST still FAIL (no false passthrough)
+        ss_junk = tmp / "garbage_com6.log"
+        ss_junk.write_bytes(b"\x00\x1b[31mrandom noise without boot markers\x1b[0m\r\n")
+        r26d = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(ss_junk), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r26d.returncode != 0 and json.loads(r26d.stdout)["verdict"] == "FAIL"
+
+        # 27. Optional fleet_dashboard.py contract cross-check (when running inside full repo)
+        fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
+        if fleet_py.is_file():
+            sys.path.insert(0, str(fleet_py.parent))
+            import fleet_dashboard  # type: ignore
+            for payload_obj in (f15, f16, j26a):
+                norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
+                assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
+            ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
+            assert ndiff is not None and ndiff["verdict"] == "PASS" and ndiff["overall_pass"] is True
+
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/COM6-ANSI+single-slot/fixtures/MD+HTML-XSS/bundle/replay tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -1858,8 +2065,11 @@ def main() -> int:
         assert b"0xA75FF800 HANDOFF + LUN4 GPT" in raw, "Missing Page 1 preflight card header in BdsDxe.efi!"
         assert b"[DualBoot-Preflight] ro=1" in raw, "Missing zero-write [DualBoot-Preflight] log line in BdsDxe.efi!"
         assert b"Preflight & GPT Detail (RO)" in raw, "Missing Page 1 tap-to-inspect Preflight & GPT Detail modal in BdsDxe.efi!"
+        assert b"Memory Map & LowDMA (RO)" in raw, "Missing Page 2 Memory Map & LowDMA (RO) modal in BdsDxe.efi!"
+        assert b"0xA75FF800 + UEFI MMAP" in raw, "Missing 2-page Preflight+MMAP modal subtitle in BdsDxe.efi!"
+        assert b"GetMemoryMap RO snapshot" in raw, "Missing Page 2 zero-write GetMemoryMap RO mode row in BdsDxe.efi!"
         assert b"GUARD  : RAMOOPS=0xE4A00000(RO)" in raw, "Missing static guard summary line in BdsDxe.efi!"
-        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], Page 1 detail modal, 3-page RO modal, Safe Android, FP_ARITH=0")
+        print(f"[PASS] Linked {args.bds_efi.name} verified: [DualBoot-v10], [DualBoot-Diag], [DualBoot-Preflight], 2-page Preflight+MMAP modal, 3-page RO modal, Safe Android, FP_ARITH=0")
 
     print("DUALBOOT_V10_HOST_TESTS_ALL_PASS")
     return 0
