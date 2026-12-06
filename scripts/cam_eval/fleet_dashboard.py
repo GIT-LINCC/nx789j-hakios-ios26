@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+"""NX789J Overnight Multi-Subsystem Fleet Health & Camera IQ Executive Dashboard.
+
+Strictly offline & read-only (zero device I/O, zero external CDN/JS/fonts).
+Aggregates ALL NX789J readonly subsystem verifier contracts:
+  - nx789j.cam.verify.v1        (Camera daemon, dcam stats, zero crashes/12780)
+  - nx789j.cam.series.v1        (Camera multi-frame anti-blackscreen & leak closure)
+  - nx789j.fan.verify.v1        (Cooling fan PWM/Tach/Thermal & zero-write idle)
+  - nx789j.baseband.verify.v1   (Baseband IPA/QMI/VoLTE/DSDS, zero-PII, zero-LUN5)
+  - nx789j.mpss.verify.v1       (MPSS SMEM/GLINK/RMTFS/TFTP/EFS health)
+  - nx789j.bb_userland.verify.v1(CommCenter / IPTelephony userland hooks)
+  - nx789j.usbnfc.verify.v1     (USB-C DRP / xHCI / NFC / RO charging thermal)
+  - nx789j.bio_gnss.verify.v1   (Goodix Bio / GNSS EKF health)
+  - nx789j.dualboot.verify.v1   (DualBoot v10 Slot-A / Direct-Android preflight)
+plus Camera IQ `wave_verdict.json`, `--trend`, `--triage`, `--exif-audit`,
+`--raw-audit`, and `--portrait` reports into:
+  - Single-file self-contained offline HTML5 dashboard (--html-out)
+  - Concise Markdown executive report (--md-out)
+  - Machine-readable summary JSON (--json-out, schema="nx789j.fleet.dashboard.v1")
+
+Modes:
+  --fleet-dir DIR [--html-out PATH] [--md-out PATH] [--json-out PATH] [--fail-on-regression]
+  --input FILE [--input FILE ...] [--html-out PATH] [--md-out PATH] [--json-out PATH]
+  --offline-fixture all
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import pathlib
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+THIS_DIR = pathlib.Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import eval_iq as iq  # noqa: E402
+import verify_cam_live as vcl  # noqa: E402
+
+FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
+
+SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
+    # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
+    "nx789j.cam.verify.v1": ("cam_live", "Camera Live Daemon & dcam", 0),
+    "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
+    "nx789j.fan.verify.v1": ("fan", "Cooling Fan PWM / Thermal", 0),
+    "nx789j.baseband.verify.v1": ("baseband", "Baseband IPA / QMI / VoLTE / DSDS", 0),
+    "nx789j.mpss.verify.v1": ("mpss", "MPSS SMEM / GLINK / RMTFS / EFS", 0),
+    "nx789j.bb_userland.verify.v1": ("bb_userland", "CommCenter / IPTelephony Userland", 1),
+    "nx789j.usbnfc.verify.v1": ("usbnfc", "USB-C DRP / xHCI / NFC / Thermal Chg", 1),
+    "nx789j.bio_gnss.verify.v1": ("bio_gnss", "Goodix Bio / GNSS EKF", 1),
+    "nx789j.dualboot.verify.v1": ("dualboot", "DualBoot v10 Slot-A Preflight", 0),
+}
+
+
+def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
+    """Build a concise one-line telemetry highlight specific to each subsystem contract."""
+    if schema == "nx789j.cam.verify.v1":
+        st = (obj.get("parsed") or {}).get("stats") or {}
+        pg = (obj.get("parsed") or {}).get("ping") or {}
+        cr = (obj.get("parsed") or {}).get("crashes") or []
+        return (
+            f"profile={obj.get('profile', 'any')}, frames={st.get('live_frames', '-')}, "
+            f"f3a={pg.get('f3a', '-')}, live_err={st.get('live_err', '-')}, crashes={len(cr)}"
+        )
+    if schema == "nx789j.cam.series.v1":
+        return (
+            f"mode={obj.get('series_mode', obj.get('mode', '-'))}, samples={obj.get('sample_count', '-')}, "
+            f"delta_frames={obj.get('live_frames_delta', '-')}"
+        )
+    if schema == "nx789j.fan.verify.v1":
+        tel = obj.get("telemetry") or {}
+        if tel:
+            soc_s = f"{tel['soc_dc'] / 10.0:.1f}C" if tel.get("soc_dc") is not None else "N/A"
+            return (
+                f"mode={tel.get('mode')}, duty={tel.get('duty')}%, rpm={tel.get('rpm')}, "
+                f"soc={soc_s}, batt={tel.get('batt_soc')}%, advice={tel.get('advice')}"
+            )
+        return f"mode={obj.get('mode', obj.get('profile', '-'))}"
+    if schema == "nx789j.baseband.verify.v1":
+        ipa = obj.get("ipa") or {}
+        gsi = ipa.get("gsi_irq") or {}
+        w8 = ipa.get("w8") or {}
+        core = ipa.get("core") or {}
+        return (
+            f"profile={obj.get('profile', '-')}, ipa_state={core.get('state', '-')}, "
+            f"pdp1_gap={gsi.get('pdp1_gap_max_ms', '-')}ms, ul_batch={w8.get('ul_max_batch', '-')}, "
+            f"zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
+        )
+    if schema == "nx789j.mpss.verify.v1":
+        return f"profile={obj.get('profile', '-')}, zero_pii={obj.get('zero_pii_ok', True)}, lun5={obj.get('lun5_touched', False)}"
+    if schema == "nx789j.dualboot.verify.v1":
+        return f"profile={obj.get('profile', '-')}, boot_b_intact={obj.get('boot_b_intact', True)}"
+    if schema == "nx789j.usbnfc.verify.v1":
+        return f"profile={obj.get('profile', '-')}, pmic_writes={obj.get('pmic_writes', 0)}"
+    return f"profile={obj.get('profile', obj.get('mode', '-'))}"
+
+
+def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Optional[Dict[str, Any]]:
+    """Normalize any `nx789j.*.verify.v*` or `nx789j.cam.series.v1` JSON into a common row."""
+    schema = str(obj.get("schema") or "")
+    if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema)):
+        return None
+    if schema == FLEET_SCHEMA:
+        return None
+
+    if schema in SUBSYSTEM_META:
+        sub_key, display, crit = SUBSYSTEM_META[schema]
+    else:
+        parts = schema.split(".")
+        sub_key = parts[1] if len(parts) >= 2 else "unknown"
+        display = f"Subsystem ({sub_key})"
+        crit = 1
+
+    # Unwrap multi-fixture wrapper (e.g. verify_baseband_live --offline-fixture all -> results[])
+    raw_status = str(obj.get("verdict") or obj.get("status") or "").upper()
+    if not raw_status and "overall_pass" in obj:
+        raw_status = "PASS" if obj["overall_pass"] else "FAIL"
+    if raw_status in ("OK", "PASS", "CLEAN"):
+        status = "PASS"
+    elif raw_status in ("WARN", "WARNING", "DEGRADED"):
+        status = "WARN"
+    else:
+        status = "FAIL"
+
+    failures: List[str] = []
+    for k in ("failures", "errors"):
+        vals = obj.get(k)
+        if isinstance(vals, list):
+            failures.extend(str(x) for x in vals if x)
+    # Also mine failed items from `checks` if failures list was absent (e.g. fan verifier)
+    if not failures and isinstance(obj.get("checks"), list):
+        for c in obj["checks"]:
+            if not isinstance(c, dict):
+                continue
+            ok = c.get("pass") if "pass" in c else c.get("ok", True)
+            if not ok:
+                failures.append(f"{c.get('name', 'check')}: {c.get('detail', '')}")
+
+    warnings: List[str] = []
+    if isinstance(obj.get("warnings"), list):
+        warnings.extend(str(x) for x in obj["warnings"] if x)
+
+    if status == "PASS" and warnings:
+        status = "WARN"
+
+    # Count checks cleanly across all contract shapes
+    c_pass = obj.get("checks_passed")
+    c_fail = obj.get("checks_failed")
+    if c_pass is None or c_fail is None:
+        if isinstance(obj.get("checks"), list):
+            c_pass = sum(1 for c in obj["checks"] if (c.get("pass") if "pass" in c else c.get("ok", False)))
+            c_fail = len(obj["checks"]) - c_pass
+        elif isinstance(obj.get("results"), list) and "matched" in obj:
+            c_pass = int(obj.get("matched") or 0)
+            c_fail = max(0, int(obj.get("total") or len(obj["results"])) - c_pass)
+        else:
+            c_pass = 1 if status in ("PASS", "WARN") and not failures else 0
+            c_fail = len(failures)
+
+    # Hard safety invariant audit across every verifier
+    safety_breaches: List[str] = []
+    if obj.get("readonly") is False:
+        safety_breaches.append("NON_READONLY_VERIFIER")
+    if obj.get("lun5_touched") is True:
+        safety_breaches.append("LUN5_WRITE_VIOLATION")
+    if obj.get("zero_pii_ok") is False:
+        safety_breaches.append("PII_LEAK_DETECTED")
+    if obj.get("boot_b_intact") is False:
+        safety_breaches.append("SLOT_B_MUTATION_VIOLATION")
+    if safety_breaches:
+        status = "FAIL"
+        failures = safety_breaches + failures
+
+    return {
+        "key": sub_key,
+        "name": display,
+        "schema": schema,
+        "status": status,
+        "criticality": crit,
+        "readonly": bool(obj.get("readonly", True)),
+        "safety_breaches": safety_breaches,
+        "checks_passed": int(c_pass),
+        "checks_failed": int(c_fail),
+        "failures": failures,
+        "warnings": warnings,
+        "highlight": _extract_highlight(schema, obj),
+        "source": source,
+    }
+
+
+def build_fleet_summary(
+    inputs: Sequence[Tuple[str, Dict[str, Any]]],
+    log_text: Optional[str] = None,
+    scene_filter: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Aggregate all subsystem contracts & camera IQ reports into a unified fleet summary."""
+    subsystems_by_key: Dict[str, Dict[str, Any]] = {}
+    cam_inputs: List[Tuple[str, Dict[str, Any]]] = []
+
+    for tag, obj in inputs:
+        if not isinstance(obj, dict):
+            continue
+        norm = normalize_subsystem_verdict(obj, source=tag)
+        if norm is not None:
+            subsystems_by_key[norm["key"]] = norm
+            if norm["schema"] in ("nx789j.cam.verify.v1", "nx789j.cam.series.v1"):
+                cam_inputs.append((tag, obj))
+        else:
+            cam_inputs.append((tag, obj))
+
+    order_keys = [v[0] for v in SUBSYSTEM_META.values()]
+    subsystems = sorted(
+        subsystems_by_key.values(),
+        key=lambda r: (order_keys.index(r["key"]) if r["key"] in order_keys else 999, r["key"]),
+    )
+
+    cam_bundle = iq.build_dashboard_bundle(cam_inputs, log_text=log_text, scene_filter=scene_filter) if cam_inputs else None
+
+    # Build unified prioritized action items across all subsystems + camera triage
+    actions: List[Dict[str, Any]] = []
+    for sub in subsystems:
+        if sub["safety_breaches"]:
+            actions.append({
+                "severity": "P0_CRITICAL",
+                "domain": sub["name"],
+                "code": ",".join(sub["safety_breaches"]),
+                "detail": f"HARD SAFETY BREACH in {sub['schema']}: {sub['safety_breaches']} ({sub['source']})",
+            })
+        if sub["status"] == "FAIL" and not sub["safety_breaches"]:
+            sev = "P0_CRITICAL" if sub["criticality"] == 0 else "P1_HIGH"
+            detail = "; ".join(sub["failures"][:3]) if sub["failures"] else f"{sub['checks_failed']} check(s) failed"
+            actions.append({
+                "severity": sev,
+                "domain": sub["name"],
+                "code": f"{sub['key'].upper()}_CONTRACT_FAIL",
+                "detail": detail,
+            })
+        elif sub["status"] == "WARN":
+            detail = "; ".join(sub["warnings"][:3]) if sub["warnings"] else "Degraded/warning state reported"
+            actions.append({
+                "severity": "P2_MEDIUM",
+                "domain": sub["name"],
+                "code": f"{sub['key'].upper()}_WARN",
+                "detail": detail,
+            })
+
+    if cam_bundle is not None:
+        tr = cam_bundle.get("triage") or {}
+        for s in tr.get("suspects", []):
+            actions.append({
+                "severity": str(s.get("severity") or "P2_MEDIUM"),
+                "domain": f"Camera IQ ({s.get('pipeline_stage', 'ISP')})",
+                "code": str(s.get("defect_code") or "CAM_DEFECT"),
+                "detail": f"{s.get('evidence', '')} -> {s.get('remediation', '')}",
+            })
+        for hr in cam_bundle.get("hold_reasons", []):
+            if hr.startswith(("LIVE_CAM_VERIFY_FAIL", "TRIAGE_BLOCKERS")):
+                continue
+            actions.append({
+                "severity": "P1_HIGH",
+                "domain": "Camera Wave Gate",
+                "code": hr.split("(")[0],
+                "detail": hr,
+            })
+
+    sev_ord = {"P0_CRITICAL": 0, "P1_HIGH": 1, "P2_MEDIUM": 2}
+    actions.sort(key=lambda a: (sev_ord.get(a["severity"], 9), a["domain"], a["code"]))
+
+    pass_cnt = sum(1 for s in subsystems if s["status"] == "PASS")
+    warn_cnt = sum(1 for s in subsystems if s["status"] == "WARN")
+    fail_cnt = sum(1 for s in subsystems if s["status"] == "FAIL")
+    p01_cnt = sum(1 for a in actions if a["severity"] in ("P0_CRITICAL", "P1_HIGH"))
+    safety_ok = all(not s["safety_breaches"] for s in subsystems)
+
+    if fail_cnt > 0 or p01_cnt > 0 or not safety_ok:
+        fleet_status = "FAIL"
+    elif warn_cnt > 0 or len(actions) > 0:
+        fleet_status = "WARN"
+    else:
+        fleet_status = "PASS"
+
+    return {
+        "schema": FLEET_SCHEMA,
+        "readonly": True,
+        "verdict": fleet_status,
+        "overall_pass": fleet_status != "FAIL",
+        "safety_invariants_ok": safety_ok,
+        "counts": {
+            "subsystems_total": len(subsystems),
+            "subsystems_pass": pass_cnt,
+            "subsystems_warn": warn_cnt,
+            "subsystems_fail": fail_cnt,
+            "p0_critical": sum(1 for a in actions if a["severity"] == "P0_CRITICAL"),
+            "p1_high": sum(1 for a in actions if a["severity"] == "P1_HIGH"),
+            "p2_medium": sum(1 for a in actions if a["severity"] == "P2_MEDIUM"),
+        },
+        "subsystems": subsystems,
+        "action_items": actions,
+        "camera_dashboard": cam_bundle,
+    }
+
+
+def render_fleet_markdown(fleet: Dict[str, Any], title: str = "NX789J Overnight Master Fleet Report") -> str:
+    """Render concise Markdown executive summary for morning review or swarm board."""
+    c = fleet["counts"]
+    banner = (
+        "**PASS (ALL SYSTEMS GO)**"
+        if fleet["verdict"] == "PASS"
+        else ("**WARN (REVIEW RECOMMENDED)**" if fleet["verdict"] == "WARN" else f"**FAIL (HOLD: {c['p0_critical']} P0, {c['p1_high']} P1)**")
+    )
+    lines = [
+        f"# {title}",
+        f"- **Fleet Verdict**: {banner} | Subsystems: `{c['subsystems_pass']} PASS / {c['subsystems_warn']} WARN / {c['subsystems_fail']} FAIL` | Safety Invariants (RO/Zero-PII/Zero-LUN5/Slot-B): `{'OK' if fleet['safety_invariants_ok'] else 'BREACH'}`",
+        "",
+        "## Subsystem Health Matrix",
+        "| Subsystem | Status | Checks (Pass/Fail) | Schema | Key Telemetry | Top Issue |",
+        "| --- | :---: | :---: | --- | --- | --- |",
+    ]
+    for s in fleet["subsystems"]:
+        top_issue = (s["failures"][0] if s["failures"] else (s["warnings"][0] if s["warnings"] else "none"))
+        lines.append(
+            f"| {s['name']} | **{s['status']}** | {s['checks_passed']}/{s['checks_failed']} "
+            f"| `{s['schema']}` | {s['highlight']} | {top_issue} |"
+        )
+    if not fleet["subsystems"]:
+        lines.append("| (none loaded) | - | 0/0 | - | - | - |")
+
+    lines.extend([
+        "",
+        "## Prioritized Action Items",
+        "| # | Sev | Domain | Code | Detail |",
+        "| ---: | :---: | --- | --- | --- |",
+    ])
+    for i, a in enumerate(fleet["action_items"], 1):
+        lines.append(f"| {i} | **{a['severity']}** | {a['domain']} | `{a['code']}` | {a['detail']} |")
+    if not fleet["action_items"]:
+        lines.append("| - | **OK** | Fleet | `NONE` | All inspected subsystems and camera IQ gates nominal |")
+
+    cb = fleet.get("camera_dashboard")
+    if isinstance(cb, dict):
+        led = cb.get("ledger") or {}
+        if led.get("rows"):
+            lines.extend(["", "## Camera IQ Trend Summary", iq.format_trend_markdown(led)])
+    return "\n".join(lines) + "\n"
+
+
+def render_fleet_html(fleet: Dict[str, Any], title: str = "NX789J Overnight Master Fleet Dashboard") -> str:
+    """Render single-file zero-CDN offline HTML5 executive fleet & camera IQ dashboard."""
+    esc = html.escape
+    c = fleet["counts"]
+    v = fleet["verdict"]
+    b_cls = "badge-pass" if v == "PASS" else ("badge-warn" if v == "WARN" else "badge-fail")
+    b_txt = (
+        "ALL SYSTEMS GO — READY TO PROMOTE"
+        if v == "PASS"
+        else ("WARNINGS PRESENT — REVIEW BEFORE PROMOTE" if v == "WARN" else f"HOLD — {c['p0_critical']} P0 / {c['p1_high']} P1 BLOCKER(S)")
+    )
+
+    cb = fleet.get("camera_dashboard") or {}
+    led = cb.get("ledger") or {}
+    best_par = led.get("best_parity_10")
+    best_kpi = f"{best_par:.2f}/10" if best_par is not None else "N/A"
+    best_wave = str(led.get("best_wave") or "-")
+
+    # 1. Subsystem matrix rows
+    sub_rows = []
+    for s in fleet["subsystems"]:
+        st = s["status"]
+        pcls = "pill-ok" if st == "PASS" else ("pill-p1" if st == "WARN" else "pill-p0")
+        top_i = s["failures"][0] if s["failures"] else (s["warnings"][0] if s["warnings"] else "none")
+        ro_badge = "<span class='pill pill-ok'>RO</span>" if (s["readonly"] and not s["safety_breaches"]) else "<span class='pill pill-p0'>BREACH</span>"
+        sub_rows.append(
+            f"<tr><td><b>{esc(s['name'])}</b><br/><code>{esc(s['schema'])}</code></td>"
+            f"<td><span class='pill {pcls}'>{esc(st)}</span></td>"
+            f"<td>{ro_badge}</td>"
+            f"<td>{s['checks_passed']} / {s['checks_failed']}</td>"
+            f"<td>{esc(s['highlight'])}</td>"
+            f"<td>{esc(top_i)}</td></tr>"
+        )
+    if not sub_rows:
+        sub_rows.append("<tr><td colspan='6' class='empty-note'>No subsystem verdict JSON files discovered.</td></tr>")
+
+    # 2. Action items rows
+    act_rows = []
+    for i, a in enumerate(fleet["action_items"], 1):
+        sev = a["severity"]
+        scls = "pill-p0" if sev == "P0_CRITICAL" else ("pill-p1" if sev == "P1_HIGH" else "pill-p2")
+        act_rows.append(
+            f"<tr><td>{i}</td><td><span class='pill {scls}'>{esc(sev)}</span></td>"
+            f"<td>{esc(a['domain'])}</td><td><code>{esc(a['code'])}</code></td><td>{esc(a['detail'])}</td></tr>"
+        )
+    if not act_rows:
+        act_rows.append("<tr><td colspan='5' class='ok-row'>0 blockers and 0 warnings across all subsystems &amp; camera IQ gates.</td></tr>")
+
+    # 3. Camera IQ Trend SVG + Subscore bars (if camera data present)
+    cam_section = ""
+    if led.get("rows") or cb.get("latest_subscores"):
+        svg = iq._svg_trend_chart(led.get("rows") or [])
+        bars_html = ""
+        subs = cb.get("latest_subscores") or {}
+        if isinstance(subs, dict) and subs:
+            b_items = []
+            for key, lbl in (
+                ("exposure", "Exposure Parity"),
+                ("dynamic_range", "Dynamic Range"),
+                ("color_wb", "Color & Shadow WB"),
+                ("sharpness", "Sharpness MTF50"),
+                ("noise", "Noise Control"),
+                ("ghosting", "Ghosting"),
+            ):
+                if key not in subs:
+                    continue
+                val = float(subs[key])
+                col = "#22c55e" if val >= 8.5 else ("#f59e0b" if val >= 6.5 else "#ef4444")
+                b_items.append(
+                    f"<div class='bar-row'><span class='bar-lbl'>{esc(lbl)}</span>"
+                    f"<div class='bar-track'><div class='bar-fill' style='width:{max(0.0, min(100.0, val * 10.0)):.1f}%;background:{col};'></div></div>"
+                    f"<span class='bar-val'>{val:.2f}/10</span></div>"
+                )
+            if b_items:
+                bars_html = "<h3>Latest 1x Objective Subscores</h3>" + "\n".join(b_items)
+        cam_section = f"<section class='card'><h2>Camera IQ Multi-Wave Trend &amp; Parity</h2>{svg}{bars_html}</section>"
+
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;line-height:1.45;}"
+        ".wrap{max-width:1240px;margin:0 auto;}header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px;}"
+        "h1{margin:0;font-size:1.55rem;color:#f8fafc;}h2{margin:0 0 12px 0;font-size:1.05rem;color:#38bdf8;}h3{margin:14px 0 8px 0;font-size:0.92rem;color:#cbd5e1;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-warn{background:#78350f;color:#fde68a;border:1px solid #f59e0b;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;font-size:0.84rem;}"
+        ".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:12px;margin-bottom:18px;}"
+        ".kpi{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:14px;}.kpi-lbl{font-size:0.75rem;color:#94a3b8;text-transform:uppercase;}"
+        ".kpi-val{font-size:1.35rem;font-weight:700;margin-top:4px;color:#f8fafc;}.kpi-sub{font-size:0.78rem;color:#94a3b8;margin-top:2px;}"
+        ".kpi-ok .kpi-val{color:#4ade80;}.kpi-warn .kpi-val{color:#fbbf24;}.kpi-bad .kpi-val{color:#f87171;}"
+        ".card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;margin-bottom:16px;}"
+        ".tbl-wrap{overflow-x:auto;}table{width:100%;border-collapse:collapse;font-size:0.84rem;}"
+        "th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #334155;vertical-align:top;}th{color:#94a3b8;font-weight:600;background:#162033;}"
+        "code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:0.82em;color:#cbd5e1;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-p0{background:#7f1d1d;color:#fecaca;}.pill-p1{background:#78350f;color:#fde68a;}.pill-p2{background:#1e3a5f;color:#bae6fd;}"
+        ".bar-row{display:flex;align-items:center;gap:10px;margin:7px 0;}.bar-lbl{width:170px;font-size:0.84rem;color:#cbd5e1;}"
+        ".bar-track{flex:1;height:10px;background:#0f172a;border-radius:6px;overflow:hidden;}.bar-fill{height:100%;border-radius:6px;}"
+        ".bar-val{width:64px;text-align:right;font-size:0.84rem;font-weight:600;}.ok-row{color:#86efac;text-align:center;padding:12px;}"
+        ".empty-note{color:#94a3b8;font-size:0.86rem;padding:10px;text-align:center;}footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:20px;}"
+    )
+
+    sub_cls = "kpi-ok" if c["subsystems_fail"] == 0 and c["subsystems_warn"] == 0 else ("kpi-bad" if c["subsystems_fail"] > 0 else "kpi-warn")
+    saf_cls = "kpi-ok" if fleet["safety_invariants_ok"] else "kpi-bad"
+    blk_cls = "kpi-ok" if (c["p0_critical"] + c["p1_high"]) == 0 else "kpi-bad"
+
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div class=\"kpi-sub\">Schema: <code>{FLEET_SCHEMA}</code> | Zero-CDN Self-Contained Offline Executive Report</div></div>"
+        f"<div class=\"{b_cls}\">{esc(b_txt)}</div></header>\n"
+        "<div class=\"kpis\">"
+        f"<div class=\"kpi {sub_cls}\"><div class=\"kpi-lbl\">Subsystems Passing</div><div class=\"kpi-val\">{c['subsystems_pass']} / {c['subsystems_total']}</div><div class=\"kpi-sub\">{c['subsystems_warn']} warn, {c['subsystems_fail']} fail</div></div>"
+        f"<div class=\"kpi\"><div class=\"kpi-lbl\">Camera Best ObjParity</div><div class=\"kpi-val\">{esc(best_kpi)}</div><div class=\"kpi-sub\">Wave: {esc(best_wave)}</div></div>"
+        f"<div class=\"kpi {saf_cls}\"><div class=\"kpi-lbl\">Safety Invariants</div><div class=\"kpi-val\">{'100% INTACT' if fleet['safety_invariants_ok'] else 'BREACH'}</div><div class=\"kpi-sub\">RO / Zero-PII / Zero-LUN5 / Slot-B</div></div>"
+        f"<div class=\"kpi {blk_cls}\"><div class=\"kpi-lbl\">P0 / P1 Blockers</div><div class=\"kpi-val\">{c['p0_critical']} P0 · {c['p1_high']} P1</div><div class=\"kpi-sub\">{c['p2_medium']} P2 warning/advisory</div></div>"
+        "</div>\n"
+        "<section class=\"card\"><h2>Subsystem Pass / Warn / Fail Matrix</h2><div class=\"tbl-wrap\"><table>"
+        "<thead><tr><th>Subsystem &amp; Contract</th><th>Status</th><th>Safety</th><th>Checks (P/F)</th><th>Key Telemetry</th><th>Top Issue</th></tr></thead>"
+        "<tbody>" + "\n".join(sub_rows) + "</tbody></table></div></section>\n"
+        "<section class=\"card\"><h2>Top Prioritized Action Items</h2><div class=\"tbl-wrap\"><table>"
+        "<thead><tr><th>#</th><th>Severity</th><th>Domain</th><th>Code</th><th>Evidence &amp; Action</th></tr></thead>"
+        "<tbody>" + "\n".join(act_rows) + "</tbody></table></div></section>\n"
+        + cam_section + "\n"
+        + "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py (zero external assets).</footer>\n"
+        + "</div></body>\n</html>\n"
+    )
+
+
+def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively discover NX789J verifier contracts & camera wave reports inside a directory."""
+    found: List[Tuple[str, Dict[str, Any]]] = []
+    for fp in sorted(fleet_dir.rglob("*.json")):
+        if not fp.is_file() or fp.name.endswith("_SEALED_KEY.json"):
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        schema = str(obj.get("schema") or "")
+        mode = str(obj.get("mode") or "")
+        is_contract = schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema) and schema != FLEET_SCHEMA
+        is_cam = (
+            ("wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj))
+            or mode in ("trend", "triage", "multicam", "video", "portrait", "raw_audit", "exif_audit")
+            or ("scenes" in obj and "samples" not in obj and isinstance(obj.get("scenes"), list))
+        )
+        if is_contract or is_cam:
+            tag = fp.parent.name if fp.name == "wave_verdict.json" else fp.stem
+            found.append((tag, obj))
+    return found
+
+
+def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
+    """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
+    cam_live = vcl.run_offline_suite("post-capture")
+    cam_series = vcl.verify_camera_series(
+        [vcl._make_series_snapshot(live_on=1, live_frames=100 + 30 * k, s0=100 + 30 * k, f3a=96 + 29 * k) for k in range(3)],
+        expect_mode="streaming",
+    )
+    fan_ok = {
+        "schema": "nx789j.fan.verify.v1", "verdict": "PASS", "readonly": True, "profile": "boot-idle",
+        "checks_passed": 16, "checks_failed": 0,
+        "telemetry": {"mode": "off", "duty": 0, "rpm": 0, "soc_dc": 410, "batt_soc": 82, "advice": "healthy"},
+    }
+    bb_ok = {
+        "schema": "nx789j.baseband.verify.v1", "status": "PASS", "readonly": True, "lun5_touched": False,
+        "zero_pii_ok": True, "profile": "healthy-dual-sim", "errors": [], "warnings": [],
+        "ipa": {"core": {"state": 4}, "gsi_irq": {"pdp1_gap_max_ms": 18}, "w8": {"ul_max_batch": 8}},
+    }
+    mpss_ok = {"schema": "nx789j.mpss.verify.v1", "verdict": "PASS", "readonly": True, "lun5_touched": False, "zero_pii_ok": True, "profile": "steady", "checks_passed": 12, "checks_failed": 0}
+    bb_ul_ok = {"schema": "nx789j.bb_userland.verify.v1", "verdict": "PASS", "readonly": True, "profile": "steady", "checks_passed": 9, "checks_failed": 0}
+    usbnfc_ok = {"schema": "nx789j.usbnfc.verify.v1", "verdict": "PASS", "readonly": True, "pmic_writes": 0, "profile": "device-idle", "checks_passed": 11, "checks_failed": 0}
+    bio_ok = {"schema": "nx789j.bio_gnss.verify.v1", "verdict": "PASS", "readonly": True, "profile": "steady", "checks_passed": 10, "checks_failed": 0}
+    db_ok = {"schema": "nx789j.dualboot.verify.v1", "verdict": "PASS", "readonly": True, "boot_b_intact": True, "profile": "slot-a-armed", "checks_passed": 14, "checks_failed": 0}
+
+    w1 = {
+        "wave_name": "v58-wave5", "overall_pass": True,
+        "eval_1x": {
+            "name": "night_1x", "reference": "Stock",
+            "samples": [
+                {"label": "Stock", "parity_score_10": 10.0, "mtf50_center": 0.48},
+                {"label": "v58-wave5", "delta_ev_lin_mean": -0.18, "shadow_cast_norm": 1.6, "mtf50_center": 0.41, "noise_sigma_y": 1.1, "parity_score_10": 9.10},
+            ],
+        },
+    }
+    w2 = {
+        "wave_name": "v58-wave6a", "overall_pass": True,
+        "eval_1x": {
+            "name": "night_1x", "reference": "Stock",
+            "samples": [
+                {"label": "Stock", "parity_score_10": 10.0, "mtf50_center": 0.48},
+                {
+                    "label": "v58-wave6a", "delta_ev_lin_mean": -0.06, "shadow_cast_norm": 1.1,
+                    "mtf50_center": 0.44, "noise_sigma_y": 0.95, "parity_score_10": 9.48,
+                    "subscores": {"exposure": 9.7, "dynamic_range": 9.5, "color_wb": 9.3, "sharpness": 9.1, "noise": 9.8, "ghosting": 9.9},
+                },
+            ],
+        },
+    }
+
+    green = [
+        ("cam_live", cam_live), ("cam_series", cam_series), ("fan", fan_ok),
+        ("baseband", bb_ok), ("mpss", mpss_ok), ("bb_userland", bb_ul_ok),
+        ("usbnfc", usbnfc_ok), ("bio_gnss", bio_ok), ("dualboot", db_ok),
+        ("v58-wave5", w1), ("v58-wave6a", w2),
+    ]
+
+    # Mixed degraded fleet: baseband FAIL (P0), fan WARN (P2), camera underexposure (P1) + XSS string
+    bb_fail = dict(bb_ok, status="FAIL", errors=["pdp1_gaps_gt60ms=3 (>0) <script>bad()</script>"])
+    fan_warn = dict(fan_ok, verdict="WARN", warnings=["low_batt_cap active at 14%"])
+    w_bad = {
+        "wave_name": "v58-bad", "overall_pass": False, "gate_failures": ["REGRESSION_DIFF_FAIL(1 failed)"],
+        "eval_1x": {
+            "name": "night_1x", "reference": "Stock",
+            "samples": [
+                {"label": "Stock", "parity_score_10": 10.0, "mtf50_center": 0.48},
+                {"label": "v58-bad", "delta_ev_lin_mean": -1.10, "shadow_crush_pct": 3.5, "mtf50_center": 0.42, "parity_score_10": 7.80},
+            ],
+        },
+    }
+    degraded = [("cam_live", cam_live), ("fan", fan_warn), ("baseband", bb_fail), ("v58-bad", w_bad)]
+
+    # Hard safety breach fixture: LUN5 write violation + PII leak
+    bb_breach = dict(bb_ok, status="PASS", lun5_touched=True, zero_pii_ok=False)
+    breach = [("baseband", bb_breach)]
+    return green, degraded, breach
+
+
+def run_offline_fleet_suite() -> Dict[str, Any]:
+    """Deterministic CI suite testing green 9-subsystem fleet, degraded triage, XSS escape & safety breach."""
+    green_in, deg_in, breach_in = _make_offline_fleet_fixtures()
+    checks: Dict[str, str] = {}
+    ok = True
+
+    f_green = build_fleet_summary(green_in)
+    h_green = render_fleet_html(f_green)
+    m_green = render_fleet_markdown(f_green)
+    g_ok = (
+        f_green["verdict"] == "PASS"
+        and f_green["counts"]["subsystems_total"] == 9
+        and f_green["counts"]["subsystems_pass"] == 9
+        and f_green["safety_invariants_ok"] is True
+        and h_green.startswith("<!DOCTYPE html>")
+        and "\r" not in h_green
+        and "<svg " in h_green
+        and "http://" not in h_green
+        and "https://" not in h_green
+        and "ALL SYSTEMS GO" in m_green
+    )
+    checks["green_9_subsystem_fleet"] = "PASS" if g_ok else "FAIL"
+    ok = ok and g_ok
+
+    f_deg = build_fleet_summary(deg_in)
+    h_deg = render_fleet_html(f_deg)
+    sevs = [a["severity"] for a in f_deg["action_items"]]
+    d_ok = (
+        f_deg["verdict"] == "FAIL"
+        and f_deg["counts"]["p0_critical"] >= 1
+        and f_deg["counts"]["p1_high"] >= 1
+        and f_deg["counts"]["p2_medium"] >= 1
+        and sevs[0] == "P0_CRITICAL"
+        and "<script>bad()</script>" not in h_deg
+        and "&lt;script&gt;bad()&lt;/script&gt;" in h_deg
+    )
+    checks["degraded_ranking_and_xss_escape"] = "PASS" if d_ok else "FAIL"
+    ok = ok and d_ok
+
+    f_br = build_fleet_summary(breach_in)
+    br_ok = (
+        f_br["verdict"] == "FAIL"
+        and f_br["safety_invariants_ok"] is False
+        and any("LUN5_WRITE_VIOLATION" in a["code"] and a["severity"] == "P0_CRITICAL" for a in f_br["action_items"])
+    )
+    checks["safety_breach_p0_guard"] = "PASS" if br_ok else "FAIL"
+    ok = ok and br_ok
+
+    return {
+        "schema": FLEET_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture-all",
+        "verdict": "PASS" if ok else "FAIL",
+        "checks_passed": sum(1 for v in checks.values() if v == "PASS"),
+        "checks_failed": sum(1 for v in checks.values() if v != "PASS"),
+        "checks": checks,
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="NX789J multi-subsystem overnight fleet health & camera IQ offline dashboard aggregator"
+    )
+    ap.add_argument("--offline-fixture", choices=("all",), help="Run deterministic offline fleet CI fixture suite")
+    ap.add_argument("--fleet-dir", type=pathlib.Path, help="Directory to scan recursively for verifier & wave JSONs")
+    ap.add_argument("--input", action="append", type=pathlib.Path, default=[], help="Explicit JSON report path (repeatable)")
+    ap.add_argument("--triage-log", type=pathlib.Path, help="Optional camera log for correlated triage")
+    ap.add_argument("--scene", default=None, help="Optional scene filter for camera trend chart")
+    ap.add_argument("--title", default="NX789J Overnight Master Fleet Dashboard", help="Dashboard title")
+    ap.add_argument("--html-out", type=pathlib.Path, help="Write single-file offline HTML5 fleet dashboard")
+    ap.add_argument("--md-out", type=pathlib.Path, help="Write Markdown executive summary")
+    ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
+    ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if fleet verdict is FAIL")
+    args = ap.parse_args(argv)
+
+    if args.offline_fixture:
+        res = run_offline_fleet_suite()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["verdict"] == "PASS" else 1
+
+    inputs: List[Tuple[str, Dict[str, Any]]] = []
+    if args.fleet_dir:
+        inputs.extend(discover_fleet_inputs(args.fleet_dir))
+    for fp in args.input:
+        inputs.append((fp.stem, json.loads(fp.read_text(encoding="utf-8"))))
+    if not inputs:
+        ap.error("Specify --offline-fixture all, --fleet-dir DIR, or at least one --input PATH")
+
+    log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
+    fleet = build_fleet_summary(inputs, log_text=log_txt, scene_filter=args.scene)
+    md = render_fleet_markdown(fleet, title=args.title)
+    print(md)
+
+    if args.md_out:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(md, encoding="utf-8", newline="\n")
+    if args.html_out:
+        html_doc = render_fleet_html(fleet, title=args.title)
+        args.html_out.parent.mkdir(parents=True, exist_ok=True)
+        args.html_out.write_text(html_doc, encoding="utf-8", newline="\n")
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(fleet, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if args.fail_on_regression and not fleet["overall_pass"]:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

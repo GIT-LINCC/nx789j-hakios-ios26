@@ -73,7 +73,13 @@ def _make_slanted_edge_scene(h: int = 384, w: int = 384, blur_sigma: float = 0.8
 
 class TestEvalIQ(unittest.TestCase):
     def test_01_lf_line_endings(self) -> None:
-        for p in [THIS_DIR / "eval_iq.py", THIS_DIR / "test_eval_iq_host.py", THIS_DIR / "wave_pipeline.py", THIS_DIR / "verify_cam_live.py"]:
+        for p in [
+            THIS_DIR / "eval_iq.py",
+            THIS_DIR / "test_eval_iq_host.py",
+            THIS_DIR / "wave_pipeline.py",
+            THIS_DIR / "verify_cam_live.py",
+            THIS_DIR / "fleet_dashboard.py",
+        ]:
             raw = p.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF detected in {p.name}")
 
@@ -1810,6 +1816,168 @@ class TestEvalIQ(unittest.TestCase):
             )
             self.assertEqual(r_d.returncode, 0, r_d.stdout + r_d.stderr)
             self.assertIn("EXIF &amp; Display P3 Color-Profile Audit", out_h.read_text(encoding="utf-8"))
+
+    def test_37_fleet_dashboard_offline_fixture_and_normalizer_contracts(self) -> None:
+        import fleet_dashboard as fd
+
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["schema"], "nx789j.fleet.dashboard.v1")
+        self.assertTrue(obj["readonly"])
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(obj["checks_failed"], 0)
+
+        # Heterogeneous real schema normalization
+        bb_warn = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.baseband.verify.v1", "status": "PASS", "readonly": True,
+            "lun5_touched": False, "zero_pii_ok": True, "errors": [], "warnings": ["high_temp_warn"],
+        })
+        self.assertEqual(bb_warn["status"], "WARN")
+
+        fan_fail = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.fan.verify.v1", "verdict": "FAIL", "readonly": True,
+            "checks": [{"name": "stall_check", "ok": False, "detail": "rotor stalled"}],
+        })
+        self.assertEqual(fan_fail["status"], "FAIL")
+        self.assertTrue(any("rotor stalled" in f for f in fan_fail["failures"]))
+
+        db_breach = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.dualboot.verify.v1", "verdict": "PASS", "readonly": True, "boot_b_intact": False,
+        })
+        self.assertEqual(db_breach["status"], "FAIL")
+        self.assertIn("SLOT_B_MUTATION_VIOLATION", db_breach["safety_breaches"])
+
+        fut = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.audio.verify.v1", "overall_pass": True, "readonly": True,
+        })
+        self.assertEqual(fut["key"], "audio")
+        self.assertEqual(fut["status"], "PASS")
+
+    def test_38_fleet_dashboard_dir_discovery_and_sealed_key_ignore(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        with tempfile.TemporaryDirectory(prefix="test_fleet_dir_") as td:
+            tdp = pathlib.Path(td)
+            fdir = tdp / "overnight"
+            fdir.mkdir()
+            for idx, (tag, payload) in enumerate(green_in):
+                sub = fdir / f"{idx:02d}_{tag}"
+                sub.mkdir()
+                fname = "wave_verdict.json" if "wave_name" in payload else f"{tag}.json"
+                (sub / fname).write_text(json.dumps(payload), encoding="utf-8")
+            # Decoy sealed blind key must NEVER be ingested or leaked
+            (fdir / "blind_audit_SEALED_KEY.json").write_text(json.dumps({"secret": "DO_NOT_LEAK_KEY"}), encoding="utf-8")
+
+            h_out = tdp / "fleet.html"
+            m_out = tdp / "fleet.md"
+            j_out = tdp / "fleet.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-dir", str(fdir),
+                    "--html-out", str(h_out),
+                    "--md-out", str(m_out),
+                    "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "PASS")
+            self.assertEqual(fj["counts"]["subsystems_total"], 9)
+            self.assertEqual(fj["counts"]["subsystems_pass"], 9)
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertTrue(h_txt.startswith("<!DOCTYPE html>"))
+            self.assertNotIn("\r", h_txt)
+            self.assertIn("<svg ", h_txt)
+            self.assertIn("<polyline ", h_txt)
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertNotIn("DO_NOT_LEAK_KEY", h_txt)
+            self.assertIn("ALL SYSTEMS GO", m_out.read_text(encoding="utf-8"))
+
+    def test_39_fleet_dashboard_degraded_priority_and_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        _, deg_in, _ = fd._make_offline_fleet_fixtures()
+        with tempfile.TemporaryDirectory(prefix="test_fleet_deg_") as td:
+            tdp = pathlib.Path(td)
+            cmd = [sys.executable, str(THIS_DIR / "fleet_dashboard.py")]
+            for tag, payload in deg_in:
+                p = tdp / f"{tag}.json"
+                p.write_text(json.dumps(payload), encoding="utf-8")
+                cmd.extend(["--input", str(p)])
+            h_out = tdp / "deg.html"
+            j_out = tdp / "deg.json"
+            cmd.extend(["--html-out", str(h_out), "--json-out", str(j_out), "--fail-on-regression"])
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "FAIL")
+            sevs = [a["severity"] for a in fj["action_items"]]
+            self.assertEqual(sevs[0], "P0_CRITICAL")
+            self.assertIn("P1_HIGH", sevs)
+            self.assertIn("P2_MEDIUM", sevs)
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>bad()</script>", h_txt)
+            self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", h_txt)
+
+    def test_40_fleet_dashboard_real_verifier_outputs_e2e(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fleet_e2e_") as td:
+            tdp = pathlib.Path(td)
+            p_cam = tdp / "cam_live.json"
+            p_ser = tdp / "cam_series.json"
+            r1 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "post-capture", "--json-out", str(p_cam)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            r2 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "series-all", "--json-out", str(p_ser)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
+            cmd = [
+                sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                "--input", str(p_cam),
+                "--input", str(p_ser),
+                "--html-out", str(tdp / "e2e_fleet.html"),
+                "--md-out", str(tdp / "e2e_fleet.md"),
+                "--json-out", str(tdp / "e2e_fleet.json"),
+                "--fail-on-regression",
+            ]
+            # If sibling mainline verifiers exist in full repo checkout, verify real live schema E2E too
+            repo_root = THIS_DIR.parents[1]
+            fan_v = repo_root / "userland" / "cc_fan" / "verify_cc_fan_live.py"
+            bb_v = repo_root / "scripts" / "kernel" / "verify_baseband_live.py"
+            expected_subs = 2
+            if fan_v.is_file():
+                rf = subprocess.run([sys.executable, str(fan_v), "--offline-fixture", "boot-idle"], capture_output=True, text=True)
+                if rf.returncode == 0:
+                    pf = tdp / "fan.json"
+                    pf.write_text(rf.stdout, encoding="utf-8")
+                    cmd.extend(["--input", str(pf)])
+                    expected_subs += 1
+            if bb_v.is_file():
+                rb = subprocess.run([sys.executable, str(bb_v), "--offline-fixture", "all", "--json"], capture_output=True, text=True)
+                if rb.returncode == 0:
+                    pb = tdp / "bb.json"
+                    pb.write_text(rb.stdout, encoding="utf-8")
+                    cmd.extend(["--input", str(pb)])
+                    expected_subs += 1
+
+            rfleet = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(rfleet.returncode, 0, rfleet.stdout + rfleet.stderr)
+            fj = json.loads((tdp / "e2e_fleet.json").read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "PASS")
+            self.assertEqual(fj["counts"]["subsystems_pass"], expected_subs)
 
 
 if __name__ == "__main__":

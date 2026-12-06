@@ -93,3 +93,4 @@ python3 scripts/cam_eval/wave_pipeline.py \
 Objective gates never replace human/blind visual inspection for aesthetic naturalness (skin tone, micro-contrast, watercolor NR artifacts):
 - Whenever `wave_verdict.json` reports `overall_pass == true` (or when investigating a borderline `WARN`), send **ONLY** `out_dir/blind_audit/` (`blind_contact_grid.png` + `sample_S*_crop_*.png`) to a fresh independent blind reviewer without revealing `blind_audit_SEALED_KEY.json`.
 - Record the blind reviewer's per-sample ratings alongside `eval_1x.json` and `multicam.json` before promoting a wave to permanent baseline.
+- At the end of the overnight run, invoke `python3 scripts/cam_eval/fleet_dashboard.py --fleet-dir out/waves --html-out out/morning_fleet_dashboard.html --md-out out/morning_fleet_summary.md` to combine camera waves with all sibling subsystem `nx789j.*.verify.v1` verdicts into one offline morning executive report.
