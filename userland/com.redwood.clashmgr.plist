@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnablePressuredExit</key>
+	<false/>
+	<key>ExitTimeOut</key>
+	<integer>5</integer>
+	<key>JetsamProperties</key>
+	<dict>
+		<key>ActiveSoftMemoryLimit</key>
+		<integer>128</integer>
+		<key>InactiveHardMemoryLimit</key>
+		<integer>96</integer>
+		<key>JetsamMemoryLimit</key>
+		<integer>128</integer>
+		<key>JetsamPriority</key>
+		<integer>100</integer>
+	</dict>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/private/var/hakios_clash/redwood_clashmgr</key>
+			<true/>
+		</dict>
+	</dict>
+	<key>Label</key>
+	<string>com.redwood.clashmgr</string>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/private/var/hakios_clash/redwood_clashmgr</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/hakios_clash/clashmgr.err</string>
+	<key>StandardOutPath</key>
+	<string>/dev/null</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>UserName</key>
+	<string>root</string>
+</dict>
+</plist>

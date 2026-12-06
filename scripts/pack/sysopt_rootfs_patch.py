@@ -287,6 +287,13 @@ JETSAM_DAEMON_UPDATES: dict[str, dict[str, Any]] = {
         "JetsamPriority": 80,
         "EnablePressuredExit": True,
     },
+    # v54: opt-in PathState-gated loopback Clash/Mihomo manager (127.0.0.1:9091, 0 procs if not installed)
+    "com.redwood.clashmgr": {
+        "ActiveSoftMemoryLimit": 128,
+        "InactiveHardMemoryLimit": 96,
+        "JetsamPriority": 100,
+        "EnablePressuredExit": False,
+    },
     # MapKit.SnapshotService runs as type:daemon on iOS 26.6.2 (observed killed at 14 MiB in perf-trial1)
     "com.apple.MapKit.SnapshotService": {
         "ActiveSoftMemoryLimit": 64,

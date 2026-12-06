@@ -82,6 +82,10 @@ def gate1_static_and_lf() -> None:
     assert "annibale" not in amtxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
+    cm_plist = REPO / "userland/com.redwood.clashmgr.plist"
+    assert cm_plist.is_file() and b"\r\n" not in cm_plist.read_bytes()
+    cmtxt = cm_plist.read_text(encoding="utf-8")
+    assert "com.redwood.clashmgr" in cmtxt and "/private/var/hakios_clash/redwood_clashmgr" in cmtxt
 
     btxt = BUILD_SH.read_text(encoding="utf-8")
     assert btxt.count("exec-inject-4k-v31.patch") >= 2
@@ -289,6 +293,7 @@ def gate3_pack_ast_check() -> None:
     assert "com.apple.cloudd" in srp.JETSAM_DAEMON_UPDATES
     assert "com.apple.bird" in srp.JETSAM_DAEMON_UPDATES
     assert "com.redwood.anisetted" in srp.JETSAM_DAEMON_UPDATES
+    assert "com.redwood.clashmgr" in srp.JETSAM_DAEMON_UPDATES
     print("  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v47 valid")
 
 

@@ -837,6 +837,7 @@ install -m 0755 "$BIN_OUT/redwood_bio_ctl" "$STAGE/bin/redwood_bio_ctl"
 install -m 0755 "$BIN_OUT/libredwood26_bio.dylib" "$STAGE/lib/libredwood26_bio.dylib"
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
+install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
 install -m 0755 "$BB_OUT/libredwood26_bb.dylib" "$STAGE/lib/libredwood26_bb.dylib"
 install -m 0755 "$BB_OUT/CommCenter" "$STAGE/bin/CommCenter"
@@ -1221,7 +1222,7 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
@@ -1230,6 +1231,8 @@ assert v53["Daemon"]["Override"]["com.redwood.sapd"]["InactiveHardMemoryLimit"] 
 assert v53["Daemon"]["Override"]["com.redwood.sapd"]["ThreadLimit"] == 64
 assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["ActiveSoftMemoryLimit"] == 48
 assert v53["Daemon"]["Override"]["com.redwood.anisetted"]["InactiveHardMemoryLimit"] == 32
+assert v53["Daemon"]["Override"]["com.redwood.clashmgr"]["ActiveSoftMemoryLimit"] == 128
+assert v53["Daemon"]["Override"]["com.redwood.clashmgr"]["InactiveHardMemoryLimit"] == 96
 sapd_pl = plistlib.loads(Path(sys.argv[6]).read_bytes())
 assert sapd_pl["Label"] == "com.redwood.sapd"
 assert sapd_pl["EnvironmentVariables"]["HOME"] == "/private/var/hakios_sapd/sapd-home"
@@ -1239,6 +1242,10 @@ ani_pl = plistlib.loads(Path(sys.argv[7]).read_bytes())
 assert ani_pl["Label"] == "com.redwood.anisetted"
 assert ani_pl["RunAtLoad"] is False and ani_pl["EnablePressuredExit"] is True
 assert ani_pl["KeepAlive"]["PathState"]["/private/var/hakios_sapd/anisette_url.txt"] is True
+cm_pl = plistlib.loads(Path(sys.argv[8]).read_bytes())
+assert cm_pl["Label"] == "com.redwood.clashmgr"
+assert cm_pl["RunAtLoad"] is False and cm_pl["EnablePressuredExit"] is False
+assert cm_pl["KeepAlive"]["PathState"]["/private/var/hakios_clash/redwood_clashmgr"] is True
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["ActiveSoftMemoryLimit"] == 384
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["InactiveHardMemoryLimit"] == 512
 assert v53["Daemon"]["Override"]["com.redwood.cam3ad"]["JetsamPriority"] == 140
