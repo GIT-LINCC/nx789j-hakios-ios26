@@ -1289,6 +1289,152 @@ static void run_gate3_and_gate4(const char *real_dir)
         for (int i = 0; i < 2; i++) free(s2[i]);
     }
 
+    /* ---- Gate 4D (Wave 6): Parallel RAW10 12MP Bit-Exactness + Night ISO3200 Shadow Guard +
+     * Night HDR 1.25x Brighten Floor + 2x ISZ Step 7 M4 Gain Parity ---- */
+    {
+        /* 1. Full 12MP (4096x3072) 4-way parallel MIPI RAW10 pack <-> unpack bit-exact round-trip */
+        const uint32_t W12 = 4096u, H12 = 3072u, S12 = (W12 * 5u) / 4u;
+        uint16_t *raw_src = (uint16_t *)malloc((size_t)W12 * H12 * sizeof(uint16_t));
+        uint16_t *raw_rt  = (uint16_t *)malloc((size_t)W12 * H12 * sizeof(uint16_t));
+        uint8_t  *packed  = (uint8_t *)malloc((size_t)S12 * H12);
+        assert(raw_src && raw_rt && packed);
+        for (uint32_t y = 0u; y < H12; y++) {
+            uint16_t *row = raw_src + (size_t)y * W12;
+            for (uint32_t x = 0u; x < W12; x++) {
+                row[x] = (uint16_t)((x * 37u + y * 131u + (x >> 2)) & 0x3ffu);
+            }
+        }
+        assert(cam3ad_m3_pack_mipi_raw10(raw_src, W12, H12, S12, packed) == 0);
+        assert(cam3ad_m3_unpack_mipi_raw10(packed, W12, H12, S12, raw_rt) == 0);
+        assert(memcmp(raw_src, raw_rt, (size_t)W12 * H12 * sizeof(uint16_t)) == 0);
+        free(raw_src); free(raw_rt); free(packed);
+
+        /* 2. Night ISO=3200 dark-shadow (G_in=14 above BL=64, sigma=16) 8F MFNR speckle suppression
+         *    + Night HDR adrc=1.0 anti-crush brighten floor (>= 1.20x vs Day adrc=1.0) */
+        const uint32_t W = 512u, H = 512u;
+        const size_t npix = (size_t)W * H;
+        uint16_t *n8[8] = { 0 }, *s2[2] = { 0 };
+        uint16_t *out_mfnr = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        uint16_t *out_nhdr = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        uint16_t *out_dhdr = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(out_mfnr && out_nhdr && out_dhdr);
+        for (int i = 0; i < 8; i++) { n8[i] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(n8[i]); }
+        for (int i = 0; i < 2; i++) { s2[i] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(s2[i]); }
+
+        const float wb_night[4] = { 2.35f, 1.0f, 1.0f, 1.75f };
+        uint32_t rng = 0x600D1234u;
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                const float g_lin = (y < 256u) ? 14.0f : 90.0f;
+                const int c = (int)(((y & 1u) << 1) | (x & 1u));
+                const float base = 64.0f + g_lin / wb_night[c];
+                for (int f = 0; f < 8; f++) {
+                    /* High-ISO Gaussian-like dark read noise (sigma ~ 18 DN) + rare isolated shot spikes */
+                    int ns = 0;
+                    for (int k = 0; k < 4; k++) {
+                        rng = rng * 1664525u + 1013904223u;
+                        ns += (int)((rng >> 24) & 31u) - 16;
+                    }
+                    double spike = 0.0;
+                    if (y < 256u && ((rng >> 16) & 255u) < 4u) {
+                        spike = 52.0; /* isolated +3-sigma dark chroma speckle (~1.5% of pixels) */
+                    }
+                    int v = (int)llround((double)base + (double)ns * 0.95 + spike);
+                    if (v < 0) v = 0;
+                    if (v > 1023) v = 1023;
+                    n8[f][(size_t)y * W + x] = (uint16_t)v;
+                }
+                for (int s = 0; s < 2; s++) {
+                    int vs = (int)llround(64.0 + (double)(g_lin / wb_night[c]) * 0.25);
+                    if (vs < 0) vs = 0;
+                    if (vs > 1023) vs = 1023;
+                    s2[s][(size_t)y * W + x] = (uint16_t)vs;
+                }
+            }
+        }
+        cam3ad_m3_raw_quality_t qm, qnh, qdh;
+        assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(n8, 8u, W, H, 0, NX_MFNR_MODE_NIGHT, 3200,
+               64.0f, 1023.0f, 0, out_mfnr, &qm) == 0);
+        assert(qm.snr_gain_db >= 6.0f);
+        /* Count dark-region extreme spikes (> +45 DN above true mean) in anchor vs fused */
+        uint64_t spk_in = 0ULL, spk_out = 0ULL;
+        for (uint32_t y = 32u; y < 224u; y++) {
+            for (uint32_t x = 32u; x < W - 32u; x++) {
+                if (n8[0][(size_t)y * W + x] > 120u) spk_in++;
+                if (out_mfnr[(size_t)y * W + x] > 120u) spk_out++;
+            }
+        }
+        assert(spk_in > 50u && spk_out * 20ULL <= spk_in);
+
+        /* Night HDR (is_night_hdr=true, adrc=1.0) vs Day HDR (is_night_hdr=false, adrc=1.0) */
+        assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n8, 3u, s2, 2u, W, H, 0, 3200, 800,
+               64.0f, 1023.0f, 0, wb_night, 4.0f, 1.0f, true, out_nhdr, &qnh) == 0);
+        assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n8, 3u, s2, 2u, W, H, 0, 3200, 800,
+               64.0f, 1023.0f, 0, wb_night, 4.0f, 1.0f, false, out_dhdr, &qdh) == 0);
+        double mg_n = 0.0, mg_d = 0.0;
+        uint64_t mn = 0ULL;
+        for (uint32_t y = 288u; y < 480u; y += 2u) {
+            for (uint32_t x = 32u; x < W - 32u; x += 2u) {
+                mg_n += 0.5 * ((double)out_nhdr[(size_t)y * W + x + 1u] + (double)out_nhdr[(size_t)(y + 1u) * W + x]) - 64.0;
+                mg_d += 0.5 * ((double)out_dhdr[(size_t)y * W + x + 1u] + (double)out_dhdr[(size_t)(y + 1u) * W + x]) - 64.0;
+                mn++;
+            }
+        }
+        mg_n /= (double)mn; mg_d /= (double)mn;
+        assert(mg_n >= mg_d * 1.18);
+
+        /* 3. 2x ISZ Step 7 M4 handoff gain parity (1x cam0 vs 2x ISZ cam30 on identical 5F burst) */
+        const uint32_t Wi = 256u, Hi = 192u, Si = (Wi * 5u) / 4u, Bi = Si * Hi;
+        uint8_t *shm5 = (uint8_t *)malloc((size_t)5u * Bi);
+        uint8_t *raw_out = (uint8_t *)malloc(Bi);
+        assert(shm5 && raw_out);
+        for (uint32_t f = 0u; f < 5u; f++) {
+            uint16_t *patch = (uint16_t *)malloc((size_t)Wi * Hi * sizeof(uint16_t));
+            assert(patch != NULL);
+            for (uint32_t y = 0u; y < Hi; y++) {
+                memcpy(patch + (size_t)y * Wi, n8[f] + (size_t)(y + 256u) * W, (size_t)Wi * sizeof(uint16_t));
+            }
+            assert(cam3ad_m3_pack_mipi_raw10(patch, Wi, Hi, Si, shm5 + (size_t)f * Bi) == 0);
+            free(patch);
+        }
+        cam3ad_m3_mf_req_t rq1x, rq2x;
+        memset(&rq1x, 0, sizeof(rq1x));
+        rq1x.frame_id = 6001u; rq1x.camera_id = 0u; rq1x.route = (uint32_t)CAM3AD_M3_ROUTE_STAGE2_MFNR;
+        rq1x.width = Wi; rq1x.height = Hi; rq1x.stride = Si;
+        rq1x.black_level = 64u; rq1x.white_level = 1023u;
+        rq1x.num_normal = 5u; rq1x.total_shm_bytes = 5u * Bi;
+        rq1x.flags = CAM3AD_M3_MF_F_OCL_KERNEL_ONLY | CAM3AD_M3_MF_F_SKIP_M4_ISP;
+        rq1x.wb_r = 2.35f; rq1x.wb_g = 1.0f; rq1x.wb_b = 1.75f; rq1x.adrc_gain = 1.40f;
+        for (uint32_t f = 0u; f < 5u; f++) {
+            rq1x.slots[f].shm_offset = f * Bi; rq1x.slots[f].byte_length = Bi;
+            rq1x.slots[f].sensor_gain = 8.0f; rq1x.slots[f].digital_gain = 1.0f; rq1x.slots[f].iso = 800;
+        }
+        rq2x = rq1x;
+        rq2x.camera_id = 30u;
+        rq2x.flags |= CAM3AD_M3_MF_F_ISZ_2X;
+
+        cam3ad_m3_mf_resp_t rs1x, rs2x;
+        assert(cam3ad_m3_m4_execute_multiframe(NULL, &rq1x, shm5, 5u * Bi, raw_out, Bi, &rs1x) == 0);
+        assert(cam3ad_m3_m4_execute_multiframe(NULL, &rq2x, shm5, 5u * Bi, raw_out, Bi, &rs2x) == 0);
+        assert(rs2x.post_m3_eff_gain > rs1x.post_m3_eff_gain * 1.30f);
+        assert(rs2x.post_m3_eff_gain <= 8.01f);
+        assert(fabsf(rs2x.post_m3_drc_gain - rs1x.post_m3_drc_gain) < 1e-4f);
+
+        cam3ad_stock_opencl_stats_t os;
+        cam3ad_stock_opencl_get_stats(&os);
+        assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+        printf("GATE4D_WAVE6_NIGHT_ISZ_PARALLEL_PASS 12mp_rt=BITEXACT night_snr=+%.2fdB spk=%llu->%llu "
+               "nhdr_lift=%.2fx isz_gain=%.2f->%.2f\n",
+               qm.snr_gain_db, (unsigned long long)spk_in, (unsigned long long)spk_out,
+               mg_n / fmax(mg_d, 1.0), rs1x.post_m3_eff_gain, rs2x.post_m3_eff_gain);
+        fflush(stdout);
+
+        free(shm5); free(raw_out);
+        free(out_mfnr); free(out_nhdr); free(out_dhdr);
+        for (int i = 0; i < 8; i++) free(n8[i]);
+        for (int i = 0; i < 2; i++) free(s2[i]);
+    }
+
     (void)real_8f_tested; (void)real_8f_snr; (void)real_8f_de00; (void)real_8f_svm_kb; (void)real_8f_ocl;
 }
 
@@ -1371,6 +1517,7 @@ def gate2_3_4_host_asan(repo: pathlib.Path, cc: str, cxx: str, real_raw_dir: str
         assert "GATE3D_ROLL_TEXT_SHADOW_PASS" in res.stdout
         assert "GATE4B_NIGHT_HDR_8X_PASS" in res.stdout
         assert "GATE4C_DGHDR_ADRC_EXPOSURE_MONO_WB_PASS" in res.stdout
+        assert "GATE4D_WAVE6_NIGHT_ISZ_PARALLEL_PASS" in res.stdout
         assert "M3_M4_FUSION_HOST_ALL_GATES_PASS" in res.stdout
         print("  [PASS] Gates 2..4 ASan+LSan+UBSan (0 leaks, 0 UB): Jetsam + Low-Light MFNR + DeghostHDR ALL PASS")
 

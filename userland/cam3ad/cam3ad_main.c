@@ -2236,8 +2236,16 @@ cam3ad_handle_render_still(cam3ad_state_t *st, const cam3ad_render_still_req_t *
 	sp.led_sensitivity  = req->led_sensitivity;
 	sp.led_idx          = req->led_idx;
 	sp.is_isz_2x        = (sid == 1u) && ((req->flags & CAM3AD_RENDER_STILL_F_ISZ_2X) != 0u);
+	if (sp.is_isz_2x && isfinite(sp.sensor_gain) && sp.sensor_gain >= 1.0f) {
+		/* Unbinned 0.7um QBC 2x ISZ carries ~1.7-2.0x higher raw noise std than 1x binned
+		 * Mode 1 while IPE680 ANR142/ASF352 runs 1x binned tuning tables: gently scale the
+		 * NR/sharpening trigger gain by 1.35x (0 effect on exposure/AWB) for seamless 1x<->2x parity. */
+		sp.sensor_gain = fminf(sp.sensor_gain * 1.35f, 64.0f);
+	}
 
-	if (cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
+	/* Guard Tintless232 off on 2x ISZ: st->last_bg_grid can carry a stale 1x full-FOV BG grid
+	 * (same sid==1) whose wide-angle corner shading mismatches the center-50% cropped LSC mesh. */
+	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
 	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
 		if (st->m4_tintless_buf == NULL) {
 			st->m4_tintless_buf = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*st->m4_tintless_buf));
@@ -2620,7 +2628,8 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	sp.led_sensitivity = orig_req->led_sensitivity;
 	sp.is_isz_2x       = is_isz_2x;
 
-	if (cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
+	/* Guard Tintless232 off on 2x ISZ (same sid==1 prevents stale 1x BG grid from tinting center-50% LSC). */
+	if (!sp.is_isz_2x && cam3ad_m4_tintless_available(st) && st->has_last_bg_grid &&
 	    st->last_bg_sensor_id == sid && st->last_bg_grid != NULL) {
 		if (st->m4_tintless_buf == NULL) {
 			st->m4_tintless_buf = (cam3ad_ofe_tintless_stats_t *)calloc(1u, sizeof(*st->m4_tintless_buf));

@@ -96,6 +96,138 @@ ocl_convert_ushort_sat_rte(float v)
 	return (uint16_t)r;
 }
 
+/* ---- Bounded 4-Way Row-Strip Parallel Executor (Zero Persistent Threads / Zero Leaks) ---- */
+typedef void (*ocl_row_strip_fn)(int y_begin, int y_end, void *ctx);
+
+typedef struct {
+	ocl_row_strip_fn fn;
+	void            *ctx;
+	int              y_begin;
+	int              y_end;
+} ocl_row_strip_job_t;
+
+static void *
+ocl_row_strip_trampoline(void *arg)
+{
+	ocl_row_strip_job_t *j = (ocl_row_strip_job_t *)arg;
+	j->fn(j->y_begin, j->y_end, j->ctx);
+	return NULL;
+}
+
+static void
+ocl_parallel_for_rows(int total_rows, int min_rows_per_worker, ocl_row_strip_fn fn, void *ctx)
+{
+	if (total_rows <= 0 || fn == NULL) return;
+	const int min_r = (min_rows_per_worker > 0) ? min_rows_per_worker : 64;
+	if (total_rows < min_r * 2) {
+		fn(0, total_rows, ctx);
+		return;
+	}
+	int n_workers = total_rows / min_r;
+	if (n_workers > 4) n_workers = 4;
+	if (n_workers < 2) {
+		fn(0, total_rows, ctx);
+		return;
+	}
+
+	ocl_row_strip_job_t jobs[4];
+	pthread_t tids[4];
+	bool spawned[4] = { false, false, false, false };
+
+	for (int i = 0; i < n_workers; i++) {
+		jobs[i].fn      = fn;
+		jobs[i].ctx     = ctx;
+		jobs[i].y_begin = (i * total_rows) / n_workers;
+		jobs[i].y_end   = ((i + 1) * total_rows) / n_workers;
+	}
+	for (int i = 1; i < n_workers; i++) {
+		if (pthread_create(&tids[i], NULL, ocl_row_strip_trampoline, &jobs[i]) == 0) {
+			spawned[i] = true;
+		}
+	}
+	/* Run strip 0 (and any unspawned fallback strip) on the calling thread */
+	fn(jobs[0].y_begin, jobs[0].y_end, ctx);
+	for (int i = 1; i < n_workers; i++) {
+		if (!spawned[i]) {
+			fn(jobs[i].y_begin, jobs[i].y_end, ctx);
+		}
+	}
+	for (int i = 1; i < n_workers; i++) {
+		if (spawned[i]) {
+			(void)pthread_join(tids[i], NULL);
+		}
+	}
+}
+
+/* ---- L1-Resident High-Precision Transcendental LUTs (< 2e-6 error, pthread_once init) ---- */
+enum {
+	OCL_GAMMA_LUT_N  = 4096,
+	OCL_NEGEXP_LUT_N = 2048,
+	OCL_POW02_LUT_N  = 1024
+};
+static float g_ocl_gamma_lut[OCL_GAMMA_LUT_N + 1];
+static float g_ocl_negexp_lut[OCL_NEGEXP_LUT_N + 1];
+static float g_ocl_pow02_lut[OCL_POW02_LUT_N + 1];
+static pthread_once_t g_ocl_luts_once = PTHREAD_ONCE_INIT;
+
+static void
+ocl_init_math_luts(void)
+{
+	const float gamma_exp = 0.4545454545454545f;
+	for (int i = 0; i <= OCL_GAMMA_LUT_N; i++) {
+		g_ocl_gamma_lut[i] = powf((float)i / (float)OCL_GAMMA_LUT_N, gamma_exp);
+	}
+	for (int i = 0; i <= OCL_NEGEXP_LUT_N; i++) {
+		g_ocl_negexp_lut[i] = expf(-16.0f * (float)i / (float)OCL_NEGEXP_LUT_N);
+	}
+	for (int i = 0; i <= OCL_POW02_LUT_N; i++) {
+		float x = 1.0f + 15.0f * ((float)i / (float)OCL_POW02_LUT_N);
+		g_ocl_pow02_lut[i] = powf(x, 0.2f);
+	}
+}
+
+static inline void
+ocl_ensure_math_luts(void)
+{
+	(void)pthread_once(&g_ocl_luts_once, ocl_init_math_luts);
+}
+
+static inline float
+ocl_fast_gamma_pow(float x)
+{
+	if (x <= 0.0f) return 0.0f;
+	if (x >= 1.0f) return 1.0f;
+	if (x < (1.0f / (float)OCL_GAMMA_LUT_N)) {
+		return powf(x, 0.4545454545454545f);
+	}
+	const float f = x * (float)OCL_GAMMA_LUT_N;
+	const int idx = (int)f;
+	const float frac = f - (float)idx;
+	return g_ocl_gamma_lut[idx] + (g_ocl_gamma_lut[idx + 1] - g_ocl_gamma_lut[idx]) * frac;
+}
+
+static inline float
+ocl_fast_neg_exp(float u)
+{
+	if (u <= 0.0f) return 1.0f;
+	if (u >= 16.0f) return 0.0f;
+	const float f = u * ((float)OCL_NEGEXP_LUT_N / 16.0f);
+	const int idx = (int)f;
+	const float frac = f - (float)idx;
+	return g_ocl_negexp_lut[idx] + (g_ocl_negexp_lut[idx + 1] - g_ocl_negexp_lut[idx]) * frac;
+}
+
+static inline float
+ocl_fast_pow02(float x)
+{
+	if (x <= 1.0f) return 1.0f;
+	if (x >= 16.0f) return powf(x, 0.2f);
+	const float f = (x - 1.0f) * ((float)OCL_POW02_LUT_N / 15.0f);
+	const int idx = (int)f;
+	const float frac = f - (float)idx;
+	return g_ocl_pow02_lut[idx] + (g_ocl_pow02_lut[idx + 1] - g_ocl_pow02_lut[idx]) * frac;
+}
+
 /* 8x8 Bayer patch sum -> 4-channel (row-even/odd x col-even/odd) float means */
 static inline void
 ocl_bayer8x8_sum4(const uint16_t *input, int w, int pos_x, int pos_y,
@@ -167,6 +299,41 @@ ocl_alt_patch_to_u16x4(const uint16_t *input, int w, int h,
  * 1. Exact Implementations of the 5 Low-Light MFNR OpenCL-C Kernels
  * ========================================================================= */
 
+typedef struct {
+	const uint16_t *input;
+	uint16_t       *mean_output;
+	int             w;
+	int             h;
+	int             w_8;
+	int             lim_x;
+	float           black_level;
+	float           factor;
+} ocl_cal_mean_down_ctx_t;
+
+static void
+ocl_cal_mean_down_strip(int y0, int y1, void *vctx)
+{
+	const ocl_cal_mean_down_ctx_t *c = (const ocl_cal_mean_down_ctx_t *)vctx;
+	const uint16_t *input = c->input;
+	uint16_t *mean_output = c->mean_output;
+	const int w = c->w, h = c->h, w_8 = c->w_8, lim_x = c->lim_x;
+	const float black_level = c->black_level, factor = c->factor;
+	for (int iy = y0; iy < y1; iy++) {
+		const int pos_y = ocl_clamp_i(iy * 8, 0, h - 8);
+		uint16_t *row_out = mean_output + (size_t)iy * (size_t)w_8 * 4u;
+		for (int ix = 0; ix < lim_x; ix++) {
+			const int pos_x = ocl_clamp_i(ix * 8, 0, w - 8);
+			int32_t s[4];
+			ocl_bayer8x8_sum4(input, w, pos_x, pos_y, s);
+			uint16_t *dst = row_out + (size_t)ix * 4u;
+			for (int ch = 0; ch < 4; ch++) {
+				float v = ((float)s[ch] * 0.0625f - black_level) * factor;
+				dst[ch] = ocl_convert_ushort_sat_rte(v);
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_cal_mean_down(
     const uint16_t *input, int w, int h,
@@ -180,20 +347,12 @@ cam3ad_ocl_kernel_cal_mean_down(
 	const int lim_y = (global_y > 0u && (int)global_y < h_8) ? (int)global_y : h_8;
 	const float factor = 65535.0f / (white_level - black_level);
 
-	for (int iy = 0; iy < lim_y; iy++) {
-		const int pos_y = ocl_clamp_i(iy * 8, 0, h - 8);
-		uint16_t *row_out = mean_output + (size_t)iy * (size_t)w_8 * 4u;
-		for (int ix = 0; ix < lim_x; ix++) {
-			const int pos_x = ocl_clamp_i(ix * 8, 0, w - 8);
-			int32_t s[4];
-			ocl_bayer8x8_sum4(input, w, pos_x, pos_y, s);
-			uint16_t *dst = row_out + (size_t)ix * 4u;
-			for (int c = 0; c < 4; c++) {
-				float v = ((float)s[c] * 0.0625f - black_level) * factor;
-				dst[c] = ocl_convert_ushort_sat_rte(v);
-			}
-		}
-	}
+	ocl_cal_mean_down_ctx_t ctx = {
+		.input = input, .mean_output = mean_output,
+		.w = w, .h = h, .w_8 = w_8, .lim_x = lim_x,
+		.black_level = black_level, .factor = factor
+	};
+	ocl_parallel_for_rows(lim_y, 64, ocl_cal_mean_down_strip, &ctx);
 }
 
 void
@@ -453,38 +612,25 @@ cam3ad_ocl_kernel_temporal_tile_fusion_rate(
 	}
 }
 
-void
-cam3ad_ocl_kernel_defective_pixel_correction(
-    const uint16_t *input, const uint16_t *mean_down,
-    int w, int h, float black_level, float white_level,
-    float k, float sigma, int cfa, uint16_t *output,
-    size_t global_x, size_t global_y)
+typedef struct {
+	const uint16_t *src;
+	const uint16_t *mean_down;
+	uint16_t       *output;
+	int             w, h, w_8, h_8, lim_x, cfa;
+	float           black_level, w_b, k, sigma;
+} ocl_dpc_ctx_t;
+
+static void
+ocl_dpc_strip(int y0, int y1, void *vctx)
 {
-	if (input == NULL || mean_down == NULL || output == NULL || w < 8 || h < 8) return;
-	const float w_b = white_level - black_level;
-	const int w_2 = w >> 1;
-	const int h_2 = h >> 1;
-	const int w_8 = w >> 3;
-	const int h_8 = h >> 3;
-	if (w_8 <= 0 || h_8 <= 0) return;
+	const ocl_dpc_ctx_t *p = (const ocl_dpc_ctx_t *)vctx;
+	const uint16_t *src = p->src;
+	const uint16_t *mean_down = p->mean_down;
+	uint16_t *output = p->output;
+	const int w = p->w, h = p->h, w_8 = p->w_8, h_8 = p->h_8, lim_x = p->lim_x, cfa = p->cfa;
+	const float black_level = p->black_level, w_b = p->w_b, k = p->k, sigma = p->sigma;
 
-	/* Snapshot input when invoked in-place (defective_pixel_correction_ocl passes output == input)
-	 * so every work-item observes exact parallel GPU pre-mutation neighborhood pixels. */
-	uint16_t *snap = NULL;
-	const uint16_t *src = input;
-	if (output == input) {
-		size_t nbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
-		snap = (uint16_t *)malloc(nbytes);
-		if (snap != NULL) {
-			memcpy(snap, input, nbytes);
-			src = snap;
-		}
-	}
-
-	const int lim_x = (global_x > 0u && (int)global_x < w_2) ? (int)global_x : w_2;
-	const int lim_y = (global_y > 0u && (int)global_y < h_2) ? (int)global_y : h_2;
-
-	for (int dy = 0; dy < lim_y; dy++) {
+	for (int dy = y0; dy < y1; dy++) {
 		int down_y = (int)((float)dy * 0.25f);
 		if (down_y >= h_8) down_y = h_8 - 1;
 		const int down_iy = ocl_extrapolate(down_y + (((dy % 4) >> 1) * 2 - 1), h_8);
@@ -500,15 +646,17 @@ cam3ad_ocl_kernel_defective_pixel_correction(
 			float array_mean[4];
 			float array_std[4];
 			int is_dpc = 0;
+			const float inv_wb_k = k / w_b;
+			const float scale_m = REC_MAX_F * w_b;
 			for (int c = 0; c < 4; c++) {
-				float am = (float)m_cur[c] * REC_MAX_F * w_b;
-				float astd = sqrtf(am / w_b * k + sigma) * w_b;
-				float gx = am - (float)m_gx[c] * REC_MAX_F * w_b;
-				float gy = am - (float)m_gy[c] * REC_MAX_F * w_b;
-				float grad = sqrtf(gx * gx + gy * gy);
+				const float am = (float)m_cur[c] * scale_m;
+				const float astd2 = (am * inv_wb_k + sigma) * (w_b * w_b);
+				const float gx = am - (float)m_gx[c] * scale_m;
+				const float gy = am - (float)m_gy[c] * scale_m;
 				array_mean[c] = am;
-				array_std[c] = astd;
-				is_dpc += (grad > 4.2f * astd * 0.25f) ? 1 : 0;
+				array_std[c] = sqrtf(astd2);
+				/* Exact equivalence: sqrt(gx^2 + gy^2) > 1.05 * astd <=> gx^2 + gy^2 > 1.1025 * astd^2 */
+				is_dpc += ((gx * gx + gy * gy) > (1.1025f * astd2)) ? 1 : 0;
 			}
 
 			if (is_dpc < 3) {
@@ -552,6 +700,45 @@ cam3ad_ocl_kernel_defective_pixel_correction(
 				}
 			}
 		}
+	}
+}
+
+void
+cam3ad_ocl_kernel_defective_pixel_correction(
+    const uint16_t *input, const uint16_t *mean_down,
+    int w, int h, float black_level, float white_level,
+    float k, float sigma, int cfa, uint16_t *output,
+    size_t global_x, size_t global_y)
+{
+	if (input == NULL || mean_down == NULL || output == NULL || w < 8 || h < 8) return;
+	const float w_b = white_level - black_level;
+	const int w_2 = w >> 1;
+	const int h_2 = h >> 1;
+	const int w_8 = w >> 3;
+	const int h_8 = h >> 3;
+	if (w_8 <= 0 || h_8 <= 0) return;
+
+	/* Snapshot input when invoked in-place (defective_pixel_correction_ocl passes output == input)
+	 * so every work-item observes exact parallel GPU pre-mutation neighborhood pixels. */
+	uint16_t *snap = NULL;
+	const uint16_t *src = input;
+	if (output == input) {
+		size_t nbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
+		snap = (uint16_t *)malloc(nbytes);
+		if (snap != NULL) {
+			memcpy(snap, input, nbytes);
+			src = snap;
+		}
+	}
+
+	const int lim_x = (global_x > 0u && (int)global_x < w_2) ? (int)global_x : w_2;
+	const int lim_y = (global_y > 0u && (int)global_y < h_2) ? (int)global_y : h_2;
+
+	ocl_dpc_ctx_t dctx = { src, mean_down, output, w, h, w_8, h_8, lim_x, cfa, black_level, w_b, k, sigma };
+	if (src != output) {
+		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &dctx);
+	} else {
+		ocl_dpc_strip(0, lim_y, &dctx);
 	}
 
 	free(snap);

@@ -109,6 +109,17 @@ def gate1_static_hygiene() -> None:
     main_c = (ROOT / "userland/cam3ad/cam3ad_main.c").read_text("utf-8")
     assert "CAM3AD_RENDER_STILL_F_ISZ_2X" in main_c, "Missing op=7 ISZ flag wiring in cam3ad_main.c"
     assert "orig_req->camera_id == 30u" in main_c, "Missing op=10 camera_id=30 wiring in cam3ad_main.c"
+    assert main_c.count("!sp.is_isz_2x && cam3ad_m4_tintless_available(") >= 2, (
+        "Missing !sp.is_isz_2x Tintless232 cross-mode guard in op=7 and op=10!"
+    )
+
+    spec_c = (ROOT / "userland/camera_isp_spectra.c").read_text("utf-8")
+    assert "float clamp_drc = sp_clamp_freerun_adrc(raw_drc);" in spec_c, (
+        "Missing aligned sp_clamp_freerun_adrc in isp_spectra_plan_m3_still_route_ex"
+    )
+    assert "want_drc = sp_clamp_freerun_adrc(want_drc);" in spec_c, (
+        "Missing aligned sp_clamp_freerun_adrc in isp_spectra_should_prefer_m4_still_ex"
+    )
 
     print(f"  [PASS] Gate 1: {len(touched)}/13 files pure LF (CR=0), 0 forbidden tokens, all v58 hooks verified")
 

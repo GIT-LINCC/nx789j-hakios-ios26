@@ -4758,6 +4758,23 @@ static uint32_t g_m3_mf_consec_fails = 0u;
 static bool g_m3_mf_breaker_tripped = false;
 static uint64_t g_swreg_seq = 0ULL;
 
+/* Soft-knee freerun LTM203/SWTMC ADRC ceiling (without HW IFE LTMDC spatial stats):
+ * preserves 1:1 up to 1.80x, then gently compresses above 1.80x with 0.50x slope up to 2.40x
+ * (aligning route=2 MFNR & 1F M4 midtone exposure with Stage 3 DeghostHDR & Stock Android),
+ * while cam3ad_m4_build_live_scene() keeps ofe_drc_gain_dark <= 1.45x to block black washout. */
+static inline float
+sp_clamp_freerun_adrc(float raw_drc)
+{
+	if (!isfinite(raw_drc) || raw_drc < 1.0f) {
+		return 1.0f;
+	}
+	if (raw_drc <= 1.80f) {
+		return raw_drc;
+	}
+	float k = 1.80f + 0.50f * (raw_drc - 1.80f);
+	return (k > 2.40f) ? 2.40f : k;
+}
+
 void
 isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_camera_frame *f,
     float hl_clip_pct, bool is_night, bool is_flash, bool is_redeye, bool hw_isz_2x,
@@ -4787,7 +4804,7 @@ isp_spectra_plan_m3_still_route_ex(const struct isp *isp, const struct redwood_c
 	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
 	float raw_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	float clamp_drc = (raw_drc > 1.80f) ? 1.80f : raw_drc;
+	float clamp_drc = sp_clamp_freerun_adrc(raw_drc);
 	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, clamp_drc);
 
 	sp_m3_route_input_t rin;
@@ -4852,7 +4869,7 @@ isp_spectra_should_prefer_m4_still_ex(const struct isp *isp, const struct redwoo
 	    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
 	float dig = (isp->digital > 0.5f && isfinite(isp->digital)) ? isp->digital : 1.0f;
 	float want_drc = (isp->drc >= 1.0f && isfinite(isp->drc)) ? isp->drc : 1.0f;
-	if (want_drc > 1.80f) want_drc = 1.80f;
+	want_drc = sp_clamp_freerun_adrc(want_drc);
 	float eff_iso = spg4_effective_noise_iso(sensor_gain, dig, want_drc);
 
 	const bool isz_on = (f->sensor == 1u) && hw_isz_2x;
@@ -4897,23 +4914,6 @@ sp_shutdown_m4_still_if_active(void)
 		    ok ? 1 : 0, sdr.shots_served, sdr.live_hw_bufs, sdr.rss_kb);
 	}
 	pthread_mutex_unlock(&g_swreg_lock);
-}
-
-/* Soft-knee freerun LTM203/SWTMC ADRC ceiling (without HW IFE LTMDC spatial stats):
- * preserves 1:1 up to 1.80x, then gently compresses above 1.80x with 0.50x slope up to 2.40x
- * (aligning route=2 MFNR & 1F M4 midtone exposure with Stage 3 DeghostHDR & Stock Android),
- * while cam3ad_m4_build_live_scene() keeps ofe_drc_gain_dark <= 1.45x to block black washout. */
-static inline float
-sp_clamp_freerun_adrc(float raw_drc)
-{
-	if (!isfinite(raw_drc) || raw_drc < 1.0f) {
-		return 1.0f;
-	}
-	if (raw_drc <= 1.80f) {
-		return raw_drc;
-	}
-	float k = 1.80f + 0.50f * (raw_drc - 1.80f);
-	return (k > 2.40f) ? 2.40f : k;
 }
 
 static bool

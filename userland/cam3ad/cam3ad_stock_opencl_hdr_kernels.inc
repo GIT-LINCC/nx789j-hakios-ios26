@@ -146,6 +146,56 @@ cam3ad_ocl_kernel_cal_ghost_mask(
 }
 
 /* [08/32] cal_init_surround_merge_weight */
+typedef struct {
+	const uint16_t *under_max_gray;
+	const uint16_t *normal_max_gray;
+	uint8_t        *weight;
+	int             width, lim_x;
+	float           hdr_gain;
+} ocl_surround_w_ctx_t;
+
+static void
+ocl_surround_w_strip(int y0, int y1, void *vctx)
+{
+	const ocl_surround_w_ctx_t *p = (const ocl_surround_w_ctx_t *)vctx;
+	const uint16_t *under_max_gray = p->under_max_gray;
+	const uint16_t *normal_max_gray = p->normal_max_gray;
+	uint8_t *weight = p->weight;
+	const int width = p->width, lim_x = p->lim_x;
+	const float hdr_gain = p->hdr_gain;
+	const float inv_hdr = 1.0f / hdr_gain;
+	const float max_val = 65535.0f;
+	const float thr_99 = 0.99f * max_val;
+	const float thr_999 = 0.999f * max_val;
+	const float inv_span = 255.0f / (0.009f * max_val);
+	/* 0.99^2.2 * 65535 = 64099.4 -> below 64000 gamma_normal < 0.99*max_val is strictly true */
+	for (int dy = y0; dy < y1; dy++) {
+		const int row = dy * width;
+		for (int dx = 0; dx < lim_x; dx++) {
+			const int pos = row + dx;
+			const uint16_t nl_u16 = normal_max_gray[pos];
+			if (nl_u16 < 64000u) {
+				weight[pos] = 255u;
+				continue;
+			}
+			const float normal_light = (float)nl_u16;
+			const float normal_gray = normal_light * inv_hdr;
+			const float gamma_normal = ocl_fast_gamma_pow(normal_light * REC_MAX_F) * max_val;
+			const float under_gray = (float)under_max_gray[pos];
+
+			if (gamma_normal < thr_99 || normal_gray * 0.5f > under_gray ||
+			    (gamma_normal >= thr_99 && normal_gray * 0.95f > under_gray) ||
+			    (normal_gray < thr_99 * inv_hdr && normal_gray < 0.9f * under_gray)) {
+				weight[pos] = 255u;
+			} else if (gamma_normal < thr_999) {
+				weight[pos] = (uint8_t)ocl_min_f((thr_999 - gamma_normal) * inv_span + 0.5f, 255.0f);
+			} else {
+				weight[pos] = 0u;
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_cal_init_surround_merge_weight(
     const uint16_t *under_max_gray, const uint16_t *normal_max_gray,
@@ -156,31 +206,11 @@ cam3ad_ocl_kernel_cal_init_surround_merge_weight(
 	    width <= 0 || height <= 0) {
 		return;
 	}
+	ocl_ensure_math_luts();
 	const int lim_x = (global_x > 0u && (int)global_x < width) ? (int)global_x : width;
 	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
-	const float max_val = 65535.0f;
-	const float gamma_factor = 1.0f / 2.2f;
-
-	for (int dy = 0; dy < lim_y; dy++) {
-		for (int dx = 0; dx < lim_x; dx++) {
-			const int pos = dy * width + dx;
-			const float normal_light = (float)normal_max_gray[pos];
-			const float normal_gray = normal_light / hdr_gain;
-			const float gamma_normal = powf(normal_light / 65535.0f, gamma_factor) * 65535.0f;
-			const float under_gray = (float)under_max_gray[pos];
-
-			if (gamma_normal < 0.99f * max_val || normal_gray * 0.5f > under_gray ||
-			    (gamma_normal >= 0.99f * max_val && normal_gray * 0.95f > under_gray) ||
-			    (normal_gray < 0.99f * 65535.0f / hdr_gain && normal_gray < 0.9f * under_gray)) {
-				weight[pos] = 255u;
-			} else if (gamma_normal < 0.999f * max_val) {
-				weight[pos] = (uint8_t)ocl_min_f(
-				    ((0.999f * max_val - gamma_normal) / (0.009f * max_val) * 255.0f + 0.5f), 255.0f);
-			} else {
-				weight[pos] = 0u;
-			}
-		}
-	}
+	ocl_surround_w_ctx_t ctx = { under_max_gray, normal_max_gray, weight, width, lim_x, hdr_gain };
+	ocl_parallel_for_rows(lim_y, 128, ocl_surround_w_strip, &ctx);
 }
 
 /* [09/32] cal_max_gray */
@@ -611,13 +641,21 @@ cam3ad_ocl_kernel_gauss_blur_5_portrait(
 }
 
 /* [16/32] gauss_down_5 (separable 5x5 4-channel u16 -> f32 downsample, mathematically identical to __local tile) */
-void
-cam3ad_ocl_kernel_gauss_down_5(
-    const uint16_t *src, int src_width, int src_height,
-    float *dst, int dst_width, int dst_height)
+typedef struct {
+	const uint16_t *src;
+	float          *dst;
+	int             src_width, src_height, dst_width;
+} ocl_gdown_u16_ctx_t;
+
+static void
+ocl_gdown_u16_strip(int y0, int y1, void *vctx)
 {
-	if (src == NULL || dst == NULL || src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) return;
-	for (int dy = 0; dy < dst_height; dy++) {
+	const ocl_gdown_u16_ctx_t *p = (const ocl_gdown_u16_ctx_t *)vctx;
+	const uint16_t *src = p->src;
+	float *dst = p->dst;
+	const int src_width = p->src_width, src_height = p->src_height, dst_width = p->dst_width;
+
+	for (int dy = y0; dy < y1; dy++) {
 		int ly[5];
 		for (int j = 0; j < 5; j++) {
 			const int y = dy * 2 + j - 2;
@@ -647,6 +685,16 @@ cam3ad_ocl_kernel_gauss_down_5(
 			}
 		}
 	}
+}
+
+void
+cam3ad_ocl_kernel_gauss_down_5(
+    const uint16_t *src, int src_width, int src_height,
+    float *dst, int dst_width, int dst_height)
+{
+	if (src == NULL || dst == NULL || src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) return;
+	ocl_gdown_u16_ctx_t ctx = { src, dst, src_width, src_height, dst_width };
+	ocl_parallel_for_rows(dst_height, 128, ocl_gdown_u16_strip, &ctx);
 }
 
 /* [17/32] gauss_down_5_f32 */
@@ -689,27 +737,38 @@ cam3ad_ocl_kernel_gauss_down_5_f32(
 }
 
 /* [18/32] gen_merge_inputs (in-place updates `in` with gamma4.x and emits 4-channel u16 `out`) */
-void
-cam3ad_ocl_kernel_gen_merge_inputs(
-    float *in, const uint8_t *mask, int width, int height,
-    float gain0, float gain1, float gain2, float gain_i,
-    uint16_t *out, size_t global_x, size_t global_y)
+typedef struct {
+	float         *in;
+	const uint8_t *mask;
+	uint16_t      *out;
+	int            width, lim_x;
+	float          gain0, gain1, gain2, gain_i;
+} ocl_gen_merge_ctx_t;
+
+static void
+ocl_gen_merge_strip(int y0, int y1, void *vctx)
 {
-	if (in == NULL || mask == NULL || out == NULL || width <= 0 || height <= 0) return;
-	const int lim_x = (global_x > 0u && (int)global_x < width) ? (int)global_x : width;
-	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
-	const float gamma_factor = 0.4545454545454545f;
+	const ocl_gen_merge_ctx_t *p = (const ocl_gen_merge_ctx_t *)vctx;
+	float *in = p->in;
+	const uint8_t *mask = p->mask;
+	uint16_t *out = p->out;
+	const int width = p->width, lim_x = p->lim_x;
+	const float k0 = p->gain0 * REC_MAX_F;
+	const float ki = p->gain_i * REC_MAX_F;
+	const float k1 = p->gain1 * REC_MAX_F;
+	const float k2 = p->gain2 * REC_MAX_F;
 	const float rec_mask_max = 0.003921568627451f;
 
-	for (int iy = 0; iy < lim_y; iy++) {
+	for (int iy = y0; iy < y1; iy++) {
+		const int row = iy * width;
 		for (int ix = 0; ix < lim_x; ix++) {
-			const int pos = iy * width + ix;
+			const int pos = row + ix;
 			const float data = in[pos];
 			const float w = (float)mask[pos] * rec_mask_max;
-			const float g0 = powf(data * gain0  * REC_MAX_F, gamma_factor) * 65535.0f;
-			const float gi = powf(data * gain_i * REC_MAX_F, gamma_factor) * 65535.0f;
-			const float g1 = powf(data * gain1  * REC_MAX_F, gamma_factor) * 65535.0f;
-			const float g2 = powf(data * gain2  * REC_MAX_F, gamma_factor) * 65535.0f;
+			const float g0 = ocl_fast_gamma_pow(data * k0) * 65535.0f;
+			const float gi = ocl_fast_gamma_pow(data * ki) * 65535.0f;
+			const float g1 = ocl_fast_gamma_pow(data * k1) * 65535.0f;
+			const float g2 = ocl_fast_gamma_pow(data * k2) * 65535.0f;
 			in[pos] = g0;
 			const float g0_blend = g0 * w + g1 * (1.0f - w);
 			uint16_t *dst = out + (size_t)pos * 4u;
@@ -719,6 +778,20 @@ cam3ad_ocl_kernel_gen_merge_inputs(
 			dst[3] = ocl_convert_ushort_sat_rte(g2);
 		}
 	}
+}
+
+void
+cam3ad_ocl_kernel_gen_merge_inputs(
+    float *in, const uint8_t *mask, int width, int height,
+    float gain0, float gain1, float gain2, float gain_i,
+    uint16_t *out, size_t global_x, size_t global_y)
+{
+	if (in == NULL || mask == NULL || out == NULL || width <= 0 || height <= 0) return;
+	ocl_ensure_math_luts();
+	const int lim_x = (global_x > 0u && (int)global_x < width) ? (int)global_x : width;
+	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
+	ocl_gen_merge_ctx_t ctx = { in, mask, out, width, lim_x, gain0, gain1, gain2, gain_i };
+	ocl_parallel_for_rows(lim_y, 128, ocl_gen_merge_strip, &ctx);
 }
 
 /* [19/32] ghost_fix */
@@ -813,6 +886,64 @@ cam3ad_ocl_kernel_h_transform(
 }
 
 /* [21/32] hdr_merge */
+typedef struct {
+	const uint16_t *normal;
+	const uint16_t *under_aligned;
+	const uint8_t  *weight0;
+	const float    *wb;
+	float          *output;
+	int             width, lim_x;
+	float           hdr_gain, out_bl, out_wl, factor;
+} ocl_hdr_merge_ctx_t;
+
+static void
+ocl_hdr_merge_strip(int y0, int y1, void *vctx)
+{
+	const ocl_hdr_merge_ctx_t *p = (const ocl_hdr_merge_ctx_t *)vctx;
+	const uint16_t *normal = p->normal;
+	const uint16_t *under_aligned = p->under_aligned;
+	const uint8_t *weight0 = p->weight0;
+	const float *wb = p->wb;
+	float *output = p->output;
+	const int width = p->width, lim_x = p->lim_x;
+	const float hdr_gain = p->hdr_gain, out_bl = p->out_bl, out_wl = p->out_wl, factor = p->factor;
+	const float inv_hdr = 1.0f / hdr_gain;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const uint8_t *wrow = weight0 + (size_t)dy * (size_t)(width / 2);
+		for (int dx = 0; dx < lim_x; dx++) {
+			const float weight = (float)wrow[dx] * (1.0f / 255.0f);
+			const int pos[4] = {
+				dy * 2 * width + dx * 2,
+				dy * 2 * width + dx * 2 + 1,
+				(dy * 2 + 1) * width + dx * 2,
+				(dy * 2 + 1) * width + dx * 2 + 1,
+			};
+			if (fabsf(weight - 1.0f) < 0.000001f) {
+				const float n_max = ocl_max_f(
+				    ocl_max_f((float)normal[pos[0]], (float)normal[pos[1]]),
+				    ocl_max_f((float)normal[pos[2]], (float)normal[pos[3]]));
+				if (n_max < out_wl * 0.93f) {
+					for (int c = 0; c < 4; c++) {
+						output[pos[c]] = ((float)normal[pos[c]] - out_bl) * inv_hdr + out_bl;
+					}
+				} else {
+					for (int c = 0; c < 4; c++) {
+						const float nv = ocl_min_f(((float)normal[pos[c]] - out_bl) * wb[c] * factor, 65535.0f);
+						output[pos[c]] = ocl_min_f(nv / (hdr_gain * wb[c] * factor) + out_bl, out_wl);
+					}
+				}
+			} else {
+				for (int c = 0; c < 4; c++) {
+					const float nv = ocl_min_f(((float)normal[pos[c]] - out_bl) * wb[c] * factor, 65535.0f) * inv_hdr;
+					const float mv = nv * weight + (float)under_aligned[pos[c]] * (1.0f - weight);
+					output[pos[c]] = ocl_min_f((mv / wb[c]) / factor + out_bl, out_wl);
+				}
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_hdr_merge(
     const uint16_t *normal, const uint16_t *under_aligned, const uint8_t *weight0,
@@ -828,39 +959,8 @@ cam3ad_ocl_kernel_hdr_merge(
 	const int lim_x = (global_x > 0u && (int)global_x < w2) ? (int)global_x : w2;
 	const int lim_y = (global_y > 0u && (int)global_y < h2) ? (int)global_y : h2;
 	const float factor = 65535.0f / (out_wl - out_bl);
-
-	for (int dy = 0; dy < lim_y; dy++) {
-		for (int dx = 0; dx < lim_x; dx++) {
-			const float weight = (float)weight0[dx + (dy * width) / 2] / 255.0f;
-			const int pos[4] = {
-				dy * 2 * width + dx * 2,
-				dy * 2 * width + dx * 2 + 1,
-				(dy * 2 + 1) * width + dx * 2,
-				(dy * 2 + 1) * width + dx * 2 + 1,
-			};
-			if (fabsf(weight - 1.0f) < 0.000001f) {
-				const float n_max = ocl_max_f(
-				    ocl_max_f((float)normal[pos[0]], (float)normal[pos[1]]),
-				    ocl_max_f((float)normal[pos[2]], (float)normal[pos[3]]));
-				if (n_max < out_wl * 0.93f) {
-					for (int c = 0; c < 4; c++) {
-						output[pos[c]] = ((float)normal[pos[c]] - out_bl) / hdr_gain + out_bl;
-					}
-				} else {
-					for (int c = 0; c < 4; c++) {
-						const float nv = ocl_min_f(((float)normal[pos[c]] - out_bl) * wb[c] * factor, 65535.0f);
-						output[pos[c]] = ocl_min_f(nv / (hdr_gain * wb[c] * factor) + out_bl, out_wl);
-					}
-				}
-			} else {
-				for (int c = 0; c < 4; c++) {
-					const float nv = ocl_min_f(((float)normal[pos[c]] - out_bl) * wb[c] * factor, 65535.0f) / hdr_gain;
-					const float mv = nv * weight + (float)under_aligned[pos[c]] * (1.0f - weight);
-					output[pos[c]] = ocl_min_f((mv / wb[c]) / factor + out_bl, out_wl);
-				}
-			}
-		}
-	}
+	ocl_hdr_merge_ctx_t ctx = { normal, under_aligned, weight0, wb, output, width, lim_x, hdr_gain, out_bl, out_wl, factor };
+	ocl_parallel_for_rows(lim_y, 128, ocl_hdr_merge_strip, &ctx);
 }
 
 /* [22/32] KnnMatchSingle (512-bit BRISK Hamming top-2 matcher, NEON vcntq_u8 accelerated on ARM64) */
@@ -1059,28 +1159,37 @@ cam3ad_ocl_kernel_mean_blur_5_portrait(
 }
 
 /* Shared Laplacian pyramid upsample & exposure-fusion helper for merge_laplace & merge_laplace_u16 */
-static void
-ocl_merge_laplace_common(
-    const float *merged_pre, const float *pyr_pre,
-    const float *pyr_cur_f32, const uint16_t *pyr_cur_u16,
-    int pre_width, int pre_height, int cur_width, int cur_height,
-    float weight_centralize, float *merged_out,
-    size_t global_x, size_t global_y)
-{
-	if (merged_pre == NULL || pyr_pre == NULL || (pyr_cur_f32 == NULL && pyr_cur_u16 == NULL) ||
-	    merged_out == NULL || pre_width <= 0 || pre_height <= 0 || cur_width <= 0 || cur_height <= 0) {
-		return;
-	}
-	static const int gauss[5] = { 1, 4, 6, 4, 1 };
-	const int lim_x = (global_x > 0u && (int)global_x < cur_width) ? (int)global_x : cur_width;
-	const int lim_y = (global_y > 0u && (int)global_y < cur_height) ? (int)global_y : cur_height;
+typedef struct {
+	const float    *merged_pre;
+	const float    *pyr_pre;
+	const float    *pyr_cur_f32;
+	const uint16_t *pyr_cur_u16;
+	float          *merged_out;
+	int             pre_width, pre_height, cur_width, lim_x;
+	float           weight_centralize;
+} ocl_merge_lap_ctx_t;
 
-	for (int y = 0; y < lim_y; y++) {
+static void
+ocl_merge_laplace_strip(int y0, int y1, void *vctx)
+{
+	const ocl_merge_lap_ctx_t *p = (const ocl_merge_lap_ctx_t *)vctx;
+	const float *merged_pre = p->merged_pre;
+	const float *pyr_pre = p->pyr_pre;
+	const float *pyr_cur_f32 = p->pyr_cur_f32;
+	const uint16_t *pyr_cur_u16 = p->pyr_cur_u16;
+	float *merged_out = p->merged_out;
+	const int pre_width = p->pre_width, pre_height = p->pre_height;
+	const int cur_width = p->cur_width, lim_x = p->lim_x;
+	const float weight_centralize = p->weight_centralize;
+	const float wc_k = weight_centralize * 12.5f;
+	static const int gauss[5] = { 1, 4, 6, 4, 1 };
+
+	for (int y = y0; y < y1; y++) {
+		const int y_odd = y & 1;
 		for (int x = 0; x < lim_x; x++) {
 			float pyr_up[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 			float merged_up = 0.0f;
 			const int x_odd = x & 1;
-			const int y_odd = y & 1;
 
 			if (!x_odd && !y_odd) {
 				const int dx_2 = ocl_extrapolate(x / 2 - 1, pre_width);
@@ -1155,7 +1264,7 @@ ocl_merge_laplace_common(
 			for (int c = 0; c < 4; c++) {
 				diff[c] = cur[c] - pyr_up[c];
 				const float d = cur[c] * REC_MAX_F - 0.5f;
-				weight[c] = expf(-weight_centralize * 12.5f * d * d);
+				weight[c] = ocl_fast_neg_exp(wc_k * d * d);
 			}
 			if (weight_centralize > 1.01f && cur[2] < 56100.0f) {
 				weight[0] = 0.0f; weight[1] = 0.0f; weight[2] = 1.0f; weight[3] = 0.0f;
@@ -1166,6 +1275,28 @@ ocl_merge_laplace_common(
 			merged_out[pos] = merged_up + sum_wd * (1.0f / sum_w);
 		}
 	}
+}
+
+static void
+ocl_merge_laplace_common(
+    const float *merged_pre, const float *pyr_pre,
+    const float *pyr_cur_f32, const uint16_t *pyr_cur_u16,
+    int pre_width, int pre_height, int cur_width, int cur_height,
+    float weight_centralize, float *merged_out,
+    size_t global_x, size_t global_y)
+{
+	if (merged_pre == NULL || pyr_pre == NULL || (pyr_cur_f32 == NULL && pyr_cur_u16 == NULL) ||
+	    merged_out == NULL || pre_width <= 0 || pre_height <= 0 || cur_width <= 0 || cur_height <= 0) {
+		return;
+	}
+	ocl_ensure_math_luts();
+	const int lim_x = (global_x > 0u && (int)global_x < cur_width) ? (int)global_x : cur_width;
+	const int lim_y = (global_y > 0u && (int)global_y < cur_height) ? (int)global_y : cur_height;
+	ocl_merge_lap_ctx_t ctx = {
+		merged_pre, pyr_pre, pyr_cur_f32, pyr_cur_u16, merged_out,
+		pre_width, pre_height, cur_width, lim_x, weight_centralize
+	};
+	ocl_parallel_for_rows(lim_y, 128, ocl_merge_laplace_strip, &ctx);
 }
 
 /* [26/32] merge_laplace */
@@ -1191,6 +1322,39 @@ cam3ad_ocl_kernel_merge_laplace_u16(
 }
 
 /* [28/32] raw_to_wb */
+typedef struct {
+	const uint16_t *input;
+	const float    *wb;
+	uint16_t       *output;
+	int             width, lim_x;
+	float           black_level, factor;
+} ocl_raw_to_wb_ctx_t;
+
+static void
+ocl_raw_to_wb_strip(int y0, int y1, void *vctx)
+{
+	const ocl_raw_to_wb_ctx_t *p = (const ocl_raw_to_wb_ctx_t *)vctx;
+	const uint16_t *input = p->input;
+	const float *wb = p->wb;
+	uint16_t *output = p->output;
+	const int width = p->width, lim_x = p->lim_x;
+	const float black_level = p->black_level, factor = p->factor;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const float s0 = wb[(dy & 1) * 2 + 0] * factor;
+		const float s1 = wb[(dy & 1) * 2 + 1] * factor;
+		const uint16_t *in_row = input + (size_t)dy * (size_t)width;
+		uint16_t *out_row = output + (size_t)dy * (size_t)width;
+		for (int dx = 0; dx < lim_x; dx++) {
+			const int px = ocl_clamp_i(dx * 8, 0, width - 8);
+			for (int k = 0; k < 8; k += 2) {
+				out_row[px + k + 0] = ocl_convert_ushort_sat_rte(s0 * ((float)in_row[px + k + 0] - black_level));
+				out_row[px + k + 1] = ocl_convert_ushort_sat_rte(s1 * ((float)in_row[px + k + 1] - black_level));
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_raw_to_wb(
     const uint16_t *input, float black_level, float white_level,
@@ -1202,23 +1366,66 @@ cam3ad_ocl_kernel_raw_to_wb(
 	const int w_8 = (width + 7) >> 3;
 	const int lim_x = (global_x > 0u && (int)global_x < w_8) ? (int)global_x : w_8;
 	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
+	ocl_raw_to_wb_ctx_t ctx = { input, wb, output, width, lim_x, black_level, factor };
+	ocl_parallel_for_rows(lim_y, 256, ocl_raw_to_wb_strip, &ctx);
+}
 
-	for (int dy = 0; dy < lim_y; dy++) {
-		const float wb0 = wb[(dy & 1) * 2 + 0];
-		const float wb1 = wb[(dy & 1) * 2 + 1];
-		const uint16_t *in_row = input + (size_t)dy * (size_t)width;
-		uint16_t *out_row = output + (size_t)dy * (size_t)width;
+/* [29/32] tm_ratio */
+typedef struct {
+	const float *tm_in;
+	const float *tm_out;
+	uint16_t    *ratio;
+	int          tm_w, tm_h, out_w, lim_x;
+	float        inv_isp_gain, inv_max_gain, max_r, min_value;
+} ocl_tm_ratio_ctx_t;
+
+static void
+ocl_tm_ratio_strip(int y0, int y1, void *vctx)
+{
+	const ocl_tm_ratio_ctx_t *p = (const ocl_tm_ratio_ctx_t *)vctx;
+	const float *tm_in = p->tm_in;
+	const float *tm_out = p->tm_out;
+	uint16_t *ratio = p->ratio;
+	const int tm_w = p->tm_w, tm_h = p->tm_h, out_w = p->out_w, lim_x = p->lim_x;
+	const float inv_isp = p->inv_isp_gain, inv_max_g = p->inv_max_gain;
+	const float max_r = p->max_r, min_value = p->min_value;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const float tm_y = (float)dy * 0.5f - 0.25f;
+		const int wy_0 = ocl_clamp_i((int)tm_y, 0, tm_h - 2);
+		const float fwy_0 = tm_y - (float)wy_0;
+		const float fwy_1 = 1.0f - fwy_0;
+		const int row0 = wy_0 * tm_w;
+		const int row1 = (wy_0 + 1) * tm_w;
+		uint16_t *dst_row = ratio + (size_t)dy * (size_t)out_w;
 		for (int dx = 0; dx < lim_x; dx++) {
-			const int px = ocl_clamp_i(dx * 8, 0, width - 8);
-			for (int k = 0; k < 8; k++) {
-				const float w = (k & 1) ? wb1 : wb0;
-				out_row[px + k] = ocl_convert_ushort_sat_rte(w * factor * ((float)in_row[px + k] - black_level));
+			const float tm_x = (float)dx * 0.5f - 0.25f;
+			const int wx_0 = ocl_clamp_i((int)tm_x, 0, tm_w - 2);
+			const float fwx_0 = tm_x - (float)wx_0;
+			const float fwx_1 = 1.0f - fwx_0;
+
+			const int p00 = row0 + wx_0;
+			const int p10 = row1 + wx_0;
+			const float up_in = fwx_1 * fwy_1 * tm_in[p00] + fwx_0 * fwy_1 * tm_in[p00 + 1] +
+			                    fwx_1 * fwy_0 * tm_in[p10] + fwx_0 * fwy_0 * tm_in[p10 + 1];
+			const float up_out = fwx_1 * fwy_1 * tm_out[p00] + fwx_0 * fwy_1 * tm_out[p00 + 1] +
+			                     fwx_1 * fwy_0 * tm_out[p10] + fwx_0 * fwy_0 * tm_out[p10 + 1];
+			const float ratio_init = ocl_max_f(up_out / ocl_max_f(up_in, min_value), 1.0f) * inv_isp;
+			if (ratio_init >= max_r) {
+				dst_row[dx] = 65535u;
+			} else if (ratio_init == 1.0f) {
+				dst_row[dx] = ocl_convert_ushort_sat_rte(ocl_min_f(inv_max_g, 1.0f) * 65535.0f);
+			} else if (ratio_init < 1.0f) {
+				const float p22 = (ratio_init > 0.0f) ? powf(ratio_init, 2.2f) : 0.0f;
+				dst_row[dx] = ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
+			} else {
+				const float p22 = ratio_init * ratio_init * ocl_fast_pow02(ratio_init);
+				dst_row[dx] = ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
 			}
 		}
 	}
 }
 
-/* [29/32] tm_ratio */
 void
 cam3ad_ocl_kernel_tm_ratio(
     const float *tm_in, const float *tm_out, int tm_w, int tm_h,
@@ -1227,67 +1434,69 @@ cam3ad_ocl_kernel_tm_ratio(
 {
 	(void)gain0;
 	if (tm_in == NULL || tm_out == NULL || ratio == NULL || tm_w < 2 || tm_h < 2) return;
+	ocl_ensure_math_luts();
 	const int out_w = tm_w * 2;
 	const int out_h = tm_h * 2;
 	const int lim_x = (global_x > 0u && (int)global_x < out_w) ? (int)global_x : out_w;
 	const int lim_y = (global_y > 0u && (int)global_y < out_h) ? (int)global_y : out_h;
-
-	for (int dy = 0; dy < lim_y; dy++) {
-		const float tm_y = (float)dy * 0.5f - 0.25f;
-		const int wy_0 = ocl_clamp_i((int)tm_y, 0, tm_h - 2);
-		const float fwy_0 = tm_y - (float)wy_0;
-		const float fwy_1 = 1.0f - fwy_0;
-		for (int dx = 0; dx < lim_x; dx++) {
-			const float tm_x = (float)dx * 0.5f - 0.25f;
-			const int wx_0 = ocl_clamp_i((int)tm_x, 0, tm_w - 2);
-			const float fwx_0 = tm_x - (float)wx_0;
-			const float fwx_1 = 1.0f - fwx_0;
-
-			const int p00 = wy_0 * tm_w + wx_0;
-			const int p01 = p00 + 1;
-			const int p10 = (wy_0 + 1) * tm_w + wx_0;
-			const int p11 = p10 + 1;
-			const float up_in = fwx_1 * fwy_1 * tm_in[p00] + fwx_0 * fwy_1 * tm_in[p01] +
-			                    fwx_1 * fwy_0 * tm_in[p10] + fwx_0 * fwy_0 * tm_in[p11];
-			const float up_out = fwx_1 * fwy_1 * tm_out[p00] + fwx_0 * fwy_1 * tm_out[p01] +
-			                     fwx_1 * fwy_0 * tm_out[p10] + fwx_0 * fwy_0 * tm_out[p11];
-			const float ratio_init = ocl_max_f(up_out / ocl_max_f(up_in, min_value), 1.0f) / isp_gain;
-			ratio[dy * out_w + dx] = ocl_convert_ushort_sat_rte(ocl_min_f(powf(ratio_init, 2.2f) / max_gain, 1.0f) * 65535.0f);
-		}
-	}
+	const float inv_isp = (isp_gain > 1e-6f) ? (1.0f / isp_gain) : 1.0f;
+	const float inv_max_g = (max_gain > 1e-6f) ? (1.0f / max_gain) : 1.0f;
+	const float max_r = (max_gain > 0.0f) ? powf(max_gain, 1.0f / 2.2f) : 1.0f;
+	ocl_tm_ratio_ctx_t ctx = { tm_in, tm_out, ratio, tm_w, tm_h, out_w, lim_x, inv_isp, inv_max_g, max_r, min_value };
+	ocl_parallel_for_rows(lim_y, 256, ocl_tm_ratio_strip, &ctx);
 }
 
 /* Shared helper for tone_map_raw_preprocess & tone_map_raw_preprocess_u16 */
-static void
-ocl_tone_map_raw_preprocess_common(
-    const float *in_f32, const uint16_t *in_u16, const float *ls_map,
-    const float *wb, int cfa, int width, int height,
-    int ls_w, int ls_h, float bl, float wl, float *output,
-    size_t global_x, size_t global_y)
-{
-	if ((in_f32 == NULL && in_u16 == NULL) || wb == NULL || output == NULL || width < 2 || height < 2) return;
-	const int w2 = width >> 1;
-	const int h2 = height >> 1;
-	const int lim_x = (global_x > 0u && (int)global_x < w2) ? (int)global_x : w2;
-	const int lim_y = (global_y > 0u && (int)global_y < h2) ? (int)global_y : h2;
-	const float w_b = wl - bl;
-	const int is_need_lsc = (ls_w >= 2 && ls_h >= 2 && ls_map != NULL) ? 1 : 0;
-	const float gamma_factor = 0.4545454545454545f;
+typedef struct {
+	const float    *in_f32;
+	const uint16_t *in_u16;
+	const float    *ls_map;
+	const float    *wb;
+	float          *output;
+	int             cfa, width, height, w2, lim_x, ls_w, ls_h, is_need_lsc;
+	float           bl, inv_wb;
+} ocl_tm_pre_ctx_t;
 
-	for (int iy = 0; iy < lim_y; iy++) {
+static void
+ocl_tm_pre_strip(int y0, int y1, void *vctx)
+{
+	const ocl_tm_pre_ctx_t *p = (const ocl_tm_pre_ctx_t *)vctx;
+	const float *in_f32 = p->in_f32;
+	const uint16_t *in_u16 = p->in_u16;
+	const float *ls_map = p->ls_map;
+	const float *wb = p->wb;
+	float *output = p->output;
+	const int width = p->width, height = p->height, w2 = p->w2, lim_x = p->lim_x;
+	const int ls_w = p->ls_w, ls_h = p->ls_h, is_need_lsc = p->is_need_lsc;
+	const float bl = p->bl, inv_wb = p->inv_wb;
+	static const int perm[4][4] = {
+		{ 0, 1, 2, 3 }, /* cfa 0: RGGB */
+		{ 1, 0, 3, 2 }, /* cfa 1: GRBG */
+		{ 2, 3, 0, 1 }, /* cfa 2: GBRG */
+		{ 3, 2, 1, 0 }, /* cfa 3: BGGR */
+	};
+	const int ci = (p->cfa >= 0 && p->cfa <= 2) ? p->cfa : 3;
+	const int p0 = perm[ci][0], p1 = perm[ci][1], p2 = perm[ci][2], p3 = perm[ci][3];
+	const float s0 = wb[0] * inv_wb, s1 = wb[1] * inv_wb, s2 = wb[2] * inv_wb, s3 = wb[3] * inv_wb;
+
+	for (int iy = y0; iy < y1; iy++) {
+		const float ls_y = is_need_lsc ? ((float)iy * ((float)ls_h - 1.0f) / ((float)height * 0.5f - 1.0f)) : 0.0f;
+		const int wy_0 = is_need_lsc ? ocl_clamp_i((int)ls_y, 0, ls_h - 1) : 0;
+		const int wy_1 = is_need_lsc ? ocl_min_i((int)ls_y + 1, ls_h - 1) : 0;
+		const float fwy_0 = ls_y - (float)wy_0;
+		const float fwy_1 = 1.0f - fwy_0;
+		float *out_row = output + (size_t)iy * (size_t)w2;
+		const size_t r0 = (size_t)(iy * 2) * (size_t)width;
+		const size_t r1 = r0 + (size_t)width;
+
 		for (int ix = 0; ix < lim_x; ix++) {
 			float lsm[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 			if (is_need_lsc) {
 				const float ls_x = (float)ix * ((float)ls_w - 1.0f) / ((float)width * 0.5f - 1.0f);
-				const float ls_y = (float)iy * ((float)ls_h - 1.0f) / ((float)height * 0.5f - 1.0f);
 				const int wx_0 = ocl_clamp_i((int)ls_x, 0, ls_w - 1);
-				const int wy_0 = ocl_clamp_i((int)ls_y, 0, ls_h - 1);
 				const int wx_1 = ocl_min_i((int)ls_x + 1, ls_w - 1);
-				const int wy_1 = ocl_min_i((int)ls_y + 1, ls_h - 1);
 				const float fwx_0 = ls_x - (float)wx_0;
-				const float fwy_0 = ls_y - (float)wy_0;
 				const float fwx_1 = 1.0f - fwx_0;
-				const float fwy_1 = 1.0f - fwy_0;
 				const float *m00 = ls_map + (size_t)(wy_0 * ls_w + wx_0) * 4u;
 				const float *m01 = ls_map + (size_t)(wy_0 * ls_w + wx_1) * 4u;
 				const float *m10 = ls_map + (size_t)(wy_1 * ls_w + wx_0) * 4u;
@@ -1298,46 +1507,61 @@ ocl_tone_map_raw_preprocess_common(
 				}
 			}
 
-			const int pos = iy * 2 * width + ix * 2;
-			float raw4[4];
-			if (in_f32 != NULL) {
-				raw4[0] = in_f32[pos];
-				raw4[1] = in_f32[pos + 1];
-				raw4[2] = in_f32[pos + width];
-				raw4[3] = in_f32[pos + width + 1];
-			} else {
-				raw4[0] = (float)in_u16[pos];
-				raw4[1] = (float)in_u16[pos + 1];
-				raw4[2] = (float)in_u16[pos + width];
-				raw4[3] = (float)in_u16[pos + width + 1];
-			}
+			const size_t x0 = (size_t)(ix * 2);
 			float iwb[4];
-			for (int c = 0; c < 4; c++) iwb[c] = (raw4[c] - bl) * wb[c] / w_b;
+			if (in_f32 != NULL) {
+				iwb[0] = (in_f32[r0 + x0]      - bl) * s0;
+				iwb[1] = (in_f32[r0 + x0 + 1u] - bl) * s1;
+				iwb[2] = (in_f32[r1 + x0]      - bl) * s2;
+				iwb[3] = (in_f32[r1 + x0 + 1u] - bl) * s3;
+			} else {
+				iwb[0] = ((float)in_u16[r0 + x0]      - bl) * s0;
+				iwb[1] = ((float)in_u16[r0 + x0 + 1u] - bl) * s1;
+				iwb[2] = ((float)in_u16[r1 + x0]      - bl) * s2;
+				iwb[3] = ((float)in_u16[r1 + x0 + 1u] - bl) * s3;
+			}
 
-			static const int perm[4][4] = {
-				{ 0, 1, 2, 3 }, /* cfa 0: RGGB */
-				{ 1, 0, 3, 2 }, /* cfa 1: GRBG */
-				{ 2, 3, 0, 1 }, /* cfa 2: GBRG */
-				{ 3, 2, 1, 0 }, /* cfa 3: BGGR */
-			};
-			const int ci = (cfa >= 0 && cfa <= 2) ? cfa : 3;
-			float il[4];
-			for (int c = 0; c < 4; c++) il[c] = ocl_clamp_f(iwb[perm[ci][c]] * lsm[c], 0.0f, 1.0f);
+			const float il0 = ocl_clamp_f(iwb[p0] * lsm[0], 0.0f, 1.0f);
+			const float il1 = ocl_clamp_f(iwb[p1] * lsm[1], 0.0f, 1.0f);
+			const float il2 = ocl_clamp_f(iwb[p2] * lsm[2], 0.0f, 1.0f);
+			const float il3 = ocl_clamp_f(iwb[p3] * lsm[3], 0.0f, 1.0f);
 
-			const float g = 0.5f * (il[1] + il[2]);
-			const float gray = (il[0] + g + il[3]) * 0.333333f;
-			const float gray_max = ocl_max_f(ocl_max_f(il[0], il[1]), ocl_max_f(il[2], il[3]));
-			const float r_ccm = ocl_clamp_f( 1.696336f * il[0] - 0.640615f * g - 0.055722f * il[3], 0.000001f, 1.0f);
-			const float g_ccm = ocl_clamp_f(-0.380870f * il[0] + 1.731415f * g - 0.350545f * il[3], 0.000001f, 1.0f);
-			const float b_ccm = ocl_clamp_f(-0.051131f * il[0] - 0.701524f * g + 1.752656f * il[3], 0.000001f, 1.0f);
+			const float g = 0.5f * (il1 + il2);
+			const float gray = (il0 + g + il3) * 0.333333f;
+			const float gray_max = ocl_max_f(ocl_max_f(il0, il1), ocl_max_f(il2, il3));
+			const float r_ccm = ocl_clamp_f( 1.696336f * il0 - 0.640615f * g - 0.055722f * il3, 0.000001f, 1.0f);
+			const float g_ccm = ocl_clamp_f(-0.380870f * il0 + 1.731415f * g - 0.350545f * il3, 0.000001f, 1.0f);
+			const float b_ccm = ocl_clamp_f(-0.051131f * il0 - 0.701524f * g + 1.752656f * il3, 0.000001f, 1.0f);
 			const float vmax = ocl_max_f(ocl_max_f(r_ccm, g_ccm), b_ccm);
 			const float vmin = ocl_min_f(ocl_min_f(r_ccm, g_ccm), b_ccm);
-			const float sat = 1.0f - powf(vmin / vmax, gamma_factor);
+			const float sat = 1.0f - ocl_fast_gamma_pow(vmin / vmax);
 			const float weight = sat * 0.6f;
 			const float res_gray = gray_max * weight + gray * (1.0f - weight);
-			output[iy * w2 + ix] = ocl_clamp_f(res_gray, 0.0f, 1.0f) * 65535.0f;
+			out_row[ix] = ocl_clamp_f(res_gray, 0.0f, 1.0f) * 65535.0f;
 		}
 	}
+}
+
+static void
+ocl_tone_map_raw_preprocess_common(
+    const float *in_f32, const uint16_t *in_u16, const float *ls_map,
+    const float *wb, int cfa, int width, int height,
+    int ls_w, int ls_h, float bl, float wl, float *output,
+    size_t global_x, size_t global_y)
+{
+	if ((in_f32 == NULL && in_u16 == NULL) || wb == NULL || output == NULL || width < 2 || height < 2) return;
+	ocl_ensure_math_luts();
+	const int w2 = width >> 1;
+	const int h2 = height >> 1;
+	const int lim_x = (global_x > 0u && (int)global_x < w2) ? (int)global_x : w2;
+	const int lim_y = (global_y > 0u && (int)global_y < h2) ? (int)global_y : h2;
+	const float inv_wb = 1.0f / (wl - bl);
+	const int is_need_lsc = (ls_w >= 2 && ls_h >= 2 && ls_map != NULL) ? 1 : 0;
+	ocl_tm_pre_ctx_t ctx = {
+		in_f32, in_u16, ls_map, wb, output,
+		cfa, width, height, w2, lim_x, ls_w, ls_h, is_need_lsc, bl, inv_wb
+	};
+	ocl_parallel_for_rows(lim_y, 128, ocl_tm_pre_strip, &ctx);
 }
 
 /* [30/32] tone_map_raw_preprocess */
