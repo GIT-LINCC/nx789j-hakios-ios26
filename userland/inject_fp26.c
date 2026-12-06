@@ -28,6 +28,18 @@
  *        the native VMRecordingEngine (AVAudioEngine) path. HAKIOS_VM_SPATIAL=1 skips the hooks.
  *        Same 24 MiB pthread stack floor as Role 3, so whichever __interpose wins when both
  *        libredwood26.dylib and this library are inserted, VoiceMemos never loses its big stacks.
+ *   5. MobileInstallation HFSX /private/var compatibility shim:
+ *      - "com.apple.MobileInstallationHelperService", "installd", "installcoordinationd":
+ *        23G90 MobileInstallation requires /private/var to report "apfs" and uses APFS-only
+ *        clonefile() / COPYFILE_CLONE_FORCE which fail with Code=166/233 or ENOTSUP on HFSX.
+ *        Swizzles (via objc_getClass + late-load _dyld_register_func_for_add_image):
+ *          - -[MIFileManager copyVolumeInfo:forURL:error:]: spoofs "hfs" -> "apfs" ONLY on
+ *            /private/var or /var (0x420-byte struct: +0x00 uuid, +0x10 fs_type, +0x20 mount_point).
+ *          - -[MIFileManager _copyItemAtURL:toURL:failIfSrcMissing:alwaysClone:ignoreErrors:error:]:
+ *            forces alwaysClone=NO (COPYFILE_CLONE auto-falls back to copy on HFS+).
+ *          - -[MIFileManager _stageURLByCopying:...] & -[MIFileManager stageURL:...]:
+ *            maps stagingMode 2 (raw clonefile) -> 1 (copyfile 0x000c0008, HFS+ safe).
+ *          - -[MIInstallOptions performAPFSClone] -> NO.
  *
  * Zero private framework hard links (otool -L links only libobjc + libSystem; RunningBoard is
  * resolved dynamically via dlopen(RTLD_LAZY) only when RBPersonaManager is not yet loaded).
@@ -80,6 +92,17 @@ static inline bool
 rw_fp_is_voicememos_prog(const char *progname)
 {
 	return progname != NULL && strcmp(progname, "VoiceMemos") == 0;
+}
+
+static inline bool
+rw_fp_is_mi_prog(const char *progname)
+{
+	if (progname == NULL) {
+		return false;
+	}
+	return strcmp(progname, "com.apple.MobileInstallationHelperService") == 0 ||
+	    strcmp(progname, "installd") == 0 ||
+	    strcmp(progname, "installcoordinationd") == 0;
 }
 
 /* Spatial bypass is on unless HAKIOS_VM_SPATIAL is exactly "1". */
@@ -309,6 +332,52 @@ rw_fp_lookup_kernel_persona(const char *utf8, uint32_t *out_uid,
 		*out_uid = uid;
 	}
 	return true;
+}
+
+/*
+ * 23G90 InstalledContentLibrary -[MIFileManager copyVolumeInfo:forURL:error:] (0x1b39e9c3c):
+ *   +0x000: uuid[16], +0x010: fs_type[16], +0x020: mount_point[1024] -> total 0x420 bytes.
+ */
+typedef struct rw_mi_volume_info {
+	uint8_t uuid[16];
+	char fs_type[16];
+	char mount_point[1024];
+} rw_mi_volume_info_t;
+
+_Static_assert(sizeof(rw_mi_volume_info_t) == 0x420u,
+    "23G90 MIFileManager copyVolumeInfo struct ABI must be 0x420 bytes");
+_Static_assert(offsetof(rw_mi_volume_info_t, fs_type) == 0x10u,
+    "rw_mi_volume_info_t.fs_type offset must be 0x10");
+_Static_assert(offsetof(rw_mi_volume_info_t, mount_point) == 0x20u,
+    "rw_mi_volume_info_t.mount_point offset must be 0x20");
+
+static inline bool
+rw_fp_mi_spoof_volume_info(rw_mi_volume_info_t *info)
+{
+	if (info == NULL) {
+		return false;
+	}
+	if (memchr(info->fs_type, '\0', sizeof(info->fs_type)) == NULL ||
+	    memchr(info->mount_point, '\0', sizeof(info->mount_point)) == NULL) {
+		return false;
+	}
+	if (!rw_fp_is_hfs_private_var(info->fs_type, info->mount_point)) {
+		return false;
+	}
+	rw_fp_spoof_statfs_apfs(info->fs_type, sizeof(info->fs_type));
+	return true;
+}
+
+/*
+ * 23G90 InstalledContentLibrary stagingMode:
+ *   0 = move (stageURLByMoving:), 1 = copyfile (0x000c0008, HFS+ safe),
+ *   2 = raw clonefile() (only falls back on EXDEV; fails ENOTSUP on HFS+),
+ *   3 = link() (hardlink, HFS+ safe).
+ */
+static inline int
+rw_fp_mi_map_staging_mode(int staging_mode)
+{
+	return staging_mode == 2 ? 1 : staging_mode;
 }
 
 #ifndef RW_FP26_HOST_TEST
@@ -740,6 +809,196 @@ rw_fp_install_voicememos_hooks(void)
 	_dyld_register_func_for_add_image(rw_fp_vm_add_image);
 }
 
+/* ---- Role 5: MobileInstallation (HFSX /private/var APFS & clonefile compat) ---- */
+
+typedef BOOL (*rw_fp_mi_volinfo_fn)(id self, SEL _cmd, rw_mi_volume_info_t *info, id url, id *err);
+typedef BOOL (*rw_fp_mi_copy_fn)(id self, SEL _cmd, id src, id dst, BOOL fail_if_missing,
+    BOOL always_clone, BOOL ignore_errors, id *err);
+typedef id (*rw_fp_mi_stage_copy_fn)(id self, SEL _cmd, id url, id item_name, id staging_dir,
+    int staging_mode, uint32_t uid, uint32_t gid, int data_protection_class,
+    BOOL *has_symlink, id *err);
+typedef id (*rw_fp_mi_stage_url_fn)(id self, SEL _cmd, id url, id item_name, id staging_dir,
+    int staging_mode, uint32_t uid, uint32_t gid, BOOL *has_symlink, id *err);
+
+static rw_fp_mi_volinfo_fn g_orig_mi_volinfo;
+static rw_fp_mi_copy_fn g_orig_mi_copy;
+static rw_fp_mi_stage_copy_fn g_orig_mi_stage_copy;
+static rw_fp_mi_stage_url_fn g_orig_mi_stage_url;
+
+static int g_mi_volinfo_hooked;
+static int g_mi_copy_hooked;
+static int g_mi_stage_copy_hooked;
+static int g_mi_stage_url_hooked;
+static int g_mi_apfs_opt_hooked;
+
+static BOOL
+rw_fp_hook_mi_volinfo(id self, SEL _cmd, rw_mi_volume_info_t *info, id url, id *err)
+{
+	rw_fp_mi_volinfo_fn orig = __atomic_load_n(&g_orig_mi_volinfo, __ATOMIC_ACQUIRE);
+	BOOL ok;
+
+	if (orig == NULL) {
+		return NO;
+	}
+	ok = orig(self, _cmd, info, url, err);
+	if (ok != NO && info != NULL) {
+		(void)rw_fp_mi_spoof_volume_info(info);
+	}
+	return ok;
+}
+
+static BOOL
+rw_fp_hook_mi_copy(id self, SEL _cmd, id src, id dst, BOOL fail_if_missing,
+    BOOL always_clone, BOOL ignore_errors, id *err)
+{
+	rw_fp_mi_copy_fn orig = __atomic_load_n(&g_orig_mi_copy, __ATOMIC_ACQUIRE);
+
+	(void)always_clone;
+	if (orig == NULL) {
+		return NO;
+	}
+	return orig(self, _cmd, src, dst, fail_if_missing, NO, ignore_errors, err);
+}
+
+static id
+rw_fp_hook_mi_stage_copy(id self, SEL _cmd, id url, id item_name, id staging_dir,
+    int staging_mode, uint32_t uid, uint32_t gid, int data_protection_class,
+    BOOL *has_symlink, id *err)
+{
+	rw_fp_mi_stage_copy_fn orig = __atomic_load_n(&g_orig_mi_stage_copy, __ATOMIC_ACQUIRE);
+
+	if (orig == NULL) {
+		return nil;
+	}
+	return orig(self, _cmd, url, item_name, staging_dir,
+	    rw_fp_mi_map_staging_mode(staging_mode), uid, gid, data_protection_class,
+	    has_symlink, err);
+}
+
+static id
+rw_fp_hook_mi_stage_url(id self, SEL _cmd, id url, id item_name, id staging_dir,
+    int staging_mode, uint32_t uid, uint32_t gid, BOOL *has_symlink, id *err)
+{
+	rw_fp_mi_stage_url_fn orig = __atomic_load_n(&g_orig_mi_stage_url, __ATOMIC_ACQUIRE);
+
+	if (orig == NULL) {
+		return nil;
+	}
+	return orig(self, _cmd, url, item_name, staging_dir,
+	    rw_fp_mi_map_staging_mode(staging_mode), uid, gid, has_symlink, err);
+}
+
+static BOOL
+rw_fp_hook_mi_perform_apfs_clone(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static bool
+rw_fp_mi_all_hooked(void)
+{
+	return __atomic_load_n(&g_mi_volinfo_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_mi_copy_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_mi_stage_copy_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_mi_stage_url_hooked, __ATOMIC_ACQUIRE) != 0 &&
+	    __atomic_load_n(&g_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* Idempotent & race-free: each hook installs at most once via CAS, publishing orig before swap. */
+static bool
+rw_fp_mi_try_install(void)
+{
+	Class fm = objc_getClass("MIFileManager");
+	Class opt = objc_getClass("MIInstallOptions");
+
+	if (fm != Nil) {
+		if (__atomic_load_n(&g_mi_volinfo_hooked, __ATOMIC_ACQUIRE) == 0) {
+			Method m = class_getInstanceMethod(fm, sel_registerName("copyVolumeInfo:forURL:error:"));
+			if (m != NULL) {
+				int expect = 0;
+				if (__atomic_compare_exchange_n(&g_mi_volinfo_hooked, &expect, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					IMP prev = method_getImplementation(m);
+					__atomic_store_n(&g_orig_mi_volinfo, (rw_fp_mi_volinfo_fn)prev, __ATOMIC_RELEASE);
+					(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_volinfo);
+				}
+			}
+		}
+		if (__atomic_load_n(&g_mi_copy_hooked, __ATOMIC_ACQUIRE) == 0) {
+			Method m = class_getInstanceMethod(fm,
+			    sel_registerName("_copyItemAtURL:toURL:failIfSrcMissing:alwaysClone:ignoreErrors:error:"));
+			if (m != NULL) {
+				int expect = 0;
+				if (__atomic_compare_exchange_n(&g_mi_copy_hooked, &expect, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					IMP prev = method_getImplementation(m);
+					__atomic_store_n(&g_orig_mi_copy, (rw_fp_mi_copy_fn)prev, __ATOMIC_RELEASE);
+					(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_copy);
+				}
+			}
+		}
+		if (__atomic_load_n(&g_mi_stage_copy_hooked, __ATOMIC_ACQUIRE) == 0) {
+			Method m = class_getInstanceMethod(fm,
+			    sel_registerName("_stageURLByCopying:toItemName:inStagingDir:stagingMode:settingUID:gid:dataProtectionClass:hasSymlink:error:"));
+			if (m != NULL) {
+				int expect = 0;
+				if (__atomic_compare_exchange_n(&g_mi_stage_copy_hooked, &expect, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					IMP prev = method_getImplementation(m);
+					__atomic_store_n(&g_orig_mi_stage_copy, (rw_fp_mi_stage_copy_fn)prev, __ATOMIC_RELEASE);
+					(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_stage_copy);
+				}
+			}
+		}
+		if (__atomic_load_n(&g_mi_stage_url_hooked, __ATOMIC_ACQUIRE) == 0) {
+			Method m = class_getInstanceMethod(fm,
+			    sel_registerName("stageURL:toItemName:inStagingDir:stagingMode:settingUID:gid:hasSymlink:error:"));
+			if (m != NULL) {
+				int expect = 0;
+				if (__atomic_compare_exchange_n(&g_mi_stage_url_hooked, &expect, 1, false,
+				    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					IMP prev = method_getImplementation(m);
+					__atomic_store_n(&g_orig_mi_stage_url, (rw_fp_mi_stage_url_fn)prev, __ATOMIC_RELEASE);
+					(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_stage_url);
+				}
+			}
+		}
+	}
+	if (opt != Nil && __atomic_load_n(&g_mi_apfs_opt_hooked, __ATOMIC_ACQUIRE) == 0) {
+		Method m = class_getInstanceMethod(opt, sel_registerName("performAPFSClone"));
+		if (m != NULL) {
+			int expect = 0;
+			if (__atomic_compare_exchange_n(&g_mi_apfs_opt_hooked, &expect, 1, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+				(void)method_setImplementation(m, (IMP)rw_fp_hook_mi_perform_apfs_clone);
+			}
+		}
+	}
+	return rw_fp_mi_all_hooked();
+}
+
+static void
+rw_fp_mi_add_image(const struct mach_header *mh, intptr_t slide)
+{
+	(void)mh;
+	(void)slide;
+	if (rw_fp_mi_all_hooked()) {
+		return;
+	}
+	(void)rw_fp_mi_try_install();
+}
+
+static void
+rw_fp_install_mi_hooks(void)
+{
+	if (rw_fp_mi_try_install()) {
+		return;
+	}
+	_dyld_register_func_for_add_image(rw_fp_mi_add_image);
+}
+
 __attribute__((constructor))
 static void
 rw_fp26_init(void)
@@ -755,6 +1014,8 @@ rw_fp26_init(void)
 		rw_fp_install_ui_crash_logger(prog);
 	} else if (rw_fp_is_voicememos_prog(prog)) {
 		rw_fp_install_voicememos_hooks();
+	} else if (rw_fp_is_mi_prog(prog)) {
+		rw_fp_install_mi_hooks();
 	}
 }
 

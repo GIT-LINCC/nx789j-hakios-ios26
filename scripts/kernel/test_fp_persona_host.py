@@ -9,7 +9,7 @@ Gates:
         (real filesystem directory creation, idempotency, 133 B stub unlink & user-data protection).
   [4/5] ASan+UBSan C unit tests on XNU vfs_syscalls.c HFS RENAME_SWAP -> VNOP_EXCHANGE
         fallback condition matrix & name/parent swap + cache purge invariants.
-  [5/5] Packager etc/rc & etc/inject.conf idempotency, ordering & 2000 B budget contract.
+  [5/5] Packager etc/rc & etc/inject.conf idempotency, ordering & 4000 B budget contract.
 """
 from __future__ import annotations
 
@@ -80,6 +80,22 @@ def gate1_static_and_lf() -> str:
         '"rc_channelConfiguration"',
         'getenv("HAKIOS_VM_SPATIAL")',
         "_dyld_register_func_for_add_image(rw_fp_vm_add_image)",
+        "rw_fp_is_mi_prog",
+        "rw_mi_volume_info_t",
+        "sizeof(rw_mi_volume_info_t) == 0x420u",
+        "rw_fp_mi_spoof_volume_info",
+        "rw_fp_mi_map_staging_mode",
+        '"com.apple.MobileInstallationHelperService"',
+        '"installd"',
+        '"installcoordinationd"',
+        'objc_getClass("MIFileManager")',
+        'objc_getClass("MIInstallOptions")',
+        '"copyVolumeInfo:forURL:error:"',
+        '"_copyItemAtURL:toURL:failIfSrcMissing:alwaysClone:ignoreErrors:error:"',
+        '"_stageURLByCopying:toItemName:inStagingDir:stagingMode:settingUID:gid:dataProtectionClass:hasSymlink:error:"',
+        '"stageURL:toItemName:inStagingDir:stagingMode:settingUID:gid:hasSymlink:error:"',
+        '"performAPFSClone"',
+        "_dyld_register_func_for_add_image(rw_fp_mi_add_image)",
     ):
         assert tok in fp_txt, f"Missing token {tok!r} in {INJECT_FP_C}"
     # Role 4 must never touch voicememod or cameracaptured, and never link VoiceMemos.framework
@@ -127,13 +143,16 @@ def gate1_static_and_lf() -> str:
         "/redwood/lib/libredwood26_fp.dylib",
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider ",
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview",
-        'fp_entry = old_fp_entry_v3 + " VoiceMemos"',
+        'old_fp_entry_v4 = old_fp_entry_v3 + " VoiceMemos"',
+        'fp_entry = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"',
         "_userPreferenceIsSpatialCapture",
+        "com.apple.MobileInstallationHelperService",
+        "copyVolumeInfo:forURL:error:",
         "patch_sharingd_plist",
         "com.apple.sharingd.plist",
         "/usr/libexec/usermanagerd --init",
         "0 <= i_hot < i_um < i_exec",
-        "len(ic_txt) < 2000",
+        "len(ic_txt) < 4000",
     ):
         assert tok in pack_txt, f"Missing packager token {tok!r} in {PACK_T155}"
 
@@ -300,6 +319,93 @@ int main(void)
 	assert(rw_fp_vm_map_channel_config(1L) == 1L);
 	assert(rw_fp_vm_map_channel_config(3L) == 3L);
 	assert(rw_fp_vm_map_channel_config(-1L) == -1L);
+
+	/* 1b''. Role 5 MobileInstallation gating, 0x420 volumeInfo ABI spoof & stagingMode map */
+	assert(rw_fp_is_mi_prog("com.apple.MobileInstallationHelperService") == true);
+	assert(rw_fp_is_mi_prog("installd") == true);
+	assert(rw_fp_is_mi_prog("installcoordinationd") == true);
+	assert(rw_fp_is_mi_prog("com.apple.MobileInstallationHelper") == false);
+	assert(rw_fp_is_mi_prog("MobileInstallationHelperService") == false);
+	assert(rw_fp_is_mi_prog("installd2") == false);
+	assert(rw_fp_is_mi_prog("installcoordinationd2") == false);
+	assert(rw_fp_is_mi_prog("appstored") == false);
+	assert(rw_fp_is_mi_prog("fileproviderd") == false);
+	assert(rw_fp_is_mi_prog("runningboardd") == false);
+	assert(rw_fp_is_mi_prog("VoiceMemos") == false);
+	assert(rw_fp_is_mi_prog("SpringBoard") == false);
+	assert(rw_fp_is_mi_prog("") == false);
+	assert(rw_fp_is_mi_prog(NULL) == false);
+	/* Strict mutual exclusion: Role 5 processes never trigger Roles 1-4 or 24 MiB stack boost */
+	assert(rw_fp_is_target_prog("installd") == false);
+	assert(rw_fp_is_rb_prog("installd") == false);
+	assert(rw_fp_is_ui_service_prog("installd") == false);
+	assert(rw_fp_is_voicememos_prog("installd") == false);
+	assert(rw_fp_should_boost_stack("com.apple.MobileInstallationHelperService", 0u) == false);
+	assert(rw_fp_should_boost_stack("installd", 0u) == false);
+	assert(rw_fp_should_boost_stack("installcoordinationd", 0u) == false);
+
+	assert(sizeof(rw_mi_volume_info_t) == 0x420u);
+	assert(offsetof(rw_mi_volume_info_t, uuid) == 0x0u);
+	assert(offsetof(rw_mi_volume_info_t, fs_type) == 0x10u);
+	assert(offsetof(rw_mi_volume_info_t, mount_point) == 0x20u);
+
+	rw_mi_volume_info_t vi;
+	memset(&vi, 0, sizeof(vi));
+	for (size_t i = 0u; i < sizeof(vi.uuid); i++) {
+		vi.uuid[i] = (uint8_t)(0xA0u + i);
+	}
+	strcpy(vi.fs_type, "hfs");
+	strcpy(vi.mount_point, "/private/var");
+	assert(rw_fp_mi_spoof_volume_info(&vi) == true);
+	assert(strcmp(vi.fs_type, "apfs") == 0);
+	assert(strcmp(vi.mount_point, "/private/var") == 0);
+	for (size_t i = 0u; i < sizeof(vi.uuid); i++) {
+		assert(vi.uuid[i] == (uint8_t)(0xA0u + i));
+	}
+	/* Re-running on already-apfs volume is a no-op returning false */
+	assert(rw_fp_mi_spoof_volume_info(&vi) == false);
+	assert(strcmp(vi.fs_type, "apfs") == 0);
+
+	/* /var alias also spoofs hfs -> apfs */
+	strcpy(vi.fs_type, "hfs");
+	strcpy(vi.mount_point, "/var");
+	assert(rw_fp_mi_spoof_volume_info(&vi) == true);
+	assert(strcmp(vi.fs_type, "apfs") == 0);
+
+	/* Non-/private/var mounts, non-hfs fs_type, unterminated buffers, NULL stay untouched */
+	strcpy(vi.fs_type, "hfs");
+	strcpy(vi.mount_point, "/");
+	assert(rw_fp_mi_spoof_volume_info(&vi) == false);
+	assert(strcmp(vi.fs_type, "hfs") == 0);
+
+	strcpy(vi.fs_type, "hfs");
+	strcpy(vi.mount_point, "/private/var/mobile");
+	assert(rw_fp_mi_spoof_volume_info(&vi) == false);
+	assert(strcmp(vi.fs_type, "hfs") == 0);
+
+	strcpy(vi.fs_type, "hfsx");
+	strcpy(vi.mount_point, "/private/var");
+	assert(rw_fp_mi_spoof_volume_info(&vi) == false);
+	assert(strcmp(vi.fs_type, "hfsx") == 0);
+
+	memset(vi.fs_type, 'h', sizeof(vi.fs_type));
+	strcpy(vi.mount_point, "/private/var");
+	assert(rw_fp_mi_spoof_volume_info(&vi) == false);
+
+	memset(&vi, 0, sizeof(vi));
+	strcpy(vi.fs_type, "hfs");
+	memset(vi.mount_point, '/', sizeof(vi.mount_point));
+	assert(rw_fp_mi_spoof_volume_info(&vi) == false);
+	assert(strcmp(vi.fs_type, "hfs") == 0);
+	assert(rw_fp_mi_spoof_volume_info(NULL) == false);
+
+	/* stagingMode 2 (raw clonefile) -> 1 (copyfile); all other modes preserved */
+	assert(rw_fp_mi_map_staging_mode(2) == 1);
+	assert(rw_fp_mi_map_staging_mode(0) == 0);
+	assert(rw_fp_mi_map_staging_mode(1) == 1);
+	assert(rw_fp_mi_map_staging_mode(3) == 3);
+	assert(rw_fp_mi_map_staging_mode(4) == 4);
+	assert(rw_fp_mi_map_staging_mode(-1) == -1);
 
 	/* 1c. kern.bootargs caenv=NAME=VALUE parser edge-case matrix */
 	struct mock_env_rec rec;
@@ -695,11 +801,14 @@ def gate5_packager_rc_inject_contract() -> None:
         "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider "
         "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
     )
-    entry = old_entry_v3 + " VoiceMemos"
+    old_entry_v4 = old_entry_v3 + " VoiceMemos"
+    entry = old_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
 
     def apply_fp(ic: str) -> str:
         if entry not in ic:
-            if old_entry_v3 in ic:
+            if old_entry_v4 in ic:
+                ic = ic.replace(old_entry_v4, entry, 1)
+            elif old_entry_v3 in ic:
                 ic = ic.replace(old_entry_v3, entry, 1)
             elif old_entry_v2 in ic:
                 ic = ic.replace(old_entry_v2, entry, 1)
@@ -715,7 +824,7 @@ def gate5_packager_rc_inject_contract() -> None:
         sample_ic = apply_fp(sample_ic)
     assert sample_ic.count(entry) == 1
     assert sample_ic.count("/redwood/lib/libredwood26_fp.dylib") == 1
-    assert len(sample_ic) < 2000
+    assert len(sample_ic) < 4000
 
     # Case B: upgrade from old v1 entry without duplicating
     upgraded_v1 = "/redwood/lib/libredwood26_chrono.dylib chronod ; " + old_entry_v1
@@ -733,19 +842,28 @@ def gate5_packager_rc_inject_contract() -> None:
     assert upgraded_v2.count("/redwood/lib/libredwood26_fp.dylib") == 1
     assert upgraded_v2.count("runningboardd") == 1
 
-    # Case D: upgrade from v3 (v24 3-role) entry to v4 (+ VoiceMemos) without duplicating
+    # Case D: upgrade from v3 (v24 3-role) entry to v5 (+ VoiceMemos + MI Role 5) without duplicating
     upgraded_v3 = "/redwood/lib/libredwood26.dylib VoiceMemos SpringBoard ; " + old_entry_v3 + " ; /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
     for _ in range(2):
         upgraded_v3 = apply_fp(upgraded_v3)
     assert upgraded_v3.count(entry) == 1
     assert upgraded_v3.count("/redwood/lib/libredwood26_fp.dylib") == 1
-    assert upgraded_v3.count(" Preview VoiceMemos") == 1
+    assert upgraded_v3.count(" Preview VoiceMemos com.apple.MobileInstallationHelperService installd installcoordinationd") == 1
     assert upgraded_v3.endswith("/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper")
 
-    # Realistic v23-all 1824 B inject.conf: v2 -> v4 (+101 B = 1925 B < 2000 B)
+    # Case E: upgrade from v4 (VoiceMemos) entry to v5 (+ MI Role 5) without duplicating
+    upgraded_v4 = "/redwood/lib/libredwood26.dylib SpringBoard ; " + old_entry_v4 + " ; /redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
+    for _ in range(2):
+        upgraded_v4 = apply_fp(upgraded_v4)
+    assert upgraded_v4.count(entry) == 1
+    assert upgraded_v4.count("/redwood/lib/libredwood26_fp.dylib") == 1
+    assert upgraded_v4.count("com.apple.MobileInstallationHelperService") == 1
+    assert upgraded_v4.endswith("/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper")
+
+    # Realistic v58 inject.conf budget check (< 4000 B kernel exec_inject_conf[4096] limit)
     delta = len(entry) - len(old_entry_v2)
-    assert delta == 101
-    assert 1824 + delta == 1925 < 2000
+    assert delta == 173
+    assert 1824 + delta == 1997 < 4000
 
     sample_rc = (
         "# rc\n"
@@ -761,7 +879,7 @@ def gate5_packager_rc_inject_contract() -> None:
             sample_rc = sample_rc.replace(hot_line + "\n", hot_line + "\n" + um_line + "\n", 1)
     assert sample_rc.count(um_line) == 1
     assert 0 <= sample_rc.find(hot_line) < sample_rc.find(um_line) < sample_rc.find(exec_line)
-    print("  PASS: etc/inject.conf (1925 B < 2000 B, G09 4-role FP+RB+ShareSheet/QuickLook/Preview+VoiceMemos) & etc/rc ordering + idempotency verified")
+    print("  PASS: etc/inject.conf (1997 B < 4000 B, 5-role FP+RB+ShareSheet/QuickLook/Preview+VoiceMemos+MobileInstallation) & etc/rc ordering + idempotency verified")
 
 
 def main() -> int:

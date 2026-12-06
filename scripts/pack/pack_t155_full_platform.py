@@ -731,6 +731,11 @@ strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "SharingUIService"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "QuickLookUIExtension"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "_userPreferenceIsSpatialCapture"
 strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "rc_channelConfiguration"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "com.apple.MobileInstallationHelperService"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "copyVolumeInfo:forURL:error:"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "_copyItemAtURL:toURL:failIfSrcMissing:alwaysClone:ignoreErrors:error:"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "_stageURLByCopying:toItemName:inStagingDir:stagingMode:settingUID:gid:dataProtectionClass:hasSymlink:error:"
+strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "performAPFSClone"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -q "UMUserPersonaAttributes"
 ! strings "$BIN_OUT/libredwood26_fp.dylib" | grep -qi "annibale"
 echo "  [10/13] libredwood26_fp.dylib (arm64e FP+RB+ShareSheet/QuickLook UI guard) OK ($(stat -c%s "$BIN_OUT/libredwood26_fp.dylib") B)"
@@ -1383,9 +1388,10 @@ old_fp_entry_v3 = (
     "/redwood/lib/libredwood26_fp.dylib fileproviderd LocalStorageFileProvider "
     "runningboardd SharingUIService SharingViewService QuickLookUIExtension Preview"
 )
+old_fp_entry_v4 = old_fp_entry_v3 + " VoiceMemos"
 old_fp_entry_v2 = "/redwood/lib/libredwood26_fp.dylib fileproviderd runningboardd"
 old_fp_entry_v1 = "/redwood/lib/libredwood26_fp.dylib fileproviderd"
-fp_entry = old_fp_entry_v3 + " VoiceMemos"
+fp_entry = old_fp_entry_v4 + " com.apple.MobileInstallationHelperService installd installcoordinationd"
 bb_entry = "/redwood/lib/libredwood26_bb.dylib CommCenter abm-helper"
 amx_entry = "/redwood/lib/libredwood26_audiomxd.dylib audiomxd"
 old_settings_entry = "/redwood/lib/libredwood26_settings.dylib Preferences"
@@ -1396,7 +1402,9 @@ if settings_entry_v29 not in ic_txt:
     else:
         ic_txt = ic_txt + " ; " + settings_entry_v29
 if fp_entry not in ic_txt:
-    if old_fp_entry_v3 in ic_txt:
+    if old_fp_entry_v4 in ic_txt:
+        ic_txt = ic_txt.replace(old_fp_entry_v4, fp_entry, 1)
+    elif old_fp_entry_v3 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v3, fp_entry, 1)
     elif old_fp_entry_v2 in ic_txt:
         ic_txt = ic_txt.replace(old_fp_entry_v2, fp_entry, 1)
