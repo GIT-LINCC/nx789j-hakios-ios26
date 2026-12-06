@@ -102,19 +102,33 @@ extern uint32_t hakios_tftp_err_drop_cnt(void);
 
 #define STUB_EFS_PART_SZ (256U * 1024U)
 static bool     g_efs_ready = false;
+static bool     g_efs_fsg_ro = false;
+static bool     g_efs_fail_next_rollback = false;
+static uint32_t g_efs_dirty_mask = 0U;
+static uint32_t g_efs_epoch = 0U;
 static uint8_t  g_efs_disk[HAKIOS_EFS_COUNT][STUB_EFS_PART_SZ];
 static uint8_t  g_efs_shadow[HAKIOS_EFS_COUNT][STUB_EFS_PART_SZ];
 static uint32_t g_efs_disk_writes = 0U;
 static uint32_t g_efs_shadow_reads = 0U;
 static uint32_t g_efs_shadow_writes = 0U;
+static uint32_t g_efs_iovec_writes = 0U;
+static uint32_t g_efs_rollbacks = 0U;
+static uint32_t g_efs_fsg_ro_blocked = 0U;
 
 static void
 stub_efs_reset(bool ready)
 {
 	g_efs_ready = ready;
+	g_efs_fsg_ro = false;
+	g_efs_fail_next_rollback = false;
+	g_efs_dirty_mask = 0U;
+	g_efs_epoch = 0U;
 	g_efs_disk_writes = 0U;
 	g_efs_shadow_reads = 0U;
 	g_efs_shadow_writes = 0U;
+	g_efs_iovec_writes = 0U;
+	g_efs_rollbacks = 0U;
+	g_efs_fsg_ro_blocked = 0U;
 	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
 		for (uint32_t i = 0U; i < STUB_EFS_PART_SZ; i++) {
 			uint8_t v = (uint8_t)((p * 37U + (i & 0xFFU) + (i >> 8)) & 0xFFU);
@@ -165,13 +179,81 @@ hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_
 	if (!g_efs_ready || p >= HAKIOS_EFS_COUNT || buf == NULL) {
 		return EINVAL;
 	}
+	if (p == HAKIOS_EFS_FSG && g_efs_fsg_ro) {
+		g_efs_fsg_ro_blocked++;
+		return EROFS;
+	}
 	if (off > STUB_EFS_PART_SZ || len > STUB_EFS_PART_SZ - off) {
 		return ERANGE;
 	}
 	/* RAM shadow ONLY -- g_efs_disk is NEVER modified */
 	memcpy(g_efs_shadow[p] + off, buf, len);
+	g_efs_dirty_mask |= (1U << (unsigned)p);
 	g_efs_shadow_writes++;
 	return 0;
+}
+
+int
+hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *iov, size_t niov)
+{
+	if (!g_efs_ready || p >= HAKIOS_EFS_COUNT || niov > (size_t)HAKIOS_EFS_MAX_IOVEC) {
+		return EINVAL;
+	}
+	if (p == HAKIOS_EFS_FSG && g_efs_fsg_ro) {
+		g_efs_fsg_ro_blocked++;
+		return EROFS;
+	}
+	if (niov == 0U) {
+		return 0;
+	}
+	if (iov == NULL) {
+		return EINVAL;
+	}
+	/* Pass 1: validate EVERY entry before mutating a single byte (all-or-nothing) */
+	for (size_t i = 0U; i < niov; i++) {
+		if (iov[i].off > STUB_EFS_PART_SZ || iov[i].len > STUB_EFS_PART_SZ - iov[i].off ||
+		    (iov[i].len > 0U && iov[i].buf == NULL)) {
+			return EINVAL;
+		}
+	}
+	/* Pass 2: atomic commit to RAM shadow ONLY (ZERO disk writes) */
+	for (size_t i = 0U; i < niov; i++) {
+		if (iov[i].len > 0U) {
+			memcpy(g_efs_shadow[p] + iov[i].off, iov[i].buf, iov[i].len);
+			g_efs_dirty_mask |= (1U << (unsigned)p);
+			g_efs_shadow_writes++;
+		}
+	}
+	g_efs_iovec_writes++;
+	return 0;
+}
+
+int
+hakios_bb_efs_reset_shadow(uint32_t part_mask)
+{
+	if (!g_efs_ready) {
+		return ENXIO;
+	}
+	if (g_efs_fail_next_rollback) {
+		g_efs_fail_next_rollback = false;
+		return -1;
+	}
+	uint32_t want = (part_mask == 0U) ? g_efs_dirty_mask : (part_mask & ((1U << HAKIOS_EFS_COUNT) - 1U));
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		if ((want & (1U << p)) != 0U) {
+			memcpy(g_efs_shadow[p], g_efs_disk[p], STUB_EFS_PART_SZ);
+			g_efs_dirty_mask &= ~(1U << p);
+		}
+	}
+	g_efs_epoch++;
+	g_efs_rollbacks++;
+	return 0;
+}
+
+void
+hakios_bb_efs_set_fsg_readonly(bool ro)
+{
+	g_efs_fsg_ro = ro;
 }
 
 int
@@ -1181,9 +1263,10 @@ test_rmtfs_efs(void)
 	assert(memcmp(g_efs_disk[HAKIOS_EFS_FS1] + 8U * 512U, pat, sizeof(pat)) != 0); /* DISK UNTOUCHED! */
 	assert(hakios_bb_efs_verify() == 0);
 
-	/* Verify SSR handle reset: open callers close, EFS shadow preserved, reopen reads back written data */
-	mpss_m1_rmtfs_reset_handles(&rmtfs);
-	assert(!rmtfs.vfiles[0].open);
+	/* Verify non-rollback handle reset preserves EFS shadow, then SSR rollback restores clean baseline */
+	assert(rmtfs.efs_iovec_batches == 1U && g_efs_iovec_writes == 1U);
+	mpss_m1_rmtfs_reset_handles(&rmtfs, false);
+	assert(!rmtfs.vfiles[0].open && g_efs_rollbacks == 0U);
 	env.qcap.cnt = 0U; rp = 0U;
 	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
 	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 10U, QMI_RMTFS_OPEN, req, rp);
@@ -1196,6 +1279,84 @@ test_rmtfs_efs(void)
 	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 11U, QMI_RMTFS_RW_IOVEC, req, rp);
 	assert(memcmp(g_rmtfs_shm + 0x2000U, pat, sizeof(pat)) == 0);
 	assert(hakios_bb_efs_verify() == 0);
+
+	/* Wave 11: Multi-entry atomic write_iovec zero-torn-write check (entry #0 valid, entry #1 OOB -> 0 bytes mutated!) */
+	uint8_t iv_torn[1 + 2 * 12];
+	iv_torn[0] = 2U;
+	uint8_t pat2[2048];
+	memset(pat2, 0xA5U, sizeof(pat2));
+	memcpy(g_rmtfs_shm + 0x3000U, pat2, sizeof(pat2));
+	uint32_t t0[3] = { 24U, 0x3000U, 4U };                  /* valid 2 KiB at sector 24 */
+	uint32_t t1[3] = { STUB_EFS_PART_SZ / 512U - 1U, 0x3000U, 4U }; /* OOB past end of partition */
+	memcpy(iv_torn + 1U, t0, 12U);
+	memcpy(iv_torn + 13U, t1, 12U);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv_torn, sizeof(iv_torn)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 12U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+	/* Entry #0 MUST remain untouched (zero torn write) */
+	assert(memcmp(g_efs_shadow[HAKIOS_EFS_FS1] + 24U * 512U, g_efs_disk[HAKIOS_EFS_FS1] + 24U * 512U, sizeof(pat2)) == 0);
+
+	/* Wave 11: Large >64 KiB multi-entry atomic batch write (exercises dynamic staging + zero-leak free) */
+	memset(g_rmtfs_shm + 0x10000U, 0x3CU, 80U * 1024U);
+	uint32_t b0[3] = { 64U, 0x10000U, 80U };  /* 40 KiB */
+	uint32_t b1[3] = { 200U, 0x1A000U, 80U }; /* 40 KiB -> total 80 KiB > 64 KiB bounce */
+	memcpy(iv_torn + 1U, b0, 12U);
+	memcpy(iv_torn + 13U, b1, 12U);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid1));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv_torn, sizeof(iv_torn)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 13U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	assert(rmtfs.efs_iovec_batches == 2U && g_efs_iovec_writes == 2U);
+	assert(g_efs_shadow[HAKIOS_EFS_FS1][64U * 512U] == 0x3CU && g_efs_shadow[HAKIOS_EFS_FS1][200U * 512U] == 0x3CU);
+
+	/* Wave 11: Post-boot golden fsg read-only lock -> read succeeds, write returns EROFS (0 bytes mutated) */
+	hakios_bb_efs_set_fsg_readonly(true);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fsg", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 14U, QMI_RMTFS_OPEN, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	uint32_t cid_fsg = 0U;
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+	memcpy(&cid_fsg, v, 4U);
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid_fsg));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 15U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	memcpy(g_rmtfs_shm + 0x2000U, pat, sizeof(pat));
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid_fsg));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 16U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+	assert(rmtfs.fsg_ro_rejects == 1U && g_efs_fsg_ro_blocked == 1U);
+	assert(memcmp(g_efs_shadow[HAKIOS_EFS_FSG], g_efs_disk[HAKIOS_EFS_FSG], STUB_EFS_PART_SZ) == 0);
+
+	/* Wave 11: SSR handle reset with rollback_efs=true calls hakios_bb_efs_reset_shadow(0) & restores clean FS1 */
+	assert((g_efs_dirty_mask & (1U << HAKIOS_EFS_FS1)) != 0U);
+	mpss_m1_rmtfs_reset_handles(&rmtfs, true);
+	assert(rmtfs.open_active == 0U && rmtfs.efs_rollbacks == 1U && rmtfs.efs_rollback_errs == 0U);
+	assert(g_efs_rollbacks == 1U && g_efs_epoch == 1U && g_efs_dirty_mask == 0U);
+	assert(memcmp(g_efs_shadow[HAKIOS_EFS_FS1], g_efs_disk[HAKIOS_EFS_FS1], STUB_EFS_PART_SZ) == 0);
+	assert(g_efs_disk_writes == 0U && hakios_bb_efs_verify() == 0);
+
+	/* Simulated tamper during rollback increments efs_rollback_errs cleanly without corrupting live shadow */
+	g_efs_fail_next_rollback = true;
+	mpss_m1_rmtfs_reset_handles(&rmtfs, true);
+	assert(rmtfs.efs_rollback_errs == 1U && rmtfs.efs_rollbacks == 1U);
+
+	/* Re-open FS1 for OOB read test */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U, 17U, QMI_RMTFS_OPEN, req, rp);
+	assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
 
 	/* OOB phys_offset & excessive sector count rejected cleanly */
 	uint32_t e_bad[3] = { 0U, TEST_RMTFS_SZ - 512U, 4U };
@@ -1769,6 +1930,228 @@ test_w7_glink_rmtfs_tftp_longsoak(void)
 	printf("  [PASS] Wave 7 dark-screen SMEM/GLINK zero-leak, intent/TFTP backoff & RMTFS DEL_CLIENT/BYE reconnect\n");
 }
 
+static uint64_t
+fuzz_xorshift64(uint64_t *state)
+{
+	uint64_t x = *state;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	*state = x;
+	return x;
+}
+
+static void
+test_w11_glink_starve_and_100k_fuzz(void)
+{
+	/* 1. Deterministic unit tests for Wave 11 dark->wake GLINK TX intent starvation self-recovery */
+	struct mpss_gl_tx_starve_guard sg;
+	uint32_t streak = 4U; /* Simulate deep dark-screen 1000 ms backoff */
+	uint64_t last_req = 10000ULL;
+
+	mpss_gl_tx_starve_reset(&sg);
+	/* While still dark (no wake boost), streak=4 suppresses INTENT_REQ within <1000 ms */
+	assert(!mpss_gl_tx_starve_on_eagain(&sg, last_req, 512U, &streak, true, 512U, 10080ULL));
+	/* Continuous EAGAIN >= 150 ms with >= 50 ms gap triggers starvation recovery & resets streak=0 */
+	assert(mpss_gl_tx_starve_on_eagain(&sg, last_req, 512U, &streak, true, 512U, 10240ULL));
+	assert(streak == 0U && sg.starve_recoveries == 1U);
+	mpss_gl_tx_starve_on_tx_ok(&sg);
+	assert(sg.starve_since_ms == 0U && sg.eagain_burst == 0U);
+
+	/* Dark->wake boost resets streak=4 -> 0 and caps INTENT_REQ gap to <= 50 ms for 2000 ms */
+	streak = 4U;
+	mpss_gl_tx_starve_on_wake(&sg, &streak, 20000ULL);
+	assert(streak == 0U && sg.wake_boosts == 1U && mpss_gl_tx_starve_in_wake_boost(&sg, 20500ULL));
+	assert(!mpss_gl_tx_starve_in_wake_boost(&sg, 22000ULL));
+	assert(mpss_gl_tx_starve_on_eagain(&sg, 20000ULL, 512U, &streak, true, 512U, 20050ULL));
+	assert(!mpss_gl_tx_starve_on_eagain(&sg, 20050ULL, 512U, &streak, true, 512U, 20070ULL));
+	assert(mpss_gl_tx_starve_on_eagain(&sg, 20050ULL, 512U, &streak, true, 512U, 20100ULL));
+
+	/* Stale TX intent eviction boundary (29,999 ms keep; 30,000 ms evict) */
+	assert(!mpss_gl_tx_stale_should_evict(true, true, 1000ULL, 30999ULL));
+	assert(mpss_gl_tx_stale_should_evict(true, true, 1000ULL, 31000ULL));
+	assert(!mpss_gl_tx_stale_should_evict(false, true, 1000ULL, 99999ULL));
+
+	/* 2. 100,000-step deterministic state-machine fuzz (Proxy + SSR + GLINK starve + TFTP + Idle + IPA PM + RMTFS) */
+	uint64_t rng = 0x5EED11C0FFEE789BULL;
+	uint64_t now = 1000ULL;
+	struct mpss_proxy_tracker pt;
+	struct mpss_ssr_tracker ssr;
+	struct mpss_gl_tx_starve_guard fsg;
+	struct mpss_tftp_guard tg;
+	struct mpss_m1_idle_state idl;
+	struct mpss_ipa_pm_state ipm;
+	uint32_t gl_streak = 0U, last_req_sz = 0U;
+	uint64_t last_req_ms = 0ULL;
+	uint32_t ssr_max = 3U;
+
+	memset(&pt, 0, sizeof(pt));
+	mpss_proxy_tracker_begin_attempt(&pt);
+	pt.held_mask = MPSS_PROXY_ALL;
+	mpss_ssr_tracker_reset(&ssr);
+	mpss_gl_tx_starve_reset(&fsg);
+	mpss_tftp_guard_init(&tg);
+	mpss_m1_idle_reset(&idl);
+	mpss_ipa_pm_reset(&ipm, now);
+
+	struct rmtfs_env env;
+	memset(&env, 0, sizeof(env));
+	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
+	uint8_t *bounce = (uint8_t *)malloc(MPSS_M1_RMTFS_BOUNCE_SZ);
+	assert(g_rmtfs_shm != NULL && bounce != NULL);
+	struct mpss_m1_rmtfs rmtfs;
+	struct mpss_m1_rmtfs_ops rops = {
+		.ctx = &env, .tx = cap_qmi_tx, .log = NULL,
+		.write_shared = rmtfs_wr_shm, .zero_shared = rmtfs_zero_shm,
+		.read_shared = rmtfs_rd_shm, .barrier = rmtfs_bar,
+	};
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+	hakios_bb_efs_set_fsg_readonly(true);
+
+	static const char *const fuzz_paths[5] = {
+		"/boot/modem_fs1", "/boot/modem_fs2", "/boot/modem_fsg", "/boot/modem_fsc", "/boot/ztecfg",
+	};
+
+	for (uint32_t step = 0U; step < 100000U; step++) {
+		uint64_t r = fuzz_xorshift64(&rng);
+		uint32_t dt = (uint32_t)(r % 400U);
+		now += (uint64_t)dt;
+		uint32_t op = (uint32_t)((r >> 12) & 0x7U);
+
+		if (op == 0U) {
+			/* Proxy handover / retry / fallback state machine */
+			uint32_t smp = (uint32_t)((r >> 20) & 0xFU);
+			bool rdy = ((r >> 24) & 1U) != 0U;
+			bool glo = ((r >> 25) & 1U) != 0U;
+			enum mpss_proxy_action act = mpss_proxy_handover_eval(&pt, smp, rdy, glo, now);
+			if (act == MPSS_PROXY_ACT_DROP_CE0_POST_AUTH) {
+				uint32_t dr = 0U, fl = 0U;
+				mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_CE0, MPSS_PROXY_CE0, &dr, &fl);
+			} else if (act == MPSS_PROXY_ACT_DROP_ALL_HANDOVER || act == MPSS_PROXY_ACT_DROP_ALL_FALLBACK) {
+				uint32_t ok_m = (uint32_t)((r >> 26) & MPSS_PROXY_ALL);
+				uint32_t dr = 0U, fl = 0U;
+				mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_ALL, ok_m, &dr, &fl);
+			} else if ((r & 0x3FFU) == 0U) {
+				mpss_proxy_tracker_begin_attempt(&pt);
+				pt.held_mask = MPSS_PROXY_ALL;
+			}
+			assert((pt.held_mask & ~MPSS_PROXY_ALL) == 0U);
+		} else if (op == 1U) {
+			/* Bounded SSR policy + periodic reset after hitting total cap */
+			uint32_t bo = 0U;
+			enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+			bool crashed = ((r >> 20) & 1U) != 0U;
+			bool fatal = ((r >> 21) & 1U) != 0U;
+			bool ssreq = ((r >> 22) & 1U) != 0U;
+			int32_t rms = ((r >> 23) & 3U) == 0U ? -1 : 380;
+			uint64_t up_ms = ((r >> 25) & 3U) == 0U ? 350000ULL : 12000ULL;
+			bool allow = mpss_ssr_policy_eval(&ssr, crashed, fatal, ssreq, rms, up_ms,
+			    ((r >> 27) & 7U) == 0U ? -1 : 0, 0,
+			    ((r >> 30) & 7U) == 0U, ((r >> 33) & 7U) != 0U,
+			    ((r >> 36) & 15U) == 0U, ssr_max, &bo, &deny);
+			assert(ssr.total_restarts <= MPSS_SSR_TOTAL_CAP);
+			assert(ssr.window_restarts <= ssr_max);
+			assert(!allow || (bo >= MPSS_SSR_BACKOFF_0_MS && bo <= MPSS_SSR_BACKOFF_MAX_MS));
+			if (deny == MPSS_SSR_DENY_TOTAL_CAP || deny == MPSS_SSR_DENY_WINDOW_EXHAUSTED) {
+				mpss_ssr_tracker_reset(&ssr);
+			}
+		} else if (op == 2U) {
+			/* Dark->wake GLINK TX intent starvation guard + FIFO index sanity */
+			uint32_t fsz = 16384U;
+			uint32_t fh = (uint32_t)((r >> 20) % 20000U);
+			uint32_t ft = (uint32_t)((r >> 36) % 20000U);
+			bool valid = mpss_gl_fifo_indices_valid(fh, ft, fsz);
+			assert(valid == (fh < fsz && ft < fsz));
+			if (((r >> 16) & 7U) == 0U) {
+				mpss_gl_tx_starve_on_wake(&fsg, &gl_streak, now);
+				assert(gl_streak == 0U);
+			} else if (((r >> 16) & 7U) == 1U) {
+				mpss_gl_tx_starve_on_tx_ok(&fsg);
+				assert(fsg.starve_since_ms == 0U);
+			} else {
+				uint32_t req_len = 64U + (uint32_t)((r >> 24) & 0xFFFU);
+				bool fits = ((r >> 19) & 1U) != 0U;
+				if (mpss_gl_tx_starve_on_eagain(&fsg, last_req_ms, last_req_sz,
+				    &gl_streak, fits, req_len, now)) {
+					last_req_ms = now;
+					last_req_sz = req_len;
+				}
+				assert(gl_streak <= 8U);
+			}
+		} else if (op == 3U) {
+			/* Dark-screen idle + IPA PM + TFTP guard */
+			uint64_t smp_ms = 0ULL;
+			bool p_dark = ((r >> 16) & 1U) != 0U;
+			bool allow_d = ((r >> 17) & 1U) != 0U;
+			bool work = ((r >> 18) & 1U) != 0U;
+			uint32_t w = mpss_m1_idle_step(&idl, p_dark, allow_d, work, false, 0U, 16U, false, true, &smp_ms);
+			assert(w >= MPSS_M1_SLEEP_BUSY_MS && w <= MPSS_M1_SLEEP_DARK_MS);
+			enum mpss_ipa_pm_action pa = mpss_ipa_pm_eval(&ipm, true, true, p_dark, allow_d,
+			    idl.dark_backoff, work, now);
+			if (pa == MPSS_IPA_PM_ENTER_DARK_IDLE) ipm.dark_idle = true;
+			if (pa == MPSS_IPA_PM_EXIT_DARK_IDLE) ipm.dark_idle = false;
+			enum mpss_tftp_guard_action ta = mpss_tftp_guard_before_poll(&tg, ((r >> 19) & 1U) != 0U,
+			    ((r >> 20) & 3U) != 0U, now);
+			if (ta == MPSS_TFTP_G_POLL) {
+				mpss_tftp_guard_after_poll(&tg, ((r >> 22) & 1U) != 0U,
+				    (r >> 24) & 0xFFULL, now);
+			} else if (ta == MPSS_TFTP_G_FLUSH_RESET) {
+				mpss_tftp_guard_reset_backoff(&tg);
+			}
+		} else {
+			/* RMTFS randomized OPEN / RW_IOVEC (valid + OOB + fsg RO) / DEL_CLIENT / BYE / SSR rollback */
+			uint8_t req[128];
+			uint32_t rp = 0U;
+			uint32_t sub = (uint32_t)((r >> 16) & 0x7U);
+			env.qcap.cnt = 0U;
+			if (sub <= 1U) {
+				const char *p = fuzz_paths[(r >> 20) % 5U];
+				assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, p, (uint16_t)strlen(p)));
+				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 300U + (uint32_t)((r >> 24) & 3U),
+				    (uint16_t)step, QMI_RMTFS_OPEN, req, rp);
+			} else if (sub <= 4U) {
+				uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
+				uint8_t dir = (uint8_t)((r >> 24) & 1U);
+				uint8_t iv[1 + 2 * 12];
+				iv[0] = 1U + (uint8_t)((r >> 25) & 1U);
+				uint32_t sec0 = (uint32_t)((r >> 26) % 540U); /* deliberately hits OOB > 512! */
+				uint32_t cnt0 = 1U + (uint32_t)((r >> 36) % 4U);
+				uint32_t e0[3] = { sec0, 0x1000U, cnt0 };
+				uint32_t e1[3] = { (sec0 + 10U) % 540U, 0x3000U, 1U };
+				memcpy(iv + 1U, e0, 12U);
+				memcpy(iv + 13U, e1, 12U);
+				assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid));
+				assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir, 1U));
+				assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, iv, (uint16_t)(1U + 12U * iv[0])));
+				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 300U, (uint16_t)step, QMI_RMTFS_RW_IOVEC, req, rp);
+			} else if (sub == 5U) {
+				(void)mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 300U + (uint32_t)((r >> 20) & 3U),
+				    ((r >> 24) & 3U) == 0U);
+			} else if (sub == 6U) {
+				uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
+				assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, cid));
+				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 300U, (uint16_t)step, QMI_RMTFS_CLOSE, req, rp);
+			} else {
+				mpss_m1_rmtfs_reset_handles(&rmtfs, ((r >> 20) & 1U) != 0U);
+			}
+			assert(rmtfs.open_active <= MPSS_RMTFS_MAX_VFILES);
+			assert(g_efs_disk_writes == 0U);
+			assert((g_efs_dirty_mask & (1U << HAKIOS_EFS_FSG)) == 0U);
+		}
+	}
+
+	assert(g_efs_disk_writes == 0U && hakios_bb_efs_verify() == 0);
+	assert(memcmp(g_efs_shadow[HAKIOS_EFS_FSG], g_efs_disk[HAKIOS_EFS_FSG], STUB_EFS_PART_SZ) == 0);
+	assert(fsg.wake_boosts > 0U && rmtfs.efs_rollbacks > 0U && rmtfs.fsg_ro_rejects > 0U);
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	free(bounce);
+	free(g_rmtfs_shm);
+	g_rmtfs_shm = NULL;
+
+	printf("  [PASS] Wave 11 dark->wake GLINK TX starvation recovery + 100,000-step deterministic ASan+UBSan state-machine fuzz (0 disk writes, 0 leaks)\n");
+}
+
 int
 main(void)
 {
@@ -1781,6 +2164,7 @@ main(void)
 	test_v23_ipa_rpmh_and_irq_idle();
 	test_w6_proxy_and_ssr_policy();
 	test_w7_glink_rmtfs_tftp_longsoak();
+	test_w11_glink_starve_and_100k_fuzz();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -1878,7 +2262,7 @@ def check_static_invariants() -> None:
     assert "mpss_tftp_guard_before_poll(" in modem_code
     assert "mpss_tftp_guard_after_poll(" in modem_code
 
-    # 3e. Wave 8-10 readonly live verifier hygiene, serial replay & zero-CDN report invariants
+    # 3e. Wave 8-11 readonly live verifier hygiene, serial replay, compare & zero-CDN report invariants
     assert VERIFY_LIVE_PY.is_file(), "missing Wave 8 scripts/kernel/verify_mpss_live.py!"
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
     vtxt = VERIFY_LIVE_PY.read_text(encoding="utf-8")
@@ -1887,9 +2271,19 @@ def check_static_invariants() -> None:
     assert 'VERIFY_SCHEMA = "nx789j.mpss.verify.v1"' in vtxt
     assert 'SERIES_SCHEMA = "nx789j.mpss.series.v1"' in vtxt
     assert 'SERIAL_SCHEMA = "nx789j.mpss.serial.v1"' in vtxt
+    assert 'COMPARE_SCHEMA = "nx789j.mpss.compare.v1"' in vtxt
     assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
-    assert "def verify_mpss_serial_log(" in vtxt and "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
+    assert "def verify_mpss_serial_log(" in vtxt and "def compare_mpss_verdicts(" in vtxt
+    assert "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
     assert "html.escape(" in vtxt
+
+    # 3f. Wave 11 atomic EFS write_iovec / SSR rollback / post-boot fsg RO + GLINK TX starvation recovery invariants
+    assert "hakios_bb_efs_write_iovec(" in modem_code
+    assert "hakios_bb_efs_reset_shadow(0U)" in modem_code
+    assert "hakios_bb_efs_set_fsg_readonly(true)" in modem_code
+    assert "mpss_gl_tx_starve_on_wake(" in modem_code
+    assert "mpss_gl_tx_starve_on_eagain(" in modem_code
+    assert "mpss_gl_tx_stale_should_evict(" in modem_code
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:
@@ -2131,7 +2525,8 @@ def check_xnu_shadow_compile() -> None:
 
         allowed_new_efs = {
             "_hakios_bb_efs_load", "_hakios_bb_efs_ready", "_hakios_bb_efs_size",
-            "_hakios_bb_efs_read", "_hakios_bb_efs_write", "_hakios_bb_efs_verify",
+            "_hakios_bb_efs_read", "_hakios_bb_efs_write", "_hakios_bb_efs_write_iovec",
+            "_hakios_bb_efs_verify", "_hakios_bb_efs_reset_shadow", "_hakios_bb_efs_set_fsg_readonly",
         }
         if mk_syms:
             known = mk_syms | tftp_def | defined_syms(modem_o) | efs_def | m3_def

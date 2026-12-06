@@ -42,6 +42,7 @@ from typing import Any
 VERIFY_SCHEMA = "nx789j.mpss.verify.v1"
 SERIES_SCHEMA = "nx789j.mpss.series.v1"
 SERIAL_SCHEMA = "nx789j.mpss.serial.v1"
+COMPARE_SCHEMA = "nx789j.mpss.compare.v1"
 SSR_TOTAL_CAP = 16
 
 VALID_PROFILES = (
@@ -1969,7 +1970,280 @@ def run_offline_serial_suite() -> dict[str, Any]:
 
 
 # ==========================================================================
-# Wave 10: Zero-CDN Offline HTML (Inline SVG) & GFM Markdown Report Exporters
+# Wave 11: Read-Only Cross-Wave MPSS Regression Comparison (--compare)
+# ==========================================================================
+
+COMPARABLE_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA})
+
+
+def compare_mpss_verdicts(
+    base: dict[str, Any],
+    cur: dict[str, Any],
+    max_ready_ms_reg: int = 150,
+    base_label: str = "base",
+    cur_label: str = "cur",
+) -> dict[str, Any]:
+    """Compare two read-only MPSS verdicts (verify/series/serial) and flag any regression."""
+    checks: list[dict[str, Any]] = []
+    metrics: list[dict[str, Any]] = []
+    regressions: list[str] = []
+
+    def add(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            regressions.append(f"{name}: {detail}")
+
+    def add_metric(name: str, bval: Any, cval: Any, ok: bool, note: str = "") -> None:
+        delta: Any = None
+        if isinstance(bval, int) and not isinstance(bval, bool) and isinstance(cval, int) and not isinstance(cval, bool):
+            delta = cval - bval
+        metrics.append({"name": name, "base": bval, "cur": cval, "delta": delta, "ok": bool(ok), "note": note})
+
+    b_schema = str(base.get("schema") or "")
+    c_schema = str(cur.get("schema") or "")
+    schema_ok = (b_schema in COMPARABLE_SCHEMAS) and (b_schema == c_schema)
+    add("compare_schema_match", schema_ok, f"base={b_schema!r} cur={c_schema!r}")
+
+    ro_ok = (base.get("readonly") is True) and (cur.get("readonly") is True)
+    add("compare_both_readonly", ro_ok, f"base={base.get('readonly')} cur={cur.get('readonly')}")
+
+    b_verd = str(base.get("verdict") or "FAIL")
+    c_verd = str(cur.get("verdict") or "FAIL")
+    verd_ok = (c_verd == "PASS")
+    add("compare_no_verdict_regression", verd_ok, f"base={b_verd} -> cur={c_verd}")
+    add_metric("verdict", b_verd, c_verd, verd_ok)
+
+    b_fail = int(base.get("checks_failed", 0) or 0)
+    c_fail = int(cur.get("checks_failed", 0) or 0)
+    b_pass = int(base.get("checks_passed", 0) or 0)
+    c_pass = int(cur.get("checks_passed", 0) or 0)
+    fail_ok = (c_fail == 0 and c_fail <= b_fail)
+    add("compare_checks_failed_zero", fail_ok, f"failed: {b_fail} -> {c_fail}; passed: {b_pass} -> {c_pass}")
+    add_metric("checks_passed", b_pass, c_pass, c_pass >= b_pass or c_fail == 0)
+    add_metric("checks_failed", b_fail, c_fail, fail_ok)
+
+    # Negative guard parity (if present on either side)
+    b_ng = base.get("negative_guards") if isinstance(base.get("negative_guards"), dict) else {}
+    c_ng = cur.get("negative_guards") if isinstance(cur.get("negative_guards"), dict) else {}
+    if b_ng or c_ng:
+        ng_bad = [k for k, v in c_ng.items() if v != "CAUGHT"]
+        ng_lost = [k for k, v in b_ng.items() if v == "CAUGHT" and c_ng.get(k) != "CAUGHT"]
+        ng_ok = (len(ng_bad) == 0 and len(ng_lost) == 0)
+        add("compare_negative_guards_intact", ng_ok,
+            f"base={len(b_ng)} cur={len(c_ng)} bad={ng_bad[:4]} lost={ng_lost[:4]}")
+        add_metric("negative_guards_caught",
+            sum(1 for v in b_ng.values() if v == "CAUGHT"),
+            sum(1 for v in c_ng.values() if v == "CAUGHT"),
+            ng_ok)
+
+    if schema_ok and b_schema == VERIFY_SCHEMA:
+        bs = base.get("summary") if isinstance(base.get("summary"), dict) else {}
+        cs = cur.get("summary") if isinstance(cur.get("summary"), dict) else {}
+        bc = bs.get("chk") if isinstance(bs.get("chk"), dict) else {}
+        cc = cs.get("chk") if isinstance(cs.get("chk"), dict) else {}
+
+        if bs or cs:
+            b_efs = bs.get("efs_verify_rc")
+            c_efs = cs.get("efs_verify_rc")
+            efs_ok = (c_efs in (None, 0))
+            add("compare_efs_lun5_clean", efs_ok, f"efs_rc: {b_efs} -> {c_efs}")
+            add_metric("efs_verify_rc", b_efs, c_efs, efs_ok)
+
+        if bc and cc:
+            bp = bc.get("proxy_held", 0)
+            cp = cc.get("proxy_held", 0)
+            p_ok = (cp == 0)
+            add("compare_proxy_released", p_ok, f"proxy_held: 0x{bp:x} -> 0x{cp:x}")
+            add_metric("proxy_held", bp, cp, p_ok)
+
+            bl = bc.get("leak", 0)
+            cl = cc.get("leak", 0)
+            l_ok = (cl == 0 and cl <= bl)
+            add("compare_zero_leak_regression", l_ok, f"leak: {bl} -> {cl}")
+            add_metric("leaked_buffers", bl, cl, l_ok)
+
+            b_s1_ok = (bc.get("sub1_phase") == "done" and (bc.get("sub1_en_after") == 0 or bc.get("sub1_skipped") == 1))
+            c_s1_ok = (cc.get("sub1_phase") == "done" and (cc.get("sub1_en_after") == 0 or cc.get("sub1_skipped") == 1))
+            s1_ok = c_s1_ok or (not b_s1_ok and c_s1_ok)
+            add("compare_sub1_no_regression", s1_ok,
+                f"sub1: {bc.get('sub1_phase')}/{bc.get('sub1_en_after')} -> {cc.get('sub1_phase')}/{cc.get('sub1_en_after')}")
+            add_metric("sub1_phase", bc.get("sub1_phase"), cc.get("sub1_phase"), s1_ok)
+
+            b_ssr_c = int(bc.get("ssr_crashes", 0) or 0)
+            c_ssr_c = int(cc.get("ssr_crashes", 0) or 0)
+            b_ssr_t = int(bc.get("ssr_total_restarts", 0) or 0)
+            c_ssr_t = int(cc.get("ssr_total_restarts", 0) or 0)
+            ssr_ok = (c_ssr_c <= b_ssr_c and c_ssr_t <= b_ssr_t and c_ssr_t <= SSR_TOTAL_CAP)
+            add("compare_no_ssr_regression", ssr_ok, f"ssr_c: {b_ssr_c}->{c_ssr_c}, ssr_tot: {b_ssr_t}->{c_ssr_t}")
+            add_metric("ssr_total_restarts", b_ssr_t, c_ssr_t, ssr_ok)
+
+    elif schema_ok and b_schema == SERIES_SCHEMA:
+        bd = base.get("deltas") if isinstance(base.get("deltas"), dict) else {}
+        cd = cur.get("deltas") if isinstance(cur.get("deltas"), dict) else {}
+        if bd or cd:
+            b_sc = int(bd.get("ssr_crashes", 0) or 0)
+            c_sc = int(cd.get("ssr_crashes", 0) or 0)
+            b_st = int(bd.get("ssr_total_restarts", 0) or 0)
+            c_st = int(cd.get("ssr_total_restarts", 0) or 0)
+            ssr_ok = (c_sc <= b_sc and c_st <= b_st)
+            add("compare_series_no_ssr_regression", ssr_ok, f"delta_c: {b_sc}->{c_sc}, delta_tot: {b_st}->{c_st}")
+            add_metric("series_ssr_delta", b_st, c_st, ssr_ok)
+        b_rows = _extract_series_rows(base)
+        c_rows = _extract_series_rows(cur)
+        if b_rows and c_rows:
+            bl_max = max((r.get("leak") or 0) for r in b_rows)
+            cl_max = max((r.get("leak") or 0) for r in c_rows)
+            l_ok = (cl_max == 0 and cl_max <= bl_max)
+            add("compare_series_zero_leak", l_ok, f"max_leak: {bl_max} -> {cl_max}")
+            add_metric("series_max_leak", bl_max, cl_max, l_ok)
+
+            cp_bad = [r.get("proxy_held") for r in c_rows if r.get("proxy_held") not in (None, 0)]
+            p_ok = len(cp_bad) == 0
+            add("compare_series_proxy_clean", p_ok, f"cur_nonzero_proxy_frames={len(cp_bad)}")
+            add_metric("series_nonzero_proxy_frames", 0, len(cp_bad), p_ok)
+
+    elif schema_ok and b_schema == SERIAL_SCHEMA:
+        bs = base.get("summary") if isinstance(base.get("summary"), dict) else {}
+        cs = cur.get("summary") if isinstance(cur.get("summary"), dict) else {}
+        if bs or cs:
+            b_efs_b = int(bs.get("efs_bad_rc", 0) or 0)
+            c_efs_b = int(cs.get("efs_bad_rc", 0) or 0)
+            add("compare_serial_efs_clean", c_efs_b == 0, f"efs_bad_rc: {b_efs_b} -> {c_efs_b}")
+            add_metric("serial_efs_bad_rc", b_efs_b, c_efs_b, c_efs_b == 0)
+
+            b_rem = bs.get("final_proxy_rem")
+            c_rem = cs.get("final_proxy_rem")
+            p_ok = (c_rem == 0)
+            add("compare_serial_proxy_clean", p_ok, f"final_proxy_rem: {b_rem} -> {c_rem}")
+            add_metric("serial_final_proxy_rem", b_rem, c_rem, p_ok)
+
+            b_ssr = int(bs.get("ssr_events", 0) or 0)
+            c_ssr = int(cs.get("ssr_events", 0) or 0)
+            b_fat = int(bs.get("fatals", 0) or 0)
+            c_fat = int(cs.get("fatals", 0) or 0)
+            ssr_ok = (c_ssr <= b_ssr and c_fat <= b_fat)
+            add("compare_serial_no_ssr_regression", ssr_ok, f"ssr: {b_ssr}->{c_ssr}, fatals: {b_fat}->{c_fat}")
+            add_metric("serial_ssr_events", b_ssr, c_ssr, ssr_ok)
+
+            b_rms = bs.get("last_ready_ms")
+            c_rms = cs.get("last_ready_ms")
+            if isinstance(b_rms, int) and isinstance(c_rms, int):
+                reg_ms = c_rms - b_rms
+                rms_ok = (reg_ms <= max_ready_ms_reg)
+                add("compare_boot_ready_ms_budget", rms_ok,
+                    f"ready_ms: {b_rms} -> {c_rms} (delta={reg_ms:+d} ms, max_reg=+{max_ready_ms_reg} ms)")
+                add_metric("boot_ready_ms", b_rms, c_rms, rms_ok, f"budget=+{max_ready_ms_reg}ms")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": COMPARE_SCHEMA,
+        "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
+        "readonly": True,
+        "mode": "cross-wave-compare",
+        "compared_schema": b_schema if schema_ok else f"{b_schema} vs {c_schema}",
+        "base_label": base_label,
+        "cur_label": cur_label,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "metrics": metrics,
+        "regressions": regressions,
+    }
+
+
+def run_offline_compare_suite() -> dict[str, Any]:
+    """Deterministic cross-wave MPSS comparison suite (3 positive + 5 negative regression guards)."""
+    cmp_results: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+
+    # 3 positive comparison fixtures
+    v_base = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
+    v_cur = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
+    r_v = compare_mpss_verdicts(v_base, v_cur, base_label="wave10-dark", cur_label="wave11-dark")
+
+    s_base = verify_mpss_series(_make_series_fixture("dark-wake-cycle"), series_profile="dark-wake-cycle")
+    s_cur = verify_mpss_series(_make_series_fixture("dark-wake-cycle"), series_profile="dark-wake-cycle")
+    r_s = compare_mpss_verdicts(s_base, s_cur, base_label="wave10-series", cur_label="wave11-series")
+
+    c6_base = verify_mpss_serial_log(_make_serial_fixture("clean-boot"), serial_profile="clean-boot")
+    c6_fast = verify_mpss_serial_log(
+        _make_serial_fixture("clean-boot").replace("MPSS READY in 412 ms", "MPSS READY in 365 ms"),
+        serial_profile="clean-boot",
+    )
+    r_c6 = compare_mpss_verdicts(c6_base, c6_fast, max_ready_ms_reg=150, base_label="wave10-com6", cur_label="wave11-com6")
+
+    for tag, res in (
+        ("verify-no-regression", r_v),
+        ("series-no-regression", r_s),
+        ("serial-improved-ready-ms", r_c6),
+    ):
+        cmp_results[tag] = {
+            "verdict": res["verdict"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+            "regressions": len(res["regressions"]),
+        }
+        total_passed += res["checks_passed"]
+        total_failed += res["checks_failed"]
+        if res["verdict"] != "PASS":
+            all_ok = False
+
+    # 5 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
+    m1_b, m2_b, _ = _make_fixture("healthy-resident")
+    v_fail = verify_mpss_snapshot(m1_b.replace("vrc=0", "vrc=-5"), m2_b, -5, expect_profile="healthy-resident")
+    v_ssr_up = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="any")
+    v_proxy_bad = verify_mpss_snapshot(
+        m1_b.replace("held=0x0", "held=0x3"),
+        m2_b.replace("proxy=0x0", "proxy=0x3").replace("chk(ok=1", "chk(ok=0"),
+        0,
+        expect_profile="any",
+    )
+    v_leak_bad = verify_mpss_snapshot(
+        m1_b,
+        m2_b.replace("leak=0/glq0/glf0/", "leak=2/glq0/glf2/").replace("chk(ok=1", "chk(ok=0"),
+        0,
+        expect_profile="any",
+    )
+    c6_slow = verify_mpss_serial_log(
+        _make_serial_fixture("clean-boot").replace("MPSS READY in 412 ms", "MPSS READY in 890 ms"),
+        serial_profile="clean-boot",
+    )
+
+    neg_cases: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
+        ("tamper_compare_verdict_drop", v_base, v_fail),
+        ("tamper_compare_ssr_regression", v_base, v_ssr_up),
+        ("tamper_compare_proxy_leak_regression", v_base, v_proxy_bad),
+        ("tamper_compare_leak_regression", v_base, v_leak_bad),
+        ("tamper_compare_ready_ms_regression", c6_base, c6_slow),
+    ]
+    neg_results: dict[str, str] = {}
+    for name, b_doc, c_doc in neg_cases:
+        res = compare_mpss_verdicts(b_doc, c_doc, max_ready_ms_reg=150)
+        caught = res["verdict"] == "FAIL" and len(res["regressions"]) >= 1
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": COMPARE_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-compare-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "compare_cases": cmp_results,
+        "negative_guards": neg_results,
+    }
+
+
+# ==========================================================================
+# Wave 10-11: Zero-CDN Offline HTML (Inline SVG) & GFM Markdown Report Exporters
 # ==========================================================================
 
 def _esc(val: Any) -> str:
@@ -2247,6 +2521,36 @@ def _render_snapshot_gauge_svg(verdict: dict[str, Any]) -> str:
     return "".join(parts)
 
 
+def _render_compare_svg(verdict: dict[str, Any]) -> str:
+    """Render compact dark inline SVG regression bar chart for cross-wave --compare verdicts."""
+    metrics = verdict.get("metrics") if isinstance(verdict.get("metrics"), list) else []
+    w = 760
+    h = max(120, 48 + len(metrics) * 28)
+    parts = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Cross-Wave MPSS Regression Comparison">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="10" fill="#0f172a"/>',
+        f'<text x="18" y="24" fill="#e2e8f0" font-family="sans-serif" font-size="12" font-weight="600">'
+        f'Cross-Wave MPSS Diff ({_esc(verdict.get("base_label", "base"))} vs {_esc(verdict.get("cur_label", "cur"))})</text>',
+    ]
+    if not metrics:
+        parts.append(
+            '<text x="380" y="72" text-anchor="middle" fill="#94a3b8" font-family="monospace" font-size="12">'
+            'No comparable numeric metrics</text>'
+        )
+    for idx, m in enumerate(metrics):
+        y = 42 + idx * 28
+        ok = bool(m.get("ok", True))
+        col = "#22c55e" if ok else "#ef4444"
+        d_txt = "" if m.get("delta") is None else f" (delta={m['delta']:+d})"
+        val_txt = f"{m.get('base')} -> {m.get('cur')}{d_txt}"
+        parts.append(f'<text x="18" y="{y + 13}" fill="#cbd5e1" font-family="monospace" font-size="11">{_esc(str(m.get("name", "?"))[:22])}</text>')
+        parts.append(f'<rect x="200" y="{y}" width="260" height="16" rx="4" fill="#1e293b"/>')
+        parts.append(f'<rect x="200" y="{y}" width="{260 if ok else 90}" height="16" rx="4" fill="{col}"/>')
+        parts.append(f'<text x="472" y="{y + 13}" fill="#e2e8f0" font-family="monospace" font-size="11">{_esc(val_txt)}</text>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def render_report_html(
     verdict: dict[str, Any],
     series_rows: list[dict[str, Any]] | None = None,
@@ -2266,6 +2570,8 @@ def render_report_html(
     )
 
     svg_blocks: list[str] = []
+    if schema == COMPARE_SCHEMA and isinstance(verdict.get("metrics"), list):
+        svg_blocks.append(f'<div class="chart">{_render_compare_svg(verdict)}</div>')
     if rows:
         svg_blocks.append(f'<div class="chart">{_render_series_timeline_svg(rows)}</div>')
     if tl:
@@ -2314,6 +2620,20 @@ def render_report_html(
         err_html = f'<div class="err"><strong>Error:</strong> {_esc(verdict["error"])}</div>'
 
     tables_html: list[str] = []
+    if isinstance(verdict.get("metrics"), list) and verdict["metrics"]:
+        trows = "".join(
+            f'<tr><td>{_esc(m.get("name"))}</td>'
+            f'<td>{_esc(m.get("base"))}</td>'
+            f'<td>{_esc(m.get("cur"))}</td>'
+            f'<td>{_esc(m.get("delta") if m.get("delta") is not None else "-")}</td>'
+            f'<td class="{"ok" if m.get("ok") else "bad"}">{"OK" if m.get("ok") else "REGRESSION"}</td></tr>'
+            for m in verdict["metrics"]
+        )
+        tables_html.append(
+            '<h2>Cross-Wave Metric Diff</h2>'
+            '<table><thead><tr><th>Metric</th><th>Base</th><th>Current</th><th>Delta</th><th>Status</th></tr></thead>'
+            f'<tbody>{trows}</tbody></table>'
+        )
     if isinstance(verdict.get("checks"), list) and verdict["checks"]:
         trows = "".join(
             f'<tr><td>{_esc(c.get("name"))}</td>'
@@ -2509,6 +2829,15 @@ def render_report_markdown(
                 f"| L{ev.get('line', '-')} | `{md_cell(ev.get('lane', '-'))}` | `{md_cell(ev.get('label', '-'))}` | **{st}** | {md_cell(ev.get('detail', ''))} |"
             )
 
+    if isinstance(verdict.get("metrics"), list) and verdict["metrics"]:
+        lines.extend(["", "## Cross-Wave Metric Diff", "", "| Metric | Base | Current | Delta | Status |", "| --- | --- | --- | --- | --- |"])
+        for m in verdict["metrics"]:
+            st = "OK" if m.get("ok") else "REGRESSION"
+            d_s = "-" if m.get("delta") is None else f"{m['delta']:+d}"
+            lines.append(
+                f"| `{md_cell(m.get('name', '?'))}` | `{md_cell(m.get('base'))}` | `{md_cell(m.get('cur'))}` | `{d_s}` | **{st}** |"
+            )
+
     if isinstance(verdict.get("checks"), list) and verdict["checks"]:
         lines.extend(["", "## Verification Checks", "", "| Check | Result | Detail |", "| --- | --- | --- |"])
         for c in verdict["checks"]:
@@ -2575,6 +2904,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_series_suite()
     if fixture == "serial-all":
         return run_offline_serial_suite()
+    if fixture == "compare-all":
+        return run_offline_compare_suite()
     if fixture != "all":
         m1, m2, efs_rc = _make_fixture(fixture)
         return verify_mpss_snapshot(m1, m2, efs_rc, expect_profile=fixture)
@@ -2742,12 +3073,20 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         all_ok = False
     neg_results.update(serial_suite["negative_guards"])
 
-    # Wave 10: Zero-CDN offline HTML/SVG & Markdown exporter + strict XSS escaping self-check
+    compare_suite = run_offline_compare_suite()
+    total_passed += compare_suite["checks_passed"]
+    total_failed += compare_suite["checks_failed"]
+    if compare_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(compare_suite["negative_guards"])
+
+    # Wave 10-11: Zero-CDN offline HTML/SVG & Markdown exporter + strict XSS escaping self-check
     rep_checks_ok = True
     snap_v = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="ssr-recovered")
     ser_v = verify_mpss_series(_make_series_fixture("ssr-recovery-transition"), series_profile="ssr-recovery-transition")
     com6_v = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
-    for rep_v in (snap_v, ser_v, com6_v):
+    cmp_v = compare_mpss_verdicts(snap_v, snap_v, base_label="w10", cur_label="w11")
+    for rep_v in (snap_v, ser_v, com6_v, cmp_v):
         h_out = render_report_html(rep_v)
         m_out = render_report_markdown(rep_v)
         ok_one = (
@@ -2768,8 +3107,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             all_ok = False
     results["offline-report-exporters"] = {
         "verdict": "PASS" if rep_checks_ok else "FAIL",
-        "checks_passed": 3 if rep_checks_ok else 0,
-        "checks_failed": 0 if rep_checks_ok else 3,
+        "checks_passed": 4 if rep_checks_ok else 0,
+        "checks_failed": 0 if rep_checks_ok else 4,
     }
 
     xss_payload = '<script>alert("xss")</script><img src=x onerror=alert(1)>'
@@ -2809,12 +3148,13 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "profiles": results,
         "series": series_suite["series"],
         "serial_profiles": serial_suite["serial_profiles"],
+        "compare_cases": compare_suite["compare_cases"],
         "negative_guards": neg_results,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-10).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-11).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -2822,6 +3162,7 @@ def main(argv: list[str] | None = None) -> int:
             "all",
             "series-all",
             "serial-all",
+            "compare-all",
             "healthy-resident",
             "dark-soak",
             "ssr-recovered",
@@ -2837,6 +3178,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--series-stdin", action="store_true", help="Read multi-sample MPSS soak series from stdin.")
     src.add_argument("--serial-log", metavar="PATH", help="Path to read-only COM6 MPSS boot/SSR/IMS serial replay log.")
     src.add_argument("--serial-stdin", action="store_true", help="Read COM6 MPSS boot/SSR/IMS serial replay log from stdin.")
+    src.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Read-only cross-wave regression comparison of two MPSS JSON verdicts.")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
     ap.add_argument("--m1-file", help="Optional path to captured hw.nx789j_mpss_m1 output file.")
@@ -2865,6 +3207,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--max-ssr-delta", type=int, default=1, help="Max allowed new SSR crashes/restarts across a soak series.")
     ap.add_argument("--max-ssr-events", type=int, default=2, help="Max allowed bounded SSR recovery events in a serial log.")
+    ap.add_argument("--max-ready-ms-reg", type=int, default=150, help="Max allowed MPSS boot ready_ms regression (ms) for --compare.")
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     ap.add_argument("--report-html", help="Optional path to write standalone offline HTML diagnostic dashboard (inline SVG, pure LF).")
     ap.add_argument("--report-md", help="Optional path to write standalone GitHub-Flavored Markdown diagnostic report (pure LF).")
@@ -2882,6 +3225,14 @@ def main(argv: list[str] | None = None) -> int:
                 if args.offline_fixture in ("all", "serial-all"):
                     demo_com6 = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
                     rep_serial_tl = demo_com6.get("timeline")
+        elif args.compare:
+            b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
+            b_doc = json.loads(b_path.read_text(encoding="utf-8"))
+            c_doc = json.loads(c_path.read_text(encoding="utf-8"))
+            verdict = compare_mpss_verdicts(
+                b_doc, c_doc, max_ready_ms_reg=args.max_ready_ms_reg,
+                base_label=b_path.stem, cur_label=c_path.stem,
+            )
         elif args.series_file:
             samples = parse_mpss_series_stream(Path(args.series_file).read_text(encoding="utf-8"))
             verdict = verify_mpss_series(samples, series_profile=args.series_profile, max_ssr_delta=args.max_ssr_delta)
@@ -2911,8 +3262,11 @@ def main(argv: list[str] | None = None) -> int:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
         err_schema = (
-            SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
-            else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+            COMPARE_SCHEMA if args.compare
+            else (
+                SERIAL_SCHEMA if (args.serial_log or args.serial_stdin)
+                else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+            )
         )
         verdict = {
             "schema": err_schema,

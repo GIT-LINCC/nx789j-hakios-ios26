@@ -117,12 +117,22 @@ enum hakios_efs_part {
 	HAKIOS_EFS_FSC,
 	HAKIOS_EFS_COUNT
 };
+#define HAKIOS_EFS_MAX_IOVEC    255U
+struct hakios_efs_const_iovec {
+	uint64_t    off;
+	const void *buf;
+	size_t      len;
+};
 extern int      hakios_bb_efs_load(void);
 extern bool     hakios_bb_efs_ready(void);
 extern uint64_t hakios_bb_efs_size(enum hakios_efs_part p);
 extern int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);
 extern int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);
+extern int      hakios_bb_efs_write_iovec(enum hakios_efs_part p,
+    const struct hakios_efs_const_iovec *iov, size_t niov);
 extern int      hakios_bb_efs_verify(void);
+extern int      hakios_bb_efs_reset_shadow(uint32_t part_mask);
+extern void     hakios_bb_efs_set_fsg_readonly(bool ro);
 #endif
 
 static volatile uint32_t mpss_m1_stop_req;
@@ -4560,12 +4570,22 @@ enum hakios_efs_part {
 	HAKIOS_EFS_FSC,
 	HAKIOS_EFS_COUNT
 };
+#define HAKIOS_EFS_MAX_IOVEC    255U
+struct hakios_efs_const_iovec {
+	uint64_t    off;
+	const void *buf;
+	size_t      len;
+};
 extern int      hakios_bb_efs_load(void);
 extern bool     hakios_bb_efs_ready(void);
 extern uint64_t hakios_bb_efs_size(enum hakios_efs_part p);
 extern int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);
 extern int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);
+extern int      hakios_bb_efs_write_iovec(enum hakios_efs_part p,
+    const struct hakios_efs_const_iovec *iov, size_t niov);
 extern int      hakios_bb_efs_verify(void);
+extern int      hakios_bb_efs_reset_shadow(uint32_t part_mask);
+extern void     hakios_bb_efs_set_fsg_readonly(bool ro);
 #endif
 #endif /* HAKIOS_MODEM_M1_HOST_TEST */
 
@@ -5326,28 +5346,48 @@ struct mpss_m1_rmtfs_vfile {
 	uint32_t             ram_sz;
 };
 
+#define MPSS_RMTFS_BATCH_IOVEC_CAP  32U
+
 struct mpss_m1_rmtfs {
-	struct mpss_m1_rmtfs_ops   ops;
-	uint64_t                   rmtfs_pa;
-	uint32_t                   rmtfs_sz;
-	uint8_t                   *bounce;
-	uint32_t                   bounce_sz;
-	struct mpss_m1_rmtfs_vfile vfiles[MPSS_RMTFS_MAX_VFILES];
-	uint32_t                   shadow_cnt;
-	uint32_t                   open_active;
-	uint32_t                   opens;
-	uint32_t                   closes;
-	uint32_t                   reconnects;
-	uint32_t                   peer_reaps;
-	uint32_t                   tx_errs;
-	uint32_t                   allocs;
-	uint32_t                   rd_ops;
-	uint32_t                   wr_ops;
-	uint32_t                   errs;
-	uint64_t                   rd_bytes;
-	uint64_t                   wr_bytes;
-	uint32_t                   iovec_logged;
+	struct mpss_m1_rmtfs_ops      ops;
+	uint64_t                      rmtfs_pa;
+	uint32_t                      rmtfs_sz;
+	uint8_t                      *bounce;
+	uint32_t                      bounce_sz;
+	struct mpss_m1_rmtfs_vfile    vfiles[MPSS_RMTFS_MAX_VFILES];
+	struct hakios_efs_const_iovec wr_iov[MPSS_RMTFS_BATCH_IOVEC_CAP];
+	uint32_t                      shadow_cnt;
+	uint32_t                      open_active;
+	uint32_t                      opens;
+	uint32_t                      closes;
+	uint32_t                      reconnects;
+	uint32_t                      peer_reaps;
+	uint32_t                      tx_errs;
+	uint32_t                      allocs;
+	uint32_t                      rd_ops;
+	uint32_t                      wr_ops;
+	uint32_t                      errs;
+	uint32_t                      efs_iovec_batches;
+	uint32_t                      fsg_ro_rejects;
+	uint32_t                      efs_rollbacks;
+	uint32_t                      efs_rollback_errs;
+	uint64_t                      rd_bytes;
+	uint64_t                      wr_bytes;
+	uint32_t                      iovec_logged;
 };
+
+static inline void
+m1_secure_zero(void *ptr, size_t len)
+{
+	volatile uint8_t *p = (volatile uint8_t *)ptr;
+
+	if (p == NULL) {
+		return;
+	}
+	for (size_t i = 0U; i < len; i++) {
+		p[i] = 0U;
+	}
+}
 
 static bool
 m1_rmtfs_resolve_phys(uint64_t rmtfs_pa, uint32_t rmtfs_sz, uint32_t phys_off, uint64_t bytes, uint64_t *off_out)
@@ -5427,9 +5467,9 @@ mpss_m1_rmtfs_init(struct mpss_m1_rmtfs *r, const struct mpss_m1_rmtfs_ops *ops,
 	r->bounce_sz = bounce_sz;
 }
 
-/* Reset open caller handles on SSR while preserving ephemeral fallback or EFS shadow */
+/* Reset open caller handles on boot/SSR; on SSR optionally roll back dirty EFS RAM shadows cleanly */
 static void
-mpss_m1_rmtfs_reset_handles(struct mpss_m1_rmtfs *r)
+mpss_m1_rmtfs_reset_handles(struct mpss_m1_rmtfs *r, bool rollback_efs)
 {
 	if (r == NULL) {
 		return;
@@ -5440,6 +5480,20 @@ mpss_m1_rmtfs_reset_handles(struct mpss_m1_rmtfs *r)
 		r->vfiles[i].owner_port = 0U;
 	}
 	r->open_active = 0U;
+	if (rollback_efs && hakios_bb_efs_ready()) {
+		char lbuf[128];
+		int rrc = hakios_bb_efs_reset_shadow(0U);
+		if (rrc == 0) {
+			r->efs_rollbacks++;
+		} else {
+			r->efs_rollback_errs++;
+			r->errs++;
+		}
+		snprintf(lbuf, sizeof(lbuf),
+		    "mpss-m1:   rmtfs SSR EFS shadow rollback rc=%d (rb=%u err=%u, ZERO LUN5 writes)\n",
+		    rrc, r->efs_rollbacks, r->efs_rollback_errs);
+		m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+	}
 }
 
 /* Reclaim orphaned handles on QRTR DEL_CLIENT / BYE without discarding RAM/EFS shadows (zero LUN 5 writes) */
@@ -5494,6 +5548,144 @@ mpss_m1_rmtfs_cleanup(struct mpss_m1_rmtfs *r)
 	}
 	r->shadow_cnt = 0U;
 	r->open_active = 0U;
+}
+
+/* Atomic all-or-nothing EFS RAM-shadow batch write via hakios_bb_efs_write_iovec() (ZERO LUN 5 writes) */
+static void
+m1_rmtfs_efs_write_batch(struct mpss_m1_rmtfs *r, const struct mpss_m1_rmtfs_vfile *vf,
+    const uint8_t *iv, uint8_t count, uint16_t res[2], uint32_t *first_sec_out,
+    uint32_t *first_phys_out, uint64_t *total_bytes_out)
+{
+	uint64_t psz = hakios_bb_efs_size(vf->efs_part);
+	uint64_t total_bytes = 0ULL;
+	uint32_t niov = 0U;
+	char lbuf[176];
+
+	/* Pass 1: validate EVERY iovec entry before touching a single byte of EFS RAM shadow */
+	for (uint8_t e = 0U; e < count; e++) {
+		uint32_t ent[3];
+		uint64_t bytes, buf_off = 0ULL, file_off;
+
+		memcpy(ent, iv + 1U + 12U * (uint32_t)e, 12U);
+		if (e == 0U) {
+			*first_sec_out = ent[0];
+			*first_phys_out = ent[1];
+		}
+		if (ent[2] == 0U) {
+			continue;
+		}
+		if (ent[2] > MPSS_RMTFS_MAX_SECTORS) {
+			res[0] = 1U;
+			res[1] = 1U;
+			r->errs++;
+			return;
+		}
+		bytes = (uint64_t)ent[2] * MPSS_RMTFS_SECTOR_SIZE;
+		if (!m1_rmtfs_resolve_phys(r->rmtfs_pa, r->rmtfs_sz, ent[1], bytes, &buf_off)) {
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   rmtfs iovec OOB phys=0x%x bytes=%llu (base=0x%llx sz=%u)\n",
+			    ent[1], (unsigned long long)bytes,
+			    (unsigned long long)r->rmtfs_pa, r->rmtfs_sz);
+			m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+			res[0] = 1U;
+			res[1] = 1U;
+			r->errs++;
+			return;
+		}
+		file_off = (uint64_t)ent[0] * MPSS_RMTFS_SECTOR_SIZE;
+		if (file_off > psz || bytes > psz - file_off) {
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   rmtfs EFS write OOB \"%s\" off=0x%llx len=%llu > psz=0x%llx\n",
+			    vf->path, (unsigned long long)file_off,
+			    (unsigned long long)bytes, (unsigned long long)psz);
+			m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+			res[0] = 1U;
+			res[1] = 1U;
+			r->errs++;
+			return;
+		}
+		if (total_bytes > (uint64_t)r->rmtfs_sz - bytes) {
+			res[0] = 1U;
+			res[1] = 1U;
+			r->errs++;
+			return;
+		}
+		total_bytes += bytes;
+		niov++;
+	}
+
+	*total_bytes_out = total_bytes;
+	if (niov == 0U || total_bytes == 0ULL) {
+		return;
+	}
+
+	/* Pass 2: gather WCOMB payload into contiguous staging buffer and commit atomically */
+	bool dyn_iov = (niov > MPSS_RMTFS_BATCH_IOVEC_CAP);
+	bool dyn_stage = (total_bytes > (uint64_t)r->bounce_sz);
+	struct hakios_efs_const_iovec *iovs = dyn_iov
+	    ? (struct hakios_efs_const_iovec *)m1_alloc_zero((size_t)niov * sizeof(*iovs))
+	    : r->wr_iov;
+	uint8_t *stage = dyn_stage
+	    ? (uint8_t *)m1_alloc_zero((size_t)total_bytes)
+	    : r->bounce;
+
+	if (iovs == NULL || stage == NULL) {
+		if (dyn_stage && stage != NULL) {
+			m1_free(stage, (size_t)total_bytes);
+		}
+		if (dyn_iov && iovs != NULL) {
+			m1_free(iovs, (size_t)niov * sizeof(*iovs));
+		}
+		res[0] = 1U;
+		res[1] = 1U;
+		r->errs++;
+		return;
+	}
+
+	uint64_t stage_off = 0ULL;
+	uint32_t k = 0U;
+	for (uint8_t e = 0U; e < count; e++) {
+		uint32_t ent[3];
+		uint64_t bytes, buf_off = 0ULL, file_off;
+
+		memcpy(ent, iv + 1U + 12U * (uint32_t)e, 12U);
+		if (ent[2] == 0U) {
+			continue;
+		}
+		bytes = (uint64_t)ent[2] * MPSS_RMTFS_SECTOR_SIZE;
+		(void)m1_rmtfs_resolve_phys(r->rmtfs_pa, r->rmtfs_sz, ent[1], bytes, &buf_off);
+		file_off = (uint64_t)ent[0] * MPSS_RMTFS_SECTOR_SIZE;
+		r->ops.read_shared(r->ops.ctx, stage + stage_off, buf_off, (size_t)bytes);
+		iovs[k].off = file_off;
+		iovs[k].buf = stage + stage_off;
+		iovs[k].len = (size_t)bytes;
+		stage_off += bytes;
+		k++;
+	}
+
+	int wrc = hakios_bb_efs_write_iovec(vf->efs_part, iovs, (size_t)k);
+	m1_secure_zero(stage, (size_t)total_bytes);
+	if (dyn_stage) {
+		m1_free(stage, (size_t)total_bytes);
+	}
+	if (dyn_iov) {
+		m1_free(iovs, (size_t)niov * sizeof(*iovs));
+	}
+	if (wrc != 0) {
+		if (wrc == EROFS) {
+			r->fsg_ro_rejects++;
+			snprintf(lbuf, sizeof(lbuf),
+			    "mpss-m1:   rmtfs EFS write refused (fsg read-only): \"%s\" ents=%u bytes=%llu\n",
+			    vf->path, count, (unsigned long long)total_bytes);
+			m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+		}
+		res[0] = 1U;
+		res[1] = 1U;
+		r->errs++;
+		return;
+	}
+	r->efs_iovec_batches++;
+	r->wr_bytes += total_bytes;
 }
 
 static void
@@ -5693,7 +5885,10 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			uint32_t first_sec = 0U, first_phys = 0U;
 			uint64_t total_bytes = 0ULL;
 
-			for (uint8_t e = 0U; e < count && res[0] == 0U; e++) {
+			if (direction != 0U && vf->use_efs && hakios_bb_efs_ready()) {
+				m1_rmtfs_efs_write_batch(r, vf, iv, count, res,
+				    &first_sec, &first_phys, &total_bytes);
+			} else for (uint8_t e = 0U; e < count && res[0] == 0U; e++) {
 				uint32_t ent[3];
 				uint64_t bytes, buf_off = 0ULL, file_off;
 
@@ -5735,57 +5930,28 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 					uint64_t psz = hakios_bb_efs_size(vf->efs_part);
 					uint64_t done = 0ULL;
 
-					if (direction == 0U) {
-						/* READ: hakios_bb_efs RAM shadow -> shared rmtfs_mem */
-						while (done < bytes) {
-							uint64_t cur_off = file_off + done;
-							uint64_t rem = bytes - done;
-							if (cur_off >= psz) {
-								r->ops.zero_shared(r->ops.ctx, buf_off + done, (size_t)rem);
-								done += rem;
-								break;
-							}
-							uint64_t take = m1_min_u64(rem, psz - cur_off);
-							take = m1_min_u64(take, (uint64_t)r->bounce_sz);
-							if (hakios_bb_efs_read(vf->efs_part, cur_off, r->bounce, (size_t)take) != 0) {
-								res[0] = 1U;
-								res[1] = 1U;
-								r->errs++;
-								break;
-							}
-							r->ops.write_shared(r->ops.ctx, buf_off + done, r->bounce, (size_t)take);
-							done += take;
+					/* READ: hakios_bb_efs RAM shadow -> shared rmtfs_mem */
+					while (done < bytes) {
+						uint64_t cur_off = file_off + done;
+						uint64_t rem = bytes - done;
+						if (cur_off >= psz) {
+							r->ops.zero_shared(r->ops.ctx, buf_off + done, (size_t)rem);
+							done += rem;
+							break;
 						}
-						if (res[0] == 0U) {
-							r->rd_bytes += bytes;
-						}
-					} else {
-						/* WRITE: shared rmtfs_mem -> hakios_bb_efs RAM shadow ONLY (ZERO disk writes) */
-						if (file_off + bytes > psz) {
-							snprintf(lbuf, sizeof(lbuf),
-							    "mpss-m1:   rmtfs EFS write OOB \"%s\" off=0x%llx len=%llu > psz=0x%llx\n",
-							    vf->path, (unsigned long long)file_off,
-							    (unsigned long long)bytes, (unsigned long long)psz);
-							m1_log_line(r->ops.log, r->ops.ctx, lbuf);
+						uint64_t take = m1_min_u64(rem, psz - cur_off);
+						take = m1_min_u64(take, (uint64_t)r->bounce_sz);
+						if (hakios_bb_efs_read(vf->efs_part, cur_off, r->bounce, (size_t)take) != 0) {
 							res[0] = 1U;
 							res[1] = 1U;
 							r->errs++;
 							break;
 						}
-						while (done < bytes) {
-							uint64_t take = m1_min_u64(bytes - done, (uint64_t)r->bounce_sz);
-							r->ops.read_shared(r->ops.ctx, r->bounce, buf_off + done, (size_t)take);
-							if (hakios_bb_efs_write(vf->efs_part, file_off + done, r->bounce, (size_t)take) != 0) {
-								res[0] = 1U;
-								res[1] = 1U;
-								r->errs++;
-								break;
-							}
-							done += take;
-						}
-						if (res[0] == 0U) {
-							r->wr_bytes += bytes;
-						}
+						r->ops.write_shared(r->ops.ctx, buf_off + done, r->bounce, (size_t)take);
+						done += take;
+					}
+					if (res[0] == 0U) {
+						r->rd_bytes += bytes;
 					}
 				} else {
 					/* Fallback: ephemeral zero-initialized RAM only (zero UFS access) */
@@ -6672,6 +6838,120 @@ mpss_gl_tx_intent_is_stale(bool there, bool in_use, uint64_t in_use_ms, uint64_t
 {
 	return there && in_use && in_use_ms != 0ULL && now >= in_use_ms &&
 	    (now - in_use_ms) >= MPSS_GL_TX_INTENT_STALE_MS;
+}
+
+/* ---- Wave 11: Dark->Wake Burst GLINK TX Intent Starvation Self-Recovery (pure-logic) ---- */
+
+#define MPSS_GL_TX_STARVE_MS            150ULL    /* Continuous EAGAIN >= 150 ms breaks TX intent starvation */
+#define MPSS_GL_TX_WAKE_BOOST_MS        2000ULL   /* 2 s low-latency INTENT_REQ cap after dark->wake exit */
+#define MPSS_GL_TX_WAKE_CAP_MS          50ULL     /* Max INTENT_REQ gap during wake-burst or starvation recovery */
+
+struct mpss_gl_tx_starve_guard {
+	uint64_t starve_since_ms;
+	uint64_t last_wake_boost_ms;
+	uint32_t eagain_burst;
+	uint32_t wake_boosts;
+	uint32_t starve_recoveries;
+	uint32_t stale_tx_evictions;
+};
+
+static inline void
+mpss_gl_tx_starve_reset(struct mpss_gl_tx_starve_guard *sg)
+{
+	if (sg != NULL) {
+		memset(sg, 0, sizeof(*sg));
+	}
+}
+
+static inline void
+mpss_gl_tx_starve_on_wake(struct mpss_gl_tx_starve_guard *sg, uint32_t *intent_req_streak_io, uint64_t now)
+{
+	if (intent_req_streak_io != NULL) {
+		*intent_req_streak_io = 0U;
+	}
+	if (sg != NULL) {
+		sg->last_wake_boost_ms = (now == 0ULL) ? 1ULL : now;
+		sg->starve_since_ms = 0ULL;
+		sg->eagain_burst = 0U;
+		sg->wake_boosts++;
+	}
+}
+
+static inline void
+mpss_gl_tx_starve_on_tx_ok(struct mpss_gl_tx_starve_guard *sg)
+{
+	if (sg != NULL) {
+		sg->starve_since_ms = 0ULL;
+		sg->eagain_burst = 0U;
+	}
+}
+
+static inline bool
+mpss_gl_tx_starve_in_wake_boost(const struct mpss_gl_tx_starve_guard *sg, uint64_t now)
+{
+	return sg != NULL && sg->last_wake_boost_ms != 0ULL &&
+	    now >= sg->last_wake_boost_ms &&
+	    (now - sg->last_wake_boost_ms) < MPSS_GL_TX_WAKE_BOOST_MS;
+}
+
+static inline bool
+mpss_gl_tx_starve_on_eagain(struct mpss_gl_tx_starve_guard *sg, uint64_t last_req_ms,
+    uint32_t last_req_sz, uint32_t *streak_io, bool fits, uint32_t req_len, uint64_t now)
+{
+	bool in_boost = mpss_gl_tx_starve_in_wake_boost(sg, now);
+
+	if (sg != NULL) {
+		if (sg->starve_since_ms == 0ULL) {
+			sg->starve_since_ms = (now == 0ULL) ? 1ULL : now;
+		}
+		if (sg->eagain_burst < UINT32_MAX) {
+			sg->eagain_burst++;
+		}
+		if (now >= sg->starve_since_ms &&
+		    (now - sg->starve_since_ms) >= MPSS_GL_TX_STARVE_MS) {
+			bool gap_ok = (last_req_ms == 0ULL) ||
+			    (now >= last_req_ms && (now - last_req_ms) >= MPSS_GL_TX_WAKE_CAP_MS);
+			if (gap_ok) {
+				if (streak_io != NULL) {
+					*streak_io = 0U;
+				}
+				sg->starve_since_ms = (now == 0ULL) ? 1ULL : now;
+				sg->eagain_burst = 0U;
+				sg->starve_recoveries++;
+				return true;
+			}
+		}
+	}
+
+	if (in_boost) {
+		bool larger_unfit = (!fits && req_len > last_req_sz);
+		uint64_t gap = mpss_gl_intent_req_backoff_ms(
+		    (streak_io != NULL) ? *streak_io : 0U, fits);
+		if (gap > MPSS_GL_TX_WAKE_CAP_MS) {
+			gap = MPSS_GL_TX_WAKE_CAP_MS;
+		}
+		bool due = (last_req_ms == 0ULL) ||
+		    (now >= last_req_ms && (now - last_req_ms) >= gap);
+		if (!due && !larger_unfit) {
+			return false;
+		}
+		if (streak_io != NULL) {
+			if (larger_unfit) {
+				*streak_io = 1U;
+			} else if (*streak_io < 2U) {
+				(*streak_io)++;
+			}
+		}
+		return true;
+	}
+
+	return mpss_gl_intent_req_should_send(last_req_ms, last_req_sz, streak_io, fits, req_len, now);
+}
+
+static inline bool
+mpss_gl_tx_stale_should_evict(bool there, bool in_use, uint64_t in_use_ms, uint64_t now)
+{
+	return mpss_gl_tx_intent_is_stale(there, in_use, in_use_ms, now);
 }
 
 enum mpss_tftp_guard_action {
@@ -10142,6 +10422,8 @@ struct mpss_m1_ctx {
 	struct mpss_proxy_tracker proxy_tr;
 	struct mpss_ssr_tracker  ssr_tr;
 	struct mpss_tftp_guard   tftp_guard;
+	struct mpss_gl_tx_starve_guard gl_starve;
+	bool                     efs_fsg_ro_locked;
 	bool                     last_dark_backoff;
 	uint32_t                 gl_partial_active;
 	uint32_t                 gl_stale_tx_active;
@@ -10194,7 +10476,8 @@ struct mpss_m1_ctx {
 
 /* Non-blocking GLINK TX for M1: returns EAGAIN when remote intents or TX FIFO are busy */
 static int
-gl_send_data_try(struct mpss_gl_ctx *g, const void *data, uint32_t len, uint64_t now)
+gl_send_data_try(struct mpss_gl_ctx *g, struct mpss_gl_tx_starve_guard *sg,
+    const void *data, uint32_t len, uint64_t now)
 {
 	struct {
 		struct mpss_gl_msg m;
@@ -10234,10 +10517,11 @@ gl_send_data_try(struct mpss_gl_ctx *g, const void *data, uint32_t len, uint64_t
 			return EAGAIN;
 		}
 		g->intent_req_streak = 0U;
+		mpss_gl_tx_starve_on_tx_ok(sg);
 		return 0;
 	}
-	/* Bounded exponential backoff for GL_CMD_INTENT_REQ so dark/congested bursts never flood IPCC */
-	if (mpss_gl_intent_req_should_send(g->last_intent_req_ms, g->last_intent_req_sz,
+	/* Bounded exponential backoff + Wave 11 dark->wake burst starvation self-recovery */
+	if (mpss_gl_tx_starve_on_eagain(sg, g->last_intent_req_ms, g->last_intent_req_sz,
 	    &g->intent_req_streak, fits, len, now)) {
 		g->req_answered = false;
 		gl_say(g, GL_CMD_INTENT_REQ, (uint16_t)g->our_cid, len, NULL, 0U);
@@ -10247,9 +10531,9 @@ gl_send_data_try(struct mpss_gl_ctx *g, const void *data, uint32_t len, uint64_t
 	return EAGAIN;
 }
 
-/* Reclaim abandoned GL_CMD_DATA_MORE fragments (>10 s) & audit stale remote TX intents (>30 s) */
+/* Reclaim abandoned GL_CMD_DATA_MORE fragments (>10 s) & safely evict stale remote TX intents (>30 s) */
 static void
-gl_reap_stale_intents(struct mpss_gl_ctx *g, uint64_t now,
+gl_reap_stale_intents(struct mpss_gl_ctx *g, struct mpss_gl_tx_starve_guard *sg, uint64_t now,
     uint32_t *partial_active_out, uint32_t *stale_tx_out)
 {
 	uint32_t partial_active = 0U;
@@ -10275,8 +10559,16 @@ gl_reap_stale_intents(struct mpss_gl_ctx *g, uint64_t now,
 		}
 	}
 	for (unsigned n = 0U; n < 64U; n++) {
-		if (mpss_gl_tx_intent_is_stale(g->their_intents[n].there,
+		if (mpss_gl_tx_stale_should_evict(g->their_intents[n].there,
 		    g->their_intents[n].in_use, g->their_intents[n].in_use_ms, now)) {
+			/* Safely retire unreturned remote slot (never reuse live ID) so fresh INTENT_REQ recovers */
+			g->their_intents[n].there = false;
+			g->their_intents[n].in_use = false;
+			g->their_intents[n].in_use_ms = 0ULL;
+			g->intent_req_streak = 0U;
+			if (sg != NULL) {
+				sg->stale_tx_evictions++;
+			}
 			stale_tx++;
 		}
 	}
@@ -10347,7 +10639,7 @@ qrtr_send_try(struct mpss_m1_ctx *ctx, uint32_t type, uint32_t src_port,
 	if (padded > len) {
 		memset(ctx->qrtr_tx_buf + sizeof(h) + len, 0, padded - len);
 	}
-	return gl_send_data_try(&ctx->gl, ctx->qrtr_tx_buf, (uint32_t)sizeof(h) + padded, now_ms());
+	return gl_send_data_try(&ctx->gl, &ctx->gl_starve, ctx->qrtr_tx_buf, (uint32_t)sizeof(h) + padded, now_ms());
 }
 
 /* Callbacks bridging M1 pure-logic services to kernel GLINK / WCOMB / TZ */
@@ -13152,7 +13444,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		ctx->ipa_smp2p_in_val = 0U;
 		ctx->ipa_smp2p_ready_fired = false;
 		mpss_m1_servreg_init(&ctx->servreg, m1_cb_qmi_tx, m1_cb_log, ctx);
-		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
+		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, false);
+		mpss_gl_tx_starve_reset(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
 
 		/* Record previous SMP2P RESTART_DONE polarity before restart so stale FATAL/READY bits are ignored */
@@ -13392,6 +13685,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Immediately hand IPCC client 2 draining to redwood_adsp.c doorbells() */
 				hakios_mpss_state = 1;
 				say("mpss-m1:   boot #%u MPSS READY in %d ms (hakios_mpss_state=1)\n", attempt, ready_ms);
+				if (efs_ready && hakios_bb_efs_ready() && !ctx->efs_fsg_ro_locked) {
+					hakios_bb_efs_set_fsg_readonly(true);
+					ctx->efs_fsg_ro_locked = true;
+					say("mpss-m1:   EFS golden fsg locked read-only post-boot (ZERO LUN5 writes)\n");
+				}
 				mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_AFTER_POWERUP, true, 50U, &adsp_ssctl_used);
 				enum mpss_proxy_action pact = mpss_proxy_handover_eval(&ctx->proxy_tr,
 				    cur_state, true, false, t_rdy);
@@ -13778,6 +14076,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Poll SMP2P (10 ms with IPA, relaxed to 80 ms during screen-off idle, else 100 ms) */
 				if (!panel_dark && idle_st.dark_backoff) {
 					mpss_m1_idle_reset(&idle_st);
+					mpss_gl_tx_starve_on_wake(&ctx->gl_starve, &glp->intent_req_streak, now);
 					smp2p_int_ms = ctx->ipa_hw_started ? MPSS_M1_SMP2P_IPA_MS : MPSS_M1_SMP2P_NOIPA_MS;
 				}
 				uint64_t eff_smp2p_ms = !ctx->ipa_hw_started ? MPSS_M1_SMP2P_NOIPA_MS : smp2p_int_ms;
@@ -13831,7 +14130,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				/* Sync live sysctl every 1 s (+ reap abandoned GLINK fragments); print concise heartbeat every 30 s */
 				if (now - t_last_sync >= 1000ULL) {
 					t_last_sync = now;
-					gl_reap_stale_intents(glp, now, &ctx->gl_partial_active, &ctx->gl_stale_tx_active);
+					gl_reap_stale_intents(glp, &ctx->gl_starve, now, &ctx->gl_partial_active, &ctx->gl_stale_tx_active);
 					ctx->last_dark_backoff = idle_st.dark_backoff;
 					mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ctx->ssr_tr.total_crashes,
 					    ctx->ssr_tr.window_restarts, t_m1_start, 0ULL, efs_ready,
@@ -14059,8 +14358,9 @@ attempt_teardown:
 		redwood_gps_unbind_transport();
 		m1_gps_tx_reset(ctx);
 		gl_cleanup(&ctx->gl);
+		mpss_gl_tx_starve_reset(&ctx->gl_starve);
 		hakios_tftp_reset_sessions(&ctx->tftp);
-		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs);
+		mpss_m1_rmtfs_reset_handles(&ctx->rmtfs, crashed || fatal || ssreq_restart);
 
 		if (mod_loaded) {
 			mpss_m1_notify_adsp_ssr(MPSS_SSCTL_EVT_BEFORE_SHUTDOWN, true, 150U, &adsp_ssctl_used);

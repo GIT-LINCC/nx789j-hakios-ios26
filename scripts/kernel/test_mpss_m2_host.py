@@ -81,7 +81,10 @@ bool     hakios_bb_efs_ready(void) { return false; }
 uint64_t hakios_bb_efs_size(enum hakios_efs_part p) { (void)p; return 0ULL; }
 int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t o, void *b, size_t l) { (void)p;(void)o;(void)b;(void)l; return ENOENT; }
 int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t o, const void *b, size_t l) { (void)p;(void)o;(void)b;(void)l; return ENOENT; }
+int      hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *i, size_t n) { (void)p;(void)i;(void)n; return ENOENT; }
 int      hakios_bb_efs_verify(void) { return ENOENT; }
+int      hakios_bb_efs_reset_shadow(uint32_t m) { (void)m; return ENXIO; }
+void     hakios_bb_efs_set_fsg_readonly(bool ro) { (void)ro; }
 
 static void
 put_u16_le(uint8_t *p, uint16_t v)
@@ -1803,6 +1806,53 @@ def run_asan_ubsan_tests() -> None:
         assert vc_doc["checks_failed"] == 0 and len(vc_doc["negative_guards"]) >= 7
         assert all(v == "CAUGHT" for v in vc_doc["negative_guards"].values())
 
+        v_cmp = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "compare-all"],
+            capture_output=True, text=True, check=False,
+        )
+        assert v_cmp.returncode == 0, f"verify_mpss_live.py --offline-fixture compare-all failed:\n{v_cmp.stdout}\n{v_cmp.stderr}"
+        vcmp_doc = json.loads(v_cmp.stdout)
+        assert vcmp_doc["schema"] == "nx789j.mpss.compare.v1" and vcmp_doc["verdict"] == "PASS" and vcmp_doc["readonly"] is True
+        assert vcmp_doc["checks_failed"] == 0 and len(vcmp_doc["negative_guards"]) >= 5
+        assert all(v == "CAUGHT" for v in vcmp_doc["negative_guards"].values())
+
+        # Wave 11: --compare BASE CUR CLI positive + negative regression + HTML/MD diff export
+        base_j = rep_dir / "base_dark.json"
+        cur_ok_j = rep_dir / "cur_dark_ok.json"
+        cur_bad_j = rep_dir / "cur_dark_ssr_reg.json"
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "dark-soak", "--json-out", str(base_j)],
+            capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "dark-soak", "--json-out", str(cur_ok_j)],
+            capture_output=True, text=True, check=True,
+        )
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "ssr-recovered", "--json-out", str(cur_bad_j)],
+            capture_output=True, text=True, check=True,
+        )
+        cmp_html = rep_dir / "compare_ok.html"
+        cmp_md = rep_dir / "compare_ok.md"
+        p_cmp_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_j), str(cur_ok_j),
+             "--report-html", str(cmp_html), "--report-md", str(cmp_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cmp_ok.returncode == 0, f"--compare positive failed:\n{p_cmp_ok.stdout}\n{p_cmp_ok.stderr}"
+        cmp_ok_doc = json.loads(p_cmp_ok.stdout)
+        assert cmp_ok_doc["schema"] == "nx789j.mpss.compare.v1" and cmp_ok_doc["verdict"] == "PASS"
+        assert_clean_offline_report(cmp_html, cmp_md, "Cross-Wave MPSS Diff")
+
+        p_cmp_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_j), str(cur_bad_j)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_cmp_bad.returncode == 1, f"--compare SSR regression should return 1:\n{p_cmp_bad.stdout}"
+        cmp_bad_doc = json.loads(p_cmp_bad.stdout)
+        assert cmp_bad_doc["schema"] == "nx789j.mpss.compare.v1" and cmp_bad_doc["verdict"] == "FAIL"
+        assert any("compare_no_ssr_regression" in r for r in cmp_bad_doc["regressions"])
+
         # COM6 --serial-log file + --serial-stdin negative + XSS escape round-trips
         ssr_serial_log = rep_dir / "com6_ssr.log"
         ssr_serial_log.write_text(
@@ -1927,8 +1977,8 @@ def run_asan_ubsan_tests() -> None:
         assert "sustained_proxy_released" in bad_chk_names and "zero_leaked_buffer_growth" in bad_chk_names
 
     print(
-        f"  [PASS] Wave 8-10 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial replay + HTML/SVG/MD XSS-safe reports + 5/5 C->Py E2E"
+        f"  [PASS] Wave 8-11 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial replay + --compare diff + HTML/SVG/MD XSS-safe reports + 5/5 C->Py E2E"
     )
 
 
