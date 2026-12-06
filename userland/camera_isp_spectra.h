@@ -551,6 +551,8 @@ bool sp_m4_breaker_record(uint32_t *consec_fails, bool *tripped, uint32_t thresh
 #define REDWOOD_M3_MF_HDR_NORMAL_FRAMES     4u     /* Stock DeghostHDR 4 normal frames */
 #define REDWOOD_M3_MF_HDR_SHORT_FRAMES      2u     /* Stock DeghostHDR 2 short frames (-2EV) */
 #define REDWOOD_M3_MF_HDR_WAIT_MAX_FRAMES   8u     /* Max sensor frames to wait for -2EV readback */
+#define REDWOOD_M3_UW_DEFAULT_MAX_1F_ISO    400.0f /* OV50D40 0.61um f/2.2 enters noisy MFNR regime earlier than OV50E40 */
+#define REDWOOD_M3_UW_DEFAULT_HDR_ADRC      1.40f  /* 120-deg UW landscapes/windows benefit from proactive 4N+2S DeghostHDR */
 
 typedef enum sp_m3_still_mode {
 	SP_M3_STILL_NONE         = 0, /* Stay on existing v55 1F M4 or legacy SPG4 MFNR path */
@@ -566,7 +568,7 @@ typedef enum sp_m3_force_mode {
 } sp_m3_force_mode_t;
 
 typedef struct sp_m3_route_input {
-	uint32_t           sensor_id;         /* 1=OV50E40 Wide (M3+M4), 3=OV50D40 UW (1F M4) */
+	uint32_t           sensor_id;         /* 1=OV50E40 Wide, 3=OV50D40 UW (v57 M3+M4) */
 	uint32_t           width;
 	uint32_t           height;
 	uint32_t           stride;
@@ -592,6 +594,11 @@ typedef struct sp_m3_route_input {
 	sp_m3_force_mode_t force_mode;        /* REDWOOD_CAM_M3_MF_FORCE=auto|off|mfnr|hdr */
 	float              hdr_adrc_thresh;   /* <=0 => REDWOOD_M3_MF_DEFAULT_HDR_ADRC */
 	float              hdr_clip_thresh;   /* <=0 => REDWOOD_M3_MF_DEFAULT_HDR_CLIP_PCT */
+	/* v57 UltraWide OV50D40 (sid=3) M3+M4 controls (zero-init keeps v56 sid=3=NONE compat) */
+	bool               m3_uw_enabled;        /* UW switch: REDWOOD_CAM_M3_UW != 0 (live default ON) */
+	bool               m4_uw_tuning_missing; /* True if com.zte.tuned.zte_ov50d40_aston.bin absent */
+	float              uw_max_m4_1f_iso;     /* <=0 => REDWOOD_M3_UW_DEFAULT_MAX_1F_ISO (400.0f) */
+	float              uw_hdr_adrc_thresh;   /* <=0 => REDWOOD_M3_UW_DEFAULT_HDR_ADRC (1.40f) */
 } sp_m3_route_input_t;
 
 typedef struct sp_m3_route_decision {
@@ -685,6 +692,7 @@ bool isp_spectra_should_prefer_m4_still(const struct isp *isp, const struct redw
  */
 bool isp_spectra_m3_mf_enabled(void);
 bool isp_spectra_m3_hdr_enabled(void);
+bool isp_spectra_m3_uw_enabled(void);
 
 /*
  * Plan v56 M3+M4 multi-frame capture for this shutter press (Night/Low-Light MFNR or

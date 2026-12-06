@@ -364,9 +364,12 @@ typedef struct {
 	cam3ad_m4_live_runtime_t m4_rt;
 	cam3ad_swreg_ctx_t   swreg;
 	bool                 swreg_tried;
-	/* Step 1 Pure-CPU UDC Dehaze (lazy init, 0 idle footprint) */
+	/* Step 1 Pure-CPU UDC Dehaze + v57 Stage B RAW TFLite Denoise (lazy init, 0 idle footprint) */
 	cam3ad_udc_dehaze_ctx_t udc_dehaze;
 	bool                 udc_dehaze_tried;
+	cam3ad_udc_stageb_ctx_t udc_stageb;
+	bool                 udc_stageb_tried;
+	uint64_t             frames_udc_stageb;
 	uint8_t             *udc_shm;
 	int                  udc_shm_fd;
 	uint64_t             frames_udc_dehaze;
@@ -2439,6 +2442,83 @@ cam3ad_handle_udc_dehaze(cam3ad_state_t *st, const cam3ad_udc_dehaze_req_t *req,
 }
 
 static void
+cam3ad_handle_udc_stageb_raw(cam3ad_state_t *st, const cam3ad_udc_stageb_req_t *req,
+    cam3ad_udc_stageb_resp_t *resp)
+{
+	memset(resp, 0, sizeof(*resp));
+	uint64_t t0 = mono_us();
+	if (!st->libs_loaded || req->width < 64u || req->height < 64u ||
+	    (req->width & 3u) != 0u || (req->height & 1u) != 0u) {
+		resp->status = -1;
+		return;
+	}
+	const uint32_t min_stride = (req->width * 5u) / 4u;
+	if (req->stride < min_stride) {
+		resp->status = -2;
+		return;
+	}
+	const uint64_t need_bytes = (uint64_t)req->stride * (uint64_t)req->height;
+	if (req->total_bytes < need_bytes || req->total_bytes > CAM3AD_UDC_SHM_BYTES) {
+		resp->status = -2;
+		return;
+	}
+	/* Park rear M4 warm dual-ICP (~125 MiB) if active so Front UDC Stage B stays << 240 MiB RSS! */
+	if (st->m4_rt.active || st->m4_shm != NULL) {
+		cam3ad_m4_teardown_all(st, NULL, NULL);
+	}
+	if (!st->m3_shims_registered && cam3ad_mfnr_register_shims(&st->elf) == 0) {
+		st->m3_shims_registered = true;
+	}
+	if (!st->udc_stageb.initialized && !st->udc_stageb_tried) {
+		st->udc_stageb_tried = true;
+		const bool prefer_528 = (req->flags & CAM3AD_UDC_SB_F_PREFER_528) != 0u;
+		(void)cam3ad_udc_stageb_init(&st->udc_stageb, &st->elf, prefer_528);
+	}
+	if (!st->udc_stageb.initialized) {
+		resp->status = -3;
+		return;
+	}
+	if (map_udc_shm(st, req->total_bytes) != 0) {
+		resp->status = -4;
+		return;
+	}
+	cam3ad_udc_stageb_stats_t sb_st;
+	memset(&sb_st, 0, sizeof(sb_st));
+	const uint32_t bl = (req->black_level > 0u) ? req->black_level : 64u;
+	const uint32_t wl = (req->white_level > bl) ? req->white_level : 1023u;
+	int rc = cam3ad_udc_stageb_process_raw10(&st->udc_stageb, st->udc_shm,
+	    req->width, req->height, req->stride, req->bayer & 3u, bl, wl,
+	    (req->iso > 0) ? req->iso : 800, req->min_net_ratio, &sb_st);
+	if (st->udc_shm != NULL) {
+		(void)munmap(st->udc_shm, CAM3AD_UDC_SHM_BYTES);
+		st->udc_shm = NULL;
+	}
+	if (st->udc_shm_fd >= 0) {
+		close(st->udc_shm_fd);
+		st->udc_shm_fd = -1;
+	}
+	resp->status = rc;
+	resp->proc_us = (uint32_t)(mono_us() - t0);
+	resp->used_stock_tflite = (rc == 0 && sb_st.used_stock_tflite) ? 1u : 0u;
+	resp->tile_size = sb_st.tile_size;
+	resp->tiles_run = sb_st.tiles_run;
+	resp->rss_kb = cam3ad_m4_get_rss_kb();
+	resp->noise_before_dn = sb_st.noise_before_dn;
+	resp->noise_after_dn = sb_st.noise_after_dn;
+	resp->snr_gain_db = sb_st.snr_gain_db;
+	if (rc == 0) st->frames_udc_stageb++;
+	resp->frames_processed = st->frames_udc_stageb;
+	fprintf(stderr,
+	    "cam3ad: UDC_STAGEB %ux%u iso=%d haze=%.2f glare=%.2f status=%d tile=%u(%ut) "
+	    "noise=%.2f->%.2f(+%.2fdB) %.1fms rss=%uKB\n",
+	    req->width, req->height, req->iso, req->haze_index, req->glare_score,
+	    resp->status, resp->tile_size, resp->tiles_run,
+	    resp->noise_before_dn, resp->noise_after_dn, resp->snr_gain_db,
+	    (double)resp->proc_us / 1000.0, resp->rss_kb);
+	fflush(stderr);
+}
+
+static void
 release_m3_mf_shm(cam3ad_state_t *st)
 {
 	if (st->m3_mf_shm != NULL && st->m3_mf_shm_len > 0u) {
@@ -2502,7 +2582,7 @@ m3_m4_cb_render_still(void *u, const cam3ad_m3_mf_req_t *orig_req,
 	void *use_tdm = (sid == 1u)
 	    ? st->tdm
 	    : (cam3ad_ensure_sensor_tuning(st, sid) ? st->sensor_tuning[sid].tdm : NULL);
-	if (use_tdm == NULL) return -30;
+	if (use_tdm == NULL) return (sid == 3u) ? -36 : -30;
 
 	/* Lazily (re-)map st->m4_shm AFTER M3 has freed all multi-frame RAW16 buffers & parked M4:
 	 * prevents dangling pointer SIGSEGV when park_m4_warm() unmaps st->m4_shm before M3! */
@@ -2606,9 +2686,19 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		(void)cam3ad_mfnr_init(&st->mfnr_ctx, &st->elf, xml_path[0] ? xml_path : NULL,
 		    NX_MFNR_MODE_NORMAL, true);
 	}
-	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) { resp->status = -2; return; }
-
 	const bool skip_m4 = (req->flags & CAM3AD_M3_MF_F_SKIP_M4_ISP) != 0u;
+	const uint32_t req_sid = (req->camera_id == 2u) ? 3u : 1u;
+	/* Fast-fail BEFORE unpacking 5-8 frames if target sensor tuning (e.g. OV50D40 UW) is absent. */
+	if (!skip_m4) {
+		void *chk_tdm = (req_sid == 1u)
+		    ? st->tdm
+		    : (cam3ad_ensure_sensor_tuning(st, req_sid) ? st->sensor_tuning[req_sid].tdm : NULL);
+		if (chk_tdm == NULL) {
+			resp->status = -6;
+			return;
+		}
+	}
+	if (map_m3_mf_shm(st, req->total_shm_bytes) != 0) { resp->status = -2; return; }
 
 	cam3ad_m3_m4_fusion_ops_t ops;
 	memset(&ops, 0, sizeof(ops));
@@ -2650,9 +2740,9 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 	}
 	if (resp->status == 0) st->frames_m3_mf++;
 	fprintf(stderr,
-	    "cam3ad: M3_MF_STILL route=%u N=%u+%u status=%d flags=%#x m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
+	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d flags=%#x m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
 	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB\n",
-	    resp->route_used, resp->normal_used, resp->short_used, resp->status, resp->resp_flags,
+	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status, resp->resp_flags,
 	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
 	    (double)resp->m3_unpack_us / 1000.0, (double)resp->m3_algo_us / 1000.0,
 	    (double)resp->m3_pack_us / 1000.0, (double)resp->m4_isp_us / 1000.0,
@@ -2720,6 +2810,7 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 		cam3ad_eval_isp_req_t     eval_isp;
 		cam3ad_render_still_req_t render_still;
 		cam3ad_udc_dehaze_req_t   udc_dehaze;
+		cam3ad_udc_stageb_req_t   udc_stageb;
 		cam3ad_m3_mf_req_t        m3_mf;
 	};
 	union req_u *req_buf = (union req_u *)req_storage;
@@ -2832,6 +2923,14 @@ serve_one_rpc(cam3ad_state_t *st, int cfd, void *req_storage)
 		cam3ad_m3_status_resp_t resp;
 		cam3ad_handle_m3_status(st, &resp);
 		cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_M3_STATUS, sizeof(resp) };
+		if (write_all(cfd, &rh, sizeof(rh)) != 0 || write_all(cfd, &resp, sizeof(resp)) != 0) return -1;
+		return 0;
+	}
+	if (hdr.op == CAM3AD_OP_UDC_STAGEB_RAW && hdr.payload_bytes == sizeof(cam3ad_udc_stageb_req_t)) {
+		if (read_all(cfd, &req_buf->udc_stageb, sizeof(req_buf->udc_stageb)) != 0) return -1;
+		cam3ad_udc_stageb_resp_t resp;
+		cam3ad_handle_udc_stageb_raw(st, &req_buf->udc_stageb, &resp);
+		cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_UDC_STAGEB_RAW, sizeof(resp) };
 		if (write_all(cfd, &rh, sizeof(rh)) != 0 || write_all(cfd, &resp, sizeof(resp)) != 0) return -1;
 		return 0;
 	}
@@ -4065,6 +4164,7 @@ main(int argc, char **argv)
 	if (sizeof(cam3ad_eval_isp_req_t) > req_sz) req_sz = sizeof(cam3ad_eval_isp_req_t);
 	if (sizeof(cam3ad_render_still_req_t) > req_sz) req_sz = sizeof(cam3ad_render_still_req_t);
 	if (sizeof(cam3ad_udc_dehaze_req_t) > req_sz) req_sz = sizeof(cam3ad_udc_dehaze_req_t);
+	if (sizeof(cam3ad_udc_stageb_req_t) > req_sz) req_sz = sizeof(cam3ad_udc_stageb_req_t);
 	if (sizeof(cam3ad_m3_mf_req_t) > req_sz) req_sz = sizeof(cam3ad_m3_mf_req_t);
 	void *req_storage = malloc(req_sz);
 	if (req_storage == NULL) {
@@ -4152,6 +4252,7 @@ main(int argc, char **argv)
 	release_udc_shm(st);
 	release_m3_mf_shm(st);
 	cam3ad_udc_dehaze_destroy(&st->udc_dehaze);
+	cam3ad_udc_stageb_destroy(&st->udc_stageb);
 	cam3ad_mfnr_destroy(&st->mfnr_ctx);
 	if (st->swreg_shm != NULL) munmap(st->swreg_shm, CAM3AD_SWREG_SHM_BYTES);
 	if (st->swreg_shm_fd >= 0) close(st->swreg_shm_fd);

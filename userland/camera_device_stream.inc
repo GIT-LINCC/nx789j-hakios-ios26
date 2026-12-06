@@ -397,10 +397,60 @@ preview_tnr_copy_piece(void *context, size_t i)
 	}
 }
 
+#ifdef CAM3AD_CLIENT_HAS_UDC_DEHAZE
+static pthread_mutex_t g_udc_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam3ad_client g_udc_rpc_client;
+static bool g_udc_rpc_inited = false;
+static bool g_udc_stageb_unavail = false;
+#endif
+
+static void
+stream_udc_stageb_config(bool *enabled_out, bool *force_out, bool *prefer_528_out)
+{
+	bool enabled = true;
+	bool force = false;
+	bool prefer_528 = false;
+	if (rigging_switch_on("REDWOOD_CAM_UDC_STAGEB_OFF", "/private/var/tmp/redwood_udc_stageb_off")) {
+		enabled = false;
+	} else {
+		char sbuf[16];
+		const char *sv = rigging_switch_value("REDWOOD_CAM_UDC_STAGEB",
+		    "/private/var/tmp/redwood_udc_stageb", sbuf, sizeof(sbuf));
+		if (sv != NULL) {
+			if (sv[0] == '0' || strcmp(sv, "off") == 0 || strcmp(sv, "OFF") == 0) {
+				enabled = false;
+			} else if (strcmp(sv, "force") == 0 || strcmp(sv, "FORCE") == 0 || strcmp(sv, "always") == 0) {
+				force = true;
+			} else if (strcmp(sv, "528") == 0) {
+				prefer_528 = true;
+			}
+		}
+	}
+	if (enabled_out != NULL) *enabled_out = enabled;
+	if (force_out != NULL) *force_out = force;
+	if (prefer_528_out != NULL) *prefer_528_out = prefer_528;
+}
+
+static bool
+stream_udc_glare_enabled(void)
+{
+	if (rigging_switch_on("REDWOOD_CAM_UDC_GLARE_OFF", "/private/var/tmp/redwood_udc_glare_off")) {
+		return false;
+	}
+	char gbuf[16];
+	const char *gv = rigging_switch_value("REDWOOD_CAM_UDC_GLARE",
+	    "/private/var/tmp/redwood_udc_glare", gbuf, sizeof(gbuf));
+	if (gv != NULL && gv[0] == '0') {
+		return false;
+	}
+	return true;
+}
+
 static void
 stream_apply_udc_dehaze(const struct isp *isp, const struct redwood_camera_frame *f,
     uint8_t *yp, size_t ys, uint8_t *cp, size_t cs,
-    uint32_t width, uint32_t height, bool video_range, bool is_still)
+    uint32_t width, uint32_t height, bool video_range, bool is_still,
+    const struct isp_udc_gate_decision *gate_opt, const struct isp_udc_scene_metrics *metrics_opt)
 {
 	char dbuf[16];
 	const char *dv = rigging_switch_value("REDWOOD_UDC_DEHAZE",
@@ -408,42 +458,82 @@ stream_apply_udc_dehaze(const struct isp *isp, const struct redwood_camera_frame
 	if (dv != NULL && dv[0] == '0') {
 		return;
 	}
+	struct isp_udc_scene_metrics local_m;
+	struct isp_udc_gate_decision local_g;
+	const struct isp_udc_gate_decision *gate = gate_opt;
+	const struct isp_udc_scene_metrics *metrics = metrics_opt;
+	if (gate == NULL) {
+		float gx = (f != NULL && f->gain_unity > 0u && f->gain > 0u)
+		    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+		if (isp != NULL && isfinite(isp->digital) && isp->digital > 1.0f) {
+			gx *= isp->digital;
+		}
+		isp_udc_measure_nv12_scene(yp, ys, width, height, video_range, 100.0f * gx, &local_m);
+		isp_udc_decide_pipeline(&local_m, is_still, false, false, false,
+		    stream_udc_glare_enabled(), &local_g);
+		metrics = &local_m;
+		gate = &local_g;
+	}
+	bool stock_ok = false;
 #ifdef CAM3AD_CLIENT_HAS_UDC_DEHAZE
 	if (is_still && !rigging_switch_on("REDWOOD_UDC_DEHAZE_NEON_ONLY",
 	    "/private/var/tmp/redwood_udc_dehaze_neon_only") &&
 	    ys <= (size_t)UINT32_MAX && cs <= (size_t)UINT32_MAX) {
-		static pthread_mutex_t udc_rpc_lock = PTHREAD_MUTEX_INITIALIZER;
-		static struct cam3ad_client udc_rpc_client;
-		static bool udc_rpc_inited = false;
 		uint32_t preset = 1u; /* Stock FULL: sat=1.00, roi_reserve=0.85, manual=0.00 */
 		char pbuf[16];
 		const char *pv = rigging_switch_value("REDWOOD_UDC_DEHAZE_PRESET",
 		    "/private/var/tmp/redwood_udc_dehaze_preset", pbuf, sizeof(pbuf));
-		if (pv != NULL && pv[0] == '0') {
-			preset = 0u; /* Stock LIGHT */
+		bool override_preset = false;
+		if (pv != NULL && pv[0] != '\0') {
+			override_preset = true;
+			if (pv[0] == '0') {
+				preset = 0u; /* Stock LIGHT */
+			} else if (pv[0] == '2') {
+				preset = 2u; /* Stock FAST */
+			}
 		}
+		const bool use_custom = (!override_preset && gate->use_custom_dehaze);
 		uint32_t proc_us = 0u;
-		bool ok = false;
-		pthread_mutex_lock(&udc_rpc_lock);
-		if (!udc_rpc_inited) {
-			cam3ad_client_init(&udc_rpc_client);
-			udc_rpc_inited = true;
+		pthread_mutex_lock(&g_udc_rpc_lock);
+		if (!g_udc_rpc_inited) {
+			cam3ad_client_init(&g_udc_rpc_client);
+			g_udc_rpc_inited = true;
 		}
-		if (!cam3ad_client_is_disabled(&udc_rpc_client)) {
-			ok = cam3ad_client_udc_dehaze_nv12(&udc_rpc_client, f->sequence,
+		if (!cam3ad_client_is_disabled(&g_udc_rpc_client)) {
+#ifdef CAM3AD_CLIENT_HAS_UDC_DEHAZE_EX
+			stock_ok = cam3ad_client_udc_dehaze_nv12_ex(&g_udc_rpc_client, f->sequence,
+			    yp, (uint32_t)ys, cp, (uint32_t)cs, width, height, preset,
+			    use_custom, gate->dehaze_sat_max, gate->dehaze_roi_reserve,
+			    gate->dehaze_manual_add, &proc_us);
+#else
+			stock_ok = cam3ad_client_udc_dehaze_nv12(&g_udc_rpc_client, f->sequence,
 			    yp, (uint32_t)ys, cp, (uint32_t)cs, width, height, preset, &proc_us);
+#endif
 		}
-		pthread_mutex_unlock(&udc_rpc_lock);
-		if (ok) {
-			say("udc: stock libdehaze_nvx.so still ok (seq=%llu %ux%u preset=%u %uus)",
-			    (unsigned long long)f->sequence, width, height, preset, proc_us);
-			return;
+		pthread_mutex_unlock(&g_udc_rpc_lock);
+		if (stock_ok) {
+			say("udc: stock libdehaze_nvx.so still ok (seq=%llu %ux%u custom=%u[%.2f/%.2f/%.2f] iso=%.0f haze=%.2f glare=%.2f %uus)",
+			    (unsigned long long)f->sequence, width, height, use_custom ? 1u : 0u,
+			    gate->dehaze_sat_max, gate->dehaze_roi_reserve, gate->dehaze_manual_add,
+			    metrics->eff_iso, metrics->haze_index, metrics->glare_score, proc_us);
 		}
 	}
 #else
 	(void)is_still;
 #endif
-	isp_apply_udc_dehaze_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+	if (!stock_ok) {
+		isp_apply_udc_dehaze_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
+	}
+	if (gate->run_glare_suppress && gate->glare_strength > 0.01f) {
+		struct isp_udc_glare_diag gdiag;
+		isp_apply_udc_glare_suppress_nv12(yp, ys, cp, cs, width, height, video_range,
+		    gate->glare_strength, &gdiag);
+		if (is_still && gdiag.applied) {
+			say("udc-glare: OLED bloom suppressed (seq=%llu str=%.2f cells=%u peak=%.1f mean=%.2f px=%u)",
+			    (unsigned long long)f->sequence, gate->glare_strength,
+			    gdiag.bright_cells, gdiag.peak_veil_sub, gdiag.mean_veil_sub, gdiag.suppressed_pixels);
+		}
+	}
 }
 
 struct still_m3_mf_desc {
@@ -510,6 +600,76 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 	bool used_spectra = false;
 	bool used_gpu = false;
 	double gpu_ms = 0.0;
+	struct isp_udc_scene_metrics udc_metrics;
+	struct isp_udc_gate_decision udc_dec;
+	bool has_udc_gate = false;
+	uint8_t *udc_stageb_raw = NULL;
+	const uint8_t *active_raw = raw;
+
+	if (job.still && f->sensor == 2u && pf != PF_BGRA && !direct_p010 &&
+	    f->width >= 64u && f->height >= 64u && f->stride >= (f->width * 5u) / 4u) {
+		float gx = (f->gain_unity > 0u && f->gain > 0u)
+		    ? ((float)f->gain / (float)f->gain_unity) : 1.0f;
+		float dg = (isfinite(isp->digital) && isp->digital > 1.0f) ? isp->digital : 1.0f;
+		float udc_iso = 100.0f * gx * dg;
+		isp_udc_measure_raw10_scene(raw, f->width, f->height, f->stride,
+		    f->bayer, f->black, udc_iso, &udc_metrics);
+		bool sb_en = false, sb_force = false, sb_528 = false;
+		stream_udc_stageb_config(&sb_en, &sb_force, &sb_528);
+		bool sb_avail = false;
+#ifdef CAM3AD_CLIENT_HAS_UDC_STAGEB
+		pthread_mutex_lock(&g_udc_rpc_lock);
+		sb_avail = !g_udc_stageb_unavail;
+		pthread_mutex_unlock(&g_udc_rpc_lock);
+#endif
+		isp_udc_decide_pipeline(&udc_metrics, true, sb_en, sb_force, sb_avail,
+		    stream_udc_glare_enabled(), &udc_dec);
+		has_udc_gate = true;
+#ifdef CAM3AD_CLIENT_HAS_UDC_STAGEB
+		if (udc_dec.run_stageb_raw) {
+			size_t rbytes = (size_t)f->stride * (size_t)f->height;
+			bool sb_ok = false;
+			if (rbytes > 0u && rbytes <= CAM3AD_UDC_SHM_BYTES) {
+				udc_stageb_raw = (uint8_t *)malloc(rbytes);
+			}
+			if (udc_stageb_raw != NULL) {
+				cam3ad_udc_stageb_resp_t sb_resp;
+				memset(&sb_resp, 0, sizeof(sb_resp));
+				uint32_t sb_flags = sb_528 ? CAM3AD_UDC_SB_F_PREFER_528 : 0u;
+				pthread_mutex_lock(&g_udc_rpc_lock);
+				if (!g_udc_rpc_inited) {
+					cam3ad_client_init(&g_udc_rpc_client);
+					g_udc_rpc_inited = true;
+				}
+				if (!cam3ad_client_is_disabled(&g_udc_rpc_client)) {
+					sb_ok = cam3ad_client_udc_stageb_raw10(&g_udc_rpc_client, f->sequence,
+					    raw, udc_stageb_raw, f->width, f->height, f->stride,
+					    f->bayer, f->black, (int32_t)lroundf(udc_iso),
+					    udc_metrics.haze_index, udc_metrics.glare_score, sb_flags, &sb_resp);
+					if (!sb_ok && sb_resp.status == -3) {
+						/* TFLite model .so absent on device: avoid retrying on every shot */
+						g_udc_stageb_unavail = true;
+					}
+				}
+				pthread_mutex_unlock(&g_udc_rpc_lock);
+				if (sb_ok) {
+					active_raw = udc_stageb_raw;
+					job.raw = udc_stageb_raw;
+					say("udc-stageb: RAW neural denoise OK (seq=%llu iso=%.0f haze=%.2f glare=%.2f tile=%u(%ut) noise=%.2f->%.2f(+%.2fdB) %.1fms)",
+					    (unsigned long long)f->sequence, udc_iso, udc_metrics.haze_index,
+					    udc_metrics.glare_score, sb_resp.tile_size, sb_resp.tiles_run,
+					    sb_resp.noise_before_dn, sb_resp.noise_after_dn, sb_resp.snr_gain_db,
+					    (double)sb_resp.proc_us / 1000.0);
+				} else {
+					free(udc_stageb_raw);
+					udc_stageb_raw = NULL;
+				}
+			}
+			isp_udc_refine_post_stageb(&udc_metrics, sb_ok, &udc_dec);
+		}
+#endif
+	}
+
 	if (pf != PF_BGRA && !do_preview_nr && !direct_p010) {
 		uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
 		uint8_t *cp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
@@ -533,21 +693,21 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 					    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				}
 			}
-			if (!used_spectra && burst_raws != NULL && burst_count >= 5u &&
+			if (!used_spectra && f->sensor == 1u && burst_raws != NULL && burst_count >= 5u &&
 			    (m3_desc == NULL || m3_desc->num_short == 0u)) {
 				used_mfnr = isp_spectra_render_still_mfnr_nv12(isp, f, burst_raws, burst_count,
 				    yp, ys, cp, cs, width, height, video_range, &gpu_ms);
 				used_spectra = used_mfnr;
 			}
 			if (!used_spectra) {
-				used_spectra = isp_spectra_render_still_nv12(isp, f, raw, yp, ys, cp, cs,
+				used_spectra = isp_spectra_render_still_nv12(isp, f, active_raw, yp, ys, cp, cs,
 				    width, height, video_range, &gpu_ms);
 			}
 		}
 		/* Only invoke GPU Vulkan ISP for stills; preview/120fps HFR runs in still-only mode,
 		 * so calling isp_gpu_render_nv12() on preview caused a 1.67s first-frame Vulkan init stall! */
 		if (!used_spectra && job.still) {
-			used_gpu = isp_gpu_render_nv12(isp, f, raw, yp, ys, cp, cs, width, height,
+			used_gpu = isp_gpu_render_nv12(isp, f, active_raw, yp, ys, cp, cs, width, height,
 			    video_range, job.still, &gpu_ms);
 		}
 	}
@@ -555,6 +715,10 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		dispatch_apply_f(job.pieces,
 		    dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0),
 		    &job, render_piece);
+	}
+	if (udc_stageb_raw != NULL) {
+		free(udc_stageb_raw);
+		udc_stageb_raw = NULL;
 	}
 
 	/* Motion-adaptive 3DNR + wide edge-preserving chroma/luma NR + adaptive USM for preview/video/Slo-Mo */
@@ -619,15 +783,14 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
 		size_t cs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
 		bool video_range = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
 
-		/* Front UDC (OV16A1Q) OLED veiling-glare dehaze:
-		 *   - Still capture: try Stock libdehaze_nvx.so via cam3ad RPC (when compiled in), falling
-		 *     back seamlessly to upgraded Stock-calibrated NEON isp_apply_udc_dehaze_nv12().
-		 *   - Preview/Video: fast <2 ms NEON isp_apply_udc_dehaze_nv12() for locked 30.0 fps. */
+		/* Front UDC (OV16A1Q) v57 Stage B + Scene-Adaptive Stage A Dehaze + OLED Glare Suppression */
 		if (f->sensor == 2u && !direct_p010) {
-			stream_apply_udc_dehaze(isp, f, yp, ys, cp, cs, width, height, video_range, job.still);
+			stream_apply_udc_dehaze(isp, f, yp, ys, cp, cs, width, height, video_range, job.still,
+			    has_udc_gate ? &udc_dec : NULL, has_udc_gate ? &udc_metrics : NULL);
 		}
 		if (job.still) {
-			if (!used_spectra && !used_gpu) {
+			bool skip_cpu_still_usm = (f->sensor == 2u && has_udc_gate && udc_dec.skip_extra_still_usm);
+			if (!used_spectra && !used_gpu && !skip_cpu_still_usm) {
 				isp_enhance_still_nv12(isp, f, yp, ys, cp, cs, width, height, video_range);
 			}
 			if (isp->night_mode) {
@@ -2654,11 +2817,11 @@ stream_update_fe_lsc(const struct isp *isp, uint32_t sensor_id, float lux, float
 {
 	if (!*probed_static) {
 		*probed_static = true;
-		if (stream_load_eeprom_lsc_file(lsc_out)) {
-			*lsc_src = "eeprom";
-			return;
-		}
 		if (sensor_id == 1u) {
+			if (stream_load_eeprom_lsc_file(lsc_out)) {
+				*lsc_src = "eeprom";
+				return;
+			}
 			/* Align FrontEndLSC 100% with Titan 980 SPG4 Stage 0 OFE_LSC (R/G=1.0462, B/G=0.9802),
 			 * eliminating the -3.3% B/G mismatch from uncalibrated lsc502_tfe_v2 tuning! */
 			cam3ad_lsc_init_ov50e40_ofe_hw(lsc_out);
@@ -3196,6 +3359,7 @@ worker(void *context)
 	unsigned burst_have = 0u;
 	unsigned burst_target = 5u;
 	uint32_t burst_raw_bytes = 0u;
+	uint32_t burst_sensor = 0u;
 	sp_m3_still_mode_t burst_m3_mode = SP_M3_STILL_NONE;
 	sp_m3_hdr_bracket_state_t hdr_brk;
 	memset(&hdr_brk, 0, sizeof(hdr_brk));
@@ -3263,6 +3427,7 @@ worker(void *context)
 			}
 			burst_job_count = 0u;
 			burst_have = 0u;
+			burst_sensor = 0u;
 			burst_m3_mode = SP_M3_STILL_NONE;
 			if (s->still_queue != NULL) {
 				dispatch_sync(s->still_queue, ^{});
@@ -4262,13 +4427,14 @@ worker(void *context)
 		}
 		if (!in_mfnr_burst && burst_job_count > 0u) {
 			burst_have = 1u;
+			burst_sensor = f->sensor;
 			burst_m3_mode = want_m3_burst ? m3_dec.mode : SP_M3_STILL_NONE;
 			if (burst_m3_mode == SP_M3_STILL_HDR_DGHDR_M4) {
 				if (sp_m3_hdr_bracket_begin(&hdr_brk, m3_dec.target_normal, m3_dec.target_short,
 				    f->exposure_lines, f->gain, f->frame_lines, f->gain_unity, f->line_ns,
 				    isp.digital, m3_dec.target_hdr_ratio)) {
-					say("still M3+M4 DeghostHDR bracket started: %uN+%uS (seq=%llu exp=%u gain=%#x -> short=%u/%#x adrc=%.2f clip=%.1f%%)",
-					    m3_dec.target_normal, m3_dec.target_short, (unsigned long long)f->sequence,
+					say("still M3+M4 DeghostHDR bracket started: s%u %uN+%uS (seq=%llu exp=%u gain=%#x -> short=%u/%#x adrc=%.2f clip=%.1f%%)",
+					    f->sensor, m3_dec.target_normal, m3_dec.target_short, (unsigned long long)f->sequence,
 					    hdr_brk.base_lines, hdr_brk.base_gain, hdr_brk.short_lines, hdr_brk.short_gain,
 					    isp.drc, last_bhist_clip_pct);
 				} else {
@@ -4279,18 +4445,20 @@ worker(void *context)
 						burst_jobs[bk]->burst_count = burst_target;
 						burst_jobs[bk]->burst_hdr_gain = 1.0f;
 					}
-					say("still M3+M4 MFNR burst started (HDR headroom fallback): frame 1/%u (seq=%llu)",
-					    burst_target, (unsigned long long)f->sequence);
+					say("still M3+M4 MFNR burst started (HDR headroom fallback): s%u frame 1/%u (seq=%llu)",
+					    f->sensor, burst_target, (unsigned long long)f->sequence);
 				}
 			} else if (burst_m3_mode == SP_M3_STILL_MFNR_M4) {
-				say("still M3+M4 MFNR burst started: frame 1/%u (seq=%llu, night=%u, adrc=%.2f, 3A/AF locked)",
-				    burst_target, (unsigned long long)f->sequence, s->still_night_wanted ? 1u : 0u, isp.drc);
+				say("still M3+M4 MFNR burst started: s%u frame 1/%u (seq=%llu, night=%u, adrc=%.2f, 3A/AF locked)",
+				    f->sensor, burst_target, (unsigned long long)f->sequence, s->still_night_wanted ? 1u : 0u, isp.drc);
 			} else {
-				say("still MFNR burst started: frame 1/%u (seq=%llu, 3A/AF locked)",
-				    burst_target, (unsigned long long)f->sequence);
+				say("still MFNR burst started: s%u frame 1/%u (seq=%llu, 3A/AF locked)",
+				    f->sensor, burst_target, (unsigned long long)f->sequence);
 			}
 		} else if (in_mfnr_burst && burst_job_count > 0u) {
-			bool frame_ok = (f->sensor == 1u && f->width == 4096u && f->height == 3072u &&
+			bool frame_ok = (f->sensor == burst_sensor &&
+			    (f->sensor == 1u || f->sensor == 3u) &&
+			    f->width == 4096u && f->height == 3072u &&
 			    f->stride == 5120u && (size_t)f->header_bytes + burst_raw_bytes <= bytes);
 			if (burst_m3_mode == SP_M3_STILL_HDR_DGHDR_M4 && hdr_brk.active) {
 				bool brk_done = false;

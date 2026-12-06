@@ -618,7 +618,9 @@ m3_estimate_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h)
 	return (float)(med_lap / (2.0 * 0.67449));
 }
 
-/* Compute normalized Stock XML Poisson-Gaussian (k, sigma) for cal_tile_var & DPC */
+/* Compute normalized Stock XML Poisson-Gaussian (k, sigma) for cal_tile_var & DPC.
+ * Strictly honors prof.max_analog_iso (e.g. 1550 on OV50D40 UW / OV16A1Q UDC, 6400 on OV50E40):
+ * above max_analog_iso, pure digital gain d = iso / max_analog_iso scales k by d and sigma^2 by d^2. */
 static void
 m3_stock_noise_params(int32_t camera_id, int32_t mode_id, int32_t iso,
                       float bl, float wl, float *out_k, float *out_sigma)
@@ -629,10 +631,20 @@ m3_stock_noise_params(int32_t camera_id, int32_t mode_id, int32_t iso,
 	}
 	const float w_b = fmaxf(wl - bl, 1.0f);
 	const float f_iso = (iso > 50) ? (float)iso : 100.0f;
-	float k_dn = prof.k1 * f_iso + prof.k2;
+	float analog_iso = f_iso;
+	float dig_scale = 1.0f;
+	if (prof.max_analog_iso > 100 && f_iso > (float)prof.max_analog_iso) {
+		analog_iso = (float)prof.max_analog_iso;
+		dig_scale = f_iso / analog_iso;
+	}
+	float k_dn = prof.k1 * analog_iso + prof.k2;
 	if (k_dn < 0.02f) k_dn = 0.02f;
-	float s_dn2 = prof.s1 * f_iso * f_iso + prof.s2 * f_iso + prof.s3;
+	float s_dn2 = prof.s1 * analog_iso * analog_iso + prof.s2 * analog_iso + prof.s3;
 	if (s_dn2 < 0.50f) s_dn2 = 0.50f;
+	if (dig_scale > 1.0f) {
+		k_dn *= dig_scale;
+		s_dn2 *= dig_scale * dig_scale;
+	}
 	if (mode_id == NX_MFNR_MODE_NIGHT) {
 		/* Night XML permits slightly stronger temporal merge tolerance in ultra-dark shadows */
 		s_dn2 *= 1.35f;

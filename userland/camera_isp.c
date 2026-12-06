@@ -4744,6 +4744,559 @@ isp_apply_udc_dehaze_nv12(const struct isp *isp, const struct redwood_camera_fra
 	}
 }
 
+/* ---- v57 Front UDC (OV16A1Q) Smart ISO>=600/Haze Gate & OLED Diffraction Glare Suppression ---- */
+
+static inline float
+udc_clampf(float v, float lo, float hi)
+{
+	if (!(v >= lo)) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static void
+udc_finalize_scene_metrics(const uint32_t hist[256], uint32_t total,
+    const uint32_t cell_sum[12][16], const uint32_t cell_cnt[12][16],
+    const uint32_t cell_bright[12][16], const uint8_t cell_min[12][16], const uint8_t cell_max[12][16],
+    uint32_t clipped_cnt, uint64_t luma_sum, float eff_iso, bool is_linear_raw,
+    struct isp_udc_scene_metrics *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->eff_iso = (isfinite(eff_iso) && eff_iso > 0.0f) ? eff_iso : 100.0f;
+	if (total < 16u) {
+		return;
+	}
+
+	const uint32_t p2_t  = (total * 2u) / 100u;
+	const uint32_t p98_t = (total * 98u) / 100u;
+	uint32_t acc = 0u;
+	int p2 = 0, p98 = 255;
+	bool got_p2 = false;
+	for (int i = 0; i < 256; i++) {
+		acc += hist[i];
+		if (!got_p2 && acc >= p2_t) {
+			p2 = i;
+			got_p2 = true;
+		}
+		if (acc >= p98_t) {
+			p98 = i;
+			break;
+		}
+	}
+
+	const float p2_n   = (float)p2 / 255.0f;
+	const float p98_n  = (float)p98 / 255.0f;
+	const float mean_n = (float)((double)luma_sum / ((double)total * 255.0));
+	out->p2_norm     = p2_n;
+	out->p98_norm    = p98_n;
+	out->mean_luma   = mean_n;
+	out->clipped_pct = (float)(100.0 * (double)clipped_cnt / (double)total);
+
+	/* Dark-channel haze index combining elevated shadow floor & contrast compression. */
+	float veil_ratio, comp;
+	if (is_linear_raw) {
+		veil_ratio = udc_clampf((p2_n - 0.015f) / fmaxf(mean_n, 0.12f), 0.0f, 1.0f);
+		comp = udc_clampf(1.0f - (p98_n - p2_n) / fmaxf(p98_n, 0.15f), 0.0f, 1.0f);
+		out->haze_index = udc_clampf(0.65f * veil_ratio + 0.35f * comp, 0.0f, 1.0f);
+	} else {
+		veil_ratio = udc_clampf((p2_n - 0.06f) / fmaxf(mean_n * 0.65f, 0.15f), 0.0f, 1.0f);
+		comp = udc_clampf(1.0f - (p98_n - p2_n) / 0.80f, 0.0f, 1.0f);
+		out->haze_index = udc_clampf(0.70f * veil_ratio + 0.30f * comp, 0.0f, 1.0f);
+	}
+
+	/* Detect bright glare sources & surrounding OLED diffraction bloom halo skirt (16x12 grid). */
+	uint8_t is_source[12][16];
+	memset(is_source, 0, sizeof(is_source));
+	uint32_t src_cells = 0u, valid_cells = 0u;
+	const int src_mean_thr = is_linear_raw ? 200 : 215;
+	for (int gy = 0; gy < 12; gy++) {
+		for (int gx = 0; gx < 16; gx++) {
+			uint32_t cnt = cell_cnt[gy][gx];
+			if (cnt == 0u) continue;
+			valid_cells++;
+			int m = (int)(cell_sum[gy][gx] / cnt);
+			float bfrac = (float)cell_bright[gy][gx] / (float)cnt;
+			if (bfrac >= 0.08f || m >= src_mean_thr) {
+				is_source[gy][gx] = 1u;
+				src_cells++;
+			}
+		}
+	}
+
+	uint32_t halo_cells = 0u;
+	if (src_cells > 0u && valid_cells > 0u) {
+		const int halo_min_thr  = is_linear_raw ? 18 : 28;
+		const int halo_mean_thr = is_linear_raw ? 36 : 62;
+		const int halo_span_max = is_linear_raw ? 105 : 115;
+		for (int gy = 0; gy < 12; gy++) {
+			for (int gx = 0; gx < 16; gx++) {
+				if (is_source[gy][gx] || cell_cnt[gy][gx] == 0u) continue;
+				bool near_src = false;
+				for (int dy = -2; dy <= 2 && !near_src; dy++) {
+					int ny = gy + dy;
+					if (ny < 0 || ny >= 12) continue;
+					for (int dx = -2; dx <= 2; dx++) {
+						int nx = gx + dx;
+						if (nx < 0 || nx >= 16) continue;
+						if (is_source[ny][nx]) {
+							near_src = true;
+							break;
+						}
+					}
+				}
+				if (!near_src) continue;
+				int m = (int)(cell_sum[gy][gx] / cell_cnt[gy][gx]);
+				int span = (int)cell_max[gy][gx] - (int)cell_min[gy][gx];
+				if ((int)cell_min[gy][gx] >= halo_min_thr && m >= halo_mean_thr && span < halo_span_max) {
+					halo_cells++;
+				}
+			}
+		}
+		out->bloom_halo_pct = (float)(100.0 * (double)halo_cells / (double)valid_cells);
+		float s_clip = udc_clampf(out->clipped_pct / 8.0f, 0.0f, 1.0f);
+		float s_halo = udc_clampf(out->bloom_halo_pct / 25.0f, 0.0f, 1.0f);
+		out->glare_score = udc_clampf(0.45f * s_clip + 0.55f * s_halo, 0.0f, 1.0f);
+	}
+}
+
+void
+isp_udc_measure_raw10_scene(const uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t bayer, uint32_t black, float eff_iso,
+    struct isp_udc_scene_metrics *out)
+{
+	if (out == NULL) return;
+	memset(out, 0, sizeof(*out));
+	if (raw10 == NULL || width < 32u || height < 32u || stride < (width * 5u) / 4u) {
+		return;
+	}
+	const int bl = (black > 0u && black < 512u) ? (int)black : 64;
+	const int span = 1023 - bl;
+	const int clip_dn = 985;
+	int r_idx = 0, b_idx = 3;
+	cell_places(bayer, &r_idx, &b_idx);
+
+	uint32_t hist[256] = { 0 };
+	uint32_t cell_sum[12][16];
+	uint32_t cell_cnt[12][16];
+	uint32_t cell_bright[12][16];
+	uint8_t  cell_min[12][16];
+	uint8_t  cell_max[12][16];
+	memset(cell_sum, 0, sizeof(cell_sum));
+	memset(cell_cnt, 0, sizeof(cell_cnt));
+	memset(cell_bright, 0, sizeof(cell_bright));
+	memset(cell_min, 255, sizeof(cell_min));
+	memset(cell_max, 0, sizeof(cell_max));
+
+	uint32_t total = 0u, clipped_cnt = 0u;
+	uint64_t luma_sum = 0ULL;
+	const uint32_t step = (width >= 1024u) ? 8u : 4u;
+	for (uint32_t y = 0u; y + 1u < height; y += step) {
+		const uint8_t *r0 = raw10 + (size_t)y * (size_t)stride;
+		const uint8_t *r1 = raw10 + (size_t)(y + 1u) * (size_t)stride;
+		uint32_t gy = (y * 12u) / height;
+		if (gy >= 12u) gy = 11u;
+		for (uint32_t x = 0u; x + 3u < width; x += step) {
+			const uint32_t gx_byte = (x >> 2) * 5u;
+			const uint32_t lsb0 = r0[gx_byte + 4u];
+			const uint32_t lsb1 = r1[gx_byte + 4u];
+			const uint32_t sub = (x & 2u); /* 0 or 2 */
+			const int q[4] = {
+				(int)(((uint32_t)r0[gx_byte + sub + 0u] << 2) | ((lsb0 >> (sub * 2u + 0u)) & 3u)),
+				(int)(((uint32_t)r0[gx_byte + sub + 1u] << 2) | ((lsb0 >> (sub * 2u + 2u)) & 3u)),
+				(int)(((uint32_t)r1[gx_byte + sub + 0u] << 2) | ((lsb1 >> (sub * 2u + 0u)) & 3u)),
+				(int)(((uint32_t)r1[gx_byte + sub + 1u] << 2) | ((lsb1 >> (sub * 2u + 2u)) & 3u)),
+			};
+			int max_ch = q[0];
+			if (q[1] > max_ch) max_ch = q[1];
+			if (q[2] > max_ch) max_ch = q[2];
+			if (q[3] > max_ch) max_ch = q[3];
+			const int g_sum = q[0] + q[1] + q[2] + q[3] - q[r_idx] - q[b_idx];
+			const int lin = (q[r_idx] + g_sum + q[b_idx]) >> 2;
+			int v = ((lin - bl) * 255) / span;
+			if (v < 0) v = 0;
+			if (v > 255) v = 255;
+
+			uint32_t gx = (x * 16u) / width;
+			if (gx >= 16u) gx = 15u;
+			hist[v]++;
+			total++;
+			luma_sum += (uint64_t)v;
+			cell_sum[gy][gx] += (uint32_t)v;
+			cell_cnt[gy][gx]++;
+			if (max_ch >= clip_dn) {
+				clipped_cnt++;
+				cell_bright[gy][gx]++;
+			}
+			if ((uint8_t)v < cell_min[gy][gx]) cell_min[gy][gx] = (uint8_t)v;
+			if ((uint8_t)v > cell_max[gy][gx]) cell_max[gy][gx] = (uint8_t)v;
+		}
+	}
+
+	udc_finalize_scene_metrics(hist, total, cell_sum, cell_cnt, cell_bright,
+	    cell_min, cell_max, clipped_cnt, luma_sum, eff_iso, true, out);
+}
+
+void
+isp_udc_measure_nv12_scene(const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    bool video_range, float eff_iso, struct isp_udc_scene_metrics *out)
+{
+	if (out == NULL) return;
+	memset(out, 0, sizeof(*out));
+	if (y == NULL || width < 32u || height < 32u || y_stride < width) {
+		return;
+	}
+	const int ymin = video_range ? 16 : 0;
+	const int ymax = video_range ? 235 : 255;
+	const int yspan = ymax - ymin;
+	const int clip_y = ymax - 10;
+
+	uint32_t hist[256] = { 0 };
+	uint32_t cell_sum[12][16];
+	uint32_t cell_cnt[12][16];
+	uint32_t cell_bright[12][16];
+	uint8_t  cell_min[12][16];
+	uint8_t  cell_max[12][16];
+	memset(cell_sum, 0, sizeof(cell_sum));
+	memset(cell_cnt, 0, sizeof(cell_cnt));
+	memset(cell_bright, 0, sizeof(cell_bright));
+	memset(cell_min, 255, sizeof(cell_min));
+	memset(cell_max, 0, sizeof(cell_max));
+
+	uint32_t total = 0u, clipped_cnt = 0u;
+	uint64_t luma_sum = 0ULL;
+	const uint32_t step = (width >= 960u && height >= 720u) ? 4u : 2u;
+	for (uint32_t row = 0u; row < height; row += step) {
+		const uint8_t *yr = y + (size_t)row * y_stride;
+		uint32_t gy = (row * 12u) / height;
+		if (gy >= 12u) gy = 11u;
+		for (uint32_t col = 0u; col < width; col += step) {
+			int raw_v = (int)yr[col];
+			int v = ((raw_v - ymin) * 255) / yspan;
+			if (v < 0) v = 0;
+			if (v > 255) v = 255;
+			uint32_t gx = (col * 16u) / width;
+			if (gx >= 16u) gx = 15u;
+			hist[v]++;
+			total++;
+			luma_sum += (uint64_t)v;
+			cell_sum[gy][gx] += (uint32_t)v;
+			cell_cnt[gy][gx]++;
+			if (raw_v >= clip_y) {
+				clipped_cnt++;
+				cell_bright[gy][gx]++;
+			}
+			if ((uint8_t)v < cell_min[gy][gx]) cell_min[gy][gx] = (uint8_t)v;
+			if ((uint8_t)v > cell_max[gy][gx]) cell_max[gy][gx] = (uint8_t)v;
+		}
+	}
+
+	udc_finalize_scene_metrics(hist, total, cell_sum, cell_cnt, cell_bright,
+	    cell_min, cell_max, clipped_cnt, luma_sum, eff_iso, false, out);
+}
+
+void
+isp_udc_refine_post_stageb(const struct isp_udc_scene_metrics *m, bool stageb_applied,
+    struct isp_udc_gate_decision *io)
+{
+	if (m == NULL || io == NULL) return;
+	const float iso = (isfinite(m->eff_iso) && m->eff_iso > 0.0f) ? m->eff_iso : 100.0f;
+	const float haze = udc_clampf(m->haze_index, 0.0f, 1.0f);
+	const float glare = udc_clampf(m->glare_score, 0.0f, 1.0f);
+
+	io->reason_mask &= ~(ISP_UDC_REASON_DAYLIGHT_CRISP | ISP_UDC_REASON_HIGH_ISO_NO_SB);
+	if (stageb_applied) {
+		/* Stage B delivered +18.8 dB cleaner RAW shadows -> unlock clean full clarity! */
+		io->use_custom_dehaze = true;
+		io->dehaze_sat_max = 1.00f;
+		io->dehaze_roi_reserve = 0.82f;
+		io->dehaze_manual_add = (haze > 0.30f)
+		    ? udc_clampf(0.08f * ((haze - 0.30f) / 0.50f), 0.0f, 0.08f) : 0.0f;
+		io->skip_extra_still_usm = true;
+		return;
+	}
+	if (iso < 400.0f && haze < 0.22f && glare < 0.25f) {
+		/* Crisp low-haze daylight selfie: gently dampen Stage A & skip extra CPU still USM
+		 * to avoid daytime over-sharpening halos and washed-out gray cast! */
+		io->use_custom_dehaze = true;
+		io->dehaze_sat_max = 0.78f;
+		io->dehaze_roi_reserve = 0.96f;
+		io->dehaze_manual_add = 0.00f;
+		io->skip_extra_still_usm = true;
+		io->reason_mask |= ISP_UDC_REASON_DAYLIGHT_CRISP;
+		return;
+	}
+	if (iso >= ISP_UDC_STAGEB_DEFAULT_MIN_ISO) {
+		/* High-ISO without Stage B (unavailable or kill-switched): taper Stage A to avoid
+		 * amplifying un-denoised shadow noise into gray grain. */
+		io->use_custom_dehaze = true;
+		io->dehaze_sat_max = 0.72f;
+		io->dehaze_roi_reserve = 0.92f;
+		io->dehaze_manual_add = 0.00f;
+		io->skip_extra_still_usm = true;
+		io->reason_mask |= ISP_UDC_REASON_HIGH_ISO_NO_SB;
+		return;
+	}
+	/* Standard moderate indoor / normal UDC: genuine Stock FULL preset (1.00, 0.85, 0.00). */
+	io->use_custom_dehaze = false;
+	io->dehaze_sat_max = 1.00f;
+	io->dehaze_roi_reserve = 0.85f;
+	io->dehaze_manual_add = 0.00f;
+	io->skip_extra_still_usm = (haze < 0.30f);
+}
+
+void
+isp_udc_decide_pipeline(const struct isp_udc_scene_metrics *m, bool is_still,
+    bool stageb_enabled, bool stageb_force, bool stageb_available, bool glare_enabled,
+    struct isp_udc_gate_decision *out)
+{
+	if (out == NULL) return;
+	memset(out, 0, sizeof(*out));
+	out->dehaze_sat_max = 1.00f;
+	out->dehaze_roi_reserve = 0.85f;
+	out->dehaze_manual_add = 0.00f;
+	if (m == NULL) return;
+
+	const float iso = (isfinite(m->eff_iso) && m->eff_iso > 0.0f) ? m->eff_iso : 100.0f;
+	const float haze = udc_clampf(m->haze_index, 0.0f, 1.0f);
+	const float glare = udc_clampf(m->glare_score, 0.0f, 1.0f);
+
+	if (is_still && stageb_enabled && stageb_available) {
+		if (stageb_force) {
+			out->run_stageb_raw = true;
+			out->reason_mask |= ISP_UDC_REASON_STAGEB_FORCED;
+		} else if (iso >= ISP_UDC_STAGEB_DEFAULT_MIN_ISO) {
+			out->run_stageb_raw = true;
+			out->reason_mask |= ISP_UDC_REASON_STAGEB_ISO;
+		} else if (iso >= ISP_UDC_STAGEB_HAZE_MIN_ISO &&
+		           (haze >= ISP_UDC_STAGEB_HAZE_THRESH || glare >= ISP_UDC_STAGEB_GLARE_THRESH)) {
+			out->run_stageb_raw = true;
+			out->reason_mask |= ISP_UDC_REASON_STAGEB_HAZE_GLARE;
+		}
+	}
+
+	if (glare_enabled && glare >= ISP_UDC_GLARE_SUPPRESS_THRESH) {
+		out->run_glare_suppress = true;
+		out->glare_strength = udc_clampf((glare - 0.12f) / 0.65f, 0.10f, 1.0f);
+		out->reason_mask |= ISP_UDC_REASON_GLARE_BLOOM;
+	}
+
+	isp_udc_refine_post_stageb(m, out->run_stageb_raw, out);
+}
+
+void
+isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, float strength,
+    struct isp_udc_glare_diag *diag_out)
+{
+	if (diag_out != NULL) memset(diag_out, 0, sizeof(*diag_out));
+	if (y == NULL || uv == NULL || width < 32u || height < 32u ||
+	    y_stride < width || uv_stride < width || !(strength > 0.01f)) {
+		return;
+	}
+	const float eff_str = udc_clampf(strength, 0.0f, 1.0f);
+	const int ymin = video_range ? 16 : 0;
+	const int ymax = video_range ? 235 : 255;
+	const int cmin = video_range ? 16 : 0;
+	const int cmax = video_range ? 240 : 255;
+	const float yspan = (float)(ymax - ymin);
+	const int hi_thr = ymin + (int)(0.78f * yspan + 0.5f);
+	const int clip_thr = ymax - 12;
+
+	/* 1. Build 32x24 coarse bright-source excess map (zero heap alloc). */
+	enum { GW = 32, GH = 24 };
+	float ex_sum[GH][GW];
+	uint32_t ex_cnt[GH][GW];
+	uint32_t ex_clip[GH][GW];
+	memset(ex_sum, 0, sizeof(ex_sum));
+	memset(ex_cnt, 0, sizeof(ex_cnt));
+	memset(ex_clip, 0, sizeof(ex_clip));
+
+	const uint32_t step = (width >= 960u && height >= 720u) ? 4u : 2u;
+	for (uint32_t row = 0u; row < height; row += step) {
+		const uint8_t *yr = y + (size_t)row * y_stride;
+		uint32_t gy = (row * (uint32_t)GH) / height;
+		if (gy >= (uint32_t)GH) gy = (uint32_t)(GH - 1);
+		for (uint32_t col = 0u; col < width; col += step) {
+			int v = (int)yr[col];
+			uint32_t gx = (col * (uint32_t)GW) / width;
+			if (gx >= (uint32_t)GW) gx = (uint32_t)(GW - 1);
+			ex_cnt[gy][gx]++;
+			if (v > hi_thr) {
+				ex_sum[gy][gx] += (float)(v - hi_thr);
+			}
+			if (v >= clip_thr) {
+				ex_clip[gy][gx]++;
+			}
+		}
+	}
+
+	float psf[GH][GW];
+	float tmp[GH][GW];
+	float max_e = 0.0f;
+	uint32_t bright_cells = 0u;
+	const float hi_span = fmaxf((float)(ymax - hi_thr), 16.0f);
+	for (int gy = 0; gy < GH; gy++) {
+		for (int gx = 0; gx < GW; gx++) {
+			float e = 0.0f;
+			if (ex_cnt[gy][gx] > 0u) {
+				float inv_c = 1.0f / (float)ex_cnt[gy][gx];
+				float mean_ex = (ex_sum[gy][gx] * inv_c) / hi_span;
+				float clip_f  = (float)ex_clip[gy][gx] * inv_c;
+				e = udc_clampf(mean_ex + 1.8f * clip_f, 0.0f, 2.0f);
+				if (e >= 0.15f) bright_cells++;
+			}
+			psf[gy][gx] = e;
+			if (e > max_e) max_e = e;
+		}
+	}
+	if (max_e < 0.05f || bright_cells == 0u) {
+		return;
+	}
+
+	/* 2. Multi-scale separable OLED diffraction PSF blur (narrow r=3 + wide 2-pass):
+	 *    accurately tracks both compact indoor LED lamps and wide backlit windows. */
+	static const float k_w[7] = {
+		1.0f / 16.0f, 2.0f / 16.0f, 3.0f / 16.0f, 4.0f / 16.0f,
+		3.0f / 16.0f, 2.0f / 16.0f, 1.0f / 16.0f
+	};
+	float psf_narrow[GH][GW];
+	for (int pass = 0; pass < 2; pass++) {
+		for (int gy = 0; gy < GH; gy++) {
+			for (int gx = 0; gx < GW; gx++) {
+				float acc = 0.0f;
+				for (int k = -3; k <= 3; k++) {
+					int sx = gx + k;
+					if (sx < 0) sx = 0;
+					else if (sx >= GW) sx = GW - 1;
+					acc += k_w[k + 3] * psf[gy][sx];
+				}
+				tmp[gy][gx] = acc;
+			}
+		}
+		for (int gy = 0; gy < GH; gy++) {
+			for (int gx = 0; gx < GW; gx++) {
+				float acc = 0.0f;
+				for (int k = -3; k <= 3; k++) {
+					int sy = gy + k;
+					if (sy < 0) sy = 0;
+					else if (sy >= GH) sy = GH - 1;
+					acc += k_w[k + 3] * tmp[sy][gx];
+				}
+				psf[gy][gx] = acc;
+			}
+		}
+		if (pass == 0) {
+			memcpy(psf_narrow, psf, sizeof(psf_narrow));
+		}
+	}
+
+	/* Combine narrow + wide diffraction wings and map to physical veil subtraction (capped <= 36). */
+	const float veil_gain = 56.0f * eff_str;
+	for (int gy = 0; gy < GH; gy++) {
+		for (int gx = 0; gx < GW; gx++) {
+			float ms = 0.50f * psf_narrow[gy][gx] + 0.50f * psf[gy][gx];
+			float v = ms * veil_gain;
+			if (v > 36.0f) v = 36.0f;
+			psf[gy][gx] = v;
+		}
+	}
+
+	/* 3. Per-pixel halo veil subtraction with shadow-toe & highlight-core protection. */
+	const float inv_yspan = 1.0f / yspan;
+	float peak_sub = 0.0f;
+	double sum_sub = 0.0;
+	uint32_t sup_px = 0u;
+
+	for (uint32_t row = 0u; row < height; row++) {
+		uint8_t *yr = y + (size_t)row * y_stride;
+		float fy = (((float)row + 0.5f) * (float)GH) / (float)height - 0.5f;
+		if (fy < 0.0f) fy = 0.0f;
+		if (fy > (float)(GH - 1)) fy = (float)(GH - 1);
+		int gy0 = (int)fy;
+		int gy1 = (gy0 + 1 < GH) ? (gy0 + 1) : (GH - 1);
+		float wy = fy - (float)gy0;
+		float row_psf[GW];
+		for (int gx = 0; gx < GW; gx++) {
+			row_psf[gx] = psf[gy0][gx] * (1.0f - wy) + psf[gy1][gx] * wy;
+		}
+		for (uint32_t col = 0u; col < width; col++) {
+			float fx = (((float)col + 0.5f) * (float)GW) / (float)width - 0.5f;
+			if (fx < 0.0f) fx = 0.0f;
+			if (fx > (float)(GW - 1)) fx = (float)(GW - 1);
+			int gx0 = (int)fx;
+			int gx1 = (gx0 + 1 < GW) ? (gx0 + 1) : (GW - 1);
+			float wx = fx - (float)gx0;
+			float vraw = row_psf[gx0] * (1.0f - wx) + row_psf[gx1] * wx;
+			if (vraw < 0.5f) continue;
+
+			int yin = (int)yr[col];
+			float yn = (float)(yin - ymin) * inv_yspan;
+			if (yn <= 0.01f || yn >= 0.96f) continue;
+
+			/* Shadow toe (0..0.10) + highlight core (0.80..0.96) smooth zero-artifact envelope */
+			float env = 1.0f;
+			if (yn < 0.10f) {
+				env = yn / 0.10f;
+			} else if (yn > 0.80f) {
+				env = (0.96f - yn) / 0.16f;
+				if (env < 0.0f) env = 0.0f;
+			}
+			float sub = vraw * env;
+			/* Never subtract more than 38% of local signal above ymin */
+			float max_local = 0.38f * (float)(yin - ymin);
+			if (sub > max_local) sub = max_local;
+			if (sub >= 0.5f) {
+				int yout = (int)((float)yin - sub + 0.5f);
+				if (yout < ymin) yout = ymin;
+				if (yout > ymax) yout = ymax;
+				yr[col] = (uint8_t)yout;
+				if (sub > peak_sub) peak_sub = sub;
+				sum_sub += (double)sub;
+				sup_px++;
+			}
+		}
+	}
+
+	/* 4. Gentle skin-safe chroma saturation recovery where bloom veil washed out color. */
+	const uint32_t uv_h = height >> 1;
+	const uint32_t uv_w = width & ~1u;
+	for (uint32_t ur = 0u; ur < uv_h; ur++) {
+		uint8_t *cr = uv + (size_t)ur * uv_stride;
+		const uint8_t *yr = y + (size_t)(ur * 2u) * y_stride;
+		int gy = (int)((ur * (uint32_t)GH) / uv_h);
+		if (gy >= GH) gy = GH - 1;
+		for (uint32_t uc = 0u; uc + 1u < uv_w; uc += 2u) {
+			int gx = (int)((uc * (uint32_t)GW) / width);
+			if (gx >= GW) gx = GW - 1;
+			float vraw = psf[gy][gx];
+			if (vraw < 2.0f) continue;
+			float y_loc = (float)((int)yr[uc] - ymin);
+			if (y_loc < 18.0f || y_loc > 0.88f * yspan) continue;
+			int cb = (int)cr[uc + 0u];
+			int crv = (int)cr[uc + 1u];
+			bool skin_quad = (cb < 128 && crv > 132);
+			float max_boost = skin_quad ? 1.12f : 1.24f;
+			float boost = 1.0f + 0.35f * (vraw / fmaxf(y_loc, 36.0f));
+			if (boost > max_boost) boost = max_boost;
+			int ncb = (int)(((float)cb - 128.0f) * boost + 128.5f);
+			int ncr = (int)(((float)crv - 128.0f) * boost + 128.5f);
+			if (ncb < cmin) ncb = cmin; else if (ncb > cmax) ncb = cmax;
+			if (ncr < cmin) ncr = cmin; else if (ncr > cmax) ncr = cmax;
+			cr[uc + 0u] = (uint8_t)ncb;
+			cr[uc + 1u] = (uint8_t)ncr;
+		}
+	}
+
+	if (diag_out != NULL) {
+		diag_out->applied = (sup_px > 0u);
+		diag_out->peak_veil_sub = peak_sub;
+		diag_out->mean_veil_sub = (width > 0u && height > 0u)
+		    ? (float)(sum_sub / ((double)width * (double)height)) : 0.0f;
+		diag_out->bright_cells = bright_cells;
+		diag_out->suppressed_pixels = sup_px;
+	}
+}
+
 /* ---- Phase V3 Pillar 1: True 10-bit P010 HDR10/HLG/BT.2020 ISP & P010 Downscaler -------------------- */
 
 /* ITU-R BT.2087 exact linear Rec.709 -> Rec.2020 gamut matrix (rows sum to 1.000000) */

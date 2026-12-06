@@ -13,6 +13,8 @@
 #include "cam3ad/cam3ad_m3_m4_fusion.h"
 
 #define CAM3AD_CLIENT_HAS_UDC_DEHAZE      1
+#define CAM3AD_CLIENT_HAS_UDC_DEHAZE_EX   1
+#define CAM3AD_CLIENT_HAS_UDC_STAGEB      1
 #define CAM3AD_CLIENT_HAS_RENDER_STILL_MF 1
 
 /* Stock Titan 980 / mc_tfe980 FrontEndLSC mesh (4 Bayer channels x 17x13, UQ6.10: 1024 == 1.0x) */
@@ -241,6 +243,22 @@ bool cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown
 bool cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
     uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
     uint32_t width, uint32_t height, uint32_t preset, uint32_t *proc_us_out);
+
+/* Scene-adaptive Stage A UDC Dehaze (supports explicit Stock libdehaze_nvx.so custom strengths). */
+bool cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id,
+    uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset,
+    bool use_custom_params, float sat_max_strength, float roi_reserve_strength,
+    float manual_add_strength, uint32_t *proc_us_out);
+
+/* v57 Stage B Front UDC OV16A1Q RAW Neural Denoise (CAM3AD_OP_UDC_STAGEB_RAW, op=12).
+ * Runs Stock Freeman-Tukey 256/959 VST + TFLite denoised_{608,528}.so on MIPI RAW10 via lazy SHM. */
+bool cam3ad_client_udc_stageb_raw10(struct cam3ad_client *c, uint64_t frame_id,
+    const uint8_t *raw10_in, uint8_t *raw10_out,
+    uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t bayer, uint32_t black_level, int32_t iso,
+    float haze_index, float glare_score, uint32_t flags,
+    cam3ad_udc_stageb_resp_t *resp_out);
 
 /*
  * Step 2 M3 Multi-Frame MFNR / RawHDR / DeghostHDR -> M4 Dual-ICP via CAM3AD_OP_RENDER_STILL_MF (op=10).

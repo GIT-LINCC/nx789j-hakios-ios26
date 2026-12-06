@@ -26,6 +26,7 @@ extern "C" {
 #define CAM3AD_OP_UDC_DEHAZE       9u  /* Step 1: Pure-CPU Stock libdehaze_nvx.so NV12/NV21 dehaze */
 #define CAM3AD_OP_RENDER_STILL_MF  10u /* Step 2: M3 Multi-Frame MFNR / RawHDR / DeghostHDR -> M4 Dual-ICP */
 #define CAM3AD_OP_M3_STATUS        11u /* Query M3 4-lib status, 32/32 OpenCL kernels & Jetsam headroom */
+#define CAM3AD_OP_UDC_STAGEB_RAW   12u /* v57: Front OV16A1Q UDC Stage B RAW neural denoise (FT 256/959 + TFLite) */
 
 /* ---- Lazy SHM Paths & Zero-Idle Caps ---- */
 #define CAM3AD_UDC_SHM_PATH        "/private/var/tmp/cam3ad_udc.shm"
@@ -58,6 +59,9 @@ typedef enum {
 #define CAM3AD_UDC_F_HAS_ROI         (1u << 1) /* Use roi_left/top/right/bottom instead of {-1,-1,-1,-1} */
 #define CAM3AD_UDC_F_CUSTOM_PARAMS   (1u << 2) /* Use explicit sat/roi_reserve/manual_add floats */
 #define CAM3AD_UDC_F_NV21            (1u << 3) /* 0=NV12, 1=NV21 */
+
+#define CAM3AD_UDC_SB_F_PREFER_528   (1u << 0) /* Prefer 528x528 6-tile over 608x608 4-tile */
+#define CAM3AD_UDC_SB_F_KEEP_WARM    (1u << 1) /* Keep TFLite interpreter warm if rear M4 is idle */
 
 #define CAM3AD_M3_MF_F_NIGHT_MODE    (1u << 0) /* Select Night XML + strong MFNR noise model */
 #define CAM3AD_M3_MF_F_FLASH_ON      (1u << 1)
@@ -103,6 +107,41 @@ typedef struct cam3ad_udc_dehaze_resp {
 
 CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_udc_dehaze_req_t) == 64u, "cam3ad_udc_dehaze_req_t must be 64 B");
 CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_udc_dehaze_resp_t) == 32u, "cam3ad_udc_dehaze_resp_t must be 32 B");
+
+/* ---- 1b. v57 Wire ABI: CAM3AD_OP_UDC_STAGEB_RAW (op=12) ---- */
+typedef struct cam3ad_udc_stageb_req {
+	uint64_t frame_id;      /* +0x00 */
+	uint32_t width;         /* +0x08: even >= 64 (e.g. 2304 for OV16A1Q) */
+	uint32_t height;        /* +0x0c: even >= 64 (e.g. 1728 for OV16A1Q) */
+	uint32_t stride;        /* +0x10: packed MIPI RAW10 stride (>= width*5/4 = 2880) */
+	uint32_t total_bytes;   /* +0x14: <= CAM3AD_UDC_SHM_BYTES (4.98 MiB for 2304x1728) */
+	uint32_t bayer;         /* +0x18: 3=BGGR (OV16A1Q) */
+	uint32_t black_level;   /* +0x1c: default 64 */
+	uint32_t white_level;   /* +0x20: default 1023 */
+	int32_t  iso;           /* +0x24: effective ISO (e.g. 600..3200) */
+	uint32_t flags;         /* +0x28: CAM3AD_UDC_SB_F_* */
+	float    haze_index;    /* +0x2c: [0..1] measured scene haze */
+	float    glare_score;   /* +0x30: [0..1] measured OLED glare/bloom score */
+	float    min_net_ratio; /* +0x34: <=0 => Stock OV16A1Q XML 0.90f */
+	uint32_t reserved[2];   /* +0x38..+0x3f */
+} cam3ad_udc_stageb_req_t;
+
+typedef struct cam3ad_udc_stageb_resp {
+	int32_t  status;            /* +0x00: 0 = ok (in-place denoised RAW10 in cam3ad_udc.shm) */
+	uint32_t proc_us;           /* +0x04 */
+	uint32_t used_stock_tflite; /* +0x08: 1 = genuine Stock libtensorflowlite_jni.so + model */
+	uint32_t tile_size;         /* +0x0c: 608 (4-tile) or 528 (6-tile) */
+	uint32_t tiles_run;         /* +0x10 */
+	uint32_t rss_kb;            /* +0x14 */
+	float    noise_before_dn;   /* +0x18: Bayer Laplacian noise std before Stage B */
+	float    noise_after_dn;    /* +0x1c: Bayer Laplacian noise std after Stage B */
+	float    snr_gain_db;       /* +0x20: 20*log10(before/after) */
+	uint32_t reserved0;         /* +0x24 */
+	uint64_t frames_processed;  /* +0x28..+0x2f */
+} cam3ad_udc_stageb_resp_t;
+
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_udc_stageb_req_t) == 64u, "cam3ad_udc_stageb_req_t must be 64 B");
+CAM3AD_M3F_STATIC_ASSERT(sizeof(cam3ad_udc_stageb_resp_t) == 48u, "cam3ad_udc_stageb_resp_t must be 48 B");
 
 /* ---- 2. Step 2 Wire ABI: CAM3AD_OP_RENDER_STILL_MF (op=10) ---- */
 typedef struct cam3ad_m3_mf_frame_slot {

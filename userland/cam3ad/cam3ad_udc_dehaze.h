@@ -76,6 +76,89 @@ int  cam3ad_udc_dehaze_process_planes(cam3ad_udc_dehaze_ctx_t *ctx,
 
 void cam3ad_udc_dehaze_destroy(cam3ad_udc_dehaze_ctx_t *ctx);
 
+/* ---- v57 Stage B Front UDC OV16A1Q RAW Neural Denoise (Stock FT 256/959 + TFLite 608/528) ---- */
+
+#define CAM3AD_UDC_STAGEB_TILE_608        608u
+#define CAM3AD_UDC_STAGEB_TILE_528        528u
+#define CAM3AD_UDC_STAGEB_MAX_GRID        8u
+#define CAM3AD_UDC_STAGEB_DEFAULT_RATIO   0.90f /* Stock OV16A1Q underdisplay XML min_net_ratio */
+#define CAM3AD_UDC_STAGEB_NUM_THREADS     4
+
+typedef int (*cam3ad_udc_stageb_tile_fn)(void *user_ctx,
+                                         const float *in_tile_z,
+                                         float *out_tile_residual,
+                                         uint32_t tile_size);
+
+typedef struct {
+	uint32_t tile_size;
+	uint32_t tiles_run;
+	float    noise_before_dn;
+	float    noise_after_dn;
+	float    snr_gain_db;
+	bool     used_stock_tflite;
+} cam3ad_udc_stageb_stats_t;
+
+typedef struct {
+	void *(*model_create)(const void *model_data, size_t model_size);
+	void  (*model_delete)(void *model);
+	void *(*opts_create)(void);
+	void  (*opts_set_threads)(void *opts, int32_t num_threads);
+	void  (*opts_delete)(void *opts);
+	void *(*interp_create)(const void *model, const void *opts);
+	void  (*interp_delete)(void *interp);
+	int32_t (*interp_alloc)(void *interp);
+	void *(*interp_get_in)(const void *interp, int32_t idx);
+	const void *(*interp_get_out)(const void *interp, int32_t idx);
+	int32_t (*interp_invoke)(void *interp);
+	size_t (*tensor_bytes)(const void *tensor);
+	int32_t (*tensor_copy_from)(void *tensor, const void *src, size_t bytes);
+	int32_t (*tensor_copy_to)(const void *tensor, void *dst, size_t bytes);
+} cam3ad_udc_tflite_api_t;
+
+typedef struct {
+	bool                      initialized;
+	bool                      using_mock;
+	uint32_t                  tile_size;     /* 608 (preferred 2x2=4 tiles) or 528 (3x2=6 tiles) */
+	bionic_elf_module_t      *mod_tflite;
+	bionic_elf_module_t      *mod_model;
+	const uint8_t            *model_data;
+	size_t                    model_size;
+	cam3ad_udc_tflite_api_t   tfl;
+	cam3ad_udc_stageb_tile_fn mock_tile_fn;
+	void                     *mock_user_ctx;
+	uint64_t                  frames_processed;
+} cam3ad_udc_stageb_ctx_t;
+
+/* Stock OV16A1Q underdisplay XML noise model (camera_id=1, max_analog_iso=1550 with digital scaling) */
+void cam3ad_udc_stageb_noise_params(int32_t iso, float *k_cam_out, float *sig2_cam_out);
+
+/* Exact Stock Freeman-Tukey 256/959 VST forward & inverse (libmfnr_network.so @0x91ce78..0x91d594) */
+float cam3ad_udc_stageb_ft_fwd(float x_dn, float kr, float q);
+float cam3ad_udc_stageb_ft_inv(float z_hat, float kr, float q);
+
+/* Compute overlapping tile grid coordinates covering [qw x qh] Bayer quads with [tile_size x tile_size] */
+int cam3ad_udc_stageb_compute_tile_grid(uint32_t qw, uint32_t qh, uint32_t tile_size,
+                                        uint32_t *nx_out, uint32_t *ny_out,
+                                        uint32_t xs_out[CAM3AD_UDC_STAGEB_MAX_GRID],
+                                        uint32_t ys_out[CAM3AD_UDC_STAGEB_MAX_GRID]);
+
+/* Initialize real Stock libtensorflowlite_jni.so + denoised_{608_608,528_528}.so via bionic_elf */
+int cam3ad_udc_stageb_init(cam3ad_udc_stageb_ctx_t *ctx, bionic_elf_ctx_t *elf, bool prefer_528);
+
+/* Initialize with host-testable tile inference callback (ASan+LSan+UBSan safe on x86_64) */
+int cam3ad_udc_stageb_init_with_ops(cam3ad_udc_stageb_ctx_t *ctx, uint32_t tile_size,
+                                    cam3ad_udc_stageb_tile_fn tile_fn, void *user_ctx);
+
+/* Run Stage B RAW neural denoise in-place on packed MIPI RAW10 (e.g. OV16A1Q 2304x1728 BGGR) */
+int cam3ad_udc_stageb_process_raw10(cam3ad_udc_stageb_ctx_t *ctx,
+                                    uint8_t *raw10_inout,
+                                    uint32_t width, uint32_t height, uint32_t stride,
+                                    uint32_t bayer, uint32_t black_level, uint32_t white_level,
+                                    int32_t iso, float min_net_ratio,
+                                    cam3ad_udc_stageb_stats_t *stats_out);
+
+void cam3ad_udc_stageb_destroy(cam3ad_udc_stageb_ctx_t *ctx);
+
 #ifdef __cplusplus
 }
 #endif

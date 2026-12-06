@@ -371,4 +371,70 @@ void isp_tune(struct isp *isp, float lux_index, float cct);
 /* the colour temperature the white balance is at, by the tuning's reference lights (0: there are none) */
 float isp_cct(const struct isp *isp);
 
+/* ---- v57 Front UDC (OV16A1Q) Smart ISO>=600/Haze Gate & OLED Diffraction Glare Suppression ---- */
+
+#define ISP_UDC_STAGEB_DEFAULT_MIN_ISO   600.0f /* Low-light Stage B neural RAW denoise trigger */
+#define ISP_UDC_STAGEB_HAZE_MIN_ISO      350.0f /* Mid-ISO backlit/hazy Stage B trigger floor */
+#define ISP_UDC_STAGEB_HAZE_THRESH       0.42f  /* Dark-channel haze index threshold for mid-ISO */
+#define ISP_UDC_STAGEB_GLARE_THRESH      0.40f  /* OLED diffraction glare score threshold for mid-ISO */
+#define ISP_UDC_GLARE_SUPPRESS_THRESH    0.15f  /* Minimum glare score to activate bloom suppression */
+
+#define ISP_UDC_REASON_DAYLIGHT_CRISP    (1u << 0) /* Bright low-haze: dampen Stage A & skip extra USM */
+#define ISP_UDC_REASON_STAGEB_ISO        (1u << 1) /* Stage B triggered by ISO >= 600 */
+#define ISP_UDC_REASON_STAGEB_HAZE_GLARE (1u << 2) /* Stage B triggered by mid-ISO + heavy haze/glare */
+#define ISP_UDC_REASON_STAGEB_FORCED     (1u << 3) /* Stage B forced via REDWOOD_CAM_UDC_STAGEB=force */
+#define ISP_UDC_REASON_GLARE_BLOOM       (1u << 4) /* OLED diffraction bloom halo detected */
+#define ISP_UDC_REASON_HIGH_ISO_NO_SB    (1u << 5) /* High ISO without Stage B: taper Stage A noise amp */
+
+struct isp_udc_scene_metrics {
+	float eff_iso;        /* Effective ISO = 100 * sensor_gain * digital_gain */
+	float haze_index;     /* [0..1] dark-channel OLED veiling-glare / contrast-compression index */
+	float glare_score;    /* [0..1] clipped light-source + OLED diffraction bloom-skirt score */
+	float p2_norm;        /* [0..1] 2nd percentile luminance */
+	float p98_norm;       /* [0..1] 98th percentile luminance */
+	float mean_luma;      /* [0..1] frame mean luminance */
+	float clipped_pct;    /* [0..100] % of clipped bright-source pixels */
+	float bloom_halo_pct; /* [0..100] % of image area covered by bloom halo skirt */
+};
+
+struct isp_udc_gate_decision {
+	bool     run_stageb_raw;       /* Run CAM3AD_OP_UDC_STAGEB_RAW (TFLite FT 256/959) pre-ISP */
+	bool     run_glare_suppress;   /* Run isp_apply_udc_glare_suppress_nv12 post-dehaze */
+	bool     use_custom_dehaze;    /* Pass explicit sat/roi_reserve/manual_add to libdehaze_nvx.so */
+	bool     skip_extra_still_usm; /* Suppress extra CPU still USM to prevent daytime over-sharpening */
+	float    glare_strength;       /* [0..1] smooth OLED diffraction bloom removal strength */
+	float    dehaze_sat_max;       /* Stock libdehaze_nvx.so sat_max_strength */
+	float    dehaze_roi_reserve;   /* Stock libdehaze_nvx.so roi_reserve_strength */
+	float    dehaze_manual_add;    /* Stock libdehaze_nvx.so manual_add_strength */
+	uint32_t reason_mask;          /* ISP_UDC_REASON_* bitmask */
+};
+
+struct isp_udc_glare_diag {
+	bool     applied;
+	float    peak_veil_sub;     /* Max luma veil subtracted (0..36) */
+	float    mean_veil_sub;     /* Mean luma veil subtracted across frame */
+	uint32_t bright_cells;      /* Count of 32x24 grid cells containing bright glare sources */
+	uint32_t suppressed_pixels; /* Count of pixels with >0 luma halo suppression */
+};
+
+void isp_udc_measure_raw10_scene(const uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t bayer, uint32_t black, float eff_iso,
+    struct isp_udc_scene_metrics *out);
+
+void isp_udc_measure_nv12_scene(const uint8_t *y, size_t y_stride, uint32_t width, uint32_t height,
+    bool video_range, float eff_iso, struct isp_udc_scene_metrics *out);
+
+void isp_udc_decide_pipeline(const struct isp_udc_scene_metrics *m, bool is_still,
+    bool stageb_enabled, bool stageb_force, bool stageb_available, bool glare_enabled,
+    struct isp_udc_gate_decision *out);
+
+/* Recompute Stage A dehaze strength after Stage B RAW denoise succeeded (or fell back). */
+void isp_udc_refine_post_stageb(const struct isp_udc_scene_metrics *m, bool stageb_applied,
+    struct isp_udc_gate_decision *io);
+
+/* Zero-malloc OLED diffraction bloom / halo veil suppressor on NV12 with shadow/highlight guards. */
+void isp_apply_udc_glare_suppress_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, float strength,
+    struct isp_udc_glare_diag *diag_out);
+
 #endif

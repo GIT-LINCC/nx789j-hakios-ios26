@@ -1580,9 +1580,11 @@ cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown_resp
 }
 
 bool
-cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
+cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id,
     uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
-    uint32_t width, uint32_t height, uint32_t preset, uint32_t *proc_us_out)
+    uint32_t width, uint32_t height, uint32_t preset,
+    bool use_custom_params, float sat_max_strength, float roi_reserve_strength,
+    float manual_add_strength, uint32_t *proc_us_out)
 {
 	if (proc_us_out != NULL) *proc_us_out = 0u;
 	if (c == NULL || y_plane == NULL || uv_plane == NULL ||
@@ -1628,6 +1630,12 @@ cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
 	req.stride = width;
 	req.total_bytes = (uint32_t)total_bytes;
 	req.flags = (preset == 2u) ? CAM3AD_UDC_F_FAST_PRESET : 0u;
+	if (use_custom_params) {
+		req.flags |= CAM3AD_UDC_F_CUSTOM_PARAMS;
+		req.sat_max_strength = sat_max_strength;
+		req.roi_reserve_strength = roi_reserve_strength;
+		req.manual_add_strength = manual_add_strength;
+	}
 	req.roi_left = -1; req.roi_top = -1; req.roi_right = -1; req.roi_bottom = -1;
 
 	cam3ad_udc_dehaze_resp_t resp;
@@ -1654,6 +1662,96 @@ cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
 		}
 		c->ok_udc_dehaze++;
 		if (proc_us_out != NULL) *proc_us_out = resp.proc_us;
+	}
+
+#ifdef MADV_DONTNEED
+	(void)madvise(shm, CAM3AD_UDC_SHM_BYTES, MADV_DONTNEED);
+#endif
+	(void)munmap(shm, CAM3AD_UDC_SHM_BYTES);
+	(void)ftruncate(fd, 0);
+	close(fd);
+	return success;
+}
+
+bool
+cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
+    uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset, uint32_t *proc_us_out)
+{
+	return cam3ad_client_udc_dehaze_nv12_ex(c, frame_id, y_plane, y_stride, uv_plane, uv_stride,
+	    width, height, preset, false, 0.0f, 0.0f, 0.0f, proc_us_out);
+}
+
+bool
+cam3ad_client_udc_stageb_raw10(struct cam3ad_client *c, uint64_t frame_id,
+    const uint8_t *raw10_in, uint8_t *raw10_out,
+    uint32_t width, uint32_t height, uint32_t stride,
+    uint32_t bayer, uint32_t black_level, int32_t iso,
+    float haze_index, float glare_score, uint32_t flags,
+    cam3ad_udc_stageb_resp_t *resp_out)
+{
+	if (resp_out != NULL) memset(resp_out, 0, sizeof(*resp_out));
+	if (c == NULL || raw10_in == NULL || raw10_out == NULL ||
+	    width < 64u || height < 64u || (width & 3u) != 0u || (height & 1u) != 0u ||
+	    stride < (width * 5u) / 4u || cam3ad_client_is_disabled(c)) {
+		return false;
+	}
+	const uint64_t total_bytes = (uint64_t)stride * (uint64_t)height;
+	if (total_bytes == 0ULL || total_bytes > (uint64_t)CAM3AD_UDC_SHM_BYTES) {
+		return false;
+	}
+
+	const char *shm_path = (c->udc_shm_path[0] != '\0') ? c->udc_shm_path : CAM3AD_UDC_SHM_PATH;
+	int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
+	if (fd < 0) return false;
+	(void)fchmod(fd, 0666);
+	if (ftruncate(fd, (off_t)CAM3AD_UDC_SHM_BYTES) != 0) {
+		close(fd);
+		return false;
+	}
+	uint8_t *shm = (uint8_t *)mmap(NULL, CAM3AD_UDC_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (shm == MAP_FAILED) {
+		(void)ftruncate(fd, 0);
+		close(fd);
+		return false;
+	}
+	memcpy(shm, raw10_in, (size_t)total_bytes);
+
+	cam3ad_udc_stageb_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.frame_id = frame_id;
+	req.width = width;
+	req.height = height;
+	req.stride = stride;
+	req.total_bytes = (uint32_t)total_bytes;
+	req.bayer = bayer & 3u;
+	req.black_level = (black_level > 0u) ? black_level : 64u;
+	req.white_level = 1023u;
+	req.iso = (iso > 0) ? iso : 800;
+	req.flags = flags;
+	req.haze_index = haze_index;
+	req.glare_score = glare_score;
+	req.min_net_ratio = 0.90f;
+
+	cam3ad_udc_stageb_resp_t local_resp;
+	cam3ad_udc_stageb_resp_t *resp = (resp_out != NULL) ? resp_out : &local_resp;
+	memset(resp, 0, sizeof(*resp));
+	bool ok = false;
+	if (cam3ad_client_connect(c)) {
+		/* Cold TFLite load + 4-tile 608x608 XNNPACK takes ~1.0-1.5s; give 8s safety bound. */
+		struct timeval rtv_sb = { .tv_sec = 8, .tv_usec = 0 };
+		(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_sb, sizeof(rtv_sb));
+		ok = cam3ad_rpc(c, CAM3AD_OP_UDC_STAGEB_RAW, &req, (uint32_t)sizeof(req),
+		                resp, (uint32_t)sizeof(*resp));
+		if (c->fd >= 0) {
+			struct timeval rtv_fast = { .tv_sec = 0, .tv_usec = 80000 };
+			(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_fast, sizeof(rtv_fast));
+		}
+	}
+
+	bool success = (ok && resp->status == 0);
+	if (success) {
+		memcpy(raw10_out, shm, (size_t)total_bytes);
 	}
 
 #ifdef MADV_DONTNEED
