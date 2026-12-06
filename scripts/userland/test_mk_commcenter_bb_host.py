@@ -113,6 +113,7 @@ def check_hygiene(repo_root: Path) -> None:
         "docs/baseband/wave6_23g90_commcenter_re.md",
         "docs/baseband/wave7_23g90_mms_vonr_re.md",
         "docs/baseband/wave8_23g90_ut_emergency_re.md",
+        "docs/baseband/wave9_23g90_hotspot_dsds_re.md",
     ):
         doc_path = repo_root / doc_rel
         if doc_path.is_file():
@@ -625,7 +626,8 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert verdict["checks_failed"] == 0
     assert len(verdict["profiles"]) == 4
     assert all(v == "CAUGHT" for v in verdict["negative_guards"].values())
-    assert len(verdict["negative_guards"]) == 7
+    assert len(verdict["negative_guards"]) == 8
+    assert verdict["zero_pii_ok"] is True
     assert json.loads(out_json.read_text(encoding="utf-8")) == verdict
 
     # 6b. CLI --stdin combined bundle (with section headers + headerless)
@@ -677,6 +679,81 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert v_com7["verdict"] == "PASS"
     assert set(seen_cmds) == vmod.ALLOWED_READONLY_COM7_CMDS
 
+    # Verify real scripts/host/hot.py argv contract (`pull`, `ps`, `sysctl`, `run /var/jb/usr/bin/sh -c`)
+    fake_hot = work_dir / "hot.py"
+    ba_argv = vmod._build_hot_py_argv(fake_hot, "COM7", vmod.READONLY_BOOTARGS_CMD)
+    assert ba_argv[4:] == ["sysctl", "kern.bootargs"]
+    log_argv = vmod._build_hot_py_argv(fake_hot, "COM7", vmod.READONLY_LOG_CMD)
+    assert log_argv[4:7] == ["run", "/var/jb/usr/bin/sh", "-c"] and "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin" in log_argv[7]
+    pull_argv = vmod._build_hot_py_pull_argv(fake_hot, "COM7", "/tmp/hakios_bb26.log", work_dir / "pulled.log")
+    assert pull_argv[4:6] == ["pull", "/tmp/hakios_bb26.log"]
+    ps_argv = vmod._build_hot_py_ps_argv(fake_hot, "COM7")
+    assert ps_argv[4:] == ["ps"]
+    try:
+        vmod._build_hot_py_pull_argv(fake_hot, "COM7", "/etc/passwd", work_dir / "bad.txt")
+        raise AssertionError("Expected non-whitelisted pull path rejection")
+    except RuntimeError:
+        pass
+    ba_parsed = vmod.parse_bootargs_audit("status=0: serial=3 debug=0x8 bb_fake_boot=1\x00\n[exit=0]\n")
+    assert ba_parsed["present"] is True and ba_parsed["forbidden_tokens"] == []
+    ba_err = vmod.parse_bootargs_audit("status=2: sysctl get kern.bootargs: No such file or directory\n")
+    assert ba_err["present"] is False and ba_err["token_count"] == 0
+    ps_native = vmod.parse_ps_output("1\t0\tlaunchd\n241\t1\tabm-helper\n318\t1\tCommCenter\n")
+    assert ps_native["commcenter_alive"] is True and ps_native["commcenter_pids"] == [318] and ps_native["abm_helper_alive"] is True
+    assert vmod._strip_hot_run_trailer("hakios-bb: mg HasBaseband=1 cellular-data=1\n[exit=0]\n") == "hakios-bb: mg HasBaseband=1 cellular-data=1\n"
+    # Verify real COM6 nanosecond timestamps do NOT trigger false-positive PII hits
+    assert vmod.scan_zero_pii("[1765063509123456] hakios_bb: qmux online pdp_max=4") == []
+    assert "raw_cn_imsi" in vmod.scan_zero_pii("460001234567890")
+    assert "raw_cn_iccid" in vmod.scan_zero_pii("89860012345678901234")
+
+    # End-to-end subprocess test against a realistic mock hot.py (pull + ps fallback + sysctl + run /var/jb/usr/bin/sh -c)
+    mock_hot_script = work_dir / "mock_hot_e2e.py"
+    mock_log_src = work_dir / "mock_device_bb26.log"
+    mock_log_src.write_text(log_t, encoding="utf-8")
+    mock_hot_calls = work_dir / "mock_hot_calls.log"
+    mock_hot_script.write_text(
+        "import pathlib, sys\n"
+        f"log_src = pathlib.Path({str(mock_log_src)!r})\n"
+        f"calls_f = pathlib.Path({str(mock_hot_calls)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with calls_f.open('a', encoding='utf-8') as cf:\n"
+        "    cf.write(' '.join(args) + '\\n')\n"
+        "if '--port' in args:\n"
+        "    idx = args.index('--port')\n"
+        "    sub = args[idx + 2:]\n"
+        "else:\n"
+        "    sub = args\n"
+        "cmd = sub[0]\n"
+        "if cmd == 'pull':\n"
+        "    assert sub[1] == '/tmp/hakios_bb26.log'\n"
+        "    pathlib.Path(sub[2]).write_text(log_src.read_text(encoding='utf-8'), encoding='utf-8')\n"
+        "    print('pulled ok')\n"
+        "elif cmd == 'ps':\n"
+        "    print('1\\t0\\tlaunchd')\n"
+        "    print('241\\t1\\tabm-helper')\n"
+        "    print('318\\t1\\tCommCenter')\n"
+        "elif cmd == 'sysctl':\n"
+        "    assert sub[1] == 'kern.bootargs'\n"
+        f"    print('status=0: ' + {ba_t.strip()!r} + '\\x00')\n"
+        "elif cmd == 'run':\n"
+        "    assert sub[1] == '/var/jb/usr/bin/sh' and sub[2] == '-c'\n"
+        "    # Simulate minimal rootfs without `ps` so native `hot.py ps` fallback is exercised\n"
+        "    print('[exit=0]')\n"
+        "else:\n"
+        "    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    if mock_hot_calls.exists():
+        mock_hot_calls.unlink()
+    v_hot_e2e = vmod.run_com7_live("COM7", str(mock_hot_script), "volte-active", 10)
+    assert v_hot_e2e["verdict"] == "PASS", f"Mock hot.py E2E failed: {v_hot_e2e}"
+    recorded_calls = mock_hot_calls.read_text(encoding="utf-8")
+    assert " pull /tmp/hakios_bb26.log " in recorded_calls
+    assert " ps\n" in recorded_calls or recorded_calls.strip().endswith(" ps")
+    assert " sysctl kern.bootargs" in recorded_calls
+    assert " run /var/jb/usr/bin/sh -c " in recorded_calls
+    assert " exec " not in recorded_calls
+
     # 6d. Strict readonly guard rejects ANY write/kill/reboot/non-whitelisted command
     for bad_cmd in (
         "sysctl -w kern.bootargs=foo",
@@ -701,9 +778,246 @@ def test_verify_bb_userland_live_host(repo_root: Path, work_dir: Path) -> None:
     assert p_fail.returncode == 1
     assert json.loads(p_fail.stdout)["verdict"] == "FAIL"
 
+    # 6f. Wave 9 CLI --offline-fixture series-all (2 healthy soaks + 4 negative soak guards)
+    ser_json = work_dir / "bb_userland_series_offline.json"
+    ser_html = work_dir / "bb_userland_series_offline.html"
+    ser_md = work_dir / "bb_userland_series_offline.md"
+    p_ser = run_cmd([
+        sys.executable, str(vscript),
+        "--offline-fixture", "series-all",
+        "--json-out", str(ser_json),
+        "--report-html", str(ser_html),
+        "--report-md", str(ser_md),
+    ])
+    ser_verdict = json.loads(p_ser.stdout)
+    assert ser_verdict["schema"] == "nx789j.bb_userland.series.v1"
+    assert ser_verdict["verdict"] == "PASS"
+    assert ser_verdict["readonly"] is True
+    assert ser_verdict["checks_failed"] == 0
+    assert ser_verdict["sample_count"] == 7
+    assert len(ser_verdict["profiles"]) == 2
+    assert len(ser_verdict["negative_guards"]) == 4
+    assert all(v == "CAUGHT" for v in ser_verdict["negative_guards"].values())
+    assert json.loads(ser_json.read_text(encoding="utf-8")) == ser_verdict
+
+    # Negative series CLI exit code 1 on silent restart fixture
+    p_ser_fail = subprocess.run(
+        [sys.executable, str(vscript), "--offline-fixture", "series-fault-restart"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_ser_fail.returncode == 1
+    v_sf = json.loads(p_ser_fail.stdout)
+    assert v_sf["schema"] == "nx789j.bb_userland.series.v1" and v_sf["verdict"] == "FAIL"
+    assert v_sf["summary"]["pid_stable"] is False
+
+    # 6g. --series (JSON array, NDJSON, delimited text) & --series-stdin + <2 sample rejection
+    ims_samples, _ = vmod._make_series_fixture("series-ims-soak")
+    f_json_arr = work_dir / "bb_series_arr.json"
+    f_json_arr.write_text(json.dumps(ims_samples), encoding="utf-8")
+    p_arr = run_cmd([sys.executable, str(vscript), "--series", str(f_json_arr), "--series-mode", "ims-soak"])
+    v_arr = json.loads(p_arr.stdout)
+    assert v_arr["schema"] == "nx789j.bb_userland.series.v1" and v_arr["verdict"] == "PASS"
+    assert v_arr["summary"]["pid_stable"] is True and v_arr["summary"]["ims_patches_max"] == 3
+
+    ndjson_txt = "\n".join(json.dumps(s) for s in ims_samples) + "\n"
+    p_nd = subprocess.run(
+        [sys.executable, str(vscript), "--series-stdin", "--series-mode", "ims-soak"],
+        input=ndjson_txt,
+        capture_output=True,
+        text=True,
+    )
+    assert p_nd.returncode == 0, p_nd.stdout + p_nd.stderr
+    assert json.loads(p_nd.stdout)["verdict"] == "PASS"
+
+    delim_blocks = "\n".join(
+        f"--- SAMPLE {s['label']} ---\n[LOG]\n{s['log']}\n[PS]\n{s['ps']}\n[CRASHES]\n{s['crashes']}\n[BOOTARGS]\n{s['bootargs']}\n"
+        for s in ims_samples
+    )
+    p_del = subprocess.run(
+        [sys.executable, str(vscript), "--series-stdin", "--series-mode", "ims-soak"],
+        input=delim_blocks,
+        capture_output=True,
+        text=True,
+    )
+    assert p_del.returncode == 0, p_del.stdout + p_del.stderr
+    v_del = json.loads(p_del.stdout)
+    assert v_del["verdict"] == "PASS" and v_del["sample_count"] == 4
+
+    # Single sample (<2) must FAIL series verification
+    v_one = vmod.verify_bb_userland_series([ims_samples[0]], series_mode="ims-soak")
+    assert v_one["verdict"] == "FAIL" and any("series_min_samples" in f for f in v_one["failures"])
+
+    # 6h. Mock --com7-series 3: verifies strictly whitelisted readonly commands (3x4=12) + zero writes
+    ser_cmds: list[str] = []
+    sleeps: list[float] = []
+    def mock_ser_transport(cmd: str) -> str:
+        ser_cmds.append(cmd)
+        idx = min((len(ser_cmds) - 1) // 4, len(ims_samples) - 1)
+        s = ims_samples[idx]
+        if cmd == vmod.READONLY_LOG_CMD:
+            return s["log"]
+        if cmd == vmod.READONLY_PS_CMD:
+            return s["ps"]
+        if cmd == vmod.READONLY_CRASH_CMD:
+            return s["crashes"]
+        if cmd == vmod.READONLY_BOOTARGS_CMD:
+            return s["bootargs"]
+        raise AssertionError(f"Unexpected COM7 series command: {cmd}")
+
+    v_c7s = vmod.run_com7_series(
+        "COM7", None, 3, 250, "ims-soak", 10,
+        transport_fn=mock_ser_transport,
+        sleep_fn=sleeps.append,
+    )
+    assert v_c7s["schema"] == "nx789j.bb_userland.series.v1" and v_c7s["verdict"] == "PASS"
+    assert len(ser_cmds) == 12 and set(ser_cmds) == vmod.ALLOWED_READONLY_COM7_CMDS
+    assert sleeps == [0.25, 0.25]
+    for bad_n in (0, 1, 61):
+        try:
+            vmod.run_com7_series("COM7", None, bad_n, 100, "auto", 10, transport_fn=mock_ser_transport)
+            raise AssertionError(f"Expected ValueError for --com7-series {bad_n}")
+        except ValueError:
+            pass
+
+    # 6i. Offline zero-CDN HTML+SVG & Markdown reports (pure LF, zero JS/URL, strict XSS escaping)
+    sgl_html = work_dir / "bb_userland_single.html"
+    sgl_md = work_dir / "bb_userland_single.md"
+    p_sgl_rep = run_cmd([
+        sys.executable, str(vscript),
+        "--offline-fixture", "all",
+        "--report-html", str(sgl_html),
+        "--report-md", str(sgl_md),
+    ])
+    assert json.loads(p_sgl_rep.stdout)["verdict"] == "PASS"
+
+    for hp in (ser_html, sgl_html):
+        raw_h = hp.read_bytes()
+        assert b"\r" not in raw_h, f"CR byte in HTML report {hp}"
+        txt_h = raw_h.decode("utf-8")
+        low_h = txt_h.lower()
+        assert txt_h.startswith("<!DOCTYPE html>\n")
+        assert "<svg " in txt_h and "</svg>" in txt_h
+        assert "<script" not in low_h, f"Forbidden <script> in {hp}"
+        assert "http://" not in low_h and "https://" not in low_h, f"External URL in {hp}"
+
+    for mp in (ser_md, sgl_md):
+        raw_m = mp.read_bytes()
+        assert b"\r" not in raw_m, f"CR byte in MD report {mp}"
+        txt_m = raw_m.decode("utf-8")
+        assert "## Failures" in txt_m and "PASS" in txt_m
+
+    # Strict XSS payload escaping check on HTML report (title, crash filename, and SVG/table series label)
+    xss_payload = '<script>alert("xss")</script><img src=x onerror=alert(1)>'
+    xss_crash = 'CommCenter-<img src=x onerror="alert(1)">.ips\n'
+    xss_res = vmod.verify_bb_userland_live(log_t, ps_t, xss_crash, ba_t, expect_profile="volte-active")
+    assert xss_res["verdict"] == "FAIL"
+    xss_html = vmod.render_html_report(xss_res, title=f"Audit {xss_payload}")
+    assert "<script" not in xss_html.lower()
+    assert "<img " not in xss_html.lower()
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_html
+    assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in xss_html
+    # Also verify SVG timeline label escaping on series HTML report
+    xss_ser_samples = [dict(ims_samples[0], label=xss_payload), dict(ims_samples[1], label="t1")]
+    xss_ser_res = vmod.verify_bb_userland_series(xss_ser_samples, series_mode="ims-soak")
+    xss_ser_html = vmod.render_html_report(xss_ser_res)
+    assert "<script" not in xss_ser_html.lower() and "<img " not in xss_ser_html.lower()
+    assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_ser_html
+
+    # 6j. COM6 --serial-log replay & --offline-fixture serial-all (nx789j.bb_userland.serial.v1)
+    srl_json = work_dir / "bb_userland_serial_offline.json"
+    srl_html = work_dir / "bb_userland_serial_offline.html"
+    srl_md = work_dir / "bb_userland_serial_offline.md"
+    p_srl = run_cmd([
+        sys.executable, str(vscript),
+        "--offline-fixture", "serial-all",
+        "--json-out", str(srl_json),
+        "--report-html", str(srl_html),
+        "--report-md", str(srl_md),
+    ])
+    srl_verdict = json.loads(p_srl.stdout)
+    assert srl_verdict["schema"] == "nx789j.bb_userland.serial.v1"
+    assert srl_verdict["verdict"] == "PASS" and srl_verdict["zero_pii_ok"] is True
+    assert len(srl_verdict["scenarios"]) == 2 and len(srl_verdict["negative_guards"]) == 4
+    assert all(v == "CAUGHT" for v in srl_verdict["negative_guards"].values())
+
+    f_serial = work_dir / "com6_boot_clean.log"
+    f_serial.write_text(vmod._make_serial_fixture("serial-boot-clean"), encoding="utf-8")
+    p_srl_f = run_cmd([sys.executable, str(vscript), "--serial-log", str(f_serial)])
+    v_srl_f = json.loads(p_srl_f.stdout)
+    assert v_srl_f["schema"] == "nx789j.bb_userland.serial.v1" and v_srl_f["verdict"] == "PASS"
+
+    f_serial_pii = work_dir / "com6_boot_pii.log"
+    f_serial_pii.write_text(vmod._make_serial_fixture("serial-fault-pii"), encoding="utf-8")
+    p_srl_bad = subprocess.run([sys.executable, str(vscript), "--serial-log", str(f_serial_pii)], capture_output=True, text=True)
+    assert p_srl_bad.returncode == 1
+    v_srl_bad = json.loads(p_srl_bad.stdout)
+    assert v_srl_bad["verdict"] == "FAIL" and v_srl_bad["zero_pii_ok"] is False
+
+    # 6k. Cross-wave --compare BASE_JSON CAND_JSON & --offline-fixture diff-all (rc=2 on regression)
+    diff_html = work_dir / "bb_userland_diff_offline.html"
+    diff_md = work_dir / "bb_userland_diff_offline.md"
+    p_diff = run_cmd([
+        sys.executable, str(vscript),
+        "--offline-fixture", "diff-all",
+        "--report-html", str(diff_html),
+        "--report-md", str(diff_md),
+    ])
+    diff_verdict = json.loads(p_diff.stdout)
+    assert diff_verdict["schema"] == "nx789j.bb_userland.diff.v1"
+    assert diff_verdict["verdict"] == "PASS" and diff_verdict["regression"] is False
+    assert len(diff_verdict["profiles"]) == 2 and len(diff_verdict["negative_guards"]) == 5
+    assert all(v == "CAUGHT" for v in diff_verdict["negative_guards"].values())
+
+    b_ok, c_imp = vmod._make_diff_fixture("diff-improved")
+    f_base = work_dir / "diff_base.json"
+    f_cand_ok = work_dir / "diff_cand_ok.json"
+    f_base.write_text(json.dumps(b_ok), encoding="utf-8")
+    f_cand_ok.write_text(json.dumps(c_imp), encoding="utf-8")
+    p_cmp_ok = run_cmd([sys.executable, str(vscript), "--compare", str(f_base), str(f_cand_ok)])
+    v_cmp_ok = json.loads(p_cmp_ok.stdout)
+    assert v_cmp_ok["schema"] == "nx789j.bb_userland.diff.v1" and v_cmp_ok["verdict"] == "PASS" and v_cmp_ok["status"] == "IMPROVED"
+
+    for reg_fx in ("diff-reg-cap-lost", "diff-reg-crash", "diff-reg-restart", "diff-reg-pii", "diff-reg-hang"):
+        rb, rc_obj = vmod._make_diff_fixture(reg_fx)
+        f_rb = work_dir / f"{reg_fx}_base.json"
+        f_rc = work_dir / f"{reg_fx}_cand.json"
+        f_rb.write_text(json.dumps(rb), encoding="utf-8")
+        f_rc.write_text(json.dumps(rc_obj), encoding="utf-8")
+        p_reg = subprocess.run([sys.executable, str(vscript), "--compare", str(f_rb), str(f_rc)], capture_output=True, text=True)
+        assert p_reg.returncode == 2, f"Expected rc=2 for {reg_fx}, got {p_reg.returncode}: {p_reg.stdout}"
+        v_reg = json.loads(p_reg.stdout)
+        assert v_reg["schema"] == "nx789j.bb_userland.diff.v1" and v_reg["verdict"] == "REGRESSION" and v_reg["regression"] is True
+
+    for hp in (srl_html, diff_html):
+        raw_h = hp.read_bytes()
+        assert b"\r" not in raw_h, f"CR byte in HTML report {hp}"
+        txt_h = raw_h.decode("utf-8")
+        low_h = txt_h.lower()
+        assert "<svg " in txt_h and "<script" not in low_h and "http://" not in low_h and "https://" not in low_h
+    for mp in (srl_md, diff_md):
+        assert b"\r" not in mp.read_bytes(), f"CR byte in MD report {mp}"
+
+    # 6l. fleet_dashboard.py auto-discovery compatibility (--help wrap-safe tokens even at COLUMNS=80)
+    env80 = dict(os.environ)
+    env80["COLUMNS"] = "80"
+    p_help = subprocess.run([sys.executable, str(vscript), "--help"], capture_output=True, text=True, env=env80)
+    assert p_help.returncode == 0, p_help.stdout + p_help.stderr
+    htxt = p_help.stdout + "\n" + p_help.stderr
+    for req_tok in (
+        "--offline-fixture", "series-all", "serial-all", "diff-all",
+        "--serial-log", "--compare", "--com7", "--com7-series", "--interval-ms",
+        "--hot-py", "--timeout", "--report-html", "--report-md",
+    ):
+        assert req_tok in htxt, f"Missing fleet_dashboard discovery token in --help (COLUMNS=80): {req_tok}\n{htxt}"
+    assert not any(tok in htxt for tok in (" --port ", " --port,", "[--port")), (
+        "--port flag must stay absent so fleet_dashboard uses --com7 PORT --com7-series N"
+    )
+
     print(
         f"[PASS] 6. verify_bb_userland_live.py host gates OK "
-        f"(4 healthy + 7 negative guards, stdin/raw/restart/mock-COM7/readonly-guard, schema={verdict['schema']})"
+        f"(4/2/2/2 healthy, 8/4/4/5 negative guards, series/serial/compare-rc2/HTML+SVG+MD/XSS/fleet-discovery, "
+        f"schemas=verify+series+serial+diff.v1)"
     )
 
 
