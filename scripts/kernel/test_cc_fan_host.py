@@ -824,6 +824,261 @@ static void test_wave12_combined_alarms_multisize_and_lifecycle(void) {
     assert(!st.stalled);
 }
 
+static void test_wave17_six_state_coupled_fuzz(void) {
+    /*
+     * 50,000-step deterministic 6-state coupled ASan+UBSan closed-loop fuzz across:
+     *   1) Wave-6 EMA filter + dual-sensor adaptive thermal curve + fast-charge feedforward
+     *   2) Wave-9 low-battery 15%..18% hysteresis cap + overheat emergency bypass
+     *   3) Wave-11 mode-aware acoustic slew ramp (Quiet +5/-4, Smart +8/+12/-6, Manual +10/-8)
+     *   4) Wave-7 active 0-RPM stall detection + bounded 2x kick-retry + fail-closed + OFF reset
+     *   5) Wave-8 non-fatal intake-dust low-RPM degradation + recovery + RAM-only wear counter
+     *   6) Wave-8 toggle-thrash holdoff (500ms/3000ms) + emergency bypass
+     */
+    int ema_batt = 330;
+    int ema_soc = 480;
+    bool batt_act = false;
+    bool soc_act = false;
+    bool low_batt_cap = false;
+    struct fan_stall_fsm_w7 st;
+    struct fan_wear_w8 wr;
+    struct fan_thrash_w8 th;
+    memset(&st, 0, sizeof(st));
+    memset(&wr, 0, sizeof(wr));
+    memset(&th, 0, sizeof(th));
+
+    int active_duty = 0;
+    int auto_mode = 2;
+    int manual = 0;
+    int batt_soc = 45;
+    bool chgr = false;
+    bool panel_off = false;
+    int raw_soc = 560;
+    int raw_batt = 350;
+    int phys_fault_mode = 0; /* 0=healthy, 1=blocked(0 RPM), 2=dusty(low RPM) */
+    unsigned fault_hold = 0u;
+    uint64_t sim_ms = 1000ULL;
+    uint32_t rng = 0x17C0FFEEu;
+
+    uint32_t prev_kicks = 0u;
+    uint32_t prev_recov = 0u;
+    uint32_t prev_spin_sec = 0u;
+    uint32_t prev_spin_min = 0u;
+    uint32_t prev_sup = 0u;
+
+    unsigned n_stall_latched = 0u;
+    unsigned n_stall_recov = 0u;
+    unsigned n_stall_off_reset = 0u;
+    unsigned n_degraded_trips = 0u;
+    unsigned n_degraded_clears = 0u;
+    unsigned n_lowbatt_caps = 0u;
+    unsigned n_overheat_bypasses = 0u;
+    unsigned n_thrash_blocks = 0u;
+    unsigned n_mode_switches = 0u;
+
+    for (unsigned step = 0u; step < 50000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint32_t r2 = rng * 2654435761u;
+
+        /* Advance simulated monotonic clock (short steps right after stop exercise 500ms/3000ms thrash guard) */
+        bool just_stopped = (active_duty == 0 && th.last_stop_ms > 0ULL && (sim_ms - th.last_stop_ms) < 400ULL);
+        uint32_t dt_ms = just_stopped ? (80u + (r2 % 160u)) : 500u;
+        sim_ms += (uint64_t)dt_ms;
+
+        /* Periodic mode switches across OFF / Quiet / Smart / Low / Mid / Max / Manual */
+        if ((rng % 29u) == 0u || (just_stopped && ((rng % 5u) == 0u))) {
+            int prev_auto = auto_mode;
+            int prev_man = manual;
+            if (just_stopped && ((rng % 5u) == 0u) && auto_mode == 0 && manual == 0) {
+                /* Rapid user double-tap right after OFF to stress Wave-8 toggle-thrash holdoff */
+                manual = 75;
+            } else {
+                switch ((r2 >> 4) % 7u) {
+                case 0u: auto_mode = 0; manual = 0;   break; /* OFF */
+                case 1u: auto_mode = 1; manual = 0;   break; /* Quiet Auto */
+                case 2u: auto_mode = 2; manual = 0;   break; /* Smart Auto */
+                case 3u: auto_mode = 0; manual = 45;  break; /* Low */
+                case 4u: auto_mode = 0; manual = 75;  break; /* Mid */
+                case 5u: auto_mode = 0; manual = 100; break; /* Max */
+                default: auto_mode = 0; manual = 60;  break; /* Custom manual */
+                }
+            }
+            if (auto_mode != prev_auto || manual != prev_man) {
+                n_mode_switches++;
+            }
+            if (auto_mode == 0 && manual == 0 && st.stalled) {
+                fan_stall_reset_w7(&st, true);
+                assert(!st.stalled);
+                n_stall_off_reset++;
+            }
+        }
+        /* Occasionally force explicit OFF recovery if latched stalled for a while */
+        if (st.stalled && ((r2 >> 10) % 13u) == 0u) {
+            auto_mode = 0;
+            manual = 0;
+            fan_stall_reset_w7(&st, true);
+            assert(!st.stalled);
+            n_stall_off_reset++;
+        }
+
+        /* Smoothly vary temps, battery SOC, fast-charge, and screen state */
+        raw_soc += (int)((r2 >> 12) % 61u) - 30;
+        if ((rng % 97u) == 0u) {
+            raw_soc = 885; /* sudden emergency overheat spike */
+        } else if ((rng % 89u) == 0u) {
+            raw_soc = 440; /* cool down */
+        }
+        if (raw_soc < 320) raw_soc = 320;
+        if (raw_soc > 920) raw_soc = 920;
+
+        raw_batt += (int)((r2 >> 18) % 21u) - 10;
+        if (raw_batt < 280) raw_batt = 280;
+        if (raw_batt > 455) raw_batt = 455;
+
+        if ((rng % 19u) == 0u) {
+            batt_soc += (int)((r2 >> 22) % 11u) - 5;
+            if (batt_soc < 8) batt_soc = 8;
+            if (batt_soc > 95) batt_soc = 95;
+        }
+        if ((rng % 41u) == 0u) chgr = !chgr;
+        if ((rng % 53u) == 0u) panel_off = !panel_off;
+
+        /* Stage 1: EMA filter + adaptive dual thermal curve */
+        ema_soc = fan_temp_ema_step_w6(ema_soc, raw_soc, -200, 1300, 860);
+        ema_batt = fan_temp_ema_step_w6(ema_batt, raw_batt, -200, 900, 440);
+        bool urgent = (ema_soc >= 860) || (ema_batt >= 440);
+        int batt_health = (ema_batt >= 450) ? 2 : 1;
+
+        int ad = (auto_mode > 0)
+            ? fan_adaptive_thermal_duty_w6(auto_mode, ema_batt, ema_soc, chgr, batt_health, &batt_act, &soc_act)
+            : 0;
+        assert(ad >= 0 && ad <= 100);
+
+        /* Stage 2: Wave-9 low-battery 15%..18% cap + overheat bypass */
+        int ad_capped = (auto_mode > 0)
+            ? fan_low_batt_cap_w9(ad, batt_soc, chgr, urgent, &low_batt_cap)
+            : 0;
+        assert(ad_capped >= 0 && ad_capped <= 100);
+        if (auto_mode > 0) {
+            if (chgr) {
+                assert(!low_batt_cap && ad_capped == ad);
+            }
+            if (urgent) {
+                assert(ad_capped == ad);
+                if (low_batt_cap && ad > 65) n_overheat_bypasses++;
+            } else if (low_batt_cap) {
+                assert(ad_capped <= 65);
+                if (ad > 65) n_lowbatt_caps++;
+            }
+        }
+
+        /* Stage 3: Effective target duty + stall fail-closed + Wave-8 toggle-thrash guard */
+        int want = fan_effective_duty_v54(manual, auto_mode, ad_capped);
+        assert(want >= 0 && want <= 100);
+        if (st.stalled) {
+            want = 0;
+            assert(active_duty == 0);
+        }
+        if (active_duty == 0 && want > 0) {
+            uint32_t hold = fan_thrash_check_start_w8(&th, sim_ms, urgent);
+            assert(hold <= 3000u);
+            if (urgent) {
+                assert(hold == 0u);
+            }
+            if (hold > 0u) {
+                want = 0;
+                n_thrash_blocks++;
+            }
+        }
+
+        /* Stage 4: Wave-11 mode-aware acoustic slew ramp + exact per-mode slope assertions */
+        bool imm_off = (manual == 0 && auto_mode == 0) || st.stalled;
+        int next_duty = fan_acoustic_ramp_step_w11(active_duty, want, auto_mode, manual, imm_off, urgent);
+        assert(next_duty >= 0 && next_duty <= 100);
+        if (active_duty > 0 && next_duty > 0) {
+            int max_up = urgent ? 20 : (manual > 0 ? 10 : (auto_mode == 1 ? 5 : 12));
+            int max_dn = manual > 0 ? 8 : (auto_mode == 1 ? 4 : 6);
+            if (next_duty > active_duty) assert((next_duty - active_duty) <= max_up);
+            if (next_duty < active_duty) assert((active_duty - next_duty) <= max_dn);
+        }
+        if (active_duty == 0 && next_duty > 0) {
+            fan_thrash_record_start_w8(&th, sim_ms);
+        } else if (active_duty > 0 && next_duty == 0) {
+            fan_thrash_on_stop_w8(&th, sim_ms);
+        }
+        active_duty = next_duty;
+
+        /* Also sanity-check dark/light cadence helper never returns 0 */
+        uint32_t wait_ms = fan_loop_wait_ms_w6(panel_off, active_duty > 0, active_duty != want,
+            auto_mode, manual, ema_batt, ema_soc, chgr);
+        assert(wait_ms >= 500u && wait_ms <= 10000u);
+
+        /* Stage 5 & 6: Physical Hall tach simulation -> Wave-7 stall FSM + Wave-8 wear/degradation */
+        if (fault_hold > 0u) {
+            fault_hold--;
+            if (fault_hold == 0u) phys_fault_mode = 0;
+        } else if ((rng % 131u) == 0u) {
+            phys_fault_mode = 1; /* rotor blockage */
+            fault_hold = 2u + ((r2 >> 24) % 5u);
+        } else if ((rng % 109u) == 0u) {
+            phys_fault_mode = 2; /* intake dust low-RPM */
+            fault_hold = 4u + ((r2 >> 24) % 4u);
+        }
+
+        if (active_duty > 0) {
+            fan_wear_accum_spin_ns_w8(&wr, (uint64_t)dt_ms * 1000000ULL);
+            uint32_t sim_rpm = (phys_fault_mode == 1) ? 0u
+                : (phys_fault_mode == 2 ? (uint32_t)(active_duty * 72) : (uint32_t)(active_duty * 215));
+            enum fan_stall_action_w7 act = fan_stall_on_tach_w7(&st, active_duty, sim_rpm);
+            uint32_t tach_iv = fan_stall_tach_interval_ms_w7(&st);
+            assert(tach_iv == 1500u || tach_iv == 10000u);
+            assert(st.kick_retries <= 2u);
+
+            if (act == FAN_STALL_ACT_KICK_RETRY && ((r2 >> 28) & 1u) != 0u) {
+                /* Half of kick-retries free the rotor immediately */
+                phys_fault_mode = 0;
+                fault_hold = 0u;
+            }
+            if (act == FAN_STALL_ACT_FAIL_CLOSED) {
+                assert(st.stalled && st.total_kicks >= 2u);
+                active_duty = 0;
+                fan_thrash_on_stop_w8(&th, sim_ms);
+                n_stall_latched++;
+            } else {
+                if (st.total_recov > prev_recov) {
+                    n_stall_recov += (st.total_recov - prev_recov);
+                }
+                bool prev_deg = wr.degraded;
+                (void)fan_wear_on_tach_w8(&wr, active_duty, sim_rpm, active_duty != want,
+                    act == FAN_STALL_ACT_KICK_RETRY);
+                if (!prev_deg && wr.degraded) n_degraded_trips++;
+                if (prev_deg && !wr.degraded) n_degraded_clears++;
+            }
+        }
+
+        /* Monotonic counter & fail-closed safety invariants on every single step */
+        assert(st.total_kicks >= prev_kicks);
+        assert(st.total_recov >= prev_recov);
+        assert(wr.spin_sec >= prev_spin_sec);
+        assert(fan_wear_spin_minutes_w8(&wr) >= prev_spin_min);
+        assert(th.suppressed >= prev_sup);
+        if (st.stalled) {
+            assert(active_duty == 0);
+        }
+        prev_kicks = st.total_kicks;
+        prev_recov = st.total_recov;
+        prev_spin_sec = wr.spin_sec;
+        prev_spin_min = fan_wear_spin_minutes_w8(&wr);
+        prev_sup = th.suppressed;
+    }
+
+    /* Guarantee all 6 coupled state machines achieved meaningful state coverage */
+    assert(n_stall_latched >= 5u && n_stall_recov >= 5u && n_stall_off_reset >= 5u);
+    assert(n_degraded_trips >= 5u && n_degraded_clears >= 5u);
+    assert(n_lowbatt_caps >= 20u && n_overheat_bypasses >= 5u);
+    assert(n_thrash_blocks >= 5u && n_mode_switches >= 500u);
+    assert(wr.spin_sec > 0u);
+}
+
 static void test_stats_parsing(void) {
     rw_fan_telemetry_t t;
 
@@ -1222,6 +1477,7 @@ int main(void) {
     test_wave9_low_battery_cap();
     test_wave11_mode_aware_acoustic_ramp();
     test_wave12_combined_alarms_multisize_and_lifecycle();
+    test_wave17_six_state_coupled_fuzz();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -1782,6 +2038,145 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
             assert r_boob.returncode == 2 and json.loads(r_boob.stdout)["verdict"] == "FAIL"
         assert len(burst_cmd_log.read_text(encoding="utf-8").splitlines()) == cmds_before_oob
 
+        # Wave-17 --compare BASE_JSON CUR_JSON cross-wave regression gate (`nx789j.fan.diff.v1`)
+        base_all_j = tdp / "base_all.json"
+        cur_all_j = tdp / "cur_all.json"
+        diff_pass_html = tdp / "diff_pass.html"
+        diff_pass_md = tdp / "diff_pass.md"
+        base_all_j.write_text(json.dumps(v_all) + "\n", encoding="utf-8", newline="\n")
+        cur_all_expanded = dict(v_all, checks_passed=v_all["checks_passed"] + 5)
+        cur_all_j.write_text(json.dumps(cur_all_expanded) + "\n", encoding="utf-8", newline="\n")
+        r_dp = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(base_all_j), str(cur_all_j),
+                "--report-html", str(diff_pass_html),
+                "--report-md", str(diff_pass_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_dp.returncode == 0, f"--compare PASS failed:\n{r_dp.stdout}\n{r_dp.stderr}"
+        vdp = json.loads(r_dp.stdout)
+        assert vdp["schema"] == "nx789j.fan.diff.v1" and vdp["verdict"] == "PASS" and vdp["readonly"] is True
+        assert vdp["regression_count"] == 0 and vdp["improvement_count"] >= 1
+        dph_b = diff_pass_html.read_bytes()
+        dpm_b = diff_pass_md.read_bytes()
+        assert b"\r" not in dph_b and b"\r" not in dpm_b
+        dph = dph_b.decode("utf-8")
+        dpm = dpm_b.decode("utf-8")
+        assert "Cross-Wave Metric Deltas" in dph and "Improvements" in dph
+        assert "<script" not in dph.lower() and "http://" not in dph and "https://" not in dph
+        assert "## Cross-Wave Diff Summary" in dpm and "## Improvements" in dpm
+
+        # Regression A (verify.v1): SPMI errors + hardware fault + verdict PASS->FAIL -> RC=2
+        base_sng = json.loads(r_ovh.stdout)
+        cur_sng_bad = json.loads(r_ovh.stdout)
+        cur_sng_bad["verdict"] = "FAIL"
+        cur_sng_bad["checks_failed"] = 2
+        cur_sng_bad["telemetry"]["spmi_errors"] = 3
+        cur_sng_bad["telemetry"]["broken"] = True
+        cur_sng_bad["telemetry"]["dark_pause"] = True
+        bs_f = tdp / "base_sng.json"
+        cs_f = tdp / "cur_sng.json"
+        diff_reg_html = tdp / "diff_reg.html"
+        diff_reg_md = tdp / "diff_reg.md"
+        bs_f.write_text(json.dumps(base_sng) + "\n", encoding="utf-8", newline="\n")
+        cs_f.write_text(json.dumps(cur_sng_bad) + "\n", encoding="utf-8", newline="\n")
+        r_dreg = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(bs_f), str(cs_f),
+                "--report-html", str(diff_reg_html),
+                "--report-md", str(diff_reg_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_dreg.returncode == 2
+        vdreg = json.loads(r_dreg.stdout)
+        reg_codes = {r["code"] for r in vdreg["regressions"]}
+        assert vdreg["schema"] == "nx789j.fan.diff.v1" and vdreg["verdict"] == "REGRESSION"
+        assert {"verdict_regressed", "spmi_errors_increased", "hardware_fault_new", "dark_pause_reintroduced"} <= reg_codes
+        assert "Regressions Detected" in diff_reg_html.read_text(encoding="utf-8")
+        assert "## Regressions Detected" in diff_reg_md.read_text(encoding="utf-8")
+
+        # Regression B (series.v1): slew jump + thermal low-RPM streak + final_status OK->DEGRADED -> RC=2
+        base_ser_j = tdp / "base_ser.json"
+        cur_ser_j = tdp / "cur_ser.json"
+        cur_ser_bad = json.loads(r_ser_f.stdout)
+        cur_ser_bad["summary"]["max_up_delta"] = 18
+        cur_ser_bad["summary"]["high_duty_low_rpm_streak"] = 4
+        cur_ser_bad["summary"]["final_status"] = "DEGRADED"
+        base_ser_j.write_text(r_ser_f.stdout, encoding="utf-8", newline="\n")
+        cur_ser_j.write_text(json.dumps(cur_ser_bad) + "\n", encoding="utf-8", newline="\n")
+        r_dsreg = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_ser_j), str(cur_ser_j)],
+            capture_output=True, text=True,
+        )
+        assert r_dsreg.returncode == 2
+        vds = json.loads(r_dsreg.stdout)
+        sreg_codes = {r["code"] for r in vds["regressions"]}
+        assert {"slew_up_regressed", "thermal_low_rpm_streak_worsened", "final_status_degraded"} <= sreg_codes
+
+        # Regression C (serial.v1): COM6 ready banner lost + unsolicited start in boot-silent -> RC=2
+        base_com6_j = tdp / "base_com6.json"
+        cur_com6_j = tdp / "cur_com6.json"
+        cur_com6_bad = json.loads(r_sl.stdout)
+        cur_com6_bad["verdict"] = "FAIL"
+        cur_com6_bad["serial_summary"]["ready_verified"] = False
+        cur_com6_bad["serial_summary"]["starts_logged"] = 1
+        base_com6_j.write_text(r_sl.stdout, encoding="utf-8", newline="\n")
+        cur_com6_j.write_text(json.dumps(cur_com6_bad) + "\n", encoding="utf-8", newline="\n")
+        r_dcom6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_com6_j), str(cur_com6_j)],
+            capture_output=True, text=True,
+        )
+        assert r_dcom6.returncode == 2
+        com6_codes = {r["code"] for r in json.loads(r_dcom6.stdout)["regressions"]}
+        assert {"serial_ready_lost", "serial_boot_silent_broken"} <= com6_codes
+
+        # Regression D (schema mismatch: series.v1 vs serial.v1) + XSS escaping in diff HTML -> RC=2
+        r_dmis = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(base_ser_j), str(base_com6_j)],
+            capture_output=True, text=True,
+        )
+        assert r_dmis.returncode == 2
+        assert "schema_mismatch" in {r["code"] for r in json.loads(r_dmis.stdout)["regressions"]}
+
+        # Improvement recovery test (FAIL -> PASS with 0 regressions -> RC=0)
+        r_dimp = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(cs_f), str(bs_f)],
+            capture_output=True, text=True,
+        )
+        assert r_dimp.returncode == 0
+        vimp = json.loads(r_dimp.stdout)
+        assert vimp["verdict"] == "PASS" and vimp["regression_count"] == 0
+        assert "verdict_recovered" in {i["code"] for i in vimp["improvements"]}
+
+        # Wave-17 --offline-fixture diff-all self-contained diff suite + SVG HTML/MD report
+        diff_all_html = tdp / "diff_all.html"
+        diff_all_md = tdp / "diff_all.md"
+        r_dall = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "diff-all",
+                "--report-html", str(diff_all_html),
+                "--report-md", str(diff_all_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_dall.returncode == 0, f"--offline-fixture diff-all failed:\n{r_dall.stdout}\n{r_dall.stderr}"
+        vdall = json.loads(r_dall.stdout)
+        assert vdall["schema"] == "nx789j.fan.diff.v1" and vdall["verdict"] == "PASS" and vdall["readonly"] is True
+        assert vdall["checks_passed"] == 8 and vdall["checks_failed"] == 0
+        assert len(vdall["negative_guards"]) == 5 and all(v == "CAUGHT" for v in vdall["negative_guards"].values())
+        dah_b = diff_all_html.read_bytes()
+        dam_b = diff_all_md.read_bytes()
+        assert b"\r" not in dah_b and b"\r" not in dam_b
+        dah = dah_b.decode("utf-8")
+        assert "<svg " in dah and "Cross-Wave Diff Summary" in dah and "<script" not in dah.lower()
+        assert "http://" not in dah and "https://" not in dah
+        assert "## Cross-Wave Diff Summary" in dam_b.decode("utf-8")
+
     # Direct allowlist security test on _run_readonly_com7_cmd & Wave-16 burst whitelist
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
@@ -1821,8 +2216,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert "--report-html" in v_src and "--report-md" in v_src and "html.escape" in v_src
     assert 'SERIES_SCHEMA = "nx789j.fan.series.v1"' in v_src and "--serial-log" in v_src and "verify_serial_log(" in v_src
     assert 'SERIAL_SCHEMA = "nx789j.fan.serial.v1"' in v_src and '"serial-all"' in v_src and "series_thermal_efficiency" in v_src
+    assert 'DIFF_SCHEMA = "nx789j.fan.diff.v1"' in v_src and '"--compare"' in v_src and '"diff-all"' in v_src and "compare_reports(" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + mock --com7-series/--com7-burst + thermal efficiency + HTML/MD SVG + XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + mock --com7-series/--com7-burst + --compare diff.v1 + thermal efficiency + HTML/MD SVG + XSS)")
 
 
 def run_static_audits() -> None:

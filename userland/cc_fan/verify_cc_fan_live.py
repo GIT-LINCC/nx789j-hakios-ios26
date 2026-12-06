@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-16).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-17).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -15,12 +15,14 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     Wave-16 single-exec `--com7-burst` jitter-free live collection)
   - COM6 boot serial log audit (`nx789j.fan.serial.v1`: 0x1ee hard-skip, APSS owner=0,
     zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check)
+  - Wave-17 cross-wave read-only regression gate (`--compare BASE_JSON CUR_JSON`,
+    `nx789j.fan.diff.v1`, exit code 2 on regression)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
-    SVG, COM6 serial summary, zero external CDN/JS, strict html.escape XSS safety)
+    SVG, COM6 serial summary, diff report, zero external CDN/JS, strict html.escape XSS safety)
     & Markdown (--report-md)
 
 Modes:
-  --offline-fixture <all|series|serial|serial-all|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
+  --offline-fixture <all|series|serial|serial-all|diff-all|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
   --stdin [--diag-file PATH] [--raw-stats STR] [--expect-profile PROFILE]
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
@@ -30,6 +32,7 @@ Modes:
   --com7-burst N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --serial-log PATH [--expect-boot-silent]
   --serial-stdin [--expect-boot-silent]
+  --compare BASE_JSON CUR_JSON [--report-html PATH] [--report-md PATH]
 """
 from __future__ import annotations
 
@@ -46,6 +49,7 @@ from typing import Any
 VERIFY_SCHEMA = "nx789j.fan.verify.v1"
 SERIES_SCHEMA = "nx789j.fan.series.v1"
 SERIAL_SCHEMA = "nx789j.fan.serial.v1"
+DIFF_SCHEMA = "nx789j.fan.diff.v1"
 TELEM_SCHEMA = "nx789j.fan.v1"
 
 VALID_STATUSES = {"OK", "DEGRADED", "STALLED", "FAULT", "UNAVAILABLE"}
@@ -1174,6 +1178,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_series_suite()
     if fixture in ("serial", "serial-all"):
         return run_offline_serial_suite()
+    if fixture == "diff-all":
+        return run_offline_diff_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
         return verify_telemetry(jtxt, dtxt, rtxt, expect_profile=fixture)
@@ -1476,6 +1482,402 @@ def run_com7_burst_live(
     return verdict
 
 
+VALID_COMPARE_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA})
+
+
+def compare_reports(
+    base: dict[str, Any],
+    cur: dict[str, Any],
+    base_label: str = "base",
+    cur_label: str = "current",
+) -> dict[str, Any]:
+    """Strictly read-only cross-wave regression comparison (`nx789j.fan.diff.v1`, Wave 17)."""
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+    metric_deltas: list[dict[str, str]] = []
+
+    def add_reg(code: str, severity: str, detail: str) -> None:
+        regressions.append({"code": code, "severity": severity, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    def add_metric(metric: str, bval: Any, cval: Any, status: str) -> None:
+        metric_deltas.append({"metric": metric, "base": str(bval), "cur": str(cval), "status": status})
+
+    base_schema = str(base.get("schema", "unknown"))
+    cur_schema = str(cur.get("schema", "unknown"))
+    base_verdict = str(base.get("verdict", "FAIL"))
+    cur_verdict = str(cur.get("verdict", "FAIL"))
+    b_pass = int(base.get("checks_passed", 0) or 0)
+    c_pass = int(cur.get("checks_passed", 0) or 0)
+    b_fail = int(base.get("checks_failed", 0) or 0)
+    c_fail = int(cur.get("checks_failed", 0) or 0)
+
+    if base_schema not in VALID_COMPARE_SCHEMAS or cur_schema not in VALID_COMPARE_SCHEMAS:
+        add_reg("unsupported_schema", "P0", f"base={base_schema} cur={cur_schema}")
+    elif base_schema != cur_schema:
+        add_reg("schema_mismatch", "P0", f"cannot compare base={base_schema} against cur={cur_schema}")
+
+    if cur.get("readonly") is not True:
+        add_reg("readonly_guard_lost", "P0", f"cur.readonly={cur.get('readonly')!r} (must be True)")
+
+    add_metric(
+        "verdict",
+        base_verdict,
+        cur_verdict,
+        "REGRESSION" if (base_verdict == "PASS" and cur_verdict != "PASS")
+        else ("IMPROVED" if (base_verdict != "PASS" and cur_verdict == "PASS") else "OK"),
+    )
+    add_metric(
+        "checks_passed",
+        b_pass,
+        f"{c_pass} ({c_pass - b_pass:+d})",
+        "IMPROVED" if c_pass > b_pass else ("REGRESSION" if c_pass < b_pass and c_fail > b_fail else "OK"),
+    )
+    add_metric(
+        "checks_failed",
+        b_fail,
+        f"{c_fail} ({c_fail - b_fail:+d})",
+        "REGRESSION" if c_fail > b_fail else ("IMPROVED" if c_fail < b_fail else "OK"),
+    )
+
+    if base_verdict == "PASS" and cur_verdict != "PASS":
+        add_reg("verdict_regressed", "P0", f"verdict dropped {base_verdict} -> {cur_verdict}")
+    elif base_verdict != "PASS" and cur_verdict == "PASS":
+        add_imp("verdict_recovered", f"verdict recovered {base_verdict} -> {cur_verdict}")
+
+    if c_fail > b_fail:
+        add_reg("checks_failed_increased", "P0", f"checks_failed increased {b_fail} -> {c_fail}")
+    elif c_fail < b_fail:
+        add_imp("checks_failed_reduced", f"checks_failed reduced {b_fail} -> {c_fail}")
+    elif c_pass > b_pass:
+        add_imp("checks_expanded", f"checks_passed expanded {b_pass} -> {c_pass}")
+
+    # Per-check diff
+    b_checks = {
+        str(c["name"]): bool(c.get("ok"))
+        for c in (base.get("checks") or [])
+        if isinstance(c, dict) and "name" in c
+    }
+    c_checks = {
+        str(c["name"]): bool(c.get("ok"))
+        for c in (cur.get("checks") or [])
+        if isinstance(c, dict) and "name" in c
+    }
+    for name, b_ok in b_checks.items():
+        if name in c_checks:
+            if b_ok and not c_checks[name]:
+                add_reg("check_regressed", "P0", f"check `{name}` regressed PASS -> FAIL")
+            elif (not b_ok) and c_checks[name]:
+                add_imp("check_fixed", f"check `{name}` fixed FAIL -> PASS")
+
+    # Suite-level dicts (profiles, series, serial_suites)
+    for field, code_prefix in (
+        ("profiles", "profile"),
+        ("series", "series_suite"),
+        ("serial_suites", "serial_suite"),
+    ):
+        bm = base.get(field)
+        cm = cur.get(field)
+        if isinstance(bm, dict) and isinstance(cm, dict):
+            for k, bv in bm.items():
+                b_v = bv.get("verdict") if isinstance(bv, dict) else None
+                cv = cm.get(k)
+                c_v = cv.get("verdict") if isinstance(cv, dict) else "MISSING"
+                if b_v == "PASS" and c_v != "PASS":
+                    add_reg(f"{code_prefix}_regressed", "P0", f"{field}[{k}]: {b_v} -> {c_v}")
+                elif b_v != "PASS" and c_v == "PASS":
+                    add_imp(f"{code_prefix}_recovered", f"{field}[{k}]: {b_v} -> {c_v}")
+
+    # Negative tamper guards must NEVER slip from CAUGHT -> MISSED/MISSING
+    b_ng = base.get("negative_guards")
+    c_ng = cur.get("negative_guards")
+    if isinstance(b_ng, dict) and isinstance(c_ng, dict):
+        for k, b_st in b_ng.items():
+            c_st = c_ng.get(k, "MISSING")
+            if b_st == "CAUGHT" and c_st != "CAUGHT":
+                add_reg("negative_guard_regressed", "P0", f"tamper `{k}` slipped {b_st} -> {c_st}")
+            elif b_st != "CAUGHT" and c_st == "CAUGHT":
+                add_imp("negative_guard_fixed", f"tamper `{k}` fixed {b_st} -> {c_st}")
+
+    # Single-snapshot telemetry regressions
+    bt = base.get("telemetry")
+    ct = cur.get("telemetry")
+    if isinstance(bt, dict) and isinstance(ct, dict):
+        b_err = int(bt.get("spmi_errors", 0) or 0)
+        c_err = int(ct.get("spmi_errors", 0) or 0)
+        add_metric("spmi_errors", b_err, c_err, "REGRESSION" if c_err > b_err else "OK")
+        if c_err > b_err:
+            add_reg("spmi_errors_increased", "P0", f"spmi_errors increased {b_err} -> {c_err}")
+
+        if (not bt.get("broken")) and ct.get("broken"):
+            add_reg("hardware_fault_new", "P0", "broken transitioned False -> True (SPMI fail-closed)")
+        elif bt.get("broken") and (not ct.get("broken")):
+            add_imp("hardware_fault_cleared", "broken cleared True -> False")
+
+        b_kicks = int(bt.get("stall_kicks", 0) or 0)
+        c_kicks = int(ct.get("stall_kicks", 0) or 0)
+        if ((not bt.get("stalled")) and ct.get("stalled")) or c_kicks > b_kicks:
+            add_reg(
+                "stall_regressed",
+                "P0",
+                f"stalled={bt.get('stalled')}->{ct.get('stalled')}, stall_kicks={b_kicks}->{c_kicks}",
+            )
+        elif bt.get("stalled") and (not ct.get("stalled")):
+            add_imp("stall_cleared", "stalled cleared True -> False")
+
+        if (not bt.get("degraded")) and ct.get("degraded"):
+            add_reg("degraded_new", "P1", "low-RPM intake degradation newly flagged")
+        elif bt.get("degraded") and (not ct.get("degraded")):
+            add_imp("degraded_cleared", "degraded cleared True -> False")
+
+        if ct.get("dark_pause") is True:
+            add_reg("dark_pause_reintroduced", "P0", "v54 dark_pause=False invariant violated")
+
+        if cur.get("profile") == "boot-idle" and (int(ct.get("starts", 0) or 0) > 0 or int(ct.get("duty", 0) or 0) > 0):
+            add_reg("boot_idle_nonzero_write", "P0", f"boot-idle starts={ct.get('starts')} duty={ct.get('duty')}")
+
+    # Multi-sample time-series summary regressions
+    bs = base.get("summary")
+    cs = cur.get("summary")
+    if isinstance(bs, dict) and isinstance(cs, dict):
+        b_up = int(bs.get("max_up_delta", 0) or 0)
+        c_up = int(cs.get("max_up_delta", 0) or 0)
+        b_dn = int(bs.get("max_down_delta", 0) or 0)
+        c_dn = int(cs.get("max_down_delta", 0) or 0)
+        add_metric("max_slew", f"+{b_up}%/-{b_dn}%", f"+{c_up}%/-{c_dn}%", "REGRESSION" if (c_up > b_up and c_up > 12) or (c_dn > b_dn and c_dn > 8) else "OK")
+        if c_up > b_up and c_up > 12:
+            add_reg("slew_up_regressed", "P1", f"max_up_delta worsened +{b_up}% -> +{c_up}% (>12% cap)")
+        if c_dn > b_dn and c_dn > 8:
+            add_reg("slew_down_regressed", "P1", f"max_down_delta worsened -{b_dn}% -> -{c_dn}% (>8% cap)")
+
+        b_strk = int(bs.get("high_duty_low_rpm_streak", 0) or 0)
+        c_strk = int(cs.get("high_duty_low_rpm_streak", 0) or 0)
+        add_metric(
+            "high_duty_low_rpm_streak",
+            b_strk,
+            c_strk,
+            "REGRESSION" if (c_strk > b_strk and c_strk >= 3) else ("IMPROVED" if c_strk < b_strk else "OK"),
+        )
+        if c_strk > b_strk and c_strk >= 3:
+            add_reg("thermal_low_rpm_streak_worsened", "P1", f"high_duty_low_rpm_streak worsened {b_strk} -> {c_strk}")
+        elif c_strk < b_strk:
+            add_imp("thermal_low_rpm_streak_reduced", f"high_duty_low_rpm_streak reduced {b_strk} -> {c_strk}")
+
+        b_fs = str(bs.get("final_status", "?"))
+        c_fs = str(cs.get("final_status", "?"))
+        add_metric("final_status", b_fs, c_fs, "REGRESSION" if (b_fs == "OK" and c_fs != "OK") else "OK")
+        if b_fs == "OK" and c_fs != "OK":
+            add_reg("final_status_degraded", "P0", f"series final_status degraded {b_fs} -> {c_fs}")
+
+    # COM6 serial boot-log regressions
+    bser = base.get("serial_summary")
+    cser = cur.get("serial_summary")
+    if isinstance(bser, dict) and isinstance(cser, dict):
+        b_rdy = bool(bser.get("ready_verified"))
+        c_rdy = bool(cser.get("ready_verified"))
+        add_metric("serial_ready_0x1ee_skip", b_rdy, c_rdy, "REGRESSION" if (b_rdy and not c_rdy) else "OK")
+        if b_rdy and not c_rdy:
+            add_reg("serial_ready_lost", "P0", "COM6 rm-fan ready / 0x1ee hard-skip banner lost")
+        elif (not b_rdy) and c_rdy:
+            add_imp("serial_ready_restored", "COM6 rm-fan ready / 0x1ee hard-skip banner restored")
+
+        c_starts = int(cser.get("starts_logged", 0) or 0)
+        b_starts = int(bser.get("starts_logged", 0) or 0)
+        add_metric("serial_starts_logged", b_starts, c_starts, "REGRESSION" if (cur.get("expect_boot_silent") and c_starts > 0) else "OK")
+        if cur.get("expect_boot_silent") and c_starts > 0:
+            add_reg("serial_boot_silent_broken", "P0", f"boot-silent log recorded {c_starts} unsolicited fan starts")
+
+    if regressions:
+        diff_verdict = "REGRESSION"
+    elif cur_verdict == "PASS":
+        diff_verdict = "PASS"
+    else:
+        diff_verdict = "FAIL"
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": diff_verdict,
+        "readonly": True,
+        "mode": "compare",
+        "base_label": base_label,
+        "cur_label": cur_label,
+        "base_schema": base_schema,
+        "cur_schema": cur_schema,
+        "regression_count": len(regressions),
+        "improvement_count": len(improvements),
+        "checks_passed": c_pass,
+        "checks_failed": len(regressions) if regressions else c_fail,
+        "diff_summary": {
+            "base_verdict": base_verdict,
+            "cur_verdict": cur_verdict,
+            "base_checks_passed": b_pass,
+            "cur_checks_passed": c_pass,
+            "checks_passed_delta": c_pass - b_pass,
+            "base_checks_failed": b_fail,
+            "cur_checks_failed": c_fail,
+            "checks_failed_delta": c_fail - b_fail,
+        },
+        "metric_deltas": metric_deltas,
+        "regressions": regressions,
+        "improvements": improvements,
+    }
+
+
+def run_offline_diff_suite() -> dict[str, Any]:
+    """Deterministic offline cross-wave `--compare` regression test suite (`nx789j.fan.diff.v1`, Wave 17)."""
+    import copy
+
+    base_all = run_offline_suite("all")
+    cur_all_exp = copy.deepcopy(base_all)
+    cur_all_exp["checks_passed"] = base_all["checks_passed"] + 4
+
+    pos_s, _ = _make_series_fixtures()
+    q_lines, _ = pos_s["series_quiet_ramp_and_cooldown"]
+    base_ser = verify_series(q_lines, sample_interval_ms=500, assume_unplugged=False)
+    cur_ser_same = copy.deepcopy(base_ser)
+
+    j_run, d_run, _ = _make_fixture("auto-running")
+    cur_sng_ok = verify_telemetry(j_run, d_run, None, expect_profile="auto-running")
+    base_sng_stalled = copy.deepcopy(cur_sng_ok)
+    base_sng_stalled["verdict"] = "FAIL"
+    base_sng_stalled["checks_failed"] = 1
+    base_sng_stalled["telemetry"]["stalled"] = True
+    base_sng_stalled["telemetry"]["status"] = "STALLED"
+
+    pos_cases = {
+        "diff_all_expanded_pass": (base_all, cur_all_exp, "base_all", "cur_all_expanded"),
+        "diff_series_steady_pass": (base_ser, cur_ser_same, "base_series", "cur_series"),
+        "diff_stall_recovered_improvement": (base_sng_stalled, cur_sng_ok, "stalled_base", "recovered_cur"),
+    }
+
+    # Negative regression guards (each MUST return verdict=="REGRESSION" with expected codes)
+    cur_sng_fault = copy.deepcopy(cur_sng_ok)
+    cur_sng_fault["verdict"] = "FAIL"
+    cur_sng_fault["checks_failed"] = 2
+    cur_sng_fault["telemetry"]["spmi_errors"] = 2
+    cur_sng_fault["telemetry"]["broken"] = True
+    cur_sng_fault["telemetry"]["dark_pause"] = True
+
+    cur_ser_reg = copy.deepcopy(base_ser)
+    cur_ser_reg["summary"]["max_up_delta"] = 18
+    cur_ser_reg["summary"]["high_duty_low_rpm_streak"] = 4
+    cur_ser_reg["summary"]["final_status"] = "DEGRADED"
+
+    clean_com6 = (
+        "[    2.418] rm-fan: ready (OFF at boot, 0 hw writes; "
+        "pwm190=a611/o0 lpg1eb=a616/o0/s0xb clk=1 div=1 m=0 max=511 period=40000ns; 0x1ee hard-skipped)\n"
+        "[   18.220] --- orderly restart requested by iOS ---\n"
+    )
+    base_com6 = verify_serial_log(clean_com6, expect_boot_silent=True)
+    cur_com6_reg = copy.deepcopy(base_com6)
+    cur_com6_reg["verdict"] = "FAIL"
+    cur_com6_reg["serial_summary"]["ready_verified"] = False
+    cur_com6_reg["serial_summary"]["starts_logged"] = 1
+
+    cur_all_slip = copy.deepcopy(base_all)
+    cur_all_slip["negative_guards"]["tamper_boot_nonzero_starts"] = "MISSED"
+
+    neg_cases = [
+        (
+            "guard_diff_spmi_fault_regression",
+            cur_sng_ok,
+            cur_sng_fault,
+            {"spmi_errors_increased", "hardware_fault_new", "dark_pause_reintroduced"},
+        ),
+        (
+            "guard_diff_series_slew_thermal_regression",
+            base_ser,
+            cur_ser_reg,
+            {"slew_up_regressed", "thermal_low_rpm_streak_worsened", "final_status_degraded"},
+        ),
+        (
+            "guard_diff_serial_boot_regression",
+            base_com6,
+            cur_com6_reg,
+            {"serial_ready_lost", "serial_boot_silent_broken"},
+        ),
+        (
+            "guard_diff_negative_guard_slip",
+            base_all,
+            cur_all_slip,
+            {"negative_guard_regressed"},
+        ),
+        (
+            "guard_diff_schema_mismatch",
+            base_ser,
+            base_com6,
+            {"schema_mismatch"},
+        ),
+    ]
+
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    diff_suites: dict[str, Any] = {}
+    metric_deltas: list[dict[str, str]] = []
+    for name, (b_obj, c_obj, b_lbl, c_lbl) in pos_cases.items():
+        r = compare_reports(b_obj, c_obj, base_label=b_lbl, cur_label=c_lbl)
+        ok = r["verdict"] == "PASS" and r["regression_count"] == 0
+        diff_suites[name] = {
+            "verdict": "PASS" if ok else "FAIL",
+            "regression_count": r["regression_count"],
+            "improvement_count": r["improvement_count"],
+        }
+        metric_deltas.append({
+            "metric": name,
+            "base": r["diff_summary"]["base_verdict"],
+            "cur": f"{r['diff_summary']['cur_verdict']} (imp={r['improvement_count']})",
+            "status": "OK" if ok else "REGRESSION",
+        })
+        if ok:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    neg_results: dict[str, str] = {}
+    for name, b_obj, c_obj, req_codes in neg_cases:
+        r = compare_reports(b_obj, c_obj, base_label="base", cur_label=name)
+        got_codes = {x["code"] for x in r["regressions"]}
+        caught = r["verdict"] == "REGRESSION" and req_codes.issubset(got_codes)
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": DIFF_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-diff-all",
+        "base_label": "baseline_fixtures",
+        "cur_label": "wave17_candidates",
+        "regression_count": 0 if all_ok else total_failed,
+        "improvement_count": sum(v["improvement_count"] for v in diff_suites.values()),
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "diff_summary": {
+            "base_verdict": "PASS",
+            "cur_verdict": "PASS" if all_ok else "FAIL",
+            "base_checks_passed": total_passed,
+            "cur_checks_passed": total_passed,
+            "checks_passed_delta": 0,
+            "base_checks_failed": 0,
+            "cur_checks_failed": total_failed,
+            "checks_failed_delta": total_failed,
+        },
+        "diff_suites": diff_suites,
+        "metric_deltas": metric_deltas,
+        "negative_guards": neg_results,
+        "regressions": [],
+        "improvements": [{"code": "offline_diff_suite_verified", "detail": f"{len(pos_cases)} positive diffs + {len(neg_cases)} regression guards caught"}],
+    }
+
+
 def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
@@ -1598,6 +2000,43 @@ def _render_svg_waveform(samples: list[dict[str, Any]]) -> str:
     return "".join(parts)
 
 
+def _render_diff_svg(verdict: dict[str, Any]) -> str:
+    """Render self-contained inline SVG bar summary for cross-wave diff reports (zero JS/CDN)."""
+    ds = verdict.get("diff_summary") or {}
+    b_pass = max(0, int(ds.get("base_checks_passed", 0) or 0))
+    c_pass = max(0, int(ds.get("cur_checks_passed", 0) or 0))
+    regs = max(0, int(verdict.get("regression_count", 0) or 0))
+    imps = max(0, int(verdict.get("improvement_count", 0) or 0))
+    scale = max(1, b_pass, c_pass, regs, imps)
+    bw = int(round((b_pass / float(scale)) * 420.0))
+    cw = int(round((c_pass / float(scale)) * 420.0))
+    rw = int(round((regs / float(scale)) * 420.0))
+    iw = int(round((imps / float(scale)) * 420.0))
+    return (
+        '<svg viewBox="0 0 720 170" width="100%" role="img" aria-label="Cross-wave diff summary">'
+        '<rect x="0" y="0" width="720" height="170" rx="10" fill="#0f172a"/>'
+        '<text x="20" y="26" fill="#e2e8f0" font-family="sans-serif" font-size="13" font-weight="600">'
+        'Cross-Wave Diff Summary (Base vs Current)</text>'
+        '<text x="20" y="58" fill="#94a3b8" font-family="monospace" font-size="11">Base PASS</text>'
+        '<rect x="135" y="46" width="420" height="14" rx="4" fill="#1e293b"/>'
+        f'<rect x="135" y="46" width="{bw}" height="14" rx="4" fill="#38bdf8"/>'
+        f'<text x="568" y="58" fill="#e2e8f0" font-family="monospace" font-size="11">{b_pass}</text>'
+        '<text x="20" y="88" fill="#94a3b8" font-family="monospace" font-size="11">Current PASS</text>'
+        '<rect x="135" y="76" width="420" height="14" rx="4" fill="#1e293b"/>'
+        f'<rect x="135" y="76" width="{cw}" height="14" rx="4" fill="#4ade80"/>'
+        f'<text x="568" y="88" fill="#e2e8f0" font-family="monospace" font-size="11">{c_pass}</text>'
+        '<text x="20" y="118" fill="#94a3b8" font-family="monospace" font-size="11">Improvements</text>'
+        '<rect x="135" y="106" width="420" height="14" rx="4" fill="#1e293b"/>'
+        f'<rect x="135" y="106" width="{iw}" height="14" rx="4" fill="#22c55e"/>'
+        f'<text x="568" y="118" fill="#4ade80" font-family="monospace" font-size="11">{imps}</text>'
+        '<text x="20" y="148" fill="#94a3b8" font-family="monospace" font-size="11">Regressions</text>'
+        '<rect x="135" y="136" width="420" height="14" rx="4" fill="#1e293b"/>'
+        f'<rect x="135" y="136" width="{rw}" height="14" rx="4" fill="#f87171"/>'
+        f'<text x="568" y="148" fill="#f87171" font-family="monospace" font-size="11">{regs}</text>'
+        '</svg>'
+    )
+
+
 def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | None = None) -> str:
     """Render standalone zero-CDN XSS-safe dark HTML diagnostic report (pure LF)."""
     v_str = str(verdict.get("verdict", "FAIL"))
@@ -1610,8 +2049,13 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
         sample_list = [verdict["telemetry"]]
 
     serial_summary = verdict.get("serial_summary")
-    show_chart = bool(sample_list) or (not isinstance(serial_summary, dict) and not isinstance(verdict.get("serial_suites"), dict))
-    svg_html = f'<div class="chart">{_render_svg_waveform(sample_list)}</div>\n' if show_chart else ""
+    diff_summary = verdict.get("diff_summary")
+    if isinstance(diff_summary, dict):
+        svg_html = f'<div class="chart">{_render_diff_svg(verdict)}</div>\n'
+    elif bool(sample_list) or (not isinstance(serial_summary, dict) and not isinstance(verdict.get("serial_suites"), dict)):
+        svg_html = f'<div class="chart">{_render_svg_waveform(sample_list)}</div>\n'
+    else:
+        svg_html = ""
 
     cards: list[tuple[str, str]] = [
         ("Verdict", v_str),
@@ -1621,7 +2065,14 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
     ]
     summary = verdict.get("summary")
     telem = verdict.get("telemetry")
-    if isinstance(summary, dict):
+    if isinstance(diff_summary, dict):
+        cards.extend([
+            ("Base -> Cur", f"{diff_summary.get('base_verdict', '?')} -> {diff_summary.get('cur_verdict', '?')}"),
+            ("Checks Delta", f"{diff_summary.get('checks_passed_delta', 0):+d} pass / {diff_summary.get('checks_failed_delta', 0):+d} fail"),
+            ("Regressions", str(verdict.get("regression_count", 0))),
+            ("Improvements", str(verdict.get("improvement_count", 0))),
+        ])
+    elif isinstance(summary, dict):
         cards.extend([
             ("Duty Range", f"{summary.get('duty_min', 0)}% .. {summary.get('duty_max', 0)}%"),
             ("RPM Range", f"{summary.get('rpm_min', 0)} .. {summary.get('rpm_max', 0)}"),
@@ -1662,6 +2113,42 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
         err_html = f'<div class="err"><strong>Error:</strong> {_esc(verdict["error"])}</div>'
 
     tables_html: list[str] = []
+    if isinstance(verdict.get("regressions"), list) and verdict["regressions"]:
+        rows = "".join(
+            f'<tr><td>{_esc(r.get("code"))}</td>'
+            f'<td class="bad">{_esc(r.get("severity", "P0"))}</td>'
+            f'<td>{_esc(r.get("detail", ""))}</td></tr>'
+            for r in verdict["regressions"]
+        )
+        tables_html.append(
+            '<h2>Regressions Detected</h2>'
+            '<table><thead><tr><th>Code</th><th>Severity</th><th>Detail</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
+    if isinstance(verdict.get("improvements"), list) and verdict["improvements"]:
+        rows = "".join(
+            f'<tr><td class="ok">{_esc(imp.get("code"))}</td>'
+            f'<td>{_esc(imp.get("detail", ""))}</td></tr>'
+            for imp in verdict["improvements"]
+        )
+        tables_html.append(
+            '<h2>Improvements</h2>'
+            '<table><thead><tr><th>Code</th><th>Detail</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
+    if isinstance(verdict.get("metric_deltas"), list) and verdict["metric_deltas"]:
+        rows = "".join(
+            f'<tr><td>{_esc(m.get("metric"))}</td>'
+            f'<td>{_esc(m.get("base"))}</td>'
+            f'<td>{_esc(m.get("cur"))}</td>'
+            f'<td class="{"bad" if m.get("status") == "REGRESSION" else "ok"}">{_esc(m.get("status"))}</td></tr>'
+            for m in verdict["metric_deltas"]
+        )
+        tables_html.append(
+            f'<h2>Cross-Wave Metric Deltas ({_esc(verdict.get("base_label", "base"))} vs {_esc(verdict.get("cur_label", "current"))})</h2>'
+            '<table><thead><tr><th>Metric</th><th>Base</th><th>Current</th><th>Status</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
     if isinstance(verdict.get("checks"), list) and verdict["checks"]:
         rows = "".join(
             f'<tr><td>{_esc(c.get("name"))}</td>'
@@ -1767,6 +2254,28 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
     ]
     if verdict.get("error"):
         lines.append(f"- **Error**: `{verdict['error']}`")
+
+    diff_summary = verdict.get("diff_summary")
+    if isinstance(diff_summary, dict):
+        lines.extend([
+            "",
+            f"## Cross-Wave Diff Summary (`{verdict.get('base_label', 'base')}` -> `{verdict.get('cur_label', 'current')}`)",
+            "",
+            "| Metric | Base | Current | Status |",
+            "| --- | --- | --- | --- |",
+        ])
+        for m in verdict.get("metric_deltas") or []:
+            lines.append(f"| `{m.get('metric', '?')}` | `{m.get('base', '?')}` | `{m.get('cur', '?')}` | **{m.get('status', 'OK')}** |")
+        if verdict.get("regressions"):
+            lines.extend(["", "## Regressions Detected", "", "| Code | Severity | Detail |", "| --- | --- | --- |"])
+            for r in verdict["regressions"]:
+                det = str(r.get("detail", "")).replace("|", "\\|")
+                lines.append(f"| `{r.get('code', '?')}` | **{r.get('severity', 'P0')}** | {det} |")
+        if verdict.get("improvements"):
+            lines.extend(["", "## Improvements", "", "| Code | Detail |", "| --- | --- |"])
+            for imp in verdict["improvements"]:
+                det = str(imp.get("detail", "")).replace("|", "\\|")
+                lines.append(f"| `{imp.get('code', '?')}` | {det} |")
 
     summary = verdict.get("summary")
     if isinstance(summary, dict):
@@ -1877,11 +2386,11 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-16).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-17).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "serial", "serial-all", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "serial-all", "diff-all", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
@@ -1902,6 +2411,12 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         metavar="N",
         help="Collect N fixed-cadence read-only NDJSON samples in ONE `rw-fanctl json-burst` COM7 exec (2..30).",
+    )
+    src.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CUR_JSON"),
+        help="Read-only cross-wave diff gate (`nx789j.fan.diff.v1`, exit code 2 on regression).",
     )
 
     ap.add_argument("--port", default="COM7", help="Serial port for --com7-series / --com7-burst mode (default: COM7).")
@@ -2004,6 +2519,14 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.raw_stats_file).read_text(encoding="utf-8").strip() if args.raw_stats_file else None
             )
             verdict = verify_telemetry(jline, diag_txt, raw_stats, expect_profile=args.expect_profile)
+        elif args.compare is not None:
+            bp = Path(args.compare[0])
+            cp = Path(args.compare[1])
+            base_obj = json.loads(bp.read_text(encoding="utf-8"))
+            cur_obj = json.loads(cp.read_text(encoding="utf-8"))
+            if not isinstance(base_obj, dict) or not isinstance(cur_obj, dict):
+                raise ValueError("--compare inputs must both be JSON objects")
+            verdict = compare_reports(base_obj, cur_obj, base_label=bp.name, cur_label=cp.name)
         else:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
@@ -2019,7 +2542,12 @@ def main(argv: list[str] | None = None) -> int:
 
     out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
     sys.stdout.write(out_s)
-    return 0 if verdict.get("verdict") == "PASS" else 1
+    v_state = verdict.get("verdict")
+    if v_state == "PASS":
+        return 0
+    if v_state == "REGRESSION":
+        return 2
+    return 1
 
 
 if __name__ == "__main__":
