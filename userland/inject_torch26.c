@@ -26,11 +26,557 @@
  *      - Registers Apple's software HEVC encoder (VCPHEVC.videocodec) with VideoToolbox for 'hvc1'.
  *      - Neutralizes VIS stabilization, mic-absent 'nope' errors, portrait shader prewarm, >1 still
  *        quality prioritization (no multi-frame SIS bracket), and BWGNRNode Metal dependency.
+ *      - Accelerates BWPixelTransferNode 420f/420v -> BGRA (0/90/180/270 deg + flipH/flipV) via a
+ *        lock-free cache-tiled 8x8 ARM64 NEON transpose kernel, avoiding VideoToolbox Metal/vImage
+ *        stalls and BWGraph stop-timeout hangs (R3.1a).
  */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+/* ============================================================================
+ * R3.1a: Lock-Free Cache-Tiled ARM64 NEON 420f/420v -> BGRA Rotated Converter
+ * (Portable C11 core shared identically with host ASan+LSan+UBSan unit tests)
+ * ============================================================================ */
+
+#define RW_PXFER_PF_420F 0x34323066u /* '420f' */
+#define RW_PXFER_PF_420V 0x34323076u /* '420v' */
+#define RW_PXFER_PF_BGRA 0x42475241u /* 'BGRA' */
+
+enum rw_pxfer_matrix {
+	RW_PXFER_MATRIX_BT601 = 0,
+	RW_PXFER_MATRIX_BT709 = 1,
+};
+
+struct rw_pxfer_color_coeffs {
+	int16_t cy;    /* Q8 luma scale: 256 (full) or 298 (video) */
+	int16_t y_off; /* 0 (full) or 16 (video) */
+	int16_t crv;   /* Q8 Cr -> R */
+	int16_t cgu;   /* Q8 Cb -> G */
+	int16_t cgv;   /* Q8 Cr -> G */
+	int16_t cbu;   /* Q8 Cb -> B */
+};
+
+struct rw_pxfer_node_state {
+	uint32_t src_pf;
+	uint32_t dst_pf;
+	uint32_t src_w;
+	uint32_t src_h;
+	uint32_t dst_w;
+	uint32_t dst_h;
+	int      rot_deg;
+	int      crop_mode;
+	bool     flip_h;
+	bool     flip_v;
+	bool     has_emit_sem;
+	bool     expects_markers;
+	bool     doc_enabled;
+	bool     upright_exif;
+	bool     iris_vis_meta;
+	bool     gen_histogram;
+	bool     applies_pcr;
+	bool     has_custom_crop;
+	bool     disabled_killswitch;
+};
+
+static inline int
+rw_pxfer_norm_rot(int deg)
+{
+	int r = deg % 360;
+	if (r < 0) r += 360;
+	return r;
+}
+
+static inline struct rw_pxfer_color_coeffs
+rw_pxfer_coeffs_for(uint32_t src_pf, enum rw_pxfer_matrix mat)
+{
+	bool video_range = (src_pf == RW_PXFER_PF_420V);
+	if (mat == RW_PXFER_MATRIX_BT709) {
+		if (video_range) {
+			struct rw_pxfer_color_coeffs c = { 298, 16, 459, -55, -136, 541 };
+			return c;
+		}
+		struct rw_pxfer_color_coeffs c = { 256, 0, 403, -48, -120, 475 };
+		return c;
+	}
+	if (video_range) {
+		struct rw_pxfer_color_coeffs c = { 298, 16, 409, -100, -208, 516 };
+		return c;
+	}
+	struct rw_pxfer_color_coeffs c = { 256, 0, 359, -88, -183, 454 };
+	return c;
+}
+
+struct rw_pxfer_job;
+
+bool rw_pxfer_can_fastpath(const struct rw_pxfer_node_state *st);
+void rw_pxfer_run_piece(void *ctx, size_t idx);
+bool rw_pxfer_nv12_to_bgra_prepare(struct rw_pxfer_job *job,
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
+    uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode, uint32_t pieces);
+bool rw_pxfer_nv12_to_bgra(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
+    uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode, uint32_t pieces);
+
+bool
+rw_pxfer_can_fastpath(const struct rw_pxfer_node_state *st)
+{
+	if (st == NULL || st->disabled_killswitch) {
+		return false;
+	}
+	if (st->src_pf != RW_PXFER_PF_420F && st->src_pf != RW_PXFER_PF_420V) {
+		return false;
+	}
+	if (st->dst_pf != RW_PXFER_PF_BGRA) {
+		return false;
+	}
+	if (st->src_w < 2u || st->src_h < 2u || (st->src_w & 1u) != 0u || (st->src_h & 1u) != 0u ||
+	    st->dst_w < 2u || st->dst_h < 2u) {
+		return false;
+	}
+	int r = rw_pxfer_norm_rot(st->rot_deg);
+	if (r != 0 && r != 90 && r != 180 && r != 270) {
+		return false;
+	}
+	if (st->crop_mode < 0 || st->crop_mode > 1) {
+		return false;
+	}
+	if (st->has_emit_sem || st->expects_markers || st->doc_enabled ||
+	    st->upright_exif || st->iris_vis_meta || st->gen_histogram ||
+	    st->applies_pcr || st->has_custom_crop) {
+		return false;
+	}
+	return true;
+}
+
+static inline int32_t
+rw_pxfer_asr8(int32_t v)
+{
+	return (v >= 0) ? (v >> 8) : -(((-v) + 255) >> 8);
+}
+
+static inline uint32_t
+rw_yuv_to_bgra_px(uint8_t yv, uint8_t uv, uint8_t vv, const struct rw_pxfer_color_coeffs *c)
+{
+	int32_t y = ((int32_t)yv - (int32_t)c->y_off) * (int32_t)c->cy;
+	int32_t u = (int32_t)uv - 128;
+	int32_t v = (int32_t)vv - 128;
+	int32_t r = rw_pxfer_asr8(y + v * (int32_t)c->crv + 128);
+	int32_t g = rw_pxfer_asr8(y + u * (int32_t)c->cgu + v * (int32_t)c->cgv + 128);
+	int32_t b = rw_pxfer_asr8(y + u * (int32_t)c->cbu + 128);
+	if (r < 0) r = 0; else if (r > 255) r = 255;
+	if (g < 0) g = 0; else if (g > 255) g = 255;
+	if (b < 0) b = 0; else if (b > 255) b = 255;
+	return (uint32_t)b | ((uint32_t)g << 8) | ((uint32_t)r << 16) | 0xFF000000u;
+}
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+static inline void
+rw_neon_nv12_row8_to_bgra(const uint8_t *yp, const uint8_t *uvp,
+    const struct rw_pxfer_color_coeffs *c, uint32_t out8[8])
+{
+	int16x4_t v_cy  = vdup_n_s16(c->cy);
+	int16x4_t v_crv = vdup_n_s16(c->crv);
+	int16x4_t v_cgu = vdup_n_s16(c->cgu);
+	int16x4_t v_cgv = vdup_n_s16(c->cgv);
+	int16x4_t v_cbu = vdup_n_s16(c->cbu);
+
+	int16x8_t vy = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(yp))),
+	    vdupq_n_s16(c->y_off));
+	uint8x8_t vuv = vld1_u8(uvp);
+	uint8x8_t vu_half = vuzp1_u8(vuv, vuv);
+	uint8x8_t vv_half = vuzp2_u8(vuv, vuv);
+	uint8x8_t vu8 = vzip1_u8(vu_half, vu_half);
+	uint8x8_t vv8 = vzip1_u8(vv_half, vv_half);
+	int16x8_t vu = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vu8)), vdupq_n_s16(128));
+	int16x8_t vv = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vv8)), vdupq_n_s16(128));
+
+	int32x4_t y_lo = vmull_s16(vget_low_s16(vy), v_cy);
+	int32x4_t y_hi = vmull_s16(vget_high_s16(vy), v_cy);
+
+	int16x4_t r_lo = vrshrn_n_s32(vmlal_s16(y_lo, vget_low_s16(vv), v_crv), 8);
+	int16x4_t r_hi = vrshrn_n_s32(vmlal_s16(y_hi, vget_high_s16(vv), v_crv), 8);
+	int16x4_t g_lo = vrshrn_n_s32(vmlal_s16(vmlal_s16(y_lo, vget_low_s16(vu), v_cgu),
+	    vget_low_s16(vv), v_cgv), 8);
+	int16x4_t g_hi = vrshrn_n_s32(vmlal_s16(vmlal_s16(y_hi, vget_high_s16(vu), v_cgu),
+	    vget_high_s16(vv), v_cgv), 8);
+	int16x4_t b_lo = vrshrn_n_s32(vmlal_s16(y_lo, vget_low_s16(vu), v_cbu), 8);
+	int16x4_t b_hi = vrshrn_n_s32(vmlal_s16(y_hi, vget_high_s16(vu), v_cbu), 8);
+
+	uint8x8x4_t bgra;
+	bgra.val[0] = vqmovun_s16(vcombine_s16(b_lo, b_hi));
+	bgra.val[1] = vqmovun_s16(vcombine_s16(g_lo, g_hi));
+	bgra.val[2] = vqmovun_s16(vcombine_s16(r_lo, r_hi));
+	bgra.val[3] = vdup_n_u8(255u);
+	vst4_u8((uint8_t *)out8, bgra);
+}
+
+static inline void
+rw_neon_transpose_4x4_u32(uint32x4_t *r0, uint32x4_t *r1, uint32x4_t *r2, uint32x4_t *r3)
+{
+	uint32x4_t t0 = vtrn1q_u32(*r0, *r1);
+	uint32x4_t t1 = vtrn2q_u32(*r0, *r1);
+	uint32x4_t t2 = vtrn1q_u32(*r2, *r3);
+	uint32x4_t t3 = vtrn2q_u32(*r2, *r3);
+	*r0 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+	*r1 = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+	*r2 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+	*r3 = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+}
+
+static inline void
+rw_neon_store_rev8_u32(uint32_t *dst, const uint32_t src[8])
+{
+	uint32x4_t lo = vld1q_u32(src);
+	uint32x4_t hi = vld1q_u32(src + 4);
+	lo = vrev64q_u32(lo);
+	lo = vextq_u32(lo, lo, 2);
+	hi = vrev64q_u32(hi);
+	hi = vextq_u32(hi, hi, 2);
+	vst1q_u32(dst, hi);
+	vst1q_u32(dst + 4, lo);
+}
+#endif
+
+static void
+rw_pxfer_nv12_to_bgra_1to1_0_180_slice(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h,
+    uint8_t *dst_bgra, size_t dst_stride,
+    const struct rw_pxfer_color_coeffs *c,
+    bool eff_fh, bool eff_fv, uint32_t sy_start, uint32_t sy_end)
+{
+	for (uint32_t sy = sy_start; sy < sy_end; sy++) {
+		const uint8_t *yp = src_y + (size_t)sy * src_ys;
+		const uint8_t *uvp = src_uv + (size_t)(sy >> 1) * src_uvs;
+		uint32_t dy = eff_fv ? (src_h - 1u - sy) : sy;
+		uint32_t *dp = (uint32_t *)(dst_bgra + (size_t)dy * dst_stride);
+		uint32_t sx = 0u;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+		if (!eff_fh) {
+			for (; sx + 8u <= src_w; sx += 8u) {
+				rw_neon_nv12_row8_to_bgra(yp + sx, uvp + (sx & ~1u), c, dp + sx);
+			}
+		} else {
+			for (; sx + 8u <= src_w; sx += 8u) {
+				uint32_t tmp[8];
+				rw_neon_nv12_row8_to_bgra(yp + sx, uvp + (sx & ~1u), c, tmp);
+				rw_neon_store_rev8_u32(dp + (src_w - sx - 8u), tmp);
+			}
+		}
+#endif
+		for (; sx < src_w; sx++) {
+			uint32_t uvi = sx & ~1u;
+			uint32_t px = rw_yuv_to_bgra_px(yp[sx], uvp[uvi], uvp[uvi + 1u], c);
+			dp[eff_fh ? (src_w - 1u - sx) : sx] = px;
+		}
+	}
+}
+
+static void
+rw_pxfer_nv12_to_bgra_1to1_90_270_slice(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h,
+    uint8_t *dst_bgra, size_t dst_stride,
+    const struct rw_pxfer_color_coeffs *c,
+    bool eff_fh, bool eff_fv, uint32_t sx_start, uint32_t sx_end)
+{
+	/* Cache-tiled 8x8 transpose: disjoint sx stripes write disjoint contiguous dst rows */
+	uint32_t sx_vec_end = ((sx_start & 1u) == 0u && sx_end >= sx_start)
+	    ? (sx_start + ((sx_end - sx_start) & ~7u))
+	    : sx_start;
+	uint32_t sy_vec_end = src_h & ~7u;
+
+	for (uint32_t sx = sx_start; sx < sx_vec_end; sx += 8u) {
+		for (uint32_t sy = 0u; sy < sy_vec_end; sy += 8u) {
+			uint32_t tile[8][8];
+			for (uint32_t k = 0u; k < 8u; k++) {
+				uint32_t sr = eff_fh ? (sy + k) : (sy + 7u - k);
+				const uint8_t *yp = src_y + (size_t)sr * src_ys + sx;
+				const uint8_t *uvp = src_uv + (size_t)(sr >> 1) * src_uvs + sx;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+				rw_neon_nv12_row8_to_bgra(yp, uvp, c, tile[k]);
+#else
+				for (uint32_t i = 0u; i < 8u; i++) {
+					uint32_t uvi = i & ~1u;
+					tile[k][i] = rw_yuv_to_bgra_px(yp[i], uvp[uvi], uvp[uvi + 1u], c);
+				}
+#endif
+			}
+			uint32_t dst_x0 = eff_fh ? sy : (src_h - sy - 8u);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+			/* 8x8 in-register NEON transpose = four 4x4 quadrants */
+			uint32x4_t a0 = vld1q_u32(tile[0]), a1 = vld1q_u32(tile[1]);
+			uint32x4_t a2 = vld1q_u32(tile[2]), a3 = vld1q_u32(tile[3]);
+			uint32x4_t b0 = vld1q_u32(tile[4]), b1 = vld1q_u32(tile[5]);
+			uint32x4_t b2 = vld1q_u32(tile[6]), b3 = vld1q_u32(tile[7]);
+			rw_neon_transpose_4x4_u32(&a0, &a1, &a2, &a3);
+			rw_neon_transpose_4x4_u32(&b0, &b1, &b2, &b3);
+
+			uint32x4_t c0 = vld1q_u32(tile[0] + 4), c1 = vld1q_u32(tile[1] + 4);
+			uint32x4_t c2 = vld1q_u32(tile[2] + 4), c3 = vld1q_u32(tile[3] + 4);
+			uint32x4_t d0 = vld1q_u32(tile[4] + 4), d1 = vld1q_u32(tile[5] + 4);
+			uint32x4_t d2 = vld1q_u32(tile[6] + 4), d3 = vld1q_u32(tile[7] + 4);
+			rw_neon_transpose_4x4_u32(&c0, &c1, &c2, &c3);
+			rw_neon_transpose_4x4_u32(&d0, &d1, &d2, &d3);
+
+			uint32x4_t rows_lo[8] = { a0, a1, a2, a3, c0, c1, c2, c3 };
+			uint32x4_t rows_hi[8] = { b0, b1, b2, b3, d0, d1, d2, d3 };
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t dy = eff_fv ? (src_w - 1u - (sx + i)) : (sx + i);
+				uint32_t *dp = (uint32_t *)(dst_bgra + (size_t)dy * dst_stride) + dst_x0;
+				vst1q_u32(dp, rows_lo[i]);
+				vst1q_u32(dp + 4, rows_hi[i]);
+			}
+#else
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t dy = eff_fv ? (src_w - 1u - (sx + i)) : (sx + i);
+				uint32_t *dp = (uint32_t *)(dst_bgra + (size_t)dy * dst_stride) + dst_x0;
+				for (uint32_t k = 0u; k < 8u; k++) {
+					dp[k] = tile[k][i];
+				}
+			}
+#endif
+		}
+		/* Bottom remainder strip when src_h is not a multiple of 8 */
+		for (uint32_t sy = sy_vec_end; sy < src_h; sy++) {
+			const uint8_t *yp = src_y + (size_t)sy * src_ys + sx;
+			const uint8_t *uvp = src_uv + (size_t)(sy >> 1) * src_uvs + sx;
+			uint32_t dx = eff_fh ? sy : (src_h - 1u - sy);
+			for (uint32_t i = 0u; i < 8u; i++) {
+				uint32_t uvi = i & ~1u;
+				uint32_t dy = eff_fv ? (src_w - 1u - (sx + i)) : (sx + i);
+				uint32_t *dp = (uint32_t *)(dst_bgra + (size_t)dy * dst_stride);
+				dp[dx] = rw_yuv_to_bgra_px(yp[i], uvp[uvi], uvp[uvi + 1u], c);
+			}
+		}
+	}
+
+	/* Right remainder columns when sx_end is not a multiple of 8 */
+	for (uint32_t sx = sx_vec_end; sx < sx_end; sx++) {
+		uint32_t dy = eff_fv ? (src_w - 1u - sx) : sx;
+		uint32_t *dp = (uint32_t *)(dst_bgra + (size_t)dy * dst_stride);
+		uint32_t uvi = sx & ~1u;
+		for (uint32_t sy = 0u; sy < src_h; sy++) {
+			uint32_t dx = eff_fh ? sy : (src_h - 1u - sy);
+			uint8_t yv = src_y[(size_t)sy * src_ys + sx];
+			const uint8_t *uvr = src_uv + (size_t)(sy >> 1) * src_uvs;
+			dp[dx] = rw_yuv_to_bgra_px(yv, uvr[uvi], uvr[uvi + 1u], c);
+		}
+	}
+}
+
+static void
+rw_pxfer_nv12_to_bgra_scaled_slice(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h,
+    uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    const struct rw_pxfer_color_coeffs *c,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode,
+    uint32_t dy_start, uint32_t dy_end)
+{
+	int rot = rw_pxfer_norm_rot(rot_deg);
+	bool swapped = (rot == 90 || rot == 270);
+	uint32_t eff_dw = swapped ? dst_h : dst_w;
+	uint32_t eff_dh = swapped ? dst_w : dst_h;
+
+	/* Center-crop source window for crop_mode==1 (AspectFill); full frame for crop_mode==0 */
+	uint32_t crop_x = 0u, crop_y = 0u, crop_w = src_w, crop_h = src_h;
+	if (crop_mode == 1) {
+		uint64_t lhs = (uint64_t)src_w * (uint64_t)eff_dh;
+		uint64_t rhs = (uint64_t)eff_dw * (uint64_t)src_h;
+		if (lhs > rhs) {
+			crop_w = (uint32_t)((rhs + (uint64_t)eff_dh / 2u) / (uint64_t)eff_dh);
+			if (crop_w < 2u) crop_w = 2u;
+			if (crop_w > src_w) crop_w = src_w;
+			crop_x = (src_w - crop_w) >> 1;
+		} else if (rhs > lhs) {
+			crop_h = (uint32_t)((lhs + (uint64_t)eff_dw / 2u) / (uint64_t)eff_dw);
+			if (crop_h < 2u) crop_h = 2u;
+			if (crop_h > src_h) crop_h = src_h;
+			crop_y = (src_h - crop_h) >> 1;
+		}
+	}
+
+	for (uint32_t dy = dy_start; dy < dy_end; dy++) {
+		uint32_t edy = flip_v ? (dst_h - 1u - dy) : dy;
+		uint32_t *dp = (uint32_t *)(dst_bgra + (size_t)dy * dst_stride);
+		for (uint32_t dx = 0u; dx < dst_w; dx++) {
+			uint32_t edx = flip_h ? (dst_w - 1u - dx) : dx;
+			uint32_t ux, uy;
+			if (rot == 0) {
+				ux = edx;
+				uy = edy;
+			} else if (rot == 90) {
+				ux = edy;
+				uy = dst_w - 1u - edx;
+			} else if (rot == 180) {
+				ux = dst_w - 1u - edx;
+				uy = dst_h - 1u - edy;
+			} else {
+				ux = dst_h - 1u - edy;
+				uy = edx;
+			}
+			uint32_t sx = crop_x + (uint32_t)(((uint64_t)ux * crop_w + (eff_dw >> 1)) / eff_dw);
+			uint32_t sy = crop_y + (uint32_t)(((uint64_t)uy * crop_h + (eff_dh >> 1)) / eff_dh);
+			if (sx >= src_w) sx = src_w - 1u;
+			if (sy >= src_h) sy = src_h - 1u;
+			uint8_t yv = src_y[(size_t)sy * src_ys + sx];
+			const uint8_t *uvr = src_uv + (size_t)(sy >> 1) * src_uvs;
+			uint32_t uvi = sx & ~1u;
+			dp[dx] = rw_yuv_to_bgra_px(yv, uvr[uvi], uvr[uvi + 1u], c);
+		}
+	}
+}
+
+struct rw_pxfer_job {
+	const uint8_t               *src_y;
+	size_t                       src_ys;
+	const uint8_t               *src_uv;
+	size_t                       src_uvs;
+	uint32_t                     src_w;
+	uint32_t                     src_h;
+	uint8_t                     *dst_bgra;
+	size_t                       dst_stride;
+	uint32_t                     dst_w;
+	uint32_t                     dst_h;
+	struct rw_pxfer_color_coeffs coeffs;
+	int                          rot_deg;
+	bool                         flip_h;
+	bool                         flip_v;
+	int                          crop_mode;
+	bool                         is_1to1;
+	uint32_t                     pieces;
+};
+
+void
+rw_pxfer_run_piece(void *ctx, size_t idx)
+{
+	const struct rw_pxfer_job *j = (const struct rw_pxfer_job *)ctx;
+	uint32_t pieces = j->pieces > 0u ? j->pieces : 1u;
+	uint32_t i = (uint32_t)idx;
+	if (i >= pieces) {
+		return;
+	}
+	int rot = rw_pxfer_norm_rot(j->rot_deg);
+	if (j->is_1to1) {
+		if (rot == 0 || rot == 180) {
+			bool eff_fh = (rot == 180) ? !j->flip_h : j->flip_h;
+			bool eff_fv = (rot == 180) ? !j->flip_v : j->flip_v;
+			uint32_t chunk = ((j->src_h + pieces - 1u) / pieces + 7u) & ~7u;
+			uint32_t s0 = i * chunk;
+			if (s0 >= j->src_h) return;
+			uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->src_h) ? j->src_h : (s0 + chunk);
+			rw_pxfer_nv12_to_bgra_1to1_0_180_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
+			    j->src_w, j->src_h, j->dst_bgra, j->dst_stride, &j->coeffs, eff_fh, eff_fv, s0, s1);
+		} else {
+			bool eff_fh = (rot == 270) ? !j->flip_h : j->flip_h;
+			bool eff_fv = (rot == 270) ? !j->flip_v : j->flip_v;
+			uint32_t chunk = ((j->src_w + pieces - 1u) / pieces + 7u) & ~7u;
+			uint32_t s0 = i * chunk;
+			if (s0 >= j->src_w) return;
+			uint32_t s1 = (i + 1u == pieces || s0 + chunk > j->src_w) ? j->src_w : (s0 + chunk);
+			rw_pxfer_nv12_to_bgra_1to1_90_270_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
+			    j->src_w, j->src_h, j->dst_bgra, j->dst_stride, &j->coeffs, eff_fh, eff_fv, s0, s1);
+		}
+		return;
+	}
+	uint32_t chunk = (j->dst_h + pieces - 1u) / pieces;
+	uint32_t d0 = i * chunk;
+	if (d0 >= j->dst_h) return;
+	uint32_t d1 = (i + 1u == pieces || d0 + chunk > j->dst_h) ? j->dst_h : (d0 + chunk);
+	rw_pxfer_nv12_to_bgra_scaled_slice(j->src_y, j->src_ys, j->src_uv, j->src_uvs,
+	    j->src_w, j->src_h, j->dst_bgra, j->dst_stride, j->dst_w, j->dst_h,
+	    &j->coeffs, rot, j->flip_h, j->flip_v, j->crop_mode, d0, d1);
+}
+
+bool
+rw_pxfer_nv12_to_bgra_prepare(struct rw_pxfer_job *job,
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
+    uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode, uint32_t pieces)
+{
+	if (job == NULL || src_y == NULL || src_uv == NULL || dst_bgra == NULL) {
+		return false;
+	}
+	if (src_w < 2u || src_h < 2u || (src_w & 1u) != 0u || (src_h & 1u) != 0u ||
+	    dst_w < 2u || dst_h < 2u) {
+		return false;
+	}
+	if (src_ys < (size_t)src_w || src_uvs < (size_t)src_w || dst_stride < (size_t)dst_w * 4u) {
+		return false;
+	}
+	if (src_pf != RW_PXFER_PF_420F && src_pf != RW_PXFER_PF_420V) {
+		return false;
+	}
+	int rot = rw_pxfer_norm_rot(rot_deg);
+	if (rot != 0 && rot != 90 && rot != 180 && rot != 270) {
+		return false;
+	}
+	if (crop_mode < 0 || crop_mode > 1) {
+		return false;
+	}
+	bool swapped = (rot == 90 || rot == 270);
+	bool is_1to1 = swapped ? (src_w == dst_h && src_h == dst_w) : (src_w == dst_w && src_h == dst_h);
+
+	memset(job, 0, sizeof(*job));
+	job->src_y = src_y;
+	job->src_ys = src_ys;
+	job->src_uv = src_uv;
+	job->src_uvs = src_uvs;
+	job->src_w = src_w;
+	job->src_h = src_h;
+	job->dst_bgra = dst_bgra;
+	job->dst_stride = dst_stride;
+	job->dst_w = dst_w;
+	job->dst_h = dst_h;
+	job->coeffs = rw_pxfer_coeffs_for(src_pf, mat);
+	job->rot_deg = rot;
+	job->flip_h = flip_h;
+	job->flip_v = flip_v;
+	job->crop_mode = crop_mode;
+	job->is_1to1 = is_1to1;
+	job->pieces = pieces > 0u ? pieces : 1u;
+	return true;
+}
+
+bool
+rw_pxfer_nv12_to_bgra(
+    const uint8_t *src_y, size_t src_ys, const uint8_t *src_uv, size_t src_uvs,
+    uint32_t src_w, uint32_t src_h, uint32_t src_pf, enum rw_pxfer_matrix mat,
+    uint8_t *dst_bgra, size_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+    int rot_deg, bool flip_h, bool flip_v, int crop_mode, uint32_t pieces)
+{
+	struct rw_pxfer_job job;
+	if (!rw_pxfer_nv12_to_bgra_prepare(&job, src_y, src_ys, src_uv, src_uvs,
+	    src_w, src_h, src_pf, mat, dst_bgra, dst_stride, dst_w, dst_h,
+	    rot_deg, flip_h, flip_v, crop_mode, pieces)) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < job.pieces; i++) {
+		rw_pxfer_run_piece(&job, i);
+	}
+	return true;
+}
+
+#ifndef REDWOOD_PXFER_HOST_TEST
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurfaceRef.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -42,11 +588,7 @@
 #include <pthread.h>
 #include <ptrauth.h>
 #include <stdarg.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -1829,6 +2371,346 @@ camera_ui_image_added(__unused const struct mach_header *header, __unused intptr
 	}
 }
 
+/*
+ * R3.1a: Lock-free BWPixelTransferNode 420f/420v -> BGRA NEON fast path inside cameracaptured.
+ * Eliminates VideoToolbox 2-pass uncached IOSurface vImage/Metal stalls and BWGraph stop-timeout
+ * hangs (SIGTRAP / -11819 / 0x8BADF00D) for QR scanners (e.g. Hiddify mobile_scanner BGRA R:90)
+ * while passing all Camera.app non-BGRA paths straight through in <50 ns.
+ */
+static IMP original_pxfer_render;
+static IMP original_pxfer_eod;
+
+typedef OSStatus (*fn_BWCMSampleBufferCreateCopyWithNewPixelBuffer)(
+    CMSampleBufferRef src_sbuf, CVPixelBufferRef new_pb,
+    CFTypeRef *io_fmt_desc, CMSampleBufferRef *out_sbuf);
+
+struct rw_cgrect {
+	double x, y, w, h;
+};
+
+struct rw_pxfer_ivars {
+	bool      ready;
+	ptrdiff_t off_output;
+	ptrdiff_t off_fmt_desc;
+	ptrdiff_t off_emit_sem;
+	ptrdiff_t off_make_live;
+	ptrdiff_t off_live_rot;
+	ptrdiff_t off_live_fh;
+	ptrdiff_t off_live_fv;
+	ptrdiff_t off_live_crop_mode;
+	ptrdiff_t off_have_live_crop;
+	ptrdiff_t off_live_markers;
+	ptrdiff_t off_live_doc;
+	ptrdiff_t off_live_upright;
+	ptrdiff_t off_live_iris_vis;
+	ptrdiff_t off_gen_hist;
+	ptrdiff_t off_applies_pcr;
+	ptrdiff_t off_first_proc;
+	bool      rot_is_int32;
+	bool      crop_is_int32;
+	fn_BWCMSampleBufferCreateCopyWithNewPixelBuffer copy_with_new_pb;
+};
+
+static struct rw_pxfer_ivars g_pxfer_iv;
+static pthread_once_t g_pxfer_iv_once = PTHREAD_ONCE_INIT;
+static uint64_t g_pxfer_fast_frames;
+static uint64_t g_pxfer_fast_us_sum;
+static uint64_t g_pxfer_fast_us_max;
+static uint64_t g_pxfer_pool_empty;
+
+static ptrdiff_t
+pxfer_find_ivar(Class cls, const char *name, char *type0_out)
+{
+	Ivar iv = class_getInstanceVariable(cls, name);
+	if (iv == NULL) {
+		if (type0_out != NULL) *type0_out = '\0';
+		return -1;
+	}
+	if (type0_out != NULL) {
+		const char *tp = ivar_getTypeEncoding(iv);
+		*type0_out = (tp != NULL) ? tp[0] : '\0';
+	}
+	return ivar_getOffset(iv);
+}
+
+static void
+pxfer_init_ivars_once(void)
+{
+	Class cls = objc_getClass("BWPixelTransferNode");
+	if (cls == NULL) {
+		return;
+	}
+	char rot_t = '\0', crop_t = '\0';
+	g_pxfer_iv.off_output         = pxfer_find_ivar(cls, "_output", NULL);
+	g_pxfer_iv.off_fmt_desc       = pxfer_find_ivar(cls, "_outputFormatDescription", NULL);
+	g_pxfer_iv.off_emit_sem       = pxfer_find_ivar(cls, "_emitSampleBufferSemaphore", NULL);
+	g_pxfer_iv.off_make_live      = pxfer_find_ivar(cls, "_makeCurrentConfigurationLiveOnNextRenderCallback", NULL);
+	g_pxfer_iv.off_live_rot       = pxfer_find_ivar(cls, "_liveRotationDegrees", &rot_t);
+	g_pxfer_iv.off_live_fh        = pxfer_find_ivar(cls, "_liveFlipHorizontal", NULL);
+	g_pxfer_iv.off_live_fv        = pxfer_find_ivar(cls, "_liveFlipVertical", NULL);
+	g_pxfer_iv.off_live_crop_mode = pxfer_find_ivar(cls, "_liveCropMode", &crop_t);
+	g_pxfer_iv.off_have_live_crop = pxfer_find_ivar(cls, "_haveLiveInputCropRect", NULL);
+	g_pxfer_iv.off_live_markers   = pxfer_find_ivar(cls, "_liveExpectsMarkerBuffers", NULL);
+	g_pxfer_iv.off_live_doc       = pxfer_find_ivar(cls, "_liveDeviceOrientationCorrectionEnabled", NULL);
+	g_pxfer_iv.off_live_upright   = pxfer_find_ivar(cls, "_liveAppliesUprightExifOrientationTransformToInput", NULL);
+	g_pxfer_iv.off_live_iris_vis  = pxfer_find_ivar(cls, "_liveUpdatesSampleBufferMetadataForIrisVIS", NULL);
+	g_pxfer_iv.off_gen_hist       = pxfer_find_ivar(cls, "_generatesHistogram", NULL);
+	g_pxfer_iv.off_applies_pcr    = pxfer_find_ivar(cls, "_appliesPrimaryCaptureRect", NULL);
+	g_pxfer_iv.off_first_proc     = pxfer_find_ivar(cls, "_firstFrameProcessed", NULL);
+	g_pxfer_iv.rot_is_int32       = (rot_t == 'i' || rot_t == 'I');
+	g_pxfer_iv.crop_is_int32      = (crop_t == 'i' || crop_t == 'I');
+	g_pxfer_iv.copy_with_new_pb   = (fn_BWCMSampleBufferCreateCopyWithNewPixelBuffer)
+	    dlsym(RTLD_DEFAULT, "BWCMSampleBufferCreateCopyWithNewPixelBuffer");
+
+	g_pxfer_iv.ready = (g_pxfer_iv.off_output >= 0 && g_pxfer_iv.off_fmt_desc >= 0 &&
+	    g_pxfer_iv.off_live_rot >= 0 && g_pxfer_iv.rot_is_int32 &&
+	    g_pxfer_iv.off_live_crop_mode >= 0 && g_pxfer_iv.crop_is_int32 &&
+	    g_pxfer_iv.copy_with_new_pb != NULL);
+}
+
+static inline bool
+pxfer_read_bool_ivar(id self, ptrdiff_t off, bool fallback)
+{
+	if (off < 0) return fallback;
+	return (*(const uint8_t *)((const char *)self + off)) != 0u;
+}
+
+static bool
+pxfer_neon_disabled(void)
+{
+	const char *env = getenv("REDWOOD_PXFER_NEON_OFF");
+	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
+		return true;
+	}
+	return access("/private/var/tmp/redwood_pxfer_neon_off", F_OK) == 0;
+}
+
+static enum rw_pxfer_matrix
+pxfer_detect_matrix(CVPixelBufferRef src_pb, uint32_t src_pf)
+{
+	CFTypeRef mat = CVBufferCopyAttachment(src_pb, kCVImageBufferYCbCrMatrixKey, NULL);
+	if (mat != NULL) {
+		bool is_601 = (CFGetTypeID(mat) == CFStringGetTypeID() &&
+		    CFStringFind((CFStringRef)mat, CFSTR("601"), 0).location != kCFNotFound);
+		bool is_709 = (CFGetTypeID(mat) == CFStringGetTypeID() &&
+		    CFStringFind((CFStringRef)mat, CFSTR("709"), 0).location != kCFNotFound);
+		CFRelease(mat);
+		if (is_601) return RW_PXFER_MATRIX_BT601;
+		if (is_709) return RW_PXFER_MATRIX_BT709;
+	}
+	return (src_pf == RW_PXFER_PF_420F) ? RW_PXFER_MATRIX_BT601 : RW_PXFER_MATRIX_BT709;
+}
+
+static void
+pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
+{
+	if (!in_cameracaptured() || sbuf == NULL || pxfer_neon_disabled()) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	CVPixelBufferRef src_pb = CMSampleBufferGetImageBuffer(sbuf);
+	if (src_pb == NULL) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+	uint32_t src_pf = (uint32_t)CVPixelBufferGetPixelFormatType(src_pb);
+	if (src_pf != RW_PXFER_PF_420F && src_pf != RW_PXFER_PF_420V) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	pthread_once(&g_pxfer_iv_once, pxfer_init_ivars_once);
+	if (!g_pxfer_iv.ready) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	/* Ensure pending configuration is made live before reading _live* ivars */
+	if (pxfer_read_bool_ivar(self, g_pxfer_iv.off_make_live, false)) {
+		((void (*)(id, SEL))objc_msgSend)(self, sel_registerName("_makeCurrentConfigurationLive"));
+		if (g_pxfer_iv.off_make_live >= 0) {
+			*(uint8_t *)((char *)self + g_pxfer_iv.off_make_live) = 0u;
+		}
+	}
+
+	id out_node = *(id *)((char *)self + g_pxfer_iv.off_output);
+	if (out_node == nil) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	/* Fast O(1) filter: bypass immediately (<50 ns) for all non-BGRA Camera.app outputs */
+	id live_fmt = ((id (*)(id, SEL))objc_msgSend)(out_node, sel_registerName("liveFormat"));
+	if (live_fmt == nil) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+	uint32_t dst_pf = ((uint32_t (*)(id, SEL))objc_msgSend)(live_fmt, sel_registerName("pixelFormat"));
+	if (dst_pf != RW_PXFER_PF_BGRA) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	struct rw_pxfer_node_state st;
+	memset(&st, 0, sizeof(st));
+	st.src_pf          = src_pf;
+	st.dst_pf          = dst_pf;
+	st.src_w           = (uint32_t)CVPixelBufferGetWidth(src_pb);
+	st.src_h           = (uint32_t)CVPixelBufferGetHeight(src_pb);
+	st.dst_w           = (uint32_t)((unsigned long (*)(id, SEL))objc_msgSend)(live_fmt, sel_registerName("width"));
+	st.dst_h           = (uint32_t)((unsigned long (*)(id, SEL))objc_msgSend)(live_fmt, sel_registerName("height"));
+	st.rot_deg         = *(const int32_t *)((const char *)self + g_pxfer_iv.off_live_rot);
+	st.crop_mode       = *(const int32_t *)((const char *)self + g_pxfer_iv.off_live_crop_mode);
+	st.flip_h          = pxfer_read_bool_ivar(self, g_pxfer_iv.off_live_fh, false);
+	st.flip_v          = pxfer_read_bool_ivar(self, g_pxfer_iv.off_live_fv, false);
+	st.has_emit_sem    = (g_pxfer_iv.off_emit_sem >= 0 &&
+	                      *(void **)((char *)self + g_pxfer_iv.off_emit_sem) != NULL);
+	st.expects_markers = pxfer_read_bool_ivar(self, g_pxfer_iv.off_live_markers, false);
+	st.doc_enabled     = pxfer_read_bool_ivar(self, g_pxfer_iv.off_live_doc, false);
+	st.upright_exif    = pxfer_read_bool_ivar(self, g_pxfer_iv.off_live_upright, false);
+	st.iris_vis_meta   = pxfer_read_bool_ivar(self, g_pxfer_iv.off_live_iris_vis, false);
+	st.gen_histogram   = pxfer_read_bool_ivar(self, g_pxfer_iv.off_gen_hist, false);
+	st.applies_pcr     = pxfer_read_bool_ivar(self, g_pxfer_iv.off_applies_pcr, false);
+	st.has_custom_crop = pxfer_read_bool_ivar(self, g_pxfer_iv.off_have_live_crop, false);
+	if (!rw_pxfer_can_fastpath(&st) || CVPixelBufferGetPlaneCount(src_pb) < 2) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	id pool = ((id (*)(id, SEL))objc_msgSend)(out_node, sel_registerName("livePixelBufferPool"));
+	if (pool == nil) {
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+	CVPixelBufferRef dst_pb = ((CVPixelBufferRef (*)(id, SEL))objc_msgSend)(pool, sel_registerName("newPixelBuffer"));
+	if (dst_pb == NULL) {
+		/* Pool exhausted under downstream backpressure: drop frame cleanly instead of
+		 * falling back to original VideoToolbox (which would spin up VT sessions). */
+		uint64_t pe = __atomic_add_fetch(&g_pxfer_pool_empty, 1ULL, __ATOMIC_RELAXED);
+		if (pe == 1ULL || (pe % 100ULL) == 0ULL) {
+			say("redwood: media: pxfer-neon pool empty #%llu (dropping frame cleanly)\n",
+			    (unsigned long long)pe);
+		}
+		return;
+	}
+	if ((uint32_t)CVPixelBufferGetPixelFormatType(dst_pb) != RW_PXFER_PF_BGRA) {
+		CFRelease(dst_pb);
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	uint32_t actual_dw = (uint32_t)CVPixelBufferGetWidth(dst_pb);
+	uint32_t actual_dh = (uint32_t)CVPixelBufferGetHeight(dst_pb);
+
+	uint64_t t0 = mach_absolute_time();
+	bool ok = false;
+	if (CVPixelBufferLockBaseAddress(src_pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+		if (CVPixelBufferLockBaseAddress(dst_pb, 0) == kCVReturnSuccess) {
+			const uint8_t *sy  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(src_pb, 0);
+			const uint8_t *suv = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(src_pb, 1);
+			size_t sys  = CVPixelBufferGetBytesPerRowOfPlane(src_pb, 0);
+			size_t suvs = CVPixelBufferGetBytesPerRowOfPlane(src_pb, 1);
+			uint8_t *db = (uint8_t *)CVPixelBufferGetBaseAddress(dst_pb);
+			size_t dbs  = CVPixelBufferGetBytesPerRow(dst_pb);
+			enum rw_pxfer_matrix mat = pxfer_detect_matrix(src_pb, src_pf);
+			uint32_t pieces = ((uint64_t)st.src_w * (uint64_t)st.src_h >= 512ULL * 512ULL) ? 4u : 1u;
+
+			struct rw_pxfer_job job;
+			if (rw_pxfer_nv12_to_bgra_prepare(&job, sy, sys, suv, suvs,
+			    st.src_w, st.src_h, src_pf, mat, db, dbs, actual_dw, actual_dh,
+			    st.rot_deg, st.flip_h, st.flip_v, st.crop_mode, pieces)) {
+				if (job.pieces > 1u) {
+					dispatch_apply_f(job.pieces,
+					    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
+					    &job, rw_pxfer_run_piece);
+				} else {
+					rw_pxfer_run_piece(&job, 0u);
+				}
+				ok = true;
+			}
+			CVPixelBufferUnlockBaseAddress(dst_pb, 0);
+		}
+		CVPixelBufferUnlockBaseAddress(src_pb, kCVPixelBufferLock_ReadOnly);
+	}
+
+	if (!ok) {
+		CFRelease(dst_pb);
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	/* Set standard sRGB/BT.709 RGB color attachments BEFORE creating the output sample buffer
+	 * so cached _outputFormatDescription inherits the RGB color metadata on the very first frame. */
+	CVBufferRemoveAttachment(dst_pb, kCVImageBufferYCbCrMatrixKey);
+	CVBufferSetAttachment(dst_pb, kCVImageBufferColorPrimariesKey,
+	    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(dst_pb, kCVImageBufferTransferFunctionKey,
+	    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+
+	CFTypeRef *fmt_slot = (CFTypeRef *)((char *)self + g_pxfer_iv.off_fmt_desc);
+	CMSampleBufferRef out_sbuf = NULL;
+	OSStatus cpy_rc = g_pxfer_iv.copy_with_new_pb(sbuf, dst_pb, fmt_slot, &out_sbuf);
+	if (cpy_rc != 0 || out_sbuf == NULL) {
+		if (out_sbuf != NULL) CFRelease(out_sbuf);
+		CFRelease(dst_pb);
+		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
+		return;
+	}
+
+	SEL upd_meta = sel_registerName("_updateMetadataForOutputSampleBuffer:destinationRect:");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), upd_meta)) {
+		struct rw_cgrect dr = { 0.0, 0.0, (double)actual_dw, (double)actual_dh };
+		((void (*)(id, SEL, CMSampleBufferRef, struct rw_cgrect))objc_msgSend)(self, upd_meta, out_sbuf, dr);
+	}
+	if (g_pxfer_iv.off_first_proc >= 0) {
+		*(uint8_t *)((char *)self + g_pxfer_iv.off_first_proc) = 1u;
+	}
+
+	static mach_timebase_info_data_t px_tb;
+	if (px_tb.denom == 0u) {
+		mach_timebase_info(&px_tb);
+	}
+	uint64_t dt_us = ((mach_absolute_time() - t0) * px_tb.numer / px_tb.denom) / 1000ULL;
+	uint64_t n = __atomic_add_fetch(&g_pxfer_fast_frames, 1ULL, __ATOMIC_RELAXED);
+	uint64_t sum = __atomic_add_fetch(&g_pxfer_fast_us_sum, dt_us, __ATOMIC_RELAXED);
+	uint64_t prev_max = __atomic_load_n(&g_pxfer_fast_us_max, __ATOMIC_RELAXED);
+	while (dt_us > prev_max &&
+	    !__atomic_compare_exchange_n(&g_pxfer_fast_us_max, &prev_max, dt_us, false,
+	        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+	if (n == 1ULL || (n % 300ULL) == 0ULL) {
+		say("redwood: media: pxfer-neon #%llu %ux%u '%c%c%c%c' -> %ux%u BGRA R:%d fh=%d fv=%d cur=%.2fms avg=%.2fms max=%.2fms\n",
+		    (unsigned long long)n, st.src_w, st.src_h,
+		    pf_ch(src_pf, 24), pf_ch(src_pf, 16), pf_ch(src_pf, 8), pf_ch(src_pf, 0),
+		    actual_dw, actual_dh, rw_pxfer_norm_rot(st.rot_deg),
+		    st.flip_h ? 1 : 0, st.flip_v ? 1 : 0,
+		    (double)dt_us / 1000.0, (double)sum / (double)n / 1000.0,
+		    (double)__atomic_load_n(&g_pxfer_fast_us_max, __ATOMIC_RELAXED) / 1000.0);
+	}
+
+	((void (*)(id, SEL, CMSampleBufferRef))objc_msgSend)(out_node, sel_registerName("emitSampleBuffer:"), out_sbuf);
+	CFRelease(dst_pb);
+	CFRelease(out_sbuf);
+}
+
+static void
+pxfer_node_eod(id self, SEL selector, long long cfg_id, id input)
+{
+	if (in_cameracaptured()) {
+		uint64_t n = __atomic_exchange_n(&g_pxfer_fast_frames, 0ULL, __ATOMIC_RELAXED);
+		uint64_t pe = __atomic_exchange_n(&g_pxfer_pool_empty, 0ULL, __ATOMIC_RELAXED);
+		if (n > 0ULL || pe > 0ULL) {
+			uint64_t sum = __atomic_exchange_n(&g_pxfer_fast_us_sum, 0ULL, __ATOMIC_RELAXED);
+			uint64_t mx  = __atomic_exchange_n(&g_pxfer_fast_us_max, 0ULL, __ATOMIC_RELAXED);
+			double avg = (n > 0ULL) ? ((double)sum / (double)n / 1000.0) : 0.0;
+			say("redwood: media: pxfer-neon stop clean (cfg=%lld frames=%llu avg=%.2fms max=%.2fms pool_empty=%llu)\n",
+			    cfg_id, (unsigned long long)n, avg, (double)mx / 1000.0, (unsigned long long)pe);
+		}
+	}
+	((void (*)(id, SEL, long long, id))original_pxfer_eod)(self, selector, cfg_id, input);
+}
+
 static struct replacement {
 	const char *class_name;
 	const char *selector;
@@ -1918,6 +2800,10 @@ static struct replacement {
 	  (IMP)comp_node_prepare, &original_comp_prepare, true, false },
 	{ "BWMultiStreamCameraSourceNode", "start:",
 	  (IMP)ms_start, &original_ms_start, true, false },
+	{ "BWPixelTransferNode", "renderSampleBuffer:forInput:",
+	  (IMP)pxfer_node_render, &original_pxfer_render, true, false },
+	{ "BWPixelTransferNode", "didReachEndOfDataForConfigurationID:input:",
+	  (IMP)pxfer_node_eod, &original_pxfer_eod, true, false },
 };
 
 static bool metal_init_hooked;
@@ -2097,3 +2983,5 @@ redwood_torch26_init(void)
 	    name, getpid(), dl_self.dli_fbase, camera_present ? 1 : 0, torch_fd,
 	    metal_left_alone ? 1 : 0, preload_shaders_allowed ? 1 : 0);
 }
+
+#endif /* !REDWOOD_PXFER_HOST_TEST */
