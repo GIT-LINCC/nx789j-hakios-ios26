@@ -2414,16 +2414,24 @@ struct mpss_gl_ctx {
 	struct {
 		uint32_t id, size;
 		bool     there, in_use;
+		uint64_t in_use_ms;
 	} their_intents[64];
 	struct {
 		uint32_t size, fill;
+		uint64_t frag_start_ms;
 		uint8_t *data;
 	} our_intents[20];
 	uint32_t our_intent_cnt;
 	struct mpss_gl_pkt *rx_head, *rx_tail;
+	uint32_t rx_qlen;
+	uint32_t rx_qdrop_cnt;
+	uint32_t partial_reap_cnt;
+	uint32_t ch_reconnects;
+	uint32_t smem_corrupt_cnt;
 	uint32_t tx_cnt, rx_cnt;
 	uint64_t last_intent_req_ms;
 	uint32_t last_intent_req_sz;
+	uint32_t intent_req_streak;
 };
 
 struct mpss_qrtr_hdr {
@@ -2484,7 +2492,8 @@ gl_rx_waiting(const struct mpss_gl_ctx *g)
 	uint32_t head = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_THEIR_HEAD);
 	uint32_t tail = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_THEIR_TAIL);
 
-	if (head >= g->rx_sz || tail >= g->rx_sz) {
+	dsb_sy();
+	if (g->rx_sz == 0U || head >= g->rx_sz || tail >= g->rx_sz) {
 		return 0;
 	}
 	return head >= tail ? (head - tail) : (g->rx_sz - tail + head);
@@ -2506,7 +2515,10 @@ gl_rx_advance(struct mpss_gl_ctx *g, uint32_t len)
 {
 	uint32_t tail = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_THEIR_TAIL);
 
+	/* Ensure all FIFO payload loads complete before publishing updated THEIR_TAIL to MPSS */
+	dsb_sy();
 	smem_wr32(g->smem, g->smem_sz, g->desc + GLINK_OFF_THEIR_TAIL, (tail + len) % g->rx_sz);
+	dsb_sy();
 }
 
 static uint32_t
@@ -2516,7 +2528,8 @@ gl_tx_room(const struct mpss_gl_ctx *g)
 	uint32_t tail = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_OUR_TAIL);
 	uint32_t room;
 
-	if (head >= g->tx_sz || tail >= g->tx_sz) {
+	dsb_sy();
+	if (g->tx_sz == 0U || head >= g->tx_sz || tail >= g->tx_sz) {
 		return 0;
 	}
 	room = (tail <= head) ? (g->tx_sz - head + tail) : (tail - head);
@@ -2554,6 +2567,36 @@ gl_say(struct mpss_gl_ctx *g, uint16_t cmd, uint16_t p1, uint32_t p2, const void
 	(void)gl_tx_put(g, &m, sizeof(m), more, more_len);
 }
 
+#define MPSS_GL_RX_QLEN_MAX         128U
+
+static void
+gl_reset_channel_buffers(struct mpss_gl_ctx *g)
+{
+	for (uint32_t i = 0; i < g->our_intent_cnt; i++) {
+		if (g->our_intents[i].data != NULL) {
+			kfree_data(g->our_intents[i].data, g->our_intents[i].size);
+			g->our_intents[i].data = NULL;
+		}
+		g->our_intents[i].size = 0U;
+		g->our_intents[i].fill = 0U;
+		g->our_intents[i].frag_start_ms = 0ULL;
+	}
+	g->our_intent_cnt = 0U;
+	memset(g->their_intents, 0, sizeof(g->their_intents));
+	while (g->rx_head != NULL) {
+		struct mpss_gl_pkt *p = g->rx_head;
+		g->rx_head = p->next;
+		kfree_data(p, sizeof(*p) + p->len);
+	}
+	g->rx_tail = NULL;
+	g->rx_qlen = 0U;
+	g->req_answered = false;
+	g->req_granted = false;
+	g->last_intent_req_ms = 0ULL;
+	g->last_intent_req_sz = 0U;
+	g->intent_req_streak = 0U;
+}
+
 static bool
 gl_offer_intent(struct mpss_gl_ctx *g, uint32_t size)
 {
@@ -2569,6 +2612,7 @@ gl_offer_intent(struct mpss_gl_ctx *g, uint32_t size)
 	}
 	g->our_intents[idx].size = size;
 	g->our_intents[idx].fill = 0;
+	g->our_intents[idx].frag_start_ms = 0ULL;
 	g->our_intent_cnt++;
 	gl_say(g, GL_CMD_INTENT, (uint16_t)g->our_cid, 1U, words, sizeof(words));
 	return true;
@@ -2582,6 +2626,19 @@ gl_pump(struct mpss_gl_ctx *g)
 	char name[33];
 
 	while (g->up && !g->broken) {
+		uint32_t rx_head = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_THEIR_HEAD);
+		uint32_t rx_tail = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_THEIR_TAIL);
+		uint32_t tx_head = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_OUR_HEAD);
+		uint32_t tx_tail = smem_rd32(g->smem, g->smem_sz, g->desc + GLINK_OFF_OUR_TAIL);
+		if (g->rx_sz == 0U || g->tx_sz == 0U ||
+		    rx_head >= g->rx_sz || rx_tail >= g->rx_sz ||
+		    tx_head >= g->tx_sz || tx_tail >= g->tx_sz) {
+			g->smem_corrupt_cnt++;
+			say("mpss-l2:   glink: SMEM FIFO ptr corrupt (rx=%u/%u/%u tx=%u/%u/%u) -> broken\n",
+			    rx_head, rx_tail, g->rx_sz, tx_head, tx_tail, g->tx_sz);
+			g->broken = true;
+			return;
+		}
 		uint32_t waiting = gl_rx_waiting(g);
 		uint32_t length = sizeof(m);
 
@@ -2655,12 +2712,14 @@ gl_pump(struct mpss_gl_ctx *g)
 						if (!g->their_intents[n].there || g->their_intents[n].id == words[1]) {
 							g->their_intents[n].there = true;
 							g->their_intents[n].in_use = false;
+							g->their_intents[n].in_use_ms = 0ULL;
 							g->their_intents[n].size = words[0];
 							g->their_intents[n].id = words[1];
 							break;
 						}
 					}
 				}
+				g->intent_req_streak = 0U;
 			}
 			gl_rx_advance(g, length);
 			break;
@@ -2670,9 +2729,11 @@ gl_pump(struct mpss_gl_ctx *g)
 				for (unsigned n = 0; n < 64U; n++) {
 					if (g->their_intents[n].there && g->their_intents[n].id == m.p2) {
 						g->their_intents[n].in_use = false;
+						g->their_intents[n].in_use_ms = 0ULL;
 						g->their_intents[n].there = (m.cmd == GL_CMD_DONE_REUSE);
 					}
 				}
+				g->intent_req_streak = 0U;
 			}
 			gl_rx_advance(g, length);
 			break;
@@ -2694,27 +2755,47 @@ gl_pump(struct mpss_gl_ctx *g)
 		case GL_CMD_DATA_MORE: {
 			uint32_t iid = m.p2 - 1U;
 			if (m.p1 != g->their_cid || m.p2 == 0 || iid >= g->our_intent_cnt ||
-			    words[0] > g->our_intents[iid].size - g->our_intents[iid].fill) {
+			    g->our_intents[iid].data == NULL) {
 				gl_rx_advance(g, length);
 				break;
+			}
+			if (words[0] > g->our_intents[iid].size - g->our_intents[iid].fill) {
+				/* Discard overflowed/desynced fragment & recycle intent so remote never leaks it */
+				gl_rx_advance(g, length);
+				g->our_intents[iid].fill = 0U;
+				g->our_intents[iid].frag_start_ms = 0ULL;
+				g->partial_reap_cnt++;
+				gl_say(g, GL_CMD_DONE_REUSE, (uint16_t)g->our_cid, m.p2, NULL, 0);
+				break;
+			}
+			if (g->our_intents[iid].fill == 0U && words[1] != 0U) {
+				g->our_intents[iid].frag_start_ms = now_ms();
 			}
 			gl_rx_peek(g, g->our_intents[iid].data + g->our_intents[iid].fill, 16U, words[0]);
 			g->our_intents[iid].fill += words[0];
 			gl_rx_advance(g, length);
 			if (words[1] == 0U) {
-				struct mpss_gl_pkt *pkt = kalloc_data(sizeof(*pkt) + g->our_intents[iid].fill, Z_WAITOK);
-				if (pkt != NULL) {
-					pkt->next = NULL;
-					pkt->len = g->our_intents[iid].fill;
-					memcpy(pkt->data, g->our_intents[iid].data, pkt->len);
-					if (g->rx_tail != NULL) {
-						g->rx_tail->next = pkt;
+				if (g->rx_qlen < MPSS_GL_RX_QLEN_MAX) {
+					struct mpss_gl_pkt *pkt = kalloc_data(sizeof(*pkt) + g->our_intents[iid].fill, Z_WAITOK);
+					if (pkt != NULL) {
+						pkt->next = NULL;
+						pkt->len = g->our_intents[iid].fill;
+						memcpy(pkt->data, g->our_intents[iid].data, pkt->len);
+						if (g->rx_tail != NULL) {
+							g->rx_tail->next = pkt;
+						} else {
+							g->rx_head = pkt;
+						}
+						g->rx_tail = pkt;
+						g->rx_qlen++;
 					} else {
-						g->rx_head = pkt;
+						g->rx_qdrop_cnt++;
 					}
-					g->rx_tail = pkt;
+				} else {
+					g->rx_qdrop_cnt++;
 				}
-				g->our_intents[iid].fill = 0;
+				g->our_intents[iid].fill = 0U;
+				g->our_intents[iid].frag_start_ms = 0ULL;
 				gl_say(g, GL_CMD_DONE_REUSE, (uint16_t)g->our_cid, m.p2, NULL, 0);
 			}
 			break;
@@ -2727,8 +2808,15 @@ gl_pump(struct mpss_gl_ctx *g)
 			gl_rx_advance(g, length);
 			gl_say(g, GL_CMD_CLOSE_ACK, m.p1, 0, NULL, 0);
 			if (m.p1 == g->their_cid) {
+				/* Upstream Linux qcom_glink_native.c: cleanly reclaim channel intents & RX queue on CLOSE */
+				gl_reset_channel_buffers(g);
 				g->open = false;
+				g->asked = false;
+				g->acked = false;
 				g->their_cid = 0;
+				g->ch_reconnects++;
+				say("mpss-l2:   glink: peer CLOSE cid=%u -> reclaimed intents/rxq (reconn=%u)\n",
+				    m.p1, g->ch_reconnects);
 			}
 			break;
 		case GL_CMD_CLOSE_ACK:
@@ -2745,7 +2833,8 @@ gl_pump(struct mpss_gl_ctx *g)
 				{ 0x800U, 5U }, { 0x2000U, 3U }, { 0x4400U, 2U },
 			};
 			g->open = true;
-			say("mpss-l2:   glink: IPCRTR open (ours=%u theirs=%u)\n", g->our_cid, g->their_cid);
+			say("mpss-l2:   glink: IPCRTR open (ours=%u theirs=%u reconn=%u)\n",
+			    g->our_cid, g->their_cid, g->ch_reconnects);
 			for (unsigned k = 0; k < 3U; k++) {
 				for (unsigned n = 0; n < init_intents[k].cnt; n++) {
 					(void)gl_offer_intent(g, init_intents[k].sz);
@@ -2787,8 +2876,15 @@ gl_send_data(struct mpss_gl_ctx *g, const void *data, uint32_t len)
 		}
 		if (best >= 0 && gl_tx_room(g) >= ((len + (uint32_t)sizeof(hdr) + 7U) & ~7U)) {
 			g->their_intents[best].in_use = true;
+			g->their_intents[best].in_use_ms = now_ms();
 			hdr.m.p2 = g->their_intents[best].id;
-			return gl_tx_put(g, &hdr, sizeof(hdr), data, len) ? 0 : EAGAIN;
+			if (!gl_tx_put(g, &hdr, sizeof(hdr), data, len)) {
+				g->their_intents[best].in_use = false;
+				g->their_intents[best].in_use_ms = 0ULL;
+				return EAGAIN;
+			}
+			g->intent_req_streak = 0U;
+			return 0;
 		}
 		if (!fits && !asked) {
 			g->req_answered = false;
@@ -2807,19 +2903,26 @@ static void
 gl_cleanup(struct mpss_gl_ctx *g)
 {
 	g->up = false;
-	for (uint32_t i = 0; i < g->our_intent_cnt; i++) {
-		if (g->our_intents[i].data != NULL) {
-			kfree_data(g->our_intents[i].data, g->our_intents[i].size);
-			g->our_intents[i].data = NULL;
-		}
+	g->open = false;
+	gl_reset_channel_buffers(g);
+}
+
+static inline struct mpss_gl_pkt *
+gl_rx_pop(struct mpss_gl_ctx *g)
+{
+	struct mpss_gl_pkt *pkt = g->rx_head;
+
+	if (pkt == NULL) {
+		return NULL;
 	}
-	g->our_intent_cnt = 0;
-	while (g->rx_head != NULL) {
-		struct mpss_gl_pkt *p = g->rx_head;
-		g->rx_head = p->next;
-		kfree_data(p, sizeof(*p) + p->len);
+	g->rx_head = pkt->next;
+	if (g->rx_head == NULL) {
+		g->rx_tail = NULL;
 	}
-	g->rx_tail = NULL;
+	if (g->rx_qlen > 0U) {
+		g->rx_qlen--;
+	}
+	return pkt;
 }
 
 static int
@@ -4090,12 +4193,7 @@ mpss_l2_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			if (glp->open && t_open == 0) {
 				t_open = now;
 			}
-			while (glp->rx_head != NULL) {
-				struct mpss_gl_pkt *pkt = glp->rx_head;
-				glp->rx_head = pkt->next;
-				if (glp->rx_head == NULL) {
-					glp->rx_tail = NULL;
-				}
+			for (struct mpss_gl_pkt *pkt = gl_rx_pop(glp); pkt != NULL; pkt = gl_rx_pop(glp)) {
 				qrtr_handle_pkt(glp, qmip, pkt->data, pkt->len);
 				kfree_data(pkt, sizeof(*pkt) + pkt->len);
 			}
@@ -4193,12 +4291,7 @@ mpss_l2_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			while (now_ms() - t_ss < MPSS_SSCTL_WAIT_MS && !glp->broken) {
 				struct mpss_smp2p_item in_w;
 				gl_pump(glp);
-				while (glp->rx_head != NULL) {
-					struct mpss_gl_pkt *pkt = glp->rx_head;
-					glp->rx_head = pkt->next;
-					if (glp->rx_head == NULL) {
-						glp->rx_tail = NULL;
-					}
+				for (struct mpss_gl_pkt *pkt = gl_rx_pop(glp); pkt != NULL; pkt = gl_rx_pop(glp)) {
 					qrtr_handle_pkt(glp, qmip, pkt->data, pkt->len);
 					kfree_data(pkt, sizeof(*pkt) + pkt->len);
 				}
@@ -5226,6 +5319,8 @@ struct mpss_m1_rmtfs_vfile {
 	bool                 open;
 	bool                 use_efs;
 	enum hakios_efs_part efs_part;
+	uint32_t             owner_node;
+	uint32_t             owner_port;
 	char                 path[40];
 	uint8_t             *ram;       /* fallback ephemeral RAM if !hakios_bb_efs_ready() or aux path */
 	uint32_t             ram_sz;
@@ -5239,8 +5334,12 @@ struct mpss_m1_rmtfs {
 	uint32_t                   bounce_sz;
 	struct mpss_m1_rmtfs_vfile vfiles[MPSS_RMTFS_MAX_VFILES];
 	uint32_t                   shadow_cnt;
+	uint32_t                   open_active;
 	uint32_t                   opens;
 	uint32_t                   closes;
+	uint32_t                   reconnects;
+	uint32_t                   peer_reaps;
+	uint32_t                   tx_errs;
 	uint32_t                   allocs;
 	uint32_t                   rd_ops;
 	uint32_t                   wr_ops;
@@ -5332,9 +5431,50 @@ mpss_m1_rmtfs_init(struct mpss_m1_rmtfs *r, const struct mpss_m1_rmtfs_ops *ops,
 static void
 mpss_m1_rmtfs_reset_handles(struct mpss_m1_rmtfs *r)
 {
+	if (r == NULL) {
+		return;
+	}
 	for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
 		r->vfiles[i].open = false;
+		r->vfiles[i].owner_node = 0U;
+		r->vfiles[i].owner_port = 0U;
 	}
+	r->open_active = 0U;
+}
+
+/* Reclaim orphaned handles on QRTR DEL_CLIENT / BYE without discarding RAM/EFS shadows (zero LUN 5 writes) */
+static inline uint32_t
+mpss_m1_rmtfs_on_peer_gone(struct mpss_m1_rmtfs *r, uint32_t node, uint32_t port, bool is_bye)
+{
+	uint32_t reaped = 0U;
+
+	if (r == NULL) {
+		return 0U;
+	}
+	for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
+		struct mpss_m1_rmtfs_vfile *vf = &r->vfiles[i];
+		if (!vf->open) {
+			continue;
+		}
+		if (vf->owner_node != node) {
+			continue;
+		}
+		if (!is_bye && vf->owner_port != port) {
+			continue;
+		}
+		vf->open = false;
+		vf->owner_node = 0U;
+		vf->owner_port = 0U;
+		if (r->open_active > 0U) {
+			r->open_active--;
+		}
+		reaped++;
+	}
+	r->peer_reaps += reaped;
+	if (is_bye && reaped > 0U) {
+		r->reconnects++;
+	}
+	return reaped;
 }
 
 static void
@@ -5348,9 +5488,12 @@ mpss_m1_rmtfs_cleanup(struct mpss_m1_rmtfs *r)
 		}
 		r->vfiles[i].open = false;
 		r->vfiles[i].use_efs = false;
+		r->vfiles[i].owner_node = 0U;
+		r->vfiles[i].owner_port = 0U;
 		r->vfiles[i].path[0] = '\0';
 	}
 	r->shadow_cnt = 0U;
+	r->open_active = 0U;
 }
 
 static void
@@ -5423,16 +5566,25 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 					res[1] = 1U;
 					r->errs++;
 				} else {
+					bool was_open = r->vfiles[slot].open;
 					bool use_efs = is_efs && hakios_bb_efs_ready();
 					r->vfiles[slot].open = true;
 					r->vfiles[slot].use_efs = use_efs;
 					r->vfiles[slot].efs_part = efs_part;
+					r->vfiles[slot].owner_node = src_node;
+					r->vfiles[slot].owner_port = src_port;
 					m1_strlcpy(r->vfiles[slot].path, path, sizeof(r->vfiles[slot].path));
 					r->opens++;
+					if (was_open) {
+						r->reconnects++;
+					} else {
+						r->open_active++;
+					}
 					snprintf(lbuf, sizeof(lbuf),
-					    "mpss-m1:   rmtfs OPEN \"%s\" -> caller=%d (%s, sz=%llu B, zero LUN5 writes)\n",
+					    "mpss-m1:   rmtfs OPEN \"%s\" -> caller=%d (%s, sz=%llu B, reconn=%u, zero LUN5 writes)\n",
 					    path, slot + 1, use_efs ? "EFS-RAM-shadow" : "ephemeral-zero-RAM",
-					    (unsigned long long)(use_efs ? hakios_bb_efs_size(efs_part) : 0ULL));
+					    (unsigned long long)(use_efs ? hakios_bb_efs_size(efs_part) : 0ULL),
+					    was_open ? 1U : 0U);
 					m1_log_line(r->ops.log, r->ops.ctx, lbuf);
 				}
 			}
@@ -5441,8 +5593,10 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 		if (res[0] == 0U && slot >= 0) {
 			(void)m1_tlv_put_u32(out, sizeof(out), &pos, 0x10U, (uint32_t)(slot + 1));
 		}
-		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
-		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		if (m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos) != 0) {
+			r->tx_errs++;
+		}
 		return;
 	}
 
@@ -5455,6 +5609,11 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			struct mpss_m1_rmtfs_vfile *vf = &r->vfiles[cid - 1U];
 			r->closes++;
 			vf->open = false;
+			vf->owner_node = 0U;
+			vf->owner_port = 0U;
+			if (r->open_active > 0U) {
+				r->open_active--;
+			}
 			snprintf(lbuf, sizeof(lbuf), "mpss-m1:   rmtfs CLOSE caller=%u (\"%s\")\n", cid, vf->path);
 			m1_log_line(r->ops.log, r->ops.ctx, lbuf);
 		} else {
@@ -5463,8 +5622,10 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			r->errs++;
 		}
 		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
-		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
-		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		if (m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos) != 0) {
+			r->tx_errs++;
+		}
 		return;
 	}
 
@@ -6445,6 +6606,184 @@ mpss_ssr_policy_eval(struct mpss_ssr_tracker *st, bool crashed, bool fatal, bool
 	return true;
 }
 
+/* ---- Wave 7: Dark-Screen Long-Soak SMEM/GLINK Zero-Leak & TFTP Reconnect Guard (pure-logic) ---- */
+
+#define MPSS_GL_PARTIAL_TMO_MS          10000ULL  /* Reclaim abandoned GL_CMD_DATA_MORE fragments after 10 s */
+#define MPSS_GL_TX_INTENT_STALE_MS      30000ULL  /* Flag unreturned remote TX intent after 30 s */
+#define MPSS_GL_IREQ_MIN_NOFIT_MS       20ULL
+#define MPSS_GL_IREQ_MIN_FITS_MS        50ULL
+#define MPSS_GL_IREQ_MAX_MS             1000ULL
+
+#define MPSS_TFTP_STUCK_FLUSH_MS        16000ULL  /* Flush stuck TFTP pending sessions (> 15 s RFC timeout) */
+#define MPSS_TFTP_BO_0_MS               5U
+#define MPSS_TFTP_BO_1_MS               20U
+#define MPSS_TFTP_BO_2_MS               50U
+#define MPSS_TFTP_BO_3_MS               150U
+#define MPSS_TFTP_BO_MAX_MS             400U
+
+static inline __attribute__((unused)) bool
+mpss_gl_fifo_indices_valid(uint32_t head, uint32_t tail, uint32_t sz)
+{
+	return sz != 0U && head < sz && tail < sz;
+}
+
+/* Bounded exponential backoff for GL_CMD_INTENT_REQ so dark/congested periods never flood IPCC */
+static inline uint64_t
+mpss_gl_intent_req_backoff_ms(uint32_t streak, bool fits)
+{
+	static const uint16_t k_no_fit[5] = { 20U, 50U, 150U, 400U, 1000U };
+	static const uint16_t k_fits[5]   = { 50U, 150U, 400U, 800U, 1000U };
+	uint32_t idx = (streak > 4U) ? 4U : streak;
+	return (uint64_t)(fits ? k_fits[idx] : k_no_fit[idx]);
+}
+
+static inline bool
+mpss_gl_intent_req_should_send(uint64_t last_req_ms, uint32_t last_req_sz,
+    uint32_t *streak_io, bool fits, uint32_t req_len, uint64_t now)
+{
+	uint32_t st = (streak_io != NULL) ? *streak_io : 0U;
+	uint64_t gap = mpss_gl_intent_req_backoff_ms(st, fits);
+	bool larger_unfit = (!fits && req_len > last_req_sz);
+	bool due = (last_req_ms == 0ULL) ||
+	    (now >= last_req_ms && (now - last_req_ms) >= gap);
+
+	if (!due && !larger_unfit) {
+		return false;
+	}
+	if (streak_io != NULL) {
+		if (larger_unfit) {
+			*streak_io = 1U;
+		} else if (*streak_io < 8U) {
+			(*streak_io)++;
+		}
+	}
+	return true;
+}
+
+static inline bool
+mpss_gl_partial_intent_is_stale(uint32_t fill, uint64_t frag_start_ms, uint64_t now)
+{
+	return fill > 0U && frag_start_ms != 0ULL && now >= frag_start_ms &&
+	    (now - frag_start_ms) >= MPSS_GL_PARTIAL_TMO_MS;
+}
+
+static inline bool
+mpss_gl_tx_intent_is_stale(bool there, bool in_use, uint64_t in_use_ms, uint64_t now)
+{
+	return there && in_use && in_use_ms != 0ULL && now >= in_use_ms &&
+	    (now - in_use_ms) >= MPSS_GL_TX_INTENT_STALE_MS;
+}
+
+enum mpss_tftp_guard_action {
+	MPSS_TFTP_G_IDLE = 0,
+	MPSS_TFTP_G_POLL = 1,
+	MPSS_TFTP_G_DEFER = 2,
+	MPSS_TFTP_G_FLUSH_RESET = 3,
+};
+
+struct mpss_tftp_guard {
+	uint64_t last_progress_sig;
+	uint64_t stall_since_ms;
+	uint64_t next_poll_ms;
+	uint32_t eagain_streak;
+	uint32_t backoff_ms;
+	uint32_t stalled_resets;
+	uint32_t peer_resets;
+};
+
+static inline void
+mpss_tftp_guard_reset_backoff(struct mpss_tftp_guard *g)
+{
+	if (g == NULL) {
+		return;
+	}
+	g->stall_since_ms = 0ULL;
+	g->next_poll_ms = 0ULL;
+	g->eagain_streak = 0U;
+	g->backoff_ms = 0U;
+}
+
+static inline void
+mpss_tftp_guard_init(struct mpss_tftp_guard *g)
+{
+	if (g != NULL) {
+		memset(g, 0, sizeof(*g));
+	}
+}
+
+static inline uint32_t
+mpss_tftp_guard_backoff_for_streak(uint32_t streak)
+{
+	static const uint16_t k_bo[5] = {
+		MPSS_TFTP_BO_0_MS, MPSS_TFTP_BO_1_MS, MPSS_TFTP_BO_2_MS,
+		MPSS_TFTP_BO_3_MS, MPSS_TFTP_BO_MAX_MS,
+	};
+	uint32_t idx = (streak > 4U) ? 4U : streak;
+	return (uint32_t)k_bo[idx];
+}
+
+static inline enum mpss_tftp_guard_action
+mpss_tftp_guard_before_poll(struct mpss_tftp_guard *g, bool has_pending, bool glink_open, uint64_t now)
+{
+	if (g == NULL) {
+		return has_pending ? MPSS_TFTP_G_POLL : MPSS_TFTP_G_IDLE;
+	}
+	if (!has_pending) {
+		mpss_tftp_guard_reset_backoff(g);
+		return MPSS_TFTP_G_IDLE;
+	}
+	if (!glink_open) {
+		g->stalled_resets++;
+		mpss_tftp_guard_reset_backoff(g);
+		return MPSS_TFTP_G_FLUSH_RESET;
+	}
+	if (g->stall_since_ms != 0ULL && now >= g->stall_since_ms &&
+	    (now - g->stall_since_ms) >= MPSS_TFTP_STUCK_FLUSH_MS) {
+		g->stalled_resets++;
+		mpss_tftp_guard_reset_backoff(g);
+		return MPSS_TFTP_G_FLUSH_RESET;
+	}
+	if (g->next_poll_ms != 0ULL && now < g->next_poll_ms) {
+		return MPSS_TFTP_G_DEFER;
+	}
+	return MPSS_TFTP_G_POLL;
+}
+
+static inline bool
+mpss_tftp_guard_after_poll(struct mpss_tftp_guard *g, bool still_pending,
+    uint64_t progress_sig, uint64_t now)
+{
+	if (g == NULL) {
+		return still_pending;
+	}
+	if (!still_pending) {
+		g->last_progress_sig = progress_sig;
+		mpss_tftp_guard_reset_backoff(g);
+		return false;
+	}
+	if (progress_sig != g->last_progress_sig) {
+		g->last_progress_sig = progress_sig;
+		mpss_tftp_guard_reset_backoff(g);
+		return true; /* Active forward progress -> stay responsive */
+	}
+	/* No progress (GLINK EAGAIN / stalled remote): apply bounded exponential backoff */
+	if (g->stall_since_ms == 0ULL) {
+		g->stall_since_ms = now;
+	}
+	g->backoff_ms = mpss_tftp_guard_backoff_for_streak(g->eagain_streak);
+	if (g->eagain_streak < 8U) {
+		g->eagain_streak++;
+	}
+	g->next_poll_ms = now + (uint64_t)g->backoff_ms;
+	return false; /* Deferred: do NOT block dark-screen idle backoff with 1 ms busy spin */
+}
+
+static inline bool
+mpss_tftp_peer_owns_all_active(uint32_t total_active, uint32_t matched_active)
+{
+	return total_active > 0U && matched_active == total_active;
+}
+
 /* ==========================================================================================
  * M2 SIM/UIM READINESS + NAS NETWORK DIAGNOSTICS (mpss_probe=6, PURE-LOGIC KERNEL + HOST TEST)
  *
@@ -6653,6 +6992,88 @@ struct mpss_m2_nas_state {
 	uint8_t  err_log_cnt;
 };
 
+/* Wave 7: zero-PII machine-parseable idle-power, DSDS SUB 1, SSR & leak self-check snapshot */
+struct mpss_m2_selfcheck {
+	bool     valid;
+	bool     glink_open;
+	bool     glink_broken;
+	bool     dark_backoff;
+	bool     ipa_dark_idle;
+	bool     handover_seen;
+	bool     proxy_fallback;
+	uint8_t  ims_quiesce_en;
+	uint8_t  sub1_phase;
+	int8_t   sub1_ims_before;
+	int8_t   sub1_ims_after;
+	uint8_t  sub1_skipped;
+	uint32_t proxy_held_mask;
+	uint32_t proxy_drop_retries;
+	uint32_t ce0_brackets;
+	uint32_t ssr_crashes;
+	uint32_t ssr_total_restarts;
+	uint32_t ssr_healthy_resets;
+	uint32_t gl_rx_qlen;
+	uint32_t gl_partial_cnt;
+	uint32_t gl_stale_tx_cnt;
+	uint32_t gl_reaps_reconn;
+	uint32_t rmtfs_open;
+	uint32_t rmtfs_reaps;
+	uint32_t tftp_active;
+	uint32_t tftp_pend_err;
+	uint32_t tftp_stall_resets;
+};
+
+static inline uint32_t
+mpss_m2_selfcheck_leak_count(const struct mpss_m2_selfcheck *h)
+{
+	if (h == NULL) {
+		return 0U;
+	}
+	return h->gl_rx_qlen + h->gl_partial_cnt + h->gl_stale_tx_cnt + h->tftp_pend_err;
+}
+
+static inline bool
+mpss_m2_selfcheck_is_ok(const struct mpss_m2_selfcheck *h)
+{
+	if (h == NULL || !h->valid) {
+		return false;
+	}
+	if (!h->glink_open || h->glink_broken) {
+		return false;
+	}
+	if (h->proxy_held_mask != 0U) {
+		return false;
+	}
+	/* MPSS_IMS_P_DONE == 10 */
+	if (h->ims_quiesce_en != 0U && h->sub1_phase != 10U) {
+		return false;
+	}
+	return mpss_m2_selfcheck_leak_count(h) == 0U;
+}
+
+static inline const char *
+mpss_m2_sub1_phase_short(const struct mpss_m2_selfcheck *h)
+{
+	if (h == NULL || !h->valid) {
+		return "na";
+	}
+	switch (h->sub1_phase) {
+	case 0U:  return "bind";
+	case 1U:  return "pre";
+	case 2U:  return "imsa_b";
+	case 3U:  return "imsa_r";
+	case 4U:  return "imsa_s";
+	case 5U:  return "set";
+	case 6U:  return "settle";
+	case 7U:  return "post";
+	case 8U:  return "imsa_pr";
+	case 9U:  return "imsa_ps";
+	case 10U: return "done";
+	case 11U: return "fail";
+	default:  return "unk";
+	}
+}
+
 struct mpss_m2_state {
 	bool                             active;
 	bool                             bb_bridge_active;
@@ -6664,6 +7085,7 @@ struct mpss_m2_state {
 	enum mpss_m2_dms_online_decision dms_online_dec;
 	struct mpss_m2_uim_state         uim;
 	struct mpss_m2_nas_state         nas;
+	struct mpss_m2_selfcheck         health;
 };
 
 static const char *
@@ -7636,10 +8058,15 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 		m1_strlcpy(nr_s, "na", sizeof(nr_s));
 	}
 
+	const struct mpss_m2_selfcheck *h = &m2->health;
+	uint32_t leak_cnt = mpss_m2_selfcheck_leak_count(h);
+	uint32_t chk_ok = mpss_m2_selfcheck_is_ok(h) ? 1U : 0U;
+
 	snprintf(buf, cap,
 	    "active=%u prov_en=%u dms_on=%u/%u/%d bb=%u "
 	    "uim(ok=%u,fmt=%s,cards=%u,st=%u,err=%u,val=%d,busy=%d,gw=0x%04x/0x%04x,usim=%u,app_st=%u,pin=%s,prov=%s,att=%u,rc=%d/%d,ind=%u) "
-	    "nas(ok=%u,reg=%u/%s,cs=%u,ps=%u,rat=%s,plmn=%s,oper=%s,srv=g%u/w%u/l%u/n%u,dom=%u,endc=%u/%u,lte=%s,nr=%s,rx=%u/%u/%u)",
+	    "nas(ok=%u,reg=%u/%s,cs=%u,ps=%u,rat=%s,plmn=%s,oper=%s,srv=g%u/w%u/l%u/n%u,dom=%u,endc=%u/%u,lte=%s,nr=%s,rx=%u/%u/%u) "
+	    "chk(ok=%u,proxy=0x%x/ho%u/fb%u/r%u/ce0=%u,sub1=%s/%d->%d/sk%u,ssr=%u/%u/hr%u,dark=%u/ipm%u,leak=%u/glq%u/glf%u/glt%u/glr%u/rmt%u/%u/tftp%u/%u/%u)",
 	    m2->active ? 1U : 0U, u->prov_enabled ? 1U : 0U,
 	    m2->dms_online_enabled ? 1U : 0U, m2->dms_online_attempted ? 1U : 0U, m2->dms_online_rc,
 	    m2->bb_bridge_active ? 1U : 0U,
@@ -7659,7 +8086,15 @@ mpss_m2_format_summary(const struct mpss_m2_state *m2, char *buf, size_t cap)
 	    n->oper_name[0] ? n->oper_name : "none",
 	    n->gsm_srv, n->wcdma_srv, n->lte_srv, n->nr5g_srv, n->sys_domain,
 	    n->eutra_nr5g_avail ? 1U : 0U, n->dcnr_restricted ? 1U : 0U,
-	    lte_s, nr_s, n->serving_rx_cnt, n->sys_info_rx_cnt, n->sig_info_rx_cnt);
+	    lte_s, nr_s, n->serving_rx_cnt, n->sys_info_rx_cnt, n->sig_info_rx_cnt,
+	    chk_ok, h->proxy_held_mask, h->handover_seen ? 1U : 0U, h->proxy_fallback ? 1U : 0U,
+	    h->proxy_drop_retries, h->ce0_brackets,
+	    mpss_m2_sub1_phase_short(h), (int)h->sub1_ims_before, (int)h->sub1_ims_after,
+	    (unsigned)h->sub1_skipped,
+	    h->ssr_crashes, h->ssr_total_restarts, h->ssr_healthy_resets,
+	    h->dark_backoff ? 1U : 0U, h->ipa_dark_idle ? 1U : 0U,
+	    leak_cnt, h->gl_rx_qlen, h->gl_partial_cnt, h->gl_stale_tx_cnt, h->gl_reaps_reconn,
+	    h->rmtfs_open, h->rmtfs_reaps, h->tftp_active, h->tftp_pend_err, h->tftp_stall_resets);
 }
 
 /* ---- M4 DPM/WDA/WDS QMAP sync, standalone cellular smoke & M3 readiness pure-logic helpers ---- */
@@ -9580,7 +10015,7 @@ static int
 sysctl_nx789j_mpss_m2(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[640];
+	char buf[768];
 	struct mpss_m2_state s;
 
 	lck_mtx_lock(&modem_l1_lock);
@@ -9706,6 +10141,10 @@ struct mpss_m1_ctx {
 	struct mpss_ims_quiesce  ims_sub1;
 	struct mpss_proxy_tracker proxy_tr;
 	struct mpss_ssr_tracker  ssr_tr;
+	struct mpss_tftp_guard   tftp_guard;
+	bool                     last_dark_backoff;
+	uint32_t                 gl_partial_active;
+	uint32_t                 gl_stale_tx_active;
 	struct mpss_ipa_smoke_info smoke;
 	struct mpss_m4_wda_fmt   smoke_wda_get_fmt;
 	struct mpss_bb_ready_gate bb_ready_gate;
@@ -9787,23 +10226,100 @@ gl_send_data_try(struct mpss_gl_ctx *g, const void *data, uint32_t len, uint64_t
 	}
 	if (best >= 0) {
 		g->their_intents[best].in_use = true;
+		g->their_intents[best].in_use_ms = now;
 		hdr.m.p2 = g->their_intents[best].id;
 		if (!gl_tx_put(g, &hdr, (uint32_t)sizeof(hdr), data, len)) {
 			g->their_intents[best].in_use = false;
+			g->their_intents[best].in_use_ms = 0ULL;
 			return EAGAIN;
 		}
+		g->intent_req_streak = 0U;
 		return 0;
 	}
-	/* Request an intent from MPSS (rate-limited so we never flood the TX FIFO) */
-	uint64_t min_gap = fits ? 50ULL : 20ULL;
-	if ((now >= g->last_intent_req_ms && (now - g->last_intent_req_ms) >= min_gap) ||
-	    (!fits && len > g->last_intent_req_sz)) {
+	/* Bounded exponential backoff for GL_CMD_INTENT_REQ so dark/congested bursts never flood IPCC */
+	if (mpss_gl_intent_req_should_send(g->last_intent_req_ms, g->last_intent_req_sz,
+	    &g->intent_req_streak, fits, len, now)) {
 		g->req_answered = false;
 		gl_say(g, GL_CMD_INTENT_REQ, (uint16_t)g->our_cid, len, NULL, 0U);
 		g->last_intent_req_ms = now;
 		g->last_intent_req_sz = len;
 	}
 	return EAGAIN;
+}
+
+/* Reclaim abandoned GL_CMD_DATA_MORE fragments (>10 s) & audit stale remote TX intents (>30 s) */
+static void
+gl_reap_stale_intents(struct mpss_gl_ctx *g, uint64_t now,
+    uint32_t *partial_active_out, uint32_t *stale_tx_out)
+{
+	uint32_t partial_active = 0U;
+	uint32_t stale_tx = 0U;
+
+	if (g == NULL || !g->up || !g->open || g->broken) {
+		if (partial_active_out != NULL) *partial_active_out = 0U;
+		if (stale_tx_out != NULL) *stale_tx_out = 0U;
+		return;
+	}
+	for (uint32_t i = 0U; i < g->our_intent_cnt; i++) {
+		if (g->our_intents[i].fill == 0U) {
+			continue;
+		}
+		if (mpss_gl_partial_intent_is_stale(g->our_intents[i].fill,
+		    g->our_intents[i].frag_start_ms, now)) {
+			g->our_intents[i].fill = 0U;
+			g->our_intents[i].frag_start_ms = 0ULL;
+			g->partial_reap_cnt++;
+			gl_say(g, GL_CMD_DONE_REUSE, (uint16_t)g->our_cid, i + 1U, NULL, 0U);
+		} else {
+			partial_active++;
+		}
+	}
+	for (unsigned n = 0U; n < 64U; n++) {
+		if (mpss_gl_tx_intent_is_stale(g->their_intents[n].there,
+		    g->their_intents[n].in_use, g->their_intents[n].in_use_ms, now)) {
+			stale_tx++;
+		}
+	}
+	if (partial_active_out != NULL) *partial_active_out = partial_active;
+	if (stale_tx_out != NULL) *stale_tx_out = stale_tx;
+}
+
+static void
+m1_tftp_count_state(const struct hakios_tftp_server *srv, uint32_t *active_out,
+    uint32_t *pend_err_out, uint32_t match_node, uint32_t match_port, uint32_t *match_out)
+{
+	uint32_t act = 0U, perr = 0U, mat = 0U;
+
+	if (srv != NULL) {
+		for (unsigned i = 0U; i < HAKIOS_TFTP_MAX_SESSIONS; i++) {
+			if (srv->sessions[i].active) {
+				act++;
+				if (srv->sessions[i].node == match_node &&
+				    srv->sessions[i].port == match_port) {
+					mat++;
+				}
+			}
+		}
+		for (unsigned i = 0U; i < HAKIOS_TFTP_PENDING_ERRS; i++) {
+			if (srv->pending_errs[i].used) {
+				perr++;
+			}
+		}
+	}
+	if (active_out != NULL) *active_out = act;
+	if (pend_err_out != NULL) *pend_err_out = perr;
+	if (match_out != NULL) *match_out = mat;
+}
+
+static uint64_t
+m1_tftp_progress_sig(const struct hakios_tftp_server *srv)
+{
+	if (srv == NULL) {
+		return 0ULL;
+	}
+	return (uint64_t)srv->stats.rrq_done + (uint64_t)srv->stats.wrq_done +
+	    (uint64_t)srv->stats.data_tx_blocks + (uint64_t)srv->stats.data_rx_blocks +
+	    (uint64_t)srv->stats.err_tx_cnt + (uint64_t)srv->stats.err_rx_cnt;
 }
 
 static int
@@ -12032,9 +12548,41 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		}
 		break;
 	}
-	case QRTR_PKT_BYE:
-		say("mpss-m1:   QRTR BYE from node %u\n", h.src_node);
+	case QRTR_PKT_DEL_CLIENT: {
+		uint32_t cnode = ctrl.w[0], cport = ctrl.w[1];
+		uint32_t reaped = mpss_m1_rmtfs_on_peer_gone(&ctx->rmtfs, cnode, cport, false);
+		if (reaped > 0U) {
+			say("mpss-m1:   QRTR DEL_CLIENT %u:%u -> reclaimed %u rmtfs handle(s)\n",
+			    cnode, cport, reaped);
+		}
+		uint32_t tftp_act = 0U, tftp_perr = 0U, tftp_mat = 0U;
+		m1_tftp_count_state(&ctx->tftp, &tftp_act, &tftp_perr, cnode, cport, &tftp_mat);
+		if (mpss_tftp_peer_owns_all_active(tftp_act, tftp_mat)) {
+			hakios_tftp_reset_sessions(&ctx->tftp);
+			mpss_tftp_guard_reset_backoff(&ctx->tftp_guard);
+			ctx->tftp_guard.peer_resets++;
+			say("mpss-m1:   QRTR DEL_CLIENT %u:%u -> flushed %u orphaned TFTP session(s)\n",
+			    cnode, cport, tftp_mat);
+		}
 		break;
+	}
+	case QRTR_PKT_BYE: {
+		uint32_t bnode = h.src_node;
+		uint32_t reaped = mpss_m1_rmtfs_on_peer_gone(&ctx->rmtfs, bnode, 0U, true);
+		uint32_t tftp_act = 0U, tftp_perr = 0U;
+		m1_tftp_count_state(&ctx->tftp, &tftp_act, &tftp_perr, 0U, 0U, NULL);
+		if (bnode == 0U && (tftp_act > 0U || tftp_perr > 0U)) {
+			hakios_tftp_reset_sessions(&ctx->tftp);
+			mpss_tftp_guard_reset_backoff(&ctx->tftp_guard);
+			ctx->tftp_guard.peer_resets++;
+		}
+		if (bnode == 0U) {
+			q->hello_sent = false;
+		}
+		say("mpss-m1:   QRTR BYE from node %u (rmtfs_reaped=%u tftp_flushed=%u/%u)\n",
+		    bnode, reaped, (bnode == 0U) ? tftp_act : 0U, (bnode == 0U) ? tftp_perr : 0U);
+		break;
+	}
 	default:
 		break;
 	}
@@ -12101,6 +12649,39 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 		m1_stats.proxy_drop_retries = ctx->proxy_tr.drop_retries;
 		m1_stats.proxy_ce0_brackets = ctx->proxy_tr.ce0_shutdown_brackets;
 
+		/* Populate Wave 7 zero-PII idle-power, DSDS SUB 1, SSR & leak self-check snapshot */
+		struct mpss_m2_selfcheck hsnap;
+		uint32_t tftp_act = 0U, tftp_perr = 0U;
+		memset(&hsnap, 0, sizeof(hsnap));
+		m1_tftp_count_state(&ctx->tftp, &tftp_act, &tftp_perr, 0U, 0U, NULL);
+		hsnap.valid = true;
+		hsnap.glink_open = ctx->gl.open;
+		hsnap.glink_broken = ctx->gl.broken;
+		hsnap.dark_backoff = ctx->last_dark_backoff;
+		hsnap.ipa_dark_idle = ctx->ipa_pm.dark_idle;
+		hsnap.handover_seen = handover_seen;
+		hsnap.proxy_fallback = ctx->proxy_tr.fallback_dropped;
+		hsnap.ims_quiesce_en = ctx->ims_quiesce_en ? 1U : 0U;
+		hsnap.sub1_phase = (uint8_t)ctx->ims_sub1.phase;
+		hsnap.sub1_ims_before = ctx->ims_sub1.imss_before.ims_en;
+		hsnap.sub1_ims_after = ctx->ims_sub1.imss_after.ims_en;
+		hsnap.sub1_skipped = ctx->ims_sub1.skipped_unavail ? 1U : 0U;
+		hsnap.proxy_held_mask = proxy_held;
+		hsnap.proxy_drop_retries = ctx->proxy_tr.drop_retries;
+		hsnap.ce0_brackets = ctx->proxy_tr.ce0_shutdown_brackets;
+		hsnap.ssr_crashes = ssr_crashes;
+		hsnap.ssr_total_restarts = ctx->ssr_tr.total_restarts;
+		hsnap.ssr_healthy_resets = ctx->ssr_tr.healthy_resets;
+		hsnap.gl_rx_qlen = ctx->gl.rx_qlen;
+		hsnap.gl_partial_cnt = ctx->gl_partial_active;
+		hsnap.gl_stale_tx_cnt = ctx->gl_stale_tx_active;
+		hsnap.gl_reaps_reconn = ctx->gl.partial_reap_cnt + ctx->gl.ch_reconnects;
+		hsnap.rmtfs_open = ctx->rmtfs.open_active;
+		hsnap.rmtfs_reaps = ctx->rmtfs.peer_reaps + ctx->rmtfs.reconnects;
+		hsnap.tftp_active = tftp_act;
+		hsnap.tftp_pend_err = tftp_perr;
+		hsnap.tftp_stall_resets = ctx->tftp_guard.stalled_resets + ctx->tftp_guard.peer_resets;
+
 		/* Mirror key counters into hw.nx789j_mpss_stats and hw.nx789j_mpss_m2 */
 		l2_stats.mode = ctx->m2_enabled ? 6U : 5U;
 		if (ctx->m2_enabled || ctx->bb_bridge_active) {
@@ -12108,6 +12689,7 @@ mpss_m1_sync_stats(const struct mpss_m1_ctx *ctx, const char *state, uint32_t ke
 			memset(m2_stats.uim.card.gw_pri_app.aid, 0, sizeof(m2_stats.uim.card.gw_pri_app.aid));
 			memset(m2_stats.uim.card.slot0_first_usim.aid, 0, sizeof(m2_stats.uim.card.slot0_first_usim.aid));
 		}
+		m2_stats.health = hsnap;
 		strlcpy(l2_stats.state, state, sizeof(l2_stats.state));
 		l2_stats.ready_ms = ready_ms;
 		l2_stats.smp2p_fatal = fatal;
@@ -12902,6 +13484,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 			uint32_t ipa_arm_retries = 0U;
 			uint32_t ipa_tx_prev = ctx->ipa_hw_started ? hakios_ipa_get_tx_pkts() : 0U;
 			mpss_ipa_pm_reset(&ctx->ipa_pm, t_sess);
+			mpss_tftp_guard_init(&ctx->tftp_guard);
+			ctx->last_dark_backoff = false;
+			ctx->gl_partial_active = 0U;
+			ctx->gl_stale_tx_active = 0U;
+			uint32_t gl_reconn_seen = 0U;
 			__atomic_store_n(&mpss_m1_wake_pending, 0U, __ATOMIC_RELEASE);
 
 			mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ctx->ssr_tr.total_crashes,
@@ -12918,6 +13505,16 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					break;
 				}
 				gl_pump(glp);
+				if (glp->ch_reconnects != gl_reconn_seen) {
+					gl_reconn_seen = glp->ch_reconnects;
+					t_open = 0ULL;
+					qmip->hello_sent = false;
+					qmip->hellos = 0U;
+					hakios_tftp_reset_sessions(&ctx->tftp);
+					mpss_tftp_guard_reset_backoff(&ctx->tftp_guard);
+					ctx->tftp_guard.peer_resets++;
+					(void)mpss_m1_rmtfs_on_peer_gone(&ctx->rmtfs, 0U, 0U, true);
+				}
 				if (glp->agreed && !glp->asked && glp->their_cid == 0U && now - t_sess > 2000ULL) {
 					char ch[8] = "IPCRTR";
 					gl_say(glp, GL_CMD_OPEN, (uint16_t)glp->our_cid, 7U, ch, sizeof(ch));
@@ -12932,12 +13529,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					lck_mtx_unlock(&m1_gps_tx_lock);
 					redwood_gps_bind_transport(m1_gps_tx_cb, ctx);
 				}
-				while (glp->rx_head != NULL) {
-					struct mpss_gl_pkt *pkt = glp->rx_head;
-					glp->rx_head = pkt->next;
-					if (glp->rx_head == NULL) {
-						glp->rx_tail = NULL;
-					}
+				for (struct mpss_gl_pkt *pkt = gl_rx_pop(glp); pkt != NULL; pkt = gl_rx_pop(glp)) {
 					mpss_m1_qrtr_handle(ctx, pkt->data, pkt->len, t_boot);
 					kfree_data(pkt, sizeof(*pkt) + pkt->len);
 					did_work = true;
@@ -12952,8 +13544,22 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					mpss_m1_announce_servers(ctx, QRTR_NODE_BCAST, false);
 				}
 
-				/* Retry any TFTP OACK/DATA/ACK/ERROR queued on GLINK EAGAIN */
-				bool tftp_pending = hakios_tftp_poll(&ctx->tftp);
+				/* Bounded TFTP retry guard: exponential backoff on GLINK EAGAIN + 16 s stuck-session flush */
+				bool tftp_pending = false;
+				{
+					bool has_pend = hakios_tftp_has_pending(&ctx->tftp);
+					enum mpss_tftp_guard_action tact = mpss_tftp_guard_before_poll(
+					    &ctx->tftp_guard, has_pend, glp->open && !glp->broken, now);
+					if (tact == MPSS_TFTP_G_FLUSH_RESET) {
+						hakios_tftp_reset_sessions(&ctx->tftp);
+						say("mpss-m1:   tftp guard flushed stuck pending sessions (stalled=%u)\n",
+						    ctx->tftp_guard.stalled_resets);
+					} else if (tact == MPSS_TFTP_G_POLL) {
+						bool still_p = hakios_tftp_poll(&ctx->tftp);
+						tftp_pending = mpss_tftp_guard_after_poll(&ctx->tftp_guard,
+						    still_p, m1_tftp_progress_sig(&ctx->tftp), now);
+					}
+				}
 
 				/* M3 virtual baseband bridge TX drain + UIM 0x006e -> safe M2 0x0038 hook */
 				if (ctx->bb_bridge_active && glp->open && !glp->broken) {
@@ -13222,9 +13828,11 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 				}
 
-				/* Sync live sysctl every 1 s; print concise heartbeat every 30 s */
+				/* Sync live sysctl every 1 s (+ reap abandoned GLINK fragments); print concise heartbeat every 30 s */
 				if (now - t_last_sync >= 1000ULL) {
 					t_last_sync = now;
+					gl_reap_stale_intents(glp, now, &ctx->gl_partial_active, &ctx->gl_stale_tx_active);
+					ctx->last_dark_backoff = idle_st.dark_backoff;
 					mpss_m1_sync_stats(ctx, "running", keep, ssr_max, ctx->ssr_tr.total_crashes,
 					    ctx->ssr_tr.window_restarts, t_m1_start, 0ULL, efs_ready,
 					    ctx->proxy_tr.held_mask, ctx->proxy_tr.handover_seen, ready_ms, fatal, crash_buf);
@@ -13329,12 +13937,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					say("mpss-m2:   DMS SET_OPERATING_MODE(LPM) pre-shutdown sent (wait <=1000ms)\n");
 					while (now_ms() - t_lpm < 1000ULL && !glp->broken && !ctx->m2_dms_lpm_resp_rx) {
 						gl_pump(glp);
-						while (glp->rx_head != NULL) {
-							struct mpss_gl_pkt *pkt = glp->rx_head;
-							glp->rx_head = pkt->next;
-							if (glp->rx_head == NULL) {
-								glp->rx_tail = NULL;
-							}
+						for (struct mpss_gl_pkt *pkt = gl_rx_pop(glp); pkt != NULL; pkt = gl_rx_pop(glp)) {
 							mpss_m1_qrtr_handle(ctx, pkt->data, pkt->len, t_boot);
 							kfree_data(pkt, sizeof(*pkt) + pkt->len);
 						}
@@ -13358,12 +13961,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 				while (now_ms() - t_ss < MPSS_SSCTL_WAIT_MS && !glp->broken) {
 					struct mpss_smp2p_item in_w;
 					gl_pump(glp);
-					while (glp->rx_head != NULL) {
-						struct mpss_gl_pkt *pkt = glp->rx_head;
-						glp->rx_head = pkt->next;
-						if (glp->rx_head == NULL) {
-							glp->rx_tail = NULL;
-						}
+					for (struct mpss_gl_pkt *pkt = gl_rx_pop(glp); pkt != NULL; pkt = gl_rx_pop(glp)) {
 						mpss_m1_qrtr_handle(ctx, pkt->data, pkt->len, t_boot);
 						kfree_data(pkt, sizeof(*pkt) + pkt->len);
 					}

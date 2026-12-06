@@ -1620,6 +1620,153 @@ test_w6_proxy_and_ssr_policy(void)
 	printf("  [PASS] Wave 6 MPSS proxy handover/CE0-bracket/retry + fail-closed PAS mask + bounded SSR policy\n");
 }
 
+static void
+test_w7_glink_rmtfs_tftp_longsoak(void)
+{
+	/* 1. SMEM FIFO index corruption detection */
+	assert(!mpss_gl_fifo_indices_valid(0U, 0U, 0U));
+	assert(mpss_gl_fifo_indices_valid(0U, 0U, 16384U));
+	assert(mpss_gl_fifo_indices_valid(16383U, 0U, 16384U));
+	assert(!mpss_gl_fifo_indices_valid(16384U, 0U, 16384U));
+	assert(!mpss_gl_fifo_indices_valid(0U, 16384U, 16384U));
+
+	/* 2. Bounded exponential backoff for GL_CMD_INTENT_REQ (20->50->150->400->1000 ms) */
+	uint32_t streak = 0U;
+	assert(mpss_gl_intent_req_backoff_ms(0U, false) == 20ULL);
+	assert(mpss_gl_intent_req_backoff_ms(1U, false) == 50ULL);
+	assert(mpss_gl_intent_req_backoff_ms(2U, false) == 150ULL);
+	assert(mpss_gl_intent_req_backoff_ms(3U, false) == 400ULL);
+	assert(mpss_gl_intent_req_backoff_ms(4U, false) == 1000ULL);
+	assert(mpss_gl_intent_req_backoff_ms(9U, false) == 1000ULL);
+	assert(mpss_gl_intent_req_backoff_ms(0U, true) == 50ULL);
+	assert(mpss_gl_intent_req_should_send(0ULL, 0U, &streak, false, 256U, 1000ULL));
+	assert(streak == 1U);
+	/* Throttled before 50 ms for same size, allowed at 50 ms */
+	assert(!mpss_gl_intent_req_should_send(1000ULL, 256U, &streak, false, 256U, 1049ULL));
+	assert(mpss_gl_intent_req_should_send(1000ULL, 256U, &streak, false, 256U, 1050ULL));
+	assert(streak == 2U);
+	/* Next step throttled until +150 ms unless a larger unfit size arrives */
+	assert(!mpss_gl_intent_req_should_send(1050ULL, 256U, &streak, false, 256U, 1199ULL));
+	assert(mpss_gl_intent_req_should_send(1050ULL, 256U, &streak, false, 1024U, 1060ULL));
+	assert(streak == 1U);
+
+	/* 3. Stale partial RX fragment (>=10 s) & stale remote TX intent (>=30 s) boundary checks */
+	assert(!mpss_gl_partial_intent_is_stale(0U, 1000ULL, 20000ULL));
+	assert(!mpss_gl_partial_intent_is_stale(128U, 0ULL, 20000ULL));
+	assert(!mpss_gl_partial_intent_is_stale(128U, 1000ULL, 10999ULL));
+	assert(mpss_gl_partial_intent_is_stale(128U, 1000ULL, 11000ULL));
+	assert(!mpss_gl_partial_intent_is_stale(128U, 5000ULL, 4000ULL)); /* underflow safe */
+
+	assert(!mpss_gl_tx_intent_is_stale(false, true, 1000ULL, 50000ULL));
+	assert(!mpss_gl_tx_intent_is_stale(true, false, 1000ULL, 50000ULL));
+	assert(!mpss_gl_tx_intent_is_stale(true, true, 1000ULL, 30999ULL));
+	assert(mpss_gl_tx_intent_is_stale(true, true, 1000ULL, 31000ULL));
+
+	/* 4. TFTP dark-screen backoff guard & 16 s stuck-session flush */
+	struct mpss_tftp_guard tg;
+	mpss_tftp_guard_init(&tg);
+	assert(mpss_tftp_guard_before_poll(&tg, false, true, 1000ULL) == MPSS_TFTP_G_IDLE);
+	/* Active progress stays immediately responsive (returns true, zero backoff) */
+	assert(mpss_tftp_guard_before_poll(&tg, true, true, 1000ULL) == MPSS_TFTP_G_POLL);
+	assert(mpss_tftp_guard_after_poll(&tg, true, 10ULL, 1000ULL) == true);
+	assert(tg.eagain_streak == 0U && tg.stall_since_ms == 0ULL);
+	/* Stalled EAGAIN (same progress_sig=10): defers dark-screen busy spin & ramps 5->20->50->150->400 ms */
+	static const uint32_t exp_bo[5] = { 5U, 20U, 50U, 150U, 400U };
+	uint64_t t = 2000ULL;
+	for (unsigned i = 0U; i < 5U; i++) {
+		assert(mpss_tftp_guard_before_poll(&tg, true, true, t) == MPSS_TFTP_G_POLL);
+		assert(mpss_tftp_guard_after_poll(&tg, true, 10ULL, t) == false);
+		assert(tg.backoff_ms == exp_bo[i]);
+		assert(mpss_tftp_guard_before_poll(&tg, true, true, t + exp_bo[i] - 1ULL) == MPSS_TFTP_G_DEFER);
+		t += exp_bo[i];
+	}
+	/* After >= 16000 ms without progress -> forced FLUSH_RESET so dark idle is never blocked forever */
+	assert(mpss_tftp_guard_before_poll(&tg, true, true, 2000ULL + MPSS_TFTP_STUCK_FLUSH_MS - 1ULL) == MPSS_TFTP_G_POLL);
+	assert(mpss_tftp_guard_before_poll(&tg, true, true, 2000ULL + MPSS_TFTP_STUCK_FLUSH_MS) == MPSS_TFTP_G_FLUSH_RESET);
+	assert(tg.stalled_resets == 1U && tg.eagain_streak == 0U && tg.stall_since_ms == 0ULL);
+	/* GLINK closed while pending -> immediate FLUSH_RESET */
+	assert(mpss_tftp_guard_before_poll(&tg, true, false, 30000ULL) == MPSS_TFTP_G_FLUSH_RESET);
+	assert(tg.stalled_resets == 2U);
+	/* DEL_CLIENT peer ownership predicate */
+	assert(!mpss_tftp_peer_owns_all_active(0U, 0U));
+	assert(!mpss_tftp_peer_owns_all_active(2U, 1U));
+	assert(mpss_tftp_peer_owns_all_active(2U, 2U));
+
+	/* 5. RMTFS transient reconnect + QRTR DEL_CLIENT / BYE orphan handle reclamation (zero LUN 5 writes) */
+	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
+	uint8_t *bounce = (uint8_t *)calloc(1U, MPSS_M1_RMTFS_BOUNCE_SZ);
+	assert(g_rmtfs_shm != NULL && bounce != NULL);
+	struct rmtfs_env env;
+	memset(&env, 0, sizeof(env));
+	struct mpss_m1_rmtfs rmtfs;
+	struct mpss_m1_rmtfs_ops rops = {
+		.ctx = &env, .tx = cap_qmi_tx, .log = NULL,
+		.write_shared = rmtfs_wr_shm, .zero_shared = rmtfs_zero_shm,
+		.read_shared = rmtfs_rd_shm, .barrier = rmtfs_bar,
+	};
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+
+	uint8_t req[96];
+	uint32_t rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 301U, 1U, QMI_RMTFS_OPEN, req, rp);
+	rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs2", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 302U, 2U, QMI_RMTFS_OPEN, req, rp);
+	assert(rmtfs.open_active == 2U && rmtfs.reconnects == 0U);
+
+	/* Re-open /boot/modem_fs1 from new port 303 without prior CLOSE -> seamless slot reuse, no handle leak */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 303U, 3U, QMI_RMTFS_OPEN, req, rp);
+	assert(rmtfs.open_active == 2U && rmtfs.reconnects == 1U && rmtfs.vfiles[0].owner_port == 303U);
+
+	/* Write into EFS RAM shadow via caller 1, then simulate QRTR DEL_CLIENT(0, 303) */
+	uint8_t pat[512];
+	memset(pat, 0xC3, sizeof(pat));
+	memcpy(g_rmtfs_shm + 0x1000U, pat, sizeof(pat));
+	uint8_t ivw[1 + 12];
+	ivw[0] = 1U;
+	uint32_t ew[3] = { 2U, 0x1000U, 1U };
+	memcpy(ivw + 1U, ew, 12U);
+	uint8_t dir_wr = 1U, dir_rd = 0U;
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_wr, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 303U, 4U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(hakios_bb_efs_verify() == 0);
+
+	/* DEL_CLIENT(0, 303) reaps only port 303 (modem_fs1), leaving port 302 (modem_fs2) intact */
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 303U, false) == 1U);
+	assert(!rmtfs.vfiles[0].open && rmtfs.vfiles[1].open && rmtfs.open_active == 1U && rmtfs.peer_reaps == 1U);
+
+	/* BYE(0) reaps all remaining node-0 handles */
+	assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 0U, true) == 1U);
+	assert(rmtfs.open_active == 0U && rmtfs.peer_reaps == 2U && rmtfs.reconnects == 2U);
+
+	/* Re-open /boot/modem_fs1 after reconnect and verify RAM shadow persisted with zero disk mutation */
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x01U, "/boot/modem_fs1", 15U));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 309U, 5U, QMI_RMTFS_OPEN, req, rp);
+	memset(g_rmtfs_shm + 0x1000U, 0, sizeof(pat));
+	env.qcap.cnt = 0U; rp = 0U;
+	assert(m1_tlv_put_u32(req, sizeof(req), &rp, 0x01U, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x02U, &dir_rd, 1U));
+	assert(m1_tlv_put(req, sizeof(req), &rp, 0x03U, ivw, sizeof(ivw)));
+	mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 309U, 6U, QMI_RMTFS_RW_IOVEC, req, rp);
+	assert(memcmp(g_rmtfs_shm + 0x1000U, pat, sizeof(pat)) == 0);
+	assert(hakios_bb_efs_verify() == 0);
+
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	free(bounce);
+	free(g_rmtfs_shm);
+	g_rmtfs_shm = NULL;
+
+	printf("  [PASS] Wave 7 dark-screen SMEM/GLINK zero-leak, intent/TFTP backoff & RMTFS DEL_CLIENT/BYE reconnect\n");
+}
+
 int
 main(void)
 {
@@ -1631,6 +1778,7 @@ main(void)
 	test_screen_off_idle_backoff();
 	test_v23_ipa_rpmh_and_irq_idle();
 	test_w6_proxy_and_ssr_policy();
+	test_w7_glink_rmtfs_tftp_longsoak();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -1714,6 +1862,16 @@ def check_static_invariants() -> None:
     assert 'mpss_m1_drop_proxy(&ctx->proxy_tr.held_mask, "final-cleanup")' in modem_code
     assert "MPSS_PROXY_BOOT_KBPS" in modem_code
     assert "QMI_IMS_SUB_SECONDARY" in modem_code
+
+    # 3d. Wave 7 dark-screen long-soak SMEM/GLINK zero-leak & RMTFS/TFTP reconnect guard invariants
+    assert "MPSS_GL_RX_QLEN_MAX" in modem_code
+    assert "gl_reset_channel_buffers(" in modem_code
+    assert "gl_reap_stale_intents(" in modem_code
+    assert "mpss_gl_intent_req_should_send(" in modem_code
+    assert "case QRTR_PKT_DEL_CLIENT:" in modem_code
+    assert "mpss_m1_rmtfs_on_peer_gone(" in modem_code
+    assert "mpss_tftp_guard_before_poll(" in modem_code
+    assert "mpss_tftp_guard_after_poll(" in modem_code
 
     # 4. GNSS coexistence: either natively inlined 8/8 hooks or gps-hook-t116.patch --fuzz=0 clean apply
     if "redwood_gps_init(" in modem_c_txt:

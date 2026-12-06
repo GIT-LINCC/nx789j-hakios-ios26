@@ -652,15 +652,70 @@ test_m2_summary_privacy_and_format(void)
 	/* Privacy invariant: AID hex must NEVER appear in formatted output */
 	assert(strstr(buf, "a0000000") == NULL && strstr(buf, "A0000000") == NULL);
 
-	/* Verify dms_on=1/1/0 and bb=1 formatting */
+	/* Verify dms_on=1/1/0 and bb=1 formatting + default uninitialized chk(ok=0,...) */
 	m2.dms_online_enabled = true;
 	m2.dms_online_attempted = true;
 	m2.dms_online_rc = 0;
 	m2.bb_bridge_active = true;
 	mpss_m2_format_summary(&m2, buf, sizeof(buf));
 	assert(strstr(buf, "dms_on=1/1/0 bb=1") != NULL);
+	assert(strstr(buf, "chk(ok=0,") != NULL);
+	assert(strstr(buf, "sub1=na/") != NULL);
+	assert(!mpss_m2_selfcheck_is_ok(&m2.health));
 
-	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb) & privacy hygiene (%zu B)\n", strlen(buf));
+	/* Wave 7 machine-parseable idle-power, DSDS SUB 1, SSR & zero-leak self-check snapshot */
+	memset(&m2.health, 0, sizeof(m2.health));
+	m2.health.valid = true;
+	m2.health.glink_open = true;
+	m2.health.glink_broken = false;
+	m2.health.dark_backoff = true;
+	m2.health.ipa_dark_idle = true;
+	m2.health.handover_seen = true;
+	m2.health.proxy_fallback = false;
+	m2.health.ims_quiesce_en = 1U;
+	m2.health.sub1_phase = (uint8_t)MPSS_IMS_P_DONE;
+	m2.health.sub1_ims_before = 1;
+	m2.health.sub1_ims_after = 0;
+	m2.health.sub1_skipped = 0U;
+	m2.health.proxy_held_mask = 0U;
+	m2.health.proxy_drop_retries = 1U;
+	m2.health.ce0_brackets = 2U;
+	m2.health.ssr_crashes = 2U;
+	m2.health.ssr_total_restarts = 2U;
+	m2.health.ssr_healthy_resets = 1U;
+	m2.health.gl_reaps_reconn = 1U;
+	m2.health.rmtfs_reaps = 2U;
+	m2.health.tftp_stall_resets = 1U;
+	assert(mpss_m2_selfcheck_leak_count(&m2.health) == 0U);
+	assert(mpss_m2_selfcheck_is_ok(&m2.health));
+	mpss_m2_format_summary(&m2, buf, sizeof(buf));
+	assert(strlen(buf) < sizeof(buf) - 1U);
+	assert(strstr(buf, "chk(ok=1,proxy=0x0/ho1/fb0/r1/ce0=2,sub1=done/1->0/sk0,ssr=2/2/hr1,dark=1/ipm1,leak=0/glq0/glf0/glt0/glr1/rmt0/2/tftp0/0/1)") != NULL);
+	assert(strstr(buf, "a0000000") == NULL && strstr(buf, "A0000000") == NULL);
+
+	/* Any leaked proxy bit, incomplete SUB 1, leaked buffer, or broken GLINK MUST flip ok=0 */
+	m2.health.proxy_held_mask = MPSS_PROXY_CX;
+	assert(!mpss_m2_selfcheck_is_ok(&m2.health));
+	m2.health.proxy_held_mask = 0U;
+
+	m2.health.sub1_phase = (uint8_t)MPSS_IMS_P_IMSS_BIND;
+	assert(!mpss_m2_selfcheck_is_ok(&m2.health));
+	m2.health.sub1_phase = (uint8_t)MPSS_IMS_P_DONE;
+
+	m2.health.gl_partial_cnt = 1U;
+	assert(mpss_m2_selfcheck_leak_count(&m2.health) == 1U && !mpss_m2_selfcheck_is_ok(&m2.health));
+	m2.health.gl_partial_cnt = 0U;
+
+	m2.health.tftp_pend_err = 2U;
+	assert(mpss_m2_selfcheck_leak_count(&m2.health) == 2U && !mpss_m2_selfcheck_is_ok(&m2.health));
+	m2.health.tftp_pend_err = 0U;
+
+	m2.health.glink_broken = true;
+	assert(!mpss_m2_selfcheck_is_ok(&m2.health));
+	m2.health.glink_broken = false;
+	assert(mpss_m2_selfcheck_is_ok(&m2.health));
+
+	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb & Wave 7 chk()) & privacy hygiene (%zu B)\n", strlen(buf));
 }
 
 /* ==========================================================================
@@ -1553,6 +1608,10 @@ def check_static_invariants() -> None:
     assert "QMI_IMS_SUB_SECONDARY" in code and "mpss_ims_quiesce_reset_sub(" in in_loop
     assert "mpss_ims_sub1_should_start(" in code
     assert "mpss_proxy_handover_eval(" in in_loop and "mpss_ssr_policy_eval(" in in_loop
+    # Wave 7 zero-PII self-check snapshot & dark-screen GLINK/RMTFS/TFTP invariants
+    assert "mpss_m2_selfcheck_is_ok(" in code and "mpss_m2_selfcheck_leak_count(" in code
+    assert "chk(ok=%u,proxy=0x%x/" in code
+    assert "gl_reap_stale_intents(" in in_loop and "mpss_tftp_guard_before_poll(" in in_loop
 
     if "redwood_gps_init(" in code:
         for req_hook in (
