@@ -1063,6 +1063,18 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
+		if (strcmp(path, "/shutdown") == 0) {
+			/* Security gate: only honor loopback /shutdown after anisette_url.txt has been removed */
+			if (g_state.state_dir == RW_ANI_DEFAULT_STATE_DIR &&
+			    access("/private/var/hakios_sapd/anisette_url.txt", F_OK) != 0) {
+				send_http_json(cfd, 200, "OK", "{\"status\":\"stopping\"}");
+				g_stop = 1;
+			} else {
+				send_http_json(cfd, 403, "Forbidden", "{\"error\":\"still_enabled\"}");
+			}
+			close(cfd);
+			return;
+		}
 		if (strncmp(path, "/kbsync", 7) == 0 && (path[7] == '\0' || path[7] == '?')) {
 			uint64_t dsid = 0ULL;
 			std::string hw_opt;
@@ -1144,8 +1156,13 @@ main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
 	signal(SIGPIPE, SIG_IGN);
-	signal(SIGTERM, handle_signal);
-	signal(SIGINT, handle_signal);
+	/* Use sigaction without SA_RESTART so SIGTERM/SIGINT immediately wakes infinite poll(-1) */
+	struct sigaction sa_term;
+	memset(&sa_term, 0, sizeof(sa_term));
+	sa_term.sa_handler = handle_signal;
+	sa_term.sa_flags = 0;
+	(void)sigaction(SIGTERM, &sa_term, NULL);
+	(void)sigaction(SIGINT, &sa_term, NULL);
 
 	uint16_t port = RW_ANI_DEFAULT_PORT;
 	for (int i = 1; i < argc; i++) {
@@ -1194,7 +1211,8 @@ main(int argc, char **argv)
 		pfd.fd = lfd;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
-		int pr = poll(&pfd, 1, 1000);
+		/* Zero idle dark-standby timer wakeups (0.000/s): sleep indefinitely until request or SIGTERM */
+		int pr = poll(&pfd, 1, -1);
 		if (pr <= 0) continue;
 		int cfd = accept(lfd, NULL, NULL);
 		if (cfd < 0) continue;

@@ -130,6 +130,53 @@ V29_FORBIDDEN_DAEMON_LABELS = (
     "com.apple.spotlightknowledged",
 )
 
+# v50: Non-core cloud/HomeKit/AppleCard/FindMy/Fitness+/AppleCare daemons whose *.aps MachServices
+# are boot-poked by apsd (~365 MiB RAM + ~40s boot CPU on unactivated NX789J where APNs publicToken=0).
+# Stripping ONLY their .aps push-wake MachServices preserves 100% of local app XPC services on-demand!
+NONCORE_APS_PRUNE_FILES = (
+    "com.apple.homed.plist",
+    "com.apple.fitcore.plist",
+    "com.apple.financed.plist",
+    "com.apple.transparencyd.plist",
+    "com.apple.findmy.findmylocated.plist",
+    "com.apple.StatusKitAgent.plist",
+    "com.apple.Maps.mapssyncd.plist",
+    "com.apple.activitysharingd.plist",
+    "com.apple.voicebankingd.plist",
+    "com.apple.sociallayerd.plist",
+    "com.apple.familycircled.plist",
+    "com.apple.avatarsd.plist",
+    "com.apple.securemessagingagent.plist",
+    "com.apple.ind.plist",
+    "com.apple.icloudmailagent.plist",
+    "com.apple.ndoagent.plist",
+)
+
+# Core/Auth/Store/Telephony/Search daemons whose APS MachServices must NEVER be stripped
+PROTECTED_APS_DAEMON_LABELS = frozenset({
+    "com.apple.SpringBoard",
+    "com.apple.CommCenter",
+    "com.apple.chronod",
+    "com.apple.imagent",
+    "com.apple.identityservicesd",
+    "com.apple.akd",
+    "com.apple.accountsd",
+    "com.apple.appleaccountd",
+    "com.apple.appstored",
+    "com.apple.amsaccountsd",
+    "com.apple.amsengagementd",
+    "com.apple.itunesstored",
+    "com.apple.storekitd",
+    "com.apple.jetpackassetd",
+    "com.apple.apsd",
+    "com.apple.securityd",
+    "com.apple.parsecd",
+    "com.apple.mobileassetd",
+    "com.apple.mobiletimerd",
+    "com.apple.TextInput.kbd",
+    "com.apple.deviceaccessd",
+})
+
 # Targeted 8 GiB NX789J Jetsam tuning overrides (merged non-destructively into stock V53 plist)
 JETSAM_APP_GLOBAL_UPDATES: dict[str, Any] = {
     "ActiveSoftMemoryLimit": 4608,
@@ -652,20 +699,73 @@ def patch_akd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     return out, report
 
 
+def _is_aps_mach_service(name: str) -> bool:
+    low = name.lower()
+    return ".aps" in low or low.startswith("com.apple.aps.")
+
+
+def patch_strip_noncore_aps_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Strip only *.aps push-wakeup MachServices from non-core cloud daemons while keeping all local XPC."""
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or not orig.get("Label"):
+        raise ValueError("input plist missing Label")
+    label = str(orig["Label"])
+    if label in PROTECTED_APS_DAEMON_LABELS:
+        raise AssertionError(f"refusing to strip APS services from protected daemon {label}")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError(f"{label} missing MachServices")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("KeepAlive", "LaunchEvents", "PublishesEvents"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    kept_ms: dict[str, Any] = {}
+    removed_aps: list[str] = []
+    for svc, val in orig_ms.items():
+        if _is_aps_mach_service(svc):
+            removed_aps.append(svc)
+        else:
+            kept_ms[svc] = val
+    if not kept_ms:
+        raise ValueError(f"{label} would have zero local MachServices left after APS strip")
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == label
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert all(not _is_aps_mach_service(s) for s in check["MachServices"])
+    assert len(check["MachServices"]) >= 1
+    return out, {
+        "label": label,
+        "removed_aps": sorted(removed_aps),
+        "removed_keys": removed_keys,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+    }
+
+
 def patch_homed_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
-    """Add EnablePressuredExit=True to com.apple.homed.plist so idle 70 MiB HomeKitDaemon can cleanly exit."""
+    """Sanitize com.apple.homed.plist: EnablePressuredExit=True + strip APS push wakeups (keep local XPC)."""
     orig = plistlib.loads(raw_bytes)
     if not isinstance(orig, dict) or orig.get("Label") != "com.apple.homed":
         raise ValueError("input plist is not com.apple.homed")
-    patched = dict(orig)
-    was_pe = bool(patched.get("EnablePressuredExit", False))
-    patched["EnablePressuredExit"] = True
-    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
-    check = plistlib.loads(out)
-    assert check["Label"] == "com.apple.homed"
-    assert check["EnablePressuredExit"] is True
-    assert check.get("MachServices") == orig.get("MachServices")
-    return out, {"label": "com.apple.homed", "enable_pressured_exit_was": was_pe, "enable_pressured_exit": True}
+    was_pe = bool(orig.get("EnablePressuredExit", False))
+    out, rep = patch_strip_noncore_aps_plist(raw_bytes)
+    rep["enable_pressured_exit_was"] = was_pe
+    rep["enable_pressured_exit"] = True
+    return out, rep
 
 
 def patch_jetsam_v53_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
@@ -1066,6 +1166,19 @@ def apply_to_launch_daemons_dir(
         result["homed"] = hm_rep
     else:
         result["homed"] = {"skipped": "file_not_found"}
+
+    aps_pruned: dict[str, Any] = {}
+    for fname in NONCORE_APS_PRUNE_FILES:
+        if fname == "com.apple.homed.plist":
+            continue
+        p = ld_dir / fname
+        if p.is_file():
+            new_b, rep = patch_strip_noncore_aps_plist(p.read_bytes())
+            if not dry_run:
+                p.write_bytes(new_b)
+                os.chmod(p, 0o644)
+            aps_pruned[fname] = rep
+    result["noncore_aps_pruned"] = aps_pruned
 
     if jetsam_path.is_file():
         new_jet, jet_rep = patch_jetsam_v53_plist(jetsam_path.read_bytes())

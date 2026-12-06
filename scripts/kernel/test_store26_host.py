@@ -74,6 +74,7 @@ def gate1_static_and_lf() -> None:
     assert "INADDR_LOOPBACK" in amtxt and "midFinishProvisioning" in amtxt and "apple_auth::ProfilePlatform::mac" in amtxt
     assert "apple_auth::ProfileKind::store" in amtxt and "X-Apple-AMD-M" in amtxt and "/store" in amtxt
     assert "apple_auth::generate_kbsync" in amtxt and "/kbsync" in amtxt
+    assert "poll(&pfd, 1, -1)" in amtxt and "/shutdown" in amtxt
     assert "annibale" not in amtxt.lower()
     aptxt = ani_plist.read_text(encoding="utf-8")
     assert "com.redwood.anisetted" in aptxt and "/private/var/hakios_sapd/anisette_url.txt" in aptxt
@@ -258,10 +259,24 @@ def gate3_pack_ast_check() -> None:
     assert rep["mach_services_kept"] == 3 and "com.apple.ak.anisette.xpc" in rep["kept_services"]
     hm_b, hm_rep = srp.patch_homed_plist(plistlib.dumps({
         "Label": "com.apple.homed",
-        "MachServices": {"com.apple.homed.xpc": True},
+        "PublishesEvents": {"com.apple.HMModernMessaging.launch": {"RequireTrusted": True}},
+        "MachServices": {"com.apple.homed.xpc": True, "com.apple.aps.homekit": True, "com.apple.homed.aps": True},
     }))
     hm_d = plistlib.loads(hm_b)
     assert hm_d["EnablePressuredExit"] is True and hm_rep["enable_pressured_exit"] is True
+    assert "com.apple.homed.xpc" in hm_d["MachServices"]
+    assert "com.apple.aps.homekit" not in hm_d["MachServices"]
+    assert "com.apple.homed.aps" not in hm_d["MachServices"]
+    assert "PublishesEvents" not in hm_d
+    assert len(srp.NONCORE_APS_PRUNE_FILES) == 16
+    fin_b, fin_rep = srp.patch_strip_noncore_aps_plist(plistlib.dumps({
+        "Label": "com.apple.financed",
+        "MachServices": {"com.apple.aps.financed": True, "com.apple.financed.service.store": True},
+    }))
+    fin_d = plistlib.loads(fin_b)
+    assert fin_d["RunAtLoad"] is False and fin_d["EnablePressuredExit"] is True
+    assert list(fin_d["MachServices"].keys()) == ["com.apple.financed.service.store"]
+    assert fin_rep["removed_aps"] == ["com.apple.aps.financed"]
     assert "com.apple.MapKit.SnapshotService" in srp.JETSAM_SYSTEM_XPCSERVICE_UPDATES
     assert "com.apple.AMPIDService" in srp.JETSAM_SYSTEM_XPCSERVICE_UPDATES
     assert "com.apple.widgetkit-extension" in srp.JETSAM_EXTENSION_UPDATES

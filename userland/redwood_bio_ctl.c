@@ -564,6 +564,9 @@ main(int argc, char **argv)
 		}
 		if (strcmp(argv[2], "off") == 0) {
 			unlink(RW_ANISETTE_URL_PATH);
+			/* Best-effort immediate clean shutdown of local loopback redwood_anisetted */
+			int sh_http = 0;
+			(void)probe_http_get_body("http://127.0.0.1:6969/shutdown", &sh_http, NULL, 0u, NULL);
 			printf("ANISETTE_RELAY_SET=off\n");
 			return 0;
 		}
