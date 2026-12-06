@@ -4301,14 +4301,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-11 verify_baseband_live.py fixtures, series/serial/diff E2E, readonly guard & HTML/MD reports...")
+    print("[3c/5] Running Wave 8-12 verify_baseband_live.py fixtures, hot.py protocol, PII calibration, E2E & reports...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (9 single + 6 series + 8 serial + 6 diff = 29/29)
+    # 1. Offline fixtures (9 single + 6 series + 10 serial + 6 diff = 31/31)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4317,11 +4317,11 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 29 and fx_obj["matched"] == 29
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 31 and fx_obj["matched"] == 31
     assert (
         fx_obj["single_total"] == 9
         and fx_obj["series_total"] == 6
-        and fx_obj["serial_total"] == 8
+        and fx_obj["serial_total"] == 10
         and fx_obj["diff_total"] == 6
     )
 
@@ -4343,7 +4343,7 @@ def run_verify_live_e2e_tests(
     assert fx_c.returncode == 0
     fx_cobj = json.loads(fx_c.stdout)
     assert fx_cobj["schema"] == "nx789j.baseband.serial.v1"
-    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 8 and fx_cobj["matched"] == 8
+    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 10 and fx_cobj["matched"] == 10
 
     fx_d = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "diff-all", "--json"],
@@ -4639,6 +4639,186 @@ def run_verify_live_e2e_tests(
         cmp_sobj = json.loads(cmp_ser.stdout)
         assert cmp_sobj["verdict"] == "REGRESSED" and any("diff_serial_gsi_storm_increased" in r for r in cmp_sobj["regressions"])
 
+        # 5d. Wave 12 real scripts/host/hot.py protocol E2E (raw-bytes OP_SYSCTL + run /var/jb/usr/bin/sh -c + Tier 3 + PII calibration)
+        for ok_port in ("COM7", "COM12", "COM7_MOCK", "/dev/ttyUSB0", "/dev/cu.usbmodem1"):
+            vmod.assert_valid_com7_port(ok_port)
+        for bad_port in ("", "COM7;reboot", "COM7 && dd", "../etc/passwd", "COM7 | cat"):
+            port_rej = False
+            try:
+                vmod.assert_valid_com7_port(bad_port)
+            except ValueError:
+                port_rej = True
+            assert port_rej, f"invalid COM7 port not rejected: {bad_port!r}"
+
+        # Tier 1 native hot.py sysctl raw-bytes mock (NUL-terminated strings + 4-byte LE raw binary ints)
+        mock_state_file = td_p / "mock_series_idx.txt"
+        mock_state_file.write_text("0", encoding="utf-8")
+        mock_hot_t1 = td_p / "mock_hot_t1.py"
+        mock_hot_t1.write_text(
+            "import json, pathlib, sys\n"
+            f"SAMPLES = {json.dumps(series_samples)}\n"
+            f"IPA_ONE = {json.dumps(live_ipa_sample)}\n"
+            f"QMI_ONE = {json.dumps(mock_qmi)}\n"
+            'BB_ONE = "ready=1 in_reset=0 bootstage=2 servers=14 clients=18 qmux1_tx=100 qmux1_rx=100"\n'
+            f"STATE = pathlib.Path({json.dumps(str(mock_state_file))})\n"
+            "args = sys.argv[1:]\n"
+            "assert args[0] == '--port' and args[2] == 'sysctl' and len(args) == 4, f'bad argv: {args}'\n"
+            "key = args[3]\n"
+            "assert '=' not in key, f'write attempt blocked: {key}'\n"
+            "out = sys.stdout.buffer\n"
+            "if key == 'hw.nx789j_ipa_stats':\n"
+            "    idx = int(STATE.read_text())\n"
+            "    val = IPA_ONE if idx == 0 else SAMPLES[min(idx - 1, len(SAMPLES) - 1)]\n"
+            "    STATE.write_text(str(idx + 1))\n"
+            "    out.write(b'status=0: ' + val.encode('utf-8') + b'\\x00\\n')\n"
+            "elif key == 'hw.nx789j_bb_qmi_stats':\n"
+            "    out.write(b'status=0: ' + QMI_ONE.encode('utf-8') + b'\\x00\\n')\n"
+            "elif key == 'hw.nx789j_bb_stats':\n"
+            "    out.write(b'status=0: ' + BB_ONE.encode('utf-8') + b'\\x00\\n')\n"
+            "elif key in ('hw.nx789j_bb_dsds_policy', 'hw.nx789j_ipa_irq_coalesce', 'hw.nx789j_ipa_ul_batch'):\n"
+            "    out.write(b'status=0: \\x01\\x00\\x00\\x00\\n')\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        t1_one = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7_MOCK",
+                "--hot-py", str(mock_hot_t1),
+                "--expect-profile", "bulk-5g-upload",
+                "--timeout", "15",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert t1_one.returncode == 0, f"Wave 12 Tier1 mock --com7 failed: {t1_one.stdout}\n{t1_one.stderr}"
+        t1_obj = json.loads(t1_one.stdout)
+        assert t1_obj["status"] == "PASS" and t1_obj["mode"] == "com7-readonly"
+        assert t1_obj["policy_sysctls"] == {
+            "hw.nx789j_bb_dsds_policy": 1,
+            "hw.nx789j_ipa_irq_coalesce": 1,
+            "hw.nx789j_ipa_ul_batch": 1,
+        }
+
+        t1_ser = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7_MOCK",
+                "--com7-series", "3",
+                "--interval-ms", "100",
+                "--hot-py", str(mock_hot_t1),
+                "--timeout", "15",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert t1_ser.returncode == 0, f"Wave 12 Tier1 mock --com7-series failed: {t1_ser.stdout}\n{t1_ser.stderr}"
+        t1_sobj = json.loads(t1_ser.stdout)
+        assert t1_sobj["schema"] == "nx789j.baseband.series.v1" and t1_sobj["status"] == "PASS"
+        assert t1_sobj["sample_count"] == 3 and t1_sobj["monotonic_ok"] is True
+
+        # Tier 2 fallback mock: OP_SYSCTL fails or returns lossy U+FFFD raw int -> auto-falls back to run /var/jb/usr/bin/sh -c PATH
+        mock_hot_t2 = td_p / "mock_hot_t2.py"
+        mock_hot_t2.write_text(
+            "import sys\n"
+            f"IPA_ONE = {json.dumps(live_ipa_sample)}\n"
+            f"QMI_ONE = {json.dumps(mock_qmi)}\n"
+            "args = sys.argv[1:]\n"
+            "sub = args[2]\n"
+            "if sub == 'sysctl':\n"
+            "    if args[3] == 'hw.nx789j_bb_dsds_policy':\n"
+            "        sys.stdout.buffer.write(b'status=0: \\xef\\xbf\\xbd\\x00\\x00\\x00\\n')\n"
+            "        raise SystemExit(0)\n"
+            "    sys.stdout.write(f'status=2: sysctl get {args[3]}: No such file or directory\\n')\n"
+            "    raise SystemExit(1)\n"
+            "assert sub == 'run', f'unexpected subcommand: {sub}'\n"
+            "assert args[3] == '/var/jb/usr/bin/sh' and args[4] == '-c', f'must use posix_spawn abs sh: {args}'\n"
+            "assert 'export PATH=/var/jb/usr/sbin:' in args[5] and 'sysctl ' in args[5], f'missing PATH export: {args[5]}'\n"
+            "print(f'hw.nx789j_bb_qmi_stats: {QMI_ONE}')\n"
+            "print(f'hw.nx789j_ipa_stats: {IPA_ONE}')\n"
+            "print('hw.nx789j_bb_dsds_policy: 1')\n"
+            "print('[exit=0]')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        t2_run = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7_MOCK",
+                "--hot-py", str(mock_hot_t2),
+                "--expect-profile", "bulk-5g-upload",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert t2_run.returncode == 0, f"Wave 12 Tier2 shell-PATH fallback failed: {t2_run.stdout}\n{t2_run.stderr}"
+        t2_obj = json.loads(t2_run.stdout)
+        assert t2_obj["status"] == "PASS" and t2_obj["policy_sysctls"]["hw.nx789j_bb_dsds_policy"] == 1
+
+        # Tier 3 fallback mock: /var/jb/usr/bin/sh missing (posix_spawn ENOENT) -> falls back to /usr/sbin/sysctl
+        mock_hot_t3 = td_p / "mock_hot_t3.py"
+        mock_hot_t3.write_text(
+            "import sys\n"
+            f"IPA_ONE = {json.dumps(live_ipa_sample)}\n"
+            f"QMI_ONE = {json.dumps(mock_qmi)}\n"
+            "args = sys.argv[1:]\n"
+            "if args[2] == 'sysctl':\n"
+            "    print('status=2: ENOENT')\n"
+            "    raise SystemExit(1)\n"
+            "if args[2] == 'run' and args[3] == '/var/jb/usr/bin/sh':\n"
+            "    print('RUN error 2: posix_spawn /var/jb/usr/bin/sh failed: No such file or directory')\n"
+            "    raise SystemExit(1)\n"
+            "assert args[2] == 'run' and args[3] == '/usr/sbin/sysctl', f'expected Tier3 /usr/sbin/sysctl: {args}'\n"
+            "print(f'hw.nx789j_bb_qmi_stats: {QMI_ONE}')\n"
+            "print(f'hw.nx789j_ipa_stats: {IPA_ONE}')\n"
+            "print('[exit=0]')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        t3_run = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7_MOCK",
+                "--hot-py", str(mock_hot_t3),
+                "--expect-profile", "bulk-5g-upload",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert t3_run.returncode == 0, f"Wave 12 Tier3 /usr/sbin/sysctl fallback failed: {t3_run.stdout}\n{t3_run.stderr}"
+        assert json.loads(t3_run.stdout)["status"] == "PASS"
+
+        # Zero-PII Calibration Matrix: 0 false positives on real COM6 timestamps/counters, 100% catch on real PII
+        for benign in (
+            "[1796597713123456789] kernel: boot online",
+            "[   12.345678901234567] xnu: scheduler tick",
+            "mach_time=351234567890123 uptime_ns=460011234567890",
+            "deadline=18446744073709551615 cnt=18446744073709551614",
+            "UEFI build=202612070655130",
+            "2026-12-07T06:55:13.123456789Z kernel: ready",
+            "smmu pa=0x8986001234567890",
+            "ms(act=1 id=0x1/0x1 imsi_valid_mask=1 iccid_valid_mask=1)",
+        ):
+            assert vmod.check_zero_pii(benign) == [], f"false-positive PII on benign COM6 line: {benign!r}"
+
+        for leak in (
+            "raw 861234567890123 end",
+            "raw 351234567890123 end",
+            "raw 460011234567890 end",
+            "raw 310410123456789 end",
+            "raw 89860012345678901234 end",
+            "raw 8901410321111851072 end",
+            "usim a0000000871002ff86ffff89ffffffff end",
+            "debug imsi: 1234567890",
+        ):
+            assert len(vmod.check_zero_pii(leak)) > 0, f"missed real PII leak: {leak!r}"
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -4650,9 +4830,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 29/29 offline fixtures [9 single + 6 series + 8 serial + 6 diff], "
-        "C->Py series/COM6-serial/--compare E2E PASS, mock --com7-series PASS, readonly guard 6/6 rejected, "
-        "offline HTML/MD pure-LF+SVG+XSS PASS, PII/LUN5/storm/regression fail-closed PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 31/31 offline fixtures [9 single + 6 series + 10 serial + 6 diff], "
+        "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 raw-bytes+PATH mock PASS, "
+        "PII calibration 8/8 benign+8/8 leak PASS, readonly guard 6/6+5/5 port rejected, offline HTML/MD SVG+XSS PASS)"
     )
 
 

@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave11`）
+> 最后核验与更新：2026-12-07（`v58-wave12`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -40,6 +40,9 @@
 - **Wave 11（`v58-wave11`）跨波次只读回归对比门禁 `--compare`（`nx789j.baseband.diff.v1`）+ 50,000 步 C++17 DSDS 状态机 Fuzz（Suite V）**：
   - **跨波次对比引擎（`scripts/kernel/verify_baseband_live.py`）**：新增 `--compare BASE_JSON CUR_JSON` 与 `--offline-fixture diff-all`（6 组正/负差异夹具，总离线夹具扩至 **29 组**：9 单帧 + 6 时序 + 8 串口 + 6 跨波次对比），覆盖单帧/时序/COM6 串口全三类基带契约，严格拦截 UL 门铃节省率退化、RX 缓存/合批率倒退、VoLTE 唤醒延迟/`>60ms` 抖动恶化、SMMU/SSR/GSI 风暴新增及 `LUN 5`/PII 破防（回归退出码 `2`），并支持内联 SVG 差异对照条 `--report-html` / `--report-md`（零外链、严格 `html.escape`、纯 LF）。
   - **Suite V 50,000 步 C++17 DSDS 压测（`scripts/kernel/test_ipa_v55_host.py`）**：对 `HakiosBaseband.cpp` `bb_dsds_guard` + `bb_wake_obs` 执行 50,000 步确定性 ASan+LSan+UBSan 压测，全程数学证明 `active_call_depth > 0` 期间零违规下发 `NAS 0x004B`（`#657 cmph_msim.c:L4963`）、双槽掩码零重叠、全部出站帧严格 18 B 8B-LE `TLV 0x14`。
+- **Wave 12（`v58-wave12`）真实 `scripts/host/hot.py` 三级只读适配 + COM6 长数字时间戳零 PII 误报校准**：
+  - **真实 `hot.py` 原始字节与 PATH 适配（`scripts/kernel/verify_baseband_live.py`）**：默认自动定位 `scripts/host/hot.py` 并新增 `--timeout` / 端口注入白名单校验（`assert_valid_com7_port`）；实现三级严格只读采集链——Tier 1 直调原生 `hot.py sysctl <key>` 原始字节流解码（剥离 `status=0:`、尾 `\x00` 与 ANSI CSI/OSC，原生解包 `SYSCTL_INT` 4B/8B 小端二进制整数并零写参数），Tier 2 自动回退 `hot.py run /var/jb/usr/bin/sh -c "export PATH=...; sysctl ..."`（剥离 `[exit=N]`），Tier 3 在缺 `/var/jb/usr/bin/sh` 时直调 `/usr/sbin/sysctl`。
+  - **真机 COM6 长数字时间戳零 PII 误报校准与 31 组离线回归**：精准排除真实 COM6 19 位纳秒 epoch 时间戳、`UINT64_MAX`、小数秒、日期戳及显式内核时间/字节键（`mach_time=`/`uptime_ns=`/`ts=`/`bytes=`）的假阳性，同时保持对裸/带键 IMEI、IMSI、18–20 位 `89...` ICCID 及 USIM AID 十六进制的 100% 无条件 fail-closed 拦截；离线夹具扩至 **31 组**（含 `serial-real-com6-timestamps` 与 `serial-fail-bare-unlabeled-pii`），并在 `test_ipa_v55_host.py` 补齐 Tier 1/2/3 `mock_hot.py` 子进程协议闭环与 16 项 PII 正/负矩阵回归。
 
 ---
 

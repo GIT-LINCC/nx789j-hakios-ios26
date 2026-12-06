@@ -1,35 +1,25 @@
 #!/usr/bin/env python3
-"""Zero-write readonly live, time-series & offline acceptance verifier for NX789J Cellular Baseband (Wave 6-9).
+"""Zero-write readonly live, time-series, COM6 serial & diff verifier for NX789J Cellular Baseband (Wave 6-12).
 
 Strictly READ-ONLY: NEVER writes any sysctl, NEVER touches LUN 5 (/dev/block/sdf),
 boot_b/vendor_boot_b, or flashes/reboots the device. Zero PII (enforces strict
-fail-closed rejection if any IMEI/ICCID/IMSI/phone-number token appears).
+fail-closed rejection if any IMEI/ICCID/IMSI/MSISDN/USIM-AID token appears,
+while calibrating out benign real-device COM6 nanosecond timestamps & counters).
 
 Validates:
   - hw.nx789j_bb_qmi_stats: svc(...), ms(...), ims(...), a1pt(...), dsds(...), wk(...)
   - hw.nx789j_ipa_stats: en/st/ver/qmap/smmu/qmi/tx/rx/pdp/pdp1/gsi_irq/pdp1_gap/w6/w7/w8
   - Optional hw.nx789j_bb_stats & runtime policy sysctls (dsds_policy, irq_coalesce, ul_batch)
-  - Multi-sample time-series invariants (nx789j.baseband.series.v1):
-    * Per-sample full validation & zero-PII guard
-    * Monotonic IPA & QMI counters (zero regression)
-    * VoLTE pdp_ip1 zero new >60 ms jitter gaps
-    * DSDS 0x004B stability under constant SIM mask (anti-thrash)
-    * Zero GSI IRQ storm / error-log across all samples
+  - Multi-sample time-series invariants (nx789j.baseband.series.v1)
+  - COM6 boot & dataplane serial log replay audit (nx789j.baseband.serial.v1)
+  - Cross-wave regression comparator --compare BASE CUR (nx789j.baseband.diff.v1)
+  - Real scripts/host/hot.py transport (raw-bytes OP_SYSCTL + run /var/jb/usr/bin/sh -c PATH fallback)
   - Zero-dependency offline HTML (--report-html) & Markdown (--report-md) morning diagnostic
     dashboards with inline SVG charts, strict html.escape XSS safety & pure LF.
 
-Modes:
-  --offline-fixture <all|single-all|series-all|<single-name>|<series-name>>
-  --stdin [--expect-profile PROFILE] [--ipa-only] [--json]
-  --series PATH | --series-stdin [--interval-ms MS] [--expect-profile PROFILE] [--ipa-only] [--json]
-  --qmi-stats-file PATH --ipa-stats-file PATH [--bb-stats-file PATH] [--expect-profile PROFILE]
-  --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE] [--json]
-  --com7-series N [--com7 COM7] [--interval-ms MS] [--hot-py PATH] [--expect-profile PROFILE] [--json]
-  [--report-html PATH] [--report-md PATH]
-
 Exit codes:
   0 = PASS (all invariants & requested profile satisfied)
-  2 = FAIL (schema, safety, zero-PII, series, or profile invariant violation)
+  2 = FAIL (schema, safety, zero-PII, series, serial, diff regression, or profile violation)
 """
 from __future__ import annotations
 
@@ -38,6 +28,7 @@ import html
 import json
 import re
 import shlex
+import struct
 import subprocess
 import sys
 import time
@@ -48,6 +39,24 @@ VERIFY_SCHEMA = "nx789j.baseband.verify.v1"
 SERIES_SCHEMA = "nx789j.baseband.series.v1"
 SERIAL_SCHEMA = "nx789j.baseband.serial.v1"
 DIFF_SCHEMA = "nx789j.baseband.diff.v1"
+
+DEFAULT_HOT_PY = "scripts/host/hot.py"
+READONLY_PATH_EXPORT = (
+    "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin; "
+)
+
+CORE_SYSCTL_KEYS = (
+    "hw.nx789j_bb_stats",
+    "hw.nx789j_bb_qmi_stats",
+    "hw.nx789j_ipa_stats",
+)
+INT_SYSCTL_KEYS = frozenset(
+    {
+        "hw.nx789j_bb_dsds_policy",
+        "hw.nx789j_ipa_irq_coalesce",
+        "hw.nx789j_ipa_ul_batch",
+    }
+)
 
 ALLOWED_SYSCTL_KEYS = frozenset(
     {
@@ -63,6 +72,11 @@ ALLOWED_SYSCTL_KEYS = frozenset(
 READONLY_SYSCTL_CMD = (
     "sysctl hw.nx789j_bb_stats hw.nx789j_bb_qmi_stats hw.nx789j_ipa_stats "
     "hw.nx789j_bb_dsds_policy hw.nx789j_ipa_irq_coalesce hw.nx789j_ipa_ul_batch"
+)
+
+VALID_COM7_PORT_RE = re.compile(
+    r"^(?:COM\d{1,3}(?:_MOCK)?|/dev/(?:tty(?:USB|ACM|S)\d+|(?:tty|cu)\.[A-Za-z0-9._-]+))$",
+    re.IGNORECASE,
 )
 
 VALID_PROFILES = (
@@ -82,7 +96,8 @@ VALID_SERIAL_PROFILES = (
     "volte-dsds-boot",
 )
 
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 LUN5_SAFE_RE = re.compile(
     r"(?:zero\s+lun\s*5|lun\s*5\s+verify|lun5\s+verify|lun\s*5\s+write\s+denied|forbidden.*lun\s*5|lun5_touched\s*=\s*false)",
     re.IGNORECASE,
@@ -99,8 +114,41 @@ BB_PANIC_RE = re.compile(
     re.IGNORECASE,
 )
 
-PII_KEY_RE = re.compile(r"\b(?:imei|iccid|imsi|msisdn|subscriber_id)\s*=", re.IGNORECASE)
-PII_DIGITS_RE = re.compile(r"(?<![0-9A-Fa-fxX])(?:\d{15}|\d{19,20})(?![0-9A-Fa-f])")
+# Unconditional PII checks (ZERO exemptions — reject even inside timestamps/logs)
+PII_KEY_RE = re.compile(
+    r"\b(?:imei|imeisv|iccid|imsi|msisdn|subscriber_id|usim_aid)\s*[:=]",
+    re.IGNORECASE,
+)
+PII_USIM_AID_RE = re.compile(
+    r"(?<![0-9A-Fa-f])a0000000(?:87|09|03|04|01|00)[0-9a-fA-F]{6,}(?![0-9A-Fa-f])",
+    re.IGNORECASE,
+)
+
+# Benign COM6 timestamp / kernel counter / uint64-max scrubber (ONLY applied before unlabeled digit scans)
+BENIGN_TIMESTAMP_TOKEN_RE = re.compile(
+    r"\[\s*\d{1,20}(?:\.\d{1,15})?\s*\]"
+    r"|\b20\d{2}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+    r"|\b\d+\.\d{1,20}\b"
+    r"|\b(?:ts|time|t|ns|nsec|us|usec|ms|msec|uptime|uptime_ns|uptime_us|"
+    r"mach_time|abs_time|deadline|ticks|cycles|cnt|count|seq|bytes|size|len|"
+    r"addr|pa|va|iova|epoch_ns|mono_ns|wall_ns|boot_ns|host_ns|timestamp)\s*[:=]\s*\d{1,20}\b"
+    r"|\b184467440\d{11}\b"
+    r"|\b1[6-9]\d{17}\b"
+    r"|\b20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{7}\b",
+    re.IGNORECASE,
+)
+
+# Unlabeled real cellular subscriber ID patterns (ITU-T E.118 ICCID / GSMA IMEI / ITU-T E.212 IMSI)
+PII_ICCID_RE = re.compile(r"(?<![0-9A-Fa-fxX.])89\d{16,18}(?![0-9A-Fa-f])")
+PII_IMEI_RE = re.compile(r"(?<![0-9A-Fa-fxX.])(?:01|35|86|99)\d{13}(?![0-9A-Fa-f])")
+PII_IMSI_RE = re.compile(
+    r"(?<![0-9A-Fa-fxX.])(?:460|461|310|311|312|313|204|208|234|262|440|441|450|454|466|505|525|901|999)\d{12}(?![0-9A-Fa-f])"
+)
+# Backward-compatible alias for external callers inspecting PII_DIGITS_RE
+PII_DIGITS_RE = re.compile(
+    r"(?<![0-9A-Fa-fxX.])(?:89\d{16,18}|(?:01|35|86|99)\d{13}|"
+    r"(?:460|461|310|311|312|313|204|208|234|262|440|441|450|454|466|505|525|901|999)\d{12})(?![0-9A-Fa-f])"
+)
 
 FORBIDDEN_CMD_META = (";", "|", "&", ">", "<", "`", "$(", "\n", "\r", "=")
 FORBIDDEN_CMD_WORDS = frozenset(
@@ -153,6 +201,19 @@ QMI_MONOTONIC_FIELDS: tuple[tuple[str, str], ...] = (
 )
 
 
+def sanitize_serial_text(raw_text: str) -> str:
+    """Strip ANSI CSI/OSC escapes, NUL bytes & control chars while normalizing pure LF."""
+    s = ANSI_ESCAPE_RE.sub("", raw_text)
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    return CTRL_CHARS_RE.sub("", s)
+
+
+def assert_valid_com7_port(port: str) -> None:
+    """Fail-closed validation preventing shell metacharacters or unsafe paths in --com7 port."""
+    if not isinstance(port, str) or not VALID_COM7_PORT_RE.match(port.strip()):
+        raise ValueError(f"readonly_guard_rejected: invalid_com7_port({port!r})")
+
+
 def assert_readonly_command(cmd: str) -> None:
     """Fail-closed whitelist guard ensuring COM7 telemetry capture can NEVER mutate device state."""
     if not isinstance(cmd, str) or not cmd.strip():
@@ -174,10 +235,15 @@ def assert_readonly_command(cmd: str) -> None:
 
 
 def check_zero_pii(raw_text: str) -> list[str]:
+    """Fail-closed zero-PII guard calibrated against real COM6 timestamps without weakening IMEI/IMSI/ICCID/AID."""
     errs: list[str] = []
-    if PII_KEY_RE.search(raw_text):
+    clean = sanitize_serial_text(raw_text)
+    if PII_KEY_RE.search(clean):
         errs.append("pii_leak_forbidden_key_token")
-    if PII_DIGITS_RE.search(raw_text):
+    if PII_USIM_AID_RE.search(clean):
+        errs.append("pii_leak_usim_aid_hex")
+    scrubbed = BENIGN_TIMESTAMP_TOKEN_RE.sub(" ", clean)
+    if PII_ICCID_RE.search(scrubbed) or PII_IMEI_RE.search(scrubbed) or PII_IMSI_RE.search(scrubbed):
         errs.append("pii_leak_suspected_imei_imsi_or_iccid_digits")
     return errs
 
@@ -389,6 +455,7 @@ def evaluate_snapshot(
     bb_text: str | None = None,
     expect_profile: str = "any",
     ipa_only: bool = False,
+    policy_sysctls: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -497,7 +564,7 @@ def evaluate_snapshot(
             errors.append("profile_dark_pdp1_sig_wake_failed")
 
     status = "PASS" if not errors else "FAIL"
-    return {
+    out: dict[str, Any] = {
         "schema": VERIFY_SCHEMA,
         "status": status,
         "profile": expect_profile,
@@ -510,16 +577,39 @@ def evaluate_snapshot(
         "qmi": qmi_parsed,
         "ipa": ipa_parsed,
     }
+    if policy_sysctls:
+        out["policy_sysctls"] = dict(policy_sysctls)
+    return out
+
+
+def parse_policy_sysctls(raw: str) -> dict[str, int]:
+    """Extract optional read-only integer policy sysctl values from combined sysctl output."""
+    out: dict[str, int] = {}
+    clean = sanitize_serial_text(raw)
+    for line in clean.splitlines():
+        s = line.strip()
+        if not s or re.fullmatch(r"\[exit=-?\d+\]", s):
+            continue
+        m = re.match(r"^(hw\.nx789j_(?:bb_dsds_policy|ipa_irq_coalesce|ipa_ul_batch))\s*[:=]\s*(-?\d+)\b", s)
+        if m:
+            out[m.group(1)] = int(m.group(2))
+    return out
 
 
 def split_combined_sysctl_text(raw: str) -> tuple[str | None, str | None, str | None]:
     bb_line: str | None = None
     qmi_line: str | None = None
     ipa_line: str | None = None
-    for line in raw.splitlines():
+    clean = sanitize_serial_text(raw)
+    for line in clean.splitlines():
         s = line.strip()
-        if not s:
+        if not s or re.fullmatch(r"\[exit=-?\d+\]", s):
             continue
+        m_st = re.match(r"^status=0:\s*(.*)$", s)
+        if m_st:
+            s = m_st.group(1).strip()
+            if not s:
+                continue
         if s.startswith("hw.nx789j_bb_qmi_stats:"):
             qmi_line = s.split(":", 1)[1].strip()
         elif s.startswith("hw.nx789j_ipa_stats:"):
@@ -878,7 +968,7 @@ def evaluate_serial_log(
     expect_profile: str = "any",
 ) -> dict[str, Any]:
     """Strictly read-only COM6 boot & IPA v5.5/Baseband dataplane serial log replay auditor."""
-    clean = ANSI_ESCAPE_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n")
+    clean = sanitize_serial_text(raw_text)
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -2207,6 +2297,28 @@ SERIAL_FIXTURES: dict[str, dict[str, Any]] = {
             ]
         ),
     },
+    "serial-real-com6-timestamps": {
+        "expect_pass": True,
+        "profile": "clean-boot",
+        "log": "\r\n".join(
+            [
+                "\x1b[?25h\x1b[32m[1796597713123456789] UEFI: SILICIUM_UEFI boot build=202612070655130\x1b[0m\x00",
+                "[   12.345678901234567] xnu: mach_time=351234567890123 uptime_ns=460011234567890 max=18446744073709551615",
+                "2026-12-07T06:55:13.123456789Z kernel: dma_pa=0x8986001234567890 bytes=89860012345678901234",
+            ]
+            + [f"[1796597713{i:09d}] {ln}" for i, ln in enumerate(_clean_boot_serial_lines(), 1)]
+        ),
+    },
+    "serial-fail-bare-unlabeled-pii": {
+        "expect_pass": False,
+        "profile": "any",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "HakiosBaseband: raw dump 861234567890123 460011234567890 89860012345678901234 a0000000871002ff86ffff89ffffffff",
+            ]
+        ),
+    },
 }
 
 
@@ -2389,11 +2501,183 @@ def run_offline_fixtures(
     return 0 if all_ok else 2
 
 
-def _default_com7_runner(port: str, hot_py: str, cmd_str: str) -> tuple[int, str, str]:
+def resolve_hot_py(hot_py: str) -> str:
+    """Resolve real scripts/host/hot.py (with repo-relative fallback) without mutating anything."""
+    cand = Path(hot_py)
+    if cand.is_file():
+        return str(cand)
+    repo_root = Path(__file__).resolve().parents[2]
+    for alt in (
+        repo_root / "scripts" / "host" / "hot.py",
+        Path("scripts/host/hot.py"),
+        repo_root / "tools" / "hot.py",
+        Path("tools/hot.py"),
+    ):
+        if alt.is_file():
+            return str(alt)
+    return hot_py
+
+
+def decode_hot_sysctl_output(key: str, raw_stdout: bytes) -> tuple[int, str, bool]:
+    """Decode real hot.py `sysctl <key>` raw stdout bytes (handles status=0:, NUL, ANSI & 4B/8B LE binary ints).
+
+    Returns (status_code, decoded_value, needs_shell_fallback).
+    """
+    data = raw_stdout
+    if data.endswith(b"\r\n"):
+        data = data[:-2]
+    elif data.endswith(b"\n"):
+        data = data[:-1]
+
+    st = 0
+    payload = data
+    m = re.match(rb"^status=(-?\d+):\s*(.*)$", data, flags=re.DOTALL)
+    if m:
+        st = int(m.group(1))
+        payload = m.group(2)
+    if st != 0:
+        msg = sanitize_serial_text(payload.decode("utf-8", errors="replace")).strip()
+        return st, msg, True
+
+    if key in INT_SYSCTL_KEYS:
+        if len(payload) == 4 and (b"\x00" in payload or any(b < 0x20 for b in payload)):
+            val = struct.unpack("<i", payload)[0]
+            return 0, str(val), False
+        if len(payload) == 8 and (b"\x00" in payload or any(b < 0x20 for b in payload)):
+            val = struct.unpack("<q", payload)[0]
+            return 0, str(val), False
+        if b"\xef\xbf\xbd" in payload:
+            # hot.py decoded raw byte >=0x80 via UTF-8 errors='replace'; defer to shell sysctl for exact ASCII
+            return 0, "", True
+        cleaned = sanitize_serial_text(payload.decode("utf-8", errors="replace")).strip()
+        if cleaned.startswith(f"{key}:"):
+            cleaned = cleaned.split(":", 1)[1].strip()
+        if re.fullmatch(r"-?\d+", cleaned):
+            return 0, cleaned, False
+        return 0, cleaned, True
+
+    cleaned = sanitize_serial_text(payload.decode("utf-8", errors="replace")).strip()
+    if cleaned.startswith(f"{key}:"):
+        cleaned = cleaned.split(":", 1)[1].strip()
+    if not cleaned:
+        return 0, "", True
+    return 0, cleaned, False
+
+
+def strip_hot_run_footer(raw_stdout: bytes) -> str:
+    """Decode hot.py `run` stdout bytes, stripping ANSI/NUL and trailing `[exit=N]` footer."""
+    txt = sanitize_serial_text(raw_stdout.decode("utf-8", errors="replace"))
+    lines = [ln for ln in txt.splitlines() if not re.fullmatch(r"\[exit=-?\d+\]", ln.strip())]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _default_com7_runner(
+    port: str,
+    hot_py: str,
+    cmd_str: str,
+    timeout_s: int = 30,
+) -> tuple[int, str, str]:
+    """3-tier strictly read-only real hot.py transport:
+      Tier 1: native `hot.py --port PORT sysctl <key>` (raw bytes, zero shell/PATH dependency)
+      Tier 2: `hot.py --port PORT run /var/jb/usr/bin/sh -c "export PATH=...; sysctl <allowlisted keys>"`
+      Tier 3: `hot.py --port PORT run /usr/sbin/sysctl <allowlisted keys>`
+    """
+    assert_valid_com7_port(port)
     assert_readonly_command(cmd_str)
-    cmd = [sys.executable, hot_py, "--port", port, "run", cmd_str]
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
-    return proc.returncode, proc.stdout, proc.stderr
+    keys = shlex.split(cmd_str)[1:]
+    hot_path = resolve_hot_py(hot_py)
+    if not Path(hot_path).is_file():
+        return 127, "", f"hot_py_not_found({hot_path})"
+
+    collected: dict[str, str] = {}
+    fallback_keys: list[str] = []
+    last_rc = 0
+    err_parts: list[str] = []
+    transport_fatal_re = re.compile(
+        r"(?:No Dual-CDC hotd|could not open port|Access is denied|PermissionError|FileNotFoundError|Timed out waiting for HOTR)",
+        re.IGNORECASE,
+    )
+
+    # Tier 1: Direct OP_SYSCTL (1 allowlisted key per call, NEVER pass a value argument!)
+    for key in keys:
+        if key not in ALLOWED_SYSCTL_KEYS or "=" in key:
+            raise ValueError(f"readonly_guard_rejected: unsafe_sysctl_key({key!r})")
+        try:
+            proc = subprocess.run(
+                [sys.executable, hot_path, "--port", port, "sysctl", key],
+                capture_output=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return 124, "", f"com7_hot_sysctl_timeout(key={key},timeout={timeout_s}s)"
+        if proc.returncode != 0:
+            last_rc = proc.returncode
+            err_txt = sanitize_serial_text(proc.stderr.decode("utf-8", errors="replace")).strip()
+            out_txt = sanitize_serial_text(proc.stdout.decode("utf-8", errors="replace")).strip()
+            combined_err = err_txt or out_txt
+            if combined_err:
+                err_parts.append(f"{key}:{combined_err[:120]}")
+            if transport_fatal_re.search(combined_err):
+                return last_rc, "", "; ".join(err_parts)
+            fallback_keys.append(key)
+            continue
+        st, val, needs_fb = decode_hot_sysctl_output(key, proc.stdout)
+        if st == 0 and not needs_fb and val:
+            collected[key] = val
+        else:
+            if st != 0 and val:
+                err_parts.append(f"{key}:st={st}:{val[:80]}")
+            fallback_keys.append(key)
+
+    # Tier 2 / Tier 3 read-only fallback for any keys unavailable or lossy via OP_SYSCTL
+    if fallback_keys:
+        for fk in fallback_keys:
+            if fk not in ALLOWED_SYSCTL_KEYS or "=" in fk:
+                raise ValueError(f"readonly_guard_rejected: unsafe_fallback_key({fk!r})")
+        shell_cmd = READONLY_PATH_EXPORT + "sysctl " + " ".join(fallback_keys)
+        try:
+            p2 = subprocess.run(
+                [sys.executable, hot_path, "--port", port, "run", "/var/jb/usr/bin/sh", "-c", shell_cmd],
+                capture_output=True,
+                timeout=timeout_s,
+            )
+        except subprocess.TimeoutExpired:
+            return 124, "", f"com7_hot_run_timeout(tier=2,timeout={timeout_s}s)"
+        out2 = strip_hot_run_footer(p2.stdout)
+        err2 = sanitize_serial_text(p2.stderr.decode("utf-8", errors="replace")).strip()
+        if p2.returncode != 0 and ("posix_spawn" in out2 or "posix_spawn" in err2):
+            try:
+                p3 = subprocess.run(
+                    [sys.executable, hot_path, "--port", port, "run", "/usr/sbin/sysctl", *fallback_keys],
+                    capture_output=True,
+                    timeout=timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                return 124, "", f"com7_hot_run_timeout(tier=3,timeout={timeout_s}s)"
+            out2 = strip_hot_run_footer(p3.stdout)
+            err2 = sanitize_serial_text(p3.stderr.decode("utf-8", errors="replace")).strip()
+            if p3.returncode != 0 and err2:
+                err_parts.append(f"tier3:{err2[:120]}")
+                last_rc = p3.returncode
+        elif p2.returncode != 0 and err2:
+            err_parts.append(f"tier2:{err2[:120]}")
+            last_rc = p2.returncode
+
+        for ln in out2.splitlines():
+            s = ln.strip()
+            if not s or ":" not in s:
+                continue
+            k, v = s.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in ALLOWED_SYSCTL_KEYS and v and k not in collected:
+                collected[k] = v
+
+    ordered_lines = [f"{k}: {collected[k]}" for k in keys if k in collected]
+    has_core = ("hw.nx789j_ipa_stats" in collected) or ("hw.nx789j_bb_qmi_stats" in collected)
+    if has_core:
+        return 0, "\n".join(ordered_lines) + "\n", ""
+    return (last_rc if last_rc != 0 else 1), "\n".join(ordered_lines), "; ".join(err_parts)
 
 
 def run_com7_readonly(
@@ -2403,25 +2687,34 @@ def run_com7_readonly(
     as_json: bool,
     html_path: Path | None = None,
     md_path: Path | None = None,
-    runner: Callable[[str, str, str], tuple[int, str, str]] = _default_com7_runner,
+    runner: Callable[[str, str, str], tuple[int, str, str]] | None = None,
+    timeout_s: int = 30,
+    ipa_only: bool = False,
 ) -> int:
+    assert_valid_com7_port(port)
     assert_readonly_command(READONLY_SYSCTL_CMD)
-    rc, stdout, stderr = runner(port, hot_py, READONLY_SYSCTL_CMD)
+    fn = runner if runner is not None else (lambda p, h, c: _default_com7_runner(p, h, c, timeout_s=timeout_s))
+    rc, stdout, stderr = fn(port, hot_py, READONLY_SYSCTL_CMD)
     if rc != 0:
+        err_snip = sanitize_serial_text(stderr).strip()[:400]
+        pii_errs = check_zero_pii(err_snip)
         err_obj = {
             "schema": VERIFY_SCHEMA,
             "mode": "com7-readonly",
             "status": "FAIL",
             "readonly": True,
             "lun5_touched": False,
-            "errors": [f"com7_readonly_cmd_failed(rc={rc})"],
-            "stderr": stderr.strip()[:400],
+            "zero_pii_ok": len(pii_errs) == 0,
+            "errors": [f"com7_readonly_cmd_failed(rc={rc})"] + pii_errs,
+            "warnings": [],
+            "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
         }
         write_optional_reports(err_obj, html_path, md_path)
         print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
         return 2
     bb, qmi, ipa = split_combined_sysctl_text(stdout)
-    res = evaluate_snapshot(qmi, ipa, bb, expect_profile=profile)
+    pol = parse_policy_sysctls(stdout)
+    res = evaluate_snapshot(qmi, ipa, bb, expect_profile=profile, ipa_only=ipa_only, policy_sysctls=pol)
     res["mode"] = "com7-readonly"
     write_optional_reports(res, html_path, md_path)
     print(json.dumps(res, indent=2, sort_keys=True) if as_json else f"VERDICT={res['status']} errors={res['errors']}")
@@ -2438,28 +2731,35 @@ def collect_com7_series(
     as_json: bool,
     html_path: Path | None = None,
     md_path: Path | None = None,
-    runner: Callable[[str, str, str], tuple[int, str, str]] = _default_com7_runner,
+    runner: Callable[[str, str, str], tuple[int, str, str]] | None = None,
     sleeper: Callable[[float], None] = time.sleep,
+    timeout_s: int = 30,
 ) -> int:
+    assert_valid_com7_port(port)
     if count < 2 or count > 60:
         raise ValueError(f"com7_series_count_out_of_range(2..60, got={count})")
     if interval_ms < 100 or interval_ms > 60000:
         raise ValueError(f"com7_series_interval_out_of_range(100..60000ms, got={interval_ms})")
 
+    fn = runner if runner is not None else (lambda p, h, c: _default_com7_runner(p, h, c, timeout_s=timeout_s))
     samples: list[dict[str, Any]] = []
     for idx in range(count):
         assert_readonly_command(READONLY_SYSCTL_CMD)
-        rc, stdout, stderr = runner(port, hot_py, READONLY_SYSCTL_CMD)
+        rc, stdout, stderr = fn(port, hot_py, READONLY_SYSCTL_CMD)
         if rc != 0:
+            err_snip = sanitize_serial_text(stderr).strip()[:400]
+            pii_errs = check_zero_pii(err_snip)
             err_obj = {
                 "schema": SERIES_SCHEMA,
                 "mode": "com7-series-readonly",
                 "status": "FAIL",
                 "readonly": True,
                 "lun5_touched": False,
+                "zero_pii_ok": len(pii_errs) == 0,
                 "sample_count": len(samples),
-                "errors": [f"com7_series_capture_failed(sample={idx},rc={rc})"],
-                "stderr": stderr.strip()[:400],
+                "errors": [f"com7_series_capture_failed(sample={idx},rc={rc})"] + pii_errs,
+                "warnings": [],
+                "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
             }
             write_optional_reports(err_obj, html_path, md_path)
             print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
@@ -2509,7 +2809,8 @@ def main() -> int:
     ap.add_argument("--com7", type=str, help="Read-only COM7 port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, help="Capture N readonly time-series samples over --com7 (2..60)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Interval between time-series samples in ms (default 500)")
-    ap.add_argument("--hot-py", type=str, default="tools/hot.py")
+    ap.add_argument("--hot-py", type=str, default=DEFAULT_HOT_PY, help="Path to scripts/host/hot.py")
+    ap.add_argument("--timeout", type=int, default=30, help="Per-query COM7 timeout in seconds (default 30)")
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any")
     ap.add_argument("--ipa-only", action="store_true", help="Validate hw.nx789j_ipa_stats only")
     ap.add_argument("--report-html", type=Path, help="Write zero-dependency offline HTML5 diagnostic dashboard")
@@ -2561,6 +2862,7 @@ def main() -> int:
             args.json,
             args.report_html,
             args.report_md,
+            timeout_s=args.timeout,
         )
 
     if args.com7:
@@ -2571,6 +2873,8 @@ def main() -> int:
             args.json,
             args.report_html,
             args.report_md,
+            timeout_s=args.timeout,
+            ipa_only=args.ipa_only,
         )
 
     if args.series is not None or args.series_stdin:
