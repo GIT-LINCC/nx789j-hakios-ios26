@@ -2283,6 +2283,10 @@ def gate4_arm64_link_and_arm64e_spec(repo: Path) -> None:
         "cam3ad_csl_shim.c",
         "cam3ad_spectra_exec.c",
         "cam3ad_swreg.c",
+        "cam3ad_udc_dehaze.c",
+        "cam3ad_stock_opencl_shim.c",
+        "cam3ad_mfnr_network.c",
+        "cam3ad_m3_m4_fusion.c",
         "bionic_elf.c",
         "bionic_shims.c",
     ]
@@ -2317,9 +2321,9 @@ def gate4_arm64_link_and_arm64e_spec(repo: Path) -> None:
         dups = {k: v for k, v in defs.items() if len(v) > 1}
         assert not dups, f"Duplicate global symbols across 11-TU cam3ad: {dups}"
 
-        # 2. Link unified 11-TU arm64 cam3ad & codesign -v
-        cam3ad_bin = td_path / "cam3ad_m2_11tu_arm64"
-        subprocess.run(base_flags + [str(o) for o in objs] + ["-lm", "-o", str(cam3ad_bin)], env=env, check=True)
+        # 2. Link unified 15-TU arm64 cam3ad & codesign -v
+        cam3ad_bin = td_path / "cam3ad_m2_15tu_arm64"
+        subprocess.run(base_flags + [str(o) for o in objs] + ["-lm", "-lz", "-lpthread", "-o", str(cam3ad_bin)], env=env, check=True)
         codesign = shutil.which("codesign", path=env["PATH"])
         if codesign:
             subprocess.run([codesign, "-f", "-s", "-", str(cam3ad_bin)], env=env, check=True)
