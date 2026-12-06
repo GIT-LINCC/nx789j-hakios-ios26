@@ -1693,9 +1693,217 @@ static void hotd_serve_fd(int fd)
     upload_abort();
 }
 
+/* ========================================================================== *
+ * v37 Boot-Time Stale GPU Shader Cache GC (RedwoodMetal/m2v + legacy shared) *
+ *                                                                            *
+ * Prevents unbounded HFS+ /private/var growth across GPU upgrades (~90 MiB   *
+ * per RedwoodMetal runtime-<hash> generation) while keeping the newest warm  *
+ * active runtime-<hash> cache, prime-* tables, and mesa_shader_cache intact. *
+ * Runs ONCE at early boot (--patch-clocks-only, before launchd/SpringBoard). *
+ * ========================================================================== */
+
+struct hotd_cache_gc_stats {
+    uint32_t kept_runtime_dirs;
+    uint32_t pruned_runtime_dirs;
+    uint32_t pruned_legacy_shared;
+    uint32_t removed_dirs;
+    uint32_t removed_files;
+    uint64_t freed_bytes;
+    char     kept_name[80];
+};
+
+static bool hotd_is_runtime_cache_name(const char *name)
+{
+    if (name == NULL || strncmp(name, "runtime-", 8) != 0) return false;
+    const char *hex = name + 8;
+    size_t hlen = strlen(hex);
+    if (hlen < 16u || hlen > 64u) return false;
+    for (size_t i = 0; i < hlen; i++) {
+        char c = hex[i];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static time_t hotd_dir_max_mtime(const char *path, int depth)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    time_t best = st.st_mtime;
+    if (!S_ISDIR(st.st_mode) || depth >= 6) return best;
+
+    DIR *d = opendir(path);
+    if (d == NULL) return best;
+    struct dirent *de;
+    char child[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat cst;
+        if (lstat(child, &cst) != 0) continue;
+        if (S_ISLNK(cst.st_mode)) continue;
+        if (cst.st_mtime > best) best = cst.st_mtime;
+        if (S_ISDIR(cst.st_mode)) {
+            time_t sub = hotd_dir_max_mtime(child, depth + 1);
+            if (sub > best) best = sub;
+        }
+    }
+    closedir(d);
+    return best;
+}
+
+static bool hotd_rm_tree_safe(const char *path, int depth,
+    uint32_t *dirs_rm, uint32_t *files_rm, uint64_t *bytes_freed)
+{
+    if (depth > 8) return false;
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode)) {
+        /* Never follow symlinks: unlink symlink or regular file directly */
+        uint64_t sz = S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0ULL;
+        if (unlink(path) != 0) return false;
+        if (files_rm != NULL) (*files_rm)++;
+        if (bytes_freed != NULL) (*bytes_freed) += sz;
+        return true;
+    }
+
+    DIR *d = opendir(path);
+    if (d == NULL) return false;
+    bool all_ok = true;
+    struct dirent *de;
+    char child[512];
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) {
+            all_ok = false;
+            continue;
+        }
+        if (!hotd_rm_tree_safe(child, depth + 1, dirs_rm, files_rm, bytes_freed)) {
+            all_ok = false;
+        }
+    }
+    closedir(d);
+    if (rmdir(path) != 0) return false;
+    if (dirs_rm != NULL) (*dirs_rm)++;
+    return all_ok;
+}
+
+#ifdef HOTD_HOST_TEST
+void hotd_prune_stale_gpu_caches(const char *caches_root, struct hotd_cache_gc_stats *stats_out);
+#else
+static
+#endif
+void hotd_prune_stale_gpu_caches(const char *caches_root, struct hotd_cache_gc_stats *stats_out)
+{
+    struct hotd_cache_gc_stats st;
+    memset(&st, 0, sizeof(st));
+    if (caches_root == NULL || caches_root[0] == '\0') {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    char m2v_dir[512];
+    int n = snprintf(m2v_dir, sizeof(m2v_dir), "%s/RedwoodMetal/m2v", caches_root);
+    if (n <= 0 || (size_t)n >= sizeof(m2v_dir)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct stat dst;
+    if (lstat(m2v_dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+        if (stats_out != NULL) *stats_out = st;
+        return;
+    }
+
+    struct rt_entry {
+        char   name[80];
+        time_t mtime;
+    };
+    struct rt_entry entries[64];
+    uint32_t count = 0;
+
+    DIR *d = opendir(m2v_dir);
+    if (d != NULL) {
+        struct dirent *de;
+        char full[512];
+        while ((de = readdir(d)) != NULL && count < 64u) {
+            if (!hotd_is_runtime_cache_name(de->d_name)) continue;
+            if (strlen(de->d_name) >= sizeof(entries[0].name)) continue;
+            int fn = snprintf(full, sizeof(full), "%s/%s", m2v_dir, de->d_name);
+            if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+            struct stat est;
+            if (lstat(full, &est) != 0 || !S_ISDIR(est.st_mode)) continue; /* skips symlinks */
+            snprintf(entries[count].name, sizeof(entries[count].name), "%s", de->d_name);
+            entries[count].mtime = hotd_dir_max_mtime(full, 0);
+            count++;
+        }
+        closedir(d);
+    }
+
+    if (count > 0u) {
+        uint32_t best = 0u;
+        for (uint32_t i = 1u; i < count; i++) {
+            if (entries[i].mtime > entries[best].mtime ||
+                (entries[i].mtime == entries[best].mtime &&
+                 strcmp(entries[i].name, entries[best].name) > 0)) {
+                best = i;
+            }
+        }
+        st.kept_runtime_dirs = 1u;
+        snprintf(st.kept_name, sizeof(st.kept_name), "%s", entries[best].name);
+
+        char target[512];
+        for (uint32_t i = 0u; i < count; i++) {
+            if (i == best) continue;
+            int tn = snprintf(target, sizeof(target), "%s/%s", m2v_dir, entries[i].name);
+            if (tn <= 0 || (size_t)tn >= sizeof(target)) continue;
+            if (hotd_rm_tree_safe(target, 0, &st.removed_dirs, &st.removed_files, &st.freed_bytes)) {
+                st.pruned_runtime_dirs++;
+            }
+        }
+
+        /* Remove abandoned legacy com.redwood.m2v-shared ONLY if imported sentinel & active runtime-* exist */
+        char imp_path[512], leg_path[512];
+        int in = snprintf(imp_path, sizeof(imp_path), "%s/imported", m2v_dir);
+        int ln = snprintf(leg_path, sizeof(leg_path), "%s/com.redwood.m2v-shared", caches_root);
+        struct stat imp_st, leg_st;
+        if (in > 0 && (size_t)in < sizeof(imp_path) &&
+            ln > 0 && (size_t)ln < sizeof(leg_path) &&
+            lstat(imp_path, &imp_st) == 0 && S_ISREG(imp_st.st_mode) &&
+            lstat(leg_path, &leg_st) == 0 && S_ISDIR(leg_st.st_mode)) {
+            if (hotd_rm_tree_safe(leg_path, 0, &st.removed_dirs, &st.removed_files, &st.freed_bytes)) {
+                st.pruned_legacy_shared = 1u;
+            }
+        }
+    }
+
+    if (st.pruned_runtime_dirs > 0u || st.pruned_legacy_shared > 0u) {
+        klog("hotd: gpu-cache-gc kept=%s pruned_rt=%u legacy=%u dirs=%u files=%u freed=%llu KiB\n",
+            st.kept_name[0] ? st.kept_name : "none",
+            st.pruned_runtime_dirs, st.pruned_legacy_shared,
+            st.removed_dirs, st.removed_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+    }
+    if (stats_out != NULL) *stats_out = st;
+}
+
 #ifndef HOTD_HOST_TEST
 int main(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "--prune-gpu-caches") == 0) {
+        struct hotd_cache_gc_stats st;
+        const char *root = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : "/private/var/mobile/Library/Caches";
+        hotd_prune_stale_gpu_caches(root, &st);
+        printf("GPU_CACHE_GC kept=%s pruned_rt=%u legacy=%u dirs=%u files=%u freed_kib=%llu\n",
+            st.kept_name[0] ? st.kept_name : "none",
+            st.pruned_runtime_dirs, st.pruned_legacy_shared,
+            st.removed_dirs, st.removed_files,
+            (unsigned long long)(st.freed_bytes / 1024ULL));
+        return 0;
+    }
     if (argc >= 2 && strcmp(argv[1], "--patch-clocks-only") == 0) {
         /* Patch & kernel-wire all 10 audio/haptic frameworks FIRST (outside launchd's 6 MB
          * Jetsam limit), then commit swift-clock as the completion sentinel for hotd daemon. */
@@ -1705,6 +1913,8 @@ int main(int argc, char **argv)
         } else {
             klog("hotd: audio-clock[pre-launchd] incomplete; deferring swift-clock sentinel to daemon\n");
         }
+        /* Reclaim stale GPU runtime-* shader caches before launchd/SpringBoard start */
+        hotd_prune_stale_gpu_caches("/private/var/mobile/Library/Caches", NULL);
         return 0;
     }
     signal(SIGPIPE, SIG_IGN);

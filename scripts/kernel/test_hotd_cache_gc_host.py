@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Host ASan+UBSan verification suite for v37 hotd boot-time GPU shader cache GC."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+HOTD_C = REPO / "userland/hotd.c"
+
+HARNESS_C = r"""
+#define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE 1
+#define _DEFAULT_SOURCE 1
+#define HOTD_HOST_TEST 1
+
+#include <assert.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include "hotd.c"
+
+static void mkdir_p(const char *p) {
+    assert(mkdir(p, 0755) == 0 || errno == EEXIST);
+}
+
+static void write_dummy(const char *p, size_t sz, time_t mtime) {
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    char buf[1024];
+    memset(buf, 0x5a, sizeof(buf));
+    size_t rem = sz;
+    while (rem > 0) {
+        size_t chunk = rem > sizeof(buf) ? sizeof(buf) : rem;
+        assert(write(fd, buf, chunk) == (ssize_t)chunk);
+        rem -= chunk;
+    }
+    close(fd);
+    struct timespec ts[2] = { { mtime, 0 }, { mtime, 0 } };
+    assert(utimensat(AT_FDCWD, p, ts, 0) == 0);
+}
+
+static void set_mtime(const char *p, time_t mtime) {
+    struct timespec ts[2] = { { mtime, 0 }, { mtime, 0 } };
+    assert(utimensat(AT_FDCWD, p, ts, AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+static bool exists_lstat(const char *p) {
+    struct stat st;
+    return lstat(p, &st) == 0;
+}
+
+int main(void) {
+    char base[] = "/tmp/hotd_gc_test_XXXXXX";
+    assert(mkdtemp(base) != NULL);
+
+    char caches[256], rm[256], m2v[256], mesa[256], legacy[256], victim_dir[256], victim_file[256];
+    snprintf(caches, sizeof(caches), "%s/Caches", base);
+    snprintf(rm, sizeof(rm), "%s/RedwoodMetal", caches);
+    snprintf(m2v, sizeof(m2v), "%s/m2v", rm);
+    snprintf(mesa, sizeof(mesa), "%s/mesa", rm);
+    snprintf(legacy, sizeof(legacy), "%s/com.redwood.m2v-shared", caches);
+    snprintf(victim_dir, sizeof(victim_dir), "%s/outside_victim_dir", base);
+    snprintf(victim_file, sizeof(victim_file), "%s/keep.txt", victim_dir);
+
+    mkdir_p(caches);
+    mkdir_p(rm);
+    mkdir_p(m2v);
+    mkdir_p(mesa);
+    mkdir_p(legacy);
+    mkdir_p(victim_dir);
+    write_dummy(victim_file, 128, 1700000000);
+
+    /* Non-runtime artifacts that MUST survive */
+    char prime[320], mesa_f[320], bad_rt[320], leg_f[320];
+    snprintf(prime, sizeof(prime), "%s/prime-fn2", m2v);
+    snprintf(mesa_f, sizeof(mesa_f), "%s/shader.bin", mesa);
+    snprintf(bad_rt, sizeof(bad_rt), "%s/runtime-not_hex_keep_me_12345", m2v);
+    snprintf(leg_f, sizeof(leg_f), "%s/old.bin", legacy);
+    write_dummy(prime, 2048, 1700000000);
+    write_dummy(mesa_f, 4096, 1700000000);
+    mkdir_p(bad_rt);
+    write_dummy(leg_f, 8192, 1700000000);
+
+    /* Create 3 runtime-* dirs:
+     *   rt_a: parent mtime=1000, child mtime=5000 (NEWEST by child mtime -> MUST BE KEPT!)
+     *   rt_b: parent mtime=3000, child mtime=3000 (older -> MUST BE PRUNED)
+     *   rt_c: parent mtime=2000, contains symlink to victim_file (older -> PRUNED, victim untouched!)
+     *   rt_sym: symlink to victim_dir (MUST NOT be followed or deleted!)
+     */
+    char rt_a[320], rt_a_sub[384], rt_a_f[420];
+    char rt_b[320], rt_b_f[384];
+    char rt_c[320], rt_c_f[384], rt_c_sym[384];
+    char rt_sym[320];
+
+    snprintf(rt_a, sizeof(rt_a), "%s/runtime-11111111111111111111111111111111", m2v);
+    snprintf(rt_a_sub, sizeof(rt_a_sub), "%s/sub", rt_a);
+    snprintf(rt_a_f, sizeof(rt_a_f), "%s/pipe.bin", rt_a_sub);
+    mkdir_p(rt_a); mkdir_p(rt_a_sub);
+    write_dummy(rt_a_f, 1024, 1700005000);
+    set_mtime(rt_a_sub, 1700001000);
+    set_mtime(rt_a, 1700001000);
+
+    snprintf(rt_b, sizeof(rt_b), "%s/runtime-22222222222222222222222222222222", m2v);
+    snprintf(rt_b_f, sizeof(rt_b_f), "%s/old1.bin", rt_b);
+    mkdir_p(rt_b);
+    write_dummy(rt_b_f, 4096, 1700003000);
+    set_mtime(rt_b, 1700003000);
+
+    snprintf(rt_c, sizeof(rt_c), "%s/runtime-33333333333333333333333333333333", m2v);
+    snprintf(rt_c_f, sizeof(rt_c_f), "%s/old2.bin", rt_c);
+    snprintf(rt_c_sym, sizeof(rt_c_sym), "%s/escape_link", rt_c);
+    mkdir_p(rt_c);
+    write_dummy(rt_c_f, 2048, 1700002000);
+    assert(symlink(victim_file, rt_c_sym) == 0);
+    set_mtime(rt_c, 1700002000);
+
+    snprintf(rt_sym, sizeof(rt_sym), "%s/runtime-44444444444444444444444444444444", m2v);
+    assert(symlink(victim_dir, rt_sym) == 0);
+
+    /* Pass 1: WITHOUT imported sentinel -> prunes rt_b & rt_c, KEEPS rt_a & legacy & victims */
+    struct hotd_cache_gc_stats st;
+    hotd_prune_stale_gpu_caches(caches, &st);
+    assert(st.kept_runtime_dirs == 1u);
+    assert(strcmp(st.kept_name, "runtime-11111111111111111111111111111111") == 0);
+    assert(st.pruned_runtime_dirs == 2u);
+    assert(st.pruned_legacy_shared == 0u);
+    assert(st.freed_bytes == 6144ULL);
+    assert(exists_lstat(rt_a) && exists_lstat(rt_a_f));
+    assert(!exists_lstat(rt_b) && !exists_lstat(rt_c));
+    assert(exists_lstat(prime) && exists_lstat(mesa_f) && exists_lstat(bad_rt));
+    assert(exists_lstat(legacy) && exists_lstat(leg_f));
+    assert(exists_lstat(victim_dir) && exists_lstat(victim_file));
+    assert(exists_lstat(rt_sym));
+
+    /* Pass 2: Add imported sentinel -> removes legacy com.redwood.m2v-shared, keeps rt_a */
+    char imp[320];
+    snprintf(imp, sizeof(imp), "%s/imported", m2v);
+    write_dummy(imp, 0, 1700004000);
+    hotd_prune_stale_gpu_caches(caches, &st);
+    assert(st.kept_runtime_dirs == 1u);
+    assert(st.pruned_runtime_dirs == 0u);
+    assert(st.pruned_legacy_shared == 1u);
+    assert(st.freed_bytes == 8192ULL);
+    assert(!exists_lstat(legacy));
+    assert(exists_lstat(rt_a) && exists_lstat(rt_a_f) && exists_lstat(imp));
+    assert(exists_lstat(victim_dir) && exists_lstat(victim_file));
+
+    /* Pass 3: Idempotent no-op when already clean */
+    hotd_prune_stale_gpu_caches(caches, &st);
+    assert(st.kept_runtime_dirs == 1u && st.pruned_runtime_dirs == 0u &&
+           st.pruned_legacy_shared == 0u && st.freed_bytes == 0ULL);
+
+    /* Cleanup temp test root */
+    (void)hotd_rm_tree_safe(base, 0, NULL, NULL, NULL);
+    printf("HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS\n");
+    return 0;
+}
+"""
+
+
+def main() -> int:
+    assert b"\r" not in HOTD_C.read_bytes(), "CR found in userland/hotd.c"
+    assert b"\r" not in Path(__file__).read_bytes(), "CR found in test script"
+    cc = shutil.which("clang") or shutil.which("gcc")
+    assert cc is not None, "No host C compiler"
+    with tempfile.TemporaryDirectory(prefix="hotd_gc_test_") as td:
+        src = Path(td) / "harness.c"
+        exe = Path(td) / "harness"
+        src.write_text(HARNESS_C, encoding="utf-8")
+        cmd = [
+            cc, "-std=c11", "-O2", "-g",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-I", str(HOTD_C.parent),
+            str(src), "-o", str(exe),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stderr)
+            raise AssertionError(f"compile failed rc={r.returncode}")
+        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        print(run.stdout.strip())
+        if run.returncode != 0 or "HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS" not in run.stdout:
+            print(run.stderr)
+            raise AssertionError(f"test run failed rc={run.returncode}")
+    print("ALL_HOTD_CACHE_GC_HOST_GATES_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
