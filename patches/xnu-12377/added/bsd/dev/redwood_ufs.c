@@ -442,7 +442,19 @@ ufs_efs_gate_part(uint32_t part, enum hakios_bb_efs_op op, uint64_t lba, uint64_
 		}
 	}
 	pname[sizeof(pname) - 1u] = '\0';
-	lun = (p->lun != 0xffu) ? p->lun : ufs_lun[part];
+	{
+		uint8_t plun = p->lun;
+		uint8_t klun = ufs_lun[part];
+
+		if (plun == 5u || klun == 5u) {
+			lun = 5u;
+		} else if (plun != 0xffu && klun != 0xffu && plun != klun) {
+			/* Shared-page vs kernel LUN disagreement: fail closed */
+			return hakios_bb_efs_gate_check(NULL, op, caller);
+		} else {
+			lun = (plun != 0xffu) ? plun : klun;
+		}
+	}
 	t.lun = lun;
 	t.unit = p->unit;
 	t.name = pname;
@@ -954,7 +966,7 @@ ufs_var_write_mailbox(uint64_t offset, const uint8_t *src, uint64_t len)
 		return ENXIO;
 	}
 	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_WRITE,
-	    UFS_NX_VAR_FIRST + (offset / nbs), len / nbs, "ufs_var_write_mailbox") != 0) {
+	    UFS_NX_VAR_FIRST + (offset / nbs), ufs_efs_gate_blocks(len), "ufs_var_write_mailbox") != 0) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EPERM;
 	}
@@ -1018,7 +1030,7 @@ ufs_var_write(uint64_t offset, const uint8_t *src, uint64_t len)
 		return ENXIO;
 	}
 	if (ufs_efs_gate_part((uint32_t)ufs_write_part, HAKIOS_UFS_OP_WRITE,
-	    UFS_NX_VAR_FIRST + (offset / 4096ULL), len / 4096ULL, "ufs_var_write") != 0) {
+	    UFS_NX_VAR_FIRST + (offset / 4096ULL), ufs_efs_gate_blocks(len), "ufs_var_write") != 0) {
 		os_atomic_inc(&ufs_write_refused, relaxed);
 		return EPERM;
 	}
@@ -1251,9 +1263,11 @@ ufs_strategy(buf_t bp)
 		return;
 	}
 	if (!(buf_flags(bp) & B_READ)) {
+		uint64_t bsz = (ufs_bsize[part] >= 512u && ufs_bsize[part] <= 4096u) ? (uint64_t)ufs_bsize[part] : 4096ULL;
+		uint64_t div = 4096ULL / bsz;
+		uint64_t glba = buf_blkno(bp) >= 0 ? ((uint64_t)buf_blkno(bp) / (div != 0ULL ? div : 1ULL)) : 0ULL;
 		int gate_err = ufs_efs_gate_part(part, HAKIOS_UFS_OP_WRITE,
-		    buf_blkno(bp) >= 0 ? (uint64_t)buf_blkno(bp) : 0ULL,
-		    (uint64_t)buf_count(bp) / 4096ULL, "ufs_strategy");
+		    glba, ufs_efs_gate_blocks((uint64_t)buf_count(bp)), "ufs_strategy");
 		buf_seterror(bp, gate_err != 0 ? gate_err : EROFS); /* /dev/ufs_unixnu and all GPT block devices NEVER write */
 		buf_biodone(bp);
 		return;

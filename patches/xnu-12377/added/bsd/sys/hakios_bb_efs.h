@@ -27,12 +27,55 @@ enum hakios_efs_part {
 	HAKIOS_EFS_COUNT
 };
 
+#define HAKIOS_EFS_MAX_IOVEC    255u
+#define HAKIOS_EFS_PART_MASK_ALL ((1u << HAKIOS_EFS_COUNT) - 1u)
+
+struct hakios_efs_iovec {
+	uint64_t off;
+	void    *buf;
+	size_t   len;
+};
+
+struct hakios_efs_const_iovec {
+	uint64_t    off;
+	const void *buf;
+	size_t      len;
+};
+
+struct hakios_efs_status {
+	uint32_t enabled;
+	uint32_t ready;
+	uint32_t epoch;
+	uint32_t dirty_mask;
+	uint32_t tamper_latched;
+	uint32_t fsg_readonly;
+	uint64_t denied;
+	uint64_t verify_ok;
+	uint64_t verify_fail;
+	uint64_t rollbacks;
+	uint64_t rollback_errs;
+	uint64_t iovec_rejected;
+	uint64_t fsg_ro_blocked;
+	uint64_t shadow_reads;
+	uint64_t shadow_writes;
+};
+
 int      hakios_bb_efs_load(void);
 bool     hakios_bb_efs_ready(void);
 uint64_t hakios_bb_efs_size(enum hakios_efs_part p);
 int      hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);
 int      hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);
+int      hakios_bb_efs_read_iovec(enum hakios_efs_part p, const struct hakios_efs_iovec *iov, size_t niov);
+int      hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *iov, size_t niov);
 int      hakios_bb_efs_verify(void);
+int      hakios_bb_efs_reset_shadow(uint32_t part_mask);
+void     hakios_bb_efs_set_fsg_readonly(bool ro);
+bool     hakios_bb_efs_is_fsg_readonly(void);
+bool     hakios_bb_efs_tamper_latched(void);
+uint32_t hakios_bb_efs_dirty_mask(void);
+uint32_t hakios_bb_efs_epoch(void);
+void     hakios_bb_efs_get_status(struct hakios_efs_status *out);
+size_t   hakios_bb_efs_format_status(char *out, size_t cap);
 
 /* ---- Unified UFS write-gate policy interface (kernel + host tests) ---- */
 

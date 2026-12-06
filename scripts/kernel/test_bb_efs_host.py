@@ -83,14 +83,36 @@ def gate1_lf_and_static_invariants() -> None:
         "hakios_bb_efs_size(enum hakios_efs_part p);",
         "hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len);",
         "hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_t len);",
+        "hakios_bb_efs_read_iovec(enum hakios_efs_part p, const struct hakios_efs_iovec *iov, size_t niov);",
+        "hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *iov, size_t niov);",
         "hakios_bb_efs_verify(void);",
+        "hakios_bb_efs_reset_shadow(uint32_t part_mask);",
+        "hakios_bb_efs_set_fsg_readonly(bool ro);",
+        "hakios_bb_efs_tamper_latched(void);",
+        "hakios_bb_efs_get_status(struct hakios_efs_status *out);",
+        "hakios_bb_efs_format_status(char *out, size_t cap);",
     ):
         assert token in efs_h, f"Missing required interface token {token!r} in hakios_bb_efs.h"
 
-    # 2. Sysctl & boot-arg bb_efs (default 0) in hakios_bb_efs.c
+    # 2. Sysctl (ALL strictly CTLFLAG_RD) & boot-arg bb_efs (default 0) in hakios_bb_efs.c
+    efs_c_code = strip_c_comments(efs_c)
     assert "SYSCTL_NODE(_kern, OID_AUTO, hakios_bb_efs" in efs_c
     assert "SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, denied" in efs_c
+    assert "SYSCTL_PROC(_kern_hakios_bb_efs, OID_AUTO, status," in efs_c
+    for m in re.finditer(r"SYSCTL_(?:NODE|UINT|QUAD|PROC)\([^;]+\);", efs_c_code, flags=re.S):
+        assert "CTLFLAG_RD" in m.group(0) and "CTLFLAG_RW" not in m.group(0), (
+            f"Non-RO sysctl in hakios_bb_efs.c: {m.group(0)}"
+        )
     assert 'PE_parse_boot_argn("bb_efs"' in efs_c
+    assert "efs_secure_zero(" in efs_c_code, "Missing volatile efs_secure_zero() heap scrubber"
+    # hakios_bb_efs.c must NEVER call any UFS write function
+    for bad_w in ("ufs_write(", "ufs_var_write(", "ufshc_write(", "redwood_ufs_write(", "ufs_request("):
+        assert bad_w not in efs_c_code, f"Forbidden UFS write reference {bad_w!r} in hakios_bb_efs.c"
+    fmt_m = re.search(r"hakios_bb_efs_format_status\(.*?\n\}\n", efs_c_code, flags=re.S)
+    assert fmt_m is not None, "hakios_bb_efs_format_status() not found"
+    for lit in re.findall(r'"[^"]*"', fmt_m.group(0)):
+        for pii_tok in ("imei", "imsi", "iccid", "msisdn", "aid="):
+            assert pii_tok not in lit.lower(), f"Privacy violation in hakios_bb_efs_format_status: {lit}"
 
     # 3. Zero ml_io_unmap anywhere in owned C files
     for p, txt in ((EFS_H, efs_h), (EFS_C, efs_c), (UFS_C, ufs_c), (LOADER_C, loader_c)):
@@ -123,6 +145,18 @@ def gate1_lf_and_static_invariants() -> None:
     ufs_write_src = extract_between(ufs_c, "static int\nufs_write(", "static int\nufs_var_write(")
     assert "ufs_efs_gate_blocks(len)" in ufs_write_src, "ufs_write must use ceiling ufs_efs_gate_blocks(len)"
     assert 'offset / 4096ULL, len / 4096ULL, "ufs_write"' not in ufs_write_src
+    # Wave 6: ALL write-gate call sites in redwood_ufs.c must use ceiling ufs_efs_gate_blocks() (zero truncating /4096 or /nbs)
+    ufs_var_mb_src = extract_between(ufs_c, "static int\nufs_var_write_mailbox(", "static int\nufs_var_write(")
+    assert "ufs_efs_gate_blocks(len)" in ufs_var_mb_src, "ufs_var_write_mailbox must use ufs_efs_gate_blocks(len)"
+    assert "len / nbs, \"ufs_var_write_mailbox\"" not in ufs_var_mb_src
+    ufs_var_w_src = extract_between(ufs_c, "static int\nufs_var_write(", "static int\nufs_var_sync(")
+    assert "ufs_efs_gate_blocks(len)" in ufs_var_w_src, "ufs_var_write must use ufs_efs_gate_blocks(len)"
+    assert "len / 4096ULL, \"ufs_var_write\"" not in ufs_var_w_src
+    ufs_strat_src = extract_between(ufs_c, "static void\nufs_strategy(", "static int\nufs_ioctl(")
+    assert "ufs_efs_gate_blocks((uint64_t)buf_count(bp))" in ufs_strat_src, "ufs_strategy must use ufs_efs_gate_blocks()"
+    assert "(uint64_t)buf_count(bp) / 4096ULL" not in ufs_strat_src
+    # Wave 6: 0x9E SERVICE ACTION IN(16) restricted strictly to SA=0x10 (READ CAPACITY 16) in both kernel & loader
+    assert "(cdb[1] & 0x1fu) == 0x10u" in efs_c_code and "(cdb[1] & 0x1fu) == 0x10u" in strip_c_comments(loader_c)
     assert "BB_EFS_LOADER_SCSI_EX_GUARD_START" in loader_c and "BB_EFS_LOADER_SCSI_EX_GUARD_END" in loader_c
     scsi_guard_src = extract_between(loader_c, "/* BB_EFS_LOADER_SCSI_EX_GUARD_START */", "/* BB_EFS_LOADER_SCSI_EX_GUARD_END */")
     assert "if (direction == 1U || cdb[0] == 0x35U)" in scsi_guard_src
@@ -446,6 +480,12 @@ suite2_dual_write_gate(void)
         expect_gate_both(false, 0xff, 0xffff, "MODEMST1", NULL, 32, 0, 1, wops[i], "efs_MODEMST1_ci");
         expect_gate_both(false, 0xff, 0xffff, "fsg", NULL, 2080, 0, 1, wops[i], "efs_fsg");
         expect_gate_both(false, 0xff, 0xffff, "fsc", NULL, 3104, 0, 1, wops[i], "efs_fsc");
+        expect_gate_both(false, 0xff, 0xffff, "modem_fs1", NULL, 32, 0, 1, wops[i], "efs_modem_fs1");
+        expect_gate_both(false, 0xff, 0xffff, "modem_fs2", NULL, 1056, 0, 1, wops[i], "efs_modem_fs2");
+        expect_gate_both(false, 0xff, 0xffff, "modem_fsg", NULL, 2080, 0, 1, wops[i], "efs_modem_fsg");
+        expect_gate_both(false, 0xff, 0xffff, "modem_fsc", NULL, 3104, 0, 1, wops[i], "efs_modem_fsc");
+        expect_gate_both(false, 0xff, 0xffff, "fsg_a", NULL, 2080, 0, 1, wops[i], "efs_fsg_a");
+        expect_gate_both(false, 0xff, 0xffff, "fsc_a", NULL, 3104, 0, 1, wops[i], "efs_fsc_a");
         expect_gate_both(false, 0xff, 0xffff, "ztecfg", NULL, 3136, 0, 1, wops[i], "efs_ztecfg");
         expect_gate_both(false, 0xff, 0xffff, "ALIGN_TO_128K_2", NULL, 6, 0, 1, wops[i], "efs_align");
     }}
@@ -536,6 +576,15 @@ suite2_dual_write_gate(void)
     expect_scsi_both(false, 0, 1, cdb_write16, 16, "scsi_lun0_write16_deny");
     expect_scsi_both(true,  0, 1, cdb_write10, 10, "scsi_lun0_write10_pass_to_window");
     expect_scsi_both(true,  0, 0, cdb_sync, 10, "scsi_lun0_sync_pass_to_window");
+    /* 0x9E SERVICE ACTION IN(16): strictly READ CAPACITY(16) SA=0x10 allowed; all other SA denied */
+    const uint8_t cdb_rcap16[16]     = {{ 0x9e, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0 }};
+    const uint8_t cdb_9e_other[16]   = {{ 0x9e, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0 }};
+    const uint8_t cdb_9e_trunc[1]    = {{ 0x9e }};
+    expect_scsi_both(true,  5, 2, cdb_rcap16, 16, "scsi_lun5_rcap16_sa10_ok");
+    expect_scsi_both(false, 5, 2, cdb_9e_other, 16, "scsi_lun5_9e_sa12_deny");
+    expect_scsi_both(false, 5, 2, cdb_9e_trunc, 1, "scsi_lun5_9e_trunc_deny");
+    expect_scsi_both(false, 0, 2, cdb_9e_other, 16, "scsi_lun0_9e_sa12_deny");
+    expect_scsi_both(false, 0, 1, cdb_rcap16, 16, "scsi_lun0_rcap16_dir1_deny");
 
     /* 2G. loader.c core0 behavioral equivalence + D1-1 fail-closed unknown target guard */
     {{
@@ -979,13 +1028,161 @@ suite3_4_5_6_snapshot_shadow_verify(void)
     free(m.img);
 }}
 
+/* ---- Suite 7: rmtfs EFS crash/restart isolation, atomic multi-iovec, FSG RO guard & zero-PII status ---- */
+static void
+suite7_rmtfs_crash_restart_isolation(void)
+{{
+    struct mock_lun5 m = {{ 0 }};
+    uint8_t orig_fs1[256], orig_fs2[256], orig_fsg[128], rd0[64], rd1[64], rd2[64];
+    uint8_t patA[64], patB[64], patC[64];
+    struct hakios_efs_status st;
+    char sbuf[320];
+
+    m.img = (uint8_t *)malloc(MOCK_LUN5_BYTES);
+    assert(m.img != NULL);
+    build_nx789j_lun5_image(m.img);
+    m.trap_ztecfg = true;
+
+    hakios_bb_efs_test_reset(mock_lun5_reader, &m, true);
+    /* Reset before load -> ENXIO */
+    assert(hakios_bb_efs_reset_shadow(0u) == ENXIO);
+    assert(hakios_bb_efs_load() == 0);
+    assert(hakios_bb_efs_dirty_mask() == 0u);
+    assert(hakios_bb_efs_epoch() == 0u);
+    assert(!hakios_bb_efs_tamper_latched());
+    assert(!hakios_bb_efs_is_fsg_readonly());
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, orig_fs1, sizeof(orig_fs1)) == 0);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS2, 4096, orig_fs2, sizeof(orig_fs2)) == 0);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSG, 0, orig_fsg, sizeof(orig_fsg)) == 0);
+    g_checks += 9;
+
+    /* 7A. Clean no-op rollback performs ZERO LUN 5 reads and advances epoch
+     * (rollback_errs == 1 because the pre-load reset_shadow() above returned ENXIO). */
+    uint64_t reads_before_noop = m.read_calls;
+    assert(hakios_bb_efs_reset_shadow(0u) == 0);
+    assert(m.read_calls == reads_before_noop);
+    assert(hakios_bb_efs_epoch() == 1u);
+    hakios_bb_efs_get_status(&st);
+    assert(st.rollbacks == 1ULL && st.rollback_errs == 1ULL && st.dirty_mask == 0u);
+    g_checks += 4;
+
+    /* 7B. Atomic multi-iovec write: valid 3-entry batch succeeds; fault on entry 2 leaves 0 & 1 untouched */
+    memset(patA, 0xA1, sizeof(patA));
+    memset(patB, 0xB2, sizeof(patB));
+    memset(patC, 0xC3, sizeof(patC));
+    struct hakios_efs_const_iovec good_w[3] = {{
+        {{ 0ULL, patA, sizeof(patA) }},
+        {{ 128ULL, patB, sizeof(patB) }},
+        {{ 4194304ULL - sizeof(patC), patC, sizeof(patC) }},
+    }};
+    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, good_w, 3u) == 0);
+    assert(hakios_bb_efs_dirty_mask() == (1u << HAKIOS_EFS_FS1));
+
+    struct hakios_efs_iovec good_r[3] = {{
+        {{ 0ULL, rd0, sizeof(rd0) }},
+        {{ 128ULL, rd1, sizeof(rd1) }},
+        {{ 4194304ULL - sizeof(rd2), rd2, sizeof(rd2) }},
+    }};
+    assert(hakios_bb_efs_read_iovec(HAKIOS_EFS_FS1, good_r, 3u) == 0);
+    assert(memcmp(rd0, patA, sizeof(patA)) == 0);
+    assert(memcmp(rd1, patB, sizeof(patB)) == 0);
+    assert(memcmp(rd2, patC, sizeof(patC)) == 0);
+
+    /* Fault-injected batch: entry 0 & 1 valid (trying to overwrite with 0xEE), entry 2 OOB -> ZERO bytes changed! */
+    uint8_t poison[64];
+    memset(poison, 0xEE, sizeof(poison));
+    struct hakios_efs_const_iovec bad_oob[3] = {{
+        {{ 0ULL, poison, sizeof(poison) }},
+        {{ 128ULL, poison, sizeof(poison) }},
+        {{ 4194304ULL - 32ULL, poison, 64u }}, /* OOB by 32 B */
+    }};
+    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad_oob, 3u) == EINVAL);
+    /* Overflow on entry 1 */
+    struct hakios_efs_const_iovec bad_ovf[2] = {{
+        {{ 0ULL, poison, sizeof(poison) }},
+        {{ UINT64_MAX - 8ULL, poison, 16u }},
+    }};
+    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad_ovf, 2u) == EINVAL);
+    /* NULL buf with len>0 on entry 1 */
+    struct hakios_efs_const_iovec bad_null[2] = {{
+        {{ 0ULL, poison, sizeof(poison) }},
+        {{ 64ULL, NULL, 16u }},
+    }};
+    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad_null, 2u) == EINVAL);
+    /* Excess niov (> HAKIOS_EFS_MAX_IOVEC) */
+    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad_null, HAKIOS_EFS_MAX_IOVEC + 1u) == EINVAL);
+    assert(hakios_bb_efs_read_iovec(HAKIOS_EFS_FS1, good_r, HAKIOS_EFS_MAX_IOVEC + 1u) == EINVAL);
+    /* Verify ZERO torn writes: FS1 entries 0 & 1 STILL equal patA & patB! */
+    assert(hakios_bb_efs_read_iovec(HAKIOS_EFS_FS1, good_r, 3u) == 0);
+    assert(memcmp(rd0, patA, sizeof(patA)) == 0 && memcmp(rd1, patB, sizeof(patB)) == 0);
+    hakios_bb_efs_get_status(&st);
+    assert(st.iovec_rejected == 5ULL);
+    g_checks += 14;
+
+    /* 7C. Golden FSG read-only guard: blocks write & write_iovec with EROFS, leaves FS1/FS2 writable */
+    hakios_bb_efs_set_fsg_readonly(true);
+    assert(hakios_bb_efs_is_fsg_readonly());
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FSG, 0, poison, sizeof(poison)) == EROFS);
+    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FSG, good_w, 1u) == EROFS);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FSG, 0, rd0, sizeof(rd0)) == 0);
+    assert(memcmp(rd0, orig_fsg, sizeof(rd0)) == 0);
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FS2, 4096, poison, sizeof(poison)) == 0);
+    assert(hakios_bb_efs_dirty_mask() == ((1u << HAKIOS_EFS_FS1) | (1u << HAKIOS_EFS_FS2)));
+    hakios_bb_efs_get_status(&st);
+    assert(st.fsg_readonly == 1u && st.fsg_ro_blocked == 2ULL);
+    g_checks += 8;
+
+    /* 7D. MPSS crash/SSR clean rollback: restores dirty FS1+FS2 to exact RO LUN 5 factory bytes */
+    assert(hakios_bb_efs_reset_shadow(0u) == 0);
+    assert(hakios_bb_efs_dirty_mask() == 0u);
+    assert(hakios_bb_efs_epoch() == 2u);
+    assert(m.ztecfg_touches == 0ULL);
+    uint8_t chk1[256], chk2[256];
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, chk1, sizeof(chk1)) == 0);
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS2, 4096, chk2, sizeof(chk2)) == 0);
+    assert(memcmp(chk1, orig_fs1, sizeof(orig_fs1)) == 0);
+    assert(memcmp(chk2, orig_fs2, sizeof(orig_fs2)) == 0);
+    g_checks += 8;
+
+    /* 7E. Tamper-during-rollback fail-closed: flip 1 bit in LUN 5 modemst1 -> abort swap & latch tamper! */
+    assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 0, patA, sizeof(patA)) == 0);
+    m.img[32ULL * 4096ULL + 123ULL] ^= 0x04u;
+    assert(hakios_bb_efs_reset_shadow(1u << HAKIOS_EFS_FS1) == -1);
+    assert(hakios_bb_efs_tamper_latched());
+    /* Existing shadow MUST NOT have been overwritten with tampered LUN 5 data */
+    assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 0, rd0, sizeof(rd0)) == 0);
+    assert(memcmp(rd0, patA, sizeof(patA)) == 0);
+    assert(hakios_bb_efs_dirty_mask() == (1u << HAKIOS_EFS_FS1));
+    /* Restore LUN 5 bit -> rollback succeeds again, tamper_latched stays sticky 1 for forensic visibility! */
+    m.img[32ULL * 4096ULL + 123ULL] ^= 0x04u;
+    assert(hakios_bb_efs_reset_shadow(0u) == 0);
+    assert(hakios_bb_efs_tamper_latched());
+    assert(hakios_bb_efs_dirty_mask() == 0u);
+    assert(m.ztecfg_touches == 0ULL);
+    g_checks += 9;
+
+    /* 7F. Zero-PII status formatter */
+    size_t slen = hakios_bb_efs_format_status(sbuf, sizeof(sbuf));
+    assert(slen > 30u && slen < sizeof(sbuf));
+    assert(strstr(sbuf, "en=1 rdy=1 epoch=3 dirty=0x0 tamper=1 fsg_ro=1") != NULL);
+    assert(strstr(sbuf, "rb=3/2") != NULL);
+    assert(strstr(sbuf, "fsg_blk=2") != NULL);
+    assert(strstr(sbuf, "imei") == NULL && strstr(sbuf, "imsi") == NULL &&
+           strstr(sbuf, "iccid") == NULL && strstr(sbuf, "msisdn") == NULL);
+    g_checks += 5;
+
+    hakios_bb_efs_test_reset(NULL, NULL, false);
+    free(m.img);
+}}
+
 int
 main(void)
 {{
     suite1_sha256_vectors();
     suite2_dual_write_gate();
     suite3_4_5_6_snapshot_shadow_verify();
-    assert(g_checks >= 160u);
+    suite7_rmtfs_crash_restart_isolation();
+    assert(g_checks >= 230u);
     printf("BB_EFS_HOST_ASAN_UBSAN_PASS checks=%u\\n", g_checks);
     return 0;
 }}
@@ -1086,9 +1283,11 @@ def gate3_xnu_syntax_and_shadow_compile() -> None:
         if len(ln.split()) >= 3
     }
 
+    ufshc_c = REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufshc.c"
     targets = [
         ("hakios_bb_efs.c", EFS_C, 1024),
         ("redwood_ufs.c", UFS_C, 6656),
+        ("redwood_ufshc.c", ufshc_c, 2048),
     ]
 
     with tempfile.TemporaryDirectory(prefix="xnu_bb_efs_shadow_") as td:
@@ -1143,7 +1342,17 @@ def gate3_xnu_syntax_and_shadow_compile() -> None:
             "_hakios_bb_efs_size",
             "_hakios_bb_efs_read",
             "_hakios_bb_efs_write",
+            "_hakios_bb_efs_read_iovec",
+            "_hakios_bb_efs_write_iovec",
             "_hakios_bb_efs_verify",
+            "_hakios_bb_efs_reset_shadow",
+            "_hakios_bb_efs_set_fsg_readonly",
+            "_hakios_bb_efs_is_fsg_readonly",
+            "_hakios_bb_efs_tamper_latched",
+            "_hakios_bb_efs_dirty_mask",
+            "_hakios_bb_efs_epoch",
+            "_hakios_bb_efs_get_status",
+            "_hakios_bb_efs_format_status",
             "_hakios_bb_efs_gate_eval",
             "_hakios_bb_efs_gate_check",
             "_hakios_bb_efs_scsi_gate_eval",
@@ -1151,6 +1360,12 @@ def gate3_xnu_syntax_and_shadow_compile() -> None:
             "_redwood_ufs_read_lun",
             "_sysctl__kern_hakios_bb_efs",
             "_sysctl__kern_hakios_bb_efs_denied",
+            "_sysctl__kern_hakios_bb_efs_epoch",
+            "_sysctl__kern_hakios_bb_efs_dirty_mask",
+            "_sysctl__kern_hakios_bb_efs_tamper_latched",
+            "_sysctl__kern_hakios_bb_efs_rollbacks",
+            "_sysctl__kern_hakios_bb_efs_iovec_rejected",
+            "_sysctl__kern_hakios_bb_efs_status",
         )
         missing_exp = [s for s in required_exports if s not in defs_all]
         assert not missing_exp, f"Missing required exports: {missing_exp}"

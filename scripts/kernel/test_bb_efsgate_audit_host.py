@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+"""
+Cross-baseband zero-PII, rmtfs crash/restart isolation, and zero-LUN-5-write
+static + runtime regression gate (Track #17 / Wave 6).
+
+Gates:
+  [1/4] Pure LF (CR=0), clean-room hygiene, and strictly read-only sysctl checks.
+  [2/4] Multi-line balanced-parenthesis zero-PII static audit across all 11
+        baseband / UFS / loader / userland sources + volatile scrubbing checks.
+  [3/4] Whole-stack zero-LUN-5-write static gate across baseband, EFS, UFS,
+        UFSHC, and UEFI loader (including D1-2a ceiling block-count & 0x9E SA=0x10 parity).
+  [4/4] Host telemetry redaction gate (auto_flash_bb_m3.py) + combined ASan+LSan+UBSan
+        runtime harness linking real hakios_bb_efs.c + hakios_bb_qmux.c.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+
+OWNED_FILES = [
+    REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c",
+    REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c",
+    REPO / "loader/loader.c",
+    REPO / "scripts/kernel/test_bb_efs_host.py",
+    Path(__file__).resolve(),
+]
+
+ALL_BB_UFS_SOURCES = [
+    REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_efs.h",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c",
+    REPO / "patches/xnu-12377/added/bsd/sys/hakios_bb_bridge.h",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c",
+    REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c",
+    REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c",
+    REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufshc.c",
+    REPO / "loader/loader.c",
+    REPO / "userland/inject_bb26.c",
+    REPO / "userland/inject_bb26_cxx.cpp",
+]
+
+NON_UFS_BB_SOURCES = [
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c",
+    REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c",
+    REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c",
+    REPO / "userland/inject_bb26.c",
+    REPO / "userland/inject_bb26_cxx.cpp",
+]
+
+FORBIDDEN_REF_WORDS = (
+    "io" + "la",
+    "anni" + "bale",
+    "coa" + "chz",
+)
+
+LOG_CALL_NAMES = (
+    "IOLog",
+    "EFS_LOG",
+    "printf",
+    "kprintf",
+    "say",
+    "IPA_LOG",
+    "bb26_log",
+    "snprintf",
+    "vsnprintf",
+    "os_log",
+    "syslog",
+)
+
+RAW_PII_IDENT_RE = re.compile(
+    r"\b("
+    r"iccid_bcd|imsi_bcd|ef_iccid|ef_imsi|"
+    r"imei_str|imei_buf|imei_bcd|"
+    r"msisdn|calling_num|called_num|dial_num|"
+    r"sms_pdu|raw_pdu|aid_hex|raw_aid|"
+    r"subscriber_id|sim_iccid|sim_imsi"
+    r")\b",
+    re.IGNORECASE,
+)
+
+SUSPECT_PII_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?:iccid|imsi|imei|msisdn)[A-Za-z0-9_]*\b", re.IGNORECASE)
+
+SAFE_PII_META_TOKENS = {
+    "iccid_valid",
+    "imsi_valid",
+    "imei_valid",
+    "iccid_valid_mask",
+    "imsi_valid_mask",
+    "iccid_mask",
+    "imsi_mask",
+    "iccid_len",
+    "imsi_len",
+    "imei_len",
+    "iccid_ok",
+    "imsi_ok",
+    "imei_ok",
+    "iccid_cached",
+    "imsi_cached",
+    "iccid_present",
+    "imsi_present",
+    "has_iccid",
+    "has_imsi",
+    "has_imei",
+}
+
+HARDCODED_PII_PATTERNS = (
+    ("imsi_15digit", re.compile(r"\b(?:460|204|310|311|234|262|440|450)\d{12}\b")),
+    ("imei_15digit", re.compile(r"\b(?:35|86)\d{13}\b")),
+    ("iccid_18_20digit", re.compile(r"\b89\d{16,18}\b")),
+    ("usim_aid_hex", re.compile(r"\ba000000087[0-9a-fA-F]{8,}\b", re.IGNORECASE)),
+)
+
+
+def strip_c_comments_preserve_lines(src: str) -> str:
+    """Replace // and /* */ comments with spaces while preserving newlines & string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    in_str: str | None = None
+    while i < n:
+        ch = src[i]
+        if in_str is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if src[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def strip_string_literals(expr: str) -> str:
+    """Replace quoted string/char literal bodies with empty quotes for identifier inspection."""
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                if expr[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if expr[i] == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def extract_balanced_calls(code_no_comments: str, func_names: tuple[str, ...]) -> list[tuple[int, str, str]]:
+    """Find every multi-line balanced call to any function in func_names: returns (line_no, fn, args_text)."""
+    pat = re.compile(r"\b(" + "|".join(re.escape(f) for f in func_names) + r")\s*\(")
+    calls: list[tuple[int, str, str]] = []
+    n = len(code_no_comments)
+    for m in pat.finditer(code_no_comments):
+        fn = m.group(1)
+        start = m.end()  # index right after '('
+        line_no = code_no_comments.count("\n", 0, m.start()) + 1
+        depth = 1
+        i = start
+        in_str: str | None = None
+        while i < n and depth > 0:
+            ch = code_no_comments[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                i += 1
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth == 0:
+            calls.append((line_no, fn, code_no_comments[start:i]))
+    return calls
+
+
+def gate1_lf_cleanroom_and_sysctls() -> None:
+    print("[1/4] Pure LF (CR=0), clean-room & strictly read-only sysctl gate...")
+    for p in OWNED_FILES:
+        assert p.exists(), f"Missing owned file: {p}"
+        raw = p.read_bytes()
+        cr = raw.count(b"\r")
+        assert cr == 0, f"CR bytes ({cr}) detected in {p}"
+
+    for p in ALL_BB_UFS_SOURCES:
+        assert p.exists(), f"Missing source file: {p}"
+        low = p.read_text(encoding="utf-8", errors="replace").lower()
+        for w in FORBIDDEN_REF_WORDS:
+            assert re.search(rf"\b{re.escape(w)}\b", low) is None, (
+                f"Forbidden reference name '{w}' found in {p}"
+            )
+
+    # Verify all EFS and BB telemetry sysctls are strictly CTLFLAG_RD (never CTLFLAG_RW / CTLFLAG_WR)
+    efs_c = (REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c").read_text(encoding="utf-8")
+    efs_sysctls = re.findall(r"SYSCTL_(?:QUAD|UINT|INT|PROC)\s*\([^;]*\);", efs_c, flags=re.DOTALL)
+    assert len(efs_sysctls) >= 12, f"Expected >=12 EFS sysctl nodes, found {len(efs_sysctls)}"
+    for node in efs_sysctls:
+        assert "CTLFLAG_RW" not in node and "CTLFLAG_WR" not in node, f"Writable EFS sysctl forbidden: {node}"
+        assert "CTLFLAG_RD" in node, f"EFS sysctl missing CTLFLAG_RD: {node}"
+
+    iokit_cpp = (REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp").read_text(encoding="utf-8")
+    for name in ("nx789j_bb_stats", "nx789j_bb_qmi_stats"):
+        m = re.search(rf"SYSCTL_PROC\s*\([^;]*\b{name}\b[^;]*\);", iokit_cpp, flags=re.DOTALL)
+        assert m is not None, f"Missing sysctl {name} in HakiosBaseband.cpp"
+        assert "CTLFLAG_RD" in m.group(0) and "CTLFLAG_RW" not in m.group(0) and "CTLFLAG_WR" not in m.group(0), (
+            f"Telemetry sysctl {name} must be strictly read-only"
+        )
+
+    modem_c = (REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c").read_text(encoding="utf-8")
+    for name in ("nx789j_mpss_m1", "nx789j_mpss_m2", "nx789j_mpss_verify_efs"):
+        m = re.search(rf"SYSCTL_PROC\s*\([^;]*\b{name}\b[^;]*\);", modem_c, flags=re.DOTALL)
+        assert m is not None, f"Missing sysctl {name} in hakios_nx789j_modem.c"
+        assert "CTLFLAG_RD" in m.group(0) and "CTLFLAG_RW" not in m.group(0) and "CTLFLAG_WR" not in m.group(0), (
+            f"Telemetry sysctl {name} must be strictly read-only"
+        )
+
+    print(f"  PASS: {len(OWNED_FILES)} owned files CR=0, {len(ALL_BB_UFS_SOURCES)} files clean-room, {len(efs_sysctls)}+5 sysctls strictly RD")
+
+
+def gate2_multiline_zero_pii() -> None:
+    print("[2/4] Multi-line balanced-parenthesis zero-PII static audit (12 sources)...")
+    total_calls = 0
+    violations: list[str] = []
+
+    for p in ALL_BB_UFS_SOURCES:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        # Check entire source file for hardcoded real subscriber identifiers
+        for label, pat in HARDCODED_PII_PATTERNS:
+            m = pat.search(txt)
+            if m:
+                ln = txt.count("\n", 0, m.start()) + 1
+                violations.append(f"{p.name}:{ln}: hardcoded {label} match '{m.group(0)}'")
+
+        no_comments = strip_c_comments_preserve_lines(txt)
+        calls = extract_balanced_calls(no_comments, LOG_CALL_NAMES)
+        total_calls += len(calls)
+        for ln, fn, args in calls:
+            args_no_str = strip_string_literals(args)
+            m_raw = RAW_PII_IDENT_RE.search(args_no_str)
+            if m_raw:
+                violations.append(f"{p.name}:{ln}: {fn}(...) references raw PII identifier '{m_raw.group(1)}'")
+                continue
+            for m_tok in SUSPECT_PII_TOKEN_RE.finditer(args_no_str):
+                tok = m_tok.group(0)
+                if tok.lower() not in SAFE_PII_META_TOKENS:
+                    violations.append(f"{p.name}:{ln}: {fn}(...) references unapproved PII token '{tok}'")
+
+    assert not violations, "Zero-PII static violations:\n  " + "\n  ".join(violations)
+
+    # Verify volatile scrubbing primitives and call sites in EFS & QMUX
+    efs_c = strip_c_comments_preserve_lines(
+        (REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c").read_text(encoding="utf-8")
+    )
+    assert "efs_secure_zero(" in efs_c, "hakios_bb_efs.c missing efs_secure_zero()"
+    efs_scrub_calls = len(re.findall(r"\befs_secure_zero\s*\(", efs_c))
+    # 1 definition + >=4 call sites (load fail, verify err/ok, reset_shadow old/fail)
+    assert efs_scrub_calls >= 5, f"Expected >=4 efs_secure_zero call sites (+1 def), found {efs_scrub_calls}"
+
+    qmux_c = strip_c_comments_preserve_lines(
+        (REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c").read_text(encoding="utf-8")
+    )
+    assert "qmux_secure_zero(" in qmux_c, "hakios_bb_qmux.c missing qmux_secure_zero()"
+    qmux_scrub_calls = len(re.findall(r"\bqmux_secure_zero\s*\(", qmux_c))
+    # 1 definition + >=4 call sites (imsi_from_ef, build_activation_ind, uim_capture_read_resp iccid & imsi)
+    assert qmux_scrub_calls >= 5, f"Expected >=4 qmux_secure_zero call sites (+1 def), found {qmux_scrub_calls}"
+
+    print(
+        f"  PASS: {total_calls} multi-line log/format invocations audited across {len(ALL_BB_UFS_SOURCES)} files "
+        f"(0 PII violations; efs_secure_zero={efs_scrub_calls - 1} sites, qmux_secure_zero={qmux_scrub_calls - 1} sites)"
+    )
+
+
+def gate3_zero_lun5_write_static() -> None:
+    print("[3/4] Whole-stack zero-LUN-5-write static regression gate...")
+
+    # 3a. Non-UFS baseband sources must NEVER touch any UFS write/raw-LUN API
+    forbidden_ufs_apis = (
+        "ufs_write(",
+        "ufs_var_write(",
+        "ufs_var_write_mailbox(",
+        "ufshc_write(",
+        "redwood_ufs_write(",
+        "redwood_ufs_read_lun(",
+        "BLOCK_OP_WRITE",
+    )
+    for p in NON_UFS_BB_SOURCES:
+        code = strip_c_comments_preserve_lines(p.read_text(encoding="utf-8", errors="replace"))
+        for api in forbidden_ufs_apis:
+            assert api not in code, f"{p.name} must never reference UFS API '{api}'"
+
+    # 3b. hakios_bb_efs.c must ONLY read LUN 5 and never reference UFS write APIs
+    efs_c = strip_c_comments_preserve_lines(
+        (REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c").read_text(encoding="utf-8")
+    )
+    for bad in ("ufs_write(", "ufs_var_write(", "ufshc_write(", "redwood_ufs_write(", "BLOCK_OP_WRITE"):
+        assert bad not in efs_c, f"hakios_bb_efs.c must never reference '{bad}'"
+    assert "redwood_ufs_read_lun(5u" in efs_c or "redwood_ufs_read_lun(lun" in efs_c
+    assert "(cdb[1] & 0x1fu) == 0x10u" in efs_c, "hakios_bb_efs.c missing 0x9E SA=0x10 restriction"
+    assert '"modem_fs"' in efs_c and '"fsg_a"' in efs_c and '"fsc_a"' in efs_c, (
+        "hakios_bb_efs.c missing modem_fs*/fsg_a/fsc_a coverage"
+    )
+
+    # 3c. redwood_ufs.c: every WRITE gate call uses ufs_efs_gate_blocks (zero truncating / 4096 or / nbs)
+    ufs_c = strip_c_comments_preserve_lines(
+        (REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c").read_text(encoding="utf-8")
+    )
+    write_gate_calls = extract_balanced_calls(ufs_c, ("ufs_efs_gate_part",))
+    write_calls = [(ln, args) for ln, _fn, args in write_gate_calls if "HAKIOS_UFS_OP_WRITE" in args]
+    assert len(write_calls) >= 4, f"Expected >=4 HAKIOS_UFS_OP_WRITE gate calls in redwood_ufs.c, found {len(write_calls)}"
+    ufs_lines = ufs_c.splitlines()
+    ceil_write_calls = 0
+    for ln, args in write_calls:
+        # Split top-level comma-separated args: (part, op, lba, count, caller)
+        parts: list[str] = []
+        depth = 0
+        cur: list[str] = []
+        for ch in args:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+                continue
+            cur.append(ch)
+        if cur:
+            parts.append("".join(cur).strip())
+        assert len(parts) >= 5, f"redwood_ufs.c:{ln}: unexpected ufs_efs_gate_part arg count: {args}"
+        count_arg = parts[3]
+        caller_arg = parts[4]
+        assert "/ 4096" not in count_arg and "/ nbs" not in count_arg, (
+            f"redwood_ufs.c:{ln}: truncating division forbidden in count arg: {count_arg}"
+        )
+        prev_ctx = "\n".join(ufs_lines[max(0, ln - 5):ln])
+        if "ufs_efs_gate_blocks(" in count_arg:
+            ceil_write_calls += 1
+        elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", count_arg) and re.search(
+            rf"\b{re.escape(count_arg)}\s*=\s*[^;]*\bufs_efs_gate_blocks\s*\(", prev_ctx
+        ):
+            ceil_write_calls += 1
+        else:
+            assert count_arg in ("0", "0u", "0U", "0ULL") and ("open" in caller_arg or "init" in caller_arg), (
+                f"redwood_ufs.c:{ln}: non-open/init HAKIOS_UFS_OP_WRITE must use ufs_efs_gate_blocks(), got: {count_arg} ({caller_arg})"
+            )
+    assert ceil_write_calls >= 5, (
+        f"Expected >=5 ceiling-rounded data-write gate calls in redwood_ufs.c, found {ceil_write_calls}"
+    )
+    # LUN mismatch fail-closed protection in ufs_efs_gate_part()
+    assert "plun == 5u || klun == 5u" in ufs_c, "redwood_ufs.c missing dual-source LUN 5 latch"
+    assert "plun != klun" in ufs_c, "redwood_ufs.c missing plun != klun fail-closed guard"
+    # redwood_ufs_read_lun() must strictly only call ufshc_read / BLOCK_OP_READ
+    m_rl = re.search(r"\bredwood_ufs_read_lun\s*\([^)]*\)\s*\{.*?\n\}", ufs_c, flags=re.DOTALL)
+    assert m_rl is not None, "Missing redwood_ufs_read_lun() definition in redwood_ufs.c"
+    for bad in ("ufshc_write", "BLOCK_OP_WRITE", "0x2a", "0x2A"):
+        assert bad not in m_rl.group(0), f"redwood_ufs_read_lun() contains forbidden write token '{bad}'"
+
+    # 3d. redwood_ufshc.c: LUN!=0 rejection + /var absolute LBA window + 0x9E SA=0x10
+    ufshc_c = strip_c_comments_preserve_lines(
+        (REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufshc.c").read_text(encoding="utf-8")
+    )
+    assert "lun != 0" in ufshc_c and "UFSHC_NX_VAR_ABS_FIRST" in ufshc_c and "UFSHC_NX_VAR_ABS_END" in ufshc_c
+    assert "(cdb[1] & 0x1F) == 0x10" in ufshc_c or "(cdb[1] & 0x1f) == 0x10" in ufshc_c
+
+    # 3e. loader/loader.c: parity with kernel on 0x9E SA=0x10 & modem_fs*/fsg_a/fsc_a & write guards
+    loader_c = strip_c_comments_preserve_lines(
+        (REPO / "loader/loader.c").read_text(encoding="utf-8")
+    )
+    assert "bb_efs_scsi_gate_eval" in loader_c
+    assert "nx_ufshc_scsi_write_guard" in loader_c
+    assert "bb_efs_gate_check" in loader_c
+    assert "(cdb[1] & 0x1fu) == 0x10u" in loader_c, "loader/loader.c missing 0x9E SA=0x10 parity"
+    assert '"modem_fs"' in loader_c and '"fsg_a"' in loader_c and '"fsc_a"' in loader_c, (
+        "loader/loader.c missing modem_fs*/fsg_a/fsc_a parity"
+    )
+
+    # 3f. hakios_nx789j_modem.c: rmtfs path isolation (blocks ztecfg) & EFS shadow/verify wiring
+    modem_c = strip_c_comments_preserve_lines(
+        (REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_modem.c").read_text(encoding="utf-8")
+    )
+    for tok in ("m1_rmtfs_match_path", "mpss_m1_rmtfs_handle_req", "mpss_m1_rmtfs_reset_handles",
+                "hakios_bb_efs_write", "hakios_bb_efs_verify"):
+        assert tok in modem_c, f"hakios_nx789j_modem.c missing rmtfs isolation symbol '{tok}'"
+    assert "ztecfg" not in modem_c or "m1_rmtfs_match_path" in modem_c
+
+    print(
+        f"  PASS: {len(NON_UFS_BB_SOURCES)} baseband files 0 UFS write refs, "
+        f"redwood_ufs.c {len(write_calls)} write-gate sites ceiling-protected + LUN-mismatch fail-closed, "
+        f"UFSHC + loader 0x9E SA=0x10 parity verified"
+    )
+
+
+C_COMBINED_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <sys/hakios_bb_efs.h>
+#include <sys/hakios_bb_bridge.h>
+
+#define SIM_BSZ       4096ULL
+#define SIM_TOTAL_LBA 8192ULL
+#define SIM_IMG_BYTES (SIM_TOTAL_LBA * SIM_BSZ)
+#define SIM_ZTECFG_0  (3136ULL * SIM_BSZ)
+#define SIM_ZTECFG_1  (3264ULL * SIM_BSZ)
+
+#define SIM_GUID(d1, d2, d3, b0, b1, b2, b3, b4, b5, b6, b7) \
+	{ \
+		(uint8_t)((d1) & 0xffu), (uint8_t)(((d1) >> 8) & 0xffu), \
+		(uint8_t)(((d1) >> 16) & 0xffu), (uint8_t)(((d1) >> 24) & 0xffu), \
+		(uint8_t)((d2) & 0xffu), (uint8_t)(((d2) >> 8) & 0xffu), \
+		(uint8_t)((d3) & 0xffu), (uint8_t)(((d3) >> 8) & 0xffu), \
+		(b0), (b1), (b2), (b3), (b4), (b5), (b6), (b7) \
+	}
+
+static uint8_t *g_lun5 = NULL;
+static uint32_t g_lun5_reads = 0;
+static uint32_t g_ztecfg_touches = 0;
+
+static void
+wr32_le(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void
+wr64_le(uint8_t *p, uint64_t v)
+{
+	wr32_le(p, (uint32_t)(v & 0xffffffffULL));
+	wr32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t
+crc32_le(const uint8_t *data, size_t len, bool zero_hdr_crc)
+{
+	uint32_t crc = 0xffffffffu;
+	for (size_t i = 0; i < len; i++) {
+		uint8_t byte = (zero_hdr_crc && i >= 16u && i < 20u) ? 0u : data[i];
+		crc ^= (uint32_t)byte;
+		for (int b = 0; b < 8; b++) {
+			crc = (crc >> 1) ^ (0xedb88320u & (uint32_t)-(int32_t)(crc & 1u));
+		}
+	}
+	return ~crc;
+}
+
+static void
+build_sim_lun5(void)
+{
+	static const struct {
+		const char *name;
+		uint64_t first_lba, last_lba;
+		uint8_t tguid[16];
+	} parts[] = {
+		{ "ALIGN_TO_128K_2", 6, 31,
+		  SIM_GUID(0x6891a3b7u, 0x0cccu, 0x4705u, 0xbbu, 0x53u, 0x26u, 0x73u, 0xcau, 0xc1u, 0x93u, 0xbdu) },
+		{ "modemst1", 32, 1055,
+		  SIM_GUID(0xebbeadafu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) },
+		{ "modemst2", 1056, 2079,
+		  SIM_GUID(0x0a288b1fu, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) },
+		{ "fsg", 2080, 3103,
+		  SIM_GUID(0x638ff8e2u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) },
+		{ "fsc", 3104, 3135,
+		  SIM_GUID(0x57b90a16u, 0x22c9u, 0xe33bu, 0x8fu, 0x5du, 0x0eu, 0x81u, 0x68u, 0x6au, 0x68u, 0xcbu) },
+		{ "ztecfg", 3136, 3263,
+		  SIM_GUID(0xd0271ee3u, 0x60f5u, 0x571fu, 0xb9u, 0x2au, 0x9du, 0x9cu, 0x6bu, 0x00u, 0x90u, 0x7cu) },
+	};
+	memset(g_lun5, 0, SIM_IMG_BYTES);
+	uint8_t *entries = g_lun5 + 2ULL * SIM_BSZ;
+
+	for (unsigned p = 1u; p <= 4u; p++) {
+		uint64_t off = parts[p].first_lba * SIM_BSZ;
+		uint64_t sz = (parts[p].last_lba - parts[p].first_lba + 1ULL) * SIM_BSZ;
+		for (uint64_t i = 0; i < sz; i++) {
+			g_lun5[off + i] = (uint8_t)((i * 73ULL + p * 0x2du) & 0xffu);
+		}
+	}
+	memset(g_lun5 + SIM_ZTECFG_0, 0xee, SIM_ZTECFG_1 - SIM_ZTECFG_0);
+
+	for (unsigned i = 0u; i < (unsigned)(sizeof(parts) / sizeof(parts[0])); i++) {
+		uint8_t *e = entries + (size_t)i * 128u;
+		memcpy(e, parts[i].tguid, 16u);
+		wr32_le(e + 16, i + 1u);
+		wr64_le(e + 32, parts[i].first_lba);
+		wr64_le(e + 40, parts[i].last_lba);
+		for (size_t k = 0; parts[i].name[k] != '\0' && k < 36u; k++) {
+			e[56 + k * 2u] = (uint8_t)parts[i].name[k];
+			e[56 + k * 2u + 1u] = 0u;
+		}
+	}
+
+	uint8_t *hdr = g_lun5 + SIM_BSZ;
+	memcpy(hdr, "EFI PART", 8);
+	wr32_le(hdr + 8, 0x00010000u);
+	wr32_le(hdr + 12, 92u);
+	wr64_le(hdr + 24, 1ULL);
+	wr64_le(hdr + 32, SIM_TOTAL_LBA - 1ULL);
+	wr64_le(hdr + 40, 6ULL);
+	wr64_le(hdr + 48, 8186ULL);
+	wr64_le(hdr + 72, 2ULL);
+	wr32_le(hdr + 80, 32u);
+	wr32_le(hdr + 84, 128u);
+	wr32_le(hdr + 88, crc32_le(entries, 32u * 128u, false));
+	wr32_le(hdr + 16, crc32_le(hdr, 92u, true));
+}
+
+static int
+sim_lun_read(uint8_t lun, uint64_t offset, void *buf, uint64_t len, void *ctx)
+{
+	(void)ctx;
+	if (lun != 5u) {
+		return EINVAL;
+	}
+	if (offset > SIM_IMG_BYTES || len > SIM_IMG_BYTES - offset) {
+		return EINVAL;
+	}
+	if (len > 0ULL && offset < SIM_ZTECFG_1 && (offset + len) > SIM_ZTECFG_0) {
+		g_ztecfg_touches++;
+	}
+	if (len > 0ULL) {
+		memcpy(buf, g_lun5 + offset, (size_t)len);
+	}
+	g_lun5_reads++;
+	return 0;
+}
+
+static void
+test_rmtfs_5cycle_crash_restart_isolation(void)
+{
+	g_lun5 = (uint8_t *)malloc(SIM_IMG_BYTES);
+	assert(g_lun5 != NULL);
+	build_sim_lun5();
+	g_lun5_reads = 0;
+	g_ztecfg_touches = 0;
+
+	hakios_bb_efs_test_reset(sim_lun_read, NULL, true);
+	assert(hakios_bb_efs_load() == 0);
+	assert(hakios_bb_efs_ready());
+	assert(hakios_bb_efs_epoch() == 0u);
+	assert(hakios_bb_efs_dirty_mask() == 0u);
+	assert(!hakios_bb_efs_tamper_latched());
+
+	/* Lock golden FSG read-only */
+	hakios_bb_efs_set_fsg_readonly(true);
+	assert(hakios_bb_efs_is_fsg_readonly());
+
+	uint8_t fs1_orig[256];
+	uint8_t fs2_orig[256];
+	assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 4096u, fs1_orig, sizeof(fs1_orig)) == 0);
+	assert(hakios_bb_efs_read(HAKIOS_EFS_FS2, 8192u, fs2_orig, sizeof(fs2_orig)) == 0);
+
+	/* 5 consecutive simulated MPSS crash / SSR cycles */
+	for (uint32_t cycle = 0; cycle < 5u; cycle++) {
+		uint8_t pat1[128];
+		uint8_t pat2[128];
+		memset(pat1, (int)(0x10u + cycle), sizeof(pat1));
+		memset(pat2, (int)(0x90u + cycle), sizeof(pat2));
+
+		/* Valid atomic multi-iovec write to FS1 & FS2 */
+		struct hakios_efs_const_iovec good_w[2] = {
+			{ 4096u, pat1, sizeof(pat1) },
+			{ 4096u + 128u, pat2, sizeof(pat2) },
+		};
+		assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, good_w, 2u) == 0);
+		assert(hakios_bb_efs_write(HAKIOS_EFS_FS2, 8192u, pat2, sizeof(pat2)) == 0);
+		assert(hakios_bb_efs_dirty_mask() == ((1u << HAKIOS_EFS_FS1) | (1u << HAKIOS_EFS_FS2)));
+
+		/* Fault injection: second iovec OOB -> atomic reject with ZERO torn write */
+		uint8_t poison[16];
+		memset(poison, 0x5au, sizeof(poison));
+		struct hakios_efs_const_iovec bad_w[2] = {
+			{ 4096u, poison, sizeof(poison) },
+			{ hakios_bb_efs_size(HAKIOS_EFS_FS1) - 4u, poison, 16u },
+		};
+		assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad_w, 2u) == EINVAL);
+
+		/* Verify FS1 byte 4096 still holds pat1, never poison */
+		uint8_t check[128];
+		assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 4096u, check, sizeof(check)) == 0);
+		assert(memcmp(check, pat1, sizeof(check)) == 0);
+
+		/* FSG RO guard must reject both single and iovec writes with EROFS */
+		assert(hakios_bb_efs_write(HAKIOS_EFS_FSG, 0u, poison, sizeof(poison)) == EROFS);
+		struct hakios_efs_const_iovec fsg_w[1] = { { 0u, poison, sizeof(poison) } };
+		assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FSG, fsg_w, 1u) == EROFS);
+
+		/* Simulate MPSS crash -> clean SSR shadow rollback from RO LUN 5 */
+		assert(hakios_bb_efs_reset_shadow(0u) == 0);
+		assert(hakios_bb_efs_dirty_mask() == 0u);
+		assert(hakios_bb_efs_epoch() == 1u + cycle);
+
+		/* Verify exact byte-for-byte restoration to boot LUN 5 bytes */
+		uint8_t rb1[256];
+		uint8_t rb2[256];
+		assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 4096u, rb1, sizeof(rb1)) == 0);
+		assert(hakios_bb_efs_read(HAKIOS_EFS_FS2, 8192u, rb2, sizeof(rb2)) == 0);
+		assert(memcmp(rb1, fs1_orig, sizeof(fs1_orig)) == 0);
+		assert(memcmp(rb2, fs2_orig, sizeof(fs2_orig)) == 0);
+		assert(hakios_bb_efs_verify() == 0);
+	}
+
+	/* Tamper LUN 5 modemst1 (LBA 32) during rollback -> fail-closed & sticky tamper latch */
+	uint8_t dirty_byte = 0x77u;
+	assert(hakios_bb_efs_write(HAKIOS_EFS_FS1, 4096u, &dirty_byte, 1u) == 0);
+	g_lun5[32ULL * SIM_BSZ + 123u] ^= 0x80u;
+	assert(hakios_bb_efs_reset_shadow(0u) == -1);
+	assert(hakios_bb_efs_tamper_latched());
+	/* Live shadow preserved intact on failed rollback */
+	uint8_t still_dirty = 0;
+	assert(hakios_bb_efs_read(HAKIOS_EFS_FS1, 4096u, &still_dirty, 1u) == 0);
+	assert(still_dirty == 0x77u);
+	/* Restore LUN 5 -> verify passes, tamper_latched remains sticky true */
+	g_lun5[32ULL * SIM_BSZ + 123u] ^= 0x80u;
+	assert(hakios_bb_efs_verify() == 0);
+	assert(hakios_bb_efs_tamper_latched());
+	assert(hakios_bb_efs_reset_shadow(0u) == 0);
+
+	/* Status snapshot + zero-PII format check */
+	struct hakios_efs_status st;
+	hakios_bb_efs_get_status(&st);
+	assert(st.ready == 1u);
+	assert(st.rollbacks == 6ULL);
+	assert(st.rollback_errs == 1ULL);
+	assert(st.iovec_rejected == 10ULL); /* 5 OOB + 5 FSG-RO iovec rejects */
+	assert(st.fsg_ro_blocked == 10ULL);
+	assert(st.tamper_latched == 1u);
+	assert(g_ztecfg_touches == 0u);
+
+	char status_buf[256];
+	size_t slen = hakios_bb_efs_format_status(status_buf, sizeof(status_buf));
+	assert(slen > 20u && slen < sizeof(status_buf));
+	assert(strstr(status_buf, "tamper=1") != NULL);
+	assert(strstr(status_buf, "rb=6/1") != NULL);
+	assert(strstr(status_buf, "fsg_blk=10") != NULL);
+	assert(strstr(status_buf, "iccid") == NULL);
+	assert(strstr(status_buf, "imsi") == NULL);
+	assert(strstr(status_buf, "imei") == NULL);
+
+	/* Clean up heap allocations so LSan verifies 0 leaks */
+	hakios_bb_efs_test_reset(NULL, NULL, false);
+	free(g_lun5);
+	g_lun5 = NULL;
+}
+
+static void
+test_qmux_dual_sim_zero_pii_scrub_and_ssr(void)
+{
+	struct hakios_bb_qmux *q = (struct hakios_bb_qmux *)calloc(1u, sizeof(*q));
+	assert(q != NULL);
+	hakios_bb_qmux_init(q);
+
+	/* Synthetic TS 31.102 EF_ICCID (swapped nibbles) & EF_IMSI (9 bytes) */
+	const uint8_t ef_iccid[10] = {
+		0x98u, 0x68u, 0x10u, 0x32u, 0x54u, 0x76u, 0x98u, 0x10u, 0x32u, 0x54u
+	};
+	const uint8_t ef_imsi[9] = {
+		0x08u, 0x49u, 0x06u, 0x10u, 0x21u, 0x43u, 0x65u, 0x87u, 0x09u
+	};
+	uint8_t iccid_bcd[HAKIOS_BB_ICCID_BCD_LEN];
+	uint8_t imsi_bcd[HAKIOS_BB_IMSI_BCD_LEN];
+	assert(hakios_bb_iccid_from_ef(ef_iccid, sizeof(ef_iccid), iccid_bcd));
+	assert(hakios_bb_imsi_from_ef(ef_imsi, sizeof(ef_imsi), imsi_bcd));
+
+	hakios_bb_qmux_set_sim_identity_slot(q, 0u, iccid_bcd, imsi_bcd);
+	hakios_bb_qmux_set_sim_identity_slot(q, 1u, iccid_bcd, imsi_bcd);
+	assert(q->iccid_valid_mask == 0x03u);
+	assert(q->imsi_valid_mask == 0x03u);
+
+	/* Register BSP ActivationRegister subscriber and build BSP 0xb00c IND (exercises qmux_secure_zero) */
+	q->act_registered = 1u;
+	q->act_channel = 0u;
+	q->act_cid = 1u;
+	uint8_t act_frame[256];
+	uint32_t act_len = hakios_bb_qmux_build_activation_ind(q, act_frame, sizeof(act_frame));
+	assert(act_len > 20u && act_len <= sizeof(act_frame));
+
+	/* Register UIM server + open UIM client + run passive EF_ICCID / EF_IMSI ReadTransparent capture */
+	assert(hakios_bb_qmux_server_new(q, HAKIOS_BB_SVC_UIM, 1u, 0u, 0x20u));
+
+	/* CTL GetClientId for UIM (svc 0x0b): QMUX len = 15 (total 16B including 0x01 I/F marker) */
+	uint8_t ctl_req[16];
+	memset(ctl_req, 0, sizeof(ctl_req));
+	ctl_req[0] = 0x01u;
+	ctl_req[1] = 15u; /* QMUX len excludes byte 0 */
+	ctl_req[2] = 0x00u;
+	ctl_req[3] = 0x00u; /* flags=0 */
+	ctl_req[4] = 0x00u; /* CTL svc */
+	ctl_req[5] = 0x00u; /* CID 0 */
+	ctl_req[6] = 0x00u; /* CTL flags=req */
+	ctl_req[7] = 0x01u; /* txn=1 */
+	ctl_req[8] = 0x22u; /* msg 0x0022 GetClientId */
+	ctl_req[9] = 0x00u;
+	ctl_req[10] = 0x04u; /* tlv_len=4 */
+	ctl_req[11] = 0x00u;
+	ctl_req[12] = 0x01u; /* TLV 0x01 svc */
+	ctl_req[13] = 0x01u;
+	ctl_req[14] = 0x00u;
+	ctl_req[15] = HAKIOS_BB_SVC_UIM;
+
+	uint8_t *hbuf0 = (uint8_t *)malloc(512u);
+	uint8_t *hbuf1 = (uint8_t *)malloc(512u);
+	uint8_t *msdu  = (uint8_t *)malloc(512u);
+	assert(hbuf0 != NULL && hbuf1 != NULL && msdu != NULL);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_host(q, 0u, ctl_req, 16u,
+	    hbuf0, hbuf1, 512u, msdu, 512u);
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(r.host_count == 1u);
+
+	/* Find allocated UIM client local_port and inject synthetic UIM ReadTransparent (0x0020) RESP */
+	uint32_t uim_port = 0;
+	uint8_t uim_cid = 0;
+	for (uint32_t i = 0; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+		if (q->clients[i].used && q->clients[i].service == HAKIOS_BB_SVC_UIM) {
+			uim_port = HAKIOS_BB_QRTR_PORT_BASE + i;
+			uim_cid = q->clients[i].cid;
+			break;
+		}
+	}
+	assert(uim_port != 0u && uim_cid != 0u);
+
+	/* Seed pending UIM ReadTransparent entries for EF_ICCID (0x2FE2) & EF_IMSI (0x6F07) */
+	q->uim_pending_txn[0] = 0x0041u;
+	q->uim_pending_ef[0]  = 0x2FE2u;
+	q->uim_pending_cid[0] = uim_cid;
+	q->uim_pending_slot[0] = 0u;
+	q->uim_pending_txn[1] = 0x0042u;
+	q->uim_pending_ef[1]  = 0x6F07u;
+	q->uim_pending_cid[1] = uim_cid;
+	q->uim_pending_slot[1] = 1u;
+
+	/* Build modem UIM 0x0020 RESP for EF_ICCID: SDU(7) + TLV 0x02(7) + TLV 0x11(3 + 2 + 10 = 15) */
+	uint8_t uim_iccid_rsp[29];
+	memset(uim_iccid_rsp, 0, sizeof(uim_iccid_rsp));
+	uim_iccid_rsp[0] = 0x02u; /* RESP */
+	uim_iccid_rsp[1] = 0x41u;
+	uim_iccid_rsp[2] = 0x00u; /* txn 0x0041 */
+	uim_iccid_rsp[3] = 0x20u;
+	uim_iccid_rsp[4] = 0x00u; /* msg 0x0020 */
+	uim_iccid_rsp[5] = 22u;   /* tlv_len */
+	uim_iccid_rsp[6] = 0x00u;
+	/* TLV 0x02: result=0, err=0 */
+	uim_iccid_rsp[7] = 0x02u;
+	uim_iccid_rsp[8] = 4u;
+	uim_iccid_rsp[9] = 0u;
+	/* TLV 0x11: u16 content_len=10 + ef_iccid */
+	uim_iccid_rsp[14] = 0x11u;
+	uim_iccid_rsp[15] = 12u;
+	uim_iccid_rsp[16] = 0u;
+	uim_iccid_rsp[17] = 10u;
+	uim_iccid_rsp[18] = 0u;
+	memcpy(uim_iccid_rsp + 19, ef_iccid, sizeof(ef_iccid));
+
+	r = hakios_bb_qmux_from_modem(q, uim_port, 0u, uim_iccid_rsp, sizeof(uim_iccid_rsp),
+	    hbuf0, hbuf1, 512u);
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+
+	/* Build modem UIM 0x0020 RESP for EF_IMSI: SDU(7) + TLV 0x02(7) + TLV 0x11(3 + 2 + 9 = 14) */
+	uint8_t uim_imsi_rsp[28];
+	memset(uim_imsi_rsp, 0, sizeof(uim_imsi_rsp));
+	uim_imsi_rsp[0] = 0x02u;
+	uim_imsi_rsp[1] = 0x42u;
+	uim_imsi_rsp[2] = 0x00u; /* txn 0x0042 */
+	uim_imsi_rsp[3] = 0x20u;
+	uim_imsi_rsp[4] = 0x00u; /* msg 0x0020 */
+	uim_imsi_rsp[5] = 21u;
+	uim_imsi_rsp[6] = 0x00u;
+	uim_imsi_rsp[7] = 0x02u;
+	uim_imsi_rsp[8] = 4u;
+	uim_imsi_rsp[9] = 0u;
+	uim_imsi_rsp[14] = 0x11u;
+	uim_imsi_rsp[15] = 11u;
+	uim_imsi_rsp[16] = 0u;
+	uim_imsi_rsp[17] = 9u;
+	uim_imsi_rsp[18] = 0u;
+	memcpy(uim_imsi_rsp + 19, ef_imsi, sizeof(ef_imsi));
+
+	r = hakios_bb_qmux_from_modem(q, uim_port, 0u, uim_imsi_rsp, sizeof(uim_imsi_rsp),
+	    hbuf0, hbuf1, 512u);
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+
+	/* SSR reset clears modem servers & non-local clients cleanly */
+	uint8_t sync_bufs[HAKIOS_BB_QMUX_CHANNELS][32];
+	uint32_t sync_lens[HAKIOS_BB_QMUX_CHANNELS];
+	uint32_t nsync = hakios_bb_qmux_ssr_reset(q, sync_bufs, sync_lens);
+	assert(nsync == HAKIOS_BB_QMUX_CHANNELS);
+
+	free(msdu);
+	free(hbuf1);
+	free(hbuf0);
+	free(q);
+}
+
+int
+main(void)
+{
+	test_rmtfs_5cycle_crash_restart_isolation();
+	test_qmux_dual_sim_zero_pii_scrub_and_ssr();
+	printf("COMBINED_EFSGATE_AUDIT_HARNESS_PASS\n");
+	return 0;
+}
+"""
+
+
+def gate4_runtime_redaction_and_asan() -> None:
+    print("[4/4] Host telemetry redaction + combined ASan+LSan+UBSan runtime gate...")
+
+    # 4a. Load scripts/host/auto_flash_bb_m3.py redaction helpers dynamically
+    auto_flash_py = REPO / "scripts/host/auto_flash_bb_m3.py"
+    assert auto_flash_py.exists(), f"Missing {auto_flash_py}"
+    spec = importlib.util.spec_from_file_location("auto_flash_bb_m3", auto_flash_py)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Construct synthetic subscriber numbers at runtime (avoid literal triggers in source)
+    syn_imei = "86" + "1234567890123"
+    syn_imsi = "460" + "011234567890"
+    syn_iccid = "89" + "860123456789012345"
+    syn_aid = "A000" + "0000871002FF49FFFF89"
+
+    sample = (
+        f"modem diag imei={syn_imei} imsi={syn_imsi} iccid={syn_iccid} aid={syn_aid}\n"
+        f"bare {syn_imei} {syn_imsi} {syn_iccid} {syn_aid}\n"
+    )
+    ok_before, hits_before = mod.check_m3_privacy_clean([sample])
+    assert not ok_before and len(hits_before) >= 4, f"Expected >=4 PII detections before scrub, got {hits_before}"
+
+    scrubbed = mod.redact_cellular_pii(sample)
+    ok_after, hits_after = mod.check_m3_privacy_clean([scrubbed])
+    assert ok_after and not hits_after, f"Residual PII after redact_cellular_pii: {hits_after}\n{scrubbed}"
+    for secret in (syn_imei, syn_imsi, syn_iccid, syn_aid):
+        assert secret not in scrubbed, f"Secret leaked in scrubbed output: {secret}"
+
+    # 4b. Compile & execute combined ASan+LSan+UBSan harness linking real hakios_bb_efs.c + hakios_bb_qmux.c
+    compiler = None
+    for cand in ("/usr/bin/clang", "/usr/bin/clang-18", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc", "cc"):
+        found = shutil.which(cand)
+        if found:
+            compiler = found
+            break
+    assert compiler is not None, "No host C compiler found"
+
+    efs_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
+    qmux_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
+    inc_bsd = REPO / "patches/xnu-12377/added/bsd"
+
+    with tempfile.TemporaryDirectory(prefix="bb_efsgate_audit_") as td:
+        td_path = Path(td)
+        harness_c = td_path / "harness.c"
+        harness_bin = td_path / "harness"
+        harness_c.write_text(C_COMBINED_HARNESS, encoding="utf-8", newline="\n")
+
+        cmd = [
+            compiler,
+            "-std=c11",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wframe-larger-than=2048",
+            "-DHAKIOS_BB_EFS_HOST_TEST=1",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            f"-I{inc_bsd}",
+            f"-I{inc_bsd / 'sys'}",
+            str(efs_c),
+            str(qmux_c),
+            str(harness_c),
+            "-o",
+            str(harness_bin),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, f"Combined ASan build failed:\n{res.stdout}\n{res.stderr}"
+
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        run = subprocess.run([str(harness_bin)], capture_output=True, text=True, env=env)
+        assert run.returncode == 0, f"Combined ASan harness failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
+        assert "COMBINED_EFSGATE_AUDIT_HARNESS_PASS" in run.stdout
+
+    print("  PASS: auto_flash_bb_m3 redaction (4/4 PII classes scrubbed) + combined EFS+QMUX ASan+LSan+UBSan PASS")
+
+
+def main() -> int:
+    gate1_lf_cleanroom_and_sysctls()
+    gate2_multiline_zero_pii()
+    gate3_zero_lun5_write_static()
+    gate4_runtime_redaction_and_asan()
+    print("\nALL 4/4 BB-EFSGATE AUDIT GATES PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

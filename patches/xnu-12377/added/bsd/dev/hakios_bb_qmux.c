@@ -666,7 +666,20 @@ hakios_bb_qmux_build_ctl_revoke_ind(uint8_t service, uint8_t cid, uint8_t *out, 
 	return total;
 }
 
-/* ---- Reading-order BCD helpers for EF_ICCID / EF_IMSI (never logged) ---- */
+/* ---- Reading-order BCD helpers for EF_ICCID / EF_IMSI (never logged; stack scrubbed) ---- */
+
+static void
+qmux_secure_zero(void *ptr, size_t len)
+{
+	volatile uint8_t *p = (volatile uint8_t *)ptr;
+
+	if (p == NULL) {
+		return;
+	}
+	for (size_t i = 0U; i < len; i++) {
+		p[i] = 0U;
+	}
+}
 
 bool
 hakios_bb_iccid_from_ef(const uint8_t *ef, uint32_t len, uint8_t out[HAKIOS_BB_ICCID_BCD_LEN])
@@ -709,6 +722,7 @@ hakios_bb_imsi_from_ef(const uint8_t *ef, uint32_t len, uint8_t out[HAKIOS_BB_IM
 		}
 	}
 	if (count < 6U || count > 15U) {
+		qmux_secure_zero(digits, sizeof(digits));
 		return false;
 	}
 	for (uint32_t i = 0U; i < HAKIOS_BB_IMSI_BCD_LEN; i++) {
@@ -716,6 +730,7 @@ hakios_bb_imsi_from_ef(const uint8_t *ef, uint32_t len, uint8_t out[HAKIOS_BB_IM
 		uint8_t b = (2U * i + 1U < count) ? digits[2U * i + 1U] : 0x0FU;
 		out[i] = (uint8_t)(((uint32_t)a << 4) | (uint32_t)b);
 	}
+	qmux_secure_zero(digits, sizeof(digits));
 	return true;
 }
 
@@ -2167,8 +2182,10 @@ hakios_bb_qmux_build_activation_ind(const struct hakios_bb_qmux *q, uint8_t *out
 		w += qmi_tlv_put(tlvs + w, (uint32_t)sizeof(tlvs) - w, 0x47U,
 		    q->imsi_bcd[1], HAKIOS_BB_IMSI_BCD_LEN);
 	}
-	return qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U, 0xB00CU,
+	uint32_t built = qmux_build_sdu_frame(HAKIOS_BB_QMI_FLAG_IND, 0U, 0xB00CU,
 	    HAKIOS_BB_SVC_BSP, q->act_cid, 0U, tlvs, w, out, room);
+	qmux_secure_zero(tlvs, sizeof(tlvs));
+	return built;
 }
 
 /* ---- Proxy-DAD Apple private WDS 0x5561 (wds::DadComplete::Indication) ---- */
@@ -2998,22 +3015,28 @@ uim_capture_read_resp(struct hakios_bb_qmux *q, uint8_t cid, const uint8_t *sdu,
 	uint8_t bit = (uint8_t)(1U << sim_slot);
 	if (ef_id == 0x2FE2U) {
 		uint8_t bcd[HAKIOS_BB_ICCID_BCD_LEN];
-		if (hakios_bb_iccid_from_ef(cv + 2U, content_len, bcd)) {
-			bool changed = ((q->iccid_valid_mask & bit) == 0U) ||
+		bool ok = hakios_bb_iccid_from_ef(cv + 2U, content_len, bcd);
+		bool changed = false;
+		if (ok) {
+			changed = ((q->iccid_valid_mask & bit) == 0U) ||
 			    (memcmp(q->iccid_bcd[sim_slot], bcd, sizeof(bcd)) != 0);
 			memcpy(q->iccid_bcd[sim_slot], bcd, sizeof(bcd));
 			q->iccid_valid_mask |= bit;
-			return changed;
 		}
+		qmux_secure_zero(bcd, sizeof(bcd));
+		return changed;
 	} else if (ef_id == 0x6F07U) {
 		uint8_t bcd[HAKIOS_BB_IMSI_BCD_LEN];
-		if (hakios_bb_imsi_from_ef(cv + 2U, content_len, bcd)) {
-			bool changed = ((q->imsi_valid_mask & bit) == 0U) ||
+		bool ok = hakios_bb_imsi_from_ef(cv + 2U, content_len, bcd);
+		bool changed = false;
+		if (ok) {
+			changed = ((q->imsi_valid_mask & bit) == 0U) ||
 			    (memcmp(q->imsi_bcd[sim_slot], bcd, sizeof(bcd)) != 0);
 			memcpy(q->imsi_bcd[sim_slot], bcd, sizeof(bcd));
 			q->imsi_valid_mask |= bit;
-			return changed;
 		}
+		qmux_secure_zero(bcd, sizeof(bcd));
+		return changed;
 	}
 	return false;
 }

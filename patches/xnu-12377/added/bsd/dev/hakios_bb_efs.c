@@ -61,10 +61,12 @@ efs_test_log(const char *fmt, ...)
 	g_test_log_lines++;
 }
 
-#define EFS_LOG(fmt, ...)       efs_test_log(fmt, ##__VA_ARGS__)
-#define EFS_ATOMIC_INC(p)       __atomic_add_fetch((p), 1ULL, __ATOMIC_RELAXED)
-#define EFS_ATOMIC_LOAD_U64(p)  __atomic_load_n((p), __ATOMIC_ACQUIRE)
-#define EFS_ATOMIC_LOAD_BOOL(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define EFS_LOG(fmt, ...)           efs_test_log(fmt, ##__VA_ARGS__)
+#define EFS_ATOMIC_INC(p)           __atomic_add_fetch((p), 1ULL, __ATOMIC_RELAXED)
+#define EFS_ATOMIC_LOAD_U32(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define EFS_ATOMIC_STORE_U32(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define EFS_ATOMIC_LOAD_U64(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define EFS_ATOMIC_LOAD_BOOL(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define EFS_ATOMIC_STORE_BOOL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define EFS_ALLOC(sz)           malloc((size_t)(sz))
 #define EFS_FREE(ptr, sz)       do { (void)(sz); free(ptr); } while (0)
@@ -92,10 +94,12 @@ efs_boot_arg_enabled(void)
 
 #else /* KERNEL */
 
-#define EFS_LOG(fmt, ...)       printf(fmt, ##__VA_ARGS__)
-#define EFS_ATOMIC_INC(p)       os_atomic_inc((p), relaxed)
-#define EFS_ATOMIC_LOAD_U64(p)  os_atomic_load((p), acquire)
-#define EFS_ATOMIC_LOAD_BOOL(p) os_atomic_load((p), acquire)
+#define EFS_LOG(fmt, ...)           printf(fmt, ##__VA_ARGS__)
+#define EFS_ATOMIC_INC(p)           os_atomic_inc((p), relaxed)
+#define EFS_ATOMIC_LOAD_U32(p)      os_atomic_load((p), acquire)
+#define EFS_ATOMIC_STORE_U32(p, v)  os_atomic_store((p), (v), release)
+#define EFS_ATOMIC_LOAD_U64(p)      os_atomic_load((p), acquire)
+#define EFS_ATOMIC_LOAD_BOOL(p)     os_atomic_load((p), acquire)
 #define EFS_ATOMIC_STORE_BOOL(p, v) os_atomic_store((p), (v), release)
 #define EFS_ALLOC(sz)           kalloc_data((vm_size_t)(sz), Z_WAITOK)
 #define EFS_FREE(ptr, sz)       kfree_data((ptr), (vm_size_t)(sz))
@@ -264,19 +268,72 @@ struct efs_shadow_part {
 	uint64_t size;
 	uint8_t *ram;
 	uint8_t  boot_sha256[32];
+	bool     dirty;
+	uint32_t reset_count;
+	uint64_t read_ops;
+	uint64_t write_ops;
+	uint64_t dirty_bytes;
 };
 
 static struct efs_shadow_part g_efs_parts[HAKIOS_EFS_COUNT];
 static volatile bool g_efs_ready;
 static uint32_t g_efs_enabled_u32;
 static uint32_t g_efs_ready_u32;
+static uint32_t g_efs_epoch;
+static uint32_t g_efs_dirty_mask;
+static uint32_t g_efs_tamper_latched;
+static uint32_t g_efs_fsg_ro;
 static uint64_t g_efs_denied;
 static uint64_t g_efs_verify_ok;
 static uint64_t g_efs_verify_fail;
+static uint64_t g_efs_rollbacks;
+static uint64_t g_efs_rollback_errs;
+static uint64_t g_efs_iovec_rejected;
+static uint64_t g_efs_fsg_ro_blocked;
 static uint64_t g_efs_shadow_reads;
 static uint64_t g_efs_shadow_writes;
 
+/* Volatile byte scrubber: prevents EFS/NV plaintext from persisting in freed heap buffers (FP_ARITH=0). */
+static void
+efs_secure_zero(void *ptr, size_t len)
+{
+	volatile uint8_t *p = (volatile uint8_t *)ptr;
+
+	if (p == NULL) {
+		return;
+	}
+	for (size_t i = 0u; i < len; i++) {
+		p[i] = 0u;
+	}
+}
+
+static uint32_t
+efs_recompute_dirty_mask_locked(void)
+{
+	uint32_t mask = 0u;
+
+	for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
+		if (g_efs_parts[p].dirty) {
+			mask |= (1u << p);
+		}
+	}
+	EFS_ATOMIC_STORE_U32(&g_efs_dirty_mask, mask);
+	return mask;
+}
+
 #ifndef HAKIOS_BB_EFS_HOST_TEST
+static int
+sysctl_hakios_bb_efs_status SYSCTL_HANDLER_ARGS
+{
+	char out[320];
+	size_t len = hakios_bb_efs_format_status(out, sizeof(out));
+
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	return SYSCTL_OUT(req, out, len + 1u);
+}
+
 SYSCTL_NODE(_kern, OID_AUTO, hakios_bb_efs, CTLFLAG_RD | CTLFLAG_LOCKED, 0,
     "NX789J baseband EFS hardware safety gate and RAM shadow");
 SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, denied, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -285,14 +342,32 @@ SYSCTL_UINT(_kern_hakios_bb_efs, OID_AUTO, enabled, CTLFLAG_RD | CTLFLAG_LOCKED,
     &g_efs_enabled_u32, 0, "1 when boot-arg bb_efs=1 enabled LUN 5 EFS RAM shadow");
 SYSCTL_UINT(_kern_hakios_bb_efs, OID_AUTO, ready, CTLFLAG_RD | CTLFLAG_LOCKED,
     &g_efs_ready_u32, 0, "1 when LUN 5 EFS RAM shadow snapshot is loaded and ready");
+SYSCTL_UINT(_kern_hakios_bb_efs, OID_AUTO, epoch, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_epoch, 0, "EFS RAM shadow isolation epoch (incremented on each clean rollback)");
+SYSCTL_UINT(_kern_hakios_bb_efs, OID_AUTO, dirty_mask, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_dirty_mask, 0, "Bitmask of EFS RAM shadows modified since boot or last rollback");
+SYSCTL_UINT(_kern_hakios_bb_efs, OID_AUTO, tamper_latched, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_tamper_latched, 0, "Sticky 1 if physical LUN 5 GPT or SHA-256 mismatch was ever observed");
 SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, verify_ok, CTLFLAG_RD | CTLFLAG_LOCKED,
     &g_efs_verify_ok, "Successful LUN 5 SHA-256 verification checks");
 SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, verify_fail, CTLFLAG_RD | CTLFLAG_LOCKED,
     &g_efs_verify_fail, "Failed LUN 5 SHA-256 verification checks");
+SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, rollbacks, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_rollbacks, "Clean RO LUN 5 shadow rollbacks completed for SSR/crash isolation");
+SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, rollback_errs, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_rollback_errs, "Failed EFS shadow rollback attempts");
+SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, iovec_rejected, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_iovec_rejected, "Atomic multi-iovec EFS requests rejected before mutating shadow");
+SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, fsg_ro_blocked, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &g_efs_fsg_ro_blocked, "Writes to golden FSG RAM shadow refused while fsg_ro guard is active");
 SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, shadow_reads, CTLFLAG_RD | CTLFLAG_LOCKED,
     &g_efs_shadow_reads, "Read calls served from EFS RAM shadow");
 SYSCTL_QUAD(_kern_hakios_bb_efs, OID_AUTO, shadow_writes, CTLFLAG_RD | CTLFLAG_LOCKED,
     &g_efs_shadow_writes, "Write calls absorbed in EFS RAM shadow (never flushed to UFS)");
+SYSCTL_PROC(_kern_hakios_bb_efs, OID_AUTO, status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_hakios_bb_efs_status, "A",
+    "Zero-PII summary of EFS hardware gate, RAM shadow isolation, and verify counters");
 #endif
 
 /* ---- Pure-integer SHA-256 (FIPS 180-4, zero floating point) ---- */
@@ -658,9 +733,12 @@ hakios_bb_efs_scsi_gate_eval(uint8_t lun, uint32_t direction, const uint8_t *cdb
 	if (op == 0x1bu && lun == 0xd0u && direction == 0u) {
 		return HAKIOS_EFS_ALLOW;
 	}
-	/* Read-only SCSI opcodes with non-write data direction are allowed. */
+	/* Read-only SCSI opcodes with non-write data direction are allowed.
+	 * SERVICE ACTION IN(16) (0x9E) is read-only ONLY for READ CAPACITY(16) (SA=0x10). */
 	if (!hakios_bb_efs_scsi_op_is_write(op) && direction != 1u) {
-		return HAKIOS_EFS_ALLOW;
+		if (op != 0x9eu || (cdb_len >= 2u && (cdb[1] & 0x1fu) == 0x10u)) {
+			return HAKIOS_EFS_ALLOW;
+		}
 	}
 
 	/* Write / destructive / host-to-device SCSI command: apply strict LUN & opcode rules. */
@@ -721,11 +799,14 @@ hakios_bb_efs_gate_eval(const struct hakios_efs_gate_target *target, enum hakios
 		return HAKIOS_EFS_DENY_LUN5;
 	}
 
-	/* Rule 2: LUN 5 EFS GPT partition names (even if LUN/unit is unknown). */
+	/* Rule 2: LUN 5 EFS GPT partition names and rmtfs aliases (even if LUN/unit is unknown). */
 	if (name != NULL && (
 	    efs_strncasecmp_prefix(name, "modemst") ||
+	    efs_strncasecmp_prefix(name, "modem_fs") ||
 	    efs_strcasecmp_eq(name, "fsg") ||
+	    efs_strcasecmp_eq(name, "fsg_a") ||
 	    efs_strcasecmp_eq(name, "fsc") ||
+	    efs_strcasecmp_eq(name, "fsc_a") ||
 	    efs_strcasecmp_eq(name, "ztecfg") ||
 	    efs_strcasecmp_eq(name, "ALIGN_TO_128K_2"))) {
 		return HAKIOS_EFS_DENY_EFS_NAME;
@@ -1099,6 +1180,7 @@ hakios_bb_efs_load(void)
 	for (unsigned p = 0; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
 		g_efs_parts[p] = staged[p];
 	}
+	EFS_ATOMIC_STORE_U32(&g_efs_dirty_mask, 0u);
 	g_efs_ready_u32 = 1u;
 	EFS_ATOMIC_STORE_BOOL(&g_efs_ready, true);
 	EFS_UNLOCK();
@@ -1111,6 +1193,7 @@ hakios_bb_efs_load(void)
 fail:
 	for (unsigned p = 0; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
 		if (staged[p].ram != NULL) {
+			efs_secure_zero(staged[p].ram, (size_t)staged[p].size);
 			EFS_FREE(staged[p].ram, staged[p].size);
 			staged[p].ram = NULL;
 			staged[p].size = 0ULL;
@@ -1164,6 +1247,7 @@ hakios_bb_efs_read(enum hakios_efs_part p, uint64_t off, void *buf, size_t len)
 		return ENXIO;
 	}
 	memcpy(buf, g_efs_parts[p].ram + off, len);
+	g_efs_parts[p].read_ops++;
 	EFS_ATOMIC_INC(&g_efs_shadow_reads);
 	EFS_UNLOCK();
 	return 0;
@@ -1179,6 +1263,10 @@ hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_
 	}
 	if (!hakios_bb_efs_ready()) {
 		return ENXIO;
+	}
+	if (p == HAKIOS_EFS_FSG && EFS_ATOMIC_LOAD_U32(&g_efs_fsg_ro) != 0u) {
+		EFS_ATOMIC_INC(&g_efs_fsg_ro_blocked);
+		return EROFS;
 	}
 	sz = g_efs_parts[p].size;
 	if (off > sz || (uint64_t)len > sz - off) {
@@ -1198,8 +1286,134 @@ hakios_bb_efs_write(enum hakios_efs_part p, uint64_t off, const void *buf, size_
 		EFS_UNLOCK();
 		return ENXIO;
 	}
+	if (p == HAKIOS_EFS_FSG && EFS_ATOMIC_LOAD_U32(&g_efs_fsg_ro) != 0u) {
+		EFS_UNLOCK();
+		EFS_ATOMIC_INC(&g_efs_fsg_ro_blocked);
+		return EROFS;
+	}
 	memcpy(g_efs_parts[p].ram + off, buf, len);
+	g_efs_parts[p].dirty = true;
+	g_efs_parts[p].write_ops++;
+	g_efs_parts[p].dirty_bytes += (uint64_t)len;
+	(void)efs_recompute_dirty_mask_locked();
 	EFS_ATOMIC_INC(&g_efs_shadow_writes);
+	EFS_UNLOCK();
+	return 0;
+}
+
+int
+hakios_bb_efs_read_iovec(enum hakios_efs_part p, const struct hakios_efs_iovec *iov, size_t niov)
+{
+	uint64_t sz;
+
+	if ((unsigned)p >= (unsigned)HAKIOS_EFS_COUNT || niov > (size_t)HAKIOS_EFS_MAX_IOVEC) {
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return EINVAL;
+	}
+	if (!hakios_bb_efs_ready()) {
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return ENXIO;
+	}
+	if (niov == 0u) {
+		return 0;
+	}
+	if (iov == NULL) {
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return EINVAL;
+	}
+
+	EFS_LOCK();
+	if (!EFS_ATOMIC_LOAD_BOOL(&g_efs_ready) || g_efs_parts[p].ram == NULL) {
+		EFS_UNLOCK();
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return ENXIO;
+	}
+	sz = g_efs_parts[p].size;
+	/* Pass 1: validate every iovec entry before touching any caller buffer. */
+	for (size_t i = 0u; i < niov; i++) {
+		if (iov[i].off > sz || (uint64_t)iov[i].len > sz - iov[i].off ||
+		    (iov[i].len > 0u && iov[i].buf == NULL)) {
+			EFS_UNLOCK();
+			EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+			return EINVAL;
+		}
+	}
+	/* Pass 2: atomic scatter read under a single EFS_LOCK hold. */
+	for (size_t i = 0u; i < niov; i++) {
+		if (iov[i].len > 0u) {
+			memcpy(iov[i].buf, g_efs_parts[p].ram + iov[i].off, iov[i].len);
+			g_efs_parts[p].read_ops++;
+			EFS_ATOMIC_INC(&g_efs_shadow_reads);
+		}
+	}
+	EFS_UNLOCK();
+	return 0;
+}
+
+int
+hakios_bb_efs_write_iovec(enum hakios_efs_part p, const struct hakios_efs_const_iovec *iov, size_t niov)
+{
+	uint64_t sz;
+	bool wrote_any = false;
+
+	if ((unsigned)p >= (unsigned)HAKIOS_EFS_COUNT || niov > (size_t)HAKIOS_EFS_MAX_IOVEC) {
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return EINVAL;
+	}
+	if (!hakios_bb_efs_ready()) {
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return ENXIO;
+	}
+	if (p == HAKIOS_EFS_FSG && EFS_ATOMIC_LOAD_U32(&g_efs_fsg_ro) != 0u) {
+		EFS_ATOMIC_INC(&g_efs_fsg_ro_blocked);
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return EROFS;
+	}
+	if (niov == 0u) {
+		return 0;
+	}
+	if (iov == NULL) {
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return EINVAL;
+	}
+
+	/* Strictly RAM shadow only, all-or-nothing under EFS_LOCK (zero torn writes). */
+	EFS_LOCK();
+	if (!EFS_ATOMIC_LOAD_BOOL(&g_efs_ready) || g_efs_parts[p].ram == NULL) {
+		EFS_UNLOCK();
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return ENXIO;
+	}
+	if (p == HAKIOS_EFS_FSG && EFS_ATOMIC_LOAD_U32(&g_efs_fsg_ro) != 0u) {
+		EFS_UNLOCK();
+		EFS_ATOMIC_INC(&g_efs_fsg_ro_blocked);
+		EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+		return EROFS;
+	}
+	sz = g_efs_parts[p].size;
+	/* Pass 1: validate EVERY entry before mutating a single byte. */
+	for (size_t i = 0u; i < niov; i++) {
+		if (iov[i].off > sz || (uint64_t)iov[i].len > sz - iov[i].off ||
+		    (iov[i].len > 0u && iov[i].buf == NULL)) {
+			EFS_UNLOCK();
+			EFS_ATOMIC_INC(&g_efs_iovec_rejected);
+			return EINVAL;
+		}
+	}
+	/* Pass 2: commit entire batch atomically into RAM shadow. */
+	for (size_t i = 0u; i < niov; i++) {
+		if (iov[i].len > 0u) {
+			memcpy(g_efs_parts[p].ram + iov[i].off, iov[i].buf, iov[i].len);
+			g_efs_parts[p].dirty = true;
+			g_efs_parts[p].write_ops++;
+			g_efs_parts[p].dirty_bytes += (uint64_t)iov[i].len;
+			EFS_ATOMIC_INC(&g_efs_shadow_writes);
+			wrote_any = true;
+		}
+	}
+	if (wrote_any) {
+		(void)efs_recompute_dirty_mask_locked();
+	}
 	EFS_UNLOCK();
 	return 0;
 }
@@ -1234,6 +1448,9 @@ hakios_bb_efs_verify(void)
 	/* Re-validate LUN 5 GPT before re-hashing (catches GPT tampering too). */
 	err = efs_parse_lun5_gpt(&geom);
 	if (err != 0) {
+		if (err != ENOMEM && err != EIO) {
+			EFS_ATOMIC_STORE_U32(&g_efs_tamper_latched, 1u);
+		}
 		EFS_ATOMIC_INC(&g_efs_verify_fail);
 		EFS_LOG("bb_efs: verify FAILED (LUN5 GPT check err=%d)\n", err);
 		return -1;
@@ -1268,6 +1485,7 @@ hakios_bb_efs_verify(void)
 			}
 			err = efs_read_lun5(base_off + done, scratch, take);
 			if (err != 0) {
+				efs_secure_zero(scratch, EFS_IO_CHUNK_BYTES);
 				EFS_FREE(scratch, EFS_IO_CHUNK_BYTES);
 				EFS_ATOMIC_INC(&g_efs_verify_fail);
 				EFS_LOG("bb_efs: verify FAILED (LUN5 read err=%d on %s)\n",
@@ -1289,13 +1507,255 @@ hakios_bb_efs_verify(void)
 		}
 	}
 
+	efs_secure_zero(scratch, EFS_IO_CHUNK_BYTES);
 	EFS_FREE(scratch, EFS_IO_CHUNK_BYTES);
 	if (mismatch) {
+		EFS_ATOMIC_STORE_U32(&g_efs_tamper_latched, 1u);
 		EFS_ATOMIC_INC(&g_efs_verify_fail);
 		return -1;
 	}
 	EFS_ATOMIC_INC(&g_efs_verify_ok);
 	return 0;
+}
+
+/*
+ * SSR / crash-isolation rollback: restore dirty or specified EFS RAM shadows cleanly from
+ * read-only LUN 5 after re-verifying GPT + SHA-256 against boot digests (never touches ztecfg;
+ * swaps atomically under EFS_LOCK and scrubs all replaced/failed heap buffers outside EFS_LOCK).
+ */
+int
+hakios_bb_efs_reset_shadow(uint32_t part_mask)
+{
+	struct efs_gpt_geom geom;
+	uint64_t snap_first[HAKIOS_EFS_COUNT];
+	uint64_t snap_last[HAKIOS_EFS_COUNT];
+	uint64_t snap_size[HAKIOS_EFS_COUNT];
+	uint8_t  snap_sha[HAKIOS_EFS_COUNT][32];
+	uint8_t *staged[HAKIOS_EFS_COUNT];
+	uint8_t *old_ram[HAKIOS_EFS_COUNT];
+	uint64_t old_sz[HAKIOS_EFS_COUNT];
+	uint32_t want_mask;
+	uint32_t new_epoch = 0u;
+	int err = 0;
+
+	memset(staged, 0, sizeof(staged));
+	memset(old_ram, 0, sizeof(old_ram));
+	memset(old_sz, 0, sizeof(old_sz));
+
+	EFS_LOCK();
+	if (!EFS_ATOMIC_LOAD_BOOL(&g_efs_ready)) {
+		EFS_UNLOCK();
+		EFS_ATOMIC_INC(&g_efs_rollback_errs);
+		return ENXIO;
+	}
+	want_mask = (part_mask == 0u)
+	    ? efs_recompute_dirty_mask_locked()
+	    : (part_mask & HAKIOS_EFS_PART_MASK_ALL);
+	if (want_mask == 0u) {
+		/* Already clean: advance epoch & record rollback with ZERO LUN 5 I/O. */
+		new_epoch = EFS_ATOMIC_LOAD_U32(&g_efs_epoch) + 1u;
+		EFS_ATOMIC_STORE_U32(&g_efs_epoch, new_epoch);
+		EFS_ATOMIC_INC(&g_efs_rollbacks);
+		EFS_UNLOCK();
+		return 0;
+	}
+	for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
+		snap_first[p] = g_efs_parts[p].first_lba;
+		snap_last[p] = g_efs_parts[p].last_lba;
+		snap_size[p] = g_efs_parts[p].size;
+		memcpy(snap_sha[p], g_efs_parts[p].boot_sha256, 32u);
+	}
+	EFS_UNLOCK();
+
+	err = efs_parse_lun5_gpt(&geom);
+	if (err != 0) {
+		if (err != ENOMEM && err != EIO) {
+			EFS_ATOMIC_STORE_U32(&g_efs_tamper_latched, 1u);
+		}
+		EFS_ATOMIC_INC(&g_efs_rollback_errs);
+		EFS_LOG("bb_efs: rollback FAILED (LUN5 GPT check err=%d)\n", err);
+		return (err == ENOMEM || err == EIO) ? err : -1;
+	}
+
+	for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
+		struct hakios_sha256_ctx sha;
+		uint8_t cur_sha[32];
+		uint64_t base_off, total, done = 0ULL;
+		uint8_t *buf;
+
+		if ((want_mask & (1u << p)) == 0u) {
+			continue;
+		}
+		if (geom.first_lba[p] != snap_first[p] ||
+		    geom.last_lba[p] != snap_last[p] ||
+		    geom.size_bytes[p] != snap_size[p]) {
+			EFS_ATOMIC_STORE_U32(&g_efs_tamper_latched, 1u);
+			EFS_LOG("bb_efs: rollback GEOMETRY MISMATCH on %s\n", g_efs_part_specs[p].name);
+			err = -1;
+			goto fail;
+		}
+		total = snap_size[p];
+		buf = (uint8_t *)EFS_ALLOC(total);
+		if (buf == NULL) {
+			err = ENOMEM;
+			goto fail;
+		}
+		staged[p] = buf;
+		base_off = snap_first[p] * EFS_SECTOR_BYTES;
+		hakios_sha256_init(&sha);
+		while (done < total) {
+			uint64_t take = total - done;
+			if (take > (uint64_t)EFS_IO_CHUNK_BYTES) {
+				take = (uint64_t)EFS_IO_CHUNK_BYTES;
+			}
+			err = efs_read_lun5(base_off + done, buf + done, take);
+			if (err != 0) {
+				EFS_LOG("bb_efs: rollback LUN5 read failed on %s (%d)\n",
+				    g_efs_part_specs[p].name, err);
+				goto fail;
+			}
+			hakios_sha256_update(&sha, buf + done, (size_t)take);
+			done += take;
+		}
+		hakios_sha256_final(&sha, cur_sha);
+		if (memcmp(cur_sha, snap_sha[p], 32u) != 0) {
+			EFS_ATOMIC_STORE_U32(&g_efs_tamper_latched, 1u);
+			EFS_LOG("bb_efs: rollback SHA-256 MISMATCH on %s (aborting swap)\n",
+			    g_efs_part_specs[p].name);
+			err = -1;
+			goto fail;
+		}
+	}
+
+	EFS_LOCK();
+	if (!EFS_ATOMIC_LOAD_BOOL(&g_efs_ready)) {
+		EFS_UNLOCK();
+		err = ENXIO;
+		goto fail;
+	}
+	for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
+		if (staged[p] != NULL) {
+			old_ram[p] = g_efs_parts[p].ram;
+			old_sz[p] = g_efs_parts[p].size;
+			g_efs_parts[p].ram = staged[p];
+			staged[p] = NULL;
+			g_efs_parts[p].dirty = false;
+			g_efs_parts[p].dirty_bytes = 0ULL;
+			g_efs_parts[p].reset_count++;
+		}
+	}
+	(void)efs_recompute_dirty_mask_locked();
+	new_epoch = EFS_ATOMIC_LOAD_U32(&g_efs_epoch) + 1u;
+	EFS_ATOMIC_STORE_U32(&g_efs_epoch, new_epoch);
+	EFS_ATOMIC_INC(&g_efs_rollbacks);
+	EFS_UNLOCK();
+
+	for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
+		if (old_ram[p] != NULL) {
+			efs_secure_zero(old_ram[p], (size_t)old_sz[p]);
+			EFS_FREE(old_ram[p], old_sz[p]);
+		}
+	}
+	EFS_LOG("bb_efs: shadow rollback mask=0x%x epoch=%u (RO LUN5 SHA-256 verified, ztecfg untouched)\n",
+	    (unsigned)want_mask, (unsigned)new_epoch);
+	return 0;
+
+fail:
+	for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
+		if (staged[p] != NULL) {
+			efs_secure_zero(staged[p], (size_t)snap_size[p]);
+			EFS_FREE(staged[p], snap_size[p]);
+			staged[p] = NULL;
+		}
+	}
+	EFS_ATOMIC_INC(&g_efs_rollback_errs);
+	return err;
+}
+
+void
+hakios_bb_efs_set_fsg_readonly(bool ro)
+{
+	EFS_LOCK();
+	EFS_ATOMIC_STORE_U32(&g_efs_fsg_ro, ro ? 1u : 0u);
+	EFS_UNLOCK();
+}
+
+bool
+hakios_bb_efs_is_fsg_readonly(void)
+{
+	return EFS_ATOMIC_LOAD_U32(&g_efs_fsg_ro) != 0u;
+}
+
+bool
+hakios_bb_efs_tamper_latched(void)
+{
+	return EFS_ATOMIC_LOAD_U32(&g_efs_tamper_latched) != 0u;
+}
+
+uint32_t
+hakios_bb_efs_dirty_mask(void)
+{
+	return EFS_ATOMIC_LOAD_U32(&g_efs_dirty_mask);
+}
+
+uint32_t
+hakios_bb_efs_epoch(void)
+{
+	return EFS_ATOMIC_LOAD_U32(&g_efs_epoch);
+}
+
+void
+hakios_bb_efs_get_status(struct hakios_efs_status *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	EFS_LOCK();
+	out->enabled = g_efs_enabled_u32;
+	out->ready = EFS_ATOMIC_LOAD_BOOL(&g_efs_ready) ? 1u : 0u;
+	out->epoch = EFS_ATOMIC_LOAD_U32(&g_efs_epoch);
+	out->dirty_mask = efs_recompute_dirty_mask_locked();
+	out->tamper_latched = EFS_ATOMIC_LOAD_U32(&g_efs_tamper_latched);
+	out->fsg_readonly = EFS_ATOMIC_LOAD_U32(&g_efs_fsg_ro);
+	out->denied = EFS_ATOMIC_LOAD_U64(&g_efs_denied);
+	out->verify_ok = EFS_ATOMIC_LOAD_U64(&g_efs_verify_ok);
+	out->verify_fail = EFS_ATOMIC_LOAD_U64(&g_efs_verify_fail);
+	out->rollbacks = EFS_ATOMIC_LOAD_U64(&g_efs_rollbacks);
+	out->rollback_errs = EFS_ATOMIC_LOAD_U64(&g_efs_rollback_errs);
+	out->iovec_rejected = EFS_ATOMIC_LOAD_U64(&g_efs_iovec_rejected);
+	out->fsg_ro_blocked = EFS_ATOMIC_LOAD_U64(&g_efs_fsg_ro_blocked);
+	out->shadow_reads = EFS_ATOMIC_LOAD_U64(&g_efs_shadow_reads);
+	out->shadow_writes = EFS_ATOMIC_LOAD_U64(&g_efs_shadow_writes);
+	EFS_UNLOCK();
+}
+
+size_t
+hakios_bb_efs_format_status(char *out, size_t cap)
+{
+	struct hakios_efs_status st;
+	int n;
+
+	if (out == NULL || cap == 0u) {
+		return 0u;
+	}
+	hakios_bb_efs_get_status(&st);
+	n = snprintf(out, cap,
+	    "en=%u rdy=%u epoch=%u dirty=0x%x tamper=%u fsg_ro=%u "
+	    "denied=%llu v_ok=%llu v_fail=%llu rb=%llu/%llu "
+	    "iov_rej=%llu fsg_blk=%llu rd=%llu wr=%llu",
+	    (unsigned)st.enabled, (unsigned)st.ready,
+	    (unsigned)st.epoch, (unsigned)st.dirty_mask,
+	    (unsigned)st.tamper_latched, (unsigned)st.fsg_readonly,
+	    (unsigned long long)st.denied,
+	    (unsigned long long)st.verify_ok, (unsigned long long)st.verify_fail,
+	    (unsigned long long)st.rollbacks, (unsigned long long)st.rollback_errs,
+	    (unsigned long long)st.iovec_rejected, (unsigned long long)st.fsg_ro_blocked,
+	    (unsigned long long)st.shadow_reads, (unsigned long long)st.shadow_writes);
+	if (n < 0) {
+		out[0] = '\0';
+		return 0u;
+	}
+	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }
 
 #ifdef HAKIOS_BB_EFS_HOST_TEST
@@ -1304,6 +1764,7 @@ hakios_bb_efs_test_reset(hakios_bb_efs_lun_read_fn reader, void *ctx, bool enabl
 {
 	for (unsigned p = 0; p < (unsigned)HAKIOS_EFS_COUNT; p++) {
 		if (g_efs_parts[p].ram != NULL) {
+			efs_secure_zero(g_efs_parts[p].ram, (size_t)g_efs_parts[p].size);
 			free(g_efs_parts[p].ram);
 		}
 	}
@@ -1311,9 +1772,17 @@ hakios_bb_efs_test_reset(hakios_bb_efs_lun_read_fn reader, void *ctx, bool enabl
 	g_efs_ready = false;
 	g_efs_ready_u32 = 0u;
 	g_efs_enabled_u32 = enabled ? 1u : 0u;
+	g_efs_epoch = 0u;
+	g_efs_dirty_mask = 0u;
+	g_efs_tamper_latched = 0u;
+	g_efs_fsg_ro = 0u;
 	g_efs_denied = 0ULL;
 	g_efs_verify_ok = 0ULL;
 	g_efs_verify_fail = 0ULL;
+	g_efs_rollbacks = 0ULL;
+	g_efs_rollback_errs = 0ULL;
+	g_efs_iovec_rejected = 0ULL;
+	g_efs_fsg_ro_blocked = 0ULL;
 	g_efs_shadow_reads = 0ULL;
 	g_efs_shadow_writes = 0ULL;
 	g_test_reader = reader;

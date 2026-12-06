@@ -2255,7 +2255,9 @@ bb_efs_scsi_gate_eval(uint8_t lun, uint32_t direction, const uint8_t *cdb, unsig
 		return BB_EFS_ALLOW;
 	}
 	if (!bb_efs_scsi_op_is_write(op) && direction != 1u) {
-		return BB_EFS_ALLOW;
+		if (op != 0x9eu || (cdb_len >= 2u && (cdb[1] & 0x1fu) == 0x10u)) {
+			return BB_EFS_ALLOW;
+		}
 	}
 	if (lun == 5u) {
 		return BB_EFS_DENY_LUN5;
@@ -2300,8 +2302,11 @@ bb_efs_gate_eval(uint8_t lun, uint16_t unit, const char *name, const uint8_t *ty
 	}
 	if (name != NULL && (
 	    bb_efs_prefix_ci(name, "modemst") ||
+	    bb_efs_prefix_ci(name, "modem_fs") ||
 	    bb_efs_streq_ci(name, "fsg") ||
+	    bb_efs_streq_ci(name, "fsg_a") ||
 	    bb_efs_streq_ci(name, "fsc") ||
+	    bb_efs_streq_ci(name, "fsc_a") ||
 	    bb_efs_streq_ci(name, "ztecfg") ||
 	    bb_efs_streq_ci(name, "ALIGN_TO_128K_2"))) {
 		return BB_EFS_DENY_EFS_NAME;
