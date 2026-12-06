@@ -47,6 +47,7 @@ from typing import Any
 
 VERIFY_SCHEMA = "nx789j.bio_gnss.verify.v1"
 SERIES_SCHEMA = "nx789j.bio_gnss.series.v1"
+SERIAL_SCHEMA = "nx789j.bio_gnss.serial.v1"
 
 VALID_GPS_STATES = {
     "uninit",
@@ -76,6 +77,12 @@ VALID_SERIES_PROFILES = (
     "series-outdoor-nav",
     "series-indoor-outdoor",
     "series-qtee-handoff",
+)
+
+VALID_SERIAL_PROFILES = (
+    "any",
+    "serial-clean-boot",
+    "serial-indoor-outdoor",
 )
 
 EXPECTED_SMCINVOKE_ID = 0x32000600
@@ -1723,9 +1730,373 @@ def _write_reports(verdict: dict[str, Any], json_out: str | None, html_out: str 
     return out_s
 
 
+# ============================================================================
+# Wave 9: Readonly COM6 Boot & redwood_gnssd Log Replay Audit (`nx789j.bio_gnss.serial.v1`)
+# ============================================================================
+
+RE_ANSI_ESC = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+RE_GNSSD_RUNNING = re.compile(
+    r"\[redwood-gnssd\]\s+running\s+\(op_mode=(?P<op>\d+),\s*interval=(?P<intv>\d+)ms,"
+    r"\s*sim=(?P<sim>\d+),\s*imu_fd=(?P<imu>-?\d+),\s*loc=(?P<loc>\d+)\)"
+)
+RE_GNSSD_ONLINE = re.compile(r"\[redwood-gnssd\]\s+MPSS QMI_LOC came online\s*->\s*injecting UTC/XTRA")
+RE_GNSSD_XTRA = re.compile(
+    r"\[redwood-gnssd\]\s+xtra\s+(?P<path>\S+)\s+inject\s+rc=(?P<rc>-?\d+)\s+\(prev_valid=(?P<pv>\d+)h\)"
+)
+RE_GNSSD_WIFI_FALLBACK = re.compile(
+    r"\[redwood-gnssd\]\s+GNSS indoor timeout\s*->\s*yielded to native Wi-Fi WPS"
+)
+RE_GNSSD_DUTY = re.compile(
+    r"\[redwood-gnssd\]\s+duty-cycle\s*->\s*interval=(?P<intv>\d+)ms\s+acc=(?P<acc>\d+)"
+)
+RE_GNSSD_OPEN_FAIL = re.compile(r"\[redwood-gnssd\]\s+failed to open\s+/dev/redwood-gps", re.I)
+RE_EFS_LUN5_VERIFY = re.compile(r"EFS LUN5 verify\s*\([^)]*\):\s*(?P<status>\w+)\s*\(rc=(?P<rc>-?\d+)\)")
+RE_TZ_SPI_FAULT = re.compile(
+    r"(?:0x0*88c000\b"
+    r"|(?:serror|xpu\s*fault|synchronous external abort|bus fault).*(?:qup|spi|redwood[-_]fp|goodix)"
+    r"|(?:redwood[-_]fp|goodix).*(?:panic|serror|xpu\s*fault|bus fault))",
+    re.I,
+)
+RE_LUN5_VIOLATION = re.compile(
+    r"(?:lun5_touched=1"
+    r"|(?<!zero\s)(?<!0\s)LUN\s*5\s+(?:write|modified|tamper|corrupt)"
+    r"|/dev/block/sdf.*\bwrite\b"
+    r"|modemst[12].*\bwrite\b)",
+    re.I,
+)
+RE_ANDROID_GOODIX = re.compile(r"/data/vendor/goodix\b", re.I)
+RE_BIO_GNSS_CRASH = re.compile(
+    r"(?:(?:redwood_gnssd|redwood-gps|redwood-fp|redwood_bio_ctl|libredwood26_bio)"
+    r".*(?:panic|EXC_BAD_ACCESS|EXC_CRASH|Segmentation fault|Abort trap|AddressSanitizer|UndefinedBehaviorSanitizer)"
+    r"|(?:panic|EXC_BAD_ACCESS|EXC_CRASH|Segmentation fault|Abort trap)"
+    r".*(?:redwood_gnssd|redwood-gps|redwood-fp|redwood_bio_ctl|libredwood26_bio))",
+    re.I,
+)
+RE_DEVFS_INIT_FAIL = re.compile(r"devfs_make_node.*redwood-(?:fp|gps).*fail", re.I)
+RE_BRINGUP_EVIDENCE = re.compile(
+    r"(?:/dev/redwood-(?:fp|gps)|redwood_fingerprint_init|redwood_gps_init|"
+    r"\[redwood-gnssd\]\s+running|phase=F1\s+model=goodix_optical|"
+    r"state=\w+\s+subsys=mpss\(|QTEE_CAPS:|GNSSD_RO_DIAG:)"
+)
+
+
+def verify_serial_log(log_text: str, expect_serial: str = "any") -> dict[str, Any]:
+    """Strictly read-only COM6 boot + redwood_gnssd log replay audit (`nx789j.bio_gnss.serial.v1`)."""
+    checks: list[dict[str, Any]] = []
+    tz_spi_faults: list[str] = []
+    lun5_violations: list[str] = []
+    android_goodix_hits: list[str] = []
+    crashes: list[str] = []
+    gnssd_open_fails: list[str] = []
+    gnssd_runs: list[dict[str, int]] = []
+    xtra_events: list[dict[str, Any]] = []
+    duty_events: list[dict[str, int]] = []
+    efs_verifies: list[dict[str, Any]] = []
+    embedded_gps: list[dict[str, Any]] = []
+    embedded_fp: list[dict[str, Any]] = []
+    embedded_qtee: list[dict[str, Any]] = []
+    embedded_gnssd: list[dict[str, Any]] = []
+    loc_online_count = 0
+    wifi_fallback_count = 0
+    bringup_hits = 0
+
+    def add_check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    clean_lines = [RE_ANSI_ESC.sub("", ln).strip() for ln in log_text.splitlines()]
+    non_empty = [ln for ln in clean_lines if ln]
+    add_check("serial_log_non_empty", len(non_empty) > 0, f"lines={len(non_empty)}")
+
+    for idx, line in enumerate(clean_lines, start=1):
+        if not line:
+            continue
+        if RE_BRINGUP_EVIDENCE.search(line):
+            bringup_hits += 1
+
+        if RE_TZ_SPI_FAULT.search(line):
+            tz_spi_faults.append(f"L{idx}: {line[:120]}")
+        if RE_LUN5_VIOLATION.search(line):
+            lun5_violations.append(f"L{idx}: {line[:120]}")
+        if RE_ANDROID_GOODIX.search(line) and "/data/vendor/goodix/ FORBIDDEN" not in line:
+            android_goodix_hits.append(f"L{idx}: {line[:120]}")
+        if RE_BIO_GNSS_CRASH.search(line) or RE_DEVFS_INIT_FAIL.search(line):
+            crashes.append(f"L{idx}: {line[:120]}")
+        if RE_GNSSD_OPEN_FAIL.search(line):
+            gnssd_open_fails.append(f"L{idx}: {line[:120]}")
+
+        m_run = RE_GNSSD_RUNNING.search(line)
+        if m_run:
+            gnssd_runs.append({
+                "line": idx,
+                "op_mode": int(m_run.group("op")),
+                "interval_ms": int(m_run.group("intv")),
+                "sim": int(m_run.group("sim")),
+                "imu_fd": int(m_run.group("imu")),
+                "loc": int(m_run.group("loc")),
+            })
+        if RE_GNSSD_ONLINE.search(line):
+            loc_online_count += 1
+        m_xtra = RE_GNSSD_XTRA.search(line)
+        if m_xtra:
+            xtra_events.append({
+                "line": idx,
+                "path": m_xtra.group("path"),
+                "rc": int(m_xtra.group("rc")),
+                "prev_valid_h": int(m_xtra.group("pv")),
+            })
+        if RE_GNSSD_WIFI_FALLBACK.search(line):
+            wifi_fallback_count += 1
+        m_duty = RE_GNSSD_DUTY.search(line)
+        if m_duty:
+            duty_events.append({
+                "line": idx,
+                "interval_ms": int(m_duty.group("intv")),
+                "acc": int(m_duty.group("acc")),
+            })
+        m_efs = RE_EFS_LUN5_VERIFY.search(line)
+        if m_efs:
+            efs_verifies.append({
+                "line": idx,
+                "status": m_efs.group("status"),
+                "rc": int(m_efs.group("rc")),
+            })
+
+        gp = parse_gps_probe(line)
+        if gp is not None:
+            embedded_gps.append(gp)
+        fp = parse_fp_probe(line)
+        if fp is not None:
+            embedded_fp.append(fp)
+        qt = parse_qtee_caps(line)
+        if qt is not None:
+            embedded_qtee.append(qt)
+        gd = parse_gnssd_diag(line)
+        if gd is not None:
+            embedded_gnssd.append(gd)
+
+    efs_all_ok = all(e["rc"] == 0 and e["status"].upper() in ("OK", "PASS", "SKIPPED") for e in efs_verifies)
+    emb_lun5_ok = all(g["lun5_touched"] == 0 and g["efs"] == "ram_shadow_ro" for g in embedded_gps) and all(
+        d["lun5_touched"] == 0 for d in embedded_gnssd
+    )
+    emb_sep_ok = all(q["sep_apple_pay"] == 0 for q in embedded_qtee) and all(
+        f["sep_apple_pay"] == 0 and f["spi_boundary"] == "tz_exclusive" for f in embedded_fp
+    )
+    emb_ekf_ok = all(d["ekf_zupt_ok"] == 1 and d["ekf_cov_floor_ok"] == 1 for d in embedded_gnssd)
+
+    lun5_safe = len(lun5_violations) == 0 and efs_all_ok and emb_lun5_ok
+    sep_isolated = emb_sep_ok
+    android_iso = len(android_goodix_hits) == 0
+
+    add_check("serial_zero_tz_spi_0x88c000_faults", len(tz_spi_faults) == 0,
+              "0 TZ SPI / XPU faults" if not tz_spi_faults else "; ".join(tz_spi_faults[:3]))
+    add_check("serial_zero_lun5_writes", lun5_safe,
+              f"violations={len(lun5_violations)} efs_verifies={len(efs_verifies)} emb_gps={len(embedded_gps)}")
+    add_check("serial_zero_android_goodix_access", android_iso,
+              "0 /data/vendor/goodix/ writes" if android_iso else "; ".join(android_goodix_hits[:3]))
+    add_check("serial_zero_bio_gnss_crashes", len(crashes) == 0 and len(gnssd_open_fails) == 0,
+              f"crashes={len(crashes)} open_fails={len(gnssd_open_fails)}")
+    add_check("serial_bringup_evidence_present", bringup_hits > 0, f"bringup_lines={bringup_hits}")
+
+    if embedded_qtee or embedded_fp or embedded_gnssd:
+        add_check("serial_embedded_telemetry_invariants", emb_sep_ok and emb_lun5_ok and emb_ekf_ok,
+                  f"qtee={len(embedded_qtee)} fp={len(embedded_fp)} gnssd={len(embedded_gnssd)} "
+                  f"sep_ok={emb_sep_ok} ekf_ok={emb_ekf_ok}")
+
+    if xtra_events:
+        xtra_ok = all(x["rc"] == 0 for x in xtra_events)
+        add_check("serial_xtra_inject_healthy", xtra_ok,
+                  f"events={len(xtra_events)} rcs={[x['rc'] for x in xtra_events]}")
+
+    if duty_events:
+        duty_bounds_ok = all(200 <= d["interval_ms"] <= 60000 and 1 <= d["acc"] <= 3 for d in duty_events)
+        add_check("serial_duty_cycle_bounds", duty_bounds_ok,
+                  f"transitions={[(d['interval_ms'], d['acc']) for d in duty_events]}")
+
+    # Check indoor -> outdoor duty recovery sequence
+    lp_idx = next((i for i, d in enumerate(duty_events) if d["interval_ms"] >= 5000 and d["acc"] == 1), None)
+    outdoor_recovered = (
+        lp_idx is not None
+        and any(d["interval_ms"] <= 1000 and d["acc"] == 3 for d in duty_events[lp_idx + 1:])
+    )
+
+    if expect_serial == "serial-clean-boot":
+        boot_ok = (
+            len(gnssd_runs) >= 1
+            and gnssd_runs[0]["sim"] == 1
+            and gnssd_runs[0]["interval_ms"] == 1000
+            and all(f["pwr"] == "off" and f["hbm_act"] == 0 for f in embedded_fp)
+        )
+        add_check("profile_serial_clean_boot", boot_ok,
+                  f"gnssd_runs={len(gnssd_runs)} loc_online={loc_online_count} emb_fp={len(embedded_fp)}")
+    elif expect_serial == "serial-indoor-outdoor":
+        io_ok = (
+            len(gnssd_runs) >= 1
+            and wifi_fallback_count >= 1
+            and lp_idx is not None
+            and outdoor_recovered
+        )
+        add_check("profile_serial_indoor_outdoor_recovery", io_ok,
+                  f"wifi_fallback={wifi_fallback_count} lp_seen={lp_idx is not None} recovered={outdoor_recovered}")
+
+    qtee_ready = any(q["smcinvoke_avail"] == 1 and q["shm_bridge_avail"] == 1 for q in embedded_qtee)
+    gps_state = embedded_gps[-1]["state"] if embedded_gps else ("gnssd_running" if gnssd_runs else "log_only")
+    passed = sum(1 for c in checks if c["ok"])
+    failed = sum(1 for c in checks if not c["ok"])
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if (failed == 0 and passed > 0) else "FAIL",
+        "readonly": True,
+        "profile": expect_serial,
+        "lines_scanned": len(non_empty),
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "summary": {
+            "lun5_safe": lun5_safe,
+            "sep_isolated": sep_isolated,
+            "android_goodix_isolated": android_iso,
+            "qtee_f2_transport_ready": qtee_ready,
+            "gps_state": gps_state,
+            "wifi_fallback_count": wifi_fallback_count,
+            "duty_events": len(duty_events),
+            "outdoor_recovered": outdoor_recovered,
+        },
+        "events": {
+            "gnssd_runs": gnssd_runs,
+            "loc_online_count": loc_online_count,
+            "xtra_events": xtra_events,
+            "wifi_fallback_count": wifi_fallback_count,
+            "duty_events": duty_events,
+            "efs_verifies": efs_verifies,
+        },
+        "checks": checks,
+    }
+
+
+def _make_serial_fixture(profile: str) -> str:
+    fx_boot = _make_fixture("boot-safe")
+    fx_fix = _make_fixture("gps-fix")
+    if profile == "serial-clean-boot":
+        return "\n".join([
+            "[0.812] mpss-m1:   rmtfs OPEN \"/boot/modem_fs1\" -> caller=2 (RAM shadow, sz=4194304 B, reconn=0, zero LUN5)",
+            "[1.104] mpss-m1:   EFS LUN5 verify (post-boot): OK (rc=0)",
+            "[2.015] /dev/redwood-fp ready (phase=F1, boot-default OFF)",
+            "[2.018] /dev/redwood-gps ready (zero LUN5 write)",
+            "[4.320] [redwood-gnssd] running (op_mode=4, interval=1000ms, sim=1, imu_fd=4, loc=0)",
+            "[5.890] [redwood-gnssd] MPSS QMI_LOC came online -> injecting UTC/XTRA",
+            "[6.240] [redwood-gnssd] xtra /private/var/db/locationd/xtra3grc.bin inject rc=0 (prev_valid=0h)",
+            fx_boot["fp_probe"],
+            fx_boot["gps_probe"],
+            fx_boot["probe_qtee"],
+            fx_boot["gnssd_diag"],
+        ]) + "\n"
+    if profile == "serial-indoor-outdoor":
+        return "\n".join([
+            "[0.910] mpss-m1:   EFS LUN5 verify (post-boot): OK (rc=0)",
+            "[2.010] /dev/redwood-fp ready (phase=F1)",
+            "[2.012] /dev/redwood-gps ready",
+            "[4.100] [redwood-gnssd] running (op_mode=4, interval=1000ms, sim=1, imu_fd=4, loc=1)",
+            "[12.400] [redwood-gnssd] GNSS indoor timeout -> yielded to native Wi-Fi WPS",
+            "[35.100] [redwood-gnssd] duty-cycle -> interval=5000ms acc=1",
+            "[68.200] [redwood-gnssd] duty-cycle -> interval=1000ms acc=3",
+            fx_fix["fp_probe"],
+            fx_fix["gps_probe"],
+            fx_fix["probe_qtee"],
+            fx_fix["gnssd_diag"],
+        ]) + "\n"
+    raise ValueError(f"Unknown serial fixture profile: {profile}")
+
+
+def run_offline_serial_suite(fixture: str) -> dict[str, Any]:
+    if fixture != "serial-all":
+        return verify_serial_log(_make_serial_fixture(fixture), expect_serial=fixture)
+
+    profiles = ("serial-clean-boot", "serial-indoor-outdoor")
+    results: dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+
+    for prof in profiles:
+        res = verify_serial_log(_make_serial_fixture(prof), expect_serial=prof)
+        results[prof] = {
+            "verdict": res["verdict"],
+            "checks_passed": res["checks_passed"],
+            "checks_failed": res["checks_failed"],
+            "wifi_fallback_count": res["summary"]["wifi_fallback_count"],
+            "outdoor_recovered": res["summary"]["outdoor_recovered"],
+        }
+        total_passed += res["checks_passed"]
+        total_failed += res["checks_failed"]
+        if res["verdict"] != "PASS":
+            all_ok = False
+
+    neg_cases: list[tuple[str, str, str]] = [
+        (
+            "tamper_serial_tz_spi_serror",
+            _make_serial_fixture("serial-clean-boot") + "[7.011] XPU fault SError reading MMIO 0x0088c000\n",
+            "serial-clean-boot",
+        ),
+        (
+            "tamper_serial_lun5_write",
+            _make_serial_fixture("serial-clean-boot").replace(
+                "EFS LUN5 verify (post-boot): OK (rc=0)",
+                "EFS LUN5 verify (post-boot): FAIL (rc=-1)",
+            ),
+            "serial-clean-boot",
+        ),
+        (
+            "tamper_serial_android_goodix_write",
+            _make_serial_fixture("serial-clean-boot") + "[8.100] goodix: wrote /data/vendor/goodix/template.dat\n",
+            "serial-clean-boot",
+        ),
+        (
+            "tamper_serial_gnssd_open_fail",
+            _make_serial_fixture("serial-clean-boot")
+            + "[4.321] [redwood-gnssd] failed to open /dev/redwood-gps: No such file or directory\n",
+            "serial-clean-boot",
+        ),
+        (
+            "tamper_serial_gnssd_crash",
+            _make_serial_fixture("serial-clean-boot") + "[9.999] EXC_BAD_ACCESS in redwood_gnssd pid=412\n",
+            "serial-clean-boot",
+        ),
+        (
+            "tamper_serial_no_outdoor_recovery",
+            _make_serial_fixture("serial-indoor-outdoor").replace(
+                "[68.200] [redwood-gnssd] duty-cycle -> interval=1000ms acc=3\n",
+                "",
+            ),
+            "serial-indoor-outdoor",
+        ),
+    ]
+
+    neg_results: dict[str, str] = {}
+    for name, log_txt, prof in neg_cases:
+        r = verify_serial_log(log_txt, expect_serial=prof)
+        caught = r["verdict"] == "FAIL"
+        neg_results[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-serial-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "profiles": results,
+        "negative_guards": neg_results,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak acceptance verifier (Wave 6-8)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial acceptance verifier (Wave 6-9)."
     )
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
@@ -1742,8 +2113,11 @@ def main(argv: list[str] | None = None) -> int:
             "series-outdoor-nav",
             "series-indoor-outdoor",
             "series-qtee-handoff",
+            "serial-all",
+            "serial-clean-boot",
+            "serial-indoor-outdoor",
         ),
-        help="Run deterministic single-sample or multi-sample soak fixture suite (host CI).",
+        help="Run deterministic single-sample, multi-sample soak, or COM6 serial-log fixture suite (host CI).",
     )
     src.add_argument(
         "--stdin",
@@ -1763,6 +2137,15 @@ def main(argv: list[str] | None = None) -> int:
         "--series-stdin",
         action="store_true",
         help="Read multi-sample soak capture stream from stdin.",
+    )
+    src.add_argument(
+        "--serial-log",
+        help="Read-only COM6 boot + redwood_gnssd serial log file to audit.",
+    )
+    src.add_argument(
+        "--serial-log-stdin",
+        action="store_true",
+        help="Read-only COM6 boot + redwood_gnssd serial log from stdin.",
     )
     src.add_argument(
         "--com7",
@@ -1795,20 +2178,42 @@ def main(argv: list[str] | None = None) -> int:
         default="any",
         help="Expected soak profile for series modes.",
     )
+    ap.add_argument(
+        "--expect-serial",
+        choices=VALID_SERIAL_PROFILES,
+        default="any",
+        help="Expected boot/runtime profile for --serial-log / --serial-log-stdin modes.",
+    )
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     ap.add_argument("--report-html", help="Optional path to write zero-dependency offline HTML5 dashboard.")
     ap.add_argument("--report-md", help="Optional path to write pure-LF Markdown diagnostic report.")
     args = ap.parse_args(argv)
 
-    if not any((args.offline_fixture, args.stdin, args.files, args.series_file, args.series_stdin, args.com7, args.com7_series is not None)):
-        ap.error("one of --offline-fixture, --stdin, --files, --series-file, --series-stdin, --com7, --com7-series is required")
-    if args.com7_series is not None and any((args.offline_fixture, args.stdin, args.files, args.series_file, args.series_stdin)):
+    has_src = any((
+        args.offline_fixture,
+        args.stdin,
+        args.files,
+        args.series_file,
+        args.series_stdin,
+        args.serial_log,
+        args.serial_log_stdin,
+        args.com7,
+        args.com7_series is not None,
+    ))
+    if not has_src:
+        ap.error("one of --offline-fixture, --stdin, --files, --series-file, --series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required")
+    if args.com7_series is not None and any((
+        args.offline_fixture, args.stdin, args.files, args.series_file, args.series_stdin,
+        args.serial_log, args.serial_log_stdin,
+    )):
         ap.error("--com7-series may only be used standalone or paired with --com7 PORT")
 
     try:
         if args.offline_fixture:
             if args.offline_fixture.startswith("series-"):
                 verdict = run_offline_series_suite(args.offline_fixture)
+            elif args.offline_fixture.startswith("serial-"):
+                verdict = run_offline_serial_suite(args.offline_fixture)
             else:
                 verdict = run_offline_suite(args.offline_fixture)
         elif args.stdin:
@@ -1832,14 +2237,25 @@ def main(argv: list[str] | None = None) -> int:
         elif args.series_stdin:
             samples = parse_series_stream(sys.stdin.read())
             verdict = verify_series(samples, expect_series=args.expect_series, interval_ms=args.interval_ms)
+        elif args.serial_log:
+            verdict = verify_serial_log(
+                Path(args.serial_log).read_text(encoding="utf-8", errors="replace"),
+                expect_serial=args.expect_serial,
+            )
+        elif args.serial_log_stdin:
+            verdict = verify_serial_log(sys.stdin.read(), expect_serial=args.expect_serial)
         elif args.com7_series is not None:
             port = args.com7 if args.com7 else args.port
             verdict = run_com7_series(port, args.com7_series, args.interval_ms, args.hot_py, args.expect_series, args.timeout)
         else:
             verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
     except Exception as exc:
+        err_schema = (
+            SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
+            else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+        )
         verdict = {
-            "schema": SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA,
+            "schema": err_schema,
             "verdict": "FAIL",
             "readonly": True,
             "error": str(exc),

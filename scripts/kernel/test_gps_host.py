@@ -1110,7 +1110,39 @@ def check_asan_ubsan_c_tests() -> None:
                 text=True,
             )
             assert vneg.returncode == 1 and json.loads(vneg.stdout)["verdict"] == "FAIL"
-    print("  PASS: ASan+UBSan kernel + userland C unit tests + verify_bio_gnss_live.py single/series C->Py E2E 100% passed")
+
+            # Wave 9: C->Py COM6 boot + redwood_gnssd serial-log replay audit (PASS + negative SError FAIL)
+            serial_ok = "\n".join([
+                "[0.880] mpss-m1:   rmtfs OPEN \"/boot/modem_fs1\" -> caller=2 (RAM shadow, zero LUN5)",
+                "[1.120] mpss-m1:   EFS LUN5 verify (post-boot): OK (rc=0)",
+                "[2.010] /dev/redwood-fp ready",
+                "[2.012] /dev/redwood-gps ready",
+                "[4.100] [redwood-gnssd] running (op_mode=4, interval=1000ms, sim=1, imu_fd=4, loc=1)",
+                "[12.400] [redwood-gnssd] GNSS indoor timeout -> yielded to native Wi-Fi WPS",
+                "[35.100] [redwood-gnssd] duty-cycle -> interval=5000ms acc=1",
+                "[68.200] [redwood-gnssd] duty-cycle -> interval=1000ms acc=3",
+                gps_fix2_line,
+                gnssd_diag_line,
+            ]) + "\n"
+            vser = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--expect-serial", "serial-indoor-outdoor"],
+                input=serial_ok,
+                capture_output=True,
+                text=True,
+            )
+            assert vser.returncode == 0, f"C->Py serial-log indoor->outdoor failed:\n{vser.stdout}\n{vser.stderr}"
+            vser_d = json.loads(vser.stdout)
+            assert vser_d["schema"] == "nx789j.bio_gnss.serial.v1" and vser_d["verdict"] == "PASS"
+            assert vser_d["summary"]["outdoor_recovered"] is True and vser_d["summary"]["lun5_safe"] is True
+
+            vser_bad = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--expect-serial", "serial-indoor-outdoor"],
+                input=serial_ok + "[70.001] XPU fault SError @ 0x0088c000\n",
+                capture_output=True,
+                text=True,
+            )
+            assert vser_bad.returncode == 1 and json.loads(vser_bad.stdout)["verdict"] == "FAIL"
+    print("  PASS: ASan+UBSan kernel + userland C unit tests + verify_bio_gnss_live.py single/series/serial C->Py E2E 100% passed")
 
 
 def check_23g90_assets_and_dsc() -> None:
