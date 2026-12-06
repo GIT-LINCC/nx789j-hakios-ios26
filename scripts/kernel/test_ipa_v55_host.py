@@ -37,6 +37,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -54,6 +55,7 @@ IPA_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_ipa_v55.c"
 WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 BB_QMUX_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
 BB_IOKIT_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/HakiosBaseband.cpp"
+VERIFY_LIVE_PY = REPO / "scripts/kernel/verify_baseband_live.py"
 THIS_PY = Path(__file__).resolve()
 
 
@@ -3247,6 +3249,153 @@ test_v58_wave7_batch_volte_wake_and_qmap_fc(void)
 	printf("  [PASS] Suite R: v58-wave7 QMAPv5 batch ifnet_input_extended, low-WM RX cache, dark VoLTE wake latency & QMAP FC/VoLTE TX headroom\n");
 }
 
+static void
+test_v58_wave8_ul_batch_and_volte_imm(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct v23_wake_ctx tx_wc;
+	static uint8_t s_big_pkts[8][1400];
+	static uint8_t s_volte_pkts[3][160];
+	char sbuf[512];
+
+	hakios_ipa_reset_for_test();
+	emu_init(e, 0u);
+	e->now_ms_val = 20000ULL;
+	memset(&tx_wc, 0, sizeof(tx_wc));
+	build_ops(&ops);
+
+	assert(hakios_ipa_init(&ops, e) == 0);
+	hakios_ipa_set_rx_cb(emu_rx_cb, e);
+	hakios_ipa_set_tx_wake_cb(v23_rx_irq_wake_cb, &tx_wc);
+	assert(hakios_ipa_hw_start() == 0);
+
+	hakios_ipa_on_mpss_qmi_server(0u, 99u, true);
+	uint8_t qmsg[64];
+	uint8_t rsp_tlvs[11] = {
+		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x12u, 0x01u, 0x00u, 0x00u,
+	};
+	size_t qlen = build_qmi_msg(qmsg, HAKIOS_QMI_CTRL_RSP, 1u,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp_tlvs, sizeof(rsp_tlvs));
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qmsg, qlen) == 0);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+	assert(IPA_UL_BATCH_MAX_PKTS == 8u && IPA_UL_BATCH_MIN_PKT_BYTES == 128u);
+	assert(__atomic_load_n(&g_ipa.tx_ul_batch_en, __ATOMIC_ACQUIRE) == 1u);
+	assert(g_ipa.tx_ul_pending_tres == 0u);
+
+	const uint8_t *ptrs[8];
+	size_t lens[8];
+	for (uint32_t i = 0u; i < 8u; i++) {
+		make_ipv4_udp(s_big_pkts[i], sizeof(s_big_pkts[i]), (uint8_t)(0x40u + i));
+		ptrs[i] = s_big_pkts[i];
+		lens[i] = sizeof(s_big_pkts[i]);
+	}
+
+	/* 1. 8x 1400B pdp_ip0 chain -> EXACT 1 CH_DOORBELL write (8x MMIO reduction) */
+	uint32_t db0 = e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX];
+	uint32_t wire0 = e->tx_wire_count;
+	uint32_t sent = 0u;
+	assert(ipa_data_send_batch_host(1u, ptrs, lens, 8u, &sent) == 0);
+	assert(sent == 8u);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db0 + 1u);
+	assert(e->tx_wire_count == wire0 + 8u);
+	assert(g_ipa.tx_ul_pending_tres == 0u);
+	assert(g_ipa.tx_ul_batches == 1u && g_ipa.tx_ul_db_saved == 7u && g_ipa.tx_ul_max_batch == 8u);
+	assert(hakios_ipa_poll() == 8u && g_ipa.tx_slots_in_use == 0u);
+
+	/* 2. 4x 1400B chain on idle pipe (in_flight_hw==0) -> immediate 1-doorbell flush, zero stranding */
+	uint32_t db1 = e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX];
+	assert(ipa_data_send_batch_host(1u, ptrs, lens, 4u, &sent) == 0);
+	assert(sent == 4u && e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db1 + 1u);
+	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_ul_batches == 2u && g_ipa.tx_ul_db_saved == 10u);
+	assert(hakios_ipa_poll() == 4u && g_ipa.tx_slots_in_use == 0u);
+
+	/* 3. Sustained single-pkt 5G UL burst (in_flight_hw>=2) + immediate VoLTE/<128B/poll flush */
+	uint8_t small4[64], rtp6[80];
+	make_ipv4_udp(small4, sizeof(small4), 0x19u);
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 20000u, 20002u, 0x29u);
+	e->auto_complete_tx = false;
+	uint32_t db2 = e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX];
+	assert(hakios_ipa_data_send(1u, s_big_pkts[0], 1400u) == 0);
+	assert(hakios_ipa_data_send(1u, s_big_pkts[1], 1400u) == 0);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db2 + 2u && g_ipa.tx_ul_pending_tres == 0u);
+	/* Now in_flight_hw==2: 3rd & 4th 1400B pdp_ip0 pkts defer cleanly */
+	assert(hakios_ipa_data_send(1u, s_big_pkts[2], 1400u) == 0);
+	assert(hakios_ipa_data_send(1u, s_big_pkts[3], 1400u) == 0);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db2 + 2u && g_ipa.tx_ul_pending_tres == 2u);
+	/* pdp_ip1 VoLTE RTP immediately preempts & flushes both pending + itself in 1 doorbell */
+	assert(hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db2 + 3u);
+	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_ul_volte_imm == 1u);
+	/* Next 1400B defers; <128B small ctrl packet flushes immediately */
+	assert(hakios_ipa_data_send(1u, s_big_pkts[4], 1400u) == 0);
+	assert(g_ipa.tx_ul_pending_tres == 1u);
+	assert(hakios_ipa_data_send(1u, small4, sizeof(small4)) == 0);
+	assert(g_ipa.tx_ul_pending_tres == 0u && e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db2 + 4u);
+	/* Tail-flush safety: deferred 1400B flushed unconditionally by hakios_ipa_poll() */
+	assert(hakios_ipa_data_send(1u, s_big_pkts[5], 1400u) == 0);
+	assert(g_ipa.tx_ul_pending_tres == 1u);
+	assert(hakios_ipa_poll() == 0u);
+	assert(g_ipa.tx_ul_pending_tres == 0u && e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db2 + 5u);
+	assert(g_ipa.tx_slots_in_use == 8u);
+
+	/* Reclaim all 8 in-flight TX TREs */
+	uint32_t tx_base = e->gsi_regs[HAKIOS_GSI_REG_CH_CNTXT_2(HAKIOS_IPA_CH_AP_MODEM_TX) >> 2];
+	struct ipa_gsi_chan *txc = &g_ipa.chans[IPA_CHAN_MODEM_TX];
+	uint16_t start_tre = (uint16_t)((txc->tre_wp + txc->tre_count - 8u) % txc->tre_count);
+	for (uint32_t i = 0u; i < 8u; i++) {
+		uint16_t ti = (uint16_t)((start_tre + i) % txc->tre_count);
+		emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_TX,
+		    (uint64_t)tx_base + (uint64_t)ti * 16ULL, 1408u, HAKIOS_GSI_EVT_CODE_EOT);
+	}
+	assert(hakios_ipa_poll() == 8u && g_ipa.tx_slots_in_use == 0u);
+	e->auto_complete_tx = true;
+
+	/* 4. Runtime disable (tx_ul_batch_en=0) bypasses coalescing; pdp_ip1 chain ALWAYS zero-batch */
+	__atomic_store_n(&g_ipa.tx_ul_batch_en, 0u, __ATOMIC_RELEASE);
+	uint32_t db3 = e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX];
+	assert(ipa_data_send_batch_host(1u, ptrs, lens, 4u, &sent) == 0 && sent == 4u);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db3 + 4u);
+	__atomic_store_n(&g_ipa.tx_ul_batch_en, 1u, __ATOMIC_RELEASE);
+
+	const uint8_t *vptrs[3];
+	size_t vlens[3];
+	for (uint32_t i = 0u; i < 3u; i++) {
+		make_ipv6_udp_ports(s_volte_pkts[i], sizeof(s_volte_pkts[i]), 20000u, 20002u, (uint8_t)(0x80u + i));
+		vptrs[i] = s_volte_pkts[i];
+		vlens[i] = sizeof(s_volte_pkts[i]);
+	}
+	uint32_t db4 = e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX];
+	assert(ipa_data_send_batch_host(2u, vptrs, vlens, 3u, &sent) == 0 && sent == 3u);
+	assert(e->ch_db_cnt[HAKIOS_IPA_CH_AP_MODEM_TX] == db4 + 3u && g_ipa.tx_ul_volte_imm == 4u);
+	assert(hakios_ipa_poll() == 7u && g_ipa.tx_slots_in_use == 0u);
+
+	/* 5. Multi-pkt RX agg + real C -> verify_baseband_live.py E2E stats sample */
+	uint8_t agg4[512];
+	size_t aoff = 0u;
+	for (uint32_t k = 0u; k < 4u; k++) {
+		size_t fl = 0u;
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, small4, sizeof(small4),
+		    agg4 + aoff, sizeof(agg4) - aoff, &fl) == 0);
+		aoff += fl;
+	}
+	emu_inject_modem_rx(e, agg4, aoff);
+	assert(hakios_ipa_poll() == 1u && g_ipa.rx_batch_multi >= 1u);
+
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w8(ub=4/13/8,vi=4)") != NULL);
+	printf("LIVE_IPA_STATS_SAMPLE: %s\n", sbuf);
+
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	hakios_ipa_set_tx_wake_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
+	assert(e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite S: v58-wave8 pdp_ip0 multi-TRE UL CH_DOORBELL coalescing, zero-batch VoLTE/<128B & C->Py live stats E2E\n");
+}
+
 int
 main(void)
 {
@@ -3266,6 +3415,7 @@ main(void)
 	test_v24_gsi_irq_3state_cooldown_and_ssr();
 	test_v58_wave6_throughput_mbuf_coalesce_and_quiesce();
 	test_v58_wave7_batch_volte_wake_and_qmap_fc();
+	test_v58_wave8_ul_batch_and_volte_imm();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -3585,10 +3735,13 @@ main(void)
 
 def check_pure_lf() -> None:
     print("[1/5] Checking pure LF (CR=0) across M4 owned files...")
-    for p in (IPA_H, IPA_C, THIS_PY):
+    targets = [IPA_H, IPA_C, THIS_PY]
+    if VERIFY_LIVE_PY.is_file():
+        targets.append(VERIFY_LIVE_PY)
+    for p in targets:
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR found in {p}"
-    print("  PASS: 3/3 files pure LF (CR=0)")
+    print(f"  PASS: {len(targets)}/{len(targets)} files pure LF (CR=0)")
 
 
 def check_static_invariants() -> None:
@@ -3687,6 +3840,11 @@ def check_static_invariants() -> None:
     assert "nx789j_ipa_irq_coalesce" in src, "missing VoLTE-safe bulk IRQ coalescing sysctl in v58-wave6"
     assert "w6(db=%u,mc=%u/%u,csk=%u,ew=%u)" in src, "missing Wave 6 telemetry format"
     assert "w7(b=%u/%u/%u,fc=%u/%u/%u,wm=%u,p1w=%u/%u/%u)" in src, "missing Wave 7 telemetry format"
+    assert "IPA_UL_BATCH_MAX_PKTS           8u" in src, "missing IPA_UL_BATCH_MAX_PKTS in v58-wave8"
+    assert "IPA_UL_BATCH_MIN_PKT_BYTES      128u" in src, "missing IPA_UL_BATCH_MIN_PKT_BYTES in v58-wave8"
+    assert "ipa_tx_flush_ul_batch_locked(" in src, "missing ipa_tx_flush_ul_batch_locked in v58-wave8"
+    assert "nx789j_ipa_ul_batch" in src, "missing hw.nx789j_ipa_ul_batch sysctl in v58-wave8"
+    assert "w8(ub=%u/%u/%u,vi=%u)" in src, "missing Wave 8 telemetry format"
     assert "IPA_GSI_IRQ_STORM_LIMIT         32u" in src, "IPA_GSI_IRQ_STORM_LIMIT must be 32u in v24"
     assert "IPA_GSI_IRQ_ST_DISARMING        2u" in src, "missing 3-state DISARMING constant in v24"
     assert "IPA_GSI_IRQ_COOLDOWN_MS         10000ULL" in src, "missing 10s cooldown constant in v24"
@@ -3742,7 +3900,7 @@ def run_dsds_bb_asan_tests() -> None:
             raise AssertionError(f"DSDS host ASan+UBSan run failed (rc={run.returncode})")
 
 
-def run_asan_ubsan_tests() -> None:
+def run_asan_ubsan_tests() -> str | None:
     print("[3/5] Compiling & running M4 ASan + LSan + UBSan host model tests...")
     clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
     assert clang is not None, "no host C compiler found"
@@ -3773,6 +3931,67 @@ def run_asan_ubsan_tests() -> None:
         if run.returncode != 0 or "ALL_IPA_V55_HOST_TESTS_PASS" not in run.stdout:
             print("HOST RUN STDERR:\n" + run.stderr)
             raise AssertionError(f"M4 host ASan+UBSan run failed (rc={run.returncode})")
+        live_sample: str | None = None
+        for ln in run.stdout.splitlines():
+            if ln.startswith("LIVE_IPA_STATS_SAMPLE: "):
+                live_sample = ln.split("LIVE_IPA_STATS_SAMPLE: ", 1)[1].strip()
+        assert live_sample is not None, "Suite S did not emit LIVE_IPA_STATS_SAMPLE"
+        return live_sample
+
+
+def run_verify_live_e2e_tests(live_ipa_sample: str | None) -> None:
+    print("[3c/5] Running Wave 8 verify_baseband_live.py offline fixtures & C->Py E2E telemetry verification...")
+    if not VERIFY_LIVE_PY.is_file():
+        print("  SKIP: verify_baseband_live.py not present")
+        return
+    py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
+    assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
+
+    fx = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
+    fx_obj = json.loads(fx.stdout)
+    assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 9 and fx_obj["matched"] == 9
+
+    assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
+    e2e = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFY_LIVE_PY),
+            "--stdin",
+            "--ipa-only",
+            "--expect-profile",
+            "bulk-5g-upload",
+            "--json",
+        ],
+        input=f"hw.nx789j_ipa_stats: {live_ipa_sample}\n",
+        capture_output=True,
+        text=True,
+    )
+    assert e2e.returncode == 0, f"C->Py E2E verify failed (rc={e2e.returncode}): {e2e.stdout}\n{e2e.stderr}"
+    e2e_obj = json.loads(e2e.stdout)
+    assert e2e_obj["status"] == "PASS" and e2e_obj["zero_pii_ok"] is True
+    assert e2e_obj["readonly"] is True and e2e_obj["lun5_touched"] is False
+    assert e2e_obj["ipa"]["w8"]["ul_batches"] == 4
+    assert e2e_obj["ipa"]["w8"]["ul_db_saved"] == 13
+    assert e2e_obj["ipa"]["w8"]["ul_max_batch"] == 8
+    assert e2e_obj["ipa"]["w8"]["volte_imm"] == 4
+
+    # Fail-closed zero-PII guard test on real C telemetry output
+    pii_neg = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
+        input=f"hw.nx789j_ipa_stats: {live_ipa_sample} imsi=460011234567890\n",
+        capture_output=True,
+        text=True,
+    )
+    assert pii_neg.returncode == 2, f"expected fail-closed rc=2 on PII injection, got {pii_neg.returncode}"
+    pii_obj = json.loads(pii_neg.stdout)
+    assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
+    print("  PASS: verify_baseband_live.py (py_compile OK, 9/9 offline fixtures, C->Py bulk-5g-upload E2E PASS, PII fail-closed PASS)")
 
 
 def resolve_xnu_obj() -> Path | None:
@@ -3868,6 +4087,7 @@ def check_xnu_shadow_compile() -> None:
         defs = {ln.split()[2] for ln in def_out.splitlines() if len(ln.split()) >= 3}
         assert "_sysctl__hw_nx789j_ipa_stats" in defs, "missing _sysctl__hw_nx789j_ipa_stats export"
         assert "_sysctl__hw_nx789j_ipa_irq_coalesce" in defs, "missing _sysctl__hw_nx789j_ipa_irq_coalesce export"
+        assert "_sysctl__hw_nx789j_ipa_ul_batch" in defs, "missing _sysctl__hw_nx789j_ipa_ul_batch export"
         assert "_hakios_ipa_boot_init" in defs, "missing _hakios_ipa_boot_init export"
         assert "_hakios_ipa_hw_start" in defs, "missing _hakios_ipa_hw_start export"
         assert "_hakios_ipa_ssr_post_shutdown" in defs, "missing _hakios_ipa_ssr_post_shutdown export"
@@ -3897,7 +4117,10 @@ def check_xnu_shadow_compile() -> None:
 
 def print_digests() -> None:
     print("[5/5] M4 owned file sizes & SHA-256 digests:")
-    for p in (IPA_H, IPA_C, THIS_PY):
+    targets = [IPA_H, IPA_C, THIS_PY]
+    if VERIFY_LIVE_PY.is_file():
+        targets.append(VERIFY_LIVE_PY)
+    for p in targets:
         h = hashlib.sha256(p.read_bytes()).hexdigest()
         print(f"  {p.name:28s} {p.stat().st_size:7d} B  sha256={h[:16]}")
 
@@ -3905,8 +4128,9 @@ def print_digests() -> None:
 def main() -> int:
     check_pure_lf()
     check_static_invariants()
-    run_asan_ubsan_tests()
+    live_ipa_sample = run_asan_ubsan_tests()
     run_dsds_bb_asan_tests()
+    run_verify_live_e2e_tests(live_ipa_sample)
     check_xnu_shadow_compile()
     print_digests()
     print("\nALL 5/5 IPA V5.5 M4 HOST & XNU VERIFICATION GATES PASSED!")
