@@ -1328,6 +1328,13 @@ static void test_formatters(void) {
             "thrash=0 lowbatt=0 batt_soc=82"
         },
         {
+            "v58-wave6-live",
+            "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=400 "
+            "soc_dc=515 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
+            "spin_min=0 thrash=0 lowbatt=0 batt_soc=45"
+        },
+        {
             "low-batt-cap",
             "ready=1 broken=0 duty=65 target=0 auto=2 auto_duty=65 running=1 dark_pause=0 "
             "rpm=14200 starts=12 stops=11 batt_dc=395 soc_dc=720 err=0 want=65 ramp=0 chgr=0 "
@@ -1549,7 +1556,7 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str]:
                 cur_prof = None
             elif cur_prof is not None:
                 cur_lines.append(line)
-        assert len(e2e_blocks) == 4, f"Expected 4 C->Python E2E blocks, got {len(e2e_blocks)}"
+        assert len(e2e_blocks) == 5, f"Expected 5 C->Python E2E blocks, got {len(e2e_blocks)}"
         series_lines: list[str] = []
         in_series = False
         for line in run_res.stdout.splitlines():
@@ -2289,12 +2296,114 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_ansi_s.returncode == 0 and json.loads(r_ansi_s.stdout)["verdict"] == "PASS"
 
-    # Direct allowlist security test on _run_readonly_com7_cmd, _run_readonly_com7_sysctl & Wave-16 burst whitelist
+        # Wave-19: exact #1101 real v58-wave6 legacy rw-fanctl (`usage:` without `json`) seamless OP_SYSCTL fallback
+        # + zero-shell `--com7-sysctl-only` mode + `--stdin` raw-stats-only mode
+        leg_hot_log = tdp / "legacy_hot_calls.log"
+        mock_leg_hot = tdp / "mock_legacy_hot.py"
+        mock_leg_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"logp = Path({str(leg_hot_log)!r})\n"
+            f"RAW = {w6_raw!r}\n"
+            "argv = sys.argv[1:]\n"
+            "assert argv[:2] == ['--port', 'COM7'], f'bad port argv: {argv}'\n"
+            "sub = argv[2]\n"
+            "with logp.open('a', encoding='utf-8') as f: f.write(' '.join(argv) + '\\n')\n"
+            "if sub == 'sysctl':\n"
+            "    assert len(argv) == 4 and argv[3] == 'hw.nx789j_fan_stats', f'forbidden sysctl: {argv}'\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + RAW.encode('utf-8') + b'\\x00\\r\\n')\n"
+            "elif sub == 'run':\n"
+            "    sys.stdout.buffer.write(b'usage: rw-fanctl {off|auto|quiet|perf|low|mid|max|duty <0..100>|stats}\\r\\n[exit=2]\\r\\n')\n"
+            "    raise SystemExit(1)\n"
+            "else:\n"
+            "    raise SystemExit(98)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # 1) Default `--com7 COM7` auto-falls back cleanly to `hot.py sysctl hw.nx789j_fan_stats` -> PASS!
+        r_leg_fb = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--expect-profile", "v58-wave6-live",
+                "--hot-py", str(mock_leg_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_leg_fb.returncode == 0, f"legacy rw-fanctl fallback failed:\n{r_leg_fb.stdout}\n{r_leg_fb.stderr}"
+        vlfb = json.loads(r_leg_fb.stdout)
+        assert vlfb["verdict"] == "PASS" and vlfb["capture_source"] == "com7-sysctl-fallback"
+        assert vlfb["fallback_reason"] == "legacy_rw_fanctl_no_json"
+        lfb_chks = {c["name"]: c["ok"] for c in vlfb["checks"]}
+        assert lfb_chks.get("boot_idle_tlmm_g210_low") is True and lfb_chks.get("profile_v58_wave6_live_sensors") is True
+
+        # 2) `--com7 COM7 --com7-sysctl-only` -> 1 single OP_SYSCTL call, ZERO `run` calls!
+        calls_before_so = len(leg_hot_log.read_text(encoding="utf-8").splitlines())
+        r_so1 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--com7-sysctl-only", "--expect-profile", "v58-wave6-live",
+                "--hot-py", str(mock_leg_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_so1.returncode == 0
+        vso1 = json.loads(r_so1.stdout)
+        assert vso1["verdict"] == "PASS" and vso1["capture_source"] == "com7-sysctl-only"
+        new_calls = leg_hot_log.read_text(encoding="utf-8").splitlines()[calls_before_so:]
+        assert len(new_calls) == 1 and " sysctl hw.nx789j_fan_stats" in new_calls[0]
+
+        # 3) Standalone `--com7-sysctl-only --port COM7` -> PASS with 1 OP_SYSCTL call
+        r_so2 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-sysctl-only", "--port", "COM7", "--expect-profile", "v58-wave6-live",
+                "--hot-py", str(mock_leg_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_so2.returncode == 0 and json.loads(r_so2.stdout)["capture_source"] == "com7-sysctl-only"
+
+        # 4) `--com7-series 4` against legacy rw-fanctl auto-falls back to OP_SYSCTL -> PASS!
+        r_lser = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-series", "4", "--port", "COM7", "--interval-ms", "20",
+                "--hot-py", str(mock_leg_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_lser.returncode == 0, f"legacy --com7-series fallback failed:\n{r_lser.stdout}\n{r_lser.stderr}"
+        vlser = json.loads(r_lser.stdout)
+        assert vlser["schema"] == "nx789j.fan.series.v1" and vlser["verdict"] == "PASS"
+        assert vlser["capture_source"] == "com7-sysctl-fallback" and vlser["captured_samples"] == 4
+
+        # 5) `--stdin` accepts direct `hot.py sysctl hw.nx789j_fan_stats` raw line without JSON
+        r_raw_in = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "v58-wave6-live"],
+            input=f"status=0: {w6_raw}\x00\r\n",
+            capture_output=True, text=True,
+        )
+        assert r_raw_in.returncode == 0 and json.loads(r_raw_in.stdout)["verdict"] == "PASS"
+
+    # Direct allowlist security test + Wave-19 100% C rw_fan_core.h <-> Python parse_raw_stats_to_telemetry() zero-drift parity
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
     assert spec and spec.loader
     vmod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vmod)
+
+    # Zero-drift exact 30/30 field equality against every real C harness E2E stream!
+    for prof, payload in e2e_blocks:
+        c_jline, _, raw_ln = vmod.extract_json_and_diag_from_stream(payload)
+        assert raw_ln is not None, f"Missing raw stats line in E2E block {prof}"
+        c_obj = json.loads(c_jline)
+        py_obj = vmod.parse_raw_stats_to_telemetry(raw_ln)
+        assert py_obj == c_obj, f"C vs Python parser drift on {prof}:\nC ={c_obj}\nPy={py_obj}"
+    # Edge cases: batt_c-only fallback, invalid/corrupt raw string
+    py_bc = vmod.parse_raw_stats_to_telemetry("ready=1 broken=0 duty=45 target=45 auto=0 running=1 rpm=9800 batt_c=38")
+    assert py_bc["valid"] is True and py_bc["batt_dc"] == 380 and py_bc["mode"] == "low"
+    py_bad = vmod.parse_raw_stats_to_telemetry("garbage no kv pairs")
+    assert py_bad["valid"] is False and py_bad["status"] == "UNAVAILABLE" and py_bad["advice"] == "driver_not_ready"
     assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(2, 20)) is True
     assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(30, 5000)) is True
     for bad_sysctl in (
@@ -2344,9 +2453,10 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert 'DIFF_SCHEMA = "nx789j.fan.diff.v1"' in v_src and '"--compare"' in v_src and '"diff-all"' in v_src and "compare_reports(" in v_src
     assert 'HOT_RUN_SH = "/var/jb/usr/bin/sh"' in v_src and "ALLOWED_READONLY_SYSCTLS" in v_src
     assert "_run_readonly_com7_sysctl(" in v_src and "_sanitize_serial_bytes(" in v_src and '"v58-wave6-live"' in v_src
+    assert "parse_raw_stats_to_telemetry(" in v_src and "--com7-sysctl-only" in v_src and "com7-sysctl-fallback" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles incl. v58-wave6-live + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + real hot.py --com7/--com7-burst + --compare diff.v1 + ANSI/NUL + SVG/XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy rw-fanctl auto-fallback + --com7-sysctl-only + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
 
 
 def run_static_audits() -> None:

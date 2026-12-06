@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-18).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-19).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -17,8 +17,10 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check, ANSI/NUL sanitization)
   - Wave-17 cross-wave read-only regression gate (`--compare BASE_JSON CUR_JSON`,
     `nx789j.fan.diff.v1`, exit code 2 on regression)
-  - Wave-18 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
-    /var/jb/usr/bin/sh -c` + ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture)
+  - Wave-18/19 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
+    /var/jb/usr/bin/sh -c` + ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture +
+    `parse_raw_stats_to_telemetry()` zero-shell `--com7-sysctl-only` & seamless fallback when
+    ramdisk carries legacy `rw-fanctl` without `json`)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
     SVG, COM6 serial summary, diff report, zero external CDN/JS, strict html.escape XSS safety)
     & Markdown (--report-md)
@@ -29,8 +31,9 @@ Modes:
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
   --series-stdin [--interval-ms MS] [--assume-unplugged]
-  --com7 COM7 [--hot-py PATH] [--expect-profile PROFILE]
-  --com7-series N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
+  --com7 COM7 [--com7-sysctl-only] [--hot-py PATH] [--expect-profile PROFILE]
+  --com7-sysctl-only [--port COM7] [--hot-py PATH] [--expect-profile PROFILE]
+  --com7-series N [--port COM7] [--com7-sysctl-only] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --com7-burst N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --serial-log PATH [--expect-boot-silent]
   --serial-stdin [--expect-boot-silent]
@@ -148,6 +151,269 @@ def _strip_hot_run_trailer(text: str) -> str:
     """Remove trailing `[exit=N]` summary lines emitted by `scripts/host/hot.py run`."""
     lines = [ln for ln in text.splitlines() if not HOT_EXIT_LINE_RE.match(ln.strip())]
     return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _parse_c_i32(tok: str) -> int | None:
+    if not tok or tok[0] in (" ", "\t", "+"):
+        return None
+    if not re.fullmatch(r"-?[0-9]+", tok):
+        return None
+    v = int(tok, 10)
+    if v < -2147483648 or v > 2147483647:
+        return None
+    return v
+
+
+def _parse_c_u32(tok: str) -> int | None:
+    if not tok or not re.fullmatch(r"[0-9]+", tok):
+        return None
+    v = int(tok, 10)
+    if v < 0 or v > 0xFFFFFFFF:
+        return None
+    return v
+
+
+def parse_raw_stats_to_telemetry(raw_stats: str) -> dict[str, Any]:
+    """Parse raw `hw.nx789j_fan_stats` identically to C `rw_fan_core.h` -> `nx789j.fan.v1` dict (Wave 19)."""
+    clean = _sanitize_serial_bytes(raw_stats).strip()
+    m_sc = HOT_SYSCTL_PREFIX_RE.match(clean)
+    if m_sc and m_sc.group(1) == "0":
+        clean = m_sc.group(2).strip()
+
+    ready = False
+    broken = False
+    stalled = False
+    degraded = False
+    running = False
+    dark_pause = False
+    ramping = False
+    fast_charging = False
+    low_batt_cap = False
+    duty = 0
+    want_duty = 0
+    target_duty = 0
+    auto_mode = 0
+    auto_duty = 0
+    rpm = 0
+    batt_c = -273
+    batt_dc = -2730
+    soc_dc = -2730
+    batt_soc = -1
+    starts = 0
+    stops = 0
+    spmi_errors = 0
+    stall_kicks = 0
+    stall_recov = 0
+    spin_min = 0
+    thrash_suppressed = 0
+
+    matched = 0
+    saw_want = False
+    saw_ramp = False
+
+    for tok in clean.split():
+        if "=" not in tok:
+            continue
+        key, val = tok.split("=", 1)
+        if not key or not val or len(key) >= 32 or len(val) >= 64:
+            continue
+        if key == "ready":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                ready = uv != 0
+                matched += 1
+        elif key == "broken":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                broken = uv != 0
+                matched += 1
+        elif key == "duty":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                duty = 0 if iv < 0 else (100 if iv > 100 else iv)
+                matched += 1
+        elif key == "target":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                target_duty = 0 if iv < 0 else (100 if iv > 100 else iv)
+                matched += 1
+        elif key == "auto":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                auto_mode = iv if 0 <= iv <= 2 else 0
+                matched += 1
+        elif key == "auto_duty":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                auto_duty = 0 if iv < 0 else (100 if iv > 100 else iv)
+                matched += 1
+        elif key == "running":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                running = uv != 0
+                matched += 1
+        elif key == "dark_pause":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                dark_pause = uv != 0
+                matched += 1
+        elif key == "rpm":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                rpm = 60000 if uv > 60000 else uv
+                matched += 1
+        elif key == "want":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                want_duty = 0 if iv < 0 else (100 if iv > 100 else iv)
+                saw_want = True
+        elif key == "ramp":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                ramping = uv != 0
+                saw_ramp = True
+        elif key == "chgr":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                fast_charging = iv > 0
+        elif key == "batt_c":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                batt_c = iv
+        elif key == "batt_dc":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                batt_dc = iv
+        elif key == "soc_dc":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                soc_dc = iv
+        elif key == "starts":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                starts = uv
+        elif key == "stops":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                stops = uv
+        elif key == "err":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                spmi_errors = uv
+        elif key == "stall":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                stalled = uv != 0
+        elif key == "kicks":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                stall_kicks = uv
+        elif key == "recov":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                stall_recov = uv
+        elif key == "degraded":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                degraded = uv != 0
+        elif key == "spin_min":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                spin_min = uv
+        elif key == "thrash":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                thrash_suppressed = uv
+        elif key == "lowbatt":
+            uv = _parse_c_u32(val)
+            if uv is not None:
+                low_batt_cap = uv != 0
+        elif key == "batt_soc":
+            iv = _parse_c_i32(val)
+            if iv is not None:
+                batt_soc = iv if 0 <= iv <= 100 else -1
+
+    if not saw_want:
+        want_duty = duty
+    if not saw_ramp:
+        ramping = (want_duty != duty) and (not broken) and (not stalled)
+
+    valid = matched >= 3
+    if not valid:
+        return {
+            "schema": TELEM_SCHEMA,
+            "valid": False,
+            "status": "UNAVAILABLE",
+            "advice": "driver_not_ready",
+        }
+
+    if target_duty >= 100:
+        mode = "max"
+    elif target_duty == 75:
+        mode = "mid"
+    elif target_duty == 45:
+        mode = "low"
+    elif target_duty > 0:
+        mode = "manual"
+    elif auto_mode == 2:
+        mode = "auto"
+    elif auto_mode == 1:
+        mode = "quiet"
+    else:
+        mode = "off"
+
+    if not ready:
+        status = "UNAVAILABLE"
+    elif broken:
+        status = "FAULT"
+    elif stalled:
+        status = "STALLED"
+    elif degraded:
+        status = "DEGRADED"
+    else:
+        status = "OK"
+
+    eff_batt_dc = batt_dc
+    if not (-200 < eff_batt_dc <= 1300) and (-20 < batt_c <= 120):
+        eff_batt_dc = batt_c * 10
+    soc_out = soc_dc if (-200 < soc_dc <= 1300) else None
+    batt_out = eff_batt_dc if (-200 < eff_batt_dc <= 1300) else None
+    bsoc_out = batt_soc if (0 <= batt_soc <= 100) else None
+
+    obj: dict[str, Any] = {
+        "schema": TELEM_SCHEMA,
+        "valid": True,
+        "status": status,
+        "advice": "",
+        "mode": mode,
+        "ready": ready,
+        "broken": broken,
+        "stalled": stalled,
+        "degraded": degraded,
+        "running": running,
+        "dark_pause": dark_pause,
+        "ramping": ramping,
+        "fast_charging": fast_charging,
+        "low_batt_cap": low_batt_cap,
+        "duty": duty,
+        "want_duty": want_duty,
+        "target_duty": target_duty,
+        "auto_mode": auto_mode,
+        "auto_duty": auto_duty,
+        "rpm": rpm,
+        "soc_dc": soc_out,
+        "batt_dc": batt_out,
+        "batt_soc": bsoc_out,
+        "starts": starts,
+        "stops": stops,
+        "spin_min": spin_min,
+        "stall_kicks": stall_kicks,
+        "stall_recov": stall_recov,
+        "thrash_suppressed": thrash_suppressed,
+        "spmi_errors": spmi_errors,
+    }
+    obj["advice"] = expected_advice(obj)
+    return obj
 
 
 def _is_strict_int(v: Any) -> bool:
@@ -269,7 +535,10 @@ def extract_json_and_diag_from_stream(text: str) -> tuple[str, str | None, str |
             raw_stats = cand
 
     if json_line is None:
-        raise ValueError("No JSON object line found in input stream")
+        if raw_stats is not None:
+            json_line = json.dumps(parse_raw_stats_to_telemetry(raw_stats), separators=(",", ":"))
+        else:
+            raise ValueError("No JSON object line or raw hw.nx789j_fan_stats line found in input stream")
     diag_text = "\n".join(diag_lines) if diag_lines else None
     return json_line, diag_text, raw_stats
 
@@ -1398,27 +1667,75 @@ def _extract_first_json_line(text: str) -> str | None:
     return None
 
 
-def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeout_s: int) -> dict[str, Any]:
-    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_RUN + OP_SYSCTL)."""
-    hot_py = _find_hot_py(hot_py_arg)
-    json_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
-    diag_out = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_CMD, timeout_s)
-    stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
-
-    jline = _extract_first_json_line(json_out)
-    if jline is None:
-        return _finalize_verdict(
-            expect_profile,
-            [{"name": "com7_json_capture", "ok": False, "detail": f"No JSON in output: {json_out[:160]!r}"}],
-            None,
-        )
-    raw_stats = None
-    for line in stats_out.splitlines():
+def _extract_raw_stats_line(text: str) -> str | None:
+    for line in text.splitlines():
         s = line.strip()
         if "ready=" in s and "duty=" in s:
-            raw_stats = s
-            break
-    return verify_telemetry(jline, diag_out, raw_stats, expect_profile=expect_profile)
+            return s
+    return None
+
+
+def run_com7_live(
+    port: str,
+    hot_py_arg: str | None,
+    expect_profile: str,
+    timeout_s: int,
+    sysctl_only: bool = False,
+) -> dict[str, Any]:
+    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_SYSCTL + seamless fallback, Wave 19)."""
+    hot_py = _find_hot_py(hot_py_arg)
+    stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
+    raw_stats = _extract_raw_stats_line(stats_out)
+
+    if sysctl_only:
+        if raw_stats is None:
+            return _finalize_verdict(
+                expect_profile,
+                [{"name": "com7_sysctl_capture", "ok": False, "detail": f"No fan stats in sysctl output: {stats_out[:160]!r}"}],
+                None,
+            )
+        jline = json.dumps(parse_raw_stats_to_telemetry(raw_stats), separators=(",", ":"))
+        verdict = verify_telemetry(jline, None, raw_stats, expect_profile=expect_profile)
+        verdict["capture_source"] = "com7-sysctl-only"
+        return verdict
+
+    jline: str | None = None
+    diag_out: str | None = None
+    fallback_reason: str | None = None
+    try:
+        json_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
+        jline = _extract_first_json_line(json_out)
+        if jline is None:
+            if "usage:" in json_out.lower():
+                fallback_reason = "legacy_rw_fanctl_no_json"
+            else:
+                fallback_reason = "rw_fanctl_json_no_payload"
+    except Exception as exc:
+        fallback_reason = f"rw_fanctl_run_unavailable:{str(exc)[:80]}"
+
+    if jline is not None:
+        try:
+            d_raw = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_CMD, timeout_s)
+            if "NX789J Cooling Fan Diagnostics" in d_raw:
+                diag_out = d_raw
+        except Exception:
+            diag_out = None
+        verdict = verify_telemetry(jline, diag_out, raw_stats, expect_profile=expect_profile)
+        verdict["capture_source"] = "com7-rw-fanctl+sysctl"
+        return verdict
+
+    if raw_stats is not None:
+        jline = json.dumps(parse_raw_stats_to_telemetry(raw_stats), separators=(",", ":"))
+        verdict = verify_telemetry(jline, None, raw_stats, expect_profile=expect_profile)
+        verdict["capture_source"] = "com7-sysctl-fallback"
+        verdict["fallback_reason"] = fallback_reason or "rw_fanctl_json_unavailable"
+        return verdict
+
+    return _finalize_verdict(
+        expect_profile,
+        [{"name": "com7_json_capture", "ok": False, "detail": f"Both rw-fanctl json ({fallback_reason}) and sysctl failed"}],
+        None,
+    )
 
 
 def run_com7_series_live(
@@ -1430,8 +1747,9 @@ def run_com7_series_live(
     assume_unplugged: bool = False,
     series_out: str | None = None,
     captured_out: list[dict[str, Any]] | None = None,
+    sysctl_only: bool = False,
 ) -> dict[str, Any]:
-    """Read-only live multi-sample time-series capture over COM7 (Wave 12)."""
+    """Read-only live multi-sample time-series capture over COM7 (Wave 12-19, seamless sysctl fallback)."""
     if count < 2 or count > 60:
         raise ValueError(f"--com7-series count must be in 2..60, got {count}")
     if interval_ms < 10 or interval_ms > 30000:
@@ -1439,10 +1757,34 @@ def run_com7_series_live(
 
     hot_py = _find_hot_py(hot_py_arg)
     samples: list[str] = []
+    use_sysctl = sysctl_only
+    capture_source = "com7-sysctl-only" if sysctl_only else "com7-rw-fanctl"
+    fallback_reason: str | None = None
+
     for i in range(count):
         t0 = time.monotonic()
-        raw_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
-        jline = _extract_first_json_line(raw_out)
+        jline: str | None = None
+        raw_diag = ""
+        if not use_sysctl:
+            try:
+                raw_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
+                raw_diag = raw_out
+                jline = _extract_first_json_line(raw_out)
+            except Exception as exc:
+                raw_diag = str(exc)
+                jline = None
+            if jline is None and i == 0:
+                use_sysctl = True
+                capture_source = "com7-sysctl-fallback"
+                fallback_reason = "legacy_rw_fanctl_no_json" if "usage:" in raw_diag.lower() else "rw_fanctl_json_unavailable"
+
+        if use_sysctl:
+            stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
+            raw_diag = stats_out
+            rs = _extract_raw_stats_line(stats_out)
+            if rs is not None:
+                jline = json.dumps(parse_raw_stats_to_telemetry(rs), separators=(",", ":"))
+
         if jline is None:
             return {
                 "schema": SERIES_SCHEMA,
@@ -1450,6 +1792,7 @@ def run_com7_series_live(
                 "readonly": True,
                 "mode": "com7-series",
                 "port": port,
+                "capture_source": capture_source,
                 "requested_samples": count,
                 "captured_samples": len(samples),
                 "interval_ms": interval_ms,
@@ -1459,7 +1802,7 @@ def run_com7_series_live(
                     {
                         "name": "com7_series_capture",
                         "ok": False,
-                        "detail": f"Sample #{i} contained no JSON: {raw_out[:160]!r}",
+                        "detail": f"Sample #{i} contained no JSON/stats: {raw_diag[:160]!r}",
                     }
                 ],
             }
@@ -1483,6 +1826,9 @@ def run_com7_series_live(
     verdict = verify_series(samples, sample_interval_ms=interval_ms, assume_unplugged=assume_unplugged)
     verdict["mode"] = "com7-series"
     verdict["port"] = port
+    verdict["capture_source"] = capture_source
+    if fallback_reason:
+        verdict["fallback_reason"] = fallback_reason
     verdict["requested_samples"] = count
     verdict["captured_samples"] = len(samples)
     verdict["interval_ms"] = interval_ms
@@ -2475,8 +2821,8 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-18).")
-    src = ap.add_mutually_exclusive_group(required=True)
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-19).")
+    src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
         choices=("all", "series", "serial", "serial-all", "diff-all", "boot-idle", "v58-wave6-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
@@ -2508,7 +2854,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Read-only cross-wave diff gate (`nx789j.fan.diff.v1`, exit code 2 on regression).",
     )
 
-    ap.add_argument("--port", default="COM7", help="Serial port for --com7-series / --com7-burst mode (default: COM7).")
+    ap.add_argument(
+        "--com7-sysctl-only",
+        action="store_true",
+        help="Zero-shell pure OP_SYSCTL read-only capture (`hot.py sysctl hw.nx789j_fan_stats`); works standalone or with --com7 / --com7-series.",
+    )
+    ap.add_argument("--port", default="COM7", help="Serial port for --com7-series / --com7-burst / --com7-sysctl-only mode (default: COM7).")
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
@@ -2556,6 +2907,7 @@ def main(argv: list[str] | None = None) -> int:
                 assume_unplugged=args.assume_unplugged,
                 series_out=args.series_out,
                 captured_out=report_samples,
+                sysctl_only=args.com7_sysctl_only,
             )
         elif args.com7_burst is not None:
             verdict = run_com7_burst_live(
@@ -2616,8 +2968,24 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(base_obj, dict) or not isinstance(cur_obj, dict):
                 raise ValueError("--compare inputs must both be JSON objects")
             verdict = compare_reports(base_obj, cur_obj, base_label=bp.name, cur_label=cp.name)
+        elif args.com7:
+            verdict = run_com7_live(
+                args.com7,
+                args.hot_py,
+                args.expect_profile,
+                args.timeout,
+                sysctl_only=args.com7_sysctl_only,
+            )
+        elif args.com7_sysctl_only:
+            verdict = run_com7_live(
+                args.port,
+                args.hot_py,
+                args.expect_profile,
+                args.timeout,
+                sysctl_only=True,
+            )
         else:
-            verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
+            ap.error("one of --offline-fixture/--stdin/--json-file/--series/--series-stdin/--serial-log/--serial-stdin/--com7/--com7-sysctl-only/--com7-series/--com7-burst/--compare is required")
     except Exception as exc:
         verdict = {
             "schema": VERIFY_SCHEMA,
