@@ -2254,6 +2254,161 @@ class TestEvalIQ(unittest.TestCase):
         self.assertNotEqual(r_bad.returncode, 0)
         self.assertIn("Invalid or unsafe serial port", r_bad.stderr)
 
+    def test_49_verify_cam_live_serial_log_offline_fixture_and_cli(self) -> None:
+        r_all = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "serial-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+        obj = json.loads(r_all.stdout)
+        self.assertEqual(obj["schema"], "nx789j.cam.serial.v1")
+        self.assertTrue(obj["readonly"])
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(obj["checks_failed"], 0)
+        self.assertEqual(set(obj["negative_guards"].values()), {"CAUGHT"})
+
+        with tempfile.TemporaryDirectory(prefix="test_cam_ser_") as td:
+            tdp = pathlib.Path(td)
+            ok_log = tdp / "com6_ok.log"
+            ok_log.write_text(
+                "[1.0] === NX789J SM8750 Camera Stage 1 ZERO-WRITE probe done (0 GPIO/clk/pwr writes) ===\n"
+                "[1.5] s3a_sf=0x0 sgfsr=0x0\n"
+                "[2.0] live: reserved 3-slot contiguous DMA pool (3x15360 KiB, active=0 dma_held=0)\n"
+                "[2.1] live: /dev/redwood-camera ready (major=36, active=0 dma_held=0)\n"
+                "[9.0] live: OV50E40 powered down (close, session_frames=120, active=0 dma_held=0)\n",
+                encoding="utf-8",
+            )
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--serial-log", str(ok_log)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertTrue(json.loads(r_ok.stdout)["live_ready"])
+
+            bad_log = tdp / "com6_bad.log"
+            bad_log.write_text(
+                ok_log.read_text(encoding="utf-8")
+                + "[9.5] s3a_sf=0x8\n"
+                + "[9.6] live: OV50E40 powered down (close, session_frames=120, active=0 dma_held=2)\n",
+                encoding="utf-8",
+            )
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--serial-log", str(bad_log)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 1)
+            fails = " ".join(json.loads(r_bad.stdout)["failures"])
+            self.assertIn("serial_zero_smmu_faults", fails)
+            self.assertIn("serial_clean_powerdown_zero_dma_leak", fails)
+
+    def test_50_fleet_efsgate_and_btaudio_iris_first_class_and_safety_breaches(self) -> None:
+        import fleet_dashboard as fd
+
+        efs_ok = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.efsgate.verify.v1", "verdict": "PASS", "readonly": True,
+            "tamper_latched": False, "denied": 0, "lun5_touched": False, "checks_passed": 20, "checks_failed": 0,
+        })
+        self.assertEqual(efs_ok["key"], "efsgate")
+        self.assertEqual(efs_ok["status"], "PASS")
+        self.assertIn("tamper_latched=False", efs_ok["highlight"])
+
+        bt_ok = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.btaudio_iris.verify.v1", "verdict": "PASS", "readonly": True,
+            "shared_rails_touched": 0, "iris_dma_leak": 0, "checks_passed": 18, "checks_failed": 0,
+        })
+        bt_ser = fd.normalize_subsystem_verdict({
+            "schema": "nx789j.btaudio_iris.series.v1", "verdict": "PASS", "readonly": True,
+            "shared_rails_touched": 0, "checks_passed": 12, "checks_failed": 0,
+        })
+        self.assertEqual(bt_ok["key"], "btaudio_iris")
+        self.assertEqual(bt_ser["key"], "btaudio_iris_series")
+
+        # Safety breaches MUST override PASS -> FAIL + P0_CRITICAL
+        f_tamper = fd.build_fleet_summary([
+            ("efs", {"schema": "nx789j.efsgate.verify.v1", "verdict": "PASS", "readonly": True, "tamper_latched": True}),
+            ("bt", {"schema": "nx789j.btaudio_iris.verify.v1", "verdict": "PASS", "readonly": True, "shared_rails_touched": 1}),
+        ])
+        self.assertEqual(f_tamper["verdict"], "FAIL")
+        self.assertFalse(f_tamper["safety_invariants_ok"])
+        codes = {a["code"] for a in f_tamper["action_items"] if a["severity"] == "P0_CRITICAL"}
+        self.assertIn("EFS_TAMPER_LATCHED", codes)
+        self.assertIn("SHARED_POWER_RAIL_VIOLATION", codes)
+
+    def test_51_fleet_serial_log_unified_audit_cli_pass_and_fail(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_fleet_ser_") as td:
+            tdp = pathlib.Path(td)
+            ok_log = tdp / "boot_ok.log"
+            ok_log.write_text(
+                "[1.0] === NX789J SM8750 Camera Stage 1 ZERO-WRITE probe done ===\n"
+                "[2.0] live: reserved 3-slot contiguous DMA pool (active=0 dma_held=0)\n"
+                "[2.1] live: /dev/redwood-camera ready (major=36, active=0 dma_held=0)\n",
+                encoding="utf-8",
+            )
+            h_out = tdp / "ser_fleet.html"
+            j_out = tdp / "ser_fleet.json"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--serial-log", str(ok_log),
+                    "--repo-root", str(THIS_DIR.parents[1]),
+                    "--html-out", str(h_out),
+                    "--json-out", str(j_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            fj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(fj["verdict"], "PASS")
+            self.assertTrue(any(s["schema"] == "nx789j.cam.serial.v1" for s in fj["subsystems"]))
+            h_txt = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("http://", h_txt)
+            self.assertNotIn("https://", h_txt)
+            self.assertNotIn("\r", h_txt)
+
+            bad_log = tdp / "boot_bad.log"
+            bad_log.write_text(
+                ok_log.read_text(encoding="utf-8") + "[5.5] live: DW9784 focus move to 512 failed\n[5.6] s3a_sf=0x4\n",
+                encoding="utf-8",
+            )
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--serial-log", str(bad_log),
+                    "--repo-root", str(THIS_DIR.parents[1]),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+
+    def test_52_fleet_serial_log_multi_verifier_synthetic_repo(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_fleet_ser_multi_") as td:
+            root = pathlib.Path(td) / "repo"
+            (root / "scripts").mkdir(parents=True)
+            (root / "scripts" / "verify_s1_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\nap.add_argument('--serial-log')\nap.parse_args()\n"
+                "print(json.dumps({'schema': 'nx789j.s1.serial.v1', 'verdict': 'PASS', 'readonly': True, 'checks_passed': 4, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            (root / "scripts" / "verify_s2_live.py").write_text(
+                "import argparse, json\n"
+                "ap = argparse.ArgumentParser()\nap.add_argument('--serial-log')\nap.add_argument('--json', action='store_true')\n"
+                "a = ap.parse_args(); assert a.json\n"
+                "print(json.dumps({'schema': 'nx789j.s2.verify.v1', 'verdict': 'PASS', 'readonly': True, 'checks_passed': 5, 'checks_failed': 0}))\n",
+                encoding="utf-8",
+            )
+            slog = pathlib.Path(td) / "com6.log"
+            slog.write_text("boot ok\n", encoding="utf-8")
+            res, meta = fd.run_fleet_serial_log_audit(root, slog, timeout_s=15)
+            self.assertEqual(len(meta), 2)
+            fleet = fd.build_fleet_summary(res)
+            self.assertEqual(fleet["verdict"], "PASS")
+            self.assertEqual({s["key"] for s in fleet["subsystems"]}, {"s1_serial", "s2_serial"})
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

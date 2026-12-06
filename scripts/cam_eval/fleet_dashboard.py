@@ -51,14 +51,19 @@ SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
     # schema -> (key, Display Name, P0 criticality: 0=P0 on FAIL, 1=P1 on FAIL)
     "nx789j.cam.verify.v1": ("cam_live", "Camera Live Daemon & dcam", 0),
     "nx789j.cam.series.v1": ("cam_series", "Camera Time-Series Anti-BlackScreen", 0),
+    "nx789j.cam.serial.v1": ("cam_serial", "Camera COM6 Boot & Serial Log", 0),
     "nx789j.fan.verify.v1": ("fan", "Cooling Fan PWM / Thermal", 0),
     "nx789j.fan.series.v1": ("fan_series", "Cooling Fan Time-Series Slew/Hysteresis", 0),
     "nx789j.baseband.verify.v1": ("baseband", "Baseband IPA / QMI / VoLTE / DSDS", 0),
     "nx789j.baseband.series.v1": ("baseband_series", "Baseband Time-Series VoLTE/GSI Soak", 0),
     "nx789j.mpss.verify.v1": ("mpss", "MPSS SMEM / GLINK / RMTFS / EFS", 0),
     "nx789j.mpss.series.v1": ("mpss_series", "MPSS Time-Series Dark-Soak / SSR", 0),
+    "nx789j.efsgate.verify.v1": ("efsgate", "EFS Gate / LUN 5 Write-Protection", 0),
+    "nx789j.efsgate.series.v1": ("efsgate_series", "EFS Gate Time-Series Integrity", 0),
     "nx789j.bb_userland.verify.v1": ("bb_userland", "CommCenter / IPTelephony Userland", 1),
     "nx789j.bb_userland.series.v1": ("bb_userland_series", "CommCenter Userland Time-Series", 1),
+    "nx789j.btaudio_iris.verify.v1": ("btaudio_iris", "Bluetooth / Audio AEC / Iris VT", 0),
+    "nx789j.btaudio_iris.series.v1": ("btaudio_iris_series", "BT / Audio / Iris Time-Series", 0),
     "nx789j.usbnfc.verify.v1": ("usbnfc", "USB-C DRP / xHCI / NFC / Thermal Chg", 1),
     "nx789j.usbnfc.series.v1": ("usbnfc_series", "USB-C / NFC Time-Series", 1),
     "nx789j.bio_gnss.verify.v1": ("bio_gnss", "Goodix Bio / GNSS EKF", 1),
@@ -119,6 +124,21 @@ def _extract_highlight(schema: str, obj: Dict[str, Any]) -> str:
         b_intact = obj.get("boot_b_intact", gpt.get("boot_b_intact", True))
         a_ret = obj.get("boot_a_retries_armed", gpt.get("boot_a_retries_armed", "-"))
         return f"mode={obj.get('mode', obj.get('profile', '-'))}, boot_b_intact={b_intact}, a_retries={a_ret}"
+    if schema == "nx789j.cam.serial.v1":
+        if "scenarios" in obj and isinstance(obj.get("scenarios"), dict):
+            ng = obj.get("negative_guards") or {}
+            return f"mode={obj.get('mode', 'serial-all')}, scenarios={len(obj['scenarios'])}, neg_caught={sum(1 for v in ng.values() if v == 'CAUGHT')}/{len(ng)}"
+        return f"stages={len(obj.get('stages_seen') or [])}, live_ready={obj.get('live_ready')}, starts={obj.get('stream_starts', 0)}, pd={obj.get('powerdowns', 0)}"
+    if schema in ("nx789j.efsgate.verify.v1", "nx789j.efsgate.series.v1"):
+        return (
+            f"mode={obj.get('mode', obj.get('profile', '-'))}, tamper_latched={obj.get('tamper_latched', False)}, "
+            f"denied={obj.get('denied', '-')}, lun5={obj.get('lun5_touched', False)}"
+        )
+    if schema in ("nx789j.btaudio_iris.verify.v1", "nx789j.btaudio_iris.series.v1"):
+        return (
+            f"mode={obj.get('mode', obj.get('profile', '-'))}, "
+            f"shared_rails={obj.get('shared_rails_touched', 0)}, dma_leak={obj.get('iris_dma_leak', 0)}"
+        )
     if schema in ("nx789j.usbnfc.verify.v1", "nx789j.usbnfc.series.v1"):
         if "fixtures_total" in obj:
             return f"source={obj.get('source', 'all')}, fixtures={obj.get('fixtures_passed')}/{obj.get('fixtures_total')}, assertions={obj.get('assertions_total')}, ro_guards={obj.get('readonly_guard_checks', '-')}"
@@ -145,7 +165,7 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         obj["checks_passed"] = 3 if obj["verdict"] == "PASS" else 0
         obj["checks_failed"] = 0 if obj["verdict"] == "PASS" else max(1, len(obj["failures"]))
 
-    if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema)):
+    if not (schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema or ".serial." in schema)):
         return None
     if schema == FLEET_SCHEMA:
         return None
@@ -153,16 +173,20 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
     mode_str = str(obj.get("mode") or "").lower()
     if schema in SUBSYSTEM_META:
         sub_key, display, crit = SUBSYSTEM_META[schema]
-        # Keep single-shot & time-series results distinct even when a verifier reuses `.verify.v1`
+        # Keep single-shot, time-series & serial-log results distinct even if a verifier reuses `.verify.v1`
         if ".verify." in schema and "series" in mode_str and not sub_key.endswith("_series"):
             sub_key = f"{sub_key}_series"
             display = f"{display} (Time-Series)"
+        elif ".verify." in schema and "serial" in mode_str and not sub_key.endswith("_serial"):
+            sub_key = f"{sub_key}_serial"
+            display = f"{display} (Serial Log)"
     else:
         parts = schema.split(".")
         dom = parts[1] if len(parts) >= 2 else "unknown"
         is_ser = (".series." in schema) or ("series" in mode_str)
-        sub_key = f"{dom}_series" if is_ser else dom
-        display = f"Subsystem ({dom}{' Time-Series' if is_ser else ''})"
+        is_log = (".serial." in schema) or ("serial" in mode_str)
+        sub_key = f"{dom}_serial" if is_log else (f"{dom}_series" if is_ser else dom)
+        display = f"Subsystem ({dom}{' Serial Log' if is_log else (' Time-Series' if is_ser else '')})"
         crit = 1
 
     # Unwrap multi-fixture wrapper (e.g. verify_baseband_live --offline-fixture all -> results[])
@@ -227,6 +251,10 @@ def normalize_subsystem_verdict(obj: Dict[str, Any], source: str = "") -> Option
         safety_breaches.append("PII_LEAK_DETECTED")
     if obj.get("boot_b_intact") is False:
         safety_breaches.append("SLOT_B_MUTATION_VIOLATION")
+    if obj.get("tamper_latched") is True:
+        safety_breaches.append("EFS_TAMPER_LATCHED")
+    if bool(obj.get("shared_rails_touched")):
+        safety_breaches.append("SHARED_POWER_RAIL_VIOLATION")
     if safety_breaches:
         status = "FAIL"
         failures = safety_breaches + failures
@@ -546,7 +574,7 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
             continue
         schema = str(obj.get("schema") or "")
         mode = str(obj.get("mode") or "")
-        is_contract = schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema) and schema != FLEET_SCHEMA
+        is_contract = schema.startswith("nx789j.") and (".verify." in schema or ".series." in schema or ".serial." in schema) and schema != FLEET_SCHEMA
         is_cam = (
             ("wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj))
             or mode in ("trend", "triage", "multicam", "video", "portrait", "raw_audit", "exif_audit")
@@ -640,6 +668,15 @@ def discover_offline_ci_jobs(repo_root: pathlib.Path) -> List[Dict[str, Any]]:
                 "script": script,
                 "kind": "stdout_json",
                 "args": ["--offline-fixture", "series"] + base_extra,
+            })
+
+        # Detect optional dedicated COM6 boot-log replay offline fixture (`serial-all`)
+        if "serial-all" in htxt:
+            jobs.append({
+                "tag": f"{rel}:serial-all",
+                "script": script,
+                "kind": "stdout_json",
+                "args": ["--offline-fixture", "serial-all"] + base_extra,
             })
 
     return jobs
@@ -965,6 +1002,78 @@ def run_live_com7_fleet(
     return results, meta
 
 
+def discover_serial_log_jobs(repo_root: pathlib.Path, serial_log: pathlib.Path) -> List[Dict[str, Any]]:
+    """Auto-discover all read-only verifiers in `repo_root` supporting `--serial-log` replay audit."""
+    skip_dirs = {".git", "__pycache__", "build", "out", "scratch", "tmp"}
+    jobs: List[Dict[str, Any]] = []
+    if not repo_root.exists():
+        return jobs
+
+    candidates: List[pathlib.Path] = []
+    for p in sorted(repo_root.rglob("verify*.py")):
+        if not p.is_file():
+            continue
+        rel_parts = set(p.relative_to(repo_root).parts[:-1])
+        if rel_parts & skip_dirs or any(part.startswith("tmp_") for part in rel_parts):
+            continue
+        if p.name.endswith("_live.py") or p.name == "verify_v10_slot_a.py":
+            candidates.append(p)
+
+    for script in candidates:
+        rel = script.relative_to(repo_root).as_posix()
+        try:
+            hproc = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, timeout=10)
+            htxt = (hproc.stdout or "") + "\n" + (hproc.stderr or "")
+        except Exception:
+            continue
+        if "--serial-log" not in htxt:
+            continue
+        if script.name == "verify_v10_slot_a.py" and "--offline" in htxt and "--json-out" in htxt:
+            jobs.append({
+                "tag": f"{rel}:serial-log",
+                "script": script,
+                "kind": "dualboot_json_out",
+                "args": ["--offline", "--serial-log", str(serial_log), "--repo-root", str(repo_root)],
+            })
+        else:
+            has_json_flag = bool(re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M))
+            args = ["--serial-log", str(serial_log)] + (["--json"] if has_json_flag else [])
+            jobs.append({
+                "tag": f"{rel}:serial-log",
+                "script": script,
+                "kind": "stdout_json",
+                "args": args,
+            })
+    return jobs
+
+
+def run_fleet_serial_log_audit(
+    repo_root: pathlib.Path,
+    serial_log: pathlib.Path,
+    timeout_s: int = 30,
+) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Dict[str, Any]]]:
+    """Run every discovered `--serial-log` auditor concurrently over a captured COM6 boot log."""
+    jobs = discover_serial_log_jobs(repo_root, serial_log)
+    results: List[Tuple[str, Dict[str, Any]]] = []
+    meta: List[Dict[str, Any]] = []
+    if not jobs:
+        return results, meta
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(jobs))) as pool:
+        futs = [pool.submit(_exec_offline_ci_job, j, timeout_s) for j in jobs]
+        for j, fut in zip(jobs, futs):
+            tag, payload = fut.result()
+            # Ensure serial-log replay doesn't collide with live snapshot key if reusing `.verify.v1`
+            if "mode" not in payload and str(payload.get("schema") or "").endswith(".verify.v1"):
+                payload = dict(payload, mode="serial-log")
+            results.append((tag, payload))
+            meta.append({
+                "tag": tag,
+                "schema": payload.get("schema") or ("nx789j.dualboot.verify.v1" if "safety_audit" in payload else "unknown"),
+                "elapsed_ms": payload.get("_ci_elapsed_ms", 0),
+            })
+    return results, meta
+
+
 def _make_offline_fleet_fixtures() -> Tuple[List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]], List[Tuple[str, Dict[str, Any]]]]:
     """Build deterministic (all_green, degraded_mixed, safety_breach) multi-subsystem fleet fixtures."""
     cam_live = vcl.run_offline_suite("post-capture")
@@ -1123,6 +1232,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--inter-job-delay-ms", type=int, default=150, help="Pause ms between sequential COM7 verifiers (default: 150)")
     ap.add_argument("--save-verdicts-dir", type=pathlib.Path, default=None, help="Optional dir to archive raw per-subsystem live JSON verdicts")
     ap.add_argument("--only", default=None, help="Optional comma-separated subsystem filter for --run-live-com7 (e.g. cam,fan,mpss)")
+    ap.add_argument(
+        "--serial-log",
+        type=pathlib.Path,
+        default=None,
+        help="Read-only COM6 boot-log file to audit across every discovered verifier supporting --serial-log",
+    )
     ap.add_argument("--fleet-dir", type=pathlib.Path, help="Directory to scan recursively for verifier & wave JSONs")
     ap.add_argument("--input", action="append", type=pathlib.Path, default=[], help="Explicit JSON report path (repeatable)")
     ap.add_argument("--triage-log", type=pathlib.Path, help="Optional camera log for correlated triage")
@@ -1142,10 +1257,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     inputs: List[Tuple[str, Dict[str, Any]]] = []
     ci_runs: List[Dict[str, Any]] = []
     live_runs: List[Dict[str, Any]] = []
+    serial_runs: List[Dict[str, Any]] = []
     if args.run_all_offline_ci:
         root = args.repo_root or THIS_DIR.parents[1]
         ci_in, ci_runs = run_all_offline_ci(root, timeout_s=args.ci_timeout)
         inputs.extend(ci_in)
+    if args.serial_log:
+        root = args.repo_root or THIS_DIR.parents[1]
+        sr_in, serial_runs = run_fleet_serial_log_audit(root, args.serial_log, timeout_s=args.ci_timeout)
+        inputs.extend(sr_in)
     if args.run_live_com7:
         root = args.repo_root or THIS_DIR.parents[1]
         only_list = [x.strip() for x in args.only.split(",")] if args.only else None
@@ -1166,7 +1286,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for fp in args.input:
         inputs.append((fp.stem, json.loads(fp.read_text(encoding="utf-8"))))
     if not inputs:
-        ap.error("Specify --offline-fixture all, --run-all-offline-ci, --run-live-com7 PORT, --fleet-dir DIR, or at least one --input PATH")
+        ap.error("Specify --offline-fixture all, --run-all-offline-ci, --run-live-com7 PORT, --serial-log FILE, --fleet-dir DIR, or at least one --input PATH")
 
     log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
     fleet = build_fleet_summary(inputs, log_text=log_txt, scene_filter=args.scene)
@@ -1174,6 +1294,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         fleet["offline_ci_runs"] = ci_runs
     if live_runs:
         fleet["live_com7_runs"] = live_runs
+    if serial_runs:
+        fleet["serial_log_runs"] = serial_runs
     md = render_fleet_markdown(fleet, title=args.title)
     print(md)
 

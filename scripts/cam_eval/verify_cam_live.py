@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 VERIFY_SCHEMA = "nx789j.cam.verify.v1"
 SERIES_SCHEMA = "nx789j.cam.series.v1"
+SERIAL_SCHEMA = "nx789j.cam.serial.v1"
 
 VALID_PROFILES = (
     "any",
@@ -54,6 +55,7 @@ VALID_SERIES_MODES = ("auto", "streaming", "lifecycle")
 ALL_FIXTURES = (
     "all",
     "series-all",
+    "serial-all",
     "boot-idle",
     "streaming-1x",
     "post-capture",
@@ -580,6 +582,8 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
 def run_offline_suite(fixture: str) -> Dict[str, Any]:
     if fixture == "series-all":
         return run_offline_series_suite()
+    if fixture == "serial-all":
+        return run_offline_serial_suite()
     if fixture != "all":
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof)
@@ -991,6 +995,184 @@ def run_com7_series(
     return verify_camera_series(samples, expect_mode=series_mode, require_ps=True)
 
 
+def verify_camera_serial_log(
+    log_text: str,
+    expect_live_ready: bool = True,
+) -> Dict[str, Any]:
+    """Read-only COM6 boot & kernel/daemon serial log replay audit (`nx789j.cam.serial.v1`).
+
+    Matches verbatim `hakios_dada_camera.c` Stage 1–4 boot lines, DMA pool init,
+    SMMU fault indicators (`s3a_sf`, `sgfsr`), ICP/CSID/VFE timeouts/overflows,
+    DW9784/OIS I2C errors, `fsbp_Autofocus -12780`, and power-down leak state.
+    """
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # 1. Stage 1-4 bring-up milestones
+    s1_done = bool(re.search(r"Camera Stage 1 ZERO-WRITE probe done", log_text, re.I))
+    s2_done = bool(re.search(r"Camera Stage 2 probe done:[^\n]*ok=1", log_text, re.I))
+    s3a_done = bool(re.search(r"Camera Stage 3A probe done:\s*ok=1[^\n]*err=0", log_text, re.I))
+    s3b_done = bool(re.search(r"Camera Stage 3B-1 done:\s*ok=1[^\n]*err=0", log_text, re.I))
+    live_ready = bool(re.search(r"live:\s*/dev/redwood-camera ready", log_text, re.I))
+    reg_failed = len(re.findall(r"live:\s*/dev/redwood-camera registration FAILED", log_text, re.I))
+    dma_pool_ok = bool(re.search(r"live:\s*reserved \d+-slot contiguous DMA pool[^\n]*active=0 dma_held=0", log_text, re.I))
+    starts = len(re.findall(r"live:[^\n]*\(sensor=\d+\)\s+started", log_text, re.I))
+    first_frames = len(re.findall(r"live:[^\n]*first frame ready", log_text, re.I))
+    powerdowns = re.findall(r"live:[^\n]*powered down\s*\([^\n]*active=(\d+)\s+dma_held=(\d+)\)", log_text, re.I)
+
+    stages_seen = [
+        name for name, hit in (
+            ("Stage1", s1_done), ("Stage2", s2_done), ("Stage3A", s3a_done),
+            ("Stage3B", s3b_done), ("Stage4_LiveReady", live_ready),
+        ) if hit
+    ]
+    init_ok = (live_ready if expect_live_ready else bool(stages_seen)) and reg_failed == 0
+    _chk(
+        "serial_camera_init_clean",
+        init_ok,
+        f"stages={stages_seen} dma_pool={dma_pool_ok} reg_failed={reg_failed}",
+    )
+
+    # 2. SMMU faults (`SMMU fault detected`, non-zero `s3a_sf=0x...` or `sgfsr=0x...`)
+    smmu_text_hits = len(re.findall(r"(?:SMMU\s+fault\s+detected|smmu[^\n]{0,20}fault)", log_text, re.I))
+    sf_nonzero = [
+        m for m in re.findall(r"\b(?:s3a_sf|sgfsr)=0x([0-9a-fA-F]+)\b", log_text)
+        if int(m, 16) != 0
+    ]
+    _chk(
+        "serial_zero_smmu_faults",
+        smmu_text_hits == 0 and len(sf_nonzero) == 0,
+        f"smmu_text_hits={smmu_text_hits} nonzero_sf_sgfsr={sf_nonzero[:5]}",
+    )
+
+    # 3. ICP / CSID / capture timeouts, frame errors, alloc/chip-ID failures
+    timeout_hits = len(
+        re.findall(
+            r"(?:icp[^\n]{0,24}timeout|CSID-Lite[^\n]{0,24}reset TIMEOUT|capture TIMEOUT|"
+            r"live:[^\n]*frame error|RDI1 2PD err|Chip ID mismatch|kmem_alloc_contig[^\n]{0,30}FAILED)",
+            log_text,
+            re.I,
+        )
+    )
+    _chk("serial_zero_icp_csid_timeouts_and_frame_err", timeout_hits == 0, f"hits={timeout_hits}")
+
+    # 4. VFE / CSID overflows
+    ovf_hits = len(
+        re.findall(r"(?:vfe[^\n]{0,20}overflow|csid[^\n]{0,20}overflow|CSID/VFE overflow recovery)", log_text, re.I)
+    )
+    _chk("serial_zero_vfe_csid_overflows", ovf_hits == 0, f"hits={ovf_hits}")
+
+    # 5. DW9784 VCM / OIS / sensor exposure I2C errors
+    i2c_hits = len(
+        re.findall(
+            r"(?:DW9784 focus move[^\n]{0,30}failed|DW9784[^\n]{0,24}(?:nack|err|fail)|"
+            r"group-hold exposure I2C FAILED|ois[^\n]{0,24}(?:nack|timeout|fail))",
+            log_text,
+            re.I,
+        )
+    )
+    _chk("serial_zero_dw9784_ois_i2c_errors", i2c_hits == 0, f"hits={i2c_hits}")
+
+    # 6. fsbp_Autofocus -12780 / PF_BGRA errors
+    af_12780 = len(
+        re.findall(r"(?:fsbp_Autofocus[^\n]{0,60}(?:-12780|unexpected pixel format)|PF_BGRA[^\n]{0,30}err)", log_text, re.I)
+    )
+    _chk("serial_zero_fsbp_autofocus_12780", af_12780 == 0, f"hits={af_12780}")
+
+    # 7. Kernel panics & daemon crashes
+    crash_hits = len(re.findall(r"(?:panic\(cpu|kernel panic|SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS)", log_text, re.I))
+    _chk("serial_zero_panics_and_crashes", crash_hits == 0, f"hits={crash_hits}")
+
+    # 8. Power-down DMA/active closure
+    bad_pd = [(a, d) for a, d in powerdowns if int(a) != 0 or int(d) != 0]
+    _chk(
+        "serial_clean_powerdown_zero_dma_leak",
+        len(bad_pd) == 0,
+        f"powerdowns={len(powerdowns)} leaked={bad_pd}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "readonly": True,
+        "stages_seen": stages_seen,
+        "live_ready": live_ready,
+        "dma_pool_reserved": dma_pool_ok,
+        "stream_starts": starts,
+        "first_frames": first_frames,
+        "powerdowns": len(powerdowns),
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def run_offline_serial_suite() -> Dict[str, Any]:
+    """Deterministic CI suite for COM6 boot-log replay audit (2 healthy + 5 fault injections)."""
+    boot_idle_log = "\n".join([
+        "[0.812] === NX789J SM8750 Camera Stage 1 ZERO-WRITE probe done (0 GPIO/clk/pwr writes) ===",
+        "[1.204] === NX789J SM8750 Camera Stage 2 probe done: s3(ov02f10)=0x5602(ok=1) s0(ov50e40)=0x5650(ok=1) ===",
+        "[1.512] === NX789J SM8750 Camera Stage 3A probe done: ok=1 frames=4 nz=99% bars=8 fnv=0x12345678 err=0 ===",
+        "[1.900] s3a_sf=0x0 sgfsr=0x0",
+        "[2.100] live: reserved 3-slot contiguous DMA pool (3x15360 KiB, pa0=0x90000000 pa1=0x91000000 pa2=0x92000000, active=0 dma_held=0)",
+        "[2.120] live: /dev/redwood-camera ready (major=36, 4-sensor on-demand: s0=OV02F10 1600x1200 s1=OV50E40 4096x3072+DW9784(af=1,ois=1) s2=OV16A1Q 2304x1728 s3=OV50D40 4096x3072, active=0 dma_held=0)",
+    ]) + "\n"
+    boot_stream_log = boot_idle_log + "\n".join([
+        "[14.200] live: OV50E40 (sensor=1) started (4096x3072 bayer=1 phy=0 settle=14 vts=3200 exp=1200 gain=0x200 af=1 pd=1 init_fifo=0 slots=3/3 pa=0x90/0x91/0x92)",
+        "[14.260] live: OV50E40 first frame ready (seq=1 4096x3072 pa=0x90 consumed=0x1 fifo=1 slots=3 exp=1200 gain=0x200 vts=3200 focus=0x200)",
+        "[22.500] live: OV50E40 powered down (close, session_frames=240, active=0 dma_held=0)",
+    ]) + "\n"
+
+    pos_res: Dict[str, Any] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    for name, txt in (("boot-cold-ready", boot_idle_log), ("boot-stream-powerdown", boot_stream_log)):
+        r = verify_camera_serial_log(txt)
+        pos_res[name] = {"verdict": r["verdict"], "checks_passed": r["checks_passed"], "checks_failed": r["checks_failed"]}
+        total_passed += r["checks_passed"]
+        total_failed += r["checks_failed"]
+        if r["verdict"] != "PASS":
+            all_ok = False
+
+    neg_cases = [
+        ("fault-smmu-sf", boot_idle_log + "[15.0] live: SMMU fault detected during stop: sgfsr=0x402 synr1=0x12\n"),
+        ("fault-icp-timeout", boot_stream_log + "[16.1] cam3ad: ICP timeout waiting for IPE680 frame\n"),
+        ("fault-vfe-overflow", boot_stream_log + "[16.5] live: OV50E40 soft CSID/VFE overflow recovery #1 OK (fifo=0)\n"),
+        ("fault-dw9784-i2c", boot_stream_log + "[17.0] live: DW9784 focus move to 540 failed (video kept alive)\n"),
+        ("fault-af-12780-serial", boot_stream_log + "[17.2] cameracaptured: fsbp_Autofocus -12780 unexpected pixel format\n"),
+    ]
+    neg_res: Dict[str, str] = {}
+    for name, txt in neg_cases:
+        r = verify_camera_serial_log(txt)
+        caught = r["verdict"] == "FAIL"
+        neg_res[name] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+
+    return {
+        "schema": SERIAL_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-serial-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "scenarios": pos_res,
+        "negative_guards": neg_res,
+    }
+
+
 def _find_hot_py(explicit: Optional[str]) -> pathlib.Path:
     if explicit:
         p = pathlib.Path(explicit)
@@ -1052,6 +1234,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay in ms between --com7-series snapshots (default: 500)")
     ap.add_argument("--series-file", type=pathlib.Path, help="Verify multi-snapshot NDJSON / JSON array / delimited text file")
     ap.add_argument("--series-mode", choices=VALID_SERIES_MODES, default="auto", help="Expected time-series profile (auto/streaming/lifecycle)")
+    ap.add_argument("--serial-log", type=pathlib.Path, help="Read-only COM6 boot/dcam/cam3ad serial log file to audit (nx789j.cam.serial.v1)")
+    ap.add_argument("--no-require-live-ready", action="store_true", help="Allow Stage 1-3B probe-only serial logs without Stage 4 live ready")
     ap.add_argument("--hot-py", help="Path to hot.py for --com7 mode")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout seconds in --com7 mode (default: 15)")
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any", help="Expected camera runtime profile")
@@ -1061,6 +1245,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
+    elif args.serial_log:
+        raw_ser = args.serial_log.read_text(encoding="utf-8", errors="replace")
+        res = verify_camera_serial_log(raw_ser, expect_live_ready=not args.no_require_live_ready)
     elif args.series_file:
         seq = load_series_file(args.series_file)
         res = verify_camera_series(seq, expect_mode=args.series_mode, require_ps=not args.no_require_ps)
