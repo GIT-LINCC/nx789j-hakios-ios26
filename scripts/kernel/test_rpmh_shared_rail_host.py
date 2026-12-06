@@ -255,7 +255,7 @@ int main(void) {
         exe = pathlib.Path(td) / "test_rpmh"
         cfile.write_text(harness, encoding="utf-8", newline="\n")
         cmd = [
-            cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+            cc, "-std=c11", "-DKERNEL", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             f"-I{BSD_SYS}", str(cfile), "-o", str(exe),
         ]
