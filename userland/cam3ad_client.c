@@ -1664,3 +1664,90 @@ cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
 	close(fd);
 	return success;
 }
+
+bool
+cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t *req,
+    const uint8_t *const *raw10_frames, uint32_t num_frames,
+    cam3ad_m3_mf_resp_t *resp_out, uint8_t *out_buf, uint32_t out_cap)
+{
+	if (c == NULL || req == NULL || raw10_frames == NULL || resp_out == NULL ||
+	    num_frames < 1u || num_frames > CAM3AD_M3_MAX_TOTAL_FRAMES ||
+	    req->total_shm_bytes == 0u || cam3ad_client_is_disabled(c)) {
+		return false;
+	}
+	memset(resp_out, 0, sizeof(*resp_out));
+	const size_t max_bytes = (size_t)CAM3AD_M3_MAX_TOTAL_FRAMES * (size_t)CAM3AD_M3_RAW10_SLOT_BYTES;
+	if ((size_t)req->total_shm_bytes > max_bytes) return false;
+
+	const char *shm_path = (c->m3_mf_shm_path[0] != '\0') ? c->m3_mf_shm_path : CAM3AD_M3_MF_SHM_PATH;
+	int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
+	if (fd < 0) return false;
+	(void)fchmod(fd, 0666);
+	if (ftruncate(fd, (off_t)req->total_shm_bytes) != 0) {
+		close(fd);
+		return false;
+	}
+	uint8_t *shm = (uint8_t *)mmap(NULL, req->total_shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (shm == MAP_FAILED) {
+		(void)ftruncate(fd, 0);
+		close(fd);
+		return false;
+	}
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		const cam3ad_m3_mf_frame_slot_t *sl = &req->slots[i];
+		if (raw10_frames[i] == NULL ||
+		    (uint64_t)sl->shm_offset + (uint64_t)sl->byte_length > (uint64_t)req->total_shm_bytes) {
+			(void)munmap(shm, req->total_shm_bytes);
+			(void)ftruncate(fd, 0);
+			close(fd);
+			return false;
+		}
+		memcpy(shm + sl->shm_offset, raw10_frames[i], sl->byte_length);
+	}
+	(void)munmap(shm, req->total_shm_bytes);
+	close(fd);
+
+	bool ok = false;
+	if (cam3ad_client_connect(c)) {
+		struct timeval rtv_mf = { .tv_sec = 15, .tv_usec = 0 };
+		(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_mf, sizeof(rtv_mf));
+		ok = cam3ad_rpc(c, CAM3AD_OP_RENDER_STILL_MF, req, (uint32_t)sizeof(*req),
+		                resp_out, (uint32_t)sizeof(*resp_out));
+		if (c->fd >= 0) {
+			struct timeval rtv_fast = { .tv_sec = 0, .tv_usec = 80000 };
+			(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_fast, sizeof(rtv_fast));
+		}
+	}
+
+	bool success = (ok && resp_out->status == 0 && resp_out->out_bytes > 0u);
+	if (success && out_buf != NULL && out_cap >= resp_out->out_bytes) {
+		const char *out_path = (resp_out->out_format == 1u)
+		    ? shm_path
+		    : ((c->m4_shm_path[0] != '\0') ? c->m4_shm_path : CAM3AD_M4_SHM_PATH);
+		int ofd = open(out_path, O_RDONLY);
+		if (ofd >= 0) {
+			ssize_t nr = pread(ofd, out_buf, resp_out->out_bytes, 0);
+			close(ofd);
+			if (nr != (ssize_t)resp_out->out_bytes) success = false;
+		} else {
+			success = false;
+		}
+	}
+	int tfd = open(shm_path, O_RDWR);
+	if (tfd >= 0) {
+		(void)ftruncate(tfd, 0);
+		close(tfd);
+	}
+	if (success) c->ok_render_still_mf++;
+	return success;
+}
+
+bool
+cam3ad_client_m3_status(struct cam3ad_client *c, cam3ad_m3_status_resp_t *resp_out)
+{
+	if (c == NULL || resp_out == NULL || cam3ad_client_is_disabled(c)) return false;
+	memset(resp_out, 0, sizeof(*resp_out));
+	if (!cam3ad_client_connect(c)) return false;
+	bool ok = cam3ad_rpc(c, CAM3AD_OP_M3_STATUS, NULL, 0u, resp_out, (uint32_t)sizeof(*resp_out));
+	return (ok && resp_out->status == 0);
+}

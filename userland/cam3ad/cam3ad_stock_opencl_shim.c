@@ -1,0 +1,2519 @@
+/*
+ * cam3ad_stock_opencl_shim.c — Native C/NEON OpenCL 2.0 SVM + TFLite XNNPACK shim for Stock libmfnr_network.so.
+ *
+ * All 5 Low-Light MFNR kernels are line-by-line arithmetically equivalent to the exact OpenCL-C
+ * kernel sources embedded in Stock NX789J libmfnr_network.so::___assets_ns_raw_bin.
+ */
+#if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "cam3ad_stock_opencl_shim.h"
+#include "bionic_shims.h"
+
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#define REC_MAX_F 1.52590218967e-5f
+
+/* ---- Exact OpenCL helper primitives (bit-exact IEEE-754 + UB-free C11) ---- */
+static inline int
+ocl_clamp_i(int x, int lo, int hi)
+{
+	if (x < lo) return lo;
+	if (x > hi) return hi;
+	return x;
+}
+
+static inline int
+ocl_min_i(int a, int b)
+{
+	return (a < b) ? a : b;
+}
+
+static inline int
+ocl_max_i(int a, int b)
+{
+	return (a > b) ? a : b;
+}
+
+static inline uint16_t
+ocl_min_u16(uint16_t a, uint16_t b)
+{
+	return (a < b) ? a : b;
+}
+
+static inline uint16_t
+ocl_max_u16(uint16_t a, uint16_t b)
+{
+	return (a > b) ? a : b;
+}
+
+static inline float
+ocl_min_f(float a, float b)
+{
+	return (a < b) ? a : b;
+}
+
+static inline float
+ocl_max_f(float a, float b)
+{
+	return (a > b) ? a : b;
+}
+
+static inline int
+ocl_extrapolate(int x, int max_v)
+{
+	if (max_v <= 1) return 0;
+	int abs_x = (x >= -x) ? x : -x;
+	int mir = (max_v - 1) * 2 - x;
+	int m = (mir < abs_x) ? mir : abs_x;
+	return ocl_clamp_i(m, 0, max_v - 1);
+}
+
+/* Exact OpenCL convert_ushort_sat_rte(float): round-to-nearest-even with [0, 65535] saturation */
+static inline uint16_t
+ocl_convert_ushort_sat_rte(float v)
+{
+	if (!(v > 0.0f)) {
+		return 0u; /* handles NaN and <= 0.0f */
+	}
+	if (v >= 65535.0f) {
+		return 65535u;
+	}
+	long r = lrintf(v);
+	if (r <= 0L) return 0u;
+	if (r >= 65535L) return 65535u;
+	return (uint16_t)r;
+}
+
+/* 8x8 Bayer patch sum -> 4-channel (row-even/odd x col-even/odd) float means */
+static inline void
+ocl_bayer8x8_sum4(const uint16_t *input, int w, int pos_x, int pos_y,
+                  int32_t out_sum[4])
+{
+#if defined(__aarch64__)
+	uint16x8_t r0 = vld1q_u16(input + (size_t)(pos_y + 0) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r1 = vld1q_u16(input + (size_t)(pos_y + 1) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r2 = vld1q_u16(input + (size_t)(pos_y + 2) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r3 = vld1q_u16(input + (size_t)(pos_y + 3) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r4 = vld1q_u16(input + (size_t)(pos_y + 4) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r5 = vld1q_u16(input + (size_t)(pos_y + 5) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r6 = vld1q_u16(input + (size_t)(pos_y + 6) * (size_t)w + (size_t)pos_x);
+	uint16x8_t r7 = vld1q_u16(input + (size_t)(pos_y + 7) * (size_t)w + (size_t)pos_x);
+	uint32x4_t e_lo = vaddl_u16(vget_low_u16(r0), vget_low_u16(r2));
+	e_lo = vaddw_u16(e_lo, vget_low_u16(r4));
+	e_lo = vaddw_u16(e_lo, vget_low_u16(r6));
+	uint32x4_t e_hi = vaddl_u16(vget_high_u16(r0), vget_high_u16(r2));
+	e_hi = vaddw_u16(e_hi, vget_high_u16(r4));
+	e_hi = vaddw_u16(e_hi, vget_high_u16(r6));
+	uint32x4_t e_all = vaddq_u32(e_lo, e_hi); /* [c0+c4, c1+c5, c2+c6, c3+c7] */
+
+	uint32x4_t o_lo = vaddl_u16(vget_low_u16(r1), vget_low_u16(r3));
+	o_lo = vaddw_u16(o_lo, vget_low_u16(r5));
+	o_lo = vaddw_u16(o_lo, vget_low_u16(r7));
+	uint32x4_t o_hi = vaddl_u16(vget_high_u16(r1), vget_high_u16(r3));
+	o_hi = vaddw_u16(o_hi, vget_high_u16(r5));
+	o_hi = vaddw_u16(o_hi, vget_high_u16(r7));
+	uint32x4_t o_all = vaddq_u32(o_lo, o_hi);
+
+	out_sum[0] = (int32_t)(vgetq_lane_u32(e_all, 0) + vgetq_lane_u32(e_all, 2));
+	out_sum[1] = (int32_t)(vgetq_lane_u32(e_all, 1) + vgetq_lane_u32(e_all, 3));
+	out_sum[2] = (int32_t)(vgetq_lane_u32(o_all, 0) + vgetq_lane_u32(o_all, 2));
+	out_sum[3] = (int32_t)(vgetq_lane_u32(o_all, 1) + vgetq_lane_u32(o_all, 3));
+#else
+	int32_t s0[8] = { 0 };
+	int32_t s1[8] = { 0 };
+	for (int dy = 0; dy < 8; dy += 2) {
+		const uint16_t *re = input + (size_t)(pos_y + dy) * (size_t)w + (size_t)pos_x;
+		const uint16_t *ro = input + (size_t)(pos_y + dy + 1) * (size_t)w + (size_t)pos_x;
+		for (int c = 0; c < 8; c++) {
+			s0[c] += (int32_t)re[c];
+			s1[c] += (int32_t)ro[c];
+		}
+	}
+	out_sum[0] = s0[0] + s0[2] + s0[4] + s0[6];
+	out_sum[1] = s0[1] + s0[3] + s0[5] + s0[7];
+	out_sum[2] = s1[0] + s1[2] + s1[4] + s1[6];
+	out_sum[3] = s1[1] + s1[3] + s1[5] + s1[7];
+#endif
+}
+
+static inline void
+ocl_alt_patch_to_u16x4(const uint16_t *input, int w, int h,
+                       int ix, int iy, int off_x, int off_y,
+                       float bl, float factor, uint16_t out4[4])
+{
+	int pos_x = ocl_clamp_i(ix * 8 + off_x * 2, 0, w - 8);
+	int pos_y = ocl_clamp_i(iy * 8 + off_y * 2, 0, h - 8);
+	int32_t s[4];
+	ocl_bayer8x8_sum4(input, w, pos_x, pos_y, s);
+	for (int c = 0; c < 4; c++) {
+		float avg = (float)s[c] * 0.0625f;
+		out4[c] = ocl_convert_ushort_sat_rte((avg - bl) * factor);
+	}
+}
+
+/* =========================================================================
+ * 1. Exact Implementations of the 5 Low-Light MFNR OpenCL-C Kernels
+ * ========================================================================= */
+
+void
+cam3ad_ocl_kernel_cal_mean_down(
+    const uint16_t *input, int w, int h,
+    float black_level, float white_level,
+    uint16_t *mean_output, size_t global_x, size_t global_y)
+{
+	if (input == NULL || mean_output == NULL || w < 8 || h < 8) return;
+	const int w_8 = w >> 3;
+	const int h_8 = h >> 3;
+	const int lim_x = (global_x > 0u && (int)global_x < w_8) ? (int)global_x : w_8;
+	const int lim_y = (global_y > 0u && (int)global_y < h_8) ? (int)global_y : h_8;
+	const float factor = 65535.0f / (white_level - black_level);
+
+	for (int iy = 0; iy < lim_y; iy++) {
+		const int pos_y = ocl_clamp_i(iy * 8, 0, h - 8);
+		uint16_t *row_out = mean_output + (size_t)iy * (size_t)w_8 * 4u;
+		for (int ix = 0; ix < lim_x; ix++) {
+			const int pos_x = ocl_clamp_i(ix * 8, 0, w - 8);
+			int32_t s[4];
+			ocl_bayer8x8_sum4(input, w, pos_x, pos_y, s);
+			uint16_t *dst = row_out + (size_t)ix * 4u;
+			for (int c = 0; c < 4; c++) {
+				float v = ((float)s[c] * 0.0625f - black_level) * factor;
+				dst[c] = ocl_convert_ushort_sat_rte(v);
+			}
+		}
+	}
+}
+
+void
+cam3ad_ocl_kernel_cal_tile_var(
+    const uint16_t *ref_mean, float k, float sigma,
+    float black_level, float white_level,
+    int width, int height, int num_tx, int num_ty, int half_tile_size,
+    float *var_tile, size_t global_x, size_t global_y)
+{
+	if (ref_mean == NULL || var_tile == NULL || num_tx <= 0 || num_ty <= 0) return;
+	const int step = half_tile_size >> 3;
+	const int dw = width >> 3;
+	const int dh = height >> 3;
+	if (dw < 4 || dh < 4) return;
+	const float w_b = white_level - black_level;
+	const int lim_x = (global_x > 0u && (int)global_x < num_tx) ? (int)global_x : num_tx;
+	const int lim_y = (global_y > 0u && (int)global_y < num_ty) ? (int)global_y : num_ty;
+
+	for (int iy = 0; iy < lim_y; iy++) {
+		const int ref_mean_y = ocl_min_i(iy * step, dh - 4);
+		for (int ix = 0; ix < lim_x; ix++) {
+			const int ref_mean_x = ocl_min_i(ix * step, dw - 4);
+			const int ref_mean_pos = (ref_mean_x + ref_mean_y * dw) * 4;
+			int32_t sum4[4] = { 0, 0, 0, 0 };
+			uint16_t min4[4] = { 65535u, 65535u, 65535u, 65535u };
+			uint16_t max4[4] = { 0u, 0u, 0u, 0u };
+
+			for (int ly = 0; ly < 4; ly++) {
+				const uint16_t *line = ref_mean + (size_t)ref_mean_pos + (size_t)ly * (size_t)dw * 4u;
+				for (int lx = 0; lx < 4; lx++) {
+					for (int c = 0; c < 4; c++) {
+						uint16_t val = line[lx * 4 + c];
+						sum4[c] += (int32_t)val;
+						min4[c] = ocl_min_u16(min4[c], val);
+						max4[c] = ocl_max_u16(max4[c], val);
+					}
+				}
+			}
+
+			float *dst = var_tile + ((size_t)iy * (size_t)num_tx + (size_t)ix) * 4u;
+			for (int c = 0; c < 4; c++) {
+				float mean_v = (float)sum4[c] * 0.0625f * REC_MAX_F;
+				float min_v = ocl_max_f((float)min4[c] * REC_MAX_F, 0.000001f);
+				float max_v = (float)max4[c] * REC_MAX_F;
+				float ratio = max_v / min_v;
+				if (ratio > 8.0f) {
+					mean_v = max_v;
+				}
+				dst[c] = (mean_v * k + sigma) * w_b * w_b;
+			}
+		}
+	}
+}
+
+void
+cam3ad_ocl_kernel_cal_alt_mean_down(
+    const uint16_t *input, const int16_t *align_result,
+    int w, int h, int num_tx, int num_ty, int sequence,
+    float bl, float wl, uint16_t *alt_mean_output,
+    size_t global_x, size_t global_y)
+{
+	if (input == NULL || align_result == NULL || alt_mean_output == NULL ||
+	    w < 8 || h < 8 || num_tx <= 0 || num_ty <= 0 || sequence < 1) {
+		return;
+	}
+	const int num_w = (num_tx + 1) * 2;
+	const int num_h = (num_ty + 1) * 2;
+	const int lim_x = (global_x > 0u && (int)global_x < num_w) ? (int)global_x : num_w;
+	const int lim_y = (global_y > 0u && (int)global_y < num_h) ? (int)global_y : num_h;
+	const float factor = 65535.0f / (wl - bl);
+	const int pic_start = (sequence - 1) * num_tx * num_ty;
+
+	for (int iy = 0; iy < lim_y; iy++) {
+		const int ty = ocl_max_i(iy / 2, 0);
+		const int ty_fix = ocl_min_i(ty, num_ty - 1);
+		const int iy_mod2 = iy % 2;
+		for (int ix = 0; ix < lim_x; ix++) {
+			const int tx = ocl_max_i(ix / 2, 0);
+			const int tx_fix = ocl_min_i(tx, num_tx - 1);
+			const int ix_mod2 = ix % 2;
+			const int pos = ty_fix * num_tx + tx_fix;
+			const int offset_x = (int)align_result[(pic_start + pos) * 2];
+			const int offset_y = (int)align_result[(pic_start + pos) * 2 + 1];
+
+			uint16_t out4[4];
+			ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x, offset_y, bl, factor, out4);
+
+			if (tx < num_tx && ty < num_ty && tx > 0 && ty > 0) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+
+				const int tx_1 = tx - 1;
+				const int ty_1 = ty - 1;
+				const int pos_1_1 = ty_1 * num_tx + tx_1;
+				const int offset_x_1_1 = (int)align_result[(pic_start + pos_1_1) * 2];
+				const int offset_y_1_1 = (int)align_result[(pic_start + pos_1_1) * 2 + 1];
+				uint16_t out4_1_1[4];
+				if (offset_x_1_1 != offset_x || offset_y_1_1 != offset_y) {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_1_1, offset_y_1_1, bl, factor, out4_1_1);
+				} else {
+					memcpy(out4_1_1, out4, sizeof(out4_1_1));
+				}
+				memcpy(alt_mean_output + (size_t)pos_1_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4_1_1, sizeof(out4_1_1));
+
+				const int pos_1_0 = ty * num_tx + tx_1;
+				const int offset_x_1_0 = (int)align_result[(pic_start + pos_1_0) * 2];
+				const int offset_y_1_0 = (int)align_result[(pic_start + pos_1_0) * 2 + 1];
+				uint16_t out4_1_0[4];
+				if (offset_x_1_0 == offset_x && offset_y_1_0 == offset_y) {
+					memcpy(out4_1_0, out4, sizeof(out4_1_0));
+				} else if (offset_x_1_0 == offset_x_1_1 && offset_y_1_0 == offset_y_1_1) {
+					memcpy(out4_1_0, out4_1_1, sizeof(out4_1_0));
+				} else {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_1_0, offset_y_1_0, bl, factor, out4_1_0);
+				}
+				memcpy(alt_mean_output + (size_t)pos_1_0 * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4_1_0, sizeof(out4_1_0));
+
+				const int pos_0_1 = ty_1 * num_tx + tx;
+				const int offset_x_0_1 = (int)align_result[(pic_start + pos_0_1) * 2];
+				const int offset_y_0_1 = (int)align_result[(pic_start + pos_0_1) * 2 + 1];
+				uint16_t out4_0_1[4];
+				if (offset_x_0_1 == offset_x && offset_y_0_1 == offset_y) {
+					memcpy(out4_0_1, out4, sizeof(out4_0_1));
+				} else if (offset_x_0_1 == offset_x_1_1 && offset_y_0_1 == offset_y_1_1) {
+					memcpy(out4_0_1, out4_1_1, sizeof(out4_0_1));
+				} else if (offset_x_1_0 == offset_x_0_1 && offset_y_1_0 == offset_y_0_1) {
+					memcpy(out4_0_1, out4_1_0, sizeof(out4_0_1));
+				} else {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_0_1, offset_y_0_1, bl, factor, out4_0_1);
+				}
+				memcpy(alt_mean_output + (size_t)pos_0_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
+				       out4_0_1, sizeof(out4_0_1));
+			} else if (tx == 0 && ty == 0) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+			} else if (tx == num_tx && ty == num_ty) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4, sizeof(out4));
+			} else if (tx == 0 && ty == num_ty) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+			} else if (tx == num_tx && ty == 0) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4, sizeof(out4));
+			} else if (tx == 0) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+				const int pos_near = (ty - 1) * num_tx + tx;
+				const int off_x_n = (int)align_result[(pic_start + pos_near) * 2];
+				const int off_y_n = (int)align_result[(pic_start + pos_near) * 2 + 1];
+				if (off_x_n != offset_x || off_y_n != offset_y) {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, off_x_n, off_y_n, bl, factor, out4);
+				}
+				memcpy(alt_mean_output + (size_t)pos_near * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+			} else if (ty == 0) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+				const int pos_near = ty * num_tx + (tx - 1);
+				const int off_x_n = (int)align_result[(pic_start + pos_near) * 2];
+				const int off_y_n = (int)align_result[(pic_start + pos_near) * 2 + 1];
+				if (off_x_n != offset_x || off_y_n != offset_y) {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, off_x_n, off_y_n, bl, factor, out4);
+				}
+				memcpy(alt_mean_output + (size_t)pos_near * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4, sizeof(out4));
+			} else if (tx == num_tx) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4, sizeof(out4));
+				const int pos_near = (ty - 1) * num_tx + (tx - 1);
+				const int off_x_n = (int)align_result[(pic_start + pos_near) * 2];
+				const int off_y_n = (int)align_result[(pic_start + pos_near) * 2 + 1];
+				if (off_x_n != offset_x || off_y_n != offset_y) {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, off_x_n, off_y_n, bl, factor, out4);
+				}
+				memcpy(alt_mean_output + (size_t)pos_near * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4, sizeof(out4));
+			} else if (ty == num_ty) {
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+				const int pos_near = (ty - 1) * num_tx + (tx - 1);
+				const int off_x_n = (int)align_result[(pic_start + pos_near) * 2];
+				const int off_y_n = (int)align_result[(pic_start + pos_near) * 2 + 1];
+				if (off_x_n != offset_x || off_y_n != offset_y) {
+					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, off_x_n, off_y_n, bl, factor, out4);
+				}
+				memcpy(alt_mean_output + (size_t)pos_near * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
+				       out4, sizeof(out4));
+			}
+		}
+	}
+}
+
+void
+cam3ad_ocl_kernel_temporal_tile_fusion_rate(
+    const uint16_t *ref_mean_down, const uint16_t *alt_mean_down,
+    const float *var_values, int sequence, int half_tile_size,
+    int w, int h, int num_tx, int num_ty, float bl, float wl,
+    float *fusion_rate, size_t global_x, size_t global_y)
+{
+	if (ref_mean_down == NULL || alt_mean_down == NULL || var_values == NULL ||
+	    fusion_rate == NULL || num_tx <= 0 || num_ty <= 0 || sequence < 1) {
+		return;
+	}
+	const int down_tile_side = half_tile_size >> 2;
+	const int tile_size = down_tile_side * down_tile_side;
+	const int pic_start = (sequence - 1) * num_tx * num_ty;
+	const int w_8 = w >> 3;
+	const int h_8 = h >> 3;
+	if (w_8 < 4 || h_8 < 4) return;
+	const int lim_x = (global_x > 0u && (int)global_x < num_tx) ? (int)global_x : num_tx;
+	const int lim_y = (global_y > 0u && (int)global_y < num_ty) ? (int)global_y : num_ty;
+	const float factor = REC_MAX_F * (wl - bl);
+	const int step = half_tile_size >> 3;
+
+	for (int iy = 0; iy < lim_y; iy++) {
+		const int ref_mean_y = ocl_min_i(iy * step, h_8 - 4);
+		for (int ix = 0; ix < lim_x; ix++) {
+			const int ref_mean_x = ocl_min_i(ix * step, w_8 - 4);
+			const int ref_mean_pos = (ref_mean_x + ref_mean_y * w_8) * 4;
+			const int pos = iy * num_tx + ix;
+
+			int32_t sum_diff4[4] = { 0, 0, 0, 0 };
+			/* Use uint32_t wrap arithmetic -> identical to OpenCL 32-bit int without C UBSan UB */
+			uint32_t sum_diff_pow4[4] = { 0u, 0u, 0u, 0u };
+
+			for (int ly = 0; ly < 4; ly++) {
+				const uint16_t *rline = ref_mean_down + (size_t)ref_mean_pos + (size_t)ly * (size_t)w_8 * 4u;
+				const uint16_t *aline = alt_mean_down + (size_t)pos * 64u + (size_t)ly * 16u;
+				for (int lx = 0; lx < 4; lx++) {
+					for (int c = 0; c < 4; c++) {
+						int32_t d = (int32_t)rline[lx * 4 + c] - (int32_t)aline[lx * 4 + c];
+						sum_diff4[c] += d;
+						uint32_t du = (uint32_t)d;
+						sum_diff_pow4[c] += du * du;
+					}
+				}
+			}
+
+			const float *vv = var_values + (size_t)pos * 4u;
+			float vdiv[4];
+			float tdiv[4];
+			for (int c = 0; c < 4; c++) {
+				float tile_diff_mean = (float)sum_diff4[c] * 0.0625f * factor;
+				float diff_pow = (float)(int32_t)sum_diff_pow4[c] * factor * factor;
+				vdiv[c] = 2.0f * vv[c] * (float)tile_size / (16.0f * diff_pow);
+				float tile_diff_pow = tile_diff_mean * tile_diff_mean;
+				tdiv[c] = 2.0f * vv[c] / ((float)tile_size * 16.0f * tile_diff_pow);
+			}
+			float min_vdiv = ocl_min_f(ocl_min_f(vdiv[0], vdiv[1]), ocl_min_f(vdiv[2], vdiv[3]));
+			float min_tdiv = ocl_min_f(ocl_min_f(tdiv[0], tdiv[1]), ocl_min_f(tdiv[2], tdiv[3]));
+			float ep = ocl_min_f(4.0f * min_vdiv, 16.0f * min_tdiv);
+			fusion_rate[pic_start + pos] = 1.0f / (1.0f + ep * ep * ep * ep * ep * ep);
+		}
+	}
+}
+
+void
+cam3ad_ocl_kernel_defective_pixel_correction(
+    const uint16_t *input, const uint16_t *mean_down,
+    int w, int h, float black_level, float white_level,
+    float k, float sigma, int cfa, uint16_t *output,
+    size_t global_x, size_t global_y)
+{
+	if (input == NULL || mean_down == NULL || output == NULL || w < 8 || h < 8) return;
+	const float w_b = white_level - black_level;
+	const int w_2 = w >> 1;
+	const int h_2 = h >> 1;
+	const int w_8 = w >> 3;
+	const int h_8 = h >> 3;
+	if (w_8 <= 0 || h_8 <= 0) return;
+
+	/* Snapshot input when invoked in-place (defective_pixel_correction_ocl passes output == input)
+	 * so every work-item observes exact parallel GPU pre-mutation neighborhood pixels. */
+	uint16_t *snap = NULL;
+	const uint16_t *src = input;
+	if (output == input) {
+		size_t nbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
+		snap = (uint16_t *)malloc(nbytes);
+		if (snap != NULL) {
+			memcpy(snap, input, nbytes);
+			src = snap;
+		}
+	}
+
+	const int lim_x = (global_x > 0u && (int)global_x < w_2) ? (int)global_x : w_2;
+	const int lim_y = (global_y > 0u && (int)global_y < h_2) ? (int)global_y : h_2;
+
+	for (int dy = 0; dy < lim_y; dy++) {
+		int down_y = (int)((float)dy * 0.25f);
+		if (down_y >= h_8) down_y = h_8 - 1;
+		const int down_iy = ocl_extrapolate(down_y + (((dy % 4) >> 1) * 2 - 1), h_8);
+		for (int dx = 0; dx < lim_x; dx++) {
+			int down_x = (int)((float)dx * 0.25f);
+			if (down_x >= w_8) down_x = w_8 - 1;
+			const int down_ix = ocl_extrapolate(down_x + (((dx % 4) >> 1) * 2 - 1), w_8);
+
+			const uint16_t *m_cur = mean_down + ((size_t)down_y * (size_t)w_8 + (size_t)down_x) * 4u;
+			const uint16_t *m_gx  = mean_down + ((size_t)down_y * (size_t)w_8 + (size_t)down_ix) * 4u;
+			const uint16_t *m_gy  = mean_down + ((size_t)down_iy * (size_t)w_8 + (size_t)down_x) * 4u;
+
+			float array_mean[4];
+			float array_std[4];
+			int is_dpc = 0;
+			for (int c = 0; c < 4; c++) {
+				float am = (float)m_cur[c] * REC_MAX_F * w_b;
+				float astd = sqrtf(am / w_b * k + sigma) * w_b;
+				float gx = am - (float)m_gx[c] * REC_MAX_F * w_b;
+				float gy = am - (float)m_gy[c] * REC_MAX_F * w_b;
+				float grad = sqrtf(gx * gx + gy * gy);
+				array_mean[c] = am;
+				array_std[c] = astd;
+				is_dpc += (grad > 4.2f * astd * 0.25f) ? 1 : 0;
+			}
+
+			if (is_dpc < 3) {
+				for (int cy = 0; cy < 2; cy++) {
+					for (int cx = 0; cx < 2; cx++) {
+						const int color = ((cx + (cfa & 1)) & 1) + ((cy + (cfa >> 1)) & 1) * 2;
+						const int ix = dx * 2 + cx;
+						const int iy = dy * 2 + cy;
+						uint16_t in0, in1, in2, in3;
+						if (color == 1 || color == 2) {
+							const int x1  = ocl_extrapolate(ix + 1, w);
+							const int x_1 = ocl_extrapolate(ix - 1, w);
+							const int y1  = ocl_extrapolate(iy + 1, h);
+							const int y_1 = ocl_extrapolate(iy - 1, h);
+							in0 = src[(size_t)y_1 * (size_t)w + (size_t)x_1];
+							in1 = src[(size_t)y_1 * (size_t)w + (size_t)x1];
+							in2 = src[(size_t)y1  * (size_t)w + (size_t)x1];
+							in3 = src[(size_t)y1  * (size_t)w + (size_t)x_1];
+						} else {
+							const int x2  = ocl_extrapolate(ix + 2, w);
+							const int x_2 = ocl_extrapolate(ix - 2, w);
+							const int y2  = ocl_extrapolate(iy + 2, h);
+							const int y_2 = ocl_extrapolate(iy - 2, h);
+							in0 = src[(size_t)iy  * (size_t)w + (size_t)x_2];
+							in1 = src[(size_t)y_2 * (size_t)w + (size_t)ix];
+							in2 = src[(size_t)iy  * (size_t)w + (size_t)x2];
+							in3 = src[(size_t)y2  * (size_t)w + (size_t)ix];
+						}
+						const uint16_t in_max = ocl_max_u16(ocl_max_u16(in0, in1), ocl_max_u16(in2, in3));
+						const uint16_t cur = src[(size_t)iy * (size_t)w + (size_t)ix];
+						const int ch = cx + cy * 2;
+						if ((float)cur > ((float)in_max + 6.0f * array_std[ch]) ||
+						    (array_mean[ch] < w_b * 0.016f &&
+						     (float)cur > array_mean[ch] + black_level + 3.5f * array_std[ch])) {
+							const uint16_t in_min = ocl_min_u16(ocl_min_u16(in0, in1), ocl_min_u16(in2, in3));
+							const uint16_t in_avg = (uint16_t)(((uint32_t)in0 + (uint32_t)in1 + (uint32_t)in2 + (uint32_t)in3
+							    - (uint32_t)in_max - (uint32_t)in_min + 1u) >> 1);
+							output[(size_t)iy * (size_t)w + (size_t)ix] = in_avg;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	free(snap);
+}
+
+/* Include all 27 remaining RawHDR / BrightHDR / Deghost / Demosaic / ToneMap / Pyramid / BRISK kernels */
+#include "cam3ad_stock_opencl_hdr_kernels.inc"
+
+/* =========================================================================
+ * 2. OpenCL 2.0 SVM Runtime Object Model (56 Symbols for load_libopencl)
+ * ========================================================================= */
+
+typedef int32_t  cl_int;
+typedef uint32_t cl_uint;
+typedef uint64_t cl_ulong;
+typedef uint32_t cl_bool;
+typedef cl_ulong cl_bitfield;
+typedef cl_bitfield cl_device_type;
+typedef cl_bitfield cl_mem_flags;
+typedef cl_bitfield cl_svm_mem_flags;
+typedef cl_bitfield cl_map_flags;
+typedef cl_bitfield cl_command_queue_properties;
+typedef intptr_t cl_context_properties;
+typedef intptr_t cl_device_partition_property;
+
+typedef void *cl_platform_id;
+typedef void *cl_device_id;
+typedef void *cl_context;
+typedef void *cl_command_queue;
+typedef void *cl_mem;
+typedef void *cl_program;
+typedef void *cl_kernel;
+typedef void *cl_event;
+
+struct ocl_platform_s { uint32_t magic; };
+struct ocl_device_s   { uint32_t magic; int refcnt; };
+
+static struct ocl_platform_s g_ocl_platform = { 0x4f434c50u }; /* "OCLP" */
+static struct ocl_device_s   g_ocl_device   = { 0x4f434c44u, 1 }; /* "OCLD" */
+
+#define OCL_CTX_MAGIC  0x4f434c43u
+#define OCL_QUE_MAGIC  0x4f434c51u
+#define OCL_MEM_MAGIC  0x4f434c4du
+#define OCL_PRG_MAGIC  0x4f434c52u
+#define OCL_KRN_MAGIC  0x4f434c4bu
+#define OCL_MAX_ARGS   16
+#define OCL_MAX_MEMS   256
+
+struct ocl_context_s {
+	uint32_t magic;
+	int      refcnt;
+};
+
+struct ocl_queue_s {
+	uint32_t   magic;
+	int        refcnt;
+	cl_context ctx;
+};
+
+struct ocl_mem_s {
+	uint32_t magic;
+	int      refcnt;
+	uint8_t *data;
+	size_t   size;
+	bool     owns_data;
+	void   (*dtor_cb)(cl_mem, void *);
+	void    *dtor_user;
+};
+
+struct ocl_program_s {
+	uint32_t magic;
+	int      refcnt;
+	char    *source;
+	size_t   source_len;
+	char     binary_tag[128];
+};
+
+typedef enum {
+	OCL_K_UNKNOWN = 0,
+	OCL_K_CAL_MEAN_DOWN,
+	OCL_K_CAL_TILE_VAR,
+	OCL_K_CAL_ALT_MEAN_DOWN,
+	OCL_K_TEMPORAL_TILE_FUSION_RATE,
+	OCL_K_DEFECTIVE_PIXEL_CORRECTION,
+	OCL_K_BILATERAL_FILTER,
+	OCL_K_CAL_GHOST_MASK,
+	OCL_K_CAL_INIT_SURROUND_MERGE_WEIGHT,
+	OCL_K_CAL_MAX_GRAY,
+	OCL_K_CAL_MISMATCH_MASK,
+	OCL_K_DEMOSAIC_G_LED,
+	OCL_K_DEMOSAIC_RB_S0,
+	OCL_K_DEMOSAIC_RB_S1,
+	OCL_K_GAUSS_BLUR_5_LANDSCAPE,
+	OCL_K_GAUSS_BLUR_5_PORTRAIT,
+	OCL_K_GAUSS_DOWN_5,
+	OCL_K_GAUSS_DOWN_5_F32,
+	OCL_K_GEN_MERGE_INPUTS,
+	OCL_K_GHOST_FIX,
+	OCL_K_H_TRANSFORM,
+	OCL_K_HDR_MERGE,
+	OCL_K_KNN_MATCH_SINGLE,
+	OCL_K_LOW_DEGHOST_MERGE,
+	OCL_K_MEAN_BLUR_5_LANDSCAPE,
+	OCL_K_MEAN_BLUR_5_PORTRAIT,
+	OCL_K_MERGE_LAPLACE,
+	OCL_K_MERGE_LAPLACE_U16,
+	OCL_K_RAW_TO_WB,
+	OCL_K_TM_RATIO,
+	OCL_K_TONE_MAP_RAW_PREPROCESS,
+	OCL_K_TONE_MAP_RAW_PREPROCESS_U16,
+	OCL_K_TRI_INTERPOLATED,
+} ocl_kernel_kind_t;
+
+struct ocl_arg_slot {
+	bool    is_set;
+	bool    is_svm;
+	bool    is_local;
+	size_t  size;
+	void   *svm_ptr;
+	uint8_t bytes[64];
+};
+
+struct ocl_kernel_s {
+	uint32_t            magic;
+	int                 refcnt;
+	ocl_kernel_kind_t   kind;
+	char                name[64];
+	struct ocl_arg_slot args[OCL_MAX_ARGS];
+};
+
+#define OCL_MAX_SVMS 1024
+
+struct ocl_svm_rec {
+	void  *ptr;
+	size_t size;
+};
+
+static pthread_mutex_t g_ocl_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct ocl_mem_s *g_ocl_mems[OCL_MAX_MEMS];
+static struct ocl_svm_rec g_ocl_svms[OCL_MAX_SVMS];
+static uint64_t g_ocl_mem_limit_bytes = 0ULL;
+static cam3ad_stock_opencl_stats_t g_ocl_stats;
+
+static bool
+ocl_mem_budget_try_reserve_locked(size_t add_bytes, bool is_svm)
+{
+	uint64_t total_live = g_ocl_stats.svm_live_bytes + g_ocl_stats.buf_live_bytes;
+	if (g_ocl_mem_limit_bytes > 0ULL &&
+	    (add_bytes > g_ocl_mem_limit_bytes || total_live + (uint64_t)add_bytes > g_ocl_mem_limit_bytes)) {
+		g_ocl_stats.mem_rejects_oom++;
+		return false;
+	}
+	if (is_svm) {
+		g_ocl_stats.svm_live_bytes += (uint64_t)add_bytes;
+		if (g_ocl_stats.svm_live_bytes > g_ocl_stats.svm_peak_bytes) {
+			g_ocl_stats.svm_peak_bytes = g_ocl_stats.svm_live_bytes;
+		}
+	} else {
+		g_ocl_stats.buf_live_bytes += (uint64_t)add_bytes;
+		if (g_ocl_stats.buf_live_bytes > g_ocl_stats.buf_peak_bytes) {
+			g_ocl_stats.buf_peak_bytes = g_ocl_stats.buf_live_bytes;
+		}
+	}
+	return true;
+}
+
+static void
+ocl_mem_budget_release_locked(size_t sub_bytes, bool is_svm)
+{
+	if (is_svm) {
+		g_ocl_stats.svm_live_bytes = (g_ocl_stats.svm_live_bytes >= (uint64_t)sub_bytes)
+		    ? (g_ocl_stats.svm_live_bytes - (uint64_t)sub_bytes) : 0ULL;
+	} else {
+		g_ocl_stats.buf_live_bytes = (g_ocl_stats.buf_live_bytes >= (uint64_t)sub_bytes)
+		    ? (g_ocl_stats.buf_live_bytes - (uint64_t)sub_bytes) : 0ULL;
+	}
+}
+
+static void
+ocl_mem_track_add(struct ocl_mem_s *m)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	for (int i = 0; i < OCL_MAX_MEMS; i++) {
+		if (g_ocl_mems[i] == NULL) {
+			g_ocl_mems[i] = m;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+}
+
+static void
+ocl_mem_track_del(struct ocl_mem_s *m)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	for (int i = 0; i < OCL_MAX_MEMS; i++) {
+		if (g_ocl_mems[i] == m) {
+			g_ocl_mems[i] = NULL;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+}
+
+static void *
+ocl_arg_unwrap_ptr(const struct ocl_arg_slot *a)
+{
+	if (a == NULL || !a->is_set) return NULL;
+	if (a->is_svm) return a->svm_ptr;
+	if (a->size != sizeof(void *)) return NULL;
+	void *raw = NULL;
+	memcpy(&raw, a->bytes, sizeof(void *));
+	if (raw == NULL) return NULL;
+	/* Safely check if raw is a tracked cl_mem handle without dereferencing arbitrary pointers */
+	pthread_mutex_lock(&g_ocl_mtx);
+	for (int i = 0; i < OCL_MAX_MEMS; i++) {
+		if ((void *)g_ocl_mems[i] == raw) {
+			void *dp = g_ocl_mems[i]->data;
+			pthread_mutex_unlock(&g_ocl_mtx);
+			return dp;
+		}
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+	return raw;
+}
+
+static int
+ocl_arg_i32(const struct ocl_arg_slot *a)
+{
+	int32_t v = 0;
+	if (a != NULL && a->is_set && a->size >= sizeof(int32_t)) {
+		memcpy(&v, a->bytes, sizeof(int32_t));
+	}
+	return (int)v;
+}
+
+static float
+ocl_arg_f32(const struct ocl_arg_slot *a)
+{
+	float v = 0.0f;
+	if (a != NULL && a->is_set && a->size >= sizeof(float)) {
+		memcpy(&v, a->bytes, sizeof(float));
+	}
+	return v;
+}
+
+static cl_int
+ocl_copy_str_info(const char *s, size_t param_value_size, void *param_value, size_t *param_value_size_ret)
+{
+	size_t need = strlen(s) + 1u;
+	if (param_value_size_ret != NULL) *param_value_size_ret = need;
+	if (param_value != NULL) {
+		if (param_value_size < need) return CAM3AD_CL_INVALID_VALUE;
+		memcpy(param_value, s, need);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+ocl_copy_val_info(const void *src, size_t sz, size_t param_value_size, void *param_value, size_t *param_value_size_ret)
+{
+	if (param_value_size_ret != NULL) *param_value_size_ret = sz;
+	if (param_value != NULL) {
+		if (param_value_size < sz) return CAM3AD_CL_INVALID_VALUE;
+		memcpy(param_value, src, sz);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+/* ---- Platform & Device APIs ---- */
+static cl_int
+shim_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *platforms, cl_uint *num_platforms)
+{
+	if (num_platforms != NULL) *num_platforms = 1u;
+	if (platforms != NULL && num_entries >= 1u) {
+		platforms[0] = &g_ocl_platform;
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetPlatformInfo(cl_platform_id platform, cl_uint param_name,
+                       size_t param_value_size, void *param_value, size_t *param_value_size_ret)
+{
+	(void)platform;
+	switch (param_name) {
+	case CAM3AD_CL_PLATFORM_PROFILE:    return ocl_copy_str_info("FULL_PROFILE", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_PLATFORM_VERSION:    return ocl_copy_str_info("OpenCL 2.0 Redwood-M3", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_PLATFORM_NAME:       return ocl_copy_str_info("Redwood-M3-OpenCL-Shim", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_PLATFORM_VENDOR:     return ocl_copy_str_info("Qualcomm-Compatible", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_PLATFORM_EXTENSIONS: return ocl_copy_str_info("cl_khr_fp16", param_value_size, param_value, param_value_size_ret);
+	default:                            return ocl_copy_str_info("", param_value_size, param_value, param_value_size_ret);
+	}
+}
+
+static cl_int
+shim_clGetDeviceIDs(cl_platform_id platform, cl_device_type device_type,
+                    cl_uint num_entries, cl_device_id *devices, cl_uint *num_devices)
+{
+	(void)platform;
+	(void)device_type;
+	if (num_devices != NULL) *num_devices = 1u;
+	if (devices != NULL && num_entries >= 1u) {
+		devices[0] = &g_ocl_device;
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetDeviceInfo(cl_device_id device, cl_uint param_name,
+                     size_t param_value_size, void *param_value, size_t *param_value_size_ret)
+{
+	(void)device;
+	switch (param_name) {
+	case CAM3AD_CL_DEVICE_NAME:       return ocl_copy_str_info("Redwood-Oryon-NEON", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DEVICE_VENDOR:     return ocl_copy_str_info("QUALCOMM", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DRIVER_VERSION:    return ocl_copy_str_info("Redwood-1.0", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DEVICE_VERSION:    return ocl_copy_str_info("OpenCL 2.0 Adreno-Shim", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DEVICE_OPENCL_C_VERSION:
+		return ocl_copy_str_info("OpenCL C 2.0", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DEVICE_PROFILE:    return ocl_copy_str_info("FULL_PROFILE", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DEVICE_EXTENSIONS: return ocl_copy_str_info("cl_khr_fp16", param_value_size, param_value, param_value_size_ret);
+	case CAM3AD_CL_DEVICE_SVM_CAPABILITIES: {
+		cl_bitfield caps = CAM3AD_CL_DEVICE_SVM_COARSE_GRAIN_BUFFER | CAM3AD_CL_DEVICE_SVM_FINE_GRAIN_BUFFER;
+		return ocl_copy_val_info(&caps, sizeof(caps), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_COMPUTE_UNITS: {
+		cl_uint v = 8u;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS: {
+		cl_uint v = 3u;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_WORK_GROUP_SIZE: {
+		size_t v = 1024u;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_WORK_ITEM_SIZES: {
+		size_t v[3] = { 1024u, 1024u, 64u };
+		return ocl_copy_val_info(v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_CLOCK_FREQUENCY: {
+		cl_uint v = 1100u;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_GLOBAL_MEM_SIZE: {
+		cl_ulong v = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_MEM_ALLOC_SIZE: {
+		cl_ulong v = 512ULL * 1024ULL * 1024ULL;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_LOCAL_MEM_SIZE: {
+		cl_ulong v = 32768ULL;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	case CAM3AD_CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE: {
+		cl_ulong v = 65536ULL;
+		return ocl_copy_val_info(&v, sizeof(v), param_value_size, param_value, param_value_size_ret);
+	}
+	default: {
+		cl_ulong zero = 0ULL;
+		size_t sz = (param_value_size > 0u && param_value_size <= sizeof(zero)) ? param_value_size : sizeof(cl_uint);
+		if (param_value_size_ret != NULL) *param_value_size_ret = sz;
+		if (param_value != NULL && param_value_size >= sz) memset(param_value, 0, sz);
+		return CAM3AD_CL_SUCCESS;
+	}
+	}
+}
+
+static cl_int
+shim_clCreateSubDevices(cl_device_id in_dev, const cl_device_partition_property *props,
+                        cl_uint num_devices, cl_device_id *out_devices, cl_uint *num_devices_ret)
+{
+	(void)in_dev; (void)props;
+	if (num_devices_ret != NULL) *num_devices_ret = 1u;
+	if (out_devices != NULL && num_devices >= 1u) out_devices[0] = &g_ocl_device;
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int shim_clRetainDevice(cl_device_id dev) { (void)dev; return CAM3AD_CL_SUCCESS; }
+static cl_int shim_clReleaseDevice(cl_device_id dev) { (void)dev; return CAM3AD_CL_SUCCESS; }
+
+/* ---- Context & Command Queue APIs ---- */
+static cl_context
+shim_clCreateContext(const cl_context_properties *props, cl_uint num_devices, const cl_device_id *devices,
+                     void (*pfn_notify)(const char *, const void *, size_t, void *), void *user_data, cl_int *err_ret)
+{
+	(void)props; (void)num_devices; (void)devices; (void)pfn_notify; (void)user_data;
+	struct ocl_context_s *c = (struct ocl_context_s *)calloc(1, sizeof(*c));
+	if (c == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	c->magic = OCL_CTX_MAGIC;
+	c->refcnt = 1;
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return c;
+}
+
+static cl_context
+shim_clCreateContextFromType(const cl_context_properties *props, cl_device_type dev_type,
+                             void (*pfn_notify)(const char *, const void *, size_t, void *), void *user_data, cl_int *err_ret)
+{
+	(void)dev_type;
+	return shim_clCreateContext(props, 1u, NULL, pfn_notify, user_data, err_ret);
+}
+
+static cl_int
+shim_clRetainContext(cl_context vctx)
+{
+	struct ocl_context_s *ctx = (struct ocl_context_s *)vctx;
+	if (ctx == NULL || ctx->magic != OCL_CTX_MAGIC) return CAM3AD_CL_INVALID_CONTEXT;
+	__atomic_add_fetch(&ctx->refcnt, 1, __ATOMIC_RELAXED);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clReleaseContext(cl_context vctx)
+{
+	struct ocl_context_s *ctx = (struct ocl_context_s *)vctx;
+	if (ctx == NULL || ctx->magic != OCL_CTX_MAGIC) return CAM3AD_CL_INVALID_CONTEXT;
+	if (__atomic_sub_fetch(&ctx->refcnt, 1, __ATOMIC_ACQ_REL) <= 0) {
+		ctx->magic = 0u;
+		free(ctx);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetContextInfo(cl_context vctx, cl_uint param_name, size_t param_value_size, void *param_value, size_t *ret)
+{
+	struct ocl_context_s *ctx = (struct ocl_context_s *)vctx;
+	if (ctx == NULL || ctx->magic != OCL_CTX_MAGIC) return CAM3AD_CL_INVALID_CONTEXT;
+	if (param_name == 0x1081u /* CL_CONTEXT_DEVICES */) {
+		cl_device_id dev = &g_ocl_device;
+		return ocl_copy_val_info(&dev, sizeof(dev), param_value_size, param_value, ret);
+	}
+	cl_uint one = 1u;
+	return ocl_copy_val_info(&one, sizeof(one), param_value_size, param_value, ret);
+}
+
+static cl_command_queue
+shim_clCreateCommandQueue(cl_context vctx, cl_device_id dev, cl_command_queue_properties props, cl_int *err_ret)
+{
+	(void)dev; (void)props;
+	struct ocl_context_s *ctx = (struct ocl_context_s *)vctx;
+	if (ctx == NULL || ctx->magic != OCL_CTX_MAGIC) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_CONTEXT;
+		return NULL;
+	}
+	struct ocl_queue_s *q = (struct ocl_queue_s *)calloc(1, sizeof(*q));
+	if (q == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	q->magic = OCL_QUE_MAGIC;
+	q->refcnt = 1;
+	q->ctx = vctx;
+	shim_clRetainContext(vctx);
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return q;
+}
+
+static cl_int
+shim_clRetainCommandQueue(cl_command_queue vq)
+{
+	struct ocl_queue_s *q = (struct ocl_queue_s *)vq;
+	if (q == NULL || q->magic != OCL_QUE_MAGIC) return CAM3AD_CL_INVALID_COMMAND_QUEUE;
+	__atomic_add_fetch(&q->refcnt, 1, __ATOMIC_RELAXED);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clReleaseCommandQueue(cl_command_queue vq)
+{
+	struct ocl_queue_s *q = (struct ocl_queue_s *)vq;
+	if (q == NULL || q->magic != OCL_QUE_MAGIC) return CAM3AD_CL_INVALID_COMMAND_QUEUE;
+	if (__atomic_sub_fetch(&q->refcnt, 1, __ATOMIC_ACQ_REL) <= 0) {
+		cl_context ctx = q->ctx;
+		q->magic = 0u;
+		free(q);
+		if (ctx != NULL) shim_clReleaseContext(ctx);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetCommandQueueInfo(cl_command_queue vq, cl_uint param_name, size_t sz, void *val, size_t *ret)
+{
+	struct ocl_queue_s *q = (struct ocl_queue_s *)vq;
+	if (q == NULL || q->magic != OCL_QUE_MAGIC) return CAM3AD_CL_INVALID_COMMAND_QUEUE;
+	if (param_name == 0x1090u /* CL_QUEUE_CONTEXT */) {
+		return ocl_copy_val_info(&q->ctx, sizeof(q->ctx), sz, val, ret);
+	}
+	if (param_name == 0x1091u /* CL_QUEUE_DEVICE */) {
+		cl_device_id dev = &g_ocl_device;
+		return ocl_copy_val_info(&dev, sizeof(dev), sz, val, ret);
+	}
+	cl_ulong zero = 0ULL;
+	return ocl_copy_val_info(&zero, sizeof(cl_uint), sz, val, ret);
+}
+
+static cl_int shim_clFlush(cl_command_queue q) { (void)q; return CAM3AD_CL_SUCCESS; }
+static cl_int shim_clFinish(cl_command_queue q) { (void)q; return CAM3AD_CL_SUCCESS; }
+
+/* ---- Memory Object & Buffer / Image APIs ---- */
+static cl_mem
+shim_clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void *host_ptr, cl_int *err_ret)
+{
+	(void)ctx;
+	if (size == 0u) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_VALUE;
+		return NULL;
+	}
+	struct ocl_mem_s *m = (struct ocl_mem_s *)calloc(1, sizeof(*m));
+	if (m == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	m->magic = OCL_MEM_MAGIC;
+	m->refcnt = 1;
+	m->size = size;
+	if ((flags & CAM3AD_CL_MEM_USE_HOST_PTR) != 0u && host_ptr != NULL) {
+		m->data = (uint8_t *)host_ptr;
+		m->owns_data = false;
+	} else {
+		pthread_mutex_lock(&g_ocl_mtx);
+		bool ok_cap = ocl_mem_budget_try_reserve_locked(size, false);
+		pthread_mutex_unlock(&g_ocl_mtx);
+		if (!ok_cap) {
+			free(m);
+			if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+			return NULL;
+		}
+		void *buf = NULL;
+		if (posix_memalign(&buf, 64u, size) != 0 || buf == NULL) {
+			pthread_mutex_lock(&g_ocl_mtx);
+			ocl_mem_budget_release_locked(size, false);
+			pthread_mutex_unlock(&g_ocl_mtx);
+			free(m);
+			if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+			return NULL;
+		}
+		if ((flags & CAM3AD_CL_MEM_COPY_HOST_PTR) != 0u && host_ptr != NULL) {
+			memcpy(buf, host_ptr, size);
+		} else {
+			memset(buf, 0, size);
+		}
+		m->data = (uint8_t *)buf;
+		m->owns_data = true;
+	}
+	ocl_mem_track_add(m);
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return m;
+}
+
+struct ocl_buffer_region { size_t origin; size_t size; };
+
+static cl_mem
+shim_clCreateSubBuffer(cl_mem vbuf, cl_mem_flags flags, cl_uint create_type, const void *create_info, cl_int *err_ret)
+{
+	(void)flags; (void)create_type;
+	struct ocl_mem_s *buf = (struct ocl_mem_s *)vbuf;
+	if (buf == NULL || buf->magic != OCL_MEM_MAGIC || create_info == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_MEM_OBJECT;
+		return NULL;
+	}
+	const struct ocl_buffer_region *reg = (const struct ocl_buffer_region *)create_info;
+	if (reg->origin + reg->size > buf->size) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_VALUE;
+		return NULL;
+	}
+	struct ocl_mem_s *m = (struct ocl_mem_s *)calloc(1, sizeof(*m));
+	if (m == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	m->magic = OCL_MEM_MAGIC;
+	m->refcnt = 1;
+	m->data = buf->data + reg->origin;
+	m->size = reg->size;
+	m->owns_data = false;
+	ocl_mem_track_add(m);
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return m;
+}
+
+struct ocl_image_desc {
+	cl_uint type;
+	size_t  width, height, depth, array_size, row_pitch, slice_pitch;
+};
+
+static cl_mem
+shim_clCreateImage(cl_context ctx, cl_mem_flags flags, const void *img_fmt, const void *img_desc,
+                   void *host_ptr, cl_int *err_ret)
+{
+	(void)img_fmt;
+	const struct ocl_image_desc *d = (const struct ocl_image_desc *)img_desc;
+	size_t w = (d != NULL && d->width > 0u) ? d->width : 1u;
+	size_t h = (d != NULL && d->height > 0u) ? d->height : 1u;
+	size_t row = (d != NULL && d->row_pitch > 0u) ? d->row_pitch : (w * 16u);
+	return shim_clCreateBuffer(ctx, flags, row * h, host_ptr, err_ret);
+}
+
+static cl_int
+shim_clRetainMemObject(cl_mem vm)
+{
+	struct ocl_mem_s *m = (struct ocl_mem_s *)vm;
+	if (m == NULL || m->magic != OCL_MEM_MAGIC) return CAM3AD_CL_INVALID_MEM_OBJECT;
+	__atomic_add_fetch(&m->refcnt, 1, __ATOMIC_RELAXED);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clReleaseMemObject(cl_mem vm)
+{
+	struct ocl_mem_s *m = (struct ocl_mem_s *)vm;
+	if (m == NULL || m->magic != OCL_MEM_MAGIC) return CAM3AD_CL_INVALID_MEM_OBJECT;
+	if (__atomic_sub_fetch(&m->refcnt, 1, __ATOMIC_ACQ_REL) <= 0) {
+		if (m->dtor_cb != NULL) {
+			m->dtor_cb(vm, m->dtor_user);
+		}
+		ocl_mem_track_del(m);
+		if (m->owns_data) {
+			pthread_mutex_lock(&g_ocl_mtx);
+			ocl_mem_budget_release_locked(m->size, false);
+			pthread_mutex_unlock(&g_ocl_mtx);
+			free(m->data);
+		}
+		m->magic = 0u;
+		free(m);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetSupportedImageFormats(cl_context ctx, cl_mem_flags flags, cl_uint img_type,
+                                cl_uint num_entries, void *image_formats, cl_uint *num_ret)
+{
+	(void)ctx; (void)flags; (void)img_type; (void)num_entries; (void)image_formats;
+	if (num_ret != NULL) *num_ret = 0u;
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetMemObjectInfo(cl_mem vm, cl_uint param_name, size_t sz, void *val, size_t *ret)
+{
+	struct ocl_mem_s *m = (struct ocl_mem_s *)vm;
+	if (m == NULL || m->magic != OCL_MEM_MAGIC) return CAM3AD_CL_INVALID_MEM_OBJECT;
+	if (param_name == 0x1102u /* CL_MEM_SIZE */) {
+		return ocl_copy_val_info(&m->size, sizeof(m->size), sz, val, ret);
+	}
+	if (param_name == 0x1103u /* CL_MEM_HOST_PTR */) {
+		return ocl_copy_val_info(&m->data, sizeof(m->data), sz, val, ret);
+	}
+	cl_ulong zero = 0ULL;
+	return ocl_copy_val_info(&zero, sizeof(cl_uint), sz, val, ret);
+}
+
+static cl_int
+shim_clGetImageInfo(cl_mem vm, cl_uint param_name, size_t sz, void *val, size_t *ret)
+{
+	(void)param_name;
+	struct ocl_mem_s *m = (struct ocl_mem_s *)vm;
+	if (m == NULL || m->magic != OCL_MEM_MAGIC) return CAM3AD_CL_INVALID_MEM_OBJECT;
+	size_t zero = 0u;
+	return ocl_copy_val_info(&zero, sizeof(zero), sz, val, ret);
+}
+
+static cl_int
+shim_clSetMemObjectDestructorCallback(cl_mem vm, void (*cb)(cl_mem, void *), void *user_data)
+{
+	struct ocl_mem_s *m = (struct ocl_mem_s *)vm;
+	if (m == NULL || m->magic != OCL_MEM_MAGIC) return CAM3AD_CL_INVALID_MEM_OBJECT;
+	m->dtor_cb = cb;
+	m->dtor_user = user_data;
+	return CAM3AD_CL_SUCCESS;
+}
+
+/* ---- Buffer / Image Transfer & Mapping APIs ---- */
+static cl_int
+shim_clEnqueueReadBuffer(cl_command_queue q, cl_mem vbuf, cl_bool blocking, size_t offset,
+                         size_t size, void *ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)blocking; (void)nwait; (void)wait;
+	struct ocl_mem_s *buf = (struct ocl_mem_s *)vbuf;
+	if (ev != NULL) *ev = NULL;
+	if (buf == NULL || buf->magic != OCL_MEM_MAGIC || ptr == NULL || offset + size > buf->size) {
+		return CAM3AD_CL_INVALID_VALUE;
+	}
+	memcpy(ptr, buf->data + offset, size);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueWriteBuffer(cl_command_queue q, cl_mem vbuf, cl_bool blocking, size_t offset,
+                          size_t size, const void *ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)blocking; (void)nwait; (void)wait;
+	struct ocl_mem_s *buf = (struct ocl_mem_s *)vbuf;
+	if (ev != NULL) *ev = NULL;
+	if (buf == NULL || buf->magic != OCL_MEM_MAGIC || ptr == NULL || offset + size > buf->size) {
+		return CAM3AD_CL_INVALID_VALUE;
+	}
+	memcpy(buf->data + offset, ptr, size);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueCopyBuffer(cl_command_queue q, cl_mem vsrc, cl_mem vdst, size_t src_off, size_t dst_off,
+                         size_t size, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)nwait; (void)wait;
+	struct ocl_mem_s *src = (struct ocl_mem_s *)vsrc;
+	struct ocl_mem_s *dst = (struct ocl_mem_s *)vdst;
+	if (ev != NULL) *ev = NULL;
+	if (src == NULL || dst == NULL || src->magic != OCL_MEM_MAGIC || dst->magic != OCL_MEM_MAGIC ||
+	    src_off + size > src->size || dst_off + size > dst->size) {
+		return CAM3AD_CL_INVALID_VALUE;
+	}
+	memmove(dst->data + dst_off, src->data + src_off, size);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueReadBufferRect(cl_command_queue q, cl_mem vbuf, cl_bool blocking,
+                             const size_t *buf_orig, const size_t *host_orig, const size_t *region,
+                             size_t buf_row_pitch, size_t buf_slice_pitch,
+                             size_t host_row_pitch, size_t host_slice_pitch,
+                             void *ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)blocking; (void)nwait; (void)wait;
+	struct ocl_mem_s *buf = (struct ocl_mem_s *)vbuf;
+	if (ev != NULL) *ev = NULL;
+	if (buf == NULL || buf->magic != OCL_MEM_MAGIC || ptr == NULL ||
+	    buf_orig == NULL || host_orig == NULL || region == NULL) {
+		return CAM3AD_CL_INVALID_VALUE;
+	}
+	size_t brp = buf_row_pitch ? buf_row_pitch : region[0];
+	size_t bsp = buf_slice_pitch ? buf_slice_pitch : (brp * region[1]);
+	size_t hrp = host_row_pitch ? host_row_pitch : region[0];
+	size_t hsp = host_slice_pitch ? host_slice_pitch : (hrp * region[1]);
+	uint8_t *dst = (uint8_t *)ptr;
+	for (size_t z = 0; z < region[2]; z++) {
+		for (size_t y = 0; y < region[1]; y++) {
+			size_t bo = (buf_orig[2] + z) * bsp + (buf_orig[1] + y) * brp + buf_orig[0];
+			size_t ho = (host_orig[2] + z) * hsp + (host_orig[1] + y) * hrp + host_orig[0];
+			if (bo + region[0] > buf->size) return CAM3AD_CL_INVALID_VALUE;
+			memcpy(dst + ho, buf->data + bo, region[0]);
+		}
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueWriteBufferRect(cl_command_queue q, cl_mem vbuf, cl_bool blocking,
+                              const size_t *buf_orig, const size_t *host_orig, const size_t *region,
+                              size_t buf_row_pitch, size_t buf_slice_pitch,
+                              size_t host_row_pitch, size_t host_slice_pitch,
+                              const void *ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)blocking; (void)nwait; (void)wait;
+	struct ocl_mem_s *buf = (struct ocl_mem_s *)vbuf;
+	if (ev != NULL) *ev = NULL;
+	if (buf == NULL || buf->magic != OCL_MEM_MAGIC || ptr == NULL ||
+	    buf_orig == NULL || host_orig == NULL || region == NULL) {
+		return CAM3AD_CL_INVALID_VALUE;
+	}
+	size_t brp = buf_row_pitch ? buf_row_pitch : region[0];
+	size_t bsp = buf_slice_pitch ? buf_slice_pitch : (brp * region[1]);
+	size_t hrp = host_row_pitch ? host_row_pitch : region[0];
+	size_t hsp = host_slice_pitch ? host_slice_pitch : (hrp * region[1]);
+	const uint8_t *src = (const uint8_t *)ptr;
+	for (size_t z = 0; z < region[2]; z++) {
+		for (size_t y = 0; y < region[1]; y++) {
+			size_t bo = (buf_orig[2] + z) * bsp + (buf_orig[1] + y) * brp + buf_orig[0];
+			size_t ho = (host_orig[2] + z) * hsp + (host_orig[1] + y) * hrp + host_orig[0];
+			if (bo + region[0] > buf->size) return CAM3AD_CL_INVALID_VALUE;
+			memcpy(buf->data + bo, src + ho, region[0]);
+		}
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueReadImage(cl_command_queue q, cl_mem img, cl_bool blocking,
+                        const size_t *origin, const size_t *region, size_t rp, size_t sp,
+                        void *ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)img; (void)blocking; (void)origin; (void)region;
+	(void)rp; (void)sp; (void)ptr; (void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueWriteImage(cl_command_queue q, cl_mem img, cl_bool blocking,
+                         const size_t *origin, const size_t *region, size_t rp, size_t sp,
+                         const void *ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)img; (void)blocking; (void)origin; (void)region;
+	(void)rp; (void)sp; (void)ptr; (void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	return CAM3AD_CL_SUCCESS;
+}
+
+static void *
+shim_clEnqueueMapBuffer(cl_command_queue q, cl_mem vbuf, cl_bool blocking, cl_map_flags flags,
+                        size_t offset, size_t size, cl_uint nwait, const cl_event *wait, cl_event *ev, cl_int *err_ret)
+{
+	(void)q; (void)blocking; (void)flags; (void)nwait; (void)wait;
+	struct ocl_mem_s *buf = (struct ocl_mem_s *)vbuf;
+	if (ev != NULL) *ev = NULL;
+	if (buf == NULL || buf->magic != OCL_MEM_MAGIC || offset + size > buf->size) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_VALUE;
+		return NULL;
+	}
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return buf->data + offset;
+}
+
+static void *
+shim_clEnqueueMapImage(cl_command_queue q, cl_mem vimg, cl_bool blocking, cl_map_flags flags,
+                       const size_t *origin, const size_t *region, size_t *rp, size_t *sp,
+                       cl_uint nwait, const cl_event *wait, cl_event *ev, cl_int *err_ret)
+{
+	(void)q; (void)blocking; (void)flags; (void)origin; (void)region; (void)nwait; (void)wait;
+	struct ocl_mem_s *img = (struct ocl_mem_s *)vimg;
+	if (ev != NULL) *ev = NULL;
+	if (img == NULL || img->magic != OCL_MEM_MAGIC) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_MEM_OBJECT;
+		return NULL;
+	}
+	if (rp != NULL) *rp = 0u;
+	if (sp != NULL) *sp = 0u;
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return img->data;
+}
+
+static cl_int
+shim_clEnqueueUnmapMemObject(cl_command_queue q, cl_mem m, void *mapped,
+                             cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)m; (void)mapped; (void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	return CAM3AD_CL_SUCCESS;
+}
+
+/* ---- OpenCL 2.0 Fine-Grain SVM APIs ---- */
+static void *
+shim_clSVMAlloc(cl_context ctx, cl_svm_mem_flags flags, size_t size, cl_uint alignment)
+{
+	(void)ctx; (void)flags;
+	size_t align = (alignment >= 64u) ? (size_t)alignment : 64u;
+	if ((align & (align - 1u)) != 0u) align = 64u;
+	size_t alloc_sz = size ? size : 64u;
+	pthread_mutex_lock(&g_ocl_mtx);
+	bool ok_cap = ocl_mem_budget_try_reserve_locked(alloc_sz, true);
+	pthread_mutex_unlock(&g_ocl_mtx);
+	if (!ok_cap) {
+		return NULL;
+	}
+	void *p = NULL;
+	if (posix_memalign(&p, align, alloc_sz) != 0 || p == NULL) {
+		pthread_mutex_lock(&g_ocl_mtx);
+		ocl_mem_budget_release_locked(alloc_sz, true);
+		pthread_mutex_unlock(&g_ocl_mtx);
+		return NULL;
+	}
+	pthread_mutex_lock(&g_ocl_mtx);
+	for (int i = 0; i < OCL_MAX_SVMS; i++) {
+		if (g_ocl_svms[i].ptr == NULL) {
+			g_ocl_svms[i].ptr = p;
+			g_ocl_svms[i].size = alloc_sz;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_ocl_mtx);
+	__atomic_add_fetch(&g_ocl_stats.svm_allocs, 1u, __ATOMIC_RELAXED);
+	return p;
+}
+
+static void
+shim_clSVMFree(cl_context ctx, void *svm_pointer)
+{
+	(void)ctx;
+	if (svm_pointer != NULL) {
+		pthread_mutex_lock(&g_ocl_mtx);
+		for (int i = 0; i < OCL_MAX_SVMS; i++) {
+			if (g_ocl_svms[i].ptr == svm_pointer) {
+				ocl_mem_budget_release_locked(g_ocl_svms[i].size, true);
+				g_ocl_svms[i].ptr = NULL;
+				g_ocl_svms[i].size = 0u;
+				break;
+			}
+		}
+		pthread_mutex_unlock(&g_ocl_mtx);
+		free(svm_pointer);
+		__atomic_add_fetch(&g_ocl_stats.svm_frees, 1u, __ATOMIC_RELAXED);
+	}
+}
+
+static cl_int
+shim_clEnqueueSVMMemcpy(cl_command_queue q, cl_bool blocking, void *dst, const void *src,
+                        size_t size, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)blocking; (void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	if (dst == NULL || src == NULL) return CAM3AD_CL_INVALID_VALUE;
+	memmove(dst, src, size);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueSVMFree(cl_command_queue q, cl_uint num_ptrs, void *svm_pointers[],
+                      void (*cb)(cl_command_queue, cl_uint, void *[], void *), void *user_data,
+                      cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	if (cb != NULL) {
+		cb(q, num_ptrs, svm_pointers, user_data);
+	} else if (svm_pointers != NULL) {
+		for (cl_uint i = 0; i < num_ptrs; i++) {
+			shim_clSVMFree(NULL, svm_pointers[i]);
+		}
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueSVMMap(cl_command_queue q, cl_bool blocking, cl_map_flags flags,
+                     void *svm_ptr, size_t size, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)blocking; (void)flags; (void)svm_ptr; (void)size; (void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueSVMUnmap(cl_command_queue q, void *svm_ptr, cl_uint nwait, const cl_event *wait, cl_event *ev)
+{
+	(void)q; (void)svm_ptr; (void)nwait; (void)wait;
+	if (ev != NULL) *ev = NULL;
+	return CAM3AD_CL_SUCCESS;
+}
+
+/* ---- Program & Kernel Compilation / Binary Cache / Dispatch APIs ---- */
+static void
+ocl_extract_kernel_tag_from_source(const char *src, char *out_tag, size_t tag_sz)
+{
+	if (src != NULL) {
+		const size_t n = cam3ad_stock_opencl_kernel_count();
+		for (size_t i = 0; i < n; i++) {
+			const char *kn = cam3ad_stock_opencl_kernel_name(i);
+			if (kn != NULL && strstr(src, kn) != NULL) {
+				snprintf(out_tag, tag_sz, "REDWOOD_OCL_BIN:%s", kn);
+				return;
+			}
+		}
+	}
+	snprintf(out_tag, tag_sz, "REDWOOD_OCL_BIN:generic");
+}
+
+static cl_program
+shim_clCreateProgramWithSource(cl_context ctx, cl_uint count, const char **strings,
+                               const size_t *lengths, cl_int *err_ret)
+{
+	(void)ctx;
+	struct ocl_program_s *p = (struct ocl_program_s *)calloc(1, sizeof(*p));
+	if (p == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	p->magic = OCL_PRG_MAGIC;
+	p->refcnt = 1;
+	size_t total = 0u;
+	if (strings != NULL) {
+		for (cl_uint i = 0; i < count; i++) {
+			if (strings[i] == NULL) continue;
+			size_t len = (lengths != NULL && lengths[i] > 0u) ? lengths[i] : strlen(strings[i]);
+			total += len;
+		}
+	}
+	p->source = (char *)calloc(1, total + 1u);
+	if (p->source != NULL && strings != NULL) {
+		size_t pos = 0u;
+		for (cl_uint i = 0; i < count; i++) {
+			if (strings[i] == NULL) continue;
+			size_t len = (lengths != NULL && lengths[i] > 0u) ? lengths[i] : strlen(strings[i]);
+			memcpy(p->source + pos, strings[i], len);
+			pos += len;
+		}
+		p->source[pos] = '\0';
+		p->source_len = pos;
+	}
+	ocl_extract_kernel_tag_from_source(p->source, p->binary_tag, sizeof(p->binary_tag));
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return p;
+}
+
+static cl_program
+shim_clCreateProgramWithBinary(cl_context ctx, cl_uint num_devices, const cl_device_id *devices,
+                               const size_t *lengths, const unsigned char **binaries,
+                               cl_int *binary_status, cl_int *err_ret)
+{
+	(void)ctx; (void)devices;
+	struct ocl_program_s *p = (struct ocl_program_s *)calloc(1, sizeof(*p));
+	if (p == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	p->magic = OCL_PRG_MAGIC;
+	p->refcnt = 1;
+	if (num_devices > 0u && lengths != NULL && binaries != NULL && binaries[0] != NULL && lengths[0] > 0u) {
+		size_t cp = lengths[0] < (sizeof(p->binary_tag) - 1u) ? lengths[0] : (sizeof(p->binary_tag) - 1u);
+		memcpy(p->binary_tag, binaries[0], cp);
+		p->binary_tag[cp] = '\0';
+	} else {
+		snprintf(p->binary_tag, sizeof(p->binary_tag), "REDWOOD_OCL_BIN:cached");
+	}
+	if (binary_status != NULL && num_devices > 0u) {
+		for (cl_uint i = 0; i < num_devices; i++) binary_status[i] = CAM3AD_CL_SUCCESS;
+	}
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return p;
+}
+
+static cl_int
+shim_clRetainProgram(cl_program vp)
+{
+	struct ocl_program_s *p = (struct ocl_program_s *)vp;
+	if (p == NULL || p->magic != OCL_PRG_MAGIC) return CAM3AD_CL_INVALID_PROGRAM;
+	__atomic_add_fetch(&p->refcnt, 1, __ATOMIC_RELAXED);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clReleaseProgram(cl_program vp)
+{
+	struct ocl_program_s *p = (struct ocl_program_s *)vp;
+	if (p == NULL || p->magic != OCL_PRG_MAGIC) return CAM3AD_CL_INVALID_PROGRAM;
+	if (__atomic_sub_fetch(&p->refcnt, 1, __ATOMIC_ACQ_REL) <= 0) {
+		free(p->source);
+		p->magic = 0u;
+		free(p);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clBuildProgram(cl_program vp, cl_uint num_devices, const cl_device_id *devices,
+                    const char *options, void (*pfn_notify)(cl_program, void *), void *user_data)
+{
+	(void)num_devices; (void)devices; (void)options;
+	struct ocl_program_s *p = (struct ocl_program_s *)vp;
+	if (p == NULL || p->magic != OCL_PRG_MAGIC) return CAM3AD_CL_INVALID_PROGRAM;
+	if (pfn_notify != NULL) pfn_notify(vp, user_data);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clGetProgramInfo(cl_program vp, cl_uint param_name, size_t sz, void *val, size_t *ret)
+{
+	struct ocl_program_s *p = (struct ocl_program_s *)vp;
+	if (p == NULL || p->magic != OCL_PRG_MAGIC) return CAM3AD_CL_INVALID_PROGRAM;
+	switch (param_name) {
+	case CAM3AD_CL_PROGRAM_NUM_DEVICES: {
+		cl_uint n = 1u;
+		return ocl_copy_val_info(&n, sizeof(n), sz, val, ret);
+	}
+	case CAM3AD_CL_PROGRAM_DEVICES: {
+		cl_device_id dev = &g_ocl_device;
+		return ocl_copy_val_info(&dev, sizeof(dev), sz, val, ret);
+	}
+	case CAM3AD_CL_PROGRAM_SOURCE:
+		return ocl_copy_str_info(p->source ? p->source : "", sz, val, ret);
+	case CAM3AD_CL_PROGRAM_BINARY_SIZES: {
+		size_t bsz = strlen(p->binary_tag) + 1u;
+		return ocl_copy_val_info(&bsz, sizeof(bsz), sz, val, ret);
+	}
+	case CAM3AD_CL_PROGRAM_BINARIES: {
+		size_t need = sizeof(unsigned char *);
+		if (ret != NULL) *ret = need;
+		if (val != NULL) {
+			if (sz < need) return CAM3AD_CL_INVALID_VALUE;
+			unsigned char *dst = NULL;
+			memcpy(&dst, val, sizeof(dst));
+			if (dst != NULL) {
+				memcpy(dst, p->binary_tag, strlen(p->binary_tag) + 1u);
+			}
+		}
+		return CAM3AD_CL_SUCCESS;
+	}
+	default: {
+		cl_uint zero = 0u;
+		return ocl_copy_val_info(&zero, sizeof(zero), sz, val, ret);
+	}
+	}
+}
+
+static cl_int
+shim_clGetProgramBuildInfo(cl_program vp, cl_device_id dev, cl_uint param_name,
+                           size_t sz, void *val, size_t *ret)
+{
+	(void)dev;
+	struct ocl_program_s *p = (struct ocl_program_s *)vp;
+	if (p == NULL || p->magic != OCL_PRG_MAGIC) return CAM3AD_CL_INVALID_PROGRAM;
+	switch (param_name) {
+	case CAM3AD_CL_PROGRAM_BUILD_STATUS: {
+		cl_int st = 0; /* CL_BUILD_SUCCESS */
+		return ocl_copy_val_info(&st, sizeof(st), sz, val, ret);
+	}
+	case CAM3AD_CL_PROGRAM_BUILD_LOG:
+	case CAM3AD_CL_PROGRAM_BUILD_OPTIONS:
+		return ocl_copy_str_info("", sz, val, ret);
+	default: {
+		cl_int zero = 0;
+		return ocl_copy_val_info(&zero, sizeof(zero), sz, val, ret);
+	}
+	}
+}
+
+struct ocl_kernel_name_entry {
+	const char        *name;
+	const char        *alias;
+	ocl_kernel_kind_t  kind;
+};
+
+static const struct ocl_kernel_name_entry k_ocl_32_kernels[] = {
+	{ "cal_mean_down",                  "cal_mean_down_kernel",                  OCL_K_CAL_MEAN_DOWN },
+	{ "cal_tile_var",                   "cal_tile_var_kernel",                   OCL_K_CAL_TILE_VAR },
+	{ "cal_alt_mean_down",              "cal_alt_mean_down_kernel",              OCL_K_CAL_ALT_MEAN_DOWN },
+	{ "temporal_tile_fusion_rate",      "temporal_tile_fusion_rate_kernel",      OCL_K_TEMPORAL_TILE_FUSION_RATE },
+	{ "defective_pixel_correction",     "defective_pixel_correction_kernel",     OCL_K_DEFECTIVE_PIXEL_CORRECTION },
+	{ "bilateral_filter",               "bilateral_filter_kernel",               OCL_K_BILATERAL_FILTER },
+	{ "cal_ghost_mask",                 "cal_ghost_mask_kernel",                 OCL_K_CAL_GHOST_MASK },
+	{ "cal_init_surround_merge_weight", "cal_init_surround_merge_weight_kernel", OCL_K_CAL_INIT_SURROUND_MERGE_WEIGHT },
+	{ "cal_max_gray",                   "cal_max_gray_kernel",                   OCL_K_CAL_MAX_GRAY },
+	{ "cal_mismatch_mask",              "cal_mismatch_mask_kernel",              OCL_K_CAL_MISMATCH_MASK },
+	{ "demosaic_g_LED",                 "demosaic_g_LED_kernel",                 OCL_K_DEMOSAIC_G_LED },
+	{ "demosaic_rb_s0",                 "demosaic_rb_s0_kernel",                 OCL_K_DEMOSAIC_RB_S0 },
+	{ "demosaic_rb_s1",                 "demosaic_rb_s1_kernel",                 OCL_K_DEMOSAIC_RB_S1 },
+	{ "gauss_blur_5_landscape",         "gauss_blur_5_landscape_kernel",         OCL_K_GAUSS_BLUR_5_LANDSCAPE },
+	{ "gauss_blur_5_portrait",          "gauss_blur_5_portrait_kernel",          OCL_K_GAUSS_BLUR_5_PORTRAIT },
+	{ "gauss_down_5",                   "gauss_down_5_kernel",                   OCL_K_GAUSS_DOWN_5 },
+	{ "gauss_down_5_f32",               "gauss_down_5_f32_kernel",               OCL_K_GAUSS_DOWN_5_F32 },
+	{ "gen_merge_inputs",               "gen_merge_inputs_kernel",               OCL_K_GEN_MERGE_INPUTS },
+	{ "ghost_fix",                      "ghost_fix_kernel",                      OCL_K_GHOST_FIX },
+	{ "h_transform",                    "h_transform_kernel",                    OCL_K_H_TRANSFORM },
+	{ "hdr_merge",                      "hdr_merge_kernel",                      OCL_K_HDR_MERGE },
+	{ "KnnMatchSingle",                 "knn_match_single_source",               OCL_K_KNN_MATCH_SINGLE },
+	{ "low_deghost_merge",              "low_deghost_merge_kernel",              OCL_K_LOW_DEGHOST_MERGE },
+	{ "mean_blur_5_landscape",          "mean_blur_5_landscape_kernel",          OCL_K_MEAN_BLUR_5_LANDSCAPE },
+	{ "mean_blur_5_portrait",           "mean_blur_5_portrait_kernel",           OCL_K_MEAN_BLUR_5_PORTRAIT },
+	{ "merge_laplace",                  "merge_laplace_kernel",                  OCL_K_MERGE_LAPLACE },
+	{ "merge_laplace_u16",              "merge_laplace_u16_kernel",              OCL_K_MERGE_LAPLACE_U16 },
+	{ "raw_to_wb",                      "raw_to_wb_kernel",                      OCL_K_RAW_TO_WB },
+	{ "tm_ratio",                       "tm_ratio_kernel",                       OCL_K_TM_RATIO },
+	{ "tone_map_raw_preprocess",        "tone_map_raw_preprocess_kernel",        OCL_K_TONE_MAP_RAW_PREPROCESS },
+	{ "tone_map_raw_preprocess_u16",    "tone_map_raw_preprocess_u16_kernel",    OCL_K_TONE_MAP_RAW_PREPROCESS_U16 },
+	{ "tri_interpolated",               "tri_interpolated_kernel",               OCL_K_TRI_INTERPOLATED },
+};
+
+_Static_assert(sizeof(k_ocl_32_kernels) / sizeof(k_ocl_32_kernels[0]) == 32u,
+    "OpenCL shim must implement all 32 Stock libmfnr_network.so kernels");
+
+size_t
+cam3ad_stock_opencl_kernel_count(void)
+{
+	return sizeof(k_ocl_32_kernels) / sizeof(k_ocl_32_kernels[0]);
+}
+
+const char *
+cam3ad_stock_opencl_kernel_name(size_t index)
+{
+	if (index >= sizeof(k_ocl_32_kernels) / sizeof(k_ocl_32_kernels[0])) return NULL;
+	return k_ocl_32_kernels[index].name;
+}
+
+static ocl_kernel_kind_t
+ocl_classify_kernel_name(const char *name)
+{
+	if (name == NULL) return OCL_K_UNKNOWN;
+	for (size_t i = 0u; i < sizeof(k_ocl_32_kernels) / sizeof(k_ocl_32_kernels[0]); i++) {
+		if (strcmp(name, k_ocl_32_kernels[i].name) == 0 ||
+		    (k_ocl_32_kernels[i].alias != NULL && strcmp(name, k_ocl_32_kernels[i].alias) == 0)) {
+			return k_ocl_32_kernels[i].kind;
+		}
+	}
+	return OCL_K_UNKNOWN;
+}
+
+static cl_kernel
+shim_clCreateKernel(cl_program vp, const char *kernel_name, cl_int *err_ret)
+{
+	struct ocl_program_s *p = (struct ocl_program_s *)vp;
+	if (p == NULL || p->magic != OCL_PRG_MAGIC || kernel_name == NULL || kernel_name[0] == '\0') {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_INVALID_KERNEL_NAME;
+		return NULL;
+	}
+	struct ocl_kernel_s *k = (struct ocl_kernel_s *)calloc(1, sizeof(*k));
+	if (k == NULL) {
+		if (err_ret != NULL) *err_ret = CAM3AD_CL_OUT_OF_HOST_MEMORY;
+		return NULL;
+	}
+	k->magic = OCL_KRN_MAGIC;
+	k->refcnt = 1;
+	k->kind = ocl_classify_kernel_name(kernel_name);
+	snprintf(k->name, sizeof(k->name), "%s", kernel_name);
+	/* Non-lowlight HDR kernels compiled during createOclRunTimeKernels still get valid handles
+	 * so bulk init/cache succeeds cleanly; dispatching an unimplemented HDR kernel returns CL_INVALID_KERNEL. */
+	if (err_ret != NULL) *err_ret = CAM3AD_CL_SUCCESS;
+	return k;
+}
+
+static cl_int
+shim_clRetainKernel(cl_kernel vk)
+{
+	struct ocl_kernel_s *k = (struct ocl_kernel_s *)vk;
+	if (k == NULL || k->magic != OCL_KRN_MAGIC) return CAM3AD_CL_INVALID_KERNEL;
+	__atomic_add_fetch(&k->refcnt, 1, __ATOMIC_RELAXED);
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clReleaseKernel(cl_kernel vk)
+{
+	struct ocl_kernel_s *k = (struct ocl_kernel_s *)vk;
+	if (k == NULL || k->magic != OCL_KRN_MAGIC) return CAM3AD_CL_INVALID_KERNEL;
+	if (__atomic_sub_fetch(&k->refcnt, 1, __ATOMIC_ACQ_REL) <= 0) {
+		k->magic = 0u;
+		free(k);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clSetKernelArg(cl_kernel vk, cl_uint arg_index, size_t arg_size, const void *arg_value)
+{
+	struct ocl_kernel_s *k = (struct ocl_kernel_s *)vk;
+	if (k == NULL || k->magic != OCL_KRN_MAGIC) return CAM3AD_CL_INVALID_KERNEL;
+	if (arg_index >= OCL_MAX_ARGS) return CAM3AD_CL_INVALID_ARG_INDEX;
+	struct ocl_arg_slot *slot = &k->args[arg_index];
+	memset(slot, 0, sizeof(*slot));
+	slot->is_set = true;
+	slot->is_svm = false;
+	slot->size = arg_size;
+	if (arg_value == NULL) {
+		/* OpenCL __local memory allocation (e.g., gauss_down_5 local_tile / local_half_tile) */
+		slot->is_local = true;
+		return CAM3AD_CL_SUCCESS;
+	}
+	if (arg_size > sizeof(k->args[0].bytes)) return CAM3AD_CL_INVALID_ARG_SIZE;
+	if (arg_size > 0u) {
+		memcpy(slot->bytes, arg_value, arg_size);
+	}
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clSetKernelArgSVMPointer(cl_kernel vk, cl_uint arg_index, const void *arg_value)
+{
+	struct ocl_kernel_s *k = (struct ocl_kernel_s *)vk;
+	if (k == NULL || k->magic != OCL_KRN_MAGIC) return CAM3AD_CL_INVALID_KERNEL;
+	if (arg_index >= OCL_MAX_ARGS) return CAM3AD_CL_INVALID_ARG_INDEX;
+	struct ocl_arg_slot *slot = &k->args[arg_index];
+	memset(slot, 0, sizeof(*slot));
+	slot->is_set = true;
+	slot->is_svm = true;
+	slot->size = sizeof(void *);
+	slot->svm_ptr = (void *)(uintptr_t)arg_value;
+	return CAM3AD_CL_SUCCESS;
+}
+
+static cl_int
+shim_clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel vk, cl_uint work_dim,
+                            const size_t *global_work_offset,
+                            const size_t *global_work_size,
+                            const size_t *local_work_size,
+                            cl_uint num_events_in_wait_list,
+                            const cl_event *event_wait_list,
+                            cl_event *event)
+{
+	(void)q; (void)global_work_offset; (void)local_work_size;
+	(void)num_events_in_wait_list; (void)event_wait_list;
+	struct ocl_kernel_s *k = (struct ocl_kernel_s *)vk;
+	if (event != NULL) *event = NULL;
+	if (k == NULL || k->magic != OCL_KRN_MAGIC) return CAM3AD_CL_INVALID_KERNEL;
+	if (work_dim < 1u || work_dim > 3u) return CAM3AD_CL_INVALID_WORK_DIMENSION;
+	if (global_work_size == NULL || global_work_size[0] == 0u) return CAM3AD_CL_INVALID_GLOBAL_WORK_SIZE;
+
+	const size_t gx = global_work_size[0];
+	const size_t gy = (work_dim >= 2u) ? global_work_size[1] : 1u;
+
+	__atomic_add_fetch(&g_ocl_stats.kernel_dispatches, 1u, __ATOMIC_RELAXED);
+
+	switch (k->kind) {
+	case OCL_K_CAL_MEAN_DOWN:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_cal_mean_down, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_mean_down(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]),
+		    ocl_arg_f32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[5]),
+		    gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_CAL_TILE_VAR:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_cal_tile_var, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_tile_var(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_f32(&k->args[1]),
+		    ocl_arg_f32(&k->args[2]),
+		    ocl_arg_f32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]),
+		    ocl_arg_i32(&k->args[6]),
+		    ocl_arg_i32(&k->args[7]),
+		    ocl_arg_i32(&k->args[8]),
+		    ocl_arg_i32(&k->args[9]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[10]),
+		    gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_CAL_ALT_MEAN_DOWN:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_cal_alt_mean_down, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_alt_mean_down(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const int16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]),
+		    ocl_arg_i32(&k->args[6]),
+		    ocl_arg_f32(&k->args[7]),
+		    ocl_arg_f32(&k->args[8]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[9]),
+		    gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_TEMPORAL_TILE_FUSION_RATE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_temporal_tile_fusion_rate, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_temporal_tile_fusion_rate(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]),
+		    ocl_arg_i32(&k->args[6]),
+		    ocl_arg_i32(&k->args[7]),
+		    ocl_arg_i32(&k->args[8]),
+		    ocl_arg_f32(&k->args[9]),
+		    ocl_arg_f32(&k->args[10]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[11]),
+		    gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_DEFECTIVE_PIXEL_CORRECTION:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_defective_pixel_correction, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_defective_pixel_correction(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]),
+		    ocl_arg_f32(&k->args[5]),
+		    ocl_arg_f32(&k->args[6]),
+		    ocl_arg_f32(&k->args[7]),
+		    ocl_arg_i32(&k->args[8]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[9]),
+		    gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_BILATERAL_FILTER:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_bilateral_filter(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_f32(&k->args[3]), ocl_arg_f32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]), ocl_arg_f32(&k->args[6]),
+		    ocl_arg_f32(&k->args[7]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[8]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[9]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_CAL_GHOST_MASK:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_ghost_mask(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]), ocl_arg_f32(&k->args[5]),
+		    ocl_arg_i32(&k->args[6]), ocl_arg_i32(&k->args[7]),
+		    ocl_arg_f32(&k->args[8]),
+		    (uint8_t *)ocl_arg_unwrap_ptr(&k->args[9]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_CAL_INIT_SURROUND_MERGE_WEIGHT:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_init_surround_merge_weight(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]),
+		    (uint8_t *)ocl_arg_unwrap_ptr(&k->args[5]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_CAL_MAX_GRAY:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_max_gray(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]), ocl_arg_f32(&k->args[5]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[6]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_CAL_MISMATCH_MASK:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_cal_mismatch_mask(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    ocl_arg_f32(&k->args[3]), ocl_arg_f32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]), ocl_arg_i32(&k->args[6]),
+		    ocl_arg_f32(&k->args[7]),
+		    (uint8_t *)ocl_arg_unwrap_ptr(&k->args[8]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_DEMOSAIC_G_LED:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_demosaic_g_LED(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_f32(&k->args[4]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[5]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_DEMOSAIC_RB_S0:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_demosaic_rb_s0(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_f32(&k->args[5]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[6]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[7]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_DEMOSAIC_RB_S1:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_demosaic_rb_s1(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_f32(&k->args[5]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[6]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[7]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_GAUSS_BLUR_5_LANDSCAPE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_gauss_blur_5_landscape(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[4]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_GAUSS_BLUR_5_PORTRAIT:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_gauss_blur_5_portrait(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[4]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_GAUSS_DOWN_5:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_gauss_down_5(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_i32(&k->args[5]));
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_GAUSS_DOWN_5_F32:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_gauss_down_5_f32(
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_i32(&k->args[5]));
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_GEN_MERGE_INPUTS:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_gen_merge_inputs(
+		    (float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]), ocl_arg_f32(&k->args[5]),
+		    ocl_arg_f32(&k->args[6]), ocl_arg_f32(&k->args[7]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[8]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_GHOST_FIX:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_ghost_fix(
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_i32(&k->args[4]),
+		    (uint8_t *)ocl_arg_unwrap_ptr(&k->args[5]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_H_TRANSFORM:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_h_transform(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_i32(&k->args[5]),
+		    ocl_arg_f32(&k->args[6]), ocl_arg_i32(&k->args[7]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[8]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_HDR_MERGE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_hdr_merge(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]), ocl_arg_i32(&k->args[5]),
+		    ocl_arg_i32(&k->args[6]), ocl_arg_f32(&k->args[7]),
+		    ocl_arg_f32(&k->args[8]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[9]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_KNN_MATCH_SINGLE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_knn_match_single(
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (int32_t *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_i32(&k->args[5]), gx);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_LOW_DEGHOST_MERGE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_low_deghost_merge(
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[3]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[4]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[5]),
+		    ocl_arg_f32(&k->args[6]), ocl_arg_f32(&k->args[7]),
+		    ocl_arg_f32(&k->args[8]), ocl_arg_i32(&k->args[9]),
+		    ocl_arg_i32(&k->args[10]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_MEAN_BLUR_5_LANDSCAPE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_mean_blur_5_landscape(
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    (uint8_t *)ocl_arg_unwrap_ptr(&k->args[4]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_MEAN_BLUR_5_PORTRAIT:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_mean_blur_5_portrait(
+		    (const uint8_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_i32(&k->args[1]), ocl_arg_i32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]),
+		    (uint8_t *)ocl_arg_unwrap_ptr(&k->args[4]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_MERGE_LAPLACE:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_merge_laplace(
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_i32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]), ocl_arg_i32(&k->args[6]),
+		    ocl_arg_f32(&k->args[7]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[8]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_MERGE_LAPLACE_U16:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_merge_laplace_u16(
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_i32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]), ocl_arg_i32(&k->args[6]),
+		    ocl_arg_f32(&k->args[7]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[8]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_RAW_TO_WB:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_raw_to_wb(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    ocl_arg_f32(&k->args[1]), ocl_arg_f32(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_i32(&k->args[4]),
+		    ocl_arg_f32(&k->args[5]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[6]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[7]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_TM_RATIO:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_tm_ratio(
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_i32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_f32(&k->args[4]), ocl_arg_f32(&k->args[5]),
+		    ocl_arg_f32(&k->args[6]), ocl_arg_f32(&k->args[7]),
+		    (uint16_t *)ocl_arg_unwrap_ptr(&k->args[8]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_TONE_MAP_RAW_PREPROCESS:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_tone_map_raw_preprocess(
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_i32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]), ocl_arg_i32(&k->args[6]),
+		    ocl_arg_i32(&k->args[7]), ocl_arg_f32(&k->args[8]),
+		    ocl_arg_f32(&k->args[9]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[10]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_TONE_MAP_RAW_PREPROCESS_U16:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_tone_map_raw_preprocess_u16(
+		    (const uint16_t *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[2]),
+		    ocl_arg_i32(&k->args[3]), ocl_arg_i32(&k->args[4]),
+		    ocl_arg_i32(&k->args[5]), ocl_arg_i32(&k->args[6]),
+		    ocl_arg_i32(&k->args[7]), ocl_arg_f32(&k->args[8]),
+		    ocl_arg_f32(&k->args[9]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[10]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	case OCL_K_TRI_INTERPOLATED:
+		__atomic_add_fetch(&g_ocl_stats.dispatches_hdr_kernels, 1u, __ATOMIC_RELAXED);
+		cam3ad_ocl_kernel_tri_interpolated(
+		    (float *)ocl_arg_unwrap_ptr(&k->args[0]),
+		    (const float *)ocl_arg_unwrap_ptr(&k->args[1]),
+		    ocl_arg_f32(&k->args[2]), ocl_arg_i32(&k->args[3]),
+		    ocl_arg_i32(&k->args[4]), ocl_arg_i32(&k->args[5]),
+		    ocl_arg_i32(&k->args[6]), ocl_arg_i32(&k->args[7]),
+		    ocl_arg_f32(&k->args[8]), ocl_arg_f32(&k->args[9]),
+		    ocl_arg_f32(&k->args[10]),
+		    (float *)ocl_arg_unwrap_ptr(&k->args[11]), gx, gy);
+		return CAM3AD_CL_SUCCESS;
+
+	default:
+		return CAM3AD_CL_INVALID_KERNEL;
+	}
+}
+
+/* Exact 56-symbol dispatch table matching libmfnr_network.so::load_libopencl() */
+struct ocl_sym_entry {
+	const char *name;
+	void       *fn;
+};
+
+#define OCL_SYM(nm) { #nm, (void *)(uintptr_t)shim_##nm }
+
+static const struct ocl_sym_entry k_ocl_56_syms[] = {
+	OCL_SYM(clGetPlatformIDs),
+	OCL_SYM(clGetPlatformInfo),
+	OCL_SYM(clGetDeviceIDs),
+	OCL_SYM(clGetDeviceInfo),
+	OCL_SYM(clCreateSubDevices),
+	OCL_SYM(clRetainDevice),
+	OCL_SYM(clReleaseDevice),
+	OCL_SYM(clCreateContext),
+	OCL_SYM(clCreateContextFromType),
+	OCL_SYM(clRetainContext),
+	OCL_SYM(clReleaseContext),
+	OCL_SYM(clGetContextInfo),
+	OCL_SYM(clCreateCommandQueue),
+	OCL_SYM(clRetainCommandQueue),
+	OCL_SYM(clReleaseCommandQueue),
+	OCL_SYM(clGetCommandQueueInfo),
+	OCL_SYM(clCreateBuffer),
+	OCL_SYM(clCreateSubBuffer),
+	OCL_SYM(clCreateImage),
+	OCL_SYM(clRetainMemObject),
+	OCL_SYM(clReleaseMemObject),
+	OCL_SYM(clGetSupportedImageFormats),
+	OCL_SYM(clGetMemObjectInfo),
+	OCL_SYM(clGetImageInfo),
+	OCL_SYM(clSetMemObjectDestructorCallback),
+	OCL_SYM(clCreateProgramWithSource),
+	OCL_SYM(clRetainProgram),
+	OCL_SYM(clReleaseProgram),
+	OCL_SYM(clBuildProgram),
+	OCL_SYM(clGetProgramBuildInfo),
+	OCL_SYM(clCreateKernel),
+	OCL_SYM(clRetainKernel),
+	OCL_SYM(clReleaseKernel),
+	OCL_SYM(clSetKernelArg),
+	OCL_SYM(clFlush),
+	OCL_SYM(clFinish),
+	OCL_SYM(clEnqueueReadBuffer),
+	OCL_SYM(clEnqueueReadBufferRect),
+	OCL_SYM(clEnqueueWriteBuffer),
+	OCL_SYM(clEnqueueWriteBufferRect),
+	OCL_SYM(clEnqueueCopyBuffer),
+	OCL_SYM(clEnqueueReadImage),
+	OCL_SYM(clEnqueueWriteImage),
+	OCL_SYM(clEnqueueMapBuffer),
+	OCL_SYM(clEnqueueMapImage),
+	OCL_SYM(clEnqueueUnmapMemObject),
+	OCL_SYM(clEnqueueNDRangeKernel),
+	OCL_SYM(clCreateProgramWithBinary),
+	OCL_SYM(clGetProgramInfo),
+	OCL_SYM(clSVMAlloc),
+	OCL_SYM(clSVMFree),
+	OCL_SYM(clSetKernelArgSVMPointer),
+	OCL_SYM(clEnqueueSVMMemcpy),
+	OCL_SYM(clEnqueueSVMFree),
+	OCL_SYM(clEnqueueSVMMap),
+	OCL_SYM(clEnqueueSVMUnmap),
+};
+
+_Static_assert(sizeof(k_ocl_56_syms) / sizeof(k_ocl_56_syms[0]) == 56u,
+    "OpenCL shim must provide all 56 symbols loaded by libmfnr_network.so");
+
+void *
+cam3ad_stock_opencl_lookup_sym(const char *sym_name)
+{
+	if (sym_name == NULL) return NULL;
+	for (size_t i = 0; i < sizeof(k_ocl_56_syms) / sizeof(k_ocl_56_syms[0]); i++) {
+		if (strcmp(k_ocl_56_syms[i].name, sym_name) == 0) {
+			return k_ocl_56_syms[i].fn;
+		}
+	}
+	return NULL;
+}
+
+size_t
+cam3ad_stock_opencl_symbol_count(void)
+{
+	return sizeof(k_ocl_56_syms) / sizeof(k_ocl_56_syms[0]);
+}
+
+const char *
+cam3ad_stock_opencl_symbol_name(size_t index)
+{
+	if (index >= sizeof(k_ocl_56_syms) / sizeof(k_ocl_56_syms[0])) return NULL;
+	return k_ocl_56_syms[index].name;
+}
+
+/* =========================================================================
+ * 3. TFLite GPU Delegate 3-Symbol Stub + Safe XNNPACK CPU Redirect
+ * ========================================================================= */
+
+static bionic_elf_ctx_t *g_tflite_elf_ctx = NULL;
+static cam3ad_tflite_allocate_tensors_fn g_tflite_test_alloc_fn = NULL;
+static cam3ad_tflite_modify_graph_fn     g_tflite_test_modify_fn = NULL;
+
+cam3ad_tflite_gpu_options_v2_t
+cam3ad_tflite_gpu_delegate_options_v2_default(void)
+{
+	cam3ad_tflite_gpu_options_v2_t opt;
+	memset(&opt, 0, sizeof(opt));
+	opt.is_precision_loss_allowed = 1;
+	opt.inference_preference = 0;
+	opt.inference_priority1 = 1;
+	opt.inference_priority2 = 0;
+	opt.inference_priority3 = 0;
+	opt.experimental_flags = 0;
+	opt.max_delegated_partitions = 1;
+	return opt;
+}
+
+void *
+cam3ad_tflite_gpu_delegate_v2_create(const cam3ad_tflite_gpu_options_v2_t *options)
+{
+	(void)options;
+	return CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL;
+}
+
+void
+cam3ad_tflite_gpu_delegate_v2_delete(void *delegate)
+{
+	(void)delegate;
+}
+
+int
+cam3ad_tflite_interpreter_modify_graph_with_delegate(void *interpreter, void *delegate)
+{
+	if (interpreter == NULL) return 1; /* kTfLiteError */
+
+	if (delegate == CAM3AD_TFLITE_GPU_DELEGATE_SENTINEL) {
+		__atomic_add_fetch(&g_ocl_stats.tflite_xnnpack_redirects, 1u, __ATOMIC_RELAXED);
+		if (g_tflite_test_alloc_fn != NULL) {
+			return g_tflite_test_alloc_fn(interpreter);
+		}
+		if (g_tflite_elf_ctx != NULL) {
+			bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+			if (tfl != NULL) {
+				cam3ad_tflite_allocate_tensors_fn alloc_fn =
+				    (cam3ad_tflite_allocate_tensors_fn)(uintptr_t)
+				    bionic_elf_sym(tfl, "TfLiteInterpreterAllocateTensors");
+				if (alloc_fn != NULL) {
+					return alloc_fn(interpreter);
+				}
+			}
+		}
+		return 0; /* kTfLiteOk */
+	}
+
+	__atomic_add_fetch(&g_ocl_stats.tflite_passthrough_calls, 1u, __ATOMIC_RELAXED);
+	if (g_tflite_test_modify_fn != NULL) {
+		return g_tflite_test_modify_fn(interpreter, delegate);
+	}
+	if (g_tflite_elf_ctx != NULL) {
+		bionic_elf_module_t *tfl = bionic_elf_find_mod(g_tflite_elf_ctx, "libtensorflowlite_jni.so");
+		if (tfl != NULL) {
+			cam3ad_tflite_modify_graph_fn real_fn =
+			    (cam3ad_tflite_modify_graph_fn)(uintptr_t)
+			    bionic_elf_sym(tfl, "TfLiteInterpreterModifyGraphWithDelegate");
+			if (real_fn != NULL) {
+				return real_fn(interpreter, delegate);
+			}
+		}
+	}
+	return 1; /* kTfLiteError */
+}
+
+void
+cam3ad_tflite_set_test_hooks(cam3ad_tflite_allocate_tensors_fn alloc_fn,
+                             cam3ad_tflite_modify_graph_fn real_modify_fn)
+{
+	g_tflite_test_alloc_fn = alloc_fn;
+	g_tflite_test_modify_fn = real_modify_fn;
+}
+
+static int
+shim_zlib_uncompress(unsigned char *dest, unsigned long *dest_len,
+                     const unsigned char *source, unsigned long source_len)
+{
+	return uncompress((Bytef *)dest, (uLongf *)dest_len, (const Bytef *)source, (uLong)source_len);
+}
+
+int
+cam3ad_stock_opencl_register_shims(bionic_elf_ctx_t *ctx)
+{
+	if (ctx == NULL) return -1;
+	if (bionic_shims_register_virtual_lib("libOpenCL.so", cam3ad_stock_opencl_lookup_sym) != 0) {
+		return -1;
+	}
+	/* Also alias fallback path basename "OpenCL" in case dlopen("/System/Library/Frameworks/OpenCL.framework/OpenCL") is called */
+	(void)bionic_shims_register_virtual_lib("OpenCL", cam3ad_stock_opencl_lookup_sym);
+	/* Register real zlib uncompress() so libmfnr_network.so decompresses ___assets_ns_raw_bin cleanly */
+	if (bionic_elf_add_shim(ctx, "uncompress", (void *)(uintptr_t)shim_zlib_uncompress, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+int
+cam3ad_stock_tflite_register_shims(bionic_elf_ctx_t *ctx)
+{
+	if (ctx == NULL) return -1;
+	g_tflite_elf_ctx = ctx;
+	if (bionic_elf_add_shim(ctx, "TfLiteGpuDelegateOptionsV2Default",
+	        (void *)(uintptr_t)cam3ad_tflite_gpu_delegate_options_v2_default, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	if (bionic_elf_add_shim(ctx, "TfLiteGpuDelegateV2Create",
+	        (void *)(uintptr_t)cam3ad_tflite_gpu_delegate_v2_create, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	if (bionic_elf_add_shim(ctx, "TfLiteGpuDelegateV2Delete",
+	        (void *)(uintptr_t)cam3ad_tflite_gpu_delegate_v2_delete, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	/* Core override intercepts sentinel delegate -> TfLiteInterpreterAllocateTensors (XNNPACK CPU) */
+	if (bionic_elf_add_shim(ctx, "TfLiteInterpreterModifyGraphWithDelegate",
+	        (void *)(uintptr_t)cam3ad_tflite_interpreter_modify_graph_with_delegate, BIONIC_SHIM_CORE) != 0) {
+		return -1;
+	}
+	return 0;
+}
+
+void
+cam3ad_stock_opencl_get_stats(cam3ad_stock_opencl_stats_t *out_stats)
+{
+	if (out_stats == NULL) return;
+	pthread_mutex_lock(&g_ocl_mtx);
+	out_stats->svm_live_bytes = g_ocl_stats.svm_live_bytes;
+	out_stats->svm_peak_bytes = g_ocl_stats.svm_peak_bytes;
+	out_stats->buf_live_bytes = g_ocl_stats.buf_live_bytes;
+	out_stats->buf_peak_bytes = g_ocl_stats.buf_peak_bytes;
+	out_stats->mem_limit_bytes = g_ocl_mem_limit_bytes;
+	out_stats->mem_rejects_oom = g_ocl_stats.mem_rejects_oom;
+	pthread_mutex_unlock(&g_ocl_mtx);
+	out_stats->svm_allocs = __atomic_load_n(&g_ocl_stats.svm_allocs, __ATOMIC_RELAXED);
+	out_stats->svm_frees = __atomic_load_n(&g_ocl_stats.svm_frees, __ATOMIC_RELAXED);
+	out_stats->kernel_dispatches = __atomic_load_n(&g_ocl_stats.kernel_dispatches, __ATOMIC_RELAXED);
+	out_stats->dispatches_cal_mean_down = __atomic_load_n(&g_ocl_stats.dispatches_cal_mean_down, __ATOMIC_RELAXED);
+	out_stats->dispatches_cal_tile_var = __atomic_load_n(&g_ocl_stats.dispatches_cal_tile_var, __ATOMIC_RELAXED);
+	out_stats->dispatches_cal_alt_mean_down = __atomic_load_n(&g_ocl_stats.dispatches_cal_alt_mean_down, __ATOMIC_RELAXED);
+	out_stats->dispatches_temporal_tile_fusion_rate = __atomic_load_n(&g_ocl_stats.dispatches_temporal_tile_fusion_rate, __ATOMIC_RELAXED);
+	out_stats->dispatches_defective_pixel_correction = __atomic_load_n(&g_ocl_stats.dispatches_defective_pixel_correction, __ATOMIC_RELAXED);
+	out_stats->dispatches_hdr_kernels = __atomic_load_n(&g_ocl_stats.dispatches_hdr_kernels, __ATOMIC_RELAXED);
+	out_stats->tflite_xnnpack_redirects = __atomic_load_n(&g_ocl_stats.tflite_xnnpack_redirects, __ATOMIC_RELAXED);
+	out_stats->tflite_passthrough_calls = __atomic_load_n(&g_ocl_stats.tflite_passthrough_calls, __ATOMIC_RELAXED);
+}
+
+void
+cam3ad_stock_opencl_reset_stats(void)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	uint64_t live_svm = g_ocl_stats.svm_live_bytes;
+	uint64_t live_buf = g_ocl_stats.buf_live_bytes;
+	memset(&g_ocl_stats, 0, sizeof(g_ocl_stats));
+	g_ocl_stats.svm_live_bytes = live_svm;
+	g_ocl_stats.svm_peak_bytes = live_svm;
+	g_ocl_stats.buf_live_bytes = live_buf;
+	g_ocl_stats.buf_peak_bytes = live_buf;
+	pthread_mutex_unlock(&g_ocl_mtx);
+}
+
+void
+cam3ad_stock_opencl_set_mem_limit(size_t max_bytes)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	g_ocl_mem_limit_bytes = (uint64_t)max_bytes;
+	pthread_mutex_unlock(&g_ocl_mtx);
+}
+
+size_t
+cam3ad_stock_opencl_get_mem_limit(void)
+{
+	pthread_mutex_lock(&g_ocl_mtx);
+	size_t v = (size_t)g_ocl_mem_limit_bytes;
+	pthread_mutex_unlock(&g_ocl_mtx);
+	return v;
+}

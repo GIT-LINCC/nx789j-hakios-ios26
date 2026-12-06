@@ -1,0 +1,2095 @@
+/*
+ * cam3ad_m3_m4_fusion.c — M3 Multi-Frame Computational Photography (Low-Light MFNR +
+ * RawHDR / DeghostHDR) fused with M4 Dual-ICP (OFE + IPE680) under strict Jetsam
+ * Zero-Kill memory budgeting (< 384 MiB ActiveSoft / < 512 MiB InactiveHard).
+ *
+ * Pure C11, zero hard link dependencies on cam3ad_m2_cdm.c / cam3ad_ofehwl.c / cam3ad_ipehwl.c.
+ * Drives the exact Stock OpenCL 2.0 SVM C API shim (cam3ad_stock_opencl_shim.c) so every
+ * allocation watermark, OOM cap, 0-leak invariant, and Stock kernel dispatch is exercised end-to-end.
+ */
+#ifndef __APPLE__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/task.h>
+#endif
+
+/* ---- OpenCL 2.0 Function Pointer Signatures (resolved via cam3ad_stock_opencl_lookup_sym) ---- */
+typedef int32_t (*ocl_get_platform_ids_fn)(uint32_t, void **, uint32_t *);
+typedef int32_t (*ocl_get_device_ids_fn)(void *, uint64_t, uint32_t, void **, uint32_t *);
+typedef void   *(*ocl_create_context_fn)(const intptr_t *, uint32_t, void *const *,
+                                         void (*)(const char *, const void *, size_t, void *),
+                                         void *, int32_t *);
+typedef int32_t (*ocl_release_context_fn)(void *);
+typedef void   *(*ocl_create_cmd_queue_fn)(void *, void *, uint64_t, int32_t *);
+typedef int32_t (*ocl_release_cmd_queue_fn)(void *);
+typedef void   *(*ocl_create_prog_src_fn)(void *, uint32_t, const char **, const size_t *, int32_t *);
+typedef int32_t (*ocl_build_program_fn)(void *, uint32_t, void *const *, const char *,
+                                        void (*)(void *, void *), void *);
+typedef int32_t (*ocl_release_program_fn)(void *);
+typedef void   *(*ocl_create_kernel_fn)(void *, const char *, int32_t *);
+typedef int32_t (*ocl_release_kernel_fn)(void *);
+typedef int32_t (*ocl_set_kernel_arg_fn)(void *, uint32_t, size_t, const void *);
+typedef int32_t (*ocl_set_kernel_arg_svm_fn)(void *, uint32_t, const void *);
+typedef int32_t (*ocl_enqueue_ndrange_fn)(void *, void *, uint32_t, const size_t *,
+                                          const size_t *, const size_t *, uint32_t,
+                                          void *const *, void **);
+typedef int32_t (*ocl_finish_fn)(void *);
+typedef void   *(*ocl_svm_alloc_fn)(void *, uint64_t, size_t, uint32_t);
+typedef void    (*ocl_svm_free_fn)(void *, void *);
+
+typedef struct {
+	ocl_get_platform_ids_fn    get_platforms;
+	ocl_get_device_ids_fn      get_devices;
+	ocl_create_context_fn      create_context;
+	ocl_release_context_fn     release_context;
+	ocl_create_cmd_queue_fn    create_queue;
+	ocl_release_cmd_queue_fn   release_queue;
+	ocl_create_prog_src_fn     create_program;
+	ocl_build_program_fn       build_program;
+	ocl_release_program_fn     release_program;
+	ocl_create_kernel_fn       create_kernel;
+	ocl_release_kernel_fn      release_kernel;
+	ocl_set_kernel_arg_fn      set_arg;
+	ocl_set_kernel_arg_svm_fn  set_arg_svm;
+	ocl_enqueue_ndrange_fn     enqueue;
+	ocl_finish_fn              finish;
+	ocl_svm_alloc_fn           svm_alloc;
+	ocl_svm_free_fn            svm_free;
+
+	void *platform;
+	void *device;
+	void *context;
+	void *queue;
+	void *program;
+} m3_ocl_runner_t;
+
+static uint64_t
+m3_mono_us(void)
+{
+#ifdef __APPLE__
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000ULL;
+#else
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+#endif
+}
+
+static inline int
+m3_clamp_i(int v, int lo, int hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static inline float
+m3_clamp_f(float v, float lo, float hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static inline uint16_t
+m3_round_clamp_u16(float v, float hi)
+{
+	if (!(v > 0.0f)) return 0u;
+	if (v >= hi) return (uint16_t)hi;
+	return (uint16_t)(v + 0.5f);
+}
+
+/* ---- OS Resident Footprint Probe (iOS Jetsam phys_footprint / Linux statm) ---- */
+uint32_t
+cam3ad_m3_get_rss_kb(void)
+{
+#ifdef __APPLE__
+	task_vm_info_data_t vminfo;
+	mach_msg_type_number_t vmcount = TASK_VM_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vminfo, &vmcount) == KERN_SUCCESS &&
+	    vminfo.phys_footprint > 0u) {
+		return (uint32_t)(vminfo.phys_footprint / 1024ULL);
+	}
+	mach_task_basic_info_data_t binfo;
+	mach_msg_type_number_t bcount = MACH_TASK_BASIC_INFO_COUNT;
+	if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&binfo, &bcount) == KERN_SUCCESS) {
+		return (uint32_t)(binfo.resident_size / 1024ULL);
+	}
+	return 0u;
+#else
+	FILE *fp = fopen("/proc/self/statm", "r");
+	if (fp == NULL) return 0u;
+	unsigned long size_pg = 0ul, res_pg = 0ul;
+	int n = fscanf(fp, "%lu %lu", &size_pg, &res_pg);
+	fclose(fp);
+	if (n < 2) return 0u;
+	long pgsz = sysconf(_SC_PAGESIZE);
+	if (pgsz <= 0L) pgsz = 4096L;
+	return (uint32_t)(((uint64_t)res_pg * (uint64_t)pgsz) / 1024ULL);
+#endif
+}
+
+/* ---- OpenCL 2.0 Runner Lifecycle ---- */
+static int
+m3_ocl_init(m3_ocl_runner_t *r)
+{
+	if (r == NULL) return -1;
+	memset(r, 0, sizeof(*r));
+
+	r->get_platforms   = (ocl_get_platform_ids_fn)cam3ad_stock_opencl_lookup_sym("clGetPlatformIDs");
+	r->get_devices     = (ocl_get_device_ids_fn)cam3ad_stock_opencl_lookup_sym("clGetDeviceIDs");
+	r->create_context  = (ocl_create_context_fn)cam3ad_stock_opencl_lookup_sym("clCreateContext");
+	r->release_context = (ocl_release_context_fn)cam3ad_stock_opencl_lookup_sym("clReleaseContext");
+	r->create_queue    = (ocl_create_cmd_queue_fn)cam3ad_stock_opencl_lookup_sym("clCreateCommandQueue");
+	r->release_queue   = (ocl_release_cmd_queue_fn)cam3ad_stock_opencl_lookup_sym("clReleaseCommandQueue");
+	r->create_program  = (ocl_create_prog_src_fn)cam3ad_stock_opencl_lookup_sym("clCreateProgramWithSource");
+	r->build_program   = (ocl_build_program_fn)cam3ad_stock_opencl_lookup_sym("clBuildProgram");
+	r->release_program = (ocl_release_program_fn)cam3ad_stock_opencl_lookup_sym("clReleaseProgram");
+	r->create_kernel   = (ocl_create_kernel_fn)cam3ad_stock_opencl_lookup_sym("clCreateKernel");
+	r->release_kernel  = (ocl_release_kernel_fn)cam3ad_stock_opencl_lookup_sym("clReleaseKernel");
+	r->set_arg         = (ocl_set_kernel_arg_fn)cam3ad_stock_opencl_lookup_sym("clSetKernelArg");
+	r->set_arg_svm     = (ocl_set_kernel_arg_svm_fn)cam3ad_stock_opencl_lookup_sym("clSetKernelArgSVMPointer");
+	r->enqueue         = (ocl_enqueue_ndrange_fn)cam3ad_stock_opencl_lookup_sym("clEnqueueNDRangeKernel");
+	r->finish          = (ocl_finish_fn)cam3ad_stock_opencl_lookup_sym("clFinish");
+	r->svm_alloc       = (ocl_svm_alloc_fn)cam3ad_stock_opencl_lookup_sym("clSVMAlloc");
+	r->svm_free        = (ocl_svm_free_fn)cam3ad_stock_opencl_lookup_sym("clSVMFree");
+
+	if (!r->get_platforms || !r->get_devices || !r->create_context || !r->release_context ||
+	    !r->create_queue || !r->release_queue || !r->create_program || !r->build_program ||
+	    !r->release_program || !r->create_kernel || !r->release_kernel || !r->set_arg ||
+	    !r->set_arg_svm || !r->enqueue || !r->finish || !r->svm_alloc || !r->svm_free) {
+		return -2;
+	}
+
+	uint32_t np = 0u, nd = 0u;
+	int32_t err = CAM3AD_CL_SUCCESS;
+	if (r->get_platforms(1u, &r->platform, &np) != CAM3AD_CL_SUCCESS || np == 0u) return -3;
+	if (r->get_devices(r->platform, CAM3AD_CL_DEVICE_TYPE_GPU, 1u, &r->device, &nd) != CAM3AD_CL_SUCCESS || nd == 0u) {
+		return -4;
+	}
+	r->context = r->create_context(NULL, 1u, &r->device, NULL, NULL, &err);
+	if (r->context == NULL || err != CAM3AD_CL_SUCCESS) return -5;
+	r->queue = r->create_queue(r->context, r->device, 0ULL, &err);
+	if (r->queue == NULL || err != CAM3AD_CL_SUCCESS) {
+		r->release_context(r->context);
+		r->context = NULL;
+		return -6;
+	}
+	const char *dummy_src = "/* stock 32-kernel builtin catalog */";
+	size_t dummy_len = strlen(dummy_src);
+	r->program = r->create_program(r->context, 1u, &dummy_src, &dummy_len, &err);
+	if (r->program == NULL || err != CAM3AD_CL_SUCCESS) {
+		r->release_queue(r->queue);
+		r->release_context(r->context);
+		r->queue = NULL;
+		r->context = NULL;
+		return -7;
+	}
+	if (r->build_program(r->program, 1u, &r->device, "", NULL, NULL) != CAM3AD_CL_SUCCESS) {
+		r->release_program(r->program);
+		r->release_queue(r->queue);
+		r->release_context(r->context);
+		r->program = NULL;
+		r->queue = NULL;
+		r->context = NULL;
+		return -8;
+	}
+	return 0;
+}
+
+static void
+m3_ocl_destroy(m3_ocl_runner_t *r)
+{
+	if (r == NULL) return;
+	if (r->program != NULL && r->release_program != NULL) r->release_program(r->program);
+	if (r->queue != NULL && r->release_queue != NULL) r->release_queue(r->queue);
+	if (r->context != NULL && r->release_context != NULL) r->release_context(r->context);
+	memset(r, 0, sizeof(*r));
+}
+
+static void *
+m3_svm_alloc(m3_ocl_runner_t *r, size_t nbytes)
+{
+	if (r == NULL || r->svm_alloc == NULL || nbytes == 0u) return NULL;
+	return r->svm_alloc(r->context, 0u, nbytes, 64u);
+}
+
+static void
+m3_svm_free(m3_ocl_runner_t *r, void *ptr)
+{
+	if (r == NULL || r->svm_free == NULL || ptr == NULL) return;
+	r->svm_free(r->context, ptr);
+}
+
+/* ---- 1. Stock-Aligned Route Selection ---- */
+cam3ad_m3_route_t
+cam3ad_m3_select_route(const cam3ad_m3_mf_req_t *req)
+{
+	if (req == NULL) return CAM3AD_M3_ROUTE_BYPASS_1F;
+
+	const uint32_t n_norm = req->num_normal;
+	const uint32_t n_short = req->num_short;
+	const bool hdr_valid = (n_short >= 1u && isfinite(req->hdr_gain) && req->hdr_gain > 1.25f);
+
+	if (req->route != (uint32_t)CAM3AD_M3_ROUTE_AUTO) {
+		switch ((cam3ad_m3_route_t)req->route) {
+		case CAM3AD_M3_ROUTE_STAGE3_DGHDR:
+			if (n_short >= 2u && hdr_valid) return CAM3AD_M3_ROUTE_STAGE3_DGHDR;
+			if (hdr_valid) return CAM3AD_M3_ROUTE_STAGE3_HDR;
+			return (n_norm >= 2u) ? CAM3AD_M3_ROUTE_STAGE2_MFNR : CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+		case CAM3AD_M3_ROUTE_STAGE3_HDR:
+			if (hdr_valid) return CAM3AD_M3_ROUTE_STAGE3_HDR;
+			return (n_norm >= 2u) ? CAM3AD_M3_ROUTE_STAGE2_MFNR : CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+		case CAM3AD_M3_ROUTE_STAGE2_MFNR:
+			return (n_norm >= 2u) ? CAM3AD_M3_ROUTE_STAGE2_MFNR : CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+		case CAM3AD_M3_ROUTE_STAGE1_AI_1F:
+			return CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+		case CAM3AD_M3_ROUTE_BYPASS_1F:
+		default:
+			return CAM3AD_M3_ROUTE_BYPASS_1F;
+		}
+	}
+
+	/* AUTO selection aligned with Stock NX789J adaptive_shutter policy */
+	if (n_short >= 2u && hdr_valid) return CAM3AD_M3_ROUTE_STAGE3_DGHDR;
+	if (n_short >= 1u && hdr_valid) return CAM3AD_M3_ROUTE_STAGE3_HDR;
+	if (n_norm >= 2u) return CAM3AD_M3_ROUTE_STAGE2_MFNR;
+
+	const bool night_flag = (req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u;
+	const bool high_iso = (req->slots[0].iso >= 800) ||
+	                      (isfinite(req->slots[0].sensor_gain) && req->slots[0].sensor_gain >= 4.0f) ||
+	                      (isfinite(req->lux_index) && req->lux_index >= 380.0f);
+	if (night_flag || high_iso) {
+		return CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+	}
+	return CAM3AD_M3_ROUTE_BYPASS_1F;
+}
+
+/* ---- 2. Binary-Verified Jetsam Zero-Kill Memory Budget Planner ---- */
+static uint32_t
+m3_estimate_internal_mb(cam3ad_m3_route_t route, uint64_t npix)
+{
+	double scale = (double)npix / (4096.0 * 3072.0);
+	if (scale < 0.0625) scale = 0.0625;
+	if (scale > 2.0) scale = 2.0;
+
+	switch (route) {
+	case CAM3AD_M3_ROUTE_BYPASS_1F:
+		return 0u;
+	case CAM3AD_M3_ROUTE_STAGE1_AI_1F:
+		/* TFLite 528x528x4 XNNPACK (~37 MiB) + tile crop scratch (~13 MiB at 12MP) */
+		return (uint32_t)ceil(13.0 * scale + 37.0);
+	case CAM3AD_M3_ROUTE_STAGE2_MFNR:
+		/* cal_mean_down + var + align + alt_mean + merge + TFLite XNNPACK (~85 MiB at 12MP) */
+		return (uint32_t)ceil(48.0 * scale + 37.0);
+	case CAM3AD_M3_ROUTE_STAGE3_HDR:
+		/* hdr_merge float (48 MiB) + tone_map pyramid + masks + TFLite (~118 MiB at 12MP) */
+		return (uint32_t)ceil(86.0 * scale + 32.0);
+	case CAM3AD_M3_ROUTE_STAGE3_DGHDR:
+		/* Stage 3 HDR + dual-short deghost masks & blur (~128 MiB at 12MP) */
+		return (uint32_t)ceil(96.0 * scale + 32.0);
+	default:
+		return 0u;
+	}
+}
+
+static uint32_t
+m3_estimate_raw16_mb(cam3ad_m3_route_t route, uint32_t n_norm, uint32_t n_short, uint64_t npix)
+{
+	uint32_t n_frames = 0u;
+	switch (route) {
+	case CAM3AD_M3_ROUTE_BYPASS_1F:
+		return 0u;
+	case CAM3AD_M3_ROUTE_STAGE1_AI_1F:
+		n_frames = 2u; /* 1 in + 1 out */
+		break;
+	case CAM3AD_M3_ROUTE_STAGE2_MFNR:
+		n_frames = n_norm + 1u; /* N in + 1 out */
+		break;
+	case CAM3AD_M3_ROUTE_STAGE3_HDR:
+	case CAM3AD_M3_ROUTE_STAGE3_DGHDR:
+		n_frames = n_norm + n_short + 1u; /* N normal + S short + 1 out */
+		break;
+	default:
+		return 0u;
+	}
+	uint64_t bytes = (uint64_t)n_frames * npix * sizeof(uint16_t);
+	return (uint32_t)((bytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL));
+}
+
+int
+cam3ad_m3_plan_jetsam_budget(
+    uint32_t width, uint32_t height,
+    uint32_t req_normal, uint32_t req_short,
+    cam3ad_m3_route_t route,
+    uint32_t cur_rss_kb, bool m4_warm_active,
+    uint32_t soft_limit_mb, uint32_t hard_limit_mb,
+    cam3ad_m3_jetsam_plan_t *out_plan)
+{
+	if (out_plan == NULL || width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u) {
+		return -1;
+	}
+	memset(out_plan, 0, sizeof(*out_plan));
+
+	if (soft_limit_mb == 0u) soft_limit_mb = CAM3AD_M3_JETSAM_SOFT_MB;
+	if (hard_limit_mb == 0u) hard_limit_mb = CAM3AD_M3_JETSAM_HARD_MB;
+	if (hard_limit_mb < soft_limit_mb) hard_limit_mb = soft_limit_mb;
+	const uint32_t safe_target_mb = (soft_limit_mb > 16u) ? (soft_limit_mb - 16u) : soft_limit_mb;
+
+	uint32_t n_norm = req_normal;
+	uint32_t n_short = req_short;
+	bool capped = false;
+	if (n_norm == 0u) n_norm = 1u;
+	if (n_norm > CAM3AD_M3_MAX_NORMAL_FRAMES) {
+		n_norm = CAM3AD_M3_MAX_NORMAL_FRAMES;
+		capped = true;
+	}
+	if (n_short > CAM3AD_M3_MAX_SHORT_FRAMES) {
+		n_short = CAM3AD_M3_MAX_SHORT_FRAMES;
+		capped = true;
+	}
+	if (n_norm + n_short > CAM3AD_M3_MAX_TOTAL_FRAMES) {
+		n_norm = CAM3AD_M3_MAX_TOTAL_FRAMES - n_short;
+		capped = true;
+	}
+
+	if (route == CAM3AD_M3_ROUTE_AUTO) {
+		if (n_short >= 2u) route = CAM3AD_M3_ROUTE_STAGE3_DGHDR;
+		else if (n_short == 1u) route = CAM3AD_M3_ROUTE_STAGE3_HDR;
+		else if (n_norm >= 2u) route = CAM3AD_M3_ROUTE_STAGE2_MFNR;
+		else route = CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+	}
+
+	const uint64_t npix = (uint64_t)width * (uint64_t)height;
+	const uint32_t cur_mb = (cur_rss_kb + 1023u) / 1024u;
+	uint32_t base_mb = cur_mb;
+	bool park_m4 = false;
+
+	uint32_t raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
+	uint32_t internal_mb = m3_estimate_internal_mb(route, npix);
+
+	/* Layer 1 Guard: Park M4 warm dual-ICP (~125 MiB) BEFORE multi-frame RAW16 allocations
+	 * whenever keeping M4 warm would push predicted peak past safe_target_mb (368 MiB). */
+	if (m4_warm_active && route != CAM3AD_M3_ROUTE_BYPASS_1F &&
+	    (base_mb + raw16_mb + internal_mb) > safe_target_mb) {
+		park_m4 = true;
+		uint32_t release_mb = CAM3AD_M3_M4_WARM_RSS_EST_MB;
+		if (base_mb <= 64u) {
+			release_mb = 0u;
+		} else if (base_mb < 64u + release_mb) {
+			release_mb = base_mb - 64u;
+		}
+		base_mb -= release_mb;
+	}
+
+	/* Layer 2 Guard: Always purge packed RAW10 multi-frame SHM immediately after unpack */
+	const bool purge_shm_early = (route != CAM3AD_M3_ROUTE_BYPASS_1F) && ((n_norm + n_short) >= 2u);
+
+	/* Layer 3 Guard: Dynamic burst-depth capping until predicted peak <= safe_target_mb (368 MiB) */
+	while (route != CAM3AD_M3_ROUTE_BYPASS_1F && (base_mb + raw16_mb + internal_mb) > safe_target_mb) {
+		capped = true;
+		if (route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && n_short >= 2u) {
+			n_short = 1u;
+			route = CAM3AD_M3_ROUTE_STAGE3_HDR;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE3_HDR && n_norm > 1u) {
+			n_norm--;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE3_HDR && n_norm <= 1u) {
+			n_short = 0u;
+			route = CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE2_MFNR && n_norm > 2u) {
+			n_norm--;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE2_MFNR && n_norm <= 2u) {
+			n_norm = 1u;
+			route = CAM3AD_M3_ROUTE_STAGE1_AI_1F;
+		} else if (route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
+			n_norm = 1u;
+			n_short = 0u;
+			route = CAM3AD_M3_ROUTE_BYPASS_1F;
+		} else {
+			break;
+		}
+		raw16_mb = m3_estimate_raw16_mb(route, n_norm, n_short, npix);
+		internal_mb = m3_estimate_internal_mb(route, npix);
+	}
+
+	const uint32_t peak_mb = base_mb + raw16_mb + internal_mb;
+	uint32_t ocl_cap_mb = 16u;
+	if (soft_limit_mb > base_mb + raw16_mb) {
+		ocl_cap_mb = soft_limit_mb - (base_mb + raw16_mb);
+	}
+	if (ocl_cap_mb < 16u) ocl_cap_mb = 16u;
+	if (ocl_cap_mb > 224u) ocl_cap_mb = 224u;
+
+	out_plan->route = route;
+	out_plan->eff_normal_frames = n_norm;
+	out_plan->eff_short_frames = n_short;
+	out_plan->frames_capped = capped;
+	out_plan->need_park_m4_warm = park_m4;
+	out_plan->need_purge_mf_shm_early = purge_shm_early;
+	out_plan->raw16_frames_mb = raw16_mb;
+	out_plan->m3_internal_mb = internal_mb;
+	out_plan->predicted_peak_mb = peak_mb;
+	out_plan->soft_headroom_mb = (soft_limit_mb > peak_mb) ? (soft_limit_mb - peak_mb) : 0u;
+	out_plan->hard_headroom_mb = (hard_limit_mb > peak_mb) ? (hard_limit_mb - peak_mb) : 0u;
+	out_plan->ocl_mem_limit_bytes = (size_t)ocl_cap_mb * 1024u * 1024u;
+	out_plan->within_soft_limit = (peak_mb <= soft_limit_mb);
+	out_plan->within_hard_limit = (peak_mb <= hard_limit_mb);
+	return 0;
+}
+
+/* ---- 3. Post-M3 -> M4 OFE+IPE680 Scene Handoff ---- */
+void
+cam3ad_m3_compute_m4_handoff(
+    cam3ad_m3_route_t route,
+    uint32_t normal_used, uint32_t short_used,
+    float sensor_gain, float digital_gain, float adrc_gain, float hdr_gain,
+    cam3ad_m3_m4_handoff_t *out_handoff)
+{
+	if (out_handoff == NULL) return;
+	memset(out_handoff, 0, sizeof(*out_handoff));
+
+	const float g_in = (isfinite(sensor_gain) && sensor_gain > 0.0f) ? sensor_gain : 1.0f;
+	const float dg_in = (isfinite(digital_gain) && digital_gain >= 1.0f) ? digital_gain : 1.0f;
+	const float drc_in = (isfinite(adrc_gain) && adrc_gain >= 1.0f) ? adrc_gain : 1.0f;
+	const float hdr_in = (isfinite(hdr_gain) && hdr_gain >= 1.0f) ? hdr_gain : 1.0f;
+	const uint32_t n = (normal_used >= 1u) ? normal_used : 1u;
+	(void)short_used;
+
+	out_handoff->eff_digital_gain = dg_in;
+
+	switch (route) {
+	case CAM3AD_M3_ROUTE_BYPASS_1F:
+		out_handoff->eff_sensor_gain = g_in;
+		out_handoff->eff_drc_gain = drc_in;
+		out_handoff->expected_snr_gain_db = 0.0f;
+		break;
+	case CAM3AD_M3_ROUTE_STAGE1_AI_1F:
+		out_handoff->eff_sensor_gain = fmaxf(1.0f, g_in * 0.65f);
+		out_handoff->eff_drc_gain = drc_in;
+		out_handoff->expected_snr_gain_db = 3.5f;
+		break;
+	case CAM3AD_M3_ROUTE_STAGE2_MFNR: {
+		const float div = fmaxf(1.0f, sqrtf((float)n) * 0.85f);
+		out_handoff->eff_sensor_gain = fmaxf(1.0f, g_in / div);
+		out_handoff->eff_drc_gain = drc_in;
+		out_handoff->expected_snr_gain_db = (n >= 2u) ? (10.0f * log10f((float)n) * 0.85f) : 0.0f;
+		break;
+	}
+	case CAM3AD_M3_ROUTE_STAGE3_HDR:
+	case CAM3AD_M3_ROUTE_STAGE3_DGHDR: {
+		const float div = (n >= 2u) ? fmaxf(1.0f, sqrtf((float)n) * 0.85f) : 1.25f;
+		out_handoff->eff_sensor_gain = fmaxf(1.0f, g_in / div);
+		/* Compress M4 LTM203 ADRC after Stage 3 RawHDR tone mapping to prevent double-LTM washout */
+		float drc_post = 1.0f + (drc_in - 1.0f) / fmaxf(hdr_in, 2.0f);
+		out_handoff->eff_drc_gain = m3_clamp_f(drc_post, 1.0f, 1.35f);
+		out_handoff->expected_snr_gain_db = (n >= 2u) ? (10.0f * log10f((float)n) * 0.85f) : 2.5f;
+		break;
+	}
+	default:
+		out_handoff->eff_sensor_gain = g_in;
+		out_handoff->eff_drc_gain = drc_in;
+		out_handoff->expected_snr_gain_db = 0.0f;
+		break;
+	}
+}
+
+/* ---- 4. Bit-Exact MIPI CSI-2 10-bit Packed RAW10 Unpack & Pack ---- */
+int
+cam3ad_m3_unpack_mipi_raw10(
+    const uint8_t *raw10, uint32_t width, uint32_t height, uint32_t stride,
+    uint16_t *out_u16)
+{
+	if (raw10 == NULL || out_u16 == NULL || width < 4u || height < 2u || (width & 3u) != 0u) {
+		return -1;
+	}
+	const uint32_t min_stride = (width * 5u) / 4u;
+	if (stride < min_stride) return -2;
+
+	for (uint32_t y = 0u; y < height; y++) {
+		const uint8_t *src = raw10 + (size_t)y * (size_t)stride;
+		uint16_t *dst = out_u16 + (size_t)y * (size_t)width;
+		for (uint32_t x = 0u; x < width; x += 4u) {
+			const uint8_t b0 = src[0];
+			const uint8_t b1 = src[1];
+			const uint8_t b2 = src[2];
+			const uint8_t b3 = src[3];
+			const uint8_t b4 = src[4];
+			dst[x + 0u] = (uint16_t)(((uint16_t)b0 << 2) | ((b4 >> 0) & 3u));
+			dst[x + 1u] = (uint16_t)(((uint16_t)b1 << 2) | ((b4 >> 2) & 3u));
+			dst[x + 2u] = (uint16_t)(((uint16_t)b2 << 2) | ((b4 >> 4) & 3u));
+			dst[x + 3u] = (uint16_t)(((uint16_t)b3 << 2) | ((b4 >> 6) & 3u));
+			src += 5;
+		}
+	}
+	return 0;
+}
+
+int
+cam3ad_m3_pack_mipi_raw10(
+    const uint16_t *in_u16, uint32_t width, uint32_t height, uint32_t dst_stride,
+    uint8_t *out_raw10)
+{
+	if (in_u16 == NULL || out_raw10 == NULL || width < 4u || height < 2u || (width & 3u) != 0u) {
+		return -1;
+	}
+	const uint32_t min_stride = (width * 5u) / 4u;
+	if (dst_stride < min_stride) return -2;
+
+	for (uint32_t y = 0u; y < height; y++) {
+		const uint16_t *src = in_u16 + (size_t)y * (size_t)width;
+		uint8_t *dst = out_raw10 + (size_t)y * (size_t)dst_stride;
+		uint8_t *p = dst;
+		for (uint32_t x = 0u; x < width; x += 4u) {
+			uint16_t p0 = src[x + 0u]; if (p0 > 1023u) p0 = 1023u;
+			uint16_t p1 = src[x + 1u]; if (p1 > 1023u) p1 = 1023u;
+			uint16_t p2 = src[x + 2u]; if (p2 > 1023u) p2 = 1023u;
+			uint16_t p3 = src[x + 3u]; if (p3 > 1023u) p3 = 1023u;
+			p[0] = (uint8_t)(p0 >> 2);
+			p[1] = (uint8_t)(p1 >> 2);
+			p[2] = (uint8_t)(p2 >> 2);
+			p[3] = (uint8_t)(p3 >> 2);
+			p[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
+			p += 5;
+		}
+		if (dst_stride > min_stride) {
+			memset(dst + min_stride, 0, dst_stride - min_stride);
+		}
+	}
+	return 0;
+}
+
+/* ---- Robust Same-Channel Bayer Noise Estimator (continuous-CDF MAD of 2D Bayer Laplacian) ---- */
+static float
+m3_estimate_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h)
+{
+	if (raw == NULL || w < 16u || h < 16u) return 0.0f;
+	uint32_t hist[512];
+	memset(hist, 0, sizeof(hist));
+	uint64_t total = 0ULL;
+
+	const uint32_t step_y = (h >= 1024u) ? 4u : 2u;
+	const uint32_t step_x = (w >= 1024u) ? 4u : 2u;
+	for (uint32_t y = 4u; y + 4u < h; y += step_y) {
+		const uint16_t *row = raw + (size_t)y * (size_t)w;
+		const uint16_t *row2 = raw + (size_t)(y + 2u) * (size_t)w;
+		for (uint32_t x = 4u; x + 4u < w; x += step_x) {
+			int32_t v00 = (int32_t)row[x];
+			int32_t v02 = (int32_t)row[x + 2u];
+			int32_t v20 = (int32_t)row2[x];
+			int32_t v22 = (int32_t)row2[x + 2u];
+			/* 2D Bayer Laplacian: eliminates linear gradients and measures pure sensor noise!
+			 * Var(v00 - v02 - v20 + v22) = 4 * sigma^2 -> |lap| ~ |N(0, 2*sigma)| */
+			int32_t lap = abs(v00 - v02 - v20 + v22);
+			if (lap > 511) lap = 511;
+			hist[lap]++;
+			total++;
+		}
+	}
+	if (total == 0ULL) return 0.0f;
+	const double target = 0.5 * (double)total;
+	uint64_t acc = 0ULL;
+	double med_lap = 0.0;
+	for (uint32_t i = 0u; i < 512u; i++) {
+		uint64_t next_acc = acc + hist[i];
+		if ((double)next_acc >= target) {
+			double frac = (hist[i] > 0u) ? ((target - (double)acc) / (double)hist[i]) : 0.0;
+			med_lap = (double)i + frac;
+			break;
+		}
+		acc = next_acc;
+	}
+	/* For |N(0, 2*sigma)|, median = 2 * 0.67449 * sigma */
+	return (float)(med_lap / (2.0 * 0.67449));
+}
+
+/* Compute normalized Stock XML Poisson-Gaussian (k, sigma) for cal_tile_var & DPC */
+static void
+m3_stock_noise_params(int32_t camera_id, int32_t mode_id, int32_t iso,
+                      float bl, float wl, float *out_k, float *out_sigma)
+{
+	cam3ad_mfnr_stock_noise_profile_t prof;
+	if (cam3ad_mfnr_get_stock_noise_profile(camera_id, mode_id, &prof) != 0) {
+		(void)cam3ad_mfnr_get_stock_noise_profile(CAM3AD_MFNR_CAM_MAIN_OV50E40, mode_id, &prof);
+	}
+	const float w_b = fmaxf(wl - bl, 1.0f);
+	const float f_iso = (iso > 50) ? (float)iso : 100.0f;
+	float k_dn = prof.k1 * f_iso + prof.k2;
+	if (k_dn < 0.02f) k_dn = 0.02f;
+	float s_dn2 = prof.s1 * f_iso * f_iso + prof.s2 * f_iso + prof.s3;
+	if (s_dn2 < 0.50f) s_dn2 = 0.50f;
+	if (mode_id == NX_MFNR_MODE_NIGHT) {
+		/* Night XML permits slightly stronger temporal merge tolerance in ultra-dark shadows */
+		s_dn2 *= 1.35f;
+	}
+	*out_k = k_dn / w_b;
+	*out_sigma = s_dn2 / (w_b * w_b);
+}
+
+/* Fast coarse-to-fine alignment: 8px cal_mean_down coarse search + 2px Bayer-quad full-res refinement */
+static void
+m3_estimate_tile_alignment(
+    const uint16_t *ref_raw, const uint16_t *alt_raw, int w, int h,
+    const uint16_t *ref_down, const uint16_t *alt_down,
+    int w_8, int h_8, int num_tx, int num_ty,
+    int16_t *align_out_frame)
+{
+	/* Step 1: Global coarse shift in w_8 units (1 unit = 8 px = 4 Bayer quads), radius +-4 (+-32 px) */
+	const int r_g = (w_8 >= 64 && h_8 >= 64) ? 4 : 1;
+	int best_gx = 0, best_gy = 0;
+	uint64_t zero_sad = 0ULL;
+	uint64_t best_sad = UINT64_MAX;
+	const int step_s = (w_8 >= 256) ? 4 : 2;
+	const int x_lo = r_g, x_hi = w_8 - r_g;
+	const int y_lo = r_g, y_hi = h_8 - r_g;
+
+	for (int dy = -r_g; dy <= r_g; dy++) {
+		for (int dx = -r_g; dx <= r_g; dx++) {
+			uint64_t sad = 0ULL;
+			for (int y = y_lo; y < y_hi; y += step_s) {
+				const uint16_t *rr = ref_down + (size_t)y * (size_t)w_8 * 4u;
+				const uint16_t *ar = alt_down + (size_t)(y + dy) * (size_t)w_8 * 4u;
+				for (int x = x_lo; x < x_hi; x += step_s) {
+					const uint16_t *rp = rr + (size_t)x * 4u;
+					const uint16_t *ap = ar + (size_t)(x + dx) * 4u;
+					sad += (uint64_t)abs((int)rp[1] - (int)ap[1]) +
+					       (uint64_t)abs((int)rp[2] - (int)ap[2]);
+				}
+			}
+			if (dx == 0 && dy == 0) zero_sad = sad;
+			if (sad < best_sad) {
+				best_sad = sad;
+				best_gx = dx;
+				best_gy = dy;
+			}
+		}
+	}
+	if (best_sad * 100ULL >= zero_sad * 98ULL) {
+		best_gx = 0;
+		best_gy = 0;
+	}
+
+	/* Step 2: Fine Bayer-quad refinement (+-3 quads = +-6 px at 2px Bayer step) on subsampled full-res */
+	int best_qx = best_gx * 4;
+	int best_qy = best_gy * 4;
+	if (ref_raw != NULL && alt_raw != NULL && w >= 128 && h >= 128) {
+		const int base_qx = best_qx, base_qy = best_qy;
+		const int step_px = (w >= 2048) ? 24 : 12;
+		const int margin = 48;
+		uint64_t f_best = UINT64_MAX;
+		uint64_t f_base = 0ULL;
+		for (int dqy = -3; dqy <= 3; dqy++) {
+			for (int dqx = -3; dqx <= 3; dqx++) {
+				const int ox = (base_qx + dqx) * 2;
+				const int oy = (base_qy + dqy) * 2;
+				uint64_t sad = 0ULL;
+				for (int y = margin; y < h - margin; y += step_px) {
+					const uint16_t *rr = ref_raw + (size_t)y * (size_t)w;
+					const uint16_t *ar = alt_raw + (size_t)(y + oy) * (size_t)w;
+					for (int x = margin; x < w - margin; x += step_px) {
+						sad += (uint64_t)abs((int)rr[x] - (int)ar[x + ox]) +
+						       (uint64_t)abs((int)rr[x + 1] - (int)ar[x + ox + 1]);
+					}
+				}
+				if (dqx == 0 && dqy == 0) f_base = sad;
+				if (sad < f_best) {
+					f_best = sad;
+					best_qx = base_qx + dqx;
+					best_qy = base_qy + dqy;
+				}
+			}
+		}
+		if (f_best * 100ULL >= f_base * 99ULL) {
+			best_qx = base_qx;
+			best_qy = base_qy;
+		}
+	}
+
+	for (int ty = 0; ty < num_ty; ty++) {
+		for (int tx = 0; tx < num_tx; tx++) {
+			const size_t idx = ((size_t)ty * (size_t)num_tx + (size_t)tx) * 2u;
+			align_out_frame[idx + 0u] = (int16_t)best_qx;
+			align_out_frame[idx + 1u] = (int16_t)best_qy;
+		}
+	}
+}
+
+/* ---- Helper: Dispatch individual Stock OpenCL kernels via the real cl* C API ---- */
+static int
+m3_dispatch_cal_mean_down(m3_ocl_runner_t *r, const uint16_t *in_svm, int w, int h,
+                          float bl, float wl, uint16_t *out_svm)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "cal_mean_down", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, in_svm);
+	r->set_arg(k, 1u, sizeof(int), &w);
+	r->set_arg(k, 2u, sizeof(int), &h);
+	r->set_arg(k, 3u, sizeof(float), &bl);
+	r->set_arg(k, 4u, sizeof(float), &wl);
+	r->set_arg_svm(k, 5u, out_svm);
+	size_t gsz[2] = { (size_t)(w >> 3), (size_t)(h >> 3) };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+static int
+m3_dispatch_cal_tile_var(m3_ocl_runner_t *r, const uint16_t *ref_mean,
+                         float k_noise, float sigma_noise, float bl, float wl,
+                         int w, int h, int num_tx, int num_ty, int half_tile_size,
+                         float *var_tile)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "cal_tile_var", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, ref_mean);
+	r->set_arg(k, 1u, sizeof(float), &k_noise);
+	r->set_arg(k, 2u, sizeof(float), &sigma_noise);
+	r->set_arg(k, 3u, sizeof(float), &bl);
+	r->set_arg(k, 4u, sizeof(float), &wl);
+	r->set_arg(k, 5u, sizeof(int), &w);
+	r->set_arg(k, 6u, sizeof(int), &h);
+	r->set_arg(k, 7u, sizeof(int), &num_tx);
+	r->set_arg(k, 8u, sizeof(int), &num_ty);
+	r->set_arg(k, 9u, sizeof(int), &half_tile_size);
+	r->set_arg_svm(k, 10u, var_tile);
+	size_t gsz[2] = { (size_t)num_tx, (size_t)num_ty };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+static int
+m3_dispatch_cal_alt_mean_down(m3_ocl_runner_t *r, const uint16_t *alt_in, const int16_t *align_res,
+                              int w, int h, int num_tx, int num_ty, int seq,
+                              float bl, float wl, uint16_t *alt_mean_out)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "cal_alt_mean_down", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, alt_in);
+	r->set_arg_svm(k, 1u, align_res);
+	r->set_arg(k, 2u, sizeof(int), &w);
+	r->set_arg(k, 3u, sizeof(int), &h);
+	r->set_arg(k, 4u, sizeof(int), &num_tx);
+	r->set_arg(k, 5u, sizeof(int), &num_ty);
+	r->set_arg(k, 6u, sizeof(int), &seq);
+	r->set_arg(k, 7u, sizeof(float), &bl);
+	r->set_arg(k, 8u, sizeof(float), &wl);
+	r->set_arg_svm(k, 9u, alt_mean_out);
+	size_t gsz[2] = { (size_t)((num_tx + 1) * 2), (size_t)((num_ty + 1) * 2) };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+static int
+m3_dispatch_temporal_tile_fusion_rate(m3_ocl_runner_t *r, const uint16_t *ref_mean,
+                                      const uint16_t *alt_mean, const float *var_tile,
+                                      int seq, int half_tile_size, int w, int h,
+                                      int num_tx, int num_ty, float bl, float wl,
+                                      float *fusion_rate)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "temporal_tile_fusion_rate", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, ref_mean);
+	r->set_arg_svm(k, 1u, alt_mean);
+	r->set_arg_svm(k, 2u, var_tile);
+	r->set_arg(k, 3u, sizeof(int), &seq);
+	r->set_arg(k, 4u, sizeof(int), &half_tile_size);
+	r->set_arg(k, 5u, sizeof(int), &w);
+	r->set_arg(k, 6u, sizeof(int), &h);
+	r->set_arg(k, 7u, sizeof(int), &num_tx);
+	r->set_arg(k, 8u, sizeof(int), &num_ty);
+	r->set_arg(k, 9u, sizeof(float), &bl);
+	r->set_arg(k, 10u, sizeof(float), &wl);
+	r->set_arg_svm(k, 11u, fusion_rate);
+	size_t gsz[2] = { (size_t)num_tx, (size_t)num_ty };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+static int
+m3_dispatch_dpc(m3_ocl_runner_t *r, const uint16_t *in_raw, const uint16_t *mean_down,
+                int w, int h, float bl, float wl, float k_noise, float sigma_noise,
+                int cfa, uint16_t *out_raw)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "defective_pixel_correction", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, in_raw);
+	r->set_arg_svm(k, 1u, mean_down);
+	r->set_arg(k, 2u, sizeof(int), &w);
+	r->set_arg(k, 3u, sizeof(int), &h);
+	r->set_arg(k, 4u, sizeof(float), &bl);
+	r->set_arg(k, 5u, sizeof(float), &wl);
+	r->set_arg(k, 6u, sizeof(float), &k_noise);
+	r->set_arg(k, 7u, sizeof(float), &sigma_noise);
+	r->set_arg(k, 8u, sizeof(int), &cfa);
+	r->set_arg_svm(k, 9u, out_raw);
+	size_t gsz[2] = { (size_t)(w >> 1), (size_t)(h >> 1) };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+/* ---- 5. End-to-End Stock-OpenCL Low-Light Multi-Frame RAW MFNR Engine ---- */
+int
+cam3ad_m3_exec_stock_ocl_mfnr_raw(
+    uint16_t *const *frames, uint32_t num_frames,
+    uint32_t width, uint32_t height,
+    int32_t camera_id, int32_t mode_id, int32_t iso,
+    float black_level, float white_level, int32_t cfa,
+    uint16_t *out_raw, cam3ad_m3_raw_quality_t *out_qual)
+{
+	if (frames == NULL || out_raw == NULL || num_frames < 1u || num_frames > CAM3AD_M3_MAX_TOTAL_FRAMES ||
+	    width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u ||
+	    white_level <= black_level) {
+		return -1;
+	}
+	for (uint32_t i = 0u; i < num_frames; i++) {
+		if (frames[i] == NULL) return -2;
+	}
+	if (out_qual != NULL) memset(out_qual, 0, sizeof(*out_qual));
+
+	const size_t npix = (size_t)width * (size_t)height;
+	const float anchor_std = m3_estimate_bayer_noise_std(frames[0], width, height);
+
+	cam3ad_stock_opencl_stats_t st_before;
+	cam3ad_stock_opencl_get_stats(&st_before);
+
+	m3_ocl_runner_t r;
+	if (m3_ocl_init(&r) != 0) return -3;
+
+	float k_noise = 0.0f, sigma_noise = 0.0f;
+	m3_stock_noise_params(camera_id, mode_id, iso, black_level, white_level, &k_noise, &sigma_noise);
+
+	const int w = (int)width;
+	const int h = (int)height;
+	const int w_8 = w >> 3;
+	const int h_8 = h >> 3;
+	const int half_tile_size = 16;
+	const int num_tx = (w >> 4) - 1;
+	const int num_ty = (h >> 4) - 1;
+	if (num_tx <= 0 || num_ty <= 0) {
+		m3_ocl_destroy(&r);
+		return -4;
+	}
+	const size_t num_tiles = (size_t)num_tx * (size_t)num_ty;
+	const size_t down_bytes = (size_t)w_8 * (size_t)h_8 * 4u * sizeof(uint16_t);
+
+	uint16_t *ref_mean = (uint16_t *)m3_svm_alloc(&r, down_bytes);
+	if (ref_mean == NULL) {
+		m3_ocl_destroy(&r);
+		return -5;
+	}
+
+	int rc = 0;
+	if (num_frames == 1u) {
+		/* Single-frame path: copy + Stock cal_mean_down + Stock DPC */
+		memcpy(out_raw, frames[0], npix * sizeof(uint16_t));
+		if (m3_dispatch_cal_mean_down(&r, out_raw, w, h, black_level, white_level, ref_mean) != 0 ||
+		    m3_dispatch_dpc(&r, out_raw, ref_mean, w, h, black_level, white_level,
+		                    k_noise, sigma_noise, cfa, out_raw) != 0) {
+			rc = -6;
+		}
+		m3_svm_free(&r, ref_mean);
+		m3_ocl_destroy(&r);
+		if (rc == 0 && out_qual != NULL) {
+			cam3ad_stock_opencl_stats_t st_after;
+			cam3ad_stock_opencl_get_stats(&st_after);
+			float fused_std = m3_estimate_bayer_noise_std(out_raw, width, height);
+			out_qual->anchor_noise_std = anchor_std;
+			out_qual->fused_noise_std = fused_std;
+			out_qual->snr_gain_db = (anchor_std > 1e-4f && fused_std > 1e-4f)
+			    ? 20.0f * log10f(anchor_std / fused_std) : 0.0f;
+			out_qual->ocl_dispatches = (uint32_t)(st_after.kernel_dispatches - st_before.kernel_dispatches);
+			out_qual->ocl_svm_peak_kb = (uint32_t)(st_after.svm_peak_bytes / 1024ULL);
+		}
+		return rc;
+	}
+
+	const uint32_t n_alt = num_frames - 1u;
+	uint16_t *alt_down = (uint16_t *)m3_svm_alloc(&r, down_bytes);
+	float    *var_tile = (float *)m3_svm_alloc(&r, num_tiles * 4u * sizeof(float));
+	int16_t  *align_res = (int16_t *)m3_svm_alloc(&r, (size_t)n_alt * num_tiles * 2u * sizeof(int16_t));
+	uint16_t *alt_mean_buf = (uint16_t *)m3_svm_alloc(&r, num_tiles * 64u * sizeof(uint16_t));
+	float    *fusion_rate = (float *)m3_svm_alloc(&r, (size_t)n_alt * num_tiles * sizeof(float));
+
+	if (!alt_down || !var_tile || !align_res || !alt_mean_buf || !fusion_rate) {
+		m3_svm_free(&r, fusion_rate);
+		m3_svm_free(&r, alt_mean_buf);
+		m3_svm_free(&r, align_res);
+		m3_svm_free(&r, var_tile);
+		m3_svm_free(&r, alt_down);
+		m3_svm_free(&r, ref_mean);
+		m3_ocl_destroy(&r);
+		return -7;
+	}
+
+	/* [01/32] cal_mean_down on anchor frame 0 */
+	rc = m3_dispatch_cal_mean_down(&r, frames[0], w, h, black_level, white_level, ref_mean);
+	/* [02/32] cal_tile_var on anchor frame 0 */
+	if (rc == 0) {
+		rc = m3_dispatch_cal_tile_var(&r, ref_mean, k_noise, sigma_noise, black_level, white_level,
+		                              w, h, num_tx, num_ty, half_tile_size, var_tile);
+	}
+
+	/* Align + [03/32] cal_alt_mean_down + [04/32] temporal_tile_fusion_rate for each alt frame */
+	for (uint32_t seq = 1u; rc == 0 && seq < num_frames; seq++) {
+		rc = m3_dispatch_cal_mean_down(&r, frames[seq], w, h, black_level, white_level, alt_down);
+		if (rc != 0) break;
+		int16_t *align_slice = align_res + (size_t)(seq - 1u) * num_tiles * 2u;
+		m3_estimate_tile_alignment(frames[0], frames[seq], w, h, ref_mean, alt_down, w_8, h_8, num_tx, num_ty, align_slice);
+		rc = m3_dispatch_cal_alt_mean_down(&r, frames[seq], align_res, w, h, num_tx, num_ty,
+		                                   (int)seq, black_level, white_level, alt_mean_buf);
+		if (rc != 0) break;
+		rc = m3_dispatch_temporal_tile_fusion_rate(&r, ref_mean, alt_mean_buf, var_tile,
+		                                           (int)seq, half_tile_size, w, h,
+		                                           num_tx, num_ty, black_level, white_level,
+		                                           fusion_rate);
+	}
+
+	/* Free alt_down & alt_mean_buf immediately before pixel merge to keep SVM watermark tight */
+	m3_svm_free(&r, alt_mean_buf);
+	alt_mean_buf = NULL;
+	m3_svm_free(&r, alt_down);
+	alt_down = NULL;
+
+	/* Measure tile fusion statistics (Stock convention: fusion_rate ~0 => static merge, ~1 => ghost reject) */
+	double sum_alt_w = 0.0;
+	uint64_t ghost_tiles = 0ULL;
+	const uint64_t total_alt_tiles = (uint64_t)n_alt * (uint64_t)num_tiles;
+	if (rc == 0) {
+		for (uint64_t i = 0ULL; i < total_alt_tiles; i++) {
+			float fr = m3_clamp_f(fusion_rate[i], 0.0f, 1.0f);
+			if (!isfinite(fr)) fr = 0.0f;
+			fusion_rate[i] = fr;
+			sum_alt_w += (double)(1.0f - fr);
+			if (fr > 0.5f) ghost_tiles++;
+		}
+
+		/* Row-streaming bilinear tile-weighted robust Bayer temporal merge (ZERO 48 MiB float buffer!) */
+		const float w_b = white_level - black_level;
+		const float k_dn = k_noise * w_b;
+		const float s_dn2 = sigma_noise * w_b * w_b;
+
+		for (int y = 0; y < h; y++) {
+			const float fy_t = ((float)y - 16.0f) * (1.0f / 16.0f);
+			const int ty0 = m3_clamp_i((int)floorf(fy_t), 0, num_ty - 1);
+			const int ty1 = m3_clamp_i(ty0 + 1, 0, num_ty - 1);
+			const float wy1 = m3_clamp_f(fy_t - (float)ty0, 0.0f, 1.0f);
+			const float wy0 = 1.0f - wy1;
+
+			const uint16_t *ref_row = frames[0] + (size_t)y * (size_t)w;
+			uint16_t *out_row = out_raw + (size_t)y * (size_t)w;
+
+			for (int x = 0; x < w; x++) {
+				const float fx_t = ((float)x - 16.0f) * (1.0f / 16.0f);
+				const int tx0 = m3_clamp_i((int)floorf(fx_t), 0, num_tx - 1);
+				const int tx1 = m3_clamp_i(tx0 + 1, 0, num_tx - 1);
+				const float wx1 = m3_clamp_f(fx_t - (float)tx0, 0.0f, 1.0f);
+				const float wx0 = 1.0f - wx1;
+
+				const size_t p00 = (size_t)ty0 * (size_t)num_tx + (size_t)tx0;
+				const size_t p01 = (size_t)ty0 * (size_t)num_tx + (size_t)tx1;
+				const size_t p10 = (size_t)ty1 * (size_t)num_tx + (size_t)tx0;
+				const size_t p11 = (size_t)ty1 * (size_t)num_tx + (size_t)tx1;
+
+				const float ref_v = (float)ref_row[x];
+				const float sig_dn = fmaxf(ref_v - black_level, 0.0f);
+				const float local_sigma = sqrtf(sig_dn * k_dn + s_dn2);
+				const float robust_thr = fmaxf(4.5f * local_sigma, 14.0f);
+				const float inv_thr2 = 1.0f / (robust_thr * robust_thr);
+
+				float acc = ref_v;
+				float wsum = 1.0f;
+
+				for (uint32_t seq = 1u; seq < num_frames; seq++) {
+					const size_t base_t = (size_t)(seq - 1u) * num_tiles;
+					/* Bilinearly interpolated Stock ghost-rejection weight */
+					const float fr =
+					    (fusion_rate[base_t + p00] * wx0 + fusion_rate[base_t + p01] * wx1) * wy0 +
+					    (fusion_rate[base_t + p10] * wx0 + fusion_rate[base_t + p11] * wx1) * wy1;
+					float w_alt = 1.0f - fr;
+					if (w_alt <= 0.005f) continue;
+
+					/* Align coordinate preserving exact Bayer CFA phase (even pixel offset = 2 * quad_offset) */
+					const int ox = (int)align_res[(base_t + p00) * 2u + 0u] * 2;
+					const int oy = (int)align_res[(base_t + p00) * 2u + 1u] * 2;
+					int sx = x + ox;
+					int sy = y + oy;
+					if (sx < 0) sx = x & 1;
+					else if (sx >= w) sx = (w - 2) + (x & 1);
+					if (sy < 0) sy = y & 1;
+					else if (sy >= h) sy = (h - 2) + (y & 1);
+
+					const float alt_v = (float)frames[seq][(size_t)sy * (size_t)w + (size_t)sx];
+					const float diff = alt_v - ref_v;
+					const float d2 = diff * diff * inv_thr2;
+					/* Smooth Tukey/Cauchy sub-tile outlier attenuation for moving edges */
+					if (d2 > 1.0f) {
+						w_alt /= (1.0f + (d2 - 1.0f) * (d2 - 1.0f) * 4.0f);
+					}
+					acc += alt_v * w_alt;
+					wsum += w_alt;
+				}
+				out_row[x] = m3_round_clamp_u16(acc / wsum, white_level);
+			}
+		}
+
+		/* [05/32] defective_pixel_correction on temporally merged RAW */
+		rc = m3_dispatch_cal_mean_down(&r, out_raw, w, h, black_level, white_level, ref_mean);
+		if (rc == 0) {
+			rc = m3_dispatch_dpc(&r, out_raw, ref_mean, w, h, black_level, white_level,
+			                     k_noise, sigma_noise, cfa, out_raw);
+		}
+	}
+
+	m3_svm_free(&r, fusion_rate);
+	m3_svm_free(&r, align_res);
+	m3_svm_free(&r, var_tile);
+	m3_svm_free(&r, ref_mean);
+	m3_ocl_destroy(&r);
+
+	if (rc == 0 && out_qual != NULL) {
+		cam3ad_stock_opencl_stats_t st_after;
+		cam3ad_stock_opencl_get_stats(&st_after);
+		const float fused_std = m3_estimate_bayer_noise_std(out_raw, width, height);
+		out_qual->anchor_noise_std = anchor_std;
+		out_qual->fused_noise_std = fused_std;
+		out_qual->snr_gain_db = (anchor_std > 1e-4f && fused_std > 1e-4f)
+		    ? 20.0f * log10f(anchor_std / fused_std) : 0.0f;
+		out_qual->mean_fusion_weight = (total_alt_tiles > 0ULL)
+		    ? (float)(sum_alt_w / (double)total_alt_tiles) : 0.0f;
+		out_qual->ghost_rejected_pct = (total_alt_tiles > 0ULL)
+		    ? (float)(100.0 * (double)ghost_tiles / (double)total_alt_tiles) : 0.0f;
+		out_qual->ocl_dispatches = (uint32_t)(st_after.kernel_dispatches - st_before.kernel_dispatches);
+		out_qual->ocl_svm_peak_kb = (uint32_t)(st_after.svm_peak_bytes / 1024ULL);
+	}
+	return rc;
+}
+
+/* ---- Helpers for Stage 3 Stock OpenCL HDR Kernel Dispatches ---- */
+static int
+m3_dispatch_raw_to_wb(m3_ocl_runner_t *r, const uint16_t *in_raw, float bl, float wl,
+                      int w, int h, float factor, const float *wb_svm, uint16_t *out_wb)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "raw_to_wb", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, in_raw);
+	r->set_arg(k, 1u, sizeof(float), &bl);
+	r->set_arg(k, 2u, sizeof(float), &wl);
+	r->set_arg(k, 3u, sizeof(int), &w);
+	r->set_arg(k, 4u, sizeof(int), &h);
+	r->set_arg(k, 5u, sizeof(float), &factor);
+	r->set_arg_svm(k, 6u, wb_svm);
+	r->set_arg_svm(k, 7u, out_wb);
+	size_t gsz[2] = { (size_t)((w + 7) >> 3), (size_t)h };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+static int
+m3_dispatch_cal_max_gray(m3_ocl_runner_t *r, const uint16_t *in_raw, const float *wb_svm,
+                         int half_w, int half_h, float bl, float factor, uint16_t *out_gray)
+{
+	int32_t err = CAM3AD_CL_SUCCESS;
+	void *k = r->create_kernel(r->program, "cal_max_gray", &err);
+	if (k == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(k, 0u, in_raw);
+	r->set_arg_svm(k, 1u, wb_svm);
+	r->set_arg(k, 2u, sizeof(int), &half_w);
+	r->set_arg(k, 3u, sizeof(int), &half_h);
+	r->set_arg(k, 4u, sizeof(float), &bl);
+	r->set_arg(k, 5u, sizeof(float), &factor);
+	r->set_arg_svm(k, 6u, out_gray);
+	size_t gsz[2] = { (size_t)half_w, (size_t)half_h };
+	err = r->enqueue(r->queue, k, 2u, NULL, gsz, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(k);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -2;
+}
+
+static int
+m3_dispatch_mean_blur_5_u8(m3_ocl_runner_t *r, const uint8_t *in_u8, int w, int h,
+                           uint8_t *tmp_u8, uint8_t *out_u8)
+{
+	if (w < 16 || h < 4) {
+		memcpy(out_u8, in_u8, (size_t)w * (size_t)h);
+		return 0;
+	}
+	int32_t err = CAM3AD_CL_SUCCESS;
+	int vec12_w = (w - 4 + 11) / 12;
+	if (vec12_w < 1) vec12_w = 1;
+	void *kl = r->create_kernel(r->program, "mean_blur_5_landscape", &err);
+	if (kl == NULL || err != CAM3AD_CL_SUCCESS) return -1;
+	r->set_arg_svm(kl, 0u, in_u8);
+	r->set_arg(kl, 1u, sizeof(int), &w);
+	r->set_arg(kl, 2u, sizeof(int), &h);
+	r->set_arg(kl, 3u, sizeof(int), &vec12_w);
+	r->set_arg_svm(kl, 4u, tmp_u8);
+	size_t gsz_l[2] = { (size_t)vec12_w, (size_t)h };
+	err = r->enqueue(r->queue, kl, 2u, NULL, gsz_l, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(kl);
+	if (err != CAM3AD_CL_SUCCESS) return -2;
+
+	int vec16_w = (w + 15) / 16;
+	void *kp = r->create_kernel(r->program, "mean_blur_5_portrait", &err);
+	if (kp == NULL || err != CAM3AD_CL_SUCCESS) return -3;
+	r->set_arg_svm(kp, 0u, tmp_u8);
+	r->set_arg(kp, 1u, sizeof(int), &w);
+	r->set_arg(kp, 2u, sizeof(int), &h);
+	r->set_arg(kp, 3u, sizeof(int), &vec16_w);
+	r->set_arg_svm(kp, 4u, out_u8);
+	size_t gsz_p[2] = { (size_t)vec16_w, (size_t)h };
+	err = r->enqueue(r->queue, kp, 2u, NULL, gsz_p, NULL, 0u, NULL, NULL);
+	r->finish(r->queue);
+	r->release_kernel(kp);
+	return (err == CAM3AD_CL_SUCCESS) ? 0 : -4;
+}
+
+/* ---- 6. End-to-End Stock-OpenCL High-Dynamic-Range Bright/Night DeghostHDR Engine ---- */
+int
+cam3ad_m3_exec_stock_ocl_hdr_raw(
+    uint16_t *const *normal_frames, uint32_t num_normal,
+    uint16_t *const *short_frames, uint32_t num_short,
+    uint32_t width, uint32_t height,
+    int32_t camera_id, int32_t iso_normal, int32_t iso_short,
+    float black_level, float white_level, int32_t cfa,
+    const float wb4[4], float hdr_gain, float adrc_gain, bool is_night_hdr,
+    uint16_t *out_raw, cam3ad_m3_raw_quality_t *out_qual)
+{
+	(void)iso_short;
+	(void)adrc_gain;
+	if (normal_frames == NULL || short_frames == NULL || out_raw == NULL ||
+	    num_normal < 1u || num_normal > CAM3AD_M3_MAX_NORMAL_FRAMES ||
+	    num_short < 1u || num_short > CAM3AD_M3_MAX_SHORT_FRAMES ||
+	    width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u ||
+	    white_level <= black_level) {
+		return -1;
+	}
+	for (uint32_t i = 0u; i < num_normal; i++) if (normal_frames[i] == NULL) return -2;
+	for (uint32_t i = 0u; i < num_short; i++)  if (short_frames[i] == NULL)  return -2;
+	if (out_qual != NULL) memset(out_qual, 0, sizeof(*out_qual));
+
+	const float eff_hdr_gain = (isfinite(hdr_gain) && hdr_gain > 1.25f) ? hdr_gain : 4.0f;
+	const int w = (int)width;
+	const int h = (int)height;
+	const int w2 = w >> 1;
+	const int h2 = h >> 1;
+	const int w4 = w >> 2;
+	const int h4 = h >> 2;
+	const size_t npix = (size_t)w * (size_t)h;
+	const size_t npix2 = (size_t)w2 * (size_t)h2;
+	const size_t npix4 = (size_t)w4 * (size_t)h4;
+
+	cam3ad_stock_opencl_stats_t st_before;
+	cam3ad_stock_opencl_get_stats(&st_before);
+
+	const float anchor_std = m3_estimate_bayer_noise_std(normal_frames[0], width, height);
+	const uint16_t clip_thr = (uint16_t)(white_level - 8.0f);
+	uint64_t clipped_before = 0ULL;
+	for (size_t i = 0u; i < npix; i++) {
+		if (normal_frames[0][i] >= clip_thr) clipped_before++;
+	}
+
+	/* Step 1: Temporally denoise normal burst via Stock MFNR if num_normal >= 2 */
+	uint16_t *normal_fused = (uint16_t *)malloc(npix * sizeof(uint16_t));
+	if (normal_fused == NULL) return -3;
+	cam3ad_m3_raw_quality_t mfnr_q;
+	memset(&mfnr_q, 0, sizeof(mfnr_q));
+	if (num_normal >= 2u) {
+		int mrc = cam3ad_m3_exec_stock_ocl_mfnr_raw(normal_frames, num_normal, width, height,
+		    camera_id, is_night_hdr ? NX_MFNR_MODE_NIGHT : NX_MFNR_MODE_NORMAL,
+		    iso_normal, black_level, white_level, cfa, normal_fused, &mfnr_q);
+		if (mrc != 0) {
+			free(normal_fused);
+			return -4;
+		}
+	} else {
+		memcpy(normal_fused, normal_frames[0], npix * sizeof(uint16_t));
+	}
+
+	m3_ocl_runner_t r;
+	if (m3_ocl_init(&r) != 0) {
+		free(normal_fused);
+		return -5;
+	}
+
+	/* Normalize white balance gains so min(wb) == 1.0f (Stock raw_to_wb / hdr_merge contract) */
+	float wb_local[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+	if (wb4 != NULL) {
+		float wmin = 1e9f;
+		for (int c = 0; c < 4; c++) {
+			float v = (isfinite(wb4[c]) && wb4[c] > 0.1f) ? wb4[c] : 1.0f;
+			wb_local[c] = v;
+			if (v < wmin) wmin = v;
+		}
+		if (wmin > 0.0f) {
+			for (int c = 0; c < 4; c++) wb_local[c] /= wmin;
+		}
+	}
+
+	float    *wb_svm = (float *)m3_svm_alloc(&r, 4u * sizeof(float));
+	float    *wb_unity = (float *)m3_svm_alloc(&r, 4u * sizeof(float));
+	uint16_t *under_wb = (uint16_t *)m3_svm_alloc(&r, npix * sizeof(uint16_t));
+	uint16_t *normal_max_g = (uint16_t *)m3_svm_alloc(&r, npix2 * sizeof(uint16_t));
+	uint16_t *under_max_g = (uint16_t *)m3_svm_alloc(&r, npix2 * sizeof(uint16_t));
+	uint8_t  *weight0 = (uint8_t *)m3_svm_alloc(&r, npix2 * sizeof(uint8_t));
+	uint8_t  *weight0_tmp = (uint8_t *)m3_svm_alloc(&r, npix2 * sizeof(uint8_t));
+	uint8_t  *weight0_blur = (uint8_t *)m3_svm_alloc(&r, npix2 * sizeof(uint8_t));
+	uint8_t  *ghost_half = (uint8_t *)m3_svm_alloc(&r, npix2 * sizeof(uint8_t));
+
+	if (!wb_svm || !wb_unity || !under_wb || !normal_max_g || !under_max_g ||
+	    !weight0 || !weight0_tmp || !weight0_blur || !ghost_half) {
+		m3_svm_free(&r, ghost_half);
+		m3_svm_free(&r, weight0_blur);
+		m3_svm_free(&r, weight0_tmp);
+		m3_svm_free(&r, weight0);
+		m3_svm_free(&r, under_max_g);
+		m3_svm_free(&r, normal_max_g);
+		m3_svm_free(&r, under_wb);
+		m3_svm_free(&r, wb_unity);
+		m3_svm_free(&r, wb_svm);
+		m3_ocl_destroy(&r);
+		free(normal_fused);
+		return -6;
+	}
+	memcpy(wb_svm, wb_local, 4u * sizeof(float));
+	wb_unity[0] = 1.0f; wb_unity[1] = 1.0f; wb_unity[2] = 1.0f; wb_unity[3] = 1.0f;
+
+	int rc = 0;
+	const float w_b = white_level - black_level;
+
+	/* Step 2: [28/32] raw_to_wb on short frame 0 -> 16-bit WB-scaled under_wb */
+	rc = m3_dispatch_raw_to_wb(&r, short_frames[0], black_level, white_level, w, h,
+	                           65535.0f / w_b, wb_svm, under_wb);
+
+	/* Step 3: Dual-short DeghostHDR ([10/32] cal_mismatch_mask -> [19/32] ghost_fix ->
+	 *         [24,25/32] mean_blur_5 -> [23/32] low_deghost_merge) when num_short >= 2 */
+	uint64_t mismatch_ghost_px = 0ULL;
+	if (rc == 0 && num_short >= 2u) {
+		uint8_t *mm = (uint8_t *)m3_svm_alloc(&r, npix4);
+		uint8_t *gf = (uint8_t *)m3_svm_alloc(&r, npix4);
+		uint8_t *gb_tmp = (uint8_t *)m3_svm_alloc(&r, npix4);
+		uint8_t *gb_out = (uint8_t *)m3_svm_alloc(&r, npix4);
+		float   *H_id = (float *)m3_svm_alloc(&r, 9u * sizeof(float));
+		if (!mm || !gf || !gb_tmp || !gb_out || !H_id) {
+			rc = -7;
+		} else {
+			int32_t err = CAM3AD_CL_SUCCESS;
+			void *k_mm = r.create_kernel(r.program, "cal_mismatch_mask", &err);
+			if (k_mm != NULL && err == CAM3AD_CL_SUCCESS) {
+				r.set_arg_svm(k_mm, 0u, under_wb);
+				r.set_arg_svm(k_mm, 1u, normal_fused);
+				r.set_arg_svm(k_mm, 2u, wb_svm);
+				r.set_arg(k_mm, 3u, sizeof(float), &black_level);
+				r.set_arg(k_mm, 4u, sizeof(float), &white_level);
+				r.set_arg(k_mm, 5u, sizeof(int), &w);
+				r.set_arg(k_mm, 6u, sizeof(int), &h);
+				r.set_arg(k_mm, 7u, sizeof(float), &eff_hdr_gain);
+				r.set_arg_svm(k_mm, 8u, mm);
+				size_t g4[2] = { (size_t)w4, (size_t)h4 };
+				err = r.enqueue(r.queue, k_mm, 2u, NULL, g4, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(k_mm);
+			}
+			if (err != CAM3AD_CL_SUCCESS) rc = -8;
+
+			if (rc == 0) {
+				void *k_gf = r.create_kernel(r.program, "ghost_fix", &err);
+				if (k_gf != NULL && err == CAM3AD_CL_SUCCESS) {
+					int sz = 3, thr = 4;
+					r.set_arg_svm(k_gf, 0u, mm);
+					r.set_arg(k_gf, 1u, sizeof(int), &w4);
+					r.set_arg(k_gf, 2u, sizeof(int), &h4);
+					r.set_arg(k_gf, 3u, sizeof(int), &sz);
+					r.set_arg(k_gf, 4u, sizeof(int), &thr);
+					r.set_arg_svm(k_gf, 5u, gf);
+					size_t g4[2] = { (size_t)w4, (size_t)h4 };
+					err = r.enqueue(r.queue, k_gf, 2u, NULL, g4, NULL, 0u, NULL, NULL);
+					r.finish(r.queue);
+					r.release_kernel(k_gf);
+				}
+				if (err != CAM3AD_CL_SUCCESS) rc = -9;
+			}
+			if (rc == 0) {
+				for (size_t i = 0u; i < npix4; i++) {
+					if (gf[i] == 0u) mismatch_ghost_px++;
+					gf[i] = (gf[i] != 0u) ? 255u : 0u;
+				}
+				rc = m3_dispatch_mean_blur_5_u8(&r, gf, w4, h4, gb_tmp, gb_out);
+			}
+			if (rc == 0) {
+				H_id[0] = 1.0f; H_id[1] = 0.0f; H_id[2] = 0.0f;
+				H_id[3] = 0.0f; H_id[4] = 1.0f; H_id[5] = 0.0f;
+				H_id[6] = 0.0f; H_id[7] = 0.0f; H_id[8] = 1.0f;
+				void *k_ldm = r.create_kernel(r.program, "low_deghost_merge", &err);
+				if (k_ldm != NULL && err == CAM3AD_CL_SUCCESS) {
+					r.set_arg_svm(k_ldm, 0u, under_wb);
+					r.set_arg_svm(k_ldm, 1u, short_frames[1]);
+					r.set_arg_svm(k_ldm, 2u, normal_fused);
+					r.set_arg_svm(k_ldm, 3u, gb_out);
+					r.set_arg_svm(k_ldm, 4u, H_id);
+					r.set_arg_svm(k_ldm, 5u, wb_svm);
+					r.set_arg(k_ldm, 6u, sizeof(float), &eff_hdr_gain);
+					r.set_arg(k_ldm, 7u, sizeof(float), &black_level);
+					r.set_arg(k_ldm, 8u, sizeof(float), &white_level);
+					r.set_arg(k_ldm, 9u, sizeof(int), &w);
+					r.set_arg(k_ldm, 10u, sizeof(int), &h);
+					size_t g2[2] = { (size_t)w2, (size_t)h2 };
+					err = r.enqueue(r.queue, k_ldm, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+					r.finish(r.queue);
+					r.release_kernel(k_ldm);
+				}
+				if (err != CAM3AD_CL_SUCCESS) rc = -10;
+			}
+		}
+		m3_svm_free(&r, H_id);
+		m3_svm_free(&r, gb_out);
+		m3_svm_free(&r, gb_tmp);
+		m3_svm_free(&r, gf);
+		m3_svm_free(&r, mm);
+	}
+
+	/* Step 4: [09/32] cal_max_gray -> [08/32] cal_init_surround_merge_weight ->
+	 *         [07/32] cal_ghost_mask -> [24,25/32] mean_blur_5 */
+	if (rc == 0) {
+		rc = m3_dispatch_cal_max_gray(&r, normal_fused, wb_svm, w2, h2,
+		                              black_level, 1.0f / w_b, normal_max_g);
+	}
+	if (rc == 0) {
+		rc = m3_dispatch_cal_max_gray(&r, under_wb, wb_unity, w2, h2,
+		                              0.0f, 1.0f / 65535.0f, under_max_g);
+	}
+	if (rc == 0) {
+		int32_t err = CAM3AD_CL_SUCCESS;
+		void *k_w = r.create_kernel(r.program, "cal_init_surround_merge_weight", &err);
+		if (k_w != NULL && err == CAM3AD_CL_SUCCESS) {
+			r.set_arg_svm(k_w, 0u, under_max_g);
+			r.set_arg_svm(k_w, 1u, normal_max_g);
+			r.set_arg(k_w, 2u, sizeof(int), &w2);
+			r.set_arg(k_w, 3u, sizeof(int), &h2);
+			r.set_arg(k_w, 4u, sizeof(float), &eff_hdr_gain);
+			r.set_arg_svm(k_w, 5u, weight0);
+			size_t g2[2] = { (size_t)w2, (size_t)h2 };
+			err = r.enqueue(r.queue, k_w, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+			r.finish(r.queue);
+			r.release_kernel(k_w);
+		}
+		if (err != CAM3AD_CL_SUCCESS) rc = -11;
+	}
+	if (rc == 0) {
+		int32_t err = CAM3AD_CL_SUCCESS;
+		void *k_gm = r.create_kernel(r.program, "cal_ghost_mask", &err);
+		if (k_gm != NULL && err == CAM3AD_CL_SUCCESS) {
+			r.set_arg_svm(k_gm, 0u, under_max_g);
+			r.set_arg_svm(k_gm, 1u, normal_max_g);
+			r.set_arg_svm(k_gm, 2u, weight0);
+			r.set_arg_svm(k_gm, 3u, normal_fused);
+			r.set_arg(k_gm, 4u, sizeof(float), &black_level);
+			r.set_arg(k_gm, 5u, sizeof(float), &white_level);
+			r.set_arg(k_gm, 6u, sizeof(int), &w);
+			r.set_arg(k_gm, 7u, sizeof(int), &h);
+			r.set_arg(k_gm, 8u, sizeof(float), &eff_hdr_gain);
+			r.set_arg_svm(k_gm, 9u, ghost_half);
+			size_t g2[2] = { (size_t)w2, (size_t)h2 };
+			err = r.enqueue(r.queue, k_gm, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+			r.finish(r.queue);
+			r.release_kernel(k_gm);
+		}
+		if (err != CAM3AD_CL_SUCCESS) rc = -12;
+	}
+	uint64_t ghost_half_px = 0ULL;
+	if (rc == 0) {
+		for (size_t i = 0u; i < npix2; i++) {
+			if (ghost_half[i] == 0u) ghost_half_px++;
+		}
+		rc = m3_dispatch_mean_blur_5_u8(&r, weight0, w2, h2, weight0_tmp, weight0_blur);
+	}
+
+	/* Release intermediate half-res maps before allocating hdr_f32 (48 MiB at 12MP) */
+	m3_svm_free(&r, ghost_half);   ghost_half = NULL;
+	m3_svm_free(&r, weight0_tmp);  weight0_tmp = NULL;
+	m3_svm_free(&r, weight0);      weight0 = NULL;
+	m3_svm_free(&r, under_max_g);  under_max_g = NULL;
+	m3_svm_free(&r, normal_max_g); normal_max_g = NULL;
+	m3_svm_free(&r, wb_unity);     wb_unity = NULL;
+
+	/* Step 5: [21/32] hdr_merge -> full dynamic range linear Bayer hdr_f32[w * h] */
+	float *hdr_f32 = NULL;
+	if (rc == 0) {
+		hdr_f32 = (float *)m3_svm_alloc(&r, npix * sizeof(float));
+		if (hdr_f32 == NULL) {
+			rc = -13;
+		} else {
+			int32_t err = CAM3AD_CL_SUCCESS;
+			void *k_hm = r.create_kernel(r.program, "hdr_merge", &err);
+			if (k_hm != NULL && err == CAM3AD_CL_SUCCESS) {
+				r.set_arg_svm(k_hm, 0u, normal_fused);
+				r.set_arg_svm(k_hm, 1u, under_wb);
+				r.set_arg_svm(k_hm, 2u, weight0_blur);
+				r.set_arg_svm(k_hm, 3u, wb_svm);
+				r.set_arg(k_hm, 4u, sizeof(float), &eff_hdr_gain);
+				r.set_arg(k_hm, 5u, sizeof(int), &w);
+				r.set_arg(k_hm, 6u, sizeof(int), &h);
+				r.set_arg(k_hm, 7u, sizeof(float), &black_level);
+				r.set_arg(k_hm, 8u, sizeof(float), &white_level);
+				r.set_arg_svm(k_hm, 9u, hdr_f32);
+				size_t g2[2] = { (size_t)w2, (size_t)h2 };
+				err = r.enqueue(r.queue, k_hm, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(k_hm);
+			}
+			if (err != CAM3AD_CL_SUCCESS) rc = -14;
+		}
+	}
+
+	/* Free normal_fused & under_wb & weight0_blur BEFORE allocating tone-map pyramid (Jetsam tight!) */
+	free(normal_fused);
+	normal_fused = NULL;
+	m3_svm_free(&r, under_wb);     under_wb = NULL;
+	m3_svm_free(&r, weight0_blur); weight0_blur = NULL;
+
+	/* Step 6: Stock Multi-Scale Raw Tone-Mapping:
+	 *   [30/32] tone_map_raw_preprocess -> [18/32] gen_merge_inputs ->
+	 *   [16/32] gauss_down_5 -> [17/32] gauss_down_5_f32 (4 levels) ->
+	 *   [26/32] merge_laplace -> [27/32] merge_laplace_u16 -> [29/32] tm_ratio */
+	if (rc == 0) {
+		float    *tm_in = (float *)m3_svm_alloc(&r, npix2 * sizeof(float));
+		uint8_t  *tm_mask = (uint8_t *)m3_svm_alloc(&r, npix2 * sizeof(uint8_t));
+		uint16_t *pyr0_u16 = (uint16_t *)m3_svm_alloc(&r, npix2 * 4u * sizeof(uint16_t));
+		if (!tm_in || !tm_mask || !pyr0_u16) {
+			rc = -15;
+		} else {
+			memset(tm_mask, 255, npix2);
+			int32_t err = CAM3AD_CL_SUCCESS;
+			void *k_pre = r.create_kernel(r.program, "tone_map_raw_preprocess", &err);
+			if (k_pre != NULL && err == CAM3AD_CL_SUCCESS) {
+				int ls_zero = 0;
+				const float *null_lsc = NULL;
+				r.set_arg_svm(k_pre, 0u, hdr_f32);
+				r.set_arg_svm(k_pre, 1u, null_lsc);
+				r.set_arg_svm(k_pre, 2u, wb_svm);
+				r.set_arg(k_pre, 3u, sizeof(int), &cfa);
+				r.set_arg(k_pre, 4u, sizeof(int), &w);
+				r.set_arg(k_pre, 5u, sizeof(int), &h);
+				r.set_arg(k_pre, 6u, sizeof(int), &ls_zero);
+				r.set_arg(k_pre, 7u, sizeof(int), &ls_zero);
+				r.set_arg(k_pre, 8u, sizeof(float), &black_level);
+				r.set_arg(k_pre, 9u, sizeof(float), &white_level);
+				r.set_arg_svm(k_pre, 10u, tm_in);
+				size_t g2[2] = { (size_t)w2, (size_t)h2 };
+				err = r.enqueue(r.queue, k_pre, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(k_pre);
+			}
+			if (err != CAM3AD_CL_SUCCESS) rc = -16;
+
+			/* Generate 4 virtual exposures: gain0=1.0 (highlights), gain_i=sqrt(G), gain1=G (normal), gain2=G*lift */
+			if (rc == 0) {
+				float g0 = 1.0f;
+				float gi = sqrtf(eff_hdr_gain);
+				float g1 = eff_hdr_gain;
+				float g2v = eff_hdr_gain * (is_night_hdr ? 1.45f : 1.15f);
+				void *k_gen = r.create_kernel(r.program, "gen_merge_inputs", &err);
+				if (k_gen != NULL && err == CAM3AD_CL_SUCCESS) {
+					r.set_arg_svm(k_gen, 0u, tm_in);
+					r.set_arg_svm(k_gen, 1u, tm_mask);
+					r.set_arg(k_gen, 2u, sizeof(int), &w2);
+					r.set_arg(k_gen, 3u, sizeof(int), &h2);
+					r.set_arg(k_gen, 4u, sizeof(float), &g0);
+					r.set_arg(k_gen, 5u, sizeof(float), &g1);
+					r.set_arg(k_gen, 6u, sizeof(float), &g2v);
+					r.set_arg(k_gen, 7u, sizeof(float), &gi);
+					r.set_arg_svm(k_gen, 8u, pyr0_u16);
+					size_t g2[2] = { (size_t)w2, (size_t)h2 };
+					err = r.enqueue(r.queue, k_gen, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+					r.finish(r.queue);
+					r.release_kernel(k_gen);
+				}
+				if (err != CAM3AD_CL_SUCCESS) rc = -17;
+			}
+			m3_svm_free(&r, tm_mask);
+			tm_mask = NULL;
+
+			/* 5-level Stock Gaussian-Laplacian Exposure Fusion Pyramid */
+			enum { PYR_LVLS = 5 };
+			int pw[PYR_LVLS], ph[PYR_LVLS];
+			float *pyr_f[PYR_LVLS] = { NULL, NULL, NULL, NULL, NULL };
+			float *mrg_f[PYR_LVLS] = { NULL, NULL, NULL, NULL, NULL };
+			pw[0] = w2; ph[0] = h2;
+			int n_lvls = 1;
+			for (int lv = 1; lv < PYR_LVLS; lv++) {
+				int nw = (pw[lv - 1] + 1) / 2;
+				int nh = (ph[lv - 1] + 1) / 2;
+				if (nw < 4 || nh < 4) break;
+				pw[lv] = nw;
+				ph[lv] = nh;
+				n_lvls = lv + 1;
+			}
+
+			for (int lv = 1; rc == 0 && lv < n_lvls; lv++) {
+				pyr_f[lv] = (float *)m3_svm_alloc(&r, (size_t)pw[lv] * (size_t)ph[lv] * 4u * sizeof(float));
+				if (pyr_f[lv] == NULL) { rc = -18; break; }
+				const char *kname = (lv == 1) ? "gauss_down_5" : "gauss_down_5_f32";
+				void *kd = r.create_kernel(r.program, kname, &err);
+				if (kd == NULL || err != CAM3AD_CL_SUCCESS) { rc = -19; break; }
+				if (lv == 1) r.set_arg_svm(kd, 0u, pyr0_u16);
+				else         r.set_arg_svm(kd, 0u, pyr_f[lv - 1]);
+				r.set_arg(kd, 1u, sizeof(int), &pw[lv - 1]);
+				r.set_arg(kd, 2u, sizeof(int), &ph[lv - 1]);
+				r.set_arg_svm(kd, 3u, pyr_f[lv]);
+				r.set_arg(kd, 4u, sizeof(int), &pw[lv]);
+				r.set_arg(kd, 5u, sizeof(int), &ph[lv]);
+				size_t gd[2] = { (size_t)pw[lv], (size_t)ph[lv] };
+				err = r.enqueue(r.queue, kd, 2u, NULL, gd, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(kd);
+				if (err != CAM3AD_CL_SUCCESS) { rc = -20; break; }
+			}
+
+			/* Base level exposure fusion at coarsest pyramid level */
+			if (rc == 0) {
+				const int top = n_lvls - 1;
+				const size_t top_n = (size_t)pw[top] * (size_t)ph[top];
+				mrg_f[top] = (float *)m3_svm_alloc(&r, top_n * sizeof(float));
+				if (mrg_f[top] == NULL) {
+					rc = -21;
+				} else {
+					for (size_t i = 0u; i < top_n; i++) {
+						const float *c4 = (top == 0) ? NULL : (pyr_f[top] + i * 4u);
+						float v[4];
+						if (c4 != NULL) {
+							for (int c = 0; c < 4; c++) v[c] = c4[c];
+						} else {
+							for (int c = 0; c < 4; c++) v[c] = (float)pyr0_u16[i * 4u + (size_t)c];
+						}
+						float wsum = 0.0f, acc = 0.0f;
+						for (int c = 0; c < 4; c++) {
+							float d = v[c] / 65535.0f - 0.5f;
+							float wt = expf(-12.5f * d * d);
+							acc += v[c] * wt;
+							wsum += wt;
+						}
+						mrg_f[top][i] = (wsum > 1e-6f) ? (acc / wsum) : v[1];
+					}
+				}
+			}
+
+			/* Reconstruct Laplacian pyramid top -> 0 via Stock merge_laplace & merge_laplace_u16 */
+			const float w_central = 1.0f;
+			for (int lv = n_lvls - 2; rc == 0 && lv >= 0; lv--) {
+				mrg_f[lv] = (float *)m3_svm_alloc(&r, (size_t)pw[lv] * (size_t)ph[lv] * sizeof(float));
+				if (mrg_f[lv] == NULL) { rc = -22; break; }
+				const char *kname = (lv == 0) ? "merge_laplace_u16" : "merge_laplace";
+				void *km = r.create_kernel(r.program, kname, &err);
+				if (km == NULL || err != CAM3AD_CL_SUCCESS) { rc = -23; break; }
+				r.set_arg_svm(km, 0u, mrg_f[lv + 1]);
+				r.set_arg_svm(km, 1u, pyr_f[lv + 1]);
+				if (lv == 0) r.set_arg_svm(km, 2u, pyr0_u16);
+				else         r.set_arg_svm(km, 2u, pyr_f[lv]);
+				r.set_arg(km, 3u, sizeof(int), &pw[lv + 1]);
+				r.set_arg(km, 4u, sizeof(int), &ph[lv + 1]);
+				r.set_arg(km, 5u, sizeof(int), &pw[lv]);
+				r.set_arg(km, 6u, sizeof(int), &ph[lv]);
+				r.set_arg(km, 7u, sizeof(float), &w_central);
+				r.set_arg_svm(km, 8u, mrg_f[lv]);
+				size_t gm[2] = { (size_t)pw[lv], (size_t)ph[lv] };
+				err = r.enqueue(r.queue, km, 2u, NULL, gm, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(km);
+				/* Immediately free consumed coarser level to keep Jetsam peak tight */
+				m3_svm_free(&r, mrg_f[lv + 1]); mrg_f[lv + 1] = NULL;
+				m3_svm_free(&r, pyr_f[lv + 1]); pyr_f[lv + 1] = NULL;
+				if (err != CAM3AD_CL_SUCCESS) { rc = -24; break; }
+			}
+
+			/* Free pyr0_u16 BEFORE allocating ratio_u16 (24 MiB at 12MP) */
+			m3_svm_free(&r, pyr0_u16);
+			pyr0_u16 = NULL;
+
+			/* [29/32] tm_ratio: upsample tone-map gain map (w/2 x h/2) -> (w x h) u16 */
+			if (rc == 0 && mrg_f[0] != NULL) {
+				uint16_t *ratio_u16 = (uint16_t *)m3_svm_alloc(&r, npix * sizeof(uint16_t));
+				if (ratio_u16 == NULL) {
+					rc = -25;
+				} else {
+					float g0 = 1.0f;
+					float isp_g = 1.0f;
+					float max_g = eff_hdr_gain * (is_night_hdr ? 1.5f : 1.25f);
+					float min_v = 16.0f;
+					void *kt = r.create_kernel(r.program, "tm_ratio", &err);
+					if (kt != NULL && err == CAM3AD_CL_SUCCESS) {
+						r.set_arg_svm(kt, 0u, tm_in);
+						r.set_arg_svm(kt, 1u, mrg_f[0]);
+						r.set_arg(kt, 2u, sizeof(int), &w2);
+						r.set_arg(kt, 3u, sizeof(int), &h2);
+						r.set_arg(kt, 4u, sizeof(float), &g0);
+						r.set_arg(kt, 5u, sizeof(float), &isp_g);
+						r.set_arg(kt, 6u, sizeof(float), &max_g);
+						r.set_arg(kt, 7u, sizeof(float), &min_v);
+						r.set_arg_svm(kt, 8u, ratio_u16);
+						size_t gt[2] = { (size_t)w, (size_t)h };
+						err = r.enqueue(r.queue, kt, 2u, NULL, gt, NULL, 0u, NULL, NULL);
+						r.finish(r.queue);
+						r.release_kernel(kt);
+					}
+					if (err != CAM3AD_CL_SUCCESS) {
+						rc = -26;
+					} else {
+						/* Apply smooth linear tone-map gain to hdr_f32 Bayer -> 10-bit out_raw */
+						const float ratio_scale = max_g / 65535.0f;
+						for (size_t i = 0u; i < npix; i++) {
+							float lin = fmaxf(hdr_f32[i] - black_level, 0.0f);
+							float g_px = (float)ratio_u16[i] * ratio_scale;
+							/* Preserve highlight shoulder roll-off so recovered highlights stay crisp & unclipped */
+							float mapped = lin * g_px;
+							if (mapped > w_b * 0.85f) {
+								float excess = (mapped - w_b * 0.85f) / (w_b * 0.15f);
+								mapped = w_b * (0.85f + 0.145f * (excess / (1.0f + excess)));
+							}
+							out_raw[i] = m3_round_clamp_u16(mapped + black_level, white_level);
+						}
+					}
+					m3_svm_free(&r, ratio_u16);
+				}
+			}
+
+			for (int lv = 0; lv < PYR_LVLS; lv++) {
+				m3_svm_free(&r, mrg_f[lv]);
+				m3_svm_free(&r, pyr_f[lv]);
+			}
+		}
+		m3_svm_free(&r, pyr0_u16);
+		m3_svm_free(&r, tm_mask);
+		m3_svm_free(&r, tm_in);
+	}
+
+	m3_svm_free(&r, hdr_f32);
+	m3_svm_free(&r, wb_svm);
+	m3_ocl_destroy(&r);
+
+	if (rc == 0 && out_qual != NULL) {
+		cam3ad_stock_opencl_stats_t st_after;
+		cam3ad_stock_opencl_get_stats(&st_after);
+		const float fused_std = m3_estimate_bayer_noise_std(out_raw, width, height);
+		uint64_t clipped_after = 0ULL;
+		uint64_t recovered_px = 0ULL;
+		for (size_t i = 0u; i < npix; i++) {
+			if (out_raw[i] >= clip_thr) clipped_after++;
+			if (normal_frames[0][i] >= clip_thr && out_raw[i] < clip_thr) recovered_px++;
+		}
+		out_qual->anchor_noise_std = anchor_std;
+		out_qual->fused_noise_std = fused_std;
+		out_qual->snr_gain_db = (anchor_std > 1e-4f && fused_std > 1e-4f)
+		    ? 20.0f * log10f(anchor_std / fused_std) : 0.0f;
+		out_qual->mean_fusion_weight = (num_normal >= 2u) ? mfnr_q.mean_fusion_weight : 1.0f;
+		const double ghost_pct_half = (npix2 > 0u) ? (100.0 * (double)ghost_half_px / (double)npix2) : 0.0;
+		const double ghost_pct_mm = (npix4 > 0u) ? (100.0 * (double)mismatch_ghost_px / (double)npix4) : 0.0;
+		out_qual->ghost_rejected_pct = (float)((ghost_pct_half >= ghost_pct_mm) ? ghost_pct_half : ghost_pct_mm);
+		out_qual->hl_clipped_before_pct = (float)(100.0 * (double)clipped_before / (double)npix);
+		out_qual->hl_clipped_after_pct = (float)(100.0 * (double)clipped_after / (double)npix);
+		out_qual->hl_recovered_pct = (clipped_before > 0ULL)
+		    ? (float)(100.0 * (double)recovered_px / (double)clipped_before) : 100.0f;
+		out_qual->ocl_dispatches = (uint32_t)(st_after.kernel_dispatches - st_before.kernel_dispatches);
+		out_qual->ocl_svm_peak_kb = (uint32_t)(st_after.svm_peak_bytes / 1024ULL);
+	}
+	return rc;
+}
+
+/* ---- 7. Unified M3+M4 Multi-Frame Orchestrator ---- */
+int
+cam3ad_m3_m4_execute_multiframe(
+    const cam3ad_m3_m4_fusion_ops_t *ops,
+    const cam3ad_m3_mf_req_t *req,
+    const uint8_t *mf_shm_base, size_t mf_shm_bytes,
+    uint8_t *out_buf, uint32_t out_cap,
+    cam3ad_m3_mf_resp_t *resp_out)
+{
+	if (req == NULL || mf_shm_base == NULL || out_buf == NULL || resp_out == NULL) {
+		return -1;
+	}
+	memset(resp_out, 0, sizeof(*resp_out));
+	const uint64_t t_start = m3_mono_us();
+
+	const uint32_t width = req->width;
+	const uint32_t height = req->height;
+	const uint32_t min_stride = (width * 5u) / 4u;
+	const uint32_t stride = (req->stride >= min_stride) ? req->stride : min_stride;
+	const uint32_t total_req_frames = req->num_normal + req->num_short;
+	if (width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u ||
+	    req->num_normal < 1u || total_req_frames > CAM3AD_M3_MAX_TOTAL_FRAMES ||
+	    req->total_shm_bytes > mf_shm_bytes) {
+		resp_out->status = -2;
+		return -2;
+	}
+
+	/* Collect normal & short slot indices from request slots[] */
+	uint32_t norm_idx[CAM3AD_M3_MAX_NORMAL_FRAMES];
+	uint32_t short_idx[CAM3AD_M3_MAX_SHORT_FRAMES];
+	uint32_t n_norm_found = 0u, n_short_found = 0u;
+	for (uint32_t i = 0u; i < total_req_frames; i++) {
+		const cam3ad_m3_mf_frame_slot_t *sl = &req->slots[i];
+		const uint64_t end_off = (uint64_t)sl->shm_offset + (uint64_t)sl->byte_length;
+		if (sl->byte_length < (uint64_t)stride * (uint64_t)height || end_off > (uint64_t)mf_shm_bytes) {
+			resp_out->status = -3;
+			return -3;
+		}
+		if (sl->is_short != 0u) {
+			if (n_short_found < CAM3AD_M3_MAX_SHORT_FRAMES) short_idx[n_short_found++] = i;
+		} else {
+			if (n_norm_found < CAM3AD_M3_MAX_NORMAL_FRAMES) norm_idx[n_norm_found++] = i;
+		}
+	}
+	if (n_norm_found < 1u) {
+		resp_out->status = -4;
+		return -4;
+	}
+
+	/* Step 1: Select route & run Jetsam Zero-Kill Memory Budget Planner */
+	const cam3ad_m3_route_t sel_route = cam3ad_m3_select_route(req);
+	const uint32_t rss_start_kb = (ops != NULL && ops->get_rss_kb != NULL)
+	    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+	const bool m4_warm = (ops != NULL && ops->is_m4_warm_active != NULL)
+	    ? ops->is_m4_warm_active(ops->user_ctx) : false;
+
+	cam3ad_m3_jetsam_plan_t plan;
+	if (cam3ad_m3_plan_jetsam_budget(width, height, n_norm_found, n_short_found, sel_route,
+	                                 rss_start_kb, m4_warm,
+	                                 CAM3AD_M3_JETSAM_SOFT_MB, CAM3AD_M3_JETSAM_HARD_MB,
+	                                 &plan) != 0) {
+		resp_out->status = -5;
+		return -5;
+	}
+	resp_out->route_used = (uint32_t)plan.route;
+	resp_out->normal_used = plan.eff_normal_frames;
+	resp_out->short_used = plan.eff_short_frames;
+	resp_out->predicted_peak_mb = plan.predicted_peak_mb;
+	if (plan.frames_capped) resp_out->resp_flags |= CAM3AD_M3_RESP_F_FRAMES_CAPPED;
+
+	/* Step 2: Synchronously park M4 warm dual-ICP BEFORE multi-frame RAW16 allocations */
+	if (plan.need_park_m4_warm && ops != NULL && ops->park_m4_warm != NULL) {
+		if (ops->park_m4_warm(ops->user_ctx) == 0) {
+			resp_out->resp_flags |= CAM3AD_M3_RESP_F_M4_PARKED;
+		}
+	}
+
+	const uint32_t raw10_bytes = stride * height;
+	const bool skip_m4 = (req->flags & CAM3AD_M3_MF_F_SKIP_M4_ISP) != 0u;
+	uint32_t peak_rss_kb = rss_start_kb;
+
+	/* Fast Bypass 1F path: zero RAW16 unpack, zero M3 compute, straight to M4 Dual-ICP */
+	if (plan.route == CAM3AD_M3_ROUTE_BYPASS_1F) {
+		const cam3ad_m3_mf_frame_slot_t *s0 = &req->slots[norm_idx[0]];
+		const uint8_t *raw0 = mf_shm_base + s0->shm_offset;
+		cam3ad_m3_m4_handoff_t hoff;
+		cam3ad_m3_compute_m4_handoff(plan.route, 1u, 0u,
+		                             s0->sensor_gain, s0->digital_gain, req->adrc_gain, 1.0f, &hoff);
+		resp_out->post_m3_eff_gain = hoff.eff_sensor_gain;
+		resp_out->post_m3_drc_gain = hoff.eff_drc_gain;
+		resp_out->resp_flags |= CAM3AD_M3_RESP_F_ZERO_SVM_LEAK;
+		if (skip_m4) {
+			if (out_cap < raw10_bytes) { resp_out->status = -6; return -6; }
+			memcpy(out_buf, raw0, raw10_bytes);
+			resp_out->out_width = width;
+			resp_out->out_height = height;
+			resp_out->out_stride = stride;
+			resp_out->out_bytes = raw10_bytes;
+			resp_out->out_format = 1u;
+		} else {
+			if (ops == NULL || ops->render_m4_still == NULL) { resp_out->status = -7; return -7; }
+			uint64_t t_m4 = m3_mono_us();
+			uint32_t ob = 0u, os = 0u, ofmt = 3u;
+			int r4 = ops->render_m4_still(ops->user_ctx, req, &hoff, raw0, raw10_bytes,
+			                              out_buf, out_cap, &ob, &os, &ofmt);
+			resp_out->m4_isp_us = (uint32_t)(m3_mono_us() - t_m4);
+			if (r4 != 0) { resp_out->status = r4; return r4; }
+			resp_out->out_width = width;
+			resp_out->out_height = height;
+			resp_out->out_stride = os;
+			resp_out->out_bytes = ob;
+			resp_out->out_format = ofmt;
+			resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_M4_ICP;
+		}
+		resp_out->peak_rss_kb = peak_rss_kb;
+		resp_out->total_us = (uint32_t)(m3_mono_us() - t_start);
+		resp_out->status = 0;
+		return 0;
+	}
+
+	/* Step 3: Enforce OpenCL SVM hard memory cap from Jetsam plan */
+	const size_t prev_ocl_limit = cam3ad_stock_opencl_get_mem_limit();
+	cam3ad_stock_opencl_set_mem_limit(plan.ocl_mem_limit_bytes);
+
+	/* Step 4: Unpack selected MIPI RAW10 slots -> uint16_t[W*H] and IMMEDIATELY purge MF SHM */
+	const size_t raw16_bytes = (size_t)width * (size_t)height * sizeof(uint16_t);
+	uint16_t *norm_u16[CAM3AD_M3_MAX_NORMAL_FRAMES] = { 0 };
+	uint16_t *short_u16[CAM3AD_M3_MAX_SHORT_FRAMES] = { 0 };
+	uint16_t *fused_u16 = (uint16_t *)malloc(raw16_bytes);
+	int rc = (fused_u16 != NULL) ? 0 : -10;
+
+	const uint64_t t_unp0 = m3_mono_us();
+	for (uint32_t i = 0u; rc == 0 && i < plan.eff_normal_frames; i++) {
+		norm_u16[i] = (uint16_t *)malloc(raw16_bytes);
+		if (norm_u16[i] == NULL) { rc = -11; break; }
+		const cam3ad_m3_mf_frame_slot_t *sl = &req->slots[norm_idx[i]];
+		rc = cam3ad_m3_unpack_mipi_raw10(mf_shm_base + sl->shm_offset, width, height, stride, norm_u16[i]);
+	}
+	for (uint32_t i = 0u; rc == 0 && i < plan.eff_short_frames; i++) {
+		short_u16[i] = (uint16_t *)malloc(raw16_bytes);
+		if (short_u16[i] == NULL) { rc = -12; break; }
+		const cam3ad_m3_mf_frame_slot_t *sl = &req->slots[short_idx[i]];
+		rc = cam3ad_m3_unpack_mipi_raw10(mf_shm_base + sl->shm_offset, width, height, stride, short_u16[i]);
+	}
+	resp_out->m3_unpack_us = (uint32_t)(m3_mono_us() - t_unp0);
+
+	/* Immediately release/purge multi-frame packed RAW10 SHM BEFORE M3 internal allocations! */
+	if (plan.need_purge_mf_shm_early && ops != NULL && ops->release_mf_shm != NULL) {
+		ops->release_mf_shm(ops->user_ctx);
+		resp_out->resp_flags |= CAM3AD_M3_RESP_F_SHM_PURGED;
+	}
+
+	/* Step 5: Execute M3 algorithm (prefer genuine Stock libmfnr_network.so if initialized & not forced OCL) */
+	const float bl = (req->black_level > 0u) ? (float)req->black_level : 64.0f;
+	const float wl = (req->white_level > req->black_level) ? (float)req->white_level : 1023.0f;
+	const int32_t mode_id = ((req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u)
+	    ? NX_MFNR_MODE_NIGHT : NX_MFNR_MODE_NORMAL;
+	const float wb4[4] = {
+		(req->wb_r > 0.1f) ? req->wb_r : 1.0f,
+		(req->wb_g > 0.1f) ? req->wb_g : 1.0f,
+		(req->wb_g > 0.1f) ? req->wb_g : 1.0f,
+		(req->wb_b > 0.1f) ? req->wb_b : 1.0f,
+	};
+	const int32_t iso0 = (req->slots[norm_idx[0]].iso > 0) ? req->slots[norm_idx[0]].iso : 800;
+	const int32_t iso_s = (plan.eff_short_frames > 0u && req->slots[short_idx[0]].iso > 0)
+	    ? req->slots[short_idx[0]].iso : (iso0 / 4 > 50 ? iso0 / 4 : 50);
+
+	cam3ad_m3_raw_quality_t raw_q;
+	memset(&raw_q, 0, sizeof(raw_q));
+	const uint64_t t_algo0 = m3_mono_us();
+
+	cam3ad_mfnr_ctx_t *stock_ctx = (ops != NULL) ? (cam3ad_mfnr_ctx_t *)ops->stock_mfnr_ctx : NULL;
+	const bool force_ocl_engine = (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) != 0u;
+	bool ran_stock_so = false;
+
+	if (rc == 0 && !force_ocl_engine && stock_ctx != NULL && stock_ctx->initialized && stock_ctx->model_loaded) {
+		cam3ad_mfnr_frame_desc_t fdesc;
+		memset(&fdesc, 0, sizeof(fdesc));
+		fdesc.camera_id = (int32_t)req->camera_id;
+		fdesc.mode_id = mode_id;
+		fdesc.width = (int32_t)width;
+		fdesc.height = (int32_t)height;
+		fdesc.num_frames = (int32_t)plan.eff_normal_frames;
+		for (uint32_t i = 0u; i < plan.eff_normal_frames; i++) {
+			int32_t si = req->slots[norm_idx[i]].iso;
+			fdesc.iso[i] = (si > 0) ? si : iso0;
+		}
+		fdesc.black_level = bl;
+		fdesc.white_level = wl;
+		fdesc.cfa = (int32_t)(req->bayer & 3u);
+		fdesc.network_input_depth_gain = 1.0f;
+		fdesc.depth_gain = 1.0f;
+
+		if (plan.route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
+			if (cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16) == 0) {
+				ran_stock_so = true;
+			}
+		} else if (plan.route == CAM3AD_M3_ROUTE_STAGE2_MFNR) {
+			if (cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16) == 0) {
+				ran_stock_so = true;
+			}
+		} else if ((plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&
+		           stock_ctx->hdr_ready) {
+			cam3ad_mfnr_hdr_desc_t hdesc;
+			memset(&hdesc, 0, sizeof(hdesc));
+			hdesc.low_raw = short_u16[0];
+			hdesc.low_raw2 = (plan.eff_short_frames >= 2u) ? short_u16[1] : NULL;
+			hdesc.low_black_level = bl;
+			hdesc.low_white_level = wl;
+			hdesc.iso_low = iso_s;
+			hdesc.is_night_hdr = (mode_id == NX_MFNR_MODE_NIGHT);
+			hdesc.use_10bit_output = true;
+			hdesc.wb_r = wb4[0];
+			hdesc.wb_gr = wb4[1];
+			hdesc.wb_gb = wb4[2];
+			hdesc.wb_b = wb4[3];
+			hdesc.hdr_gain = (req->hdr_gain > 1.0f) ? req->hdr_gain : 4.0f;
+			hdesc.isp_gain = 1.0f;
+			hdesc.adrc_gain = (req->adrc_gain >= 1.0f) ? req->adrc_gain : 1.0f;
+			hdesc.preview_brightness = req->preview_brightness;
+			hdesc.zoom = (req->zoom_ratio > 1.0f) ? req->zoom_ratio : 1.0f;
+			int hrc = (plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && hdesc.low_raw2 != NULL)
+			    ? cam3ad_mfnr_run_stage3_deghost_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16)
+			    : cam3ad_mfnr_run_stage3_raw_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16);
+			if (hrc == 0) ran_stock_so = true;
+		}
+		if (ran_stock_so) {
+			resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_STOCK_SO;
+			float a_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
+			float f_std = m3_estimate_bayer_noise_std(fused_u16, width, height);
+			raw_q.snr_gain_db = (a_std > 1e-4f && f_std > 1e-4f) ? 20.0f * log10f(a_std / f_std) : 0.0f;
+		}
+	}
+
+	if (rc == 0 && !ran_stock_so) {
+		if (plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) {
+			rc = cam3ad_m3_exec_stock_ocl_hdr_raw(
+			    norm_u16, plan.eff_normal_frames, short_u16, plan.eff_short_frames,
+			    width, height, (int32_t)req->camera_id, iso0, iso_s,
+			    bl, wl, (int32_t)(req->bayer & 3u), wb4, req->hdr_gain, req->adrc_gain,
+			    (mode_id == NX_MFNR_MODE_NIGHT), fused_u16, &raw_q);
+		} else {
+			rc = cam3ad_m3_exec_stock_ocl_mfnr_raw(
+			    norm_u16, plan.eff_normal_frames, width, height,
+			    (int32_t)req->camera_id, mode_id, iso0, bl, wl,
+			    (int32_t)(req->bayer & 3u), fused_u16, &raw_q);
+		}
+		if (rc == 0) {
+			resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_STOCK_OCL;
+		}
+	}
+	resp_out->m3_algo_us = (uint32_t)(m3_mono_us() - t_algo0);
+
+	/* Sample peak RSS during M3 before freeing RAW16 buffers */
+	const uint32_t rss_mid_kb = (ops != NULL && ops->get_rss_kb != NULL)
+	    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+	if (rss_mid_kb > peak_rss_kb) peak_rss_kb = rss_mid_kb;
+
+	/* Immediately free ALL input RAW16 buffers BEFORE packing & M4 ICP stage */
+	for (uint32_t i = 0u; i < CAM3AD_M3_MAX_NORMAL_FRAMES; i++) {
+		free(norm_u16[i]);
+		norm_u16[i] = NULL;
+	}
+	for (uint32_t i = 0u; i < CAM3AD_M3_MAX_SHORT_FRAMES; i++) {
+		free(short_u16[i]);
+		short_u16[i] = NULL;
+	}
+
+	/* Restore previous OpenCL memory limit and audit 0-leak SVM invariant */
+	cam3ad_stock_opencl_set_mem_limit(prev_ocl_limit);
+	cam3ad_stock_opencl_stats_t ocl_end;
+	cam3ad_stock_opencl_get_stats(&ocl_end);
+	if (ocl_end.svm_live_bytes == 0u && ocl_end.buf_live_bytes == 0u) {
+		resp_out->resp_flags |= CAM3AD_M3_RESP_F_ZERO_SVM_LEAK;
+	}
+	resp_out->m3_svm_peak_kb = (raw_q.ocl_svm_peak_kb > 0u)
+	    ? raw_q.ocl_svm_peak_kb : (uint32_t)(ocl_end.svm_peak_bytes / 1024ULL);
+	resp_out->ocl_dispatches = raw_q.ocl_dispatches;
+	resp_out->m3_snr_gain_db = raw_q.snr_gain_db;
+	resp_out->m3_hl_recovery_pct = raw_q.hl_recovered_pct;
+	resp_out->m3_ghost_reject_pct = raw_q.ghost_rejected_pct;
+
+	if (rc != 0) {
+		free(fused_u16);
+		resp_out->peak_rss_kb = peak_rss_kb;
+		resp_out->total_us = (uint32_t)(m3_mono_us() - t_start);
+		resp_out->status = rc;
+		return rc;
+	}
+
+	/* Step 6: Pack fused 10-bit RAW16 -> MIPI RAW10 and immediately free fused_u16 */
+	uint8_t *fused_raw10 = NULL;
+	if (skip_m4) {
+		if (out_cap < raw10_bytes) {
+			free(fused_u16);
+			resp_out->status = -20;
+			return -20;
+		}
+		fused_raw10 = out_buf;
+	} else {
+		fused_raw10 = (uint8_t *)malloc(raw10_bytes);
+		if (fused_raw10 == NULL) {
+			free(fused_u16);
+			resp_out->status = -21;
+			return -21;
+		}
+	}
+
+	const uint64_t t_pk0 = m3_mono_us();
+	rc = cam3ad_m3_pack_mipi_raw10(fused_u16, width, height, stride, fused_raw10);
+	resp_out->m3_pack_us = (uint32_t)(m3_mono_us() - t_pk0);
+	free(fused_u16);
+	fused_u16 = NULL;
+
+	if (rc != 0) {
+		if (!skip_m4) free(fused_raw10);
+		resp_out->status = -22;
+		return -22;
+	}
+
+	/* Step 7: Compute post-M3 -> M4 handoff & invoke M4 Dual-ICP OFE+IPE680 (if !skip_m4) */
+	const cam3ad_m3_mf_frame_slot_t *s0 = &req->slots[norm_idx[0]];
+	cam3ad_m3_m4_handoff_t hoff;
+	cam3ad_m3_compute_m4_handoff(plan.route, plan.eff_normal_frames, plan.eff_short_frames,
+	                             s0->sensor_gain, s0->digital_gain, req->adrc_gain, req->hdr_gain,
+	                             &hoff);
+	resp_out->post_m3_eff_gain = hoff.eff_sensor_gain;
+	resp_out->post_m3_drc_gain = hoff.eff_drc_gain;
+
+	if (skip_m4) {
+		resp_out->out_width = width;
+		resp_out->out_height = height;
+		resp_out->out_stride = stride;
+		resp_out->out_bytes = raw10_bytes;
+		resp_out->out_format = 1u; /* MIPI RAW10 */
+	} else {
+		if (ops == NULL || ops->render_m4_still == NULL) {
+			free(fused_raw10);
+			resp_out->status = -23;
+			return -23;
+		}
+		const uint64_t t_m4 = m3_mono_us();
+		uint32_t ob = 0u, os = 0u, ofmt = 3u;
+		rc = ops->render_m4_still(ops->user_ctx, req, &hoff, fused_raw10, raw10_bytes,
+		                          out_buf, out_cap, &ob, &os, &ofmt);
+		resp_out->m4_isp_us = (uint32_t)(m3_mono_us() - t_m4);
+		free(fused_raw10);
+		if (rc != 0) {
+			resp_out->status = rc;
+			return rc;
+		}
+		resp_out->out_width = width;
+		resp_out->out_height = height;
+		resp_out->out_stride = os;
+		resp_out->out_bytes = ob;
+		resp_out->out_format = ofmt;
+		resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_M4_ICP;
+	}
+
+	const uint32_t rss_end_kb = (ops != NULL && ops->get_rss_kb != NULL)
+	    ? ops->get_rss_kb(ops->user_ctx) : cam3ad_m3_get_rss_kb();
+	if (rss_end_kb > peak_rss_kb) peak_rss_kb = rss_end_kb;
+	resp_out->peak_rss_kb = peak_rss_kb;
+	resp_out->total_us = (uint32_t)(m3_mono_us() - t_start);
+	resp_out->status = 0;
+	return 0;
+}

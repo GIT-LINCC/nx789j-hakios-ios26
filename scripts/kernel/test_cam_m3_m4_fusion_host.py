@@ -1,0 +1,1117 @@
+#!/usr/bin/env python3
+"""
+Host & Cross-Compile End-to-End Verification Suite for M3+M4 Multi-Frame Fusion:
+  - Gate 1: Pure LF (CR=0), forbidden-token hygiene, opcode non-overlap (9/10/11 > 8), M2/M4 isolation
+  - Gate 2: C11 (ASan+LSan+UBSan) & C++17 (-Werror) ABI, Jetsam Zero-Kill budget matrix (<384 MiB Soft),
+            OpenCL SVM OOM cap & 0-leak invariant, bit-exact MIPI RAW10 round-trip, post-M3->M4 handoff,
+            end-to-end orchestrator ordering, and live AF_UNIX CAM3AD_OP_UDC_DEHAZE strided IPC test
+  - Gate 3: Offline Low-Light Night MFNR Golden Metrics (real OV50E40 12MP 4096x3072 bursts + moving
+            ghost rejection + 16/16 hot-pixel DPC + NV12 PSNR/SSIM/CIEDE2000)
+  - Gate 4: Offline Bright/Night DeghostHDR (4N+2S, 4x & 8x HDR gain) Golden Metrics (real OV50E40 12MP
+            highlight recovery >=85%, dual-short deghosting, shadow SNR gain, peak SVM <150 MiB, 0 leaks)
+  - Gate 5: arm64 cam3ad (14-TU -Werror + custom-x18-abi entitlement + codesign -v) & arm64e cam3ad_client.o
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+FORBIDDEN_TOKEN = "anni" + "bale"
+
+M3F_FILES = [
+    "userland/cam3ad/cam3ad_m3_m4_fusion.h",
+    "userland/cam3ad/cam3ad_m3_m4_fusion.c",
+    "userland/cam3ad/cam3ad_stock_opencl_shim.h",
+    "userland/cam3ad/cam3ad_stock_opencl_shim.c",
+    "userland/cam3ad/cam3ad_main.c",
+    "userland/cam3ad_client.h",
+    "userland/cam3ad_client.c",
+    "docs/M3_M4_MULTIFRAME_FUSION_DESIGN.md",
+]
+
+ISOLATED_M2_M4_HEADERS = [
+    "cam3ad_m2_cdm.h",
+    "cam3ad_ofehwl.h",
+    "cam3ad_ipehwl.h",
+    "cam3ad_csl_shim.h",
+]
+
+
+def gate1_hygiene_and_isolation(repo: pathlib.Path) -> None:
+    for rel in M3F_FILES:
+        fp = repo / rel
+        assert fp.is_file(), f"Missing required M3+M4 file: {rel}"
+        raw = fp.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {rel} (must be pure LF)"
+        assert FORBIDDEN_TOKEN.encode() not in raw.lower(), f"Forbidden token in {rel}"
+
+    hdr_txt = (repo / "userland/cam3ad/cam3ad_m3_m4_fusion.h").read_text(encoding="utf-8")
+    src_txt = (repo / "userland/cam3ad/cam3ad_m3_m4_fusion.c").read_text(encoding="utf-8")
+    assert "#define CAM3AD_OP_UDC_DEHAZE       9u" in hdr_txt, "Opcode 9 mismatch"
+    assert "#define CAM3AD_OP_RENDER_STILL_MF  10u" in hdr_txt, "Opcode 10 mismatch"
+    assert "#define CAM3AD_OP_M3_STATUS        11u" in hdr_txt, "Opcode 11 mismatch"
+
+    for iso in ISOLATED_M2_M4_HEADERS:
+        assert iso not in hdr_txt, f"cam3ad_m3_m4_fusion.h must not depend on {iso}"
+        assert iso not in src_txt, f"cam3ad_m3_m4_fusion.c must not depend on {iso}"
+
+    print(f"  [PASS] Gate 1 Hygiene & Isolation: {len(M3F_FILES)} files pure LF (CR=0), opcodes 9/10/11 non-overlapping, 0 M2/M4 header coupling")
+
+
+CPP_ABI_TEST = r"""
+#include "cam3ad_m3_m4_fusion.h"
+#include <cstdio>
+int main() {
+    static_assert(sizeof(cam3ad_udc_dehaze_req_t) == 64u, "udc req");
+    static_assert(sizeof(cam3ad_udc_dehaze_resp_t) == 32u, "udc resp");
+    static_assert(sizeof(cam3ad_m3_mf_frame_slot_t) == 32u, "slot");
+    static_assert(sizeof(cam3ad_m3_mf_req_t) == 384u, "mf req");
+    static_assert(sizeof(cam3ad_m3_mf_resp_t) == 96u, "mf resp");
+    static_assert(sizeof(cam3ad_m3_status_resp_t) == 64u, "status resp");
+    static_assert(CAM3AD_OP_UDC_DEHAZE == 9u, "op9");
+    static_assert(CAM3AD_OP_RENDER_STILL_MF == 10u, "op10");
+    static_assert(CAM3AD_OP_M3_STATUS == 11u, "op11");
+    std::printf("CPP17_ABI_OK\n");
+    return 0;
+}
+"""
+
+C_HARNESS_SRC = r"""
+#define _POSIX_C_SOURCE 200809L
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+#include "cam3ad_client.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+typedef void *(*cl_svm_alloc_t)(void *, uint64_t, size_t, uint32_t);
+typedef void  (*cl_svm_free_t)(void *, void *);
+
+/* ---- Lightweight Deterministic Bayer RGGB -> sRGB -> BT.601 NV12 + Quality Metrics (PSNR, SSIM, CIEDE2000) ---- */
+static inline float clampf01(float v) { return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v); }
+static inline float srgb_gamma(float x) {
+    x = clampf01(x);
+    return (x <= 0.0031308f) ? (12.92f * x) : (1.055f * powf(x, 1.0f / 2.4f) - 0.055f);
+}
+
+static void bayer_rggb_to_nv12(const uint16_t *raw, uint32_t w, uint32_t h,
+                               float bl, float wl, const float wb[3], float exposure_gain,
+                               uint8_t *out_y, uint8_t *out_uv)
+{
+    const float inv_rng = 1.0f / fmaxf(wl - bl, 1.0f);
+    const uint32_t w2 = w / 2u, h2 = h / 2u;
+    for (uint32_t by = 0u; by < h2; by++) {
+        for (uint32_t bx = 0u; bx < w2; bx++) {
+            const uint32_t y0 = by * 2u, x0 = bx * 2u;
+            float r  = fmaxf((float)raw[(size_t)y0 * w + x0] - bl, 0.0f) * inv_rng * wb[0] * exposure_gain;
+            float gr = fmaxf((float)raw[(size_t)y0 * w + x0 + 1u] - bl, 0.0f) * inv_rng * wb[1] * exposure_gain;
+            float gb = fmaxf((float)raw[(size_t)(y0 + 1u) * w + x0] - bl, 0.0f) * inv_rng * wb[1] * exposure_gain;
+            float b  = fmaxf((float)raw[(size_t)(y0 + 1u) * w + x0 + 1u] - bl, 0.0f) * inv_rng * wb[2] * exposure_gain;
+            float g  = 0.5f * (gr + gb);
+
+            /* Stock OV50E40 D65 CCM */
+            float rc = clampf01( 1.696336f * r - 0.640615f * g - 0.055722f * b);
+            float gc = clampf01(-0.380870f * r + 1.731415f * g - 0.350545f * b);
+            float bc = clampf01(-0.051131f * r - 0.701524f * g + 1.752656f * b);
+
+            float rs = srgb_gamma(rc) * 255.0f;
+            float gs = srgb_gamma(gc) * 255.0f;
+            float bs = srgb_gamma(bc) * 255.0f;
+
+            float yv = 0.299f * rs + 0.587f * gs + 0.114f * bs;
+            float uv = -0.168736f * rs - 0.331264f * gs + 0.5f * bs + 128.0f;
+            float vv =  0.5f * rs - 0.418688f * gs - 0.081312f * bs + 128.0f;
+
+            uint8_t y8 = (uint8_t)fminf(fmaxf(yv + 0.5f, 0.0f), 255.0f);
+            uint8_t u8 = (uint8_t)fminf(fmaxf(uv + 0.5f, 0.0f), 255.0f);
+            uint8_t v8 = (uint8_t)fminf(fmaxf(vv + 0.5f, 0.0f), 255.0f);
+
+            /* Preserve fine 1px luma detail via per-pixel G/R/B ratio */
+            float lum_base = fmaxf(0.299f * r + 0.587f * g + 0.114f * b, 1e-4f);
+            float p4[4] = { r, gr, gb, b };
+            int dy4[4] = { 0, 0, 1, 1 }, dx4[4] = { 0, 1, 0, 1 };
+            for (int k = 0; k < 4; k++) {
+                float ratio = fminf(fmaxf(p4[k] / lum_base, 0.65f), 1.45f);
+                float py = yv * powf(ratio, 0.25f);
+                out_y[(size_t)(y0 + (uint32_t)dy4[k]) * w + (x0 + (uint32_t)dx4[k])] =
+                    (uint8_t)fminf(fmaxf(py + 0.5f, 0.0f), 255.0f);
+            }
+            (void)y8;
+            out_uv[(size_t)by * w + bx * 2u + 0u] = u8;
+            out_uv[(size_t)by * w + bx * 2u + 1u] = v8;
+        }
+    }
+}
+
+static void rgb_to_lab(float r8, float g8, float b8, double *L, double *a, double *b)
+{
+    double rgb[3] = { r8 / 255.0, g8 / 255.0, b8 / 255.0 };
+    for (int i = 0; i < 3; i++) {
+        rgb[i] = (rgb[i] <= 0.04045) ? (rgb[i] / 12.92) : pow((rgb[i] + 0.055) / 1.055, 2.4);
+    }
+    double X = (0.4124564 * rgb[0] + 0.3575761 * rgb[1] + 0.1804375 * rgb[2]) / 0.95047;
+    double Y = (0.2126729 * rgb[0] + 0.7151522 * rgb[1] + 0.0721750 * rgb[2]) / 1.00000;
+    double Z = (0.0193339 * rgb[0] + 0.1191920 * rgb[1] + 0.9503041 * rgb[2]) / 1.08883;
+    double xyz[3] = { X, Y, Z };
+    for (int i = 0; i < 3; i++) {
+        xyz[i] = (xyz[i] > 0.008856) ? cbrt(xyz[i]) : (7.787 * xyz[i] + 16.0 / 116.0);
+    }
+    *L = 116.0 * xyz[1] - 16.0;
+    *a = 500.0 * (xyz[0] - xyz[1]);
+    *b = 200.0 * (xyz[1] - xyz[2]);
+}
+
+static double ciede2000(double L1, double a1, double b1, double L2, double a2, double b2)
+{
+    const double pi = 3.14159265358979323846;
+    double C1 = sqrt(a1 * a1 + b1 * b1), C2 = sqrt(a2 * a2 + b2 * b2);
+    double Cb = 0.5 * (C1 + C2);
+    double Cb7 = pow(Cb, 7.0);
+    double G = 0.5 * (1.0 - sqrt(Cb7 / (Cb7 + pow(25.0, 7.0))));
+    double a1p = (1.0 + G) * a1, a2p = (1.0 + G) * a2;
+    double C1p = sqrt(a1p * a1p + b1 * b1), C2p = sqrt(a2p * a2p + b2 * b2);
+    double h1p = (C1p < 1e-9) ? 0.0 : fmod(atan2(b1, a1p) * 180.0 / pi + 360.0, 360.0);
+    double h2p = (C2p < 1e-9) ? 0.0 : fmod(atan2(b2, a2p) * 180.0 / pi + 360.0, 360.0);
+    double dLp = L2 - L1, dCp = C2p - C1p;
+    double dhp = 0.0;
+    if (C1p * C2p > 1e-9) {
+        double d = h2p - h1p;
+        if (fabs(d) <= 180.0) dhp = d;
+        else if (d > 180.0) dhp = d - 360.0;
+        else dhp = d + 360.0;
+    }
+    double dHp = 2.0 * sqrt(C1p * C2p) * sin((dhp * 0.5) * pi / 180.0);
+    double Lbp = 0.5 * (L1 + L2), Cbp = 0.5 * (C1p + C2p);
+    double hbp = h1p + h2p;
+    if (C1p * C2p > 1e-9) {
+        if (fabs(h1p - h2p) <= 180.0) hbp = 0.5 * (h1p + h2p);
+        else if (h1p + h2p < 360.0) hbp = 0.5 * (h1p + h2p + 360.0);
+        else hbp = 0.5 * (h1p + h2p - 360.0);
+    }
+    double T = 1.0 - 0.17 * cos((hbp - 30.0) * pi / 180.0) + 0.24 * cos((2.0 * hbp) * pi / 180.0) +
+               0.32 * cos((3.0 * hbp + 6.0) * pi / 180.0) - 0.20 * cos((4.0 * hbp - 63.0) * pi / 180.0);
+    double dtheta = 30.0 * exp(-pow((hbp - 275.0) / 25.0, 2.0));
+    double Cbp7 = pow(Cbp, 7.0);
+    double Rc = 2.0 * sqrt(Cbp7 / (Cbp7 + pow(25.0, 7.0)));
+    double L50 = Lbp - 50.0;
+    double Sl = 1.0 + (0.015 * L50 * L50) / sqrt(20.0 + L50 * L50);
+    double Sc = 1.0 + 0.045 * Cbp;
+    double Sh = 1.0 + 0.015 * Cbp * T;
+    double Rt = -sin(2.0 * dtheta * pi / 180.0) * Rc;
+    double tL = dLp / Sl, tC = dCp / Sc, tH = dHp / Sh;
+    return sqrt(tL * tL + tC * tC + tH * tH + Rt * tC * tH);
+}
+
+typedef struct {
+    double psnr_y;
+    double ssim_y;
+    double de00;
+} nv12_metrics_t;
+
+static nv12_metrics_t compute_nv12_metrics_roi(
+    const uint8_t *y_a, const uint8_t *uv_a,
+    const uint8_t *y_b, const uint8_t *uv_b,
+    uint32_t w, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh)
+{
+    nv12_metrics_t m = { 0.0, 0.0, 0.0 };
+    double mse = 0.0;
+    uint64_t cnt = 0ULL;
+    for (uint32_t y = y0; y < y0 + rh; y++) {
+        for (uint32_t x = x0; x < x0 + rw; x++) {
+            double d = (double)y_a[(size_t)y * w + x] - (double)y_b[(size_t)y * w + x];
+            mse += d * d;
+            cnt++;
+        }
+    }
+    mse /= (double)(cnt > 0ULL ? cnt : 1ULL);
+    m.psnr_y = (mse > 1e-9) ? (10.0 * log10((255.0 * 255.0) / mse)) : 99.0;
+
+    /* 8x8 block SSIM over ROI */
+    const double C1 = (0.01 * 255.0) * (0.01 * 255.0);
+    const double C2 = (0.03 * 255.0) * (0.03 * 255.0);
+    double ssim_sum = 0.0;
+    uint64_t blk_cnt = 0ULL;
+    for (uint32_t y = y0; y + 8u <= y0 + rh; y += 8u) {
+        for (uint32_t x = x0; x + 8u <= x0 + rw; x += 8u) {
+            double ma = 0.0, mb = 0.0;
+            for (uint32_t dy = 0u; dy < 8u; dy++) {
+                for (uint32_t dx = 0u; dx < 8u; dx++) {
+                    ma += (double)y_a[(size_t)(y + dy) * w + (x + dx)];
+                    mb += (double)y_b[(size_t)(y + dy) * w + (x + dx)];
+                }
+            }
+            ma /= 64.0; mb /= 64.0;
+            double va = 0.0, vb = 0.0, cov = 0.0;
+            for (uint32_t dy = 0u; dy < 8u; dy++) {
+                for (uint32_t dx = 0u; dx < 8u; dx++) {
+                    double da = (double)y_a[(size_t)(y + dy) * w + (x + dx)] - ma;
+                    double db = (double)y_b[(size_t)(y + dy) * w + (x + dx)] - mb;
+                    va += da * da; vb += db * db; cov += da * db;
+                }
+            }
+            va /= 63.0; vb /= 63.0; cov /= 63.0;
+            ssim_sum += ((2.0 * ma * mb + C1) * (2.0 * cov + C2)) /
+                        ((ma * ma + mb * mb + C1) * (va + vb + C2));
+            blk_cnt++;
+        }
+    }
+    m.ssim_y = (blk_cnt > 0ULL) ? (ssim_sum / (double)blk_cnt) : 1.0;
+
+    /* Mean color shift CIEDE2000 over 32x32 averaged patches (measures true color-cast, not single-pixel noise) */
+    double de_sum = 0.0;
+    uint64_t de_cnt = 0ULL;
+    const uint32_t ps = 32u;
+    for (uint32_t y = y0; y + ps <= y0 + rh; y += ps) {
+        for (uint32_t x = x0; x + ps <= x0 + rw; x += ps) {
+            double ya = 0.0, ua = 0.0, va = 0.0, yb = 0.0, ub = 0.0, vb = 0.0;
+            uint64_t pn = 0ULL;
+            for (uint32_t dy = 0u; dy < ps; dy += 2u) {
+                for (uint32_t dx = 0u; dx < ps; dx += 2u) {
+                    uint32_t py = y + dy, px = x + dx;
+                    ya += (double)y_a[(size_t)py * w + px];
+                    ua += (double)uv_a[(size_t)(py / 2u) * w + (px & ~1u) + 0u] - 128.0;
+                    va += (double)uv_a[(size_t)(py / 2u) * w + (px & ~1u) + 1u] - 128.0;
+                    yb += (double)y_b[(size_t)py * w + px];
+                    ub += (double)uv_b[(size_t)(py / 2u) * w + (px & ~1u) + 0u] - 128.0;
+                    vb += (double)uv_b[(size_t)(py / 2u) * w + (px & ~1u) + 1u] - 128.0;
+                    pn++;
+                }
+            }
+            ya /= (double)pn; ua /= (double)pn; va /= (double)pn;
+            yb /= (double)pn; ub /= (double)pn; vb /= (double)pn;
+            float ra = (float)fmin(fmax(ya + 1.402 * va, 0.0), 255.0);
+            float ga = (float)fmin(fmax(ya - 0.344136 * ua - 0.714136 * va, 0.0), 255.0);
+            float ba = (float)fmin(fmax(ya + 1.772 * ua, 0.0), 255.0);
+            float rb = (float)fmin(fmax(yb + 1.402 * vb, 0.0), 255.0);
+            float gb = (float)fmin(fmax(yb - 0.344136 * ub - 0.714136 * vb, 0.0), 255.0);
+            float bb = (float)fmin(fmax(yb + 1.772 * ub, 0.0), 255.0);
+            double L1, a1, b1, L2, a2, b2;
+            rgb_to_lab(ra, ga, ba, &L1, &a1, &b1);
+            rgb_to_lab(rb, gb, bb, &L2, &a2, &b2);
+            de_sum += ciede2000(L1, a1, b1, L2, a2, b2);
+            de_cnt++;
+        }
+    }
+    m.de00 = (de_cnt > 0ULL) ? (de_sum / (double)de_cnt) : 0.0;
+    return m;
+}
+
+/* ---- Gate 2A..2E: Jetsam Matrix + OpenCL Cap + RAW10 Round-Trip + Handoff + Orchestrator ---- */
+typedef struct {
+    int seq_log[16];
+    int seq_n;
+    bool m4_warm;
+    uint32_t rss_kb;
+    float last_eff_gain;
+    float last_eff_drc;
+    uint32_t last_raw_bytes;
+} spy_ctx_t;
+
+static uint32_t spy_get_rss(void *u) { return ((spy_ctx_t *)u)->rss_kb; }
+static bool spy_is_warm(void *u) { return ((spy_ctx_t *)u)->m4_warm; }
+static int spy_park_m4(void *u) {
+    spy_ctx_t *s = (spy_ctx_t *)u;
+    s->seq_log[s->seq_n++] = 1;
+    s->m4_warm = false;
+    if (s->rss_kb > 125u * 1024u) s->rss_kb -= 125u * 1024u;
+    return 0;
+}
+static void spy_release_shm(void *u) {
+    spy_ctx_t *s = (spy_ctx_t *)u;
+    s->seq_log[s->seq_n++] = 2;
+}
+static int spy_render_m4(void *u, const cam3ad_m3_mf_req_t *req, const cam3ad_m3_m4_handoff_t *h,
+                         const uint8_t *fused_raw10, uint32_t raw_bytes,
+                         uint8_t *nv12_out, uint32_t nv12_cap,
+                         uint32_t *out_bytes, uint32_t *out_stride, uint32_t *out_fmt)
+{
+    spy_ctx_t *s = (spy_ctx_t *)u;
+    s->seq_log[s->seq_n++] = 3;
+    s->last_eff_gain = h->eff_sensor_gain;
+    s->last_eff_drc = h->eff_drc_gain;
+    s->last_raw_bytes = raw_bytes;
+    uint32_t need = req->width * req->height * 3u / 2u;
+    if (nv12_cap < need || fused_raw10 == NULL) return -1;
+    memset(nv12_out, 0x80, need);
+    nv12_out[0] = fused_raw10[0];
+    *out_bytes = need;
+    *out_stride = req->width;
+    *out_fmt = 3u;
+    return 0;
+}
+
+/* ---- Gate 2F: AF_UNIX UDC Dehaze IPC Server Thread ---- */
+typedef struct {
+    char sock_path[128];
+    char shm_path[128];
+    int  fail_second;
+    int  ready_fd;
+} udc_srv_arg_t;
+
+static int rd_all(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    while (n > 0u) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) return -1;
+        p += (size_t)r; n -= (size_t)r;
+    }
+    return 0;
+}
+static int wr_all(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0u) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) return -1;
+        p += (size_t)w; n -= (size_t)w;
+    }
+    return 0;
+}
+
+static void *udc_mock_server_thread(void *arg)
+{
+    udc_srv_arg_t *a = (udc_srv_arg_t *)arg;
+    unlink(a->sock_path);
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, a->sock_path, sizeof(addr.sun_path) - 1u);
+    assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(lfd, 2) == 0);
+    char go = '1';
+    assert(write(a->ready_fd, &go, 1) == 1);
+
+    for (int call = 0; call < 2; call++) {
+        int cfd = accept(lfd, NULL, NULL);
+        assert(cfd >= 0);
+        cam3ad_msg_hdr_t hdr;
+        assert(rd_all(cfd, &hdr, sizeof(hdr)) == 0);
+        assert(hdr.magic == CAM3AD_MAGIC && hdr.op == CAM3AD_OP_UDC_DEHAZE &&
+               hdr.payload_bytes == sizeof(cam3ad_udc_dehaze_req_t));
+        cam3ad_udc_dehaze_req_t req;
+        assert(rd_all(cfd, &req, sizeof(req)) == 0);
+
+        cam3ad_udc_dehaze_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        if (call == 0) {
+            int fd = open(a->shm_path, O_RDWR);
+            assert(fd >= 0);
+            uint8_t *m = (uint8_t *)mmap(NULL, req.total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            assert(m != MAP_FAILED);
+            for (uint32_t i = 0u; i < req.width * req.height; i++) {
+                m[i] = (uint8_t)((m[i] + 17u) & 0xFFu);
+            }
+            munmap(m, req.total_bytes);
+            close(fd);
+            resp.status = 0;
+            resp.proc_us = 1234u;
+            resp.used_stock_so = 1u;
+            resp.frames_processed = 1u;
+        } else {
+            resp.status = -3;
+            resp.used_stock_so = 0u;
+        }
+        cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_UDC_DEHAZE, sizeof(resp) };
+        assert(wr_all(cfd, &rh, sizeof(rh)) == 0 && wr_all(cfd, &resp, sizeof(resp)) == 0);
+        close(cfd);
+    }
+    close(lfd);
+    unlink(a->sock_path);
+    return NULL;
+}
+
+static void run_gate2_tests(void)
+{
+    /* 2A: Jetsam Zero-Kill Budget Matrix (4096x3072 12MP across 7 RSS levels x 2 warm states x 6 routes) */
+    const uint32_t rss_levels_mb[] = { 80u, 140u, 190u, 230u, 260u, 300u, 320u };
+    const struct { uint32_t nn, ns; cam3ad_m3_route_t rt; } cases[] = {
+        { 1u, 0u, CAM3AD_M3_ROUTE_BYPASS_1F },
+        { 1u, 0u, CAM3AD_M3_ROUTE_STAGE1_AI_1F },
+        { 4u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR },
+        { 6u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR },
+        { 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR },
+        { 4u, 2u, CAM3AD_M3_ROUTE_STAGE3_DGHDR },
+    };
+    int total_plans = 0;
+    for (size_t ri = 0; ri < sizeof(rss_levels_mb)/sizeof(rss_levels_mb[0]); ri++) {
+        for (int wm = 0; wm <= 1; wm++) {
+            for (size_t ci = 0; ci < sizeof(cases)/sizeof(cases[0]); ci++) {
+                cam3ad_m3_jetsam_plan_t p;
+                assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, cases[ci].nn, cases[ci].ns,
+                       cases[ci].rt, rss_levels_mb[ri] * 1024u, wm != 0, 384u, 512u, &p) == 0);
+                assert(p.within_soft_limit && p.within_hard_limit);
+                assert(p.predicted_peak_mb <= 384u);
+                total_plans++;
+            }
+        }
+    }
+    /* Specific golden budget spot-checks */
+    cam3ad_m3_jetsam_plan_t p8, pdg, p8_hi, pdg_hi;
+    assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR, 190u * 1024u, true, 384u, 512u, &p8) == 0);
+    assert(p8.need_park_m4_warm && p8.eff_normal_frames == 8u && p8.predicted_peak_mb == 366u);
+    assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 4u, 2u, CAM3AD_M3_ROUTE_STAGE3_DGHDR, 190u * 1024u, true, 384u, 512u, &pdg) == 0);
+    assert(pdg.need_park_m4_warm && pdg.eff_normal_frames == 4u && pdg.eff_short_frames == 2u && pdg.predicted_peak_mb == 361u);
+    assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 8u, 0u, CAM3AD_M3_ROUTE_STAGE2_MFNR, 230u * 1024u, true, 384u, 512u, &p8_hi) == 0);
+    assert(p8_hi.frames_capped && p8_hi.eff_normal_frames == 6u && p8_hi.predicted_peak_mb == 358u);
+    assert(cam3ad_m3_plan_jetsam_budget(4096u, 3072u, 4u, 2u, CAM3AD_M3_ROUTE_STAGE3_DGHDR, 230u * 1024u, true, 384u, 512u, &pdg_hi) == 0);
+    assert(pdg_hi.frames_capped && pdg_hi.route == CAM3AD_M3_ROUTE_STAGE3_HDR && pdg_hi.eff_short_frames == 1u && pdg_hi.predicted_peak_mb == 367u);
+
+    /* 2B: OpenCL SVM hard memory cap & OOM guard */
+    cam3ad_stock_opencl_reset_stats();
+    cam3ad_stock_opencl_set_mem_limit(4u * 1024u * 1024u);
+    cl_svm_alloc_t fn_alloc = (cl_svm_alloc_t)cam3ad_stock_opencl_lookup_sym("clSVMAlloc");
+    cl_svm_free_t  fn_free  = (cl_svm_free_t)cam3ad_stock_opencl_lookup_sym("clSVMFree");
+    assert(fn_alloc != NULL && fn_free != NULL);
+    void *oom_p = fn_alloc(NULL, 0u, 6u * 1024u * 1024u, 64u);
+    assert(oom_p == NULL);
+    void *ok_p = fn_alloc(NULL, 0u, 2u * 1024u * 1024u, 64u);
+    assert(ok_p != NULL);
+    cam3ad_stock_opencl_stats_t os;
+    cam3ad_stock_opencl_get_stats(&os);
+    assert(os.mem_rejects_oom == 1u && os.svm_live_bytes == 2u * 1024u * 1024u);
+    fn_free(NULL, ok_p);
+    cam3ad_stock_opencl_get_stats(&os);
+    assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+    cam3ad_stock_opencl_set_mem_limit(0u);
+
+    /* 2C: Bit-exact MIPI RAW10 round-trip across all 1024 DN values */
+    const uint32_t RW = 4096u, RH = 32u, RSTR = 5120u;
+    uint16_t *u16_in = (uint16_t *)malloc((size_t)RW * RH * sizeof(uint16_t));
+    uint16_t *u16_out = (uint16_t *)malloc((size_t)RW * RH * sizeof(uint16_t));
+    uint8_t  *r10 = (uint8_t *)malloc((size_t)RSTR * RH);
+    assert(u16_in && u16_out && r10);
+    for (size_t i = 0u; i < (size_t)RW * RH; i++) u16_in[i] = (uint16_t)(i & 1023u);
+    assert(cam3ad_m3_pack_mipi_raw10(u16_in, RW, RH, RSTR, r10) == 0);
+    assert(cam3ad_m3_unpack_mipi_raw10(r10, RW, RH, RSTR, u16_out) == 0);
+    assert(memcmp(u16_in, u16_out, (size_t)RW * RH * sizeof(uint16_t)) == 0);
+    free(u16_in); free(u16_out); free(r10);
+
+    /* 2D: Post-M3 -> M4 handoff math (prevents double-NR & double-LTM) */
+    cam3ad_m3_m4_handoff_t hm, hh;
+    cam3ad_m3_compute_m4_handoff(CAM3AD_M3_ROUTE_STAGE2_MFNR, 8u, 0u, 16.0f, 1.0f, 2.5f, 1.0f, &hm);
+    assert(hm.eff_sensor_gain < 7.0f && fabsf(hm.eff_drc_gain - 2.5f) < 1e-4f && hm.expected_snr_gain_db > 7.0f);
+    cam3ad_m3_compute_m4_handoff(CAM3AD_M3_ROUTE_STAGE3_DGHDR, 4u, 2u, 4.0f, 1.0f, 3.0f, 4.0f, &hh);
+    assert(hh.eff_sensor_gain < 2.5f && hh.eff_drc_gain <= 1.35f);
+
+    /* 2E: Full orchestrator ordering & flags */
+    const uint32_t OW = 128u, OH = 128u, OSTR = 160u;
+    const uint32_t slot_b = OSTR * OH;
+    uint8_t *shm = (uint8_t *)calloc(4u, slot_b);
+    uint8_t *out_nv12 = (uint8_t *)calloc(1u, OW * OH * 3u / 2u);
+    uint16_t *tmp16 = (uint16_t *)malloc((size_t)OW * OH * sizeof(uint16_t));
+    assert(shm && out_nv12 && tmp16);
+    for (uint32_t f = 0u; f < 4u; f++) {
+        for (size_t i = 0u; i < (size_t)OW * OH; i++) tmp16[i] = (uint16_t)(200u + ((i + f * 7u) & 15u));
+        assert(cam3ad_m3_pack_mipi_raw10(tmp16, OW, OH, OSTR, shm + (size_t)f * slot_b) == 0);
+    }
+    free(tmp16);
+    cam3ad_m3_mf_req_t mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.frame_id = 42ULL; mreq.camera_id = 0u; mreq.route = CAM3AD_M3_ROUTE_STAGE2_MFNR;
+    mreq.width = OW; mreq.height = OH; mreq.stride = OSTR; mreq.black_level = 64u; mreq.white_level = 1023u;
+    mreq.num_normal = 4u; mreq.num_short = 0u; mreq.total_shm_bytes = 4u * slot_b;
+    mreq.flags = CAM3AD_M3_MF_F_NIGHT_MODE | CAM3AD_M3_MF_F_OCL_KERNEL_ONLY;
+    mreq.adrc_gain = 2.0f; mreq.hdr_gain = 1.0f; mreq.wb_r = 1.8f; mreq.wb_g = 1.0f; mreq.wb_b = 1.6f;
+    for (uint32_t f = 0u; f < 4u; f++) {
+        mreq.slots[f].shm_offset = f * slot_b; mreq.slots[f].byte_length = slot_b;
+        mreq.slots[f].sensor_gain = 12.0f; mreq.slots[f].digital_gain = 1.0f; mreq.slots[f].iso = 3200;
+    }
+    spy_ctx_t spy;
+    memset(&spy, 0, sizeof(spy));
+    spy.m4_warm = true;
+    spy.rss_kb = 365u * 1024u; /* forces park_m4_warm even at 128x128! */
+    cam3ad_m3_m4_fusion_ops_t fops;
+    memset(&fops, 0, sizeof(fops));
+    fops.user_ctx = &spy; fops.get_rss_kb = spy_get_rss; fops.is_m4_warm_active = spy_is_warm;
+    fops.park_m4_warm = spy_park_m4; fops.release_mf_shm = spy_release_shm; fops.render_m4_still = spy_render_m4;
+    cam3ad_m3_mf_resp_t mresp;
+    assert(cam3ad_m3_m4_execute_multiframe(&fops, &mreq, shm, 4u * slot_b, out_nv12, OW * OH * 3u / 2u, &mresp) == 0);
+    assert(spy.seq_n == 3 && spy.seq_log[0] == 1 && spy.seq_log[1] == 2 && spy.seq_log[2] == 3);
+    assert((mresp.resp_flags & CAM3AD_M3_RESP_F_M4_PARKED) != 0u);
+    assert((mresp.resp_flags & CAM3AD_M3_RESP_F_SHM_PURGED) != 0u);
+    assert((mresp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u);
+    assert((mresp.resp_flags & CAM3AD_M3_RESP_F_USED_M4_ICP) != 0u);
+    assert((mresp.resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0u);
+    assert(spy.last_eff_gain < 8.0f && fabsf(spy.last_eff_drc - 2.0f) < 1e-4f);
+    free(shm); free(out_nv12);
+
+    /* 2F: Live AF_UNIX CAM3AD_OP_UDC_DEHAZE strided IPC test (success + untouched-on-fail) */
+    int pfd[2];
+    assert(pipe(pfd) == 0);
+    udc_srv_arg_t sa;
+    memset(&sa, 0, sizeof(sa));
+    snprintf(sa.sock_path, sizeof(sa.sock_path), "/tmp/test_udc_%d.sock", (int)getpid());
+    snprintf(sa.shm_path, sizeof(sa.shm_path), "/tmp/test_udc_%d.shm", (int)getpid());
+    sa.ready_fd = pfd[1];
+    pthread_t th;
+    assert(pthread_create(&th, NULL, udc_mock_server_thread, &sa) == 0);
+    char ch = 0;
+    assert(read(pfd[0], &ch, 1) == 1);
+    close(pfd[0]); close(pfd[1]);
+
+    struct cam3ad_client cli;
+    cam3ad_client_init(&cli);
+    cam3ad_client_set_ipc_paths(&cli, sa.sock_path, NULL);
+    snprintf(cli.udc_shm_path, sizeof(cli.udc_shm_path), "%s", sa.shm_path);
+
+    const uint32_t UW = 64u, UH = 48u, YSTR = 128u, UVSTR = 96u;
+    uint8_t *yp = (uint8_t *)malloc((size_t)YSTR * UH);
+    uint8_t *uvp = (uint8_t *)malloc((size_t)UVSTR * (UH / 2u));
+    uint8_t *yp_snap = (uint8_t *)malloc((size_t)YSTR * UH);
+    assert(yp && uvp && yp_snap);
+    for (uint32_t r = 0u; r < UH; r++) {
+        for (uint32_t c = 0u; c < YSTR; c++) yp[(size_t)r * YSTR + c] = (uint8_t)((r * 3u + c) & 0xFFu);
+    }
+    memset(uvp, 128, (size_t)UVSTR * (UH / 2u));
+    uint32_t proc_us = 0u;
+    assert(cam3ad_client_udc_dehaze_nv12(&cli, 101ULL, yp, YSTR, uvp, UVSTR, UW, UH, 1u, &proc_us));
+    assert(proc_us == 1234u && cli.ok_udc_dehaze == 1u);
+    /* Active pixels +17, stride padding bytes untouched */
+    for (uint32_t r = 0u; r < UH; r++) {
+        for (uint32_t c = 0u; c < UW; c++) {
+            uint8_t orig = (uint8_t)((r * 3u + c) & 0xFFu);
+            assert(yp[(size_t)r * YSTR + c] == (uint8_t)((orig + 17u) & 0xFFu));
+        }
+        for (uint32_t c = UW; c < YSTR; c++) {
+            uint8_t orig = (uint8_t)((r * 3u + c) & 0xFFu);
+            assert(yp[(size_t)r * YSTR + c] == orig);
+        }
+    }
+    /* Confirm SHM truncated back to 0 bytes */
+    struct stat sb;
+    assert(stat(sa.shm_path, &sb) == 0 && sb.st_size == 0);
+    /* Second call fails -> caller buffer 100% untouched for instant NEON fallback */
+    memcpy(yp_snap, yp, (size_t)YSTR * UH);
+    cam3ad_client_close(&cli);
+    cam3ad_client_init(&cli);
+    cam3ad_client_set_ipc_paths(&cli, sa.sock_path, NULL);
+    snprintf(cli.udc_shm_path, sizeof(cli.udc_shm_path), "%s", sa.shm_path);
+    assert(!cam3ad_client_udc_dehaze_nv12(&cli, 102ULL, yp, YSTR, uvp, UVSTR, UW, UH, 2u, &proc_us));
+    assert(memcmp(yp, yp_snap, (size_t)YSTR * UH) == 0);
+    cam3ad_client_close(&cli);
+    pthread_join(th, NULL);
+    unlink(sa.shm_path);
+    free(yp); free(uvp); free(yp_snap);
+
+    printf("GATE2_PASS plans=%d p8=%uMB pdg=%uMB p8_hi=%uMB(n=%u) pdg_hi=%uMB(s=%u)\n",
+           total_plans, p8.predicted_peak_mb, pdg.predicted_peak_mb,
+           p8_hi.predicted_peak_mb, p8_hi.eff_normal_frames,
+           pdg_hi.predicted_peak_mb, pdg_hi.eff_short_frames);
+    fflush(stdout);
+}
+
+/* ---- Load real 4096x3072 MIPI RAW10 file if present ---- */
+static uint16_t *load_raw10_file_u16(const char *path, uint32_t w, uint32_t h)
+{
+    const uint32_t stride = (w * 5u) / 4u;
+    const size_t raw_bytes = (size_t)stride * (size_t)h;
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) return NULL;
+    uint8_t *buf = (uint8_t *)malloc(raw_bytes);
+    uint16_t *u16 = (uint16_t *)malloc((size_t)w * (size_t)h * sizeof(uint16_t));
+    if (!buf || !u16) { free(buf); free(u16); fclose(fp); return NULL; }
+    size_t nr = fread(buf, 1u, raw_bytes, fp);
+    fclose(fp);
+    if (nr != raw_bytes || cam3ad_m3_unpack_mipi_raw10(buf, w, h, stride, u16) != 0) {
+        free(buf); free(u16);
+        return NULL;
+    }
+    free(buf);
+    return u16;
+}
+
+static void run_gate3_and_gate4(const char *real_dir)
+{
+    const float wb_d65[3] = { 1.85f, 1.0f, 1.55f };
+    const float wb4_d65[4] = { 1.85f, 1.0f, 1.0f, 1.55f };
+
+    /* ---- Gate 3A: Real OV50E40 12MP Ultra-Low-Light 8F Night MFNR (if present) ---- */
+    int real_8f_tested = 0;
+    double real_8f_snr = 0.0, real_8f_de00 = 0.0;
+    uint32_t real_8f_svm_kb = 0u, real_8f_ocl = 0u;
+    if (real_dir != NULL && real_dir[0] != '\0') {
+        const uint32_t W = 4096u, H = 3072u;
+        uint16_t *f8[8] = { 0 };
+        int ok_cnt = 0;
+        for (int i = 0; i < 8; i++) {
+            char p[512];
+            snprintf(p, sizeof(p), "%s/r0_mfnr_f%d_raw10.bin", real_dir, i);
+            f8[i] = load_raw10_file_u16(p, W, H);
+            if (f8[i] != NULL) ok_cnt++;
+        }
+        if (ok_cnt == 8) {
+            uint16_t *out = (uint16_t *)malloc((size_t)W * H * sizeof(uint16_t));
+            assert(out != NULL);
+            cam3ad_stock_opencl_reset_stats();
+            cam3ad_m3_raw_quality_t q;
+            assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(f8, 8u, W, H, 0, NX_MFNR_MODE_NIGHT, 6400,
+                   64.0f, 1023.0f, 0, out, &q) == 0);
+            cam3ad_stock_opencl_stats_t os;
+            cam3ad_stock_opencl_get_stats(&os);
+            assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+            assert(q.snr_gain_db >= 4.0f);
+            assert(q.ocl_svm_peak_kb < 96u * 1024u);
+
+            /* Measure NV12 color stability on center 1024x1024 crop */
+            uint8_t *ya = (uint8_t *)malloc((size_t)W * H), *uva = (uint8_t *)malloc((size_t)W * H / 2u);
+            uint8_t *yb = (uint8_t *)malloc((size_t)W * H), *uvb = (uint8_t *)malloc((size_t)W * H / 2u);
+            assert(ya && uva && yb && uvb);
+            bayer_rggb_to_nv12(f8[0], W, H, 64.0f, 1023.0f, wb_d65, 8.0f, ya, uva);
+            bayer_rggb_to_nv12(out,   W, H, 64.0f, 1023.0f, wb_d65, 8.0f, yb, uvb);
+            nv12_metrics_t nm = compute_nv12_metrics_roi(ya, uva, yb, uvb, W, 1536u, 1024u, 1024u, 1024u);
+            real_8f_tested = 1;
+            real_8f_snr = q.snr_gain_db;
+            real_8f_de00 = nm.de00;
+            real_8f_svm_kb = q.ocl_svm_peak_kb;
+            real_8f_ocl = q.ocl_dispatches;
+            printf("GATE3A_REAL_OV50E40_8F_NIGHT_PASS snr_gain=+%.2fdB std=%.2f->%.2f mean_w=%.3f ghost=%.2f%% svm_peak=%uKB ocl=%u de00=%.2f\n",
+                   q.snr_gain_db, q.anchor_noise_std, q.fused_noise_std, q.mean_fusion_weight,
+                   q.ghost_rejected_pct, q.ocl_svm_peak_kb, q.ocl_dispatches, nm.de00);
+            free(ya); free(uva); free(yb); free(uvb); free(out);
+        }
+        for (int i = 0; i < 8; i++) free(f8[i]);
+
+        /* ---- Gate 3B: Real OV50E40 12MP Dim-Indoor 5F MFNR (b5_f0..f4) ---- */
+        uint16_t *f5[5] = { 0 };
+        ok_cnt = 0;
+        for (int i = 0; i < 5; i++) {
+            char p[512];
+            snprintf(p, sizeof(p), "%s/b5_f%d_raw10.bin", real_dir, i);
+            f5[i] = load_raw10_file_u16(p, W, H);
+            if (f5[i] != NULL) ok_cnt++;
+        }
+        if (ok_cnt == 5) {
+            uint16_t *out = (uint16_t *)malloc((size_t)W * H * sizeof(uint16_t));
+            assert(out != NULL);
+            cam3ad_stock_opencl_reset_stats();
+            cam3ad_m3_raw_quality_t q;
+            assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(f5, 5u, W, H, 0, NX_MFNR_MODE_NORMAL, 1600,
+                   64.0f, 1023.0f, 0, out, &q) == 0);
+            cam3ad_stock_opencl_stats_t os;
+            cam3ad_stock_opencl_get_stats(&os);
+            printf("GATE3B_REAL_OV50E40_5F_INDOOR_PASS snr_gain=+%.2fdB std=%.2f->%.2f mean_w=%.3f ghost=%.2f%% svm_peak=%uKB ocl=%u\n",
+                   q.snr_gain_db, q.anchor_noise_std, q.fused_noise_std, q.mean_fusion_weight,
+                   q.ghost_rejected_pct, q.ocl_svm_peak_kb, q.ocl_dispatches);
+            fflush(stdout);
+            assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+            /* Real handheld burst with 16-22 DN motion/AE drift: must auto-reject moving tiles while gaining >= +1.2 dB on static regions */
+            assert(q.snr_gain_db >= 1.2f && q.ghost_rejected_pct >= 50.0f);
+            free(out);
+        }
+        for (int i = 0; i < 5; i++) free(f5[i]);
+    }
+
+    /* ---- Gate 3C: Golden Ground-Truth Low-Light MFNR (8F + Moving Ghost + 16 Hot Pixels + NV12 PSNR/SSIM/CIEDE2000) ---- */
+    {
+        const uint32_t W = 1024u, H = 768u;
+        const size_t npix = (size_t)W * H;
+        uint16_t *gt = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        uint16_t *f8[8] = { 0 };
+        uint16_t *out = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(gt && out);
+        for (int f = 0; f < 8; f++) { f8[f] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(f8[f]); }
+
+        uint32_t rng = 0x13572468u;
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                /* Rich textured low-light chart (signal 95..340 DN above BL=64) */
+                double s = 145.0 + 55.0 * sin((double)x * 0.015) * cos((double)y * 0.015)
+                         + 35.0 * sin((double)x * 0.06 + (double)y * 0.04);
+                if (x >= 128u && x < 384u && y >= 128u && y < 384u) s = 180.0; /* flat shadow ROI */
+                if (x >= 512u && x < 768u && y >= 256u && y < 512u) {
+                    s = 220.0 + ((((x >> 3) + (y >> 3)) & 1u) ? 55.0 : -45.0); /* crisp detail ROI */
+                }
+                gt[(size_t)y * W + x] = (uint16_t)s;
+
+                for (int f = 0; f < 8; f++) {
+                    double base = s;
+                    /* Inject moving high-contrast bright ghost in frames 1..7 at [64..192) x [512..640) */
+                    if (f >= 1 && x >= 64u && x < 192u && y >= 512u && y < 640u) {
+                        base = 620.0;
+                    }
+                    int n6 = 0;
+                    for (int k = 0; k < 6; k++) {
+                        rng = rng * 1664525u + 1013904223u;
+                        n6 += (int)((rng >> 24) & 31u) - 16;
+                    }
+                    int v = (int)llround(base) + (n6 * 2) / 3;
+                    if (v < 64) v = 64;
+                    if (v > 1023) v = 1023;
+                    f8[f][(size_t)y * W + x] = (uint16_t)v;
+                }
+            }
+        }
+        /* Inject 16 isolated stuck hot pixels (DN=1020) in anchor frame 0 inside flat ROI */
+        for (int k = 0; k < 16; k++) {
+            uint32_t hx = 160u + (uint32_t)(k % 4) * 40u;
+            uint32_t hy = 160u + (uint32_t)(k / 4) * 40u;
+            f8[0][(size_t)hy * W + hx] = 1020u;
+        }
+
+        cam3ad_stock_opencl_reset_stats();
+        cam3ad_m3_raw_quality_t q;
+        assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(f8, 8u, W, H, 0, NX_MFNR_MODE_NIGHT, 3200,
+               64.0f, 1023.0f, 0, out, &q) == 0);
+        cam3ad_stock_opencl_stats_t os;
+        cam3ad_stock_opencl_get_stats(&os);
+        assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+
+        /* Verify 16/16 hot pixels fixed */
+        int dpc_fixed = 0;
+        for (int k = 0; k < 16; k++) {
+            uint32_t hx = 160u + (uint32_t)(k % 4) * 40u;
+            uint32_t hy = 160u + (uint32_t)(k / 4) * 40u;
+            if (out[(size_t)hy * W + hx] < 300u) dpc_fixed++;
+        }
+        /* Verify moving-object ghost rejection MAE vs ground truth */
+        double ghost_mae_fused = 0.0, ghost_mae_naive = 0.0;
+        uint64_t gcnt = 0ULL;
+        for (uint32_t y = 528u; y < 624u; y++) {
+            for (uint32_t x = 80u; x < 176u; x++) {
+                size_t idx = (size_t)y * W + x;
+                double naive = 0.0;
+                for (int f = 0; f < 8; f++) naive += (double)f8[f][idx];
+                naive /= 8.0;
+                ghost_mae_fused += fabs((double)out[idx] - (double)gt[idx]);
+                ghost_mae_naive += fabs(naive - (double)gt[idx]);
+                gcnt++;
+            }
+        }
+        ghost_mae_fused /= (double)gcnt;
+        ghost_mae_naive /= (double)gcnt;
+        double ghost_suppress_pct = 100.0 * (1.0 - ghost_mae_fused / fmax(ghost_mae_naive, 1.0));
+
+        /* NV12 Golden Metrics: anchor vs GT vs fused vs GT on detail ROI [512..768)x[256..512) */
+        uint8_t *yg = (uint8_t *)malloc(npix), *uvg = (uint8_t *)malloc(npix / 2u);
+        uint8_t *ya = (uint8_t *)malloc(npix), *uva = (uint8_t *)malloc(npix / 2u);
+        uint8_t *yf = (uint8_t *)malloc(npix), *uvf = (uint8_t *)malloc(npix / 2u);
+        assert(yg && uvg && ya && uva && yf && uvf);
+        bayer_rggb_to_nv12(gt,    W, H, 64.0f, 1023.0f, wb_d65, 2.0f, yg, uvg);
+        bayer_rggb_to_nv12(f8[0], W, H, 64.0f, 1023.0f, wb_d65, 2.0f, ya, uva);
+        bayer_rggb_to_nv12(out,   W, H, 64.0f, 1023.0f, wb_d65, 2.0f, yf, uvf);
+        nv12_metrics_t m_anc = compute_nv12_metrics_roi(yg, uvg, ya, uva, W, 512u, 256u, 256u, 256u);
+        nv12_metrics_t m_fus = compute_nv12_metrics_roi(yg, uvg, yf, uvf, W, 512u, 256u, 256u, 256u);
+
+        printf("GATE3C_GOLDEN_8F_MFNR_PASS snr_gain=+%.2fdB dpc=%d/16 ghost_supp=%.1f%%(mae=%.1f_vs_%.1f) "
+               "nv12_psnr=%.2f->%.2fdB ssim=%.4f->%.4f de00=%.2f->%.2f ocl=%u\n",
+               q.snr_gain_db, dpc_fixed, ghost_suppress_pct, ghost_mae_fused, ghost_mae_naive,
+               m_anc.psnr_y, m_fus.psnr_y, m_anc.ssim_y, m_fus.ssim_y, m_anc.de00, m_fus.de00,
+               q.ocl_dispatches);
+        fflush(stdout);
+        assert(q.snr_gain_db >= 6.0f);
+        assert(dpc_fixed == 16);
+        assert(ghost_suppress_pct >= 85.0);
+        assert(m_fus.psnr_y >= m_anc.psnr_y + 4.5);
+        assert(m_fus.ssim_y >= 0.96 && m_fus.ssim_y > m_anc.ssim_y);
+        assert(m_fus.de00 < 1.5);
+        free(yg); free(uvg); free(ya); free(uva); free(yf); free(uvf);
+        free(gt); free(out);
+        for (int f = 0; f < 8; f++) free(f8[f]);
+    }
+
+    /* ---- Gate 4A: Real OV50E40 12MP (4096x3072) 4N+2S Bright DeghostHDR (if nsh_f0..f3 present) ---- */
+    if (real_dir != NULL && real_dir[0] != '\0') {
+        const uint32_t W = 4096u, H = 3072u;
+        uint16_t *n4[4] = { 0 };
+        int ok_cnt = 0;
+        for (int i = 0; i < 4; i++) {
+            char p[512];
+            snprintf(p, sizeof(p), "%s/nsh_f%d_raw10.bin", real_dir, i);
+            n4[i] = load_raw10_file_u16(p, W, H);
+            if (n4[i] != NULL) ok_cnt++;
+        }
+        if (ok_cnt == 4) {
+            const size_t npix = (size_t)W * H;
+            uint16_t *s2[2] = { (uint16_t *)malloc(npix * sizeof(uint16_t)),
+                                (uint16_t *)malloc(npix * sizeof(uint16_t)) };
+            uint16_t *out = (uint16_t *)malloc(npix * sizeof(uint16_t));
+            assert(s2[0] && s2[1] && out);
+            /* Synthesize physical -2EV (hdr_gain=4x) short brackets from real OV50E40 12MP burst
+             * + realistic backlit window [2600..3600)x[200..1000) clipped in normal, textured in short,
+             * + moving ghost patch in short0 [2700..2900)x[300..500) to exercise Stock DeghostHDR! */
+            for (uint32_t y = 0u; y < H; y++) {
+                for (uint32_t x = 0u; x < W; x++) {
+                    size_t idx = (size_t)y * W + x;
+                    int lin = (int)n4[0][idx] - 64;
+                    if (lin < 0) lin = 0;
+                    int sv = 64 + lin / 4;
+                    if (x >= 2600u && x < 3600u && y >= 200u && y < 1000u) {
+                        for (int f = 0; f < 4; f++) n4[f][idx] = 1023u;
+                        /* Crisp window-blind pattern visible only in -2EV short exposure */
+                        sv = 480 + ((((x >> 4) + (y >> 4)) & 1u) ? 180 : -90);
+                    }
+                    s2[0][idx] = (uint16_t)sv;
+                    s2[1][idx] = (uint16_t)sv;
+                    if (x >= 2700u && x < 2900u && y >= 300u && y < 500u) {
+                        s2[0][idx] = 110u; /* moving dark ghost in short0 only! */
+                    }
+                }
+            }
+            cam3ad_stock_opencl_reset_stats();
+            cam3ad_m3_raw_quality_t q;
+            assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n4, 4u, s2, 2u, W, H, 0, 800, 200,
+                   64.0f, 1023.0f, 0, wb4_d65, 4.0f, 2.2f, false, out, &q) == 0);
+            cam3ad_stock_opencl_stats_t os;
+            cam3ad_stock_opencl_get_stats(&os);
+            printf("GATE4A_REAL_OV50E40_12MP_4N2S_DGHDR_PASS hl_rec=%.1f%%(clip=%.2f%%->%.2f%%) "
+                   "ghost=%.2f%% snr=+%.2fdB svm_peak=%uKB ocl=%u\n",
+                   q.hl_recovered_pct, q.hl_clipped_before_pct, q.hl_clipped_after_pct,
+                   q.ghost_rejected_pct, q.snr_gain_db, q.ocl_svm_peak_kb, q.ocl_dispatches);
+            fflush(stdout);
+            assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+            assert(q.hl_recovered_pct >= 85.0f);
+            assert(q.ghost_rejected_pct > 0.0f);
+            assert(q.ocl_svm_peak_kb < 150u * 1024u);
+            free(s2[0]); free(s2[1]); free(out);
+        }
+        for (int i = 0; i < 4; i++) free(n4[i]);
+    }
+
+    /* ---- Gate 4B: Golden Night DeghostHDR (4N+2S, hdr_gain=8.0x, Neon Sign + Dark Street + Moving Ghost) ---- */
+    {
+        const uint32_t W = 1024u, H = 768u;
+        const size_t npix = (size_t)W * H;
+        uint16_t *n4[4] = { 0 }, *s2[2] = { 0 };
+        uint16_t *out = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(out != NULL);
+        for (int i = 0; i < 4; i++) { n4[i] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(n4[i]); }
+        for (int i = 0; i < 2; i++) { s2[i] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(s2[i]); }
+
+        uint32_t rng = 0xABCD9876u;
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                size_t idx = (size_t)y * W + x;
+                double true_lin = 120.0 + 40.0 * sin((double)x * 0.02) * cos((double)y * 0.02);
+                if (x >= 560u && x < 920u && y >= 80u && y < 380u) {
+                    /* Bright neon sign: 4500..6500 linear DN (totally clipped at 1023 in normal exposure) */
+                    true_lin = 4800.0 + ((((x >> 4) ^ (y >> 4)) & 1u) ? 1400.0 : -800.0);
+                }
+                for (int f = 0; f < 4; f++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    int n = (int)((rng >> 24) & 31u) - 16;
+                    int v = 64 + (int)llround(true_lin) + n;
+                    if (v < 64) v = 64;
+                    if (v > 1023) v = 1023;
+                    n4[f][idx] = (uint16_t)v;
+                }
+                for (int s = 0; s < 2; s++) {
+                    rng = rng * 1664525u + 1013904223u;
+                    int n = (int)((rng >> 26) & 7u) - 4;
+                    int v = 64 + (int)llround(true_lin / 8.0) + n;
+                    if (s == 0 && x >= 640u && x < 760u && y >= 160u && y < 280u) {
+                        v = 90; /* ghost in short0 recovered from short1 */
+                    }
+                    if (v < 64) v = 64;
+                    if (v > 1023) v = 1023;
+                    s2[s][idx] = (uint16_t)v;
+                }
+            }
+        }
+
+        cam3ad_stock_opencl_reset_stats();
+        cam3ad_m3_raw_quality_t q;
+        assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n4, 4u, s2, 2u, W, H, 0, 3200, 400,
+               64.0f, 1023.0f, 0, wb4_d65, 8.0f, 2.8f, true, out, &q) == 0);
+        cam3ad_stock_opencl_stats_t os;
+        cam3ad_stock_opencl_get_stats(&os);
+        assert(os.svm_live_bytes == 0u && os.buf_live_bytes == 0u);
+
+        /* Verify recovered neon sign contrast (was 0 std when clipped at 1023, now > 25 DN crisp contrast!) */
+        double hl_s = 0.0, hl_s2 = 0.0;
+        uint64_t hl_n = 0ULL;
+        for (uint32_t y = 120u; y < 340u; y++) {
+            for (uint32_t x = 600u; x < 880u; x++) {
+                double v = (double)out[(size_t)y * W + x];
+                hl_s += v; hl_s2 += v * v; hl_n++;
+            }
+        }
+        double hl_mean = hl_s / (double)hl_n;
+        double hl_std = sqrt(fmax(0.0, hl_s2 / (double)hl_n - hl_mean * hl_mean));
+        printf("GATE4B_NIGHT_HDR_8X_PASS hl_rec=%.1f%% hl_contrast_std=%.2f(mean=%.1f) ghost=%.2f%% snr=+%.2fdB ocl=%u\n",
+               q.hl_recovered_pct, hl_std, hl_mean, q.ghost_rejected_pct, q.snr_gain_db, q.ocl_dispatches);
+        fflush(stdout);
+        assert(q.hl_recovered_pct >= 85.0f);
+        assert(q.ghost_rejected_pct > 0.0f);
+        assert(hl_std >= 15.0);
+        assert(q.snr_gain_db >= 2.0f);
+        free(out);
+        for (int i = 0; i < 4; i++) free(n4[i]);
+        for (int i = 0; i < 2; i++) free(s2[i]);
+    }
+
+    (void)real_8f_tested; (void)real_8f_snr; (void)real_8f_de00; (void)real_8f_svm_kb; (void)real_8f_ocl;
+}
+
+int main(int argc, char **argv)
+{
+    const char *real_dir = (argc > 1) ? argv[1] : "";
+    run_gate2_tests();
+    run_gate3_and_gate4(real_dir);
+    printf("M3_M4_FUSION_HOST_ALL_GATES_PASS\n");
+    return 0;
+}
+"""
+
+
+def gate2_3_4_host_asan(repo: pathlib.Path, cc: str, cxx: str, real_raw_dir: str) -> None:
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+
+    with tempfile.TemporaryDirectory(prefix="m3_m4_fusion_host_") as td:
+        tdp = pathlib.Path(td)
+
+        # C++17 ABI check
+        cpp_src = tdp / "abi_check.cpp"
+        cpp_bin = tdp / "abi_check"
+        cpp_src.write_text(CPP_ABI_TEST, encoding="utf-8")
+        subprocess.run([
+            cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{cam3ad}", f"-I{usr}",
+            str(cpp_src), "-o", str(cpp_bin),
+        ], check=True)
+        out_cpp = subprocess.check_output([str(cpp_bin)], text=True).strip()
+        assert "CPP17_ABI_OK" in out_cpp
+        print("  [PASS] Gate 2a C++17 -Werror ABI check: all 6 wire structs & opcodes 9/10/11 verified")
+
+        # C11 ASan + LSan + UBSan full harness
+        stub_sys = tdp / "stub_inc" / "sys"
+        stub_sys.mkdir(parents=True, exist_ok=True)
+        (stub_sys / "ioccom.h").write_text(
+            "#ifndef _SYS_IOCCOM_H_\n#define _SYS_IOCCOM_H_\n"
+            "#define _IOC(inout,group,num,len) (((unsigned long)(inout))|(((unsigned long)(len)&0x1fffu)<<16)|((unsigned long)(group)<<8)|(unsigned long)(num))\n"
+            "#define _IO(g,n) _IOC(0x20000000u,(g),(n),0)\n"
+            "#define _IOR(g,n,t) _IOC(0x40000000u,(g),(n),sizeof(t))\n"
+            "#define _IOW(g,n,t) _IOC(0x80000000u,(g),(n),sizeof(t))\n"
+            "#define _IOWR(g,n,t) _IOC(0xc0000000u,(g),(n),sizeof(t))\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        c_src = tdp / "harness.c"
+        c_bin = tdp / "harness"
+        c_src.write_text(C_HARNESS_SRC, encoding="utf-8")
+        tus = [
+            str(c_src),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+            str(usr / "cam3ad_client.c"),
+        ]
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-g", "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
+            f"-I{tdp / 'stub_inc'}", f"-I{sys_inc}", f"-I{cam3ad}", f"-I{usr}",
+            *tus, "-lm", "-lz", "-lpthread", "-o", str(c_bin),
+        ], check=True)
+
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        cmd = [str(c_bin)] + ([real_raw_dir] if real_raw_dir else [])
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        for line in res.stdout.splitlines():
+            print("   ", line)
+        if res.returncode != 0:
+            print("  [HARNESS STDERR]\n" + res.stderr)
+            raise RuntimeError(f"ASan harness exited with rc={res.returncode}")
+        assert "GATE2_PASS" in res.stdout
+        assert "GATE3C_GOLDEN_8F_MFNR_PASS" in res.stdout
+        assert "GATE4B_NIGHT_HDR_8X_PASS" in res.stdout
+        assert "M3_M4_FUSION_HOST_ALL_GATES_PASS" in res.stdout
+        print("  [PASS] Gates 2..4 ASan+LSan+UBSan (0 leaks, 0 UB): Jetsam + Low-Light MFNR + DeghostHDR ALL PASS")
+
+
+def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
+    xnu_clang = pathlib.Path("/root/hakios-nx789j/host-bin/xnu-clang")
+    ios_sdk = pathlib.Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
+    if not xnu_clang.is_file() or not ios_sdk.is_dir():
+        print("  [SKIP] Gate 5 cross-compile (xnu-clang/iPhoneOS.sdk not present)")
+        return
+
+    env = os.environ.copy()
+    env["PATH"] = "/root/hakios-nx789j/host-bin:/opt/unixnu-linux/CommandLineTools/usr/bin:" + env.get("PATH", "")
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+    bsd_inc = repo / "patches/xnu-12377/added/bsd"
+
+    with tempfile.TemporaryDirectory(prefix="m3f_ios_") as td:
+        tdp = pathlib.Path(td)
+        # 1. arm64e cam3ad_client.o (for libredwood-torch26.dylib)
+        cli_obj = tdp / "cam3ad_client.arm64e.o"
+        subprocess.run([
+            str(xnu_clang), "-arch", "arm64e", "-miphoneos-version-min=17.0",
+            "-isysroot", str(ios_sdk), "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror",
+            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+            "-c", str(usr / "cam3ad_client.c"), "-o", str(cli_obj),
+        ], env=env, check=True)
+        assert FORBIDDEN_TOKEN.encode() not in cli_obj.read_bytes().lower()
+
+        # 2. arm64 cam3ad (14-TU in cam-m3, 15-TU with cam3ad_m2_cdm.c on mainline) + custom-x18-abi + codesign -v
+        all_tus = [
+            "cam3ad_main.c", "cam3ad_ccm.c", "cam3ad_hwliq.c", "cam3ad_ofehwl.c",
+            "cam3ad_ipehwl.c", "cam3ad_csl_shim.c", "cam3ad_spectra_exec.c",
+            "cam3ad_swreg.c", "bionic_elf.c", "bionic_shims.c",
+            "cam3ad_stock_opencl_shim.c", "cam3ad_mfnr_network.c", "cam3ad_udc_dehaze.c",
+            "cam3ad_m3_m4_fusion.c",
+        ]
+        if (cam3ad / "cam3ad_m2_cdm.c").is_file():
+            all_tus.insert(5, "cam3ad_m2_cdm.c")
+        out_bin = tdp / "cam3ad_m3f_arm64"
+        subprocess.run([
+            str(xnu_clang), "-arch", "arm64", "-miphoneos-version-min=17.0",
+            "-isysroot", str(ios_sdk), "-std=c11", "-Os", "-Wall", "-Wextra", "-Werror",
+            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+            *(str(cam3ad / s) for s in all_tus),
+            "-lm", "-lz", "-lpthread", "-o", str(out_bin),
+        ], env=env, check=True)
+        ent = cam3ad / "cam3ad.entitlements"
+        subprocess.run(["codesign", "-f", "-s", "-", "--entitlements", str(ent), str(out_bin)], env=env, check=True)
+        subprocess.run(["codesign", "-v", str(out_bin)], env=env, check=True)
+        bb = out_bin.read_bytes()
+        assert b"\xfa\xde\x71\x71" in bb and b"com.apple.private.custom-x18-abi" in bb
+        assert FORBIDDEN_TOKEN.encode() not in bb.lower()
+        print(f"  [PASS] Gate 5 Dual-Arch iOS Cross-Compile: arm64e cam3ad_client.o ({cli_obj.stat().st_size:,} B) + "
+              f"arm64 {len(all_tus)}-TU cam3ad ({out_bin.stat().st_size:,} B, custom-x18-abi + codesign -v PASS)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("repo", nargs="?", default=str(pathlib.Path(__file__).resolve().parents[2]))
+    ap.add_argument("--real-raw-dir", default=os.environ.get("OV50E40_REAL_RAW_DIR", ""))
+    args = ap.parse_args()
+
+    repo = pathlib.Path(args.repo)
+    cc = os.environ.get("HOST_CC", "/usr/bin/clang-18" if pathlib.Path("/usr/bin/clang-18").exists() else "/usr/bin/clang")
+    cxx = os.environ.get("HOST_CXX", "/usr/bin/clang++-18" if pathlib.Path("/usr/bin/clang++-18").exists() else "/usr/bin/clang++")
+    print(f"[test_cam_m3_m4_fusion_host] repo={repo} cc={cc} real_raw_dir={args.real_raw_dir or '(synthetic-only)'}")
+    gate1_hygiene_and_isolation(repo)
+    gate2_3_4_host_asan(repo, cc, cxx, args.real_raw_dir)
+    gate5_cross_compile_dual_arch(repo)
+    print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,7 +12,8 @@
 #include "cam3ad/cam3ad_ipc.h"
 #include "cam3ad/cam3ad_m3_m4_fusion.h"
 
-#define CAM3AD_CLIENT_HAS_UDC_DEHAZE 1
+#define CAM3AD_CLIENT_HAS_UDC_DEHAZE      1
+#define CAM3AD_CLIENT_HAS_RENDER_STILL_MF 1
 
 /* Stock Titan 980 / mc_tfe980 FrontEndLSC mesh (4 Bayer channels x 17x13, UQ6.10: 1024 == 1.0x) */
 #define CAM3AD_LSC_GRID_W         17u
@@ -67,7 +68,9 @@ struct cam3ad_client {
 	uint32_t ok_eval_isp;
 	uint32_t ok_render_still;
 	uint32_t ok_udc_dehaze;
+	uint32_t ok_render_still_mf;
 	char     udc_shm_path[128];   /* optional override; empty -> CAM3AD_UDC_SHM_PATH */
+	char     m3_mf_shm_path[128]; /* optional override; empty -> CAM3AD_M3_MF_SHM_PATH */
 };
 
 /* Initialize a unity (1.0x = 1024 Q10) 4x17x13 FrontEndLSC table. */
@@ -238,5 +241,15 @@ bool cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown
 bool cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
     uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
     uint32_t width, uint32_t height, uint32_t preset, uint32_t *proc_us_out);
+
+/*
+ * Step 2 M3 Multi-Frame MFNR / RawHDR / DeghostHDR -> M4 Dual-ICP via CAM3AD_OP_RENDER_STILL_MF (op=10).
+ */
+bool cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t *req,
+    const uint8_t *const *raw10_frames, uint32_t num_frames,
+    cam3ad_m3_mf_resp_t *resp_out, uint8_t *out_buf, uint32_t out_cap);
+
+/* Query M3 runtime status, 32/32 OpenCL kernels & Jetsam headroom via CAM3AD_OP_M3_STATUS (op=11). */
+bool cam3ad_client_m3_status(struct cam3ad_client *c, cam3ad_m3_status_resp_t *resp_out);
 
 #endif /* CAM3AD_CLIENT_H */
