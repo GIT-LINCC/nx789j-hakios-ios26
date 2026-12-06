@@ -140,8 +140,10 @@ def run_wave_pipeline(
     md_sections: List[str] = [f"# Automated Camera Wave Verdict — `{wave_name}`"]
 
     # 1. Optional telemetry log check
+    log_text_raw = ""
     if log_file is not None and log_file.exists():
-        tinfo = parse_camera_telemetry_log(log_file.read_text(encoding="utf-8", errors="replace"))
+        log_text_raw = log_file.read_text(encoding="utf-8", errors="replace")
+        tinfo = parse_camera_telemetry_log(log_text_raw)
         verdict["telemetry_log"] = tinfo
         if not tinfo["log_healthy"]:
             verdict["gate_failures"].append(
@@ -222,6 +224,13 @@ def run_wave_pipeline(
 
     if not selected and verdict["video"] is None:
         verdict["gate_failures"].append("NO_CAPTURES_FOUND")
+
+    # 5. Automated root-cause triage correlation across all collected reports + log
+    triage = iq.correlate_triage_suspects([verdict], log_text=log_text_raw)
+    verdict["triage"] = triage
+    if triage["suspect_count"] > 0:
+        (out_dir / "triage.json").write_text(json.dumps(triage, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        md_sections.append(iq.format_triage_markdown(triage))
 
     verdict["overall_pass"] = len(verdict["gate_failures"]) == 0
     banner = "**PASS (PROMOTE)**" if verdict["overall_pass"] else f"**FAIL (HOLD: {', '.join(verdict['gate_failures'])})**"

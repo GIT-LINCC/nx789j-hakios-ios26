@@ -1171,6 +1171,256 @@ class TestEvalIQ(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
 
+    def test_26_triage_log_parser_and_still_defect_correlation(self) -> None:
+        raw_log = "\n".join([
+            "cam3ad: M3 DeghostHDR ISO=3200 raw_adrc=1.05 et=42.5ms SPG4 T6 ok",
+            "cam3ad: Tintless232 mismatch on isz_2x, CCM identity fallback",
+            "dcam: dw9784 at=0 pd_conf=0 ois i2c nack",
+            "dcam: live_err=2 pd_err=0 zoom_isz_blk=11 hdr_drops=3",
+            "cameracaptured: fsbp_Autofocus -12780 unexpected pixel format PF_BGRA err",
+            "CrashReporter: EXC_BAD_ACCESS SIGSEGV in cam3ad",
+        ])
+        tel = iq.parse_nx789j_cam_log(raw_log)
+        self.assertTrue(tel["has_log"])
+        self.assertEqual(tel["iso_max"], 3200)
+        self.assertAlmostEqual(tel["adrc_min"], 1.05, places=2)
+        self.assertAlmostEqual(tel["et_ms_max"], 42.5, places=1)
+        self.assertEqual(tel["af_dacs"], [0])
+        self.assertEqual(tel["spg4_tiers"], [6])
+        self.assertGreater(tel["m3_active"], 0)
+        self.assertGreater(tel["ccm_warn"], 0)
+        self.assertGreater(tel["ois_i2c_err"], 0)
+        self.assertGreater(tel["fsbp_af_err"], 0)
+        self.assertGreater(tel["dcam_hw_err"], 0)
+        self.assertGreater(tel["crash_markers"], 0)
+        self.assertEqual(tel["zoom_isz_blk_max"], 11)
+
+        still_rep = {
+            "name": "night_1x",
+            "reference": "AndroidStock",
+            "samples": [
+                {"label": "AndroidStock", "mtf50_center": 0.44},
+                {
+                    "label": "v58_wave3",
+                    "delta_ev_lin_mean": -0.92,
+                    "shadow_crush_pct": 4.2,
+                    "hl_clip_any_ch_pct": 0.4,
+                    "p5": 3.0,
+                    "shadow_delta_cb": 5.8,
+                    "shadow_delta_cr": -1.4,
+                    "mtf50_center": 0.21,
+                    "double_edge_ratio": 0.16,
+                    "noise_sigma_y": 2.6,
+                    "noise_sigma_y_dark": 3.8,
+                },
+                {
+                    "label": "null_dev_overexp",
+                    "delta_ev_lin_mean": None,
+                    "shadow_crush_pct": 3.1,
+                    "hl_clip_any_ch_pct": 4.8,
+                    "p5": 22.0,
+                },
+            ],
+        }
+        tr = iq.correlate_triage_suspects([still_rep], log_text=raw_log)
+        self.assertFalse(tr["overall_pass"])
+        # Rank #1 MUST be P0_CRITICAL HW_OR_DAEMON_FAULT
+        self.assertEqual(tr["suspects"][0]["severity"], "P0_CRITICAL")
+        self.assertEqual(tr["suspects"][0]["defect_code"], "HW_OR_DAEMON_FAULT")
+        by_code = {s["defect_code"]: s for s in tr["suspects"]}
+        for code in (
+            "UNDEREXPOSURE_ADRC_HDR",
+            "OVEREXPOSURE_OR_LIFTED_BLACK",
+            "SHADOW_CHROMA_CAST",
+            "AF_MISFOCUS_OR_OIS_FAULT",
+            "MULTIFRAME_GHOSTING",
+            "EXCESS_LUMA_NOISE",
+        ):
+            self.assertIn(code, by_code, f"Missing {code} in {list(by_code)}")
+        self.assertAlmostEqual(by_code["UNDEREXPOSURE_ADRC_HDR"]["confidence"], 0.94, places=2)
+        self.assertAlmostEqual(by_code["SHADOW_CHROMA_CAST"]["confidence"], 0.91, places=2)
+
+        # Separate check: normal AF + SW fallback log -> maps low MTF50 to M4_FALLBACK_SOFT_ISP
+        fb_rep = {
+            "reference": "Stock",
+            "samples": [
+                {"label": "Stock", "mtf50_center": 0.42},
+                {"label": "cand", "delta_ev_lin_mean": -0.05, "mtf50_center": 0.24},
+            ],
+        }
+        tr_fb = iq.correlate_triage_suspects([fb_rep], log_text="cam3ad: dac=520 pd_conf=420 M4 fail -> single-frame fallback sw_isp")
+        codes_fb = [s["defect_code"] for s in tr_fb["suspects"]]
+        self.assertIn("M4_FALLBACK_SOFT_ISP", codes_fb)
+        self.assertNotIn("AF_MISFOCUS_OR_OIS_FAULT", codes_fb)
+
+    def test_27_triage_video_multicam_portrait_raw_and_clean(self) -> None:
+        vid_rep = {
+            "mode": "video",
+            "dt_p99_ms": 96.0,
+            "zoom_stall_pct": 38.0,
+            "flicker_ev_p95": 0.14,
+            "af_hunting_cycles": 4,
+            "failures": ["FROZEN_STUTTER(10f/30%)", "ZOOM_STEPPED_STALL(38%)", "AE_FLICKER(p95=0.14)", "AF_HUNTING(cycles=4)"],
+        }
+        mc_rep = {
+            "mode": "multicam",
+            "transitions": [
+                {
+                    "pair": "1x->2x",
+                    "fov_delta_ev_lin_mean": -0.62,
+                    "fov_delta_cb": 5.5,
+                    "fov_delta_cr": -2.0,
+                    "delta_mired": 48.0,
+                    "sharpness_step_ratio": 0.85,
+                    "sharpness_step_grade": "DIGITAL_FALLBACK",
+                    "failures": ["X_DEV(-0.62)", "X_AWB_CHROMA(5.9)", "SHARPNESS_STEP_FLAT(0.85x)"],
+                }
+            ],
+            "udc_health": {
+                "p5": 28.0,
+                "veil_ratio": 0.22,
+                "purple_hi_excess": 0.09,
+                "purple_hi_pct": 1.8,
+                "failures": ["UDC_HAZE_VEIL(p5=28)", "UDC_PURPLE_FRINGE(+0.09)"],
+            },
+        }
+        pr_rep = {
+            "mode": "portrait",
+            "bokeh_separation_ratio": 1.15,
+            "edge_halo_width_px": 11.0,
+            "failures": ["WEAK_BOKEH_SEPARATION(1.15<1.60)", "MATTE_HALO_BLEED(w=11.0px)"],
+        }
+        rw_rep = {
+            "mode": "raw_audit",
+            "sensor": "ov16a1q_udc",
+            "bl_per_channel": {"Gb": 16.0, "B": 16.0, "R": 16.0, "Gr": 16.0},
+            "noise_k_ratio": 4.2,
+            "failures": ["BLACK_LEVEL_UNDERFLOW(16.0)", "NOISE_GAIN_MISMATCH(4.20x)"],
+        }
+        mag_log = "fsbp_Autofocus -12780 unexpected pixel format\nzoom_isz_blk=9 av_resync=2 hdr_drops=1\n"
+        tr = iq.correlate_triage_suspects([vid_rep, mc_rep, pr_rep, rw_rep], log_text=mag_log)
+        self.assertFalse(tr["overall_pass"])
+        by_code = {s["defect_code"]: s for s in tr["suspects"]}
+        for code in (
+            "VIDEO_STUTTER_OR_STEPPED_ZOOM",
+            "VIDEO_AE_AWB_AF_INSTABILITY",
+            "MULTICAM_AE_AWB_DISCONTINUITY",
+            "ISZ_2X_DIGITAL_FALLBACK",
+            "UDC_OLED_HAZE_VEIL",
+            "UDC_BACKLIGHT_PURPLE_FRINGE",
+            "PORTRAIT_MATTING_OR_SKIN_DEFECT",
+            "RAW_SENSOR_CALIBRATION_FAULT",
+        ):
+            self.assertIn(code, by_code, f"Missing {code} in {list(by_code)}")
+        self.assertAlmostEqual(by_code["VIDEO_STUTTER_OR_STEPPED_ZOOM"]["confidence"], 0.96, places=2)
+
+        # Clean report + clean log MUST pass with 0 suspects
+        clean_rep = {
+            "reference": "Stock",
+            "samples": [
+                {"label": "Stock", "mtf50_center": 0.44},
+                {
+                    "label": "good",
+                    "delta_ev_lin_mean": -0.04,
+                    "shadow_crush_pct": 0.2,
+                    "hl_clip_any_ch_pct": 0.5,
+                    "p5": 5.0,
+                    "shadow_delta_cb": 0.6,
+                    "shadow_delta_cr": -0.4,
+                    "mtf50_center": 0.43,
+                    "double_edge_ratio": 0.02,
+                    "noise_sigma_y": 1.1,
+                    "noise_sigma_y_dark": 1.4,
+                },
+            ],
+        }
+        tr_clean = iq.correlate_triage_suspects([clean_rep], log_text="cam3ad: M4 SPG4 rc=0 ISO=400 ADRC=1.40 live_err=0")
+        self.assertTrue(tr_clean["overall_pass"])
+        self.assertEqual(tr_clean["suspect_count"], 0)
+        self.assertIn("CLEAN (0 P0/P1 suspects)", iq.format_triage_markdown(tr_clean))
+
+    def test_28_triage_cli_and_wave_pipeline_triage_output(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_triage_cli_") as td:
+            tdp = pathlib.Path(td)
+            p_bad = tdp / "bad_eval.json"
+            p_raw = tdp / "bad_raw.json"
+            p_log = tdp / "cam.log"
+            p_clean = tdp / "clean_eval.json"
+            p_bad.write_text(json.dumps({
+                "reference": "Stock",
+                "samples": [
+                    {"label": "Stock", "mtf50_center": 0.42},
+                    {"label": "cand", "delta_ev_lin_mean": -0.85, "shadow_delta_cb": 4.9, "mtf50_center": 0.40},
+                ],
+            }), encoding="utf-8")
+            p_raw.write_text(json.dumps({
+                "mode": "raw_audit",
+                "sensor": "ov50e40_1x",
+                "bl_per_channel": {"R": 20.0},
+                "noise_k_ratio": 1.0,
+                "failures": ["BLACK_LEVEL_UNDERFLOW(20.0)"],
+            }), encoding="utf-8")
+            p_log.write_text("cam3ad: M3 DeghostHDR ISO=2400 raw_adrc=1.08\n", encoding="utf-8")
+            p_clean.write_text(json.dumps({
+                "reference": "Stock",
+                "samples": [
+                    {"label": "Stock", "mtf50_center": 0.42},
+                    {"label": "cand", "delta_ev_lin_mean": 0.02, "shadow_delta_cb": 0.4, "mtf50_center": 0.42},
+                ],
+            }), encoding="utf-8")
+
+            j_out = tdp / "triage.json"
+            m_out = tdp / "triage.md"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--triage", str(p_bad),
+                    "--triage-extra", str(p_raw),
+                    "--triage-log", str(p_log),
+                    "--json-out", str(j_out),
+                    "--md-out", str(m_out),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            tj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertFalse(tj["overall_pass"])
+            codes = {s["defect_code"] for s in tj["suspects"]}
+            self.assertTrue({"UNDEREXPOSURE_ADRC_HDR", "SHADOW_CHROMA_CAST", "RAW_SENSOR_CALIBRATION_FAULT"}.issubset(codes))
+            self.assertIn("Automated Camera Root-Cause Triage", m_out.read_text(encoding="utf-8"))
+
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--triage", str(p_clean),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            # Verify wave_pipeline auto-writes triage.json on degraded wave
+            import wave_pipeline as wp
+            base = _make_slanted_edge_scene(384, 384)
+            dark = np.clip(base.astype(np.float32) * 0.42, 0, 255).astype(np.uint8)
+            wdir = tdp / "w_bad"
+            wdir.mkdir()
+            ref_p = tdp / "stock_1x.png"
+            Image.fromarray(base).save(ref_p)
+            Image.fromarray(dark).save(wdir / "IMG_1x.png")
+            bad_log = tdp / "bad_cam.log"
+            bad_log.write_text("cam3ad: M3 DeghostHDR ISO=3200 raw_adrc=1.05\ndcam: live_err=2\n", encoding="utf-8")
+            out_w = tdp / "out_bad"
+            v = wp.run_wave_pipeline(
+                wave_dir=wdir, wave_name="v58-triage-test", out_dir=out_w,
+                ref_1x=ref_p, log_file=bad_log, make_blind=False,
+            )
+            self.assertTrue((out_w / "triage.json").exists())
+            self.assertFalse(v["triage"]["overall_pass"])
+            self.assertEqual(v["triage"]["suspects"][0]["defect_code"], "HW_OR_DAEMON_FAULT")
+            self.assertIn("Automated Camera Root-Cause Triage", (out_w / "wave_verdict.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

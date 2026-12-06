@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`) & [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/blind-audit bridge)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (25 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `wave_pipeline` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (28 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `--triage` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -126,6 +126,18 @@ python3 scripts/cam_eval/eval_iq.py \
 - **Hot/Dead Pixels & 2x2 Defect Clusters**: Same-color 8-neighbor + 5x5 outer-ring detector (`EXCESS_HOT_PIXELS`, `EXCESS_DEAD_PIXELS`, `DEFECT_CLUSTERS`).
 - **LSC Vignetting Symmetry**: 4-corner Green-plane falloff ratios & asymmetry % (gated automatically on uniform/flat-field captures via `--raw-flat-field`, `LSC_CORNER_ASYM`).
 - **Empirical Poisson-Gaussian Noise Regression**: Detrended 2D-plane MAD variance vs intensity across 10 decile bins (`var = k*mu + sigma^2`, `R^2`), cross-checked against verbatim stock XML `(k1,k2,s1,s2,s3)` (`NOISE_GAIN_MISMATCH`, `READ_NOISE_EXCESS`).
+
+### Automated Root-Cause Triage Mode (`--triage`)
+Correlate visual defects from any `eval_iq.py` / `wave_pipeline.py` JSON report (`still`, `--manifest`, `--multicam`, `--video`, `--portrait`, `--raw-audit`, `wave_verdict.json`) with pulled NX789J `cam3ad`/`dcam`/`AF`/`oslog` telemetry into ranked pipeline-stage suspects (`P0_CRITICAL`, `P1_HIGH`, `P2_MEDIUM`):
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --triage out/wave_verdict.json \
+  --triage-extra out/raw_audit.json \
+  --triage-log out/telemetry.log \
+  --json-out out/triage.json --md-out out/triage.md --fail-on-regression
+```
+- **Parsed Telemetry Tokens**: `ISO`, `ADRC`/`raw_adrc`/`drc_gain`, `et_ms`/`exp_ms`/`et=*ms`, `AF`/`dw9784` DAC, `PDLib conf`, `SPG4`/`OFE`/`IPE680` tiers (`T*`), `M3 DeghostHDR`, `SW fallback`, `CCM`/`Tintless232` warnings, `fsbp_Autofocus -12780`/`PF_BGRA`, `OIS`/`dw9784` I2C NACK, `dcam` `live_err`/`pd_err`/`icp timeout`/`smmu fault`/`vfe overflow`, `zoom_isz_blk`, `hdr_drops`, and crash markers.
+- **Actionable Output**: Ranks defects by `(severity, -confidence)`, prints exact corroborating log evidence, likely source files, and remediation hints; also auto-runs inside `wave_pipeline.py` (emitting `triage.json` whenever any suspect fires).
 
 ---
 

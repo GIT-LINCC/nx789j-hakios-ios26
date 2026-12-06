@@ -32,6 +32,7 @@ import math
 import os
 import pathlib
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -3304,9 +3305,448 @@ def format_raw_audit_markdown(rep: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Automated Root-Cause Triage Engine (--triage: Visual Defects <-> Telemetry)
+# ---------------------------------------------------------------------------
+
+def parse_nx789j_cam_log(log_text: str) -> Dict[str, Any]:
+    """Parse NX789J cam3ad / cameracaptured / dcam / oslog telemetry tokens."""
+    def _floats(pat: str) -> List[float]:
+        out: List[float] = []
+        for m in re.findall(pat, log_text, re.I):
+            try:
+                out.append(float(m))
+            except ValueError:
+                pass
+        return out
+
+    def _ints(pat: str) -> List[int]:
+        out: List[int] = []
+        for m in re.findall(pat, log_text, re.I):
+            try:
+                out.append(int(m))
+            except ValueError:
+                pass
+        return out
+
+    iso_vals = _ints(r"\bISO[=:\s]+(\d{2,5})\b")
+    adrc_vals = _floats(r"\b(?:ADRC|raw_adrc|drc_gain)[=:\s]+([0-9]+(?:\.[0-9]+)?)\b")
+    et_ms_vals = _floats(r"\b(?:et_ms|exp_ms)[=:\s]+([0-9]+(?:\.[0-9]+)?)\b") + _floats(
+        r"\bet[=:\s]+([0-9]+(?:\.[0-9]+)?)\s*ms\b"
+    )
+    af_dacs = _ints(r"\b(?:dac|af_dac|vcm|dw9784[^0-9\n]{0,8}at)[=:\s]+(\d{1,4})\b")
+    pd_confs = _ints(r"\b(?:pd_conf|conf)[=:\s]+(\d{1,4})\b")
+    spg4_tiers = _ints(r"\b(?:SPG4|OFE|IPE680|ISO[^\n]{0,12}->)[^\n]{0,24}\bT(\d{1,2})\b")
+
+    live_err_vals = _ints(r"\blive_err[=:\s]+(\d+)\b")
+    pd_err_vals = _ints(r"\bpd_err[=:\s]+(\d+)\b")
+    zoom_isz_blk = _ints(r"\bzoom_isz_blk[=:\s]+(\d+)\b")
+    zoom_nr_skip = _ints(r"\bzoom_nr_skip[=:\s]+(\d+)\b")
+    av_resync = _ints(r"\bav_resync[=:\s]+(\d+)\b")
+    hdr_drops = _ints(r"\bhdr_drops[=:\s]+(\d+)\b")
+
+    return {
+        "has_log": bool(log_text.strip()),
+        "iso_vals": iso_vals,
+        "iso_max": max(iso_vals) if iso_vals else None,
+        "adrc_vals": adrc_vals,
+        "adrc_min": round(min(adrc_vals), 3) if adrc_vals else None,
+        "adrc_max": round(max(adrc_vals), 3) if adrc_vals else None,
+        "et_ms_max": round(max(et_ms_vals), 2) if et_ms_vals else None,
+        "af_dacs": af_dacs,
+        "pd_confs": pd_confs,
+        "spg4_tiers": sorted(set(spg4_tiers)),
+        "m4_ok": len(re.findall(r"(?:M4|SPG4|spectra-mfnr)[^\n]{0,40}(?:rc=0|\bok\b|done|5F)", log_text, re.I)),
+        "m3_active": len(re.findall(r"(?:M3|DeghostHDR|m3_m4|4N\+2S|3N\+2S)", log_text, re.I)),
+        "sw_fallback": len(re.findall(r"(?:fallback|sw_isp|single[- ]frame fallback|M4 fail|M4 rc=-)", log_text, re.I)),
+        "ccm_warn": len(re.findall(r"(?:CCM[^\n]{0,24}(?:identity|fallback|invalid)|Tintless232[^\n]{0,24}(?:mismatch|stale|err))", log_text, re.I)),
+        "fsbp_af_err": len(re.findall(r"(?:fsbp_Autofocus[^\n]{0,60}(?:-12780|unexpected pixel format)|PF_BGRA[^\n]{0,30}err)", log_text, re.I)),
+        "ois_i2c_err": len(re.findall(r"(?:ois[^\n]{0,30}(?:fail|err|nack|timeout)|dw9784[^\n]{0,30}(?:nack|err|fail)|i2c[^\n]{0,20}nack)", log_text, re.I)),
+        "dcam_hw_err": (
+            sum(1 for v in live_err_vals if v > 0)
+            + sum(1 for v in pd_err_vals if v > 0)
+            + len(re.findall(r"(?:icp[^\n]{0,24}timeout|smmu[^\n]{0,24}fault|vfe[^\n]{0,24}overflow|csid[^\n]{0,24}overflow)", log_text, re.I))
+        ),
+        "crash_markers": len(re.findall(r"(?:SIGSEGV|SIGBUS|SIGABRT|EXC_BAD_ACCESS|\bpanic\b)", log_text, re.I)),
+        "zoom_isz_blk_max": max(zoom_isz_blk) if zoom_isz_blk else 0,
+        "zoom_nr_skip_max": max(zoom_nr_skip) if zoom_nr_skip else 0,
+        "av_resync_max": max(av_resync) if av_resync else 0,
+        "hdr_drops_max": max(hdr_drops) if hdr_drops else 0,
+    }
+
+
+def _collect_triage_blocks(reports: Sequence[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """Flatten arbitrary eval_iq / wave_verdict JSON dicts into typed sections."""
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "still_samples": [],
+        "multicam": [],
+        "video": [],
+        "portrait": [],
+        "raw_audit": [],
+    }
+
+    def _ingest(obj: Dict[str, Any]) -> None:
+        if not isinstance(obj, dict):
+            return
+        if "wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj):
+            for k in ("eval_1x", "multicam", "video", "portrait", "raw_audit"):
+                if isinstance(obj.get(k), dict):
+                    _ingest(obj[k])
+            return
+        mode = obj.get("mode")
+        if mode == "multicam":
+            buckets["multicam"].append(obj)
+            return
+        if mode == "multicam_batch":
+            for sc in obj.get("scenes", []):
+                _ingest(sc)
+            return
+        if mode == "video":
+            buckets["video"].append(obj)
+            return
+        if mode == "portrait":
+            buckets["portrait"].append(obj)
+            return
+        if mode == "raw_audit":
+            buckets["raw_audit"].append(obj)
+            return
+        if "scenes" in obj and isinstance(obj["scenes"], list):
+            for sc in obj["scenes"]:
+                ref_l = sc.get("reference", "")
+                for s in sc.get("samples", []):
+                    if s.get("label") != ref_l:
+                        s_copy = dict(s)
+                        s_copy["_scene"] = sc.get("name", "scene")
+                        buckets["still_samples"].append(s_copy)
+            return
+        if "samples" in obj and isinstance(obj["samples"], list):
+            ref_l = obj.get("reference", "")
+            for s in obj["samples"]:
+                if s.get("label") != ref_l:
+                    s_copy = dict(s)
+                    s_copy["_scene"] = obj.get("name", "default")
+                    buckets["still_samples"].append(s_copy)
+
+    for rep in reports:
+        _ingest(rep)
+    return buckets
+
+
+def correlate_triage_suspects(
+    reports: Sequence[Dict[str, Any]],
+    log_text: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Correlate eval_iq visual defects with NX789J cam3ad/dcam/AF telemetry into ranked suspects."""
+    tel = parse_nx789j_cam_log(log_text or "")
+    blocks = _collect_triage_blocks(reports)
+    suspects: List[Dict[str, Any]] = []
+
+    def _add(
+        severity: str,
+        confidence: float,
+        defect_code: str,
+        stage: str,
+        evidence: str,
+        files: str,
+        remediation: str,
+    ) -> None:
+        suspects.append({
+            "severity": severity,
+            "confidence": round(float(np.clip(confidence, 0.1, 0.99)), 2),
+            "defect_code": defect_code,
+            "pipeline_stage": stage,
+            "evidence": evidence,
+            "likely_files": files,
+            "remediation": remediation,
+        })
+
+    # 1. P0 Hardware / Kernel / Crash Faults from log
+    if tel["crash_markers"] > 0 or tel["dcam_hw_err"] > 0:
+        _add(
+            "P0_CRITICAL",
+            0.98,
+            "HW_OR_DAEMON_FAULT",
+            "Kernel dcam / ICP / SMMU / cam3ad",
+            f"dcam_hw_err={tel['dcam_hw_err']}, crash_markers={tel['crash_markers']}",
+            "patches/xnu-12377/added/bsd/dev/redwood_dcam.c, userland/cam3ad/cam3ad_main.c",
+            "Inspect CrashReporter .ips & dmesg for ICP timeout / SMMU fault / park_m4_warm shm lifecycle before tuning IQ.",
+        )
+
+    # 2. Still-photo IQ defects correlated with AEC/ADRC/M3/M4/AF/CCM telemetry
+    for s in blocks["still_samples"]:
+        tag = f"{s.get('_scene', 'default')}:{s.get('label', '?')}"
+        dev = s.get("delta_ev_lin_mean")
+        crush = float(s.get("shadow_crush_pct") or 0.0)
+        hl = float(s.get("hl_clip_any_ch_pct") or 0.0)
+        p5 = float(s.get("p5") or 0.0)
+        dcb = float(s.get("shadow_delta_cb") or 0.0)
+        dcr = float(s.get("shadow_delta_cr") or 0.0)
+        mtf = float(s.get("mtf50_center") or 0.0)
+        de = float(s.get("double_edge_ratio") or 0.0)
+        ny = float(s.get("noise_sigma_y") or 0.0)
+        nyd = float(s.get("noise_sigma_y_dark") or 0.0)
+
+        # 2a. Severe underexposure / shadow crush
+        if (dev is not None and dev < -0.45) or crush > 2.5:
+            adrc_low = tel["adrc_min"] is not None and tel["adrc_min"] < 1.15
+            m3_corr = tel["m3_active"] > 0 or adrc_low
+            conf = 0.94 if m3_corr else 0.78
+            dev_s = f"{dev:+.2f}" if dev is not None else "N/A"
+            ev_s = f"[{tag}] dEV_lin={dev_s} crush={crush:.2f}%"
+            if m3_corr:
+                ev_s += f" + log(M3={tel['m3_active']}, adrc_min={tel['adrc_min']})"
+            _add(
+                "P1_HIGH",
+                conf,
+                "UNDEREXPOSURE_ADRC_HDR",
+                "M3 DeghostHDR / ADRC Soft-Knee & AEC Target",
+                ev_s,
+                "userland/cam3ad/cam3ad_m3_m4_fusion.c, userland/camera_isp_spectra.c",
+                "Verify DeghostHDR EV0 anchoring, night raw_adrc >= 1.25 floor, and sp_clamp_freerun_adrc soft-knee.",
+            )
+
+        # 2b. Overexposure / highlight blowout / lifted gray black-point
+        if (dev is not None and dev > 0.35) or hl > 3.0 or p5 > 18.0:
+            adrc_hi = tel["adrc_max"] is not None and tel["adrc_max"] > 2.2
+            conf = 0.90 if (adrc_hi or tel["sw_fallback"] > 0) else 0.76
+            dev_s = f"{dev:+.2f}" if dev is not None else "N/A"
+            ev_s = f"[{tag}] dEV_lin={dev_s} HLClip={hl:.2f}% p5={p5:.1f}"
+            if adrc_hi:
+                ev_s += f" + log(adrc_max={tel['adrc_max']})"
+            _add(
+                "P1_HIGH",
+                conf,
+                "OVEREXPOSURE_OR_LIFTED_BLACK",
+                "AEC Highlight Headroom / OFE Black-Level & DRC",
+                ev_s,
+                "userland/camera_isp_spectra.c, userland/cam3ad/cam3ad_main.c",
+                "Check OFE BL=64 subtraction, tighten highlight-protection knee, and cap freerun ADRC boost.",
+            )
+
+        # 2c. Shadow color cast (blue/cool or green/magenta)
+        if abs(dcb) > 3.0 or abs(dcr) > 3.0:
+            hi_iso = tel["iso_max"] is not None and tel["iso_max"] >= 1600
+            conf = 0.91 if (hi_iso or tel["ccm_warn"] > 0) else 0.78
+            tint = "cool/blue" if dcb > 3.0 else ("warm/yellow" if dcb < -3.0 else "magenta/green")
+            ev_s = f"[{tag}] shadow dCb={dcb:+.1f} dCr={dcr:+.1f} ({tint})"
+            if hi_iso:
+                ev_s += f" + log(ISO_max={tel['iso_max']})"
+            if tel["ccm_warn"] > 0:
+                ev_s += f" + log(ccm/tintless_warn={tel['ccm_warn']})"
+            _add(
+                "P1_HIGH",
+                conf,
+                "SHADOW_CHROMA_CAST",
+                "M3 High-ISO Dark-Spike / Tintless232 / Shadow AWB-CCM",
+                ev_s,
+                "userland/cam3ad/cam3ad_m3_m4_fusion.c, userland/cam3ad/cam3ad_main.c",
+                "Verify dark-zone 5.0*sigma outlier rejection at ISO>=1600, !sp.is_isz_2x Tintless232 guard, and shadow WB calibration.",
+            )
+
+        # 2d. Low center sharpness -> distinguish AF mis-focus vs SW ISP fallback vs optical blur
+        if 0.0 < mtf < 0.30:
+            af_stuck = bool(tel["af_dacs"]) and (max(tel["af_dacs"]) <= 10 or (max(tel["af_dacs"]) - min(tel["af_dacs"]) == 0 and tel["pd_confs"] and max(tel["pd_confs"]) == 0))
+            if af_stuck or tel["ois_i2c_err"] > 0 or tel["fsbp_af_err"] > 0:
+                _add(
+                    "P1_HIGH",
+                    0.95,
+                    "AF_MISFOCUS_OR_OIS_FAULT",
+                    "AF / DW9784 VCM / PDLib / fsbp_Autofocus",
+                    f"[{tag}] MTF50_center={mtf:.3f} + log(dacs={tel['af_dacs'][:4]}, ois_i2c={tel['ois_i2c_err']}, fsbp_af={tel['fsbp_af_err']})",
+                    "userland/camera_device_stream.inc, userland/cam3ad/",
+                    "Inspect DW9784 I2C DAC sweep convergence, PDLib confidence, and ensure YUV 420f format reaches fsbp_Autofocus.",
+                )
+            elif tel["sw_fallback"] > 0:
+                _add(
+                    "P1_HIGH",
+                    0.92,
+                    "M4_FALLBACK_SOFT_ISP",
+                    "M4 SPG4 Still Routing -> SW ISP Fallback",
+                    f"[{tag}] MTF50_center={mtf:.3f} + log(sw_fallback={tel['sw_fallback']})",
+                    "userland/cam3ad/cam3ad_main.c, userland/camera_isp_spectra.c",
+                    "Diagnose why M4 SPG4 fell back to single-frame SW ISP (check cam3ad op=7/op=10 return code & memory budget).",
+                )
+            else:
+                _add(
+                    "P2_MEDIUM",
+                    0.72,
+                    "LOW_CENTER_SHARPNESS",
+                    "AF Convergence / ASF352 Sharpening / Motion Blur",
+                    f"[{tag}] MTF50_center={mtf:.3f} (<0.30 cy/px)",
+                    "userland/camera_isp_spectra.c, userland/camera_device_stream.inc",
+                    "Check still_wait_frames AF lock settle, shutter speed (ET), and IPE680 ASF352 tier selection.",
+                )
+
+        # 2e. Multi-frame ghosting
+        if de > 0.10 or (s.get("align_registered") and float(s.get("align_edge_ncc_mean") or 1.0) < 0.78):
+            conf = 0.90 if (tel["m3_active"] > 0 or tel["m4_ok"] > 0 or (tel["et_ms_max"] or 0) > 33.0) else 0.76
+            _add(
+                "P1_HIGH",
+                conf,
+                "MULTIFRAME_GHOSTING",
+                "M3/M4 Tile Alignment & Deghosting",
+                f"[{tag}] double_edge={de:.3f}, et_max={tel['et_ms_max']}ms, M3={tel['m3_active']}",
+                "userland/cam3ad/cam3ad_m3_m4_fusion.c, userland/cam3ad/cam3ad_stock_opencl_hdr_kernels.inc",
+                "Tighten motion-rejection weight in DeghostHDR/MFNR alignment and verify OIS lock during burst capture.",
+            )
+
+        # 2f. High noise
+        if ny > 2.2 or nyd > 3.0:
+            conf = 0.88 if (tel["sw_fallback"] > 0 or (tel["iso_max"] or 0) >= 1600) else 0.74
+            _add(
+                "P2_MEDIUM",
+                conf,
+                "EXCESS_LUMA_NOISE",
+                "M3 MFNR / M4 IPE680 ANR142 Gain Mapping",
+                f"[{tag}] NoiseY={ny:.2f}, NoiseDark={nyd:.2f}, sw_fallback={tel['sw_fallback']}, ISO_max={tel['iso_max']}",
+                "userland/cam3ad/cam3ad_m3_m4_fusion.c, userland/camera_isp_spectra.c",
+                "Verify 5F/8F MFNR engaged (no SW fallback) and check camera_id=30 2x ISZ eff_sensor_gain scaling.",
+            )
+
+    # 3. Video / Magnifier stepless zoom defects
+    for v in blocks["video"]:
+        vf = set(f.split("(")[0] for f in v.get("failures", []))
+        if vf & {"FROZEN_STUTTER", "ZOOM_STEPPED_STALL", "ZOOM_JERK_HITCH", "ZOOM_STEP_JUMP", "FRAME_PACING_JITTER", "FRAME_DROPS"}:
+            corr_hits = tel["fsbp_af_err"] + tel["zoom_isz_blk_max"] + tel["hdr_drops_max"] + tel["av_resync_max"]
+            conf = 0.96 if corr_hits > 0 else 0.82
+            _add(
+                "P1_HIGH",
+                conf,
+                "VIDEO_STUTTER_OR_STEPPED_ZOOM",
+                "Video Stream / Magnifier Zoom Ramp / Pixel Format",
+                f"video_flags={sorted(vf)}, p99={v.get('dt_p99_ms')}ms, stall={v.get('zoom_stall_pct')}% + log(fsbp_af={tel['fsbp_af_err']}, zoom_isz_blk={tel['zoom_isz_blk_max']}, hdr_drops={tel['hdr_drops_max']})",
+                "userland/camera_device_stream.inc, userland/inject_torch26.c",
+                "Ensure cam_zoom_drag_guard blocks ISZ reconfig during drag, keep worker mutex <0.1ms, and avoid PF_BGRA into fsbp_Autofocus.",
+            )
+        if vf & {"AE_FLICKER", "AWB_FLICKER", "AF_HUNTING"}:
+            _add(
+                "P2_MEDIUM",
+                0.80,
+                "VIDEO_AE_AWB_AF_INSTABILITY",
+                "Continuous Video AEC / AWB / CAF Loop",
+                f"video_flags={sorted(vf)}, flicker_p95={v.get('flicker_ev_p95')}EV, af_cycles={v.get('af_hunting_cycles')}",
+                "userland/camera_device_stream.inc, userland/camera_isp_spectra.c",
+                "Check anti-banding 50/60Hz shutter snapping, AEC damping, and CAF hysteresis window.",
+            )
+
+    # 4. MultiCam & UDC defects
+    for mc in blocks["multicam"]:
+        for t in mc.get("transitions", []):
+            tf = set(f.split("(")[0] for f in t.get("failures", []))
+            if tf & {"X_DEV", "X_AWB_CHROMA", "X_AWB_RGB", "X_CCT"}:
+                _add(
+                    "P1_HIGH",
+                    0.86,
+                    "MULTICAM_AE_AWB_DISCONTINUITY",
+                    f"MultiCam Sync ({t.get('pair')})",
+                    f"{t.get('pair')}: FOV dEV={float(t.get('fov_delta_ev_lin_mean') or 0.0):+.2f}, dCb/dCr={float(t.get('fov_delta_cb') or 0.0):+.1f}/{float(t.get('fov_delta_cr') or 0.0):+.1f}, dMired={float(t.get('delta_mired') or 0.0):+.0f}",
+                    "userland/camera_isp_spectra.c, userland/cam3ad/cam3ad_main.c",
+                    "Align cross-sensor AE target & master-to-slave AWB/CCM handoff between OV50D40 UW, OV50E40 1x, and 2x ISZ.",
+                )
+            if "SHARPNESS_STEP_FLAT" in tf:
+                _add(
+                    "P1_HIGH",
+                    0.88,
+                    "ISZ_2X_DIGITAL_FALLBACK",
+                    f"2x ISZ Mode-0 Routing ({t.get('pair')})",
+                    f"{t.get('pair')}: step_ratio={float(t.get('sharpness_step_ratio') or 0.0):.2f}x ({t.get('sharpness_step_grade')})",
+                    "userland/camera_device_stream.inc, userland/camera_isp_spectra.c",
+                    "Verify 50MP Mode-0 crop (camera_id=30) actually engages at 2x instead of digitally upscaling 1x binned frames.",
+                )
+        u = mc.get("udc_health")
+        if isinstance(u, dict) and u.get("failures"):
+            uf = set(f.split("(")[0] for f in u["failures"])
+            if "UDC_HAZE_VEIL" in uf:
+                _add(
+                    "P1_HIGH",
+                    0.92,
+                    "UDC_OLED_HAZE_VEIL",
+                    "Front UDC Stage A Dehaze / Preview Anti-Veil",
+                    f"UDC p5={u.get('p5')}, veil_ratio={u.get('veil_ratio')}",
+                    "docs/cam_eval/STOCK_UDC_MATH_SPEC.md, userland/cam3ad/cam3ad_main.c",
+                    "Confirm Stage A libdehaze_nvx.so (op=9) is active for UDC stills and librmMug-lib.so Block 1 LUT+3x3 CLAHE for preview.",
+                )
+            if "UDC_PURPLE_FRINGE" in uf:
+                _add(
+                    "P2_MEDIUM",
+                    0.85,
+                    "UDC_BACKLIGHT_PURPLE_FRINGE",
+                    "Front UDC Backlight Diffraction Guard",
+                    f"UDC purple_hi_excess={float(u.get('purple_hi_excess') or 0.0):+.4f} over {float(u.get('purple_hi_pct') or 0.0):.2f}% px",
+                    "docs/cam_eval/STOCK_UDC_MATH_SPEC.md (§4.3)",
+                    "Apply depurple_544_544 (R4|G4|B4 [0,1] DIRECT) blended strictly under highlight-magenta mask (Y>140, 0.5*(R+B)-G>0.03).",
+                )
+
+    # 5. Portrait & RAW Calibration defects
+    for pr in blocks["portrait"]:
+        if pr.get("failures"):
+            _add(
+                "P2_MEDIUM",
+                0.84,
+                "PORTRAIT_MATTING_OR_SKIN_DEFECT",
+                "Portrait Depth Segmentation / Bokeh Composite",
+                f"portrait_flags={pr['failures']}, sep={pr.get('bokeh_separation_ratio')}x, halo={pr.get('edge_halo_width_px')}px",
+                "userland/camera_device_stream.inc, userland/cam3ad/",
+                "Pre-blur background with hole-filled alpha matte before foreground composite to avoid halo bleed & subject overblur.",
+            )
+    for rw in blocks["raw_audit"]:
+        if rw.get("failures"):
+            _add(
+                "P1_HIGH",
+                0.93,
+                "RAW_SENSOR_CALIBRATION_FAULT",
+                f"Sensor Hardware / CSI / Tuning ({rw.get('sensor')})",
+                f"raw_flags={rw['failures']}, BL={rw.get('bl_per_channel')}, k_ratio={rw.get('noise_k_ratio')}",
+                "patches/xnu-12377/added/bsd/dev/redwood_dcam.c, userland/camera_isp_spectra.c",
+                "Verify sensor pedestal BL=64, Bayer CFA order (RGGB/BGGR/GBRG), analog gain table, and DPC/LSC calibration.",
+            )
+
+    sev_rank = {"P0_CRITICAL": 0, "P1_HIGH": 1, "P2_MEDIUM": 2}
+    suspects.sort(key=lambda x: (sev_rank.get(x["severity"], 9), -x["confidence"], x["defect_code"]))
+    has_blocking = any(s["severity"] in ("P0_CRITICAL", "P1_HIGH") for s in suspects)
+    return {
+        "mode": "triage",
+        "overall_pass": not has_blocking,
+        "suspect_count": len(suspects),
+        "telemetry_summary": tel,
+        "suspects": suspects,
+    }
+
+
+def format_triage_markdown(triage: Dict[str, Any]) -> str:
+    """Format ranked root-cause triage report as Markdown."""
+    verdict = "CLEAN (0 P0/P1 suspects)" if triage["overall_pass"] else f"ACTION REQUIRED ({triage['suspect_count']} suspect(s))"
+    lines = [
+        f"### Automated Camera Root-Cause Triage — **{verdict}**",
+        "| Rank | Sev | Conf | Defect Code | Pipeline Stage | Evidence | Likely Files & Remediation |",
+        "| ---: | :---: | ---: | --- | --- | --- | --- |",
+    ]
+    for i, s in enumerate(triage["suspects"], 1):
+        lines.append(
+            f"| {i} | **{s['severity']}** | {s['confidence']:.2f} | `{s['defect_code']}` "
+            f"| {s['pipeline_stage']} | {s['evidence']} | `{s['likely_files']}` — {s['remediation']} |"
+        )
+    if not triage["suspects"]:
+        lines.append("| - | **OK** | 1.00 | `NONE` | All inspected stages nominal | No visual or log anomalies | Ready to promote |")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Trend Ledger & blind-audit suite"
+        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Triage, Trend Ledger & blind-audit suite"
+    )
+    ap.add_argument(
+        "--triage",
+        type=pathlib.Path,
+        help="Run automated root-cause triage correlating eval_iq / wave_verdict JSON with camera telemetry logs",
+    )
+    ap.add_argument("--triage-log", type=pathlib.Path, help="Optional cam3ad/dcam/oslog text log for --triage correlation")
+    ap.add_argument(
+        "--triage-extra",
+        action="append",
+        type=pathlib.Path,
+        default=[],
+        help="Additional eval_iq JSON report(s) (multicam/video/portrait/raw) to include in --triage",
     )
     ap.add_argument(
         "--raw-audit",
@@ -3425,6 +3865,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.triage:
+        t_reps = [json.loads(args.triage.read_text(encoding="utf-8"))]
+        for ep in args.triage_extra:
+            t_reps.append(json.loads(ep.read_text(encoding="utf-8")))
+        log_txt = args.triage_log.read_text(encoding="utf-8", errors="replace") if (args.triage_log and args.triage_log.exists()) else None
+        trep = correlate_triage_suspects(t_reps, log_text=log_txt)
+        md = format_triage_markdown(trep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(trep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not trep["overall_pass"]:
+            return 2
+        return 0
 
     if args.raw_audit:
         rrep = evaluate_raw_audit(
@@ -3631,7 +4089,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --trend, or --trend-dir is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --triage, --trend, or --trend-dir is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]
