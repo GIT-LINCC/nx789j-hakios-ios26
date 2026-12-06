@@ -1,0 +1,783 @@
+#!/usr/bin/env python3
+"""
+Host ASan+LSan+UBSan + C->Python Readonly Contract Verifier + arm64e PAC00 Gate for
+Wave 8 (#1049): 10-bit P010 HDR10/HLG Color-Aspect Propagation, 120/240fps Slo-Mo &
+4K60 Pacing/Drop Telemetry Hardening, and BWPixelTransferNode Intrinsics Remapping.
+
+Also serves as a strict readonly CLI verifier for live/captured cameracaptured logs:
+  python3 scripts/kernel/test_cam_v58_w8_hdr_slomo_host.py --verify-log <PATH|-> --profile <MODE> [--json]
+  python3 scripts/kernel/test_cam_v58_w8_hdr_slomo_host.py --offline-fixture [--json]
+
+Verifies:
+  Gate 1 : Pure-LF (CR=0), UTF-8, 0 forbidden tokens, 0 new boot-args, Wave 8 static contracts
+           across camera_device.c, camera_device_stream.inc, and inject_torch26.c.
+  Gate 2A: Host clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined harness
+           testing exact extracted C11 cores:
+             - REDWOOD_STREAM_W8_HDR_SLOMO_BEGIN..END (color-tag matrix, profile classifier,
+               adaptive cadence, 4K60 HLG/PQ + 120/240fps Slo-Mo + ARKit pacing monitor)
+             - REDWOOD_PXFER_W8_HDR_INTR_BEGIN..END (64-case geometric 48B matrix_float3x3
+               crop/scale/rot/flip remapper + inverse roundtrips + boundary guards)
+  Gate 2B: Real C->Python E2E + positive/negative readonly contract verifier (4K60 HLG, 4K60 PQ,
+           Slo-Mo 120/240fps, ARKit 1920x1440@60, Magnifier zoom/zero-err + 6 tamper guards).
+  Gate 3 : Full arm64e PAC00 libredwood-vt.dylib + libredwood-torch26.dylib cross-compile,
+           codesign -v, 0 CoreGraphics bloat, canonical CoreVideo BT.2020/HLG/PQ/ChromaLocation
+           + CameraIntrinsicMatrix symbol audit & Wave 8 telemetry strings.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+USERLAND = ROOT / "userland"
+DEV_C = USERLAND / "camera_device.c"
+STREAM_INC = USERLAND / "camera_device_stream.inc"
+INJECT_C = USERLAND / "inject_torch26.c"
+
+RO_BASE = Path("/root/hakios-nx789j")
+IOS_SDK = RO_BASE / "sdk/iPhoneOS.sdk"
+VK_INC = RO_BASE / "mesa-t135/include"
+
+HFR_HDR_RE = re.compile(
+    r"hfr-hdr:\s+prof=(?P<prof>[A-Z0-9_]+)\s+ctag=(?P<ctag>[A-Z0-9_]+)\s+"
+    r"dim=(?P<w>\d+)x(?P<h>\d+)\s+target=(?P<target>\d+)fps\s+eff=(?P<eff>[0-9.]+)fps\s+"
+    r"frames=(?P<frames>\d+)\s+drops=(?P<drops>\d+)\(burst=(?P<burst>\d+)\)\s+"
+    r"late=(?P<late>\d+)\s+jitter_max=(?P<jmax>[0-9.]+)ms\s+jitter_ema=(?P<jema>[0-9.]+)ms\s+"
+    r"pts_clamp=(?P<clamp>\d+)\s+pool_ref=(?P<pool_ref>\d+)\s+"
+    r"hdr_f=(?P<hdr_f>\d+)\s+intr_f=(?P<intr_f>\d+)"
+)
+
+PXFER_STOP_RE = re.compile(
+    r"pxfer-neon stop clean\s+\(cfg=(?P<cfg>-?\d+)\s+frames=(?P<frames>\d+)\s+"
+    r"bgra=(?P<bgra>\d+)\s+nv12=(?P<nv12>\d+)\s+avg=(?P<avg>[0-9.]+)ms\s+"
+    r"max=(?P<max>[0-9.]+)ms\s+pool_empty=(?P<pool_empty>\d+)"
+    r"(?:\s+intr_remap=(?P<intr_remap>\d+)\s+p010_hdr=(?P<p010_hdr>\d+))?\)"
+)
+
+
+def _extract_block(src: str, begin_marker: str, end_marker: str) -> str:
+    i = src.find(begin_marker)
+    j = src.find(end_marker)
+    assert i >= 0 and j > i, f"Missing marker block {begin_marker} .. {end_marker}"
+    return src[i : j + len(end_marker)]
+
+
+def _pick_tool(candidates: list[str]) -> str | None:
+    for c in candidates:
+        if c and Path(c).exists():
+            return c
+    return None
+
+
+def parse_hfr_hdr_lines(log_text: str) -> list[dict]:
+    out = []
+    for m in HFR_HDR_RE.finditer(log_text):
+        out.append({
+            "prof": m.group("prof"),
+            "ctag": m.group("ctag"),
+            "width": int(m.group("w")),
+            "height": int(m.group("h")),
+            "target_fps": int(m.group("target")),
+            "eff_fps": float(m.group("eff")),
+            "frames": int(m.group("frames")),
+            "drops": int(m.group("drops")),
+            "burst": int(m.group("burst")),
+            "late": int(m.group("late")),
+            "jitter_max_ms": float(m.group("jmax")),
+            "jitter_ema_ms": float(m.group("jema")),
+            "pts_clamp": int(m.group("clamp")),
+            "pool_ref": int(m.group("pool_ref")),
+            "hdr_f": int(m.group("hdr_f")),
+            "intr_f": int(m.group("intr_f")),
+        })
+    return out
+
+
+def parse_pxfer_stop_lines(log_text: str) -> list[dict]:
+    out = []
+    for m in PXFER_STOP_RE.finditer(log_text):
+        out.append({
+            "cfg": int(m.group("cfg")),
+            "frames": int(m.group("frames")),
+            "bgra": int(m.group("bgra")),
+            "nv12": int(m.group("nv12")),
+            "avg_ms": float(m.group("avg")),
+            "max_ms": float(m.group("max")),
+            "pool_empty": int(m.group("pool_empty")),
+            "intr_remap": int(m.group("intr_remap")) if m.group("intr_remap") is not None else 0,
+            "p010_hdr": int(m.group("p010_hdr")) if m.group("p010_hdr") is not None else 0,
+        })
+    return out
+
+
+def verify_video_contract_log(log_text: str, profile: str) -> dict:
+    """Strict readonly contract verifier for Magnifier / ARKit / HDR10-HLG / Slo-Mo logs."""
+    recs = parse_hfr_hdr_lines(log_text)
+    pxfers = parse_pxfer_stop_lines(log_text)
+    failures: list[str] = []
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # Global zero-regression invariants across ALL profiles
+    fsbp_err = len(re.findall(r"fsbp_Autofocus.*-12780|unexpected pixel format.*-12780", log_text))
+    check("zero_fsbp_autofocus_12780", fsbp_err == 0, f"hits={fsbp_err}")
+    for p in pxfers:
+        check("pxfer_zero_pool_empty", p["pool_empty"] == 0, f"pool_empty={p['pool_empty']}")
+
+    if profile in ("4k60-hlg", "4k60-pq", "slomo-120", "slomo-240", "arkit-measure"):
+        check("has_hfr_hdr_telemetry", len(recs) > 0, f"records={len(recs)}")
+        if recs:
+            r = recs[-1]
+            check("zero_pool_refusals", r["pool_ref"] == 0, f"pool_ref={r['pool_ref']}")
+            if profile == "4k60-hlg":
+                check("prof_4k60_hlg", r["prof"] == "4K60_HLG", f"prof={r['prof']}")
+                check("ctag_bt2020_hlg", r["ctag"] == "BT2020_HLG", f"ctag={r['ctag']}")
+                check("dim_4k", r["width"] >= 3840 and r["height"] >= 2160, f"{r['width']}x{r['height']}")
+                check("fps_4k60", r["eff_fps"] >= 55.0, f"eff={r['eff_fps']}")
+                check("hdr_all_frames_tagged", r["hdr_f"] == r["frames"] and r["frames"] > 0, f"hdr_f={r['hdr_f']}/{r['frames']}")
+                check("zero_drops", r["drops"] == 0, f"drops={r['drops']}")
+                check("jitter_within_6ms", r["jitter_max_ms"] <= 6.0, f"jitter_max={r['jitter_max_ms']}ms")
+            elif profile == "4k60-pq":
+                check("prof_4k60_pq", r["prof"] == "4K60_PQ", f"prof={r['prof']}")
+                check("ctag_bt2020_pq", r["ctag"] == "BT2020_PQ", f"ctag={r['ctag']}")
+                check("dim_4k", r["width"] >= 3840 and r["height"] >= 2160, f"{r['width']}x{r['height']}")
+                check("fps_4k60", r["eff_fps"] >= 55.0, f"eff={r['eff_fps']}")
+                check("hdr_all_frames_tagged", r["hdr_f"] == r["frames"] and r["frames"] > 0, f"hdr_f={r['hdr_f']}/{r['frames']}")
+                check("zero_drops", r["drops"] == 0, f"drops={r['drops']}")
+            elif profile == "slomo-120":
+                check("prof_slomo_120", r["prof"] == "SLOMO_120", f"prof={r['prof']}")
+                check("fps_120", r["eff_fps"] >= 110.0, f"eff={r['eff_fps']}")
+                drop_pct = (100.0 * r["drops"] / max(1, r["frames"] + r["drops"]))
+                check("slomo_120_drop_budget", drop_pct < 1.0 and r["burst"] <= 1, f"drops={r['drops']} ({drop_pct:.2f}%), burst={r['burst']}")
+                check("slomo_120_jitter", r["jitter_max_ms"] <= 4.0, f"jitter_max={r['jitter_max_ms']}ms")
+            elif profile == "slomo-240":
+                check("prof_slomo_240", r["prof"] == "SLOMO_240", f"prof={r['prof']}")
+                check("fps_240", r["eff_fps"] >= 220.0, f"eff={r['eff_fps']}")
+                drop_pct = (100.0 * r["drops"] / max(1, r["frames"] + r["drops"]))
+                check("slomo_240_drop_budget", drop_pct < 1.0 and r["burst"] <= 1, f"drops={r['drops']} ({drop_pct:.2f}%), burst={r['burst']}")
+                check("slomo_240_jitter", r["jitter_max_ms"] <= 2.5, f"jitter_max={r['jitter_max_ms']}ms")
+            elif profile == "arkit-measure":
+                check("prof_arkit_4x3_60", r["prof"] == "ARKIT_4X3_60", f"prof={r['prof']}")
+                check("dim_1920x1440", r["width"] == 1920 and r["height"] == 1440, f"{r['width']}x{r['height']}")
+                check("fps_arkit_60", r["eff_fps"] >= 55.0, f"eff={r['eff_fps']}")
+                check("intrinsics_all_frames", r["intr_f"] == r["frames"] and r["frames"] > 0, f"intr_f={r['intr_f']}/{r['frames']}")
+                check("zero_drops", r["drops"] == 0, f"drops={r['drops']}")
+    elif profile == "magnifier":
+        has_zoom_guard = ("zoom_isz_blk=" in log_text and "zoom_nr_skip=" in log_text)
+        check("magnifier_zoom_guard_telemetry", has_zoom_guard, "zoom_isz_blk/zoom_nr_skip tokens")
+        if recs:
+            r = recs[-1]
+            check("magnifier_fps_healthy", r["eff_fps"] >= 28.0, f"eff={r['eff_fps']}")
+            check("magnifier_zero_pool_ref", r["pool_ref"] == 0, f"pool_ref={r['pool_ref']}")
+    else:
+        failures.append(f"unknown_profile: {profile}")
+
+    return {
+        "schema": "nx789j.cam_video_w8.verify.v1",
+        "readonly": True,
+        "profile": profile,
+        "verdict": "PASS" if not failures else "FAIL",
+        "checks_passed": sum(1 for c in checks if c["ok"]),
+        "checks_failed": sum(1 for c in checks if not c["ok"]),
+        "checks": checks,
+        "failures": failures,
+        "hfr_hdr_records": recs,
+        "pxfer_records": pxfers,
+    }
+
+
+def run_static_gates() -> None:
+    forbidden = "anni" + "bale"
+    for p in (DEV_C, STREAM_INC, INJECT_C, Path(__file__)):
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+        txt = raw.decode("utf-8")
+        assert forbidden not in txt.lower(), f"Forbidden token in {p}"
+
+    dev_src = DEV_C.read_text(encoding="utf-8")
+    stm_src = STREAM_INC.read_text(encoding="utf-8")
+    inj_src = INJECT_C.read_text(encoding="utf-8")
+
+    # camera_device.c: canonical CoreVideo SDK constants + ChromaLocation_Left + BGRA helper
+    for tok in (
+        "kCVImageBufferColorPrimaries_ITU_R_2020",
+        "kCVImageBufferYCbCrMatrix_ITU_R_2020",
+        "kCVImageBufferTransferFunction_ITU_R_2100_HLG",
+        "kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
+        "kCVImageBufferChromaLocationTopFieldKey",
+        "kCVImageBufferChromaLocationBottomFieldKey",
+        "kCVImageBufferChromaLocation_Left",
+        "colour_attachments_bgra",
+    ):
+        assert tok in dev_src, f"Missing canonical CoreVideo token in camera_device.c: {tok}"
+    assert 'CFSTR("ITU_R_2020")' not in dev_src, "Raw CFSTR ITU_R_2020 literal still present in camera_device.c"
+    assert 'CFSTR("ITU_R_2100_HLG")' not in dev_src, "Raw CFSTR ITU_R_2100_HLG literal still present in camera_device.c"
+    assert 'CFSTR("SMPTE_ST_2084_PQ")' not in dev_src, "Raw CFSTR SMPTE_ST_2084_PQ literal still present in camera_device.c"
+
+    # camera_device_stream.inc: Wave 8 HDR/Slo-Mo core + attachment propagation + stop/switch flush
+    for tok in (
+        "REDWOOD_STREAM_W8_HDR_SLOMO_BEGIN",
+        "REDWOOD_STREAM_W8_HDR_SLOMO_END",
+        "cam_select_color_tag_mode",
+        "cam_classify_stream_profile",
+        "cam_pacing_report_cadence",
+        "cam_pacing_mon_step",
+        "cam_pacing_mon_format",
+        "stream_ensure_image_color_attachments",
+        "stop %s",
+        "switch %s",
+    ):
+        assert tok in stm_src, f"Missing Wave 8 token in camera_device_stream.inc: {tok}"
+
+    # inject_torch26.c: Wave 8 intrinsics remapper + P010 HDR attachment guard + HDR settings log
+    for tok in (
+        "#include <math.h>",
+        "REDWOOD_PXFER_W8_HDR_INTR_BEGIN",
+        "REDWOOD_PXFER_W8_HDR_INTR_END",
+        "rw_pxfer_remap_intrinsics_48b",
+        "pxfer_ensure_p010_hdr_attachments",
+        "dict_has_hdr_tag",
+        "preserved 10-bit HDR10/HLG MovieFileRecordingSettings",
+        "intr_remap=%llu p010_hdr=%llu",
+    ):
+        assert tok in inj_src, f"Missing Wave 8 token in inject_torch26.c: {tok}"
+
+    print("[PASS] Gate 1: Pure-LF (CR=0), UTF-8, canonical CoreVideo HDR constants & Wave 8 static contracts PASS")
+
+
+HARNESS_C_TEMPLATE = r"""
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+__STREAM_W8_CORE__
+__PXFER_W8_CORE__
+
+static void
+pack_intr(uint8_t out[48], float fx, float fy, float ox, float oy)
+{
+	float one = 1.0f;
+	memset(out, 0, 48u);
+	memcpy(out +  0, &fx,  4);
+	memcpy(out + 20, &fy,  4);
+	memcpy(out + 32, &ox,  4);
+	memcpy(out + 36, &oy,  4);
+	memcpy(out + 40, &one, 4);
+}
+
+static void
+unpack_intr(const uint8_t in[48], float *fx, float *fy, float *ox, float *oy, float *m22)
+{
+	memcpy(fx,  in +  0, 4);
+	memcpy(fy,  in + 20, 4);
+	memcpy(ox,  in + 32, 4);
+	memcpy(oy,  in + 36, 4);
+	memcpy(m22, in + 40, 4);
+}
+
+static void
+assert_clean_padding_48b(const uint8_t b[48])
+{
+	const size_t zero_offs[7] = { 4, 8, 12, 16, 24, 28, 44 };
+	for (size_t i = 0; i < 7; i++) {
+		uint32_t v = 1u;
+		memcpy(&v, b + zero_offs[i], 4);
+		assert(v == 0u);
+	}
+}
+
+static void
+test_color_tag_and_profile_matrix(void)
+{
+	const uint32_t pf_420f = 0x34323066u;
+	const uint32_t pf_420v = 0x34323076u;
+	const uint32_t pf_x420 = 0x78343230u;
+	const uint32_t pf_xf20 = 0x78663230u;
+	const uint32_t pf_x422 = 0x78343232u;
+	const uint32_t pf_bgra = 0x42475241u;
+
+	assert(cam_select_color_tag_mode(pf_bgra, 0, false) == CAM_COLOR_TAG_BGRA_709);
+	assert(cam_select_color_tag_mode(pf_bgra, 2, true)  == CAM_COLOR_TAG_BGRA_709);
+	assert(cam_select_color_tag_mode(pf_420f, 0, false) == CAM_COLOR_TAG_SRGB_601_FULL);
+	assert(cam_select_color_tag_mode(pf_420v, 0, false) == CAM_COLOR_TAG_BT709_VIDEO);
+	assert(cam_select_color_tag_mode(pf_x422, 0, false) == CAM_COLOR_TAG_BT709_VIDEO);
+
+	/* 10-bit P010 ('x420' / 'xf20') exact HLG / PQ / SDR routing */
+	assert(cam_select_color_tag_mode(pf_x420, 2, false) == CAM_COLOR_TAG_BT2020_HLG);
+	assert(cam_select_color_tag_mode(pf_x420, 2, true)  == CAM_COLOR_TAG_BT2020_HLG);
+	assert(cam_select_color_tag_mode(pf_x420, 0, true)  == CAM_COLOR_TAG_BT2020_HLG);
+	assert(cam_select_color_tag_mode(pf_xf20, 0, true)  == CAM_COLOR_TAG_BT2020_HLG);
+	assert(cam_select_color_tag_mode(pf_x420, 3, false) == CAM_COLOR_TAG_BT2020_PQ);
+	assert(cam_select_color_tag_mode(pf_xf20, 3, true)  == CAM_COLOR_TAG_BT2020_PQ);
+	assert(cam_select_color_tag_mode(pf_x420, 0, false) == CAM_COLOR_TAG_BT709_VIDEO);
+
+	/* Stream profile classification + adaptive cadence (~5s) */
+	assert(cam_classify_stream_profile(3840u, 2160u, 60u, CAM_COLOR_TAG_BT2020_HLG) == CAM_PROF_4K60_HLG);
+	assert(cam_classify_stream_profile(3840u, 2160u, 60u, CAM_COLOR_TAG_BT2020_PQ)  == CAM_PROF_4K60_PQ);
+	assert(cam_classify_stream_profile(3840u, 2160u, 60u, CAM_COLOR_TAG_BT709_VIDEO)== CAM_PROF_4K60_SDR);
+	assert(cam_classify_stream_profile(1920u, 1440u, 60u, CAM_COLOR_TAG_BT709_VIDEO)== CAM_PROF_ARKIT_4X3_60);
+	assert(cam_classify_stream_profile(1920u, 1080u, 60u, CAM_COLOR_TAG_BT709_VIDEO)== CAM_PROF_SDR_60);
+	assert(cam_classify_stream_profile(1920u, 1080u, 120u, CAM_COLOR_TAG_BT709_VIDEO)== CAM_PROF_SLOMO_120);
+	assert(cam_classify_stream_profile(1280u,  720u, 240u, CAM_COLOR_TAG_BT709_VIDEO)== CAM_PROF_SLOMO_240);
+	assert(cam_classify_stream_profile(1920u, 1080u, 30u, CAM_COLOR_TAG_BT709_VIDEO)== CAM_PROF_SDR_30);
+
+	assert(cam_pacing_report_cadence(30u)  == 150u);
+	assert(cam_pacing_report_cadence(60u)  == 300u);
+	assert(cam_pacing_report_cadence(120u) == 600u);
+	assert(cam_pacing_report_cadence(240u) == 1200u);
+	printf("[C-PASS] Test 2.1: Color-tag matrix + 8-profile classifier + ~5s adaptive cadence\n");
+}
+
+static void
+run_sim_and_emit(const char *tag, uint32_t w, uint32_t h, uint32_t fps,
+    enum cam_color_tag_mode ctag, uint32_t nframes, uint64_t jitter_ns_alt,
+    uint32_t drop_at, uint32_t drop_gap)
+{
+	struct cam_hfr_hdr_pacing_monitor mon;
+	cam_pacing_mon_init(&mon, w, h, fps, ctag);
+	uint64_t nom = 1000000000ULL / (uint64_t)fps;
+	uint64_t pts = 1000000000ULL;
+	uint64_t seq = 1ULL;
+	for (uint32_t i = 0; i < nframes; i++) {
+		if (i > 0u) {
+			int64_t d = (i & 1u) ? (int64_t)jitter_ns_alt : -(int64_t)jitter_ns_alt;
+			pts += (uint64_t)((int64_t)nom + d);
+			seq += 1ULL;
+			if (drop_at > 0u && i == drop_at) {
+				seq += (uint64_t)drop_gap;
+				pts += (uint64_t)drop_gap * nom;
+			}
+		}
+		cam_pacing_mon_step(&mon, seq, pts, nom, w, h, fps, ctag, false, 0ULL, true);
+	}
+	char line[280];
+	int n = cam_pacing_mon_format(&mon, line, sizeof(line));
+	assert(n > 40 && (size_t)n < sizeof(line));
+	printf("E2E_SIM[%s] %s\n", tag, line);
+}
+
+static void
+test_pacing_simulations(void)
+{
+	/* Clean healthy simulations piped directly into Python Gate 2B verifier */
+	run_sim_and_emit("4k60-hlg",      3840u, 2160u,  60u, CAM_COLOR_TAG_BT2020_HLG,  300u, 800000ULL, 0u, 0u);
+	run_sim_and_emit("4k60-pq",       3840u, 2160u,  60u, CAM_COLOR_TAG_BT2020_PQ,   180u, 600000ULL, 0u, 0u);
+	run_sim_and_emit("slomo-120",     1920u, 1080u, 120u, CAM_COLOR_TAG_BT709_VIDEO, 600u, 450000ULL, 0u, 0u);
+	run_sim_and_emit("slomo-240",     1280u,  720u, 240u, CAM_COLOR_TAG_BT709_VIDEO, 1200u, 250000ULL, 0u, 0u);
+	run_sim_and_emit("arkit-measure", 1920u, 1440u,  60u, CAM_COLOR_TAG_BT709_VIDEO, 180u, 500000ULL, 0u, 0u);
+
+	/* Drop-burst, late-frame, PTS-clamp & pool-refusal accounting verification */
+	struct cam_hfr_hdr_pacing_monitor m;
+	cam_pacing_mon_init(&m, 1280u, 720u, 240u, CAM_COLOR_TAG_BT709_VIDEO);
+	uint64_t nom = 4166667ULL;
+	cam_pacing_mon_step(&m, 10ULL, 100000000ULL, nom, 1280u, 720u, 240u, CAM_COLOR_TAG_BT709_VIDEO, false, 0ULL, true);
+	cam_pacing_mon_step(&m, 14ULL, 100000000ULL + 4ULL * nom, nom, 1280u, 720u, 240u, CAM_COLOR_TAG_BT709_VIDEO, true, 2ULL, true);
+	assert(m.seq_drops == 3ULL);
+	assert(m.max_drop_burst == 3ULL);
+	assert(m.late_frames == 1ULL);
+	assert(m.pts_clamps == 1ULL);
+	assert(m.pool_refusals == 2ULL);
+	assert(m.hdr_tagged_frames == 0ULL);
+	assert(m.intrinsics_tagged_frames == 2ULL);
+	/* NULL safety */
+	cam_pacing_mon_init(NULL, 0u, 0u, 0u, CAM_COLOR_TAG_BT709_VIDEO);
+	cam_pacing_mon_step(NULL, 1ULL, 1ULL, 1ULL, 0u, 0u, 0u, CAM_COLOR_TAG_BT709_VIDEO, false, 0ULL, false);
+	assert(cam_pacing_mon_eff_fps(NULL) == 0.0);
+	assert(cam_pacing_mon_format(NULL, NULL, 0u) == 0);
+	printf("[C-PASS] Test 2.2: 4K60 HLG/PQ + 120/240fps Slo-Mo + ARKit pacing monitor + drop/clamp accounting\n");
+}
+
+static void
+test_pxfer_intrinsics_remapper(void)
+{
+	uint8_t src[48], dst[48], rt[48];
+	const float fx0 = 1386.42f, fy0 = 1386.42f, ox0 = 960.0f, oy0 = 720.0f;
+	pack_intr(src, fx0, fy0, ox0, oy0);
+
+	/* 64-case matrix: 4 rotations x 4 flip combos x 4 crop/scale configs */
+	const int rots[4] = { 0, 90, 180, 270 };
+	struct cfg { uint32_t cx, cy, cw, ch, dw, dh; };
+	const struct cfg cfgs[4] = {
+		{   0u,   0u, 1920u, 1440u, 1920u, 1440u }, /* identity */
+		{ 480u, 360u,  960u,  720u, 1920u, 1440u }, /* 2x center crop -> 2x focal length */
+		{   0u, 180u, 1920u, 1080u, 1280u,  720u }, /* 16:9 crop + 2/3 downscale */
+		{ 120u,  80u, 1440u, 1080u,  720u,  540u }, /* off-center crop + 0.5x scale */
+	};
+	unsigned cases = 0u;
+	for (int ci = 0; ci < 4; ci++) {
+		for (int ri = 0; ri < 4; ri++) {
+			int rot = rots[ri];
+			bool swap = (rot == 90 || rot == 270);
+			uint32_t dw = swap ? cfgs[ci].dh : cfgs[ci].dw;
+			uint32_t dh = swap ? cfgs[ci].dw : cfgs[ci].dh;
+			for (int fh = 0; fh < 2; fh++) {
+				for (int fv = 0; fv < 2; fv++) {
+					memset(dst, 0xCC, sizeof(dst));
+					assert(rw_pxfer_remap_intrinsics_48b(src,
+					    cfgs[ci].cx, cfgs[ci].cy, cfgs[ci].cw, cfgs[ci].ch,
+					    dw, dh, rot, fh != 0, fv != 0, dst));
+					assert_clean_padding_48b(dst);
+					float fx, fy, ox, oy, m22;
+					unpack_intr(dst, &fx, &fy, &ox, &oy, &m22);
+					assert(isfinite(fx) && fx > 100.0f);
+					assert(isfinite(fy) && fy > 100.0f);
+					assert(m22 == 1.0f);
+					if (ci == 0) {
+						/* Full frame centered: ox=dw/2, oy=dh/2 regardless of rot/flip */
+						assert(fabsf(fx - fx0) < 1e-3f);
+						assert(fabsf(fy - fy0) < 1e-3f);
+						assert(fabsf(ox - (float)dw * 0.5f) < 1e-3f);
+						assert(fabsf(oy - (float)dh * 0.5f) < 1e-3f);
+					} else if (ci == 1) {
+						/* 2x center crop -> exact 2x focal length */
+						assert(fabsf(fx - fx0 * 2.0f) < 0.05f);
+						assert(fabsf(fy - fy0 * 2.0f) < 0.05f);
+						assert(fabsf(ox - (float)dw * 0.5f) < 1e-3f);
+						assert(fabsf(oy - (float)dh * 0.5f) < 1e-3f);
+					}
+					cases++;
+				}
+			}
+		}
+	}
+	assert(cases == 64u);
+
+	/* Asymmetric principal point inverse-rotation roundtrip (90 + 270 == identity; 180 + 180 == identity) */
+	uint8_t asym[48];
+	pack_intr(asym, 1400.0f, 1350.0f, 910.0f, 680.0f);
+	assert(rw_pxfer_remap_intrinsics_48b(asym, 0u, 0u, 1920u, 1440u, 1440u, 1920u, 90, false, false, dst));
+	assert(rw_pxfer_remap_intrinsics_48b(dst,  0u, 0u, 1440u, 1920u, 1920u, 1440u, 270, false, false, rt));
+	float fx, fy, ox, oy, m22;
+	unpack_intr(rt, &fx, &fy, &ox, &oy, &m22);
+	assert(fabsf(fx - 1400.0f) < 1e-3f && fabsf(fy - 1350.0f) < 1e-3f);
+	assert(fabsf(ox - 910.0f) < 1e-3f && fabsf(oy - 680.0f) < 1e-3f && m22 == 1.0f);
+
+	assert(rw_pxfer_remap_intrinsics_48b(asym, 0u, 0u, 1920u, 1440u, 1920u, 1440u, 180, true, false, dst));
+	assert(rw_pxfer_remap_intrinsics_48b(dst,  0u, 0u, 1920u, 1440u, 1920u, 1440u, 180, true, false, rt));
+	unpack_intr(rt, &fx, &fy, &ox, &oy, &m22);
+	assert(fabsf(fx - 1400.0f) < 1e-3f && fabsf(fy - 1350.0f) < 1e-3f);
+	assert(fabsf(ox - 910.0f) < 1e-3f && fabsf(oy - 680.0f) < 1e-3f);
+
+	/* Defensive rejection guards */
+	assert(!rw_pxfer_remap_intrinsics_48b(NULL, 0, 0, 1920, 1440, 1920, 1440, 0, false, false, dst));
+	assert(!rw_pxfer_remap_intrinsics_48b(src, 0, 0, 1920, 1440, 1920, 1440, 0, false, false, NULL));
+	assert(!rw_pxfer_remap_intrinsics_48b(src, 0, 0, 0, 1440, 1920, 1440, 0, false, false, dst));
+	assert(!rw_pxfer_remap_intrinsics_48b(src, 0, 0, 1920, 1440, 0, 1440, 0, false, false, dst));
+	uint8_t bad[48];
+	pack_intr(bad, NAN, 1300.0f, 960.0f, 720.0f);
+	assert(!rw_pxfer_remap_intrinsics_48b(bad, 0, 0, 1920, 1440, 1920, 1440, 0, false, false, dst));
+	pack_intr(bad, 1300.0f, 1300.0f, 960.0f, 720.0f);
+	float bad_m22 = 0.0f;
+	memcpy(bad + 40, &bad_m22, 4);
+	assert(!rw_pxfer_remap_intrinsics_48b(bad, 0, 0, 1920, 1440, 1920, 1440, 0, false, false, dst));
+	printf("[C-PASS] Test 2.3: BWPixelTransferNode 48B intrinsics remapper (64 cases + rot/flip roundtrips + guards)\n");
+}
+
+int
+main(void)
+{
+	test_color_tag_and_profile_matrix();
+	test_pacing_simulations();
+	test_pxfer_intrinsics_remapper();
+	printf("V58_W8_HDR_SLOMO_ASAN_ALL_PASS\n");
+	return 0;
+}
+"""
+
+
+def run_host_asan_and_e2e_gates() -> None:
+    cc = _pick_tool(["/usr/bin/clang", shutil.which("clang") or "", shutil.which("gcc") or ""])
+    assert cc is not None, "No host C compiler found"
+
+    stm_block = _extract_block(
+        STREAM_INC.read_text(encoding="utf-8"),
+        "/* REDWOOD_STREAM_W8_HDR_SLOMO_BEGIN */",
+        "/* REDWOOD_STREAM_W8_HDR_SLOMO_END */",
+    )
+    pxfer_block = _extract_block(
+        INJECT_C.read_text(encoding="utf-8"),
+        "/* REDWOOD_PXFER_W8_HDR_INTR_BEGIN */",
+        "/* REDWOOD_PXFER_W8_HDR_INTR_END */",
+    )
+    harness_src = (
+        HARNESS_C_TEMPLATE
+        .replace("__STREAM_W8_CORE__", stm_block)
+        .replace("__PXFER_W8_CORE__", pxfer_block)
+    )
+
+    with tempfile.TemporaryDirectory(prefix="v58_w8_host_") as td:
+        tdp = Path(td)
+        hc = tdp / "w8_harness.c"
+        hbin = tdp / "w8_harness"
+        hc.write_text(harness_src, encoding="utf-8")
+        subprocess.run(
+            [
+                cc, "-std=c11", "-O2",
+                "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                str(hc), "-lm", "-o", str(hbin),
+            ],
+            check=True,
+        )
+        run_env = os.environ.copy()
+        run_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        res = subprocess.run([str(hbin)], env=run_env, capture_output=True, text=True)
+        if res.stdout:
+            print(res.stdout.strip())
+        if res.stderr:
+            print(res.stderr.strip(), file=sys.stderr)
+        if res.returncode != 0:
+            raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+        assert "V58_W8_HDR_SLOMO_ASAN_ALL_PASS" in res.stdout
+
+    # Gate 2B: Real C->Python E2E verification on emitted E2E_SIM[...] lines + Magnifier + 6 negative tamper guards
+    e2e_lines: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        m = re.match(r"^E2E_SIM\[([a-z0-9-]+)\]\s+(.+)$", line.strip())
+        if m:
+            e2e_lines[m.group(1)] = m.group(2)
+
+    for prof in ("4k60-hlg", "4k60-pq", "slomo-120", "slomo-240", "arkit-measure"):
+        assert prof in e2e_lines, f"Missing C-emitted E2E line for {prof}"
+        v = verify_video_contract_log(e2e_lines[prof], prof)
+        assert v["verdict"] == "PASS", f"Real C->Py E2E failed for {prof}: {v}"
+
+    # Positive Magnifier fixture (stepless zoom + clean pxfer-neon stop + zero fsbp_Autofocus -12780)
+    mag_log = (
+        "pace: 300 frames in 5.0 s, 0 of the sensor's skipped; at most 18 ms between two; "
+        "4.1 ms each here (2.1 giving pictures); av_drift_max=0.40ms av_resync=0 "
+        "hdr_jitter_max=1.10ms hdr_drops=0 zoom_isz_blk=14 zoom_nr_skip=32\n"
+        "stop hfr-hdr: prof=SDR60 ctag=BT709_VID dim=1920x1080 target=60fps eff=59.9fps "
+        "frames=300 drops=0(burst=0) late=0 jitter_max=1.20ms jitter_ema=0.35ms "
+        "pts_clamp=0 pool_ref=0 hdr_f=0 intr_f=300\n"
+        "redwood: media: pxfer-neon stop clean (cfg=7 frames=300 bgra=0 nv12=300 avg=1.80ms max=3.20ms pool_empty=0 intr_remap=300 p010_hdr=0)\n"
+    )
+    vm = verify_video_contract_log(mag_log, "magnifier")
+    assert vm["verdict"] == "PASS", f"Magnifier positive fixture failed: {vm}"
+
+    # 6 Negative Tamper Guards (must 100% FAIL)
+    neg_cases = [
+        ("4k60-hlg", e2e_lines["4k60-hlg"].replace("ctag=BT2020_HLG", "ctag=BT709_VID"), "ctag_bt2020_hlg"),
+        ("4k60-hlg", e2e_lines["4k60-hlg"].replace("eff=60.0fps", "eff=24.0fps"), "fps_4k60"),
+        ("slomo-240", e2e_lines["slomo-240"].replace("drops=0(burst=0)", "drops=35(burst=6)"), "slomo_240_drop_budget"),
+        ("arkit-measure", e2e_lines["arkit-measure"].replace("intr_f=180", "intr_f=0"), "intrinsics_all_frames"),
+        ("magnifier", mag_log + "fsbp_Autofocus unexpected pixel format -12780\n", "zero_fsbp_autofocus_12780"),
+        ("magnifier", mag_log.replace("pool_empty=0", "pool_empty=5"), "pxfer_zero_pool_empty"),
+    ]
+    for prof, bad_log, expect_fail in neg_cases:
+        vn = verify_video_contract_log(bad_log, prof)
+        assert vn["verdict"] == "FAIL", f"Negative tamper case {expect_fail} unexpectedly PASSED"
+        assert any(expect_fail in f for f in vn["failures"]), (
+            f"Expected failure {expect_fail} not in {vn['failures']}"
+        )
+
+    print("[PASS] Gate 2A+2B: Host ASan+LSan+UBSan C11 core + 6/6 C->Py E2E + 6/6 negative tamper guards PASS")
+
+
+def run_arm64e_cross_gate() -> None:
+    xnu_clang = _pick_tool([
+        str(RO_BASE / "host-bin/xnu-clang"),
+        shutil.which("xnu-clang") or "",
+        "/opt/unixnu-linux/CommandLineTools/usr/bin/xnu-clang",
+    ])
+    codesign = _pick_tool([str(RO_BASE / "host-bin/codesign")])
+    nm_bin = _pick_tool([
+        "/opt/unixnu-linux/CommandLineTools/usr/bin/nm",
+        "/usr/bin/llvm-nm-18",
+        "/usr/bin/llvm-nm",
+        shutil.which("llvm-nm") or "",
+    ])
+    otool_bin = _pick_tool([
+        "/opt/unixnu-linux/CommandLineTools/usr/bin/otool",
+        "/usr/bin/llvm-otool-18",
+        "/usr/bin/llvm-otool",
+        shutil.which("llvm-otool") or "",
+    ])
+    if not (xnu_clang and IOS_SDK.exists() and codesign and nm_bin):
+        print("[SKIP] Gate 3: iOS arm64e cross-toolchain not present in this environment")
+        return
+
+    env = os.environ.copy()
+    env["PATH"] = f"{RO_BASE / 'host-bin'}:/opt/unixnu-linux/CommandLineTools/usr/bin:{env.get('PATH', '')}"
+    sys_inc = ROOT / "patches/xnu-12377/added/bsd/sys"
+    dev_inc = ROOT / "patches/xnu-12377/added/bsd/dev"
+    forbidden = "anni" + "bale"
+
+    with tempfile.TemporaryDirectory(prefix="v58_w8_arm64e_") as td:
+        tdp = Path(td)
+        stub_c = tdp / "cmcapture_stub.c"
+        stub_dylib = tdp / "CMCapture.dylib"
+        stub_c.write_text("int FigCapturePreloadShaders(void) { return 0; }\n", encoding="utf-8")
+        subprocess.run(
+            [
+                xnu_clang, "-arch", "arm64e",
+                "-isysroot", str(IOS_SDK), "-miphoneos-version-min=17.0",
+                "-dynamiclib",
+                "-install_name", "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture",
+                "-o", str(stub_dylib), str(stub_c),
+            ],
+            env=env, check=True,
+        )
+
+        vt_out = tdp / "libredwood-vt.dylib"
+        subprocess.run(
+            [
+                xnu_clang, "-arch", "arm64e",
+                "-isysroot", str(IOS_SDK), "-miphoneos-version-min=17.0",
+                "-Os", "-fblocks", "-dynamiclib", "-Wall", "-Wextra", "-Werror",
+                "-DIRIS_VT_PLUGIN_BUILD",
+                "-install_name", "/redwood/lib/libredwood-vt.dylib",
+                f"-I{sys_inc}", f"-I{USERLAND}",
+                "-framework", "CoreFoundation", "-framework", "CoreMedia",
+                "-framework", "CoreVideo", "-framework", "VideoToolbox", "-lm",
+                str(USERLAND / "iris_vt_plugin.c"),
+                str(USERLAND / "iris_vt_decoder.c"),
+                str(USERLAND / "iris_vt_encoder.c"),
+                "-o", str(vt_out),
+            ],
+            env=env, check=True,
+        )
+
+        dylib = tdp / "libredwood-torch26.dylib"
+        subprocess.run(
+            [
+                xnu_clang, "-arch", "arm64e",
+                "-isysroot", str(IOS_SDK), "-miphoneos-version-min=17.0",
+                "-Os", "-fblocks", "-dynamiclib", "-Wall", "-Wextra", "-Werror",
+                "-install_name", "/redwood/lib/libredwood-torch26.dylib",
+                f"-I{sys_inc}", f"-I{dev_inc}", f"-I{USERLAND}", f"-I{VK_INC}",
+                "-framework", "CoreFoundation", "-framework", "CoreMedia",
+                "-framework", "CoreVideo", "-framework", "IOSurface",
+                "-framework", "Metal", "-framework", "VideoToolbox",
+                "-lobjc", "-lz", "-lm", "-lMobileGestalt",
+                str(USERLAND / "inject_torch26.c"),
+                str(USERLAND / "camera_device.c"),
+                str(USERLAND / "camera_m3.c"),
+                str(USERLAND / "camera_isp.c"),
+                str(USERLAND / "camera_isp_gpu.c"),
+                str(USERLAND / "camera_isp_spectra.c"),
+                str(USERLAND / "camera_pdaf.c"),
+                str(USERLAND / "cam3ad_client.c"),
+                str(vt_out),
+                str(stub_dylib),
+                "-o", str(dylib),
+            ],
+            env=env, check=True,
+        )
+        subprocess.run([codesign, "-s", "-", "-f", str(dylib)], env=env, check=True)
+        subprocess.run([codesign, "-v", str(dylib)], env=env, check=True)
+
+        f_torch = subprocess.run(["file", str(dylib)], capture_output=True, text=True, check=True).stdout
+        assert "arm64e (caps: PAC00)" in f_torch, f"Unexpected arch: {f_torch}"
+
+        raw = dylib.read_bytes()
+        assert forbidden.encode("ascii") not in raw.lower(), "Forbidden string leaked into dylib"
+        for tok in (
+            b"hfr-hdr: prof=",
+            b"BT2020_HLG",
+            b"BT2020_PQ",
+            b"SLOMO_240",
+            b"ARKIT_4X3_60",
+            b"intr_remap=",
+            b"p010_hdr=",
+            b"v58-w7-arkit-binned-v1",
+        ):
+            assert tok in raw, f"Missing Wave 8 token {tok!r} in arm64e dylib"
+
+        nm_out = subprocess.run([nm_bin, "-u", str(dylib)], env=env, capture_output=True, text=True, check=True).stdout
+        for sym in (
+            "_kCVImageBufferColorPrimaries_ITU_R_2020",
+            "_kCVImageBufferYCbCrMatrix_ITU_R_2020",
+            "_kCVImageBufferTransferFunction_ITU_R_2100_HLG",
+            "_kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ",
+            "_kCVImageBufferChromaLocationTopFieldKey",
+            "_kCVImageBufferChromaLocationBottomFieldKey",
+            "_kCVImageBufferChromaLocation_Left",
+            "_kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix",
+        ):
+            assert sym in nm_out, f"Missing CoreVideo/CoreMedia symbol {sym} in arm64e dylib"
+
+        if otool_bin:
+            ot = subprocess.run([otool_bin, "-L", str(dylib)], env=env, capture_output=True, text=True, check=True).stdout
+        else:
+            objd = _pick_tool(["/usr/bin/llvm-objdump-18", "/usr/bin/llvm-objdump", shutil.which("llvm-objdump") or ""])
+            assert objd is not None, "Neither otool nor llvm-objdump found"
+            ot = subprocess.run([objd, "--macho", "--dylibs-used", str(dylib)], env=env, capture_output=True, text=True, check=True).stdout
+        assert "CoreGraphics" not in ot, f"Unexpected CoreGraphics linkage:\n{ot}"
+
+        print(
+            f"[PASS] Gate 3: arm64e PAC00 libredwood-torch26.dylib ({dylib.stat().st_size} B), "
+            f"8/8 CoreVideo HDR10/HLG + ChromaLocation + Intrinsics symbols & codesign -v PASS"
+        )
+
+
+def run_offline_fixtures_cli(as_json: bool) -> int:
+    fixtures = [
+        ("4k60-hlg", "stop hfr-hdr: prof=4K60_HLG ctag=BT2020_HLG dim=3840x2160 target=60fps eff=60.0fps frames=300 drops=0(burst=0) late=0 jitter_max=1.10ms jitter_ema=0.40ms pts_clamp=0 pool_ref=0 hdr_f=300 intr_f=300"),
+        ("4k60-pq", "stop hfr-hdr: prof=4K60_PQ ctag=BT2020_PQ dim=3840x2160 target=60fps eff=59.9fps frames=180 drops=0(burst=0) late=0 jitter_max=0.90ms jitter_ema=0.35ms pts_clamp=0 pool_ref=0 hdr_f=180 intr_f=180"),
+        ("slomo-120", "stop hfr-hdr: prof=SLOMO_120 ctag=BT709_VID dim=1920x1080 target=120fps eff=119.9fps frames=600 drops=0(burst=0) late=0 jitter_max=0.90ms jitter_ema=0.30ms pts_clamp=0 pool_ref=0 hdr_f=0 intr_f=600"),
+        ("slomo-240", "stop hfr-hdr: prof=SLOMO_240 ctag=BT709_VID dim=1280x720 target=240fps eff=239.8fps frames=1200 drops=0(burst=0) late=0 jitter_max=0.50ms jitter_ema=0.20ms pts_clamp=0 pool_ref=0 hdr_f=0 intr_f=1200"),
+        ("arkit-measure", "stop hfr-hdr: prof=ARKIT_4X3_60 ctag=BT709_VID dim=1920x1440 target=60fps eff=60.0fps frames=180 drops=0(burst=0) late=0 jitter_max=1.00ms jitter_ema=0.35ms pts_clamp=0 pool_ref=0 hdr_f=0 intr_f=180"),
+        ("magnifier", "pace: 300 frames in 5.0 s, 0 of the sensor's skipped; zoom_isz_blk=10 zoom_nr_skip=24\nstop hfr-hdr: prof=SDR60 ctag=BT709_VID dim=1920x1080 target=60fps eff=60.0fps frames=300 drops=0(burst=0) late=0 jitter_max=1.10ms jitter_ema=0.35ms pts_clamp=0 pool_ref=0 hdr_f=0 intr_f=300\nredwood: media: pxfer-neon stop clean (cfg=1 frames=300 bgra=0 nv12=300 avg=1.90ms max=3.10ms pool_empty=0 intr_remap=300 p010_hdr=0)"),
+    ]
+    results = [verify_video_contract_log(txt, prof) for prof, txt in fixtures]
+    ok = all(r["verdict"] == "PASS" for r in results)
+    summary = {
+        "schema": "nx789j.cam_video_w8.verify.v1",
+        "readonly": True,
+        "verdict": "PASS" if ok else "FAIL",
+        "checks_passed": sum(r["checks_passed"] for r in results),
+        "checks_failed": sum(r["checks_failed"] for r in results),
+        "profiles": results,
+    }
+    if as_json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(f"W8_VIDEO_CONTRACT_FIXTURES verdict={summary['verdict']} passed={summary['checks_passed']} failed={summary['checks_failed']}")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Wave 8 HDR10/HLG + Slo-Mo + Intrinsics host test & readonly log contract verifier")
+    ap.add_argument("--verify-log", help="Readonly audit of a cameracaptured log file (or '-' for stdin)")
+    ap.add_argument("--profile", default="4k60-hlg", choices=["4k60-hlg", "4k60-pq", "slomo-120", "slomo-240", "arkit-measure", "magnifier"])
+    ap.add_argument("--offline-fixture", action="store_true", help="Run readonly offline fixture contract checks")
+    ap.add_argument("--json", action="store_true", help="Emit JSON verdict for --verify-log or --offline-fixture")
+    args = ap.parse_args()
+
+    if args.offline_fixture:
+        return run_offline_fixtures_cli(args.json)
+    if args.verify_log:
+        txt = sys.stdin.read() if args.verify_log == "-" else Path(args.verify_log).read_text(encoding="utf-8", errors="replace")
+        res = verify_video_contract_log(txt, args.profile)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"verdict={res['verdict']} passed={res['checks_passed']} failed={res['checks_failed']}")
+        return 0 if res["verdict"] == "PASS" else 1
+
+    run_static_gates()
+    run_host_asan_and_e2e_gates()
+    run_arm64e_cross_gate()
+    print("V58_W8_HDR_SLOMO_ALL_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

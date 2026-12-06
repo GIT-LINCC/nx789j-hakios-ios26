@@ -182,6 +182,248 @@ _Static_assert(sizeof(struct cam_intrinsic_matrix_3x3) == sizeof(simd_float3x3),
     "cam_intrinsic_matrix_3x3 size must match Apple simd_float3x3");
 #endif
 
+/* REDWOOD_STREAM_W8_HDR_SLOMO_BEGIN */
+/*
+ * Wave 8 10-bit P010 HDR10/HLG Color-Aspect Selector & 120/240fps Slo-Mo / 4K60 Pacing Telemetry
+ * (portable C11, zero heap allocations, host ASan+LSan+UBSan testable).
+ */
+enum cam_color_tag_mode {
+	CAM_COLOR_TAG_SRGB_601_FULL = 0,
+	CAM_COLOR_TAG_BT709_VIDEO   = 1,
+	CAM_COLOR_TAG_BT2020_HLG    = 2,
+	CAM_COLOR_TAG_BT2020_PQ     = 3,
+	CAM_COLOR_TAG_BGRA_709      = 4,
+};
+
+enum cam_stream_profile_class {
+	CAM_PROF_SDR_30      = 0,
+	CAM_PROF_SDR_60      = 1,
+	CAM_PROF_4K60_SDR    = 2,
+	CAM_PROF_4K60_HLG    = 3,
+	CAM_PROF_4K60_PQ     = 4,
+	CAM_PROF_SLOMO_120   = 5,
+	CAM_PROF_SLOMO_240   = 6,
+	CAM_PROF_ARKIT_4X3_60 = 7,
+};
+
+static enum cam_color_tag_mode
+cam_select_color_tag_mode(uint32_t pf, int color_space, bool hdr10_enabled)
+{
+	if (pf == 0x42475241u /* 'BGRA' */) {
+		return CAM_COLOR_TAG_BGRA_709;
+	}
+	bool is_p010 = (pf == 0x78343230u /* 'x420' */ || pf == 0x78663230u /* 'xf20' */);
+	if (is_p010) {
+		if (color_space == 3) {
+			return CAM_COLOR_TAG_BT2020_PQ;
+		}
+		if (color_space == 2 || hdr10_enabled) {
+			return CAM_COLOR_TAG_BT2020_HLG;
+		}
+		return CAM_COLOR_TAG_BT709_VIDEO;
+	}
+	if (pf == 0x34323076u /* '420v' */ || pf == 0x78343232u /* 'x422' */) {
+		return CAM_COLOR_TAG_BT709_VIDEO;
+	}
+	return CAM_COLOR_TAG_SRGB_601_FULL;
+}
+
+static const char *
+cam_color_tag_name(enum cam_color_tag_mode m)
+{
+	switch (m) {
+	case CAM_COLOR_TAG_BT709_VIDEO: return "BT709_VID";
+	case CAM_COLOR_TAG_BT2020_HLG:  return "BT2020_HLG";
+	case CAM_COLOR_TAG_BT2020_PQ:   return "BT2020_PQ";
+	case CAM_COLOR_TAG_BGRA_709:    return "BGRA_709";
+	default:                        return "BT709_FULL";
+	}
+}
+
+static enum cam_stream_profile_class
+cam_classify_stream_profile(uint32_t width, uint32_t height, uint32_t target_fps,
+    enum cam_color_tag_mode ctag)
+{
+	if (target_fps >= 200u) {
+		return CAM_PROF_SLOMO_240;
+	}
+	if (target_fps >= 100u) {
+		return CAM_PROF_SLOMO_120;
+	}
+	if (target_fps >= 50u) {
+		if (width >= 3200u || height >= 1800u) {
+			if (ctag == CAM_COLOR_TAG_BT2020_PQ) return CAM_PROF_4K60_PQ;
+			if (ctag == CAM_COLOR_TAG_BT2020_HLG) return CAM_PROF_4K60_HLG;
+			return CAM_PROF_4K60_SDR;
+		}
+		if (width == 1920u && height == 1440u) {
+			return CAM_PROF_ARKIT_4X3_60;
+		}
+		return CAM_PROF_SDR_60;
+	}
+	return CAM_PROF_SDR_30;
+}
+
+static const char *
+cam_profile_class_name(enum cam_stream_profile_class p)
+{
+	switch (p) {
+	case CAM_PROF_SDR_60:       return "SDR60";
+	case CAM_PROF_4K60_SDR:     return "4K60_SDR";
+	case CAM_PROF_4K60_HLG:     return "4K60_HLG";
+	case CAM_PROF_4K60_PQ:      return "4K60_PQ";
+	case CAM_PROF_SLOMO_120:    return "SLOMO_120";
+	case CAM_PROF_SLOMO_240:    return "SLOMO_240";
+	case CAM_PROF_ARKIT_4X3_60: return "ARKIT_4X3_60";
+	default:                    return "SDR30";
+	}
+}
+
+static uint32_t
+cam_pacing_report_cadence(uint32_t target_fps)
+{
+	if (target_fps >= 200u) return 1200u; /* ~5.0 s at 240 fps */
+	if (target_fps >= 100u) return 600u;  /* ~5.0 s at 120 fps */
+	if (target_fps >= 50u)  return 300u;  /* ~5.0 s at 60 fps */
+	return 150u;                          /* ~5.0 s at 30 fps */
+}
+
+struct cam_hfr_hdr_pacing_monitor {
+	uint32_t                    width;
+	uint32_t                    height;
+	uint32_t                    target_fps;
+	enum cam_color_tag_mode     color_tag;
+	enum cam_stream_profile_class prof;
+	uint64_t                    delivered_frames;
+	uint64_t                    last_seq;
+	uint64_t                    first_pts_ns;
+	uint64_t                    last_pts_ns;
+	uint64_t                    seq_drops;
+	uint64_t                    max_drop_burst;
+	uint64_t                    late_frames;
+	uint64_t                    max_jitter_ns;
+	uint64_t                    ema_jitter_ns;
+	uint64_t                    pts_clamps;
+	uint64_t                    pool_refusals;
+	uint64_t                    hdr_tagged_frames;
+	uint64_t                    intrinsics_tagged_frames;
+	bool                        have_frame;
+};
+
+static void
+cam_pacing_mon_init(struct cam_hfr_hdr_pacing_monitor *m, uint32_t width, uint32_t height,
+    uint32_t target_fps, enum cam_color_tag_mode ctag)
+{
+	if (m == NULL) {
+		return;
+	}
+	memset(m, 0, sizeof(*m));
+	m->width = width;
+	m->height = height;
+	m->target_fps = target_fps > 0u ? target_fps : 30u;
+	m->color_tag = ctag;
+	m->prof = cam_classify_stream_profile(width, height, m->target_fps, ctag);
+}
+
+static void
+cam_pacing_mon_step(struct cam_hfr_hdr_pacing_monitor *m, uint64_t seq, uint64_t pts_ns,
+    uint64_t nom_period_ns, uint32_t width, uint32_t height, uint32_t target_fps,
+    enum cam_color_tag_mode ctag, bool pts_clamped, uint64_t pool_ref_delta, bool intr_attached)
+{
+	if (m == NULL) {
+		return;
+	}
+	if (width > 0u && height > 0u) {
+		m->width = width;
+		m->height = height;
+	}
+	if (target_fps > 0u) {
+		m->target_fps = target_fps;
+	}
+	m->color_tag = ctag;
+	m->prof = cam_classify_stream_profile(m->width, m->height, m->target_fps, ctag);
+
+	if (m->have_frame) {
+		if (seq > m->last_seq + 1ULL) {
+			uint64_t gap = seq - m->last_seq - 1ULL;
+			m->seq_drops += gap;
+			if (gap > m->max_drop_burst) {
+				m->max_drop_burst = gap;
+			}
+		}
+		if (pts_ns > m->last_pts_ns && nom_period_ns > 0ULL) {
+			uint64_t dt = pts_ns - m->last_pts_ns;
+			uint64_t jitter = dt > nom_period_ns ? (dt - nom_period_ns) : (nom_period_ns - dt);
+			if (jitter > m->max_jitter_ns) {
+				m->max_jitter_ns = jitter;
+			}
+			m->ema_jitter_ns = (m->ema_jitter_ns == 0ULL)
+			    ? jitter : ((m->ema_jitter_ns * 7ULL + jitter) / 8ULL);
+			if (dt > (nom_period_ns + (nom_period_ns >> 1))) {
+				m->late_frames++;
+			}
+		}
+	} else {
+		m->first_pts_ns = pts_ns;
+		m->have_frame = true;
+	}
+	m->last_seq = seq;
+	if (pts_ns > m->last_pts_ns) {
+		m->last_pts_ns = pts_ns;
+	}
+	m->delivered_frames++;
+	if (pts_clamped) {
+		m->pts_clamps++;
+	}
+	m->pool_refusals += pool_ref_delta;
+	if (ctag == CAM_COLOR_TAG_BT2020_HLG || ctag == CAM_COLOR_TAG_BT2020_PQ) {
+		m->hdr_tagged_frames++;
+	}
+	if (intr_attached) {
+		m->intrinsics_tagged_frames++;
+	}
+}
+
+static double
+cam_pacing_mon_eff_fps(const struct cam_hfr_hdr_pacing_monitor *m)
+{
+	if (m == NULL || m->delivered_frames < 2ULL || m->last_pts_ns <= m->first_pts_ns) {
+		return 0.0;
+	}
+	double dur_s = (double)(m->last_pts_ns - m->first_pts_ns) * 1e-9;
+	if (dur_s <= 1e-6) {
+		return 0.0;
+	}
+	return (double)(m->delivered_frames - 1ULL) / dur_s;
+}
+
+static int
+cam_pacing_mon_format(const struct cam_hfr_hdr_pacing_monitor *m, char *buf, size_t cap)
+{
+	if (m == NULL || buf == NULL || cap == 0u) {
+		return 0;
+	}
+	double eff = cam_pacing_mon_eff_fps(m);
+	return snprintf(buf, cap,
+	    "hfr-hdr: prof=%s ctag=%s dim=%ux%u target=%ufps eff=%.1ffps frames=%llu "
+	    "drops=%llu(burst=%llu) late=%llu jitter_max=%.2fms jitter_ema=%.2fms "
+	    "pts_clamp=%llu pool_ref=%llu hdr_f=%llu intr_f=%llu",
+	    cam_profile_class_name(m->prof),
+	    cam_color_tag_name(m->color_tag),
+	    m->width, m->height, m->target_fps, eff,
+	    (unsigned long long)m->delivered_frames,
+	    (unsigned long long)m->seq_drops,
+	    (unsigned long long)m->max_drop_burst,
+	    (unsigned long long)m->late_frames,
+	    (double)m->max_jitter_ns * 1e-6,
+	    (double)m->ema_jitter_ns * 1e-6,
+	    (unsigned long long)m->pts_clamps,
+	    (unsigned long long)m->pool_refusals,
+	    (unsigned long long)m->hdr_tagged_frames,
+	    (unsigned long long)m->intrinsics_tagged_frames);
+}
+/* REDWOOD_STREAM_W8_HDR_SLOMO_END */
+
 static float
 stream_read_zoom_atomic(const struct stream *s)
 {
@@ -1337,11 +1579,18 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 		save_out->height = height;
 		save_out->video_range = vr;
 	}
-	enum isp_hdr_mode hdr = hdr_mode_for_color_space(color_space, pf);
-	CFDictionaryRef ca = (is_p010 && hdr == ISP_HDR_BT2020_HLG) ? colour_attachments_hlg() :
-	    ((is_p010 && hdr == ISP_HDR_BT2020_PQ) ? colour_attachments_pq() :
-	    (vr ? colour_attachments_video() : colour_attachments()));
-	CVBufferSetAttachments(pb, ca, kCVAttachmentMode_ShouldPropagate);
+	enum cam_color_tag_mode ctag = cam_select_color_tag_mode(pf, color_space, camera_hdr10_enabled());
+	if (ctag == CAM_COLOR_TAG_BGRA_709) {
+		CVBufferRemoveAttachment(pb, kCVImageBufferYCbCrMatrixKey);
+		CVBufferRemoveAttachment(pb, kCVImageBufferChromaLocationTopFieldKey);
+		CVBufferRemoveAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey);
+		CVBufferSetAttachments(pb, colour_attachments_bgra(), kCVAttachmentMode_ShouldPropagate);
+	} else {
+		CFDictionaryRef ca = (ctag == CAM_COLOR_TAG_BT2020_HLG) ? colour_attachments_hlg() :
+		    ((ctag == CAM_COLOR_TAG_BT2020_PQ) ? colour_attachments_pq() :
+		    ((ctag == CAM_COLOR_TAG_BT709_VIDEO) ? colour_attachments_video() : colour_attachments()));
+		CVBufferSetAttachments(pb, ca, kCVAttachmentMode_ShouldPropagate);
+	}
 	attach_metadata(s, out, pb, metadata, isp, &snap->env);
 	if (!is_still) {
 		double hfov = (s->camera != NULL && s->camera->field_of_view > 10.0)
@@ -3646,9 +3895,13 @@ worker(void *context)
 	float saved_zoom_base_digital = 0.0f;
 	struct cam_video_hdr_eis_tracker hdr_eis_trk;
 	struct cam_zoom_drag_guard zguard;
+	struct cam_hfr_hdr_pacing_monitor pacing_mon;
+	uint64_t pacing_prev_refused = 0ULL;
+	uint32_t pacing_window_frames = 0u;
 	uint32_t last_primary_w = 0u, last_primary_h = 0u, last_primary_pf = 0u;
 	cam_video_hdr_eis_tracker_init(&hdr_eis_trk);
 	cam_zoom_drag_guard_init(&zguard);
+	cam_pacing_mon_init(&pacing_mon, 0u, 0u, 30u, CAM_COLOR_TAG_BT709_VIDEO);
 	isp_action_eis_reset(&action_eis, (float)s->camera->field_of_view, eis_default_ro);
 	float lux = -1, cct = -1;
 	struct af af = { 0 };
@@ -3853,6 +4106,16 @@ worker(void *context)
 			    profile.fps_milli > 0u ? (1000000000000ULL / profile.fps_milli) : 33333333ULL,
 			    2000000LL);
 			cam_video_hdr_eis_tracker_init(&hdr_eis_trk);
+			if (pacing_mon.delivered_frames > 0ULL) {
+				char pbuf[280];
+				if (cam_pacing_mon_format(&pacing_mon, pbuf, sizeof(pbuf)) > 0) {
+					say("switch %s", pbuf);
+				}
+			}
+			cam_pacing_mon_init(&pacing_mon, profile.width, profile.height,
+			    profile.fps_milli >= 1000u ? ((profile.fps_milli + 500u) / 1000u) : 30u,
+			    CAM_COLOR_TAG_BT709_VIDEO);
+			pacing_window_frames = 0u;
 			stream_gyro_release(&gyro_fd, &gyro_acquired);
 			gyro_seq = 0;
 			memset(&last_aec_log, 0, sizeof(last_aec_log));
@@ -4543,7 +4806,9 @@ worker(void *context)
 			pts_ticks = raw_pts_ticks;
 		}
 		uint64_t nom_period_ticks = stream_ns_to_ticks(nom_period_ns, tb);
+		uint64_t pre_clamp_pts = pts_ticks;
 		pts_ticks = stream_monotonic_pts_ticks(last_pts_ticks, pts_ticks, nom_period_ticks);
+		bool pts_was_clamped = (pts_ticks != pre_clamp_pts);
 		last_pts_ticks = pts_ticks;
 		uint64_t tl_pts_ticks = tl.active ? stream_ns_to_ticks(tl_pts_ns, tb) : pts_ticks;
 
@@ -4891,6 +5156,28 @@ worker(void *context)
 			vh_cfg.sensor_height = f->height;
 			(void)cam_video_hdr_eis_plan_step(&hdr_eis_trk, &vh_cfg, synced_pts_ns, &vh_plan);
 		}
+		{
+			uint32_t mon_w = last_primary_w > 0u ? last_primary_w : f->width;
+			uint32_t mon_h = last_primary_h > 0u ? last_primary_h : f->height;
+			uint32_t mon_pf = last_primary_pf != 0u ? last_primary_pf : PF_420V;
+			uint32_t mon_fps = profile.fps_milli >= 1000u ? ((profile.fps_milli + 500u) / 1000u) : 30u;
+			enum cam_color_tag_mode mon_ctag = cam_select_color_tag_mode(mon_pf, color_space_snap,
+			    camera_hdr10_enabled());
+			uint64_t cur_ref = s->out[0].refused + s->out[1].refused;
+			uint64_t ref_delta = cur_ref >= pacing_prev_refused ? (cur_ref - pacing_prev_refused) : 0ULL;
+			pacing_prev_refused = cur_ref;
+			cam_pacing_mon_step(&pacing_mon, f->sequence, stream_ticks_to_ns(pts_ticks, tb),
+			    nom_period_ns, mon_w, mon_h, mon_fps, mon_ctag, pts_was_clamped,
+			    ref_delta, vid_count > 0);
+			uint32_t cad = cam_pacing_report_cadence(mon_fps);
+			if (++pacing_window_frames >= cad) {
+				char pbuf[280];
+				if (cam_pacing_mon_format(&pacing_mon, pbuf, sizeof(pbuf)) > 0) {
+					say("%s", pbuf);
+				}
+				pacing_window_frames = 0u;
+			}
+		}
 		if (burst_job_count > 0u || gave_still) {
 			pthread_mutex_lock(&s->lock);
 			if (!in_mfnr_burst && burst_job_count > 0u) {
@@ -5207,6 +5494,12 @@ worker(void *context)
 	if (s->state == CAM_STREAM_ACTIVE) {
 		s->state = CAM_STREAM_FAULTED;
 	}
+	if (pacing_mon.delivered_frames > 0ULL) {
+		char pbuf[280];
+		if (cam_pacing_mon_format(&pacing_mon, pbuf, sizeof(pbuf)) > 0) {
+			say("stop %s", pbuf);
+		}
+	}
 	say("the frames stopped (%llu)", (unsigned long long)s->frames);
 	return NULL;
 }
@@ -5358,6 +5651,54 @@ stream_ensure_sbuf_intrinsics(const struct stream *s, CMSampleBufferRef sbuf, CV
 	}
 }
 
+static void
+stream_ensure_image_color_attachments(const struct stream *s, CVImageBufferRef image)
+{
+	if (image == NULL) {
+		return;
+	}
+	uint32_t pf = (uint32_t)CVPixelBufferGetPixelFormatType(image);
+	int cs = 0;
+	if (s != NULL) {
+		cs = __atomic_load_n(&s->color_space, __ATOMIC_RELAXED);
+	}
+	enum cam_color_tag_mode ctag = cam_select_color_tag_mode(pf, cs, camera_hdr10_enabled());
+	if (ctag == CAM_COLOR_TAG_BGRA_709) {
+		CFTypeRef cur_cp = CVBufferCopyAttachment(image, kCVImageBufferColorPrimariesKey, NULL);
+		if (cur_cp == NULL) {
+			CVBufferRemoveAttachment(image, kCVImageBufferYCbCrMatrixKey);
+			CVBufferRemoveAttachment(image, kCVImageBufferChromaLocationTopFieldKey);
+			CVBufferRemoveAttachment(image, kCVImageBufferChromaLocationBottomFieldKey);
+			CVBufferSetAttachments(image, colour_attachments_bgra(), kCVAttachmentMode_ShouldPropagate);
+		} else {
+			CFRelease(cur_cp);
+		}
+		return;
+	}
+	CFTypeRef cur_cp = CVBufferCopyAttachment(image, kCVImageBufferColorPrimariesKey, NULL);
+	CFTypeRef cur_tf = CVBufferCopyAttachment(image, kCVImageBufferTransferFunctionKey, NULL);
+	bool need_stamp = (cur_cp == NULL || cur_tf == NULL);
+	if (!need_stamp && (ctag == CAM_COLOR_TAG_BT2020_HLG || ctag == CAM_COLOR_TAG_BT2020_PQ)) {
+		CFStringRef want_tf = (ctag == CAM_COLOR_TAG_BT2020_PQ)
+		    ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
+		    : kCVImageBufferTransferFunction_ITU_R_2100_HLG;
+		if (CFGetTypeID(cur_cp) != CFStringGetTypeID() ||
+		    !CFEqual(cur_cp, kCVImageBufferColorPrimaries_ITU_R_2020) ||
+		    CFGetTypeID(cur_tf) != CFStringGetTypeID() ||
+		    !CFEqual(cur_tf, want_tf)) {
+			need_stamp = true;
+		}
+	}
+	if (cur_cp != NULL) CFRelease(cur_cp);
+	if (cur_tf != NULL) CFRelease(cur_tf);
+	if (need_stamp) {
+		CFDictionaryRef ca = (ctag == CAM_COLOR_TAG_BT2020_HLG) ? colour_attachments_hlg() :
+		    ((ctag == CAM_COLOR_TAG_BT2020_PQ) ? colour_attachments_pq() :
+		    ((ctag == CAM_COLOR_TAG_BT709_VIDEO) ? colour_attachments_video() : colour_attachments()));
+		CVBufferSetAttachments(image, ca, kCVAttachmentMode_ShouldPropagate);
+	}
+}
+
 static OSStatus
 stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRef options)
 {
@@ -5373,6 +5714,7 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 		    md_attachment != NULL ? "attached" : "NOT THERE");
 	}
 	if (sbuf != NULL && image != NULL) {
+		stream_ensure_image_color_attachments(s, image);
 		stream_ensure_sbuf_intrinsics(s, sbuf, image);
 	}
 	if (md_attachment == NULL || sbuf == NULL) {

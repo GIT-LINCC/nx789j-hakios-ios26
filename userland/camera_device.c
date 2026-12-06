@@ -397,7 +397,7 @@ colour_attachments(void)
 	return attachments;
 }
 
-/* HD video & preview ('420v' TV-range): BT.709 primaries, matrix, and transfer (matches MOV encoder tags) */
+/* HD video & preview ('420v' TV-range): BT.709 primaries, matrix, transfer + MPEG-2/H.264/HEVC Left chroma siting */
 static CFDictionaryRef
 colour_attachments_video(void)
 {
@@ -405,18 +405,28 @@ colour_attachments_video(void)
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
-		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
-		    kCVImageBufferTransferFunctionKey };
-		const void *values[] = { kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-		    kCVImageBufferTransferFunction_ITU_R_709_2 };
+		const void *keys[] = {
+			kCVImageBufferColorPrimariesKey,
+			kCVImageBufferYCbCrMatrixKey,
+			kCVImageBufferTransferFunctionKey,
+			kCVImageBufferChromaLocationTopFieldKey,
+			kCVImageBufferChromaLocationBottomFieldKey,
+		};
+		const void *values[] = {
+			kCVImageBufferColorPrimaries_ITU_R_709_2,
+			kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+			kCVImageBufferTransferFunction_ITU_R_709_2,
+			kCVImageBufferChromaLocation_Left,
+			kCVImageBufferChromaLocation_Left,
+		};
 
-		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		attachments = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
 	});
 	return attachments;
 }
 
-/* 10-bit HDR HLG ('x420' / ColorSpace=2): ITU-R BT.2020 primaries & matrix, ITU-R BT.2100 HLG transfer */
+/* 10-bit HDR HLG ('x420'/'xf20' / ColorSpace=2): canonical ITU-R BT.2020 primaries & matrix, ITU-R BT.2100 HLG transfer + Left chroma siting */
 static CFDictionaryRef
 colour_attachments_hlg(void)
 {
@@ -424,17 +434,28 @@ colour_attachments_hlg(void)
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
-		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
-		    kCVImageBufferTransferFunctionKey };
-		const void *values[] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2020"), CFSTR("ITU_R_2100_HLG") };
+		const void *keys[] = {
+			kCVImageBufferColorPrimariesKey,
+			kCVImageBufferYCbCrMatrixKey,
+			kCVImageBufferTransferFunctionKey,
+			kCVImageBufferChromaLocationTopFieldKey,
+			kCVImageBufferChromaLocationBottomFieldKey,
+		};
+		const void *values[] = {
+			kCVImageBufferColorPrimaries_ITU_R_2020,
+			kCVImageBufferYCbCrMatrix_ITU_R_2020,
+			kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+			kCVImageBufferChromaLocation_Left,
+			kCVImageBufferChromaLocation_Left,
+		};
 
-		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		attachments = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
 	});
 	return attachments;
 }
 
-/* 10-bit HDR10 PQ ('x420' / ColorSpace=3): ITU-R BT.2020 primaries & matrix, SMPTE ST 2084 PQ transfer */
+/* 10-bit HDR10 PQ ('x420'/'xf20' / ColorSpace=3): canonical ITU-R BT.2020 primaries & matrix, SMPTE ST 2084 PQ transfer + Left chroma siting */
 static CFDictionaryRef
 colour_attachments_pq(void)
 {
@@ -442,11 +463,45 @@ colour_attachments_pq(void)
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
-		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
-		    kCVImageBufferTransferFunctionKey };
-		const void *values[] = { CFSTR("ITU_R_2020"), CFSTR("ITU_R_2020"), CFSTR("SMPTE_ST_2084_PQ") };
+		const void *keys[] = {
+			kCVImageBufferColorPrimariesKey,
+			kCVImageBufferYCbCrMatrixKey,
+			kCVImageBufferTransferFunctionKey,
+			kCVImageBufferChromaLocationTopFieldKey,
+			kCVImageBufferChromaLocationBottomFieldKey,
+		};
+		const void *values[] = {
+			kCVImageBufferColorPrimaries_ITU_R_2020,
+			kCVImageBufferYCbCrMatrix_ITU_R_2020,
+			kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
+			kCVImageBufferChromaLocation_Left,
+			kCVImageBufferChromaLocation_Left,
+		};
 
-		attachments = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+		attachments = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks,
+		    &kCFTypeDictionaryValueCallBacks);
+	});
+	return attachments;
+}
+
+/* BGRA / RGB output (no YCbCr matrix or chroma siting): BT.709 primaries & transfer */
+static CFDictionaryRef
+colour_attachments_bgra(void)
+{
+	static CFDictionaryRef attachments;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		const void *keys[] = {
+			kCVImageBufferColorPrimariesKey,
+			kCVImageBufferTransferFunctionKey,
+		};
+		const void *values[] = {
+			kCVImageBufferColorPrimaries_ITU_R_709_2,
+			kCVImageBufferTransferFunction_ITU_R_709_2,
+		};
+
+		attachments = CFDictionaryCreate(NULL, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
 		    &kCFTypeDictionaryValueCallBacks);
 	});
 	return attachments;

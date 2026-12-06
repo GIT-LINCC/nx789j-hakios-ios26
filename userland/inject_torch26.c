@@ -1264,6 +1264,7 @@ rw_pxfer_nv12_to_nv12(
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -2732,12 +2733,49 @@ static IMP original_movie_set_vs;
 static IMP original_movie_get_vs;
 static IMP original_comp_prepare;
 
+static bool
+dict_has_hdr_tag(CFDictionaryRef src)
+{
+	if (src == NULL || CFGetTypeID(src) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFIndex n = CFDictionaryGetCount(src);
+	if (n <= 0 || n > 64) {
+		return false;
+	}
+	const void *keys[64], *vals[64];
+	CFDictionaryGetKeysAndValues(src, keys, vals);
+	for (CFIndex i = 0; i < n; i++) {
+		CFTypeRef v = vals[i];
+		if (v == NULL) continue;
+		if (CFGetTypeID(v) == CFDictionaryGetTypeID()) {
+			if (dict_has_hdr_tag((CFDictionaryRef)v)) return true;
+		} else if (CFGetTypeID(v) == CFStringGetTypeID()) {
+			CFStringRef vs = (CFStringRef)v;
+			if (CFStringHasPrefix(vs, CFSTR("HEVC_Main10")) ||
+			    CFEqual(vs, CFSTR("ITU_R_2020")) ||
+			    CFEqual(vs, CFSTR("ITU_R_2100_HLG")) ||
+			    CFEqual(vs, CFSTR("SMPTE_ST_2084_PQ"))) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void
 movie_set_video_settings(id self, SEL selector, id vs)
 {
 	bool changed = false;
 	CFMutableDictionaryRef clean = sanitize_hevc_dict((CFDictionaryRef)vs, &changed);
 
+	if (hdr10_video_enabled() && dict_has_hdr_tag((CFDictionaryRef)vs)) {
+		static unsigned hdr_log;
+		if (hdr_log < 8) {
+			hdr_log++;
+			say("redwood: media: preserved 10-bit HDR10/HLG MovieFileRecordingSettings (BT.2020 HLG/PQ)\n");
+		}
+	}
 	if (clean != NULL && changed) {
 		static unsigned log_cnt;
 		if (log_cnt < 16) {
@@ -3103,6 +3141,8 @@ static uint64_t g_pxfer_nv12_frames;
 static uint64_t g_pxfer_fast_us_sum;
 static uint64_t g_pxfer_fast_us_max;
 static uint64_t g_pxfer_pool_empty;
+static uint64_t g_pxfer_intr_remapped;
+static uint64_t g_pxfer_p010_hdr_tagged;
 
 static ptrdiff_t
 pxfer_find_ivar(Class cls, const char *name, char *type0_out)
@@ -3173,6 +3213,123 @@ pxfer_neon_disabled(void)
 	return access("/private/var/tmp/redwood_pxfer_neon_off", F_OK) == 0;
 }
 
+/* REDWOOD_PXFER_W8_HDR_INTR_BEGIN */
+/*
+ * Wave 8 Geometric 48-byte Apple matrix_float3x3 Intrinsics Remapper for BWPixelTransferNode
+ * (portable C11, zero heap allocations, host ASan+LSan+UBSan testable).
+ * Remaps source camera intrinsics across exact pixel crop + scale + 0/90/180/270 rotation + flipH/V.
+ */
+static int
+rw_pxfer_w8_norm_rot(int rot_deg)
+{
+	int r = rot_deg % 360;
+	if (r < 0) r += 360;
+	if (r == 90 || r == 180 || r == 270) return r;
+	return 0;
+}
+
+static bool
+rw_pxfer_remap_intrinsics_48b(const uint8_t src48[48],
+    uint32_t crop_x, uint32_t crop_y, uint32_t crop_w, uint32_t crop_h,
+    uint32_t dst_w, uint32_t dst_h, int rot_deg, bool flip_h, bool flip_v,
+    uint8_t dst48[48])
+{
+	if (src48 == NULL || dst48 == NULL ||
+	    crop_w == 0u || crop_h == 0u || dst_w == 0u || dst_h == 0u) {
+		return false;
+	}
+	float fx = 0.0f, fy = 0.0f, ox = 0.0f, oy = 0.0f, m22 = 0.0f;
+	memcpy(&fx,  src48 +  0, sizeof(float));
+	memcpy(&fy,  src48 + 20, sizeof(float));
+	memcpy(&ox,  src48 + 32, sizeof(float));
+	memcpy(&oy,  src48 + 36, sizeof(float));
+	memcpy(&m22, src48 + 40, sizeof(float));
+	if (!isfinite(fx) || !isfinite(fy) || !isfinite(ox) || !isfinite(oy) || !isfinite(m22) ||
+	    fx <= 1.0f || fy <= 1.0f || fabsf(m22 - 1.0f) > 0.05f) {
+		return false;
+	}
+	int rot = rw_pxfer_w8_norm_rot(rot_deg);
+	bool swap = (rot == 90 || rot == 270);
+	double eff_dw = swap ? (double)dst_h : (double)dst_w;
+	double eff_dh = swap ? (double)dst_w : (double)dst_h;
+	double sx = eff_dw / (double)crop_w;
+	double sy = eff_dh / (double)crop_h;
+
+	double fx_s = (double)fx * sx;
+	double fy_s = (double)fy * sy;
+	double ox_s = ((double)ox - (double)crop_x) * sx;
+	double oy_s = ((double)oy - (double)crop_y) * sy;
+
+	double out_fx = fx_s, out_fy = fy_s, out_ox = ox_s, out_oy = oy_s;
+	if (rot == 90) {
+		out_fx = fy_s;
+		out_fy = fx_s;
+		out_ox = (double)dst_w - oy_s;
+		out_oy = ox_s;
+	} else if (rot == 180) {
+		out_ox = (double)dst_w - ox_s;
+		out_oy = (double)dst_h - oy_s;
+	} else if (rot == 270) {
+		out_fx = fy_s;
+		out_fy = fx_s;
+		out_ox = oy_s;
+		out_oy = (double)dst_h - ox_s;
+	}
+	if (flip_h) {
+		out_ox = (double)dst_w - out_ox;
+	}
+	if (flip_v) {
+		out_oy = (double)dst_h - out_oy;
+	}
+	float r_fx = (float)out_fx, r_fy = (float)out_fy;
+	float r_ox = (float)out_ox, r_oy = (float)out_oy;
+	float one = 1.0f;
+	if (!isfinite(r_fx) || !isfinite(r_fy) || !isfinite(r_ox) || !isfinite(r_oy) ||
+	    r_fx <= 1.0f || r_fy <= 1.0f) {
+		return false;
+	}
+	memset(dst48, 0, 48u);
+	memcpy(dst48 +  0, &r_fx, sizeof(float));
+	memcpy(dst48 + 20, &r_fy, sizeof(float));
+	memcpy(dst48 + 32, &r_ox, sizeof(float));
+	memcpy(dst48 + 36, &r_oy, sizeof(float));
+	memcpy(dst48 + 40, &one,  sizeof(float));
+	return true;
+}
+/* REDWOOD_PXFER_W8_HDR_INTR_END */
+
+static void
+pxfer_ensure_p010_hdr_attachments(CVPixelBufferRef src_pb)
+{
+	if (src_pb == NULL || !hdr10_video_enabled()) {
+		return;
+	}
+	CFTypeRef cur_cp = CVBufferCopyAttachment(src_pb, kCVImageBufferColorPrimariesKey, NULL);
+	CFTypeRef cur_tf = CVBufferCopyAttachment(src_pb, kCVImageBufferTransferFunctionKey, NULL);
+	bool has_2020 = (cur_cp != NULL && CFGetTypeID(cur_cp) == CFStringGetTypeID() &&
+	    CFEqual(cur_cp, kCVImageBufferColorPrimaries_ITU_R_2020));
+	bool has_hdr_tf = (cur_tf != NULL && CFGetTypeID(cur_tf) == CFStringGetTypeID() &&
+	    (CFEqual(cur_tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG) ||
+	     CFEqual(cur_tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)));
+	if (!has_2020) {
+		CVBufferSetAttachment(src_pb, kCVImageBufferColorPrimariesKey,
+		    kCVImageBufferColorPrimaries_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(src_pb, kCVImageBufferYCbCrMatrixKey,
+		    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+	}
+	if (!has_hdr_tf) {
+		CVBufferSetAttachment(src_pb, kCVImageBufferTransferFunctionKey,
+		    kCVImageBufferTransferFunction_ITU_R_2100_HLG, kCVAttachmentMode_ShouldPropagate);
+	}
+	CVBufferSetAttachment(src_pb, kCVImageBufferChromaLocationTopFieldKey,
+	    kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+	CVBufferSetAttachment(src_pb, kCVImageBufferChromaLocationBottomFieldKey,
+	    kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+	if (cur_cp != NULL) CFRelease(cur_cp);
+	if (cur_tf != NULL) CFRelease(cur_tf);
+	(void)__atomic_add_fetch(&g_pxfer_p010_hdr_tagged, 1ULL, __ATOMIC_RELAXED);
+}
+
 static enum rw_pxfer_matrix
 pxfer_detect_matrix(CVPixelBufferRef src_pb, uint32_t src_pf)
 {
@@ -3204,6 +3361,9 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	}
 	uint32_t src_pf = (uint32_t)CVPixelBufferGetPixelFormatType(src_pb);
 	if (!rw_pxfer_is_nv12(src_pf)) {
+		if (src_pf == 0x78343230u /* 'x420' */ || src_pf == 0x78663230u /* 'xf20' */) {
+			pxfer_ensure_p010_hdr_attachments(src_pb);
+		}
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
 	}
@@ -3305,6 +3465,7 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 
 	uint64_t t0 = mach_absolute_time();
 	bool ok = false;
+	uint32_t j_cx = 0u, j_cy = 0u, j_cw = st.src_w, j_ch = st.src_h;
 	if (CVPixelBufferLockBaseAddress(src_pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
 		if (CVPixelBufferLockBaseAddress(dst_pb, 0) == kCVReturnSuccess) {
 			const uint8_t *sy  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(src_pb, 0);
@@ -3325,6 +3486,10 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 			    actual_dw, actual_dh, actual_pf,
 			    st.rot_deg, st.flip_h, st.flip_v, st.crop_mode,
 			    st.has_custom_crop, st.crop_x, st.crop_y, st.crop_w, st.crop_h, pieces)) {
+				j_cx = job.crop_x;
+				j_cy = job.crop_y;
+				j_cw = job.crop_w;
+				j_ch = job.crop_h;
 				if (job.pieces > 1u) {
 					dispatch_apply_f(job.pieces,
 					    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
@@ -3346,19 +3511,60 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	}
 
 	/* Set accurate color attachments BEFORE creating the output sample buffer so cached
-	 * _outputFormatDescription inherits exact RGB or YCbCr color metadata on frame 1. */
+	 * _outputFormatDescription inherits exact RGB or YCbCr/HDR color metadata on frame 1. */
+	CFTypeRef src_cp = CVBufferCopyAttachment(src_pb, kCVImageBufferColorPrimariesKey, NULL);
+	CFTypeRef src_tf = CVBufferCopyAttachment(src_pb, kCVImageBufferTransferFunctionKey, NULL);
+	CFTypeRef use_cp = (src_cp != NULL && CFGetTypeID(src_cp) == CFStringGetTypeID())
+	    ? src_cp : (CFTypeRef)kCVImageBufferColorPrimaries_ITU_R_709_2;
+	CFTypeRef use_tf = (src_tf != NULL && CFGetTypeID(src_tf) == CFStringGetTypeID())
+	    ? src_tf : (CFTypeRef)kCVImageBufferTransferFunction_ITU_R_709_2;
 	if (dst_bgra) {
 		CVBufferRemoveAttachment(dst_pb, kCVImageBufferYCbCrMatrixKey);
+		CVBufferRemoveAttachment(dst_pb, kCVImageBufferChromaLocationTopFieldKey);
+		CVBufferRemoveAttachment(dst_pb, kCVImageBufferChromaLocationBottomFieldKey);
 	} else {
 		CVBufferSetAttachment(dst_pb, kCVImageBufferYCbCrMatrixKey,
 		    mat == RW_PXFER_MATRIX_BT601 ? kCVImageBufferYCbCrMatrix_ITU_R_601_4
 		                                 : kCVImageBufferYCbCrMatrix_ITU_R_709_2,
 		    kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(dst_pb, kCVImageBufferChromaLocationTopFieldKey,
+		    kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+		CVBufferSetAttachment(dst_pb, kCVImageBufferChromaLocationBottomFieldKey,
+		    kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
 	}
 	CVBufferSetAttachment(dst_pb, kCVImageBufferColorPrimariesKey,
-	    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+	    use_cp, kCVAttachmentMode_ShouldPropagate);
 	CVBufferSetAttachment(dst_pb, kCVImageBufferTransferFunctionKey,
-	    kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+	    use_tf, kCVAttachmentMode_ShouldPropagate);
+	if (src_cp != NULL) CFRelease(src_cp);
+	if (src_tf != NULL) CFRelease(src_tf);
+
+	/* Propagate & geometrically remap 48-byte CameraIntrinsicMatrix across crop/scale/rot/flip */
+	CFDataRef remapped_intr = NULL;
+	if (kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix != NULL) {
+		CFTypeRef src_intr = CMGetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL);
+		bool release_src_intr = false;
+		if (src_intr == NULL) {
+			src_intr = CVBufferCopyAttachment(src_pb, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL);
+			release_src_intr = (src_intr != NULL);
+		}
+		if (src_intr != NULL && CFGetTypeID(src_intr) == CFDataGetTypeID() &&
+		    CFDataGetLength((CFDataRef)src_intr) == 48) {
+			uint8_t dst48[48];
+			if (rw_pxfer_remap_intrinsics_48b(CFDataGetBytePtr((CFDataRef)src_intr),
+			    j_cx, j_cy, j_cw, j_ch, actual_dw, actual_dh,
+			    st.rot_deg, st.flip_h, st.flip_v, dst48)) {
+				remapped_intr = CFDataCreate(NULL, dst48, 48);
+				if (remapped_intr != NULL) {
+					CVBufferSetAttachment(dst_pb, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+					    remapped_intr, kCVAttachmentMode_ShouldPropagate);
+				}
+			}
+		}
+		if (release_src_intr && src_intr != NULL) {
+			CFRelease(src_intr);
+		}
+	}
 
 	/* Invalidate cached _outputFormatDescription whenever dimensions or subtype change
 	 * (front<->rear hot-switch or portrait<->landscape orientation flip). */
@@ -3377,10 +3583,17 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	CMSampleBufferRef out_sbuf = NULL;
 	OSStatus cpy_rc = g_pxfer_iv.copy_with_new_pb(sbuf, dst_pb, fmt_slot, &out_sbuf);
 	if (cpy_rc != 0 || out_sbuf == NULL) {
+		if (remapped_intr != NULL) CFRelease(remapped_intr);
 		if (out_sbuf != NULL) CFRelease(out_sbuf);
 		CFRelease(dst_pb);
 		((void (*)(id, SEL, CMSampleBufferRef, id))original_pxfer_render)(self, selector, sbuf, input);
 		return;
+	}
+	if (remapped_intr != NULL) {
+		CMSetAttachment(out_sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+		    remapped_intr, kCMAttachmentMode_ShouldPropagate);
+		CFRelease(remapped_intr);
+		(void)__atomic_add_fetch(&g_pxfer_intr_remapped, 1ULL, __ATOMIC_RELAXED);
 	}
 
 	SEL upd_meta = sel_registerName("_updateMetadataForOutputSampleBuffer:destinationRect:");
@@ -3434,13 +3647,16 @@ pxfer_node_eod(id self, SEL selector, long long cfg_id, id input)
 		uint64_t nb = __atomic_exchange_n(&g_pxfer_bgra_frames, 0ULL, __ATOMIC_RELAXED);
 		uint64_t nn = __atomic_exchange_n(&g_pxfer_nv12_frames, 0ULL, __ATOMIC_RELAXED);
 		uint64_t pe = __atomic_exchange_n(&g_pxfer_pool_empty, 0ULL, __ATOMIC_RELAXED);
-		if (n > 0ULL || pe > 0ULL) {
+		uint64_t ir = __atomic_exchange_n(&g_pxfer_intr_remapped, 0ULL, __ATOMIC_RELAXED);
+		uint64_t ph = __atomic_exchange_n(&g_pxfer_p010_hdr_tagged, 0ULL, __ATOMIC_RELAXED);
+		if (n > 0ULL || pe > 0ULL || ph > 0ULL) {
 			uint64_t sum = __atomic_exchange_n(&g_pxfer_fast_us_sum, 0ULL, __ATOMIC_RELAXED);
 			uint64_t mx  = __atomic_exchange_n(&g_pxfer_fast_us_max, 0ULL, __ATOMIC_RELAXED);
 			double avg = (n > 0ULL) ? ((double)sum / (double)n / 1000.0) : 0.0;
-			say("redwood: media: pxfer-neon stop clean (cfg=%lld frames=%llu bgra=%llu nv12=%llu avg=%.2fms max=%.2fms pool_empty=%llu)\n",
+			say("redwood: media: pxfer-neon stop clean (cfg=%lld frames=%llu bgra=%llu nv12=%llu avg=%.2fms max=%.2fms pool_empty=%llu intr_remap=%llu p010_hdr=%llu)\n",
 			    cfg_id, (unsigned long long)n, (unsigned long long)nb, (unsigned long long)nn,
-			    avg, (double)mx / 1000.0, (unsigned long long)pe);
+			    avg, (double)mx / 1000.0, (unsigned long long)pe, (unsigned long long)ir,
+			    (unsigned long long)ph);
 		}
 	}
 	((void (*)(id, SEL, long long, id))original_pxfer_eod)(self, selector, cfg_id, input);
