@@ -192,6 +192,7 @@ struct hw_emu {
 	bool            inject_isr_on_mask;
 	uint32_t        ieob_clr_cnt;
 	uint32_t        ieob_clr_order_ev_db_seen;
+	bool            emit_serial_logs;
 };
 
 static struct hw_emu *g_emu_ptr;
@@ -856,6 +857,9 @@ emu_log(void *ctx, const char *msg)
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	if (e != NULL && msg != NULL) {
 		(void)snprintf(e->last_log, sizeof(e->last_log), "%s", msg);
+		if (e->emit_serial_logs) {
+			printf("LIVE_COM6_SERIAL_LINE: ipa-v55: %s\n", msg);
+		}
 	}
 }
 
@@ -3517,6 +3521,148 @@ test_v58_wave9_timeseries_telemetry_e2e(void)
 	printf("  [PASS] Suite T: v58-wave9 4-stage monotonic 5G UL + dark-wake SIP + steady VoLTE C->Py time-series E2E\n");
 }
 
+static void
+test_v58_wave10_serial_e2e_and_fuzz(void)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct v23_wake_ctx tx_wc;
+	struct v23_wake_ctx rx_wc;
+	static uint8_t s_fuzz_ul[8][1400];
+
+	/* 1. Real C ipa_log() cold boot + QMI IPA handshake + dark-wake pdp1 -> COM6 serial log E2E */
+	hakios_ipa_reset_for_test();
+	emu_init(e, 0u);
+	e->now_ms_val = 60000ULL;
+	e->emit_serial_logs = true;
+	memset(&tx_wc, 0, sizeof(tx_wc));
+	memset(&rx_wc, 0, sizeof(rx_wc));
+	build_ops(&ops);
+
+	assert(hakios_ipa_init(&ops, e) == 0);
+	hakios_ipa_set_rx_cb(emu_rx_cb, e);
+	hakios_ipa_set_tx_wake_cb(v23_rx_irq_wake_cb, &tx_wc);
+	hakios_ipa_set_rx_irq_wake_cb(v23_rx_irq_wake_cb, &rx_wc);
+	assert(hakios_ipa_hw_start() == 0);
+
+	uint8_t qbuf[64];
+	uint8_t ind_reg_tlvs[4] = { 0x10u, 0x01u, 0x00u, 0x01u };
+	size_t qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_REQ, 1u, HAKIOS_QMI_IPA_MSG_IND_REG, ind_reg_tlvs, 4u);
+	assert(hakios_ipa_on_qmi_msg(0u, 99u, qbuf, qlen) == 0);
+	hakios_ipa_on_mpss_qmi_server(0u, 37u, true);
+	uint8_t rsp21_now[11] = {
+		0x02u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+		0x12u, 0x01u, 0x00u, 0x00u,
+	};
+	qlen = build_qmi_msg(qbuf, HAKIOS_QMI_CTRL_RSP, e->qmi_tx[1].txn_id,
+	    HAKIOS_QMI_IPA_MSG_INIT_MODEM_DRV, rsp21_now, sizeof(rsp21_now));
+	assert(hakios_ipa_on_qmi_msg(0u, 37u, qbuf, qlen) == 0);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+
+	uint8_t sip6[80], rtp6[80], small4[64];
+	make_ipv6_udp_ports(sip6, sizeof(sip6), 5060u, 5060u, 0x91u);
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 20000u, 20002u, 0x92u);
+	make_ipv4_udp(small4, sizeof(small4), 0x93u);
+	uint8_t qsip[128], qagg[512];
+	size_t qsipl = 0u, qaggl = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, sip6, sizeof(sip6), qsip, sizeof(qsip), &qsipl) == 0);
+	for (uint32_t k = 0u; k < 4u; k++) {
+		size_t fl = 0u;
+		assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, true, 1u, small4, sizeof(small4),
+		    qagg + qaggl, sizeof(qagg) - qaggl, &fl) == 0);
+		qaggl += fl;
+	}
+	assert(hakios_ipa_gsi_irq_arm());
+	emu_inject_modem_rx(e, qsip, qsipl);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	assert(hakios_ipa_gsi_irq_disarm());
+	e->now_ms_val = 60003ULL;
+	assert(hakios_ipa_poll() == 1u);
+	e->emit_serial_logs = false;
+
+	/* 2. 25,000-step deterministic ASan+LSan+UBSan IPA v5.5 Wave 6-8 state-machine fuzz + 4x SSR */
+	const uint8_t *ptrs[8];
+	size_t lens[8];
+	for (uint32_t i = 0u; i < 8u; i++) {
+		make_ipv4_udp(s_fuzz_ul[i], sizeof(s_fuzz_ul[i]), (uint8_t)(0xA0u + i));
+		ptrs[i] = s_fuzz_ul[i];
+		lens[i] = sizeof(s_fuzz_ul[i]);
+	}
+	uint8_t fc_cmd[16];
+	memset(fc_cmd, 0, sizeof(fc_cmd));
+	fc_cmd[0] = HAKIOS_QMAP_FLAG_CMD;
+	fc_cmd[1] = 1u;
+	wr_be16(fc_cmd + 2u, 12u);
+	fc_cmd[5] = HAKIOS_QMAP_CMD_TYPE_REQ;
+
+	uint32_t rng = 0x58A10F01u;
+	uint32_t ssr_cycles = 0u;
+	uint32_t fuzz_tx_ok = 0u;
+	for (uint32_t step = 0u; step < 25000u; step++) {
+		rng = rng * 1664525u + 1013904223u;
+		uint32_t op = (rng >> 24) % 16u;
+		e->now_ms_val += (uint64_t)((rng >> 16) & 7u) + 1ULL;
+
+		if (step > 0u && (step % 5000u) == 0u) {
+			/* Mid-flight MPSS SSR cycle under live traffic */
+			assert(hakios_ipa_quiesce(false) == 0);
+			assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
+			assert(hakios_ipa_ssr_post_shutdown() == 0);
+			hakios_ipa_ssr_before_powerup();
+			rehandshake_after_ssr(e);
+			assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+			assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+			ssr_cycles++;
+			continue;
+		}
+		if (op <= 3u) {
+			uint32_t n = (rng & 7u) + 1u;
+			uint32_t sent = 0u;
+			(void)ipa_data_send_batch_host(1u, ptrs, lens, n, &sent);
+			fuzz_tx_ok += sent;
+		} else if (op <= 5u) {
+			if (hakios_ipa_data_send(1u, s_fuzz_ul[0], 1400u) == 0) fuzz_tx_ok++;
+		} else if (op == 6u) {
+			if (hakios_ipa_data_send(1u, small4, sizeof(small4)) == 0) fuzz_tx_ok++;
+		} else if (op <= 8u) {
+			if (hakios_ipa_data_send(2u, rtp6, sizeof(rtp6)) == 0) fuzz_tx_ok++;
+		} else if (op <= 10u) {
+			(void)emu_try_inject_modem_rx(e, qagg, qaggl);
+		} else if (op == 11u) {
+			fc_cmd[4] = ((rng >> 8) & 1u) ? HAKIOS_QMAP_CMD_FLOW_DISABLE : HAKIOS_QMAP_CMD_FLOW_ENABLE;
+			(void)emu_try_inject_modem_rx(e, fc_cmd, sizeof(fc_cmd));
+			if (fc_cmd[4] == HAKIOS_QMAP_CMD_FLOW_DISABLE && ((rng >> 9) & 3u) == 0u) {
+				e->now_ms_val += IPA_QMAP_FC_MAX_HOLD_MS;
+			}
+		} else if (op == 12u) {
+			__atomic_store_n(&g_ipa.tx_ul_batch_en, (rng >> 10) & 1u, __ATOMIC_RELEASE);
+			__atomic_store_n(&g_ipa.gsi_irq_coalesce_en, (rng >> 11) & 1u, __ATOMIC_RELEASE);
+		} else {
+			(void)hakios_ipa_poll();
+		}
+		if ((step & 15u) == 15u) {
+			(void)hakios_ipa_poll();
+		}
+	}
+	__atomic_store_n(&g_ipa.tx_ul_batch_en, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_ipa.gsi_irq_coalesce_en, 1u, __ATOMIC_RELEASE);
+	for (uint32_t d = 0u; d < 8u; d++) {
+		(void)hakios_ipa_poll();
+	}
+	assert(ssr_cycles == 4u && fuzz_tx_ok > 1000u);
+	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u);
+
+	hakios_ipa_set_rx_cb(NULL, NULL);
+	hakios_ipa_set_tx_wake_cb(NULL, NULL);
+	hakios_ipa_set_rx_irq_wake_cb(NULL, NULL);
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
+	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees && e->smmu_lock_depth == 0);
+	printf("  [PASS] Suite U: v58-wave10 real C->Py COM6 serial log E2E + 25,000-step ASan/UBSan IPA fuzz (%u SSR, tx_ok=%u, allocs==frees==%u)\n",
+	    ssr_cycles, fuzz_tx_ok, e->dma_allocs);
+}
+
 int
 main(void)
 {
@@ -3538,6 +3684,7 @@ main(void)
 	test_v58_wave7_batch_volte_wake_and_qmap_fc();
 	test_v58_wave8_ul_batch_and_volte_imm();
 	test_v58_wave9_timeseries_telemetry_e2e();
+	test_v58_wave10_serial_e2e_and_fuzz();
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -4022,7 +4169,7 @@ def run_dsds_bb_asan_tests() -> None:
             raise AssertionError(f"DSDS host ASan+UBSan run failed (rc={run.returncode})")
 
 
-def run_asan_ubsan_tests() -> tuple[str | None, list[str]]:
+def run_asan_ubsan_tests() -> tuple[str | None, list[str], list[str]]:
     print("[3/5] Compiling & running M4 ASan + LSan + UBSan host model tests...")
     clang = shutil.which("clang") or shutil.which("clang-18") or shutil.which("cc")
     assert clang is not None, "no host C compiler found"
@@ -4055,25 +4202,33 @@ def run_asan_ubsan_tests() -> tuple[str | None, list[str]]:
             raise AssertionError(f"M4 host ASan+UBSan run failed (rc={run.returncode})")
         live_sample: str | None = None
         series_samples: list[str] = []
+        serial_lines: list[str] = []
         for ln in run.stdout.splitlines():
             if ln.startswith("LIVE_IPA_STATS_SAMPLE: "):
                 live_sample = ln.split("LIVE_IPA_STATS_SAMPLE: ", 1)[1].strip()
             elif ln.startswith("LIVE_IPA_SERIES_SAMPLE: "):
                 series_samples.append(ln.split("LIVE_IPA_SERIES_SAMPLE: ", 1)[1].strip())
+            elif ln.startswith("LIVE_COM6_SERIAL_LINE: "):
+                serial_lines.append(ln.split("LIVE_COM6_SERIAL_LINE: ", 1)[1].strip())
         assert live_sample is not None, "Suite S did not emit LIVE_IPA_STATS_SAMPLE"
         assert len(series_samples) == 4, f"Suite T expected 4 LIVE_IPA_SERIES_SAMPLE lines, got {len(series_samples)}"
-        return live_sample, series_samples
+        assert len(serial_lines) >= 10, f"Suite U expected >=10 LIVE_COM6_SERIAL_LINE lines, got {len(serial_lines)}"
+        return live_sample, series_samples, serial_lines
 
 
-def run_verify_live_e2e_tests(live_ipa_sample: str | None, series_samples: list[str]) -> None:
-    print("[3c/5] Running Wave 8/9 verify_baseband_live.py fixtures, time-series E2E, readonly guard & HTML/MD reports...")
+def run_verify_live_e2e_tests(
+    live_ipa_sample: str | None,
+    series_samples: list[str],
+    serial_lines: list[str],
+) -> None:
+    print("[3c/5] Running Wave 8-10 verify_baseband_live.py fixtures, series/serial E2E, readonly guard & HTML/MD reports...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (9 single + 6 series = 15/15)
+    # 1. Offline fixtures (9 single + 6 series + 8 serial = 23/23)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4082,8 +4237,8 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None, series_samples: list[
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 15 and fx_obj["matched"] == 15
-    assert fx_obj["single_total"] == 9 and fx_obj["series_total"] == 6
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 23 and fx_obj["matched"] == 23
+    assert fx_obj["single_total"] == 9 and fx_obj["series_total"] == 6 and fx_obj["serial_total"] == 8
 
     fx_s = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all", "--json"],
@@ -4092,7 +4247,18 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None, series_samples: list[
     )
     assert fx_s.returncode == 0
     fx_sobj = json.loads(fx_s.stdout)
+    assert fx_sobj["schema"] == "nx789j.baseband.series.v1"
     assert fx_sobj["status"] == "PASS" and fx_sobj["total"] == 6 and fx_sobj["matched"] == 6
+
+    fx_c = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "serial-all", "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert fx_c.returncode == 0
+    fx_cobj = json.loads(fx_c.stdout)
+    assert fx_cobj["schema"] == "nx789j.baseband.serial.v1"
+    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 8 and fx_cobj["matched"] == 8
 
     # 2. Wave 8 single-snapshot C->Py E2E
     assert live_ipa_sample is not None, "missing live_ipa_sample for C->Py E2E"
@@ -4250,6 +4416,69 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None, series_samples: list[
         assert "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;" in xss_html
         assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in xss_html
 
+        # 5b. Wave 10 real C ipa_log() -> COM6 --serial-log-stdin & --serial-log file E2E + HTML/MD SVG timeline
+        serial_txt = "\n".join(serial_lines) + "\n"
+        ser_html = td_p / "serial_report.html"
+        ser_md = td_p / "serial_report.md"
+        ser_stdin = subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_LIVE_PY),
+                "--serial-log-stdin",
+                "--serial-profile",
+                "clean-boot",
+                "--report-html",
+                str(ser_html),
+                "--report-md",
+                str(ser_md),
+                "--json",
+            ],
+            input=serial_txt,
+            capture_output=True,
+            text=True,
+        )
+        assert ser_stdin.returncode == 0, f"C->Py COM6 serial E2E failed: {ser_stdin.stdout}\n{ser_stdin.stderr}"
+        ser_obj = json.loads(ser_stdin.stdout)
+        assert ser_obj["schema"] == "nx789j.baseband.serial.v1"
+        assert ser_obj["status"] == "PASS" and ser_obj["hw_start_ok"] is True
+        assert len(ser_obj["phases_seen"]) == 7 and ser_obj["data_ready_count"] == 1
+        assert ser_obj["pdp1_wake_count"] >= 1 and ser_obj["pdp1_wake_max_ms"] == 3
+        assert ser_obj["zero_pii_ok"] is True and ser_obj["lun5_touched"] is False
+
+        sh_raw = ser_html.read_bytes()
+        sm_raw = ser_md.read_bytes()
+        assert b"\r" not in sh_raw and b"\r" not in sm_raw
+        sh_txt = sh_raw.decode("utf-8")
+        sm_txt = sm_raw.decode("utf-8")
+        assert "COM6 Baseband Boot Milestone Timeline" in sh_txt and "<svg " in sh_txt
+        assert "<script" not in sh_txt.lower() and "http://" not in sh_txt and "https://" not in sh_txt
+        assert "HW_START_OK" in sm_txt and "DATA_READY#1" in sm_txt
+
+        # Exact fleet_dashboard.py --serial-log <file> --json CLI contract
+        com6_file = td_p / "com6_boot.log"
+        com6_file.write_text(serial_txt, encoding="utf-8", newline="\n")
+        ser_f = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log", str(com6_file), "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert ser_f.returncode == 0 and json.loads(ser_f.stdout)["status"] == "PASS"
+
+        # Fail-closed GSI IRQ storm injection on real C serial stream
+        storm_run = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--json"],
+            input=serial_txt + "ipa-v55: gsi_irq storm guard triggered (intid=464 hard=32 spur=32 unarm=0 rec=3/3)\n",
+            capture_output=True,
+            text=True,
+        )
+        assert storm_run.returncode == 2
+        storm_obj = json.loads(storm_run.stdout)
+        assert storm_obj["status"] == "FAIL" and storm_obj["gsi_irq_storm_count"] == 1
+
+        # Fail-closed PII + LUN5 check on serial-fail-pii-and-lun5
+        pii_lun5 = vmod.evaluate_serial_log(vmod.SERIAL_FIXTURES["serial-fail-pii-and-lun5"]["log"])
+        assert pii_lun5["status"] == "FAIL" and pii_lun5["zero_pii_ok"] is False and pii_lun5["lun5_touched"] is True
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -4261,8 +4490,9 @@ def run_verify_live_e2e_tests(live_ipa_sample: str | None, series_samples: list[
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 15/15 offline fixtures, C->Py 4-stage series E2E PASS, "
-        "mock --com7-series PASS, readonly guard 6/6 rejected, offline HTML/MD pure-LF+SVG+XSS PASS, PII fail-closed PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 23/23 offline fixtures [9 single + 6 series + 8 serial], "
+        "C->Py 4-stage series & COM6 serial E2E PASS, mock --com7-series PASS, readonly guard 6/6 rejected, "
+        "offline HTML/MD pure-LF+SVG+XSS PASS, PII/LUN5/storm fail-closed PASS)"
     )
 
 
@@ -4400,9 +4630,9 @@ def print_digests() -> None:
 def main() -> int:
     check_pure_lf()
     check_static_invariants()
-    live_ipa_sample, series_samples = run_asan_ubsan_tests()
+    live_ipa_sample, series_samples, serial_lines = run_asan_ubsan_tests()
     run_dsds_bb_asan_tests()
-    run_verify_live_e2e_tests(live_ipa_sample, series_samples)
+    run_verify_live_e2e_tests(live_ipa_sample, series_samples, serial_lines)
     check_xnu_shadow_compile()
     print_digests()
     print("\nALL 5/5 IPA V5.5 M4 HOST & XNU VERIFICATION GATES PASSED!")

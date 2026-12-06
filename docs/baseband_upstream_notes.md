@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave9`）
+> 最后核验与更新：2026-12-07（`v58-wave10`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -34,6 +34,9 @@
 - **Wave 9（`v58-wave9`）只读多帧时序基带校验（`nx789j.baseband.series.v1`）+ 零外链离线 HTML/MD 清晨诊断看板**：
   - **多帧时序不变量引擎（`scripts/kernel/verify_baseband_live.py`）**：新增 `--series` / `--series-stdin` / `--com7-series <N> --interval-ms <ms>` 与 `assert_readonly_command()` 白名单守卫（拒绝一切写 `sysctl -w` / shell 元字符 / `LUN 5` / `boot_b` 路径），严格校验跨帧 IPA/QMI 计数单调性、VoLTE `pdp_ip1` 零新增 `>60 ms` 抖动、恒定 SIM 掩码下 DSDS `0x004B` 稳态防抖及零 GSI IRQ 风暴；离线夹具扩充至 **15 组**（9 单帧 + 6 多帧时序）。
   - **离线 HTML5/Markdown 诊断看板**：新增 `--report-html`（内联 SVG 吞吐/门铃合批/VoLTE 时序折线与 KPI 卡片，严格 `html.escape` XSS 防护、零外部 CDN/JS、纯 LF）与 `--report-md`，并在 `test_ipa_v55_host.py` 新增 **Suite T** 真实 4 阶段 C→Py 时序 E2E 闭环验证（同步记录 `#993` 用户态 `supportedPDPContextCount 10->4` 与 VoNR/EPS Fallback 全链路对齐结论）。
+- **Wave 10（`v58-wave10`）COM6 启动/数据面只读串口审计（`nx789j.baseband.serial.v1`）+ 25,000 步 IPA 状态机 Fuzz（Suite U）**：
+  - **COM6 串口回放审计（`scripts/kernel/verify_baseband_live.py`）**：新增 `--serial-log` / `--serial-log-stdin` / `--serial-profile` 与 `--offline-fixture serial-all`（自动对接 `fleet_dashboard.py --serial-log` 与 `--run-all-offline-ci`），逐字核验 `hakios_ipa_v55.c` Phase 0.1..3、SPI 464 挂载、`HW start OK`、QMI `0x0021`/`0x0022`/`DATA_READY`、`SSR` 恢复、VoLTE `QCI-1`/`pdp1 wake` 与 `HakiosBaseband` `nas_004b_tx` 18B 帧，fail-closed 拦截 `hw_start FAIL`、`gsi_irq storm`、`hw_err poll`、SMMU `fsr!=0`、DSDS `tx_4b` 丢弃、PII 泄露及 `LUN 5` 写入；支持内联 SVG 里程碑时间线 `--report-html` 与 `--report-md`（全离线夹具扩至 **23 组**：9 单帧 + 6 时序 + 8 串口）。
+  - **Suite U 真实 C→Py 串口 E2E + 25,000 步状态机 Fuzz（`scripts/kernel/test_ipa_v55_host.py`）**：直接采集真实 C `ipa_log()` 冷启 + 暗屏 VoLTE 唤醒日志送入 `verify_baseband_live.py --serial-log` 闭环验真，并叠加 25,000 步确定性 ASan+LSan+UBSan 随机压测（含 4 轮中途 MPSS SSR、1–8 包 UL 合批、VoLTE 抢占、QMAP 流控 15s 看门狗与动态开关翻转，0 泄漏）。
 
 ---
 

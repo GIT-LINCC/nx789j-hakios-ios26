@@ -46,6 +46,7 @@ from typing import Any, Callable
 
 VERIFY_SCHEMA = "nx789j.baseband.verify.v1"
 SERIES_SCHEMA = "nx789j.baseband.series.v1"
+SERIAL_SCHEMA = "nx789j.baseband.serial.v1"
 
 ALLOWED_SYSCTL_KEYS = frozenset(
     {
@@ -71,6 +72,30 @@ VALID_PROFILES = (
     "bulk-5g-upload",
     "qmap-fc-backpressure",
     "dark-wake-volte",
+)
+
+VALID_SERIAL_PROFILES = (
+    "any",
+    "clean-boot",
+    "ssr-recovered",
+    "volte-dsds-boot",
+)
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+LUN5_SAFE_RE = re.compile(
+    r"(?:zero\s+lun\s*5|lun\s*5\s+verify|lun5\s+verify|lun\s*5\s+write\s+denied|forbidden.*lun\s*5|lun5_touched\s*=\s*false)",
+    re.IGNORECASE,
+)
+LUN5_MUTATION_RE = re.compile(
+    r"(?:vnop_write[^\n]*(?:/dev/block/sdf|modemst[12]|fsg|fsc|lun\s*5)|"
+    r"\bwrite[^\n]*(?:/dev/block/sdf|modemst[12]|fsg|fsc)|"
+    r"dd\s+[^\n]*of=/dev/block/sdf|"
+    r"lun\s*5[^\n]*(?:mutat|corrupt|written|dirty))",
+    re.IGNORECASE,
+)
+BB_PANIC_RE = re.compile(
+    r"panic\(cpu[^\n]*(?:hakios_ipa|HakiosBaseband|hakios_bb_qmux|hakios_nx789j_modem)",
+    re.IGNORECASE,
 )
 
 PII_KEY_RE = re.compile(r"\b(?:imei|iccid|imsi|msisdn|subscriber_id)\s*=", re.IGNORECASE)
@@ -846,6 +871,336 @@ def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
+def evaluate_serial_log(
+    raw_text: str,
+    *,
+    expect_profile: str = "any",
+) -> dict[str, Any]:
+    """Strictly read-only COM6 boot & IPA v5.5/Baseband dataplane serial log replay auditor."""
+    clean = ANSI_ESCAPE_RE.sub("", raw_text).replace("\r\n", "\n").replace("\r", "\n")
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    pii_errs = check_zero_pii(clean)
+    errors.extend(pii_errs)
+    zero_pii_ok = len(pii_errs) == 0
+
+    lun5_touched = False
+    milestones: list[dict[str, Any]] = []
+    phases_seen: list[str] = []
+
+    def add_ms(line_no: int, kind: str, label: str, ok: bool = True) -> None:
+        milestones.append({"line": line_no, "kind": kind, "label": label, "ok": ok})
+
+    hw_start_ok = False
+    hw_start_fail_cnt = 0
+    gsi_irq_storm_cnt = 0
+    hw_err_cnt = 0
+    smmu_fault_cnt = 0
+    qmap_drop_cnt = 0
+    data_ready_cnt = 0
+    ssr_pre_cnt = 0
+    ssr_post_cnt = 0
+    ssr_pre_boot_cnt = 0
+    qci1_fltr_cnt = 0
+    pdp1_wake_cnt = 0
+    pdp1_wake_max_ms = 0
+    dsds_004b_masks: list[int] = []
+    dsds_004b_drop_cnt = 0
+    bb_published = False
+    bb_modem_ready = False
+    gsi_irq_attached_ok = True
+
+    phase_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("0.1_rpmh", re.compile(r"ipa-v55:\s*hw_start phase 0\.1 rpmh OK")),
+        ("0.2_smmu", re.compile(r"ipa-v55:\s*hw_start phase 0\.2 smmu OK \(cb=(\d+) smr=(\d+),(\d+)\)")),
+        ("0.3_pas15", re.compile(r"ipa-v55:\s*hw_start phase 0\.3 pas15 OK \(loaded=(\d+)\)")),
+        ("0.4_gsi_en", re.compile(r"ipa-v55:\s*hw_start phase 0\.4 gsi_en OK \(ch=(\d+) ev=(\d+)\)")),
+        ("1_global_irq", re.compile(r"ipa-v55:\s*hw_start phase 1 global/irq OK \(gsi_irq intid=(\d+) attached=(\d+) rc=(-?\d+)\)")),
+        ("2_cmd_lan", re.compile(r"ipa-v55:\s*hw_start phase 2 cmd/lan chans OK")),
+        ("3_sram_tables", re.compile(r"ipa-v55:\s*hw_start phase 3 sram/tables OK \(baddr=0x([0-9a-fA-F]+) sz=0x([0-9a-fA-F]+)\)")),
+    )
+
+    for lineno, line in enumerate(clean.splitlines(), 1):
+        s = line.strip()
+        if not s:
+            continue
+
+        if LUN5_MUTATION_RE.search(s) and not LUN5_SAFE_RE.search(s):
+            lun5_touched = True
+            errors.append(f"serial_lun5_write_violation(line={lineno})")
+            add_ms(lineno, "fault", "LUN5_WRITE", ok=False)
+
+        if BB_PANIC_RE.search(s):
+            errors.append(f"serial_baseband_kernel_panic(line={lineno})")
+            add_ms(lineno, "fault", "KERNEL_PANIC", ok=False)
+
+        if "ipa-v55: boot_init enabled" in s:
+            add_ms(lineno, "boot", "boot_init")
+
+        for pname, pat in phase_patterns:
+            m = pat.search(s)
+            if m:
+                if pname not in phases_seen:
+                    phases_seen.append(pname)
+                if pname == "1_global_irq":
+                    att = int(m.group(2))
+                    irc = int(m.group(3))
+                    if att != 1 or irc != 0:
+                        gsi_irq_attached_ok = False
+                        errors.append(f"serial_gsi_irq_attach_failed(att={att},rc={irc},line={lineno})")
+                        add_ms(lineno, "fault", f"irq_fail(rc={irc})", ok=False)
+                    else:
+                        add_ms(lineno, "phase", "phase_1_irq464")
+                else:
+                    add_ms(lineno, "phase", f"phase_{pname}")
+
+        m_fail = re.search(r"ipa-v55:\s*hw_start FAIL stage=([^\s]+) rc=(-?\d+)", s)
+        if m_fail:
+            hw_start_fail_cnt += 1
+            errors.append(f"serial_ipa_hw_start_failed(stage={m_fail.group(1)},rc={m_fail.group(2)})")
+            add_ms(lineno, "fault", f"FAIL:{m_fail.group(1)}", ok=False)
+
+        if "ipa-v55: HW start OK (IPA v5.5 / GSI v5.5)" in s:
+            hw_start_ok = True
+            add_ms(lineno, "boot", "HW_START_OK")
+
+        m_21 = re.search(r"ipa-v55:\s*qmi rx 0x0021 RSP from \d+:\d+ res=(\d+) err=(\d+) pending=(\d+)", s)
+        if m_21:
+            r_val = int(m_21.group(1))
+            if r_val != 0:
+                errors.append(f"serial_qmi_ipa_0021_failed(res={r_val},err={m_21.group(2)})")
+                add_ms(lineno, "fault", "QMI_0021_ERR", ok=False)
+            else:
+                add_ms(lineno, "qmi", "QMI_0021_OK")
+
+        m_22 = re.search(r"ipa-v55:\s*qmi tx 0x0022 INIT_COMPLETE_IND -> \d+:\d+ rc=(-?\d+)", s)
+        if m_22:
+            rc22 = int(m_22.group(1))
+            if rc22 != 0:
+                errors.append(f"serial_qmi_ipa_0022_tx_failed(rc={rc22})")
+                add_ms(lineno, "fault", "QMI_0022_ERR", ok=False)
+            else:
+                add_ms(lineno, "qmi", "QMI_0022_OK")
+
+        if "ipa-v55: state -> DATA_READY" in s:
+            data_ready_cnt += 1
+            add_ms(lineno, "ready", f"DATA_READY#{data_ready_cnt}")
+
+        m_flt = re.search(r"ipa-v55:\s*qmi tx 0x0024 FLTR_INSTALLED_NOTIF -> \d+:\d+ \(ep=\d+ spec=(\d+) ex=(\d+) rc=(-?\d+)\)", s)
+        if m_flt:
+            frc = int(m_flt.group(3))
+            if frc != 0:
+                errors.append(f"serial_qci1_fltr_notif_failed(rc={frc})")
+            else:
+                qci1_fltr_cnt += 1
+                add_ms(lineno, "volte", "QCI1_FLTR_OK")
+
+        m_pw = re.search(r"ipa-v55:\s*pdp1 wake #(\d+) lat=(\d+)ms sig=(\d+) len=(\d+)", s)
+        if m_pw:
+            lat = int(m_pw.group(2))
+            pdp1_wake_cnt += 1
+            if lat > pdp1_wake_max_ms:
+                pdp1_wake_max_ms = lat
+            if lat > 500:
+                errors.append(f"serial_pdp1_wake_latency_gt500ms({lat}ms)")
+                add_ms(lineno, "fault", f"pdp1_wake_{lat}ms", ok=False)
+            else:
+                add_ms(lineno, "volte", f"pdp1_wake_{lat}ms")
+
+        if "ipa-v55: gsi_irq storm guard triggered" in s:
+            gsi_irq_storm_cnt += 1
+            errors.append(f"serial_gsi_irq_storm_triggered(line={lineno})")
+            add_ms(lineno, "fault", "GSI_IRQ_STORM", ok=False)
+
+        m_herr = re.search(
+            r"ipa-v55:\s*hw_err poll:\s*gsi_glob=0x([0-9a-fA-F]+) err_log=0x([0-9a-fA-F]+) "
+            r"gsi_gen=0x([0-9a-fA-F]+) ipa_irq=0x([0-9a-fA-F]+)",
+            s,
+        )
+        if m_herr:
+            elog = int(m_herr.group(2), 16)
+            iirq = int(m_herr.group(4), 16)
+            if elog != 0 or iirq != 0:
+                hw_err_cnt += 1
+                errors.append(f"serial_ipa_hw_err_poll(err_log=0x{elog:x},ipa_irq=0x{iirq:x})")
+                add_ms(lineno, "fault", f"HW_ERR:0x{elog:x}", ok=False)
+
+        m_smmu = re.search(r"fault_dump\([^)]*\):.*smmu\(fsr=0x([0-9a-fA-F]+),far=0x([0-9a-fA-F]+)\)", s)
+        if m_smmu:
+            fsr = int(m_smmu.group(1), 16)
+            if fsr != 0 and fsr != 0xFFFFFFFF:
+                smmu_fault_cnt += 1
+                errors.append(f"serial_ipa_smmu_fault(fsr=0x{fsr:x})")
+                add_ms(lineno, "fault", f"SMMU_FSR:0x{fsr:x}", ok=False)
+
+        if "ipa-v55: rx_drop(qmap):" in s:
+            qmap_drop_cnt += 1
+
+        m_spre = re.search(
+            r"ipa-v55:\s*ssr_pre_shutdown:\s*fc_en=(\d+)/4 tbl_rc=(-?\d+) ex=(\d+)/5 "
+            r"fc_dis=(\d+)/4 wan=(\d+) halt=(\d+)/9\(fail=0x([0-9a-fA-F]+)\)",
+            s,
+        )
+        if m_spre:
+            ssr_pre_cnt += 1
+            trc = int(m_spre.group(2))
+            fmask = int(m_spre.group(7), 16)
+            if trc != 0 or fmask != 0:
+                errors.append(f"serial_ssr_pre_shutdown_incomplete(tbl_rc={trc},fail=0x{fmask:x})")
+                add_ms(lineno, "fault", "SSR_PRE_FAIL", ok=False)
+            else:
+                add_ms(lineno, "ssr", f"SSR_PRE#{ssr_pre_cnt}")
+
+        m_spost = re.search(r"ipa-v55:\s*ssr_post_shutdown:\s*sram_zero=(\d+)/4 rc=(-?\d+) q6_smem=keep", s)
+        if m_spost:
+            ssr_post_cnt += 1
+            if int(m_spost.group(1)) != 4 or int(m_spost.group(2)) != 0:
+                errors.append(f"serial_ssr_post_shutdown_failed(zero={m_spost.group(1)}/4,rc={m_spost.group(2)})")
+            else:
+                add_ms(lineno, "ssr", f"SSR_POST#{ssr_post_cnt}")
+
+        if "ipa-v55: IPA v5.5 SSR BEFORE_POWERUP ready" in s:
+            ssr_pre_boot_cnt += 1
+            add_ms(lineno, "ssr", f"SSR_PREBOOT#{ssr_pre_boot_cnt}")
+
+        if "HakiosBaseband: published " in s:
+            bb_published = True
+            add_ms(lineno, "bb", "BB_IOKIT_PUB")
+
+        m_mr = re.search(r"HakiosBaseband:\s*modem_ready=(\d+) in_reset=(\d+) bootstage=(-?\d+)", s)
+        if m_mr and int(m_mr.group(1)) == 1 and int(m_mr.group(2)) == 0:
+            bb_modem_ready = True
+            add_ms(lineno, "bb", "BB_MODEM_READY")
+
+        m_4b = re.search(r"HakiosBaseband:\s*nas_004b_tx mask=0x([0-9a-fA-F]+) port=0x[0-9a-fA-F]+->\d+:\d+ len=(\d+)", s)
+        if m_4b:
+            mask_v = int(m_4b.group(1), 16)
+            len_v = int(m_4b.group(2))
+            dsds_004b_masks.append(mask_v)
+            if mask_v not in (1, 2, 3) or len_v != 18:
+                errors.append(f"serial_dsds_004b_invalid_frame(mask=0x{mask_v:x},len={len_v})")
+                add_ms(lineno, "fault", f"DSDS_4B_BAD", ok=False)
+            else:
+                add_ms(lineno, "dsds", f"DSDS_4B(0x{mask_v:x})")
+
+        if "HakiosBaseband: drop dir=tx_4b" in s:
+            dsds_004b_drop_cnt += 1
+            errors.append(f"serial_dsds_004b_tx_dropped(line={lineno})")
+            add_ms(lineno, "fault", "DSDS_4B_DROP", ok=False)
+
+    if qmap_drop_cnt >= 8:
+        errors.append(f"serial_excessive_qmap_rx_drops(count={qmap_drop_cnt})")
+
+    if not hw_start_ok:
+        errors.append("serial_missing_ipa_hw_start_ok")
+    if data_ready_cnt < 1:
+        errors.append("serial_missing_ipa_data_ready")
+    if ssr_pre_cnt > 0 and (ssr_post_cnt < ssr_pre_cnt or data_ready_cnt < ssr_pre_cnt + 1):
+        errors.append(f"serial_ssr_recovery_incomplete(pre={ssr_pre_cnt},post={ssr_post_cnt},ready={data_ready_cnt})")
+
+    # Optional embedded sysctl cross-validation if present in COM6 capture
+    emb_bb, emb_qmi, emb_ipa = split_combined_sysctl_text(clean)
+    embedded_eval: dict[str, Any] | None = None
+    if emb_ipa is not None or emb_qmi is not None:
+        embedded_eval = evaluate_snapshot(
+            emb_qmi,
+            emb_ipa,
+            emb_bb,
+            expect_profile="any",
+            ipa_only=(emb_qmi is None),
+        )
+        if not embedded_eval["zero_pii_ok"]:
+            zero_pii_ok = False
+        for ee in embedded_eval["errors"]:
+            errors.append(f"embedded_sysctl:{ee}")
+
+    # Profile-specific assertions
+    if expect_profile == "clean-boot":
+        if len(phases_seen) < 7:
+            errors.append(f"serial_profile_clean_boot_missing_phases(seen={len(phases_seen)}/7)")
+        if ssr_pre_cnt != 0:
+            errors.append(f"serial_profile_clean_boot_unexpected_ssr(count={ssr_pre_cnt})")
+    elif expect_profile == "ssr-recovered":
+        if ssr_pre_cnt < 1 or ssr_post_cnt < 1 or ssr_pre_boot_cnt < 1 or data_ready_cnt < 2:
+            errors.append("serial_profile_ssr_recovered_not_completed")
+    elif expect_profile == "volte-dsds-boot":
+        if len(dsds_004b_masks) < 1 or dsds_004b_drop_cnt != 0:
+            errors.append("serial_profile_volte_dsds_missing_004b")
+        if qci1_fltr_cnt < 1 and pdp1_wake_cnt < 1:
+            errors.append("serial_profile_volte_dsds_no_volte_evidence")
+
+    status = "PASS" if not errors else "FAIL"
+    return {
+        "schema": SERIAL_SCHEMA,
+        "status": status,
+        "profile": expect_profile,
+        "readonly": True,
+        "lun5_touched": lun5_touched,
+        "zero_pii_ok": zero_pii_ok,
+        "hw_start_ok": hw_start_ok,
+        "gsi_irq_attached_ok": gsi_irq_attached_ok,
+        "phases_seen": phases_seen,
+        "data_ready_count": data_ready_cnt,
+        "ssr_count": ssr_pre_cnt,
+        "qci1_fltr_count": qci1_fltr_cnt,
+        "pdp1_wake_count": pdp1_wake_cnt,
+        "pdp1_wake_max_ms": pdp1_wake_max_ms,
+        "dsds_004b_masks": dsds_004b_masks,
+        "dsds_004b_drops": dsds_004b_drop_cnt,
+        "bb_published": bb_published,
+        "bb_modem_ready": bb_modem_ready,
+        "gsi_irq_storm_count": gsi_irq_storm_cnt,
+        "hw_start_fail_count": hw_start_fail_cnt,
+        "hw_err_count": hw_err_cnt,
+        "smmu_fault_count": smmu_fault_cnt,
+        "milestones": milestones,
+        "embedded_sysctl": embedded_eval,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def _render_serial_svg(milestones: list[dict[str, Any]]) -> str:
+    w, h = 760, 148
+    if not milestones:
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="No COM6 milestones">'
+            f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a"/>'
+            f'<text x="380" y="78" text-anchor="middle" fill="#94a3b8" font-size="13">'
+            f'No COM6 baseband milestones parsed</text></svg>'
+        )
+    shown = milestones[:12]
+    n = len(shown)
+    pl, pr = 46, 46
+    cw = w - pl - pr
+    cy = 74
+    lines: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="COM6 Baseband Boot Milestone Timeline">',
+        f'<rect width="{w}" height="{h}" rx="10" fill="#0f172a" stroke="#1e293b"/>',
+        f'<line x1="{pl}" y1="{cy}" x2="{w - pr}" y2="{cy}" stroke="#334155" stroke-width="2"/>',
+    ]
+    for i, m in enumerate(shown):
+        x = pl + (cw * i / max(1, n - 1)) if n > 1 else w / 2.0
+        ok = bool(m.get("ok", True))
+        col = "#34d399" if ok else "#f87171"
+        lbl = _esc(str(m.get("label", ""))[:16])
+        ln_s = _esc(f"L{m.get('line', 0)}")
+        y_txt = cy - 18 if (i % 2 == 0) else cy + 28
+        y_ln = cy - 32 if (i % 2 == 0) else cy + 42
+        if ok:
+            lines.append(f'<circle cx="{x:.1f}" cy="{cy}" r="6" fill="{col}" stroke="#020617" stroke-width="1.5"/>')
+        else:
+            lines.append(
+                f'<polygon points="{x:.1f},{cy - 7} {x + 7:.1f},{cy} {x:.1f},{cy + 7} {x - 7:.1f},{cy}" '
+                f'fill="{col}" stroke="#020617" stroke-width="1.5"/>'
+            )
+        lines.append(f'<text x="{x:.1f}" y="{y_txt}" text-anchor="middle" fill="#e2e8f0" font-size="10">{lbl}</text>')
+        lines.append(f'<text x="{x:.1f}" y="{y_ln}" text-anchor="middle" fill="#64748b" font-size="9">{ln_s}</text>')
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
 def _render_series_svg(timeline: list[dict[str, Any]]) -> str:
     w, h = 760, 220
     pl, pr, pt, pb = 54, 24, 24, 34
@@ -960,8 +1315,10 @@ def render_report_html(payload: dict[str, Any]) -> str:
     rx_mul_pct = round(100.0 * rb_mul / max(1, rb_sub), 1)
     ul_sav_pct = round(100.0 * ul_db_saved / max(1, tx_pkts), 1)
 
-    if schema == SERIES_SCHEMA:
+    if schema == SERIES_SCHEMA and "timeline" in payload:
         svg_block = _render_series_svg(payload.get("timeline", []))
+    elif schema == SERIAL_SCHEMA and "milestones" in payload:
+        svg_block = _render_serial_svg(payload.get("milestones", []))
     else:
         lat_pct = max(0.0, min(100.0, 100.0 - (p1_lat / 5.0)))
         svg_block = _render_kpi_bars_svg(
@@ -974,7 +1331,7 @@ def render_report_html(payload: dict[str, Any]) -> str:
         )
 
     extra_table_html = ""
-    if schema == SERIES_SCHEMA:
+    if schema == SERIES_SCHEMA and "timeline" in payload:
         rows = []
         for p in payload.get("timeline", []):
             rows.append(
@@ -997,7 +1354,26 @@ def render_report_html(payload: dict[str, Any]) -> str:
             + "".join(rows)
             + "</tbody></table>"
         )
-    elif payload.get("mode") == "offline-fixture":
+    elif schema == SERIAL_SCHEMA and "milestones" in payload:
+        rows = []
+        for m in payload.get("milestones", []):
+            rows.append(
+                "<tr>"
+                f"<td>L{_esc(m.get('line'))}</td>"
+                f"<td>{_esc(m.get('kind'))}</td>"
+                f"<td>{_esc(m.get('label'))}</td>"
+                f"<td>{'OK' if m.get('ok') else 'FAULT'}</td>"
+                "</tr>"
+            )
+        extra_table_html = (
+            "<h2>COM6 Baseband Boot &amp; Dataplane Milestones</h2>"
+            "<table><thead><tr>"
+            "<th>Line</th><th>Category</th><th>Event</th><th>State</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    elif isinstance(payload.get("results"), list):
         rows = []
         for r in payload.get("results", []):
             rows.append(
@@ -1119,7 +1495,7 @@ def render_report_md(payload: dict[str, Any]) -> str:
         f"- **Profile**: `{profile}`",
         f"- **Safety**: `readonly={payload.get('readonly', True)}`, `lun5_touched={payload.get('lun5_touched', False)}`, `zero_pii_ok={payload.get('zero_pii_ok', True)}`",
     ]
-    if schema == SERIES_SCHEMA:
+    if schema == SERIES_SCHEMA and "timeline" in payload:
         sm = payload.get("summary", {})
         lines.extend(
             [
@@ -1136,7 +1512,19 @@ def render_report_md(payload: dict[str, Any]) -> str:
                 f"{p['rx_pkts']} (+{p['delta_rx_pkts']}) | {p['ul_batches']} / {p['ul_db_saved']} (+{p['delta_ul_db_saved']}) | "
                 f"{p['volte_imm']} (+{p['delta_volte_imm']}) | {p['pdp1_gap_max_ms']} ms (g60={p['pdp1_gaps_gt60ms']}) |"
             )
-    elif payload.get("mode") == "offline-fixture":
+    elif schema == SERIAL_SCHEMA and "milestones" in payload:
+        lines.extend(
+            [
+                f"- **COM6 Bring-Up**: `hw_start_ok={payload.get('hw_start_ok')}`, `phases={len(payload.get('phases_seen', []))}/7`, `data_ready_count={payload.get('data_ready_count')}`, `ssr_count={payload.get('ssr_count')}`",
+                f"- **Faults / VoLTE / DSDS**: `gsi_storm={payload.get('gsi_irq_storm_count')}`, `hw_err={payload.get('hw_err_count')}`, `smmu_fault={payload.get('smmu_fault_count')}`, `dsds_4b_masks={payload.get('dsds_004b_masks')}`, `pdp1_wake_max_ms={payload.get('pdp1_wake_max_ms')}`",
+                "",
+                "| Line | Category | Milestone | State |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for m in payload.get("milestones", []):
+            lines.append(f"| L{m['line']} | {m['kind']} | {m['label']} | {'OK' if m['ok'] else 'FAULT'} |")
+    elif isinstance(payload.get("results"), list):
         lines.append(f"- **Offline Fixtures**: `{payload.get('matched')}/{payload.get('total')}` matched")
     else:
         ipa = payload.get("ipa", {})
@@ -1422,6 +1810,122 @@ SERIES_FIXTURES: dict[str, dict[str, Any]] = {
 }
 
 
+def _clean_boot_serial_lines() -> list[str]:
+    return [
+        "ipa-v55: boot_init enabled (bb_ipa=1, pdp_ip0..3 attached)",
+        "ipa-v55: hw_start phase 0.1 rpmh OK",
+        "ipa-v55: hw_start phase 0.2 smmu OK (cb=28 smr=2,3)",
+        "ipa-v55: hw_start phase 0.3 pas15 OK (loaded=36864)",
+        "ipa-v55: hw_start phase 0.4 gsi_en OK (ch=20 ev=12)",
+        "ipa-v55: hw_start phase 1 global/irq OK (gsi_irq intid=464 attached=1 rc=0)",
+        "ipa-v55: hw_start phase 2 cmd/lan chans OK",
+        "ipa-v55: hw_start phase 3 sram/tables OK (baddr=0x0 sz=0x5000)",
+        "ipa-v55: HW start OK (IPA v5.5 / GSI v5.5)",
+        "HakiosBaseband: published 18/18 services (fake_boot=0 bootstage=2 in_reset=0 mpss_probe=1 ipa_en=1)",
+        "HakiosBaseband: modem_ready=1 in_reset=0 bootstage=2 servers=14",
+        "ipa-v55: qmi rx 0x0021 RSP from 0:37 res=0 err=0 pending=0 ctrl_ep=5 def_ep=12",
+        "ipa-v55: qmi tx 0x0022 INIT_COMPLETE_IND -> 0:99 rc=0",
+        "ipa-v55: state -> DATA_READY (uc=1 ind_sent=1)",
+        "HakiosBaseband: nas_004b_tx mask=0x1 port=0x41be->0:30 len=18",
+        "mpss-m1: EFS LUN5 verify complete (zero LUN5 writes, rc=0)",
+    ]
+
+
+SERIAL_FIXTURES: dict[str, dict[str, Any]] = {
+    "serial-clean-boot": {
+        "expect_pass": True,
+        "profile": "clean-boot",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                f"hw.nx789j_bb_qmi_stats: {_base_qmi('dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)')}",
+                f"hw.nx789j_ipa_stats: {_base_ipa()}",
+            ]
+        ),
+    },
+    "serial-volte-dsds-boot": {
+        "expect_pass": True,
+        "profile": "volte-dsds-boot",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "ipa-v55: qmi tx 0x0024 FLTR_INSTALLED_NOTIF -> 0:37 (ep=2 spec=2 ex=2 rc=0)",
+                "ipa-v55: pdp1 wake #1 lat=3ms sig=1 len=80",
+                "HakiosBaseband: proxy-dad wds_5561 mux=2 sent=1",
+            ]
+        ),
+    },
+    "serial-ssr-recovered": {
+        "expect_pass": True,
+        "profile": "ssr-recovered",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "ipa-v55: ssr_pre_shutdown: fc_en=4/4 tbl_rc=0 ex=5/5 fc_dis=4/4 wan=1 halt=9/9(fail=0x0)",
+                "ipa-v55: ssr_post_shutdown: sram_zero=4/4 rc=0 q6_smem=keep err_clr(glob=0x0 gen=0x0 ipa=0x0)",
+                "ipa-v55: IPA v5.5 SSR BEFORE_POWERUP ready (smp2p_clk=0, on-demand query)",
+                "ipa-v55: qmi rx 0x0021 RSP from 0:37 res=0 err=0 pending=1 ctrl_ep=5 def_ep=12",
+                "ipa-v55: qmi tx 0x0022 INIT_COMPLETE_IND -> 0:99 rc=0",
+                "ipa-v55: state -> DATA_READY (uc=1 ind_sent=1)",
+            ]
+        ),
+    },
+    "serial-fail-hw-start": {
+        "expect_pass": False,
+        "profile": "clean-boot",
+        "log": "\n".join(
+            [
+                "ipa-v55: boot_init enabled (bb_ipa=1, pdp_ip0..3 attached)",
+                "ipa-v55: hw_start phase 0.1 rpmh OK",
+                "ipa-v55: hw_start FAIL stage=0.2_smmu rc=16 gsi_st=0x0 hw2=0x0 hw4=0x0 err=0x0",
+            ]
+        ),
+    },
+    "serial-fail-gsi-storm": {
+        "expect_pass": False,
+        "profile": "any",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "ipa-v55: gsi_irq storm guard triggered (intid=464 hard=64 spur=32 unarm=0 rec=3/3) -> permanent polling fallback",
+            ]
+        ),
+    },
+    "serial-fail-smmu-fault": {
+        "expect_pass": False,
+        "profile": "any",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "ipa-v55: hw_err poll: gsi_glob=0x1 err_log=0xcafe0001 gsi_gen=0x0 ipa_irq=0x10",
+                "ipa-v55: fault_dump(ssr_quiesce): ee0=0x0/0x0 epst(2=0x0,24=0x0) gsi(g=0x1,e=0xcafe0001) smmu(fsr=0x40000002,far=0xdead0000) flt=0/0",
+            ]
+        ),
+    },
+    "serial-fail-dsds-drop": {
+        "expect_pass": False,
+        "profile": "volte-dsds-boot",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "HakiosBaseband: drop dir=tx_4b port=0x41be->0:30 rc=-11",
+            ]
+        ),
+    },
+    "serial-fail-pii-and-lun5": {
+        "expect_pass": False,
+        "profile": "any",
+        "log": "\n".join(
+            _clean_boot_serial_lines()
+            + [
+                "HakiosBaseband: debug imsi=460011234567890",
+                "kernel: VNOP_WRITE /dev/block/sdf modemst1",
+            ]
+        ),
+    },
+}
+
+
 def run_offline_fixtures(
     name: str,
     as_json: bool,
@@ -1430,17 +1934,23 @@ def run_offline_fixtures(
 ) -> int:
     single_targets: list[str] = []
     series_targets: list[str] = []
+    serial_targets: list[str] = []
     if name == "all":
         single_targets = list(OFFLINE_FIXTURES.keys())
         series_targets = list(SERIES_FIXTURES.keys())
+        serial_targets = list(SERIAL_FIXTURES.keys())
     elif name == "single-all":
         single_targets = list(OFFLINE_FIXTURES.keys())
     elif name == "series-all":
         series_targets = list(SERIES_FIXTURES.keys())
+    elif name == "serial-all":
+        serial_targets = list(SERIAL_FIXTURES.keys())
     elif name in OFFLINE_FIXTURES:
         single_targets = [name]
     elif name in SERIES_FIXTURES:
         series_targets = [name]
+    elif name in SERIAL_FIXTURES:
+        serial_targets = [name]
     else:
         raise ValueError(f"unknown_offline_fixture({name})")
 
@@ -1472,9 +1982,30 @@ def run_offline_fixtures(
             all_ok = False
         results.append(res)
 
+    for k in serial_targets:
+        fx = SERIAL_FIXTURES[k]
+        res = evaluate_serial_log(fx["log"], expect_profile=fx["profile"])
+        matched = (res["status"] == "PASS") == bool(fx["expect_pass"])
+        res["fixture"] = k
+        res["expect_pass"] = fx["expect_pass"]
+        res["fixture_matched"] = matched
+        if not matched:
+            all_ok = False
+        results.append(res)
+
+    if name == "series-all" or (len(series_targets) > 0 and not single_targets and not serial_targets):
+        out_schema = SERIES_SCHEMA
+        out_mode = "offline-series-fixture"
+    elif name == "serial-all" or (len(serial_targets) > 0 and not single_targets and not series_targets):
+        out_schema = SERIAL_SCHEMA
+        out_mode = "offline-serial-fixture"
+    else:
+        out_schema = VERIFY_SCHEMA
+        out_mode = "offline-fixture"
+
     summary = {
-        "schema": VERIFY_SCHEMA,
-        "mode": "offline-fixture",
+        "schema": out_schema,
+        "mode": out_mode,
         "status": "PASS" if all_ok else "FAIL",
         "readonly": True,
         "lun5_touched": False,
@@ -1482,6 +2013,7 @@ def run_offline_fixtures(
         "total": len(results),
         "single_total": len(single_targets),
         "series_total": len(series_targets),
+        "serial_total": len(serial_targets),
         "matched": sum(1 for r in results if r["fixture_matched"]),
         "results": results,
     }
@@ -1597,14 +2129,19 @@ def main() -> int:
         "all",
         "single-all",
         "series-all",
+        "serial-all",
         *OFFLINE_FIXTURES.keys(),
         *SERIES_FIXTURES.keys(),
+        *SERIAL_FIXTURES.keys(),
     ]
-    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry & time-series verifier")
+    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series & COM6 serial verifier")
     ap.add_argument("--offline-fixture", choices=fixture_choices)
     ap.add_argument("--stdin", action="store_true", help="Read combined single-snapshot sysctl lines from stdin")
     ap.add_argument("--series", type=Path, help="Read multi-sample time-series file (JSON array, NDJSON, or text)")
     ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample time-series from stdin")
+    ap.add_argument("--serial-log", type=Path, help="Read-only COM6 boot/dataplane serial log replay file")
+    ap.add_argument("--serial-log-stdin", action="store_true", help="Read COM6 serial log replay from stdin")
+    ap.add_argument("--serial-profile", choices=VALID_SERIAL_PROFILES, default="any")
     ap.add_argument("--qmi-stats-file", type=Path)
     ap.add_argument("--ipa-stats-file", type=Path)
     ap.add_argument("--bb-stats-file", type=Path)
@@ -1621,6 +2158,20 @@ def main() -> int:
 
     if args.offline_fixture:
         return run_offline_fixtures(args.offline_fixture, args.json, args.report_html, args.report_md)
+
+    if args.serial_log is not None or args.serial_log_stdin:
+        raw_log = sys.stdin.read() if args.serial_log_stdin else args.serial_log.read_text(encoding="utf-8", errors="replace")
+        res = evaluate_serial_log(raw_log, expect_profile=args.serial_profile)
+        res["mode"] = "serial-log-stdin" if args.serial_log_stdin else "serial-log-file"
+        write_optional_reports(res, args.report_html, args.report_md)
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(
+                f"BASEBAND_SERIAL_VERIFY_{res['status']} phases={len(res['phases_seen'])}/7 "
+                f"ready={res['data_ready_count']} ssr={res['ssr_count']} errors={res['errors']}"
+            )
+        return 0 if res["status"] == "PASS" else 2
 
     if args.com7_series is not None:
         port = args.com7 or "COM7"
