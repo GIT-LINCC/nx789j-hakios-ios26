@@ -976,6 +976,34 @@ ocl_dpc_check_px(ocl_dpc_ctx_t *p, uint16_t *output, size_t idx, uint16_t cur,
 	}
 }
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+static inline void
+ocl_dpc_check4_neon(ocl_dpc_ctx_t *p, uint16_t *output, size_t row_off, int ix_start,
+                    uint16x4_t cur, uint16x4_t in0, uint16x4_t in1,
+                    uint16x4_t in2, uint16x4_t in3,
+                    int dark_i, int thr6_lo, float thr_6std)
+{
+	const uint16x4_t imax = vmax_u16(vmax_u16(in0, in1), vmax_u16(in2, in3));
+	const int32x4_t cs = vreinterpretq_s32_u32(vmovl_u16(cur));
+	const int32x4_t ms = vreinterpretq_s32_u32(vmovl_u16(imax));
+	const uint32x4_t hit = vorrq_u32(
+	    vcgtq_s32(cs, vdupq_n_s32(dark_i)),
+	    vcgtq_s32(vsubq_s32(cs, ms), vdupq_n_s32(thr6_lo)));
+	if (__builtin_expect(vmaxvq_u32(hit) != 0u, 0)) {
+		uint16_t c4[4], a0[4], a1[4], a2[4], a3[4];
+		vst1_u16(c4, cur);
+		vst1_u16(a0, in0);
+		vst1_u16(a1, in1);
+		vst1_u16(a2, in2);
+		vst1_u16(a3, in3);
+		for (int k = 0; k < 4; k++) {
+			ocl_dpc_check_px(p, output, row_off + (size_t)(ix_start + k * 2),
+			    c4[k], a0[k], a1[k], a2[k], a3[k], dark_i, thr6_lo, thr_6std);
+		}
+	}
+}
+#endif
+
 static void
 ocl_dpc_group_strip(int g0, int g1, void *vctx)
 {
@@ -1085,39 +1113,87 @@ ocl_dpc_group_strip(int g0, int g1, void *vctx)
 					const size_t ro0 = (size_t)(dy * 2)     * (size_t)w;
 					const size_t ro1 = (size_t)(dy * 2 + 1) * (size_t)w;
 
-					if (!diag_g) {
-						/* RGGB / BGGR: ch0,3 = R/B (cross +-2), ch1,2 = G (diag +-1) */
-						for (int dx = dx0; dx < dx1; dx++) {
-							const int ix = dx * 2;
-							ocl_dpc_check_px(p, output, ro0 + (size_t)ix, sr_0[ix],
-							    sr_0[ix - 2], sr_m2[ix], sr_0[ix + 2], sr_p2[ix],
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+					if (dx1 - dx0 == 4) {
+						const int ix = dx0 * 2;
+						const uint16x4x2_t r0    = vld2_u16(sr_0 + ix);
+						const uint16x4x2_t r1    = vld2_u16(sr_1 + ix);
+						const uint16x4x2_t r0_m2 = vld2_u16(sr_0 + ix - 2);
+						const uint16x4x2_t r0_p2 = vld2_u16(sr_0 + ix + 2);
+						const uint16x4x2_t r1_m2 = vld2_u16(sr_1 + ix - 2);
+						const uint16x4x2_t r1_p2 = vld2_u16(sr_1 + ix + 2);
+						const uint16x4x2_t rm2   = vld2_u16(sr_m2 + ix);
+						const uint16x4x2_t rm1   = vld2_u16(sr_m1 + ix);
+						const uint16x4x2_t rp2   = vld2_u16(sr_p2 + ix);
+						const uint16x4x2_t rp3   = vld2_u16(sr_p3 + ix);
+						if (!diag_g) {
+							const uint16x4x2_t rm1_p2 = vld2_u16(sr_m1 + ix + 2);
+							const uint16x4x2_t rp2_m2 = vld2_u16(sr_p2 + ix - 2);
+							ocl_dpc_check4_neon(p, output, ro0, ix, r0.val[0],
+							    r0_m2.val[0], rm2.val[0], r0_p2.val[0], rp2.val[0],
 							    dark_i[0], thr6_lo[0], thr_6std[0]);
-							ocl_dpc_check_px(p, output, ro0 + (size_t)(ix + 1), sr_0[ix + 1],
-							    sr_m1[ix], sr_m1[ix + 2], sr_1[ix + 2], sr_1[ix],
+							ocl_dpc_check4_neon(p, output, ro0, ix + 1, r0.val[1],
+							    rm1.val[0], rm1_p2.val[0], r1_p2.val[0], r1.val[0],
 							    dark_i[1], thr6_lo[1], thr_6std[1]);
-							ocl_dpc_check_px(p, output, ro1 + (size_t)ix, sr_1[ix],
-							    sr_0[ix - 1], sr_0[ix + 1], sr_p2[ix + 1], sr_p2[ix - 1],
+							ocl_dpc_check4_neon(p, output, ro1, ix, r1.val[0],
+							    r0_m2.val[1], r0.val[1], rp2.val[1], rp2_m2.val[1],
 							    dark_i[2], thr6_lo[2], thr_6std[2]);
-							ocl_dpc_check_px(p, output, ro1 + (size_t)(ix + 1), sr_1[ix + 1],
-							    sr_1[ix - 1], sr_m1[ix + 1], sr_1[ix + 3], sr_p3[ix + 1],
+							ocl_dpc_check4_neon(p, output, ro1, ix + 1, r1.val[1],
+							    r1_m2.val[1], rm1.val[1], r1_p2.val[1], rp3.val[1],
+							    dark_i[3], thr6_lo[3], thr_6std[3]);
+						} else {
+							const uint16x4x2_t rm1_m2 = vld2_u16(sr_m1 + ix - 2);
+							const uint16x4x2_t rp2_p2 = vld2_u16(sr_p2 + ix + 2);
+							ocl_dpc_check4_neon(p, output, ro0, ix, r0.val[0],
+							    rm1_m2.val[1], rm1.val[1], r1.val[1], r1_m2.val[1],
+							    dark_i[0], thr6_lo[0], thr_6std[0]);
+							ocl_dpc_check4_neon(p, output, ro0, ix + 1, r0.val[1],
+							    r0_m2.val[1], rm2.val[1], r0_p2.val[1], rp2.val[1],
+							    dark_i[1], thr6_lo[1], thr_6std[1]);
+							ocl_dpc_check4_neon(p, output, ro1, ix, r1.val[0],
+							    r1_m2.val[0], rm1.val[0], r1_p2.val[0], rp3.val[0],
+							    dark_i[2], thr6_lo[2], thr_6std[2]);
+							ocl_dpc_check4_neon(p, output, ro1, ix + 1, r1.val[1],
+							    r0.val[0], r0_p2.val[0], rp2_p2.val[0], rp2.val[0],
 							    dark_i[3], thr6_lo[3], thr_6std[3]);
 						}
-					} else {
-						/* GRBG / GBRG: ch0,3 = G (diag +-1), ch1,2 = R/B (cross +-2) */
-						for (int dx = dx0; dx < dx1; dx++) {
-							const int ix = dx * 2;
-							ocl_dpc_check_px(p, output, ro0 + (size_t)ix, sr_0[ix],
-							    sr_m1[ix - 1], sr_m1[ix + 1], sr_1[ix + 1], sr_1[ix - 1],
-							    dark_i[0], thr6_lo[0], thr_6std[0]);
-							ocl_dpc_check_px(p, output, ro0 + (size_t)(ix + 1), sr_0[ix + 1],
-							    sr_0[ix - 1], sr_m2[ix + 1], sr_0[ix + 3], sr_p2[ix + 1],
-							    dark_i[1], thr6_lo[1], thr_6std[1]);
-							ocl_dpc_check_px(p, output, ro1 + (size_t)ix, sr_1[ix],
-							    sr_1[ix - 2], sr_m1[ix], sr_1[ix + 2], sr_p3[ix],
-							    dark_i[2], thr6_lo[2], thr_6std[2]);
-							ocl_dpc_check_px(p, output, ro1 + (size_t)(ix + 1), sr_1[ix + 1],
-							    sr_0[ix], sr_0[ix + 2], sr_p2[ix + 2], sr_p2[ix],
-							    dark_i[3], thr6_lo[3], thr_6std[3]);
+					} else
+#endif
+					{
+						if (!diag_g) {
+							/* RGGB / BGGR: ch0,3 = R/B (cross +-2), ch1,2 = G (diag +-1) */
+							for (int dx = dx0; dx < dx1; dx++) {
+								const int ix = dx * 2;
+								ocl_dpc_check_px(p, output, ro0 + (size_t)ix, sr_0[ix],
+								    sr_0[ix - 2], sr_m2[ix], sr_0[ix + 2], sr_p2[ix],
+								    dark_i[0], thr6_lo[0], thr_6std[0]);
+								ocl_dpc_check_px(p, output, ro0 + (size_t)(ix + 1), sr_0[ix + 1],
+								    sr_m1[ix], sr_m1[ix + 2], sr_1[ix + 2], sr_1[ix],
+								    dark_i[1], thr6_lo[1], thr_6std[1]);
+								ocl_dpc_check_px(p, output, ro1 + (size_t)ix, sr_1[ix],
+								    sr_0[ix - 1], sr_0[ix + 1], sr_p2[ix + 1], sr_p2[ix - 1],
+								    dark_i[2], thr6_lo[2], thr_6std[2]);
+								ocl_dpc_check_px(p, output, ro1 + (size_t)(ix + 1), sr_1[ix + 1],
+								    sr_1[ix - 1], sr_m1[ix + 1], sr_1[ix + 3], sr_p3[ix + 1],
+								    dark_i[3], thr6_lo[3], thr_6std[3]);
+							}
+						} else {
+							/* GRBG / GBRG: ch0,3 = G (diag +-1), ch1,2 = R/B (cross +-2) */
+							for (int dx = dx0; dx < dx1; dx++) {
+								const int ix = dx * 2;
+								ocl_dpc_check_px(p, output, ro0 + (size_t)ix, sr_0[ix],
+								    sr_m1[ix - 1], sr_m1[ix + 1], sr_1[ix + 1], sr_1[ix - 1],
+								    dark_i[0], thr6_lo[0], thr_6std[0]);
+								ocl_dpc_check_px(p, output, ro0 + (size_t)(ix + 1), sr_0[ix + 1],
+								    sr_0[ix - 1], sr_m2[ix + 1], sr_0[ix + 3], sr_p2[ix + 1],
+								    dark_i[1], thr6_lo[1], thr_6std[1]);
+								ocl_dpc_check_px(p, output, ro1 + (size_t)ix, sr_1[ix],
+								    sr_1[ix - 2], sr_m1[ix], sr_1[ix + 2], sr_p3[ix],
+								    dark_i[2], thr6_lo[2], thr_6std[2]);
+								ocl_dpc_check_px(p, output, ro1 + (size_t)(ix + 1), sr_1[ix + 1],
+								    sr_0[ix], sr_0[ix + 2], sr_p2[ix + 2], sr_p2[ix],
+								    dark_i[3], thr6_lo[3], thr_6std[3]);
+							}
 						}
 					}
 				} else {

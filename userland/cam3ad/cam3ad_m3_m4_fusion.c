@@ -3454,7 +3454,7 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 
 #if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 	const bool neon_enabled = true;
-	const uint32_t neon_kernels = 6u;
+	const uint32_t neon_kernels = 11u;
 #else
 	const bool neon_enabled = false;
 	const uint32_t neon_kernels = 0u;

@@ -2029,6 +2029,580 @@ def gate4f_wave8_job_pool_svm_diag_json(repo: pathlib.Path, cc: str) -> None:
         print("  [PASS] Gate 4F Wave 8 Job-Pool / SVM Slab Reuse / OOM Teardown / Readonly --diag-json & --ping (ASan+LSan+UBSan)")
 
 
+GATE4G_HARNESS_C = r'''
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+static uint64_t g4g_xorshift64(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+typedef void   *(*g4g_svm_alloc_fn)(void *, uint64_t, size_t, uint32_t);
+typedef void    (*g4g_svm_free_fn)(void *, void *);
+typedef void   *(*g4g_buf_create_fn)(void *, uint64_t, size_t, void *, int32_t *);
+typedef int32_t (*g4g_mem_rel_fn)(void *);
+
+typedef struct {
+    int  *arr;
+    int   inc;
+    bool  do_nested;
+} g4g_par_ctx_t;
+
+static void g4g_par_nested_fn(int b, int e, int tid, void *vctx)
+{
+    (void)tid;
+    int *a = (int *)vctx;
+    for (int i = b; i < e; i++) a[i] += 1;
+}
+
+static void g4g_par_fn(int b, int e, int tid, void *vctx)
+{
+    (void)tid;
+    g4g_par_ctx_t *c = (g4g_par_ctx_t *)vctx;
+    for (int i = b; i < e; i++) {
+        c->arr[i] += c->inc;
+    }
+    if (c->do_nested && tid == 0) {
+        int tmp[64];
+        memset(tmp, 0, sizeof(tmp));
+        cam3ad_ocl_parallel_for_tid(64, 8, g4g_par_nested_fn, tmp);
+        for (int i = 0; i < 64; i++) assert(tmp[i] == 1);
+    }
+}
+
+typedef struct {
+    void   *ptr;
+    size_t  sz;
+    uint8_t tag;
+} g4g_slot_t;
+
+typedef struct {
+    int               tid;
+    uint64_t          seed;
+    g4g_svm_alloc_fn  salloc;
+    g4g_svm_free_fn   sfree;
+    g4g_buf_create_fn bcreate;
+    g4g_mem_rel_fn    brel;
+    uint64_t          ops_done;
+} g4g_mt_arg_t;
+
+static void *g4g_mt_worker(void *varg)
+{
+    g4g_mt_arg_t *a = (g4g_mt_arg_t *)varg;
+    uint64_t rng = a->seed;
+    g4g_slot_t svms[8];
+    g4g_slot_t bufs[4];
+    memset(svms, 0, sizeof(svms));
+    memset(bufs, 0, sizeof(bufs));
+    int n_svm = 0, n_buf = 0, depth = 0;
+    const size_t svm_sizes[6] = { 128u, 8192u, 65536u, 131072u, 262144u, 524288u };
+    const size_t buf_sizes[4] = { 256u, 16384u, 65536u, 262144u };
+    int arr[256];
+
+    for (int step = 0; step < 2500; step++) {
+        uint64_t r = g4g_xorshift64(&rng);
+        unsigned op = (unsigned)(r % 100u);
+        if (op < 10u) {
+            if (depth == 0 || (depth < 2 && ((r >> 8) & 1u))) {
+                cam3ad_ocl_job_scope_begin();
+                depth++;
+            } else {
+                cam3ad_ocl_job_scope_end();
+                depth--;
+            }
+        } else if (op < 40u && n_svm < 8) {
+            size_t sz = svm_sizes[(r >> 8) % 6u];
+            void *p = a->salloc(NULL, 0u, sz, 64u);
+            if (p != NULL) {
+                uint8_t tag = (uint8_t)((a->tid * 37 + step) & 0xff);
+                uint8_t *bp = (uint8_t *)p;
+                bp[0] = tag;
+                bp[sz - 1u] = (uint8_t)(tag ^ 0xa5u);
+                svms[n_svm].ptr = p;
+                svms[n_svm].sz  = sz;
+                svms[n_svm].tag = tag;
+                n_svm++;
+            }
+        } else if (op < 68u && n_svm > 0) {
+            int idx = (int)((r >> 8) % (uint64_t)n_svm);
+            uint8_t *bp = (uint8_t *)svms[idx].ptr;
+            assert(bp[0] == svms[idx].tag);
+            assert(bp[svms[idx].sz - 1u] == (uint8_t)(svms[idx].tag ^ 0xa5u));
+            a->sfree(NULL, svms[idx].ptr);
+            svms[idx] = svms[n_svm - 1];
+            n_svm--;
+        } else if (op < 78u && n_buf < 4) {
+            size_t sz = buf_sizes[(r >> 8) % 4u];
+            int32_t err = 0;
+            void *m = a->bcreate(NULL, 0u, sz, NULL, &err);
+            if (m != NULL) {
+                assert(err == CAM3AD_CL_SUCCESS);
+                bufs[n_buf].ptr = m;
+                bufs[n_buf].sz  = sz;
+                n_buf++;
+            }
+        } else if (op < 88u && n_buf > 0) {
+            int idx = (int)((r >> 8) % (uint64_t)n_buf);
+            assert(a->brel(bufs[idx].ptr) == CAM3AD_CL_SUCCESS);
+            bufs[idx] = bufs[n_buf - 1];
+            n_buf--;
+        } else if (op < 96u) {
+            int cnt = 32 + (int)((r >> 8) % 225u);
+            memset(arr, 0, (size_t)cnt * sizeof(int));
+            g4g_par_ctx_t pctx = { arr, 3, (step % 32) == 0 };
+            cam3ad_ocl_parallel_for_tid(cnt, 16, g4g_par_fn, &pctx);
+            for (int i = 0; i < cnt; i++) assert(arr[i] == 3);
+        } else {
+            size_t lim = ((r >> 8) & 1u) ? (4u * 1024u * 1024u) : (16u * 1024u * 1024u);
+            cam3ad_stock_opencl_set_mem_limit(lim);
+        }
+        a->ops_done++;
+    }
+
+    for (int i = 0; i < n_svm; i++) a->sfree(NULL, svms[i].ptr);
+    for (int i = 0; i < n_buf; i++) assert(a->brel(bufs[i].ptr) == CAM3AD_CL_SUCCESS);
+    while (depth > 0) {
+        cam3ad_ocl_job_scope_end();
+        depth--;
+    }
+    return NULL;
+}
+
+static uint32_t g4g_mock_rss_kb(void *u)
+{
+    (void)u;
+    return 48000u; /* Nominal 48 MiB baseline so 8F MFNR exercises full uncapped burst */
+}
+
+int main(void)
+{
+    g4g_svm_alloc_fn  salloc  = (g4g_svm_alloc_fn)cam3ad_stock_opencl_lookup_sym("clSVMAlloc");
+    g4g_svm_free_fn   sfree   = (g4g_svm_free_fn)cam3ad_stock_opencl_lookup_sym("clSVMFree");
+    g4g_buf_create_fn bcreate = (g4g_buf_create_fn)cam3ad_stock_opencl_lookup_sym("clCreateBuffer");
+    g4g_mem_rel_fn    brel    = (g4g_mem_rel_fn)cam3ad_stock_opencl_lookup_sym("clReleaseMemObject");
+    assert(salloc && sfree && bcreate && brel);
+
+    const int max_w = cam3ad_ocl_get_max_workers();
+    const uint32_t expected_helpers = (max_w >= 2) ? (uint32_t)(max_w - 1) : 0u;
+
+    /* ---- Part A1: 50,000-step deterministic xorshift64 job-pool / OOM / SVM-cache fuzz ---- */
+    cam3ad_stock_opencl_set_mem_limit(0u);
+    cam3ad_stock_opencl_reset_stats();
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+
+    uint64_t rng = 0x58A9C3F19B2D4E71ULL;
+    g4g_slot_t svms[48];
+    g4g_slot_t bufs[24];
+    memset(svms, 0, sizeof(svms));
+    memset(bufs, 0, sizeof(bufs));
+    int n_svm = 0, n_buf = 0, scope_depth = 0;
+    uint64_t tracked_svm = 0ULL, tracked_buf = 0ULL;
+    size_t cur_limit = 0u;
+    uint64_t n_scope_cycles = 0ULL, n_svm_ok = 0ULL, n_svm_oom = 0ULL;
+    uint64_t n_buf_ok = 0ULL, n_buf_oom = 0ULL, n_par_runs = 0ULL, n_lim_chg = 0ULL;
+
+    const size_t svm_sizes[8] = {
+        64u, 4096u, 65536u, 131072u, 262144u, 524288u, 1048576u, 2097152u
+    };
+    const size_t buf_sizes[5] = { 256u, 8192u, 65536u, 262144u, 1048576u };
+    const size_t lim_choices[7] = {
+        0u, 65536u, 524288u, 1048576u, 2097152u, 4194304u, 8388608u
+    };
+    int par_arr[1024];
+
+    for (int step = 0; step < 50000; step++) {
+        uint64_t r = g4g_xorshift64(&rng);
+        unsigned op = (unsigned)(r % 100u);
+
+        if (op < 6u) {
+            /* Nested scope depth 0..4; throttle 0<->1 pthread spawn/join churn to ~1% of steps */
+            bool want_up = (scope_depth == 0) ? (((r >> 8) % 4u) == 0u)
+                         : (scope_depth >= 4) ? false
+                         : (((r >> 8) & 1u) != 0u);
+            if (want_up) {
+                cam3ad_ocl_job_scope_begin();
+                scope_depth++;
+            } else if (scope_depth > 0) {
+                if (scope_depth > 1 || ((r >> 10) % 4u) == 0u) {
+                    cam3ad_ocl_job_scope_end();
+                    scope_depth--;
+                    if (scope_depth == 0) n_scope_cycles++;
+                }
+            }
+        } else if (op < 35u) {
+            if (n_svm < 48) {
+                size_t sz = svm_sizes[(r >> 8) % 8u];
+                uint32_t align = ((r >> 12) & 1u) ? 64u : 256u;
+                void *p = salloc(NULL, 0u, sz, align);
+                if (p != NULL) {
+                    assert(((uintptr_t)p & (uintptr_t)(align - 1u)) == 0u);
+                    uint8_t tag = (uint8_t)((step ^ (int)(r >> 16)) & 0xff);
+                    uint8_t *bp = (uint8_t *)p;
+                    bp[0] = tag;
+                    bp[sz - 1u] = (uint8_t)(tag ^ 0x5au);
+                    svms[n_svm].ptr = p;
+                    svms[n_svm].sz  = sz;
+                    svms[n_svm].tag = tag;
+                    n_svm++;
+                    tracked_svm += (uint64_t)sz;
+                    n_svm_ok++;
+                    if (cur_limit > 0u) {
+                        assert(tracked_svm + tracked_buf <= (uint64_t)cur_limit);
+                        assert(tracked_svm + tracked_buf + cam3ad_ocl_svm_cache_bytes() <= (uint64_t)cur_limit);
+                    }
+                } else {
+                    assert(cur_limit > 0u && (tracked_svm + tracked_buf + (uint64_t)sz > (uint64_t)cur_limit));
+                    n_svm_oom++;
+                }
+            }
+        } else if (op < 64u) {
+            if (n_svm > 0) {
+                int idx = (int)((r >> 8) % (uint64_t)n_svm);
+                uint8_t *bp = (uint8_t *)svms[idx].ptr;
+                assert(bp[0] == svms[idx].tag);
+                assert(bp[svms[idx].sz - 1u] == (uint8_t)(svms[idx].tag ^ 0x5au));
+                sfree(NULL, svms[idx].ptr);
+                tracked_svm -= (uint64_t)svms[idx].sz;
+                svms[idx] = svms[n_svm - 1];
+                n_svm--;
+            }
+        } else if (op < 76u) {
+            if (n_buf < 24) {
+                size_t sz = buf_sizes[(r >> 8) % 5u];
+                int32_t err = 0;
+                void *m = bcreate(NULL, 0u, sz, NULL, &err);
+                if (m != NULL) {
+                    assert(err == CAM3AD_CL_SUCCESS);
+                    bufs[n_buf].ptr = m;
+                    bufs[n_buf].sz  = sz;
+                    n_buf++;
+                    tracked_buf += (uint64_t)sz;
+                    n_buf_ok++;
+                    if (cur_limit > 0u) {
+                        assert(tracked_svm + tracked_buf <= (uint64_t)cur_limit);
+                        assert(tracked_svm + tracked_buf + cam3ad_ocl_svm_cache_bytes() <= (uint64_t)cur_limit);
+                    }
+                } else {
+                    assert(err == CAM3AD_CL_OUT_OF_HOST_MEMORY);
+                    assert(cur_limit > 0u && (tracked_svm + tracked_buf + (uint64_t)sz > (uint64_t)cur_limit));
+                    n_buf_oom++;
+                }
+            }
+        } else if (op < 88u) {
+            if (n_buf > 0) {
+                int idx = (int)((r >> 8) % (uint64_t)n_buf);
+                assert(brel(bufs[idx].ptr) == CAM3AD_CL_SUCCESS);
+                tracked_buf -= (uint64_t)bufs[idx].sz;
+                bufs[idx] = bufs[n_buf - 1];
+                n_buf--;
+            }
+        } else if (op < 94u) {
+            cur_limit = lim_choices[(r >> 8) % 7u];
+            cam3ad_stock_opencl_set_mem_limit(cur_limit);
+            n_lim_chg++;
+            if (cur_limit > 0u) {
+                uint64_t live = tracked_svm + tracked_buf;
+                uint64_t cb = cam3ad_ocl_svm_cache_bytes();
+                if (live >= (uint64_t)cur_limit) {
+                    assert(cb == 0ULL);
+                } else {
+                    assert(live + cb <= (uint64_t)cur_limit);
+                }
+            }
+        } else {
+            int cnt = 1 + (int)((r >> 8) % 1024u);
+            int min_w = 1 + (int)((r >> 18) % 64u);
+            memset(par_arr, 0, (size_t)cnt * sizeof(int));
+            g4g_par_ctx_t pctx = { par_arr, 7, (n_par_runs % 8u) == 0u };
+            cam3ad_ocl_parallel_for_tid(cnt, min_w, g4g_par_fn, &pctx);
+            for (int i = 0; i < cnt; i++) assert(par_arr[i] == 7);
+            n_par_runs++;
+        }
+
+        if ((step % 100) == 0 || scope_depth == 0) {
+            assert(cam3ad_ocl_job_pool_active_workers() == (scope_depth > 0 ? expected_helpers : 0u));
+            if (scope_depth == 0) {
+                assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+            }
+            cam3ad_stock_opencl_stats_t st;
+            cam3ad_stock_opencl_get_stats(&st);
+            assert(st.svm_live_bytes == tracked_svm);
+            assert(st.buf_live_bytes == tracked_buf);
+        }
+    }
+
+    for (int i = 0; i < n_svm; i++) {
+        uint8_t *bp = (uint8_t *)svms[i].ptr;
+        assert(bp[0] == svms[i].tag);
+        assert(bp[svms[i].sz - 1u] == (uint8_t)(svms[i].tag ^ 0x5au));
+        sfree(NULL, svms[i].ptr);
+    }
+    for (int i = 0; i < n_buf; i++) assert(brel(bufs[i].ptr) == CAM3AD_CL_SUCCESS);
+    while (scope_depth > 0) {
+        cam3ad_ocl_job_scope_end();
+        scope_depth--;
+    }
+    cam3ad_stock_opencl_set_mem_limit(0u);
+
+    cam3ad_stock_opencl_stats_t st;
+    cam3ad_stock_opencl_get_stats(&st);
+    assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(n_svm_ok > 5000ULL && n_svm_oom > 100ULL && n_buf_ok > 1000ULL && n_par_runs > 1000ULL);
+
+    /* ---- Part A2: 4-thread concurrent scope / parallel_for / SVM / OOM-limit stress ---- */
+    pthread_t th[4];
+    g4g_mt_arg_t mt[4];
+    for (int t = 0; t < 4; t++) {
+        mt[t].tid      = t;
+        mt[t].seed     = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)(t + 1) * 0xBF58476D1CE4E5B9ULL);
+        mt[t].salloc   = salloc;
+        mt[t].sfree    = sfree;
+        mt[t].bcreate  = bcreate;
+        mt[t].brel     = brel;
+        mt[t].ops_done = 0ULL;
+        assert(pthread_create(&th[t], NULL, g4g_mt_worker, &mt[t]) == 0);
+    }
+    uint64_t mt_total = 0ULL;
+    for (int t = 0; t < 4; t++) {
+        assert(pthread_join(th[t], NULL) == 0);
+        assert(mt[t].ops_done == 2500ULL);
+        mt_total += mt[t].ops_done;
+    }
+    cam3ad_stock_opencl_set_mem_limit(0u);
+    cam3ad_stock_opencl_get_stats(&st);
+    assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+
+    /* ---- Part B: 12-Shot Alternating Burst Residency Steady-State Regression ---- */
+    const uint32_t W = 256u, H = 192u;
+    const uint32_t stride = (W * 5u) / 4u;
+    const uint32_t slot_bytes = stride * H;
+    const size_t shm_bytes = (size_t)slot_bytes * 8u;
+    uint8_t *mf_shm = (uint8_t *)calloc(1u, shm_bytes);
+    uint16_t *tmp_u16 = (uint16_t *)malloc((size_t)W * (size_t)H * sizeof(uint16_t));
+    uint8_t *out_raw10 = (uint8_t *)malloc((size_t)slot_bytes);
+    uint8_t *ref_raw10[4] = { NULL, NULL, NULL, NULL };
+    assert(mf_shm && tmp_u16 && out_raw10);
+    for (int k = 0; k < 4; k++) {
+        ref_raw10[k] = (uint8_t *)malloc((size_t)slot_bytes);
+        assert(ref_raw10[k] != NULL);
+    }
+
+    /* Populate 8 deterministic packed RAW10 frames (slots 0..5 normal w/ highlight clip, slots 6..7 short -2EV) */
+    for (uint32_t f = 0u; f < 8u; f++) {
+        const bool is_short = (f >= 6u);
+        uint64_t frng = 0x123456789ABCDEF0ULL + (uint64_t)f * 0x10001u;
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                int base = 180 + (int)((x * 3u + y * 2u) & 255u);
+                if (x >= 96u && x < 160u && y >= 64u && y < 128u) base = 1020; /* bright highlight patch */
+                int v = is_short ? (64 + (base - 64) / 4) : base;
+                int n = (int)(g4g_xorshift64(&frng) % 15u) - 7;
+                v += n;
+                if (v < 64) v = 64;
+                if (v > 1023) v = 1023;
+                tmp_u16[(size_t)y * (size_t)W + (size_t)x] = (uint16_t)v;
+            }
+        }
+        assert(cam3ad_m3_pack_mipi_raw10(tmp_u16, W, H, stride, mf_shm + (size_t)f * (size_t)slot_bytes) == 0);
+    }
+    free(tmp_u16);
+
+    cam3ad_m3_m4_fusion_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.get_rss_kb = g4g_mock_rss_kb;
+
+    uint32_t rss_after[12];
+    uint32_t ref_bytes[4] = { 0u, 0u, 0u, 0u };
+    char jbuf[4096];
+    for (int shot = 0; shot < 12; shot++) {
+        cam3ad_m3_mf_req_t req;
+        memset(&req, 0, sizeof(req));
+        req.frame_id = (uint64_t)(shot + 1);
+        req.camera_id = 0u;
+        req.width = W;
+        req.height = H;
+        req.stride = stride;
+        req.bayer = 0u;
+        req.black_level = 64u;
+        req.white_level = 1023u;
+        req.total_shm_bytes = (uint32_t)shm_bytes;
+        req.flags = CAM3AD_M3_MF_F_SKIP_M4_ISP | CAM3AD_M3_MF_F_OCL_KERNEL_ONLY;
+        req.wb_r = 1.85f; req.wb_g = 1.0f; req.wb_b = 1.55f;
+        req.hdr_gain = 4.0f;
+        req.adrc_gain = 1.6f;
+
+        const int kind = shot % 4;
+        if (kind == 0) {
+            req.route = CAM3AD_M3_ROUTE_STAGE2_MFNR;
+            req.flags |= CAM3AD_M3_MF_F_NIGHT_MODE;
+            req.num_normal = 8u;
+            req.num_short  = 0u;
+            for (uint32_t i = 0u; i < 8u; i++) {
+                req.slots[i].shm_offset  = (i < 6u ? i : (i - 6u)) * slot_bytes;
+                req.slots[i].byte_length = slot_bytes;
+                req.slots[i].sensor_gain = 16.0f;
+                req.slots[i].digital_gain = 1.0f;
+                req.slots[i].iso = 3200;
+                req.slots[i].is_short = 0u;
+            }
+        } else if (kind == 1) {
+            req.route = CAM3AD_M3_ROUTE_STAGE3_DGHDR;
+            req.num_normal = 3u;
+            req.num_short  = 2u;
+            for (uint32_t i = 0u; i < 3u; i++) {
+                req.slots[i].shm_offset  = i * slot_bytes;
+                req.slots[i].byte_length = slot_bytes;
+                req.slots[i].sensor_gain = 4.0f;
+                req.slots[i].digital_gain = 1.0f;
+                req.slots[i].iso = 800;
+                req.slots[i].is_short = 0u;
+            }
+            for (uint32_t i = 0u; i < 2u; i++) {
+                req.slots[3u + i].shm_offset  = (6u + i) * slot_bytes;
+                req.slots[3u + i].byte_length = slot_bytes;
+                req.slots[3u + i].sensor_gain = 1.0f;
+                req.slots[3u + i].digital_gain = 1.0f;
+                req.slots[3u + i].iso = 200;
+                req.slots[3u + i].is_short = 1u;
+            }
+        } else if (kind == 2) {
+            req.route = CAM3AD_M3_ROUTE_STAGE2_MFNR;
+            req.num_normal = 5u;
+            req.num_short  = 0u;
+            for (uint32_t i = 0u; i < 5u; i++) {
+                req.slots[i].shm_offset  = i * slot_bytes;
+                req.slots[i].byte_length = slot_bytes;
+                req.slots[i].sensor_gain = 4.0f;
+                req.slots[i].digital_gain = 1.0f;
+                req.slots[i].iso = 800;
+                req.slots[i].is_short = 0u;
+            }
+        } else {
+            req.route = CAM3AD_M3_ROUTE_STAGE3_HDR;
+            req.num_normal = 1u;
+            req.num_short  = 1u;
+            req.slots[0].shm_offset  = 0u;
+            req.slots[0].byte_length = slot_bytes;
+            req.slots[0].sensor_gain = 2.0f;
+            req.slots[0].digital_gain = 1.0f;
+            req.slots[0].iso = 400;
+            req.slots[0].is_short = 0u;
+            req.slots[1].shm_offset  = 6u * slot_bytes;
+            req.slots[1].byte_length = slot_bytes;
+            req.slots[1].sensor_gain = 1.0f;
+            req.slots[1].digital_gain = 1.0f;
+            req.slots[1].iso = 100;
+            req.slots[1].is_short = 1u;
+        }
+
+        memset(out_raw10, 0xCC, (size_t)slot_bytes);
+        cam3ad_m3_mf_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        int rc = cam3ad_m3_m4_execute_multiframe(&ops, &req, mf_shm, shm_bytes,
+                                                 out_raw10, slot_bytes, &resp);
+        assert(rc == 0 && resp.status == 0);
+        assert((resp.resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0u);
+        assert((resp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u);
+        assert(resp.out_bytes == slot_bytes && resp.ocl_dispatches > 0u);
+        assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+        assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+        cam3ad_stock_opencl_get_stats(&st);
+        assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+
+        /* Verify readonly --diag-json telemetry parity after every shot */
+        cam3ad_m3_diag_snapshot_t dsnap;
+        memset(&dsnap, 0, sizeof(dsnap));
+        dsnap.lib_dir = "/private/var/hakios/cam3a";
+        dsnap.ipc_sock = "/private/var/tmp/cam3ad.sock";
+        dsnap.m3_ready = true;
+        dsnap.m4_ready = true;
+        dsnap.daemon_status = -1;
+        assert(cam3ad_m3_format_diag_json(&dsnap, jbuf, sizeof(jbuf)) > 0);
+        assert(strstr(jbuf, "\"resident_threads\": 0") != NULL);
+        assert(strstr(jbuf, "\"svm_cache_bytes\": 0") != NULL);
+
+        /* Verify 0-byte cross-shot recycled-slab contamination across Cycles 1..3 */
+        if (shot < 4) {
+            memcpy(ref_raw10[kind], out_raw10, (size_t)slot_bytes);
+            ref_bytes[kind] = resp.out_bytes;
+        } else {
+            assert(resp.out_bytes == ref_bytes[kind]);
+            assert(memcmp(out_raw10, ref_raw10[kind], (size_t)slot_bytes) == 0);
+        }
+        rss_after[shot] = cam3ad_m3_get_rss_kb();
+    }
+
+    /* Steady-state RSS must plateau across cycles (no unbounded growth between Cycle 1 and Cycle 3) */
+    assert(rss_after[11] <= rss_after[3] + 32768u);
+
+    for (int k = 0; k < 4; k++) free(ref_raw10[k]);
+    free(out_raw10);
+    free(mf_shm);
+
+    printf("GATE4G_WAVE9_50K_FUZZ_BURST_PASS steps=50000 mt_ops=%llu scope_cycles=%llu "
+           "svm_ok=%llu svm_oom=%llu buf_ok=%llu buf_oom=%llu par_runs=%llu lim_chg=%llu "
+           "shots=12 rss_c1_kb=%u rss_c3_kb=%u\n",
+           (unsigned long long)mt_total, (unsigned long long)n_scope_cycles,
+           (unsigned long long)n_svm_ok, (unsigned long long)n_svm_oom,
+           (unsigned long long)n_buf_ok, (unsigned long long)n_buf_oom,
+           (unsigned long long)n_par_runs, (unsigned long long)n_lim_chg,
+           rss_after[3], rss_after[11]);
+    return 0;
+}
+'''
+
+
+def gate4g_wave9_50k_fuzz_and_burst_steadystate(repo: pathlib.Path, cc: str) -> None:
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+    bsd_inc = repo / "patches/xnu-12377/added/bsd"
+
+    with tempfile.TemporaryDirectory(prefix="m3f_g4g_") as td:
+        tdp = pathlib.Path(td)
+        src = tdp / "g4g.c"
+        exe = tdp / "g4g_asan"
+        src.write_text(GATE4G_HARNESS_C, encoding="utf-8", newline="\n")
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+            str(src),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+            "-lm", "-lz", "-lpthread", "-o", str(exe),
+        ], check=True)
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
+        res = subprocess.run([str(exe)], env=env, check=True, capture_output=True, text=True)
+        assert "GATE4G_WAVE9_50K_FUZZ_BURST_PASS" in res.stdout, res.stdout + res.stderr
+        line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4G_WAVE9_50K_FUZZ_BURST_PASS" in ln][0]
+        print(f"  [PASS] Gate 4G Wave 9 50k Concurrent Job-Pool/OOM/SVM Fuzz + 12-Shot Burst Steady-State (ASan+LSan+UBSan): {line}")
+
+
 def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
     xnu_clang = pathlib.Path("/root/hakios-nx789j/host-bin/xnu-clang")
     ios_sdk = pathlib.Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
@@ -2116,6 +2690,11 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                 ("ocl_cal_alt_mean_down_strip",    "ocl_alt_patch_to_u16x4", [r"\buadd[lw]\b"]),
                 ("ocl_temporal_tile_fusion_strip", None,                     [r"\bmla\b[^\n]*\.4s"]),
                 ("ocl_max_gray_strip",             None,                     [r"\bld2\b", r"\bfcvtnu\b[^\n]*\.4s"]),
+                ("ocl_raw_to_wb_strip",            None,                     [r"\bld2\b", r"\bfcvtnu\b[^\n]*\.4s", r"\bst2\b"]),
+                ("ocl_hdr_merge_strip",            None,                     [r"\bld2\b", r"\bfmul\b[^\n]*\.4s", r"\bst2\b"]),
+                ("ocl_tm_pre_strip",               None,                     [r"\bld2\b", r"\bfdiv\b[^\n]*\.4s", r"\bfmax(?:nm)?\b[^\n]*\.4s"]),
+                ("ocl_gen_merge_strip",            None,                     [r"\bfcvtnu\b[^\n]*\.4s", r"\bst4\b"]),
+                ("ocl_dpc_group_strip",            "ocl_dpc_check4_neon",    [r"\bld2\b", r"\bumax\b[^\n]*\.4h", r"\bumaxv\b"]),
             ]:
                 m = re.search(rf"(?:<)?_{re.escape(fn_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_ocl, re.S)
                 assert m is not None, f"Missing ARM64 symbol _{fn_tok}"
@@ -2126,8 +2705,10 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                         body += "\n" + m2.group(1)
                 for pat in pats:
                     assert re.search(pat, body), f"Expected NEON instruction {pat} in _{fn_tok}!"
-            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 6/6 kernels verified "
-                  "(tbl/ushll, umin/shrn, fsqrt.4s/fdiv.4s/bsl, uaddl/w, mla.4s, ld2/fcvtnu.4s) + scalar fallback -Werror OK")
+            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 11/11 kernels verified "
+                  "(tbl/ushll, umin/shrn, fsqrt.4s/fdiv.4s/bsl, uaddl/w, mla.4s, ld2/fcvtnu.4s, "
+                  "raw_to_wb ld2/st2, hdr_merge ld2/fmul.4s/st2, tm_pre ld2/fdiv.4s/fmax.4s, "
+                  "gen_merge fcvtnu.4s/st4, dpc ld2/umax.4h/umaxv) + scalar fallback -Werror OK")
 
 
 def main() -> int:
@@ -2144,6 +2725,7 @@ def main() -> int:
     gate2_3_4_host_asan(repo, cc, cxx, args.real_raw_dir)
     gate4e_scalar_vs_vector_bitexact(repo, cc, args.real_raw_dir)
     gate4f_wave8_job_pool_svm_diag_json(repo, cc)
+    gate4g_wave9_50k_fuzz_and_burst_steadystate(repo, cc)
     gate5_cross_compile_dual_arch(repo)
     print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
     return 0

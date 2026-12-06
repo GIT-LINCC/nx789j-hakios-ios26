@@ -877,6 +877,69 @@ ocl_gen_merge_strip(int y0, int y1, void *vctx)
 	const float k2 = p->gain2 * REC_MAX_F;
 	const float rec_mask_max = 0.003921568627451f;
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_k0    = vdupq_n_f32(k0);
+	const float32x4_t v_ki    = vdupq_n_f32(ki);
+	const float32x4_t v_k1    = vdupq_n_f32(k1);
+	const float32x4_t v_k2    = vdupq_n_f32(k2);
+	const float32x4_t v_rmask = vdupq_n_f32(rec_mask_max);
+	const float32x4_t v_one   = vdupq_n_f32(1.0f);
+	const float32x4_t v_z     = vdupq_n_f32(0.0f);
+	const float32x4_t v_65535 = vdupq_n_f32(65535.0f);
+
+	for (int iy = y0; iy < y1; iy++) {
+		const int row = iy * width;
+		int ix = 0;
+		for (; ix + 4 <= lim_x; ix += 4) {
+			const int pos = row + ix;
+			const float32x4_t vd = vld1q_f32(in + pos);
+			float a0[4], ai[4], a1[4], a2[4];
+			vst1q_f32(a0, vmulq_f32(vd, v_k0));
+			vst1q_f32(ai, vmulq_f32(vd, v_ki));
+			vst1q_f32(a1, vmulq_f32(vd, v_k1));
+			vst1q_f32(a2, vmulq_f32(vd, v_k2));
+			float b0[4], bi[4], b1[4], b2[4];
+			for (int k = 0; k < 4; k++) {
+				b0[k] = ocl_fast_gamma_pow(a0[k]);
+				bi[k] = ocl_fast_gamma_pow(ai[k]);
+				b1[k] = ocl_fast_gamma_pow(a1[k]);
+				b2[k] = ocl_fast_gamma_pow(a2[k]);
+			}
+			const float32x4_t g0 = vmulq_f32(vld1q_f32(b0), v_65535);
+			const float32x4_t gi = vmulq_f32(vld1q_f32(bi), v_65535);
+			const float32x4_t g1 = vmulq_f32(vld1q_f32(b1), v_65535);
+			const float32x4_t g2 = vmulq_f32(vld1q_f32(b2), v_65535);
+			vst1q_f32(in + pos, g0);
+
+			const uint32_t m4[4] = { mask[pos], mask[pos + 1], mask[pos + 2], mask[pos + 3] };
+			const float32x4_t vw = vmulq_f32(vcvtq_f32_u32(vld1q_u32(m4)), v_rmask);
+			const float32x4_t g0_blend = vaddq_f32(vmulq_f32(g0, vw), vmulq_f32(g1, vsubq_f32(v_one, vw)));
+
+			uint16x4x4_t ov;
+			ov.val[0] = vmovn_u32(vcvtnq_u32_f32(vminq_f32(vmaxq_f32(g0_blend, v_z), v_65535)));
+			ov.val[1] = vmovn_u32(vcvtnq_u32_f32(vminq_f32(vmaxq_f32(gi,       v_z), v_65535)));
+			ov.val[2] = vmovn_u32(vcvtnq_u32_f32(vminq_f32(vmaxq_f32(g1,       v_z), v_65535)));
+			ov.val[3] = vmovn_u32(vcvtnq_u32_f32(vminq_f32(vmaxq_f32(g2,       v_z), v_65535)));
+			vst4_u16(out + (size_t)pos * 4u, ov);
+		}
+		for (; ix < lim_x; ix++) {
+			const int pos = row + ix;
+			const float data = in[pos];
+			const float w = (float)mask[pos] * rec_mask_max;
+			const float g0 = ocl_fast_gamma_pow(data * k0) * 65535.0f;
+			const float gi = ocl_fast_gamma_pow(data * ki) * 65535.0f;
+			const float g1 = ocl_fast_gamma_pow(data * k1) * 65535.0f;
+			const float g2 = ocl_fast_gamma_pow(data * k2) * 65535.0f;
+			in[pos] = g0;
+			const float g0_blend = g0 * w + g1 * (1.0f - w);
+			uint16_t *dst = out + (size_t)pos * 4u;
+			dst[0] = ocl_convert_ushort_sat_rte(g0_blend);
+			dst[1] = ocl_convert_ushort_sat_rte(gi);
+			dst[2] = ocl_convert_ushort_sat_rte(g1);
+			dst[3] = ocl_convert_ushort_sat_rte(g2);
+		}
+	}
+#else
 	for (int iy = y0; iy < y1; iy++) {
 		const int row = iy * width;
 		for (int ix = 0; ix < lim_x; ix++) {
@@ -896,6 +959,7 @@ ocl_gen_merge_strip(int y0, int y1, void *vctx)
 			dst[3] = ocl_convert_ushort_sat_rte(g2);
 		}
 	}
+#endif
 }
 
 void
@@ -1060,9 +1124,115 @@ ocl_hdr_merge_strip(int y0, int y1, void *vctx)
 	const float hdr_gain = p->hdr_gain, out_bl = p->out_bl, out_wl = p->out_wl, factor = p->factor;
 	const float inv_hdr = 1.0f / hdr_gain;
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_bl     = vdupq_n_f32(out_bl);
+	const float32x4_t v_wl     = vdupq_n_f32(out_wl);
+	const float32x4_t v_invh   = vdupq_n_f32(inv_hdr);
+	const float32x4_t v_fac    = vdupq_n_f32(factor);
+	const float32x4_t v_65535  = vdupq_n_f32(65535.0f);
+	const float32x4_t v_one    = vdupq_n_f32(1.0f);
+	const float32x4_t v_inv255 = vdupq_n_f32(1.0f / 255.0f);
+	const float32x4_t v_wb0    = vdupq_n_f32(wb[0]);
+	const float32x4_t v_wb1    = vdupq_n_f32(wb[1]);
+	const float32x4_t v_wb2    = vdupq_n_f32(wb[2]);
+	const float32x4_t v_wb3    = vdupq_n_f32(wb[3]);
+	const float wl93           = out_wl * 0.93f;
+#endif
+
 	for (int dy = y0; dy < y1; dy++) {
 		const uint8_t *wrow = weight0 + (size_t)dy * (size_t)(width / 2);
-		for (int dx = 0; dx < lim_x; dx++) {
+		int dx = 0;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+		const uint16_t *nr0 = normal        + (size_t)(dy * 2)     * (size_t)width;
+		const uint16_t *nr1 = normal        + (size_t)(dy * 2 + 1) * (size_t)width;
+		const uint16_t *ur0 = under_aligned + (size_t)(dy * 2)     * (size_t)width;
+		const uint16_t *ur1 = under_aligned + (size_t)(dy * 2 + 1) * (size_t)width;
+		float          *or0 = output        + (size_t)(dy * 2)     * (size_t)width;
+		float          *or1 = output        + (size_t)(dy * 2 + 1) * (size_t)width;
+
+		for (; dx + 4 <= lim_x; ) {
+			const uint8_t w0b = wrow[dx], w1b = wrow[dx + 1], w2b = wrow[dx + 2], w3b = wrow[dx + 3];
+			if (w0b == 255u && w1b == 255u && w2b == 255u && w3b == 255u) {
+				const uint16x4x2_t n0 = vld2_u16(nr0 + dx * 2);
+				const uint16x4x2_t n1 = vld2_u16(nr1 + dx * 2);
+				const uint16x4_t qmax = vmax_u16(vmax_u16(n0.val[0], n0.val[1]),
+				                                 vmax_u16(n1.val[0], n1.val[1]));
+				if ((float)vmaxv_u16(qmax) < wl93) {
+					float32x4x2_t o0, o1;
+					o0.val[0] = vaddq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n0.val[0])), v_bl), v_invh), v_bl);
+					o0.val[1] = vaddq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n0.val[1])), v_bl), v_invh), v_bl);
+					o1.val[0] = vaddq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n1.val[0])), v_bl), v_invh), v_bl);
+					o1.val[1] = vaddq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n1.val[1])), v_bl), v_invh), v_bl);
+					vst2q_f32(or0 + dx * 2, o0);
+					vst2q_f32(or1 + dx * 2, o1);
+					dx += 4;
+					continue;
+				}
+			} else if (w0b < 255u && w1b < 255u && w2b < 255u && w3b < 255u) {
+				const uint32_t wu[4] = { w0b, w1b, w2b, w3b };
+				const float32x4_t vw   = vmulq_f32(vcvtq_f32_u32(vld1q_u32(wu)), v_inv255);
+				const float32x4_t v1mw = vsubq_f32(v_one, vw);
+				const uint16x4x2_t n0  = vld2_u16(nr0 + dx * 2);
+				const uint16x4x2_t n1  = vld2_u16(nr1 + dx * 2);
+				const uint16x4x2_t u0  = vld2_u16(ur0 + dx * 2);
+				const uint16x4x2_t u1  = vld2_u16(ur1 + dx * 2);
+				float32x4x2_t o0, o1;
+
+				float32x4_t nv0 = vmulq_f32(vminq_f32(vmulq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n0.val[0])), v_bl), v_wb0), v_fac), v_65535), v_invh);
+				float32x4_t mv0 = vaddq_f32(vmulq_f32(nv0, vw), vmulq_f32(vcvtq_f32_u32(vmovl_u16(u0.val[0])), v1mw));
+				o0.val[0] = vminq_f32(vaddq_f32(vdivq_f32(vdivq_f32(mv0, v_wb0), v_fac), v_bl), v_wl);
+
+				float32x4_t nv1 = vmulq_f32(vminq_f32(vmulq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n0.val[1])), v_bl), v_wb1), v_fac), v_65535), v_invh);
+				float32x4_t mv1 = vaddq_f32(vmulq_f32(nv1, vw), vmulq_f32(vcvtq_f32_u32(vmovl_u16(u0.val[1])), v1mw));
+				o0.val[1] = vminq_f32(vaddq_f32(vdivq_f32(vdivq_f32(mv1, v_wb1), v_fac), v_bl), v_wl);
+
+				float32x4_t nv2 = vmulq_f32(vminq_f32(vmulq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n1.val[0])), v_bl), v_wb2), v_fac), v_65535), v_invh);
+				float32x4_t mv2 = vaddq_f32(vmulq_f32(nv2, vw), vmulq_f32(vcvtq_f32_u32(vmovl_u16(u1.val[0])), v1mw));
+				o1.val[0] = vminq_f32(vaddq_f32(vdivq_f32(vdivq_f32(mv2, v_wb2), v_fac), v_bl), v_wl);
+
+				float32x4_t nv3 = vmulq_f32(vminq_f32(vmulq_f32(vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(n1.val[1])), v_bl), v_wb3), v_fac), v_65535), v_invh);
+				float32x4_t mv3 = vaddq_f32(vmulq_f32(nv3, vw), vmulq_f32(vcvtq_f32_u32(vmovl_u16(u1.val[1])), v1mw));
+				o1.val[1] = vminq_f32(vaddq_f32(vdivq_f32(vdivq_f32(mv3, v_wb3), v_fac), v_bl), v_wl);
+
+				vst2q_f32(or0 + dx * 2, o0);
+				vst2q_f32(or1 + dx * 2, o1);
+				dx += 4;
+				continue;
+			}
+			/* Mixed 4-quad group: execute 4 exact scalar quads */
+			for (int q = 0; q < 4; q++, dx++) {
+				const float weight = (float)wrow[dx] * (1.0f / 255.0f);
+				const int pos[4] = {
+					dy * 2 * width + dx * 2,
+					dy * 2 * width + dx * 2 + 1,
+					(dy * 2 + 1) * width + dx * 2,
+					(dy * 2 + 1) * width + dx * 2 + 1,
+				};
+				if (fabsf(weight - 1.0f) < 0.000001f) {
+					const float n_max = ocl_max_f(
+					    ocl_max_f((float)normal[pos[0]], (float)normal[pos[1]]),
+					    ocl_max_f((float)normal[pos[2]], (float)normal[pos[3]]));
+					if (n_max < out_wl * 0.93f) {
+						for (int c = 0; c < 4; c++) {
+							output[pos[c]] = ((float)normal[pos[c]] - out_bl) * inv_hdr + out_bl;
+						}
+					} else {
+						for (int c = 0; c < 4; c++) {
+							const float nv = ocl_min_f(((float)normal[pos[c]] - out_bl) * wb[c] * factor, 65535.0f);
+							output[pos[c]] = ocl_min_f(nv / (hdr_gain * wb[c] * factor) + out_bl, out_wl);
+						}
+					}
+				} else {
+					for (int c = 0; c < 4; c++) {
+						const float nv = ocl_min_f(((float)normal[pos[c]] - out_bl) * wb[c] * factor, 65535.0f) * inv_hdr;
+						const float mv = nv * weight + (float)under_aligned[pos[c]] * (1.0f - weight);
+						output[pos[c]] = ocl_min_f((mv / wb[c]) / factor + out_bl, out_wl);
+					}
+				}
+			}
+		}
+#endif
+		for (; dx < lim_x; dx++) {
 			const float weight = (float)wrow[dx] * (1.0f / 255.0f);
 			const int pos[4] = {
 				dy * 2 * width + dx * 2,
@@ -1589,6 +1759,29 @@ ocl_raw_to_wb_strip(int y0, int y1, void *vctx)
 	const int width = p->width, lim_x = p->lim_x;
 	const float black_level = p->black_level, factor = p->factor;
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_bl = vdupq_n_f32(black_level);
+	const float32x4_t v_z  = vdupq_n_f32(0.0f);
+	const float32x4_t v_hi = vdupq_n_f32(65535.0f);
+	for (int dy = y0; dy < y1; dy++) {
+		const float32x4_t v_s0 = vdupq_n_f32(wb[(dy & 1) * 2 + 0] * factor);
+		const float32x4_t v_s1 = vdupq_n_f32(wb[(dy & 1) * 2 + 1] * factor);
+		const uint16_t *in_row = input + (size_t)dy * (size_t)width;
+		uint16_t *out_row = output + (size_t)dy * (size_t)width;
+		for (int dx = 0; dx < lim_x; dx++) {
+			const int px = ocl_clamp_i(dx * 8, 0, width - 8);
+			const uint16x4x2_t iv = vld2_u16(in_row + px);
+			float32x4_t e = vmulq_f32(v_s0, vsubq_f32(vcvtq_f32_u32(vmovl_u16(iv.val[0])), v_bl));
+			float32x4_t o = vmulq_f32(v_s1, vsubq_f32(vcvtq_f32_u32(vmovl_u16(iv.val[1])), v_bl));
+			e = vminq_f32(vmaxq_f32(e, v_z), v_hi);
+			o = vminq_f32(vmaxq_f32(o, v_z), v_hi);
+			uint16x4x2_t ov;
+			ov.val[0] = vmovn_u32(vcvtnq_u32_f32(e));
+			ov.val[1] = vmovn_u32(vcvtnq_u32_f32(o));
+			vst2_u16(out_row + px, ov);
+		}
+	}
+#else
 	for (int dy = y0; dy < y1; dy++) {
 		const float s0 = wb[(dy & 1) * 2 + 0] * factor;
 		const float s1 = wb[(dy & 1) * 2 + 1] * factor;
@@ -1602,6 +1795,7 @@ ocl_raw_to_wb_strip(int y0, int y1, void *vctx)
 			}
 		}
 	}
+#endif
 }
 
 void
@@ -1780,12 +1974,74 @@ ocl_tm_pre_strip(int y0, int y1, void *vctx)
 	const float s0 = wb[0] * inv_wb, s1 = wb[1] * inv_wb, s2 = wb[2] * inv_wb, s3 = wb[3] * inv_wb;
 
 	if (!is_need_lsc && in_f32 != NULL) {
-		/* Zero-branch fast path for HDR Stage 3 (no LSC, f32 input; 0-LSB bit-exact!) */
+		/* Zero-branch fast path for HDR Stage 3 (no LSC, f32 input; 0-LSB ARM64 NEON + portable!) */
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+		const float32x4_t v_bl    = vdupq_n_f32(bl);
+		const float32x4_t v_s0    = vdupq_n_f32(s0);
+		const float32x4_t v_s1    = vdupq_n_f32(s1);
+		const float32x4_t v_s2    = vdupq_n_f32(s2);
+		const float32x4_t v_s3    = vdupq_n_f32(s3);
+		const float32x4_t v_z     = vdupq_n_f32(0.0f);
+		const float32x4_t v_eps   = vdupq_n_f32(0.000001f);
+		const float32x4_t v_one   = vdupq_n_f32(1.0f);
+		const float32x4_t v_half  = vdupq_n_f32(0.5f);
+		const float32x4_t v_third = vdupq_n_f32(0.333333f);
+		const float32x4_t v_06    = vdupq_n_f32(0.6f);
+		const float32x4_t v_65535 = vdupq_n_f32(65535.0f);
+		const float32x4_t v_c00   = vdupq_n_f32( 1.696336f);
+		const float32x4_t v_c01   = vdupq_n_f32( 0.640615f);
+		const float32x4_t v_c02   = vdupq_n_f32( 0.055722f);
+		const float32x4_t v_c10   = vdupq_n_f32(-0.380870f);
+		const float32x4_t v_c11   = vdupq_n_f32( 1.731415f);
+		const float32x4_t v_c12   = vdupq_n_f32( 0.350545f);
+		const float32x4_t v_c20   = vdupq_n_f32(-0.051131f);
+		const float32x4_t v_c21   = vdupq_n_f32( 0.701524f);
+		const float32x4_t v_c22   = vdupq_n_f32( 1.752656f);
+#endif
 		for (int iy = y0; iy < y1; iy++) {
 			float *out_row = output + (size_t)iy * (size_t)w2;
 			const float *r0p = in_f32 + (size_t)(iy * 2) * (size_t)width;
 			const float *r1p = r0p + (size_t)width;
-			for (int ix = 0; ix < lim_x; ix++) {
+			int ix = 0;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+			for (; ix + 4 <= lim_x; ix += 4) {
+				const float32x4x2_t a0 = vld2q_f32(r0p + (size_t)(ix * 2));
+				const float32x4x2_t a1 = vld2q_f32(r1p + (size_t)(ix * 2));
+				float32x4_t iwb[4];
+				iwb[0] = vmulq_f32(vsubq_f32(a0.val[0], v_bl), v_s0);
+				iwb[1] = vmulq_f32(vsubq_f32(a0.val[1], v_bl), v_s1);
+				iwb[2] = vmulq_f32(vsubq_f32(a1.val[0], v_bl), v_s2);
+				iwb[3] = vmulq_f32(vsubq_f32(a1.val[1], v_bl), v_s3);
+				const float32x4_t il0 = vminq_f32(vmaxq_f32(iwb[p0], v_z), v_one);
+				const float32x4_t il1 = vminq_f32(vmaxq_f32(iwb[p1], v_z), v_one);
+				const float32x4_t il2 = vminq_f32(vmaxq_f32(iwb[p2], v_z), v_one);
+				const float32x4_t il3 = vminq_f32(vmaxq_f32(iwb[p3], v_z), v_one);
+
+				const float32x4_t g        = vmulq_f32(v_half, vaddq_f32(il1, il2));
+				const float32x4_t gray     = vmulq_f32(vaddq_f32(vaddq_f32(il0, g), il3), v_third);
+				const float32x4_t gray_max = vmaxq_f32(vmaxq_f32(il0, il1), vmaxq_f32(il2, il3));
+				const float32x4_t r_raw    = vsubq_f32(vsubq_f32(vmulq_f32(v_c00, il0), vmulq_f32(v_c01, g)), vmulq_f32(v_c02, il3));
+				const float32x4_t g_raw    = vsubq_f32(vaddq_f32(vmulq_f32(v_c10, il0), vmulq_f32(v_c11, g)), vmulq_f32(v_c12, il3));
+				const float32x4_t b_raw    = vaddq_f32(vsubq_f32(vmulq_f32(v_c20, il0), vmulq_f32(v_c21, g)), vmulq_f32(v_c22, il3));
+				const float32x4_t r_ccm    = vminq_f32(vmaxq_f32(r_raw, v_eps), v_one);
+				const float32x4_t g_ccm    = vminq_f32(vmaxq_f32(g_raw, v_eps), v_one);
+				const float32x4_t b_ccm    = vminq_f32(vmaxq_f32(b_raw, v_eps), v_one);
+				const float32x4_t vmax     = vmaxq_f32(vmaxq_f32(r_ccm, g_ccm), b_ccm);
+				const float32x4_t vmin     = vminq_f32(vminq_f32(r_ccm, g_ccm), b_ccm);
+				float rat[4], gp[4];
+				vst1q_f32(rat, vdivq_f32(vmin, vmax));
+				gp[0] = ocl_fast_gamma_pow(rat[0]);
+				gp[1] = ocl_fast_gamma_pow(rat[1]);
+				gp[2] = ocl_fast_gamma_pow(rat[2]);
+				gp[3] = ocl_fast_gamma_pow(rat[3]);
+				const float32x4_t sat      = vsubq_f32(v_one, vld1q_f32(gp));
+				const float32x4_t weight   = vmulq_f32(sat, v_06);
+				const float32x4_t res_gray = vaddq_f32(vmulq_f32(gray_max, weight),
+				                                       vmulq_f32(gray, vsubq_f32(v_one, weight)));
+				vst1q_f32(out_row + ix, vmulq_f32(vminq_f32(vmaxq_f32(res_gray, v_z), v_one), v_65535));
+			}
+#endif
+			for (; ix < lim_x; ix++) {
 				const size_t x0 = (size_t)(ix * 2);
 				const float iwb[4] = {
 					(r0p[x0]      - bl) * s0,
