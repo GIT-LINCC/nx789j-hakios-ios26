@@ -28,6 +28,7 @@
 #include <kern/locks.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -638,6 +639,16 @@ static uint32_t panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync;
 static uint32_t panel_off_cnt, panel_on_cnt, panel_blank_cnt;
 static TUNABLE(uint32_t, panel_power_on, "fb_power", 2);
 static TUNABLE(uint32_t, v26_dark_coalesce, "v26_dark_coalesce", 1);
+#ifdef KERNEL
+static TUNABLE(uint32_t, panel_wake_async_verify, "fb_wake_async_verify", 1);
+static thread_call_t panel_verify_call;
+static volatile uint32_t panel_wake_gen;
+static uint32_t panel_verify_gen, panel_verify_f0;
+static uint64_t panel_verify_t0_abs;
+static bool panel_want_120hz;
+static uint32_t panel_verify_ok_cnt, panel_verify_rec_cnt, panel_verify_skip_cnt;
+static void panel_verify_120hz_cb(thread_call_param_t p0, thread_call_param_t p1);
+#endif
 
 #define NX789J_BL_MIN           16u
 #define NX789J_BL_MAX           0xdbbu
@@ -819,6 +830,17 @@ panel_init(void)
 		lck_mtx_unlock(&panel_lock);
 		say("panel: brightness DBV %u (%#x) of %#x (nx789j_bl): %d\n", panel_bl, panel_bl, NX789J_BL_MAX, rc);
 	}
+#ifdef KERNEL
+	{
+		uint32_t hz = 0;
+		if (PE_parse_boot_argn("nx789j_panel_hz", &hz, sizeof(hz)) && hz == 120u) {
+			panel_want_120hz = true;
+		}
+		if (panel_verify_call == NULL) {
+			panel_verify_call = thread_call_allocate(&panel_verify_120hz_cb, NULL);
+		}
+	}
+#endif
 	say("panel: display power requests from iOS %s (fb_power=%u)\n", panel_power_on ? "followed" : "ignored", panel_power_on);
 }
 
@@ -908,6 +930,119 @@ panel_verify_120hz_locked(void)
 	say("panel: post-wake 120Hz recovery: +%u frames in 100 ms (~%u Hz)\n", d, d * 10u);
 }
 
+/* ---- Pure v57 async 120Hz wake-verify & rate helpers (host-testable, FP_ARITH=0) ---- */
+static inline bool
+dada_dpu_verify_120hz_should_run(bool panel_off_now, bool shutting_down, bool dsi_ready,
+    uint32_t cur_gen, uint32_t expected_gen)
+{
+	return !panel_off_now && !shutting_down && dsi_ready && expected_gen != 0u && cur_gen == expected_gen;
+}
+
+static inline bool
+dada_dpu_verify_120hz_rate_ok(uint32_t delta_frames, uint64_t elapsed_ms)
+{
+	if (elapsed_ms < 40u) {
+		return true;
+	}
+	if (elapsed_ms > 2000u) {
+		elapsed_ms = 2000u;
+	}
+	return (uint64_t)delta_frames * 100u >= 9u * elapsed_ms;
+}
+/* ---- End pure v57 async 120Hz wake-verify & rate helpers ---------------------------- */
+
+#ifdef KERNEL
+static void
+panel_verify_120hz_cb(thread_call_param_t p0 __unused, thread_call_param_t p1)
+{
+	uint32_t expected_gen = (uint32_t)(uintptr_t)p1;
+	uint32_t cur_gen, f1, d, i = INTF(1), ar;
+	uint64_t now, elapsed_ns = 0, elapsed_ms;
+
+	lck_mtx_lock(&panel_lock);
+	cur_gen = __atomic_load_n(&panel_wake_gen, __ATOMIC_ACQUIRE);
+	if (!dada_dpu_verify_120hz_should_run(panel_off, hakios_dada_panel_is_shutting_down(),
+	    panel_dsi != 0 && sc.mdss != 0, cur_gen, expected_gen) ||
+	    panel_verify_gen != expected_gen) {
+		panel_verify_skip_cnt++;
+		lck_mtx_unlock(&panel_lock);
+		return;
+	}
+	now = mach_absolute_time();
+	f1 = dpu(i + INTF_FRAME_COUNT);
+	d = f1 - panel_verify_f0;
+	if (now > panel_verify_t0_abs) {
+		absolutetime_to_nanoseconds(now - panel_verify_t0_abs, &elapsed_ns);
+	}
+	elapsed_ms = elapsed_ns / NSEC_PER_MSEC;
+	if (dada_dpu_verify_120hz_rate_ok(d, elapsed_ms)) {
+		panel_verify_ok_cnt++;
+		lck_mtx_unlock(&panel_lock);
+		return;
+	}
+	panel_verify_rec_cnt++;
+	say("panel: post-wake async refresh dropped (+%u frames/%llu ms), re-sending 120Hz DCS sequence\n",
+	    d, (unsigned long long)elapsed_ms);
+	ar = dpu(i + INTF_TEAR_AUTOREFRESH_CONFIG);
+	if (ar & 0x80000000u) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar & ~0x80000000u);
+	}
+	for (unsigned w = 0; w < 4000 && (rd(panel_dsi + 0x08) & 6u) != 0; w++) {
+		delay(10);
+	}
+	for (unsigned k = 0; k < sizeof(nx789j_120hz_cmds) / sizeof(nx789j_120hz_cmds[0]); k++) {
+		if (hakios_dada_panel_is_shutting_down()) {
+			break;
+		}
+		if (nx789j_dsi_send_dcs2(panel_dsi, nx789j_120hz_cmds[k][0], nx789j_120hz_cmds[k][1]) != 0) {
+			break;
+		}
+		delay(20);
+	}
+	if (!hakios_dada_panel_is_shutting_down() && (ar & 0x80000000u)) {
+		wr(sc.mdss + i + INTF_TEAR_AUTOREFRESH_CONFIG, ar);
+	}
+	lck_mtx_unlock(&panel_lock);
+	if (!hakios_dada_panel_is_shutting_down()) {
+		uint32_t d2 = intf1_measure_100ms();
+		say("panel: post-wake async 120Hz recovery: +%u frames in 100 ms (~%u Hz)\n", d2, d2 * 10u);
+	}
+}
+
+static bool
+panel_verify_async_arm_locked(uint32_t *gen_out)
+{
+	if (panel_wake_async_verify == 0u || panel_verify_call == NULL) {
+		return false;
+	}
+	if (!panel_want_120hz || panel_dsi == 0 || sc.mdss == 0) {
+		*gen_out = 0u;
+		return true;
+	}
+	uint32_t gen = __atomic_add_fetch(&panel_wake_gen, 1u, __ATOMIC_ACQ_REL);
+	if (gen == 0u) {
+		gen = __atomic_add_fetch(&panel_wake_gen, 1u, __ATOMIC_ACQ_REL);
+	}
+	panel_verify_gen = gen;
+	panel_verify_f0 = dpu(INTF(1) + INTF_FRAME_COUNT);
+	panel_verify_t0_abs = mach_absolute_time();
+	*gen_out = gen;
+	return true;
+}
+
+static void
+panel_verify_120hz_schedule_async(uint32_t gen)
+{
+	uint64_t deadline = 0;
+
+	if (gen == 0u || panel_verify_call == NULL) {
+		return;
+	}
+	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+	(void)thread_call_enter1_delayed(panel_verify_call, (thread_call_param_t)(uintptr_t)gen, deadline);
+}
+#endif
+
 bool hakios_dada_panel_power(bool on);
 bool
 hakios_dada_panel_power(bool on)
@@ -932,6 +1067,10 @@ hakios_dada_panel_power(bool on)
 		{ 1, { 0x29, 0x00, 0x00 }, 20 },
 	};
 	int rc = 0;
+#ifdef KERNEL
+	bool schedule_async_verify = false;
+	uint32_t async_verify_gen = 0u;
+#endif
 
 	if (hakios_dada_panel_is_shutting_down()) {
 		/* Irreversible shutdown latch: permanently refuse display-on re-lighting. */
@@ -967,6 +1106,9 @@ hakios_dada_panel_power(bool on)
 		if (rc == 0) {
 			panel_off = true;
 			panel_off_cnt++;
+#ifdef KERNEL
+			(void)__atomic_add_fetch(&panel_wake_gen, 1u, __ATOMIC_ACQ_REL);
+#endif
 			/* Read back DCS 0x0A on every screen-off to confirm DISON=0 (never reuse stale wake cache). */
 			panel_read_power_mode_locked("off");
 		}
@@ -1011,7 +1153,14 @@ hakios_dada_panel_power(bool on)
 		panel_off = false;
 		panel_on_cnt++;
 		if (woke_from_sleep) {
-			panel_verify_120hz_locked();
+#ifdef KERNEL
+			if (panel_verify_async_arm_locked(&async_verify_gen)) {
+				schedule_async_verify = true;
+			} else
+#endif
+			{
+				panel_verify_120hz_locked();
+			}
 		}
 	}
 	bool cur_dark = panel_off;
@@ -1072,6 +1221,9 @@ hakios_dada_panel_power(bool on)
 				if (redwood_rm_fan_panel_wake != NULL) {
 					redwood_rm_fan_panel_wake();
 				}
+				if (schedule_async_verify) {
+					panel_verify_120hz_schedule_async(async_verify_gen);
+				}
 			}
 #endif
 		}
@@ -1107,6 +1259,9 @@ hakios_dada_panel_shutdown_blank(uint8_t *fb, uint32_t row_bytes, bool allow_sle
 	int rc = 0;
 
 	__atomic_store_n(&panel_shutting_down, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+	(void)__atomic_add_fetch(&panel_wake_gen, 1u, __ATOMIC_ACQ_REL);
+#endif
 	if (__atomic_exchange_n(&panel_shutdown_blanked, 1u, __ATOMIC_ACQ_REL) != 0u) {
 		return;
 	}
@@ -1220,14 +1375,20 @@ static int
 sysctl_nx789j_bl_stats SYSCTL_HANDLER_ARGS
 {
 	#pragma unused(oidp, arg1, arg2)
-	char buf[224];
+	char buf[256];
 
 	snprintf(buf, sizeof(buf),
-	    "dbv=%u max=%u min=%u ok=%u err=%u skip=%u vbsync=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d shut=%u",
+	    "dbv=%u max=%u min=%u ok=%u err=%u skip=%u vbsync=%u off=%u ours=%u fb_power=%u off_cnt=%u on_cnt=%u blk=%u mode0a=%d shut=%u v57v=%u/%u/%u",
 	    panel_bl, NX789J_BL_MAX, NX789J_BL_MIN, panel_bl_ok, panel_bl_err, panel_bl_skip, panel_bl_vbsync,
 	    panel_off ? 1u : 0u, panel_ours ? 1u : 0u, panel_power_on,
 	    panel_off_cnt, panel_on_cnt, panel_blank_cnt, panel_last_pwr_mode,
-	    hakios_dada_panel_is_shutting_down() ? 1u : 0u);
+	    hakios_dada_panel_is_shutting_down() ? 1u : 0u,
+#ifdef KERNEL
+	    panel_verify_ok_cnt, panel_verify_rec_cnt, panel_verify_skip_cnt
+#else
+	    0u, 0u, 0u
+#endif
+	);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 

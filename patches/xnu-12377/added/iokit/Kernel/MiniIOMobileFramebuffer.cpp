@@ -242,6 +242,7 @@ static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
  * once (hakios_fb_touch_kick() / present()). backboardd is otherwise woken 120 times a second for nothing.
  */
 static TUNABLE(uint32_t, gVsyncIdleHz, "fb_vsync_idle_hz", 30);
+static TUNABLE(uint32_t, gFBWakeFastVsync, "fb_wake_fast_vsync", 1);
 static volatile uint64_t gFBLastPresentAbs;     /* mach time of the latest SwapEnd (present()) */
 static volatile uint32_t gFBVsyncSlowed;        /* 1 while some client's VSync runs below the panel rate */
 static volatile uint64_t gFBVsyncSlowArms, gFBVsyncKicks;
@@ -2240,6 +2241,29 @@ fb_vsync_idle_period_ns(uint64_t base_ns, uint64_t since_present_ns, uint64_t si
 }
 /* ---- End pure v54 VSync idle-cadence helper ---------------------------------------------------- */
 
+/* ---- Pure v57 panel-wake VSync first-tick deadline helper (host-testable, FP_ARITH=0) ---------- */
+#define FB_VSYNC_WAKE_LEAD_NS   1000000ULL              /* 1 ms fast first tick when >=1 period elapsed */
+
+static inline uint64_t
+fb_vsync_wake_deadline_ticks(uint64_t now, uint64_t last_sent, uint64_t period, uint64_t fast_lead)
+{
+	if (period == 0u) {
+		return now;
+	}
+	if (fast_lead > period / 4u) {
+		fast_lead = period / 4u;
+	}
+	if (last_sent == 0u) {
+		return now + period;
+	}
+	uint64_t earliest = last_sent + period;
+	if (now >= last_sent && (now - last_sent) >= period) {
+		return now + fast_lead;
+	}
+	return earliest > now ? earliest : (now + fast_lead);
+}
+/* ---- End pure v57 panel-wake VSync first-tick deadline helper ---------------------------------- */
+
 class IOMobileFramebufferUserClient : public IOUserClient
 {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -2253,6 +2277,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	thread_call_t           fVSyncCall;
 	uint64_t                fVSyncCount;
 	uint64_t                fVSyncTime;             /* when the refresh being waited for is due */
+	uint64_t                fVSyncLastSent;         /* timestamp of the last VSync delivered to client */
 	bool                    fVSyncRunning;
 	bool                    fClosed;
 
@@ -2323,8 +2348,17 @@ IOMobileFramebufferUserClient::wakeVSyncOnPanelOn(void)
 	}
 	IOLockLock(fLock);
 	if (fVSyncRunning && !fClosed && fVSyncCall != NULL) {
-		fVSyncTime = 0;
-		armVSync();
+		if (gFBWakeFastVsync != 0u && !hakios_dada_panel_is_off() && !hakios_dada_panel_is_shutting_down()) {
+			uint64_t now = mach_absolute_time(), period = 0, lead = 0;
+
+			nanoseconds_to_absolutetime(fb_vsync_period_ns(false, refreshHz()), &period);
+			nanoseconds_to_absolutetime(FB_VSYNC_WAKE_LEAD_NS, &lead);
+			fVSyncTime = fb_vsync_wake_deadline_ticks(now, fVSyncLastSent, period, lead);
+			thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+		} else {
+			fVSyncTime = 0;
+			armVSync();
+		}
 	}
 	IOLockUnlock(fLock);
 }
@@ -2333,6 +2367,12 @@ extern "C" void hakios_fb_panel_wake(void);
 extern "C" void
 hakios_fb_panel_wake(void)
 {
+	if (gFBWakeFastVsync != 0u && !hakios_dada_panel_is_off()) {
+		/* v57 (Hazard B): refresh idle-VSync grace anchor on panel wake so power-button wake
+		 * after >=2-5s dark starts immediately at full panel Hz (120 Hz), never 60/30 Hz. */
+		__atomic_store_n(&gFBLastPresentAbs, mach_absolute_time(), __ATOMIC_RELAXED);
+		__atomic_store_n(&gFBVsyncSlowed, 0u, __ATOMIC_RELEASE);
+	}
 	if (gFBClientsLock == NULL) {
 		return;
 	}
@@ -2535,6 +2575,7 @@ IOMobileFramebufferUserClient::vsync(void)
 		fVSyncRunning = false;
 	} else {
 		fVSyncCount++;
+		fVSyncLastSent = now;
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
 		args[0] = (uint32_t) now;
 		args[1] = now >> 32;
@@ -2658,16 +2699,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		if (fOwner->fScan && args->scalarInputCount >= 1) {
 			bool on = in[0] != 0;
+			bool wasOff = hakios_dada_panel_is_off();
 			(void) hakios_dada_panel_power(on);
 			if (!on) {
 				fOwner->advanceSwapLatchedToCurrent();
-			} else {
-				IOLockLock(fLock);
-				if (fVSyncRunning && !fClosed) {
-					fVSyncTime = 0;
-					armVSync();
-				}
-				IOLockUnlock(fLock);
+			} else if (!wasOff && __atomic_load_n(&gFBVsyncSlowed, __ATOMIC_ACQUIRE) != 0u) {
+				/* Real off->on already ran hakios_fb_panel_wake() once; only wake if already lit & slowed. */
+				hakios_fb_panel_wake();
 			}
 		}
 		return kIOReturnSuccess;
