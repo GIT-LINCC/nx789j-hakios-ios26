@@ -3,7 +3,7 @@
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`) & [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/blind-audit bridge)
-- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (22 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `wave_pipeline` E2E tests)
+- **Host Tests**: [`scripts/cam_eval/test_eval_iq_host.py`](../../scripts/cam_eval/test_eval_iq_host.py) (25 deterministic synthetic + CLI + HEIC + `--compare` + `--multicam` + `--video` + `--portrait` + `--trend` + `--raw-audit` + `wave_pipeline` E2E tests)
 - **Companion Docs**: [`docs/cam_eval/STOCK_UDC_MATH_SPEC.md`](STOCK_UDC_MATH_SPEC.md) (closed-form zero-HTP Stock UDC algorithms, verified `denoised_{528,608}` `GBRG->RGGB` & `depurple_544` `R4|G4|B4` TFLite contracts, + SM8750 HTP V79 long-term feasibility appendix) & [`docs/cam_eval/OVERNIGHT_CAPTURE_EVAL_BRIDGE.md`](OVERNIGHT_CAPTURE_EVAL_BRIDGE.md) (zero-human-effort overnight `/goal` live capture -> IQ regression runbook)
 
 ---
@@ -113,6 +113,19 @@ python3 scripts/cam_eval/eval_iq.py \
   --scene night_1x \
   --csv-out out/trend.csv --md-out out/trend.md --json-out out/trend.json
 ```
+
+### Bayer RAW10 / RAW16 Sensor Calibration Audit Mode (`--raw-audit`)
+Directly unpack MIPI CSI-2 packed RAW10 (`.bin`), unpacked RAW16 (`u16`), or `.npy` Bayer dumps and verify sensor hardware calibration against built-in stock NX789J XML profiles (`ov50e40_1x`, `ov50e40_2x_isz`, `ov50d40_uw`, `ov16a1q_udc`):
+```sh
+python3 scripts/cam_eval/eval_iq.py \
+  --raw-audit r0_mfnr_f0_raw10.bin \
+  --sensor ov50e40_1x --raw-iso 800 \
+  --json-out raw_audit.json --md-out raw_audit.md --fail-on-regression
+```
+- **4-Channel Black-Level & Gr/Gb Balance**: Measures `R/Gr/Gb/B` pedestal floors vs `BL=64`, inter-channel spread, and Gr/Gb imbalance (`BLACK_LEVEL_UNDERFLOW`, `BLACK_LEVEL_IMBALANCE`, `GR_GB_IMBALANCE`).
+- **Hot/Dead Pixels & 2x2 Defect Clusters**: Same-color 8-neighbor + 5x5 outer-ring detector (`EXCESS_HOT_PIXELS`, `EXCESS_DEAD_PIXELS`, `DEFECT_CLUSTERS`).
+- **LSC Vignetting Symmetry**: 4-corner Green-plane falloff ratios & asymmetry % (gated automatically on uniform/flat-field captures via `--raw-flat-field`, `LSC_CORNER_ASYM`).
+- **Empirical Poisson-Gaussian Noise Regression**: Detrended 2D-plane MAD variance vs intensity across 10 decile bins (`var = k*mu + sigma^2`, `R^2`), cross-checked against verbatim stock XML `(k1,k2,s1,s2,s3)` (`NOISE_GAIN_MISMATCH`, `READ_NOISE_EXCESS`).
 
 ---
 

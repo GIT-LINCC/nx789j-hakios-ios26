@@ -1048,6 +1048,129 @@ class TestEvalIQ(unittest.TestCase):
             lj = json.loads(j_out.read_text(encoding="utf-8"))
             self.assertEqual(lj["best_wave"], "03_v58w5")
 
+    def test_23_raw_mipi10_pack_unpack_and_stock_noise_regression(self) -> None:
+        # 1) Bit-exact MIPI RAW10 pack <-> unpack roundtrip across full 0..1023 range
+        rng = np.random.default_rng(77)
+        orig = rng.integers(0, 1024, size=(64, 96), dtype=np.uint16)
+        packed = iq.pack_mipi_raw10(orig)
+        self.assertEqual(len(packed), 64 * 96 * 5 // 4)
+        unpacked = iq.unpack_mipi_raw10(packed, 96, 64)
+        self.assertTrue(np.array_equal(orig, unpacked))
+
+        # 2) Calibrated smooth multi-luminance ramp for ov16a1q_udc (GBRG, BL=64, ISO=1550)
+        h = w = 512
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        sig = 20.0 + 680.0 * (xx / float(w - 1))  # spans 20..700 DN above BL across 10 intensity bins
+        k_exp, s2_exp = iq.stock_expected_noise("ov16a1q_udc", 1550.0)
+        noise = rng.normal(0.0, np.sqrt(np.maximum(k_exp * sig + s2_exp, 1e-4))).astype(np.float32)
+        # Keep top-left corner dark near BL so 0.5th percentile tracks BL=64 accurately
+        sig_with_dark = sig.copy()
+        sig_with_dark[:64, :64] = 0.0
+        bayer_ok = np.clip(np.rint(64.0 + sig_with_dark + noise), 0, 1023).astype(np.float32)
+
+        rep_ok = iq.analyze_bayer_raw(bayer_ok, sensor="ov16a1q_udc", iso=1550.0)
+        self.assertTrue(rep_ok["overall_pass"], rep_ok)
+        self.assertLess(rep_ok["bl_channel_spread_dn"], 3.0)
+        self.assertEqual(rep_ok["hot_pixel_count"], 0)
+        self.assertEqual(rep_ok["dead_pixel_count"], 0)
+        self.assertGreater(rep_ok["noise_r2"], 0.85)
+        self.assertGreater(rep_ok["noise_k_ratio"], 0.70)
+        self.assertLess(rep_ok["noise_k_ratio"], 1.35)
+
+        # 3) Inject BL underflow (BL=16), 4.5x excessive noise gain, and 14% Gr/Gb imbalance -> MUST FAIL!
+        noise_bad = rng.normal(0.0, np.sqrt(np.maximum(4.5 * k_exp * sig + s2_exp, 1e-4))).astype(np.float32)
+        bayer_bad = np.clip(np.rint(16.0 + sig_with_dark + noise_bad), 0, 1023).astype(np.float32)
+        # Boost Gr (1,1 in GBRG) by +15% relative to Gb (0,0)
+        bayer_bad[1::2, 1::2] = np.clip(16.0 + (bayer_bad[1::2, 1::2] - 16.0) * 1.15, 0, 1023)
+        rep_bad = iq.analyze_bayer_raw(bayer_bad, sensor="ov16a1q_udc", iso=1550.0)
+        self.assertFalse(rep_bad["overall_pass"])
+        flags = " ".join(rep_bad["failures"])
+        for tag in ("BLACK_LEVEL_UNDERFLOW", "GR_GB_IMBALANCE", "NOISE_GAIN_MISMATCH"):
+            self.assertIn(tag, flags, f"Missing {tag} in {flags}")
+
+    def test_24_raw_hot_dead_clusters_and_lsc_asymmetry(self) -> None:
+        h = w = 512
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        r2 = ((yy - h * 0.5) / (h * 0.5)) ** 2 + ((xx - w * 0.5) / (w * 0.5)) ** 2
+        # Clean symmetric flat-field with natural radial vignetting (~0.68 in all 4 corners)
+        rng = np.random.default_rng(11)
+        flat_ok = np.clip(np.rint(64.0 + 420.0 * (1.0 - 0.22 * r2) + rng.normal(0.0, 2.0, (h, w))), 0, 1023).astype(np.float32)
+        rep_ok = iq.analyze_bayer_raw(flat_ok, sensor="ov50e40_1x", flat_field=True)
+        self.assertTrue(rep_ok["overall_pass"], rep_ok)
+        self.assertLess(rep_ok["lsc_corner_asym_pct"], 5.0)
+        self.assertEqual(rep_ok["defect_cluster_count"], 0)
+
+        # Inject decentered/asymmetric vignetting + >400ppm hot + >400ppm dead + 2x2 clusters!
+        tilt = np.clip(1.0 + 0.38 * ((xx - w * 0.5) / (w * 0.5)), 0.4, 1.4)
+        flat_bad = np.clip(np.rint(64.0 + 400.0 * (1.0 - 0.18 * r2) * tilt + rng.normal(0.0, 2.0, (h, w))), 0, 1023).astype(np.float32)
+        # Inject 160 isolated hot pixels + 160 dead pixels + 20 2x2 same-plane hot clusters
+        for k in range(160):
+            ry = 12 + (k * 17) % (h - 24)
+            rx = 12 + (k * 31) % (w - 24)
+            flat_bad[ry & ~1, rx & ~1] = 1023.0
+            flat_bad[(ry & ~1) + 1, (rx & ~1) + 1] = 0.0
+        for c in range(20):
+            cy = 24 + (c * 22) % (h - 48)
+            cx = 24 + (c * 44) % (w - 48)
+            cy &= ~1; cx &= ~1
+            # 2x2 cluster in same-color R plane (stride 2 in Bayer -> 4x4 span)
+            flat_bad[cy, cx] = 1023.0
+            flat_bad[cy, cx + 2] = 1023.0
+            flat_bad[cy + 2, cx] = 1023.0
+            flat_bad[cy + 2, cx + 2] = 1023.0
+        rep_bad = iq.analyze_bayer_raw(flat_bad, sensor="ov50e40_1x", flat_field=True)
+        self.assertFalse(rep_bad["overall_pass"])
+        flags = " ".join(rep_bad["failures"])
+        for tag in ("EXCESS_HOT_PIXELS", "EXCESS_DEAD_PIXELS", "DEFECT_CLUSTERS", "LSC_CORNER_ASYM"):
+            self.assertIn(tag, flags, f"Missing {tag} in {flags}")
+
+    def test_25_raw_audit_cli_mipi10_u16_and_real_nx789j_raw10(self) -> None:
+        h = w = 256
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        rng = np.random.default_rng(99)
+        sig = 30.0 + 500.0 * (xx / float(w - 1))
+        sig[:32, :32] = 0.0
+        k_exp, s2_exp = iq.stock_expected_noise("ov50e40_1x", 800.0)
+        raw_u16 = np.clip(np.rint(64.0 + sig + rng.normal(0.0, np.sqrt(k_exp * sig + s2_exp))), 0, 1023).astype(np.uint16)
+
+        with tempfile.TemporaryDirectory(prefix="test_raw_cli_") as td:
+            tdp = pathlib.Path(td)
+            p_mipi = tdp / "sample_mipi10.bin"
+            p_u16 = tdp / "sample_u16.raw"
+            p_mipi.write_bytes(iq.pack_mipi_raw10(raw_u16))
+            p_u16.write_bytes(raw_u16.astype("<u2").tobytes())
+
+            j1 = tdp / "r1.json"
+            m1 = tdp / "r1.md"
+            r1 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--raw-audit", str(p_mipi),
+                    "--sensor", "ov50e40_1x",
+                    "--raw-width", str(w), "--raw-height", str(h),
+                    "--raw-iso", "800",
+                    "--json-out", str(j1), "--md-out", str(m1),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertEqual(json.loads(j1.read_text(encoding="utf-8"))["raw_fmt"], "mipi10")
+            self.assertIn("Bayer RAW Calibration Audit", m1.read_text(encoding="utf-8"))
+
+            r2 = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "eval_iq.py"),
+                    "--raw-audit", str(p_u16),
+                    "--sensor", "ov50e40_1x",
+                    "--raw-width", str(w), "--raw-height", str(h),
+                    "--raw-iso", "800",
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

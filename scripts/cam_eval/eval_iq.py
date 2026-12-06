@@ -2726,10 +2726,606 @@ def format_trend_markdown(ledger: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Bayer RAW10 / RAW16 Sensor Calibration Audit Engine (--raw-audit)
+# ---------------------------------------------------------------------------
+
+# Verbatim stock NX789J calibration parameters extracted from:
+#   - vendor-periph-dump/camera/etc_camera/mfnr_network_denoise_config.xml
+#   - vendor-periph-dump/camera/etc_camera/mfnr_network_denoise_config_underdisplay.xml
+STOCK_SENSOR_PROFILES: Dict[str, Dict[str, Any]] = {
+    "ov50e40_1x": {
+        "camera_id": 0,
+        "width": 4096,
+        "height": 3072,
+        "cfa": "RGGB",
+        "black_level": 64.0,
+        "white_level": 1023.0,
+        "max_analog_iso": 6400.0,
+        "k1": 0.00041826991508885845,
+        "k2": 0.013188102514390065,
+        "s1": 2.9741541841394963e-07,
+        "s2": -0.00017242411677708585,
+        "s3": 0.4670686185580353,
+    },
+    "ov50e40_2x_isz": {
+        "camera_id": 30,
+        "width": 4096,
+        "height": 3072,
+        "cfa": "RGGB",
+        "black_level": 64.0,
+        "white_level": 1023.0,
+        "max_analog_iso": 1000.0,
+        "k1": 0.002552345824231276,
+        "k2": -0.10097591470975864,
+        "s1": 3.7649900071354448e-06,
+        "s2": 0.011049621685699814,
+        "s3": 1.9368848365514852,
+    },
+    "ov50d40_uw": {
+        "camera_id": 2,
+        "width": 4096,
+        "height": 3072,
+        "cfa": "BGGR",
+        "black_level": 64.0,
+        "white_level": 1023.0,
+        "max_analog_iso": 1550.0,
+        "k1": 0.0008858594465080693,
+        "k2": 0.06499332344670083,
+        "s1": 5.381108493783843e-07,
+        "s2": 0.008811838945401515,
+        "s3": -0.8483607015540349,
+    },
+    "ov16a1q_udc": {
+        "camera_id": 1,
+        "width": 2304,
+        "height": 1728,
+        "cfa": "GBRG",
+        "black_level": 64.0,
+        "white_level": 1023.0,
+        "max_analog_iso": 1550.0,
+        "k1": 0.0006155879892700972,
+        "k2": 0.006329710337662275,
+        "s1": 2.3486753656424665e-07,
+        "s2": 0.0020021984650020613,
+        "s3": 0.11683027604183581,
+    },
+}
+
+
+@dataclass
+class RawAuditThresholds:
+    max_bl_underflow_dn: float = 6.0
+    max_bl_channel_spread_dn: float = 8.0
+    max_gr_gb_imbalance_pct: float = 6.0
+    max_hot_ppm: float = 250.0
+    max_dead_ppm: float = 250.0
+    max_defect_clusters: int = 10
+    max_lsc_corner_asym_pct: float = 15.0
+    min_noise_k_ratio: float = 0.45
+    max_noise_k_ratio: float = 2.20
+    max_read_noise_ratio: float = 2.50
+
+
+def stock_expected_noise(sensor: str, iso: float) -> Tuple[float, float]:
+    """Compute stock XML expected (k_shot_dn, sigma2_read_dn2) for a sensor & ISO."""
+    prof = STOCK_SENSOR_PROFILES[sensor]
+    iso_c = float(max(iso, 25.0))
+    k = max(prof["k1"] * iso_c + prof["k2"], 1e-4)
+    s2 = max(prof["s1"] * iso_c * iso_c + prof["s2"] * iso_c + prof["s3"], 0.01)
+    return float(k), float(s2)
+
+
+def unpack_mipi_raw10(raw_bytes: bytes, width: int, height: int, stride: Optional[int] = None) -> np.ndarray:
+    """Vectorized MIPI CSI-2 packed RAW10 unpacker (5 bytes -> 4 uint16 pixels)."""
+    if width % 4 != 0:
+        raise ValueError(f"MIPI RAW10 width must be divisible by 4, got {width}")
+    min_stride = (width * 5) // 4
+    row_stride = stride if (stride and stride >= min_stride) else min_stride
+    need = height * row_stride
+    if len(raw_bytes) < need:
+        raise ValueError(f"MIPI RAW10 buffer too small: got {len(raw_bytes)} B, need {need} B ({width}x{height} stride={row_stride})")
+    rows = np.frombuffer(raw_bytes[:need], dtype=np.uint8).reshape(height, row_stride)
+    packed = rows[:, :min_stride].reshape(height, width // 4, 5).astype(np.uint16)
+    lsb = packed[:, :, 4]
+    out = np.empty((height, width), dtype=np.uint16)
+    out[:, 0::4] = (packed[:, :, 0] << 2) | (lsb & 0x03)
+    out[:, 1::4] = (packed[:, :, 1] << 2) | ((lsb >> 2) & 0x03)
+    out[:, 2::4] = (packed[:, :, 2] << 2) | ((lsb >> 4) & 0x03)
+    out[:, 3::4] = (packed[:, :, 3] << 2) | ((lsb >> 6) & 0x03)
+    return out
+
+
+def pack_mipi_raw10(bayer_u16: np.ndarray) -> bytes:
+    """Pack uint16 [0..1023] Bayer image into MIPI CSI-2 packed RAW10 bytes."""
+    h, w = bayer_u16.shape
+    if w % 4 != 0:
+        raise ValueError(f"MIPI RAW10 width must be divisible by 4, got {w}")
+    v = np.clip(bayer_u16, 0, 1023).astype(np.uint16).reshape(h, w // 4, 4)
+    out = np.empty((h, w // 4, 5), dtype=np.uint8)
+    out[:, :, 0] = (v[:, :, 0] >> 2).astype(np.uint8)
+    out[:, :, 1] = (v[:, :, 1] >> 2).astype(np.uint8)
+    out[:, :, 2] = (v[:, :, 2] >> 2).astype(np.uint8)
+    out[:, :, 3] = (v[:, :, 3] >> 2).astype(np.uint8)
+    out[:, :, 4] = (
+        (v[:, :, 0] & 0x03)
+        | ((v[:, :, 1] & 0x03) << 2)
+        | ((v[:, :, 2] & 0x03) << 4)
+        | ((v[:, :, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+    return out.tobytes()
+
+
+def load_bayer_raw(
+    path: pathlib.Path,
+    width: int,
+    height: int,
+    raw_fmt: str = "auto",
+    stride: Optional[int] = None,
+) -> Tuple[np.ndarray, str]:
+    """Load Bayer RAW10 (MIPI packed), RAW16 (uint16 LE), or .npy into float32 HxW."""
+    if path.suffix.lower() == ".npy":
+        arr = np.load(path)
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 2D Bayer .npy array, got shape {arr.shape}")
+        return arr.astype(np.float32), "npy"
+    raw_bytes = path.read_bytes()
+    min_mipi = (width * 5) // 4
+    fmt = raw_fmt.lower()
+    if fmt == "auto":
+        if len(raw_bytes) == width * height * 2:
+            fmt = "u16"
+        elif len(raw_bytes) >= height * min_mipi and (len(raw_bytes) % height == 0):
+            fmt = "mipi10"
+        elif len(raw_bytes) >= width * height * 2:
+            fmt = "u16"
+        else:
+            fmt = "mipi10"
+    if fmt == "mipi10":
+        eff_stride = stride if stride else (len(raw_bytes) // height if len(raw_bytes) % height == 0 else min_mipi)
+        return unpack_mipi_raw10(raw_bytes, width, height, stride=eff_stride).astype(np.float32), "mipi10"
+    if fmt == "u16":
+        need = width * height * 2
+        if len(raw_bytes) < need:
+            raise ValueError(f"RAW16 buffer too small: got {len(raw_bytes)} B, need {need} B")
+        return np.frombuffer(raw_bytes[:need], dtype="<u2").reshape(height, width).astype(np.float32), "u16"
+    raise ValueError(f"Unsupported --raw-fmt '{raw_fmt}'; expected auto, mipi10, or u16")
+
+
+def _split_bayer_channels(bayer: np.ndarray, cfa: str) -> Dict[str, np.ndarray]:
+    """Split HxW Bayer plane into canonical {'R', 'Gr', 'Gb', 'B'} half-res planes."""
+    h, w = bayer.shape
+    h2, w2 = h & ~1, w & ~1
+    b = bayer[:h2, :w2]
+    p00 = b[0::2, 0::2]
+    p01 = b[0::2, 1::2]
+    p10 = b[1::2, 0::2]
+    p11 = b[1::2, 1::2]
+    c = cfa.upper()
+    if c == "RGGB":
+        return {"R": p00, "Gr": p01, "Gb": p10, "B": p11}
+    if c == "GRBG":
+        return {"Gr": p00, "R": p01, "B": p10, "Gb": p11}
+    if c == "GBRG":
+        return {"Gb": p00, "B": p01, "R": p10, "Gr": p11}
+    if c == "BGGR":
+        return {"B": p00, "Gb": p01, "Gr": p10, "R": p11}
+    raise ValueError(f"Unsupported Bayer CFA '{cfa}'; expected RGGB, GRBG, GBRG, or BGGR")
+
+
+def _detect_plane_defects(plane: np.ndarray, bl: float, wl: float) -> Tuple[int, int, int]:
+    """Fast vectorized same-color 8-neighbor defect detector returning (hot, dead, clusters)."""
+    if plane.shape[0] < 4 or plane.shape[1] < 4:
+        return 0, 0, 0
+    # 8-neighbor mean (exclude center pixel so hot/dead pixel does not pollute its own reference)
+    pad = np.pad(plane, 1, mode="edge")
+    nbr_sum = (
+        pad[:-2, :-2] + pad[:-2, 1:-1] + pad[:-2, 2:]
+        + pad[1:-1, :-2] + pad[1:-1, 2:]
+        + pad[2:, :-2] + pad[2:, 1:-1] + pad[2:, 2:]
+    )
+    nbr_mean = nbr_sum * (1.0 / 8.0)
+    # Local 3x3 neighbor max/min to avoid flagging real high-contrast image edges as defects!
+    nbr_max = np.maximum.reduce([
+        pad[:-2, :-2], pad[:-2, 1:-1], pad[:-2, 2:],
+        pad[1:-1, :-2], pad[1:-1, 2:],
+        pad[2:, :-2], pad[2:, 1:-1], pad[2:, 2:],
+    ])
+    nbr_min = np.minimum.reduce([
+        pad[:-2, :-2], pad[:-2, 1:-1], pad[:-2, 2:],
+        pad[1:-1, :-2], pad[1:-1, 2:],
+        pad[2:, :-2], pad[2:, 1:-1], pad[2:, 2:],
+    ])
+    # Genuine single/cluster hot pixels protrude strongly ABOVE the highest surrounding neighbor
+    # (edges have at least 2-3 bright neighbors so val - nbr_max <= 0 on clean edges!)
+    resid = plane - nbr_mean
+    mad = float(1.4826 * np.median(np.abs(resid)))
+    hot_margin = max(85.0, 12.0 * mad)
+    hot_mask = ((plane - nbr_max) > hot_margin) | ((plane >= wl - 1.0) & (nbr_mean < wl - 220.0) & ((plane - nbr_max) > 45.0))
+    dead_margin = max(75.0, 10.0 * mad)
+    dead_mask = ((nbr_min - plane) > dead_margin) & (nbr_min > bl + 40.0) & (plane <= max(bl * 0.65, 16.0))
+
+    # Also detect 2x2 hot/dead clusters via 5x5 outer-ring median comparison
+    def_mask = hot_mask | dead_mask
+    # A 2x2 defective block has >= 1 defective pixel adjacent in 3x3 -> check on dilated/neighbor sum
+    # First also catch 2x2 saturated hot cluster surrounded by dark outer 5x5 ring
+    p2 = np.pad(plane, 2, mode="edge")
+    ring5_max = np.maximum.reduce([
+        p2[:-4, :-4], p2[:-4, 2:-2], p2[:-4, 4:],
+        p2[2:-2, :-4], p2[2:-2, 4:],
+        p2[4:, :-4], p2[4:, 2:-2], p2[4:, 4:],
+    ])
+    ring5_min = np.minimum.reduce([
+        p2[:-4, :-4], p2[:-4, 2:-2], p2[:-4, 4:],
+        p2[2:-2, :-4], p2[2:-2, 4:],
+        p2[4:, :-4], p2[4:, 2:-2], p2[4:, 4:],
+    ])
+    hot_cl = (plane - ring5_max) > max(120.0, 14.0 * mad)
+    dead_cl = ((ring5_min - plane) > max(100.0, 12.0 * mad)) & (ring5_min > bl + 50.0) & (plane <= max(bl * 0.65, 16.0))
+    hot_all = hot_mask | hot_cl
+    dead_all = dead_mask | dead_cl
+    def_all = hot_all | dead_all
+
+    # Count defective pixels that have at least one defective 8-neighbor (cluster members)
+    dp = np.pad(def_all.astype(np.int32), 1, mode="constant")
+    d_nbr = (
+        dp[:-2, :-2] + dp[:-2, 1:-1] + dp[:-2, 2:]
+        + dp[1:-1, :-2] + dp[1:-1, 2:]
+        + dp[2:, :-2] + dp[2:, 1:-1] + dp[2:, 2:]
+    )
+    cluster_px = int(np.sum(def_all & (d_nbr >= 1)))
+    # Approximate cluster count (~cluster_px / 3, at least 1 if any cluster pixel exists)
+    clusters = (cluster_px + 2) // 3 if cluster_px > 0 else 0
+    return int(np.sum(hot_all)), int(np.sum(dead_all)), clusters
+
+
+def _estimate_poisson_gaussian_noise(
+    channels: Dict[str, np.ndarray],
+    bl: float,
+    wl: float,
+    block: int = 16,
+) -> Dict[str, Any]:
+    """Empirical PTC linear regression var(mu) = k * mu + sigma2 over flat detrended Bayer blocks."""
+    u = np.linspace(-1.0, 1.0, block, dtype=np.float32)
+    uu, vv = np.meshgrid(u, u)
+    uu_n = uu / math.sqrt(float(np.sum(uu * uu)))
+    vv_n = vv / math.sqrt(float(np.sum(vv * vv)))
+    hi_lim = 0.85 * (wl - bl)
+
+    mus_all: List[np.ndarray] = []
+    vars_all: List[np.ndarray] = []
+    ges_all: List[np.ndarray] = []
+    for name in ("Gr", "Gb"):  # Use the two matched Green planes for maximum sample density
+        pl = np.maximum(channels[name] - bl, 0.0)
+        nh, nw = pl.shape[0] // block, pl.shape[1] // block
+        if nh < 2 or nw < 2:
+            continue
+        blk = pl[: nh * block, : nw * block].reshape(nh, block, nw, block).transpose(0, 2, 1, 3)
+        mu = blk.mean(axis=(2, 3))
+        bmax = blk.max(axis=(2, 3))
+        bmin = blk.min(axis=(2, 3))
+        valid = (mu >= 1.5) & (mu <= hi_lim) & (bmax < (wl - bl - 2.0)) & (bmin >= 0.0)
+        if not np.any(valid):
+            continue
+        dx = np.diff(blk, axis=3)
+        dy = np.diff(blk, axis=2)
+        ge = 0.5 * (np.mean(dx * dx, axis=(2, 3)) + np.mean(dy * dy, axis=(2, 3)))
+        b0 = blk[valid] - mu[valid][:, None, None]
+        cx = np.sum(b0 * uu_n[None, :, :], axis=(1, 2), keepdims=True)
+        cy = np.sum(b0 * vv_n[None, :, :], axis=(1, 2), keepdims=True)
+        resid = b0 - cx * uu_n[None, :, :] - cy * vv_n[None, :, :]
+        med = np.median(resid, axis=(1, 2), keepdims=True)
+        sig = 1.4826 * np.median(np.abs(resid - med), axis=(1, 2))
+        mus_all.append(mu[valid])
+        vars_all.append(sig * sig)
+        ges_all.append(ge[valid])
+
+    if not mus_all:
+        return {"k_meas": 0.0, "sigma2_meas": 0.0, "read_noise_dn": 0.0, "r2": 0.0, "bins_used": 0}
+    mu_v = np.concatenate(mus_all)
+    var_v = np.concatenate(vars_all)
+    ge_v = np.concatenate(ges_all)
+
+    # Bin by intensity deciles; within each bin keep the flattest 35% of blocks to reject texture!
+    n_bins = 10
+    edges = np.unique(np.percentile(mu_v, np.linspace(0.0, 100.0, n_bins + 1)))
+    bin_mu: List[float] = []
+    bin_var: List[float] = []
+    for i in range(len(edges) - 1):
+        m_bin = (mu_v >= edges[i]) & (mu_v <= edges[i + 1])
+        if int(np.sum(m_bin)) < 6:
+            continue
+        gv = ge_v[m_bin]
+        vv_b = var_v[m_bin]
+        mv_b = mu_v[m_bin]
+        g_thr = float(np.percentile(gv, 35.0))
+        sel = gv <= g_thr
+        if int(np.sum(sel)) < 3:
+            sel = np.ones_like(gv, dtype=bool)
+        bin_mu.append(float(np.median(mv_b[sel])))
+        bin_var.append(float(np.median(vv_b[sel])))
+
+    if len(bin_mu) < 2:
+        # Uniform flat/dark field: report read-noise / total variance at single mean level
+        s2_flat = float(np.median(var_v[ge_v <= np.percentile(ge_v, 30.0)])) if var_v.size else 0.0
+        return {
+            "k_meas": 0.0,
+            "sigma2_meas": round(s2_flat, 4),
+            "read_noise_dn": round(math.sqrt(max(s2_flat, 0.0)), 3),
+            "r2": 0.0,
+            "bins_used": len(bin_mu),
+        }
+
+    x = np.asarray(bin_mu, dtype=np.float64)
+    y = np.asarray(bin_var, dtype=np.float64)
+    x_span = float(np.max(x) - np.min(x))
+    if x_span < 8.0:
+        s2_flat = float(np.median(y))
+        return {
+            "k_meas": 0.0,
+            "sigma2_meas": round(s2_flat, 4),
+            "read_noise_dn": round(math.sqrt(max(s2_flat, 0.0)), 3),
+            "r2": 0.0,
+            "bins_used": len(bin_mu),
+        }
+    xm, ym = float(np.mean(x)), float(np.mean(y))
+    sxx = float(np.sum((x - xm) ** 2))
+    k_est = float(np.sum((x - xm) * (y - ym)) / max(sxx, 1e-9))
+    s2_est = ym - k_est * xm
+    if k_est < 0.0:
+        k_est = 0.0
+        s2_est = float(np.median(y))
+    y_hat = k_est * x + s2_est
+    ss_res = float(np.sum((y - y_hat) ** 2))
+    ss_tot = float(np.sum((y - ym) ** 2))
+    r2 = float(np.clip(1.0 - ss_res / max(ss_tot, 1e-9), 0.0, 1.0)) if ss_tot > 1e-9 else 0.0
+    return {
+        "k_meas": round(k_est, 6),
+        "sigma2_meas": round(max(s2_est, 0.0), 4),
+        "read_noise_dn": round(math.sqrt(max(s2_est, 0.0)), 3),
+        "r2": round(r2, 4),
+        "bins_used": len(bin_mu),
+    }
+
+
+def analyze_bayer_raw(
+    bayer: np.ndarray,
+    sensor: str = "ov50e40_1x",
+    cfa: Optional[str] = None,
+    iso: Optional[float] = None,
+    flat_field: bool = False,
+    thresholds: Optional[RawAuditThresholds] = None,
+    raw_fmt: str = "array",
+    source_path: str = "",
+) -> Dict[str, Any]:
+    """Run 4-axis Bayer RAW calibration audit (BL, defects, LSC symmetry, Poisson-Gaussian noise)."""
+    thr = thresholds or RawAuditThresholds()
+    prof = STOCK_SENSOR_PROFILES.get(sensor, STOCK_SENSOR_PROFILES["ov50e40_1x"])
+    use_cfa = (cfa or prof["cfa"]).upper()
+    bl = float(prof["black_level"])
+    wl = float(prof["white_level"])
+    h, w = bayer.shape[:2]
+    ch = _split_bayer_channels(bayer, use_cfa)
+
+    # 1. 4-channel Black-Level Floor & Gr/Gb Balance
+    p95_all = float(np.percentile(bayer, 95.0))
+    is_dark_frame = p95_all < (bl + 25.0)
+    bl_per_ch: Dict[str, float] = {}
+    bl_off_per_ch: Dict[str, float] = {}
+    mean_per_ch: Dict[str, float] = {}
+    for k in ("R", "Gr", "Gb", "B"):
+        val_floor = float(np.median(ch[k])) if is_dark_frame else float(np.percentile(ch[k], 0.5))
+        bl_per_ch[k] = round(val_floor, 2)
+        bl_off_per_ch[k] = round(val_floor - bl, 2)
+        mean_per_ch[k] = round(float(np.mean(ch[k])), 2)
+    bl_spread = max(bl_per_ch.values()) - min(bl_per_ch.values())
+    bl_min = min(bl_per_ch.values())
+    gr_sig = max(mean_per_ch["Gr"] - bl, 0.0)
+    gb_sig = max(mean_per_ch["Gb"] - bl, 0.0)
+    gr_gb_imbal_pct = (
+        100.0 * abs(gr_sig - gb_sig) / max(0.5 * (gr_sig + gb_sig), 1.0)
+        if 0.5 * (gr_sig + gb_sig) >= 15.0
+        else 0.0
+    )
+
+    # 2. Hot / Dead Pixels & Defect Clusters across all 4 Bayer planes
+    tot_hot = tot_dead = tot_clusters = 0
+    for k in ("R", "Gr", "Gb", "B"):
+        nh, nd, nc = _detect_plane_defects(ch[k], bl, wl)
+        tot_hot += nh
+        tot_dead += nd
+        tot_clusters += nc
+    n_px = float(max(h * w, 1))
+    hot_ppm = 1e6 * tot_hot / n_px
+    dead_ppm = 1e6 * tot_dead / n_px
+
+    # 3. LSC Vignetting Falloff & 4-Corner Symmetry on Green plane
+    g_lin = np.maximum(0.5 * (ch["Gr"] + ch["Gb"]) - bl, 0.0)
+    gh, gw = g_lin.shape
+    cy0, cy1 = int(0.40 * gh), int(0.60 * gh)
+    cx0, cx1 = int(0.40 * gw), int(0.60 * gw)
+    ctr_patch = g_lin[cy0:cy1, cx0:cx1]
+    ctr_mean = float(np.mean(ctr_patch))
+    ctr_cv = float(np.std(ctr_patch)) / max(ctr_mean, 1.0)
+    global_mean = float(np.mean(g_lin))
+    global_cv = float(np.std(g_lin)) / max(global_mean, 1.0)
+    kh, kw = max(4, int(0.15 * gh)), max(4, int(0.15 * gw))
+    corners = {
+        "TL": float(np.mean(g_lin[:kh, :kw])),
+        "TR": float(np.mean(g_lin[:kh, gw - kw :])),
+        "BL": float(np.mean(g_lin[gh - kh :, :kw])),
+        "BR": float(np.mean(g_lin[gh - kh :, gw - kw :])),
+    }
+    if ctr_mean >= 10.0:
+        c_ratios = {k: round(v / ctr_mean, 3) for k, v in corners.items()}
+        r_vals = list(c_ratios.values())
+        mean_corner_ratio = float(np.mean(r_vals))
+        corner_asym_pct = 100.0 * (max(r_vals) - min(r_vals)) / max(mean_corner_ratio, 1e-4)
+    else:
+        c_ratios = {k: 0.0 for k in corners}
+        mean_corner_ratio = 0.0
+        corner_asym_pct = 0.0
+    is_uniform_field = bool(flat_field or (ctr_mean >= 20.0 and ctr_cv < 0.15 and global_cv < 0.25))
+
+    # 4. Empirical Poisson-Gaussian Noise Regression vs Stock Sensor Calibration
+    nreg = _estimate_poisson_gaussian_noise(ch, bl, wl)
+    k_exp = s2_exp = k_ratio = rn_ratio = None
+    if iso is not None and sensor in STOCK_SENSOR_PROFILES:
+        k_exp, s2_exp = stock_expected_noise(sensor, iso)
+        if nreg["k_meas"] > 0.0 and nreg["bins_used"] >= 3:
+            k_ratio = round(nreg["k_meas"] / max(k_exp, 1e-5), 3)
+        if nreg["sigma2_meas"] > 0.0:
+            rn_ratio = round(math.sqrt(nreg["sigma2_meas"]) / math.sqrt(max(s2_exp, 0.01)), 3)
+
+    # Gates & Subscores
+    failures: List[str] = []
+    if bl_min < (bl - thr.max_bl_underflow_dn):
+        failures.append(f"BLACK_LEVEL_UNDERFLOW(min={bl_min:.1f}<{bl - thr.max_bl_underflow_dn:.1f})")
+    if bl_spread > thr.max_bl_channel_spread_dn:
+        failures.append(f"BLACK_LEVEL_IMBALANCE(spread={bl_spread:.1f}DN>{thr.max_bl_channel_spread_dn:.1f})")
+    if gr_gb_imbal_pct > thr.max_gr_gb_imbalance_pct:
+        failures.append(f"GR_GB_IMBALANCE({gr_gb_imbal_pct:.1f}%>{thr.max_gr_gb_imbalance_pct:.1f}%)")
+    if hot_ppm > thr.max_hot_ppm:
+        failures.append(f"EXCESS_HOT_PIXELS({tot_hot}/{hot_ppm:.1f}ppm>{thr.max_hot_ppm:.0f})")
+    if dead_ppm > thr.max_dead_ppm:
+        failures.append(f"EXCESS_DEAD_PIXELS({tot_dead}/{dead_ppm:.1f}ppm>{thr.max_dead_ppm:.0f})")
+    if tot_clusters > thr.max_defect_clusters:
+        failures.append(f"DEFECT_CLUSTERS({tot_clusters}>{thr.max_defect_clusters})")
+    if is_uniform_field and corner_asym_pct > thr.max_lsc_corner_asym_pct:
+        failures.append(f"LSC_CORNER_ASYM({corner_asym_pct:.1f}%>{thr.max_lsc_corner_asym_pct:.1f}%)")
+    if k_ratio is not None and (k_ratio < thr.min_noise_k_ratio or k_ratio > thr.max_noise_k_ratio):
+        failures.append(f"NOISE_GAIN_MISMATCH(k_ratio={k_ratio:.2f}x vs {sensor}@ISO{int(iso)})")
+    if rn_ratio is not None and rn_ratio > thr.max_read_noise_ratio:
+        failures.append(f"READ_NOISE_EXCESS(rn_ratio={rn_ratio:.2f}x vs {sensor}@ISO{int(iso)})")
+
+    s_bl = float(np.clip(10.0 - max(0.0, bl - bl_min - 2.0) * 0.45 - max(0.0, bl_spread - 2.0) * 0.6 - max(0.0, gr_gb_imbal_pct - 2.0) * 0.5, 0.0, 10.0))
+    s_def = float(np.clip(10.0 - (hot_ppm + dead_ppm) / 80.0 - tot_clusters * 0.25, 0.0, 10.0))
+    s_lsc = float(np.clip(10.0 - max(0.0, corner_asym_pct - 5.0) * 0.35, 0.0, 10.0)) if is_uniform_field else 10.0
+    s_noise = 10.0
+    if k_ratio is not None:
+        s_noise = float(np.clip(10.0 - abs(math.log2(max(k_ratio, 0.05))) * 4.5, 0.0, 10.0))
+    elif rn_ratio is not None:
+        s_noise = float(np.clip(10.0 - max(0.0, rn_ratio - 1.2) * 3.5, 0.0, 10.0))
+    subs = {
+        "black_level": round(s_bl, 2),
+        "defects": round(s_def, 2),
+        "lsc_symmetry": round(s_lsc, 2),
+        "noise_calibration": round(s_noise, 2),
+    }
+    score_10 = round(sum(subs.values()) / float(len(subs)), 2)
+
+    return {
+        "mode": "raw_audit",
+        "path": source_path,
+        "sensor": sensor,
+        "cfa": use_cfa,
+        "raw_fmt": raw_fmt,
+        "width": w,
+        "height": h,
+        "iso": iso,
+        "expected_black_level": bl,
+        "expected_white_level": wl,
+        "is_dark_frame": is_dark_frame,
+        "is_uniform_field": is_uniform_field,
+        "bl_per_channel": bl_per_ch,
+        "bl_offset_per_channel": bl_off_per_ch,
+        "bl_channel_spread_dn": round(bl_spread, 2),
+        "mean_per_channel": mean_per_ch,
+        "gr_gb_imbalance_pct": round(gr_gb_imbal_pct, 2),
+        "hot_pixel_count": tot_hot,
+        "hot_pixel_ppm": round(hot_ppm, 2),
+        "dead_pixel_count": tot_dead,
+        "dead_pixel_ppm": round(dead_ppm, 2),
+        "defect_cluster_count": tot_clusters,
+        "lsc_corner_ratios": c_ratios,
+        "lsc_mean_corner_ratio": round(mean_corner_ratio, 3),
+        "lsc_corner_asym_pct": round(corner_asym_pct, 2),
+        "noise_k_meas": nreg["k_meas"],
+        "noise_sigma2_meas": nreg["sigma2_meas"],
+        "noise_read_dn": nreg["read_noise_dn"],
+        "noise_r2": nreg["r2"],
+        "noise_bins_used": nreg["bins_used"],
+        "stock_k_expected": round(k_exp, 6) if k_exp is not None else None,
+        "stock_sigma2_expected": round(s2_exp, 4) if s2_exp is not None else None,
+        "noise_k_ratio": k_ratio,
+        "read_noise_ratio": rn_ratio,
+        "subscores": subs,
+        "raw_score_10": score_10,
+        "overall_pass": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def evaluate_raw_audit(
+    raw_path: pathlib.Path,
+    sensor: str = "ov50e40_1x",
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    raw_fmt: str = "auto",
+    stride: Optional[int] = None,
+    cfa: Optional[str] = None,
+    iso: Optional[float] = None,
+    flat_field: bool = False,
+    thresholds: Optional[RawAuditThresholds] = None,
+) -> Dict[str, Any]:
+    """Load a Bayer RAW10/RAW16/.npy capture and run full calibration audit."""
+    prof = STOCK_SENSOR_PROFILES.get(sensor, STOCK_SENSOR_PROFILES["ov50e40_1x"])
+    use_w = int(width or prof["width"])
+    use_h = int(height or prof["height"])
+    bayer, det_fmt = load_bayer_raw(raw_path, use_w, use_h, raw_fmt=raw_fmt, stride=stride)
+    return analyze_bayer_raw(
+        bayer,
+        sensor=sensor,
+        cfa=cfa,
+        iso=iso,
+        flat_field=flat_field,
+        thresholds=thresholds,
+        raw_fmt=det_fmt,
+        source_path=str(raw_path),
+    )
+
+
+def format_raw_audit_markdown(rep: Dict[str, Any]) -> str:
+    """Format Bayer RAW calibration audit report as Markdown."""
+    verdict = "PASS" if rep["overall_pass"] else f"FAIL ({len(rep['failures'])} issue(s))"
+    blc = rep["bl_per_channel"]
+    bl_s = f"R={blc['R']:.1f} Gr={blc['Gr']:.1f} Gb={blc['Gb']:.1f} B={blc['B']:.1f} (spr={rep['bl_channel_spread_dn']:.1f})"
+    def_s = f"hot={rep['hot_pixel_count']} ({rep['hot_pixel_ppm']:.1f}ppm) / dead={rep['dead_pixel_count']} / cl={rep['defect_cluster_count']}"
+    lsc_s = f"ratio={rep['lsc_mean_corner_ratio']:.2f}, asym={rep['lsc_corner_asym_pct']:.1f}%" + (" [flat]" if rep["is_uniform_field"] else " [scene]")
+    kr = f" ({rep['noise_k_ratio']:.2f}x exp)" if rep["noise_k_ratio"] is not None else ""
+    ns_s = f"k={rep['noise_k_meas']:.4f}{kr}, RN={rep['noise_read_dn']:.2f}DN (R2={rep['noise_r2']:.2f})"
+    flags = ", ".join(rep["failures"]) if rep["failures"] else "none"
+    lines = [
+        f"### Bayer RAW Calibration Audit — **{verdict}** (`{rep['sensor']}`, `{rep['cfa']}`, `{rep['width']}x{rep['height']}` `{rep['raw_fmt']}`, `Score={rep['raw_score_10']:.2f}/10`)",
+        "| Black-Level Floor (DN) | Gr/Gb Imbal | Defects (Hot/Dead/Cl) | LSC Corner Symmetry | Poisson-Gaussian Noise | Score/10 | Flags |",
+        "| :---: | ---: | :---: | :---: | :---: | ---: | --- |",
+        f"| {bl_s} | {rep['gr_gb_imbalance_pct']:.2f}% | {def_s} | {lsc_s} | {ns_s} | **{rep['raw_score_10']:.2f}** | {flags} |",
+    ]
+    return "\n".join(lines)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, Trend Ledger & blind-audit suite"
+        description="Automated multi-scene Camera IQ evaluation, MultiCam, Video, Portrait, RAW Calibration, Trend Ledger & blind-audit suite"
     )
+    ap.add_argument(
+        "--raw-audit",
+        type=pathlib.Path,
+        help="Run offline Bayer RAW10/RAW16/.npy sensor calibration audit (black level, defects, LSC symmetry, Poisson-Gaussian noise)",
+    )
+    ap.add_argument(
+        "--sensor",
+        choices=tuple(STOCK_SENSOR_PROFILES.keys()),
+        default="ov50e40_1x",
+        help="Stock NX789J sensor profile for --raw-audit (default: ov50e40_1x)",
+    )
+    ap.add_argument("--raw-width", type=int, default=None, help="RAW sensor width (default: from --sensor profile)")
+    ap.add_argument("--raw-height", type=int, default=None, help="RAW sensor height (default: from --sensor profile)")
+    ap.add_argument("--raw-stride", type=int, default=None, help="Optional MIPI RAW10 row stride in bytes")
+    ap.add_argument("--raw-fmt", choices=("auto", "mipi10", "u16"), default="auto", help="RAW binary format (default: auto)")
+    ap.add_argument("--cfa", choices=("RGGB", "GRBG", "GBRG", "BGGR"), default=None, help="Override Bayer CFA order")
+    ap.add_argument("--raw-iso", type=float, default=None, help="Capture ISO for stock XML noise calibration comparison")
+    ap.add_argument("--raw-flat-field", action="store_true", help="Enforce LSC 4-corner radial symmetry gate on flat-field RAW")
     ap.add_argument(
         "--portrait",
         type=pathlib.Path,
@@ -2829,6 +3425,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=512, help="1:1 crop square size in pixels (default: 512)")
     ap.add_argument("--seed", type=int, default=None, help="Optional shuffle seed for blind sample order")
     args = ap.parse_args(argv)
+
+    if args.raw_audit:
+        rrep = evaluate_raw_audit(
+            args.raw_audit,
+            sensor=args.sensor,
+            width=args.raw_width,
+            height=args.raw_height,
+            raw_fmt=args.raw_fmt,
+            stride=args.raw_stride,
+            cfa=args.cfa,
+            iso=args.raw_iso,
+            flat_field=args.raw_flat_field,
+        )
+        md = format_raw_audit_markdown(rrep)
+        print(md)
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(md + "\n", encoding="utf-8")
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(rrep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.fail_on_regression and not rrep["overall_pass"]:
+            return 2
+        return 0
 
     if args.portrait:
         prep = evaluate_portrait(
@@ -3011,7 +3631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if not args.ref:
-        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --trend, or --trend-dir is required")
+        ap.error("one of --ref, --manifest, --compare, --multicam, --multicam-manifest, --video, --portrait, --raw-audit, --trend, or --trend-dir is required")
 
     ref_label, ref_path = _parse_labeled_arg(args.ref)
     cand_entries = [{"label": l, "path": str(p)} for l, p in (_parse_labeled_arg(c) for c in args.cand)]
