@@ -1388,6 +1388,41 @@ rw_build_ak_attestation_data(NSDictionary *hdrs)
 	    : nil;
 }
 
+static id
+rw_build_ak_baa_attestation_data(NSDictionary *hdrs)
+{
+	id akd = rw_build_ak_anisette_data(hdrs);
+	if (akd == nil) {
+		return nil;
+	}
+	Class cls = objc_getClass("AKBAAAttestationData");
+	if (cls == Nil) {
+		return nil;
+	}
+	id allocObj = ((rw_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	id baa = allocObj != nil ? ((rw_objc_init_fn_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+	if (baa == nil) {
+		return nil;
+	}
+	SEL updSel = sel_registerName("updateFromAnisetteData:");
+	if ([baa respondsToSelector:updSel]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, updSel, akd);
+	} else {
+		NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+		NSString *otp = hdrs[@"X-Apple-I-MD"];
+		NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"];
+		uint64_t rinfo = rw_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+		((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setMachineID:"), mid);
+		((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setOneTimePassword:"), otp);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(baa, sel_registerName("setRoutingInfo:"), rinfo);
+	}
+	SEL exclSel = sel_registerName("setClientOrHostExcludesBAA:");
+	if ([baa respondsToSelector:exclSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(baa, exclSel, YES);
+	}
+	return baa;
+}
+
 /* AKNativeAnisetteService hooks (inside akd) */
 static void (*orig_nat_fetch)(id, SEL, BOOL, void (^)(id, NSError *));
 static void
@@ -1523,22 +1558,14 @@ static void
 hook_nat_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
 {
 	if (completion != nil && rw_anisette_configured_url() != nil) {
-		void (^wrapped)(id, NSError *) = ^(id att, NSError *err) {
-			if (att != nil && err == nil) {
-				completion(att, nil);
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
+			if (baa != nil) {
+				completion(baa, nil);
 				return;
 			}
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				id fb = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
-				if (fb != nil) {
-					rw_log("redwood_store[%s]: AKNativeAnisetteService attestation fallback OK\n", g_proc);
-					completion(fb, nil);
-					return;
-				}
-				completion(att, err);
-			});
-		};
-		orig_nat_att_req(self, _cmd, reqData, wrapped);
+			orig_nat_att_req(self, _cmd, reqData, completion);
+		});
 		return;
 	}
 	orig_nat_att_req(self, _cmd, reqData, completion);
@@ -1639,22 +1666,14 @@ static void
 hook_svc_att_req(id self, SEL _cmd, id reqData, void (^completion)(id, NSError *))
 {
 	if (completion != nil && rw_anisette_configured_url() != nil) {
-		void (^wrapped)(id, NSError *) = ^(id att, NSError *err) {
-			if (att != nil && err == nil) {
-				completion(att, nil);
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = rw_build_ak_baa_attestation_data(rw_fetch_anisette_headers());
+			if (baa != nil) {
+				completion(baa, nil);
 				return;
 			}
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				id fb = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
-				if (fb != nil) {
-					rw_log("redwood_store[%s]: AKAnisetteProvisioningService attestationDataForRequestData fallback OK\n", g_proc);
-					completion(fb, nil);
-					return;
-				}
-				completion(att, err);
-			});
-		};
-		orig_svc_att_req(self, _cmd, reqData, wrapped);
+			orig_svc_att_req(self, _cmd, reqData, completion);
+		});
 		return;
 	}
 	orig_svc_att_req(self, _cmd, reqData, completion);
@@ -1665,22 +1684,14 @@ static void
 hook_svc_att_dev(id self, SEL _cmd, id device, id req, void (^completion)(id, NSError *))
 {
 	if (completion != nil && rw_anisette_configured_url() != nil) {
-		void (^wrapped)(id, NSError *) = ^(id att, NSError *err) {
-			if (att != nil && err == nil) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id att = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
+			if (att != nil) {
 				completion(att, nil);
 				return;
 			}
-			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-				id fb = rw_build_ak_attestation_data(rw_fetch_anisette_headers());
-				if (fb != nil) {
-					rw_log("redwood_store[%s]: AKAnisetteProvisioningService attestationDataForDevice fallback OK\n", g_proc);
-					completion(fb, nil);
-					return;
-				}
-				completion(att, err);
-			});
-		};
-		orig_svc_att_dev(self, _cmd, device, req, wrapped);
+			orig_svc_att_dev(self, _cmd, device, req, completion);
+		});
 		return;
 	}
 	orig_svc_att_dev(self, _cmd, device, req, completion);

@@ -59,6 +59,8 @@ def gate1_static_and_lf() -> None:
     assert "_headersForRequest:account:type:" in mtxt and "_provisionMachineWithActionData:type:account:bag:" in mtxt
     assert "_syncMachineWithActionData:type:account:bag:" in mtxt and "importKeybagWithData:error:" in mtxt
     assert "rw_build_ak_attestation_data" in mtxt and "attestationDataForRequestData:completion:" in mtxt
+    assert "rw_build_ak_baa_attestation_data" in mtxt and "AKBAAAttestationData" in mtxt
+    assert "updateFromAnisetteData:" in mtxt and "setClientOrHostExcludesBAA:" in mtxt
     assert "attestationDataForDevice:withRequest:completion:" in mtxt and "legacyAnisetteDataForDSID:device:completion:" in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
