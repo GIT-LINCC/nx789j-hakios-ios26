@@ -2,17 +2,20 @@
  * MiniAppleCredentialManager.cpp
  *
  * Minimal passcode-only AppleCredentialManager (DRCS v2) IOKit driver for
- * NX789J (iOS 26.6.2 / XNU-12377).
+ * NX789J (iOS 26.6.2 / 23G90 / XNU-12377).
  *
  * Publishes IOService:/IOResources/AppleCredentialManager with user client
  * AppleCredentialManagerUserClient so stock coreauthd / keybagd / Settings
- * passcode flows can create ACM contexts, attach passcode credentials, and
- * verify them against MiniAppleKeyStore without spoofing SEP or biometry.
+ * passcode flows can create ACM contexts, export external forms, attach
+ * passcode credentials, and verify policies with 23G90 ACMRequirement wire
+ * responses against MiniAppleKeyStore without spoofing SEP or biometry.
  *
  * Hard security boundaries:
  *   - ZERO ApplePearlSEPDriver / AppleMesaSEPDriver / aks_ref_key_* spoofing.
- *   - Rejects biometric credential types, ACMSEPControl (0x33), ACMTRM* (0x2b/0x2c),
- *     and ACMSecContextGetUnlockSecret (0x32) with -14 (kACMErrorNotSupported).
+ *   - Rejects biometric credential types, ACMKernelControl (0x1a),
+ *     ACMTRMLoad/Save (0x26/0x27/0x2b), ACMSecContextGetUnlockSecret (0x32),
+ *     ACMSEPControl (0x33), Stockholm/Ratchet policies, and SEP/biometry/DTO
+ *     env var writes with -14 (kACMErrorNotSupported).
  *   - All credential buffers explicitly wiped on delete/remove/expiry.
  *   - FP_ARITH=0 (zero floating-point arithmetic instructions in kernel object).
  */
@@ -273,101 +276,99 @@ AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMe
 	if (ioRet == kIOReturnSuccess && inLen >= RW_ACM_DRCS_HDR_SIZE &&
 	    rw_acm_load32_le(inBuf) == RW_ACM_DRCS_MAGIC) {
 		uint8_t cmd = inBuf[4];
-		size_t outCap = RW_ACM_MAX_WIRE_IO;
+		size_t outCap = 0u;
 		if (args->structureOutputDescriptor != NULL) {
 			size_t dlen = (size_t)args->structureOutputDescriptor->getLength();
-			if (dlen < outCap) outCap = dlen;
-		} else if (args->structureOutput != NULL && args->structureOutputSize < outCap) {
-			outCap = args->structureOutputSize;
+			outCap = (dlen < RW_ACM_MAX_WIRE_IO) ? dlen : RW_ACM_MAX_WIRE_IO;
+		} else if (args->structureOutput != NULL) {
+			outCap = (args->structureOutputSize < RW_ACM_MAX_WIRE_IO) ?
+			    args->structureOutputSize : RW_ACM_MAX_WIRE_IO;
 		}
 
 		if (cmd == RW_ACM_CMD_VERIFY_POLICY) {
 			/*
 			 * Avoid holding gACMLock while calling MiniAppleKeyStoreVerifyPasscodeKernel
-			 * (which runs Argon2id under gKdfLock): snapshot passphrase under gACMLock,
-			 * run AKS verification outside gACMLock, then commit verified flag only if
-			 * the stored passphrase still matches the snapshot.
+			 * (which runs Argon2id under gKdfLock): parse request, snapshot passphrase
+			 * under gACMLock, run AKS query/verify outside gACMLock, commit verified flag
+			 * only if the stored passphrase still matches the snapshot, and serialize the
+			 * 23G90 [satisfied:4][ACMRequirement] response via shared Core.h helper.
 			 */
 			uint8_t snapPass[RW_ACM_MAX_SECRET];
 			size_t snapLen = 0u;
-			uint8_t handleSnap[RW_ACM_HANDLE_SIZE];
-			bool needVerify = false;
-			bool bioRejected = false;
-			bool foundCtx = false;
-			bool alreadyVerified = false;
-			bool hasCred = false;
+			struct RwAcmVerifyReq vreq;
 
-			if (inLen >= RW_ACM_DRCS_HDR_SIZE + RW_ACM_HANDLE_SIZE) {
-				memcpy(handleSnap, inBuf + RW_ACM_DRCS_HDR_SIZE, RW_ACM_HANDLE_SIZE);
-				if (inLen > RW_ACM_DRCS_HDR_SIZE + RW_ACM_HANDLE_SIZE) {
-					bioRejected = rw_acm_payload_has_biometry_policy(
-					    inBuf + RW_ACM_DRCS_HDR_SIZE + RW_ACM_HANDLE_SIZE,
-					    inLen - (RW_ACM_DRCS_HDR_SIZE + RW_ACM_HANDLE_SIZE));
-				}
-				IOLockLock(gACMLock);
-				if (bioRejected) {
-					gACM.stats.bioRejected++;
+			if (rw_acm_parse_verify_policy(inBuf + RW_ACM_DRCS_HDR_SIZE,
+			    inLen - RW_ACM_DRCS_HDR_SIZE, &vreq)) {
+				if (vreq.kind == RW_ACM_POLICY_SEP_REJECT) {
+					IOLockLock(gACMLock);
+					gACM.stats.sepRejected++;
+					IOLockUnlock(gACMLock);
+					acmRet = RW_ACM_ERR_NOT_SUPPORTED;
 				} else {
-					struct RwAcmContext *c = rw_acm_find_context(&gACM, handleSnap, acmUptimeNs(NULL));
+					bool foundCtx = false;
+					bool hasCred = false;
+					bool alreadyVerified = false;
+					bool needVerify = false;
+
+					IOLockLock(gACMLock);
+					struct RwAcmContext *c = rw_acm_find_context(&gACM, vreq.handle, acmUptimeNs(NULL));
 					if (c != NULL) {
 						foundCtx = true;
-						hasCred = c->hasPassphrase;
-						alreadyVerified = c->passphraseVerified;
-						if (hasCred && !alreadyVerified) {
-							snapLen = c->passphraseLen;
-							if (snapLen > 0u) {
-								memcpy(snapPass, c->passphrase, snapLen);
+						if (vreq.kind == RW_ACM_POLICY_PASSCODE) {
+							hasCred = c->hasPassphrase;
+							alreadyVerified = c->passphraseVerified;
+							if (hasCred && !alreadyVerified && !vreq.preflight) {
+								snapLen = c->passphraseLen;
+								if (snapLen > 0u) {
+									memcpy(snapPass, c->passphrase, snapLen);
+								}
+								needVerify = true;
 							}
-							needVerify = true;
-						}
-					}
-				}
-				IOLockUnlock(gACMLock);
-
-				if (bioRejected) {
-					acmRet = RW_ACM_ERR_NOT_SUPPORTED;
-				} else if (!foundCtx) {
-					acmRet = RW_ACM_ERR_INVALID_CONTEXT;
-				} else {
-					bool hasPass = false, locked = false;
-					uint32_t failed = 0u, blocked = 0u;
-					MiniAppleKeyStoreQueryStateKernel(&hasPass, &locked, &failed, &blocked);
-					if (!hasPass) {
-						IOLockLock(gACMLock);
-						gACM.stats.policyFail++;
-						IOLockUnlock(gACMLock);
-						acmRet = RW_ACM_ERR_CRED_NOT_FOUND;
-					} else if (blocked > 0u) {
-						IOLockLock(gACMLock);
-						gACM.stats.policyFail++;
-						IOLockUnlock(gACMLock);
-						acmRet = RW_ACM_ERR_AUTH_FAILED;
-					} else if (!hasCred) {
-						IOLockLock(gACMLock);
-						gACM.stats.policyFail++;
-						IOLockUnlock(gACMLock);
-						acmRet = RW_ACM_ERR_CRED_NOT_FOUND;
-					} else if (alreadyVerified) {
-						IOLockLock(gACMLock);
-						gACM.stats.policyOk++;
-						IOLockUnlock(gACMLock);
-						acmRet = RW_ACM_ERR_SUCCESS;
-					} else if (needVerify) {
-						int32_t vrc = MiniAppleKeyStoreVerifyPasscodeKernel(snapPass, snapLen);
-						IOLockLock(gACMLock);
-						if (vrc == 0) {
-							struct RwAcmContext *c = rw_acm_find_context(&gACM, handleSnap, acmUptimeNs(NULL));
-							if (c != NULL && c->hasPassphrase && c->passphraseLen == snapLen &&
-							    (snapLen == 0u || rw_acm_ct_eq(c->passphrase, snapPass, snapLen))) {
-								c->passphraseVerified = true;
-							}
-							gACM.stats.policyOk++;
-							acmRet = RW_ACM_ERR_SUCCESS;
 						} else {
 							gACM.stats.policyFail++;
-							acmRet = RW_ACM_ERR_AUTH_FAILED;
+						}
+					}
+					IOLockUnlock(gACMLock);
+
+					if (!foundCtx) {
+						acmRet = RW_ACM_ERR_INVALID_CONTEXT;
+					} else if (vreq.kind != RW_ACM_POLICY_PASSCODE) {
+						acmRet = rw_acm_encode_verify_response(vreq.kind, false,
+						    outBuf, outCap, &outLen);
+					} else {
+						bool hasPass = false, locked = false;
+						uint32_t failed = 0u, blocked = 0u;
+						MiniAppleKeyStoreQueryStateKernel(&hasPass, &locked, &failed, &blocked);
+
+						bool satisfied = false;
+						if (hasPass && blocked == 0u && hasCred) {
+							if (alreadyVerified) {
+								satisfied = true;
+							} else if (needVerify) {
+								int32_t vrc = MiniAppleKeyStoreVerifyPasscodeKernel(snapPass, snapLen);
+								if (vrc == 0) {
+									IOLockLock(gACMLock);
+									struct RwAcmContext *c2 = rw_acm_find_context(&gACM, vreq.handle, acmUptimeNs(NULL));
+									if (c2 != NULL && c2->hasPassphrase && c2->passphraseLen == snapLen &&
+									    (snapLen == 0u || rw_acm_ct_eq(c2->passphrase, snapPass, snapLen))) {
+										c2->passphraseVerified = true;
+									}
+									IOLockUnlock(gACMLock);
+									satisfied = true;
+								}
+							}
+						}
+
+						IOLockLock(gACMLock);
+						if (satisfied) {
+							gACM.stats.policyOk++;
+						} else {
+							gACM.stats.policyFail++;
 						}
 						IOLockUnlock(gACMLock);
+
+						acmRet = rw_acm_encode_verify_response(RW_ACM_POLICY_PASSCODE, satisfied,
+						    outBuf, outCap, &outLen);
 					}
 				}
 			}

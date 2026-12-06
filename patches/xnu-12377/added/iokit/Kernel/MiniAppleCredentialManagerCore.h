@@ -2,18 +2,27 @@
  * MiniAppleCredentialManagerCore.h
  *
  * Minimal passcode-only AppleCredentialManager (DRCS v2) core engine for NX789J
- * (iOS 26.6.2 / XNU-12377).
+ * (iOS 26.6.2 / 23G90 / XNU-12377).
  *
  * Strictly scoped to passcode credentials & context lifecycle:
  *   - Supports 23G90 DRCS v2 wire envelope (IOConnectCallStructMethod sel=0):
- *     Create(0x01/0x24/0x34), Delete(0x02), CreateWithExternalForm(0x12/0x25),
- *     AddCredential(0x05, passcode types 1..4 ONLY), ContainsCredential(0x04),
- *     RemoveCredential(0x06/0x09), VerifyPolicy(0x03), SetData(0x28), GetData(0x29),
- *     CopyData(0x35), GetInfo(0x2e), CredGetProperty(0x1b/0x36), EnvVar(0x19/0x1a),
- *     Ping(0x1d/0x2f).
- *   - NEVER fabricates SEP keys, Apple Pay credentials, or TouchID/FaceID biometric
- *     credentials: biometric credential types, ACMSEPControl(0x33), ACMTRM*(0x2b/0x2c),
- *     and ACMSecContextGetUnlockSecret(0x32) are strictly rejected (-14).
+ *     Create(0x01/0x24/0x34), Delete(0x02), VerifyPolicy(0x03 with 23G90
+ *     [satisfied:4][ACMRequirement] serialization), ContainsCredential(0x04),
+ *     AddCredential(0x05, passcode types 1..4 ONLY), RemoveCredential(0x06/0x09),
+ *     ContainsPassphraseWithPurpose(0x0d), RemovePassphraseWithPurpose(0x10),
+ *     CreateWithExternalForm(0x12/0x25), GetExternalForm(0x13),
+ *     GetEnv(0x19), SetEnv(0x2c, 23G90 44B+valLen layout, non-SEP/non-bio vars),
+ *     CredGetProperty(0x1b/0x36), Ping(0x1d/0x2f), SetData(0x28), GetData(0x29),
+ *     GetInfo(0x2e), CopyData(0x35).
+ *   - NEVER fabricates SEP keys, Apple Pay credentials, DTO Ratchet state, or
+ *     TouchID/FaceID biometric credentials: biometric credential types,
+ *     ACMKernelControl(0x1a), ACMTRMLoad/Save(0x26/0x27/0x2b),
+ *     ACMSecContextGetUnlockSecret(0x32), ACMSEPControl(0x33), Stockholm/Ratchet
+ *     policies, and SEP/biometry/DTO env var writes are strictly rejected (-14).
+ *     Biometry/Watch policy queries honestly return satisfied=0 with an
+ *     unsatisfied ACMRequirement node so stock ModuleACM/BiometryHelper maps
+ *     them to LAErrorBiometryNotAvailable (-6) / companion unavailable rather
+ *     than LAErrorUnknown (-1000).
  *   - Pure integer (FP_ARITH=0), explicit secret zeroization on delete/remove/expiry,
  *     single-source-of-truth shared with host ASan+UBSan+LSan unit tests.
  */
@@ -35,7 +44,7 @@
 #define RW_ACM_DRCS_HDR_SIZE            8u
 #define RW_ACM_HANDLE_SIZE              16u
 
-/* ACM error codes (matching coreauthd/keybagd performCommand contract) */
+/* ACM error codes (matching 23G90 LocalAuthenticationCore / keybagd contract) */
 #define RW_ACM_ERR_SUCCESS              ((int32_t)0)
 #define RW_ACM_ERR_INVALID_PARAM        ((int32_t)-3)
 #define RW_ACM_ERR_MEMORY               ((int32_t)-4)
@@ -45,7 +54,7 @@
 #define RW_ACM_ERR_AUTH_FAILED          ((int32_t)-10)
 #define RW_ACM_ERR_NOT_SUPPORTED        ((int32_t)-14)
 
-/* 23G90 DRCS command opcodes (verified from 23G90 keybagd & coreauthd) */
+/* 23G90 DRCS command opcodes (verified from 23G90 LocalAuthenticationCore & keybagd) */
 enum {
 	RW_ACM_CMD_CREATE               = 0x01u,
 	RW_ACM_CMD_DELETE               = 0x02u,
@@ -54,17 +63,22 @@ enum {
 	RW_ACM_CMD_ADD_CRED             = 0x05u,
 	RW_ACM_CMD_REMOVE_CRED_VAL      = 0x06u,
 	RW_ACM_CMD_REMOVE_CRED_TYPE     = 0x09u,
+	RW_ACM_CMD_CONTAINS_PASS_PURP   = 0x0du,
+	RW_ACM_CMD_REMOVE_PASS_PURP     = 0x10u,
 	RW_ACM_CMD_CREATE_EXT           = 0x12u,
+	RW_ACM_CMD_GET_EXTERNAL_FORM    = 0x13u,
 	RW_ACM_CMD_GET_ENV              = 0x19u,
-	RW_ACM_CMD_SET_ENV              = 0x1au,
+	RW_ACM_CMD_KERNEL_CONTROL       = 0x1au, /* rejected -14 */
 	RW_ACM_CMD_GLOBAL_CRED_PROP     = 0x1bu,
 	RW_ACM_CMD_PING_LEGACY          = 0x1du,
 	RW_ACM_CMD_CREATE_EX            = 0x24u,
 	RW_ACM_CMD_CREATE_EXT_EX        = 0x25u,
+	RW_ACM_CMD_TRM_LOAD             = 0x26u, /* rejected -14 */
+	RW_ACM_CMD_TRM_SAVE             = 0x27u, /* rejected -14 */
 	RW_ACM_CMD_SET_DATA             = 0x28u,
 	RW_ACM_CMD_GET_DATA             = 0x29u,
-	RW_ACM_CMD_TRM_SAVE             = 0x2bu, /* rejected -14 */
-	RW_ACM_CMD_TRM_LOAD             = 0x2cu, /* rejected -14 */
+	RW_ACM_CMD_TRM_SAVE_ALT         = 0x2bu, /* rejected -14 */
+	RW_ACM_CMD_SET_ENV              = 0x2cu, /* 23G90 LibCall_ACMSetEnvironmentVariable */
 	RW_ACM_CMD_GET_INFO             = 0x2eu,
 	RW_ACM_CMD_PING                 = 0x2fu,
 	RW_ACM_CMD_GET_UNLOCK_SECRET    = 0x32u, /* rejected -14 */
@@ -83,12 +97,35 @@ enum {
 #define RW_ACM_SCOPE_CONTEXT            1u
 #define RW_ACM_SCOPE_GLOBAL             2u
 
+/* 23G90 ACMRequirement wire types & states (verified from _DeserializeRequirement & ModuleACM) */
+#define RW_ACM_REQ_TYPE_PASSCODE        1u  /* alloc=0x14, dataLen=0x04 */
+#define RW_ACM_REQ_TYPE_PASSPHRASE      2u  /* alloc=0x98, dataLen=0x88 */
+#define RW_ACM_REQ_TYPE_BIOMETRY        3u  /* alloc=0xed, dataLen=0xdd */
+#define RW_ACM_REQ_TYPE_KOFN            7u  /* alloc=0x68, dataLen=0x58, wire hdr 24B */
+#define RW_ACM_REQ_TYPE_COMPANION       15u /* alloc=0x10, dataLen=0x00 */
+
+#define RW_ACM_REQ_STATE_DEFAULT        1u  /* NotSatisfied / actionable */
+#define RW_ACM_REQ_STATE_SATISFIED      2u  /* Satisfied */
+
+#define RW_ACM_REQ_HDR_SIZE             16u
+#define RW_ACM_REQ_PASSCODE_DATALEN     0x04u
+#define RW_ACM_REQ_PASSCODE_WIRE_SIZE   (RW_ACM_REQ_HDR_SIZE + RW_ACM_REQ_PASSCODE_DATALEN)
+#define RW_ACM_REQ_BIOMETRY_DATALEN     0xddu
+#define RW_ACM_REQ_BIOMETRY_WIRE_SIZE   (RW_ACM_REQ_HDR_SIZE + RW_ACM_REQ_BIOMETRY_DATALEN)
+#define RW_ACM_REQ_COMPANION_DATALEN    0x00u
+#define RW_ACM_REQ_COMPANION_WIRE_SIZE  (RW_ACM_REQ_HDR_SIZE + RW_ACM_REQ_COMPANION_DATALEN)
+#define RW_ACM_REQ_KOFN_DATALEN         0x58u
+#define RW_ACM_REQ_KOFN_WIRE_HDR_SIZE   24u
+
+#define RW_ACM_SET_ENV_HDR_SIZE         44u /* [varType:4][ver:4][len:4][bagUUID:16][ctxHandle:16] */
+#define RW_ACM_MAX_POLICY_LEN           128u
+
 #define RW_ACM_MAX_CONTEXTS             64u
 #define RW_ACM_MAX_SECRET               256u
 #define RW_ACM_MAX_DATA_SLOTS           8u
 #define RW_ACM_MAX_DATA_BYTES           512u
-#define RW_ACM_MAX_ENV_SLOTS            8u
-#define RW_ACM_MAX_ENV_BYTES            64u
+#define RW_ACM_MAX_ENV_SLOTS            16u
+#define RW_ACM_MAX_ENV_BYTES            128u
 #define RW_ACM_CTX_TTL_NS               (300ULL * 1000000000ULL) /* 5 min idle TTL */
 
 /* =========================================================================
@@ -115,6 +152,16 @@ rw_acm_ct_eq(const uint8_t *a, const uint8_t *b, size_t len)
 		diff |= (uint8_t)(a[i] ^ b[i]);
 	}
 	return diff == 0u;
+}
+
+static inline bool
+rw_acm_is_all_zero(const uint8_t *p, size_t len)
+{
+	uint8_t acc = 0u;
+	for (size_t i = 0u; i < len; i++) {
+		acc |= p[i];
+	}
+	return acc == 0u;
 }
 
 static inline uint32_t
@@ -152,20 +199,221 @@ rw_acm_is_passcode_cred_type(uint32_t credType)
 	return credType >= RW_ACM_CRED_PASSPHRASE && credType <= RW_ACM_CRED_CUSTOM_PASSPHRASE;
 }
 
+/*
+ * SEP / Biometry / Stolen Device Protection (DTO) environment variables
+ * verified from 23G90 LocalAuthenticationCore _LACStorageKey* -> _acmVariableForKey:
+ *   42 (0x2a) DSLMode, 43 (0x2b) DSLModeEnabled, 46 (0x2e) DSLLostModeEnabled,
+ *   51 (0x33) BiometricLivenessFlag / BiometricSuccessAge,
+ *   61 (0x3d) DSLStrictModeEnabled,
+ *   62 (0x3e) InstalledBiometricSensorUUID, 63 (0x3f) TrustedBiometricSensorUUID.
+ * Writes to these are strictly rejected (-14); reads return -7 (unset / nil).
+ * Safe non-SEP OS flags such as 38 (0x26, LACStorageKeyOwnerNotPresent) are allowed.
+ */
 static inline bool
-rw_acm_payload_has_biometry_policy(const uint8_t *p, size_t rem)
+rw_acm_is_sep_or_bio_env_var(uint32_t varType)
 {
-	if (p == NULL || rem < 6u) {
+	switch (varType) {
+	case 42u:
+	case 43u:
+	case 46u:
+	case 51u:
+	case 61u:
+	case 62u:
+	case 63u:
+		return true;
+	default:
 		return false;
 	}
-	for (size_t i = 0u; i + 6u <= rem; i++) {
-		if ((i + 8u <= rem && memcmp(p + i, "Biometry", 8u) == 0) ||
-		    (i + 7u <= rem && memcmp(p + i, "TouchID", 7u) == 0) ||
-		    memcmp(p + i, "FaceID", 6u) == 0) {
-			return true;
-		}
+}
+
+/* =========================================================================
+ * 23G90 VerifyPolicy Request Parser & ACMRequirement Wire Serializer
+ * ========================================================================= */
+
+enum RwAcmPolicyKind {
+	RW_ACM_POLICY_PASSCODE          = 0,
+	RW_ACM_POLICY_BIOMETRY          = 1,
+	RW_ACM_POLICY_WATCH             = 2,
+	RW_ACM_POLICY_BIOMETRY_OR_WATCH = 3,
+	RW_ACM_POLICY_SEP_REJECT        = 4,
+};
+
+struct RwAcmVerifyReq {
+	uint8_t              handle[RW_ACM_HANDLE_SIZE];
+	enum RwAcmPolicyKind kind;
+	bool                 preflight;
+};
+
+static inline bool
+rw_acm_str_eq_n(const uint8_t *s, size_t len, const char *lit)
+{
+	size_t l = strlen(lit);
+	return len == l && (len == 0u || memcmp(s, lit, len) == 0);
+}
+
+static inline enum RwAcmPolicyKind
+rw_acm_classify_policy(const uint8_t *name, size_t len)
+{
+	if (len == 0u) {
+		return RW_ACM_POLICY_PASSCODE;
 	}
-	return false;
+	/* Hard-reject Apple Pay / SEP Ratchet / explicit forged-biometry policies */
+	if (rw_acm_str_eq_n(name, len, "Stockholm") ||
+	    rw_acm_str_eq_n(name, len, "BiometricRatchetAuthentication") ||
+	    rw_acm_str_eq_n(name, len, "FaceID") ||
+	    rw_acm_str_eq_n(name, len, "TouchID") ||
+	    rw_acm_str_eq_n(name, len, "Biometry")) {
+		return RW_ACM_POLICY_SEP_REJECT;
+	}
+	/* Biometry-or-Watch composite requirement (KofN 1-of-2: BiometryMatched | Companion) */
+	if (rw_acm_str_eq_n(name, len, "DeviceOwnerAuthenticationWithBiometricsOrWatch")) {
+		return RW_ACM_POLICY_BIOMETRY_OR_WATCH;
+	}
+	/* Biometry-only policies: honestly return unsatisfied BiometryMatched (type=3, state=1) */
+	if (rw_acm_str_eq_n(name, len, "DeviceOwnerAuthenticationWithBiometrics") ||
+	    rw_acm_str_eq_n(name, len, "UserIdentificationWithBiometrics") ||
+	    rw_acm_str_eq_n(name, len, "TouchIdEnrollment")) {
+		return RW_ACM_POLICY_BIOMETRY;
+	}
+	/* Watch/Companion-only policy: honestly return unsatisfied Companion (type=15, state=1) */
+	if (rw_acm_str_eq_n(name, len, "DeviceOwnerAuthenticationWithWatch")) {
+		return RW_ACM_POLICY_WATCH;
+	}
+	/* Passcode-backed policies (DeviceOwnerAuthentication, DeviceOwner, Marzipan*, etc.) */
+	return RW_ACM_POLICY_PASSCODE;
+}
+
+/*
+ * Parse 23G90 SerializeVerifyPolicy payload (verified at 0x1b235fae8 & 0x1b24b185c):
+ *   [0..15]          handle[16]
+ *   [16 .. 16+N]     NUL-terminated ASCII policy name (N <= 128)
+ *   [16+N+1]         uint8_t preflight (optional for legacy short callers)
+ *   [16+N+2..16+N+5] uint32_t maxGlobalCredentialAge (optional)
+ *   [16+N+6..]       optional serialized parameters
+ */
+static inline bool
+rw_acm_parse_verify_policy(const uint8_t *payload, size_t plen, struct RwAcmVerifyReq *out)
+{
+	if (payload == NULL || plen < RW_ACM_HANDLE_SIZE || out == NULL) {
+		return false;
+	}
+	memcpy(out->handle, payload, RW_ACM_HANDLE_SIZE);
+	out->kind = RW_ACM_POLICY_PASSCODE;
+	out->preflight = false;
+
+	if (plen == RW_ACM_HANDLE_SIZE) {
+		return true;
+	}
+	const uint8_t *name = payload + RW_ACM_HANDLE_SIZE;
+	size_t rem = plen - RW_ACM_HANDLE_SIZE;
+	size_t nameLen = 0u;
+	bool hasNul = false;
+	while (nameLen < rem && nameLen <= RW_ACM_MAX_POLICY_LEN) {
+		if (name[nameLen] == 0u) {
+			hasNul = true;
+			break;
+		}
+		nameLen++;
+	}
+	if (nameLen > RW_ACM_MAX_POLICY_LEN) {
+		return false;
+	}
+	out->kind = rw_acm_classify_policy(name, nameLen);
+	if (hasNul && RW_ACM_HANDLE_SIZE + nameLen + 1u < plen) {
+		out->preflight = (payload[RW_ACM_HANDLE_SIZE + nameLen + 1u] != 0u);
+	}
+	return true;
+}
+
+static inline void
+rw_acm_write_req_hdr(uint8_t *dst, uint32_t type, uint32_t state, uint32_t priority, uint32_t dataLen)
+{
+	rw_acm_store32_le(dst + 0u, type);
+	rw_acm_store32_le(dst + 4u, state);
+	rw_acm_store32_le(dst + 8u, priority);
+	rw_acm_store32_le(dst + 12u, dataLen);
+}
+
+/*
+ * Encode 23G90 VerifyPolicy response: [uint32_t satisfied][ACMRequirement tree].
+ * Guaranteed NEVER to mark any non-passcode requirement satisfied!
+ */
+static inline int32_t
+rw_acm_encode_verify_response(enum RwAcmPolicyKind kind, bool satisfied,
+    uint8_t *outBuf, size_t outCap, size_t *outLen)
+{
+	if (outBuf == NULL || outLen == NULL) {
+		return RW_ACM_ERR_INVALID_PARAM;
+	}
+	if (kind != RW_ACM_POLICY_PASSCODE) {
+		satisfied = false;
+	}
+	uint32_t satU32 = satisfied ? 1u : 0u;
+
+	switch (kind) {
+	case RW_ACM_POLICY_PASSCODE: {
+		size_t need = 4u + RW_ACM_REQ_PASSCODE_WIRE_SIZE; /* 24B */
+		if (outCap < need) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		memset(outBuf, 0, need);
+		rw_acm_store32_le(outBuf, satU32);
+		rw_acm_write_req_hdr(outBuf + 4u, RW_ACM_REQ_TYPE_PASSCODE,
+		    satisfied ? RW_ACM_REQ_STATE_SATISFIED : RW_ACM_REQ_STATE_DEFAULT,
+		    1u, RW_ACM_REQ_PASSCODE_DATALEN);
+		*outLen = need;
+		return RW_ACM_ERR_SUCCESS;
+	}
+	case RW_ACM_POLICY_BIOMETRY: {
+		size_t need = 4u + RW_ACM_REQ_BIOMETRY_WIRE_SIZE; /* 241B */
+		if (outCap < need) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		memset(outBuf, 0, need);
+		rw_acm_store32_le(outBuf, 0u);
+		rw_acm_write_req_hdr(outBuf + 4u, RW_ACM_REQ_TYPE_BIOMETRY,
+		    RW_ACM_REQ_STATE_DEFAULT, 1u, RW_ACM_REQ_BIOMETRY_DATALEN);
+		*outLen = need;
+		return RW_ACM_ERR_SUCCESS;
+	}
+	case RW_ACM_POLICY_WATCH: {
+		size_t need = 4u + RW_ACM_REQ_COMPANION_WIRE_SIZE; /* 20B */
+		if (outCap < need) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		memset(outBuf, 0, need);
+		rw_acm_store32_le(outBuf, 0u);
+		rw_acm_write_req_hdr(outBuf + 4u, RW_ACM_REQ_TYPE_COMPANION,
+		    RW_ACM_REQ_STATE_DEFAULT, 1u, RW_ACM_REQ_COMPANION_DATALEN);
+		*outLen = need;
+		return RW_ACM_ERR_SUCCESS;
+	}
+	case RW_ACM_POLICY_BIOMETRY_OR_WATCH: {
+		size_t need = 4u + RW_ACM_REQ_KOFN_WIRE_HDR_SIZE +
+		              RW_ACM_REQ_BIOMETRY_WIRE_SIZE +
+		              RW_ACM_REQ_COMPANION_WIRE_SIZE; /* 281B */
+		if (outCap < need) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		memset(outBuf, 0, need);
+		rw_acm_store32_le(outBuf, 0u);
+		uint8_t *kofn = outBuf + 4u;
+		rw_acm_write_req_hdr(kofn, RW_ACM_REQ_TYPE_KOFN,
+		    RW_ACM_REQ_STATE_DEFAULT, 1u, RW_ACM_REQ_KOFN_DATALEN);
+		rw_acm_store32_le(kofn + 16u, 1u); /* k = 1 */
+		rw_acm_store32_le(kofn + 20u, 2u); /* count = 2 */
+		uint8_t *child0 = kofn + RW_ACM_REQ_KOFN_WIRE_HDR_SIZE;
+		rw_acm_write_req_hdr(child0, RW_ACM_REQ_TYPE_BIOMETRY,
+		    RW_ACM_REQ_STATE_DEFAULT, 1u, RW_ACM_REQ_BIOMETRY_DATALEN);
+		uint8_t *child1 = child0 + RW_ACM_REQ_BIOMETRY_WIRE_SIZE;
+		rw_acm_write_req_hdr(child1, RW_ACM_REQ_TYPE_COMPANION,
+		    RW_ACM_REQ_STATE_DEFAULT, 1u, RW_ACM_REQ_COMPANION_DATALEN);
+		*outLen = need;
+		return RW_ACM_ERR_SUCCESS;
+	}
+	default:
+		return RW_ACM_ERR_NOT_SUPPORTED;
+	}
 }
 
 /* =========================================================================
@@ -245,6 +493,16 @@ static inline void
 rw_acm_wipe_context(struct RwAcmContext *c)
 {
 	rw_acm_wipe(c, sizeof(*c));
+}
+
+static inline void
+rw_acm_wipe_passphrase(struct RwAcmContext *c)
+{
+	rw_acm_wipe(c->passphrase, sizeof(c->passphrase));
+	c->passphraseLen = 0u;
+	c->passphraseType = 0u;
+	c->hasPassphrase = false;
+	c->passphraseVerified = false;
 }
 
 static inline void
@@ -447,6 +705,21 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		return RW_ACM_ERR_SUCCESS;
 	}
 
+	case RW_ACM_CMD_GET_EXTERNAL_FORM: {
+		/*
+		 * 23G90 _ACMContextGetExternalForm (verified at 0x1b24a22f0):
+		 *   In:  16B [handle:16]
+		 *   Out: 0B (outBuf=NULL, outLen=0). On return 0, caller yields handle[16].
+		 */
+		if (plen < RW_ACM_HANDLE_SIZE) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		if (rw_acm_find_context(eng, payload, nowNs) == NULL) {
+			return RW_ACM_ERR_INVALID_CONTEXT;
+		}
+		return RW_ACM_ERR_SUCCESS;
+	}
+
 	case RW_ACM_CMD_ADD_CRED: {
 		/*
 		 * 23G90 SerializeAddCredential layout (verified at coreauthd 0x100025bdc / 0x1000256e4):
@@ -504,6 +777,24 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		return RW_ACM_ERR_SUCCESS;
 	}
 
+	case RW_ACM_CMD_CONTAINS_PASS_PURP: {
+		/*
+		 * 23G90 _ACMContextContainsPassphraseCredentialWithPurpose (0x1b24b5728):
+		 *   In:  24B [handle:16][purpose:4][scope:4]
+		 *   Out: 4B  u32 found (caller maps 0 -> -7, non-zero -> 0)
+		 */
+		if (plen < 24u || outBuf == NULL || outCap < 4u || outLen == NULL) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		struct RwAcmContext *c = rw_acm_find_context(eng, payload, nowNs);
+		if (c == NULL) {
+			return RW_ACM_ERR_INVALID_CONTEXT;
+		}
+		rw_acm_store32_le(outBuf, c->hasPassphrase ? 1u : 0u);
+		*outLen = 4u;
+		return RW_ACM_ERR_SUCCESS;
+	}
+
 	case RW_ACM_CMD_REMOVE_CRED_TYPE: {
 		/* Input: 24B [handle:16][credType:4][scope:4] */
 		if (plen < 24u) {
@@ -515,11 +806,36 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 			return RW_ACM_ERR_INVALID_CONTEXT;
 		}
 		if (c->hasPassphrase && (credType == 0u || rw_acm_is_passcode_cred_type(credType))) {
-			rw_acm_wipe(c->passphrase, sizeof(c->passphrase));
-			c->passphraseLen = 0u;
-			c->passphraseType = 0u;
-			c->hasPassphrase = false;
-			c->passphraseVerified = false;
+			rw_acm_wipe_passphrase(c);
+		}
+		return RW_ACM_ERR_SUCCESS;
+	}
+
+	case RW_ACM_CMD_REMOVE_PASS_PURP: {
+		/*
+		 * 23G90 _ACMContextRemovePassphraseCredentialsByPurposeAndScope (0x1b24b53c4):
+		 *   In:  24B [handle:16][purpose:4][scope:4]
+		 *   Out: 0B. All-zero handle with scope == RW_ACM_SCOPE_GLOBAL wipes all contexts.
+		 */
+		if (plen < 24u) {
+			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		uint32_t scope = rw_acm_load32_le(payload + 20u);
+		if (scope == RW_ACM_SCOPE_GLOBAL && rw_acm_is_all_zero(payload, RW_ACM_HANDLE_SIZE)) {
+			rw_acm_sweep_expired(eng, nowNs);
+			for (uint32_t i = 0u; i < RW_ACM_MAX_CONTEXTS; i++) {
+				if (eng->contexts[i].inUse && eng->contexts[i].hasPassphrase) {
+					rw_acm_wipe_passphrase(&eng->contexts[i]);
+				}
+			}
+			return RW_ACM_ERR_SUCCESS;
+		}
+		struct RwAcmContext *c = rw_acm_find_context(eng, payload, nowNs);
+		if (c == NULL) {
+			return RW_ACM_ERR_INVALID_CONTEXT;
+		}
+		if (c->hasPassphrase) {
+			rw_acm_wipe_passphrase(c);
 		}
 		return RW_ACM_ERR_SUCCESS;
 	}
@@ -532,35 +848,34 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		if (c == NULL) {
 			return RW_ACM_ERR_INVALID_CONTEXT;
 		}
-		rw_acm_wipe(c->passphrase, sizeof(c->passphrase));
-		c->passphraseLen = 0u;
-		c->passphraseType = 0u;
-		c->hasPassphrase = false;
-		c->passphraseVerified = false;
+		rw_acm_wipe_passphrase(c);
 		return RW_ACM_ERR_SUCCESS;
 	}
 
 	case RW_ACM_CMD_VERIFY_POLICY: {
 		/*
-		 * Minimal passcode-only policy verification:
-		 *   Input starts with [handle:16][policyLen/tag...].
-		 *   Verifies against real MiniAppleKeyStore:
-		 *     - Biometry-only policy -> RW_ACM_ERR_NOT_SUPPORTED (-14)
-		 *     - No passcode configured -> RW_ACM_ERR_CRED_NOT_FOUND (-7)
-		 *     - Passcode configured & context holds valid passphrase -> verified via AKS!
+		 * 23G90 _LibCall_ACMContextVerifyPolicyAndCopyRequirementEx (0x1b235bed8):
+		 *   In:  [handle:16][policy NUL-str][preflight:1][maxAge:4][params...]
+		 *   Out: [satisfied:4][serialized ACMRequirement tree]
+		 * Returning 0 with satisfied=0 and an honest ACMRequirement node allows stock
+		 * ModuleACM / MechPasscode / BiometryHelper to produce exact LAErrorPasscodeNotSet(-5)
+		 * and LAErrorBiometryNotAvailable(-6) instead of LAErrorUnknown(-1000).
 		 */
-		if (plen < RW_ACM_HANDLE_SIZE) {
+		struct RwAcmVerifyReq vreq;
+		if (!rw_acm_parse_verify_policy(payload, plen, &vreq)) {
 			return RW_ACM_ERR_INVALID_PARAM;
 		}
-		struct RwAcmContext *c = rw_acm_find_context(eng, payload, nowNs);
+		if (vreq.kind == RW_ACM_POLICY_SEP_REJECT) {
+			eng->stats.sepRejected++;
+			return RW_ACM_ERR_NOT_SUPPORTED;
+		}
+		struct RwAcmContext *c = rw_acm_find_context(eng, vreq.handle, nowNs);
 		if (c == NULL) {
 			return RW_ACM_ERR_INVALID_CONTEXT;
 		}
-		/* Reject explicit biometry-only policy names if present in payload */
-		if (plen > RW_ACM_HANDLE_SIZE &&
-		    rw_acm_payload_has_biometry_policy(payload + RW_ACM_HANDLE_SIZE, plen - RW_ACM_HANDLE_SIZE)) {
-			eng->stats.bioRejected++;
-			return RW_ACM_ERR_NOT_SUPPORTED;
+		if (vreq.kind != RW_ACM_POLICY_PASSCODE) {
+			eng->stats.policyFail++;
+			return rw_acm_encode_verify_response(vreq.kind, false, outBuf, outCap, outLen);
 		}
 
 		bool hasPass = false, locked = false;
@@ -568,32 +883,24 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		if (eng->ops.queryKeystoreState != NULL) {
 			eng->ops.queryKeystoreState(eng->ops.ctx, &hasPass, &locked, &failed, &blocked);
 		}
-		if (!hasPass) {
-			eng->stats.policyFail++;
-			return RW_ACM_ERR_CRED_NOT_FOUND;
-		}
-		if (blocked > 0u) {
-			eng->stats.policyFail++;
-			return RW_ACM_ERR_AUTH_FAILED;
-		}
-		if (!c->hasPassphrase) {
-			eng->stats.policyFail++;
-			return RW_ACM_ERR_CRED_NOT_FOUND;
-		}
-		if (!c->passphraseVerified) {
-			if (eng->ops.verifyPasscode == NULL) {
-				eng->stats.policyFail++;
-				return RW_ACM_ERR_INTERNAL;
+		bool satisfied = false;
+		if (hasPass && blocked == 0u && c->hasPassphrase) {
+			if (c->passphraseVerified) {
+				satisfied = true;
+			} else if (!vreq.preflight && eng->ops.verifyPasscode != NULL) {
+				int32_t vrc = eng->ops.verifyPasscode(eng->ops.ctx, c->passphrase, c->passphraseLen);
+				if (vrc == 0) {
+					c->passphraseVerified = true;
+					satisfied = true;
+				}
 			}
-			int32_t vrc = eng->ops.verifyPasscode(eng->ops.ctx, c->passphrase, c->passphraseLen);
-			if (vrc != 0) {
-				eng->stats.policyFail++;
-				return RW_ACM_ERR_AUTH_FAILED;
-			}
-			c->passphraseVerified = true;
 		}
-		eng->stats.policyOk++;
-		return RW_ACM_ERR_SUCCESS;
+		if (satisfied) {
+			eng->stats.policyOk++;
+		} else {
+			eng->stats.policyFail++;
+		}
+		return rw_acm_encode_verify_response(RW_ACM_POLICY_PASSCODE, satisfied, outBuf, outCap, outLen);
 	}
 
 	case RW_ACM_CMD_SET_DATA: {
@@ -792,10 +1099,19 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 	}
 
 	case RW_ACM_CMD_GET_ENV: {
+		/*
+		 * 23G90 _LibCall_ACMGetEnvironmentVariable (0x1b234f79c):
+		 *   In:  4B [varType:4]
+		 *   Out: raw bytes (0..128B). Returning -7 signals "unset / nil" without error
+		 *   in -[LACSecureStorage _variable:completionHandler:] (0x1b23cf398).
+		 */
 		if (plen < 4u || outBuf == NULL || outLen == NULL) {
 			return RW_ACM_ERR_INVALID_PARAM;
 		}
 		uint32_t varType = rw_acm_load32_le(payload);
+		if (rw_acm_is_sep_or_bio_env_var(varType)) {
+			return RW_ACM_ERR_CRED_NOT_FOUND;
+		}
 		for (uint32_t i = 0u; i < RW_ACM_MAX_ENV_SLOTS; i++) {
 			if (eng->envVars[i].inUse && eng->envVars[i].varType == varType) {
 				if (eng->envVars[i].length > outCap) {
@@ -812,13 +1128,33 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 	}
 
 	case RW_ACM_CMD_SET_ENV: {
-		if (plen < 8u) {
+		/*
+		 * 23G90 _LibCall_ACMSetEnvironmentVariable (0x1b2358bf4, cmd=0x2c):
+		 *   [0..3]   varType (u32, e.g. 38 = LACStorageKeyOwnerNotPresent)
+		 *   [4..7]   version (u32 = 2)
+		 *   [8..11]  valLen (u32, 0..128; 0 removes the variable)
+		 *   [12..27] bagUUID[16] (optional)
+		 *   [28..43] ctxHandle[16] (all-zero if contextless, else must be valid live ctx)
+		 *   [44 .. 44+valLen) value bytes
+		 */
+		if (plen < RW_ACM_SET_ENV_HDR_SIZE) {
 			return RW_ACM_ERR_INVALID_PARAM;
 		}
-		uint32_t varType = rw_acm_load32_le(payload);
-		uint32_t varLen = rw_acm_load32_le(payload + 4u);
-		if (varLen > RW_ACM_MAX_ENV_BYTES || (size_t)varLen + 8u > plen) {
+		uint32_t varType = rw_acm_load32_le(payload + 0u);
+		uint32_t varLen = rw_acm_load32_le(payload + 8u);
+		if (varLen > RW_ACM_MAX_ENV_BYTES || (size_t)varLen + RW_ACM_SET_ENV_HDR_SIZE > plen) {
 			return RW_ACM_ERR_INVALID_PARAM;
+		}
+		/* STRICT BOUNDARY: never allow writing fake biometry/SEP/DTO state */
+		if (rw_acm_is_sep_or_bio_env_var(varType)) {
+			eng->stats.sepRejected++;
+			return RW_ACM_ERR_NOT_SUPPORTED;
+		}
+		const uint8_t *ctxHandle = payload + 28u;
+		if (!rw_acm_is_all_zero(ctxHandle, RW_ACM_HANDLE_SIZE)) {
+			if (rw_acm_find_context(eng, ctxHandle, nowNs) == NULL) {
+				return RW_ACM_ERR_INVALID_CONTEXT;
+			}
 		}
 		struct RwAcmEnvSlot *slot = NULL;
 		for (uint32_t i = 0u; i < RW_ACM_MAX_ENV_SLOTS; i++) {
@@ -830,6 +1166,12 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 				slot = &eng->envVars[i];
 			}
 		}
+		if (varLen == 0u) {
+			if (slot != NULL && slot->inUse && slot->varType == varType) {
+				rw_acm_wipe(slot, sizeof(*slot));
+			}
+			return RW_ACM_ERR_SUCCESS;
+		}
 		if (slot == NULL) {
 			return RW_ACM_ERR_MEMORY;
 		}
@@ -837,17 +1179,17 @@ rw_acm_dispatch_drcs(struct RwAcmEngine *eng, const uint8_t *inBuf, size_t inLen
 		slot->inUse = true;
 		slot->varType = varType;
 		slot->length = varLen;
-		if (varLen > 0u) {
-			memcpy(slot->bytes, payload + 8u, varLen);
-		}
+		memcpy(slot->bytes, payload + RW_ACM_SET_ENV_HDR_SIZE, varLen);
 		return RW_ACM_ERR_SUCCESS;
 	}
 
-	case RW_ACM_CMD_SEP_CONTROL:
-	case RW_ACM_CMD_TRM_SAVE:
+	case RW_ACM_CMD_KERNEL_CONTROL:
 	case RW_ACM_CMD_TRM_LOAD:
+	case RW_ACM_CMD_TRM_SAVE:
+	case RW_ACM_CMD_TRM_SAVE_ALT:
 	case RW_ACM_CMD_GET_UNLOCK_SECRET:
-		/* Hard security boundary: never spoof SEP/TRM/hardware unlock secrets */
+	case RW_ACM_CMD_SEP_CONTROL:
+		/* Hard security boundary: never spoof SEP/DTO Ratchet/TRM/hardware unlock secrets */
 		eng->stats.sepRejected++;
 		return RW_ACM_ERR_NOT_SUPPORTED;
 

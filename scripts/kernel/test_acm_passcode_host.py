@@ -8,17 +8,27 @@ Covers:
      and MiniAppleKeyStoreCore.h together:
      - DRCS v2 header framing, Ping (0x1d/0x2f), bad magic/short buffer rejection
      - Context lifecycle: Create(0x01->17B), CreateEx(0x24/0x34->21B), CreateWithExt(0x12->5B, 0x25->9B),
+       GetExternalForm(0x13 with outBuf=NULL/outCap=0 -> 0 for valid ctx, -8 for invalid/deleted),
        refcounting, Delete(0x02) full zeroization, 300s idle TTL expiry & 64-slot eviction wipe
      - Passcode credentials (types 1..4): AddCredential(0x05), ContainsCredential(0x04),
-       RemoveByType(0x09), RemoveByValue(0x06) with full secret wipe
-     - Hard security rejections (-14): biometric/SEP cred types, biometry-only VerifyPolicy
-       ("Biometry"/"TouchID"/"FaceID" exact boundary), biometric CredGetProperty(0x1b/0x36),
-       ACMSEPControl(0x33), ACMTRM*(0x2b/0x2c), GetUnlockSecret(0x32)
-     - Data & env slots: SetData(0x28), GetData(0x29), CopyData(0x35 including self-copy),
-       GetInfo(0x2e->12B), SetEnv(0x1a), GetEnv(0x19)
-     - End-to-end ACM <-> MiniAppleKeyStore real Argon2id + RFC 3394 bridge:
-       passwordless -7, wrong passcode -10 & AKS strike count, right passcode 0 + rw_acm_copy_passphrase
-       unlocking real Class A/P RFC 3394 wrapped keys, AKS backoff enforcement, zero memory leaks.
+       ContainsPassphraseWithPurpose(0x0d), RemoveByType(0x09), RemoveByValue(0x06),
+       RemovePassphraseWithPurpose(0x10 incl. global scope) with full secret wipe
+     - 23G90 VerifyPolicy(0x03) wire protocol & exact byte-level _DeserializeRequirement validation:
+       * DeviceOwnerAuthentication (passwordless -> rc=0, satisfied=0, PasscodeValidated state=1;
+         passcode set unverified -> rc=0, satisfied=0, state=1; preflight=1 never burns AKS strikes;
+         wrong passcode -> rc=0, satisfied=0, state=1 & AKS strike++; right passcode -> rc=0,
+         satisfied=1, PasscodeValidated state=2 & AKS strikes reset; AKS backoff -> satisfied=0)
+       * DeviceOwnerAuthenticationWithBiometrics -> rc=0, satisfied=0, BiometryMatched(type=3, state=1, 241B)
+       * DeviceOwnerAuthenticationWithWatch -> rc=0, satisfied=0, Companion(type=15, state=1, 20B)
+       * DeviceOwnerAuthenticationWithBiometricsOrWatch -> rc=0, satisfied=0, KofN(type=7, k=1, count=2, 281B)
+     - Hard security rejections (-14): biometric/SEP cred types, Stockholm/BiometricRatchetAuthentication/
+       FaceID/TouchID/Biometry policies, biometric CredGetProperty(0x1b/0x36), ACMKernelControl(0x1a),
+       ACMTRMLoad/Save(0x26/0x27/0x2b), ACMSecContextGetUnlockSecret(0x32), ACMSEPControl(0x33),
+       and SEP/biometry/DTO env var writes (42/43/46/51/61/62/63)
+     - 23G90 EnvVar 0x2c (SetEnv, 44B+valLen) & 0x19 (GetEnv): Variable 38 (OwnerNotPresent)
+       unset->-7, set(1B)->0, get->exact byte, clear(valLen=0)->-7, invalid ctxHandle->-8
+     - Data slots: SetData(0x28), GetData(0x29), CopyData(0x35 including self-copy), GetInfo(0x2e->12B)
+     - End-to-end ACM <-> MiniAppleKeyStore real Argon2id + RFC 3394 bridge & zero memory leaks.
 """
 import os
 import shutil
@@ -211,6 +221,130 @@ append_u32(std::vector<uint8_t> &v, uint32_t x)
 	v.insert(v.end(), tmp, tmp + 4);
 }
 
+/* Exact 23G90 _SerializeVerifyPolicy wire request builder */
+static std::vector<uint8_t>
+build_verify_req(const uint8_t handle[16], const char *policy, uint8_t preflight = 0u, uint32_t maxAge = 0u)
+{
+	std::vector<uint8_t> p(handle, handle + 16);
+	size_t n = std::strlen(policy);
+	p.insert(p.end(), (const uint8_t *)policy, (const uint8_t *)policy + n);
+	p.push_back(0u);
+	p.push_back(preflight);
+	append_u32(p, maxAge);
+	append_u32(p, 0u); /* 0 params */
+	return build_drcs(RW_ACM_CMD_VERIFY_POLICY, p);
+}
+
+/* Exact 23G90 _LibCall_ACMSetEnvironmentVariable (0x2c) wire builder (44B + valLen) */
+static std::vector<uint8_t>
+build_set_env_23g90(uint32_t varType, const std::vector<uint8_t> &val, const uint8_t *ctxHandle = nullptr)
+{
+	std::vector<uint8_t> p;
+	append_u32(p, varType);
+	append_u32(p, 2u); /* version = 2 */
+	append_u32(p, (uint32_t)val.size());
+	p.insert(p.end(), 16u, 0u); /* bagUUID[16] */
+	if (ctxHandle != nullptr) {
+		p.insert(p.end(), ctxHandle, ctxHandle + 16);
+	} else {
+		p.insert(p.end(), 16u, 0u);
+	}
+	p.insert(p.end(), val.begin(), val.end());
+	return build_drcs(RW_ACM_CMD_SET_ENV, p);
+}
+
+/* Exact 23G90 _DeserializeRequirement (0x1b235c734) structural verifier */
+struct ParsedReq {
+	uint32_t type = 0;
+	uint32_t state = 0;
+	uint32_t priority = 0;
+	uint32_t dataLen = 0;
+	uint32_t k = 0;
+	std::vector<ParsedReq> children;
+};
+
+static uint32_t
+expected_leaf_datalen(uint32_t type)
+{
+	switch (type) {
+	case 1u:  return 0x04u;
+	case 2u:  return 0x88u;
+	case 3u:  return 0xddu;
+	case 6u: case 9u: case 10u: case 12u: case 14u: case 15u:
+	case 18u: case 19u: case 22u: case 23u: case 27u: case 28u:
+		return 0x00u;
+	case 11u: return 0x08u;
+	default:  return 0xffffffffu;
+	}
+}
+
+static bool
+deserialize_requirement_23g90(const uint8_t *buf, size_t len, ParsedReq *out, size_t *consumed)
+{
+	if (buf == nullptr || len < 16u || out == nullptr || consumed == nullptr) {
+		return false;
+	}
+	uint32_t type = rw_acm_load32_le(buf + 0u);
+	uint32_t state = rw_acm_load32_le(buf + 4u);
+	uint32_t priority = rw_acm_load32_le(buf + 8u);
+	uint32_t dataLen = rw_acm_load32_le(buf + 12u);
+	if (type > 0x1cu) {
+		return false;
+	}
+	out->type = type;
+	out->state = state;
+	out->priority = priority;
+	out->dataLen = dataLen;
+	out->k = 0u;
+	out->children.clear();
+
+	const uint32_t leafMask = 0x1ffcff4eu; /* exact mask from 0x1b235c78c */
+	if (((1u << type) & leafMask) != 0u) {
+		uint32_t needData = expected_leaf_datalen(type);
+		if (needData == 0xffffffffu || needData > dataLen || len < 16u + (size_t)dataLen) {
+			return false;
+		}
+		*consumed = 16u + (size_t)dataLen;
+		return true;
+	}
+	if (type == 7u) { /* KofN */
+		if (len < 24u) return false;
+		uint32_t k = rw_acm_load32_le(buf + 16u);
+		uint32_t count = rw_acm_load32_le(buf + 20u);
+		if (count > 10u || len < 24u + (size_t)count * 8u) {
+			return false;
+		}
+		out->k = k;
+		size_t off = 24u;
+		for (uint32_t i = 0u; i < count; i++) {
+			ParsedReq ch;
+			size_t chCons = 0u;
+			if (!deserialize_requirement_23g90(buf + off, len - off, &ch, &chCons)) {
+				return false;
+			}
+			out->children.push_back(ch);
+			off += chCons;
+		}
+		*consumed = off;
+		return true;
+	}
+	return false;
+}
+
+static bool
+parse_verify_resp_23g90(const uint8_t *out, size_t outLen, uint32_t *satisfiedOut, ParsedReq *reqOut)
+{
+	if (outLen < 20u) {
+		return false;
+	}
+	*satisfiedOut = rw_acm_load32_le(out);
+	size_t consumed = 0u;
+	if (!deserialize_requirement_23g90(out + 4u, outLen - 4u, reqOut, &consumed)) {
+		return false;
+	}
+	return (4u + consumed == outLen);
+}
+
 static bool
 is_all_zero(const void *ptr, size_t n)
 {
@@ -262,13 +396,13 @@ main(void)
 	{
 		auto p1 = build_drcs(RW_ACM_CMD_PING_LEGACY);
 		auto p2 = build_drcs(RW_ACM_CMD_PING);
-		CHECK(rw_acm_dispatch_drcs(&env.acm, p1.data(), p1.size(), out, sizeof(out), &outLen) == 0 && outLen == 0,
-		    "T2.1 ping legacy 0x1d -> 0");
-		CHECK(rw_acm_dispatch_drcs(&env.acm, p2.data(), p2.size(), out, sizeof(out), &outLen) == 0 && outLen == 0,
-		    "T2.2 ping 0x2f -> 0");
+		CHECK(rw_acm_dispatch_drcs(&env.acm, p1.data(), p1.size(), nullptr, 0u, &outLen) == 0 && outLen == 0,
+		    "T2.1 ping legacy 0x1d -> 0 (outBuf=NULL)");
+		CHECK(rw_acm_dispatch_drcs(&env.acm, p2.data(), p2.size(), nullptr, 0u, &outLen) == 0 && outLen == 0,
+		    "T2.2 ping 0x2f -> 0 (outBuf=NULL)");
 	}
 
-	/* ---- T3 & T4: Create, CreateEx, CreateWithExt, Refcount & Delete wipe ---- */
+	/* ---- T3 & T4: Create, CreateEx, CreateWithExt, GetExternalForm(0x13), Refcount & Delete wipe ---- */
 	uint8_t h1[16], h2[16];
 	uint32_t id2 = 0;
 	{
@@ -290,6 +424,17 @@ main(void)
 		CHECK(rw_acm_dispatch_drcs(&env.acm, c3.data(), c3.size(), out, sizeof(out), &outLen) == 0 && outLen == 21u,
 		    "T3.6 create_ex2 0x34 -> 21B");
 		CHECK(rw_acm_load32_le(out + 17) == 3u, "T3.7 numericId == 3");
+
+		/* 23G90 GetExternalForm (0x13): outBuf=NULL, outCap=0 -> 0 for valid handle, -8 for unknown */
+		auto gef1 = build_drcs(RW_ACM_CMD_GET_EXTERNAL_FORM, std::vector<uint8_t>(h1, h1 + 16));
+		CHECK(rw_acm_dispatch_drcs(&env.acm, gef1.data(), gef1.size(), nullptr, 0u, &outLen) == 0 && outLen == 0u,
+		    "T3.8 get_external_form 0x13 valid handle (outBuf=NULL) -> 0");
+		auto gefBad = build_drcs(RW_ACM_CMD_GET_EXTERNAL_FORM, std::vector<uint8_t>(16u, 0x5au));
+		CHECK(rw_acm_dispatch_drcs(&env.acm, gefBad.data(), gefBad.size(), nullptr, 0u, &outLen) == RW_ACM_ERR_INVALID_CONTEXT,
+		    "T3.9 get_external_form 0x13 unknown handle -> -8");
+		auto gefShort = build_drcs(RW_ACM_CMD_GET_EXTERNAL_FORM, std::vector<uint8_t>(8u, 0x11u));
+		CHECK(rw_acm_dispatch_drcs(&env.acm, gefShort.data(), gefShort.size(), nullptr, 0u, &outLen) == RW_ACM_ERR_INVALID_PARAM,
+		    "T3.10 get_external_form 0x13 short payload -> -3");
 
 		/* Attach h1 via CreateWithExt (0x12) -> 5B [valid=1][isNew=0], refCount 1->2 */
 		std::vector<uint8_t> pExt(h1, h1 + 16);
@@ -336,9 +481,12 @@ main(void)
 		CHECK(!h1Slot->inUse && is_all_zero(h1Slot->passphrase, sizeof(h1Slot->passphrase)) &&
 		      is_all_zero(h1Slot->handle, sizeof(h1Slot->handle)),
 		    "T4.12 deleted slot secret & handle completely zeroed");
+		/* Deleted handle must fail GetExternalForm (0x13) with -8 */
+		CHECK(rw_acm_dispatch_drcs(&env.acm, gef1.data(), gef1.size(), nullptr, 0u, &outLen) == RW_ACM_ERR_INVALID_CONTEXT,
+		    "T4.13 get_external_form on deleted handle -> -8");
 	}
 
-	/* ---- T5 & T6: Passcode creds + Hard Rejections (-14) on Biometry/SEP/TRM ---- */
+	/* ---- T5 & T6: Passcode creds (incl. 0x0d/0x10) + 23G90 Policy Trees + Hard Rejections (-14) ---- */
 	{
 		/* Reject biometric/SEP credential types in ADD_CRED (0x05) */
 		uint32_t badTypes[] = { 0u, 5u, 6u, 7u, 10u, 23u, 0xffu };
@@ -355,7 +503,7 @@ main(void)
 		}
 		CHECK(env.acm.stats.bioRejected == 7u, "T6.2 bioRejected counter == 7");
 
-		/* Add valid passcode cred type 1..4 & query CONTAINS_CRED + REMOVE */
+		/* Add valid passcode cred type 1..4 & query CONTAINS_CRED + CONTAINS_PASS_PURP(0x0d) + REMOVE */
 		for (uint32_t pt = 1u; pt <= 4u; pt++) {
 			std::vector<uint8_t> p(h2, h2 + 16);
 			append_u32(p, pt);
@@ -376,6 +524,23 @@ main(void)
 			    "T5.2 contains_cred returns 1");
 		}
 
+		/* ContainsPassphraseWithPurpose (0x0d) -> 1, RemovePassphraseWithPurpose (0x10) -> wipes -> 0 */
+		{
+			std::vector<uint8_t> qp(h2, h2 + 16);
+			append_u32(qp, 0u); /* purpose */
+			append_u32(qp, RW_ACM_SCOPE_CONTEXT);
+			auto qpcmd = build_drcs(RW_ACM_CMD_CONTAINS_PASS_PURP, qp);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, qpcmd.data(), qpcmd.size(), out, sizeof(out), &outLen) == 0 &&
+			      outLen == 4u && rw_acm_load32_le(out) == 1u,
+			    "T5.2b contains_pass_purpose 0x0d -> 1");
+			auto rpcmd = build_drcs(RW_ACM_CMD_REMOVE_PASS_PURP, qp);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, rpcmd.data(), rpcmd.size(), nullptr, 0u, &outLen) == 0,
+			    "T5.2c remove_pass_purpose 0x10 -> 0");
+			CHECK(rw_acm_dispatch_drcs(&env.acm, qpcmd.data(), qpcmd.size(), out, sizeof(out), &outLen) == 0 &&
+			      rw_acm_load32_le(out) == 0u,
+			    "T5.2d contains_pass_purpose after remove -> 0");
+		}
+
 		/* Querying biometry credType=5 via CONTAINS_CRED honestly returns found=0 */
 		{
 			std::vector<uint8_t> q(h2, h2 + 16);
@@ -387,20 +552,8 @@ main(void)
 			    "T6.3 contains_cred(biometry=5) returns 0");
 		}
 
-		/* RemoveByType (0x09) wipes passphrase */
+		/* Re-add, test RemoveByType (0x09) and RemoveByValue (0x06) secret wipe */
 		struct RwAcmContext *h2Slot = rw_acm_find_context(&env.acm, h2, env.nowNs);
-		{
-			std::vector<uint8_t> r(h2, h2 + 16);
-			append_u32(r, RW_ACM_CRED_PASSPHRASE_ENTERED);
-			append_u32(r, RW_ACM_SCOPE_CONTEXT);
-			auto rcmd = build_drcs(RW_ACM_CMD_REMOVE_CRED_TYPE, r);
-			CHECK(rw_acm_dispatch_drcs(&env.acm, rcmd.data(), rcmd.size(), out, sizeof(out), &outLen) == 0,
-			    "T5.3 remove_cred_type 0x09 -> 0");
-			CHECK(!h2Slot->hasPassphrase && is_all_zero(h2Slot->passphrase, sizeof(h2Slot->passphrase)),
-			    "T5.4 remove_cred_type zeroes passphrase");
-		}
-
-		/* Re-add and RemoveByValue (0x06) wipes passphrase */
 		{
 			std::vector<uint8_t> p(h2, h2 + 16);
 			append_u32(p, RW_ACM_CRED_PASSPHRASE_ENTERED);
@@ -408,9 +561,21 @@ main(void)
 			append_u32(p, 4u);
 			p.insert(p.end(), { '9', '8', '7', '6' });
 			append_u32(p, RW_ACM_SCOPE_CONTEXT);
-			CHECK(rw_acm_dispatch_drcs(&env.acm, build_drcs(RW_ACM_CMD_ADD_CRED, p).data(),
-			      build_drcs(RW_ACM_CMD_ADD_CRED, p).size(), out, sizeof(out), &outLen) == 0,
-			    "T5.5 re-add cred");
+			auto addc = build_drcs(RW_ACM_CMD_ADD_CRED, p);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, addc.data(), addc.size(), out, sizeof(out), &outLen) == 0,
+			    "T5.3a re-add cred for 0x09");
+
+			std::vector<uint8_t> r(h2, h2 + 16);
+			append_u32(r, RW_ACM_CRED_PASSPHRASE_ENTERED);
+			append_u32(r, RW_ACM_SCOPE_CONTEXT);
+			auto rcmd = build_drcs(RW_ACM_CMD_REMOVE_CRED_TYPE, r);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, rcmd.data(), rcmd.size(), out, sizeof(out), &outLen) == 0,
+			    "T5.3b remove_cred_type 0x09 -> 0");
+			CHECK(!h2Slot->hasPassphrase && is_all_zero(h2Slot->passphrase, sizeof(h2Slot->passphrase)),
+			    "T5.4 remove_cred_type zeroes passphrase");
+
+			CHECK(rw_acm_dispatch_drcs(&env.acm, addc.data(), addc.size(), out, sizeof(out), &outLen) == 0,
+			    "T5.5 re-add cred for 0x06");
 			auto rmv = build_drcs(RW_ACM_CMD_REMOVE_CRED_VAL, std::vector<uint8_t>(h2, h2 + 16));
 			CHECK(rw_acm_dispatch_drcs(&env.acm, rmv.data(), rmv.size(), out, sizeof(out), &outLen) == 0,
 			    "T5.6 remove_cred_val 0x06 -> 0");
@@ -418,22 +583,44 @@ main(void)
 			    "T5.7 remove_cred_val zeroes passphrase");
 		}
 
-		/* Biometry-only policy tags in VERIFY_POLICY (exact edge lengths 6/7/8!) -> -14 */
-		const char *bioPols[] = { "FaceID", "TouchID", "Biometry", "DeviceOwnerAuthenticationWithBiometrics" };
-		for (const char *bp : bioPols) {
-			std::vector<uint8_t> p(h2, h2 + 16);
-			p.insert(p.end(), (const uint8_t *)bp, (const uint8_t *)bp + std::strlen(bp));
-			auto cmd = build_drcs(RW_ACM_CMD_VERIFY_POLICY, p);
-			int32_t rc = rw_acm_dispatch_drcs(&env.acm, cmd.data(), cmd.size(), out, sizeof(out), &outLen);
-			if (std::strcmp(bp, "DeviceOwnerAuthenticationWithBiometrics") == 0) {
-				/* "Biometrics" does not contain exact "Biometry", should fail cleanly via AKS (-7 no passcode) */
-				CHECK(rc == RW_ACM_ERR_CRED_NOT_FOUND, "T6.4 non-matching tag reaches AKS no-passcode (-7)");
-			} else {
-				CHECK(rc == RW_ACM_ERR_NOT_SUPPORTED, "T6.5 FaceID/TouchID/Biometry exact policy rejected -14");
+		/* 23G90 VerifyPolicy: Biometrics / Watch / BiometricsOrWatch return rc=0, satisfied=0 + exact ACMRequirement! */
+		{
+			uint32_t sat = 99u;
+			ParsedReq pr;
+
+			auto vb = build_verify_req(h2, "DeviceOwnerAuthenticationWithBiometrics", 1u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vb.data(), vb.size(), out, sizeof(out), &outLen) == 0 &&
+			      outLen == 241u && parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 0u && pr.type == RW_ACM_REQ_TYPE_BIOMETRY && pr.state == RW_ACM_REQ_STATE_DEFAULT &&
+			      pr.dataLen == RW_ACM_REQ_BIOMETRY_DATALEN,
+			    "T6.4 DeviceOwnerAuthenticationWithBiometrics -> rc=0, sat=0, BiometryMatched(type=3, state=1, 241B)");
+
+			auto vw = build_verify_req(h2, "DeviceOwnerAuthenticationWithWatch", 1u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vw.data(), vw.size(), out, sizeof(out), &outLen) == 0 &&
+			      outLen == 20u && parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 0u && pr.type == RW_ACM_REQ_TYPE_COMPANION && pr.state == RW_ACM_REQ_STATE_DEFAULT &&
+			      pr.dataLen == 0u,
+			    "T6.4b DeviceOwnerAuthenticationWithWatch -> rc=0, sat=0, Companion(type=15, state=1, 20B)");
+
+			auto vbw = build_verify_req(h2, "DeviceOwnerAuthenticationWithBiometricsOrWatch", 1u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vbw.data(), vbw.size(), out, sizeof(out), &outLen) == 0 &&
+			      outLen == 281u && parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 0u && pr.type == RW_ACM_REQ_TYPE_KOFN && pr.state == RW_ACM_REQ_STATE_DEFAULT &&
+			      pr.k == 1u && pr.children.size() == 2u &&
+			      pr.children[0].type == RW_ACM_REQ_TYPE_BIOMETRY && pr.children[0].state == RW_ACM_REQ_STATE_DEFAULT &&
+			      pr.children[1].type == RW_ACM_REQ_TYPE_COMPANION && pr.children[1].state == RW_ACM_REQ_STATE_DEFAULT,
+			    "T6.4c DeviceOwnerAuthenticationWithBiometricsOrWatch -> rc=0, sat=0, KofN(1-of-2: Bio|Watch, 281B)");
+
+			/* Hard-rejected SEP / Apple Pay / forged-bio policies -> -14 */
+			const char *rejPols[] = { "Stockholm", "BiometricRatchetAuthentication", "FaceID", "TouchID", "Biometry" };
+			for (const char *rp : rejPols) {
+				auto vr = build_verify_req(h2, rp, 0u);
+				CHECK(rw_acm_dispatch_drcs(&env.acm, vr.data(), vr.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_NOT_SUPPORTED,
+				    "T6.5 Stockholm/Ratchet/FaceID/TouchID/Biometry policy hard rejected -14");
 			}
 		}
 
-		/* Global & Context CredGetProperty reject biometry type 5 -> -14 */
+		/* Global & Context CredGetProperty reject biometry type 5/6 -> -14 */
 		{
 			std::vector<uint8_t> gp;
 			append_u32(gp, 5u);
@@ -450,19 +637,21 @@ main(void)
 			    "T6.7 ctx cred_prop(bio=6) -> -14");
 		}
 
-		/* Hard reject SEPControl(0x33), TRM(0x2b/0x2c), GetUnlockSecret(0x32) -> -14 */
+		/* Hard reject KernelControl(0x1a), TRM(0x26/0x27/0x2b), GetUnlockSecret(0x32), SEPControl(0x33) -> -14 */
+		uint64_t sepBefore = env.acm.stats.sepRejected;
 		uint8_t sepCmds[] = {
-			RW_ACM_CMD_SEP_CONTROL, RW_ACM_CMD_TRM_SAVE, RW_ACM_CMD_TRM_LOAD, RW_ACM_CMD_GET_UNLOCK_SECRET
+			RW_ACM_CMD_KERNEL_CONTROL, RW_ACM_CMD_TRM_LOAD, RW_ACM_CMD_TRM_SAVE,
+			RW_ACM_CMD_TRM_SAVE_ALT, RW_ACM_CMD_GET_UNLOCK_SECRET, RW_ACM_CMD_SEP_CONTROL
 		};
 		for (uint8_t sc : sepCmds) {
 			auto cmd = build_drcs(sc, std::vector<uint8_t>(h2, h2 + 16));
 			CHECK(rw_acm_dispatch_drcs(&env.acm, cmd.data(), cmd.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_NOT_SUPPORTED,
-			    "T6.8 SEP/TRM/GetUnlockSecret hard rejected -14");
+			    "T6.8 KernelControl/TRM/GetUnlockSecret/SEPControl hard rejected -14");
 		}
-		CHECK(env.acm.stats.sepRejected == 4u, "T6.9 sepRejected counter == 4");
+		CHECK(env.acm.stats.sepRejected == sepBefore + 6u, "T6.9 sepRejected counter incremented by 6");
 	}
 
-	/* ---- T7: SetData, GetData, CopyData (incl self-copy), GetInfo, EnvVar ---- */
+	/* ---- T7: SetData, GetData, CopyData (incl self-copy), GetInfo, 23G90 EnvVar 0x2c/0x19 ---- */
 	{
 		const char *blob = "ACM-DATA-BLOB-42";
 		std::vector<uint8_t> sd(h2, h2 + 16);
@@ -528,20 +717,46 @@ main(void)
 		      outLen == 12u && rw_acm_load32_le(out) == 1u && rw_acm_load32_le(out + 4) == id2,
 		    "T7.8 get_info 0x2e returns 12B [valid=1][numericId]");
 
-		/* SetEnv (0x1a) / GetEnv (0x19) */
-		std::vector<uint8_t> se;
-		append_u32(se, 42u);
-		append_u32(se, 3u);
-		se.insert(se.end(), { 'A', 'C', 'M' });
-		auto seCmd = build_drcs(RW_ACM_CMD_SET_ENV, se);
-		CHECK(rw_acm_dispatch_drcs(&env.acm, seCmd.data(), seCmd.size(), out, sizeof(out), &outLen) == 0,
-		    "T7.9 set_env 0x1a -> 0");
-		std::vector<uint8_t> ge;
-		append_u32(ge, 42u);
-		auto geCmd = build_drcs(RW_ACM_CMD_GET_ENV, ge);
-		CHECK(rw_acm_dispatch_drcs(&env.acm, geCmd.data(), geCmd.size(), out, sizeof(out), &outLen) == 0 &&
-		      outLen == 3u && std::memcmp(out, "ACM", 3) == 0,
-		    "T7.10 get_env 0x19 roundtrip exact");
+		/* 23G90 EnvVar 0x2c (SetEnv) & 0x19 (GetEnv) for Variable 38 (LACStorageKeyOwnerNotPresent) */
+		std::vector<uint8_t> ge38;
+		append_u32(ge38, 38u);
+		auto ge38Cmd = build_drcs(RW_ACM_CMD_GET_ENV, ge38);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, ge38Cmd.data(), ge38Cmd.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_CRED_NOT_FOUND,
+		    "T7.9 get_env(38) unset -> -7 (nil without LACStorageError Code=3)");
+
+		auto se38 = build_set_env_23g90(38u, { 0u }, h2);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, se38.data(), se38.size(), nullptr, 0u, &outLen) == 0,
+		    "T7.10 set_env 0x2c var=38 (OwnerNotPresent=0, valid ctx) -> 0");
+		CHECK(rw_acm_dispatch_drcs(&env.acm, ge38Cmd.data(), ge38Cmd.size(), out, sizeof(out), &outLen) == 0 &&
+		      outLen == 1u && out[0] == 0u,
+		    "T7.11 get_env 0x19 var=38 returns exact 1B {0}");
+
+		/* Clear var=38 with valLen=0 (contextless) -> subsequent get_env returns -7 */
+		auto clr38 = build_set_env_23g90(38u, {}, nullptr);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, clr38.data(), clr38.size(), nullptr, 0u, &outLen) == 0,
+		    "T7.12 set_env 0x2c var=38 valLen=0 clears slot -> 0");
+		CHECK(rw_acm_dispatch_drcs(&env.acm, ge38Cmd.data(), ge38Cmd.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_CRED_NOT_FOUND,
+		    "T7.13 get_env var=38 after clear -> -7");
+
+		/* Invalid non-zero ctxHandle on set_env -> -8 */
+		uint8_t bogusH[16];
+		std::memset(bogusH, 0xdd, sizeof(bogusH));
+		auto seBadCtx = build_set_env_23g90(38u, { 1u }, bogusH);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, seBadCtx.data(), seBadCtx.size(), nullptr, 0u, &outLen) == RW_ACM_ERR_INVALID_CONTEXT,
+		    "T7.14 set_env 0x2c invalid ctxHandle -> -8");
+
+		/* Strict security boundary: SEP/Biometry/DTO env var writes MUST return -14, reads -7 */
+		uint32_t sepVars[] = { 42u, 43u, 46u, 51u, 61u, 62u, 63u };
+		for (uint32_t sv : sepVars) {
+			auto sev = build_set_env_23g90(sv, { 1u }, nullptr);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, sev.data(), sev.size(), nullptr, 0u, &outLen) == RW_ACM_ERR_NOT_SUPPORTED,
+			    "T7.15 set_env 0x2c SEP/bio/DTO var hard rejected -14");
+			std::vector<uint8_t> gev;
+			append_u32(gev, sv);
+			auto gevCmd = build_drcs(RW_ACM_CMD_GET_ENV, gev);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, gevCmd.data(), gevCmd.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_CRED_NOT_FOUND,
+			    "T7.16 get_env 0x19 SEP/bio/DTO var -> -7 (nil)");
+		}
 	}
 
 	/* ---- T8: 300s Idle TTL Expiry & 64-slot Eviction Wipe ---- */
@@ -595,12 +810,12 @@ main(void)
 		CHECK(rw_acm_active_count(&env.acm) == 0u, "T8.10 clean slate before T9");
 	}
 
-	/* ---- T9: End-to-End ACM <-> MiniAppleKeyStore (Real Argon2id + RFC 3394 + Backoff) ---- */
+	/* ---- T9: End-to-End ACM <-> MiniAppleKeyStore (Real Argon2id + RFC 3394 + 23G90 Requirements + Backoff) ---- */
 	{
 		bool changed = false;
 		rw_aks_engine_load(&env.aks, &changed);
 
-		/* 9a. Passwordless global prop says hasPass=0 */
+		/* 9a. Passwordless global prop says hasPass=0 AND VerifyPolicy(DeviceOwnerAuthentication) -> rc=0, sat=0, PasscodeValidated(state=1) */
 		{
 			std::vector<uint8_t> gp;
 			append_u32(gp, RW_ACM_CRED_PASSPHRASE_ENTERED);
@@ -609,6 +824,18 @@ main(void)
 			CHECK(rw_acm_dispatch_drcs(&env.acm, gcmd.data(), gcmd.size(), out, sizeof(out), &outLen) == 0 &&
 			      outLen == 4u && rw_acm_load32_le(out) == 0u,
 			    "T9.1 passwordless global prop hasPass==0");
+
+			auto cr0 = build_drcs(RW_ACM_CMD_CREATE);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, cr0.data(), cr0.size(), out, sizeof(out), &outLen) == 0, "T9.1b create passwordless ctx");
+			uint8_t h0[16];
+			std::memcpy(h0, out, 16);
+			auto vp0 = build_verify_req(h0, "DeviceOwnerAuthentication", 1u);
+			uint32_t sat = 99u;
+			ParsedReq pr;
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vp0.data(), vp0.size(), out, sizeof(out), &outLen) == 0 &&
+			      outLen == 24u && parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 0u && pr.type == RW_ACM_REQ_TYPE_PASSCODE && pr.state == RW_ACM_REQ_STATE_DEFAULT,
+			    "T9.1c passwordless DeviceOwnerAuthentication -> rc=0, sat=0, PasscodeValidated(state=1) -> MechPasscode maps to -5");
 		}
 
 		/* 9b. Set real passcode "246810" in MiniAppleKeyStore */
@@ -646,17 +873,21 @@ main(void)
 		CHECK(lockChg && rw_aks_bag_unwrap(&env.aks, 6u, wrappedA, sizeof(wrappedA), unA) == RW_AKS_RET_NOT_PERMITTED,
 		    "T9.7 Class A unwrap locked -> 0xe00002e2");
 
-		/* Create ACM ctx, verify without credential -> -7 */
+		/* Create ACM ctx, verify without credential -> rc=0, sat=0, PasscodeValidated(state=1) */
 		auto cr = build_drcs(RW_ACM_CMD_CREATE);
 		CHECK(rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) == 0, "T9.8 create acm ctx");
 		uint8_t hAuth[16];
 		std::memcpy(hAuth, out, 16);
 
-		auto vpEmpty = build_drcs(RW_ACM_CMD_VERIFY_POLICY, std::vector<uint8_t>(hAuth, hAuth + 16));
-		CHECK(rw_acm_dispatch_drcs(&env.acm, vpEmpty.data(), vpEmpty.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_CRED_NOT_FOUND,
-		    "T9.9 verify_policy with no cred -> -7");
+		uint32_t sat = 99u;
+		ParsedReq pr;
+		auto vpEmpty = build_verify_req(hAuth, "DeviceOwnerAuthentication", 0u);
+		CHECK(rw_acm_dispatch_drcs(&env.acm, vpEmpty.data(), vpEmpty.size(), out, sizeof(out), &outLen) == 0 &&
+		      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+		      sat == 0u && pr.type == RW_ACM_REQ_TYPE_PASSCODE && pr.state == RW_ACM_REQ_STATE_DEFAULT,
+		    "T9.9 verify_policy with no cred -> rc=0, sat=0, PasscodeValidated(state=1)");
 
-		/* Attach WRONG passcode -> VERIFY_POLICY fails (-10) & increments AKS strike */
+		/* Attach WRONG passcode: preflight=1 must NOT burn an AKS strike; preflight=0 increments AKS strike & returns sat=0 */
 		{
 			std::vector<uint8_t> ap(hAuth, hAuth + 16);
 			append_u32(ap, RW_ACM_CRED_PASSPHRASE_ENTERED);
@@ -667,9 +898,17 @@ main(void)
 			auto ac = build_drcs(RW_ACM_CMD_ADD_CRED, ap);
 			CHECK(rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen) == 0,
 			    "T9.10 attach wrong passcode");
-			auto vp = build_drcs(RW_ACM_CMD_VERIFY_POLICY, std::vector<uint8_t>(hAuth, hAuth + 16));
-			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_AUTH_FAILED,
-			    "T9.11 wrong passcode verify_policy -> -10");
+
+			auto vpPre = build_verify_req(hAuth, "DeviceOwnerAuthentication", 1u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vpPre.data(), vpPre.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) && sat == 0u && env.aks.record.failedAttempts == 0u,
+			    "T9.10b preflight=1 does not burn AKS strike");
+
+			auto vp = build_verify_req(hAuth, "DeviceOwnerAuthentication", 0u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 0u && pr.type == RW_ACM_REQ_TYPE_PASSCODE && pr.state == RW_ACM_REQ_STATE_DEFAULT,
+			    "T9.11 wrong passcode verify_policy -> rc=0, sat=0, state=1");
 			CHECK(env.aks.record.failedAttempts == 1u, "T9.12 AKS failedAttempts incremented to 1");
 		}
 
@@ -684,7 +923,7 @@ main(void)
 			    "T9.13 ctx cred_prop(failedAttempts) == 1");
 		}
 
-		/* Attach RIGHT passcode -> VERIFY_POLICY succeeds (0) and resets AKS strikes */
+		/* Attach RIGHT passcode -> VERIFY_POLICY succeeds (rc=0, sat=1, state=2) and resets AKS strikes */
 		{
 			std::vector<uint8_t> ap(hAuth, hAuth + 16);
 			append_u32(ap, RW_ACM_CRED_PASSPHRASE_ENTERED);
@@ -695,13 +934,24 @@ main(void)
 			auto ac = build_drcs(RW_ACM_CMD_ADD_CRED, ap);
 			CHECK(rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen) == 0,
 			    "T9.14 attach right passcode");
-			auto vp = build_drcs(RW_ACM_CMD_VERIFY_POLICY, std::vector<uint8_t>(hAuth, hAuth + 16));
-			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0,
-			    "T9.15 right passcode verify_policy -> 0");
+			auto vp = build_verify_req(hAuth, "DeviceOwnerAuthentication", 0u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 1u && pr.type == RW_ACM_REQ_TYPE_PASSCODE && pr.state == RW_ACM_REQ_STATE_SATISFIED,
+			    "T9.15 right passcode verify_policy -> rc=0, sat=1, PasscodeValidated(state=2)");
 			CHECK(env.aks.record.failedAttempts == 0u, "T9.16 AKS failedAttempts reset to 0");
-			/* Cached verified flag -> second call also 0 */
-			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0,
-			    "T9.17 second verify_policy hits cached verified -> 0");
+			/* Cached verified flag -> preflight=1 & second call also return sat=1, state=2 */
+			auto vpPre = build_verify_req(hAuth, "DeviceOwnerAuthentication", 1u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vpPre.data(), vpPre.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 1u && pr.state == RW_ACM_REQ_STATE_SATISFIED,
+			    "T9.17 cached verified hits sat=1 on preflight=1");
+			/* Even with verified passcode, Biometrics-only MUST NEVER be satisfied! */
+			auto vb = build_verify_req(hAuth, "DeviceOwnerAuthenticationWithBiometrics", 0u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vb.data(), vb.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 0u && pr.type == RW_ACM_REQ_TYPE_BIOMETRY && pr.state == RW_ACM_REQ_STATE_DEFAULT,
+			    "T9.17b verified passcode NEVER satisfies Biometrics-only policy");
 		}
 
 		/* Kernel bridge: rw_acm_copy_passphrase -> AKS unlock -> real Class A & P RFC 3394 unwrap! */
@@ -738,9 +988,10 @@ main(void)
 				append_u32(ap, RW_ACM_SCOPE_CONTEXT);
 				auto ac = build_drcs(RW_ACM_CMD_ADD_CRED, ap);
 				CHECK(rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen) == 0, "T9.22 add bad");
-				auto vp = build_drcs(RW_ACM_CMD_VERIFY_POLICY, std::vector<uint8_t>(hAuth, hAuth + 16));
-				CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_AUTH_FAILED,
-				    "T9.23 bad strike rejected -10");
+				auto vp = build_verify_req(hAuth, "DeviceOwnerAuthentication", 0u);
+				CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0 &&
+				      parse_verify_resp_23g90(out, outLen, &sat, &pr) && sat == 0u,
+				    "T9.23 bad strike -> rc=0, sat=0");
 			}
 			/* Check propId=3 reports blockedSec > 0 */
 			std::vector<uint8_t> gp;
@@ -751,7 +1002,7 @@ main(void)
 			      rw_acm_load32_le(out) >= 50u,
 			    "T9.24 global prop blockedSec >= 50s after 5 strikes");
 
-			/* Even right passcode MUST fail during backoff */
+			/* Even right passcode MUST NOT satisfy during backoff */
 			std::vector<uint8_t> ap(hAuth, hAuth + 16);
 			append_u32(ap, RW_ACM_CRED_PASSPHRASE_ENTERED);
 			ap.insert(ap.end(), 24, 0u);
@@ -760,14 +1011,17 @@ main(void)
 			append_u32(ap, RW_ACM_SCOPE_CONTEXT);
 			auto ac = build_drcs(RW_ACM_CMD_ADD_CRED, ap);
 			CHECK(rw_acm_dispatch_drcs(&env.acm, ac.data(), ac.size(), out, sizeof(out), &outLen) == 0, "T9.25 attach good during backoff");
-			auto vp = build_drcs(RW_ACM_CMD_VERIFY_POLICY, std::vector<uint8_t>(hAuth, hAuth + 16));
-			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == RW_ACM_ERR_AUTH_FAILED,
-			    "T9.26 right passcode blocked during AKS backoff");
+			auto vp = build_verify_req(hAuth, "DeviceOwnerAuthentication", 0u);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) && sat == 0u,
+			    "T9.26 right passcode blocked during AKS backoff (sat=0)");
 
-			/* Advance 61s -> backoff clears -> right passcode passes! */
+			/* Advance 61s -> backoff clears -> right passcode satisfies (sat=1, state=2)! */
 			env.nowNs += 61ULL * 1000000000ULL;
-			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0,
-			    "T9.27 right passcode succeeds after backoff expires");
+			CHECK(rw_acm_dispatch_drcs(&env.acm, vp.data(), vp.size(), out, sizeof(out), &outLen) == 0 &&
+			      parse_verify_resp_23g90(out, outLen, &sat, &pr) &&
+			      sat == 1u && pr.state == RW_ACM_REQ_STATE_SATISFIED,
+			    "T9.27 right passcode satisfies after backoff expires (sat=1, state=2)");
 		}
 	}
 
@@ -806,7 +1060,12 @@ def static_audit() -> None:
     assert "in->prepare()" in acm_cpp and "out->prepare()" in acm_cpp
     assert "hw" in acm_cpp and "nx789j_acm" in acm_cpp
     assert "CTLFLAG_RD" in acm_cpp
-    assert "rw_acm_payload_has_biometry_policy" in acm_h and "rw_acm_payload_has_biometry_policy" in acm_cpp
+    # Ensure 23G90 DRCS opcodes & shared verify serializer are wired in both .h and .cpp
+    assert "RW_ACM_CMD_GET_EXTERNAL_FORM" in acm_h
+    assert "RW_ACM_CMD_SET_ENV" in acm_h and "= 0x2cu" in acm_h
+    assert "rw_acm_parse_verify_policy" in acm_h and "rw_acm_parse_verify_policy" in acm_cpp
+    assert "rw_acm_encode_verify_response" in acm_h and "rw_acm_encode_verify_response" in acm_cpp
+    assert "rw_acm_is_sep_or_bio_env_var" in acm_h
     # Lock-free verify path: gACMLock unlocked before MiniAppleKeyStoreVerifyPasscodeKernel
     v_idx = acm_cpp.index("MiniAppleKeyStoreVerifyPasscodeKernel(snapPass")
     u_idx = acm_cpp.rindex("IOLockUnlock(gACMLock);", 0, v_idx)
