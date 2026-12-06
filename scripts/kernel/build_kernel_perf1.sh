@@ -1135,7 +1135,9 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_cam_m2_dynamic_cdm_host.py \
     scripts/kernel/test_keystore_passcode_host.py \
     scripts/kernel/test_acm_passcode_host.py \
-    scripts/kernel/test_bio_face_host.py; do
+    scripts/kernel/test_bio_face_host.py \
+    scripts/kernel/test_store26_host.py \
+    scripts/kernel/test_ne26_host.py; do
     suite="$(basename "$suite_rel")"
     echo "--- Running $suite ---"
     suite_args=()

@@ -86,6 +86,14 @@ def gate1_static_and_lf() -> None:
     assert "verifySignature:forData:error:" in mtxt and "verifyPrimeSignature:error:" in mtxt
     assert "hook_fp_verifySig" in mtxt and "hook_fp_verifyPrime" in mtxt and "rw_fp_should_accept_verify" in mtxt
     assert "rw_kbsync_sanitize_hw_guid" in mtxt and '"AMSDevice"' in mtxt and '"deviceGUID"' in mtxt and "&hw=%s" in mtxt
+    # v58 (#883): hook_update_sf returns AMSBinaryPromise promiseWithSuccess, hook_acct_for_media guards local != nil,
+    # dead 23G90 hook_after_updating removed, and purchase diag hooks armed.
+    assert "AMSBinaryPromise" in mtxt and "promiseWithSuccess" in mtxt
+    assert "rw_store_acct_for_media_decide" in mtxt
+    assert "hook_after_updating" not in mtxt and "_ams_localiTunesAccountAfterUpdatingStorefront:" not in mtxt
+    assert "ASDPurchaseManager" in mtxt and "startPurchase:withResultHandler:" in mtxt
+    assert "AMSPurchaseRequestEncoder" in mtxt and "encodeRequest" in mtxt
+    assert 'strcmp(base, "AppStoreDaemon") == 0' in mtxt
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -133,6 +141,8 @@ def gate1_static_and_lf() -> None:
     assert "itunesstored" in pack_txt and "amsengagementd" in pack_txt and "storekitd" in pack_txt
     assert "com.redwood.sapd.plist" in pack_txt
     assert "com.apple.akd.plist" in pack_txt and "patch_akd_plist" in pack_txt
+    assert "com.apple.passd.plist" in pack_txt and "sanitize_passd_plist" in pack_txt
+    assert "com.apple.passd.in-app-payment" in pack_txt and "com.apple.passd.payment" in pack_txt and "com.apple.passd.library" in pack_txt
     assert "mobileactivationd" in pack_txt and "appleaccountd" in pack_txt
     assert 'store_entry = old_store_entry + " Preferences"' in pack_txt
     assert "len(ic_txt) < 4000" in pack_txt
@@ -151,6 +161,12 @@ def gate1_static_and_lf() -> None:
     assert "RW_NE_FLAG_PATH_PRIMARY" in netxt and "fstat(fd, &st)" in netxt
     assert "O_NOFOLLOW | O_NONBLOCK" in netxt and "invalidate" in netxt
     assert "O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK" in netxt
+    # v58 (R3.2): NEUserNotification must NEVER be sent unrecognized createLAContext selector
+    assert "createLAContext" not in netxt
+    assert "LocalAuthentication.framework/LocalAuthentication" in netxt
+    assert "RTLD_LAZY | RTLD_GLOBAL" in netxt
+    assert "rw_ne_alloc_init_la_context" in netxt
+    assert 'sel_registerName("release")' in netxt
     print("  PASS: static & LF hygiene verified")
 
 
@@ -659,6 +675,12 @@ int main(void) {
     assert(rw_ams_prov_task_should_relay(true, 1L, UINT64_MAX - 1ULL, 32u) == false);
     assert(rw_ams_prov_task_should_relay(true, 3L, 123456ULL, 32u) == false);
 
+    /* 11. #883 hook_acct_for_media nil-local guard */
+    assert(rw_store_acct_for_media_decide(true, true) == RW_LOCAL_ACCT_PROMISE_LOCAL);
+    assert(rw_store_acct_for_media_decide(false, true) == RW_LOCAL_ACCT_PASSTHROUGH);
+    assert(rw_store_acct_for_media_decide(true, false) == RW_LOCAL_ACCT_PASSTHROUGH);
+    assert(rw_store_acct_for_media_decide(false, false) == RW_LOCAL_ACCT_PASSTHROUGH);
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }
@@ -909,7 +931,61 @@ def gate3_pack_ast_check() -> None:
     upgraded = base_ic.replace(old_store, new_store, 1)
     assert upgraded.count("/redwood/lib/libredwood26_store.dylib") == 1
     assert new_store in upgraded and len(upgraded) < 4000
-    print(f"  PASS: pack_t155_full_platform.py AST + patch_akd_plist + patch_homed_plist + Jetsam v47 + inject.conf ({len(upgraded)} B < 4000 B) valid")
+
+    # v58 (#883): Verify sanitize_passd_plist strips all 20 non-payment services & background wakeups
+    import pack_t155_full_platform as pfp
+    stock_passd_sample = plistlib.dumps({
+        "Label": "com.apple.passd",
+        "UserName": "mobile",
+        "EnableTransactions": True,
+        "POSIXSpawnType": "Adaptive",
+        "ProgramArguments": ["/System/Library/PrivateFrameworks/PassKitCore.framework/passd"],
+        "PublishesEvents": ["com.apple.passd.matching"],
+        "LaunchEvents": {
+            "com.apple.notifyd.matching": {
+                "com.apple.mobile.keybagd.first_unlock": {"Notification": "com.apple.mobile.keybagd.first_unlock"}
+            }
+        },
+        "MachServices": {
+            "com.apple.passd.in-app-payment": True,
+            "com.apple.passd.payment": True,
+            "com.apple.passd.library": True,
+            "com.apple.passd.cloud-store": True,
+            "com.apple.passd.aps": True,
+            "com.apple.private.alloy.applepay-idswake": True,
+            "com.apple.private.alloy.applepay.sharing-idswake": True,
+            "com.apple.passd.nf-events": True,
+            "com.apple.passd.account": True,
+            "com.apple.passd.peer-payment": True,
+            "com.apple.usernotifications.delegate.com.apple.Passbook": True,
+        },
+    })
+    passd_b, passd_rep = pfp.sanitize_passd_plist(stock_passd_sample)
+    passd_d = plistlib.loads(passd_b)
+    assert passd_d["Label"] == "com.apple.passd"
+    assert passd_d["RunAtLoad"] is False and passd_d["KeepAlive"] is False and passd_d["EnablePressuredExit"] is True
+    assert "LaunchEvents" not in passd_d and "PublishesEvents" not in passd_d and "Disabled" not in passd_d
+    assert set(passd_d["MachServices"].keys()) == {
+        "com.apple.passd.in-app-payment",
+        "com.apple.passd.payment",
+        "com.apple.passd.library",
+    }
+    assert passd_rep["mach_services_kept"] == 3 and passd_rep["mach_services_dropped"] == 8
+    try:
+        pfp.sanitize_passd_plist(plistlib.dumps({
+            "Label": "com.apple.passd",
+            "MachServices": {"com.apple.passd.cloud-store": True},
+        }))
+        raise AssertionError("Expected ValueError for passd plist missing required MachServices")
+    except ValueError:
+        pass
+    # Also AST-validate the embedded PYPASSD block in pack_t155_full_platform.py
+    pack_src = PACK_PY.read_text(encoding="utf-8")
+    p0 = pack_src.index("<<'PYPASSD'\n") + len("<<'PYPASSD'\n")
+    p1 = pack_src.index("\nPYPASSD\n", p0)
+    pypassd_src = pack_src[p0:p1].replace("{{", "{").replace("}}", "}")
+    ast.parse(pypassd_src, filename="PYPASSD")
+    print(f"  PASS: pack_t155_full_platform.py AST + patch_akd_plist + sanitize_passd_plist + Jetsam v47 + inject.conf ({len(upgraded)} B < 4000 B) valid")
 
 
 def main() -> int:

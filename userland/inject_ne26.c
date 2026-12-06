@@ -42,6 +42,7 @@
 #define RW_NE_FLAG_PATH_PRIMARY  "/private/var/hakios/ne_vpn_compat"
 #define RW_NE_FLAG_PATH_FALLBACK "/private/var/preferences/com.apple.networkextension.hakios_compat"
 #define RW_NE_FLAG_MAX_BYTES     256
+#define RW_LA_FRAMEWORK_PATH     "/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication"
 #define RW_LA_ERROR_DOMAIN       "com.apple.LocalAuthentication"
 #define RW_LA_POLICY_OWNER_AUTH  2L
 #define RW_LA_ERR_INVALID_CTX    (-10L)
@@ -170,19 +171,23 @@ rw_ne_read_flag_file_uid(const char *path, uid_t expected_uid)
 }
 #endif /* !_WIN32 */
 
-#ifndef RW_NE_HOST_TEST
+#if !defined(RW_NE_HOST_TEST) || defined(RW_NE_MOCK_OBJC_TEST)
 
+#ifndef RW_NE_MOCK_OBJC_TEST
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#endif
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifndef RW_NE_MOCK_OBJC_TEST
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
+#endif
 
 typedef BOOL (*rw_should_prompt_fn_t)(id, SEL);
 typedef int (*rw_mkb_lock_state_fn_t)(CFDictionaryRef);
@@ -193,6 +198,9 @@ static volatile int g_log_count = 0;
 static pthread_mutex_t g_mkb_lock = PTHREAD_MUTEX_INITIALIZER;
 static rw_mkb_lock_state_fn_t g_mkb_fn = NULL;
 static volatile int g_mkb_resolved = 0;
+static pthread_mutex_t g_la_lock = PTHREAD_MUTEX_INITIALIZER;
+static Class g_la_ctx_cls = Nil;
+static volatile int g_la_resolved = 0;
 
 static void
 rw_ne_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -221,12 +229,14 @@ rw_ne_log(const char *fmt, ...)
 	}
 }
 
+#ifndef RW_NE_MOCK_OBJC_TEST
 static bool
 rw_ne_compat_flag_enabled(void)
 {
 	return rw_ne_read_flag_file_uid(RW_NE_FLAG_PATH_PRIMARY, (uid_t)0) ||
 	       rw_ne_read_flag_file_uid(RW_NE_FLAG_PATH_FALLBACK, (uid_t)0);
 }
+#endif
 
 static int
 rw_ne_query_mkb_lock_state(void)
@@ -246,6 +256,41 @@ rw_ne_query_mkb_lock_state(void)
 	}
 	fn = __atomic_load_n(&g_mkb_fn, __ATOMIC_ACQUIRE);
 	return fn != NULL ? fn(NULL) : -1;
+}
+
+static Class
+rw_ne_resolve_la_context_class(void)
+{
+	if (!__atomic_load_n(&g_la_resolved, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&g_la_lock);
+		if (!__atomic_load_n(&g_la_resolved, __ATOMIC_RELAXED)) {
+			Class cls = objc_getClass("LAContext");
+			if (cls == Nil) {
+				(void)dlopen(RW_LA_FRAMEWORK_PATH, RTLD_LAZY | RTLD_GLOBAL);
+				cls = objc_getClass("LAContext");
+			}
+			if (cls != Nil) {
+				__atomic_store_n(&g_la_ctx_cls, cls, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_la_resolved, 1, __ATOMIC_RELEASE);
+			}
+		}
+		pthread_mutex_unlock(&g_la_lock);
+	}
+	return __atomic_load_n(&g_la_ctx_cls, __ATOMIC_ACQUIRE);
+}
+
+static id
+rw_ne_alloc_init_la_context(void)
+{
+	Class la_cls = rw_ne_resolve_la_context_class();
+	if (la_cls == Nil) {
+		return nil;
+	}
+	id raw = ((id (*)(id, SEL))objc_msgSend)((id)la_cls, sel_registerName("alloc"));
+	if (raw == nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(raw, sel_registerName("init"));
 }
 
 static bool
@@ -280,7 +325,7 @@ hook_should_prompt_local_auth(id self, SEL _cmd)
 
 	void *pool = objc_autoreleasePoolPush();
 	BOOL skip = NO;
-	id ctx = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("createLAContext"));
+	id ctx = rw_ne_alloc_init_la_context();
 	if (ctx != nil) {
 		id err = nil;
 		BOOL can = ((BOOL (*)(id, SEL, long, id *))objc_msgSend)(
@@ -293,8 +338,10 @@ hook_should_prompt_local_auth(id self, SEL _cmd)
 			(void)rw_ne_cfstr_to_cstr(dom, dom_buf, sizeof(dom_buf));
 			code = ((long (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
 		}
-		/* Explicitly invalidate transient coreauthd XPC session before pool drain (C2). */
+		/* Explicitly invalidate transient coreauthd XPC session and balance +1 alloc/init ownership (C2). */
 		((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("invalidate"));
+		((void (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("release"));
+		ctx = nil;
 		if (rw_ne_should_skip_local_auth_no_passcode(
 		        true, true, lock_state, can ? true : false, dom_buf[0] ? dom_buf : NULL, code)) {
 			skip = YES;
@@ -337,6 +384,7 @@ rw_ne_hook_class_method(const char *cls_name, const char *sel_name, IMP replacem
 	return true;
 }
 
+#ifndef RW_NE_MOCK_OBJC_TEST
 __attribute__((constructor))
 static void
 redwood_ne26_init(void)
@@ -361,4 +409,5 @@ redwood_ne26_init(void)
 	}
 }
 
-#endif /* !RW_NE_HOST_TEST */
+#endif /* !RW_NE_MOCK_OBJC_TEST */
+#endif /* !RW_NE_HOST_TEST || RW_NE_MOCK_OBJC_TEST */

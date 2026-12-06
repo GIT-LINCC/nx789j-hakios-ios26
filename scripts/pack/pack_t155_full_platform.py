@@ -29,9 +29,11 @@ Hard Isolation & Safety:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -65,6 +67,87 @@ EXPECTED_AUDIOMXD_DYLIB_SHA = "2d87f458174a13c8dd68d861325ba9a48590e1f5a594ea1a2
 VENDOR_BOOT_BYTES = 100_663_296
 LOADER_CMDLINE_MARGIN = 96
 BOOT_LINE_MAX_EFFECTIVE = 1023
+
+# v58 (#883): Minimal on-demand com.apple.passd.plist MachServices required for App Store
+# AMSPaymentSheetTask (strictly strips cloud-store, aps, alloy*, nf-events, and all non-payment services).
+PASSD_ALLOWED_MACH_SERVICES = (
+    "com.apple.passd.in-app-payment",
+    "com.apple.passd.payment",
+    "com.apple.passd.library",
+)
+PASSD_FORBIDDEN_MACH_TOKENS = (
+    "cloud-store",
+    ".aps",
+    "alloy",
+    "nf-events",
+    "usernotifications.delegate",
+)
+PASSD_THROTTLE_INTERVAL_SECS = 60
+PASSD_EXIT_TIMEOUT_SECS = 5
+
+
+def sanitize_passd_plist(raw_bytes: bytes) -> tuple[bytes, dict]:
+    """Sanitize stock 23G90 com.apple.passd.plist to minimal on-demand App Store payment sheet only."""
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.passd":
+        raise ValueError("input plist is not com.apple.passd")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.passd.plist missing MachServices")
+    missing_req = [s for s in PASSD_ALLOWED_MACH_SERVICES if s not in orig_ms]
+    if missing_req:
+        raise ValueError(f"com.apple.passd.plist missing required MachServices: {missing_req}")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("Disabled", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    kept_ms = {svc: True for svc in PASSD_ALLOWED_MACH_SERVICES}
+    dropped_ms = sorted(svc for svc in orig_ms if svc not in kept_ms)
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["KeepAlive"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ThrottleInterval"] = PASSD_THROTTLE_INTERVAL_SECS
+    patched["ExitTimeOut"] = PASSD_EXIT_TIMEOUT_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.passd"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["KeepAlive"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == PASSD_THROTTLE_INTERVAL_SECS
+    assert check["ExitTimeOut"] == PASSD_EXIT_TIMEOUT_SECS
+    for k in ("LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+        assert k not in check
+    assert set(check["MachServices"].keys()) == set(PASSD_ALLOWED_MACH_SERVICES)
+    for svc in check["MachServices"]:
+        assert not any(tok in svc.lower() for tok in PASSD_FORBIDDEN_MACH_TOKENS)
+
+    report = {
+        "label": check["Label"],
+        "run_at_load": check["RunAtLoad"],
+        "keep_alive": check["KeepAlive"],
+        "enable_pressured_exit": check["EnablePressuredExit"],
+        "removed_keys": removed_keys,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+        "mach_services_dropped": len(dropped_ms),
+        "kept_services": sorted(check["MachServices"].keys()),
+    }
+    return out, report
 
 
 def sha256_file(path: Path) -> str:
@@ -1182,6 +1265,81 @@ total_ld = len(list(ld_dir.glob("*.plist")))
 print(f"  akd sanitized on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{rep['mach_services_kept']}} MachServices, 0 collisions, RunAtLoad={{rep['run_at_load']}})")
 PYAK
 
+# 3a-1b5. Restore & sanitize stock 23G90 com.apple.passd.plist (v58 #883: minimal on-demand App Store payment sheet only, 0 cloud-store/aps/alloy/nf-events, 0 collisions)
+PYTHONDONTWRITEBYTECODE=1 python3 - "$STAGE" "$RO_BB_RE" "$RO_BASE/repo/userland/apfs-work/apfs-tool" <<'PYPASSD'
+import copy, os, plistlib, subprocess, sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+ro_bb_re = Path(sys.argv[2])
+apfs_tool = Path(sys.argv[3])
+ld_dir = stage / "LaunchDaemons"
+la_dir = stage / "LaunchAngels"
+fname = "com.apple.passd.plist"
+cached = ro_bb_re / "extracted" / fname
+dmg = ro_bb_re / "dmg/rootfs_out/094-95416-090.dmg"
+if cached.is_file():
+    raw = cached.read_bytes()
+else:
+    assert dmg.is_file(), f"Missing {{cached}} and {{dmg}}"
+    env = dict(os.environ, APFS_TOOL_VOLUME="0")
+    r = subprocess.run([str(apfs_tool), "cat", str(dmg), f"/System/Library/LaunchDaemons/{{fname}}"], capture_output=True, env=env, check=True)
+    raw = r.stdout
+
+allowed = (
+    "com.apple.passd.in-app-payment",
+    "com.apple.passd.payment",
+    "com.apple.passd.library",
+)
+forbidden_tokens = ("cloud-store", ".aps", "alloy", "nf-events", "usernotifications.delegate")
+orig = plistlib.loads(raw)
+assert isinstance(orig, dict) and orig.get("Label") == "com.apple.passd", "Unexpected passd plist"
+orig_ms = orig.get("MachServices")
+assert isinstance(orig_ms, dict) and all(s in orig_ms for s in allowed), "Missing required passd MachServices"
+
+patched = copy.deepcopy(orig)
+for k in ("Disabled", "LaunchEvents", "PublishesEvents", "BackgroundTasks"):
+    patched.pop(k, None)
+patched["MachServices"] = {{svc: True for svc in allowed}}
+patched["RunAtLoad"] = False
+patched["KeepAlive"] = False
+patched["EnablePressuredExit"] = True
+patched["EnableTransactions"] = True
+patched["ThrottleInterval"] = 60
+patched["ExitTimeOut"] = 5
+patched["StandardOutPath"] = "/dev/null"
+patched["StandardErrorPath"] = "/dev/null"
+patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+sanitized = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+chk = plistlib.loads(sanitized)
+assert chk["Label"] == "com.apple.passd"
+assert chk["RunAtLoad"] is False and chk["KeepAlive"] is False and chk["EnablePressuredExit"] is True
+assert set(chk["MachServices"].keys()) == set(allowed)
+assert all(not any(tok in s.lower() for tok in forbidden_tokens) for s in chk["MachServices"])
+
+passd_svcs = set(allowed)
+for d in (ld_dir, la_dir):
+    if not d.is_dir():
+        continue
+    for p in sorted(d.glob("*.plist")):
+        if p.name in (fname, "com.apple.jetsamproperties.V53.plist"):
+            continue
+        od = plistlib.loads(p.read_bytes())
+        if od.get("Disabled") is True:
+            continue
+        oms = od.get("MachServices")
+        if isinstance(oms, dict):
+            ov = passd_svcs & set(oms.keys())
+            assert not ov, f"passd MachService collision with {{d.name}}/{{p.name}}: {{sorted(ov)}}"
+
+dst = ld_dir / fname
+dst.write_bytes(sanitized)
+os.chmod(dst, 0o644)
+total_ld = len(list(ld_dir.glob("*.plist")))
+print(f"  passd sanitized minimal on-demand staged OK (total LaunchDaemons={{total_ld}}, kept={{len(allowed)}}/{{len(orig_ms)}} MachServices, 0 collisions, RunAtLoad=False, KeepAlive=False, EnablePressuredExit=True)")
+PYPASSD
+
 # 3a-1c. Optional v18 P0 audiomxd anonymous XPC stub dylib (eliminates 5,421/s endpointmanager.xpc storm)
 if [ -n "{audiomxd_remote_str}" ]; then
   test -s "{audiomxd_remote_str}"
@@ -1342,7 +1500,7 @@ test -s "$STAGE/bin/spectra_test"
 test -s "$STAGE/bin/pdaf_probe"
 test -s "$STAGE/bin/rwtouch"
 "$CODESIGN" -v "$STAGE/bin/rwtouch"
-python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" <<'PYCHK'
+python3 - "$STAGE/LaunchDaemons/com.apple.jetsamproperties.V53.plist" "$STAGE/LaunchDaemons/com.apple.bluetoothd.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.apple.sharingd.plist" "$STAGE/LaunchDaemons/com.apple.corespotlightservice.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.apple.passd.plist" <<'PYCHK'
 import plistlib, sys
 from pathlib import Path
 v53 = plistlib.loads(Path(sys.argv[1]).read_bytes())["Version4"]
@@ -1411,7 +1569,12 @@ cs_pl = plistlib.loads(Path(sys.argv[5]).read_bytes())
 assert cs_pl["RunAtLoad"] is False and cs_pl["EnablePressuredExit"] is True and cs_pl["EnableTransactions"] is True and cs_pl["ThrottleInterval"] == 60
 assert "KeepAlive" not in cs_pl and "PublishesEvents" not in cs_pl and "LaunchEvents" not in cs_pl
 assert set(cs_pl["MachServices"].keys()) == {{"com.apple.corespotlightservice"}}
-print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
+passd_pl = plistlib.loads(Path(sys.argv[9]).read_bytes())
+assert passd_pl["Label"] == "com.apple.passd"
+assert passd_pl["RunAtLoad"] is False and passd_pl["KeepAlive"] is False and passd_pl["EnablePressuredExit"] is True
+assert "LaunchEvents" not in passd_pl and "PublishesEvents" not in passd_pl and "Disabled" not in passd_pl
+assert set(passd_pl["MachServices"].keys()) == {{"com.apple.passd.in-app-payment", "com.apple.passd.payment", "com.apple.passd.library"}}
+print("  POST-OVERLAY ALL t155-full-platform v29 + BB + Cam M0 (384/512M) + Files/ShareSheet/sharingd/corespotlightservice/passd + Wave-2/3/4 Jetsam/bluetoothd/rwtouch ASSERTIONS PASS!")
 PYCHK
 
 echo "=== [4/7] Packing root-t155-fp.apfs + apfsck -cw + isolated apfs-tool census (Wave-2 0-udiv apfs_lib.c) ==="
@@ -1615,6 +1778,7 @@ meta = {{
     "poster_dylib_sha": sha(stage / "lib/libredwood26_poster.dylib"),
     "poster_dylib_bytes": (stage / "lib/libredwood26_poster.dylib").stat().st_size,
     "corespotlightservice_staged": (stage / "LaunchDaemons/com.apple.corespotlightservice.plist").is_file(),
+    "passd_staged": (stage / "LaunchDaemons/com.apple.passd.plist").is_file(),
     "bb_dylib_sha": sha(stage / "lib/libredwood26_bb.dylib"),
     "bb_dylib_bytes": (stage / "lib/libredwood26_bb.dylib").stat().st_size,
     "store_dylib_sha": sha(stage / "lib/libredwood26_store.dylib"),

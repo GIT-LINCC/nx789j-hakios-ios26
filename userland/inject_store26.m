@@ -201,6 +201,19 @@ rw_ams_prov_task_should_relay(bool loopback_enabled, long type, uint64_t dsid, s
 	return false;
 }
 
+typedef enum {
+	RW_LOCAL_ACCT_PASSTHROUGH = 0,
+	RW_LOCAL_ACCT_PROMISE_LOCAL = 1,
+} rw_local_acct_action_t;
+
+static inline rw_local_acct_action_t
+rw_store_acct_for_media_decide(bool has_local_acct, bool has_promise_cls)
+{
+	return (has_local_acct && has_promise_cls)
+	    ? RW_LOCAL_ACCT_PROMISE_LOCAL
+	    : RW_LOCAL_ACCT_PASSTHROUGH;
+}
+
 static inline bool
 rw_kbsync_sanitize_hw_guid(const char *raw, char *out, size_t cap)
 {
@@ -979,27 +992,18 @@ rw_teach_account_promise(void)
 	}
 }
 
-static id (*orig_after_updating)(id, SEL, id);
-static id
-hook_after_updating(id self, SEL _cmd, id sf)
-{
-	(void)_cmd;
-	(void)sf;
-	return ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
-}
-
 static id (*orig_acct_for_media)(id, SEL, id, BOOL);
 static id
 hook_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf)
 {
-	(void)_cmd;
-	(void)mediaType;
-	(void)updateSf;
 	rw_teach_account_promise();
 	id local = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("ams_localiTunesAccount"));
 	Class promiseCls = objc_getClass("AMSPromise");
-	if (promiseCls != Nil) {
+	if (rw_store_acct_for_media_decide(local != nil, promiseCls != Nil) == RW_LOCAL_ACCT_PROMISE_LOCAL) {
 		return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
+	}
+	if (orig_acct_for_media != NULL) {
+		return orig_acct_for_media(self, _cmd, mediaType, updateSf);
 	}
 	return nil;
 }
@@ -1008,10 +1012,72 @@ static id (*orig_update_sf)(id, SEL, id);
 static id
 hook_update_sf(id self, SEL _cmd, id account)
 {
-	(void)self;
-	(void)_cmd;
-	(void)account;
+	Class bpCls = objc_getClass("AMSBinaryPromise");
+	if (bpCls != Nil) {
+		return ((id (*)(id, SEL))objc_msgSend)((id)bpCls, sel_registerName("promiseWithSuccess"));
+	}
+	if (orig_update_sf != NULL) {
+		return orig_update_sf(self, _cmd, account);
+	}
 	return nil;
+}
+
+static void (*orig_asd_start_purchase)(id, SEL, id, id);
+static void
+hook_asd_start_purchase(id self, SEL _cmd, id purchase, id handler)
+{
+	long long item_id = 0;
+	NSString *bidStr = nil;
+	if (purchase != nil) {
+		SEL itemSel = sel_registerName("itemID");
+		if ([purchase respondsToSelector:itemSel]) {
+			id num = ((id (*)(id, SEL))objc_msgSend)(purchase, itemSel);
+			if ([num isKindOfClass:[NSNumber class]]) {
+				item_id = [(NSNumber *)num longLongValue];
+			}
+		}
+		SEL bidSel = sel_registerName("bundleID");
+		if ([purchase respondsToSelector:bidSel]) {
+			id bid = ((id (*)(id, SEL))objc_msgSend)(purchase, bidSel);
+			if ([bid isKindOfClass:[NSString class]]) {
+				bidStr = (NSString *)bid;
+			}
+		}
+	}
+	const char *bundle = (bidStr != nil && bidStr.UTF8String != NULL && bidStr.UTF8String[0] != '\0')
+	    ? bidStr.UTF8String : "nil";
+	rw_log("redwood_store[%s]: ASDPurchaseManager startPurchase item=%lld bundle=%s\n",
+	    g_proc, item_id, bundle);
+	orig_asd_start_purchase(self, _cmd, purchase, handler);
+}
+
+static id (*orig_ams_encode_purchase)(id, SEL);
+static id
+hook_ams_encode_purchase(id self, SEL _cmd)
+{
+	int has_acct = 0;
+	int is_free = -1;
+	int has_bp = 0;
+	SEL infoSel = sel_registerName("purchaseInfo");
+	id info = (self != nil && [self respondsToSelector:infoSel])
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, infoSel) : nil;
+	if (info != nil) {
+		SEL acctSel = sel_registerName("account");
+		if ([info respondsToSelector:acctSel]) {
+			has_acct = (((id (*)(id, SEL))objc_msgSend)(info, acctSel) != nil) ? 1 : 0;
+		}
+		SEL freeSel = sel_registerName("isFree");
+		if ([info respondsToSelector:freeSel]) {
+			is_free = ((BOOL (*)(id, SEL))objc_msgSend)(info, freeSel) ? 1 : 0;
+		}
+		SEL bpSel = sel_registerName("buyParams");
+		if ([info respondsToSelector:bpSel]) {
+			has_bp = (((id (*)(id, SEL))objc_msgSend)(info, bpSel) != nil) ? 1 : 0;
+		}
+	}
+	rw_log("redwood_store[%s]: AMSPurchaseRequestEncoder encodeRequest acct=%d free=%d bp=%d\n",
+	    g_proc, has_acct, is_free, has_bp);
+	return orig_ams_encode_purchase(self, _cmd);
 }
 
 static void (*orig_add_cookies4)(id, SEL, id, id, id, BOOL);
@@ -1340,6 +1406,7 @@ install_store_hooks(void)
 	static bool done_acd = false;
 	static bool done_acd_ams = false;
 	static bool done_ams = false;
+	static bool done_asd = false;
 	static bool done_req = false;
 	static bool done_shim = false;
 
@@ -1381,7 +1448,6 @@ install_store_hooks(void)
 		cnt += rw_hook_method("AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_fixed, (IMP *)&orig_bag_storefront_fixed) ? 1 : 0;
 		cnt += rw_hook_method("AMSBagActiveAccountProvider", "bagStorefrontForAccountMediaType:", false, (IMP)hook_bag_storefront_active, (IMP *)&orig_bag_storefront_active) ? 1 : 0;
 		cnt += rw_hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype, (IMP *)&orig_fp_devtype) ? 1 : 0;
-		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountAfterUpdatingStorefront:", false, (IMP)hook_after_updating, (IMP *)&orig_after_updating) ? 1 : 0;
 		cnt += rw_hook_method("ACAccountStore", "_ams_localiTunesAccountForAccountMediaType:updateStorefront:", false, (IMP)hook_acct_for_media, (IMP *)&orig_acct_for_media) ? 1 : 0;
 		cnt += rw_hook_method("ACAccountStore", "_updateStorefrontInLocalAccount:", false, (IMP)hook_update_sf, (IMP *)&orig_update_sf) ? 1 : 0;
 		cnt += rw_hook_method("NSMutableURLRequest", "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:", false, (IMP)hook_add_cookies4, (IMP *)&orig_add_cookies4) ? 1 : 0;
@@ -1391,7 +1457,15 @@ install_store_hooks(void)
 		    (IMP)hook_sess_create, (IMP *)&orig_sess_create) ? 1 : 0;
 		cnt += rw_hook_method("AMSMediaTokenService", "fetchMediaToken", false, (IMP)hook_fetch_media_token, (IMP *)&orig_fetch_media_token) ? 1 : 0;
 		cnt += rw_hook_method("AMSURLResult", "data", false, (IMP)hook_result_data, (IMP *)&orig_result_data) ? 1 : 0;
+		cnt += rw_hook_method("AMSPurchaseRequestEncoder", "encodeRequest", false, (IMP)hook_ams_encode_purchase, (IMP *)&orig_ams_encode_purchase) ? 1 : 0;
 		rw_log("redwood_store[%s]: store AMS hooks installed (%d, sf=%s)\n", g_proc, cnt, g_storefront.UTF8String);
+	}
+	if (!g_is_accountsd && !done_asd && objc_getClass("ASDPurchaseManager") != Nil) {
+		if (rw_hook_method("ASDPurchaseManager", "startPurchase:withResultHandler:", false,
+		        (IMP)hook_asd_start_purchase, (IMP *)&orig_asd_start_purchase)) {
+			done_asd = true;
+			rw_log("redwood_store[%s]: ASDPurchaseManager purchase trace armed\n", g_proc);
+		}
 	}
 	if (!done_shim && objc_getClass("ISAMSBagShim") != Nil) {
 		done_shim = true;
@@ -3205,6 +3279,7 @@ rw_image_added(const struct mach_header *hdr, intptr_t slide)
 	}
 	if (strcmp(base, "NetworkServiceProxy") == 0 ||
 	    strcmp(base, "AppleMediaServices") == 0 ||
+	    strcmp(base, "AppStoreDaemon") == 0 ||
 	    strcmp(base, "AccountsDaemon") == 0 ||
 	    strcmp(base, "AuthKit") == 0 ||
 	    strcmp(base, "AppleAccount") == 0 ||
