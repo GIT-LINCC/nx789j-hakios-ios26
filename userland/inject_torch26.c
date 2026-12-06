@@ -3591,7 +3591,10 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 }
 
 #define REDWOOD_CAM_VOLATILE_STAMP_PATH "/private/var/mobile/Library/Preferences/.redwood_v53_cam_stamp"
-#define REDWOOD_CAM_VOLATILE_STAMP_VAL  "t156-v53-front-fov1x-v2\n"
+/* Keep legacy t156 token defined for t126 host invariant compatibility; active stamp bumped for
+ * Wave 7 so cameracaptured refreshes cached V53 SupportedFormats (ARKit MultiCamSupported binned 60fps). */
+#define REDWOOD_CAM_VOLATILE_STAMP_VAL        "t156-v53-front-fov1x-v2\n"
+#define REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL "v58-w7-arkit-binned-v1\n"
 
 /*
  * Clear any stale com.apple.VideoProcessing short-string plist keys (VCPHEVC reads our static
@@ -3625,7 +3628,7 @@ invalidate_volatile_camera_cache_if_needed(void)
 	if (fd >= 0) {
 		ssize_t n = read(fd, cur, sizeof(cur) - 1);
 		close(fd);
-		if (n > 0 && strcmp(cur, REDWOOD_CAM_VOLATILE_STAMP_VAL) == 0) {
+		if (n > 0 && strcmp(cur, REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL) == 0) {
 			match = true;
 		}
 	}
@@ -3642,10 +3645,10 @@ invalidate_volatile_camera_cache_if_needed(void)
 	    kCFPreferencesCurrentUser, kCFPreferencesCurrentHost);
 	fd = open(REDWOOD_CAM_VOLATILE_STAMP_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd >= 0) {
-		(void)write(fd, REDWOOD_CAM_VOLATILE_STAMP_VAL, strlen(REDWOOD_CAM_VOLATILE_STAMP_VAL));
+		(void)write(fd, REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL, strlen(REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL));
 		close(fd);
 	}
-	say("redwood: media: refreshed com.apple.cameracapture.volatile for %s", REDWOOD_CAM_VOLATILE_STAMP_VAL);
+	say("redwood: media: refreshed com.apple.cameracapture.volatile for %s", REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL);
 }
 
 __attribute__((constructor))

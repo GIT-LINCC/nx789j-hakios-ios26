@@ -124,6 +124,64 @@ stream_monotonic_pts_ticks(uint64_t last_pts_ticks, uint64_t cand_ticks, uint64_
 }
 /* REDWOOD_STREAM_W6_CORE_END */
 
+/* REDWOOD_STREAM_W7_INTRINSICS_BEGIN */
+/*
+ * Wave 7 ARKit / Measure Camera Intrinsic Matrix Core (portable C11, host ASan+UBSan testable):
+ * Matches Apple CoreMedia kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix ABI:
+ * 48-byte column-major simd_float3x3 / matrix_float3x3 (3 x 16-byte padded float3 columns):
+ *   col[0] = { fx, 0,  0,    0 }
+ *   col[1] = { 0,  fy, 0,    0 }
+ *   col[2] = { ox, oy, 1.0f, 0 }
+ */
+struct cam_intrinsic_matrix_3x3 {
+	float col[3][4];
+};
+_Static_assert(sizeof(struct cam_intrinsic_matrix_3x3) == 48u,
+    "cam_intrinsic_matrix_3x3 must be 48 bytes (Apple matrix_float3x3)");
+
+static bool
+cam_compute_intrinsic_matrix_3x3(uint32_t width, uint32_t height, double hfov_deg,
+    float zoom, struct cam_intrinsic_matrix_3x3 *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (width == 0u || height == 0u) {
+		return false;
+	}
+	if (!isfinite(hfov_deg) || hfov_deg < 10.0 || hfov_deg > 165.0) {
+		hfov_deg = 69.4;
+	}
+	float z = (isfinite(zoom) && zoom >= 1.0f) ? zoom : 1.0f;
+	if (z > 20.0f) {
+		z = 20.0f;
+	}
+	double ref_w = (width >= height) ? (double)width : (double)height;
+	double half_rad = hfov_deg * (3.14159265358979323846 / 360.0);
+	double t = tan(half_rad);
+	if (!isfinite(t) || t <= 1e-6) {
+		return false;
+	}
+	float f_px = (float)(((ref_w * 0.5) / t) * (double)z);
+	if (!isfinite(f_px) || f_px <= 0.0f) {
+		return false;
+	}
+	out->col[0][0] = f_px;
+	out->col[1][1] = f_px;
+	out->col[2][0] = (float)width * 0.5f;
+	out->col[2][1] = (float)height * 0.5f;
+	out->col[2][2] = 1.0f;
+	return true;
+}
+/* REDWOOD_STREAM_W7_INTRINSICS_END */
+
+#ifdef __APPLE__
+#include <simd/types.h>
+_Static_assert(sizeof(struct cam_intrinsic_matrix_3x3) == sizeof(simd_float3x3),
+    "cam_intrinsic_matrix_3x3 size must match Apple simd_float3x3");
+#endif
+
 static float
 stream_read_zoom_atomic(const struct stream *s)
 {
@@ -1124,6 +1182,27 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
 	CFRelease(m);
 }
 
+static void
+attach_camera_intrinsics_pb(CVPixelBufferRef pb, uint32_t width, uint32_t height,
+    double hfov_deg, float zoom)
+{
+	struct cam_intrinsic_matrix_3x3 mat;
+	CFDataRef data;
+
+	if (pb == NULL || kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix == NULL) {
+		return;
+	}
+	if (!cam_compute_intrinsic_matrix_3x3(width, height, hfov_deg, zoom, &mat)) {
+		return;
+	}
+	data = CFDataCreate(NULL, (const UInt8 *)&mat, (CFIndex)sizeof(mat));
+	if (data != NULL) {
+		CVBufferSetAttachment(pb, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+		    data, kCVAttachmentMode_ShouldPropagate);
+		CFRelease(data);
+	}
+}
+
 struct rendered_nv12_ref {
 	CVPixelBufferRef pb;
 	uint32_t        pf, width, height;
@@ -1186,6 +1265,7 @@ struct vid_deliver_snap {
 	float                last_af_sharpness;
 	uint32_t             last_af_pos;
 	bool                 last_af_settled;
+	float                reported_zoom;
 };
 
 static void
@@ -1263,6 +1343,11 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 	    (vr ? colour_attachments_video() : colour_attachments()));
 	CVBufferSetAttachments(pb, ca, kCVAttachmentMode_ShouldPropagate);
 	attach_metadata(s, out, pb, metadata, isp, &snap->env);
+	if (!is_still) {
+		double hfov = (s->camera != NULL && s->camera->field_of_view > 10.0)
+		    ? s->camera->field_of_view : 69.4;
+		attach_camera_intrinsics_pb(pb, width, height, hfov, snap->reported_zoom);
+	}
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time);
 
@@ -2938,7 +3023,7 @@ stream_desired_hw_mode(struct stream *s, uint32_t active_mode, bool hold_mode)
 {
 	uint32_t sensor = s->camera->sensor;
 	double max_fps = 30.0, max_allowed = 0.0, eff_fps;
-	int32_t max_out_w = 0;
+	int32_t max_out_w = 0, max_out_h = 0;
 	bool want_night = false;
 	bool want_isz = false;
 	bool vid_rec = false;
@@ -2959,10 +3044,15 @@ stream_desired_hw_mode(struct stream *s, uint32_t active_mode, bool hold_mode)
 	for (int i = 0; i < 2; i++) {
 		CFDictionaryRef oc = s->out[i].config;
 		CFNumberRef cw = oc != NULL ? CFDictionaryGetValue(oc, CFSTR("Width")) : NULL;
-		int32_t w = 0;
+		CFNumberRef ch = oc != NULL ? CFDictionaryGetValue(oc, CFSTR("Height")) : NULL;
+		int32_t w = 0, h = 0;
 		if (cw != NULL && CFGetTypeID(cw) == CFNumberGetTypeID() &&
 		    CFNumberGetValue(cw, kCFNumberSInt32Type, &w) && w > max_out_w) {
 			max_out_w = w;
+		}
+		if (ch != NULL && CFGetTypeID(ch) == CFNumberGetTypeID() &&
+		    CFNumberGetValue(ch, kCFNumberSInt32Type, &h) && h > max_out_h) {
+			max_out_h = h;
 		}
 	}
 	pthread_mutex_unlock(&s->lock);
@@ -2985,7 +3075,9 @@ stream_desired_hw_mode(struct stream *s, uint32_t active_mode, bool hold_mode)
 		return 120u;
 	}
 	if (eff_fps > 35.0) {
-		return max_out_w >= 2560 ? 4060u : 60u;
+		/* Route 4K60 AND 4:3 1920x1440@60 (ARKit / Measure CV3D mode 3, max_out_h > 1080)
+		 * onto native 4:3 OV50E40 mode 4060 (4096x3072@60fps) to preserve full HFOV! */
+		return (max_out_w >= 2560 || max_out_h > 1080) ? 4060u : 60u;
 	}
 	/* v58 graduated default ON: true 12.5MP 1x1 2x ISZ via OV50E40 Mode 0 (50MP QBC Remosaic) +
 	 * CSID-Lite0 RDI0 center crop with 370/395 lux hysteresis, burst/shutter hold guard, and
@@ -4734,6 +4826,7 @@ worker(void *context)
 				vs->last_af_sharpness = s->last_af_sharpness;
 				vs->last_af_pos = s->last_af_pos;
 				vs->last_af_settled = s->last_af_settled;
+				vs->reported_zoom = frame_zoom;
 			}
 		}
 		/* Render largest active video output first (e.g. 4K PrimaryScaler) so smaller compatible
@@ -5229,6 +5322,42 @@ add_absent(const void *key, const void *value, void *context)
 	}
 }
 
+static void
+stream_ensure_sbuf_intrinsics(const struct stream *s, CMSampleBufferRef sbuf, CVImageBufferRef image)
+{
+	if (sbuf == NULL || image == NULL || kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix == NULL) {
+		return;
+	}
+	if (CMGetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL) != NULL) {
+		return;
+	}
+	CFTypeRef intr = CVBufferCopyAttachment(image, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL);
+	if (intr != NULL && CFGetTypeID(intr) == CFDataGetTypeID() &&
+	    CFDataGetLength((CFDataRef)intr) == (CFIndex)sizeof(struct cam_intrinsic_matrix_3x3)) {
+		CMSetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, intr,
+		    kCMAttachmentMode_ShouldPropagate);
+		CFRelease(intr);
+		return;
+	}
+	if (intr != NULL) {
+		CFRelease(intr);
+	}
+	uint32_t w = (uint32_t)CVPixelBufferGetWidth(image);
+	uint32_t h = (uint32_t)CVPixelBufferGetHeight(image);
+	double hfov = (s != NULL && s->camera != NULL && s->camera->field_of_view > 10.0)
+	    ? s->camera->field_of_view : 69.4;
+	float z = s != NULL ? stream_read_zoom_atomic(s) : 1.0f;
+	struct cam_intrinsic_matrix_3x3 mat;
+	if (cam_compute_intrinsic_matrix_3x3(w, h, hfov, z, &mat)) {
+		CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&mat, (CFIndex)sizeof(mat));
+		if (d != NULL) {
+			CMSetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, d,
+			    kCMAttachmentMode_ShouldPropagate);
+			CFRelease(d);
+		}
+	}
+}
+
 static OSStatus
 stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRef options)
 {
@@ -5242,6 +5371,9 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 		said = true;
 		say("stream: AddAttachmentsToSampleBuffer (options %s): the frames' metadata %s", options ? "given" : "none",
 		    md_attachment != NULL ? "attached" : "NOT THERE");
+	}
+	if (sbuf != NULL && image != NULL) {
+		stream_ensure_sbuf_intrinsics(s, sbuf, image);
 	}
 	if (md_attachment == NULL || sbuf == NULL) {
 		if (ours != NULL) {

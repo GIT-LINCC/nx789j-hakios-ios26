@@ -227,6 +227,11 @@ v53_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 	CMVideoFormatDescriptionRef fd = NULL;
 	uint32_t out_w = sp->fes ? sp->fes_w : sp->sensor_w;
 	uint32_t out_h = sp->fes ? sp->fes_h : sp->sensor_h;
+	/* Match V53/AVCaptureSession.plist FigCaptureStreamFormats['Video-Binned-60'] &
+	 * ['Video-Binned-FES-60']: SensorCropWidth=2016, SensorCropHeight=1512 (exact 4:3 crop
+	 * for ARKit 1920x1440-Binned CV3D mode 3). */
+	uint32_t crop_w = (sp->binned && sp->sensor_w == 2112u && sp->sensor_h == 1512u) ? 2016u : sp->sensor_w;
+	uint32_t crop_h = sp->sensor_h;
 	double max_fps = sp->max_fps > 0 ? (double)sp->max_fps : 60.0;
 
 	CMVideoFormatDescriptionCreate(NULL, PF_420F, (int32_t)out_w, (int32_t)out_h, NULL, &fd);
@@ -257,10 +262,10 @@ v53_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 	put(f, "SashimiRawPixelFormat", number_i(PF_BGRA));
 	put(f, "SushiRawPixelFormat", number_i(PF_BGRA));
 	put(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
-	put(f, "SensorCropWidth", number_i((int)sp->sensor_w));
-	put(f, "SensorCropHeight", number_i((int)sp->sensor_h));
-	put(f, "PreGDCSensorCropWidth", number_i((int)sp->sensor_w));
-	put(f, "PreGDCSensorCropHeight", number_i((int)sp->sensor_h));
+	put(f, "SensorCropWidth", number_i((int)crop_w));
+	put(f, "SensorCropHeight", number_i((int)crop_h));
+	put(f, "PreGDCSensorCropWidth", number_i((int)crop_w));
+	put(f, "PreGDCSensorCropHeight", number_i((int)crop_h));
 	put(f, "PostGDCCropWidth", number_i((int)out_w));
 	put(f, "PostGDCCropHeight", number_i((int)out_h));
 	put(f, "GeometricDistortionCorrectedNativeWidth", number_i((int)out_w));

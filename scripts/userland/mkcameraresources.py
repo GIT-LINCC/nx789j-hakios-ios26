@@ -106,6 +106,17 @@ COMPANION_KEYS = {
     "DepthCompanionFormat",
 }
 
+# Back Camera binned 60fps formats required by 23G90 ARKitCore (Measure / ARWorldTrackingConfiguration):
+# +[ARVideoFormat _querySupportedVideoFormatsForDevicePosition:deviceType:videoBinned:frameRate:]
+# filters Back Wide formats for {1920x1440, 1920x1080, 1280x720}, VideoIsBinned=YES,
+# MultiCamSupported=YES (on iPhone18,1 / V53), and 30<=maxFrameRate<=120.
+# Keep MultiCamSupported=False everywhere else (Photo/Video/Portrait/Front/Dual/Triple) for safety.
+ARKIT_BACK_BINNED_MULTICAM_FORMATS = (
+    "1920x1440-Binned",
+    "1080p60-Binned",
+    "720p60-Binned",
+)
+
 
 def without_isp_features(value):
     if isinstance(value, dict):
@@ -184,6 +195,24 @@ def apply_path_b1(value, path="", hits=None):
                 hits.append((f"{path}.{k}.FESCompanionFormats", len(v["FESCompanionFormats"]), 0))
                 del v["FESCompanionFormats"]
                 apply_path_b1(v, f"{path}.{k}", hits)
+            elif (
+                k == "AVCaptureDevices"
+                and isinstance(v, list)
+                and len(v) > 0
+                and isinstance(v[0], dict)
+                and v[0].get("uniqueName") == "Back Camera"
+            ):
+                # Re-enable MultiCamSupported ONLY on Back Camera's 3 binned 60fps ARKit formats
+                # (1920x1440-Binned, 1080p60-Binned, 720p60-Binned) so ARWorldTrackingConfiguration
+                # (Measure) finds all 3 CV3D VIO video modes without enabling dual-camera sessions.
+                back_fmts = v[0].get("MultiStream", {}).get("AVCaptureDeviceFormats")
+                if isinstance(back_fmts, dict):
+                    for fname in ARKIT_BACK_BINNED_MULTICAM_FORMATS:
+                        fdict = back_fmts.get(fname)
+                        if isinstance(fdict, dict) and fdict.get("MultiCamSupported") is not True:
+                            hits.append((f"{path}.AVCaptureDevices[0].MultiStream.AVCaptureDeviceFormats.{fname}.MultiCamSupported", fdict.get("MultiCamSupported"), True))
+                            fdict["MultiCamSupported"] = True
+                apply_path_b1(v, f"{path}.{k}", hits)
             else:
                 apply_path_b1(v, f"{path}.{k}", hits)
     elif isinstance(value, list):
@@ -241,14 +270,22 @@ def stage_v53(source: Path, output: Path, path_b1: bool = True):
 
     forbidden = set(OMITTED_KEYS)
     isp_false = set(ISP_FEATURES)
+    arkit_mc_allow = {
+        f".AVCaptureDevices[0].MultiStream.AVCaptureDeviceFormats.{fn}.MultiCamSupported"
+        for fn in ARKIT_BACK_BINNED_MULTICAM_FORMATS
+    }
     for p in sorted(output.glob("*.plist")):
         doc = plistlib.loads(p.read_bytes())
-        def audit(o):
+        def audit(o, cur_path=""):
             if isinstance(o, dict):
                 for k, v in o.items():
+                    child_path = f"{cur_path}.{k}"
                     assert k not in forbidden, f"{p.name}: forbidden key {k}"
                     if k in isp_false:
-                        assert v in (False, 0), f"{p.name}: {k}={v}"
+                        if path_b1 and p.name == "AVCaptureSession.plist" and child_path in arkit_mc_allow:
+                            assert v is True, f"{p.name}: expected ARKit {child_path}=True, got {v!r}"
+                        else:
+                            assert v in (False, 0), f"{p.name}: {child_path}={v}"
                     if path_b1 and k == "stillImageNoiseReductionAndFusionScheme":
                         assert v == 1, f"{p.name}: scheme={v}"
                     if path_b1 and k in (
@@ -260,10 +297,10 @@ def stage_v53(source: Path, output: Path, path_b1: bool = True):
                                 assert abs(float(fv) - 1.0) < 1e-6, f"{p.name}: {k}.{fk}={fv}"
                     if path_b1 and k == "MaxContinuousZoomFactorForDepthDataDelivery" and isinstance(v, (int, float)):
                         assert float(v) <= 1.0 + 1e-6, f"{p.name}: {k}={v}"
-                    audit(v)
+                    audit(v, child_path)
             elif isinstance(o, list):
-                for item in o:
-                    audit(item)
+                for idx, item in enumerate(o):
+                    audit(item, f"{cur_path}[{idx}]")
         audit(doc)
 
     print(
@@ -426,7 +463,7 @@ static const struct ios26_stream_format_spec v53_back_sw_specs[] = {{
 }};
 
 static CFDictionaryRef
-output_info(int width, int height, double max_fps)
+output_info(int width, int height, double max_fps, bool include_bgra)
 {{
 \tCFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
 \tCFNumberRef pf[6] = {{
@@ -434,7 +471,8 @@ output_info(int width, int height, double max_fps)
 \t\tnumber_i(PF_X420), number_i(PF_X422),
 \t\tnumber_i(PF_XF20), number_i(PF_BGRA)
 \t}};
-\tCFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
+\tCFIndex n_pf = include_bgra ? 6 : 5;
+\tCFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, n_pf, &kCFTypeArrayCallBacks);
 
 \tfor (int i = 0; i < 6; i++) {{
 \t\tCFRelease(pf[i]);
@@ -461,11 +499,11 @@ populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, doub
 {{
 \tCFMutableDictionaryRef outputs = (CFMutableDictionaryRef)new_dict();
 
-\tput(outputs, "PrimaryScaler", output_info((int)width, (int)height, fps));
-\tput(outputs, "SecondaryScaler", output_info((int)width, (int)height, fps));
-\tput(outputs, "IntermediateTap", output_info((int)width, (int)height, fps));
-\tput(outputs, "StillImage", output_info((int)width, (int)height, fps));
-\tput(outputs, "StillImageRaw", output_info((int)width, (int)height, fps));
+\tput(outputs, "PrimaryScaler", output_info((int)width, (int)height, fps, false));
+\tput(outputs, "SecondaryScaler", output_info((int)width, (int)height, fps, false));
+\tput(outputs, "IntermediateTap", output_info((int)width, (int)height, fps, false));
+\tput(outputs, "StillImage", output_info((int)width, (int)height, fps, false));
+\tput(outputs, "StillImageRaw", output_info((int)width, (int)height, fps, true));
 \tput(f, "SupportedOutputs", outputs);
 }}
 
@@ -517,6 +555,8 @@ v53_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 \tCMVideoFormatDescriptionRef fd = NULL;
 \tuint32_t out_w = sp->fes ? sp->fes_w : sp->sensor_w;
 \tuint32_t out_h = sp->fes ? sp->fes_h : sp->sensor_h;
+\tuint32_t crop_w = (sp->binned && sp->sensor_w == 2112u && sp->sensor_h == 1512u) ? 2016u : sp->sensor_w;
+\tuint32_t crop_h = sp->sensor_h;
 \tdouble max_fps = sp->max_fps > 0 ? (double)sp->max_fps : 60.0;
 
 \tCMVideoFormatDescriptionCreate(NULL, PF_420F, (int32_t)out_w, (int32_t)out_h, NULL, &fd);
@@ -547,10 +587,10 @@ v53_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 \tput(f, "SashimiRawPixelFormat", number_i(PF_BGRA));
 \tput(f, "SushiRawPixelFormat", number_i(PF_BGRA));
 \tput(f, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
-\tput(f, "SensorCropWidth", number_i((int)sp->sensor_w));
-\tput(f, "SensorCropHeight", number_i((int)sp->sensor_h));
-\tput(f, "PreGDCSensorCropWidth", number_i((int)sp->sensor_w));
-\tput(f, "PreGDCSensorCropHeight", number_i((int)sp->sensor_h));
+\tput(f, "SensorCropWidth", number_i((int)crop_w));
+\tput(f, "SensorCropHeight", number_i((int)crop_h));
+\tput(f, "PreGDCSensorCropWidth", number_i((int)crop_w));
+\tput(f, "PreGDCSensorCropHeight", number_i((int)crop_h));
 \tput(f, "PostGDCCropWidth", number_i((int)out_w));
 \tput(f, "PostGDCCropHeight", number_i((int)out_h));
 \tput(f, "GeometricDistortionCorrectedNativeWidth", number_i((int)out_w));
