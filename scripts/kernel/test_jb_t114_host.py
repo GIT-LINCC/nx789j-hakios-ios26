@@ -865,7 +865,15 @@ def check_kernel_pac_patch() -> None:
                     subprocess.run(new_args, cwd=rec["directory"], check=True, capture_output=True, text=True)
                     assert os.path.getsize(out_obj) > 0
                     if is_asm:
-                        objdump = shutil.which("llvm-objdump") or "/usr/bin/llvm-objdump"
+                        objdump = (
+                            shutil.which("llvm-objdump")
+                            or shutil.which("llvm-objdump-18")
+                            or shutil.which(
+                                "llvm-objdump",
+                                path="/opt/unixnu-linux/llvm/bin:/opt/unixnu-linux/CommandLineTools/usr/bin:/usr/bin",
+                            )
+                            or "/usr/bin/llvm-objdump-18"
+                        )
                         dis = subprocess.run(
                             [objdump, "-d", "--no-show-raw-insn", out_obj],
                             capture_output=True, text=True, check=True,
@@ -888,6 +896,11 @@ def main() -> int:
     ap.add_argument("--stage-dir", type=Path, default=DEFAULT_STAGE_DIR)
     ap.add_argument("--dylib", type=Path, default=DEFAULT_DYLIB)
     ap.add_argument("--skip-artifacts", action="store_true", help="Run only static + C ASan/UBSan + Python unit tests")
+    ap.add_argument(
+        "--require-artifacts",
+        action="store_true",
+        help="Fail instead of gracefully compiling/skipping when default prebuilt dylib or staged /var/jb is absent",
+    )
     args = ap.parse_args()
 
     mod = load_build_module()
@@ -896,8 +909,33 @@ def main() -> int:
     run_python_unit_tests(mod)
     check_kernel_pac_patch()
     if not args.skip_artifacts:
-        check_dylib_artifact(args.dylib)
-        check_staged_jb_and_real_mkapfs(mod, args.stage_dir)
+        explicit_dylib = args.dylib != DEFAULT_DYLIB
+        if args.dylib.is_file() or args.require_artifacts or explicit_dylib:
+            check_dylib_artifact(args.dylib)
+        elif (
+            hasattr(mod, "compile_tweaks_dylib")
+            and getattr(mod, "IOS_SDK", Path("/nonexistent")).is_dir()
+            and shutil.which("xnu-clang", path=BUILD_ENV["PATH"])
+            and shutil.which("lipo", path=BUILD_ENV["PATH"])
+        ):
+            with tempfile.TemporaryDirectory(prefix="jb_t114_ci_dylib_") as td:
+                tmp_dylib = Path(td) / "libredwood-tweaks.dylib"
+                mod.compile_tweaks_dylib(TWEAKS_SRC, tmp_dylib)
+                check_dylib_artifact(tmp_dylib)
+        else:
+            print(
+                f"FAT_DYLIB_SKIP: prebuilt {args.dylib} & iOS SDK absent in isolated offline CI "
+                "(pass --require-artifacts after build_jb_t114.py to enforce)"
+            )
+
+        explicit_stage = args.stage_dir != DEFAULT_STAGE_DIR
+        if (args.stage_dir / "root/var/jb").is_dir() or args.require_artifacts or explicit_stage:
+            check_staged_jb_and_real_mkapfs(mod, args.stage_dir)
+        else:
+            print(
+                f"STAGED_JB_SKIP: prebuilt {args.stage_dir / 'root/var/jb'} absent in isolated offline CI "
+                "(pass --require-artifacts after build_jb_t114.py to enforce)"
+            )
     print("ALL_JB_T114_GATES_PASS")
     return 0
 

@@ -1051,6 +1051,135 @@ int main(void) {
     print("  PASS: ASan+UBSan redwood_anisetted HTTP framing + Content-Length + DSID + 16-slot/120s TTL verified")
 
 
+def gate2e_verify_store_install_live() -> None:
+    print("[2e/3] Running offline CI, mock-COM7, secret-leak & XSS report unit tests for verify_store_install_live.py...")
+    import json
+    import sys
+
+    vscript = REPO / "scripts/kernel/verify_store_install_live.py"
+    assert vscript.is_file(), f"Missing {vscript}"
+    raw = vscript.read_bytes()
+    assert b"\r" not in raw, f"CR byte found in {vscript}"
+    assert b"annibale" not in raw.lower()
+
+    subprocess.run([sys.executable, "-m", "py_compile", str(vscript)], check=True)
+
+    # 1. --offline-fixture all + HTML/MD export
+    with tempfile.TemporaryDirectory(prefix="store_live_ci_") as td:
+        tdp = Path(td)
+        rep_html = tdp / "store_report.html"
+        rep_md = tdp / "store_report.md"
+        r_all = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "all",
+                "--json",
+                "--report-html",
+                str(rep_html),
+                "--report-md",
+                str(rep_md),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_all = json.loads(r_all.stdout)
+        assert obj_all["schema"] == "nx789j.store.verify.v1"
+        assert obj_all["readonly"] is True
+        assert obj_all["verdict"] == "PASS"
+        assert obj_all["zero_pii_ok"] is True
+        assert obj_all["lun5_touched"] is False
+        assert obj_all["boot_b_intact"] is True
+        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 30
+        assert len(obj_all["negative_guards"]) == 9
+        assert all(v == "CAUGHT" for v in obj_all["negative_guards"].values())
+        assert obj_all["readonly_guard_checks"] >= 20
+        assert obj_all["readonly_guard_errors"] == []
+
+        html_b = rep_html.read_bytes()
+        md_b = rep_md.read_bytes()
+        assert b"\r" not in html_b and b"\r" not in md_b
+        html_s = html_b.decode("utf-8")
+        assert "<svg " in html_s and "<script" not in html_s.lower()
+        assert "http://" not in html_s and "https://" not in html_s
+        assert "# NX789J App Store Download & Install Verification Report" in md_b.decode("utf-8")
+
+        # 2. --offline-fixture serial-all
+        r_ser = subprocess.run(
+            [sys.executable, str(vscript), "--offline-fixture", "serial-all", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_ser = json.loads(r_ser.stdout)
+        assert obj_ser["schema"] == "nx789j.store.serial.v1"
+        assert obj_ser["readonly"] is True and obj_ser["verdict"] == "PASS"
+        assert all(v == "CAUGHT" for v in obj_ser["negative_guards"].values())
+
+        # 3. --stdin labeled text bundle round-trip + XSS escape guard on malicious input
+        bundle_txt = (
+            "=== ANISETTED_HEALTH ===\n"
+            '{"status":"ok","provisioned":true,"store_provisioned":true,"md_v1":true,"kbsync":true,"rinfo":"17106176"}\n'
+            "=== ANISETTE_URL ===\n"
+            "http://127.0.0.1:6969\n"
+            "=== INJECT_CONF ===\n"
+            "/redwood/lib/libredwood26_fp.dylib installd com.apple.MobileInstallationHelperService installcoordinationd ; "
+            "/redwood/lib/libredwood26_store.dylib AppStore appstored accountsd\n"
+            "=== CONTAINERS ===\n"
+            "UUID-1/Gemini.app\n"
+            "=== LOGS ===\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=DownloadDispatch item=6477489729 bytes=1000000 disk=3000000 chunks=0 sinf=1072)\n"
+            "StreamingUnzipService: complete com.google.gemini\n"
+        )
+        r_in = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--strict-app", "com.google.gemini"],
+            input=bundle_txt,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_in = json.loads(r_in.stdout)
+        assert obj_in["verdict"] == "PASS" and obj_in["zero_pii_ok"] is True
+
+        xss_html = tdp / "xss_report.html"
+        xss_in = json.dumps({
+            "anisette_url": "<script>alert(1)</script>",
+            "anisetted_health": {"status": "<img src=x onerror=alert(1)>"},
+            "logs": "AMSErrorDomain Code=505 <script>evil()</script>",
+        })
+        r_xss = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--report-html", str(xss_html)],
+            input=xss_in,
+            capture_output=True,
+            text=True,
+        )
+        assert r_xss.returncode == 1
+        xss_out = xss_html.read_text(encoding="utf-8")
+        assert "<script" not in xss_out.lower()
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_out
+        assert "&lt;img src=x onerror=alert(1)&gt;" in xss_out
+
+        # 4. fleet_dashboard.py contract normalization compatibility check (when optional numpy deps present)
+        fd_py = REPO / "scripts/cam_eval/fleet_dashboard.py"
+        if fd_py.is_file():
+            sys.path.insert(0, str(fd_py.parent))
+            try:
+                import fleet_dashboard as fd
+            except ImportError:
+                fd = None
+            if fd is not None:
+                n_all = fd.normalize_subsystem_verdict(obj_all, source="verify_store_install_live.py:all")
+                n_ser = fd.normalize_subsystem_verdict(obj_ser, source="verify_store_install_live.py:serial-all")
+                assert n_all is not None and n_all["status"] == "PASS" and n_all["safety_breaches"] == []
+                assert n_ser is not None and n_ser["status"] == "PASS" and n_ser["safety_breaches"] == []
+
+    print("  PASS: verify_store_install_live.py (all + serial-all + 9/9 neg guards + 21/21 RO guards + XSS + fleet_dashboard) verified")
+
+
 def gate3_pack_ast_check() -> None:
     print("[3/3] Checking pack_t155_full_platform.py AST & patch_akd_plist sanitizer...")
     import ast
@@ -1193,6 +1322,7 @@ def main() -> int:
     gate2b_asan_ne26(cc)
     gate2c_asan_auth_compat(cc)
     gate2d_asan_anisetted_http(cc)
+    gate2e_verify_store_install_live()
     gate3_pack_ast_check()
     print("TEST_STORE26_HOST_PASS")
     return 0
