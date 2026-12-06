@@ -1359,23 +1359,114 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         vs_in = json.loads(r_ser_in.stdout)
         assert r_ser_in.returncode == 0 and vs_in["schema"] == "nx789j.fan.series.v1" and vs_in["verdict"] == "PASS"
 
-        # Wave-14 --offline-fixture series must emit nx789j.fan.series.v1 for fleet_dashboard.py auto-discovery
+        # Wave-14/15 --offline-fixture series must emit nx789j.fan.series.v1 for fleet_dashboard.py auto-discovery
         r_off_ser = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series"],
             capture_output=True, text=True,
         )
         v_off_ser = json.loads(r_off_ser.stdout)
         assert r_off_ser.returncode == 0 and v_off_ser["schema"] == "nx789j.fan.series.v1"
-        assert v_off_ser["verdict"] == "PASS" and v_off_ser["sample_count"] == 23
+        assert v_off_ser["verdict"] == "PASS" and v_off_ser["sample_count"] == 27
+        assert v_off_ser["negative_guards"].get("tamper_series_thermal_runaway_low_rpm") == "CAUGHT"
 
-        # Wave-14 --offline-fixture serial + --serial-log / --serial-stdin COM6 boot-log replay audit
-        r_off_com6 = subprocess.run(
-            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "serial"],
+        # Wave-15 thermal-efficiency slope tests via --series-stdin (positive false-positive immunity + negative runaway)
+        def _mk_frame(**kw: object) -> str:
+            frame = dict(overheat_lb)
+            frame.update(low_batt_cap=False, batt_soc=78, soc_dc=720, batt_dc=400, starts=6, stops=5, spin_min=20)
+            frame.update(kw)
+            return json.dumps(frame, separators=(",", ":"))
+
+        # Positive FP-immune #1: high-duty healthy full-speed RPM (>=duty*150) while SoC is still warming up -> PASS
+        ser_fp_healthy_rpm = "\n".join([
+            _mk_frame(duty=95, want_duty=100, ramping=True, rpm=21000, soc_dc=720, batt_dc=400),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=22100, soc_dc=745, batt_dc=408),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=22200, soc_dc=770, batt_dc=416),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=22150, soc_dc=795, batt_dc=424),
+        ]) + "\n"
+        r_fp1 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin"],
+            input=ser_fp_healthy_rpm, capture_output=True, text=True,
+        )
+        v_fp1 = json.loads(r_fp1.stdout)
+        assert r_fp1.returncode == 0 and v_fp1["verdict"] == "PASS"
+        assert v_fp1["summary"]["high_duty_low_rpm_streak"] == 0 and v_fp1["summary"]["soc_delta_dc"] == 75
+
+        # Positive FP-immune #2: high-duty low-RPM but temperature stabilizes/cools -> PASS
+        ser_fp_cooling = "\n".join([
+            _mk_frame(duty=95, want_duty=100, ramping=True, rpm=10500, soc_dc=740, batt_dc=400),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=10400, soc_dc=740, batt_dc=400),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=10300, soc_dc=735, batt_dc=398),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=10200, soc_dc=730, batt_dc=395),
+        ]) + "\n"
+        r_fp2 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin"],
+            input=ser_fp_cooling, capture_output=True, text=True,
+        )
+        v_fp2 = json.loads(r_fp2.stdout)
+        assert r_fp2.returncode == 0 and v_fp2["verdict"] == "PASS"
+        assert v_fp2["summary"]["high_duty_low_rpm_streak"] == 4 and v_fp2["summary"]["soc_delta_dc"] == -10
+
+        # Negative #1: high-duty low-RPM + monotonic SoC runaway (+7.0C) -> FAIL solely on series_thermal_efficiency
+        ser_neg_soc = "\n".join([
+            _mk_frame(duty=95, want_duty=100, ramping=True, rpm=9600, soc_dc=720, batt_dc=400),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=9400, soc_dc=740, batt_dc=404),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=9300, soc_dc=765, batt_dc=408),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=9200, soc_dc=790, batt_dc=412),
+        ]) + "\n"
+        r_nsoc = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin"],
+            input=ser_neg_soc, capture_output=True, text=True,
+        )
+        v_nsoc = json.loads(r_nsoc.stdout)
+        assert r_nsoc.returncode == 1 and v_nsoc["verdict"] == "FAIL"
+        chk_soc = {c["name"]: c["ok"] for c in v_nsoc["checks"]}
+        assert chk_soc.get("series_thermal_efficiency") is False
+        assert all(ok for k, ok in chk_soc.items() if k != "series_thermal_efficiency")
+
+        # Negative #2: high-duty low-RPM + monotonic battery thermal rise (+2.5C) -> FAIL on series_thermal_efficiency
+        ser_neg_batt = "\n".join([
+            _mk_frame(duty=95, want_duty=100, ramping=True, rpm=9500, soc_dc=700, batt_dc=390),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=9400, soc_dc=700, batt_dc=398),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=9300, soc_dc=700, batt_dc=406),
+            _mk_frame(duty=100, want_duty=100, ramping=False, rpm=9200, soc_dc=700, batt_dc=415),
+        ]) + "\n"
+        r_nbatt = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin"],
+            input=ser_neg_batt, capture_output=True, text=True,
+        )
+        v_nbatt = json.loads(r_nbatt.stdout)
+        assert r_nbatt.returncode == 1 and v_nbatt["verdict"] == "FAIL"
+        assert {c["name"]: c["ok"] for c in v_nbatt["checks"]}.get("series_thermal_efficiency") is False
+
+        # Wave-15 --offline-fixture serial-all (plus backward-compatible alias serial) must emit nx789j.fan.serial.v1
+        r_help = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--help"],
             capture_output=True, text=True,
         )
-        v_off_com6 = json.loads(r_off_com6.stdout)
-        assert r_off_com6.returncode == 0 and v_off_com6["schema"] == "nx789j.fan.verify.v1"
-        assert v_off_com6["verdict"] == "PASS" and all(v == "CAUGHT" for v in v_off_com6["negative_guards"].values())
+        assert r_help.returncode == 0 and "serial-all" in r_help.stdout and "--serial-log" in r_help.stdout
+
+        for serial_fix in ("serial", "serial-all"):
+            sf_html = tdp / f"{serial_fix}.html"
+            sf_md = tdp / f"{serial_fix}.md"
+            r_off_com6 = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--offline-fixture", serial_fix,
+                    "--report-html", str(sf_html),
+                    "--report-md", str(sf_md),
+                ],
+                capture_output=True, text=True,
+            )
+            v_off_com6 = json.loads(r_off_com6.stdout)
+            assert r_off_com6.returncode == 0 and v_off_com6["schema"] == "nx789j.fan.serial.v1"
+            assert v_off_com6["verdict"] == "PASS" and all(v == "CAUGHT" for v in v_off_com6["negative_guards"].values())
+            sfh_b = sf_html.read_bytes()
+            sfm_b = sf_md.read_bytes()
+            assert b"\r" not in sfh_b and b"\r" not in sfm_b
+            sfh = sfh_b.decode("utf-8")
+            sfm = sfm_b.decode("utf-8")
+            assert "COM6 Serial Boot Suites" in sfh and "<script" not in sfh.lower() and "http://" not in sfh and "https://" not in sfh
+            assert "## COM6 Serial Boot Suites" in sfm and "nx789j.fan.serial.v1" in sfm
 
         clean_boot_log = (
             "[    1.100] kernel boot\n"
@@ -1396,8 +1487,16 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
             capture_output=True, text=True,
         )
         v_sl = json.loads(r_sl.stdout)
-        assert r_sl.returncode == 0 and v_sl["verdict"] == "PASS" and v_sl["serial_summary"]["orderly_shutdown"] is True
-        assert b"\r" not in slog_html.read_bytes() and "<script" not in slog_html.read_text(encoding="utf-8").lower()
+        assert r_sl.returncode == 0 and v_sl["schema"] == "nx789j.fan.serial.v1"
+        assert v_sl["verdict"] == "PASS" and v_sl["serial_summary"]["orderly_shutdown"] is True
+        slh_b = slog_html.read_bytes()
+        slm_b = slog_md.read_bytes()
+        assert b"\r" not in slh_b and b"\r" not in slm_b
+        slh = slh_b.decode("utf-8")
+        slm = slm_b.decode("utf-8")
+        assert "COM6 Ready Banner" in slh and "VERIFIED (0x1ee skip)" in slh
+        assert "<script" not in slh.lower() and "http://" not in slh and "https://" not in slh
+        assert "## COM6 Serial Boot Summary" in slm and "VERIFIED" in slm
 
         # Negative serial cases: unsolicited start with --expect-boot-silent, SPMI status error, [cc-fan] error
         for bad_log in (
@@ -1510,9 +1609,10 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         ah = ah_raw.decode("utf-8")
         am = am_raw.decode("utf-8")
         assert "<!DOCTYPE html>" in ah and "<svg " in ah and "<polyline " in ah and "</svg>" in ah
-        assert "Duty (%)" in ah and "RPM" in ah and "Offline Profiles" in ah and "Negative Tamper Guards" in ah
+        assert "Duty (%)" in ah and "RPM" in ah and "Offline Profiles" in ah and "COM6 Serial Boot Suites" in ah and "Negative Tamper Guards" in ah
         assert "<script" not in ah.lower() and "http://" not in ah and "https://" not in ah
         assert "# NX789J Cooling Fan Verification Report (PASS)" in am and "## Telemetry Samples" in am
+        assert "## Time-Series Suites" in am and "## COM6 Serial Boot Suites" in am
 
         ser_html = tdp / "series.html"
         ser_md = tdp / "series.md"
@@ -1582,8 +1682,9 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert "--series" in v_src and "verify_series(" in v_src
     assert "--report-html" in v_src and "--report-md" in v_src and "html.escape" in v_src
     assert 'SERIES_SCHEMA = "nx789j.fan.series.v1"' in v_src and "--serial-log" in v_src and "verify_serial_log(" in v_src
+    assert 'SERIAL_SCHEMA = "nx789j.fan.serial.v1"' in v_src and '"serial-all"' in v_src and "series_thermal_efficiency" in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 3 series.v1 + 2 serial + 10 tamper + C->Py E2E + mock --com7-series + HTML/MD SVG + XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + mock --com7-series + thermal efficiency + HTML/MD SVG + XSS)")
 
 
 def run_static_audits() -> None:

@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-13).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-15).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
-register. Consumes `rw-fanctl json`, `rw-fanctl diag`, and optional raw
-`hw.nx789j_fan_stats` output to validate:
+register. Consumes `rw-fanctl json`, `rw-fanctl diag`, optional raw
+`hw.nx789j_fan_stats`, and COM6 boot serial logs to validate:
   - RFC 8259 `nx789j.fan.v1` JSON schema & strict field types/ranges
   - Boot-idle zero-write invariant (starts=0, stops=0, duty=0, spmi_errors=0, g210=0/0)
   - Wave-6..11 state-machine invariants (mode-aware acoustic slew slopes, low-batt <=65%
     auto cap + overheat bypass, active stall fail-closed power cut, non-fatal low-RPM
     degradation, wear/thrash telemetry)
   - 100% parity between `rw-fanctl json` and `rw-fanctl diag` outputs
-  - Multi-sample time-series invariants (--series / --series-stdin / --com7-series)
+  - Multi-sample time-series invariants (`nx789j.fan.series.v1`: monotonic counters,
+    slew bounds, low-batt hysteresis, stall latch, Wave-15 thermal-efficiency slope)
+  - COM6 boot serial log audit (`nx789j.fan.serial.v1`: 0x1ee hard-skip, APSS owner=0,
+    zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
-    SVG, zero external CDN/JS, strict html.escape XSS safety) & Markdown (--report-md)
+    SVG, COM6 serial summary, zero external CDN/JS, strict html.escape XSS safety)
+    & Markdown (--report-md)
 
 Modes:
-  --offline-fixture <all|series|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
+  --offline-fixture <all|series|serial|serial-all|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
   --stdin [--diag-file PATH] [--raw-stats STR] [--expect-profile PROFILE]
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
@@ -39,6 +43,7 @@ from typing import Any
 
 VERIFY_SCHEMA = "nx789j.fan.verify.v1"
 SERIES_SCHEMA = "nx789j.fan.series.v1"
+SERIAL_SCHEMA = "nx789j.fan.serial.v1"
 TELEM_SCHEMA = "nx789j.fan.v1"
 
 VALID_STATUSES = {"OK", "DEGRADED", "STALLED", "FAULT", "UNAVAILABLE"}
@@ -563,6 +568,61 @@ def verify_series(
             if cur["mode"] != "off" and cur["starts"] == prev["starts"]:
                 stall_errs.append(f"t{i}:stalled cleared without OFF/restart (mode={cur['mode']})")
 
+    # 5. Wave-15 thermal-efficiency slope anomaly detection:
+    #    Flag >=3 consecutive high-duty (>=90%) samples with sub-nominal RPM (0 < rpm < duty*150)
+    #    accompanied by monotonic non-cooling temperature rise (SoC >= +4.0C or Batt >= +2.0C).
+    #    False-positive immune when RPM >= duty*150 (healthy full-speed cooling) or temp stabilizes/drops.
+    eff_errs: list[str] = []
+    max_low_eff_streak = 0
+    eff_streak: list[int] = []
+
+    def _eval_eff_streak(indices: list[int]) -> None:
+        if len(indices) < 3:
+            return
+        soc_seq = [parsed[idx]["soc_dc"] for idx in indices if parsed[idx]["soc_dc"] is not None]
+        batt_seq = [parsed[idx]["batt_dc"] for idx in indices if parsed[idx]["batt_dc"] is not None]
+        soc_d = (soc_seq[-1] - soc_seq[0]) if len(soc_seq) >= 3 else 0
+        batt_d = (batt_seq[-1] - batt_seq[0]) if len(batt_seq) >= 3 else 0
+        soc_climb = (
+            len(soc_seq) >= 3
+            and soc_d >= 40
+            and all(soc_seq[j] >= soc_seq[j - 1] for j in range(1, len(soc_seq)))
+        )
+        batt_climb = (
+            len(batt_seq) >= 3
+            and batt_d >= 20
+            and all(batt_seq[j] >= batt_seq[j - 1] for j in range(1, len(batt_seq)))
+        )
+        if soc_climb or batt_climb:
+            s0 = parsed[indices[0]]
+            s1 = parsed[indices[-1]]
+            eff_errs.append(
+                f"t{indices[0]}..t{indices[-1]}:high-duty({s0['duty']}..{s1['duty']}%) "
+                f"low-RPM({s0['rpm']}..{s1['rpm']}) thermal runaway "
+                f"(soc_delta_dc={soc_d:+d}, batt_delta_dc={batt_d:+d})"
+            )
+
+    for idx, s in enumerate(parsed):
+        is_low_eff = (
+            (not s["broken"])
+            and (not s["stalled"])
+            and s["duty"] >= 90
+            and 0 < s["rpm"] < (s["duty"] * 150)
+        )
+        if is_low_eff:
+            eff_streak.append(idx)
+            if len(eff_streak) > max_low_eff_streak:
+                max_low_eff_streak = len(eff_streak)
+        else:
+            _eval_eff_streak(eff_streak)
+            eff_streak = []
+    _eval_eff_streak(eff_streak)
+
+    soc_all = [s["soc_dc"] for s in parsed if s["soc_dc"] is not None]
+    batt_all = [s["batt_dc"] for s in parsed if s["batt_dc"] is not None]
+    soc_delta_dc = (soc_all[-1] - soc_all[0]) if len(soc_all) >= 2 else None
+    batt_delta_dc = (batt_all[-1] - batt_all[0]) if len(batt_all) >= 2 else None
+
     add_check(
         "series_monotonic_counters",
         len(mono_errs) == 0,
@@ -582,6 +642,16 @@ def verify_series(
         "series_stall_latch_integrity",
         len(stall_errs) == 0,
         "stall latch transitions valid" if not stall_errs else "; ".join(stall_errs[:6]),
+    )
+    add_check(
+        "series_thermal_efficiency",
+        len(eff_errs) == 0,
+        (
+            f"thermal efficiency nominal (high_duty_low_rpm_streak={max_low_eff_streak}, "
+            f"soc_delta_dc={soc_delta_dc}, batt_delta_dc={batt_delta_dc})"
+        )
+        if not eff_errs
+        else "; ".join(eff_errs[:4]),
     )
 
     passed = sum(1 for c in checks if c["ok"])
@@ -607,12 +677,15 @@ def verify_series(
             "status_transitions": transitions,
             "final_status": parsed[-1]["status"],
             "final_spin_min": parsed[-1]["spin_min"],
+            "soc_delta_dc": soc_delta_dc,
+            "batt_delta_dc": batt_delta_dc,
+            "high_duty_low_rpm_streak": max_low_eff_streak,
         },
     }
 
 
 def _make_series_fixtures() -> tuple[dict[str, tuple[list[str], bool]], list[tuple[str, list[str], bool]]]:
-    """Build deterministic Wave-11 positive & negative time-series fixtures."""
+    """Build deterministic Wave-11..15 positive & negative time-series fixtures."""
     base_obj = json.loads(_make_fixture("boot-idle")[0])
 
     def mk(**kw: Any) -> str:
@@ -655,10 +728,19 @@ def _make_series_fixtures() -> tuple[dict[str, tuple[list[str], bool]], list[tup
         mk(status="OK", advice="healthy", mode="off", auto_mode=0, auto_duty=0, want_duty=0, duty=0, running=False, ramping=False, rpm=0, stalled=False, stall_kicks=2, starts=3, stops=3, spin_min=11),
     ]
 
+    # Positive 4 (Wave 15): High-duty healthy full-speed cooling (RPM >= duty*150, temps stabilize/drop)
+    s_highload_cool = [
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=95, running=True, ramping=True, rpm=21000, soc_dc=760, batt_dc=410, starts=5, stops=4, spin_min=20),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=100, running=True, ramping=False, rpm=22100, soc_dc=770, batt_dc=412, starts=5, stops=4, spin_min=20),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=100, running=True, ramping=False, rpm=22200, soc_dc=765, batt_dc=408, starts=5, stops=4, spin_min=21),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=100, running=True, ramping=False, rpm=22150, soc_dc=750, batt_dc=402, starts=5, stops=4, spin_min=21),
+    ]
+
     pos = {
         "series_quiet_ramp_and_cooldown": (s_quiet, False),
         "series_low_batt_hysteresis": (s_lowbatt, True),
         "series_smart_highload_and_stall": (s_smart_stall, False),
+        "series_highload_healthy_cooling": (s_highload_cool, False),
     }
 
     # Negative tamper series (must FAIL cleanly!)
@@ -674,10 +756,17 @@ def _make_series_fixtures() -> tuple[dict[str, tuple[list[str], bool]], list[tup
         mk(mode="auto", auto_mode=2, auto_duty=65, want_duty=65, duty=65, running=True, rpm=14000, batt_soc=15, low_batt_cap=True, starts=2, stops=1),
         mk(mode="auto", auto_mode=2, auto_duty=80, want_duty=80, duty=73, running=True, ramping=True, rpm=15500, batt_soc=16, low_batt_cap=False, starts=2, stops=1),
     ]
+    neg_thermal_runaway = [
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=95, running=True, ramping=True, rpm=9600, soc_dc=720, batt_dc=400, starts=6, stops=5, spin_min=25),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=100, running=True, ramping=False, rpm=9400, soc_dc=740, batt_dc=408, starts=6, stops=5, spin_min=25),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=100, running=True, ramping=False, rpm=9300, soc_dc=765, batt_dc=416, starts=6, stops=5, spin_min=26),
+        mk(mode="auto", auto_mode=2, auto_duty=100, want_duty=100, duty=100, running=True, ramping=False, rpm=9200, soc_dc=790, batt_dc=424, starts=6, stops=5, spin_min=26),
+    ]
     neg = [
         ("tamper_series_wear_regression", neg_wear, False),
         ("tamper_series_slew_jump", neg_slew, False),
         ("tamper_series_lowbatt_chatter", neg_hyst, True),
+        ("tamper_series_thermal_runaway_low_rpm", neg_thermal_runaway, False),
     ]
     return pos, neg
 
@@ -839,7 +928,7 @@ def verify_serial_log(log_text: str, expect_boot_silent: bool = False) -> dict[s
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
     return {
-        "schema": VERIFY_SCHEMA,
+        "schema": SERIAL_SCHEMA,
         "verdict": "PASS" if failed == 0 and passed > 0 else "FAIL",
         "readonly": True,
         "mode": "serial-log",
@@ -927,10 +1016,10 @@ def run_offline_serial_suite() -> dict[str, Any]:
             all_ok = False
 
     return {
-        "schema": VERIFY_SCHEMA,
+        "schema": SERIAL_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
         "readonly": True,
-        "mode": "offline-fixture-serial",
+        "mode": "offline-fixture-serial-all",
         "checks_passed": total_passed,
         "checks_failed": total_failed,
         "serial_suites": serial_results,
@@ -1045,7 +1134,7 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
 def run_offline_suite(fixture: str) -> dict[str, Any]:
     if fixture == "series":
         return run_offline_series_suite()
-    if fixture == "serial":
+    if fixture in ("serial", "serial-all"):
         return run_offline_serial_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
@@ -1277,6 +1366,12 @@ def _fmt_dc(dc: Any) -> str:
     return "n/a"
 
 
+def _fmt_delta_dc(dc: Any) -> str:
+    if _is_strict_int(dc):
+        return f"{dc / 10.0:+.1f} C"
+    return "n/a"
+
+
 def _render_svg_waveform(samples: list[dict[str, Any]]) -> str:
     """Render self-contained inline dual-axis Duty (%) + RPM SVG chart (zero JS/CDN)."""
     valid_samples = [
@@ -1394,7 +1489,9 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
     if not sample_list and isinstance(verdict.get("telemetry"), dict):
         sample_list = [verdict["telemetry"]]
 
-    svg_html = _render_svg_waveform(sample_list)
+    serial_summary = verdict.get("serial_summary")
+    show_chart = bool(sample_list) or (not isinstance(serial_summary, dict) and not isinstance(verdict.get("serial_suites"), dict))
+    svg_html = f'<div class="chart">{_render_svg_waveform(sample_list)}</div>\n' if show_chart else ""
 
     cards: list[tuple[str, str]] = [
         ("Verdict", v_str),
@@ -1409,7 +1506,23 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
             ("Duty Range", f"{summary.get('duty_min', 0)}% .. {summary.get('duty_max', 0)}%"),
             ("RPM Range", f"{summary.get('rpm_min', 0)} .. {summary.get('rpm_max', 0)}"),
             ("Max Slew", f"+{summary.get('max_up_delta', 0)}% / -{summary.get('max_down_delta', 0)}%"),
+            (
+                "Thermal Delta",
+                f"SoC {_fmt_delta_dc(summary.get('soc_delta_dc'))} | Batt {_fmt_delta_dc(summary.get('batt_delta_dc'))}",
+            ),
             ("Final Status / Spin", f"{summary.get('final_status', '?')} / {summary.get('final_spin_min', 0)} min"),
+        ])
+    elif isinstance(serial_summary, dict):
+        cards.extend([
+            ("COM6 Ready Banner", "VERIFIED (0x1ee skip)" if serial_summary.get("ready_verified") else "MISSING"),
+            ("rm-fan Log Lines", str(serial_summary.get("rm_fan_lines", 0))),
+            ("Starts / Stops", f"{serial_summary.get('starts_logged', 0)} / {serial_summary.get('stops_logged', 0)}"),
+            (
+                "Kicks / Recov / Orderly",
+                f"{serial_summary.get('kick_retries_logged', 0)} / "
+                f"{serial_summary.get('stall_recoveries_logged', 0)} / "
+                f"{'YES' if serial_summary.get('orderly_shutdown') else 'NO'}",
+            ),
         ])
     elif isinstance(telem, dict):
         cards.extend([
@@ -1465,6 +1578,18 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
             '<table><thead><tr><th>Suite</th><th>Verdict</th><th>Samples</th></tr></thead>'
             f'<tbody>{rows}</tbody></table>'
         )
+    if isinstance(verdict.get("serial_suites"), dict):
+        rows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("checks_passed", 0))} pass / {_esc(v.get("checks_failed", 0))} fail</td></tr>'
+            for k, v in verdict["serial_suites"].items()
+        )
+        tables_html.append(
+            '<h2>COM6 Serial Boot Suites</h2>'
+            '<table><thead><tr><th>Serial Suite</th><th>Verdict</th><th>Counts</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
     if isinstance(verdict.get("negative_guards"), dict):
         rows = "".join(
             f'<tr><td>{_esc(k)}</td>'
@@ -1501,7 +1626,7 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
         f'<span class="badge" style="background:{badge_bg}">{_esc(v_str)}</span></div>\n'
         f"{err_html}\n"
         f'<div class="grid">{card_html}</div>\n'
-        f'<div class="chart">{svg_html}</div>\n'
+        f"{svg_html}"
         f'{"".join(tables_html)}\n'
         f'<div class="foot">schema={_esc(verdict.get("schema", VERIFY_SCHEMA))} | readonly={_esc(verdict.get("readonly", True))}</div>\n'
         "</div>\n</body>\n</html>\n"
@@ -1534,8 +1659,26 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
             f"| Duty Range | `{summary.get('duty_min', 0)}% .. {summary.get('duty_max', 0)}%` |",
             f"| RPM Range | `{summary.get('rpm_min', 0)} .. {summary.get('rpm_max', 0)} RPM` |",
             f"| Max Slew | `+{summary.get('max_up_delta', 0)}% / -{summary.get('max_down_delta', 0)}%` |",
+            f"| Thermal Delta (SoC / Batt) | `{_fmt_delta_dc(summary.get('soc_delta_dc'))}` / `{_fmt_delta_dc(summary.get('batt_delta_dc'))}` |",
+            f"| High-Duty Low-RPM Streak | `{summary.get('high_duty_low_rpm_streak', 0)}` |",
             f"| Status Transitions | `{summary.get('status_transitions', 0)}` |",
             f"| Final Status / Spin | `{summary.get('final_status', '?')}` / `{summary.get('final_spin_min', 0)} min` |",
+        ])
+
+    serial_summary = verdict.get("serial_summary")
+    if isinstance(serial_summary, dict):
+        lines.extend([
+            "",
+            "## COM6 Serial Boot Summary",
+            "",
+            "| Metric | Value |",
+            "| --- | --- |",
+            f"| Ready Banner (0x1ee skip) | `{'VERIFIED' if serial_summary.get('ready_verified') else 'MISSING'}` |",
+            f"| rm-fan Log Lines | `{serial_summary.get('rm_fan_lines', 0)}` |",
+            f"| Starts / Stops Logged | `{serial_summary.get('starts_logged', 0)}` / `{serial_summary.get('stops_logged', 0)}` |",
+            f"| Kick Retries / Recoveries | `{serial_summary.get('kick_retries_logged', 0)}` / `{serial_summary.get('stall_recoveries_logged', 0)}` |",
+            f"| Degradation / Cleared | `{serial_summary.get('degradation_events_logged', 0)}` / `{serial_summary.get('degradation_cleared_logged', 0)}` |",
+            f"| Orderly Shutdown | `{'YES' if serial_summary.get('orderly_shutdown') else 'NO'}` |",
         ])
 
     sample_list = samples if samples is not None else []
@@ -1578,6 +1721,16 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
         for k, v in verdict["profiles"].items():
             lines.append(f"| `{k}` | **{v.get('verdict')}** | `{v.get('checks_passed', 0)}/{v.get('checks_failed', 0)}` |")
 
+    if isinstance(verdict.get("series"), dict):
+        lines.extend(["", "## Time-Series Suites", "", "| Suite | Verdict | Samples |", "| --- | --- | --- |"])
+        for k, v in verdict["series"].items():
+            lines.append(f"| `{k}` | **{v.get('verdict')}** | `{v.get('sample_count', 0)}` (`{v.get('checks_passed', 0)}` pass) |")
+
+    if isinstance(verdict.get("serial_suites"), dict):
+        lines.extend(["", "## COM6 Serial Boot Suites", "", "| Serial Suite | Verdict | Checks |", "| --- | --- | --- |"])
+        for k, v in verdict["serial_suites"].items():
+            lines.append(f"| `{k}` | **{v.get('verdict')}** | `{v.get('checks_passed', 0)}/{v.get('checks_failed', 0)}` |")
+
     if isinstance(verdict.get("negative_guards"), dict):
         lines.extend(["", "## Negative Tamper Guards", "", "| Tamper Case | Guard |", "| --- | --- |"])
         for k, v in verdict["negative_guards"].items():
@@ -1604,11 +1757,11 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-14).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-15).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "serial", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "serial-all", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
