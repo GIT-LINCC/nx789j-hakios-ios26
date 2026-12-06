@@ -17,9 +17,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <zlib.h>
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 #include <arm_neon.h>
 #endif
 
@@ -96,7 +97,29 @@ ocl_convert_ushort_sat_rte(float v)
 	return (uint16_t)r;
 }
 
-/* ---- Bounded 4-Way Row-Strip Parallel Executor (Zero Persistent Threads / Zero Leaks) ---- */
+/* ---- Bounded Adaptive Row-Strip Parallel Executor (<= 8 Workers, Zero Persistent Threads / Zero Leaks) ---- */
+enum { OCL_PAR_MAX_WORKERS = 8 };
+
+static int g_ocl_max_workers = 4;
+static pthread_once_t g_ocl_workers_once = PTHREAD_ONCE_INIT;
+
+static void
+ocl_init_max_workers(void)
+{
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int w = (ncpu >= 8L) ? OCL_PAR_MAX_WORKERS : ((ncpu >= 2L) ? (int)ncpu : 1);
+	if (w > OCL_PAR_MAX_WORKERS) w = OCL_PAR_MAX_WORKERS;
+	if (w < 1) w = 1;
+	g_ocl_max_workers = w;
+}
+
+static inline int
+ocl_get_max_workers(void)
+{
+	(void)pthread_once(&g_ocl_workers_once, ocl_init_max_workers);
+	return g_ocl_max_workers;
+}
+
 typedef void (*ocl_row_strip_fn)(int y_begin, int y_end, void *ctx);
 
 typedef struct {
@@ -119,20 +142,22 @@ ocl_parallel_for_rows(int total_rows, int min_rows_per_worker, ocl_row_strip_fn 
 {
 	if (total_rows <= 0 || fn == NULL) return;
 	const int min_r = (min_rows_per_worker > 0) ? min_rows_per_worker : 64;
-	if (total_rows < min_r * 2) {
+	const int max_w = ocl_get_max_workers();
+	if (max_w < 2 || total_rows < min_r * 2) {
 		fn(0, total_rows, ctx);
 		return;
 	}
 	int n_workers = total_rows / min_r;
-	if (n_workers > 4) n_workers = 4;
+	if (n_workers > max_w) n_workers = max_w;
 	if (n_workers < 2) {
 		fn(0, total_rows, ctx);
 		return;
 	}
 
-	ocl_row_strip_job_t jobs[4];
-	pthread_t tids[4];
-	bool spawned[4] = { false, false, false, false };
+	ocl_row_strip_job_t jobs[OCL_PAR_MAX_WORKERS];
+	pthread_t tids[OCL_PAR_MAX_WORKERS];
+	bool spawned[OCL_PAR_MAX_WORKERS];
+	for (int i = 0; i < OCL_PAR_MAX_WORKERS; i++) spawned[i] = false;
 
 	for (int i = 0; i < n_workers; i++) {
 		jobs[i].fn      = fn;
@@ -233,7 +258,7 @@ static inline void
 ocl_bayer8x8_sum4(const uint16_t *input, int w, int pos_x, int pos_y,
                   int32_t out_sum[4])
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 	uint16x8_t r0 = vld1q_u16(input + (size_t)(pos_y + 0) * (size_t)w + (size_t)pos_x);
 	uint16x8_t r1 = vld1q_u16(input + (size_t)(pos_y + 1) * (size_t)w + (size_t)pos_x);
 	uint16x8_t r2 = vld1q_u16(input + (size_t)(pos_y + 2) * (size_t)w + (size_t)pos_x);
@@ -407,25 +432,28 @@ cam3ad_ocl_kernel_cal_tile_var(
 	}
 }
 
-void
-cam3ad_ocl_kernel_cal_alt_mean_down(
-    const uint16_t *input, const int16_t *align_result,
-    int w, int h, int num_tx, int num_ty, int sequence,
-    float bl, float wl, uint16_t *alt_mean_output,
-    size_t global_x, size_t global_y)
-{
-	if (input == NULL || align_result == NULL || alt_mean_output == NULL ||
-	    w < 8 || h < 8 || num_tx <= 0 || num_ty <= 0 || sequence < 1) {
-		return;
-	}
-	const int num_w = (num_tx + 1) * 2;
-	const int num_h = (num_ty + 1) * 2;
-	const int lim_x = (global_x > 0u && (int)global_x < num_w) ? (int)global_x : num_w;
-	const int lim_y = (global_y > 0u && (int)global_y < num_h) ? (int)global_y : num_h;
-	const float factor = 65535.0f / (wl - bl);
-	const int pic_start = (sequence - 1) * num_tx * num_ty;
+typedef struct {
+	const uint16_t *input;
+	const int16_t  *align_result;
+	uint16_t       *alt_mean_output;
+	int             w, h, num_tx, num_ty, lim_x, pic_start;
+	float           bl, factor;
+} ocl_cal_alt_mean_ctx_t;
 
-	for (int iy = 0; iy < lim_y; iy++) {
+static void
+ocl_cal_alt_mean_down_strip(int y0, int y1, void *vctx)
+{
+	const ocl_cal_alt_mean_ctx_t *p = (const ocl_cal_alt_mean_ctx_t *)vctx;
+	const uint16_t *input = p->input;
+	const int16_t *align_result = p->align_result;
+	uint16_t *alt_mean_output = p->alt_mean_output;
+	const int w = p->w, h = p->h, num_tx = p->num_tx, num_ty = p->num_ty;
+	const int lim_x = p->lim_x, pic_start = p->pic_start;
+	const float bl = p->bl, factor = p->factor;
+
+	/* Disjoint write proof: row iy (ty=iy/2, m=iy%2) writes ONLY to (tile_row=ty, sub_row=m)
+	 * and (tile_row=ty-1, sub_row=m+2); no two distinct iy ever touch the same destination address. */
+	for (int iy = y0; iy < y1; iy++) {
 		const int ty = ocl_max_i(iy / 2, 0);
 		const int ty_fix = ocl_min_i(ty, num_ty - 1);
 		const int iy_mod2 = iy % 2;
@@ -549,6 +577,132 @@ cam3ad_ocl_kernel_cal_alt_mean_down(
 }
 
 void
+cam3ad_ocl_kernel_cal_alt_mean_down(
+    const uint16_t *input, const int16_t *align_result,
+    int w, int h, int num_tx, int num_ty, int sequence,
+    float bl, float wl, uint16_t *alt_mean_output,
+    size_t global_x, size_t global_y)
+{
+	if (input == NULL || align_result == NULL || alt_mean_output == NULL ||
+	    w < 8 || h < 8 || num_tx <= 0 || num_ty <= 0 || sequence < 1) {
+		return;
+	}
+	const int num_w = (num_tx + 1) * 2;
+	const int num_h = (num_ty + 1) * 2;
+	const int lim_x = (global_x > 0u && (int)global_x < num_w) ? (int)global_x : num_w;
+	const int lim_y = (global_y > 0u && (int)global_y < num_h) ? (int)global_y : num_h;
+	const float factor = 65535.0f / (wl - bl);
+	const int pic_start = (sequence - 1) * num_tx * num_ty;
+	ocl_cal_alt_mean_ctx_t ctx = {
+		input, align_result, alt_mean_output,
+		w, h, num_tx, num_ty, lim_x, pic_start, bl, factor
+	};
+	ocl_parallel_for_rows(lim_y, 32, ocl_cal_alt_mean_down_strip, &ctx);
+}
+
+typedef struct {
+	const uint16_t *ref_mean_down;
+	const uint16_t *alt_mean_down;
+	const float    *var_values;
+	float          *fusion_rate;
+	int             w_8, h_8, num_tx, lim_x, pic_start, step, tile_size;
+	float           factor;
+} ocl_temp_fusion_ctx_t;
+
+static void
+ocl_temporal_tile_fusion_strip(int y0, int y1, void *vctx)
+{
+	const ocl_temp_fusion_ctx_t *p = (const ocl_temp_fusion_ctx_t *)vctx;
+	const uint16_t *ref_mean_down = p->ref_mean_down;
+	const uint16_t *alt_mean_down = p->alt_mean_down;
+	const float *var_values = p->var_values;
+	float *fusion_rate = p->fusion_rate;
+	const int w_8 = p->w_8, h_8 = p->h_8, num_tx = p->num_tx;
+	const int lim_x = p->lim_x, pic_start = p->pic_start, step = p->step, tile_size = p->tile_size;
+	const float factor = p->factor;
+	const float factor2 = factor * factor;
+	const float inv_tile16 = 1.0f / ((float)tile_size * 16.0f);
+
+	for (int iy = y0; iy < y1; iy++) {
+		const int ref_mean_y = ocl_min_i(iy * step, h_8 - 4);
+		for (int ix = 0; ix < lim_x; ix++) {
+			const int ref_mean_x = ocl_min_i(ix * step, w_8 - 4);
+			const int ref_mean_pos = (ref_mean_x + ref_mean_y * w_8) * 4;
+			const int pos = iy * num_tx + ix;
+
+			int32_t sum_diff4[4];
+			uint32_t sum_diff_pow4[4];
+
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+			int32x4_t vsum_d = vdupq_n_s32(0);
+			uint32x4_t vsum_p = vdupq_n_u32(0u);
+			for (int ly = 0; ly < 4; ly++) {
+				const uint16_t *rline = ref_mean_down + (size_t)ref_mean_pos + (size_t)ly * (size_t)w_8 * 4u;
+				const uint16_t *aline = alt_mean_down + (size_t)pos * 64u + (size_t)ly * 16u;
+				uint16x8_t r0 = vld1q_u16(rline);
+				uint16x8_t r1 = vld1q_u16(rline + 8);
+				uint16x8_t a0 = vld1q_u16(aline);
+				uint16x8_t a1 = vld1q_u16(aline + 8);
+
+				int32x4_t d0 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(r0))),
+				                         vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(a0))));
+				int32x4_t d1 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(r0))),
+				                         vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(a0))));
+				int32x4_t d2 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(r1))),
+				                         vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(a1))));
+				int32x4_t d3 = vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(r1))),
+				                         vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(a1))));
+
+				vsum_d = vaddq_s32(vsum_d, vaddq_s32(vaddq_s32(d0, d1), vaddq_s32(d2, d3)));
+				uint32x4_t u0 = vreinterpretq_u32_s32(d0);
+				uint32x4_t u1 = vreinterpretq_u32_s32(d1);
+				uint32x4_t u2 = vreinterpretq_u32_s32(d2);
+				uint32x4_t u3 = vreinterpretq_u32_s32(d3);
+				vsum_p = vmlaq_u32(vsum_p, u0, u0);
+				vsum_p = vmlaq_u32(vsum_p, u1, u1);
+				vsum_p = vmlaq_u32(vsum_p, u2, u2);
+				vsum_p = vmlaq_u32(vsum_p, u3, u3);
+			}
+			vst1q_s32(sum_diff4, vsum_d);
+			vst1q_u32(sum_diff_pow4, vsum_p);
+#else
+			sum_diff4[0] = sum_diff4[1] = sum_diff4[2] = sum_diff4[3] = 0;
+			sum_diff_pow4[0] = sum_diff_pow4[1] = sum_diff_pow4[2] = sum_diff_pow4[3] = 0u;
+			for (int ly = 0; ly < 4; ly++) {
+				const uint16_t *rline = ref_mean_down + (size_t)ref_mean_pos + (size_t)ly * (size_t)w_8 * 4u;
+				const uint16_t *aline = alt_mean_down + (size_t)pos * 64u + (size_t)ly * 16u;
+				for (int lx = 0; lx < 4; lx++) {
+					for (int c = 0; c < 4; c++) {
+						int32_t d = (int32_t)rline[lx * 4 + c] - (int32_t)aline[lx * 4 + c];
+						sum_diff4[c] += d;
+						uint32_t du = (uint32_t)d;
+						sum_diff_pow4[c] += du * du;
+					}
+				}
+			}
+#endif
+
+			const float *vv = var_values + (size_t)pos * 4u;
+			float vdiv[4];
+			float tdiv[4];
+			for (int c = 0; c < 4; c++) {
+				float tile_diff_mean = (float)sum_diff4[c] * 0.0625f * factor;
+				float diff_pow = (float)(int32_t)sum_diff_pow4[c] * factor2;
+				vdiv[c] = 2.0f * vv[c] * (float)tile_size / (16.0f * diff_pow);
+				float tile_diff_pow = tile_diff_mean * tile_diff_mean;
+				tdiv[c] = 2.0f * vv[c] * inv_tile16 / tile_diff_pow;
+			}
+			float min_vdiv = ocl_min_f(ocl_min_f(vdiv[0], vdiv[1]), ocl_min_f(vdiv[2], vdiv[3]));
+			float min_tdiv = ocl_min_f(ocl_min_f(tdiv[0], tdiv[1]), ocl_min_f(tdiv[2], tdiv[3]));
+			float ep = ocl_min_f(4.0f * min_vdiv, 16.0f * min_tdiv);
+			float ep2 = ep * ep;
+			float ep6 = ep2 * ep2 * ep2;
+			fusion_rate[pic_start + pos] = 1.0f / (1.0f + ep6);
+		}
+	}
+}
+
+void
 cam3ad_ocl_kernel_temporal_tile_fusion_rate(
     const uint16_t *ref_mean_down, const uint16_t *alt_mean_down,
     const float *var_values, int sequence, int half_tile_size,
@@ -569,48 +723,19 @@ cam3ad_ocl_kernel_temporal_tile_fusion_rate(
 	const int lim_y = (global_y > 0u && (int)global_y < num_ty) ? (int)global_y : num_ty;
 	const float factor = REC_MAX_F * (wl - bl);
 	const int step = half_tile_size >> 3;
-
-	for (int iy = 0; iy < lim_y; iy++) {
-		const int ref_mean_y = ocl_min_i(iy * step, h_8 - 4);
-		for (int ix = 0; ix < lim_x; ix++) {
-			const int ref_mean_x = ocl_min_i(ix * step, w_8 - 4);
-			const int ref_mean_pos = (ref_mean_x + ref_mean_y * w_8) * 4;
-			const int pos = iy * num_tx + ix;
-
-			int32_t sum_diff4[4] = { 0, 0, 0, 0 };
-			/* Use uint32_t wrap arithmetic -> identical to OpenCL 32-bit int without C UBSan UB */
-			uint32_t sum_diff_pow4[4] = { 0u, 0u, 0u, 0u };
-
-			for (int ly = 0; ly < 4; ly++) {
-				const uint16_t *rline = ref_mean_down + (size_t)ref_mean_pos + (size_t)ly * (size_t)w_8 * 4u;
-				const uint16_t *aline = alt_mean_down + (size_t)pos * 64u + (size_t)ly * 16u;
-				for (int lx = 0; lx < 4; lx++) {
-					for (int c = 0; c < 4; c++) {
-						int32_t d = (int32_t)rline[lx * 4 + c] - (int32_t)aline[lx * 4 + c];
-						sum_diff4[c] += d;
-						uint32_t du = (uint32_t)d;
-						sum_diff_pow4[c] += du * du;
-					}
-				}
-			}
-
-			const float *vv = var_values + (size_t)pos * 4u;
-			float vdiv[4];
-			float tdiv[4];
-			for (int c = 0; c < 4; c++) {
-				float tile_diff_mean = (float)sum_diff4[c] * 0.0625f * factor;
-				float diff_pow = (float)(int32_t)sum_diff_pow4[c] * factor * factor;
-				vdiv[c] = 2.0f * vv[c] * (float)tile_size / (16.0f * diff_pow);
-				float tile_diff_pow = tile_diff_mean * tile_diff_mean;
-				tdiv[c] = 2.0f * vv[c] / ((float)tile_size * 16.0f * tile_diff_pow);
-			}
-			float min_vdiv = ocl_min_f(ocl_min_f(vdiv[0], vdiv[1]), ocl_min_f(vdiv[2], vdiv[3]));
-			float min_tdiv = ocl_min_f(ocl_min_f(tdiv[0], tdiv[1]), ocl_min_f(tdiv[2], tdiv[3]));
-			float ep = ocl_min_f(4.0f * min_vdiv, 16.0f * min_tdiv);
-			fusion_rate[pic_start + pos] = 1.0f / (1.0f + ep * ep * ep * ep * ep * ep);
-		}
-	}
+	ocl_temp_fusion_ctx_t ctx = {
+		ref_mean_down, alt_mean_down, var_values, fusion_rate,
+		w_8, h_8, num_tx, lim_x, pic_start, step, tile_size, factor
+	};
+	ocl_parallel_for_rows(lim_y, 32, ocl_temporal_tile_fusion_strip, &ctx);
 }
+
+enum { OCL_DPC_PATCH_CAP = 32768 };
+
+typedef struct {
+	uint32_t idx;
+	uint16_t val;
+} ocl_dpc_patch_t;
 
 typedef struct {
 	const uint16_t *src;
@@ -618,55 +743,152 @@ typedef struct {
 	uint16_t       *output;
 	int             w, h, w_8, h_8, lim_x, cfa;
 	float           black_level, w_b, k, sigma;
+	bool            record_patches;
+	int             patch_overflow;
+	uint32_t        patch_cnt;
+	ocl_dpc_patch_t *patches;
 } ocl_dpc_ctx_t;
+
+static inline void
+ocl_dpc_emit_px(ocl_dpc_ctx_t *p, uint16_t *output, size_t idx, uint16_t val)
+{
+	if (!p->record_patches) {
+		output[idx] = val;
+		return;
+	}
+	uint32_t slot = __atomic_fetch_add(&p->patch_cnt, 1u, __ATOMIC_RELAXED);
+	if (slot < (uint32_t)OCL_DPC_PATCH_CAP) {
+		p->patches[slot].idx = (uint32_t)idx;
+		p->patches[slot].val = val;
+	} else {
+		__atomic_store_n(&p->patch_overflow, 1, __ATOMIC_RELAXED);
+	}
+}
 
 static void
 ocl_dpc_strip(int y0, int y1, void *vctx)
 {
-	const ocl_dpc_ctx_t *p = (const ocl_dpc_ctx_t *)vctx;
+	ocl_dpc_ctx_t *p = (ocl_dpc_ctx_t *)vctx;
 	const uint16_t *src = p->src;
 	const uint16_t *mean_down = p->mean_down;
 	uint16_t *output = p->output;
 	const int w = p->w, h = p->h, w_8 = p->w_8, h_8 = p->h_8, lim_x = p->lim_x, cfa = p->cfa;
 	const float black_level = p->black_level, w_b = p->w_b, k = p->k, sigma = p->sigma;
+	const float inv_wb_k = k / w_b;
+	const float scale_m = REC_MAX_F * w_b;
+	const float wb2 = w_b * w_b;
+	const float dark_lim = w_b * 0.016f;
+	const int cfa_x = cfa & 1;
+	const int cfa_y = cfa >> 1;
+	const int is_g_ch[4] = {
+		((((0 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 1 || (((0 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 2),
+		((((1 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 1 || (((1 + cfa_x) & 1) + ((0 + cfa_y) & 1) * 2) == 2),
+		((((0 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 1 || (((0 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 2),
+		((((1 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 1 || (((1 + cfa_x) & 1) + ((1 + cfa_y) & 1) * 2) == 2),
+	};
 
 	for (int dy = y0; dy < y1; dy++) {
-		int down_y = (int)((float)dy * 0.25f);
+		if (p->record_patches && __atomic_load_n(&p->patch_overflow, __ATOMIC_RELAXED) != 0) {
+			return;
+		}
+		int down_y = dy >> 2;
 		if (down_y >= h_8) down_y = h_8 - 1;
-		const int down_iy = ocl_extrapolate(down_y + (((dy % 4) >> 1) * 2 - 1), h_8);
+		const int down_iy = ocl_extrapolate(down_y + (((dy & 3) >> 1) * 2 - 1), h_8);
+		const uint16_t *m_row_cur = mean_down + (size_t)down_y * (size_t)w_8 * 4u;
+		const uint16_t *m_row_gy  = mean_down + (size_t)down_iy * (size_t)w_8 * 4u;
+		const bool y_inner = (dy >= 1 && (dy * 2 + 3) < h);
+
+		const uint16_t *sr_m2 = y_inner ? (src + (size_t)(dy * 2 - 2) * (size_t)w) : NULL;
+		const uint16_t *sr_m1 = y_inner ? (src + (size_t)(dy * 2 - 1) * (size_t)w) : NULL;
+		const uint16_t *sr_0  = src + (size_t)(dy * 2) * (size_t)w;
+		const uint16_t *sr_1  = src + (size_t)(dy * 2 + 1) * (size_t)w;
+		const uint16_t *sr_p2 = y_inner ? (src + (size_t)(dy * 2 + 2) * (size_t)w) : NULL;
+		const uint16_t *sr_p3 = y_inner ? (src + (size_t)(dy * 2 + 3) * (size_t)w) : NULL;
+
+		/* Consecutive dx pairs (2k, 2k+1) share identical (down_x, down_ix) -> halve sqrtf/grad work! */
+		int prev_dx_key = -1;
+		float array_mean[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float thr_6std[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
+		float thr_dark[4]   = { 0.0f, 0.0f, 0.0f, 0.0f };
+		bool  check_dark[4] = { false, false, false, false };
+		int   is_dpc = 0;
+
 		for (int dx = 0; dx < lim_x; dx++) {
-			int down_x = (int)((float)dx * 0.25f);
+			int down_x = dx >> 2;
 			if (down_x >= w_8) down_x = w_8 - 1;
-			const int down_ix = ocl_extrapolate(down_x + (((dx % 4) >> 1) * 2 - 1), w_8);
-
-			const uint16_t *m_cur = mean_down + ((size_t)down_y * (size_t)w_8 + (size_t)down_x) * 4u;
-			const uint16_t *m_gx  = mean_down + ((size_t)down_y * (size_t)w_8 + (size_t)down_ix) * 4u;
-			const uint16_t *m_gy  = mean_down + ((size_t)down_iy * (size_t)w_8 + (size_t)down_x) * 4u;
-
-			float array_mean[4];
-			float array_std[4];
-			int is_dpc = 0;
-			const float inv_wb_k = k / w_b;
-			const float scale_m = REC_MAX_F * w_b;
-			for (int c = 0; c < 4; c++) {
-				const float am = (float)m_cur[c] * scale_m;
-				const float astd2 = (am * inv_wb_k + sigma) * (w_b * w_b);
-				const float gx = am - (float)m_gx[c] * scale_m;
-				const float gy = am - (float)m_gy[c] * scale_m;
-				array_mean[c] = am;
-				array_std[c] = sqrtf(astd2);
-				/* Exact equivalence: sqrt(gx^2 + gy^2) > 1.05 * astd <=> gx^2 + gy^2 > 1.1025 * astd^2 */
-				is_dpc += ((gx * gx + gy * gy) > (1.1025f * astd2)) ? 1 : 0;
+			const int down_ix = ocl_extrapolate(down_x + (((dx & 3) >> 1) * 2 - 1), w_8);
+			const int dx_key = (down_x << 16) ^ down_ix;
+			if (dx_key != prev_dx_key) {
+				prev_dx_key = dx_key;
+				const uint16_t *m_cur = m_row_cur + (size_t)down_x * 4u;
+				const uint16_t *m_gx  = m_row_cur + (size_t)down_ix * 4u;
+				const uint16_t *m_gy  = m_row_gy  + (size_t)down_x * 4u;
+				is_dpc = 0;
+				for (int c = 0; c < 4; c++) {
+					const float am = (float)m_cur[c] * scale_m;
+					const float astd2 = (am * inv_wb_k + sigma) * wb2;
+					const float gx = am - (float)m_gx[c] * scale_m;
+					const float gy = am - (float)m_gy[c] * scale_m;
+					is_dpc += ((gx * gx + gy * gy) > (1.1025f * astd2)) ? 1 : 0;
+					array_mean[c] = am;
+				}
+				if (is_dpc < 3) {
+					for (int c = 0; c < 4; c++) {
+						const float am = array_mean[c];
+						const float astd = sqrtf((am * inv_wb_k + sigma) * wb2);
+						thr_6std[c] = 6.0f * astd;
+						check_dark[c] = (am < dark_lim);
+						thr_dark[c] = am + black_level + 3.5f * astd;
+					}
+				}
 			}
 
-			if (is_dpc < 3) {
+			if (is_dpc >= 3) continue;
+
+			const int ix0 = dx * 2;
+			if (y_inner && dx >= 1 && (ix0 + 3) < w) {
+				/* Zero-branch interior fast path (99.9% of 12MP frame, bit-exact to extrapolate) */
+				for (int cy = 0; cy < 2; cy++) {
+					const uint16_t *rcur = (cy == 0) ? sr_0 : sr_1;
+					const uint16_t *rm1  = (cy == 0) ? sr_m1 : sr_0;
+					const uint16_t *rp1  = (cy == 0) ? sr_1 : sr_p2;
+					const uint16_t *rm2  = (cy == 0) ? sr_m2 : sr_m1;
+					const uint16_t *rp2  = (cy == 0) ? sr_p2 : sr_p3;
+					const size_t row_off = (size_t)(dy * 2 + cy) * (size_t)w;
+					for (int cx = 0; cx < 2; cx++) {
+						const int ch = cx + cy * 2;
+						const int ix = ix0 + cx;
+						uint16_t in0, in1, in2, in3;
+						if (is_g_ch[ch]) {
+							in0 = rm1[ix - 1];
+							in1 = rm1[ix + 1];
+							in2 = rp1[ix + 1];
+							in3 = rp1[ix - 1];
+						} else {
+							in0 = rcur[ix - 2];
+							in1 = rm2[ix];
+							in2 = rcur[ix + 2];
+							in3 = rp2[ix];
+						}
+						const uint16_t in_max = ocl_max_u16(ocl_max_u16(in0, in1), ocl_max_u16(in2, in3));
+						const uint16_t cur = rcur[ix];
+						if ((float)cur > ((float)in_max + thr_6std[ch]) ||
+						    (check_dark[ch] && (float)cur > thr_dark[ch])) {
+							const uint16_t in_min = ocl_min_u16(ocl_min_u16(in0, in1), ocl_min_u16(in2, in3));
+							const uint16_t in_avg = (uint16_t)(((uint32_t)in0 + (uint32_t)in1 + (uint32_t)in2 + (uint32_t)in3
+							    - (uint32_t)in_max - (uint32_t)in_min + 1u) >> 1);
+							ocl_dpc_emit_px(p, output, row_off + (size_t)ix, in_avg);
+						}
+					}
+				}
+			} else {
 				for (int cy = 0; cy < 2; cy++) {
 					for (int cx = 0; cx < 2; cx++) {
-						const int color = ((cx + (cfa & 1)) & 1) + ((cy + (cfa >> 1)) & 1) * 2;
-						const int ix = dx * 2 + cx;
+						const int ch = cx + cy * 2;
+						const int ix = ix0 + cx;
 						const int iy = dy * 2 + cy;
 						uint16_t in0, in1, in2, in3;
-						if (color == 1 || color == 2) {
+						if (is_g_ch[ch]) {
 							const int x1  = ocl_extrapolate(ix + 1, w);
 							const int x_1 = ocl_extrapolate(ix - 1, w);
 							const int y1  = ocl_extrapolate(iy + 1, h);
@@ -687,14 +909,12 @@ ocl_dpc_strip(int y0, int y1, void *vctx)
 						}
 						const uint16_t in_max = ocl_max_u16(ocl_max_u16(in0, in1), ocl_max_u16(in2, in3));
 						const uint16_t cur = src[(size_t)iy * (size_t)w + (size_t)ix];
-						const int ch = cx + cy * 2;
-						if ((float)cur > ((float)in_max + 6.0f * array_std[ch]) ||
-						    (array_mean[ch] < w_b * 0.016f &&
-						     (float)cur > array_mean[ch] + black_level + 3.5f * array_std[ch])) {
+						if ((float)cur > ((float)in_max + thr_6std[ch]) ||
+						    (check_dark[ch] && (float)cur > thr_dark[ch])) {
 							const uint16_t in_min = ocl_min_u16(ocl_min_u16(in0, in1), ocl_min_u16(in2, in3));
 							const uint16_t in_avg = (uint16_t)(((uint32_t)in0 + (uint32_t)in1 + (uint32_t)in2 + (uint32_t)in3
 							    - (uint32_t)in_max - (uint32_t)in_min + 1u) >> 1);
-							output[(size_t)iy * (size_t)w + (size_t)ix] = in_avg;
+							ocl_dpc_emit_px(p, output, (size_t)iy * (size_t)w + (size_t)ix, in_avg);
 						}
 					}
 				}
@@ -718,29 +938,57 @@ cam3ad_ocl_kernel_defective_pixel_correction(
 	const int h_8 = h >> 3;
 	if (w_8 <= 0 || h_8 <= 0) return;
 
-	/* Snapshot input when invoked in-place (defective_pixel_correction_ocl passes output == input)
-	 * so every work-item observes exact parallel GPU pre-mutation neighborhood pixels. */
-	uint16_t *snap = NULL;
-	const uint16_t *src = input;
-	if (output == input) {
-		size_t nbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
-		snap = (uint16_t *)malloc(nbytes);
-		if (snap != NULL) {
-			memcpy(snap, input, nbytes);
-			src = snap;
-		}
-	}
-
 	const int lim_x = (global_x > 0u && (int)global_x < w_2) ? (int)global_x : w_2;
 	const int lim_y = (global_y > 0u && (int)global_y < h_2) ? (int)global_y : h_2;
 
-	ocl_dpc_ctx_t dctx = { src, mean_down, output, w, h, w_8, h_8, lim_x, cfa, black_level, w_b, k, sigma };
-	if (src != output) {
+	if (output != input) {
+		ocl_dpc_ctx_t dctx = {
+			input, mean_down, output, w, h, w_8, h_8, lim_x, cfa,
+			black_level, w_b, k, sigma, false, 0, 0u, NULL
+		};
 		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &dctx);
-	} else {
-		ocl_dpc_strip(0, lim_y, &dctx);
+		return;
 	}
 
+	/* Zero-copy in-place fast path (256 KiB sparse patch buffer vs 24 MiB full-frame snapshot!):
+	 * parallel workers scan READ-ONLY input and record sparse hot-pixel patches (<=32768);
+	 * after join, patches are applied in-place (100% bit-exact to pre-mutation GPU snapshot).
+	 * Only if >32768 hot pixels trigger does pass 1 early-abort and fall back to snapshot. */
+	ocl_dpc_patch_t *patch_buf = (ocl_dpc_patch_t *)malloc((size_t)OCL_DPC_PATCH_CAP * sizeof(*patch_buf));
+	if (patch_buf != NULL) {
+		ocl_dpc_ctx_t dctx = {
+			input, mean_down, output, w, h, w_8, h_8, lim_x, cfa,
+			black_level, w_b, k, sigma, true, 0, 0u, patch_buf
+		};
+		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &dctx);
+		if (dctx.patch_overflow == 0) {
+			const uint32_t n = (dctx.patch_cnt <= (uint32_t)OCL_DPC_PATCH_CAP)
+			    ? dctx.patch_cnt : (uint32_t)OCL_DPC_PATCH_CAP;
+			for (uint32_t i = 0u; i < n; i++) {
+				output[patch_buf[i].idx] = patch_buf[i].val;
+			}
+			free(patch_buf);
+			return;
+		}
+		free(patch_buf);
+	}
+
+	size_t nbytes = (size_t)w * (size_t)h * sizeof(uint16_t);
+	uint16_t *snap = (uint16_t *)malloc(nbytes);
+	const uint16_t *src = input;
+	if (snap != NULL) {
+		memcpy(snap, input, nbytes);
+		src = snap;
+	}
+	ocl_dpc_ctx_t fctx = {
+		src, mean_down, output, w, h, w_8, h_8, lim_x, cfa,
+		black_level, w_b, k, sigma, false, 0, 0u, NULL
+	};
+	if (src != output) {
+		ocl_parallel_for_rows(lim_y, 128, ocl_dpc_strip, &fctx);
+	} else {
+		ocl_dpc_strip(0, lim_y, &fctx);
+	}
 	free(snap);
 }
 

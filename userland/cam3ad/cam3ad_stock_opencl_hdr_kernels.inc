@@ -94,6 +94,63 @@ cam3ad_ocl_kernel_bilateral_filter(
 }
 
 /* [07/32] cal_ghost_mask */
+typedef struct {
+	const uint16_t *under_max_gray;
+	const uint16_t *normal_max_gray;
+	const uint8_t  *weight;
+	const uint16_t *normal;
+	uint8_t        *mask_ghost;
+	int             width, dw, dh, lim_x;
+	float           bl, inv_wb, inv_hdr;
+} ocl_ghost_mask_ctx_t;
+
+static void
+ocl_ghost_mask_strip(int y0, int y1, void *vctx)
+{
+	const ocl_ghost_mask_ctx_t *p = (const ocl_ghost_mask_ctx_t *)vctx;
+	const uint16_t *under_max_gray = p->under_max_gray;
+	const uint16_t *normal_max_gray = p->normal_max_gray;
+	const uint8_t *weight = p->weight;
+	const uint16_t *normal = p->normal;
+	uint8_t *mask_ghost = p->mask_ghost;
+	const int width = p->width, dw = p->dw, dh = p->dh, lim_x = p->lim_x;
+	const float bl = p->bl, inv_wb = p->inv_wb, inv_hdr = p->inv_hdr;
+	const float thr_99 = 0.99f * 65535.0f;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const int row = dy * dw;
+		for (int dx = 0; dx < lim_x; dx++) {
+			const int dpos = row + dx;
+			const float normal_light = (float)normal_max_gray[dpos];
+			uint8_t out_v = 255u;
+			if (normal_light > thr_99 && weight[dpos] > 250u) {
+				const float under_gray = (float)under_max_gray[dpos];
+				const float normal_gray = normal_light * inv_hdr;
+				if (normal_gray * 0.95f > under_gray) {
+					float normal_avg = 0.0f;
+					for (int j = -1; j <= 1; j++) {
+						const int dyy = ocl_clamp_i(dy + j, 0, dh - 1);
+						for (int i = -1; i <= 1; i++) {
+							const int dxx = ocl_clamp_i(dx + i, 0, dw - 1);
+							normal_avg += (float)normal_max_gray[dyy * dw + dxx];
+						}
+					}
+					normal_avg *= (1.0f / 9.0f);
+					const float n00 = ((float)normal[(dy * 2) * width + dx * 2] - bl) * inv_wb;
+					const float n01 = ((float)normal[(dy * 2) * width + dx * 2 + 1] - bl) * inv_wb;
+					const float n10 = ((float)normal[(dy * 2 + 1) * width + dx * 2] - bl) * inv_wb;
+					const float n11 = ((float)normal[(dy * 2 + 1) * width + dx * 2 + 1] - bl) * inv_wb;
+					const float n_max = ocl_max_f(ocl_max_f(n00, n01), ocl_max_f(n10, n11));
+					if (fabsf(normal_avg - normal_light) < 16.0f && n_max > 0.93f) {
+						out_v = 0u;
+					}
+				}
+			}
+			mask_ghost[dpos] = out_v;
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_cal_ghost_mask(
     const uint16_t *under_max_gray, const uint16_t *normal_max_gray,
@@ -109,40 +166,11 @@ cam3ad_ocl_kernel_cal_ghost_mask(
 	const int dh = height >> 1;
 	const int lim_x = (global_x > 0u && (int)global_x < dw) ? (int)global_x : dw;
 	const int lim_y = (global_y > 0u && (int)global_y < dh) ? (int)global_y : dh;
-	const float max_val = 65535.0f;
-	const float w_b = wl - bl;
-
-	for (int dy = 0; dy < lim_y; dy++) {
-		for (int dx = 0; dx < lim_x; dx++) {
-			const int dpos = dy * dw + dx;
-			const float normal_light = (float)normal_max_gray[dpos];
-			uint8_t out_v = 255u;
-			if (normal_light > 0.99f * max_val && weight[dpos] > 250u) {
-				const float under_gray = (float)under_max_gray[dpos];
-				const float normal_gray = normal_light / hdr_gain;
-				if (normal_gray * 0.95f > under_gray) {
-					float normal_avg = 0.0f;
-					for (int j = -1; j <= 1; j++) {
-						const int dyy = ocl_clamp_i(dy + j, 0, dh - 1);
-						for (int i = -1; i <= 1; i++) {
-							const int dxx = ocl_clamp_i(dx + i, 0, dw - 1);
-							normal_avg += (float)normal_max_gray[dyy * dw + dxx];
-						}
-					}
-					normal_avg /= 9.0f;
-					const float n00 = ((float)normal[(dy * 2) * width + dx * 2] - bl) / w_b;
-					const float n01 = ((float)normal[(dy * 2) * width + dx * 2 + 1] - bl) / w_b;
-					const float n10 = ((float)normal[(dy * 2 + 1) * width + dx * 2] - bl) / w_b;
-					const float n11 = ((float)normal[(dy * 2 + 1) * width + dx * 2 + 1] - bl) / w_b;
-					const float n_max = ocl_max_f(ocl_max_f(n00, n01), ocl_max_f(n10, n11));
-					if (fabsf(normal_avg - normal_light) < 16.0f && n_max > 0.93f) {
-						out_v = 0u;
-					}
-				}
-			}
-			mask_ghost[dpos] = out_v;
-		}
-	}
+	ocl_ghost_mask_ctx_t ctx = {
+		under_max_gray, normal_max_gray, weight, normal, mask_ghost,
+		width, dw, dh, lim_x, bl, 1.0f / (wl - bl), 1.0f / hdr_gain
+	};
+	ocl_parallel_for_rows(lim_y, 128, ocl_ghost_mask_strip, &ctx);
 }
 
 /* [08/32] cal_init_surround_merge_weight */
@@ -214,6 +242,61 @@ cam3ad_ocl_kernel_cal_init_surround_merge_weight(
 }
 
 /* [09/32] cal_max_gray */
+typedef struct {
+	const uint16_t *in;
+	uint16_t       *in_max_gray;
+	int             half_width, lim_x;
+	float           black_level, s0, s1, s2, s3;
+} ocl_max_gray_ctx_t;
+
+static void
+ocl_max_gray_strip(int y0, int y1, void *vctx)
+{
+	const ocl_max_gray_ctx_t *p = (const ocl_max_gray_ctx_t *)vctx;
+	const uint16_t *in = p->in;
+	uint16_t *in_max_gray = p->in_max_gray;
+	const int half_width = p->half_width, lim_x = p->lim_x;
+	const float bl = p->black_level, s0 = p->s0, s1 = p->s1, s2 = p->s2, s3 = p->s3;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t vbl = vdupq_n_f32(bl);
+	const float32x4_t vs0 = vdupq_n_f32(s0);
+	const float32x4_t vs1 = vdupq_n_f32(s1);
+	const float32x4_t vs2 = vdupq_n_f32(s2);
+	const float32x4_t vs3 = vdupq_n_f32(s3);
+	const float32x4_t vzero = vdupq_n_f32(0.0f);
+	const float32x4_t vmax16 = vdupq_n_f32(65535.0f);
+#endif
+
+	for (int dy = y0; dy < y1; dy++) {
+		const uint16_t *r0 = in + (size_t)(dy * 4) * (size_t)half_width;
+		const uint16_t *r1 = in + (size_t)(dy * 2 + 1) * (size_t)half_width * 2u;
+		uint16_t *dst = in_max_gray + (size_t)dy * (size_t)half_width;
+		int dx = 0;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+		for (; dx + 4 <= lim_x; dx += 4) {
+			uint16x4x2_t d0 = vld2_u16(r0 + (size_t)dx * 2u);
+			uint16x4x2_t d1 = vld2_u16(r1 + (size_t)dx * 2u);
+			float32x4_t c0 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(d0.val[0])), vbl), vs0);
+			float32x4_t c1 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(d0.val[1])), vbl), vs1);
+			float32x4_t c2 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(d1.val[0])), vbl), vs2);
+			float32x4_t c3 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(d1.val[1])), vbl), vs3);
+			float32x4_t mx = vmaxq_f32(vmaxq_f32(c0, c1), vmaxq_f32(c2, c3));
+			mx = vminq_f32(vmaxq_f32(mx, vzero), vmax16);
+			uint16x4_t out4 = vqmovn_u32(vcvtnq_u32_f32(mx));
+			vst1_u16(dst + dx, out4);
+		}
+#endif
+		for (; dx < lim_x; dx++) {
+			const float c0 = ((float)r0[dx * 2]     - bl) * s0;
+			const float c1 = ((float)r0[dx * 2 + 1] - bl) * s1;
+			const float c2 = ((float)r1[dx * 2]     - bl) * s2;
+			const float c3 = ((float)r1[dx * 2 + 1] - bl) * s3;
+			const float mx = ocl_max_f(ocl_max_f(c0, c1), ocl_max_f(c2, c3));
+			dst[dx] = ocl_convert_ushort_sat_rte(mx);
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_cal_max_gray(
     const uint16_t *in, const float *wb,
@@ -225,24 +308,66 @@ cam3ad_ocl_kernel_cal_max_gray(
 	}
 	const int lim_x = (global_x > 0u && (int)global_x < half_width) ? (int)global_x : half_width;
 	const int lim_y = (global_y > 0u && (int)global_y < half_height) ? (int)global_y : half_height;
-	const float wb0 = wb[0], wb1 = wb[1], wb2 = wb[2], wb3 = wb[3];
+	const float f65535 = factor * 65535.0f;
+	ocl_max_gray_ctx_t ctx = {
+		in, in_max_gray, half_width, lim_x, black_level,
+		f65535 * wb[0], f65535 * wb[1], f65535 * wb[2], f65535 * wb[3]
+	};
+	ocl_parallel_for_rows(lim_y, 128, ocl_max_gray_strip, &ctx);
+}
 
-	for (int dy = 0; dy < lim_y; dy++) {
-		const uint16_t *r0 = in + (size_t)(dy * 4) * (size_t)half_width;
-		const uint16_t *r1 = in + (size_t)(dy * 2 + 1) * (size_t)half_width * 2u;
-		uint16_t *dst = in_max_gray + (size_t)dy * (size_t)half_width;
+/* [10/32] cal_mismatch_mask */
+typedef struct {
+	const uint16_t *under_wb_aligned;
+	const uint16_t *normal;
+	uint8_t        *mask_mismatch;
+	int             width, dw, lim_x;
+	float           bl, inv_hdr, s0, s1, s2, s3;
+} ocl_mismatch_ctx_t;
+
+static void
+ocl_mismatch_strip(int y0, int y1, void *vctx)
+{
+	const ocl_mismatch_ctx_t *p = (const ocl_mismatch_ctx_t *)vctx;
+	const uint16_t *under_wb_aligned = p->under_wb_aligned;
+	const uint16_t *normal = p->normal;
+	uint8_t *mask_mismatch = p->mask_mismatch;
+	const int width = p->width, dw = p->dw, lim_x = p->lim_x;
+	const float bl = p->bl, inv_hdr = p->inv_hdr;
+	const float s0 = p->s0, s1 = p->s1, s2 = p->s2, s3 = p->s3;
+	const float thr_99 = 0.99f * 65535.0f;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const int y = dy * 4;
+		const uint16_t *nr0 = normal + (size_t)y * (size_t)width;
+		const uint16_t *nr1 = nr0 + (size_t)width;
+		const uint16_t *nr2 = nr1 + (size_t)width;
+		const uint16_t *nr3 = nr2 + (size_t)width;
+		const uint16_t *ur0 = under_wb_aligned + (size_t)y * (size_t)width;
+		const uint16_t *ur1 = ur0 + (size_t)width;
+		const uint16_t *ur2 = ur1 + (size_t)width;
+		const uint16_t *ur3 = ur2 + (size_t)width;
+		uint8_t *dst = mask_mismatch + (size_t)dy * (size_t)dw;
 		for (int dx = 0; dx < lim_x; dx++) {
-			const float c0 = ((float)r0[dx * 2]     - black_level) * factor * wb0;
-			const float c1 = ((float)r0[dx * 2 + 1] - black_level) * factor * wb1;
-			const float c2 = ((float)r1[dx * 2]     - black_level) * factor * wb2;
-			const float c3 = ((float)r1[dx * 2 + 1] - black_level) * factor * wb3;
-			const float mx = ocl_max_f(ocl_max_f(c0, c1), ocl_max_f(c2, c3));
-			dst[dx] = ocl_convert_ushort_sat_rte(mx * 65535.0f);
+			const int x = dx * 4;
+			const float n00 = ((float)((uint32_t)nr0[x]     + nr0[x + 2] + nr2[x]     + nr2[x + 2]) * 0.25f - bl) * s0;
+			const float n01 = ((float)((uint32_t)nr0[x + 1] + nr0[x + 3] + nr2[x + 1] + nr2[x + 3]) * 0.25f - bl) * s1;
+			const float n10 = ((float)((uint32_t)nr1[x]     + nr1[x + 2] + nr3[x]     + nr3[x + 2]) * 0.25f - bl) * s2;
+			const float n11 = ((float)((uint32_t)nr1[x + 1] + nr1[x + 3] + nr3[x + 1] + nr3[x + 3]) * 0.25f - bl) * s3;
+			const float normal_light = ocl_clamp_f(ocl_max_f(ocl_max_f(n00, n01), ocl_max_f(n10, n11)), 0.0f, 1.0f) * 65535.0f;
+			const float normal_gray = normal_light * inv_hdr;
+
+			const float u00 = (float)((uint32_t)ur0[x]     + ur0[x + 2] + ur2[x]     + ur2[x + 2]) * 0.25f;
+			const float u01 = (float)((uint32_t)ur0[x + 1] + ur0[x + 3] + ur2[x + 1] + ur2[x + 3]) * 0.25f;
+			const float u10 = (float)((uint32_t)ur1[x]     + ur1[x + 2] + ur3[x]     + ur3[x + 2]) * 0.25f;
+			const float u11 = (float)((uint32_t)ur1[x + 1] + ur1[x + 3] + ur3[x + 1] + ur3[x + 3]) * 0.25f;
+			const float under_gray = ocl_clamp_f(ocl_max_f(ocl_max_f(u00, u01), ocl_max_f(u10, u11)), 0.0f, 65535.0f);
+
+			dst[dx] = (normal_light > thr_99 && normal_gray * 0.95f > under_gray) ? 0u : 1u;
 		}
 	}
 }
 
-/* [10/32] cal_mismatch_mask */
 void
 cam3ad_ocl_kernel_cal_mismatch_mask(
     const uint16_t *under_wb_aligned, const uint16_t *normal, const float *wb,
@@ -257,36 +382,12 @@ cam3ad_ocl_kernel_cal_mismatch_mask(
 	const int dh = height / 4;
 	const int lim_x = (global_x > 0u && (int)global_x < dw) ? (int)global_x : dw;
 	const int lim_y = (global_y > 0u && (int)global_y < dh) ? (int)global_y : dh;
-	const float w_minus_b = white_level - black_level;
-
-	for (int dy = 0; dy < lim_y; dy++) {
-		const int y = dy * 4;
-		for (int dx = 0; dx < lim_x; dx++) {
-			const int x = dx * 4;
-			const float n00 = (((float)normal[y * width + x] + (float)normal[y * width + x + 2] +
-			                    (float)normal[(y + 2) * width + x] + (float)normal[(y + 2) * width + x + 2]) / 4.0f - black_level) * wb[0] / w_minus_b;
-			const float n01 = (((float)normal[y * width + x + 1] + (float)normal[y * width + x + 3] +
-			                    (float)normal[(y + 2) * width + x + 1] + (float)normal[(y + 2) * width + x + 3]) / 4.0f - black_level) * wb[1] / w_minus_b;
-			const float n10 = (((float)normal[(y + 1) * width + x] + (float)normal[(y + 1) * width + x + 2] +
-			                    (float)normal[(y + 3) * width + x] + (float)normal[(y + 3) * width + x + 2]) / 4.0f - black_level) * wb[2] / w_minus_b;
-			const float n11 = (((float)normal[(y + 1) * width + x + 1] + (float)normal[(y + 1) * width + x + 3] +
-			                    (float)normal[(y + 3) * width + x + 1] + (float)normal[(y + 3) * width + x + 3]) / 4.0f - black_level) * wb[3] / w_minus_b;
-			const float normal_light = ocl_clamp_f(ocl_max_f(ocl_max_f(n00, n01), ocl_max_f(n10, n11)), 0.0f, 1.0f) * 65535.0f;
-			const float normal_gray = normal_light / hdr_gain;
-
-			const float u00 = ((float)under_wb_aligned[y * width + x] + (float)under_wb_aligned[y * width + x + 2] +
-			                   (float)under_wb_aligned[(y + 2) * width + x] + (float)under_wb_aligned[(y + 2) * width + x + 2]) / 4.0f;
-			const float u01 = ((float)under_wb_aligned[y * width + x + 1] + (float)under_wb_aligned[y * width + x + 3] +
-			                   (float)under_wb_aligned[(y + 2) * width + x + 1] + (float)under_wb_aligned[(y + 2) * width + x + 3]) / 4.0f;
-			const float u10 = ((float)under_wb_aligned[(y + 1) * width + x] + (float)under_wb_aligned[(y + 1) * width + x + 2] +
-			                   (float)under_wb_aligned[(y + 3) * width + x] + (float)under_wb_aligned[(y + 3) * width + x + 2]) / 4.0f;
-			const float u11 = ((float)under_wb_aligned[(y + 1) * width + x + 1] + (float)under_wb_aligned[(y + 1) * width + x + 3] +
-			                   (float)under_wb_aligned[(y + 3) * width + x + 1] + (float)under_wb_aligned[(y + 3) * width + x + 3]) / 4.0f;
-			const float under_gray = ocl_clamp_f(ocl_max_f(ocl_max_f(u00, u01), ocl_max_f(u10, u11)), 0.0f, 65535.0f);
-
-			mask_mismatch[dy * dw + dx] = (normal_light > 0.99f * 65535.0f && normal_gray * 0.95f > under_gray) ? 0u : 1u;
-		}
-	}
+	const float inv_wb = 1.0f / (white_level - black_level);
+	ocl_mismatch_ctx_t ctx = {
+		under_wb_aligned, normal, mask_mismatch, width, dw, lim_x, black_level,
+		1.0f / hdr_gain, wb[0] * inv_wb, wb[1] * inv_wb, wb[2] * inv_wb, wb[3] * inv_wb
+	};
+	ocl_parallel_for_rows(lim_y, 64, ocl_mismatch_strip, &ctx);
 }
 
 /* [11/32] demosaic_g_LED */
@@ -984,7 +1085,7 @@ cam3ad_ocl_kernel_knn_match_single(
 		int32_t best_i1 = -1;
 		int32_t best_i2 = -1;
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 		uint8x16_t q0 = vld1q_u8(qptr + 0);
 		uint8x16_t q1 = vld1q_u8(qptr + 16);
 		uint8x16_t q2 = vld1q_u8(qptr + 32);
@@ -996,7 +1097,7 @@ cam3ad_ocl_kernel_knn_match_single(
 		for (int ti = 0; ti < train_rows; ti++) {
 			const uint8_t *tptr = train + (size_t)ti * 64u;
 			uint32_t dist;
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 			uint8x16_t c0 = vcntq_u8(veorq_u8(q0, vld1q_u8(tptr + 0)));
 			uint8x16_t c1 = vcntq_u8(veorq_u8(q1, vld1q_u8(tptr + 16)));
 			uint8x16_t c2 = vcntq_u8(veorq_u8(q2, vld1q_u8(tptr + 32)));
@@ -1094,7 +1195,52 @@ cam3ad_ocl_kernel_low_deghost_merge(
 	}
 }
 
-/* [24/32] mean_blur_5_landscape */
+/* [24/32] mean_blur_5_landscape (exact 0-LSB integer div5 + parallel strips) */
+static inline uint8_t
+ocl_div5_u8_exact(uint32_t s)
+{
+	/* Exact across all s in [0, 1275]: s*0.2 never hits .5 tie, so ((s+2)*52429)>>18 == lrintf(s*0.2f). */
+	return (uint8_t)(((s + 2u) * 52429u) >> 18);
+}
+
+typedef struct {
+	const uint8_t *input;
+	uint8_t       *output;
+	int            width, height, lim_x;
+} ocl_mean_blur_ctx_t;
+
+static void
+ocl_mean_blur_5_land_strip(int y0, int y1, void *vctx)
+{
+	const ocl_mean_blur_ctx_t *p = (const ocl_mean_blur_ctx_t *)vctx;
+	const uint8_t *input = p->input;
+	uint8_t *output = p->output;
+	const int width = p->width, lim_x = p->lim_x;
+
+	for (int dy = y0; dy < y1; dy++) {
+		const uint8_t *in_row = input + (size_t)dy * (size_t)width;
+		uint8_t *out_row = output + (size_t)dy * (size_t)width;
+		for (int dx = 0; dx < lim_x; dx++) {
+			const int tx = ocl_min_i(dx * 12, width - 16);
+			const uint8_t *d = in_row + tx;
+			uint32_t s = (uint32_t)d[0] + (uint32_t)d[1] + (uint32_t)d[2] + (uint32_t)d[3] + (uint32_t)d[4];
+			out_row[tx + 2] = ocl_div5_u8_exact(s);
+			for (int k = 1; k < 12; k++) {
+				s = s - (uint32_t)d[k - 1] + (uint32_t)d[k + 4];
+				out_row[tx + 2 + k] = ocl_div5_u8_exact(s);
+			}
+			if (tx == 0) {
+				out_row[0] = ocl_div5_u8_exact((uint32_t)d[0] + ((uint32_t)d[1] + (uint32_t)d[2]) * 2u);
+				out_row[1] = ocl_div5_u8_exact((uint32_t)d[0] + (uint32_t)d[1] * 2u + (uint32_t)d[2] + (uint32_t)d[3]);
+			}
+			if (tx == width - 16) {
+				out_row[tx + 15] = ocl_div5_u8_exact((uint32_t)d[15] + ((uint32_t)d[14] + (uint32_t)d[13]) * 2u);
+				out_row[tx + 14] = ocl_div5_u8_exact((uint32_t)d[15] + (uint32_t)d[14] * 2u + (uint32_t)d[13] + (uint32_t)d[12]);
+			}
+		}
+	}
+}
+
 void
 cam3ad_ocl_kernel_mean_blur_5_landscape(
     const uint8_t *input, int width, int height, int vec12_width,
@@ -1103,44 +1249,20 @@ cam3ad_ocl_kernel_mean_blur_5_landscape(
 	if (input == NULL || output == NULL || width < 16 || height <= 0 || vec12_width <= 0) return;
 	const int lim_x = (global_x > 0u && (int)global_x < vec12_width) ? (int)global_x : vec12_width;
 	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
-
-	for (int dy = 0; dy < lim_y; dy++) {
-		const uint8_t *in_row = input + (size_t)dy * (size_t)width;
-		uint8_t *out_row = output + (size_t)dy * (size_t)width;
-		for (int dx = 0; dx < lim_x; dx++) {
-			const int tx = ocl_min_i(dx * 12, width - 16);
-			uint16_t d[16];
-			for (int k = 0; k < 16; k++) d[k] = (uint16_t)in_row[tx + k];
-
-			uint16_t s = (uint16_t)(d[0] + d[1] + d[2] + d[3] + d[4]);
-			out_row[tx + 2] = ocl_convert_uchar_sat_rte((float)s * 0.2f);
-			for (int k = 1; k < 12; k++) {
-				s = (uint16_t)(s - d[k - 1] + d[k + 4]);
-				out_row[tx + 2 + k] = ocl_convert_uchar_sat_rte((float)s * 0.2f);
-			}
-			if (tx == 0) {
-				out_row[0] = ocl_convert_uchar_sat_rte((float)(d[0] + (d[1] + d[2]) * 2) * 0.2f);
-				out_row[1] = ocl_convert_uchar_sat_rte((float)(d[0] + d[1] * 2 + d[2] + d[3]) * 0.2f);
-			}
-			if (tx == width - 16) {
-				out_row[tx + 15] = ocl_convert_uchar_sat_rte((float)(d[15] + (d[14] + d[13]) * 2) * 0.2f);
-				out_row[tx + 14] = ocl_convert_uchar_sat_rte((float)(d[15] + d[14] * 2 + d[13] + d[12]) * 0.2f);
-			}
-		}
-	}
+	ocl_mean_blur_ctx_t ctx = { input, output, width, height, lim_x };
+	ocl_parallel_for_rows(lim_y, 128, ocl_mean_blur_5_land_strip, &ctx);
 }
 
-/* [25/32] mean_blur_5_portrait */
-void
-cam3ad_ocl_kernel_mean_blur_5_portrait(
-    const uint8_t *input, int width, int height, int vec16_width,
-    uint8_t *output, size_t global_x, size_t global_y)
+/* [25/32] mean_blur_5_portrait (exact 0-LSB integer div5 + parallel strips) */
+static void
+ocl_mean_blur_5_port_strip(int y0, int y1, void *vctx)
 {
-	if (input == NULL || output == NULL || width < 16 || height <= 0 || vec16_width <= 0) return;
-	const int lim_x = (global_x > 0u && (int)global_x < vec16_width) ? (int)global_x : vec16_width;
-	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
+	const ocl_mean_blur_ctx_t *p = (const ocl_mean_blur_ctx_t *)vctx;
+	const uint8_t *input = p->input;
+	uint8_t *output = p->output;
+	const int width = p->width, height = p->height, lim_x = p->lim_x;
 
-	for (int dy = 0; dy < lim_y; dy++) {
+	for (int dy = y0; dy < y1; dy++) {
 		const uint8_t *r_2 = input + (size_t)ocl_clamp_i(dy - 2, 0, height - 1) * (size_t)width;
 		const uint8_t *r_1 = input + (size_t)ocl_clamp_i(dy - 1, 0, height - 1) * (size_t)width;
 		const uint8_t *r0  = input + (size_t)dy * (size_t)width;
@@ -1150,12 +1272,24 @@ cam3ad_ocl_kernel_mean_blur_5_portrait(
 		for (int dx = 0; dx < lim_x; dx++) {
 			const int tx = ocl_min_i(dx * 16, width - 16);
 			for (int k = 0; k < 16; k++) {
-				uint16_t s = (uint16_t)((uint16_t)r_2[tx + k] + (uint16_t)r2[tx + k] +
-				                        (uint16_t)r_1[tx + k] + (uint16_t)r1[tx + k] + (uint16_t)r0[tx + k]);
-				out_row[tx + k] = ocl_convert_uchar_sat_rte((float)s * 0.2f);
+				uint32_t s = (uint32_t)r_2[tx + k] + (uint32_t)r2[tx + k] +
+				             (uint32_t)r_1[tx + k] + (uint32_t)r1[tx + k] + (uint32_t)r0[tx + k];
+				out_row[tx + k] = ocl_div5_u8_exact(s);
 			}
 		}
 	}
+}
+
+void
+cam3ad_ocl_kernel_mean_blur_5_portrait(
+    const uint8_t *input, int width, int height, int vec16_width,
+    uint8_t *output, size_t global_x, size_t global_y)
+{
+	if (input == NULL || output == NULL || width < 16 || height <= 0 || vec16_width <= 0) return;
+	const int lim_x = (global_x > 0u && (int)global_x < vec16_width) ? (int)global_x : vec16_width;
+	const int lim_y = (global_y > 0u && (int)global_y < height) ? (int)global_y : height;
+	ocl_mean_blur_ctx_t ctx = { input, output, width, height, lim_x };
+	ocl_parallel_for_rows(lim_y, 128, ocl_mean_blur_5_port_strip, &ctx);
 }
 
 /* Shared Laplacian pyramid upsample & exposure-fusion helper for merge_laplace & merge_laplace_u16 */
@@ -1379,6 +1513,26 @@ typedef struct {
 	float        inv_isp_gain, inv_max_gain, max_r, min_value;
 } ocl_tm_ratio_ctx_t;
 
+static inline uint16_t
+ocl_tm_ratio_eval_px(float up_in, float up_out, float min_value, float inv_isp,
+                     float inv_max_g, float max_r, uint16_t ratio_one)
+{
+	const float denom = (up_in > min_value) ? up_in : min_value;
+	const float ratio_init = (up_out > denom) ? ((up_out / denom) * inv_isp) : inv_isp;
+	if (ratio_init >= max_r) {
+		return 65535u;
+	}
+	if (ratio_init == 1.0f) {
+		return ratio_one;
+	}
+	if (ratio_init < 1.0f) {
+		const float p22 = (ratio_init > 0.0f) ? powf(ratio_init, 2.2f) : 0.0f;
+		return ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
+	}
+	const float p22 = ratio_init * ratio_init * ocl_fast_pow02(ratio_init);
+	return ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
+}
+
 static void
 ocl_tm_ratio_strip(int y0, int y1, void *vctx)
 {
@@ -1389,38 +1543,69 @@ ocl_tm_ratio_strip(int y0, int y1, void *vctx)
 	const int tm_w = p->tm_w, tm_h = p->tm_h, out_w = p->out_w, lim_x = p->lim_x;
 	const float inv_isp = p->inv_isp_gain, inv_max_g = p->inv_max_gain;
 	const float max_r = p->max_r, min_value = p->min_value;
+	const uint16_t ratio_one = ocl_convert_ushort_sat_rte(ocl_min_f(inv_max_g, 1.0f) * 65535.0f);
 
 	for (int dy = y0; dy < y1; dy++) {
 		const float tm_y = (float)dy * 0.5f - 0.25f;
 		const int wy_0 = ocl_clamp_i((int)tm_y, 0, tm_h - 2);
 		const float fwy_0 = tm_y - (float)wy_0;
 		const float fwy_1 = 1.0f - fwy_0;
-		const int row0 = wy_0 * tm_w;
-		const int row1 = (wy_0 + 1) * tm_w;
+		const float *in_r0  = tm_in  + (size_t)wy_0 * (size_t)tm_w;
+		const float *in_r1  = in_r0  + (size_t)tm_w;
+		const float *out_r0 = tm_out + (size_t)wy_0 * (size_t)tm_w;
+		const float *out_r1 = out_r0 + (size_t)tm_w;
 		uint16_t *dst_row = ratio + (size_t)dy * (size_t)out_w;
-		for (int dx = 0; dx < lim_x; dx++) {
-			const float tm_x = (float)dx * 0.5f - 0.25f;
-			const int wx_0 = ocl_clamp_i((int)tm_x, 0, tm_w - 2);
-			const float fwx_0 = tm_x - (float)wx_0;
-			const float fwx_1 = 1.0f - fwx_0;
 
-			const int p00 = row0 + wx_0;
-			const int p10 = row1 + wx_0;
-			const float up_in = fwx_1 * fwy_1 * tm_in[p00] + fwx_0 * fwy_1 * tm_in[p00 + 1] +
-			                    fwx_1 * fwy_0 * tm_in[p10] + fwx_0 * fwy_0 * tm_in[p10 + 1];
-			const float up_out = fwx_1 * fwy_1 * tm_out[p00] + fwx_0 * fwy_1 * tm_out[p00 + 1] +
-			                     fwx_1 * fwy_0 * tm_out[p10] + fwx_0 * fwy_0 * tm_out[p10 + 1];
-			const float ratio_init = ocl_max_f(up_out / ocl_max_f(up_in, min_value), 1.0f) * inv_isp;
-			if (ratio_init >= max_r) {
-				dst_row[dx] = 65535u;
-			} else if (ratio_init == 1.0f) {
-				dst_row[dx] = ocl_convert_ushort_sat_rte(ocl_min_f(inv_max_g, 1.0f) * 65535.0f);
-			} else if (ratio_init < 1.0f) {
-				const float p22 = (ratio_init > 0.0f) ? powf(ratio_init, 2.2f) : 0.0f;
-				dst_row[dx] = ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
-			} else {
-				const float p22 = ratio_init * ratio_init * ocl_fast_pow02(ratio_init);
-				dst_row[dx] = ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
+		if (lim_x >= 4 && lim_x <= out_w) {
+			/* Precompute vertical blend at col 0 & col 1, then slide 2 output pixels per input col */
+			float vi0 = fwy_1 * in_r0[0]  + fwy_0 * in_r1[0];
+			float vo0 = fwy_1 * out_r0[0] + fwy_0 * out_r1[0];
+			float vi1 = fwy_1 * in_r0[1]  + fwy_0 * in_r1[1];
+			float vo1 = fwy_1 * out_r0[1] + fwy_0 * out_r1[1];
+
+			/* dx = 0: tm_x = -0.25 -> wx_0 = 0, fwx_0 = -0.25, fwx_1 = 1.25 */
+			dst_row[0] = ocl_tm_ratio_eval_px(1.25f * vi0 - 0.25f * vi1, 1.25f * vo0 - 0.25f * vo1,
+			                                  min_value, inv_isp, inv_max_g, max_r, ratio_one);
+
+			int dx = 1;
+			const int lim_pair = (lim_x < out_w) ? (lim_x - 1) : (out_w - 1);
+			for (int wx = 0; wx < tm_w - 1 && dx + 1 < lim_pair; wx++) {
+				if (wx > 0) {
+					vi0 = vi1;
+					vo0 = vo1;
+					vi1 = fwy_1 * in_r0[wx + 1]  + fwy_0 * in_r1[wx + 1];
+					vo1 = fwy_1 * out_r0[wx + 1] + fwy_0 * out_r1[wx + 1];
+				}
+				dst_row[dx]     = ocl_tm_ratio_eval_px(0.75f * vi0 + 0.25f * vi1, 0.75f * vo0 + 0.25f * vo1,
+				                                       min_value, inv_isp, inv_max_g, max_r, ratio_one);
+				dst_row[dx + 1] = ocl_tm_ratio_eval_px(0.25f * vi0 + 0.75f * vi1, 0.25f * vo0 + 0.75f * vo1,
+				                                       min_value, inv_isp, inv_max_g, max_r, ratio_one);
+				dx += 2;
+			}
+			for (; dx < lim_x; dx++) {
+				const float tm_x = (float)dx * 0.5f - 0.25f;
+				const int wx_0 = ocl_clamp_i((int)tm_x, 0, tm_w - 2);
+				const float fwx_0 = tm_x - (float)wx_0;
+				const float fwx_1 = 1.0f - fwx_0;
+				const float c0i = fwy_1 * in_r0[wx_0]      + fwy_0 * in_r1[wx_0];
+				const float c1i = fwy_1 * in_r0[wx_0 + 1]  + fwy_0 * in_r1[wx_0 + 1];
+				const float c0o = fwy_1 * out_r0[wx_0]     + fwy_0 * out_r1[wx_0];
+				const float c1o = fwy_1 * out_r0[wx_0 + 1] + fwy_0 * out_r1[wx_0 + 1];
+				dst_row[dx] = ocl_tm_ratio_eval_px(fwx_1 * c0i + fwx_0 * c1i, fwx_1 * c0o + fwx_0 * c1o,
+				                                   min_value, inv_isp, inv_max_g, max_r, ratio_one);
+			}
+		} else {
+			for (int dx = 0; dx < lim_x; dx++) {
+				const float tm_x = (float)dx * 0.5f - 0.25f;
+				const int wx_0 = ocl_clamp_i((int)tm_x, 0, tm_w - 2);
+				const float fwx_0 = tm_x - (float)wx_0;
+				const float fwx_1 = 1.0f - fwx_0;
+				const float c0i = fwy_1 * in_r0[wx_0]      + fwy_0 * in_r1[wx_0];
+				const float c1i = fwy_1 * in_r0[wx_0 + 1]  + fwy_0 * in_r1[wx_0 + 1];
+				const float c0o = fwy_1 * out_r0[wx_0]     + fwy_0 * out_r1[wx_0];
+				const float c1o = fwy_1 * out_r0[wx_0 + 1] + fwy_0 * out_r1[wx_0 + 1];
+				dst_row[dx] = ocl_tm_ratio_eval_px(fwx_1 * c0i + fwx_0 * c1i, fwx_1 * c0o + fwx_0 * c1o,
+				                                   min_value, inv_isp, inv_max_g, max_r, ratio_one);
 			}
 		}
 	}

@@ -17,6 +17,8 @@ import argparse
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1522,6 +1524,232 @@ def gate2_3_4_host_asan(repo: pathlib.Path, cc: str, cxx: str, real_raw_dir: str
         print("  [PASS] Gates 2..4 ASan+LSan+UBSan (0 leaks, 0 UB): Jetsam + Low-Light MFNR + DeghostHDR ALL PASS")
 
 
+C_EQUIV_HARNESS = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+static void dump_blob(const char *dir, const char *name, const void *ptr, size_t nbytes)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    assert(fwrite(ptr, 1u, nbytes, fp) == nbytes);
+    fclose(fp);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc >= 2);
+    const char *out_dir = argv[1];
+    const char *real_dir = (argc >= 3) ? argv[2] : "";
+
+    /* 1. Unpack & Pack across odd/non-16 and full 12MP widths */
+    const uint32_t widths[4] = { 68u, 72u, 256u, 524u };
+    for (int wi = 0; wi < 4; wi++) {
+        const uint32_t W = widths[wi], H = 64u, S = (W * 5u) / 4u + 16u;
+        uint16_t *src = (uint16_t *)malloc((size_t)W * H * sizeof(uint16_t));
+        uint8_t  *pk  = (uint8_t *)malloc((size_t)S * H);
+        uint16_t *upk = (uint16_t *)malloc((size_t)W * H * sizeof(uint16_t));
+        assert(src && pk && upk);
+        memset(pk, 0xA5, (size_t)S * H);
+        for (uint32_t y = 0u; y < H; y++) {
+            for (uint32_t x = 0u; x < W; x++) {
+                src[(size_t)y * W + x] = (uint16_t)((x * 53u + y * 97u + (x ^ y)) % 1050u);
+            }
+        }
+        assert(cam3ad_m3_pack_mipi_raw10(src, W, H, S, pk) == 0);
+        assert(cam3ad_m3_unpack_mipi_raw10(pk, W, H, S, upk) == 0);
+        char nm1[64], nm2[64];
+        snprintf(nm1, sizeof(nm1), "pk_%u", W);
+        snprintf(nm2, sizeof(nm2), "upk_%u", W);
+        dump_blob(out_dir, nm1, pk, (size_t)S * H);
+        dump_blob(out_dir, nm2, upk, (size_t)W * H * sizeof(uint16_t));
+        free(src); free(pk); free(upk);
+    }
+
+    /* 2. Synthetic 512x384 burst with text edges, dark shadows, motion, and highlight clip */
+    const uint32_t W = 512u, H = 384u;
+    const size_t npix = (size_t)W * H;
+    const int w = (int)W, h = (int)H, w2 = w / 2, h2 = h / 2;
+    const int w_8 = w >> 3, h_8 = h >> 3;
+    const int num_tx = (w >> 4) - 1, num_ty = (h >> 4) - 1;
+    const size_t num_tiles = (size_t)num_tx * (size_t)num_ty;
+
+    uint16_t *n8[8], *s2[2];
+    for (int f = 0; f < 8; f++) { n8[f] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(n8[f]); }
+    for (int s = 0; s < 2; s++) { s2[s] = (uint16_t *)malloc(npix * sizeof(uint16_t)); assert(s2[s]); }
+
+    uint32_t rng = 0x77112233u;
+    const float wb[4] = { 2.35f, 1.0f, 1.0f, 1.75f };
+    for (uint32_t y = 0u; y < H; y++) {
+        for (uint32_t x = 0u; x < W; x++) {
+            float base = (y < 128u) ? 76.0f : (y < 256u ? 220.0f : 980.0f);
+            if (((x >> 3) & 1u) && y >= 140u && y < 220u) base += 180.0f;
+            for (int f = 0; f < 8; f++) {
+                rng = rng * 1664525u + 1013904223u;
+                int n = (int)((rng >> 24) & 31u) - 16;
+                int v = (int)base + n;
+                if (f == 3 && x >= 100u && x < 180u && y >= 150u && y < 210u) v += 240; /* moving ghost */
+                if (v < 0) v = 0;
+                if (v > 1023) v = 1023;
+                n8[f][(size_t)y * W + x] = (uint16_t)v;
+            }
+            for (int s = 0; s < 2; s++) {
+                int vs = 64 + (int)((base - 64.0f) * 0.25f);
+                if (vs < 0) vs = 0;
+                if (vs > 1023) vs = 1023;
+                s2[s][(size_t)y * W + x] = (uint16_t)vs;
+            }
+        }
+    }
+
+    /* 3. Individual OpenCL kernels */
+    uint16_t *ref_mean = (uint16_t *)calloc((size_t)w_8 * h_8 * 4u, 2u);
+    uint16_t *alt_mean = (uint16_t *)calloc(num_tiles * 64u, 2u);
+    float    *var_tile = (float *)calloc(num_tiles * 4u, 4u);
+    float    *fr_out   = (float *)calloc(num_tiles, 4u);
+    int16_t  *align_r  = (int16_t *)calloc(num_tiles * 2u, 2u);
+    uint16_t *dpc_out  = (uint16_t *)malloc(npix * 2u);
+    uint16_t *mg_out   = (uint16_t *)calloc((size_t)w2 * h2, 2u);
+    uint8_t  *mb_in    = (uint8_t *)malloc((size_t)w2 * h2);
+    uint8_t  *mb_tmp   = (uint8_t *)malloc((size_t)w2 * h2);
+    uint8_t  *mb_out   = (uint8_t *)malloc((size_t)w2 * h2);
+    assert(ref_mean && alt_mean && var_tile && fr_out && align_r && dpc_out && mg_out && mb_in && mb_tmp && mb_out);
+
+    for (size_t i = 0u; i < num_tiles; i++) {
+        align_r[i * 2u + 0u] = (int16_t)((i % 5u) - 2);
+        align_r[i * 2u + 1u] = (int16_t)(((i / 7u) % 5u) - 2);
+    }
+    for (size_t i = 0u; i < (size_t)w2 * h2; i++) mb_in[i] = (uint8_t)((i * 37u + 11u) & 255u);
+
+    cam3ad_ocl_kernel_cal_mean_down(n8[0], w, h, 64.0f, 1023.0f, ref_mean, (size_t)w_8, (size_t)h_8);
+    cam3ad_ocl_kernel_cal_tile_var(ref_mean, 0.001f, 1e-5f, 64.0f, 1023.0f, w, h, num_tx, num_ty, 16, var_tile, (size_t)num_tx, (size_t)num_ty);
+    cam3ad_ocl_kernel_cal_alt_mean_down(n8[1], align_r, w, h, num_tx, num_ty, 1, 64.0f, 1023.0f, alt_mean, (size_t)((num_tx + 1) * 2), (size_t)((num_ty + 1) * 2));
+    cam3ad_ocl_kernel_temporal_tile_fusion_rate(ref_mean, alt_mean, var_tile, 1, 16, w, h, num_tx, num_ty, 64.0f, 1023.0f, fr_out, (size_t)num_tx, (size_t)num_ty);
+    memcpy(dpc_out, n8[0], npix * 2u);
+    cam3ad_ocl_kernel_defective_pixel_correction(dpc_out, ref_mean, w, h, 64.0f, 1023.0f, 0.001f, 1e-5f, 0, dpc_out, (size_t)w2, (size_t)h2);
+    cam3ad_ocl_kernel_cal_max_gray(n8[0], wb, w2, h2, 64.0f, 1.0f / 959.0f, mg_out, (size_t)w2, (size_t)h2);
+    cam3ad_ocl_kernel_mean_blur_5_landscape(mb_in, w2, h2, (w2 - 4 + 11) / 12, mb_tmp, (size_t)((w2 - 4 + 11) / 12), (size_t)h2);
+    cam3ad_ocl_kernel_mean_blur_5_portrait(mb_tmp, w2, h2, (w2 + 15) / 16, mb_out, (size_t)((w2 + 15) / 16), (size_t)h2);
+
+    dump_blob(out_dir, "ref_mean", ref_mean, (size_t)w_8 * h_8 * 4u * 2u);
+    dump_blob(out_dir, "alt_mean", alt_mean, num_tiles * 64u * 2u);
+    dump_blob(out_dir, "fr_out",   fr_out,   num_tiles * 4u);
+    dump_blob(out_dir, "dpc_out",  dpc_out,  npix * 2u);
+    dump_blob(out_dir, "mg_out",   mg_out,   (size_t)w2 * h2 * 2u);
+    dump_blob(out_dir, "mb_out",   mb_out,   (size_t)w2 * h2);
+
+    /* 4. End-to-end 8F Night MFNR & 3N+2S DeghostHDR */
+    uint16_t *out_mfnr = (uint16_t *)malloc(npix * 2u);
+    uint16_t *out_hdr  = (uint16_t *)malloc(npix * 2u);
+    assert(out_mfnr && out_hdr);
+    cam3ad_m3_raw_quality_t qm, qh;
+    assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(n8, 8u, W, H, 0, NX_MFNR_MODE_NIGHT, 3200, 64.0f, 1023.0f, 0, out_mfnr, &qm) == 0);
+    assert(cam3ad_m3_exec_stock_ocl_hdr_raw(n8, 3u, s2, 2u, W, H, 0, 1000, 250, 64.0f, 1023.0f, 0, wb, 4.0f, 2.5f, false, out_hdr, &qh) == 0);
+    dump_blob(out_dir, "mfnr_8f", out_mfnr, npix * 2u);
+    dump_blob(out_dir, "hdr_3n2s", out_hdr, npix * 2u);
+
+    /* 5. Real 12MP OV50E40 8F MFNR bit-exact parity (when --real-raw-dir provided) */
+    if (real_dir[0] != '\0') {
+        char p0[512];
+        snprintf(p0, sizeof(p0), "%s/r0_mfnr_f0_raw10.bin", real_dir);
+        FILE *tf = fopen(p0, "rb");
+        if (tf != NULL) {
+            fclose(tf);
+            const uint32_t RW = 4096u, RH = 3072u, RS = 5120u;
+            const size_t rnpix = (size_t)RW * RH;
+            uint8_t *rbuf = (uint8_t *)malloc((size_t)RS * RH);
+            uint16_t *rf[8], *rout = (uint16_t *)malloc(rnpix * 2u);
+            assert(rbuf && rout);
+            for (int f = 0; f < 8; f++) {
+                char pf[512];
+                snprintf(pf, sizeof(pf), "%s/r0_mfnr_f%d_raw10.bin", real_dir, f);
+                FILE *fp = fopen(pf, "rb");
+                assert(fp != NULL);
+                assert(fread(rbuf, 1u, (size_t)RS * RH, fp) == (size_t)RS * RH);
+                fclose(fp);
+                rf[f] = (uint16_t *)malloc(rnpix * 2u);
+                assert(rf[f] != NULL);
+                assert(cam3ad_m3_unpack_mipi_raw10(rbuf, RW, RH, RS, rf[f]) == 0);
+            }
+            cam3ad_m3_raw_quality_t qr;
+            assert(cam3ad_m3_exec_stock_ocl_mfnr_raw(rf, 8u, RW, RH, 0, NX_MFNR_MODE_NIGHT, 3200, 64.0f, 1023.0f, 0, rout, &qr) == 0);
+            dump_blob(out_dir, "real12mp_8f", rout, rnpix * 2u);
+            for (int f = 0; f < 8; f++) free(rf[f]);
+            free(rbuf); free(rout);
+        }
+    }
+
+    free(out_mfnr); free(out_hdr);
+    free(ref_mean); free(alt_mean); free(var_tile); free(fr_out); free(align_r);
+    free(dpc_out); free(mg_out); free(mb_in); free(mb_tmp); free(mb_out);
+    for (int f = 0; f < 8; f++) free(n8[f]);
+    for (int s = 0; s < 2; s++) free(s2[s]);
+    return 0;
+}
+"""
+
+
+def gate4e_scalar_vs_vector_bitexact(repo: pathlib.Path, cc: str, real_raw_dir: str) -> None:
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+
+    with tempfile.TemporaryDirectory(prefix="m3_equiv_") as td:
+        tdp = pathlib.Path(td)
+        src = tdp / "equiv.c"
+        src.write_text(C_EQUIV_HARNESS, encoding="utf-8")
+        tus = [
+            str(src),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+        ]
+        bin_fast = tdp / "equiv_fast"
+        bin_scal = tdp / "equiv_scalar"
+        common = [
+            cc, "-std=c11", "-O2", "-g", "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
+            f"-I{sys_inc}", f"-I{cam3ad}", f"-I{usr}",
+        ]
+        subprocess.run(common + [*tus, "-lm", "-lz", "-lpthread", "-o", str(bin_fast)], check=True)
+        subprocess.run(common + ["-DCAM3AD_FORCE_SCALAR", *tus, "-lm", "-lz", "-lpthread", "-o", str(bin_scal)], check=True)
+
+        d_fast = tdp / "out_fast"
+        d_scal = tdp / "out_scal"
+        d_fast.mkdir()
+        d_scal.mkdir()
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        extra = [real_raw_dir] if real_raw_dir else []
+        subprocess.run([str(bin_fast), str(d_fast)] + extra, env=env, check=True)
+        subprocess.run([str(bin_scal), str(d_scal)] + extra, env=env, check=True)
+
+        blobs = sorted(p.name for p in d_scal.glob("*.bin"))
+        assert len(blobs) >= 16, f"Expected >=16 equiv blobs, got {len(blobs)}"
+        total_bytes = 0
+        for name in blobs:
+            b_f = (d_fast / name).read_bytes()
+            b_s = (d_scal / name).read_bytes()
+            assert b_f == b_s, f"BIT-EXACT MISMATCH between fast/vector and scalar in {name}!"
+            total_bytes += len(b_f)
+        print(f"  [PASS] Gate 4E Scalar-vs-Vector Bit-Exact Equivalence (ASan+LSan+UBSan): "
+              f"{len(blobs)}/{len(blobs)} blobs 0-LSB BIT-EXACT ({total_bytes:,} bytes matched)")
+
+
 def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
     xnu_clang = pathlib.Path("/root/hakios-nx789j/host-bin/xnu-clang")
     ios_sdk = pathlib.Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
@@ -1575,6 +1803,52 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
         print(f"  [PASS] Gate 5 Dual-Arch iOS Cross-Compile: arm64e cam3ad_client.o ({cli_obj.stat().st_size:,} B) + "
               f"arm64 {len(all_tus)}-TU cam3ad ({out_bin.stat().st_size:,} B, custom-x18-abi + codesign -v PASS)")
 
+        # 3. Gate 5B: Real ARM64 NEON Codegen & Disassembly Audit (-O2 NEON + -DCAM3AD_FORCE_SCALAR -Werror)
+        fus_neon = tdp / "fusion_neon.arm64.o"
+        ocl_neon = tdp / "ocl_neon.arm64.o"
+        fus_scal = tdp / "fusion_scal.arm64.o"
+        ocl_scal = tdp / "ocl_scal.arm64.o"
+        base_arm64 = [
+            str(xnu_clang), "-arch", "arm64", "-miphoneos-version-min=17.0",
+            "-isysroot", str(ios_sdk), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}", "-c",
+        ]
+        subprocess.run(base_arm64 + [str(cam3ad / "cam3ad_m3_m4_fusion.c"), "-o", str(fus_neon)], env=env, check=True)
+        subprocess.run(base_arm64 + [str(cam3ad / "cam3ad_stock_opencl_shim.c"), "-o", str(ocl_neon)], env=env, check=True)
+        subprocess.run(base_arm64 + ["-DCAM3AD_FORCE_SCALAR", str(cam3ad / "cam3ad_m3_m4_fusion.c"), "-o", str(fus_scal)], env=env, check=True)
+        subprocess.run(base_arm64 + ["-DCAM3AD_FORCE_SCALAR", str(cam3ad / "cam3ad_stock_opencl_shim.c"), "-o", str(ocl_scal)], env=env, check=True)
+
+        objdump = "/usr/bin/llvm-objdump-18" if pathlib.Path("/usr/bin/llvm-objdump-18").exists() else "llvm-objdump"
+        if shutil.which(objdump) or pathlib.Path(objdump).exists():
+            d_fus = subprocess.check_output([objdump, "-d", str(fus_neon)], text=True)
+            d_ocl = subprocess.check_output([objdump, "-d", str(ocl_neon)], text=True)
+            for fn_tok, pats in [
+                ("m3_unpack_raw10_rows", [r"\btbl\b", r"\bushl\b", r"\bushll\b"]),
+                ("m3_pack_raw10_rows",   [r"\bumin\b", r"\bshrn\b"]),
+                ("m3_mfnr_merge_rows",   [r"\bfsqrt\b[^\n]*\.4s", r"\bfdiv\b[^\n]*\.4s", r"\b(?:bsl|bit|bif)\b"]),
+            ]:
+                m = re.search(rf"(?:<)?_{re.escape(fn_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_fus, re.S)
+                assert m is not None, f"Missing ARM64 symbol _{fn_tok}"
+                body = m.group(1)
+                for pat in pats:
+                    assert re.search(pat, body), f"Expected NEON instruction {pat} in _{fn_tok}!"
+            for fn_tok, alt_tok, pats in [
+                ("ocl_cal_alt_mean_down_strip",    "ocl_alt_patch_to_u16x4", [r"\buadd[lw]\b"]),
+                ("ocl_temporal_tile_fusion_strip", None,                     [r"\bmla\b[^\n]*\.4s"]),
+                ("ocl_max_gray_strip",             None,                     [r"\bld2\b", r"\bfcvtnu\b[^\n]*\.4s"]),
+            ]:
+                m = re.search(rf"(?:<)?_{re.escape(fn_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_ocl, re.S)
+                assert m is not None, f"Missing ARM64 symbol _{fn_tok}"
+                body = m.group(1)
+                if alt_tok is not None:
+                    m2 = re.search(rf"(?:<)?_{re.escape(alt_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_ocl, re.S)
+                    if m2 is not None:
+                        body += "\n" + m2.group(1)
+                for pat in pats:
+                    assert re.search(pat, body), f"Expected NEON instruction {pat} in _{fn_tok}!"
+            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 6/6 kernels verified "
+                  "(tbl/ushll, umin/shrn, fsqrt.4s/fdiv.4s/bsl, uaddl/w, mla.4s, ld2/fcvtnu.4s) + scalar fallback -Werror OK")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -1588,6 +1862,7 @@ def main() -> int:
     print(f"[test_cam_m3_m4_fusion_host] repo={repo} cc={cc} real_raw_dir={args.real_raw_dir or '(synthetic-only)'}")
     gate1_hygiene_and_isolation(repo)
     gate2_3_4_host_asan(repo, cc, cxx, args.real_raw_dir)
+    gate4e_scalar_vs_vector_bitexact(repo, cc, args.real_raw_dir)
     gate5_cross_compile_dual_arch(repo)
     print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
     return 0
