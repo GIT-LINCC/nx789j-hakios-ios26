@@ -698,7 +698,7 @@ def gate4_ios_cross_compile():
         kern_inc = ROOT / "patches" / "xnu-12377" / "added" / "bsd" / "sys"
         dev_inc = ROOT / "patches" / "xnu-12377" / "added" / "bsd" / "dev"
 
-        # 4A: 10-TU arm64e PAC00 libredwood-torch26.dylib (exact pack_t155_full_platform.py command!)
+        # 4A: 3-TU libredwood-vt.dylib + 8-TU arm64e PAC00 libredwood-torch26.dylib (exact pack_t155_full_platform.py!)
         stub_c = tdp / "cmcapture_stub.c"
         stub_dylib = tdp / "CMCapture.dylib"
         stub_c.write_text("int FigCapturePreloadShaders(void) { return 0; }\n", encoding="utf-8")
@@ -707,6 +707,20 @@ def gate4_ios_cross_compile():
             "-miphoneos-version-min=17.0", "-dynamiclib",
             "-install_name", "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture",
             "-o", str(stub_dylib), str(stub_c),
+        ])
+        vt_dylib = tdp / "libredwood-vt.dylib"
+        run([
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
+            "-Wall", "-Wextra", "-Werror", "-DIRIS_VT_PLUGIN_BUILD",
+            "-install_name", "/redwood/lib/libredwood-vt.dylib",
+            "-I", str(kern_inc), "-I", str(usr),
+            "-framework", "CoreFoundation", "-framework", "CoreMedia",
+            "-framework", "CoreVideo", "-framework", "VideoToolbox", "-lm",
+            str(usr / "iris_vt_plugin.c"),
+            str(usr / "iris_vt_decoder.c"),
+            str(usr / "iris_vt_encoder.c"),
+            "-o", str(vt_dylib),
         ])
         dylib_out = tdp / "libredwood-torch26.dylib"
         inc_flags = ["-I", str(kern_inc), "-I", str(dev_inc), "-I", str(usr)]
@@ -730,8 +744,7 @@ def gate4_ios_cross_compile():
             str(usr / "camera_isp_spectra.c"),
             str(usr / "camera_pdaf.c"),
             str(usr / "cam3ad_client.c"),
-            str(usr / "iris_vt_encoder.c"),
-            str(usr / "iris_vt_decoder.c"),
+            str(vt_dylib),
             str(stub_dylib),
             "-o", str(dylib_out),
         ])
