@@ -1316,23 +1316,38 @@ static bool
 sp_base_power_and_clocks_up(void)
 {
 	if (!g_spectra.rpmh_voted) {
+		/*
+		 * Upstream Linux drivers/interconnect/qcom/sm8750.c:
+		 *  - bcm_mm0 (qns_mem_noc_hf): buswidth = 32, cap <= 0x1000 (S3_BCM_MM0_LIVE_IB),
+		 *    keepalive = true so shared Display/Camera HF path can never be zeroed.
+		 *  - bcm_mc0 (ebi): buswidth = 4 (matches redwood_ufshc.c), cap <= 0x1000,
+		 *    voted per active ICP session and released when both ICP cores are off.
+		 *  - bcm_mm1 (qnm_camnoc_* / qns_mem_noc_sf): enable_mask = BIT(0) -> vote (0, 1)
+		 *    only; NEVER pass bandwidth-scaled 0x3fff to MM1 (wedges RPMh BCM VCD).
+		 */
 		bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_SPECTRA, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 		bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_SPECTRA, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
-		uint32_t mm0_v = hakios_rpmh_bcm_kbps("MM0", 1600000ULL, 1u);
-		uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", 1600000ULL, 1u);
-		bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM0", mm0_v, mm0_v, false) : false;
-		bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MC0", mc0_v, mc0_v, false) : false;
-		g_spectra.rpmh_voted = mmcx_ok || mxc_ok || mm0_ok || mc0_ok;
-		spectra_say("RPMh shared votes mmcx=%u mxc=%u mm0=%u(%u) mc0=%u(%u)\n",
-		    (unsigned)mmcx_ok, (unsigned)mxc_ok,
-		    (unsigned)mm0_ok, mm0_v, (unsigned)mc0_ok, mc0_v);
+		uint32_t mm0_v = hakios_rpmh_bcm_kbps("MM0", 1600000ULL, 32u);
+		if (mm0_v == 0u) {
+			mm0_v = 0x0640u;
+		}
+		if (mm0_v > 0x1000u) {
+			mm0_v = 0x1000u;
+		}
+		bool mm0_ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM0", mm0_v, mm0_v, true);
+		g_spectra.rpmh_voted = mmcx_ok || mxc_ok || mm0_ok;
+		spectra_say("RPMh shared votes mmcx=%u mxc=%u mm0=%u(%u)\n",
+		    (unsigned)mmcx_ok, (unsigned)mxc_ok, (unsigned)mm0_ok, mm0_v);
 	}
 	{
-		uint32_t mm1_v = hakios_rpmh_bcm_kbps("MM1", 1600000ULL, 1u);
-		if (mm1_v == 0) {
-			mm1_v = 1u;
+		uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", 1600000ULL, 4u);
+		if (mc0_v > 0x1000u) {
+			mc0_v = 0x1000u;
 		}
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", mm1_v, mm1_v, false);
+		if (mc0_v != 0u) {
+			(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MC0", mc0_v, mc0_v, false);
+		}
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", 0u, 1u, false);
 	}
 
 	if (g_spectra.cpas_top == 0) {
@@ -1520,6 +1535,7 @@ sp_core_clocks_down_impl(uint32_t core_id, bool lockless)
 		}
 		if (!lockless) {
 			(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MM1", 0, 0, false);
+			(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_SPECTRA, "MC0", 0, 0, false);
 		}
 		g_spectra.clocks_on = false;
 	}

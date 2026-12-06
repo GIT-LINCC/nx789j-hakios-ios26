@@ -1272,6 +1272,7 @@ hakios_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 	lck_mtx_lock(&rpmh_req_lock);
 	r = rpmh_request_of(addr);
 	if (r != NULL) {
+		uint32_t prev_level = r->level[client];
 		r->level[client] = min_level;
 		for (unsigned c = 0; c < HAKIOS_RPMH_CLIENTS; c++) {
 			level = r->level[c] > level ? r->level[c] : level;
@@ -1288,6 +1289,9 @@ hakios_rpmh_arc_request(uint32_t client, const char *name, uint32_t min_level)
 			}
 		}
 		ok = matched && hakios_rpmh_send_raw(name, addr, selector, false, 0xffffffffu);
+		if (!ok) {
+			r->level[client] = prev_level;
+		}
 	}
 	lck_mtx_unlock(&rpmh_req_lock);
 	return ok;
@@ -1310,6 +1314,9 @@ hakios_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint
 	lck_mtx_lock(&rpmh_req_lock);
 	r = rpmh_request_of(addr);
 	if (r != NULL) {
+		uint32_t prev_x = r->x[client];
+		uint32_t prev_y = r->y[client];
+		bool prev_keepalive = r->keepalive;
 		r->x[client] = vote_x > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_x;
 		r->y[client] = vote_y > BCM_VOTE_MASK ? BCM_VOTE_MASK : vote_y;
 		r->keepalive = r->keepalive || keepalive;
@@ -1323,6 +1330,11 @@ hakios_rpmh_bcm_request(uint32_t client, const char *name, uint32_t vote_x, uint
 		}
 		cmd = BCM_CMD_COMMIT | ((x | y) != 0 ? BCM_CMD_VALID : 0u) | (x << BCM_VOTE_X_SHIFT) | y;
 		ok = hakios_rpmh_send_raw(name, addr, cmd, false, 0xffffffffu);
+		if (!ok) {
+			r->x[client] = prev_x;
+			r->y[client] = prev_y;
+			r->keepalive = prev_keepalive;
+		}
 	}
 	lck_mtx_unlock(&rpmh_req_lock);
 	return ok;

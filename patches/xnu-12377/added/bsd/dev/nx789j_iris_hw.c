@@ -734,6 +734,20 @@ iris_enable_gdsc(vm_offset_t base, uint32_t off, const char *name)
 	return false;
 }
 
+#define IRIS_BCM_MC0_BW_KBPS    1600000ULL
+#define IRIS_BCM_MC0_BUSWIDTH   4u      /* Linux sm8750.c ebi.buswidth */
+#define IRIS_BCM_MC0_MAX_VOTE   0x1000u /* guard against BCM_VOTE_MASK (0x3fff) saturation */
+
+static uint32_t
+iris_mc0_vote_calc(void)
+{
+	uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", IRIS_BCM_MC0_BW_KBPS, IRIS_BCM_MC0_BUSWIDTH);
+	if (mc0_v > IRIS_BCM_MC0_MAX_VOTE) {
+		mc0_v = IRIS_BCM_MC0_MAX_VOTE;
+	}
+	return mc0_v;
+}
+
 void
 iris_hw_set_rpmh_active(bool active)
 {
@@ -745,24 +759,30 @@ iris_hw_set_rpmh_active(bool active)
 		return;
 	}
 	if (active) {
+		/*
+		 * Upstream Linux drivers/interconnect/qcom/sm8750.c:
+		 *  - qnm_video_{mvp,v_cpu,cv_cpu} route through qns_mem_noc_sf -> bcm_mm1
+		 *    (enable_mask = BIT(0): vote_x=0, vote_y=1) and ebi -> bcm_mc0 (buswidth=4).
+		 *  - bcm_mm0 owns qns_mem_noc_hf (Display MDP + Camera RT HF); Iris must NEVER
+		 *    vote or zero MM0, and must NEVER downgrade shared mmcx.lvl / mxc.lvl below
+		 *    NOM because MDSS/DPU/GPU rely on UEFI boot state without software votes.
+		 */
 		bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 		bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
-		uint32_t mm0_v = hakios_rpmh_bcm_kbps("MM0", 1600000ULL, 1u);
-		uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", 1600000ULL, 1u);
-		bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM0", mm0_v, mm0_v, false) : false;
+		bool mm1_ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM1", 0u, 1u, false);
+		uint32_t mc0_v = iris_mc0_vote_calc();
 		bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false) : false;
-		g_iris.rpmh_voted = g_iris.rpmh_voted || mmcx_ok || mxc_ok || mm0_ok || mc0_ok;
+		g_iris.rpmh_voted = g_iris.rpmh_voted || mmcx_ok || mxc_ok || mm1_ok || mc0_ok;
 		g_iris.rpmh_active = true;
 	} else {
 		/*
-		 * Drop DDR/MMNOC bandwidth votes (1.6 GB/s -> 0) and relax rail corners
-		 * (NOM -> SVS) while zero sessions are open, keeping MVS0C/PLL0 (240 MHz)
-		 * safely above silicon minimum without tearing down PAS 9 firmware.
+		 * Release only Iris's private MM1 (enable_mask) and MC0 bandwidth votes while
+		 * zero sessions are open. NEVER zero shared MM0 or downgrade shared mmcx.lvl /
+		 * mxc.lvl to SVS: MDSS/DPU (120 Hz display) and Adreno GPU do not hold ARC/MM0
+		 * slots in redwood_adsp.c, so dropping them stalls display/GPU 200x until reboot.
 		 */
-		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM0", 0u, 0u, false);
+		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM1", 0u, 0u, false);
 		(void)hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", 0u, 0u, false);
-		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_SVS);
-		(void)hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_SVS);
 		g_iris.rpmh_active = false;
 	}
 }
@@ -772,14 +792,13 @@ iris_power_and_clocks(void)
 {
 	bool mmcx_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mmcx.lvl", HAKIOS_RPMPD_LEVEL_NOM);
 	bool mxc_ok = hakios_rpmh_arc_request(HAKIOS_RPMH_CLIENT_IRIS, "mxc.lvl", HAKIOS_RPMPD_LEVEL_NOM);
-	uint32_t mm0_v = hakios_rpmh_bcm_kbps("MM0", 1600000ULL, 1u);
-	uint32_t mc0_v = hakios_rpmh_bcm_kbps("MC0", 1600000ULL, 1u);
-	bool mm0_ok = mm0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM0", mm0_v, mm0_v, false) : false;
+	bool mm1_ok = hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MM1", 0u, 1u, false);
+	uint32_t mc0_v = iris_mc0_vote_calc();
 	bool mc0_ok = mc0_v != 0 ? hakios_rpmh_bcm_request(HAKIOS_RPMH_CLIENT_IRIS, "MC0", mc0_v, mc0_v, false) : false;
-	g_iris.rpmh_voted = mmcx_ok || mxc_ok || mm0_ok || mc0_ok;
+	g_iris.rpmh_voted = mmcx_ok || mxc_ok || mm1_ok || mc0_ok;
 	g_iris.rpmh_active = g_iris.rpmh_voted;
-	iris_say("RPMh votes mmcx=%u mxc=%u mm0=%u(%u) mc0=%u(%u)\n",
-	    (unsigned)mmcx_ok, (unsigned)mxc_ok, (unsigned)mm0_ok, mm0_v, (unsigned)mc0_ok, mc0_v);
+	iris_say("RPMh votes mmcx=%u mxc=%u mm1=%u mc0=%u(%u)\n",
+	    (unsigned)mmcx_ok, (unsigned)mxc_ok, (unsigned)mm1_ok, (unsigned)mc0_ok, mc0_v);
 
 	if (g_iris.gcc == 0) {
 		g_iris.gcc = ml_io_map(IRIS_GCC_PHYS, IRIS_GCC_SIZE);
