@@ -22,6 +22,7 @@ Verifies:
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
@@ -685,10 +686,166 @@ test_suite10_bit_exact_1t_vs_4t_parallel(void)
 	free(y4); free(uv4);
 }
 
+static uint32_t
+pfuzz_xorshift32(uint32_t *s)
+{
+	uint32_t x = *s;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	*s = x;
+	return x;
+}
+
+static float
+pfuzz_u01(uint32_t *s)
+{
+	return (float)(pfuzz_xorshift32(s) >> 8) * (1.0f / 16777216.0f);
+}
+
+static void
+test_suite11_10k_portrait_4t_lifecycle_fuzz(void)
+{
+	/* 10,000-step deterministic Portrait 4T NEON lifecycle, focus/strength/thread-count/malformed-arg
+	 * & bokeh edge-stability fuzz under ASan+LSan+UBSan:
+	 *   - 10,000 state/API transitions (thread counts 0..99, NaN/Inf/out-of-range focus & strength)
+	 *   - 40 randomized padded-stride 4T full-pipeline frames (including 1T vs 4T 0-LSB checks &
+	 *     strict 420v [16..235]/[16..240] convexity invariants)
+	 *   - Focus-jitter edge-stability verification on synthetic person silhouette */
+	uint32_t rng = 0x9077a178u;
+	uint32_t full_frames = 0u, exact_checks = 0u;
+	const uint32_t widths[4]  = { 160u, 224u, 256u, 320u };
+	const uint32_t heights[4] = { 120u, 168u, 192u, 240u };
+
+	uint8_t *y0 = calloc(240u, 384u), *uv0 = calloc(120u, 384u), *gt = calloc(240u, 320u);
+	uint8_t *y1 = calloc(240u, 384u), *uv1 = calloc(120u, 384u);
+	uint8_t *y4 = calloc(240u, 384u), *uv4 = calloc(120u, 384u);
+	assert(y0 && uv0 && gt && y1 && uv1 && y4 && uv4);
+
+	for (uint32_t step = 0u; step < 10000u; step++) {
+		/* Thread count clamping invariant across arbitrary values */
+		uint32_t req_t = pfuzz_xorshift32(&rng) % 10u;
+		if ((step % 250u) == 0u) req_t = 99u;
+		camera_portrait_set_threads(req_t);
+		uint32_t eff_t = camera_portrait_get_threads();
+		assert(eff_t >= 1u && eff_t <= 4u);
+
+		/* Periodically run full padded-stride 4T portrait pipeline with randomized scenes & focus */
+		if ((step % 250u) == 0u) {
+			uint32_t si = pfuzz_xorshift32(&rng) & 3u;
+			uint32_t w = widths[si], h = heights[si];
+			size_t ys = w + ((pfuzz_xorshift32(&rng) & 3u) * 16u);
+			size_t uvs = w + ((pfuzz_xorshift32(&rng) & 3u) * 16u);
+			bool video_range = ((full_frames & 1u) != 0u);
+			float fx = (full_frames % 7u == 0u) ? NAN : (-0.25f + pfuzz_u01(&rng) * 1.50f);
+			float fy = (full_frames % 11u == 0u) ? INFINITY : (-0.25f + pfuzz_u01(&rng) * 1.50f);
+			float st = (full_frames % 13u == 0u) ? -0.5f : (0.10f + pfuzz_u01(&rng) * 1.25f);
+
+			if ((full_frames % 3u) == 0u) {
+				synth_person_scene(y0, ys, uv0, uvs, gt, w, h);
+				if (video_range) {
+					for (uint32_t r = 0u; r < h; r++) {
+						for (uint32_t c = 0u; c < w; c++) {
+							uint8_t v = y0[(size_t)r * ys + c];
+							y0[(size_t)r * ys + c] = (uint8_t)(16u + (v * 219u) / 255u);
+						}
+					}
+					for (uint32_t r = 0u; r < h / 2u; r++) {
+						for (uint32_t c = 0u; c < w; c++) {
+							uint8_t v = uv0[(size_t)r * uvs + c];
+							uv0[(size_t)r * uvs + c] = (uint8_t)(16u + (v * 224u) / 255u);
+						}
+					}
+				}
+			} else {
+				uint8_t ymin = video_range ? 16u : 0u, ymax = video_range ? 235u : 255u;
+				uint8_t cmin = video_range ? 16u : 0u, cmax = video_range ? 240u : 255u;
+				for (uint32_t r = 0u; r < h; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						y0[(size_t)r * ys + c] = (uint8_t)(ymin + (pfuzz_xorshift32(&rng) % (uint32_t)(ymax - ymin + 1u)));
+					}
+				}
+				for (uint32_t r = 0u; r < h / 2u; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						uv0[(size_t)r * uvs + c] = (uint8_t)(cmin + (pfuzz_xorshift32(&rng) % (uint32_t)(cmax - cmin + 1u)));
+					}
+				}
+			}
+
+			memcpy(y4, y0, (size_t)h * ys);
+			memcpy(uv4, uv0, (size_t)(h / 2u) * uvs);
+			camera_portrait_set_threads(4u);
+			(void)camera_portrait_apply_nv12(y4, ys, uv4, uvs, w, h, fx, fy, st);
+
+			if (video_range) {
+				for (uint32_t r = 0u; r < h; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						assert(y4[(size_t)r * ys + c] >= 16u && y4[(size_t)r * ys + c] <= 235u);
+					}
+				}
+				for (uint32_t r = 0u; r < h / 2u; r++) {
+					for (uint32_t c = 0u; c < w; c++) {
+						assert(uv4[(size_t)r * uvs + c] >= 16u && uv4[(size_t)r * uvs + c] <= 240u);
+					}
+				}
+			}
+			/* Every 5th full frame, verify 1T == 4T 0-LSB bit-exactness on randomized scene! */
+			if ((full_frames % 5u) == 0u) {
+				memcpy(y1, y0, (size_t)h * ys);
+				memcpy(uv1, uv0, (size_t)(h / 2u) * uvs);
+				camera_portrait_set_threads(1u);
+				(void)camera_portrait_apply_nv12(y1, ys, uv1, uvs, w, h, fx, fy, st);
+				for (uint32_t r = 0u; r < h; r++) {
+					assert(memcmp(y1 + (size_t)r * ys, y4 + (size_t)r * ys, w) == 0);
+				}
+				for (uint32_t r = 0u; r < h / 2u; r++) {
+					assert(memcmp(uv1 + (size_t)r * uvs, uv4 + (size_t)r * uvs, w) == 0);
+				}
+				exact_checks++;
+			}
+			full_frames++;
+		}
+	}
+
+	/* Edge-stability check under mild focus jitter (+-0.02): FG PSNR stays >= 40 dB on all jittered frames */
+	const uint32_t SW = 320u, SH = 240u;
+	synth_person_scene(y0, SW, uv0, SW, gt, SW, SH);
+	camera_portrait_set_threads(4u);
+	double min_fg_psnr = 999.0;
+	const float jx[3] = { 0.44f, 0.46f, 0.48f };
+	const float jy[3] = { 0.36f, 0.38f, 0.40f };
+	for (int k = 0; k < 3; k++) {
+		memcpy(y4, y0, (size_t)SW * SH);
+		memcpy(uv4, uv0, (size_t)SW * (SH / 2u));
+		isp_apply_portrait_bokeh_nv12(y4, SW, uv4, SW, SW, SH, jx[k], jy[k], 0.90f);
+		double mse = 0.0;
+		uint64_t cnt = 0;
+		for (uint32_t r = 0u; r < SH; r++) {
+			for (uint32_t c = 0u; c < SW; c++) {
+				if (gt[(size_t)r * SW + c] >= 200u) {
+					double d = (double)y4[(size_t)r * SW + c] - (double)y0[(size_t)r * SW + c];
+					mse += d * d;
+					cnt++;
+				}
+			}
+		}
+		double psnr = 10.0 * log10(255.0 * 255.0 / fmax(mse / (double)cnt, 1e-6));
+		if (psnr < min_fg_psnr) min_fg_psnr = psnr;
+	}
+	assert(min_fg_psnr >= 40.0);
+	camera_portrait_set_threads(0u);
+
+	free(y0); free(uv0); free(gt);
+	free(y1); free(uv1);
+	free(y4); free(uv4);
+	printf("  [11] 10,000-step 4T NEON portrait lifecycle fuzz (%u full frames, %u 0-LSB 1T==4T checks, jitter min_FG_PSNR=%.2f dB) PASS\n",
+	    full_frames, exact_checks, min_fg_psnr);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 7 Portrait 4-Thread NEON, 3-Ch YCbCr Matte & Optical Bokeh Host Suite ===\n");
+	printf("=== NX789J v58 Wave 8 Portrait 4-Thread NEON, 3-Ch YCbCr Matte & 10k Fuzz Host Suite ===\n");
 	test_suite2_person_portrait_vs_ellipse();
 	test_suite3_guided_filter_edge_lock();
 	test_suite4_anti_spill_chroma_and_420v_range();
@@ -697,10 +854,49 @@ int main(void)
 	test_suite8_isoluma_color_guided_matte();
 	test_suite9_distance_falloff_bokeh();
 	test_suite10_bit_exact_1t_vs_4t_parallel();
+	test_suite11_10k_portrait_4t_lifecycle_fuzz();
 	printf("TEST_CAM_V58_PORTRAIT_HOST_ALL_PASS\n");
 	return 0;
 }
 '''
+
+
+def eval_ab_portrait_hook(repo: pathlib.Path, before_img: pathlib.Path, after_img: pathlib.Path,
+                          sharp_img: pathlib.Path | None = None,
+                          eval_iq_path: pathlib.Path | None = None) -> int:
+    """Live A/B calibration hook for real NX789J Portrait captures via eval_iq.py --portrait.
+    Exits 0 on parity/improvement, 2 on objective regression (score/halo/fg_retention)."""
+    eval_iq = eval_iq_path or (repo / "scripts/cam_eval/eval_iq.py")
+    assert eval_iq.is_file(), f"Missing eval_iq.py at {eval_iq}"
+    with tempfile.TemporaryDirectory(prefix="portrait_ab_") as td:
+        tdp = pathlib.Path(td)
+        jb, ja = tdp / "before.json", tdp / "after.json"
+        for img, out_j in [(before_img, jb), (after_img, ja)]:
+            cmd = [sys.executable, str(eval_iq), "--portrait", str(img), "--json-out", str(out_j)]
+            if sharp_img is not None:
+                cmd += ["--portrait-sharp", str(sharp_img)]
+            subprocess.run(cmd, check=False, capture_output=True, text=True)
+            assert out_j.is_file(), f"eval_iq.py did not emit {out_j}"
+        db = json.loads(jb.read_text("utf-8"))
+        da = json.loads(ja.read_text("utf-8"))
+        sc_b = float(db.get("portrait_score_10", db.get("score_10", db.get("score", 0.0))))
+        sc_a = float(da.get("portrait_score_10", da.get("score_10", da.get("score", 0.0))))
+        sep_b, sep_a = float(db.get("bokeh_separation_ratio", 0.0)), float(da.get("bokeh_separation_ratio", 0.0))
+        ret_b, ret_a = float(db.get("fg_retention_ratio", 1.0)), float(da.get("fg_retention_ratio", 1.0))
+        halo_b, halo_a = float(db.get("edge_halo_width_px", 0.0)), float(da.get("edge_halo_width_px", 0.0))
+        regressed = (sc_a < sc_b - 0.5) or (halo_a > halo_b + 1.5) or (ret_a < ret_b - 0.08)
+        summary = {
+            "hook": "cam_v58_portrait_ab",
+            "before": str(before_img),
+            "after": str(after_img),
+            "score_10": [round(sc_b, 2), round(sc_a, 2)],
+            "bokeh_sep": [round(sep_b, 2), round(sep_a, 2)],
+            "fg_retention": [round(ret_b, 3), round(ret_a, 3)],
+            "halo_px": [round(halo_b, 2), round(halo_a, 2)],
+            "verdict": "REGRESSED" if regressed else "PASS",
+        }
+        print(json.dumps(summary, sort_keys=True))
+        return 2 if regressed else 0
 
 
 WEAK_LINK_TEST_C = r'''
@@ -776,6 +972,24 @@ def run_static_gates(repo: pathlib.Path) -> None:
 
 
 def main() -> int:
+    if len(sys.argv) >= 4 and sys.argv[1] == "--eval-ab-portrait":
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        sharp_arg = None
+        eval_iq_arg = None
+        args = sys.argv[4:]
+        i = 0
+        while i < len(args):
+            if args[i] == "--sharp" and i + 1 < len(args):
+                sharp_arg = pathlib.Path(args[i + 1])
+                i += 2
+            elif args[i] == "--eval-iq" and i + 1 < len(args):
+                eval_iq_arg = pathlib.Path(args[i + 1])
+                i += 2
+            else:
+                i += 1
+        return eval_ab_portrait_hook(repo, pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]),
+                                     sharp_arg, eval_iq_arg)
+
     repo = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2]
     run_static_gates(repo)
 
@@ -831,7 +1045,7 @@ def main() -> int:
         subprocess.run(wcmd, check=True)
         subprocess.run([str(wexe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 7 Portrait Host ASan+LSan+UBSan Suite (10/10 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 8 Portrait 4T NEON & 10k Fuzz Host Suite (11/11 gates clean)")
     return 0
 
 

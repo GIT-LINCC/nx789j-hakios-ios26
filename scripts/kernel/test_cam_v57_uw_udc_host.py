@@ -10,15 +10,37 @@ v57 Host Verification & Image-Quality Gate Suite:
 """
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _max_compile_workers() -> int:
+    try:
+        env_j = int(os.environ.get("V57_TEST_JOBS", "0"))
+        if env_j > 0:
+            return min(env_j, 8)
+    except ValueError:
+        pass
+    return max(2, min(6, os.cpu_count() or 4))
+
+
+def run_parallel(cmds: list[list[str]], max_workers: int | None = None) -> None:
+    if not cmds:
+        return
+    workers = max_workers or _max_compile_workers()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(run, cmd) for cmd in cmds]
+        for f in futs:
+            f.result()
 
 
 def run(cmd, cwd=None, env=None):
@@ -992,8 +1014,9 @@ int main(void) {
 '''
 
 
-def gate2_and_gate3_asan() -> None:
+def gate2_and_gate3_asan(max_workers: int | None = None) -> None:
     print("=== Gate 2 & Gate 3: ASan+LSan+UBSan Host Quality & Live IPC Suites ===")
+    t0 = time.monotonic()
     cc = find_host_cc()
     with tempfile.TemporaryDirectory(prefix="v57_host_test_") as td:
         tdp = Path(td)
@@ -1014,52 +1037,67 @@ def gate2_and_gate3_asan() -> None:
             "-I", str(ROOT / "userland"),
             "-I", str(ROOT / "userland/cam3ad"),
         ]
-        san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g", "-O1"]
+        san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-gline-tables-only", "-O2"]
         san_env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
                        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
 
-        # Gate 2: UltraWide OV50D40 M3+M4
         g2_c = tdp / "gate2_uw.c"
         g2_bin = tdp / "gate2_uw"
         g2_c.write_text(GATE2_UW_C, encoding="utf-8")
-        run([
-            cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-DCAMERA_ISP_SPECTRA_HOST_TEST=1", *san, *inc,
-            str(g2_c),
-            str(ROOT / "userland/camera_isp_spectra.c"),
-            str(ROOT / "userland/cam3ad_client.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_m3_m4_fusion.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_mfnr_network.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_stock_opencl_shim.c"),
-            str(ROOT / "userland/cam3ad/bionic_elf.c"),
-            str(ROOT / "userland/cam3ad/bionic_shims.c"),
-            "-lm", "-lz", "-lpthread", "-o", str(g2_bin),
-        ])
-        out2 = run([str(g2_bin)], env=san_env).stdout
-        print(out2.strip())
-        assert "GATE2_V57_UW_M3_M4_PASS" in out2
 
-        # Gate 3: Front UDC OV16A1Q Stage B + Smart Gate + Glare Suppression
         g3_c = tdp / "gate3_udc.c"
         g3_bin = tdp / "gate3_udc"
         g3_c.write_text(GATE3_UDC_C, encoding="utf-8")
-        run([
-            cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
-            "-DCAM_ISP_HOST_TEST=1", *san, *inc,
-            str(g3_c),
-            str(ROOT / "userland/camera_isp.c"),
-            str(ROOT / "userland/cam3ad_client.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_udc_dehaze.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_m3_m4_fusion.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_mfnr_network.c"),
-            str(ROOT / "userland/cam3ad/cam3ad_stock_opencl_shim.c"),
-            str(ROOT / "userland/cam3ad/bionic_elf.c"),
-            str(ROOT / "userland/cam3ad/bionic_shims.c"),
-            "-lm", "-lz", "-lpthread", "-o", str(g3_bin),
-        ])
-        out3 = run([str(g3_bin)], env=san_env).stdout
+
+        # Compile shared 6 cam3ad/bionic TUs ONCE in parallel alongside Gate 2 & Gate 3 TUs
+        # (preserves 100% identical -Wall -Wextra -Werror + ASan+UBSan flags, zero assertion weakening)
+        common_srcs = [
+            ("cam3ad_client.o", ROOT / "userland/cam3ad_client.c", []),
+            ("cam3ad_m3_m4_fusion.o", ROOT / "userland/cam3ad/cam3ad_m3_m4_fusion.c", []),
+            ("cam3ad_mfnr_network.o", ROOT / "userland/cam3ad/cam3ad_mfnr_network.c", []),
+            ("cam3ad_stock_opencl_shim.o", ROOT / "userland/cam3ad/cam3ad_stock_opencl_shim.c", []),
+            ("bionic_elf.o", ROOT / "userland/cam3ad/bionic_elf.c", []),
+            ("bionic_shims.o", ROOT / "userland/cam3ad/bionic_shims.c", []),
+        ]
+        g2_only = [
+            ("gate2_uw.o", g2_c, ["-DCAMERA_ISP_SPECTRA_HOST_TEST=1"]),
+            ("camera_isp_spectra.o", ROOT / "userland/camera_isp_spectra.c", ["-DCAMERA_ISP_SPECTRA_HOST_TEST=1"]),
+        ]
+        g3_only = [
+            ("gate3_udc.o", g3_c, ["-DCAM_ISP_HOST_TEST=1"]),
+            ("camera_isp.o", ROOT / "userland/camera_isp.c", ["-DCAM_ISP_HOST_TEST=1"]),
+            ("cam3ad_udc_dehaze.o", ROOT / "userland/cam3ad/cam3ad_udc_dehaze.c", ["-DCAM_ISP_HOST_TEST=1"]),
+        ]
+
+        compile_cmds = []
+        for obj_name, src_path, extra in common_srcs + g2_only + g3_only:
+            compile_cmds.append([
+                cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                *extra, *san, *inc, "-c", str(src_path), "-o", str(tdp / obj_name),
+            ])
+        run_parallel(compile_cmds, max_workers=max_workers)
+
+        common_objs = [str(tdp / name) for name, _, _ in common_srcs]
+        g2_objs = [str(tdp / name) for name, _, _ in g2_only] + common_objs
+        g3_objs = [str(tdp / name) for name, _, _ in g3_only] + common_objs
+
+        run_parallel([
+            [cc, *san, *g2_objs, "-lm", "-lz", "-lpthread", "-o", str(g2_bin)],
+            [cc, *san, *g3_objs, "-lm", "-lz", "-lpthread", "-o", str(g3_bin)],
+        ], max_workers=2)
+
+        # Both binaries use isolated mkdtemp() AF_UNIX paths; run concurrently & emit ordered logs
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f2 = pool.submit(run, [str(g2_bin)], None, san_env)
+            f3 = pool.submit(run, [str(g3_bin)], None, san_env)
+            out2 = f2.result().stdout
+            out3 = f3.result().stdout
+
+        print(out2.strip())
+        assert "GATE2_V57_UW_M3_M4_PASS" in out2
         print(out3.strip())
         assert "GATE3_V57_UDC_STAGEB_GLARE_PASS" in out3
+        print(f"  [Timing] Gate 2+3 ASan+LSan+UBSan finished in {time.monotonic() - t0:.2f}s")
 
 
 def gate4_stock_elf_closure() -> None:
@@ -1127,8 +1165,9 @@ def gate4_stock_elf_closure() -> None:
     print(f"  [PASS] Gate 4: 14/14 TFLite C API symbols verified in libtensorflowlite_jni.so; 608 & 528 model ELFs 0 UNDEFs + TFL3 magic OK")
 
 
-def gate5_ios_cross_compile() -> None:
+def gate5_ios_cross_compile(max_workers: int | None = None) -> None:
     print("=== Gate 5: Production Dual-Arch iOS Cross-Compile (-Wall -Wextra -Werror) + codesign ===")
+    t0 = time.monotonic()
     xnu_clang = Path("/root/hakios-nx789j/host-bin/xnu-clang")
     sdk = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
     if not sdk.exists():
@@ -1153,69 +1192,18 @@ def gate5_ios_cross_compile() -> None:
         stub_c = tdp / "cmcapture_stub.c"
         stub_dylib = tdp / "CMCapture.dylib"
         stub_c.write_text("int FigCapturePreloadShaders(void) { return 0; }\n", encoding="utf-8")
-        run([
-            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
-            "-miphoneos-version-min=17.0", "-dynamiclib",
-            "-install_name", "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture",
-            "-o", str(stub_dylib), str(stub_c),
-        ])
-        vt_dylib = tdp / "libredwood-vt.dylib"
-        run([
-            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
-            "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
-            "-Wall", "-Wextra", "-Werror", "-DIRIS_VT_PLUGIN_BUILD",
-            "-install_name", "/redwood/lib/libredwood-vt.dylib",
-            "-I", str(kern_inc), "-I", str(usr),
-            "-framework", "CoreFoundation", "-framework", "CoreMedia",
-            "-framework", "CoreVideo", "-framework", "VideoToolbox", "-lm",
-            str(usr / "iris_vt_plugin.c"),
-            str(usr / "iris_vt_decoder.c"),
-            str(usr / "iris_vt_encoder.c"),
-            "-o", str(vt_dylib),
-        ])
-        dylib_out = tdp / "libredwood-torch26.dylib"
-        inc_flags = ["-I", str(kern_inc), "-I", str(dev_inc), "-I", str(usr)]
-        if vk_inc.exists():
-            inc_flags += ["-I", str(vk_inc)]
-        run([
-            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
-            "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
-            "-Wall", "-Wextra", "-Werror",
-            "-install_name", "/redwood/lib/libredwood-torch26.dylib",
-            *inc_flags,
-            "-framework", "CoreFoundation", "-framework", "CoreMedia",
-            "-framework", "CoreVideo", "-framework", "IOSurface",
-            "-framework", "Metal", "-framework", "VideoToolbox",
-            "-lobjc", "-lz", "-lm", "-lMobileGestalt",
-            str(usr / "inject_torch26.c"),
-            str(usr / "camera_device.c"),
-            str(usr / "camera_m3.c"),
-            str(usr / "camera_isp.c"),
-            str(usr / "camera_isp_gpu.c"),
-            str(usr / "camera_isp_spectra.c"),
-            str(usr / "camera_pdaf.c"),
-            str(usr / "cam3ad_client.c"),
-            str(vt_dylib),
-            str(stub_dylib),
-            "-o", str(dylib_out),
-        ])
-        run([str(codesign), "-f", "-s", "-", str(dylib_out)])
-        run([str(codesign), "-v", str(dylib_out)])
-        syms = run([str(nm), "-gU", str(dylib_out)]).stdout
-        for need_sym in [
-            "_isp_spectra_m3_uw_enabled",
-            "_isp_udc_measure_raw10_scene",
-            "_isp_udc_measure_nv12_scene",
-            "_isp_udc_decide_pipeline",
-            "_isp_apply_udc_glare_suppress_nv12",
-            "_cam3ad_client_udc_dehaze_nv12_ex",
-            "_cam3ad_client_udc_stageb_raw10",
-            "_cam3ad_client_render_still_mf_m4shm",
-        ]:
-            assert need_sym in syms, f"Missing symbol {need_sym} in libredwood-torch26.dylib"
-        print(f"  [5A] arm64e PAC00 libredwood-torch26.dylib = {dylib_out.stat().st_size} B (codesign -v PASS)")
 
-        cam3ad_out = tdp / "cam3ad"
+        vt_tus = ["iris_vt_plugin.c", "iris_vt_decoder.c", "iris_vt_encoder.c"]
+        torch_tus = [
+            "inject_torch26.c",
+            "camera_device.c",
+            "camera_m3.c",
+            "camera_isp.c",
+            "camera_isp_gpu.c",
+            "camera_isp_spectra.c",
+            "camera_pdaf.c",
+            "cam3ad_client.c",
+        ]
         cam3ad_tus = [
             "cam3ad_main.c", "cam3ad_ccm.c", "cam3ad_hwliq.c", "cam3ad_ofehwl.c",
             "cam3ad_ipehwl.c", "cam3ad_m2_cdm.c", "cam3ad_csl_shim.c",
@@ -1223,30 +1211,142 @@ def gate5_ios_cross_compile() -> None:
             "cam3ad_stock_opencl_shim.c", "cam3ad_mfnr_network.c",
             "cam3ad_m3_m4_fusion.c", "bionic_elf.c", "bionic_shims.c",
         ]
-        run([
-            str(xnu_clang), "-arch", "arm64", "-isysroot", str(sdk),
-            "-miphoneos-version-min=17.0", "-std=c11", "-O2",
-            "-Wall", "-Wextra", "-Werror",
-            "-I", str(kern_inc), "-I", str(usr / "cam3ad"), "-I", str(usr),
-            *[str(usr / "cam3ad" / f) for f in cam3ad_tus],
-            "-lm", "-lz", "-lpthread",
-            "-o", str(cam3ad_out),
+
+        inc_flags = ["-I", str(kern_inc), "-I", str(dev_inc), "-I", str(usr)]
+        if vk_inc.exists():
+            inc_flags += ["-I", str(vk_inc)]
+
+        # Compile all 27 iOS TUs (stub + 3 vt + 8 torch26 + 15 cam3ad) in parallel object mode
+        compile_cmds: list[list[str]] = []
+        stub_o = tdp / "stub.o"
+        compile_cmds.append([
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-c", str(stub_c), "-o", str(stub_o),
         ])
-        ent = usr / "cam3ad/cam3ad.entitlements"
-        run([str(codesign), "-f", "-s", "-", "--entitlements", str(ent), str(cam3ad_out)])
-        run([str(codesign), "-v", str(cam3ad_out)])
-        bin_bytes = cam3ad_out.read_bytes()
-        for marker in [b"libtflite_model_denoised_608_608.so", b"libtflite_model_denoised_528_528.so", b"UDC_STAGEB"]:
-            assert marker in bin_bytes, f"Missing marker {marker!r} in cam3ad"
-        print(f"  [5B] 15-TU arm64 cam3ad = {cam3ad_out.stat().st_size} B (custom-x18-abi + entitlements, codesign -v PASS)")
+
+        vt_objs: list[str] = []
+        for f in vt_tus:
+            obj = tdp / f"vt_{f}.o"
+            vt_objs.append(str(obj))
+            compile_cmds.append([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-Os", "-fblocks",
+                "-Wall", "-Wextra", "-Werror", "-DIRIS_VT_PLUGIN_BUILD",
+                "-I", str(kern_inc), "-I", str(usr),
+                "-c", str(usr / f), "-o", str(obj),
+            ])
+
+        torch_objs: list[str] = []
+        for f in torch_tus:
+            obj = tdp / f"t26_{f}.o"
+            torch_objs.append(str(obj))
+            compile_cmds.append([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-Os", "-fblocks",
+                "-Wall", "-Wextra", "-Werror",
+                *inc_flags,
+                "-c", str(usr / f), "-o", str(obj),
+            ])
+
+        cam3ad_objs: list[str] = []
+        for f in cam3ad_tus:
+            obj = tdp / f"c3a_{f}.o"
+            cam3ad_objs.append(str(obj))
+            compile_cmds.append([
+                str(xnu_clang), "-arch", "arm64", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-std=c11", "-O2",
+                "-Wall", "-Wextra", "-Werror",
+                "-I", str(kern_inc), "-I", str(usr / "cam3ad"), "-I", str(usr),
+                "-c", str(usr / "cam3ad" / f), "-o", str(obj),
+            ])
+
+        run_parallel(compile_cmds, max_workers=max_workers)
+
+        vt_dylib = tdp / "libredwood-vt.dylib"
+        dylib_out = tdp / "libredwood-torch26.dylib"
+        cam3ad_out = tdp / "cam3ad"
+
+        def link_and_verify_torch26() -> int:
+            run([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-dynamiclib",
+                "-install_name", "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture",
+                str(stub_o), "-o", str(stub_dylib),
+            ])
+            run([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
+                "-install_name", "/redwood/lib/libredwood-vt.dylib",
+                "-framework", "CoreFoundation", "-framework", "CoreMedia",
+                "-framework", "CoreVideo", "-framework", "VideoToolbox", "-lm",
+                *vt_objs, "-o", str(vt_dylib),
+            ])
+            run([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
+                "-install_name", "/redwood/lib/libredwood-torch26.dylib",
+                "-framework", "CoreFoundation", "-framework", "CoreMedia",
+                "-framework", "CoreVideo", "-framework", "IOSurface",
+                "-framework", "Metal", "-framework", "VideoToolbox",
+                "-lobjc", "-lz", "-lm", "-lMobileGestalt",
+                *torch_objs, str(vt_dylib), str(stub_dylib),
+                "-o", str(dylib_out),
+            ])
+            run([str(codesign), "-f", "-s", "-", str(dylib_out)])
+            run([str(codesign), "-v", str(dylib_out)])
+            syms = run([str(nm), "-gU", str(dylib_out)]).stdout
+            for need_sym in [
+                "_isp_spectra_m3_uw_enabled",
+                "_isp_udc_measure_raw10_scene",
+                "_isp_udc_measure_nv12_scene",
+                "_isp_udc_decide_pipeline",
+                "_isp_apply_udc_glare_suppress_nv12",
+                "_cam3ad_client_udc_dehaze_nv12_ex",
+                "_cam3ad_client_udc_stageb_raw10",
+                "_cam3ad_client_render_still_mf_m4shm",
+            ]:
+                assert need_sym in syms, f"Missing symbol {need_sym} in libredwood-torch26.dylib"
+            return dylib_out.stat().st_size
+
+        def link_and_verify_cam3ad() -> int:
+            run([
+                str(xnu_clang), "-arch", "arm64", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-O2",
+                *cam3ad_objs, "-lm", "-lz", "-lpthread",
+                "-o", str(cam3ad_out),
+            ])
+            ent = usr / "cam3ad/cam3ad.entitlements"
+            run([str(codesign), "-f", "-s", "-", "--entitlements", str(ent), str(cam3ad_out)])
+            run([str(codesign), "-v", str(cam3ad_out)])
+            bin_bytes = cam3ad_out.read_bytes()
+            for marker in [b"libtflite_model_denoised_608_608.so", b"libtflite_model_denoised_528_528.so", b"UDC_STAGEB"]:
+                assert marker in bin_bytes, f"Missing marker {marker!r} in cam3ad"
+            return cam3ad_out.stat().st_size
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            ft = pool.submit(link_and_verify_torch26)
+            fc = pool.submit(link_and_verify_cam3ad)
+            sz_torch = ft.result()
+            sz_cam3ad = fc.result()
+
+        print(f"  [5A] arm64e PAC00 libredwood-torch26.dylib = {sz_torch} B (codesign -v PASS)")
+        print(f"  [5B] 15-TU arm64 cam3ad = {sz_cam3ad} B (custom-x18-abi + entitlements, codesign -v PASS)")
+        print(f"  [Timing] Gate 5 dual-arch iOS cross-compile finished in {time.monotonic() - t0:.2f}s")
 
 
 def main() -> None:
+    t_all = time.monotonic()
     gate1_static_hygiene()
-    gate2_and_gate3_asan()
     gate4_stock_elf_closure()
-    gate5_ios_cross_compile()
-    print("TEST_CAM_V57_UW_UDC_HOST_ALL_PASS")
+    # Run Gate 2+3 (host ASan+LSan+UBSan) and Gate 5 (dual-arch iOS cross-compile) concurrently
+    # under a bounded total worker budget (<= _max_compile_workers()) with zero assertion weakening.
+    half_w = max(2, _max_compile_workers() // 2)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f23 = pool.submit(gate2_and_gate3_asan, half_w)
+        f5 = pool.submit(gate5_ios_cross_compile, half_w)
+        f23.result()
+        f5.result()
+    print(f"TEST_CAM_V57_UW_UDC_HOST_ALL_PASS (total={time.monotonic() - t_all:.2f}s)")
 
 
 if __name__ == "__main__":

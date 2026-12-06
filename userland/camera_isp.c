@@ -6193,6 +6193,456 @@ isp_udc_r4g4b4_to_nv12_masked(const float *net_12ch, uint8_t *y, size_t y_stride
 	return true;
 }
 
+/* ---- Wave 8: Reusable UDC Tiled Feathered-Blend Engine (Stage B RAW & depurple_544) ---------------- */
+
+static bool
+udc_plan_axis_tiles(uint32_t img_len, uint32_t tile_len, uint32_t min_overlap,
+    uint32_t *out_n, uint32_t out_pos[ISP_UDC_TILE_MAX_DIM])
+{
+	if (img_len == 0u || tile_len < 4u || min_overlap >= tile_len) {
+		return false;
+	}
+	if (img_len <= tile_len) {
+		*out_n = 1u;
+		out_pos[0] = 0u;
+		return true;
+	}
+	uint32_t max_step = tile_len - min_overlap;
+	uint32_t rem = img_len - tile_len;
+	uint32_t n = 1u + (rem + max_step - 1u) / max_step;
+	if (n < 2u || n > ISP_UDC_TILE_MAX_DIM) {
+		return false;
+	}
+	*out_n = n;
+	for (uint32_t i = 0u; i < n; i++) {
+		out_pos[i] = (i * rem) / (n - 1u);
+	}
+	out_pos[0] = 0u;
+	out_pos[n - 1u] = rem;
+	return true;
+}
+
+bool
+isp_udc_plan_tile_grid(uint32_t img_w, uint32_t img_h, uint32_t tile_w, uint32_t tile_h,
+    uint32_t min_overlap, struct isp_udc_tile_grid *out)
+{
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if (!udc_plan_axis_tiles(img_w, tile_w, min_overlap, &out->nx, out->xs) ||
+	    !udc_plan_axis_tiles(img_h, tile_h, min_overlap, &out->ny, out->ys)) {
+		return false;
+	}
+	out->img_w = img_w;
+	out->img_h = img_h;
+	out->tile_w = tile_w;
+	out->tile_h = tile_h;
+	out->min_overlap = min_overlap;
+	return true;
+}
+
+float
+isp_udc_sr_tile_ramp(int32_t coord, int32_t edge, int32_t half_w, bool active)
+{
+	/* Exact STOCK_UDC_MATH_SPEC.md §5.2 libyuv_udc.so::sr_tile_merge linear feather ramp */
+	if (!active || half_w <= 0) {
+		return 1.0f;
+	}
+	if (coord >= edge + half_w) {
+		return 1.0f;
+	}
+	if (coord <= edge - half_w) {
+		return 0.0f;
+	}
+	return (float)(coord - edge + half_w) / (float)(2 * half_w);
+}
+
+static void
+udc_compute_tile_1d_weights(uint32_t idx, uint32_t count, const uint32_t *starts,
+    uint32_t tile_len, float *w_out)
+{
+	int32_t start = (int32_t)starts[idx];
+	bool has_left = (idx > 0u);
+	bool has_right = (idx + 1u < count);
+	int32_t mid_l = 0, hw_l = 0;
+	int32_t mid_r = 0, hw_r = 0;
+
+	if (has_left) {
+		int32_t ov_end = (int32_t)starts[idx - 1u] + (int32_t)tile_len;
+		int32_t ov_len = ov_end - start;
+		if (ov_len < 2) ov_len = 2;
+		mid_l = start + ov_len / 2;
+		hw_l = ov_len / 2;
+	}
+	if (has_right) {
+		int32_t ov_start = (int32_t)starts[idx + 1u];
+		int32_t ov_len = (start + (int32_t)tile_len) - ov_start;
+		if (ov_len < 2) ov_len = 2;
+		mid_r = ov_start + ov_len / 2;
+		hw_r = ov_len / 2;
+	}
+
+	for (uint32_t t = 0u; t < tile_len; t++) {
+		int32_t g = start + (int32_t)t;
+		float wl = isp_udc_sr_tile_ramp(g, mid_l, hw_l, has_left);
+		float wr = has_right ? (1.0f - isp_udc_sr_tile_ramp(g, mid_r, hw_r, true)) : 1.0f;
+		float w = wl * wr;
+		/* Tiny positive epsilon prevents 0/0 if a single corner sits exactly on ramp=0 */
+		if (w < 1e-4f) w = 1e-4f;
+		w_out[t] = w;
+	}
+}
+
+static void
+udc_ov16a1q_vst_params(float iso, float *out_kr, float *out_q)
+{
+	/* Exact STOCK_UDC_MATH_SPEC.md §4.2 OV16A1Q camera_id=1 noise normalization constants */
+	const float eff_iso = udc_clampf(isfinite(iso) ? iso : 800.0f, 50.0f, 12800.0f);
+	const float a_iso = (eff_iso > 1550.0f) ? 1550.0f : eff_iso;
+	const float d_gain = eff_iso / a_iso;
+	const float k = (6.155880e-4f * a_iso + 6.329710e-3f) * d_gain;
+	const float s = (2.348675e-7f * a_iso * a_iso + 2.002198e-3f * a_iso + 0.1168303f) * d_gain * d_gain;
+	const float kr = k * 0.90f;
+	*out_kr = (kr > 1e-5f) ? kr : 1e-5f;
+	*out_q = s / ((*out_kr) * (*out_kr));
+}
+
+static inline float
+udc_ft_fwd(float x, float kr, float q)
+{
+	float a = (x > 0.0f ? x : 0.0f) / kr + q;
+	if (a < 0.0f) a = 0.0f;
+	return (sqrtf(a) + sqrtf(a + 1.0f)) * (256.0f / 959.0f);
+}
+
+static inline float
+udc_ft_inv(float z, float kr, float q)
+{
+	float t = z * (959.0f / 256.0f);
+	if (t <= 1e-4f) {
+		return 0.0f;
+	}
+	float d = t - (1.0f / t);
+	float x = kr * (0.25f * d * d - q);
+	return (x > 0.0f) ? x : 0.0f;
+}
+
+bool
+isp_udc_stageb_run_tiled_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
+    uint32_t bayer, uint32_t black_level, uint32_t white_level, float iso, bool use_vst,
+    bool is_residual, uint32_t tile_quads, uint32_t min_overlap, isp_udc_raw4_tile_fn tile_fn,
+    void *tile_ctx, struct isp_udc_tile_stats *stats_out)
+{
+	if (stats_out != NULL) {
+		memset(stats_out, 0, sizeof(*stats_out));
+	}
+	if (raw16 == NULL || tile_fn == NULL || width < 8u || height < 8u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u || white_level <= black_level + 8u ||
+	    tile_quads < 8u || tile_quads > 1024u) {
+		return false;
+	}
+
+	const uint32_t qw = width >> 1;
+	const uint32_t qh = height >> 1;
+	struct isp_udc_tile_grid grid;
+	if (!isp_udc_plan_tile_grid(qw, qh, tile_quads, tile_quads, min_overlap, &grid)) {
+		return false;
+	}
+
+	const size_t full_quads = (size_t)qw * (size_t)qh;
+	const size_t tile_elems = (size_t)tile_quads * (size_t)tile_quads * 4u;
+	float *full_in = (float *)malloc(full_quads * 4u * sizeof(float));
+	float *accum   = (float *)calloc(full_quads * 4u, sizeof(float));
+	float *wsum    = (float *)calloc(full_quads, sizeof(float));
+	float *t_in    = (float *)malloc(tile_elems * sizeof(float));
+	float *t_out   = (float *)malloc(tile_elems * sizeof(float));
+	float *wx      = (float *)malloc(tile_quads * sizeof(float));
+	float *wy      = (float *)malloc(tile_quads * sizeof(float));
+	if (!full_in || !accum || !wsum || !t_in || !t_out || !wx || !wy) {
+		free(full_in); free(accum); free(wsum); free(t_in); free(t_out); free(wx); free(wy);
+		return false;
+	}
+
+	/* 1. Canonical #945 Bayer -> RGGB [R,Gr,Gb,B] reorder + optional OV16A1Q FT 256/959 VST */
+	bool ok = isp_udc_bayer_to_rggb4_f32(raw16, width, height, bayer, black_level, white_level,
+	    !use_vst, full_in);
+	float kr = 1.0f, q_vst = 0.0f;
+	const float bl = (float)black_level;
+	const float span = (float)(white_level - black_level);
+	if (ok && use_vst) {
+		udc_ov16a1q_vst_params(iso, &kr, &q_vst);
+		for (size_t i = 0u; i < full_quads * 4u; i++) {
+			float x = full_in[i] - bl;
+			if (x < 0.0f) x = 0.0f;
+			else if (x > span) x = span;
+			full_in[i] = udc_ft_fwd(x, kr, q_vst);
+		}
+	}
+
+	/* 2. Run overlapping tiles & blend seamlessly via §5.2 sr_tile_merge separable feather weights */
+	uint32_t tiles_run = 0u;
+	for (uint32_t ty = 0u; ok && ty < grid.ny; ty++) {
+		udc_compute_tile_1d_weights(ty, grid.ny, grid.ys, tile_quads, wy);
+		uint32_t y0 = grid.ys[ty];
+		for (uint32_t tx = 0u; ok && tx < grid.nx; tx++) {
+			udc_compute_tile_1d_weights(tx, grid.nx, grid.xs, tile_quads, wx);
+			uint32_t x0 = grid.xs[tx];
+
+			for (uint32_t ly = 0u; ly < tile_quads; ly++) {
+				uint32_t gy = y0 + ly;
+				if (gy >= qh) gy = qh - 1u;
+				const float *srow = full_in + ((size_t)gy * qw) * 4u;
+				float *drow = t_in + ((size_t)ly * tile_quads) * 4u;
+				for (uint32_t lx = 0u; lx < tile_quads; lx++) {
+					uint32_t gx = x0 + lx;
+					if (gx >= qw) gx = qw - 1u;
+					const float *sp = srow + (size_t)gx * 4u;
+					float *dp = drow + (size_t)lx * 4u;
+					dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+				}
+			}
+
+			if (tile_fn(tile_ctx, t_in, t_out, tile_quads, tile_quads) != 0) {
+				ok = false;
+				break;
+			}
+			tiles_run++;
+
+			for (uint32_t ly = 0u; ly < tile_quads; ly++) {
+				uint32_t gy = y0 + ly;
+				if (gy >= qh) break;
+				float wyv = wy[ly];
+				float *arow = accum + ((size_t)gy * qw) * 4u;
+				float *wrow = wsum + (size_t)gy * qw;
+				const float *inrow = t_in + ((size_t)ly * tile_quads) * 4u;
+				const float *outrow = t_out + ((size_t)ly * tile_quads) * 4u;
+				for (uint32_t lx = 0u; lx < tile_quads; lx++) {
+					uint32_t gx = x0 + lx;
+					if (gx >= qw) break;
+					float w = wx[lx] * wyv;
+					size_t li = (size_t)lx * 4u;
+					size_t gi = (size_t)gx * 4u;
+					for (int c = 0; c < 4; c++) {
+						float val = is_residual ? (inrow[li + c] + outrow[li + c]) : outrow[li + c];
+						arow[gi + c] += val * w;
+					}
+					wrow[gx] += w;
+				}
+			}
+		}
+	}
+
+	/* 3. Normalize, inverse FT VST, measure seam smoothness & scatter back to native Bayer CFA */
+	if (ok) {
+		for (size_t q = 0u; q < full_quads; q++) {
+			float inv_w = (wsum[q] > 1e-8f) ? (1.0f / wsum[q]) : 1.0f;
+			for (int c = 0; c < 4; c++) {
+				float v = accum[q * 4u + c] * inv_w;
+				if (use_vst) {
+					v = bl + udc_ft_inv(v, kr, q_vst);
+				}
+				accum[q * 4u + c] = v;
+			}
+		}
+
+		float max_seam = 0.0f;
+		for (uint32_t tx = 1u; tx < grid.nx; tx++) {
+			uint32_t mid_x = (grid.xs[tx] + grid.xs[tx - 1u] + tile_quads) / 2u;
+			if (mid_x >= 1u && mid_x + 1u < qw) {
+				for (uint32_t gy = 2u; gy + 2u < qh; gy++) {
+					float lv = accum[((size_t)gy * qw + (mid_x - 1u)) * 4u + 1u];
+					float mv = accum[((size_t)gy * qw + mid_x) * 4u + 1u];
+					float rv = accum[((size_t)gy * qw + (mid_x + 1u)) * 4u + 1u];
+					float d = fabsf(mv - 0.5f * (lv + rv));
+					if (d > max_seam) max_seam = d;
+				}
+			}
+		}
+
+		ok = isp_udc_rggb4_to_bayer_f32(accum, width, height, bayer, black_level, white_level,
+		    !use_vst, raw16);
+		if (ok && stats_out != NULL) {
+			stats_out->nx = grid.nx;
+			stats_out->ny = grid.ny;
+			stats_out->tiles_run = tiles_run;
+			stats_out->max_seam_delta = max_seam;
+		}
+	}
+
+	free(full_in); free(accum); free(wsum); free(t_in); free(t_out); free(wx); free(wy);
+	return ok;
+}
+
+bool
+isp_udc_stageb_run_tiled_raw10(uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t bayer, uint32_t black_level, uint32_t white_level, float iso,
+    bool use_vst, bool is_residual, uint32_t tile_quads, uint32_t min_overlap,
+    isp_udc_raw4_tile_fn tile_fn, void *tile_ctx, struct isp_udc_tile_stats *stats_out)
+{
+	if (raw10 == NULL || tile_fn == NULL || width < 8u || height < 8u ||
+	    (width & 3u) != 0u || (height & 1u) != 0u || stride < (width * 5u) / 4u) {
+		return false;
+	}
+	uint16_t *u16 = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
+	if (u16 == NULL) {
+		return false;
+	}
+	for (uint32_t y = 0u; y < height; y++) {
+		const uint8_t *src = raw10 + (size_t)y * stride;
+		uint16_t *dst = u16 + (size_t)y * width;
+		for (uint32_t x = 0u; x < width; x += 4u) {
+			const uint8_t *q = src + (x >> 2) * 5u;
+			uint8_t lsb = q[4];
+			dst[x + 0u] = (uint16_t)(((uint32_t)q[0] << 2) | ((lsb >> 0) & 3u));
+			dst[x + 1u] = (uint16_t)(((uint32_t)q[1] << 2) | ((lsb >> 2) & 3u));
+			dst[x + 2u] = (uint16_t)(((uint32_t)q[2] << 2) | ((lsb >> 4) & 3u));
+			dst[x + 3u] = (uint16_t)(((uint32_t)q[3] << 2) | ((lsb >> 6) & 3u));
+		}
+	}
+	bool ok = isp_udc_stageb_run_tiled_raw16(u16, width, height, bayer, black_level, white_level,
+	    iso, use_vst, is_residual, tile_quads, min_overlap, tile_fn, tile_ctx, stats_out);
+	if (ok) {
+		for (uint32_t y = 0u; y < height; y++) {
+			const uint16_t *src = u16 + (size_t)y * width;
+			uint8_t *dst = raw10 + (size_t)y * stride;
+			for (uint32_t x = 0u; x < width; x += 4u) {
+				uint16_t p0 = src[x + 0u] & 0x3ffu;
+				uint16_t p1 = src[x + 1u] & 0x3ffu;
+				uint16_t p2 = src[x + 2u] & 0x3ffu;
+				uint16_t p3 = src[x + 3u] & 0x3ffu;
+				uint8_t *q = dst + (x >> 2) * 5u;
+				q[0] = (uint8_t)(p0 >> 2);
+				q[1] = (uint8_t)(p1 >> 2);
+				q[2] = (uint8_t)(p2 >> 2);
+				q[3] = (uint8_t)(p3 >> 2);
+				q[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
+			}
+		}
+	}
+	free(u16);
+	return ok;
+}
+
+bool
+isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, bool use_magenta_mask, float strength,
+    uint32_t tile_quads, uint32_t min_overlap, isp_udc_r4g4b4_tile_fn tile_fn, void *tile_ctx,
+    struct isp_udc_tile_stats *stats_out)
+{
+	if (stats_out != NULL) {
+		memset(stats_out, 0, sizeof(*stats_out));
+	}
+	if (y == NULL || uv == NULL || tile_fn == NULL || width < 8u || height < 8u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u || y_stride < width || uv_stride < width ||
+	    tile_quads < 8u || tile_quads > 1024u) {
+		return false;
+	}
+
+	const uint32_t qw = width >> 1;
+	const uint32_t qh = height >> 1;
+	struct isp_udc_tile_grid grid;
+	if (!isp_udc_plan_tile_grid(qw, qh, tile_quads, tile_quads, min_overlap, &grid)) {
+		return false;
+	}
+
+	const size_t full_quads = (size_t)qw * (size_t)qh;
+	const size_t tile_elems = (size_t)tile_quads * (size_t)tile_quads * 12u;
+	float *full_in = (float *)malloc(full_quads * 12u * sizeof(float));
+	float *accum   = (float *)calloc(full_quads * 12u, sizeof(float));
+	float *wsum    = (float *)calloc(full_quads, sizeof(float));
+	float *t_in    = (float *)malloc(tile_elems * sizeof(float));
+	float *t_out   = (float *)malloc(tile_elems * sizeof(float));
+	float *wx      = (float *)malloc(tile_quads * sizeof(float));
+	float *wy      = (float *)malloc(tile_quads * sizeof(float));
+	if (!full_in || !accum || !wsum || !t_in || !t_out || !wx || !wy) {
+		free(full_in); free(accum); free(wsum); free(t_in); free(t_out); free(wx); free(wy);
+		return false;
+	}
+
+	bool ok = isp_udc_nv12_to_r4g4b4_f32(y, y_stride, uv, uv_stride, width, height, full_in);
+	uint32_t tiles_run = 0u;
+	for (uint32_t ty = 0u; ok && ty < grid.ny; ty++) {
+		udc_compute_tile_1d_weights(ty, grid.ny, grid.ys, tile_quads, wy);
+		uint32_t y0 = grid.ys[ty];
+		for (uint32_t tx = 0u; ok && tx < grid.nx; tx++) {
+			udc_compute_tile_1d_weights(tx, grid.nx, grid.xs, tile_quads, wx);
+			uint32_t x0 = grid.xs[tx];
+
+			for (uint32_t ly = 0u; ly < tile_quads; ly++) {
+				uint32_t gy = y0 + ly;
+				if (gy >= qh) gy = qh - 1u;
+				const float *srow = full_in + ((size_t)gy * qw) * 12u;
+				float *drow = t_in + ((size_t)ly * tile_quads) * 12u;
+				for (uint32_t lx = 0u; lx < tile_quads; lx++) {
+					uint32_t gx = x0 + lx;
+					if (gx >= qw) gx = qw - 1u;
+					memcpy(drow + (size_t)lx * 12u, srow + (size_t)gx * 12u, 12u * sizeof(float));
+				}
+			}
+
+			if (tile_fn(tile_ctx, t_in, t_out, tile_quads, tile_quads) != 0) {
+				ok = false;
+				break;
+			}
+			tiles_run++;
+
+			for (uint32_t ly = 0u; ly < tile_quads; ly++) {
+				uint32_t gy = y0 + ly;
+				if (gy >= qh) break;
+				float wyv = wy[ly];
+				float *arow = accum + ((size_t)gy * qw) * 12u;
+				float *wrow = wsum + (size_t)gy * qw;
+				const float *outrow = t_out + ((size_t)ly * tile_quads) * 12u;
+				for (uint32_t lx = 0u; lx < tile_quads; lx++) {
+					uint32_t gx = x0 + lx;
+					if (gx >= qw) break;
+					float w = wx[lx] * wyv;
+					size_t li = (size_t)lx * 12u;
+					size_t gi = (size_t)gx * 12u;
+					for (int c = 0; c < 12; c++) {
+						arow[gi + c] += outrow[li + c] * w;
+					}
+					wrow[gx] += w;
+				}
+			}
+		}
+	}
+
+	if (ok) {
+		for (size_t q = 0u; q < full_quads; q++) {
+			float inv_w = (wsum[q] > 1e-8f) ? (1.0f / wsum[q]) : 1.0f;
+			for (int c = 0; c < 12; c++) {
+				accum[q * 12u + c] *= inv_w;
+			}
+		}
+		float max_seam = 0.0f;
+		for (uint32_t tx = 1u; tx < grid.nx; tx++) {
+			uint32_t mid_x = (grid.xs[tx] + grid.xs[tx - 1u] + tile_quads) / 2u;
+			if (mid_x >= 1u && mid_x + 1u < qw) {
+				for (uint32_t gy = 2u; gy + 2u < qh; gy++) {
+					float lv = accum[((size_t)gy * qw + (mid_x - 1u)) * 12u + 4u];
+					float mv = accum[((size_t)gy * qw + mid_x) * 12u + 4u];
+					float rv = accum[((size_t)gy * qw + (mid_x + 1u)) * 12u + 4u];
+					float d = fabsf(mv - 0.5f * (lv + rv)) * 255.0f;
+					if (d > max_seam) max_seam = d;
+				}
+			}
+		}
+		ok = isp_udc_r4g4b4_to_nv12_masked(accum, y, y_stride, uv, uv_stride, width, height,
+		    video_range, use_magenta_mask, strength);
+		if (ok && stats_out != NULL) {
+			stats_out->nx = grid.nx;
+			stats_out->ny = grid.ny;
+			stats_out->tiles_run = tiles_run;
+			stats_out->max_seam_delta = max_seam;
+		}
+	}
+
+	free(full_in); free(accum); free(wsum); free(t_in); free(t_out); free(wx); free(wy);
+	return ok;
+}
+
 /* ---- Phase V3 Pillar 1: True 10-bit P010 HDR10/HLG/BT.2020 ISP & P010 Downscaler -------------------- */
 
 /* ITU-R BT.2087 exact linear Rec.709 -> Rec.2020 gamut matrix (rows sum to 1.000000) */

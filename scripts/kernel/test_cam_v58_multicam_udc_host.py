@@ -24,6 +24,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
@@ -760,10 +761,429 @@ test_udc_945_bayer_rggb_and_r4g4b4_masked_fusion(void)
 	free(y0); free(uv0); free(y); free(uv); free(t12);
 }
 
+/* ---- 3G: Wave 8 Reusable UDC Tiled Feathered-Blend Engine (Stage B RAW & depurple_544) ---- */
+static int
+mock_raw4_identity_cb(void *ctx, const float *in_rggb4, float *out_rggb4, uint32_t tw, uint32_t th)
+{
+	(void)ctx;
+	memcpy(out_rggb4, in_rggb4, (size_t)tw * th * 4u * sizeof(float));
+	return 0;
+}
+
+static int
+mock_raw4_zero_res_cb(void *ctx, const float *in_rggb4, float *out_rggb4, uint32_t tw, uint32_t th)
+{
+	(void)ctx; (void)in_rggb4;
+	memset(out_rggb4, 0, (size_t)tw * th * 4u * sizeof(float));
+	return 0;
+}
+
+static int
+mock_raw4_fail_cb(void *ctx, const float *in_rggb4, float *out_rggb4, uint32_t tw, uint32_t th)
+{
+	(void)ctx; (void)in_rggb4; (void)out_rggb4; (void)tw; (void)th;
+	return -5;
+}
+
+static int
+mock_raw4_box3_res_cb(void *ctx, const float *in_rggb4, float *out_rggb4, uint32_t tw, uint32_t th)
+{
+	(void)ctx;
+	for (uint32_t y = 0u; y < th; y++) {
+		for (uint32_t x = 0u; x < tw; x++) {
+			for (uint32_t c = 0u; c < 4u; c++) {
+				float sum = 0.0f;
+				int cnt = 0;
+				for (int dy = -1; dy <= 1; dy++) {
+					int sy = (int)y + dy;
+					if (sy < 0 || sy >= (int)th) continue;
+					for (int dx = -1; dx <= 1; dx++) {
+						int sx = (int)x + dx;
+						if (sx < 0 || sx >= (int)tw) continue;
+						sum += in_rggb4[((size_t)sy * tw + (size_t)sx) * 4u + c];
+						cnt++;
+					}
+				}
+				size_t idx = ((size_t)y * tw + (size_t)x) * 4u + c;
+				out_rggb4[idx] = (sum / (float)cnt) - in_rggb4[idx];
+			}
+		}
+	}
+	return 0;
+}
+
+static int
+mock_depurple_12ch_cb(void *ctx, const float *in_12ch, float *out_12ch, uint32_t tw, uint32_t th)
+{
+	(void)ctx;
+	for (size_t q = 0u; q < (size_t)tw * th; q++) {
+		const float *s = in_12ch + q * 12u;
+		float *d = out_12ch + q * 12u;
+		/* Neutralize magenta excess cleanly while intentionally softening non-magenta to 0.45
+		 * to prove the highlight-magenta mask keeps sharp edges & warm skin 0 LSB untouched! */
+		for (int k = 0; k < 4; k++) {
+			float r = s[0 + k], g = s[4 + k], b = s[8 + k];
+			float yv = 0.299f * r + 0.587f * g + 0.114f * b;
+			if (yv > 0.55f && (0.5f * (r + b) - g) > 0.05f && r > g && b > g) {
+				d[0 + k] = yv;
+				d[4 + k] = yv;
+				d[8 + k] = yv;
+			} else {
+				d[0 + k] = 0.45f;
+				d[4 + k] = 0.45f;
+				d[8 + k] = 0.45f;
+			}
+		}
+	}
+	return 0;
+}
+
+static uint32_t w8_rng = 0x8750c201u;
+static float
+w8_gauss(void)
+{
+	float s = 0.0f;
+	for (int i = 0; i < 6; i++) {
+		w8_rng = w8_rng * 1664525u + 1013904223u;
+		s += (float)(w8_rng >> 8) * (1.0f / 16777216.0f);
+	}
+	return (s - 3.0f) * 1.41421356f;
+}
+
+static void
+test_udc_tiled_stageb_and_depurple_feathered_merge(void)
+{
+	/* 1. Exact Stock OV16A1Q (2304x1728 => 1152x864 quads) grid planning & sr_tile_merge ramp */
+	struct isp_udc_tile_grid g608, g528, g272;
+	assert(isp_udc_plan_tile_grid(1152u, 864u, 608u, 608u, 64u, &g608));
+	assert(g608.nx == 2u && g608.ny == 2u && g608.xs[0] == 0u && g608.xs[1] == 544u &&
+	       g608.ys[0] == 0u && g608.ys[1] == 256u);
+	assert(isp_udc_plan_tile_grid(1152u, 864u, 528u, 528u, 64u, &g528));
+	assert(g528.nx == 3u && g528.ny == 2u && g528.xs[0] == 0u && g528.xs[1] == 312u &&
+	       g528.xs[2] == 624u && g528.ys[0] == 0u && g528.ys[1] == 336u);
+	assert(isp_udc_plan_tile_grid(1152u, 864u, 272u, 272u, 32u, &g272));
+	assert(g272.nx == 5u && g272.ny == 4u && g272.xs[0] == 0u && g272.xs[4] == 880u &&
+	       g272.ys[0] == 0u && g272.ys[3] == 592u);
+	assert(fabsf(isp_udc_sr_tile_ramp(100, 100, 16, true) - 0.5f) < 1e-5f);
+	assert(fabsf(isp_udc_sr_tile_ramp(84,  100, 16, true) - 0.0f) < 1e-5f);
+	assert(fabsf(isp_udc_sr_tile_ramp(116, 100, 16, true) - 1.0f) < 1e-5f);
+
+	/* 2. Multi-tile Stage B RAW16 (2x2 overlapping 64x64 tiles on 200x160 => 100x80 quads):
+	 *    Verify 0-DN bit-exact identity round-trip across ALL 4 Bayer patterns (direct + FT VST) */
+	const uint32_t RW = 200u, RH = 160u;
+	uint16_t *r0 = calloc((size_t)RW * RH, sizeof(uint16_t));
+	uint16_t *r1 = calloc((size_t)RW * RH, sizeof(uint16_t));
+	assert(r0 && r1);
+	for (uint32_t y = 0u; y < RH; y++) {
+		for (uint32_t x = 0u; x < RW; x++) {
+			int ph = ((y & 1u) << 1) | (x & 1u);
+			uint16_t base = (ph == 0) ? 280u : ((ph == 1) ? 190u : ((ph == 2) ? 540u : 295u));
+			r0[(size_t)y * RW + x] = (uint16_t)(base + ((x + y) & 31u));
+		}
+	}
+	for (uint32_t b = 0u; b < 4u; b++) {
+		struct isp_udc_tile_stats st;
+		memcpy(r1, r0, (size_t)RW * RH * sizeof(uint16_t));
+		assert(isp_udc_stageb_run_tiled_raw16(r1, RW, RH, b, 64u, 1023u, 1550.0f, false, false,
+		    64u, 16u, mock_raw4_identity_cb, NULL, &st));
+		assert(st.nx == 2u && st.ny == 2u && st.tiles_run == 4u);
+		assert(memcmp(r0, r1, (size_t)RW * RH * sizeof(uint16_t)) == 0);
+
+		/* Also FT 256/959 VST + residual=0 identity */
+		memcpy(r1, r0, (size_t)RW * RH * sizeof(uint16_t));
+		assert(isp_udc_stageb_run_tiled_raw16(r1, RW, RH, b, 64u, 1023u, 1550.0f, true, true,
+		    64u, 16u, mock_raw4_zero_res_cb, NULL, &st));
+		assert(memcmp(r0, r1, (size_t)RW * RH * sizeof(uint16_t)) == 0);
+	}
+
+	/* Fail-closed atomicity: callback error leaves input untouched with 0 leaks */
+	memcpy(r1, r0, (size_t)RW * RH * sizeof(uint16_t));
+	assert(!isp_udc_stageb_run_tiled_raw16(r1, RW, RH, 2u, 64u, 1023u, 1550.0f, true, true,
+	    64u, 16u, mock_raw4_fail_cb, NULL, NULL));
+	assert(memcmp(r0, r1, (size_t)RW * RH * sizeof(uint16_t)) == 0);
+
+	/* 3. Noisy OV16A1Q GBRG (bayer=2) ISO=1550 FT 256/959 VST 2x2 feathered denoise + RAW10 wrapper */
+	double mse_before = 0.0, mse_after = 0.0;
+	for (uint32_t y = 0u; y < RH; y++) {
+		for (uint32_t x = 0u; x < RW; x++) {
+			int ph = ((y & 1u) << 1) | (x & 1u);
+			/* GBRG: (0,0)=Gb=320, (0,1)=B=200, (1,0)=R=520, (1,1)=Gr=320 */
+			float clean = (ph == 1) ? 200.0f : ((ph == 2) ? 520.0f : 320.0f);
+			float noisy = clean + w8_gauss() * 14.0f;
+			if (noisy < 64.0f) noisy = 64.0f; else if (noisy > 1023.0f) noisy = 1023.0f;
+			r0[(size_t)y * RW + x] = (uint16_t)clean;
+			r1[(size_t)y * RW + x] = (uint16_t)(noisy + 0.5f);
+			double d = (double)r1[(size_t)y * RW + x] - (double)clean;
+			mse_before += d * d;
+		}
+	}
+	const uint32_t RSTR = (RW * 5u) / 4u;
+	uint8_t *raw10 = calloc(RH, RSTR);
+	assert(raw10);
+	for (uint32_t y = 0u; y < RH; y++) {
+		for (uint32_t x = 0u; x < RW; x += 4u) {
+			uint16_t p0 = r1[(size_t)y * RW + x + 0u], p1 = r1[(size_t)y * RW + x + 1u];
+			uint16_t p2 = r1[(size_t)y * RW + x + 2u], p3 = r1[(size_t)y * RW + x + 3u];
+			uint8_t *q = raw10 + (size_t)y * RSTR + (x >> 2) * 5u;
+			q[0] = (uint8_t)(p0 >> 2); q[1] = (uint8_t)(p1 >> 2);
+			q[2] = (uint8_t)(p2 >> 2); q[3] = (uint8_t)(p3 >> 2);
+			q[4] = (uint8_t)((p0 & 3u) | ((p1 & 3u) << 2) | ((p2 & 3u) << 4) | ((p3 & 3u) << 6));
+		}
+	}
+	struct isp_udc_tile_stats st_sb;
+	assert(isp_udc_stageb_run_tiled_raw10(raw10, RW, RH, RSTR, 2u, 64u, 1023u, 1550.0f, true, true,
+	    64u, 16u, mock_raw4_box3_res_cb, NULL, &st_sb));
+	double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+	int ccnt = 0;
+	for (uint32_t y = 4u; y + 4u < RH; y++) {
+		for (uint32_t x = 4u; x + 4u < RW; x++) {
+			const uint8_t *q = raw10 + (size_t)y * RSTR + (x >> 2) * 5u;
+			uint16_t v = (uint16_t)(((uint32_t)q[x & 3u] << 2) | ((q[4] >> ((x & 3u) * 2u)) & 3u));
+			double d = (double)v - (double)r0[(size_t)y * RW + x];
+			mse_after += d * d;
+			int ph = ((y & 1u) << 1) | (x & 1u);
+			if (ph == 2) { sum_r += v; ccnt++; }
+			else if (ph == 0) sum_g += v;
+			else if (ph == 1) sum_b += v;
+		}
+	}
+	mse_before /= (double)(RW * RH);
+	mse_after  /= (double)((RW - 8u) * (RH - 8u));
+	double snr_gain = 10.0 * log10(mse_before / fmax(mse_after, 1e-6));
+	sum_r /= ccnt; sum_g /= ccnt; sum_b /= ccnt;
+	assert(snr_gain >= 6.5 && st_sb.tiles_run == 4u && st_sb.max_seam_delta < 12.0f);
+	assert(fabs(sum_r - 520.0) < 3.0 && fabs(sum_g - 320.0) < 3.0 && fabs(sum_b - 200.0) < 3.0);
+
+	/* 4. Multi-tile depurple_544 NV12 (2x2 overlapping 64x64 quad tiles on 200x160 padded NV12)
+	 *    with backlit magenta band straddling the tile seam (c=80..120), sharp 1px checker (c<56),
+	 *    and warm human skin (c>=136)! */
+	const size_t YS = RW + 16u, UVS = RW + 16u;
+	uint8_t *y0 = calloc(RH, YS), *uv0 = calloc(RH / 2u, UVS);
+	uint8_t *yy = calloc(RH, YS), *uvv = calloc(RH / 2u, UVS);
+	assert(y0 && uv0 && yy && uvv);
+	for (uint32_t r = 0u; r < RH; r++) {
+		for (uint32_t c = 0u; c < RW; c++) {
+			if (c < 56u) y0[(size_t)r * YS + c] = ((r ^ c) & 1u) ? 212u : 38u;
+			else if (c < 136u) y0[(size_t)r * YS + c] = 192u; /* Straddles tile seam @ qx=50 (c=100)! */
+			else y0[(size_t)r * YS + c] = 166u;               /* Warm human skin */
+		}
+	}
+	for (uint32_t ur = 0u; ur < RH / 2u; ur++) {
+		for (uint32_t uc = 0u; uc < RW; uc += 2u) {
+			if (uc < 56u) { uv0[(size_t)ur * UVS + uc] = 128u; uv0[(size_t)ur * UVS + uc + 1u] = 128u; }
+			else if (uc < 136u) { uv0[(size_t)ur * UVS + uc] = 174u; uv0[(size_t)ur * UVS + uc + 1u] = 170u; }
+			else { uv0[(size_t)ur * UVS + uc] = 108u; uv0[(size_t)ur * UVS + uc + 1u] = 154u; }
+		}
+	}
+	memcpy(yy, y0, (size_t)RH * YS);
+	memcpy(uvv, uv0, (size_t)(RH / 2u) * UVS);
+
+	struct isp_udc_tile_stats st_dp;
+	assert(isp_udc_depurple_run_tiled_nv12(yy, YS, uvv, UVS, RW, RH, false, true, 1.0f,
+	    64u, 16u, mock_depurple_12ch_cb, NULL, &st_dp));
+	int sharp_err = 0, skin_err = 0;
+	for (uint32_t r = 0u; r < RH; r++) {
+		for (uint32_t c = 0u; c < 56u; c++) {
+			int e = abs((int)yy[(size_t)r * YS + c] - (int)y0[(size_t)r * YS + c]);
+			if (e > sharp_err) sharp_err = e;
+		}
+	}
+	for (uint32_t ur = 0u; ur < RH / 2u; ur++) {
+		for (uint32_t uc = 136u; uc < RW; uc++) {
+			int e = abs((int)uvv[(size_t)ur * UVS + uc] - (int)uv0[(size_t)ur * UVS + uc]);
+			if (e > skin_err) skin_err = e;
+		}
+	}
+	double m_before = hypot(174.0 - 128.0, 170.0 - 128.0);
+	double m_seam   = hypot((double)uvv[(size_t)40u * UVS + 100u] - 128.0,
+	                        (double)uvv[(size_t)40u * UVS + 101u] - 128.0);
+	double m_cut = (1.0 - m_seam / m_before) * 100.0;
+
+	/* Also verify small-frame single-tile padded path (img < tile_quads) */
+	struct isp_udc_tile_stats st_small;
+	assert(isp_udc_depurple_run_tiled_nv12(yy, YS, uvv, UVS, 64u, 48u, false, true, 1.0f,
+	    272u, 32u, mock_depurple_12ch_cb, NULL, &st_small));
+	assert(st_small.nx == 1u && st_small.ny == 1u && st_small.tiles_run == 1u);
+
+	printf("  [3G] Tiled UDC Stage B RAW (2x2 FT VST +%.2fdB, R/G/B=%.1f/%.1f/%.1f, 0-DN id) & depurple_544 (seam_cut=-%.1f%%, seam=%.2f, edge=%d/skin=%d LSB) PASS\n",
+	    snr_gain, sum_r, sum_g, sum_b, m_cut, st_dp.max_seam_delta, sharp_err, skin_err);
+	assert(st_dp.nx == 2u && st_dp.ny == 2u && st_dp.tiles_run == 4u && st_dp.max_seam_delta < 1.0f);
+	assert(sharp_err == 0 && skin_err == 0 && m_cut >= 92.0);
+
+	free(r0); free(r1); free(raw10); free(y0); free(uv0); free(yy); free(uvv);
+}
+
+/* ---- 3H: 10,000-Frame Deterministic 4-Cam AE/AWB + Zoom + UDC Lifecycle Fuzz (ASan+LSan+UBSan) ---- */
+static uint32_t
+fuzz_xorshift32(uint32_t *s)
+{
+	uint32_t x = *s;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	*s = x;
+	return x;
+}
+
+static float
+fuzz_u01(uint32_t *s)
+{
+	return (float)(fuzz_xorshift32(s) >> 8) * (1.0f / 16777216.0f);
+}
+
+static void
+test_10k_frame_multicam_udc_lifecycle_fuzz(void)
+{
+	uint32_t rng = 0x58f00d11u;
+	struct cam_zoom_ctrl zc;
+	struct cam_zoom_decision d;
+	cam_zoom_ctrl_init(&zc, 1u);
+
+	const uint32_t sensors[4] = { 0u, 1u, 2u, 3u };
+	uint64_t ts_ms = 1000ULL;
+	uint32_t pixel_passes = 0u;
+
+	/* Reusable padded scratch buffers for periodic pixel-level UDC fuzz under ASan+UBSan */
+	const uint32_t FW = 96u, FH = 64u;
+	const size_t FYS = FW + 24u, FUVS = FW + 24u;
+	uint8_t *fy = calloc(FH, FYS), *fuv = calloc(FH / 2u, FUVS);
+	uint16_t *fraw = calloc((size_t)FW * FH, sizeof(uint16_t));
+	assert(fy && fuv && fraw);
+
+	for (uint32_t frame = 0u; frame < 10000u; frame++) {
+		ts_ms += 16ULL + (fuzz_xorshift32(&rng) % 45u);
+		uint32_t s_src = sensors[fuzz_xorshift32(&rng) & 3u];
+		uint32_t s_dst = sensors[fuzz_xorshift32(&rng) & 3u];
+		bool src_isz = (s_src == 1u) && ((fuzz_xorshift32(&rng) & 3u) == 0u);
+		bool dst_isz = (s_dst == 1u) && ((fuzz_xorshift32(&rng) & 3u) == 0u);
+
+		/* 1. 4-sensor Planckian WB & EV ratio invariants across [1800K..11000K] + malformed inputs */
+		float cct = 1800.0f + fuzz_u01(&rng) * 9200.0f;
+		float wb_in[3] = {
+			0.8f + fuzz_u01(&rng) * 3.2f,
+			1.0f,
+			0.8f + fuzz_u01(&rng) * 3.2f,
+		};
+		float wb_out[3] = { 0.0f, 0.0f, 0.0f };
+		bool malformed = ((frame % 500u) == 7u);
+		if (malformed) {
+			/* Inject NaN / Inf / negative / zero edge values to prove total fail-safe bounds */
+			cct = ((frame / 500u) & 1u) ? NAN : -100.0f;
+			wb_in[0] = ((frame / 500u) & 2u) ? INFINITY : 0.0f;
+		}
+		if (cam_convert_wb_cross_sensor(s_src, s_dst, cct, wb_in, wb_out)) {
+			assert(isfinite(wb_out[0]) && isfinite(wb_out[1]) && isfinite(wb_out[2]));
+			assert(wb_out[0] >= 0.3f && wb_out[0] <= 12.0f);
+			assert(wb_out[1] >= 0.5f && wb_out[1] <= 2.0f);
+			assert(wb_out[2] >= 0.3f && wb_out[2] <= 12.0f);
+		} else {
+			assert(malformed);
+		}
+
+		float ev_r = cam_sensor_ev_ratio_ex(s_src, src_isz, s_dst, dst_isz);
+		assert(isfinite(ev_r) && ev_r >= 0.10f && ev_r <= 10.0f);
+
+		struct cam_warm_handoff_in hi;
+		struct cam_warm_handoff_out ho;
+		memset(&hi, 0, sizeof(hi));
+		hi.src_sensor = s_src;
+		hi.dst_sensor = s_dst;
+		hi.src_exp_ns = (uint64_t)(5000000ULL + (fuzz_xorshift32(&rng) % 25000000u));
+		hi.src_gain_x = 1.0f + fuzz_u01(&rng) * 12.0f;
+		hi.src_wb[0] = 0.9f + fuzz_u01(&rng) * 2.5f;
+		hi.src_wb[1] = 1.0f;
+		hi.src_wb[2] = 0.9f + fuzz_u01(&rng) * 2.5f;
+		hi.src_lux = 60.0f + fuzz_u01(&rng) * 420.0f;
+		hi.src_cct = 2000.0f + fuzz_u01(&rng) * 7000.0f;
+		hi.src_drc = 1.0f + fuzz_u01(&rng) * 1.2f;
+		assert(cam_warm_handoff_transfer(&hi, &ho));
+		assert(ho.dst_exp_ns > 0ULL && isfinite(ho.dst_gain_x) && ho.dst_gain_x >= 1.0f);
+		assert(isfinite(ho.dst_wb[0]) && isfinite(ho.dst_wb[2]));
+
+		/* 2. Continuous 0.5x <-> 1x <-> 2x ISZ <-> 10x zoom ramp & rapid-bounce fuzz */
+		float zoom_tgt;
+		uint32_t zkind = fuzz_xorshift32(&rng) % 6u;
+		if (zkind == 0u) zoom_tgt = 0.50f;
+		else if (zkind == 1u) zoom_tgt = 0.96f + fuzz_u01(&rng) * 0.12f;
+		else if (zkind == 2u) zoom_tgt = 1.92f + fuzz_u01(&rng) * 0.18f;
+		else if (zkind == 3u) zoom_tgt = 0.50f + fuzz_u01(&rng) * 9.50f;
+		else if (zkind == 4u) zoom_tgt = 1.00f;
+		else zoom_tgt = 2.00f;
+
+		float lux = 60.0f + fuzz_u01(&rng) * 420.0f;
+		float safe_wb[3] = {
+			0.9f + fuzz_u01(&rng) * 2.5f, 1.0f, 0.9f + fuzz_u01(&rng) * 2.5f,
+		};
+		float safe_cct = 2200.0f + fuzz_u01(&rng) * 6800.0f;
+		cam_zoom_ctrl_step_spectral(&zc, zoom_tgt, ts_ms, lux, safe_cct, safe_wb,
+		    0.8f + fuzz_u01(&rng) * 1.4f, &d);
+		assert(d.active_sensor == 1u || d.active_sensor == 3u);
+		assert(isfinite(d.smooth_ev_scale) && d.smooth_ev_scale >= 0.25f && d.smooth_ev_scale <= 4.0f);
+		assert(isfinite(d.smooth_wb[0]) && d.smooth_wb[0] >= 0.5f && d.smooth_wb[0] <= 6.5f);
+		assert(isfinite(d.smooth_wb[2]) && d.smooth_wb[2] >= 0.5f && d.smooth_wb[2] <= 6.5f);
+
+		/* 3. Periodic full pixel-level UDC rmMug/glare/defringe/RAW-CLAHE/tiled fuzz (50 frames) */
+		if ((frame % 200u) == 0u) {
+			bool video_range = ((pixel_passes & 1u) != 0u);
+			uint8_t ymin = video_range ? 16u : 0u;
+			uint8_t ymax = video_range ? 235u : 255u;
+			uint8_t cmin = video_range ? 16u : 0u;
+			uint8_t cmax = video_range ? 240u : 255u;
+			for (uint32_t r = 0u; r < FH; r++) {
+				for (uint32_t c = 0u; c < FW; c++) {
+					uint32_t rv = fuzz_xorshift32(&rng);
+					uint8_t yv = (uint8_t)(ymin + (rv % (uint32_t)(ymax - ymin + 1u)));
+					fy[(size_t)r * FYS + c] = yv;
+					fraw[(size_t)r * FW + c] = (uint16_t)(64u + (rv & 0x37fu));
+				}
+			}
+			for (uint32_t ur = 0u; ur < FH / 2u; ur++) {
+				for (uint32_t uc = 0u; uc < FW; uc++) {
+					fuv[(size_t)ur * FUVS + uc] = (uint8_t)(cmin + (fuzz_xorshift32(&rng) % (uint32_t)(cmax - cmin + 1u)));
+				}
+			}
+			isp_apply_udc_rmmug_nv12(fy, FYS, FW, FH, video_range, lux);
+			isp_apply_udc_glare_suppress_nv12(fy, FYS, fuv, FUVS, FW, FH, video_range,
+			    fuzz_u01(&rng), NULL);
+			isp_apply_udc_defringe_nv12(fy, FYS, fuv, FUVS, FW, FH, video_range,
+			    fuzz_u01(&rng));
+			if (video_range) {
+				for (uint32_t r = 0u; r < FH; r++) {
+					for (uint32_t c = 0u; c < FW; c++) {
+						assert(fy[(size_t)r * FYS + c] >= 16u && fy[(size_t)r * FYS + c] <= 235u);
+					}
+				}
+				for (uint32_t ur = 0u; ur < FH / 2u; ur++) {
+					for (uint32_t uc = 0u; uc < FW; uc++) {
+						assert(fuv[(size_t)ur * FUVS + uc] >= 16u && fuv[(size_t)ur * FUVS + uc] <= 240u);
+					}
+				}
+			}
+			/* Also fuzz global_contrast_raw16 & tiled Stage B / depurple every 10th pixel pass */
+			if ((pixel_passes % 10u) == 0u) {
+				uint32_t bayer = pixel_passes & 3u;
+				assert(isp_udc_global_contrast_raw16(fraw, FW, FH, bayer, 64u, 1023u,
+				    safe_wb, NULL, fuzz_u01(&rng), 0.0f, NULL));
+				assert(isp_udc_stageb_run_tiled_raw16(fraw, FW, FH, bayer, 64u, 1023u,
+				    200.0f + fuzz_u01(&rng) * 3000.0f, true, true, 32u, 8u,
+				    mock_raw4_zero_res_cb, NULL, NULL));
+				assert(isp_udc_depurple_run_tiled_nv12(fy, FYS, fuv, FUVS, FW, FH,
+				    video_range, true, fuzz_u01(&rng), 32u, 8u,
+				    mock_depurple_12ch_cb, NULL, NULL));
+			}
+			pixel_passes++;
+		}
+	}
+
+	free(fy); free(fuv); free(fraw);
+	printf("  [3H] 10,000-frame deterministic 4-cam AE/AWB/zoom + UDC lifecycle fuzz (%u pixel passes, 0 bounds/NaN/leak) PASS\n",
+	    pixel_passes);
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	printf("=== NX789J v58 Wave 7 MultiCam Continuity, Stock RAW CLAHE & #945 UDC Tensor Suite ===\n");
+	printf("=== NX789J v58 Wave 8 MultiCam Continuity, Stock RAW CLAHE, Tiled #945 UDC & 10k Fuzz Suite ===\n");
 	test_multicam_extrapolation_and_roundtrip();
 	test_multicam_stale_cct_guard();
 	test_multicam_4sensor_ev_and_warm_handoff();
@@ -774,10 +1194,56 @@ int main(void)
 	test_udc_rmmug_stock_spec();
 	test_udc_global_contrast_raw_and_wb_invariance();
 	test_udc_945_bayer_rggb_and_r4g4b4_masked_fusion();
+	test_udc_tiled_stageb_and_depurple_feathered_merge();
+	test_10k_frame_multicam_udc_lifecycle_fuzz();
 	printf("TEST_CAM_V58_MULTICAM_UDC_HOST_ALL_PASS\n");
 	return 0;
 }
 '''
+
+
+def eval_ab_udc_hook(repo: pathlib.Path, before_img: pathlib.Path, after_img: pathlib.Path,
+                     eval_iq_path: pathlib.Path | None = None) -> int:
+    """Live A/B calibration verification hook for real NX789J UDC captures via eval_iq.py --multicam.
+    Exits 0 on parity/improvement, 2 on objective regression (veil/purple/shadow cast)."""
+    eval_iq = eval_iq_path or (repo / "scripts/cam_eval/eval_iq.py")
+    assert eval_iq.is_file(), f"Missing eval_iq.py at {eval_iq}"
+    with tempfile.TemporaryDirectory(prefix="udc_ab_") as td:
+        tdp = pathlib.Path(td)
+        jb, ja = tdp / "before.json", tdp / "after.json"
+        for img, out_j in [(before_img, jb), (after_img, ja)]:
+            subprocess.run([
+                sys.executable, str(eval_iq), "--multicam",
+                "--lens", f"udc={img}", "--json-out", str(out_j),
+            ], check=False, capture_output=True, text=True)
+            assert out_j.is_file(), f"eval_iq.py did not emit {out_j}"
+        db = json.loads(jb.read_text("utf-8"))
+        da = json.loads(ja.read_text("utf-8"))
+        ub, ua = db.get("udc_health") or {}, da.get("udc_health") or {}
+        mb = (db.get("lenses") or [{}])[0].get("metrics", {})
+        ma = (da.get("lenses") or [{}])[0].get("metrics", {})
+        sc_b = float(ub.get("udc_score_10", db.get("multicam_score_10", 0.0)))
+        sc_a = float(ua.get("udc_score_10", da.get("multicam_score_10", 0.0)))
+        p5_b, p5_a = float(ub.get("p5", 0.0)), float(ua.get("p5", 0.0))
+        pu_b, pu_a = float(ub.get("purple_hi_excess", 0.0)), float(ua.get("purple_hi_excess", 0.0))
+        sh_b, sh_a = float(ub.get("shadow_cast_norm", 0.0)), float(ua.get("shadow_cast_norm", 0.0))
+        dr_b, dr_a = float(mb.get("dr_stops", 0.0)), float(ma.get("dr_stops", 0.0))
+        mtf_b, mtf_a = float(mb.get("mtf50_center", 0.0)), float(ma.get("mtf50_center", 0.0))
+        regressed = (p5_a > p5_b + 2.0) or (pu_a > pu_b + 0.015) or (sh_a > sh_b + 1.5) or (mtf_b > 0.05 and mtf_a < mtf_b * 0.85)
+        summary = {
+            "hook": "cam_v58_udc_ab",
+            "before": str(before_img),
+            "after": str(after_img),
+            "udc_score_10": [round(sc_b, 2), round(sc_a, 2)],
+            "p5": [round(p5_b, 2), round(p5_a, 2)],
+            "dr_stops": [round(dr_b, 2), round(dr_a, 2)],
+            "purple_hi_excess": [round(pu_b, 4), round(pu_a, 4)],
+            "shadow_cast_norm": [round(sh_b, 2), round(sh_a, 2)],
+            "mtf50_center": [round(mtf_b, 3), round(mtf_a, 3)],
+            "verdict": "REGRESSED" if regressed else "PASS",
+        }
+        print(json.dumps(summary, sort_keys=True))
+        return 2 if regressed else 0
 
 
 def run_static_gates(repo: pathlib.Path) -> None:
@@ -803,10 +1269,18 @@ def run_static_gates(repo: pathlib.Path) -> None:
     assert "isp_udc_global_contrast_raw16(" in isp_h
     assert "isp_udc_bayer_to_rggb4_f32(" in isp_h
     assert "isp_udc_r4g4b4_to_nv12_masked(" in isp_h
+    assert "isp_udc_plan_tile_grid(" in isp_h
+    assert "isp_udc_stageb_run_tiled_raw16(" in isp_h
+    assert "isp_udc_depurple_run_tiled_nv12(" in isp_h
     print(f"  [1] Static/LF/API gates PASS ({len(files)} files clean, CR=0)")
 
 
 def main() -> int:
+    if len(sys.argv) >= 4 and sys.argv[1] == "--eval-ab-udc":
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        eval_iq_arg = pathlib.Path(sys.argv[4]) if len(sys.argv) >= 5 else None
+        return eval_ab_udc_hook(repo, pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), eval_iq_arg)
+
     repo = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(__file__).resolve().parents[2]
     run_static_gates(repo)
 
@@ -842,7 +1316,7 @@ def main() -> int:
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True, env=env)
 
-    print("[ALL PASS] NX789J v58 Wave 7 MultiCam Continuity & Front UDC Host Suite (10/10 gates clean)")
+    print("[ALL PASS] NX789J v58 Wave 8 MultiCam Continuity, Tiled UDC & 10k Fuzz Suite (12/12 gates clean)")
     return 0
 
 

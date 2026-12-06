@@ -490,4 +490,57 @@ bool isp_udc_r4g4b4_to_nv12_masked(const float *net_12ch, uint8_t *y, size_t y_s
     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
     bool video_range, bool use_magenta_mask, float strength);
 
+/*
+ * Wave 8 reusable UDC tiled feathered-blend engine (STOCK_UDC_MATH_SPEC.md §4.2, §4.3, §5.1, §5.2):
+ *   - Unified overlapping tile grid planner + verbatim libyuv_udc.so::sr_tile_merge separable ramp
+ *   - Full-frame tiled Stage B RAW16/RAW10 driver (#945 GBRG->RGGB + OV16A1Q Freeman-Tukey VST)
+ *   - Full-frame tiled depurple_544 NV12 driver (R4|G4|B4 packing + highlight-magenta masked fusion)
+ */
+#define ISP_UDC_TILE_MAX_DIM 8u
+
+struct isp_udc_tile_grid {
+	uint32_t img_w;
+	uint32_t img_h;
+	uint32_t tile_w;
+	uint32_t tile_h;
+	uint32_t min_overlap;
+	uint32_t nx;
+	uint32_t ny;
+	uint32_t xs[ISP_UDC_TILE_MAX_DIM];
+	uint32_t ys[ISP_UDC_TILE_MAX_DIM];
+};
+
+struct isp_udc_tile_stats {
+	uint32_t nx;
+	uint32_t ny;
+	uint32_t tiles_run;
+	float max_seam_delta;
+};
+
+typedef int (*isp_udc_raw4_tile_fn)(void *ctx, const float *in_rggb4, float *out_rggb4,
+    uint32_t tile_w, uint32_t tile_h);
+
+typedef int (*isp_udc_r4g4b4_tile_fn)(void *ctx, const float *in_12ch, float *out_12ch,
+    uint32_t tile_qw, uint32_t tile_qh);
+
+bool isp_udc_plan_tile_grid(uint32_t img_w, uint32_t img_h, uint32_t tile_w, uint32_t tile_h,
+    uint32_t min_overlap, struct isp_udc_tile_grid *out);
+
+float isp_udc_sr_tile_ramp(int32_t coord, int32_t edge, int32_t half_w, bool active);
+
+bool isp_udc_stageb_run_tiled_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
+    uint32_t bayer, uint32_t black_level, uint32_t white_level, float iso, bool use_vst,
+    bool is_residual, uint32_t tile_quads, uint32_t min_overlap, isp_udc_raw4_tile_fn tile_fn,
+    void *tile_ctx, struct isp_udc_tile_stats *stats_out);
+
+bool isp_udc_stageb_run_tiled_raw10(uint8_t *raw10, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t bayer, uint32_t black_level, uint32_t white_level, float iso,
+    bool use_vst, bool is_residual, uint32_t tile_quads, uint32_t min_overlap,
+    isp_udc_raw4_tile_fn tile_fn, void *tile_ctx, struct isp_udc_tile_stats *stats_out);
+
+bool isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, bool video_range, bool use_magenta_mask, float strength,
+    uint32_t tile_quads, uint32_t min_overlap, isp_udc_r4g4b4_tile_fn tile_fn, void *tile_ctx,
+    struct isp_udc_tile_stats *stats_out);
+
 #endif
