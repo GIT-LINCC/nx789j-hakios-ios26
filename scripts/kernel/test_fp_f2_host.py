@@ -833,12 +833,247 @@ static void test_wave7_shm_bridge_and_smcinvoke_builder(void) {
         RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &in_shm) == RW_FP_F2_ERR_DISABLED);
 }
 
+struct mock_qtee_scm {
+    uint64_t next_handle;
+    uint32_t active_bridges;
+    uint32_t create_cnt;
+    uint32_t delete_cnt;
+    uint32_t exec_cnt;
+    uint32_t cb_cnt;
+    uint32_t inject_cb_hops;
+    uint32_t pending_cb_hops;
+    bool     fail_create_next;
+    bool     fail_create_second;
+    bool     fail_exec_next;
+    bool     fail_cb_next;
+};
+
+static int mock_scm_shm_create(void *ctx, const struct rw_gf95_shm_bridge_desc *req, uint64_t *out_handle) {
+    struct mock_qtee_scm *m = (struct mock_qtee_scm *)ctx;
+    assert(req->create_smc_id == RW_GF95_QCOM_SMC64_SHM_CREATE);
+    assert(req->phys_addr != 0ULL && req->phys_addr <= RW_GF95_QTEE_DMA_MAX_PHYS);
+    assert((req->phys_addr & 0xFFFULL) == 0ULL && (req->size_bytes & 0xFFFu) == 0u);
+    if (m->fail_create_next) {
+        m->fail_create_next = false;
+        return -1;
+    }
+    if (m->fail_create_second && m->active_bridges == 1u) {
+        m->fail_create_second = false;
+        return -2;
+    }
+    m->create_cnt++;
+    m->active_bridges++;
+    *out_handle = ++m->next_handle;
+    return 0;
+}
+
+static int mock_scm_shm_delete(void *ctx, uint32_t smc_id, uint32_t arginfo, uint64_t handle) {
+    struct mock_qtee_scm *m = (struct mock_qtee_scm *)ctx;
+    assert(smc_id == RW_GF95_QCOM_SMC64_SHM_DELETE && arginfo == 1u && handle != 0ULL);
+    assert(m->active_bridges > 0u);
+    m->delete_cnt++;
+    m->active_bridges--;
+    return 0;
+}
+
+static int mock_scm_exec(void *ctx, const struct rw_gf95_smcinvoke_invoke_desc *desc,
+    void *in_va, void *out_va, int32_t *out_smc_rc) {
+    struct mock_qtee_scm *m = (struct mock_qtee_scm *)ctx;
+    uint8_t *out = (uint8_t *)out_va;
+    (void)in_va;
+    assert(desc->smc_id == RW_FP_QCOM_SMC_SMCINVOKE && desc->arginfo == RW_GF95_QCOM_SCM_ARGS_SMCINVOKE);
+    m->exec_cnt++;
+    if (m->fail_exec_next) {
+        m->fail_exec_next = false;
+        *out_smc_rc = -5;
+        return -1;
+    }
+    *out_smc_rc = 0;
+    if (m->pending_cb_hops > 0u) {
+        m->pending_cb_hops--;
+        memset(out, 0, 32u);
+        wr32(out + 0u, (uint32_t)RW_GF95_SMCINVOKE_RESULT_INB);
+        wr32(out + 4u, 0xCAFEu);
+        wr32(out + 8u, 0u);
+        return 0;
+    }
+    memset(out, 0, desc->out_msg_bytes);
+    wr32(out + 0u, 0u);
+    wr32(out + 4u, desc->op);
+    wr32(out + 8u, desc->counts);
+    if (desc->tzhandle == RW_GF95_SMCINVOKE_ROOT_OBJ && desc->counts == RW_GF95_QSEECOMPAT_COUNTS_OPEN) {
+        wr32(out + 12u, 0x10042u); /* loader handle */
+    } else if (desc->counts == RW_GF95_QSEECOMPAT_COUNTS_LOAD) {
+        wr32(out + 12u, 0x20099u); /* goodixfp TA handle */
+    } else if (desc->counts == RW_GF95_QSEECOMPAT_COUNTS_MCMD) {
+        wr32(out + 12u, 32u); wr32(out + 16u, 40u); /* bo[0] */
+        wr32(out + 20u, 80u); wr32(out + 24u, 64u); /* bo[1] */
+        wr64(out + 32u + 0x20u, 0x1122334455667788ULL);
+    }
+    return 0;
+}
+
+static int mock_scm_cb(void *ctx, const void *cb_req, uint32_t cb_req_len,
+    void *cb_resp, uint32_t *io_cb_resp_len) {
+    struct mock_qtee_scm *m = (struct mock_qtee_scm *)ctx;
+    assert(cb_req != NULL && cb_req_len >= 12u && cb_resp != NULL && *io_cb_resp_len >= 32u);
+    m->cb_cnt++;
+    if (m->fail_cb_next) {
+        m->fail_cb_next = false;
+        return -3;
+    }
+    wr32((uint8_t *)cb_resp + 0u, 0u);
+    wr32((uint8_t *)cb_resp + 4u, 0xBEEFu);
+    *io_cb_resp_len = 32u;
+    return 0;
+}
+
+static const struct rw_fp_f2_qtee_scm_ops k_mock_scm_ops = {
+    .shm_bridge_create = mock_scm_shm_create,
+    .shm_bridge_delete = mock_scm_shm_delete,
+    .smcinvoke_exec    = mock_scm_exec,
+    .handle_inbound_cb = mock_scm_cb,
+};
+
+static void test_wave10_qtee_session_pool_and_10k_fuzz(void) {
+    struct rw_fp_f2_qtee_gate gate;
+    struct rw_fp_state fp_st;
+    struct redwood_fp_qtee_caps qcaps;
+    struct rw_fp_f2_dma_pool pool;
+    struct rw_fp_f2_qtee_session sess;
+    struct mock_qtee_scm scm;
+    static uint8_t backing_dma[4u * 8192u];
+
+    memset(&scm, 0, sizeof(scm));
+    rw_fp_f2_qtee_gate_init(&gate);
+
+    /* 1. Boot-default OFF: DMA pool & QTEE session refuse before probe-qtee + opt-in */
+    assert(rw_fp_f2_dma_pool_init(&pool, &gate, 0x89000000ULL, backing_dma, sizeof(backing_dma), 8192u) == RW_FP_F2_ERR_DISABLED);
+    rw_fp_f2_qtee_sess_init(&sess, &gate, &pool, &k_mock_scm_ops, &scm);
+    assert(sess.state == RW_FP_F2_QSESS_CLOSED);
+    assert(rw_fp_f2_qtee_sess_open(&sess) == RW_FP_F2_ERR_DISABLED);
+
+    /* Arm gate via real kernel probe_qtee_caps */
+    rw_fp_state_reset(&fp_st);
+    struct rw_fp_hw_ops qops = k_hw_ops;
+    qops.scm_is_call_avail = mock_scm_avail_both;
+    rw_fp_probe_qtee_caps(&fp_st, &qops, NULL, &qcaps);
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_OK);
+
+    /* 2. DMA pool bounds, exhaustion, double-free rejection & secret wipe on free */
+    assert(rw_fp_f2_dma_pool_init(&pool, &gate, 0x100000000ULL, backing_dma, sizeof(backing_dma), 8192u) == RW_FP_F2_ERR_DMA_UNSAFE);
+    assert(rw_fp_f2_dma_pool_init(&pool, &gate, 0x89000000ULL, backing_dma, sizeof(backing_dma), 4000u) == RW_FP_F2_ERR_DMA_UNSAFE);
+    memset(backing_dma, 0xCC, sizeof(backing_dma));
+    assert(rw_fp_f2_dma_pool_init(&pool, &gate, 0x89000000ULL, backing_dma, sizeof(backing_dma), 8192u) == RW_FP_F2_OK);
+    for (size_t i = 0; i < sizeof(backing_dma); i++) assert(backing_dma[i] == 0u);
+
+    uint32_t sidx[4], ssz[4];
+    uint64_t spa[4];
+    void *sva[4];
+    for (int i = 0; i < 4; i++) {
+        assert(rw_fp_f2_dma_pool_alloc(&pool, &sidx[i], &spa[i], &sva[i], &ssz[i]) == RW_FP_F2_OK);
+        memset(sva[i], 0x5A, ssz[i]);
+    }
+    assert(rw_fp_f2_dma_pool_alloc(&pool, &sidx[0], &spa[0], &sva[0], &ssz[0]) == RW_FP_F2_ERR_POOL_EXHAUSTED);
+    for (int i = 0; i < 4; i++) {
+        assert(rw_fp_f2_dma_pool_free(&pool, sidx[i]) == RW_FP_F2_OK);
+        assert(rw_fp_f2_dma_pool_free(&pool, sidx[i]) == RW_FP_F2_ERR_INVALID_ARG); /* double-free rejected */
+    }
+    for (size_t i = 0; i < sizeof(backing_dma); i++) assert(backing_dma[i] == 0u);
+    assert(pool.in_use_count == 0u && pool.high_watermark == 4u);
+
+    /* 3. Full QTEE session lifecycle with 2-hop INBOUND_REQ callback + path/DMA guards + wipe */
+    rw_fp_f2_qtee_sess_init(&sess, &gate, &pool, &k_mock_scm_ops, &scm);
+    scm.pending_cb_hops = 1u;
+    assert(rw_fp_f2_qtee_sess_open(&sess) == RW_FP_F2_OK);
+    assert(sess.state == RW_FP_F2_QSESS_LOADER_OPEN && sess.loader_tzhandle == 0x10042u);
+    assert(pool.in_use_count == 2u && scm.active_bridges == 2u && sess.cb_hops_total == 1u);
+
+    /* Reject Android /data/ fw dir & >=4GiB TA image phys */
+    assert(rw_fp_f2_qtee_sess_load_ta(&sess, "goodixfp", "/data/vendor/goodix/", 0ULL, 0u, 0u) == RW_FP_F2_ERR_PATH_FORBIDDEN);
+    assert(rw_fp_f2_qtee_sess_load_ta(&sess, "goodixfp", "/vendor/firmware_mnt/image", 0x100000000ULL, 4096u, 0u) == RW_FP_F2_ERR_DMA_UNSAFE);
+
+    scm.pending_cb_hops = 2u;
+    assert(rw_fp_f2_qtee_sess_load_ta(&sess, RW_GF95_TA_NAME, RW_GF95_TA_FW_DIR, 0x8A000000ULL, 4096u, 0x3001u) == RW_FP_F2_OK);
+    assert(sess.state == RW_FP_F2_QSESS_TA_LOADED && sess.ta_tzhandle == 0x20099u && sess.cb_hops_total == 3u);
+
+    uint8_t cmd[RW_GF95_TA_LEN_AUTH_ID], resp[64];
+    uint32_t rlen = 0u;
+    memset(cmd, 0, sizeof(cmd));
+    wr32(cmd + 4u, RW_GF95_TA_TARGET_CORE);
+    wr32(cmd + 8u, RW_GF95_TA_CMD_GET_AUTH_ID);
+    scm.pending_cb_hops = 2u;
+    assert(rw_fp_f2_qtee_sess_send_ta_cmd(&sess, cmd, sizeof(cmd), resp, sizeof(resp), &rlen) == RW_FP_F2_OK);
+    assert(rlen == 40u && rd64(resp + 0x20u) == 0x1122334455667788ULL && sess.cb_hops_total == 5u);
+    /* Verify zero biometric bytes linger in DMA RAM after transaction */
+    for (size_t i = 0; i < sizeof(backing_dma); i++) assert(backing_dma[i] == 0u);
+
+    /* 4. Infinite INBOUND_REQ callback DoS protection (> 8 hops -> fail-closed full teardown!) */
+    scm.pending_cb_hops = RW_GF95_SMCINVOKE_MAX_CB_HOPS + 2u;
+    assert(rw_fp_f2_qtee_sess_send_ta_cmd(&sess, cmd, sizeof(cmd), resp, sizeof(resp), &rlen) == RW_FP_F2_ERR_CB_LOOP_LIMIT);
+    assert(sess.state == RW_FP_F2_QSESS_FAULTED && sess.cb_loop_aborts == 1u && sess.abort_count == 1u);
+    assert(pool.in_use_count == 0u && scm.active_bridges == 0u);
+    assert(sess.shm_created_count == sess.shm_deleted_count);
+    for (size_t i = 0; i < sizeof(backing_dma); i++) assert(backing_dma[i] == 0u);
+
+    /* 5. Second-bridge create failure rolls back first bridge cleanly (zero leak!) */
+    scm.pending_cb_hops = 0u;
+    scm.fail_create_second = true;
+    assert(rw_fp_f2_qtee_sess_open(&sess) == RW_FP_F2_ERR_TA_UNAVAILABLE);
+    assert(sess.state == RW_FP_F2_QSESS_FAULTED && pool.in_use_count == 0u && scm.active_bridges == 0u);
+    assert(sess.shm_created_count == sess.shm_deleted_count);
+
+    /* 6. 10,000-step randomized ASan+UBSan QTEE session lifecycle fuzz */
+    uint32_t rng = 0xF210BEEFu;
+    for (uint32_t step = 0u; step < 10000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint32_t act = rng % 7u;
+        scm.pending_cb_hops = (rng >> 8) % 4u;
+        scm.fail_create_next = ((rng >> 12) % 19u == 0u);
+        scm.fail_create_second = ((rng >> 16) % 23u == 0u);
+        scm.fail_exec_next = ((rng >> 20) % 17u == 0u);
+        scm.fail_cb_next = ((rng >> 24) % 29u == 0u);
+
+        if (act == 0u) {
+            (void)rw_fp_f2_qtee_sess_open(&sess);
+        } else if (act == 1u) {
+            (void)rw_fp_f2_qtee_sess_load_ta(&sess, RW_GF95_TA_NAME, RW_GF95_TA_FW_DIR, 0ULL, 0u, 0u);
+        } else if (act == 2u || act == 3u) {
+            (void)rw_fp_f2_qtee_sess_send_ta_cmd(&sess, cmd, sizeof(cmd), resp, sizeof(resp), &rlen);
+        } else if (act == 4u) {
+            (void)rw_fp_f2_qtee_sess_close(&sess);
+        } else if (act == 5u) {
+            rw_fp_f2_qtee_sess_abort(&sess);
+        } else {
+            /* Mid-flight gate disarm/re-arm */
+            rw_fp_f2_qtee_gate_disarm(&gate);
+            assert(rw_fp_f2_qtee_sess_send_ta_cmd(&sess, cmd, sizeof(cmd), resp, sizeof(resp), &rlen) == RW_FP_F2_ERR_DISABLED);
+            assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_OK);
+        }
+
+        assert(pool.in_use_count <= pool.num_slots);
+        if (sess.state == RW_FP_F2_QSESS_CLOSED || sess.state == RW_FP_F2_QSESS_FAULTED) {
+            assert(pool.in_use_count == 0u && scm.active_bridges == 0u);
+            assert(sess.shm_created_count == sess.shm_deleted_count);
+            assert(sess.loader_tzhandle == 0u && sess.ta_tzhandle == 0u);
+        } else {
+            assert(pool.in_use_count == 2u && scm.active_bridges == 2u);
+        }
+    }
+    assert(rw_fp_f2_qtee_sess_close(&sess) == RW_FP_F2_OK);
+    assert(pool.in_use_count == 0u && scm.active_bridges == 0u && scm.create_cnt == scm.delete_cnt);
+    rw_fp_f2_dma_pool_teardown(&pool);
+    assert(!pool.initialized);
+    for (size_t i = 0; i < sizeof(backing_dma); i++) assert(backing_dma[i] == 0u);
+}
+
 int main(void) {
     test_boot_disabled_and_security_guards();
     test_enroll_hat_and_template_lifecycle();
     test_end_to_end_f1_f2_biometrickit_and_burnin();
     test_wave6_delmar_pipeline_and_qtee_abi();
     test_wave7_shm_bridge_and_smcinvoke_builder();
+    test_wave10_qtee_session_pool_and_10k_fuzz();
     printf("FP_F2_HOST_TESTS_PASS\n");
     return 0;
 }

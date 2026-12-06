@@ -103,7 +103,10 @@ struct rw_gnss_band_summary {
 	double   pdop;
 	double   hdop;
 	double   vdop;
-	double   eff_hacc_scale;        /* [0.55, 2.0]: <1 tightens GNSS weight on L1+L5 lock */
+	double   eff_hacc_scale;        /* [0.50, 2.50]: <1 tightens L1+L5, >1 damps canyon multipath */
+	uint16_t low_elev_tracked;      /* elev_deg < 20 deg: elevated urban-canyon reflection risk */
+	uint16_t high_elev_l5_tracked;  /* L5-family SVs with elev >= 25 deg & C/N0 >= 28 dB-Hz */
+	double   canyon_multipath_risk; /* [0.0, 1.0]: 0=open sky, 1=severe urban canyon */
 };
 
 struct rw_gnss_multiband {
@@ -396,6 +399,12 @@ rw_gnss_multiband_summarize(const struct rw_gnss_multiband *mb, uint64_t now_mon
 		if ((sl->signal_bit & RW_GNSS_SIG_L5_FAMILY_MASK) != 0u) {
 			out->l5_tracked++;
 			sum_l5 += (double)sl->cn0_dbhz;
+			if (sl->elev_deg >= 25 && sl->cn0_dbhz >= 28u) {
+				out->high_elev_l5_tracked++;
+			}
+		}
+		if (sl->elev_deg > 0 && sl->elev_deg < 20) {
+			out->low_elev_tracked++;
 		}
 		if (sl->signal_bit == RW_GNSS_SIG_BDS_B1C) out->bds_b1c_tracked++;
 		if (sl->signal_bit == RW_GNSS_SIG_BDS_B2A) out->bds_b2a_tracked++;
@@ -418,10 +427,52 @@ rw_gnss_multiband_summarize(const struct rw_gnss_multiband *mb, uint64_t now_mon
 		out->vdop = mb->vdop;
 	}
 
-	/* Compute dynamic EKF observation sigma scaling factor based on dual-freq & geometry */
+	/*
+	 * Wave 10: Urban-canyon L1+L5 C/N0 & elevation multipath risk score [0.0, 1.0].
+	 * High-elevation L5/B2a/E5a SVs suppress canyon reflections; low-elevation L1-only weak
+	 * signals raise risk so EKF inflates observation sigma instead of snapping across streets.
+	 */
+	double risk = 0.0;
+	if (out->total_tracked > 0u) {
+		double low_frac = (double)out->low_elev_tracked / (double)out->total_tracked;
+		if (low_frac > 0.45) {
+			risk += (low_frac - 0.45) * 0.9;
+		}
+		if (out->total_tracked < 6u) {
+			risk += 0.25;
+		}
+	}
+	if (out->l1_tracked > 0u && out->mean_cn0_l1 < 26.0) {
+		risk += (26.0 - out->mean_cn0_l1) * 0.04;
+	}
+	if (out->hdop > 2.2) {
+		risk += fmin(0.40, (out->hdop - 2.2) * 0.14);
+	}
+	if (out->dual_freq_lock) {
+		if (out->high_elev_l5_tracked >= 3u && out->mean_cn0_l5 >= 30.0) {
+			risk -= 0.45;
+		} else if (out->mean_cn0_l5 >= 28.0) {
+			risk -= 0.25;
+		}
+	}
+	if (risk < 0.0) risk = 0.0;
+	if (risk > 1.0) risk = 1.0;
+	out->canyon_multipath_risk = risk;
+
+	/* Compute dynamic EKF observation sigma scaling factor based on dual-freq, C/N0 & canyon risk */
 	double scale = 1.0;
 	if (out->dual_freq_lock) {
-		scale *= (out->mean_cn0_l5 >= 28.0) ? 0.65 : 0.78;
+		if (out->high_elev_l5_tracked >= 3u && out->mean_cn0_l5 >= 32.0) {
+			scale *= 0.60;
+		} else if (out->mean_cn0_l5 >= 28.0) {
+			scale *= 0.66;
+		} else {
+			scale *= 0.80;
+		}
+		/* Urban canyon where L5 stays stronger than L1 resists building reflections */
+		if (out->l1_tracked > 0u && out->mean_cn0_l5 >= out->mean_cn0_l1 + 2.0) {
+			scale *= 0.92;
+		}
 	}
 	if (out->constellation_count >= 3u && out->total_tracked >= 12u) {
 		scale *= 0.88;
@@ -436,8 +487,12 @@ rw_gnss_multiband_summarize(const struct rw_gnss_multiband *mb, uint64_t now_mon
 	} else if (out->hdop > 0.0 && out->hdop <= 1.2) {
 		scale *= 0.92;
 	}
-	if (scale < 0.55) scale = 0.55;
-	if (scale > 2.00) scale = 2.00;
+	/* Apply continuous urban-canyon multipath inflation */
+	if (risk > 0.20) {
+		scale *= (1.0 + 0.75 * (risk - 0.20));
+	}
+	if (scale < 0.50) scale = 0.50;
+	if (scale > 2.50) scale = 2.50;
 	out->eff_hacc_scale = scale;
 }
 
@@ -511,6 +566,8 @@ struct rw_gnss_ekf {
 	uint32_t nis_rejections;
 	uint32_t reanchor_count;
 	uint32_t outlier_streak;
+	uint32_t tunnel_exit_epochs;    /* Wave 10: remaining smooth DR->GNSS convergence epochs */
+	uint32_t tunnel_exit_count;     /* Wave 10: telemetry count of smooth tunnel-exit ramps */
 	double   pending_lat_deg;
 	double   pending_lon_deg;
 };
@@ -927,6 +984,12 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	    ((double)(now_mono_ms - ekf->last_gnss_ms) * 1e-3) : 1.0;
 	if (dt_gnss_s < 0.25) dt_gnss_s = 0.25;
 
+	/* Wave 10: Detect DR/tunnel exit (2.0..15.0 s GNSS gap, <= 80 m offset) for smooth convergence */
+	if (dt_gnss_s >= 2.0 && dt_gnss_s <= 15.0 && dist_m <= 80.0 && ekf->tunnel_exit_epochs == 0u) {
+		ekf->tunnel_exit_epochs = 4u;
+		ekf->tunnel_exit_count++;
+	}
+
 	/* 2D Mahalanobis chi-square innovation test + 3-frame consistent relocation acceptance */
 	double r_h = eff_hacc * eff_hacc;
 	double s00 = ekf->P[0][0] + r_h;
@@ -934,9 +997,10 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	double s11 = ekf->P[1][1] + r_h;
 	double det = s00 * s11 - s01 * s01;
 	double nis = (det > 1e-9) ? ((s11 * yE * yE - 2.0 * s01 * yE * yN + s00 * yN * yN) / det) : 0.0;
+	double nis_gate = (ekf->tunnel_exit_epochs > 0u) ? (RW_EKF_NIS_GATE_2D * 2.0) : RW_EKF_NIS_GATE_2D;
 
 	bool gross_jump = (dist_m / dt_gnss_s > 350.0 && dist_m > 500.0) ||
-	    (nis > RW_EKF_NIS_GATE_2D && dist_m > 80.0);
+	    (nis > nis_gate && dist_m > 80.0);
 	if (gross_jump) {
 		double pE = 0.0, pN = 0.0;
 		bool close_to_pending = false;
@@ -955,6 +1019,7 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 		}
 		/* 3 mutually consistent frames confirmed -> cleanly re-anchor filter */
 		ekf->outlier_streak = 0u;
+		ekf->tunnel_exit_epochs = 0u;
 		rw_gnss_ekf_set_anchor(ekf, lat_deg, lon_deg, has_alt ? alt_m : ekf->ref_alt_m);
 		memset(ekf->x, 0, sizeof(ekf->x));
 		ekf->P[0][0] = r_h;
@@ -972,13 +1037,34 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 
 	ekf->outlier_streak = 0u;
 	/*
-	 * Stationary ZUPT multipath damping: when IMU confirms phone is motionless and the GNSS
-	 * innovation is within multipath scatter (< max(12 m, 2.5*sigma)), inflate R by 4x so the
-	 * map pin stays rock-steady instead of wandering 5-10 m indoors/in urban canyons.
+	 * Stationary ZUPT multipath damping & Wave 10 tunnel-exit smooth convergence ramp:
+	 *   - Stationary ZUPT: inflate R by 4x to keep pin rock-steady under multipath scatter.
+	 *   - Tunnel-exit DR->GNSS ramp (4 epochs): progressively tighten observation weight and
+	 *     bound single-epoch position pull via exact variance inflation so Kalman covariance P
+	 *     stays mathematically consistent while eliminating jarring 10-20 m re-lock snaps.
 	 */
 	double r_h_eff = r_h;
+	uint8_t tunnel_rem = 0u;
 	if (ekf->zupt_active && dist_m < fmax(12.0, 2.5 * eff_hacc)) {
 		r_h_eff = r_h * 4.0;
+	} else if (ekf->tunnel_exit_epochs > 0u) {
+		tunnel_rem = ekf->tunnel_exit_epochs;
+		double ramp = 1.0 + 1.25 * (double)tunnel_rem;
+		r_h_eff = r_h * ramp;
+		if (dist_m > 3.5) {
+			double max_step = fmax(3.5, 0.34 * dist_m);
+			if (max_step > 4.8) {
+				max_step = 4.8;
+			}
+			double p_max = fmax(ekf->P[0][0], ekf->P[1][1]);
+			if (p_max > 0.0 && dist_m > max_step) {
+				double r_bound = p_max * ((dist_m / max_step) - 1.0);
+				if (r_bound > r_h_eff) {
+					r_h_eff = r_bound;
+				}
+			}
+		}
+		ekf->tunnel_exit_epochs--;
 	}
 	rw_gnss_ekf_scalar_update(ekf, 0, zE, r_h_eff);
 	rw_gnss_ekf_scalar_update(ekf, 1, zN, r_h_eff);
@@ -1012,13 +1098,35 @@ rw_gnss_ekf_update_gnss(struct rw_gnss_ekf *ekf, const struct rw_gnss_band_summa
 	 * Low-speed Doppler course gate: below 0.75 m/s GNSS course is random noise.
 	 * Never inject noisy heading while stationary (ZUPT) or crawling; instead softly damp
 	 * residual velocity below 0.35 m/s and fuse Doppler vector cleanly once moving >= 0.75 m/s.
+	 * During tunnel-exit ramp, also bound velocity-to-position cross-covariance pull (P[0][3],
+	 * P[1][4]) via exact R_v inflation so Doppler updates cannot snap position back in one frame.
 	 */
 	if (!ekf->zupt_active && isfinite(speed_m_s) && speed_m_s >= 0.0 && speed_m_s < 300.0) {
 		if (speed_m_s >= 0.75 && isfinite(course_deg) && course_deg >= 0.0 && course_deg <= 360.0) {
 			double crad = course_deg * (M_PI / 180.0);
-			double rv = (band_opt != NULL && band_opt->dual_freq_lock) ? 0.25 : 0.64;
-			rw_gnss_ekf_scalar_update(ekf, 3, speed_m_s * sin(crad), rv);
-			rw_gnss_ekf_scalar_update(ekf, 4, speed_m_s * cos(crad), rv);
+			double zvE = speed_m_s * sin(crad);
+			double zvN = speed_m_s * cos(crad);
+			double rv_base = (band_opt != NULL && band_opt->dual_freq_lock) ? 0.25 : 0.64;
+			double rvE = rv_base;
+			double rvN = rv_base;
+			if (tunnel_rem > 0u) {
+				double v_ramp = 1.0 + 2.0 * (double)tunnel_rem;
+				rvE = rv_base * v_ramp;
+				rvN = rv_base * v_ramp;
+				double max_cross_m = 1.5;
+				double crossE = fabs(ekf->P[0][3] * (zvE - ekf->x[3]));
+				if (crossE > max_cross_m * (ekf->P[3][3] + rvE)) {
+					double req = (crossE / max_cross_m) - ekf->P[3][3];
+					if (req > rvE) rvE = req;
+				}
+				double crossN = fabs(ekf->P[1][4] * (zvN - ekf->x[4]));
+				if (crossN > max_cross_m * (ekf->P[4][4] + rvN)) {
+					double req = (crossN / max_cross_m) - ekf->P[4][4];
+					if (req > rvN) rvN = req;
+				}
+			}
+			rw_gnss_ekf_scalar_update(ekf, 3, zvE, rvE);
+			rw_gnss_ekf_scalar_update(ekf, 4, zvN, rvN);
 			if (speed_m_s >= 1.5) {
 				rw_gnss_ekf_update_heading_deg(ekf, course_deg, 0.35);
 			}

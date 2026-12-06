@@ -1532,3 +1532,450 @@ rw_fp_f2_build_qseecompat_mod_cmd(const struct rw_fp_f2_qtee_gate *gate,
 	    bi, 4u, bo_caps, 2u, oi, 4u, 0u,
 	    in_shm, in_buf, out_shm, out_buf, out_desc);
 }
+
+/* ========================================================================== *
+ * Wave 10: Low-4GiB DMA Page Pool & QTEE SHM_BRIDGE/SMCINVOKE Session FSM    *
+ * Strictly boot-default OFF; fail-closed full secret wipe on error/exit.     *
+ * ========================================================================== */
+
+int
+rw_fp_f2_dma_pool_init(struct rw_fp_f2_dma_pool *pool, const struct rw_fp_f2_qtee_gate *gate,
+    uint64_t base_phys, void *base_va, uint32_t total_bytes, uint32_t slot_bytes)
+{
+	uint32_t nslots;
+
+	if (pool == NULL || gate == NULL || !gate->initialized) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	memset(pool, 0, sizeof(*pool));
+
+	if (!gate->armed) {
+		return gate->explicit_opt_in ? RW_FP_F2_ERR_QTEE_NOT_READY : RW_FP_F2_ERR_DISABLED;
+	}
+	if (base_va == NULL || slot_bytes < RW_GF95_QCOM_PAGE_SIZE ||
+	    (slot_bytes & (RW_GF95_QCOM_PAGE_SIZE - 1u)) != 0u ||
+	    total_bytes < slot_bytes || (total_bytes % slot_bytes) != 0u) {
+		return RW_FP_F2_ERR_DMA_UNSAFE;
+	}
+	if (!rw_fp_f2_validate_dma_region(base_phys, total_bytes, gate->dma_max_phys)) {
+		return RW_FP_F2_ERR_DMA_UNSAFE;
+	}
+	nslots = total_bytes / slot_bytes;
+	if (nslots == 0u || nslots > RW_GF95_DMA_POOL_MAX_SLOTS) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+
+	rw_fp_f2_wipe(base_va, total_bytes);
+	pool->initialized = true;
+	pool->base_phys = base_phys;
+	pool->base_va = base_va;
+	pool->total_bytes = total_bytes;
+	pool->slot_bytes = slot_bytes;
+	pool->num_slots = nslots;
+	return RW_FP_F2_OK;
+}
+
+int
+rw_fp_f2_dma_pool_alloc(struct rw_fp_f2_dma_pool *pool, uint32_t *out_slot_idx,
+    uint64_t *out_phys, void **out_va, uint32_t *out_bytes)
+{
+	if (pool == NULL || !pool->initialized || out_slot_idx == NULL ||
+	    out_phys == NULL || out_va == NULL || out_bytes == NULL) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	for (uint32_t i = 0u; i < pool->num_slots; i++) {
+		if (!pool->slot_in_use[i]) {
+			uint64_t pa = pool->base_phys + (uint64_t)i * (uint64_t)pool->slot_bytes;
+			uint8_t *va = (uint8_t *)pool->base_va + (size_t)i * (size_t)pool->slot_bytes;
+			rw_fp_f2_wipe(va, pool->slot_bytes);
+			pool->slot_in_use[i] = true;
+			pool->in_use_count++;
+			if (pool->in_use_count > pool->high_watermark) {
+				pool->high_watermark = pool->in_use_count;
+			}
+			*out_slot_idx = i;
+			*out_phys = pa;
+			*out_va = va;
+			*out_bytes = pool->slot_bytes;
+			return RW_FP_F2_OK;
+		}
+	}
+	return RW_FP_F2_ERR_POOL_EXHAUSTED;
+}
+
+int
+rw_fp_f2_dma_pool_free(struct rw_fp_f2_dma_pool *pool, uint32_t slot_idx)
+{
+	if (pool == NULL || !pool->initialized || slot_idx >= pool->num_slots ||
+	    !pool->slot_in_use[slot_idx]) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	uint8_t *va = (uint8_t *)pool->base_va + (size_t)slot_idx * (size_t)pool->slot_bytes;
+	rw_fp_f2_wipe(va, pool->slot_bytes);
+	pool->slot_in_use[slot_idx] = false;
+	if (pool->in_use_count > 0u) {
+		pool->in_use_count--;
+	}
+	return RW_FP_F2_OK;
+}
+
+void
+rw_fp_f2_dma_pool_teardown(struct rw_fp_f2_dma_pool *pool)
+{
+	if (pool == NULL) {
+		return;
+	}
+	if (pool->initialized && pool->base_va != NULL &&
+	    pool->total_bytes > 0u && pool->total_bytes <= RW_GF95_QCOM_SHM_MAX_BYTES) {
+		rw_fp_f2_wipe(pool->base_va, pool->total_bytes);
+	}
+	rw_fp_f2_wipe(pool, sizeof(*pool));
+}
+
+static void
+qtee_sess_release_resources(struct rw_fp_f2_qtee_session *s, enum rw_fp_f2_qtee_sess_state next_state)
+{
+	uint32_t del_smc = 0u, del_arg = 0u;
+	uint64_t del_h = 0ULL;
+
+	if (s == NULL) {
+		return;
+	}
+	if (s->out_shm.active && s->scm_ops != NULL && s->scm_ops->shm_bridge_delete != NULL &&
+	    rw_fp_f2_build_shm_bridge_delete(&s->out_shm, &del_smc, &del_arg, &del_h) == RW_FP_F2_OK) {
+		(void)s->scm_ops->shm_bridge_delete(s->scm_ctx, del_smc, del_arg, del_h);
+		s->shm_deleted_count++;
+	}
+	rw_fp_f2_shm_bridge_teardown(&s->out_shm, s->out_va);
+
+	if (s->in_shm.active && s->scm_ops != NULL && s->scm_ops->shm_bridge_delete != NULL &&
+	    rw_fp_f2_build_shm_bridge_delete(&s->in_shm, &del_smc, &del_arg, &del_h) == RW_FP_F2_OK) {
+		(void)s->scm_ops->shm_bridge_delete(s->scm_ctx, del_smc, del_arg, del_h);
+		s->shm_deleted_count++;
+	}
+	rw_fp_f2_shm_bridge_teardown(&s->in_shm, s->in_va);
+
+	if (s->has_out_slot && s->pool != NULL && s->pool->initialized) {
+		(void)rw_fp_f2_dma_pool_free(s->pool, s->out_slot_idx);
+	}
+	if (s->has_in_slot && s->pool != NULL && s->pool->initialized) {
+		(void)rw_fp_f2_dma_pool_free(s->pool, s->in_slot_idx);
+	}
+	s->has_in_slot = false;
+	s->has_out_slot = false;
+	s->in_slot_idx = 0u;
+	s->out_slot_idx = 0u;
+	s->in_va = NULL;
+	s->out_va = NULL;
+	s->loader_tzhandle = 0u;
+	s->ta_tzhandle = 0u;
+	s->state = next_state;
+}
+
+static int
+qtee_sess_exec_with_cb_loop(struct rw_fp_f2_qtee_session *s,
+    struct rw_gf95_smcinvoke_invoke_desc *inv)
+{
+	if (s == NULL || inv == NULL || s->scm_ops == NULL || s->scm_ops->smcinvoke_exec == NULL) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	if (s->gate == NULL || !s->gate->armed) {
+		return RW_FP_F2_ERR_DISABLED;
+	}
+
+	for (uint32_t hop = 0u; hop <= RW_GF95_SMCINVOKE_MAX_CB_HOPS; hop++) {
+		int32_t smc_rc = -1;
+		int rc = s->scm_ops->smcinvoke_exec(s->scm_ctx, inv, s->in_va, s->out_va, &smc_rc);
+		s->invoke_count++;
+		if (rc != 0 || smc_rc != 0) {
+			return RW_FP_F2_ERR_TA_FAILED;
+		}
+		if (inv->out_msg_bytes < (uint32_t)sizeof(struct rw_gf95_smcinvoke_msg_hdr)) {
+			return RW_FP_F2_ERR_BUFFER_TOO_SMALL;
+		}
+		int32_t tz_res = (int32_t)fp_rd32((const uint8_t *)s->out_va);
+		if (tz_res != RW_GF95_SMCINVOKE_RESULT_INB) {
+			return RW_FP_F2_OK;
+		}
+		/* QTEE requested Normal-World callback (SMCINVOKE_RESULT_INBOUND_REQ_NEEDED = 3) */
+		if (hop >= RW_GF95_SMCINVOKE_MAX_CB_HOPS) {
+			s->cb_loop_aborts++;
+			return RW_FP_F2_ERR_CB_LOOP_LIMIT;
+		}
+		if (s->scm_ops->handle_inbound_cb == NULL) {
+			return RW_FP_F2_ERR_TA_FAILED;
+		}
+		uint32_t cb_resp_len = s->in_shm.size_bytes;
+		rw_fp_f2_wipe(s->in_va, s->in_shm.size_bytes);
+		rc = s->scm_ops->handle_inbound_cb(s->scm_ctx, s->out_va, inv->out_msg_bytes,
+		    s->in_va, &cb_resp_len);
+		if (rc != 0 || cb_resp_len == 0u || cb_resp_len > s->in_shm.size_bytes) {
+			return RW_FP_F2_ERR_TA_FAILED;
+		}
+		s->cb_hops_total++;
+		inv->in_msg_bytes = cb_resp_len;
+		inv->args[1] = (uint64_t)cb_resp_len;
+	}
+	return RW_FP_F2_ERR_CB_LOOP_LIMIT;
+}
+
+void
+rw_fp_f2_qtee_sess_init(struct rw_fp_f2_qtee_session *s, const struct rw_fp_f2_qtee_gate *gate,
+    struct rw_fp_f2_dma_pool *pool, const struct rw_fp_f2_qtee_scm_ops *scm_ops, void *scm_ctx)
+{
+	if (s == NULL) {
+		return;
+	}
+	memset(s, 0, sizeof(*s));
+	s->initialized = true;
+	s->state = RW_FP_F2_QSESS_CLOSED;               /* STRICT BOOT-DEFAULT OFF */
+	s->gate = gate;
+	s->pool = pool;
+	s->scm_ops = scm_ops;
+	s->scm_ctx = scm_ctx;
+}
+
+void
+rw_fp_f2_qtee_sess_abort(struct rw_fp_f2_qtee_session *s)
+{
+	if (s == NULL || !s->initialized) {
+		return;
+	}
+	s->abort_count++;
+	qtee_sess_release_resources(s, RW_FP_F2_QSESS_FAULTED);
+}
+
+int
+rw_fp_f2_qtee_sess_open(struct rw_fp_f2_qtee_session *s)
+{
+	uint64_t in_pa = 0ULL, out_pa = 0ULL, h_in = 0ULL, h_out = 0ULL;
+	uint32_t in_sz = 0u, out_sz = 0u;
+	struct rw_gf95_smcinvoke_invoke_desc inv;
+	uint32_t loader_h = 0u;
+	int32_t tz_res = -1;
+	int rc;
+
+	if (s == NULL || !s->initialized || s->gate == NULL || s->pool == NULL ||
+	    s->scm_ops == NULL || s->scm_ops->shm_bridge_create == NULL ||
+	    s->scm_ops->shm_bridge_delete == NULL || s->scm_ops->smcinvoke_exec == NULL) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	if (!s->gate->armed) {
+		return s->gate->explicit_opt_in ? RW_FP_F2_ERR_QTEE_NOT_READY : RW_FP_F2_ERR_DISABLED;
+	}
+	if (s->state != RW_FP_F2_QSESS_CLOSED && s->state != RW_FP_F2_QSESS_FAULTED) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	if (!s->pool->initialized) {
+		return RW_FP_F2_ERR_QTEE_NOT_READY;
+	}
+
+	rc = rw_fp_f2_dma_pool_alloc(s->pool, &s->in_slot_idx, &in_pa, &s->in_va, &in_sz);
+	if (rc != RW_FP_F2_OK) {
+		return rc;
+	}
+	s->has_in_slot = true;
+
+	rc = rw_fp_f2_dma_pool_alloc(s->pool, &s->out_slot_idx, &out_pa, &s->out_va, &out_sz);
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return rc;
+	}
+	s->has_out_slot = true;
+
+	rc = rw_fp_f2_build_shm_bridge_create(s->gate, in_pa, in_sz,
+	    RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &s->in_shm);
+	if (rc != RW_FP_F2_OK ||
+	    s->scm_ops->shm_bridge_create(s->scm_ctx, &s->in_shm, &h_in) != 0 ||
+	    rw_fp_f2_shm_bridge_activate(&s->in_shm, h_in) != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return RW_FP_F2_ERR_TA_UNAVAILABLE;
+	}
+	s->shm_created_count++;
+
+	rc = rw_fp_f2_build_shm_bridge_create(s->gate, out_pa, out_sz,
+	    RW_GF95_QCOM_SCM_PERM_RW, RW_GF95_QCOM_SCM_PERM_RW, NULL, 0u, &s->out_shm);
+	if (rc != RW_FP_F2_OK ||
+	    s->scm_ops->shm_bridge_create(s->scm_ctx, &s->out_shm, &h_out) != 0 ||
+	    rw_fp_f2_shm_bridge_activate(&s->out_shm, h_out) != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return RW_FP_F2_ERR_TA_UNAVAILABLE;
+	}
+	s->shm_created_count++;
+	s->state = RW_FP_F2_QSESS_SHM_READY;
+
+	rc = rw_fp_f2_build_qseecompat_open_loader(s->gate,
+	    &s->in_shm, s->in_va, &s->out_shm, s->out_va, &inv);
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return rc;
+	}
+	rc = qtee_sess_exec_with_cb_loop(s, &inv);
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return rc;
+	}
+	rc = rw_fp_f2_unmarshal_smcinvoke_resp(s->out_va, inv.out_msg_bytes,
+	    0u, NULL, 1u, &loader_h, &tz_res);
+	rw_fp_f2_wipe(s->in_va, s->in_shm.size_bytes);
+	rw_fp_f2_wipe(s->out_va, s->out_shm.size_bytes);
+	if (rc != RW_FP_F2_OK || tz_res != 0 || loader_h == 0u) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return RW_FP_F2_ERR_TA_FAILED;
+	}
+
+	s->loader_tzhandle = loader_h;
+	s->state = RW_FP_F2_QSESS_LOADER_OPEN;
+	return RW_FP_F2_OK;
+}
+
+int
+rw_fp_f2_qtee_sess_load_ta(struct rw_fp_f2_qtee_session *s, const char *ta_name,
+    const char *ta_fw_dir, uint64_t ta_img_phys_opt, uint32_t ta_img_len, uint32_t mem_obj_handle_opt)
+{
+	uint8_t load_meta[128];
+	struct rw_gf95_smcinvoke_buf_slice bi[1];
+	uint32_t oi[1];
+	struct rw_gf95_smcinvoke_invoke_desc inv;
+	uint32_t ta_h = 0u;
+	int32_t tz_res = -1;
+	size_t nlen;
+	int rc;
+
+	if (s == NULL || !s->initialized || ta_name == NULL || ta_name[0] == '\0' ||
+	    ta_fw_dir == NULL || ta_fw_dir[0] == '\0') {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	if (s->gate == NULL || !s->gate->armed) {
+		return RW_FP_F2_ERR_DISABLED;
+	}
+	if (s->state != RW_FP_F2_QSESS_LOADER_OPEN || s->loader_tzhandle == 0u) {
+		return RW_FP_F2_ERR_QTEE_NOT_READY;
+	}
+	/* Reject Android /data/ or path traversal in firmware path */
+	if (strncmp(ta_fw_dir, "/data/", 6u) == 0 || strstr(ta_fw_dir, "..") != NULL) {
+		return RW_FP_F2_ERR_PATH_FORBIDDEN;
+	}
+	if (ta_img_phys_opt != 0ULL &&
+	    !rw_fp_f2_validate_dma_region(ta_img_phys_opt, ta_img_len, s->gate->dma_max_phys)) {
+		return RW_FP_F2_ERR_DMA_UNSAFE;
+	}
+
+	memset(load_meta, 0, sizeof(load_meta));
+	nlen = strlen(ta_name);
+	if (nlen >= 64u) {
+		nlen = 63u;
+	}
+	memcpy(load_meta, ta_name, nlen);
+	fp_wr64(load_meta + 64u, ta_img_phys_opt);
+	fp_wr32(load_meta + 72u, ta_img_len);
+	fp_wr32(load_meta + 76u, RW_GF95_QSEECOM_SBUF_SIZE);
+
+	bi[0].ptr = load_meta;
+	bi[0].len = sizeof(load_meta);
+	oi[0] = mem_obj_handle_opt;
+
+	rc = rw_fp_f2_marshal_smcinvoke_req(s->gate,
+	    s->loader_tzhandle, RW_GF95_QSEECOMPAT_OP_LOAD_APP,
+	    bi, 1u, NULL, 0u, oi, 1u, 1u,
+	    &s->in_shm, s->in_va, &s->out_shm, s->out_va, &inv);
+	rw_fp_f2_wipe(load_meta, sizeof(load_meta));
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return rc;
+	}
+	rc = qtee_sess_exec_with_cb_loop(s, &inv);
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return rc;
+	}
+	rc = rw_fp_f2_unmarshal_smcinvoke_resp(s->out_va, inv.out_msg_bytes,
+	    0u, NULL, 1u, &ta_h, &tz_res);
+	rw_fp_f2_wipe(s->in_va, s->in_shm.size_bytes);
+	rw_fp_f2_wipe(s->out_va, s->out_shm.size_bytes);
+	if (rc != RW_FP_F2_OK || tz_res != 0 || ta_h == 0u) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return RW_FP_F2_ERR_TA_FAILED;
+	}
+
+	s->ta_tzhandle = ta_h;
+	s->state = RW_FP_F2_QSESS_TA_LOADED;
+	return RW_FP_F2_OK;
+}
+
+int
+rw_fp_f2_qtee_sess_send_ta_cmd(struct rw_fp_f2_qtee_session *s,
+    const void *cmd_buf, uint32_t cmd_len, void *resp_buf, uint32_t resp_cap,
+    uint32_t *out_resp_len)
+{
+	struct rw_gf95_smcinvoke_invoke_desc inv;
+	uint8_t mod_status[RW_GF95_QSEECOM_MOD_CMD_LEN];
+	struct rw_gf95_smcinvoke_out_slice bo[2];
+	int32_t tz_res = -1;
+	int rc;
+
+	if (out_resp_len != NULL) {
+		*out_resp_len = 0u;
+	}
+	if (s == NULL || !s->initialized || cmd_buf == NULL || resp_buf == NULL) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	if (s->gate == NULL || !s->gate->armed) {
+		return RW_FP_F2_ERR_DISABLED;
+	}
+	if (s->state != RW_FP_F2_QSESS_TA_LOADED || s->ta_tzhandle == 0u) {
+		return RW_FP_F2_ERR_QTEE_NOT_READY;
+	}
+
+	rc = rw_fp_f2_build_qseecompat_mod_cmd(s->gate, s->ta_tzhandle,
+	    cmd_buf, cmd_len, resp_cap, NULL,
+	    &s->in_shm, s->in_va, &s->out_shm, s->out_va, &inv);
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_wipe(s->in_va, s->in_shm.size_bytes);
+		rw_fp_f2_wipe(s->out_va, s->out_shm.size_bytes);
+		return rc;
+	}
+
+	rc = qtee_sess_exec_with_cb_loop(s, &inv);
+	if (rc != RW_FP_F2_OK) {
+		rw_fp_f2_qtee_sess_abort(s);
+		return rc;
+	}
+
+	memset(mod_status, 0, sizeof(mod_status));
+	bo[0].ptr = resp_buf;   bo[0].cap = resp_cap;           bo[0].actual_len = 0u;
+	bo[1].ptr = mod_status; bo[1].cap = sizeof(mod_status); bo[1].actual_len = 0u;
+	rc = rw_fp_f2_unmarshal_smcinvoke_resp(s->out_va, inv.out_msg_bytes,
+	    2u, bo, 0u, NULL, &tz_res);
+	rw_fp_f2_wipe(s->in_va, s->in_shm.size_bytes);
+	rw_fp_f2_wipe(s->out_va, s->out_shm.size_bytes);
+	rw_fp_f2_wipe(mod_status, sizeof(mod_status));
+	if (rc != RW_FP_F2_OK || tz_res != 0) {
+		return RW_FP_F2_ERR_TA_FAILED;
+	}
+	if (out_resp_len != NULL) {
+		*out_resp_len = bo[0].actual_len;
+	}
+	return RW_FP_F2_OK;
+}
+
+int
+rw_fp_f2_qtee_sess_close(struct rw_fp_f2_qtee_session *s)
+{
+	if (s == NULL || !s->initialized) {
+		return RW_FP_F2_ERR_INVALID_ARG;
+	}
+	if (s->state == RW_FP_F2_QSESS_TA_LOADED && s->ta_tzhandle != 0u &&
+	    s->gate != NULL && s->gate->armed && s->scm_ops != NULL &&
+	    s->scm_ops->smcinvoke_exec != NULL) {
+		struct rw_gf95_smcinvoke_invoke_desc inv;
+		if (rw_fp_f2_marshal_smcinvoke_req(s->gate, s->ta_tzhandle,
+		    RW_GF95_QSEECOMPAT_OP_SHUTDOWN,
+		    NULL, 0u, NULL, 0u, NULL, 0u, 0u,
+		    &s->in_shm, s->in_va, &s->out_shm, s->out_va, &inv) == RW_FP_F2_OK) {
+			(void)qtee_sess_exec_with_cb_loop(s, &inv);
+		}
+	}
+	qtee_sess_release_resources(s, RW_FP_F2_QSESS_CLOSED);
+	return RW_FP_F2_OK;
+}

@@ -932,10 +932,139 @@ static void test_wave6_ekf_drift_suppression_and_gnssd_power(void) {
     printf("E2E_GNSSD_DIAG: %s\n", diag_line);
 }
 
+static void test_wave10_urban_canyon_cn0_and_tunnel_exit_ekf(void) {
+    struct rw_gnss_multiband mb_open, mb_canyon, mb_l5_canyon;
+    struct rw_gnss_band_summary b_open, b_canyon, b_l5_canyon;
+    char sbuf[160];
+
+    /* 1. Urban-canyon L1+L5 C/N0 & elevation adaptive measurement weighting */
+    /* Scenario A: Open sky high-elevation L1 + L5 (elev 40..70 deg, C/N0 38..42 dB-Hz, HDOP 0.9) */
+    rw_gnss_multiband_init(&mb_open);
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,01,55,120,40,02,62,210,41,03,48,300,39,04,45,045,40,1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,03,01,55,120,38,02,62,210,39,03,48,300,37,8");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GBGSV,1,1,04,19,50,150,40,20,60,240,41,21,45,310,38,22,52,030,39,3");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GAGSV,1,1,02,05,65,180,38,07,58,090,37,1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GNGSA,A,3,01,02,03,04,,,,,,,,,1.4,0.9,1.1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_open, sbuf, 1000ULL));
+    rw_gnss_multiband_summarize(&mb_open, 1200ULL, &b_open);
+    assert(b_open.dual_freq_lock && b_open.high_elev_l5_tracked >= 3u);
+    assert(b_open.canyon_multipath_risk < 0.05 && b_open.eff_hacc_scale <= 0.65);
+
+    /* Scenario B: Severe urban canyon (L1-only, low elevation 10..15 deg, weak C/N0 17..20, HDOP 3.8) */
+    rw_gnss_multiband_init(&mb_canyon);
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,05,12,080,18,06,14,190,19,07,11,260,17,08,15,340,20,1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_canyon, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GNGSA,A,3,05,06,07,08,,,,,,,,,5.2,3.8,3.6");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_canyon, sbuf, 1000ULL));
+    rw_gnss_multiband_summarize(&mb_canyon, 1200ULL, &b_canyon);
+    assert(!b_canyon.dual_freq_lock && b_canyon.low_elev_tracked == 4u);
+    assert(b_canyon.canyon_multipath_risk >= 0.70 && b_canyon.eff_hacc_scale >= 1.85);
+
+    /* Scenario C: Urban canyon rescued by strong high-elev L5 (L1 weak 22 dB-Hz vs L5 strong 34 dB-Hz) */
+    rw_gnss_multiband_init(&mb_l5_canyon);
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,04,10,30,100,22,11,35,200,22,12,28,280,23,13,32,020,21,1");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_l5_canyon, sbuf, 1000ULL));
+    make_nmea(sbuf, sizeof(sbuf), "GPGSV,1,1,03,10,42,100,34,11,48,200,35,12,38,280,33,8");
+    assert(rw_gnss_multiband_ingest_nmea(&mb_l5_canyon, sbuf, 1000ULL));
+    rw_gnss_multiband_summarize(&mb_l5_canyon, 1200ULL, &b_l5_canyon);
+    assert(b_l5_canyon.dual_freq_lock && b_l5_canyon.eff_hacc_scale < 0.85);
+    assert(b_open.eff_hacc_scale < b_l5_canyon.eff_hacc_scale && b_l5_canyon.eff_hacc_scale < b_canyon.eff_hacc_scale);
+
+    /* Canyon multipath damping check: a 12 m cross-street reflection is strongly damped under b_canyon */
+    struct rw_gnss_ekf ekf_c;
+    struct rw_gnss_ekf_output out_c;
+    rw_gnss_ekf_init(&ekf_c);
+    assert(rw_gnss_ekf_update_gnss(&ekf_c, &b_open, 31.230416, 121.473701, true, 12.0, 2.5, 4.0, 5.0, 0.0, 1000ULL));
+    assert(rw_gnss_ekf_update_gnss(&ekf_c, &b_open, 31.230461, 121.473701, true, 12.0, 2.5, 4.0, 5.0, 0.0, 2000ULL));
+    /* Single 12 m East cross-street canyon reflection at t=3000ms (approx +0.000126 deg lon at 31N) */
+    assert(rw_gnss_ekf_update_gnss(&ekf_c, &b_canyon, 31.230506, 121.473827, true, 12.0, 4.0, 8.0, 5.0, 0.0, 3000ULL));
+    assert(rw_gnss_ekf_get_output(&ekf_c, &b_canyon, 3000ULL, &out_c));
+    double lateral_err = rw_gnssd_haversine_m(31.230506, 121.473701, 31.230506, out_c.lon_deg);
+    assert(lateral_err < 5.0); /* canyon weighting absorbed > 58% of 12 m reflection! */
+
+    /* 2. Smooth Tunnel-Exit DR -> GNSS Covariance Re-Convergence (zero jarring 15 m jump!) */
+    struct rw_gnss_ekf ekf_t;
+    struct rw_gnss_ekf_output o_prev, o_cur;
+    rw_gnss_ekf_init(&ekf_t);
+    const double lat0 = 31.230000, lon0 = 121.473701;
+    const double dlat_per_m = 1.0 / 111132.0;
+    const double dlon_per_m = 1.0 / (111320.0 * cos(lat0 * M_PI / 180.0));
+
+    /* Drive North at 12 m/s on open highway (t=1..4s) */
+    for (int s = 0; s < 4; s++) {
+        double lat_true = lat0 + (12.0 * (double)s) * dlat_per_m;
+        assert(rw_gnss_ekf_update_gnss(&ekf_t, &b_open, lat_true, lon0, true, 15.0, 2.5, 4.0,
+            12.0, 0.0, 1000ULL + (uint64_t)(s * 1000)));
+    }
+    /* Lock level attitude while moving (gx=0.09 keeps moving state, yaw unaffected) */
+    assert(rw_gnss_ekf_predict_imu(&ekf_t, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.09, 0.0, 0.0, 4000ULL));
+    /* Enter 5-second tunnel (t=4..9s): brief uncompensated lateral impulse + 4.5s DR coast -> ~16 m East drift */
+    for (uint64_t t = 4050ULL; t <= 9000ULL; t += 50ULL) {
+        double ax_bias = (t <= 4450ULL) ? 7.6 : 0.0;
+        assert(rw_gnss_ekf_predict_imu(&ekf_t, ax_bias, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.09, 0.0, 0.0, t));
+    }
+    assert(rw_gnss_ekf_get_output(&ekf_t, &b_open, 9000ULL, &o_prev));
+    assert(o_prev.dead_reckoning);
+    double true_lat_exit = lat0 + (12.0 * 8.0) * dlat_per_m;
+    double pre_exit_err = rw_gnssd_haversine_m(true_lat_exit, lon0, o_prev.lat_deg, o_prev.lon_deg);
+    assert(pre_exit_err > 10.0 && pre_exit_err < 60.0);
+
+    /* Exit tunnel at t=9s..13s with clean highway GNSS fixes: verify smooth ramp & convergence */
+    double prev_p00 = ekf_t.P[0][0];
+    double max_single_jump = 0.0;
+    for (int k = 0; k < 5; k++) {
+        uint64_t ts = 9000ULL + (uint64_t)(k * 1000);
+        double t_lat = lat0 + (12.0 * (double)(8 + k)) * dlat_per_m;
+        double prev_e = ekf_t.x[0], prev_n = ekf_t.x[1];
+        /* Predict 1 s forward between exit fixes */
+        if (k > 0) {
+            for (uint64_t ti = ts - 950ULL; ti <= ts; ti += 50ULL) {
+                (void)rw_gnss_ekf_predict_imu(&ekf_t, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.09, 0.0, 0.0, ti);
+            }
+            prev_e = ekf_t.x[0];
+            prev_n = ekf_t.x[1];
+        }
+        assert(rw_gnss_ekf_update_gnss(&ekf_t, &b_open, t_lat, lon0, true, 15.0, 2.5, 4.0, 12.0, 0.0, ts));
+        double pull_step = sqrt((ekf_t.x[0] - prev_e) * (ekf_t.x[0] - prev_e) +
+                                (ekf_t.x[1] - prev_n) * (ekf_t.x[1] - prev_n));
+        if (pull_step > max_single_jump) max_single_jump = pull_step;
+        assert(ekf_t.P[0][0] >= 0.64 && ekf_t.P[0][0] <= prev_p00 + 2.5);
+        prev_p00 = ekf_t.P[0][0];
+        assert(rw_gnss_ekf_get_output(&ekf_t, &b_open, ts, &o_cur));
+    }
+    assert(ekf_t.tunnel_exit_count == 1u && ekf_t.tunnel_exit_epochs == 0u);
+    assert(max_single_jump <= 6.8); /* smooth bounded pull-in, zero jarring 15 m snap! */
+    double final_err = rw_gnssd_haversine_m(lat0 + (12.0 * 12.0) * dlat_per_m, lon0, o_cur.lat_deg, o_cur.lon_deg);
+    assert(final_err < 3.0);
+
+    /* 3. Tunnel-portal multipath lip spike immunity: 18 m sideways spike on first exit fix absorbed */
+    struct rw_gnss_ekf ekf_p;
+    rw_gnss_ekf_init(&ekf_p);
+    assert(rw_gnss_ekf_update_gnss(&ekf_p, &b_open, lat0, lon0, true, 15.0, 2.5, 4.0, 10.0, 0.0, 1000ULL));
+    for (uint64_t t = 1050ULL; t <= 5000ULL; t += 50ULL) {
+        (void)rw_gnss_ekf_predict_imu(&ekf_p, 0.0, 0.0, RW_EKF_GRAVITY_MPS2, true, 0.09, 0.0, 0.0, t);
+    }
+    double before_e = ekf_p.x[0];
+    double portal_lat = lat0 + 40.0 * dlat_per_m;
+    double portal_lon_spike = lon0 + 18.0 * dlon_per_m;
+    assert(rw_gnss_ekf_update_gnss(&ekf_p, &b_canyon, portal_lat, portal_lon_spike, true, 15.0, 4.0, 8.0, 10.0, 0.0, 5000ULL));
+    double portal_pull = fabs(ekf_p.x[0] - before_e);
+    assert(portal_pull <= 6.8); /* portal reflection bounded <= 6.8 m! */
+    printf("WAVE10_EKF_METRICS: scale(open=%.2f,l5cyn=%.2f,cyn=%.2f) cyn_lat_err=%.2fm "
+           "tunnel(pre=%.2fm,max_step=%.2fm,final=%.2fm) portal_pull=%.2fm\n",
+           b_open.eff_hacc_scale, b_l5_canyon.eff_hacc_scale, b_canyon.eff_hacc_scale,
+           lateral_err, pre_exit_err, max_single_jump, final_err, portal_pull);
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
     test_wave6_ekf_drift_suppression_and_gnssd_power();
+    test_wave10_urban_canyon_cn0_and_tunnel_exit_ekf();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }

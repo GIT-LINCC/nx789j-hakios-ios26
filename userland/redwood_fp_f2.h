@@ -220,6 +220,8 @@ enum rw_fp_f2_status {
 	RW_FP_F2_ERR_QTEE_NOT_READY     = -16,          /* live probe-qtee has not confirmed SMCINVOKE+SHM_BRIDGE */
 	RW_FP_F2_ERR_DMA_UNSAFE         = -17,          /* >=4 GiB, unaligned, overflow, or overlapping DMA */
 	RW_FP_F2_ERR_BUFFER_TOO_SMALL   = -18,          /* SHM buffer cannot hold marshaled MINK packet */
+	RW_FP_F2_ERR_CB_LOOP_LIMIT      = -19,          /* QTEE INBOUND_REQ callback hops exceeded cap */
+	RW_FP_F2_ERR_POOL_EXHAUSTED     = -20,          /* low-4GiB DMA slab pool has no free slot */
 	RW_FP_F2_ERR_NO_MATCH           = RW_BIO_ERR_NO_MATCH,
 };
 
@@ -485,5 +487,87 @@ int  rw_fp_f2_build_qseecompat_mod_cmd(const struct rw_fp_f2_qtee_gate *gate,
     const struct rw_gf95_shm_bridge_desc *in_shm, void *in_buf,
     const struct rw_gf95_shm_bridge_desc *out_shm, void *out_buf,
     struct rw_gf95_smcinvoke_invoke_desc *out_desc);
+
+/* ---- Wave 10: Low-4GiB DMA Page Pool & QTEE SHM_BRIDGE/SMCINVOKE Session FSM ---- */
+
+#define RW_GF95_DMA_POOL_MAX_SLOTS      8u
+#define RW_GF95_SMCINVOKE_MAX_CB_HOPS   8u
+
+enum rw_fp_f2_qtee_sess_state {
+	RW_FP_F2_QSESS_CLOSED           = 0,            /* boot default */
+	RW_FP_F2_QSESS_SHM_READY        = 1,
+	RW_FP_F2_QSESS_LOADER_OPEN      = 2,
+	RW_FP_F2_QSESS_TA_LOADED        = 3,
+	RW_FP_F2_QSESS_FAULTED          = 4,            /* fail-closed after error/abort */
+};
+
+struct rw_fp_f2_dma_pool {
+	bool     initialized;
+	uint64_t base_phys;                             /* strictly < 4 GiB, 4 KiB aligned */
+	void    *base_va;
+	uint32_t total_bytes;
+	uint32_t slot_bytes;
+	uint32_t num_slots;
+	uint32_t in_use_count;
+	uint32_t high_watermark;
+	bool     slot_in_use[RW_GF95_DMA_POOL_MAX_SLOTS];
+};
+
+struct rw_fp_f2_qtee_scm_ops {
+	int (*shm_bridge_create)(void *ctx, const struct rw_gf95_shm_bridge_desc *req,
+	    uint64_t *out_handle);
+	int (*shm_bridge_delete)(void *ctx, uint32_t smc_id, uint32_t arginfo, uint64_t handle);
+	int (*smcinvoke_exec)(void *ctx, const struct rw_gf95_smcinvoke_invoke_desc *desc,
+	    void *in_va, void *out_va, int32_t *out_smc_rc);
+	int (*handle_inbound_cb)(void *ctx, const void *cb_req, uint32_t cb_req_len,
+	    void *cb_resp, uint32_t *io_cb_resp_len);
+};
+
+struct rw_fp_f2_qtee_session {
+	bool                               initialized;
+	enum rw_fp_f2_qtee_sess_state      state;
+	const struct rw_fp_f2_qtee_gate   *gate;
+	struct rw_fp_f2_dma_pool          *pool;
+	const struct rw_fp_f2_qtee_scm_ops *scm_ops;
+	void                              *scm_ctx;
+
+	bool                               has_in_slot;
+	bool                               has_out_slot;
+	uint32_t                           in_slot_idx;
+	uint32_t                           out_slot_idx;
+	void                              *in_va;
+	void                              *out_va;
+	struct rw_gf95_shm_bridge_desc     in_shm;
+	struct rw_gf95_shm_bridge_desc     out_shm;
+
+	uint32_t                           loader_tzhandle;
+	uint32_t                           ta_tzhandle;
+
+	/* Lifecycle & audit counters */
+	uint32_t                           shm_created_count;
+	uint32_t                           shm_deleted_count;
+	uint32_t                           invoke_count;
+	uint32_t                           cb_hops_total;
+	uint32_t                           cb_loop_aborts;
+	uint32_t                           abort_count;
+};
+
+int  rw_fp_f2_dma_pool_init(struct rw_fp_f2_dma_pool *pool, const struct rw_fp_f2_qtee_gate *gate,
+    uint64_t base_phys, void *base_va, uint32_t total_bytes, uint32_t slot_bytes);
+int  rw_fp_f2_dma_pool_alloc(struct rw_fp_f2_dma_pool *pool, uint32_t *out_slot_idx,
+    uint64_t *out_phys, void **out_va, uint32_t *out_bytes);
+int  rw_fp_f2_dma_pool_free(struct rw_fp_f2_dma_pool *pool, uint32_t slot_idx);
+void rw_fp_f2_dma_pool_teardown(struct rw_fp_f2_dma_pool *pool);
+
+void rw_fp_f2_qtee_sess_init(struct rw_fp_f2_qtee_session *s, const struct rw_fp_f2_qtee_gate *gate,
+    struct rw_fp_f2_dma_pool *pool, const struct rw_fp_f2_qtee_scm_ops *scm_ops, void *scm_ctx);
+int  rw_fp_f2_qtee_sess_open(struct rw_fp_f2_qtee_session *s);
+int  rw_fp_f2_qtee_sess_load_ta(struct rw_fp_f2_qtee_session *s, const char *ta_name,
+    const char *ta_fw_dir, uint64_t ta_img_phys_opt, uint32_t ta_img_len, uint32_t mem_obj_handle_opt);
+int  rw_fp_f2_qtee_sess_send_ta_cmd(struct rw_fp_f2_qtee_session *s,
+    const void *cmd_buf, uint32_t cmd_len, void *resp_buf, uint32_t resp_cap,
+    uint32_t *out_resp_len);
+int  rw_fp_f2_qtee_sess_close(struct rw_fp_f2_qtee_session *s);
+void rw_fp_f2_qtee_sess_abort(struct rw_fp_f2_qtee_session *s);
 
 #endif /* _USERLAND_REDWOOD_FP_F2_H_ */
