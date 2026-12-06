@@ -1729,7 +1729,11 @@ iris_register_encoders_once(void)
 	}
 
 	void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
-	    RTLD_NOW | RTLD_GLOBAL);
+	    RTLD_LAZY | RTLD_NOLOAD);
+	if (vt == NULL) {
+		vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
+		    RTLD_LAZY | RTLD_LOCAL);
+	}
 	if (vt == NULL) {
 		iris_enc_log("iris_vt_enc[%d]: VideoToolbox dlopen failed\n", getpid());
 		return;
@@ -1747,12 +1751,15 @@ iris_register_encoders_once(void)
 	int32_t rating = 500;
 	int32_t qrating = 100;
 	int32_t hevc_main_profile = 1;
+	int32_t hevc_main10_profile = 2;
 	CFNumberRef cf_rating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
 	CFNumberRef cf_qrating = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &qrating);
 	CFNumberRef cf_hevc_prof = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &hevc_main_profile);
-	const void *hevc_prof_vals[1] = { cf_hevc_prof };
+	CFNumberRef cf_hevc_prof10 = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &hevc_main10_profile);
+	const void *hevc_prof_vals[2] = { cf_hevc_prof, cf_hevc_prof10 };
+	CFIndex hevc_prof_cnt = ((info.flags & IRIS_INFO_HEVC_MAIN10) != 0 && cf_hevc_prof10 != NULL) ? 2 : 1;
 	CFArrayRef cf_hevc_profs = cf_hevc_prof != NULL ?
-	    CFArrayCreate(kCFAllocatorDefault, hevc_prof_vals, 1, &kCFTypeArrayCallBacks) : NULL;
+	    CFArrayCreate(kCFAllocatorDefault, hevc_prof_vals, hevc_prof_cnt, &kCFTypeArrayCallBacks) : NULL;
 
 	OSStatus s_hevc = noErr, s_avc = noErr;
 	if ((info.codecs_mask & IRIS_CODEC_MASK_HEVC) != 0) {
@@ -1791,18 +1798,31 @@ iris_register_encoders_once(void)
 		CFRelease(d);
 	}
 	if (cf_hevc_profs) CFRelease(cf_hevc_profs);
+	if (cf_hevc_prof10) CFRelease(cf_hevc_prof10);
 	if (cf_hevc_prof) CFRelease(cf_hevc_prof);
 	if (cf_qrating) CFRelease(cf_qrating);
 	if (cf_rating) CFRelease(cf_rating);
-	iris_enc_log("iris_vt_enc[%d]: registered SM8750 Iris VPU v3.5 HW encoders (hvc1=%d avc1=%d rating=500 fw=%uB)\n",
-	    getpid(), (int)s_hevc, (int)s_avc, info.fw_size);
+	const char *pname = getprogname();
+	iris_enc_log("iris_vt_enc[%s:%d]: registered SM8750 Iris VPU v3.5 HW encoders (hvc1=%d avc1=%d main10=%u rating=500 fw=%uB)\n",
+	    (pname != NULL && pname[0] != '\0') ? pname : "?", getpid(),
+	    (int)s_hevc, (int)s_avc, (info.flags & IRIS_INFO_HEVC_MAIN10) != 0 ? 1u : 0u, info.fw_size);
 }
 
+__attribute__((visibility("default")))
 void
-nx789j_register_iris_video_encoders(void)
+nx789j_vt_register_encoders(void)
 {
 	static pthread_once_t once = PTHREAD_ONCE_INIT;
 	pthread_once(&once, iris_register_encoders_once);
 }
+
+#ifndef IRIS_VT_PLUGIN_BUILD
+__attribute__((visibility("default")))
+void
+nx789j_register_iris_video_encoders(void)
+{
+	nx789j_vt_register_encoders();
+}
+#endif
 
 #endif /* !IRIS_VT_HOST_TEST */

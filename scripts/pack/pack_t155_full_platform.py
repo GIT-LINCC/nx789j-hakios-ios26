@@ -333,6 +333,7 @@ for req in \
   "$SYNC/userland/camera_m3.h" \
   "$SYNC/userland/iris_vt_encoder.c" \
   "$SYNC/userland/iris_vt_decoder.c" \
+  "$SYNC/userland/iris_vt_plugin.c" \
   "$SYNC/userland/iris_dec_test.c" \
   "$SYNC/userland/audio_plugin.c" \
   "$SYNC/userland/bluetool_nx789j.c" \
@@ -437,6 +438,32 @@ printf 'int FigCapturePreloadShaders(void) {{ return 0; }}\n' > "$PACK/cmcapture
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 -dynamiclib \
   -install_name /System/Library/PrivateFrameworks/CMCapture.framework/CMCapture \
   -o "$PACK/CMCapture.dylib" "$PACK/cmcapture_stub.c"
+
+# 2.2b 3-TU arm64e libredwood-vt.dylib (system-wide native VideoToolbox H8.videodecoder + HEVCH9.videoencoder plugin)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
+  -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
+  -DIRIS_VT_PLUGIN_BUILD \
+  -install_name /redwood/lib/libredwood-vt.dylib \
+  -I"$SYS_INC" -I"$USR" \
+  -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+  -lm \
+  "$USR/iris_vt_plugin.c" \
+  "$USR/iris_vt_decoder.c" \
+  "$USR/iris_vt_encoder.c" \
+  -o "$BIN_OUT/libredwood-vt.dylib"
+"$CODESIGN" -f -s - "$BIN_OUT/libredwood-vt.dylib"
+"$CODESIGN" -v "$BIN_OUT/libredwood-vt.dylib"
+file "$BIN_OUT/libredwood-vt.dylib" | grep -q "arm64e (caps: PAC00)"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood-vt.dylib" | grep -q "/redwood/lib/libredwood-vt.dylib"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood-vt.dylib" | grep -q "PrivateFrameworks"
+! "$OTOOL_BIN" -L "$BIN_OUT/libredwood-vt.dylib" | grep -q "Metal"
+! grep -qia "annibale" "$BIN_OUT/libredwood-vt.dylib"
+VT_SYMS="$("$NM_BIN" -gU "$BIN_OUT/libredwood-vt.dylib")"
+for vsym in _H8Register _HEVCH9EncoderRegister _nx789j_vt_register_decoders _nx789j_vt_register_encoders; do
+  echo "$VT_SYMS" | grep -q "$vsym" || {{ echo "MISSING SYM in libredwood-vt: $vsym" >&2; exit 1; }}
+done
+echo "  [2b/12] libredwood-vt.dylib (3-TU arm64e PAC00 native VT plugin, 0 PrivateFrameworks/Metal) OK ($(stat -c%s "$BIN_OUT/libredwood-vt.dylib") B)"
+
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -Os -fblocks -dynamiclib -Wall -Wextra -Werror \
   -install_name /redwood/lib/libredwood-torch26.dylib \
@@ -452,14 +479,14 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   "$USR/camera_isp_spectra.c" \
   "$USR/camera_pdaf.c" \
   "$USR/cam3ad_client.c" \
-  "$USR/iris_vt_encoder.c" \
-  "$USR/iris_vt_decoder.c" \
+  "$BIN_OUT/libredwood-vt.dylib" \
   "$PACK/CMCapture.dylib" \
   -o "$BIN_OUT/libredwood-torch26.dylib"
 "$CODESIGN" -f -s - "$BIN_OUT/libredwood-torch26.dylib"
 "$CODESIGN" -v "$BIN_OUT/libredwood-torch26.dylib"
 file "$BIN_OUT/libredwood-torch26.dylib" | grep -q "arm64e (caps: PAC00)"
 "$OTOOL_BIN" -L "$BIN_OUT/libredwood-torch26.dylib" | grep -q "/redwood/lib/libredwood-torch26.dylib"
+"$OTOOL_BIN" -L "$BIN_OUT/libredwood-torch26.dylib" | grep -q "/redwood/lib/libredwood-vt.dylib"
 "$OTOOL_BIN" -L "$BIN_OUT/libredwood-torch26.dylib" | grep -q "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture"
 TORCH_SYMS="$("$NM_BIN" -gU "$BIN_OUT/libredwood-torch26.dylib")"
 for sym in \
@@ -516,21 +543,19 @@ xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
 file "$BIN_OUT/iris_enc_test" | grep -q "arm64e (caps: PAC00)"
 echo "  [4/9] iris_enc_test (4-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_enc_test") B)"
 
-# 2.4b 3-TU arm64e iris_dec_test (Iris VPU35 H.264/HEVC HW decode round-trip probe)
+# 2.4b 1-TU arm64e iris_dec_test (pure system-framework client: verifies native VT auto-load + 720p/1080p-P010/4K decode)
 xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=17.0 \
   -Os -fblocks -Wall -Wextra -Werror \
   -I"$SYS_INC" -I"$USR" \
   -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
   -lm \
   "$USR/iris_dec_test.c" \
-  "$USR/iris_vt_decoder.c" \
-  "$USR/iris_vt_encoder.c" \
   -o "$BIN_OUT/iris_dec_test"
 "$CODESIGN" -f -s - "$BIN_OUT/iris_dec_test"
 "$CODESIGN" -v "$BIN_OUT/iris_dec_test"
 file "$BIN_OUT/iris_dec_test" | grep -q "arm64e (caps: PAC00)"
-! strings "$BIN_OUT/iris_dec_test" | grep -qi "annibale"
-echo "  [4b/9] iris_dec_test (3-TU arm64e) OK ($(stat -c%s "$BIN_OUT/iris_dec_test") B)"
+! grep -qia "annibale" "$BIN_OUT/iris_dec_test"
+echo "  [4b/9] iris_dec_test (1-TU arm64e native VT auto-load + P010/4K) OK ($(stat -c%s "$BIN_OUT/iris_dec_test") B)"
 
 # 2.5 arm64e RedwoodAudio bundle (stereo/AEC/5-way route/M7 earpiece + v22 40ms voice prefill & 10Hz USB-C poll)
 grep -qE '#define[[:space:]]+LATENCY_MIC_STR_NORMAL[[:space:]]+480u' "$USR/audio_plugin.c"
@@ -891,6 +916,12 @@ strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"
 install -m 0755 "$BIN_OUT/cam3ad" "$STAGE/bin/cam3ad"
 install -m 0644 "$USR/com.redwood.cam3ad.plist" "$STAGE/LaunchDaemons/com.redwood.cam3ad.plist"
 install -m 0755 "$BIN_OUT/libredwood-torch26.dylib" "$STAGE/lib/libredwood-torch26.dylib"
+install -m 0755 "$BIN_OUT/libredwood-vt.dylib" "$STAGE/lib/libredwood-vt.dylib"
+mkdir -p "$STAGE/videodecoders" "$STAGE/videoencoders"
+ln -sfn /redwood/lib/libredwood-vt.dylib "$STAGE/videodecoders/H8.videodecoder"
+ln -sfn /redwood/lib/libredwood-vt.dylib "$STAGE/videoencoders/HEVCH9.videoencoder"
+grep -qa "VideoDecoders" "$STAGE/sbin/init"
+grep -qa "VideoEncoders" "$STAGE/sbin/init"
 install -m 0755 "$BIN_OUT/iris_enc_test" "$STAGE/bin/iris_enc_test"
 install -m 0755 "$BIN_OUT/iris_dec_test" "$STAGE/bin/iris_dec_test"
 install -m 0755 "$BIN_OUT/RedwoodAudio" "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
@@ -1281,6 +1312,9 @@ test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib" | a
 test "$(sha256sum "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal" | awk '{{print $1}}')" = "{metal_expected_sha}"
 "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/libvulkan_freedreno.dylib"
 "$CODESIGN" -v "$STAGE/lib/RedwoodMetal.bundle/RedwoodMetal"
+"$CODESIGN" -v "$STAGE/lib/libredwood-vt.dylib"
+test -L "$STAGE/videodecoders/H8.videodecoder"
+test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_bb.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_chrono.dylib"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_t112.dylib"
@@ -1550,6 +1584,8 @@ meta = {{
     "cam3ad_plist_sha": sha(stage / "LaunchDaemons/com.redwood.cam3ad.plist"),
     "torch26_sha": sha(stage / "lib/libredwood-torch26.dylib"),
     "torch26_bytes": (stage / "lib/libredwood-torch26.dylib").stat().st_size,
+    "vt_dylib_sha": sha(stage / "lib/libredwood-vt.dylib"),
+    "vt_dylib_bytes": (stage / "lib/libredwood-vt.dylib").stat().st_size,
     "iris_enc_test_sha": sha(stage / "bin/iris_enc_test"),
     "iris_enc_test_bytes": (stage / "bin/iris_enc_test").stat().st_size,
     "iris_dec_test_sha": sha(stage / "bin/iris_dec_test"),
@@ -1821,6 +1857,8 @@ def main(argv: list[str] | None = None) -> int:
         "cam3ad_plist_sha": rmeta["cam3ad_plist_sha"],
         "torch26_sha": rmeta["torch26_sha"],
         "torch26_bytes": rmeta["torch26_bytes"],
+        "vt_dylib_sha": rmeta.get("vt_dylib_sha", ""),
+        "vt_dylib_bytes": rmeta.get("vt_dylib_bytes", 0),
         "iris_enc_test_sha": rmeta["iris_enc_test_sha"],
         "iris_enc_test_bytes": rmeta["iris_enc_test_bytes"],
         "iris_dec_test_sha": rmeta.get("iris_dec_test_sha", ""),

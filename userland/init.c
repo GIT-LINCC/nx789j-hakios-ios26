@@ -2617,6 +2617,38 @@ main(int argc, char **argv, char **envp)
 				    fw_binds[i].rel);
 			}
 		}
+		/*
+		 * Non-destructive union bindfs overlays for native VideoToolbox HW plugin
+		 * discovery (/System/Library/VideoDecoders/H8.videodecoder and
+		 * /System/Library/VideoEncoders/HEVCH9.videoencoder -> /redwood/lib/libredwood-vt.dylib).
+		 * MNT_UNION keeps underlying stock files such as AV1SW.metallib visible.
+		 */
+		static const struct {
+			const char *rel;
+			const char *dst;
+		} vt_union_binds[] = {
+			{ "/videodecoders", "/System/Library/VideoDecoders" },
+			{ "/videoencoders", "/System/Library/VideoEncoders" },
+		};
+		for (i = 0; i < sizeof(vt_union_binds) / sizeof(vt_union_binds[0]); i++) {
+			const char *from = in_image(vt_union_binds[i].rel);
+			if (stat(from, &fw_st) != 0) {
+				continue;
+			}
+			struct stat dst_st;
+			int existed = (stat(vt_union_binds[i].dst, &dst_st) == 0);
+			if (!existed && !synthetic_dir(vt_union_binds[i].dst)) {
+				check(0, vt_union_binds[i].dst);
+				continue;
+			}
+			int flags = MNT_RDONLY | (existed ? MNT_UNION : 0);
+			int ok = mount("bindfs", vt_union_binds[i].dst, flags, (void *)from) == 0;
+			if (!ok) {
+				printf("  bindfs %s on %s (union=%d): %s\n", from,
+				    vt_union_binds[i].dst, existed, strerror(errno));
+			}
+			check(ok, vt_union_binds[i].rel);
+		}
 	}
 
 	printf("\n=== %d checks, %d failed ===\n", checks, failures);

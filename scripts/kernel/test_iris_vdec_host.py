@@ -723,6 +723,54 @@ static void test_kernel_decoder_suite(void) {
 	printf("  [PASS] kernel-12: 4K 10-bit HEVC Main10 (3840x2176, 8 DPB QC10C=%u B) fits 256MiB IOVA + 0 leaks\n",
 	    16818176u);
 
+	/* 13. 4K 10-bit HEVC Main10 with 12 DPB + 12 RAW frames (320 MiB internal / 384 MiB RAW IOVA strides) */
+	assert(IRIS_IOVA_SESSION_STRIDE == 0x14000000u);
+	assert(IRIS_IOVA_RAW_SESSION_STRIDE == 0x18000000u);
+	assert(IRIS_SMMU_MAX_TABLES >= 1024u);
+	assert(IRIS_IOVA_RAW_BASE + IRIS_MAX_SESSIONS * IRIS_IOVA_RAW_SESSION_STRIDE <= 0xe0000000u);
+	struct iris_session_params sp13;
+	memset(&sp13, 0, sizeof(sp13));
+	sp13.codec_type = IRIS_CODEC_HEVC;
+	sp13.width = 3840u;
+	sp13.height = 2160u;
+	sp13.domain = IRIS_DOMAIN_DECODER;
+	assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&sp13, 0, &proc1) == 0);
+	struct iris_session *s13 = &g_iris.sessions[sp13.session_id - 1u];
+	mock_drain_cmdq_all(NULL, NULL);
+	mock_push_psc(s13->wire_session_id, IRIS_CODEC_HEVC, 3840u, 2176u, 0u, 16u, 0x000a000au, 12u, 0u);
+	mock_push_bs_return(s13, 0u);
+	memset(&req, 0, sizeof(req));
+	req.session_id = sp13.session_id;
+	req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+	req.input_len = sizeof(bs_in);
+	req.in_tag = 1301ULL;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	assert(s13->is_10bit == true && s13->dpb_count == 12u && s13->raw_count == 12u);
+	assert(s13->y_stride == 7680u && s13->y_scanlines == 2176u && s13->uv_scanlines == 1088u);
+	assert(s13->intern_dpb.iova >= IRIS_IOVA_INTERNAL_BASE);
+	assert(s13->intern_dpb.iova + s13->intern_dpb.size <= IRIS_IOVA_INTERNAL_BASE + IRIS_IOVA_SESSION_STRIDE);
+	assert(s13->raw[11].iova + s13->raw[11].size <= IRIS_IOVA_RAW_BASE + IRIS_IOVA_RAW_SESSION_STRIDE);
+	uint8_t *uhd_y = calloc((size_t)7680u * 2160u, 1u);
+	uint8_t *uhd_uv = calloc((size_t)7680u * 1080u, 1u);
+	assert(uhd_y != NULL && uhd_uv != NULL);
+	mock_push_bs_return(s13, 1u);
+	mock_fill_raw_and_push(s13, 11u, 1302ULL, 0x6cu, 0x93u, 0u, false, 0u);
+	req.in_tag = 1302ULL;
+	req.out_user_y = (uint64_t)(uintptr_t)uhd_y;
+	req.out_user_uv = (uint64_t)(uintptr_t)uhd_uv;
+	req.out_stride = 7680u;
+	assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+	assert(req.flags == IRIS_FRAME_DECODED && req.out_tag == 1302ULL);
+	assert(uhd_y[(size_t)2159u * 7680u + 7679u] == 0x6cu);
+	assert(uhd_uv[(size_t)1079u * 7680u + 7679u] == 0x93u);
+	free(uhd_y);
+	free(uhd_uv);
+	uint32_t sid13 = sp13.session_id;
+	mock_auto_reply_close(s13);
+	assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&sid13, 0, &proc1) == 0);
+	assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u && g_mock_iova_zero_hits == 0u);
+	printf("  [PASS] kernel-13: 4K 10-bit HEVC Main10 (12 DPB + 12 RAW, 320MiB/384MiB IOVA) + full P010 copyout + 0 leaks\n");
+
 	free(out_y);
 	free(out_uv);
 	free((void *)g_iris.uc_region.kva);
@@ -866,10 +914,19 @@ typedef void *VTDecodeFrameRef;
 static int g_cf_allocs = 0;
 static int g_cf_bad_ref_aborts = 0;
 
+static bool mock_is_const_cfstr(CFTypeRef obj) {
+	if (!obj || (uintptr_t)obj <= 0x10000u) return false;
+	const char *s = (const char *)obj;
+	if (s[0] != 'c' || s[1] != 'o' || s[2] != 'm' || s[3] != '.') return false;
+	return strcmp(s, "com.redwood.videotoolbox.videodecoder.iris.avc") == 0 ||
+	    strcmp(s, "com.redwood.videotoolbox.videodecoder.iris.hevc") == 0;
+}
+
 static CFTypeRef CFRetain(CFTypeRef obj) {
 	if (!obj) return NULL;
 	const struct mock_cf_hdr *h = (const struct mock_cf_hdr *)obj;
-	if (h->magic != MK_MAGIC) {
+	if ((uintptr_t)obj <= 0x10000u || h->magic != MK_MAGIC) {
+		if (mock_is_const_cfstr(obj)) return obj;
 		g_cf_bad_ref_aborts++;
 		abort();
 	}
@@ -880,7 +937,8 @@ static CFTypeRef CFRetain(CFTypeRef obj) {
 static void CFRelease(CFTypeRef obj) {
 	if (!obj) return;
 	struct mock_cf_hdr *h = (struct mock_cf_hdr *)obj;
-	if (h->magic != MK_MAGIC) {
+	if ((uintptr_t)obj <= 0x10000u || h->magic != MK_MAGIC) {
+		if (mock_is_const_cfstr(obj)) return;
 		g_cf_bad_ref_aborts++;
 		abort();
 	}
@@ -1013,6 +1071,13 @@ static OSStatus VTRegisterVideoDecoderWithInfo(CMVideoCodecType c, CFDictionaryR
     OSStatus (*fn)(CMVideoCodecType, CFAllocatorRef, CFTypeRef *)) {
 	assert(info != NULL);
 	assert(CFDictionaryGetValue(info, kVTVideoDecoder_IsHardwareAccelerated) == kCFBooleanTrue);
+	const char *impl_id = (const char *)CFDictionaryGetValue(info, CFSTR("CMClassImplementationID"));
+	assert(impl_id != NULL);
+	if (c == kCMVideoCodecType_H264) {
+		assert(strcmp(impl_id, "com.redwood.videotoolbox.videodecoder.iris.avc") == 0);
+	} else {
+		assert(strcmp(impl_id, "com.redwood.videotoolbox.videodecoder.iris.hevc") == 0);
+	}
 	g_reg_factory = fn;
 	if (g_reg_count < 4) g_reg_codecs[g_reg_count++] = c;
 	return noErr;
@@ -1159,6 +1224,10 @@ static int iris_dec_sys_ioctl(int fd, unsigned long cmd, void *arg) {
 }
 
 #include "iris_vt_decoder.c"
+
+static uint32_t g_enc_reg_calls = 0;
+void nx789j_vt_register_encoders(void) { g_enc_reg_calls++; }
+#include "iris_vt_plugin.c"
 
 static void test_avcc_hvcc_and_annexb(void) {
 	/* 1. avcC High (100) vs High10 (110) / 4:2:2 (122) / 4:4:4 (244) */
@@ -1332,10 +1401,71 @@ static void test_vt_decoder_lifecycle(void) {
 	printf("  [PASS] user-2: VT lifecycle + integer tokens + MORE_READY elision + uv bounce + P010 xf20 + 0 leaks\n");
 }
 
+static void test_plugin_entry_and_4k_p010(void) {
+	/* 1. Native VideoToolbox plugin entry points (H8Register + HEVCH9EncoderRegister) */
+	g_reg_count = 0;
+	g_enc_reg_calls = 0;
+	H8Register();
+	HEVCH9EncoderRegister();
+	assert(g_reg_count == 3u && g_enc_reg_calls == 1u);
+	assert(g_reg_codecs[0] == kCMVideoCodecType_H264);
+	assert(g_reg_codecs[1] == kCMVideoCodecType_HEVC);
+	assert(g_reg_codecs[2] == IRIS_DEC_CODEC_HEV1);
+
+	/* 2. DecoderID + UsingHardwareAcceleratedVideoDecoder + SupportedProperties + 4K P010 (x420) decode */
+	CFTypeRef obj4k = NULL;
+	assert(g_reg_factory(kCMVideoCodecType_HEVC, kCFAllocatorDefault, &obj4k) == noErr && obj4k != NULL);
+	CFTypeRef prop_val = NULL;
+	assert(iris_dec_vt_copy_property(obj4k, CFSTR("DecoderID"), kCFAllocatorDefault, &prop_val) == noErr);
+	assert(prop_val != NULL && strcmp((const char *)prop_val, "com.redwood.videotoolbox.videodecoder.iris.hevc") == 0);
+	CFRelease(prop_val);
+	prop_val = NULL;
+	assert(iris_dec_vt_copy_property(obj4k, CFSTR("UsingHardwareAcceleratedVideoDecoder"), kCFAllocatorDefault, &prop_val) == noErr);
+	assert(prop_val == kCFBooleanTrue);
+	CFRelease(prop_val);
+	CFDictionaryRef sup_props = NULL;
+	assert(iris_dec_vt_copy_supported_properties(obj4k, &sup_props) == noErr && sup_props != NULL);
+	assert(CFDictionaryGetValue(sup_props, CFSTR("DecoderID")) != NULL);
+	assert(CFDictionaryGetValue(sup_props, CFSTR("UsingHardwareAcceleratedVideoDecoder")) != NULL);
+	CFRelease(sup_props);
+
+	uint8_t hvcc4k[32];
+	memset(hvcc4k, 0, sizeof(hvcc4k));
+	hvcc4k[0] = 1; hvcc4k[16] = 1; hvcc4k[17] = 2; hvcc4k[18] = 2; hvcc4k[21] = 0xff; hvcc4k[22] = 0;
+	struct mock_data d_hvcc4k = { { MK_MAGIC, MK_DATA, 100 }, hvcc4k, sizeof(hvcc4k) };
+	struct mock_dict atoms4k = { { MK_MAGIC, MK_DICT, 100 }, { CFSTR("hvcC") }, { &d_hvcc4k }, 1 };
+	struct mock_fmt fmt4k = { { MK_MAGIC, MK_FMT, 100 }, kCMVideoCodecType_HEVC, { 3840, 2160 }, &atoms4k, false };
+	uintptr_t fake_sess[4] = { 0xcafebabeULL, 0x55667788ULL, 0, 0 };
+	VTDecoderSessionRef borrowed_sess = (VTDecoderSessionRef)fake_sess;
+
+	assert(iris_dec_vt_start_session(obj4k, borrowed_sess, &fmt4k) == noErr);
+	assert(g_last_pb_fmt == (int32_t)kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+
+	g_mock_decode_mode = 0;
+	g_pb_y_stride = 7680u;
+	g_pb_uv_stride = 7680u;
+	g_pb_height = 2160u;
+	g_emit_count = 0;
+	uint8_t hevc_idr[] = { 0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x00 };
+	struct mock_block blk4k = { { MK_MAGIC, MK_BLOCK, 100 }, hevc_idr, sizeof(hevc_idr), false };
+	struct mock_sample smp4k = { { MK_MAGIC, MK_SAMPLE, 100 }, &blk4k, NULL };
+	VTDecodeInfoFlags iflags = 0;
+	assert(iris_dec_vt_decode_frame(obj4k, (VTDecodeFrameRef)(uintptr_t)4096u, &smp4k, 0, &iflags) == noErr);
+	assert(g_emit_count == 1u && g_emits[0].ref == (VTDecodeFrameRef)(uintptr_t)4096u);
+	assert(g_emits[0].status == noErr && g_emits[0].has_image && g_emits[0].uv_last_row_byte == 0x5Au);
+
+	assert(iris_dec_vt_invalidate(obj4k) == noErr);
+	iris_dec_vt_finalize(obj4k);
+	CFRelease(obj4k);
+	assert(g_cf_bad_ref_aborts == 0 && g_cf_allocs == 0);
+	printf("  [PASS] user-3: H8Register/HEVCH9EncoderRegister + DecoderID + 4K P010 (x420) decode + 0 leaks\n");
+}
+
 int main(void) {
 	printf("=== Suite B: Userland 23G90 iris_vt_decoder.c ASan+UBSan Suite ===\n");
 	test_avcc_hvcc_and_annexb();
 	test_vt_decoder_lifecycle();
+	test_plugin_entry_and_4k_p010();
 	printf("SUITE_B_USERLAND_PASS\n");
 	return 0;
 }
@@ -1357,6 +1487,8 @@ def main() -> int:
         dev_inc / "nx789j_iris_hw.c",
         dev_inc / "nx789j_iris_hfi.c",
         usr_dir / "iris_vt_decoder.c",
+        usr_dir / "iris_vt_encoder.c",
+        usr_dir / "iris_vt_plugin.c",
         usr_dir / "iris_dec_test.c",
         usr_dir / "inject_torch26.c",
     ]
@@ -1365,7 +1497,7 @@ def main() -> int:
         assert b"\r" not in raw, f"CRLF detected in {p}"
         if p.name != "inject_torch26.c":
             assert b"annibale" not in raw.lower(), f"Stale identifier detected in {p}"
-    print(f"  [PASS] hygiene: {len(iris_files)}/8 files pure LF (CR=0) & clean identifiers")
+    print(f"  [PASS] hygiene: {len(iris_files)}/{len(iris_files)} files pure LF (CR=0) & clean identifiers")
 
     cc = os.environ.get("CC", "cc")
     with tempfile.TemporaryDirectory(prefix="iris_vdec_host_") as td:

@@ -219,7 +219,22 @@ extern int FigCapturePreloadShaders(void);
 extern OSStatus redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, void **out);
 extern OSStatus VTSessionSetProperty(CFTypeRef session, CFStringRef propertyKey, CFTypeRef propertyValue);
 extern OSStatus VTSessionSetProperties(CFTypeRef session, CFDictionaryRef propertyDictionary);
-extern void nx789j_register_iris_video_decoders(void);
+extern void nx789j_vt_register_decoders(void);
+extern void nx789j_vt_register_encoders(void);
+
+__attribute__((visibility("default")))
+void
+nx789j_register_iris_video_decoders(void)
+{
+	nx789j_vt_register_decoders();
+}
+
+__attribute__((visibility("default")))
+void
+nx789j_register_iris_video_encoders(void)
+{
+	nx789j_vt_register_encoders();
+}
 
 static bool metal_left_alone;
 static bool preload_shaders_allowed;
@@ -1122,7 +1137,7 @@ emit_node_error(id self, SEL selector, id nodeError)
 }
 
 /* Register SM8750 Iris VPU v3.5 hardware H.265/H.264 video encoders (userland/iris_vt_encoder.c). */
-extern void nx789j_register_iris_video_encoders(void);
+/* Encoder registration forwarded via libredwood-vt.dylib (nx789j_register_iris_video_encoders) */
 
 /* Register Apple's software HEVC encoder in VCPHEVC.videocodec with VideoToolbox for HEIC still encoding. */
 static void

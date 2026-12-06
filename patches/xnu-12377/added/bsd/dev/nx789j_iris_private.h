@@ -177,8 +177,8 @@ typedef uintptr_t vm_offset_t;
  *   UC_REGION  : 0x25800000 .. 0x25b00000 (3 MiB)
  *   SFR_REGION : 0x25c00000 .. 0x25c01000 (4 KiB)
  *   BITSTREAM  : 0x26000000 .. 0x2e000000 (4 sessions x 32 MiB)
- *   INTERNAL   : 0x30000000 .. 0x70000000 (4 sessions x 256 MiB: fits 4K STAGE_2 BIN+DPB)
- *   RAW        : 0x80000000 .. 0xc0000000 (4 sessions x 256 MiB)
+ *   INTERNAL   : 0x30000000 .. 0x80000000 (4 sessions x 320 MiB: fits 4K 10-bit Main10 12-DPB)
+ *   RAW        : 0x80000000 .. 0xe0000000 (4 sessions x 384 MiB: fits 4K 10-bit P010 16-RAW)
  */
 #define IRIS_IOVA_UC_BASE               0x25800000u
 #define IRIS_IOVA_UC_SIZE               0x00300000u
@@ -187,9 +187,9 @@ typedef uintptr_t vm_offset_t;
 #define IRIS_IOVA_BITSTREAM_BASE        0x26000000u
 #define IRIS_IOVA_BITSTREAM_STRIDE      0x02000000u
 #define IRIS_IOVA_INTERNAL_BASE         0x30000000u
-#define IRIS_IOVA_SESSION_STRIDE        0x10000000u
+#define IRIS_IOVA_SESSION_STRIDE        0x14000000u
 #define IRIS_IOVA_RAW_BASE              0x80000000u
-#define IRIS_IOVA_RAW_SESSION_STRIDE    0x10000000u
+#define IRIS_IOVA_RAW_SESSION_STRIDE    0x18000000u
 #define IRIS_IOVA_DEV_QTIMER            0xffade000u
 #define IRIS_PHYS_DEV_QTIMER            0x17421000ULL
 #define IRIS_IOVA_DEV_QDSS              0xffadf000u
@@ -372,7 +372,7 @@ typedef uintptr_t vm_offset_t;
 #define IRIS_MAX_WIDTH                   4096u
 #define IRIS_MAX_HEIGHT                  4096u
 #define IRIS_MIN_DIM                     64u
-#define IRIS_SMMU_MAX_TABLES             512u
+#define IRIS_SMMU_MAX_TABLES             1024u
 
 struct hfi_queue_table_header {
 	uint32_t version;
