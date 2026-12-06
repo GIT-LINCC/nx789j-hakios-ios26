@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-17).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-18).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -14,15 +14,17 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     slew bounds, low-batt hysteresis, stall latch, Wave-15 thermal-efficiency slope,
     Wave-16 single-exec `--com7-burst` jitter-free live collection)
   - COM6 boot serial log audit (`nx789j.fan.serial.v1`: 0x1ee hard-skip, APSS owner=0,
-    zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check)
+    zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check, ANSI/NUL sanitization)
   - Wave-17 cross-wave read-only regression gate (`--compare BASE_JSON CUR_JSON`,
     `nx789j.fan.diff.v1`, exit code 2 on regression)
+  - Wave-18 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
+    /var/jb/usr/bin/sh -c` + ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
     SVG, COM6 serial summary, diff report, zero external CDN/JS, strict html.escape XSS safety)
     & Markdown (--report-md)
 
 Modes:
-  --offline-fixture <all|series|serial|serial-all|diff-all|boot-idle|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
+  --offline-fixture <all|series|serial|serial-all|diff-all|boot-idle|v58-wave6-live|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
   --stdin [--diag-file PATH] [--raw-stats STR] [--expect-profile PROFILE]
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
@@ -57,6 +59,7 @@ VALID_MODES = {"off", "quiet", "auto", "low", "mid", "max", "manual"}
 VALID_PROFILES = (
     "any",
     "boot-idle",
+    "v58-wave6-live",
     "auto-running",
     "low-batt-cap",
     "stalled",
@@ -94,6 +97,8 @@ INT_KEYS = (
 NULLABLE_INT_KEYS = ("soc_dc", "batt_dc", "batt_soc")
 
 # Strictly read-only commands used in --com7 mode (never write sysctls or invoke setuid write paths).
+HOT_RUN_SH = "/var/jb/usr/bin/sh"
+ALLOWED_READONLY_SYSCTLS = frozenset({"hw.nx789j_fan_stats"})
 READONLY_JSON_CMD = (
     "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json; "
     "else /var/jb/usr/libexec/rw-fanctl json; fi"
@@ -102,11 +107,16 @@ READONLY_DIAG_CMD = (
     "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl diag; "
     "else /var/jb/usr/libexec/rw-fanctl diag; fi"
 )
-READONLY_STATS_CMD = "sysctl -n hw.nx789j_fan_stats"
+READONLY_STATS_CMD = (
+    "if [ -x /usr/sbin/sysctl ]; then /usr/sbin/sysctl -n hw.nx789j_fan_stats; "
+    "else sysctl -n hw.nx789j_fan_stats; fi"
+)
+LEGACY_READONLY_STATS_CMD = "sysctl -n hw.nx789j_fan_stats"
 ALLOWED_READONLY_COM7_CMDS = frozenset({
     READONLY_JSON_CMD,
     READONLY_DIAG_CMD,
     READONLY_STATS_CMD,
+    LEGACY_READONLY_STATS_CMD,
 })
 BURST_MIN_COUNT = 2
 BURST_MAX_COUNT = 30
@@ -116,6 +126,28 @@ READONLY_BURST_CMD_RE = re.compile(
     r"if \[ -x /redwood/bin/rw-fanctl \]; then /redwood/bin/rw-fanctl json-burst ([0-9]{1,2}) ([0-9]{2,4}); "
     r"else /var/jb/usr/libexec/rw-fanctl json-burst \1 \2; fi"
 )
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+CTRL_BYTES_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+HOT_SYSCTL_PREFIX_RE = re.compile(r"^status=(\d+):\s*(.*)$")
+HOT_EXIT_LINE_RE = re.compile(r"^\[exit=(-?\d+)\]$")
+
+
+def _sanitize_serial_bytes(raw: bytes | str) -> str:
+    """Decode raw COM6/COM7 bytes, strip NUL/ANSI/C0 control noise, normalize to pure LF (Wave 18)."""
+    if isinstance(raw, bytes):
+        text = raw.replace(b"\x00", b"").decode("utf-8", errors="replace")
+    else:
+        text = raw.replace("\x00", "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = ANSI_ESCAPE_RE.sub("", text)
+    text = CTRL_BYTES_RE.sub("", text)
+    return text
+
+
+def _strip_hot_run_trailer(text: str) -> str:
+    """Remove trailing `[exit=N]` summary lines emitted by `scripts/host/hot.py run`."""
+    lines = [ln for ln in text.splitlines() if not HOT_EXIT_LINE_RE.match(ln.strip())]
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def _is_strict_int(v: Any) -> bool:
@@ -206,7 +238,8 @@ def parse_diag_text(diag_text: str) -> dict[str, Any]:
 
 def extract_json_and_diag_from_stream(text: str) -> tuple[str, str | None, str | None]:
     """Split combined stdin capture into (json_line, optional_diag_text, optional_raw_stats)."""
-    lines = text.splitlines()
+    clean = _strip_hot_run_trailer(_sanitize_serial_bytes(text))
+    lines = clean.splitlines()
     json_line: str | None = None
     diag_lines: list[str] = []
     raw_stats: str | None = None
@@ -230,8 +263,10 @@ def extract_json_and_diag_from_stream(text: str) -> tuple[str, str | None, str |
             if s.startswith("advice="):
                 in_diag = False
             continue
-        if raw_stats is None and "ready=" in s and "broken=" in s and "duty=" in s and "rpm=" in s:
-            raw_stats = s
+        m_sc = HOT_SYSCTL_PREFIX_RE.match(s)
+        cand = m_sc.group(2).strip() if (m_sc and m_sc.group(1) == "0") else s
+        if raw_stats is None and "ready=" in cand and "broken=" in cand and "duty=" in cand and "rpm=" in cand:
+            raw_stats = cand
 
     if json_line is None:
         raise ValueError("No JSON object line found in input stream")
@@ -403,7 +438,7 @@ def verify_telemetry(
                   "21/21 diag fields match JSON" if not mismatches else "; ".join(mismatches[:8]))
 
     # 4. Profile-specific assertions
-    if expect_profile == "boot-idle":
+    if expect_profile in ("boot-idle", "v58-wave6-live"):
         boot_ok = (
             status == "OK"
             and mode == "off"
@@ -422,6 +457,18 @@ def verify_telemetry(
         if raw_stats is not None:
             gpio_low = "g210=0/0" in raw_stats and "broken=0" in raw_stats and "stall=0" in raw_stats
             add_check("boot_idle_tlmm_g210_low", gpio_low, "g210=0/0 verified" if gpio_low else raw_stats[:120])
+        if expect_profile == "v58-wave6-live":
+            live_ok = (
+                data["soc_dc"] is not None
+                and data["batt_dc"] is not None
+                and data["batt_soc"] is not None
+                and (not data["low_batt_cap"])
+            )
+            add_check(
+                "profile_v58_wave6_live_sensors",
+                live_ok,
+                f"soc_dc={data['soc_dc']} batt_dc={data['batt_dc']} batt_soc={data['batt_soc']} low_batt_cap={data['low_batt_cap']}",
+            )
     elif expect_profile == "auto-running":
         ok = status == "OK" and mode in ("auto", "quiet") and data["running"] and data["duty"] > 0
         add_check("profile_auto_running", ok, f"status={status} mode={mode} running={data['running']} duty={data['duty']}")
@@ -476,7 +523,7 @@ MONOTONIC_SERIES_KEYS = (
 
 def parse_series_stream(text: str) -> list[str]:
     """Parse NDJSON lines or a JSON array of telemetry objects into raw JSON strings."""
-    stripped = text.strip()
+    stripped = _strip_hot_run_trailer(_sanitize_serial_bytes(text)).strip()
     if not stripped:
         return []
     if stripped.startswith("["):
@@ -865,7 +912,8 @@ SPMI_ERR_RE = re.compile(r"rm-fan:\s+PM8550@1\s+.*\b(status=0x|readback=0x)")
 
 
 def verify_serial_log(log_text: str, expect_boot_silent: bool = False) -> dict[str, Any]:
-    """Audit COM6 / kernel boot serial log for rm-fan zero-write & safety invariants (Wave 14)."""
+    """Audit COM6 / kernel boot serial log for rm-fan zero-write & safety invariants (Wave 14-18)."""
+    log_text = _sanitize_serial_bytes(log_text)
     checks: list[dict[str, Any]] = []
 
     def add_check(name: str, ok: bool, detail: str = "") -> None:
@@ -1112,6 +1160,16 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
             "err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 spin_min=0 "
             "thrash=0 lowbatt=0 batt_soc=78"
         )
+    elif profile == "v58-wave6-live":
+        # Exact NX789J live hardware capture from t155-full-platform-v58-wave6 (#1081):
+        # batt_c=35 batt_dc=400 soc_dc=515 err=0 lowbatt=0 batt_soc=45
+        base.update(soc_dc=515, batt_dc=400, batt_soc=45)
+        raw_stats = (
+            "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=400 "
+            "soc_dc=515 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
+            "spin_min=0 thrash=0 lowbatt=0 batt_soc=45"
+        )
     elif profile == "auto-running":
         base.update(
             mode="auto", running=True, duty=62, want_duty=62, auto_mode=2, auto_duty=62,
@@ -1186,6 +1244,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
 
     profiles = (
         "boot-idle",
+        "v58-wave6-live",
         "auto-running",
         "low-batt-cap",
         "stalled",
@@ -1277,6 +1336,7 @@ def _find_hot_py(explicit: str | None) -> Path:
         raise FileNotFoundError(f"Specified hot.py not found: {explicit}")
     repo_root = Path(__file__).resolve().parents[2]
     for cand in (
+        repo_root / "scripts" / "host" / "hot.py",
         repo_root / "scripts" / "hot.py",
         repo_root / "tools" / "hot.py",
         Path("hot.py"),
@@ -1286,19 +1346,48 @@ def _find_hot_py(explicit: str | None) -> Path:
     raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin")
 
 
+def _run_readonly_com7_sysctl(hot_py: Path, port: str, name: str, timeout_s: int) -> str:
+    """Execute a strictly allowlisted read-only `hot.py sysctl <name>` (zero value arg, zero writes, Wave 18)."""
+    if name not in ALLOWED_READONLY_SYSCTLS:
+        raise RuntimeError(f"Refusing non-allowlisted / non-readonly sysctl: {name}")
+    proc = subprocess.run(
+        [sys.executable, str(hot_py), "--port", port, "sysctl", name],
+        capture_output=True,
+        text=False,
+        timeout=timeout_s,
+    )
+    out = _sanitize_serial_bytes(proc.stdout)
+    err = _sanitize_serial_bytes(proc.stderr)
+    if proc.returncode != 0 and not out.strip():
+        raise RuntimeError(f"COM7 read-only sysctl failed (rc={proc.returncode}): {err.strip()}")
+    for line in out.splitlines():
+        s = line.strip()
+        m = HOT_SYSCTL_PREFIX_RE.match(s)
+        if m:
+            st = int(m.group(1))
+            if st != 0:
+                raise RuntimeError(f"COM7 sysctl {name} returned status={st}: {m.group(2)}")
+            return m.group(2).strip()
+        if "ready=" in s and "duty=" in s:
+            return s
+    return out.strip()
+
+
 def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int) -> str:
-    """Execute a strictly allowlisted read-only command via hot.py over COM7 (zero writes ever)."""
+    """Execute a strictly allowlisted read-only command via real `scripts/host/hot.py run /var/jb/usr/bin/sh -c`."""
     if not _is_allowed_readonly_com7_cmd(cmd):
         raise RuntimeError(f"Refusing non-allowlisted / non-readonly command: {cmd}")
     proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "exec", cmd],
+        [sys.executable, str(hot_py), "--port", port, "run", HOT_RUN_SH, "-c", cmd],
         capture_output=True,
-        text=True,
+        text=False,
         timeout=timeout_s,
     )
-    if proc.returncode != 0 and not proc.stdout.strip():
-        raise RuntimeError(f"COM7 read-only command failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return proc.stdout
+    out = _strip_hot_run_trailer(_sanitize_serial_bytes(proc.stdout))
+    err = _sanitize_serial_bytes(proc.stderr)
+    if proc.returncode != 0 and not out.strip():
+        raise RuntimeError(f"COM7 read-only command failed (rc={proc.returncode}): {err.strip()}")
+    return out
 
 
 def _extract_first_json_line(text: str) -> str | None:
@@ -1310,11 +1399,11 @@ def _extract_first_json_line(text: str) -> str | None:
 
 
 def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeout_s: int) -> dict[str, Any]:
-    """Read-only live capture over COM7 for Coordinator's post-flash harness."""
+    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_RUN + OP_SYSCTL)."""
     hot_py = _find_hot_py(hot_py_arg)
     json_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
     diag_out = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_CMD, timeout_s)
-    stats_out = _run_readonly_com7_cmd(hot_py, port, READONLY_STATS_CMD, timeout_s)
+    stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
 
     jline = _extract_first_json_line(json_out)
     if jline is None:
@@ -2386,11 +2475,11 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-17).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-18).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "serial", "serial-all", "diff-all", "boot-idle", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "serial-all", "diff-all", "boot-idle", "v58-wave6-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
@@ -2500,7 +2589,7 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
         elif args.serial_log:
-            txt = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
+            txt = _sanitize_serial_bytes(Path(args.serial_log).read_bytes())
             verdict = verify_serial_log(txt, expect_boot_silent=args.expect_boot_silent)
         elif args.serial_stdin:
             verdict = verify_serial_log(sys.stdin.read(), expect_boot_silent=args.expect_boot_silent)

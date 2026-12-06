@@ -1153,9 +1153,14 @@ static void test_stats_parsing(void) {
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=40 target=0 auto=1 auto_duty=40 running=1 rpm=9200", &t));
     assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_QUIET);
 
-    /* Off state */
+    /* Off state + Wave-18 exact live NX789J v58-wave6 capture (#1081) */
     assert(rw_fan_parse_stats("ready=1 broken=0 duty=0 target=0 auto=0 running=0 rpm=0 batt_dc=310 soc_dc=412", &t));
     assert(rw_fan_classify_mode(&t) == RW_FAN_MODE_OFF && !rw_fan_is_active(&t));
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 rpm=0 pulses=0 "
+        "starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=400 soc_dc=515 err=0 want=0 ramp=0 "
+        "chgr=0 stall=0 kicks=0 recov=0 degraded=0 spin_min=0 thrash=0 lowbatt=0 batt_soc=45", &t));
+    assert(t.valid && t.ready && !t.broken && !t.low_batt_cap && t.batt_dc == 400 && t.soc_dc == 515 && t.batt_soc == 45);
 
     /* Out-of-range clamping & unknown extra keys ignored safely */
     const char *s6 = "foo=bar =bad key= ready=1 duty=180 target=-5 want=120 auto=99 running=0 rpm=0 verylongkeyname_01234567890123456789=1";
@@ -2177,7 +2182,114 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         assert "http://" not in dah and "https://" not in dah
         assert "## Cross-Wave Diff Summary" in dam_b.decode("utf-8")
 
-    # Direct allowlist security test on _run_readonly_com7_cmd & Wave-16 burst whitelist
+        # Wave-18: #1081 real v58-wave6 hardware capture fixture + exact `scripts/host/hot.py` protocol mock
+        r_w6live = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave6-live"],
+            capture_output=True, text=True,
+        )
+        assert r_w6live.returncode == 0, f"v58-wave6-live fixture failed:\n{r_w6live.stdout}\n{r_w6live.stderr}"
+        vw6 = json.loads(r_w6live.stdout)
+        assert vw6["verdict"] == "PASS" and vw6["telemetry"]["batt_dc"] == 400 and vw6["telemetry"]["soc_dc"] == 515
+        assert vw6["telemetry"]["batt_soc"] == 45 and vw6["telemetry"]["low_batt_cap"] is False
+        assert {c["name"]: c["ok"] for c in vw6["checks"]}.get("profile_v58_wave6_live_sensors") is True
+
+        # Exact `scripts/host/hot.py` protocol mock:
+        #   - `--port COM7 sysctl hw.nx789j_fan_stats` (strictly NO value arg!) -> raw bytes `status=0: ...\x00\n`
+        #   - `--port COM7 run /var/jb/usr/bin/sh -c <cmd>` -> ANSI + NUL + CRLF + `[exit=0]\n`
+        real_hot_log = tdp / "real_hot_calls.log"
+        mock_real_hot = tdp / "mock_real_hot.py"
+        w6_j, w6_d, w6_raw = (
+            json.dumps(vw6["telemetry"], separators=(",", ":")),
+            "NX789J Cooling Fan Diagnostics\n"
+            "status=OK mode=off ready=1 broken=0 stalled=0 degraded=0 low_batt_cap=0\n"
+            "pwm: active=0% want=0% target=0% auto=0 auto_duty=0% ramp=0 chgr_fast=0\n"
+            "tach: rpm=0 running=0 dark_pause=0\n"
+            "thermal: soc=51.5°C batt=40.0°C batt_soc=45\n"
+            "wear: starts=0 stops=0 spin_min=0 kicks=0 recov=0 thrash=0 spmi_err=0\n"
+            "advice=healthy\n",
+            "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_c=35 batt_dc=400 "
+            "soc_dc=515 err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 "
+            "spin_min=0 thrash=0 lowbatt=0 batt_soc=45",
+        )
+        mock_real_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"logp = Path({str(real_hot_log)!r})\n"
+            f"JLINE = {w6_j!r}\n"
+            f"DIAG = {w6_d!r}\n"
+            f"RAW = {w6_raw!r}\n"
+            f"BURST = {burst_frames!r}\n"
+            "argv = sys.argv[1:]\n"
+            "assert argv[:2] == ['--port', 'COM7'], f'bad port argv: {argv}'\n"
+            "sub = argv[2]\n"
+            "with logp.open('a', encoding='utf-8') as f: f.write(' '.join(argv) + '\\n')\n"
+            "if sub == 'sysctl':\n"
+            "    assert len(argv) == 4, f'FORBIDDEN write sysctl args: {argv}'\n"
+            "    assert argv[3] == 'hw.nx789j_fan_stats', f'unexpected sysctl: {argv[3]}'\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + RAW.encode('utf-8') + b'\\x00\\r\\n')\n"
+            "elif sub == 'run':\n"
+            "    assert argv[3:5] == ['/var/jb/usr/bin/sh', '-c'], f'bad run wrapper: {argv}'\n"
+            "    cmd = argv[5]\n"
+            "    if 'json-burst 6 500' in cmd:\n"
+            "        body = '\\x1b[32m' + '\\r\\n'.join(BURST) + '\\x1b[0m\\x00\\r\\n[exit=0]\\r\\n'\n"
+            "        sys.stdout.buffer.write(body.encode('utf-8'))\n"
+            "    elif 'rw-fanctl json' in cmd:\n"
+            "        sys.stdout.buffer.write(('\\x1b[36m' + JLINE + '\\x1b[0m\\x00\\r\\n[exit=0]\\r\\n').encode('utf-8'))\n"
+            "    elif 'rw-fanctl diag' in cmd:\n"
+            "        sys.stdout.buffer.write((DIAG.replace('\\n', '\\r\\n') + '\\x00[exit=0]\\r\\n').encode('utf-8'))\n"
+            "    else:\n"
+            "        raise SystemExit(99)\n"
+            "else:\n"
+            "    raise SystemExit(98)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_real_com7 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--expect-profile", "v58-wave6-live",
+                "--hot-py", str(mock_real_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_real_com7.returncode == 0, f"real hot.py --com7 failed:\n{r_real_com7.stdout}\n{r_real_com7.stderr}"
+        vrc7 = json.loads(r_real_com7.stdout)
+        rc7_chks = {c["name"]: c["ok"] for c in vrc7["checks"]}
+        assert vrc7["verdict"] == "PASS" and rc7_chks.get("diag_json_parity") is True
+        assert rc7_chks.get("boot_idle_tlmm_g210_low") is True and rc7_chks.get("profile_v58_wave6_live_sensors") is True
+
+        r_real_burst = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-burst", "6", "--port", "COM7", "--interval-ms", "500",
+                "--hot-py", str(mock_real_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_real_burst.returncode == 0, f"real hot.py --com7-burst failed:\n{r_real_burst.stdout}\n{r_real_burst.stderr}"
+        vrb = json.loads(r_real_burst.stdout)
+        assert vrb["schema"] == "nx789j.fan.series.v1" and vrb["verdict"] == "PASS" and vrb["captured_samples"] == 6
+
+        real_calls = real_hot_log.read_text(encoding="utf-8").splitlines()
+        assert len(real_calls) == 4, f"Expected 3 (--com7) + 1 (--com7-burst) calls, got {real_calls}"
+        assert sum(1 for c in real_calls if " sysctl hw.nx789j_fan_stats" in c) == 1
+        assert sum(1 for c in real_calls if " run /var/jb/usr/bin/sh -c " in c) == 3
+
+        # ANSI + NUL + CRLF real COM6 serial log sanitization test
+        ansi_com6 = tdp / "com6_ansi_nul.log"
+        ansi_com6.write_bytes(
+            b"\x00\x1b[1;32m[    2.418] rm-fan: ready (OFF at boot, 0 hw writes; "
+            b"pwm190=a611/o0 lpg1eb=a616/o0/s0xb clk=1 div=1 m=0 max=511 period=40000ns; 0x1ee hard-skipped)\x1b[0m\r\n"
+            b"\x00[   30.000] --- orderly restart requested by iOS ---\r\n"
+        )
+        r_ansi_s = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log", str(ansi_com6), "--expect-boot-silent"],
+            capture_output=True, text=True,
+        )
+        assert r_ansi_s.returncode == 0 and json.loads(r_ansi_s.stdout)["verdict"] == "PASS"
+
+    # Direct allowlist security test on _run_readonly_com7_cmd, _run_readonly_com7_sysctl & Wave-16 burst whitelist
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
     assert spec and spec.loader
@@ -2185,6 +2297,19 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     spec.loader.exec_module(vmod)
     assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(2, 20)) is True
     assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(30, 5000)) is True
+    for bad_sysctl in (
+        "hw.nx789j_fan_duty",
+        "hw.nx789j_fan_auto",
+        "hw.nx789j_fan_invert",
+        "hw.nx789j_fan_stats=1",
+        "hw.nx789j_fan_duty=100",
+        "kern.bootargs",
+    ):
+        try:
+            vmod._run_readonly_com7_sysctl(VERIFY_LIVE_PY, "COM7", bad_sysctl, 5)
+            raise AssertionError(f"Expected readonly sysctl refusal for {bad_sysctl!r}")
+        except RuntimeError:
+            pass
     for bad_cmd in (
         "sysctl -w hw.nx789j_fan_duty=100",
         "rw-fanctl off",
@@ -2217,8 +2342,11 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert 'SERIES_SCHEMA = "nx789j.fan.series.v1"' in v_src and "--serial-log" in v_src and "verify_serial_log(" in v_src
     assert 'SERIAL_SCHEMA = "nx789j.fan.serial.v1"' in v_src and '"serial-all"' in v_src and "series_thermal_efficiency" in v_src
     assert 'DIFF_SCHEMA = "nx789j.fan.diff.v1"' in v_src and '"--compare"' in v_src and '"diff-all"' in v_src and "compare_reports(" in v_src
+    assert 'HOT_RUN_SH = "/var/jb/usr/bin/sh"' in v_src and "ALLOWED_READONLY_SYSCTLS" in v_src
+    assert "_run_readonly_com7_sysctl(" in v_src and "_sanitize_serial_bytes(" in v_src and '"v58-wave6-live"' in v_src
+    assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + mock --com7-series/--com7-burst + --compare diff.v1 + thermal efficiency + HTML/MD SVG + XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles incl. v58-wave6-live + 4 series.v1 + 2 serial.v1 + 11 tamper + C->Py E2E + real hot.py --com7/--com7-burst + --compare diff.v1 + ANSI/NUL + SVG/XSS)")
 
 
 def run_static_audits() -> None:
