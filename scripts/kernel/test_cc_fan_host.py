@@ -21,9 +21,11 @@ Tests:
 from __future__ import annotations
 
 import json
+import py_compile
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -34,6 +36,7 @@ CORE_H = CC_DIR / "rw_fan_core.h"
 MODULE_M = CC_DIR / "RedwoodFanModule.m"
 SUPPORT_M = CC_DIR / "RedwoodCCFanSupport.m"
 FANCTL_C = CC_DIR / "rw_fanctl.c"
+VERIFY_LIVE_PY = CC_DIR / "verify_cc_fan_live.py"
 BUILD_PY = REPO / "scripts/userland/build_cc_fan_module.py"
 
 
@@ -863,6 +866,45 @@ static void test_formatters(void) {
     rw_fan_format_json_report(&t, json_buf, sizeof(json_buf));
     printf("JSON_SAMPLE:%s", json_buf);
 
+    /* Wave-10 end-to-end C->Python verifier streams (boot-idle, low-batt-cap, degraded, stalled) */
+    const struct {
+        const char *profile;
+        const char *raw;
+    } e2e_cases[] = {
+        {
+            "boot-idle",
+            "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 pulses=0 starts=0 stops=0 c210=0x100 g210=0/0 batt_dc=310 soc_dc=420 "
+            "err=0 want=0 ramp=0 chgr=0 stall=0 kicks=0 recov=0 degraded=0 spin_min=0 "
+            "thrash=0 lowbatt=0 batt_soc=82"
+        },
+        {
+            "low-batt-cap",
+            "ready=1 broken=0 duty=65 target=0 auto=2 auto_duty=65 running=1 dark_pause=0 "
+            "rpm=14200 starts=12 stops=11 batt_dc=395 soc_dc=720 err=0 want=65 ramp=0 chgr=0 "
+            "stall=0 kicks=0 recov=0 degraded=0 spin_min=35 thrash=0 lowbatt=1 batt_soc=14"
+        },
+        {
+            "degraded",
+            "ready=1 broken=0 duty=75 target=75 auto=0 auto_duty=0 running=1 dark_pause=0 "
+            "rpm=5800 starts=14 stops=13 batt_dc=385 soc_dc=650 err=0 want=75 ramp=0 chgr=0 "
+            "stall=0 kicks=0 recov=0 degraded=1 spin_min=42 thrash=0 lowbatt=0 batt_soc=55"
+        },
+        {
+            "stalled",
+            "ready=1 broken=0 duty=0 target=75 auto=0 auto_duty=0 running=0 dark_pause=0 "
+            "rpm=0 starts=5 stops=5 batt_dc=385 soc_dc=650 err=0 want=0 ramp=0 chgr=0 "
+            "stall=1 kicks=2 recov=0 degraded=0 spin_min=12 thrash=0 lowbatt=0 batt_soc=60"
+        },
+    };
+    for (size_t i = 0; i < sizeof(e2e_cases) / sizeof(e2e_cases[0]); i++) {
+        assert(rw_fan_parse_stats(e2e_cases[i].raw, &t));
+        rw_fan_format_json_report(&t, json_buf, sizeof(json_buf));
+        rw_fan_format_diag_report(&t, diag_buf, sizeof(diag_buf));
+        printf("E2E_BEGIN:%s\n%s%s%s\nE2E_END\n",
+            e2e_cases[i].profile, json_buf, diag_buf, e2e_cases[i].raw);
+    }
+
     /* Fail-closed broken banner */
     assert(rw_fan_parse_stats("ready=1 broken=1 duty=0 target=0 auto=0 running=0 rpm=0", &t));
     rw_fan_format_compact_value(&t, true, buf, sizeof(buf));
@@ -964,7 +1006,7 @@ int main(void) {
 """
 
 
-def run_host_c_tests() -> None:
+def run_host_c_tests() -> list[tuple[str, str]]:
     cc = find_host_cc()
     fan_src = FAN_C.read_text(encoding="utf-8")
     kernel_helpers = extract_between(
@@ -1007,12 +1049,105 @@ def run_host_c_tests() -> None:
         assert j_lb["duty"] == 65 and j_lb["rpm"] == 14200 and j_lb["spin_min"] == 35
         assert j_null["schema"] == "nx789j.fan.v1" and j_null["valid"] is False and j_null["status"] == "UNAVAILABLE"
         assert j_off["valid"] is True and j_off["soc_dc"] is None and j_off["batt_dc"] is None and j_off["batt_soc"] is None
+        e2e_blocks: list[tuple[str, str]] = []
+        cur_prof: str | None = None
+        cur_lines: list[str] = []
+        for line in run_res.stdout.splitlines():
+            if line.startswith("E2E_BEGIN:"):
+                cur_prof = line[len("E2E_BEGIN:"):]
+                cur_lines = []
+            elif line == "E2E_END" and cur_prof is not None:
+                e2e_blocks.append((cur_prof, "\n".join(cur_lines) + "\n"))
+                cur_prof = None
+            elif cur_prof is not None:
+                cur_lines.append(line)
+        assert len(e2e_blocks) == 4, f"Expected 4 C->Python E2E blocks, got {len(e2e_blocks)}"
     print("[PASS] Host ASan+UBSan C tests (Wave-6/7/8/9 + 100k fuzz + RFC 8259 JSON + rw_fan_core.h + gate)")
+    return e2e_blocks
+
+
+def run_verify_live_tests(e2e_blocks: list[tuple[str, str]]) -> None:
+    assert VERIFY_LIVE_PY.is_file(), f"Missing {VERIFY_LIVE_PY}"
+    py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
+
+    # 1. Built-in offline fixture suite (7 profiles + 4 negative tamper guards)
+    res_all = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all"],
+        capture_output=True, text=True,
+    )
+    assert res_all.returncode == 0, f"verify_cc_fan_live --offline-fixture all failed:\n{res_all.stdout}\n{res_all.stderr}"
+    v_all = json.loads(res_all.stdout)
+    assert v_all["schema"] == "nx789j.fan.verify.v1"
+    assert v_all["verdict"] == "PASS" and v_all["readonly"] is True
+    assert v_all["checks_failed"] == 0 and v_all["checks_passed"] >= 80
+    assert all(st == "CAUGHT" for st in v_all["negative_guards"].values())
+
+    # 2. End-to-end C rw_fan_core.h JSON + diag + raw stats piped into --stdin
+    for prof, payload in e2e_blocks:
+        r = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", prof],
+            input=payload, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, f"E2E --stdin failed for {prof}:\n{r.stdout}\n{r.stderr}"
+        vd = json.loads(r.stdout)
+        assert vd["verdict"] == "PASS" and vd["checks_failed"] == 0, f"Unexpected verdict for {prof}: {vd}"
+        names = {c["name"]: c["ok"] for c in vd["checks"]}
+        assert names.get("diag_json_parity") is True, f"diag_json_parity missing/failed for {prof}"
+        if prof == "boot-idle":
+            assert names.get("boot_idle_tlmm_g210_low") is True
+
+    # 3. Overheat bypass at low battery (soc_dc=880 >= 86C, duty=100, low_batt_cap=true) MUST PASS
+    overheat_lb = {
+        "schema": "nx789j.fan.v1", "valid": True, "status": "OK", "advice": "healthy", "mode": "auto",
+        "ready": True, "broken": False, "stalled": False, "degraded": False, "running": True,
+        "dark_pause": False, "ramping": False, "fast_charging": False, "low_batt_cap": True,
+        "duty": 100, "want_duty": 100, "target_duty": 0, "auto_mode": 2, "auto_duty": 100,
+        "rpm": 22000, "soc_dc": 880, "batt_dc": 420, "batt_soc": 11,
+        "starts": 3, "stops": 2, "spin_min": 5, "stall_kicks": 0, "stall_recov": 0,
+        "thrash_suppressed": 0, "spmi_errors": 0,
+    }
+    r_ovh = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "auto-running"],
+        input=json.dumps(overheat_lb) + "\n", capture_output=True, text=True,
+    )
+    assert r_ovh.returncode == 0 and json.loads(r_ovh.stdout)["verdict"] == "PASS"
+
+    # 4. Negative cases: dark_pause=true violation, malformed JSON, and --json-file + --json-out
+    bad_dark = dict(overheat_lb, dark_pause=True)
+    r_dark = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--stdin"],
+        input=json.dumps(bad_dark) + "\n", capture_output=True, text=True,
+    )
+    assert r_dark.returncode == 1 and json.loads(r_dark.stdout)["verdict"] == "FAIL"
+
+    r_badjson = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--stdin"],
+        input="{not-valid-json}\n", capture_output=True, text=True,
+    )
+    assert r_badjson.returncode == 1 and json.loads(r_badjson.stdout)["verdict"] == "FAIL"
+
+    with tempfile.TemporaryDirectory(prefix="cc_fan_verify_test_") as td:
+        tdp = Path(td)
+        jfile = tdp / "sample.json"
+        jout = tdp / "verdict.json"
+        jfile.write_text(json.dumps(overheat_lb) + "\n", encoding="utf-8")
+        r_file = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--json-file", str(jfile), "--json-out", str(jout)],
+            capture_output=True, text=True,
+        )
+        assert r_file.returncode == 0
+        assert json.loads(jout.read_text(encoding="utf-8"))["verdict"] == "PASS"
+
+    # 5. Static read-only redline check on verify_cc_fan_live.py
+    v_src = VERIFY_LIVE_PY.read_text(encoding="utf-8")
+    assert "READONLY_JSON_CMD" in v_src and "READONLY_DIAG_CMD" in v_src and "READONLY_STATS_CMD" in v_src
+    assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
+    print("[PASS] verify_cc_fan_live.py offline suite (7 profiles + 4 tamper guards + 4 C->Py E2E + RO audit)")
 
 
 def run_static_audits() -> None:
     # 1. Pure LF across all touched/added files
-    for p in (FAN_C, CORE_H, MODULE_M, SUPPORT_M, FANCTL_C, BUILD_PY, Path(__file__)):
+    for p in (FAN_C, CORE_H, MODULE_M, SUPPORT_M, FANCTL_C, VERIFY_LIVE_PY, BUILD_PY, Path(__file__)):
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF detected in {p}"
     print("[PASS] Pure LF check (0 CRLF)")
@@ -1150,7 +1285,8 @@ def run_static_audits() -> None:
 
 
 def main() -> int:
-    run_host_c_tests()
+    e2e_blocks = run_host_c_tests()
+    run_verify_live_tests(e2e_blocks)
     run_static_audits()
     print("ALL_CC_FAN_HOST_TESTS_PASSED")
     return 0
