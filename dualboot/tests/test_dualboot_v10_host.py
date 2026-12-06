@@ -890,6 +890,220 @@ static void test_live_preflight_evaluator_ro(void) {
   printf("[PASS] zero-write live Direct-Android Handoff & Slot-A Preflight evaluator (6+1 suites)\n");
 }
 
+static uint64_t fuzz_xorshift64(uint64_t *s) {
+  uint64_t x = *s;
+  x ^= x >> 12;
+  x ^= x << 25;
+  x ^= x >> 27;
+  *s = x;
+  return x * 2685821657736338717ULL;
+}
+
+static void fuzz_fill_bytes(uint64_t *s, uint8_t *buf, size_t n) {
+  size_t i = 0;
+  while (i + 8U <= n) {
+    uint64_t v = fuzz_xorshift64(s);
+    memcpy(buf + i, &v, 8U);
+    i += 8U;
+  }
+  if (i < n) {
+    uint64_t v = fuzz_xorshift64(s);
+    memcpy(buf + i, &v, n - i);
+  }
+}
+
+static void test_fuzz_20k_parsers_ro(void) {
+  uint64_t rng = 0xD0A1B00712345678ULL;
+  const uint32_t TOTAL_STEPS = 20000U;
+  const uint32_t RING_CAP_BUF = 2048U;
+  const uint32_t GPT_CAP_BUF  = 16384U;
+
+  uint8_t *ring     = (uint8_t *)malloc(RING_CAP_BUF);
+  uint8_t *ring_ref = (uint8_t *)malloc(RING_CAP_BUF);
+  uint8_t *scr      = (uint8_t *)malloc(RING_CAP_BUF);
+  uint8_t *gpt      = (uint8_t *)malloc(GPT_CAP_BUF);
+  uint8_t *gpt_ref  = (uint8_t *)malloc(GPT_CAP_BUF);
+  uint8_t *fdt      = (uint8_t *)malloc(512U);
+  assert(ring && ring_ref && scr && gpt && gpt_ref && fdt);
+
+  uint32_t ramoops_valid_hits = 0U, handoff_valid_hits = 0U, gpt_valid_hits = 0U;
+
+  /* Explicit GPT EntLba multiplication overflow guard test (caught before fuzz loop) */
+  {
+    memset(gpt, 0, GPT_CAP_BUF);
+    memcpy(gpt, "EFI PART", 8U);
+    wr_le32(gpt + 12, 92U);
+    wr_le64(gpt + 24, 1ULL);
+    wr_le64(gpt + 72, 0x0004000000000002ULL); /* (EntLba-1)*4096 overflows u64 -> wraps small! */
+    wr_le32(gpt + 80, 128U);
+    wr_le32(gpt + 84, 128U);
+    wr_le32(gpt + 88, 0U);
+    wr_le32(gpt + 16, DualBootCrc32(gpt, 92U));
+    DUALBOOT_GPT_SLOT_META m_ovf;
+    assert(!DualBootParseGptSlotMeta(gpt, GPT_CAP_BUF, 4096U, &m_ovf));
+  }
+
+  for (uint32_t step = 0U; step < TOTAL_STEPS; step++) {
+    uint32_t kind  = step % 5U;
+    uint32_t kstep = step / 5U;
+
+    if (kind == 0U) {
+      /* Fuzz RAMOOPS DBGC ring + 36-line 3-page LogView + GetPage/StepPage + strict RO memcmp */
+      uint32_t rsz = 16U + (uint32_t)(fuzz_xorshift64(&rng) % (RING_CAP_BUF - 16U));
+      fuzz_fill_bytes(&rng, ring, rsz);
+      if ((kstep & 1U) == 0U) {
+        /* Valid DBGC signature with adversarial Start/Size & mixed text tokens */
+        wr_le32(ring + 0, DUALBOOT_RAMOOPS_SIG);
+        uint32_t cap = (rsz > 12U) ? (rsz - 12U) : 1U;
+        uint32_t st  = (kstep % 15U == 0U) ? 0xFFFFFFFFU : (uint32_t)(fuzz_xorshift64(&rng) % (cap + 16U));
+        uint32_t sz  = (kstep % 25U == 0U) ? 0xFFFFFFFFU : (uint32_t)(fuzz_xorshift64(&rng) % (cap + 16U));
+        wr_le32(ring + 4, st);
+        wr_le32(ring + 8, sz);
+        static const char *toks[6] = {
+          "\n[DB_SHIM] act=U\n",
+          "\n== PANIC: fuzz abort ==\n",
+          "\n[DualBoot-Diag] ro=1 sev=PANIC\n",
+          "\n[DualBoot-Preflight] ro=1 direct=1\n",
+          "\nhakios: crumb line\n",
+          "\n--- orderly poweroff requested by iOS ---\n",
+        };
+        if (rsz > 96U) {
+          const char *tk = toks[fuzz_xorshift64(&rng) % 6U];
+          size_t tl = strlen(tk);
+          size_t off = 12U + (size_t)(fuzz_xorshift64(&rng) % (rsz - 12U - tl));
+          memcpy(ring + off, tk, tl);
+        }
+      }
+      memcpy(ring_ref, ring, rsz);
+      DUALBOOT_DIAG_SUMMARY diag;
+      DUALBOOT_LOG_VIEW view;
+      bool ok = DualBootScanRamoopsWithLogViewRo(ring, (uint64_t)rsz, scr, RING_CAP_BUF, &diag, &view);
+      if (ok) ramoops_valid_hits++;
+      assert(memcmp(ring, ring_ref, rsz) == 0); /* Strict zero-write proof */
+      assert(view.LineCount <= DUALBOOT_LOG_VIEW_MAX_LINES);
+      assert(view.PageCount >= 1U && view.PageCount <= DUALBOOT_LOG_VIEW_MAX_PAGES);
+      assert(view.DefaultPage < view.PageCount);
+      uint32_t st_idx = 0U, cnt = 0U;
+      int32_t rel_hi = -1;
+      for (uint32_t pg = 0U; pg < DUALBOOT_LOG_VIEW_MAX_PAGES + 1U; pg++) {
+        (void)DualBootLogViewGetPage(&view, pg, &st_idx, &cnt, &rel_hi);
+        assert(cnt <= DUALBOOT_LOG_VIEW_PAGE_LINES);
+        uint32_t np = DualBootLogViewStepPage(pg, view.PageCount, (pg & 1U) ? 1 : -1);
+        assert(np < view.PageCount);
+      }
+    } else if (kind == 1U) {
+      /* Fuzz DUALBOOT_HANDOFF + FDT + ARM64 Kernel + Preflight Evaluator + 10-line Detail Modal */
+      DUALBOOT_HANDOFF h;
+      fuzz_fill_bytes(&rng, (uint8_t *)&h, sizeof(h));
+      uint32_t fdt_sz = 40U + (uint32_t)(fuzz_xorshift64(&rng) % (512U - 40U));
+      fuzz_fill_bytes(&rng, fdt, fdt_sz);
+      uint8_t khdr[64];
+      fuzz_fill_bytes(&rng, khdr, sizeof(khdr));
+      if ((kstep % 4U) == 0U) {
+        /* Mutate a valid seed with recomputed checksum to reach deep boundary checks */
+        h = make_valid_handoff();
+        h.FdtTotalSize = 256ULL;
+        build_valid_fdt(fdt, 256U);
+        fdt_sz = 256U;
+        if ((kstep % 8U) == 0U) {
+          h.FdtPa = 0x9FA00000ULL + ((fuzz_xorshift64(&rng) & 0xFFULL) << 12);
+        } else {
+          fdt[fuzz_xorshift64(&rng) % 256U] ^= (uint8_t)(fuzz_xorshift64(&rng) & 0xFFU);
+        }
+        h.Checksum = DualBootHandoffChecksum(&h);
+        wr_le32(khdr + 0x00, 0x91005A4DU);
+        wr_le64(khdr + 0x08, 0ULL);
+        wr_le64(khdr + 0x10, 0x022D0000ULL);
+        wr_le64(khdr + 0x18, 0x0AULL);
+        wr_le32(khdr + 0x38, DUALBOOT_ANDROID_ARM64_MAGIC);
+      } else if ((kstep % 3U) == 0U) {
+        h.Magic = DUALBOOT_HANDOFF_MAGIC;
+        h.Checksum = DualBootHandoffChecksum(&h);
+      }
+      uint64_t spa = 0ULL, cpy = 0ULL;
+      const char *err = NULL;
+      if (DualBootValidateHandoffHeader(&h, &spa, &cpy, &err)) handoff_valid_hits++;
+      (void)DualBootValidateFdtBlob(fdt, fdt_sz, NULL, &err);
+      (void)DualBootValidateArm64KernelHeader(khdr, &h, DUALBOOT_ANDROID_TARGET_PA, NULL, NULL, &err);
+      DUALBOOT_PREFLIGHT_STATUS pf;
+      DUALBOOT_PREFLIGHT_DETAIL det;
+      (void)DualBootEvaluatePreflightRo(&h, fdt, fdt_sz, khdr, NULL, &pf);
+      DualBootFormatPreflightDetailRo(&h, &pf, NULL, &det);
+      assert(det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+    } else if (kind == 2U) {
+      /* Fuzz LUN 4 GPT parser (valid-CRC mutations + overflow EntLba + random garbage) */
+      uint32_t gsz = 512U + (uint32_t)(fuzz_xorshift64(&rng) % (GPT_CAP_BUF - 512U));
+      uint32_t sec = ((kstep & 1U) == 0U) ? 4096U : 512U;
+      fuzz_fill_bytes(&rng, gpt, gsz);
+      if ((kstep % 4U) == 0U && gsz >= sec * 2U) {
+        memcpy(gpt, "EFI PART", 8U);
+        uint32_t hsz = 92U;
+        wr_le32(gpt + 12, hsz);
+        wr_le64(gpt + 24, 1ULL);
+        uint64_t ent_lba = (kstep % 12U == 0U) ? 0x0004000000000002ULL : (2ULL + (fuzz_xorshift64(&rng) % 2U));
+        wr_le64(gpt + 72, ent_lba);
+        uint32_t nent = 1U + (uint32_t)(fuzz_xorshift64(&rng) % 16U);
+        wr_le32(gpt + 80, nent);
+        wr_le32(gpt + 84, 128U);
+        if (ent_lba >= 2ULL && ent_lba - 1ULL <= (gsz / sec)) {
+          uint64_t toff = (ent_lba - 1ULL) * (uint64_t)sec;
+          uint64_t tsz  = (uint64_t)nent * 128ULL;
+          if (toff < gsz && tsz <= (gsz - toff)) {
+            if ((kstep % 8U) == 0U && tsz >= 128ULL) {
+              /* Write valid boot_a UTF-16LE name */
+              memset(gpt + toff, 0, 128U);
+              gpt[toff] = 1U;
+              const char *nm = "boot_a";
+              for (uint32_t k = 0U; nm[k]; k++) gpt[toff + 56U + k * 2U] = (uint8_t)nm[k];
+            }
+            wr_le32(gpt + 88, DualBootCrc32(gpt + toff, tsz));
+          }
+        }
+        wr_le32(gpt + 16, 0U);
+        wr_le32(gpt + 16, DualBootCrc32(gpt, hsz));
+      }
+      memcpy(gpt_ref, gpt, gsz);
+      DUALBOOT_GPT_SLOT_META meta;
+      if (DualBootParseGptSlotMeta(gpt, gsz, sec, &meta)) gpt_valid_hits++;
+      assert(memcmp(gpt, gpt_ref, gsz) == 0);
+    } else if (kind == 3U) {
+      /* Fuzz UEFI MemoryMap verifier with arbitrary descriptors, overflow page counts, bad DescSize */
+      DUALBOOT_MEM_DESC descs[12];
+      fuzz_fill_bytes(&rng, (uint8_t *)descs, sizeof(descs));
+      uint32_t nd = (uint32_t)(fuzz_xorshift64(&rng) % 13U);
+      uint64_t dsz = (kstep % 5U == 0U) ? (fuzz_xorshift64(&rng) % 64U) : (uint64_t)sizeof(DUALBOOT_MEM_DESC);
+      const char *err = NULL;
+      (void)DualBootValidateMemoryMap((const uint8_t *)descs, (uint64_t)nd * sizeof(DUALBOOT_MEM_DESC), dsz,
+                                      0xA8000000ULL, 0x022D0000ULL, 0xA8400000ULL, 0x0223D600ULL,
+                                      0x9FA00000ULL, 0x100000ULL, 0xB0000000ULL, 0xB2800000ULL,
+                                      DUALBOOT_DIRECT_TRAMP_PA, 0xAC000000ULL, 0xA764B000ULL, NULL, &err);
+    } else {
+      /* Fuzz bootconfig slot parser & SMEM battery parser */
+      uint8_t txt[160];
+      uint32_t tlen = (uint32_t)(fuzz_xorshift64(&rng) % sizeof(txt));
+      fuzz_fill_bytes(&rng, txt, tlen);
+      char sl = DualBootParseSlotFromText(txt, tlen);
+      assert(sl == 'A' || sl == 'B' || sl == '?');
+
+      DUALBOOT_SMEM_BATT_INFO bi;
+      fuzz_fill_bytes(&rng, (uint8_t *)&bi, sizeof(bi));
+      int32_t soc = -99, mv = -99;
+      bool bok = DualBootExtractSmemBattery(&bi, (uint32_t)(fuzz_xorshift64(&rng) % 64U), &soc, &mv);
+      if (bok) assert(soc >= 0 && soc <= 100);
+    }
+  }
+
+  assert(ramoops_valid_hits > 0U && handoff_valid_hits > 0U && gpt_valid_hits > 0U);
+  free(ring);
+  free(ring_ref);
+  free(scr);
+  free(gpt);
+  free(gpt_ref);
+  free(fdt);
+  printf("[PASS] 20,000-step ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u valid hits, 0 UB/OOB/writes)\n",
+         ramoops_valid_hits, handoff_valid_hits, gpt_valid_hits);
+}
+
 int main(void) {
   test_memory_map_validation();
   test_fdt_blob_validation();
@@ -899,6 +1113,7 @@ int main(void) {
   test_ramoops_zero_write_diag_and_badge();
   test_ramoops_36line_paged_log_view_ro();
   test_live_preflight_evaluator_ro();
+  test_fuzz_20k_parsers_ro();
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
 }
@@ -1438,7 +1653,135 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r18.returncode != 0 and "Refusing --offline-fixture" in r18.stderr
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/fixtures/MD+HTML-XSS/bundle/XNUP/handoff/DBGC/replay & refusal tests")
+        # 19. --compare-preflight PASS + improvements (BootShim shrank, free_tail grew, checks grew) + HTML/MD diff
+        base_j = tmp / "cmp_base.json"
+        cand_ok_j = tmp / "cmp_cand_ok.json"
+        diff_json = tmp / "cmp_diff_ok.json"
+        diff_html = tmp / "cmp_diff_ok.html"
+        diff_md = tmp / "cmp_diff_ok.md"
+        base_payload = json.loads(r15.stdout)
+        base_j.write_text(json.dumps(base_payload, indent=2), encoding="utf-8")
+        cand_ok = json.loads(json.dumps(base_payload))
+        cand_ok["image_audit"]["bootshim"]["used_bytes"] = 500
+        cand_ok["image_audit"]["uefi_fd"]["free_tail_bytes"] = base_payload["image_audit"]["uefi_fd"]["free_tail_bytes"] + 8192
+        cand_ok["checks_passed"] = base_payload["checks_passed"] + 1
+        cand_ok_j.write_text(json.dumps(cand_ok, indent=2), encoding="utf-8")
+        r19 = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--compare-preflight", str(base_j), str(cand_ok_j),
+                "--json-out", str(diff_json),
+                "--report-html", str(diff_html),
+                "--report-md", str(diff_md),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert "VERIFY_V10_COMPARE_PREFLIGHT_PASS" in r19.stdout
+        dj = json.loads(diff_json.read_text(encoding="utf-8"))
+        assert dj["schema"] == "nx789j.dualboot.diff.v1" and dj["verdict"] == "PASS" and dj["regressed"] is False
+        imp_codes = {x["code"] for x in dj["improvements"]}
+        assert {"BOOTSHIM_SHRANK", "UEFI_FD_FREE_TAIL_GREW", "CHECKS_PASSED_INCREASED"} <= imp_codes
+        dh = diff_html.read_bytes()
+        dm = diff_md.read_bytes()
+        assert b"\r" not in dh and b"\r" not in dm
+        assert b"<svg " in dh and b"<script" not in dh.lower() and b"http://" not in dh and b"https://" not in dh
+        assert b"nx789j.dualboot.diff.v1" in dm and b"**PASS**" in dm
+
+        # 20. --compare-preflight REGRESSION (RC=2): BootShim > 4096 B + free_tail shrink > drop limit
+        cand_sz = json.loads(json.dumps(base_payload))
+        cand_sz["image_audit"]["bootshim"]["used_bytes"] = 4120
+        cand_sz["image_audit"]["uefi_fd"]["free_tail_bytes"] = base_payload["image_audit"]["uefi_fd"]["free_tail_bytes"] - 300000
+        cand_sz_j = tmp / "cmp_cand_sz.json"
+        cand_sz_j.write_text(json.dumps(cand_sz, indent=2), encoding="utf-8")
+        diff_fail_html = tmp / "cmp_diff_fail.html"
+        r20 = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--compare-preflight", str(base_j), str(cand_sz_j),
+                "--json", "--report-html", str(diff_fail_html),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r20.returncode == 2
+        d20 = json.loads(r20.stdout)
+        reg_codes20 = {x["code"] for x in d20["regressions"]}
+        assert {"BOOTSHIM_OVERFLOW", "UEFI_FD_FREE_TAIL_SHRINK"} <= reg_codes20
+        assert b"FAIL (REGRESSION DETECTED)" in diff_fail_html.read_bytes()
+
+        # 21. --compare-preflight REGRESSION (RC=2): GKI kernel & AVB drift caught unless --allow-stock-change
+        cand_avb = json.loads(json.dumps(base_payload))
+        cand_avb["image_audit"]["android_kernel"]["sha256"] = "00" * 32
+        cand_avb["image_audit"]["avb"]["footer_sha256"] = "ff" * 32
+        cand_avb_j = tmp / "cmp_cand_avb.json"
+        cand_avb_j.write_text(json.dumps(cand_avb, indent=2), encoding="utf-8")
+        r21a = subprocess.run(
+            [sys.executable, str(verify_py), "--compare-preflight", str(base_j), str(cand_avb_j), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r21a.returncode == 2
+        assert {"KERNEL_SHA_DRIFT", "AVB_FOOTER_DRIFT"} <= {x["code"] for x in json.loads(r21a.stdout)["regressions"]}
+        r21b = subprocess.run(
+            [sys.executable, str(verify_py), "--compare-preflight", str(base_j), str(cand_avb_j), "--allow-stock-change", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r21b.stdout)["verdict"] == "PASS"
+
+        # 22. --compare-preflight REGRESSION (RC=2): safety redline breaches (boot_b / LUN5 / retries) + guard miss + XSS escape
+        cand_bad = json.loads(json.dumps(base_payload))
+        cand_bad["boot_b_intact"] = False
+        cand_bad["lun5_touched"] = True
+        cand_bad["boot_a_retries_armed"] = 0
+        cand_bad["negative_guards"]["neg_diag_ro0"] = "MISSED"
+        cand_bad["safety_audit"]["ok"] = False
+        cand_bad["safety_audit"]["errors"] = ["<script>alert(2)</script>"]
+        cand_bad_j = tmp / "cmp_cand_bad.json"
+        cand_bad_j.write_text(json.dumps(cand_bad, indent=2), encoding="utf-8")
+        xss_diff_html = tmp / "cmp_diff_xss.html"
+        r22 = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--compare-preflight", str(base_j), str(cand_bad_j),
+                "--json", "--report-html", str(xss_diff_html),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r22.returncode == 2
+        d22 = json.loads(r22.stdout)
+        reg_codes22 = {x["code"] for x in d22["regressions"]}
+        assert {
+            "SAFETY_BOOT_B_BREACH",
+            "SAFETY_LUN5_BREACH",
+            "SAFETY_SLOT_A_RETRIES_DRIFT",
+            "SAFETY_AUDIT_REGRESSED",
+            "NEGATIVE_GUARD_MISSED",
+        } <= reg_codes22
+        xht = xss_diff_html.read_text(encoding="utf-8")
+        assert "&lt;script&gt;alert(2)&lt;/script&gt;" in xht and "<script>alert(2)</script>" not in xht
+
+        # 23. --offline-fixture diff-all --json + --compare alias -> nx789j.dualboot.diff.v1 PASS (2 profiles + 5 guards)
+        r23a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline-fixture", "diff-all", "--repo-root", str(repo), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        d23 = json.loads(r23a.stdout)
+        assert d23["schema"] == "nx789j.dualboot.diff.v1" and d23["verdict"] == "PASS" and d23["readonly"] is True
+        assert d23["checks_passed"] == 7 and d23["checks_failed"] == 0
+        assert len(d23["negative_guards"]) == 5 and all(v == "CAUGHT" for v in d23["negative_guards"].values())
+
+        r23b = subprocess.run(
+            [sys.executable, str(verify_py), "--compare", str(base_j), str(cand_ok_j), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r23b.stdout)["verdict"] == "PASS"
+
+        # 24. Negative refusal: --live with --compare-preflight MUST fail cleanly
+        r24 = subprocess.run(
+            [sys.executable, str(verify_py), "--live", "--compare-preflight", str(base_j), str(cand_ok_j)],
+            capture_output=True, text=True,
+        )
+        assert r24.returncode != 0 and "Refusing --compare-preflight" in r24.stderr
+
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/diff.v1/fixtures/MD+HTML-XSS/bundle/XNUP/handoff/DBGC/replay & refusal tests")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -1478,7 +1821,7 @@ def main() -> int:
         subprocess.run(
             [
                 clang, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                 f"-I{repo / 'dualboot' / 'uefi' / 'BootManagerLib'}",
                 str(test_c), "-o", str(test_bin),
             ],

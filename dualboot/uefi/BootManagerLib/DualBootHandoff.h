@@ -679,24 +679,28 @@ DualBootMemRangeCoveredClean (
   )
 {
   if (RangeLen == 0ULL) return DB_TRUE;
+  if (MapBytes == NULL || DescSize < sizeof (DUALBOOT_MEM_DESC)) return DB_FALSE;
   if (RangeStart > (~0ULL - RangeLen)) return DB_FALSE;
   DB_U64  RangeEnd = RangeStart + RangeLen;
   DB_U64  Covered  = RangeStart;
 
-  /* Iterative sweep handles unsorted EFI memory maps in O(N * spans) with bounded steps */
+  /* Iterative sweep handles unsorted EFI memory maps in O(N * spans) with bounded steps.
+   * Use alignment-safe LE readers so odd/unaligned DescSize never triggers misaligned UB. */
   for (DB_U32 Pass = 0U; Pass < 64U && Covered < RangeEnd; Pass++) {
     DB_U64  NextCovered = Covered;
     for (DB_U64 Off = 0ULL; Off + DescSize <= MapSize; Off += DescSize) {
-      const DUALBOOT_MEM_DESC  *D = (const DUALBOOT_MEM_DESC *)(MapBytes + Off);
-      if (D->NumberOfPages == 0ULL || D->NumberOfPages > (0x000FFFFFFFFFFFFFULL >> 12)) {
+      const DB_U8  *P        = MapBytes + Off;
+      DB_U32        DType    = DualBootReadLe32 (P + 0);
+      DB_U64        DStart   = DualBootReadLe64 (P + 8);
+      DB_U64        NumPages = DualBootReadLe64 (P + 24);
+      if (NumPages == 0ULL || NumPages > (0x000FFFFFFFFFFFFFULL >> 12)) {
         continue;
       }
-      DB_U64  DStart = D->PhysicalStart;
-      DB_U64  DLen   = D->NumberOfPages << 12;
+      DB_U64  DLen   = NumPages << 12;
       if (DStart > (~0ULL - DLen)) continue;
       DB_U64  DEnd   = DStart + DLen;
       if (!DualBootRangesOverlap (RangeStart, RangeLen, DStart, DLen)) continue;
-      if (RejectForbidden && DualBootMemTypeIsForbiddenTarget (D->Type)) {
+      if (RejectForbidden && DualBootMemTypeIsForbiddenTarget (DType)) {
         return DB_FALSE;
       }
       if (DStart <= Covered && DEnd > NextCovered) {
@@ -732,7 +736,7 @@ DualBootValidateMemoryMap (
   const char   **ErrOut
   )
 {
-  if (MapBytes == NULL || DescSize < sizeof (DUALBOOT_MEM_DESC) ||
+  if (MapBytes == NULL || DescSize < sizeof (DUALBOOT_MEM_DESC) || (DescSize & 7ULL) != 0ULL ||
       MapSize < DescSize || (MapSize % DescSize) != 0ULL) {
     if (ErrOut) *ErrOut = "invalid UEFI memory map geometry";
     return DB_FALSE;
@@ -947,6 +951,9 @@ DualBootParseGptSlotMeta (
     return DB_FALSE;
   }
 
+  if (EntLba - 1ULL > (BufBytes / (DB_U64)SectorBytes)) {
+    return DB_FALSE;
+  }
   DB_U64  TableOff  = (EntLba - 1ULL) * (DB_U64)SectorBytes;
   DB_U64  TableSize = (DB_U64)NumEnt * (DB_U64)EntSize;
   if (TableOff >= BufBytes) return DB_FALSE;

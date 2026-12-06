@@ -137,7 +137,7 @@ python3 dualboot/scripts/verify_v10_slot_a.py \
   --report-md ./out/verify_v10_offline.md
 ```
 
-> 输出严格对齐全仓统一契约 `schema="nx789j.dualboot.verify.v1"`（`readonly=true`，支持 `--json` 直出标准输出）；亦支持 `--offline-fixture <all|direct-android|ios|panic-badge|serial-all>` 无外部文件自检正/负夹具矩阵、`--preflight-bundle <目录或JSON清单>`（可叠加 `--require-complete-bundle`）一次性联合预检 `boot_a` + `vendor_boot_a` (`VNDRBOOT`/`XNUP`/AArch64 `loader.efi`) + `SILICIUM_UEFI.fd` + `stock_boot_b` + `64B handoff` + `serial/ramoops`，并同步导出零外链离线 HTML 报告（`--report-html`）与 GFM Markdown 摘要（`--report-md`）。
+> 输出严格对齐全仓统一契约 `schema="nx789j.dualboot.verify.v1"`（`readonly=true`，支持 `--json` 直出标准输出）；亦支持 `--offline-fixture <all|direct-android|ios|panic-badge|serial-all|diff-all>` 无外部文件自检正/负夹具矩阵、`--preflight-bundle <目录或JSON清单>`（可叠加 `--require-complete-bundle`）一次性联合预检、`--compare-preflight` / `--compare BASE_JSON CAND_JSON` 跨版本构建回归对比门禁（契约 `nx789j.dualboot.diff.v1`，自动拦截 `BootShim > 4096 B`、`SILICIUM_UEFI.fd` 尾部余量骤降、GKI/AVB 漂移或安全红线破防，退化退出码 `2`），并同步导出零外链离线 HTML 报告（`--report-html`）与 GFM Markdown 摘要（`--report-md`）。宿主机单测 `test_dualboot_v10_host.py` 额外包含 20,000 步 ASan+UBSan 全解析器（RAMOOPS/36 行日志窗/GPT/Handoff/FDT/MemoryMap）零写入模糊测试。
 
 在手机处于 **Android `_b`** 时，以 **Slot A 单次试跑模式（`retries=1`）** 验证你刚编好的镜像能否正常点亮 120 Hz 菜单、响应触控并正常启动 Android 15 与 iOS 26.6.2（此时 `boot_b` 完好无损）：
 

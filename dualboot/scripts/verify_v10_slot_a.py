@@ -53,7 +53,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 VERIFY_SCHEMA = "nx789j.dualboot.verify.v1"
 SERIAL_SCHEMA = "nx789j.dualboot.serial.v1"
-OFFLINE_FIXTURE_CHOICES = ("all", "direct-android", "ios", "panic-badge", "serial-all")
+DIFF_SCHEMA = "nx789j.dualboot.diff.v1"
+OFFLINE_FIXTURE_CHOICES = ("all", "direct-android", "ios", "panic-badge", "serial-all", "diff-all")
 
 ANDROID_MAGIC = b"ANDROID!"
 VNDRBOOT_MAGIC = b"VNDRBOOT"
@@ -1812,6 +1813,98 @@ def _wrap_dbgc_ring(payload: bytes, ring_size: int = 4096) -> bytes:
 
 def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, Any]:
     """Run strictly read-only self-contained DualBoot v10 offline fixture matrix (zero device access)."""
+    if fixture_name == "diff-all":
+        base_obj = run_offline_fixture_suite("all", repo_root)
+        profiles_d: Dict[str, Any] = {}
+        nguards_d: Dict[str, str] = {}
+        errs_d: List[str] = []
+        c_pass = 0
+        c_fail = 0
+
+        d_same = compare_preflight_reports(base_obj, base_obj, "base", "same")
+        ok_same = not d_same["regressed"] and d_same["verdict"] == "PASS"
+        profiles_d["diff-same"] = {"ok": ok_same, "detail": "0 regressions on identical build"}
+        c_pass += 1 if ok_same else 0
+        c_fail += 0 if ok_same else 1
+        if not ok_same:
+            errs_d.append(f"[diff-same] unexpected regressions: {d_same['regressions']}")
+
+        cand_imp = json.loads(json.dumps(base_obj))
+        cand_imp["image_audit"]["bootshim"]["used_bytes"] = 500
+        cand_imp["image_audit"]["uefi_fd"]["free_tail_bytes"] += 8192
+        cand_imp["checks_passed"] += 1
+        d_imp = compare_preflight_reports(base_obj, cand_imp, "base", "improved")
+        ok_imp = not d_imp["regressed"] and len(d_imp["improvements"]) >= 3
+        profiles_d["diff-improved"] = {"ok": ok_imp, "detail": f"0 regressions, {len(d_imp['improvements'])} improvements"}
+        c_pass += 1 if ok_imp else 0
+        c_fail += 0 if ok_imp else 1
+        if not ok_imp:
+            errs_d.append(f"[diff-improved] unexpected result: {d_imp['regressions']}")
+
+        def _mut_copy() -> Dict[str, Any]:
+            return json.loads(json.dumps(base_obj))
+
+        neg_specs: List[Tuple[str, Dict[str, Any], Tuple[str, ...]]] = []
+        c1 = _mut_copy()
+        c1["image_audit"]["bootshim"]["used_bytes"] = 4120
+        neg_specs.append(("neg_diff_bootshim_overflow", c1, ("BOOTSHIM_OVERFLOW",)))
+
+        c2 = _mut_copy()
+        c2["image_audit"]["uefi_fd"]["free_tail_bytes"] -= 300000
+        neg_specs.append(("neg_diff_free_tail_shrink", c2, ("UEFI_FD_FREE_TAIL_SHRINK",)))
+
+        c3 = _mut_copy()
+        c3["image_audit"]["android_kernel"]["sha256"] = "00" * 32
+        c3["image_audit"]["avb"]["footer_sha256"] = "ff" * 32
+        neg_specs.append(("neg_diff_kernel_avb_drift", c3, ("KERNEL_SHA_DRIFT", "AVB_FOOTER_DRIFT")))
+
+        c4 = _mut_copy()
+        c4["boot_b_intact"] = False
+        c4["lun5_touched"] = True
+        c4["boot_a_retries_armed"] = 0
+        neg_specs.append(
+            ("neg_diff_safety_redline", c4, ("SAFETY_BOOT_B_BREACH", "SAFETY_LUN5_BREACH", "SAFETY_SLOT_A_RETRIES_DRIFT"))
+        )
+
+        c5 = _mut_copy()
+        c5["negative_guards"]["neg_diag_ro0"] = "MISSED"
+        neg_specs.append(("neg_diff_guard_missed", c5, ("NEGATIVE_GUARD_MISSED",)))
+
+        for gname, mut_cand, need_codes in neg_specs:
+            dm = compare_preflight_reports(base_obj, mut_cand, "base", gname)
+            got_codes = {r["code"] for r in dm["regressions"]}
+            if dm["regressed"] and all(nc in got_codes for nc in need_codes):
+                nguards_d[gname] = "CAUGHT"
+                c_pass += 1
+            else:
+                nguards_d[gname] = "MISSED"
+                c_fail += 1
+                errs_d.append(f"[{gname}] expected {need_codes}, got {sorted(got_codes)}")
+
+        ok_all = (c_fail == 0 and not errs_d)
+        return {
+            "schema": DIFF_SCHEMA,
+            "readonly": True,
+            "mode": "offline-fixture:diff-all",
+            "fixture": "diff-all",
+            "ok": ok_all,
+            "verdict": "PASS" if ok_all else "FAIL",
+            "boot_b_intact": True,
+            "boot_a_retries_armed": 1,
+            "lun5_touched": False,
+            "checks": {
+                "profiles": "pass" if all(p["ok"] for p in profiles_d.values()) else "fail",
+                "negative_guards": "pass" if all(v == "CAUGHT" for v in nguards_d.values()) else "fail",
+                "safety": "pass" if base_obj.get("boot_b_intact") else "fail",
+            },
+            "profiles": profiles_d,
+            "negative_guards": nguards_d,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "errors": errs_d,
+            "failures": list(errs_d),
+        }
+
     is_serial_only = (fixture_name == "serial-all")
     schema = SERIAL_SCHEMA if is_serial_only else VERIFY_SCHEMA
 
@@ -1989,6 +2082,323 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
     return report
 
 
+def compare_preflight_reports(
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    base_label: str = "base",
+    cand_label: str = "cand",
+    max_free_tail_drop: int = 262144,
+    min_free_tail_bytes: int = 131072,
+    allow_stock_change: bool = False,
+) -> Dict[str, Any]:
+    """Compare two DualBoot v10 preflight JSON verdicts and flag any size/integrity/safety regression."""
+    regressions: List[Dict[str, str]] = []
+    improvements: List[Dict[str, str]] = []
+
+    def add_reg(code: str, detail: str) -> None:
+        regressions.append({"code": code, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    base_ok = bool(base.get("ok", False))
+    cand_ok = bool(cand.get("ok", False))
+    base_verdict = str(base.get("verdict") or ("PASS" if base_ok else "FAIL")).upper()
+    cand_verdict = str(cand.get("verdict") or ("PASS" if cand_ok else "FAIL")).upper()
+    if not cand_ok or cand_verdict != "PASS":
+        add_reg("VERDICT_REGRESSED", f"candidate verdict={cand_verdict} (base={base_verdict})")
+    elif not base_ok and cand_ok:
+        add_imp("VERDICT_RECOVERED", f"verdict recovered {base_verdict} -> {cand_verdict}")
+
+    # Safety redlines
+    base_ro = bool(base.get("readonly", True))
+    cand_ro = bool(cand.get("readonly", True))
+    if base_ro and not cand_ro:
+        add_reg("SAFETY_READONLY_LOST", "candidate report lost readonly=true guarantee")
+
+    cand_sa = cand.get("safety_audit") if isinstance(cand.get("safety_audit"), dict) else {}
+    base_sa = base.get("safety_audit") if isinstance(base.get("safety_audit"), dict) else {}
+    cand_gpt = cand_sa.get("gpt_single_trial_sim") if isinstance(cand_sa.get("gpt_single_trial_sim"), dict) else {}
+    cand_boot_b = cand.get("boot_b_intact", cand_gpt.get("boot_b_intact", True))
+    if cand_boot_b is False:
+        add_reg("SAFETY_BOOT_B_BREACH", "boot_b_intact=false detected in candidate")
+    if cand.get("lun5_touched") is True:
+        add_reg("SAFETY_LUN5_BREACH", "lun5_touched=true hard redline violation in candidate")
+    cand_retries = cand.get("boot_a_retries_armed", cand_gpt.get("boot_a_retries_armed"))
+    if cand_retries is not None and int(cand_retries) != 1:
+        add_reg("SAFETY_SLOT_A_RETRIES_DRIFT", f"boot_a_retries_armed={cand_retries} (expected 1)")
+    if base_sa.get("ok") is True and cand_sa and cand_sa.get("ok") is not True:
+        add_reg("SAFETY_AUDIT_REGRESSED", f"safety_audit regressed: {cand_sa.get('errors', [])}")
+
+    # Image / BootShim / UEFI FD / GKI kernel / AVB audit deltas
+    b_img = base.get("image_audit") if isinstance(base.get("image_audit"), dict) else {}
+    c_img = cand.get("image_audit") if isinstance(cand.get("image_audit"), dict) else {}
+    b_bs = b_img.get("bootshim") if isinstance(b_img.get("bootshim"), dict) else {}
+    c_bs = c_img.get("bootshim") if isinstance(c_img.get("bootshim"), dict) else {}
+    b_fd = b_img.get("uefi_fd") if isinstance(b_img.get("uefi_fd"), dict) else {}
+    c_fd = c_img.get("uefi_fd") if isinstance(c_img.get("uefi_fd"), dict) else {}
+    b_ak = b_img.get("android_kernel") if isinstance(b_img.get("android_kernel"), dict) else {}
+    c_ak = c_img.get("android_kernel") if isinstance(c_img.get("android_kernel"), dict) else {}
+    b_avb = b_img.get("avb") if isinstance(b_img.get("avb"), dict) else {}
+    c_avb = c_img.get("avb") if isinstance(c_img.get("avb"), dict) else {}
+    b_sm = b_img.get("stock_match") if isinstance(b_img.get("stock_match"), dict) else {}
+    c_sm = c_img.get("stock_match") if isinstance(c_img.get("stock_match"), dict) else {}
+
+    b_shim_b = b_bs.get("used_bytes")
+    c_shim_b = c_bs.get("used_bytes")
+    if isinstance(c_shim_b, int):
+        if c_shim_b > PAGE_SIZE or c_shim_b <= 0:
+            add_reg("BOOTSHIM_OVERFLOW", f"BootShim used_bytes={c_shim_b} exceeds 4096 B limit")
+        elif isinstance(b_shim_b, int) and c_shim_b < b_shim_b:
+            add_imp("BOOTSHIM_SHRANK", f"BootShim shrank {b_shim_b} B -> {c_shim_b} B ({c_shim_b - b_shim_b:+d} B)")
+    if c_bs and (c_bs.get("has_handoff_magic") is False or c_bs.get("has_db_shim_tag") is False):
+        add_reg("BOOTSHIM_SIGNATURE_LOST", "BootShim missing NXDBHFV9 or [DB_SHIM] tag")
+
+    if isinstance(c_img.get("image_bytes"), int) and c_img["image_bytes"] > BOOT_A_MAX_BYTES:
+        add_reg("BOOT_A_OVERFLOW", f"boot_a image_bytes={c_img['image_bytes']} exceeds {BOOT_A_MAX_BYTES} B")
+
+    b_tail = b_fd.get("free_tail_bytes")
+    c_tail = c_fd.get("free_tail_bytes")
+    if isinstance(c_tail, int):
+        if c_tail < min_free_tail_bytes:
+            add_reg(
+                "UEFI_FD_FREE_TAIL_FLOOR",
+                f"SILICIUM_UEFI.fd free_tail_bytes={c_tail} B below hard floor {min_free_tail_bytes} B",
+            )
+        if isinstance(b_tail, int):
+            drop = b_tail - c_tail
+            if drop > max_free_tail_drop:
+                add_reg(
+                    "UEFI_FD_FREE_TAIL_SHRINK",
+                    f"SILICIUM_UEFI.fd free_tail_bytes shrank by {drop:,} B ({b_tail:,} -> {c_tail:,} B, max allowed drop {max_free_tail_drop:,} B)",
+                )
+            elif drop < 0:
+                add_imp(
+                    "UEFI_FD_FREE_TAIL_GREW",
+                    f"SILICIUM_UEFI.fd free_tail_bytes grew by {-drop:,} B ({b_tail:,} -> {c_tail:,} B)",
+                )
+
+    for mk in ("kernel_match", "ramdisk_match", "header_version_match", "avb_match"):
+        if c_sm and c_sm.get(mk) is False:
+            add_reg("STOCK_MATCH_REGRESSED", f"stock_match.{mk}=false in candidate (base={b_sm.get(mk)})")
+        elif b_sm.get(mk) is True and c_sm and c_sm.get(mk) is not True:
+            add_reg("STOCK_MATCH_REGRESSED", f"stock_match.{mk} regressed from true")
+
+    if not allow_stock_change:
+        if b_ak.get("sha256") and c_ak.get("sha256") and b_ak["sha256"] != c_ak["sha256"]:
+            add_reg(
+                "KERNEL_SHA_DRIFT",
+                f"Embedded GKI kernel SHA-256 changed: {str(b_ak['sha256'])[:16]} -> {str(c_ak['sha256'])[:16]}",
+            )
+        if b_avb.get("footer_sha256") and c_avb.get("footer_sha256") and b_avb["footer_sha256"] != c_avb["footer_sha256"]:
+            add_reg(
+                "AVB_FOOTER_DRIFT",
+                f"AVB footer SHA-256 changed: {str(b_avb['footer_sha256'])[:16]} -> {str(c_avb['footer_sha256'])[:16]}",
+            )
+
+    # vendor_boot_a & handoff audits
+    b_vb = base.get("vendor_boot_a_audit") if isinstance(base.get("vendor_boot_a_audit"), dict) else {}
+    c_vb = cand.get("vendor_boot_a_audit") if isinstance(cand.get("vendor_boot_a_audit"), dict) else {}
+    if c_vb and not c_vb.get("ok", False):
+        add_reg("VENDOR_BOOT_A_REGRESSED", f"vendor_boot_a_audit failed: {c_vb.get('errors', [])}")
+    elif b_vb.get("ok") is True and c_vb:
+        c_le = c_vb.get("loader_efi") if isinstance(c_vb.get("loader_efi"), dict) else {}
+        if c_le and str(c_le.get("pe_machine", "")).lower() != "0xaa64":
+            add_reg("VENDOR_BOOT_A_ARCH_DRIFT", f"loader.efi machine={c_le.get('pe_machine')} != 0xaa64")
+
+    b_hf = base.get("handoff_audit") if isinstance(base.get("handoff_audit"), dict) else {}
+    c_hf = cand.get("handoff_audit") if isinstance(cand.get("handoff_audit"), dict) else {}
+    if c_hf and not c_hf.get("ok", False):
+        add_reg("HANDOFF_AUDIT_REGRESSED", f"handoff_audit failed: {c_hf.get('errors', [])}")
+    elif b_hf.get("ok") is True and not c_hf:
+        add_reg("HANDOFF_AUDIT_MISSING", "base had passing handoff_audit but candidate omitted it")
+
+    # Assertion counts & negative tamper guards
+    b_pass = base.get("checks_passed")
+    c_pass = cand.get("checks_passed")
+    b_fail = base.get("checks_failed")
+    c_fail = cand.get("checks_failed")
+    if isinstance(b_pass, int) and isinstance(c_pass, int) and base.get("schema") == cand.get("schema"):
+        if c_pass < b_pass:
+            add_reg("CHECKS_PASSED_DROP", f"checks_passed dropped {b_pass} -> {c_pass}")
+        elif c_pass > b_pass:
+            add_imp("CHECKS_PASSED_INCREASED", f"checks_passed increased {b_pass} -> {c_pass} (+{c_pass - b_pass})")
+    if isinstance(c_fail, int) and c_fail > (b_fail if isinstance(b_fail, int) else 0):
+        add_reg("CHECKS_FAILED_INCREASED", f"checks_failed increased {b_fail} -> {c_fail}")
+
+    b_ng = base.get("negative_guards") if isinstance(base.get("negative_guards"), dict) else {}
+    c_ng = cand.get("negative_guards") if isinstance(cand.get("negative_guards"), dict) else {}
+    for gname, gval in c_ng.items():
+        if gval != "CAUGHT":
+            add_reg("NEGATIVE_GUARD_MISSED", f"negative guard {gname}={gval} (expected CAUGHT)")
+    for gname in b_ng:
+        if gname not in c_ng and c_ng:
+            add_reg("NEGATIVE_GUARD_REMOVED", f"negative guard {gname} present in base but missing in candidate")
+    added_guards = [g for g in c_ng if g not in b_ng and c_ng[g] == "CAUGHT"]
+    if added_guards and b_ng:
+        add_imp("NEGATIVE_GUARDS_ADDED", f"added {len(added_guards)} tamper guard(s): {', '.join(added_guards)}")
+
+    regressed = len(regressions) > 0
+    metrics = {
+        "base_verdict": base_verdict,
+        "cand_verdict": cand_verdict,
+        "base_bootshim_bytes": b_shim_b,
+        "cand_bootshim_bytes": c_shim_b,
+        "bootshim_delta_bytes": (c_shim_b - b_shim_b) if (isinstance(b_shim_b, int) and isinstance(c_shim_b, int)) else None,
+        "base_free_tail_bytes": b_tail,
+        "cand_free_tail_bytes": c_tail,
+        "free_tail_delta_bytes": (c_tail - b_tail) if (isinstance(b_tail, int) and isinstance(c_tail, int)) else None,
+        "base_checks_passed": b_pass,
+        "cand_checks_passed": c_pass,
+        "base_checks_failed": b_fail,
+        "cand_checks_failed": c_fail,
+        "boot_b_intact": bool(cand_boot_b),
+        "lun5_touched": bool(cand.get("lun5_touched", False)),
+        "boot_a_retries_armed": cand_retries,
+        "max_free_tail_drop": max_free_tail_drop,
+        "min_free_tail_bytes": min_free_tail_bytes,
+    }
+    err_lines = [f"{r['code']}: {r['detail']}" for r in regressions]
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "mode": "compare-preflight",
+        "ok": not regressed,
+        "verdict": "FAIL" if regressed else "PASS",
+        "regressed": regressed,
+        "base_label": base_label,
+        "cand_label": cand_label,
+        "boot_b_intact": bool(cand_boot_b),
+        "lun5_touched": bool(cand.get("lun5_touched", False)),
+        "metrics": metrics,
+        "regressions": regressions,
+        "improvements": improvements,
+        "checks_passed": 0 if regressed else max(1, len(improvements) + 4),
+        "checks_failed": len(regressions),
+        "errors": err_lines,
+        "failures": list(err_lines),
+    }
+
+
+def render_diff_html_report(diff: Dict[str, Any]) -> str:
+    """Render zero-CDN, pure-LF, XSS-safe single-file offline HTML cross-build diff report."""
+    ok = bool(diff.get("ok", False))
+    verdict = "PASS (NO REGRESSIONS)" if ok else "FAIL (REGRESSION DETECTED)"
+    cls = "pass" if ok else "fail"
+    m = diff.get("metrics") or {}
+
+    b_shim = m.get("base_bootshim_bytes") or 0
+    c_shim = m.get("cand_bootshim_bytes") or 0
+    b_tail = m.get("base_free_tail_bytes") or 0
+    c_tail = m.get("cand_free_tail_bytes") or 0
+
+    def bar_w(val: int, cap: int, max_px: int = 340) -> int:
+        if cap <= 0 or val <= 0:
+            return 0
+        return min(max_px, max(4, int(round((val * max_px) / cap))))
+
+    svg = (
+        '<svg viewBox="0 0 880 132" width="100%" role="img" aria-label="DualBoot Headroom Comparison">'
+        '<text x="12" y="24" fill="#94a3b8" font-size="12" font-family="monospace">BootShim Budget (max 4096 B)</text>'
+        f'<rect x="12" y="34" width="340" height="16" rx="4" fill="#1e293b"/>'
+        f'<rect x="12" y="34" width="{bar_w(b_shim, 4096)}" height="16" rx="4" fill="#64b5f6"/>'
+        f'<text x="362" y="46" fill="#cbd5e1" font-size="11" font-family="monospace">base={_esc(_fmt_val(b_shim, " B"))}</text>'
+        f'<rect x="12" y="58" width="340" height="16" rx="4" fill="#1e293b"/>'
+        f'<rect x="12" y="58" width="{bar_w(c_shim, 4096)}" height="16" rx="4" fill="{"#ff6b62" if c_shim > 4096 else "#8ad899"}"/>'
+        f'<text x="362" y="70" fill="#cbd5e1" font-size="11" font-family="monospace">cand={_esc(_fmt_val(c_shim, " B"))}</text>'
+        '<text x="480" y="24" fill="#94a3b8" font-size="12" font-family="monospace">SILICIUM_UEFI.fd Free Tail (of 3 MiB)</text>'
+        f'<rect x="480" y="34" width="340" height="16" rx="4" fill="#1e293b"/>'
+        f'<rect x="480" y="34" width="{bar_w(b_tail, FD_SIZE)}" height="16" rx="4" fill="#64b5f6"/>'
+        f'<rect x="480" y="58" width="340" height="16" rx="4" fill="#1e293b"/>'
+        f'<rect x="480" y="58" width="{bar_w(c_tail, FD_SIZE)}" height="16" rx="4" fill="{"#8ad899" if ok else "#f5c451"}"/>'
+        f'<text x="480" y="96" fill="#cbd5e1" font-size="11" font-family="monospace">base={_esc(_fmt_val(b_tail, " B"))} | cand={_esc(_fmt_val(c_tail, " B"))} | delta={_esc(m.get("free_tail_delta_bytes", "-"))}</text>'
+        f'<text x="12" y="118" fill="#94a3b8" font-size="11" font-family="monospace">base={_esc(diff.get("base_label", "base"))}  -&gt;  cand={_esc(diff.get("cand_label", "cand"))}</text>'
+        "</svg>"
+    )
+
+    metric_rows = [
+        ("Verdict", f"{m.get('base_verdict', '?')} -> {m.get('cand_verdict', '?')}"),
+        ("BootShim Used", f"{_fmt_val(b_shim, ' B')} -> {_fmt_val(c_shim, ' B')} (delta={m.get('bootshim_delta_bytes', '-')})"),
+        ("UEFI FD Free Tail", f"{_fmt_val(b_tail, ' B')} -> {_fmt_val(c_tail, ' B')} (delta={m.get('free_tail_delta_bytes', '-')})"),
+        ("Checks Passed / Failed", f"{m.get('base_checks_passed', '-')} -> {m.get('cand_checks_passed', '-')} | fail: {m.get('base_checks_failed', '-')} -> {m.get('cand_checks_failed', '-')}"),
+        ("Hardware Safety", f"boot_b_intact={m.get('boot_b_intact', True)} | lun5_touched={m.get('lun5_touched', False)} | a_retries={m.get('boot_a_retries_armed', '-')}"),
+    ]
+    mtr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in metric_rows)
+
+    reg_html = ""
+    if diff.get("regressions"):
+        li = "".join(f"<li><strong>{_esc(r['code'])}</strong>: {_esc(r['detail'])}</li>" for r in diff["regressions"])
+        reg_html = f'<section class="card errbox"><h2>Regressions ({len(diff["regressions"])})</h2><ul>{li}</ul></section>'
+
+    imp_html = ""
+    if diff.get("improvements"):
+        li = "".join(f"<li><strong>{_esc(i['code'])}</strong>: {_esc(i['detail'])}</li>" for i in diff["improvements"])
+        imp_html = f'<section class="card okbox"><h2>Improvements ({len(diff["improvements"])})</h2><ul>{li}</ul></section>'
+
+    out = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        f"<title>NX789J DualBoot Preflight Diff - {_esc(diff.get('verdict', 'PASS'))}</title>\n"
+        "<style>\n"
+        "body{margin:0;padding:24px;background:#0b0f14;color:#e5e7eb;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.45;}\n"
+        ".wrap{max-width:940px;margin:0 auto;}\n"
+        ".hdr{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;padding:18px 22px;border-radius:16px;background:#131a23;border:1px solid #263242;margin-bottom:18px;}\n"
+        ".hdr h1{margin:0;font-size:20px;}.meta{font-family:monospace;font-size:12px;color:#94a3b8;margin-top:4px;}\n"
+        ".badge{padding:8px 16px;border-radius:999px;font-family:monospace;font-weight:700;font-size:13px;}\n"
+        ".badge.pass{background:#132b1c;color:#8ad899;border:1px solid #8ad899;}\n"
+        ".badge.fail{background:#3a1417;color:#ff8a80;border:1px solid #ff6b62;}\n"
+        ".card{background:#131a23;border:1px solid #263242;border-radius:16px;padding:16px 20px;margin-bottom:16px;}\n"
+        ".card h2{margin:0 0 12px 0;font-size:15px;color:#cbd5e1;}\n"
+        ".errbox{border-color:#9b2c2c;background:#221013;}.errbox h2{color:#ff8a80;}.errbox ul{margin:0;padding-left:18px;font-family:monospace;font-size:13px;color:#fecaca;}\n"
+        ".okbox{border-color:#2e6f40;background:#102117;}.okbox h2{color:#8ad899;}.okbox ul{margin:0;padding-left:18px;font-family:monospace;font-size:13px;color:#dcfce7;}\n"
+        "table{width:100%;border-collapse:collapse;font-size:13px;}th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #1e293b;}\n"
+        "th{width:210px;color:#94a3b8;}code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e2e8f0;}\n"
+        "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+        f'<header class="hdr"><div><h1>NX789J DualBoot Cross-Build Preflight Diff</h1>'
+        f'<div class="meta">schema={_esc(diff.get("schema", DIFF_SCHEMA))} &middot; READ-ONLY</div></div>'
+        f'<div class="badge {cls}">{_esc(verdict)}</div></header>\n'
+        f'<section class="card"><h2>Headroom Comparison</h2>{svg}</section>\n'
+        f"{reg_html}\n{imp_html}\n"
+        f'<section class="card"><h2>Metric Deltas</h2><table>{mtr}</table></section>\n'
+        "</div>\n</body>\n</html>\n"
+    )
+    return out.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def render_diff_markdown_report(diff: Dict[str, Any]) -> str:
+    """Render pure-LF GFM Markdown cross-build preflight diff report."""
+    m = diff.get("metrics") or {}
+    lines: List[str] = [
+        f"# NX789J DualBoot Cross-Build Preflight Diff — **{diff.get('verdict', 'PASS')}**",
+        "",
+        f"- **Schema**: `{diff.get('schema', DIFF_SCHEMA)}` | **Read-Only**: `True`",
+        f"- **Base**: `{diff.get('base_label', 'base')}` -> **Candidate**: `{diff.get('cand_label', 'cand')}`",
+        "",
+        "## Metric Deltas",
+        "",
+        "| Metric | Base | Candidate | Delta |",
+        "| --- | --- | --- | --- |",
+        f"| Verdict | `{m.get('base_verdict', '-')}` | `{m.get('cand_verdict', '-')}` | `{diff.get('verdict', '-')}` |",
+        f"| BootShim Used | `{_fmt_val(m.get('base_bootshim_bytes', '-'), ' B')}` | `{_fmt_val(m.get('cand_bootshim_bytes', '-'), ' B')}` | `{m.get('bootshim_delta_bytes', '-')}` |",
+        f"| UEFI FD Free Tail | `{_fmt_val(m.get('base_free_tail_bytes', '-'), ' B')}` | `{_fmt_val(m.get('cand_free_tail_bytes', '-'), ' B')}` | `{m.get('free_tail_delta_bytes', '-')}` |",
+        f"| Checks Passed | `{m.get('base_checks_passed', '-')}` | `{m.get('cand_checks_passed', '-')}` | - |",
+        f"| Hardware Safety | `boot_b_intact={m.get('boot_b_intact', True)}` | `lun5_touched={m.get('lun5_touched', False)}` | `a_retries={m.get('boot_a_retries_armed', '-')}` |",
+        "",
+    ]
+    if diff.get("regressions"):
+        lines += [f"## Regressions ({len(diff['regressions'])})", ""]
+        for r in diff["regressions"]:
+            lines.append(f"- **`{r['code']}`**: {r['detail']}")
+        lines.append("")
+    if diff.get("improvements"):
+        lines += [f"## Improvements ({len(diff['improvements'])})", ""]
+        for i in diff["improvements"]:
+            lines.append(f"- **`{i['code']}`**: {i['detail']}")
+        lines.append("")
+    return ("\n".join(lines).rstrip("\n") + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Automated Slot-A trial validation for NX789J DualBoot v10.")
     mode_grp = ap.add_mutually_exclusive_group()
@@ -2067,7 +2477,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--offline-fixture",
         choices=OFFLINE_FIXTURE_CHOICES,
         default=None,
-        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all)",
+        help="Run self-contained zero-device fixture matrix (all|direct-android|ios|panic-badge|serial-all|diff-all)",
+    )
+    ap.add_argument(
+        "--compare-preflight",
+        "--compare",
+        dest="compare_preflight",
+        nargs=2,
+        metavar=("BASE_JSON", "CAND_JSON"),
+        type=Path,
+        default=None,
+        help="Cross-build regression gate comparing two verify_v10_slot_a JSON verdicts (schema=nx789j.dualboot.diff.v1; RC=2 on regression)",
+    )
+    ap.add_argument(
+        "--max-free-tail-drop",
+        type=int,
+        default=262144,
+        help="Max allowed SILICIUM_UEFI.fd free_tail_bytes shrink in --compare-preflight (default: 262144 B)",
+    )
+    ap.add_argument(
+        "--min-free-tail-bytes",
+        type=int,
+        default=131072,
+        help="Hard minimum SILICIUM_UEFI.fd free_tail_bytes floor in --compare-preflight (default: 131072 B)",
+    )
+    ap.add_argument(
+        "--allow-stock-change",
+        action="store_true",
+        help="Allow GKI kernel/AVB SHA-256 difference in --compare-preflight (e.g. OS update)",
     )
     ap.add_argument("--json", action="store_true", help="Emit JSON verdict to stdout (fleet_dashboard CI compatible)")
     ap.add_argument("--json-out", type=Path, default=None, help="Write structured JSON verdict report to path")
@@ -2086,6 +2523,46 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     repo_root = args.repo_root.resolve()
+
+    if args.compare_preflight is not None:
+        if args.live:
+            raise SystemExit("Refusing --compare-preflight together with --live.")
+        base_p, cand_p = args.compare_preflight
+        if not base_p.is_file() or not cand_p.is_file():
+            raise SystemExit(f"Missing --compare-preflight JSON file(s): base={base_p} cand={cand_p}")
+        base_obj = json.loads(base_p.read_text(encoding="utf-8"))
+        cand_obj = json.loads(cand_p.read_text(encoding="utf-8"))
+        diff = compare_preflight_reports(
+            base_obj,
+            cand_obj,
+            base_label=base_p.name,
+            cand_label=cand_p.name,
+            max_free_tail_drop=args.max_free_tail_drop,
+            min_free_tail_bytes=args.min_free_tail_bytes,
+            allow_stock_change=args.allow_stock_change,
+        )
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(diff, indent=2) + "\n", encoding="utf-8")
+        if args.report_html is not None:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_bytes(render_diff_html_report(diff).encode("utf-8"))
+        if args.report_md is not None:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_bytes(render_diff_markdown_report(diff).encode("utf-8"))
+        if args.json:
+            print(json.dumps(diff, indent=2), flush=True)
+        elif diff["regressed"]:
+            print(json.dumps(diff, indent=2), file=sys.stderr)
+            print("VERIFY_V10_COMPARE_PREFLIGHT_REGRESSION", file=sys.stderr)
+        else:
+            print(
+                f"[verify-v10] compare-preflight PASS "
+                f"(schema={DIFF_SCHEMA}, regressions=0, improvements={len(diff['improvements'])})",
+                flush=True,
+            )
+            print("VERIFY_V10_COMPARE_PREFLIGHT_PASS", flush=True)
+        return 2 if diff["regressed"] else 0
 
     if args.offline_fixture is not None:
         if args.live:
