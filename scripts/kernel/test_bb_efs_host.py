@@ -1668,6 +1668,219 @@ suite9_concurrent_4thread_ro_snapshot_and_iovec_32k(void)
     free(m.img);
 }}
 
+/* ---- Suite 10: 25,000-step Adversarial Malformed LUN 5 GPT/CRC32/LBA Fuzz + 8-Thread 25,000-op Stress (50,000 steps) ---- */
+static void
+suite10a_malformed_gpt_crc32_lba_fuzz_25k(void)
+{{
+    uint8_t *good_img = (uint8_t *)malloc(MOCK_LUN5_BYTES);
+    uint8_t *mut_img = (uint8_t *)malloc(MOCK_LUN5_BYTES);
+    assert(good_img != NULL && mut_img != NULL);
+    build_nx789j_lun5_image(good_img);
+
+    struct mock_lun5 m;
+    memset(&m, 0, sizeof(m));
+    m.img = mut_img;
+    m.trap_ztecfg = true;
+
+    uint64_t rng = 0x5741564531334750ULL; /* "WAVE13GP" */
+    uint32_t bad_rejected = 0u;
+    uint32_t good_loaded = 0u;
+    uint32_t lba_checked = 0u;
+
+    /* Copy full 32 MiB once; mutations only touch GPT LBA 1..33 (first 140 KiB) so each step is O(1) fast */
+    memcpy(mut_img, good_img, MOCK_LUN5_BYTES);
+
+    for (uint32_t step = 0u; step < 25000u; step++) {{
+        uint64_t r = s9_rng(&rng);
+
+        if ((step % 500u) == 0u) {{
+            /* Restore clean GPT header+entries and verify clean boot load + SHA-256 verify */
+            memcpy(mut_img, good_img, 40ULL * 4096ULL);
+            m.fail_reads = false;
+            hakios_bb_efs_test_reset(mock_lun5_reader, &m, true);
+            assert(hakios_bb_efs_load() == 0);
+            assert(hakios_bb_efs_ready());
+            assert(hakios_bb_efs_verify() == 0);
+            assert(__atomic_load_n(&m.ztecfg_touches, __ATOMIC_RELAXED) == 0ULL);
+            hakios_bb_efs_test_reset(NULL, NULL, false);
+            good_loaded++;
+            continue;
+        }}
+
+        if ((step & 1u) == 0u) {{
+            /* 12,500 adversarial GPT/CRC32/geometry/ztecfg-overlap mutations -> MUST fail closed, ZERO ztecfg touches */
+            memcpy(mut_img, good_img, 6ULL * 4096ULL);
+            uint8_t *hdr = mut_img + 4096u;
+            uint8_t *ent = mut_img + 2u * 4096u;
+            m.fail_reads = false;
+            uint32_t kind = (uint32_t)(r % 12u);
+
+            if (kind == 0u) {{
+                hdr[0] ^= (uint8_t)(1u + ((r >> 8) & 0x7fu)); /* corrupt "EFI PART" magic */
+            }} else if (kind == 1u) {{
+                put_le32(hdr + 12u, (uint32_t)((r >> 8) & 1u ? 64u : 8192u)); /* invalid header size */
+            }} else if (kind == 2u) {{
+                hdr[16u + ((r >> 8) & 3u)] ^= 0xffu; /* corrupt header CRC32 */
+            }} else if (kind == 3u) {{
+                hdr[88u + ((r >> 8) & 3u)] ^= 0x55u; /* corrupt entries CRC32 */
+            }} else if (kind == 4u) {{
+                put_le32(hdr + 80u, (r >> 8) & 1u ? 0u : 512u); /* num_entries=0 or >256 */
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else if (kind == 5u) {{
+                put_le32(hdr + 84u, 64u); /* entry_size != 128 */
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else if (kind == 6u) {{
+                /* Attacker shifts modemst1 into ztecfg LBA 3136..3263 with valid CRCs! */
+                uint8_t *e1 = ent + 128u;
+                put_le64(e1 + 32u, ZTECFG_FIRST_LBA);
+                put_le64(e1 + 40u, ZTECFG_LAST_LBA);
+                put_le32(hdr + 88u, test_crc32(ent, 32u * 128u, false));
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else if (kind == 7u) {{
+                /* Inverted range first_lba > last_lba with valid CRCs */
+                uint8_t *e1 = ent + 128u;
+                put_le64(e1 + 32u, 2000ULL);
+                put_le64(e1 + 40u, 1000ULL);
+                put_le32(hdr + 88u, test_crc32(ent, 32u * 128u, false));
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else if (kind == 8u) {{
+                /* Truncate fsg partition to oversized (>8 MiB) with valid CRCs */
+                uint8_t *e3 = ent + 3u * 128u;
+                put_le64(e3 + 32u, 2080ULL);
+                put_le64(e3 + 40u, 2080ULL + 4096ULL);
+                put_le32(hdr + 88u, test_crc32(ent, 32u * 128u, false));
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else if (kind == 9u) {{
+                /* Wipe partition name for modemst2 with valid CRCs */
+                memset(ent + 2u * 128u + 56u, 0, 72u);
+                put_le32(hdr + 88u, test_crc32(ent, 32u * 128u, false));
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else if (kind == 10u) {{
+                /* Point entries_lba past LUN 5 capacity */
+                put_le64(hdr + 72u, MOCK_LUN5_SECTORS + 16ULL);
+                put_le32(hdr + 16u, test_crc32(hdr, 92u, true));
+            }} else {{
+                /* Simulated UFS read I/O error */
+                m.fail_reads = true;
+            }}
+
+            hakios_bb_efs_test_reset(mock_lun5_reader, &m, true);
+            assert(hakios_bb_efs_load() != 0);
+            assert(!hakios_bb_efs_ready());
+            assert(__atomic_load_n(&m.ztecfg_touches, __ATOMIC_RELAXED) == 0ULL);
+            bad_rejected++;
+        }} else {{
+            /* 12,500 extreme 64-bit boundary LBA / ceiling block count / write-gate parity checks */
+            static const uint64_t edge_lbas[8] = {{
+                0ULL, 1ULL, BLOCK_NX_ABS_WRITE_FIRST - 1ULL, BLOCK_NX_ABS_WRITE_FIRST,
+                BLOCK_NX_ABS_WRITE_END - 1ULL, BLOCK_NX_ABS_WRITE_END,
+                UINT64_MAX - 1ULL, UINT64_MAX
+            }};
+            uint64_t lba = edge_lbas[(r >> 8) & 7u];
+            uint64_t cnt = ((r >> 16) & 1u) ? (1ULL + ((r >> 20) & 0xffu)) : (UINT64_MAX - ((r >> 20) & 7u));
+            int ok_range = nx_write_range_ok(lba, cnt, BLOCK_NX_ABS_WRITE_FIRST, BLOCK_NX_ABS_WRITE_END);
+            bool expect_ok = (cnt > 0ULL && lba >= BLOCK_NX_ABS_WRITE_FIRST &&
+                              lba < BLOCK_NX_ABS_WRITE_END &&
+                              cnt <= (BLOCK_NX_ABS_WRITE_END - lba));
+            assert((ok_range != 0) == expect_ok);
+
+            uint64_t byte_len = ((r >> 24) & 7u) == 0u
+                ? (UINT64_MAX - ((r >> 28) & 0x1fffULL))
+                : (r & 0x1ffffULL);
+            uint64_t kblks = ufs_efs_gate_blocks(byte_len);
+            uint64_t lblks = bb_efs_gate_blocks(byte_len);
+            assert(kblks == lblks);
+            if (byte_len == 0ULL) {{
+                assert(kblks == 0ULL);
+            }} else if (byte_len <= UINT64_MAX - 4096ULL) {{
+                assert(kblks >= 1ULL && kblks * 4096ULL >= byte_len);
+                assert((kblks - 1ULL) * 4096ULL < byte_len);
+            }} else {{
+                assert(kblks == 0x0010000000000000ULL);
+            }}
+
+            struct hakios_efs_gate_target tgt;
+            memset(&tgt, 0, sizeof(tgt));
+            tgt.lun = 5u;
+            tgt.unit = 5u;
+            tgt.name = "ztecfg";
+            tgt.lba = lba;
+            tgt.count = cnt;
+            assert(hakios_bb_efs_gate_eval(&tgt, HAKIOS_UFS_OP_WRITE) == HAKIOS_EFS_DENY_LUN5);
+            lba_checked++;
+        }}
+    }}
+
+    assert(good_loaded == 50u && bad_rejected > 12000u && lba_checked > 12000u);
+    assert(__atomic_load_n(&m.ztecfg_touches, __ATOMIC_RELAXED) == 0ULL);
+    hakios_bb_efs_test_reset(NULL, NULL, false);
+    free(mut_img);
+    free(good_img);
+    g_checks += 25000u;
+}}
+
+static void
+suite10b_concurrent_8thread_high_contention_25k(void)
+{{
+    struct mock_lun5 m;
+    memset(&m, 0, sizeof(m));
+    m.img = (uint8_t *)malloc(MOCK_LUN5_BYTES);
+    assert(m.img != NULL);
+    m.trap_ztecfg = true;
+    build_nx789j_lun5_image(m.img);
+
+    hakios_bb_efs_test_reset(mock_lun5_reader, &m, true);
+    assert(hakios_bb_efs_load() == 0);
+    assert(hakios_bb_efs_ready());
+    hakios_bb_efs_set_fsg_readonly(true);
+
+    uint64_t psizes[HAKIOS_EFS_COUNT];
+    uint8_t *ref_boot[HAKIOS_EFS_COUNT];
+    for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {{
+        psizes[p] = hakios_bb_efs_size((enum hakios_efs_part)p);
+        ref_boot[p] = (uint8_t *)malloc((size_t)psizes[p]);
+        assert(ref_boot[p] != NULL);
+        assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0ULL, ref_boot[p], (size_t)psizes[p]) == 0);
+    }}
+
+    /* 8 POSIX threads (2 writers, 2 readers, 2 RO status/gate auditors, 2 SSR rollback/verifiers) x 3,125 = 25,000 ops */
+    pthread_t th[8];
+    struct s9_ctx ctx[8];
+    for (unsigned t = 0u; t < 8u; t++) {{
+        memset(&ctx[t], 0, sizeof(ctx[t]));
+        ctx[t].tid = t % 4u;
+        ctx[t].iters = 3125u;
+        memcpy(ctx[t].psizes, psizes, sizeof(psizes));
+        ctx[t].m = &m;
+        assert(pthread_create(&th[t], NULL, s9_worker, &ctx[t]) == 0);
+    }}
+    for (unsigned t = 0u; t < 8u; t++) {{
+        assert(pthread_join(th[t], NULL) == 0);
+        assert(ctx[t].ops_done == 3125u);
+    }}
+
+    assert(hakios_bb_efs_reset_shadow(HAKIOS_EFS_PART_MASK_ALL) == 0);
+    assert(hakios_bb_efs_verify() == 0);
+    struct hakios_efs_status st;
+    hakios_bb_efs_get_status(&st);
+    assert(st.dirty_mask == 0u && st.tamper_latched == 0u && st.verify_fail == 0ULL && st.rollback_errs == 0ULL);
+    assert(st.fsg_readonly == 1u && st.fsg_ro_blocked > 0ULL && st.iovec_rejected > 0ULL);
+    assert(__atomic_load_n(&m.ztecfg_touches, __ATOMIC_RELAXED) == 0ULL);
+
+    for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {{
+        uint8_t *chk = (uint8_t *)malloc((size_t)psizes[p]);
+        assert(chk != NULL);
+        assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0ULL, chk, (size_t)psizes[p]) == 0);
+        assert(memcmp(chk, ref_boot[p], (size_t)psizes[p]) == 0);
+        free(chk);
+        free(ref_boot[p]);
+    }}
+    g_checks += 25000u;
+
+    hakios_bb_efs_test_reset(NULL, NULL, false);
+    free(m.img);
+}}
+
 int
 main(void)
 {{
@@ -1677,7 +1890,9 @@ main(void)
     suite7_rmtfs_crash_restart_isolation();
     suite8_fuzz_20000_ssr_iovec_gate();
     suite9_concurrent_4thread_ro_snapshot_and_iovec_32k();
-    assert(g_checks >= 52380u);
+    suite10a_malformed_gpt_crc32_lba_fuzz_25k();
+    suite10b_concurrent_8thread_high_contention_25k();
+    assert(g_checks >= 102380u);
     printf("BB_EFS_HOST_ASAN_UBSAN_PASS checks=%u\\n", g_checks);
     return 0;
 }}
@@ -1696,7 +1911,7 @@ main(void)
             "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
             "-pthread",
             "-I", str(EFS_H.parent),
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             str(EFS_C), str(harness_c), "-o", str(exe),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)

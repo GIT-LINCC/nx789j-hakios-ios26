@@ -10,14 +10,17 @@ Contracts (auto-discovered by `scripts/cam_eval/fleet_dashboard.py`):
   - Time-series:  `schema="nx789j.efsgate.series.v1"` (`--offline-fixture series-all`, `--series-file`, `--series-stdin`, `--com7 PORT --com7-series N`)
   - COM6 Serial:  `schema="nx789j.efsgate.serial.v1"` (`--offline-fixture serial-all`, `--serial-log`, `--serial-log-stdin`)
   - Cross-wave:   `schema="nx789j.efsgate.diff.v1"`   (`--compare BASE_JSON CAND_JSON`, `--offline-fixture diff-all`, regression exit rc=2)
+  - Wave Trend:   `schema="nx789j.efsgate.trend.v1"`  (`--trend W1.json W2.json ...`, `--offline-fixture trend-all`, regression exit rc=2)
   - Bundle Audit: `schema="nx789j.efsgate.bundle.v1"` / `nx789j.efsgate.bundle_verify.v1` (`--export-bundle DIR`, `--verify-bundle DIR`)
-  - Offline UI:   `--report-html PATH` / `--report-md PATH` (zero CDN, zero JS, inline SVG, strict html.escape XSS-safe, pure LF)
+  - Offline UI:   `--report-html PATH` / `--report-md PATH` / `--report-csv PATH` (zero CDN, zero JS, inline SVG, strict XSS-safe, pure LF)
 """
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import re
 import shutil
@@ -33,6 +36,7 @@ VERIFY_SCHEMA = "nx789j.efsgate.verify.v1"
 SERIES_SCHEMA = "nx789j.efsgate.series.v1"
 SERIAL_SCHEMA = "nx789j.efsgate.serial.v1"
 DIFF_SCHEMA = "nx789j.efsgate.diff.v1"
+TREND_SCHEMA = "nx789j.efsgate.trend.v1"
 BUNDLE_SCHEMA = "nx789j.efsgate.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.efsgate.bundle_verify.v1"
 
@@ -1397,6 +1401,27 @@ def _fixture_samples() -> dict[str, tuple[str, str]]:
                 "kern.redwood.ufs_var_errors: 0",
             ]),
         ),
+        # Desensitized real-hardware v58-wave8 COM7 capture (#1196: 12/14 live PASS, fsg_ro=1, active rmtfs reads, 0 LUN5 writes)
+        "v58-wave8-live-com7": (
+            "boot-clean",
+            "\n".join([
+                "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=3 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=96 wr=4",
+                "kern.hakios_bb_efs.denied: 0",
+                "kern.hakios_bb_efs.verify_ok: 3",
+                "kern.hakios_bb_efs.verify_fail: 0",
+                "kern.hakios_bb_efs.tamper_latched: 0",
+                "kern.hakios_bb_efs.dirty_mask: 0",
+                "kern.hakios_bb_efs.epoch: 0",
+                "kern.hakios_bb_efs.rollbacks: 0",
+                "kern.hakios_bb_efs.rollback_errs: 0",
+                "kern.hakios_bb_efs.iovec_rejected: 0",
+                "kern.hakios_bb_efs.fsg_ro_blocked: 0",
+                "kern.redwood.ufs_write_refused: 0",
+                "kern.redwood.ufs_write_errors: 0",
+                "kern.redwood.ufs_var_ready: 1",
+                "kern.redwood.ufs_var_errors: 0",
+            ]),
+        ),
     }
 
 
@@ -1594,11 +1619,13 @@ def _negative_serial_fixtures() -> list[tuple[str, str, str]]:
 
 
 def run_offline_fixture(fixture_name: str) -> dict[str, Any]:
-    """Run single-shot, time-series, COM6 serial, cross-wave diff, or signed bundle offline fixtures."""
+    """Run single-shot, time-series, COM6 serial, cross-wave diff, bundle, or trend offline fixtures."""
     if fixture_name == "diff-all":
         return _run_diff_all_fixtures()
     if fixture_name == "bundle-all":
         return _run_bundle_all_fixtures()
+    if fixture_name == "trend-all":
+        return _run_trend_all_fixtures()
     if fixture_name == "series-all":
         scenarios_out: dict[str, Any] = {}
         neg_out: dict[str, str] = {}
@@ -2192,13 +2219,325 @@ def _run_diff_all_fixtures() -> dict[str, Any]:
     }
 
 
+def compute_efsgate_trend(
+    entries: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Strictly read-only multi-wave evolution trend engine (`schema="nx789j.efsgate.trend.v1"`)."""
+    if len(entries) < 2:
+        raise ValueError(f"--trend requires at least 2 wave verdict JSON files, got {len(entries)}")
+
+    allowed_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    waves: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+
+    for idx, (label, obj) in enumerate(entries):
+        if not isinstance(obj, dict):
+            raise ValueError(f"Trend input #{idx} ({label}) must be a JSON object")
+        sch = str(obj.get("schema") or "")
+        if sch not in allowed_schemas:
+            raise ValueError(f"Unsupported schema in --trend ({label}): {sch!r}")
+        st = _extract_final_efs_status(obj) or {}
+        sm = obj.get("summary") if isinstance(obj.get("summary"), dict) else {}
+        waves.append({
+            "wave": label,
+            "schema": sch,
+            "verdict": str(obj.get("verdict") or "FAIL").upper(),
+            "readonly": bool(obj.get("readonly", False)),
+            "zero_pii_ok": bool(obj.get("zero_pii_ok", False)),
+            "lun5_touched": bool(obj.get("lun5_touched", True)),
+            "boot_b_intact": bool(obj.get("boot_b_intact", False)),
+            "checks_passed": int(obj.get("checks_passed") or 0),
+            "checks_failed": int(obj.get("checks_failed") or 0),
+            "fsg_ro": int(st.get("fsg_ro", 0)) if st else 0,
+            "v_ok": int(st.get("v_ok", 0)) if st else int(sm.get("verify_clean_count") or 0),
+            "v_fail": int(st.get("v_fail", 0)) if st else int(sm.get("tamper_count") or 0),
+            "rb_ok": int(st.get("rb_ok", 0)) if st else int(sm.get("rollback_ok_count") or 0),
+            "rb_err": int(st.get("rb_err", 0)) if st else 0,
+            "denied": int(st.get("denied", 0)) if st else int(sm.get("denied_count") or 0),
+            "rd": int(st.get("rd", 0)) if st else 0,
+            "wr": int(st.get("wr", 0)) if st else 0,
+            "qrtr_reclaim": int(sm.get("qrtr_rmtfs_reclaim_count") or 0),
+            "rmts_fatal": int(sm.get("rmts_iovec_fatal_count") or 0),
+        })
+
+    # 1. Cross-wave P0 safety invariants across EVERY wave in the ledger
+    all_ro = all(w["readonly"] for w in waves)
+    all_pii = all(w["zero_pii_ok"] for w in waves)
+    any_lun5 = any(w["lun5_touched"] for w in waves)
+    all_slot_b = all(w["boot_b_intact"] for w in waves)
+    record("trend_all_readonly", all_ro, f"readonly={sum(1 for w in waves if w['readonly'])}/{len(waves)}")
+    record("trend_all_zero_pii", all_pii, f"zero_pii={sum(1 for w in waves if w['zero_pii_ok'])}/{len(waves)}")
+    record("trend_zero_lun5_touched", not any_lun5, f"lun5_touched_waves={sum(1 for w in waves if w['lun5_touched'])}")
+    record("trend_all_boot_b_intact", all_slot_b, f"boot_b_intact={sum(1 for w in waves if w['boot_b_intact'])}/{len(waves)}")
+    if not all_ro:
+        regressions.append({"code": "SAFETY_NON_READONLY", "severity": "P0", "detail": "One or more waves not readonly"})
+    if not all_pii:
+        regressions.append({"code": "SAFETY_PII_LEAK", "severity": "P0", "detail": "PII detected in trend window"})
+    if any_lun5:
+        regressions.append({"code": "SAFETY_LUN5_BREACH", "severity": "P0", "detail": "Physical LUN 5 touch/tamper detected in trend"})
+    if not all_slot_b:
+        regressions.append({"code": "SAFETY_SLOT_B_BREACH", "severity": "P0", "detail": "Slot B protection breach in trend"})
+
+    # 2. Pairwise consecutive cross-wave diffs
+    transitions: list[dict[str, Any]] = []
+    seen_reg_keys: set[tuple[str, str]] = {(r["code"], r["detail"]) for r in regressions}
+    for i in range(1, len(entries)):
+        b_lbl, b_obj = entries[i - 1]
+        c_lbl, c_obj = entries[i]
+        d = compare_efsgate_reports(b_obj, c_obj, base_label=b_lbl, cand_label=c_lbl)
+        transitions.append({
+            "from": b_lbl,
+            "to": c_lbl,
+            "verdict": d["verdict"],
+            "has_regression": d["has_regression"],
+            "regressions": [r["code"] for r in d["regressions"]],
+            "improvements": [imp["code"] for imp in d["improvements"]],
+        })
+        record(
+            f"transition_{i - 1}_to_{i}",
+            not d["has_regression"],
+            f"{b_lbl}->{c_lbl}: {d['verdict']} (reg={len(d['regressions'])}, imp={len(d['improvements'])})",
+        )
+        for r in d["regressions"]:
+            rk = (r["code"], f"{b_lbl}->{c_lbl}: {r['detail']}")
+            if rk not in seen_reg_keys:
+                seen_reg_keys.add(rk)
+                regressions.append({"code": r["code"], "severity": r["severity"], "detail": rk[1]})
+        for imp in d["improvements"]:
+            improvements.append({"code": imp["code"], "detail": f"{b_lbl}->{c_lbl}: {imp['detail']}"})
+
+    latest_ok = waves[-1]["verdict"] in ("PASS", "NO_REGRESSION", "IMPROVED")
+    record("trend_latest_wave_pass", latest_ok, f"latest={waves[-1]['wave']} verdict={waves[-1]['verdict']}")
+    if not latest_ok and not any(r["code"] == "VERDICT_REGRESSION" for r in regressions):
+        regressions.append({
+            "code": "VERDICT_REGRESSION",
+            "severity": "P0",
+            "detail": f"Latest wave {waves[-1]['wave']} verdict={waves[-1]['verdict']}",
+        })
+
+    has_regression = len(regressions) > 0
+    trend_status = "REGRESSED" if has_regression else ("IMPROVED" if improvements else "STABLE")
+    verdict = "FAIL" if has_regression else "PASS"
+    c_pass = sum(1 for c in checks if c["pass"])
+    c_fail = len(checks) - c_pass
+    failures = [f"{r['code']}({r['severity']}): {r['detail']}" for r in regressions]
+
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "trend",
+        "verdict": verdict,
+        "overall_pass": not has_regression,
+        "trend_status": trend_status,
+        "has_regression": has_regression,
+        "wave_count": len(waves),
+        "zero_pii_ok": all_pii,
+        "lun5_touched": any_lun5,
+        "boot_b_intact": all_slot_b,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "regression_count": len(regressions),
+        "improvement_count": len(improvements),
+        "waves": waves,
+        "transitions": transitions,
+        "regressions": regressions,
+        "improvements": improvements,
+        "failures": failures,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def render_trend_csv(result: dict[str, Any]) -> str:
+    """Render RFC-4180 pure-LF CSV ledger for a `nx789j.efsgate.trend.v1` payload."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([
+        "wave", "schema", "verdict", "readonly", "zero_pii_ok", "lun5_touched", "boot_b_intact",
+        "checks_passed", "checks_failed", "fsg_ro", "v_ok", "v_fail", "rb_ok", "rb_err",
+        "denied", "rd", "wr", "qrtr_reclaim", "rmts_fatal",
+    ])
+    for w in result.get("waves") or []:
+        writer.writerow([
+            w.get("wave", ""), w.get("schema", ""), w.get("verdict", ""),
+            w.get("readonly", False), w.get("zero_pii_ok", False),
+            w.get("lun5_touched", False), w.get("boot_b_intact", True),
+            w.get("checks_passed", 0), w.get("checks_failed", 0),
+            w.get("fsg_ro", 0), w.get("v_ok", 0), w.get("v_fail", 0),
+            w.get("rb_ok", 0), w.get("rb_err", 0), w.get("denied", 0),
+            w.get("rd", 0), w.get("wr", 0), w.get("qrtr_reclaim", 0), w.get("rmts_fatal", 0),
+        ])
+    return buf.getvalue()
+
+
+def _run_trend_all_fixtures() -> dict[str, Any]:
+    """Deterministic offline CI suite for multi-wave trends (`--offline-fixture trend-all`)."""
+    pos_map = _fixture_samples()
+    w6 = evaluate_efsgate(pos_map["v58-wave6-live-com7"][1], profile="boot-clean", source="v58-wave6")
+    w7 = evaluate_efsgate(pos_map["v58-wave7-live-com7"][1], profile="boot-clean", source="v58-wave7")
+    w8 = evaluate_efsgate(pos_map["v58-wave8-live-com7"][1], profile="boot-clean", source="v58-wave8")
+    bc = evaluate_efsgate(pos_map["boot-clean"][1], profile="boot-clean", source="boot-clean")
+
+    ser_pos = _serial_fixtures()
+    ser_neg = {name: (prof, txt) for name, prof, txt in _negative_serial_fixtures()}
+    sw6 = evaluate_efsgate_serial(ser_neg["serial_v58_wave6_qrtr_reclaim"][1], profile="clean-boot", source="com6-w6")
+    sw7_boot = evaluate_efsgate_serial(ser_pos["serial-v58-wave7-live-boot"][1], profile="clean-boot", source="com6-w7-boot")
+    sw7_ssr = evaluate_efsgate_serial(ser_pos["serial-v58-wave7-ssr-clean"][1], profile="ssr-recovered", source="com6-w7-ssr")
+
+    pos_specs = (
+        ("trend-live-w6-w7-w8", [("v58-wave6", w6), ("v58-wave7", w7), ("v58-wave8", w8)], "IMPROVED"),
+        ("trend-stable-clean", [("w1", bc), ("w2", bc), ("w3", bc)], "STABLE"),
+        ("trend-serial-w6-w7-recovery", [("v58-w6-com6", sw6), ("v58-w7-boot", sw7_boot), ("v58-w7-ssr", sw7_ssr)], "IMPROVED"),
+    )
+
+    bad_tamper = evaluate_efsgate(
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=1 fsg_ro=1 denied=0 v_ok=3 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=96 wr=4\n",
+        profile="boot-clean", source="bad:tamper",
+    )
+    bad_fsg_drop = evaluate_efsgate(
+        pos_map["v58-wave8-live-com7"][1].replace("fsg_ro=1", "fsg_ro=0"),
+        profile="boot-clean", source="bad:fsg_drop",
+    )
+    syn_iccid = "89" + "860123456789012345"
+    bad_pii = evaluate_efsgate(
+        pos_map["v58-wave8-live-com7"][1] + f"\n# iccid={syn_iccid}\n",
+        profile="boot-clean", source="bad:pii",
+    )
+    bad_rberr = evaluate_efsgate(
+        "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=3 v_fail=0 rb=1/1 iov_rej=0 fsg_blk=0 rd=96 wr=4\n",
+        profile="ssr-recovered", source="bad:rberr",
+    )
+    neg_specs = (
+        ("trend_neg_lun5_tamper", [("v58-wave6", w6), ("v58-wave7", w7), ("v58-bad", bad_tamper)], "SAFETY_LUN5_BREACH"),
+        ("trend_neg_fsg_ro_dropped", [("v58-wave6", w6), ("v58-wave7", w7), ("v58-bad", bad_fsg_drop)], "FSG_RO_DISABLED"),
+        ("trend_neg_pii_leak", [("v58-wave6", w6), ("v58-wave7", w7), ("v58-bad", bad_pii)], "SAFETY_PII_LEAK"),
+        ("trend_neg_ssr_rb_err", [("v58-wave6", w6), ("v58-wave7", w7), ("v58-bad", bad_rberr)], "SSR_ROLLBACK_ERR_INCREASE"),
+        ("trend_neg_serial_qrtr_relapse", [("v58-w7-boot", sw7_boot), ("v58-w7-ssr", sw7_ssr), ("v58-relapse", sw6)], "SERIAL_QRTR_RMTFS_RECLAIM_NEW"),
+    )
+
+    scenarios_out: dict[str, Any] = {}
+    neg_out: dict[str, str] = {}
+    failures: list[str] = []
+    total_pass = 0
+    total_fail = 0
+    preview_waves: list[dict[str, Any]] = []
+
+    for name, entries, exp_status in pos_specs:
+        tr = compute_efsgate_trend(entries)
+        ok = (not tr["has_regression"]) and tr["trend_status"] == exp_status
+        if name == "trend-live-w6-w7-w8":
+            preview_waves = tr["waves"]
+            h_txt = render_report_html(tr)
+            m_txt = render_report_markdown(tr)
+            c_txt = render_trend_csv(tr)
+            render_ok = (
+                "<svg" in h_txt and "<script" not in h_txt.lower()
+                and "http://" not in h_txt.lower() and "https://" not in h_txt.lower()
+                and "\r" not in h_txt and "\r" not in m_txt and "\r" not in c_txt
+                and "v58-wave8," in c_txt and TREND_SCHEMA in m_txt
+            )
+            ok = ok and render_ok
+            if not render_ok:
+                failures.append("trend_render_html_md_csv_failed")
+        scenarios_out[name] = {
+            "verdict": "PASS" if ok else "FAIL",
+            "trend_status": tr["trend_status"],
+            "wave_count": tr["wave_count"],
+            "checks_passed": tr["checks_passed"],
+            "checks_failed": tr["checks_failed"],
+            "failures": tr["failures"],
+        }
+        if ok:
+            total_pass += tr["checks_passed"]
+        else:
+            total_fail += max(1, tr["checks_failed"])
+            failures.append(f"trend_pos_{name}: expected {exp_status}, got {tr['trend_status']} ({tr['failures']})")
+
+    for gname, entries, exp_code in neg_specs:
+        tr = compute_efsgate_trend(entries)
+        codes = {r["code"] for r in tr["regressions"]}
+        if tr["has_regression"] and exp_code in codes:
+            neg_out[gname] = "CAUGHT"
+            total_pass += 1
+        else:
+            neg_out[gname] = "MISSED"
+            total_fail += 1
+            failures.append(f"trend_neg_{gname}: expected {exp_code}, got {sorted(codes)}")
+
+    verdict = "PASS" if (total_fail == 0 and not failures) else "FAIL"
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture:trend-all",
+        "verdict": verdict,
+        "overall_pass": verdict == "PASS",
+        "trend_status": "IMPROVED" if verdict == "PASS" else "REGRESSED",
+        "has_regression": verdict != "PASS",
+        "wave_count": len(preview_waves),
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "checks_passed": total_pass,
+        "checks_failed": total_fail,
+        "waves": preview_waves,
+        "scenarios": scenarios_out,
+        "negative_guards": neg_out,
+        "failures": failures,
+        "warnings": [],
+    }
+
+
 def _esc(val: Any) -> str:
     return html.escape(str(val), quote=True)
 
 
 def _render_inline_svg(result: dict[str, Any]) -> str:
-    """Render a zero-CDN, XSS-safe inline dark SVG matching single, series, serial, or diff result."""
+    """Render a zero-CDN, XSS-safe inline dark SVG matching single, series, serial, diff, or trend result."""
     schema = str(result.get("schema") or "")
+    if schema == TREND_SCHEMA and isinstance(result.get("waves"), list) and result["waves"]:
+        waves = result["waves"]
+        w, h = 720, 200
+        pad_l, pad_r, pad_t, pad_b = 54, 48, 30, 42
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+        n = len(waves)
+        max_rd = max(1, max(int(item.get("rd") or 0) for item in waves))
+        max_chk = max(1, max(int(item.get("checks_passed") or 0) for item in waves))
+        pts_rd = []
+        pts_chk = []
+        dots = []
+        for idx, item in enumerate(waves):
+            x = pad_l + (plot_w * idx / max(1, n - 1))
+            y_rd = pad_t + plot_h - (plot_h * int(item.get("rd") or 0) / max_rd)
+            y_chk = pad_t + plot_h - (plot_h * int(item.get("checks_passed") or 0) / max_chk)
+            pts_rd.append(f"{x:.1f},{y_rd:.1f}")
+            pts_chk.append(f"{x:.1f},{y_chk:.1f}")
+            fsg_col = "#22c55e" if int(item.get("fsg_ro") or 0) == 1 else "#f59e0b"
+            dots.append(
+                f'<circle cx="{x:.1f}" cy="{y_rd:.1f}" r="4.5" fill="{fsg_col}"/>'
+                f'<text x="{x:.1f}" y="{h - 20}" text-anchor="middle" fill="#cbd5e1" font-size="10" font-family="monospace">'
+                f'{_esc(str(item.get("wave", ""))[:14])}</text>'
+            )
+        return (
+            f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" aria-label="EFS Gate Multi-Wave Trend">'
+            f'<rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a"/>'
+            f'<text x="16" y="18" fill="#cbd5e1" font-size="12" font-family="monospace">'
+            f'NX789J EFS Gate Multi-Wave Trend ({n} waves, status={_esc(result.get("trend_status", "STABLE"))})</text>'
+            f'<line x1="{pad_l}" y1="{pad_t + plot_h}" x2="{w - pad_r}" y2="{pad_t + plot_h}" stroke="#334155"/>'
+            f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="{" ".join(pts_rd)}"/>'
+            f'<polyline fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="4,3" points="{" ".join(pts_chk)}"/>'
+            + "".join(dots)
+            + f'<text x="{pad_l}" y="{h - 5}" fill="#38bdf8" font-size="10" font-family="monospace">shadow_reads (max={max_rd})</text>'
+            f'<text x="{pad_l + 195}" y="{h - 5}" fill="#a78bfa" font-size="10" font-family="monospace">checks_passed (max={max_chk})</text>'
+            f'<text x="{pad_l + 400}" y="{h - 5}" fill="#22c55e" font-size="10" font-family="monospace">dot: green=fsg_ro:1</text>'
+            "</svg>"
+        )
+
     if schema == DIFF_SCHEMA and isinstance(result.get("base"), dict) and isinstance(result.get("candidate"), dict):
         b = result["base"]
         c = result["candidate"]
@@ -2421,6 +2760,19 @@ def render_report_markdown(result: dict[str, Any]) -> str:
         for f in result["failures"]:
             lines.append(f"- `{f}`")
         lines.append("")
+    if isinstance(result.get("waves"), list) and result["waves"]:
+        lines.extend([
+            "## Multi-Wave Evolution Ledger",
+            "| Wave | Verdict | Checks | fsg_ro | v_ok | rd | wr | LUN5 | Zero-PII |",
+            "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ])
+        for w in result["waves"]:
+            lines.append(
+                f"| `{w.get('wave')}` | **{w.get('verdict')}** | `{w.get('checks_passed')}/{w.get('checks_failed')}` | "
+                f"`{w.get('fsg_ro')}` | `{w.get('v_ok')}` | `{w.get('rd')}` | `{w.get('wr')}` | "
+                f"`{w.get('lun5_touched')}` | `{w.get('zero_pii_ok')}` |"
+            )
+        lines.append("")
     if isinstance(result.get("checks"), list) and result["checks"]:
         lines.extend(["## Checks", "| Check | Status | Detail |", "| --- | :---: | --- |"])
         for c in result["checks"]:
@@ -2619,7 +2971,7 @@ def verify_efsgate_bundle(
     pii_files: list[str] = []
     json_issues: list[str] = []
     v_obj: dict[str, Any] = {}
-    valid_v_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    valid_v_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA}
     if bundle_dir.is_dir():
         for fp in sorted(bundle_dir.rglob("*")):
             if fp.is_file() and fp.suffix.lower() in text_exts:
@@ -2699,8 +3051,13 @@ def export_efsgate_bundle(
     _write_lf_text(h_path, render_report_html(payload))
     _write_lf_text(m_path, render_report_markdown(payload))
 
+    rel_list = ["report.html", "report.md", "verdict.json"]
+    if payload.get("schema") == TREND_SCHEMA and isinstance(payload.get("waves"), list) and payload["waves"]:
+        _write_lf_text(bundle_dir / "trend.csv", render_trend_csv(payload))
+        rel_list.append("trend.csv")
+
     artifacts: list[dict[str, Any]] = []
-    for rel in ("report.html", "report.md", "verdict.json"):
+    for rel in sorted(rel_list):
         raw = (bundle_dir / rel).read_bytes()
         artifacts.append({
             "path": rel,
@@ -2769,6 +3126,7 @@ def _run_bundle_all_fixtures() -> dict[str, Any]:
             ("bundle-series-all", run_offline_fixture("series-all")),
             ("bundle-serial-all", run_offline_fixture("serial-all")),
             ("bundle-diff-all", run_offline_fixture("diff-all")),
+            ("bundle-trend-all", run_offline_fixture("trend-all")),
         )
         base_ok_dir: Path | None = None
         for name, payload in pos_jobs:
@@ -2886,6 +3244,8 @@ def _emit_reports(args: argparse.Namespace, payload: dict[str, Any]) -> None:
         _write_lf_text(args.report_html, render_report_html(payload))
     if args.report_md is not None:
         _write_lf_text(args.report_md, render_report_markdown(payload))
+    if getattr(args, "report_csv", None) is not None and payload.get("schema") == TREND_SCHEMA:
+        _write_lf_text(args.report_csv, render_trend_csv(payload))
     if getattr(args, "export_bundle", None) is not None and payload.get("schema") != BUNDLE_VERIFY_SCHEMA:
         export_efsgate_bundle(payload, args.export_bundle)
 
@@ -2894,13 +3254,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Strictly read-only zero-write verifier for NX789J Baseband EFS Gate & UFS RO telemetry."
     )
-    all_fixtures = ("all", "series-all", "serial-all", "diff-all", "bundle-all") + tuple(_fixture_samples().keys())
+    all_fixtures = ("all", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all") + tuple(_fixture_samples().keys())
     src_grp = ap.add_mutually_exclusive_group(required=True)
     src_grp.add_argument(
         "--offline-fixture",
         choices=all_fixtures,
         metavar="FIXTURE",
-        help="Offline CI: all, series-all, serial-all, diff-all, bundle-all, or profile.",
+        help="Offline CI: all, series-all, serial-all, diff-all, bundle-all, trend-all, or profile.",
     )
     src_grp.add_argument(
         "--compare",
@@ -2908,6 +3268,13 @@ def main(argv: list[str] | None = None) -> int:
         metavar=("BASE_JSON", "CAND_JSON"),
         type=Path,
         help="Read-only cross-wave regression diff (exits rc=2 on regression).",
+    )
+    src_grp.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="WAVE_JSON",
+        type=Path,
+        help="Read-only multi-wave trend evolution across >=2 wave verdicts (exits rc=2 on regression).",
     )
     src_grp.add_argument(
         "--verify-bundle",
@@ -2954,6 +3321,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", type=Path, help="Optional path to persist JSON verdict (pure LF).")
     ap.add_argument("--report-html", type=Path, help="Optional path to write zero-CDN offline HTML5/SVG report.")
     ap.add_argument("--report-md", type=Path, help="Optional path to write offline Markdown report.")
+    ap.add_argument("--report-csv", type=Path, help="Optional path to write RFC-4180 CSV ledger for --trend / trend-all.")
     ap.add_argument("--export-bundle", type=Path, metavar="DIR", help="Export signed pure-LF readonly bundle (SHA256SUMS + manifest).")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require verdict overall_pass=True.")
     args = ap.parse_args(argv)
@@ -2970,6 +3338,9 @@ def main(argv: list[str] | None = None) -> int:
             result = compare_efsgate_reports(
                 base_obj, cand_obj, base_label=base_p.name, cand_label=cand_p.name
             )
+        elif args.trend:
+            entries = [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in args.trend]
+            result = compute_efsgate_trend(entries)
         elif args.stdin:
             result = evaluate_efsgate(sys.stdin.read(), profile=args.expect_profile, source="stdin")
         elif args.status_file:
@@ -3040,7 +3411,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _emit_reports(args, result)
     print(json.dumps(result, indent=2))
-    if result.get("schema") == DIFF_SCHEMA and result.get("mode") == "compare":
+    if result.get("schema") in (DIFF_SCHEMA, TREND_SCHEMA) and result.get("mode") in ("compare", "trend"):
         return 2 if result.get("has_regression") else 0
     return 0 if result["verdict"] in ("PASS", "NO_REGRESSION", "IMPROVED") else 1
 

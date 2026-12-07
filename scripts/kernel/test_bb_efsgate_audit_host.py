@@ -1304,6 +1304,7 @@ def gate4_runtime_redaction_and_asan() -> dict[str, str]:
             "-Wframe-larger-than=2048",
             "-DHAKIOS_BB_EFS_HOST_TEST=1",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer",
             f"-I{inc_bsd}",
             f"-I{inc_bsd / 'sys'}",
@@ -1431,9 +1432,21 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     assert p_bnd.returncode == 0, f"bundle-all failed:\n{p_bnd.stdout}\n{p_bnd.stderr}"
     obj_bnd = json.loads(p_bnd.stdout)
     assert obj_bnd["schema"] == "nx789j.efsgate.bundle_verify.v1" and obj_bnd["verdict"] == "PASS"
-    assert obj_bnd["checks_failed"] == 0 and obj_bnd["checks_passed"] >= 35
+    assert obj_bnd["checks_failed"] == 0 and obj_bnd["checks_passed"] >= 42
     neg_bnd = obj_bnd["negative_guards"]
     assert len(neg_bnd) >= 7 and all(v == "CAUGHT" for v in neg_bnd.values()), f"Bundle negative guard missed: {neg_bnd}"
+
+    p_tr = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "trend-all"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_tr.returncode == 0, f"trend-all failed:\n{p_tr.stdout}\n{p_tr.stderr}"
+    obj_tr = json.loads(p_tr.stdout)
+    assert obj_tr["schema"] == "nx789j.efsgate.trend.v1" and obj_tr["verdict"] == "PASS"
+    assert obj_tr["has_regression"] is False and obj_tr["checks_failed"] == 0 and obj_tr["checks_passed"] >= 25
+    neg_tr = obj_tr["negative_guards"]
+    assert len(neg_tr) >= 5 and all(v == "CAUGHT" for v in neg_tr.values()), f"Trend negative guard missed: {neg_tr}"
 
     # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin (4 single-shot) + --series-stdin (2 time-series) E2E
     e2e_matrix = (
@@ -2151,19 +2164,64 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         assert w7_boot_obj["verdict"] == "PASS" and w7_boot_obj["summary"]["qrtr_rmtfs_reclaim_count"] == 0
         assert w7_boot_obj["summary"]["rmtfs_shadow_open_count"] == 2 and w7_boot_obj["lun5_touched"] is False
 
+        # 5j. Wave 13: Multi-wave CLI --trend (w6 -> w7 -> w8 IMPROVED rc=0 + CSV/HTML/MD/bundle & tamper rc=2)
+        w8_live_j = td_p / "v58_w8_live_com7.json"
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live-com7", "--json-out", str(w8_live_j)],
+            capture_output=True, text=True, check=True,
+        )
+        tr_html = td_p / "trend.html"
+        tr_md = td_p / "trend.md"
+        tr_csv = td_p / "trend.csv"
+        tr_bnd = td_p / "trend_bundle"
+        p_tr_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--trend", str(w6_live_j), str(w7_live_j), str(w8_live_j),
+                "--report-html", str(tr_html),
+                "--report-md", str(tr_md),
+                "--report-csv", str(tr_csv),
+                "--export-bundle", str(tr_bnd),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_tr_ok.returncode == 0, f"CLI --trend clean failed:\n{p_tr_ok.stdout}\n{p_tr_ok.stderr}"
+        tr_ok_obj = json.loads(p_tr_ok.stdout)
+        assert tr_ok_obj["schema"] == "nx789j.efsgate.trend.v1" and tr_ok_obj["trend_status"] == "IMPROVED"
+        assert tr_ok_obj["wave_count"] == 3 and tr_ok_obj["has_regression"] is False
+        for fp in (tr_html, tr_md, tr_csv):
+            assert fp.read_bytes().count(b"\r") == 0, f"{fp.name} must be pure LF"
+        assert "<svg" in tr_html.read_text(encoding="utf-8") and "<script" not in tr_html.read_text(encoding="utf-8").lower()
+        assert "v58_w8_live_com7," in tr_csv.read_text(encoding="utf-8")
+        assert (tr_bnd / "trend.csv").is_file()
+        p_tr_bv = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tr_bnd), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert p_tr_bv.returncode == 0 and json.loads(p_tr_bv.stdout)["checks_passed"] == 7
+
+        p_tr_bad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend", str(w6_live_j), str(w7_live_j), str(cand_bad_j)],
+            capture_output=True, text=True,
+        )
+        assert p_tr_bad.returncode == 2, f"CLI --trend with tamper MUST exit rc=2, got {p_tr_bad.returncode}"
+        tr_bad_obj = json.loads(p_tr_bad.stdout)
+        assert tr_bad_obj["trend_status"] == "REGRESSED" and tr_bad_obj["has_regression"] is True and tr_bad_obj["lun5_touched"] is True
+
     tot_off = (
         obj_all["checks_passed"]
         + obj_ser["checks_passed"]
         + obj_log["checks_passed"]
         + obj_diff["checks_passed"]
         + obj_bnd["checks_passed"]
+        + obj_tr["checks_passed"]
     )
-    tot_neg = len(neg) + len(neg_ser) + len(neg_log) + len(neg_diff) + len(neg_bnd)
+    tot_neg = len(neg) + len(neg_ser) + len(neg_log) + len(neg_diff) + len(neg_bnd) + len(neg_tr)
     print(
         f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
-        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}+{obj_bnd['checks_passed']}={tot_off} offline + "
+        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}+{obj_bnd['checks_passed']}+{obj_tr['checks_passed']}={tot_off} offline + "
         f"{tot_neg}/{tot_neg} neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
-        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + 7/7 bundle + v58-w7 live, HTML/SVG/MD XSS-safe)"
+        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + bundle + trend, HTML/SVG/MD/CSV XSS-safe)"
     )
 
 
