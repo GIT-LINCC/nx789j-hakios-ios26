@@ -60,6 +60,7 @@ static uint8_t usb_context[NATIVE_CONTEXT_BYTES] __attribute__((aligned(DWC3_CON
 static volatile unsigned int usb_busy;
 static volatile unsigned int usb_host_suspended;
 static volatile unsigned int usb_irq_armed;
+static volatile unsigned int usb_ncm_fallback_locked;
 static qcom_usb_irq_quiesce_cb usb_irq_quiesce_cb;
 static volatile unsigned int usb_diag_enabled, usb_diag_checkpoint, usb_diag_resetting, usb_diag_target;
 static volatile unsigned int usb_diag_mode, usb_diag_polling;
@@ -287,6 +288,58 @@ static char *append_decimal(char *to, uint64_t value)
     do { digits[n++] = (char)('0' + value % 10u); value /= 10u; } while (value);
     while (n) *to++ = digits[--n];
     return to;
+}
+static char *append_signed(char *to, int value)
+{
+    uint64_t mag;
+    if (value < 0) {
+        *to++ = '-';
+        mag = (uint64_t)(-(int64_t)value);
+    } else {
+        mag = (uint64_t)value;
+    }
+    return append_decimal(to, mag);
+}
+static char *append_hex32(char *to, uint32_t value)
+{
+    static const char hex[] = "0123456789abcdef";
+    int shift;
+    *to++ = '0';
+    *to++ = 'x';
+    for (shift = 28; shift >= 0; shift -= 4) {
+        *to++ = hex[(value >> shift) & 0xfu];
+    }
+    return to;
+}
+static void ncm_log_init_diag_owned(void)
+{
+    struct dwc3_init_diag dg;
+    char line[224];
+    char *p;
+    if (!native.core_initialized) return;
+    dwc3_get_init_diag(native.core, &dg);
+    p = append_text(line, "QCOM USB NCM init: en=");
+    p = append_decimal(p, dg.ncm_enabled);
+    p = append_text(p, " rsn=");
+    p = append_decimal(p, dg.ncm_disable_reason);
+    p = append_text(p, " eps=");
+    p = append_decimal(p, dg.total_eps);
+    *p++ = '/';
+    p = append_decimal(p, dg.in_eps);
+    p = append_text(p, " ram=");
+    p = append_decimal(p, dg.ram_depth);
+    p = append_text(p, " md=");
+    p = append_decimal(p, dg.mdbytes);
+    p = append_text(p, " txf5=");
+    p = append_hex32(p, dg.txf5_before);
+    p = append_text(p, "->");
+    p = append_hex32(p, dg.txf5_after);
+    p = append_text(p, " txf6=");
+    p = append_hex32(p, dg.txf6_before);
+    p = append_text(p, "->");
+    p = append_hex32(p, dg.txf6_after);
+    *p++ = '\n';
+    (void)backlog_write(line, (size_t)(p - line));
 }
 /* Small in-band accounting records use no printf/console recursion. */
 static size_t loss_record(char *text, int final)
@@ -1158,6 +1211,7 @@ int qcom_usb_debug_init(void)
     {
         static const char banner[] = "QCOM XNU USB CDC ACM v2 (dual-port)\n";
         (void)backlog_write(banner, sizeof(banner) - 1);
+        ncm_log_init_diag_owned();
     }
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_CORE_START);
     ret = dwc3_start(native.core);
@@ -1174,6 +1228,7 @@ int qcom_usb_debug_init(void)
     {
         uint64_t start = counter();
         unsigned int attempts = 50000u;
+        int ncm_fallback_done = 0;
         while (attempts-- && counter() - start < frequency * 5u) {
             int events;
             backlog_drain_owned();
@@ -1181,6 +1236,44 @@ int qcom_usb_debug_init(void)
             native.status.poll_calls++;
             native.status.last_poll_events = events < 0 ? 0u : (uint32_t)events;
             if (events < 0 || native.status.io_failed) {
+                /* Self-healing COM6/COM7 hard-isolation: if any unexpected early-boot
+                 * USB failure occurs while 3rd-IAD NCM is enabled, log exact register
+                 * telemetry to COM6 backlog and cleanly re-enumerate in 2-IAD mode. */
+                if (events < 0 && !native.status.io_failed &&
+                    dwc3_ncm_enabled(native.core) && !ncm_fallback_done) {
+                    struct dwc3_snapshot snap;
+                    struct dwc3_ncm_stats nst;
+                    char fb[224];
+                    char *p;
+                    dwc3_snapshot(native.core, &snap);
+                    dwc3_ncm_get_stats(native.core, &nst);
+                    p = append_text(fb, "QCOM USB NCM fallback: err=");
+                    p = append_signed(p, events);
+                    p = append_text(p, " ev=");
+                    p = append_hex32(p, snap.last_event);
+                    p = append_text(p, " tr=");
+                    p = append_decimal(p, native.status.last_trace);
+                    *p++ = '(';
+                    p = append_hex32(p, native.status.trace_a);
+                    *p++ = ',';
+                    p = append_hex32(p, native.status.trace_b);
+                    p = append_text(p, ") req=");
+                    p = append_hex32(p, nst.last_setup_req);
+                    p = append_text(p, " -> 2-IAD\n");
+                    (void)backlog_write(fb, (size_t)(p - fb));
+                    (void)dwc3_stop(native.core);
+                    if (dwc3_init_flags(usb_context, sizeof(usb_context), &platform, &identity,
+                                        usb_dma, dma_device, sizeof(usb_dma),
+                                        DWC3_INIT_FLAG_NO_NCM) == 0 &&
+                        !native.status.io_failed &&
+                        dwc3_start(native.core) == 0) {
+                        __atomic_store_n(&usb_ncm_fallback_locked, 1u, __ATOMIC_RELEASE);
+                        ncm_fallback_done = 1;
+                        start = counter();
+                        attempts = 50000u;
+                        continue;
+                    }
+                }
                 usb_diag_polling = 0;
                 fail(QCOM_USB_DEBUG_CORE_POLL_FAILED, events);
                 (void)restore_after_failure(); ret = 0; goto out;
@@ -1858,6 +1951,10 @@ static volatile uint32_t usb_ncm_ntb_max_cached;
 static volatile uint32_t usb_ncm_filter_cached;
 static volatile uint32_t usb_ncm_gen_cached;
 static volatile uint32_t usb_ncm_txf_cached;
+static volatile uint32_t usb_ncm_rsn_cached;
+static volatile uint32_t usb_ncm_reqs_cached;
+static volatile uint32_t usb_ncm_stalls_cached;
+static volatile uint32_t usb_ncm_last_req_cached;
 static volatile uint64_t usb_ncm_rx_ntbs_cached;
 static volatile uint64_t usb_ncm_rx_frames_cnt;
 static volatile uint64_t usb_ncm_rx_bytes_cnt;
@@ -1971,6 +2068,10 @@ void qcom_usb_ncm_get_stats(struct qcom_usb_ncm_stats *out)
     out->pkt_filter = __atomic_load_n(&usb_ncm_filter_cached, __ATOMIC_ACQUIRE);
     out->generation = __atomic_load_n(&usb_ncm_gen_cached, __ATOMIC_ACQUIRE);
     out->txfifo_depth_words = __atomic_load_n(&usb_ncm_txf_cached, __ATOMIC_ACQUIRE);
+    out->disable_reason = __atomic_load_n(&usb_ncm_rsn_cached, __ATOMIC_ACQUIRE);
+    out->setup_reqs = __atomic_load_n(&usb_ncm_reqs_cached, __ATOMIC_ACQUIRE);
+    out->stalls = __atomic_load_n(&usb_ncm_stalls_cached, __ATOMIC_ACQUIRE);
+    out->last_setup_req = __atomic_load_n(&usb_ncm_last_req_cached, __ATOMIC_ACQUIRE);
     out->rx_ring_used = ncm_ring_used(&usb_ncm_rx_ring);
     out->tx_ring_used = ncm_ring_used(&usb_ncm_tx_ring);
     out->rx_ntbs = __atomic_load_n(&usb_ncm_rx_ntbs_cached, __ATOMIC_RELAXED);
@@ -2014,6 +2115,10 @@ static void ncm_sync_init_owned(void)
     __atomic_store_n(&usb_ncm_filter_cached, st.pkt_filter, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_gen_cached, st.generation, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_rsn_cached, st.disable_reason, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_reqs_cached, st.setup_reqs, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_stalls_cached, st.stalls, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_last_req_cached, st.last_setup_req, __ATOMIC_RELEASE);
 }
 
 static void ncm_mark_down_owned(void)
@@ -2044,6 +2149,10 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
     __atomic_store_n(&usb_ncm_filter_cached, st.pkt_filter, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_gen_cached, st.generation, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_rsn_cached, st.disable_reason, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_reqs_cached, st.setup_reqs, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_stalls_cached, st.stalls, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_last_req_cached, st.last_setup_req, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_rx_ntbs_cached, st.rx_ntbs, __ATOMIC_RELAXED);
     __atomic_store_n(&usb_ncm_tx_ntbs_cached, st.tx_ntbs, __ATOMIC_RELAXED);
 
@@ -2428,8 +2537,10 @@ int qcom_usb_debug_resume_device(void)
     platform.dma_sync = dma_sync;
     platform.barrier = barrier;
     platform.trace = core_trace;
-    ret = dwc3_init(usb_context, sizeof(usb_context), &platform, &identity,
-                    usb_dma, dma_device, sizeof(usb_dma));
+    ret = dwc3_init_flags(usb_context, sizeof(usb_context), &platform, &identity,
+                          usb_dma, dma_device, sizeof(usb_dma),
+                          __atomic_load_n(&usb_ncm_fallback_locked, __ATOMIC_ACQUIRE) ?
+                              DWC3_INIT_FLAG_NO_NCM : 0u);
     if (ret || native.status.io_failed) {
         release(flags);
         return 0;

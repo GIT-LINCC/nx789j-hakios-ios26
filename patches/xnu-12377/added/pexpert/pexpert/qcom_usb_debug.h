@@ -108,6 +108,10 @@ struct qcom_usb_ncm_stats {
     uint32_t pkt_filter;
     uint32_t generation;
     uint32_t txfifo_depth_words;
+    uint32_t disable_reason;
+    uint32_t setup_reqs;
+    uint32_t stalls;
+    uint32_t last_setup_req;
     uint32_t rx_ring_used;
     uint32_t tx_ring_used;
     uint64_t rx_ntbs;

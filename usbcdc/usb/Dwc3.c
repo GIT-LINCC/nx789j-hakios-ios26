@@ -40,6 +40,7 @@
 #define DATA_RX_MASK (DWC3_DATA_RX_BYTES - 1u)
 #define DATA_TX_MASK (DWC3_DATA_TX_BYTES - 1u)
 #define COMMAND_POLLS 10000u
+#define CONFIG_ACTION_INIT   (0u << 30)
 #define CONFIG_ACTION_MODIFY (2u << 30)
 
 enum control_state {
@@ -52,7 +53,8 @@ enum control_out_op {
     CTRL_OUT_LINE_CODING = 0,
     CTRL_OUT_NCM_NTB_SIZE = 1,
     CTRL_OUT_NCM_MAX_DGRAM = 2,
-    CTRL_OUT_NCM_MCAST = 3
+    CTRL_OUT_NCM_MCAST = 3,
+    CTRL_OUT_NCM_NET_ADDR = 4
 };
 
 struct dwc3 {
@@ -73,10 +75,13 @@ struct dwc3 {
     uint16_t control_length;
     uint8_t control_state, control_three_stage, control_line_port, control_out_op;
     uint8_t configured, dtr, data_dtr;
-    uint8_t zlp_pending, data_zlp_pending, running, initialized, full_speed, usb31;
+    uint8_t zlp_pending, data_zlp_pending, running, initialized, full_speed, usb31, dwc32;
     uint8_t ncm_enabled, ncm_alt, ncm_notify_stage, ncm_zlp_pending, ncm_rx_pending;
-    uint16_t ncm_pkt_filter, ncm_max_datagram;
+    uint8_t ncm_host_mac[6];
+    uint16_t ncm_pkt_filter, ncm_max_datagram, ncm_ntb_in_max_dgrams;
     uint32_t ncm_ntb_in_size, ncm_rx_len, ncm_in_length, ncm_generation, ncm_txfifo_depth;
+    uint32_t ncm_disable_reason, ncm_setup_reqs, ncm_stalls, ncm_last_setup_req;
+    struct dwc3_init_diag init_diag;
     uint64_t ncm_rx_ntbs, ncm_rx_bytes, ncm_tx_ntbs, ncm_tx_bytes, ncm_tx_errors, ncm_rx_errors;
     int failed;
     uint32_t events, commands, last_event;
@@ -241,6 +246,18 @@ static void data_rings_reset(struct dwc3 *d)
     d->data_zlp_pending = 0;
     d->data_rx_generation++;
 }
+static uint32_t txf_dep(const struct dwc3 *d, uint32_t reg)
+{
+    return d->usb31 ? (reg & 0x7fffu) : (reg & 0xffffu);
+}
+static uint32_t txf_ramnum(const struct dwc3 *d, uint32_t reg)
+{
+    return d->usb31 ? (reg & 0x8000u) : 0u;
+}
+static uint32_t txf_addr(uint32_t reg)
+{
+    return (reg >> 16) & 0xffffu;
+}
 static void ncm_state_reset(struct dwc3 *d)
 {
     d->ncm_alt = 0;
@@ -250,6 +267,7 @@ static void ncm_state_reset(struct dwc3 *d)
     d->ncm_rx_len = 0;
     d->ncm_in_length = 0;
     d->ncm_ntb_in_size = USB_NCM_NTB_MAX_SIZE;
+    d->ncm_ntb_in_max_dgrams = (uint16_t)USB_NCM_MAX_DATAGRAMS;
     d->ncm_max_datagram = (uint16_t)USB_NCM_ETH_MAX_SEGMENT;
     d->ncm_generation++;
 }
@@ -306,6 +324,7 @@ static int ep_command(struct dwc3 *d, unsigned ep, uint32_t cmd,
     wr(d, DWC3_DEPCMD(ep), cmd | DWC3_DEPCMD_CMDACT);
     if (d->usb31 && (cmd & 15u) == DWC3_DEPCMD_ENDTRANSFER) {
         d->io.delay_us(d->io.cookie, 1000);
+        (void)wait_mask_limit(d, DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0, 2000u);
         goto out;
     }
     if (wait_mask(d, DWC3_DEPCMD(ep), DWC3_DEPCMD_CMDACT, 0)) { ret = -3; goto out; }
@@ -333,29 +352,44 @@ static int end_noncontrol(struct dwc3 *d)
     unsigned ep;
     for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) {
         if (ep_unused(d, ep)) continue;
-        if (end_transfer(d, ep)) return -4;
+        if (end_transfer(d, ep)) {
+            if (ep >= EP_NCM_NOTIFY) {
+                d->active[ep] = 0;
+                d->ncm_rx_errors++;
+                continue;
+            }
+            return -4;
+        }
     }
     d->zlp_pending = 0;
     d->data_zlp_pending = 0;
     d->ncm_zlp_pending = 0;
     return 0;
 }
-static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
-                        unsigned packet, int modify)
+static int configure_ep_action(struct dwc3 *d, unsigned ep, unsigned type,
+                               unsigned packet, uint32_t action, int alloc_resource)
 {
-    uint32_t p0 = DWC3_DEPCFG_EP_TYPE(type) | DWC3_DEPCFG_MAX_PACKET_SIZE(packet);
+    uint32_t p0 = DWC3_DEPCFG_EP_TYPE(type) | DWC3_DEPCFG_MAX_PACKET_SIZE(packet) | action;
     /* Only EP0/EP1 control transfers consume XFERNOTREADY (handle_event ep < 2).
-     * Leaving XFER_NOT_READY_EN on idle Bulk/Interrupt IN endpoints (EP3/5/7/9)
+     * Leaving XFER_NOT_READY_EN on idle Bulk/Interrupt IN endpoints (EP3/5/7/9/11/13)
      * floods INTID 165 with ignored XFERNOTREADY events whenever host polls IN. */
     uint32_t p1 = DWC3_DEPCFG_XFER_COMPLETE_EN |
                   (ep < 2u ? DWC3_DEPCFG_XFER_NOT_READY_EN : 0u) |
                   DWC3_DEPCFG_EP_NUMBER(ep);
     if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
-    if (type == DWC3_DEPCMD_TYPE_INTR) p1 |= DWC3_DEPCFG_BINTERVAL_M1(9);
-    if (modify) p0 |= CONFIG_ACTION_MODIFY;
+    if (type == DWC3_DEPCMD_TYPE_INTR) {
+        p1 |= DWC3_DEPCFG_BINTERVAL_M1(ep == EP_NCM_NOTIFY ? 8u : 9u);
+    }
     if (ep_command(d, ep, DWC3_DEPCMD_SETEPCONFIG, p0, p1, 0)) return -4;
-    if (!modify && ep_command(d, ep, DWC3_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) return -4;
+    if (alloc_resource && ep_command(d, ep, DWC3_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) return -4;
     return 0;
+}
+static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
+                        unsigned packet, int modify)
+{
+    return configure_ep_action(d, ep, type, packet,
+                               modify ? CONFIG_ACTION_MODIFY : CONFIG_ACTION_INIT,
+                               modify ? 0 : 1);
 }
 static int transfer(struct dwc3 *d, unsigned ep, uint32_t type, unsigned bytes)
 {
@@ -391,13 +425,19 @@ static int setup_phase(struct dwc3 *d)
 }
 static int stall(struct dwc3 *d)
 {
+    int ret;
     trace(d, DWC3_TRACE_UNSUPPORTED, buffer(d, 0)[0], buffer(d, 0)[1]);
     if (d->active[1]) {
         (void)end_transfer(d, 1);
         d->active[1] = 0;
     }
     (void)ep_command(d, 0, DWC3_DEPCMD_SETSTALL, 0, 0, 0);
-    return setup_phase(d);
+    ret = setup_phase(d);
+    if (ret != 0) {
+        d->active[0] = 0;
+        ret = setup_phase(d);
+    }
+    return ret;
 }
 
 const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index, int fs, size_t *length)
@@ -452,37 +492,61 @@ static int set_configuration(struct dwc3 *d, unsigned value)
 static int ncm_set_alt(struct dwc3 *d, uint8_t alt)
 {
     uint32_t cur_ena;
+    uint8_t prev_alt;
     if (!d->ncm_enabled || alt > 1u) return -1;
-    if (d->active[EP_NCM_NOTIFY]) {
-        (void)end_transfer(d, EP_NCM_NOTIFY);
-        d->active[EP_NCM_NOTIFY] = 0;
-    }
-    if (d->active[EP_NCM_OUT]) {
-        (void)end_transfer(d, EP_NCM_OUT);
-        d->active[EP_NCM_OUT] = 0;
-    }
-    if (d->active[EP_NCM_IN]) {
-        (void)end_transfer(d, EP_NCM_IN);
-        d->active[EP_NCM_IN] = 0;
-    }
+    prev_alt = d->ncm_alt;
     d->ncm_rx_pending = 0;
     d->ncm_rx_len = 0;
     d->ncm_in_length = 0;
     d->ncm_zlp_pending = 0;
     cur_ena = rd(d, DWC3_DALEPENA);
-    if (alt == 1u) {
-        cur_ena |= (1u << EP_NCM_NOTIFY) | (1u << EP_NCM_OUT) | (1u << EP_NCM_IN);
-        wr(d, DWC3_DALEPENA, cur_ena);
-        d->ncm_alt = 1u;
-        d->ncm_generation++;
-        /* Emit NETWORK_CONNECTION(1) then CONNECTION_SPEED_CHANGE on EP_NCM_NOTIFY. */
-        d->ncm_notify_stage = 1u;
-    } else {
+    if (alt == 0u) {
+        /* CDC-NCM 1.0 sec 7.2: Selecting Alt 0 resets NCM function parameters.
+         * Never queue an unsolicited NETWORK_CONNECTION(0) on initial 0->0 transitions
+         * (Win11 UsbNcm SelectConfig/SelectSetting both issue SET_INTERFACE(5,0) before
+         * StartPipe(Intr)), avoiding in-flight EP11 ENDTRANSFER storms during EP0 setup. */
+        d->ncm_ntb_in_size = USB_NCM_NTB_MAX_SIZE;
+        d->ncm_ntb_in_max_dgrams = (uint16_t)USB_NCM_MAX_DATAGRAMS;
+        d->ncm_max_datagram = (uint16_t)USB_NCM_ETH_MAX_SEGMENT;
+        if (d->active[EP_NCM_OUT]) {
+            (void)end_transfer(d, EP_NCM_OUT);
+            d->active[EP_NCM_OUT] = 0;
+        }
+        if (d->active[EP_NCM_IN]) {
+            (void)end_transfer(d, EP_NCM_IN);
+            d->active[EP_NCM_IN] = 0;
+        }
         cur_ena &= ~((1u << EP_NCM_OUT) | (1u << EP_NCM_IN));
         wr(d, DWC3_DALEPENA, cur_ena);
         d->ncm_alt = 0u;
-        d->ncm_generation++;
-        d->ncm_notify_stage = 3u;
+        if (prev_alt != 0u) {
+            d->ncm_generation++;
+            d->ncm_notify_stage = 3u;
+        } else {
+            d->ncm_notify_stage = 0u;
+        }
+    } else {
+        if (prev_alt == 0u) {
+            /* Reset Bulk Data Toggle (PID DATA0) per USB 2.0 sec 9.1.1.5 without
+             * reallocating transfer resources. Non-fatal if controller rejects. */
+            if (configure_ep_action(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK,
+                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
+                d->ncm_rx_errors++;
+            }
+            if (configure_ep_action(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK,
+                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
+                d->ncm_tx_errors++;
+            }
+        }
+        cur_ena |= (1u << EP_NCM_NOTIFY) | (1u << EP_NCM_OUT) | (1u << EP_NCM_IN);
+        wr(d, DWC3_DALEPENA, cur_ena);
+        d->ncm_alt = 1u;
+        if (prev_alt == 0u) {
+            d->ncm_generation++;
+        }
+        /* Match upstream Linux f_ncm & TinyUSB: send CONNECTION_SPEED_CHANGE first,
+         * then NETWORK_CONNECTION(1) second (deferred in pump until CTRL_SETUP). */
+        d->ncm_notify_stage = 1u;
     }
     return 0;
 }
@@ -493,6 +557,12 @@ static int setup_request(struct dwc3 *d)
     uint16_t max_if = d->ncm_enabled ? 6u : 4u;
     size_t n = 0;
     int ok = 0;
+    int is_ncm_req = d->ncm_enabled && ((s[0] == 0x21u || s[0] == 0xa1u || s[0] == 0x01u || s[0] == 0x81u) &&
+                     (index == 4u || index == 5u));
+    if (is_ncm_req) {
+        d->ncm_setup_reqs++;
+        d->ncm_last_setup_req = ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) | value;
+    }
     trace(d, DWC3_TRACE_SETUP, ((uint32_t)s[0] << 24) | ((uint32_t)s[1] << 16) | value,
           ((uint32_t)index << 16) | length);
     d->control_three_stage = length != 0;
@@ -558,29 +628,51 @@ static int setup_request(struct dwc3 *d)
                value == 0 && index == 4u && length > 0u) {
         usb_ncm_build_ntb_parameters(d->control_reply);
         reply = d->control_reply; n = USB_NCM_PARAMS_BYTES; ok = 1;
+    } else if (d->ncm_enabled && s[0] == 0xa1 && s[1] == USB_NCM_REQ_GET_NET_ADDRESS &&
+               value == 0 && index == 4u && length >= 6u) {
+        copy(d->control_reply, d->ncm_host_mac, 6u);
+        reply = d->control_reply; n = 6u; ok = 1;
+    } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_NET_ADDRESS &&
+               value == 0 && index == 4u && length == 6u) {
+        d->control_out_op = CTRL_OUT_NCM_NET_ADDR;
+        d->control_length = 6u; d->control_state = CTRL_OUT_WAIT; return 0;
     } else if (d->ncm_enabled && s[0] == 0xa1 && s[1] == USB_NCM_REQ_GET_NTB_FORMAT &&
-               value == 0 && index == 4u && length == 2u) {
+               value == 0 && index == 4u && length >= 2u) {
         usb_ncm_put_le16(d->control_reply, 0u); /* NTB-16 */
         reply = d->control_reply; n = 2u; ok = 1;
     } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_NTB_FORMAT &&
                index == 4u && length == 0u && value == 0u) {
         ok = 1; /* NTB-16 accepted; NTB-32 stalls per bmNtbFormatsSupported=1 */
     } else if (d->ncm_enabled && s[0] == 0xa1 && s[1] == USB_NCM_REQ_GET_NTB_INPUT_SIZE &&
-               value == 0 && index == 4u && length == 4u) {
+               value == 0 && index == 4u && length >= 4u) {
         usb_ncm_put_le32(d->control_reply, d->ncm_ntb_in_size);
-        reply = d->control_reply; n = 4u; ok = 1;
+        if (length >= 8u) {
+            usb_ncm_put_le16(d->control_reply + 4u, d->ncm_ntb_in_max_dgrams);
+            usb_ncm_put_le16(d->control_reply + 6u, 0u);
+            n = 8u;
+        } else {
+            n = 4u;
+        }
+        reply = d->control_reply; ok = 1;
     } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_NTB_INPUT_SIZE &&
-               value == 0 && index == 4u && length == 4u) {
+               value == 0 && index == 4u && (length == 4u || length == 8u)) {
         d->control_out_op = CTRL_OUT_NCM_NTB_SIZE;
-        d->control_length = 4u; d->control_state = CTRL_OUT_WAIT; return 0;
+        d->control_length = length; d->control_state = CTRL_OUT_WAIT; return 0;
     } else if (d->ncm_enabled && s[0] == 0xa1 && s[1] == USB_NCM_REQ_GET_MAX_DGRAM_SIZE &&
-               value == 0 && index == 4u && length == 2u) {
+               value == 0 && index == 4u && length >= 2u) {
         usb_ncm_put_le16(d->control_reply, d->ncm_max_datagram);
         reply = d->control_reply; n = 2u; ok = 1;
     } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_MAX_DGRAM_SIZE &&
                value == 0 && index == 4u && length == 2u) {
         d->control_out_op = CTRL_OUT_NCM_MAX_DGRAM;
         d->control_length = 2u; d->control_state = CTRL_OUT_WAIT; return 0;
+    } else if (d->ncm_enabled && s[0] == 0xa1 && s[1] == USB_NCM_REQ_GET_CRC_MODE &&
+               value == 0 && index == 4u && length >= 2u) {
+        usb_ncm_put_le16(d->control_reply, 0u); /* CRC not appended */
+        reply = d->control_reply; n = 2u; ok = 1;
+    } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_CRC_MODE &&
+               index == 4u && length == 0u && value == 0u) {
+        ok = 1;
     } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_ETH_PKT_FILTER &&
                index == 4u && length == 0u) {
         d->ncm_pkt_filter = value;
@@ -603,9 +695,23 @@ static int setup_request(struct dwc3 *d)
             (void)end_transfer(d, ep);
             d->active[ep] = 0;
         }
-        ok = ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) == 0;
+        if (ep >= EP_NCM_NOTIFY) {
+            if ((ep == EP_NCM_OUT || ep == EP_NCM_IN) && d->ncm_alt == 0u) {
+                ok = 1;
+            } else {
+                if (ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
+                    d->ncm_rx_errors++;
+                }
+                ok = 1;
+            }
+        } else {
+            ok = ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) == 0;
+        }
     }
-    if (!ok) return stall(d);
+    if (!ok) {
+        if (is_ncm_req) d->ncm_stalls++;
+        return stall(d);
+    }
     if (length) {
         if (!(s[0] & 0x80) || !reply) return stall(d);
         if (n > length) n = length;
@@ -623,13 +729,21 @@ static int control_not_ready(struct dwc3 *d, unsigned ep, unsigned status)
                                                   DWC3_TRBCTL_CONTROL_STATUS2;
     switch (d->control_state) {
     case CTRL_IN_WAIT:
-        if (ep != 1 || status != DEPEVT_STATUS_CONTROL_DATA) return 0;
-        d->control_state = CTRL_IN_ACTIVE;
-        return transfer(d, 1, DWC3_TRBCTL_CONTROL_DATA, d->control_length);
+        if (ep == 1 && status == DEPEVT_STATUS_CONTROL_DATA) {
+            d->control_state = CTRL_IN_ACTIVE;
+            return transfer(d, 1, DWC3_TRBCTL_CONTROL_DATA, d->control_length);
+        }
+        if (status == DEPEVT_STATUS_CONTROL_DATA || status == DEPEVT_STATUS_CONTROL_STATUS)
+            return stall(d);
+        return 0;
     case CTRL_OUT_WAIT:
-        if (ep != 0 || status != DEPEVT_STATUS_CONTROL_DATA) return 0;
-        d->control_state = CTRL_OUT_ACTIVE;
-        return transfer(d, 0, DWC3_TRBCTL_CONTROL_DATA, 64);
+        if (ep == 0 && status == DEPEVT_STATUS_CONTROL_DATA) {
+            d->control_state = CTRL_OUT_ACTIVE;
+            return transfer(d, 0, DWC3_TRBCTL_CONTROL_DATA, 64);
+        }
+        if (status == DEPEVT_STATUS_CONTROL_DATA || status == DEPEVT_STATUS_CONTROL_STATUS)
+            return stall(d);
+        return 0;
     case CTRL_STATUS_IN_WAIT:
         if (ep != 1 || status != DEPEVT_STATUS_CONTROL_STATUS) return 0;
         d->control_state = CTRL_STATUS_IN_ACTIVE;
@@ -659,13 +773,28 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
         } else if (d->control_out_op == CTRL_OUT_NCM_NTB_SIZE) {
             uint32_t req = usb_ncm_get_le32(buffer(d, 0));
             uint32_t eff = USB_NCM_NTB_MAX_SIZE;
-            if (!usb_ncm_validate_ntb_input_size(req, &eff)) return stall(d);
+            if (!usb_ncm_validate_ntb_input_size(req, &eff)) {
+                d->ncm_stalls++;
+                return stall(d);
+            }
             d->ncm_ntb_in_size = eff;
+            if (d->control_length == 8u) {
+                uint16_t dgrams = usb_ncm_get_le16(buffer(d, 0) + 4u);
+                if (dgrams == 0u || dgrams > USB_NCM_MAX_DATAGRAMS) {
+                    dgrams = (uint16_t)USB_NCM_MAX_DATAGRAMS;
+                }
+                d->ncm_ntb_in_max_dgrams = dgrams;
+            }
         } else if (d->control_out_op == CTRL_OUT_NCM_MAX_DGRAM) {
             uint16_t req = usb_ncm_get_le16(buffer(d, 0));
-            if (req < USB_NCM_ETH_MAX_SEGMENT) return stall(d);
+            if (req < USB_NCM_ETH_MAX_SEGMENT) {
+                d->ncm_stalls++;
+                return stall(d);
+            }
             if (req > USB_NCM_ETH_MAX_FRAME) req = (uint16_t)USB_NCM_ETH_MAX_FRAME;
             d->ncm_max_datagram = req;
+        } else if (d->control_out_op == CTRL_OUT_NCM_NET_ADDR) {
+            copy(d->ncm_host_mac, buffer(d, 0), 6u);
         }
         d->control_state = CTRL_STATUS_IN_WAIT; return 0;
     case CTRL_STATUS_IN_ACTIVE:
@@ -704,17 +833,19 @@ static int pump(struct dwc3 *d)
             d->data_in_length = n;
         }
     }
-    /* Port 2 (CDC-NCM 1.0 Ethernet): Interrupt IN notifications + Bulk OUT NTB16 + ZLP */
-    if (d->ncm_enabled) {
+    /* Port 2 (CDC-NCM 1.0 Ethernet): Interrupt IN notifications + Bulk OUT NTB16 + ZLP.
+     * Defer NCM EP STARTTRANSFER until EP0 returns to CTRL_SETUP so no NCM command races
+     * an in-flight SET_INTERFACE Status stage on DWC_usb32. */
+    if (d->ncm_enabled && d->control_state == CTRL_SETUP) {
         if (!d->active[EP_NCM_NOTIFY] && d->ncm_notify_stage != 0u) {
             uint32_t speed = d->full_speed ? 12000000u : 480000000u;
             uint32_t nlen = 0u;
             if (d->ncm_notify_stage == 1u) {
-                usb_ncm_build_notif_conn(buffer(d, EP_NCM_NOTIFY), 4u, 1);
-                nlen = USB_NCM_NOTIF_CONN_BYTES;
-            } else if (d->ncm_notify_stage == 2u) {
                 usb_ncm_build_notif_speed(buffer(d, EP_NCM_NOTIFY), 4u, speed, speed);
                 nlen = USB_NCM_NOTIF_SPEED_BYTES;
+            } else if (d->ncm_notify_stage == 2u) {
+                usb_ncm_build_notif_conn(buffer(d, EP_NCM_NOTIFY), 4u, 1);
+                nlen = USB_NCM_NOTIF_CONN_BYTES;
             } else if (d->ncm_notify_stage == 3u) {
                 usb_ncm_build_notif_conn(buffer(d, EP_NCM_NOTIFY), 4u, 0);
                 nlen = USB_NCM_NOTIF_CONN_BYTES;
@@ -782,7 +913,13 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, EP_DATA_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
         if (d->ncm_enabled) {
             if (configure_ep(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
-                configure_ep(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
+                configure_ep(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) {
+                d->ncm_tx_errors++;
+                d->ncm_enabled = 0u;
+                d->ncm_disable_reason = 5u;
+                d->init_diag.ncm_enabled = 0u;
+                d->init_diag.ncm_disable_reason = 5u;
+            }
         }
         /* Keep unused QMP SuperSpeed PHY in P3 low-power during HS/FS device operation. */
         wr(d, DWC3_GUSB3PIPECTL(0),
@@ -816,7 +953,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             return -8;
         }
         if (ep < 2 && DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) == DWC3_TRBSTS_SETUP_PENDING)
-            return setup_phase(d);
+            return stall(d);
         if (ep < 2) return control_complete(d, ep, residual);
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) {
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
@@ -894,10 +1031,20 @@ int dwc3_init(void *context, size_t context_bytes,
                   const struct dwc3_identity *identity,
                   void *dma_cpu, uint64_t dma_device, size_t dma_bytes)
 {
+    return dwc3_init_flags(context, context_bytes, platform, identity,
+                           dma_cpu, dma_device, dma_bytes, 0u);
+}
+int dwc3_init_flags(void *context, size_t context_bytes,
+                    const struct dwc3_platform *platform,
+                    const struct dwc3_identity *identity,
+                    void *dma_cpu, uint64_t dma_device, size_t dma_bytes,
+                    uint32_t init_flags)
+{
     struct dwc3 *d = context;
     unsigned ep, interrupts, total_eps, in_eps;
     uint32_t id, params;
     size_t manufacturer_chars, product_chars, serial_chars;
+    static const uint8_t default_host_mac[6] = { 0x02u, 0x78u, 0x9Au, 0x00u, 0x00u, 0x01u };
     if (!context || ((uintptr_t)context & 7u) || context_bytes < sizeof(*d) ||
         !platform || !platform->read32 || !platform->write32 || !platform->delay_us ||
         !platform->dma_sync || !platform->barrier || !dma_cpu ||
@@ -919,9 +1066,11 @@ int dwc3_init(void *context, size_t context_bytes,
     string_descriptor(d->product, identity->product, product_chars);
     string_descriptor(d->serial, identity->serial, serial_chars);
     string_descriptor(d->ncm_mac_string, USB_NCM_HOST_MAC_HEX, 12u);
+    copy(d->ncm_host_mac, default_host_mac, 6u);
     d->dma_cpu = dma_cpu; d->dma_device = dma_device;
     d->packet_size = 512;
     d->ncm_ntb_in_size = USB_NCM_NTB_MAX_SIZE;
+    d->ncm_ntb_in_max_dgrams = (uint16_t)USB_NCM_MAX_DATAGRAMS;
     d->ncm_max_datagram = (uint16_t)USB_NCM_ETH_MAX_SEGMENT;
     d->line_coding[0] = 0; d->line_coding[1] = 0xc2; d->line_coding[2] = 1; d->line_coding[6] = 8;
     copy(d->data_line_coding, d->line_coding, 7);
@@ -930,17 +1079,30 @@ int dwc3_init(void *context, size_t context_bytes,
         (id & 0xffff0000u) != 0x33320000u)
         return -2;
     d->usb31 = (id & 0xffff0000u) == 0x33310000u || (id & 0xffff0000u) == 0x33320000u;
+    d->dwc32 = (id & 0xffff0000u) == 0x33320000u;
     params = rd(d, DWC3_GHWPARAMS3);
     total_eps = (params >> 12) & 63u;
     in_eps = (params >> 18) & 31u;
+    d->init_diag.snpsid = id;
+    d->init_diag.total_eps = total_eps;
+    d->init_diag.in_eps = in_eps;
     if (total_eps < 10u || in_eps < 5u || in_eps > total_eps || total_eps - in_eps < 5u) {
         trace(d, DWC3_TRACE_ID, DWC3_GHWPARAMS3, params);
         return -2;
     }
 #if DWC3_ENABLE_NCM
-    if (total_eps >= EP_COUNT && in_eps >= 7u && total_eps - in_eps >= 7u) {
-        d->ncm_enabled = 1u;
+    if (!(init_flags & DWC3_INIT_FLAG_NO_NCM)) {
+        if (total_eps >= EP_COUNT && in_eps >= 7u && total_eps - in_eps >= 7u) {
+            d->ncm_enabled = 1u;
+        } else {
+            d->ncm_disable_reason = 1u;
+        }
+    } else {
+        d->ncm_disable_reason = 6u;
     }
+#else
+    (void)init_flags;
+    d->ncm_disable_reason = 6u;
 #endif
     params = rd(d, DWC3_GHWPARAMS1);
     interrupts = (params >> 15) & 63u;
@@ -985,52 +1147,129 @@ int dwc3_init(void *context, size_t context_bytes,
     wr(d, DWC3_GEVNTCOUNT(0), 0);
     wr(d, DWC3_DEVTEN, DWC3_DEVTEN_DISCONNEVTEN | DWC3_DEVTEN_USBRSTEN |
          DWC3_DEVTEN_CONNECTDONEEN | DWC3_DEVTEN_EVNTOVERFLOWEN | DWC3_DEVTEN_ERRTICERREN);
-    /* Verify NCM Bulk-IN TX FIFO (FIFO 6) depth without ever touching COM6/COM7 FIFOs 0..4. */
+    /* Verify/allocate NCM TX FIFOs 5 (Intr IN EP11) & 6 (Bulk IN EP13) per DWC_usb31/32
+     * register layout (TXFDEP=bits[14:0], TXFRAMNUM=bit[15]) without EVER touching FIFOs 0..4. */
     if (d->ncm_enabled) {
         uint32_t hw0 = rd(d, DWC3_GHWPARAMS0);
+        uint32_t hw1 = rd(d, DWC3_GHWPARAMS1);
+        uint32_t hw6 = rd(d, DWC3_GHWPARAMS6);
         uint32_t hw7 = rd(d, DWC3_GHWPARAMS7);
-        uint32_t mdbytes = ((hw0 >> 8) & 0xffu) >> 3;
-        uint32_t ram1 = hw7 & 0xffffu;
+        uint32_t mdwidth = ((hw0 >> 8) & 0xffu) + (d->dwc32 ? (hw6 & 0x300u) : 0u);
+        uint32_t mdbytes = mdwidth >> 3;
+        uint32_t spram = (hw1 >> 23) & 1u;
+        uint32_t ram_end = spram ? ((hw6 >> 16) & 0xffffu) : (hw7 & 0xffffu);
+        uint32_t txf5 = rd(d, DWC3_GTXFIFOSIZ(5));
         uint32_t txf6 = rd(d, DWC3_GTXFIFOSIZ(6));
-        uint32_t dep6 = txf6 & 0xffffu;
-        uint32_t min_words;
-        if (mdbytes == 0u || mdbytes > 32u) mdbytes = 8u;
-        min_words = ((512u + 16u + mdbytes - 1u) / mdbytes) + 1u;
+        uint32_t dep5 = txf_dep(d, txf5), addr5 = txf_addr(txf5), rn5 = txf_ramnum(d, txf5);
+        uint32_t dep6 = txf_dep(d, txf6), addr6 = txf_addr(txf6), rn6 = txf_ramnum(d, txf6);
+        uint32_t min_intr, min_bulk, base_end = 0u, end5, end6, fi;
+        int resized = 0;
+
+        if (mdbytes < 4u || mdbytes > 64u) mdbytes = 8u;
+        min_intr = ((16u + mdbytes) / mdbytes) + 2u;
+        if (min_intr < 8u) min_intr = 8u;
+        min_bulk = ((512u + mdbytes) / mdbytes) + 2u;
+
+        d->init_diag.ram_depth = ram_end;
+        d->init_diag.mdbytes = mdbytes;
+        d->init_diag.spram = spram;
+        d->init_diag.txf5_before = txf5;
+        d->init_diag.txf6_before = txf6;
+        d->init_diag.txf5_after = txf5;
+        d->init_diag.txf6_after = txf6;
         d->ncm_txfifo_depth = dep6;
-        if (ram1 > 0u && dep6 > 0u && dep6 < min_words) {
-            uint32_t max_end = 0u, fi;
-            for (fi = 0u; fi < 6u; fi++) {
+
+        if (ram_end > 0u) {
+            for (fi = 0u; fi < 5u; fi++) {
                 uint32_t f = rd(d, DWC3_GTXFIFOSIZ(fi));
-                uint32_t end = (f >> 16) + (f & 0xffffu);
-                if (end > max_end) max_end = end;
+                uint32_t fdep = txf_dep(d, f);
+                uint32_t fend = txf_addr(f) + fdep;
+                if (fdep > 0u && fend > base_end) base_end = fend;
             }
-            if (max_end + min_words * 2u <= ram1) {
-                uint32_t target = min_words * 2u;
-                wr(d, DWC3_GTXFIFOSIZ(6), (max_end << 16) | target);
-                d->ncm_txfifo_depth = target;
-            } else if (max_end + min_words <= ram1) {
-                wr(d, DWC3_GTXFIFOSIZ(6), (max_end << 16) | min_words);
-                d->ncm_txfifo_depth = min_words;
-            } else {
-                d->ncm_enabled = 0u;
+            if (!(dep5 >= min_intr && addr5 >= base_end && addr5 + dep5 <= ram_end)) {
+                if (base_end + min_intr <= ram_end) {
+                    uint32_t v5 = (base_end << 16) | rn5 | min_intr;
+                    wr(d, DWC3_GTXFIFOSIZ(5), v5);
+                    addr5 = base_end; dep5 = min_intr;
+                    d->init_diag.txf5_after = v5;
+                    resized = 1;
+                } else {
+                    d->ncm_enabled = 0u;
+                    d->ncm_disable_reason = 2u;
+                }
+            }
+            end5 = addr5 + dep5;
+            if (end5 < base_end) end5 = base_end;
+            if (d->ncm_enabled && !(dep6 >= min_bulk && addr6 >= end5 && addr6 + dep6 <= ram_end)) {
+                if (end5 + min_bulk * 2u <= ram_end) {
+                    uint32_t target = min_bulk * 2u;
+                    uint32_t v6 = (end5 << 16) | rn6 | target;
+                    wr(d, DWC3_GTXFIFOSIZ(6), v6);
+                    addr6 = end5; dep6 = target;
+                    d->ncm_txfifo_depth = target;
+                    d->init_diag.txf6_after = v6;
+                    resized = 1;
+                } else if (end5 + min_bulk <= ram_end) {
+                    uint32_t v6 = (end5 << 16) | rn6 | min_bulk;
+                    wr(d, DWC3_GTXFIFOSIZ(6), v6);
+                    addr6 = end5; dep6 = min_bulk;
+                    d->ncm_txfifo_depth = min_bulk;
+                    d->init_diag.txf6_after = v6;
+                    resized = 1;
+                } else {
+                    d->ncm_enabled = 0u;
+                    d->ncm_disable_reason = 3u;
+                }
+            }
+            /* If FIFO 5 or 6 was relocated/resized, clear any unused higher TX FIFO (7..15)
+             * whose stale range overlaps [base_end, end6), preserving TXFRAMNUM. */
+            if (d->ncm_enabled && resized) {
+                unsigned max_fifo = in_eps < 16u ? in_eps : 16u;
+                end6 = addr6 + dep6;
+                for (fi = 7u; fi < max_fifo; fi++) {
+                    uint32_t f = rd(d, DWC3_GTXFIFOSIZ(fi));
+                    uint32_t fdep = txf_dep(d, f);
+                    uint32_t faddr = txf_addr(f);
+                    if (fdep > 0u && faddr < end6 && (faddr + fdep) > base_end) {
+                        wr(d, DWC3_GTXFIFOSIZ(fi), txf_ramnum(d, f));
+                    }
+                }
             }
         }
     }
     if (ep_command(d, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0)) goto fail;
-    for (ep = 0; ep < EP_COUNT; ep++) {
+    /* Configure core COM6 + COM7 endpoints (EP0..EP9) first so NCM can never break them. */
+    for (ep = 0; ep < EP_NCM_NOTIFY; ep++) {
         if (ep_unused(d, ep)) continue;
         unsigned type = ep < 2 ? DWC3_DEPCMD_TYPE_CONTROL :
-                        (ep == EP_NOTIFY || ep == EP_DATA_NOTIFY || ep == EP_NCM_NOTIFY) ? DWC3_DEPCMD_TYPE_INTR :
+                        (ep == EP_NOTIFY || ep == EP_DATA_NOTIFY) ? DWC3_DEPCMD_TYPE_INTR :
                         DWC3_DEPCMD_TYPE_BULK;
         unsigned mps = ep < 2 ? 64 :
-                       (ep == EP_NOTIFY || ep == EP_DATA_NOTIFY || ep == EP_NCM_NOTIFY) ? 16 : 512;
+                       (ep == EP_NOTIFY || ep == EP_DATA_NOTIFY) ? 16 : 512;
         if (configure_ep(d, ep, type, mps, 0)) goto fail;
     }
+    if (d->ncm_enabled) {
+        if (configure_ep(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR, 16, 0) ||
+            configure_ep(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK, 512, 0) ||
+            configure_ep(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK, 512, 0)) {
+            d->ncm_enabled = 0u;
+            d->ncm_disable_reason = 4u;
+        }
+    }
+    d->init_diag.ncm_enabled = d->ncm_enabled;
+    d->init_diag.ncm_disable_reason = d->ncm_disable_reason;
     wr(d, DWC3_DALEPENA, 3);
     d->initialized = 1;
     return 0;
 fail:
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0); return -4;
+}
+void dwc3_get_init_diag(const struct dwc3 *d, struct dwc3_init_diag *out)
+{
+    if (!out) return;
+    zero(out, sizeof(*out));
+    if (!d) return;
+    copy(out, &d->init_diag, sizeof(*out));
 }
 int dwc3_start(struct dwc3 *d)
 {
@@ -1197,6 +1436,10 @@ void dwc3_ncm_get_stats(const struct dwc3 *d, struct dwc3_ncm_stats *out)
     out->pkt_filter = d->ncm_pkt_filter;
     out->generation = d->ncm_generation;
     out->txfifo_depth_words = d->ncm_txfifo_depth;
+    out->disable_reason = d->ncm_disable_reason;
+    out->setup_reqs = d->ncm_setup_reqs;
+    out->stalls = d->ncm_stalls;
+    out->last_setup_req = d->ncm_last_setup_req;
     out->rx_ntbs = d->ncm_rx_ntbs;
     out->rx_bytes = d->ncm_rx_bytes;
     out->tx_ntbs = d->ncm_tx_ntbs;
@@ -1249,7 +1492,13 @@ int dwc3_stop(struct dwc3 *d)
         if (ep_unused(d, ep)) continue;
         if (ep < 2 && d->control_state != CTRL_IN_ACTIVE && d->control_state != CTRL_OUT_ACTIVE)
             continue;
-        if (end_transfer(d, ep)) return -4;
+        if (end_transfer(d, ep)) {
+            if (ep >= EP_NCM_NOTIFY) {
+                d->active[ep] = 0;
+                continue;
+            }
+            return -4;
+        }
     }
     wr(d, DWC3_GUSB3PIPECTL(0),
        rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);

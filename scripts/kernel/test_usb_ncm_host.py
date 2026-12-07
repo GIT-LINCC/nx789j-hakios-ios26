@@ -204,10 +204,14 @@ struct mock_hw {{
     uint8_t *dma;
     uint32_t event_wr;
     uint32_t txfifo_writes_0_4;
+    uint32_t txfifo_writes_5;
     uint32_t txfifo_writes_6;
+    uint32_t fail_ep_cmd_mask;
     uint32_t clearstall_count[16];
     uint32_t endxfer_count[16];
     uint32_t startxfer_count[16];
+    uint32_t setepcfg_count[16];
+    uint32_t setrsc_count[16];
 }};
 
 static uint32_t hw_rd(void *cookie, uint32_t off) {{
@@ -221,6 +225,8 @@ static void hw_wr(void *cookie, uint32_t off, uint32_t val) {{
     assert(off < sizeof(hw->regs) && (off & 3u) == 0u);
     if (off >= DWC3_GTXFIFOSIZ(0) && off <= DWC3_GTXFIFOSIZ(4)) {{
         hw->txfifo_writes_0_4++;
+    }} else if (off == DWC3_GTXFIFOSIZ(5)) {{
+        hw->txfifo_writes_5++;
     }} else if (off == DWC3_GTXFIFOSIZ(6)) {{
         hw->txfifo_writes_6++;
     }}
@@ -231,12 +237,16 @@ static void hw_wr(void *cookie, uint32_t off, uint32_t val) {{
     }} else if (off >= DWC3_DEPCMD(0) && off <= DWC3_DEPCMD(15) && ((off - DWC3_DEPCMD(0)) & 0xfu) == 0u) {{
         unsigned ep = (off - DWC3_DEPCMD(0)) >> 4;
         uint32_t op = val & 0xfu;
-        if (op == DWC3_DEPCMD_STARTTRANSFER) {{
-            hw->startxfer_count[ep]++;
+        if (op == DWC3_DEPCMD_SETEPCONFIG) hw->setepcfg_count[ep]++;
+        if (op == DWC3_DEPCMD_SETTRANSFRESOURCE) hw->setrsc_count[ep]++;
+        if (op == DWC3_DEPCMD_ENDTRANSFER) hw->endxfer_count[ep]++;
+        if (op == DWC3_DEPCMD_CLEARSTALL) hw->clearstall_count[ep]++;
+        if (op == DWC3_DEPCMD_STARTTRANSFER) hw->startxfer_count[ep]++;
+        if ((hw->fail_ep_cmd_mask & (1u << ep)) && op != DWC3_DEPCMD_ENDTRANSFER) {{
+            val = (val & ~DWC3_DEPCMD_CMDACT) | (1u << 12); /* inject DEPCMD status error */
+        }} else if (op == DWC3_DEPCMD_STARTTRANSFER) {{
             val = (val & ~DWC3_DEPCMD_CMDACT) | DWC3_DEPCMD_PARAM((ep + 1u) & 0x7fu);
         }} else {{
-            if (op == DWC3_DEPCMD_ENDTRANSFER) hw->endxfer_count[ep]++;
-            if (op == DWC3_DEPCMD_CLEARSTALL) hw->clearstall_count[ep]++;
             val &= ~DWC3_DEPCMD_CMDACT;
         }}
     }} else if (off == DWC3_GEVNTCOUNT(0)) {{
@@ -538,14 +548,15 @@ static void test_ep0_protocol_ntb16_hotplug_and_com7_64mb(void) {{
     host_ctrl_in(&hw, d, 0x81, 10, 0, 5, 1, buf4, &got, 0);
     assert(got == 1u && buf4[0] == 1u);
 
-    /* Verify Interrupt IN EP11 sent NETWORK_CONNECTION(1), then completes -> sends CONNECTION_SPEED_CHANGE(480Mbps), then SILENT */
-    assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x00u && usb_ncm_get_le16(hw.dma + 0x20000u + 2) == 1u);
-    mock_trb(&hw, 11)->size = 0u;
-    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
-    assert(dwc3_poll(d, 16) == 1);
+    /* Verify Interrupt IN EP11 sends CONNECTION_SPEED_CHANGE(480Mbps) first, then NETWORK_CONNECTION(1), then SILENT
+     * (matching upstream Linux f_ncm & TinyUSB order for Win11 UsbNcm.sys). */
     assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x2Au);
     assert(usb_ncm_get_le32(hw.dma + 0x20000u + 8) == 480000000u);
     assert(usb_ncm_get_le32(hw.dma + 0x20000u + 12) == 480000000u);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x00u && usb_ncm_get_le16(hw.dma + 0x20000u + 2) == 1u);
     uint32_t intr_starts_before = hw.startxfer_count[11];
     mock_trb(&hw, 11)->size = 0u;
     push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
@@ -754,11 +765,144 @@ static void test_ntb16_fuzz_100k_and_ifnet_helpers(void) {{
     assert(rwusb_write_should_skip_wait(10u, 10u, 0u, 1, 0));
 }}
 
+static void test_wave17b_win11_26100_fifo_and_isolation(void) {{
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    struct dwc3_init_diag dg;
+    struct dwc3_snapshot snap;
+    struct dwc3_ncm_stats nst;
+
+    /* 1. DWC_usb32 TXFRAMNUM bit15 + zeroed FIFO 5 & FIFO 6 (Android tx-fifo-resize handoff) + overlapping FIFO 7 */
+    init_mock_hw(&hw, dma, 32u, 16u, 0u, 2048u);
+    hw.regs[DWC3_GTXFIFOSIZ(0) / 4u] = (0u << 16) | 0x8000u | 132u;
+    hw.regs[DWC3_GTXFIFOSIZ(4) / 4u] = (328u << 16) | 0x8000u | 132u;
+    hw.regs[DWC3_GTXFIFOSIZ(5) / 4u] = 0x8000u | 0u;  /* zero depth, bit15 TXFRAMNUM set! */
+    hw.regs[DWC3_GTXFIFOSIZ(6) / 4u] = 0x8000u | 0u;  /* zero depth, bit15 TXFRAMNUM set! */
+    hw.regs[DWC3_GTXFIFOSIZ(7) / 4u] = (460u << 16) | 0x8000u | 128u; /* stale overlap! */
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    assert(dwc3_ncm_enabled(d) == 1);
+    assert(hw.txfifo_writes_0_4 == 0u);
+    assert(hw.txfifo_writes_5 == 1u && hw.txfifo_writes_6 == 1u);
+    dwc3_get_init_diag(d, &dg);
+    assert(dg.ncm_enabled == 1u && dg.ncm_disable_reason == 0u);
+    /* Verify bit15 TXFRAMNUM preserved, non-overlapping past base_end=460, stale FIFO 7 cleared! */
+    assert((hw.regs[DWC3_GTXFIFOSIZ(5) / 4u] & 0x8000u) == 0x8000u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(5) / 4u] >> 16) == 460u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(5) / 4u] & 0x7fffu) >= 8u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(6) / 4u] & 0x8000u) == 0x8000u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(6) / 4u] >> 16) >= 468u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(6) / 4u] & 0x7fffu) == 134u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(7) / 4u] & 0x7fffu) == 0u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(7) / 4u] & 0x8000u) == 0x8000u);
+
+    /* 2. Exact Windows 11 26100 UsbNcm.sys StartDevice sequence: ZERO EP11 ENDTRANSFER storm! */
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    host_ctrl_out(&hw, d, 0x00, 5, 11, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    /* SetDeviceFriendlyName + SelectConfig(IF4:0, IF5:0) */
+    uint8_t tmp[64];
+    uint32_t got = 0;
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0301, 0, 64, tmp, &got, 0);
+    assert(got > 2u);
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0302, 0, 64, tmp, &got, 0);
+    assert(got > 2u);
+    host_ctrl_out(&hw, d, 0x01, 11, 0, 4, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 0, 5, NULL, 0, 0);
+    assert(hw.startxfer_count[11] == 0u && hw.endxfer_count[11] == 0u); /* NO unsolicited Intr IN! */
+    /* QueryString(4, 0x0409) + GET_NTB_PARAMETERS */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0304, 0x0409, 26, tmp, &got, 0);
+    assert(got == 26u);
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_NTB_PARAMETERS, 0, 4, 28, tmp, &got, 0);
+    assert(got == 28u);
+    /* SelectSetting: SET_INTERFACE(5,0) #2 -> resets params per §7.2, STILL zero EP11 traffic! */
+    host_ctrl_out(&hw, d, 0x01, 11, 0, 5, NULL, 0, 0);
+    assert(hw.startxfer_count[11] == 0u && hw.endxfer_count[11] == 0u);
+    /* Win11 26100 / Linux / macOS optional class requests: 8-byte SET/GET_NTB_INPUT_SIZE, CRC_MODE, NET_ADDRESS */
+    uint8_t ntb8[8] = {{ 0 }};
+    usb_ncm_put_le32(ntb8 + 0, 12288u);
+    usb_ncm_put_le16(ntb8 + 4, 16u);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NTB_INPUT_SIZE, 0, 4, ntb8, 8, 0);
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_NTB_INPUT_SIZE, 0, 4, 8, tmp, &got, 0);
+    assert(got == 8u && usb_ncm_get_le32(tmp) == 12288u && usb_ncm_get_le16(tmp + 4) == 16u);
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_CRC_MODE, 0, 4, 2, tmp, &got, 0);
+    assert(got == 2u && usb_ncm_get_le16(tmp) == 0u);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_CRC_MODE, 0, 4, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_CRC_MODE, 1, 4, NULL, 0, 1); /* CRC=1 stalls safely */
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_NET_ADDRESS, 0, 4, 6, tmp, &got, 0);
+    assert(got == 6u && tmp[0] == 0x02u && tmp[1] == 0x78u && tmp[5] == 0x01u);
+    uint8_t new_mac[6] = {{ 0x02u, 0x78u, 0x9Au, 0x00u, 0x00u, 0x99u }};
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_NET_ADDRESS, 0, 4, new_mac, 6, 0);
+    host_ctrl_in(&hw, d, 0xA1, USB_NCM_REQ_GET_NET_ADDRESS, 0, 4, 6, tmp, &got, 0);
+    assert(got == 6u && memcmp(tmp, new_mac, 6) == 0);
+    /* SET_INTERFACE(5,1): resets Data Toggle via SETEPCONFIG(INIT) without extra SETTRANSFRESOURCE */
+    uint32_t cfg12_before = hw.setepcfg_count[12], rsc12_before = hw.setrsc_count[12];
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    assert(hw.setepcfg_count[12] == cfg12_before + 1u && hw.setrsc_count[12] == rsc12_before);
+    assert(hw.endxfer_count[11] == 0u && hw.startxfer_count[11] == 1u);
+    assert(dwc3_ncm_link_up(d) == 1 && dwc3_ncm_ntb_in_max(d) == 12288u);
+    /* Verify EP0 recovery from TRBSTS_SETUP_PENDING and wrong-direction XFERNOTREADY */
+    mock_trb(&hw, 0)->size = (DWC3_TRBSTS_SETUP_PENDING << 28);
+    push_depevt(&hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    dwc3_snapshot(d, &snap);
+    assert(snap.failed == 0);
+
+    /* 3. Fault injection on NCM endpoints (EP11/12/13): COM6 & COM7 MUST stay 100% immune! */
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    assert(dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+    hw.fail_ep_cmd_mask = (1u << 11) | (1u << 12) | (1u << 13);
+    /* BUSERR on EP12 + CLEAR_FEATURE(HALT) + SET_INTERFACE(5,0)->(5,1) with failing NCM DEPCMD */
+    mock_trb(&hw, 12)->size = 0u;
+    push_depevt(&hw, 12, DWC3_DEPEVT_XFERCOMPLETE, DEPEVT_STATUS_BUSERR);
+    assert(dwc3_poll(d, 16) >= 1);
+    host_ctrl_out(&hw, d, 0x02, 1, 0, 0x86, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 0, 5, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    dwc3_snapshot(d, &snap);
+    dwc3_ncm_get_stats(d, &nst);
+    assert(snap.failed == 0 && dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+    assert(nst.rx_errors > 0u || nst.tx_errors > 0u);
+    /* Prove COM6 TX still works cleanly after NCM fault storm */
+    const char *msg = "COM6-ALIVE-AFTER-NCM-FAULT\\n";
+    assert(dwc3_queue(d, msg, strlen(msg)) == strlen(msg));
+    assert(dwc3_poll(d, 16) >= 0);
+    assert(dwc3_stop(d) == 0);
+
+    /* 4. Tight RAM1 -> graceful NCM disable (reason=2 or 3) + DEPCMD fail on EP11..13 in dwc3_init (reason=4) + NO_NCM flag (reason=6) */
+    init_mock_hw(&hw, dma, 32u, 16u, 0u, 464u); /* only 4 words free past FIFO 0..4 -> cannot fit FIFO 5 */
+    hw.regs[DWC3_GTXFIFOSIZ(5) / 4u] = 0u;
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    dwc3_get_init_diag(d, &dg);
+    assert(dwc3_ncm_enabled(d) == 0 && dg.ncm_disable_reason == 2u && hw.txfifo_writes_0_4 == 0u);
+
+    init_mock_hw(&hw, dma, 32u, 16u, 136u, 4096u);
+    hw.fail_ep_cmd_mask = (1u << 11) | (1u << 12) | (1u << 13);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    dwc3_get_init_diag(d, &dg);
+    assert(dwc3_ncm_enabled(d) == 0 && dg.ncm_disable_reason == 4u);
+
+    init_mock_hw(&hw, dma, 32u, 16u, 136u, 4096u);
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma), DWC3_INIT_FLAG_NO_NCM) == 0);
+    dwc3_get_init_diag(d, &dg);
+    assert(dwc3_ncm_enabled(d) == 0 && dg.ncm_disable_reason == 6u);
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
     test_ntb16_fuzz_100k_and_ifnet_helpers();
-    printf("    [PASS] CDC-NCM 1.0 + NTB16 (100k fuzz) + COM7 64MiB stream + hotplug + en1 helpers\\n");
+    test_wave17b_win11_26100_fifo_and_isolation();
+    printf("    [PASS] Wave 17b CDC-NCM 1.0 + Win11 26100 + FIFO 5/6 TXFRAMNUM + COM6/7 fault isolation + NTB16 100k fuzz + COM7 64MiB\\n");
     return 0;
 }}
 """

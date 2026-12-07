@@ -41,6 +41,8 @@
 #define USB_NCM_REQ_SET_NTB_INPUT_SIZE  0x86u
 #define USB_NCM_REQ_GET_MAX_DGRAM_SIZE  0x87u
 #define USB_NCM_REQ_SET_MAX_DGRAM_SIZE  0x88u
+#define USB_NCM_REQ_GET_CRC_MODE        0x89u
+#define USB_NCM_REQ_SET_CRC_MODE        0x8Au
 
 /* CDC-NCM Interrupt IN Notifications */
 #define USB_NCM_NOTIF_NETWORK_CONN      0x00u

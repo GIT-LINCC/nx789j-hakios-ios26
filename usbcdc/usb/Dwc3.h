@@ -47,11 +47,34 @@ struct dwc3_platform {
 };
 
 struct dwc3;
+#define DWC3_INIT_FLAG_NO_NCM (1u << 0)
+
+struct dwc3_init_diag {
+    uint32_t snpsid;
+    uint32_t total_eps;
+    uint32_t in_eps;
+    uint32_t ram_depth;
+    uint32_t mdbytes;
+    uint32_t spram;
+    uint32_t txf5_before;
+    uint32_t txf5_after;
+    uint32_t txf6_before;
+    uint32_t txf6_after;
+    uint32_t ncm_enabled;
+    uint32_t ncm_disable_reason;
+};
+
 size_t dwc3_context_bytes(void);
 int dwc3_init(void *context, size_t context_bytes,
                   const struct dwc3_platform *platform,
                   const struct dwc3_identity *identity,
                   void *dma_cpu, uint64_t dma_device, size_t dma_bytes);
+int dwc3_init_flags(void *context, size_t context_bytes,
+                    const struct dwc3_platform *platform,
+                    const struct dwc3_identity *identity,
+                    void *dma_cpu, uint64_t dma_device, size_t dma_bytes,
+                    uint32_t flags);
+void dwc3_get_init_diag(const struct dwc3 *dev, struct dwc3_init_diag *out);
 int dwc3_start(struct dwc3 *dev);
 int dwc3_poll(struct dwc3 *dev, unsigned int budget);
 size_t dwc3_queue(struct dwc3 *dev, const void *bytes, size_t count);
@@ -83,6 +106,10 @@ struct dwc3_ncm_stats {
     uint32_t pkt_filter;
     uint32_t generation;
     uint32_t txfifo_depth_words;
+    uint32_t disable_reason;
+    uint32_t setup_reqs;
+    uint32_t stalls;
+    uint32_t last_setup_req;
     uint64_t rx_ntbs;
     uint64_t rx_bytes;
     uint64_t tx_ntbs;

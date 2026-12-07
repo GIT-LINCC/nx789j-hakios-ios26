@@ -341,13 +341,15 @@ sysctl_nx789j_usb_ncm_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 
 	qcom_usb_ncm_get_stats(&st);
 	len = snprintf(buf, sizeof(buf),
-	    "if=%s en=%u link=%u alt=%u speed_mbps=%u ntb_max=%u filt=0x%x txf=%u gen=%u "
+	    "if=%s en=%u rsn=%u link=%u alt=%u speed_mbps=%u ntb_max=%u filt=0x%x txf=%u gen=%u "
+	    "reqs=%u stalls=%u last_req=0x%08x "
 	    "rx_ntb=%llu rx_pkt=%llu rx_bytes=%llu rx_drop=%llu "
 	    "tx_ntb=%llu tx_pkt=%llu tx_bytes=%llu tx_drop=%llu "
 	    "link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x",
 	    rwncm_ifp != NULL ? "en1" : "none",
-	    st.enabled, st.link_up, st.alt_setting, st.speed_bps / 1000000u,
+	    st.enabled, st.disable_reason, st.link_up, st.alt_setting, st.speed_bps / 1000000u,
 	    st.ntb_in_max, st.pkt_filter, st.txfifo_depth_words, st.generation,
+	    st.setup_reqs, st.stalls, st.last_setup_req,
 	    (unsigned long long)st.rx_ntbs,
 	    (unsigned long long)__atomic_load_n(&rwncm_if_rx_ok, __ATOMIC_RELAXED),
 	    (unsigned long long)st.rx_bytes,
