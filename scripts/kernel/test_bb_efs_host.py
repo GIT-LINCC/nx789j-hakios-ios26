@@ -1884,6 +1884,12 @@ suite10b_concurrent_8thread_high_contention_25k(void)
 int
 main(void)
 {{
+#ifdef HAKIOS_BB_EFS_HOST_TSAN_ONLY
+    suite9_concurrent_4thread_ro_snapshot_and_iovec_32k();
+    suite10b_concurrent_8thread_high_contention_25k();
+    assert(g_checks == 57000u);
+    printf("BB_EFS_HOST_TSAN_UBSAN_PASS tsan_checks=%u\\n", g_checks);
+#else
     suite1_sha256_vectors();
     suite2_dual_write_gate();
     suite3_4_5_6_snapshot_shadow_verify();
@@ -1894,38 +1900,86 @@ main(void)
     suite10b_concurrent_8thread_high_contention_25k();
     assert(g_checks >= 102380u);
     printf("BB_EFS_HOST_ASAN_UBSAN_PASS checks=%u\\n", g_checks);
+#endif
     return 0;
 }}
 """
 
+    clang_cc = pick_tool("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang")
+    gcc_cc = pick_tool("/usr/bin/gcc", "gcc")
+    asan_compilers: list[tuple[str, str]] = []
+    if clang_cc:
+        asan_compilers.append(("clang", clang_cc))
+    if gcc_cc and gcc_cc != clang_cc:
+        asan_compilers.append(("gcc", gcc_cc))
+    if not asan_compilers:
+        asan_compilers.append(("cc", cc))
+
     with tempfile.TemporaryDirectory(prefix="bb_efs_host_asan_") as td:
         td_p = Path(td)
         harness_c = td_p / "bb_efs_harness.c"
-        exe = td_p / "bb_efs_harness"
         harness_c.write_text(harness, encoding="utf-8")
 
-        cmd = [
-            cc, "-std=c11", "-O2", "-g",
-            "-Wall", "-Wextra", "-Werror",
-            "-DHAKIOS_BB_EFS_HOST_TEST=1",
-            "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
-            "-pthread",
-            "-I", str(EFS_H.parent),
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-            str(EFS_C), str(harness_c), "-o", str(exe),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            print("HOST COMPILE STDERR:\n" + res.stderr)
-            raise AssertionError(f"Host ASan+UBSan compile failed (rc={res.returncode})")
-        env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1",
-                   UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
-        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
-        if run.returncode != 0 or "BB_EFS_HOST_ASAN_UBSAN_PASS" not in run.stdout:
-            print("HOST RUN STDOUT:\n" + run.stdout)
-            print("HOST RUN STDERR:\n" + run.stderr)
-            raise AssertionError(f"Host ASan+UBSan run failed (rc={run.returncode})")
-        print("  PASS: " + run.stdout.strip() + " (ASan+LSan+UBSan 0 errors / 0 leaks)")
+        pass_summaries: list[str] = []
+        env_asan = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:abort_on_error=1",
+                        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
+        for tag, comp in asan_compilers:
+            exe = td_p / f"bb_efs_harness_{tag}"
+            cmd = [
+                comp, "-std=c11", "-O2", "-g",
+                "-Wall", "-Wextra", "-Werror",
+                "-DHAKIOS_BB_EFS_HOST_TEST=1",
+                "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
+                "-pthread",
+                "-I", str(EFS_H.parent),
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                str(EFS_C), str(harness_c), "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"HOST COMPILE ({tag}) STDERR:\n" + res.stderr)
+                raise AssertionError(f"Host ASan+UBSan compile ({tag}) failed (rc={res.returncode})")
+            run = subprocess.run([str(exe)], capture_output=True, text=True, env=env_asan)
+            if run.returncode != 0 or "BB_EFS_HOST_ASAN_UBSAN_PASS" not in run.stdout:
+                print(f"HOST RUN ({tag}) STDOUT:\n" + run.stdout)
+                print(f"HOST RUN ({tag}) STDERR:\n" + run.stderr)
+                raise AssertionError(f"Host ASan+UBSan run ({tag}) failed (rc={run.returncode})")
+            pass_summaries.append(f"{tag}:{run.stdout.strip()}")
+
+        # Wave 15: Real 4-thread + 8-thread ThreadSanitizer + strict UBSan zero-data-race verification
+        tsan_cc = clang_cc or gcc_cc
+        if tsan_cc:
+            tsan_exe = td_p / "bb_efs_harness_tsan"
+            tsan_cmd = [
+                tsan_cc, "-std=c11", "-O1", "-g",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-DHAKIOS_BB_EFS_HOST_TEST=1",
+                "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
+                "-DHAKIOS_BB_EFS_HOST_TSAN_ONLY=1",
+                "-pthread",
+                "-I", str(EFS_H.parent),
+                "-fsanitize=thread,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                str(EFS_C), str(harness_c), "-o", str(tsan_exe),
+            ]
+            tres = subprocess.run(tsan_cmd, capture_output=True, text=True)
+            if tres.returncode != 0:
+                print("HOST TSAN COMPILE STDERR:\n" + tres.stderr)
+                raise AssertionError(f"Host TSan+UBSan compile failed (rc={tres.returncode})")
+            env_tsan = dict(os.environ, TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1",
+                            UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
+            trun = subprocess.run([str(tsan_exe)], capture_output=True, text=True, env=env_tsan)
+            if trun.returncode != 0 and "unexpected memory mapping" in trun.stderr and shutil.which("setarch"):
+                trun = subprocess.run(
+                    ["setarch", os.uname().machine, "-R", str(tsan_exe)],
+                    capture_output=True, text=True, env=env_tsan,
+                )
+            if trun.returncode != 0 or "BB_EFS_HOST_TSAN_UBSAN_PASS" not in trun.stdout:
+                print("HOST TSAN RUN STDOUT:\n" + trun.stdout)
+                print("HOST TSAN RUN STDERR:\n" + trun.stderr)
+                raise AssertionError(f"Host TSan+UBSan run failed (rc={trun.returncode})")
+            pass_summaries.append("tsan:" + trun.stdout.strip())
+
+        print("  PASS: " + " | ".join(pass_summaries) + " (dual-compiler ASan+LSan+strict-UBSan + 4T/8T TSan 0 races / 0 leaks)")
 
 
 def _build_xnu_cmd(jpath: Path, src: Path, out_o: Path | None, syntax_only: bool, frame_lim: int) -> tuple[list[str], str]:

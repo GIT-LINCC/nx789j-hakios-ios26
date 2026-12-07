@@ -1539,11 +1539,16 @@ test_wave14_8thread_50k_coupled_efs_qmux_chaos(void)
 int
 main(void)
 {
+#ifdef HAKIOS_BB_EFS_TSAN_ONLY
+	test_wave14_8thread_50k_coupled_efs_qmux_chaos();
+	printf("COMBINED_EFSGATE_TSAN_8T50K_PASS\n");
+#else
 	test_rmtfs_5cycle_crash_restart_isolation();
 	test_qmux_dual_sim_zero_pii_scrub_and_ssr();
 	test_wave11_50k_combined_efs_qmux_fuzz();
 	test_wave14_8thread_50k_coupled_efs_qmux_chaos();
 	printf("COMBINED_EFSGATE_AUDIT_HARNESS_PASS\n");
+#endif
 	return 0;
 }
 """
@@ -1596,68 +1601,144 @@ def gate4_runtime_redaction_and_asan() -> dict[str, str]:
     for secret in (syn_imei, syn_imsi, syn_iccid, syn_aid):
         assert secret not in scrubbed, f"Secret leaked in scrubbed output: {secret}"
 
-    # 4b. Compile & execute combined ASan+LSan+UBSan harness linking real hakios_bb_efs.c + hakios_bb_qmux.c
-    compiler = None
-    for cand in ("/usr/bin/clang", "/usr/bin/clang-18", "/usr/bin/gcc", "/usr/bin/cc", "clang", "gcc", "cc"):
+    # 4b. Compile & execute combined ASan+LSan+strict-UBSan (dual-compiler clang + gcc) + 8-thread TSan+UBSan
+    clang_cc = None
+    for cand in ("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang"):
         found = shutil.which(cand)
         if found:
-            compiler = found
+            clang_cc = found
             break
-    assert compiler is not None, "No host C compiler found"
+    gcc_cc = None
+    for cand in ("/usr/bin/gcc", "gcc"):
+        found = shutil.which(cand)
+        if found:
+            gcc_cc = found
+            break
+    asan_compilers: list[tuple[str, str]] = []
+    if clang_cc:
+        asan_compilers.append(("clang", clang_cc))
+    if gcc_cc and gcc_cc != clang_cc:
+        asan_compilers.append(("gcc", gcc_cc))
+    if not asan_compilers:
+        fallback = shutil.which("cc")
+        assert fallback is not None, "No host C compiler found"
+        asan_compilers.append(("cc", fallback))
 
     efs_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_efs.c"
     qmux_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_bb_qmux.c"
     inc_bsd = REPO / "patches/xnu-12377/added/bsd"
 
+    bundles: dict[str, str] = {}
+    fuzz_line = ""
+    chaos_line = ""
+    tsan_line = ""
+    dual_tags: list[str] = []
+
     with tempfile.TemporaryDirectory(prefix="bb_efsgate_audit_") as td:
         td_path = Path(td)
         harness_c = td_path / "harness.c"
-        harness_bin = td_path / "harness"
         harness_c.write_text(C_COMBINED_HARNESS, encoding="utf-8", newline="\n")
 
-        cmd = [
-            compiler,
-            "-std=c11",
-            "-O1",
-            "-g",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wframe-larger-than=2048",
-            "-DHAKIOS_BB_EFS_HOST_TEST=1",
-            "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
-            "-pthread",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer",
-            f"-I{inc_bsd}",
-            f"-I{inc_bsd / 'sys'}",
-            str(efs_c),
-            str(qmux_c),
-            str(harness_c),
-            "-o",
-            str(harness_bin),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        assert res.returncode == 0, f"Combined ASan build failed:\n{res.stdout}\n{res.stderr}"
+        env_asan = os.environ.copy()
+        env_asan["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        env_asan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
 
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run = subprocess.run([str(harness_bin)], capture_output=True, text=True, env=env)
-        assert run.returncode == 0, f"Combined ASan harness failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
-        assert "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in run.stdout, f"Missing 50k Fuzz marker:\n{run.stdout}"
-        assert "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in run.stdout, f"Missing 8-thread 50k Chaos marker:\n{run.stdout}"
-        assert "COMBINED_EFSGATE_AUDIT_HARNESS_PASS" in run.stdout
-        fuzz_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in ln), "")
-        chaos_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in ln), "")
-        bundles = _extract_e2e_bundles(run.stdout)
+        for tag, comp in asan_compilers:
+            harness_bin = td_path / f"harness_{tag}"
+            frame_lim = "4096" if tag == "gcc" else "2048"
+            extra_warn = ["-Wno-type-limits"] if tag == "gcc" else []
+            cmd = [
+                comp,
+                "-std=c11",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *extra_warn,
+                f"-Wframe-larger-than={frame_lim}",
+                "-DHAKIOS_BB_EFS_HOST_TEST=1",
+                "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
+                "-pthread",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{inc_bsd}",
+                f"-I{inc_bsd / 'sys'}",
+                str(efs_c),
+                str(qmux_c),
+                str(harness_c),
+                "-o",
+                str(harness_bin),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            assert res.returncode == 0, f"Combined ASan build ({tag}) failed:\n{res.stdout}\n{res.stderr}"
+
+            run = subprocess.run([str(harness_bin)], capture_output=True, text=True, env=env_asan)
+            assert run.returncode == 0, f"Combined ASan harness ({tag}) failed (rc={run.returncode}):\n{run.stdout}\n{run.stderr}"
+            assert "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in run.stdout, f"Missing 50k Fuzz marker ({tag}):\n{run.stdout}"
+            assert "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in run.stdout, f"Missing 8-thread 50k Chaos marker ({tag}):\n{run.stdout}"
+            assert "COMBINED_EFSGATE_AUDIT_HARNESS_PASS" in run.stdout
+            dual_tags.append(tag)
+            if not bundles:
+                fuzz_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_50K_FUZZ_PASS" in ln), "")
+                chaos_line = next((ln for ln in run.stdout.splitlines() if "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in ln), "")
+                bundles = _extract_e2e_bundles(run.stdout)
+
+        # Wave 15: Real 8-thread Coupled EFS+QMUX ThreadSanitizer + strict UBSan (50,000 concurrent ops)
+        tsan_cc = clang_cc or gcc_cc
+        if tsan_cc is not None:
+            tsan_bin = td_path / "harness_tsan"
+            tsan_cmd = [
+                tsan_cc,
+                "-std=c11",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wframe-larger-than=4096",
+                "-DHAKIOS_BB_EFS_HOST_TEST=1",
+                "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
+                "-DHAKIOS_BB_EFS_TSAN_ONLY=1",
+                "-pthread",
+                "-fsanitize=thread,undefined",
+                "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{inc_bsd}",
+                f"-I{inc_bsd / 'sys'}",
+                str(efs_c),
+                str(qmux_c),
+                str(harness_c),
+                "-o",
+                str(tsan_bin),
+            ]
+            tres = subprocess.run(tsan_cmd, capture_output=True, text=True)
+            assert tres.returncode == 0, f"Combined TSan build failed:\n{tres.stdout}\n{tres.stderr}"
+
+            env_tsan = os.environ.copy()
+            env_tsan["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+            env_tsan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            trun = subprocess.run([str(tsan_bin)], capture_output=True, text=True, env=env_tsan)
+            if trun.returncode != 0 and "unexpected memory mapping" in trun.stderr and shutil.which("setarch"):
+                trun = subprocess.run(
+                    ["setarch", os.uname().machine, "-R", str(tsan_bin)],
+                    capture_output=True, text=True, env=env_tsan,
+                )
+            assert trun.returncode == 0, f"Combined TSan harness failed (rc={trun.returncode}):\n{trun.stdout}\n{trun.stderr}"
+            assert "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in trun.stdout
+            assert "COMBINED_EFSGATE_TSAN_8T50K_PASS" in trun.stdout
+            tsan_line = next((ln for ln in trun.stdout.splitlines() if "COMBINED_EFS_QMUX_8THREAD_50K_CHAOS_PASS" in ln), "")
 
     expected_tags = ("E2E_BOOT_CLEAN", "E2E_SSR_RECOVERED", "E2E_FSG_RO_GUARDED", "E2E_TAMPER_LATCHED")
     for t in expected_tags:
         assert t in bundles, f"Missing C E2E bundle '{t}'"
 
-    print(f"  PASS: auto_flash_bb_m3 redaction (4/4 PII scrubbed) + combined EFS+QMUX strict ASan+LSan+UBSan ({fuzz_line} | {chaos_line})")
+    print(
+        f"  PASS: auto_flash_bb_m3 redaction (4/4 PII scrubbed) + dual-compiler({'+'.join(dual_tags)}) strict ASan+LSan+UBSan "
+        f"({fuzz_line} | {chaos_line}) + TSan 8T50K ({tsan_line})"
+    )
     return bundles
 
 
@@ -2548,9 +2629,13 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
 
         tdir = td_p / "trend_waves_dir"
         tdir.mkdir()
-        # Out-of-order mixed raw JSONs + signed bundle dirs + ignored decoys
+        # Out-of-order mixed raw JSONs + signed bundle dirs + same-wave dual-source dedup + ignored decoys
         (tdir / "v58-wave6.json").write_text(w6_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
         (tdir / "v58-wave7.json").write_text(w7_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        # Deliberately put older w7 JSON under v58-wave8.json + v58-wave10.json alongside verified signed bundles
+        # to prove verified signed bundles ALWAYS supersede flat same-wave JSONs without duplicating waves!
+        (tdir / "v58-wave8.json").write_text(w7_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        (tdir / "v58-wave10.json").write_text(w6_live_j.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
         subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live-com7",
              "--export-bundle", str(tdir / "v58-wave8")],
@@ -2558,7 +2643,7 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         )
         subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live-com7",
-             "--export-bundle", str(tdir / "v58-wave10")],
+             "--export-bundle", str(tdir / "v58-wave10_bundle")],
             capture_output=True, text=True, check=True,
         )
         (tdir / "bundle_manifest.json").write_text('{"schema": "nx789j.efsgate.bundle.v1"}\n', encoding="utf-8", newline="\n")
@@ -2579,6 +2664,15 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         tdir_obj = json.loads(p_tdir.stdout)
         assert tdir_obj["schema"] == "nx789j.efsgate.trend.v1" and tdir_obj["trend_status"] == "IMPROVED"
         assert [w["wave"] for w in tdir_obj["waves"]] == ["v58-wave6", "v58-wave7", "v58-wave8", "v58-wave10"]
+        w8_row = next(w for w in tdir_obj["waves"] if w["wave"] == "v58-wave8")
+        w10_row = next(w for w in tdir_obj["waves"] if w["wave"] == "v58-wave10")
+        assert w8_row["rd"] == 96 and w8_row["wr"] == 4, f"Signed bundle must supersede flat v58-wave8.json: {w8_row}"
+        assert w10_row["rd"] == 96 and w10_row["wr"] == 4, f"Signed v58-wave10_bundle must supersede flat json: {w10_row}"
+        td_meta = tdir_obj.get("trend_dir_meta") or {}
+        assert td_meta.get("signed_bundles_verified") == 2
+        assert td_meta.get("source_kinds", {}).get("v58-wave8") == "signed_bundle"
+        assert td_meta.get("source_kinds", {}).get("v58-wave10") == "signed_bundle"
+        assert len(td_meta.get("dedup_replaced") or []) == 2
         assert td_csv.read_bytes().count(b"\r") == 0 and "v58-wave10," in td_csv.read_text(encoding="utf-8")
         assert (td_bnd / "trend.csv").is_file()
         p_tdir_bv = subprocess.run(
@@ -2586,6 +2680,19 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
             capture_output=True, text=True,
         )
         assert p_tdir_bv.returncode == 0 and json.loads(p_tdir_bv.stdout)["checks_passed"] == 7
+
+        # Wave 15 tamper guard: 1-byte tampered signed bundle MUST fail closed (rc=2), NEVER fall back to flat JSON!
+        tdir_tamp = td_p / "trend_waves_tampered"
+        shutil.copytree(tdir, tdir_tamp)
+        (tdir_tamp / "v58-wave8" / "verdict.json").write_bytes(
+            (tdir_tamp / "v58-wave8" / "verdict.json").read_bytes() + b" "
+        )
+        p_tdir_tamp = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir_tamp)],
+            capture_output=True, text=True,
+        )
+        assert p_tdir_tamp.returncode == 2, f"Tampered bundle in --trend-dir MUST fail closed rc=2, got {p_tdir_tamp.returncode}"
+        assert "Tampered" in p_tdir_tamp.stdout
 
         # Negative --trend-dir: missing dir & <2 verdicts MUST fail closed with rc=2
         p_tdir_miss = subprocess.run(

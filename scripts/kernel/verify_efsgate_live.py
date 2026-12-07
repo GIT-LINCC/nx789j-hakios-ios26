@@ -2402,44 +2402,119 @@ def _natural_wave_sort_key(label: str) -> tuple[tuple[int, Any], ...]:
     return tuple(out)
 
 
-def load_trend_dir_entries(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Strictly read-only natural wave-order discovery of wave verdict JSONs or signed bundle dirs."""
+def _canonical_wave_label(raw_label: str, *, is_bundle_dir: bool = False) -> str:
+    """Canonicalize wave label so `<wave>.json` and `<wave>/` or `<wave>_bundle/` map to one wave."""
+    lbl = raw_label.strip()
+    if is_bundle_dir:
+        for suf in ("_bundle", "-bundle"):
+            if lbl.lower().endswith(suf) and len(lbl) > len(suf):
+                lbl = lbl[: -len(suf)]
+                break
+    return lbl
+
+
+def load_trend_dir_with_meta(
+    trend_dir: Path,
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]]:
+    """Strictly read-only natural wave-order discovery with dual-source dedup preferring verified signed bundles."""
     if not trend_dir.is_dir():
         raise ValueError(f"--trend-dir is not an existing directory: {trend_dir}")
     allowed_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
-    discovered: list[tuple[str, dict[str, Any]]] = []
-    seen_labels: set[str] = set()
+    integrity_gates = {
+        "bundle_manifest_valid",
+        "sha256sums_and_manifest_verified",
+        "no_untracked_files_in_bundle",
+        "pure_lf_all_text_artifacts",
+        "html_zero_external_urls_and_scripts",
+        "zero_pii_and_json_contract_readonly",
+    }
+    # canonical_label -> (priority, source_kind, path_name, obj)
+    # priority: 3 = cryptographically verified signed bundle dir, 2 = unsigned dir/verdict.json, 1 = flat .json
+    chosen: dict[str, tuple[int, str, str, dict[str, Any]]] = {}
+    dedup_replaced: list[str] = []
+    signed_verified = 0
 
     for child in sorted(trend_dir.iterdir(), key=lambda p: p.name):
         target: Path | None = None
-        label: str = ""
+        label = ""
+        prio = 0
+        kind = ""
         if child.is_file() and child.suffix.lower() == ".json":
             if child.name == "bundle_manifest.json":
                 continue
             target = child
-            label = child.stem
+            label = _canonical_wave_label(child.stem, is_bundle_dir=False)
+            prio = 1
+            kind = "flat_json"
         elif child.is_dir():
             cand = child / "verdict.json"
-            if cand.is_file():
-                target = cand
-                label = child.name
-        if target is None or label in seen_labels:
+            if not cand.is_file():
+                continue
+            has_sig = (child / "bundle_manifest.json").is_file() or (child / "SHA256SUMS.txt").is_file()
+            if has_sig:
+                vr = verify_efsgate_bundle(child, require_pass=False)
+                bad_integrity = [
+                    c["name"]
+                    for c in vr.get("checks") or []
+                    if c.get("name") in integrity_gates and not c.get("pass")
+                ]
+                if bad_integrity:
+                    raise ValueError(
+                        f"Tampered or corrupt signed bundle in --trend-dir ({child.name}): {','.join(bad_integrity)}"
+                    )
+                prio = 3
+                kind = "signed_bundle"
+            else:
+                prio = 2
+                kind = "bundle_dir_unsigned"
+            target = cand
+            label = _canonical_wave_label(child.name, is_bundle_dir=True)
+        if target is None or not label:
             continue
         try:
             obj = json.loads(target.read_text(encoding="utf-8"))
         except Exception:
+            if prio == 3:
+                raise ValueError(f"Unreadable verdict.json inside signed bundle {child.name}")
             continue
         if not isinstance(obj, dict) or obj.get("schema") not in allowed_schemas:
             continue
-        seen_labels.add(label)
-        discovered.append((label, obj))
 
-    discovered.sort(key=lambda item: (_natural_wave_sort_key(item[0]), item[0]))
+        prev = chosen.get(label)
+        if prev is None:
+            chosen[label] = (prio, kind, child.name, obj)
+        elif prio > prev[0]:
+            dedup_replaced.append(f"{label}:{kind}_over_{prev[1]}")
+            chosen[label] = (prio, kind, child.name, obj)
+        else:
+            dedup_replaced.append(f"{label}:{prev[1]}_kept_over_{kind}")
+
+    ordered_labels = sorted(chosen.keys(), key=lambda lbl: (_natural_wave_sort_key(lbl), lbl))
+    discovered: list[tuple[str, dict[str, Any]]] = []
+    source_kinds: dict[str, str] = {}
+    for lbl in ordered_labels:
+        prio, kind, _pname, obj = chosen[lbl]
+        if prio == 3:
+            signed_verified += 1
+        source_kinds[lbl] = kind
+        discovered.append((lbl, obj))
+
     if len(discovered) < 2:
         raise ValueError(
             f"--trend-dir requires >=2 wave verdicts ({sorted(allowed_schemas)}), found {len(discovered)} in {trend_dir}"
         )
-    return discovered
+    meta = {
+        "signed_bundles_verified": signed_verified,
+        "dedup_replaced": sorted(dedup_replaced),
+        "source_kinds": source_kinds,
+    }
+    return discovered, meta
+
+
+def load_trend_dir_entries(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Strictly read-only natural wave-order discovery of wave verdict JSONs or signed bundle dirs."""
+    entries, _meta = load_trend_dir_with_meta(trend_dir)
+    return entries
 
 
 def _run_trend_all_fixtures() -> dict[str, Any]:
@@ -3426,9 +3501,10 @@ def main(argv: list[str] | None = None) -> int:
             entries = [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in args.trend]
             result = compute_efsgate_trend(entries)
         elif args.trend_dir is not None:
-            entries = load_trend_dir_entries(args.trend_dir)
+            entries, td_meta = load_trend_dir_with_meta(args.trend_dir)
             result = compute_efsgate_trend(entries)
             result["trend_dir"] = str(args.trend_dir)
+            result["trend_dir_meta"] = td_meta
         elif args.stdin:
             result = evaluate_efsgate(sys.stdin.read(), profile=args.expect_profile, source="stdin")
         elif args.status_file:
