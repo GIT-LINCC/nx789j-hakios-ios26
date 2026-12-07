@@ -39,6 +39,8 @@ HOST_TEST_C = r"""
 #include "DualBootHandoff.h"
 
 unsigned nx789j_is_charger_boot(const void *fdt_ptr, size_t max_bytes);
+unsigned nx789j_probe_fdt_buf(const void *fdt_ptr, size_t max_bytes);
+unsigned nx789j_probe_bootconfig_buf(const uint8_t *buf, size_t total);
 
 static DUALBOOT_HANDOFF make_valid_handoff(void) {
   DUALBOOT_HANDOFF h;
@@ -265,13 +267,120 @@ static void test_overlap_copy_boundaries(void) {
   printf("[PASS] overlap-safe copy boundaries (7 layouts x 8 sizes)\n");
 }
 
+static void wr_be32_v9(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static void wr_le32_v9(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+static size_t build_fdt_with_bootargs(uint8_t *buf, size_t cap, const char *bootargs) {
+  memset(buf, 0, cap);
+  const char *strtab = "bootargs";
+  uint32_t str_len = (uint32_t)strlen(strtab) + 1U;
+  uint32_t ba_len  = (uint32_t)strlen(bootargs) + 1U;
+  uint32_t ba_pad  = (4U - (ba_len & 3U)) & 3U;
+
+  uint32_t off_struct = 64U;
+  uint32_t p = off_struct;
+  wr_be32_v9(buf + p, 1U); p += 4U; /* FDT_BEGIN_NODE "" */
+  wr_be32_v9(buf + p, 0U); p += 4U;
+  wr_be32_v9(buf + p, 1U); p += 4U; /* FDT_BEGIN_NODE "chosen" */
+  memcpy(buf + p, "chosen\0", 7); p += 8U;
+  wr_be32_v9(buf + p, 3U); p += 4U; /* FDT_PROP */
+  wr_be32_v9(buf + p, ba_len); p += 4U;
+  wr_be32_v9(buf + p, 0U); p += 4U; /* nameoff = 0 ("bootargs") */
+  memcpy(buf + p, bootargs, ba_len); p += ba_len + ba_pad;
+  wr_be32_v9(buf + p, 2U); p += 4U; /* FDT_END_NODE chosen */
+  wr_be32_v9(buf + p, 2U); p += 4U; /* FDT_END_NODE root */
+  wr_be32_v9(buf + p, 9U); p += 4U; /* FDT_END */
+
+  uint32_t sz_struct = p - off_struct;
+  uint32_t off_strings = p;
+  memcpy(buf + off_strings, strtab, str_len);
+  uint32_t total = off_strings + str_len;
+  assert(total <= cap);
+
+  wr_be32_v9(buf + 0,  0xD00DFEEDU);
+  wr_be32_v9(buf + 4,  total);
+  wr_be32_v9(buf + 8,  off_struct);
+  wr_be32_v9(buf + 12, off_strings);
+  wr_be32_v9(buf + 16, 48U);
+  wr_be32_v9(buf + 20, 17U);
+  wr_be32_v9(buf + 24, 16U);
+  wr_be32_v9(buf + 32, str_len);
+  wr_be32_v9(buf + 36, sz_struct);
+  return total;
+}
+
+static size_t build_bootconfig_blob(uint8_t *buf, size_t cap, const char *text) {
+  size_t tlen = strlen(text);
+  assert(tlen + 24U <= cap);
+  memcpy(buf, text, tlen);
+  wr_le32_v9(buf + tlen, (uint32_t)tlen);
+  wr_le32_v9(buf + tlen + 4U, 0U);
+  memcpy(buf + tlen + 8U, "#BOOTCONFIG\n", 12U);
+  return tlen + 20U;
+}
+
 static void test_charger_probe_bounds(void) {
   uint8_t dummy[64];
   memset(dummy, 0, sizeof(dummy));
   assert(nx789j_is_charger_boot(NULL, 4096) == 0);
   assert(nx789j_is_charger_boot(dummy, 16) == 0);
   assert(nx789j_is_charger_boot(dummy, 64) == 0);
-  printf("[PASS] charger_probe NULL/range safety bounds\n");
+
+  /* Real FDT /chosen/bootargs parsing (offline charger, recovery, fastboot, normal override) */
+  uint8_t fdt[512];
+  size_t n;
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "console=ttynull androidboot.mode=charger");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 1U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.mode=charger androidboot.mode=normal");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 0U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.bootmode='recovery' foo=1");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 2U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.fastboot = \"1\"");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 2U);
+  /* Prefix boundary: fake key must NOT match */
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "xandroidboot.mode=charger androidboot.mode=chargers");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 0U);
+
+  /* Malformed FDT near tail (tests pointer-past-end UB guard in FDT_BEGIN_NODE padding) */
+  uint8_t trunc_fdt[80];
+  memset(trunc_fdt, 0, sizeof(trunc_fdt));
+  wr_be32_v9(trunc_fdt + 0,  0xD00DFEEDU);
+  wr_be32_v9(trunc_fdt + 4,  69U);
+  wr_be32_v9(trunc_fdt + 8,  64U);
+  wr_be32_v9(trunc_fdt + 12, 69U);
+  wr_be32_v9(trunc_fdt + 32, 0U);
+  wr_be32_v9(trunc_fdt + 36, 5U); /* FDT_BEGIN_NODE (4B) + NUL (1B), needs 3B pad past end! */
+  wr_be32_v9(trunc_fdt + 64, 1U);
+  trunc_fdt[68] = 0U;
+  assert(nx789j_probe_fdt_buf(trunc_fdt, sizeof(trunc_fdt)) == 0U);
+
+  /* Real #BOOTCONFIG trailer parsing (GKI v4 Recovery vs normal boot vs charger) */
+  uint8_t bc[512];
+  size_t bn;
+  bn = build_bootconfig_blob(bc, sizeof(bc), "androidboot.slot_suffix = \"_b\"\n");
+  assert(nx789j_probe_bootconfig_buf(bc, bn) == 2U); /* missing force_normal_boot -> Recovery */
+  bn = build_bootconfig_blob(bc, sizeof(bc), "androidboot.slot_suffix = \"_b\"\nandroidboot.force_normal_boot = \"1\"\n");
+  assert(nx789j_probe_bootconfig_buf(bc, bn) == 0U); /* normal Android boot */
+  bn = build_bootconfig_blob(bc, sizeof(bc), "androidboot.mode = \"charger\"\nandroidboot.force_normal_boot = \"1\"\n");
+  assert(nx789j_probe_bootconfig_buf(bc, bn) == 1U); /* offline charger */
+  /* Corrupt huge size field in #BOOTCONFIG trailer -> clean 0 without OOB */
+  wr_le32_v9(bc + bn - 20U, 0xFFFF0000U);
+  assert(nx789j_probe_bootconfig_buf(bc, bn) == 0U);
+  assert(nx789j_probe_bootconfig_buf(NULL, 64U) == 0U);
+  assert(nx789j_probe_bootconfig_buf(bc, 12U) == 0U);
+
+  printf("[PASS] charger_probe FDT/bootargs/#BOOTCONFIG & UB tail bounds (12 cases)\n");
 }
 
 int main(void) {
@@ -322,9 +431,9 @@ def check_crlf_zero(repo_root: Path) -> None:
     targets = list((repo_root / "dualboot").rglob("*")) + [repo_root / "docs" / "dualboot.md"]
     bad = []
     for p in targets:
-        if not p.is_file():
+        if "__pycache__" in p.parts or not p.is_file():
             continue
-        if p.suffix in (".bin", ".img", ".fd", ".o", ".obj", ".elf"):
+        if p.suffix in (".bin", ".img", ".fd", ".o", ".obj", ".elf", ".pyc"):
             continue
         raw = p.read_bytes()
         if b"\r" in raw:
@@ -351,11 +460,15 @@ def audit_direct_handoff_asm(disasm: str) -> None:
         ("GICD_ICENABLERn",    r"str\s+w9,\s+\[x12,\s+#0x180\]"),
         ("GICD_ICPENDRn",      r"str\s+w9,\s+\[x12,\s+#0x280\]"),
         ("GICD_ICACTIVERn",    r"str\s+w9,\s+\[x12,\s+#0x380\]"),
+        ("Handoff 64B scrub",  r"stp\s+xzr,\s+xzr,\s+\[x28,\s+#0x30\]"),
         ("PoC civac call",     r"bl\s+.*l_civacrange"),
         ("SCTLR C=0",          r"(bic\s+x9,\s+x9,\s+#0x4|and\s+x9,\s+x9,\s+#0xfffffffffffffffb)"),
         ("LoC dc cisw",        r"dc\s+cisw,\s+x11"),
+        ("Level dsb sy",       r"dsb\s+sy"),
         ("SCTLR M=0",          r"(bic\s+x9,\s+x9,\s+#0x1\b|and\s+x9,\s+x9,\s+#0xfffffffffffffffe)"),
+        ("SCTLR A=0",          r"(bic\s+x9,\s+x9,\s+#0x2\b|and\s+x9,\s+x9,\s+#0xfffffffffffffffd)"),
         ("SCTLR I=0",          r"(bic\s+x9,\s+x9,\s+#0x1000\b|and\s+x9,\s+x9,\s+#0xffffffffffffefff)"),
+        ("SCTLR WXN=0",        r"(bic\s+x9,\s+x9,\s+#0x80000\b|and\s+x9,\s+x9,\s+#0xfffffffffff7ffff)"),
         ("TLBI VMALLE1",       r"tlbi\s+vmalle1"),
         ("IC IALLU",           r"ic\s+iallu"),
         ("Branch trampoline",  r"br\s+x25"),
@@ -463,7 +576,8 @@ def main() -> int:
         subprocess.run(
             [
                 clang, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined",
+                "-DDUALBOOT_HOST_TEST=1",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                 f"-I{repo / 'dualboot' / 'uefi' / 'BootManagerLib'}",
                 str(test_c),
                 str(repo / "dualboot" / "bootshim" / "charger_probe.c"),
@@ -472,6 +586,23 @@ def main() -> int:
             check=True,
         )
         subprocess.run([str(test_bin)], check=True)
+        gcc = shutil.which("gcc")
+        if gcc:
+            gcc_bin = tmp / "host_test_gcc"
+            subprocess.run(
+                [
+                    gcc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-DDUALBOOT_HOST_TEST=1",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    f"-I{repo / 'dualboot' / 'uefi' / 'BootManagerLib'}",
+                    str(test_c),
+                    str(repo / "dualboot" / "bootshim" / "charger_probe.c"),
+                    "-o", str(gcc_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(gcc_bin)], check=True)
+            print("[PASS] gcc dual-compiler strict ASan+UBSan v9 host + charger_probe tests")
 
         # 2. Cross-compile & audit DirectAndroidHandoff.S
         handoff_o = tmp / "DirectAndroidHandoff.o"

@@ -26,14 +26,18 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
+import importlib.util
 import json
 import re
+import shlex
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 HOST_TEST_V10_C = r"""
 #define DUALBOOT_HOST_TEST 1
@@ -171,7 +175,25 @@ static void test_memory_map_validation(void) {
                                     dst, imgsz, src, cpy, fdt, fdtsz, ird_s, ird_e,
                                     tramp, self_pa, live_sp, NULL, &err));
 
-  printf("[PASS] strict UEFI MemoryMap verification (9 positive/negative cases)\n");
+  /* Wave 21: descending call stack below LiveSp colliding with Trampoline 0xA75FE000 */
+  assert(!DualBootValidateMemoryMap((const uint8_t *)descs, sizeof(descs), sizeof(descs[0]),
+                                    dst, imgsz, src, cpy, fdt, fdtsz, ird_s, ird_e,
+                                    tramp, self_pa, 0xA75FF800ULL, NULL, &err));
+
+  /* Wave 21: LiveSp colliding with FDT */
+  assert(!DualBootValidateMemoryMap((const uint8_t *)descs, sizeof(descs), sizeof(descs[0]),
+                                    dst, imgsz, src, cpy, fdt, fdtsz, ird_s, ird_e,
+                                    tramp, self_pa, fdt + 0x1000ULL, NULL, &err));
+
+  /* Wave 21: DUALBOOT_HANDOFF_PA (0xA75FF800) uncovered hole must be rejected */
+  DUALBOOT_MEM_DESC hf_hole[8];
+  memcpy(hf_hole, descs, sizeof(descs));
+  hf_hole[2].NumberOfPages = 0x1FFULL; /* ends at 0xA75FF000, covers Trampoline 0xA75FE000 but NOT Handoff 0xA75FF800 */
+  assert(!DualBootValidateMemoryMap((const uint8_t *)hf_hole, sizeof(hf_hole), sizeof(hf_hole[0]),
+                                    dst, imgsz, src, cpy, fdt, fdtsz, ird_s, ird_e,
+                                    tramp, self_pa, live_sp, NULL, &err));
+
+  printf("[PASS] strict UEFI MemoryMap verification (12 positive/negative cases)\n");
 }
 
 static void build_valid_fdt(uint8_t *buf, uint32_t total) {
@@ -469,6 +491,40 @@ static void test_input_debounce_and_safe_recovery(void) {
   assert(!DualBootTouchActionAllow(&g, true, 2400000ULL));
   assert(DualBootTouchActionAllow(&g, true, 2500000ULL));
 
+  /* Wave 21: post-selection / post-nav Power/Enter accidental-press guard (180ms) */
+  DualBootInputMarkSelection(&g, 2600000ULL);
+  assert(!DualBootKeyDebounceAllow(&g, 0U, true, 2700000ULL)); /* 100ms after selection change -> blocked */
+  assert(DualBootKeyDebounceAllow(&g, 0U, true, 2800000ULL));  /* 200ms after selection change -> allowed */
+  assert(DualBootKeyDebounceAllow(&g, 2U, false, 3100000ULL)); /* Vol- nav */
+  assert(!DualBootKeyDebounceAllow(&g, 0U, true, 3200000ULL)); /* 100ms after nav -> Power confirm blocked */
+  assert(DualBootKeyDebounceAllow(&g, 0U, true, 3300000ULL));  /* 200ms after nav -> Power confirm allowed */
+
+  /* Wave 21: post-ESC chord release ghost-key mask (160ms) & non-monotonic clock defense */
+  assert(DualBootKeyDebounceAllow(&g, 0x17U, false, 4000000ULL)); /* ESC chord accepted */
+  assert(!DualBootKeyDebounceAllow(&g, 1U, false, 4080000ULL));   /* 80ms ghost Vol+ blocked */
+  assert(!DualBootKeyDebounceAllow(&g, 2U, false, 4120000ULL));   /* 120ms ghost Vol- blocked */
+  assert(!DualBootKeyDebounceAllow(&g, 0U, true, 4120000ULL));    /* 120ms accidental Power blocked */
+  assert(DualBootKeyDebounceAllow(&g, 1U, false, 4200000ULL));    /* 200ms later -> nav restored */
+  assert(!DualBootKeyDebounceAllow(&g, 0U, true, 1000000ULL));    /* clock regression -> blocked & re-anchored */
+
+  /* Wave 21: boot-entry volume hold glitch filter & dual-key mutual cancel */
+  DUALBOOT_BOOT_HOLD_STATE bh;
+  memset(&bh, 0, sizeof(bh));
+  assert(DualBootBootHoldStep(&bh, false, false) == DB_BOOT_HOLD_IDLE);
+  /* Single-sample EMI glitch -> debouncing, then immediately returns to IDLE */
+  assert(DualBootBootHoldStep(&bh, true, false) == DB_BOOT_HOLD_DEBOUNCING);
+  assert(DualBootBootHoldStep(&bh, false, false) == DB_BOOT_HOLD_IDLE);
+  /* Two consecutive Vol- samples -> arm Recovery, then simultaneous Vol+ cancels cleanly */
+  assert(DualBootBootHoldStep(&bh, true, false) == DB_BOOT_HOLD_DEBOUNCING);
+  assert(DualBootBootHoldStep(&bh, true, false) == DB_BOOT_HOLD_ACTIVE_RECOVERY);
+  assert(DualBootBootHoldStep(&bh, true, false) == DB_BOOT_HOLD_ACTIVE_RECOVERY);
+  assert(DualBootBootHoldStep(&bh, true, true)  == DB_BOOT_HOLD_CANCELLED);
+  assert(DualBootBootHoldStep(&bh, false, false) == DB_BOOT_HOLD_IDLE);
+  /* Two consecutive Vol+ samples -> arm Safe Warm Android, then release cancels */
+  assert(DualBootBootHoldStep(&bh, false, true) == DB_BOOT_HOLD_DEBOUNCING);
+  assert(DualBootBootHoldStep(&bh, false, true) == DB_BOOT_HOLD_ACTIVE_WARM);
+  assert(DualBootBootHoldStep(&bh, false, false) == DB_BOOT_HOLD_CANCELLED);
+
   /* Double-ESC Safe Recovery state machine (3s window) */
   DUALBOOT_SAFE_REC_STATE sr;
   memset(&sr, 0, sizeof(sr));
@@ -483,7 +539,7 @@ static void test_input_debounce_and_safe_recovery(void) {
   assert(!sr.Armed);
   assert(DualBootSafeRecoveryOnEsc(&sr, 9600000ULL) == 1U);
 
-  printf("[PASS] unified key/touch debounce & double-ESC safe recovery state machine\n");
+  printf("[PASS] unified key/touch debounce, post-nav/post-ESC guards, boot-hold glitch filter & double-ESC safe recovery\n");
 }
 
 static void build_dbgc_ring(uint8_t *ring, uint32_t ring_bytes, const char *payload, uint32_t offset_start) {
@@ -878,17 +934,146 @@ static void test_live_preflight_evaluator_ro(void) {
   assert(strstr(det.Lines[6], "LUN4 GPT unavailable") != NULL);
   assert(strstr(det.Lines[8], "vendor_boot_a LBA unavailable") != NULL);
 
-  /* 7. [DualBoot-Preflight] self-echo immunity in RAMOOPS analyzer */
+  /* 7. [DualBoot-Preflight] & [DualBoot-WDT] self-echo immunity + Pass A/B highlight index parity */
   const char *pf_clean =
     "[DB_SHIM] act=U\n"
     "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1 Direct Android precheck failed\n"
+    "[DualBoot-WDT] reason=precheck:bad_magic banks=0x3 verify=16/16 wait_ms=200 stall_ms=700 set=0x0 ctl=0x0 pet=0x0 mode=wdt\n"
     "[DB_SHIM] act=U\n";
   DUALBOOT_DIAG_SUMMARY d_chk;
   memset(&d_chk, 0, sizeof(d_chk));
   DualBootAnalyzeLinearLogRo((const uint8_t *)pf_clean, (uint32_t)strlen(pf_clean), &d_chk);
   assert(!d_chk.HasPanic && !d_chk.HasBootError);
 
-  printf("[PASS] zero-write live Direct-Android Handoff & Slot-A Preflight evaluator (6+1 suites)\n");
+  /* Ensure Pass A & Pass B filter identically so HighlightIdx never drifts by 1 when Preflight/WDT precede panic */
+  const char *pf_align =
+    "[DB_SHIM] act=U\n"
+    "line-a\n"
+    "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+    "[DualBoot-WDT] reason=user-safe-warm banks=0x3 verify=16/16 wait_ms=200 stall_ms=700 set=0x0 ctl=0x0 pet=0x0 mode=wdt\n"
+    "== PANIC: aligned anchor ==\n"
+    "line-b\n"
+    "[DB_SHIM] act=U\n";
+  DUALBOOT_DIAG_SUMMARY d_al;
+  DUALBOOT_LOG_VIEW lv_al;
+  memset(&d_al, 0, sizeof(d_al));
+  DualBootAnalyzeLinearLogRo((const uint8_t *)pf_align, (uint32_t)strlen(pf_align), &d_al);
+  DualBootExtractLogViewRo((const uint8_t *)pf_align, (uint32_t)strlen(pf_align), &d_al, &lv_al);
+  assert(lv_al.Valid && lv_al.HighlightIdx >= 0 && (uint32_t)lv_al.HighlightIdx < lv_al.LineCount);
+  assert(strstr(lv_al.Lines[lv_al.HighlightIdx], "aligned anchor") != NULL);
+
+  /* 8. Wave 21 granular FailStage (MAGIC FAIL / OVERLAP FAIL / BOUNDS FAIL) & Slot B danger labels */
+  DUALBOOT_HANDOFF h_magic = h;
+  h_magic.Magic = 0x1122334455667788ULL;
+  h_magic.Checksum = DualBootHandoffChecksum(&h_magic);
+  assert(!DualBootEvaluatePreflightRo(&h_magic, fdt, sizeof(fdt), kern, &meta, &pf));
+  assert(strstr(pf.Line1, "MAGIC FAIL") != NULL);
+
+  DUALBOOT_HANDOFF h_ov = h;
+  h_ov.FdtPa = 0xA8100000ULL; /* overlaps kernel dst 0xA8000000..+0x22D0000 */
+  h_ov.Checksum = DualBootHandoffChecksum(&h_ov);
+  assert(!DualBootEvaluatePreflightRo(&h_ov, fdt, sizeof(fdt), kern, &meta, &pf));
+  assert(strstr(pf.Line1, "OVERLAP FAIL") != NULL);
+
+  DUALBOOT_HANDOFF h_bnd = h;
+  h_bnd.ShimHeadPa = 0xB7000000ULL; /* src exceeds Kernel Reserv window */
+  h_bnd.Checksum = DualBootHandoffChecksum(&h_bnd);
+  assert(!DualBootEvaluatePreflightRo(&h_bnd, fdt, sizeof(fdt), kern, &meta, &pf));
+  assert(strstr(pf.Line1, "BOUNDS FAIL") != NULL);
+
+  DUALBOOT_GPT_SLOT_META meta_unsafe_b = meta;
+  meta_unsafe_b.SlotB.Successful = false;
+  assert(DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern, &meta_unsafe_b, &pf));
+  assert(!pf.SlotBSafe && strstr(pf.Line2, "Slot B: UNSAFE(!OK)") != NULL);
+  DualBootFormatPreflightDetailRo(&h, &pf, &meta_unsafe_b, &det);
+  assert(strstr(det.Lines[7], "UNSAFE(!OK)") != NULL && det.LineTone[7] == DB_PF_TONE_FAIL);
+
+  meta_unsafe_b.SlotB.Unbootable = true;
+  assert(DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern, &meta_unsafe_b, &pf));
+  assert(!pf.SlotBSafe && strstr(pf.Line2, "Slot B: UNBOOT") != NULL);
+
+  printf("[PASS] zero-write live Direct-Android Handoff & Slot-A Preflight evaluator (8 suites)\n");
+}
+
+static void test_wdt_cookie_hamming_and_sha256_ro(void) {
+  /* 1. Cookie Hamming-distance tolerance fault injection (matches BootShim.Dualboot.S _CountCookie) */
+  uint8_t bank[256];
+  uint8_t bank_ref[256];
+  for (uint32_t i = 0U; i < DUALBOOT_COOKIE_SLOTS; i++) {
+    wr_le64(bank + i * 16U + 0U, DUALBOOT_COOKIE_MAGIC_LO);
+    wr_le64(bank + i * 16U + 8U, DUALBOOT_COOKIE_MAGIC_HI);
+  }
+  memcpy(bank_ref, bank, sizeof(bank));
+  uint32_t max_h = 99U;
+  assert(DualBootCountCookieMatchesRo(bank, &max_h) == 16U && max_h == 0U);
+  assert(memcmp(bank, bank_ref, sizeof(bank)) == 0);
+
+  /* Flip exact 24 bits across Lo/Hi in slot 0 -> MUST still match (<= 24 threshold) */
+  bank[0] ^= 0xFFU; /* 8 bits */
+  bank[1] ^= 0xFFU; /* +8 = 16 bits */
+  bank[8] ^= 0xFFU; /* +8 = 24 bits */
+  assert(DualBootCountCookieMatchesRo(bank, &max_h) == 16U && max_h == 24U);
+
+  /* Flip 25th bit in slot 0 -> MUST reject slot 0 (15/16) */
+  bank[9] ^= 0x01U;
+  assert(DualBootCountCookieMatchesRo(bank, &max_h) == 15U && max_h == 0U);
+
+  /* Wipe 8 slots (8/16 remain -> >= 8 threshold), then wipe 9th (7/16 -> < 8 threshold) */
+  memset(bank, 0, 8U * 16U);
+  assert(DualBootCountCookieMatchesRo(bank, NULL) == 8U);
+  memset(bank + 8U * 16U, 0xFF, 16U);
+  assert(DualBootCountCookieMatchesRo(bank, NULL) == 7U);
+  memset(bank, 0, sizeof(bank));
+  assert(DualBootCountCookieMatchesRo(bank, NULL) == 0U);
+  assert(DualBootCountCookieMatchesRo(NULL, NULL) == 0U);
+
+  /* 2. Structured VIRT_WDT fallback telemetry formatting & reason sanitization */
+  DUALBOOT_WDT_TELEMETRY wt;
+  DualBootFormatWdtTelemetry("user-safe-warm", 0x3U, 16U, 16U, 200ULL, 0ULL, 0ULL, 0ULL, false, &wt);
+  assert(wt.WdtArmed && !wt.EscalatedPsci && wt.StallUs == 700000ULL);
+  assert(strstr(wt.SerialLine, "[DualBoot-WDT] reason=user-safe-warm banks=0x3 verify=16/16 wait_ms=200 stall_ms=700 set=0x0 ctl=0x0 pet=0x0 mode=wdt") != NULL);
+
+  /* WDT timeout escalation & malicious reason injection sanitization */
+  DualBootFormatWdtTelemetry("precheck:bad magic\n== PANIC: fake ==", 0x1U, 16U, 0U, 1000ULL, 0ULL, 0ULL, 0ULL, true, &wt);
+  assert(wt.WdtArmed && wt.EscalatedPsci && wt.StallUs == 1500000ULL);
+  assert(strchr(wt.SerialLine, '\n') == NULL && strchr(wt.SerialLine, '"') == NULL);
+  assert(strstr(wt.SerialLine, "banks=0x1 verify=16/0 wait_ms=1000 stall_ms=1500") != NULL);
+  assert(strstr(wt.SerialLine, "mode=psci") != NULL);
+
+  /* WDT SMC failure automatically switches mode=psci */
+  DualBootFormatWdtTelemetry(NULL, 0x3U, 16U, 16U, 1000ULL, 0xFFFFFFFFFFFFFFFFULL, 0ULL, 0ULL, false, &wt);
+  assert(!wt.WdtArmed && wt.EscalatedPsci && strcmp(wt.Reason, "unspecified") == 0);
+  assert(strstr(wt.SerialLine, "mode=psci") != NULL);
+
+  /* 3. Pure-integer FIPS 180-4 SHA-256 NIST vectors & 55/56/64/128-byte boundaries */
+  uint8_t dig[32];
+  char hex[65];
+
+  DualBootSha256Ro((const uint8_t *)"", 0ULL, dig);
+  DualBootFormatHexBytesLower(dig, 32U, hex, sizeof(hex));
+  assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+
+  DualBootSha256Ro(NULL, 0ULL, dig);
+  DualBootFormatHexBytesLower(dig, 32U, hex, sizeof(hex));
+  assert(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+
+  DualBootSha256Ro((const uint8_t *)"abc", 3ULL, dig);
+  DualBootFormatHexBytesLower(dig, 32U, hex, sizeof(hex));
+  assert(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+  /* Exact 56-byte NIST boundary (triggers two-block padding) */
+  const char *nist56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+  DualBootSha256Ro((const uint8_t *)nist56, 56ULL, dig);
+  DualBootFormatHexBytesLower(dig, 32U, hex, sizeof(hex));
+  assert(strcmp(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+
+  /* Exact 55-byte (single-block) and 64-byte (full block + empty length block) stability checks */
+  uint8_t b64[64];
+  memset(b64, 0x41, sizeof(b64));
+  DualBootSha256Ro(b64, 55ULL, dig);
+  DualBootSha256Ro(b64, 64ULL, dig);
+
+  printf("[PASS] cookie Hamming fault-injection, VIRT_WDT structured telemetry & FIPS 180-4 SHA-256 RO vectors\n");
 }
 
 static void test_memmap_summary_and_page2_detail_ro(void) {
@@ -1317,6 +1502,33 @@ static void test_fuzz_100k_parsers_ro(void) {
       DualBootFormatHwAuditDetailRo(&fhw, &fdet);
       assert(fdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
       assert(memcmp(&fhw, &fhw_ref, sizeof(fhw)) == 0);
+
+      /* Wave 21: fuzz Cookie Hamming matcher, WDT telemetry sanitizer & FIPS 180-4 SHA-256 */
+      uint8_t cbank[256];
+      uint8_t cbank_ref[256];
+      fuzz_fill_bytes(&rng, cbank, sizeof(cbank));
+      memcpy(cbank_ref, cbank, sizeof(cbank));
+      uint32_t cm = DualBootCountCookieMatchesRo(cbank, NULL);
+      assert(cm <= DUALBOOT_COOKIE_SLOTS);
+      assert(memcmp(cbank, cbank_ref, sizeof(cbank)) == 0);
+
+      char rbuf[40];
+      uint32_t rlen = (uint32_t)(fuzz_xorshift64(&rng) % (sizeof(rbuf) - 1U));
+      fuzz_fill_bytes(&rng, (uint8_t *)rbuf, rlen);
+      rbuf[rlen] = '\0';
+      DUALBOOT_WDT_TELEMETRY fwt;
+      DualBootFormatWdtTelemetry(rbuf, (uint32_t)(kstep & 3U), cm, 16U - cm,
+                                 ((kstep & 1U) == 0U) ? 200ULL : 1000ULL,
+                                 (kstep % 7U == 0U) ? 1ULL : 0ULL, 0ULL, 0ULL,
+                                 ((kstep % 5U) == 0U), &fwt);
+      assert(strstr(fwt.SerialLine, "[DualBoot-WDT]") != NULL);
+      assert(strchr(fwt.SerialLine, '\n') == NULL && strchr(fwt.SerialLine, '\r') == NULL);
+
+      uint8_t sdig[32];
+      DualBootSha256Ro(txt, tlen, sdig);
+      char shex[17];
+      DualBootFormatHexBytesLower(sdig, 8U, shex, sizeof(shex));
+      assert(strlen(shex) == 16U);
     }
   }
 
@@ -1393,6 +1605,16 @@ static void *conc_ro_worker(void *arg) {
     DualBootFormatHwAuditDetailRo(c->hw, &hdet);
     assert(hdet.DirectReady && hdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
     assert(strstr(hdet.Lines[9], "DualBoot-v10-W14") != NULL);
+
+    /* Wave 21: concurrent zero-write SHA-256 + Cookie Hamming + WDT formatter under TSan */
+    uint8_t dig[32];
+    char hex16[20];
+    DualBootSha256Ro((const uint8_t *)c->h, sizeof(DUALBOOT_HANDOFF), dig);
+    DualBootFormatHexBytesLower(dig, 8U, hex16, sizeof(hex16));
+    assert(strlen(hex16) == 16U);
+    DUALBOOT_WDT_TELEMETRY wt;
+    DualBootFormatWdtTelemetry("conc-ro", 0x3U, 16U, 16U, 200ULL, 0ULL, 0ULL, 0ULL, false, &wt);
+    assert(wt.WdtArmed && strstr(wt.SerialLine, "[DualBoot-WDT]") != NULL);
     c->passed++;
   }
   return NULL;
@@ -1622,6 +1844,30 @@ static void emit_c_to_python_e2e_artifacts(const char *out_dir) {
     "Starting HakiOS loader.efi\n",
     diag_clean.SerialLine);
   fclose(fp);
+
+  /* 4. Wave 21 Real C -> Python WDT fallback telemetry + FIPS 180-4 SHA-256 cross-check */
+  DUALBOOT_WDT_TELEMETRY wdt_e2e;
+  DualBootFormatWdtTelemetry("user-safe-warm", 0x3U, 16U, 16U, 200ULL, 0ULL, 0ULL, 0ULL, false, &wdt_e2e);
+  snprintf(path, sizeof(path), "%s/c_e2e_wdt_fallback.log", out_dir);
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  fprintf(fp,
+    "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=88%%(4150mV) chg=2 direct=1\n"
+    "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+    "%s\n"
+    "[DualBoot-v10] Android warm-reboot fallback (reason=user-safe-warm): arming dual 16-copy cookies @ 0xa75ff000 & 0xa7fff000 (banks=0x3)\n"
+    "%s\n",
+    diag_clean.SerialLine, wdt_e2e.SerialLine);
+  fclose(fp);
+
+  uint8_t h_dig[32];
+  char h_hex[65];
+  DualBootSha256Ro((const uint8_t *)&h, sizeof(h), h_dig);
+  DualBootFormatHexBytesLower(h_dig, 32U, h_hex, sizeof(h_hex));
+  snprintf(path, sizeof(path), "%s/c_e2e_handoff_sha256.txt", out_dir);
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  fprintf(fp, "%s\n", h_hex);
+  fclose(fp);
 }
 
 int main(int argc, char **argv) {
@@ -1642,6 +1888,7 @@ int main(int argc, char **argv) {
   test_ramoops_zero_write_diag_and_badge();
   test_ramoops_36line_paged_log_view_ro();
   test_live_preflight_evaluator_ro();
+  test_wdt_cookie_hamming_and_sha256_ro();
   test_memmap_summary_and_page2_detail_ro();
   test_hw_audit_page3_detail_ro();
   if (!tsan_only) {
@@ -1697,6 +1944,13 @@ def check_static_safety(repo_root: Path) -> None:
         # Zero-write RAMOOPS guard: never copy/zero into DUALBOOT_RAMOOPS_PA or write non-const
         if re.search(r"(CopyMem|ZeroMem|SetMem)\s*\(\s*\([^)]*\)\s*DUALBOOT_RAMOOPS_PA", txt):
             raise SystemExit(f"[FAIL] Forbidden write to DUALBOOT_RAMOOPS_PA in {cfile.name}")
+    deploy_py = repo_root / "dualboot" / "scripts" / "deploy_dualboot.py"
+    if deploy_py.is_file():
+        dtxt = deploy_py.read_text(encoding="utf-8")
+        if ("/dev/block/" + "sdf") in dtxt:
+            raise SystemExit("[FAIL] Forbidden LUN 5 device path literal in deploy_dualboot.py")
+        if "of=/dev/block/by-name/vendor_boot_b" in dtxt:
+            raise SystemExit("[FAIL] Forbidden vendor_boot_b dd target in deploy_dualboot.py")
     print("[PASS] Static safety gate: CRLF=0, zero 0x1ee/s7i, zero UFS writes, zero LUN 5, zero RAMOOPS writes")
 
 
@@ -2973,6 +3227,297 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
     print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/trend-dir/bundle.v1/bds-efi/v58-wave6..9-COM6/W34-5of5 tests (38 suites)")
 
 
+def _load_py_module(path: Path, name: str):
+    prev_dwb = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(name, str(path))
+        assert spec is not None and spec.loader is not None, f"Cannot load module {path}"
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = prev_dwb
+
+
+def test_wave21_deploy_edl_build_guards(repo: Path) -> None:
+    """Host safety-gate & fault-injection tests for deploy_dualboot.py, edl_restore_boot.py & build_dualboot_boot_img.py."""
+    deploy_mod = _load_py_module(repo / "dualboot" / "scripts" / "deploy_dualboot.py", "deploy_dualboot_w21")
+    edl_mod = _load_py_module(repo / "dualboot" / "scripts" / "edl_restore_boot.py", "edl_restore_boot_w21")
+    build_mod = _load_py_module(repo / "dualboot" / "scripts" / "build_dualboot_boot_img.py", "build_dualboot_w21")
+    verify_mod = _load_py_module(repo / "dualboot" / "scripts" / "verify_v10_slot_a.py", "verify_v10_w21")
+
+    def expect_exit(fn, *a, **kw) -> str:
+        try:
+            fn(*a, **kw)
+        except SystemExit as exc:
+            return str(exc)
+        raise AssertionError(f"Expected SystemExit from {fn.__name__}({a}, {kw})")
+
+    # 1. deploy_dualboot.py Gate 1: static mode <-> partition policy
+    deploy_mod.assert_mode_partition_policy("slot-a", "boot_a", False)
+    deploy_mod.assert_mode_partition_policy("boot-b", "boot_b", True)
+    deploy_mod.assert_mode_partition_policy("restore-boot-b", "boot_b", False)
+    assert "SAFETY BLOCK" in expect_exit(deploy_mod.assert_mode_partition_policy, "slot-a", "boot_b", False)
+    assert "SAFETY BLOCK" in expect_exit(deploy_mod.assert_mode_partition_policy, "slot-a", "vendor_boot_b", False)
+    assert "SAFETY BLOCK" in expect_exit(deploy_mod.assert_mode_partition_policy, "slot-a", "boot_a", True)
+    assert "SAFETY BLOCK" in expect_exit(deploy_mod.assert_mode_partition_policy, "boot-b", "vendor_boot_b", True)
+    assert "SAFETY BLOCK" in expect_exit(deploy_mod.assert_mode_partition_policy, "slot-a", "modem_a", False)
+    assert "--confirm-boot-b" in expect_exit(deploy_mod.assert_mode_partition_policy, "boot-b", "boot_b", False)
+
+    # 2. deploy_dualboot.py Gate 2: resolved LUN 4 sde<N> allowlist & Slot B anti-alias
+    deploy_mod.assert_lun4_block_target("slot-a", "boot_a", "/dev/block/sde12", "/dev/block/sde13", "/dev/block/sde14")
+    lun5_dev = "/dev/block/" + "sdf1"
+    assert "SAFETY BLOCK" in expect_exit(
+        deploy_mod.assert_lun4_block_target, "slot-a", "boot_a", lun5_dev, "/dev/block/sde13", "/dev/block/sde14"
+    )
+    assert "SAFETY BLOCK" in expect_exit(
+        deploy_mod.assert_lun4_block_target, "slot-a", "boot_a", "/dev/block/sde", "/dev/block/sde13", "/dev/block/sde14"
+    )
+    assert "SAFETY BLOCK" in expect_exit(
+        deploy_mod.assert_lun4_block_target, "slot-a", "boot_a", "/dev/block/sda5", "/dev/block/sde13", "/dev/block/sde14"
+    )
+    assert "aliases boot_b" in expect_exit(
+        deploy_mod.assert_lun4_block_target, "slot-a", "boot_a", "/dev/block/sde13", "/dev/block/sde13", "/dev/block/sde14"
+    )
+    assert "aliases vendor_boot_b" in expect_exit(
+        deploy_mod.assert_lun4_block_target, "boot-b", "boot_b", "/dev/block/sde14", "/dev/block/sde13", "/dev/block/sde14"
+    )
+
+    # 3. deploy_dualboot.py Gate 3: pre-dispatch dd command audit
+    deploy_mod.assert_dd_write_command_safe(
+        "dd if=/data/local/tmp/x.img of=/dev/block/by-name/boot_a bs=1048576 conv=notrunc,fsync status=none",
+        "slot-a",
+        "boot_a",
+    )
+    assert "SAFETY BLOCK" in expect_exit(
+        deploy_mod.assert_dd_write_command_safe,
+        "dd if=/data/local/tmp/x.img of=/dev/block/by-name/boot_b bs=1048576",
+        "slot-a",
+        "boot_a",
+    )
+    assert "SAFETY BLOCK" in expect_exit(
+        deploy_mod.assert_dd_write_command_safe,
+        "dd if=/data/local/tmp/x.img of=/dev/block/by-name/vendor_boot_b bs=1048576",
+        "boot-b",
+        "boot_b",
+    )
+
+    # 4. Offline --dry-run + sidecar .sha256 + mock ADB fault injection (ZERO real hardware access)
+    with tempfile.TemporaryDirectory(prefix="dbv10-w21-deploy-") as td:
+        tmp = Path(td)
+        backup_dir = tmp / "backup"
+        backup_dir.mkdir()
+        boot_b_bytes = b"ANDROID!" + b"\x00" * (16384 - 8)
+        boot_b_img = backup_dir / "boot_b.img"
+        boot_b_img.write_bytes(boot_b_bytes)
+        boot_b_sha = hashlib.sha256(boot_b_bytes).hexdigest()
+        vboot_b_sha = hashlib.sha256(b"VNDRBOOT_STOCK_B").hexdigest()
+        (backup_dir / "sha256sums.json").write_text(
+            json.dumps(
+                {
+                    "partitions": {
+                        "boot_b": {"sha256": boot_b_sha},
+                        "vendor_boot_b": {"sha256": vboot_b_sha},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        cand_bytes = b"ANDROID!" + b"\x5A" * (16384 - 8)
+        cand_img = tmp / "dualboot_boot.img"
+        cand_img.write_bytes(cand_bytes)
+        cand_sha = hashlib.sha256(cand_bytes).hexdigest()
+        cand_sidecar = tmp / "dualboot_boot.img.sha256"
+        cand_sidecar.write_text(f"{cand_sha}  dualboot_boot.img\n", encoding="utf-8")
+
+        # 4a. Clean --dry-run succeeds
+        rc = deploy_mod.main(
+            [
+                "--mode", "slot-a",
+                "--image", str(cand_img),
+                "--expected-sha256", cand_sha,
+                "--backup-dir", str(backup_dir),
+                "--dry-run",
+            ]
+        )
+        assert rc == 0
+
+        # 4b. Sidecar .sha256 tamper MUST fail
+        cand_sidecar.write_text(f"{'0' * 64}  dualboot_boot.img\n", encoding="utf-8")
+        assert "sidecar" in expect_exit(
+            deploy_mod.main,
+            ["--mode", "slot-a", "--image", str(cand_img), "--backup-dir", str(backup_dir), "--dry-run"],
+        )
+        cand_sidecar.write_text(f"{cand_sha}  dualboot_boot.img\n", encoding="utf-8")
+
+        # 4c. Bad magic image MUST fail
+        bad_img = tmp / "bad.img"
+        bad_img.write_bytes(b"NOTBOOT!" + b"\x00" * 8192)
+        assert "bad magic" in expect_exit(
+            deploy_mod.main,
+            ["--mode", "slot-a", "--image", str(bad_img), "--backup-dir", str(backup_dir), "--dry-run"],
+        )
+
+        # 4d. Mocked ADB end-to-end --mode slot-a happy path + 4 critical fault injections
+        total_lba = 200000
+        attr_a_fresh = (1 << 50) | (7 << 51) | (3 << 48)
+        attr_b_ok = (1 << 54) | (7 << 51) | (2 << 48)
+        pri_raw, bak_34 = verify_mod._build_synthetic_lun4_gpt(attr_a_fresh, attr_b_ok, total_lba=total_lba)
+        bak_33 = bak_34[4096:]  # deploy_dualboot reads skip=total_lba-33 count=33
+
+        def run_mock_slot_a(
+            *,
+            boot_a_real: str = "/dev/block/sde12",
+            corrupt_post_boot_b: bool = False,
+            corrupt_readback: bool = False,
+            unsafe_boot_b_gpt: bool = False,
+        ) -> int:
+            state = {
+                "boot_a_sha": hashlib.sha256(b"OLD_BOOT_A").hexdigest(),
+                "dd_writes": [],
+                "pri": bytearray(pri_raw),
+                "bak": bytearray(bak_33),
+                "pushed_sec": {},
+                "slot_b_reads": 0,
+            }
+            if unsafe_boot_b_gpt:
+                bad_p, bad_b34 = verify_mod._build_synthetic_lun4_gpt(attr_a_fresh, (7 << 51) | (2 << 48), total_lba=total_lba)
+                state["pri"] = bytearray(bad_p)
+                state["bak"] = bytearray(bad_b34[4096:])
+
+            def fake_adb(serial: str, *adb_args: str, timeout: int = 180):
+                if adb_args[:2] == ("shell", "getprop"):
+                    prop = adb_args[2]
+                    val = {"ro.product.model": "NX789J", "ro.boot.slot_suffix": "_b", "sys.boot_completed": "1"}[prop]
+                    return subprocess.CompletedProcess([], 0, stdout=(val + "\n").encode(), stderr=b"")
+                if adb_args[0] == "push":
+                    local_p, remote_p = Path(adb_args[1]), adb_args[2]
+                    state["pushed_sec"][remote_p] = local_p.read_bytes()
+                    return subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+                if adb_args[0] == "shell" and adb_args[1].startswith("su -c "):
+                    cmd = shlex.split(adb_args[1])[2]
+                    if cmd == "id -u":
+                        out = "0"
+                    elif cmd == "sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b":
+                        state["slot_b_reads"] += 1
+                        b_sha = ("f" * 64) if (corrupt_post_boot_b and state["slot_b_reads"] >= 2) else boot_b_sha
+                        out = f"{b_sha}  /dev/block/by-name/boot_b\n{vboot_b_sha}  /dev/block/by-name/vendor_boot_b"
+                    elif cmd == "readlink -f /dev/block/by-name/boot_a":
+                        out = boot_a_real
+                    elif cmd == "readlink -f /dev/block/by-name/boot_b":
+                        out = "/dev/block/sde13"
+                    elif cmd == "readlink -f /dev/block/by-name/vendor_boot_b":
+                        out = "/dev/block/sde14"
+                    elif cmd == "blockdev --getsize64 /dev/block/by-name/boot_a":
+                        out = str(96 * 1024 * 1024)
+                    elif cmd == "blockdev --getsize64 /dev/block/sde":
+                        out = str(total_lba * 4096)
+                    elif cmd.startswith("dd if=/dev/block/by-name/boot_a "):
+                        out = f"{state['boot_a_sha']}  -"
+                    elif cmd.startswith("sha256sum /data/local/tmp/nx789j_boot_a_stage.img"):
+                        out = f"{cand_sha}  /data/local/tmp/nx789j_boot_a_stage.img"
+                    elif cmd.startswith("dd if=/data/local/tmp/nx789j_boot_a_stage.img "):
+                        state["dd_writes"].append(cmd)
+                        state["boot_a_sha"] = ("e" * 64) if corrupt_readback else cand_sha
+                        out = ""
+                    elif cmd.startswith("dd if=/data/local/tmp/sec_"):
+                        m_if = re.search(r"if=(\S+)", cmd)
+                        m_seek = re.search(r"seek=(\d+)", cmd)
+                        assert m_if and m_seek
+                        lba = int(m_seek.group(1))
+                        sec_bytes = state["pushed_sec"][m_if.group(1)]
+                        if lba < 34:
+                            state["pri"][lba * 4096 : (lba + 1) * 4096] = sec_bytes
+                        else:
+                            rel = lba - (total_lba - 33)
+                            state["bak"][rel * 4096 : (rel + 1) * 4096] = sec_bytes
+                        out = ""
+                    elif cmd.startswith("rm -f ") or cmd.startswith("service call "):
+                        out = "Result: Parcel(00000000 00000000)"
+                    else:
+                        raise AssertionError(f"Unexpected mocked su_text cmd: {cmd!r}")
+                    return subprocess.CompletedProcess([], 0, stdout=(out + "\n").encode(), stderr=b"")
+                if adb_args[0] == "exec-out" and adb_args[1].startswith("su -c "):
+                    cmd = shlex.split(adb_args[1])[2]
+                    if "count=34" in cmd:
+                        return subprocess.CompletedProcess([], 0, stdout=bytes(state["pri"]), stderr=b"")
+                    if "count=33" in cmd:
+                        return subprocess.CompletedProcess([], 0, stdout=bytes(state["bak"]), stderr=b"")
+                    raise AssertionError(f"Unexpected mocked su_bytes cmd: {cmd!r}")
+                raise AssertionError(f"Unexpected mocked adb call: {adb_args!r}")
+
+            with mock.patch.object(deploy_mod, "adb", side_effect=fake_adb):
+                return deploy_mod.main(
+                    [
+                        "--mode", "slot-a",
+                        "--image", str(cand_img),
+                        "--backup-dir", str(backup_dir),
+                        "--serial", "MOCK_NX789J",
+                        "--no-reboot",
+                    ]
+                )
+
+        # Happy path: full slot-a flash + GPT single-trial + post-flash Slot B immutability verification
+        assert run_mock_slot_a() == 0
+
+        # Fault A: symlink hijacked to LUN 5 -> hard SAFETY BLOCK before any dd write
+        assert "SAFETY BLOCK" in expect_exit(run_mock_slot_a, boot_a_real=lun5_dev)
+
+        # Fault B: symlink aliased to boot_b (/dev/block/sde13) -> hard SAFETY BLOCK
+        assert "aliases boot_b" in expect_exit(run_mock_slot_a, boot_a_real="/dev/block/sde13")
+
+        # Fault C: post-flash boot_b hash drift -> CRITICAL SAFETY VIOLATION
+        assert "CRITICAL SAFETY VIOLATION" in expect_exit(run_mock_slot_a, corrupt_post_boot_b=True)
+
+        # Fault D: boot_a readback SHA mismatch -> CRITICAL abort
+        assert "readback SHA mismatch" in expect_exit(run_mock_slot_a, corrupt_readback=True)
+
+        # Fault E: boot_b missing SUCCESSFUL bit in LUN 4 GPT -> SAFETY BLOCK before arming Slot A
+        assert "lacks SUCCESSFUL bit" in expect_exit(run_mock_slot_a, unsafe_boot_b_gpt=True)
+
+        # 5. edl_restore_boot.py safety gates (LUN 5 block, bad magic, malformed SHA-256)
+        fake_edl = tmp / "edl"
+        fake_edl.mkdir()
+        (fake_edl / "edl.py").write_text("print('stub')\n", encoding="utf-8")
+        fake_loader = tmp / "prog.elf"
+        fake_loader.write_bytes(b"\x7fELF" + b"\x00" * 60)
+
+        assert "SAFETY BLOCK" in expect_exit(
+            edl_mod.main,
+            ["--backup", str(boot_b_img), "--loader", str(fake_loader), "--edl-dir", str(fake_edl), "--lun", "5"],
+        )
+        assert "SAFETY BLOCK" in expect_exit(
+            edl_mod.main,
+            ["--backup", str(bad_img), "--loader", str(fake_loader), "--edl-dir", str(fake_edl), "--lun", "4"],
+        )
+        assert "Invalid --expected-sha256" in expect_exit(
+            edl_mod.main,
+            [
+                "--backup", str(boot_b_img), "--loader", str(fake_loader),
+                "--edl-dir", str(fake_edl), "--expected-sha256", "not-a-sha",
+            ],
+        )
+        assert "SAFETY BLOCK" in expect_exit(edl_mod.assert_edl_safety, "boot_b", 4, ["w", "boot_b", "x", "--lun=5"])
+        assert "SAFETY BLOCK" in expect_exit(edl_mod.assert_edl_safety, "vendor_boot_b", 4)
+
+        # 6. build_dualboot_boot_img.py ARM64 header guards (nonzero text_offset, big-endian flags, >256M span)
+        def make_boot_with_kern_hdr(text_off: int, img_sz: int, flags: int) -> bytes:
+            k = bytearray(65536)
+            struct.pack_into("<IIQQQ", k, 0x00, 0x91005A4D, 0x14000001, text_off, img_sz, flags)
+            k[0x38:0x3C] = b"ARM\x64"
+            kgz = gzip.compress(bytes(k), compresslevel=1, mtime=0)
+            hdr = struct.pack("<8s9I1536sI", b"ANDROID!", len(kgz), 0, 0, 1584, 0, 0, 0, 0, 4, b"", 0)
+            return hdr.ljust(4096, b"\x00") + kgz.ljust(((len(kgz) + 4095) // 4096) * 4096, b"\x00")
+
+        assert "text_offset" in expect_exit(build_mod.parse_android_boot, make_boot_with_kern_hdr(0x80000, 0x20000, 0x0A))
+        assert "big-endian" in expect_exit(build_mod.parse_android_boot, make_boot_with_kern_hdr(0, 0x20000, 0x0B))
+        assert "exceeds 256 MiB" in expect_exit(build_mod.parse_android_boot, make_boot_with_kern_hdr(0, 0x11000000, 0x0A))
+
+    print("[PASS] Wave 21 deploy_dualboot.py (3-gate LUN4/Slot-B fault injection) + edl_restore_boot.py + build_dualboot_boot_img.py safety suites")
+
+
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
     total_fp = 0
     checked = 0
@@ -3136,10 +3681,35 @@ def main() -> int:
         j_e2e_ios = json.loads(r_e2e_ios.stdout)
         assert j_e2e_ios["verdict"] == "PASS" and j_e2e_ios["log_audit"]["ios_lowdma_pass"] is True
         assert j_e2e_ios["log_audit"]["ios_start_loader"] is True
-        print("[PASS] Real C -> Python E2E contract bridge (handoff64 + direct-android + wrapped DBGC panic-badge + ios + 7/7 signed bundle)")
+
+        # Wave 21: verify Real C [DualBoot-WDT] telemetry & C FIPS 180-4 SHA-256 vs Python hashlib
+        r_e2e_wdt = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--serial-log", str(e2e_dir / "c_e2e_wdt_fallback.log"),
+                "--expect-outcome", "any",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j_e2e_wdt = json.loads(r_e2e_wdt.stdout)
+        assert j_e2e_wdt["verdict"] == "PASS" and j_e2e_wdt["log_audit"]["warm_fallback"] is True
+        wdt_recs = j_e2e_wdt["log_audit"]["wdt_telemetry"]
+        assert len(wdt_recs) == 1 and wdt_recs[0]["reason"] == "user-safe-warm"
+        assert wdt_recs[0]["banks_mask"] == 3 and wdt_recs[0]["verify_a"] == 16 and wdt_recs[0]["verify_b"] == 16
+        assert wdt_recs[0]["wait_ms"] == 200 and wdt_recs[0]["stall_ms"] == 700 and wdt_recs[0]["mode"] == "wdt"
+
+        c_sha = (e2e_dir / "c_e2e_handoff_sha256.txt").read_text(encoding="utf-8").strip()
+        py_sha = hashlib.sha256((e2e_dir / "c_e2e_handoff.bin").read_bytes()).hexdigest()
+        assert c_sha == py_sha, f"C SHA-256 ({c_sha}) != Python hashlib ({py_sha})"
+        print("[PASS] Real C -> Python E2E contract bridge (handoff64 + direct-android + wrapped DBGC panic-badge + ios + WDT telemetry + SHA-256 + 7/7 signed bundle)")
 
     # 2. Host unit tests for verify_v10_slot_a.py (offline image/DBGC/log/GPT/safety refusal)
     test_verify_v10_slot_a_script(repo)
+
+    # 2b. Wave 21: deploy_dualboot.py / edl_restore_boot.py / build_dualboot_boot_img.py safety & fault-injection suites
+    test_wave21_deploy_edl_build_guards(repo)
 
     # 3. Run v9 regression suite (covers BootShim, DirectAndroidHandoff, checksum avalanche, overlap copy)
     v9_cmd = ["python3", str(repo / "dualboot" / "tests" / "test_dualboot_v9_host.py"), "--repo-root", str(repo)]

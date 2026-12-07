@@ -208,6 +208,9 @@ _WriteHandoff:
 /* Copy PIC trampoline to SHIM_TRAMPOLINE_PA (0xA764A000) so we can safely relocate
  * stock Android GKI kernel from (x20 + 0x400000) to EXACT 0xA8000000 even if x20 == 0xA8000000! */
 _JumpAndroid:
+  /* Clear any stale 64-byte DUALBOOT_HANDOFF record on direct-passthrough / warm-fallback paths */
+  bl    _ClearHandoff
+
   ldr   x10, =SHIM_TRAMPOLINE_PA
   adr   x11, _AndroidTrampoline
   adr   x12, _AndroidTrampolineEnd
@@ -227,7 +230,7 @@ _JumpAndroid:
   /* Pass parameters to trampoline:
    *   x0 = dst (0xA8000000)
    *   x1 = src (x20 + ANDROID_KERNEL_OFFSET)
-   *   x2 = len (ALIGN_UP(ANDROID_KERNEL_BYTES, 16))
+   *   x2 = exact len (ANDROID_KERNEL_BYTES)
    *   x3 = FDT (x19)
    *   x4 = dcache line bytes (x26)
    *   x5 = dcache line mask  (x27)
@@ -235,7 +238,7 @@ _JumpAndroid:
   ldr   x0, =ANDROID_TARGET_PA
   ldr   x1, =ANDROID_KERNEL_OFFSET
   add   x1, x20, x1
-  ldr   x2, =((ANDROID_KERNEL_BYTES + 15) & ~15)
+  ldr   x2, =ANDROID_KERNEL_BYTES
   mov   x3, x19
   mov   x4, x26
   mov   x5, x27
@@ -247,16 +250,27 @@ _JumpAndroid:
 _AndroidTrampoline:
   mov   x10, x0             /* dst = 0xA8000000 */
   mov   x11, x1             /* src = _Head + 0x400000 */
-  mov   x12, x2             /* len */
+  mov   x12, x2             /* exact len */
+  cbz   x12, 3f
   cmp   x10, x11
   b.eq  3f
   b.lo  1f
   add   x13, x11, x12
   cmp   x10, x13
   b.hs  1f
-  /* Backward overlap copy */
+  /* Backward overlap copy: tail bytes first, then 16-byte blocks */
   add   x10, x10, x12
   add   x11, x11, x12
+  and   x13, x12, #15
+20:
+  cbz   x13, 21f
+  ldrb  w14, [x11, #-1]!
+  strb  w14, [x10, #-1]!
+  sub   x13, x13, #1
+  sub   x12, x12, #1
+  b     20b
+21:
+  cbz   x12, 3f
 2:
   ldp   x14, x15, [x11, #-16]!
   stp   x14, x15, [x10, #-16]!
@@ -264,22 +278,36 @@ _AndroidTrampoline:
   b.hi  2b
   b     3f
 1:
-  /* Forward copy */
+  /* Forward copy: 16-byte blocks, then exact tail bytes */
+  cmp   x12, #16
+  b.lo  11f
   ldp   x14, x15, [x11], #16
   stp   x14, x15, [x10], #16
-  subs  x12, x12, #16
-  b.hi  1b
+  sub   x12, x12, #16
+  b     1b
+11:
+  cbz   x12, 3f
+  ldrb  w14, [x11], #1
+  strb  w14, [x10], #1
+  sub   x12, x12, #1
+  b     11b
 3:
-  /* Zero .bss tail [dst + len, dst + ANDROID_IMAGE_SIZE) cleanly before cache clean */
+  /* Zero .bss tail [dst + exact_len, dst + ANDROID_IMAGE_SIZE) cleanly before cache clean */
   add   x10, x0, x2
   movz  x11, #(ANDROID_IMAGE_SIZE & 0xFFFF)
   movk  x11, #((ANDROID_IMAGE_SIZE >> 16) & 0xFFFF), lsl #16
   add   x11, x0, x11
 35:
-  cmp   x10, x11
-  b.hs  36f
+  add   x12, x10, #16
+  cmp   x12, x11
+  b.hi  37f
   stp   xzr, xzr, [x10], #16
   b     35b
+37:
+  cmp   x10, x11
+  b.hs  36f
+  strb  wzr, [x10], #1
+  b     37b
 36:
   /* Clean D-cache for [dst, dst + ANDROID_IMAGE_SIZE) */
   mov   x10, x0
@@ -343,16 +371,21 @@ _CountCookie:
   b.ne  1b
   ret
 
-/* Clear 256 bytes at x10 and clean D-cache */
+/* Clear 64 bytes (_ClearHandoff) or 256 bytes (_ClearCookie at x10) and clean D-cache */
+_ClearHandoff:
+  ldr   x10, =DUALBOOT_HANDOFF_PA
+  mov   w14, #4
+  b     _ClearSlots
 _ClearCookie:
+  mov   w14, #16
+_ClearSlots:
   mov   x28, x30
   mov   x15, x10
-  mov   w14, #16
+  lsl   x11, x14, #4
 1:
   stp   xzr, xzr, [x15], #16
   subs  w14, w14, #1
   b.ne  1b
-  mov   x11, #256
   bl    _CleanDcacheRange
   ret   x28
 
@@ -430,45 +463,26 @@ _RamoopsPuts:
 2:
   ret   x28
 
+_RamoopsPutHex8:
+  lsl   x15, x0, #56
+  mov   w16, #2
+  b     _RamoopsPutHexN
+
 _RamoopsPutHex64:
-  mov   x28, x30
   mov   w16, #16
+_RamoopsPutHexN:
+  mov   x28, x30
 1:
   lsr   x17, x15, #60
+  add   w0, w17, #48
   cmp   w17, #10
   b.lo  2f
-  add   w0, w17, #55
-  b     3f
+  add   w0, w0, #7
 2:
-  add   w0, w17, #48
-3:
   bl    _RamoopsPutc
   lsl   x15, x15, #4
   subs  w16, w16, #1
   b.ne  1b
-  ret   x28
-
-_RamoopsPutHex8:
-  mov   x28, x30
-  mov   w16, w0
-  ubfx  w17, w16, #4, #4
-  cmp   w17, #10
-  b.lo  1f
-  add   w0, w17, #55
-  b     2f
-1:
-  add   w0, w17, #48
-2:
-  bl    _RamoopsPutc
-  and   w17, w16, #15
-  cmp   w17, #10
-  b.lo  3f
-  add   w0, w17, #55
-  b     4f
-3:
-  add   w0, w17, #48
-4:
-  bl    _RamoopsPutc
   ret   x28
 
 _RamoopsPutc:

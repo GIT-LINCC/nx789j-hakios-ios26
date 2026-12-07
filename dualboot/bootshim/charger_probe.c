@@ -83,25 +83,28 @@ static int scan_kv_buf(const uint8_t *b, size_t len, int is_bc) {
     return 0;
 }
 
-static int scan_bootconfig(uint64_t initrd_start, uint64_t initrd_end) {
-    if (initrd_start < 0x80000000ULL || initrd_end <= initrd_start || initrd_end > 0x100000000ULL) return 0;
-    uint64_t total = initrd_end - initrd_start;
-    if (total < 24 || total > 0x10000000ULL) return 0;
+static int scan_bootconfig_buf(const uint8_t *buf, size_t total) {
+    if (!buf || total < 24 || total > 0x10000000ULL) return 0;
 
     const uint8_t *tail = NULL;
-    for (uint64_t back = 20; back <= 36 && back <= total; back += 4) {
-        const uint8_t *cand = (const uint8_t *)(uintptr_t)(initrd_end - back);
+    for (size_t back = 20; back <= 36 && back <= total; back += 4) {
+        const uint8_t *cand = buf + (total - back);
         if (eq_n(cand + 8, 12, "#BOOTCONFIG\n")) { tail = cand; break; }
     }
     if (!tail) return 0;
     uint32_t sz = le32(tail);
-    if (!sz || sz > 65536 || (uint64_t)sz > (uint64_t)((uintptr_t)tail - initrd_start)) return 0;
+    if (!sz || sz > 65536 || (size_t)sz > (size_t)(tail - buf)) return 0;
     return scan_kv_buf(tail - sz, sz, 1);
 }
 
-unsigned nx789j_is_charger_boot(const void *fdt_ptr, size_t max_bytes) {
-    uintptr_t fa = (uintptr_t)fdt_ptr;
-    if (!fa || (fa & 3) || fa < 0x80000000ULL || fa >= 0xFFE00000ULL || max_bytes < 40) return 0;
+#ifndef DUALBOOT_HOST_TEST
+static int scan_bootconfig(uint64_t initrd_start, uint64_t initrd_end) {
+    if (initrd_start < 0x80000000ULL || initrd_end <= initrd_start || initrd_end > 0x100000000ULL) return 0;
+    return scan_bootconfig_buf((const uint8_t *)(uintptr_t)initrd_start, (size_t)(initrd_end - initrd_start));
+}
+#endif
+
+static unsigned probe_fdt_buf_core(const void *fdt_ptr, size_t max_bytes) {
     const uint8_t *b = (const uint8_t *)fdt_ptr;
     if (be32(b) != 0xd00dfeedU) return 0;
     uint32_t total = be32(b + 4), os = be32(b + 8), ot = be32(b + 12);
@@ -121,8 +124,9 @@ unsigned nx789j_is_charger_boot(const void *fdt_ptr, size_t max_bytes) {
             while (p < end && *p) p++;
             if (p == end) return 0;
             size_t len = (size_t)(p - nm);
-            p += 1 + ((4 - (((size_t)(p + 1 - b)) & 3)) & 3);
-            if (p > end) return 0;
+            size_t adv = 1 + ((4 - (((size_t)(p - b) + 1) & 3)) & 3);
+            if (adv > (size_t)(end - p)) return 0;
+            p += adv;
             if (depth == 1 && eq_n(nm, len, "chosen")) chosen = 2;
             if (++depth > 64) return 0;
         } else if (tok == 2) {
@@ -157,5 +161,26 @@ unsigned nx789j_is_charger_boot(const void *fdt_ptr, size_t max_bytes) {
         }
     }
     if (mode) return (unsigned)mode;
+#ifdef DUALBOOT_HOST_TEST
+    (void)istart; (void)iend;
+    return 0;
+#else
     return (istart && iend) ? (unsigned)scan_bootconfig(istart, iend) : 0;
+#endif
 }
+
+unsigned nx789j_is_charger_boot(const void *fdt_ptr, size_t max_bytes) {
+    uintptr_t fa = (uintptr_t)fdt_ptr;
+    if (!fa || (fa & 3) || fa < 0x80000000ULL || fa >= 0xFFE00000ULL || max_bytes < 40) return 0;
+    return probe_fdt_buf_core(fdt_ptr, max_bytes);
+}
+
+#ifdef DUALBOOT_HOST_TEST
+unsigned nx789j_probe_fdt_buf(const void *fdt_ptr, size_t max_bytes) {
+    if (!fdt_ptr || max_bytes < 40) return 0;
+    return probe_fdt_buf_core(fdt_ptr, max_bytes);
+}
+unsigned nx789j_probe_bootconfig_buf(const uint8_t *buf, size_t total) {
+    return (unsigned)scan_bootconfig_buf(buf, total);
+}
+#endif

@@ -33,6 +33,9 @@ PAGE_SIZE = 4096
 FD_BASE = 0xA7100000
 FD_SIZE = 0x300000
 ANDROID_KERNEL_OFFSET = 0x400000
+ANDROID_TARGET_PA = 0xA8000000
+KERNEL_WIN_END = 0xB8000000
+MAX_BOOT_PARTITION_BYTES = 96 * 1024 * 1024
 
 
 def align_up(val: int, align: int) -> int:
@@ -104,16 +107,32 @@ def parse_android_boot(boot_bytes: bytes) -> dict:
     ramdisk_raw = boot_bytes[ramdisk_off : ramdisk_off + ramdisk_size] if ramdisk_size > 0 else b""
     kern_image = extract_arm64_kernel(kernel_raw)
 
-    _text_off, kern_img_size = struct.unpack_from("<QQ", kern_image, 0x08)
+    kern_text_off, kern_img_size, kern_flags = struct.unpack_from("<QQQ", kern_image, 0x08)
+    if kern_text_off != 0:
+        raise SystemExit(
+            f"Unsupported ARM64 kernel text_offset={kern_text_off:#x} (DualBoot requires text_offset == 0)."
+        )
+    if (kern_flags & 1) != 0:
+        raise SystemExit(
+            f"Unsupported big-endian ARM64 kernel (flags={kern_flags:#x}, bit 0 set)."
+        )
     if kern_img_size < len(kern_image):
         kern_img_size = align_up(len(kern_image), 0x10000)
     else:
         kern_img_size = align_up(kern_img_size, 0x10000)
+    if ANDROID_TARGET_PA + kern_img_size > KERNEL_WIN_END:
+        raise SystemExit(
+            f"ARM64 kernel image_size ({kern_img_size:#x}) exceeds 256 MiB Kernel window [0xA8000000, 0xB8000000)."
+        )
 
     avb_info = None
     if len(boot_bytes) >= 64 and boot_bytes[-64:-60] == b"AVBf":
         ver_maj, ver_min, orig_sz, vbmeta_off, vbmeta_sz, _res = struct.unpack_from(">IIQQQQ", boot_bytes, len(boot_bytes) - 60)
-        if vbmeta_off + 4 <= len(boot_bytes) and boot_bytes[vbmeta_off : vbmeta_off + 4] == b"AVB0":
+        if (
+            vbmeta_off >= PAGE_SIZE
+            and vbmeta_off + vbmeta_sz <= len(boot_bytes) - 64
+            and boot_bytes[vbmeta_off : vbmeta_off + 4] == b"AVB0"
+        ):
             avb_info = {
                 "version": f"{ver_maj}.{ver_min}",
                 "orig_size": orig_sz,
@@ -484,6 +503,12 @@ def main() -> int:
         out_bytes = bytes(final_img)
     else:
         out_bytes = raw_boot
+
+    if len(out_bytes) > MAX_BOOT_PARTITION_BYTES:
+        raise SystemExit(
+            f"Final boot image ({len(out_bytes)} B) exceeds 96 MiB boot_a/boot_b partition ceiling "
+            f"({MAX_BOOT_PARTITION_BYTES} B)! Try --gzip-level 9."
+        )
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(out_bytes)

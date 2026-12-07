@@ -164,24 +164,45 @@ STATIC VOID ClearDloadAndSdi (VOID) {
 }
 
 STATIC VOID NxDelayUs (UINT64 Us);
+STATIC BOOLEAN NxPaMapped (UINT64 Pa);
 
-STATIC VOID DualBootToAndroidFallback (VOID) {
-  volatile UINT64 *BankA = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_A;
-  volatile UINT64 *BankB = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_B;
-  BOOLEAN BsAlive = (gST != NULL && gST->BootServices != NULL);
-  if (BsAlive) {
-    LogRaw ("[DualBoot-v10] Android warm-reboot fallback: arming dual 16-copy cookies @ 0x%lx & 0x%lx\r\n",
-            DUALBOOT_COOKIE_A, DUALBOOT_COOKIE_B);
+STATIC VOID DualBootToAndroidFallback (IN CONST CHAR8 *Reason OPTIONAL, IN BOOLEAN BsSafe) {
+  BOOLEAN MapA = NxPaMapped (DUALBOOT_COOKIE_A);
+  BOOLEAN MapB = NxPaMapped (DUALBOOT_COOKIE_B);
+  UINT32  BanksMask = (MapA ? 1U : 0U) | (MapB ? 2U : 0U);
+  UINT32  VerifyA = 0U, VerifyB = 0U;
+
+  LogRaw ("[DualBoot-v10] Android warm-reboot fallback (reason=%a): arming dual 16-copy cookies @ 0x%lx & 0x%lx (banks=0x%x)\r\n",
+          (Reason != NULL && Reason[0] != 0) ? Reason : "unspecified",
+          DUALBOOT_COOKIE_A, DUALBOOT_COOKIE_B, BanksMask);
+
+  /* Scrub stale 64-byte direct-handoff record so warm reboot never leaves outdated state */
+  if (NxPaMapped (DUALBOOT_HANDOFF_PA)) {
+    ZeroMem ((VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (DUALBOOT_HANDOFF));
+    WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)DUALBOOT_HANDOFF_PA, sizeof (DUALBOOT_HANDOFF));
   }
-  for (UINTN i = 0; i < DUALBOOT_SLOTS; i++) {
-    BankA[i * 2 + 0] = DUALBOOT_MAGIC_LO;
-    BankA[i * 2 + 1] = DUALBOOT_MAGIC_HI;
-    BankB[i * 2 + 0] = DUALBOOT_MAGIC_LO;
-    BankB[i * 2 + 1] = DUALBOOT_MAGIC_HI;
+
+  if (MapA) {
+    volatile UINT64 *BankA = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_A;
+    for (UINTN i = 0; i < DUALBOOT_SLOTS; i++) {
+      BankA[i * 2 + 0] = DUALBOOT_MAGIC_LO;
+      BankA[i * 2 + 1] = DUALBOOT_MAGIC_HI;
+    }
+    WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)DUALBOOT_COOKIE_A, DUALBOOT_SLOTS * 16U);
   }
-  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)DUALBOOT_COOKIE_A, DUALBOOT_SLOTS * 16U);
-  WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)DUALBOOT_COOKIE_B, DUALBOOT_SLOTS * 16U);
+  if (MapB) {
+    volatile UINT64 *BankB = (volatile UINT64 *)(UINTN)DUALBOOT_COOKIE_B;
+    for (UINTN i = 0; i < DUALBOOT_SLOTS; i++) {
+      BankB[i * 2 + 0] = DUALBOOT_MAGIC_LO;
+      BankB[i * 2 + 1] = DUALBOOT_MAGIC_HI;
+    }
+    WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)DUALBOOT_COOKIE_B, DUALBOOT_SLOTS * 16U);
+  }
   __asm__ volatile ("dsb sy" ::: "memory");
+
+  /* Read back both cookie banks through the exact BootShim Hamming matcher */
+  if (MapA) VerifyA = DualBootCountCookieMatchesRo ((CONST UINT8 *)(UINTN)DUALBOOT_COOKIE_A, NULL);
+  if (MapB) VerifyB = DualBootCountCookieMatchesRo ((CONST UINT8 *)(UINTN)DUALBOOT_COOKIE_B, NULL);
 
   ClearDloadAndSdi ();
   UINT64 WaitMs = 200ULL;
@@ -192,14 +213,19 @@ STATIC VOID DualBootToAndroidFallback (VOID) {
   }
   UINT64 rc = SmcCall4 (VIRT_WDT_CONTROL, 3ULL, 0ULL, 0ULL, NULL);
   UINT64 rp = SmcCall4 (VIRT_WDT_PET, 0ULL, 0ULL, 0ULL, NULL);
-  UINT64 StallUs = DualBootFallbackWdtStallUs (WaitMs);
-  if (BsAlive) {
-    LogRaw ("[DualBoot-v10] VIRT_WDT(%lu ms, stall=%lu ms): set=%lx ctl=%lx pet=%lx\r\n",
-            WaitMs, StallUs / 1000ULL, rt, rc, rp);
-  }
-  if (rt == 0ULL && rc == 0ULL && rp == 0ULL) {
-    if (BsAlive) gBS->Stall ((UINTN)StallUs);
-    else NxDelayUs (StallUs);
+
+  DUALBOOT_WDT_TELEMETRY WdtTel;
+  DualBootFormatWdtTelemetry (Reason, BanksMask, VerifyA, VerifyB, WaitMs, rt, rc, rp, FALSE, &WdtTel);
+  LogRaw ("[DualBoot-v10] VIRT_WDT(%lu ms, stall=%lu ms): set=%lx ctl=%lx pet=%lx\r\n",
+          WdtTel.WaitMs, WdtTel.StallUs / 1000ULL, rt, rc, rp);
+  LogRaw ("%a\r\n", WdtTel.SerialLine);
+
+  /* Always use architectural CNTVCT_EL0 NxDelayUs (safe even after ExitBootServices!) */
+  (VOID)BsSafe;
+  if (WdtTel.WdtArmed) {
+    NxDelayUs (WdtTel.StallUs);
+    DualBootFormatWdtTelemetry (Reason, BanksMask, VerifyA, VerifyB, WaitMs, rt, rc, rp, TRUE, &WdtTel);
+    LogRaw ("%a\r\n", WdtTel.SerialLine);
   }
   (VOID)HvcCall3 (PSCI_SYSTEM_RESET2, 0ULL, 0ULL);
   (VOID)HvcCall3 (0x84000009ULL, 0ULL, 0ULL);
@@ -612,6 +638,12 @@ NxUfsProbeSlotMeta (
   return Ok;
 }
 
+STATIC VOID NxUfsAbortCleanup (VOID) {
+  NxUfsRestore ();
+  NxSmmuRestoreSid60 ();
+  NxUfsFreeDma ();
+}
+
 STATIC BOOLEAN
 LoadXnupFromLun4VendorBootA (
   IN  BOOLEAN        LoadFullPayload,
@@ -622,18 +654,27 @@ LoadXnupFromLun4VendorBootA (
   )
 {
   *XnupSizeOut = 0;
-  if (!NxUfsInitAndOpen (DiagBuf, DiagCap)) return FALSE;
+  if (!NxUfsInitAndOpen (DiagBuf, DiagCap)) {
+    NxUfsAbortCleanup ();
+    return FALSE;
+  }
 
   UINT8 *Gpt = AllocatePages (EFI_SIZE_TO_PAGES (8U * 4096U));
-  if (Gpt == NULL) { NxUfsRestore (); AsciiSPrint (DiagBuf, DiagCap, "OOM GPT"); return FALSE; }
+  if (Gpt == NULL) { NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "OOM reading LUN4 GPT"); return FALSE; }
   if (!NxUfsRead4k (4U, 1ULL, 8U, Gpt) || CompareMem (Gpt, "EFI PART", 8) != 0) {
-    FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U)); NxUfsRestore ();
-    AsciiSPrint (DiagBuf, DiagCap, "LUN4 GPT read fail");
+    FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U)); NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "LUN4 GPT header invalid/unreadable");
     return FALSE;
   }
   UINT32 NumEnt = ReadUnaligned32 ((CONST UINT32 *)(Gpt + 80));
   UINT32 EntSz  = ReadUnaligned32 ((CONST UINT32 *)(Gpt + 84));
-  if (NumEnt > 224U) NumEnt = 224U;
+  if (EntSz < 128U || EntSz > 512U) {
+    FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U)); NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "LUN4 GPT bad entry size (%u B)", EntSz);
+    return FALSE;
+  }
+  UINT32 MaxFit = (7U * 4096U) / EntSz;
+  if (NumEnt > MaxFit) NumEnt = MaxFit;
   UINT64 VbStart = 0, VbEnd = 0;
   for (UINT32 i = 0; i < NumEnt; i++) {
     UINT8 *Ent = Gpt + 4096U + (UINTN)i * EntSz;
@@ -646,14 +687,14 @@ LoadXnupFromLun4VendorBootA (
   }
   FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U));
   if (VbStart == 0 || VbEnd <= VbStart) {
-    NxUfsRestore (); AsciiSPrint (DiagBuf, DiagCap, "vendor_boot_a not found"); return FALSE;
+    NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "vendor_boot_a missing in LUN4 GPT"); return FALSE;
   }
 
   UINT8 *Hdr = AllocatePages (EFI_SIZE_TO_PAGES (8192U));
-  if (Hdr == NULL) { NxUfsRestore (); AsciiSPrint (DiagBuf, DiagCap, "OOM HDR"); return FALSE; }
+  if (Hdr == NULL) { NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "OOM reading VNDRBOOT header"); return FALSE; }
   if (!NxUfsRead4k (4U, VbStart, 2U, Hdr) || CompareMem (Hdr, "VNDRBOOT", 8) != 0) {
-    FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsRestore ();
-    AsciiSPrint (DiagBuf, DiagCap, "Invalid VNDRBOOT header");
+    FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "vendor_boot_a missing VNDRBOOT header");
     return FALSE;
   }
   UINT32 PageSz = ReadUnaligned32 ((CONST UINT32 *)(Hdr + 12));
@@ -662,22 +703,20 @@ LoadXnupFromLun4VendorBootA (
   UINT32 RamLbaOff = ((HdrSz + PageSz - 1U) & ~(PageSz - 1U)) / 4096U;
   if (RamLbaOff == 0) RamLbaOff = 1U;
   if (RamLbaOff != 1U && !NxUfsRead4k (4U, VbStart + RamLbaOff, 1U, Hdr + 4096U)) {
-    FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsRestore ();
-    AsciiSPrint (DiagBuf, DiagCap, "XNUP header read fail");
+    FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "XNUP header read fail @ LBA +%u", RamLbaOff);
     return FALSE;
   }
   XNU_PAYLOAD_HEADER *Xh = (XNU_PAYLOAD_HEADER *)(Hdr + 4096U);
   UINT32 XMagic = Xh->Magic, XSize = Xh->Size;
   FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U));
   if (XMagic != XNU_PAYLOAD_MAGIC || XSize == 0 || XSize > XNU_PAYLOAD_MAX_SIZE - 8U) {
-    NxUfsRestore (); AsciiSPrint (DiagBuf, DiagCap, "Bad XNUP %08X", XMagic); return FALSE;
+    NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "Slot A XNUP invalid (magic=%08X, sz=%u)", XMagic, XSize); return FALSE;
   }
 
   *XnupSizeOut = XSize;
   if (!LoadFullPayload) {
-    NxUfsRestore ();
-    NxSmmuRestoreSid60 ();
-    NxUfsFreeDma ();
+    NxUfsAbortCleanup ();
     AsciiSPrint (DiagBuf, DiagCap, "HakiOS XNU  \xB7  vendor_boot_a (%u MB)", (XSize + 524288U) / 1048576U);
     LogRaw ("[DualBoot-v10] UFS precheck OK: vendor_boot_a LBA %lu+%u XNUP %u B\r\n", VbStart, RamLbaOff, XSize);
     return TRUE;
@@ -685,6 +724,11 @@ LoadXnupFromLun4VendorBootA (
 
   UINT64 TotalBytes = 8ULL + (UINT64)XSize;
   UINT64 TotalBlks  = (TotalBytes + 4095ULL) / 4096ULL;
+  if (VbStart + RamLbaOff + TotalBlks - 1ULL > VbEnd) {
+    NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "XNUP payload (%lu blks) exceeds vendor_boot_a", TotalBlks);
+    return FALSE;
+  }
   UINT64 CurLba     = VbStart + RamLbaOff;
   UINT8  *Dst       = (UINT8 *)(UINTN)XNU_PAYLOAD_BASE;
   UINT64 Rem        = TotalBlks;
@@ -693,7 +737,7 @@ LoadXnupFromLun4VendorBootA (
   while (Rem > 0) {
     UINT32 Take = (Rem > 64ULL) ? 64U : (UINT32)Rem;
     if (!NxUfsRead4k (4U, CurLba, Take, Dst)) {
-      NxUfsRestore (); AsciiSPrint (DiagBuf, DiagCap, "UFS read error @ +%lu", TotalBlks - Rem); return FALSE;
+      NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "UFS LUN4 read err @ blk +%lu/%lu", TotalBlks - Rem, TotalBlks); return FALSE;
     }
     Dst += (UINTN)Take * 4096U; CurLba += Take; Rem -= Take;
     if (UiCtx != NULL && TotalBlks > 0) {
@@ -712,7 +756,12 @@ LoadXnupFromLun4VendorBootA (
   if (ZeroTail > 0) ZeroMem ((UINT8 *)(UINTN)XNU_PAYLOAD_BASE + TotalBytes, ZeroTail);
   WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)XNU_PAYLOAD_BASE,
                                      ALIGN_VALUE ((UINTN)TotalBytes + ZeroTail, 64));
-  LogRaw ("[DualBoot-v10] Loaded %u B XNUP & restored UFSHCI OK!\r\n", (UINT32)TotalBytes);
+  UINT8 XnupDigest[32];
+  CHAR8 XnupSha16[20];
+  UINT64 HashLen = (TotalBytes < 4096ULL) ? TotalBytes : 4096ULL;
+  DualBootSha256Ro ((CONST UINT8 *)(UINTN)XNU_PAYLOAD_BASE, HashLen, XnupDigest);
+  DualBootFormatHexBytesLower (XnupDigest, 8U, XnupSha16, (UINT32)sizeof (XnupSha16));
+  LogRaw ("[DualBoot-v10] Loaded %u B XNUP (hdr_sha=%a) & restored UFSHCI OK!\r\n", (UINT32)TotalBytes, XnupSha16);
   return TRUE;
 }
 
@@ -1190,10 +1239,18 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
     }
   }
 
-  LogRaw ("[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=%u fdt=v%u(%luB) kern=ARM64(flags=0x%lx,img=0x%lx) initrd=%luMB gicd=0x%lx gicr=0x%lx sp=0x%lx\r\n",
+  UINT8 HdrPair[128];
+  UINT8 HdrDigest[32];
+  CHAR8 HdrSha16[20];
+  CopyMem (HdrPair, &Handoff, 64);
+  CopyMem (HdrPair + 64, KernHdr, 64);
+  DualBootSha256Ro (HdrPair, sizeof (HdrPair), HdrDigest);
+  DualBootFormatHexBytesLower (HdrDigest, 8U, HdrSha16, (UINT32)sizeof (HdrSha16));
+
+  LogRaw ("[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=%u fdt=v%u(%luB) kern=ARM64(flags=0x%lx,img=0x%lx) initrd=%luMB gicd=0x%lx gicr=0x%lx sp=0x%lx hdr_sha=%a\r\n",
           MapDescCnt, FdtVer, Handoff.FdtTotalSize, KernFlags, KernImgSize,
           (InitrdEnd > InitrdStart) ? ((InitrdEnd - InitrdStart) / 1048576ULL) : 0ULL,
-          GicdBase, GicrBase, LiveSp);
+          GicdBase, GicrBase, LiveSp, HdrSha16);
 
   /* Quiesce all menu peripherals & release all UEFI temporary allocations cleanly */
   NxTouchDeinit ();
@@ -1205,7 +1262,7 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
   DUALBOOT_DIRECT_ARGS Args;
   Args.DstPa        = DUALBOOT_ANDROID_TARGET_PA;
   Args.SrcPa        = SrcPa;
-  Args.CopyBytes    = CopyBytes;
+  Args.CopyBytes    = Handoff.AndroidBytes;
   Args.ImageSize    = Handoff.AndroidImageSize;
   Args.FdtPa        = Handoff.FdtPa;
   Args.FdtTotalSize = Handoff.FdtTotalSize;
@@ -1230,13 +1287,13 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
   St = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
   if (St != EFI_BUFFER_TOO_SMALL || DescSize == 0) {
     LogRaw ("[DualBoot-v10] GetMemoryMap probe failed (%r); falling back\r\n", St);
-    DualBootToAndroidFallback ();
+    DualBootToAndroidFallback ("getmemmap-probe-fail", TRUE);
   }
   Capacity = MapSize + 16U * DescSize;
   Map = (EFI_MEMORY_DESCRIPTOR *)AllocatePool (Capacity);
   if (Map == NULL) {
     LogRaw ("[DualBoot-v10] OOM for ExitBootServices map; falling back\r\n");
-    DualBootToAndroidFallback ();
+    DualBootToAndroidFallback ("ebs-map-oom", TRUE);
   }
 
   for (UINTN Attempt = 0; Attempt < 5U; Attempt++) {
@@ -1252,7 +1309,7 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
     if (EFI_ERROR (St)) break;
     /* Final zero-alloc in-memory sanity check right before ExitBootServices() */
     if (!DualBootValidateMemoryMap ((CONST UINT8 *)Map, (UINT64)MapSize, (UINT64)DescSize,
-                                    Args.DstPa, Args.ImageSize, Args.SrcPa, Args.CopyBytes,
+                                    Args.DstPa, Args.ImageSize, Args.SrcPa, CopyBytes,
                                     Args.FdtPa, Args.FdtTotalSize, InitrdStart, InitrdEnd,
                                     Args.TrampolinePa, SelfAddr, LiveSp, NULL, &Err)) {
       St = EFI_SECURITY_VIOLATION;
@@ -1271,7 +1328,7 @@ STATIC VOID DualBootToAndroidDirect (IN OUT VISOR_UI_CTX *Ui) {
     if (Map != NULL) FreePool (Map);
     LogRaw ("[DualBoot-v10] ExitBootServices failed (%r, err=%a); falling back\r\n", St, Err);
   }
-  DualBootToAndroidFallback ();
+  DualBootToAndroidFallback ("ebs-fail", FALSE);
 
 Fallback:
   LogRaw ("[DualBoot-v10] Direct Android precheck failed (%a); falling back to warm reboot\r\n", Err);
@@ -1280,10 +1337,10 @@ Fallback:
   NxUfsRestore ();
   NxSmmuRestoreSid60 ();
   NxUfsFreeDma ();
-  DualBootToAndroidFallback ();
+  DualBootToAndroidFallback (Err, TRUE);
 }
 
-STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UINTN DiagCap) {
+STATIC BOOLEAN DualBootToIos (IN OUT VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UINTN DiagCap) {
   UINT32 XSize = 0;
   if (!LoadXnupFromLun4VendorBootA (TRUE, UiCtx, &XSize, DiagBuf, DiagCap)) {
     NxSmmuRestoreSid60 ();
@@ -1291,29 +1348,72 @@ STATIC BOOLEAN DualBootToIos (IN VISOR_UI_CTX *UiCtx, OUT CHAR8 *DiagBuf, IN UIN
     LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
     return FALSE;
   }
-  VisorUiUpdateStatus (UiCtx, VISOR_PAGE_MAIN, 1, -1, 0, "Starting HakiOS loader.efi...", 100);
   NxUfsFreeDma ();
+
+  /* Validate XNUP directory & LoadImage(loader.efi) BEFORE tearing down UI/touch so any
+   * payload error stays cleanly visible and recoverable without freezing the menu! */
+  XNU_PAYLOAD_HEADER *Header = (XNU_PAYLOAD_HEADER *)(UINTN)XNU_PAYLOAD_BASE;
+  if (Header->Magic != XNU_PAYLOAD_MAGIC || Header->Size == 0U || Header->Size > XNU_PAYLOAD_MAX_SIZE - 8U) {
+    NxSmmuRestoreSid60 ();
+    AsciiSPrint (DiagBuf, DiagCap, "XNUP header corrupted after UFS load");
+    LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
+    return FALSE;
+  }
+
+  UINT8 *Cursor = (UINT8 *)(Header + 1);
+  UINT8 *End    = Cursor + Header->Size;
+  EFI_HANDLE LoaderHandle = NULL;
+  BOOLEAN    FoundLoader  = FALSE;
+
+  while (Cursor + sizeof (XNU_PAYLOAD_ENTRY) <= End) {
+    XNU_PAYLOAD_ENTRY *Entry = (XNU_PAYLOAD_ENTRY *)Cursor;
+    if (Entry->Name[0] == 0) break;
+    UINTN RemPayload = (UINTN)(End - (Cursor + sizeof (XNU_PAYLOAD_ENTRY)));
+    if ((UINTN)Entry->Size > RemPayload) {
+      NxSmmuRestoreSid60 ();
+      AsciiSPrint (DiagBuf, DiagCap, "XNUP entry truncated (%u > %u B)", Entry->Size, (UINT32)RemPayload);
+      LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
+      return FALSE;
+    }
+    if (AsciiStrnCmp (Entry->Name, "loader.efi", sizeof (Entry->Name)) == 0) {
+      FoundLoader = TRUE;
+      EFI_STATUS LoadSt = gBS->LoadImage (FALSE, gImageHandle, NULL, Entry + 1, Entry->Size, &LoaderHandle);
+      if (EFI_ERROR (LoadSt)) {
+        NxSmmuRestoreSid60 ();
+        AsciiSPrint (DiagBuf, DiagCap, "loader.efi LoadImage failed (%r)", LoadSt);
+        LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
+        return FALSE;
+      }
+      break;
+    }
+    UINTN Step = sizeof (XNU_PAYLOAD_ENTRY) + ALIGN_VALUE ((UINTN)Entry->Size, 16);
+    if (Step > (UINTN)(End - Cursor)) break;
+    Cursor += Step;
+  }
+
+  if (!FoundLoader || LoaderHandle == NULL) {
+    NxSmmuRestoreSid60 ();
+    AsciiSPrint (DiagBuf, DiagCap, "loader.efi not found in XNUP");
+    LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
+    return FALSE;
+  }
+
+  VisorUiUpdateStatus (UiCtx, VISOR_PAGE_MAIN, 1, -1, 0, "Starting HakiOS loader.efi...", 100);
   NxTouchDeinit ();
   VisorUiDeinit (UiCtx, TRUE);
   VerifyLowDmaHeadroom ();
 
-  XNU_PAYLOAD_HEADER *Header = (XNU_PAYLOAD_HEADER *)(UINTN)XNU_PAYLOAD_BASE;
-  UINT8 *Cursor = (UINT8 *)(Header + 1);
-  UINT8 *End    = Cursor + Header->Size;
-  while (Cursor + sizeof (XNU_PAYLOAD_ENTRY) <= End) {
-    XNU_PAYLOAD_ENTRY *Entry = (XNU_PAYLOAD_ENTRY *)Cursor;
-    if (Entry->Name[0] == 0) break;
-    if (AsciiStrnCmp (Entry->Name, "loader.efi", sizeof (Entry->Name)) == 0) {
-      EFI_HANDLE Handle = NULL;
-      EFI_STATUS Status = gBS->LoadImage (FALSE, gImageHandle, NULL, Entry + 1, Entry->Size, &Handle);
-      if (EFI_ERROR (Status)) { AsciiSPrint (DiagBuf, DiagCap, "LoadImage %r", Status); return FALSE; }
-      Status = gBS->StartImage (Handle, NULL, NULL);
-      AsciiSPrint (DiagBuf, DiagCap, "StartImage %r", Status);
-      return FALSE;
-    }
-    Cursor += sizeof (XNU_PAYLOAD_ENTRY) + ALIGN_VALUE (Entry->Size, 16);
+  EFI_STATUS StartSt = gBS->StartImage (LoaderHandle, NULL, NULL);
+  (VOID)gBS->UnloadImage (LoaderHandle);
+  NxSmmuRestoreSid60 ();
+  AsciiSPrint (DiagBuf, DiagCap, "loader.efi StartImage failed (%r)", StartSt);
+  LogRaw ("[DualBoot-v10] DualBootToIos failed: %a\r\n", DiagBuf);
+  /* Re-initialize UI so error remains visible and user can choose Android */
+  if (UiCtx != NULL && UiCtx->Fb != NULL && UiCtx->Width != 0U && UiCtx->Height != 0U) {
+    (VOID)VisorUiInit (UiCtx, UiCtx->Fb, UiCtx->Width, UiCtx->Height, UiCtx->Stride, FALSE, DiagBuf);
+    UiCtx->TouchReady = NxTouchInit (UiCtx->Width, UiCtx->Height);
+    VisorUiRender (UiCtx, VISOR_PAGE_MAIN, 1U, -1, 0, DiagBuf, -1, FALSE, NULL, NULL, NULL);
   }
-  AsciiSPrint (DiagBuf, DiagCap, "loader.efi not found in XNUP");
   return FALSE;
 }
 
@@ -1694,7 +1794,7 @@ STATIC VOID ExecuteSelection (
       NxUfsRestore ();
       NxSmmuRestoreSid60 ();
       NxUfsFreeDma ();
-      DualBootToAndroidFallback ();
+      DualBootToAndroidFallback ("user-safe-warm", TRUE);
     } else if (*Sel == 1U) {
       VisorUiUpdateStatus (Ui, VISOR_PAGE_MODES, 1, -1, 0, "Rebooting into Recovery...", 100);
       NxTouchDeinit ();
@@ -1814,14 +1914,27 @@ STATIC VOID HandleEscKey (
  *   Hold Vol+ for 1.5s -> Safe Warm-Reboot Android Fallback (bypass Direct Boot)
  *   Release early      -> Cancel cleanly and enter menu with countdown paused */
 STATIC BOOLEAN CheckBootEntrySafeTrigger (IN OUT VISOR_UI_CTX *Ui, IN INT32 MaxCountdownMs) {
-  BOOLEAN VolDn = FALSE, VolUp = FALSE;
-  if (!ReadRawVolKeysRo (&VolDn, &VolUp)) return FALSE;
-  if (VolDn == VolUp) return FALSE; /* Neither held or both held: do not auto-trigger */
+  DUALBOOT_BOOT_HOLD_STATE Hold;
+  ZeroMem (&Hold, sizeof (Hold));
+  UINT32 Phase = DB_BOOT_HOLD_IDLE;
 
-  BOOLEAN WantRecovery = VolDn;
+  /* Require DB_BOOT_HOLD_CONFIRM_SAMPLES consecutive identical single-key samples (25 ms apart)
+   * so transient SPMI glitches never interrupt normal auto-boot countdown. */
+  for (UINT32 Sample = 0U; Sample < DB_BOOT_HOLD_CONFIRM_SAMPLES; Sample++) {
+    BOOLEAN VolDn = FALSE, VolUp = FALSE;
+    if (!ReadRawVolKeysRo (&VolDn, &VolUp)) return FALSE;
+    Phase = DualBootBootHoldStep (&Hold, VolDn, VolUp);
+    if (Phase == DB_BOOT_HOLD_IDLE || Phase == DB_BOOT_HOLD_CANCELLED) return FALSE;
+    if (Phase == DB_BOOT_HOLD_DEBOUNCING) gBS->Stall (25000);
+  }
+  if (Phase != DB_BOOT_HOLD_ACTIVE_RECOVERY && Phase != DB_BOOT_HOLD_ACTIVE_WARM) {
+    return FALSE;
+  }
+
+  BOOLEAN WantRecovery = (Phase == DB_BOOT_HOLD_ACTIVE_RECOVERY);
   CONST UINT64 HoldTargetUs = 1500000ULL;
   UINT64 StartUs = NxNowUs ();
-  LogRaw ("[DualBoot-v10] Boot-entry %a hold detected; hold 1.5s for %a\r\n",
+  LogRaw ("[DualBoot-v10] Boot-entry %a hold confirmed; hold 1.5s for %a (release or press both to cancel)\r\n",
           WantRecovery ? "VOL-" : "VOL+",
           WantRecovery ? "Safe Recovery" : "Safe Warm Android");
 
@@ -1846,13 +1959,14 @@ STATIC BOOLEAN CheckBootEntrySafeTrigger (IN OUT VISOR_UI_CTX *Ui, IN INT32 MaxC
                              "Safe Warm-Reboot -> Android 15...", 100);
         NxTouchDeinit ();
         VisorUiDeinit (Ui, FALSE);
-        DualBootToAndroidFallback ();
+        DualBootToAndroidFallback ("vol-up-hold", TRUE);
       }
     }
     gBS->Stall (40000);
     BOOLEAN CurDn = FALSE, CurUp = FALSE;
-    if (!ReadRawVolKeysRo (&CurDn, &CurUp) || (WantRecovery ? !CurDn : !CurUp)) {
-      LogRaw ("[DualBoot-v10] Boot-entry hold released early; entering interactive menu\r\n");
+    if (!ReadRawVolKeysRo (&CurDn, &CurUp) ||
+        DualBootBootHoldStep (&Hold, CurDn, CurUp) != Phase) {
+      LogRaw ("[DualBoot-v10] Boot-entry hold cancelled; entering interactive menu\r\n");
       VisorUiUpdateStatus (Ui, VISOR_PAGE_MAIN, 0U, -1, MaxCountdownMs, NULL, -1);
       return TRUE; /* Signal caller to pause auto-countdown */
     }

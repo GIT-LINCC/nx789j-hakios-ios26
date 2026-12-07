@@ -932,6 +932,7 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
     precheck_failed: List[str] = []
     ebs_failed: List[str] = []
     warm_fallback = False
+    wdt_telemetry: List[Dict[str, Any]] = []
     ios_lowdma_pass = False
     ios_start_loader = False
     ios_failed: List[str] = []
@@ -950,15 +951,43 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         r"\[DualBoot-Preflight\]\s+ro=(\d+)\s+direct=(\d+)\s+hdr=(\d+)\s+fdt=(\d+)\s+"
         r"kern=(\d+)\s+slot_meta=(\d+)\s+slotA_try=(\d+)\s+slotB_safe=(\d+)\s+vba=(\d+)"
     )
+    re_wdt = re.compile(
+        r"\[DualBoot-WDT\]\s+reason=([^\s]+)\s+banks=0x([0-9A-Fa-f]+)\s+verify=(\d+)/(\d+)\s+"
+        r"wait_ms=(\d+)\s+stall_ms=(\d+)\s+set=0x([0-9A-Fa-f]+)\s+ctl=0x([0-9A-Fa-f]+)\s+"
+        r"pet=0x([0-9A-Fa-f]+)\s+mode=(wdt|psci)"
+    )
     preflight_info: Optional[Dict[str, Any]] = None
 
     last_shim_idx = -1
     for idx, ln in enumerate(lines):
-        if "[DualBoot-Diag]" not in ln and "[DualBoot-Preflight]" not in ln and re_shim.search(ln):
+        if (
+            "[DualBoot-Diag]" not in ln
+            and "[DualBoot-Preflight]" not in ln
+            and "[DualBoot-WDT]" not in ln
+            and re_shim.search(ln)
+        ):
             last_shim_idx = idx
 
     for idx, ln in enumerate(lines):
         if "[DualBoot-Diag]" in ln:
+            continue
+        mw = re_wdt.search(ln)
+        if mw:
+            warm_fallback = True
+            wdt_telemetry.append(
+                {
+                    "reason": mw.group(1),
+                    "banks_mask": int(mw.group(2), 16),
+                    "verify_a": int(mw.group(3)),
+                    "verify_b": int(mw.group(4)),
+                    "wait_ms": int(mw.group(5)),
+                    "stall_ms": int(mw.group(6)),
+                    "set_rc": int(mw.group(7), 16),
+                    "ctl_rc": int(mw.group(8), 16),
+                    "pet_rc": int(mw.group(9), 16),
+                    "mode": mw.group(10),
+                }
+            )
             continue
         for tok in SINGLE_SLOT_XNU_TOKENS:
             if tok in ln and tok not in single_slot_markers:
@@ -1119,6 +1148,7 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         "prejump_pass": prejump_pass,
         "direct_handoff": direct_handoff,
         "warm_fallback": warm_fallback,
+        "wdt_telemetry": wdt_telemetry,
         "ios_lowdma_pass": ios_lowdma_pass,
         "ios_start_loader": ios_start_loader,
         "prior_panics_count": len(prior_panics),
@@ -1206,6 +1236,15 @@ def verify_slot_a_safety_invariants(repo_root: Path) -> Dict[str, Any]:
             errors.append("deploy_dualboot.py slot-a branch does not strictly target boot_a")
         if "--confirm-boot-b" not in txt:
             errors.append("deploy_dualboot.py missing --confirm-boot-b safety gate")
+        for req_gate in (
+            "LUN4_PARTITION_DEV_RE",
+            "assert_mode_partition_policy",
+            "assert_lun4_block_target",
+            "assert_dd_write_command_safe",
+            "post_slot_b != pre_slot_b",
+        ):
+            if req_gate not in txt:
+                errors.append(f"deploy_dualboot.py missing dual-assertion safety gate: {req_gate}")
 
     gpt_checks: Dict[str, Any] = {}
     if not slot_retry_py.is_file():

@@ -122,10 +122,15 @@ L_WaitGicdRwp2:
   subs  w13, w13, #1
   b.ne  L_WaitGicdRwp2
 L_SkipGicd:
+  dsb   sy
+  isb
 
-  // 4. Invalidate handoff magic at HandoffPa (0xA75FF800) so no stale record persists
+  // 4. Scrub entire 64-byte handoff record at HandoffPa (0xA75FF800) so no stale state persists
   cbz   x28, L_SkipClearHandoff
-  str   xzr, [x28, #0x00]
+  stp   xzr, xzr, [x28, #0x00]
+  stp   xzr, xzr, [x28, #0x10]
+  stp   xzr, xzr, [x28, #0x20]
+  stp   xzr, xzr, [x28, #0x30]
 L_SkipClearHandoff:
 
   // 5. Copy standalone PIC final trampoline to TrampolinePa (0xA75FE000)
@@ -143,12 +148,11 @@ L_CopyTramp:
   b.hi  L_CopyTramp
 L_CopyTrampDone:
 
-  // 6. Overlap-safe relocate Android GKI kernel (x20 -> x19, x21 bytes) while WB D-Cache is ON
-  add   x21, x21, #15
-  bic   x21, x21, #15
+  // 6. Overlap-safe exact-byte relocate Android GKI kernel (x20 -> x19, x21 bytes) while WB D-Cache is ON
+  //    Preserves exact x21 (never over-reads trailing bytes into .bss when len % 16 != 0).
   mov   x10, x19                // dst
   mov   x11, x20                // src
-  mov   x12, x21                // len (16-byte aligned)
+  mov   x12, x21                // exact len
   cbz   x12, L_CopyDone
   cmp   x10, x11
   b.eq  L_CopyDone
@@ -157,9 +161,19 @@ L_CopyTrampDone:
   cmp   x10, x13
   b.hs  L_Fwd64
 
-  // Backward overlap copy (src < dst < src + len)
+  // Backward overlap copy (src < dst < src + len): exact tail bytes first, then 16B blocks
   add   x10, x10, x12
   add   x11, x11, x12
+  and   x13, x12, #15
+L_BwdTail:
+  cbz   x13, L_Bwd16Check
+  ldrb  w0, [x11, #-1]!
+  strb  w0, [x10, #-1]!
+  sub   x13, x13, #1
+  sub   x12, x12, #1
+  b     L_BwdTail
+L_Bwd16Check:
+  cbz   x12, L_CopyDone
 L_Bwd16:
   ldp   x0, x1, [x11, #-16]!
   stp   x0, x1, [x10, #-16]!
@@ -181,11 +195,18 @@ L_Fwd64:
   sub   x12, x12, #64
   b     L_Fwd64
 L_Fwd16:
-  cbz   x12, L_CopyDone
+  cmp   x12, #16
+  b.lo  L_FwdByte
   ldp   x0, x1, [x11], #16
   stp   x0, x1, [x10], #16
-  subs  x12, x12, #16
-  b.hi  L_Fwd16
+  sub   x12, x12, #16
+  b     L_Fwd16
+L_FwdByte:
+  cbz   x12, L_CopyDone
+  ldrb  w0, [x11], #1
+  strb  w0, [x10], #1
+  sub   x12, x12, #1
+  b     L_FwdByte
 
 L_CopyDone:
   // 7. Zero .bss tail [DstPa + CopyBytes, DstPa + ImageSize)
@@ -290,6 +311,8 @@ L_CiswWayLoop:
   subs  x7, x7, #1
   b.ge  L_CiswSetLoop
 L_CiswNextLevel:
+  // Drain writebacks from inner cache level before sweeping the next outer level
+  dsb   sy
   add   x10, x10, #2
   cmp   x3, x10
   b.gt  L_CiswLevel
@@ -298,10 +321,13 @@ L_CiswDone:
   dsb   sy
   isb
 
-  // 11. Disable MMU (M, bit 0) and I-Cache (I, bit 12), flush TLB & I-Cache completely
+  // 11. Disable MMU (M, bit 0), Alignment check (A, bit 1), I-Cache (I, bit 12) & WXN (bit 19),
+  //     then flush TLB & I-Cache completely before branching to MMU-off PIC trampoline.
   mrs   x9, sctlr_el1
   bic   x9, x9, #1
+  bic   x9, x9, #2
   bic   x9, x9, #0x1000
+  bic   x9, x9, #0x80000
   msr   sctlr_el1, x9
   isb
   tlbi  vmalle1

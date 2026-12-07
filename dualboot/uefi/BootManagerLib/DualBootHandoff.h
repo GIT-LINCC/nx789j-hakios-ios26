@@ -66,6 +66,15 @@ typedef BOOLEAN  DB_BOOL;
 #define DUALBOOT_HANDOFF_SEED        0x9E3779B97F4A7C15ULL
 #define DUALBOOT_HANDOFF_MUL         0xBF58476D1CE4E5B9ULL
 
+/* Dual 16-copy Hamming-tolerant warm-reboot Android cookies (matches BootShim.Dualboot.S) */
+#define DUALBOOT_COOKIE_A_PA         0xA75FF000ULL
+#define DUALBOOT_COOKIE_B_PA         0xA7FFF000ULL
+#define DUALBOOT_COOKIE_MAGIC_LO     0x44424F4F54414E44ULL /* "DBOOTAND" */
+#define DUALBOOT_COOKIE_MAGIC_HI     (~DUALBOOT_COOKIE_MAGIC_LO)
+#define DUALBOOT_COOKIE_SLOTS        16U
+#define DUALBOOT_COOKIE_MAX_HAMMING  24U
+#define DUALBOOT_COOKIE_MIN_MATCHES  8U
+
 /* Independent 4 KiB PIC trampoline page inside UEFI_FD_Reserved (disjoint from UEFI_Stack!) */
 #define DUALBOOT_DIRECT_TRAMP_PA     0xA75FE000ULL
 #define DUALBOOT_DIRECT_TRAMP_SIZE   0x00001000ULL
@@ -113,6 +122,8 @@ typedef BOOLEAN  DB_BOOL;
 #define DB_KEY_CONFIRM_COOLDOWN_US   250000ULL   /* 250 ms anti-double-fire for Power/Enter */
 #define DB_KEY_POST_NAV_GUARD_US     180000ULL   /* 180 ms settle after card/page change before Enter */
 #define DB_KEY_ESC_COOLDOWN_US       250000ULL   /* 250 ms debounce for Vol+ & Vol- chord */
+#define DB_KEY_POST_ESC_NAV_GUARD_US 160000ULL   /* 160 ms ghost-key mask after ESC chord release */
+#define DB_BOOT_HOLD_CONFIRM_SAMPLES 2U          /* Consecutive SPMI samples to reject boot-entry glitch */
 #define DB_TOUCH_INIT_SETTLE_US      120000ULL   /* 120 ms cold touch settle mask */
 #define DB_TOUCH_MIN_TAP_US          18000ULL    /* 18 ms minimum contact duration (reject EMI spikes) */
 #define DB_TOUCH_MAX_TAP_US          1200000ULL  /* 1.2 s max tap duration (long hold != tap) */
@@ -224,6 +235,35 @@ typedef struct {
   DB_BOOL  Armed;
   DB_U64   ArmedAtUs;
 } DUALBOOT_SAFE_REC_STATE;
+
+/* Boot-entry volume hold glitch-filter & dual-key cancel state machine */
+#define DB_BOOT_HOLD_IDLE            0U
+#define DB_BOOT_HOLD_DEBOUNCING      1U
+#define DB_BOOT_HOLD_ACTIVE_RECOVERY 2U
+#define DB_BOOT_HOLD_ACTIVE_WARM     3U
+#define DB_BOOT_HOLD_CANCELLED       4U
+
+typedef struct {
+  DB_U8    TargetKey;        /* 0=none, 1=Vol- (Recovery), 2=Vol+ (Warm Android) */
+  DB_U8    StableSamples;    /* Consecutive clean single-key samples observed */
+  DB_BOOL  Active;
+} DUALBOOT_BOOT_HOLD_STATE;
+
+/* Structured VIRT_WDT warm-reboot fallback telemetry (zero heap, zero self-echo) */
+typedef struct {
+  DB_U32   BanksMask;        /* bit 0 = Bank A mapped, bit 1 = Bank B mapped */
+  DB_U32   VerifyA;          /* 0..16 Hamming-verified cookie copies read back in Bank A */
+  DB_U32   VerifyB;          /* 0..16 Hamming-verified cookie copies read back in Bank B */
+  DB_U64   WaitMs;           /* Programmed VIRT_WDT bite window (200 or 1000 ms) */
+  DB_U64   StallUs;          /* Bounded wait margin before escalating to PSCI */
+  DB_U64   SetRc;            /* SMC VIRT_WDT_SET_TIME return value */
+  DB_U64   CtlRc;            /* SMC VIRT_WDT_CONTROL return value */
+  DB_U64   PetRc;            /* SMC VIRT_WDT_PET return value */
+  DB_BOOL  WdtArmed;         /* TRUE iff SetRc==0 && CtlRc==0 && PetRc==0 */
+  DB_BOOL  EscalatedPsci;    /* TRUE if WDT failed or timed out and escalated to PSCI */
+  char     Reason[36];       /* Sanitized trigger reason */
+  char     SerialLine[224];  /* Formatted single-line [DualBoot-WDT] telemetry */
+} DUALBOOT_WDT_TELEMETRY;
 
 /* Zero-write pre-boot RAMOOPS / XNU panic diagnostic summary */
 #define DUALBOOT_LOG_VIEW_PAGE_LINES  12U
@@ -800,12 +840,16 @@ DualBootValidateMemoryMap (
   DB_U32  Count = (DB_U32)(MapSize / DescSize);
   if (DescCountOut) *DescCountOut = Count;
 
-  /* Verify live SP does not collide with Trampoline or Kernel target */
+  /* Verify live SP (both descending call frame [SpPage-8K..SpPage) and current frame
+   * [SpPage..SpPage+16K)) does not collide with Trampoline, Kernel target, or FDT */
   if (LiveSp != 0ULL) {
     DB_U64  SpPage = LiveSp & ~0xFFFULL;
-    if (DualBootRangesOverlap (SpPage, 0x4000ULL, TrampolinePa, DUALBOOT_DIRECT_TRAMP_SIZE) ||
-        DualBootRangesOverlap (SpPage, 0x4000ULL, DstPa, ImageSize)) {
-      if (ErrOut) *ErrOut = "live SP overlaps trampoline/kernel";
+    DB_U64  SpLow  = (SpPage >= 0x2000ULL) ? (SpPage - 0x2000ULL) : 0ULL;
+    DB_U64  SpSpan = (SpPage - SpLow) + 0x4000ULL;
+    if (DualBootRangesOverlap (SpLow, SpSpan, TrampolinePa, DUALBOOT_DIRECT_TRAMP_SIZE) ||
+        DualBootRangesOverlap (SpLow, SpSpan, DstPa, ImageSize) ||
+        DualBootRangesOverlap (SpLow, SpSpan, FdtPa, FdtTotalSize)) {
+      if (ErrOut) *ErrOut = "live SP overlaps trampoline/kernel/FDT";
       return DB_FALSE;
     }
   }
@@ -834,6 +878,10 @@ DualBootValidateMemoryMap (
   }
   if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, TrampolinePa, DUALBOOT_DIRECT_TRAMP_SIZE, DB_TRUE)) {
     if (ErrOut) *ErrOut = "trampoline hole or Runtime/MMIO conflict";
+    return DB_FALSE;
+  }
+  if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, DUALBOOT_HANDOFF_PA, sizeof (DUALBOOT_HANDOFF), DB_TRUE)) {
+    if (ErrOut) *ErrOut = "handoff record hole or Runtime/MMIO conflict";
     return DB_FALSE;
   }
   if (!DualBootMemRangeCoveredClean (MapBytes, MapSize, DescSize, SelfEntryPa, 0x1000ULL, DB_TRUE)) {
@@ -1208,8 +1256,8 @@ DualBootInputMarkPageSwitch (
   }
 }
 
-/* Returns TRUE iff keystroke passes debounce & post-navigation settle guard.
- * ScanCode: 1=SCAN_UP, 2=SCAN_DOWN, 0x17=SCAN_ESC; IsConfirm: CR/LF/Space. */
+/* Returns TRUE iff keystroke passes debounce, post-ESC ghost mask, & post-navigation settle guard.
+ * ScanCode: 1=SCAN_UP, 2=SCAN_DOWN, 0x17=SCAN_ESC; IsConfirm: CR/LF/Space/Power. */
 static inline DB_BOOL
 DualBootKeyDebounceAllow (
   DUALBOOT_INPUT_GUARD  *G,
@@ -1220,35 +1268,122 @@ DualBootKeyDebounceAllow (
 {
   if (G == NULL) return DB_TRUE;
   if (ScanCode == 0x17U) { /* SCAN_ESC */
-    if (G->LastEscUs != 0ULL && NowUs >= G->LastEscUs &&
-        (NowUs - G->LastEscUs) < DB_KEY_ESC_COOLDOWN_US) {
-      return DB_FALSE;
+    if (G->LastEscUs != 0ULL) {
+      if (NowUs < G->LastEscUs) {
+        G->LastEscUs = NowUs;
+        return DB_FALSE;
+      }
+      if ((NowUs - G->LastEscUs) < DB_KEY_ESC_COOLDOWN_US) {
+        return DB_FALSE;
+      }
     }
     G->LastEscUs = NowUs;
     return DB_TRUE;
   }
   if (ScanCode == 1U || ScanCode == 2U) { /* SCAN_UP / SCAN_DOWN */
-    if (G->LastNavUs != 0ULL && NowUs >= G->LastNavUs &&
-        (NowUs - G->LastNavUs) < DB_KEY_NAV_COOLDOWN_US) {
+    /* Reject ghost single-key release events right after releasing a Vol+/Vol- ESC chord */
+    if (G->LastEscUs != 0ULL && NowUs >= G->LastEscUs &&
+        (NowUs - G->LastEscUs) < DB_KEY_POST_ESC_NAV_GUARD_US) {
       return DB_FALSE;
+    }
+    if (G->LastNavUs != 0ULL) {
+      if (NowUs < G->LastNavUs) {
+        G->LastNavUs = NowUs;
+        return DB_FALSE;
+      }
+      if ((NowUs - G->LastNavUs) < DB_KEY_NAV_COOLDOWN_US) {
+        return DB_FALSE;
+      }
     }
     G->LastNavUs   = NowUs;
     G->LastNavScan = ScanCode;
     return DB_TRUE;
   }
   if (IsConfirm) {
-    if (G->LastConfirmUs != 0ULL && NowUs >= G->LastConfirmUs &&
-        (NowUs - G->LastConfirmUs) < DB_KEY_CONFIRM_COOLDOWN_US) {
+    if (G->LastConfirmUs != 0ULL) {
+      if (NowUs < G->LastConfirmUs) {
+        G->LastConfirmUs = NowUs;
+        return DB_FALSE;
+      }
+      if ((NowUs - G->LastConfirmUs) < DB_KEY_CONFIRM_COOLDOWN_US) {
+        return DB_FALSE;
+      }
+    }
+    if (G->LastPageChangeUs != 0ULL) {
+      if (NowUs < G->LastPageChangeUs) {
+        G->LastPageChangeUs = NowUs;
+        return DB_FALSE;
+      }
+      if ((NowUs - G->LastPageChangeUs) < DB_KEY_POST_NAV_GUARD_US) {
+        return DB_FALSE;
+      }
+    }
+    /* Block accidental Power/Enter immediately after moving card selection via Vol+/Vol- */
+    if (G->LastSelectionChangeUs != 0ULL) {
+      if (NowUs < G->LastSelectionChangeUs) {
+        G->LastSelectionChangeUs = NowUs;
+        return DB_FALSE;
+      }
+      if ((NowUs - G->LastSelectionChangeUs) < DB_KEY_POST_NAV_GUARD_US) {
+        return DB_FALSE;
+      }
+    }
+    if (G->LastNavUs != 0ULL && NowUs >= G->LastNavUs &&
+        (NowUs - G->LastNavUs) < DB_KEY_POST_NAV_GUARD_US) {
       return DB_FALSE;
     }
-    if (G->LastPageChangeUs != 0ULL && NowUs >= G->LastPageChangeUs &&
-        (NowUs - G->LastPageChangeUs) < DB_KEY_POST_NAV_GUARD_US) {
+    if (G->LastEscUs != 0ULL && NowUs >= G->LastEscUs &&
+        (NowUs - G->LastEscUs) < DB_KEY_POST_ESC_NAV_GUARD_US) {
       return DB_FALSE;
     }
     G->LastConfirmUs = NowUs;
     return DB_TRUE;
   }
   return DB_TRUE;
+}
+
+/* Boot-entry hardware volume-hold glitch filter & dual-key mutual-cancel state machine.
+ * Requires DB_BOOT_HOLD_CONFIRM_SAMPLES consecutive identical single-key samples to arm,
+ * and immediately cancels if both keys are pressed simultaneously or the target key lifts. */
+static inline DB_U32
+DualBootBootHoldStep (
+  DUALBOOT_BOOT_HOLD_STATE  *St,
+  DB_BOOL                   VolDownHeld,
+  DB_BOOL                   VolUpHeld
+  )
+{
+  if (St == NULL) return DB_BOOT_HOLD_IDLE;
+  DB_U8  SampleKey = 0U;
+  if (VolDownHeld && !VolUpHeld)      SampleKey = 1U;
+  else if (VolUpHeld && !VolDownHeld) SampleKey = 2U;
+
+  if (!St->Active) {
+    if (SampleKey == 0U) {
+      St->TargetKey     = 0U;
+      St->StableSamples = 0U;
+      return DB_BOOT_HOLD_IDLE;
+    }
+    if (St->TargetKey == SampleKey) {
+      if (St->StableSamples < 255U) St->StableSamples++;
+    } else {
+      St->TargetKey     = SampleKey;
+      St->StableSamples = 1U;
+    }
+    if (St->StableSamples >= DB_BOOT_HOLD_CONFIRM_SAMPLES) {
+      St->Active = DB_TRUE;
+      return (SampleKey == 1U) ? DB_BOOT_HOLD_ACTIVE_RECOVERY : DB_BOOT_HOLD_ACTIVE_WARM;
+    }
+    return DB_BOOT_HOLD_DEBOUNCING;
+  }
+
+  /* Once active, any release OR simultaneous press of opposite key cancels cleanly */
+  if (SampleKey != St->TargetKey) {
+    St->Active        = DB_FALSE;
+    St->TargetKey     = 0U;
+    St->StableSamples = 0U;
+    return DB_BOOT_HOLD_CANCELLED;
+  }
+  return (St->TargetKey == 1U) ? DB_BOOT_HOLD_ACTIVE_RECOVERY : DB_BOOT_HOLD_ACTIVE_WARM;
 }
 
 /* Touch tap qualification (rejects EMI spikes, long holds, multi-touch palms, rapid bounces) */
@@ -1343,6 +1478,235 @@ DualBootFallbackWdtStallUs (
   if (WaitMs < 200ULL)  WaitMs = 200ULL;
   if (WaitMs > 1500ULL) WaitMs = 1500ULL;
   return (WaitMs + 500ULL) * 1000ULL;
+}
+
+/* Pure-integer SWAR popcount64 (zero loops, FP_ARITH=0, exact match for BootShim _CountCookie) */
+static inline DB_U32
+DualBootPopcount64 (
+  DB_U64  X
+  )
+{
+  X = X - ((X >> 1) & 0x5555555555555555ULL);
+  X = (X & 0x3333333333333333ULL) + ((X >> 2) & 0x3333333333333333ULL);
+  X = (X + (X >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+  return (DB_U32)((X * 0x0101010101010101ULL) >> 56);
+}
+
+/* Read-only 16-slot Hamming-tolerant cookie verifier matching BootShim.Dualboot.S _CountCookie
+ * (<= 24 differing bits out of 128 per slot; >= 8/16 valid slots triggers warm-reboot Android). */
+static inline DB_U32
+DualBootCountCookieMatchesRo (
+  const DB_U8  *Bank256,
+  DB_U32       *MaxHammingOut
+  )
+{
+  if (MaxHammingOut != NULL) *MaxHammingOut = 0U;
+  if (Bank256 == NULL) return 0U;
+  DB_U32  Matches = 0U;
+  DB_U32  MaxDist = 0U;
+  for (DB_U32 i = 0U; i < DUALBOOT_COOKIE_SLOTS; i++) {
+    DB_U64  Lo = DualBootReadLe64 (Bank256 + (DB_U64)i * 16ULL);
+    DB_U64  Hi = DualBootReadLe64 (Bank256 + (DB_U64)i * 16ULL + 8ULL);
+    DB_U32  Dist = DualBootPopcount64 (Lo ^ DUALBOOT_COOKIE_MAGIC_LO) +
+                   DualBootPopcount64 (Hi ^ DUALBOOT_COOKIE_MAGIC_HI);
+    if (Dist <= DUALBOOT_COOKIE_MAX_HAMMING) {
+      Matches++;
+      if (Dist > MaxDist) MaxDist = Dist;
+    }
+  }
+  if (MaxHammingOut != NULL) *MaxHammingOut = MaxDist;
+  return Matches;
+}
+
+/* Format structured, sanitized, zero-heap [DualBoot-WDT] warm-reboot fallback telemetry */
+static inline void
+DualBootFormatWdtTelemetry (
+  const char              *Reason,
+  DB_U32                  BanksMask,
+  DB_U32                  VerifyA,
+  DB_U32                  VerifyB,
+  DB_U64                  WaitMs,
+  DB_U64                  SetRc,
+  DB_U64                  CtlRc,
+  DB_U64                  PetRc,
+  DB_BOOL                 EscalatedPsci,
+  DUALBOOT_WDT_TELEMETRY  *Out
+  )
+{
+  if (Out == NULL) return;
+  DB_U8  *ZeroP = (DB_U8 *)Out;
+  for (DB_U32 i = 0U; i < (DB_U32)sizeof (*Out); i++) ZeroP[i] = 0U;
+
+  Out->BanksMask     = BanksMask & 0x3U;
+  Out->VerifyA       = (VerifyA > DUALBOOT_COOKIE_SLOTS) ? DUALBOOT_COOKIE_SLOTS : VerifyA;
+  Out->VerifyB       = (VerifyB > DUALBOOT_COOKIE_SLOTS) ? DUALBOOT_COOKIE_SLOTS : VerifyB;
+  Out->WaitMs        = WaitMs;
+  Out->StallUs       = DualBootFallbackWdtStallUs (WaitMs);
+  Out->SetRc         = SetRc;
+  Out->CtlRc         = CtlRc;
+  Out->PetRc         = PetRc;
+  Out->WdtArmed      = (SetRc == 0ULL && CtlRc == 0ULL && PetRc == 0ULL) ? DB_TRUE : DB_FALSE;
+  Out->EscalatedPsci = (EscalatedPsci || !Out->WdtArmed) ? DB_TRUE : DB_FALSE;
+
+  /* Sanitize trigger reason into compact token-safe ASCII ([A-Za-z0-9_.:/-]) */
+  DB_U32  RPos = 0U;
+  if (Reason != NULL) {
+    for (DB_U32 i = 0U; Reason[i] != '\0' && RPos + 1U < (DB_U32)sizeof (Out->Reason); i++) {
+      DB_U8  c = (DB_U8)Reason[i];
+      DB_BOOL  Safe = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+                       c == '.' || c == ':' || c == '/');
+      if (Safe) {
+        Out->Reason[RPos++] = (char)c;
+      } else if (c == ' ' && RPos > 0U && Out->Reason[RPos - 1U] != '_') {
+        Out->Reason[RPos++] = '_';
+      }
+    }
+  }
+  if (RPos == 0U) {
+    (void)DualBootBufAppendStr (Out->Reason, (DB_U32)sizeof (Out->Reason), 0U, "unspecified");
+  } else {
+    Out->Reason[RPos] = '\0';
+  }
+
+  DB_U32  Sp = 0U;
+  const DB_U32  Cap = (DB_U32)sizeof (Out->SerialLine);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, "[DualBoot-WDT] reason=");
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, Out->Reason);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " banks=");
+  Sp = DualBootBufAppendHex64 (Out->SerialLine, Cap, Sp, (DB_U64)Out->BanksMask, 1U);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " verify=");
+  Sp = DualBootBufAppendU32 (Out->SerialLine, Cap, Sp, Out->VerifyA);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, "/");
+  Sp = DualBootBufAppendU32 (Out->SerialLine, Cap, Sp, Out->VerifyB);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " wait_ms=");
+  Sp = DualBootBufAppendU32 (Out->SerialLine, Cap, Sp, (DB_U32)((Out->WaitMs > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : Out->WaitMs));
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " stall_ms=");
+  Sp = DualBootBufAppendU32 (Out->SerialLine, Cap, Sp, (DB_U32)(Out->StallUs / 1000ULL));
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " set=");
+  Sp = DualBootBufAppendHex64 (Out->SerialLine, Cap, Sp, Out->SetRc, 1U);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " ctl=");
+  Sp = DualBootBufAppendHex64 (Out->SerialLine, Cap, Sp, Out->CtlRc, 1U);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, " pet=");
+  Sp = DualBootBufAppendHex64 (Out->SerialLine, Cap, Sp, Out->PetRc, 1U);
+  Sp = DualBootBufAppendStr (Out->SerialLine, Cap, Sp, Out->EscalatedPsci ? " mode=psci" : " mode=wdt");
+  (void)Sp;
+}
+
+/* Pure-integer, zero-heap, thread-safe FIPS 180-4 SHA-256 (FP_ARITH=0, 0 mutable globals) */
+static inline DB_U32
+DualBootRotr32 (
+  DB_U32  X,
+  DB_U32  N
+  )
+{
+  return (X >> N) | (X << (32U - N));
+}
+
+static inline void
+DualBootSha256Transform (
+  DB_U32       State[8],
+  const DB_U8  Block[64]
+  )
+{
+  static const DB_U32  K[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+  };
+  DB_U32  W[64];
+  for (DB_U32 i = 0U; i < 16U; i++) {
+    W[i] = DualBootReadBe32 (Block + i * 4U);
+  }
+  for (DB_U32 i = 16U; i < 64U; i++) {
+    DB_U32  S0 = DualBootRotr32 (W[i - 15U], 7U) ^ DualBootRotr32 (W[i - 15U], 18U) ^ (W[i - 15U] >> 3);
+    DB_U32  S1 = DualBootRotr32 (W[i - 2U], 17U) ^ DualBootRotr32 (W[i - 2U], 19U) ^ (W[i - 2U] >> 10);
+    W[i] = W[i - 16U] + S0 + W[i - 7U] + S1;
+  }
+  DB_U32  A = State[0], B = State[1], C = State[2], D = State[3];
+  DB_U32  E = State[4], F = State[5], G = State[6], H = State[7];
+  for (DB_U32 i = 0U; i < 64U; i++) {
+    DB_U32  S1   = DualBootRotr32 (E, 6U) ^ DualBootRotr32 (E, 11U) ^ DualBootRotr32 (E, 25U);
+    DB_U32  Ch   = (E & F) ^ ((~E) & G);
+    DB_U32  Tmp1 = H + S1 + Ch + K[i] + W[i];
+    DB_U32  S0   = DualBootRotr32 (A, 2U) ^ DualBootRotr32 (A, 13U) ^ DualBootRotr32 (A, 22U);
+    DB_U32  Maj  = (A & B) ^ (A & C) ^ (B & C);
+    DB_U32  Tmp2 = S0 + Maj;
+    H = G; G = F; F = E; E = D + Tmp1;
+    D = C; C = B; B = A; A = Tmp1 + Tmp2;
+  }
+  State[0] += A; State[1] += B; State[2] += C; State[3] += D;
+  State[4] += E; State[5] += F; State[6] += G; State[7] += H;
+}
+
+static inline void
+DualBootSha256Ro (
+  const DB_U8  *Data,
+  DB_U64       Len,
+  DB_U8        OutDigest[32]
+  )
+{
+  if (OutDigest == NULL) return;
+  DB_U32  State[8] = {
+    0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+    0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+  };
+  DB_U64  Off = 0ULL;
+  if (Data != NULL) {
+    while (Off + 64ULL <= Len) {
+      DualBootSha256Transform (State, Data + Off);
+      Off += 64ULL;
+    }
+  } else {
+    Len = 0ULL;
+  }
+  DB_U8  Tail[64];
+  for (DB_U32 i = 0U; i < 64U; i++) Tail[i] = 0U;
+  DB_U32  Rem = (DB_U32)(Len - Off);
+  for (DB_U32 i = 0U; i < Rem; i++) Tail[i] = Data[Off + (DB_U64)i];
+  Tail[Rem] = 0x80U;
+  if (Rem >= 56U) {
+    DualBootSha256Transform (State, Tail);
+    for (DB_U32 i = 0U; i < 64U; i++) Tail[i] = 0U;
+  }
+  DB_U64  BitLen = Len << 3;
+  for (DB_U32 i = 0U; i < 8U; i++) {
+    Tail[56U + i] = (DB_U8)((BitLen >> (56U - i * 8U)) & 0xFFULL);
+  }
+  DualBootSha256Transform (State, Tail);
+  for (DB_U32 i = 0U; i < 8U; i++) {
+    OutDigest[i * 4U + 0U] = (DB_U8)((State[i] >> 24) & 0xFFU);
+    OutDigest[i * 4U + 1U] = (DB_U8)((State[i] >> 16) & 0xFFU);
+    OutDigest[i * 4U + 2U] = (DB_U8)((State[i] >> 8)  & 0xFFU);
+    OutDigest[i * 4U + 3U] = (DB_U8)(State[i] & 0xFFU);
+  }
+}
+
+static inline void
+DualBootFormatHexBytesLower (
+  const DB_U8  *Bytes,
+  DB_U32       ByteLen,
+  char         *OutBuf,
+  DB_U32       OutCap
+  )
+{
+  static const char  HexL[16] = {
+    '0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'
+  };
+  if (OutBuf == NULL || OutCap == 0U) return;
+  DB_U32  Pos = 0U;
+  if (Bytes != NULL) {
+    for (DB_U32 i = 0U; i < ByteLen && Pos + 2U < OutCap; i++) {
+      OutBuf[Pos++] = HexL[(Bytes[i] >> 4) & 0xFU];
+      OutBuf[Pos++] = HexL[Bytes[i] & 0xFU];
+    }
+  }
+  OutBuf[Pos] = '\0';
 }
 
 /* Overlap-safe byte copy helper (reference C model for host unit testing) */
@@ -1618,6 +1982,7 @@ DualBootAnalyzeLinearLogRo (
     if (Len > 0U &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Preflight]", NULL) &&
+        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-WDT]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL))
     {
       DB_U32  Pos = 0U;
@@ -1966,6 +2331,8 @@ DualBootExtractLogViewRo (
       const DB_U8  *Line = LogBuf + Off;
       if (Len > 0U &&
           !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
+          !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Preflight]", NULL) &&
+          !DualBootBytesFindSubstr (Line, Len, "[DualBoot-WDT]", NULL) &&
           !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL)) {
         DualBootCopySanitizedExcerpt (Line, Len, TmpLine, (DB_U32)sizeof (TmpLine));
         if (TmpLine[0] != '\0') {
@@ -2016,6 +2383,7 @@ DualBootExtractLogViewRo (
     if (Len > 0U &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Preflight]", NULL) &&
+        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-WDT]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL)) {
       DualBootCopySanitizedExcerpt (Line, Len, TmpLine, (DB_U32)sizeof (TmpLine));
       if (TmpLine[0] != '\0') {
@@ -2163,7 +2531,20 @@ DualBootEvaluatePreflightRo (
       }
     } else {
       FailStage = "CRC FAIL";
-      FailWhy   = (HdrErr != NULL) ? HdrErr : "invalid handoff";
+      if (HdrErr != NULL) {
+        DB_U32  ELen = DualBootCStrLen (HdrErr);
+        if (DualBootBytesFindSubstr ((const DB_U8 *)HdrErr, ELen, "magic", NULL)) {
+          FailStage = "MAGIC FAIL";
+        } else if (DualBootBytesFindSubstr ((const DB_U8 *)HdrErr, ELen, "checksum", NULL)) {
+          FailStage = "CRC FAIL";
+        } else if (DualBootBytesFindSubstr ((const DB_U8 *)HdrErr, ELen, "overlap", NULL) ||
+                   DualBootBytesFindSubstr ((const DB_U8 *)HdrErr, ELen, "conflict", NULL)) {
+          FailStage = "OVERLAP FAIL";
+        } else {
+          FailStage = "BOUNDS FAIL";
+        }
+      }
+      FailWhy = (HdrErr != NULL) ? HdrErr : "invalid handoff";
     }
   }
 
@@ -2223,8 +2604,12 @@ DualBootEvaluatePreflightRo (
       P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "SAFE (try=");
       P2 = DualBootBufAppendU32 (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, (DB_U32)Out->SlotBTries);
       P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, ")");
+    } else if (!SlotMeta->SlotB.Present) {
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "MISS");
+    } else if (SlotMeta->SlotB.Unbootable) {
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "UNBOOT");
     } else {
-      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "WARN");
+      P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2, "UNSAFE(!OK)");
     }
     P2 = DualBootBufAppendStr (Out->Line2, (DB_U32)sizeof (Out->Line2), P2,
                                Out->VendorBootAPresent ? "  \xB7  VB_A: OK" : "  \xB7  VB_A: MISS");
@@ -2380,7 +2765,8 @@ DualBootFormatPreflightDetailRo (
     Pos = DualBootBufAppendHex64 (Out->Lines[Row], Cap, Pos, B->RawAttributes, 16U);
     Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, " try=");
     Pos = DualBootBufAppendU32 (Out->Lines[Row], Cap, Pos, (DB_U32)B->TriesRemaining);
-    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, BSafe ? " SAFE" : " WARN");
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos,
+                                BSafe ? " SAFE" : (B->Unbootable ? " UNBOOT" : " UNSAFE(!OK)"));
     Out->LineTone[Row] = BSafe ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
   } else {
     Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "LUN4 GPT unavailable / boot_b missing");
