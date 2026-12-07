@@ -1,0 +1,231 @@
+--- a/PrimeShaders.h
++++ b/PrimeShaders.h
+@@ -109,9 +109,27 @@
+ static void appendLine(const std::string &path, const std::string &line) {
+     if (FILE *f = fopen(path.c_str(), "a")) {fprintf(f, "%s\n", line.c_str()); fclose(f);}
+ }
++// G26-v58 (M26-2): Omit per-function fsync() (page cache survives process crash; eliminates ~97s STIME
++// UFS barrier storm & /m2v directory mtime churn during shader priming).
+ static void writeCurrent(const std::string &path, const std::string &line) {
+-    if (FILE *f = fopen(path.c_str(), "w")) {fprintf(f, "%s\n", line.c_str()); fflush(f); fsync(fileno(f)); fclose(f);}
+-}
++    if (FILE *f = fopen(path.c_str(), "w")) {fprintf(f, "%s\n", line.c_str()); fflush(f); fclose(f);}
++}
++// G26-v58 (M26-2): Per-library RAII buffered log writer (replaces per-function fopen/fclose storm).
++struct BatchLogWriter {
++    std::string path;
++    FILE *f = nullptr;
++    explicit BatchLogWriter(std::string p) : path(std::move(p)) {}
++    ~BatchLogWriter() { close(); }
++    BatchLogWriter(const BatchLogWriter &) = delete;
++    BatchLogWriter &operator=(const BatchLogWriter &) = delete;
++    void append(const std::string &line) {
++        if (!f) f = fopen(path.c_str(), "a");
++        if (f) fprintf(f, "%s\n", line.c_str());
++    }
++    void close() {
++        if (f) { fflush(f); fclose(f); f = nullptr; }
++    }
++};
+ static uint64_t nowMs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;}
+
+ static std::string bootSession() {
+@@ -187,6 +205,59 @@
+     }();
+     return on;
+ }
++// G26-v58 (M26-3): Read-only thermal guard (hw.nx789j_fan_stats, rate-limited 5s, kill-switch NATIVE_METAL_PRIME_THERMAL=0).
++static bool primeThermalGuardEnabled() {
++    static const bool on = []() {
++        const char *env = getenv("NATIVE_METAL_PRIME_THERMAL");
++        return !(env && !strcmp(env, "0"));
++    }();
++    return on;
++}
++static int parseDeciCField(const char *text, const char *key) {
++    if (!text || !key) return 0;
++    const char *p = strstr(text, key);
++    if (!p) return 0;
++    p += strlen(key);
++    char *end = nullptr;
++    const long v = strtol(p, &end, 10);
++    if (end == p || v < 0 || v > 1500) return 0;
++    return (int)v;
++}
++static unsigned primeThermalBackoffMs() {
++    if (!primeThermalGuardEnabled()) return 0;
++    static uint64_t lastSampleMs = 0;
++    static int cachedSocDc = 0, cachedBattDc = 0;
++    static bool thermalPaused = false;
++    const uint64_t now = nowMs();
++    if (!lastSampleMs || now - lastSampleMs >= 5000ull) {
++        lastSampleMs = now;
++        char buf[256] = {};
++        size_t len = sizeof(buf) - 1;
++        if (sysctlbyname("hw.nx789j_fan_stats", buf, &len, nullptr, 0) == 0 && len > 0) {
++            buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = 0;
++            cachedSocDc = parseDeciCField(buf, "soc_dc=");
++            cachedBattDc = parseDeciCField(buf, "batt_dc=");
++        } else {
++            cachedSocDc = 0;
++            cachedBattDc = 0;
++        }
++    }
++    if (cachedSocDc >= 520 || cachedBattDc >= 410) {
++        thermalPaused = true;
++        return 5000u;
++    }
++    if (thermalPaused) {
++        const bool socCool = (cachedSocDc <= 0) || (cachedSocDc < 480);
++        const bool battCool = (cachedBattDc <= 0) || (cachedBattDc < 390);
++        if (socCool && battCool) {
++            thermalPaused = false;
++            return 0u;
++        }
++        return 5000u;
++    }
++    if (cachedSocDc >= 480 || cachedBattDc >= 390) return 250u;
++    return 0u;
++}
+ #endif
+ static uint64_t waitForQuiet() {
+ #if TARGET_OS_OSX
+@@ -216,6 +287,15 @@
+     // sustained >=4 Hz rendering; 5s soft cap only for low-rate <4 Hz background ticks).
+     for (;;) {
+         if (stopping()) return nowMs() - began;
++        const unsigned thMs = primeThermalBackoffMs();
++        if (thMs >= 1000u) {
++            if (!countedYield) {native_prime_yields = native_prime_yields + 1; countedYield = true;}
++            native_prime_compiling = 2;
++            for (unsigned slept = 0; slept < thMs && !stopping(); slept += 500u) usleep(500000);
++            continue;
++        } else if (thMs > 0u) {
++            usleep(thMs * 1000u);
++        }
+         const uint64_t now = nowMs();
+         const unsigned c250 = native_bridge_metal_recent_commits(250000);
+         const unsigned c1000 = native_bridge_metal_recent_commits(1000000);
+@@ -416,8 +496,12 @@
+ static std::string library(id<MTLDevice> device, const std::string &path, const std::string &current, const std::set<std::string> &bad,
+                            const std::string &functionsPath, const std::set<std::string> &functionsDone,
+                            const std::string &refusedPath, const std::set<std::string> &refusedDone,
+-                           const std::string &build, bool &complete) {
++                           const std::string &build, bool &complete, bool &settled) {
+     complete = false;
++    settled = false;
++    bool currentWritten = false;
++    BatchLogWriter fnWriter(functionsPath);
++    BatchLogWriter refWriter(refusedPath);
+     unsigned kernels = 0, renders = 0, made = 0, refused = 0, skipped = 0, zeroed = 0, linkedMade = 0, halfMade = 0;
+     const unsigned earlierRefusals = native_prime_functions_refused;
+     uint64_t waited = 0;
+@@ -430,7 +514,11 @@
+         native_prime_compiling = 3;
+         id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(path.c_str())] error:&error];
+         native_prime_compiling = 0;
+-        if (!lib) return path + " library refused: " + (error ? error.localizedDescription.UTF8String : "no error");
++        if (!lib) {
++            // Permanent foreign Apple archive / unreadable metallib: settle so reboot skips O(1).
++            settled = true;
++            return path + " library refused: " + (error ? error.localizedDescription.UTF8String : "no error");
++        }
+         NSArray<NSString *> *names = lib.functionNames;
+         NSSet<NSString *> *nameSet = [NSSet setWithArray:names];
+         NSArray<NSString *> *entries = [lib respondsToSelector:@selector(nb_primeFunctionNames)] ? [(NSObject *)lib nb_primeFunctionNames] : names;
+@@ -450,7 +538,7 @@
+                 if (primeYieldEnabled()) {native_prime_compiling = 0; waited += waitForQuiet(); native_prime_compiling = 3;}
+ #endif
+                 id<MTLFunction> function = defaultFunction(lib, name, zeroed);
+-                if (!function) {native_prime_compiling = 0; ++refused; native_prime_functions_refused = earlierRefusals + refused; appendLine(refusedPath, attemptKey); report(path, name.UTF8String); continue;}
++                if (!function) {native_prime_compiling = 0; ++refused; native_prime_functions_refused = earlierRefusals + refused; refWriter.append(attemptKey); report(path, name.UTF8String); continue;}
+                 const MTLFunctionType type = function.functionType;
+                 if (type != MTLFunctionTypeKernel && type != MTLFunctionTypeVertex) {
+                     native_prime_compiling = 0;
+@@ -461,6 +549,7 @@
+                 }
+                 waited += waitForQuiet();
+                 writeCurrent(current, doneKey);
++                currentWritten = true;
+                 native_prime_compiling = 1;
+                 bool ok = false;
+                 @try {
+@@ -511,7 +600,7 @@
+                     ok = false;
+                 }
+                 native_prime_compiling = 0;
+-                appendLine(ok ? functionsPath : refusedPath, ok ? doneKey : attemptKey);
++                if (ok) fnWriter.append(doneKey); else refWriter.append(attemptKey);
+                 ok ? ++made : ++refused;
+                 if (ok) native_prime_made = native_prime_made + 1;
+                 if (!ok && firstRefusal.empty()) {
+@@ -523,19 +612,24 @@
+                 native_prime_functions_refused = earlierRefusals + refused;
+                 report(path, name.UTF8String);
+                 error = nil;
+-                // G14/v27: 60 ms pacing avoids resonating with m2v-reaper's 20 ms QUIET_NANOS window.
++                // G14/v27 + G26-v58 (M26-3): 60 ms active desktop pacing, 300 ms gentle dark-screen/deep-idle pacing (>=30s no commits).
+ #if !TARGET_OS_OSX
+-                usleep(primeYieldEnabled() ? 60000 : 20000);
++                const unsigned paceUs = !primeYieldEnabled() ? 20000u
++                    : (native_bridge_metal_last_commit_age_us() >= 30000000ull ? 300000u : 60000u);
++                usleep(paceUs);
+ #else
+                 usleep(20000);
+ #endif
+             }
+         }
+     }
+-    unlink(current.c_str());
++    fnWriter.close();
++    refWriter.close();
++    if (currentWritten) unlink(current.c_str());
+     native_prime_functions_refused = earlierRefusals + refused;
+     native_prime_functions_skipped = native_prime_functions_skipped + skipped;
+     complete = refused == 0 && skipped == 0;
++    settled = !stopping();
+     char line[200];
+     snprintf(line, sizeof line, " kernels=%u renders=%u made=%u half=%u zeroed=%u linked=%u refused=%u skipped=%u ms=%llu waited=%llu", kernels, renders,
+              made, halfMade, zeroed, linkedMade, refused, skipped, (unsigned long long)(nowMs() - began), (unsigned long long)waited);
+@@ -636,8 +730,8 @@
+         // The runtime's and Turnip's builds end the id: a newer one primes every library again (buildId()).
+         const std::string id = path + "\t" + std::to_string((long long)st.st_size) + "\t" + std::to_string((long long)st.st_mtimespec.tv_sec) + "\t" + build;
+         if (done.count(id)) continue;
+-        bool complete = false;
+-        appendLine(logPath, library(device, path, current, bad, functionsPath, functionsDone, refusedPath, refusedDone, build, complete));
++        bool complete = false, settled = false;
++        appendLine(logPath, library(device, path, current, bad, functionsPath, functionsDone, refusedPath, refusedDone, build, complete, settled));
+         if (stopping()) break;
+         native_prime_libraries_primed = native_prime_libraries_primed + 1;
+         if (complete) {
+@@ -646,6 +740,8 @@
+             ++finished;
+         } else {
+             native_prime_libraries_failed = native_prime_libraries_failed + 1;
++            // G26-v58 (M26-1): Persist settled library IDs so subsequent reboots skip in O(1) (0 re-open/0 fragment spin).
++            if (settled) {appendLine(donePath, id); done.insert(id);}
+         }
+     }
+     native_prime_libraries_done = finished;
+--- a/bridge/NativeMetalArchive.rs
++++ b/bridge/NativeMetalArchive.rs
+@@ -84,7 +84,9 @@
+         2000..=3999 => 4000,
+         4000..=7999 => 8000,
+         8000..=14999 => 15000,
+-        _ => 30000,
++        15000..=29999 => 30000,
++        30000..=59999 => 60000,
++        _ => 120000,
+     }
+ }
+ fn devices() -> &'static Mutex<BTreeMap<usize, Weak<Registry>>> {
+@@ -1003,7 +1005,7 @@
+     #[test]
+     fn publish_backoff_progression_and_reset() {
+         let mut delay = 500u64;
+-        for expected in [1000, 2000, 4000, 8000, 15000, 30000, 30000] {
++        for expected in [1000, 2000, 4000, 8000, 15000, 30000, 60000, 120000, 120000] {
+             delay = publish_next_backoff_ms(delay, false);
+             assert_eq!(delay, expected);
+         }

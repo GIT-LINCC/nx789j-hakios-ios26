@@ -3167,15 +3167,36 @@ def run_offline_bundle_suite(
 
 
 def _natural_wave_key(name: str) -> List[Any]:
-    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+    norm = re.sub(r"[-_.\s]+", "-", name.strip().lower())
+    return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", norm)]
 
 
-def _load_wave_entry(path: pathlib.Path) -> Optional[Tuple[str, Dict[str, Any]]]:
-    """Load one wave verdict from either a JSON file or a signed GPU bundle directory."""
+def _canonical_wave_id(name: str) -> str:
+    """Normalize wave labels (`v58-wave7`, `v58_wave7`, `v58-wave7_bundle`) for dual-source dedup."""
+    s = name.strip().lower()
+    s = re.sub(r"(?:[-_](?:signed|bundle|verdict|live))+$", "", s)
+    return re.sub(r"[-_.\s]+", "-", s).strip("-")
+
+
+def _load_wave_entry(
+    path: pathlib.Path,
+    *,
+    verify_signed_inputs: bool = False,
+) -> Tuple[Optional[Tuple[str, Dict[str, Any]]], Optional[str]]:
+    """Load one wave verdict from either a JSON file or a signed GPU bundle directory.
+
+    Returns `(entry, integrity_error)`. When `verify_signed_inputs=True` and `path` is a signed
+    bundle directory, runs full 7-check `verify_gpu_bundle()` first and fails closed on any tamper.
+    """
     if path.is_dir():
         vp = path / "gpu_verdict.json"
         if not vp.is_file():
-            return None
+            return None, None
+        is_signed = (path / "bundle_manifest.json").is_file() and (path / "SHA256SUMS.txt").is_file()
+        if verify_signed_inputs and is_signed:
+            vr = verify_gpu_bundle(path, require_pass=False)
+            if not vr.get("overall_pass"):
+                return None, f"SIGNED_INPUT_INTEGRITY_FAILED:{path.name}:{vr.get('failures', [])[:2]}"
         obj = json.loads(vp.read_text(encoding="utf-8"))
         mp = path / "bundle_manifest.json"
         lbl = path.name
@@ -3186,45 +3207,77 @@ def _load_wave_entry(path: pathlib.Path) -> Optional[Tuple[str, Dict[str, Any]]]
                     lbl = wn
             except Exception:
                 pass
-        return (lbl, obj)
+        return (lbl, obj), None
     if path.is_file():
         obj = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(obj, dict):
-            return None
-        return (path.stem, obj)
-    return None
+            return None, None
+        return (path.stem, obj), None
+    return None, None
 
 
-def discover_gpu_trend_inputs(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
-    """Discover wave snapshots (raw *.json and signed GPU bundle directories) in natural wave order."""
+def discover_gpu_trend_inputs(
+    trend_dir: pathlib.Path,
+    *,
+    verify_signed_inputs: bool = False,
+) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str]]:
+    """Discover wave snapshots (raw *.json + signed GPU bundle dirs) in natural wave order.
+
+    Performs same-wave dual-source deduplication preferring signed bundle directories over flat
+    JSON files. When `verify_signed_inputs=True`, any tampered signed bundle fails closed (never
+    silently falls back to a flat JSON!).
+    """
     if not trend_dir.is_dir():
-        return []
+        return [], []
     valid_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
-    candidates: List[Tuple[str, pathlib.Path]] = []
+    candidates: List[Tuple[str, int, pathlib.Path]] = []
     bundle_dirs: set = set()
     for mp in sorted(trend_dir.rglob("bundle_manifest.json")):
         if mp.is_file() and (mp.parent / "gpu_verdict.json").is_file():
             bundle_dirs.add(mp.parent.resolve())
-            candidates.append((mp.parent.name, mp.parent))
+            prio = 2 if (mp.parent / "SHA256SUMS.txt").is_file() else 1
+            candidates.append((mp.parent.name, prio, mp.parent))
     for jp in sorted(trend_dir.rglob("*.json")):
         if not jp.is_file() or jp.name == "bundle_manifest.json":
             continue
         if jp.parent.resolve() in bundle_dirs:
             continue
-        candidates.append((jp.stem, jp))
-    candidates.sort(key=lambda item: _natural_wave_key(item[0]))
-    loaded: List[Tuple[str, Dict[str, Any]]] = []
-    for _, p in candidates:
+        candidates.append((jp.stem, 0, jp))
+
+    # Process higher-priority signed bundles BEFORE flat JSON so a tampered signed bundle fails closed!
+    candidates.sort(key=lambda item: (-item[1], _natural_wave_key(item[0])))
+    dedup: Dict[str, Tuple[int, str, str, Dict[str, Any]]] = {}
+    integrity_errors: List[str] = []
+    tampered_keys: set = set()
+    for raw_name, prio, p in candidates:
+        ckey = _canonical_wave_id(raw_name)
+        if ckey in tampered_keys:
+            continue
         try:
-            entry = _load_wave_entry(p)
-        except Exception:
+            entry, err = _load_wave_entry(p, verify_signed_inputs=verify_signed_inputs)
+        except Exception as exc:
+            if prio >= 2 and verify_signed_inputs:
+                integrity_errors.append(f"SIGNED_INPUT_PARSE_ERROR:{p.name}:{exc}")
+                tampered_keys.add(ckey)
+            continue
+        if err:
+            integrity_errors.append(err)
+            tampered_keys.add(ckey)
             continue
         if entry is None:
             continue
         lbl, obj = entry
-        if obj.get("schema") in valid_schemas:
-            loaded.append((lbl, obj))
-    return loaded
+        if obj.get("schema") not in valid_schemas:
+            continue
+        wave_key = _canonical_wave_id(lbl) or ckey
+        if wave_key in tampered_keys:
+            continue
+        prev = dedup.get(wave_key)
+        if prev is None or prio > prev[0]:
+            dedup[wave_key] = (prio, raw_name, lbl, obj)
+
+    ordered = sorted(dedup.values(), key=lambda x: _natural_wave_key(x[1]))
+    return [(lbl, obj) for _, _, lbl, obj in ordered], integrity_errors
 
 
 def analyze_gpu_trend(
@@ -3863,6 +3916,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave regression comparison (nx789j.gpu.diff.v1; exit 2 on regression)")
     ap.add_argument("--trend", nargs="+", metavar="WAVE_JSON", help="Read-only multi-wave GPU trend analysis across 2+ JSON reports (nx789j.gpu.trend.v1; exit 2 on regression)")
     ap.add_argument("--trend-dir", type=pathlib.Path, help="Read-only multi-wave GPU trend directory containing wave *.json snapshots")
+    ap.add_argument("--verify-signed-inputs", action="store_true", help="With --trend/--trend-dir, enforce 7-check integrity verification on every signed bundle input (fail-closed exit 2 on tamper)")
     ap.add_argument("--max-gmem-drop-pct", type=float, default=DEFAULT_MAX_GMEM_DROP_PCT, help="Max allowed GMEM%% drop in --compare mode (default: 5.0)")
     ap.add_argument("--max-c2c-reg-pct", type=float, default=DEFAULT_MAX_C2C_REG_PCT, help="Max allowed commit-to-complete mean latency increase %% in --compare mode (default: 25.0)")
     ap.add_argument("--max-c2c-reg-us", type=float, default=DEFAULT_MAX_C2C_REG_US, help="Absolute commit-to-complete latency hysteresis floor us in --compare mode (default: 500)")
@@ -3898,12 +3952,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     elif args.trend or args.trend_dir:
         loaded_waves: List[Tuple[str, Dict[str, Any]]] = []
+        input_integrity_errors: List[str] = []
         if args.trend_dir:
-            loaded_waves.extend(discover_gpu_trend_inputs(args.trend_dir))
+            w_list, w_errs = discover_gpu_trend_inputs(
+                args.trend_dir, verify_signed_inputs=args.verify_signed_inputs
+            )
+            loaded_waves.extend(w_list)
+            input_integrity_errors.extend(w_errs)
         if args.trend:
             for item in args.trend:
-                entry = _load_wave_entry(pathlib.Path(item))
-                if entry is not None:
+                entry, err = _load_wave_entry(
+                    pathlib.Path(item), verify_signed_inputs=args.verify_signed_inputs
+                )
+                if err:
+                    input_integrity_errors.append(err)
+                elif entry is not None:
                     loaded_waves.append(entry)
         res = analyze_gpu_trend(
             loaded_waves,
@@ -3912,6 +3975,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_c2c_reg_us=args.max_c2c_reg_us,
             allow_runtime_id_change=args.allow_runtime_id_change,
         )
+        if input_integrity_errors:
+            res["verdict"] = "REGRESSED"
+            res["trend_status"] = "REGRESSED"
+            res["overall_pass"] = False
+            res["input_integrity_errors"] = input_integrity_errors
+            res["blocking_reasons"] = list(input_integrity_errors) + list(res.get("blocking_reasons") or [])
+            res["failures"] = list(res["blocking_reasons"])
+            res["checks"].append({
+                "name": "trend_signed_inputs_integrity",
+                "pass": False,
+                "detail": f"errors={input_integrity_errors[:3]}",
+            })
+            res["checks_failed"] = int(res.get("checks_failed") or 0) + 1
+            res["assertions_total"] = len(res["checks"])
     elif args.compare:
         base_obj = json.loads(pathlib.Path(args.compare[0]).read_text(encoding="utf-8"))
         cand_obj = json.loads(pathlib.Path(args.compare[1]).read_text(encoding="utf-8"))

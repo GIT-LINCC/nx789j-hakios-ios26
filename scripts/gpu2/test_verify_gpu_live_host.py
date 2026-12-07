@@ -777,7 +777,11 @@ def test_multiwave_trend_engine() -> None:
             json.dumps(vgl._make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66)),
             encoding="utf-8", newline="\n",
         )
-        # Put wave 7 inside an exported signed GPU bundle subdir to test mixed bundle+json auto-discovery!
+        # Put wave 7 BOTH as stale flat JSON AND as a signed GPU bundle subdir -> dual-source dedup prefers signed bundle!
+        (wdir / "v58_wave7.json").write_text(
+            json.dumps(vgl._make_trend_wave_obj(gmem_pct=10.0, c2c_us=9999, gpu_work_us=9999, under_8ms_pct=10.0)),
+            encoding="utf-8", newline="\n",
+        )
         w7_bdir = wdir / "v58-wave7"
         vgl.export_gpu_bundle(
             vgl._make_trend_wave_obj(gmem_pct=42.05, c2c_us=2292, gpu_work_us=3009, under_8ms_pct=93.75),
@@ -789,7 +793,7 @@ def test_multiwave_trend_engine() -> None:
             encoding="utf-8", newline="\n",
         )
         tb = tdir / "trend_bundle"
-        p_ok = run_cli("--trend-dir", str(wdir), "--export-bundle", str(tb), "--wave-name", "v58-w14-trend")
+        p_ok = run_cli("--trend-dir", str(wdir), "--verify-signed-inputs", "--export-bundle", str(tb), "--wave-name", "v58-w15-trend")
         assert p_ok.returncode == 0, p_ok.stdout
         d_ok = json.loads(p_ok.stdout)
         assert d_ok["verdict"] == "PASS" and d_ok["trend_status"] == "IMPROVED" and d_ok["wave_count"] == 3
@@ -798,22 +802,32 @@ def test_multiwave_trend_engine() -> None:
         pv = run_cli("--verify-bundle", str(tb), "--require-pass")
         assert pv.returncode == 0 and json.loads(pv.stdout)["checks_passed"] == 7
 
+        # Tamper 1 byte in signed wave-7 bundle -> --verify-signed-inputs MUST fail closed (rc=2, never fall back to flat JSON!)
+        bad_md = w7_bdir / "gpu_report.md"
+        orig_md = bad_md.read_bytes()
+        bad_md.write_bytes(bytes([orig_md[0] ^ 0x20]) + orig_md[1:])
+        p_tamp = run_cli("--trend-dir", str(wdir), "--verify-signed-inputs")
+        assert p_tamp.returncode == 2, f"Expected rc=2 on tampered signed input, got {p_tamp.returncode}"
+        d_tamp = json.loads(p_tamp.stdout)
+        assert d_tamp["overall_pass"] is False and any("SIGNED_INPUT_INTEGRITY_FAILED" in r for r in d_tamp["blocking_reasons"])
+        bad_md.write_bytes(orig_md)
+
         # Regressed wave 11 -> exit code 2
         f_bad = tdir / "v58-wave11-bad.json"
         f_bad.write_text(
             json.dumps(vgl._make_trend_wave_obj(gmem_pct=42.0, c2c_us=3950, gpu_work_us=3100, under_8ms_pct=88.0)),
             encoding="utf-8", newline="\n",
         )
-        p_reg = run_cli("--trend", str(wdir / "v58-wave6.json"), str(w7_bdir), str(f_bad))
+        p_reg = run_cli("--trend", str(wdir / "v58-wave6.json"), str(w7_bdir), str(f_bad), "--verify-signed-inputs")
         assert p_reg.returncode == 2, f"Expected rc=2 on trend regression, got {p_reg.returncode}"
         d_reg = json.loads(p_reg.stdout)
         assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
         assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_reg["blocking_reasons"])
-    print("  [PASS] 12. --trend / --trend-dir (mixed bundle+json) / --csv-out / trend-all (8/8, 5/5 reg CAUGHT, rc=2) + signed CSV bundle 7/7 PASS")
+    print("  [PASS] 12. --trend / --trend-dir (dual-source dedup + --verify-signed-inputs) / --csv-out / trend-all (8/8, 5/5 reg CAUGHT, rc=2) + signed CSV bundle 7/7 PASS")
 
 
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-14) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-15) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
