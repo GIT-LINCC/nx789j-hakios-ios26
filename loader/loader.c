@@ -7067,6 +7067,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop(&w, "mac-address-wifi0", wifi_address, sizeof(wifi_address));
 	dt_prop(&w, "mac-address-bluetooth0", bluetooth_address, sizeof(bluetooth_address));
 	dt_prop(&w, "boot-manifest-hash", manifest_hash, sizeof(manifest_hash));
+	dt_prop_str(&w, "crypto-hash-method", "sha2-384");
 	dt_prop(&w, "software-behavior", no_behavior, sizeof(no_behavior));
 	dt_prop_str(&w, "firmware-version", "iBoot-8422.100.650");
 	dt_prop_u32(&w, "certificate-production-status", 1);
@@ -7099,6 +7100,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		uint64_t second[2] = { rd_pa, rd_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
 	}
+	dt_end(&w);
+	/*
+	 * iOS 26 libimage4 (_img4_runtime_init_userspace) looks up IODeviceTree:/chosen/manifest-properties
+	 * and aborts via BRK #1 (SIGTRAP) if the node is missing (seen in mobileassetd on cold boot).
+	 * Upstream UniXNU ADT always emits an empty manifest-properties child alongside crypto-hash-method.
+	 */
+	dt_begin(&w, "manifest-properties");
 	dt_end(&w);
 	if (more_cores && plat->timeout_scale != 0) {
 		/* multiplies every "machine timeout" of the kernel (machine_timeout_init_with_suffix()) */

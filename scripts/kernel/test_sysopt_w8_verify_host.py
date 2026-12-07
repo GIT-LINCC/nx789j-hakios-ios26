@@ -32,6 +32,9 @@ WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
 LOADER_C = REPO / "patches/xnu-12377/added/osfmk/arm64/loader_return.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 BL_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniAppleARMBacklight.cpp"
+PE_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/GenericARMPE.cpp"
+BOOT_LDR_C = REPO / "loader/loader.c"
+HOTD_C = REPO / "userland/hotd.c"
 UFS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_ufs.c"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
@@ -62,7 +65,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, LOADER_C, FB_CPP, BL_CPP, UFS_C, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, LOADER_C, FB_CPP, BL_CPP, PE_CPP, BOOT_LDR_C, HOTD_C, UFS_C, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -117,6 +120,19 @@ def gate1_static_and_lockstep() -> None:
     ufs_s = UFS_C.read_text(encoding="utf-8")
     assert 'unixnu [14, 32 GiB)' in ufs_s, "redwood_ufs.c must report expanded [14, 32 GiB) window"
     assert "19.5 GiB" not in ufs_s, "stale 19.5 GiB remnant found in redwood_ufs.c"
+
+    # Wave 19: mobileassetd signal 5 root-cause fix (IODeviceTree:/chosen/manifest-properties + crypto-hash-method=sha2-384)
+    pe_s = PE_CPP.read_text(encoding="utf-8")
+    pe_blk = between(pe_s, "static void\nensureImage4ChosenNodes(void)", "bool\nGenericARMPE::start(")
+    assert "float" not in strip_c_comments(pe_blk) and "double" not in strip_c_comments(pe_blk)
+    for tok in ('"/chosen/manifest-properties"', '"crypto-hash-method"', '"sha2-384"', "attachToParent(chosen, gIODTPlane)", "ensureImage4ChosenNodes();"):
+        assert tok in pe_s, f"GenericARMPE.cpp missing Wave-19 image4 chosen token: {tok}"
+    bldr_s = BOOT_LDR_C.read_text(encoding="utf-8")
+    for tok in ('dt_prop_str(&w, "crypto-hash-method", "sha2-384");', 'dt_begin(&w, "manifest-properties");'):
+        assert tok in bldr_s, f"loader/loader.c missing Wave-19 image4 ADT token: {tok}"
+    hotd_s = HOTD_C.read_text(encoding="utf-8")
+    for tok in ("hotd_prune_coresymbolication_tree_oldest_first(", "--prune-coresym-cache"):
+        assert tok in hotd_s, f"userland/hotd.c missing Wave-19 bounded coresymbolicationd governance token: {tok}"
     assert "online cpu mask %#x" in cpu_s
     assert "dada_gov_bright_sleep_ms_w10(" in cpu_s and "dada_gov_bright_leeway_ms_w10(" in cpu_s
     assert '" gslp=%u"' in cpu_s and '" dem=%u/%u"' in cpu_s
@@ -426,10 +442,10 @@ def gate3_verifier_cli_and_reports() -> None:
         td_p = Path(td)
         # 1. Offline fixtures: all, series-all, serial-all, diff-all, bundle-all, trend-all
         for fx, exp_schema, min_guards in (
-            ("all", "nx789j.sysopt.verify.v1", 12),
+            ("all", "nx789j.sysopt.verify.v1", 14),
             ("series-all", "nx789j.sysopt.series.v1", 6),
-            ("serial-all", "nx789j.sysopt.serial.v1", 4),
-            ("diff-all", "nx789j.sysopt.diff.v1", 8),
+            ("serial-all", "nx789j.sysopt.serial.v1", 5),
+            ("diff-all", "nx789j.sysopt.diff.v1", 10),
             ("bundle-all", "nx789j.sysopt.bundle_verify.v1", 8),
             ("trend-all", "nx789j.sysopt.trend.v1", 7),
         ):
@@ -816,7 +832,72 @@ def gate3_verifier_cli_and_reports() -> None:
         xss_tr = ver.compute_wave_trend([('<script>a</script>', base_obj), ('"><img onerror=1>', imp_obj)])
         xss_tr_html = ver.render_report_html(xss_tr)
         assert "<script>" not in xss_tr_html and "&lt;script&gt;" in xss_tr_html and "\r" not in xss_tr_html
-    print("  [3/5] verify_sysopt_live.py 6-mode CI (incl. bundle-all 5x8+8 & trend-all 6w), --trend-dir, --csv-out, --compare, --com7-retries PASS")
+
+        # 7. Wave 19: --compare --verify-signed-inputs (8-gate pre-verification, tamper RC=2, unsigned RC=2, zero partial export)
+        sb_base = td_p / "cmp_base_signed"
+        sb_imp = td_p / "cmp_imp_signed"
+        ver.export_bundle(base_obj, sb_base)
+        ver.export_bundle(imp_obj, sb_imp)
+        p_cmps_ok = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--compare", str(sb_base), str(sb_imp), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_cmps_ok.returncode == 0, f"--compare --verify-signed-inputs PASS failed:\n{p_cmps_ok.stdout}\n{p_cmps_ok.stderr}"
+        cmps_ok = json.loads(p_cmps_ok.stdout)
+        assert cmps_ok["verdict"] == "PASS" and cmps_ok["verify_signed_inputs"] is True and cmps_ok["signed_inputs_verified"] == 2
+
+        # 1-byte tamper in candidate signed bundle -> RC=2, diff_signed_inputs_valid, target export dir NOT created!
+        sb_imp_bad = td_p / "cmp_imp_tampered"
+        shutil.copytree(sb_imp, sb_imp_bad)
+        (sb_imp_bad / "sysopt_report.html").write_bytes((sb_imp_bad / "sysopt_report.html").read_bytes() + b" ")
+        aborted_exp = td_p / "cmp_aborted_export"
+        p_cmps_bad = subprocess.run(
+            [
+                sys.executable, str(VERIFIER_PY),
+                "--compare", str(sb_base), str(sb_imp_bad),
+                "--verify-signed-inputs", "--export-bundle", str(aborted_exp), "--json",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_cmps_bad.returncode == 2 and "diff_signed_inputs_valid" in json.loads(p_cmps_bad.stdout)["failed_codes"]
+        assert not aborted_exp.exists(), "tampered --compare --verify-signed-inputs must NOT create --export-bundle dir"
+
+        # Unsigned raw JSON under --compare --verify-signed-inputs -> RC=2
+        p_cmps_raw = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--compare", str(base_j), str(imp_j), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_cmps_raw.returncode == 2 and "diff_signed_inputs_valid" in json.loads(p_cmps_raw.stdout)["failed_codes"]
+
+        # Misuse: --verify-signed-inputs without --compare/--trend/--trend-dir -> non-zero CLI error
+        p_vsi_err = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--offline-fixture", "all", "--verify-signed-inputs"],
+            capture_output=True, text=True,
+        )
+        assert p_vsi_err.returncode != 0
+
+        # 8. Wave 19: RFC-4180 CSV formula-injection neutralization (=, +, -, @, TAB, CR) + Gate 8 signed parity
+        assert ver._csv_safe_cell("-12.5") == "-12.5" and ver._csv_safe_cell("+3.14") == "+3.14"
+        assert ver._csv_safe_cell("=SUM(1,2)") == "'=SUM(1,2)"
+        assert ver._csv_safe_cell("+cmd|'/C calc'!A0") == "'+cmd|'/C calc'!A0"
+        assert ver._csv_safe_cell("-evil()") == "'-evil()"
+        assert ver._csv_safe_cell("@SUM(A1)") == "'@SUM(A1)"
+        assert ver._csv_safe_cell("\t=1+1") == "'\t=1+1"
+        csv_inj_tr = ver.compute_wave_trend([
+            ("=cmd|' /C calc'!A0", base_obj),
+            ("+1+2", imp_obj),
+            ("@SUM(A1:A2)", imp_obj),
+            ("-evil_formula", imp_obj),
+        ])
+        csv_inj_txt = ver.render_trend_csv(csv_inj_tr)
+        assert "\r" not in csv_inj_txt
+        csv_lines = csv_inj_txt.splitlines()[1:]
+        assert all(ln.startswith("'") or ln.startswith("\"'") for ln in csv_lines), f"unneutralized CSV formula: {csv_lines}"
+        inj_bdir = td_p / "csv_inj_bundle"
+        ver.export_bundle(csv_inj_tr, inj_bdir)
+        vb_inj = ver.verify_bundle(inj_bdir, require_pass=True)
+        assert vb_inj["verdict"] == "PASS" and vb_inj["checks_passed"] == 8
+    print("  [3/5] verify_sysopt_live.py 6-mode CI (incl. 7w trend-all, --verify-signed-inputs, RFC-4180 CSV defense, bundle-all 5x8+8) PASS")
 
 
 def gate4_fleet_dashboard_contract() -> None:
@@ -845,6 +926,7 @@ def gate4_fleet_dashboard_contract() -> None:
         "--com7-retries",
         "--export-bundle",
         "--verify-bundle",
+        "--verify-signed-inputs",
     ):
         assert required_flag in htxt, f"--help (COLUMNS=80) missing fleet_dashboard discovery token {required_flag!r}"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), (

@@ -510,6 +510,47 @@ int main(void) {
     hotd_prune_timesync_dir(ts_dir, 2u, &ts_st);
     assert(ts_st.kept_files == 2u && ts_st.pruned_files == 0u && ts_st.freed_bytes == 0ULL);
 
+    /* Pass 13: Wave-19 bounded recursive oldest-first coresymbolicationd governance
+     * (handles nested shard subdirs + top-level files, keeps newest shards down to target,
+     * preserves root dir & ignores symlinks without touching symlink target). */
+    char cs13_dir[320], cs13_old_sub[384], cs13_old_f[448], cs13_mid_f[384];
+    char cs13_new_sub[384], cs13_new_f[448], cs13_sym[384];
+    snprintf(cs13_dir, sizeof(cs13_dir), "%s/coresym_w19", base);
+    snprintf(cs13_old_sub, sizeof(cs13_old_sub), "%s/shard_old", cs13_dir);
+    snprintf(cs13_old_f, sizeof(cs13_old_f), "%s/sym_old.bin", cs13_old_sub);
+    snprintf(cs13_mid_f, sizeof(cs13_mid_f), "%s/top_mid.bin", cs13_dir);
+    snprintf(cs13_new_sub, sizeof(cs13_new_sub), "%s/shard_new", cs13_dir);
+    snprintf(cs13_new_f, sizeof(cs13_new_f), "%s/sym_new.bin", cs13_new_sub);
+    snprintf(cs13_sym, sizeof(cs13_sym), "%s/link_victim", cs13_dir);
+    mkdir_p(cs13_dir);
+    mkdir_p(cs13_old_sub);
+    mkdir_p(cs13_new_sub);
+    write_dummy(cs13_old_f, 30720, 1700001000);
+    set_mtime(cs13_old_sub, 1700001000);
+    write_dummy(cs13_mid_f, 20480, 1700002000);
+    write_dummy(cs13_new_f, 24576, 1700003000);
+    set_mtime(cs13_new_sub, 1700003000);
+    assert(symlink(victim_file, cs13_sym) == 0);
+
+    /* Under watermark (total=75776 <= 80000): strict no-op */
+    struct hotd_tracev3_stats cs13_st;
+    hotd_prune_coresymbolication_tree_oldest_first(cs13_dir, 80000ULL, 32768ULL, &cs13_st);
+    assert(cs13_st.pruned_files == 0u && cs13_st.freed_bytes == 0ULL && cs13_st.kept_files == 3u);
+    assert(exists_lstat(cs13_old_f) && exists_lstat(cs13_mid_f) && exists_lstat(cs13_new_f));
+
+    /* Over watermark (total=75776 > 65536, target=32768): oldest subdir (30720) + mid file (20480)
+     * pruned -> remaining 24576 <= 32768; newest subdir, root dir, symlink & victim_file preserved! */
+    hotd_prune_coresymbolication_tree_oldest_first(cs13_dir, 65536ULL, 32768ULL, &cs13_st);
+    assert(cs13_st.pruned_files == 2u && cs13_st.freed_bytes == 51200ULL && cs13_st.kept_files == 1u);
+    assert(exists_lstat(cs13_dir));
+    assert(!exists_lstat(cs13_old_sub) && !exists_lstat(cs13_mid_f));
+    assert(exists_lstat(cs13_new_sub) && exists_lstat(cs13_new_f));
+    assert(exists_lstat(cs13_sym) && exists_lstat(victim_file));
+
+    /* Second pass is idempotent no-op */
+    hotd_prune_coresymbolication_tree_oldest_first(cs13_dir, 65536ULL, 32768ULL, &cs13_st);
+    assert(cs13_st.pruned_files == 0u && cs13_st.freed_bytes == 0ULL && cs13_st.kept_files == 1u);
+
     /* Cleanup temp test root */
     (void)hotd_rm_tree_safe(base, 0, NULL, NULL, NULL);
     printf("HOTD_GPU_CACHE_GC_ASAN_TESTS_PASS\n");
@@ -541,6 +582,8 @@ def main() -> int:
         "/private/var/logs/CrashReporter",
         "/private/var/db/sysdiagnose",
         "/private/var/db/diagnostics/timesync",
+        "hotd_prune_coresymbolication_tree_oldest_first",
+        "--prune-coresym-cache",
         "--gc-var-audit",
     ):
         assert req in hotd_txt, f"Missing expected hotd GC wiring: {req}"

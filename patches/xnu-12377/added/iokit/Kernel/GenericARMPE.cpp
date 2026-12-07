@@ -213,6 +213,53 @@ GenericARMPE::probe(IOService * provider, SInt32 * score)
 	return this;
 }
 
+/*
+ * iOS 26 libimage4 (_img4_runtime_init_userspace + crypto-hash check) aborts
+ * via BRK #1 (SIGTRAP / signal 5, e.g. mobileassetd on cold boot) when
+ * IODeviceTree:/chosen/manifest-properties is absent or /chosen lacks
+ * "crypto-hash-method" ("sha2-384" matching the 48-byte boot-manifest-hash).
+ * Publish both idempotently here so kernel-only updates work alongside loader.c.
+ */
+static void
+ensureImage4ChosenNodes(void)
+{
+	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (chosen == NULL) {
+		return;
+	}
+	if (chosen->getProperty("crypto-hash-method") == NULL) {
+		static const char kHashMethod[] = "sha2-384";
+		OSData * hm = OSData::withBytes(kHashMethod, sizeof(kHashMethod));
+		if (hm != NULL) {
+			chosen->setProperty("crypto-hash-method", hm);
+			hm->release();
+		}
+	}
+	IORegistryEntry * mp = IORegistryEntry::fromPath("/chosen/manifest-properties", gIODTPlane);
+	if (mp == NULL) {
+		IOService * new_mp = new IOService;
+		if (new_mp != NULL && new_mp->init()) {
+			static const char kMpName[] = "manifest-properties";
+			OSData * nm = OSData::withBytes(kMpName, sizeof(kMpName));
+			if (nm != NULL) {
+				new_mp->setProperty("name", nm);
+				nm->release();
+			}
+			new_mp->setName(kMpName, gIODTPlane);
+			new_mp->setName(kMpName);
+			if (new_mp->attachToParent(chosen, gIODTPlane)) {
+				IOLog("GenericARMPE: synthesized IODeviceTree:/chosen/manifest-properties\n");
+			}
+			new_mp->release();
+		} else {
+			OSSafeReleaseNULL(new_mp);
+		}
+	} else {
+		OSSafeReleaseNULL(mp);
+	}
+	OSSafeReleaseNULL(chosen);
+}
+
 bool
 GenericARMPE::start(IOService * provider)
 {
@@ -220,6 +267,7 @@ GenericARMPE::start(IOService * provider)
 		return false;
 	}
 	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
+	ensureImage4ChosenNodes();
 
 	/*
 	 * super::start() published the /cpus children as nubs. Attach a CPU driver to each

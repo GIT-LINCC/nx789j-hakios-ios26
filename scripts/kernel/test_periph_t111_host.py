@@ -489,6 +489,20 @@ static void lck_mtx_lock(int *l) {{ (void)l; }}
 static void lck_mtx_unlock(int *l) {{ (void)l; }}
 static void wakeup(void *c) {{ (void)c; }}
 
+/* Minimal XNU sysctl_oid stubs for Wave-9 redwood_rm_fan battery telemetry readers */
+#define CTLTYPE     0xfu
+#define CTLTYPE_INT 2u
+struct sysctl_oid {{
+    uint32_t oid_kind;
+    void *oid_arg1;
+}};
+static int mock_batt_soc = 80;
+static int mock_batt_charger_present = 0;
+static int mock_batt_charging = 0;
+static struct sysctl_oid sysctl__kern_redwood_battery_soc = {{ CTLTYPE_INT, &mock_batt_soc }};
+static struct sysctl_oid sysctl__kern_redwood_battery_charger_present = {{ CTLTYPE_INT, &mock_batt_charger_present }};
+static struct sysctl_oid sysctl__kern_redwood_battery_charging = {{ CTLTYPE_INT, &mock_batt_charging }};
+
 /* Deterministic mock hardware registers & SPMI bus */
 static int mock_spmi_lock_depth = 0;
 static int mock_spmi_lock_ops = 0;
@@ -837,6 +851,16 @@ int main(void) {{
     mock_panel_off = true;
     assert(fan_set_hardware(mock_panel_off ? 0 : g_target_duty));
     assert(!g_running && g_active_duty == 0 && (mock_tlmm_io[TLMM_GPIO_FAN_PWR] & (TLMM_IO_IN | TLMM_IO_OUT)) == 0);
+    /* Wave-9 weak sysctl_oid battery telemetry helper checks */
+    assert(fan_read_batt_soc_w9() == 80);
+    assert(!fan_read_batt_on_charger_w9());
+    mock_batt_charging = 1;
+    assert(fan_read_batt_on_charger_w9());
+    mock_batt_charging = 0;
+    mock_batt_charger_present = 1;
+    assert(fan_read_batt_on_charger_w9());
+    mock_batt_soc = 150;
+    assert(fan_read_batt_soc_w9() == -1);
     (void)g_paused_dark;
     (void)g_cfg_dirty;
     (void)g_rpm;

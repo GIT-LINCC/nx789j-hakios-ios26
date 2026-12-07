@@ -1623,6 +1623,49 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["v58w13_live_verbatim_com7"] = (w13_com7, True, None)
 
+    # Positive 8 (Wave 19): verbatim redacted real-silicon v58-wave14 COM7 snapshot (70.2s boot, 18 GiB /dev/ufs_var
+    # [14, 32 GiB), 7/7 CPUs online, 507 B cmdline, dark 384/1017 MHz, soc=39.7C, batt=33.0C, ddr=0x200,
+    # cl5=8706 (c0=1896 c1=6810), gslp=2000, poll_us=5000000, last_wake_ms=183, slider poll_ms=35, 0 .ips)
+    w14_com7 = _base_healthy_snapshot()
+    w14_com7["kern.bootargs"] = (
+        "debug=0x8 lowdma=0xb9686000 lowdma_mb=128 ufs_shared_pa=0x00000000c2626000 rd=md0 ufs=2 "
+        "dsu_unixnu=1 ufs_write=1 var_store=1 vm_compression_limit=262144 torch=3 cam=5 cpus=8 bootcpu=2 "
+        "psci_idle=2 dadagpu=6 metal=1 pandora_tu_debug=nocb adsp=1 dadawifi=4 qcom-usb-debug=1 "
+        "qcom-usb-ctl=1 caenv=CA_DISABLE_INLINE_SDFS=1 var_fs=hfs dadawifi_aspm=2 mpss_probe=6 "
+        "bb_efs=1 bb=1 bb_ipa=1 bb_fake_boot=1 epoch=1796624500 nxlog-id=t155fp m2v-dyn-fb=1 "
+        "tu-autotune=0 dadagpu_mhz=1100 dadascan_zc=1 sample=0 core0_idle=2"
+    )
+    w14_com7["hw.ncpu"] = "7"
+    w14_com7["hw.activecpu"] = "7"
+    w14_com7["hw.nx789j_cpu_stats"] = (
+        "gov=1 profile=1 perf_khz=384000/3072000 busy0=6% prime_khz=1017600/3513600 busy1=0% "
+        "gpu_mhz=342/1100 gbusy=0% soc_dc=397 gpu_dc=397 hot_s=203 ddr_ib=0x200 "
+        "psci_c4=277732 cl5=8706 cl5_c0=1896 cl5_c1=6810 cl5_den=1551 osi=1 perr=0(0) wfiskip=28008 "
+        "pbias=1 pmask=0x60 p2p=29419 p2e=136643 pmig=15653 twake=4 "
+        "c0_m=2 c0_fb=0 c0_c4=840 c0_cl5=92 c0_sgi=925 c0_tmr=7 c0_err=0(0) c0_stray=0 "
+        "cl5_storm=0 cl5_bright=2 gavg=11% gema=0% gov_eff=1 batt_dc=330 btherm=0/1 bslumb=2/4 "
+        "cema=13/2 qlt=0 dem=51/26 gslp=2000"
+    )
+    w14_com7["hw.nx789j_bright_power"] = (
+        "vs_idle_hz=30 vs_slowed=0 vs_slow=0 vs_kick=0 c4v54=1 c4q_us=1000 c4a_us=2000 cl5b=2 pflags=2 "
+        "c4=277806 cl5=8724 wfiskip=28008 p2p=29419 p2e=136643 pmig=15653 sq_keep=29748 sq_perf=13424 touch=0"
+    )
+    w14_com7["hw.nx789j_bl_stats"] = "dbv=393 max=3515 min=16 ok=199 err=0 off=1 ours=1 fb_power=2 shut=0"
+    w14_com7["hw.nx789j_touch_power"] = (
+        "mode=2 sleeping=1 avdd_off=1 sleeps=2 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=183 poll_us=5000000"
+    )
+    w14_com7["hw.nx789j_ufs_power"] = (
+        "enabled=1 axi_mhz=201 unipro_mhz=201 ice_mhz=201 corner=128 cx=1 mx=1 bw_on=0 bw_ons=150 bw_offs=150"
+    )
+    w14_com7["hw.nx789j_slider_stats"] = (
+        "ready=1 init=1 muted=0 eff_muted=0 toggles=0 sim=0 glitches=0 taps=0 poll_ms=35"
+    )
+    w14_com7["sysopt_health"] = (
+        "uptime_s=225 mem_total_mb=16384 mem_free_mb=10580 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.1 max_daemon_cpu_pct=0.2 max_daemon_name=backboardd"
+    )
+    out["v58w14_live_verbatim_com7"] = (w14_com7, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -1881,12 +1924,30 @@ dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
 """
 
 
+HEALTHY_SERIAL_V58W14_LIVE = """\
+hakios: this is the nx789j (panel 1216x2688)
+ufs: /dev/ufs_var (18432 MB, unixnu [14, 32 GiB), abs LBA [119152384, 123870976)) ready (not auto-mounted; /dev/ufs_unixnu remains read-only)
+hakios: psci_smp_init: secondary-entry found, size 8, 0xc1687240
+hakios: psci_smp_init: CPU_SUSPEND feat=3 (0x3) psci_idle=2 osi=0(ldr=1) cl5=1 core0_idle=2 cl5_bright=2
+hakios: psci_smp_init: v54 c4 floors: v54 quiet=1000 us active=2000 us dark=600 us
+MiniIOMobileFramebuffer: display 1216x2688 on a panel of 1216x2688
+ddpu: panel: DCS 0x0A (on) = 0x9c (raw=0x9c00 DISON=1 SLPOUT=1)
+dcpu: the governor: 7 CPUs (clusters 0 0 0 0 0 1 1 0), 2 domains, GPU 15 speeds
+dcpu: the governor: online cpu mask 0x7f (7 configured)
+dcpu: governor: cpu 384000 kHz (level 0/13, busiest 6%) prime 1017600 kHz (level 0/11, busiest 0%); GPU 342 MHz (cap 1100 MHz, busiest 0%); hottest 39.7 C (sensor 203), the GPU's 39.7 C (gavg 11% eff=1 ddr=0x200)
+nxtouch: wake #1 in 183 ms (sw=1 fb=0 pre=1)
+daudio: ADSP audio ready (codec=2 mic=3)
+dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
+"""
+
+
 def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
     out: dict[str, tuple[str, bool, str | None]] = {}
     out["serial_healthy_v58w8_boot"] = (HEALTHY_SERIAL_LOG, True, None)
     out["serial_v58w9_live_boot"] = (HEALTHY_SERIAL_V58W9_LIVE, True, None)
     out["serial_v58w11_live_boot"] = (HEALTHY_SERIAL_V58W11_LIVE, True, None)
     out["serial_v58w13_live_boot"] = (HEALTHY_SERIAL_V58W13_LIVE, True, None)
+    out["serial_v58w14_live_boot"] = (HEALTHY_SERIAL_V58W14_LIVE, True, None)
     out["serial_neg_kernel_panic"] = (
         HEALTHY_SERIAL_LOG + "panic(cpu 2 caller 0xfffffe001234): test fault\n",
         False,
@@ -2485,14 +2546,59 @@ def _normalize_wave_key(label: str) -> str:
     return re.sub(r"_+", "_", s).strip("_") or label.strip().lower()
 
 
-def _load_trend_entry_path(path: Path) -> tuple[str, dict[str, Any], str]:
+def _load_compare_input(path: Path, *, verify_signed: bool = False) -> tuple[str, dict[str, Any], bool]:
+    """Load one --compare input (JSON file or signed bundle dir) with optional 8-gate signed verification."""
+    if path.is_dir():
+        vp = path / "sysopt_verdict.json"
+        if not vp.is_file():
+            raise ValueError(f"bundle directory {path.name} missing sysopt_verdict.json")
+        has_sig = (path / "bundle_manifest.json").is_file() or (path / "SHA256SUMS.txt").is_file()
+        if has_sig or verify_signed:
+            vb = verify_bundle(path, require_pass=False)
+            if vb["verdict"] != "PASS":
+                raise ValueError(f"tampered signed bundle {path.name}: {vb['failed_codes']}")
+            obj = json.loads(vp.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError(f"invalid verdict JSON object in {vp}")
+            return path.name, obj, True
+        obj = json.loads(vp.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"invalid verdict JSON object in {vp}")
+        return path.name, obj, False
+
+    if not path.is_file():
+        raise ValueError(f"compare input not found: {path}")
+    if verify_signed:
+        parent = path.parent
+        has_sig = (
+            path.name == "sysopt_verdict.json"
+            and (parent / "bundle_manifest.json").is_file()
+            and (parent / "SHA256SUMS.txt").is_file()
+        )
+        if not has_sig:
+            raise ValueError(f"unsigned raw JSON rejected under --verify-signed-inputs: {path.name}")
+        vb = verify_bundle(parent, require_pass=False)
+        if vb["verdict"] != "PASS":
+            raise ValueError(f"tampered signed bundle {parent.name}: {vb['failed_codes']}")
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError(f"invalid verdict JSON object in {path}")
+        return parent.name, obj, True
+
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"invalid verdict JSON object in {path}")
+    return path.name, obj, False
+
+
+def _load_trend_entry_path(path: Path, *, verify_signed: bool = False) -> tuple[str, dict[str, Any], str]:
     """Load one wave snapshot from either a verdict JSON file or a verified signed bundle directory."""
     valid_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL}
     if path.is_dir():
         vp = path / "sysopt_verdict.json"
         if not vp.is_file():
             raise ValueError(f"bundle directory {path} missing sysopt_verdict.json")
-        if (path / "bundle_manifest.json").is_file() or (path / "SHA256SUMS.txt").is_file():
+        if (path / "bundle_manifest.json").is_file() or (path / "SHA256SUMS.txt").is_file() or verify_signed:
             vb = verify_bundle(path, require_pass=False)
             if vb["verdict"] != "PASS":
                 raise ValueError(f"tampered signed bundle {path.name}: {vb['failed_codes']}")
@@ -2505,6 +2611,21 @@ def _load_trend_entry_path(path: Path) -> tuple[str, dict[str, Any], str]:
         return path.name, obj, kind
     if not path.is_file():
         raise ValueError(f"trend input not found: {path}")
+    if verify_signed:
+        parent = path.parent
+        if (
+            path.name == "sysopt_verdict.json"
+            and (parent / "bundle_manifest.json").is_file()
+            and (parent / "SHA256SUMS.txt").is_file()
+        ):
+            vb = verify_bundle(parent, require_pass=False)
+            if vb["verdict"] != "PASS":
+                raise ValueError(f"tampered signed bundle {parent.name}: {vb['failed_codes']}")
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict) or obj.get("schema") not in valid_schemas:
+                raise ValueError(f"unsupported verdict schema in {path}: {obj.get('schema') if isinstance(obj, dict) else type(obj).__name__}")
+            return parent.name, obj, "signed-bundle"
+        raise ValueError(f"unsigned raw JSON rejected under --verify-signed-inputs: {path.name}")
     obj = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(obj, dict) or obj.get("schema") not in valid_schemas:
         raise ValueError(f"unsupported verdict schema in {path}: {obj.get('schema') if isinstance(obj, dict) else type(obj).__name__}")
@@ -2588,9 +2709,21 @@ TREND_CSV_COLUMNS: tuple[str, ...] = (
     "dark_wake_per_min", "soc_c", "batt_c", "mem_free_mb", "dasd_crashes", "safety_ok",
 )
 
+_CSV_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$")
+
+
+def _csv_safe_cell(val: Any) -> Any:
+    """Neutralize RFC-4180 CSV spreadsheet formula injection (=, +, -, @, TAB, CR) while keeping valid numbers."""
+    if val is None or isinstance(val, (int, float)):
+        return "" if val is None else val
+    s = str(val).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    if s and s[0] in ("=", "+", "-", "@", "\t") and not _CSV_NUMERIC_RE.match(s):
+        return "'" + s
+    return s
+
 
 def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
-    """Render pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all."""
+    """Render pure-LF RFC-4180 CSV ledger (formula-injection hardened) for --trend / --trend-dir / trend-all."""
     rows = verdict_obj.get("rows")
     if not isinstance(rows, list) or not rows:
         raise ValueError("trend verdict object has no rows to export as CSV")
@@ -2599,28 +2732,28 @@ def render_trend_csv(verdict_obj: dict[str, Any]) -> str:
     writer.writerow(list(TREND_CSV_COLUMNS))
     for r in rows:
         writer.writerow([
-            r.get("wave", ""),
-            r.get("schema", ""),
-            r.get("verdict", ""),
-            "" if r.get("assertions_total") is None else r.get("assertions_total"),
-            "" if r.get("cmdline_bytes") is None else r.get("cmdline_bytes"),
-            "" if r.get("cl5_bright") is None else r.get("cl5_bright"),
-            "" if r.get("cl5_storm") is None else r.get("cl5_storm"),
-            "" if r.get("gslp") is None else r.get("gslp"),
-            "" if r.get("poll_us") is None else r.get("poll_us"),
-            "" if r.get("poll_ms") is None else r.get("poll_ms"),
-            "" if r.get("dark_wake_per_min") is None else r.get("dark_wake_per_min"),
-            "" if r.get("soc_c") is None else r.get("soc_c"),
-            "" if r.get("batt_c") is None else r.get("batt_c"),
-            "" if r.get("mem_free_mb") is None else r.get("mem_free_mb"),
-            "" if r.get("dasd_crashes") is None else r.get("dasd_crashes"),
+            _csv_safe_cell(r.get("wave", "")),
+            _csv_safe_cell(r.get("schema", "")),
+            _csv_safe_cell(r.get("verdict", "")),
+            _csv_safe_cell(r.get("assertions_total")),
+            _csv_safe_cell(r.get("cmdline_bytes")),
+            _csv_safe_cell(r.get("cl5_bright")),
+            _csv_safe_cell(r.get("cl5_storm")),
+            _csv_safe_cell(r.get("gslp")),
+            _csv_safe_cell(r.get("poll_us")),
+            _csv_safe_cell(r.get("poll_ms")),
+            _csv_safe_cell(r.get("dark_wake_per_min")),
+            _csv_safe_cell(r.get("soc_c")),
+            _csv_safe_cell(r.get("batt_c")),
+            _csv_safe_cell(r.get("mem_free_mb")),
+            _csv_safe_cell(r.get("dasd_crashes")),
             "true" if r.get("safety_ok", True) else "false",
         ])
     return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
 
 
 def run_trend_all_suite() -> dict[str, Any]:
-    """Deterministic multi-wave trend CI (--offline-fixture trend-all): 3 positive evolutions (incl. dedup) + 7 negative guards."""
+    """Deterministic multi-wave trend CI (--offline-fixture trend-all): 7-wave evolutions (incl. dedup + CSV defense) + 7 negative guards."""
     def _mk_wave(*, cl5b: int = 2, gslp: int = 100, poll_us: int = 20000, poll_ms: int = 30, dw: float = 2.0,
                  soc_dc: int = 360, batt_dc: int = 315, dasd: int = 0, extra_cmd: str = "",
                  allow_legacy: bool = False, lun5: bool = False) -> dict[str, Any]:
@@ -2652,6 +2785,7 @@ def run_trend_all_suite() -> dict[str, Any]:
     w9 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.6)
     w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=30, dw=1.5)
     w13 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=35, dw=1.2, soc_dc=355, batt_dc=312)
+    w14 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, poll_ms=35, dw=1.1, soc_dc=352, batt_dc=310)
 
     w6_ser = verify_serial_log(HEALTHY_SERIAL_LOG.replace("cl5_bright=2", "cl5_bright=0"), source="v58-w6-com6", allow_cl5_bright_legacy=True)
     w7_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w7-com6")
@@ -2659,11 +2793,12 @@ def run_trend_all_suite() -> dict[str, Any]:
     w9_ser = verify_serial_log(HEALTHY_SERIAL_V58W9_LIVE, source="v58-w9-com6-72.3s")
     w11_ser = verify_serial_log(HEALTHY_SERIAL_V58W11_LIVE, source="v58-w11-com6-62.8s-7of7")
     w13_ser = verify_serial_log(HEALTHY_SERIAL_V58W13_LIVE, source="v58-w13-com6-63.3s-18g-7of7")
+    w14_ser = verify_serial_log(HEALTHY_SERIAL_V58W14_LIVE, source="v58-w14-com6-70.2s-18g-7of7")
 
     cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
-        ("trend_v58w6_to_w13_6wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12), ("v58-w13", w13)], True, None),
-        ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w13", w13)], True, None),
-        ("trend_v58_6wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser), ("v58-w11", w11_ser), ("v58-w13", w13_ser)], True, None),
+        ("trend_v58w6_to_w14_7wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12), ("v58-w13", w13), ("v58-w14", w14)], True, None),
+        ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w14", w14)], True, None),
+        ("trend_v58_7wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser), ("v58-w11", w11_ser), ("v58-w13", w13_ser), ("v58-w14", w14_ser)], True, None),
         ("trend_neg_cmdline_bloat", [("v58-w7", w7), ("v58-bloat", _mk_wave(extra_cmd="x1=1111111 x2=2222222 x3=3333333"))], False, "trend_cmdline_bloat"),
         ("trend_neg_cl5_bright_drop", [("v58-w7", w7), ("v58-cl5b0", _mk_wave(cl5b=0, allow_legacy=True))], False, "trend_cl5_bright_regressed"),
         ("trend_neg_dark_wake_climb", [("v58-w8", w8), ("v58-dw", _mk_wave(dw=8.5))], False, "trend_dark_wake_regressed"),
@@ -2681,12 +2816,12 @@ def run_trend_all_suite() -> dict[str, Any]:
     for cname, entries, expect_pass, expected_code in cases:
         res = compute_wave_trend(entries)
         total_assertions += int(res["assertions_total"])
-        if cname == "trend_v58w6_to_w13_6wave":
+        if cname == "trend_v58w6_to_w14_7wave":
             hero_rows = res["rows"]
             hero_improvements = res["improvements"]
         if expect_pass:
             matched = (res["verdict"] == "PASS")
-            if cname == "trend_v58w6_to_w13_6wave":
+            if cname == "trend_v58w6_to_w14_7wave":
                 imp_codes = {i["code"] for i in res["improvements"]}
                 matched = matched and {
                     "trend_cl5_bright_promoted",
@@ -2834,6 +2969,77 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
                 "failed_codes": res["failed_codes"],
                 "matched": matched,
             })
+
+        # Wave 19: signed-bundle --compare --verify-signed-inputs (8-gate pre-verification) positive + 2 negative guards
+        with tempfile.TemporaryDirectory(prefix="sysopt_diff_signed_ci_") as td:
+            td_p = Path(td)
+            b_src, c_src, _, _ = dfix["diff_improved"]
+            b_dir = td_p / "base_signed"
+            c_dir = td_p / "cand_signed"
+            export_bundle(b_src, b_dir)
+            export_bundle(c_src, c_dir)
+            bl, bo, bs = _load_compare_input(b_dir, verify_signed=True)
+            cl, co, cs = _load_compare_input(c_dir, verify_signed=True)
+            res_sok = compare_verdicts(bo, co, base_label=bl, cur_label=cl)
+            res_sok["verify_signed_inputs"] = True
+            res_sok["signed_inputs_verified"] = int(bs) + int(cs)
+            total_assertions += res_sok["assertions_total"] + 2
+            sok_ok = (res_sok["verdict"] == "PASS" and res_sok["signed_inputs_verified"] == 2)
+            if not sok_ok:
+                all_ok = False
+            results.append({
+                "fixture": "diff_signed_bundles_verified",
+                "expect_pass": True,
+                "expected_fail_code": None,
+                "verdict": res_sok["verdict"],
+                "failed_codes": res_sok["failed_codes"],
+                "matched": sok_ok,
+            })
+
+            # Tamper 1 byte in candidate signed bundle HTML -> MUST fail-closed diff_signed_inputs_valid
+            c_bad = td_p / "cand_tampered"
+            shutil.copytree(c_dir, c_bad)
+            hp = c_bad / "sysopt_report.html"
+            hp.write_bytes(hp.read_bytes() + b" ")
+            tamper_caught = False
+            try:
+                _load_compare_input(c_bad, verify_signed=True)
+            except ValueError as exc:
+                tamper_caught = "tampered signed bundle" in str(exc)
+            total_assertions += 1
+            neg_guards["diff_neg_signed_input_tampered"] = "CAUGHT" if tamper_caught else "MISSED"
+            if not tamper_caught:
+                all_ok = False
+            results.append({
+                "fixture": "diff_neg_signed_input_tampered",
+                "expect_pass": False,
+                "expected_fail_code": "diff_signed_inputs_valid",
+                "verdict": "FAIL" if tamper_caught else "PASS",
+                "failed_codes": ["diff_signed_inputs_valid"] if tamper_caught else [],
+                "matched": tamper_caught,
+            })
+
+            # Loose unsigned raw JSON under --verify-signed-inputs -> MUST fail-closed diff_signed_inputs_valid
+            raw_json = td_p / "loose_cand.json"
+            raw_json.write_bytes((json.dumps(c_src) + "\n").encode("utf-8"))
+            raw_caught = False
+            try:
+                _load_compare_input(raw_json, verify_signed=True)
+            except ValueError as exc:
+                raw_caught = "unsigned raw JSON rejected" in str(exc)
+            total_assertions += 1
+            neg_guards["diff_neg_signed_input_unsigned_raw"] = "CAUGHT" if raw_caught else "MISSED"
+            if not raw_caught:
+                all_ok = False
+            results.append({
+                "fixture": "diff_neg_signed_input_unsigned_raw",
+                "expect_pass": False,
+                "expected_fail_code": "diff_signed_inputs_valid",
+                "verdict": "FAIL" if raw_caught else "PASS",
+                "failed_codes": ["diff_signed_inputs_valid"] if raw_caught else [],
+                "matched": raw_caught,
+            })
+
         passed_f = sum(1 for r in results if r["matched"])
         return {
             "schema": SCHEMA_DIFF,
@@ -2886,6 +3092,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
                 "failed_codes": res["failed_codes"],
                 "matched": matched,
             })
+
         passed_f = sum(1 for r in results if r["matched"])
         return {
             "schema": SCHEMA_SERIES,
@@ -2935,6 +3142,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
                 "failed_codes": res["failed_codes"],
                 "matched": matched,
             })
+
         passed_f = sum(1 for r in results if r["matched"])
         return {
             "schema": SCHEMA_SERIAL,
@@ -3831,9 +4039,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--report-md", help="Optional path to write offline Markdown report")
     ap.add_argument("--csv-out", help="Optional path to write pure-LF RFC-4180 CSV ledger for --trend / --trend-dir / trend-all")
     ap.add_argument("--export-bundle", help="Optional dir to write signed pure-LF bundle + SHA256SUMS.txt")
-    ap.add_argument("--verify-bundle", help="Read-only 7-point tamper/integrity audit of an exported bundle dir (RC=2 on fail)")
+    ap.add_argument("--verify-bundle", help="Read-only 8-point tamper/integrity audit of an exported bundle dir (RC=2 on fail)")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require verdict==PASS")
+    ap.add_argument(
+        "--verify-signed-inputs",
+        action="store_true",
+        help="With --compare / --trend / --trend-dir, enforce 8-gate signed bundle verification on inputs (RC=2 fail-closed)",
+    )
     args = ap.parse_args(argv)
+
+    if args.verify_signed_inputs and not (args.compare or args.trend or args.trend_dir):
+        ap.error("--verify-signed-inputs requires --compare, --trend, or --trend-dir")
 
     if args.com7_series is not None:
         if not args.com7:
@@ -3861,7 +4077,8 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--trend requires at least 2 verdict JSON files or signed bundle dirs")
         is_trend = True
         try:
-            t_entries = [(lbl, obj) for lbl, obj, _ in (_load_trend_entry_path(Path(p)) for p in args.trend)]
+            loaded_t = [_load_trend_entry_path(Path(p), verify_signed=args.verify_signed_inputs) for p in args.trend]
+            t_entries = [(lbl, obj) for lbl, obj, _ in loaded_t]
             out = compute_wave_trend(
                 t_entries,
                 max_cmdline_delta=args.max_cmdline_delta,
@@ -3869,6 +4086,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_soc_delta_dc=args.max_soc_delta_dc,
                 max_batt_delta_dc=args.max_batt_delta_dc,
             )
+            out["verify_signed_inputs"] = bool(args.verify_signed_inputs)
+            out["signed_inputs_verified"] = sum(1 for _, _, k in loaded_t if k == "signed-bundle")
         except ValueError as exc:
             out = {
                 "schema": SCHEMA_TREND,
@@ -3906,6 +4125,9 @@ def main(argv: list[str] | None = None) -> int:
                 max_soc_delta_dc=args.max_soc_delta_dc,
                 max_batt_delta_dc=args.max_batt_delta_dc,
             )
+            tmeta["verify_signed_inputs"] = bool(args.verify_signed_inputs)
+            out["verify_signed_inputs"] = bool(args.verify_signed_inputs)
+            out["signed_inputs_verified"] = int(tmeta.get("signed_bundles_used", 0))
             out["trend_dir_meta"] = tmeta
         except ValueError as exc:
             out = {
@@ -3935,18 +4157,46 @@ def main(argv: list[str] | None = None) -> int:
     elif args.compare:
         is_compare = True
         b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
-        b_obj = json.loads(b_path.read_text(encoding="utf-8"))
-        c_obj = json.loads(c_path.read_text(encoding="utf-8"))
-        out = compare_verdicts(
-            b_obj,
-            c_obj,
-            base_label=b_path.name,
-            cur_label=c_path.name,
-            max_cmdline_delta=args.max_cmdline_delta,
-            max_dark_wake_delta=args.max_dark_wake_delta,
-            max_soc_delta_dc=args.max_soc_delta_dc,
-            max_batt_delta_dc=args.max_batt_delta_dc,
-        )
+        try:
+            b_lbl, b_obj, b_signed = _load_compare_input(b_path, verify_signed=args.verify_signed_inputs)
+            c_lbl, c_obj, c_signed = _load_compare_input(c_path, verify_signed=args.verify_signed_inputs)
+            out = compare_verdicts(
+                b_obj,
+                c_obj,
+                base_label=b_lbl,
+                cur_label=c_lbl,
+                max_cmdline_delta=args.max_cmdline_delta,
+                max_dark_wake_delta=args.max_dark_wake_delta,
+                max_soc_delta_dc=args.max_soc_delta_dc,
+                max_batt_delta_dc=args.max_batt_delta_dc,
+            )
+            out["verify_signed_inputs"] = bool(args.verify_signed_inputs)
+            out["signed_inputs_verified"] = int(b_signed) + int(c_signed)
+        except ValueError as exc:
+            out = {
+                "schema": SCHEMA_DIFF,
+                "mode": "compare",
+                "readonly": True,
+                "zero_pii_ok": True,
+                "lun5_touched": False,
+                "boot_b_intact": True,
+                "pmic_writes": 0,
+                "verify_signed_inputs": bool(args.verify_signed_inputs),
+                "signed_inputs_verified": 0,
+                "source": f"compare:{b_path.name}->{c_path.name}",
+                "verdict": "FAIL",
+                "overall_pass": False,
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "assertions_total": 1,
+                "failed_codes": ["diff_signed_inputs_valid"],
+                "failures": [f"diff_signed_inputs_valid: {exc}"],
+                "improvements": [],
+                "regressions": [{"code": "diff_signed_inputs_valid", "detail": str(exc)}],
+                "deltas": [],
+                "checks": [{"code": "diff_signed_inputs_valid", "ok": False, "detail": str(exc)}],
+            }
     elif args.serial_log:
         txt = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
         out = verify_serial_log(
@@ -4070,7 +4320,8 @@ def main(argv: list[str] | None = None) -> int:
         if out.get("rows"):
             Path(args.csv_out).write_bytes(render_trend_csv(out).encode("utf-8"))
     if args.export_bundle and not is_verify_bundle:
-        export_bundle(out, Path(args.export_bundle))
+        if not (args.verify_signed_inputs and out.get("verdict") != "PASS"):
+            export_bundle(out, Path(args.export_bundle))
     sys.stdout.write(payload)
     if out["verdict"] == "PASS":
         return 0
