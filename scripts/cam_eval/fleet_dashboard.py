@@ -53,6 +53,7 @@ FLEET_SCHEMA = "nx789j.fleet.dashboard.v1"
 FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
 FLEET_TREND_SCHEMA = "nx789j.fleet.trend.v1"
 FLEET_BUNDLE_SCHEMA = "nx789j.fleet.bundle.v1"
+FLEET_TREND_BUNDLE_SCHEMA = "nx789j.fleet.trend_bundle.v1"
 FLEET_BUNDLE_VERIFY_SCHEMA = "nx789j.fleet.bundle_verify.v1"
 FLEET_BUNDLE_TREE_SCHEMA = "nx789j.fleet.bundle_tree.v1"
 CAM_BATCH_DIFF_SCHEMA = "nx789j.cam_iq.compare_batch.v1"
@@ -543,6 +544,12 @@ def normalize_subsystem_trend(obj: Dict[str, Any], source: str = "") -> Optional
         safety_breaches.append("PII_LEAK_DETECTED")
     if obj.get("boot_b_intact") is False:
         safety_breaches.append("SLOT_B_CORRUPTED")
+    if int(obj.get("pmic_writes") or 0) > 0:
+        safety_breaches.append("PMIC_WRITE_VIOLATION")
+    if obj.get("shared_rails_touched") in (True, 1) or int(obj.get("shared_rails_touched") or 0) > 0:
+        safety_breaches.append("SHARED_RAIL_MUTATION")
+    if obj.get("tz_spi_touched") is True or obj.get("spi_touched") is True:
+        safety_breaches.append("TZ_SPI_TOUCHED")
     if safety_breaches:
         ok = False
 
@@ -613,6 +620,8 @@ def normalize_subsystem_trend(obj: Dict[str, Any], source: str = "") -> Optional
             wave_cnt = len(obj["rows"])
         elif isinstance(obj.get("waves"), list):
             wave_cnt = len(obj["waves"])
+        elif isinstance(obj.get("wave_labels"), list):
+            wave_cnt = len(obj["wave_labels"])
         elif isinstance(obj.get("profiles"), dict):
             wave_cnt = len(obj["profiles"])
         elif isinstance(obj.get("results"), list):
@@ -2537,14 +2546,22 @@ def _natural_wave_sort_key(text: str) -> List[Tuple[int, Any]]:
 
 
 def _parse_labeled_path(spec: str) -> Tuple[str, pathlib.Path]:
-    """Parse `[LABEL=]PATH` safely on both Windows and POSIX paths."""
+    """Parse `[LABEL=]PATH` safely on both Windows and POSIX paths (JSON file or signed morning bundle dir)."""
     if "=" in spec:
         left, right = spec.split("=", 1)
         if left.strip() and right.strip() and not pathlib.Path(spec).exists():
             return left.strip(), pathlib.Path(right.strip())
     p = pathlib.Path(spec)
+    if p.is_dir():
+        return p.name, p
     lbl = p.parent.name if p.name.lower() in ("fleet_summary.json", "fleet.json", "fleet_dashboard.json") else p.stem
     return lbl, p
+
+
+def _load_fleet_snapshot_path(fp: pathlib.Path) -> Dict[str, Any]:
+    """Load a `nx789j.fleet.dashboard.v1` JSON from a file or signed morning bundle directory."""
+    target = (fp / "fleet_summary.json") if fp.is_dir() else fp
+    return json.loads(target.read_text(encoding="utf-8"))
 
 
 def discover_fleet_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
@@ -3421,6 +3438,7 @@ def verify_morning_bundle(
     overall_pass = (failed == 0)
     return {
         "schema": FLEET_BUNDLE_VERIFY_SCHEMA,
+        "bundle_schema": FLEET_BUNDLE_SCHEMA,
         "readonly": True,
         "bundle_dir": str(bundle_dir),
         "wave_name": man.get("wave_name") if man_ok else None,
@@ -3432,6 +3450,253 @@ def verify_morning_bundle(
         "failures": failures,
         "checks": checks,
     }
+
+
+def verify_fleet_trend_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check integrity, anti-tamper, pure-LF (incl. CSV) & zero-CDN auditor for `nx789j.fleet.trend_bundle.v1`."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    required_core = (
+        "fleet_trend.html", "fleet_trend.md", "fleet_trend.csv", "fleet_trend.json",
+        "bundle_manifest.json", "SHA256SUMS.txt",
+    )
+
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in required_core if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == FLEET_TREND_BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    sums_ok, sums_errs = verify_bundle_checksums(bundle_dir) if bundle_dir.is_dir() else (False, ["BUNDLE_DIR_NOT_FOUND"])
+    man_mismatches: List[str] = []
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_mismatches.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or ""):
+                man_mismatches.append(f"MISMATCH:{rel}")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        sums_ok and len(man_mismatches) == 0,
+        f"sums_errs={sums_errs[:4]} manifest_mismatches={man_mismatches[:4]}",
+    )
+
+    untracked: List[str] = []
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if bundle_dir.is_dir() and sums_path.is_file():
+        listed = set()
+        for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = ln.split("  ", 1)
+            if len(parts) == 2:
+                listed.add(parts[1].strip())
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    _chk(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and sums_path.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    cr_files: List[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts and b"\r" in fp.read_bytes():
+                cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    html_issues: List[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk(
+        "html_zero_external_urls_and_scripts",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    json_issues: List[str] = []
+    tp = bundle_dir / "fleet_trend.json"
+    if not tp.is_file():
+        json_issues.append("fleet_trend.json:missing")
+    else:
+        try:
+            obj = json.loads(tp.read_text(encoding="utf-8"))
+            if obj.get("schema") != FLEET_TREND_SCHEMA:
+                json_issues.append(f"fleet_trend.json:bad_schema({obj.get('schema')})")
+            if obj.get("readonly") is not True:
+                json_issues.append("fleet_trend.json:not_readonly")
+        except Exception as exc:
+            json_issues.append(f"fleet_trend.json:parse_err({exc})")
+    _chk(
+        "json_contracts_parseable_and_readonly",
+        len(json_issues) == 0,
+        f"checked=1 issues={json_issues[:5]}",
+    )
+
+    saf_ok = bool(man.get("safety_invariants_ok")) if man_ok else False
+    ver_ok = bool(man.get("overall_pass")) if man_ok else False
+    gate_ok = saf_ok and (ver_ok if require_pass else True)
+    _chk(
+        "manifest_safety_and_verdict_gate",
+        gate_ok,
+        f"safety_invariants_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = (failed == 0)
+    return {
+        "schema": FLEET_BUNDLE_VERIFY_SCHEMA,
+        "bundle_schema": FLEET_TREND_BUNDLE_SCHEMA,
+        "readonly": True,
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def export_fleet_trend_bundle(
+    ledger: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    title: str = "NX789J Multi-Wave Fleet Evolution Dashboard",
+) -> Dict[str, Any]:
+    """Export self-contained 7-check tamper-evident fleet trend bundle (`nx789j.fleet.trend_bundle.v1` + `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "fleet_trend.json").write_text(
+        json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_trend.csv").write_text(
+        format_fleet_trend_csv(ledger), encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_trend.md").write_text(
+        render_fleet_trend_markdown(ledger, title=title), encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "fleet_trend.html").write_text(
+        render_fleet_trend_html(ledger, title=title), encoding="utf-8", newline="\n"
+    )
+
+    artifacts: List[Dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    overall_pass = bool(ledger.get("overall_pass"))
+    saf_ok = bool(ledger.get("latest_safety_invariants_ok", False)) and int(ledger.get("total_safety_breaches_ever") or 0) == 0
+    manifest: Dict[str, Any] = {
+        "schema": FLEET_TREND_BUNDLE_SCHEMA,
+        "readonly": True,
+        "source_schema": FLEET_TREND_SCHEMA,
+        "wave_name": ledger.get("latest_wave"),
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "total_waves": int(ledger.get("total_waves") or 0),
+        "latest_assertions_passed": int(ledger.get("latest_assertions_passed") or 0),
+        "net_assertions_delta": int(ledger.get("net_assertions_delta") or 0),
+        "latest_subsystems_pass": int(ledger.get("latest_subsystems_pass") or 0),
+        "latest_subsystems_total": int(ledger.get("latest_subsystems_total") or 0),
+        "latest_diffs_pass": int(ledger.get("latest_diffs_pass") or 0),
+        "latest_diffs_total": int(ledger.get("latest_diffs_total") or 0),
+        "latest_bundle_audits_pass": int(ledger.get("latest_bundle_audits_pass") or 0),
+        "latest_bundle_audits_total": int(ledger.get("latest_bundle_audits_total") or 0),
+        "latest_trends_pass": int(ledger.get("latest_trends_pass") or 0),
+        "latest_trends_total": int(ledger.get("latest_trends_total") or 0),
+        "safety_invariants_ok": saf_ok,
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    (bundle_dir / "SHA256SUMS.txt").write_text(
+        "".join(f"{h}  {p}\n" for p, h in sum_entries), encoding="utf-8", newline="\n"
+    )
+
+    sv = verify_fleet_trend_bundle(bundle_dir, require_pass=False)
+    sv_tot = int(sv.get("checks_passed") or 0) + int(sv.get("checks_failed") or 0)
+    ret_manifest = dict(manifest)
+    ret_manifest["self_verify_ok"] = bool(sv.get("overall_pass"))
+    ret_manifest["self_verify_summary"] = f"{sv.get('checks_passed', 0)}/{sv_tot} {sv.get('verdict', 'UNKNOWN')}"
+    return ret_manifest
+
+
+def verify_any_fleet_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Auto-dispatch `--verify-bundle` across `nx789j.fleet.bundle.v1` and `nx789j.fleet.trend_bundle.v1`."""
+    mp = bundle_dir / "bundle_manifest.json"
+    if mp.is_file():
+        try:
+            sch = str(json.loads(mp.read_text(encoding="utf-8")).get("schema") or "")
+            if sch == FLEET_TREND_BUNDLE_SCHEMA:
+                return verify_fleet_trend_bundle(bundle_dir, require_pass=require_pass)
+        except Exception:
+            pass
+    return verify_morning_bundle(bundle_dir, require_pass=require_pass)
 
 
 def render_bundle_verify_markdown(res: Dict[str, Any], title: str = "NX789J Morning Bundle Integrity Audit") -> str:
@@ -3616,6 +3881,9 @@ def verify_bundle_tree(
         if b_schema == FLEET_BUNDLE_SCHEMA:
             res = verify_morning_bundle(bdir, require_pass=require_pass)
             kind = "fleet_morning"
+        elif b_schema == FLEET_TREND_BUNDLE_SCHEMA:
+            res = verify_fleet_trend_bundle(bdir, require_pass=require_pass)
+            kind = "fleet_trend"
         else:
             res = _verify_generic_signed_bundle(bdir, require_pass=require_pass)
             kind = "subsystem"
@@ -4042,8 +4310,22 @@ def run_offline_fleet_suite() -> Dict[str, Any]:
             and (bdir / "fleet_trend.csv").is_file()
             and (bdir / "SHA256SUMS.txt").is_file()
         )
+        tb_dir = pathlib.Path(td) / "trend_signed"
+        tb_man = export_fleet_trend_bundle(t_led, tb_dir)
+        tb_v = verify_fleet_trend_bundle(tb_dir, require_pass=True)
+        bt_res = verify_bundle_tree(pathlib.Path(td), require_pass=True)
+        tb_ok = (
+            tb_man["schema"] == FLEET_TREND_BUNDLE_SCHEMA
+            and tb_man.get("self_verify_ok") is True
+            and tb_v["overall_pass"] is True
+            and tb_v["checks_passed"] == 7
+            and bt_res["overall_pass"] is True
+            and bt_res["bundles_pass"] == 2
+            and bt_res["checks_passed"] == 14
+        )
     checks["morning_bundle_export_and_sha256"] = "PASS" if b_ok else "FAIL"
-    ok = ok and b_ok
+    checks["trend_bundle_export_verify_and_tree"] = "PASS" if tb_ok else "FAIL"
+    ok = ok and b_ok and tb_ok
 
     # Per-subsystem *.diff.v1 aggregation check
     cam_diff_ok = {
@@ -4151,7 +4433,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--title", default="NX789J Overnight Master Fleet Dashboard", help="Dashboard title")
     ap.add_argument("--wave-name", default=None, help="Wave identifier for fleet summary & --export-bundle (e.g. v58-wave22)")
     ap.add_argument("--export-bundle", type=pathlib.Path, default=None, help="One-shot morning archive dir (fleet + diff + trend HTML/MD/CSV/JSON + SHA256SUMS.txt)")
-    ap.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Strictly read-only integrity/SHA256/pure-LF/zero-CDN/zero-script audit of an exported morning bundle dir")
+    ap.add_argument("--export-trend-bundle", type=pathlib.Path, default=None, help="With --fleet-trend / --fleet-trend-dir, export 7-check tamper-evident signed fleet trend bundle (`nx789j.fleet.trend_bundle.v1`)")
+    ap.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Strictly read-only 7-check integrity/SHA256/pure-LF/zero-CDN/zero-script audit of an exported morning or trend bundle dir")
     ap.add_argument("--verify-bundle-tree", type=pathlib.Path, default=None, help="Recursively verify every signed morning & subsystem bundle under DIR (`nx789j.fleet.bundle_tree.v1`, exits 2 on tamper/fail)")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle / --verify-bundle-tree, also require bundle_manifest.overall_pass == true")
     ap.add_argument("--history-dir", type=pathlib.Path, default=None, help="Snapshot history directory for --export-bundle (default: <bundle-dir>/history)")
@@ -4179,7 +4462,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if tres["overall_pass"] else 2
 
     if args.verify_bundle:
-        bres = verify_morning_bundle(args.verify_bundle, require_pass=args.require_pass)
+        bres = verify_any_fleet_bundle(args.verify_bundle, require_pass=args.require_pass)
         out_txt = json.dumps(bres, indent=2, ensure_ascii=False)
         print(out_txt)
         if args.json_out:
@@ -4196,7 +4479,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             t_entries.extend(discover_fleet_snapshots(args.fleet_trend_dir))
         for spec in (args.fleet_trend or []):
             lbl, fp = _parse_labeled_path(spec)
-            t_entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
+            t_entries.append((lbl, _load_fleet_snapshot_path(fp)))
         if not t_entries:
             ap.error("No nx789j.fleet.dashboard.v1 snapshots found for --fleet-trend / --fleet-trend-dir")
         ledger = build_fleet_trend_ledger(t_entries, max_parity_drop=args.max_parity_drop)
@@ -4215,7 +4498,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(ledger, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
-        if args.fail_on_regression and not ledger["overall_pass"]:
+        tb_ok = True
+        tb_dir = args.export_trend_bundle or args.export_bundle
+        if tb_dir:
+            tb_man = export_fleet_trend_bundle(ledger, tb_dir, title=tr_title)
+            tb_ok = bool(tb_man["overall_pass"] and tb_man.get("self_verify_ok", True))
+            print(
+                f"TREND_BUNDLE_EXPORTED: {tb_dir} "
+                f"(waves={tb_man['total_waves']}, latest={tb_man['wave_name']}, verdict={tb_man['verdict']}, "
+                f"artifacts={tb_man['artifact_count']}, verify={tb_man.get('self_verify_summary', '-')})"
+            )
+        if args.fail_on_regression and (not ledger["overall_pass"] or not tb_ok):
             return 2
         return 0
 

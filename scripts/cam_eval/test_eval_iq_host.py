@@ -5477,6 +5477,203 @@ class TestEvalIQ(unittest.TestCase):
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 112)
 
+    def test_113_fleet_export_trend_bundle_7check_verify_and_csv_tamper_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        tr_cam = {"schema": "nx789j.cam.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 11, "checks_failed": 0}
+        tr_fan = {"schema": "nx789j.fan.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 5, "checks_failed": 0}
+        f1 = fd.build_fleet_summary([("c", sub_cam), ("tc", tr_cam)])
+        f2 = fd.build_fleet_summary([("c", sub_cam), ("tc", tr_cam), ("tf", tr_fan)])
+        f_drop = fd.build_fleet_summary([("c", sub_cam)])
+
+        with tempfile.TemporaryDirectory(prefix="test_ft_bun_") as td:
+            tdp = pathlib.Path(td)
+            p1, p2, pd = tdp / "w32.json", tdp / "w33.json", tdp / "w34_drop.json"
+            for p, obj in ((p1, f1), (p2, f2), (pd, f_drop)):
+                p.write_text(json.dumps(obj) + "\n", encoding="utf-8", newline="\n")
+
+            bdir = tdp / "trend_bundle_ok"
+            r_exp = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-wave32={p1}", f"v58-wave33={p2}",
+                    "--export-trend-bundle", str(bdir), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_exp.returncode, 0, r_exp.stdout + r_exp.stderr)
+            self.assertIn("TREND_BUNDLE_EXPORTED:", r_exp.stdout)
+            for fn in ("fleet_trend.json", "fleet_trend.csv", "fleet_trend.md", "fleet_trend.html", "bundle_manifest.json", "SHA256SUMS.txt"):
+                fp = bdir / fn
+                self.assertTrue(fp.is_file(), f"missing {fn}")
+                self.assertEqual(fp.read_bytes().count(b"\r"), 0, f"CR in {fn}")
+
+            r_v = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_v.returncode, 0, r_v.stdout + r_v.stderr)
+            vj = json.loads(r_v.stdout)
+            self.assertEqual(vj["bundle_schema"], "nx789j.fleet.trend_bundle.v1")
+            self.assertEqual((vj["checks_passed"], vj["checks_failed"]), (7, 0))
+
+            # Tamper 1: CRLF injected into fleet_trend.csv -> rc=2
+            orig_csv = (bdir / "fleet_trend.csv").read_bytes()
+            (bdir / "fleet_trend.csv").write_bytes(orig_csv.replace(b"\n", b"\r\n"))
+            rt1 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt1.returncode, 2)
+            self.assertIn("pure_lf_all_text_artifacts", rt1.stdout)
+            (bdir / "fleet_trend.csv").write_bytes(orig_csv)
+
+            # Tamper 2: Untracked rogue file -> rc=2
+            rg = bdir / "rogue.txt"
+            rg.write_text("x\n", encoding="utf-8", newline="\n")
+            rt2 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt2.returncode, 2)
+            self.assertIn("no_untracked_files_in_bundle", rt2.stdout)
+            rg.unlink()
+
+            # Tamper 3: <script> + external URL injected into fleet_trend.html -> rc=2
+            orig_h = (bdir / "fleet_trend.html").read_bytes()
+            (bdir / "fleet_trend.html").write_bytes(orig_h + b"<script>x()</script>https://evil.invalid\n")
+            rt3 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt3.returncode, 2)
+            self.assertIn("html_zero_external_urls_and_scripts", rt3.stdout)
+            (bdir / "fleet_trend.html").write_bytes(orig_h)
+
+            # Tamper 4: Deleting fleet_trend.csv -> rc=2 (Check 1)
+            (bdir / "fleet_trend.csv").unlink()
+            rt4 = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(bdir)], capture_output=True, text=True)
+            self.assertEqual(rt4.returncode, 2)
+            self.assertIn("bundle_dir_and_manifest_valid", rt4.stdout)
+
+            # Regressed trend bundle rejected by --require-pass
+            b_bad = tdp / "trend_bundle_bad"
+            r_eb = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--fleet-trend", f"v58-wave33={p2}", f"v58-wave34={pd}", "--export-trend-bundle", str(b_bad)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_eb.returncode, 0, r_eb.stdout + r_eb.stderr)
+            self.assertEqual(subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(b_bad)], capture_output=True, text=True).returncode, 0)
+            self.assertEqual(subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(b_bad), "--require-pass"], capture_output=True, text=True).returncode, 2)
+
+    def test_114_fleet_verify_bundle_tree_mixed_morning_trend_and_subsystem_bundles_3x7(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_tree_3x7_") as td:
+            tdp = pathlib.Path(td)
+            root = tdp / "archive_root"
+            m1 = root / "morning_w33"
+            m2 = tdp / "morning_w34_src"
+            t_bun = root / "fleet_trend_signed"
+            c_bun = root / "cam_trend_signed"
+
+            green_in, _, _ = fd._make_offline_fleet_fixtures()
+            f1 = fd.build_fleet_summary(green_in[:5])
+            f2 = fd.build_fleet_summary(green_in)
+            fd.export_morning_bundle(f1, m1, wave_name="v58-wave33")
+            fd.export_morning_bundle(f2, m2, wave_name="v58-wave34")
+
+            # Pass morning bundle DIRs directly to --fleet-trend + --export-trend-bundle
+            r_tb = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-wave33={m1}", f"v58-wave34={m2}",
+                    "--export-trend-bundle", str(t_bun), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_tb.returncode, 0, r_tb.stdout + r_tb.stderr)
+
+            r_cb = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "trend-all", "--export-bundle", str(c_bun)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cb.returncode, 0, r_cb.stdout + r_cb.stderr)
+
+            h_out, m_out, j_out = tdp / "tree3.html", tdp / "tree3.md", tdp / "tree3.json"
+            r_tr = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--verify-bundle-tree", str(root), "--require-pass",
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_tr.returncode, 0, r_tr.stdout + r_tr.stderr)
+            tj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual((tj["bundles_pass"], tj["bundles_total"], tj["checks_passed"], tj["checks_failed"]), (3, 3, 21, 0))
+            kinds = sorted(b["kind"] for b in tj["bundles"])
+            self.assertEqual(kinds, ["fleet_morning", "fleet_trend", "subsystem"])
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertNotIn("<script", ht.lower())
+            self.assertIn("nx789j.fleet.trend_bundle.v1", ht)
+
+            # 1-byte tamper in fleet_trend.csv MUST fail bundle tree with rc=2 (2/3 pass, 1/3 fail)
+            (t_bun / "fleet_trend.csv").write_bytes((t_bun / "fleet_trend.csv").read_bytes() + b"!")
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(root), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            tbj = json.loads(r_bad.stdout)
+            self.assertEqual((tbj["bundles_pass"], tbj["bundles_fail"]), (2, 1))
+
+    def test_115_fleet_normalize_15_of_15_trend_schemas_bio_gnss_cam_video_arkit_store_and_safety_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        tr_cva = {
+            "schema": "nx789j.cam_video_arkit.trend.v1", "readonly": True, "verdict": "PASS", "overall_pass": True,
+            "wave_count": 4, "checks_passed": 15, "checks_failed": 0,
+            "negative_guards": {"g1": "CAUGHT", "g2": "CAUGHT", "g3": "CAUGHT", "g4": "CAUGHT", "g5": "CAUGHT"},
+        }
+        tr_bio = {
+            "schema": "nx789j.bio_gnss.trend.v1", "readonly": True, "verdict": "PASS", "overall_pass": True,
+            "wave_labels": ["v58-w6", "v58-w7", "v58-w9"], "tz_spi_touched": False,
+            "checks_passed": 12, "checks_failed": 0, "negative_guards": {"g_spi": "CAUGHT", "g_qmi": "CAUGHT"},
+        }
+        tr_store = {
+            "schema": "nx789j.store.trend.v1", "readonly": True, "verdict": "PASS", "overall_pass": True,
+            "wave_labels": ["v58-w6", "v58-w7", "v58-w8"], "zero_pii_ok": True,
+            "checks_passed": 10, "checks_failed": 0, "negative_guards": {"g_pii": "CAUGHT", "g_sig": "CAUGHT"},
+        }
+        f_ok = fd.build_fleet_summary([("cva", tr_cva), ("bio", tr_bio), ("st", tr_store)])
+        self.assertEqual(f_ok["verdict"], "PASS")
+        self.assertEqual((f_ok["counts"]["trends_pass"], f_ok["counts"]["trends_total"]), (3, 3))
+        by_dom = {t["domain"]: t for t in f_ok["subsystem_trends"]}
+        self.assertEqual(by_dom["bio_gnss"]["wave_count"], 3)
+        self.assertEqual(by_dom["store"]["wave_count"], 3)
+
+        # Safety breaches across all 4 hardware/privacy invariants MUST fail-closed to P0_CRITICAL
+        for field, val, code in (
+            ("tz_spi_touched", True, "TZ_SPI_TOUCHED"),
+            ("zero_pii_ok", False, "PII_LEAK_DETECTED"),
+            ("pmic_writes", 1, "PMIC_WRITE_VIOLATION"),
+            ("shared_rails_touched", 1, "SHARED_RAIL_MUTATION"),
+        ):
+            bad_tr = dict(tr_bio, **{field: val})
+            f_bad = fd.build_fleet_summary([("bad", bad_tr)])
+            self.assertEqual(f_bad["verdict"], "FAIL", f"{field}={val}")
+            self.assertFalse(f_bad["safety_invariants_ok"])
+            self.assertTrue(any(a["severity"] == "P0_CRITICAL" and code in a["detail"] for a in f_bad["action_items"]), f_bad["action_items"])
+
+    def test_116_fleet_offline_fixture_all_includes_trend_bundle_and_116_test_milestone(self) -> None:
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(obj["checks_failed"], 0)
+        self.assertGreaterEqual(obj["checks_passed"], 7)
+        self.assertEqual(obj["checks"].get("trend_bundle_export_verify_and_tree"), "PASS")
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 116)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)
