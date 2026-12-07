@@ -3182,6 +3182,248 @@ test_w15_v58w7_4mb_rmtfs_and_ssr16_exhaustion(void)
 	printf("  [PASS] Wave 15 #1158 v58-wave7 4 MiB RMTFS replay (r=3/4194304B,e=0) + 16-round SSR cap exhaustion (100%% DHMS/proxy/EFS/GLINK reclamation, 0 disk writes, 0 leaks)\n");
 }
 
+static void
+test_w16_30k_strict_ubsan_soak_chaos(void)
+{
+	/* Wave 16: 30,000-step strict -fno-sanitize-recover=undefined cross-wave coupled soak/chaos fuzz
+	 * (RMTFS multi-port + DHMS 28 MiB churn + TFTP guard + GLINK starve/stale + SSREQ/SERVREG/DMS + bounded SSR).
+	 * Brings cumulative M1+M2 MPSS fuzz to 250,000 steps (M1 210k + M2 40k), 0 disk writes, 0 leaks. */
+	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
+	uint8_t *bounce = (uint8_t *)calloc(1U, MPSS_M1_RMTFS_BOUNCE_SZ);
+	assert(g_rmtfs_shm != NULL && bounce != NULL);
+
+	struct rmtfs_env renv;
+	memset(&renv, 0, sizeof(renv));
+	struct mpss_m1_rmtfs_ops rops = {
+		.ctx = &renv, .tx = cap_qmi_tx, .log = NULL,
+		.write_shared = rmtfs_wr_shm, .zero_shared = rmtfs_zero_shm,
+		.read_shared = rmtfs_rd_shm, .barrier = rmtfs_bar,
+	};
+	struct mpss_m1_rmtfs rmtfs;
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+	hakios_bb_efs_set_fsg_readonly(true);
+
+	uint64_t lowdma = 0xC0000000ULL;
+	uint64_t stage = (lowdma + MPSS_LOWDMA_STAGE_OFF + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	uint64_t rmtfs_pa = (lowdma + (128ULL << 20) - MPSS_RMTFS_MEM_SIZE - MPSS_RMTFS_TOP_GUARD) & ~(uint64_t)PAGE_MASK;
+	uint64_t apa = 0ULL, asz = 0ULL;
+	assert(mpss_m1_memshare_carve_arena(lowdma, 128U, 1U, stage, rmtfs_pa, &apa, &asz));
+
+	struct qmi_cap qcap;
+	memset(&qcap, 0, sizeof(qcap));
+	struct mpss_m1_dhms dhms;
+	struct mpss_m1_dhms_ops dops = {
+		.ctx = &qcap, .tx = cap_qmi_tx, .log = NULL,
+		.zero_slab = cap_dhms_zero, .assign_slab = cap_dhms_assign,
+	};
+	mpss_m1_dhms_init(&dhms, &dops, apa, asz);
+
+	struct mpss_m1_ssreq ssreq;
+	mpss_m1_ssreq_init(&ssreq, cap_qmi_tx, NULL, &qcap);
+	struct mpss_m1_servreg servreg;
+	mpss_m1_servreg_init(&servreg, cap_qmi_tx, NULL, &qcap);
+	servreg.found = true; servreg.node = 0U; servreg.port = 400U;
+
+	struct tftp_test_env *tenv = (struct tftp_test_env *)calloc(1U, sizeof(*tenv));
+	struct hakios_tftp_server *tsrv = (struct hakios_tftp_server *)calloc(1U, sizeof(*tsrv));
+	assert(tenv != NULL && tsrv != NULL);
+	assert(hakios_fat16_init(&tenv->fat, stub_fat_block_read, g_fat_img) == 0);
+	tenv->clock_ms = 5000ULL;
+	struct hakios_tftp_ops tops = {
+		.ctx = tenv, .send = env_tftp_send, .ro_read = env_tftp_ro_read,
+		.now_ms = env_now_ms, .log = NULL,
+	};
+	hakios_tftp_init(tsrv, &tops);
+
+	struct mpss_tftp_guard tg;
+	mpss_tftp_guard_init(&tg);
+	struct mpss_gl_tx_starve_guard sg;
+	mpss_gl_tx_starve_reset(&sg);
+	struct mpss_proxy_tracker pt;
+	memset(&pt, 0, sizeof(pt));
+	struct mpss_ssr_tracker ssr;
+	mpss_ssr_tracker_reset(&ssr);
+
+	static const char *const efs_paths[4] = {
+		"/boot/modem_fs1", "/boot/modem_fs2", "/boot/modem_fsg", "/boot/modem_fsc",
+	};
+	static const uint32_t dhms_cids[5] = { 1U, 2U, 5U, 7U, 8U };
+
+	uint64_t rng = 0x5731364D31434841ULL;
+	uint64_t now_ms = 10000ULL;
+	uint32_t streak = 0U;
+	uint32_t open_cids[4] = { 0U, 0U, 0U, 0U };
+	uint32_t cnt_rmt = 0U, cnt_dhms = 0U, cnt_gl = 0U, cnt_tftp = 0U, cnt_qmi = 0U, cnt_ssr = 0U;
+	uint8_t buf[256];
+
+	for (uint32_t step = 0U; step < 30000U; step++) {
+		uint64_t r = w13_xorshift64(&rng);
+		uint32_t b = (uint32_t)(r % 100U);
+		uint32_t port = 8U + (uint32_t)((r >> 8) % 512U);
+		now_ms += 10ULL + ((r >> 16) % 250ULL);
+		tenv->clock_ms = now_ms;
+
+		if (b < 28U) {
+			/* RMTFS multi-port OPEN / ephemeral DEL_CLIENT (0 reclaim) / RW_IOVEC (fsg RO enforced) */
+			uint32_t idx = (uint32_t)((r >> 20) & 3U);
+			uint32_t op = (uint32_t)((r >> 24) % 5U);
+			uint32_t rp = 0U;
+			renv.qcap.cnt = 0U;
+			if (op == 0U || open_cids[idx] == 0U) {
+				const char *ep = efs_paths[idx];
+				assert(m1_tlv_put(buf, sizeof(buf), &rp, 0x01U, ep, (uint16_t)strlen(ep)));
+				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_OPEN, buf, rp);
+				const uint8_t *v = NULL; uint16_t vl = 0U;
+				if (renv.qcap.cnt == 1U &&
+				    m1_tlv_find(renv.qcap.pkt[0] + 7U, renv.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U) {
+					memcpy(&open_cids[idx], v, 4U);
+				}
+			} else if (op == 1U) {
+				/* Ephemeral port DEL_CLIENT MUST NEVER drop any handle */
+				uint32_t before = rmtfs.open_active;
+				assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, port, false) == 0U);
+				assert(rmtfs.open_active == before);
+			} else if (op == 2U || op == 3U) {
+				uint8_t dir = (op == 3U) ? 1U : 0U;
+				uint8_t iv[1 + 12];
+				iv[0] = 1U;
+				uint32_t nsec = 1U + (uint32_t)((r >> 32) % 16U);
+				uint32_t off = (uint32_t)(((r >> 36) % 64U) * 512U);
+				uint32_t ent[3] = { 0U, off, nsec };
+				memcpy(iv + 1U, ent, 12U);
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x01U, open_cids[idx]));
+				assert(m1_tlv_put(buf, sizeof(buf), &rp, 0x02U, &dir, 1U));
+				assert(m1_tlv_put(buf, sizeof(buf), &rp, 0x03U, iv, sizeof(iv)));
+				uint32_t fsg_rej_before = rmtfs.fsg_ro_rejects;
+				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_RW_IOVEC, buf, rp);
+				if (dir == 1U && idx == 2U) {
+					assert(rmtfs.fsg_ro_rejects == fsg_rej_before + 1U);
+					assert(memcmp(g_efs_shadow[HAKIOS_EFS_FSG], g_efs_disk[HAKIOS_EFS_FSG], STUB_EFS_PART_SZ) == 0);
+				}
+			} else {
+				/* Random malformed TLV resilience */
+				uint32_t rlen = (uint32_t)((r >> 28) % 48U);
+				for (uint32_t i = 0U; i < rlen; i++) buf[i] = (uint8_t)w13_xorshift64(&rng);
+				mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_RW_IOVEC, buf, rlen);
+			}
+			assert(g_efs_disk_writes == 0U);
+			cnt_rmt++;
+		} else if (b < 52U) {
+			/* DHMS 28 MiB arena churn + HLOS safety gate */
+			uint32_t cid = dhms_cids[(r >> 20) % 5U];
+			uint32_t op = (uint32_t)((r >> 24) % 4U);
+			uint32_t rp = 0U;
+			qcap.cnt = 0U;
+			if (op <= 1U) {
+				uint32_t sz = 0x10000U * (1U + (uint32_t)((r >> 28) % 32U));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x01U, sz));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x02U, cid));
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x04U, step));
+				mpss_m1_dhms_handle_req(&dhms, 0U, port, (uint16_t)step, QMI_DHMS_ALLOC_GENERIC, buf, rp);
+			} else if (op == 2U) {
+				assert(m1_tlv_put_u32(buf, sizeof(buf), &rp, 0x10U, cid));
+				mpss_m1_dhms_handle_req(&dhms, 0U, port, (uint16_t)step, QMI_DHMS_FREE_GENERIC, buf, rp);
+			} else {
+				assert(mpss_m1_dhms_release_all(&dhms, false) == 0U);
+			}
+			assert(dhms.used_bytes <= dhms.arena_sz);
+			cnt_dhms++;
+		} else if (b < 70U) {
+			/* Dark/wake GLINK starvation + stale intent eviction + proxy handover state invariants */
+			bool dark = (((r >> 20) & 1U) != 0U);
+			if (!dark) {
+				mpss_gl_tx_starve_on_wake(&sg, &streak, now_ms);
+			}
+			(void)mpss_gl_tx_starve_on_eagain(&sg, now_ms - 100ULL, 128U, &streak, dark, 128U, now_ms);
+			(void)mpss_gl_tx_stale_should_evict(true, ((r >> 22) & 1U) != 0U, now_ms - 35000ULL, now_ms);
+			mpss_proxy_tracker_begin_attempt(&pt);
+			pt.held_mask = MPSS_PROXY_ALL;
+			uint32_t dr = 0U, fl = 0U;
+			mpss_proxy_apply_drop_result(&pt.held_mask, MPSS_PROXY_ALL, MPSS_PROXY_ALL, &dr, &fl);
+			assert(pt.held_mask == 0U && fl == 0U);
+			cnt_gl++;
+		} else if (b < 86U) {
+			/* TFTP random packet + reconnect guard */
+			tenv->tx_cnt = 0U;
+			uint32_t act = (uint32_t)((r >> 20) & 3U);
+			if (act == 0U) {
+				uint32_t plen = 4U + (uint32_t)((r >> 24) % 64U);
+				for (uint32_t i = 0U; i < plen; i++) buf[i] = (uint8_t)w13_xorshift64(&rng);
+				hakios_tftp_rx(tsrv, 4096U, 0U, port, buf, plen);
+			} else {
+				enum mpss_tftp_guard_action ta = mpss_tftp_guard_before_poll(&tg, ((r >> 24) & 1U) != 0U,
+				    ((r >> 25) & 7U) != 0U, now_ms);
+				if (ta == MPSS_TFTP_G_POLL) {
+					(void)mpss_tftp_guard_after_poll(&tg, ((r >> 28) & 1U) != 0U,
+					    (uint64_t)((r >> 29) & 15U), now_ms);
+				} else if (ta == MPSS_TFTP_G_FLUSH_RESET) {
+					hakios_tftp_reset_sessions(tsrv);
+					mpss_tftp_guard_reset_backoff(&tg);
+				}
+			}
+			cnt_tftp++;
+		} else if (b < 99U) {
+			/* SSREQ / SERVREG / DMS malformed + valid TLV fuzz under strict UBSan */
+			uint32_t rlen = (uint32_t)((r >> 20) % 48U);
+			for (uint32_t i = 0U; i < rlen; i++) buf[i] = (uint8_t)w13_xorshift64(&rng);
+			uint32_t which = (uint32_t)((r >> 28) % 3U);
+			qcap.cnt = 0U;
+			if (which == 0U) {
+				mpss_m1_ssreq_handle_req(&ssreq, 0U, port, (uint16_t)step, QMI_SSREQ_SYSTEM_SHUTDOWN, buf, rlen);
+			} else if (which == 1U) {
+				uint8_t sfl = (((r >> 32) & 1U) == 0U) ? QMI_FLAG_RESP : QMI_FLAG_IND;
+				uint16_t smid = (sfl == QMI_FLAG_RESP) ? QMI_SERVREG_REGISTER_REQ : QMI_SERVREG_STATE_IND;
+				mpss_m1_servreg_handle_rx(&servreg, 0U, port, sfl, smid, buf, rlen);
+			} else {
+				struct mpss_m1_dms_op_info di;
+				(void)mpss_m1_dms_parse_op_mode(buf, rlen, &di);
+			}
+			cnt_qmi++;
+		} else {
+			/* Periodic bounded SSR fault -> 100% atomic EFS shadow rollback + HLOS DHMS reclamation */
+			uint32_t bo = 0U;
+			enum mpss_ssr_deny_reason deny = MPSS_SSR_ALLOW;
+			(void)mpss_ssr_policy_eval(&ssr, true, true, false, 390, MPSS_SSR_HEALTHY_UPTIME_MS,
+			    0, 0, false, true, false, 3U, &bo, &deny);
+			mpss_m1_rmtfs_reset_handles(&rmtfs, true);
+			memset(open_cids, 0, sizeof(open_cids));
+			assert(rmtfs.open_active == 0U && rmtfs.efs_rollback_errs == 0U && g_efs_dirty_mask == 0U);
+			(void)mpss_m1_dhms_release_all(&dhms, true);
+			assert(dhms.active_slabs == 0U && dhms.used_bytes == 0ULL && qcap.assign_to_mpss == qcap.assign_to_hlos);
+			mpss_gl_tx_starve_reset_session(&sg);
+			mpss_tftp_guard_reset_backoff(&tg);
+			if (ssr.total_restarts >= MPSS_SSR_TOTAL_CAP) {
+				mpss_ssr_tracker_reset(&ssr);
+			}
+			cnt_ssr++;
+		}
+	}
+
+	/* Final cleanup & 100% zero-leak / zero-LUN5-write verification */
+	mpss_m1_rmtfs_reset_handles(&rmtfs, true);
+	(void)mpss_m1_dhms_release_all(&dhms, true);
+	assert(rmtfs.open_active == 0U && rmtfs.efs_rollback_errs == 0U && g_efs_dirty_mask == 0U);
+	assert(dhms.active_slabs == 0U && dhms.used_bytes == 0ULL && qcap.assign_to_mpss == qcap.assign_to_hlos);
+	assert(g_efs_disk_writes == 0U && hakios_bb_efs_verify() == 0);
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		assert(memcmp(g_efs_shadow[p], g_efs_disk[p], STUB_EFS_PART_SZ) == 0);
+	}
+	assert(cnt_rmt > 0U && cnt_dhms > 0U && cnt_gl > 0U && cnt_tftp > 0U && cnt_qmi > 0U && cnt_ssr > 0U);
+
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	hakios_tftp_fini(tsrv);
+	hakios_fat16_fini(&tenv->fat);
+	free(tsrv);
+	free(tenv);
+	free(bounce);
+	free(g_rmtfs_shm);
+	g_rmtfs_shm = NULL;
+
+	printf("  [PASS] Wave 16 30,000-step strict-UBSan cross-wave coupled soak/chaos fuzz (rmt=%u dhms=%u gl=%u tftp=%u qmi=%u ssr=%u; 0 disk writes, 0 leaks)\n",
+	    cnt_rmt, cnt_dhms, cnt_gl, cnt_tftp, cnt_qmi, cnt_ssr);
+}
+
 int
 main(void)
 {
@@ -3198,6 +3440,7 @@ main(void)
 	test_w13_multicaller_rmtfs_concurrent_fuzz();
 	test_w14_dhms_ssreq_servreg_tftp_30k_fuzz();
 	test_w15_v58w7_4mb_rmtfs_and_ssr16_exhaustion();
+	test_w16_30k_strict_ubsan_soak_chaos();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -3312,7 +3555,8 @@ def check_static_invariants() -> None:
     assert "READONLY_ALLOWED_SYSCTLS" in vtxt and "def run_com7_series(" in vtxt
     assert "def verify_mpss_serial_log(" in vtxt and "def compare_mpss_verdicts(" in vtxt
     assert "def export_mpss_bundle(" in vtxt and "def verify_mpss_bundle(" in vtxt
-    assert "def build_mpss_trend_ledger(" in vtxt and '"v58-wave7-live"' in vtxt
+    assert "def build_mpss_trend_ledger(" in vtxt and '"v58-wave7-live"' in vtxt and '"v58-wave8-live"' in vtxt
+    assert "def discover_trend_snapshots(" in vtxt and '"--trend-dir"' in vtxt and '"trend_status"' in vtxt
     assert "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
     assert "def _validate_com7_port(" in vtxt and '"long-soak-guard-evolution"' in vtxt
     assert "class Com7TransportError(" in vtxt and "def run_offline_bundle_suite(" in vtxt and '"--require-pass"' in vtxt
@@ -3379,7 +3623,7 @@ def run_asan_ubsan_tests() -> None:
         cmd = [
             clang, "-std=c11", "-O1", "-g",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-DHAKIOS_TFTP_HOST_TEST", "-DHAKIOS_MODEM_M1_HOST_TEST",
             "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
             "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),

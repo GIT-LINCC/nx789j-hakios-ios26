@@ -2015,6 +2015,154 @@ test_w14_uim_nas_ims_m4_20k_fuzz(void)
 	    cnt_uim, cnt_nas, cnt_ims, cnt_gate, cnt_fmt);
 }
 
+static void
+test_w16_20k_strict_ubsan_dsds_dms_chaos(void)
+{
+	/* Wave 16: 20,000-step strict -fno-sanitize-recover=undefined DSDS IMSS/IMSA + UIM/NAS + SSR DMS_ONLINE chaos fuzz
+	 * (brings cumulative M1+M2 MPSS fuzz to 250,000 steps: M1 210k + M2 40k, 0 leaks, 0 PII). */
+	struct mpss_m2_state m2;
+	memset(&m2, 0, sizeof(m2));
+	m2.active = true;
+	make_prov_allow_state(&m2.uim);
+	m2.nas.lte_rsrp = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_rsrp = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.lte_snr_deci = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_snr_deci = MPSS_M2_SIG_UNAVAIL;
+
+	struct mpss_ims_quiesce sub0, sub1;
+	mpss_ims_quiesce_reset(&sub0);
+	mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+
+	uint64_t rng = 0x5731364D32434841ULL;
+	uint64_t now_ms = 2000ULL;
+	uint32_t cnt_dsds = 0U, cnt_ssr_dms = 0U, cnt_nas = 0U, cnt_uim = 0U, cnt_fmt = 0U;
+	uint8_t tlvs[192];
+	char fbuf[768];
+
+	for (uint32_t step = 0U; step < 20000U; step++) {
+		uint64_t r = w14_m2_xorshift64(&rng);
+		uint32_t b = (uint32_t)(r % 100U);
+		now_ms += 15ULL + ((r >> 8) % 2500ULL);
+
+		if (b < 35U) {
+			/* DSDS SUB 0 -> SUB 1 alternating progress, timeout, tx_err & cross-SSR reset */
+			struct mpss_ims_quiesce *sm = (((r >> 16) & 1U) == 0U) ? &sub0 : &sub1;
+			uint32_t op = (uint32_t)((r >> 18) % 6U);
+			if (op == 0U || op == 1U) {
+				bool sub_ready = (sm == &sub0) ? true : mpss_ims_sub1_should_start(&sub0);
+				if (sub_ready) {
+					(void)mpss_ims_quiesce_eval(sm, true, true, ((r >> 22) & 3U) != 0U, now_ms);
+				}
+			} else if (op == 2U && sm->inflight) {
+				uint32_t rlen = 0U;
+				if (((r >> 24) & 1U) == 0U) {
+					uint16_t qr = (((r >> 25) & 3U) == 0U) ? 1U : 0U;
+					uint16_t qe = (qr == 0U) ? 0U : ((((r >> 27) & 1U) != 0U) ? 0x005EU : 0x0029U);
+					assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &rlen, qr, qe));
+					uint8_t en = (uint8_t)((r >> 28) & 1U);
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &rlen, 0x19U, &en, 1U));
+				} else {
+					rlen = (uint32_t)((r >> 28) % 44U);
+					for (uint32_t i = 0U; i < rlen; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+				}
+				static const uint16_t mids[4] = {
+					QMI_IMSS_BIND_SUB, QMI_IMSS_GET_SVC_ENABLE,
+					QMI_IMSS_SET_SVC_ENABLE, QMI_IMSA_BIND_SUB,
+				};
+				uint16_t mid = mids[(r >> 36) & 3U];
+				(void)mpss_ims_quiesce_on_rsp(sm, mid == QMI_IMSA_BIND_SUB, sm->pending_txn, mid,
+				    tlvs, rlen, now_ms, NULL, NULL, NULL, NULL);
+			} else if (op == 3U && sm->inflight) {
+				mpss_ims_quiesce_on_tx_err(sm, now_ms);
+			} else if (op == 4U) {
+				/* Simulated SSR reset of both DSDS subscriptions */
+				mpss_ims_quiesce_reset(&sub0);
+				mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+				assert(!mpss_ims_sub1_should_start(&sub0));
+			} else {
+				uint8_t enc[32];
+				uint32_t elen = 0U;
+				assert(mpss_ims_encode_imsa_bind(sm->sub_type, enc, sizeof(enc), &elen) && elen == 14U);
+			}
+			assert(sm->retries <= sm->max_retries);
+			cnt_dsds++;
+		} else if (b < 60U) {
+			/* SSR DMS ONLINE 12-arg gate + WDA set_agg boundary fuzz under strict UBSan */
+			bool bb_br = (((r >> 8) & 1U) != 0U);
+			uint32_t ssr_r = (uint32_t)((r >> 9) & 3U);
+			bool dms_ok = (((r >> 11) & 1U) != 0U);
+			bool core_ok = (((r >> 12) & 1U) != 0U);
+			bool bb_ipa = (((r >> 13) & 1U) != 0U);
+			bool ipa_dpm = (((r >> 14) & 1U) != 0U);
+			bool efs_rdy = (((r >> 15) & 1U) != 0U);
+			bool want_on = (((r >> 16) & 1U) != 0U);
+			bool inflight = (((r >> 17) & 1U) != 0U);
+			bool done = (((r >> 18) & 1U) != 0U);
+			uint64_t sent_ms = (uint64_t)((r >> 20) % 5000ULL);
+			uint64_t cur_ms = (uint64_t)((r >> 32) % 6000ULL);
+			enum mpss_bb_ssr_online_action sa = mpss_bb_ssr_dms_online_eval(
+			    bb_br, ssr_r, dms_ok, core_ok, bb_ipa, ipa_dpm, efs_rdy, want_on,
+			    inflight, done, sent_ms, cur_ms);
+			if (!bb_br || ssr_r == 0U || !efs_rdy || !want_on || done) {
+				assert(sa == MPSS_SSR_ONLINE_SKIP);
+			}
+			struct mpss_m4_wda_fmt wf;
+			memset(&wf, 0, sizeof(wf));
+			wf.valid = (((r >> 40) & 1U) != 0U);
+			wf.llp = (((r >> 41) & 1U) != 0U) ? QMI_WDA_LINK_RAW_IP : 1U;
+			wf.ul_agg = (uint32_t)((r >> 42) & 7U);
+			wf.dl_agg = (uint32_t)((r >> 45) & 7U);
+			uint32_t agg = mpss_m4_wda_choose_set_agg((((r >> 48) & 7U) == 0U) ? NULL : &wf, (((r >> 51) & 1U) != 0U));
+			assert(agg == QMI_WDA_AGG_QMAP_V1 || agg == QMI_WDA_AGG_QMAP_V4 || agg == QMI_WDA_AGG_QMAP_V5);
+			cnt_ssr_dms++;
+		} else if (b < 80U) {
+			/* NAS random/mutated serving + sys_info + sig_info under strict UBSan */
+			bool is_ind = (((r >> 8) & 1U) != 0U);
+			uint32_t rlen = (uint32_t)((r >> 16) % 96U);
+			for (uint32_t i = 0U; i < rlen; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+			uint32_t which = (uint32_t)((r >> 24) % 3U);
+			if (which == 0U) (void)mpss_m2_nas_parse_serving(tlvs, rlen, is_ind, &m2.nas);
+			else if (which == 1U) (void)mpss_m2_nas_parse_sys_info(tlvs, rlen, is_ind, &m2.nas);
+			else (void)mpss_m2_nas_parse_sig_info(tlvs, rlen, is_ind, &m2.nas);
+			assert(mpss_m2_nas_rat_str(&m2.nas) != NULL);
+			cnt_nas++;
+		} else {
+			/* UIM malformed extended/legacy card status + PIN-safe provisioning guard */
+			bool is_ind = (((r >> 8) & 1U) != 0U);
+			uint32_t rlen = (uint32_t)((r >> 16) % 128U);
+			for (uint32_t i = 0U; i < rlen; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+			struct mpss_m2_uim_card_status st;
+			if (mpss_m2_uim_parse_card_status(tlvs, rlen, is_ind, &st)) {
+				m2.uim.card = st;
+			}
+			m2.uim.prov_enabled = (((r >> 32) & 1U) != 0U);
+			m2.uim.prov_attempted = (((r >> 33) & 3U) == 0U);
+			enum mpss_m2_prov_decision pd = mpss_m2_uim_eval_prov(&m2.uim);
+			if (!m2.uim.prov_enabled || m2.uim.prov_attempted || !m2.uim.card.valid) {
+				assert(pd != M2_PROV_ALLOW);
+			}
+			cnt_uim++;
+		}
+
+		if ((step % 250U) == 249U) {
+			m2.health.valid = true;
+			m2.health.glink_open = true;
+			m2.health.efs_fsg_ro = true;
+			m2.health.efs_rb_err = 0U;
+			m2.health.proxy_held_mask = 0U;
+			mpss_m2_format_summary(&m2, fbuf, sizeof(fbuf));
+			assert(strlen(fbuf) > 0U && strlen(fbuf) < sizeof(fbuf) - 1U);
+			assert(strstr(fbuf, "a0000000") == NULL && strstr(fbuf, "A0000000") == NULL);
+			cnt_fmt++;
+		}
+	}
+
+	assert(cnt_dsds > 0U && cnt_ssr_dms > 0U && cnt_nas > 0U && cnt_uim > 0U && cnt_fmt == 80U);
+	printf("  [PASS] Wave 16 20,000-step strict-UBSan DSDS+SSR_DMS+NAS+UIM chaos fuzz (dsds=%u ssr_dms=%u nas=%u uim=%u fmt_pii=%u)\n",
+	    cnt_dsds, cnt_ssr_dms, cnt_nas, cnt_uim, cnt_fmt);
+}
+
 int
 main(void)
 {
@@ -2027,6 +2175,7 @@ main(void)
 	test_m4_ipa_integration_guards();
 	test_p0_ims_quiesce_codecs_and_sm();
 	test_w14_uim_nas_ims_m4_20k_fuzz();
+	test_w16_20k_strict_ubsan_dsds_dms_chaos();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2173,7 +2322,7 @@ def run_asan_ubsan_tests() -> None:
         cmd = [
             clang, "-std=c11", "-O1", "-g",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-DHAKIOS_MODEM_M1_HOST_TEST", "-DHAKIOS_MODEM_M2_HOST_TEST",
             "-I", str(REPO / "patches/xnu-12377/added/bsd/sys"),
             "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
@@ -2735,8 +2884,19 @@ def run_asan_ubsan_tests() -> None:
         assert p_tall.returncode == 0, f"--offline-fixture trend-all failed:\n{p_tall.stdout}\n{p_tall.stderr}"
         tall_doc = json.loads(p_tall.stdout)
         assert tall_doc["schema"] == "nx789j.mpss.trend.v1" and tall_doc["verdict"] == "PASS" and tall_doc["overall_pass"] is True
-        assert tall_doc["total_waves"] == 3 and tall_doc["checks_failed"] == 0
-        assert len(tall_doc["negative_guards"]) >= 3 and all(v == "CAUGHT" for v in tall_doc["negative_guards"].values())
+        assert tall_doc["trend_status"] == "IMPROVED" and tall_doc["total_waves"] == 4 and tall_doc["wave_count"] == 4 and tall_doc["checks_failed"] == 0
+        assert len(tall_doc["negative_guards"]) >= 5 and all(v == "CAUGHT" for v in tall_doc["negative_guards"].values())
+
+        # Wave 16: v58-wave8-live baseline + real C->Py --trend-dir natural-order auto-discovery + severity alert SSR_RELAPSE rc=2
+        w8_live_j = rep_dir / "w8_live.json"
+        p_w8 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave8-live", "--json-out", str(w8_live_j)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_w8.returncode == 0, f"--offline-fixture v58-wave8-live failed:\n{p_w8.stdout}\n{p_w8.stderr}"
+        w8_doc = json.loads(p_w8.stdout)
+        assert w8_doc["schema"] == "nx789j.mpss.verify.v1" and w8_doc["verdict"] == "PASS" and w8_doc["summary"]["efs_verify_rc"] == 0
+        assert w8_doc["summary"]["rmtfs"]["rd_bytes"] == 4194304 and w8_doc["summary"]["ssr"]["total_restarts"] == 0
 
         tr_csv = rep_dir / "mpss_trend.csv"
         tr_html = rep_dir / "mpss_trend.html"
@@ -2744,18 +2904,18 @@ def run_asan_ubsan_tests() -> None:
         tr_bnd = rep_dir / "mpss_trend_bundle"
         p_tr_ok = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--trend",
-             f"w6_fault={c_cur_err_j}", f"w7_live={w7_live_j}", f"w7_dark={c_cur_ok_j}",
+             f"w6_fault={c_cur_err_j}", f"w7_live={w7_live_j}", f"w8_live={w8_live_j}", f"w8_dark={c_cur_ok_j}",
              "--csv-out", str(tr_csv), "--report-html", str(tr_html),
              "--report-md", str(tr_md), "--export-bundle", str(tr_bnd)],
             capture_output=True, text=True, check=False,
         )
         assert p_tr_ok.returncode == 0, f"Real C->Py --trend positive failed:\n{p_tr_ok.stdout}\n{p_tr_ok.stderr}"
         tr_doc = json.loads(p_tr_ok.stdout)
-        assert tr_doc["schema"] == "nx789j.mpss.trend.v1" and tr_doc["verdict"] == "PASS" and tr_doc["total_waves"] == 3
+        assert tr_doc["schema"] == "nx789j.mpss.trend.v1" and tr_doc["verdict"] == "PASS" and tr_doc["trend_status"] == "IMPROVED" and tr_doc["total_waves"] == 4
         csv_raw = tr_csv.read_bytes()
-        assert b"\r" not in csv_raw and b"w6_fault" in csv_raw and b"w7_live" in csv_raw and b"w7_dark" in csv_raw
+        assert b"\r" not in csv_raw and b"w6_fault" in csv_raw and b"w7_live" in csv_raw and b"w8_live" in csv_raw and b"w8_dark" in csv_raw
         h_tr = assert_clean_offline_report(tr_html, tr_md, "Multi-Wave MPSS Evolution Trend")
-        assert "Multi-Wave MPSS Evolution" in h_tr
+        assert "Multi-Wave MPSS Evolution" in h_tr and "rmt:" in h_tr
         p_tr_bnd = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tr_bnd), "--require-pass"],
             capture_output=True, text=True, check=False,
@@ -2764,17 +2924,41 @@ def run_asan_ubsan_tests() -> None:
         tr_bnd_doc = json.loads(p_tr_bnd.stdout)
         assert tr_bnd_doc["schema"] == "nx789j.mpss.bundle_verify.v1" and tr_bnd_doc["verdict"] == "PASS"
 
+        # --trend-dir natural-order chronological auto-discovery (01 < 02 < 03 < 10)
+        tdir = rep_dir / "trend_dir_waves"
+        tdir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(c_cur_err_j, tdir / "01_v58w6_fault.json")
+        shutil.copy2(w7_live_j, tdir / "02_v58w7_live.json")
+        shutil.copy2(w8_live_j, tdir / "03_v58w8_live.json")
+        shutil.copy2(c_cur_ok_j, tdir / "10_v58w8_dark.json")
+        p_tdir = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(tdir)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tdir.returncode == 0, f"--trend-dir failed:\n{p_tdir.stdout}\n{p_tdir.stderr}"
+        tdir_doc = json.loads(p_tdir.stdout)
+        assert tdir_doc["schema"] == "nx789j.mpss.trend.v1" and tdir_doc["verdict"] == "PASS" and tdir_doc["trend_status"] == "IMPROVED"
+        assert [w["label"] for w in tdir_doc["waves"]] == ["01_v58w6_fault", "02_v58w7_live", "03_v58w8_live", "10_v58w8_dark"]
+
         p_tr_bad = subprocess.run(
-            [sys.executable, str(VERIFY_LIVE_PY), "--trend", f"w7_live={w7_live_j}", f"w8_reg={c_cur_err_j}"],
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend", f"w8_live={w8_live_j}", f"w9_reg={c_cur_err_j}"],
             capture_output=True, text=True, check=False,
         )
         assert p_tr_bad.returncode == 2, f"--trend late regression should return 2, got {p_tr_bad.returncode}:\n{p_tr_bad.stdout}"
         tr_bad_doc = json.loads(p_tr_bad.stdout)
-        assert tr_bad_doc["schema"] == "nx789j.mpss.trend.v1" and tr_bad_doc["verdict"] == "FAIL" and tr_bad_doc["overall_pass"] is False
+        assert tr_bad_doc["schema"] == "nx789j.mpss.trend.v1" and tr_bad_doc["verdict"] == "FAIL" and tr_bad_doc["trend_status"] == "REGRESSED"
+
+        p_tr_ssr = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend", f"w8_live={w8_live_j}", f"w9_ssr={cur_bad_j}"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tr_ssr.returncode == 2, f"--trend SSR relapse should return 2, got {p_tr_ssr.returncode}:\n{p_tr_ssr.stdout}"
+        tr_ssr_doc = json.loads(p_tr_ssr.stdout)
+        assert tr_ssr_doc["trend_status"] == "REGRESSED" and any(a["code"] == "SSR_RELAPSE" for a in tr_ssr_doc["alerts"])
 
     print(
-        f"  [PASS] Wave 8-15 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + v58-wave7-live + --trend CSV/SVG + bundle_verify.v1/--require-pass + --com7-retries E2E"
+        f"  [PASS] Wave 8-16 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + v58-w7/w8 + --trend/--trend-dir CSV/SVG + bundle_verify.v1/--require-pass + --com7-retries E2E"
     )
 
 
