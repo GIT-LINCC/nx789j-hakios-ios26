@@ -1,5 +1,7 @@
 # NX789J Camera IQ Automated Evaluation & Blind-Audit Suite
 
+> **Mandatory Engineering Rules**: Before modifying any NX789J camera kernel, `camera_isp_*`, `cam3ad`, or evaluation code, read and follow [`CAMERA_STOCK_PARITY_RULES.md`](CAMERA_STOCK_PARITY_RULES.md) (Stock-First `USED_STOCK_SO=1`, zero custom-formula fallback drift, OIS/hardware parity, and Golden RAW 5-stage diff + objective parity gates).
+
 Self-contained, reproducible objective Image Quality (IQ) regression harness and anonymized blind-audit crop packager for comparing NX789J iOS 26 captures (`HEIC`/`JPEG`/`PNG`) against same-scene Stock RedMagic 10 Pro Android reference captures.
 
 - **Tooling**: [`scripts/cam_eval/eval_iq.py`](../../scripts/cam_eval/eval_iq.py) (depends only on `numpy` + `Pillow`; HEIC decoded automatically via `pillow_heif` / `ffmpeg` / macOS `sips`), [`scripts/cam_eval/wave_pipeline.py`](../../scripts/cam_eval/wave_pipeline.py) (overnight capture -> eval/multicam/compare/triage/dashboard/blind-audit bridge), [`scripts/cam_eval/verify_cam_live.py`](../../scripts/cam_eval/verify_cam_live.py) (zero-write read-only live daemon/kernel contract verifier, `nx789j.cam.{verify,series}.v1`), & [`scripts/cam_eval/fleet_dashboard.py`](../../scripts/cam_eval/fleet_dashboard.py) (multi-subsystem morning fleet health & camera IQ aggregator, `nx789j.fleet.dashboard.v1`)
