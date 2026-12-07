@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Strictly read-only, zero-write live & CI verification harness for NX789J App Store download & install.
 
-Validates the full v58-wave6a 3-gate App Store pipeline (zero device mutation):
+Validates the full v58-wave9 3-gate App Store pipeline (zero device mutation):
   - Gate 1 (userland/inject_store26.m, appstored):
       * Local loopback redwood_anisetted health (127.0.0.1:6969/health -> provisioned/store_provisioned/md_v1/kbsync)
-      * AppInstallDownloadTask plaintext IPA fallback armed + DownloadDispatch / ConfiguratorBuy rewrite OK
+      * AppInstallDownloadTask plaintext IPA fallback armed + 5-stage Path B rewrite OK
+        (DownloadDispatch / VolumeStore / Redownload / UpdateProduct / ConfiguratorBuy)
       * Zero unrecovered AMSErrorDomain Code=505 / -42184 FairPlay decrypt aborts
   - Gate 2a (userland/inject_fp26.c Role 5, MIFileManager):
       * Zero HFSX DataProtection NSPOSIXErrorDomain Code=45 (ENOTSUP) install aborts
@@ -12,9 +13,11 @@ Validates the full v58-wave6a 3-gate App Store pipeline (zero device mutation):
       * Zero MIInstallerErrorDomain Code=120 / Code=174 (FairPlay SINF) / 166 / 233 install aborts
   - Security & Packaging Redlines:
       * Zero raw Cookie / mz_at0 / mz_at_ssl / X-Token / signed accessKey= / AMD / kbsync / private-key leaks
-      * etc/inject.conf wiring (< 4000 B) for libredwood26_store.dylib & libredwood26_fp.dylib
+      * /etc/inject.conf (or /redwood/etc/inject.conf) wiring (< 4000 B) for libredwood26_store.dylib & libredwood26_fp.dylib
       * Zero crashes in /private/var/tmp/crash.log for Store/Install daemons
       * Strictly readonly=true, lun5_touched=false, boot_b_intact=true
+      * Live --com7 uses real scripts/host/hot.py (`run /var/jb/usr/bin/sh -c`, native `ps`, allowlisted `pull`,
+        and zero-binary HotClient read-only loopback tunnel fallback for 127.0.0.1:6969/health; zero iOS python3/nc)
 
 Input modes:
   1. --offline-fixture <all|healthy|stage2-fallback|series-all|serial-all|diff-all|negative-all>
@@ -33,10 +36,13 @@ from __future__ import annotations
 
 import argparse
 import html
+import importlib.util
 import json
 import re
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -52,17 +58,34 @@ MAX_ANISETTED_PROV_SESSIONS = 16
 MAX_ANISETTED_RSS_GROWTH_KB = 65536
 MAX_ANISETTED_RSS_RATIO = 3.0
 
-# Strictly read-only COM7 command allowlist (exact single commands, zero pipes/redirections/writes)
-READONLY_COM7_COMMANDS: Tuple[str, ...] = (
+IOS_SAFE_PATH = "/redwood/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+IOS_ENV_PREFIX = f"env PATH={IOS_SAFE_PATH} "
+
+# Strictly read-only COM7 command allowlist (exact single commands, zero pipes/redirections/writes, zero python3/nc)
+_BASE_READONLY_COM7_COMMANDS: Tuple[str, ...] = (
     "curl -fsS --max-time 3 http://127.0.0.1:6969/health",
     "cat /private/var/hakios_sapd/anisette_url.txt",
     "cat /private/var/hakios_sapd/storefront.txt",
+    "cat /etc/inject.conf",
     "cat /redwood/etc/inject.conf",
     "tail -n 200 /private/var/tmp/crash.log",
     "ls -1 /private/var/containers/Bundle/Application",
     "ps -ax -o pid,comm",
+    "tail -n 300 /private/var/anisetted.log",
     "tail -n 300 /private/var/hakios_sapd/anisetted.log",
     "tail -n 300 /private/var/tmp/store_console.log",
+)
+
+READONLY_COM7_COMMANDS: Tuple[str, ...] = tuple(
+    [IOS_ENV_PREFIX + c for c in _BASE_READONLY_COM7_COMMANDS] + list(_BASE_READONLY_COM7_COMMANDS)
+)
+
+# Strictly read-only small config/telemetry files permitted for `hot.py pull` fallback
+READONLY_PULL_PATHS: Tuple[str, ...] = (
+    "/etc/inject.conf",
+    "/redwood/etc/inject.conf",
+    "/private/var/hakios_sapd/anisette_url.txt",
+    "/private/var/hakios_sapd/storefront.txt",
 )
 
 LIVE_PORT_RE = re.compile(
@@ -75,7 +98,8 @@ FORBIDDEN_CMD_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|\s)sysctl\s+-w\b"),
     re.compile(
         r"\b(kill|killall|launchctl|reboot|halt|shutdown|rm|mv|cp|dd|tee|chmod|chown|mount|"
-        r"umount|rwtouch|sqlite3|plutil|defaults|nvram|fastboot|install|apt|dpkg)\b",
+        r"umount|rwtouch|sqlite3|plutil|defaults|nvram|fastboot|install|apt|dpkg|"
+        r"python|python3|nc|netcat|socat)\b",
         re.IGNORECASE,
     ),
     re.compile(r"\b(spmi|0x1ee|s7i|boot_b|vendor_boot_b|lun\s*5|/dev/sdf)\b", re.IGNORECASE),
@@ -94,6 +118,14 @@ SECRET_LEAK_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("PRIVATE_KEY_PEM", re.compile(r"BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY")),
 )
 
+VALID_REWRITE_SOURCES: Tuple[str, ...] = (
+    "DownloadDispatch",
+    "VolumeStore",
+    "Redownload",
+    "UpdateProduct",
+    "ConfiguratorBuy",
+)
+
 REWRITE_OK_RE = re.compile(
     r"redwood_store\[appstored\]:\s+plaintext IPA rewrite OK\s+\("
     r"src=(?P<src>[A-Za-z0-9_]+)\s+"
@@ -103,17 +135,29 @@ REWRITE_OK_RE = re.compile(
     r"chunks=(?P<chunks>\d+)\s+"
     r"sinf=(?P<sinf>\d+)\)"
 )
+STAGE_MISS_RE = re.compile(
+    r"redwood_store\[appstored\]:\s+DownloadDispatch\s+"
+    r"(?P<stage>stage1|stage2(?:\(vol\))?|stage3\(rdl\)|stage4\(upd\)|stage5\(buy\))\s+miss\s+"
+    r"item=(?P<item>\d+)(?:\s+pod=(?P<pod>\S+))?\s+"
+    r"http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)"
+    r"(?:[^\n]*?\bdp=(?P<dp>\d+))?"
+    r"(?:[^\n]*?\bxtok=(?P<xtok>\S+))?"
+    r"(?:[^\n]*?\bkeys=(?P<keys>\S+))?"
+    r'(?:[^\n]*?\bmsg="(?P<msg>[^"\n]*)")?'
+)
 STAGE1_MISS_RE = re.compile(
     r"redwood_store\[appstored\]:\s+DownloadDispatch stage1 miss\s+"
-    r"item=(?P<item>\d+)\s+http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)\s+dp=(?P<dp>\d+)"
+    r"item=(?P<item>\d+)(?:\s+pod=(?P<pod>\S+))?\s+http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)[^\n]*?\bdp=(?P<dp>\d+)"
 )
 STAGE2_MISS_RE = re.compile(
-    r"redwood_store\[appstored\]:\s+DownloadDispatch stage2 miss\s+"
-    r"item=(?P<item>\d+)\s+http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)\s+dp=(?P<dp>\d+)"
+    r"redwood_store\[appstored\]:\s+DownloadDispatch stage2(?:\(vol\))? miss\s+"
+    r"item=(?P<item>\d+)(?:\s+pod=(?P<pod>\S+))?\s+http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)[^\n]*?\bdp=(?P<dp>\d+)"
 )
 CRASH_LINE_RE = re.compile(
     r"\[redwood26_fp\]\s+crash\s+proc=(?P<proc>\S+)\s+pid=(?P<pid>-?\d+)\s+sig=(?P<sig>\d+)"
 )
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+HOT_EXIT_MARKER_RE = re.compile(r"(?:^|\n)\[exit=-?\d+\]\s*$")
 
 STORE_CRITICAL_DAEMONS = {
     "appstored",
@@ -149,6 +193,60 @@ def assert_readonly_command(cmd: str) -> None:
     if s in READONLY_COM7_COMMANDS:
         return
     raise ValueError(f"READONLY_VIOLATION: command not in strict read-only allowlist: {s!r}")
+
+
+def assert_readonly_pull_path(remote_path: str) -> None:
+    """Hard allowlist guard for strictly read-only `hot.py pull` small config/telemetry files."""
+    s = (remote_path or "").strip()
+    if s in READONLY_PULL_PATHS:
+        return
+    raise ValueError(f"READONLY_VIOLATION: remote pull path not in strict read-only allowlist: {s!r}")
+
+
+def _find_hot_py(hot_py: Optional[Path] = None) -> Path:
+    """Locate real `scripts/host/hot.py` (preferring scripts/host/hot.py over legacy tools/hot.py)."""
+    if hot_py is not None:
+        return hot_py
+    root = Path(__file__).resolve().parents[2]
+    primary = root / "scripts/host/hot.py"
+    if primary.is_file():
+        return primary
+    legacy = root / "tools/hot.py"
+    if legacy.is_file():
+        return legacy
+    return primary
+
+
+def _strip_hot_exit_marker(text: str) -> str:
+    """Sanitize `scripts/host/hot.py run` output (strip NUL, ANSI CSI, CR, and trailing `[exit=N]`)."""
+    if not text:
+        return ""
+    cleaned = text.replace("\x00", "").replace("\r", "")
+    cleaned = ANSI_CSI_RE.sub("", cleaned)
+    cleaned = HOT_EXIT_MARKER_RE.sub("", cleaned)
+    return cleaned.strip("\n")
+
+
+def _extract_stage_misses(logs: str) -> List[Dict[str, Any]]:
+    misses: List[Dict[str, Any]] = []
+    for m in STAGE_MISS_RE.finditer(logs):
+        d: Dict[str, Any] = {
+            "stage": m.group("stage"),
+            "item": int(m.group("item")),
+            "http": int(m.group("http")),
+            "fail": m.group("fail"),
+            "dp": int(m.group("dp")) if m.group("dp") is not None else 0,
+        }
+        if m.group("pod"):
+            d["pod"] = m.group("pod")
+        if m.group("xtok"):
+            d["xtok"] = m.group("xtok")
+        if m.group("keys"):
+            d["keys"] = m.group("keys")
+        if m.group("msg") is not None:
+            d["msg"] = m.group("msg")
+        misses.append(d)
+    return misses
 
 
 def scan_secret_leaks(text: str) -> List[str]:
@@ -320,12 +418,13 @@ def verify_store_snapshot(
             "sinf": int(m.group("sinf")),
         })
 
-    stage1_misses = [m.groupdict() for m in STAGE1_MISS_RE.finditer(logs)]
-    stage2_misses = [m.groupdict() for m in STAGE2_MISS_RE.finditer(logs)]
+    stage_misses = _extract_stage_misses(logs)
+    stage1_misses = [m for m in stage_misses if m["stage"] == "stage1"]
+    stage2_misses = [m for m in stage_misses if m["stage"].startswith("stage2")]
 
     valid_rewrites = [
         r for r in rewrites
-        if r["src"] in ("DownloadDispatch", "ConfiguratorBuy")
+        if r["src"] in VALID_REWRITE_SOURCES
         and r["item"] > 0
         and r["bytes"] > 0
         and r["disk"] >= r["bytes"]
@@ -338,7 +437,10 @@ def verify_store_snapshot(
             f"bytes={last_rw['bytes']} disk={last_rw['disk']} sinf={last_rw['sinf']}"
         )
     else:
-        rw_detail = f"no valid plaintext IPA rewrite (stage1_miss={len(stage1_misses)} stage2_miss={len(stage2_misses)})"
+        rw_detail = (
+            f"no valid plaintext IPA rewrite "
+            f"(stage_misses={len(stage_misses)} stage1_miss={len(stage1_misses)} stage2_miss={len(stage2_misses)})"
+        )
     add("gate1_plaintext_ipa_rewrite", rw_ok, rw_detail)
 
     # 5. Gate 2a + 2b: Zero fatal AMS/505, HFSX ENOTSUP=45, SINF 120/174, or clonefile 166/233 errors
@@ -413,6 +515,8 @@ def verify_store_snapshot(
             "rewrites": rewrites,
             "stage1_misses": len(stage1_misses),
             "stage2_misses": len(stage2_misses),
+            "stage_miss_count": len(stage_misses),
+            "stage_misses": stage_misses,
             "fatal_errors": fatal_hits,
             "secret_leaks": leaks,
             "bundles_count": len(cont_list),
@@ -466,7 +570,7 @@ def verify_store_serial_log(log_text: str, mode: str = "serial-log") -> Dict[str
         for m in REWRITE_OK_RE.finditer(log_text)
     ]
     rw_ok = any(
-        r["src"] in ("DownloadDispatch", "ConfiguratorBuy") and r["item"] > 0 and r["bytes"] > 0
+        r["src"] in VALID_REWRITE_SOURCES and r["item"] > 0 and r["bytes"] > 0
         for r in rewrites
     )
     add(
@@ -517,43 +621,222 @@ def verify_store_serial_log(log_text: str, mode: str = "serial-log") -> Dict[str
     }
 
 
+def _run_hot_sh_readonly(
+    hot_script: Path,
+    port: str,
+    cmd: str,
+    timeout_sec: int,
+) -> Tuple[int, str, str]:
+    """Execute one strictly allowlisted read-only command via `scripts/host/hot.py --port PORT run /var/jb/usr/bin/sh -c <cmd>`."""
+    assert_valid_serial_port(port)
+    assert_readonly_command(cmd)
+    proc = subprocess.run(
+        [sys.executable, str(hot_script), "--port", port, "run", "/var/jb/usr/bin/sh", "-c", cmd],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    out = _strip_hot_exit_marker(proc.stdout or "")
+    if out.startswith("RUN error "):
+        return proc.returncode or 1, "", out
+    return proc.returncode, out, proc.stderr or ""
+
+
+def _run_hot_ps(hot_script: Path, port: str, timeout_sec: int) -> str:
+    """Query process list natively via `hotd` OP_PS (`scripts/host/hot.py --port PORT ps`)."""
+    assert_valid_serial_port(port)
+    proc = subprocess.run(
+        [sys.executable, str(hot_script), "--port", port, "ps"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    out = _strip_hot_exit_marker(proc.stdout or "")
+    if proc.returncode != 0 or out.startswith("error "):
+        return ""
+    return out
+
+
+def _run_hot_pull_readonly(
+    hot_script: Path,
+    port: str,
+    remote_path: str,
+    timeout_sec: int,
+    max_bytes: int = 65536,
+) -> str:
+    """Read an allowlisted small config file natively via `hotd` OP_GET_FILE (`scripts/host/hot.py pull`)."""
+    assert_valid_serial_port(port)
+    assert_readonly_pull_path(remote_path)
+    with tempfile.TemporaryDirectory(prefix="rw_hot_pull_") as td:
+        dst = Path(td) / "pulled.txt"
+        proc = subprocess.run(
+            [sys.executable, str(hot_script), "--port", port, "pull", remote_path, str(dst)],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        if proc.returncode != 0 or not dst.is_file():
+            return ""
+        raw = dst.read_bytes()[:max_bytes]
+        return raw.decode("utf-8", errors="replace").replace("\x00", "").replace("\r", "")
+
+
+def _probe_anisetted_health_via_hot_tunnel(
+    hot_script: Path,
+    port: str,
+    timeout_sec: int = 5,
+) -> str:
+    """Zero-binary strictly read-only `GET /health` probe to iOS `127.0.0.1:6969` via `HotClient` tunnel."""
+    assert_valid_serial_port(port)
+    if not hot_script.is_file():
+        return ""
+    hot_dir = str(hot_script.resolve().parent)
+    added_path = False
+    if hot_dir not in sys.path:
+        sys.path.insert(0, hot_dir)
+        added_path = True
+    try:
+        spec = importlib.util.spec_from_file_location("_rw_hot_ro_probe", str(hot_script))
+        if spec is None or spec.loader is None:
+            return ""
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        hot_cls = getattr(mod, "HotClient", None)
+        if hot_cls is None:
+            return ""
+        op_open = int(getattr(mod, "OP_TUN_OPEN", 14))
+        op_close = int(getattr(mod, "OP_TUN_CLOSE", 15))
+        op_xfer = int(getattr(mod, "OP_TUN_XFER", 16))
+        tx_eof = int(getattr(mod, "TUN_TX_FLAG_EOF", 1))
+        hdr_fmt = str(getattr(mod, "TUN_XFER_REP_HDR_FMT", "<4I16I"))
+        hdr_sz = struct.calcsize(hdr_fmt)
+
+        deadline = time.monotonic() + min(5.0, max(1.0, float(timeout_sec)))
+        rx_buf = bytearray()
+        tid: Optional[int] = None
+        with hot_cls(port) as client:
+            try:
+                open_req = struct.pack("<HH", 6969, 0) + b"127.0.0.1\x00"
+                st, rep = client.call(op_open, open_req, timeout_s=min(5.0, float(timeout_sec)))
+                if st != 0 or len(rep) < 8:
+                    return ""
+                tid, _tx_cap = struct.unpack_from("<II", rep, 0)
+                http_req = (
+                    b"GET /health HTTP/1.0\r\n"
+                    b"Host: 127.0.0.1:6969\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                first = True
+                while time.monotonic() < deadline and len(rx_buf) < 16384:
+                    if first:
+                        xfer_req = (
+                            struct.pack("<III", 15, 16384, 1)
+                            + struct.pack("<III", tid, tx_eof, len(http_req))
+                            + http_req
+                        )
+                        first = False
+                    else:
+                        xfer_req = struct.pack("<III", 25, 16384, 0)
+                    st2, rep2 = client.call(op_xfer, xfer_req, timeout_s=3.0)
+                    if st2 != 0 or len(rep2) < hdr_sz:
+                        break
+                    unpacked = struct.unpack_from(hdr_fmt, rep2, 0)
+                    active_mask, eof_mask, rx_count, _ = unpacked[:4]
+                    pos = hdr_sz
+                    for _ in range(rx_count):
+                        if pos + 8 > len(rep2):
+                            break
+                        rtid, rlen = struct.unpack_from("<II", rep2, pos)
+                        pos += 8
+                        if pos + rlen > len(rep2):
+                            break
+                        if rtid == tid:
+                            rx_buf.extend(rep2[pos : pos + rlen])
+                        pos += rlen
+                    if (eof_mask & (1 << tid)) or not (active_mask & (1 << tid)):
+                        break
+            finally:
+                if tid is not None:
+                    try:
+                        client.call(op_close, struct.pack("<II", tid, 0), timeout_s=2.0)
+                    except Exception:
+                        pass
+        raw_txt = bytes(rx_buf).decode("utf-8", errors="replace").replace("\x00", "")
+        sep = raw_txt.find("\r\n\r\n")
+        if sep >= 0:
+            return raw_txt[sep + 4 :].strip()
+        sep2 = raw_txt.find("\n\n")
+        if sep2 >= 0:
+            return raw_txt[sep2 + 2 :].strip()
+        return raw_txt.strip()
+    except Exception:
+        return ""
+    finally:
+        if added_path:
+            try:
+                sys.path.remove(hot_dir)
+            except ValueError:
+                pass
+
+
 def collect_com7_snapshot(
     port: str,
     hot_py: Optional[Path] = None,
     timeout_sec: int = 15,
     runner_fn: Optional[Callable[[str, int], Tuple[int, str, str]]] = None,
 ) -> Dict[str, Any]:
-    """Strictly read-only live COM7 telemetry collector (every command passes assert_readonly_command)."""
+    """Strictly read-only live COM7 telemetry collector using real `scripts/host/hot.py` (zero python3/nc on iOS)."""
     assert_valid_serial_port(port)
-    hot_script = hot_py if hot_py is not None else Path(__file__).resolve().parents[2] / "tools/hot.py"
+    hot_script = _find_hot_py(hot_py)
 
     def run_cmd(cmd: str) -> str:
         assert_readonly_command(cmd)
         if runner_fn is not None:
             _rc, out, _err = runner_fn(cmd, timeout_sec)
-            return out
-        proc = subprocess.run(
-            [sys.executable, str(hot_script), "--port", port, "exec", cmd],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-        )
-        return proc.stdout or ""
+            return _strip_hot_exit_marker(out)
+        _rc, out, _err = _run_hot_sh_readonly(hot_script, port, cmd, timeout_sec)
+        return out
 
-    health_raw = run_cmd("curl -fsS --max-time 3 http://127.0.0.1:6969/health").strip()
+    health_raw = run_cmd(IOS_ENV_PREFIX + "curl -fsS --max-time 3 http://127.0.0.1:6969/health").strip()
+    if runner_fn is None and not health_raw.startswith("{"):
+        tun_raw = _probe_anisetted_health_via_hot_tunnel(hot_script, port, timeout_sec=min(5, timeout_sec))
+        if tun_raw:
+            health_raw = tun_raw
     try:
         health_obj: Any = json.loads(health_raw) if health_raw else {}
     except json.JSONDecodeError:
         health_obj = {"raw_error": health_raw[:120]}
 
-    ani_url = run_cmd("cat /private/var/hakios_sapd/anisette_url.txt").strip()
-    sf = run_cmd("cat /private/var/hakios_sapd/storefront.txt").strip()
-    ic = run_cmd("cat /redwood/etc/inject.conf").strip()
-    crash_log = run_cmd("tail -n 200 /private/var/tmp/crash.log")
-    containers_raw = run_cmd("ls -1 /private/var/containers/Bundle/Application")
-    ps_raw = run_cmd("ps -ax -o pid,comm")
-    ani_log = run_cmd("tail -n 300 /private/var/hakios_sapd/anisetted.log")
-    store_log = run_cmd("tail -n 300 /private/var/tmp/store_console.log")
+    ani_url = run_cmd(IOS_ENV_PREFIX + "cat /private/var/hakios_sapd/anisette_url.txt").strip()
+    if runner_fn is None and not ani_url:
+        ani_url = _run_hot_pull_readonly(hot_script, port, "/private/var/hakios_sapd/anisette_url.txt", timeout_sec).strip()
+
+    sf = run_cmd(IOS_ENV_PREFIX + "cat /private/var/hakios_sapd/storefront.txt").strip()
+    if runner_fn is None and not sf:
+        sf = _run_hot_pull_readonly(hot_script, port, "/private/var/hakios_sapd/storefront.txt", timeout_sec).strip()
+
+    ic = run_cmd(IOS_ENV_PREFIX + "cat /etc/inject.conf").strip()
+    if not ic:
+        ic = run_cmd(IOS_ENV_PREFIX + "cat /redwood/etc/inject.conf").strip()
+    if runner_fn is None and not ic:
+        ic = _run_hot_pull_readonly(hot_script, port, "/etc/inject.conf", timeout_sec).strip()
+    if runner_fn is None and not ic:
+        ic = _run_hot_pull_readonly(hot_script, port, "/redwood/etc/inject.conf", timeout_sec).strip()
+
+    crash_log = run_cmd(IOS_ENV_PREFIX + "tail -n 200 /private/var/tmp/crash.log")
+    containers_raw = run_cmd(IOS_ENV_PREFIX + "ls -1 /private/var/containers/Bundle/Application")
+
+    if runner_fn is None:
+        ps_raw = _run_hot_ps(hot_script, port, timeout_sec)
+        if not ps_raw:
+            ps_raw = run_cmd(IOS_ENV_PREFIX + "ps -ax -o pid,comm")
+    else:
+        ps_raw = run_cmd(IOS_ENV_PREFIX + "ps -ax -o pid,comm")
+
+    ani_log = run_cmd(IOS_ENV_PREFIX + "tail -n 300 /private/var/anisetted.log")
+    if not ani_log.strip():
+        ani_log = run_cmd(IOS_ENV_PREFIX + "tail -n 300 /private/var/hakios_sapd/anisetted.log")
+    store_log = run_cmd(IOS_ENV_PREFIX + "tail -n 300 /private/var/tmp/store_console.log")
 
     return {
         "anisetted_health": health_obj,
@@ -915,8 +1198,9 @@ def _healthy_inject_conf() -> str:
     )
 
 
-def _base_healthy_snapshot(stage2: bool = False) -> Dict[str, Any]:
-    if not stage2:
+def _base_healthy_snapshot(stage2: bool = False, source: Optional[str] = None) -> Dict[str, Any]:
+    src_mode = source if source is not None else ("ConfiguratorBuy" if stage2 else "DownloadDispatch")
+    if src_mode == "DownloadDispatch":
         logs = (
             "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
             "redwood_store[appstored]: AMS Reverse Push disabled (2)\n"
@@ -925,6 +1209,27 @@ def _base_healthy_snapshot(stage2: bool = False) -> Dict[str, Any]:
             "(src=DownloadDispatch item=6477489729 bytes=182450176 disk=547350528 chunks=0 sinf=1072)\n"
             "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
             "installd: installed com.google.gemini (MIFileManager HFSX compat + SINF compat)\n"
+        )
+    elif src_mode == "VolumeStore":
+        logs = (
+            "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            'redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=200 fail=9610 st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=1 cookies=12 mzat=1 evid=1 keys=failureType,customerMessage msg="License not found"\n'
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=VolumeStore item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
+            "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
+            "installd: installed com.google.gemini\n"
+        )
+    elif src_mode == "Redownload":
+        logs = (
+            "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            'redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=401 fail=empty_body st=-1 songs=0 dp=0 xtok=sec_tok amd=1 md=1 cookies=12 mzat=1 evid=0 keys=none msg="none"\n'
+            'redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=6477489729 pod=p26 http=200 fail=no_songs st=0 songs=0 dp=0 xtok=sec_tok amd=1 md=1 cookies=12 mzat=1 keys=status msg="none"\n'
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=Redownload item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
+            "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
+            "installd: installed com.google.gemini\n"
         )
     else:
         logs = (
@@ -1005,6 +1310,18 @@ def _negative_fixtures() -> Dict[str, Tuple[Dict[str, Any], str]]:
     s["crash_log"] = "[redwood26_fp] crash proc=installd pid=512 sig=11 addr=0x0000000000000000\n"
     out["neg_installd_crash"] = (s, "zero_store_install_crashes")
 
+    # Wave 9 live #1093 failure replay: stage1 http=401 + stage2 fail=2042 -> AMSErrorDomain Code=505
+    s = _base_healthy_snapshot()
+    s["logs"] = (
+        "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+        "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+        "redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 http=401 fail=none dp=0 cookies=22 -> try buyProduct\n"
+        "redwood_store[appstored]: DownloadDispatch stage2 miss item=6477489729 http=200 fail=2042 dp=0 xtok=1\n"
+        "appstored: AMSFairPlayGetHardwareInfo Error = -42184\n"
+        "appstored: AMSErrorDomain Code=505\n"
+    )
+    out["neg_wave6_stage1_401_stage2_2042"] = (s, "gate1_plaintext_ipa_rewrite")
+
     return out
 
 
@@ -1021,6 +1338,8 @@ FORBIDDEN_COM7_TEST_CMDS: Tuple[str, ...] = (
     "rwtouch tap 0.5 0.5",
     "sqlite3 /private/var/mobile/Library/Caches/appstored.sqlitedb 'DELETE FROM x'",
     "echo bad > /private/var/hakios_sapd/anisette_url.txt",
+    "python3 -c 'import urllib.request'",
+    "nc 127.0.0.1 6969",
 )
 
 
@@ -1076,34 +1395,37 @@ def _run_series_all_fixtures() -> Dict[str, Any]:
         failures.append(f"series_soak_ndjson: {pos_soak['failures']}")
 
     # Mock --com7-series 3-frame readonly collection
-    idx_box = [0]
+    frame_box = [-1]
     mock_cmds = [0]
 
     def mock_ser_runner(cmd: str, _timeout: int) -> Tuple[int, str, str]:
         mock_cmds[0] += 1
-        frame = base4[min(idx_box[0] // len(READONLY_COM7_COMMANDS), len(base4) - 1)]
-        idx_box[0] += 1
         if "/health" in cmd:
-            return 0, json.dumps(frame["anisetted_health"]), ""
+            frame_box[0] = min(frame_box[0] + 1, len(base4) - 1)
+        frame = base4[max(0, frame_box[0])]
+        if "/health" in cmd:
+            return 0, json.dumps(frame["anisetted_health"]) + "\n[exit=0]\n", ""
         if "anisette_url.txt" in cmd:
-            return 0, frame["anisette_url"], ""
+            return 0, frame["anisette_url"] + "\n[exit=0]\n", ""
         if "storefront.txt" in cmd:
-            return 0, frame["storefront"], ""
+            return 0, frame["storefront"] + "\n[exit=0]\n", ""
         if "inject.conf" in cmd:
-            return 0, frame["inject_conf"], ""
+            return 0, frame["inject_conf"] + "\n[exit=0]\n", ""
         if "Bundle/Application" in cmd:
-            return 0, "\n".join(frame["containers"]), ""
+            return 0, "\n".join(frame["containers"]) + "\n[exit=0]\n", ""
         if "ps -ax" in cmd:
-            return 0, frame["ps"], ""
+            return 0, frame["ps"] + "\n[exit=0]\n", ""
+        if "/private/var/anisetted.log" in cmd:
+            return 0, "redwood_anisetted: listening 127.0.0.1:6969\n[exit=0]\n", ""
         if "store_console.log" in cmd:
-            return 0, frame["logs"], ""
-        return 0, "", ""
+            return 0, frame["logs"] + "\n[exit=0]\n", ""
+        return 0, "[exit=0]\n", ""
 
     com7_s = collect_com7_series("COM7", count=3, interval_ms=50, runner_fn=mock_ser_runner)
     pos_com7_s = verify_store_series(com7_s, mode="com7-series-mock-readonly")
     scenarios["com7_series_mock_readonly"] = pos_com7_s["verdict"]
     passed += pos_com7_s["checks_passed"]
-    if pos_com7_s["verdict"] != "PASS" or mock_cmds[0] != 3 * len(READONLY_COM7_COMMANDS):
+    if pos_com7_s["verdict"] != "PASS" or mock_cmds[0] < 27:
         failures.append(f"com7_series_mock_readonly failed (cmds={mock_cmds[0]})")
 
     # 6 Negative series tamper guards
@@ -1238,8 +1560,10 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
     if which == "diff-all":
         return _run_diff_all_fixtures()
     if which == "serial-all":
-        pos_s1 = verify_store_serial_log(_base_healthy_snapshot(stage2=False)["logs"], mode="serial-clean")
-        pos_s2 = verify_store_serial_log(_base_healthy_snapshot(stage2=True)["logs"], mode="serial-stage2")
+        pos_s1 = verify_store_serial_log(_base_healthy_snapshot(source="DownloadDispatch")["logs"], mode="serial-clean")
+        pos_s2 = verify_store_serial_log(_base_healthy_snapshot(source="VolumeStore")["logs"], mode="serial-volumestore")
+        pos_s3 = verify_store_serial_log(_base_healthy_snapshot(source="Redownload")["logs"], mode="serial-redownload")
+        pos_s4 = verify_store_serial_log(_base_healthy_snapshot(source="ConfiguratorBuy")["logs"], mode="serial-stage2")
         neg_leak = verify_store_serial_log(
             _base_healthy_snapshot()["logs"] + "\nCookie: mz_at0-99=SECRETTOKENVALUE123456\n",
             mode="serial-neg-leak",
@@ -1252,13 +1576,13 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             "serial_neg_secret_leak": "CAUGHT" if (neg_leak["verdict"] == "FAIL" and not neg_leak["zero_pii_ok"]) else "MISSED",
             "serial_neg_ams_505": "CAUGHT" if neg_505["verdict"] == "FAIL" else "MISSED",
         }
+        pos_list = (pos_s1, pos_s2, pos_s3, pos_s4)
         all_ok = (
-            pos_s1["verdict"] == "PASS"
-            and pos_s2["verdict"] == "PASS"
+            all(p["verdict"] == "PASS" for p in pos_list)
             and all(v == "CAUGHT" for v in neg_guards.values())
         )
-        passed = pos_s1["checks_passed"] + pos_s2["checks_passed"] + sum(1 for v in neg_guards.values() if v == "CAUGHT")
-        failed = pos_s1["checks_failed"] + pos_s2["checks_failed"] + sum(1 for v in neg_guards.values() if v != "CAUGHT")
+        passed = sum(p["checks_passed"] for p in pos_list) + sum(1 for v in neg_guards.values() if v == "CAUGHT")
+        failed = sum(p["checks_failed"] for p in pos_list) + sum(1 for v in neg_guards.values() if v != "CAUGHT")
         return {
             "schema": SERIAL_SCHEMA_VERSION,
             "readonly": True,
@@ -1272,7 +1596,9 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             "checks_failed": failed,
             "scenarios": {
                 "serial_clean": pos_s1["verdict"],
-                "serial_stage2": pos_s2["verdict"],
+                "serial_volumestore": pos_s2["verdict"],
+                "serial_redownload": pos_s3["verdict"],
+                "serial_stage2": pos_s4["verdict"],
             },
             "negative_guards": neg_guards,
             "failures": [] if all_ok else ["serial-all fixture mismatch"],
@@ -1285,43 +1611,54 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
     assertions_total = 0
 
     if which == "all":
-        for pname, stg2 in (("healthy_download_dispatch", False), ("healthy_configurator_fallback", True)):
-            res = verify_store_snapshot(_base_healthy_snapshot(stage2=stg2), mode=f"offline-{pname}", strict_app="com.google.gemini")
+        for pname, src_mode in (
+            ("healthy_download_dispatch", "DownloadDispatch"),
+            ("healthy_volume_store_stage2", "VolumeStore"),
+            ("healthy_redownload_stage3", "Redownload"),
+            ("healthy_configurator_fallback", "ConfiguratorBuy"),
+        ):
+            res = verify_store_snapshot(_base_healthy_snapshot(source=src_mode), mode=f"offline-{pname}", strict_app="com.google.gemini")
             profiles[pname] = res["verdict"]
             assertions_total += res["checks_passed"]
             if res["verdict"] != "PASS":
                 failures.append(f"{pname}: {res['failures']}")
 
-        # Mock read-only COM7 end-to-end collection test
+        # Mock read-only COM7 end-to-end collection test (verifies /etc/inject.conf, /private/var/anisetted.log, [exit=0] strip)
         healthy = _base_healthy_snapshot(stage2=False)
         mock_cmds_seen: List[str] = []
 
         def mock_runner(cmd: str, _timeout: int) -> Tuple[int, str, str]:
             mock_cmds_seen.append(cmd)
             if "/health" in cmd:
-                return 0, json.dumps(healthy["anisetted_health"]), ""
+                return 0, json.dumps(healthy["anisetted_health"]) + "\n[exit=0]\n", ""
             if "anisette_url.txt" in cmd:
-                return 0, healthy["anisette_url"], ""
+                return 0, healthy["anisette_url"] + "\n[exit=0]\n", ""
             if "storefront.txt" in cmd:
-                return 0, healthy["storefront"], ""
-            if "inject.conf" in cmd:
-                return 0, healthy["inject_conf"], ""
+                return 0, healthy["storefront"] + "\n[exit=0]\n", ""
+            if "cat /etc/inject.conf" in cmd:
+                return 0, healthy["inject_conf"] + "\n[exit=0]\n", ""
             if "crash.log" in cmd:
-                return 0, "", ""
+                return 0, "[exit=0]\n", ""
             if "Bundle/Application" in cmd:
-                return 0, "\n".join(healthy["containers"]), ""
+                return 0, "\n".join(healthy["containers"]) + "\n[exit=0]\n", ""
             if "ps -ax" in cmd:
-                return 0, healthy["ps"], ""
+                return 0, healthy["ps"] + "\n[exit=0]\n", ""
+            if "/private/var/anisetted.log" in cmd:
+                return 0, "redwood_anisetted: listening 127.0.0.1:6969\n[exit=0]\n", ""
             if "store_console.log" in cmd:
-                return 0, healthy["logs"], ""
-            return 0, "", ""
+                return 0, healthy["logs"] + "\n[exit=0]\n", ""
+            return 0, "[exit=0]\n", ""
 
         com7_snap = collect_com7_snapshot("COM7", runner_fn=mock_runner)
         com7_res = verify_store_snapshot(com7_snap, mode="com7-mock-readonly", strict_app="com.google.gemini")
         profiles["com7_mock_readonly"] = com7_res["verdict"]
         assertions_total += com7_res["checks_passed"] + len(mock_cmds_seen)
-        if com7_res["verdict"] != "PASS" or len(mock_cmds_seen) != len(READONLY_COM7_COMMANDS):
+        if com7_res["verdict"] != "PASS" or len(mock_cmds_seen) != 9:
             failures.append(f"com7_mock_readonly failed (cmds={len(mock_cmds_seen)})")
+        if not any("cat /etc/inject.conf" in c for c in mock_cmds_seen):
+            failures.append("com7_mock_readonly did not query primary /etc/inject.conf")
+        if not any("/private/var/anisetted.log" in c for c in mock_cmds_seen):
+            failures.append("com7_mock_readonly did not query primary /private/var/anisetted.log")
 
     neg_guards: Dict[str, str] = {}
     for nname, (nsnap, expected_check) in _negative_fixtures().items():
@@ -1348,6 +1685,19 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             assertions_total += 1
         except ValueError as exc:
             ro_guard_errors.append(f"REJECTED_ALLOWED_CMD: {ok_cmd} ({exc})")
+    forbidden_pull_paths = ("/etc/passwd", "/dev/sdf", "/private/var/mobile/Library/Caches/appstored.sqlitedb", "../etc/inject.conf")
+    for bad_p in forbidden_pull_paths:
+        try:
+            assert_readonly_pull_path(bad_p)
+            ro_guard_errors.append(f"ALLOWED_FORBIDDEN_PULL_PATH: {bad_p}")
+        except ValueError:
+            assertions_total += 1
+    for ok_p in READONLY_PULL_PATHS:
+        try:
+            assert_readonly_pull_path(ok_p)
+            assertions_total += 1
+        except ValueError as exc:
+            ro_guard_errors.append(f"REJECTED_ALLOWED_PULL_PATH: {ok_p} ({exc})")
     if ro_guard_errors:
         failures.extend(ro_guard_errors)
 
@@ -1365,7 +1715,12 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
         "checks_failed": len(failures),
         "profiles": profiles,
         "negative_guards": neg_guards,
-        "readonly_guard_checks": len(FORBIDDEN_COM7_TEST_CMDS) + len(READONLY_COM7_COMMANDS),
+        "readonly_guard_checks": (
+            len(FORBIDDEN_COM7_TEST_CMDS)
+            + len(READONLY_COM7_COMMANDS)
+            + len(forbidden_pull_paths)
+            + len(READONLY_PULL_PATHS)
+        ),
         "readonly_guard_errors": ro_guard_errors,
         "failures": failures,
         "warnings": [],
@@ -1594,7 +1949,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--com7-series", type=int, default=0, help="Collect N read-only samples over --com7 (2..60)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Interval in ms between --com7-series samples")
-    ap.add_argument("--hot-py", type=Path, default=None, help="Path to tools/hot.py for --com7")
+    ap.add_argument("--hot-py", type=Path, default=None, help="Path to scripts/host/hot.py for --com7")
     ap.add_argument("--timeout-sec", type=int, default=15, help="Per-command timeout in seconds for --com7")
     ap.add_argument("--strict-app", type=str, default=None, help="Require target bundle ID in logs/containers")
     ap.add_argument("--json", action="store_true", help="Output JSON verdict on stdout (default)")

@@ -113,20 +113,31 @@ def gate1_static_and_lf() -> None:
     assert "install_bundle_rehook" in mtxt and "loadAndReturnError:" in mtxt and "principalClass" in mtxt
     assert "rw_bundle_load_needs_rehook" in mtxt and "rw_image_base_wants_rehook" in mtxt
     assert "AMSAccountAuthenticationPlugin" in mtxt and "AMSAccountNotificationPlugin" in mtxt
-    # v58-wave6a: appstored DownloadDispatch plaintext IPA fallback (Path B, strictly g_is_appstored)
+    # v58-wave6a + wave9: appstored 5-stage Path B plaintext IPA fallback (strictly g_is_appstored)
     assert "g_is_appstored" in mtxt and "AppInstallDownloadTask" in mtxt
     assert "mainWithCompletionHandler:" in mtxt and "hook_app_install_dl_main" in mtxt
     assert "downloaddispatch.itunes.apple.com/WebObjects/DownloadDispatch.woa/wa/ent/download" in mtxt
-    assert "Configurator/2.18" in mtxt and "rw_dd_build_serial_bytes" in mtxt
+    assert "Configurator/2.21" in mtxt and "rw_dd_build_serial_bytes" in mtxt
+    assert "RWDDNoRedirectDelegate" in mtxt and "volumeStoreDownloadProduct" in mtxt
+    assert "/r/redownload" in mtxt and "/up/updateProduct" in mtxt and "MZBuy.woa/wa/buyProduct" in mtxt
+    assert "ams_secureToken" in mtxt and "ams_secureTokenForAccount:" in mtxt and "rw_dd_resolve_secure_token" in mtxt
+    assert "X-Apple-ActionSignature" in mtxt and "rw_sapd_sign" in mtxt
     assert "rw_dd_should_rewrite_package" in mtxt and "rw_dd_validate_asset" in mtxt
     assert "rw_dd_compute_disk_usage" in mtxt and "rw_dd_cookie_host_allowed" in mtxt
     assert "rw_dd_is_buy_host" in mtxt and "rw_kbsync_select_hw_mode" in mtxt
+    assert "rw_dd_build_pod_buy_host" in mtxt and "rw_dd_extract_pod_tag" in mtxt
+    assert "rw_dd_cookie_domain_matches_host" in mtxt and "rw_dd_redirect_url_allowed" in mtxt
+    assert "rw_dd_is_mzat_cookie_name" in mtxt and "rw_dd_is_safe_diag_key" in mtxt and "rw_dd_sanitize_customer_msg" in mtxt
     assert "rw_fetch_local_kbsync_ex" in mtxt and "install_appstored_download_hooks" in mtxt
-    # Security hygiene: never log raw Cookie, X-Token, or signed asset URLs
+    # Wave 9 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
+    assert "me.majd.ipatool" not in mtxt
+    part4c_idx = mtxt.index("PART 4C")
+    assert "ams_rawPassword" not in mtxt[part4c_idx:]
+    # Security hygiene: never log raw Cookie, X-Token, ADSID, or signed asset URLs
     for ln in mtxt.splitlines():
         if "rw_log(" in ln:
-            assert "cookieHdr" not in ln and "xtoken" not in ln and "assetURL" not in ln, \
-                f"Forbidden secret/URL logging in {STORE_M}: {ln!r}"
+            for bad_tok in ("cookieHdr", "ddCookieHdr", "buyCookieHdr", "xtoken", "secToken", "assetURL", "adsid"):
+                assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
     anih_txt = ani_h.read_text(encoding="utf-8")
@@ -874,6 +885,112 @@ int main(void) {
     assert(rw_dd_header_value_safe("", 64u) == false);
     assert(rw_dd_header_value_safe(NULL, 64u) == false);
 
+    /* 14. v58-wave9: pod buyHost, cookie domain match, redirect allowlist, mz_at, diag key & zero-PII sanitizer */
+    char pbh[64];
+    assert(rw_dd_build_pod_buy_host("26", pbh, sizeof(pbh)) == true);
+    assert(strcmp(pbh, "p26-buy.itunes.apple.com") == 0);
+    assert(rw_dd_build_pod_buy_host("p71", pbh, sizeof(pbh)) == true);
+    assert(strcmp(pbh, "p71-buy.itunes.apple.com") == 0);
+    assert(rw_dd_build_pod_buy_host("P1", pbh, sizeof(pbh)) == true);
+    assert(strcmp(pbh, "p1-buy.itunes.apple.com") == 0);
+    assert(rw_dd_build_pod_buy_host("  999 ", pbh, sizeof(pbh)) == true);
+    assert(strcmp(pbh, "p999-buy.itunes.apple.com") == 0);
+    assert(rw_dd_build_pod_buy_host("0", pbh, sizeof(pbh)) == false && pbh[0] == '\0');
+    assert(rw_dd_build_pod_buy_host("10000", pbh, sizeof(pbh)) == false && pbh[0] == '\0');
+    assert(rw_dd_build_pod_buy_host("p26-evil", pbh, sizeof(pbh)) == false && pbh[0] == '\0');
+    assert(rw_dd_build_pod_buy_host("26/foo", pbh, sizeof(pbh)) == false && pbh[0] == '\0');
+    assert(rw_dd_build_pod_buy_host("", pbh, sizeof(pbh)) == false && pbh[0] == '\0');
+    assert(rw_dd_build_pod_buy_host(NULL, pbh, sizeof(pbh)) == false && pbh[0] == '\0');
+    assert(rw_dd_build_pod_buy_host("26", pbh, 12u) == false && pbh[0] == '\0');
+
+    char ptag[16];
+    rw_dd_extract_pod_tag("p26-buy.itunes.apple.com", ptag, sizeof(ptag));
+    assert(strcmp(ptag, "p26") == 0);
+    rw_dd_extract_pod_tag("P71-BUY.ITUNES.APPLE.COM", ptag, sizeof(ptag));
+    assert(strcmp(ptag, "p71") == 0);
+    rw_dd_extract_pod_tag("buy.itunes.apple.com", ptag, sizeof(ptag));
+    assert(strcmp(ptag, "buy") == 0);
+    rw_dd_extract_pod_tag("evil.example.com", ptag, sizeof(ptag));
+    assert(strcmp(ptag, "none") == 0);
+    rw_dd_extract_pod_tag(NULL, ptag, sizeof(ptag));
+    assert(strcmp(ptag, "none") == 0);
+
+    assert(rw_dd_cookie_domain_matches_host(".itunes.apple.com", "p26-buy.itunes.apple.com") == true);
+    assert(rw_dd_cookie_domain_matches_host("itunes.apple.com", "downloaddispatch.itunes.apple.com") == true);
+    assert(rw_dd_cookie_domain_matches_host(".APPLE.COM", "p26-buy.itunes.apple.com") == true);
+    assert(rw_dd_cookie_domain_matches_host("p26-buy.itunes.apple.com", "p26-buy.itunes.apple.com") == true);
+    assert(rw_dd_cookie_domain_matches_host("p25-buy.itunes.apple.com", "p26-buy.itunes.apple.com") == false);
+    assert(rw_dd_cookie_domain_matches_host("itunes.apple.com", "evil-itunes.apple.com") == false);
+    assert(rw_dd_cookie_domain_matches_host(".itunes.apple.com", "itunes.apple.com.evil.com") == false);
+    assert(rw_dd_cookie_domain_matches_host("", "p26-buy.itunes.apple.com") == false);
+    assert(rw_dd_cookie_domain_matches_host(NULL, "p26-buy.itunes.apple.com") == false);
+
+    char rhost[64];
+    assert(rw_dd_redirect_url_allowed("https://p26-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=ABC", rhost, sizeof(rhost)) == true);
+    assert(strcmp(rhost, "p26-buy.itunes.apple.com") == 0);
+    assert(rw_dd_redirect_url_allowed("https://downloaddispatch.itunes.apple.com/r/redownload?guid=ABC", rhost, sizeof(rhost)) == true);
+    assert(strcmp(rhost, "downloaddispatch.itunes.apple.com") == 0);
+    assert(rw_dd_redirect_url_allowed("https://buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct", rhost, sizeof(rhost)) == true);
+    assert(strcmp(rhost, "buy.itunes.apple.com") == 0);
+    assert(rw_dd_redirect_url_allowed("http://p26-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct", rhost, sizeof(rhost)) == false);
+    assert(rw_dd_redirect_url_allowed("https://evil.example.com/steal", rhost, sizeof(rhost)) == false);
+    assert(rw_dd_redirect_url_allowed("https://evil.com@p26-buy.itunes.apple.com/x", rhost, sizeof(rhost)) == false);
+    assert(rw_dd_redirect_url_allowed("https://p26-buy.itunes.apple.com/x#frag", rhost, sizeof(rhost)) == false);
+    assert(rw_dd_redirect_url_allowed("https://p26-buy.itunes.apple.com/x\r\nEvil: 1", rhost, sizeof(rhost)) == false);
+    assert(rw_dd_redirect_url_allowed(NULL, rhost, sizeof(rhost)) == false);
+
+    assert(rw_dd_is_mzat_cookie_name("mz_at0-1234567890") == true);
+    assert(rw_dd_is_mzat_cookie_name("mz_at_ssl-987654") == true);
+    assert(rw_dd_is_mzat_cookie_name("MZ_AT_SSL-1") == true);
+    assert(rw_dd_is_mzat_cookie_name("itspod") == false);
+    assert(rw_dd_is_mzat_cookie_name("mz_at0-") == false);
+    assert(rw_dd_is_mzat_cookie_name("mz_at0-abc") == false);
+    assert(rw_dd_is_mzat_cookie_name(NULL) == false);
+
+    assert(rw_dd_is_safe_diag_key("failureType") == true);
+    assert(rw_dd_is_safe_diag_key("customerMessage") == true);
+    assert(rw_dd_is_safe_diag_key("status") == true);
+    assert(rw_dd_is_safe_diag_key("songList") == true);
+    assert(rw_dd_is_safe_diag_key("metrics") == true);
+    assert(rw_dd_is_safe_diag_key("dialog") == true);
+    assert(rw_dd_is_safe_diag_key("kbsync") == false);
+    assert(rw_dd_is_safe_diag_key("passwordToken") == false);
+    assert(rw_dd_is_safe_diag_key("X-Token") == false);
+    assert(rw_dd_is_safe_diag_key("Cookie") == false);
+    assert(rw_dd_is_safe_diag_key("URL") == false);
+    assert(rw_dd_is_safe_diag_key("sinfs") == false);
+    assert(rw_dd_is_safe_diag_key("dsid") == false);
+    assert(rw_dd_is_safe_diag_key(NULL) == false);
+
+    char smsg[64];
+    rw_dd_sanitize_customer_msg("Sign in required", smsg, sizeof(smsg));
+    assert(strcmp(smsg, "Sign in required") == 0);
+    rw_dd_sanitize_customer_msg("Account alice@example.com locked", smsg, sizeof(smsg));
+    assert(strstr(smsg, "@") == NULL && strstr(smsg, "alice") == NULL && strstr(smsg, "<R>") != NULL);
+    rw_dd_sanitize_customer_msg("User 12345678901 failed", smsg, sizeof(smsg));
+    assert(strstr(smsg, "12345678901") == NULL && strstr(smsg, "<R>") != NULL);
+    rw_dd_sanitize_customer_msg("Bad tok AbCdEfGhIjKlMnOpQrStUvWx", smsg, sizeof(smsg));
+    assert(strstr(smsg, "AbCdEfGhIjKl") == NULL && strstr(smsg, "<R>") != NULL);
+    rw_dd_sanitize_customer_msg("See https://buy.itunes.apple.com?accessKey=secret123", smsg, sizeof(smsg));
+    assert(strstr(smsg, "https") == NULL && strstr(smsg, "accessKey") == NULL && strstr(smsg, "<R>") != NULL);
+    rw_dd_sanitize_customer_msg("k=v; \"quoted\"\r\nnext", smsg, sizeof(smsg));
+    assert(strchr(smsg, '=') == NULL && strchr(smsg, ';') == NULL && strchr(smsg, '"') == NULL && strchr(smsg, '\n') == NULL);
+    /* Pure UTF-8 non-ASCII (Chinese) must terminate cleanly without infinite loop and emit non_ascii */
+    rw_dd_sanitize_customer_msg("\xe6\x97\xa0\xe6\xb3\x95\xe5\xae\x89\xe8\xa3\x85", smsg, sizeof(smsg));
+    assert(strcmp(smsg, "non_ascii") == 0);
+    rw_dd_sanitize_customer_msg("Error \xe9\x94\x99\xe8\xaf\xaf 2042", smsg, sizeof(smsg));
+    assert(strcmp(smsg, "Error 2042") == 0);
+    rw_dd_sanitize_customer_msg(NULL, smsg, sizeof(smsg));
+    assert(strcmp(smsg, "none") == 0);
+    rw_dd_sanitize_customer_msg("   \t\r\n", smsg, sizeof(smsg));
+    assert(strcmp(smsg, "none") == 0);
+    char tiny1[1] = { 'X' };
+    rw_dd_sanitize_customer_msg("hello", tiny1, sizeof(tiny1));
+    assert(tiny1[0] == '\0');
+    char tiny4[4];
+    rw_dd_sanitize_customer_msg("Sign in required", tiny4, sizeof(tiny4));
+    assert(strlen(tiny4) < sizeof(tiny4));
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }
@@ -1092,10 +1209,13 @@ def gate2e_verify_store_install_live() -> None:
         assert obj_all["zero_pii_ok"] is True
         assert obj_all["lun5_touched"] is False
         assert obj_all["boot_b_intact"] is True
-        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 30
-        assert len(obj_all["negative_guards"]) == 9
+        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 45
+        assert obj_all["profiles"]["healthy_volume_store_stage2"] == "PASS"
+        assert obj_all["profiles"]["healthy_redownload_stage3"] == "PASS"
+        assert len(obj_all["negative_guards"]) == 10
+        assert obj_all["negative_guards"]["neg_wave6_stage1_401_stage2_2042"] == "CAUGHT"
         assert all(v == "CAUGHT" for v in obj_all["negative_guards"].values())
-        assert obj_all["readonly_guard_checks"] >= 20
+        assert obj_all["readonly_guard_checks"] >= 35
         assert obj_all["readonly_guard_errors"] == []
 
         html_b = rep_html.read_bytes()
@@ -1276,6 +1396,145 @@ def gate2e_verify_store_install_live() -> None:
         assert "<script" not in xss_out.lower()
         assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_out
         assert "&lt;img src=x onerror=alert(1)&gt;" in xss_out
+
+        # 3b. Wave 9: #1093 live failure replay parsing + real scripts/host/hot.py CLI & tunnel fallback test
+        w6_fail_snap = json.dumps({
+            "anisetted_health": {"status": "ok", "provisioned": True, "store_provisioned": True, "md_v1": True, "kbsync": True},
+            "anisette_url": "http://127.0.0.1:6969",
+            "inject_conf": (
+                "/redwood/lib/libredwood26_fp.dylib installd com.apple.MobileInstallationHelperService installcoordinationd ; "
+                "/redwood/lib/libredwood26_store.dylib AppStore appstored accountsd"
+            ),
+            "logs": (
+                "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+                "redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=401 fail=empty_body st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=1 cookies=12 mzat=1 evid=1 keys=none msg=\"none\"\n"
+                "redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=6477489729 pod=p26 http=200 fail=2042 st=-1 songs=0 dp=0 xtok=sec_tok amd=1 md=1 cookies=12 mzat=1 keys=failureType,customerMessage msg=\"Sign in required\"\n"
+                "appstored: AMSErrorDomain Code=505\n"
+            ),
+        })
+        r_w6 = subprocess.run(
+            [sys.executable, str(vscript), "--stdin"],
+            input=w6_fail_snap,
+            capture_output=True,
+            text=True,
+        )
+        assert r_w6.returncode == 1
+        obj_w6 = json.loads(r_w6.stdout)
+        assert obj_w6["verdict"] == "FAIL" and obj_w6["zero_pii_ok"] is True
+        assert obj_w6["telemetry"]["stage_miss_count"] == 2
+        assert obj_w6["telemetry"]["stage1_misses"] == 1 and obj_w6["telemetry"]["stage2_misses"] == 1
+        assert obj_w6["telemetry"]["stage_misses"][1]["pod"] == "p26"
+        assert obj_w6["telemetry"]["stage_misses"][1]["msg"] == "Sign in required"
+
+        # Real `scripts/host/hot.py` subprocess contract test (forbids `exec`, `python3`, `nc`; enforces `run /var/jb/usr/bin/sh -c`, `ps`, `pull`, & HotClient tunnel)
+        hot_log = tdp / "hot_calls.jsonl"
+        fake_hot = tdp / "fake_hot.py"
+        fake_hot.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, struct, sys\n"
+            "from pathlib import Path\n"
+            f"LOG = Path({str(hot_log)!r})\n"
+            "OP_TUN_OPEN, OP_TUN_CLOSE, OP_TUN_XFER = 14, 15, 16\n"
+            "TUN_TX_FLAG_EOF = 1\n"
+            "TUN_XFER_REP_HDR_FMT = '<4I16I'\n"
+            "HEALTH = '{\"status\":\"ok\",\"provisioned\":true,\"store_provisioned\":true,\"md_v1\":true,\"kbsync\":true,\"rinfo\":\"17106176\"}'\n"
+            "INJ = '/redwood/lib/libredwood26_fp.dylib installd com.apple.MobileInstallationHelperService installcoordinationd ; /redwood/lib/libredwood26_store.dylib AppStore appstored accountsd'\n"
+            "LOGS = (\n"
+            "    'redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\\n'\n"
+            "    'redwood_store[appstored]: plaintext IPA rewrite OK (src=VolumeStore item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\\n'\n"
+            "    'StreamingUnzipService: complete com.google.gemini\\n'\n"
+            ")\n"
+            "class HotClient:\n"
+            "    def __init__(self, port): self.port = port; self.sent = False\n"
+            "    def __enter__(self): return self\n"
+            "    def __exit__(self, *a): return None\n"
+            "    def call(self, op, payload=b'', timeout_s=5.0):\n"
+            "        with LOG.open('a', encoding='utf-8') as f:\n"
+            "            f.write(json.dumps({'tunnel_op': op, 'len': len(payload)}) + '\\n')\n"
+            "        if op == OP_TUN_OPEN:\n"
+            "            port, _ = struct.unpack_from('<HH', payload, 0)\n"
+            "            assert port == 6969 and payload[4:] == b'127.0.0.1\\x00'\n"
+            "            return 0, struct.pack('<II', 3, 65536)\n"
+            "        if op == OP_TUN_XFER:\n"
+            "            if not self.sent:\n"
+            "                assert b'GET /health HTTP/1.0' in payload\n"
+            "                self.sent = True\n"
+            "                body = ('HTTP/1.0 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n' + HEALTH).encode('utf-8')\n"
+            "                hdr = struct.pack(TUN_XFER_REP_HDR_FMT, 0, (1 << 3), 1, 0, *([65536]*16))\n"
+            "                return 0, hdr + struct.pack('<II', 3, len(body)) + body\n"
+            "            return 0, struct.pack(TUN_XFER_REP_HDR_FMT, 0, (1 << 3), 0, 0, *([65536]*16))\n"
+            "        if op == OP_TUN_CLOSE:\n"
+            "            return 0, b''\n"
+            "        raise AssertionError(f'unexpected op {op}')\n"
+            "def main():\n"
+            "    argv = sys.argv[1:]\n"
+            "    with LOG.open('a', encoding='utf-8') as f:\n"
+            "        f.write(json.dumps({'argv': argv}) + '\\n')\n"
+            "    assert argv[:2] == ['--port', 'COM7'], argv\n"
+            "    sub = argv[2]\n"
+            "    assert sub != 'exec', 'FORBIDDEN legacy exec subcommand'\n"
+            "    if sub == 'ps':\n"
+            "        print('  210 redwood_anisetted\\n  412 appstored\\n  438 installd')\n"
+            "        return 0\n"
+            "    if sub == 'pull':\n"
+            "        rem, loc = argv[3], argv[4]\n"
+            "        assert rem in ('/etc/inject.conf', '/redwood/etc/inject.conf', '/private/var/hakios_sapd/anisette_url.txt', '/private/var/hakios_sapd/storefront.txt')\n"
+            "        if rem == '/etc/inject.conf':\n"
+            "            Path(loc).write_text(INJ, encoding='utf-8')\n"
+            "            return 0\n"
+            "        return 1\n"
+            "    assert sub == 'run' and argv[3:5] == ['/var/jb/usr/bin/sh', '-c'], argv\n"
+            "    cmd = argv[5]\n"
+            "    assert 'python3' not in cmd and ' nc ' not in cmd, cmd\n"
+            "    if '/health' in cmd:\n"
+            "        # Simulate iOS device without curl installed -> forces zero-binary HotClient tunnel fallback\n"
+            "        print('[exit=127]')\n"
+            "        return 1\n"
+            "    if 'anisette_url.txt' in cmd:\n"
+            "        print('http://127.0.0.1:6969\\n[exit=0]')\n"
+            "        return 0\n"
+            "    if 'storefront.txt' in cmd:\n"
+            "        print('143465-19,29\\n[exit=0]')\n"
+            "        return 0\n"
+            "    if 'inject.conf' in cmd:\n"
+            "        # Force allowlisted `hot.py pull /etc/inject.conf` fallback\n"
+            "        print('[exit=1]')\n"
+            "        return 1\n"
+            "    if 'Bundle/Application' in cmd:\n"
+            "        print('UUID-1/Gemini.app\\n[exit=0]')\n"
+            "        return 0\n"
+            "    if '/private/var/anisetted.log' in cmd:\n"
+            "        print(LOGS + '[exit=0]')\n"
+            "        return 0\n"
+            "    print('[exit=0]')\n"
+            "    return 0\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        r_hot = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--com7",
+                "COM7",
+                "--hot-py",
+                str(fake_hot),
+                "--strict-app",
+                "com.google.gemini",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_hot = json.loads(r_hot.stdout)
+        assert obj_hot["verdict"] == "PASS" and obj_hot["zero_pii_ok"] is True
+        assert obj_hot["telemetry"]["rewrites"][0]["src"] == "VolumeStore"
+        calls = [json.loads(ln) for ln in hot_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert any(c.get("argv", [None, None, None])[2] == "ps" for c in calls), "Expected native `hot.py ps`"
+        assert any(c.get("argv", [None, None, None])[2] == "pull" and c["argv"][3] == "/etc/inject.conf" for c in calls), "Expected `hot.py pull /etc/inject.conf`"
+        assert any(c.get("tunnel_op") == 14 for c in calls), "Expected HotClient OP_TUN_OPEN fallback"
+        assert any(c.get("tunnel_op") == 15 for c in calls), "Expected HotClient OP_TUN_CLOSE cleanup"
 
         # 4. fleet_dashboard.py contract normalization compatibility check (when optional numpy deps present)
         fd_py = REPO / "scripts/cam_eval/fleet_dashboard.py"
