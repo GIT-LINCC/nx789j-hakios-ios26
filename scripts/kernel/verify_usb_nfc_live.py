@@ -423,6 +423,9 @@ def parse_usb_ncm_stats(line: str) -> dict[str, Any]:
         if sk not in kv:
             raise ValueError(f"hw.nx789j_usb_ncm_stats missing key {sk!r}")
         out[sk] = kv[sk]
+    for opt_k in ("rsn", "reqs", "stalls", "notif_tx", "notif_st", "ep11", "rx_err", "tx_err", "ip_st", "dhcp_rx", "dhcp_tx"):
+        if opt_k in kv:
+            out[opt_k] = _parse_int(kv[opt_k], opt_k)
     return out
 
 

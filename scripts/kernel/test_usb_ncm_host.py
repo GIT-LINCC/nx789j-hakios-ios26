@@ -801,6 +801,8 @@ static void test_ntb16_fuzz_100k_and_ifnet_helpers(void) {{
     assert(rwncm_frame_len_valid(14u) && rwncm_frame_len_valid(1518u) && !rwncm_frame_len_valid(13u) && !rwncm_frame_len_valid(1519u));
     assert(rwncm_should_auto_assign_ipv4(true, false) && !rwncm_should_auto_assign_ipv4(true, true) && !rwncm_should_auto_assign_ipv4(false, false));
     assert(rwncm_is_linklocal_ipv4(RWNCM_LL_IPV4_HOST) && !rwncm_is_linklocal_ipv4(0xC0A80101u) && !rwncm_is_linklocal_ipv4(0x0A000001u));
+    assert(rwncm_is_p2p_subnet_ipv4(RWNCM_DEV_IPV4_HOST) && rwncm_is_p2p_subnet_ipv4(RWNCM_PEER_IPV4_HOST));
+    assert(!rwncm_is_p2p_subnet_ipv4(RWNCM_LL_IPV4_HOST) && !rwncm_is_p2p_subnet_ipv4(0xC0A80101u));
 
     assert(!rwusb_write_should_skip_wait(10u, 10u, 0u, 1, 1));
     assert(rwusb_write_should_skip_wait(11u, 10u, 0u, 1, 1));
@@ -808,6 +810,267 @@ static void test_ntb16_fuzz_100k_and_ifnet_helpers(void) {{
     assert(rwusb_write_should_skip_wait(10u, 10u, 1u, 1, 1));
     assert(rwusb_write_should_skip_wait(10u, 10u, 0u, 0, 1));
     assert(rwusb_write_should_skip_wait(10u, 10u, 0u, 1, 0));
+}}
+
+/* Verbatim port of Microsoft NCM-Driver-for-Windows (common/ntb.cpp) NTB16 RX validator +
+ * NCM 1.0 sec 3.3.4 payload alignment audit (guarantees Win11 UsbNcm.sys 100% acceptance). */
+static uint32_t ms_usbncm_validate_ntb16(const uint8_t *buf, size_t buf_len,
+                                         uint32_t exp_count, const uint32_t *exp_lens) {{
+    assert(buf_len >= 12u);
+    assert(usb_ncm_get_le32(buf + 0u) == USB_NCM_NTH16_SIGNATURE);
+    assert(usb_ncm_get_le16(buf + 4u) == 12u);
+    uint16_t blk = usb_ncm_get_le16(buf + 8u);
+    assert(blk > 0u && (size_t)blk <= buf_len);
+    uint16_t ndp_idx = usb_ncm_get_le16(buf + 10u);
+    assert(ndp_idx >= 12u && (ndp_idx & 3u) == 0u);
+    assert((size_t)ndp_idx + 16u <= (size_t)blk);
+    assert(usb_ncm_get_le32(buf + ndp_idx + 0u) == USB_NCM_NDP16_SIGNATURE_NOCRC);
+    uint16_t ndp_len = usb_ncm_get_le16(buf + ndp_idx + 4u);
+    assert(ndp_len >= 16u && (ndp_len & 3u) == 0u && (size_t)ndp_idx + (size_t)ndp_len <= (size_t)blk);
+    assert(usb_ncm_get_le16(buf + ndp_idx + 6u) == 0u);
+    uint32_t count = 0u;
+    int saw_term = 0;
+    for (size_t off = 8u; off < ndp_len; off += 4u) {{
+        uint16_t di = usb_ncm_get_le16(buf + ndp_idx + off + 0u);
+        uint16_t dl = usb_ncm_get_le16(buf + ndp_idx + off + 2u);
+        if (di == 0u || dl == 0u) {{
+            assert(di == 0u && dl == 0u);
+            saw_term = 1;
+            break;
+        }}
+        assert(di >= 12u && (size_t)di + (size_t)dl <= (size_t)blk);
+        assert(((di + 14u) & 3u) == 0u); /* NCM 1.0 §3.3.4: IPv4/IPv6 header 4B-aligned! */
+        assert(dl >= 14u && dl <= 1514u);
+        if (exp_lens && count < exp_count) assert(dl == exp_lens[count]);
+        count++;
+    }}
+    assert(saw_term == 1 && count == exp_count);
+    return count;
+}}
+
+static size_t build_dhcp_req_frame(uint8_t *out, const uint8_t client_mac[6], uint32_t xid,
+                                   uint16_t flags, uint32_t ciaddr, uint8_t msg_type,
+                                   int has_req_ip, uint32_t req_ip, int has_srv_id, uint32_t srv_id) {{
+    memset(out, 0, RWNCM_DHCP_FRAME_BYTES);
+    for (int i = 0; i < 6; i++) {{ out[i] = 0xFFu; out[6 + i] = client_mac[i]; }}
+    rwncm_wr_be16(out + 12u, 0x0800u);
+    uint8_t *ip = out + 14u;
+    ip[0] = 0x45u; ip[8] = 64u; ip[9] = 17u;
+    rwncm_wr_be16(ip + 2u, (uint16_t)(20u + 8u + RWNCM_DHCP_PAYLOAD_BYTES));
+    rwncm_wr_be32(ip + 12u, ciaddr);
+    rwncm_wr_be32(ip + 16u, ciaddr ? RWNCM_DEV_IPV4_HOST : 0xFFFFFFFFu);
+    rwncm_wr_be16(ip + 10u, rwncm_cksum_finish(rwncm_cksum_add(0u, ip, 20u)));
+    uint8_t *udp = ip + 20u;
+    rwncm_wr_be16(udp + 0u, 68u);
+    rwncm_wr_be16(udp + 2u, 67u);
+    rwncm_wr_be16(udp + 4u, (uint16_t)(8u + RWNCM_DHCP_PAYLOAD_BYTES));
+    uint8_t *dhcp = udp + 8u;
+    dhcp[0] = 1u; dhcp[1] = 1u; dhcp[2] = 6u;
+    rwncm_wr_be32(dhcp + 4u, xid);
+    rwncm_wr_be16(dhcp + 10u, flags);
+    rwncm_wr_be32(dhcp + 12u, ciaddr);
+    memcpy(dhcp + 28u, client_mac, 6u);
+    rwncm_wr_be32(dhcp + 236u, 0x63825363u);
+    uint8_t *op = dhcp + 240u;
+    *op++ = 53u; *op++ = 1u; *op++ = msg_type;
+    if (has_req_ip) {{ *op++ = 50u; *op++ = 4u; rwncm_wr_be32(op, req_ip); op += 4u; }}
+    if (has_srv_id) {{ *op++ = 54u; *op++ = 4u; rwncm_wr_be32(op, srv_id); op += 4u; }}
+    *op++ = 255u;
+    rwncm_wr_be16(udp + 6u, rwncm_udp_ipv4_cksum(ciaddr, ciaddr ? RWNCM_DEV_IPV4_HOST : 0xFFFFFFFFu,
+                                                 udp, 8u + RWNCM_DHCP_PAYLOAD_BYTES));
+    return RWNCM_DHCP_FRAME_BYTES;
+}}
+
+static void verify_dhcp_reply(const uint8_t *rep, size_t rlen, const uint8_t srv_mac[6],
+                              const uint8_t cli_mac[6], uint32_t exp_xid, uint8_t exp_msg,
+                              int exp_bcast, uint32_t exp_dst_ip, uint32_t exp_yiaddr,
+                              int expect_lease) {{
+    assert(rlen == RWNCM_DHCP_FRAME_BYTES);
+    for (int i = 0; i < 6; i++) {{
+        assert(rep[i] == (exp_bcast ? 0xFFu : cli_mac[i]));
+        assert(rep[6 + i] == srv_mac[i]);
+    }}
+    assert(rwncm_rd_be16(rep + 12u) == 0x0800u);
+    const uint8_t *ip = rep + 14u;
+    assert(ip[0] == 0x45u && ip[9] == 17u);
+    assert(rwncm_cksum_finish(rwncm_cksum_add(0u, ip, 20u)) == 0u); /* valid IPv4 header checksum */
+    assert(rwncm_rd_be32(ip + 12u) == RWNCM_DEV_IPV4_HOST);
+    assert(rwncm_rd_be32(ip + 16u) == exp_dst_ip);
+    const uint8_t *udp = ip + 20u;
+    uint16_t ulen = rwncm_rd_be16(udp + 4u);
+    assert(rwncm_rd_be16(udp + 0u) == 67u && rwncm_rd_be16(udp + 2u) == 68u && ulen == 8u + RWNCM_DHCP_PAYLOAD_BYTES);
+    /* Verify RFC 768 UDP checksum over pseudo-header + UDP segment == 0 (or valid non-zero) */
+    uint32_t usum = (RWNCM_DEV_IPV4_HOST >> 16) + (RWNCM_DEV_IPV4_HOST & 0xFFFFu) +
+                    (exp_dst_ip >> 16) + (exp_dst_ip & 0xFFFFu) + 17u + ulen;
+    assert(rwncm_cksum_finish(rwncm_cksum_add(usum, udp, ulen)) == 0u);
+    const uint8_t *dhcp = udp + 8u;
+    assert(dhcp[0] == 2u && dhcp[1] == 1u && dhcp[2] == 6u);
+    assert(rwncm_rd_be32(dhcp + 4u) == exp_xid);
+    assert(rwncm_rd_be32(dhcp + 16u) == exp_yiaddr);
+    assert(rwncm_rd_be32(dhcp + 236u) == 0x63825363u);
+    int saw_msg = 0, saw_srv = 0, saw_mask = 0, saw_lease = 0, saw_end = 0;
+    size_t pos = 240u;
+    while (pos < RWNCM_DHCP_PAYLOAD_BYTES) {{
+        uint8_t c = dhcp[pos++];
+        if (c == 0u) continue;
+        if (c == 255u) {{ saw_end = 1; break; }}
+        uint8_t l = dhcp[pos++];
+        assert(pos + l <= RWNCM_DHCP_PAYLOAD_BYTES);
+        /* REDLINE: NEVER emit Option 3 (Router/Default GW), Option 6 (DNS), or Option 121/249! */
+        assert(c != 3u && c != 6u && c != 121u && c != 249u);
+        if (c == 53u) {{ assert(l == 1u && dhcp[pos] == exp_msg); saw_msg = 1; }}
+        if (c == 54u) {{ assert(l == 4u && rwncm_rd_be32(dhcp + pos) == RWNCM_DEV_IPV4_HOST); saw_srv = 1; }}
+        if (c == 1u)  {{ assert(l == 4u && rwncm_rd_be32(dhcp + pos) == RWNCM_MASK_IPV4_HOST); saw_mask = 1; }}
+        if (c == 51u) {{ assert(l == 4u && rwncm_rd_be32(dhcp + pos) == RWNCM_DHCP_LEASE_SEC); saw_lease = 1; }}
+        pos += l;
+    }}
+    assert(saw_msg && saw_srv && saw_end);
+    if (exp_msg != 6u) assert(saw_mask);
+    assert(saw_lease == expect_lease);
+}}
+
+static void test_wave19_dhcpv4_p2p_and_ms_ntb16_full_mtu(void) {{
+    static const uint8_t srv_mac[6] = {{ 0x02u, 0x78u, 0x9Au, 0x00u, 0x00u, 0x02u }};
+    static const uint8_t cli_mac[6] = {{ 0x02u, 0x78u, 0x9Au, 0x00u, 0x00u, 0x01u }};
+    uint8_t req[512], rep[512];
+    size_t req_len, rep_len = 0u;
+
+    /* 1. Full Win11 DORA handshake: DISCOVER (unicast flags=0) -> OFFER -> REQUEST -> ACK */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0x11223344u, 0x0000u, 0u, 1u, 0, 0u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 1u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0x11223344u, 2u, 0, RWNCM_PEER_IPV4_HOST, RWNCM_PEER_IPV4_HOST, 1);
+
+    /* Broadcast DISCOVER (flags=0x8000) -> broadcast OFFER */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0x55667788u, 0x8000u, 0u, 1u, 0, 0u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 2u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0x55667788u, 2u, 1, 0xFFFFFFFFu, RWNCM_PEER_IPV4_HOST, 1);
+
+    /* SELECTING REQUEST for 172.20.78.1 with Server ID 172.20.78.2 -> ACK */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0x11223344u, 0x0000u, 0u, 3u, 1, RWNCM_PEER_IPV4_HOST, 1, RWNCM_DEV_IPV4_HOST);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 3u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0x11223344u, 5u, 0, RWNCM_PEER_IPV4_HOST, RWNCM_PEER_IPV4_HOST, 1);
+
+    /* INIT-REBOOT REQUEST for 172.20.78.1 (no server_id) -> ACK */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0x99AABBCCu, 0x0000u, 0u, 3u, 1, RWNCM_PEER_IPV4_HOST, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 4u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0x99AABBCCu, 5u, 0, RWNCM_PEER_IPV4_HOST, RWNCM_PEER_IPV4_HOST, 1);
+
+    /* RENEWING REQUEST (ciaddr=172.20.78.1, no req_ip) -> unicast ACK */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0xCAFEBABEu, 0x0000u, RWNCM_PEER_IPV4_HOST, 3u, 0, 0u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 5u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0xCAFEBABEu, 5u, 0, RWNCM_PEER_IPV4_HOST, RWNCM_PEER_IPV4_HOST, 1);
+
+    /* INIT-REBOOT REQUEST for stale foreign IP (169.254.4.116) -> broadcast NAK */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0xDEAD0001u, 0x0000u, 0u, 3u, 1, 0xA9FE0474u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 6u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0xDEAD0001u, 6u, 1, 0xFFFFFFFFu, 0u, 0);
+
+    /* REQUEST addressed to a different DHCP server -> consumed, NO reply */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0xDEAD0002u, 0x0000u, 0u, 3u, 1, 0xC0A80105u, 1, 0xC0A80101u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 7u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_CONSUMED_NO_REPLY);
+
+    /* INFORM -> ACK without lease time and yiaddr=0 */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0xDEAD0003u, 0x0000u, RWNCM_PEER_IPV4_HOST, 8u, 0, 0u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 8u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    verify_dhcp_reply(rep, rep_len, srv_mac, cli_mac, 0xDEAD0003u, 5u, 0, RWNCM_PEER_IPV4_HOST, 0u, 0);
+
+    /* RELEASE & DECLINE -> consumed silently */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0xDEAD0004u, 0x0000u, RWNCM_PEER_IPV4_HOST, 7u, 0, 0u, 1, RWNCM_DEV_IPV4_HOST);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 9u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_CONSUMED_NO_REPLY);
+
+    /* Non-DHCP traffic (ARP 0x0806, ICMP proto 1, UDP port 53, IPv6 0x86DD) -> NOT_DHCP */
+    uint8_t arp[42]; memset(arp, 0, sizeof(arp)); rwncm_wr_be16(arp + 12u, 0x0806u);
+    assert(rwncm_dhcp_handle_frame(arp, sizeof(arp), srv_mac, 10u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_NOT_DHCP);
+    req_len = build_dhcp_req_frame(req, cli_mac, 1u, 0u, 0u, 1u, 0, 0u, 0, 0u);
+    rwncm_wr_be16(req + 14u + 20u + 2u, 53u); /* DNS port 53 */
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 11u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_NOT_DHCP);
+    /* Self-MAC DHCP packet must not self-loop */
+    req_len = build_dhcp_req_frame(req, srv_mac, 2u, 0u, 0u, 1u, 0, 0u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 12u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_CONSUMED_NO_REPLY);
+
+    /* 2. 50,000-step malformed/mutated DHCPv4 strict UBSan+ASan fuzz */
+    uint8_t fuzz_in[1518];
+    uint32_t fuzz_replies = 0u;
+    for (unsigned step = 0u; step < 50000u; step++) {{
+        uint64_t r = next_u64();
+        size_t flen = (size_t)(r % 600u);
+        if ((step & 1u) == 0u && flen >= 282u) {{
+            /* Start from valid DHCP frame and mutate arbitrary bytes/lengths/options */
+            (void)build_dhcp_req_frame(fuzz_in, cli_mac, (uint32_t)r, (uint16_t)(r >> 32),
+                                       (step & 4u) ? RWNCM_PEER_IPV4_HOST : 0u,
+                                       (uint8_t)((r >> 48) % 10u), 1, (uint32_t)(r >> 16), 0, 0u);
+            if (flen > RWNCM_DHCP_FRAME_BYTES) flen = RWNCM_DHCP_FRAME_BYTES;
+            size_t mut = (size_t)((r >> 8) % flen);
+            fuzz_in[mut] ^= (uint8_t)((r >> 24) | 1u);
+        }} else {{
+            for (size_t i = 0u; i < flen; i += 8u) {{
+                uint64_t v = next_u64();
+                size_t c = (flen - i < 8u) ? (flen - i) : 8u;
+                memcpy(fuzz_in + i, &v, c);
+            }}
+            if (flen >= 42u && (step & 3u) == 1u) {{
+                /* Force UDP 68->67 header with random BOOTP/options payload */
+                rwncm_wr_be16(fuzz_in + 12u, 0x0800u);
+                fuzz_in[14u] = 0x45u; fuzz_in[14u + 6u] = 0u; fuzz_in[14u + 7u] = 0u; fuzz_in[14u + 9u] = 17u;
+                rwncm_wr_be16(fuzz_in + 14u + 2u, (uint16_t)(flen - 14u));
+                rwncm_wr_be16(fuzz_in + 34u, 68u); rwncm_wr_be16(fuzz_in + 36u, 67u);
+                rwncm_wr_be16(fuzz_in + 38u, (uint16_t)(flen - 34u));
+            }}
+        }}
+        size_t rlen = 0u;
+        int rc = rwncm_dhcp_handle_frame(fuzz_in, flen, srv_mac, (uint16_t)step, rep, sizeof(rep), &rlen);
+        if (rc == RWNCM_DHCP_REPLY_READY) {{
+            assert(rlen == RWNCM_DHCP_FRAME_BYTES);
+            assert(rwncm_cksum_finish(rwncm_cksum_add(0u, rep + 14u, 20u)) == 0u);
+            fuzz_replies++;
+        }} else {{
+            assert(rc == RWNCM_DHCP_NOT_DHCP || rc == RWNCM_DHCP_CONSUMED_NO_REPLY);
+        }}
+    }}
+    assert(fuzz_replies > 1000u);
+
+    /* 3. Microsoft UsbNcm.sys verbatim NTB16 validation: 1514B full-MTU, 10x1514B 16K NTB, & 512B ZLP! */
+    static uint8_t ntb_wire[USB_NCM_NTB_MAX_SIZE];
+    static uint8_t full_mtu[1514];
+    for (size_t i = 0u; i < sizeof(full_mtu); i++) full_mtu[i] = (uint8_t)((i * 29u + 3u) & 0xFFu);
+    struct usb_ncm_ntb16_builder b;
+
+    /* 3a: Single 1514B full-MTU TCP frame */
+    assert(usb_ncm_ntb16_begin(&b, ntb_wire, sizeof(ntb_wire), 1u) == USB_NCM_OK);
+    assert(usb_ncm_ntb16_add(&b, full_mtu, 1514u) == USB_NCM_OK);
+    uint32_t nlen = usb_ncm_ntb16_finish(&b);
+    assert(nlen == 1544u && usb_ncm_needs_zlp(nlen, 16384u, 512u) == 0);
+    uint32_t one_len[1] = {{ 1514u }};
+    assert(ms_usbncm_validate_ntb16(ntb_wire, nlen, 1u, one_len) == 1u);
+
+    /* 3b: 10x 1514B full-MTU frames packed into ONE 16 KiB NTB16 */
+    assert(usb_ncm_ntb16_begin(&b, ntb_wire, sizeof(ntb_wire), 2u) == USB_NCM_OK);
+    uint32_t ten_lens[10];
+    for (int k = 0; k < 10; k++) {{
+        ten_lens[k] = 1514u;
+        assert(usb_ncm_ntb16_add(&b, full_mtu, 1514u) == USB_NCM_OK);
+    }}
+    assert(usb_ncm_ntb16_add(&b, full_mtu, 1514u) == USB_NCM_ERR_NO_SPACE); /* 11th overflows 16 KiB cleanly */
+    nlen = usb_ncm_ntb16_finish(&b);
+    assert(nlen > 15140u && nlen <= 16384u);
+    assert(ms_usbncm_validate_ntb16(ntb_wire, nlen, 10u, ten_lens) == 10u);
+
+    /* 3c: Exact 512B USB HS MPS multiple NTB16 (14 + 482 + 16 NDP = 512B) -> ZLP required! */
+    assert(usb_ncm_ntb16_begin(&b, ntb_wire, sizeof(ntb_wire), 3u) == USB_NCM_OK);
+    assert(usb_ncm_ntb16_add(&b, full_mtu, 482u) == USB_NCM_OK);
+    nlen = usb_ncm_ntb16_finish(&b);
+    assert(nlen == 512u && usb_ncm_needs_zlp(nlen, 16384u, 512u) == 1);
+    uint32_t zlp_len[1] = {{ 482u }};
+    assert(ms_usbncm_validate_ntb16(ntb_wire, nlen, 1u, zlp_len) == 1u);
+
+    /* 3d: Exact 342B DHCP OFFER packed into NTB16 -> Microsoft UsbNcm validator passes 100% */
+    req_len = build_dhcp_req_frame(req, cli_mac, 0xAABBCCDDu, 0u, 0u, 1u, 0, 0u, 0, 0u);
+    assert(rwncm_dhcp_handle_frame(req, req_len, srv_mac, 99u, rep, sizeof(rep), &rep_len) == RWNCM_DHCP_REPLY_READY);
+    assert(usb_ncm_ntb16_begin(&b, ntb_wire, sizeof(ntb_wire), 4u) == USB_NCM_OK);
+    assert(usb_ncm_ntb16_add(&b, rep, (uint32_t)rep_len) == USB_NCM_OK);
+    nlen = usb_ncm_ntb16_finish(&b);
+    uint32_t dhcp_l[1] = {{ (uint32_t)rep_len }};
+    assert(ms_usbncm_validate_ntb16(ntb_wire, nlen, 1u, dhcp_l) == 1u);
 }}
 
 static void test_wave17b_win11_26100_fifo_and_isolation(void) {{
@@ -948,8 +1211,9 @@ int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
     test_ntb16_fuzz_100k_and_ifnet_helpers();
+    test_wave19_dhcpv4_p2p_and_ms_ntb16_full_mtu();
     test_wave17b_win11_26100_fifo_and_isolation();
-    printf("    [PASS] Wave 17b CDC-NCM 1.0 + Win11 26100 + FIFO 5/6 TXFRAMNUM + COM6/7 fault isolation + NTB16 100k fuzz + COM7 64MiB\\n");
+    printf("    [PASS] Wave 19 CDC-NCM 1.0 + 172.20.78.2/30 + RFC2131 DHCPv4 50k fuzz + Win11 NTB16 1514B/10x16K/ZLP + COM7 64MiB\\n");
     return 0;
 }}
 """

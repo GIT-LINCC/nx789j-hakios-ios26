@@ -29,11 +29,27 @@
 #define RWNCM_ETH_MTU_MIN        576u
 #define RWNCM_FRAME_MAX          1518u
 #define RWNCM_RX_BATCH_MAX       64u
-#define RWNCM_LL_IPV4_HOST       0xA9FE4E02u /* 169.254.78.2 (RFC 3927 link-local, 0 default gw) */
-#define RWNCM_LL_MASK_HOST       0xFFFF0000u /* 255.255.0.0 (/16) */
-#define RWNCM_LL_BCAST_HOST      0xA9FEFFFFu /* 169.254.255.255 */
+/* Wave 19 conflict-free point-to-point /30 subnet (avoids en0 169.254/16 & PC Tailscale conflicts).
+ * Zero default gateway (no Option 3) and zero DNS (no Option 6): never hijacks Wi-Fi/Cellular/PC LAN. */
+#define RWNCM_NET_IPV4_HOST      0xAC144E00u /* 172.20.78.0/30 */
+#define RWNCM_PEER_IPV4_HOST     0xAC144E01u /* 172.20.78.1 (host PC via DHCPv4) */
+#define RWNCM_DEV_IPV4_HOST      0xAC144E02u /* 172.20.78.2 (iOS en1) */
+#define RWNCM_MASK_IPV4_HOST     0xFFFFFFFCu /* 255.255.255.252 (/30) */
+#define RWNCM_BCAST_IPV4_HOST    0xAC144E03u /* 172.20.78.3 */
+#define RWNCM_DHCP_LEASE_SEC     3600u
+#define RWNCM_DHCP_T1_SEC        1800u
+#define RWNCM_DHCP_T2_SEC        3150u
+#define RWNCM_DHCP_PAYLOAD_BYTES 300u
+#define RWNCM_DHCP_FRAME_BYTES   (14u + 20u + 8u + RWNCM_DHCP_PAYLOAD_BYTES)
+#define RWNCM_LL_IPV4_HOST       0xA9FE4E02u /* legacy 169.254.78.2 constant for compatibility */
 
-/* ---- Pure Wave 17 USB CDC-NCM ifnet policy helpers (host-testable, FP_ARITH=0) ---- */
+enum rwncm_dhcp_result {
+	RWNCM_DHCP_NOT_DHCP          = 0,
+	RWNCM_DHCP_CONSUMED_NO_REPLY = 1,
+	RWNCM_DHCP_REPLY_READY       = 2
+};
+
+/* ---- Pure Wave 17/19 USB CDC-NCM ifnet & RFC 2131 DHCPv4 helpers (host-testable, FP_ARITH=0) ---- */
 static inline bool
 rwncm_should_auto_assign_ipv4(bool link_up, bool has_ipv4)
 {
@@ -44,6 +60,332 @@ static inline bool
 rwncm_is_linklocal_ipv4(uint32_t ipv4_host_order)
 {
 	return (ipv4_host_order & 0xFFFF0000u) == 0xA9FE0000u;
+}
+
+static inline bool
+rwncm_is_p2p_subnet_ipv4(uint32_t ipv4_host_order)
+{
+	return (ipv4_host_order & RWNCM_MASK_IPV4_HOST) == RWNCM_NET_IPV4_HOST;
+}
+
+static inline uint16_t
+rwncm_rd_be16(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t
+rwncm_rd_be32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline void
+rwncm_wr_be16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)((v >> 8) & 0xFFu);
+	p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static inline void
+rwncm_wr_be32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)((v >> 24) & 0xFFu);
+	p[1] = (uint8_t)((v >> 16) & 0xFFu);
+	p[2] = (uint8_t)((v >> 8) & 0xFFu);
+	p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static inline uint32_t
+rwncm_cksum_add(uint32_t sum, const uint8_t *buf, size_t len)
+{
+	size_t i = 0u;
+	while (i + 1u < len) {
+		sum += ((uint32_t)buf[i] << 8) | (uint32_t)buf[i + 1u];
+		i += 2u;
+	}
+	if (i < len) {
+		sum += ((uint32_t)buf[i] << 8);
+	}
+	return sum;
+}
+
+static inline uint16_t
+rwncm_cksum_finish(uint32_t sum)
+{
+	while (sum >> 16) {
+		sum = (sum & 0xFFFFu) + (sum >> 16);
+	}
+	return (uint16_t)(~sum & 0xFFFFu);
+}
+
+static inline uint16_t
+rwncm_udp_ipv4_cksum(uint32_t src_ip_host, uint32_t dst_ip_host,
+                     const uint8_t *udp, size_t udp_len)
+{
+	uint32_t sum = 0u;
+	uint16_t res;
+
+	sum += (src_ip_host >> 16) & 0xFFFFu;
+	sum += src_ip_host & 0xFFFFu;
+	sum += (dst_ip_host >> 16) & 0xFFFFu;
+	sum += dst_ip_host & 0xFFFFu;
+	sum += 17u; /* IPPROTO_UDP */
+	sum += (uint32_t)(udp_len & 0xFFFFu);
+	sum = rwncm_cksum_add(sum, udp, udp_len);
+	res = rwncm_cksum_finish(sum);
+	return (res == 0u) ? 0xFFFFu : res;
+}
+
+/* Zero-power, event-driven in-kernel RFC 2131 DHCPv4 responder for en1 (/30 p2p).
+ * Intercepts ONLY Ethernet/IPv4/UDP 68->67 requests on en1:
+ *   - DISCOVER -> OFFER (172.20.78.1/30, lease 3600s, server 172.20.78.2)
+ *   - REQUEST  -> ACK (172.20.78.1/30) or broadcast NAK if stale foreign IP requested
+ *   - INFORM   -> ACK (mask/bcast/server-id only, no lease time)
+ *   - NEVER emits Option 3 (Router/Gateway) or Option 6 (DNS) so PC/iOS internet routes stay untouched.
+ * Non-DHCP traffic returns RWNCM_DHCP_NOT_DHCP in O(1) and flows straight to ifnet_input(). */
+static inline int
+rwncm_dhcp_handle_frame(const uint8_t *frame, size_t frame_len,
+                        const uint8_t server_mac[6], uint16_t ip_id,
+                        uint8_t *reply_out, size_t reply_cap, size_t *reply_len_out)
+{
+	const uint8_t *ip, *udp, *dhcp;
+	uint8_t ver, ihl_words, proto;
+	uint16_t eth_type, ip_total_len, frag_off, src_port, dst_port, udp_len, flags;
+	uint32_t ihl_bytes, dhcp_len, xid, ciaddr, giaddr;
+	uint32_t req_ip = 0u, srv_id = 0u;
+	uint8_t msg_type = 0u, reply_msg = 0u;
+	bool has_req_ip = false, has_srv_id = false;
+	size_t opt_pos, opt_end;
+	bool self_mac = true;
+	uint32_t dst_ip_host, yiaddr_host = 0u, siaddr_host = 0u, ciaddr_reply = 0u;
+	bool send_bcast = false;
+	uint8_t *rip, *rudp, *rdhcp, *op;
+	size_t i;
+
+	if (reply_len_out != NULL) {
+		*reply_len_out = 0u;
+	}
+	if (frame == NULL || server_mac == NULL || frame_len < (14u + 20u + 8u) ||
+	    frame_len > RWNCM_FRAME_MAX) {
+		return RWNCM_DHCP_NOT_DHCP;
+	}
+
+	/* Fast O(1) filter: Ethernet IPv4 (0x0800) + unfragmented UDP 68->67 */
+	eth_type = rwncm_rd_be16(frame + 12u);
+	if (eth_type != 0x0800u) {
+		return RWNCM_DHCP_NOT_DHCP;
+	}
+	ip = frame + 14u;
+	ver = (uint8_t)(ip[0] >> 4);
+	ihl_words = (uint8_t)(ip[0] & 0x0Fu);
+	ihl_bytes = (uint32_t)ihl_words * 4u;
+	proto = ip[9];
+	if (ver != 4u || ihl_words < 5u || proto != 17u) {
+		return RWNCM_DHCP_NOT_DHCP;
+	}
+	frag_off = rwncm_rd_be16(ip + 6u);
+	if ((frag_off & 0x3FFFu) != 0u) {
+		return RWNCM_DHCP_NOT_DHCP;
+	}
+	ip_total_len = rwncm_rd_be16(ip + 2u);
+	if (ip_total_len < ihl_bytes + 8u || (size_t)ip_total_len > frame_len - 14u) {
+		return RWNCM_DHCP_NOT_DHCP;
+	}
+	udp = ip + ihl_bytes;
+	src_port = rwncm_rd_be16(udp + 0u);
+	dst_port = rwncm_rd_be16(udp + 2u);
+	udp_len = rwncm_rd_be16(udp + 4u);
+	if (src_port != 68u || dst_port != 67u) {
+		return RWNCM_DHCP_NOT_DHCP;
+	}
+
+	/* Reject multicast/broadcast or self-looped source MAC */
+	if ((frame[6] & 0x01u) != 0u) {
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+	for (i = 0u; i < 6u; i++) {
+		if (frame[6u + i] != server_mac[i]) {
+			self_mac = false;
+			break;
+		}
+	}
+	if (self_mac) {
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+
+	/* Validate UDP payload holds minimum BOOTP header (236B) + 4B DHCP magic cookie */
+	if (udp_len < 8u + 240u || (uint32_t)ihl_bytes + (uint32_t)udp_len > (uint32_t)ip_total_len) {
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+	dhcp = udp + 8u;
+	dhcp_len = (uint32_t)udp_len - 8u;
+	if (dhcp[0] != 1u || dhcp[1] != 1u || dhcp[2] != 6u) { /* BOOTREQUEST / Ethernet / hlen=6 */
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+	if (rwncm_rd_be32(dhcp + 236u) != 0x63825363u) { /* RFC 2131 magic cookie */
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+
+	xid = rwncm_rd_be32(dhcp + 4u);
+	flags = rwncm_rd_be16(dhcp + 10u);
+	ciaddr = rwncm_rd_be32(dhcp + 12u);
+	giaddr = rwncm_rd_be32(dhcp + 24u);
+
+	/* Bounded RFC 2131 TLV option walk */
+	opt_pos = 240u;
+	opt_end = (size_t)dhcp_len;
+	while (opt_pos < opt_end) {
+		uint8_t code = dhcp[opt_pos++];
+		uint8_t olen;
+		if (code == 0u) {
+			continue; /* PAD */
+		}
+		if (code == 255u) {
+			break; /* END */
+		}
+		if (opt_pos >= opt_end) {
+			return RWNCM_DHCP_CONSUMED_NO_REPLY; /* truncated length byte */
+		}
+		olen = dhcp[opt_pos++];
+		if ((size_t)olen > opt_end - opt_pos) {
+			return RWNCM_DHCP_CONSUMED_NO_REPLY; /* truncated option value */
+		}
+		if (code == 53u && olen == 1u) {
+			msg_type = dhcp[opt_pos];
+		} else if (code == 50u && olen == 4u) {
+			req_ip = rwncm_rd_be32(dhcp + opt_pos);
+			has_req_ip = true;
+		} else if (code == 54u && olen == 4u) {
+			srv_id = rwncm_rd_be32(dhcp + opt_pos);
+			has_srv_id = true;
+		}
+		opt_pos += (size_t)olen;
+	}
+
+	if (msg_type == 1u) { /* DHCPDISCOVER -> DHCPOFFER */
+		reply_msg = 2u;
+		yiaddr_host = RWNCM_PEER_IPV4_HOST;
+		siaddr_host = RWNCM_DEV_IPV4_HOST;
+	} else if (msg_type == 3u) { /* DHCPREQUEST -> DHCPACK or DHCPNAK */
+		uint32_t wanted_ip;
+		if (has_srv_id && srv_id != RWNCM_DEV_IPV4_HOST) {
+			return RWNCM_DHCP_CONSUMED_NO_REPLY;
+		}
+		wanted_ip = has_req_ip ? req_ip : ciaddr;
+		if (wanted_ip == RWNCM_PEER_IPV4_HOST ||
+		    (wanted_ip == 0u && has_srv_id && srv_id == RWNCM_DEV_IPV4_HOST)) {
+			reply_msg = 5u; /* DHCPACK */
+			yiaddr_host = RWNCM_PEER_IPV4_HOST;
+			siaddr_host = RWNCM_DEV_IPV4_HOST;
+			ciaddr_reply = (ciaddr == RWNCM_PEER_IPV4_HOST) ? ciaddr : 0u;
+		} else {
+			reply_msg = 6u; /* DHCPNAK: force immediate DISCOVER on stale foreign lease */
+			yiaddr_host = 0u;
+			siaddr_host = 0u;
+			ciaddr_reply = 0u;
+			send_bcast = true;
+		}
+	} else if (msg_type == 8u) { /* DHCPINFORM -> DHCPACK (no yiaddr, no lease time) */
+		reply_msg = 5u;
+		yiaddr_host = 0u;
+		siaddr_host = RWNCM_DEV_IPV4_HOST;
+		ciaddr_reply = ciaddr;
+	} else {
+		/* DECLINE (4), RELEASE (7), or unknown/missing msg_type */
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+
+	if (reply_out == NULL || reply_cap < RWNCM_DHCP_FRAME_BYTES) {
+		return RWNCM_DHCP_CONSUMED_NO_REPLY;
+	}
+
+	for (i = 0u; i < RWNCM_DHCP_FRAME_BYTES; i++) {
+		reply_out[i] = 0u;
+	}
+
+	/* Destination L2/L3 per RFC 2131 §4.1 */
+	if (send_bcast) {
+		dst_ip_host = 0xFFFFFFFFu;
+	} else if (ciaddr != 0u) {
+		dst_ip_host = ciaddr;
+	} else if ((flags & 0x8000u) != 0u) {
+		send_bcast = true;
+		dst_ip_host = 0xFFFFFFFFu;
+	} else {
+		dst_ip_host = yiaddr_host ? yiaddr_host : 0xFFFFFFFFu;
+		if (dst_ip_host == 0xFFFFFFFFu) {
+			send_bcast = true;
+		}
+	}
+
+	/* Ethernet header (14B) */
+	for (i = 0u; i < 6u; i++) {
+		reply_out[i] = send_bcast ? 0xFFu : frame[6u + i];
+		reply_out[6u + i] = server_mac[i];
+	}
+	rwncm_wr_be16(reply_out + 12u, 0x0800u);
+
+	/* IPv4 header (20B) */
+	rip = reply_out + 14u;
+	rip[0] = 0x45u;
+	rip[1] = 0x00u;
+	rwncm_wr_be16(rip + 2u, (uint16_t)(20u + 8u + RWNCM_DHCP_PAYLOAD_BYTES));
+	rwncm_wr_be16(rip + 4u, ip_id);
+	rwncm_wr_be16(rip + 6u, 0u);
+	rip[8] = 64u;
+	rip[9] = 17u; /* UDP */
+	rwncm_wr_be32(rip + 12u, RWNCM_DEV_IPV4_HOST);
+	rwncm_wr_be32(rip + 16u, dst_ip_host);
+	rwncm_wr_be16(rip + 10u, rwncm_cksum_finish(rwncm_cksum_add(0u, rip, 20u)));
+
+	/* BOOTP / DHCP payload (300B fixed minimum) */
+	rudp = rip + 20u;
+	rdhcp = rudp + 8u;
+	rdhcp[0] = 2u; /* BOOTREPLY */
+	rdhcp[1] = 1u; /* Ethernet */
+	rdhcp[2] = 6u; /* MAC len */
+	rdhcp[3] = 0u; /* hops */
+	rwncm_wr_be32(rdhcp + 4u, xid);
+	rwncm_wr_be16(rdhcp + 8u, 0u);
+	rwncm_wr_be16(rdhcp + 10u, flags);
+	rwncm_wr_be32(rdhcp + 12u, ciaddr_reply);
+	rwncm_wr_be32(rdhcp + 16u, yiaddr_host);
+	rwncm_wr_be32(rdhcp + 20u, siaddr_host);
+	rwncm_wr_be32(rdhcp + 24u, giaddr);
+	for (i = 0u; i < 16u; i++) {
+		rdhcp[28u + i] = dhcp[28u + i]; /* chaddr */
+	}
+	rwncm_wr_be32(rdhcp + 236u, 0x63825363u);
+
+	/* DHCP Options: STRICTLY NO Option 3 (Router) and NO Option 6 (DNS)! */
+	op = rdhcp + 240u;
+	*op++ = 53u; *op++ = 1u; *op++ = reply_msg;
+	*op++ = 54u; *op++ = 4u; rwncm_wr_be32(op, RWNCM_DEV_IPV4_HOST); op += 4u;
+	if (reply_msg != 6u) {
+		if (msg_type != 8u) { /* Omit Lease/T1/T2 on DHCPINFORM per RFC 2131 §4.3.5 */
+			*op++ = 51u; *op++ = 4u; rwncm_wr_be32(op, RWNCM_DHCP_LEASE_SEC); op += 4u;
+			*op++ = 58u; *op++ = 4u; rwncm_wr_be32(op, RWNCM_DHCP_T1_SEC); op += 4u;
+			*op++ = 59u; *op++ = 4u; rwncm_wr_be32(op, RWNCM_DHCP_T2_SEC); op += 4u;
+		}
+		*op++ = 1u;  *op++ = 4u; rwncm_wr_be32(op, RWNCM_MASK_IPV4_HOST); op += 4u;
+		*op++ = 28u; *op++ = 4u; rwncm_wr_be32(op, RWNCM_BCAST_IPV4_HOST); op += 4u;
+	}
+	*op++ = 255u; /* END */
+
+	/* UDP header (8B) + exact RFC 768 checksum */
+	rwncm_wr_be16(rudp + 0u, 67u);
+	rwncm_wr_be16(rudp + 2u, 68u);
+	rwncm_wr_be16(rudp + 4u, (uint16_t)(8u + RWNCM_DHCP_PAYLOAD_BYTES));
+	rwncm_wr_be16(rudp + 6u, 0u);
+	rwncm_wr_be16(rudp + 6u,
+	    rwncm_udp_ipv4_cksum(RWNCM_DEV_IPV4_HOST, dst_ip_host, rudp, 8u + RWNCM_DHCP_PAYLOAD_BYTES));
+
+	if (reply_len_out != NULL) {
+		*reply_len_out = RWNCM_DHCP_FRAME_BYTES;
+	}
+	return RWNCM_DHCP_REPLY_READY;
 }
 static inline bool
 rwncm_should_skip_wait(uint32_t seq_now, uint32_t seq_before, bool link_now, bool link_applied,
@@ -125,10 +467,13 @@ static volatile uint32_t rwncm_speed_bps;
 static int rwncm_wait_chan;
 static uint8_t rwncm_tx_bounce[1536];
 static uint8_t rwncm_rx_bounce[1536];
+static uint8_t rwncm_dhcp_reply[512];
 static volatile uint64_t rwncm_if_tx_ok;
 static volatile uint64_t rwncm_if_tx_drop;
 static volatile uint64_t rwncm_if_rx_ok;
 static volatile uint64_t rwncm_if_rx_drop;
+static volatile uint64_t rwncm_dhcp_rx;
+static volatile uint64_t rwncm_dhcp_tx;
 static volatile uint64_t rwncm_link_transitions;
 static volatile uint32_t rwncm_auto_ip_state; /* 0=none 1=assigned 2=existing 3=err */
 
@@ -196,15 +541,15 @@ rwncm_bring_up_and_configure_ipv4(ifnet_t ifp)
 		bzero(&ifra, sizeof(ifra));
 		strlcpy(ifra.ifra_name, "en1", sizeof(ifra.ifra_name));
 		*((struct sockaddr_in *)(void *)&ifra.ifra_addr) = blank_sin;
-		((struct sockaddr_in *)(void *)&ifra.ifra_addr)->sin_addr.s_addr = htonl(RWNCM_LL_IPV4_HOST);
+		((struct sockaddr_in *)(void *)&ifra.ifra_addr)->sin_addr.s_addr = htonl(RWNCM_DEV_IPV4_HOST);
 		*((struct sockaddr_in *)(void *)&ifra.ifra_mask) = blank_sin;
-		((struct sockaddr_in *)(void *)&ifra.ifra_mask)->sin_addr.s_addr = htonl(RWNCM_LL_MASK_HOST);
+		((struct sockaddr_in *)(void *)&ifra.ifra_mask)->sin_addr.s_addr = htonl(RWNCM_MASK_IPV4_HOST);
 		*((struct sockaddr_in *)(void *)&ifra.ifra_broadaddr) = blank_sin;
-		((struct sockaddr_in *)(void *)&ifra.ifra_broadaddr)->sin_addr.s_addr = htonl(RWNCM_LL_BCAST_HOST);
-		/* Assign /16 RFC 3927 link-local ONLY (zero default gateway; en0/pdp_ip0 untouched). */
+		((struct sockaddr_in *)(void *)&ifra.ifra_broadaddr)->sin_addr.s_addr = htonl(RWNCM_BCAST_IPV4_HOST);
+		/* Assign conflict-free /30 p2p subnet ONLY (zero default gateway; en0/pdp_ip0 untouched). */
 		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
 		__atomic_store_n(&rwncm_auto_ip_state, (err == 0) ? 1u : 3u, __ATOMIC_RELEASE);
-		printf("redwood-usb-ncm: en1 auto-up ipv4=169.254.78.2/16 (err=%d)\n", err);
+		printf("redwood-usb-ncm: en1 auto-up ipv4=172.20.78.2/30 peer=172.20.78.1 (err=%d)\n", err);
 	} else {
 		__atomic_store_n(&rwncm_auto_ip_state, 2u, __ATOMIC_RELEASE);
 	}
@@ -340,6 +685,7 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	bool applied_link = false;
 	uint32_t applied_speed = 0u;
+	uint16_t dhcp_ip_id = 0x7800u;
 
 	for (;;) {
 		ifnet_t ifp = rwncm_ifp;
@@ -383,10 +729,37 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 			bzero(&stats, sizeof(stats));
 			while (batch < RWNCM_RX_BATCH_MAX) {
 				size_t len = qcom_usb_ncm_rx_dequeue(rwncm_rx_bounce, sizeof(rwncm_rx_bounce));
+				size_t dhcp_rlen = 0u;
+				int dhcp_rc;
 				if (len == 0u) {
 					break;
 				}
 				did_work = true;
+				/* Intercept UDP 68->67 DHCPv4 directly in-kernel (zero wakeups, zero ICMP Unreach). */
+				dhcp_rc = rwncm_dhcp_handle_frame(rwncm_rx_bounce, len, rwncm_dev_mac,
+				    ++dhcp_ip_id, rwncm_dhcp_reply, sizeof(rwncm_dhcp_reply), &dhcp_rlen);
+				if (dhcp_rc != RWNCM_DHCP_NOT_DHCP) {
+					(void)__atomic_add_fetch(&rwncm_dhcp_rx, 1u, __ATOMIC_RELAXED);
+					(void)__atomic_add_fetch(&rwncm_if_rx_ok, 1u, __ATOMIC_RELAXED);
+					stats.packets_in++;
+					stats.bytes_in += (uint32_t)len;
+					if (dhcp_rc == RWNCM_DHCP_REPLY_READY && dhcp_rlen > 0u) {
+						int sent;
+						lck_mtx_lock(&rwncm_tx_lock);
+						sent = qcom_usb_ncm_tx_enqueue(rwncm_dhcp_reply, dhcp_rlen);
+						lck_mtx_unlock(&rwncm_tx_lock);
+						if (sent) {
+							(void)__atomic_add_fetch(&rwncm_dhcp_tx, 1u, __ATOMIC_RELAXED);
+							(void)__atomic_add_fetch(&rwncm_if_tx_ok, 1u, __ATOMIC_RELAXED);
+							ifnet_stat_increment_out(ifp, 1, (uint32_t)dhcp_rlen, 0);
+						} else {
+							(void)__atomic_add_fetch(&rwncm_if_tx_drop, 1u, __ATOMIC_RELAXED);
+							ifnet_stat_increment_out(ifp, 0, 0, 1);
+						}
+					}
+					batch++;
+					continue;
+				}
 				mbuf_t m = rwncm_build_rx_mbuf(ifp, rwncm_rx_bounce, len);
 				if (m == NULL) {
 					stats.errors_in++;
@@ -404,8 +777,8 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			if (head != NULL) {
 				ifnet_input(ifp, head, &stats);
-			} else if (stats.errors_in > 0u) {
-				ifnet_stat_increment_in(ifp, 0, 0, stats.errors_in);
+			} else if (stats.packets_in > 0u || stats.errors_in > 0u) {
+				ifnet_stat_increment_in(ifp, stats.packets_in, stats.bytes_in, stats.errors_in);
 			}
 		}
 
@@ -444,7 +817,7 @@ sysctl_nx789j_usb_ncm_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    "reqs=%u stalls=%u last_req=0x%08x notif_tx=%llu notif_st=%u ep11=%u "
 	    "rx_ntb=%llu rx_pkt=%llu rx_bytes=%llu rx_drop=%llu rx_err=%llu "
 	    "tx_ntb=%llu tx_pkt=%llu tx_bytes=%llu tx_drop=%llu tx_err=%llu "
-	    "ip_st=%u link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x",
+	    "ip_st=%u dhcp_rx=%llu dhcp_tx=%llu link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x",
 	    rwncm_ifp != NULL ? "en1" : "none",
 	    st.enabled, st.disable_reason, st.link_up, st.alt_setting, st.speed_bps / 1000000u,
 	    st.ntb_in_max, st.pkt_filter, st.txfifo_depth_words, st.generation,
@@ -461,6 +834,8 @@ sysctl_nx789j_usb_ncm_stats(__unused struct sysctl_oid *oidp, __unused void *arg
 	    (unsigned long long)(st.tx_drops + __atomic_load_n(&rwncm_if_tx_drop, __ATOMIC_RELAXED)),
 	    (unsigned long long)st.tx_errors,
 	    __atomic_load_n(&rwncm_auto_ip_state, __ATOMIC_ACQUIRE),
+	    (unsigned long long)__atomic_load_n(&rwncm_dhcp_rx, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&rwncm_dhcp_tx, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&rwncm_link_transitions, __ATOMIC_RELAXED),
 	    rwncm_dev_mac[0], rwncm_dev_mac[1], rwncm_dev_mac[2],
 	    rwncm_dev_mac[3], rwncm_dev_mac[4], rwncm_dev_mac[5]);

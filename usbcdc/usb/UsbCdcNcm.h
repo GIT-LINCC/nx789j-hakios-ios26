@@ -223,7 +223,7 @@ static inline int usb_ncm_validate_ntb_input_size(uint32_t requested, uint32_t *
     return 1;
 }
 
-/* Begin building an NTB16 packet (NTH16 at 0, datagrams 4B-aligned from 16, NDP16 at tail). */
+/* Begin building an NTB16 packet (NTH16 at 0, payload 4B-aligned per NCM 1.0 §3.3.4, NDP16 at tail). */
 static inline int usb_ncm_ntb16_begin(struct usb_ncm_ntb16_builder *b,
                                       uint8_t *buf, uint32_t max_ntb_bytes,
                                       uint16_t sequence)
@@ -234,8 +234,8 @@ static inline int usb_ncm_ntb16_begin(struct usb_ncm_ntb16_builder *b,
     }
     b->buf = buf;
     b->max_ntb_bytes = max_ntb_bytes;
-    /* Reserve 12B NTH16 + 4B pad so first datagram sits at 16 (aligned to divisor=4). */
-    b->cursor = 16u;
+    /* Reserve 12B NTH16; first datagram starts at offset 14 so IP payload (14+14=28) is 4B-aligned. */
+    b->cursor = USB_NCM_NTH16_LEN;
     b->count = 0u;
     b->sequence = sequence;
     usb_ncm_zero_bytes(buf, 16u);
@@ -257,7 +257,8 @@ static inline int usb_ncm_ntb16_add(struct usb_ncm_ntb16_builder *b,
     if (b->count >= USB_NCM_MAX_DATAGRAMS) {
         return USB_NCM_ERR_NO_SPACE;
     }
-    dg_off = usb_ncm_align4(b->cursor);
+    /* NCM 1.0 §3.3.4: align (dg_off + 14) to wNdpInDivisor=4 with remainder=0 (matches Win11 UsbNcm). */
+    dg_off = usb_ncm_align4(b->cursor + USB_NCM_ETH_MIN_FRAME) - USB_NCM_ETH_MIN_FRAME;
     if (dg_off > b->max_ntb_bytes || frame_len > b->max_ntb_bytes - dg_off) {
         return USB_NCM_ERR_NO_SPACE;
     }
