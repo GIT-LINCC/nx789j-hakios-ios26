@@ -28,6 +28,14 @@
 	<string>com.redwood.xpc-sink</string>
 	<key>MachServices</key>
 	<dict>
+		<key>com.apple.StatusKit.local</key>
+		<true/>
+		<key>com.apple.StatusKit.presence</key>
+		<true/>
+		<key>com.apple.StatusKit.publish</key>
+		<true/>
+		<key>com.apple.StatusKit.subscribe</key>
+		<true/>
 		<key>com.apple.analyticsd</key>
 		<true/>
 		<key>com.apple.backupd</key>

@@ -219,6 +219,21 @@ CLOUDKIT_STORM_DISABLE_LABELS = frozenset({
     "com.apple.transparencyStaticKey",
 })
 
+# Wave 20: Local client MachServices of com.apple.StatusKitAgent that MUST be sunk by
+# com.redwood.xpc-sink (held in pandora_sink, NEVER ImmediateRejectServices!) whenever
+# com.apple.StatusKitAgent is disabled. Without a live MachService endpoint, MobileSMS
+# (IMHandleOffGridStateManager / IMHandleAvailabilityManager -> CKCoreChatController)
+# spins at ~12,700 NSXPCConnection/s on the main thread (123.4% CPU freeze, 2.15 GB RSS
+# leak, launchd 38.4% CPU). APS/IDS push-wake endpoints (.aps / -idswake) are NEVER sunk.
+STATUSKIT_SINK_MACH_SERVICES = (
+    "com.apple.StatusKit.local",
+    "com.apple.StatusKit.presence",
+    "com.apple.StatusKit.publish",
+    "com.apple.StatusKit.subscribe",
+)
+
+PANDORA_SINK_MAX_SERVICES = 64
+
 # Hard non-regression guard: daemons backing App Store, Settings, Camera, Push/Sign-In,
 # Location, Sharing, Spotlight, Telephony, Audio, or system core must NEVER be disabled by v56.
 PROTECTED_CORE_DAEMON_LABELS = PROTECTED_APS_DAEMON_LABELS | frozenset({
@@ -946,6 +961,87 @@ def patch_disable_cloudkit_storm_plist(raw_bytes: bytes) -> tuple[bytes, dict[st
     }
 
 
+def patch_xpc_sink_plist(raw_bytes: bytes, *, sink_statuskit: bool = True) -> tuple[bytes, dict[str, Any]]:
+    """Patch com.redwood.xpc-sink.plist so disabled StatusKitAgent local XPC endpoints are safely held.
+
+    When sink_statuskit=True (default with v56 StatusKitAgent disabled):
+      - Registers the 4 local app StatusKit MachServices (subscribe/publish/presence/local) in
+        MachServices so MobileSMS/Focus/FaceTime get a live Mach port held by pandora_sink
+        (stopping the 12,700/s main-thread invalidation loop while keeping synchronous XPC callers
+        bounded at <=1 s..10 s and keeping StatusKitAgent 100% disabled -> 0 CloudKit 4097 storm).
+      - Strictly keeps all StatusKit services OUT of ImmediateRejectServices (prevents fast
+        reconnect bursts) and NEVER sinks .aps or -idswake endpoints.
+    When sink_statuskit=False (e.g. rollback --cloudkit-storm-mode off/prune-only):
+      - Removes StatusKit MachServices from com.redwood.xpc-sink.plist to guarantee 0 collisions.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.redwood.xpc-sink":
+        raise ValueError("input plist is not com.redwood.xpc-sink")
+
+    patched = copy.deepcopy(orig)
+    ms = dict(patched.get("MachServices") or {})
+    imm = list(patched.get("ImmediateRejectServices") or [])
+    orig_ms_count = len(ms)
+
+    added_sk: list[str] = []
+    removed_sk: list[str] = []
+    removed_sk_imm: list[str] = []
+
+    if sink_statuskit:
+        for svc in STATUSKIT_SINK_MACH_SERVICES:
+            if svc not in ms:
+                added_sk.append(svc)
+            ms[svc] = True
+    else:
+        for svc in STATUSKIT_SINK_MACH_SERVICES:
+            if svc in ms:
+                ms.pop(svc, None)
+                removed_sk.append(svc)
+
+    # StatusKit services must NEVER appear in ImmediateRejectServices (nor any .aps / -idswake in MachServices)
+    sk_set = set(STATUSKIT_SINK_MACH_SERVICES)
+    new_imm: list[str] = []
+    for svc in imm:
+        if svc in sk_set:
+            removed_sk_imm.append(svc)
+        else:
+            new_imm.append(svc)
+
+    for svc in ms:
+        if _is_aps_mach_service(svc) or _is_idswake_mach_service(svc):
+            raise AssertionError(f"forbidden push-wake service in com.redwood.xpc-sink: {svc}")
+    if len(ms) > PANDORA_SINK_MAX_SERVICES:
+        raise AssertionError(f"com.redwood.xpc-sink MachServices ({len(ms)}) exceeds pandora_sink MAX_SERVICES ({PANDORA_SINK_MAX_SERVICES})")
+
+    patched["MachServices"] = ms
+    if "ImmediateRejectServices" in patched or new_imm:
+        patched["ImmediateRejectServices"] = new_imm
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.redwood.xpc-sink"
+    chk_ms = check.get("MachServices") or {}
+    chk_imm = set(check.get("ImmediateRejectServices") or [])
+    if sink_statuskit:
+        for svc in STATUSKIT_SINK_MACH_SERVICES:
+            assert svc in chk_ms, f"missing {svc} in com.redwood.xpc-sink MachServices"
+            assert svc not in chk_imm, f"forbidden {svc} in com.redwood.xpc-sink ImmediateRejectServices"
+    else:
+        for svc in STATUSKIT_SINK_MACH_SERVICES:
+            assert svc not in chk_ms, f"stale {svc} still in com.redwood.xpc-sink MachServices"
+            assert svc not in chk_imm, f"stale {svc} still in com.redwood.xpc-sink ImmediateRejectServices"
+
+    return out, {
+        "label": "com.redwood.xpc-sink",
+        "sink_statuskit": sink_statuskit,
+        "mach_services_orig": orig_ms_count,
+        "mach_services_total": len(chk_ms),
+        "statuskit_added": sorted(added_sk),
+        "statuskit_removed": sorted(removed_sk),
+        "statuskit_removed_from_immediate": sorted(removed_sk_imm),
+    }
+
+
 def patch_searchd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
     """Sanitize com.apple.searchd.plist: preserve foreground Spotlight, strip charging background endpoint."""
     orig = plistlib.loads(raw_bytes)
@@ -1378,6 +1474,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
     keepalive_daemons: list[str] = []
     run_at_load_daemons: list[str] = []
     respawn_risks: list[dict[str, Any]] = []
+    xpc_sink_doc: dict[str, Any] | None = None
     disabled_daemons: list[str] = []
     plist_count = 0
 
@@ -1495,10 +1592,41 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                 "label": label,
                 "reason": "forbidden_heavy_background_daemon_active",
             })
+        elif label == "com.redwood.xpc-sink":
+            xpc_sink_doc = d
+            ms_sink = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            if len(ms_sink) > PANDORA_SINK_MAX_SERVICES:
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "xpc_sink_over_max_services",
+                    "count": len(ms_sink),
+                    "max": PANDORA_SINK_MAX_SERVICES,
+                })
         ms = d.get("MachServices")
         if isinstance(ms, dict):
             for svc in ms.keys():
                 mach_owners.setdefault(svc, []).append(label)
+
+    # Wave 20: Regression guard against MobileSMS StatusKit main-thread invalidation spin.
+    # Whenever com.apple.StatusKitAgent is disabled AND com.redwood.xpc-sink is present,
+    # all 4 local StatusKit MachServices must be held by xpc-sink (and NOT immediate-rejected).
+    if "com.apple.StatusKitAgent" in disabled_daemons and xpc_sink_doc is not None:
+        ms_sink = xpc_sink_doc.get("MachServices") if isinstance(xpc_sink_doc.get("MachServices"), dict) else {}
+        imm_sink = set(xpc_sink_doc.get("ImmediateRejectServices") or [])
+        missing_sk = [s for s in STATUSKIT_SINK_MACH_SERVICES if s not in ms_sink]
+        imm_sk = [s for s in STATUSKIT_SINK_MACH_SERVICES if s in imm_sink]
+        if missing_sk:
+            respawn_risks.append({
+                "label": "com.redwood.xpc-sink",
+                "reason": "statuskit_unsunk_hang_risk",
+                "missing_services": missing_sk,
+            })
+        if imm_sk:
+            respawn_risks.append({
+                "label": "com.redwood.xpc-sink",
+                "reason": "statuskit_immediate_reject_risk",
+                "immediate_services": imm_sk,
+            })
 
     all_overlaps = {svc: owners for svc, owners in mach_owners.items() if len(owners) > 1}
     # Stock iOS plists legitimately share system-app MachServices across boot shells
@@ -1556,6 +1684,7 @@ def apply_to_launch_daemons_dir(
     homed_path = ld_dir / "com.apple.homed.plist"
     dasd_path = ld_dir / "com.apple.dasd.plist"
     searchd_path = ld_dir / "com.apple.searchd.plist"
+    xpc_sink_path = ld_dir / "com.redwood.xpc-sink.plist"
     jetsam_path = ld_dir / "com.apple.jetsamproperties.V53.plist"
     result: dict[str, Any] = {
         "ld_dir": str(ld_dir),
@@ -1605,6 +1734,25 @@ def apply_to_launch_daemons_dir(
                     os.chmod(p, 0o644)
                 cloudkit_disabled[fname] = rep
     result["cloudkit_storm_disabled"] = cloudkit_disabled
+
+    if xpc_sink_path.is_file():
+        sk_plist_path = ld_dir / "com.apple.StatusKitAgent.plist"
+        sk_agent_disabled = "com.apple.StatusKitAgent.plist" in cloudkit_disabled
+        if not sk_agent_disabled and sk_plist_path.is_file():
+            try:
+                sk_agent_disabled = plistlib.loads(sk_plist_path.read_bytes()).get("Disabled") is True
+            except Exception:
+                sk_agent_disabled = False
+        new_sink, sink_rep = patch_xpc_sink_plist(
+            xpc_sink_path.read_bytes(),
+            sink_statuskit=sk_agent_disabled,
+        )
+        if not dry_run:
+            xpc_sink_path.write_bytes(new_sink)
+            os.chmod(xpc_sink_path, 0o644)
+        result["xpc_sink"] = sink_rep
+    else:
+        result["xpc_sink"] = {"skipped": "file_not_found"}
 
     if "com.apple.homed.plist" in cloudkit_disabled:
         result["homed"] = cloudkit_disabled["com.apple.homed.plist"]

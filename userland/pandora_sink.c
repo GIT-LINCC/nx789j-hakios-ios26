@@ -75,13 +75,61 @@ sink_console_log(const char *fmt, ...)
 	}
 }
 
-#define HOLD_NS            (1000ull * 1000 * 1000)
-#define BURST_WINDOW_NS    (500ull * 1000 * 1000)
-#define BURST_LIMIT        8u
-#define BURST_BACKOFF_MIN  (50ull * 1000 * 1000)
-#define BURST_BACKOFF_MID  (200ull * 1000 * 1000)
-#define BURST_BACKOFF_MAX  (500ull * 1000 * 1000)
-#define HOLD_MAX           256
+#define HOLD_NS                 (1000ull * 1000 * 1000)       /* 1 s base hold (sync XPC unblocks in 1 s) */
+#define SLOW_HOLD_RESET_NS      (30000ull * 1000 * 1000)      /* 30 s quiet resets adaptive hold back to 1 s */
+#define SLOW_HOLD_MID_NS        (3000ull * 1000 * 1000)       /* 3 s escalation after >= 3 reconnect hits */
+#define SLOW_HOLD_MAX_NS        (10000ull * 1000 * 1000)      /* 10 s cap after >= 6 hits (0.1 Hz max) */
+#define SLOW_HOLD_MID_HITS      3u
+#define SLOW_HOLD_MAX_HITS      6u
+#define BURST_WINDOW_NS         (500ull * 1000 * 1000)
+#define BURST_LIMIT             8u
+#define BURST_BACKOFF_MIN       (50ull * 1000 * 1000)
+#define BURST_BACKOFF_MID       (200ull * 1000 * 1000)
+#define BURST_BACKOFF_MAX       (500ull * 1000 * 1000)
+#define HOLD_MAX                256
+
+/* PANDORA_SINK_HOLD_PURE_START */
+struct pandora_hold_state {
+	uint64_t win_start_ns;
+	uint64_t last_hit_ns;
+	uint32_t hits;
+};
+
+/*
+ * Adaptive bounded hold duration for non-immediate XPC services (e.g. com.apple.StatusKit.*):
+ *   - Hits 1..2 (or after >= 30 s quiet): 1 s base hold so one-shot synchronous XPC callers
+ *     (e.g. StatusKit synchronousRemoteDaemonWithErrorHandler:) return cleanly in <= 1 s.
+ *   - Hits 3..5: escalates to 3 s; Hits >= 6: caps at 10 s (0.1 Hz steady-state ceiling),
+ *     eliminating main-thread invalidation-reconnect loops (e.g. MobileSMS CKCoreChatController)
+ *     without deadlocking synchronous callers or spawning StatusKitAgent/CloudKit.
+ */
+static inline uint64_t
+pandora_sink_next_hold_ns(struct pandora_hold_state *st, uint64_t now_ns)
+{
+	if (!st) {
+		return HOLD_NS;
+	}
+	if (st->last_hit_ns == 0 || now_ns < st->last_hit_ns ||
+	    (now_ns - st->last_hit_ns) >= SLOW_HOLD_RESET_NS) {
+		st->win_start_ns = now_ns;
+		st->last_hit_ns = now_ns;
+		st->hits = 1u;
+		return HOLD_NS;
+	}
+	st->last_hit_ns = now_ns;
+	if (st->hits < UINT32_MAX) {
+		st->hits++;
+	}
+	if (st->hits >= SLOW_HOLD_MAX_HITS) {
+		return SLOW_HOLD_MAX_NS;
+	}
+	if (st->hits >= SLOW_HOLD_MID_HITS) {
+		return SLOW_HOLD_MID_NS;
+	}
+	return HOLD_NS;
+}
+/* PANDORA_SINK_HOLD_PURE_END */
+
 static mach_msg_header_t *held[HOLD_MAX];
 static uint64_t held_until[HOLD_MAX];
 static unsigned held_head, held_count;
@@ -270,12 +318,14 @@ main(int argc, char **argv)
 	bool immediate[MAX_SERVICES];
 	uint64_t burst_win_start[MAX_SERVICES];
 	uint32_t burst_count[MAX_SERVICES];
+	struct pandora_hold_state hold_state[MAX_SERVICES];
 	unsigned count = 0;
 	unsigned imm_count = 0;
 
 	memset(immediate, 0, sizeof(immediate));
 	memset(burst_win_start, 0, sizeof(burst_win_start));
 	memset(burst_count, 0, sizeof(burst_count));
+	memset(hold_state, 0, sizeof(hold_state));
 
 	CFDictionaryRef plist = load_plist_at(plist_path);
 	CFDictionaryRef j = plist ? find_job(plist, label, path) : NULL;
@@ -383,6 +433,7 @@ main(int argc, char **argv)
 		const bool is_imm = (svc_idx >= 0) && immediate[svc_idx];
 		const uint64_t msg_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 		uint64_t imm_backoff_ns = 0;
+		uint64_t slow_hold_ns = HOLD_NS;
 		if (!mig && is_imm) {
 			if (burst_win_start[svc_idx] == 0 || msg_now - burst_win_start[svc_idx] >= BURST_WINDOW_NS) {
 				burst_win_start[svc_idx] = msg_now;
@@ -397,10 +448,13 @@ main(int argc, char **argv)
 					imm_backoff_ns = BURST_BACKOFF_MIN;
 				}
 			}
+		} else if (!mig && svc_idx >= 0) {
+			slow_hold_ns = pandora_sink_next_hold_ns(&hold_state[svc_idx], msg_now);
 		}
 		if (logged < 64) {
 			const char *action = (mig && reply) ? "MIG error reply" :
-			    (is_imm ? (imm_backoff_ns ? "burst-throttled" : "dropped immediately") : "dropped after 1 s");
+			    (is_imm ? (imm_backoff_ns ? "burst-throttled" : "dropped immediately") :
+			    (slow_hold_ns > HOLD_NS ? "dropped after adaptive hold" : "dropped after 1 s"));
 			logged++;
 			os_log_error(sink_log, "pandora-sink %{public}s: message %d on %{public}s, %{public}s",
 			    job, in.head.msgh_id, service, action);
@@ -415,7 +469,7 @@ main(int argc, char **argv)
 			} else if (is_imm) {
 				hold_for(&in.head, msg_now, imm_backoff_ns);
 			} else {
-				hold_for(&in.head, msg_now, HOLD_NS);
+				hold_for(&in.head, msg_now, slow_hold_ns);
 			}
 			continue;
 		}

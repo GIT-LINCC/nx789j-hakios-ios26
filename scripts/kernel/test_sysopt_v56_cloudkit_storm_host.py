@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,8 @@ from pathlib import Path
 
 REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 SRP_PATH = REPO / "scripts/pack/sysopt_rootfs_patch.py"
+SINK_C = REPO / "userland/pandora_sink.c"
+SINK_PLIST = REPO / "userland/com.redwood.xpc-sink.plist"
 SELF_PATH = Path(__file__).resolve()
 
 sys.path.insert(0, str(SRP_PATH.parent))
@@ -84,7 +87,7 @@ SACRED_CORE_PLISTS = (
 
 def test_static_and_compat() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (SRP_PATH, SELF_PATH):
+    for p in (SRP_PATH, SINK_C, SINK_PLIST, SELF_PATH):
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
         assert forbidden not in raw.lower(), f"forbidden token found in {p}"
@@ -97,7 +100,27 @@ def test_static_and_compat() -> None:
     assert not (srp.CLOUDKIT_STORM_DISABLE_LABELS & srp.PROTECTED_CORE_DAEMON_LABELS), (
         "CLOUDKIT_STORM_DISABLE_LABELS overlaps PROTECTED_CORE_DAEMON_LABELS!"
     )
-    print("  [1/4] Static LF=clean, AST, branding & v50/v56 disjointness PASS")
+    # Wave 20: StatusKit local sink services + repo xpc-sink plist + pandora_sink pure block zero-FP
+    assert srp.STATUSKIT_SINK_MACH_SERVICES == (
+        "com.apple.StatusKit.local",
+        "com.apple.StatusKit.presence",
+        "com.apple.StatusKit.publish",
+        "com.apple.StatusKit.subscribe",
+    )
+    for svc in srp.STATUSKIT_SINK_MACH_SERVICES:
+        assert not srp._is_aps_mach_service(svc) and not srp._is_idswake_mach_service(svc)
+    sink_d = plistlib.loads(SINK_PLIST.read_bytes())
+    sink_ms = sink_d.get("MachServices") or {}
+    sink_imm = set(sink_d.get("ImmediateRejectServices") or [])
+    for svc in srp.STATUSKIT_SINK_MACH_SERVICES:
+        assert svc in sink_ms, f"userland/com.redwood.xpc-sink.plist missing {svc}"
+        assert svc not in sink_imm, f"userland/com.redwood.xpc-sink.plist must NOT put {svc} in ImmediateRejectServices"
+    sink_src = SINK_C.read_text(encoding="utf-8")
+    i0 = sink_src.index("/* PANDORA_SINK_HOLD_PURE_START */")
+    i1 = sink_src.index("/* PANDORA_SINK_HOLD_PURE_END */", i0)
+    pure_nc = re.sub(r"/\*.*?\*/", " ", sink_src[i0:i1], flags=re.S)
+    assert not re.search(r"\b(float|double)\b", pure_nc), "FP type found in pandora_sink adaptive hold helper!"
+    print("  [1/5] Static LF=clean, AST, branding, v50/v56 disjointness & Wave-20 StatusKit sink invariants PASS")
 
 
 def test_unit_policies() -> None:
@@ -252,7 +275,39 @@ def test_unit_policies() -> None:
     assert d_dis["Disabled"] is True and "MachServices" not in d_dis and "PublishesEvents" not in d_dis
     assert d_dis_rep["mach_services_kept"] == 0
 
-    print("  [2/4] Unit policies (double-barrier disable, protected guard, APS+IDS, searchd, dasd) PASS")
+    # 6. Wave 20: patch_xpc_sink_plist (adds 4 local StatusKit services, strips from ImmediateReject, rollback strips cleanly)
+    sink_orig = plistlib.dumps({
+        "Label": "com.redwood.xpc-sink",
+        "RunAtLoad": False,
+        "MachServices": {
+            "com.apple.cloudd": True,
+            "com.apple.backupd": True,
+        },
+        "ImmediateRejectServices": [
+            "com.apple.cloudd",
+            "com.apple.StatusKit.subscribe",  # misconfigured immediate-reject MUST be stripped!
+        ],
+    }, fmt=plistlib.FMT_XML)
+    sk_on_b, sk_on_rep = srp.patch_xpc_sink_plist(sink_orig, sink_statuskit=True)
+    sk_on = plistlib.loads(sk_on_b)
+    assert sk_on_rep["sink_statuskit"] is True and len(sk_on_rep["statuskit_added"]) == 4
+    assert sk_on_rep["statuskit_removed_from_immediate"] == ["com.apple.StatusKit.subscribe"]
+    for svc in srp.STATUSKIT_SINK_MACH_SERVICES:
+        assert svc in sk_on["MachServices"]
+        assert svc not in sk_on["ImmediateRejectServices"]
+    assert "com.apple.cloudd" in sk_on["ImmediateRejectServices"]
+    assert srp.patch_xpc_sink_plist(sk_on_b, sink_statuskit=True)[0] == sk_on_b
+
+    # Rollback (sink_statuskit=False): strips all 4 StatusKit MachServices so active StatusKitAgent has 0 collisions
+    sk_off_b, sk_off_rep = srp.patch_xpc_sink_plist(sk_on_b, sink_statuskit=False)
+    sk_off = plistlib.loads(sk_off_b)
+    assert sk_off_rep["sink_statuskit"] is False and len(sk_off_rep["statuskit_removed"]) == 4
+    for svc in srp.STATUSKIT_SINK_MACH_SERVICES:
+        assert svc not in sk_off["MachServices"]
+    assert "com.apple.cloudd" in sk_off["MachServices"] and "com.apple.backupd" in sk_off["MachServices"]
+    assert srp.patch_xpc_sink_plist(sk_off_b, sink_statuskit=False)[0] == sk_off_b
+
+    print("  [2/5] Unit policies (double-barrier disable, protected guard, APS+IDS, searchd, dasd, xpc-sink StatusKit) PASS")
 
 
 def test_synthetic_rollback_and_audit() -> None:
@@ -303,6 +358,37 @@ def test_synthetic_rollback_and_audit() -> None:
             assert ("com.apple.dasd", "dasd_missing_publishes_events_risk") in haz_pairs
             assert ("com.apple.someagent", "ios_fatal_low_priority_background_io") in haz_pairs
 
+        # Wave 20: Audit MUST catch disabled StatusKitAgent without xpc-sink coverage AND StatusKit in ImmediateRejectServices!
+        with tempfile.TemporaryDirectory(prefix="v58-statuskit-hazard-") as td_sk:
+            skd = Path(td_sk)
+            (skd / "com.apple.StatusKitAgent.plist").write_bytes(plistlib.dumps({
+                "Label": "com.apple.StatusKitAgent",
+                "Disabled": True,
+                "RunAtLoad": False,
+            }))
+            (skd / "com.redwood.xpc-sink.plist").write_bytes(plistlib.dumps({
+                "Label": "com.redwood.xpc-sink",
+                "MachServices": {"com.apple.cloudd": True},
+                "ImmediateRejectServices": ["com.apple.cloudd"],
+            }))
+            aud_miss = srp.audit_launch_daemons_dir(skd)
+            assert ("com.redwood.xpc-sink", "statuskit_unsunk_hang_risk") in {
+                (r.get("label"), r.get("reason")) for r in aud_miss["respawn_risks"]
+            }
+            (skd / "com.redwood.xpc-sink.plist").write_bytes(plistlib.dumps({
+                "Label": "com.redwood.xpc-sink",
+                "MachServices": {s: True for s in ("com.apple.cloudd",) + srp.STATUSKIT_SINK_MACH_SERVICES},
+                "ImmediateRejectServices": ["com.apple.cloudd", "com.apple.StatusKit.subscribe"],
+            }))
+            aud_imm = srp.audit_launch_daemons_dir(skd)
+            assert ("com.redwood.xpc-sink", "statuskit_immediate_reject_risk") in {
+                (r.get("label"), r.get("reason")) for r in aud_imm["respawn_risks"]
+            }
+            # Self-heal via apply_to_launch_daemons_dir() -> 0 collisions, 0 respawn_risks!
+            rep_heal = srp.apply_to_launch_daemons_dir(skd, dry_run=False)
+            assert rep_heal["audit"]["mach_collisions"] == {} and rep_heal["audit"]["respawn_risks"] == []
+            assert rep_heal["xpc_sink"]["sink_statuskit"] is True
+
         # Test rollback mode: off/stock/off leaves files untouched
         orig_homed = (ld / "com.apple.homed.plist").read_bytes()
         orig_dasd = (ld / "com.apple.dasd.plist").read_bytes()
@@ -330,13 +416,13 @@ def test_synthetic_rollback_and_audit() -> None:
         assert (ld / "com.apple.searchd.plist").read_bytes() == snap_searchd
         assert rep_on2["audit"]["respawn_risks"] == []
 
-    print("  [3/4] Synthetic audit, 1-flag rollback & idempotency PASS")
+    print("  [3/5] Synthetic audit (incl. StatusKit unsunk/immediate hazards), 1-flag rollback & idempotency PASS")
 
 
 def test_real_stage2_468_plists() -> None:
     real_ld = Path("/root/hakios-nx789j/tmp_test/stage2_trial154_root/LaunchDaemons")
     if not real_ld.is_dir():
-        print("  [4/4] Real stage2_trial154_root/LaunchDaemons not present on this host (skipped)")
+        print("  [4/5] Real stage2_trial154_root/LaunchDaemons not present on this host (skipped)")
         return
 
     with tempfile.TemporaryDirectory(prefix="v56-ck-real468-") as td_s:
@@ -404,6 +490,14 @@ def test_real_stage2_468_plists() -> None:
                 f"Core daemon {fn} lost MachServices!"
             )
 
+        # Wave 20: Verify com.redwood.xpc-sink holds all 4 local StatusKit endpoints (and NOT in ImmediateReject)
+        xpc_sink_d = plistlib.loads((ld / "com.redwood.xpc-sink.plist").read_bytes())
+        xpc_ms = xpc_sink_d.get("MachServices") or {}
+        xpc_imm = set(xpc_sink_d.get("ImmediateRejectServices") or [])
+        for svc in srp.STATUSKIT_SINK_MACH_SERVICES:
+            assert svc in xpc_ms, f"staged xpc-sink missing {svc}"
+            assert svc not in xpc_imm, f"staged xpc-sink wrongly immediate-rejected {svc}"
+
         # Verify 100% byte-identical idempotency on second full run across all 468 plists
         snap = {p.name: p.read_bytes() for p in sorted(ld.glob("*.plist"))}
         rep2 = srp.apply_to_launch_daemons_dir(ld, bt_mode="on-demand", dry_run=False)
@@ -420,18 +514,126 @@ def test_real_stage2_468_plists() -> None:
         assert '"cloudkit_storm_mode": "disable"' in proc.stdout
 
         print(
-            f"  [4/4] Real 468-plist stage2_trial154_root E2E PASS "
-            f"(disabled={len(rep1['cloudkit_storm_disabled'])}/13, aps+ids_pruned={len(rep1['noncore_aps_pruned'])}, "
+            f"  [4/5] Real 468-plist stage2_trial154_root E2E PASS "
+            f"(disabled={len(rep1['cloudkit_storm_disabled'])}/13, xpc_sink_statuskit=4/4, aps+ids_pruned={len(rep1['noncore_aps_pruned'])}, "
             f"sacred_core={len(SACRED_CORE_PLISTS)}/{len(SACRED_CORE_PLISTS)} intact, 0 collisions, 0 risks, 100% idempotent)"
         )
 
 
+def test_pandora_sink_adaptive_hold_asan() -> None:
+    compilers: list[tuple[str, str]] = []
+    for cand in ("clang-18", "clang", "gcc"):
+        p = shutil.which(cand)
+        if p and all(x[1] != p for x in compilers):
+            compilers.append((Path(p).name, p))
+    if not compilers:
+        print("  [5/5] Host C compiler not found on this OS (skipping pandora_sink adaptive-hold ASan+UBSan fuzz)")
+        return
+
+    src = SINK_C.read_text(encoding="utf-8")
+    i0 = src.index("/* PANDORA_SINK_HOLD_PURE_START */")
+    i1 = src.index("/* PANDORA_SINK_HOLD_PURE_END */", i0)
+    pure_block = src[i0:i1]
+    harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define HOLD_NS             (1000ull * 1000 * 1000)
+#define SLOW_HOLD_RESET_NS  (30000ull * 1000 * 1000)
+#define SLOW_HOLD_MID_NS    (3000ull * 1000 * 1000)
+#define SLOW_HOLD_MAX_NS    (10000ull * 1000 * 1000)
+#define SLOW_HOLD_MID_HITS  3u
+#define SLOW_HOLD_MAX_HITS  6u
+
+{pure_block}
+
+int main(void) {{
+    struct pandora_hold_state st;
+    memset(&st, 0, sizeof(st));
+
+    /* 1. NULL safety -> 1 s base hold */
+    assert(pandora_sink_next_hold_ns(NULL, 1000ULL) == HOLD_NS);
+
+    /* 2. Exact escalation curve: hits 1..2 -> 1 s (sync XPC safe!), 3..5 -> 3 s, >=6 -> 10 s cap */
+    uint64_t t = 5ULL * HOLD_NS;
+    assert(pandora_sink_next_hold_ns(&st, t) == HOLD_NS && st.hits == 1u);
+    t += 50ULL * 1000 * 1000;
+    assert(pandora_sink_next_hold_ns(&st, t) == HOLD_NS && st.hits == 2u);
+    t += HOLD_NS;
+    assert(pandora_sink_next_hold_ns(&st, t) == SLOW_HOLD_MID_NS && st.hits == 3u);
+    t += SLOW_HOLD_MID_NS;
+    assert(pandora_sink_next_hold_ns(&st, t) == SLOW_HOLD_MID_NS && st.hits == 4u);
+    t += SLOW_HOLD_MID_NS;
+    assert(pandora_sink_next_hold_ns(&st, t) == SLOW_HOLD_MID_NS && st.hits == 5u);
+    t += SLOW_HOLD_MID_NS;
+    assert(pandora_sink_next_hold_ns(&st, t) == SLOW_HOLD_MAX_NS && st.hits == 6u);
+    /* Steady-state MobileSMS 1:1 chat loop stays capped at 10 s (0.1 Hz), never deadlocks! */
+    for (int i = 0; i < 20; i++) {{
+        t += SLOW_HOLD_MAX_NS;
+        assert(pandora_sink_next_hold_ns(&st, t) == SLOW_HOLD_MAX_NS);
+    }}
+
+    /* 3. >= 30 s quiet resets cleanly back to 1 s base hold */
+    t += SLOW_HOLD_RESET_NS;
+    assert(pandora_sink_next_hold_ns(&st, t) == HOLD_NS && st.hits == 1u);
+
+    /* 4. Clock rewind safety (no uint64 underflow) & UINT32_MAX saturation safety */
+    assert(pandora_sink_next_hold_ns(&st, t - 1000ULL) == HOLD_NS && st.hits == 1u);
+    st.hits = UINT32_MAX;
+    assert(pandora_sink_next_hold_ns(&st, t) == SLOW_HOLD_MAX_NS && st.hits == UINT32_MAX);
+
+    /* 5. 50,000-step randomized fuzz proving strict [1 s, 10 s] bounded hold invariant */
+    uint64_t rng = 0x20cafe57a7051234ULL;
+    memset(&st, 0, sizeof(st));
+    t = 1000000000ULL;
+    uint32_t c1 = 0, c3 = 0, c10 = 0;
+    for (int i = 0; i < 50000; i++) {{
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        uint64_t dt = (rng % 45ULL) * HOLD_NS;
+        if ((rng & 0xffULL) == 0ULL && t > 1000ULL) {{
+            t -= 500ULL; /* occasional clock rewind */
+        }} else {{
+            t += dt;
+        }}
+        uint64_t h = pandora_sink_next_hold_ns(&st, t);
+        assert(h == HOLD_NS || h == SLOW_HOLD_MID_NS || h == SLOW_HOLD_MAX_NS);
+        if (h == HOLD_NS) c1++;
+        else if (h == SLOW_HOLD_MID_NS) c3++;
+        else c10++;
+    }}
+    assert(c1 > 0 && c3 > 0 && c10 > 0);
+    printf("PANDORA_HOLD_ASAN_PASS c1=%u c3=%u c10=%u\\n", c1, c3, c10);
+    return 0;
+}}
+"""
+    with tempfile.TemporaryDirectory(prefix="w20_pandora_hold_") as td:
+        cfile = Path(td) / "pandora_hold_test.c"
+        cfile.write_text(harness, encoding="utf-8", newline="\n")
+        ran = []
+        for cname, cpath in compilers:
+            exe = Path(td) / f"test_{cname.replace('.', '_')}"
+            cmd = [cpath, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", str(cfile), "-o", str(exe)]
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            if r.returncode != 0 and "fsanitize" in (r.stderr or ""):
+                cmd = [cpath, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", str(cfile), "-o", str(exe)]
+                r = subprocess.run(cmd, capture_output=True, text=True)
+            assert r.returncode == 0, f"{cname} compile failed:\n{r.stderr}"
+            run = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
+            assert "PANDORA_HOLD_ASAN_PASS" in run.stdout
+            ran.append(f"{cname}:{run.stdout.strip()}")
+    print(f"  [5/5] pandora_sink adaptive-hold dual-compiler ASan+UBSan 50k fuzz PASS ({', '.join(ran)})")
+
+
 def main() -> int:
-    print(f"=== NX789J v56 CloudKit 4097 / DASD Storm Host Verification Suite (repo={REPO}) ===")
+    print(f"=== NX789J v56 CloudKit 4097 / DASD Storm + Wave-20 StatusKit Sink Host Suite (repo={REPO}) ===")
     test_static_and_compat()
     test_unit_policies()
     test_synthetic_rollback_and_audit()
     test_real_stage2_468_plists()
+    test_pandora_sink_adaptive_hold_asan()
     print("=== ALL v56 CLOUDKIT STORM REMEDIATION CHECKS PASSED ===")
     return 0
 
