@@ -4975,18 +4975,26 @@ mpss_m1_dhms_find_space(const struct mpss_m1_dhms *d, uint32_t sz, uint32_t alig
 {
 	uint64_t end;
 
-	if (d->arena_pa == 0ULL || d->arena_sz == 0ULL || sz == 0U || (uint64_t)sz > d->arena_sz) {
+	if (d == NULL || pa_out == NULL || d->arena_pa == 0ULL || d->arena_sz == 0ULL ||
+	    sz == 0U || (uint64_t)sz > d->arena_sz || d->arena_pa > UINT64_MAX - d->arena_sz) {
 		return false;
 	}
 	end = d->arena_pa + d->arena_sz;
 
 	for (unsigned pass = 0U; pass < 2U; pass++) {
 		uint64_t a = (pass == 0U) ? (uint64_t)align : (uint64_t)PAGE_SIZE;
-		uint64_t cand = (d->arena_pa + a - 1ULL) & ~(a - 1ULL);
+		uint64_t cand;
 
+		if (a == 0ULL || (a & (a - 1ULL)) != 0ULL) {
+			a = (uint64_t)PAGE_SIZE;
+		}
 		if (pass == 1U && align == PAGE_SIZE) {
 			break;
 		}
+		if (d->arena_pa > UINT64_MAX - (a - 1ULL)) {
+			continue;
+		}
+		cand = (d->arena_pa + a - 1ULL) & ~(a - 1ULL);
 		for (unsigned iter = 0U; iter <= MPSS_M1_DHMS_MAX_SLABS; iter++) {
 			bool hit = false;
 			uint64_t next_cand = cand;
@@ -5000,7 +5008,14 @@ mpss_m1_dhms_find_space(const struct mpss_m1_dhms *d, uint32_t sz, uint32_t alig
 					continue;
 				}
 				if (m1_ranges_overlap(cand, (uint64_t)sz, s->pa, (uint64_t)s->size)) {
-					uint64_t after = (s->pa + (uint64_t)s->size + a - 1ULL) & ~(a - 1ULL);
+					if (s->pa > UINT64_MAX - (uint64_t)s->size) {
+						return false;
+					}
+					uint64_t slab_end = s->pa + (uint64_t)s->size;
+					if (slab_end > UINT64_MAX - (a - 1ULL)) {
+						return false;
+					}
+					uint64_t after = (slab_end + a - 1ULL) & ~(a - 1ULL);
 					if (after <= cand) {
 						return false;
 					}
@@ -5030,6 +5045,9 @@ mpss_m1_dhms_handle_req(struct mpss_m1_dhms *d, uint32_t src_node, uint32_t src_
 	uint16_t vl = 0U;
 	char lbuf[160];
 
+	if (d == NULL) {
+		return;
+	}
 	if (msg_id == QMI_DHMS_QUERY_SIZE) {
 		uint32_t cid = 0U;
 		const struct mpss_m1_dhms_client_cfg *cfg;
@@ -6083,6 +6101,9 @@ mpss_m1_ssreq_handle_req(struct mpss_m1_ssreq *s, uint32_t src_node, uint32_t sr
 	char hexbuf[52];
 	char lbuf[256];
 
+	if (s == NULL) {
+		return;
+	}
 	s->rx_cnt++;
 	if (m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) && vl >= 4U) {
 		memcpy(&ss_cid, v, 4U);
@@ -6202,8 +6223,12 @@ mpss_m1_servreg_handle_rx(struct mpss_m1_servreg *sr, uint32_t src_node, uint32_
 	uint16_t vl = 0U;
 	char lbuf[160];
 
+	if (sr == NULL) {
+		return;
+	}
 	if (flags == QMI_FLAG_RESP && msg_id == QMI_SERVREG_REGISTER_REQ) {
-		uint16_t res = 0U, err = 0U;
+		/* Fail-closed: require an explicit QMI result TLV (0x02, >=4B) with res==0 before marking registered */
+		uint16_t res = 1U, err = 2U;
 		if (m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) && vl >= 4U) {
 			res = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
 			err = (uint16_t)v[2] | ((uint16_t)v[3] << 8);
@@ -6296,12 +6321,19 @@ mpss_m1_dms_parse_op_mode(const uint8_t *tlvs, uint32_t tlv_len, struct mpss_m1_
 	const uint8_t *v = NULL;
 	uint16_t vl = 0U;
 
+	if (out == NULL) {
+		return false;
+	}
 	memset(out, 0, sizeof(*out));
 	out->op_mode = -1;
-	if (m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) && vl >= 4U) {
-		out->qmi_res = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
-		out->qmi_err = (uint16_t)v[2] | ((uint16_t)v[3] << 8);
+	/* Fail-closed: QMI RESP must carry a valid 4-byte result TLV (0x02) with qmi_res==0 */
+	if (!m1_tlv_find(tlvs, tlv_len, 0x02U, &v, &vl) || vl < 4U) {
+		out->qmi_res = 1U;
+		out->qmi_err = 2U;
+		return false;
 	}
+	out->qmi_res = (uint16_t)v[0] | ((uint16_t)v[1] << 8);
+	out->qmi_err = (uint16_t)v[2] | ((uint16_t)v[3] << 8);
 	if (out->qmi_res != 0U) {
 		return false;
 	}

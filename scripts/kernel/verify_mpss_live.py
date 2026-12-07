@@ -949,6 +949,15 @@ def _is_transient_com7_error(msg: str) -> bool:
     )
 
 
+class Com7TransportError(RuntimeError):
+    """Structured read-only COM7 transport error carrying retry telemetry (zero bare tracebacks)."""
+
+    def __init__(self, message: str, error_code: str, transport: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.transport = transport
+
+
 def _run_readonly_com7_sysctl(
     hot_py: Path,
     port: str,
@@ -957,14 +966,30 @@ def _run_readonly_com7_sysctl(
     runner=subprocess.run,
     retries: int = 1,
     sleeper=time.sleep,
+    stats: dict[str, int] | None = None,
 ) -> str:
     """Invoke `hot.py --port PORT sysctl NAME` with strictly NO value argument (100% read-only, UTF-8 safe)."""
     safe_port = _validate_com7_port(port)
     safe_name = _validate_readonly_sysctl_name(sysctl_name)
-    max_attempts = max(1, min(4, int(retries) + 1))
+    if not (0 <= int(retries) <= 3):
+        raise Com7TransportError(
+            f"--com7-retries must be in 0..3 (got {retries})",
+            error_code="COM7_INVALID_RETRIES",
+            transport={
+                "port": safe_port,
+                "retries_configured": int(retries),
+                "retries_used": 0,
+                "attempts": 0,
+                "transient_errors": 0,
+            },
+        )
+    max_attempts = int(retries) + 1
     argv = [sys.executable, str(hot_py), "--port", safe_port, "sysctl", safe_name]
     last_err = ""
+    last_transient = False
     for attempt in range(max_attempts):
+        if stats is not None:
+            stats["attempts"] = stats.get("attempts", 0) + 1
         try:
             proc = runner(
                 argv,
@@ -983,11 +1008,27 @@ def _run_readonly_com7_sysctl(
             last_err = f"COM7 readonly sysctl {safe_name} timed out after {timeout_s}s: {exc}"
         except OSError as exc:
             last_err = f"COM7 readonly sysctl {safe_name} OS error: {exc}"
-        if attempt + 1 < max_attempts and _is_transient_com7_error(last_err):
+        last_transient = _is_transient_com7_error(last_err)
+        if last_transient and stats is not None:
+            stats["transient_errors"] = stats.get("transient_errors", 0) + 1
+        if attempt + 1 < max_attempts and last_transient:
+            if stats is not None:
+                stats["retries_used"] = stats.get("retries_used", 0) + 1
             sleeper(0.25)
             continue
         break
-    raise RuntimeError(last_err)
+    transport = {
+        "port": safe_port,
+        "retries_configured": int(retries),
+        "retries_used": stats.get("retries_used", 0) if stats is not None else 0,
+        "attempts": stats.get("attempts", 1) if stats is not None else 1,
+        "transient_errors": stats.get("transient_errors", 1 if last_transient else 0) if stats is not None else (1 if last_transient else 0),
+    }
+    raise Com7TransportError(
+        last_err,
+        error_code="COM7_TRANSIENT_EXHAUSTED" if last_transient else "COM7_NON_TRANSIENT_ERROR",
+        transport=transport,
+    )
 
 
 def run_com7_live(
@@ -1001,12 +1042,34 @@ def run_com7_live(
 ) -> dict[str, Any]:
     """Read-only live capture over COM7 via hot.py `sysctl` (zero writes ever)."""
     safe_port = _validate_com7_port(port)
+    if not (0 <= int(retries) <= 3):
+        raise Com7TransportError(
+            f"--com7-retries must be in 0..3 (got {retries})",
+            error_code="COM7_INVALID_RETRIES",
+            transport={
+                "port": safe_port,
+                "retries_configured": int(retries),
+                "retries_used": 0,
+                "attempts": 0,
+                "transient_errors": 0,
+            },
+        )
     hot_py = _find_hot_py(hot_py_arg)
-    m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
-    m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
-    efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
+    stats: dict[str, int] = {"attempts": 0, "retries_used": 0, "transient_errors": 0}
+    m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
+    m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
+    efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
     efs_rc = parse_verify_efs(efs_out)
-    return verify_mpss_snapshot(m1_out, m2_out, efs_rc, expect_profile=expect_profile)
+    res = verify_mpss_snapshot(m1_out, m2_out, efs_rc, expect_profile=expect_profile)
+    res["com7_retries_used"] = stats["retries_used"]
+    res["com7_transport"] = {
+        "port": safe_port,
+        "retries_configured": int(retries),
+        "retries_used": stats["retries_used"],
+        "attempts": stats["attempts"],
+        "transient_errors": stats["transient_errors"],
+    }
+    return res
 
 
 def run_com7_series(
@@ -1023,16 +1086,29 @@ def run_com7_series(
 ) -> dict[str, Any]:
     """Read-only multi-sample soak capture over COM7 via whitelisted hot.py `sysctl`."""
     safe_port = _validate_com7_port(port)
+    if not (0 <= int(retries) <= 3):
+        raise Com7TransportError(
+            f"--com7-retries must be in 0..3 (got {retries})",
+            error_code="COM7_INVALID_RETRIES",
+            transport={
+                "port": safe_port,
+                "retries_configured": int(retries),
+                "retries_used": 0,
+                "attempts": 0,
+                "transient_errors": 0,
+            },
+        )
     if not (2 <= count <= 120):
         raise ValueError(f"--com7-series count must be in 2..120 (got {count})")
     if not (50 <= interval_ms <= 60000):
         raise ValueError(f"--interval-ms must be in 50..60000 (got {interval_ms})")
     hot_py = _find_hot_py(hot_py_arg)
+    stats: dict[str, int] = {"attempts": 0, "retries_used": 0, "transient_errors": 0}
     samples: list[dict[str, Any]] = []
     for idx in range(count):
-        m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
-        m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
-        efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
+        m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
+        m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
+        efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper, stats=stats)
         samples.append({
             "m1": m1_out,
             "m2": m2_out,
@@ -1041,7 +1117,16 @@ def run_com7_series(
         })
         if idx + 1 < count:
             sleeper(interval_ms / 1000.0)
-    return verify_mpss_series(samples, series_profile=series_profile, max_ssr_delta=max_ssr_delta)
+    res = verify_mpss_series(samples, series_profile=series_profile, max_ssr_delta=max_ssr_delta)
+    res["com7_retries_used"] = stats["retries_used"]
+    res["com7_transport"] = {
+        "port": safe_port,
+        "retries_configured": int(retries),
+        "retries_used": stats["retries_used"],
+        "attempts": stats["attempts"],
+        "transient_errors": stats["transient_errors"],
+    }
+    return res
 
 
 def parse_mpss_series_stream(text: str) -> list[dict[str, Any]]:
@@ -2172,6 +2257,7 @@ def verify_mpss_serial_log(
             "sub1_latest": sub1_latest[-1] if sub1_latest else None,
             "heartbeats": len(parsed["heartbeats"]),
             "tftp_flushes": len(parsed["tftp_flushes"]),
+            "rmtfs_errors": len(parsed["rmtfs_errors"]),
         },
         "timeline": parsed["timeline"],
     }
@@ -2373,6 +2459,7 @@ def compare_mpss_verdicts(
     checks: list[dict[str, Any]] = []
     metrics: list[dict[str, Any]] = []
     regressions: list[str] = []
+    improvements: list[str] = []
 
     def add(name: str, ok: bool, detail: str = "") -> None:
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
@@ -2398,6 +2485,8 @@ def compare_mpss_verdicts(
     verd_ok = (c_verd == "PASS")
     add("compare_no_verdict_regression", verd_ok, f"base={b_verd} -> cur={c_verd}")
     add_metric("verdict", b_verd, c_verd, verd_ok)
+    if b_verd != "PASS" and c_verd == "PASS":
+        improvements.append(f"VERDICT_RECOVERED({b_verd}->PASS)")
 
     b_fail = int(base.get("checks_failed", 0) or 0)
     c_fail = int(cur.get("checks_failed", 0) or 0)
@@ -2540,6 +2629,16 @@ def compare_mpss_verdicts(
                 add("compare_boot_ready_ms_budget", rms_ok,
                     f"ready_ms: {b_rms} -> {c_rms} (delta={reg_ms:+d} ms, max_reg=+{max_ready_ms_reg} ms)")
                 add_metric("boot_ready_ms", b_rms, c_rms, rms_ok, f"budget=+{max_ready_ms_reg}ms")
+                if reg_ms < 0:
+                    improvements.append(f"BOOT_READY_MS_FASTER({b_rms}->{c_rms}ms)")
+
+            b_rmte = int(bs.get("rmtfs_errors", 0) or 0)
+            c_rmte = int(cs.get("rmtfs_errors", 0) or 0)
+            rmte_ok = (c_rmte == 0 and c_rmte <= b_rmte)
+            add("compare_serial_rmtfs_clean", rmte_ok, f"rmtfs_errors: {b_rmte} -> {c_rmte}")
+            add_metric("serial_rmtfs_errors", b_rmte, c_rmte, rmte_ok)
+            if b_rmte > 0 and c_rmte == 0:
+                improvements.append(f"SERIAL_RMTFS_ERRORS_FIXED({b_rmte}->0)")
 
             b_rbe = int(bs.get("efs_rollback_errs", 0) or 0)
             c_rbe = int(cs.get("efs_rollback_errs", 0) or 0)
@@ -2553,6 +2652,8 @@ def compare_mpss_verdicts(
                 fro_ok = (c_fro >= 1)
                 add("compare_serial_fsg_ro_intact", fro_ok, f"efs_fsg_ro_locks: {b_fro} -> {c_fro}")
                 add_metric("serial_efs_fsg_ro_locks", b_fro, c_fro, fro_ok)
+                if b_fro == 0 and c_fro >= 1:
+                    improvements.append(f"SERIAL_FSG_RO_LOCK_ENABLED(0->{c_fro})")
 
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
@@ -2574,50 +2675,74 @@ def compare_mpss_verdicts(
         "checks": checks,
         "metrics": metrics,
         "regressions": regressions,
+        "improvements": improvements,
         "blocking_reasons": list(regressions),
     }
 
 
 def run_offline_compare_suite() -> dict[str, Any]:
-    """Deterministic cross-wave MPSS comparison suite (3 positive + 7 negative regression guards)."""
+    """Deterministic cross-wave MPSS comparison suite (4 positive incl. v58w6->v58w7 recovery + 8 negative regression guards)."""
     cmp_results: dict[str, Any] = {}
     all_ok = True
     total_passed = 0
     total_failed = 0
 
-    # 3 positive comparison fixtures
+    # 4 positive comparison fixtures (incl. v58-wave6 DEL_CLIENT rmtfs fault -> v58-wave7 clean recovery)
     v_base = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
     v_cur = verify_mpss_snapshot(*_make_fixture("dark-soak"), expect_profile="dark-soak")
-    r_v = compare_mpss_verdicts(v_base, v_cur, base_label="wave11-dark", cur_label="wave12-dark")
+    r_v = compare_mpss_verdicts(v_base, v_cur, base_label="wave13-dark", cur_label="wave14-dark")
 
     s_base = verify_mpss_series(_make_series_fixture("dark-wake-cycle"), series_profile="dark-wake-cycle")
     s_cur = verify_mpss_series(_make_series_fixture("dark-wake-cycle"), series_profile="dark-wake-cycle")
-    r_s = compare_mpss_verdicts(s_base, s_cur, base_label="wave11-series", cur_label="wave12-series")
+    r_s = compare_mpss_verdicts(s_base, s_cur, base_label="wave13-series", cur_label="wave14-series")
 
     c6_base = verify_mpss_serial_log(_make_serial_fixture("clean-boot"), serial_profile="clean-boot")
     c6_fast = verify_mpss_serial_log(
         _make_serial_fixture("clean-boot").replace("MPSS READY in 412 ms", "MPSS READY in 365 ms"),
         serial_profile="clean-boot",
     )
-    r_c6 = compare_mpss_verdicts(c6_base, c6_fast, max_ready_ms_reg=150, base_label="wave11-com6", cur_label="wave12-com6")
+    r_c6 = compare_mpss_verdicts(c6_base, c6_fast, max_ready_ms_reg=150, base_label="wave13-com6", cur_label="wave14-com6")
+
+    c6_v58w6_bug = verify_mpss_serial_log(
+        _make_serial_fixture("clean-boot")
+        + "mpss-m1:   QRTR DEL_CLIENT 0:8 -> reclaimed 1 rmtfs handle(s)\n"
+        + "mpss-m1:   MPSS FATAL during resident run (+9000 ms): \"fs_rmts_pm.c:1014:[5, 6] rmts_read_iovec failed\"\n",
+        serial_profile="any",
+    )
+    r_w6_to_w7 = compare_mpss_verdicts(
+        c6_v58w6_bug, c6_fast, max_ready_ms_reg=150,
+        base_label="v58-wave6-delclient-bug", cur_label="v58-wave7-fixed",
+    )
+    w6_to_w7_imp_ok = (
+        r_w6_to_w7["verdict"] == "PASS"
+        and any("VERDICT_RECOVERED" in x for x in r_w6_to_w7["improvements"])
+        and any("SERIAL_RMTFS_ERRORS_FIXED" in x for x in r_w6_to_w7["improvements"])
+    )
+    if not w6_to_w7_imp_ok:
+        all_ok = False
+        total_failed += 1
+    else:
+        total_passed += 1
 
     for tag, res in (
         ("verify-no-regression", r_v),
         ("series-no-regression", r_s),
         ("serial-improved-ready-ms", r_c6),
+        ("v58w6-to-v58w7-rmtfs-recovered", r_w6_to_w7),
     ):
         cmp_results[tag] = {
             "verdict": res["verdict"],
             "checks_passed": res["checks_passed"],
             "checks_failed": res["checks_failed"],
             "regressions": len(res["regressions"]),
+            "improvements": len(res.get("improvements", [])),
         }
         total_passed += res["checks_passed"]
         total_failed += res["checks_failed"]
         if res["verdict"] != "PASS":
             all_ok = False
 
-    # 7 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
+    # 8 negative regression tamper cases (EVERY one MUST FAIL cleanly -> CAUGHT)
     m1_b, m2_b, _ = _make_fixture("healthy-resident")
     v_fail = verify_mpss_snapshot(m1_b.replace("vrc=0", "vrc=-5"), m2_b, -5, expect_profile="healthy-resident")
     v_ssr_up = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="any")
@@ -2658,6 +2783,7 @@ def run_offline_compare_suite() -> dict[str, Any]:
         ("tamper_compare_fsg_ro_unlocked", v_base, v_fsg_unlocked),
         ("tamper_compare_efs_rollback_err", v_base, v_rb_err),
         ("tamper_compare_ready_ms_regression", c6_base, c6_slow),
+        ("tamper_compare_serial_rmtfs_err", c6_base, c6_v58w6_bug),
     ]
     neg_results: dict[str, str] = {}
     for name, b_doc, c_doc in neg_cases:
@@ -3388,8 +3514,8 @@ def export_mpss_bundle(
     return manifest
 
 
-def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
-    """Strictly read-only 7-gate integrity, pure-LF, zero-CDN, zero-PII & *.diff.v1 archive verifier."""
+def verify_mpss_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[str, Any]:
+    """Strictly read-only integrity, path-traversal, symlink, pure-LF, zero-CDN, zero-PII & *.diff.v1 archive verifier."""
     checks: list[dict[str, Any]] = []
 
     def add(name: str, ok: bool, detail: str = "") -> None:
@@ -3397,7 +3523,7 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
 
     man_path = bundle_dir / "bundle_manifest.json"
     sums_path = bundle_dir / "SHA256SUMS.txt"
-    exists_ok = bundle_dir.is_dir() and man_path.is_file() and sums_path.is_file()
+    exists_ok = bundle_dir.is_dir() and not bundle_dir.is_symlink() and man_path.is_file() and sums_path.is_file()
     add("bundle_files_present", exists_ok, f"dir={bundle_dir.is_dir()} manifest={man_path.is_file()} sums={sums_path.is_file()}")
     if not exists_ok:
         return {
@@ -3412,6 +3538,15 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
             "checks_failed": len(checks),
             "checks": checks,
         }
+
+    # 0. Symlink escape defense across the entire bundle tree
+    symlinks = sorted(
+        fp.relative_to(bundle_dir).as_posix()
+        for fp in bundle_dir.rglob("*")
+        if fp.is_symlink()
+    )
+    add("bundle_zero_symlinks", len(symlinks) == 0,
+        "0 symlinks in bundle" if not symlinks else f"SYMLINKS:{symlinks[:5]}")
 
     # 1. Manifest schema & structure
     man_obj: dict[str, Any] | None = None
@@ -3428,9 +3563,10 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
         man_obj = {"error": str(exc)}
     add("bundle_manifest_valid", man_ok, f"schema={man_obj.get('schema') if isinstance(man_obj, dict) else 'err'}")
 
-    # 2. GNU SHA256SUMS.txt exact verification
+    # 2. GNU SHA256SUMS.txt exact verification (with strict path-traversal rejection)
     sum_errs: list[str] = []
     tracked_paths: set[str] = set()
+    bundle_root_res = bundle_dir.resolve()
     sum_lines = [ln for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     if not sum_lines:
         sum_errs.append("EMPTY_SHA256SUMS")
@@ -3440,8 +3576,27 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
             sum_errs.append(f"MALFORMED:{ln[:40]}")
             continue
         exp_hex, rel_p = parts[0].strip().lower(), parts[1].strip()
+        if (
+            not rel_p
+            or rel_p.startswith("/")
+            or rel_p.startswith("\\")
+            or "\\" in rel_p
+            or ":" in rel_p
+            or ".." in Path(rel_p).parts
+        ):
+            sum_errs.append(f"PATH_TRAVERSAL:{rel_p}")
+            continue
         tracked_paths.add(rel_p)
         fp = bundle_dir / rel_p
+        try:
+            fp_res = fp.resolve()
+            fp_res.relative_to(bundle_root_res)
+        except Exception:
+            sum_errs.append(f"PATH_ESCAPE:{rel_p}")
+            continue
+        if fp.is_symlink():
+            sum_errs.append(f"SYMLINK:{rel_p}")
+            continue
         if not fp.is_file():
             sum_errs.append(f"MISSING:{rel_p}")
             continue
@@ -3455,7 +3610,7 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
     disk_files = {
         fp.relative_to(bundle_dir).as_posix()
         for fp in bundle_dir.rglob("*")
-        if fp.is_file() and fp.name != "SHA256SUMS.txt"
+        if fp.is_file() and not fp.is_symlink() and fp.name != "SHA256SUMS.txt"
     }
     untracked = sorted(disk_files - tracked_paths)
     add("bundle_zero_untracked_files", len(untracked) == 0,
@@ -3464,7 +3619,7 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
     # 4. Pure LF (CR=0) across all text artifacts
     cr_hits: list[str] = []
     for fp in sorted(bundle_dir.rglob("*")):
-        if fp.is_file() and fp.suffix.lower() in (".json", ".html", ".md", ".txt", ".csv", ".log"):
+        if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in (".json", ".html", ".md", ".txt", ".csv", ".log"):
             if b"\r" in fp.read_bytes():
                 cr_hits.append(fp.relative_to(bundle_dir).as_posix())
     add("bundle_pure_lf_clean", len(cr_hits) == 0,
@@ -3474,6 +3629,8 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
     html_errs: list[str] = []
     html_cnt = 0
     for fp in sorted(bundle_dir.rglob("*.html")):
+        if fp.is_symlink():
+            continue
         html_cnt += 1
         ht = fp.read_text(encoding="utf-8", errors="replace")
         low = ht.lower()
@@ -3487,11 +3644,14 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
     add("bundle_html_zero_cdn_xss_safe", len(html_errs) == 0,
         f"html_files={html_cnt}" if not html_errs else ", ".join(html_errs[:5]))
 
-    # 6. JSON readonly, zero-PII & *.diff.v1 contract audit
+    # 6. JSON readonly, zero-PII, *.diff.v1 contract & optional --require-pass audit
     json_errs: list[str] = []
     pii_hits: list[str] = []
+    non_pass_docs: list[str] = []
     diff_cnt = 0
     for fp in sorted(bundle_dir.rglob("*.json")):
+        if fp.is_symlink():
+            continue
         rel = fp.relative_to(bundle_dir).as_posix()
         raw_txt = fp.read_text(encoding="utf-8", errors="replace")
         hits = check_zero_pii([raw_txt])
@@ -3505,6 +3665,8 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
         if not isinstance(doc, dict) or doc.get("readonly") is not True:
             json_errs.append(f"NOT_READONLY:{rel}")
             continue
+        if doc.get("verdict") != "PASS":
+            non_pass_docs.append(f"{rel}:{doc.get('verdict')}")
         sch = str(doc.get("schema") or "")
         if sch.endswith(".diff.v1") or sch == COMPARE_SCHEMA:
             diff_cnt += 1
@@ -3514,6 +3676,10 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
         f"diff_docs={diff_cnt}" if not json_errs else ", ".join(json_errs[:5]))
     add("bundle_zero_pii_hygiene", len(pii_hits) == 0,
         "0 PII hits" if not pii_hits else ", ".join(pii_hits[:5]))
+    if require_pass:
+        man_pass = isinstance(man_obj, dict) and man_obj.get("overall_pass") is True and man_obj.get("verdict") == "PASS"
+        add("bundle_require_pass", man_pass and len(non_pass_docs) == 0,
+            "manifest & all JSON verdicts PASS" if (man_pass and not non_pass_docs) else f"non_pass={non_pass_docs[:5]}")
 
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
@@ -3526,12 +3692,112 @@ def verify_mpss_bundle(bundle_dir: Path) -> dict[str, Any]:
         "zero_pii_ok": len(pii_hits) == 0,
         "lun5_touched": False,
         "mode": "verify-bundle",
+        "require_pass": bool(require_pass),
         "bundle_dir": str(bundle_dir),
         "artifacts_verified": len(tracked_paths),
         "diff_artifacts": diff_cnt,
         "checks_passed": passed,
         "checks_failed": failed,
         "checks": checks,
+    }
+
+
+def run_offline_bundle_suite() -> dict[str, Any]:
+    """Deterministic offline bundle export + integrity/security audit + 6 tamper guards (`nx789j.mpss.bundle.v1`)."""
+    snap_v = verify_mpss_snapshot(*_make_fixture("ssr-recovered"), expect_profile="ssr-recovered")
+    ser_v = verify_mpss_series(_make_series_fixture("ssr-recovery-transition"), series_profile="ssr-recovery-transition")
+    com6_v = verify_mpss_serial_log(_make_serial_fixture("ssr-recovered"), serial_profile="ssr-recovered")
+    cmp_v = compare_mpss_verdicts(snap_v, snap_v, base_label="w13", cur_label="w14")
+
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    neg_results: dict[str, str] = {}
+
+    with tempfile.TemporaryDirectory(prefix="mpss_w14_bnd_") as b_td:
+        b_dir = Path(b_td) / "bundle_pass"
+        export_mpss_bundle(
+            cmp_v,
+            b_dir,
+            series_rows=_extract_series_rows(ser_v),
+            serial_timeline=com6_v.get("timeline"),
+            extra_jsons={"mpss_verify.json": snap_v, "mpss_series.json": ser_v, "mpss_serial.json": com6_v},
+        )
+        bv = verify_mpss_bundle(b_dir, require_pass=True)
+        total_passed += bv["checks_passed"]
+        total_failed += bv["checks_failed"]
+        if bv["verdict"] != "PASS":
+            all_ok = False
+
+        # Guard 1: 1-byte SHA-256 tamper on mpss_diff.json
+        diff_p = b_dir / "mpss_diff.json"
+        orig_diff = diff_p.read_bytes()
+        diff_p.write_bytes(orig_diff + b" ")
+        c1 = verify_mpss_bundle(b_dir)["verdict"] == "FAIL"
+        neg_results["tamper_bundle_sha256_mismatch"] = "CAUGHT" if c1 else "MISSED"
+        diff_p.write_bytes(orig_diff)
+
+        # Guard 2: Untracked file injected into bundle
+        inj_p = b_dir / "injected.txt"
+        inj_p.write_text("rogue\n", encoding="utf-8", newline="\n")
+        c2 = verify_mpss_bundle(b_dir)["verdict"] == "FAIL"
+        neg_results["tamper_bundle_untracked_file"] = "CAUGHT" if c2 else "MISSED"
+        inj_p.unlink()
+
+        # Guard 3: Path traversal entry in SHA256SUMS.txt
+        sums_p = b_dir / "SHA256SUMS.txt"
+        orig_sums = sums_p.read_bytes()
+        sums_p.write_bytes(orig_sums + b"0" * 64 + b"  ../escape.txt\n")
+        c3 = verify_mpss_bundle(b_dir)["verdict"] == "FAIL"
+        neg_results["tamper_bundle_path_traversal"] = "CAUGHT" if c3 else "MISSED"
+        sums_p.write_bytes(orig_sums)
+
+        # Guard 4: CRLF injection into Markdown report
+        md_p = b_dir / "mpss_report.md"
+        orig_md = md_p.read_bytes()
+        md_p.write_bytes(orig_md.replace(b"\n", b"\r\n", 1))
+        c4 = verify_mpss_bundle(b_dir)["verdict"] == "FAIL"
+        neg_results["tamper_bundle_crlf_injected"] = "CAUGHT" if c4 else "MISSED"
+        md_p.write_bytes(orig_md)
+
+        # Guard 5: External CDN URL injection into HTML report
+        html_p = b_dir / "mpss_report.html"
+        orig_html = html_p.read_bytes()
+        html_p.write_bytes(orig_html.replace(b"</body>", b'<link href="https://cdn.example/x.css"></body>'))
+        c5 = verify_mpss_bundle(b_dir)["verdict"] == "FAIL"
+        neg_results["tamper_bundle_external_url_injected"] = "CAUGHT" if c5 else "MISSED"
+        html_p.write_bytes(orig_html)
+
+        # Guard 6: Validly signed FAIL verdict bundle passes integrity check without --require-pass, FAILS with --require-pass
+        b_fail_dir = Path(b_td) / "bundle_fail"
+        m1_b, m2_b, _ = _make_fixture("healthy-resident")
+        v_fail = verify_mpss_snapshot(m1_b.replace("vrc=0", "vrc=-5"), m2_b, -5, expect_profile="healthy-resident")
+        export_mpss_bundle(v_fail, b_fail_dir)
+        c6 = (
+            verify_mpss_bundle(b_fail_dir, require_pass=False)["verdict"] == "PASS"
+            and verify_mpss_bundle(b_fail_dir, require_pass=True)["verdict"] == "FAIL"
+        )
+        neg_results["tamper_bundle_fail_verdict_require_pass"] = "CAUGHT" if c6 else "MISSED"
+
+        for ok_b in (c1, c2, c3, c4, c5, c6):
+            if ok_b:
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+
+    return {
+        "schema": BUNDLE_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "mode": "offline-fixture-bundle-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "base_bundle_checks": bv["checks_passed"],
+        "negative_guards": neg_results,
     }
 
 
@@ -3584,6 +3850,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_serial_suite()
     if fixture in ("diff-all", "compare-all"):
         return run_offline_compare_suite()
+    if fixture == "bundle-all":
+        return run_offline_bundle_suite()
     if fixture != "all":
         m1, m2, efs_rc = _make_fixture(fixture)
         return verify_mpss_snapshot(m1, m2, efs_rc, expect_profile=fixture)
@@ -3916,60 +4184,18 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         total_failed += 1
         all_ok = False
 
-    # Wave 12: Tamper-evident *.diff.v1 archive bundle export & 7-gate read-only verification + 3 tamper guards
-    with tempfile.TemporaryDirectory(prefix="mpss_w12_bnd_") as b_td:
-        b_dir = Path(b_td) / "bundle"
-        export_mpss_bundle(
-            cmp_v,
-            b_dir,
-            series_rows=_extract_series_rows(ser_v),
-            serial_timeline=com6_v.get("timeline"),
-            extra_jsons={"mpss_verify.json": snap_v, "mpss_series.json": ser_v, "mpss_serial.json": com6_v},
-        )
-        bv = verify_mpss_bundle(b_dir)
-        results["offline-archive-bundle"] = {
-            "verdict": bv["verdict"],
-            "checks_passed": bv["checks_passed"],
-            "checks_failed": bv["checks_failed"],
-        }
-        total_passed += bv["checks_passed"]
-        total_failed += bv["checks_failed"]
-        if bv["verdict"] != "PASS":
-            all_ok = False
-
-        # Negative bundle guard 1: SHA-256 tamper on mpss_diff.json
-        diff_p = b_dir / "mpss_diff.json"
-        orig_diff = diff_p.read_bytes()
-        diff_p.write_bytes(orig_diff + b" ")
-        t1 = verify_mpss_bundle(b_dir)
-        c1 = t1["verdict"] == "FAIL"
-        neg_results["tamper_bundle_sha256_mismatch"] = "CAUGHT" if c1 else "MISSED"
-        diff_p.write_bytes(orig_diff)
-
-        # Negative bundle guard 2: CRLF injection into Markdown report
-        md_p = b_dir / "mpss_report.md"
-        orig_md = md_p.read_bytes()
-        md_p.write_bytes(orig_md.replace(b"\n", b"\r\n", 1))
-        t2 = verify_mpss_bundle(b_dir)
-        c2 = t2["verdict"] == "FAIL"
-        neg_results["tamper_bundle_crlf_injected"] = "CAUGHT" if c2 else "MISSED"
-        md_p.write_bytes(orig_md)
-
-        # Negative bundle guard 3: External CDN URL injection into HTML report
-        html_p = b_dir / "mpss_report.html"
-        orig_html = html_p.read_bytes()
-        html_p.write_bytes(orig_html.replace(b"</body>", b'<link href="https://cdn.example/x.css"></body>'))
-        t3 = verify_mpss_bundle(b_dir)
-        c3 = t3["verdict"] == "FAIL"
-        neg_results["tamper_bundle_external_url_injected"] = "CAUGHT" if c3 else "MISSED"
-        html_p.write_bytes(orig_html)
-
-        for ok_b in (c1, c2, c3):
-            if ok_b:
-                total_passed += 1
-            else:
-                total_failed += 1
-                all_ok = False
+    # Wave 12-14: Tamper-evident *.diff.v1 archive bundle export & 9-gate read-only verification + 6 tamper guards
+    bundle_suite = run_offline_bundle_suite()
+    results["offline-archive-bundle"] = {
+        "verdict": bundle_suite["verdict"],
+        "checks_passed": bundle_suite["checks_passed"],
+        "checks_failed": bundle_suite["checks_failed"],
+    }
+    total_passed += bundle_suite["checks_passed"]
+    total_failed += bundle_suite["checks_failed"]
+    if bundle_suite["verdict"] != "PASS":
+        all_ok = False
+    neg_results.update(bundle_suite["negative_guards"])
 
     return {
         "schema": VERIFY_SCHEMA,
@@ -3989,7 +4215,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-12).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J MPSS acceptance verifier (Wave 6-14).")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
@@ -3999,6 +4225,7 @@ def main(argv: list[str] | None = None) -> int:
             "serial-all",
             "diff-all",
             "compare-all",
+            "bundle-all",
             "healthy-resident",
             "dark-soak",
             "ssr-recovered",
@@ -4015,7 +4242,7 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--serial-log", metavar="PATH", help="Path to read-only COM6 MPSS boot/SSR/IMS serial replay log.")
     src.add_argument("--serial-stdin", action="store_true", help="Read COM6 MPSS boot/SSR/IMS serial replay log from stdin.")
     src.add_argument("--compare", nargs=2, metavar=("BASE", "CUR"), help="Read-only cross-wave regression comparison of two MPSS JSON verdicts (`nx789j.mpss.diff.v1`, regression rc=2).")
-    src.add_argument("--verify-bundle", metavar="DIR", help="Read-only 7-gate integrity/pure-LF/zero-CDN/zero-PII verifier for an exported MPSS archive bundle (fail rc=2).")
+    src.add_argument("--verify-bundle", metavar="DIR", help="Read-only integrity/path-traversal/symlink/pure-LF/zero-CDN/zero-PII verifier for an exported MPSS archive bundle (fail rc=2).")
     src.add_argument("--com7", help="Serial port (e.g. COM7) for Coordinator's strictly read-only live verification.")
 
     ap.add_argument("--m1-file", help="Optional path to captured hw.nx789j_mpss_m1 output file.")
@@ -4025,6 +4252,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hot-py", help="Explicit path to scripts/host/hot.py (for --com7 mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument("--com7-retries", type=int, default=1, help="Retries (0..3) on transient COM7 busy/timeout errors.")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle manifest and all embedded JSON verdicts to be PASS.")
     ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
@@ -4072,7 +4300,7 @@ def main(argv: list[str] | None = None) -> int:
                         "mpss_diff.json": run_offline_compare_suite(),
                     }
         elif args.verify_bundle:
-            verdict = verify_mpss_bundle(Path(args.verify_bundle))
+            verdict = verify_mpss_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
         elif args.compare:
             b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
             b_doc = json.loads(b_path.read_text(encoding="utf-8"))
@@ -4123,14 +4351,31 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         )
+        err_code = exc.error_code if isinstance(exc, Com7TransportError) else (
+            "COM7_INVALID_INPUT" if args.com7 else "MPSS_VERIFIER_ERROR"
+        )
         verdict = {
             "schema": err_schema,
             "verdict": "FAIL",
+            "overall_pass": False,
             "readonly": True,
             "zero_pii_ok": True,
             "lun5_touched": False,
+            "error_code": err_code,
             "error": str(exc),
         }
+        if isinstance(exc, Com7TransportError):
+            verdict["com7_retries_used"] = exc.transport.get("retries_used", 0)
+            verdict["com7_transport"] = exc.transport
+        elif args.com7:
+            verdict["com7_retries_used"] = 0
+            verdict["com7_transport"] = {
+                "port": str(args.com7),
+                "retries_configured": int(args.com7_retries),
+                "retries_used": 0,
+                "attempts": 0,
+                "transient_errors": 0,
+            }
         out_s = _write_optional_outputs(
             verdict, args.json_out, args.report_html, args.report_md,
             series_rows=rep_series_rows, serial_timeline=rep_serial_tl,

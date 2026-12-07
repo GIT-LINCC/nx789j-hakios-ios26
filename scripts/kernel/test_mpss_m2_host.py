@@ -1783,6 +1783,238 @@ test_p0_ims_quiesce_codecs_and_sm(void)
 	printf("  [PASS] P0-2 Tier 1 QMI IMSS(18)+IMSA(33) wire codecs, SUB 0->SUB 1 DSDS quiesce, zero-PII parsers & SSR SM\n");
 }
 
+static uint64_t
+w14_m2_xorshift64(uint64_t *s)
+{
+	uint64_t x = *s;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	*s = x;
+	return x;
+}
+
+static void
+test_w14_uim_nas_ims_m4_20k_fuzz(void)
+{
+	struct mpss_m2_state m2;
+	memset(&m2, 0, sizeof(m2));
+	m2.active = true;
+	make_prov_allow_state(&m2.uim);
+	m2.nas.lte_rsrp = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_rsrp = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_rsrq = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.lte_snr_deci = MPSS_M2_SIG_UNAVAIL;
+	m2.nas.nr_ss_snr_deci = MPSS_M2_SIG_UNAVAIL;
+
+	struct mpss_ims_quiesce sub0, sub1;
+	mpss_ims_quiesce_reset(&sub0);
+	mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+
+	/* Seed valid UIM legacy & extended buffers for bit-flip mutation fuzz */
+	struct test_card_spec cards[2];
+	memset(cards, 0, sizeof(cards));
+	cards[0].card_state = QMI_UIM_CARD_PRESENT;
+	cards[0].upin_state = QMI_UIM_PIN_DISABLED;
+	cards[0].n_apps = 1U;
+	cards[0].apps[0].type = QMI_UIM_APP_USIM;
+	cards[0].apps[0].state = QMI_UIM_APP_ST_DETECTED;
+	cards[0].apps[0].pin1 = QMI_UIM_PIN_DISABLED;
+	cards[0].apps[0].aid_len = 16U;
+	memcpy(cards[0].apps[0].aid, TEST_USIM_AID, 16U);
+	cards[1].card_state = QMI_UIM_CARD_ABSENT;
+
+	uint8_t base_leg[128], base_ext[128], tlvs[256];
+	uint16_t gw[2] = { 0xFFFFU, 0xFFFFU }, x1[2] = { 0xFFFFU, 0xFFFFU };
+	uint32_t leg_len = build_legacy_card_val(base_leg, 0xFFFFU, 0xFFFFU, 0xFFFFU, 0xFFFFU, cards, 2U);
+	uint32_t ext_len = build_ext_card_val(base_ext, gw, 2U, x1, 2U, cards, 2U);
+
+	uint64_t rng = 0x5731344D3246555AULL;
+	uint64_t ims_now = 1000ULL;
+	uint32_t cnt_uim = 0U, cnt_nas = 0U, cnt_ims = 0U, cnt_gate = 0U, cnt_fmt = 0U;
+	char fbuf[768];
+
+	for (uint32_t step = 0U; step < 20000U; step++) {
+		uint64_t r = w14_m2_xorshift64(&rng);
+		uint32_t bucket = (uint32_t)(r % 100U);
+
+		if (bucket < 25U) {
+			/* UIM GET_CARD_STATUS / STATUS_CHANGE_IND + PIN-safe provisioning decision gate */
+			bool is_ind = (((r >> 8) & 1U) != 0U);
+			uint32_t mode = (uint32_t)((r >> 10) % 4U);
+			uint32_t pos = 0U;
+			if (mode == 0U || mode == 1U) {
+				uint8_t mut[128];
+				uint32_t mlen = (mode == 0U) ? leg_len : ext_len;
+				memcpy(mut, (mode == 0U) ? base_leg : base_ext, mlen);
+				if (((r >> 14) & 3U) != 0U) {
+					/* 1..3 bit flips or truncation */
+					uint32_t flips = 1U + (uint32_t)((r >> 16) % 3U);
+					for (uint32_t f = 0U; f < flips; f++) {
+						uint64_t fr = w14_m2_xorshift64(&rng);
+						mut[fr % mlen] ^= (uint8_t)(1U << ((fr >> 8) & 7U));
+					}
+					if (((r >> 20) & 3U) == 0U) {
+						mlen = (uint32_t)((r >> 24) % mlen);
+					}
+				}
+				if (!is_ind) {
+					assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+				}
+				uint8_t tag = (mode == 0U) ? 0x10U : (is_ind ? 0x12U : 0x13U);
+				assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, tag, mut, (uint16_t)mlen));
+			} else {
+				pos = (uint32_t)((r >> 16) % 128U);
+				for (uint32_t i = 0U; i < pos; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+			}
+			struct mpss_m2_uim_card_status st;
+			if (mpss_m2_uim_parse_card_status(tlvs, pos, is_ind, &st)) {
+				m2.uim.card = st;
+			}
+			m2.uim.prov_enabled = (((r >> 32) & 1U) != 0U);
+			m2.uim.prov_attempted = (((r >> 33) & 3U) == 0U);
+			enum mpss_m2_prov_decision pd = mpss_m2_uim_eval_prov(&m2.uim);
+			if (!m2.uim.prov_enabled || m2.uim.prov_attempted || !m2.uim.card.valid ||
+			    m2.uim.card.slot0_first_usim.effective_pin == QMI_UIM_PIN_NOT_VERIFIED ||
+			    m2.uim.card.slot0_first_usim.effective_pin == QMI_UIM_PIN_BLOCKED ||
+			    m2.uim.card.slot0_first_usim.effective_pin == QMI_UIM_PIN_PERM_BLOCKED ||
+			    m2.uim.card.slot0_first_usim.app_state == QMI_UIM_APP_ST_PIN1_REQ ||
+			    m2.uim.card.slot0_first_usim.app_state == QMI_UIM_APP_ST_PUK1_REQ) {
+				assert(pd != M2_PROV_ALLOW);
+			}
+			m2.uim.last_prov_decision = pd;
+			cnt_uim++;
+		} else if (bucket < 50U) {
+			/* NAS SERVING + SYS_INFO (4D/4E) + SIG_INFO valid & mutated/random TLV fuzz */
+			bool is_ind = (((r >> 8) & 1U) != 0U);
+			uint32_t which = (uint32_t)((r >> 10) % 3U);
+			uint32_t pos = 0U;
+			if (((r >> 14) & 3U) == 0U) {
+				if (!is_ind) assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+				if (which == 0U) {
+					uint8_t ss[6] = { (uint8_t)((r >> 16) & 3U), 1U, 1U, 2U, 1U,
+					    (((r >> 20) & 1U) != 0U) ? QMI_NAS_RAT_NR5G : QMI_NAS_RAT_LTE };
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, ss, sizeof(ss)));
+				} else if (which == 1U) {
+					uint8_t srv[3] = { QMI_NAS_SRV_AVAILABLE, QMI_NAS_SRV_AVAILABLE, 1U };
+					uint8_t endc = (uint8_t)((r >> 16) & 1U);
+					uint8_t dcnr = (uint8_t)((r >> 17) & 1U);
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, srv, sizeof(srv)));
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, is_ind ? 0x50U : 0x4EU, &endc, 1U));
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, is_ind ? 0x51U : 0x4FU, &dcnr, 1U));
+				} else {
+					uint8_t lsig[6];
+					lsig[0] = (uint8_t)(int8_t)-70;
+					lsig[1] = (uint8_t)(int8_t)-10;
+					put_u16_le(lsig + 2U, (uint16_t)(int16_t)(-110 + (int16_t)((r >> 16) % 45U)));
+					put_u16_le(lsig + 4U, (uint16_t)(int16_t)(-30 + (int16_t)((r >> 24) % 250U)));
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, lsig, sizeof(lsig)));
+				}
+			} else {
+				pos = (uint32_t)((r >> 16) % 128U);
+				for (uint32_t i = 0U; i < pos; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+			}
+			if (which == 0U) {
+				(void)mpss_m2_nas_parse_serving(tlvs, pos, is_ind, &m2.nas);
+			} else if (which == 1U) {
+				(void)mpss_m2_nas_parse_sys_info(tlvs, pos, is_ind, &m2.nas);
+			} else {
+				(void)mpss_m2_nas_parse_sig_info(tlvs, pos, is_ind, &m2.nas);
+			}
+			assert(mpss_m2_nas_rat_str(&m2.nas) != NULL);
+			cnt_nas++;
+		} else if (bucket < 75U) {
+			/* IMSS (18) + IMSA (33) SUB 0 -> SUB 1 DSDS quiesce state machine + malformed response fuzz */
+			ims_now += 20ULL + ((r >> 8) % 1500ULL);
+			struct mpss_ims_quiesce *sm = (((r >> 16) & 1U) == 0U) ? &sub0 : &sub1;
+			if (sub0.phase != MPSS_IMS_P_DONE && sub0.phase != MPSS_IMS_P_FAILED) {
+				assert(!mpss_ims_sub1_should_start(&sub0));
+			} else {
+				assert(mpss_ims_sub1_should_start(&sub0));
+			}
+			uint32_t act_op = (uint32_t)((r >> 18) % 5U);
+			if (act_op == 0U) {
+				(void)mpss_ims_quiesce_eval(sm, true, true, ((r >> 24) & 3U) != 0U, ims_now);
+			} else if (act_op == 1U && sm->inflight) {
+				uint32_t rlen = (uint32_t)((r >> 24) % 48U);
+				if (((r >> 32) & 1U) == 0U) {
+					rlen = 0U;
+					uint16_t qr = (((r >> 33) & 3U) == 0U) ? 1U : 0U;
+					uint16_t qe = (qr == 0U) ? 0U : ((((r >> 35) & 1U) != 0U) ? 0x0029U : 0x0003U);
+					assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &rlen, qr, qe));
+					uint8_t en = (uint8_t)((r >> 36) & 1U);
+					assert(m1_tlv_put(tlvs, sizeof(tlvs), &rlen, 0x19U, &en, 1U));
+				} else {
+					for (uint32_t i = 0U; i < rlen; i++) tlvs[i] = (uint8_t)w14_m2_xorshift64(&rng);
+				}
+				static const uint16_t ims_mids[4] = {
+					QMI_IMSS_BIND_SUB, QMI_IMSS_GET_SVC_ENABLE,
+					QMI_IMSS_SET_SVC_ENABLE, QMI_IMSA_BIND_SUB,
+				};
+				uint16_t mid = ims_mids[(r >> 40) & 3U];
+				bool is_imsa = (mid == QMI_IMSA_BIND_SUB);
+				(void)mpss_ims_quiesce_on_rsp(sm, is_imsa, sm->pending_txn, mid, tlvs, rlen,
+				    ims_now, NULL, NULL, NULL, NULL);
+			} else if (act_op == 2U && sm->inflight) {
+				mpss_ims_quiesce_on_tx_err(sm, ims_now);
+			} else if (act_op == 3U) {
+				uint8_t enc[32];
+				uint32_t elen = 0U;
+				assert(mpss_ims_encode_imss_bind(sm->sub_type, enc, sizeof(enc), &elen) && elen == 14U);
+			} else if (sm->phase == MPSS_IMS_P_DONE || sm->phase == MPSS_IMS_P_FAILED) {
+				if (sm == &sub0) mpss_ims_quiesce_reset(&sub0);
+				else mpss_ims_quiesce_reset_sub(&sub1, QMI_IMS_SUB_SECONDARY);
+			}
+			assert(sm->retries <= sm->max_retries);
+			assert(mpss_ims_phase_name(sm->phase) != NULL);
+			cnt_ims++;
+		} else {
+			/* bb_dms_online 7-branch gate + health selfcheck + zero-PII formatter invariants */
+			uint32_t mode = (uint32_t)((r >> 8) % 8U);
+			bool bb_br = (((r >> 12) & 1U) != 0U);
+			bool dms_en = (((r >> 13) & 1U) != 0U);
+			bool efs_rdy = (((r >> 14) & 1U) != 0U);
+			bool att = (((r >> 15) & 1U) != 0U);
+			int32_t op = -1 + (int32_t)((r >> 16) % 9U);
+			enum mpss_m2_dms_online_decision dd = mpss_m2_dms_online_eval(mode, bb_br, dms_en, efs_rdy, att, op);
+			if (!efs_rdy || bb_br || mode != 6U || !dms_en || att ||
+			    (op != QMI_DMS_OP_PERSIST_LPM && op != QMI_DMS_OP_LPM)) {
+				assert(dd != M2_DMS_ON_ALLOW);
+			} else {
+				assert(dd == M2_DMS_ON_ALLOW);
+			}
+
+			m2.health.valid = true;
+			m2.health.glink_open = true;
+			m2.health.glink_broken = (((r >> 20) & 7U) == 0U);
+			m2.health.proxy_held_mask = (uint32_t)((r >> 24) & 0x1FU);
+			m2.health.efs_rb_err = (uint32_t)((r >> 30) & 1U);
+			m2.health.gl_partial_cnt = (uint32_t)((r >> 31) & 1U);
+			m2.health.sub1_phase = (uint8_t)MPSS_IMS_P_DONE;
+			m2.health.sub1_ims_before = 1;
+			m2.health.sub1_ims_after = 0;
+			bool h_ok = mpss_m2_selfcheck_is_ok(&m2.health);
+			if (m2.health.glink_broken || m2.health.proxy_held_mask != 0U ||
+			    m2.health.efs_rb_err != 0U || m2.health.gl_partial_cnt != 0U) {
+				assert(!h_ok);
+			}
+			cnt_gate++;
+		}
+
+		/* Periodic zero-PII & buffer-bound check on mpss_m2_format_summary() */
+		if ((step % 250U) == 249U) {
+			mpss_m2_format_summary(&m2, fbuf, sizeof(fbuf));
+			assert(strlen(fbuf) > 0U && strlen(fbuf) < sizeof(fbuf) - 1U);
+			assert(strstr(fbuf, "a0000000") == NULL && strstr(fbuf, "A0000000") == NULL);
+			cnt_fmt++;
+		}
+	}
+
+	assert(cnt_uim > 0U && cnt_nas > 0U && cnt_ims > 0U && cnt_gate > 0U && cnt_fmt == 80U);
+	printf("  [PASS] Wave 14 20,000-step UIM+NAS+IMSS/IMSA+DMS_ONLINE+SelfCheck coupled ASan+UBSan fuzz (uim=%u nas=%u ims=%u gate=%u fmt_pii=%u)\n",
+	    cnt_uim, cnt_nas, cnt_ims, cnt_gate, cnt_fmt);
+}
+
 int
 main(void)
 {
@@ -1794,6 +2026,7 @@ main(void)
 	test_dms_online_and_bridge_gates();
 	test_m4_ipa_integration_guards();
 	test_p0_ims_quiesce_codecs_and_sm();
+	test_w14_uim_nas_ims_m4_20k_fuzz();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2402,17 +2635,34 @@ def run_asan_ubsan_tests() -> None:
         assert p_hot_ok.returncode == 0, f"--com7-retries 1 recovery failed:\n{p_hot_ok.stdout}\n{p_hot_ok.stderr}"
         hot_ok_doc = json.loads(p_hot_ok.stdout)
         assert hot_ok_doc["schema"] == "nx789j.mpss.verify.v1" and hot_ok_doc["verdict"] == "PASS"
+        assert hot_ok_doc["com7_retries_used"] == 1 and hot_ok_doc["com7_transport"]["attempts"] == 4
         assert int(mock_state.read_text(encoding="utf-8").strip()) == 4  # 1 transient fail + 3 readonly sysctl calls
 
-        # With --com7-retries 0, first transient busy MUST fail cleanly (rc=2)
+        # With --com7-retries 0, first transient busy MUST fail cleanly with structured JSON (zero traceback, rc=2)
         mock_state.write_text("0", encoding="utf-8")
         p_hot_nr = subprocess.run(
             [sys.executable, str(VERIFY_LIVE_PY), "--com7", "COM7",
              "--hot-py", str(mock_hot), "--com7-retries", "0", "--expect-profile", "dark-soak"],
             capture_output=True, text=True, check=False,
         )
-        assert p_hot_nr.returncode == 2 and json.loads(p_hot_nr.stdout)["verdict"] == "FAIL"
+        assert p_hot_nr.returncode == 2 and "Traceback" not in p_hot_nr.stderr
+        hot_nr_doc = json.loads(p_hot_nr.stdout)
+        assert hot_nr_doc["verdict"] == "FAIL" and hot_nr_doc["overall_pass"] is False and hot_nr_doc["readonly"] is True
+        assert hot_nr_doc["error_code"] == "COM7_TRANSIENT_EXHAUSTED" and hot_nr_doc["com7_retries_used"] == 0
+        assert hot_nr_doc["com7_transport"]["attempts"] == 1
         assert int(mock_state.read_text(encoding="utf-8").strip()) == 1
+
+        # Out-of-bounds --com7-retries 9 MUST be refused before spawning mock_hot
+        mock_state.write_text("0", encoding="utf-8")
+        p_oob_ret = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7", "COM7",
+             "--hot-py", str(mock_hot), "--com7-retries", "9"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_oob_ret.returncode == 2
+        oob_doc = json.loads(p_oob_ret.stdout)
+        assert oob_doc["verdict"] == "FAIL" and oob_doc["error_code"] == "COM7_INVALID_RETRIES"
+        assert int(mock_state.read_text(encoding="utf-8").strip()) == 0
 
         # Port injection guard MUST block before spawning mock_hot
         mock_state.write_text("0", encoding="utf-8")
@@ -2423,9 +2673,36 @@ def run_asan_ubsan_tests() -> None:
         assert p_bad_port.returncode == 2 and json.loads(p_bad_port.stdout)["verdict"] == "FAIL"
         assert int(mock_state.read_text(encoding="utf-8").strip()) == 0
 
+        # Wave 14: --offline-fixture bundle-all + CLI --verify-bundle --require-pass E2E (PASS vs validly-signed FAIL bundle)
+        p_ball = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "bundle-all"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ball.returncode == 0, f"--offline-fixture bundle-all failed:\n{p_ball.stdout}\n{p_ball.stderr}"
+        ball_doc = json.loads(p_ball.stdout)
+        assert ball_doc["schema"] == "nx789j.mpss.bundle.v1" and ball_doc["verdict"] == "PASS" and ball_doc["checks_failed"] == 0
+        assert len(ball_doc["negative_guards"]) >= 6 and all(v == "CAUGHT" for v in ball_doc["negative_guards"].values())
+
+        fail_bnd = rep_dir / "signed_fail_bundle"
+        subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--efs-rc", "0", "--export-bundle", str(fail_bnd)],
+            input=f"hw.nx789j_mpss_m2: {e2e_lines['M2_LIVE_E2E_LEAK_FAIL']}\n",
+            capture_output=True, text=True, check=False,
+        )
+        p_fb_no_req = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(fail_bnd)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_fb_no_req.returncode == 0 and json.loads(p_fb_no_req.stdout)["verdict"] == "PASS"
+        p_fb_req = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(fail_bnd), "--require-pass"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_fb_req.returncode == 2 and json.loads(p_fb_req.stdout)["verdict"] == "FAIL"
+
     print(
-        f"  [PASS] Wave 8-13 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + --com7-retries E2E + long-soak guard evolution + HTML/SVG/MD reports"
+        f"  [PASS] Wave 8-14 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + bundle-all/--require-pass + --com7-retries E2E + HTML/SVG/MD reports"
     )
 
 
