@@ -2138,6 +2138,39 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             if not ok_td:
                 errs_t.append(f"[trend-dir] unexpected order/verdict: labels={disc_labels} ok={tr_dir.get('ok')}")
 
+            # Dual-source same-wave dedup: raw verify_v10_offline.json + signed_bundle/dualboot_verdict.json -> keep signed only
+            raw_dup = troot / "v10w10" / "out" / "verify_v10_offline.json"
+            raw_dup.parent.mkdir(parents=True, exist_ok=True)
+            o_raw = json.loads(json.dumps(series_ok[3][1]))
+            o_raw["wave_name"] = "v10w10"
+            o_raw["checks_passed"] = 20
+            raw_dup.write_bytes((json.dumps(o_raw, indent=2) + "\n").encode("utf-8"))
+            sb_dir = troot / "v10w10" / "out" / "signed_bundle"
+            sb_dir.mkdir(parents=True, exist_ok=True)
+            o_sig = json.loads(json.dumps(series_ok[3][1]))
+            o_sig["wave_name"] = "v10w10"
+            o_sig["checks_passed"] = 33
+            (sb_dir / "dualboot_verdict.json").write_bytes((json.dumps(o_sig, indent=2) + "\n").encode("utf-8"))
+            (sb_dir / "bundle_manifest.json").write_bytes((json.dumps({"schema": BUNDLE_SCHEMA, "readonly": True}) + "\n").encode("utf-8"))
+            (sb_dir / "SHA256SUMS.txt").write_bytes(b"00  dualboot_verdict.json\n")
+            disc_dedup = discover_trend_verdicts_in_dir(troot)
+            dedup_labels = [lbl for lbl, _obj, _p in disc_dedup]
+            w10_hits = [(obj, p) for lbl, obj, p in disc_dedup if lbl == "v10w10"]
+            ok_dedup = (
+                dedup_labels == ["v10w1", "v10w2", "v10w10"]
+                and len(w10_hits) == 1
+                and w10_hits[0][0].get("checks_passed") == 33
+                and w10_hits[0][1].name == "dualboot_verdict.json"
+            )
+            profiles_t["trend-dir-dual-source-dedup"] = {
+                "ok": ok_dedup,
+                "detail": f"dedup_waves={dedup_labels} signed_preferred={ok_dedup}",
+            }
+            c_pass += 1 if ok_dedup else 0
+            c_fail += 0 if ok_dedup else 1
+            if not ok_dedup:
+                errs_t.append(f"[trend-dir-dedup] failed: labels={dedup_labels} w10={w10_hits}")
+
             empty_dir = Path(td) / "empty_waves"
             empty_dir.mkdir(parents=True, exist_ok=True)
             tr_empty = compute_dualboot_trend([(lbl, obj) for lbl, obj, _p in discover_trend_verdicts_in_dir(empty_dir)])
@@ -3295,17 +3328,19 @@ def _derive_wave_label(path: Path, obj: Dict[str, Any], index: int) -> str:
 
 
 def discover_trend_verdicts_in_dir(root_dir: Path) -> List[Tuple[str, Dict[str, Any], Path]]:
-    """Recursively discover DualBoot verdict JSONs in `root_dir` sorted in natural chronological wave order."""
+    """Recursively discover DualBoot verdict JSONs in `root_dir`, deduplicating dual sources (signed bundles preferred) and sorting in natural wave order."""
     if not root_dir.is_dir():
         return []
+    root_res = root_dir.resolve()
     skip_names = {
         "bundle_manifest.json",
         "dualboot_diff.json",
         "dualboot_trend.json",
         "bundle_verify.json",
     }
-    found: List[Tuple[str, Dict[str, Any], Path]] = []
-    for fp in sorted(root_dir.rglob("*.json")):
+    raw_candidates: List[Tuple[str, Dict[str, Any], Path, bool]] = []
+    signed_shadow_dirs: set = set()
+    for fp in sorted(root_res.rglob("*.json")):
         if not fp.is_file():
             continue
         nm = fp.name.lower()
@@ -3322,9 +3357,40 @@ def discover_trend_verdicts_in_dir(root_dir: Path) -> List[Tuple[str, Dict[str, 
         is_legacy = (not schema) and isinstance(obj.get("safety_audit"), dict) and ("ok" in obj)
         if not (is_modern or is_legacy):
             continue
-        label = _derive_wave_label(fp, obj, len(found))
-        found.append((label, obj, fp))
-    found.sort(key=lambda item: (_natural_sort_key(item[0]), _natural_sort_key(item[2].relative_to(root_dir).as_posix())))
+        is_signed = (
+            nm == "dualboot_verdict.json"
+            and (fp.parent / "SHA256SUMS.txt").is_file()
+            and (fp.parent / "bundle_manifest.json").is_file()
+        )
+        if is_signed:
+            signed_shadow_dirs.add(fp.parent)
+            if fp.parent != root_res and fp.parent.parent != root_res:
+                signed_shadow_dirs.add(fp.parent.parent)
+        label = _derive_wave_label(fp, obj, len(raw_candidates))
+        raw_candidates.append((label, obj, fp, is_signed))
+
+    # Phase 1: suppress raw verdicts shadowed by a co-located signed bundle in the same wave directory
+    filtered: List[Tuple[str, Dict[str, Any], Path, bool]] = []
+    for label, obj, fp, is_signed in raw_candidates:
+        if (not is_signed) and (fp.parent in signed_shadow_dirs):
+            continue
+        filtered.append((label, obj, fp, is_signed))
+
+    # Phase 2: deduplicate by canonical wave label (signed-bundle verdicts always take priority over raw files)
+    by_label: Dict[str, Tuple[str, Dict[str, Any], Path, bool]] = {}
+    for label, obj, fp, is_signed in filtered:
+        key = label.lower()
+        prev = by_label.get(key)
+        if prev is None:
+            by_label[key] = (label, obj, fp, is_signed)
+            continue
+        cur_rank = (0 if is_signed else 1, _natural_sort_key(fp.relative_to(root_res).as_posix()))
+        prev_rank = (0 if prev[3] else 1, _natural_sort_key(prev[2].relative_to(root_res).as_posix()))
+        if cur_rank < prev_rank:
+            by_label[key] = (label, obj, fp, is_signed)
+
+    found = [(lbl, obj, fp) for lbl, obj, fp, _is_sig in by_label.values()]
+    found.sort(key=lambda item: (_natural_sort_key(item[0]), _natural_sort_key(item[2].relative_to(root_res).as_posix())))
     return found
 
 

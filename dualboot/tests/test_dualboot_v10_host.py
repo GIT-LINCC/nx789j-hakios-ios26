@@ -1625,6 +1625,15 @@ static void emit_c_to_python_e2e_artifacts(const char *out_dir) {
 }
 
 int main(int argc, char **argv) {
+  bool tsan_only = false;
+  const char *emit_dir = NULL;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--tsan-only") == 0) {
+      tsan_only = true;
+    } else if (argv[i] && argv[i][0] != '\0') {
+      emit_dir = argv[i];
+    }
+  }
   test_memory_map_validation();
   test_fdt_blob_validation();
   test_arm64_kernel_header_validation();
@@ -1635,10 +1644,12 @@ int main(int argc, char **argv) {
   test_live_preflight_evaluator_ro();
   test_memmap_summary_and_page2_detail_ro();
   test_hw_audit_page3_detail_ro();
-  test_fuzz_100k_parsers_ro();
+  if (!tsan_only) {
+    test_fuzz_100k_parsers_ro();
+  }
   test_4thread_concurrent_ro_parsers();
-  if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
-    emit_c_to_python_e2e_artifacts(argv[1]);
+  if (emit_dir != NULL) {
+    emit_c_to_python_e2e_artifacts(emit_dir);
   }
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
@@ -2713,14 +2724,14 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r33_live.returncode != 0 and "Refusing --trend" in r33_live.stderr
 
-        # 34. --offline-fixture trend-all (8/8 PASS, 5/5 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
+        # 34. --offline-fixture trend-all (9/9 PASS, 5/5 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
         r34a = subprocess.run(
             [sys.executable, str(verify_py), "--offline-fixture", "trend-all", "--repo-root", str(repo), "--json"],
             capture_output=True, text=True, check=True,
         )
         j34a = json.loads(r34a.stdout)
         assert j34a["schema"] == "nx789j.dualboot.trend.v1" and j34a["verdict"] == "PASS"
-        assert j34a["checks_passed"] == 8 and j34a["checks_failed"] == 0
+        assert j34a["checks_passed"] == 9 and j34a["checks_failed"] == 0
         assert len(j34a["negative_guards"]) == 5 and all(v == "CAUGHT" for v in j34a["negative_guards"].values())
 
         full_trend_bdir = tmp / "signed_w16_diff_trend_bundle"
@@ -2785,13 +2796,18 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r35b.returncode != 0 and json.loads(r35b.stdout)["verdict"] == "FAIL"
 
-        # 36. --trend-dir natural wave discovery (mixed standalone + signed-bundle JSONs) + --csv-out alias + 7/7 bundle + empty-dir RC=2 + --live refusal
+        # 36. --trend-dir natural wave discovery + same-wave dual-source dedup (signed bundle preferred over raw) + --csv-out + 7/7 bundle + empty-dir RC=2 + --live refusal
         tdir_root = tmp / "trend_archive_dir"
-        for sub, fname, wn, obj_src in (
-            ("nx789j-dualboot-v10w16/out/signed_bundle", "dualboot_verdict.json", "v10w16", w16_obj),
-            ("nx789j-dualboot-v10w10/out", "verify_v10_offline.json", "v10w10", w15_obj),
-            ("nx789j-dualboot-v10w7/out", "verify_v10_offline.json", "", legacy_obj),
-            ("nx789j-dualboot-v10w9/out/signed_bundle", "dualboot_verdict.json", "v10w9", w14_obj),
+        w16_sig = json.loads(json.dumps(w16_obj))
+        w16_sig["checks_passed"] = 33
+        w16_raw = json.loads(json.dumps(w16_obj))
+        w16_raw["checks_passed"] = 25
+        for sub, fname, wn, obj_src, make_signed in (
+            ("nx789j-dualboot-v10w16/out/signed_bundle", "dualboot_verdict.json", "v10w16", w16_sig, True),
+            ("nx789j-dualboot-v10w16/out", "verify_v10_offline.json", "v10w16", w16_raw, False),
+            ("nx789j-dualboot-v10w10/out", "verify_v10_offline.json", "v10w10", w15_obj, False),
+            ("nx789j-dualboot-v10w7/out", "verify_v10_offline.json", "", legacy_obj, False),
+            ("nx789j-dualboot-v10w9/out/signed_bundle", "dualboot_verdict.json", "v10w9", w14_obj, True),
         ):
             pdir = tdir_root / sub
             pdir.mkdir(parents=True, exist_ok=True)
@@ -2799,6 +2815,8 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
             if wn:
                 o_cp["wave_name"] = wn
             (pdir / fname).write_bytes((json.dumps(o_cp, indent=2) + "\n").encode("utf-8"))
+            if make_signed:
+                (pdir / "SHA256SUMS.txt").write_bytes(b"00  dualboot_verdict.json\n")
             # Add non-verdict sidecar JSONs that MUST be ignored
             (pdir / "bundle_manifest.json").write_bytes((json.dumps({"schema": "nx789j.dualboot.bundle.v1", "readonly": True}) + "\n").encode("utf-8"))
             (pdir / "dualboot_diff.json").write_bytes((json.dumps({"schema": "nx789j.dualboot.diff.v1", "readonly": True}) + "\n").encode("utf-8"))
@@ -2819,7 +2837,8 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         j36a = json.loads(r36a.stdout)
         assert j36a["schema"] == "nx789j.dualboot.trend.v1" and j36a["verdict"] == "PASS"
-        assert j36a["waves"] == ["v10w7", "v10w9", "v10w10", "v10w16"], f"Expected natural order, got {j36a['waves']}"
+        assert j36a["waves"] == ["v10w7", "v10w9", "v10w10", "v10w16"], f"Expected deduplicated natural order, got {j36a['waves']}"
+        assert j36a["points"][-1]["checks_passed"] == 33, "Expected signed-bundle verdict (33) to win over co-located raw file (25)!"
         assert b"\r" not in tdir_csv.read_bytes() and b"v10w7,PASS" in tdir_csv.read_bytes() and b"v10w16,PASS" in tdir_csv.read_bytes()
         r36_vb = subprocess.run(
             [sys.executable, str(verify_py), "--verify-bundle", str(tdir_bdir), "--require-pass", "--json"],
@@ -2919,7 +2938,7 @@ def main() -> int:
 
     check_static_safety(repo)
 
-    # 1. Host C ASan+UBSan suite (incl. 100k strict fuzz + 4-thread concurrent RO stress) + real C -> Python E2E contract bridge
+    # 1. Host C dual-compiler (clang-18 + gcc) strict ASan+UBSan (100k fuzz + 4-thread 20k RO) + clang-18 TSan + real C -> Python E2E
     with tempfile.TemporaryDirectory(prefix="dbv10-host-test-") as td:
         tmp = Path(td)
         test_c = tmp / "host_test_v10.c"
@@ -2927,16 +2946,45 @@ def main() -> int:
         e2e_dir = tmp / "c_to_py_e2e"
         e2e_dir.mkdir(parents=True, exist_ok=True)
         test_c.write_text(HOST_TEST_V10_C, encoding="utf-8")
+        inc_flag = f"-I{repo / 'dualboot' / 'uefi' / 'BootManagerLib'}"
         subprocess.run(
             [
                 clang, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                f"-I{repo / 'dualboot' / 'uefi' / 'BootManagerLib'}",
-                str(test_c), "-o", str(test_bin),
+                inc_flag, str(test_c), "-o", str(test_bin),
             ],
             check=True,
         )
         subprocess.run([str(test_bin), str(e2e_dir)], check=True)
+
+        # 1b. clang-18 ThreadSanitizer (TSan) 4-thread 20,000-round zero-data-race verification
+        import os as _os
+        tsan_bin = tmp / "host_test_v10_tsan"
+        subprocess.run(
+            [
+                clang, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
+                "-fsanitize=thread", inc_flag, str(test_c), "-o", str(tsan_bin),
+            ],
+            check=True,
+        )
+        tsan_env = dict(_os.environ, TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1")
+        subprocess.run([str(tsan_bin), "--tsan-only"], env=tsan_env, check=True)
+        print("[PASS] clang-18 ThreadSanitizer (TSan) 4-thread 20,000-round zero-data-race verification")
+
+        # 1c. Dual-compiler gcc strict ASan+UBSan verification (100k fuzz + 4-thread 20k RO)
+        gcc = shutil.which("gcc")
+        if gcc:
+            gcc_bin = tmp / "host_test_v10_gcc"
+            subprocess.run(
+                [
+                    gcc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    inc_flag, str(test_c), "-o", str(gcc_bin),
+                ],
+                check=True,
+            )
+            subprocess.run([str(gcc_bin)], check=True)
+            print("[PASS] gcc dual-compiler strict ASan+UBSan (100k fuzz + 4-thread 20k RO) verification")
 
         # Feed REAL C-formatted firmware telemetry, 64B DUALBOOT_HANDOFF & wrapped DBGC ring into verify_v10_slot_a.py
         verify_py = repo / "dualboot" / "scripts" / "verify_v10_slot_a.py"
