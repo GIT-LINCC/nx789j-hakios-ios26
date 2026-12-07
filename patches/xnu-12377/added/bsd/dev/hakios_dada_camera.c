@@ -6505,6 +6505,7 @@ struct nx_live_sensor_spec {
 	uint16_t        crop_y_start;   /* Inclusive start line (2-line aligned for Bayer phase) */
 	uint16_t        crop_y_end;     /* Inclusive end line (output height = end - start + 1) */
 	uint32_t        sensor_height;  /* Active sensor readout lines before CSID V-crop (0 => height) */
+	uint32_t        exp_frame_delay;/* exposure shadow latency in frames (2 for OV 0x3208=0xA0 delayed launch, 1 for OV02F10) */
 };
 
 static const struct nx_live_sensor_spec nx_spec_macro = {
@@ -6521,7 +6522,7 @@ static const struct nx_live_sensor_spec nx_spec_macro = {
 	.gpio_mclk = NX_S3_GPIO_MCLK, .gpio_rst = NX_S3_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S3_GPIO_SDA, .gpio_scl = NX_S3_GPIO_SCL,
 	.addr7 = NX_S3_I2C_ADDR7, .id_reg = NX_S3_ID_REG, .id_expected = NX_S3_ID_EXPECTED,
-	.tbl_id = 0u, .vbi_vcm_steps = 0u,
+	.tbl_id = 0u, .vbi_vcm_steps = 0u, .exp_frame_delay = 1u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
@@ -6537,7 +6538,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_12mp = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 1u, .vbi_vcm_steps = 8u,
+	.tbl_id = 1u, .vbi_vcm_steps = 8u, .exp_frame_delay = 2u,
 	.pd_width = 4096u, .pd_height = 768u, .pd_stride = 5120u, .pd_bytes = 3932160u,
 };
 
@@ -6556,7 +6557,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_isz2x = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 0u, .vbi_vcm_steps = 8u,
+	.tbl_id = 0u, .vbi_vcm_steps = 8u, .exp_frame_delay = 2u,
 	.pd_width = 0u, .pd_height = 0u, .pd_stride = 0u, .pd_bytes = 0u,
 	.csid_crop_en = true,
 	.crop_x_start = 2048u, .crop_x_end = 6143u,
@@ -6577,7 +6578,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_night = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 3u, .vbi_vcm_steps = 8u,
+	.tbl_id = 3u, .vbi_vcm_steps = 8u, .exp_frame_delay = 2u,
 	.pd_width = 0u, .pd_height = 0u, .pd_stride = 0u, .pd_bytes = 0u,
 };
 
@@ -6594,7 +6595,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_4k60 = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 2u, .vbi_vcm_steps = 4u,
+	.tbl_id = 2u, .vbi_vcm_steps = 4u, .exp_frame_delay = 2u,
 	.pd_width = 4096u, .pd_height = 768u, .pd_stride = 5120u, .pd_bytes = 3932160u,
 };
 
@@ -6611,7 +6612,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_4k60_no2pd = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 4u, .vbi_vcm_steps = 4u,
+	.tbl_id = 4u, .vbi_vcm_steps = 4u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_1080p60 = {
@@ -6627,7 +6628,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p60 = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 2u, .vbi_vcm_steps = 4u,
+	.tbl_id = 2u, .vbi_vcm_steps = 4u, .exp_frame_delay = 2u,
 	.pd_width = 4096u, .pd_height = 768u, .pd_stride = 5120u, .pd_bytes = 3932160u,
 };
 
@@ -6644,7 +6645,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p120 = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 4u, .vbi_vcm_steps = 2u,
+	.tbl_id = 4u, .vbi_vcm_steps = 2u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_1080p240 = {
@@ -6660,7 +6661,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p240 = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 7u, .vbi_vcm_steps = 1u,
+	.tbl_id = 7u, .vbi_vcm_steps = 1u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_720p240 = {
@@ -6677,7 +6678,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_720p240 = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 8u, .vbi_vcm_steps = 1u,
+	.tbl_id = 8u, .vbi_vcm_steps = 1u, .exp_frame_delay = 2u,
 };
 
 /* Optional boot-arg cam_hfr_sub=1 fallback: stock mode 7 (1920x1080 4x4 V-subsampled) */
@@ -6694,7 +6695,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p60_sub = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 7u, .vbi_vcm_steps = 6u,
+	.tbl_id = 7u, .vbi_vcm_steps = 6u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_1080p120_sub = {
@@ -6710,7 +6711,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p120_sub = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 7u, .vbi_vcm_steps = 2u,
+	.tbl_id = 7u, .vbi_vcm_steps = 2u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_1080p = {
@@ -6726,7 +6727,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_1080p = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 7u, .vbi_vcm_steps = 8u,
+	.tbl_id = 7u, .vbi_vcm_steps = 8u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_wide_720p = {
@@ -6743,7 +6744,7 @@ static const struct nx_live_sensor_spec nx_spec_wide_720p = {
 	.gpio_mclk = NX_S0_GPIO_MCLK, .gpio_rst = NX_S0_GPIO_RESET,
 	.bus_name = "CCI0-M1", .gpio_sda = NX_S0_GPIO_SDA, .gpio_scl = NX_S0_GPIO_SCL,
 	.addr7 = NX_S0_I2C_ADDR7, .id_reg = NX_S0_ID_REG, .id_expected = NX_S0_ID_EXPECTED,
-	.tbl_id = 8u, .vbi_vcm_steps = 8u,
+	.tbl_id = 8u, .vbi_vcm_steps = 8u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_front = {
@@ -6759,7 +6760,7 @@ static const struct nx_live_sensor_spec nx_spec_front = {
 	.gpio_mclk = NX_S1_GPIO_MCLK, .gpio_rst = NX_S1_GPIO_RESET,
 	.bus_name = "CCI1-M0", .gpio_sda = NX_S1_GPIO_SDA, .gpio_scl = NX_S1_GPIO_SCL,
 	.addr7 = NX_S1_I2C_ADDR7, .id_reg = NX_S1_ID_REG, .id_expected = NX_S1_ID_EXPECTED,
-	.tbl_id = 1u, .vbi_vcm_steps = 0u,
+	.tbl_id = 1u, .vbi_vcm_steps = 0u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_ultra_12mp = {
@@ -6775,7 +6776,7 @@ static const struct nx_live_sensor_spec nx_spec_ultra_12mp = {
 	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
 	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
-	.tbl_id = 0u, .vbi_vcm_steps = 0u,
+	.tbl_id = 0u, .vbi_vcm_steps = 0u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_ultra_4k60 = {
@@ -6791,7 +6792,7 @@ static const struct nx_live_sensor_spec nx_spec_ultra_4k60 = {
 	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
 	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
-	.tbl_id = 1u, .vbi_vcm_steps = 0u,
+	.tbl_id = 1u, .vbi_vcm_steps = 0u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_ultra = {
@@ -6807,7 +6808,7 @@ static const struct nx_live_sensor_spec nx_spec_ultra = {
 	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
 	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
-	.tbl_id = 1u, .vbi_vcm_steps = 0u,
+	.tbl_id = 1u, .vbi_vcm_steps = 0u, .exp_frame_delay = 2u,
 };
 
 static const struct nx_live_sensor_spec nx_spec_ultra_night = {
@@ -6823,7 +6824,7 @@ static const struct nx_live_sensor_spec nx_spec_ultra_night = {
 	.gpio_mclk = NX_S2_GPIO_MCLK, .gpio_rst = NX_S2_GPIO_RESET,
 	.bus_name = "CCI0-M0", .gpio_sda = NX_S2_GPIO_SDA, .gpio_scl = NX_S2_GPIO_SCL,
 	.addr7 = NX_S2_I2C_ADDR7, .id_reg = NX_S2_ID_REG, .id_expected = NX_S2_ID_EXPECTED,
-	.tbl_id = 2u, .vbi_vcm_steps = 0u,
+	.tbl_id = 2u, .vbi_vcm_steps = 0u, .exp_frame_delay = 2u,
 };
 
 static LCK_MTX_DECLARE(nx_live_lock, &nx_camdev_lck_grp);
@@ -6941,16 +6942,150 @@ static uint32_t nx_live_ovf_rec;
 static uint32_t nx_live_wdog_trips;
 static uint64_t nx_live_last_activity;
 
-/* Exposure pipeline shadow tracking */
-static uint32_t nx_live_active_vts = 10544u;
-static uint32_t nx_live_active_exp = 5272u;
-static uint32_t nx_live_active_gain = 768u;
-static uint32_t nx_live_staged_vts = 10544u;
-static uint32_t nx_live_staged_exp = 5272u;
-static uint32_t nx_live_staged_gain = 768u;
-static bool nx_live_staged_valid;
-static uint32_t nx_live_written_vts = 10544u;
-static uint32_t nx_live_written_exp = 5272u;
+/* Exposure pipeline shadow tracking (pure-integer N+delay FIFO aligned to sensor silicon) */
+/* REDWOOD_EXP_PIPE_BEGIN */
+#define NX_LIVE_EXP_PIPE_MAX_DELAY 2u
+
+struct nx_live_exp_entry {
+	uint32_t vts;
+	uint32_t exp;
+	uint32_t gain;
+	bool     valid;
+};
+
+struct nx_live_exp_pipe {
+	uint32_t                 delay;      /* 1 (OV02F10) or 2 (OV50E40/OV50D40/OV16A1Q 0x3208=0xA0) */
+	struct nx_live_exp_entry active;     /* exposure currently stamped on BUF_DONE frames */
+	struct nx_live_exp_entry slot[NX_LIVE_EXP_PIPE_MAX_DELAY];
+	/* FIFO stages toward active:
+	 *   slot[0] promotes into active at end of current frame (so next frame sees it).
+	 *   slot[1] shifts into slot[0] at end of current frame (when delay == 2).
+	 * Staging during Frame K writes slot[delay - 1]:
+	 *   delay==1 -> slot[0] -> end of K promotes to active -> Frame K+1 stamped with new exp.
+	 *   delay==2 -> slot[1] -> end of K shifts to slot[0] -> Frame K+1 stamped with old exp ->
+	 *               end of K+1 promotes to active -> Frame K+2 stamped with new exp.
+	 */
+	uint32_t                 writes;     /* cumulative staged exposure writes (telemetry) */
+	uint32_t                 promotions; /* cumulative staged -> active promotions (telemetry) */
+};
+
+static inline uint32_t
+nx_exp_pipe_clamp_delay(uint32_t delay)
+{
+	if (delay < 1u) {
+		return 1u;
+	}
+	if (delay > NX_LIVE_EXP_PIPE_MAX_DELAY) {
+		return NX_LIVE_EXP_PIPE_MAX_DELAY;
+	}
+	return delay;
+}
+
+static inline void
+nx_exp_pipe_reset(struct nx_live_exp_pipe *p, uint32_t delay,
+    uint32_t init_vts, uint32_t init_exp, uint32_t init_gain)
+{
+	if (p == NULL) {
+		return;
+	}
+	p->delay = nx_exp_pipe_clamp_delay(delay);
+	p->active.vts = init_vts;
+	p->active.exp = init_exp;
+	p->active.gain = init_gain;
+	p->active.valid = true;
+	for (uint32_t i = 0u; i < NX_LIVE_EXP_PIPE_MAX_DELAY; i++) {
+		p->slot[i].vts = init_vts;
+		p->slot[i].exp = init_exp;
+		p->slot[i].gain = init_gain;
+		p->slot[i].valid = false;
+	}
+}
+
+static inline void
+nx_exp_pipe_clear_pending(struct nx_live_exp_pipe *p)
+{
+	if (p == NULL) {
+		return;
+	}
+	for (uint32_t i = 0u; i < NX_LIVE_EXP_PIPE_MAX_DELAY; i++) {
+		p->slot[i].valid = false;
+	}
+}
+
+static inline void
+nx_exp_pipe_stage(struct nx_live_exp_pipe *p,
+    uint32_t vts, uint32_t exp, uint32_t gain)
+{
+	if (p == NULL) {
+		return;
+	}
+	uint32_t idx = nx_exp_pipe_clamp_delay(p->delay) - 1u;
+	p->slot[idx].vts = vts;
+	p->slot[idx].exp = exp;
+	p->slot[idx].gain = gain;
+	p->slot[idx].valid = true;
+	p->writes++;
+}
+
+static inline bool
+nx_exp_pipe_advance(struct nx_live_exp_pipe *p)
+{
+	if (p == NULL) {
+		return false;
+	}
+	bool promoted = false;
+	if (p->slot[0].valid) {
+		p->active = p->slot[0];
+		p->active.valid = true;
+		p->promotions++;
+		promoted = true;
+	}
+	for (uint32_t i = 0u; i + 1u < NX_LIVE_EXP_PIPE_MAX_DELAY; i++) {
+		p->slot[i] = p->slot[i + 1u];
+	}
+	p->slot[NX_LIVE_EXP_PIPE_MAX_DELAY - 1u].valid = false;
+	return promoted;
+}
+
+static inline __attribute__((unused)) uint32_t
+nx_exp_pipe_pending_count(const struct nx_live_exp_pipe *p)
+{
+	if (p == NULL) {
+		return 0u;
+	}
+	uint32_t n = 0u;
+	for (uint32_t i = 0u; i < NX_LIVE_EXP_PIPE_MAX_DELAY; i++) {
+		if (p->slot[i].valid) {
+			n++;
+		}
+	}
+	return n;
+}
+
+static inline uint32_t
+nx_exp_pipe_max_vts(const struct nx_live_exp_pipe *p, uint32_t written_vts, uint32_t fallback_vts)
+{
+	uint32_t v = (p != NULL && p->active.vts != 0u) ? p->active.vts : fallback_vts;
+	if (p != NULL) {
+		for (uint32_t i = 0u; i < NX_LIVE_EXP_PIPE_MAX_DELAY; i++) {
+			if (p->slot[i].valid && p->slot[i].vts > v) {
+				v = p->slot[i].vts;
+			}
+		}
+	}
+	if (written_vts > v) {
+		v = written_vts;
+	}
+	return (v != 0u) ? v : fallback_vts;
+}
+/* REDWOOD_EXP_PIPE_END */
+
+static struct nx_live_exp_pipe nx_live_exp_pipe = {
+	.delay = 2u,
+	.active = { .vts = 6250u, .exp = 3125u, .gain = 768u, .valid = true },
+};
+static uint32_t nx_live_written_vts = 6250u;
+static uint32_t nx_live_written_exp = 3125u;
 static uint32_t nx_live_written_gain = 768u;
 
 /* Protected by nx_live_exp_lock */
@@ -7100,10 +7235,11 @@ nx_live_spec_for(uint32_t sensor)
 static void
 nx_live_reset_sensor_defaults_locked(const struct nx_live_sensor_spec *sp)
 {
-	nx_live_active_vts = nx_live_staged_vts = nx_live_written_vts = sp->init_vts;
-	nx_live_active_exp = nx_live_staged_exp = nx_live_written_exp = sp->init_exp;
-	nx_live_active_gain = nx_live_staged_gain = nx_live_written_gain = sp->init_gain;
-	nx_live_staged_valid = false;
+	nx_exp_pipe_reset(&nx_live_exp_pipe, sp->exp_frame_delay,
+	    sp->init_vts, sp->init_exp, sp->init_gain);
+	nx_live_written_vts = sp->init_vts;
+	nx_live_written_exp = sp->init_exp;
+	nx_live_written_gain = sp->init_gain;
 	nx_live_vcm_ok = false;
 	nx_live_vcm_pos = NX_DW9784_INIT_CODE;
 	nx_live_ois_mode_cur = REDWOOD_CAM_OIS_STILL;
@@ -8143,7 +8279,7 @@ static uint32_t
 nx_live_idle_timeout_ms_locked(void)
 {
 	const struct nx_live_sensor_spec *sp = nx_live_spec_for(nx_live_active_sensor);
-	uint32_t cur_vts = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
+	uint32_t cur_vts = nx_exp_pipe_max_vts(&nx_live_exp_pipe, nx_live_written_vts, sp->init_vts);
 	uint32_t frame_ms = (uint32_t)(((uint64_t)cur_vts * (uint64_t)sp->line_ns) / 1000000ULL);
 	uint32_t timeout_ms = NX_LIVE_IDLE_TIMEOUT_MS;
 
@@ -8484,6 +8620,7 @@ nx_live_stop_locked(const char *reason)
 	nx_live_pd_active = false;
 	nx_live_pd_need_civac = false;
 	nx_live_streaming = false;
+	nx_exp_pipe_clear_pending(&nx_live_exp_pipe);
 	if (!had_hw) {
 		return;
 	}
@@ -8492,7 +8629,8 @@ nx_live_stop_locked(const char *reason)
 	if (nx_live_sensor_streaming && nx_live_bus.taken) {
 		(void)nx_live_sensor_stream(sp, &nx_live_bus, false);
 		nx_live_sensor_streaming = false;
-		uint32_t drain_us = (uint32_t)(((uint64_t)nx_live_active_vts * sp->line_ns) / 1000ULL) + 10000u;
+		uint32_t drain_vts = nx_exp_pipe_max_vts(&nx_live_exp_pipe, nx_live_written_vts, sp->init_vts);
+		uint32_t drain_us = (uint32_t)(((uint64_t)drain_vts * sp->line_ns) / 1000ULL) + 10000u;
 		if (drain_us < 45000u) {
 			drain_us = 45000u;
 		}
@@ -8887,6 +9025,9 @@ nx_live_soft_recover_locked(const struct nx_live_sensor_spec *sp, uint32_t reado
 		return false;
 	}
 	nx_live_sensor_streaming = true;
+	/* Sensor stream OFF->ON latches previously written exposure registers on frame 1 of restart */
+	nx_exp_pipe_reset(&nx_live_exp_pipe, sp->exp_frame_delay,
+	    nx_live_written_vts, nx_live_written_exp, nx_live_written_gain);
 	nx_live_ovf_rec++;
 	if (nx_live_ovf_rec <= 8u || (nx_live_ovf_rec % 20u) == 0u) {
 		say("live: %s soft CSID/VFE overflow recovery #%u OK (fifo=%u, zero sensor reboot)\n",
@@ -9365,10 +9506,10 @@ nx_live_start_locked(void)
 		nx_live_err = 21u;
 		goto fail;
 	}
-	nx_live_active_vts = nx_live_staged_vts = nx_live_written_vts = init_vts;
-	nx_live_active_exp = nx_live_staged_exp = nx_live_written_exp = init_exp;
-	nx_live_active_gain = nx_live_staged_gain = nx_live_written_gain = init_gain;
-	nx_live_staged_valid = false;
+	nx_exp_pipe_reset(&nx_live_exp_pipe, sp->exp_frame_delay, init_vts, init_exp, init_gain);
+	nx_live_written_vts = init_vts;
+	nx_live_written_exp = init_exp;
+	nx_live_written_gain = init_gain;
 
 	/* Initialize DW9784 VCM+OIS on Rear Wide (graceful NO_FOCUS fallback on NACK) */
 	if (sp->sensor == 1u) {
@@ -9658,10 +9799,7 @@ nx_live_capture_one_locked(void)
 			nx_live_written_vts = req_vts;
 			nx_live_written_exp = req_exp;
 			nx_live_written_gain = req_gain;
-			nx_live_staged_vts = req_vts;
-			nx_live_staged_exp = req_exp;
-			nx_live_staged_gain = req_gain;
-			nx_live_staged_valid = true;
+			nx_exp_pipe_stage(&nx_live_exp_pipe, req_vts, req_exp, req_gain);
 			if (defer_vts != 0u && defer_vts != req_vts) {
 				lck_mtx_lock(&nx_live_exp_lock);
 				if (!nx_live_req_pending) {
@@ -9677,7 +9815,7 @@ nx_live_capture_one_locked(void)
 			(void)nx_live_vcm_apply_ois_mode_locked(req_ois);
 		}
 		if (have_focus && nx_live_vcm_ok && req_focus != nx_live_vcm_pos) {
-			uint32_t cur_vts_vcm = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
+			uint32_t cur_vts_vcm = nx_live_exp_pipe.active.vts ? nx_live_exp_pipe.active.vts : sp->init_vts;
 			uint32_t active_h_vcm = sp->sensor_height ? sp->sensor_height : sp->height;
 			uint32_t vbi_budget = sp->vbi_vcm_steps ? sp->vbi_vcm_steps : NX_DW9784_MAX_VBI_STEPS;
 			nx_live_compute_vbi_timing(cur_vts_vcm, active_h_vcm, sp->line_ns, sp->fps_milli,
@@ -9702,14 +9840,15 @@ nx_live_capture_one_locked(void)
 	uint32_t sof = 0u, last_rearm_sof = 0u, rearm_cnt = 0u;
 	uint32_t acc_top = 0u, acc_rx = 0u, acc_rdi = 0u;
 	uint32_t soft_rec_cnt = 0u;
-	uint32_t cur_vts = nx_live_active_vts ? nx_live_active_vts : sp->init_vts;
+	uint32_t cur_vts = nx_live_exp_pipe.active.vts ? nx_live_exp_pipe.active.vts : sp->init_vts;
+	uint32_t timeout_vts = nx_exp_pipe_max_vts(&nx_live_exp_pipe, nx_live_written_vts, sp->init_vts);
 	uint32_t active_h = sp->sensor_height ? sp->sensor_height : sp->height;
 	uint32_t eof_wait_us = 0u, eof_step_us = 100u, readout_us = 0u, poll_us = 500u;
 	nx_live_compute_vbi_timing(cur_vts, active_h, sp->line_ns, sp->fps_milli, sp->vbi_vcm_steps,
 	    NULL, &eof_wait_us, &eof_step_us, &readout_us, &poll_us, NULL);
 	uint64_t deadline = 0;
 	int err = ETIMEDOUT;
-	uint32_t frame_ms = (uint32_t)(((uint64_t)cur_vts * (uint64_t)sp->line_ns) / 1000000ULL);
+	uint32_t frame_ms = (uint32_t)(((uint64_t)timeout_vts * (uint64_t)sp->line_ns) / 1000000ULL);
 	uint32_t cap_timeout_ms = frame_ms * 2u + 500u;
 	if (cap_timeout_ms < 1200u) {
 		cap_timeout_ms = 1200u;
@@ -9824,15 +9963,12 @@ nx_live_capture_one_locked(void)
 			nx_live_cap.time = done_time;
 			uint32_t frame_focus = nx_live_vcm_ok ? nx_live_active_focus : REDWOOD_CAMERA_NO_FOCUS;
 			nx_live_fill_hdr(sp, &nx_live_hdr, nx_live_seq, done_time,
-			    nx_live_active_vts, nx_live_active_exp, nx_live_active_gain, frame_focus);
+			    nx_live_exp_pipe.active.vts, nx_live_exp_pipe.active.exp,
+			    nx_live_exp_pipe.active.gain, frame_focus);
 
-			/* Advance 1-frame sensor exposure & focus shadow pipeline for next frame */
-			if (nx_live_staged_valid) {
-				nx_live_active_vts = nx_live_staged_vts;
-				nx_live_active_exp = nx_live_staged_exp;
-				nx_live_active_gain = nx_live_staged_gain;
-				nx_live_staged_valid = false;
-			}
+			/* Advance per-sensor N+delay exposure shadow pipeline (2F for OV 0x3208=0xA0, 1F for OV02F10)
+			 * and 1-frame DW9784 VCM focus shadow for the next frame. */
+			(void)nx_exp_pipe_advance(&nx_live_exp_pipe);
 			if (nx_live_staged_focus_valid) {
 				nx_live_active_focus = nx_live_staged_focus;
 				nx_live_staged_focus_valid = false;
@@ -10160,7 +10296,8 @@ nx_live_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			uint32_t focus = (sp->sensor == 1u && nx_live_af_enable != 0u) ?
 			    nx_live_active_focus : REDWOOD_CAMERA_NO_FOCUS;
 			nx_live_fill_hdr(sp, &hdr, 0u, 0u,
-			    nx_live_active_vts, nx_live_active_exp, nx_live_active_gain, focus);
+			    nx_live_exp_pipe.active.vts, nx_live_exp_pipe.active.exp,
+			    nx_live_exp_pipe.active.gain, focus);
 		}
 		lck_mtx_unlock(&nx_live_lock);
 		return uiomove((caddr_t)&hdr, (int)sizeof(hdr), uio);
@@ -10636,7 +10773,7 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    "live=%u live_on=%u live_sensor=%u live_frames=%llu s0=%llu s1=%llu s2=%llu s3=%llu "
 	    "vcm_ok=%u vcm_pos=%u vcm_steps=%u ois_mode=%u af_cal=%u/%u/%u pd_en=%u pd_frames=%llu pd_err=%u eep=0x%x/0x%x "
 	    "live_err=%u live_rearm=%u live_ovf=%u live_wdog=%u dma_held=%u "
-	    "active=%u camcc=%u/%u q=%u",
+	    "active=%u camcc=%u/%u q=%u exp_delay=%u exp_w=%u exp_p=%u",
 	    dev != NULL ? dev : "unknown", cam_probe_mode, st,
 	    s1_cmddb_found, s1_pm8010m_cnt,
 	    s1_smmu_free_smr, s1_smmu_total_smr, s1_smmu_free_cb, s1_smmu_total_cb,
@@ -10663,7 +10800,10 @@ sysctl_nx789j_cam_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	     __atomic_load_n(&s3b2_hw_active, __ATOMIC_ACQUIRE) |
 	     __atomic_load_n(&nx_live_hw_active, __ATOMIC_ACQUIRE)),
 	    camcc_top_r, camcc_sp_r,
-	    __atomic_load_n(&s2_quiesced, __ATOMIC_ACQUIRE));
+	    __atomic_load_n(&s2_quiesced, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&nx_live_exp_pipe.delay, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_exp_pipe.writes, __ATOMIC_RELAXED),
+	    __atomic_load_n(&nx_live_exp_pipe.promotions, __ATOMIC_RELAXED));
 	len = (n < 0) ? 0 : ((size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 	return SYSCTL_OUT(req, buf, len + 1);
 }
