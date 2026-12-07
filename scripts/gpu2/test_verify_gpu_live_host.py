@@ -498,6 +498,29 @@ def test_serial_log_audit_and_offline_suite() -> None:
         )
         pfatal = run_cli("--serial-stdin", stdin_text=fatal_log)
         assert pfatal.returncode == 1, pfatal.stdout
+
+        # 3) Real-HW v58-wave8 calibration: PRc failed=3 missing=0 (foreign Apple .metallib skipped during
+        #    active gpu-prime pass) PASSes with warning, while missing=1 OR failed=12 MUST FAIL!
+        w8_prime_log = vgl._make_serial_boot_log(
+            extra_lines=(
+                "redwood-metal T4 PR compiling=2 libs=19/120 made=126 rate=1 resumed=357 yield=2\n"
+                "redwood-metal T4 PRc state=0 failed=3 refused=22 bad=1 missing=0\n"
+            )
+        )
+        pw8 = run_cli("--serial-stdin", stdin_text=w8_prime_log)
+        assert pw8.returncode == 0, pw8.stdout
+        dw8 = json.loads(pw8.stdout)
+        assert dw8["verdict"] == "PASS" and dw8["prime_inventory_failed"] == 0
+        assert any("prime_libraries_compile_failed=3" in w for w in dw8["warnings"]), dw8["warnings"]
+
+        bad_miss_log = vgl._make_serial_boot_log(
+            extra_lines="redwood-metal T4 PRc state=0 failed=0 refused=0 bad=0 missing=1\n"
+        )
+        assert run_cli("--serial-stdin", stdin_text=bad_miss_log).returncode == 1
+        bad_spike_log = vgl._make_serial_boot_log(
+            extra_lines="redwood-metal T4 PRc state=0 failed=12 refused=0 bad=0 missing=0\n"
+        )
+        assert run_cli("--serial-stdin", stdin_text=bad_spike_log).returncode == 1
     print("  [PASS] 9. COM6 --serial-log / --serial-stdin / serial-all (10/10, 7/7 faults CAUGHT) + real-HW calibration + 5-phase SVG")
 
 

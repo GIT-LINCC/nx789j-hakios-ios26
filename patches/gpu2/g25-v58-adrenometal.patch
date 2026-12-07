@@ -1,0 +1,80 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -5567,7 +5567,10 @@
+  bool leave=false;
+  {
+   std::lock_guard<std::mutex> lock(_callbackLock);
+-  if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
++  if(!_schedulingDelivered){
++   _schedulingDelivered=YES;leave=true;
++   if(_scheduledHandlers.count){handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
++  }
+  }
+  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
+  // deadlock checks. The queue's completionQueue routes completed handlers only.
+@@ -5622,7 +5625,7 @@
+  }
+  NSArray *scheduledHandlers=nil;
+  bool leaveScheduling=false;
+- NSArray *completedHandlers;
++ NSArray *completedHandlers=nil;
+  {
+   std::lock_guard<std::mutex> lock(_callbackLock);
+   // Metal guarantees scheduled handlers run (ordered before completed handlers) even when a command buffer
+@@ -5630,10 +5633,10 @@
+   // addScheduledHandler: and blocks EGL_ClientWaitSyncKHR on it.
+   if(!_schedulingDelivered){
+    _schedulingDelivered=YES;leaveScheduling=true;
+-   scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
++   if(_scheduledHandlers.count){scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
+   }
+   _completionDelivered=YES;
+-  completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];
++  if(_completedHandlers.count){completedHandlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
+  }
+  if(leaveScheduling){
+   for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
+@@ -5653,16 +5656,25 @@
+  }
+  // The runtime reports Vulkan's DeviceLost as Metal's code 11 (see -error).
+  const bool lost=!self.failedLocally && nmb_command_buffer_metal_error_code(_handle)==11;
+- void (^run)(void)=^{
+-  frontStage(self->traceNumber,self.commitIndex,12);
+-  DetailCommandScope commandScope(self->traceNumber);
++ dispatch_queue_t queue=_queue.completionQueue;
++ if(!queue) {
++  frontStage(traceNumber,self.commitIndex,12);
++  DetailCommandScope commandScope(traceNumber);
+   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
+-  frontStage(self->traceNumber,self.commitIndex,13);
+-  dispatch_group_leave(self->_handlers);
++  frontStage(traceNumber,self.commitIndex,13);
++  dispatch_group_leave(_handlers);
+   if(lost)endRenderServerAfterGpuLoss();
+- };
+- dispatch_queue_t queue=_queue.completionQueue;
+- if(queue)dispatch_async(queue,run);else run();
++ } else {
++  void (^run)(void)=^{
++   frontStage(self->traceNumber,self.commitIndex,12);
++   DetailCommandScope commandScope(self->traceNumber);
++   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
++   frontStage(self->traceNumber,self.commitIndex,13);
++   dispatch_group_leave(self->_handlers);
++   if(lost)endRenderServerAfterGpuLoss();
++  };
++  dispatch_async(queue,run);
++ }
+  frontStage(traceNumber,self.commitIndex,14);
+ }
+ static uint64_t nbMinCommitUs() {
+@@ -5703,7 +5715,8 @@
+   _cpuProf.objcFlushCalls=tCpuProfFlushCalls-_cpuProf.flushCallsStart;
+   _cpuProf.objcEndEncFlushes=tCpuProfEndEncFlushes-_cpuProf.endEncFlushStart;
+  }
+- ENCODE([self submit]);
++ __unsafe_unretained NBCommandBuffer *cb=self;
++ encodeLaterPinned(cb,[cb]{[cb submit];},__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
+  encodeFlush();
+  // NX789J / MiniIOMobileFramebuffer scanout synchronization (G14/v27 async presentation):
+  // Default (gpu-rs-sync=0): wait_scheduled ensures vkQueueSubmit2 has stamped surface->drawn

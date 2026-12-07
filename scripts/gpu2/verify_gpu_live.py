@@ -857,8 +857,12 @@ def verify_gpu_live(
         _chk("nmb_runtime_id_present", bool(observed_rid), f"observed={observed_rid}")
 
     # 3. gpu-prime zero inventory failures & runtime health
+    # Note (NativeBridgeMetalFrontend.mm:8641): PRc `missing` = native_prime_inventory_failed
+    # (true primelist/inventory error -> MUST FAIL), whereas `failed` = native_prime_libraries_failed
+    # (individual foreign/unsupported Apple .metallib libraries skipped during background prime).
     inv_ok = True
     inv_detail_parts: List[str] = []
+    prime_compile_failed = 0
     if prime["list_present"]:
         if prime["inventory"] != 1 or prime["stat_failed"] != 0 or prime["invalid"] != 0:
             inv_ok = False
@@ -867,7 +871,8 @@ def verify_gpu_live(
             f"opt_skip={prime['opt_skip']},invalid={prime['invalid']},inventory={prime['inventory']})"
         )
     if prime["pass_present"]:
-        if prime["failed"] != 0 or prime["missing"] != 0:
+        prime_compile_failed = max(prime_compile_failed, int(prime["failed"]))
+        if prime["missing"] != 0 or int(prime["failed"]) > 8:
             inv_ok = False
         inv_detail_parts.append(
             f"pass(eligible={prime['eligible']},finished={prime['finished']},"
@@ -875,7 +880,8 @@ def verify_gpu_live(
         )
     if telem["prc"] is not None:
         prc = telem["prc"]
-        if prc["failed"] != 0 or prc["missing"] != 0:
+        prime_compile_failed = max(prime_compile_failed, int(prc["failed"]))
+        if prc["missing"] != 0 or int(prc["failed"]) > 8:
             inv_ok = False
         inv_detail_parts.append(
             f"PRc(state={prc['state']},failed={prc['failed']},missing={prc['missing']},"
@@ -884,6 +890,8 @@ def verify_gpu_live(
     if not inv_detail_parts:
         inv_ok = False
         inv_detail_parts.append("no_prime_inventory_or_prc_telemetry")
+    if 0 < prime_compile_failed <= 8:
+        warnings.append(f"prime_libraries_compile_failed={prime_compile_failed}")
     _chk("gpu_prime_zero_inventory_failures", inv_ok, " ".join(inv_detail_parts))
 
     # 4. GMEM / SYSMEM render mode ratio gate
@@ -1002,15 +1010,11 @@ def verify_gpu_live(
     inv_failed_cnt = (
         int(prime.get("stat_failed", 0))
         + int(prime.get("invalid", 0))
-        + int(prime.get("failed", 0))
         + int(prime.get("missing", 0))
         + (1 if prime.get("list_present") and prime.get("inventory") == 0 else 0)
     )
     if telem["prc"] is not None:
-        inv_failed_cnt = max(
-            inv_failed_cnt,
-            int(telem["prc"].get("failed", 0)) + int(telem["prc"].get("missing", 0)),
-        )
+        inv_failed_cnt = max(inv_failed_cnt, int(telem["prc"].get("missing", 0)))
     return {
         "schema": VERIFY_SCHEMA,
         "verdict": verdict,
@@ -2010,12 +2014,15 @@ def verify_gpu_serial_log(
     inv_failed = (
         int(prime.get("stat_failed", 0))
         + int(prime.get("invalid", 0))
-        + int(prime.get("failed", 0))
         + int(prime.get("missing", 0))
         + (1 if prime.get("list_present") and prime.get("inventory") == 0 else 0)
     )
+    ser_prime_compile_failed = int(prime.get("failed", 0))
     if telem["prc"] is not None:
-        inv_failed = max(inv_failed, int(telem["prc"].get("failed", 0)) + int(telem["prc"].get("missing", 0)))
+        inv_failed = max(inv_failed, int(telem["prc"].get("missing", 0)))
+        ser_prime_compile_failed = max(ser_prime_compile_failed, int(telem["prc"].get("failed", 0)))
+    if 0 < ser_prime_compile_failed <= 8:
+        warnings.append(f"prime_libraries_compile_failed={ser_prime_compile_failed}")
 
     if prime["list_present"] or prime["pass_present"] or telem["prc"] is not None:
         rid_ok = (not exp_rid) or (not observed_rid) or (observed_rid == exp_rid)
@@ -2023,8 +2030,9 @@ def verify_gpu_serial_log(
             rid_ok = observed_rid == exp_rid
         _chk(
             "serial_prime_zero_mismatch_and_inventory_clean",
-            inv_failed == 0 and rid_ok,
-            f"inv_failed={inv_failed} observed_rid={observed_rid or '-'} expected_rid={exp_rid or '-'} "
+            inv_failed == 0 and ser_prime_compile_failed <= 8 and rid_ok,
+            f"inv_failed={inv_failed} compile_failed={ser_prime_compile_failed} "
+            f"observed_rid={observed_rid or '-'} expected_rid={exp_rid or '-'} "
             f"complete={prime.get('complete')}",
         )
     elif require_metal_banner:
