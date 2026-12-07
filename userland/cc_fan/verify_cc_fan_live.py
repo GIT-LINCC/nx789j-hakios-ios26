@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-19).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-20).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -17,8 +17,9 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check, ANSI/NUL sanitization)
   - Wave-17 cross-wave read-only regression gate (`--compare BASE_JSON CUR_JSON`,
     `nx789j.fan.diff.v1`, exit code 2 on regression)
-  - Wave-18/19 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
-    /var/jb/usr/bin/sh -c` + ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture +
+  - Wave-18..20 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
+    /var/jb/usr/bin/sh -c` + `stat` allowlisted `--check-install` userland asset probe +
+    ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture +
     `parse_raw_stats_to_telemetry()` zero-shell `--com7-sysctl-only` & seamless fallback when
     ramdisk carries legacy `rw-fanctl` without `json`)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
@@ -31,8 +32,8 @@ Modes:
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
   --series-stdin [--interval-ms MS] [--assume-unplugged]
-  --com7 COM7 [--com7-sysctl-only] [--hot-py PATH] [--expect-profile PROFILE]
-  --com7-sysctl-only [--port COM7] [--hot-py PATH] [--expect-profile PROFILE]
+  --com7 COM7 [--com7-sysctl-only] [--check-install] [--hot-py PATH] [--expect-profile PROFILE]
+  --com7-sysctl-only [--port COM7] [--check-install] [--hot-py PATH] [--expect-profile PROFILE]
   --com7-series N [--port COM7] [--com7-sysctl-only] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --com7-burst N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --serial-log PATH [--expect-boot-silent]
@@ -102,6 +103,25 @@ NULLABLE_INT_KEYS = ("soc_dc", "batt_dc", "batt_soc")
 # Strictly read-only commands used in --com7 mode (never write sysctls or invoke setuid write paths).
 HOT_RUN_SH = "/var/jb/usr/bin/sh"
 ALLOWED_READONLY_SYSCTLS = frozenset({"hw.nx789j_fan_stats"})
+CC_FAN_INSTALL_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "bundle": (
+        "/var/jb/Library/ControlCenter/Bundles/RedwoodFanModule.bundle/RedwoodFanModule",
+        "/System/Library/ControlCenter/Bundles/RedwoodFanModule.bundle/RedwoodFanModule",
+    ),
+    "support_dylib": (
+        "/var/jb/usr/lib/TweakInject/RedwoodCCFanSupport.dylib",
+        "/redwood/lib/RedwoodCCFanSupport.dylib",
+    ),
+    "rw_fanctl": (
+        "/redwood/bin/rw-fanctl",
+        "/var/jb/usr/libexec/rw-fanctl",
+    ),
+}
+CC_FAN_KILL_SWITCH_PATH = "/var/mobile/Library/Preferences/.ccfan_disabled"
+ALLOWED_READONLY_STAT_PATHS = frozenset(
+    [p for paths in CC_FAN_INSTALL_CANDIDATES.values() for p in paths] + [CC_FAN_KILL_SWITCH_PATH]
+)
+HOT_STAT_FIELDS_RE = re.compile(r"type=(\S+)\s+mode=([0-7]{3,4})\s+size=(\d+)(?:\s+link=(.*))?$")
 READONLY_JSON_CMD = (
     "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl json; "
     "else /var/jb/usr/libexec/rw-fanctl json; fi"
@@ -1675,14 +1695,130 @@ def _extract_raw_stats_line(text: str) -> str | None:
     return None
 
 
+def _run_readonly_com7_stat(hot_py: Path, port: str, remote_path: str, timeout_s: int) -> dict[str, Any]:
+    """Execute a strictly allowlisted read-only `hot.py stat <path>` (zero writes, zero PII, Wave 20)."""
+    if remote_path not in ALLOWED_READONLY_STAT_PATHS:
+        raise RuntimeError(f"Refusing non-allowlisted stat path: {remote_path}")
+    proc = subprocess.run(
+        [sys.executable, str(hot_py), "--port", port, "stat", remote_path],
+        capture_output=True,
+        text=False,
+        timeout=timeout_s,
+    )
+    out = _sanitize_serial_bytes(proc.stdout)
+    for line in out.splitlines():
+        s = line.strip()
+        m = HOT_SYSCTL_PREFIX_RE.match(s)
+        if not m:
+            continue
+        st = int(m.group(1))
+        body = m.group(2).strip()
+        if st != 0:
+            return {"present": False, "path": remote_path, "status": st, "detail": body}
+        fm = HOT_STAT_FIELDS_RE.search(body)
+        if fm:
+            kind = fm.group(1)
+            mode_str = fm.group(2)
+            size = int(fm.group(3))
+            link = (fm.group(4) or "").strip()
+            mode_val = int(mode_str, 8)
+            executable = kind == "symlink" or ((mode_val & 0o111) != 0)
+            present = kind == "symlink" or (kind == "file" and size > 0)
+            return {
+                "present": present,
+                "path": remote_path,
+                "status": 0,
+                "type": kind,
+                "mode": mode_str,
+                "size": size,
+                "executable": executable,
+                "link": link,
+            }
+        return {"present": True, "path": remote_path, "status": 0, "detail": body}
+    return {
+        "present": False,
+        "path": remote_path,
+        "status": proc.returncode if proc.returncode != 0 else -1,
+        "detail": out.strip()[:120],
+    }
+
+
+def probe_install_assets_com7(hot_py: Path, port: str, timeout_s: int) -> dict[str, Any]:
+    """Read-only `hot.py stat` verification of deployed CC Fan userland assets (Wave 20)."""
+    assets: dict[str, Any] = {}
+    for key, candidates in CC_FAN_INSTALL_CANDIDATES.items():
+        found: dict[str, Any] | None = None
+        last_res: dict[str, Any] = {"present": False, "path": candidates[0], "status": 2}
+        for path in candidates:
+            res = _run_readonly_com7_stat(hot_py, port, path, timeout_s)
+            last_res = res
+            if res.get("present"):
+                found = res
+                break
+        assets[key] = found if found is not None else last_res
+
+    ks = _run_readonly_com7_stat(hot_py, port, CC_FAN_KILL_SWITCH_PATH, timeout_s)
+    ks_active = bool(ks.get("status") == 0)
+    all_ok = (
+        all(bool(assets[k].get("present")) and bool(assets[k].get("executable", True)) for k in CC_FAN_INSTALL_CANDIDATES)
+        and (not ks_active)
+    )
+    return {
+        "bundle": assets["bundle"],
+        "support_dylib": assets["support_dylib"],
+        "rw_fanctl": assets["rw_fanctl"],
+        "kill_switch_active": ks_active,
+        "kill_switch_path": CC_FAN_KILL_SWITCH_PATH,
+        "all_present": all_ok,
+    }
+
+
+def _attach_install_checks(verdict: dict[str, Any], probe: dict[str, Any]) -> None:
+    """Attach Wave-20 read-only install probe checks to a COM7 live verdict."""
+    verdict["install_probe"] = probe
+    checks = verdict.setdefault("checks", [])
+    items = (
+        ("install_cc_bundle_present", "bundle"),
+        ("install_support_dylib_present", "support_dylib"),
+        ("install_rw_fanctl_present", "rw_fanctl"),
+    )
+    for chk_name, key in items:
+        info = probe.get(key) or {}
+        ok = bool(info.get("present")) and bool(info.get("executable", True))
+        detail = (
+            f"{info.get('path')} (type={info.get('type', '?')} mode={info.get('mode', '?')} size={info.get('size', 0)})"
+            if ok
+            else f"missing or non-executable: {info.get('path')} (status={info.get('status')})"
+        )
+        checks.append({"name": chk_name, "ok": ok, "detail": detail})
+        if ok:
+            verdict["checks_passed"] = int(verdict.get("checks_passed", 0)) + 1
+        else:
+            verdict["checks_failed"] = int(verdict.get("checks_failed", 0)) + 1
+            verdict["verdict"] = "FAIL"
+
+    ks_ok = not bool(probe.get("kill_switch_active"))
+    checks.append({
+        "name": "install_kill_switch_clear",
+        "ok": ks_ok,
+        "detail": "kill-switch absent (enabled)" if ks_ok else f"kill-switch active at {probe.get('kill_switch_path')}",
+    })
+    if ks_ok:
+        verdict["checks_passed"] = int(verdict.get("checks_passed", 0)) + 1
+    else:
+        verdict["checks_failed"] = int(verdict.get("checks_failed", 0)) + 1
+        verdict["verdict"] = "FAIL"
+
+
 def run_com7_live(
     port: str,
     hot_py_arg: str | None,
     expect_profile: str,
     timeout_s: int,
     sysctl_only: bool = False,
+    check_install: bool = False,
 ) -> dict[str, Any]:
-    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_SYSCTL + seamless fallback, Wave 19)."""
+    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_SYSCTL + seamless fallback, Wave 19-20)."""
     hot_py = _find_hot_py(hot_py_arg)
     stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
     raw_stats = _extract_raw_stats_line(stats_out)
@@ -1697,6 +1833,8 @@ def run_com7_live(
         jline = json.dumps(parse_raw_stats_to_telemetry(raw_stats), separators=(",", ":"))
         verdict = verify_telemetry(jline, None, raw_stats, expect_profile=expect_profile)
         verdict["capture_source"] = "com7-sysctl-only"
+        if check_install:
+            _attach_install_checks(verdict, probe_install_assets_com7(hot_py, port, timeout_s))
         return verdict
 
     jline: str | None = None
@@ -1722,6 +1860,8 @@ def run_com7_live(
             diag_out = None
         verdict = verify_telemetry(jline, diag_out, raw_stats, expect_profile=expect_profile)
         verdict["capture_source"] = "com7-rw-fanctl+sysctl"
+        if check_install:
+            _attach_install_checks(verdict, probe_install_assets_com7(hot_py, port, timeout_s))
         return verdict
 
     if raw_stats is not None:
@@ -1729,6 +1869,8 @@ def run_com7_live(
         verdict = verify_telemetry(jline, None, raw_stats, expect_profile=expect_profile)
         verdict["capture_source"] = "com7-sysctl-fallback"
         verdict["fallback_reason"] = fallback_reason or "rw_fanctl_json_unavailable"
+        if check_install:
+            _attach_install_checks(verdict, probe_install_assets_com7(hot_py, port, timeout_s))
         return verdict
 
     return _finalize_verdict(
@@ -2632,6 +2774,28 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
             '<table><thead><tr><th>Serial Suite</th><th>Verdict</th><th>Counts</th></tr></thead>'
             f'<tbody>{rows}</tbody></table>'
         )
+    if isinstance(verdict.get("install_probe"), dict):
+        ip = verdict["install_probe"]
+        rows_list: list[str] = []
+        for asset_k in ("bundle", "support_dylib", "rw_fanctl"):
+            a = ip.get(asset_k) or {}
+            ok = bool(a.get("present")) and bool(a.get("executable", True))
+            rows_list.append(
+                f'<tr><td>{_esc(asset_k)}</td>'
+                f'<td class="{"ok" if ok else "bad"}">{"PRESENT" if ok else "MISSING"}</td>'
+                f'<td>{_esc(a.get("path", "?"))} (mode={_esc(a.get("mode", "?"))} size={_esc(a.get("size", 0))})</td></tr>'
+            )
+        ks_ok = not bool(ip.get("kill_switch_active"))
+        rows_list.append(
+            f'<tr><td>kill_switch</td>'
+            f'<td class="{"ok" if ks_ok else "bad"}">{"CLEAR" if ks_ok else "ACTIVE"}</td>'
+            f'<td>{_esc(ip.get("kill_switch_path", CC_FAN_KILL_SWITCH_PATH))}</td></tr>'
+        )
+        tables_html.append(
+            '<h2>Userland Install Probe (RO stat)</h2>'
+            '<table><thead><tr><th>Asset</th><th>State</th><th>Path / Meta</th></tr></thead>'
+            f'<tbody>{"".join(rows_list)}</tbody></table>'
+        )
     if isinstance(verdict.get("negative_guards"), dict):
         rows = "".join(
             f'<tr><td>{_esc(k)}</td>'
@@ -2795,6 +2959,19 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
         for k, v in verdict["serial_suites"].items():
             lines.append(f"| `{k}` | **{v.get('verdict')}** | `{v.get('checks_passed', 0)}/{v.get('checks_failed', 0)}` |")
 
+    if isinstance(verdict.get("install_probe"), dict):
+        ip = verdict["install_probe"]
+        lines.extend(["", "## Userland Install Probe (RO stat)", "", "| Asset | State | Path / Meta |", "| --- | --- | --- |"])
+        for asset_k in ("bundle", "support_dylib", "rw_fanctl"):
+            a = ip.get(asset_k) or {}
+            ok = bool(a.get("present")) and bool(a.get("executable", True))
+            lines.append(
+                f"| `{asset_k}` | **{'PRESENT' if ok else 'MISSING'}** | "
+                f"`{a.get('path', '?')}` (`mode={a.get('mode', '?')}` `size={a.get('size', 0)}`) |"
+            )
+        ks_ok = not bool(ip.get("kill_switch_active"))
+        lines.append(f"| `kill_switch` | **{'CLEAR' if ks_ok else 'ACTIVE'}** | `{ip.get('kill_switch_path', CC_FAN_KILL_SWITCH_PATH)}` |")
+
     if isinstance(verdict.get("negative_guards"), dict):
         lines.extend(["", "## Negative Tamper Guards", "", "| Tamper Case | Guard |", "| --- | --- |"])
         for k, v in verdict["negative_guards"].items():
@@ -2821,7 +2998,7 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-19).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-20).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
@@ -2858,6 +3035,11 @@ def main(argv: list[str] | None = None) -> int:
         "--com7-sysctl-only",
         action="store_true",
         help="Zero-shell pure OP_SYSCTL read-only capture (`hot.py sysctl hw.nx789j_fan_stats`); works standalone or with --com7 / --com7-series.",
+    )
+    ap.add_argument(
+        "--check-install",
+        action="store_true",
+        help="In --com7 / --com7-sysctl-only, also probe installed CC Fan userland assets via strictly allowlisted read-only `hot.py stat`.",
     )
     ap.add_argument("--port", default="COM7", help="Serial port for --com7-series / --com7-burst / --com7-sysctl-only mode (default: COM7).")
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
@@ -2975,6 +3157,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.expect_profile,
                 args.timeout,
                 sysctl_only=args.com7_sysctl_only,
+                check_install=args.check_install,
             )
         elif args.com7_sysctl_only:
             verdict = run_com7_live(
@@ -2983,6 +3166,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.expect_profile,
                 args.timeout,
                 sysctl_only=True,
+                check_install=args.check_install,
             )
         else:
             ap.error("one of --offline-fixture/--stdin/--json-file/--series/--series-stdin/--serial-log/--serial-stdin/--com7/--com7-sysctl-only/--com7-series/--com7-burst/--compare is required")

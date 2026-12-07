@@ -1479,6 +1479,141 @@ static void test_kernel_permission_gate(void) {
     }
 }
 
+static void test_wave20_cc_ui_state_machine_fuzz(void) {
+    /*
+     * 20,000-step deterministic ASan+UBSan UI state-machine, bilingual formatter,
+     * mode-memory toggle, sysctl write-order & hostile-buffer truncation fuzz.
+     */
+    uint32_t rng = 0xCC20FA11u;
+    rw_fan_mode_t saved_on = RW_FAN_MODE_PERF;
+    unsigned mode_hits[7] = {0};
+    unsigned health_hits[5] = {0};
+    unsigned corrupt_rejected = 0u;
+
+    for (unsigned step = 0u; step < 20000u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint32_t r2 = rng * 2654435761u;
+        rw_fan_telemetry_t t;
+        char raw[384];
+
+        if ((rng % 37u) == 0u) {
+            /* Corrupt / truncated / hostile inputs must reject safely without UB */
+            const char *bad_inputs[] = {
+                "", "not_kv", "ready=1 duty=50", "===bad===",
+                "ready=abc broken=xyz duty=NaN rpm=-1",
+                "verylongkey012345678901234567890123456789=1"
+            };
+            const char *b = bad_inputs[r2 % (sizeof(bad_inputs) / sizeof(bad_inputs[0]))];
+            bool ok = rw_fan_parse_stats(b, &t);
+            assert(!ok && !t.valid);
+            assert(strcmp(rw_fan_health_label(&t), "UNAVAILABLE") == 0);
+            corrupt_rejected++;
+        } else {
+            int ready = ((rng % 19u) == 0u) ? 0 : 1;
+            int broken = ((rng % 23u) == 0u) ? 1 : 0;
+            int stalled = (!broken && (rng % 17u) == 0u) ? 1 : 0;
+            int degraded = (!broken && !stalled && (rng % 13u) == 0u) ? 1 : 0;
+            int lowbatt = ((r2 & 7u) == 0u) ? 1 : 0;
+            int thrash = ((r2 >> 3) % 5u == 0u) ? (int)((r2 >> 6) % 10u) : 0;
+
+            int auto_m = 0;
+            int target = 0;
+            int duty = 0;
+            switch ((r2 >> 10) % 7u) {
+            case 0u: auto_m = 0; target = 0;   duty = 0;   break; /* OFF */
+            case 1u: auto_m = 1; target = 0;   duty = 45;  break; /* QUIET */
+            case 2u: auto_m = 2; target = 0;   duty = 65;  break; /* PERF */
+            case 3u: auto_m = 0; target = 45;  duty = 45;  break; /* LOW */
+            case 4u: auto_m = 0; target = 75;  duty = 75;  break; /* MID */
+            case 5u: auto_m = 0; target = 100; duty = 100; break; /* MAX */
+            default: auto_m = 0; target = 60;  duty = 60;  break; /* MANUAL */
+            }
+            if (broken || stalled || !ready) duty = 0;
+            unsigned rpm = (duty > 0) ? (unsigned)(duty * 180 + (int)(r2 % 5000u)) : 0u;
+            if ((rng % 59u) == 0u) rpm = 999999u; /* exercise RPM sanity clamp */
+            int soc_dc = ((rng % 29u) == 0u) ? -2730 : (300 + (int)((r2 >> 14) % 650u));
+            int batt_dc = ((rng % 31u) == 0u) ? -2730 : (260 + (int)((r2 >> 20) % 210u));
+            int batt_soc = ((rng % 33u) == 0u) ? -1 : (int)((r2 >> 24) % 101u);
+
+            (void)snprintf(raw, sizeof(raw),
+                "ready=%d broken=%d duty=%d want=%d target=%d auto=%d auto_duty=%d running=%d "
+                "dark_pause=0 rpm=%u starts=%u stops=%u batt_dc=%d soc_dc=%d err=%d ramp=%d "
+                "chgr=%d stall=%d kicks=%d recov=%d degraded=%d spin_min=%u thrash=%d lowbatt=%d batt_soc=%d",
+                ready, broken, duty, duty, target, auto_m, (auto_m > 0 ? duty : 0), duty > 0 ? 1 : 0,
+                rpm, 5u + (step % 20u), 4u + (step % 20u), batt_dc, soc_dc, broken ? 2 : 0,
+                ((r2 >> 16) & 1u) ? 1 : 0, ((r2 >> 17) & 1u) ? 1 : 0, stalled, stalled ? 2 : 0,
+                0, degraded, step / 250u, thrash, lowbatt, batt_soc);
+            assert(rw_fan_parse_stats(raw, &t) && t.valid);
+            assert(t.rpm <= RW_FAN_RPM_MAX_SANE);
+
+            rw_fan_mode_t m = rw_fan_classify_mode(&t);
+            assert((unsigned)m < 7u);
+            mode_hits[(unsigned)m]++;
+
+            /* Mode-memory & toggle invariants */
+            saved_on = rw_fan_remember_on_mode(m, saved_on);
+            assert(saved_on == RW_FAN_MODE_PERF || saved_on == RW_FAN_MODE_LOW ||
+                   saved_on == RW_FAN_MODE_MID  || saved_on == RW_FAN_MODE_MAX);
+            rw_fan_mode_t toggled = rw_fan_next_toggle_mode(m, saved_on);
+            if (m != RW_FAN_MODE_OFF) {
+                assert(toggled == RW_FAN_MODE_OFF);
+            } else {
+                assert(toggled == saved_on);
+            }
+            if (m != RW_FAN_MODE_MANUAL) {
+                int sa = -1, sd = -1;
+                bool df = false;
+                assert(rw_fan_mode_to_sysctls(m, &sa, &sd, &df));
+                if (m == RW_FAN_MODE_QUIET || m == RW_FAN_MODE_PERF) {
+                    assert(df && sd == 0 && (sa == 1 || sa == 2));
+                } else {
+                    assert(!df && sa == 0 && sd >= 0 && sd <= 100);
+                }
+            }
+
+            /* Health precedence coverage */
+            const char *hl = rw_fan_health_label(&t);
+            if      (strcmp(hl, "UNAVAILABLE") == 0) health_hits[0]++;
+            else if (strcmp(hl, "FAULT") == 0)       health_hits[1]++;
+            else if (strcmp(hl, "STALLED") == 0)     health_hits[2]++;
+            else if (strcmp(hl, "DEGRADED") == 0)    health_hits[3]++;
+            else if (strcmp(hl, "OK") == 0)          health_hits[4]++;
+            else assert(0);
+        }
+
+        /* Bilingual formatting across tiny(1), small(16), normal(64/160), diag(768), json(1024) buffers */
+        for (int zh = 0; zh <= 1; zh++) {
+            char tiny1[1] = {'Z'};
+            char sm16[16];
+            char cmp[64];
+            char exp[160];
+            rw_fan_format_compact_value(&t, zh != 0, tiny1, sizeof(tiny1));
+            assert(tiny1[0] == '\0');
+            rw_fan_format_compact_value(&t, zh != 0, sm16, sizeof(sm16));
+            assert(sm16[sizeof(sm16) - 1] == '\0' || strlen(sm16) < sizeof(sm16));
+            rw_fan_format_compact_value(&t, zh != 0, cmp, sizeof(cmp));
+            rw_fan_format_expanded_subtitle(&t, zh != 0, exp, sizeof(exp));
+            assert(cmp[0] != '\0' && exp[0] != '\0');
+            if (t.valid && t.broken) {
+                assert(strstr(cmp, zh ? "硬件保护" : "Fault") != NULL);
+            } else if (t.valid && t.ready && t.stalled) {
+                assert(strstr(cmp, zh ? "堵转保护" : "Stall Prot") != NULL);
+            }
+        }
+        char diag[768];
+        char jbuf[1024];
+        rw_fan_format_diag_report(&t, diag, sizeof(diag));
+        rw_fan_format_json_report(&t, jbuf, sizeof(jbuf));
+        size_t jlen = strlen(jbuf);
+        assert(strncmp(jbuf, "{\"schema\":\"nx789j.fan.v1\",", 26) == 0);
+        assert(jlen > 30u && jbuf[jlen - 2] == '}' && jbuf[jlen - 1] == '\n');
+    }
+
+    assert(corrupt_rejected >= 300u);
+    for (unsigned i = 0u; i < 7u; i++) assert(mode_hits[i] >= 500u);
+    for (unsigned i = 0u; i < 5u; i++) assert(health_hits[i] >= 200u);
+}
+
 int main(void) {
     test_v54_kernel_policy();
     test_wave6_ema_and_adaptive_curve();
@@ -1490,6 +1625,7 @@ int main(void) {
     test_wave11_mode_aware_acoustic_ramp();
     test_wave12_combined_alarms_multisize_and_lifecycle();
     test_wave17_six_state_coupled_fuzz();
+    test_wave20_cc_ui_state_machine_fuzz();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -2385,6 +2521,114 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_raw_in.returncode == 0 and json.loads(r_raw_in.stdout)["verdict"] == "PASS"
 
+        # Wave-20: strictly allowlisted read-only `hot.py stat` asset deployment probe (`--check-install`)
+        stat_state_file = tdp / "mock_stat_state.json"
+        mock_stat_hot = tdp / "mock_stat_hot.py"
+        stat_html = tdp / "install_probe.html"
+        stat_md = tdp / "install_probe.md"
+        stat_state_file.write_text(
+            json.dumps({
+                "/var/jb/Library/ControlCenter/Bundles/RedwoodFanModule.bundle/RedwoodFanModule": "status=0: type=file mode=0755 size=209888 link=",
+                "/var/jb/usr/lib/TweakInject/RedwoodCCFanSupport.dylib": "status=0: type=file mode=0755 size=168928 link=",
+                "/redwood/bin/rw-fanctl": "status=0: type=file mode=0755 size=133456 link=",
+            }),
+            encoding="utf-8",
+            newline="\n",
+        )
+        mock_stat_hot.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"STF = Path({str(stat_state_file)!r})\n"
+            f"RAW = {w6_raw!r}\n"
+            "argv = sys.argv[1:]\n"
+            "assert argv[:2] == ['--port', 'COM7'], f'bad port: {argv}'\n"
+            "sub = argv[2]\n"
+            "if sub == 'sysctl':\n"
+            "    assert len(argv) == 4 and argv[3] == 'hw.nx789j_fan_stats'\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + RAW.encode('utf-8') + b'\\x00\\r\\n')\n"
+            "elif sub == 'stat':\n"
+            "    assert len(argv) == 4\n"
+            "    p = argv[3]\n"
+            "    db = json.loads(STF.read_text(encoding='utf-8'))\n"
+            "    if p in db:\n"
+            "        sys.stdout.buffer.write((db[p] + '\\r\\n').encode('utf-8'))\n"
+            "    else:\n"
+            "        sys.stdout.buffer.write((f'status=2: lstat {p}: No such file or directory\\r\\n').encode('utf-8'))\n"
+            "        raise SystemExit(1)\n"
+            "else:\n"
+            "    raise SystemExit(97)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inst_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--com7-sysctl-only", "--check-install",
+                "--expect-profile", "v58-wave6-live",
+                "--hot-py", str(mock_stat_hot),
+                "--report-html", str(stat_html),
+                "--report-md", str(stat_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_inst_ok.returncode == 0, f"--check-install PASS failed:\n{r_inst_ok.stdout}\n{r_inst_ok.stderr}"
+        viok = json.loads(r_inst_ok.stdout)
+        assert viok["verdict"] == "PASS" and viok["install_probe"]["all_present"] is True
+        assert viok["install_probe"]["bundle"]["size"] == 209888 and viok["install_probe"]["kill_switch_active"] is False
+        ih_b = stat_html.read_bytes()
+        im_b = stat_md.read_bytes()
+        assert b"\r" not in ih_b and b"\r" not in im_b
+        ih = ih_b.decode("utf-8")
+        assert "Userland Install Probe (RO stat)" in ih and "<script" not in ih.lower()
+        assert "http://" not in ih and "https://" not in ih
+        assert "## Userland Install Probe (RO stat)" in im_b.decode("utf-8")
+
+        # Negative #1: missing RedwoodCCFanSupport.dylib -> FAIL on install_support_dylib_present
+        stat_state_file.write_text(
+            json.dumps({
+                "/var/jb/Library/ControlCenter/Bundles/RedwoodFanModule.bundle/RedwoodFanModule": "status=0: type=file mode=0755 size=209888 link=",
+                "/redwood/bin/rw-fanctl": "status=0: type=file mode=0755 size=133456 link=",
+            }),
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inst_miss = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-sysctl-only", "--port", "COM7", "--check-install",
+                "--hot-py", str(mock_stat_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_inst_miss.returncode == 1
+        vim = json.loads(r_inst_miss.stdout)
+        assert vim["verdict"] == "FAIL" and vim["install_probe"]["all_present"] is False
+        assert {c["name"]: c["ok"] for c in vim["checks"]}.get("install_support_dylib_present") is False
+
+        # Negative #2: active kill-switch `.ccfan_disabled` -> FAIL on install_kill_switch_clear
+        stat_state_file.write_text(
+            json.dumps({
+                "/var/jb/Library/ControlCenter/Bundles/RedwoodFanModule.bundle/RedwoodFanModule": "status=0: type=file mode=0755 size=209888 link=",
+                "/var/jb/usr/lib/TweakInject/RedwoodCCFanSupport.dylib": "status=0: type=file mode=0755 size=168928 link=",
+                "/redwood/bin/rw-fanctl": "status=0: type=file mode=0755 size=133456 link=",
+                "/var/mobile/Library/Preferences/.ccfan_disabled": "status=0: type=file mode=0644 size=0 link=",
+            }),
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inst_ks = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7-sysctl-only", "--port", "COM7", "--check-install",
+                "--hot-py", str(mock_stat_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_inst_ks.returncode == 1
+        viks = json.loads(r_inst_ks.stdout)
+        assert viks["verdict"] == "FAIL" and viks["install_probe"]["kill_switch_active"] is True
+        assert {c["name"]: c["ok"] for c in viks["checks"]}.get("install_kill_switch_clear") is False
+
     # Direct allowlist security test + Wave-19 100% C rw_fan_core.h <-> Python parse_raw_stats_to_telemetry() zero-drift parity
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
@@ -2417,6 +2661,19 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         try:
             vmod._run_readonly_com7_sysctl(VERIFY_LIVE_PY, "COM7", bad_sysctl, 5)
             raise AssertionError(f"Expected readonly sysctl refusal for {bad_sysctl!r}")
+        except RuntimeError:
+            pass
+    for bad_stat_path in (
+        "/etc/passwd",
+        "/var/mobile/Library/Preferences/com.apple.springboard.plist",
+        "/dev/block/sdf",
+        "/var/jb/../etc/shadow",
+        "/tmp/pwn",
+        "",
+    ):
+        try:
+            vmod._run_readonly_com7_stat(VERIFY_LIVE_PY, "COM7", bad_stat_path, 5)
+            raise AssertionError(f"Expected readonly stat refusal for {bad_stat_path!r}")
         except RuntimeError:
             pass
     for bad_cmd in (
@@ -2454,9 +2711,10 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert 'HOT_RUN_SH = "/var/jb/usr/bin/sh"' in v_src and "ALLOWED_READONLY_SYSCTLS" in v_src
     assert "_run_readonly_com7_sysctl(" in v_src and "_sanitize_serial_bytes(" in v_src and '"v58-wave6-live"' in v_src
     assert "parse_raw_stats_to_telemetry(" in v_src and "--com7-sysctl-only" in v_src and "com7-sysctl-fallback" in v_src
+    assert "ALLOWED_READONLY_STAT_PATHS" in v_src and "_run_readonly_com7_stat(" in v_src and "probe_install_assets_com7(" in v_src and "--check-install" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy rw-fanctl auto-fallback + --com7-sysctl-only + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
 
 
 def run_static_audits() -> None:
