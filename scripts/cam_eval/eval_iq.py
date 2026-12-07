@@ -41,8 +41,15 @@ import tempfile
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
-from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only dashboard hosts (e.g. Linux CI without numpy)
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
+except ImportError:  # pragma: no cover - stdlib-only dashboard hosts
+    ExifTags = Image = ImageDraw = ImageFont = ImageOps = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
@@ -4176,7 +4183,7 @@ def correlate_triage_suspects(
     ) -> None:
         suspects.append({
             "severity": severity,
-            "confidence": round(float(np.clip(confidence, 0.1, 0.99)), 2),
+            "confidence": round(min(0.99, max(0.1, float(confidence))), 2),
             "defect_code": defect_code,
             "pipeline_stage": stage,
             "evidence": evidence,

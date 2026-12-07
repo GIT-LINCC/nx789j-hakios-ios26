@@ -12,8 +12,14 @@ import sys
 import tempfile
 import unittest
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+    from PIL import Image
+    HAS_NUMPY_PIL = True
+except ImportError:  # pragma: no cover - stdlib-only Linux CI fallback
+    np = None  # type: ignore[assignment]
+    Image = None  # type: ignore[assignment]
+    HAS_NUMPY_PIL = False
 
 THIS_DIR = pathlib.Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -2350,7 +2356,7 @@ class TestEvalIQ(unittest.TestCase):
                 [
                     sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
                     "--serial-log", str(ok_log),
-                    "--repo-root", str(THIS_DIR.parents[1]),
+                    "--repo-root", str(THIS_DIR),
                     "--html-out", str(h_out),
                     "--json-out", str(j_out),
                     "--fail-on-regression",
@@ -2375,7 +2381,7 @@ class TestEvalIQ(unittest.TestCase):
                 [
                     sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
                     "--serial-log", str(bad_log),
-                    "--repo-root", str(THIS_DIR.parents[1]),
+                    "--repo-root", str(THIS_DIR),
                     "--fail-on-regression",
                 ],
                 capture_output=True, text=True,
@@ -6101,6 +6107,299 @@ class TestEvalIQ(unittest.TestCase):
 
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 128)
+
+    def test_129_fleet_serial_ble_adv_sanitizer_redacts_only_ble_adv_preserves_real_pii(self) -> None:
+        import fleet_dashboard as fd
+
+        raw = (
+            'mpss-m1: boot #0 MPSS READY in 587 ms\n'
+            'bt: s3 rx LE adv 82:05:30:58:70:92 (ev=4,at=0,rssi=-105,u16=000000,mfg=000000,nm="861234567890123")\n'
+            'mpss-m1: real_leak IMEI=359876543210987\n'
+            'bt: local_non_adv_id=351111222233334\n'
+        )
+        with tempfile.TemporaryDirectory(prefix="test_ble_san_") as td:
+            tdp = pathlib.Path(td)
+            src = tdp / "com6_raw.log"
+            src.write_text(raw, encoding="utf-8", newline="\n")
+            orig_bytes = src.read_bytes()
+
+            eff, info = fd.sanitize_serial_log_for_fleet(src, tdp / "work")
+            self.assertTrue(info["applied"])
+            self.assertEqual(info["ble_adv_redacted_lines"], 1)
+            self.assertNotEqual(eff, src)
+            self.assertEqual(src.read_bytes(), orig_bytes)  # strictly read-only on original!
+            san_txt = eff.read_text(encoding="utf-8")
+            self.assertIn('nm="<BLE_ADV_NAME_REDACTED>"', san_txt)
+            self.assertNotIn("861234567890123", san_txt)
+            # Real PII lines MUST remain untouched so PII_LEAK_DETECTED is never weakened!
+            self.assertIn("IMEI=359876543210987", san_txt)
+            self.assertIn("local_non_adv_id=351111222233334", san_txt)
+
+            # Clean log without BLE 15-digit adv returns original path unchanged
+            clean_src = tdp / "com6_clean.log"
+            clean_src.write_text('bt: s3 rx LE adv 11:22:33:44:55:66 (nm="AirPods")\n', encoding="utf-8", newline="\n")
+            eff2, info2 = fd.sanitize_serial_log_for_fleet(clean_src, tdp / "work2")
+            self.assertEqual(eff2, clean_src)
+            self.assertFalse(info2["applied"])
+            self.assertEqual(info2["ble_adv_redacted_lines"], 0)
+
+    def test_130_fleet_serial_calibrations_eliminate_cold_boot_fps_and_fail_closed_on_real_faults(self) -> None:
+        import fleet_dashboard as fd
+
+        efs_fp = {
+            "schema": "nx789j.efsgate.serial.v1", "readonly": True, "mode": "serial-log", "verdict": "FAIL",
+            "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True, "checks_passed": 8, "checks_failed": 1,
+            "summary": {
+                "snapshot_parts": 4, "snapshot_kib": 12416, "verify_clean_count": 0, "shutdown_clean_seen": False,
+                "rollback_ok_count": 0, "rmtfs_shadow_open_count": 2, "rmts_iovec_fatal_count": 0, "denied_count": 0, "tamper_count": 0,
+            },
+            "failures": ["serial_verify_clean_present: verify_clean_count=0"],
+            "checks": [
+                {"name": "serial_zero_pii", "pass": True, "detail": "clean"},
+                {"name": "serial_verify_clean_present", "pass": False, "detail": "verify_clean_count=0"},
+            ],
+        }
+        store_fp = {
+            "schema": "nx789j.store.serial.v1", "readonly": True, "mode": "serial-log", "verdict": "FAIL",
+            "overall_pass": False, "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True,
+            "checks_passed": 5, "checks_failed": 1, "fatal_errors": [], "secret_leaks": [], "rewrites": [],
+            "failures": ["serial_plaintext_ipa_rewrite: no plaintext IPA rewrite OK line found"],
+            "checks": [
+                {"name": "serial_zero_secret_leak", "pass": True, "detail": "0"},
+                {"name": "serial_appstored_dylib_loaded", "pass": True, "detail": "ok"},
+                {"name": "serial_path_b_armed", "pass": True, "detail": "ok"},
+                {"name": "serial_plaintext_ipa_rewrite", "pass": False, "detail": "none"},
+                {"name": "serial_zero_fatal_store_mi_errors", "pass": True, "detail": "0"},
+                {"name": "serial_zero_store_crashes", "pass": True, "detail": "0"},
+            ],
+        }
+        gpu_fp = {
+            "schema": "nx789j.gpu.serial.v1", "readonly": True, "mode": "serial-log-replay", "verdict": "FAIL",
+            "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True, "gpu_faults": 0, "gpu_fault_detected": False,
+            "prime_inventory_failed": 0, "checks_passed": 9, "checks_failed": 1,
+            "failures": ["serial_redwood_metal_banner_present: rev=None tags=[]"],
+            "warnings": ["app_metal_problem_warnings=2"],
+            "checks": [
+                {"name": "serial_zero_pii", "pass": True, "detail": "ok"},
+                {"name": "serial_redwood_metal_banner_present", "pass": False, "detail": "rev=None"},
+            ],
+        }
+        benign_log = (
+            "redwood-metal: backboardd opened AdrenoMetal a4f768f6+G26-v58 + m2v 87a869f7+0096 (cache=/tmp CLKU=MiniIOSurface: opened\n"
+            "gpu2-metal[SBRendererService 219]: problem: native-metal: newLibraryWithSource: program_source:420:10: fatal error: 'CIKernelMetalLib.h' file not found\n"
+            "gpu2-metal[Measure 392]: problem: native-metal: render pipeline refused: render pipeline: Translation { error: Unsupported(Unsupported { feature: Tessellation\n"
+        )
+
+        cal_res, cals = fd.calibrate_serial_log_verdicts([("efs", efs_fp), ("st", store_fp), ("gpu", gpu_fp)], benign_log, strict_serial=False)
+        codes = [c["code"] for c in cals]
+        self.assertIn("EFSGATE_ZERO_SSR_COLD_BOOT_CALIBRATED", codes)
+        self.assertIn("STORE_NO_DOWNLOAD_TRIGGERED_CALIBRATED", codes)
+        self.assertIn("GPU_METAL_BANNER_UART_INTERLEAVE_CALIBRATED", codes)
+        self.assertIn("GPU_BENIGN_STOCK_SHADER_WARN_CALIBRATED", codes)
+        fleet_cal = fd.build_fleet_summary(cal_res)
+        self.assertEqual(fleet_cal["verdict"], "PASS", fleet_cal)
+        self.assertEqual(fleet_cal["counts"]["p0_critical"], 0)
+        self.assertEqual(fleet_cal["counts"]["p1_high"], 0)
+        self.assertEqual(fleet_cal["counts"]["p2_medium"], 0)
+
+        # strict_serial=True MUST preserve raw uncalibrated failures
+        raw_res, raw_cals = fd.calibrate_serial_log_verdicts([("efs", efs_fp), ("st", store_fp), ("gpu", gpu_fp)], benign_log, strict_serial=True)
+        self.assertEqual(raw_cals, [])
+        self.assertEqual(fd.build_fleet_summary(raw_res)["counts"]["subsystems_fail"], 3)
+
+        # Negative fail-closed guards: real tamper / real store fatal / real GPU compile_failed or backboardd problem MUST NOT calibrate!
+        efs_tamper = dict(efs_fp, summary=dict(efs_fp["summary"], tamper_count=1))
+        st_fatal = dict(store_fp, fatal_errors=["AMS-505"])
+        gpu_real_fail = dict(gpu_fp, failures=["serial_prime_zero_mismatch_and_inventory_clean: compile_failed=18"])
+        gpu_bad_warn = dict(gpu_fp, verdict="PASS", checks_failed=0, failures=[], warnings=["app_metal_problem_warnings=1"])
+        bad_log = "gpu2-metal[backboardd 25]: problem: native-metal: unexpected shader crash\n"
+
+        neg_res, neg_cals = fd.calibrate_serial_log_verdicts(
+            [("efs", efs_tamper), ("st", st_fatal), ("gpu1", gpu_real_fail)], benign_log, strict_serial=False
+        )
+        self.assertEqual(neg_cals, [])
+        self.assertEqual(fd.build_fleet_summary(neg_res)["counts"]["subsystems_fail"], 3)
+
+        neg_warn_res, neg_warn_cals = fd.calibrate_serial_log_verdicts([("gpu", gpu_bad_warn)], bad_log, strict_serial=False)
+        self.assertEqual(neg_warn_cals, [])
+        self.assertEqual(fd.build_fleet_summary(neg_warn_res)["verdict"], "WARN")
+
+    def test_131_fleet_silicon_wave_snapshot_and_multiwave_trend_boot_thermal_svg_and_bundle(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_sil_trend_") as td:
+            tdp = pathlib.Path(td)
+            specs = [
+                ("t155-full-platform-v58-wave9", "6f715388", 72.3, 540, 1958400, 100, 894, None, None, 12, 14, 34579, 55.7, 67.2, ""),
+                ("t155-full-platform-v58-wave10", "421eff0e", 76.4, 459, 3513600, 100, 859, None, None, 13, 14, 34575, 44.8, 78.4, ""),
+                ("t155-full-platform-v58-wave11", "6a225ff5", 62.8, 428, 1017600, 0, 10027, 7, 121, 13, 14, 33780, 42.8, 86.1, "online cpu mask 0x7f\n"),
+            ]
+            snaps: List[Tuple[str, Dict[str, Any]]] = []
+            for dname, sha, boot_s, soc_dc, pkhz, pbusy, cl5, acpu, ma, c7p, c7t, c7ms, tmin, tmax, cmask in specs:
+                wd = tdp / dname
+                (wd / "fleet_live_bundle_01" / "verdicts").mkdir(parents=True)
+                dark_out = (
+                    (f"hw.ncpu: 7\nhw.activecpu: {acpu}\n" if acpu is not None else "")
+                    + f"perf_khz=384000/3072000 busy0=1% prime_khz={pkhz}/3513600 busy1={pbusy}% soc_dc={soc_dc} cl5={cl5} ddr_ib=0x200 gslp=2000\n"
+                    + (f"kern.redwood.battery_current_ma: {ma}\nkern.redwood.battery_temperature_c: 35\n" if ma is not None else "")
+                )
+                acc = {
+                    "trial": dname, "git_commit": sha, "boot_to_com7_s": boot_s,
+                    "checks": {"ips_after_ui": 0, "dark_t60s": {"rc": 0, "out": dark_out}},
+                }
+                (wd / f"{dname}_accept.json").write_text(json.dumps(acc) + "\n", encoding="utf-8", newline="\n")
+                (wd / "fleet_live_bundle_01" / "fleet_summary.json").write_text(
+                    json.dumps({"live_com7_summary": {"jobs_pass": c7p, "jobs_total": c7t, "total_elapsed_ms": c7ms, "total_retries": 0}}) + "\n",
+                    encoding="utf-8", newline="\n",
+                )
+                (wd / "fleet_live_bundle_01" / "verdicts" / "sysopt.json").write_text(
+                    json.dumps({
+                        "schema": "nx789j.sysopt.verify.v1", "verdict": "PASS", "readonly": True,
+                        "parsed": {"cpu_stats": {"soc_dc": soc_dc, "prime_khz": pkhz, "busy1_pct": pbusy}, "bright_power": {"cl5": cl5}, "health": {"ips_total": 0}},
+                    }) + "\n",
+                    encoding="utf-8", newline="\n",
+                )
+                com6_txt = (
+                    f"mpss-m1: boot #0 MPSS READY in 587 ms\n"
+                    f"dcpu: governor: cpu 3072000 kHz prime {pkhz} kHz GPU 342 MHz hottest {tmax} C\n"
+                    f"dcpu: governor: cpu 384000 kHz prime {pkhz} kHz GPU 342 MHz hottest {tmin} C\n"
+                    f"{cmask}"
+                )
+                (wd / f"com6_{dname}.log").write_text(com6_txt, encoding="utf-8", newline="\n")
+                snap = fd.extract_silicon_wave_snapshot(wd, tdp, replay_com6=False)
+                # Inject one clean PASS subsystem so trend verdict is PASS
+                snap["subsystems"] = [{"key": "cam_serial", "name": "Camera COM6", "schema": "nx789j.cam.serial.v1", "status": "PASS", "checks_passed": 8, "checks_failed": 0, "safety_breaches": []}]
+                snap["counts"]["subsystems_total"] = 1
+                snap["counts"]["subsystems_pass"] = 1
+                snap["verdict"] = "PASS"
+                snap["overall_pass"] = True
+                snaps.append((snap["wave_name"], snap))
+
+            led = fd.build_fleet_trend_ledger(snaps)
+            self.assertTrue(led["overall_pass"], led)
+            self.assertTrue(led["has_silicon_telemetry"])
+            self.assertEqual(led["latest_cold_boot_s"], 62.8)
+            self.assertEqual(led["net_cold_boot_delta_s"], -9.5)
+            self.assertEqual(led["latest_soc_temp_c"], 42.8)
+            self.assertEqual(led["net_soc_temp_delta_c"], -11.2)
+            self.assertEqual(led["latest_psci_cl5"], 10027)
+            self.assertEqual(led["latest_active_cpus"], 7)
+            self.assertEqual(led["latest_dark_batt_current_ma"], 121)
+
+            md = fd.render_fleet_trend_markdown(led)
+            self.assertIn("Real-Silicon Cold-Boot, Thermal & Power Evolution", md)
+            self.assertIn("62.8", md)
+            self.assertIn("+121", md)
+            csv_txt = fd.format_fleet_trend_csv(led)
+            self.assertEqual(csv_txt.count("\r"), 0)
+            self.assertIn("cold_boot_s", csv_txt.splitlines()[0])
+            self.assertIn("dark_batt_current_ma", csv_txt.splitlines()[0])
+
+            ht = fd.render_fleet_trend_html(led)
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertIn("Real-Silicon Cold-Boot &amp; Thermal Evolution", ht)
+            self.assertIn("<svg ", ht)
+            self.assertNotIn("<script", ht.lower())
+            self.assertNotIn("http://", ht.lower())
+            self.assertNotIn("https://", ht.lower())
+
+            tb = tdp / "signed_silicon_trend"
+            man = fd.export_fleet_trend_bundle(led, tb)
+            self.assertTrue(man["self_verify_ok"])
+            vt = fd.verify_bundle_tree(tb, require_pass=True)
+            self.assertTrue(vt["overall_pass"], vt)
+            self.assertEqual(vt["checks_passed"], 7)
+
+    def test_132_fleet_cli_silicon_trend_dirs_natural_order_and_compare_fleet_silicon_diff(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_sil_cli_") as td:
+            tdp = pathlib.Path(td)
+            # Minimal mock repo with one --serial-log verifier
+            mrepo = tdp / "mock_repo"
+            (mrepo / "scripts" / "cam_eval").mkdir(parents=True)
+            mock_v = mrepo / "scripts" / "cam_eval" / "verify_cam_live.py"
+            mock_v.write_text(
+                "import argparse, json, pathlib\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--serial-log', type=pathlib.Path)\n"
+                "ap.add_argument('--json', action='store_true')\n"
+                "a = ap.parse_args()\n"
+                "print(json.dumps({'schema': 'nx789j.cam.serial.v1', 'readonly': True, 'verdict': 'PASS', 'checks_passed': 8, 'checks_failed': 0, 'failures': []}))\n",
+                encoding="utf-8", newline="\n",
+            )
+            wdirs = []
+            for lbl, boot_s, soc_dc in [("t155-v58-wave9", 72.3, 540), ("t155-v58-wave10", 76.4, 459), ("t155-v58-wave11", 62.8, 428)]:
+                wd = tdp / lbl
+                wd.mkdir()
+                (wd / f"{lbl}_accept.json").write_text(
+                    json.dumps({"trial": lbl, "git_commit": "abcdef1", "boot_to_com7_s": boot_s, "checks": {"ips_after_ui": 0, "dark_t60s": {"out": f"soc_dc={soc_dc} cl5=5000\n"}}}) + "\n",
+                    encoding="utf-8", newline="\n",
+                )
+                (wd / f"com6_{lbl}.log").write_text("mpss-m1: boot #0 MPSS READY in 580 ms\ndcpu: governor: cpu 384000 kHz prime 1017600 kHz GPU 342 MHz hottest 44.0 C\n", encoding="utf-8", newline="\n")
+                wdirs.append(wd)
+
+            tb = tdp / "cli_sil_trend_bundle"
+            jout = tdp / "cli_sil_trend.json"
+            # Intentionally pass unsorted order: wave11, wave9, wave10 -> CLI MUST sort chronologically wave9 -> wave10 -> wave11!
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--repo-root", str(mrepo),
+                    "--silicon-trend-dirs", str(wdirs[2]), str(wdirs[0]), str(wdirs[1]),
+                    "--export-trend-bundle", str(tb),
+                    "--json-out", str(jout),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            led = json.loads(jout.read_text(encoding="utf-8"))
+            self.assertEqual([row["wave"] for row in led["rows"]], ["v58-wave9", "v58-wave10", "v58-wave11"])
+            self.assertEqual(led["net_cold_boot_delta_s"], -9.5)
+            self.assertEqual(led["net_soc_temp_delta_c"], -11.2)
+
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(tb), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+
+            # Verify compare_fleet_summaries() silicon_diff
+            s9 = fd.extract_silicon_wave_snapshot(wdirs[0], mrepo, replay_com6=True)
+            s11 = fd.extract_silicon_wave_snapshot(wdirs[2], mrepo, replay_com6=True)
+            diff = fd.compare_fleet_summaries(s9, s11)
+            self.assertTrue(diff["overall_pass"])
+            self.assertEqual(diff["silicon_diff"]["delta_cold_boot_s"], -9.5)
+            self.assertEqual(diff["silicon_diff"]["delta_soc_temp_c"], -11.2)
+            self.assertIn("Real-Silicon Boot / Thermal Delta", fd.render_fleet_diff_markdown(diff))
+
+    def test_133_wave38_serial_calibrations_html_xss_and_133_test_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        sub = {"schema": "nx789j.cam.serial.v1", "verdict": "PASS", "readonly": True, "checks_passed": 8, "checks_failed": 0}
+        fl = fd.build_fleet_summary([("c", sub)])
+        fl["serial_log_calibrations"] = [{
+            "subsystem": "com6_prefilter",
+            "code": "BLE_ADV_DIGIT_NAME_REDACTED",
+            "original_issue": "<script>ble()</script>",
+            "reason": "redacted external BLE adv",
+        }]
+        fl["silicon_telemetry"] = {"git_commit": "<script>g()</script>", "cold_boot_s": 62.8, "soc_temp_c": 42.8, "psci_cl5": 10027}
+        ht = fd.render_fleet_html(fl)
+        self.assertEqual(ht.count("\r"), 0)
+        self.assertNotIn("<script>ble()</script>", ht)
+        self.assertIn("&lt;script&gt;ble()&lt;/script&gt;", ht)
+        self.assertNotIn("<script>g()</script>", ht)
+        self.assertIn("&lt;script&gt;g()&lt;/script&gt;", ht)
+        md = fd.render_fleet_markdown(fl)
+        self.assertIn("BLE_ADV_DIGIT_NAME_REDACTED", md)
+        self.assertIn("62.8s", md)
+        dig = fd.render_live_digest_markdown(fl)
+        self.assertIn("COM6 Cold-Boot Calibrations (1)", dig)
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 133)
 
 
 if __name__ == "__main__":

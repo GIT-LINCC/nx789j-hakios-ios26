@@ -254,3 +254,23 @@ python3 scripts/cam_eval/fleet_dashboard.py \
 | `HLClip%` / `ShadowCrush%` | `<= 2.5%` / `<= 1.5%` (unless scene ref exceeds) |
 | `DoubleEdge` (monotonic staircase) | `<= 0.10` (zero multi-frame ghosting) |
 | Composite `ObjParity/10` | `>= 9.00 / 10.00` |
+
+## 7. Real-Silicon COM6 Zero-False-Positive Calibration & Multi-Wave Evolution (`fleet_dashboard.py`)
+
+When auditing real captured NX789J COM6 boot logs (`--serial-log`) or comparing chronological silicon trials (`--silicon-trend-dirs`), `fleet_dashboard.py` eliminates known cold-boot-only false positives transparently (recorded under `serial_log_calibrations`, disabled via `--strict-serial`) while keeping 100% of real safety and hardware gates fail-closed:
+
+- **`BLE_ADV_DIGIT_NAME_REDACTED`**: Redacts ONLY external over-the-air BLE scan advertisements (`bt: s3 rx LE adv ... nm="<15-19d>"`) inside a temp copy so passerby room beacons do not trigger spurious `PII_LEAK_DETECTED` across unrelated verifiers (real IMEI/IMSI/ICCID anywhere else remains untouched and triggers `P0_CRITICAL`).
+- **`EFSGATE_ZERO_SSR_COLD_BOOT_CALIBRATED`**: Calibrates `serial_verify_clean_present: verify_clean_count=0` on clean zero-SSR resident cold boots (requires 4/4 LUN5 RO snapshot + 2 EFS-RAM shadow opens + 0 tamper/denied/iovec/PII).
+- **`STORE_NO_DOWNLOAD_TRIGGERED_CALIBRATED`**: Calibrates `serial_plaintext_ipa_rewrite` on idle cold boots when `redwood_store` is armed with 0 downloads triggered and 0 fatal/crashes/leaks.
+- **`GPU_METAL_BANNER_UART_INTERLEAVE_CALIBRATED` & `GPU_BENIGN_STOCK_SHADER_WARN_CALIBRATED`**: Handles UART-interleaved `AdrenoMetal ... + m2v ... (` banners and benign stock iOS 26 `SBRendererService`/`Measure` CoreImage/Tessellation shader warnings when `gpu_faults=0` and `prime_inventory_failed=0` (real GPU prime failures such as `compile_failed=18` remain `P0_CRITICAL`).
+
+```bash
+# Zero-FP COM6 serial audit (add --strict-serial for raw uncalibrated output)
+python scripts/cam_eval/fleet_dashboard.py --serial-log com6_v58_wave11.log --fail-on-regression
+
+# Chronological real-silicon evolution (cold boot, thermal, prime/CL5, COM7 KPI, COM6 audit) + signed trend bundle
+python scripts/cam_eval/fleet_dashboard.py \
+  --silicon-trend-dirs t155-full-platform-v58-wave9 t155-full-platform-v58-wave10 t155-full-platform-v58-wave11 \
+  --export-trend-bundle out/silicon_trend_bundle --fail-on-regression
+python scripts/cam_eval/fleet_dashboard.py --verify-bundle-tree out/silicon_trend_bundle --require-pass
+```
