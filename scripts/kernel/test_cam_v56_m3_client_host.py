@@ -83,6 +83,12 @@ def gate1_static_hygiene():
     assert "sp_clamp_freerun_adrc(isp->drc)" in isp_c and "m3_drc = sp_clamp_freerun_adrc(m3_drc);" in isp_c, (
         "camera_isp_spectra.c must route both sp_render_still_m4_via_cam3ad and non-HDR M3 through sp_clamp_freerun_adrc"
     )
+    assert "sp_m3_parse_mf_engine_prefer_stock(" in isp_c and "stock_so=%u" in isp_c, (
+        "camera_isp_spectra.c must default to Stock libmfnr_network.so and log stock_so=%u"
+    )
+    assert "cam3ad_mfnr_ensure_mode(" in c_main and "mfnr_init_rc=%d" in c_main and "stock_so=%u" in c_main, (
+        "cam3ad_main.c must lazily load Night XML mode and log explicit stock_so/mfnr_init_rc diagnostics"
+    )
 
     print(f"Gate 1 PASS: {len(CHECK_FILES)} files CR=0, 0 forbidden tokens, park_m4_warm NULL-out_dst + client wiring verified")
 
@@ -221,7 +227,22 @@ static void test_routing_matrix(void) {
     assert(sp_m3_parse_force_mode("hdr") == SP_M3_FORCE_HDR);
     assert(sp_m3_parse_force_mode("auto") == SP_M3_FORCE_AUTO);
     assert(sp_m3_parse_force_mode(NULL) == SP_M3_FORCE_AUTO);
-    printf("  [2A] 15-case sp_m3_decide_still_route matrix PASS\n");
+    /* 15. Wave 14 engine selector: defaults to Stock libmfnr_network.so (true); honors ocl/c/0/off/fallback */
+    assert(sp_m3_parse_mf_engine_prefer_stock(NULL) == true);
+    assert(sp_m3_parse_mf_engine_prefer_stock("") == true);
+    assert(sp_m3_parse_mf_engine_prefer_stock("   \r\n") == true);
+    assert(sp_m3_parse_mf_engine_prefer_stock("stock") == true);
+    assert(sp_m3_parse_mf_engine_prefer_stock("auto\n") == true);
+    assert(sp_m3_parse_mf_engine_prefer_stock("1") == true);
+    assert(sp_m3_parse_mf_engine_prefer_stock("ocl") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock("OCL\r\n") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock(" c \n") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock("0") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock("off") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock("OFF\n") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock("fallback") == false);
+    assert(sp_m3_parse_mf_engine_prefer_stock("FALLBACK\r\n") == false);
+    printf("  [2A] 15-case sp_m3_decide_still_route + Wave 14 Stock-default engine selector matrix PASS\n");
 }
 
 static void test_bhist_and_exposure(void) {

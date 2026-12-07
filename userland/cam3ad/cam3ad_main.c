@@ -376,6 +376,8 @@ typedef struct {
 	/* Step 2 M3+M4 Multi-Frame MFNR / RawHDR / DeghostHDR lazy runtime */
 	cam3ad_mfnr_ctx_t    mfnr_ctx;
 	bool                 mfnr_tried;
+	bool                 mfnr_night_tried;
+	int32_t              mfnr_init_rc;
 	bool                 m3_shims_registered;
 	uint8_t             *m3_mf_shm;
 	size_t               m3_mf_shm_len;
@@ -2696,8 +2698,36 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		if (cam3ad_mfnr_resolve_xml_path(etc_dir, NX_MFNR_MODE_NORMAL, false, xml_path, sizeof(xml_path)) != 0) {
 			(void)cam3ad_mfnr_resolve_xml_path(st->lib_dir, NX_MFNR_MODE_NORMAL, false, xml_path, sizeof(xml_path));
 		}
-		(void)cam3ad_mfnr_init(&st->mfnr_ctx, &st->elf, xml_path[0] ? xml_path : NULL,
+		st->mfnr_init_rc = cam3ad_mfnr_init(&st->mfnr_ctx, &st->elf, xml_path[0] ? xml_path : NULL,
 		    NX_MFNR_MODE_NORMAL, true);
+		if (st->mfnr_init_rc == 0) {
+			fprintf(stderr,
+			    "cam3ad: Stock libmfnr_network.so init OK (mode=%d hdr_ready=%u xml=%s)\n",
+			    st->mfnr_ctx.mode_id, st->mfnr_ctx.hdr_ready ? 1u : 0u,
+			    st->mfnr_ctx.xml_path[0] ? st->mfnr_ctx.xml_path : "(none)");
+		} else {
+			fprintf(stderr,
+			    "cam3ad: Stock libmfnr_network.so init FAILED mfnr_init_rc=%d "
+			    "(unres tflite=%u model=%u mfnr=%u xml=%s)\n",
+			    st->mfnr_init_rc, st->mfnr_ctx.unres_tflite, st->mfnr_ctx.unres_model,
+			    st->mfnr_ctx.unres_mfnr, xml_path[0] ? xml_path : "(missing)");
+		}
+		fflush(stderr);
+	}
+	if (st->mfnr_ctx.initialized && !st->mfnr_night_tried &&
+	    (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) == 0u &&
+	    (req->flags & CAM3AD_M3_MF_F_NIGHT_MODE) != 0u &&
+	    req->camera_id != 30u) {
+		st->mfnr_night_tried = true;
+		char night_xml[512] = { 0 }, etc_dir[512] = { 0 };
+		snprintf(etc_dir, sizeof(etc_dir), "%s/etc_camera", st->lib_dir);
+		if (cam3ad_mfnr_resolve_xml_path(etc_dir, NX_MFNR_MODE_NIGHT, false, night_xml, sizeof(night_xml)) != 0) {
+			(void)cam3ad_mfnr_resolve_xml_path(st->lib_dir, NX_MFNR_MODE_NIGHT, false, night_xml, sizeof(night_xml));
+		}
+		int nrc = cam3ad_mfnr_ensure_mode(&st->mfnr_ctx, night_xml[0] ? night_xml : NULL, NX_MFNR_MODE_NIGHT);
+		fprintf(stderr, "cam3ad: Stock libmfnr_network.so Night XML (mode=%d) %s rc=%d xml=%s\n",
+		    NX_MFNR_MODE_NIGHT, (nrc == 0) ? "OK" : "FAILED", nrc, night_xml[0] ? night_xml : "(missing)");
+		fflush(stderr);
 	}
 	const bool skip_m4 = (req->flags & CAM3AD_M3_MF_F_SKIP_M4_ISP) != 0u;
 	const uint32_t req_sid = (req->camera_id == 2u) ? 3u : 1u;
@@ -2752,10 +2782,14 @@ cam3ad_handle_render_still_mf(cam3ad_state_t *st, const cam3ad_m3_mf_req_t *req,
 		free(raw_tmp);
 	}
 	if (resp->status == 0) st->frames_m3_mf++;
+	const uint32_t used_stock_so = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
+	const uint32_t used_ocl_fb   = ((resp->resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
 	fprintf(stderr,
-	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d flags=%#x m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) "
-	    "m4=%.1fms tot=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB\n",
-	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status, resp->resp_flags,
+	    "cam3ad: M3_MF_STILL sid=%u cam_id=%u route=%u N=%u+%u status=%d stock_so=%u ocl=%u mfnr_init_rc=%d "
+	    "flags=%#x ocl_disp=%u m3=%.1fms(u=%.1f/a=%.1f/p=%.1f) m4=%.1fms tot=%.1fms "
+	    "snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB\n",
+	    req_sid, req->camera_id, resp->route_used, resp->normal_used, resp->short_used, resp->status,
+	    used_stock_so, used_ocl_fb, st->mfnr_init_rc, resp->resp_flags, resp->ocl_dispatches,
 	    (double)(resp->m3_unpack_us + resp->m3_algo_us + resp->m3_pack_us) / 1000.0,
 	    (double)resp->m3_unpack_us / 1000.0, (double)resp->m3_algo_us / 1000.0,
 	    (double)resp->m3_pack_us / 1000.0, (double)resp->m4_isp_us / 1000.0,

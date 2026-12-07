@@ -3380,6 +3380,32 @@ sp_m3_parse_force_mode(const char *s)
 	return SP_M3_FORCE_AUTO;
 }
 
+bool
+sp_m3_parse_mf_engine_prefer_stock(const char *s)
+{
+	if (s == NULL) {
+		return true;
+	}
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') {
+		s++;
+	}
+	size_t len = strlen(s);
+	while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t' ||
+	                    s[len - 1u] == '\r' || s[len - 1u] == '\n')) {
+		len--;
+	}
+	if (len == 0u) {
+		return true;
+	}
+	if ((len == 1u && (s[0] == '0' || s[0] == 'c' || s[0] == 'C')) ||
+	    (len == 3u && (strncmp(s, "ocl", 3u) == 0 || strncmp(s, "OCL", 3u) == 0 ||
+	                   strncmp(s, "off", 3u) == 0 || strncmp(s, "OFF", 3u) == 0)) ||
+	    (len == 8u && (strncmp(s, "fallback", 8u) == 0 || strncmp(s, "FALLBACK", 8u) == 0))) {
+		return false;
+	}
+	return true;
+}
+
 float
 sp_m3_bhist_highlight_clip_pct(const uint32_t *bhist_y, uint32_t num_bins)
 {
@@ -4057,20 +4083,21 @@ static bool
 sp_m3_prefer_stock_so_engine(void)
 {
 	const char *env = getenv("REDWOOD_CAM_M3_MF_ENGINE");
-	if (env != NULL && (strcmp(env, "stock") == 0 || strcmp(env, "auto") == 0)) {
-		return true;
+	if (env != NULL && env[0] != '\0') {
+		return sp_m3_parse_mf_engine_prefer_stock(env);
 	}
 	int kfd = open("/private/var/tmp/redwood_m3_mf_engine", O_RDONLY);
 	if (kfd >= 0) {
-		char b[16] = { 0 };
+		char b[24] = { 0 };
 		ssize_t n = read(kfd, b, sizeof(b) - 1);
 		close(kfd);
-		if (n >= 4 && (strncmp(b, "stock", 5) == 0 || strncmp(b, "auto", 4) == 0)) {
-			return true;
+		if (n > 0) {
+			return sp_m3_parse_mf_engine_prefer_stock(b);
 		}
 	}
-	/* Default: deterministic 32-kernel Stock OpenCL C engine (0 GPU-delegate risk & -20 MiB RSS). */
-	return false;
+	/* Wave 14 Default: genuine Stock libmfnr_network.so (USED_STOCK_SO=1); override with
+	 * REDWOOD_CAM_M3_MF_ENGINE=ocl|c|0|off|fallback (or /private/var/tmp/redwood_m3_mf_engine) for A/B. */
+	return true;
 }
 
 bool
@@ -5265,10 +5292,13 @@ isp_spectra_render_still_m3_mf_nv12_ex(const struct isp *isp, const struct redwo
 	if (spectra_ms_out != NULL) {
 		*spectra_ms_out = total_ms;
 	}
+	const uint32_t used_stock_so = ((resp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_SO) != 0u) ? 1u : 0u;
+	const uint32_t used_ocl_fb   = ((resp.resp_flags & CAM3AD_M3_RESP_F_USED_STOCK_OCL) != 0u) ? 1u : 0u;
 	redwood_camera_say("spectra-m3: M3+M4 fusion OK sid=%u cam_id=%u route=%u N=%u+%u (used=%u+%u) %ux%u in %.1f ms "
-	    "(m3=%.1fms m4=%.1fms ipc=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% svm=%uKB rss=%uKB pred=%uMB flags=%#x)",
+	    "(stock_so=%u ocl=%u ocl_disp=%u m3=%.1fms m4=%.1fms ipc=%.1fms snr=+%.2fdB hl=%.1f%% ghost=%.1f%% "
+	    "svm=%uKB rss=%uKB pred=%uMB flags=%#x)",
 	    f->sensor, req.camera_id, resp.route_used, num_normal, num_short, resp.normal_used, resp.short_used,
-	    width, height, total_ms,
+	    width, height, total_ms, used_stock_so, used_ocl_fb, resp.ocl_dispatches,
 	    (double)(resp.m3_unpack_us + resp.m3_algo_us + resp.m3_pack_us) / 1000.0,
 	    (double)resp.m4_isp_us / 1000.0, (double)resp.total_us / 1000.0,
 	    resp.m3_snr_gain_db, resp.m3_hl_recovery_pct, resp.m3_ghost_reject_pct,

@@ -662,6 +662,35 @@ bionic_access(const char *path, int amode)
 	return access(p, amode);
 }
 
+static int
+bionic_mkdir(const char *path, mode_t mode)
+{
+	if (path == NULL) { errno = EINVAL; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	return mkdir(p, mode);
+}
+
+static int
+bionic_remove(const char *path)
+{
+	if (path == NULL) { errno = EINVAL; return -1; }
+	char remapped[512];
+	const char *p = bionic_shim_remap_path(path, remapped, sizeof(remapped));
+	return remove(p);
+}
+
+static int
+bionic_rename(const char *oldpath, const char *newpath)
+{
+	if (oldpath == NULL || newpath == NULL) { errno = EINVAL; return -1; }
+	char old_remapped[512];
+	char new_remapped[512];
+	const char *op = bionic_shim_remap_path(oldpath, old_remapped, sizeof(old_remapped));
+	const char *np = bionic_shim_remap_path(newpath, new_remapped, sizeof(new_remapped));
+	return rename(op, np);
+}
+
 /* Non-variadic register-exact open/openat/fcntl (avoids Darwin ARM64 stack-vararg mismatch!) */
 static int
 bionic_open(const char *path, int bflags, int mode)
@@ -3058,6 +3087,9 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 	ADD_CORE("nanf",                      bionic_nanf);
 	ADD_CORE("nextafterf",                bionic_nextafterf);
 	ADD_CORE("access",                    bionic_access);
+	ADD_CORE("mkdir",                     bionic_mkdir);
+	ADD_CORE("remove",                    bionic_remove);
+	ADD_CORE("rename",                    bionic_rename);
 	ADD_CORE("atof",                      atof);
 	ADD_CORE("bsearch",                   bsearch);
 	ADD_CORE("exit",                      exit);
@@ -3119,7 +3151,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		"strtod", "strtof", "strtol", "strtold", "strtoll", "strtoul", "strtoull",
 		"strtod_l", "strtof_l", "strtold_l", "strtoll_l", "strtoull_l",
 		"strcoll_l", "strftime_l", "strxfrm_l",
-		"getline", "putchar", "puts", "remove", "rename",
+		"getline", "putchar", "puts",
 		/* Wide / locale */
 		"btowc", "localeconv", "mbrlen", "mbrtowc",
 		"mbsnrtowcs", "mbsrtowcs", "mbtowc", "swprintf",
@@ -3131,7 +3163,7 @@ bionic_shims_register(bionic_elf_ctx_t *ctx)
 		/* POSIX / time / syslog */
 		"chdir", "close", "closedir", "closelog", "fchmod", "fchmodat", "fdopendir",
 		"ftruncate", "getcwd", "getpid", "gettimeofday", "ioctl", "link",
-		"localtime", "localtime_r", "mkdir", "nanosleep", "opendir", "openlog",
+		"localtime", "localtime_r", "nanosleep", "opendir", "openlog",
 		"pathconf", "read", "readdir", "readlink", "realpath", "rmdir", "sched_yield",
 		"statvfs", "symlink", "truncate", "unlink", "unlinkat",
 		"usleep", "utimensat", "write",

@@ -4670,12 +4670,24 @@ cam3ad_m3_m4_execute_multiframe(
 	cam3ad_mfnr_ctx_t *stock_ctx = (ops != NULL) ? (cam3ad_mfnr_ctx_t *)ops->stock_mfnr_ctx : NULL;
 	const bool force_ocl_engine = (req->flags & CAM3AD_M3_MF_F_OCL_KERNEL_ONLY) != 0u;
 	bool ran_stock_so = false;
+	bool stock_downgraded_to_mfnr = false;
 
 	if (rc == 0 && !force_ocl_engine && stock_ctx != NULL && stock_ctx->initialized && stock_ctx->model_loaded) {
+		cam3ad_stock_opencl_stats_t ocl_before;
+		cam3ad_stock_opencl_get_stats(&ocl_before);
+
+		/* Select XML mode_id safely: Stock Night XML (mode=2) omits camera_id=30 (2x ISZ)
+		 * and only exists when explicitly initialized via cam3ad_mfnr_ensure_mode(). */
+		int32_t eff_mode_id = (stock_ctx->mode_id > 0) ? stock_ctx->mode_id : NX_MFNR_MODE_NORMAL;
+		if (mode_id == NX_MFNR_MODE_NIGHT && req->camera_id != 30u &&
+		    cam3ad_mfnr_mode_is_loaded(stock_ctx, NX_MFNR_MODE_NIGHT)) {
+			eff_mode_id = NX_MFNR_MODE_NIGHT;
+		}
+
 		cam3ad_mfnr_frame_desc_t fdesc;
 		memset(&fdesc, 0, sizeof(fdesc));
 		fdesc.camera_id = (int32_t)req->camera_id;
-		fdesc.mode_id = mode_id;
+		fdesc.mode_id = eff_mode_id;
 		fdesc.width = (int32_t)width;
 		fdesc.height = (int32_t)height;
 		fdesc.num_frames = (int32_t)plan.eff_normal_frames;
@@ -4689,44 +4701,140 @@ cam3ad_m3_m4_execute_multiframe(
 		fdesc.network_input_depth_gain = 1.0f;
 		fdesc.depth_gain = 1.0f;
 
+		int stock_run_rc = -99;
 		if (plan.route == CAM3AD_M3_ROUTE_STAGE1_AI_1F) {
-			if (cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16) == 0) {
-				ran_stock_so = true;
-			}
+			stock_run_rc = cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
+			if (stock_run_rc == 0) ran_stock_so = true;
 		} else if (plan.route == CAM3AD_M3_ROUTE_STAGE2_MFNR) {
-			if (cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16) == 0) {
-				ran_stock_so = true;
-			}
+			stock_run_rc = cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16);
+			if (stock_run_rc == 0) ran_stock_so = true;
 		} else if ((plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) &&
 		           stock_ctx->hdr_ready) {
-			cam3ad_mfnr_hdr_desc_t hdesc;
-			memset(&hdesc, 0, sizeof(hdesc));
-			hdesc.low_raw = short_u16[0];
-			hdesc.low_raw2 = (plan.eff_short_frames >= 2u) ? short_u16[1] : NULL;
-			hdesc.low_black_level = bl;
-			hdesc.low_white_level = wl;
-			hdesc.iso_low = iso_s;
-			hdesc.is_night_hdr = (mode_id == NX_MFNR_MODE_NIGHT);
-			hdesc.use_10bit_output = true;
-			hdesc.wb_r = wb4[0];
-			hdesc.wb_gr = wb4[1];
-			hdesc.wb_gb = wb4[2];
-			hdesc.wb_b = wb4[3];
-			hdesc.hdr_gain = (req->hdr_gain > 1.0f) ? req->hdr_gain : 4.0f;
-			hdesc.isp_gain = 1.0f;
-			hdesc.adrc_gain = (req->adrc_gain >= 1.0f) ? req->adrc_gain : 1.0f;
-			hdesc.preview_brightness = req->preview_brightness;
-			hdesc.zoom = (req->zoom_ratio > 1.0f) ? req->zoom_ratio : 1.0f;
-			int hrc = (plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && hdesc.low_raw2 != NULL)
-			    ? cam3ad_mfnr_run_stage3_deghost_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16)
-			    : cam3ad_mfnr_run_stage3_raw_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16);
-			if (hrc == 0) ran_stock_so = true;
+			/* Guard OV50E40 1-frame short-exposure lag before passing short frames to Stock HDR/DeghostHDR */
+			const float req_hdr_g = (isfinite(req->hdr_gain) && req->hdr_gain > 1.0f) ? req->hdr_gain : 4.0f;
+			uint16_t *primary_short = short_u16[0];
+			uint16_t *alt_short = (plan.eff_short_frames >= 2u) ? short_u16[1] : NULL;
+			float use_hdr_gain = req_hdr_g;
+			bool have_valid_short = (primary_short != NULL);
+			if (have_valid_short) {
+				float r_meas[CAM3AD_M3_MAX_SHORT_FRAMES] = { 0.0f };
+				bool  r_ok[CAM3AD_M3_MAX_SHORT_FRAMES]   = { false };
+				for (uint32_t si = 0u; si < plan.eff_short_frames && si < CAM3AD_M3_MAX_SHORT_FRAMES; si++) {
+					r_ok[si] = m3_hdr_measure_short_ratio(norm_u16[0], short_u16[si],
+					                                      (int)width, (int)height, bl, wl, &r_meas[si]);
+				}
+				if (plan.eff_short_frames >= 2u && r_ok[0] && r_ok[1]) {
+					const float lag_thr = fmaxf(1.35f, 0.72f * req_hdr_g);
+					if (r_meas[0] < lag_thr && r_meas[1] >= lag_thr) {
+						primary_short = short_u16[1];
+						alt_short = NULL;
+						use_hdr_gain = m3_clamp_f(r_meas[1], 1.35f, fmaxf(req_hdr_g * 1.35f, 16.0f));
+					} else if (r_meas[0] < 1.35f && r_meas[1] < 1.35f) {
+						have_valid_short = false;
+						alt_short = NULL;
+					} else if (r_meas[0] >= 1.35f) {
+						if (fabsf(r_meas[0] - req_hdr_g) >= 0.02f * req_hdr_g) {
+							use_hdr_gain = m3_clamp_f(r_meas[0], 1.35f, fmaxf(req_hdr_g * 1.35f, 16.0f));
+						}
+						if (fabsf(r_meas[1] - r_meas[0]) > 0.25f * r_meas[0]) {
+							alt_short = NULL;
+						}
+					} else if (r_meas[1] >= 1.35f) {
+						primary_short = short_u16[1];
+						alt_short = NULL;
+						use_hdr_gain = m3_clamp_f(r_meas[1], 1.35f, fmaxf(req_hdr_g * 1.35f, 16.0f));
+					}
+				} else if (r_ok[0]) {
+					if (r_meas[0] < 1.35f) {
+						have_valid_short = false;
+						alt_short = NULL;
+					} else if (fabsf(r_meas[0] - req_hdr_g) >= 0.02f * req_hdr_g) {
+						use_hdr_gain = m3_clamp_f(r_meas[0], 1.35f, fmaxf(req_hdr_g * 1.35f, 16.0f));
+					}
+				}
+			}
+
+			if (!have_valid_short) {
+				/* Total short-bracket exposure lag: run pure Stock MFNR / 1F AI rather than corrupting HDR */
+				stock_downgraded_to_mfnr = true;
+				stock_run_rc = (plan.eff_normal_frames >= 2u)
+				    ? cam3ad_mfnr_run_stage2_multiframe(stock_ctx, &fdesc, norm_u16, fused_u16)
+				    : cam3ad_mfnr_run_stage1_single(stock_ctx, &fdesc, norm_u16[0], fused_u16);
+			} else {
+				float stock_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+				cam3ad_mfnr_hdr_desc_t hdesc;
+				memset(&hdesc, 0, sizeof(hdesc));
+				hdesc.low_raw = primary_short;
+				hdesc.low_raw2 = alt_short;
+				hdesc.low_black_level = bl;
+				hdesc.low_white_level = wl;
+				hdesc.iso_low = iso_s;
+				hdesc.is_night_hdr = (eff_mode_id == NX_MFNR_MODE_NIGHT);
+				hdesc.use_10bit_output = true;
+				hdesc.wb_r = wb4[0];
+				hdesc.wb_gr = wb4[1];
+				hdesc.wb_gb = wb4[2];
+				hdesc.wb_b = wb4[3];
+				hdesc.hdr_gain = use_hdr_gain;
+				hdesc.isp_gain = 1.0f;
+				hdesc.adrc_gain = (isfinite(req->adrc_gain) && req->adrc_gain >= 1.0f) ? req->adrc_gain : 1.0f;
+				hdesc.preview_brightness = (isfinite(req->preview_brightness) && req->preview_brightness > 0.0f)
+				    ? req->preview_brightness : 0.0f;
+				hdesc.zoom = (isfinite(req->zoom_ratio) && req->zoom_ratio > 1.0f) ? req->zoom_ratio : 1.0f;
+				hdesc.ccm = stock_ccm;
+
+				if (plan.eff_normal_frames == 1u) {
+					stock_run_rc = cam3ad_mfnr_run_stage3_single_hdr(stock_ctx, &fdesc, &hdesc, norm_u16[0], fused_u16);
+				} else if (plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR && hdesc.low_raw2 != NULL) {
+					stock_run_rc = cam3ad_mfnr_run_stage3_deghost_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16);
+				} else {
+					stock_run_rc = cam3ad_mfnr_run_stage3_raw_hdr(stock_ctx, &fdesc, &hdesc, norm_u16, fused_u16);
+				}
+			}
+			if (stock_run_rc == 0) ran_stock_so = true;
+		} else if (plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR) {
+			stock_run_rc = -98; /* hdr_ready == false */
 		}
+
 		if (ran_stock_so) {
+			cam3ad_stock_opencl_stats_t ocl_after;
+			cam3ad_stock_opencl_get_stats(&ocl_after);
+			raw_q.ocl_dispatches = (ocl_after.kernel_dispatches >= ocl_before.kernel_dispatches)
+			    ? (uint32_t)(ocl_after.kernel_dispatches - ocl_before.kernel_dispatches) : 0u;
+			raw_q.ocl_svm_peak_kb = (uint32_t)(ocl_after.svm_peak_bytes / 1024ULL);
 			resp_out->resp_flags |= CAM3AD_M3_RESP_F_USED_STOCK_SO;
 			float a_std = m3_estimate_bayer_noise_std(norm_u16[0], width, height);
 			float f_std = m3_estimate_bayer_noise_std(fused_u16, width, height);
+			raw_q.anchor_noise_std = a_std;
+			raw_q.fused_noise_std = f_std;
 			raw_q.snr_gain_db = (a_std > 1e-4f && f_std > 1e-4f) ? 20.0f * log10f(a_std / f_std) : 0.0f;
+			if (stock_downgraded_to_mfnr) {
+				resp_out->route_used = (uint32_t)((plan.eff_normal_frames >= 2u)
+				    ? CAM3AD_M3_ROUTE_STAGE2_MFNR : CAM3AD_M3_ROUTE_STAGE1_AI_1F);
+				resp_out->short_used = 0u;
+			}
+			if (!stock_downgraded_to_mfnr &&
+			    (plan.route == CAM3AD_M3_ROUTE_STAGE3_HDR || plan.route == CAM3AD_M3_ROUTE_STAGE3_DGHDR)) {
+				const uint16_t clip_dn = (uint16_t)(bl + 0.96f * (wl - bl));
+				const size_t npix_all = (size_t)width * (size_t)height;
+				uint64_t clip_in = 0ULL, clip_rec = 0ULL;
+				for (size_t pi = 0u; pi < npix_all; pi++) {
+					if (norm_u16[0][pi] >= clip_dn) {
+						clip_in++;
+						if (fused_u16[pi] < clip_dn) clip_rec++;
+					}
+				}
+				if (clip_in > 0ULL) {
+					raw_q.hl_recovered_pct = (float)(100.0 * (double)clip_rec / (double)clip_in);
+				}
+			}
+		} else {
+			fprintf(stderr,
+			    "cam3ad: Stock libmfnr_network.so route=%u cam_id=%u mode=%d N=%u+%u failed stock_so_rc=%d; "
+			    "falling back to 32-kernel OCL\n",
+			    (unsigned)plan.route, req->camera_id, eff_mode_id,
+			    plan.eff_normal_frames, plan.eff_short_frames, stock_run_rc);
+			fflush(stderr);
 		}
 	}
 
@@ -4823,13 +4931,17 @@ cam3ad_m3_m4_execute_multiframe(
 
 	/* Step 7: Compute post-M3 -> M4 handoff (modulated by actual measured fusion weight & SNR!)
 	 * and invoke M4 Dual-ICP OFE+IPE680 (if !skip_m4) */
+	const cam3ad_m3_route_t handoff_route = (ran_stock_so && stock_downgraded_to_mfnr)
+	    ? ((plan.eff_normal_frames >= 2u) ? CAM3AD_M3_ROUTE_STAGE2_MFNR : CAM3AD_M3_ROUTE_STAGE1_AI_1F)
+	    : plan.route;
+	const uint32_t handoff_short = (ran_stock_so && stock_downgraded_to_mfnr) ? 0u : plan.eff_short_frames;
 	const cam3ad_m3_mf_frame_slot_t *s0 = &req->slots[norm_idx[0]];
 	cam3ad_m3_m4_handoff_t hoff;
-	cam3ad_m3_compute_m4_handoff(plan.route, plan.eff_normal_frames, plan.eff_short_frames,
+	cam3ad_m3_compute_m4_handoff(handoff_route, plan.eff_normal_frames, handoff_short,
 	                             s0->sensor_gain, s0->digital_gain, req->adrc_gain, req->hdr_gain,
 	                             &hoff);
 	if (!ran_stock_so) {
-		cam3ad_m3_refine_handoff_from_quality(&hoff, plan.route, plan.eff_normal_frames,
+		cam3ad_m3_refine_handoff_from_quality(&hoff, handoff_route, plan.eff_normal_frames,
 		                                      s0->sensor_gain, &raw_q);
 	}
 	/* 2x ISZ unbinned 0.7um QBC sensor parity: Stock camera_id=30 XML exhibits ~2.0x higher raw

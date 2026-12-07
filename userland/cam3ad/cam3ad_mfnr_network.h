@@ -121,6 +121,11 @@ typedef struct {
 	bool               using_mock;
 	bool               hdr_ready;
 	int32_t            mode_id;
+	uint32_t           loaded_modes_mask; /* bit (1u << mode_id) for each initialized Stock XML mode */
+	int32_t            last_init_rc;      /* 0 on success, negative init error code on failure */
+	uint32_t           unres_tflite;      /* unresolved symbols in libtensorflowlite_jni.so */
+	uint32_t           unres_model;       /* unresolved symbols in libtflite_model_denoised_528_528.so */
+	uint32_t           unres_mfnr;        /* unresolved symbols in libmfnr_network.so */
 	char               xml_path[384];
 	bionic_elf_module_t *mod_tflite;
 	bionic_elf_module_t *mod_model;
@@ -150,6 +155,10 @@ int  cam3ad_mfnr_init(cam3ad_mfnr_ctx_t *ctx, bionic_elf_ctx_t *elf,
 /* Initialize with explicit function table (for host x86_64 ASan+LSan+UBSan unit tests) */
 int  cam3ad_mfnr_init_with_ops(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_ops_t *ops,
                                const char *xml_path, int32_t mode_id);
+
+/* Multi-mode XML registration (e.g., lazy NX_MFNR_MODE_NIGHT alongside NX_MFNR_MODE_NORMAL) */
+bool cam3ad_mfnr_mode_is_loaded(const cam3ad_mfnr_ctx_t *ctx, int32_t mode_id);
+int  cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mode_id);
 
 /* Stage 1 (0-OpenCL): Single-frame RAW neural denoise via network_denoising_in_raw() */
 int  cam3ad_mfnr_run_stage1_single(cam3ad_mfnr_ctx_t *ctx,

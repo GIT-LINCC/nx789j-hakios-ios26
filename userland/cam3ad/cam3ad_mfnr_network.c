@@ -159,23 +159,37 @@ cam3ad_mfnr_init(cam3ad_mfnr_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	}
 
 	if (cam3ad_mfnr_register_shims(elf) != 0) {
+		ctx->last_init_rc = -2;
+		fprintf(stderr, "cam3ad_mfnr: init failed rc=-2 (OpenCL/TFLite shim registration failed)\n");
 		return -2;
 	}
 
 	/* Load TFLite runtime FIRST so libmfnr_network.so resolves all 16 TfLite* imports with 0 UNDEFs */
 	ctx->mod_tflite = bionic_elf_load(elf, "libtensorflowlite_jni.so");
 	if (ctx->mod_tflite == NULL || ctx->mod_tflite->unresolved_count != 0u) {
+		ctx->unres_tflite = (ctx->mod_tflite != NULL) ? ctx->mod_tflite->unresolved_count : 0xffffffffu;
+		ctx->last_init_rc = -3;
+		fprintf(stderr, "cam3ad_mfnr: init failed rc=-3 (libtensorflowlite_jni.so %s unres=%u)\n",
+		    (ctx->mod_tflite == NULL) ? "missing" : "unresolved", ctx->unres_tflite);
 		return -3;
 	}
 
 	/* Optional pre-load of the 528x528 neural denoiser weight library if present in search_dir */
 	ctx->mod_model = bionic_elf_load(elf, "libtflite_model_denoised_528_528.so");
 	if (ctx->mod_model != NULL && ctx->mod_model->unresolved_count != 0u) {
+		ctx->unres_model = ctx->mod_model->unresolved_count;
+		ctx->last_init_rc = -4;
+		fprintf(stderr, "cam3ad_mfnr: init failed rc=-4 (libtflite_model_denoised_528_528.so unres=%u)\n",
+		    ctx->unres_model);
 		return -4;
 	}
 
 	ctx->mod_mfnr = bionic_elf_load(elf, "libmfnr_network.so");
 	if (ctx->mod_mfnr == NULL || ctx->mod_mfnr->unresolved_count != 0u) {
+		ctx->unres_mfnr = (ctx->mod_mfnr != NULL) ? ctx->mod_mfnr->unresolved_count : 0xffffffffu;
+		ctx->last_init_rc = -5;
+		fprintf(stderr, "cam3ad_mfnr: init failed rc=-5 (libmfnr_network.so %s unres=%u)\n",
+		    (ctx->mod_mfnr == NULL) ? "missing" : "unresolved", ctx->unres_mfnr);
 		return -5;
 	}
 
@@ -217,17 +231,30 @@ cam3ad_mfnr_init(cam3ad_mfnr_ctx_t *ctx, bionic_elf_ctx_t *elf,
 	if (ctx->ops.model_init_with_xml == NULL || ctx->ops.model_release == NULL ||
 	    ctx->ops.create_dn_res == NULL || ctx->ops.release_dn_res == NULL ||
 	    ctx->ops.network_denoise_in_raw == NULL || ctx->ops.mfnr_network_denoise_in_raw == NULL) {
+		ctx->last_init_rc = -6;
+		fprintf(stderr, "cam3ad_mfnr: init failed rc=-6 (required libmfnr_network.so exports missing)\n");
 		return -6;
 	}
 
 	ctx->hdr_ready = (ctx->ops.create_hdr_res != NULL && ctx->ops.release_hdr_res != NULL &&
 	                  ctx->ops.mfnr_network_denoise_hdr_in_raw != NULL);
 
-	if (call_model_init && ctx->xml_path[0] != '\0') {
+	if (call_model_init) {
+		struct stat xml_st;
+		if (ctx->xml_path[0] == '\0' || stat(ctx->xml_path, &xml_st) != 0 || xml_st.st_size <= 0) {
+			ctx->last_init_rc = -7;
+			fprintf(stderr, "cam3ad_mfnr: init failed rc=-7 (Stock XML missing/empty: %s)\n",
+			    ctx->xml_path[0] ? ctx->xml_path : "(null)");
+			return -7;
+		}
 		ctx->ops.model_init_with_xml(ctx->xml_path, ctx->mode_id);
 		ctx->model_loaded = true;
+		if (ctx->mode_id >= 1 && ctx->mode_id < 31) {
+			ctx->loaded_modes_mask |= (1u << (uint32_t)ctx->mode_id);
+		}
 	}
 
+	ctx->last_init_rc = 0;
 	ctx->initialized = true;
 	return 0;
 }
@@ -253,8 +280,42 @@ cam3ad_mfnr_init_with_ops(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_ops_t *ops,
 	if (ctx->ops.model_init_with_xml != NULL && ctx->xml_path[0] != '\0') {
 		ctx->ops.model_init_with_xml(ctx->xml_path, ctx->mode_id);
 		ctx->model_loaded = true;
+		if (ctx->mode_id >= 1 && ctx->mode_id < 31) {
+			ctx->loaded_modes_mask |= (1u << (uint32_t)ctx->mode_id);
+		}
 	}
+	ctx->last_init_rc = 0;
 	ctx->initialized = true;
+	return 0;
+}
+
+bool
+cam3ad_mfnr_mode_is_loaded(const cam3ad_mfnr_ctx_t *ctx, int32_t mode_id)
+{
+	if (ctx == NULL || !ctx->initialized || mode_id < 1 || mode_id >= 31) {
+		return false;
+	}
+	return (ctx->loaded_modes_mask & (1u << (uint32_t)mode_id)) != 0u;
+}
+
+int
+cam3ad_mfnr_ensure_mode(cam3ad_mfnr_ctx_t *ctx, const char *xml_path, int32_t mode_id)
+{
+	if (ctx == NULL || !ctx->initialized) return -1;
+	if (mode_id < 1 || mode_id >= 31) return -2;
+	if (cam3ad_mfnr_mode_is_loaded(ctx, mode_id)) return 0;
+	if (xml_path == NULL || xml_path[0] == '\0' || ctx->ops.model_init_with_xml == NULL) {
+		return -3;
+	}
+	if (!ctx->using_mock) {
+		struct stat st;
+		if (stat(xml_path, &st) != 0 || st.st_size <= 0) {
+			return -4;
+		}
+	}
+	ctx->ops.model_init_with_xml(xml_path, mode_id);
+	ctx->loaded_modes_mask |= (1u << (uint32_t)mode_id);
+	ctx->model_loaded = true;
 	return 0;
 }
 
@@ -427,9 +488,16 @@ create_hdr_res_for_desc(cam3ad_mfnr_ctx_t *ctx, const cam3ad_mfnr_hdr_desc_t *h,
 		    h->roi_left, h->roi_top, h->roi_right, h->roi_bottom,
 		    h->lens_shading_map, h->lsc_w, h->lsc_h,
 		    isp_gain, h->ccm);
-		/* Stock createHDRResource hardcodes is_night_hdr=1; honor caller's bright_hdr flag */
+		/* Stock createHDRResource hardcodes is_night_hdr=1, adrc_gain=1.0, preview_brightness=0.0;
+		 * honor caller's bright_hdr / adrc_gain / preview_brightness values on the returned struct. */
 		if (hdr != NULL) {
 			hdr->is_night_hdr = h->is_night_hdr ? 1u : 0u;
+			if (h->adrc_gain >= 1.0f) {
+				hdr->adrc_gain = h->adrc_gain;
+			}
+			if (h->preview_brightness > 0.0f) {
+				hdr->preview_brightness = h->preview_brightness;
+			}
 		}
 	}
 	if (hdr != NULL && h->zoom > 1.0f && ctx->ops.set_hdr_ext != NULL) {
@@ -466,7 +534,14 @@ cam3ad_mfnr_run_stage3_raw_hdr(cam3ad_mfnr_ctx_t *ctx,
 	if (res == NULL) {
 		return -6;
 	}
-	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, hdr_desc, false);
+	/* Stock tone_map_raw (@0x2669bc) unconditionally dereferences HDRResource->ccm (float[9]).
+	 * Always bind a thread-local identity 3x3 CCM when caller leaves hdr_desc->ccm == NULL. */
+	float default_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+	cam3ad_mfnr_hdr_desc_t hloc = *hdr_desc;
+	if (hloc.ccm == NULL) {
+		hloc.ccm = default_ccm;
+	}
+	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, &hloc, false);
 	if (hdr == NULL) {
 		ctx->ops.release_dn_res(res);
 		return -7;
@@ -506,7 +581,12 @@ cam3ad_mfnr_run_stage3_deghost_hdr(cam3ad_mfnr_ctx_t *ctx,
 	if (res == NULL) {
 		return -6;
 	}
-	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, hdr_desc, true);
+	float default_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+	cam3ad_mfnr_hdr_desc_t hloc = *hdr_desc;
+	if (hloc.ccm == NULL) {
+		hloc.ccm = default_ccm;
+	}
+	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, &hloc, true);
 	if (hdr == NULL) {
 		ctx->ops.release_dn_res(res);
 		return -7;
@@ -540,7 +620,12 @@ cam3ad_mfnr_run_stage3_single_hdr(cam3ad_mfnr_ctx_t *ctx,
 	if (res == NULL) {
 		return -5;
 	}
-	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, hdr_desc, false);
+	float default_ccm[9] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f };
+	cam3ad_mfnr_hdr_desc_t hloc = *hdr_desc;
+	if (hloc.ccm == NULL) {
+		hloc.ccm = default_ccm;
+	}
+	nx_mfnr_hdr_resource_t *hdr = create_hdr_res_for_desc(ctx, &hloc, false);
 	if (hdr == NULL) {
 		ctx->ops.release_dn_res(res);
 		return -6;
@@ -556,8 +641,16 @@ void
 cam3ad_mfnr_destroy(cam3ad_mfnr_ctx_t *ctx)
 {
 	if (ctx == NULL) return;
-	if (ctx->initialized && ctx->model_loaded && ctx->ops.model_release != NULL) {
-		ctx->ops.model_release(ctx->mode_id);
+	if (ctx->initialized && ctx->ops.model_release != NULL) {
+		if (ctx->loaded_modes_mask != 0u) {
+			for (int32_t m = 1; m < 31; m++) {
+				if ((ctx->loaded_modes_mask & (1u << (uint32_t)m)) != 0u) {
+					ctx->ops.model_release(m);
+				}
+			}
+		} else if (ctx->model_loaded) {
+			ctx->ops.model_release(ctx->mode_id);
+		}
 	}
 	memset(ctx, 0, sizeof(*ctx));
 }

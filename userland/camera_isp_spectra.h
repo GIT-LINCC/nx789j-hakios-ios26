@@ -655,6 +655,7 @@ typedef struct sp_m3_hdr_bracket_state {
 } sp_m3_hdr_bracket_state_t;
 
 sp_m3_force_mode_t sp_m3_parse_force_mode(const char *s);
+bool sp_m3_parse_mf_engine_prefer_stock(const char *s);
 uint32_t sp_m3_camera_id_for_sensor(uint32_t sensor_id, bool hw_isz_2x);
 bool sp_isz2x_parse_kill_switch(const char *env_val, bool off_file_exists, const char *flag_file_val);
 bool sp_isz2x_should_activate(bool want_isz, bool vid_rec, bool hold_mode, float cur_lux,
