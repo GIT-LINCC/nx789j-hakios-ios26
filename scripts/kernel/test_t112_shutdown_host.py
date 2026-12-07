@@ -590,12 +590,12 @@ int main(void) {
     block_shared.parts = 2;
     strcpy(block_shared.part[0].name, "unixnu");
     block_shared.part[0].block_size = 4096;
-    block_shared.part[0].blocks = 5767168ULL; /* 22 GiB */
+    block_shared.part[0].blocks = 9437184ULL; /* 36 GiB mock disk to exercise 32 GiB write-window guard */
     block_bios[0] = &bio;
     nx_unixnu_bio = &bio;
     strcpy(block_shared.part[1].name, "system");
     block_shared.part[1].block_size = 4096;
-    block_shared.part[1].blocks = 5767168ULL;
+    block_shared.part[1].blocks = 9437184ULL;
     block_bios[1] = &ro_bio;
 
     /* 1. Verify single-PRD 256 KiB hardware limit check */
