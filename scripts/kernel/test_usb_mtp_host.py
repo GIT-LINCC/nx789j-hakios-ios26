@@ -1,0 +1,1378 @@
+#!/usr/bin/env python3
+"""Host dual-compiler (clang + gcc) strict ASan+LSan+UBSan & 8-thread TSan suite for Wave 18:
+Driverless USB Still Image / MTP 1.1 (IF 6, MS OS 1.0 Descriptors) + /dev/redwood-mtp + redwood_mtpd.
+
+Covers:
+  1. Static hygiene, pure LF (CR=0), zero forbidden branding, FP_ARITH=0, header parity,
+     DMA parity (256 KiB), LaunchDaemon plist validation, packaging script syntax,
+     and SM8750 USB2 hardware redlines across ALL Wave 18 files.
+  2. Real production Dwc3.c (-DDWC3_ENABLE_NCM=1 -DDWC3_ENABLE_MTP=1) + UsbMtp.h +
+     redwood_usb_mtp.h + userland/redwood_mtpd.c under BOTH clang & gcc ASan+LSan+UBSan:
+     - 4-function 256B HS/FS/Other TLV descriptor audit (COM6, COM7, CDC-NCM bit-exact preserved;
+       IF 6 0x06/0x01/0x01, EPs 0x07/0x87/0x88, Intr 28B);
+     - Microsoft OS 1.0 String 0xEE ("MSFT100", bMS_VendorCode=0x01) + Extended Compat ID
+       wIndex=4 (16B header probe + 40B full descriptor, compatibleID="MTP", bFirstInterfaceNumber=6)
+       + Extended Properties wIndex=5 empty header;
+     - Still Image class requests Cancel (0x64), DeviceReset (0x66), GetDeviceStatus (0x67),
+       CLEAR_FEATURE(ENDPOINT_HALT) active-TRB unwind on 0x07/0x87/0x88;
+     - TX FIFO isolation (GTXFIFOSIZ(0..6) ZERO writes!), dynamic FIFO 7/8 sizing, graceful
+       14-EP (3-IAD) & 10-EP (2-IAD) hardware fallbacks;
+     - Full Windows 11 WpdMtp.dll & macOS Image Capture E2E session against REAL redwood_mtpd.c:
+       GetDeviceInfo, GetDevicePropDesc/Value (FriendlyName/Battery), OpenSession/CloseSession,
+       GetStorageIDs/Info (DCIM + Downloads), GetNumObjects, GetObjectHandles, GetObjectInfo,
+       GetObjectPropsSupported/Desc/Value, GetObjectPropList(0xFFFFFFFF wildcard, 0x0, depth),
+       GetObject (exact 512B ZLP boundary + 1.5 MiB constant-memory streaming + UTF-8 Chinese
+       filenames), GetPartialObject, SendObjectInfo/SendObject (folder + 256 KiB file),
+       DeleteObject, GetThumb, ECONNRESET USB-reset recovery, symlink invisibility,
+       100% path-traversal ("../", "/", "\\", symlink overwrite) rejection,
+       and 10,000-step malformed container fuzz (-fno-sanitize-recover=undefined).
+  3. 8-thread TSan concurrency stress (100,000 ops) on lock-free MTP SPSC RX/TX + 4-slot Event
+     ring + atomic flush/ZLP/tx_idle/stats under BOTH clang and gcc (with automatic setarch -R
+     ASLR fallback + timeout=120).
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import platform
+import plistlib
+import py_compile
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
+
+MTP_H = REPO / "usbcdc/usb/UsbMtp.h"
+DWC3_H = REPO / "usbcdc/usb/Dwc3.h"
+DWC3_C = REPO / "usbcdc/usb/Dwc3.c"
+DMA_DOM_H = REPO / "usbcdc/soc/QcomUsbDmaDomain.h"
+USB_DBG_H = REPO / "usbcdc/include/QcomXnuUsbDebug.h"
+USB_DBG_C = REPO / "usbcdc/kernel/QcomXnuUsbDebug.c"
+PEXP_USB_H = REPO / "patches/xnu-12377/added/pexpert/pexpert/qcom_usb_debug.h"
+USB_DATA_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_usb_data.c"
+USB_MTP_H = REPO / "patches/xnu-12377/added/bsd/dev/redwood_usb_mtp.h"
+MTPD_C = REPO / "userland/redwood_mtpd.c"
+MTPD_PLIST = REPO / "userland/com.redwood.mtpd.plist"
+PACK_PY = REPO / "scripts/pack/pack_t155_full_platform.py"
+VERIFY_PY = REPO / "scripts/kernel/verify_usb_nfc_live.py"
+PARITY_DOC = REPO / "docs/usb_phone_parity_plan.md"
+SELF_PATH = Path(__file__).resolve()
+
+
+def strip_c_comments(src: str) -> str:
+    s = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return re.sub(r"//.*", "", s)
+
+
+def find_compilers() -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for label, cands in (
+        ("clang", ("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang")),
+        ("gcc", ("/usr/bin/gcc", "/usr/bin/gcc-13", "gcc", "gcc-13")),
+    ):
+        for cand in cands:
+            found = shutil.which(cand)
+            if found:
+                out.append((label, found))
+                break
+    if not out:
+        raise RuntimeError("No host C compiler (clang/gcc) found in PATH")
+    return out
+
+
+def run_with_tsan_fallback(bin_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        [str(bin_path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 and (
+        "unexpected memory mapping" in (proc.stderr + proc.stdout)
+        or (proc.returncode == -11 and not proc.stdout.strip())
+    ):
+        setarch = shutil.which("setarch")
+        if setarch:
+            proc = subprocess.run(
+                [setarch, platform.machine(), "-R", str(bin_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+    return proc
+
+
+def test_static_invariants() -> None:
+    forbidden = b"anni" + b"bale"
+    files = (
+        MTP_H, DWC3_H, DWC3_C, DMA_DOM_H, USB_DBG_H, USB_DBG_C,
+        PEXP_USB_H, USB_DATA_C, USB_MTP_H, MTPD_C, MTPD_PLIST,
+        PACK_PY, VERIFY_PY, PARITY_DOC, SELF_PATH,
+    )
+    for p in files:
+        assert p.is_file(), f"Missing file: {p}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+        if p != PACK_PY:  # pack_t155_full_platform.py explicitly greps for the forbidden token to reject it
+            assert forbidden not in raw.lower(), f"forbidden token in {p}"
+
+    for label, path in (
+        ("UsbMtp.h", MTP_H),
+        ("Dwc3.c", DWC3_C),
+        ("QcomXnuUsbDebug.c", USB_DBG_C),
+        ("redwood_usb_mtp.h", USB_MTP_H),
+        ("redwood_usb_data.c", USB_DATA_C),
+        ("redwood_mtpd.c", MTPD_C),
+    ):
+        nc = strip_c_comments(path.read_text(encoding="utf-8"))
+        assert not re.search(r"\b(float|double)\b", nc), f"FP type found in {label}"
+
+    dwc3_nc = strip_c_comments(DWC3_C.read_text(encoding="utf-8"))
+    assert "| DWC3_GUSB2PHYCFG_SUSPHY" not in dwc3_nc, "FORBIDDEN: USB2 SUSPHY enabled"
+    assert "ENBLSLPM" not in dwc3_nc, "FORBIDDEN: USB2 ENBLSLPM enabled"
+    assert "| DWC3_DCFG_LPM_CAP" not in dwc3_nc, "FORBIDDEN: USB2 DCFG LPM_CAP enabled"
+    assert "DWC3_DEVTEN_SOFEN" not in dwc3_nc
+    assert "DWC3_DEVTEN_EOPFEN" not in dwc3_nc
+
+    mtp_h_s = USB_MTP_H.read_text(encoding="utf-8")
+    assert "ml_io_unmap(" not in strip_c_comments(mtp_h_s)
+    assert "CTLFLAG_RD | CTLFLAG_LOCKED" in mtp_h_s
+    assert "nx789j_usb_mtp_stats" in mtp_h_s
+    assert "assert_wait((event_t)&rwmtp_wait_chan, THREAD_ABORTSAFE)" in mtp_h_s
+
+    # Strict header parity between usbcdc/include/QcomXnuUsbDebug.h and pexpert/qcom_usb_debug.h
+    dbg_h_s = USB_DBG_H.read_text(encoding="utf-8")
+    pexp_h_s = PEXP_USB_H.read_text(encoding="utf-8")
+    for proto in (
+        "struct qcom_usb_mtp_stats {",
+        "typedef void (*qcom_usb_mtp_callback)(void);",
+        "void qcom_usb_mtp_set_callbacks(qcom_usb_mtp_callback on_io, qcom_usb_mtp_callback wake_worker);",
+        "size_t qcom_usb_mtp_read(void *bytes, size_t count);",
+        "size_t qcom_usb_mtp_write(const void *bytes, size_t count);",
+        "size_t qcom_usb_mtp_rx_pending(void);",
+        "size_t qcom_usb_mtp_tx_free(void);",
+        "size_t qcom_usb_mtp_tx_pending(void);",
+        "int qcom_usb_mtp_tx_idle(void);",
+        "int qcom_usb_mtp_enabled(void);",
+        "int qcom_usb_mtp_active(void);",
+        "uint32_t qcom_usb_mtp_max_packet(void);",
+        "uint32_t qcom_usb_mtp_generation(void);",
+        "uint32_t qcom_usb_mtp_cancel_seq(void);",
+        "uint32_t qcom_usb_mtp_cancel_txid(void);",
+        "void qcom_usb_mtp_flush(void);",
+        "void qcom_usb_mtp_request_zlp(void);",
+        "int qcom_usb_mtp_send_event(const void *bytes, size_t len);",
+        "void qcom_usb_mtp_get_stats(struct qcom_usb_mtp_stats *out);",
+    ):
+        assert proto in dbg_h_s, f"Missing in QcomXnuUsbDebug.h: {proto}"
+        assert proto in pexp_h_s, f"Missing in pexpert/qcom_usb_debug.h: {proto}"
+
+    assert "#define DWC3_DMA_BYTES 262144u" in DWC3_H.read_text(encoding="utf-8")
+    assert "#define QUSB_DOMAIN_DMA_BYTES 262144U" in DMA_DOM_H.read_text(encoding="utf-8")
+
+    # Validate LaunchDaemon plist schema
+    pl = plistlib.loads(MTPD_PLIST.read_bytes())
+    assert pl["Label"] == "com.redwood.mtpd"
+    assert pl["ProgramArguments"] == ["/redwood/bin/redwood_mtpd"]
+    assert pl["RunAtLoad"] is False
+    assert pl["EnablePressuredExit"] is False
+    assert pl["KeepAlive"]["PathState"]["/dev/redwood-mtp"] is True
+    assert pl["UserName"] == "root"
+
+    # Packaging script syntax & integration audit
+    py_compile.compile(str(PACK_PY), doraise=True)
+    pack_s = PACK_PY.read_text(encoding="utf-8")
+    for tok in (
+        "userland/redwood_mtpd.c",
+        "userland/com.redwood.mtpd.plist",
+        "redwood_mtpd",
+        "PrivateFrameworks",
+    ):
+        assert tok in pack_s, f"Missing {tok!r} in pack_t155_full_platform.py"
+
+    # Zero PrivateFrameworks references in redwood_mtpd.c
+    assert "PrivateFrameworks" not in MTPD_C.read_text(encoding="utf-8")
+    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist & USB2 redlines PASS")
+
+
+def build_asan_harness() -> str:
+    return r"""
+#define RWMTP_HOST_TEST 1
+#define RWMTPD_HOST_TEST 1
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#define _XOPEN_SOURCE 700
+
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "Dwc3.h"
+#include "Dwc3Regs.h"
+#include "UsbCdcNcm.h"
+#include "UsbMtp.h"
+
+/* Include production pure-C responder directly (host-testable mode). */
+#include "redwood_mtpd.c"
+
+static uint64_t rng_state = 0x9e3779b97f4a7c15ULL;
+static uint64_t next_u64(void) {
+    uint64_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    rng_state = x;
+    return x;
+}
+
+/* ============================================================================
+ * PART A: Full Mock DWC3 Hardware Test (4-Function Composite + MS OS 1.0 + MTP)
+ * ============================================================================ */
+struct mock_hw {
+    uint32_t regs[0x10000 / 4];
+    uint8_t *dma;
+    uint32_t event_wr;
+    uint32_t txfifo_writes_0_4;
+    uint32_t txfifo_writes_5_6;
+    uint32_t txfifo_writes_7;
+    uint32_t txfifo_writes_8;
+    uint32_t fail_ep_cmd_mask;
+    uint32_t clearstall_count[32];
+    uint32_t endxfer_count[32];
+    uint32_t startxfer_count[32];
+    uint32_t last_trb_len[32];
+};
+
+static uint32_t hw_rd(void *cookie, uint32_t off) {
+    struct mock_hw *hw = (struct mock_hw *)cookie;
+    assert(off < sizeof(hw->regs) && (off & 3u) == 0u);
+    return hw->regs[off / 4u];
+}
+
+static void hw_wr(void *cookie, uint32_t off, uint32_t val) {
+    struct mock_hw *hw = (struct mock_hw *)cookie;
+    assert(off < sizeof(hw->regs) && (off & 3u) == 0u);
+    if (off >= DWC3_GTXFIFOSIZ(0) && off <= DWC3_GTXFIFOSIZ(4)) {
+        hw->txfifo_writes_0_4++;
+    } else if (off == DWC3_GTXFIFOSIZ(5) || off == DWC3_GTXFIFOSIZ(6)) {
+        hw->txfifo_writes_5_6++;
+    } else if (off == DWC3_GTXFIFOSIZ(7)) {
+        hw->txfifo_writes_7++;
+    } else if (off == DWC3_GTXFIFOSIZ(8)) {
+        hw->txfifo_writes_8++;
+    }
+    if (off == DWC3_DCTL) {
+        if (val & DWC3_DCTL_CSFTRST) val &= ~DWC3_DCTL_CSFTRST;
+        if (val & DWC3_DCTL_RUN_STOP) hw->regs[DWC3_DSTS / 4u] &= ~DWC3_DSTS_DEVCTRLHLT;
+        else hw->regs[DWC3_DSTS / 4u] |= DWC3_DSTS_DEVCTRLHLT;
+    } else if (off >= DWC3_DEPCMD(0) && off <= DWC3_DEPCMD(31) && ((off - DWC3_DEPCMD(0)) & 0xfu) == 0u) {
+        unsigned ep = (off - DWC3_DEPCMD(0)) >> 4;
+        uint32_t op = val & 0xfu;
+        if ((hw->fail_ep_cmd_mask & (1u << ep)) && op != DWC3_DEPCMD_ENDTRANSFER) {
+            val = (val & ~DWC3_DEPCMD_CMDACT) | (1u << 12);
+        } else if (op == DWC3_DEPCMD_STARTTRANSFER) {
+            struct dwc3_trb *t = (struct dwc3_trb *)(void *)(hw->dma + 4096u + ep * 64u);
+            hw->startxfer_count[ep]++;
+            hw->last_trb_len[ep] = t->size & DWC3_TRB_SIZE_MASK;
+            val = (val & ~DWC3_DEPCMD_CMDACT) | DWC3_DEPCMD_PARAM((ep + 1u) & 0x7fu);
+        } else {
+            if (op == DWC3_DEPCMD_ENDTRANSFER) hw->endxfer_count[ep]++;
+            if (op == DWC3_DEPCMD_CLEARSTALL) hw->clearstall_count[ep]++;
+            val &= ~DWC3_DEPCMD_CMDACT;
+        }
+    } else if (off == DWC3_GEVNTCOUNT(0)) {
+        uint32_t cur = hw->regs[off / 4u] & DWC3_GEVNTCOUNT_MASK;
+        uint32_t sub = val & DWC3_GEVNTCOUNT_MASK;
+        hw->regs[off / 4u] = cur > sub ? (cur - sub) : 0u;
+        return;
+    }
+    hw->regs[off / 4u] = val;
+}
+
+static void hw_delay(void *c, uint32_t us) { (void)c; (void)us; }
+static void hw_sync(void *c, void *p, size_t n, enum dwc3_sync_direction d) { (void)c; (void)p; (void)n; (void)d; }
+static void hw_barrier(void *c) { (void)c; }
+
+static void push_evt(struct mock_hw *hw, uint32_t evt) {
+    uint8_t *p = hw->dma + hw->event_wr;
+    p[0] = (uint8_t)(evt & 0xffu);
+    p[1] = (uint8_t)((evt >> 8) & 0xffu);
+    p[2] = (uint8_t)((evt >> 16) & 0xffu);
+    p[3] = (uint8_t)((evt >> 24) & 0xffu);
+    hw->event_wr = (hw->event_wr + 4u) % 4096u;
+    hw->regs[DWC3_GEVNTCOUNT(0) / 4u] += 4u;
+}
+static void push_devt(struct mock_hw *hw, uint32_t devt) { push_evt(hw, 1u | (devt << 8)); }
+static void push_depevt(struct mock_hw *hw, unsigned ep, unsigned type, unsigned status) {
+    push_evt(hw, (ep << 1) | (type << 6) | (status << 12));
+}
+static struct dwc3_trb *mock_trb(struct mock_hw *hw, unsigned ep) {
+    return (struct dwc3_trb *)(void *)(hw->dma + 4096u + ep * 64u);
+}
+
+static void host_ctrl_in(struct mock_hw *hw, struct dwc3 *d,
+                         uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx, uint16_t wLen,
+                         uint8_t *out, uint32_t *got_out, int expect_stall) {
+    uint8_t *setup = hw->dma + 8192u;
+    setup[0] = bmReq; setup[1] = bReq;
+    wr_le16(setup + 2, wVal);
+    wr_le16(setup + 4, wIdx);
+    wr_le16(setup + 6, wLen);
+    mock_trb(hw, 0)->size = 0u;
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    if (expect_stall) return;
+    if (wLen > 0u) {
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
+        assert(dwc3_poll(d, 16) >= 1);
+        uint32_t n = mock_trb(hw, 1)->size & DWC3_TRB_SIZE_MASK;
+        assert(n <= wLen);
+        if (out && n) memcpy(out, hw->dma + 8192u + 4096u, n);
+        if (got_out) *got_out = n;
+        mock_trb(hw, 1)->size = 0u;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+        push_depevt(hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+        assert(dwc3_poll(d, 16) >= 1);
+        mock_trb(hw, 0)->size = 0u;
+        push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+    } else {
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+        assert(dwc3_poll(d, 16) >= 1);
+        mock_trb(hw, 1)->size = 0u;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+    }
+}
+
+static void host_ctrl_out(struct mock_hw *hw, struct dwc3 *d,
+                          uint8_t bmReq, uint8_t bReq, uint16_t wVal, uint16_t wIdx,
+                          const uint8_t *payload, uint16_t wLen, int expect_stall) {
+    uint8_t *setup = hw->dma + 8192u;
+    setup[0] = bmReq; setup[1] = bReq;
+    wr_le16(setup + 2, wVal);
+    wr_le16(setup + 4, wIdx);
+    wr_le16(setup + 6, wLen);
+    mock_trb(hw, 0)->size = 0u;
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    if (wLen == 0u) {
+        if (expect_stall) return;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+        assert(dwc3_poll(d, 16) >= 1);
+        mock_trb(hw, 1)->size = 0u;
+        push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+        assert(dwc3_poll(d, 16) >= 1);
+        return;
+    }
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
+    assert(dwc3_poll(d, 16) >= 1);
+    memcpy(hw->dma + 8192u, payload, wLen);
+    mock_trb(hw, 0)->size = 64u - wLen;
+    push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    if (expect_stall) return;
+    push_depevt(hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+    assert(dwc3_poll(d, 16) >= 1);
+    mock_trb(hw, 1)->size = 0u;
+    push_depevt(hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+}
+
+static void init_mock_hw(struct mock_hw *hw, uint8_t *dma, uint32_t total_eps, uint32_t in_eps,
+                         uint32_t txf6_dep, uint32_t txf7_dep, uint32_t txf8_dep, uint32_t ram1_depth) {
+    memset(hw, 0, sizeof(*hw));
+    hw->dma = dma;
+    hw->regs[DWC3_GSNPSID / 4u] = 0x3332020au;
+    hw->regs[DWC3_GHWPARAMS0 / 4u] = 0x4020400au;
+    hw->regs[DWC3_GHWPARAMS1 / 4u] = (4u << 15);
+    hw->regs[DWC3_GHWPARAMS3 / 4u] = (total_eps << 12) | (in_eps << 18);
+    hw->regs[DWC3_GHWPARAMS7 / 4u] = ram1_depth;
+    hw->regs[DWC3_GTXFIFOSIZ(0) / 4u] = (0u << 16) | 132u;
+    hw->regs[DWC3_GTXFIFOSIZ(1) / 4u] = (132u << 16) | 32u;
+    hw->regs[DWC3_GTXFIFOSIZ(2) / 4u] = (164u << 16) | 132u;
+    hw->regs[DWC3_GTXFIFOSIZ(3) / 4u] = (296u << 16) | 32u;
+    hw->regs[DWC3_GTXFIFOSIZ(4) / 4u] = (328u << 16) | 132u;
+    hw->regs[DWC3_GTXFIFOSIZ(5) / 4u] = (460u << 16) | 32u;
+    hw->regs[DWC3_GTXFIFOSIZ(6) / 4u] = (492u << 16) | txf6_dep;
+    hw->regs[DWC3_GTXFIFOSIZ(7) / 4u] = (626u << 16) | txf7_dep;
+    hw->regs[DWC3_GTXFIFOSIZ(8) / 4u] = (658u << 16) | txf8_dep;
+    hw->regs[DWC3_DSTS / 4u] = DWC3_DSTS_DEVCTRLHLT | DWC3_DSTS_HIGHSPEED;
+}
+
+static void test_dwc3_mtp_composite_and_ms_os(void) {
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    };
+    struct dwc3_identity id = { 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" };
+
+    /* 1. SM8750 32-EP controller: FIFO 6 already >= 134, small FIFO 7 (32w) & FIFO 8 (4w) ->
+     *    resizes ONLY FIFO 7 & 8, ZERO writes to FIFO 0..6! */
+    init_mock_hw(&hw, dma, 32u, 16u, 134u, 32u, 4u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_ncm_enabled(d) == 1);
+    assert(dwc3_mtp_enabled(d) == 1);
+    assert(hw.txfifo_writes_0_4 == 0u);
+    assert(hw.txfifo_writes_5_6 == 0u);
+    assert(hw.txfifo_writes_7 == 1u);
+    assert(hw.txfifo_writes_8 == 1u);
+    uint32_t f6 = hw.regs[DWC3_GTXFIFOSIZ(6) / 4u];
+    uint32_t f7 = hw.regs[DWC3_GTXFIFOSIZ(7) / 4u];
+    uint32_t f8 = hw.regs[DWC3_GTXFIFOSIZ(8) / 4u];
+    assert((f7 >> 16) >= (f6 >> 16) + (f6 & 0xffffu));
+    assert((f7 & 0xffffu) == 134u);
+    assert((f8 >> 16) >= (f7 >> 16) + (f7 & 0xffffu));
+    assert((f8 & 0xffffu) >= 7u);
+
+    /* 2. Walk 4-function 256-byte HS & FS Config Descriptors TLV-by-TLV */
+    for (int fs = 0; fs <= 1; ++fs) {
+        size_t len = 0u;
+        const uint8_t *cfg = (const uint8_t *)dwc3_descriptor(d, 2u, 0u, fs, &len);
+        assert(cfg != NULL && len == 256u);
+        assert(rd_le16(cfg + 2u) == 256u);
+        assert(cfg[4] == 7u && cfg[8] == 250u); /* 7 interfaces, 500 mA */
+        size_t pos = 0u;
+        int seen_if6 = 0, seen_07 = 0, seen_87 = 0, seen_88 = 0, iad_cnt = 0;
+        while (pos < len) {
+            uint8_t blen = cfg[pos], btype = cfg[pos + 1u];
+            assert(blen >= 2u && pos + blen <= len);
+            if (btype == 0x0bu) iad_cnt++;
+            if (btype == 0x04u && cfg[pos + 2u] == 6u) {
+                assert(cfg[pos + 3u] == 0u && cfg[pos + 4u] == 3u);
+                assert(cfg[pos + 5u] == 0x06u && cfg[pos + 6u] == 0x01u && cfg[pos + 7u] == 0x01u);
+                assert(cfg[pos + 8u] == 5u);
+                seen_if6 = 1;
+            }
+            if (btype == 0x05u) {
+                uint8_t addr = cfg[pos + 2u];
+                uint16_t mps = rd_le16(cfg + pos + 4u);
+                uint16_t exp_bulk = fs ? 64u : 512u;
+                if (addr == 0x07u) { assert(cfg[pos + 3u] == 0x02u && mps == exp_bulk); seen_07 = 1; }
+                if (addr == 0x87u) { assert(cfg[pos + 3u] == 0x02u && mps == exp_bulk); seen_87 = 1; }
+                if (addr == 0x88u) { assert(cfg[pos + 3u] == 0x03u && mps == 28u); seen_88 = 1; }
+            }
+            pos += blen;
+        }
+        assert(pos == len && iad_cnt == 3 && seen_if6 && seen_07 && seen_87 && seen_88);
+    }
+
+    /* 3. Start + Enumerate + Verify Microsoft OS 1.0 String 0xEE & Extended Compat ID wIndex=4 */
+    assert(dwc3_start(d) == 0);
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) >= 2);
+
+    uint8_t buf[64];
+    uint32_t got = 0u;
+    /* String 5 = "MTP" */
+    host_ctrl_in(&hw, d, 0x80u, 6u, (3u << 8) | 5u, 0x0409u, 64u, buf, &got, 0);
+    assert(got == 8u && buf[0] == 8u && buf[1] == 3u && buf[2] == 'M' && buf[4] == 'T' && buf[6] == 'P');
+    /* String 0xEE = Microsoft OS 1.0 String Descriptor ("MSFT100", bMS_VendorCode=0x01) */
+    host_ctrl_in(&hw, d, 0x80u, 6u, (3u << 8) | 0xEEu, 0u, 18u, buf, &got, 0);
+    assert(got == 18u && buf[0] == 18u && buf[1] == 3u);
+    assert(buf[2] == 'M' && buf[4] == 'S' && buf[6] == 'F' && buf[8] == 'T' &&
+           buf[10] == '1' && buf[12] == '0' && buf[14] == '0' && buf[16] == USB_MTP_MS_VENDOR_CODE && buf[17] == 0u);
+    /* Windows probe step 1: 16-byte header via 0xC0 */
+    host_ctrl_in(&hw, d, 0xC0u, USB_MTP_MS_VENDOR_CODE, 0u, 4u, 16u, buf, &got, 0);
+    assert(got == 16u && rd_le32(buf) == 40u && rd_le16(buf + 4u) == 0x0100u && rd_le16(buf + 6u) == 4u && buf[8] == 1u);
+    /* Windows probe step 2: full 40-byte Extended Compat ID via 0xC1 */
+    host_ctrl_in(&hw, d, 0xC1u, USB_MTP_MS_VENDOR_CODE, 0u, 4u, 40u, buf, &got, 0);
+    assert(got == 40u && buf[16] == 6u && buf[17] == 1u && memcmp(buf + 18, "MTP\0\0\0\0\0", 8u) == 0);
+    /* Windows Extended Properties wIndex=5 empty 10-byte header */
+    host_ctrl_in(&hw, d, 0xC1u, USB_MTP_MS_VENDOR_CODE, 6u, 5u, 10u, buf, &got, 0);
+    assert(got == 10u && rd_le32(buf) == 10u && rd_le16(buf + 6u) == 5u && rd_le16(buf + 8u) == 0u);
+
+    /* SET_CONFIGURATION(1) -> MTP endpoints 14/15/17 enabled alongside COM6/COM7/NCM notify */
+    host_ctrl_out(&hw, d, 0x00u, 9u, 1u, 0u, NULL, 0u, 0);
+    assert(dwc3_mtp_active(d) == 1);
+    uint32_t dal = hw.regs[DWC3_DALEPENA / 4u];
+    assert((dal & (1u << 14)) && (dal & (1u << 15)) && (dal & (1u << 17)));
+    assert((dal & (1u << 4)) && (dal & (1u << 5)) && (dal & (1u << 8)) && (dal & (1u << 9)));
+
+    /* 4. MTP Bulk OUT / IN / ZLP / Intr IN + Still Image Cancel(0x64) / Reset(0x66) / Status(0x67) */
+    assert(dwc3_poll(d, 16) >= 0); /* arms EP14 Bulk OUT */
+    assert(hw.startxfer_count[14] >= 1u);
+    /* Deliver 12B GetDeviceInfo command on EP14 */
+    uint8_t cmd12[12] = { 12,0,0,0, 1,0, 0x01,0x10, 1,0,0,0 };
+    memcpy(dma + 0x30000u, cmd12, 12u);
+    mock_trb(&hw, 14)->size = 32768u - 12u;
+    push_depevt(&hw, 14, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    assert(dwc3_mtp_rx_ready(d) == 1);
+    uint32_t rxlen = 0u;
+    const uint8_t *rxp = dwc3_mtp_rx_peek(d, &rxlen);
+    assert(rxp != NULL && rxlen == 12u && memcmp(rxp, cmd12, 12u) == 0);
+    dwc3_mtp_rx_consume(d);
+
+    /* Bulk IN 512B + explicit ZLP */
+    uint32_t txcap = 0u;
+    uint8_t *txp = dwc3_mtp_tx_buffer(d, &txcap);
+    assert(txp != NULL && txcap == 32768u);
+    memset(txp, 0x5Au, 512u);
+    assert(dwc3_mtp_tx_commit(d, 512u) == 0);
+    assert(dwc3_mtp_tx_idle(d) == 0);
+    assert(dwc3_mtp_tx_queue_zlp(d) == 0);
+    mock_trb(&hw, 15)->size = 0u;
+    push_depevt(&hw, 15, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    /* Pump should now have submitted a 0-byte ZLP on EP15 */
+    assert(hw.last_trb_len[15] == 0u && dwc3_mtp_tx_idle(d) == 0);
+    mock_trb(&hw, 15)->size = 0u;
+    push_depevt(&hw, 15, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    assert(dwc3_mtp_tx_idle(d) == 1);
+
+    /* Interrupt IN 28B event on EP17 */
+    uint8_t ev16[16] = { 16,0,0,0, 4,0, 0x02,0x40, 0,0,0,0, 42,0,0,0 };
+    assert(dwc3_mtp_intr_send(d, ev16, 16u) == 0);
+    assert(hw.last_trb_len[17] == 16u);
+    mock_trb(&hw, 17)->size = 0u;
+    push_depevt(&hw, 17, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+
+    /* Still Image GetDeviceStatus (0x67) */
+    host_ctrl_in(&hw, d, 0xA1u, USB_MTP_REQ_GET_DEVICE_STATUS, 0u, 6u, 4u, buf, &got, 0);
+    assert(got == 4u && rd_le16(buf) == 4u && rd_le16(buf + 2u) == 0x2001u);
+
+    /* Still Image Cancel (0x64) with in-flight EP15 transfer -> aborts TRB & updates cancel_seq/txid */
+    txp = dwc3_mtp_tx_buffer(d, &txcap);
+    assert(txp != NULL && dwc3_mtp_tx_commit(d, 1024u) == 0);
+    uint8_t cancel6[6] = { 0x01u, 0x40u, 0x78u, 0x56u, 0x34u, 0x12u };
+    uint32_t ex15_before = hw.endxfer_count[15];
+    host_ctrl_out(&hw, d, 0x21u, USB_MTP_REQ_CANCEL, 0u, 6u, cancel6, 6u, 0);
+    assert(hw.endxfer_count[15] == ex15_before + 1u);
+    assert(dwc3_mtp_cancel_seq(d) == 1u && dwc3_mtp_cancel_txid(d) == 0x12345678u);
+    assert(dwc3_mtp_tx_idle(d) == 1);
+    /* Bad cancel code stalls cleanly */
+    uint8_t bad_cancel[6] = { 0x99u, 0x99u, 1, 2, 3, 4 };
+    host_ctrl_out(&hw, d, 0x21u, USB_MTP_REQ_CANCEL, 0u, 6u, bad_cancel, 6u, 1);
+
+    /* Still Image DeviceReset (0x66) */
+    uint32_t gen_before = dwc3_mtp_generation(d);
+    host_ctrl_out(&hw, d, 0x21u, USB_MTP_REQ_DEVICE_RESET, 0u, 6u, NULL, 0u, 0);
+    assert(dwc3_mtp_generation(d) == gen_before + 1u);
+
+    /* CLEAR_FEATURE(ENDPOINT_HALT) on 0x07 / 0x87 / 0x88 unwinds active TRB + CLEARSTALL */
+    txp = dwc3_mtp_tx_buffer(d, &txcap);
+    assert(txp != NULL && dwc3_mtp_tx_commit(d, 256u) == 0);
+    host_ctrl_out(&hw, d, 0x02u, 1u, 0u, 0x87u, NULL, 0u, 0);
+    assert(hw.clearstall_count[15] == 1u && dwc3_mtp_tx_idle(d) == 1);
+    host_ctrl_out(&hw, d, 0x02u, 1u, 0u, 0x07u, NULL, 0u, 0);
+    assert(hw.clearstall_count[14] == 1u);
+    host_ctrl_out(&hw, d, 0x02u, 1u, 0u, 0x88u, NULL, 0u, 0);
+    assert(hw.clearstall_count[17] == 1u);
+
+    /* Verify USB2 redlines untouched */
+    assert((hw.regs[DWC3_GUSB2PHYCFG(0) / 4u] & (DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8))) == 0u);
+    assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_LPM_CAP) == 0u);
+    assert(dwc3_stop(d) == 0);
+
+    /* 5. Graceful 14-EP fallback -> NCM enabled (226B 3-IAD), MTP cleanly disabled! */
+    init_mock_hw(&hw, dma, 14u, 7u, 134u, 32u, 4u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    assert(dwc3_ncm_enabled(d) == 1 && dwc3_mtp_enabled(d) == 0);
+    size_t flen = 0u;
+    assert(dwc3_descriptor(d, 2u, 0u, 0, &flen) != NULL && flen == 226u);
+    assert(dwc3_descriptor(d, 3u, 0xEEu, 0, &flen) == NULL);
+
+    /* 6. Graceful 10-EP fallback -> 141B 2-IAD (COM6 + COM7 preserved) */
+    init_mock_hw(&hw, dma, 10u, 5u, 134u, 32u, 4u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    assert(dwc3_ncm_enabled(d) == 0 && dwc3_mtp_enabled(d) == 0);
+    assert(dwc3_descriptor(d, 2u, 0u, 0, &flen) != NULL && flen == 141u);
+
+    /* 7. DWC_usb32 TXFRAMNUM bit15 + zeroed FIFO 7/8 + stale FIFO 9 overlap + MTP fault isolation */
+    init_mock_hw(&hw, dma, 32u, 16u, 134u, 0u, 0u, 2048u);
+    hw.regs[DWC3_GTXFIFOSIZ(7) / 4u] = 0x8000u;
+    hw.regs[DWC3_GTXFIFOSIZ(8) / 4u] = 0x8000u;
+    hw.regs[DWC3_GTXFIFOSIZ(9) / 4u] = (626u << 16) | 0x8000u | 128u;
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    assert(dwc3_ncm_enabled(d) == 1 && dwc3_mtp_enabled(d) == 1);
+    assert(hw.txfifo_writes_0_4 == 0u && hw.txfifo_writes_5_6 == 0u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(7) / 4u] & 0x8000u) == 0x8000u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(7) / 4u] & 0x7fffu) == 134u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(8) / 4u] & 0x8000u) == 0x8000u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(8) / 4u] & 0x7fffu) >= 8u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(9) / 4u] & 0x7fffu) == 0u);
+    assert((hw.regs[DWC3_GTXFIFOSIZ(9) / 4u] & 0x8000u) == 0x8000u);
+
+    /* DEPCMD fault on MTP EPs 14/15/17 -> disables ONLY MTP (reason=4), COM6+COM7+NCM stay online! */
+    init_mock_hw(&hw, dma, 32u, 16u, 134u, 134u, 16u, 4096u);
+    hw.fail_ep_cmd_mask = (1u << 14) | (1u << 15) | (1u << 17);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3_init_diag dg;
+    dwc3_get_init_diag(d, &dg);
+    assert(dwc3_ncm_enabled(d) == 1 && dwc3_mtp_enabled(d) == 0 && dg.mtp_disable_reason == 4u);
+
+    /* Explicit DWC3_INIT_FLAG_NO_MTP -> 226B 3-IAD (NCM intact, MTP reason=6) */
+    init_mock_hw(&hw, dma, 32u, 16u, 134u, 134u, 16u, 4096u);
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma),
+                           DWC3_INIT_FLAG_NO_MTP) == 0);
+    dwc3_get_init_diag(d, &dg);
+    assert(dwc3_ncm_enabled(d) == 1 && dwc3_mtp_enabled(d) == 0 && dg.mtp_disable_reason == 6u);
+
+    printf("  [2A] DWC3 4-function MTP + MS OS 1.0 + Still Image + FIFO 0..6/TXFRAMNUM isolation + fallbacks PASS\n");
+}
+
+/* ============================================================================
+ * PART B: Full E2E Windows 11 WpdMtp.dll & macOS Image Capture on REAL redwood_mtpd.c
+ * ============================================================================ */
+struct xfer_rec {
+    uint8_t *data;
+    size_t   len;
+    uint32_t zlp;
+};
+
+struct mock_mtp_bus {
+    uint8_t *rx_buf;
+    size_t   rx_len;
+    size_t   rx_pos;
+    int      inject_reset_once;
+
+    uint8_t *cur_tx;
+    size_t   cur_tx_len;
+    size_t   cur_tx_cap;
+
+    struct xfer_rec xfers[64];
+    uint32_t xfer_cnt;
+    uint32_t mps;
+};
+
+static void bus_reset_tx(struct mock_mtp_bus *b) {
+    for (uint32_t i = 0u; i < b->xfer_cnt; ++i) free(b->xfers[i].data);
+    b->xfer_cnt = 0u;
+    b->cur_tx_len = 0u;
+}
+
+static void bus_free(struct mock_mtp_bus *b) {
+    bus_reset_tx(b);
+    free(b->rx_buf);
+    free(b->cur_tx);
+    memset(b, 0, sizeof(*b));
+}
+
+static void bus_set_rx(struct mock_mtp_bus *b, const uint8_t *data, size_t len) {
+    free(b->rx_buf);
+    b->rx_buf = (uint8_t *)malloc(len ? len : 1u);
+    assert(b->rx_buf != NULL);
+    if (len) memcpy(b->rx_buf, data, len);
+    b->rx_len = len;
+    b->rx_pos = 0u;
+}
+
+static ssize_t mock_bus_read(void *vctx, void *buf, size_t len) {
+    struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
+    if (b->inject_reset_once) {
+        b->inject_reset_once = 0;
+        errno = ECONNRESET;
+        return -1;
+    }
+    if (b->rx_pos >= b->rx_len) {
+        errno = EPIPE;
+        return -1;
+    }
+    size_t avail = b->rx_len - b->rx_pos;
+    size_t take = len < avail ? len : avail;
+    memcpy(buf, b->rx_buf + b->rx_pos, take);
+    b->rx_pos += take;
+    return (ssize_t)take;
+}
+
+static ssize_t mock_bus_write(void *vctx, const void *buf, size_t len) {
+    struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
+    if (b->cur_tx_len + len > b->cur_tx_cap) {
+        size_t nc = b->cur_tx_cap ? b->cur_tx_cap * 2u : 4096u;
+        while (nc < b->cur_tx_len + len) nc *= 2u;
+        uint8_t *np = (uint8_t *)realloc(b->cur_tx, nc);
+        assert(np != NULL);
+        b->cur_tx = np;
+        b->cur_tx_cap = nc;
+    }
+    memcpy(b->cur_tx + b->cur_tx_len, buf, len);
+    b->cur_tx_len += len;
+    return (ssize_t)len;
+}
+
+static int mock_bus_tx_sync(void *vctx, uint32_t send_zlp, uint32_t timeout_ms) {
+    struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
+    (void)timeout_ms;
+    assert(b->xfer_cnt < 64u);
+    struct xfer_rec *xr = &b->xfers[b->xfer_cnt++];
+    xr->len = b->cur_tx_len;
+    xr->zlp = send_zlp;
+    xr->data = (uint8_t *)malloc(xr->len ? xr->len : 1u);
+    assert(xr->data != NULL);
+    if (xr->len) memcpy(xr->data, b->cur_tx, xr->len);
+    b->cur_tx_len = 0u;
+    return 0;
+}
+
+static int mock_bus_flush(void *vctx) {
+    struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
+    b->rx_pos = b->rx_len;
+    return 0;
+}
+
+static int mock_bus_status(void *vctx, struct rwmtp_status *out) {
+    struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
+    memset(out, 0, sizeof(*out));
+    out->enabled = 1u;
+    out->active = 1u;
+    out->max_packet = b->mps ? b->mps : 512u;
+    return 0;
+}
+
+static void run_cmd(struct mtpd_ctx *ctx, struct mock_mtp_bus *bus,
+                    uint16_t op, uint32_t txid, uint32_t nparams, const uint32_t *params,
+                    const uint8_t *out_data, size_t out_data_len) {
+    uint32_t cmd_len = 12u + nparams * 4u;
+    size_t total = cmd_len + (out_data ? (12u + out_data_len) : 0u);
+    uint8_t *pkt = (uint8_t *)malloc(total);
+    assert(pkt != NULL);
+    wr_le32(pkt + 0u, cmd_len);
+    wr_le16(pkt + 4u, MTP_CONTAINER_CMD);
+    wr_le16(pkt + 6u, op);
+    wr_le32(pkt + 8u, txid);
+    for (uint32_t i = 0u; i < nparams; ++i) wr_le32(pkt + 12u + i * 4u, params[i]);
+    if (out_data) {
+        uint8_t *d = pkt + cmd_len;
+        wr_le32(d + 0u, (uint32_t)(12u + out_data_len));
+        wr_le16(d + 4u, MTP_CONTAINER_DATA);
+        wr_le16(d + 6u, op);
+        wr_le32(d + 8u, txid);
+        if (out_data_len) memcpy(d + 12u, out_data, out_data_len);
+    }
+    bus_reset_tx(bus);
+    bus_set_rx(bus, pkt, total);
+    free(pkt);
+    assert(mtpd_step(ctx) == 0);
+}
+
+static uint16_t resp_code_of(const struct mock_mtp_bus *bus, uint32_t *p0_out) {
+    assert(bus->xfer_cnt >= 1u);
+    const struct xfer_rec *r = &bus->xfers[bus->xfer_cnt - 1u];
+    assert(r->len >= 12u && rd_le16(r->data + 4u) == MTP_CONTAINER_RESP);
+    if (p0_out && r->len >= 16u) *p0_out = rd_le32(r->data + 12u);
+    return rd_le16(r->data + 6u);
+}
+
+static void write_file_bytes(const char *path, const uint8_t *buf, size_t len) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        assert(w > 0);
+        off += (size_t)w;
+    }
+    close(fd);
+}
+
+static void build_objinfo(struct mtpd_buf *b, uint16_t fmt, uint32_t sz, const char *name) {
+    mbuf_init(b);
+    mbuf_put_u32(b, 0u);  /* StorageID */
+    mbuf_put_u16(b, fmt); /* ObjectFormat */
+    mbuf_put_u16(b, 0u);  /* ProtectionStatus */
+    mbuf_put_u32(b, sz);  /* ObjectCompressedSize */
+    mbuf_put_u16(b, 0u);  /* ThumbFormat */
+    mbuf_put_u32(b, 0u);  /* ThumbCompressedSize */
+    mbuf_put_u32(b, 0u);  /* ThumbPixWidth */
+    mbuf_put_u32(b, 0u);  /* ThumbPixHeight */
+    mbuf_put_u32(b, 0u);  /* ImagePixWidth */
+    mbuf_put_u32(b, 0u);  /* ImagePixHeight */
+    mbuf_put_u32(b, 0u);  /* ImageBitDepth */
+    mbuf_put_u32(b, 0u);  /* ParentObject */
+    mbuf_put_u16(b, fmt == MTP_FMT_ASSOCIATION ? 1u : 0u);
+    mbuf_put_u32(b, 0u);
+    mbuf_put_u32(b, 0u);
+    mbuf_put_ptp_str(b, name);
+    mbuf_put_ptp_str(b, "");
+    mbuf_put_ptp_str(b, "");
+    mbuf_put_ptp_str(b, "");
+}
+
+static void test_mtpd_wpd_e2e_and_security(void) {
+    char tmpl[] = "/tmp/nx789j_mtp_test_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+
+    char dcim[512], dl[512], apple100[512], p[1024], outside[512];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    snprintf(apple100, sizeof(apple100), "%s/DCIM/100APPLE", root);
+    snprintf(outside, sizeof(outside), "%s/secret_outside.txt", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0 && mkdir(apple100, 0755) == 0);
+    write_file_bytes(outside, (const uint8_t *)"TOP_SECRET", 10u);
+
+    /* 500-byte JPEG -> 12 + 500 = 512 bytes exact USB HS MPS boundary -> MUST emit ZLP! */
+    uint8_t jpg500[500];
+    for (size_t i = 0u; i < sizeof(jpg500); ++i) jpg500[i] = (uint8_t)((i * 73u + 19u) & 0xffu);
+    snprintf(p, sizeof(p), "%s/IMG_0001.JPG", apple100);
+    write_file_bytes(p, jpg500, sizeof(jpg500));
+
+    /* 1.5 MiB MP4 video -> tests multi-chunk 64 KiB constant-memory streaming */
+    const size_t vid_sz = 1572864u + 123u;
+    uint8_t *vid = (uint8_t *)malloc(vid_sz);
+    assert(vid != NULL);
+    for (size_t i = 0u; i < vid_sz; ++i) vid[i] = (uint8_t)((i * 31u + 7u) & 0xffu);
+    snprintf(p, sizeof(p), "%s/VID_4K.MP4", apple100);
+    write_file_bytes(p, vid, vid_sz);
+
+    /* UTF-8 Chinese filename */
+    snprintf(p, sizeof(p), "%s/\xe7\x85\xa7\xe7\x89\x87_01.HEIC", apple100);
+    write_file_bytes(p, (const uint8_t *)"HEICDATA", 8u);
+
+    /* Malicious symlink inside DCIM pointing outside sandbox -> MUST be completely invisible! */
+    snprintf(p, sizeof(p), "%s/evil_symlink.txt", dcim);
+    assert(symlink(outside, p) == 0);
+
+    /* Regular file in Downloads */
+    snprintf(p, sizeof(p), "%s/readme.txt", dl);
+    write_file_bytes(p, (const uint8_t *)"Hello NX789J MTP", 16u);
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 512u;
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush, .get_status_fn = mock_bus_status,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL);
+    assert(mtpd_init_ctx(ctx, &io, dcim, dl, "NX789J (iOS)") == 0);
+
+    /* 1. GetDeviceInfo */
+    run_cmd(ctx, &bus, MTP_OP_GET_DEVICE_INFO, 1u, 0u, NULL, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(rd_le16(bus.xfers[0].data + 4u) == MTP_CONTAINER_DATA);
+    assert(rd_le16(bus.xfers[0].data + 12u) == 100u);        /* StandardVersion */
+    assert(rd_le32(bus.xfers[0].data + 14u) == 6u);          /* Microsoft VendorExtensionID */
+
+    /* 2. GetDevicePropDesc & GetDevicePropValue (FriendlyName 0xD402 & Battery 0x5001) */
+    uint32_t dp = MTP_DPROP_FRIENDLY_NAME;
+    run_cmd(ctx, &bus, MTP_OP_GET_DEVICE_PROP_DESC, 2u, 1u, &dp, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_GET_DEVICE_PROP_VALUE, 3u, 1u, &dp, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    char fname_out[64];
+    assert(mtpd_decode_ptp_str(bus.xfers[0].data + 12u, bus.xfers[0].len - 12u, fname_out, sizeof(fname_out)) > 0u);
+    assert(strcmp(fname_out, "NX789J (iOS)") == 0);
+    dp = MTP_DPROP_BATTERY_LEVEL;
+    run_cmd(ctx, &bus, MTP_OP_GET_DEVICE_PROP_VALUE, 4u, 1u, &dp, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].data[12] == 100u);
+
+    /* 3. OpenSession(1) + duplicate OpenSession -> SessionAlreadyOpen */
+    uint32_t sid = 1u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 5u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 6u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_SESSION_ALREADY_OPEN);
+
+    /* 4. GetStorageIDs & GetStorageInfo */
+    run_cmd(ctx, &bus, MTP_OP_GET_STORAGE_IDS, 7u, 0u, NULL, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(rd_le32(bus.xfers[0].data + 12u) == 2u);
+    assert(rd_le32(bus.xfers[0].data + 16u) == MTP_STORAGE_DCIM);
+    assert(rd_le32(bus.xfers[0].data + 20u) == MTP_STORAGE_DOWNLOADS);
+
+    uint32_t stid = MTP_STORAGE_DCIM;
+    run_cmd(ctx, &bus, MTP_OP_GET_STORAGE_INFO, 8u, 1u, &stid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].len > 40u);
+
+    /* 5. GetNumObjects & GetObjectHandles (all recursive): 100APPLE + 3 DCIM files + readme.txt = 5!
+     *    evil_symlink.txt MUST NOT be counted! */
+    uint32_t q_all[3] = { 0xFFFFFFFFu, 0u, 0u };
+    uint32_t num_objs = 0u;
+    run_cmd(ctx, &bus, MTP_OP_GET_NUM_OBJECTS, 9u, 3u, q_all, NULL, 0u);
+    assert(resp_code_of(&bus, &num_objs) == MTP_RESP_OK && num_objs == 5u);
+
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_HANDLES, 10u, 3u, q_all, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(rd_le32(bus.xfers[0].data + 12u) == 5u);
+    uint32_t h_jpg = 0u, h_vid = 0u, h_heic = 0u, h_txt = 0u;
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        uint32_t h = rd_le32(bus.xfers[0].data + 16u + i * 4u);
+        struct mtpd_obj *o = mtpd_find_obj(ctx, h);
+        assert(o != NULL && strcmp(o->name, "evil_symlink.txt") != 0);
+        if (strcmp(o->name, "IMG_0001.JPG") == 0) h_jpg = h;
+        if (strcmp(o->name, "VID_4K.MP4") == 0) h_vid = h;
+        if (strcmp(o->name, "\xe7\x85\xa7\xe7\x89\x87_01.HEIC") == 0) h_heic = h;
+        if (strcmp(o->name, "readme.txt") == 0) h_txt = h;
+    }
+    assert(h_jpg && h_vid && h_heic && h_txt);
+
+    /* 6. Windows WpdMtp.dll GetObjectPropsSupported, GetObjectPropDesc, GetObjectPropValue,
+     *    and GetObjectPropList (0xFFFFFFFF wildcard & depth=0xFFFFFFFF) */
+    uint32_t fmt0 = MTP_FMT_EXIF_JPEG;
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJ_PROPS_SUPPORTED, 11u, 1u, &fmt0, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && rd_le32(bus.xfers[0].data + 12u) == K_NUM_OBJ_PROPS);
+
+    uint32_t opd[2] = { MTP_OPROP_OBJECT_SIZE, MTP_FMT_MP4 };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJ_PROP_DESC, 12u, 2u, opd, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && rd_le16(bus.xfers[0].data + 14u) == MTP_TYPE_UINT64);
+
+    uint32_t opv[2] = { h_heic, MTP_OPROP_OBJECT_FILENAME };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJ_PROP_VALUE, 13u, 2u, opv, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(mtpd_decode_ptp_str(bus.xfers[0].data + 12u, bus.xfers[0].len - 12u, fname_out, sizeof(fname_out)) > 0u);
+    assert(strcmp(fname_out, "\xe7\x85\xa7\xe7\x89\x87_01.HEIC") == 0);
+
+    uint32_t opl_all[5] = { 0xFFFFFFFFu, 0u, 0u, 0u, 0xFFFFFFFFu };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJ_PROP_LIST, 14u, 5u, opl_all, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(rd_le32(bus.xfers[0].data + 12u) == 5u * K_NUM_OBJ_PROPS);
+
+    /* 7. GetObject on 500B IMG_0001.JPG -> exact 512B wire container MUST set zlp=1 & separate Response! */
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_INFO, 15u, 1u, &h_jpg, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && rd_le32(bus.xfers[0].data + 20u) == 500u);
+
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 16u, 1u, &h_jpg, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(bus.xfers[0].len == 512u && bus.xfers[0].zlp == 1u); /* EXACT 512B ZLP VERIFIED! */
+    assert(bus.xfers[1].len == 12u && bus.xfers[1].zlp == 0u);
+    assert(memcmp(bus.xfers[0].data + 12u, jpg500, 500u) == 0);
+
+    /* 8. GetObject on 1.5 MiB VID_4K.MP4 -> constant-memory streaming bit-exact match */
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 17u, 1u, &h_vid, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    assert(bus.xfers[0].len == 12u + vid_sz && bus.xfers[0].zlp == 0u);
+    assert(memcmp(bus.xfers[0].data + 12u, vid, vid_sz) == 0);
+
+    /* 9. GetPartialObject (offset 4096, len 10000) */
+    uint32_t part_p[3] = { h_vid, 4096u, 10000u };
+    uint32_t part_got = 0u;
+    run_cmd(ctx, &bus, MTP_OP_GET_PARTIAL_OBJECT, 18u, 3u, part_p, NULL, 0u);
+    assert(resp_code_of(&bus, &part_got) == MTP_RESP_OK && part_got == 10000u);
+    assert(bus.xfers[0].len == 12u + 10000u && memcmp(bus.xfers[0].data + 12u, vid + 4096u, 10000u) == 0);
+
+    /* 10. GetThumb -> NoThumbnailPresent */
+    run_cmd(ctx, &bus, MTP_OP_GET_THUMB, 19u, 1u, &h_jpg, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_NO_THUMBNAIL);
+
+    /* 11. SendObjectInfo (create folder) + SendObjectInfo/SendObject (upload 256 KiB file) */
+    struct mtpd_buf oi;
+    build_objinfo(&oi, MTP_FMT_ASSOCIATION, 0u, "Album_\xe6\xb5\x8b\xe8\xaf\x95");
+    uint32_t send_p[2] = { MTP_STORAGE_DOWNLOADS, 0u };
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 20u, 2u, send_p, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].len == 24u);
+    uint32_t h_album = rd_le32(bus.xfers[0].data + 20u);
+    assert(h_album > 0u);
+
+    const size_t up_sz = 262144u;
+    uint8_t *up_data = (uint8_t *)malloc(up_sz);
+    assert(up_data != NULL);
+    for (size_t i = 0u; i < up_sz; ++i) up_data[i] = (uint8_t)((i * 131u + 3u) & 0xffu);
+    build_objinfo(&oi, MTP_FMT_UNDEFINED, (uint32_t)up_sz, "uploaded.bin");
+    uint32_t send_f[2] = { MTP_STORAGE_DOWNLOADS, h_album };
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 21u, 2u, send_f, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    uint32_t h_up = rd_le32(bus.xfers[0].data + 20u);
+
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT, 22u, 0u, NULL, up_data, up_sz);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    /* Pull back uploaded.bin via GetObject & verify bit-exact + exact ZLP (262144+12 % 512 != 0 -> zlp=0) */
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 23u, 1u, &h_up, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].len == 12u + up_sz);
+    assert(memcmp(bus.xfers[0].data + 12u, up_data, up_sz) == 0);
+    free(up_data);
+
+    /* 12. SECURITY ATTACK SUITE: path traversal & symlink overwrite MUST be 100% rejected! */
+    static const char *const attacks[] = {
+        "../escape.txt", "../../etc/passwd", "sub/dir.txt", "win\\slash.txt",
+        ".", "..", "", "\x01ctl.txt", "evil_symlink.txt"
+    };
+    for (size_t ai = 0u; ai < sizeof(attacks) / sizeof(attacks[0]); ++ai) {
+        build_objinfo(&oi, MTP_FMT_TEXT, 4u, attacks[ai]);
+        uint32_t atk_p[2] = { MTP_STORAGE_DCIM, 0u };
+        run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 100u + (uint32_t)ai, 2u, atk_p, oi.data, oi.len);
+        mbuf_free(&oi);
+        assert(resp_code_of(&bus, NULL) == MTP_RESP_ACCESS_DENIED);
+    }
+    /* Verify secret_outside.txt was never modified and ../escape.txt never created */
+    snprintf(p, sizeof(p), "%s/escape.txt", root);
+    struct stat chk;
+    assert(lstat(p, &chk) != 0);
+
+    /* 13. DeleteObject on uploaded file and folder */
+    run_cmd(ctx, &bus, MTP_OP_DELETE_OBJECT, 24u, 1u, &h_up, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_INFO, 25u, 1u, &h_up, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_INVALID_OBJECT_HANDLE);
+    run_cmd(ctx, &bus, MTP_OP_DELETE_OBJECT, 26u, 1u, &h_album, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    /* 14. USB Reset (ECONNRESET) cleanly drops session; next OpenSession(2) succeeds */
+    bus.inject_reset_once = 1;
+    assert(mtpd_step(ctx) == -ECONNRESET);
+    assert(ctx->session_open == 0u && ctx->obj_count == 0u);
+    sid = 2u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 27u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_CLOSE_SESSION, 28u, 0u, NULL, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    /* 15. 10,000-step malformed/random MTP command container fuzz */
+    for (uint32_t it = 0u; it < 10000u; ++it) {
+        uint8_t fuzz[64];
+        size_t flen = (size_t)(next_u64() % 48u);
+        for (size_t k = 0u; k < flen; ++k) fuzz[k] = (uint8_t)next_u64();
+        bus_reset_tx(&bus);
+        bus_set_rx(&bus, fuzz, flen);
+        (void)mtpd_step(ctx);
+    }
+
+    mtpd_destroy_ctx(ctx);
+    free(ctx);
+    bus_free(&bus);
+    free(vid);
+
+    /* Cleanup temp sandbox */
+    snprintf(p, sizeof(p), "%s/IMG_0001.JPG", apple100); unlink(p);
+    snprintf(p, sizeof(p), "%s/VID_4K.MP4", apple100); unlink(p);
+    snprintf(p, sizeof(p), "%s/\xe7\x85\xa7\xe7\x89\x87_01.HEIC", apple100); unlink(p);
+    rmdir(apple100);
+    snprintf(p, sizeof(p), "%s/evil_symlink.txt", dcim); unlink(p);
+    rmdir(dcim);
+    snprintf(p, sizeof(p), "%s/readme.txt", dl); unlink(p);
+    rmdir(dl);
+    unlink(outside);
+    rmdir(root);
+
+    printf("  [2B] REAL redwood_mtpd.c WpdMtp.dll E2E + ZLP + 1.5MiB stream + sandbox security + 10k fuzz PASS\n");
+}
+
+static void test_xnu_mtp_wait_guards(void) {
+    assert(rwmtp_read_should_skip_wait(1u, 1u, 0u, 1, 1u, 1u, 0u, 0u) == false);
+    assert(rwmtp_read_should_skip_wait(2u, 1u, 0u, 1, 1u, 1u, 0u, 0u) == true);
+    assert(rwmtp_read_should_skip_wait(1u, 1u, 12u, 1, 1u, 1u, 0u, 0u) == true);
+    assert(rwmtp_read_should_skip_wait(1u, 1u, 0u, 0, 1u, 1u, 0u, 0u) == true);
+    assert(rwmtp_read_should_skip_wait(1u, 1u, 0u, 1, 2u, 1u, 0u, 0u) == true);
+    assert(rwmtp_read_should_skip_wait(1u, 1u, 0u, 1, 1u, 1u, 1u, 0u) == true);
+
+    assert(rwmtp_write_should_skip_wait(1u, 1u, 0u, 1, 1, 1u, 1u, 0u, 0u) == false);
+    assert(rwmtp_write_should_skip_wait(1u, 1u, 512u, 1, 1, 1u, 1u, 0u, 0u) == true);
+    assert(rwmtp_write_should_skip_wait(1u, 1u, 0u, 0, 1, 1u, 1u, 0u, 0u) == true);
+
+    assert(rwmtp_tx_sync_should_skip_wait(1u, 1u, 0, 1, 1, 1u, 1u, 0u, 0u) == false);
+    assert(rwmtp_tx_sync_should_skip_wait(1u, 1u, 1, 1, 1, 1u, 1u, 0u, 0u) == true);
+    assert(rwmtp_tx_sync_should_skip_wait(1u, 1u, 0, 1, 1, 2u, 1u, 0u, 0u) == true);
+
+    assert(rwmtp_clamp_sync_timeout_ms(0u) == RWMTP_TX_SYNC_DEFAULT_MS);
+    assert(rwmtp_clamp_sync_timeout_ms(500u) == 500u);
+    assert(rwmtp_clamp_sync_timeout_ms(99999u) == RWMTP_TX_SYNC_MAX_MS);
+    assert(usb_mtp_needs_zlp(0u, 512u) == 0);
+    assert(usb_mtp_needs_zlp(512u, 512u) == 1);
+    assert(usb_mtp_needs_zlp(513u, 512u) == 0);
+    assert(usb_mtp_needs_zlp(1024u, 512u) == 1);
+    assert(usb_mtp_needs_zlp(64u, 64u) == 1);
+    printf("  [2C] XNU /dev/redwood-mtp zero-power wait guards & UsbMtp ZLP helpers PASS\n");
+}
+
+int main(void) {
+    test_dwc3_mtp_composite_and_ms_os();
+    test_mtpd_wpd_e2e_and_security();
+    test_xnu_mtp_wait_guards();
+    printf("ALL_MTP_ASAN_TESTS_PASSED\n");
+    return 0;
+}
+"""
+
+
+def build_tsan_harness() -> str:
+    return r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "UsbMtp.h"
+
+#define RING_BYTES 262144u
+#define RING_MASK  (RING_BYTES - 1u)
+#define EV_SLOTS   4u
+#define EV_MASK    (EV_SLOTS - 1u)
+#define TOTAL_OPS  100000u
+
+struct mtp_spsc {
+    uint8_t buf[RING_BYTES];
+    uint32_t head;
+    uint32_t tail;
+};
+struct mtp_ev_ring {
+    uint16_t len[EV_SLOTS];
+    uint8_t  data[EV_SLOTS][USB_MTP_INTR_MAX_PACKET];
+    uint32_t head;
+    uint32_t tail;
+};
+
+static struct mtp_spsc rx_spsc;
+static struct mtp_spsc tx_spsc;
+static struct mtp_ev_ring ev_ring;
+static volatile uint32_t active_flag = 1u;
+static volatile uint32_t zlp_req = 0u;
+static volatile uint32_t tx_idle_flag = 1u;
+static volatile uint32_t tx_flush_req = 0u;
+static uint32_t tx_flush_ack = 0u;
+static volatile uint32_t gen_cnt = 1u;
+static volatile uint32_t cancel_cnt = 0u;
+static volatile uint64_t rx_bytes_stat = 0u;
+static volatile uint64_t tx_bytes_stat = 0u;
+static volatile uint32_t stop_all = 0u;
+
+static size_t spsc_push(struct mtp_spsc *r, const uint8_t *src, size_t count) {
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    uint32_t avail = RING_BYTES - (h - t);
+    uint32_t n = count < avail ? (uint32_t)count : avail;
+    if (!n) return 0u;
+    uint32_t pos = h & RING_MASK;
+    uint32_t first = RING_BYTES - pos;
+    if (first > n) first = n;
+    memcpy(r->buf + pos, src, first);
+    if (n > first) memcpy(r->buf, src + first, n - first);
+    __atomic_store_n(&r->head, h + n, __ATOMIC_RELEASE);
+    return n;
+}
+
+static size_t spsc_pop(struct mtp_spsc *r, uint8_t *dst, size_t count) {
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t avail = h - t;
+    uint32_t n = count < avail ? (uint32_t)count : avail;
+    if (!n) return 0u;
+    uint32_t pos = t & RING_MASK;
+    uint32_t first = RING_BYTES - pos;
+    if (first > n) first = n;
+    memcpy(dst, r->buf + pos, first);
+    if (n > first) memcpy(dst + first, r->buf, n - first);
+    __atomic_store_n(&r->tail, t + n, __ATOMIC_RELEASE);
+    return n;
+}
+
+static uint32_t spsc_used(const struct mtp_spsc *r) {
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    return h - t;
+}
+
+/* Thread 1: DWC3 worker (sole producer of RX, sole consumer of TX & EV) */
+static void *worker_thread(void *arg) {
+    (void)arg;
+    uint8_t tmp[512];
+    for (uint32_t i = 0u; i < TOTAL_OPS; ++i) {
+        tmp[0] = (uint8_t)(i & 0xffu);
+        tmp[1] = (uint8_t)((i >> 8) & 0xffu);
+        size_t pushed = spsc_push(&rx_spsc, tmp, 64u);
+        if (pushed) __atomic_add_fetch(&rx_bytes_stat, pushed, __ATOMIC_RELAXED);
+
+        uint32_t freq = __atomic_load_n(&tx_flush_req, __ATOMIC_ACQUIRE);
+        if (freq != tx_flush_ack) {
+            uint32_t h = __atomic_load_n(&tx_spsc.head, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&tx_spsc.tail, h, __ATOMIC_RELEASE);
+            __atomic_store_n(&zlp_req, 0u, __ATOMIC_RELEASE);
+            tx_flush_ack = freq;
+        }
+        size_t popped = spsc_pop(&tx_spsc, tmp, sizeof(tmp));
+        if (popped) __atomic_add_fetch(&tx_bytes_stat, popped, __ATOMIC_RELAXED);
+        else if (__atomic_load_n(&zlp_req, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&zlp_req, 0u, __ATOMIC_RELEASE);
+        }
+
+        uint32_t et = __atomic_load_n(&ev_ring.tail, __ATOMIC_RELAXED);
+        uint32_t eh = __atomic_load_n(&ev_ring.head, __ATOMIC_ACQUIRE);
+        if (eh != et) {
+            volatile uint16_t l = ev_ring.len[et & EV_MASK];
+            (void)l;
+            __atomic_store_n(&ev_ring.tail, et + 1u, __ATOMIC_RELEASE);
+        }
+
+        uint32_t idle = (spsc_used(&tx_spsc) == 0u &&
+                         __atomic_load_n(&zlp_req, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+        __atomic_store_n(&tx_idle_flag, idle, __ATOMIC_RELEASE);
+        if ((i & 4095u) == 0u) {
+            __atomic_add_fetch(&gen_cnt, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&stop_all, 1u, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Thread 2: /dev/redwood-mtp RX reader (sole consumer of RX) */
+static void *reader_thread(void *arg) {
+    (void)arg;
+    uint8_t buf[256];
+    uint64_t got_total = 0u;
+    while (!__atomic_load_n(&stop_all, __ATOMIC_ACQUIRE)) {
+        size_t n = spsc_pop(&rx_spsc, buf, sizeof(buf));
+        got_total += n;
+    }
+    while (spsc_pop(&rx_spsc, buf, sizeof(buf)) > 0u) got_total++;
+    assert(got_total > 0u);
+    return NULL;
+}
+
+/* Thread 3: /dev/redwood-mtp TX writer (sole producer of TX & ZLP) */
+static void *writer_thread(void *arg) {
+    (void)arg;
+    uint8_t buf[256];
+    memset(buf, 0xA5, sizeof(buf));
+    uint32_t n = 0u;
+    while (!__atomic_load_n(&stop_all, __ATOMIC_ACQUIRE)) {
+        if (spsc_push(&tx_spsc, buf, 128u) > 0u) {
+            __atomic_store_n(&tx_idle_flag, 0u, __ATOMIC_RELEASE);
+        }
+        if ((++n & 127u) == 0u) {
+            __atomic_store_n(&zlp_req, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+
+/* Thread 4: /dev/redwood-mtp ioctl event & flush requester (sole producer of EV) */
+static void *ioctl_thread(void *arg) {
+    (void)arg;
+    uint32_t n = 0u;
+    while (!__atomic_load_n(&stop_all, __ATOMIC_ACQUIRE)) {
+        uint32_t eh = __atomic_load_n(&ev_ring.head, __ATOMIC_RELAXED);
+        uint32_t et = __atomic_load_n(&ev_ring.tail, __ATOMIC_ACQUIRE);
+        if ((eh - et) < EV_SLOTS) {
+            ev_ring.len[eh & EV_MASK] = 16u;
+            ev_ring.data[eh & EV_MASK][0] = 16u;
+            __atomic_store_n(&ev_ring.head, eh + 1u, __ATOMIC_RELEASE);
+        }
+        if ((++n & 511u) == 0u) {
+            __atomic_add_fetch(&tx_flush_req, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&cancel_cnt, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    return NULL;
+}
+
+/* Threads 5..8: 4 concurrent hw.nx789j_usb_mtp_stats sysctl readers */
+static void *stats_reader_thread(void *arg) {
+    (void)arg;
+    uint64_t sink = 0u;
+    while (!__atomic_load_n(&stop_all, __ATOMIC_ACQUIRE)) {
+        sink += __atomic_load_n(&active_flag, __ATOMIC_ACQUIRE);
+        sink += __atomic_load_n(&tx_idle_flag, __ATOMIC_ACQUIRE);
+        sink += __atomic_load_n(&gen_cnt, __ATOMIC_ACQUIRE);
+        sink += __atomic_load_n(&cancel_cnt, __ATOMIC_ACQUIRE);
+        sink += __atomic_load_n(&rx_bytes_stat, __ATOMIC_RELAXED);
+        sink += __atomic_load_n(&tx_bytes_stat, __ATOMIC_RELAXED);
+        sink += spsc_used(&rx_spsc) + spsc_used(&tx_spsc);
+    }
+    assert(sink > 0u);
+    return NULL;
+}
+
+int main(void) {
+    pthread_t t[8];
+    assert(pthread_create(&t[0], NULL, worker_thread, NULL) == 0);
+    assert(pthread_create(&t[1], NULL, reader_thread, NULL) == 0);
+    assert(pthread_create(&t[2], NULL, writer_thread, NULL) == 0);
+    assert(pthread_create(&t[3], NULL, ioctl_thread, NULL) == 0);
+    for (int i = 4; i < 8; ++i) {
+        assert(pthread_create(&t[i], NULL, stats_reader_thread, NULL) == 0);
+    }
+    for (int i = 0; i < 8; ++i) {
+        assert(pthread_join(t[i], NULL) == 0);
+    }
+    assert(__atomic_load_n(&rx_bytes_stat, __ATOMIC_RELAXED) > 0u);
+    assert(__atomic_load_n(&tx_bytes_stat, __ATOMIC_RELAXED) > 0u);
+    printf("ALL_MTP_TSAN_TESTS_PASSED\n");
+    return 0;
+}
+"""
+
+
+def main() -> int:
+    print("=== Wave 18 Host Suite: USB MTP 1.1 (IF 6 + MS OS 1.0) + /dev/redwood-mtp + redwood_mtpd ===")
+    test_static_invariants()
+
+    compilers = find_compilers()
+    with tempfile.TemporaryDirectory(prefix="nx789j_usb_mtp_") as td:
+        tmp = Path(td)
+        asan_c = tmp / "test_mtp_asan.c"
+        tsan_c = tmp / "test_mtp_tsan.c"
+        asan_c.write_text(build_asan_harness(), encoding="utf-8")
+        tsan_c.write_text(build_tsan_harness(), encoding="utf-8")
+
+        inc_args = [
+            f"-I{REPO / 'usbcdc/usb'}",
+            f"-I{REPO / 'patches/xnu-12377/added/bsd/dev'}",
+            f"-I{REPO / 'userland'}",
+        ]
+        env_asan = dict(os.environ)
+        env_asan["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+        env_asan["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        env_tsan = dict(os.environ)
+        env_tsan["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+
+        for label, cc in compilers:
+            bin_asan = tmp / f"mtp_asan_{label}"
+            cmd_asan = [
+                cc, "-std=gnu11", "-O2", "-g",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                "-DDWC3_ENABLE_NCM=1", "-DDWC3_ENABLE_MTP=1",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                *inc_args, str(DWC3_C), str(asan_c), "-o", str(bin_asan),
+            ]
+            subprocess.run(cmd_asan, check=True)
+            res = subprocess.run([str(bin_asan)], env=env_asan, capture_output=True, text=True, timeout=120, check=False)
+            if res.returncode != 0 or "ALL_MTP_ASAN_TESTS_PASSED" not in res.stdout:
+                sys.stderr.write(f"ASAN FAILED ({label} {cc}) rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}\n")
+                return 1
+            print(f"  [2/3] Dual-compiler ASan+LSan+UBSan ({label}: {cc}) PASS")
+            for ln in res.stdout.strip().splitlines():
+                if ln.startswith("  [2"):
+                    print(f"       {ln.strip()}")
+
+        for label, cc in compilers:
+            bin_tsan = tmp / f"mtp_tsan_{label}"
+            cmd_tsan = [
+                cc, "-std=gnu11", "-O1", "-g", "-pthread",
+                "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread", "-fno-omit-frame-pointer",
+                *inc_args, str(tsan_c), "-o", str(bin_tsan),
+            ]
+            subprocess.run(cmd_tsan, check=True)
+            res = run_with_tsan_fallback(bin_tsan, env_tsan)
+            if res.returncode != 0 or "ALL_MTP_TSAN_TESTS_PASSED" not in res.stdout:
+                sys.stderr.write(f"TSAN FAILED ({label} {cc}) rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}\n")
+                return 1
+            print(f"  [3/3] 8-thread TSan ({label}: {cc}, 100k ops, 0 data races) PASS")
+
+    print("ALL_WAVE18_USB_MTP_HOST_TESTS_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

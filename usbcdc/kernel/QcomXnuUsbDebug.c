@@ -8,6 +8,7 @@
 #include "QcomUsbScreenshot.h"
 #include "../usb/Dwc3.h"
 #include "../usb/UsbCdcNcm.h"
+#include "../usb/UsbMtp.h"
 #include "../soc/QcomUsbQualify.h"
 #include "../soc/QcomUsbDmaDomain.h"
 #include "../soc/QcomUsbBypass.h"
@@ -98,6 +99,8 @@ static volatile uint64_t control_reboot_session;
 static void platform_smc_reset(void) __attribute__((noreturn));
 static void ncm_sync_init_owned(void);
 static void ncm_mark_down_owned(void);
+static void mtp_sync_init_owned(void);
+static void mtp_mark_down_owned(void);
 #if !QUD_LOADER_RETURN_REBOOT
 static int qcom_usb_control_halt_restart(unsigned int type);
 #endif
@@ -338,6 +341,20 @@ static void ncm_log_init_diag_owned(void)
     p = append_hex32(p, dg.txf6_before);
     p = append_text(p, "->");
     p = append_hex32(p, dg.txf6_after);
+    *p++ = '\n';
+    (void)backlog_write(line, (size_t)(p - line));
+    p = append_text(line, "QCOM USB MTP init: en=");
+    p = append_decimal(p, dg.mtp_enabled);
+    p = append_text(p, " rsn=");
+    p = append_decimal(p, dg.mtp_disable_reason);
+    p = append_text(p, " txf7=");
+    p = append_hex32(p, dg.txf7_before);
+    p = append_text(p, "->");
+    p = append_hex32(p, dg.txf7_after);
+    p = append_text(p, " txf8=");
+    p = append_hex32(p, dg.txf8_before);
+    p = append_text(p, "->");
+    p = append_hex32(p, dg.txf8_after);
     *p++ = '\n';
     (void)backlog_write(line, (size_t)(p - line));
 }
@@ -1264,7 +1281,7 @@ int qcom_usb_debug_init(void)
                     (void)dwc3_stop(native.core);
                     if (dwc3_init_flags(usb_context, sizeof(usb_context), &platform, &identity,
                                         usb_dma, dma_device, sizeof(usb_dma),
-                                        DWC3_INIT_FLAG_NO_NCM) == 0 &&
+                                        DWC3_INIT_FLAG_NO_NCM | DWC3_INIT_FLAG_NO_MTP) == 0 &&
                         !native.status.io_failed &&
                         dwc3_start(native.core) == 0) {
                         __atomic_store_n(&usb_ncm_fallback_locked, 1u, __ATOMIC_RELEASE);
@@ -1287,6 +1304,7 @@ int qcom_usb_debug_init(void)
     if (usb_diag_mode >= 201u && usb_diag_mode <= 203u) diag_reset(12);
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_ENUM_DONE);
     ncm_sync_init_owned();
+    mtp_sync_init_owned();
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
     ret = 1;
 out:
@@ -2281,6 +2299,339 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
     return moved;
 }
 
+/* ---- Wave 18 4th function: USB Still Image / MTP 1.1 cross-CPU lock-free pipes ---- */
+#define QUD_MTP_RING_BYTES 262144u
+#define QUD_MTP_RING_MASK  (QUD_MTP_RING_BYTES - 1u)
+#define QUD_MTP_EV_SLOTS   4u
+#define QUD_MTP_EV_MASK    (QUD_MTP_EV_SLOTS - 1u)
+
+struct qud_mtp_spsc {
+    uint8_t buf[QUD_MTP_RING_BYTES];
+    uint32_t head;
+    uint32_t tail;
+};
+
+struct qud_mtp_ev_slot {
+    uint16_t len;
+    uint8_t  data[USB_MTP_INTR_MAX_PACKET];
+};
+
+struct qud_mtp_ev_ring {
+    struct qud_mtp_ev_slot slots[QUD_MTP_EV_SLOTS];
+    uint32_t head;
+    uint32_t tail;
+};
+
+static struct qud_mtp_spsc usb_mtp_rx_spsc;
+static struct qud_mtp_spsc usb_mtp_tx_spsc;
+static struct qud_mtp_ev_ring usb_mtp_ev_ring;
+static volatile uint32_t usb_mtp_enabled_flag;
+static volatile uint32_t usb_mtp_active_flag;
+static volatile uint32_t usb_mtp_mps_cached = 512u;
+static volatile uint32_t usb_mtp_gen_cached;
+static volatile uint32_t usb_mtp_cancel_seq_cached;
+static volatile uint32_t usb_mtp_cancel_txid_cached;
+static volatile uint32_t usb_mtp_txf_cached;
+static volatile uint32_t usb_mtp_tx_idle_flag = 1u;
+static volatile uint32_t usb_mtp_zlp_req;
+static volatile uint32_t usb_mtp_tx_flush_req;
+static uint32_t usb_mtp_tx_flush_ack;
+static volatile uint64_t usb_mtp_rx_bytes_cached;
+static volatile uint64_t usb_mtp_tx_bytes_cached;
+static volatile uint64_t usb_mtp_resets_cached;
+static volatile uint64_t usb_mtp_drops_cached;
+static qcom_usb_mtp_callback usb_mtp_on_io_cb;
+static qcom_usb_mtp_callback usb_mtp_wake_worker_cb;
+
+static size_t mtp_spsc_used(const struct qud_mtp_spsc *r)
+{
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    return (size_t)(h - t);
+}
+
+static size_t mtp_spsc_free(const struct qud_mtp_spsc *r)
+{
+    return QUD_MTP_RING_BYTES - mtp_spsc_used(r);
+}
+
+static size_t mtp_spsc_push(struct qud_mtp_spsc *r, const uint8_t *src, size_t count)
+{
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    uint32_t avail = QUD_MTP_RING_BYTES - (h - t);
+    uint32_t n = count < avail ? (uint32_t)count : avail;
+    if (!n) return 0u;
+    uint32_t pos = h & QUD_MTP_RING_MASK;
+    uint32_t first = QUD_MTP_RING_BYTES - pos;
+    if (first > n) first = n;
+    qud_fast_copy(r->buf + pos, src, first);
+    if (n > first) qud_fast_copy(r->buf, src + first, n - first);
+    __atomic_store_n(&r->head, h + n, __ATOMIC_RELEASE);
+    return n;
+}
+
+static size_t mtp_spsc_pop(struct qud_mtp_spsc *r, uint8_t *dst, size_t count)
+{
+    uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    uint32_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    uint32_t avail = h - t;
+    uint32_t n = count < avail ? (uint32_t)count : avail;
+    if (!n) return 0u;
+    uint32_t pos = t & QUD_MTP_RING_MASK;
+    uint32_t first = QUD_MTP_RING_BYTES - pos;
+    if (first > n) first = n;
+    qud_fast_copy(dst, r->buf + pos, first);
+    if (n > first) qud_fast_copy(dst + first, r->buf, n - first);
+    __atomic_store_n(&r->tail, t + n, __ATOMIC_RELEASE);
+    return n;
+}
+
+static uint32_t mtp_ev_used(void)
+{
+    uint32_t h = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_ACQUIRE);
+    uint32_t t = __atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_ACQUIRE);
+    return h - t;
+}
+
+void qcom_usb_mtp_set_callbacks(qcom_usb_mtp_callback on_io, qcom_usb_mtp_callback wake_worker)
+{
+    __atomic_store_n(&usb_mtp_on_io_cb, on_io, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_wake_worker_cb, wake_worker, __ATOMIC_RELEASE);
+}
+
+size_t qcom_usb_mtp_read(void *bytes, size_t count)
+{
+    size_t got;
+    if (!bytes || !count) return 0u;
+    got = mtp_spsc_pop(&usb_mtp_rx_spsc, (uint8_t *)bytes, count);
+    if (got) {
+        qcom_usb_mtp_callback wake = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+        if (wake) wake();
+    }
+    return got;
+}
+
+size_t qcom_usb_mtp_write(const void *bytes, size_t count)
+{
+    size_t put;
+    if (!bytes || !count || !__atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE)) return 0u;
+    put = mtp_spsc_push(&usb_mtp_tx_spsc, (const uint8_t *)bytes, count);
+    if (put) {
+        __atomic_store_n(&usb_mtp_tx_idle_flag, 0u, __ATOMIC_RELEASE);
+        qcom_usb_mtp_callback wake = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+        if (wake) wake();
+    }
+    return put;
+}
+
+size_t qcom_usb_mtp_rx_pending(void) { return mtp_spsc_used(&usb_mtp_rx_spsc); }
+size_t qcom_usb_mtp_tx_free(void)    { return mtp_spsc_free(&usb_mtp_tx_spsc); }
+size_t qcom_usb_mtp_tx_pending(void) { return mtp_spsc_used(&usb_mtp_tx_spsc); }
+
+int qcom_usb_mtp_tx_idle(void)
+{
+    if (mtp_spsc_used(&usb_mtp_tx_spsc) != 0u) return 0;
+    if (__atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u) return 0;
+    return __atomic_load_n(&usb_mtp_tx_idle_flag, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+int qcom_usb_mtp_enabled(void)       { return (int)__atomic_load_n(&usb_mtp_enabled_flag, __ATOMIC_ACQUIRE); }
+int qcom_usb_mtp_active(void)        { return (int)__atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE); }
+uint32_t qcom_usb_mtp_max_packet(void)  { return __atomic_load_n(&usb_mtp_mps_cached, __ATOMIC_ACQUIRE); }
+uint32_t qcom_usb_mtp_generation(void)  { return __atomic_load_n(&usb_mtp_gen_cached, __ATOMIC_ACQUIRE); }
+uint32_t qcom_usb_mtp_cancel_seq(void)  { return __atomic_load_n(&usb_mtp_cancel_seq_cached, __ATOMIC_ACQUIRE); }
+uint32_t qcom_usb_mtp_cancel_txid(void) { return __atomic_load_n(&usb_mtp_cancel_txid_cached, __ATOMIC_ACQUIRE); }
+
+void qcom_usb_mtp_flush(void)
+{
+    uint32_t h = __atomic_load_n(&usb_mtp_rx_spsc.head, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&usb_mtp_rx_spsc.tail, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
+    (void)__atomic_add_fetch(&usb_mtp_tx_flush_req, 1u, __ATOMIC_RELEASE);
+    qcom_usb_mtp_callback wake = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+    if (wake) wake();
+}
+
+void qcom_usb_mtp_request_zlp(void)
+{
+    if (!__atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&usb_mtp_tx_idle_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_zlp_req, 1u, __ATOMIC_RELEASE);
+    qcom_usb_mtp_callback wake = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+    if (wake) wake();
+}
+
+int qcom_usb_mtp_send_event(const void *bytes, size_t len)
+{
+    uint32_t h, t;
+    if (!bytes || len == 0u || len > USB_MTP_INTR_MAX_PACKET ||
+        !__atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE))
+        return 0;
+    h = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_RELAXED);
+    t = __atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_ACQUIRE);
+    if ((h - t) >= QUD_MTP_EV_SLOTS) return 0;
+    qud_fast_copy(usb_mtp_ev_ring.slots[h & QUD_MTP_EV_MASK].data, bytes, len);
+    usb_mtp_ev_ring.slots[h & QUD_MTP_EV_MASK].len = (uint16_t)len;
+    __atomic_store_n(&usb_mtp_ev_ring.head, h + 1u, __ATOMIC_RELEASE);
+    qcom_usb_mtp_callback wake = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+    if (wake) wake();
+    return 1;
+}
+
+void qcom_usb_mtp_get_stats(struct qcom_usb_mtp_stats *out)
+{
+    if (!out) return;
+    bytes_zero(out, sizeof(*out));
+    out->enabled = __atomic_load_n(&usb_mtp_enabled_flag, __ATOMIC_ACQUIRE);
+    out->active = __atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE);
+    out->max_packet = __atomic_load_n(&usb_mtp_mps_cached, __ATOMIC_ACQUIRE);
+    out->generation = __atomic_load_n(&usb_mtp_gen_cached, __ATOMIC_ACQUIRE);
+    out->cancel_seq = __atomic_load_n(&usb_mtp_cancel_seq_cached, __ATOMIC_ACQUIRE);
+    out->cancel_txid = __atomic_load_n(&usb_mtp_cancel_txid_cached, __ATOMIC_ACQUIRE);
+    out->txfifo_depth_words = __atomic_load_n(&usb_mtp_txf_cached, __ATOMIC_ACQUIRE);
+    out->rx_ring_used = (uint32_t)mtp_spsc_used(&usb_mtp_rx_spsc);
+    out->tx_ring_used = (uint32_t)mtp_spsc_used(&usb_mtp_tx_spsc);
+    out->rx_bytes = __atomic_load_n(&usb_mtp_rx_bytes_cached, __ATOMIC_RELAXED);
+    out->tx_bytes = __atomic_load_n(&usb_mtp_tx_bytes_cached, __ATOMIC_RELAXED);
+    out->resets = __atomic_load_n(&usb_mtp_resets_cached, __ATOMIC_RELAXED);
+    out->drops = __atomic_load_n(&usb_mtp_drops_cached, __ATOMIC_RELAXED);
+}
+
+static void mtp_sync_init_owned(void)
+{
+    struct dwc3_mtp_stats st;
+    if (!native.core_initialized) return;
+    dwc3_mtp_get_stats(native.core, &st);
+    __atomic_store_n(&usb_mtp_enabled_flag, st.enabled, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_active_flag, st.active, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_mps_cached, st.max_packet ? st.max_packet : 512u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_gen_cached, st.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_cancel_seq_cached, st.cancel_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_cancel_txid_cached, st.cancel_txid, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
+}
+
+static void mtp_mark_down_owned(void)
+{
+    uint32_t h = __atomic_load_n(&usb_mtp_tx_spsc.head, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&usb_mtp_tx_spsc.tail, h, __ATOMIC_RELEASE);
+    h = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&usb_mtp_ev_ring.tail, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_active_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
+}
+
+static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
+{
+    struct dwc3_mtp_stats st;
+    unsigned int moved = 0u;
+    uint32_t prev_active, prev_gen, prev_cancel, prev_idle, flush_req, now_idle;
+
+    if (!native.core_initialized) return 0u;
+    dwc3_mtp_get_stats(native.core, &st);
+
+    prev_active = __atomic_load_n(&usb_mtp_active_flag, __ATOMIC_RELAXED);
+    prev_gen = __atomic_load_n(&usb_mtp_gen_cached, __ATOMIC_RELAXED);
+    prev_cancel = __atomic_load_n(&usb_mtp_cancel_seq_cached, __ATOMIC_RELAXED);
+    prev_idle = __atomic_load_n(&usb_mtp_tx_idle_flag, __ATOMIC_RELAXED);
+
+    __atomic_store_n(&usb_mtp_enabled_flag, st.enabled, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_active_flag, st.active, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_mps_cached, st.max_packet ? st.max_packet : 512u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_gen_cached, st.generation, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_cancel_seq_cached, st.cancel_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_cancel_txid_cached, st.cancel_txid, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_rx_bytes_cached, st.rx_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&usb_mtp_tx_bytes_cached, st.tx_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&usb_mtp_resets_cached, st.resets, __ATOMIC_RELAXED);
+    __atomic_store_n(&usb_mtp_drops_cached, st.drops, __ATOMIC_RELAXED);
+
+    if (prev_active != st.active || prev_gen != st.generation || prev_cancel != st.cancel_seq) {
+        if (event_out) *event_out = 1u;
+    }
+
+    flush_req = __atomic_load_n(&usb_mtp_tx_flush_req, __ATOMIC_ACQUIRE);
+    if (flush_req != usb_mtp_tx_flush_ack || !st.active ||
+        prev_gen != st.generation || prev_cancel != st.cancel_seq) {
+        uint32_t h = __atomic_load_n(&usb_mtp_tx_spsc.head, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&usb_mtp_tx_spsc.tail, __ATOMIC_RELAXED) != h) {
+            __atomic_store_n(&usb_mtp_tx_spsc.tail, h, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
+        usb_mtp_tx_flush_ack = flush_req;
+    }
+
+    if (!st.active) {
+        uint32_t eh = __atomic_load_n(&usb_mtp_ev_ring.head, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_RELAXED) != eh) {
+            __atomic_store_n(&usb_mtp_ev_ring.tail, eh, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
+        return 0u;
+    }
+
+    /* RX: move directly from 32 KiB DWC3 DMA buffer into lock-free SPSC (HW NAK if full). */
+    if (dwc3_mtp_rx_ready(native.core)) {
+        uint32_t rx_len = 0u;
+        const uint8_t *rx_buf = dwc3_mtp_rx_peek(native.core, &rx_len);
+        if (rx_buf && rx_len > 0u) {
+            if (mtp_spsc_free(&usb_mtp_rx_spsc) >= rx_len) {
+                (void)mtp_spsc_push(&usb_mtp_rx_spsc, rx_buf, rx_len);
+                dwc3_mtp_rx_consume(native.core);
+                moved = 1u;
+                if (event_out) *event_out = 1u;
+            } else {
+                if (event_out) *event_out = 1u;
+            }
+        }
+    }
+
+    /* TX: move directly from lock-free SPSC into 32 KiB DWC3 Bulk IN DMA buffer, then optional ZLP. */
+    if (dwc3_mtp_tx_can_submit(native.core)) {
+        size_t avail = mtp_spsc_used(&usb_mtp_tx_spsc);
+        if (avail > 0u) {
+            uint32_t cap = 0u;
+            uint8_t *tx_buf = dwc3_mtp_tx_buffer(native.core, &cap);
+            if (tx_buf && cap > 0u) {
+                size_t want = avail < cap ? avail : cap;
+                size_t got = mtp_spsc_pop(&usb_mtp_tx_spsc, tx_buf, want);
+                if (got > 0u && dwc3_mtp_tx_commit(native.core, (uint32_t)got) == 0) {
+                    moved = 1u;
+                    if (event_out) *event_out = 1u;
+                }
+            }
+        } else if (__atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u) {
+            __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
+            if (dwc3_mtp_tx_queue_zlp(native.core) == 0) {
+                moved = 1u;
+            }
+        }
+    }
+
+    /* Interrupt IN events (28B): forward from lock-free event ring when endpoint is free. */
+    if (mtp_ev_used() > 0u) {
+        uint32_t et = __atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_RELAXED);
+        const struct qud_mtp_ev_slot *es = &usb_mtp_ev_ring.slots[et & QUD_MTP_EV_MASK];
+        if (dwc3_mtp_intr_send(native.core, es->data, es->len) == 0) {
+            __atomic_store_n(&usb_mtp_ev_ring.tail, et + 1u, __ATOMIC_RELEASE);
+            moved = 1u;
+        }
+    }
+
+    now_idle = (mtp_spsc_used(&usb_mtp_tx_spsc) == 0u &&
+                __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) == 0u &&
+                dwc3_mtp_tx_idle(native.core)) ? 1u : 0u;
+    __atomic_store_n(&usb_mtp_tx_idle_flag, now_idle, __ATOMIC_RELEASE);
+    if (!prev_idle && now_idle && event_out) {
+        *event_out = 1u;
+    }
+    return moved;
+}
+
 void qcom_usb_debug_poll(void)
 {
     uint64_t flags;
@@ -2293,27 +2644,37 @@ void qcom_usb_debug_poll(void)
     unsigned int saw_data = 0;
     unsigned int saw_ncm = 0;
     unsigned int saw_ncm_event = 0;
+    unsigned int saw_mtp = 0;
+    unsigned int saw_mtp_event = 0;
     if (__atomic_load_n(&usb_host_suspended, __ATOMIC_ACQUIRE)) return;
     for (unsigned int iter = 0; iter < 32u; iter++) {
         unsigned int data_moved = 0;
         unsigned int ncm_moved = 0;
         unsigned int ncm_ev = 0;
+        unsigned int mtp_moved = 0;
+        unsigned int mtp_ev = 0;
         observed = 0;
         control_bytes_count = 0;
         if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) break;
         (void)poll_owned();
         data_moved = service_data_pipe_owned();
         ncm_moved = service_ncm_pipe_owned(&ncm_ev);
+        mtp_moved = service_mtp_pipe_owned(&mtp_ev);
         if (ncm_ev) saw_ncm_event = 1u;
-        if (data_moved || ncm_moved) {
+        if (mtp_ev) saw_mtp_event = 1u;
+        if (data_moved || ncm_moved || mtp_moved) {
             if (data_moved) saw_data = 1u;
             if (ncm_moved) saw_ncm = 1u;
+            if (mtp_moved) saw_mtp = 1u;
             (void)poll_owned();
             data_moved |= service_data_pipe_owned();
             ncm_moved |= service_ncm_pipe_owned(&ncm_ev);
+            mtp_moved |= service_mtp_pipe_owned(&mtp_ev);
             if (ncm_ev) saw_ncm_event = 1u;
+            if (mtp_ev) saw_mtp_event = 1u;
             if (data_moved) saw_data = 1u;
             if (ncm_moved) saw_ncm = 1u;
+            if (mtp_moved) saw_mtp = 1u;
         }
         if (__atomic_load_n(&control_enabled, __ATOMIC_ACQUIRE) &&
             native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
@@ -2328,27 +2689,31 @@ void qcom_usb_debug_poll(void)
         if (observed && control_bytes_count > 0u) {
             saw_control = 1u;
             control_service(control_bytes, control_bytes_count, generation, &control_status);
-        } else if (!data_moved && !ncm_moved) {
+        } else if (!data_moved && !ncm_moved && !mtp_moved) {
             break;
         }
     }
-    if ((saw_control || saw_data || saw_ncm) && acquire(&flags)) {
+    if ((saw_control || saw_data || saw_ncm || saw_mtp) && acquire(&flags)) {
         if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
             unsigned int ncm_ev = 0;
-            unsigned int dm, nm;
+            unsigned int mtp_ev = 0;
+            unsigned int dm, nm, mm;
             (void)poll_owned();
             dm = service_data_pipe_owned();
             nm = service_ncm_pipe_owned(&ncm_ev);
+            mm = service_mtp_pipe_owned(&mtp_ev);
             if (ncm_ev) saw_ncm_event = 1u;
-            if (dm || nm) {
+            if (mtp_ev) saw_mtp_event = 1u;
+            if (dm || nm || mm) {
                 if (dm) saw_data = 1u;
                 if (nm) saw_ncm = 1u;
+                if (mm) saw_mtp = 1u;
                 (void)poll_owned();
             }
         }
         release(flags);
     }
-    if (saw_data || saw_ncm) {
+    if (saw_data || saw_ncm || saw_mtp) {
         uint64_t freq = native.status.counter_frequency;
         if (freq)
             __atomic_store_n(&usb_data_burst_until, counter() + freq / 20u, __ATOMIC_RELEASE);
@@ -2360,6 +2725,10 @@ void qcom_usb_debug_poll(void)
     if (saw_ncm_event) {
         qcom_usb_ncm_event_cb ncb = __atomic_load_n(&usb_ncm_on_event_cb, __ATOMIC_ACQUIRE);
         if (ncb) ncb();
+    }
+    if (saw_mtp_event) {
+        qcom_usb_mtp_callback mcb = __atomic_load_n(&usb_mtp_on_io_cb, __ATOMIC_ACQUIRE);
+        if (mcb) mcb();
     }
     struct qcom_usb_screenshot_info shot_info;
     __atomic_store_n(&control_activity,
@@ -2374,6 +2743,10 @@ int qcom_usb_debug_poll_active(void)
     if (__atomic_load_n(&usb_ncm_link_flag, __ATOMIC_ACQUIRE) &&
         (ncm_ring_used(&usb_ncm_tx_ring) > 0u ||
          __atomic_load_n(&usb_ncm_refresh_pending, __ATOMIC_ACQUIRE) != 0u)) return 2;
+    if (__atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE) &&
+        (mtp_spsc_used(&usb_mtp_tx_spsc) > 0u ||
+         __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u ||
+         mtp_ev_used() > 0u)) return 2;
     return __atomic_load_n(&control_activity, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 void qcom_usb_debug_panic_prepare(void)
@@ -2469,6 +2842,7 @@ int qcom_usb_debug_stop(void)
     }
     if (!restore_vbus() || !restore_identity() || !restore_bypass() || !restore_lease() || !restore_phy()) { fail(QCOM_USB_DEBUG_RESTORE_FAILED, 0); goto out; }
     ncm_mark_down_owned();
+    mtp_mark_down_owned();
     native.status.phase = QCOM_USB_DEBUG_STOPPED; ret = 1;
 out:
     release(flags); return ret;
@@ -2531,10 +2905,15 @@ int qcom_usb_debug_suspend_for_host(void)
     __atomic_store_n(&usb_ncm_link_flag, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_alt_cached, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_speed_cached, 0u, __ATOMIC_RELEASE);
+    mtp_mark_down_owned();
     release(flags);
     {
         qcom_usb_ncm_event_cb ncb = __atomic_load_n(&usb_ncm_on_event_cb, __ATOMIC_ACQUIRE);
         if (ncb) ncb();
+    }
+    {
+        qcom_usb_mtp_callback mcb = __atomic_load_n(&usb_mtp_on_io_cb, __ATOMIC_ACQUIRE);
+        if (mcb) mcb();
     }
     return 1;
 }
@@ -2575,7 +2954,7 @@ int qcom_usb_debug_resume_device(void)
     ret = dwc3_init_flags(usb_context, sizeof(usb_context), &platform, &identity,
                           usb_dma, dma_device, sizeof(usb_dma),
                           __atomic_load_n(&usb_ncm_fallback_locked, __ATOMIC_ACQUIRE) ?
-                              DWC3_INIT_FLAG_NO_NCM : 0u);
+                              (DWC3_INIT_FLAG_NO_NCM | DWC3_INIT_FLAG_NO_MTP) : 0u);
     if (ret || native.status.io_failed) {
         release(flags);
         return 0;
@@ -2585,6 +2964,8 @@ int qcom_usb_debug_resume_device(void)
         release(flags);
         return 0;
     }
+    ncm_sync_init_owned();
+    mtp_sync_init_owned();
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
     __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_host_suspended, 0u, __ATOMIC_RELEASE);
@@ -2642,8 +3023,15 @@ int qcom_usb_debug_irq_arm(void)
         int pending_ncm_tx = dwc3_ncm_tx_can_submit(native.core) &&
                              ncm_ring_used(&usb_ncm_tx_ring) != 0u;
         int pending_ncm_ref = __atomic_load_n(&usb_ncm_refresh_pending, __ATOMIC_ACQUIRE) != 0u;
+        int pending_mtp_rx = dwc3_mtp_rx_ready(native.core) &&
+                             mtp_spsc_free(&usb_mtp_rx_spsc) >= USB_MTP_BULK_DMA_BYTES;
+        int pending_mtp_tx = dwc3_mtp_tx_can_submit(native.core) &&
+                             (mtp_spsc_used(&usb_mtp_tx_spsc) != 0u ||
+                              __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u);
+        int pending_mtp_ev = dwc3_mtp_active(native.core) && mtp_ev_used() != 0u;
         if (!pending_evt && !pending_rx && !pending_log_tx && !pending_data_tx &&
-            !pending_ncm_rx && !pending_ncm_tx && !pending_ncm_ref) {
+            !pending_ncm_rx && !pending_ncm_tx && !pending_ncm_ref &&
+            !pending_mtp_rx && !pending_mtp_tx && !pending_mtp_ev) {
             __atomic_store_n(&usb_irq_armed, 1u, __ATOMIC_RELEASE);
             dwc3_irq_set_mask(native.core, 0);
             armed = 1;

@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: MIT
  * Derived from Asahi Linux m1n1 v1.4.17 usb_dwc3.c.
- * Extended with Dual-CDC ACM IAD (Port 0 = console/SXNU1, Port 1 = 32 KiB high-speed binary data)
- * and 3rd IAD USB-IF CDC-NCM 1.0 high-speed Ethernet (16 KiB NTB16, driverless Win11/macOS).
+ * Extended with Dual-CDC ACM IAD (Port 0 = console/SXNU1, Port 1 = 32 KiB high-speed binary data),
+ * 3rd IAD USB-IF CDC-NCM 1.0 high-speed Ethernet (16 KiB NTB16), and 4th function USB Still Image /
+ * MTP 1.1 (IF 6, EPs 14/15/17, Microsoft OS 1.0 Descriptors for driverless Win11/macOS).
  */
 #include "Dwc3.h"
 #include "Dwc3Regs.h"
 #include "UsbCdcNcm.h"
+#include "UsbMtp.h"
 
 #ifndef DWC3_ENABLE_NCM
 #if defined(XNU_QCOM_USB_DEBUG) && (XNU_QCOM_USB_DEBUG)
@@ -15,7 +17,15 @@
 #endif
 #endif
 
-#define EP_COUNT 14u
+#ifndef DWC3_ENABLE_MTP
+#if defined(XNU_QCOM_USB_DEBUG) && (XNU_QCOM_USB_DEBUG)
+#define DWC3_ENABLE_MTP 1
+#else
+#define DWC3_ENABLE_MTP 0
+#endif
+#endif
+
+#define EP_COUNT 18u
 #define EP_NOTIFY 3u
 #define EP_OUT 4u
 #define EP_IN 5u
@@ -25,6 +35,9 @@
 #define EP_NCM_NOTIFY 11u
 #define EP_NCM_OUT 12u
 #define EP_NCM_IN 13u
+#define EP_MTP_OUT 14u
+#define EP_MTP_IN 15u
+#define EP_MTP_INTR 17u
 #define EVENT_BYTES 4096u
 #define TRB_OFFSET 4096u
 #define BUFFER_OFFSET 8192u
@@ -36,6 +49,10 @@
 #define NCM_OUT_OFFSET    0x24000u
 #define NCM_IN_OFFSET     0x28000u
 #define NCM_EP_BYTES      USB_NCM_NTB_MAX_SIZE
+#define MTP_INTR_OFFSET   0x2C000u
+#define MTP_OUT_OFFSET    0x30000u
+#define MTP_IN_OFFSET     0x38000u
+#define MTP_EP_BYTES      USB_MTP_BULK_DMA_BYTES
 #define TX_BYTES DWC3_TX_BYTES
 #define DATA_RX_MASK (DWC3_DATA_RX_BYTES - 1u)
 #define DATA_TX_MASK (DWC3_DATA_TX_BYTES - 1u)
@@ -54,7 +71,8 @@ enum control_out_op {
     CTRL_OUT_NCM_NTB_SIZE = 1,
     CTRL_OUT_NCM_MAX_DGRAM = 2,
     CTRL_OUT_NCM_MCAST = 3,
-    CTRL_OUT_NCM_NET_ADDR = 4
+    CTRL_OUT_NCM_NET_ADDR = 4,
+    CTRL_OUT_MTP_CANCEL = 5
 };
 
 struct dwc3 {
@@ -83,20 +101,30 @@ struct dwc3 {
     uint32_t ncm_disable_reason, ncm_setup_reqs, ncm_stalls, ncm_last_setup_req;
     struct dwc3_init_diag init_diag;
     uint64_t ncm_notif_tx, ncm_rx_ntbs, ncm_rx_bytes, ncm_tx_ntbs, ncm_tx_bytes, ncm_tx_errors, ncm_rx_errors;
+    uint8_t mtp_enabled, mtp_rx_pending, mtp_zlp_pending, mtp_intr_pending;
+    uint16_t mtp_status_code, mtp_intr_len;
+    uint32_t mtp_rx_len, mtp_in_length, mtp_generation, mtp_cancel_seq, mtp_cancel_txid, mtp_txfifo_depth;
+    uint32_t mtp_disable_reason;
+    uint64_t mtp_rx_bytes, mtp_tx_bytes, mtp_resets, mtp_drops;
     int failed;
     uint32_t events, commands, last_event;
     uint64_t dropped;
     uint8_t device_descriptor[18], manufacturer[64], product[64], serial[64], ncm_mac_string[32];
+    uint8_t mtp_if_string[16], mtp_ms_os_string[USB_MTP_MS_OS_STR_BYTES];
 };
 
 _Static_assert(sizeof(struct dwc3) <= DWC3_CONTEXT_BYTES,
                "DWC3 context exceeds the public storage budget");
+_Static_assert(EP_COUNT * 64u <= BUFFER_OFFSET - TRB_OFFSET, "TRB region too small for EP_COUNT");
 _Static_assert((DWC3_DATA_RX_BYTES & (DWC3_DATA_RX_BYTES - 1u)) == 0, "DATA_RX must be pow2");
 _Static_assert((DWC3_DATA_TX_BYTES & (DWC3_DATA_TX_BYTES - 1u)) == 0, "DATA_TX must be pow2");
 _Static_assert(DATA_IN_OFFSET + DATA_EP_BYTES <= NCM_NOTIFY_OFFSET, "COM7/NCM DMA overlap");
 _Static_assert(NCM_NOTIFY_OFFSET + EP_BUFFER_BYTES <= NCM_OUT_OFFSET, "NCM notify/out overlap");
 _Static_assert(NCM_OUT_OFFSET + NCM_EP_BYTES <= NCM_IN_OFFSET, "NCM out/in overlap");
-_Static_assert(NCM_IN_OFFSET + NCM_EP_BYTES <= DWC3_DMA_BYTES, "DMA arena too small for NCM");
+_Static_assert(NCM_IN_OFFSET + NCM_EP_BYTES <= MTP_INTR_OFFSET, "NCM/MTP DMA overlap");
+_Static_assert(MTP_INTR_OFFSET + EP_BUFFER_BYTES <= MTP_OUT_OFFSET, "MTP intr/out overlap");
+_Static_assert(MTP_OUT_OFFSET + MTP_EP_BYTES <= MTP_IN_OFFSET, "MTP out/in overlap");
+_Static_assert(MTP_IN_OFFSET + MTP_EP_BYTES <= DWC3_DMA_BYTES, "DMA arena too small for MTP");
 
 /* USB 2.0 IAD composite device (EF/02/01) with two CDC ACM ports + optional 3rd CDC-NCM 1.0 IAD. */
 static const uint8_t device_descriptor[] = {
@@ -131,6 +159,13 @@ static const uint8_t qualifier[] = {10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 
     7, 5, ep_out, 0x02, mpslo, mpshi, 0, \
     7, 5, ep_in,  0x02, mpslo, mpshi, 0
 
+/* 30-byte USB Still Image / MTP 1.1 standalone interface (IF 6, 06/01/01, 0x07/0x87 Bulk, 0x88 Intr 28B). */
+#define USB_MTP_FUNC(if_num, str_idx, ep_out, ep_in, ep_int, mpslo, mpshi, intr_iv) \
+    9, 4, if_num, 0, 3, USB_MTP_CLASS, USB_MTP_SUBCLASS, USB_MTP_PROTOCOL, str_idx, \
+    7, 5, ep_out, 0x02, mpslo, mpshi, 0, \
+    7, 5, ep_in,  0x02, mpslo, mpshi, 0, \
+    7, 5, ep_int, 0x03, USB_MTP_INTR_MAX_PACKET, 0, intr_iv
+
 /* Legacy 2-IAD config: total length = 9 + 66 + 66 = 141 (0x8d) bytes, 4 interfaces. */
 #define CONFIG_BYTES(mpslo, mpshi, dtype) \
     9, dtype, 141, 0, 4, 1, 0, 0x80, 250, \
@@ -144,6 +179,14 @@ static const uint8_t qualifier[] = {10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 
     CDC_FUNC(2, 3, 0x83, 0x04, 0x84, mpslo, mpshi), \
     CDC_NCM_FUNC(4, 5, 4, 0x85, 0x06, 0x86, mpslo, mpshi, intr_iv)
 
+/* 4-function config (COM6 + COM7 + CDC-NCM 1.0 + MTP 1.1): total length = 226 + 30 = 256 (0x0100) bytes, 7 interfaces. */
+#define CONFIG_MTP_BYTES(mpslo, mpshi, dtype, ncm_iv, mtp_iv) \
+    9, dtype, 0, 1, 7, 1, 0, 0x80, 250, \
+    CDC_FUNC(0, 1, 0x81, 0x02, 0x82, mpslo, mpshi), \
+    CDC_FUNC(2, 3, 0x83, 0x04, 0x84, mpslo, mpshi), \
+    CDC_NCM_FUNC(4, 5, 4, 0x85, 0x06, 0x86, mpslo, mpshi, ncm_iv), \
+    USB_MTP_FUNC(USB_MTP_IF_NUM, USB_MTP_STR_IDX, USB_MTP_EP_OUT_ADDR, USB_MTP_EP_IN_ADDR, USB_MTP_EP_INTR_ADDR, mpslo, mpshi, mtp_iv)
+
 static const uint8_t config_hs[] = {CONFIG_BYTES(0, 2, 2)};
 static const uint8_t config_fs[] = {CONFIG_BYTES(64, 0, 2)};
 static const uint8_t other_hs[] = {CONFIG_BYTES(0, 2, 7)};
@@ -152,11 +195,17 @@ static const uint8_t config_hs_ncm[] = {CONFIG_NCM_BYTES(0, 2, 2, 7)};
 static const uint8_t config_fs_ncm[] = {CONFIG_NCM_BYTES(64, 0, 2, 10)};
 static const uint8_t other_hs_ncm[] = {CONFIG_NCM_BYTES(0, 2, 7, 7)};
 static const uint8_t other_fs_ncm[] = {CONFIG_NCM_BYTES(64, 0, 7, 10)};
+static const uint8_t config_hs_mtp[] = {CONFIG_MTP_BYTES(0, 2, 2, 7, 6)};
+static const uint8_t config_fs_mtp[] = {CONFIG_MTP_BYTES(64, 0, 2, 10, 16)};
+static const uint8_t other_hs_mtp[] = {CONFIG_MTP_BYTES(0, 2, 7, 7, 6)};
+static const uint8_t other_fs_mtp[] = {CONFIG_MTP_BYTES(64, 0, 7, 10, 16)};
 static const uint8_t language[] = {4, 3, 9, 4};
 
 _Static_assert(sizeof(config_hs) == 141, "config_hs length mismatch");
 _Static_assert(sizeof(config_hs_ncm) == 226, "config_hs_ncm length mismatch");
 _Static_assert(sizeof(config_fs_ncm) == 226, "config_fs_ncm length mismatch");
+_Static_assert(sizeof(config_hs_mtp) == 256, "config_hs_mtp length mismatch");
+_Static_assert(sizeof(config_fs_mtp) == 256, "config_fs_mtp length mismatch");
 
 static size_t identity_chars(const char *text)
 {
@@ -206,8 +255,9 @@ static void sync(struct dwc3 *d, void *p, size_t n, enum dwc3_sync_direction dir
 }
 static int ep_unused(const struct dwc3 *d, unsigned ep)
 {
-    if (ep >= EP_COUNT || ep == 2u || ep == 6u || ep == 10u) return 1;
-    if (ep >= EP_NCM_NOTIFY && !d->ncm_enabled) return 1;
+    if (ep >= EP_COUNT || ep == 2u || ep == 6u || ep == 10u || ep == 16u) return 1;
+    if (ep >= EP_NCM_NOTIFY && ep <= EP_NCM_IN && !d->ncm_enabled) return 1;
+    if (ep >= EP_MTP_OUT && !d->mtp_enabled) return 1;
     return 0;
 }
 static uint32_t ep_buf_offset(unsigned ep)
@@ -217,12 +267,16 @@ static uint32_t ep_buf_offset(unsigned ep)
     if (ep == EP_NCM_NOTIFY) return NCM_NOTIFY_OFFSET;
     if (ep == EP_NCM_OUT) return NCM_OUT_OFFSET;
     if (ep == EP_NCM_IN)  return NCM_IN_OFFSET;
+    if (ep == EP_MTP_INTR) return MTP_INTR_OFFSET;
+    if (ep == EP_MTP_OUT) return MTP_OUT_OFFSET;
+    if (ep == EP_MTP_IN)  return MTP_IN_OFFSET;
     return BUFFER_OFFSET + ep * EP_BUFFER_BYTES;
 }
 static uint32_t ep_buf_bytes(unsigned ep)
 {
     if (ep == EP_DATA_OUT || ep == EP_DATA_IN) return DATA_EP_BYTES;
     if (ep == EP_NCM_OUT || ep == EP_NCM_IN) return NCM_EP_BYTES;
+    if (ep == EP_MTP_OUT || ep == EP_MTP_IN) return MTP_EP_BYTES;
     return EP_BUFFER_BYTES;
 }
 static uint8_t *buffer(struct dwc3 *d, unsigned ep)
@@ -270,6 +324,17 @@ static void ncm_state_reset(struct dwc3 *d)
     d->ncm_ntb_in_max_dgrams = (uint16_t)USB_NCM_MAX_DATAGRAMS;
     d->ncm_max_datagram = (uint16_t)USB_NCM_ETH_MAX_SEGMENT;
     d->ncm_generation++;
+}
+static void mtp_state_reset(struct dwc3 *d)
+{
+    d->mtp_rx_pending = 0u;
+    d->mtp_rx_len = 0u;
+    d->mtp_in_length = 0u;
+    d->mtp_zlp_pending = 0u;
+    d->mtp_intr_pending = 0u;
+    d->mtp_intr_len = 0u;
+    d->mtp_status_code = USB_MTP_DEV_STATUS_OK;
+    d->mtp_generation++;
 }
 static void rx_push(struct dwc3 *d, const uint8_t *bytes, size_t count)
 {
@@ -364,21 +429,45 @@ static int end_noncontrol(struct dwc3 *d)
     d->zlp_pending = 0;
     d->data_zlp_pending = 0;
     d->ncm_zlp_pending = 0;
+    d->mtp_zlp_pending = 0;
     return 0;
+}
+static void mtp_abort_transfers(struct dwc3 *d)
+{
+    if (!d->mtp_enabled) return;
+    if (d->active[EP_MTP_OUT]) {
+        (void)end_transfer(d, EP_MTP_OUT);
+        d->active[EP_MTP_OUT] = 0;
+    }
+    if (d->active[EP_MTP_IN]) {
+        (void)end_transfer(d, EP_MTP_IN);
+        d->active[EP_MTP_IN] = 0;
+    }
+    if (d->active[EP_MTP_INTR]) {
+        (void)end_transfer(d, EP_MTP_INTR);
+        d->active[EP_MTP_INTR] = 0;
+    }
+    d->mtp_rx_pending = 0u;
+    d->mtp_rx_len = 0u;
+    d->mtp_in_length = 0u;
+    d->mtp_zlp_pending = 0u;
+    d->mtp_intr_pending = 0u;
+    d->mtp_intr_len = 0u;
 }
 static int configure_ep_action(struct dwc3 *d, unsigned ep, unsigned type,
                                unsigned packet, uint32_t action, int alloc_resource)
 {
     uint32_t p0 = DWC3_DEPCFG_EP_TYPE(type) | DWC3_DEPCFG_MAX_PACKET_SIZE(packet) | action;
     /* Only EP0/EP1 control transfers consume XFERNOTREADY (handle_event ep < 2).
-     * Leaving XFER_NOT_READY_EN on idle Bulk/Interrupt IN endpoints (EP3/5/7/9/11/13)
+     * Leaving XFER_NOT_READY_EN on idle Bulk/Interrupt IN endpoints (EP3/5/7/9/11/13/15/17)
      * floods INTID 165 with ignored XFERNOTREADY events whenever host polls IN. */
     uint32_t p1 = DWC3_DEPCFG_XFER_COMPLETE_EN |
                   (ep < 2u ? DWC3_DEPCFG_XFER_NOT_READY_EN : 0u) |
                   DWC3_DEPCFG_EP_NUMBER(ep);
     if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
     if (type == DWC3_DEPCMD_TYPE_INTR) {
-        uint32_t biv = (ep == EP_NCM_NOTIFY) ? (d->full_speed ? 9u : 6u) : 9u;
+        uint32_t biv = (ep == EP_NCM_NOTIFY) ? (d->full_speed ? 9u : 6u) :
+                       (ep == EP_MTP_INTR)   ? (d->full_speed ? 13u : 5u) : 9u;
         p1 |= DWC3_DEPCFG_BINTERVAL_M1(biv);
     }
     if (ep_command(d, ep, DWC3_DEPCMD_SETEPCONFIG, p0, p1, 0)) return -4;
@@ -450,12 +539,14 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
         switch (type) {
         case 1: p = d->device_descriptor; n = sizeof(d->device_descriptor); break;
         case 2:
-            if (d->ncm_enabled) { p = fs ? config_fs_ncm : config_hs_ncm; n = sizeof(config_hs_ncm); }
+            if (d->mtp_enabled) { p = fs ? config_fs_mtp : config_hs_mtp; n = sizeof(config_hs_mtp); }
+            else if (d->ncm_enabled) { p = fs ? config_fs_ncm : config_hs_ncm; n = sizeof(config_hs_ncm); }
             else { p = fs ? config_fs : config_hs; n = sizeof(config_hs); }
             break;
         case 6: p = qualifier; n = sizeof(qualifier); break;
         case 7:
-            if (d->ncm_enabled) { p = fs ? other_hs_ncm : other_fs_ncm; n = sizeof(other_hs_ncm); }
+            if (d->mtp_enabled) { p = fs ? other_hs_mtp : other_fs_mtp; n = sizeof(other_hs_mtp); }
+            else if (d->ncm_enabled) { p = fs ? other_hs_ncm : other_fs_ncm; n = sizeof(other_hs_ncm); }
             else { p = fs ? other_hs : other_fs; n = sizeof(other_hs); }
             break;
         }
@@ -469,6 +560,12 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
         case 4:
             if (d->ncm_enabled) { p = d->ncm_mac_string; n = p[0]; }
             break;
+        case USB_MTP_STR_IDX:
+            if (d->mtp_enabled) { p = d->mtp_if_string; n = p[0]; }
+            break;
+        case USB_MTP_MS_OS_STR_IDX:
+            if (d->mtp_enabled) { p = d->mtp_ms_os_string; n = sizeof(d->mtp_ms_os_string); }
+            break;
         }
     }
     if (length) *length = n;
@@ -480,6 +577,7 @@ static int set_configuration(struct dwc3 *d, unsigned value)
     uint32_t eps = (1u << EP_NOTIFY) | (1u << EP_OUT) | (1u << EP_IN) |
                    (1u << EP_DATA_NOTIFY) | (1u << EP_DATA_OUT) | (1u << EP_DATA_IN);
     if (d->ncm_enabled) eps |= (1u << EP_NCM_NOTIFY);
+    if (d->mtp_enabled) eps |= (1u << EP_MTP_OUT) | (1u << EP_MTP_IN) | (1u << EP_MTP_INTR);
     if (value > 1) return -1;
     if (d->configured && end_noncontrol(d)) return -4;
     d->configured = (uint8_t)value;
@@ -492,6 +590,25 @@ static int set_configuration(struct dwc3 *d, unsigned value)
         if (configure_ep_action(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR,
                                 64u, CONFIG_ACTION_INIT, 0)) {
             d->ncm_tx_errors++;
+        }
+    }
+    mtp_state_reset(d);
+    if (value && d->mtp_enabled) {
+        /* Reset MTP endpoint data toggles to DATA0 (non-fatal, isolated from COM6/COM7/NCM). */
+        if (!d->active[EP_MTP_OUT] &&
+            configure_ep_action(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK,
+                                d->packet_size, CONFIG_ACTION_INIT, 0)) {
+            d->mtp_drops++;
+        }
+        if (!d->active[EP_MTP_IN] &&
+            configure_ep_action(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK,
+                                d->packet_size, CONFIG_ACTION_INIT, 0)) {
+            d->mtp_drops++;
+        }
+        if (!d->active[EP_MTP_INTR] &&
+            configure_ep_action(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR,
+                                USB_MTP_INTR_MAX_PACKET, CONFIG_ACTION_INIT, 0)) {
+            d->mtp_drops++;
         }
     }
     wr(d, DWC3_DALEPENA, 3u | (value ? eps : 0u));
@@ -562,7 +679,7 @@ static int setup_request(struct dwc3 *d)
 {
     const uint8_t *s = buffer(d, 0), *reply = 0;
     uint16_t value = le16(s + 2), index = le16(s + 4), length = le16(s + 6);
-    uint16_t max_if = d->ncm_enabled ? 6u : 4u;
+    uint16_t max_if = d->mtp_enabled ? 7u : (d->ncm_enabled ? 6u : 4u);
     size_t n = 0;
     int ok = 0;
     int is_ncm_req = d->ncm_enabled && ((s[0] == 0x21u || s[0] == 0xa1u || s[0] == 0x01u || s[0] == 0x81u) &&
@@ -585,7 +702,10 @@ static int setup_request(struct dwc3 *d)
                (s[0] == 0x82 && (index == 0 || index == 0x80 || index == 0x81 ||
                                   index == 2 || index == 0x82 || index == 0x83 ||
                                   index == 4 || index == 0x84 ||
-                                  (d->ncm_enabled && (index == 0x85 || index == 6 || index == 0x86)))))) {
+                                  (d->ncm_enabled && (index == 0x85 || index == 6 || index == 0x86)) ||
+                                  (d->mtp_enabled && (index == USB_MTP_EP_OUT_ADDR ||
+                                                      index == USB_MTP_EP_IN_ADDR ||
+                                                      index == USB_MTP_EP_INTR_ADDR)))))) {
         d->control_reply[0] = 0; d->control_reply[1] = 0;
         reply = d->control_reply; n = 2; ok = 1;
     } else if (s[0] == 0 && s[1] == 5 && value <= 127 && index == 0 && length == 0) {
@@ -609,6 +729,23 @@ static int setup_request(struct dwc3 *d)
                 configure_ep_action(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR,
                                     64u, CONFIG_ACTION_INIT, 0)) {
                 d->ncm_tx_errors++;
+            }
+            ok = 1;
+        } else if (d->mtp_enabled && index == USB_MTP_IF_NUM && value == 0u) {
+            if (!d->active[EP_MTP_OUT] &&
+                configure_ep_action(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK,
+                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
+                d->mtp_drops++;
+            }
+            if (!d->active[EP_MTP_IN] &&
+                configure_ep_action(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK,
+                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
+                d->mtp_drops++;
+            }
+            if (!d->active[EP_MTP_INTR] &&
+                configure_ep_action(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR,
+                                    USB_MTP_INTR_MAX_PACKET, CONFIG_ACTION_INIT, 0)) {
+                d->mtp_drops++;
             }
             ok = 1;
         } else if (value == 0u) {
@@ -703,17 +840,55 @@ static int setup_request(struct dwc3 *d)
             d->control_out_op = CTRL_OUT_NCM_MCAST;
             d->control_length = length; d->control_state = CTRL_OUT_WAIT; return 0;
         }
+    } else if (d->mtp_enabled && (s[0] == 0xc0u || s[0] == 0xc1u) &&
+               s[1] == USB_MTP_MS_VENDOR_CODE && length > 0u) {
+        if (index == USB_MTP_MS_WINDEX_COMPAT_ID && value == 0u) {
+            n = usb_mtp_build_ms_compat_id(d->control_reply, USB_MTP_IF_NUM);
+            reply = d->control_reply; ok = 1;
+        } else if (index == USB_MTP_MS_WINDEX_EXT_PROPS &&
+                   (value == 0u || value == USB_MTP_IF_NUM)) {
+            n = usb_mtp_build_ms_ext_props_empty(d->control_reply);
+            reply = d->control_reply; ok = 1;
+        }
+    } else if (d->mtp_enabled && s[0] == 0x21u && s[1] == USB_MTP_REQ_CANCEL &&
+               value == 0u && index == USB_MTP_IF_NUM && length == USB_MTP_CANCEL_REQ_BYTES) {
+        d->control_out_op = CTRL_OUT_MTP_CANCEL;
+        d->control_length = USB_MTP_CANCEL_REQ_BYTES;
+        d->control_state = CTRL_OUT_WAIT;
+        return 0;
+    } else if (d->mtp_enabled && s[0] == 0x21u && s[1] == USB_MTP_REQ_DEVICE_RESET &&
+               value == 0u && index == USB_MTP_IF_NUM && length == 0u) {
+        mtp_abort_transfers(d);
+        d->mtp_generation++;
+        d->mtp_resets++;
+        d->mtp_status_code = USB_MTP_DEV_STATUS_OK;
+        ok = 1;
+    } else if (d->mtp_enabled && s[0] == 0xa1u && s[1] == USB_MTP_REQ_GET_DEVICE_STATUS &&
+               value == 0u && index == USB_MTP_IF_NUM && length >= USB_MTP_DEV_STATUS_BYTES) {
+        n = usb_mtp_build_device_status(d->control_reply, d->mtp_status_code);
+        reply = d->control_reply; ok = 1;
     } else if (s[0] == 2 && s[1] == 1 && value == 0 && length == 0 &&
                (index == 0x81 || index == 2 || index == 0x82 ||
                 index == 0x83 || index == 4 || index == 0x84 ||
-                (d->ncm_enabled && (index == 0x85 || index == 6 || index == 0x86)))) {
+                (d->ncm_enabled && (index == 0x85 || index == 6 || index == 0x86)) ||
+                (d->mtp_enabled && (index == USB_MTP_EP_OUT_ADDR ||
+                                    index == USB_MTP_EP_IN_ADDR ||
+                                    index == USB_MTP_EP_INTR_ADDR)))) {
         unsigned ep = ((index & 15u) << 1) | ((index >> 7) & 1u);
         /* End any active TRB before CLEARSTALL so a halted Bulk EP never wedges. */
         if (ep < EP_COUNT && d->active[ep]) {
             (void)end_transfer(d, ep);
             d->active[ep] = 0;
         }
-        if (ep >= EP_NCM_NOTIFY) {
+        if (ep == EP_MTP_IN) { d->mtp_in_length = 0u; d->mtp_zlp_pending = 0u; }
+        else if (ep == EP_MTP_OUT) { d->mtp_rx_pending = 0u; d->mtp_rx_len = 0u; }
+        else if (ep == EP_MTP_INTR) { d->mtp_intr_pending = 0u; d->mtp_intr_len = 0u; }
+        if (ep >= EP_MTP_OUT) {
+            if (ep_command(d, ep, DWC3_DEPCMD_CLEARSTALL, 0, 0, 0) != 0) {
+                d->mtp_drops++;
+            }
+            ok = 1;
+        } else if (ep >= EP_NCM_NOTIFY) {
             if ((ep == EP_NCM_OUT || ep == EP_NCM_IN) && d->ncm_alt == 0u) {
                 ok = 1;
             } else {
@@ -813,6 +988,14 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
             d->ncm_max_datagram = req;
         } else if (d->control_out_op == CTRL_OUT_NCM_NET_ADDR) {
             copy(d->ncm_host_mac, buffer(d, 0), 6u);
+        } else if (d->control_out_op == CTRL_OUT_MTP_CANCEL) {
+            uint32_t txid = 0u;
+            if (!usb_mtp_parse_cancel_req(buffer(d, 0), &txid)) return stall(d);
+            mtp_abort_transfers(d);
+            d->mtp_cancel_txid = txid;
+            d->mtp_cancel_seq++;
+            d->mtp_resets++;
+            d->mtp_status_code = USB_MTP_DEV_STATUS_OK;
         }
         d->control_state = CTRL_STATUS_IN_WAIT; return 0;
     case CTRL_STATUS_IN_ACTIVE:
@@ -890,6 +1073,32 @@ static int pump(struct dwc3 *d)
             }
         }
     }
+    /* Port 3 (USB Still Image / MTP 1.1): 32 KiB Bulk OUT/IN + explicit ZLP + 28B Intr IN.
+     * Defer STARTTRANSFER until EP0 returns to CTRL_SETUP so MTP never races EP0 Status stage. */
+    if (d->mtp_enabled && d->control_state == CTRL_SETUP) {
+        /* Arm 32 KiB Bulk OUT only when previous buffer was drained into SPSC (HW NAK backpressure). */
+        if (!d->active[EP_MTP_OUT] && !d->mtp_rx_pending) {
+            if (transfer(d, EP_MTP_OUT, DWC3_TRBCTL_NORMAL, MTP_EP_BYTES)) {
+                d->mtp_drops++;
+            }
+        }
+        if (d->mtp_zlp_pending && !d->active[EP_MTP_IN]) {
+            if (transfer(d, EP_MTP_IN, DWC3_TRBCTL_NORMAL, 0u) == 0) {
+                d->mtp_in_length = 0u;
+                d->mtp_zlp_pending = 0u;
+            } else {
+                d->mtp_drops++;
+            }
+        }
+        if (d->mtp_intr_pending && !d->active[EP_MTP_INTR]) {
+            if (transfer(d, EP_MTP_INTR, DWC3_TRBCTL_NORMAL, d->mtp_intr_len) == 0) {
+                d->mtp_intr_pending = 0u;
+            } else {
+                d->mtp_drops++;
+                d->mtp_intr_pending = 0u;
+            }
+        }
+    }
     return 0;
 }
 static int device_event(struct dwc3 *d, unsigned event)
@@ -903,6 +1112,10 @@ static int device_event(struct dwc3 *d, unsigned event)
         rx_reset(d);
         data_rings_reset(d);
         ncm_state_reset(d);
+        if (d->mtp_enabled) {
+            mtp_state_reset(d);
+            d->mtp_resets++;
+        }
         /* End ALL active endpoints (including EP0 CTRL_SETUP / CTRL_STATUS) best-effort without
          * poisoning d->failed so USB hotplug replug and Windows xHCI bus resets re-enumerate cleanly. */
         for (i = 0; i < EP_COUNT; i++) {
@@ -938,6 +1151,23 @@ static int device_event(struct dwc3 *d, unsigned event)
                 d->ncm_disable_reason = 5u;
                 d->init_diag.ncm_enabled = 0u;
                 d->init_diag.ncm_disable_reason = 5u;
+                if (d->mtp_enabled) {
+                    d->mtp_enabled = 0u;
+                    d->mtp_disable_reason = 5u;
+                    d->init_diag.mtp_enabled = 0u;
+                    d->init_diag.mtp_disable_reason = 5u;
+                }
+            }
+        }
+        if (d->mtp_enabled) {
+            if (configure_ep(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR, USB_MTP_INTR_MAX_PACKET, 1) ||
+                configure_ep(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+                configure_ep(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) {
+                d->mtp_drops++;
+                d->mtp_enabled = 0u;
+                d->mtp_disable_reason = 5u;
+                d->init_diag.mtp_enabled = 0u;
+                d->init_diag.mtp_disable_reason = 5u;
             }
         }
         /* Keep unused QMP SuperSpeed PHY in P3 low-power during HS/FS device operation. */
@@ -968,6 +1198,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
         residual = trb(d, ep)->size & DWC3_TRB_SIZE_MASK;
         d->active[ep] = 0;
         if (status & DEPEVT_STATUS_BUSERR) {
+            if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
             return -8;
         }
@@ -975,6 +1206,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             return stall(d);
         if (ep < 2) return control_complete(d, ep, residual);
         if (DWC3_TRB_SIZE_TRBSTS(trb(d, ep)->size) != DWC3_TRBSTS_OK) {
+            if (ep >= EP_MTP_OUT) { d->mtp_drops++; return 0; }
             if (ep >= EP_NCM_NOTIFY) { d->ncm_rx_errors++; return 0; }
             return -8;
         }
@@ -1038,6 +1270,27 @@ static int handle_event(struct dwc3 *d, uint32_t event)
                 d->ncm_zlp_pending = 0u;
             }
             d->ncm_in_length = 0u;
+        } else if (ep == EP_MTP_OUT) {
+            if (residual > MTP_EP_BYTES) { d->mtp_drops++; return 0; }
+            uint32_t got = MTP_EP_BYTES - residual;
+            if (got && d->configured) {
+                uint32_t sbytes = (got + 63u) & ~63u;
+                if (sbytes > MTP_EP_BYTES) sbytes = MTP_EP_BYTES;
+                sync(d, buffer(d, EP_MTP_OUT), sbytes, DWC3_FROM_DEVICE);
+                d->mtp_rx_len = got;
+                d->mtp_rx_pending = 1u;
+                d->mtp_rx_bytes += got;
+            }
+        } else if (ep == EP_MTP_IN) {
+            if (residual > d->mtp_in_length) {
+                d->mtp_drops++;
+                d->mtp_in_length = 0u;
+                return 0;
+            }
+            d->mtp_tx_bytes += (d->mtp_in_length - residual);
+            d->mtp_in_length = 0u;
+        } else if (ep == EP_MTP_INTR) {
+            d->mtp_intr_len = 0u;
         }
     } else if (type == DWC3_DEPEVT_XFERNOTREADY && !d->active[ep] && ep < 2) {
         return control_not_ready(d, ep, status);
@@ -1087,11 +1340,14 @@ int dwc3_init_flags(void *context, size_t context_bytes,
     string_descriptor(d->serial, identity->serial, serial_chars);
     string_descriptor(d->ncm_mac_string, USB_NCM_HOST_MAC_HEX, 12u);
     copy(d->ncm_host_mac, default_host_mac, 6u);
+    string_descriptor(d->mtp_if_string, "MTP", 3u);
+    (void)usb_mtp_build_ms_os_string(d->mtp_ms_os_string);
     d->dma_cpu = dma_cpu; d->dma_device = dma_device;
     d->packet_size = 512;
     d->ncm_ntb_in_size = USB_NCM_NTB_MAX_SIZE;
     d->ncm_ntb_in_max_dgrams = (uint16_t)USB_NCM_MAX_DATAGRAMS;
     d->ncm_max_datagram = (uint16_t)USB_NCM_ETH_MAX_SEGMENT;
+    d->mtp_status_code = USB_MTP_DEV_STATUS_OK;
     d->line_coding[0] = 0; d->line_coding[1] = 0xc2; d->line_coding[2] = 1; d->line_coding[6] = 8;
     copy(d->data_line_coding, d->line_coding, 7);
     id = rd(d, DWC3_GSNPSID); trace(d, DWC3_TRACE_ID, id, 0);
@@ -1112,7 +1368,7 @@ int dwc3_init_flags(void *context, size_t context_bytes,
     }
 #if DWC3_ENABLE_NCM
     if (!(init_flags & DWC3_INIT_FLAG_NO_NCM)) {
-        if (total_eps >= EP_COUNT && in_eps >= 7u && total_eps - in_eps >= 7u) {
+        if (total_eps >= 14u && in_eps >= 7u && total_eps - in_eps >= 7u) {
             d->ncm_enabled = 1u;
         } else {
             d->ncm_disable_reason = 1u;
@@ -1123,6 +1379,20 @@ int dwc3_init_flags(void *context, size_t context_bytes,
 #else
     (void)init_flags;
     d->ncm_disable_reason = 6u;
+#endif
+#if DWC3_ENABLE_MTP
+    /* Require NCM active too so composite bInterfaceNumber 0..6 stays strictly contiguous. */
+    if (!(init_flags & DWC3_INIT_FLAG_NO_MTP)) {
+        if (d->ncm_enabled && total_eps >= EP_COUNT && in_eps >= 9u && total_eps - in_eps >= 8u) {
+            d->mtp_enabled = 1u;
+        } else {
+            d->mtp_disable_reason = 1u;
+        }
+    } else {
+        d->mtp_disable_reason = 6u;
+    }
+#else
+    d->mtp_disable_reason = 6u;
 #endif
     params = rd(d, DWC3_GHWPARAMS1);
     interrupts = (params >> 15) & 63u;
@@ -1257,8 +1527,97 @@ int dwc3_init_flags(void *context, size_t context_bytes,
             }
         }
     }
+    if (!d->ncm_enabled && d->mtp_enabled) {
+        d->mtp_enabled = 0u;
+        d->mtp_disable_reason = 1u;
+    }
+    /* Verify/allocate MTP TX FIFOs 7 (Bulk IN EP15) & 8 (Intr IN EP17) per DWC_usb31/32
+     * register layout (TXFDEP=bits[14:0], TXFRAMNUM=bit[15]) without EVER touching FIFOs 0..6. */
+    if (d->mtp_enabled) {
+        uint32_t hw0 = rd(d, DWC3_GHWPARAMS0);
+        uint32_t hw1 = rd(d, DWC3_GHWPARAMS1);
+        uint32_t hw6 = rd(d, DWC3_GHWPARAMS6);
+        uint32_t hw7 = rd(d, DWC3_GHWPARAMS7);
+        uint32_t mdwidth = ((hw0 >> 8) & 0xffu) + (d->dwc32 ? (hw6 & 0x300u) : 0u);
+        uint32_t mdbytes = mdwidth >> 3;
+        uint32_t spram = (hw1 >> 23) & 1u;
+        uint32_t ram_end = spram ? ((hw6 >> 16) & 0xffffu) : (hw7 & 0xffffu);
+        uint32_t txf7 = rd(d, DWC3_GTXFIFOSIZ(7));
+        uint32_t txf8 = rd(d, DWC3_GTXFIFOSIZ(8));
+        uint32_t dep7 = txf_dep(d, txf7), addr7 = txf_addr(txf7), rn7 = txf_ramnum(d, txf7);
+        uint32_t dep8 = txf_dep(d, txf8), addr8 = txf_addr(txf8), rn8 = txf_ramnum(d, txf8);
+        uint32_t min_bulk, min_intr, base_end = 0u, end7, end8, fi;
+        int resized = 0;
+
+        if (mdbytes < 4u || mdbytes > 64u) mdbytes = 8u;
+        min_bulk = ((512u + mdbytes) / mdbytes) + 2u;
+        min_intr = ((USB_MTP_INTR_MAX_PACKET + mdbytes) / mdbytes) + 2u;
+        if (min_intr < 8u) min_intr = 8u;
+
+        d->init_diag.txf7_before = txf7;
+        d->init_diag.txf8_before = txf8;
+        d->init_diag.txf7_after = txf7;
+        d->init_diag.txf8_after = txf8;
+        d->mtp_txfifo_depth = dep7;
+
+        if (ram_end > 0u) {
+            for (fi = 0u; fi < 7u; fi++) {
+                uint32_t f = rd(d, DWC3_GTXFIFOSIZ(fi));
+                uint32_t fdep = txf_dep(d, f);
+                uint32_t fend = txf_addr(f) + fdep;
+                if (fdep > 0u && fend > base_end) base_end = fend;
+            }
+            if (!(dep7 >= min_bulk && addr7 >= base_end && addr7 + dep7 <= ram_end)) {
+                if (base_end + min_bulk * 2u + min_intr <= ram_end) {
+                    uint32_t target = min_bulk * 2u;
+                    uint32_t v7 = (base_end << 16) | rn7 | target;
+                    wr(d, DWC3_GTXFIFOSIZ(7), v7);
+                    addr7 = base_end; dep7 = target;
+                    d->mtp_txfifo_depth = target;
+                    d->init_diag.txf7_after = v7;
+                    resized = 1;
+                } else if (base_end + min_bulk + min_intr <= ram_end) {
+                    uint32_t v7 = (base_end << 16) | rn7 | min_bulk;
+                    wr(d, DWC3_GTXFIFOSIZ(7), v7);
+                    addr7 = base_end; dep7 = min_bulk;
+                    d->mtp_txfifo_depth = min_bulk;
+                    d->init_diag.txf7_after = v7;
+                    resized = 1;
+                } else {
+                    d->mtp_enabled = 0u;
+                    d->mtp_disable_reason = 2u;
+                }
+            }
+            end7 = addr7 + dep7;
+            if (end7 < base_end) end7 = base_end;
+            if (d->mtp_enabled && !(dep8 >= min_intr && addr8 >= end7 && addr8 + dep8 <= ram_end)) {
+                if (end7 + min_intr <= ram_end) {
+                    uint32_t v8 = (end7 << 16) | rn8 | min_intr;
+                    wr(d, DWC3_GTXFIFOSIZ(8), v8);
+                    addr8 = end7; dep8 = min_intr;
+                    d->init_diag.txf8_after = v8;
+                    resized = 1;
+                } else {
+                    d->mtp_enabled = 0u;
+                    d->mtp_disable_reason = 3u;
+                }
+            }
+            if (d->mtp_enabled && resized) {
+                unsigned max_fifo = in_eps < 16u ? in_eps : 16u;
+                end8 = addr8 + dep8;
+                for (fi = 9u; fi < max_fifo; fi++) {
+                    uint32_t f = rd(d, DWC3_GTXFIFOSIZ(fi));
+                    uint32_t fdep = txf_dep(d, f);
+                    uint32_t faddr = txf_addr(f);
+                    if (fdep > 0u && faddr < end8 && (faddr + fdep) > base_end) {
+                        wr(d, DWC3_GTXFIFOSIZ(fi), txf_ramnum(d, f));
+                    }
+                }
+            }
+        }
+    }
     if (ep_command(d, 0, DWC3_DEPCMD_DEPSTARTCFG, 0, 0, 0)) goto fail;
-    /* Configure core COM6 + COM7 endpoints (EP0..EP9) first so NCM can never break them. */
+    /* Configure core COM6 + COM7 endpoints (EP0..EP9) first so NCM/MTP can never break them. */
     for (ep = 0; ep < EP_NCM_NOTIFY; ep++) {
         if (ep_unused(d, ep)) continue;
         unsigned type = ep < 2 ? DWC3_DEPCMD_TYPE_CONTROL :
@@ -1274,10 +1633,24 @@ int dwc3_init_flags(void *context, size_t context_bytes,
             configure_ep(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK, 512, 0)) {
             d->ncm_enabled = 0u;
             d->ncm_disable_reason = 4u;
+            if (d->mtp_enabled) {
+                d->mtp_enabled = 0u;
+                d->mtp_disable_reason = 1u;
+            }
+        }
+    }
+    if (d->mtp_enabled) {
+        if (configure_ep(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK, 512, 0) ||
+            configure_ep(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK, 512, 0) ||
+            configure_ep(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR, USB_MTP_INTR_MAX_PACKET, 0)) {
+            d->mtp_enabled = 0u;
+            d->mtp_disable_reason = 4u;
         }
     }
     d->init_diag.ncm_enabled = d->ncm_enabled;
     d->init_diag.ncm_disable_reason = d->ncm_disable_reason;
+    d->init_diag.mtp_enabled = d->mtp_enabled;
+    d->init_diag.mtp_disable_reason = d->mtp_disable_reason;
     wr(d, DWC3_DALEPENA, 3);
     d->initialized = 1;
     return 0;
@@ -1478,6 +1851,114 @@ void dwc3_ncm_get_stats(const struct dwc3 *d, struct dwc3_ncm_stats *out)
     out->rx_errors = d->ncm_rx_errors;
 }
 
+int dwc3_mtp_enabled(const struct dwc3 *d) { return d && d->initialized && d->mtp_enabled; }
+int dwc3_mtp_active(const struct dwc3 *d)
+{
+    return d && d->running && !d->failed && d->configured && d->mtp_enabled;
+}
+uint32_t dwc3_mtp_max_packet(const struct dwc3 *d)
+{
+    if (!d || !d->initialized) return 512u;
+    return d->packet_size ? d->packet_size : 512u;
+}
+uint32_t dwc3_mtp_generation(const struct dwc3 *d) { return d ? d->mtp_generation : 0u; }
+uint32_t dwc3_mtp_cancel_seq(const struct dwc3 *d) { return d ? d->mtp_cancel_seq : 0u; }
+uint32_t dwc3_mtp_cancel_txid(const struct dwc3 *d) { return d ? d->mtp_cancel_txid : 0u; }
+int dwc3_mtp_rx_ready(const struct dwc3 *d)
+{
+    return dwc3_mtp_active(d) && d->mtp_rx_pending && d->mtp_rx_len > 0u;
+}
+const uint8_t *dwc3_mtp_rx_peek(const struct dwc3 *d, uint32_t *len_out)
+{
+    if (len_out) *len_out = 0u;
+    if (!dwc3_mtp_rx_ready(d)) return 0;
+    if (len_out) *len_out = d->mtp_rx_len;
+    return d->dma_cpu + MTP_OUT_OFFSET;
+}
+void dwc3_mtp_rx_consume(struct dwc3 *d)
+{
+    if (!d || !d->initialized) return;
+    d->mtp_rx_pending = 0u;
+    d->mtp_rx_len = 0u;
+}
+int dwc3_mtp_tx_can_submit(const struct dwc3 *d)
+{
+    return dwc3_mtp_active(d) && !d->active[EP_MTP_IN] && !d->mtp_zlp_pending;
+}
+int dwc3_mtp_tx_idle(const struct dwc3 *d)
+{
+    if (!d || !d->initialized) return 1;
+    return !d->active[EP_MTP_IN] && !d->mtp_zlp_pending;
+}
+uint8_t *dwc3_mtp_tx_buffer(struct dwc3 *d, uint32_t *cap_out)
+{
+    if (cap_out) *cap_out = 0u;
+    if (!dwc3_mtp_tx_can_submit(d)) return 0;
+    if (cap_out) *cap_out = MTP_EP_BYTES;
+    return d->dma_cpu + MTP_IN_OFFSET;
+}
+int dwc3_mtp_tx_commit(struct dwc3 *d, uint32_t bytes)
+{
+    if (!dwc3_mtp_tx_can_submit(d)) return -1;
+    if (bytes == 0u || bytes > MTP_EP_BYTES) return -2;
+    if (transfer(d, EP_MTP_IN, DWC3_TRBCTL_NORMAL, bytes)) {
+        d->mtp_drops++;
+        return -4;
+    }
+    d->mtp_in_length = bytes;
+    return 0;
+}
+int dwc3_mtp_tx_queue_zlp(struct dwc3 *d)
+{
+    if (!dwc3_mtp_active(d)) return -1;
+    if (!d->active[EP_MTP_IN]) {
+        if (transfer(d, EP_MTP_IN, DWC3_TRBCTL_NORMAL, 0u)) {
+            d->mtp_drops++;
+            return -4;
+        }
+        d->mtp_in_length = 0u;
+        d->mtp_zlp_pending = 0u;
+        return 0;
+    }
+    d->mtp_zlp_pending = 1u;
+    return 0;
+}
+int dwc3_mtp_intr_send(struct dwc3 *d, const void *bytes, uint32_t len)
+{
+    if (!dwc3_mtp_active(d) || !bytes || len == 0u || len > USB_MTP_INTR_MAX_PACKET) return -1;
+    if (d->active[EP_MTP_INTR] || d->mtp_intr_pending) return -2;
+    copy(buffer(d, EP_MTP_INTR), bytes, len);
+    d->mtp_intr_len = (uint16_t)len;
+    if (transfer(d, EP_MTP_INTR, DWC3_TRBCTL_NORMAL, len)) {
+        d->mtp_drops++;
+        d->mtp_intr_len = 0u;
+        return -4;
+    }
+    return 0;
+}
+void dwc3_mtp_set_status_code(struct dwc3 *d, uint16_t status_code)
+{
+    if (!d || !d->initialized) return;
+    d->mtp_status_code = status_code ? status_code : USB_MTP_DEV_STATUS_OK;
+}
+void dwc3_mtp_get_stats(const struct dwc3 *d, struct dwc3_mtp_stats *out)
+{
+    if (!out) return;
+    zero(out, sizeof(*out));
+    if (!d || !d->initialized) return;
+    out->enabled = d->mtp_enabled;
+    out->active = dwc3_mtp_active(d) ? 1u : 0u;
+    out->max_packet = dwc3_mtp_max_packet(d);
+    out->generation = d->mtp_generation;
+    out->cancel_seq = d->mtp_cancel_seq;
+    out->cancel_txid = d->mtp_cancel_txid;
+    out->txfifo_depth_words = d->mtp_txfifo_depth;
+    out->rx_bytes = d->mtp_rx_bytes;
+    out->tx_bytes = d->mtp_tx_bytes;
+    out->resets = d->mtp_resets;
+    out->drops = d->mtp_drops;
+}
+
 int dwc3_ready(const struct dwc3 *d) { return d && d->running && !d->failed && d->configured && d->dtr; }
 size_t dwc3_queued(const struct dwc3 *d) { return d ? d->tx_used : 0; }
 uint64_t dwc3_dropped(const struct dwc3 *d) { return d ? d->dropped : 0; }
@@ -1517,6 +1998,7 @@ int dwc3_stop(struct dwc3 *d)
     rx_reset(d);
     data_rings_reset(d);
     ncm_state_reset(d);
+    mtp_state_reset(d);
     wr(d, DWC3_GEVNTSIZ(0), EVENT_BYTES | (1u << 31));
     for (ep = 0; ep < EP_COUNT; ep++) {
         if (ep_unused(d, ep)) continue;

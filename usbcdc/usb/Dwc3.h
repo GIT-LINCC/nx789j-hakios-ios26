@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* One caller-owned, contiguous device-DMA mapping. Never assume DMA == PA. */
-#define DWC3_DMA_BYTES 196608u
+#define DWC3_DMA_BYTES 262144u
 #define DWC3_DMA_ALIGNMENT 4096u
 #define DWC3_CONTEXT_ALIGNMENT 8u
 #define DWC3_CONTEXT_BYTES 557056u
@@ -48,6 +48,7 @@ struct dwc3_platform {
 
 struct dwc3;
 #define DWC3_INIT_FLAG_NO_NCM (1u << 0)
+#define DWC3_INIT_FLAG_NO_MTP (1u << 1)
 
 struct dwc3_init_diag {
     uint32_t snpsid;
@@ -62,6 +63,12 @@ struct dwc3_init_diag {
     uint32_t txf6_after;
     uint32_t ncm_enabled;
     uint32_t ncm_disable_reason;
+    uint32_t txf7_before;
+    uint32_t txf7_after;
+    uint32_t txf8_before;
+    uint32_t txf8_after;
+    uint32_t mtp_enabled;
+    uint32_t mtp_disable_reason;
 };
 
 size_t dwc3_context_bytes(void);
@@ -134,6 +141,38 @@ int dwc3_ncm_tx_can_submit(const struct dwc3 *dev);
 uint8_t *dwc3_ncm_tx_buffer(struct dwc3 *dev, uint32_t *cap_out);
 int dwc3_ncm_tx_commit(struct dwc3 *dev, uint32_t ntb_bytes);
 void dwc3_ncm_get_stats(const struct dwc3 *dev, struct dwc3_ncm_stats *out);
+
+/* Fourth composite function: USB Still Image / MTP 1.1 (IF 6, EPs 14/15/17, MS OS 1.0). */
+struct dwc3_mtp_stats {
+    uint32_t enabled;
+    uint32_t active;
+    uint32_t max_packet;
+    uint32_t generation;
+    uint32_t cancel_seq;
+    uint32_t cancel_txid;
+    uint32_t txfifo_depth_words;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t resets;
+    uint64_t drops;
+};
+int dwc3_mtp_enabled(const struct dwc3 *dev);
+int dwc3_mtp_active(const struct dwc3 *dev);
+uint32_t dwc3_mtp_max_packet(const struct dwc3 *dev);
+uint32_t dwc3_mtp_generation(const struct dwc3 *dev);
+uint32_t dwc3_mtp_cancel_seq(const struct dwc3 *dev);
+uint32_t dwc3_mtp_cancel_txid(const struct dwc3 *dev);
+int dwc3_mtp_rx_ready(const struct dwc3 *dev);
+const uint8_t *dwc3_mtp_rx_peek(const struct dwc3 *dev, uint32_t *len_out);
+void dwc3_mtp_rx_consume(struct dwc3 *dev);
+int dwc3_mtp_tx_can_submit(const struct dwc3 *dev);
+int dwc3_mtp_tx_idle(const struct dwc3 *dev);
+uint8_t *dwc3_mtp_tx_buffer(struct dwc3 *dev, uint32_t *cap_out);
+int dwc3_mtp_tx_commit(struct dwc3 *dev, uint32_t bytes);
+int dwc3_mtp_tx_queue_zlp(struct dwc3 *dev);
+int dwc3_mtp_intr_send(struct dwc3 *dev, const void *bytes, uint32_t len);
+void dwc3_mtp_set_status_code(struct dwc3 *dev, uint16_t status_code);
+void dwc3_mtp_get_stats(const struct dwc3 *dev, struct dwc3_mtp_stats *out);
 
 struct dwc3_snapshot {
     uint32_t events, commands, last_event, event_offset;

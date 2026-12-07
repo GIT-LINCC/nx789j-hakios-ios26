@@ -104,6 +104,7 @@ READONLY_COM7_COMMANDS = (
     "sysctl -n hw.nx789j_usb_pd_caps",
     "sysctl -n hw.nx789j_usb_xhci_stats",
     "sysctl -n hw.nx789j_usb_ncm_stats",
+    "sysctl -n hw.nx789j_usb_mtp_stats",
 )
 
 FORBIDDEN_CMD_PATTERNS = (
@@ -425,6 +426,21 @@ def parse_usb_ncm_stats(line: str) -> dict[str, Any]:
     return out
 
 
+def parse_usb_mtp_stats(line: str) -> dict[str, Any]:
+    """Parse hw.nx789j_usb_mtp_stats (Wave 18 USB MTP 1.1 /dev/redwood-mtp telemetry)."""
+    kv = _parse_kv_tokens(line)
+    int_keys = (
+        "en", "open", "active", "mps", "gen", "cancel", "fifo",
+        "rx_bytes", "tx_bytes", "resets", "drops",
+    )
+    out: dict[str, Any] = {}
+    for k in int_keys:
+        if k not in kv:
+            raise ValueError(f"hw.nx789j_usb_mtp_stats missing key {k!r}")
+        out[k] = _parse_int(kv[k], k)
+    return out
+
+
 def extract_bundle_lines(text: str) -> dict[str, str]:
     """Extract raw sysctl lines from combined labeled or unlabeled capture text."""
     found: dict[str, str] = {}
@@ -461,6 +477,8 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
             found["hw.nx789j_usb_xhci_stats"] = ln
         elif "if=" in ln and "ntb_max=" in ln and "rx_ntb=" in ln and "tx_ntb=" in ln:
             found["hw.nx789j_usb_ncm_stats"] = ln
+        elif "en=" in ln and "open=" in ln and "fifo=" in ln and "resets=" in ln and "drops=" in ln:
+            found["hw.nx789j_usb_mtp_stats"] = ln
         elif ln.startswith("PDO1:") or ln.startswith("none (src_pdos="):
             found["hw.nx789j_usb_pd_caps"] = ln
     return found
@@ -652,6 +670,33 @@ def verify_snapshot(
         )
         rec("NCM_COUNTERS_NONNEG", cnt_ok,
             f"rx={ncm['rx_ntb']}/{ncm['rx_pkt']}/{ncm['rx_bytes']}B tx={ncm['tx_ntb']}/{ncm['tx_pkt']}/{ncm['tx_bytes']}B")
+
+    # 8. Optional Wave 18 USB MTP 1.1 (/dev/redwood-mtp) telemetry
+    if "hw.nx789j_usb_mtp_stats" in raw_lines:
+        try:
+            mtp = parse_usb_mtp_stats(raw_lines["hw.nx789j_usb_mtp_stats"])
+            parsed["hw.nx789j_usb_mtp_stats"] = mtp
+        except ValueError as exc:
+            rec("MTP_STATS_PARSE_ERROR", False, str(exc))
+            mtp = None
+    else:
+        mtp = None
+    if mtp is not None:
+        rec("MTP_BOOL_FLAGS",
+            mtp["en"] in (0, 1) and mtp["open"] in (0, 1) and mtp["active"] in (0, 1),
+            f"en={mtp['en']} open={mtp['open']} active={mtp['active']}")
+        rec("MTP_ACTIVE_REQUIRES_ENABLED",
+            not (mtp["active"] == 1 and mtp["en"] == 0),
+            f"en={mtp['en']} active={mtp['active']}")
+        rec("MTP_MAX_PACKET_VALID",
+            mtp["mps"] in (64, 512, 1024),
+            f"mps={mtp['mps']}")
+        rec("MTP_TXFIFO_NONNEG",
+            mtp["fifo"] >= 0 and (mtp["en"] == 0 or mtp["fifo"] == 0 or mtp["fifo"] >= 64),
+            f"fifo={mtp['fifo']} words")
+        cnt_ok = all(mtp[k] >= 0 for k in ("gen", "cancel", "rx_bytes", "tx_bytes", "resets", "drops"))
+        rec("MTP_COUNTERS_NONNEG", cnt_ok,
+            f"rx={mtp['rx_bytes']}B tx={mtp['tx_bytes']}B resets={mtp['resets']} drops={mtp['drops']}")
 
     verdict = "PASS" if not failures else "FAIL"
     return {
@@ -900,6 +945,36 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
             False,
             "NCM_LINK_ALT_CONSISTENT",
         ),
+        "mtp-ready-idle": (
+            mk(**{
+                "hw.nx789j_usb_mtp_stats": (
+                    "en=1 open=1 active=0 mps=512 gen=1 cancel=0 fifo=134 "
+                    "rx_bytes=0 tx_bytes=0 resets=0 drops=0"
+                ),
+            }),
+            True,
+            None,
+        ),
+        "mtp-active-transfer": (
+            mk(**{
+                "hw.nx789j_usb_mtp_stats": (
+                    "en=1 open=1 active=1 mps=512 gen=2 cancel=0 fifo=134 "
+                    "rx_bytes=262144 tx_bytes=16777216 resets=1 drops=0"
+                ),
+            }),
+            True,
+            None,
+        ),
+        "fault-mtp-active-disabled": (
+            mk(**{
+                "hw.nx789j_usb_mtp_stats": (
+                    "en=0 open=1 active=1 mps=512 gen=1 cancel=0 fifo=0 "
+                    "rx_bytes=0 tx_bytes=0 resets=0 drops=0"
+                ),
+            }),
+            False,
+            "MTP_ACTIVE_REQUIRES_ENABLED",
+        ),
     }
 
 
@@ -967,6 +1042,7 @@ def run_com7_readonly(
         "hw.nx789j_usb_pd_caps",
         "hw.nx789j_usb_xhci_stats",
         "hw.nx789j_usb_ncm_stats",
+        "hw.nx789j_usb_mtp_stats",
     }
     for cmd in READONLY_COM7_COMMANDS:
         assert_readonly_command(cmd)

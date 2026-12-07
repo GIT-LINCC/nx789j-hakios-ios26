@@ -64,6 +64,7 @@ rwusb_write_should_skip_wait(uint32_t seq_now, uint32_t seq_before, size_t tx_fr
 /* ---- End pure Wave 17 COM7 long-stream write wait guard ---- */
 
 #include "redwood_usb_ncm.h"
+#include "redwood_usb_mtp.h"
 
 static void
 rwusb_on_io_wakeup(void)
@@ -309,6 +310,7 @@ redwood_usb_data_init(void)
 	qcom_usb_data_set_callbacks(rwusb_on_io_wakeup, qcom_usb_wake_worker);
 	printf("redwood-usb: /dev/redwood-usb ready (high-speed Port 1 data pipe)\n");
 	redwood_usb_ncm_init();
+	redwood_usb_mtp_init();
 	if (redwood_usb_drd_init != NULL) {
 		redwood_usb_drd_init();
 	}

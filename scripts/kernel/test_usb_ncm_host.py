@@ -158,8 +158,8 @@ def test_static_invariants() -> None:
         assert proto in pexp_h_s, f"Missing in pexpert/qcom_usb_debug.h: {proto}"
 
     # DMA arena size parity between Dwc3.h and QcomUsbDmaDomain.h
-    assert "#define DWC3_DMA_BYTES 196608u" in DWC3_H.read_text(encoding="utf-8")
-    assert "#define QUSB_DOMAIN_DMA_BYTES 196608U" in DMA_DOM_H.read_text(encoding="utf-8")
+    assert "#define DWC3_DMA_BYTES 262144u" in DWC3_H.read_text(encoding="utf-8")
+    assert "#define QUSB_DOMAIN_DMA_BYTES 262144U" in DMA_DOM_H.read_text(encoding="utf-8")
 
     # Phone parity plan covers all 6 items
     doc_s = PARITY_DOC.read_text(encoding="utf-8")

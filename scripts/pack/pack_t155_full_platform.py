@@ -478,6 +478,8 @@ for req in \
   "$SYNC/userland/inject_bb26.c" \
   "$SYNC/userland/inject_bb26_cxx.cpp" \
   "$SYNC/userland/redwood_nfcd_bridge.c" \
+  "$SYNC/userland/redwood_mtpd.c" \
+  "$SYNC/userland/com.redwood.mtpd.plist" \
   "$SYNC/userland/redwood_fp_f2.c" \
   "$SYNC/userland/redwood_fp_f2.h" \
   "$SYNC/scripts/userland/mk_commcenter_bb.py" \
@@ -1005,6 +1007,21 @@ file "$BIN_OUT/pandora_sink" | grep -q "arm64e (caps: PAC00)"
 ! "$OTOOL_BIN" -L "$BIN_OUT/pandora_sink" | grep -q "PrivateFrameworks"
 echo "  [10j/20] pandora_sink (arm64e PAC00 adaptive XPC sink backoff, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/pandora_sink") B)"
 
+# 2.10k arm64e redwood_mtpd (Wave 18: zero-power pure-C USB MTP 1.1 responder, 0 PrivateFrameworks)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -Wall -Wextra -Werror \
+  -I"$DEV_INC" \
+  "$USR/redwood_mtpd.c" \
+  -o "$BIN_OUT/redwood_mtpd"
+"$CODESIGN" -f -s - "$BIN_OUT/redwood_mtpd"
+"$CODESIGN" -v "$BIN_OUT/redwood_mtpd"
+file "$BIN_OUT/redwood_mtpd" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/redwood_mtpd" | grep -q "PrivateFrameworks"
+grep -qa "/dev/redwood-mtp" "$BIN_OUT/redwood_mtpd"
+grep -qa "microsoft.com: 1.0;" "$BIN_OUT/redwood_mtpd"
+! grep -qia "annibale" "$BIN_OUT/redwood_mtpd"
+echo "  [10k/21] redwood_mtpd (arm64e PAC00 zero-power pure-C USB MTP 1.1 responder, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_mtpd") B)"
+
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
@@ -1144,6 +1161,9 @@ install -m 0755 "$BIN_OUT/redwood_fpdec" "$STAGE/bin/redwood_fpdec"
 "$CODESIGN" -v "$STAGE/bin/redwood_fpdec"
 install -m 0755 "$BIN_OUT/pandora_sink" "$STAGE/bin/pandora_sink"
 "$CODESIGN" -v "$STAGE/bin/pandora_sink"
+install -m 0755 "$BIN_OUT/redwood_mtpd" "$STAGE/bin/redwood_mtpd"
+"$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
+install -m 0644 "$USR/com.redwood.mtpd.plist" "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
 install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
@@ -1612,6 +1632,8 @@ test -L "$STAGE/videoencoders/HEVCH9.videoencoder"
 "$CODESIGN" -v "$STAGE/lib/libredwood26_ne.dylib"
 "$CODESIGN" -v "$STAGE/bin/redwood_bio_ctl"
 "$CODESIGN" -v "$STAGE/bin/redwood_anisetted"
+"$CODESIGN" -v "$STAGE/bin/redwood_mtpd"
+test -s "$STAGE/LaunchDaemons/com.redwood.mtpd.plist"
 "$CODESIGN" -v "$STAGE/lib/RedwoodAudio.driver/RedwoodAudio"
 "$CODESIGN" -v "$STAGE/bin/hotd"
 strings "$STAGE/bin/hotd" | grep -q "libEmbeddedSystemAUs.dylib"

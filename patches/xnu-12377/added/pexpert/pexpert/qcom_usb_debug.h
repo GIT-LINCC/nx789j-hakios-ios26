@@ -137,6 +137,41 @@ uint32_t qcom_usb_ncm_speed_bps(void);
 void qcom_usb_ncm_refresh_link(void);
 void qcom_usb_ncm_get_stats(struct qcom_usb_ncm_stats *out);
 
+/* Wave 18 4th function: USB Still Image / MTP 1.1 (lock-free cross-CPU rings for /dev/redwood-mtp). */
+struct qcom_usb_mtp_stats {
+    uint32_t enabled;
+    uint32_t active;
+    uint32_t max_packet;
+    uint32_t generation;
+    uint32_t cancel_seq;
+    uint32_t cancel_txid;
+    uint32_t txfifo_depth_words;
+    uint32_t rx_ring_used;
+    uint32_t tx_ring_used;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t resets;
+    uint64_t drops;
+};
+typedef void (*qcom_usb_mtp_callback)(void);
+void qcom_usb_mtp_set_callbacks(qcom_usb_mtp_callback on_io, qcom_usb_mtp_callback wake_worker);
+size_t qcom_usb_mtp_read(void *bytes, size_t count);
+size_t qcom_usb_mtp_write(const void *bytes, size_t count);
+size_t qcom_usb_mtp_rx_pending(void);
+size_t qcom_usb_mtp_tx_free(void);
+size_t qcom_usb_mtp_tx_pending(void);
+int qcom_usb_mtp_tx_idle(void);
+int qcom_usb_mtp_enabled(void);
+int qcom_usb_mtp_active(void);
+uint32_t qcom_usb_mtp_max_packet(void);
+uint32_t qcom_usb_mtp_generation(void);
+uint32_t qcom_usb_mtp_cancel_seq(void);
+uint32_t qcom_usb_mtp_cancel_txid(void);
+void qcom_usb_mtp_flush(void);
+void qcom_usb_mtp_request_zlp(void);
+int qcom_usb_mtp_send_event(const void *bytes, size_t len);
+void qcom_usb_mtp_get_stats(struct qcom_usb_mtp_stats *out);
+
 int qcom_usb_debug_register_screenshot(qcom_usb_screenshot_capture capture, void *cookie);
 int qcom_usb_debug_register_framebuffer(const struct qcom_usb_framebuffer *framebuffer);
 
