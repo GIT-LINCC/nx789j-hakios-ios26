@@ -5067,7 +5067,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertTrue(obj["overall_pass"])
             self.assertEqual(obj["wave_count"], 3)
             self.assertEqual(obj["regression_count"], 0)
-            self.assertEqual(len(obj["negative_guards"]), 5)
+            self.assertGreaterEqual(len(obj["negative_guards"]), 6)
             self.assertTrue(all(v == "CAUGHT" for v in obj["negative_guards"].values()))
             csv_txt = c_out.read_text(encoding="utf-8")
             self.assertIn("wave,verdict,checks_passed,checks_failed", csv_txt)
@@ -5673,6 +5673,188 @@ class TestEvalIQ(unittest.TestCase):
 
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 116)
+
+    def test_117_verify_cam_live_v58_wave9_post_preview_43mb_lazy_m3_calibration_and_leak_guards(self) -> None:
+        import verify_cam_live as vcl
+
+        # 1) Standalone sanitized v58-wave9 live silicon post-preview fixture (#1248):
+        #    sessions=1, f3a>0, shots=0, rss=43747KB (<= 64 MiB), svm_live=0KB, mfnr/hdr/udc=0 (lazy) -> PASS!
+        r_w9 = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "v58-wave9-live"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_w9.returncode, 0, r_w9.stdout + r_w9.stderr)
+        w9 = json.loads(r_w9.stdout)
+        self.assertEqual(w9["verdict"], "PASS")
+        self.assertEqual(w9["checks_failed"], 0)
+        mem_chk = next(c for c in w9["checks"] if c["name"] == "cam3ad_diag_live_daemon_memory_ok")
+        self.assertTrue(mem_chk["pass"], mem_chk)
+        self.assertIn("rss=43747KB/65536KB", mem_chk["detail"])
+        self.assertIn("lazy_m3=True", mem_chk["detail"])
+
+        # 2) Post-preview leak guards & post-shutter strictness MUST remain FAIL!
+        p9, s9, ps9, cr9, lg9, prof9 = vcl._make_fixture("v58-wave9-live")
+        d9 = json.loads(vcl._make_fixture_diag("v58-wave9-live"))
+        # RSS > 64 MiB while shots=0 -> FAIL
+        self.assertEqual(
+            vcl.verify_camera_live(p9, s9, ps9, cr9, lg9, expect_profile="any", diag_json_text=json.dumps(dict(d9, daemon_cur_rss_kb=70000)))["verdict"],
+            "FAIL",
+        )
+        # Live SVM > 0 KB while idle -> FAIL
+        self.assertEqual(
+            vcl.verify_camera_live(p9, s9, ps9, cr9, lg9, expect_profile="any", diag_json_text=json.dumps(dict(d9, daemon_svm_live_kb=4096)))["verdict"],
+            "FAIL",
+        )
+        # Actual shutter shot served (shots=1) with mfnr/hdr/udc still 0 -> FAIL
+        self.assertEqual(
+            vcl.verify_camera_live(p9, s9, ps9, cr9, lg9, expect_profile="any", diag_json_text=json.dumps(dict(d9, daemon_mf_shots=1)))["verdict"],
+            "FAIL",
+        )
+
+        # 3) --offline-fixture all includes v58-wave9-live + both post-preview leak guards CAUGHT
+        r_all = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_all.returncode, 0, r_all.stdout + r_all.stderr)
+        ao = json.loads(r_all.stdout)
+        self.assertIn("v58-wave9-live", ao["profiles"])
+        self.assertEqual(ao["negative_guards"].get("tamper-v58w9-post-preview-rss-leak"), "CAUGHT")
+        self.assertEqual(ao["negative_guards"].get("tamper-v58w9-post-preview-svm-leak"), "CAUGHT")
+
+    def test_118_verify_cam_live_trend_dir_same_wave_dedup_and_verify_signed_inputs_tamper_exit2(self) -> None:
+        import verify_cam_live as vcl
+
+        pw7, sw7, psw7, cw7, lw7, profw7 = vcl._make_fixture("v58-wave7-live")
+        dw7 = json.loads(vcl._make_fixture_diag("v58-wave7-live"))
+        pw9, sw9, psw9, cw9, lw9, profw9 = vcl._make_fixture("v58-wave9-live")
+        dw9 = json.loads(vcl._make_fixture_diag("v58-wave9-live"))
+        r6 = vcl.verify_camera_live(
+            "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n",
+            sw7, psw7, cw7, lw7, expect_profile=profw7,
+        )
+        r7 = vcl.verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dw7))
+        r9 = vcl.verify_camera_live(pw9, sw9, psw9, cw9, lw9, expect_profile=profw9, diag_json_text=json.dumps(dw9))
+
+        with tempfile.TemporaryDirectory(prefix="test_cam_dedup_") as td:
+            tdir = pathlib.Path(td) / "cam_waves"
+            tdir.mkdir()
+            (tdir / "v58-wave6.json").write_text(json.dumps(r6) + "\n", encoding="utf-8", newline="\n")
+            # Duplicate wave7: stale flat JSON (no NEON) + signed bundle (NEON=11) -> signed bundle MUST win!
+            (tdir / "v58-wave7.json").write_text(json.dumps(r6) + "\n", encoding="utf-8", newline="\n")
+            vcl.export_cam_bundle(r7, tdir / "v58-wave7_bundle")
+            vcl.export_cam_bundle(r9, tdir / "v58-wave9")
+
+            r_ok = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--trend-dir", str(tdir), "--verify-signed-inputs"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            jo = json.loads(r_ok.stdout)
+            self.assertTrue(jo["overall_pass"])
+            self.assertEqual(jo["wave_count"], 3)
+            self.assertEqual([row["wave"] for row in jo["rows"]], ["v58-wave6", "v58-wave7", "v58-wave9"])
+            self.assertEqual(jo["rows"][1]["neon_kernels"], 11)
+            self.assertEqual(jo["latest_neon_kernels"], 16)
+
+            # Tamper 1 byte inside signed bundle v58-wave7_bundle -> MUST fail-closed rc=2 (never fall back to flat JSON!)
+            md7 = tdir / "v58-wave7_bundle" / "cam_report.md"
+            orig_md7 = md7.read_bytes()
+            md7.write_bytes(orig_md7 + b"!")
+            r_bad = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--trend-dir", str(tdir), "--verify-signed-inputs"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            jb = json.loads(r_bad.stdout)
+            self.assertFalse(jb["overall_pass"])
+            self.assertTrue(any("SIGNED_INPUT_TAMPERED" in x for x in jb["regressions"]), jb["regressions"])
+
+            # Direct --trend with tampered bundle dir + --verify-signed-inputs MUST also exit 2
+            r_dir_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--trend", str(tdir / "v58-wave7_bundle"), str(tdir / "v58-wave9"),
+                    "--verify-signed-inputs",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_dir_bad.returncode, 2)
+            self.assertIn("SIGNED_INPUT_TAMPERED", r_dir_bad.stdout)
+
+    def test_119_fleet_trend_dir_same_wave_dedup_nested_history_and_verify_signed_inputs_tamper_exit2(self) -> None:
+        import fleet_dashboard as fd
+
+        sub1 = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        sub2 = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 106, "checks_failed": 0}
+        f_w32 = fd.build_fleet_summary([("c", sub1)])
+        f_w32["wave_name"] = "v58-wave32"
+        f_w33 = fd.build_fleet_summary([("c", sub1)])
+        f_w33["wave_name"] = "v58-wave33"
+        f_w34 = fd.build_fleet_summary([("c", sub2)])
+        f_w34["wave_name"] = "v58-wave34"
+
+        with tempfile.TemporaryDirectory(prefix="test_fl_dedup_") as td:
+            tdp = pathlib.Path(td)
+            arch = tdp / "fleet_archive"
+            arch.mkdir()
+            # Flat stale v58-wave34.json (assertions=85) + signed morning_w34 (assertions=106, ALSO has nested history/v58-wave34.json & history/v58-wave32.json!)
+            stale34 = dict(f_w33, wave_name="v58-wave34")
+            (arch / "v58-wave34.json").write_text(json.dumps(stale34) + "\n", encoding="utf-8", newline="\n")
+            m34 = arch / "morning_w34"
+            fd.export_morning_bundle(f_w32, m34, wave_name="v58-wave32")
+            fd.export_morning_bundle(f_w34, m34, wave_name="v58-wave34")
+
+            j_ok = tdp / "ok.json"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend-dir", str(arch), "--verify-signed-inputs",
+                    "--json-out", str(j_ok), "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            led = json.loads(j_ok.read_text(encoding="utf-8"))
+            self.assertTrue(led["overall_pass"])
+            # Exactly 2 waves (v58-wave32 from unique history + v58-wave34 deduplicated to signed primary assertions=106!)
+            self.assertEqual([row["wave"] for row in led["rows"]], ["v58-wave32", "v58-wave34"])
+            self.assertEqual(led["latest_assertions_passed"], 106)
+            self.assertEqual(led["input_integrity_errors"], [])
+
+            # Tamper 1 byte inside morning_w34/fleet_summary.md -> MUST fail-closed rc=2 even without --fail-on-regression!
+            (m34 / "fleet_summary.md").write_bytes((m34 / "fleet_summary.md").read_bytes() + b"!")
+            j_bad, h_bad = tdp / "bad.json", tdp / "bad.html"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend-dir", str(arch), "--verify-signed-inputs",
+                    "--json-out", str(j_bad), "--html-out", str(h_bad),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2)
+            lb = json.loads(j_bad.read_text(encoding="utf-8"))
+            self.assertFalse(lb["overall_pass"])
+            self.assertTrue(any("SIGNED_INPUT_TAMPERED" in e for e in lb["input_integrity_errors"]))
+            self.assertIn("Signed Input Integrity Violations", r_bad.stdout)
+            self.assertIn("Signed Input Integrity Violations", h_bad.read_text(encoding="utf-8"))
+
+    def test_120_verify_cam_live_trend_all_dedup_guard_and_120_test_milestone(self) -> None:
+        r = subprocess.run(
+            [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "trend-all"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(obj["checks_failed"], 0)
+        self.assertGreaterEqual(obj["checks_passed"], 15)
+        self.assertIn("trend-dir-dedup-signed-priority", obj["trend_suites"])
+        self.assertEqual(obj["negative_guards"].get("tamper_trend_dir_signed_input"), "CAUGHT")
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 120)
 
 
 if __name__ == "__main__":

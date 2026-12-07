@@ -77,6 +77,7 @@ ALL_FIXTURES = (
     "trend-all",
     "boot-idle",
     "v58-wave7-live",
+    "v58-wave9-live",
     "streaming-1x",
     "post-capture",
     "multicam-done",
@@ -681,14 +682,18 @@ def verify_camera_live(
             cur_rss = diag["daemon_cur_rss_kb"]
             svm_live = diag["daemon_svm_live_kb"]
             idle_cam = bool(stats.get("present") and stats.get("live_on") == 0 and stats.get("active") == 0)
-            # Pre-camera-open cold boot (`sessions=0`, `mf_shots=0`): cam3ad lazily initializes
-            # M3 MFNR/HDR/UDC contexts on first capture (cam3ad_handle_m3_status), while holding
-            # ~34 MB RSS for 6 stock .so + NEON LUTs (calibrated <= 64 MiB idle cap) and 0 KB live SVM.
+            # Pre-shutter lazy-idle M3 (`idle_cam && mf_shots == 0 && svm_live == 0`):
+            # In cam3ad_main.c:2774-2783, M3 MFNR/HDR/UDC contexts are lazily initialized ONLY on
+            # first multi-frame capture (`frames_m3_mf > 0`). Both cold boot (`sessions=0`, ~34.2 MB RSS,
+            # v58-wave7) and post-live-preview idle without shutter (`sessions>=1, shots=0`, ~43.7 MB RSS,
+            # v58-wave9 #1248) legitimately hold `mfnr=0 hdr=0 udc=0` and `svm_live=0KB` within a strict
+            # `<= 64 MiB (65536 KB)` idle RSS cap. Any RSS > 64 MiB, live SVM > 0 KB, or missing caps
+            # after `shots > 0` remains strictly FAIL.
             lazy_idle_m3 = bool(
                 idle_cam
-                and (ping["sessions"] == 0 or ping["sessions"] is None)
                 and (diag["daemon_mf_shots"] or 0) == 0
-                and expect_profile in ("any", "boot-idle")
+                and (svm_live is None or svm_live == 0)
+                and expect_profile in ("any", "boot-idle", "post-capture")
             )
             eff_rss_limit_kb = min(rss_limit_kb, 65536) if lazy_idle_m3 else rss_limit_kb
             rss_ok = (cur_rss is None) or (0 <= cur_rss <= eff_rss_limit_kb)
@@ -814,6 +819,21 @@ def _make_fixture(name: str) -> Tuple[str, str, str, str, str, str]:
         )
         return ping, stats, ps_ok, "", "", "boot-idle"
 
+    if name == "v58-wave9-live":
+        # Sanitized real NX789J v58-wave9 live silicon post-preview idle capture (#1248):
+        # Camera.app ran live 1x preview (sessions=1, f3a>0) with zero shutter shots (mf_shots=0),
+        # then closed cleanly (live_on=0, dma_held=0, camcc=0/0, rss=43747KB <= 64 MiB, svm_live=0KB, mfnr/hdr/udc=0 lazy).
+        ping = (
+            "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=310 fpd=302 "
+            "neon=1 workers=7 job_pool=1 m3_ready=1 m4_ready=1 resident_threads=0\n"
+        )
+        stats = base_stats + (
+            "live=1 live_on=0 live_sensor=0 live_frames=315 s0=315 s1=0 s2=0 s3=0 "
+            "vcm_ok=1 vcm_pos=512 vcm_steps=16 ois_mode=0 af_cal=210/780/512 pd_en=1 pd_frames=305 pd_err=0 eep=0x7/0x7 "
+            "live_err=0 live_rearm=0 live_ovf=0 live_wdog=0 dma_held=0 active=0 camcc=0/0 q=0\n"
+        )
+        return ping, stats, ps_ok, "", "", "post-capture"
+
     if name == "streaming-1x":
         ping = "CAM3AD_PING_OK status=0 libs=1 awb=1 aec=1 pdlib=1 sessions=1 f3a=240 fpd=238\n"
         stats = base_stats + (
@@ -899,6 +919,40 @@ def _make_fixture_diag(name: str) -> str:
             "daemon_svm_live_kb": 0,
             "daemon_mf_shots": 0,
         })
+    if name == "v58-wave9-live":
+        return json.dumps({
+            "schema": "nx789j.cam3ad.diag.v1",
+            "readonly": True,
+            "status": 0,
+            "arch": "arm64",
+            "neon_enabled": True,
+            "neon_kernels": 16,
+            "max_workers": 7,
+            "job_pool_supported": True,
+            "resident_threads": 0,
+            "svm_cache_bytes": 0,
+            "ocl_kernels": 32,
+            "m3_ready": True,
+            "m4_ready": True,
+            "jetsam_soft_mb": 384,
+            "jetsam_hard_mb": 512,
+            "daemon_ping_ok": True,
+            "daemon_status": 0,
+            "daemon_libs": 1,
+            "daemon_awb": 1,
+            "daemon_aec": 1,
+            "daemon_pdlib": 1,
+            "daemon_sessions": 1,
+            "daemon_f3a": 310,
+            "daemon_fpd": 302,
+            "daemon_m3_status_ok": True,
+            "daemon_mfnr_ready": 0,
+            "daemon_hdr_ready": 0,
+            "daemon_udc_ready": 0,
+            "daemon_cur_rss_kb": 43747,
+            "daemon_svm_live_kb": 0,
+            "daemon_mf_shots": 0,
+        })
     return ""
 
 
@@ -917,7 +971,7 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
         ping, stats, ps, crashes, log, prof = _make_fixture(fixture)
         return verify_camera_live(ping, stats, ps, crashes, log, expect_profile=prof, diag_json_text=_make_fixture_diag(fixture))
 
-    healthy_profiles = ("boot-idle", "v58-wave7-live", "streaming-1x", "post-capture", "multicam-done")
+    healthy_profiles = ("boot-idle", "v58-wave7-live", "v58-wave9-live", "streaming-1x", "post-capture", "multicam-done")
     profile_results: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
@@ -948,11 +1002,15 @@ def run_offline_suite(fixture: str) -> Dict[str, Any]:
     neg_cases.append(("tamper-idle-dma-leak", (p0, s0.replace("dma_held=0", "dma_held=2"), ps0, c0, l0, prof0), ""))
     # Extra tamper 2: missing cameracaptured daemon
     neg_cases.append(("tamper-missing-cameracaptured", (p0, s0, ps0.splitlines()[0] + "\n", c0, l0, prof0), ""))
-    # Extra tamper 3 & 4: v58-wave7 live lazy-idle cold-boot RSS leak (>65536 KB) & SVM leak (>0 KB)
+    # Extra tamper 3..6: v58-wave7 cold-boot & v58-wave9 post-preview lazy-idle RSS leak (>65536 KB) & SVM leak (>0 KB)
     pw7 = _make_fixture("v58-wave7-live")
     dw7 = json.loads(_make_fixture_diag("v58-wave7-live"))
     neg_cases.append(("tamper-v58w7-idle-rss-leak", pw7, json.dumps(dict(dw7, daemon_cur_rss_kb=70000))))
     neg_cases.append(("tamper-v58w7-idle-svm-leak", pw7, json.dumps(dict(dw7, daemon_svm_live_kb=4096))))
+    pw9 = _make_fixture("v58-wave9-live")
+    dw9 = json.loads(_make_fixture_diag("v58-wave9-live"))
+    neg_cases.append(("tamper-v58w9-post-preview-rss-leak", pw9, json.dumps(dict(dw9, daemon_cur_rss_kb=70000))))
+    neg_cases.append(("tamper-v58w9-post-preview-svm-leak", pw9, json.dumps(dict(dw9, daemon_svm_live_kb=4096))))
 
     neg_results: Dict[str, str] = {}
     for name, (ping, stats, ps, crashes, log, prof), diag_t in neg_cases:
@@ -2831,20 +2889,80 @@ def _parse_trend_labeled_path(spec: str) -> Tuple[str, pathlib.Path]:
     return lbl, p
 
 
-def _load_camera_trend_input_path(fp: pathlib.Path) -> Dict[str, Any]:
+def _canonical_wave_dedup_key(label: str) -> str:
+    """Canonical same-wave dedup key (`v58-wave7_bundle` and `v58-wave7` map to `v58-wave7`)."""
+    return re.sub(r"[_-]bundle$", "", str(label).strip(), flags=re.IGNORECASE).lower()
+
+
+def _is_signed_camera_bundle_dir(bdir: pathlib.Path) -> bool:
+    if not bdir.is_dir():
+        return False
+    mp = bdir / "bundle_manifest.json"
+    if mp.is_file():
+        try:
+            obj = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and obj.get("schema") == BUNDLE_SCHEMA:
+                return True
+        except Exception:
+            return True
+    return (bdir / "SHA256SUMS.txt").is_file() and (
+        (bdir / "cam_verdict.json").is_file() or (bdir / "cam_report.md").is_file()
+    )
+
+
+def _load_camera_trend_input_path(
+    fp: pathlib.Path,
+    verify_signed: bool = False,
+    audit_errors: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Load a single wave camera report from either a JSON file or an exported camera bundle dir."""
+    bdir = fp if fp.is_dir() else fp.parent
+    if verify_signed and _is_signed_camera_bundle_dir(bdir):
+        bv = verify_cam_bundle(bdir, require_pass=False)
+        if not bv["overall_pass"] and audit_errors is not None:
+            top = bv["failures"][0] if bv["failures"] else "bundle_verify_failed"
+            audit_errors.append(f"SIGNED_INPUT_TAMPERED:{bdir.name}({top})")
     target = (fp / "cam_verdict.json") if fp.is_dir() else fp
     return json.loads(target.read_text(encoding="utf-8"))
 
 
-def discover_camera_trend_inputs(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
-    """Recursively scan `trend_dir` for `nx789j.cam.verify.v1`/`.series.v1` JSONs & signed camera bundles in natural wave order."""
+def discover_camera_trend_inputs(
+    trend_dir: pathlib.Path,
+    verify_signed: bool = False,
+    dedup_same_wave: bool = True,
+    audit_errors: Optional[List[str]] = None,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively scan `trend_dir` for `nx789j.cam.verify.v1`/`.series.v1` JSONs & signed camera bundles in natural wave order.
+
+    When `dedup_same_wave=True` (default), same-wave duplicates across flat JSON and signed bundle subdirs
+    prefer the signed camera bundle (`cam_verdict.json`) to prevent double-counting.
+    When `verify_signed=True`, EVERY signed camera bundle under `trend_dir` is audited via 7-check
+    `verify_cam_bundle()` and any tamper is reported to `audit_errors` (never silently falling back).
+    """
     if not trend_dir.exists():
         return []
-    found: List[Tuple[str, str, Dict[str, Any]]] = []
+    root_res = trend_dir.resolve()
+
+    if verify_signed and audit_errors is not None:
+        seen_bdirs: set = set()
+        for marker in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            for mf in sorted(trend_dir.rglob(marker)):
+                if not mf.is_file() or mf.is_symlink():
+                    continue
+                bdir = mf.parent.resolve()
+                if bdir in seen_bdirs or not _is_signed_camera_bundle_dir(bdir):
+                    continue
+                seen_bdirs.add(bdir)
+                bv = verify_cam_bundle(bdir, require_pass=False)
+                if not bv["overall_pass"]:
+                    rel_b = bdir.relative_to(root_res).as_posix() if bdir != root_res else "."
+                    top = bv["failures"][0] if bv["failures"] else "bundle_verify_failed"
+                    audit_errors.append(f"SIGNED_INPUT_TAMPERED:{rel_b}({top})")
+
+    raw_items: List[Tuple[str, str, int, str, Dict[str, Any]]] = []
     skip_names = {"bundle_manifest.json", "cam_trend.json"}
     for fp in sorted(trend_dir.rglob("*.json")):
-        if not fp.is_file() or fp.name.lower() in skip_names or fp.name.endswith("_SEALED_KEY.json"):
+        if not fp.is_file() or fp.is_symlink() or fp.name.lower() in skip_names or fp.name.endswith("_SEALED_KEY.json"):
             continue
         try:
             obj = json.loads(fp.read_text(encoding="utf-8"))
@@ -2855,12 +2973,27 @@ def discover_camera_trend_inputs(trend_dir: pathlib.Path) -> List[Tuple[str, Dic
         sch = str(obj.get("schema") or "")
         if sch not in (VERIFY_SCHEMA, SERIES_SCHEMA):
             continue
+        is_signed = int(fp.name.lower() == "cam_verdict.json" and _is_signed_camera_bundle_dir(fp.parent))
         raw_lbl = str(obj.get("wave_name") or "").strip()
         if not raw_lbl:
             raw_lbl = fp.parent.name if fp.name.lower() == "cam_verdict.json" else fp.stem
-        found.append((raw_lbl, fp.as_posix(), obj))
-    found.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
-    return [(lbl, obj) for lbl, _, obj in found]
+        canon = _canonical_wave_dedup_key(raw_lbl)
+        clean_lbl = re.sub(r"[_-]bundle$", "", raw_lbl.strip(), flags=re.IGNORECASE) if is_signed else raw_lbl.strip()
+        raw_items.append((canon, clean_lbl or raw_lbl, is_signed, fp.as_posix(), obj))
+
+    if dedup_same_wave:
+        best_by_key: Dict[str, Tuple[str, int, str, Dict[str, Any]]] = {}
+        for canon, lbl, prio, posix, obj in raw_items:
+            cur = best_by_key.get(canon)
+            if cur is None or (prio, posix) > (cur[1], cur[2]):
+                disp_lbl = cur[0] if (cur is not None and len(cur[0]) < len(lbl)) else lbl
+                best_by_key[canon] = (disp_lbl, prio, posix, obj)
+        selected = [(lbl, posix, obj) for lbl, _, posix, obj in best_by_key.values()]
+    else:
+        selected = [(lbl, posix, obj) for _, lbl, _, posix, obj in raw_items]
+
+    selected.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
+    return [(lbl, obj) for lbl, _, obj in selected]
 
 
 def _render_cam_trend_svg(rows: Sequence[Dict[str, Any]]) -> str:
@@ -2924,10 +3057,13 @@ def _render_cam_trend_svg(rows: Sequence[Dict[str, Any]]) -> str:
     return "\n".join(el)
 
 
-def build_camera_trend(entries: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[str, Any]:
+def build_camera_trend(
+    entries: Sequence[Tuple[str, Dict[str, Any]]],
+    extra_regressions: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     """Build strictly read-only multi-wave camera evolution trend ledger (`nx789j.cam.trend.v1`)."""
     rows: List[Dict[str, Any]] = []
-    regressions: List[str] = []
+    regressions: List[str] = list(extra_regressions or [])
     improvements: List[str] = []
 
     if len(entries) < 2:
@@ -2966,7 +3102,7 @@ def build_camera_trend(entries: Sequence[Tuple[str, Dict[str, Any]]]) -> Dict[st
         svm_kb = diag.get("daemon_svm_live_kb") if isinstance(diag.get("daemon_svm_live_kb"), int) else None
         mf_shots = diag.get("daemon_mf_shots") if isinstance(diag.get("daemon_mf_shots"), int) else None
         idle_cam = bool(stats.get("present") and stats.get("live_on") == 0 and stats.get("active") == 0)
-        lazy_idle = bool(idle_cam and (ping.get("sessions") == 0 or ping.get("sessions") is None) and (mf_shots or 0) == 0)
+        lazy_idle = bool(idle_cam and (mf_shots or 0) == 0 and (svm_kb is None or svm_kb == 0))
 
         wave_regs: List[str] = []
         wave_imps: List[str] = []
@@ -3118,11 +3254,48 @@ def run_offline_trend_suite() -> Dict[str, Any]:
     ra10 = verify_camera_live(pc, sc, psc, crc, lgc, expect_profile=profc, diag_json_text=json.dumps(d_act10))
     tr_active = build_camera_trend([("w8-post", ra8), ("w9-post", ra9), ("w10-post", ra10)])
 
+    # Positive 3: --trend-dir same-wave dual-source dedup (signed bundle wins over flat JSON) + signed verification
+    # Negative 6: tampered signed bundle under --trend-dir --verify-signed-inputs MUST be CAUGHT
+    with tempfile.TemporaryDirectory(prefix="vcl_trend_dedup_ci_") as td_tr:
+        tdir = pathlib.Path(td_tr)
+        (tdir / "v58-wave6.json").write_text(json.dumps(r_w6) + "\n", encoding="utf-8", newline="\n")
+        # Stale flat JSON for v58-wave7 (legacy ping, no NEON) vs signed bundle v58-wave7_bundle (NEON=11)
+        (tdir / "v58-wave7.json").write_text(json.dumps(r_w6) + "\n", encoding="utf-8", newline="\n")
+        export_cam_bundle(r_w7, tdir / "v58-wave7_bundle")
+        export_cam_bundle(r_w8, tdir / "v58-wave8")
+        errs_ok: List[str] = []
+        disc_ok = discover_camera_trend_inputs(tdir, verify_signed=True, dedup_same_wave=True, audit_errors=errs_ok)
+        tr_dedup = build_camera_trend(disc_ok, extra_regressions=errs_ok)
+        dedup_pass = (
+            tr_dedup["overall_pass"]
+            and tr_dedup["wave_count"] == 3
+            and tr_dedup["rows"][1]["neon_kernels"] == 11
+            and tr_dedup["latest_neon_kernels"] == 16
+        )
+        if not dedup_pass:
+            tr_dedup["overall_pass"] = False
+            tr_dedup["verdict"] = "FAIL"
+
+        # Tamper 1 byte inside v58-wave8/cam_report.md -> MUST be caught by verify_signed=True
+        md8 = tdir / "v58-wave8" / "cam_report.md"
+        md8.write_bytes(md8.read_bytes() + b"!")
+        errs_tamper: List[str] = []
+        disc_bad = discover_camera_trend_inputs(tdir, verify_signed=True, dedup_same_wave=True, audit_errors=errs_tamper)
+        tr_tamper = build_camera_trend(disc_bad, extra_regressions=errs_tamper)
+        tamper_dir_caught = (
+            (not tr_tamper["overall_pass"])
+            and any("SIGNED_INPUT_TAMPERED" in r for r in tr_tamper["regressions"])
+        )
+
     trend_suites: Dict[str, Any] = {}
     all_ok = True
     total_passed = 0
     total_failed = 0
-    for sname, tobj in (("trend-v58w6-to-v58w8-silicon", tr_silicon), ("trend-post-capture-neon-progression", tr_active)):
+    for sname, tobj in (
+        ("trend-v58w6-to-v58w8-silicon", tr_silicon),
+        ("trend-post-capture-neon-progression", tr_active),
+        ("trend-dir-dedup-signed-priority", tr_dedup),
+    ):
         trend_suites[sname] = {
             "verdict": tobj["verdict"],
             "wave_count": tobj["wave_count"],
@@ -3136,7 +3309,7 @@ def run_offline_trend_suite() -> Dict[str, Any]:
         if not tobj["overall_pass"]:
             all_ok = False
 
-    # 5 Negative trend tamper guards (ALL MUST BE CAUGHT!)
+    # 6 Negative trend tamper guards (ALL MUST BE CAUGHT!)
     fp_d, fs_d, fps_d, fc_d, fl_d, _ = _make_fixture("fault-dcam")
     r_hw_err = verify_camera_live(fp_d, fs_d, fps_d, fc_d, fl_d)
     fp_c, fs_c, fps_c, fc_c, fl_c, _ = _make_fixture("fault-crash")
@@ -3161,6 +3334,12 @@ def run_offline_trend_suite() -> Dict[str, Any]:
         else:
             total_failed += 1
             all_ok = False
+    neg_guards["tamper_trend_dir_signed_input"] = "CAUGHT" if tamper_dir_caught else "MISSED"
+    if tamper_dir_caught:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
 
     return {
         "schema": TREND_SCHEMA,
@@ -3191,7 +3370,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--compare", nargs=2, type=pathlib.Path, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave diff between two verify_cam_live JSON reports (nx789j.cam.diff.v1; exits 2 on regression)")
     ap.add_argument("--trend", nargs="+", metavar="[LABEL=]WAVE_JSON_OR_BUNDLE", help="Read-only multi-wave evolution trend across >=2 verify_cam_live JSON reports or signed camera bundle dirs (nx789j.cam.trend.v1; exits 2 on regression)")
-    ap.add_argument("--trend-dir", type=pathlib.Path, help="Recursively auto-discover >=2 verify_cam_live JSON reports or signed camera bundle dirs in natural wave order (nx789j.cam.trend.v1; exits 2 on regression)")
+    ap.add_argument("--trend-dir", type=pathlib.Path, help="Recursively auto-discover >=2 verify_cam_live JSON reports or signed camera bundle dirs in natural wave order (same-wave dedup prefers signed bundles; nx789j.cam.trend.v1; exits 2 on regression)")
+    ap.add_argument("--verify-signed-inputs", action="store_true", help="With --trend / --trend-dir, enforce 7-check verify_cam_bundle() anti-tamper integrity on every signed camera bundle input (exits 2 on any tamper)")
     ap.add_argument("--csv-out", type=pathlib.Path, help="Write pure-LF RFC-4180 CSV ledger (for --trend or --offline-fixture trend-all)")
     ap.add_argument("--offline-fixture", choices=ALL_FIXTURES, help="Run deterministic offline CI fixture suite")
     ap.add_argument("--stdin", action="store_true", help="Read combined camera telemetry stream from stdin")
@@ -3246,13 +3426,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = compare_camera_reports(b_obj, c_obj)
     elif args.trend or args.trend_dir:
         t_entries: List[Tuple[str, Dict[str, Any]]] = []
+        t_audit_errs: List[str] = []
         if args.trend_dir:
-            t_entries.extend(discover_camera_trend_inputs(args.trend_dir))
+            t_entries.extend(
+                discover_camera_trend_inputs(
+                    args.trend_dir,
+                    verify_signed=args.verify_signed_inputs,
+                    dedup_same_wave=True,
+                    audit_errors=t_audit_errs,
+                )
+            )
         if args.trend:
             for spec in args.trend:
                 lbl, fp = _parse_trend_labeled_path(spec)
-                t_entries.append((lbl, _load_camera_trend_input_path(fp)))
-        res = build_camera_trend(t_entries)
+                t_entries.append((lbl, _load_camera_trend_input_path(fp, verify_signed=args.verify_signed_inputs, audit_errors=t_audit_errs)))
+        res = build_camera_trend(t_entries, extra_regressions=t_audit_errs)
     elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
     elif args.serial_log:

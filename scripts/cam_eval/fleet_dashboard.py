@@ -2558,19 +2558,79 @@ def _parse_labeled_path(spec: str) -> Tuple[str, pathlib.Path]:
     return lbl, p
 
 
-def _load_fleet_snapshot_path(fp: pathlib.Path) -> Dict[str, Any]:
+def _canonical_fleet_wave_key(label: str) -> str:
+    """Canonical same-wave dedup key (`v58-wave34_bundle` and `v58-wave34` map to `v58-wave34`)."""
+    return re.sub(r"[_-]bundle$", "", str(label).strip(), flags=re.IGNORECASE).lower()
+
+
+def _is_signed_morning_bundle_dir(bdir: pathlib.Path) -> bool:
+    if not bdir.is_dir():
+        return False
+    mp = bdir / "bundle_manifest.json"
+    if mp.is_file():
+        try:
+            obj = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(obj, dict) and obj.get("schema") == FLEET_BUNDLE_SCHEMA:
+                return True
+        except Exception:
+            return True
+    return (bdir / "SHA256SUMS.txt").is_file() and (bdir / "fleet_summary.json").is_file()
+
+
+def _load_fleet_snapshot_path(
+    fp: pathlib.Path,
+    verify_signed: bool = False,
+    audit_errors: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """Load a `nx789j.fleet.dashboard.v1` JSON from a file or signed morning bundle directory."""
+    bdir = fp if fp.is_dir() else fp.parent
+    if verify_signed and _is_signed_morning_bundle_dir(bdir):
+        bv = verify_morning_bundle(bdir, require_pass=False)
+        if not bv["overall_pass"] and audit_errors is not None:
+            top = bv["failures"][0] if bv["failures"] else "morning_bundle_verify_failed"
+            audit_errors.append(f"SIGNED_INPUT_TAMPERED:{bdir.name}({top})")
     target = (fp / "fleet_summary.json") if fp.is_dir() else fp
     return json.loads(target.read_text(encoding="utf-8"))
 
 
-def discover_fleet_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
-    """Recursively scan `trend_dir` for `nx789j.fleet.dashboard.v1` JSON snapshots in wave order."""
-    found: List[Tuple[str, str, Dict[str, Any]]] = []
+def discover_fleet_snapshots(
+    trend_dir: pathlib.Path,
+    verify_signed: bool = False,
+    dedup_same_wave: bool = True,
+    audit_errors: Optional[List[str]] = None,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively scan `trend_dir` for `nx789j.fleet.dashboard.v1` snapshots in natural wave order.
+
+    When `dedup_same_wave=True` (default), same-wave duplicates across signed morning bundles,
+    loose flat JSON snapshots, and nested `<bundle>/history/*.json` copies are deduplicated with
+    strict priority `signed morning bundle (2) > loose flat JSON (1) > nested history copy (0)`.
+    When `verify_signed=True`, EVERY signed morning bundle under `trend_dir` is audited via 7-check
+    `verify_morning_bundle()` and any tamper is recorded to `audit_errors` (fail-closed, never fallback).
+    """
     if not trend_dir.exists():
         return []
+    root_res = trend_dir.resolve()
+
+    if verify_signed and audit_errors is not None:
+        seen_bdirs: set = set()
+        for marker in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            for mf in sorted(trend_dir.rglob(marker)):
+                if not mf.is_file() or mf.is_symlink():
+                    continue
+                bdir = mf.parent.resolve()
+                if bdir in seen_bdirs or not _is_signed_morning_bundle_dir(bdir):
+                    continue
+                seen_bdirs.add(bdir)
+                bv = verify_morning_bundle(bdir, require_pass=False)
+                if not bv["overall_pass"]:
+                    rel_b = bdir.relative_to(root_res).as_posix() if bdir != root_res else "."
+                    top = bv["failures"][0] if bv["failures"] else "morning_bundle_verify_failed"
+                    audit_errors.append(f"SIGNED_INPUT_TAMPERED:{rel_b}({top})")
+
+    raw_items: List[Tuple[str, str, int, str, Dict[str, Any]]] = []
+    skip_names = {"bundle_manifest.json", "fleet_trend.json", "fleet_diff.json"}
     for fp in sorted(trend_dir.rglob("*.json")):
-        if not fp.is_file() or fp.name.endswith("_SEALED_KEY.json"):
+        if not fp.is_file() or fp.is_symlink() or fp.name.lower() in skip_names or fp.name.endswith("_SEALED_KEY.json"):
             continue
         try:
             obj = json.loads(fp.read_text(encoding="utf-8"))
@@ -2584,17 +2644,41 @@ def discover_fleet_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[st
         )
         if not is_fleet:
             continue
+        is_signed_primary = (
+            fp.name.lower() == "fleet_summary.json"
+            and _is_signed_morning_bundle_dir(fp.parent)
+        )
+        is_nested_history = (
+            fp.parent.name.lower() == "history"
+            and _is_signed_morning_bundle_dir(fp.parent.parent)
+        )
+        prio = 2 if is_signed_primary else (0 if is_nested_history else 1)
         raw_lbl = str(obj.get("wave_name") or "").strip()
         if not raw_lbl:
             raw_lbl = fp.parent.name if fp.name.lower() in ("fleet_summary.json", "fleet.json", "fleet_dashboard.json") else fp.stem
-        found.append((raw_lbl, fp.as_posix(), obj))
-    found.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
-    return [(lbl, obj) for lbl, _, obj in found]
+        canon = _canonical_fleet_wave_key(raw_lbl)
+        clean_lbl = re.sub(r"[_-]bundle$", "", raw_lbl.strip(), flags=re.IGNORECASE) if is_signed_primary else raw_lbl.strip()
+        raw_items.append((canon, clean_lbl or raw_lbl, prio, fp.as_posix(), obj))
+
+    if dedup_same_wave:
+        best_by_key: Dict[str, Tuple[str, int, str, Dict[str, Any]]] = {}
+        for canon, lbl, prio, posix, obj in raw_items:
+            cur = best_by_key.get(canon)
+            if cur is None or (prio, posix) > (cur[1], cur[2]):
+                disp_lbl = cur[0] if (cur is not None and len(cur[0]) < len(lbl)) else lbl
+                best_by_key[canon] = (disp_lbl, prio, posix, obj)
+        selected = [(lbl, posix, obj) for lbl, _, posix, obj in best_by_key.values()]
+    else:
+        selected = [(lbl, posix, obj) for _, lbl, _, posix, obj in raw_items]
+
+    selected.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
+    return [(lbl, obj) for lbl, _, obj in selected]
 
 
 def build_fleet_trend_ledger(
     entries: Sequence[Tuple[str, Dict[str, Any]]],
     max_parity_drop: float = 0.25,
+    input_integrity_errors: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Assemble chronological multi-wave fleet evolution ledger across `v58-wave1..waveN`."""
     st_rank = {"PASS": 2, "WARN": 1, "FAIL": 0}
@@ -2782,11 +2866,13 @@ def build_fleet_trend_ledger(
     net_bundle_audits = (latest["bundle_audits_pass"] - first["bundle_audits_pass"]) if (latest and first) else 0
     net_trends = (latest["trends_pass"] - first["trends_pass"]) if (latest and first) else 0
     net_parity = round(prev_par - first_par, 2) if (prev_par is not None and first_par is not None) else None
+    integrity_errs = [str(x) for x in (input_integrity_errors or []) if str(x).strip()]
     overall_pass = bool(
         latest is not None
         and latest["verdict"] == "PASS"
         and latest["safety_invariants_ok"]
         and latest["trend_status"] not in ("REGRESSED", "BREACH", "FAIL")
+        and len(integrity_errs) == 0
     )
 
     return {
@@ -2794,6 +2880,7 @@ def build_fleet_trend_ledger(
         "readonly": True,
         "verdict": "PASS" if overall_pass else "REGRESSED",
         "overall_pass": overall_pass,
+        "input_integrity_errors": integrity_errs,
         "total_waves": len(rows),
         "latest_wave": latest["wave"] if latest else None,
         "latest_verdict": latest["verdict"] if latest else None,
@@ -2898,6 +2985,10 @@ def render_fleet_trend_markdown(
         )
     if not ledger.get("rows"):
         lines.append("| (none) | - | 0/0 | 0/0 | - | - | - | - | 0/0 | - | - | - | - |")
+    if ledger.get("input_integrity_errors"):
+        lines.extend(["", "## Signed Input Integrity Violations"])
+        for err in ledger["input_integrity_errors"]:
+            lines.append(f"- `{err}`")
     return "\n".join(lines) + "\n"
 
 
@@ -3216,6 +3307,11 @@ def render_fleet_trend_html(
             f"<div class=\"kpi-sub\">Bundles net: {int(ledger.get('net_bundle_audits_delta') or 0):+d}{tr_sub_seg}</div></div>"
         )
 
+    integ_card = ""
+    if ledger.get("input_integrity_errors"):
+        integ_items = "".join(f"<li><code>{esc(e)}</code></li>" for e in ledger["input_integrity_errors"])
+        integ_card = f"<section class=\"card\"><h2>Signed Input Integrity Violations</h2><ul>{integ_items}</ul></section>\n"
+
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
         f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
@@ -3229,7 +3325,8 @@ def render_fleet_trend_html(
         f"<div class=\"kpi\"><div class=\"kpi-lbl\">Best Camera ObjParity</div><div class=\"kpi-val\">{esc(par_kpi)}</div><div class=\"kpi-sub\">{esc(par_sub)}</div></div>"
         + ba_kpi_card
         + "</div>\n"
-        f"<section class=\"card\"><h2>Assertions &amp; Passing Subsystems Timeline</h2>{svg_main}</section>\n"
+        + integ_card
+        + f"<section class=\"card\"><h2>Assertions &amp; Passing Subsystems Timeline</h2>{svg_main}</section>\n"
         + db_card
         + cam_card
         + "<section class=\"card\"><h2>Wave-by-Wave Fleet Ledger</h2><div class=\"tbl-wrap\"><table>"
@@ -4373,7 +4470,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--fleet-trend-dir",
         type=pathlib.Path,
         default=None,
-        help="Scan a directory chronologically for nx789j.fleet.dashboard.v1 JSON snapshots to build a --fleet-trend ledger",
+        help="Scan a directory chronologically for nx789j.fleet.dashboard.v1 snapshots & signed morning bundles (same-wave dedup prefers signed bundles)",
+    )
+    ap.add_argument(
+        "--verify-signed-inputs",
+        action="store_true",
+        help="With --fleet-trend / --fleet-trend-dir, enforce 7-check verify_morning_bundle() anti-tamper integrity on every signed morning bundle input (exits 2 on tamper)",
     )
     ap.add_argument("--csv-out", type=pathlib.Path, help="Write RFC-4180 pure-LF CSV ledger (for --fleet-trend / --fleet-trend-dir)")
     ap.add_argument(
@@ -4475,14 +4577,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.fleet_trend or args.fleet_trend_dir:
         t_entries: List[Tuple[str, Dict[str, Any]]] = []
+        t_audit_errs: List[str] = []
         if args.fleet_trend_dir:
-            t_entries.extend(discover_fleet_snapshots(args.fleet_trend_dir))
+            t_entries.extend(
+                discover_fleet_snapshots(
+                    args.fleet_trend_dir,
+                    verify_signed=args.verify_signed_inputs,
+                    dedup_same_wave=True,
+                    audit_errors=t_audit_errs,
+                )
+            )
         for spec in (args.fleet_trend or []):
             lbl, fp = _parse_labeled_path(spec)
-            t_entries.append((lbl, _load_fleet_snapshot_path(fp)))
+            t_entries.append((lbl, _load_fleet_snapshot_path(fp, verify_signed=args.verify_signed_inputs, audit_errors=t_audit_errs)))
         if not t_entries:
             ap.error("No nx789j.fleet.dashboard.v1 snapshots found for --fleet-trend / --fleet-trend-dir")
-        ledger = build_fleet_trend_ledger(t_entries, max_parity_drop=args.max_parity_drop)
+        ledger = build_fleet_trend_ledger(
+            t_entries,
+            max_parity_drop=args.max_parity_drop,
+            input_integrity_errors=t_audit_errs,
+        )
         tr_title = args.title if args.title != "NX789J Overnight Master Fleet Dashboard" else "NX789J Multi-Wave Fleet Evolution Dashboard"
         md = render_fleet_trend_markdown(ledger, title=tr_title)
         print(md)
@@ -4508,7 +4622,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"(waves={tb_man['total_waves']}, latest={tb_man['wave_name']}, verdict={tb_man['verdict']}, "
                 f"artifacts={tb_man['artifact_count']}, verify={tb_man.get('self_verify_summary', '-')})"
             )
-        if args.fail_on_regression and (not ledger["overall_pass"] or not tb_ok):
+        if t_audit_errs or (args.fail_on_regression and (not ledger["overall_pass"] or not tb_ok)):
             return 2
         return 0
 
