@@ -1614,6 +1614,349 @@ static void test_wave20_cc_ui_state_machine_fuzz(void) {
     for (unsigned i = 0u; i < 5u; i++) assert(health_hits[i] >= 200u);
 }
 
+static void emit_soak24h_frame(
+    int duty, int want, int manual, int auto_mode, int ad_capped,
+    uint32_t rpm, int batt_dc, int soc_dc, int batt_soc,
+    bool chgr, bool low_batt_cap, const struct fan_stall_fsm_w7 *st,
+    const struct fan_wear_w8 *wr, const struct fan_thrash_w8 *th,
+    uint32_t starts, uint32_t stops)
+{
+    char raw[384];
+    char jbuf[1024];
+    rw_fan_telemetry_t t;
+    (void)snprintf(raw, sizeof(raw),
+        "ready=1 broken=0 duty=%d want=%d target=%d auto=%d auto_duty=%d running=%d "
+        "dark_pause=0 rpm=%u starts=%u stops=%u batt_dc=%d soc_dc=%d err=0 ramp=%d "
+        "chgr=%d stall=%d kicks=%u recov=%u degraded=%d spin_min=%u thrash=%u lowbatt=%d batt_soc=%d",
+        duty, want, manual, auto_mode, (auto_mode > 0 ? ad_capped : 0), duty > 0 ? 1 : 0,
+        rpm, starts, stops, batt_dc, soc_dc, (duty != want && duty > 0) ? 1 : 0,
+        chgr ? 1 : 0, st->stalled ? 1 : 0, st->total_kicks, st->total_recov,
+        wr->degraded ? 1 : 0, fan_wear_spin_minutes_w8(wr), th->suppressed,
+        low_batt_cap ? 1 : 0, batt_soc);
+    assert(rw_fan_parse_stats(raw, &t) && t.valid);
+    rw_fan_format_json_report(&t, jbuf, sizeof(jbuf));
+    printf("%s", jbuf);
+}
+
+static void test_wave22_24h_long_soak_stress(void) {
+    /*
+     * 24-hour (86,400 s = 172,800 ticks @ 500 ms) continuous diurnal ASan+UBSan long-soak
+     * coupling thermal fatigue, fast-charge, low-batt hysteresis + overheat bypass,
+     * intake-dust degradation + cleaning recovery, transient & hard 0-RPM stall fail-closed
+     * + OFF reset, toggle-thrash storms, and exact RAM-only uint64 nanosecond spin accounting.
+     */
+    const unsigned TOTAL_TICKS = 172800u; /* exact 24 hours @ 500 ms */
+    int ema_batt = 290;
+    int ema_soc = 330;
+    bool batt_act = false;
+    bool soc_act = false;
+    bool low_batt_cap = false;
+    struct fan_stall_fsm_w7 st;
+    struct fan_wear_w8 wr;
+    struct fan_thrash_w8 th;
+    memset(&st, 0, sizeof(st));
+    memset(&wr, 0, sizeof(wr));
+    memset(&th, 0, sizeof(th));
+
+    int active_duty = 0;
+    uint32_t starts = 0u;
+    uint32_t stops = 0u;
+    uint64_t active_ms_oracle = 0ULL;
+    uint64_t sim_ms = 1000ULL;
+
+    uint32_t prev_kicks = 0u;
+    uint32_t prev_recov = 0u;
+    uint32_t prev_spin_sec = 0u;
+    uint32_t prev_spin_min = 0u;
+    uint32_t prev_sup = 0u;
+
+    bool saw_lowbatt_cap = false;
+    bool saw_overheat_bypass = false;
+    bool saw_degraded_trip = false;
+    bool saw_degraded_clear = false;
+    bool saw_transient_stall_recov = false;
+    bool saw_hard_stall_latch = false;
+    bool saw_hard_stall_off_reset = false;
+    bool transient_jam_active = false;
+    bool transient_jam_done = false;
+    bool hard_jam_active = false;
+    bool hard_jam_done = false;
+    unsigned emitted_frames = 0u;
+
+    /* Exact milestone tick indices (12 snapshots across the 24h day) */
+    const unsigned snap_ticks[12] = {
+        7200u,   /* H01.0: night dark standby */
+        50400u,  /* H07.0: morning fast-charge Quiet Auto */
+        72000u,  /* H10.0: heavy gaming Perf Auto */
+        86400u,  /* H12.0: midday pocket + thrash-guarded */
+        97200u,  /* H13.5: low-battery 14% cap active */
+        102600u, /* H14.25: 88.5C overheat emergency bypass */
+        111600u, /* H15.5: intake dust low-RPM degradation */
+        120960u, /* H16.8: duct cleaned & recovered */
+        132480u, /* H18.4: hard stall fail-closed latched */
+        134640u, /* H18.7: explicit OFF reset clears stall latch */
+        151200u, /* H21.0: evening manual Max 100% */
+        169200u, /* H23.5: night dark standby return */
+    };
+
+    printf("SOAK24H_E2E_BEGIN\n");
+    for (unsigned tick = 0u; tick < TOTAL_TICKS; tick++) {
+        sim_ms += 500ULL;
+        unsigned sec = tick / 2u;
+
+        bool panel_off = false;
+        bool chgr = false;
+        int auto_mode = 0;
+        int manual = 0;
+        int raw_soc = 330;
+        int raw_batt = 290;
+        int batt_soc = 80;
+        int phys_fault = 0; /* 0=healthy, 1=0-RPM jam, 2=dusty low-RPM */
+
+        if (sec < 21600u) {
+            /* Phase 1 (H00..H06): Overnight dark standby -> 0 starts, 0 spin_min, 10s cadence */
+            panel_off = true;
+            auto_mode = 0;
+            manual = 0;
+            raw_soc = 330;
+            raw_batt = 290;
+            batt_soc = 88;
+        } else if (sec < 28800u) {
+            /* Phase 2 (H06..H08): Morning fast-charge + Quiet Auto */
+            chgr = true;
+            auto_mode = 1;
+            raw_soc = 560 + (int)((sec % 300u) / 5u);
+            raw_batt = 405 + (int)((sec % 200u) / 10u);
+            batt_soc = 40 + (int)(((sec - 21600u) * 55u) / 7200u);
+        } else if (sec < 39600u) {
+            /* Phase 3 (H08..H11): Heavy gaming Perf Auto + thermal oscillation */
+            auto_mode = 2;
+            raw_soc = 670 + (int)((sec % 600u) / 4u); /* 67.0..82.0 C */
+            raw_batt = 395 + (int)((sec % 400u) / 10u);
+            batt_soc = 85 - (int)(((sec - 28800u) * 45u) / 10800u);
+        } else if (sec < 46800u) {
+            /* Phase 4 (H11..H13): Midday pocket idle + periodic rapid toggle-thrash bursts */
+            unsigned sub = sec % 240u;
+            if (sub < 30u) {
+                auto_mode = 0; manual = 0;
+            } else if (sub < 120u) {
+                auto_mode = 2; manual = 0;
+            } else {
+                auto_mode = 0; manual = 0;
+            }
+            raw_soc = 640;
+            raw_batt = 385;
+            batt_soc = 40;
+        } else if (sec < 54000u) {
+            /* Phase 5 (H13..H15): Low-battery 14%..19% unplugged hysteresis + 10min 88.5C overheat bypass */
+            auto_mode = 2;
+            if (sec >= 51000u && sec < 51600u) {
+                raw_soc = 885;
+                raw_batt = 445;
+                batt_soc = 15;
+            } else if (sec < 50400u) {
+                raw_soc = 790;
+                raw_batt = 410;
+                batt_soc = (sec < 49200u) ? 14 : 17; /* trips cap at 14%, stays latched at 17% */
+            } else {
+                raw_soc = 780;
+                raw_batt = 405;
+                batt_soc = (sec < 52800u) ? 16 : 19; /* releases cap cleanly at 19% */
+            }
+        } else if (sec < 61200u) {
+            /* Phase 6 (H15..H17): Intake dust low-RPM degradation -> duct cleaned recovery */
+            manual = 80;
+            raw_soc = 680;
+            raw_batt = 390;
+            batt_soc = 55;
+            phys_fault = (sec < 57600u) ? 2 : 0;
+        } else if (sec < 68400u) {
+            /* Phase 7 (H17..H19): Transient lint jam (recovers on kick) + hard jam (fail-closed -> OFF reset) */
+            raw_soc = 660;
+            raw_batt = 385;
+            batt_soc = 52;
+            if (sec >= 66600u && sec < 67200u) {
+                auto_mode = 0; manual = 0; /* explicit user OFF reset window */
+            } else {
+                manual = 75;
+            }
+            if (sec >= 62000u && !transient_jam_done) {
+                transient_jam_active = true;
+            }
+            if (sec >= 65400u && !hard_jam_done) {
+                hard_jam_active = true;
+            }
+            if (transient_jam_active || hard_jam_active) {
+                phys_fault = 1;
+            }
+        } else if (sec < 79200u) {
+            /* Phase 8 (H19..H22): Evening mixed manual presets (Low -> Mid -> Max -> Quiet Auto) */
+            batt_soc = 65;
+            raw_soc = 650;
+            raw_batt = 380;
+            if (sec < 71100u) {
+                manual = 45;
+            } else if (sec < 73800u) {
+                manual = 75;
+            } else if (sec < 76500u) {
+                manual = 100;
+            } else {
+                auto_mode = 1; manual = 0; raw_soc = 560;
+            }
+        } else {
+            /* Phase 9 (H22..H24): Night cooldown & dark standby return */
+            panel_off = (sec >= 79800u);
+            auto_mode = 0;
+            manual = 0;
+            raw_soc = 350;
+            raw_batt = 300;
+            batt_soc = 70;
+        }
+
+        if (auto_mode == 0 && manual == 0 && st.stalled) {
+            fan_stall_reset_w7(&st, true);
+            assert(!st.stalled);
+            saw_hard_stall_off_reset = true;
+            hard_jam_active = false;
+            hard_jam_done = true;
+        }
+
+        /* Stage 1: EMA + dual-sensor adaptive thermal curve */
+        ema_soc = fan_temp_ema_step_w6(ema_soc, raw_soc, -200, 1300, 860);
+        ema_batt = fan_temp_ema_step_w6(ema_batt, raw_batt, -200, 900, 440);
+        bool urgent = (ema_soc >= 860) || (ema_batt >= 440);
+        int batt_health = (ema_batt >= 450) ? 2 : 1;
+
+        int ad = (auto_mode > 0)
+            ? fan_adaptive_thermal_duty_w6(auto_mode, ema_batt, ema_soc, chgr, batt_health, &batt_act, &soc_act)
+            : 0;
+        assert(ad >= 0 && ad <= 100);
+
+        /* Stage 2: Low-battery cap + overheat emergency bypass */
+        int ad_capped = (auto_mode > 0)
+            ? fan_low_batt_cap_w9(ad, batt_soc, chgr, urgent, &low_batt_cap)
+            : 0;
+        assert(ad_capped >= 0 && ad_capped <= 100);
+        if (auto_mode > 0 && low_batt_cap) {
+            if (urgent) {
+                assert(ad_capped == ad);
+                if (ad > 65) saw_overheat_bypass = true;
+            } else {
+                assert(ad_capped <= 65);
+                if (ad > 65) saw_lowbatt_cap = true;
+            }
+        }
+
+        /* Stage 3: Effective target + stall fail-closed + toggle-thrash holdoff */
+        int want = fan_effective_duty_v54(manual, auto_mode, ad_capped);
+        if (st.stalled) {
+            want = 0;
+            assert(active_duty == 0);
+        }
+        if (active_duty == 0 && want > 0) {
+            uint32_t hold = fan_thrash_check_start_w8(&th, sim_ms, urgent);
+            assert(hold <= 3000u);
+            if (hold > 0u) want = 0;
+        }
+
+        /* Stage 4: Mode-aware acoustic ramp + strict per-tick slew bounds */
+        bool imm_off = (manual == 0 && auto_mode == 0) || st.stalled;
+        int next_duty = fan_acoustic_ramp_step_w11(active_duty, want, auto_mode, manual, imm_off, urgent);
+        assert(next_duty >= 0 && next_duty <= 100);
+        if (active_duty > 0 && next_duty > 0) {
+            int max_up = urgent ? 20 : (manual > 0 ? 10 : (auto_mode == 1 ? 5 : 12));
+            int max_dn = manual > 0 ? 8 : (auto_mode == 1 ? 4 : 6);
+            if (next_duty > active_duty) assert((next_duty - active_duty) <= max_up);
+            if (next_duty < active_duty) assert((active_duty - next_duty) <= max_dn);
+        }
+        if (active_duty == 0 && next_duty > 0) {
+            starts++;
+            fan_thrash_record_start_w8(&th, sim_ms);
+        } else if (active_duty > 0 && next_duty == 0) {
+            stops++;
+            fan_thrash_on_stop_w8(&th, sim_ms);
+            /* In Phase 4 midday pocket thrash window, probe rapid 200ms double-tap -> MUST be suppressed! */
+            if (sec >= 39600u && sec < 46800u && !urgent) {
+                uint32_t h_rapid = fan_thrash_check_start_w8(&th, sim_ms + 200ULL, false);
+                assert(h_rapid > 0u && h_rapid <= 3000u);
+            }
+        }
+        active_duty = next_duty;
+
+        uint32_t wait_ms = fan_loop_wait_ms_w6(panel_off, active_duty > 0, active_duty != want,
+            auto_mode, manual, ema_batt, ema_soc, chgr);
+        assert(wait_ms >= 500u && wait_ms <= 10000u);
+        if (sec < 21600u) {
+            assert(active_duty == 0 && starts == 0u && wr.spin_sec == 0u && wait_ms == 10000u);
+        }
+
+        /* Stage 5 & 6: Wear accumulation + tach sampling every 10 ticks (5 s) */
+        uint32_t sim_rpm = 0u;
+        if (active_duty > 0) {
+            active_ms_oracle += 500ULL;
+            fan_wear_accum_spin_ns_w8(&wr, 500ULL * 1000000ULL);
+            sim_rpm = (phys_fault == 1) ? 0u
+                : (phys_fault == 2 ? (uint32_t)(active_duty * 72) : (uint32_t)(active_duty * 215));
+            if ((tick % 10u) == 0u) {
+                enum fan_stall_action_w7 act = fan_stall_on_tach_w7(&st, active_duty, sim_rpm);
+                if (act == FAN_STALL_ACT_KICK_RETRY && transient_jam_active) {
+                    /* First kick clears transient lint obstruction cleanly */
+                    transient_jam_active = false;
+                    transient_jam_done = true;
+                }
+                if (act == FAN_STALL_ACT_FAIL_CLOSED) {
+                    assert(st.stalled && hard_jam_active);
+                    active_duty = 0;
+                    stops++;
+                    fan_thrash_on_stop_w8(&th, sim_ms);
+                    saw_hard_stall_latch = true;
+                } else {
+                    if (st.total_recov > prev_recov) saw_transient_stall_recov = true;
+                    bool prev_deg = wr.degraded;
+                    (void)fan_wear_on_tach_w8(&wr, active_duty, sim_rpm, active_duty != want,
+                        act == FAN_STALL_ACT_KICK_RETRY);
+                    if (!prev_deg && wr.degraded) saw_degraded_trip = true;
+                    if (prev_deg && !wr.degraded) saw_degraded_clear = true;
+                }
+            }
+        }
+
+        /* Strict monotonic counter invariants across every single tick of the 24-hour day */
+        assert(st.total_kicks >= prev_kicks);
+        assert(st.total_recov >= prev_recov);
+        assert(wr.spin_sec >= prev_spin_sec);
+        assert(fan_wear_spin_minutes_w8(&wr) >= prev_spin_min);
+        assert(th.suppressed >= prev_sup);
+        if (st.stalled) assert(active_duty == 0);
+        prev_kicks = st.total_kicks;
+        prev_recov = st.total_recov;
+        prev_spin_sec = wr.spin_sec;
+        prev_spin_min = fan_wear_spin_minutes_w8(&wr);
+        prev_sup = th.suppressed;
+
+        if (emitted_frames < 12u && tick == snap_ticks[emitted_frames]) {
+            uint32_t snap_rpm = (active_duty > 0) ? sim_rpm : 0u;
+            emit_soak24h_frame(active_duty, want, manual, auto_mode, ad_capped,
+                snap_rpm, ema_batt, ema_soc, batt_soc, chgr, low_batt_cap,
+                &st, &wr, &th, starts, stops);
+            emitted_frames++;
+        }
+    }
+    printf("SOAK24H_E2E_END\n");
+
+    /* Final 24-hour accuracy & coverage assertions */
+    assert(emitted_frames == 12u);
+    assert(saw_lowbatt_cap && saw_overheat_bypass);
+    assert(saw_degraded_trip && saw_degraded_clear && !wr.degraded);
+    assert(saw_transient_stall_recov && saw_hard_stall_latch && saw_hard_stall_off_reset && !st.stalled);
+    assert(th.suppressed >= 20u);
+    assert(active_duty == 0 && starts == stops && starts >= 25u);
+    uint32_t expected_spin_min = (uint32_t)(active_ms_oracle / 60000ULL);
+    uint32_t actual_spin_min = fan_wear_spin_minutes_w8(&wr);
+    assert(actual_spin_min >= 700u);
+    assert(actual_spin_min >= expected_spin_min - 1u && actual_spin_min <= expected_spin_min + 1u);
+}
+
 int main(void) {
     test_v54_kernel_policy();
     test_wave6_ema_and_adaptive_curve();
@@ -1626,6 +1969,7 @@ int main(void) {
     test_wave12_combined_alarms_multisize_and_lifecycle();
     test_wave17_six_state_coupled_fuzz();
     test_wave20_cc_ui_state_machine_fuzz();
+    test_wave22_24h_long_soak_stress();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -1637,7 +1981,7 @@ int main(void) {
 """
 
 
-def run_host_c_tests() -> tuple[list[tuple[str, str]], str]:
+def run_host_c_tests() -> tuple[list[tuple[str, str]], str, str]:
     cc = find_host_cc()
     fan_src = FAN_C.read_text(encoding="utf-8")
     kernel_helpers = extract_between(
@@ -1704,11 +2048,22 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str]:
                 series_lines.append(line)
         assert len(series_lines) == 12, f"Expected 12 C->Python NDJSON series lines, got {len(series_lines)}"
         series_ndjson = "\n".join(series_lines) + "\n"
-    print("[PASS] Host ASan+UBSan C tests (Wave-6..12 + 120k fuzz + combined alarms/multi-size + RFC 8259 JSON + gate)")
-    return e2e_blocks, series_ndjson
+        soak24h_lines: list[str] = []
+        in_soak = False
+        for line in run_res.stdout.splitlines():
+            if line == "SOAK24H_E2E_BEGIN":
+                in_soak = True
+            elif line == "SOAK24H_E2E_END":
+                in_soak = False
+            elif in_soak:
+                soak24h_lines.append(line)
+        assert len(soak24h_lines) == 12, f"Expected 12 C->Python 24h long-soak NDJSON lines, got {len(soak24h_lines)}"
+        soak24h_ndjson = "\n".join(soak24h_lines) + "\n"
+    print("[PASS] Host ASan+UBSan C tests (Wave-6..22 + 360k+ fuzz/24h long-soak + combined alarms/multi-size + RFC 8259 JSON + gate)")
+    return e2e_blocks, series_ndjson, soak24h_ndjson
 
 
-def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str) -> None:
+def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str, soak24h_ndjson: str) -> None:
     assert VERIFY_LIVE_PY.is_file(), f"Missing {VERIFY_LIVE_PY}"
     py_compile.compile(str(VERIFY_LIVE_PY), doraise=True)
 
@@ -2875,6 +3230,52 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         )
         assert r_vb_conf.returncode == 2 and json.loads(r_vb_conf.stdout)["verdict"] == "FAIL"
 
+        # Wave-22: single-command offline signed-bundle anti-tamper CI suite (`--offline-fixture bundle-all`)
+        ball_html = tdp / "bundle_all.html"
+        ball_md = tdp / "bundle_all.md"
+        r_ball = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "bundle-all",
+                "--report-html", str(ball_html),
+                "--report-md", str(ball_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ball.returncode == 0, f"--offline-fixture bundle-all failed:\n{r_ball.stdout}\n{r_ball.stderr}"
+        vball = json.loads(r_ball.stdout)
+        assert vball["schema"] == "nx789j.fan.bundle_verify.v1" and vball["verdict"] == "PASS" and vball["readonly"] is True
+        assert vball["checks_passed"] == 41 and vball["checks_failed"] == 0
+        assert len(vball["bundles"]) == 5 and all(b["verdict"] == "PASS" for b in vball["bundles"].values())
+        assert len(vball["negative_guards"]) == 6 and all(g == "CAUGHT" for g in vball["negative_guards"].values())
+        bah_b = ball_html.read_bytes()
+        bam_b = ball_md.read_bytes()
+        assert b"\r" not in bah_b and b"\r" not in bam_b
+        bah = bah_b.decode("utf-8")
+        assert "Signed Bundle Audits" in bah and "Negative Tamper Guards" in bah
+        assert "<script" not in bah.lower() and "http://" not in bah and "https://" not in bah
+        assert "## Signed Bundle Audits" in bam_b.decode("utf-8")
+
+        # Wave-22: C-generated 24-hour (172,800-tick) diurnal long-soak milestone NDJSON -> verify_series + signed bundle round-trip
+        b_soak = tdp / "bundle_soak24h"
+        r_soak = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--series-stdin", "--sample-interval-ms", "10000",
+                "--export-bundle", str(b_soak),
+            ],
+            input=soak24h_ndjson, capture_output=True, text=True,
+        )
+        assert r_soak.returncode == 0, f"24h long-soak E2E series failed:\n{r_soak.stdout}\n{r_soak.stderr}"
+        vsoak = json.loads(r_soak.stdout)
+        assert vsoak["schema"] == "nx789j.fan.series.v1" and vsoak["verdict"] == "PASS"
+        assert vsoak["sample_count"] == 12 and vsoak["summary"]["final_spin_min"] >= 700
+        r_soak_aud = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_soak), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert r_soak_aud.returncode == 0 and json.loads(r_soak_aud.stdout)["checks_passed"] == 7
+
     # Direct allowlist security test + Wave-19 100% C rw_fan_core.h <-> Python parse_raw_stats_to_telemetry() zero-drift parity
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
@@ -2962,9 +3363,10 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert "--com7-retries" in v_src and "--com7-retry-delay-ms" in v_src and "_is_transient_com7_error(" in v_src
     assert "--export-bundle" in v_src and "--verify-bundle" in v_src and "--require-pass" in v_src
     assert "export_verification_bundle(" in v_src and "verify_verification_bundle(" in v_src
+    assert "run_offline_bundle_suite(" in v_src and '"bundle-all"' in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
 
 
 def run_static_audits() -> None:
@@ -3114,8 +3516,8 @@ def run_static_audits() -> None:
 
 
 def main() -> int:
-    e2e_blocks, series_ndjson = run_host_c_tests()
-    run_verify_live_tests(e2e_blocks, series_ndjson)
+    e2e_blocks, series_ndjson, soak24h_ndjson = run_host_c_tests()
+    run_verify_live_tests(e2e_blocks, series_ndjson, soak24h_ndjson)
     run_static_audits()
     print("ALL_CC_FAN_HOST_TESTS_PASSED")
     return 0

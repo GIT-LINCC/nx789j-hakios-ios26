@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-21).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-22).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -23,16 +23,16 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture +
     `parse_raw_stats_to_telemetry()` zero-shell `--com7-sysctl-only` & seamless fallback when
     ramdisk carries legacy `rw-fanctl` without `json`)
-  - Wave-21 self-contained signed archive bundles (`--export-bundle DIR` with SHA256SUMS.txt
-    + `bundle_manifest.json` + pure-LF HTML/MD/JSON, and strictly read-only 7-check anti-tamper
+  - Wave-21..22 self-contained signed archive bundles (`--export-bundle DIR` with SHA256SUMS.txt
+    + `bundle_manifest.json` + pure-LF HTML/MD/JSON, strictly read-only 7-check anti-tamper
     auditor `--verify-bundle DIR [--require-pass]`, `nx789j.fan.bundle_verify.v1`, exit code 2
-    on tamper/audit failure)
+    on tamper/audit failure, and single-command offline CI `--offline-fixture bundle-all`)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
     SVG, COM6 serial summary, diff report, zero external CDN/JS, strict html.escape XSS safety)
     & Markdown (--report-md)
 
 Modes:
-  --offline-fixture <all|series|serial|serial-all|diff-all|boot-idle|v58-wave6-live|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
+  --offline-fixture <all|series|serial|serial-all|diff-all|bundle-all|boot-idle|v58-wave6-live|auto-running|low-batt-cap|stalled|degraded|thrash-guarded|fault>
   --stdin [--diag-file PATH] [--raw-stats STR] [--expect-profile PROFILE]
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
@@ -53,8 +53,10 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -1571,6 +1573,8 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         return run_offline_serial_suite()
     if fixture == "diff-all":
         return run_offline_diff_suite()
+    if fixture == "bundle-all":
+        return run_offline_bundle_suite()
     if fixture != "all":
         jtxt, dtxt, rtxt = _make_fixture(fixture)
         return verify_telemetry(jtxt, dtxt, rtxt, expect_profile=fixture)
@@ -3024,6 +3028,18 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
             '<table><thead><tr><th>Asset</th><th>State</th><th>Path / Meta</th></tr></thead>'
             f'<tbody>{"".join(rows_list)}</tbody></table>'
         )
+    if isinstance(verdict.get("bundles"), dict):
+        rows = "".join(
+            f'<tr><td>{_esc(k)}</td>'
+            f'<td class="{"ok" if v.get("verdict") == "PASS" else "bad"}">{_esc(v.get("verdict"))}</td>'
+            f'<td>{_esc(v.get("manifest_schema", "?"))} ({_esc(v.get("checks_passed", 0))} pass / {_esc(v.get("checks_failed", 0))} fail)</td></tr>'
+            for k, v in verdict["bundles"].items()
+        )
+        tables_html.append(
+            '<h2>Signed Bundle Audits</h2>'
+            '<table><thead><tr><th>Bundle</th><th>Verdict</th><th>Details</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table>'
+        )
     if isinstance(verdict.get("negative_guards"), dict):
         rows = "".join(
             f'<tr><td>{_esc(k)}</td>'
@@ -3211,6 +3227,14 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
             )
         ks_ok = not bool(ip.get("kill_switch_active"))
         lines.append(f"| `kill_switch` | **{'CLEAR' if ks_ok else 'ACTIVE'}** | `{ip.get('kill_switch_path', CC_FAN_KILL_SWITCH_PATH)}` |")
+
+    if isinstance(verdict.get("bundles"), dict):
+        lines.extend(["", "## Signed Bundle Audits", "", "| Bundle | Verdict | Schema / Checks |", "| --- | --- | --- |"])
+        for k, v in verdict["bundles"].items():
+            lines.append(
+                f"| `{k}` | **{v.get('verdict')}** | "
+                f"`{v.get('manifest_schema', '?')}` (`{v.get('checks_passed', 0)}/{v.get('checks_failed', 0)}`) |"
+            )
 
     if isinstance(verdict.get("negative_guards"), dict):
         lines.extend(["", "## Negative Tamper Guards", "", "| Tamper Case | Guard |", "| --- | --- |"])
@@ -3484,6 +3508,134 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
     }
 
 
+def _resign_bundle_for_self_test(bundle_dir: Path) -> None:
+    man_p = bundle_dir / "bundle_manifest.json"
+    man = json.loads(man_p.read_text(encoding="utf-8"))
+    for art in man["artifacts"]:
+        raw_b = (bundle_dir / art["path"]).read_bytes()
+        art["bytes"] = len(raw_b)
+        art["sha256"] = _sha256_bytes(raw_b)
+    man_p.write_text(json.dumps(man, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    sum_lines = [
+        f"{_sha256_bytes((bundle_dir / fname).read_bytes())}  {fname}"
+        for fname in sorted(BUNDLE_SIGNED_FILES)
+    ]
+    (bundle_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8", newline="\n")
+
+
+def run_offline_bundle_suite() -> dict[str, Any]:
+    """Self-contained offline signed-bundle export + 7-check audit + 6 tamper-guard CI suite (Wave 22)."""
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+    bundle_results: dict[str, Any] = {}
+    neg_results: dict[str, str] = {}
+
+    pos_s, _ = _make_series_fixtures()
+    q_lines, _ = pos_s["series_quiet_ramp_and_cooldown"]
+    sample_series = [json.loads(x) for x in q_lines]
+
+    bad_boot_obj = json.loads(_make_fixture("boot-idle")[0])
+    bad_boot_obj["starts"] = 1
+    fail_verdict = verify_telemetry(json.dumps(bad_boot_obj, separators=(",", ":")), None, None, expect_profile="boot-idle")
+
+    with tempfile.TemporaryDirectory(prefix="cc_fan_bundle_ci_") as td:
+        tdp = Path(td)
+        positive_specs = (
+            ("verify_all_bundle", run_offline_suite("all"), sample_series, True),
+            ("series_bundle", run_offline_series_suite(), sample_series, True),
+            ("serial_bundle", run_offline_serial_suite(), [], True),
+            ("diff_bundle", run_offline_diff_suite(), [], True),
+            ("fail_verdict_integrity_bundle", fail_verdict, [bad_boot_obj], False),
+        )
+        base_dir: Path | None = None
+        fail_dir: Path | None = None
+        for bname, vobj, smps, req_pass in positive_specs:
+            bdir = tdp / bname
+            export_verification_bundle(bdir, vobj, smps)
+            if bname == "verify_all_bundle":
+                base_dir = bdir
+            elif bname == "fail_verdict_integrity_bundle":
+                fail_dir = bdir
+            aud = verify_verification_bundle(bdir, require_pass=req_pass)
+            bundle_results[bname] = {
+                "verdict": aud["verdict"],
+                "manifest_schema": aud.get("manifest_schema"),
+                "manifest_verdict": aud.get("manifest_verdict"),
+                "require_pass": req_pass,
+                "checks_passed": aud["checks_passed"],
+                "checks_failed": aud["checks_failed"],
+            }
+            total_passed += aud["checks_passed"]
+            total_failed += aud["checks_failed"]
+            if aud["verdict"] != "PASS":
+                all_ok = False
+
+        assert base_dir is not None and fail_dir is not None
+
+        def _check_tamper(name: str, target_dir: Path, expect_failed_chk: str, require_pass: bool = False, expect_sha_ok: bool | None = None) -> None:
+            nonlocal all_ok, total_passed, total_failed
+            aud = verify_verification_bundle(target_dir, require_pass=require_pass)
+            cmap = {c["name"]: c["ok"] for c in aud["checks"]}
+            caught = (aud["verdict"] == "FAIL") and (cmap.get(expect_failed_chk) is False)
+            if expect_sha_ok is not None:
+                caught = caught and (cmap.get("bundle_sha256sums_verified") is expect_sha_ok)
+            neg_results[name] = "CAUGHT" if caught else "MISSED"
+            if caught:
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+
+        # 1. 1-byte tamper in verdict.json -> caught by bundle_sha256sums_verified
+        t1 = tdp / "tamper_1byte"
+        shutil.copytree(base_dir, t1)
+        (t1 / "verdict.json").write_bytes((t1 / "verdict.json").read_bytes() + b" ")
+        _check_tamper("tamper_bundle_1byte_verdict", t1, "bundle_sha256sums_verified", expect_sha_ok=False)
+
+        # 2. Untracked rogue file -> caught by bundle_zero_untracked_files
+        t2 = tdp / "tamper_untracked"
+        shutil.copytree(base_dir, t2)
+        (t2 / "injected.txt").write_text("rogue\n", encoding="utf-8", newline="\n")
+        _check_tamper("tamper_bundle_untracked_file", t2, "bundle_zero_untracked_files")
+
+        # 3. Re-signed CRLF injection in report.md -> caught independently by bundle_pure_lf
+        t3 = tdp / "tamper_crlf"
+        shutil.copytree(base_dir, t3)
+        mp3 = t3 / "report.md"
+        mp3.write_bytes(mp3.read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle_for_self_test(t3)
+        _check_tamper("tamper_bundle_crlf_resigned", t3, "bundle_pure_lf", expect_sha_ok=True)
+
+        # 4. Re-signed <script> XSS injection in report.html -> caught independently by bundle_html_zero_cdn_xss
+        t4 = tdp / "tamper_xss"
+        shutil.copytree(base_dir, t4)
+        hp4 = t4 / "report.html"
+        hp4.write_text(hp4.read_text(encoding="utf-8") + "<script>alert(1)</script>\n", encoding="utf-8", newline="\n")
+        _resign_bundle_for_self_test(t4)
+        _check_tamper("tamper_bundle_xss_resigned", t4, "bundle_html_zero_cdn_xss", expect_sha_ok=True)
+
+        # 5. Valid FAIL verdict bundle audited with require_pass=True -> caught by bundle_safety_invariants_ok
+        _check_tamper("tamper_bundle_require_pass_on_fail", fail_dir, "bundle_safety_invariants_ok", require_pass=True, expect_sha_ok=True)
+
+        # 6. Nonexistent bundle directory -> caught cleanly by bundle_manifest_valid
+        _check_tamper("tamper_bundle_missing_dir", tdp / "does_not_exist", "bundle_manifest_valid")
+
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "readonly": True,
+        "mode": "offline-fixture-bundle-all",
+        "manifest_verdict": "PASS" if all_ok else "FAIL",
+        "manifest_schema": BUNDLE_MANIFEST_SCHEMA,
+        "require_pass": True,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "bundles": bundle_results,
+        "negative_guards": neg_results,
+    }
+
+
 def _write_optional_outputs(
     verdict: dict[str, Any],
     report_samples: list[dict[str, Any]],
@@ -3502,11 +3654,11 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-21).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-22).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series", "serial", "serial-all", "diff-all", "boot-idle", "v58-wave6-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
+        choices=("all", "series", "serial", "serial-all", "diff-all", "bundle-all", "boot-idle", "v58-wave6-live", "auto-running", "low-batt-cap", "stalled", "degraded", "thrash-guarded", "fault"),
         help="Run deterministic offline fixture verification (host CI).",
     )
     src.add_argument("--stdin", action="store_true", help="Read rw-fanctl json (+ optional diag/raw stats) from stdin.")
