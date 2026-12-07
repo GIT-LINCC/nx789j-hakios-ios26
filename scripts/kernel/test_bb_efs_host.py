@@ -215,6 +215,7 @@ def gate2_asan_ubsan_host_tests() -> None:
     harness = f"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -814,7 +815,7 @@ mock_lun5_reader(uint8_t lun, uint64_t offset, void *buf, uint64_t len, void *ct
         return EINVAL;
     }}
     if (len > 0ULL && offset < z1 && (offset + len) > z0) {{
-        m->ztecfg_touches++;
+        __atomic_add_fetch(&m->ztecfg_touches, 1ULL, __ATOMIC_RELAXED);
         if (m->trap_ztecfg) {{
             fprintf(stderr, "FATAL: ztecfg LBA range was READ (off=%llu len=%llu)!\\n",
                 (unsigned long long)offset, (unsigned long long)len);
@@ -824,8 +825,8 @@ mock_lun5_reader(uint8_t lun, uint64_t offset, void *buf, uint64_t len, void *ct
     if (len > 0ULL) {{
         memcpy(buf, m->img + offset, (size_t)len);
     }}
-    m->read_calls++;
-    m->read_bytes += len;
+    __atomic_add_fetch(&m->read_calls, 1ULL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&m->read_bytes, len, __ATOMIC_RELAXED);
     return 0;
 }}
 
@@ -1475,6 +1476,198 @@ suite8_fuzz_20000_ssr_iovec_gate(void)
     free(m.img);
 }}
 
+/* ---- Suite 9: 4-Thread Concurrent RO Status Snapshot, Atomic iovec, FSG-RO & SSR Stress (32,000 ops) ---- */
+struct s9_ctx {{
+    unsigned tid;
+    uint32_t iters;
+    uint64_t psizes[HAKIOS_EFS_COUNT];
+    struct mock_lun5 *m;
+    uint32_t ops_done;
+}};
+
+static uint64_t
+s9_rng(uint64_t *st)
+{{
+    uint64_t x = *st;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *st = x;
+    return x * 2685821657736338717ULL;
+}}
+
+static void *
+s9_worker(void *arg)
+{{
+    struct s9_ctx *c = (struct s9_ctx *)arg;
+    uint64_t rng = 0x5741564531325430ULL ^ ((uint64_t)(c->tid + 1u) * 0x9e3779b97f4a7c15ULL);
+    uint8_t *wbuf = (uint8_t *)malloc(4u * 128u);
+    uint8_t *rbuf = (uint8_t *)malloc(4u * 128u);
+    assert(wbuf != NULL && rbuf != NULL);
+
+    for (uint32_t i = 0u; i < c->iters; i++) {{
+        uint64_t r = s9_rng(&rng);
+        if (c->tid == 0u) {{
+            /* T0: Atomic multi-iovec writes (FS1/FS2/FSC) + adversarial OOB/NULL/FSG-RO faults */
+            if ((r & 3u) != 0u) {{
+                static const enum hakios_efs_part wr_parts[3] = {{
+                    HAKIOS_EFS_FS1, HAKIOS_EFS_FS2, HAKIOS_EFS_FSC
+                }};
+                enum hakios_efs_part p = wr_parts[(r >> 8) % 3u];
+                size_t niov = (size_t)(((r >> 16) % 4u) + 1u);
+                struct hakios_efs_const_iovec wiov[4];
+                for (size_t k = 0; k < niov; k++) {{
+                    uint64_t rk = s9_rng(&rng);
+                    size_t len = (size_t)((rk % 96u) + 1u);
+                    uint64_t off = (rk >> 16) % (c->psizes[p] - len);
+                    uint8_t *seg = wbuf + k * 128u;
+                    memset(seg, (int)((i + k * 19u) & 0xffu), len);
+                    wiov[k].off = off;
+                    wiov[k].buf = seg;
+                    wiov[k].len = len;
+                }}
+                assert(hakios_bb_efs_write_iovec(p, wiov, niov) == 0);
+            }} else {{
+                struct hakios_efs_const_iovec bad[2];
+                memset(wbuf, 0x5a, 32u);
+                bad[0].off = 0u;
+                bad[0].buf = wbuf;
+                bad[0].len = 16u;
+                if ((r >> 24) & 1u) {{
+                    bad[1].off = c->psizes[HAKIOS_EFS_FS1] - 4u;
+                    bad[1].buf = wbuf;
+                    bad[1].len = 16u;
+                    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FS1, bad, 2u) == EINVAL);
+                }} else {{
+                    assert(hakios_bb_efs_write_iovec(HAKIOS_EFS_FSG, bad, 1u) == EROFS);
+                }}
+            }}
+        }} else if (c->tid == 1u) {{
+            /* T1: Concurrent scatter reads across all 4 partitions + FSG-RO rejection checks */
+            enum hakios_efs_part p = (enum hakios_efs_part)((r >> 8) % HAKIOS_EFS_COUNT);
+            assert(hakios_bb_efs_size(p) == c->psizes[p]);
+            size_t niov = (size_t)(((r >> 16) % 3u) + 1u);
+            struct hakios_efs_iovec riov[3];
+            for (size_t k = 0; k < niov; k++) {{
+                uint64_t rk = s9_rng(&rng);
+                size_t len = (size_t)((rk % 64u) + 1u);
+                uint64_t off = (rk >> 16) % (c->psizes[p] - len);
+                riov[k].off = off;
+                riov[k].buf = rbuf + k * 128u;
+                riov[k].len = len;
+            }}
+            assert(hakios_bb_efs_read_iovec(p, riov, niov) == 0);
+            if ((i & 7u) == 0u) {{
+                uint8_t b = 0xeeu;
+                assert(hakios_bb_efs_is_fsg_readonly());
+                assert(hakios_bb_efs_write(HAKIOS_EFS_FSG, 0u, &b, 1u) == EROFS);
+            }}
+        }} else if (c->tid == 2u) {{
+            /* T2: Concurrent RO status snapshot, format_status zero-PII & dual-layer SCSI 0x9E gate */
+            struct hakios_efs_status st;
+            hakios_bb_efs_get_status(&st);
+            assert(st.enabled == 1u && st.ready == 1u);
+            assert(st.tamper_latched == 0u && st.verify_fail == 0ULL && st.rollback_errs == 0ULL);
+            assert(st.fsg_readonly == 1u && (st.dirty_mask & (1u << HAKIOS_EFS_FSG)) == 0u);
+            assert(st.dirty_mask <= HAKIOS_EFS_PART_MASK_ALL);
+            if ((i & 3u) == 0u) {{
+                char sbuf[256];
+                size_t slen = hakios_bb_efs_format_status(sbuf, sizeof(sbuf));
+                assert(slen > 20u && slen < sizeof(sbuf));
+                assert(strstr(sbuf, "tamper=0") != NULL && strstr(sbuf, "fsg_ro=1") != NULL);
+                assert(strstr(sbuf, "iccid") == NULL && strstr(sbuf, "imsi") == NULL && strstr(sbuf, "imei") == NULL);
+            }}
+            uint8_t sa = (uint8_t)(i & 0x1fu);
+            uint8_t cdb[16];
+            memset(cdb, 0, sizeof(cdb));
+            cdb[0] = 0x9eu;
+            cdb[1] = sa;
+            assert(hakios_bb_efs_scsi_gate_eval(5u, 2u, cdb, 16u) ==
+                   (sa == 0x10u ? HAKIOS_EFS_ALLOW : HAKIOS_EFS_DENY_LUN5));
+            assert(hakios_bb_efs_scsi_gate_eval(5u, 1u, cdb, 16u) == HAKIOS_EFS_DENY_LUN5);
+        }} else {{
+            /* T3: Periodic concurrent clean SSR shadow rollbacks & LUN 5 SHA-256 verification */
+            if ((i % 800u) == 799u) {{
+                assert(hakios_bb_efs_reset_shadow(0u) == 0);
+                assert(hakios_bb_efs_verify() == 0);
+            }} else if ((i % 40u) == 39u) {{
+                assert(hakios_bb_efs_reset_shadow(1u << HAKIOS_EFS_FSC) == 0);
+            }} else {{
+                assert(!hakios_bb_efs_tamper_latched());
+                assert(__atomic_load_n(&c->m->ztecfg_touches, __ATOMIC_RELAXED) == 0ULL);
+            }}
+        }}
+        c->ops_done++;
+    }}
+
+    free(rbuf);
+    free(wbuf);
+    return NULL;
+}}
+
+static void
+suite9_concurrent_4thread_ro_snapshot_and_iovec_32k(void)
+{{
+    struct mock_lun5 m;
+    memset(&m, 0, sizeof(m));
+    m.img = (uint8_t *)malloc(MOCK_LUN5_BYTES);
+    assert(m.img != NULL);
+    m.trap_ztecfg = true;
+    build_nx789j_lun5_image(m.img);
+
+    hakios_bb_efs_test_reset(mock_lun5_reader, &m, true);
+    assert(hakios_bb_efs_load() == 0);
+    assert(hakios_bb_efs_ready());
+    hakios_bb_efs_set_fsg_readonly(true);
+
+    uint64_t psizes[HAKIOS_EFS_COUNT];
+    uint8_t *ref_boot[HAKIOS_EFS_COUNT];
+    for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {{
+        psizes[p] = hakios_bb_efs_size((enum hakios_efs_part)p);
+        ref_boot[p] = (uint8_t *)malloc((size_t)psizes[p]);
+        assert(ref_boot[p] != NULL);
+        assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0ULL, ref_boot[p], (size_t)psizes[p]) == 0);
+    }}
+
+    pthread_t th[4];
+    struct s9_ctx ctx[4];
+    for (unsigned t = 0u; t < 4u; t++) {{
+        memset(&ctx[t], 0, sizeof(ctx[t]));
+        ctx[t].tid = t;
+        ctx[t].iters = 8000u;
+        memcpy(ctx[t].psizes, psizes, sizeof(psizes));
+        ctx[t].m = &m;
+        assert(pthread_create(&th[t], NULL, s9_worker, &ctx[t]) == 0);
+    }}
+    for (unsigned t = 0u; t < 4u; t++) {{
+        assert(pthread_join(th[t], NULL) == 0);
+        assert(ctx[t].ops_done == 8000u);
+    }}
+
+    /* Final full rollback + byte-for-byte reconciliation across all 4 partitions */
+    assert(hakios_bb_efs_reset_shadow(HAKIOS_EFS_PART_MASK_ALL) == 0);
+    assert(hakios_bb_efs_verify() == 0);
+    struct hakios_efs_status st;
+    hakios_bb_efs_get_status(&st);
+    assert(st.dirty_mask == 0u && st.tamper_latched == 0u && st.verify_fail == 0ULL && st.rollback_errs == 0ULL);
+    assert(st.fsg_readonly == 1u && st.fsg_ro_blocked > 0ULL && st.iovec_rejected > 0ULL);
+    assert(st.shadow_reads > 0ULL && st.shadow_writes > 0ULL && st.rollbacks > 0ULL);
+    assert(__atomic_load_n(&m.ztecfg_touches, __ATOMIC_RELAXED) == 0ULL);
+
+    for (unsigned p = 0u; p < (unsigned)HAKIOS_EFS_COUNT; p++) {{
+        uint8_t *chk = (uint8_t *)malloc((size_t)psizes[p]);
+        assert(chk != NULL);
+        assert(hakios_bb_efs_read((enum hakios_efs_part)p, 0ULL, chk, (size_t)psizes[p]) == 0);
+        assert(memcmp(chk, ref_boot[p], (size_t)psizes[p]) == 0);
+        free(chk);
+        free(ref_boot[p]);
+    }}
+    g_checks += 32000u;
+
+    hakios_bb_efs_test_reset(NULL, NULL, false);
+    free(m.img);
+}}
+
 int
 main(void)
 {{
@@ -1483,7 +1676,8 @@ main(void)
     suite3_4_5_6_snapshot_shadow_verify();
     suite7_rmtfs_crash_restart_isolation();
     suite8_fuzz_20000_ssr_iovec_gate();
-    assert(g_checks >= 20380u);
+    suite9_concurrent_4thread_ro_snapshot_and_iovec_32k();
+    assert(g_checks >= 52380u);
     printf("BB_EFS_HOST_ASAN_UBSAN_PASS checks=%u\\n", g_checks);
     return 0;
 }}
@@ -1499,6 +1693,8 @@ main(void)
             cc, "-std=c11", "-O2", "-g",
             "-Wall", "-Wextra", "-Werror",
             "-DHAKIOS_BB_EFS_HOST_TEST=1",
+            "-DHAKIOS_BB_EFS_HOST_PTHREAD=1",
+            "-pthread",
             "-I", str(EFS_H.parent),
             "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
             str(EFS_C), str(harness_c), "-o", str(exe),

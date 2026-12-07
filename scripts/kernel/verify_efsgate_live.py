@@ -20,9 +20,11 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -1374,6 +1376,27 @@ def _fixture_samples() -> dict[str, tuple[str, str]]:
                 "kern.redwood.ufs_var_errors: 0",
             ]),
         ),
+        # Desensitized real-hardware v58-wave7 COM7 capture (#1158: DEL_CLIENT fixed, fsg_ro=1 armed, rd=66 / 4 MiB rmtfs read)
+        "v58-wave7-live-com7": (
+            "boot-clean",
+            "\n".join([
+                "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=2 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=66 wr=0",
+                "kern.hakios_bb_efs.denied: 0",
+                "kern.hakios_bb_efs.verify_ok: 2",
+                "kern.hakios_bb_efs.verify_fail: 0",
+                "kern.hakios_bb_efs.tamper_latched: 0",
+                "kern.hakios_bb_efs.dirty_mask: 0",
+                "kern.hakios_bb_efs.epoch: 0",
+                "kern.hakios_bb_efs.rollbacks: 0",
+                "kern.hakios_bb_efs.rollback_errs: 0",
+                "kern.hakios_bb_efs.iovec_rejected: 0",
+                "kern.hakios_bb_efs.fsg_ro_blocked: 0",
+                "kern.redwood.ufs_write_refused: 0",
+                "kern.redwood.ufs_write_errors: 0",
+                "kern.redwood.ufs_var_ready: 1",
+                "kern.redwood.ufs_var_errors: 0",
+            ]),
+        ),
     }
 
 
@@ -1514,6 +1537,19 @@ def _serial_fixtures() -> dict[str, tuple[str, str]]:
                 "[61.400] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=4 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=64 wr=12",
             ]),
         ),
+        # Desensitized live-silicon v58-wave7 76.1s clean boot (#1158: 0 SSR, 4 MiB rmtfs read, fsg_ro=1, rd=66)
+        "serial-v58-wave7-live-boot": (
+            "clean-boot",
+            "\n".join([
+                "[0.126] loader: EFS gate active (LUN 5 RO, Slot B RO, 0x9E SA=0x10 only)",
+                "[1.408] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)",
+                '[28.110] mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+                '[28.114] mpss-m1:   rmtfs OPEN "/boot/modem_fs2" -> caller=2 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+                "[28.118] mpss-m1:   rmtfs ALLOC_BUFF caller=1 sz=4194304 -> pa=0xc1274000",
+                "[30.200] mpss-m1:   EFS LUN5 verify (boot): CLEAN (0 disk bytes modified) (rc=0)",
+                "[76.100] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=2 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=66 wr=0",
+            ]),
+        ),
     }
 
 
@@ -1558,9 +1594,11 @@ def _negative_serial_fixtures() -> list[tuple[str, str, str]]:
 
 
 def run_offline_fixture(fixture_name: str) -> dict[str, Any]:
-    """Run single-shot, time-series, COM6 serial, or cross-wave diff offline fixtures."""
+    """Run single-shot, time-series, COM6 serial, cross-wave diff, or signed bundle offline fixtures."""
     if fixture_name == "diff-all":
         return _run_diff_all_fixtures()
+    if fixture_name == "bundle-all":
+        return _run_bundle_all_fixtures()
     if fixture_name == "series-all":
         scenarios_out: dict[str, Any] = {}
         neg_out: dict[str, str] = {}
@@ -1883,7 +1921,7 @@ def compare_efsgate_reports(
     c_prof = str(cand_obj.get("profile") or "")
 
     if b_st is not None and c_st is not None:
-        for k in ("epoch", "tamper", "fsg_ro", "denied", "v_ok", "v_fail", "rb_ok", "rb_err", "iov_rej", "fsg_blk"):
+        for k in ("epoch", "tamper", "fsg_ro", "denied", "v_ok", "v_fail", "rb_ok", "rb_err", "iov_rej", "fsg_blk", "rd", "wr"):
             metrics_delta[f"{k}_delta"] = int(c_st.get(k, 0)) - int(b_st.get(k, 0))
 
         if c_st.get("tamper", 0) > b_st.get("tamper", 0) or c_st.get("tamper", 0) != 0:
@@ -1909,6 +1947,9 @@ def compare_efsgate_reports(
             add_reg("FSG_RO_DISABLED", "P1", "fsg_ro guard regressed 1 -> 0")
         elif b_st.get("fsg_ro", 0) == 0 and c_st.get("fsg_ro", 0) == 1:
             add_ok("fsg_ro_hardened", "fsg_ro guard enabled 0 -> 1", improved=True)
+
+        if b_st.get("rd", 0) == 0 and c_st.get("rd", 0) > 0 and c_st.get("tamper", 0) == 0 and c_st.get("v_fail", 0) == 0:
+            add_ok("shadow_reads_active", f"RAM shadow reads unlocked 0 -> {c_st.get('rd', 0)}", improved=True)
 
         if c_st.get("v_ok", 0) > b_st.get("v_ok", 0) and c_st.get("v_fail", 0) == 0:
             add_ok("verify_ok_increased", f"verify_ok {b_st.get('v_ok', 0)} -> {c_st.get('v_ok', 0)}", improved=True)
@@ -2048,11 +2089,15 @@ def _run_diff_all_fixtures() -> dict[str, Any]:
         source="cand:rmts-fatal-com6",
     )
 
+    base_live_w6 = evaluate_efsgate(pos_map["v58-wave6-live-com7"][1], profile="boot-clean", source="base:v58-wave6-live")
+    cand_live_w7 = evaluate_efsgate(pos_map["v58-wave7-live-com7"][1], profile="boot-clean", source="cand:v58-wave7-live")
+
     pos_cases = (
         ("diff-unchanged-clean", base_clean, cand_same, "NO_REGRESSION"),
         ("diff-improved-fsg-ro", base_clean, cand_fsg_improved, "IMPROVED"),
         ("diff-series-improved", base_ser, cand_ser, "IMPROVED"),
         ("diff-serial-w6-to-w7-recovered", base_w6_serial, cand_w7_serial, "IMPROVED"),
+        ("diff-live-v58-w6-to-w7", base_live_w6, cand_live_w7, "IMPROVED"),
     )
 
     # 10 negative regression cases (each MUST trigger has_regression=True and specific code)
@@ -2709,6 +2754,131 @@ def export_efsgate_bundle(
     }
 
 
+def _run_bundle_all_fixtures() -> dict[str, Any]:
+    """Deterministic zero-residue offline CI suite for signed bundles (`--offline-fixture bundle-all`)."""
+    scenarios_out: dict[str, Any] = {}
+    neg_out: dict[str, str] = {}
+    failures: list[str] = []
+    total_pass = 0
+    total_fail = 0
+
+    with tempfile.TemporaryDirectory(prefix="efsgate_bundle_all_") as td:
+        root = Path(td)
+        pos_jobs = (
+            ("bundle-v58-wave7-live", run_offline_fixture("v58-wave7-live-com7")),
+            ("bundle-series-all", run_offline_fixture("series-all")),
+            ("bundle-serial-all", run_offline_fixture("serial-all")),
+            ("bundle-diff-all", run_offline_fixture("diff-all")),
+        )
+        base_ok_dir: Path | None = None
+        for name, payload in pos_jobs:
+            bdir = root / name
+            export_efsgate_bundle(payload, bdir)
+            if base_ok_dir is None:
+                base_ok_dir = bdir
+            vr = verify_efsgate_bundle(bdir, require_pass=True)
+            scenarios_out[name] = {
+                "verdict": vr["verdict"],
+                "checks_passed": vr["checks_passed"],
+                "checks_failed": vr["checks_failed"],
+                "artifact_count": vr["artifact_count"],
+                "failures": vr["failures"],
+            }
+            total_pass += vr["checks_passed"]
+            total_fail += vr["checks_failed"]
+            if vr["verdict"] != "PASS":
+                failures.append(f"bundle_pos_{name}: {vr['failures']}")
+
+        assert base_ok_dir is not None
+
+        def _clone(tag: str) -> Path:
+            dst = root / f"neg_{tag}"
+            shutil.copytree(base_ok_dir, dst)
+            return dst
+
+        def _resign(bdir: Path) -> None:
+            slines = []
+            for fp in sorted(bdir.rglob("*")):
+                if fp.is_file() and fp.name != "SHA256SUMS.txt":
+                    slines.append(f"{_sha256_bytes(fp.read_bytes())}  {fp.relative_to(bdir).as_posix()}")
+            _write_lf_text(bdir / "SHA256SUMS.txt", "\n".join(slines) + "\n")
+
+        # 7 adversarial anti-tamper negative guards
+        d1 = _clone("1byte_tamper")
+        (d1 / "verdict.json").write_bytes((d1 / "verdict.json").read_bytes() + b" ")
+
+        d2 = _clone("rogue_untracked")
+        _write_lf_text(d2 / "rogue.txt", "injected\n")
+
+        d3 = _clone("crlf_resigned")
+        (d3 / "report.md").write_bytes((d3 / "report.md").read_bytes().replace(b"\n", b"\r\n"))
+        _resign(d3)
+
+        d4 = _clone("html_script_url")
+        (d4 / "report.html").write_text(
+            (d4 / "report.html").read_text(encoding="utf-8").replace("</body>", "<script>alert(1)</script></body>"),
+            encoding="utf-8",
+            newline="\n",
+        )
+        _resign(d4)
+
+        d5 = _clone("pii_leak_md")
+        syn_iccid = "89" + "860123456789012345"
+        _write_lf_text(d5 / "report.md", (d5 / "report.md").read_text(encoding="utf-8") + f"\niccid={syn_iccid}\n")
+        _resign(d5)
+
+        d6 = _clone("path_traversal")
+        _write_lf_text(
+            d6 / "SHA256SUMS.txt",
+            (d6 / "SHA256SUMS.txt").read_text(encoding="utf-8") + f"{'0' * 64}  ../escape.txt\n",
+        )
+
+        d7 = root / "neg_tamper_fail_bundle"
+        bad_payload = evaluate_efsgate(
+            "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=1 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=2 wr=0\n",
+            profile="any",
+            source="bundle-neg-tamper",
+        )
+        export_efsgate_bundle(bad_payload, d7)
+
+        neg_specs = (
+            ("bundle_neg_1byte_tamper", d1, False, "sha256sums_and_manifest_verified"),
+            ("bundle_neg_rogue_untracked", d2, False, "no_untracked_files_in_bundle"),
+            ("bundle_neg_crlf_resigned", d3, False, "pure_lf_all_text_artifacts"),
+            ("bundle_neg_html_script_url", d4, False, "html_zero_external_urls_and_scripts"),
+            ("bundle_neg_pii_leak_md", d5, False, "zero_pii_and_json_contract_readonly"),
+            ("bundle_neg_path_traversal", d6, False, "sha256sums_and_manifest_verified"),
+            ("bundle_neg_fail_require_pass", d7, True, "manifest_safety_and_verdict_gate"),
+        )
+        for gname, gdir, req_p, exp_chk in neg_specs:
+            vr = verify_efsgate_bundle(gdir, require_pass=req_p)
+            if vr["verdict"] == "FAIL" and any(exp_chk in f for f in vr["failures"]):
+                neg_out[gname] = "CAUGHT"
+                total_pass += 1
+            else:
+                neg_out[gname] = "MISSED"
+                total_fail += 1
+                failures.append(f"{gname}: expected FAIL({exp_chk}), got {vr['verdict']} ({vr['failures']})")
+
+    verdict = "PASS" if (total_fail == 0 and not failures) else "FAIL"
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "offline-fixture:bundle-all",
+        "verdict": verdict,
+        "overall_pass": verdict == "PASS",
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "checks_passed": total_pass,
+        "checks_failed": total_fail,
+        "scenarios": scenarios_out,
+        "negative_guards": neg_out,
+        "failures": failures,
+        "warnings": [],
+    }
+
+
 def _emit_reports(args: argparse.Namespace, payload: dict[str, Any]) -> None:
     if args.json_out is not None:
         _write_json_out(args.json_out, payload)
@@ -2724,13 +2894,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description="Strictly read-only zero-write verifier for NX789J Baseband EFS Gate & UFS RO telemetry."
     )
-    all_fixtures = ("all", "series-all", "serial-all", "diff-all") + tuple(_fixture_samples().keys())
+    all_fixtures = ("all", "series-all", "serial-all", "diff-all", "bundle-all") + tuple(_fixture_samples().keys())
     src_grp = ap.add_mutually_exclusive_group(required=True)
     src_grp.add_argument(
         "--offline-fixture",
         choices=all_fixtures,
         metavar="FIXTURE",
-        help="Offline CI: all, series-all, serial-all, diff-all, or profile.",
+        help="Offline CI: all, series-all, serial-all, diff-all, bundle-all, or profile.",
     )
     src_grp.add_argument(
         "--compare",

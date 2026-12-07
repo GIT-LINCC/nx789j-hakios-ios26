@@ -1419,9 +1419,21 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     obj_diff = json.loads(p_diff.stdout)
     assert obj_diff["schema"] == "nx789j.efsgate.diff.v1" and obj_diff["verdict"] == "PASS"
     assert obj_diff["has_regression"] is False
-    assert obj_diff["checks_failed"] == 0 and obj_diff["checks_passed"] >= 40
+    assert obj_diff["checks_failed"] == 0 and obj_diff["checks_passed"] >= 45
     neg_diff = obj_diff["negative_guards"]
     assert len(neg_diff) >= 10 and all(v == "CAUGHT" for v in neg_diff.values()), f"Diff negative guard missed: {neg_diff}"
+
+    p_bnd = subprocess.run(
+        [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "bundle-all"],
+        capture_output=True,
+        text=True,
+    )
+    assert p_bnd.returncode == 0, f"bundle-all failed:\n{p_bnd.stdout}\n{p_bnd.stderr}"
+    obj_bnd = json.loads(p_bnd.stdout)
+    assert obj_bnd["schema"] == "nx789j.efsgate.bundle_verify.v1" and obj_bnd["verdict"] == "PASS"
+    assert obj_bnd["checks_failed"] == 0 and obj_bnd["checks_passed"] >= 35
+    neg_bnd = obj_bnd["negative_guards"]
+    assert len(neg_bnd) >= 7 and all(v == "CAUGHT" for v in neg_bnd.values()), f"Bundle negative guard missed: {neg_bnd}"
 
     # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin (4 single-shot) + --series-stdin (2 time-series) E2E
     e2e_matrix = (
@@ -2102,13 +2114,56 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         r_atk6 = json.loads(p_atk6.stdout)
         assert r_atk6["verdict"] == "FAIL" and any("manifest_safety_and_verdict_gate" in f for f in r_atk6["failures"])
 
-    tot_off = obj_all["checks_passed"] + obj_ser["checks_passed"] + obj_log["checks_passed"] + obj_diff["checks_passed"]
-    tot_neg = len(neg) + len(neg_ser) + len(neg_log) + len(neg_diff)
+        # 5i. Wave 12: Live-silicon v58-wave7 COM7 + COM6 replay & v58-w6 -> v58-w7 IMPROVED CLI --compare (#1158)
+        w6_live_j = td_p / "v58_w6_live_com7.json"
+        w7_live_j = td_p / "v58_w7_live_com7.json"
+        p_w6_out = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave6-live-com7", "--json-out", str(w6_live_j)],
+            capture_output=True, text=True, check=True,
+        )
+        p_w7_out = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave7-live-com7", "--json-out", str(w7_live_j)],
+            capture_output=True, text=True, check=True,
+        )
+        w7_live_obj = json.loads(p_w7_out.stdout)
+        assert w7_live_obj["verdict"] == "PASS" and w7_live_obj["lun5_touched"] is False and w7_live_obj["checks_passed"] == 19
+        assert w7_live_obj["parsed"]["efs_status"]["fsg_ro"] == 1 and w7_live_obj["parsed"]["efs_status"]["rd"] == 66
+        assert w7_live_obj["parsed"]["efs_status"]["v_ok"] == 2 and w7_live_obj["parsed"]["efs_status"]["wr"] == 0
+
+        p_w6_w7_live = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(w6_live_j), str(w7_live_j)],
+            capture_output=True, text=True,
+        )
+        assert p_w6_w7_live.returncode == 0, f"v58-w6->w7 live compare failed:\n{p_w6_w7_live.stdout}"
+        w6_w7_live_obj = json.loads(p_w6_w7_live.stdout)
+        assert w6_w7_live_obj["verdict"] == "IMPROVED" and w6_w7_live_obj["has_regression"] is False
+        imp_codes = {i["code"] for i in w6_w7_live_obj["improvements"]}
+        assert "fsg_ro_hardened" in imp_codes and "shadow_reads_active" in imp_codes
+        assert w6_w7_live_obj["metrics_delta"]["rd_delta"] == 66 and w6_w7_live_obj["metrics_delta"]["fsg_ro_delta"] == 1
+
+        w7_boot_log = vmod._serial_fixtures()["serial-v58-wave7-live-boot"][1]
+        p_w7_boot = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--serial-profile", "clean-boot"],
+            input=w7_boot_log, capture_output=True, text=True,
+        )
+        assert p_w7_boot.returncode == 0, f"v58-wave7 live COM6 boot replay failed:\n{p_w7_boot.stdout}"
+        w7_boot_obj = json.loads(p_w7_boot.stdout)
+        assert w7_boot_obj["verdict"] == "PASS" and w7_boot_obj["summary"]["qrtr_rmtfs_reclaim_count"] == 0
+        assert w7_boot_obj["summary"]["rmtfs_shadow_open_count"] == 2 and w7_boot_obj["lun5_touched"] is False
+
+    tot_off = (
+        obj_all["checks_passed"]
+        + obj_ser["checks_passed"]
+        + obj_log["checks_passed"]
+        + obj_diff["checks_passed"]
+        + obj_bnd["checks_passed"]
+    )
+    tot_neg = len(neg) + len(neg_ser) + len(neg_log) + len(neg_diff) + len(neg_bnd)
     print(
         f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
-        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}={tot_off} offline + "
+        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}+{obj_bnd['checks_passed']}={tot_off} offline + "
         f"{tot_neg}/{tot_neg} neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
-        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + 7/7 bundle + 6/6 anti-tamper, HTML/SVG/MD XSS-safe)"
+        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + retries + 7/7 bundle + v58-w7 live, HTML/SVG/MD XSS-safe)"
     )
 
 

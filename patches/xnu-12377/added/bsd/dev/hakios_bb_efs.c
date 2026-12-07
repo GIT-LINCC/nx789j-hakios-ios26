@@ -47,6 +47,12 @@
 
 #ifdef HAKIOS_BB_EFS_HOST_TEST
 
+#ifdef HAKIOS_BB_EFS_HOST_PTHREAD
+#include <pthread.h>
+static pthread_mutex_t g_test_efs_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_test_log_mtx = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
 static uint64_t g_test_log_lines;
 static char g_test_last_log[256];
 
@@ -55,10 +61,16 @@ efs_test_log(const char *fmt, ...)
 {
 	va_list ap;
 
+#ifdef HAKIOS_BB_EFS_HOST_PTHREAD
+	pthread_mutex_lock(&g_test_log_mtx);
+#endif
 	va_start(ap, fmt);
 	(void)vsnprintf(g_test_last_log, sizeof(g_test_last_log), fmt, ap);
 	va_end(ap);
 	g_test_log_lines++;
+#ifdef HAKIOS_BB_EFS_HOST_PTHREAD
+	pthread_mutex_unlock(&g_test_log_mtx);
+#endif
 }
 
 #define EFS_LOG(fmt, ...)           efs_test_log(fmt, ##__VA_ARGS__)
@@ -70,8 +82,13 @@ efs_test_log(const char *fmt, ...)
 #define EFS_ATOMIC_STORE_BOOL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define EFS_ALLOC(sz)           malloc((size_t)(sz))
 #define EFS_FREE(ptr, sz)       do { (void)(sz); free(ptr); } while (0)
+#ifdef HAKIOS_BB_EFS_HOST_PTHREAD
+#define EFS_LOCK()              pthread_mutex_lock(&g_test_efs_mtx)
+#define EFS_UNLOCK()            pthread_mutex_unlock(&g_test_efs_mtx)
+#else
 #define EFS_LOCK()              do {} while (0)
 #define EFS_UNLOCK()            do {} while (0)
+#endif
 
 static hakios_bb_efs_lun_read_fn g_test_reader;
 static void *g_test_reader_ctx;
