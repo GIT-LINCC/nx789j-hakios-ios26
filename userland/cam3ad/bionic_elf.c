@@ -974,7 +974,13 @@ bionic_elf_load_locked(bionic_elf_ctx_t *ctx, const char *path_or_soname)
 	bionic_elf_module_t *mod = &ctx->mods[ctx->num_mods];
 	memset(mod, 0, sizeof(*mod));
 	const char *bn = strrchr(fullpath, '/');
-	snprintf(mod->name, sizeof(mod->name), "%s", bn ? bn + 1 : fullpath);
+	const char *src_name = bn ? bn + 1 : fullpath;
+	size_t nlen = strlen(src_name);
+	if (nlen >= sizeof(mod->name)) {
+		nlen = sizeof(mod->name) - 1u;
+	}
+	memcpy(mod->name, src_name, nlen);
+	mod->name[nlen] = '\0';
 	mod->base = base;
 	mod->span_size = span;
 	mod->min_vaddr = min_vaddr;

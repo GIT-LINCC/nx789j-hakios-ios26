@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -30,11 +31,41 @@ M3F_FILES = [
     "userland/cam3ad/cam3ad_m3_m4_fusion.c",
     "userland/cam3ad/cam3ad_stock_opencl_shim.h",
     "userland/cam3ad/cam3ad_stock_opencl_shim.c",
+    "userland/cam3ad/cam3ad_stock_opencl_hdr_kernels.inc",
     "userland/cam3ad/cam3ad_main.c",
     "userland/cam3ad_client.h",
     "userland/cam3ad_client.c",
     "docs/M3_M4_MULTIFRAME_FUSION_DESIGN.md",
 ]
+
+
+def find_host_compilers(primary_cc: str) -> list[tuple[str, str]]:
+    """Return available (label, path) C compilers for dual-toolchain sanitizer verification."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    candidates = [
+        (pathlib.Path(primary_cc).name, primary_cc),
+        ("gcc", shutil.which("gcc") or "/usr/bin/gcc"),
+    ]
+    for label, path in candidates:
+        resolved = shutil.which(path) or (path if pathlib.Path(path).is_file() else "")
+        if not resolved:
+            continue
+        real = str(pathlib.Path(resolved).resolve())
+        if real in seen:
+            continue
+        seen.add(real)
+        out.append((label, resolved))
+    return out
+
+
+def wrap_setarch_r(cmd: list[str]) -> list[str]:
+    """Wrap Linux TSan execution with setarch <arch> -R to avoid Linux 6.6 high-entropy ASLR shadow conflicts."""
+    if sys.platform.startswith("linux"):
+        sa = shutil.which("setarch")
+        if sa:
+            return [sa, platform.machine(), "-R", *cmd]
+    return cmd
 
 ISOLATED_M2_M4_HEADERS = [
     "cam3ad_m2_cdm.h",
@@ -1499,16 +1530,17 @@ def gate2_3_4_host_asan(repo: pathlib.Path, cc: str, cxx: str, real_raw_dir: str
         ]
         subprocess.run([
             cc, "-std=c11", "-O2", "-g", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
             f"-I{tdp / 'stub_inc'}", f"-I{sys_inc}", f"-I{cam3ad}", f"-I{usr}",
             *tus, "-lm", "-lz", "-lpthread", "-o", str(c_bin),
-        ], check=True)
+        ], check=True, timeout=180)
 
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         cmd = [str(c_bin)] + ([real_raw_dir] if real_raw_dir else [])
-        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
         for line in res.stdout.splitlines():
             print("   ", line)
         if res.returncode != 0:
@@ -1649,6 +1681,44 @@ int main(int argc, char **argv)
     dump_blob(out_dir, "mg_out",   mg_out,   (size_t)w2 * h2 * 2u);
     dump_blob(out_dir, "mb_out",   mb_out,   (size_t)w2 * h2);
 
+    /* 3b. Standalone Wave 11 HDR pyramid & tone-map ratio kernels (gdown_u16, gdown_f32, mlap_f32, mlap_u16, tm_ratio) */
+    {
+        const int pw1 = w2 / 2, ph1 = h2 / 2;
+        const int pw2 = pw1 / 2, ph2 = ph1 / 2;
+        uint16_t *pyr0 = (uint16_t *)malloc((size_t)w2 * h2 * 4u * sizeof(uint16_t));
+        float    *pyr1 = (float *)malloc((size_t)pw1 * ph1 * 4u * sizeof(float));
+        float    *pyr2 = (float *)malloc((size_t)pw2 * ph2 * 4u * sizeof(float));
+        float    *mrg2 = (float *)malloc((size_t)pw2 * ph2 * sizeof(float));
+        float    *mrg1 = (float *)malloc((size_t)pw1 * ph1 * sizeof(float));
+        float    *mrg0 = (float *)malloc((size_t)w2 * h2 * sizeof(float));
+        float    *tmin = (float *)malloc((size_t)w2 * h2 * sizeof(float));
+        uint16_t *trat = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(pyr0 && pyr1 && pyr2 && mrg2 && mrg1 && mrg0 && tmin && trat);
+        for (size_t i = 0u; i < (size_t)w2 * h2; i++) {
+            const uint16_t b = (uint16_t)((i * 97u + 131u) & 0xFFFFu);
+            pyr0[i * 4u + 0u] = b;
+            pyr0[i * 4u + 1u] = (uint16_t)((b * 3u + 1024u) & 0xFFFFu);
+            pyr0[i * 4u + 2u] = (uint16_t)((b * 5u + 4096u) & 0xFFFFu);
+            pyr0[i * 4u + 3u] = (uint16_t)((b * 7u + 8192u) & 0xFFFFu);
+            tmin[i] = 10.0f + (float)(b & 4095u) * 8.0f;
+        }
+        cam3ad_ocl_kernel_gauss_down_5(pyr0, w2, h2, pyr1, pw1, ph1);
+        cam3ad_ocl_kernel_gauss_down_5_f32(pyr1, pw1, ph1, pyr2, pw2, ph2);
+        for (size_t i = 0u; i < (size_t)pw2 * ph2; i++) {
+            mrg2[i] = 0.25f * (pyr2[i * 4u] + pyr2[i * 4u + 1u] + pyr2[i * 4u + 2u] + pyr2[i * 4u + 3u]);
+        }
+        cam3ad_ocl_kernel_merge_laplace(mrg2, pyr2, pyr1, pw2, ph2, pw1, ph1, 1.0f, mrg1, (size_t)pw1, (size_t)ph1);
+        cam3ad_ocl_kernel_merge_laplace_u16(mrg1, pyr1, pyr0, pw1, ph1, w2, h2, 1.0f, mrg0, (size_t)w2, (size_t)h2);
+        cam3ad_ocl_kernel_tm_ratio(tmin, mrg0, w2, h2, 1.0f, 1.0f, 10.4f, 16.0f, trat, (size_t)w, (size_t)h);
+
+        dump_blob(out_dir, "gdown_u16", pyr1, (size_t)pw1 * ph1 * 4u * sizeof(float));
+        dump_blob(out_dir, "gdown_f32", pyr2, (size_t)pw2 * ph2 * 4u * sizeof(float));
+        dump_blob(out_dir, "mlap_f32",  mrg1, (size_t)pw1 * ph1 * sizeof(float));
+        dump_blob(out_dir, "mlap_u16",  mrg0, (size_t)w2 * h2 * sizeof(float));
+        dump_blob(out_dir, "tm_ratio",  trat, npix * sizeof(uint16_t));
+        free(pyr0); free(pyr1); free(pyr2); free(mrg2); free(mrg1); free(mrg0); free(tmin); free(trat);
+    }
+
     /* 4. End-to-end 8F Night MFNR & 3N+2S DeghostHDR */
     uint16_t *out_mfnr = (uint16_t *)malloc(npix * 2u);
     uint16_t *out_hdr  = (uint16_t *)malloc(npix * 2u);
@@ -1721,11 +1791,12 @@ def gate4e_scalar_vs_vector_bitexact(repo: pathlib.Path, cc: str, real_raw_dir: 
         bin_scal = tdp / "equiv_scalar"
         common = [
             cc, "-std=c11", "-O2", "-g", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
             "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
             f"-I{sys_inc}", f"-I{cam3ad}", f"-I{usr}",
         ]
-        subprocess.run(common + [*tus, "-lm", "-lz", "-lpthread", "-o", str(bin_fast)], check=True)
-        subprocess.run(common + ["-DCAM3AD_FORCE_SCALAR", *tus, "-lm", "-lz", "-lpthread", "-o", str(bin_scal)], check=True)
+        subprocess.run(common + [*tus, "-lm", "-lz", "-lpthread", "-o", str(bin_fast)], check=True, timeout=180)
+        subprocess.run(common + ["-DCAM3AD_FORCE_SCALAR", *tus, "-lm", "-lz", "-lpthread", "-o", str(bin_scal)], check=True, timeout=180)
 
         d_fast = tdp / "out_fast"
         d_scal = tdp / "out_scal"
@@ -1735,11 +1806,11 @@ def gate4e_scalar_vs_vector_bitexact(repo: pathlib.Path, cc: str, real_raw_dir: 
         env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
         extra = [real_raw_dir] if real_raw_dir else []
-        subprocess.run([str(bin_fast), str(d_fast)] + extra, env=env, check=True)
-        subprocess.run([str(bin_scal), str(d_scal)] + extra, env=env, check=True)
+        subprocess.run([str(bin_fast), str(d_fast)] + extra, env=env, check=True, timeout=180)
+        subprocess.run([str(bin_scal), str(d_scal)] + extra, env=env, check=True, timeout=180)
 
         blobs = sorted(p.name for p in d_scal.glob("*.bin"))
-        assert len(blobs) >= 16, f"Expected >=16 equiv blobs, got {len(blobs)}"
+        assert len(blobs) >= 21, f"Expected >=21 equiv blobs, got {len(blobs)}"
         total_bytes = 0
         for name in blobs:
             b_f = (d_fast / name).read_bytes()
@@ -1966,7 +2037,7 @@ def gate4f_wave8_job_pool_svm_diag_json(repo: pathlib.Path, cc: str) -> None:
         src.write_text(GATE4F_HARNESS_C, encoding="utf-8", newline="\n")
         subprocess.run([
             cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
             str(src),
             str(cam3ad / "cam3ad_m3_m4_fusion.c"),
@@ -1975,11 +2046,11 @@ def gate4f_wave8_job_pool_svm_diag_json(repo: pathlib.Path, cc: str) -> None:
             str(cam3ad / "bionic_elf.c"),
             str(cam3ad / "bionic_shims.c"),
             "-lm", "-lz", "-lpthread", "-o", str(exe),
-        ], check=True)
+        ], check=True, timeout=180)
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
         env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
-        res = subprocess.run([str(exe), str(tdp)], env=env, check=True, capture_output=True, text=True)
+        res = subprocess.run([str(exe), str(tdp)], env=env, check=True, capture_output=True, text=True, timeout=120)
         assert "GATE4F_WAVE8_JOB_POOL_SVM_DIAG_PASS" in res.stdout, res.stdout + res.stderr
 
         d_off = json.loads((tdp / "diag_offline.json").read_text(encoding="utf-8"))
@@ -2576,31 +2647,39 @@ def gate4g_wave9_50k_fuzz_and_burst_steadystate(repo: pathlib.Path, cc: str) -> 
     usr = repo / "userland"
     sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
     bsd_inc = repo / "patches/xnu-12377/added/bsd"
+    compilers = find_host_compilers(cc)
+    assert len(compilers) >= 1
 
     with tempfile.TemporaryDirectory(prefix="m3f_g4g_") as td:
         tdp = pathlib.Path(td)
         src = tdp / "g4g.c"
-        exe = tdp / "g4g_asan"
         src.write_text(GATE4G_HARNESS_C, encoding="utf-8", newline="\n")
-        subprocess.run([
-            cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
-            str(src),
-            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
-            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
-            str(cam3ad / "cam3ad_mfnr_network.c"),
-            str(cam3ad / "bionic_elf.c"),
-            str(cam3ad / "bionic_shims.c"),
-            "-lm", "-lz", "-lpthread", "-o", str(exe),
-        ], check=True)
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
-        res = subprocess.run([str(exe)], env=env, check=True, capture_output=True, text=True)
-        assert "GATE4G_WAVE9_50K_FUZZ_BURST_PASS" in res.stdout, res.stdout + res.stderr
-        line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4G_WAVE9_50K_FUZZ_BURST_PASS" in ln][0]
-        print(f"  [PASS] Gate 4G Wave 9 50k Concurrent Job-Pool/OOM/SVM Fuzz + 12-Shot Burst Steady-State (ASan+LSan+UBSan): {line}")
+        tc_names: list[str] = []
+        last_line = ""
+        for idx, (label, tc) in enumerate(compilers):
+            exe = tdp / f"g4g_asan_{idx}"
+            subprocess.run([
+                tc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+                str(src),
+                str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+                str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+                str(cam3ad / "cam3ad_mfnr_network.c"),
+                str(cam3ad / "bionic_elf.c"),
+                str(cam3ad / "bionic_shims.c"),
+                "-lm", "-lz", "-lpthread", "-o", str(exe),
+            ], check=True, timeout=180)
+            env = os.environ.copy()
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+            env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
+            res = subprocess.run([str(exe)], env=env, check=False, capture_output=True, text=True, timeout=180)
+            assert res.returncode == 0 and "GATE4G_WAVE9_50K_FUZZ_BURST_PASS" in res.stdout, (
+                f"[{label}] rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+            last_line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4G_WAVE9_50K_FUZZ_BURST_PASS" in ln][0]
+            tc_names.append(label)
+        print(f"  [PASS] Gate 4G Dual-Compiler ({'+'.join(tc_names)}) 50k x {len(tc_names)} Strict ASan+LSan+UBSan Job-Pool/OOM/SVM Fuzz + 12-Shot Burst: {last_line}")
 
 
 GATE4H_HARNESS_C = r'''
@@ -3088,69 +3167,472 @@ def gate4h_wave10_malformed_shm_fuzz_and_afunix_diag_cli(repo: pathlib.Path, cc:
             (libs6 / nm).write_bytes(b"\x7fELF")
 
         src = tdp / "g4h.c"
-        exe = tdp / "g4h_asan"
         src.write_text(GATE4H_HARNESS_C, encoding="utf-8", newline="\n")
-        subprocess.run([
-            cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
-            str(src),
-            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
-            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
-            str(cam3ad / "cam3ad_mfnr_network.c"),
-            str(cam3ad / "bionic_elf.c"),
-            str(cam3ad / "bionic_shims.c"),
-            "-lm", "-lz", "-lpthread", "-o", str(exe),
-        ], check=True)
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
-        res = subprocess.run([str(exe), str(tdp), str(libs4), str(libs6)],
-                             env=env, check=False, capture_output=True, text=True)
-        assert res.returncode == 0 and "GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS" in res.stdout, (
-            f"rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
-        )
+        compilers = find_host_compilers(cc)
+        tc_names: list[str] = []
+        last_line = ""
+        for idx, (label, tc) in enumerate(compilers):
+            exe = tdp / f"g4h_asan_{idx}"
+            out_sub = tdp / f"out_{idx}"
+            out_sub.mkdir()
+            subprocess.run([
+                tc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+                str(src),
+                str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+                str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+                str(cam3ad / "cam3ad_mfnr_network.c"),
+                str(cam3ad / "bionic_elf.c"),
+                str(cam3ad / "bionic_shims.c"),
+                "-lm", "-lz", "-lpthread", "-o", str(exe),
+            ], check=True, timeout=180)
+            env = os.environ.copy()
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+            env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
+            res = subprocess.run([str(exe), str(out_sub), str(libs4), str(libs6)],
+                                 env=env, check=False, capture_output=True, text=True, timeout=120)
+            assert res.returncode == 0 and "GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS" in res.stdout, (
+                f"[{label}] rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
 
-        d_off = json.loads((tdp / "g4h_offline.json").read_text(encoding="utf-8"))
-        d_on  = json.loads((tdp / "g4h_online.json").read_text(encoding="utf-8"))
-        d_bad = json.loads((tdp / "g4h_malformed.json").read_text(encoding="utf-8"))
+            d_off = json.loads((out_sub / "g4h_offline.json").read_text(encoding="utf-8"))
+            d_on  = json.loads((out_sub / "g4h_online.json").read_text(encoding="utf-8"))
+            d_bad = json.loads((out_sub / "g4h_malformed.json").read_text(encoding="utf-8"))
 
-        for obj in (d_off, d_on, d_bad):
-            assert obj["schema"] == "nx789j.cam3ad.diag.v1"
-            assert obj["readonly"] is True
-            assert obj["status"] == 0
-            assert obj["resident_threads"] == 0
-            assert obj["svm_cache_bytes"] == 0
-            assert obj["ocl_kernels"] == 32
-            assert obj["m3_ready"] is True and obj["m4_ready"] is True
+            for obj in (d_off, d_on, d_bad):
+                assert obj["schema"] == "nx789j.cam3ad.diag.v1"
+                assert obj["readonly"] is True
+                assert obj["status"] == 0
+                assert obj["resident_threads"] == 0
+                assert obj["svm_cache_bytes"] == 0
+                assert obj["ocl_kernels"] == 32
+                assert obj["m3_ready"] is True and obj["m4_ready"] is True
 
-        assert d_off["stock_libs_present"] == 4 and d_off["stock_libs_checked"] == 6
-        assert d_off["daemon_ping_ok"] is False and d_off["daemon_m3_status_ok"] is False and d_off["daemon_status"] == -1
+            assert d_off["stock_libs_present"] == 4 and d_off["stock_libs_checked"] == 6
+            assert d_off["daemon_ping_ok"] is False and d_off["daemon_m3_status_ok"] is False and d_off["daemon_status"] == -1
 
-        assert d_on["stock_libs_present"] == 6 and d_on["stock_libs_checked"] == 6
-        assert d_on["daemon_ping_ok"] is True and d_on["daemon_m3_status_ok"] is True
-        assert d_on["daemon_status"] == 0 and d_on["daemon_libs"] == 1 and d_on["daemon_sessions"] == 3
-        assert d_on["daemon_f3a"] == 1337 and d_on["daemon_fpd"] == 256
-        assert d_on["daemon_mfnr_ready"] == 1 and d_on["daemon_hdr_ready"] == 1 and d_on["daemon_udc_ready"] == 1
-        assert d_on["daemon_cur_rss_kb"] == 51200 and d_on["daemon_svm_live_kb"] == 0 and d_on["daemon_mf_shots"] == 19
+            assert d_on["stock_libs_present"] == 6 and d_on["stock_libs_checked"] == 6
+            assert d_on["daemon_ping_ok"] is True and d_on["daemon_m3_status_ok"] is True
+            assert d_on["daemon_status"] == 0 and d_on["daemon_libs"] == 1 and d_on["daemon_sessions"] == 3
+            assert d_on["daemon_f3a"] == 1337 and d_on["daemon_fpd"] == 256
+            assert d_on["daemon_mfnr_ready"] == 1 and d_on["daemon_hdr_ready"] == 1 and d_on["daemon_udc_ready"] == 1
+            assert d_on["daemon_cur_rss_kb"] == 51200 and d_on["daemon_svm_live_kb"] == 0 and d_on["daemon_mf_shots"] == 19
 
-        assert d_bad["stock_libs_present"] == 6
-        assert d_bad["daemon_ping_ok"] is False and d_bad["daemon_m3_status_ok"] is False and d_bad["daemon_status"] == -1
+            assert d_bad["stock_libs_present"] == 6
+            assert d_bad["daemon_ping_ok"] is False and d_bad["daemon_m3_status_ok"] is False and d_bad["daemon_status"] == -1
 
-        vcl_path = repo / "scripts/cam_eval/verify_cam_live.py"
-        if vcl_path.is_file():
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("_vcl_g4h", str(vcl_path))
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                if hasattr(mod, "parse_cam3ad_diag_json"):
-                    for jname in ("g4h_offline.json", "g4h_online.json", "g4h_malformed.json"):
-                        jp = mod.parse_cam3ad_diag_json((tdp / jname).read_text(encoding="utf-8"))
-                        assert jp["valid_json"] is True and jp["status"] == 0 and jp["resident_threads"] == 0
+            vcl_path = repo / "scripts/cam_eval/verify_cam_live.py"
+            if vcl_path.is_file():
+                import importlib.util
+                spec = importlib.util.spec_from_file_location(f"_vcl_g4h_{idx}", str(vcl_path))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    if hasattr(mod, "parse_cam3ad_diag_json"):
+                        for jname in ("g4h_offline.json", "g4h_online.json", "g4h_malformed.json"):
+                            jp = mod.parse_cam3ad_diag_json((out_sub / jname).read_text(encoding="utf-8"))
+                            assert jp["valid_json"] is True and jp["status"] == 0 and jp["resident_threads"] == 0
 
-        line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS" in ln][0]
-        print(f"  [PASS] Gate 4H Wave 10 Malformed-SHM/OOM Fuzz + Real AF_UNIX --diag-json Closed-Loop (ASan+LSan+UBSan): {line}")
+            last_line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS" in ln][0]
+            tc_names.append(label)
+        print(f"  [PASS] Gate 4H Dual-Compiler ({'+'.join(tc_names)}) Strict ASan+LSan+UBSan Malformed-SHM/OOM Fuzz + Real AF_UNIX --diag-json: {last_line}")
+
+
+GATE4I_TSAN_HARNESS_C = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+#define G4I_CAM3AD_MAGIC   0x43334144u
+#define G4I_CAM3AD_VERSION 1u
+#define G4I_CAM3AD_OP_PING 1u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t op;
+    uint32_t payload_bytes;
+} g4i_wire_hdr_t;
+
+typedef struct {
+    int32_t  status;
+    uint32_t libs_loaded;
+    uint32_t awb_ready;
+    uint32_t aec_ready;
+    uint32_t pdlib_ready;
+    uint32_t sessions;
+    uint64_t frames_3a;
+    uint64_t frames_pd;
+} g4i_wire_ping_t;
+
+typedef void *(*g4i_clSVMAlloc_fn)(void *, uint64_t, size_t, uint32_t);
+typedef void  (*g4i_clSVMFree_fn)(void *, void *);
+typedef void *(*g4i_clCreateBuffer_fn)(void *, uint64_t, size_t, void *, int32_t *);
+typedef int32_t (*g4i_clReleaseMemObject_fn)(void *);
+
+static g4i_clSVMAlloc_fn         g_fn_svm_alloc;
+static g4i_clSVMFree_fn          g_fn_svm_free;
+static g4i_clCreateBuffer_fn     g_fn_buf_create;
+static g4i_clReleaseMemObject_fn g_fn_buf_release;
+
+static int g_srv_stop = 0;
+static int g_srv_lfd = -1;
+static char g_sock_on[256];
+static char g_sock_off[256];
+static char g_libs_dir[256];
+
+static uint64_t g4i_rng(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static int g4i_write_all(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0u) {
+#ifdef MSG_NOSIGNAL
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+#else
+        ssize_t w = write(fd, p, n);
+#endif
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int g4i_read_all(int fd, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (n > 0u) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+static int g4i_bind_unix(const char *path)
+{
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    size_t plen = strlen(path);
+    if (plen >= sizeof(sa.sun_path)) { close(fd); return -1; }
+    memcpy(sa.sun_path, path, plen + 1u);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 16) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void *g4i_unix_server(void *arg)
+{
+    uint64_t *served_out = (uint64_t *)arg;
+    uint64_t served = 0ULL;
+    for (;;) {
+        int cfd = accept(g_srv_lfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (__atomic_load_n(&g_srv_stop, __ATOMIC_ACQUIRE) != 0) {
+            close(cfd);
+            break;
+        }
+        g4i_wire_hdr_t req;
+        if (g4i_read_all(cfd, &req, sizeof(req)) == 0 &&
+            req.magic == G4I_CAM3AD_MAGIC && req.version == G4I_CAM3AD_VERSION) {
+            if (req.op == G4I_CAM3AD_OP_PING) {
+                g4i_wire_hdr_t rh = { G4I_CAM3AD_MAGIC, G4I_CAM3AD_VERSION, G4I_CAM3AD_OP_PING, (uint32_t)sizeof(g4i_wire_ping_t) };
+                g4i_wire_ping_t rp;
+                memset(&rp, 0, sizeof(rp));
+                rp.status = 0; rp.libs_loaded = 1u; rp.awb_ready = 1u; rp.aec_ready = 1u;
+                rp.pdlib_ready = 1u; rp.sessions = 2u; rp.frames_3a = 900u; rp.frames_pd = 128u;
+                (void)g4i_write_all(cfd, &rh, sizeof(rh));
+                (void)g4i_write_all(cfd, &rp, sizeof(rp));
+                served++;
+            } else if (req.op == CAM3AD_OP_M3_STATUS) {
+                g4i_wire_hdr_t rh = { G4I_CAM3AD_MAGIC, G4I_CAM3AD_VERSION, CAM3AD_OP_M3_STATUS, (uint32_t)sizeof(cam3ad_m3_status_resp_t) };
+                cam3ad_m3_status_resp_t st;
+                memset(&st, 0, sizeof(st));
+                st.status = 0; st.mfnr_ready = 1u; st.hdr_ready = 1u; st.udc_ready = 1u;
+                st.cur_rss_kb = 42000u; st.svm_live_kb = 0u; st.mf_shots_served = 24u;
+                (void)g4i_write_all(cfd, &rh, sizeof(rh));
+                (void)g4i_write_all(cfd, &st, sizeof(st));
+                served++;
+            }
+        }
+        close(cfd);
+    }
+    *served_out = served;
+    return NULL;
+}
+
+typedef struct {
+    uint64_t sum[8];
+} g4i_par_ctx_t;
+
+static void g4i_par_fn(int b, int e, int tid, void *vctx)
+{
+    g4i_par_ctx_t *c = (g4i_par_ctx_t *)vctx;
+    uint64_t acc = 0ULL;
+    for (int i = b; i < e; i++) acc += (uint64_t)(i * 3 + 1);
+    if (tid >= 0 && tid < 8) c->sum[tid] += acc;
+}
+
+typedef struct {
+    int      role;
+    int      ops;
+    uint64_t done;
+} g4i_worker_arg_t;
+
+static void *g4i_worker(void *varg)
+{
+    g4i_worker_arg_t *wa = (g4i_worker_arg_t *)varg;
+    uint64_t rng = 0x51a70001ULL ^ ((uint64_t)(wa->role + 1) * 0x9e3779b97f4a7c15ULL);
+    uint64_t done = 0ULL;
+
+    if (wa->role == 0) {
+        /* T0: Job-pool lifecycle + parallel_for + SVM slab reuse + hot mem_limit transitions */
+        void *svms[8] = { 0 };
+        bool in_scope = false;
+        for (int i = 0; i < wa->ops; i++) {
+            uint64_t r = g4i_rng(&rng);
+            unsigned act = (unsigned)(r & 7u);
+            if (act == 0u) {
+                if (!in_scope) { cam3ad_ocl_job_scope_begin(); in_scope = true; }
+                else           { cam3ad_ocl_job_scope_end();   in_scope = false; }
+            } else if (act == 1u) {
+                g4i_par_ctx_t pctx;
+                memset(&pctx, 0, sizeof(pctx));
+                cam3ad_ocl_parallel_for_tid(256, 32, g4i_par_fn, &pctx);
+            } else if (act == 2u) {
+                const size_t caps[4] = { 0u, 256u * 1024u, 2u * 1024u * 1024u, 16u * 1024u * 1024u };
+                cam3ad_stock_opencl_set_mem_limit(caps[(r >> 4) & 3u]);
+            } else {
+                unsigned sl = (unsigned)((r >> 8) & 7u);
+                if (svms[sl] != NULL) {
+                    g_fn_svm_free(NULL, svms[sl]);
+                    svms[sl] = NULL;
+                } else {
+                    const size_t szs[4] = { 4096u, 65536u, 131072u, 262144u };
+                    svms[sl] = g_fn_svm_alloc(NULL, 0ULL, szs[(r >> 12) & 3u], 64u);
+                }
+            }
+            done++;
+        }
+        for (int k = 0; k < 8; k++) if (svms[k] != NULL) g_fn_svm_free(NULL, svms[k]);
+        if (in_scope) cam3ad_ocl_job_scope_end();
+        cam3ad_stock_opencl_set_mem_limit(0u);
+    } else if (wa->role == 1) {
+        /* T1: Concurrent clCreateBuffer/Release + get_stats + reset_stats + telemetry reads */
+        void *bufs[8] = { 0 };
+        for (int i = 0; i < wa->ops; i++) {
+            uint64_t r = g4i_rng(&rng);
+            unsigned act = (unsigned)(r & 7u);
+            if (act < 4u) {
+                unsigned sl = (unsigned)((r >> 4) & 7u);
+                if (bufs[sl] != NULL) {
+                    (void)g_fn_buf_release(bufs[sl]);
+                    bufs[sl] = NULL;
+                } else {
+                    int32_t err = 0;
+                    bufs[sl] = g_fn_buf_create(NULL, 0ULL, 4096u + ((r >> 8) & 8191u), NULL, &err);
+                }
+            } else if (act == 4u) {
+                cam3ad_stock_opencl_stats_t st;
+                cam3ad_stock_opencl_get_stats(&st);
+                (void)st.svm_live_bytes;
+            } else if (act == 5u) {
+                cam3ad_stock_opencl_reset_stats();
+            } else if (act == 6u) {
+                (void)cam3ad_ocl_job_pool_active_workers();
+            } else {
+                (void)cam3ad_ocl_svm_cache_bytes();
+            }
+            done++;
+        }
+        for (int k = 0; k < 8; k++) if (bufs[k] != NULL) (void)g_fn_buf_release(bufs[k]);
+    } else if (wa->role == 2) {
+        /* T2: Concurrent real AF_UNIX online --diag-json probes + format_diag_json */
+        char jbuf[4096];
+        for (int i = 0; i < wa->ops; i++) {
+            if ((i & 31) == 0) {
+                int n = cam3ad_m3_probe_diag_json(g_libs_dir, g_sock_on, jbuf, sizeof(jbuf));
+                assert(n > 0 && strstr(jbuf, "\"daemon_ping_ok\": true") != NULL);
+            } else {
+                cam3ad_m3_diag_snapshot_t snap;
+                memset(&snap, 0, sizeof(snap));
+                snap.m3_ready = true; snap.m4_ready = true;
+                snap.lib_dir = g_libs_dir; snap.ipc_sock = g_sock_on;
+                snap.stock_libs_present = 6u; snap.stock_libs_checked = 6u;
+                int n = cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf));
+                assert(n > 0 && strstr(jbuf, "nx789j.cam3ad.diag.v1") != NULL);
+            }
+            done++;
+        }
+    } else {
+        /* T3: Concurrent offline --diag-json probes + ping line formatting + job_pool queries */
+        char jbuf[4096];
+        char pbuf[512];
+        for (int i = 0; i < wa->ops; i++) {
+            if ((i & 31) == 0) {
+                int n = cam3ad_m3_probe_diag_json(g_libs_dir, g_sock_off, jbuf, sizeof(jbuf));
+                assert(n > 0 && strstr(jbuf, "\"daemon_ping_ok\": false") != NULL);
+            } else {
+                int n = cam3ad_m3_format_ping_line(0, 1u, 1u, 1u, 1u, 2u, 100ULL + (uint64_t)i, 20ULL, pbuf, sizeof(pbuf));
+                assert(n > 0 && strncmp(pbuf, "CAM3AD_PING_OK ", 15u) == 0);
+            }
+            done++;
+        }
+    }
+    wa->done = done;
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc >= 3);
+    signal(SIGPIPE, SIG_IGN);
+    snprintf(g_sock_on,  sizeof(g_sock_on),  "%s/g4i_online.sock",  argv[1]);
+    snprintf(g_sock_off, sizeof(g_sock_off), "%s/g4i_offline.sock", argv[1]);
+    snprintf(g_libs_dir, sizeof(g_libs_dir), "%s", argv[2]);
+    unlink(g_sock_off);
+
+    g_fn_svm_alloc   = (g4i_clSVMAlloc_fn)(uintptr_t)cam3ad_stock_opencl_lookup_sym("clSVMAlloc");
+    g_fn_svm_free    = (g4i_clSVMFree_fn)(uintptr_t)cam3ad_stock_opencl_lookup_sym("clSVMFree");
+    g_fn_buf_create  = (g4i_clCreateBuffer_fn)(uintptr_t)cam3ad_stock_opencl_lookup_sym("clCreateBuffer");
+    g_fn_buf_release = (g4i_clReleaseMemObject_fn)(uintptr_t)cam3ad_stock_opencl_lookup_sym("clReleaseMemObject");
+    assert(g_fn_svm_alloc && g_fn_svm_free && g_fn_buf_create && g_fn_buf_release);
+
+    g_srv_lfd = g4i_bind_unix(g_sock_on);
+    assert(g_srv_lfd >= 0);
+    uint64_t srv_served = 0ULL;
+    pthread_t th_srv;
+    assert(pthread_create(&th_srv, NULL, g4i_unix_server, &srv_served) == 0);
+
+    const int ops_per_t = 6250; /* 4 threads x 6250 = 25,000 concurrent TSan ops per toolchain */
+    g4i_worker_arg_t args[4];
+    pthread_t th[4];
+    for (int t = 0; t < 4; t++) {
+        args[t].role = t;
+        args[t].ops  = ops_per_t;
+        args[t].done = 0ULL;
+        assert(pthread_create(&th[t], NULL, g4i_worker, &args[t]) == 0);
+    }
+    uint64_t total_ops = 0ULL;
+    for (int t = 0; t < 4; t++) {
+        assert(pthread_join(th[t], NULL) == 0);
+        total_ops += args[t].done;
+    }
+
+    /* Cleanly wake and stop mock AF_UNIX server thread */
+    __atomic_store_n(&g_srv_stop, 1, __ATOMIC_RELEASE);
+    int wfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (wfd >= 0) {
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        size_t plen = strlen(g_sock_on);
+        if (plen < sizeof(sa.sun_path)) {
+            memcpy(sa.sun_path, g_sock_on, plen + 1u);
+            (void)connect(wfd, (struct sockaddr *)&sa, sizeof(sa));
+        }
+        close(wfd);
+    }
+    assert(pthread_join(th_srv, NULL) == 0);
+    close(g_srv_lfd);
+    unlink(g_sock_on);
+
+    cam3ad_stock_opencl_stats_t st;
+    cam3ad_stock_opencl_get_stats(&st);
+    assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u && cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    assert(total_ops == 25000ULL && srv_served >= 300ULL);
+    printf("GATE4I_WAVE11_4T_TSAN_ZERO_RACE_PASS ops=%llu afunix_served=%llu live_svm=0 live_buf=0 res_thr=0\n",
+           (unsigned long long)total_ops, (unsigned long long)srv_served);
+    return 0;
+}
+'''
+
+
+def gate4i_wave11_dual_compiler_4t_tsan(repo: pathlib.Path, cc: str) -> None:
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+    bsd_inc = repo / "patches/xnu-12377/added/bsd"
+    compilers = find_host_compilers(cc)
+    assert len(compilers) >= 1
+
+    with tempfile.TemporaryDirectory(prefix="m3f_g4i_tsan_") as td:
+        tdp = pathlib.Path(td)
+        libs6 = tdp / "libs6"
+        libs6.mkdir()
+        for nm in ("libcamxcoreutils.so", "com.qti.stats.awb.so", "com.qti.stats.aec.so",
+                   "com.qti.stats.pdlib.so", "libmfnr_network.so", "libdehaze_nvx.so"):
+            (libs6 / nm).write_bytes(b"\x7fELF")
+        src = tdp / "g4i_tsan.c"
+        src.write_text(GATE4I_TSAN_HARNESS_C, encoding="utf-8", newline="\n")
+
+        tc_names: list[str] = []
+        last_line = ""
+        for idx, (label, tc) in enumerate(compilers):
+            exe = tdp / f"g4i_tsan_{idx}"
+            out_sub = tdp / f"run_{idx}"
+            out_sub.mkdir()
+            subprocess.run([
+                tc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread", "-fno-omit-frame-pointer",
+                f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+                str(src),
+                str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+                str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+                str(cam3ad / "cam3ad_mfnr_network.c"),
+                str(cam3ad / "bionic_elf.c"),
+                str(cam3ad / "bionic_shims.c"),
+                "-lm", "-lz", "-lpthread", "-o", str(exe),
+            ], check=True, timeout=180)
+            env = os.environ.copy()
+            env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+            cmd = wrap_setarch_r([str(exe), str(out_sub), str(libs6)])
+            res = subprocess.run(cmd, env=env, check=False, capture_output=True, text=True, timeout=120)
+            assert res.returncode == 0 and "GATE4I_WAVE11_4T_TSAN_ZERO_RACE_PASS" in res.stdout, (
+                f"[{label} TSan] rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+            last_line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4I_WAVE11_4T_TSAN_ZERO_RACE_PASS" in ln][0]
+            tc_names.append(label)
+        print(f"  [PASS] Gate 4I Wave 11 Dual-Compiler ({'+'.join(tc_names)}) 4T ThreadSanitizer (25k x {len(tc_names)} ops, setarch -R): {last_line}")
 
 
 def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
@@ -3230,6 +3712,7 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                 ("m3_unpack_raw10_rows", [r"\btbl\b", r"\bushl\b", r"\bushll\b"]),
                 ("m3_pack_raw10_rows",   [r"\bumin\b", r"\bshrn\b"]),
                 ("m3_mfnr_merge_rows",   [r"\bfsqrt\b[^\n]*\.4s", r"\bfdiv\b[^\n]*\.4s", r"\b(?:bsl|bit|bif)\b"]),
+                ("m3_hdr_pass_b_rows",   [r"\bld2\b", r"\bfdiv\b[^\n]*\.4s", r"\bst2\b"]),
             ]:
                 m = re.search(rf"(?:<)?_{re.escape(fn_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_fus, re.S)
                 assert m is not None, f"Missing ARM64 symbol _{fn_tok}"
@@ -3251,6 +3734,11 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                 ("ocl_mean_blur_5_port_strip",     None,                     [r"\buadd[lw]\b", r"\bsqdmulh\b[^\n]*\.8h"]),
                 ("ocl_mismatch_strip",             None,                     [r"\bld4\b", r"\buadd[lw]\b", r"\bfmax(?:nm)?\b[^\n]*\.4s"]),
                 ("ocl_ghost_mask_strip",           None,                     [r"\bcmhi\b[^\n]*\.8h", r"\band\b[^\n]*\.8b", r"\b(?:umaxv|fmov)\b"]),
+                ("ocl_gdown_u16_strip",            None,                     [r"\buaddl\b", r"\b(?:mla|shl)\b[^\n]*\.4s", r"\bfmul\b[^\n]*\.4s"]),
+                ("ocl_gdown_f32_strip",            None,                     [r"\bfadd\b[^\n]*\.4s", r"\bf(?:mul|mla)\b[^\n]*\.4s"]),
+                ("ocl_merge_laplace_f32_strip",    None,                     [r"\bfadd\b[^\n]*\.4s", r"\bf(?:mul|mla)\b[^\n]*\.4s", r"\bfsub\b[^\n]*\.4s"]),
+                ("ocl_merge_laplace_u16_strip",    None,                     [r"\bushll\b", r"\bucvtf\b[^\n]*\.4s", r"\bfsub\b[^\n]*\.4s"]),
+                ("ocl_tm_ratio_strip",             None,                     [r"\bfdiv\b[^\n]*\.4s", r"\bfcvtnu\b[^\n]*\.4s", r"\bst2\b"]),
             ]:
                 m = re.search(rf"(?:<)?_{re.escape(fn_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_ocl, re.S)
                 assert m is not None, f"Missing ARM64 symbol _{fn_tok}"
@@ -3261,12 +3749,9 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                         body += "\n" + m2.group(1)
                 for pat in pats:
                     assert re.search(pat, body), f"Expected NEON instruction {pat} in _{fn_tok}!"
-            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 17/17 kernels verified "
-                  "(tbl/ushll, umin/shrn, fsqrt.4s/fdiv.4s/bsl, uaddl/w, mla.4s, ld2/fcvtnu.4s, "
-                  "raw_to_wb ld2/st2, hdr_merge ld2/fmul.4s/st2, tm_pre ld2/fdiv.4s/fmax.4s, "
-                  "gen_merge fcvtnu.4s/st4, dpc ld2/umax.4h/umaxv, cal_mean_down uadd/fcvtnu.4s, "
-                  "cal_tile_var uaddw/umin/umax/fdiv.4s, mean_blur_5(L+P) sqdmulh.8h/ext, "
-                  "mismatch ld4/fmax.4s, ghost cmhi.8h/umaxv) + scalar fallback -Werror OK")
+            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 23/23 kernels verified "
+                  "(4 fusion + 19 OpenCL: unpack/pack/mfnr_merge/hdr_pass_b + 14 W7-W10 + "
+                  "gdown_u16/gdown_f32/mlap_f32/mlap_u16/tm_ratio) + scalar fallback -Werror OK")
 
 
 def main() -> int:
@@ -3285,6 +3770,7 @@ def main() -> int:
     gate4f_wave8_job_pool_svm_diag_json(repo, cc)
     gate4g_wave9_50k_fuzz_and_burst_steadystate(repo, cc)
     gate4h_wave10_malformed_shm_fuzz_and_afunix_diag_cli(repo, cc)
+    gate4i_wave11_dual_compiler_4t_tsan(repo, cc)
     gate5_cross_compile_dual_arch(repo)
     print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
     return 0

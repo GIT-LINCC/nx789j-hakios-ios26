@@ -2333,6 +2333,38 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 	uint64_t local_cnt = 0ULL;
 	uint64_t cb = 0ULL, ca = 0ULL, rec = 0ULL;
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_bl    = vdupq_n_f32(black_level);
+	const float32x4_t v_wl    = vdupq_n_f32(white_level);
+	const float32x4_t v_zero  = vdupq_n_f32(0.0f);
+	const float32x4_t v_half  = vdupq_n_f32(0.5f);
+	const float32x4_t v_one   = vdupq_n_f32(1.0f);
+	const float32x4_t v_qtr   = vdupq_n_f32(0.25f);
+	const float32x4_t v_070   = vdupq_n_f32(0.70f);
+	const float32x4_t v_030   = vdupq_n_f32(0.30f);
+	const float32x4_t v_wb0   = vdupq_n_f32(wb0);
+	const float32x4_t v_wb1   = vdupq_n_f32(wb1);
+	const float32x4_t v_wb2   = vdupq_n_f32(wb2);
+	const float32x4_t v_wb3   = vdupq_n_f32(wb3);
+	const float32x4_t v_nsc   = vdupq_n_f32(norm_scale);
+	const float32x4_t v_adrc  = vdupq_n_f32(raw_adrc);
+	const float32x4_t v_ksh   = vdupq_n_f32(k_sh);
+	const float32x4_t v_yhi   = vdupq_n_f32(y_hi);
+	const float32x4_t v_eps   = vdupq_n_f32(1e-6f);
+	const float32x4_t v_045   = vdupq_n_f32(0.045f);
+	const float32x4_t v_005   = vdupq_n_f32(0.05f);
+	const float32x4_t v_inv15 = vdupq_n_f32(1.0f / 0.15f);
+	const float32x4_t v_16    = vdupq_n_f32(16.0f);
+	const float32x4_t v_090   = vdupq_n_f32(0.90f);
+	const float32x4_t v_112   = vdupq_n_f32(1.12f);
+	const float32x4_t v_975   = vdupq_n_f32(0.975f);
+	const float32x4_t v_0005  = vdupq_n_f32(0.005f);
+	const float32x4_t v_035   = vdupq_n_f32(0.35f);
+	const float32x4_t v_ehdr  = vdupq_n_f32(eff_hdr_gain);
+	const uint16x4_t  v_cthr  = vdup_n_u16(clip_thr);
+	const uint16x4_t  v_u1    = vdup_n_u16(1u);
+#endif
+
 	for (int qy = qy0; qy < qy1; qy++) {
 		const size_t r0 = (size_t)(qy * 2) * (size_t)w;
 		const size_t r1 = r0 + (size_t)w;
@@ -2340,7 +2372,130 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 		const int qy_p = (qy + 8 < h2) ? (qy + 8) : (h2 - 1);
 		const size_t rm = (size_t)(qy_m * 2) * (size_t)w;
 		const size_t rp = (size_t)(qy_p * 2) * (size_t)w;
-		for (int qx = 0; qx < w2; qx++) {
+		int qx = 0;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+		for (; qx + 4 <= w2; qx += 4) {
+			const size_t x0 = (size_t)(qx * 2);
+			const float32x4x2_t h0 = vld2q_f32(hdr_f32 + r0 + x0);
+			const float32x4x2_t h1 = vld2q_f32(hdr_f32 + r1 + x0);
+			const float32x4_t vs0 = vsubq_f32(h0.val[0], v_bl);
+			const float32x4_t vs1 = vsubq_f32(h0.val[1], v_bl);
+			const float32x4_t vs2 = vsubq_f32(h1.val[0], v_bl);
+			const float32x4_t vs3 = vsubq_f32(h1.val[1], v_bl);
+			const float32x4_t vc0 = vmaxq_f32(vs0, v_zero);
+			const float32x4_t vc1 = vmaxq_f32(vs1, v_zero);
+			const float32x4_t vc2 = vmaxq_f32(vs2, v_zero);
+			const float32x4_t vc3 = vmaxq_f32(vs3, v_zero);
+			const float32x4_t vrmax = vmaxq_f32(vmaxq_f32(vc0, vc1), vmaxq_f32(vc2, vc3));
+			const float32x4_t vrmax_n = vmulq_f32(vrmax, v_nsc);
+			const float32x4_t vw0 = vmulq_f32(vc0, v_wb0);
+			const float32x4_t vw1 = vmulq_f32(vc1, v_wb1);
+			const float32x4_t vw2 = vmulq_f32(vc2, v_wb2);
+			const float32x4_t vw3 = vmulq_f32(vc3, v_wb3);
+			const float32x4_t vwb_avg = vmulq_f32(v_qtr, vaddq_f32(vaddq_f32(vw0, vw1), vaddq_f32(vw2, vw3)));
+			const float32x4_t vwb_max = vmaxq_f32(vmaxq_f32(vw0, vw1), vmaxq_f32(vw2, vw3));
+			const float32x4_t vlum = vaddq_f32(vmulq_f32(v_070, vwb_avg), vmulq_f32(v_030, vwb_max));
+			const float32x4_t vxnorm = vmulq_f32(vmaxq_f32(vrmax, vlum), v_nsc);
+
+			float32x4_t vgbase = vdivq_f32(v_adrc, vaddq_f32(v_one, vmulq_f32(v_ksh, vxnorm)));
+			const float32x4_t vybase = vmulq_f32(vxnorm, vgbase);
+			const uint32x4_t vsh_m = vandq_u32(vcgtq_f32(vybase, v_yhi), vcgtq_f32(vxnorm, v_eps));
+			if (__builtin_expect(vmaxvq_u32(vsh_m) != 0u, 0)) {
+				const float32x4_t vex = vsubq_f32(vybase, v_yhi);
+				const float32x4_t vycap = vaddq_f32(v_yhi, vmulq_f32(v_045, vdivq_f32(vex, vaddq_f32(v_045, vex))));
+				vgbase = vbslq_f32(vsh_m, vdivq_f32(vycap, vmaxq_f32(vxnorm, v_eps)), vgbase);
+			}
+
+			float32x4_t vgnorm = vgbase;
+			const uint32x4_t vgt05 = vcgtq_f32(vxnorm, v_005);
+			if (vmaxvq_u32(vgt05) != 0u) {
+				float32x4_t vrcur, vravg;
+				if (__builtin_expect(qx >= 8 && qx + 11 < w2, 1)) {
+					const uint16x4_t rc = vld2_u16(ratio_u16 + r0 + x0).val[0];
+					const uint16x4_t rl = vld2_u16(ratio_u16 + r0 + (size_t)((qx - 8) * 2)).val[0];
+					const uint16x4_t rr = vld2_u16(ratio_u16 + r0 + (size_t)((qx + 8) * 2)).val[0];
+					const uint16x4_t rt = vld2_u16(ratio_u16 + rm + x0).val[0];
+					const uint16x4_t rb = vld2_u16(ratio_u16 + rp + x0).val[0];
+					vrcur = vcvtq_f32_u32(vmovl_u16(rc));
+					const float32x4_t vsum_r = vaddq_f32(
+					    vaddq_f32(vcvtq_f32_u32(vmovl_u16(rl)), vcvtq_f32_u32(vmovl_u16(rr))),
+					    vaddq_f32(vcvtq_f32_u32(vmovl_u16(rt)), vcvtq_f32_u32(vmovl_u16(rb))));
+					vravg = vmulq_f32(v_qtr, vsum_r);
+				} else {
+					float rc4[4], ra4[4];
+					for (int k = 0; k < 4; k++) {
+						const int qxk = qx + k;
+						const size_t xk = (size_t)(qxk * 2);
+						const int qx_m = (qxk >= 8) ? (qxk - 8) : 0;
+						const int qx_p = (qxk + 8 < w2) ? (qxk + 8) : (w2 - 1);
+						rc4[k] = (float)ratio_u16[r0 + xk];
+						ra4[k] = 0.25f * (
+						    ((float)ratio_u16[r0 + (size_t)(qx_m * 2)] + (float)ratio_u16[r0 + (size_t)(qx_p * 2)]) +
+						    ((float)ratio_u16[rm + xk] + (float)ratio_u16[rp + xk]));
+					}
+					vrcur = vld1q_f32(rc4);
+					vravg = vld1q_f32(ra4);
+				}
+				const uint32x4_t vmod_m = vandq_u32(vgt05, vcgtq_f32(vravg, v_16));
+				const float32x4_t vmod = vminq_f32(vmaxq_f32(vdivq_f32(vrcur, vmaxq_f32(vravg, v_one)), v_090), v_112);
+				const float32x4_t vdet = vminq_f32(vmaxq_f32(vmulq_f32(vsubq_f32(vxnorm, v_005), v_inv15), v_zero), v_one);
+				const float32x4_t vadj = vmulq_f32(vgbase, vaddq_f32(v_one, vmulq_f32(vdet, vsubq_f32(vmod, v_one))));
+				vgnorm = vbslq_f32(vmod_m, vadj, vgbase);
+			}
+
+			const uint32x4_t vcap_m = vandq_u32(vcgtq_f32(vmulq_f32(vrmax_n, vgnorm), v_975), vcgtq_f32(vrmax_n, v_eps));
+			if (__builtin_expect(vmaxvq_u32(vcap_m) != 0u, 0)) {
+				vgnorm = vbslq_f32(vcap_m, vdivq_f32(v_975, vmaxq_f32(vrmax_n, v_eps)), vgnorm);
+			}
+
+			const uint32x4_t vmid_m = vandq_u32(vcgeq_f32(vxnorm, v_0005), vcleq_f32(vxnorm, v_035));
+			if (vmaxvq_u32(vmid_m) != 0u) {
+				uint32_t m4[4];
+				float g4[4];
+				vst1q_u32(m4, vmid_m);
+				vst1q_f32(g4, vgnorm);
+				for (int k = 0; k < 4; k++) {
+					if (m4[k] != 0u) {
+						local_sum += (double)g4[k];
+						local_cnt++;
+					}
+				}
+			}
+
+			const float32x4_t vghdr = vmulq_f32(vgnorm, v_ehdr);
+			const float32x4_t vp0 = vminq_f32(vmaxq_f32(vaddq_f32(vmulq_f32(vs0, vghdr), v_bl), v_zero), v_wl);
+			const float32x4_t vp1 = vminq_f32(vmaxq_f32(vaddq_f32(vmulq_f32(vs1, vghdr), v_bl), v_zero), v_wl);
+			const float32x4_t vp2 = vminq_f32(vmaxq_f32(vaddq_f32(vmulq_f32(vs2, vghdr), v_bl), v_zero), v_wl);
+			const float32x4_t vp3 = vminq_f32(vmaxq_f32(vaddq_f32(vmulq_f32(vs3, vghdr), v_bl), v_zero), v_wl);
+
+			uint16x4x2_t vo0, vo1;
+			vo0.val[0] = vmovn_u32(vcvtq_u32_f32(vaddq_f32(vp0, v_half)));
+			vo0.val[1] = vmovn_u32(vcvtq_u32_f32(vaddq_f32(vp1, v_half)));
+			vo1.val[0] = vmovn_u32(vcvtq_u32_f32(vaddq_f32(vp2, v_half)));
+			vo1.val[1] = vmovn_u32(vcvtq_u32_f32(vaddq_f32(vp3, v_half)));
+			vst2_u16(out_raw + r0 + x0, vo0);
+			vst2_u16(out_raw + r1 + x0, vo1);
+
+			if (norm0 != NULL) {
+				const uint16x4x2_t vn0 = vld2_u16(norm0 + r0 + x0);
+				const uint16x4x2_t vn1 = vld2_u16(norm0 + r1 + x0);
+				const uint16x4_t b0 = vcge_u16(vn0.val[0], v_cthr), a0 = vcge_u16(vo0.val[0], v_cthr);
+				const uint16x4_t b1 = vcge_u16(vn0.val[1], v_cthr), a1 = vcge_u16(vo0.val[1], v_cthr);
+				const uint16x4_t b2 = vcge_u16(vn1.val[0], v_cthr), a2 = vcge_u16(vo1.val[0], v_cthr);
+				const uint16x4_t b3 = vcge_u16(vn1.val[1], v_cthr), a3 = vcge_u16(vo1.val[1], v_cthr);
+				const uint16x4_t sb = vadd_u16(vadd_u16(vand_u16(b0, v_u1), vand_u16(b1, v_u1)),
+				                               vadd_u16(vand_u16(b2, v_u1), vand_u16(b3, v_u1)));
+				const uint16x4_t sa = vadd_u16(vadd_u16(vand_u16(a0, v_u1), vand_u16(a1, v_u1)),
+				                               vadd_u16(vand_u16(a2, v_u1), vand_u16(a3, v_u1)));
+				const uint16x4_t sr = vadd_u16(vadd_u16(vand_u16(vbic_u16(b0, a0), v_u1), vand_u16(vbic_u16(b1, a1), v_u1)),
+				                               vadd_u16(vand_u16(vbic_u16(b2, a2), v_u1), vand_u16(vbic_u16(b3, a3), v_u1)));
+				cb  += (uint64_t)vaddlv_u16(sb);
+				ca  += (uint64_t)vaddlv_u16(sa);
+				rec += (uint64_t)vaddlv_u16(sr);
+			}
+		}
+#endif
+		for (; qx < w2; qx++) {
 			const size_t x0 = (size_t)(qx * 2);
 			const float s0 = hdr_f32[r0 + x0]      - black_level;
 			const float s1 = hdr_f32[r0 + x0 + 1u] - black_level;
@@ -2356,7 +2511,7 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 			const float w1 = c1 * wb1;
 			const float w2v = c2 * wb2;
 			const float w3 = c3 * wb3;
-			const float wb_avg = 0.25f * (w0 + w1 + w2v + w3);
+			const float wb_avg = 0.25f * ((w0 + w1) + (w2v + w3));
 			const float wb_max = fmaxf(fmaxf(w0, w1), fmaxf(w2v, w3));
 			const float lum_lin = 0.70f * wb_avg + 0.30f * wb_max;
 			const float x_norm = fmaxf(rmax, lum_lin) * norm_scale;
@@ -2375,13 +2530,13 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 				const int qx_p = (qx + 8 < w2) ? (qx + 8) : (w2 - 1);
 				const float r_cur = (float)ratio_u16[r0 + x0];
 				const float r_avg = 0.25f * (
-				    (float)ratio_u16[r0 + (size_t)(qx_m * 2)] +
-				    (float)ratio_u16[r0 + (size_t)(qx_p * 2)] +
-				    (float)ratio_u16[rm + x0] +
-				    (float)ratio_u16[rp + x0]);
+				    ((float)ratio_u16[r0 + (size_t)(qx_m * 2)] +
+				     (float)ratio_u16[r0 + (size_t)(qx_p * 2)]) +
+				    ((float)ratio_u16[rm + x0] +
+				     (float)ratio_u16[rp + x0]));
 				if (r_avg > 16.0f) {
 					float local_mod = m3_clamp_f(r_cur / r_avg, 0.90f, 1.12f);
-					float detail_amt = m3_clamp_f((x_norm - 0.05f) / 0.15f, 0.0f, 1.0f);
+					float detail_amt = m3_clamp_f((x_norm - 0.05f) * (1.0f / 0.15f), 0.0f, 1.0f);
 					g_norm = g_base * (1.0f + detail_amt * (local_mod - 1.0f));
 				}
 			}
@@ -3506,7 +3661,7 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 
 #if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 	const bool neon_enabled = true;
-	const uint32_t neon_kernels = 17u;
+	const uint32_t neon_kernels = 23u;
 #else
 	const bool neon_enabled = false;
 	const uint32_t neon_kernels = 0u;

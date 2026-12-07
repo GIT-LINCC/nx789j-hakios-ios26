@@ -919,6 +919,12 @@ ocl_gdown_u16_strip(int y0, int y1, void *vctx)
 	const int src_width = p->src_width, src_height = p->src_height, dst_width = p->dst_width;
 	const int dx_in_end = (src_width >= 4) ? ((src_width - 3) / 2 + 1) : 0;
 	const int dx_hi = (dx_in_end < dst_width) ? dx_in_end : dst_width;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_4    = vdupq_n_f32(4.0f);
+	const float32x4_t v_6    = vdupq_n_f32(6.0f);
+	const float32x4_t v_16th = vdupq_n_f32(0.0625f);
+	const uint32x4_t  v_u6   = vdupq_n_u32(6u);
+#endif
 
 	for (int dy = y0; dy < y1; dy++) {
 		const uint16_t *rows[5];
@@ -929,6 +935,43 @@ ocl_gdown_u16_strip(int y0, int y1, void *vctx)
 		}
 		float *out_row = dst + (size_t)dy * (size_t)dst_width * 4u;
 		for (int dx = 0; dx < dst_width; dx++) {
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+			float32x4_t hv[5];
+			if (__builtin_expect(dx >= 1 && dx < dx_hi, 1)) {
+				const size_t base = (size_t)(dx * 2 - 2) * 4u;
+				for (int j = 0; j < 5; j++) {
+					const uint16_t *rp = rows[j] + base;
+					const uint16x4_t p0 = vld1_u16(rp + 0);
+					const uint16x4_t p1 = vld1_u16(rp + 4);
+					const uint16x4_t p2 = vld1_u16(rp + 8);
+					const uint16x4_t p3 = vld1_u16(rp + 12);
+					const uint16x4_t p4 = vld1_u16(rp + 16);
+					uint32x4_t s = vaddq_u32(vaddl_u16(p0, p4), vshlq_n_u32(vaddl_u16(p1, p3), 2));
+					s = vmlaq_u32(s, vmovl_u16(p2), v_u6);
+					hv[j] = vmulq_f32(vcvtq_f32_u32(s), v_16th);
+				}
+			} else {
+				int lx[5];
+				for (int i = 0; i < 5; i++) {
+					const int x = dx * 2 + i - 2;
+					lx[i] = (x >= 0 && x < src_width) ? x : ocl_extrapolate(x, src_width);
+				}
+				for (int j = 0; j < 5; j++) {
+					const uint16_t *row = rows[j];
+					const uint16x4_t p0 = vld1_u16(row + (size_t)lx[0] * 4u);
+					const uint16x4_t p1 = vld1_u16(row + (size_t)lx[1] * 4u);
+					const uint16x4_t p2 = vld1_u16(row + (size_t)lx[2] * 4u);
+					const uint16x4_t p3 = vld1_u16(row + (size_t)lx[3] * 4u);
+					const uint16x4_t p4 = vld1_u16(row + (size_t)lx[4] * 4u);
+					uint32x4_t s = vaddq_u32(vaddl_u16(p0, p4), vshlq_n_u32(vaddl_u16(p1, p3), 2));
+					s = vmlaq_u32(s, vmovl_u16(p2), v_u6);
+					hv[j] = vmulq_f32(vcvtq_f32_u32(s), v_16th);
+				}
+			}
+			float32x4_t vout = vaddq_f32(vaddq_f32(hv[0], hv[4]), vmulq_f32(vaddq_f32(hv[1], hv[3]), v_4));
+			vout = vmulq_f32(vaddq_f32(vout, vmulq_f32(hv[2], v_6)), v_16th);
+			vst1q_f32(out_row + (size_t)dx * 4u, vout);
+#else
 			float h_blur[5][4];
 			if (__builtin_expect(dx >= 1 && dx < dx_hi, 1)) {
 				const size_t base = (size_t)(dx * 2 - 2) * 4u;
@@ -963,6 +1006,7 @@ ocl_gdown_u16_strip(int y0, int y1, void *vctx)
 			for (int c = 0; c < 4; c++) {
 				out4[c] = (h_blur[0][c] + h_blur[4][c] + (h_blur[1][c] + h_blur[3][c]) * 4.0f + h_blur[2][c] * 6.0f) * 0.0625f;
 			}
+#endif
 		}
 	}
 }
@@ -993,6 +1037,11 @@ ocl_gdown_f32_strip(int y0, int y1, void *vctx)
 	const int src_width = p->src_width, src_height = p->src_height, dst_width = p->dst_width;
 	const int dx_in_end = (src_width >= 4) ? ((src_width - 3) / 2 + 1) : 0;
 	const int dx_hi = (dx_in_end < dst_width) ? dx_in_end : dst_width;
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_4    = vdupq_n_f32(4.0f);
+	const float32x4_t v_6    = vdupq_n_f32(6.0f);
+	const float32x4_t v_16th = vdupq_n_f32(0.0625f);
+#endif
 
 	for (int dy = y0; dy < y1; dy++) {
 		const float *rows[5];
@@ -1003,6 +1052,41 @@ ocl_gdown_f32_strip(int y0, int y1, void *vctx)
 		}
 		float *out_row = dst + (size_t)dy * (size_t)dst_width * 4u;
 		for (int dx = 0; dx < dst_width; dx++) {
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+			float32x4_t hv[5];
+			if (__builtin_expect(dx >= 1 && dx < dx_hi, 1)) {
+				const size_t base = (size_t)(dx * 2 - 2) * 4u;
+				for (int j = 0; j < 5; j++) {
+					const float *rp = rows[j] + base;
+					const float32x4_t p0 = vld1q_f32(rp + 0);
+					const float32x4_t p1 = vld1q_f32(rp + 4);
+					const float32x4_t p2 = vld1q_f32(rp + 8);
+					const float32x4_t p3 = vld1q_f32(rp + 12);
+					const float32x4_t p4 = vld1q_f32(rp + 16);
+					float32x4_t s = vaddq_f32(vaddq_f32(p0, p4), vmulq_f32(vaddq_f32(p1, p3), v_4));
+					hv[j] = vmulq_f32(vaddq_f32(s, vmulq_f32(p2, v_6)), v_16th);
+				}
+			} else {
+				int lx[5];
+				for (int i = 0; i < 5; i++) {
+					const int x = dx * 2 + i - 2;
+					lx[i] = (x >= 0 && x < src_width) ? x : ocl_extrapolate(x, src_width);
+				}
+				for (int j = 0; j < 5; j++) {
+					const float *row = rows[j];
+					const float32x4_t p0 = vld1q_f32(row + (size_t)lx[0] * 4u);
+					const float32x4_t p1 = vld1q_f32(row + (size_t)lx[1] * 4u);
+					const float32x4_t p2 = vld1q_f32(row + (size_t)lx[2] * 4u);
+					const float32x4_t p3 = vld1q_f32(row + (size_t)lx[3] * 4u);
+					const float32x4_t p4 = vld1q_f32(row + (size_t)lx[4] * 4u);
+					float32x4_t s = vaddq_f32(vaddq_f32(p0, p4), vmulq_f32(vaddq_f32(p1, p3), v_4));
+					hv[j] = vmulq_f32(vaddq_f32(s, vmulq_f32(p2, v_6)), v_16th);
+				}
+			}
+			float32x4_t vout = vaddq_f32(vaddq_f32(hv[0], hv[4]), vmulq_f32(vaddq_f32(hv[1], hv[3]), v_4));
+			vout = vmulq_f32(vaddq_f32(vout, vmulq_f32(hv[2], v_6)), v_16th);
+			vst1q_f32(out_row + (size_t)dx * 4u, vout);
+#else
 			float h_blur[5][4];
 			if (__builtin_expect(dx >= 1 && dx < dx_hi, 1)) {
 				const size_t base = (size_t)(dx * 2 - 2) * 4u;
@@ -1036,6 +1120,7 @@ ocl_gdown_f32_strip(int y0, int y1, void *vctx)
 			for (int c = 0; c < 4; c++) {
 				out4[c] = (h_blur[0][c] + h_blur[4][c] + (h_blur[1][c] + h_blur[3][c]) * 4.0f + h_blur[2][c] * 6.0f) * 0.0625f;
 			}
+#endif
 		}
 	}
 }
@@ -1880,46 +1965,63 @@ ocl_merge_laplace_finish_px(const float cur[4], const float pyr_up[4], float mer
 	const float d1 = cur[1] * REC_MAX_F - 0.5f;
 	const float d2 = cur[2] * REC_MAX_F - 0.5f;
 	const float d3 = cur[3] * REC_MAX_F - 0.5f;
-	const float w0 = ocl_fast_neg_exp(wc_k * d0 * d0);
-	const float w1 = ocl_fast_neg_exp(wc_k * d1 * d1);
-	const float w2 = ocl_fast_neg_exp(wc_k * d2 * d2);
-	const float w3 = ocl_fast_neg_exp(wc_k * d3 * d3);
-	const float sum_w = w0 + w1 + w2 + w3;
-	const float sum_wd = (cur[0] - pyr_up[0]) * w0 + (cur[1] - pyr_up[1]) * w1
-	                   + (cur[2] - pyr_up[2]) * w2 + (cur[3] - pyr_up[3]) * w3;
+	const float w0 = ocl_fast_neg_exp(wc_k * (d0 * d0));
+	const float w1 = ocl_fast_neg_exp(wc_k * (d1 * d1));
+	const float w2 = ocl_fast_neg_exp(wc_k * (d2 * d2));
+	const float w3 = ocl_fast_neg_exp(wc_k * (d3 * d3));
+	const float sum_w = (w0 + w1) + (w2 + w3);
+	const float sum_wd = ((cur[0] - pyr_up[0]) * w0 + (cur[1] - pyr_up[1]) * w1)
+	                   + ((cur[2] - pyr_up[2]) * w2 + (cur[3] - pyr_up[3]) * w3);
 	return merged_up + sum_wd * (1.0f / sum_w);
 }
 
-static inline void
-ocl_merge_laplace_load_cur(const float *pyr_cur_f32, const uint16_t *pyr_cur_u16,
-                           size_t pos, float cur[4])
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+static inline float
+ocl_merge_laplace_finish_neon(float32x4_t v_cur, float32x4_t v_pu, float merged_up,
+                              float32x4_t v_wck, float32x4_t v_rec, float32x4_t v_half,
+                              bool has_central_gate)
 {
-	if (pyr_cur_f32 != NULL) {
-		const float *cp = pyr_cur_f32 + pos * 4u;
-		cur[0] = cp[0]; cur[1] = cp[1]; cur[2] = cp[2]; cur[3] = cp[3];
-	} else {
-		const uint16_t *cp = pyr_cur_u16 + pos * 4u;
-		cur[0] = (float)cp[0]; cur[1] = (float)cp[1];
-		cur[2] = (float)cp[2]; cur[3] = (float)cp[3];
+	if (has_central_gate && vgetq_lane_f32(v_cur, 2) < 56100.0f) {
+		return merged_up + (vgetq_lane_f32(v_cur, 2) - vgetq_lane_f32(v_pu, 2));
 	}
+	const float32x4_t vd = vsubq_f32(vmulq_f32(v_cur, v_rec), v_half);
+	const float32x4_t vu = vmulq_f32(v_wck, vmulq_f32(vd, vd));
+	float u4[4], w4[4];
+	vst1q_f32(u4, vu);
+	w4[0] = ocl_fast_neg_exp(u4[0]);
+	w4[1] = ocl_fast_neg_exp(u4[1]);
+	w4[2] = ocl_fast_neg_exp(u4[2]);
+	w4[3] = ocl_fast_neg_exp(u4[3]);
+	const float32x4_t vw = vld1q_f32(w4);
+	const float sum_w = vaddvq_f32(vw);
+	const float sum_wd = vaddvq_f32(vmulq_f32(vsubq_f32(v_cur, v_pu), vw));
+	return merged_up + sum_wd * (1.0f / sum_w);
 }
+#endif
 
 static void
-ocl_merge_laplace_strip(int y0, int y1, void *vctx)
+ocl_merge_laplace_f32_strip(int y0, int y1, void *vctx)
 {
 	const ocl_merge_lap_ctx_t *p = (const ocl_merge_lap_ctx_t *)vctx;
 	const float *merged_pre = p->merged_pre;
 	const float *pyr_pre = p->pyr_pre;
 	const float *pyr_cur_f32 = p->pyr_cur_f32;
-	const uint16_t *pyr_cur_u16 = p->pyr_cur_u16;
 	float *merged_out = p->merged_out;
 	const int pre_width = p->pre_width, pre_height = p->pre_height;
 	const int cur_width = p->cur_width, lim_x = p->lim_x;
 	const float wc_k = p->weight_centralize * 12.5f;
 	const bool has_cg = (p->weight_centralize > 1.01f);
-
-	/* Separable sliding-window upsample: evaluates each coarse column vertical blend ONCE per 2 pixels! */
 	const int xh_end = (pre_width - 1 < (lim_x - 1) / 2) ? (pre_width - 1) : ((lim_x - 1) / 2);
+
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_4    = vdupq_n_f32(4.0f);
+	const float32x4_t v_6    = vdupq_n_f32(6.0f);
+	const float32x4_t v_64th = vdupq_n_f32(0.015625f);
+	const float32x4_t v_16th = vdupq_n_f32(0.0625f);
+	const float32x4_t v_wck  = vdupq_n_f32(wc_k);
+	const float32x4_t v_rec  = vdupq_n_f32(REC_MAX_F);
+	const float32x4_t v_half = vdupq_n_f32(0.5f);
+#endif
 
 	for (int y = y0; y < y1; y++) {
 		const int y_odd = y & 1;
@@ -1945,6 +2047,87 @@ ocl_merge_laplace_strip(int y0, int y1, void *vctx)
 			pp1 = pyr_pre    + (size_t)ry1 * (size_t)pre_width * 4u;
 		}
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+		#define OCL_MLAP_VBLEND_N(col, vp_out, vm_out) do { \
+			const size_t _c4 = (size_t)(col) * 4u; \
+			if (!y_odd) { \
+				(vp_out) = vaddq_f32(vaddq_f32(vld1q_f32(pp0 + _c4), vld1q_f32(pp2 + _c4)), \
+				                     vmulq_f32(vld1q_f32(pp1 + _c4), v_6)); \
+				(vm_out) = mp0[(col)] + mp2[(col)] + mp1[(col)] * 6.0f; \
+			} else { \
+				(vp_out) = vmulq_f32(vaddq_f32(vld1q_f32(pp0 + _c4), vld1q_f32(pp1 + _c4)), v_4); \
+				(vm_out) = (mp0[(col)] + mp1[(col)]) * 4.0f; \
+			} \
+		} while (0)
+
+		int x_done = 0;
+		if (xh_end >= 2 && pre_width >= 3) {
+			float32x4_t vp_m1, vp_0, vp_1;
+			float vm_m1, vm_0, vm_1;
+			OCL_MLAP_VBLEND_N(ocl_extrapolate(-1, pre_width), vp_m1, vm_m1);
+			OCL_MLAP_VBLEND_N(0, vp_0, vm_0);
+			OCL_MLAP_VBLEND_N(1, vp_1, vm_1);
+			{
+				const float32x4_t pu = vmulq_f32(vaddq_f32(vaddq_f32(vp_m1, vp_1), vmulq_f32(vp_0, v_6)), v_64th);
+				const float mu = (vm_m1 + vm_1 + vm_0 * 6.0f) * 0.015625f;
+				merged_out[row_pos] = ocl_merge_laplace_finish_neon(
+				    vld1q_f32(pyr_cur_f32 + row_pos * 4u), pu, mu, v_wck, v_rec, v_half, has_cg);
+			}
+			{
+				const float32x4_t pu = vmulq_f32(vaddq_f32(vp_0, vp_1), v_16th);
+				const float mu = (vm_0 + vm_1) * 0.0625f;
+				merged_out[row_pos + 1u] = ocl_merge_laplace_finish_neon(
+				    vld1q_f32(pyr_cur_f32 + (row_pos + 1u) * 4u), pu, mu, v_wck, v_rec, v_half, has_cg);
+			}
+			float32x4_t vp_prev = vp_0, vp_cur = vp_1;
+			float vm_prev = vm_0, vm_cur = vm_1;
+			for (int xh = 1; xh < xh_end; xh++) {
+				float32x4_t vp_next;
+				float vm_next;
+				OCL_MLAP_VBLEND_N(xh + 1, vp_next, vm_next);
+				const size_t pos_e = row_pos + (size_t)(xh * 2);
+				const float32x4_t pu_e = vmulq_f32(vaddq_f32(vaddq_f32(vp_prev, vp_next), vmulq_f32(vp_cur, v_6)), v_64th);
+				const float mu_e = (vm_prev + vm_next + vm_cur * 6.0f) * 0.015625f;
+				merged_out[pos_e] = ocl_merge_laplace_finish_neon(
+				    vld1q_f32(pyr_cur_f32 + pos_e * 4u), pu_e, mu_e, v_wck, v_rec, v_half, has_cg);
+
+				const float32x4_t pu_o = vmulq_f32(vaddq_f32(vp_cur, vp_next), v_16th);
+				const float mu_o = (vm_cur + vm_next) * 0.0625f;
+				merged_out[pos_e + 1u] = ocl_merge_laplace_finish_neon(
+				    vld1q_f32(pyr_cur_f32 + (pos_e + 1u) * 4u), pu_o, mu_o, v_wck, v_rec, v_half, has_cg);
+
+				vp_prev = vp_cur; vp_cur = vp_next;
+				vm_prev = vm_cur; vm_cur = vm_next;
+			}
+			x_done = xh_end * 2;
+		}
+		for (int x = x_done; x < lim_x; x++) {
+			float32x4_t pu;
+			float mu;
+			if ((x & 1) == 0) {
+				const int xh = x >> 1;
+				float32x4_t va, vb, vc;
+				float ma, mb, mc;
+				OCL_MLAP_VBLEND_N(ocl_extrapolate(xh - 1, pre_width), va, ma);
+				OCL_MLAP_VBLEND_N(ocl_min_i(xh, pre_width - 1),       vb, mb);
+				OCL_MLAP_VBLEND_N(ocl_extrapolate(xh + 1, pre_width), vc, mc);
+				pu = vmulq_f32(vaddq_f32(vaddq_f32(va, vc), vmulq_f32(vb, v_6)), v_64th);
+				mu = (ma + mc + mb * 6.0f) * 0.015625f;
+			} else {
+				const int xh = (x - 1) >> 1;
+				float32x4_t va, vb;
+				float ma, mb;
+				OCL_MLAP_VBLEND_N(ocl_extrapolate(xh,     pre_width), va, ma);
+				OCL_MLAP_VBLEND_N(ocl_extrapolate(xh + 1, pre_width), vb, mb);
+				pu = vmulq_f32(vaddq_f32(va, vb), v_16th);
+				mu = (ma + mb) * 0.0625f;
+			}
+			const size_t pos = row_pos + (size_t)x;
+			merged_out[pos] = ocl_merge_laplace_finish_neon(
+			    vld1q_f32(pyr_cur_f32 + pos * 4u), pu, mu, v_wck, v_rec, v_half, has_cg);
+		}
+		#undef OCL_MLAP_VBLEND_N
+#else
 		#define OCL_MLAP_VBLEND(col, vp_out, vm_out) do { \
 			const size_t _c4 = (size_t)(col) * 4u; \
 			if (!y_odd) { \
@@ -1964,27 +2147,22 @@ ocl_merge_laplace_strip(int y0, int y1, void *vctx)
 
 		int x_done = 0;
 		if (xh_end >= 2 && pre_width >= 3) {
-			/* Left edge x = 0, 1 */
 			float vp_m1[4], vp_0[4], vp_1[4], vm_m1, vm_0, vm_1;
 			OCL_MLAP_VBLEND(ocl_extrapolate(-1, pre_width), vp_m1, vm_m1);
 			OCL_MLAP_VBLEND(0, vp_0, vm_0);
 			OCL_MLAP_VBLEND(1, vp_1, vm_1);
 			{
-				float cur[4], pu[4];
+				float pu[4];
 				for (int c = 0; c < 4; c++) pu[c] = (vp_m1[c] + vp_1[c] + vp_0[c] * 6.0f) * 0.015625f;
 				float mu = (vm_m1 + vm_1 + vm_0 * 6.0f) * 0.015625f;
-				ocl_merge_laplace_load_cur(pyr_cur_f32, pyr_cur_u16, row_pos, cur);
-				merged_out[row_pos] = ocl_merge_laplace_finish_px(cur, pu, mu, wc_k, has_cg);
+				merged_out[row_pos] = ocl_merge_laplace_finish_px(pyr_cur_f32 + row_pos * 4u, pu, mu, wc_k, has_cg);
 			}
 			{
-				float cur[4], pu[4];
+				float pu[4];
 				for (int c = 0; c < 4; c++) pu[c] = (vp_0[c] + vp_1[c]) * 0.0625f;
 				float mu = (vm_0 + vm_1) * 0.0625f;
-				ocl_merge_laplace_load_cur(pyr_cur_f32, pyr_cur_u16, row_pos + 1u, cur);
-				merged_out[row_pos + 1u] = ocl_merge_laplace_finish_px(cur, pu, mu, wc_k, has_cg);
+				merged_out[row_pos + 1u] = ocl_merge_laplace_finish_px(pyr_cur_f32 + (row_pos + 1u) * 4u, pu, mu, wc_k, has_cg);
 			}
-
-			/* Interior sliding window: x = 2*xh (even) & 2*xh + 1 (odd) */
 			float vp_prev[4] = { vp_0[0], vp_0[1], vp_0[2], vp_0[3] };
 			float vm_prev    = vm_0;
 			float vp_cur[4]  = { vp_1[0], vp_1[1], vp_1[2], vp_1[3] };
@@ -1993,16 +2171,14 @@ ocl_merge_laplace_strip(int y0, int y1, void *vctx)
 				float vp_next[4], vm_next;
 				OCL_MLAP_VBLEND(xh + 1, vp_next, vm_next);
 				const size_t pos_e = row_pos + (size_t)(xh * 2);
-				float cur[4], pu[4];
+				float pu[4];
 				for (int c = 0; c < 4; c++) pu[c] = (vp_prev[c] + vp_next[c] + vp_cur[c] * 6.0f) * 0.015625f;
 				float mu_e = (vm_prev + vm_next + vm_cur * 6.0f) * 0.015625f;
-				ocl_merge_laplace_load_cur(pyr_cur_f32, pyr_cur_u16, pos_e, cur);
-				merged_out[pos_e] = ocl_merge_laplace_finish_px(cur, pu, mu_e, wc_k, has_cg);
+				merged_out[pos_e] = ocl_merge_laplace_finish_px(pyr_cur_f32 + pos_e * 4u, pu, mu_e, wc_k, has_cg);
 
 				for (int c = 0; c < 4; c++) pu[c] = (vp_cur[c] + vp_next[c]) * 0.0625f;
 				float mu_o = (vm_cur + vm_next) * 0.0625f;
-				ocl_merge_laplace_load_cur(pyr_cur_f32, pyr_cur_u16, pos_e + 1u, cur);
-				merged_out[pos_e + 1u] = ocl_merge_laplace_finish_px(cur, pu, mu_o, wc_k, has_cg);
+				merged_out[pos_e + 1u] = ocl_merge_laplace_finish_px(pyr_cur_f32 + (pos_e + 1u) * 4u, pu, mu_o, wc_k, has_cg);
 
 				for (int c = 0; c < 4; c++) { vp_prev[c] = vp_cur[c]; vp_cur[c] = vp_next[c]; }
 				vm_prev = vm_cur;
@@ -2010,10 +2186,8 @@ ocl_merge_laplace_strip(int y0, int y1, void *vctx)
 			}
 			x_done = xh_end * 2;
 		}
-
-		/* Right tail (and tiny pre_width < 3 fallback) with exact extrapolate */
 		for (int x = x_done; x < lim_x; x++) {
-			float cur[4], pu[4], mu;
+			float pu[4], mu;
 			if ((x & 1) == 0) {
 				const int xh = x >> 1;
 				float va[4], vb[4], vc[4], ma, mb, mc;
@@ -2031,10 +2205,233 @@ ocl_merge_laplace_strip(int y0, int y1, void *vctx)
 				mu = (ma + mb) * 0.0625f;
 			}
 			const size_t pos = row_pos + (size_t)x;
-			ocl_merge_laplace_load_cur(pyr_cur_f32, pyr_cur_u16, pos, cur);
+			merged_out[pos] = ocl_merge_laplace_finish_px(pyr_cur_f32 + pos * 4u, pu, mu, wc_k, has_cg);
+		}
+		#undef OCL_MLAP_VBLEND
+#endif
+	}
+}
+
+static void
+ocl_merge_laplace_u16_strip(int y0, int y1, void *vctx)
+{
+	const ocl_merge_lap_ctx_t *p = (const ocl_merge_lap_ctx_t *)vctx;
+	const float *merged_pre = p->merged_pre;
+	const float *pyr_pre = p->pyr_pre;
+	const uint16_t *pyr_cur_u16 = p->pyr_cur_u16;
+	float *merged_out = p->merged_out;
+	const int pre_width = p->pre_width, pre_height = p->pre_height;
+	const int cur_width = p->cur_width, lim_x = p->lim_x;
+	const float wc_k = p->weight_centralize * 12.5f;
+	const bool has_cg = (p->weight_centralize > 1.01f);
+	const int xh_end = (pre_width - 1 < (lim_x - 1) / 2) ? (pre_width - 1) : ((lim_x - 1) / 2);
+
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_4    = vdupq_n_f32(4.0f);
+	const float32x4_t v_6    = vdupq_n_f32(6.0f);
+	const float32x4_t v_64th = vdupq_n_f32(0.015625f);
+	const float32x4_t v_16th = vdupq_n_f32(0.0625f);
+	const float32x4_t v_wck  = vdupq_n_f32(wc_k);
+	const float32x4_t v_rec  = vdupq_n_f32(REC_MAX_F);
+	const float32x4_t v_half = vdupq_n_f32(0.5f);
+#endif
+
+	for (int y = y0; y < y1; y++) {
+		const int y_odd = y & 1;
+		const size_t row_pos = (size_t)y * (size_t)cur_width;
+		const float *mp0, *mp1, *mp2 = NULL;
+		const float *pp0, *pp1, *pp2 = NULL;
+		if (!y_odd) {
+			const int ry0 = ocl_extrapolate(y / 2 - 1, pre_height);
+			const int ry1 = ocl_extrapolate(y / 2,     pre_height);
+			const int ry2 = ocl_extrapolate(y / 2 + 1, pre_height);
+			mp0 = merged_pre + (size_t)ry0 * (size_t)pre_width;
+			mp1 = merged_pre + (size_t)ry1 * (size_t)pre_width;
+			mp2 = merged_pre + (size_t)ry2 * (size_t)pre_width;
+			pp0 = pyr_pre    + (size_t)ry0 * (size_t)pre_width * 4u;
+			pp1 = pyr_pre    + (size_t)ry1 * (size_t)pre_width * 4u;
+			pp2 = pyr_pre    + (size_t)ry2 * (size_t)pre_width * 4u;
+		} else {
+			const int ry0 = ocl_extrapolate((y - 1) / 2, pre_height);
+			const int ry1 = ocl_extrapolate((y + 1) / 2, pre_height);
+			mp0 = merged_pre + (size_t)ry0 * (size_t)pre_width;
+			mp1 = merged_pre + (size_t)ry1 * (size_t)pre_width;
+			pp0 = pyr_pre    + (size_t)ry0 * (size_t)pre_width * 4u;
+			pp1 = pyr_pre    + (size_t)ry1 * (size_t)pre_width * 4u;
+		}
+
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+		#define OCL_MLAP_VBLEND_U(col, vp_out, vm_out) do { \
+			const size_t _c4 = (size_t)(col) * 4u; \
+			if (!y_odd) { \
+				(vp_out) = vaddq_f32(vaddq_f32(vld1q_f32(pp0 + _c4), vld1q_f32(pp2 + _c4)), \
+				                     vmulq_f32(vld1q_f32(pp1 + _c4), v_6)); \
+				(vm_out) = mp0[(col)] + mp2[(col)] + mp1[(col)] * 6.0f; \
+			} else { \
+				(vp_out) = vmulq_f32(vaddq_f32(vld1q_f32(pp0 + _c4), vld1q_f32(pp1 + _c4)), v_4); \
+				(vm_out) = (mp0[(col)] + mp1[(col)]) * 4.0f; \
+			} \
+		} while (0)
+
+		int x_done = 0;
+		if (xh_end >= 2 && pre_width >= 3) {
+			float32x4_t vp_m1, vp_0, vp_1;
+			float vm_m1, vm_0, vm_1;
+			OCL_MLAP_VBLEND_U(ocl_extrapolate(-1, pre_width), vp_m1, vm_m1);
+			OCL_MLAP_VBLEND_U(0, vp_0, vm_0);
+			OCL_MLAP_VBLEND_U(1, vp_1, vm_1);
+			{
+				const float32x4_t pu = vmulq_f32(vaddq_f32(vaddq_f32(vp_m1, vp_1), vmulq_f32(vp_0, v_6)), v_64th);
+				const float mu = (vm_m1 + vm_1 + vm_0 * 6.0f) * 0.015625f;
+				const float32x4_t vc = vcvtq_f32_u32(vmovl_u16(vld1_u16(pyr_cur_u16 + row_pos * 4u)));
+				merged_out[row_pos] = ocl_merge_laplace_finish_neon(vc, pu, mu, v_wck, v_rec, v_half, has_cg);
+			}
+			{
+				const float32x4_t pu = vmulq_f32(vaddq_f32(vp_0, vp_1), v_16th);
+				const float mu = (vm_0 + vm_1) * 0.0625f;
+				const float32x4_t vc = vcvtq_f32_u32(vmovl_u16(vld1_u16(pyr_cur_u16 + (row_pos + 1u) * 4u)));
+				merged_out[row_pos + 1u] = ocl_merge_laplace_finish_neon(vc, pu, mu, v_wck, v_rec, v_half, has_cg);
+			}
+			float32x4_t vp_prev = vp_0, vp_cur = vp_1;
+			float vm_prev = vm_0, vm_cur = vm_1;
+			for (int xh = 1; xh < xh_end; xh++) {
+				float32x4_t vp_next;
+				float vm_next;
+				OCL_MLAP_VBLEND_U(xh + 1, vp_next, vm_next);
+				const size_t pos_e = row_pos + (size_t)(xh * 2);
+				const uint16x8_t v2 = vld1q_u16(pyr_cur_u16 + pos_e * 4u);
+				const float32x4_t pu_e = vmulq_f32(vaddq_f32(vaddq_f32(vp_prev, vp_next), vmulq_f32(vp_cur, v_6)), v_64th);
+				const float mu_e = (vm_prev + vm_next + vm_cur * 6.0f) * 0.015625f;
+				merged_out[pos_e] = ocl_merge_laplace_finish_neon(
+				    vcvtq_f32_u32(vmovl_u16(vget_low_u16(v2))), pu_e, mu_e, v_wck, v_rec, v_half, has_cg);
+
+				const float32x4_t pu_o = vmulq_f32(vaddq_f32(vp_cur, vp_next), v_16th);
+				const float mu_o = (vm_cur + vm_next) * 0.0625f;
+				merged_out[pos_e + 1u] = ocl_merge_laplace_finish_neon(
+				    vcvtq_f32_u32(vmovl_u16(vget_high_u16(v2))), pu_o, mu_o, v_wck, v_rec, v_half, has_cg);
+
+				vp_prev = vp_cur; vp_cur = vp_next;
+				vm_prev = vm_cur; vm_cur = vm_next;
+			}
+			x_done = xh_end * 2;
+		}
+		for (int x = x_done; x < lim_x; x++) {
+			float32x4_t pu;
+			float mu;
+			if ((x & 1) == 0) {
+				const int xh = x >> 1;
+				float32x4_t va, vb, vc;
+				float ma, mb, mc;
+				OCL_MLAP_VBLEND_U(ocl_extrapolate(xh - 1, pre_width), va, ma);
+				OCL_MLAP_VBLEND_U(ocl_min_i(xh, pre_width - 1),       vb, mb);
+				OCL_MLAP_VBLEND_U(ocl_extrapolate(xh + 1, pre_width), vc, mc);
+				pu = vmulq_f32(vaddq_f32(vaddq_f32(va, vc), vmulq_f32(vb, v_6)), v_64th);
+				mu = (ma + mc + mb * 6.0f) * 0.015625f;
+			} else {
+				const int xh = (x - 1) >> 1;
+				float32x4_t va, vb;
+				float ma, mb;
+				OCL_MLAP_VBLEND_U(ocl_extrapolate(xh,     pre_width), va, ma);
+				OCL_MLAP_VBLEND_U(ocl_extrapolate(xh + 1, pre_width), vb, mb);
+				pu = vmulq_f32(vaddq_f32(va, vb), v_16th);
+				mu = (ma + mb) * 0.0625f;
+			}
+			const size_t pos = row_pos + (size_t)x;
+			const float32x4_t vc = vcvtq_f32_u32(vmovl_u16(vld1_u16(pyr_cur_u16 + pos * 4u)));
+			merged_out[pos] = ocl_merge_laplace_finish_neon(vc, pu, mu, v_wck, v_rec, v_half, has_cg);
+		}
+		#undef OCL_MLAP_VBLEND_U
+#else
+		#define OCL_MLAP_VBLEND(col, vp_out, vm_out) do { \
+			const size_t _c4 = (size_t)(col) * 4u; \
+			if (!y_odd) { \
+				(vp_out)[0] = pp0[_c4 + 0] + pp2[_c4 + 0] + pp1[_c4 + 0] * 6.0f; \
+				(vp_out)[1] = pp0[_c4 + 1] + pp2[_c4 + 1] + pp1[_c4 + 1] * 6.0f; \
+				(vp_out)[2] = pp0[_c4 + 2] + pp2[_c4 + 2] + pp1[_c4 + 2] * 6.0f; \
+				(vp_out)[3] = pp0[_c4 + 3] + pp2[_c4 + 3] + pp1[_c4 + 3] * 6.0f; \
+				(vm_out)    = mp0[(col)]   + mp2[(col)]   + mp1[(col)]   * 6.0f; \
+			} else { \
+				(vp_out)[0] = (pp0[_c4 + 0] + pp1[_c4 + 0]) * 4.0f; \
+				(vp_out)[1] = (pp0[_c4 + 1] + pp1[_c4 + 1]) * 4.0f; \
+				(vp_out)[2] = (pp0[_c4 + 2] + pp1[_c4 + 2]) * 4.0f; \
+				(vp_out)[3] = (pp0[_c4 + 3] + pp1[_c4 + 3]) * 4.0f; \
+				(vm_out)    = (mp0[(col)]   + mp1[(col)])   * 4.0f; \
+			} \
+		} while (0)
+
+		int x_done = 0;
+		if (xh_end >= 2 && pre_width >= 3) {
+			float vp_m1[4], vp_0[4], vp_1[4], vm_m1, vm_0, vm_1;
+			OCL_MLAP_VBLEND(ocl_extrapolate(-1, pre_width), vp_m1, vm_m1);
+			OCL_MLAP_VBLEND(0, vp_0, vm_0);
+			OCL_MLAP_VBLEND(1, vp_1, vm_1);
+			{
+				const uint16_t *cp = pyr_cur_u16 + row_pos * 4u;
+				const float cur[4] = { (float)cp[0], (float)cp[1], (float)cp[2], (float)cp[3] };
+				float pu[4];
+				for (int c = 0; c < 4; c++) pu[c] = (vp_m1[c] + vp_1[c] + vp_0[c] * 6.0f) * 0.015625f;
+				float mu = (vm_m1 + vm_1 + vm_0 * 6.0f) * 0.015625f;
+				merged_out[row_pos] = ocl_merge_laplace_finish_px(cur, pu, mu, wc_k, has_cg);
+			}
+			{
+				const uint16_t *cp = pyr_cur_u16 + (row_pos + 1u) * 4u;
+				const float cur[4] = { (float)cp[0], (float)cp[1], (float)cp[2], (float)cp[3] };
+				float pu[4];
+				for (int c = 0; c < 4; c++) pu[c] = (vp_0[c] + vp_1[c]) * 0.0625f;
+				float mu = (vm_0 + vm_1) * 0.0625f;
+				merged_out[row_pos + 1u] = ocl_merge_laplace_finish_px(cur, pu, mu, wc_k, has_cg);
+			}
+			float vp_prev[4] = { vp_0[0], vp_0[1], vp_0[2], vp_0[3] };
+			float vm_prev    = vm_0;
+			float vp_cur[4]  = { vp_1[0], vp_1[1], vp_1[2], vp_1[3] };
+			float vm_cur     = vm_1;
+			for (int xh = 1; xh < xh_end; xh++) {
+				float vp_next[4], vm_next;
+				OCL_MLAP_VBLEND(xh + 1, vp_next, vm_next);
+				const size_t pos_e = row_pos + (size_t)(xh * 2);
+				const uint16_t *cp = pyr_cur_u16 + pos_e * 4u;
+				const float cur_e[4] = { (float)cp[0], (float)cp[1], (float)cp[2], (float)cp[3] };
+				const float cur_o[4] = { (float)cp[4], (float)cp[5], (float)cp[6], (float)cp[7] };
+				float pu[4];
+				for (int c = 0; c < 4; c++) pu[c] = (vp_prev[c] + vp_next[c] + vp_cur[c] * 6.0f) * 0.015625f;
+				float mu_e = (vm_prev + vm_next + vm_cur * 6.0f) * 0.015625f;
+				merged_out[pos_e] = ocl_merge_laplace_finish_px(cur_e, pu, mu_e, wc_k, has_cg);
+
+				for (int c = 0; c < 4; c++) pu[c] = (vp_cur[c] + vp_next[c]) * 0.0625f;
+				float mu_o = (vm_cur + vm_next) * 0.0625f;
+				merged_out[pos_e + 1u] = ocl_merge_laplace_finish_px(cur_o, pu, mu_o, wc_k, has_cg);
+
+				for (int c = 0; c < 4; c++) { vp_prev[c] = vp_cur[c]; vp_cur[c] = vp_next[c]; }
+				vm_prev = vm_cur;
+				vm_cur  = vm_next;
+			}
+			x_done = xh_end * 2;
+		}
+		for (int x = x_done; x < lim_x; x++) {
+			float pu[4], mu;
+			if ((x & 1) == 0) {
+				const int xh = x >> 1;
+				float va[4], vb[4], vc[4], ma, mb, mc;
+				OCL_MLAP_VBLEND(ocl_extrapolate(xh - 1, pre_width), va, ma);
+				OCL_MLAP_VBLEND(ocl_min_i(xh, pre_width - 1),       vb, mb);
+				OCL_MLAP_VBLEND(ocl_extrapolate(xh + 1, pre_width), vc, mc);
+				for (int c = 0; c < 4; c++) pu[c] = (va[c] + vc[c] + vb[c] * 6.0f) * 0.015625f;
+				mu = (ma + mc + mb * 6.0f) * 0.015625f;
+			} else {
+				const int xh = (x - 1) >> 1;
+				float va[4], vb[4], ma, mb;
+				OCL_MLAP_VBLEND(ocl_extrapolate(xh,     pre_width), va, ma);
+				OCL_MLAP_VBLEND(ocl_extrapolate(xh + 1, pre_width), vb, mb);
+				for (int c = 0; c < 4; c++) pu[c] = (va[c] + vb[c]) * 0.0625f;
+				mu = (ma + mb) * 0.0625f;
+			}
+			const size_t pos = row_pos + (size_t)x;
+			const uint16_t *cp = pyr_cur_u16 + pos * 4u;
+			const float cur[4] = { (float)cp[0], (float)cp[1], (float)cp[2], (float)cp[3] };
 			merged_out[pos] = ocl_merge_laplace_finish_px(cur, pu, mu, wc_k, has_cg);
 		}
 		#undef OCL_MLAP_VBLEND
+#endif
 	}
 }
 
@@ -2057,7 +2454,8 @@ ocl_merge_laplace_common(
 		merged_pre, pyr_pre, pyr_cur_f32, pyr_cur_u16, merged_out,
 		pre_width, pre_height, cur_width, lim_x, weight_centralize
 	};
-	ocl_parallel_for_rows(lim_y, 32, ocl_merge_laplace_strip, &ctx);
+	ocl_parallel_for_rows(lim_y, 32,
+	    (pyr_cur_f32 != NULL) ? ocl_merge_laplace_f32_strip : ocl_merge_laplace_u16_strip, &ctx);
 }
 
 /* [26/32] merge_laplace */
@@ -2219,6 +2617,50 @@ ocl_tm_ratio_eval_px(float up_in, float up_out, float min_value, float inv_isp,
 	return ocl_convert_ushort_sat_rte(ocl_min_f(p22 * inv_max_g, 1.0f) * 65535.0f);
 }
 
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+static inline __attribute__((always_inline)) uint16x4_t
+ocl_tm_ratio_eval4_neon(float32x4_t up_in, float32x4_t up_out,
+                        float32x4_t v_min_v, float32x4_t v_inv_isp,
+                        float32x4_t v_inv_max_g, float32x4_t v_max_r,
+                        float32x4_t v_one, float32x4_t v_zero, float32x4_t v_65535,
+                        float inv_isp, float max_r, uint16x4_t v_ratio_one, uint16x4_t v_u16_max)
+{
+	const float32x4_t denom = vmaxq_f32(up_in, v_min_v);
+	const uint32x4_t  gt    = vcgtq_f32(up_out, denom);
+	if (inv_isp == 1.0f && vmaxvq_u32(gt) == 0u) {
+		return v_ratio_one;
+	}
+	const float32x4_t r_div = vmulq_f32(vdivq_f32(up_out, denom), v_inv_isp);
+	const float32x4_t ratio_init = vbslq_f32(gt, r_div, v_inv_isp);
+	const uint32x4_t  ge_max = vcgeq_f32(ratio_init, v_max_r);
+	const uint32x4_t  lt_one = vcltq_f32(ratio_init, v_one);
+	float r4[4];
+	vst1q_f32(r4, ratio_init);
+	float32x4_t vp22;
+	if (__builtin_expect(vmaxvq_u32(lt_one) == 0u, 1)) {
+		float p02[4];
+		for (int k = 0; k < 4; k++) {
+			p02[k] = (r4[k] >= max_r || r4[k] <= 1.0f) ? 1.0f : ocl_fast_pow02(r4[k]);
+		}
+		vp22 = vmulq_f32(vmulq_f32(ratio_init, ratio_init), vld1q_f32(p02));
+	} else {
+		float p22[4];
+		for (int k = 0; k < 4; k++) {
+			const float ri = r4[k];
+			if (ri >= max_r) p22[k] = 0.0f;
+			else if (ri == 1.0f) p22[k] = 1.0f;
+			else if (ri < 1.0f) p22[k] = (ri > 0.0f) ? powf(ri, 2.2f) : 0.0f;
+			else p22[k] = ri * ri * ocl_fast_pow02(ri);
+		}
+		vp22 = vld1q_f32(p22);
+	}
+	const float32x4_t vs = vmulq_f32(vminq_f32(vmaxq_f32(vmulq_f32(vp22, v_inv_max_g), v_zero), v_one), v_65535);
+	uint16x4_t out4 = vmovn_u32(vcvtnq_u32_f32(vs));
+	out4 = vbsl_u16(vmovn_u32(ge_max), v_u16_max, out4);
+	return out4;
+}
+#endif
+
 static void
 ocl_tm_ratio_strip(int y0, int y1, void *vctx)
 {
@@ -2230,6 +2672,19 @@ ocl_tm_ratio_strip(int y0, int y1, void *vctx)
 	const float inv_isp = p->inv_isp_gain, inv_max_g = p->inv_max_gain;
 	const float max_r = p->max_r, min_value = p->min_value;
 	const uint16_t ratio_one = ocl_convert_ushort_sat_rte(ocl_min_f(inv_max_g, 1.0f) * 65535.0f);
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+	const float32x4_t v_075       = vdupq_n_f32(0.75f);
+	const float32x4_t v_025       = vdupq_n_f32(0.25f);
+	const float32x4_t v_min_v     = vdupq_n_f32(min_value);
+	const float32x4_t v_inv_isp   = vdupq_n_f32(inv_isp);
+	const float32x4_t v_inv_max_g = vdupq_n_f32(inv_max_g);
+	const float32x4_t v_max_r     = vdupq_n_f32(max_r);
+	const float32x4_t v_one       = vdupq_n_f32(1.0f);
+	const float32x4_t v_zero      = vdupq_n_f32(0.0f);
+	const float32x4_t v_65535     = vdupq_n_f32(65535.0f);
+	const uint16x4_t  v_ratio_one = vdup_n_u16(ratio_one);
+	const uint16x4_t  v_u16_max   = vdup_n_u16(65535u);
+#endif
 
 	for (int dy = y0; dy < y1; ) {
 		/* Pair two consecutive interior rows (dy = 2*wy + 1, dy + 1 = 2*wy + 2) sharing identical
@@ -2260,8 +2715,63 @@ ocl_tm_ratio_strip(int y0, int y1, void *vctx)
 				                               min_value, inv_isp, inv_max_g, max_r, ratio_one);
 
 				int dx = 1;
+				int wx = 0;
 				const int lim_pair = (lim_x < out_w) ? (lim_x - 1) : (out_w - 1);
-				for (int wx = 0; wx < tm_w - 1 && dx + 1 < lim_pair; wx++) {
+#if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
+				for (; wx + 4 < tm_w && dx + 7 < lim_pair; wx += 4, dx += 8) {
+					const float32x4_t i0a = vld1q_f32(in_r0  + wx);
+					const float32x4_t i1a = vld1q_f32(in_r1  + wx);
+					const float32x4_t i0b = vld1q_f32(in_r0  + wx + 1);
+					const float32x4_t i1b = vld1q_f32(in_r1  + wx + 1);
+					const float32x4_t o0a = vld1q_f32(out_r0 + wx);
+					const float32x4_t o1a = vld1q_f32(out_r1 + wx);
+					const float32x4_t o0b = vld1q_f32(out_r0 + wx + 1);
+					const float32x4_t o1b = vld1q_f32(out_r1 + wx + 1);
+
+					const float32x4_t vai0 = vaddq_f32(vmulq_f32(v_075, i0a), vmulq_f32(v_025, i1a));
+					const float32x4_t vai1 = vaddq_f32(vmulq_f32(v_075, i0b), vmulq_f32(v_025, i1b));
+					const float32x4_t vao0 = vaddq_f32(vmulq_f32(v_075, o0a), vmulq_f32(v_025, o1a));
+					const float32x4_t vao1 = vaddq_f32(vmulq_f32(v_075, o0b), vmulq_f32(v_025, o1b));
+
+					uint16x4x2_t pa;
+					pa.val[0] = ocl_tm_ratio_eval4_neon(
+					    vaddq_f32(vmulq_f32(v_075, vai0), vmulq_f32(v_025, vai1)),
+					    vaddq_f32(vmulq_f32(v_075, vao0), vmulq_f32(v_025, vao1)),
+					    v_min_v, v_inv_isp, v_inv_max_g, v_max_r, v_one, v_zero, v_65535,
+					    inv_isp, max_r, v_ratio_one, v_u16_max);
+					pa.val[1] = ocl_tm_ratio_eval4_neon(
+					    vaddq_f32(vmulq_f32(v_025, vai0), vmulq_f32(v_075, vai1)),
+					    vaddq_f32(vmulq_f32(v_025, vao0), vmulq_f32(v_075, vao1)),
+					    v_min_v, v_inv_isp, v_inv_max_g, v_max_r, v_one, v_zero, v_65535,
+					    inv_isp, max_r, v_ratio_one, v_u16_max);
+					vst2_u16(dst0 + dx, pa);
+
+					const float32x4_t vbi0 = vaddq_f32(vmulq_f32(v_025, i0a), vmulq_f32(v_075, i1a));
+					const float32x4_t vbi1 = vaddq_f32(vmulq_f32(v_025, i0b), vmulq_f32(v_075, i1b));
+					const float32x4_t vbo0 = vaddq_f32(vmulq_f32(v_025, o0a), vmulq_f32(v_075, o1a));
+					const float32x4_t vbo1 = vaddq_f32(vmulq_f32(v_025, o0b), vmulq_f32(v_075, o1b));
+
+					uint16x4x2_t pb;
+					pb.val[0] = ocl_tm_ratio_eval4_neon(
+					    vaddq_f32(vmulq_f32(v_075, vbi0), vmulq_f32(v_025, vbi1)),
+					    vaddq_f32(vmulq_f32(v_075, vbo0), vmulq_f32(v_025, vbo1)),
+					    v_min_v, v_inv_isp, v_inv_max_g, v_max_r, v_one, v_zero, v_65535,
+					    inv_isp, max_r, v_ratio_one, v_u16_max);
+					pb.val[1] = ocl_tm_ratio_eval4_neon(
+					    vaddq_f32(vmulq_f32(v_025, vbi0), vmulq_f32(v_075, vbi1)),
+					    vaddq_f32(vmulq_f32(v_025, vbo0), vmulq_f32(v_075, vbo1)),
+					    v_min_v, v_inv_isp, v_inv_max_g, v_max_r, v_one, v_zero, v_65535,
+					    inv_isp, max_r, v_ratio_one, v_u16_max);
+					vst2_u16(dst1 + dx, pb);
+				}
+				if (wx > 0 && wx < tm_w - 1) {
+					ai1 = 0.75f * in_r0[wx]  + 0.25f * in_r1[wx];
+					ao1 = 0.75f * out_r0[wx] + 0.25f * out_r1[wx];
+					bi1 = 0.25f * in_r0[wx]  + 0.75f * in_r1[wx];
+					bo1 = 0.25f * out_r0[wx] + 0.75f * out_r1[wx];
+				}
+#endif
+				for (; wx < tm_w - 1 && dx + 1 < lim_pair; wx++) {
 					if (wx > 0) {
 						ai0 = ai1; ao0 = ao1; bi0 = bi1; bo0 = bo1;
 						const float ir0 = in_r0[wx + 1],  ir1 = in_r1[wx + 1];

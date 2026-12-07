@@ -135,6 +135,7 @@ static pthread_mutex_t g_job_lifecycle_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_job_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_job_cv_start = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t  g_job_cv_done  = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_job_cv_idle  = PTHREAD_COND_INITIALIZER;
 static const int       g_job_worker_tids[OCL_PAR_MAX_WORKERS] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 
 typedef struct {
@@ -172,7 +173,7 @@ ocl_job_worker_main(void *arg)
 		cam3ad_ocl_range_fn fn = NULL;
 		void *ctx = NULL;
 		int b = 0, e = 0;
-		const bool has_work = (tid < g_job_pool.cur_active);
+		const bool has_work = (g_job_pool.busy && tid < g_job_pool.cur_active);
 		if (has_work) {
 			fn  = g_job_pool.cur_fn;
 			ctx = g_job_pool.cur_ctx;
@@ -186,7 +187,7 @@ ocl_job_worker_main(void *arg)
 			pthread_mutex_lock(&g_job_mtx);
 			g_job_pool.pending--;
 			if (g_job_pool.pending == 0) {
-				pthread_cond_signal(&g_job_cv_done);
+				pthread_cond_broadcast(&g_job_cv_done);
 			}
 		} else {
 			pthread_mutex_lock(&g_job_mtx);
@@ -232,7 +233,7 @@ cam3ad_ocl_job_scope_end(void)
 		g_job_pool.depth--;
 		if (g_job_pool.depth == 0) {
 			while (g_job_pool.busy) {
-				pthread_cond_wait(&g_job_cv_done, &g_job_mtx);
+				pthread_cond_wait(&g_job_cv_idle, &g_job_mtx);
 			}
 			g_job_pool.stop = true;
 			join_n = g_job_pool.n_helpers;
@@ -298,7 +299,7 @@ cam3ad_ocl_parallel_for_tid(int count, int min_per_worker, cam3ad_ocl_range_fn f
 
 	/* Fast path: dispatch onto active job-scoped worker pool (0 pthread_create/join overhead!) */
 	pthread_mutex_lock(&g_job_mtx);
-	if (g_job_pool.n_helpers > 0 && !g_job_pool.stop && !g_job_pool.busy) {
+	if (g_job_pool.depth > 0 && g_job_pool.n_helpers > 0 && !g_job_pool.stop && !g_job_pool.busy) {
 		int active = n_workers;
 		if (active > g_job_pool.n_helpers + 1) active = g_job_pool.n_helpers + 1;
 		g_job_pool.busy       = true;
@@ -318,7 +319,7 @@ cam3ad_ocl_parallel_for_tid(int count, int min_per_worker, cam3ad_ocl_range_fn f
 			pthread_cond_wait(&g_job_cv_done, &g_job_mtx);
 		}
 		g_job_pool.busy = false;
-		pthread_cond_broadcast(&g_job_cv_done);
+		pthread_cond_broadcast(&g_job_cv_idle);
 		pthread_mutex_unlock(&g_job_mtx);
 		return;
 	}
@@ -495,20 +496,20 @@ ocl_bayer8x8_sum4(const uint16_t *input, int w, int pos_x, int pos_y,
 	out_sum[2] = (int32_t)(vgetq_lane_u32(o_all, 0) + vgetq_lane_u32(o_all, 2));
 	out_sum[3] = (int32_t)(vgetq_lane_u32(o_all, 1) + vgetq_lane_u32(o_all, 3));
 #else
-	int32_t s0[8] = { 0 };
-	int32_t s1[8] = { 0 };
-	for (int dy = 0; dy < 8; dy += 2) {
-		const uint16_t *re = input + (size_t)(pos_y + dy) * (size_t)w + (size_t)pos_x;
-		const uint16_t *ro = input + (size_t)(pos_y + dy + 1) * (size_t)w + (size_t)pos_x;
-		for (int c = 0; c < 8; c++) {
-			s0[c] += (int32_t)re[c];
-			s1[c] += (int32_t)ro[c];
-		}
+	uint32_t e0 = 0u, e1 = 0u, o0 = 0u, o1 = 0u;
+	const uint16_t *p = input + (size_t)pos_y * (size_t)w + (size_t)pos_x;
+	for (int dy = 0; dy < 4; dy++) {
+		e0 += (uint32_t)p[0] + (uint32_t)p[2] + (uint32_t)p[4] + (uint32_t)p[6];
+		e1 += (uint32_t)p[1] + (uint32_t)p[3] + (uint32_t)p[5] + (uint32_t)p[7];
+		p += w;
+		o0 += (uint32_t)p[0] + (uint32_t)p[2] + (uint32_t)p[4] + (uint32_t)p[6];
+		o1 += (uint32_t)p[1] + (uint32_t)p[3] + (uint32_t)p[5] + (uint32_t)p[7];
+		p += w;
 	}
-	out_sum[0] = s0[0] + s0[2] + s0[4] + s0[6];
-	out_sum[1] = s0[1] + s0[3] + s0[5] + s0[7];
-	out_sum[2] = s1[0] + s1[2] + s1[4] + s1[6];
-	out_sum[3] = s1[1] + s1[3] + s1[5] + s1[7];
+	out_sum[0] = (int32_t)e0;
+	out_sum[1] = (int32_t)e1;
+	out_sum[2] = (int32_t)o0;
+	out_sum[3] = (int32_t)o1;
 #endif
 }
 
@@ -741,52 +742,65 @@ ocl_cal_alt_mean_down_strip(int y0, int y1, void *vctx)
 			ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x, offset_y, bl, factor, out4);
 
 			if (tx < num_tx && ty < num_ty && tx > 0 && ty > 0) {
-				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
-				       out4, sizeof(out4));
-
 				const int tx_1 = tx - 1;
 				const int ty_1 = ty - 1;
 				const int pos_1_1 = ty_1 * num_tx + tx_1;
+				const int pos_1_0 = ty * num_tx + tx_1;
+				const int pos_0_1 = ty_1 * num_tx + tx;
 				const int offset_x_1_1 = (int)align_result[(pic_start + pos_1_1) * 2];
 				const int offset_y_1_1 = (int)align_result[(pic_start + pos_1_1) * 2 + 1];
-				uint16_t out4_1_1[4];
-				if (offset_x_1_1 != offset_x || offset_y_1_1 != offset_y) {
-					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_1_1, offset_y_1_1, bl, factor, out4_1_1);
-				} else {
-					memcpy(out4_1_1, out4, sizeof(out4_1_1));
-				}
-				memcpy(alt_mean_output + (size_t)pos_1_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
-				       out4_1_1, sizeof(out4_1_1));
-
-				const int pos_1_0 = ty * num_tx + tx_1;
 				const int offset_x_1_0 = (int)align_result[(pic_start + pos_1_0) * 2];
 				const int offset_y_1_0 = (int)align_result[(pic_start + pos_1_0) * 2 + 1];
-				uint16_t out4_1_0[4];
-				if (offset_x_1_0 == offset_x && offset_y_1_0 == offset_y) {
-					memcpy(out4_1_0, out4, sizeof(out4_1_0));
-				} else if (offset_x_1_0 == offset_x_1_1 && offset_y_1_0 == offset_y_1_1) {
-					memcpy(out4_1_0, out4_1_1, sizeof(out4_1_0));
-				} else {
-					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_1_0, offset_y_1_0, bl, factor, out4_1_0);
-				}
-				memcpy(alt_mean_output + (size_t)pos_1_0 * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
-				       out4_1_0, sizeof(out4_1_0));
-
-				const int pos_0_1 = ty_1 * num_tx + tx;
 				const int offset_x_0_1 = (int)align_result[(pic_start + pos_0_1) * 2];
 				const int offset_y_0_1 = (int)align_result[(pic_start + pos_0_1) * 2 + 1];
-				uint16_t out4_0_1[4];
-				if (offset_x_0_1 == offset_x && offset_y_0_1 == offset_y) {
-					memcpy(out4_0_1, out4, sizeof(out4_0_1));
-				} else if (offset_x_0_1 == offset_x_1_1 && offset_y_0_1 == offset_y_1_1) {
-					memcpy(out4_0_1, out4_1_1, sizeof(out4_0_1));
-				} else if (offset_x_1_0 == offset_x_0_1 && offset_y_1_0 == offset_y_0_1) {
-					memcpy(out4_0_1, out4_1_0, sizeof(out4_0_1));
+
+				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
+				       out4, sizeof(out4));
+
+				if (__builtin_expect(
+				    offset_x_1_1 == offset_x && offset_y_1_1 == offset_y &&
+				    offset_x_1_0 == offset_x && offset_y_1_0 == offset_y &&
+				    offset_x_0_1 == offset_x && offset_y_0_1 == offset_y, 1)) {
+					memcpy(alt_mean_output + (size_t)pos_1_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
+					       out4, sizeof(out4));
+					memcpy(alt_mean_output + (size_t)pos_1_0 * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
+					       out4, sizeof(out4));
+					memcpy(alt_mean_output + (size_t)pos_0_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
+					       out4, sizeof(out4));
 				} else {
-					ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_0_1, offset_y_0_1, bl, factor, out4_0_1);
+					uint16_t out4_1_1[4];
+					if (offset_x_1_1 != offset_x || offset_y_1_1 != offset_y) {
+						ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_1_1, offset_y_1_1, bl, factor, out4_1_1);
+					} else {
+						memcpy(out4_1_1, out4, sizeof(out4_1_1));
+					}
+					memcpy(alt_mean_output + (size_t)pos_1_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)(ix_mod2 + 2) * 4u,
+					       out4_1_1, sizeof(out4_1_1));
+
+					uint16_t out4_1_0[4];
+					if (offset_x_1_0 == offset_x && offset_y_1_0 == offset_y) {
+						memcpy(out4_1_0, out4, sizeof(out4_1_0));
+					} else if (offset_x_1_0 == offset_x_1_1 && offset_y_1_0 == offset_y_1_1) {
+						memcpy(out4_1_0, out4_1_1, sizeof(out4_1_0));
+					} else {
+						ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_1_0, offset_y_1_0, bl, factor, out4_1_0);
+					}
+					memcpy(alt_mean_output + (size_t)pos_1_0 * 64u + (size_t)iy_mod2 * 16u + (size_t)(ix_mod2 + 2) * 4u,
+					       out4_1_0, sizeof(out4_1_0));
+
+					uint16_t out4_0_1[4];
+					if (offset_x_0_1 == offset_x && offset_y_0_1 == offset_y) {
+						memcpy(out4_0_1, out4, sizeof(out4_0_1));
+					} else if (offset_x_0_1 == offset_x_1_1 && offset_y_0_1 == offset_y_1_1) {
+						memcpy(out4_0_1, out4_1_1, sizeof(out4_0_1));
+					} else if (offset_x_1_0 == offset_x_0_1 && offset_y_1_0 == offset_y_0_1) {
+						memcpy(out4_0_1, out4_1_0, sizeof(out4_0_1));
+					} else {
+						ocl_alt_patch_to_u16x4(input, w, h, ix, iy, offset_x_0_1, offset_y_0_1, bl, factor, out4_0_1);
+					}
+					memcpy(alt_mean_output + (size_t)pos_0_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
+					       out4_0_1, sizeof(out4_0_1));
 				}
-				memcpy(alt_mean_output + (size_t)pos_0_1 * 64u + (size_t)(iy_mod2 + 2) * 16u + (size_t)ix_mod2 * 4u,
-				       out4_0_1, sizeof(out4_0_1));
 			} else if (tx == 0 && ty == 0) {
 				memcpy(alt_mean_output + (size_t)pos * 64u + (size_t)iy_mod2 * 16u + (size_t)ix_mod2 * 4u,
 				       out4, sizeof(out4));
@@ -3503,14 +3517,21 @@ void
 cam3ad_stock_opencl_reset_stats(void)
 {
 	pthread_mutex_lock(&g_ocl_mtx);
-	uint64_t live_svm = g_ocl_stats.svm_live_bytes;
-	uint64_t live_buf = g_ocl_stats.buf_live_bytes;
-	memset(&g_ocl_stats, 0, sizeof(g_ocl_stats));
-	g_ocl_stats.svm_live_bytes = live_svm;
-	g_ocl_stats.svm_peak_bytes = live_svm;
-	g_ocl_stats.buf_live_bytes = live_buf;
-	g_ocl_stats.buf_peak_bytes = live_buf;
+	g_ocl_stats.svm_peak_bytes = g_ocl_stats.svm_live_bytes;
+	g_ocl_stats.buf_peak_bytes = g_ocl_stats.buf_live_bytes;
+	g_ocl_stats.mem_rejects_oom = 0ULL;
 	pthread_mutex_unlock(&g_ocl_mtx);
+	__atomic_store_n(&g_ocl_stats.svm_allocs, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.svm_frees, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.kernel_dispatches, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.dispatches_cal_mean_down, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.dispatches_cal_tile_var, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.dispatches_cal_alt_mean_down, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.dispatches_temporal_tile_fusion_rate, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.dispatches_defective_pixel_correction, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.dispatches_hdr_kernels, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.tflite_xnnpack_redirects, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_ocl_stats.tflite_passthrough_calls, 0u, __ATOMIC_RELAXED);
 }
 
 void
