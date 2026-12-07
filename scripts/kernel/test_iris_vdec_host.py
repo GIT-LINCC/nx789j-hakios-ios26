@@ -62,6 +62,10 @@ static int copyout(const void *kaddr, user_addr_t uaddr, size_t len) {
 
 #include "nx789j_iris_private.h"
 
+static bool g_iris_quiet_fuzz = false;
+#undef iris_say
+#define iris_say(...) do { if (!g_iris_quiet_fuzz) printf("iris: " __VA_ARGS__); } while (0)
+
 /* ---- Mock Hardware, SMMU DMA & RPMh Tracking ------------------------------------------------ */
 
 static uint64_t g_mock_us = 1000;
@@ -302,6 +306,34 @@ static void mock_fill_raw_and_push(struct iris_session *s, uint32_t raw_idx, uin
 	uint8_t *base = (uint8_t *)s->raw[raw_idx].kva;
 	memset(base, fill_y, (size_t)s->y_stride * s->y_scanlines);
 	memset(base + (size_t)s->y_stride * s->y_scanlines, fill_uv, (size_t)s->uv_stride * s->uv_scanlines);
+	struct iris_pkt_buf m;
+	struct hfi_buffer hb;
+	memset(&hb, 0, sizeof(hb));
+	hb.type = HFI_BUFFER_RAW;
+	hb.index = raw_idx;
+	hb.base_address = s->raw[raw_idx].iova;
+	hb.buffer_size = s->raw[raw_idx].size;
+	hb.data_size = override_data_size ? override_data_size : s->raw[raw_idx].size;
+	hb.timestamp = tag;
+	hb.flags = bflags;
+	mock_pkt_begin(&m, s->wire_session_id);
+	if (corrupt) {
+		mock_pkt_add(&m, HFI_INFO_DATA_CORRUPT, HFI_FW_FLAGS_INFORMATION, HFI_PAYLOAD_NONE, HFI_PORT_RAW, NULL, 0);
+	}
+	mock_pkt_add(&m, HFI_CMD_BUFFER, HFI_FW_FLAGS_SUCCESS, HFI_PAYLOAD_STRUCTURE, HFI_PORT_RAW, &hb, sizeof(hb));
+	mock_msgq_push(&m);
+}
+
+static void mock_fill_raw_edges_and_push(struct iris_session *s, uint32_t raw_idx, uint64_t tag,
+    uint8_t fill_y, uint8_t fill_uv, uint32_t bflags, bool corrupt, uint32_t override_data_size) {
+	uint8_t *base = (uint8_t *)s->raw[raw_idx].kva;
+	size_t row_bytes = (size_t)s->width * (s->is_10bit ? 2u : 1u);
+	size_t y_plane = (size_t)s->y_stride * s->y_scanlines;
+	uint8_t *uv = base + y_plane;
+	base[0] = fill_y;
+	base[(size_t)(s->height - 1u) * s->y_stride + (row_bytes - 1u)] = fill_y;
+	uv[0] = fill_uv;
+	uv[(size_t)(s->height / 2u - 1u) * s->uv_stride + (row_bytes - 1u)] = fill_uv;
 	struct iris_pkt_buf m;
 	struct hfi_buffer hb;
 	memset(&hb, 0, sizeof(hb));
@@ -785,6 +817,232 @@ static void test_kernel_decoder_suite(void) {
 	printf("C2PY_IRIS_LEAK:%s\n", c2py_iris);
 	g_iris.sessions[0].bitstream.kva = 0;
 	printf("  [PASS] kernel-13: 4K 10-bit HEVC Main10 (12 DPB + 12 RAW, 320MiB/384MiB IOVA) + full P010 copyout + 0 leaks\n");
+
+	/* 14. Wave-9: 25,000-step deterministic ASan+LSan+UBSan Iris HFI Gen2 + IOVA/DMA/RPMh state-machine fuzz */
+	{
+		mock_vpu_reset();
+		g_iris_quiet_fuzz = true;
+		uint32_t rng = 0x49524953u;
+		uint8_t *fz_y = calloc((size_t)2624u * 720u, 1u);
+		uint8_t *fz_uv = calloc((size_t)2624u * 360u, 1u);
+		assert(fz_y != NULL && fz_uv != NULL);
+
+		uint32_t active_sid = 0u;
+		struct iris_session *fs = NULL;
+		bool psc_done = false;
+		uint32_t cur_codec = IRIS_CODEC_H264;
+		uint32_t cur_w = 640u, cur_h = 360u, cur_ch = 368u, cur_crop = 8u;
+		bool cur_10bit = false;
+		uint32_t sess_steps = 0u, frame_seq = 0u;
+		uint32_t stat_sess = 0u, stat_dec = 0u, stat_corrupt = 0u;
+		uint32_t stat_flushes = 0u, stat_psc_rej = 0u, stat_inv_open = 0u;
+		uint64_t next_tag = 50000ULL;
+
+		for (uint32_t step = 0u; step < 25000u; step++) {
+			rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+
+			if (active_sid == 0u) {
+				uint32_t prof = (rng >> 3) % 10u;
+				if (prof == 9u) {
+					/* Invalid open fuzz: must reject without touching RPMh or leaking DMA */
+					struct iris_session_params bad_sp;
+					memset(&bad_sp, 0, sizeof(bad_sp));
+					bad_sp.domain = IRIS_DOMAIN_DECODER;
+					uint32_t bad_kind = (rng >> 8) % 4u;
+					if (bad_kind == 0u) { bad_sp.codec_type = IRIS_CODEC_H264; bad_sp.width = 0u; bad_sp.height = 360u; }
+					else if (bad_kind == 1u) { bad_sp.codec_type = IRIS_CODEC_HEVC; bad_sp.width = 1281u; bad_sp.height = 720u; }
+					else if (bad_kind == 2u) { bad_sp.codec_type = 99u; bad_sp.width = 640u; bad_sp.height = 360u; }
+					else { bad_sp.codec_type = IRIS_CODEC_H264; bad_sp.width = 8192u; bad_sp.height = 4320u; }
+					assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&bad_sp, 0, &proc1) != 0);
+					assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u && g_mock_iova_zero_hits == 0u);
+					stat_inv_open++;
+					continue;
+				}
+				/* Weighted profile selection: fast 640x360 (8b/10b) + periodic 1280x720 (8b/10b) */
+				if (prof <= 2u) {
+					cur_codec = IRIS_CODEC_H264; cur_w = 640u; cur_h = 360u; cur_ch = 368u; cur_crop = 8u; cur_10bit = false;
+				} else if (prof <= 4u) {
+					cur_codec = IRIS_CODEC_HEVC; cur_w = 640u; cur_h = 360u; cur_ch = 368u; cur_crop = 8u; cur_10bit = false;
+				} else if (prof <= 6u) {
+					cur_codec = IRIS_CODEC_HEVC; cur_w = 640u; cur_h = 360u; cur_ch = 368u; cur_crop = 8u; cur_10bit = true;
+				} else if (prof == 7u) {
+					cur_codec = IRIS_CODEC_H264; cur_w = 1280u; cur_h = 720u; cur_ch = 736u; cur_crop = 16u; cur_10bit = false;
+				} else {
+					cur_codec = IRIS_CODEC_HEVC; cur_w = 1280u; cur_h = 720u; cur_ch = 736u; cur_crop = 16u; cur_10bit = true;
+				}
+				struct iris_session_params fsp;
+				memset(&fsp, 0, sizeof(fsp));
+				fsp.codec_type = cur_codec;
+				fsp.width = cur_w;
+				fsp.height = cur_h;
+				fsp.domain = IRIS_DOMAIN_DECODER;
+				assert(iris_dev_ioctl(0, IRIS_IOC_OPEN_SESSION, (caddr_t)&fsp, 0, &proc1) == 0);
+				active_sid = fsp.session_id;
+				fs = &g_iris.sessions[active_sid - 1u];
+				assert(g_iris.rpmh_active == true && g_mock_dma_live > 0u);
+				mock_drain_cmdq_all(NULL, NULL);
+				psc_done = false;
+				sess_steps = 0u;
+				frame_seq = 0u;
+				stat_sess++;
+				continue;
+			}
+
+			sess_steps++;
+			if (!psc_done) {
+				bool bad_psc = ((rng >> 6) % 10u) == 0u;
+				if (bad_psc) {
+					if (cur_codec == IRIS_CODEC_H264) {
+						/* Interlaced H.264 -> EOPNOTSUPP */
+						mock_push_psc(fs->wire_session_id, cur_codec, cur_w, cur_ch, 0u, cur_crop, 0x00080008u, 4u, 0u);
+					} else {
+						/* Mismatched coded resolution -> EOPNOTSUPP */
+						mock_push_psc(fs->wire_session_id, cur_codec, 1920u, 1088u, 0u, 0u, 0x00080008u, 4u, 0u);
+					}
+					memset(&req, 0, sizeof(req));
+					req.session_id = active_sid;
+					req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+					req.input_len = sizeof(bs_in);
+					req.in_tag = ++next_tag;
+					assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == EOPNOTSUPP);
+					mock_drain_cmdq_all(NULL, NULL);
+					mock_auto_reply_close(fs);
+					assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&active_sid, 0, &proc1) == 0);
+					mock_drain_cmdq_all(NULL, NULL);
+					assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u && g_mock_iova_zero_hits == 0u);
+					active_sid = 0u;
+					fs = NULL;
+					stat_psc_rej++;
+					continue;
+				}
+				uint32_t min_cnt = 4u + ((rng >> 9) & 3u);
+				uint32_t depth = cur_10bit ? 0x000a000au : 0x00080008u;
+				mock_push_psc_ex(fs->wire_session_id, cur_codec, cur_w, cur_ch, 0u, cur_crop, depth, min_cnt, 1u, (rng & 1u) != 0u);
+				mock_push_bs_return(fs, fs->next_input_idx);
+				memset(&req, 0, sizeof(req));
+				req.session_id = active_sid;
+				req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+				req.input_len = sizeof(bs_in);
+				req.in_tag = ++next_tag;
+				req.out_user_y = (uint64_t)(uintptr_t)fz_y;
+				req.out_user_uv = (uint64_t)(uintptr_t)fz_uv;
+				req.out_stride = cur_w * (cur_10bit ? 2u : 1u);
+				assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+				assert(req.flags == IRIS_FRAME_NEED_MORE);
+				assert(fs->is_10bit == cur_10bit && fs->raw_count == min_cnt && fs->dpb_count == min_cnt);
+				assert(fs->intern_dpb.iova >= IRIS_IOVA_INTERNAL_BASE && g_mock_iova_zero_hits == 0u);
+				mock_drain_cmdq_all(NULL, NULL);
+				psc_done = true;
+				continue;
+			}
+
+			uint32_t act = (rng >> 5) % 100u;
+			if (act >= 95u || sess_steps >= 100u) {
+				mock_auto_reply_close(fs);
+				assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&active_sid, 0, &proc1) == 0);
+				mock_drain_cmdq_all(NULL, NULL);
+				assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u && g_mock_iova_zero_hits == 0u);
+				char dbuf[384];
+				assert(iris_format_diag(dbuf, sizeof(dbuf)) > 20u);
+				assert(strstr(dbuf, "active=0 ") != NULL && strstr(dbuf, "dma_live=0") != NULL);
+				active_sid = 0u;
+				fs = NULL;
+				continue;
+			}
+
+			if (act < 75u) {
+				uint32_t ridx = frame_seq % fs->raw_count;
+				bool is_corrupt = ((rng >> 12) % 10u) == 0u;
+				bool raw_first = ((rng >> 16) & 1u) != 0u;
+				uint32_t bfl = 0u;
+				uint8_t fy = (uint8_t)(0x10u + (step & 0x7fu));
+				uint8_t fuv = (uint8_t)(0x80u + ((step >> 2) & 0x7fu));
+				uint64_t tag = ++next_tag;
+				uint32_t row_b = cur_w * (cur_10bit ? 2u : 1u);
+				uint32_t stride = (((rng >> 19) & 3u) == 0u) ? (fs->y_stride + 64u) : fs->y_stride;
+				if (raw_first) {
+					mock_fill_raw_edges_and_push(fs, ridx, tag, fy, fuv, bfl, is_corrupt, 0u);
+					mock_push_bs_return(fs, fs->next_input_idx);
+				} else {
+					mock_push_bs_return(fs, fs->next_input_idx);
+					mock_fill_raw_edges_and_push(fs, ridx, tag, fy, fuv, bfl, is_corrupt, 0u);
+				}
+				memset(&req, 0, sizeof(req));
+				req.session_id = active_sid;
+				req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+				req.input_len = sizeof(bs_in);
+				req.in_tag = tag;
+				req.out_user_y = (uint64_t)(uintptr_t)fz_y;
+				req.out_user_uv = (uint64_t)(uintptr_t)fz_uv;
+				req.out_stride = stride;
+				assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+				assert(req.out_tag == tag);
+				if (is_corrupt) {
+					assert(req.flags == IRIS_FRAME_CORRUPT);
+					stat_corrupt++;
+				} else {
+					assert((req.flags & IRIS_FRAME_DECODED) != 0u);
+					assert(fz_y[0] == fy && fz_y[(size_t)(cur_h - 1u) * stride + (row_b - 1u)] == fy);
+					assert(fz_uv[0] == fuv && fz_uv[(size_t)(cur_h / 2u - 1u) * stride + (row_b - 1u)] == fuv);
+					stat_dec++;
+				}
+				frame_seq++;
+				mock_drain_cmdq_all(NULL, NULL);
+			} else if (act < 85u) {
+				/* NEED_MORE frame (B-frame reorder delay) */
+				mock_push_bs_return(fs, fs->next_input_idx);
+				memset(&req, 0, sizeof(req));
+				req.session_id = active_sid;
+				req.input_user_addr = (uint64_t)(uintptr_t)bs_in;
+				req.input_len = sizeof(bs_in);
+				req.in_tag = ++next_tag;
+				req.out_user_y = (uint64_t)(uintptr_t)fz_y;
+				req.out_user_uv = (uint64_t)(uintptr_t)fz_uv;
+				req.out_stride = fs->y_stride;
+				assert(iris_dev_ioctl(0, IRIS_IOC_DECODE_FRAME, (caddr_t)&req, 0, &proc1) == 0);
+				assert(req.flags == IRIS_FRAME_NEED_MORE);
+				mock_drain_cmdq_all(NULL, NULL);
+			} else if (act < 90u) {
+				/* Mid-stream IRIS_IOC_FLUSH_SESSION with pending RAW + LAST|READONLY */
+				mock_drain_cmdq_all(NULL, NULL);
+				uint32_t exp_drain_id = g_iris.next_packet_id + 1u;
+				mock_fill_raw_edges_and_push(fs, fs->raw_count - 1u, ++next_tag, 0x22u, 0x44u, 0u, false, 0u);
+				mock_push_cmd_reply(fs->wire_session_id, HFI_CMD_DRAIN, exp_drain_id, HFI_PORT_BITSTREAM);
+				mock_fill_raw_edges_and_push(fs, 0u, 0ULL, 0u, 0u, HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_READONLY, false, 128u);
+				mock_push_cmd_reply(fs->wire_session_id, HFI_CMD_RESUME, 0, HFI_PORT_BITSTREAM);
+				mock_push_cmd_reply(fs->wire_session_id, HFI_CMD_RESUME, 0, HFI_PORT_RAW);
+				assert(iris_dev_ioctl(0, IRIS_IOC_FLUSH_SESSION, (caddr_t)&active_sid, 0, &proc1) == 0);
+				assert(!fs->draining && !fs->drain_ack && !fs->drain_last);
+				for (uint32_t i = 0u; i < fs->raw_count; i++) {
+					assert(fs->raw_state[i] == IRIS_BUF_QUEUED);
+				}
+				mock_drain_cmdq_all(NULL, NULL);
+				stat_flushes++;
+			} else {
+				/* Live diag + GET_INFO check during active decode */
+				char dbuf[384];
+				assert(iris_format_diag(dbuf, sizeof(dbuf)) > 20u);
+				assert(strstr(dbuf, "active=1 ") != NULL && strstr(dbuf, "rpmh_active=1 ") != NULL);
+				struct iris_device_info di;
+				assert(iris_dev_ioctl(0, IRIS_IOC_GET_INFO, (caddr_t)&di, 0, &proc1) == 0);
+				assert(di.version == IRIS_ABI_VERSION);
+			}
+		}
+
+		if (active_sid != 0u) {
+			mock_auto_reply_close(fs);
+			assert(iris_dev_ioctl(0, IRIS_IOC_CLOSE_SESSION, (caddr_t)&active_sid, 0, &proc1) == 0);
+			mock_drain_cmdq_all(NULL, NULL);
+		}
+		assert(g_iris.rpmh_active == false && g_mock_dma_live == 0u && g_mock_iova_zero_hits == 0u);
+		free(fz_y);
+		free(fz_uv);
+		g_iris_quiet_fuzz = false;
+		assert(stat_sess >= 200u && stat_dec >= 10000u && stat_flushes >= 500u && stat_corrupt >= 500u);
+		printf("  [PASS] Wave-9 kernel-14: 25,000-step Iris HFI Gen2 fuzz "
+		    "(sess=%u, dec=%u, corrupt=%u, flush=%u, psc_rej=%u, inv_open=%u, dma_live=0, iova_zero=0)\n",
+		    stat_sess, stat_dec, stat_corrupt, stat_flushes, stat_psc_rej, stat_inv_open);
+	}
 
 	free(out_y);
 	free(out_uv);
@@ -1498,11 +1756,201 @@ static void test_plugin_entry_and_4k_p010(void) {
 	printf("  [PASS] user-3: H8Register/HEVCH9EncoderRegister + DecoderID + 4K P010 (x420) decode + 0 leaks\n");
 }
 
+static void test_iris_vt_fuzz_25k(void) {
+	uint32_t rng = 0x5654465Au;
+	uint32_t avcc_ok = 0u, hvcc_ok = 0u, annexb_ok = 0u, vt_sess = 0u;
+	uint8_t avcc_buf[48], hvcc_buf[64], pkt[96], out_cfg[256], ab_out[512];
+	static const uint8_t avc_profs[6] = { 66u, 77u, 100u, 110u, 122u, 244u };
+	uintptr_t fake_sess[4] = { 0x11223344ULL, 0x55667788ULL, 0, 0 };
+	VTDecoderSessionRef borrowed_sess = (VTDecoderSessionRef)fake_sess;
+
+	for (uint32_t step = 0u; step < 25000u; step++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+
+		/* 1. Mutated & valid avcC fuzz */
+		if ((step & 3u) == 0u) {
+			uint8_t prof = avc_profs[(rng >> 2) % 6u];
+			uint8_t lsz = (uint8_t)(rng & 3u); /* 0..3 -> nal_len_size 1..4 */
+			uint8_t avc_v[] = { 1, prof, 0, 41, (uint8_t)(0xfcu | lsz), 0xe1, 0, 4, 0x67, prof, 0, 41, 1, 0, 3, 0x68, 0xee, 0x3c };
+			bool sup = iris_dec_avcc_profile_supported(avc_v, sizeof(avc_v));
+			assert(sup == (prof == 66u || prof == 77u || prof == 100u));
+			uint8_t nsz = 0u;
+			size_t olen = 0u;
+			bool pok = iris_dec_parse_avcc(avc_v, sizeof(avc_v), &nsz, out_cfg, sizeof(out_cfg), &olen);
+			if (lsz == 2u) {
+				assert(!pok); /* nal_len_size=3 must be rejected */
+			} else {
+				assert(pok && nsz == (uint8_t)(lsz + 1u) && olen == 15u);
+				avcc_ok++;
+			}
+		} else {
+			size_t alen = (size_t)((rng >> 4) % sizeof(avcc_buf));
+			for (size_t i = 0; i < alen; i++) {
+				rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+				avcc_buf[i] = (uint8_t)(rng & 0xffu);
+			}
+			(void)iris_dec_avcc_profile_supported(avcc_buf, alen);
+			uint8_t nsz = 0u;
+			size_t olen = 0u;
+			if (iris_dec_parse_avcc(avcc_buf, alen, &nsz, out_cfg, sizeof(out_cfg), &olen)) {
+				assert((nsz == 1u || nsz == 2u || nsz == 4u) && olen <= sizeof(out_cfg));
+				avcc_ok++;
+			}
+		}
+
+		/* 2. Mutated & valid hvcC fuzz */
+		if ((step & 3u) == 1u) {
+			memset(hvcc_buf, 0, 32u);
+			uint8_t chroma = (uint8_t)((rng >> 3) & 3u);
+			uint8_t bd_m8 = (uint8_t)(((rng >> 5) & 1u) ? 2u : 0u);
+			uint8_t lsz = (uint8_t)((rng >> 6) & 3u);
+			hvcc_buf[0] = 1u;
+			hvcc_buf[16] = chroma;
+			hvcc_buf[17] = bd_m8;
+			hvcc_buf[18] = bd_m8;
+			hvcc_buf[21] = (uint8_t)(0xfcu | lsz);
+			hvcc_buf[22] = 1u;
+			hvcc_buf[23] = 0x20u; hvcc_buf[24] = 0u; hvcc_buf[25] = 1u;
+			hvcc_buf[26] = 0u; hvcc_buf[27] = 4u;
+			hvcc_buf[28] = 0x40u; hvcc_buf[29] = 0x01u; hvcc_buf[30] = 0x0cu; hvcc_buf[31] = 0x01u;
+			uint8_t bd = 0u;
+			bool p010_en = ((rng >> 8) & 1u) != 0u;
+			bool sup = iris_dec_hvcc_format_supported(hvcc_buf, 32u, p010_en, &bd);
+			bool exp_sup = (chroma == 1u) && (bd_m8 == 0u || (bd_m8 == 2u && p010_en));
+			assert(sup == exp_sup);
+			if (sup) {
+				assert(bd == (bd_m8 == 2u ? 10u : 8u));
+			}
+			uint8_t nsz = 0u;
+			size_t olen = 0u;
+			bool pok = iris_dec_parse_hvcc(hvcc_buf, 32u, &nsz, out_cfg, sizeof(out_cfg), &olen);
+			if (lsz == 2u) {
+				assert(!pok);
+			} else {
+				assert(pok && nsz == (uint8_t)(lsz + 1u) && olen == 8u);
+				hvcc_ok++;
+			}
+		} else {
+			size_t hlen = (size_t)((rng >> 7) % sizeof(hvcc_buf));
+			for (size_t i = 0; i < hlen; i++) {
+				rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+				hvcc_buf[i] = (uint8_t)(rng & 0xffu);
+			}
+			uint8_t bd = 0u;
+			if (iris_dec_hvcc_format_supported(hvcc_buf, hlen, true, &bd)) {
+				assert(bd == 8u || bd == 10u);
+			}
+			uint8_t nsz = 0u;
+			size_t olen = 0u;
+			if (iris_dec_parse_hvcc(hvcc_buf, hlen, &nsz, out_cfg, sizeof(out_cfg), &olen)) {
+				assert((nsz == 1u || nsz == 2u || nsz == 4u) && olen <= sizeof(out_cfg));
+				hvcc_ok++;
+			}
+		}
+
+		/* 3. Length-prefixed NALU -> Annex-B two-pass scanner & converter fuzz */
+		static const uint8_t valid_lsz[3] = { 1u, 2u, 4u };
+		uint8_t nl = valid_lsz[(rng >> 9) % 3u];
+		uint32_t codec = ((rng >> 11) & 1u) ? IRIS_CODEC_HEVC : IRIS_CODEC_H264;
+		size_t plen = 0u;
+		if ((step & 1u) == 0u) {
+			/* Build 1..4 valid length-prefixed NALUs */
+			uint32_t nn = 1u + ((rng >> 12) & 3u);
+			for (uint32_t k = 0u; k < nn && plen + nl + 6u <= sizeof(pkt); k++) {
+				uint32_t pay = 2u + ((rng >> (14u + k)) & 3u);
+				if (nl == 1u) {
+					pkt[plen++] = (uint8_t)pay;
+				} else if (nl == 2u) {
+					pkt[plen++] = 0u; pkt[plen++] = (uint8_t)pay;
+				} else {
+					pkt[plen++] = 0u; pkt[plen++] = 0u; pkt[plen++] = 0u; pkt[plen++] = (uint8_t)pay;
+				}
+				pkt[plen++] = (codec == IRIS_CODEC_H264) ? ((k == 0u) ? 0x65u : 0x41u) : ((k == 0u) ? 0x26u : 0x02u);
+				for (uint32_t j = 1u; j < pay; j++) {
+					pkt[plen++] = (uint8_t)((step + j) & 0xffu);
+				}
+			}
+		} else {
+			/* Arbitrary random/truncated bytes */
+			plen = (size_t)((rng >> 13) % sizeof(pkt));
+			for (size_t i = 0; i < plen; i++) {
+				rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+				pkt[i] = (uint8_t)(rng & 0xffu);
+			}
+		}
+		size_t exact = 0u;
+		bool has_idr = false;
+		if (iris_dec_scan_sample(pkt, plen, nl, codec, &exact, &has_idr) && exact <= sizeof(ab_out)) {
+			size_t wlen = 0u;
+			assert(iris_dec_convert_sample_to_annexb(pkt, plen, nl, NULL, 0u, ab_out, sizeof(ab_out), &wlen));
+			assert(wlen == exact && wlen >= 5u && ab_out[0] == 0u && ab_out[1] == 0u && ab_out[2] == 0u && ab_out[3] == 1u);
+			annexb_ok++;
+		}
+
+		/* 4. Periodic full VT session lifecycle (200 cycles: H.264 8b + HEVC 10b, 1:1 / burst / EIO, 0 CF leaks) */
+		if ((step % 125u) == 0u) {
+			bool is_hevc = ((vt_sess & 1u) != 0u);
+			CFTypeRef vobj = NULL;
+			assert(g_reg_factory(is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+			    kCFAllocatorDefault, &vobj) == noErr && vobj != NULL);
+			uint8_t cfg_avc[] = { 1, 100, 0, 31, 0xff, 0xe1, 0, 4, 0x67, 0x64, 0, 0x1f, 1, 0, 3, 0x68, 0xee, 0x3c };
+			uint8_t cfg_hvc[32];
+			memset(cfg_hvc, 0, sizeof(cfg_hvc));
+			cfg_hvc[0] = 1u; cfg_hvc[16] = 1u; cfg_hvc[17] = 2u; cfg_hvc[18] = 2u; cfg_hvc[21] = 0xffu; cfg_hvc[22] = 0u;
+			struct mock_data d_cfg = { { MK_MAGIC, MK_DATA, 100 }, is_hevc ? cfg_hvc : cfg_avc, is_hevc ? sizeof(cfg_hvc) : sizeof(cfg_avc) };
+			struct mock_dict a_cfg = { { MK_MAGIC, MK_DICT, 100 }, { is_hevc ? CFSTR("hvcC") : CFSTR("avcC") }, { &d_cfg }, 1 };
+			int32_t w = ((vt_sess % 4u) == 0u) ? 640 : 1280;
+			int32_t h = ((vt_sess % 4u) == 0u) ? 360 : 720;
+			bool full_r = ((vt_sess >> 1) & 1u) != 0u;
+			struct mock_fmt vfmt = { { MK_MAGIC, MK_FMT, 100 }, is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, { w, h }, &a_cfg, full_r };
+			assert(iris_dec_vt_start_session(vobj, borrowed_sess, &vfmt) == noErr);
+			assert(iris_dec_vt_can_accept_format(vobj, &vfmt));
+			struct mock_fmt vodd = vfmt; vodd.dims.width = w + 1;
+			assert(!iris_dec_vt_can_accept_format(vobj, &vodd));
+
+			g_pb_y_stride = (size_t)w * (is_hevc ? 2u : 1u);
+			g_pb_uv_stride = g_pb_y_stride + ((vt_sess & 2u) ? 64u : 0u);
+			g_pb_height = (size_t)h;
+			uint8_t idr_b[] = { 0, 0, 0, 4, (uint8_t)(is_hevc ? 0x26u : 0x65u), 1, 2, 3 };
+			struct mock_block vblk = { { MK_MAGIC, MK_BLOCK, 100 }, idr_b, sizeof(idr_b), false };
+			struct mock_sample vsmp = { { MK_MAGIC, MK_SAMPLE, 100 }, &vblk, NULL };
+			VTDecodeInfoFlags vfl = 0u;
+
+			g_mock_decode_mode = (int)(vt_sess % 3u);
+			g_held_tag = 0u;
+			g_emit_count = 0u;
+			if (g_mock_decode_mode == 0) {
+				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, 0, &vfl) == noErr);
+				assert(g_emit_count == 1u && g_emits[0].has_image);
+			} else if (g_mock_decode_mode == 1) {
+				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, 0, &vfl) == noErr);
+				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 2u), &vsmp, 0, &vfl) == noErr);
+				assert(g_emit_count == 2u);
+			} else {
+				assert(iris_dec_vt_decode_frame(vobj, (VTDecodeFrameRef)(uintptr_t)(step + 1u), &vsmp, 0, &vfl) == kVTVideoDecoderBadDataErr);
+				assert((vfl & kVTDecodeInfo_FrameDropped) != 0u && g_emit_count == 1u && !g_emits[0].has_image);
+			}
+			assert(iris_dec_vt_finish_delayed_frames(vobj) == noErr);
+			assert(iris_dec_vt_invalidate(vobj) == noErr);
+			iris_dec_vt_finalize(vobj);
+			CFRelease(vobj);
+			assert(g_cf_bad_ref_aborts == 0 && g_cf_allocs == 0);
+			vt_sess++;
+		}
+	}
+	assert(avcc_ok >= 4000u && hvcc_ok >= 4000u && annexb_ok >= 12000u && vt_sess == 200u);
+	assert(g_cf_bad_ref_aborts == 0 && g_cf_allocs == 0);
+	printf("  [PASS] Wave-9 user-4: 25,000-step Iris VT avcC/hvcC/Annex-B/session fuzz "
+	    "(avcc_ok=%u, hvcc_ok=%u, annexb_ok=%u, vt_sess=%u, cf_leaks=0)\n",
+	    avcc_ok, hvcc_ok, annexb_ok, vt_sess);
+}
+
 int main(void) {
 	printf("=== Suite B: Userland 23G90 iris_vt_decoder.c ASan+UBSan Suite ===\n");
 	test_avcc_hvcc_and_annexb();
 	test_vt_decoder_lifecycle();
 	test_plugin_entry_and_4k_p010();
+	test_iris_vt_fuzz_25k();
 	printf("SUITE_B_USERLAND_PASS\n");
 	return 0;
 }
@@ -1614,7 +2062,46 @@ def main() -> int:
         assert p_lk.returncode == 1, f"Iris C->Py DMA leak guard missed:\n{p_lk.stdout}"
         lk_obj = json.loads(p_lk.stdout)
         assert any("iris_idle_zero_dma_leak" in f for f in lk_obj["failures"]), lk_obj["failures"]
-        print("  [PASS] Wave-7 real C->Python Iris E2E (0->active->0 lifecycle PASS + real dma_live=1 leak CAUGHT)")
+
+        # Wave-9: diff-all offline CI + real C->Py Iris `--compare` (rc=0 steady, rc=2 on real dma_live=1 leak)
+        s2_ok = subprocess.run(
+            [sys.executable, str(verifier), "--stdin", "--json"],
+            input=json.dumps({**base_env, "hw.nx789j_iris_diag": c2py_iris["C2PY_IRIS_S2"]}),
+            capture_output=True, text=True, check=True,
+        )
+        b_path = tdp / "iris_c2py_base.json"
+        l_path = tdp / "iris_c2py_leak.json"
+        d_html = tdp / "iris_diff_all.html"
+        d_md = tdp / "iris_diff_all.md"
+        b_path.write_text(s2_ok.stdout, encoding="utf-8")
+        l_path.write_text(p_lk.stdout, encoding="utf-8")
+        p_dc_ok = subprocess.run(
+            [sys.executable, str(verifier), "--compare", str(b_path), str(b_path), "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_dc_ok.returncode == 0 and json.loads(p_dc_ok.stdout)["overall_pass"] is True
+        p_dc_bad = subprocess.run(
+            [sys.executable, str(verifier), "--compare", str(b_path), str(l_path), "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_dc_bad.returncode == 2, f"Expected rc=2 on real Iris DMA leak compare, got {p_dc_bad.returncode}"
+        bad_cmp = json.loads(p_dc_bad.stdout)
+        assert bad_cmp["overall_pass"] is False and any("iris_dma_leak" in r for r in bad_cmp["regressions"])
+        p_da = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "diff-all", "--json", "--report-html", str(d_html), "--report-md", str(d_md)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_da.returncode == 0, f"verifier --offline-fixture diff-all failed:\n{p_da.stdout}\n{p_da.stderr}"
+        o_da = json.loads(p_da.stdout)
+        assert o_da["schema"] == "nx789j.btaudio_iris.diff.v1" and o_da["overall_pass"] is True
+        assert len(o_da["negative_guards"]) == 6 and all(v == "CAUGHT" for v in o_da["negative_guards"].values())
+        assert b"\r" not in d_html.read_bytes() and b"\r" not in d_md.read_bytes()
+        d_txt = d_html.read_text(encoding="utf-8")
+        assert "Cross-Wave Diff:" in d_txt and "http://" not in d_txt and "https://" not in d_txt and "<script" not in d_txt.lower()
+        print(
+            f"  [PASS] Wave-7/9 real C->Python Iris E2E (0->active->0 PASS, dma_live=1 CAUGHT, "
+            f"--compare rc=0/2, diff-all={o_da['checks_passed']}/0, 6/6 neg CAUGHT)"
+        )
 
         ub_src = tdp / "test_user_vdec.c"
         ub_bin = tdp / "test_user_vdec"
@@ -1630,7 +2117,7 @@ def main() -> int:
         r_b = subprocess.run([str(ub_bin)], capture_output=True, text=True)
         if r_b.stdout:
             print(r_b.stdout.strip())
-        if r_b.stderr:
+        if r_b.returncode != 0 and r_b.stderr:
             print(r_b.stderr.strip(), file=sys.stderr)
         assert r_b.returncode == 0, f"Suite B failed rc={r_b.returncode}"
         assert "SUITE_B_USERLAND_PASS" in r_b.stdout

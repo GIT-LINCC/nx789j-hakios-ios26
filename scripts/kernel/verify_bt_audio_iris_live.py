@@ -15,7 +15,7 @@ Validates verbatim kernel sysctls across all three Wave-6/7 tracks:
     - hw.nx789j_iris_diag      (fw/hw/active/enc/dec latency, last_err==0, idle rpmh_active==0 & dma_live==0)
 
 Modes:
-  1. --offline-fixture {all|series-all|<name>}   Deterministic CI checks (positive + negative tamper + RO guards)
+  1. --offline-fixture {all|series-all|serial-all|diff-all|<name>}  Deterministic CI checks (pos + neg + RO guards)
   2. --stdin / --bundle-file PATH                Parse single captured snapshot (text / hot.py / JSON)
   3. --series-file PATH / --series-stdin         Parse multi-sample soak stream (JSON array / NDJSON / --- SAMPLE ---)
   4. --com7 PORT [--com7-series N] [--interval-ms MS] [--hot-py PATH] [--timeout SEC]
@@ -1268,13 +1268,14 @@ def _make_audio_dsp(
     preset: int = 1,
     delay_l: int = 0,
     delay_r: int = 0,
+    frames: int = 500,
     clip: int = 0,
     vdl_clip: int = 0,
     depop_tr: int = 2,
 ) -> str:
     return (
         f"preset={preset} eq=1 drc=1 stereo=1 trim=32768/32768 width=32768 delay={delay_l}/{delay_r} "
-        f"frames=500 drc_f=120 lim=0 clip={clip} min_g=24576 pin=18000 pout=16200 "
+        f"frames={frames} drc_f=120 lim=0 clip={clip} min_g=24576 pin=18000 pout=16200 "
         f"depop_mode=0 depop_tr={depop_tr} depop_sil=1 "
         f"vdl_en=1 vdl_g=16384/24576 vdl_f=100 vdl_pin=12000 vdl_pout=11500 vdl_lim=0 vdl_clip={vdl_clip}"
     )
@@ -1369,6 +1370,20 @@ def build_single_fixtures() -> dict[str, tuple[str, dict[str, str]]]:
                     dec_sess=1, dec_frames=180, dec_avg_us=2200, dec_max_us=5100,
                     rpmh_active=1, dma_live=14,
                 ),
+            },
+        ),
+        "v58w6-live-baseline": (
+            "boot-idle",
+            {
+                # Real NX789J v58-wave6 hardware COM7 live baseline (#1110: 21/21 PASS, 0 FAIL)
+                "hw.nx789j_bt_stats": _make_bt_stats(rx_tot=12535, rx_lost=0, shared_rails=0),
+                "hw.nx789j_bt_audio_link": _make_bt_link(),
+                "hw.nx789j_audio_route": "0",
+                "hw.nx789j_audio_adv_stats": _make_audio_adv(route=0, rchg=1, spk_route=0),
+                "hw.nx789j_audio_dsp_stats": _make_audio_dsp(preset=1, frames=124732800, clip=0, vdl_clip=0),
+                "hw.nx789j_voice_audio_stats": "vmode=0 changes=0 spk_route=0 trims=0 earp_periods=0 dtx_amp=0 dtx_mic=0 play_inflight=3 play_prefill=1920 mic_keep=480 parks=0 parked=0 eff_below=48",
+                "hw.nx789j_speaker_stats": "sm8750=1 probe=2 chip0=0x2013 chip1=0x2013 prep=1/1 on=0/0 broken=0 vol=48/48 temp=51/49 vbat=4085/4082 starts=6 stops=6 faults=0 route=0 rcv_prof=1 rsw=0 dsp_up=1 periods=129984 refused=0 last_st=0x0 active=0",
+                "hw.nx789j_iris_diag": _make_iris_diag(fw=1, hw=1, active=0, last_err=0, rpmh_active=0, dma_live=0),
             },
         ),
         "legacy-iris-compat": (
@@ -2080,6 +2095,7 @@ def compare_verdicts(
     return {
         "schema": DIFF_SCHEMA,
         "verdict": "FAIL" if regressions else "PASS",
+        "overall_pass": len(regressions) == 0,
         "readonly": True,
         "zero_pii_ok": bool(cur_obj.get("zero_pii_ok", True)),
         "lun5_touched": bool(cur_obj.get("lun5_touched", False)),
@@ -2092,6 +2108,7 @@ def compare_verdicts(
         "checks_passed": c_ok,
         "checks_failed": c_reg,
         "failures": regressions,
+        "blocking_reasons": list(regressions),
         "warnings": [],
         "regressions": regressions,
         "improvements": improvements,
@@ -2360,6 +2377,106 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
             "timeline": merged_timeline,
         }
 
+    if name == "diff-all":
+        w6_prof, w6_bundle = singles["v58w6-live-baseline"]
+        w6_res = verify_snapshot(w6_bundle, profile=w6_prof, source="v58-wave6-live")
+        w7_bundle = dict(w6_bundle)
+        w7_bundle["hw.nx789j_bt_stats"] = _make_bt_stats(rx_tot=15200, rx_lost=0, shared_rails=0)
+        w7_bundle["hw.nx789j_audio_dsp_stats"] = _make_audio_dsp(preset=1, frames=140000000, clip=0, vdl_clip=0)
+        w7_res = verify_snapshot(w7_bundle, profile=w6_prof, source="v58-wave7-live")
+
+        earp_res = verify_snapshot(singles["earpiece-call"][1], profile="earpiece-call", source="wave8")
+        earp_base = json.loads(json.dumps(earp_res))
+        earp_base["telemetry"]["audio_adv"]["aec_erle_x10"] = 520
+
+        iris_res = verify_snapshot(singles["iris-video"][1], profile="iris-video", source="wave8")
+        iris_fast = json.loads(json.dumps(iris_res))
+        iris_fast["telemetry"]["iris"]["enc_avg_us"] = 2900
+
+        ser_res = verify_series(series_map["series-iris-session-lifecycle"][1], series_profile="iris-session-lifecycle", source="wave8-series")
+        com6_res = verify_serial_log(serial_map["serial-clean-boot"][1], serial_profile="clean-boot", source="wave8-serial")
+
+        pos_pairs: list[tuple[str, dict[str, Any], dict[str, Any], bool]] = [
+            ("diff_v58w6_live_identical", w6_res, w6_res, False),
+            ("diff_v58w6_to_w7_steady", w6_res, w7_res, False),
+            ("diff_aec_erle_improved", earp_base, earp_res, True),
+            ("diff_iris_latency_improved", iris_res, iris_fast, True),
+            ("diff_series_soak_steady", ser_res, ser_res, False),
+            ("diff_serial_boot_steady", com6_res, com6_res, False),
+        ]
+
+        scenarios_out = {}
+        failures = []
+        all_improvements: list[str] = []
+        summary_deltas: list[dict[str, Any]] = []
+        total_pass = 0
+        total_fail = 0
+
+        for dname, b_obj, c_obj, expect_imp in pos_pairs:
+            dres = compare_verdicts(b_obj, c_obj, base_label=f"{dname}:base", cur_label=f"{dname}:cur")
+            ok_case = dres["verdict"] == "PASS" and not dres["regressions"] and (not expect_imp or bool(dres["improvements"]))
+            scenarios_out[dname] = {
+                "verdict": "PASS" if ok_case else "FAIL",
+                "compared_schema": dres["compared_schema"],
+                "checks_passed": dres["checks_passed"],
+                "checks_failed": dres["checks_failed"],
+                "improvements": len(dres["improvements"]),
+                "regressions": len(dres["regressions"]),
+            }
+            all_improvements.extend(dres["improvements"])
+            if not summary_deltas:
+                summary_deltas = list(dres["deltas"])
+            elif expect_imp:
+                summary_deltas.extend(d for d in dres["deltas"] if d["status"] == "IMPROVED")
+            total_pass += dres["checks_passed"]
+            total_fail += dres["checks_failed"]
+            if not ok_case:
+                total_fail += 1
+                failures.append(f"{dname}_failed: reg={dres['regressions']} imp={dres['improvements']}")
+
+        neg_specs: list[tuple[str, dict[str, Any], Callable[[dict[str, Any]], None]]] = [
+            ("neg_diff_erle_drop", earp_res, lambda d: d["telemetry"]["audio_adv"].__setitem__("aec_erle_x10", 450)),
+            ("neg_diff_shared_rail_breach", w6_res, lambda d: d.__setitem__("shared_rails_touched", 1)),
+            ("neg_diff_iris_dma_leak", w6_res, lambda d: d.__setitem__("iris_dma_leak", 2)),
+            ("neg_diff_iris_enc_slowdown", iris_res, lambda d: d["telemetry"]["iris"].__setitem__("enc_avg_us", 6500)),
+            ("neg_diff_pii_leak", com6_res, lambda d: d.__setitem__("zero_pii_ok", False)),
+            ("neg_diff_verdict_downgrade", ser_res, lambda d: d.__setitem__("verdict", "FAIL")),
+        ]
+        neg_guards = {}
+        for nname, b_obj, mutate in neg_specs:
+            bad = json.loads(json.dumps(b_obj))
+            mutate(bad)
+            dres = compare_verdicts(b_obj, bad, base_label="base", cur_label=nname)
+            caught = dres["verdict"] == "FAIL" and len(dres["regressions"]) >= 1
+            neg_guards[nname] = "CAUGHT" if caught else "MISSED"
+            if caught:
+                total_pass += 1
+            else:
+                total_fail += 1
+                failures.append(f"negative_diff_missed:{nname}")
+
+        return {
+            "schema": DIFF_SCHEMA,
+            "verdict": "PASS" if not failures else "FAIL",
+            "overall_pass": len(failures) == 0,
+            "readonly": True,
+            "zero_pii_ok": True,
+            "lun5_touched": False,
+            "shared_rails_touched": 0,
+            "iris_dma_leak": 0,
+            "mode": "offline-fixture:diff-all",
+            "checks_passed": total_pass,
+            "checks_failed": total_fail,
+            "failures": failures,
+            "blocking_reasons": list(failures),
+            "warnings": [],
+            "regressions": list(failures),
+            "improvements": all_improvements,
+            "scenarios": scenarios_out,
+            "negative_guards": neg_guards,
+            "deltas": summary_deltas,
+        }
+
     if name in singles:
         prof, bundle = singles[name]
         return verify_snapshot(bundle, profile=prof, source=f"offline-fixture:{name}")
@@ -2380,6 +2497,31 @@ def _esc(val: Any) -> str:
 
 def _render_inline_svg(result: dict[str, Any]) -> str:
     """Render compact inline SVG chart (zero external assets, strictly escaped)."""
+    # 0. Cross-wave diff summary SVG
+    if result.get("schema") == DIFF_SCHEMA and isinstance(result.get("deltas"), list) and result["deltas"]:
+        ds = result["deltas"]
+        n_ok = sum(1 for d in ds if d.get("status") == "OK")
+        n_imp = sum(1 for d in ds if d.get("status") == "IMPROVED")
+        n_reg = sum(1 for d in ds if d.get("status") == "REGRESSION")
+        tot = max(1, n_ok + n_imp + n_reg)
+        w_ok = int(round(520.0 * n_ok / tot))
+        w_imp = int(round(520.0 * n_imp / tot))
+        w_reg = max(0, 520 - w_ok - w_imp) if n_reg > 0 else 0
+        return (
+            '<svg viewBox="0 0 600 84" width="600" height="84" '
+            'role="img" aria-label="Cross-Wave Regression Diff Summary">\n'
+            '  <rect x="0" y="0" width="600" height="84" rx="8" fill="#0f172a"/>\n'
+            '  <text x="16" y="24" fill="#e2e8f0" font-size="12" font-family="monospace">'
+            f'Cross-Wave Diff: OK={n_ok} IMPROVED={n_imp} REGRESSION={n_reg} ({_esc(result.get("verdict", "FAIL"))})</text>\n'
+            '  <rect x="16" y="38" width="520" height="18" rx="4" fill="#1e293b"/>\n'
+            f'  <rect x="16" y="38" width="{w_ok}" height="18" fill="#22c55e"/>\n'
+            f'  <rect x="{16 + w_ok}" y="38" width="{w_imp}" height="18" fill="#38bdf8"/>\n'
+            f'  <rect x="{16 + w_ok + w_imp}" y="38" width="{w_reg}" height="18" fill="#ef4444"/>\n'
+            '  <text x="16" y="72" fill="#94a3b8" font-size="10" font-family="monospace">'
+            f'mode={_esc(result.get("mode", "compare"))}</text>\n'
+            '</svg>'
+        )
+
     # 1. Serial boot timeline SVG
     if result.get("schema") == SERIAL_SCHEMA and isinstance(result.get("timeline"), list) and result["timeline"]:
         evts = result["timeline"][:16]
@@ -2620,6 +2762,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "all",
         "series-all",
         "serial-all",
+        "diff-all",
         *build_single_fixtures().keys(),
         *build_series_fixtures().keys(),
         *build_serial_fixtures().keys(),
@@ -2632,7 +2775,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--offline-fixture",
         choices=fixture_choices,
         metavar="NAME",
-        help="Run offline CI: all, series-all, serial-all, or case.",
+        help="Offline CI: all, series-all, serial-all, diff-all, or case.",
     )
     src.add_argument("--stdin", action="store_true", help="Read single sysctl bundle from stdin.")
     src.add_argument("--bundle-file", help="Read single sysctl bundle from file.")
