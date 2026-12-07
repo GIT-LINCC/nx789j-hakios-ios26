@@ -177,7 +177,12 @@ def test_static_hygiene() -> None:
 
     # --- Clue B: DWC3 XFER_NOT_READY_EN ep<2 + GEVNTSIZ0 readback + poll budget 16u ---
     dwc3_nc = strip_c_comments(dwc3_s)
-    cfg_ep_fn = between(dwc3_nc, "static int configure_ep(", "static int transfer(")
+    cfg_ep_start = (
+        "static int configure_ep_action("
+        if "static int configure_ep_action(" in dwc3_nc
+        else "static int configure_ep("
+    )
+    cfg_ep_fn = between(dwc3_nc, cfg_ep_start, "static int transfer(")
     assert "ep < 2u ? DWC3_DEPCFG_XFER_NOT_READY_EN : 0u" in cfg_ep_fn
     assert "DWC3_DEVTEN_SOFEN" not in dwc3_nc
     assert "DWC3_DEVTEN_EOPFEN" not in dwc3_nc

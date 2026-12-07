@@ -128,6 +128,8 @@ battery_poll(void)
 	b.usb_type = battery_charger_present ? 5 : 0;
 	b.usb_voltage_uv = battery_charger_present ? 5000000 : 0;
 	b.usb_current_ua = battery_charger_present ? 1500000 : 0;
+	b.usb_volt_max_uv = battery_charger_present ? 5000000 : 0;
+	b.usb_curr_max_ua = battery_charger_present ? 1500000 : 0;
 	b.usb_temp_deci_c = -2730;
 	b.usb_typec_compliant = -1;
 	b.usb_scope = -1;
@@ -144,6 +146,94 @@ static int battery_full_uah, battery_design_uah, battery_cycles, battery_source_
 static int usbc_online, usbc_type, usbc_adap_type, usbc_real_type;
 static int usbc_vbus_mv, usbc_curr_ma, usbc_vmax_mv, usbc_cmax_ma, usbc_icl_ma;
 static int usbc_temp_deci_c = -2730, usbc_typec_compliant = -1, usbc_scope = -1, usbc_cc_orient = -1;
+
+/* REDWOOD_BATTERY_SANITIZE_PURE_START */
+#define RW_BATT_USB_MAX_MV        48000
+#define RW_BATT_USB_MAX_MA        12000
+#define RW_BATT_USB_MAX_MW        240000LL
+#define RW_BATT_USB_MAX_WATTS     240LL
+#define RW_BATT_PACK_MAX_MV       12000
+#define RW_BATT_PACK_MIN_MA       -30000
+#define RW_BATT_PACK_MAX_MA       30000
+#define RW_BATT_TEMP_MIN_HUND     -4000
+#define RW_BATT_TEMP_MAX_HUND     12500
+
+static inline int
+rw_batt_clamp_i32(int64_t v, int lo, int hi)
+{
+	if (v < (int64_t)lo) {
+		return lo;
+	}
+	if (v > (int64_t)hi) {
+		return hi;
+	}
+	return (int)v;
+}
+
+static inline int
+rw_batt_percent_from_hundredths(int32_t ph)
+{
+	if (ph <= 0) {
+		return 0;
+	}
+	if (ph >= 10000) {
+		return 100;
+	}
+	return (int)((ph + 50) / 100);
+}
+
+static inline int
+rw_batt_temp_c_from_hundredths(int32_t th)
+{
+	int64_t clamped = rw_batt_clamp_i32((int64_t)th, RW_BATT_TEMP_MIN_HUND, RW_BATT_TEMP_MAX_HUND);
+	if (clamped >= 0) {
+		return (int)((clamped + 50LL) / 100LL);
+	}
+	return (int)((clamped - 50LL) / 100LL);
+}
+
+static inline int
+rw_batt_usb_uv_to_mv(int32_t uv, int online)
+{
+	if (!online || uv <= 0) {
+		return 0;
+	}
+	return rw_batt_clamp_i32((int64_t)uv / 1000LL, 0, RW_BATT_USB_MAX_MV);
+}
+
+static inline int
+rw_batt_usb_ua_to_ma(int32_t ua, int online)
+{
+	if (!online || ua <= 0) {
+		return 0;
+	}
+	return rw_batt_clamp_i32((int64_t)ua / 1000LL, 0, RW_BATT_USB_MAX_MA);
+}
+
+static inline int64_t
+rw_batt_usb_power_mw(int mv, int ma, int online)
+{
+	if (!online || mv <= 0 || ma <= 0) {
+		return 0LL;
+	}
+	int64_t cmv = rw_batt_clamp_i32((int64_t)mv, 0, RW_BATT_USB_MAX_MV);
+	int64_t cma = rw_batt_clamp_i32((int64_t)ma, 0, RW_BATT_USB_MAX_MA);
+	int64_t mw = (cmv * cma) / 1000LL;
+	return mw > RW_BATT_USB_MAX_MW ? RW_BATT_USB_MAX_MW : mw;
+}
+
+static inline int64_t
+rw_batt_usb_max_watts(int vmax_mv, int cmax_ma, int online)
+{
+	if (!online || vmax_mv <= 0 || cmax_ma <= 0) {
+		return 0LL;
+	}
+	int64_t cmv = rw_batt_clamp_i32((int64_t)vmax_mv, 0, RW_BATT_USB_MAX_MV);
+	int64_t cma = rw_batt_clamp_i32((int64_t)cmax_ma, 0, RW_BATT_USB_MAX_MA);
+	int64_t w = (cmv * cma + 500000LL) / 1000000LL;
+	return w > RW_BATT_USB_MAX_WATTS ? RW_BATT_USB_MAX_WATTS : w;
+}
+/* REDWOOD_BATTERY_SANITIZE_PURE_END */
 
 /*
  * Normalize ADSP USB_TEMP (0.1 C): on NX789J the USB-C connector thermistor is unpopulated
@@ -263,18 +353,19 @@ sysctl_nx789j_usbc_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 	char tbuf[16], btbuf[16];
 	struct hakios_battmgr_telem telem;
 	int online = usbc_online;
-	int vbus_mv = usbc_vbus_mv;
-	int curr_ma = usbc_curr_ma;
-	int vmax_mv = usbc_vmax_mv;
-	int cmax_ma = usbc_cmax_ma;
-	int icl_ma = usbc_icl_ma;
+	int vbus_mv = online ? usbc_vbus_mv : 0;
+	int curr_ma = online ? usbc_curr_ma : 0;
+	int vmax_mv = online ? usbc_vmax_mv : 0;
+	int cmax_ma = online ? usbc_cmax_ma : 0;
+	int icl_ma = online ? usbc_icl_ma : 0;
 	int temp_dc = usbc_normalize_usb_temp(usbc_temp_deci_c);
 	int bmv = battery_voltage_mv > 0 ? battery_voltage_mv : 0;
 	int bma = battery_current_ma;
-	int64_t power_mw = ((int64_t)vbus_mv * (int64_t)curr_ma) / 1000LL;
-	int64_t max_w = ((int64_t)vmax_mv * (int64_t)cmax_ma + 500000LL) / 1000000LL;
+	int64_t power_mw = rw_batt_usb_power_mw(vbus_mv, curr_ma, online);
+	int64_t max_w = rw_batt_usb_max_watts(vmax_mv, cmax_ma, online);
 	int64_t batt_mw = ((int64_t)bmv * (int64_t)bma) / 1000LL;
-	const char *proto = usbc_protocol_name(online, usbc_real_type, usbc_adap_type, usbc_type);
+	const char *proto = usbc_protocol_name(online, online ? usbc_real_type : 0,
+	    online ? usbc_adap_type : 0, online ? usbc_type : 0);
 
 	bzero(&telem, sizeof(telem));
 	telem.raw_batt_deci_c = -2730;
@@ -327,15 +418,21 @@ void
 redwood_battery_report(const struct redwood_battery_state *b)
 {
 	struct hakios_battmgr_telem telem;
-	int percent = (b->percent_hundredths + 50) / 100;
+	int online;
 
-	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-	battery_voltage_mv = b->voltage_uv / 1000;
-	battery_current_ma = b->current_ua / 1000;
-	battery_temperature_c = (b->temperature_hundredths + 50) / 100;
+	if (b == NULL) {
+		return;
+	}
+	online = b->external != 0;
+	battery_soc_percent = rw_batt_percent_from_hundredths(b->percent_hundredths);
+	battery_voltage_mv = b->voltage_uv > 0 ?
+	    rw_batt_clamp_i32((int64_t)b->voltage_uv / 1000LL, 0, RW_BATT_PACK_MAX_MV) : 0;
+	battery_current_ma = rw_batt_clamp_i32((int64_t)b->current_ua / 1000LL,
+	    RW_BATT_PACK_MIN_MA, RW_BATT_PACK_MAX_MA);
+	battery_temperature_c = rw_batt_temp_c_from_hundredths(b->temperature_hundredths);
 	battery_present = b->present != 0;
-	battery_charger_present = b->external != 0;
-	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+	battery_charger_present = online;
+	battery_charging = online && b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
 	battery_soc_estimated = 0;
 	battery_charger_action = b->status;
 	if (b->full_uah > 0) {
@@ -347,15 +444,15 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	usbc_online = b->external != 0;
-	usbc_type = b->usb_type;
-	usbc_adap_type = b->usb_adap_type;
-	usbc_real_type = b->usb_real_type;
-	usbc_vbus_mv = b->usb_voltage_uv / 1000;
-	usbc_curr_ma = b->usb_current_ua / 1000;
-	usbc_vmax_mv = b->usb_volt_max_uv / 1000;
-	usbc_cmax_ma = b->usb_curr_max_ua / 1000;
-	usbc_icl_ma = b->usb_icl_ua / 1000;
+	usbc_online = online;
+	usbc_type = online && b->usb_type > 0 ? b->usb_type : 0;
+	usbc_adap_type = online && b->usb_adap_type > 0 ? b->usb_adap_type : 0;
+	usbc_real_type = online && b->usb_real_type > 0 ? b->usb_real_type : 0;
+	usbc_vbus_mv = rw_batt_usb_uv_to_mv(b->usb_voltage_uv, online);
+	usbc_curr_ma = rw_batt_usb_ua_to_ma(b->usb_current_ua, online);
+	usbc_vmax_mv = rw_batt_usb_uv_to_mv(b->usb_volt_max_uv, online);
+	usbc_cmax_ma = rw_batt_usb_ua_to_ma(b->usb_curr_max_ua, online);
+	usbc_icl_ma = rw_batt_usb_ua_to_ma(b->usb_icl_ua, online);
 	usbc_temp_deci_c = usbc_normalize_usb_temp(b->usb_temp_deci_c);
 	usbc_typec_compliant = b->usb_typec_compliant;
 	usbc_scope = b->usb_scope;

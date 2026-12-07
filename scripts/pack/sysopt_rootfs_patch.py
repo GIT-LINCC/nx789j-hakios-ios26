@@ -114,6 +114,29 @@ SHARINGD_FORBIDDEN_MACH_TOKENS = (
 SHARINGD_THROTTLE_INTERVAL_SECS = 60
 SHARINGD_EXIT_TIMEOUT_SECS = 3
 
+# Wave 21: Strict on-demand local Control Center / AppIntents MachServices for com.apple.siriactionsd.plist
+# (strips all 7 LaunchEvents background wake streams incl. notifyd/distnoted/biome/coreduet/rapport
+# and all cloud/APS/Alloy-idswake/Watch-pairedsync/notification-delegate MachServices -> 0 background wakeups).
+SIRIACTIONSD_REQUIRED_MACH_SERVICES = (
+    "com.apple.siri.VoiceShortcuts.xpc",
+    "com.apple.siriactionsd.xpc",
+)
+SIRIACTIONSD_ALLOWED_MACH_SERVICES = (
+    "com.apple.shortcuts.dialogpresentation",
+    "com.apple.siri.VoiceShortcuts.xpc",
+    "com.apple.siriactionsd.xpc",
+)
+SIRIACTIONSD_FORBIDDEN_MACH_TOKENS = (
+    ".aps",
+    "com.apple.aps.",
+    "-idswake",
+    ".alloy.",
+    "pairedsync",
+    "usernotifications.delegate",
+)
+SIRIACTIONSD_THROTTLE_INTERVAL_SECS = 60
+SIRIACTIONSD_EXIT_TIMEOUT_SECS = 3
+
 # v29 Track 2B-B: On-demand stock 23G90 CoreSpotlightService (pure lexical indexing only; 0 RunAtLoad/LaunchEvents)
 CORESPOTLIGHT_ALLOWED_MACH_SERVICES = (
     "com.apple.corespotlightservice",
@@ -691,6 +714,88 @@ def patch_sharingd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
         "mach_services_kept": len(check["MachServices"]),
         "mach_services_dropped": len(dropped_ms),
         "kept_services": sorted(check["MachServices"].keys()),
+    }
+    return out, report
+
+
+def _is_forbidden_siriactionsd_service(svc: str) -> bool:
+    low = svc.lower()
+    return any(tok in low for tok in SIRIACTIONSD_FORBIDDEN_MACH_TOKENS)
+
+
+def patch_siriactionsd_plist(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    """Sanitize com.apple.siriactionsd.plist to strict on-demand local Control Center / AppIntents.
+
+    Eliminates all 7 LaunchEvents streams (notifyd/distnoted/biome/coreduetcontext/cascade/rapport/
+    appprotection), KeepAlive, PublishesEvents, BackgroundTasks, and all cloud/APS/Alloy-idswake/
+    Watch-pairedsync/notification-delegate MachServices so siriactionsd causes ZERO idle/boot/unlock
+    background wakeups while preserving Control Center ControlWidget AppIntents on demand.
+    """
+    orig = plistlib.loads(raw_bytes)
+    if not isinstance(orig, dict) or orig.get("Label") != "com.apple.siriactionsd":
+        raise ValueError("input plist is not com.apple.siriactionsd")
+
+    orig_ms = orig.get("MachServices")
+    if not isinstance(orig_ms, dict) or not orig_ms:
+        raise ValueError("com.apple.siriactionsd.plist missing MachServices")
+
+    patched = copy.deepcopy(orig)
+    removed_keys: list[str] = []
+    for k in ("Disabled", "KeepAlive", "PublishesEvents", "LaunchEvents", "BackgroundTasks"):
+        if k in patched:
+            patched.pop(k, None)
+            removed_keys.append(k)
+
+    allowed_set = set(SIRIACTIONSD_ALLOWED_MACH_SERVICES)
+    kept_ms = {svc: val for svc, val in orig_ms.items() if svc in allowed_set}
+    dropped_ms = sorted(svc for svc in orig_ms if svc not in allowed_set)
+
+    missing_req = [s for s in SIRIACTIONSD_REQUIRED_MACH_SERVICES if s not in kept_ms]
+    if missing_req:
+        raise ValueError(f"com.apple.siriactionsd.plist missing required MachServices: {missing_req}")
+    forbidden_kept = [s for s in kept_ms if _is_forbidden_siriactionsd_service(s)]
+    if forbidden_kept:
+        raise ValueError(f"com.apple.siriactionsd.plist retained forbidden wake MachServices: {forbidden_kept}")
+
+    patched["MachServices"] = kept_ms
+    patched["RunAtLoad"] = False
+    patched["EnablePressuredExit"] = True
+    patched["EnableTransactions"] = True
+    patched["ProcessType"] = "Adaptive"
+    patched["ExitTimeOut"] = SIRIACTIONSD_EXIT_TIMEOUT_SECS
+    patched["ThrottleInterval"] = SIRIACTIONSD_THROTTLE_INTERVAL_SECS
+    patched["StandardOutPath"] = "/dev/null"
+    patched["StandardErrorPath"] = "/dev/null"
+    patched["UserName"] = str(patched.get("UserName") or "mobile")
+
+    out = plistlib.dumps(patched, fmt=plistlib.FMT_XML, sort_keys=True)
+    check = plistlib.loads(out)
+    assert check["Label"] == "com.apple.siriactionsd"
+    assert check.get("Disabled") is not True
+    assert check["RunAtLoad"] is False
+    assert check["EnablePressuredExit"] is True
+    assert check["EnableTransactions"] is True
+    assert check["ThrottleInterval"] == SIRIACTIONSD_THROTTLE_INTERVAL_SECS
+    assert check["ExitTimeOut"] == SIRIACTIONSD_EXIT_TIMEOUT_SECS
+    for k in ("KeepAlive", "PublishesEvents", "LaunchEvents", "BackgroundTasks"):
+        assert k not in check
+    for req in SIRIACTIONSD_REQUIRED_MACH_SERVICES:
+        assert req in check["MachServices"], f"missing required MachService {req}"
+    assert all(not _is_forbidden_siriactionsd_service(s) for s in check["MachServices"])
+    assert set(check["MachServices"].keys()).issubset(allowed_set)
+
+    report = {
+        "label": check["Label"],
+        "run_at_load": check["RunAtLoad"],
+        "enable_pressured_exit": check["EnablePressuredExit"],
+        "throttle_interval": check["ThrottleInterval"],
+        "exit_timeout": check["ExitTimeOut"],
+        "removed_keys": removed_keys,
+        "mach_services_orig": len(orig_ms),
+        "mach_services_kept": len(check["MachServices"]),
+        "mach_services_dropped": len(dropped_ms),
+        "kept_services": sorted(check["MachServices"].keys()),
+        "dropped_services": dropped_ms,
     }
     return out, report
 
@@ -1538,6 +1643,30 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
                     "ThrottleInterval": d.get("ThrottleInterval", 10),
                     "forbidden_mach_services": bad_svcs,
                 })
+        elif label == "com.apple.siriactionsd":
+            ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
+            bad_svcs = [s for s in ms_dict if _is_forbidden_siriactionsd_service(s)]
+            if (
+                d.get("RunAtLoad") is not False
+                or d.get("KeepAlive")
+                or d.get("PublishesEvents")
+                or d.get("LaunchEvents")
+                or d.get("BackgroundTasks")
+                or d.get("EnablePressuredExit") is not True
+                or int(d.get("ThrottleInterval", 10)) < 30
+                or bad_svcs
+            ):
+                respawn_risks.append({
+                    "label": label,
+                    "reason": "siriactionsd_wakeup_or_resident_risk",
+                    "RunAtLoad": d.get("RunAtLoad"),
+                    "KeepAlive": d.get("KeepAlive"),
+                    "PublishesEvents": d.get("PublishesEvents"),
+                    "LaunchEvents": bool(d.get("LaunchEvents")),
+                    "EnablePressuredExit": d.get("EnablePressuredExit"),
+                    "ThrottleInterval": d.get("ThrottleInterval", 10),
+                    "forbidden_mach_services": bad_svcs,
+                })
         elif label == "com.apple.corespotlightservice":
             ms_dict = d.get("MachServices") if isinstance(d.get("MachServices"), dict) else {}
             if (
@@ -1637,6 +1766,7 @@ def audit_launch_daemons_dir(ld_dir: Path) -> dict[str, Any]:
             label in (
                 "com.apple.bluetoothd",
                 "com.apple.sharingd",
+                "com.apple.siriactionsd",
                 "com.apple.corespotlightservice",
                 "com.apple.akd",
                 "com.apple.searchd",
@@ -1680,6 +1810,7 @@ def apply_to_launch_daemons_dir(
 
     btd_path = ld_dir / "com.apple.bluetoothd.plist"
     sharingd_path = ld_dir / "com.apple.sharingd.plist"
+    siriactionsd_path = ld_dir / "com.apple.siriactionsd.plist"
     css_path = ld_dir / "com.apple.corespotlightservice.plist"
     homed_path = ld_dir / "com.apple.homed.plist"
     dasd_path = ld_dir / "com.apple.dasd.plist"
@@ -1711,6 +1842,15 @@ def apply_to_launch_daemons_dir(
         result["sharingd"] = sd_rep
     else:
         result["sharingd"] = {"skipped": "file_not_found"}
+
+    if siriactionsd_path.is_file():
+        new_sa, sa_rep = patch_siriactionsd_plist(siriactionsd_path.read_bytes())
+        if not dry_run:
+            siriactionsd_path.write_bytes(new_sa)
+            os.chmod(siriactionsd_path, 0o644)
+        result["siriactionsd"] = sa_rep
+    else:
+        result["siriactionsd"] = {"skipped": "file_not_found"}
 
     if css_path.is_file():
         new_css, css_rep = patch_corespotlightservice_plist(css_path.read_bytes())
