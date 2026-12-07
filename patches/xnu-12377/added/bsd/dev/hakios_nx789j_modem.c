@@ -3075,10 +3075,10 @@ qmi_handle_uim_resp(struct mpss_qmi_sess *q, uint16_t msg_id, const uint8_t *tlv
 		say("mpss-l2:   QMI UIM 0x%04x error: res=%u err=%u\n", msg_id, res, err);
 		return;
 	}
-	if (!qmi_find_tlv(tlvs, tlv_len, 0x10U, &v, &vl)) {
-		return;
-	}
-	if (msg_id == QMI_UIM_GET_SLOTS_STATUS && vl >= 1U) {
+	if (msg_id == QMI_UIM_GET_SLOTS_STATUS) {
+		if (!qmi_find_tlv(tlvs, tlv_len, 0x10U, &v, &vl) || vl < 1U) {
+			return;
+		}
 		/* TLV 0x10: uint8 nslots, then { uint32 card_st, uint32 slot_st, uint8 logical, uint8 iccid_len, iccid[] } */
 		uint8_t nslots = v[0];
 		uint32_t off = 1U;
@@ -3106,10 +3106,30 @@ qmi_handle_uim_resp(struct mpss_qmi_sess *q, uint16_t msg_id, const uint8_t *tlv
 		}
 		q->uim_ok_mask |= (1U << 0);
 		say("mpss-l2:   QMI UIM SLOTS(%u): %s\n", nslots, q->uim_slots[0] ? q->uim_slots : "empty");
-	} else if (msg_id == QMI_UIM_GET_CARD_STATUS && vl >= 9U) {
-		/* TLV 0x10: 8B indices, uint8 ncards, then per-card { 5B header, uint8 napps, apps[] } */
-		uint8_t ncards = v[8];
-		uint32_t off = 9U;
+	} else if (msg_id == QMI_UIM_GET_CARD_STATUS) {
+		/* Support both Extended Card Status TLV 0x13 (SM8750/23G90) and Legacy TLV 0x10 */
+		bool ext = false;
+		uint32_t off = 0U;
+		uint8_t ncards = 0U;
+		if (qmi_find_tlv(tlvs, tlv_len, 0x13U, &v, &vl) && vl >= 3U) {
+			uint8_t ngw = v[0];
+			off = 1U + 2U * (uint32_t)ngw;
+			if (ngw <= 5U && off < vl) {
+				uint8_t n1x = v[off++];
+				off += 2U * (uint32_t)n1x;
+				if (n1x <= 5U && off < vl) {
+					ncards = v[off++];
+					ext = true;
+				}
+			}
+		}
+		if (!ext) {
+			if (!qmi_find_tlv(tlvs, tlv_len, 0x10U, &v, &vl) || vl < 9U) {
+				return;
+			}
+			ncards = v[8];
+			off = 9U;
+		}
 		int at = 0;
 		q->uim_cards[0] = '\0';
 		for (uint8_t c = 0; c < ncards && c < 4U && off + 6U <= vl; c++) {
@@ -3140,7 +3160,8 @@ qmi_handle_uim_resp(struct mpss_qmi_sess *q, uint16_t msg_id, const uint8_t *tlv
 			}
 		}
 		q->uim_ok_mask |= (1U << 1);
-		say("mpss-l2:   QMI UIM CARDS(%u): %s\n", ncards, q->uim_cards[0] ? q->uim_cards : "empty");
+		say("mpss-l2:   QMI UIM CARDS(%u%s): %s\n", ncards, ext ? ",ext" : "",
+		    q->uim_cards[0] ? q->uim_cards : "empty");
 	}
 }
 
@@ -10064,6 +10085,353 @@ mpss_ims_quiesce_on_rsp(struct mpss_ims_quiesce *st, bool is_imsa, uint16_t txn,
 	return true;
 }
 
+/* ---- Wave 20: Zero-TX Passive DMS/UIM Observer for bb=1 (CommCenter owns QMI) ----
+ * In bb=1 mode mpss_m2_bb_should_yield_qmi(true) suppresses active kernel DMS/UIM polling so
+ * we never collide with CommCenter, yet CommCenter's own QRTR traffic (DMS 0x0021/0x0022/0x0023/
+ * 0x002D/0x002E/0x0001 and UIM 0x002F/0x0032/0x0047/0x0048) flows directly through
+ * mpss_m1_qrtr_handle(). Passively tapping those frames populates hw.nx789j_mpss_stats and
+ * hw.nx789j_mpss_m2 with zero extra QMI TX and zero PII (never reads/logs ICCID, AID, or IMSI).
+ */
+#ifndef QMI_DMS_EVENT_REPORT_IND
+#define QMI_DMS_EVENT_REPORT_IND        0x0001U
+#endif
+#ifndef QMI_DMS_GET_MFR
+#define QMI_DMS_GET_MFR                 0x0021U
+#endif
+#ifndef QMI_DMS_GET_MODEL
+#define QMI_DMS_GET_MODEL               0x0022U
+#endif
+#ifndef QMI_DMS_GET_REV
+#define QMI_DMS_GET_REV                 0x0023U
+#endif
+#ifndef QMI_DMS_GET_OP_MODE
+#define QMI_DMS_GET_OP_MODE             0x002DU
+#endif
+#ifndef QMI_UIM_GET_CARD_STATUS
+#define QMI_UIM_GET_CARD_STATUS         0x002FU
+#endif
+#ifndef QMI_UIM_GET_SLOTS_STATUS
+#define QMI_UIM_GET_SLOTS_STATUS        0x0047U
+#endif
+#ifndef QMI_UIM_SLOT_STATUS_IND
+#define QMI_UIM_SLOT_STATUS_IND         0x0048U
+#endif
+
+#define MPSS_BB_PASSIVE_CHG_DMS_ID      (1U << 0)
+#define MPSS_BB_PASSIVE_CHG_DMS_OP      (1U << 1)
+#define MPSS_BB_PASSIVE_CHG_UIM_SLOTS   (1U << 2)
+#define MPSS_BB_PASSIVE_CHG_UIM_CARDS   (1U << 3)
+
+struct mpss_bb_passive_set_op_tx {
+	bool     valid;
+	uint16_t txn;
+	uint8_t  op_mode;
+};
+
+struct mpss_bb_passive_obs {
+	uint32_t dms_ok_mask;
+	int32_t  dms_op_mode;
+	bool     dms_has_offline_reason;
+	uint16_t dms_offline_reason;
+	bool     dms_has_hw_restricted;
+	uint8_t  dms_hw_restricted;
+	char     dms_mfr[48];
+	char     dms_model[48];
+	char     dms_rev[64];
+	uint32_t uim_ok_mask;
+	char     uim_slots[96];
+	char     uim_cards[96];
+	bool     uim_card_valid;
+	struct mpss_m2_uim_card_status uim_card;
+	uint32_t dms_rx_obs;
+	uint32_t uim_rx_obs;
+	struct mpss_bb_passive_set_op_tx set_op_tx[4];
+	uint8_t  set_op_tx_next;
+};
+
+static void
+m2_passive_sanitize_str(char *dst, size_t cap, const uint8_t *src, size_t len)
+{
+	if (dst == NULL || cap == 0U) {
+		return;
+	}
+	size_t n = (src != NULL && len < cap - 1U) ? len : (src != NULL ? cap - 1U : 0U);
+	for (size_t i = 0U; i < n; i++) {
+		uint8_t c = src[i];
+		dst[i] = (c >= 0x20U && c < 0x7FU && c != ' ') ? (char)c : ((c == ' ') ? '_' : '.');
+	}
+	dst[n] = '\0';
+}
+
+static void
+mpss_m2_bb_passive_init(struct mpss_bb_passive_obs *obs)
+{
+	if (obs == NULL) {
+		return;
+	}
+	memset(obs, 0, sizeof(*obs));
+	obs->dms_op_mode = -1;
+	obs->uim_card.idx_gw_pri = 0xFFFFU;
+	obs->uim_card.idx_gw_sec = 0xFFFFU;
+	obs->uim_card.idx_1x_pri = 0xFFFFU;
+	obs->uim_card.idx_1x_sec = 0xFFFFU;
+	obs->uim_card.slot0_validity = -1;
+	obs->uim_card.slot0_busy = -1;
+}
+
+static void
+mpss_m2_bb_passive_observe_tx(struct mpss_bb_passive_obs *obs, bool is_dms,
+    const uint8_t *sdu, uint32_t len)
+{
+	if (obs == NULL || !is_dms || sdu == NULL || len < 7U) {
+		return;
+	}
+	uint8_t flags = sdu[0];
+	uint16_t txn = m2_le16(sdu + 1U);
+	uint16_t msg_id = m2_le16(sdu + 3U);
+	uint16_t tlv_len = m2_le16(sdu + 5U);
+	if (flags != QMI_FLAG_REQ || msg_id != QMI_DMS_SET_OP_MODE ||
+	    (uint32_t)tlv_len > len - 7U) {
+		return;
+	}
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+	if (!m1_tlv_find(sdu + 7U, tlv_len, 0x01U, &v, &vl) || vl < 1U || v[0] > 7U) {
+		return;
+	}
+	uint8_t idx = (uint8_t)(obs->set_op_tx_next & 3U);
+	obs->set_op_tx[idx].valid = true;
+	obs->set_op_tx[idx].txn = txn;
+	obs->set_op_tx[idx].op_mode = v[0];
+	obs->set_op_tx_next = (uint8_t)((idx + 1U) & 3U);
+}
+
+static bool
+m2_passive_format_uim_slots(const uint8_t *v, uint16_t vl, char *out, size_t cap)
+{
+	if (v == NULL || vl < 1U || out == NULL || cap < 8U) {
+		return false;
+	}
+	uint8_t nslots = v[0];
+	uint32_t off = 1U;
+	int at = 0;
+	if (nslots > 8U) {
+		return false;
+	}
+	/* First pass: strict framing validation (never reads ICCID content) */
+	uint32_t check = 1U;
+	for (uint8_t s = 0U; s < nslots; s++) {
+		if (check + 10U > (uint32_t)vl) {
+			return false;
+		}
+		uint8_t iccid_len = v[check + 9U];
+		check += 10U;
+		if (check + (uint32_t)iccid_len > (uint32_t)vl) {
+			return false;
+		}
+		check += (uint32_t)iccid_len;
+	}
+	if (check != (uint32_t)vl) {
+		return false;
+	}
+	out[0] = '\0';
+	for (uint8_t s = 0U; s < nslots && s < 4U; s++) {
+		uint32_t card_st = m4_le32(v + off);
+		uint32_t slot_st = m4_le32(v + off + 4U);
+		uint8_t lslot = v[off + 8U];
+		uint8_t iccid_len = v[off + 9U];
+		off += 10U + (uint32_t)iccid_len;
+		if (at < (int)cap - 20) {
+			int w = snprintf(out + at, cap - (size_t)at,
+			    "%sS%u:c%u/s%u/l%u/i%u", s ? "," : "", s + 1U, card_st, slot_st, lslot, iccid_len);
+			if (w > 0) {
+				int rem = (int)cap - at - 1;
+				at += (w < rem) ? w : rem;
+			}
+		}
+	}
+	return true;
+}
+
+static bool
+m2_passive_format_uim_cards(const struct m2_uim_layout *lay, char *out, size_t cap)
+{
+	if (lay == NULL || out == NULL || cap < 8U) {
+		return false;
+	}
+	uint32_t off = 0U;
+	int at = 0;
+	out[0] = '\0';
+	for (uint8_t c = 0U; c < lay->num_cards && c < 4U && off + 6U <= lay->cards_len; c++) {
+		uint8_t cstate = lay->cards[off + 0U];
+		uint8_t cerr = lay->cards[off + 4U];
+		uint8_t napps = lay->cards[off + 5U];
+		uint8_t app0_type = 0U, app0_st = 0U;
+		off += 6U;
+		for (uint8_t a = 0U; a < napps && off + 14U <= lay->cards_len; a++) {
+			if (a == 0U) {
+				app0_type = lay->cards[off + 0U];
+				app0_st = lay->cards[off + 1U];
+			}
+			uint8_t aid_len = lay->cards[off + 6U];
+			uint32_t step = 14U + (uint32_t)aid_len;
+			if (off + step > lay->cards_len) {
+				off = lay->cards_len;
+				break;
+			}
+			off += step;
+		}
+		if (at < (int)cap - 22) {
+			int w = snprintf(out + at, cap - (size_t)at,
+			    "%sC%u:st%u/e%u/a%u(%u:%u)", c ? "," : "", c + 1U, cstate, cerr, napps, app0_type, app0_st);
+			if (w > 0) {
+				int rem = (int)cap - at - 1;
+				at += (w < rem) ? w : rem;
+			}
+		}
+	}
+	return true;
+}
+
+static bool
+mpss_m2_bb_passive_observe_rx(struct mpss_bb_passive_obs *obs, bool is_dms, bool is_uim,
+    const uint8_t *sdu, uint32_t len, uint32_t *changed_mask_out)
+{
+	uint32_t chg = 0U;
+
+	if (changed_mask_out != NULL) {
+		*changed_mask_out = 0U;
+	}
+	if (obs == NULL || (!is_dms && !is_uim) || sdu == NULL || len < 7U) {
+		return false;
+	}
+	uint8_t flags = sdu[0];
+	uint16_t txn = m2_le16(sdu + 1U);
+	uint16_t msg_id = m2_le16(sdu + 3U);
+	uint16_t tlv_len = m2_le16(sdu + 5U);
+	if ((uint32_t)tlv_len > len - 7U) {
+		return false;
+	}
+	const uint8_t *tlvs = sdu + 7U;
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	if (is_dms) {
+		if (flags == QMI_FLAG_RESP) {
+			if (msg_id == QMI_DMS_GET_OP_MODE) {
+				struct mpss_m1_dms_op_info info;
+				if (!mpss_m1_dms_parse_op_mode(tlvs, tlv_len, &info)) {
+					return false;
+				}
+				obs->dms_op_mode = info.op_mode;
+				obs->dms_ok_mask |= (1U << 3);
+				if (info.has_offline_reason) {
+					obs->dms_has_offline_reason = true;
+					obs->dms_offline_reason = info.offline_reason;
+				}
+				if (info.has_hw_restricted) {
+					obs->dms_has_hw_restricted = true;
+					obs->dms_hw_restricted = info.hw_restricted;
+				}
+				obs->dms_rx_obs++;
+				chg |= MPSS_BB_PASSIVE_CHG_DMS_OP;
+			} else if (msg_id == QMI_DMS_SET_OP_MODE) {
+				if (!m2_validate_tlv_stream(tlvs, tlv_len, true, NULL, NULL)) {
+					return false;
+				}
+				for (uint32_t i = 0U; i < 4U; i++) {
+					if (obs->set_op_tx[i].valid && obs->set_op_tx[i].txn == txn) {
+						obs->dms_op_mode = (int32_t)obs->set_op_tx[i].op_mode;
+						obs->dms_ok_mask |= (1U << 3);
+						obs->set_op_tx[i].valid = false;
+						obs->dms_rx_obs++;
+						chg |= MPSS_BB_PASSIVE_CHG_DMS_OP;
+						break;
+					}
+				}
+			} else if (msg_id == QMI_DMS_GET_MFR || msg_id == QMI_DMS_GET_MODEL || msg_id == QMI_DMS_GET_REV) {
+				if (!m2_validate_tlv_stream(tlvs, tlv_len, true, NULL, NULL) ||
+				    !m1_tlv_find(tlvs, tlv_len, 0x01U, &v, &vl) || vl == 0U) {
+					return false;
+				}
+				if (msg_id == QMI_DMS_GET_MFR) {
+					m2_passive_sanitize_str(obs->dms_mfr, sizeof(obs->dms_mfr), v, vl);
+					obs->dms_ok_mask |= (1U << 0);
+				} else if (msg_id == QMI_DMS_GET_MODEL) {
+					m2_passive_sanitize_str(obs->dms_model, sizeof(obs->dms_model), v, vl);
+					obs->dms_ok_mask |= (1U << 1);
+				} else {
+					m2_passive_sanitize_str(obs->dms_rev, sizeof(obs->dms_rev), v, vl);
+					obs->dms_ok_mask |= (1U << 2);
+				}
+				obs->dms_rx_obs++;
+				chg |= MPSS_BB_PASSIVE_CHG_DMS_ID;
+			}
+		} else if (flags == QMI_FLAG_IND && msg_id == QMI_DMS_EVENT_REPORT_IND) {
+			if (!m2_validate_tlv_stream(tlvs, tlv_len, false, NULL, NULL) ||
+			    !m1_tlv_find(tlvs, tlv_len, 0x14U, &v, &vl) || vl < 1U || v[0] > 7U) {
+				return false;
+			}
+			obs->dms_op_mode = (int32_t)v[0];
+			obs->dms_ok_mask |= (1U << 3);
+			obs->dms_rx_obs++;
+			chg |= MPSS_BB_PASSIVE_CHG_DMS_OP;
+		}
+	} else if (is_uim) {
+		if ((msg_id == QMI_UIM_GET_SLOTS_STATUS && flags == QMI_FLAG_RESP) ||
+		    (msg_id == QMI_UIM_SLOT_STATUS_IND && flags == QMI_FLAG_IND)) {
+			bool is_ind = (msg_id == QMI_UIM_SLOT_STATUS_IND);
+			if (!m2_validate_tlv_stream(tlvs, tlv_len, !is_ind, NULL, NULL) ||
+			    !m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl)) {
+				return false;
+			}
+			char sbuf[sizeof(obs->uim_slots)];
+			if (!m2_passive_format_uim_slots(v, vl, sbuf, sizeof(sbuf))) {
+				return false;
+			}
+			memcpy(obs->uim_slots, sbuf, sizeof(obs->uim_slots));
+			obs->uim_ok_mask |= (1U << 0);
+			obs->uim_rx_obs++;
+			chg |= MPSS_BB_PASSIVE_CHG_UIM_SLOTS;
+		} else if ((msg_id == QMI_UIM_GET_CARD_STATUS && flags == QMI_FLAG_RESP) ||
+		    (msg_id == QMI_UIM_STATUS_CHANGE_IND && flags == QMI_FLAG_IND)) {
+			bool is_ind = (msg_id == QMI_UIM_STATUS_CHANGE_IND);
+			struct mpss_m2_uim_card_status parsed;
+			if (!mpss_m2_uim_parse_card_status(tlvs, tlv_len, is_ind, &parsed)) {
+				return false;
+			}
+			/* Zero AIDs immediately: passive observer is strictly zero-PII */
+			memset(parsed.gw_pri_app.aid, 0, sizeof(parsed.gw_pri_app.aid));
+			memset(parsed.slot0_first_usim.aid, 0, sizeof(parsed.slot0_first_usim.aid));
+
+			struct m2_uim_layout lay;
+			bool got_lay = false;
+			if (m1_tlv_find(tlvs, tlv_len, is_ind ? 0x12U : 0x13U, &v, &vl)) {
+				got_lay = m2_uim_parse_layout(v, vl, true, &lay);
+			}
+			if (!got_lay && m1_tlv_find(tlvs, tlv_len, 0x10U, &v, &vl)) {
+				got_lay = m2_uim_parse_layout(v, vl, false, &lay);
+			}
+			if (got_lay) {
+				char cbuf[sizeof(obs->uim_cards)];
+				if (m2_passive_format_uim_cards(&lay, cbuf, sizeof(cbuf))) {
+					memcpy(obs->uim_cards, cbuf, sizeof(obs->uim_cards));
+				}
+			}
+			obs->uim_card = parsed;
+			obs->uim_card_valid = true;
+			obs->uim_ok_mask |= (1U << 1);
+			obs->uim_rx_obs++;
+			chg |= MPSS_BB_PASSIVE_CHG_UIM_CARDS;
+		}
+	}
+
+	if (changed_mask_out != NULL) {
+		*changed_mask_out = chg;
+	}
+	return chg != 0U;
+}
+
 #endif /* !HAKIOS_MODEM_M1_HOST_TEST || HAKIOS_MODEM_M2_HOST_TEST */
 
 /* ==========================================================================================
@@ -10464,6 +10832,7 @@ struct mpss_m1_ctx {
 	struct mpss_m1_ssreq     ssreq;
 	struct mpss_m1_servreg   servreg;
 	struct mpss_m2_state     m2;
+	struct mpss_bb_passive_obs bb_passive;
 	uint32_t                 probe_mode;
 	bool                     m2_enabled;
 	bool                     efs_ready;
@@ -11032,6 +11401,9 @@ m1_bb_qrtr_tx(void *opaque, uint32_t local_port, uint32_t dst_node, uint32_t dst
 	struct mpss_m1_ctx *ctx = (struct mpss_m1_ctx *)opaque;
 	if (ctx == NULL || !ctx->gl.open || ctx->gl.broken) {
 		return EIO;
+	}
+	if (ctx->qmi.dms_found && dst_node == ctx->qmi.dms_node && dst_port == ctx->qmi.dms_port) {
+		mpss_m2_bb_passive_observe_tx(&ctx->bb_passive, true, (const uint8_t *)sdu, len);
 	}
 	ctx->bb_tx_activity = true;
 	return qrtr_send_try(ctx, QRTR_PKT_DATA, local_port, dst_node, dst_port, sdu, len);
@@ -12706,6 +13078,88 @@ mpss_ims_handle_rx(struct mpss_m1_ctx *ctx, bool is_imsa, uint32_t src_node, uin
 }
 
 static void
+mpss_m1_bb_passive_tap_rx(struct mpss_m1_ctx *ctx, uint32_t src_node, uint32_t src_port,
+    const uint8_t *body, uint32_t len, uint64_t t_boot)
+{
+	struct mpss_qmi_sess *q = &ctx->qmi;
+	struct mpss_bb_passive_obs *obs = &ctx->bb_passive;
+	bool is_dms = (q->dms_found && src_node == q->dms_node && src_port == q->dms_port);
+	bool is_uim = (q->uim_found && src_node == q->uim_node && src_port == q->uim_port);
+	uint32_t chg = 0U;
+
+	if ((!is_dms && !is_uim) ||
+	    !mpss_m2_bb_passive_observe_rx(obs, is_dms, is_uim, body, len, &chg)) {
+		return;
+	}
+	if ((chg & MPSS_BB_PASSIVE_CHG_DMS_ID) != 0U) {
+		uint32_t prev_mask = q->dms_ok_mask;
+		q->dms_ok_mask |= obs->dms_ok_mask;
+		if (obs->dms_mfr[0] != '\0') {
+			strlcpy(q->dms_mfr, obs->dms_mfr, sizeof(q->dms_mfr));
+		}
+		if (obs->dms_model[0] != '\0') {
+			strlcpy(q->dms_model, obs->dms_model, sizeof(q->dms_model));
+		}
+		if (obs->dms_rev[0] != '\0') {
+			strlcpy(q->dms_rev, obs->dms_rev, sizeof(q->dms_rev));
+		}
+		if ((prev_mask & 0x7U) != (q->dms_ok_mask & 0x7U)) {
+			say("mpss-m1:   passive DMS id observed: ok=0x%x mfr=%s model=%s\n",
+			    q->dms_ok_mask,
+			    q->dms_mfr[0] ? q->dms_mfr : "none",
+			    q->dms_model[0] ? q->dms_model : "none");
+		}
+	}
+	if ((chg & MPSS_BB_PASSIVE_CHG_DMS_OP) != 0U) {
+		int32_t prev_op = q->dms_op_mode;
+		q->dms_op_mode = obs->dms_op_mode;
+		q->dms_ok_mask |= (1U << 3);
+		if (obs->dms_has_offline_reason) {
+			ctx->dms_offline_reason = obs->dms_offline_reason;
+		}
+		if (obs->dms_has_hw_restricted) {
+			ctx->dms_hw_restricted = obs->dms_hw_restricted;
+		}
+		redwood_gps_on_dms_op_mode(q->dms_op_mode);
+		if (prev_op != q->dms_op_mode) {
+			ctx->dms_transitions++;
+			say("mpss-m1:   passive DMS op_mode %d(%s) -> %d(%s) (+%llu ms)\n",
+			    prev_op, mpss_m1_dms_op_name(prev_op),
+			    q->dms_op_mode, mpss_m1_dms_op_name(q->dms_op_mode),
+			    (unsigned long long)(now_ms() - t_boot));
+		}
+	}
+	if ((chg & MPSS_BB_PASSIVE_CHG_UIM_SLOTS) != 0U) {
+		uint32_t prev_mask = q->uim_ok_mask;
+		q->uim_ok_mask |= (1U << 0);
+		strlcpy(q->uim_slots, obs->uim_slots, sizeof(q->uim_slots));
+		if ((prev_mask & (1U << 0)) == 0U) {
+			say("mpss-m1:   passive UIM slots observed: %s\n",
+			    q->uim_slots[0] ? q->uim_slots : "empty");
+		}
+	}
+	if ((chg & MPSS_BB_PASSIVE_CHG_UIM_CARDS) != 0U) {
+		uint32_t prev_mask = q->uim_ok_mask;
+		q->uim_ok_mask |= (1U << 1);
+		if (obs->uim_cards[0] != '\0') {
+			strlcpy(q->uim_cards, obs->uim_cards, sizeof(q->uim_cards));
+		}
+		if (ctx->m2.uim.active && obs->uim_card_valid) {
+			ctx->m2.uim.card = obs->uim_card;
+			ctx->m2.uim.status_rx_cnt++;
+			if (len >= 1U && body[0] == QMI_FLAG_IND) {
+				ctx->m2.uim.ind_rx_cnt++;
+			}
+		}
+		if ((prev_mask & (1U << 1)) == 0U) {
+			say("mpss-m1:   passive UIM cards observed (%s): %s\n",
+			    obs->uim_card.is_extended ? "ext" : "leg",
+			    q->uim_cards[0] ? q->uim_cards : "empty");
+		}
+	}
+}
+
+static void
 mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, uint64_t t_boot)
 {
 	struct mpss_gl_ctx *g = &ctx->gl;
@@ -12735,6 +13189,7 @@ mpss_m1_qrtr_handle(struct mpss_m1_ctx *ctx, const uint8_t *data, uint32_t len, 
 		if (ctx->bb_bridge_active &&
 		    h.dst_port >= HAKIOS_BB_QRTR_PORT_BASE &&
 		    h.dst_port < HAKIOS_BB_QRTR_PORT_BASE + HAKIOS_BB_MAX_CLIENTS) {
+			mpss_m1_bb_passive_tap_rx(ctx, h.src_node, h.src_port, body, h.size, t_boot);
 			(void)hakios_bb_bridge_qrtr_rx(h.dst_port, h.src_node, h.src_port, body, h.size);
 			return;
 		}
@@ -13315,6 +13770,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 	}
 	ctx->stage_base = stage_base;
 	ctx->qmi.dms_op_mode = -1;
+	mpss_m2_bb_passive_init(&ctx->bb_passive);
 	ctx->probe_mode = mode;
 	ctx->m2_enabled = m2_en;
 	ctx->bb_bridge_active = bb_bridge;
@@ -13496,6 +13952,7 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 		memset(&ctx->gl, 0, sizeof(ctx->gl));
 		memset(&ctx->qmi, 0, sizeof(ctx->qmi));
 		ctx->qmi.dms_op_mode = -1;
+		mpss_m2_bb_passive_init(&ctx->bb_passive);
 		ctx->dms_last_poll_ms = 0ULL;
 		ctx->uim_post_online_sent = false;
 		ctx->uim_ready_nas_refreshed = false;
@@ -14008,6 +14465,9 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					    (!panel_dark || prev_woken || irq_fired_prev || did_work)) {
 						m1_ipa_rpmh_set_dark_idle(ctx, false);
 					}
+					/* Wave 20: apply freshly-observed WDA QMAP & WDS pdp_ip0..3 UP BEFORE
+					 * draining IPA RX so initial bearer-up downlink packets are never dropped. */
+					m1_ipa_sync_pdp_state(ctx);
 					uint32_t ipa_ev = hakios_ipa_poll();
 					hakios_ipa_gsi_irq_note_poll(irq_fired_prev, ipa_ev);
 					irq_fired_prev = false;
@@ -14019,8 +14479,8 @@ mpss_m1_run(const struct hakios_soc_facts *soc, uint32_t mode)
 					}
 					now = now_ms();
 					mpss_m4_dpm_step(ctx, now);
-					m1_ipa_sync_pdp_state(ctx);
 					mpss_m4_smoke_step(ctx, now);
+					m1_ipa_sync_pdp_state(ctx);
 				}
 
 				/* M3 virtual baseband readiness handshake: release CommCenter once core QMI (+IPA/DPM) settled */

@@ -2741,6 +2741,145 @@ test_v23_nas_callstate_pt_and_active_subs_004b(void)
 	printf("  [PASS] Suite R: v23 NAS 0x00A1/0x00E6 passthrough, 0x00E4 dedup/fallback & boot-idle 0x004B (8B TLV 0x14)\n");
 }
 
+extern void hakios_bb_qmux_reset_radio_stats(void);
+extern size_t hakios_bb_qmux_format_radio_stats(char *buf, size_t cap);
+
+static void
+test_wave20_passive_uim_ext_dms_and_drop_diag(void)
+{
+	struct hakios_bb_qmux q;
+	hakios_bb_qmux_init(&q);
+	hakios_bb_qmux_reset_radio_stats();
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_UIM, 0x00010001U, 0U, 211U));
+	assert(hakios_bb_qmux_server_new(&q, HAKIOS_BB_SVC_DMS, 0x00010001U, 0U, 212U));
+
+	uint8_t uim_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_UIM);
+	uint8_t dms_cid = alloc_cid(&q, 0U, HAKIOS_BB_SVC_DMS);
+	uint32_t uim_port = 0U, dms_port = 0U;
+	for (uint32_t i = 0U; i < HAKIOS_BB_MAX_CLIENTS; i++) {
+		if (q.clients[i].used && q.clients[i].service == HAKIOS_BB_SVC_UIM && q.clients[i].cid == uim_cid) {
+			uim_port = HAKIOS_BB_QRTR_PORT_BASE + i;
+		}
+		if (q.clients[i].used && q.clients[i].service == HAKIOS_BB_SVC_DMS && q.clients[i].cid == dms_cid) {
+			dms_port = HAKIOS_BB_QRTR_PORT_BASE + i;
+		}
+	}
+	assert(uim_port != 0U && dms_port != 0U);
+
+	uint8_t req[128], tlvs[192], sdu[192], h0[256], h1[256], m[256];
+	uint8_t res_ok[4] = { 0U, 0U, 0U, 0U };
+	char rbuf[256];
+
+	/* 1. UIM 0x002F RESP with Extended Card Status TLV 0x13 ONLY (no legacy TLV 0x10; 23G90/SM8750 format) */
+	uint8_t ext[96];
+	uint32_t ep = 0U;
+	ext[ep++] = 2U; /* n_gw = 2 */
+	wr16(ext + ep, 0x0000U); ep += 2U; /* gw_pri = slot0 app0 */
+	wr16(ext + ep, 0xFFFFU); ep += 2U;
+	ext[ep++] = 1U; /* n_1x = 1 */
+	wr16(ext + ep, 0xFFFFU); ep += 2U;
+	ext[ep++] = 2U; /* n_cards = 2 */
+	/* Card 0: PRESENT(1), 1 USIM(2) READY(7), 7B synthetic AID (MUST NEVER leak) */
+	ext[ep++] = 1U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 1U;
+	ext[ep++] = 2U; ext[ep++] = 7U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 7U;
+	ext[ep++] = 0xA0U; ext[ep++] = 0xDEU; ext[ep++] = 0xADU; ext[ep++] = 0xBEU;
+	ext[ep++] = 0xEFU; ext[ep++] = 0x10U; ext[ep++] = 0x02U;
+	memset(ext + ep, 0, 7U); ep += 7U;
+	/* Card 1: ABSENT(0), 0 apps */
+	ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U;
+
+	uint32_t tw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+	tw += put_tlv(tlvs + tw, 0x13U, ext, (uint16_t)ep);
+	uint32_t sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 10U, 0x002FU, tlvs, (uint16_t)tw);
+	struct hakios_bb_qmux_result r = hakios_bb_qmux_from_modem(&q, uim_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "uim(slots=2,pres=0x1,ready=0x1,obs=1)") != NULL);
+	assert(strstr(rbuf, "deadbeef") == NULL && strstr(rbuf, "DEADBEEF") == NULL);
+
+	/* 2. UIM 0x0032 IND with Extended Card Status TLV 0x12 (both slots PRESENT, slot1 SIM(1) READY(7)) */
+	ep = 0U;
+	ext[ep++] = 2U; wr16(ext + ep, 0x0000U); ep += 2U; wr16(ext + ep, 0x0100U); ep += 2U;
+	ext[ep++] = 0U; /* n_1x = 0 */
+	ext[ep++] = 2U; /* 2 cards */
+	for (uint8_t s = 0U; s < 2U; s++) {
+		ext[ep++] = 1U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 1U;
+		ext[ep++] = (s == 0U) ? 2U : 1U; /* USIM on slot0, SIM on slot1 */
+		ext[ep++] = 7U; /* READY */
+		ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; /* aid_len=0 */
+		memset(ext + ep, 0, 7U); ep += 7U;
+	}
+	tw = put_tlv(tlvs, 0x12U, ext, (uint16_t)ep);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 11U, 0x0032U, tlvs, (uint16_t)tw);
+	r = hakios_bb_qmux_from_modem(&q, uim_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "uim(slots=2,pres=0x3,ready=0x3,obs=2)") != NULL);
+
+	/* 3. UIM 0x0048 SlotStatus IND removes slot 1 -> pres=0x1 & ready masked to 0x1, ICCID zero-PII */
+	uint8_t sl_v[48];
+	uint32_t sp = 0U;
+	sl_v[sp++] = 2U; /* 2 physical slots */
+	wr32(sl_v + sp, 2U); sp += 4U; wr32(sl_v + sp, 1U); sp += 4U; sl_v[sp++] = 1U; sl_v[sp++] = 4U;
+	sl_v[sp++] = 0x89U; sl_v[sp++] = 0x86U; sl_v[sp++] = 0x00U; sl_v[sp++] = 0x99U; /* synthetic ICCID */
+	wr32(sl_v + sp, 1U); sp += 4U; wr32(sl_v + sp, 0U); sp += 4U; sl_v[sp++] = 0U; sl_v[sp++] = 0U;
+	tw = put_tlv(tlvs, 0x10U, sl_v, (uint16_t)sp);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 12U, 0x0048U, tlvs, (uint16_t)tw);
+	r = hakios_bb_qmux_from_modem(&q, uim_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "uim(slots=2,pres=0x1,ready=0x1,obs=3)") != NULL);
+	assert(strstr(rbuf, "8986") == NULL);
+
+	/* 4. UIM 0x0020 EF_ICCID + EF_IMSI passive fallback lights pres & ready when 0x002F/0x0047 absent */
+	hakios_bb_qmux_reset_radio_stats();
+	uint8_t ef_imsi_fid[5] = { 0x07U, 0x6FU, 0x02U, 0x3FU, 0x00U };
+	uint8_t sess_s1[2] = { 0U, 0U };
+	uint32_t w = put_tlv(tlvs, 0x01U, sess_s1, 2U);
+	w += put_tlv(tlvs + w, 0x02U, ef_imsi_fid, 5U);
+	uint32_t fl = mk_qmi_frame(req, HAKIOS_BB_SVC_UIM, uim_cid, 0x301U, 0x0020U, tlvs, (uint16_t)w);
+	r = hakios_bb_qmux_from_host(&q, 0U, req, fl, h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_TO_MODEM);
+	uint8_t ef_imsi_val[11] = { 9U, 0U, 8U, 0x09U, 0x10U, 0x10U, 0x00U, 0x00U, 0x00U, 0x10U, 0x11U };
+	tw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+	tw += put_tlv(tlvs + tw, 0x11U, ef_imsi_val, sizeof(ef_imsi_val));
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 0x301U, 0x0020U, tlvs, (uint16_t)tw);
+	r = hakios_bb_qmux_from_modem(&q, uim_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "uim(slots=1,pres=0x1,ready=0x1,obs=1)") != NULL);
+
+	/* 5. Passive DMS 0x002D RESP & 0x0001 EVENT_REPORT_IND (TLV 0x14) update dms(op=...,obs=...) */
+	uint8_t op_lpm = 1U, op_on = 0U;
+	tw = put_tlv(tlvs, 0x02U, res_ok, 4U);
+	tw += put_tlv(tlvs + tw, 0x01U, &op_lpm, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_RESP, 20U, 0x002DU, tlvs, (uint16_t)tw);
+	r = hakios_bb_qmux_from_modem(&q, dms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && q.dms_op_mode_valid == 1U && q.last_dms_op_mode == 1U);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "dms(op=1,obs=1)") != NULL);
+
+	tw = put_tlv(tlvs, 0x14U, &op_on, 1U);
+	sl = mk_modem_sdu(sdu, HAKIOS_BB_QMI_FLAG_IND, 21U, 0x0001U, tlvs, (uint16_t)tw);
+	r = hakios_bb_qmux_from_modem(&q, dms_port, 0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_TO_HOST && q.last_dms_op_mode == 0U);
+	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 40U);
+	assert(strstr(rbuf, "dms(op=0,obs=2)") != NULL);
+
+	/* 6. Drop-cause diagnostics: 1 malformed host frame + 1 stale_cli modem RX -> drp(1/1/0/0/0,l=7:0:0x1) */
+	uint8_t bad_qmux[4] = { 0xFFU, 0x03U, 0x00U, 0x00U };
+	r = hakios_bb_qmux_from_host(&q, 0U, bad_qmux, sizeof(bad_qmux), h0, h1, sizeof(h0), m, sizeof(m));
+	assert(r.action == HAKIOS_BB_ACT_DROP);
+	r = hakios_bb_qmux_from_modem(&q, HAKIOS_BB_QRTR_PORT_BASE + 10U,
+	    0U, sdu, sl, h0, h1, sizeof(h0));
+	assert(r.action == HAKIOS_BB_ACT_DROP);
+	size_t rlen = hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf));
+	assert(rlen > 40U && rlen < sizeof(rbuf));
+	assert(strstr(rbuf, "drp(1/1/0/0/0,l=7:0:0x1)") != NULL);
+
+	printf("  [PASS] Suite S: Wave 20 passive UIM ext(0x13/0x12)/slots(0x47/0x48)/EF-fallback, DMS(0x2D/0x01) & drop-cause diag\n");
+}
+
 int
 main(void)
 {
@@ -2762,6 +2901,7 @@ main(void)
 	test_fix_a_nas_shared_port_mux();
 	test_fix_b_nas_ims_pref_voice_bit();
 	test_v23_nas_callstate_pt_and_active_subs_004b();
+	test_wave20_passive_uim_ext_dms_and_drop_diag();
 	printf("ALL_BB_M3_HOST_TESTS_PASS\n");
 	return 0;
 }

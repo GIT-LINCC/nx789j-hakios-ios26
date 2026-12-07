@@ -2263,6 +2263,152 @@ test_w17_4thread_tsan_concurrent_m2_ro(void)
 	printf("  [PASS] Wave 17 4-thread x 5,000 = 20,000 concurrent M2 TSan/UBSan zero-race stress (0 races, 0 PII)\n");
 }
 
+static uint32_t
+w20_mk_sdu(uint8_t *out, uint8_t flags, uint16_t txn, uint16_t msg_id,
+    const uint8_t *tlvs, uint16_t tlv_len)
+{
+	out[0] = flags;
+	out[1] = (uint8_t)(txn & 0xFFU);
+	out[2] = (uint8_t)(txn >> 8);
+	out[3] = (uint8_t)(msg_id & 0xFFU);
+	out[4] = (uint8_t)(msg_id >> 8);
+	out[5] = (uint8_t)(tlv_len & 0xFFU);
+	out[6] = (uint8_t)(tlv_len >> 8);
+	if (tlv_len > 0U && tlvs != NULL) {
+		memcpy(out + 7U, tlvs, tlv_len);
+	}
+	return 7U + (uint32_t)tlv_len;
+}
+
+static void
+test_w20_bb_passive_dms_uim_observer(void)
+{
+	struct mpss_bb_passive_obs obs;
+	mpss_m2_bb_passive_init(&obs);
+	assert(obs.dms_ok_mask == 0U && obs.dms_op_mode == -1 && obs.uim_ok_mask == 0U);
+	assert(mpss_m2_bb_should_yield_qmi(true));
+
+	uint8_t tlvs[256], sdu[256];
+	uint32_t pos = 0U, slen = 0U, chg = 0U;
+
+	/* 1. Passive DMS MFR / MODEL / REV responses (0x0021 / 0x0022 / 0x0023) */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, "QUALCOMM INC", 12U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 1U, QMI_DMS_GET_MFR, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert((chg & MPSS_BB_PASSIVE_CHG_DMS_ID) != 0U && (obs.dms_ok_mask & 1U) != 0U);
+	assert(strcmp(obs.dms_mfr, "QUALCOMM_INC") == 0);
+
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, "SM8750", 6U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 2U, QMI_DMS_GET_MODEL, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert(strcmp(obs.dms_model, "SM8750") == 0 && (obs.dms_ok_mask & 2U) != 0U);
+
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, "MPSS.DE.7.0", 11U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 3U, QMI_DMS_GET_REV, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert(strcmp(obs.dms_rev, "MPSS.DE.7.0") == 0 && obs.dms_ok_mask == 0x7U);
+
+	/* 2. Passive DMS GET_OP_MODE (0x002D) -> LPM(1) with offline_reason + hw_restricted */
+	uint8_t op1 = 1U, hw_r = 0U;
+	uint8_t off_rsn[2] = { 0x02U, 0x00U };
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, &op1, 1U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, off_rsn, 2U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x11U, &hw_r, 1U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 4U, QMI_DMS_GET_OP_MODE, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert(obs.dms_op_mode == 1 && obs.dms_ok_mask == 0xFU && obs.dms_has_offline_reason && obs.dms_offline_reason == 2U);
+
+	/* 3. Passive DMS SET_OP_MODE TX(0x002E -> ONLINE=0) + matching OK RESP -> ONLINE(0); ERR RESP rejected */
+	uint8_t op0 = 0U;
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x01U, &op0, 1U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_REQ, 0x55U, QMI_DMS_SET_OP_MODE, tlvs, (uint16_t)pos);
+	mpss_m2_bb_passive_observe_tx(&obs, true, sdu, slen);
+	/* First inject an error response on txn 0x55 -> must NOT mutate op_mode */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 1U, 0x1AU));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 0x55U, QMI_DMS_SET_OP_MODE, tlvs, (uint16_t)pos);
+	assert(!mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert(obs.dms_op_mode == 1);
+	/* Now OK response on txn 0x55 -> transitions cleanly to ONLINE(0) */
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 0x55U, QMI_DMS_SET_OP_MODE, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert(obs.dms_op_mode == 0 && (chg & MPSS_BB_PASSIVE_CHG_DMS_OP) != 0U);
+
+	/* 4. Passive DMS EVENT_REPORT_IND (0x0001 TLV 0x14) */
+	uint8_t op5 = 5U;
+	pos = 0U;
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x14U, &op5, 1U));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_IND, 0x60U, QMI_DMS_EVENT_REPORT_IND, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, true, false, sdu, slen, &chg));
+	assert(obs.dms_op_mode == 5);
+
+	/* 5. Passive UIM 0x0047 GET_SLOTS_STATUS RESP & 0x0048 IND (zero-PII: ICCID never leaked) */
+	uint8_t sl_v[32];
+	uint32_t sp = 0U;
+	sl_v[sp++] = 2U;
+	m4_wr_le32(sl_v + sp, 2U); sp += 4U; m4_wr_le32(sl_v + sp, 1U); sp += 4U;
+	sl_v[sp++] = 1U; sl_v[sp++] = 4U;
+	sl_v[sp++] = 0x89U; sl_v[sp++] = 0x86U; sl_v[sp++] = 0x12U; sl_v[sp++] = 0x34U;
+	m4_wr_le32(sl_v + sp, 1U); sp += 4U; m4_wr_le32(sl_v + sp, 0U); sp += 4U;
+	sl_v[sp++] = 0U; sl_v[sp++] = 0U;
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x10U, sl_v, (uint16_t)sp));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 0x70U, QMI_UIM_GET_SLOTS_STATUS, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, false, true, sdu, slen, &chg));
+	assert((chg & MPSS_BB_PASSIVE_CHG_UIM_SLOTS) != 0U && (obs.uim_ok_mask & 1U) != 0U);
+	assert(strcmp(obs.uim_slots, "S1:c2/s1/l1/i4,S2:c1/s0/l0/i0") == 0);
+	assert(strstr(obs.uim_slots, "8986") == NULL);
+
+	/* 6. Passive UIM 0x002F Extended Card Status TLV 0x13 (zero-PII: AID zeroed in obs.uim_card) */
+	uint8_t ext[64];
+	uint32_t ep = 0U;
+	ext[ep++] = 1U; ext[ep++] = 0U; ext[ep++] = 0U; /* n_gw=1, gw_pri=0x0000 */
+	ext[ep++] = 0U; /* n_1x=0 */
+	ext[ep++] = 1U; /* 1 card */
+	ext[ep++] = QMI_UIM_CARD_PRESENT; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 1U;
+	ext[ep++] = QMI_UIM_APP_USIM; ext[ep++] = QMI_UIM_APP_ST_READY;
+	ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 0U; ext[ep++] = 5U;
+	ext[ep++] = 0xA0U; ext[ep++] = 0x11U; ext[ep++] = 0x22U; ext[ep++] = 0x33U; ext[ep++] = 0x44U;
+	memset(ext + ep, 0, 7U); ep += 7U;
+	pos = 0U;
+	assert(m1_tlv_put_result(tlvs, sizeof(tlvs), &pos, 0U, 0U));
+	assert(m1_tlv_put(tlvs, sizeof(tlvs), &pos, 0x13U, ext, (uint16_t)ep));
+	slen = w20_mk_sdu(sdu, QMI_FLAG_RESP, 0x71U, QMI_UIM_GET_CARD_STATUS, tlvs, (uint16_t)pos);
+	assert(mpss_m2_bb_passive_observe_rx(&obs, false, true, sdu, slen, &chg));
+	assert((chg & MPSS_BB_PASSIVE_CHG_UIM_CARDS) != 0U && obs.uim_ok_mask == 0x3U);
+	assert(obs.uim_card_valid && obs.uim_card.is_extended && obs.uim_card.slot0_card_state == QMI_UIM_CARD_PRESENT);
+	assert(strcmp(obs.uim_cards, "C1:st1/e0/a1(2:7)") == 0);
+	for (uint32_t k = 0U; k < sizeof(obs.uim_card.gw_pri_app.aid); k++) {
+		assert(obs.uim_card.gw_pri_app.aid[k] == 0U && obs.uim_card.slot0_first_usim.aid[k] == 0U);
+	}
+
+	/* 7. Deterministic malformed TLV fuzz (2,000 steps, ASan+UBSan zero crash/UB) */
+	uint32_t rng = 0x20BBD055U;
+	for (uint32_t i = 0U; i < 2000U; i++) {
+		uint8_t fuzz[80];
+		rng = rng * 1664525U + 1013904223U;
+		uint32_t flen = rng % sizeof(fuzz);
+		for (uint32_t j = 0U; j < flen; j++) {
+			rng = rng * 1664525U + 1013904223U;
+			fuzz[j] = (uint8_t)(rng >> 24);
+		}
+		(void)mpss_m2_bb_passive_observe_rx(&obs, (i & 1U) == 0U, (i & 1U) != 0U, fuzz, flen, &chg);
+	}
+	printf("  [PASS] Wave 20 zero-TX passive DMS(0x21..0x2E/0x01) + UIM(0x2F/0x32/0x47/0x48) observer & 2,000-step fuzz (0 PII)\n");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2283,6 +2429,7 @@ main(int argc, char **argv)
 	test_w14_uim_nas_ims_m4_20k_fuzz();
 	test_w16_20k_strict_ubsan_dsds_dms_chaos();
 	test_w17_4thread_tsan_concurrent_m2_ro();
+	test_w20_bb_passive_dms_uim_observer();
 	printf("ALL_MPSS_M2_HOST_TESTS_PASS\n");
 	return 0;
 }
@@ -2383,6 +2530,12 @@ def check_static_invariants() -> None:
     assert "guard(efs_fsg_ro=%u,efs_rollbacks=%u,efs_rb_err=%u,efs_fsg_ro_rejects=%u,gl_starve_recov=%u,gl_stale_evict=%u)" in code
     assert "mpss_gl_tx_starve_reset_session(" in in_loop
     assert "gl_reap_stale_intents(" in in_loop and "mpss_tftp_guard_before_poll(" in in_loop
+    # Wave 20 invariants: zero-TX passive DMS/UIM tap on bb=1 + m1_ipa_sync_pdp_state BEFORE hakios_ipa_poll
+    assert "mpss_m1_bb_passive_tap_rx(" in code and "mpss_m2_bb_passive_observe_rx(" in code
+    ipa_blk = in_loop[in_loop.index("if (ctx->ipa_hw_started) {"):]
+    assert ipa_blk.index("m1_ipa_sync_pdp_state(ctx);") < ipa_blk.index("hakios_ipa_poll();"), (
+        "Wave 20 invariant: m1_ipa_sync_pdp_state(ctx) must run BEFORE hakios_ipa_poll() to prevent bearer-up RX drops!"
+    )
 
     if "redwood_gps_init(" in code:
         for req_hook in (

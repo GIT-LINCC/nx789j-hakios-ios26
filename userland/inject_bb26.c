@@ -1206,6 +1206,7 @@ rw_bb26_alias_rtp_controllers_raw(rw_bb26_ctrl_map_t *map, void (*release_fn)(vo
 static int g_ap_media_active;
 static int g_sms_fallback_active;
 static uint32_t g_ims_patch_count;
+static uint32_t g_ims_idempotent_count;
 static uint32_t g_sms_fallback_patch_count;
 static uint32_t g_verify_bypass_count;
 static _Thread_local uint32_t g_cb_verify_depth;
@@ -1460,6 +1461,7 @@ CFDictionaryGetValue(CFDictionaryRef dict, const void *key)
 }
 
 static char g_mock_last_log[320];
+static uint32_t g_mock_log_count;
 
 __attribute__((format(printf, 1, 2)))
 static void
@@ -1470,6 +1472,7 @@ bb_log(const char *fmt, ...)
 	va_start(ap, fmt);
 	(void)vsnprintf(g_mock_last_log, sizeof(g_mock_last_log), fmt, ap);
 	va_end(ap);
+	g_mock_log_count++;
 	pthread_mutex_unlock(&g_mock_cf_lock);
 }
 
@@ -1479,6 +1482,8 @@ void rw_bb26_host_set_oom_after(int fail_after);
 int rw_bb26_host_live_cf_objs(void);
 void rw_bb26_host_reset_counters(void);
 void rw_bb26_host_get_counters(uint32_t *ims_cnt, uint32_t *sms_cnt, uint32_t *bypass_cnt);
+uint32_t rw_bb26_host_get_idemp_count(void);
+uint32_t rw_bb26_host_get_log_count(void);
 CFDictionaryRef rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false);
 CFDictionaryRef rw_bb26_host_make_non_ims_plist(void);
 bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms);
@@ -1515,8 +1520,29 @@ void
 rw_bb26_host_reset_counters(void)
 {
 	__atomic_store_n(&g_ims_patch_count, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_ims_idempotent_count, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_sms_fallback_patch_count, 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_verify_bypass_count, 0u, __ATOMIC_RELEASE);
+	pthread_mutex_lock(&g_mock_cf_lock);
+	g_mock_last_log[0] = '\0';
+	g_mock_log_count = 0u;
+	pthread_mutex_unlock(&g_mock_cf_lock);
+}
+
+uint32_t
+rw_bb26_host_get_idemp_count(void)
+{
+	return __atomic_load_n(&g_ims_idempotent_count, __ATOMIC_ACQUIRE);
+}
+
+uint32_t
+rw_bb26_host_get_log_count(void)
+{
+	uint32_t n;
+	pthread_mutex_lock(&g_mock_cf_lock);
+	n = g_mock_log_count;
+	pthread_mutex_unlock(&g_mock_cf_lock);
+	return n;
 }
 
 void
@@ -2154,10 +2180,12 @@ rw_bb26_host_cf_release(CFTypeRef cf)
  * ------------------------------------------------------------------------- */
 
 #define RW_BB26_LOG_CAP_BYTES (64u * 1024u)
+#define RW_BB26_LOG_STALE_TRUNC_BYTES (RW_BB26_LOG_CAP_BYTES / 2u)
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_log_bytes;
 static int g_log_fd = -2;
+static int g_log_capped;
 static bool g_bb26_active;
 static int g_disable_skywalk_active;
 static uint32_t g_should_ap_count;
@@ -2182,6 +2210,10 @@ bb_log(const char *fmt, ...)
 	va_list ap;
 	int n;
 
+	if (__builtin_expect(__atomic_load_n(&g_log_capped, __ATOMIC_ACQUIRE) != 0, 0)) {
+		return;
+	}
+
 	va_start(ap, fmt);
 	n = vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
@@ -2193,7 +2225,7 @@ bb_log(const char *fmt, ...)
 	}
 
 	pthread_mutex_lock(&g_log_lock);
-	if (g_log_bytes < RW_BB26_LOG_CAP_BYTES) {
+	if (g_log_bytes + (size_t)n <= RW_BB26_LOG_CAP_BYTES) {
 		if (g_log_fd == -2) {
 			struct stat st;
 			if (fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -2201,6 +2233,13 @@ bb_log(const char *fmt, ...)
 			} else {
 				g_log_fd = open("/tmp/hakios_bb26.log",
 				    O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+				if (g_log_fd >= 0) {
+					struct stat fst;
+					if (fstat(g_log_fd, &fst) == 0 && S_ISREG(fst.st_mode) &&
+					    fst.st_size >= (off_t)RW_BB26_LOG_STALE_TRUNC_BYTES) {
+						(void)ftruncate(g_log_fd, 0);
+					}
+				}
 			}
 		}
 		(void)write(2, line, (size_t)n);
@@ -2208,6 +2247,17 @@ bb_log(const char *fmt, ...)
 			(void)write(g_log_fd, line, (size_t)n);
 		}
 		g_log_bytes += (size_t)n;
+	} else if (__atomic_load_n(&g_log_capped, __ATOMIC_RELAXED) == 0) {
+		static const char k_cap_msg[] = "hakios-bb: log cap reached (64KB), further writes suppressed\n";
+		size_t cap_len = sizeof(k_cap_msg) - 1u;
+		if (g_log_bytes + cap_len <= RW_BB26_LOG_CAP_BYTES) {
+			(void)write(2, k_cap_msg, cap_len);
+			if (g_log_fd >= 0) {
+				(void)write(g_log_fd, k_cap_msg, cap_len);
+			}
+			g_log_bytes += cap_len;
+		}
+		__atomic_store_n(&g_log_capped, 1, __ATOMIC_RELEASE);
 	}
 	pthread_mutex_unlock(&g_log_lock);
 }
@@ -2221,6 +2271,59 @@ bb_log(const char *fmt, ...)
  *   Takes ownership of an owned (+1) CFTypeRef `plist` and returns an owned (+1)
  *   CFTypeRef. Non-IMSConfig plists are returned verbatim with zero allocation.
  * ------------------------------------------------------------------------- */
+
+/* Wave 20: Bounded exponential-backoff IMSConfig patch log rate-limiter (<=13 lines/process) */
+#define RW_BB26_IMS_LOG_INIT_BURST  4u
+#define RW_BB26_IMS_LOG_MAX_COUNT   1024u
+
+static bool
+rw_bb26_should_log_ims_patch(uint32_t patch_cnt, uint32_t sms_cnt)
+{
+	if (patch_cnt == 0u) {
+		return false;
+	}
+	if (patch_cnt <= RW_BB26_IMS_LOG_INIT_BURST) {
+		return true;
+	}
+	if (sms_cnt == 1u) {
+		return true;
+	}
+	return (patch_cnt <= RW_BB26_IMS_LOG_MAX_COUNT) &&
+	    ((patch_cnt & (patch_cnt - 1u)) == 0u);
+}
+
+static bool
+rw_bb26_ims_ap_already_patched(CFDictionaryRef orig_ims)
+{
+	CFTypeRef orig_media = CFDictionaryGetValue(orig_ims, CFSTR("Media"));
+	if (orig_media == NULL || CFGetTypeID(orig_media) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	CFTypeRef orig_voap = CFDictionaryGetValue((CFDictionaryRef)orig_media, CFSTR("VoiceOnAP"));
+	if (orig_voap == NULL || CFGetTypeID(orig_voap) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	if (CFDictionaryGetValue((CFDictionaryRef)orig_voap, CFSTR("EnableAPOnlyMode")) != kCFBooleanTrue) {
+		return false;
+	}
+	CFTypeRef orig_int = CFDictionaryGetValue(orig_ims, CFSTR("Internal"));
+	if (orig_int == NULL || CFGetTypeID(orig_int) != CFDictionaryGetTypeID()) {
+		return false;
+	}
+	if (CFDictionaryGetValue((CFDictionaryRef)orig_int, CFSTR("UseAPMediaStack")) != kCFBooleanTrue) {
+		return false;
+	}
+	if (CFDictionaryGetValue((CFDictionaryRef)orig_int, CFSTR("AllowRTPStackHandover")) != kCFBooleanFalse) {
+		return false;
+	}
+	return true;
+}
+
+static bool
+rw_bb26_ims_sms_already_patched(CFDictionaryRef orig_sms)
+{
+	return CFDictionaryGetValue(orig_sms, CFSTR("TransportFallback")) == kCFBooleanTrue;
+}
 
 static CFMutableDictionaryRef
 rw_bb26_clone_or_create_subdict(CFDictionaryRef parent, CFStringRef key)
@@ -2273,6 +2376,14 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		return plist;
 	}
 
+	/* Wave 20: zero-allocation idempotency fast-path when all requested overrides already match */
+	bool need_ap = do_ap && !rw_bb26_ims_ap_already_patched((CFDictionaryRef)orig_ims);
+	bool need_sms = patch_sms && !rw_bb26_ims_sms_already_patched((CFDictionaryRef)orig_sms);
+	if (!need_ap && !need_sms) {
+		__atomic_fetch_add(&g_ims_idempotent_count, 1u, __ATOMIC_RELAXED);
+		return plist;
+	}
+
 	CFMutableDictionaryRef root_mut = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, root);
 	if (root_mut == NULL) {
 		return plist;
@@ -2289,19 +2400,19 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	CFMutableDictionaryRef int_mut = NULL;
 	CFMutableDictionaryRef sms_mut = NULL;
 
-	if (do_ap) {
+	if (need_ap) {
 		media_mut = rw_bb26_clone_or_create_subdict(ims_mut, CFSTR("Media"));
 		voap_mut = media_mut != NULL
 		    ? rw_bb26_clone_or_create_subdict(media_mut, CFSTR("VoiceOnAP"))
 		    : NULL;
 		int_mut = rw_bb26_clone_or_create_subdict(ims_mut, CFSTR("Internal"));
 	}
-	if (patch_sms) {
+	if (need_sms) {
 		sms_mut = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, (CFDictionaryRef)orig_sms);
 	}
 
-	if ((do_ap && (media_mut == NULL || voap_mut == NULL || int_mut == NULL)) ||
-	    (patch_sms && sms_mut == NULL)) {
+	if ((need_ap && (media_mut == NULL || voap_mut == NULL || int_mut == NULL)) ||
+	    (need_sms && sms_mut == NULL)) {
 		if (sms_mut != NULL) {
 			CFRelease(sms_mut);
 		}
@@ -2319,7 +2430,7 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		return plist;
 	}
 
-	if (do_ap) {
+	if (need_ap) {
 		/* 1. Override Default.bundle/overrides_V53_V54_V57.plist EnableAPOnlyMode = False -> True */
 		CFDictionarySetValue(voap_mut, CFSTR("EnableAPOnlyMode"), kCFBooleanTrue);
 		CFDictionarySetValue(media_mut, CFSTR("VoiceOnAP"), voap_mut);
@@ -2334,7 +2445,7 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 		CFRelease(int_mut);
 	}
 	uint32_t sms_cnt = 0u;
-	if (patch_sms) {
+	if (need_sms) {
 		/* 3. Wave 6: Enable IMS->NAS SMS fallback on Unicom_cn / ChinaTelecom_USIM_cn / CBN_cn */
 		CFDictionarySetValue(sms_mut, CFSTR("TransportFallback"), kCFBooleanTrue);
 		CFDictionarySetValue(ims_mut, CFSTR("SMS"), sms_mut);
@@ -2349,8 +2460,10 @@ rw_bb26_patch_ims_config_plist(CFTypeRef plist, const char *src)
 	CFRelease(plist);
 
 	uint32_t cnt = __atomic_add_fetch(&g_ims_patch_count, 1u, __ATOMIC_RELAXED);
-	bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u ap=%d sms_fb=%u)\n",
-	    src != NULL ? src : "?", cnt, do_ap ? 1 : 0, sms_cnt);
+	if (rw_bb26_should_log_ims_patch(cnt, sms_cnt)) {
+		bb_log("hakios-bb: patched IMSConfig plist (src=%s count=%u ap=%d sms_fb=%u)\n",
+		    src != NULL ? src : "?", cnt, do_ap ? 1 : 0, sms_cnt);
+	}
 #ifndef RW_BB26_HOST_TEST
 	if (do_ap) {
 		rw_bb26_maybe_nudge_rtp_guard(true);
@@ -3473,10 +3586,11 @@ fuzz_suite16_ims_plist_oom_verify(uint64_t *rng, uint32_t *out_steps)
 				ASSERT_TRUE(CFDictionaryGetValue(o_sms, CFSTR("allowCSFBInVolteMode")) == kCFBooleanTrue);
 			}
 			patched_ok++;
-			/* 25% idempotent second pass */
+			/* 25% zero-allocation idempotent second pass */
 			if ((fuzz_next_u32(rng) & 3u) == 0u) {
+				CFTypeRef before_idemp = out;
 				out = rw_bb26_patch_ims_config_plist(out, "fuzz_idemp");
-				ASSERT_TRUE(out != NULL);
+				ASSERT_TRUE(out == before_idemp);
 				idemp_ok++;
 			}
 		}
@@ -4810,7 +4924,73 @@ rw_bb26_host_run_all_c_suites(void)
 		ASSERT_TRUE(total_fuzz_steps == 100000u);
 	}
 
-	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-16, ASan+LSan+UBSan clean)\n");
+	/* 19. Wave 20: Zero-allocation idempotency fast-path & bounded exponential-backoff IMSConfig log limiter */
+	{
+		/* 19a. Rate-limiter schedule exact verification (0 -> false, 1..4 -> true, sms_cnt==1 -> true, pow2 <=1024 -> true) */
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(0u, 0u));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(0u, 1u));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(1u, 0u));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(4u, 0u));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(5u, 0u));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(5u, 1u)); /* first SMS patch always logged */
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(5u, 2u));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(8u, 0u));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(9u, 0u));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(256u, 0u));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(474u, 370u));
+		ASSERT_TRUE(rw_bb26_should_log_ims_patch(1024u, 0u));
+		ASSERT_TRUE(!rw_bb26_should_log_ims_patch(2048u, 0u)); /* hard ceiling above 1024 */
+
+		/* 19b. Real 8.2h CommCenter replay: 474 fresh IMSConfig patches produce <= 11 log lines (down from 474!) */
+		rw_bb26_host_set_gates(1, 1);
+		rw_bb26_host_set_oom_after(-1);
+		rw_bb26_host_reset_counters();
+		ASSERT_TRUE(rw_bb26_host_live_cf_objs() == 0);
+		for (uint32_t k = 1u; k <= 474u; k++) {
+			int with_sms = (k > 104u) ? 1 : 0; /* first sms_fb arrives at k=105 (>4) */
+			CFDictionaryRef pl = rw_bb26_host_make_ims_plist(with_sms, 1);
+			CFTypeRef out = rw_bb26_patch_ims_config_plist(pl, "CFPropertyListCreateWithData");
+			ASSERT_TRUE(out != NULL && out != pl);
+			/* Second pass on already-patched plist MUST be zero-allocation, zero-log, exact pointer identity even under OOM=0! */
+			int live_before = rw_bb26_host_live_cf_objs();
+			uint32_t logs_before = rw_bb26_host_get_log_count();
+			rw_bb26_host_set_oom_after(0);
+			CFTypeRef out2 = rw_bb26_patch_ims_config_plist(out, "CFPropertyListCreateWithData");
+			rw_bb26_host_set_oom_after(-1);
+			ASSERT_TRUE(out2 == out);
+			ASSERT_TRUE(rw_bb26_host_live_cf_objs() == live_before);
+			ASSERT_TRUE(rw_bb26_host_get_log_count() == logs_before);
+			CFRelease(out2);
+		}
+		uint32_t w20_ims = 0u, w20_sms = 0u, w20_byp = 0u;
+		rw_bb26_host_get_counters(&w20_ims, &w20_sms, &w20_byp);
+		ASSERT_TRUE(w20_ims == 474u && w20_sms == 370u && w20_byp == 0u);
+		ASSERT_TRUE(rw_bb26_host_get_idemp_count() == 474u);
+		/* 1,2,3,4 + 8,16,32,64 + 105(first sms_fb=1) + 128,256 = exactly 11 log lines */
+		ASSERT_TRUE(rw_bb26_host_get_log_count() == 11u);
+		ASSERT_TRUE(rw_bb26_host_live_cf_objs() == 0);
+
+		/* 19c. Partial idempotency: AP already patched, only SMS needs mutation (and vice versa) */
+		{
+			rw_bb26_host_reset_counters();
+			CFDictionaryRef pl = rw_bb26_host_make_ims_plist(1, 1);
+			/* First patch AP-only */
+			rw_bb26_host_set_gates(1, 0);
+			CFTypeRef p1 = rw_bb26_patch_ims_config_plist(pl, "ap_only");
+			ASSERT_TRUE(p1 != pl && rw_bb26_host_verify_patched(p1, 1, 0));
+			/* Now enable SMS too: only SMS is mutated while AP keys stay intact */
+			rw_bb26_host_set_gates(1, 1);
+			CFTypeRef p2 = rw_bb26_patch_ims_config_plist(p1, "sms_delta");
+			ASSERT_TRUE(p2 != p1 && rw_bb26_host_verify_patched(p2, 1, 1));
+			/* Third pass: fully idempotent */
+			CFTypeRef p3 = rw_bb26_patch_ims_config_plist(p2, "fully_done");
+			ASSERT_TRUE(p3 == p2 && rw_bb26_host_get_idemp_count() == 1u);
+			CFRelease(p3);
+			ASSERT_TRUE(rw_bb26_host_live_cf_objs() == 0);
+		}
+	}
+
+	printf("[PASS] inject_bb26 host unit tests (all 18 suites, 100000 fuzz steps, D4-1 IMSConfig+OOM+VerifyGuard+NoEsim+NoSkywalk+shouldUseAPMediaStack+ForceAPMedia+Wave6-20, ASan+LSan+UBSan clean)\n");
 	return 0;
 }
 

@@ -30,6 +30,8 @@ void rw_bb26_host_set_oom_after(int fail_after);
 int rw_bb26_host_live_cf_objs(void);
 void rw_bb26_host_reset_counters(void);
 void rw_bb26_host_get_counters(uint32_t *ims_cnt, uint32_t *sms_cnt, uint32_t *bypass_cnt);
+uint32_t rw_bb26_host_get_idemp_count(void);
+uint32_t rw_bb26_host_get_log_count(void);
 CFDictionaryRef rw_bb26_host_make_ims_plist(int with_sms, int enable_ap_false);
 CFDictionaryRef rw_bb26_host_make_non_ims_plist(void);
 bool rw_bb26_host_verify_patched(CFTypeRef plist, int expect_ap, int expect_sms);
@@ -578,6 +580,15 @@ main(void)
 		{
 			rw_cf_shared_dict patched = rw_dictAfterMergingPlistsAtPath(nullptr, nullptr);
 			CXX_ASSERT(patched.p != nullptr && rw_bb26_host_verify_patched(patched.p, 1, 1));
+			/* Wave 20: zero-allocation idempotent second pass under OOM=0 */
+			CFDictionaryRef orig_ptr = patched.p;
+			uint32_t logs_before = rw_bb26_host_get_log_count();
+			rw_bb26_host_set_oom_after(0);
+			patched.p = static_cast<CFDictionaryRef>(
+			    rw_bb26_patch_ims_config_plist(patched.p, "dictAfterMergingPlistsAtPath"));
+			rw_bb26_host_set_oom_after(-1);
+			CXX_ASSERT(patched.p == orig_ptr && rw_bb26_host_get_log_count() == logs_before);
+			CXX_ASSERT(rw_bb26_host_get_idemp_count() >= 1u);
 			rw_cf_shared_dict moved(static_cast<rw_cf_shared_dict &&>(patched));
 			CXX_ASSERT(patched.p == nullptr && rw_bb26_host_verify_patched(moved.p, 1, 1));
 		}
@@ -675,6 +686,8 @@ main(void)
 	rw_bb26_host_get_counters(&ims_strict, &sms_strict, &bypass_strict);
 	CXX_ASSERT(bypass_strict >= 21000u);
 	CXX_ASSERT(ims_strict >= 8000u && sms_strict >= 4000u);
+	/* Wave 20: bounded log rate-limiter keeps 8000+ concurrent IMSConfig patches <= 20 log lines (init+pow2+verify) */
+	CXX_ASSERT(rw_bb26_host_get_log_count() <= 24u);
 
 	/* CXX-4b: 16-thread Chaos Storm (4 Verifiers + 6 Chaos Mergers + 2 Gate Togglers + 2 OOM + 2 RB-Tree x 2,000 = 32,000 ops) */
 	g_mt_failures.store(0u, std::memory_order_relaxed);

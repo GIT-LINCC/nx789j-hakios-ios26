@@ -195,6 +195,14 @@ struct hw_emu {
 	uint32_t        ieob_clr_cnt;
 	uint32_t        ieob_clr_order_ev_db_seen;
 	bool            emit_serial_logs;
+	void            (*udelay_hook)(struct hw_emu *e, uint32_t usec);
+	bool            udelay_hook_armed;
+	uint8_t         udelay_hook_qmap[160];
+	size_t          udelay_hook_qmap_len;
+	pthread_mutex_t gic_mtx;
+	bool            gic_mtx_inited;
+	pthread_t       gic_main_tid;
+	uint32_t        gic_isr_entering;
 };
 
 static struct hw_emu *g_emu_ptr;
@@ -849,8 +857,10 @@ emu_qmi_send(void *ctx, uint32_t dst_node, uint32_t dst_port,
 static void
 emu_udelay(void *ctx, uint32_t usec)
 {
-	(void)ctx;
-	(void)usec;
+	struct hw_emu *e = (struct hw_emu *)ctx;
+	if (e != NULL && e->udelay_hook != NULL) {
+		e->udelay_hook(e, usec);
+	}
 }
 
 static void
@@ -983,12 +993,25 @@ emu_gsi_irq_mask(void *ctx, uint32_t intid)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	assert(intid == HAKIOS_GSI_IRQ_INTID);
-	if (e->inject_isr_on_mask && e->irq_handler != NULL) {
-		e->inject_isr_on_mask = false;
+	if (__atomic_load_n(&e->inject_isr_on_mask, __ATOMIC_ACQUIRE) && e->irq_handler != NULL) {
+		__atomic_store_n(&e->inject_isr_on_mask, false, __ATOMIC_RELEASE);
 		e->irq_handler(e->irq_hctx, intid);
 	}
-	e->irq_masked = true;
-	e->irq_mask_cnt++;
+	if (__atomic_load_n(&e->gic_mtx_inited, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&e->gic_mtx);
+		__atomic_store_n(&e->irq_masked, true, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&e->gic_mtx);
+		if (pthread_equal(pthread_self(), e->gic_main_tid) &&
+		    __atomic_load_n(&g_ipa.gsi_irq_state, __ATOMIC_ACQUIRE) == IPA_GSI_IRQ_ST_DISARMING) {
+			/* Mirror GICv3 GICD_ICENABLER+RWP: in-flight SPI completes before DISARMING->DISARMED */
+			while (__atomic_load_n(&e->gic_isr_entering, __ATOMIC_ACQUIRE) != 0u) {
+				sched_yield();
+			}
+		}
+	} else {
+		__atomic_store_n(&e->irq_masked, true, __ATOMIC_RELEASE);
+	}
+	__atomic_fetch_add(&e->irq_mask_cnt, 1u, __ATOMIC_RELAXED);
 }
 
 static void
@@ -996,8 +1019,14 @@ emu_gsi_irq_unmask(void *ctx, uint32_t intid)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	assert(intid == HAKIOS_GSI_IRQ_INTID);
-	e->irq_masked = false;
-	e->irq_unmask_cnt++;
+	if (__atomic_load_n(&e->gic_mtx_inited, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_lock(&e->gic_mtx);
+		__atomic_store_n(&e->irq_masked, false, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&e->gic_mtx);
+	} else {
+		__atomic_store_n(&e->irq_masked, false, __ATOMIC_RELEASE);
+	}
+	__atomic_fetch_add(&e->irq_unmask_cnt, 1u, __ATOMIC_RELAXED);
 }
 
 static void
@@ -4025,6 +4054,160 @@ test_v58_wave18_pdp1_rtp_vs_sip_and_priority_flush(void)
 	printf("  [PASS] Suite X: v58-wave18 idle IMS SIP (0 false g60) vs active VoLTE RTP jitter (g60=2,max=210ms) & priority-first zero-coalescing pdp1 flush\n");
 }
 
+static void
+w20_late_rx_udelay_hook(struct hw_emu *e, uint32_t usec)
+{
+	if (e->udelay_hook_armed && usec >= 2u) {
+		e->udelay_hook_armed = false;
+		/* Simulate SNOC EV_CNTXT_4 visibility arriving 2 us after SRC_IEOB_IRQ */
+		assert(emu_try_inject_modem_rx(e, e->udelay_hook_qmap, e->udelay_hook_qmap_len));
+	}
+}
+
+struct w20_isr_race_ctx {
+	struct hw_emu *e;
+	volatile uint32_t start;
+	volatile uint32_t stop;
+	uint32_t isrs_fired;
+};
+
+static void *
+w20_isr_race_thread(void *arg)
+{
+	struct w20_isr_race_ctx *rc = (struct w20_isr_race_ctx *)arg;
+	struct hw_emu *e = rc->e;
+	while (__atomic_load_n(&rc->start, __ATOMIC_ACQUIRE) == 0u) {
+		sched_yield();
+	}
+	while (__atomic_load_n(&rc->stop, __ATOMIC_ACQUIRE) == 0u) {
+		bool dispatch = false;
+		pthread_mutex_lock(&e->gic_mtx);
+		if (!__atomic_load_n(&e->irq_masked, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&e->gic_isr_entering, 1u, __ATOMIC_RELEASE);
+			dispatch = true;
+		}
+		pthread_mutex_unlock(&e->gic_mtx);
+		if (dispatch) {
+			e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+			__atomic_store_n(&e->gic_isr_entering, 0u, __ATOMIC_RELEASE);
+			rc->isrs_fired++;
+		}
+		sched_yield();
+	}
+	return NULL;
+}
+
+static void
+test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(bool tsan_fast)
+{
+	struct hw_emu *e = g_emu_ptr;
+	struct hakios_ipa_ops ops;
+	struct hakios_ipa_stats st;
+	char sbuf[768];
+
+	bring_up_data_ready(e, &ops);
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, true, 1500u) == 0);
+	assert(hakios_ipa_set_pdp_family_state(2u, 6u, true, 1428u) == 0);
+	assert(hakios_ipa_set_qmap_mode(HAKIOS_QMAP_MODE_V5, false, false) == 0);
+
+	/* 1. arm() MUST refuse unmasking when a data-ring IEOB bit is latched, yet allow CMD_TX-only bit 0 */
+	e->gsi_regs[HAKIOS_GSI_REG_SRC_IEOB_IRQ >> 2] = (1u << IPA_CHAN_MODEM_RX);
+	assert(!hakios_ipa_gsi_irq_arm());
+	assert(e->irq_masked);
+	assert((e->gsi_regs[HAKIOS_GSI_REG_SRC_IEOB_IRQ >> 2] & (1u << IPA_CHAN_MODEM_RX)) == 0u);
+
+	e->gsi_regs[HAKIOS_GSI_REG_SRC_IEOB_IRQ >> 2] = (1u << IPA_CHAN_CMD_TX);
+	e->gsi_regs[HAKIOS_GSI_REG_CNTXT_TYPE_IRQ >> 2] = 0u;
+	assert(hakios_ipa_gsi_irq_arm());
+	assert(!e->irq_masked);
+	assert(!hakios_ipa_gsi_irq_disarm());
+
+	/* 2. Late-IEOB SNOC visibility lag: poll() sees 0 on sweep 1, settles 2 us, re-drains VoLTE pdp1 -> 0 spurious! */
+	uint8_t rtp6[80];
+	make_ipv6_udp_ports(rtp6, sizeof(rtp6), 30000u, 30002u, 0x5Au);
+	rtp6[48] = 0x80u; rtp6[49] = 104u;
+	size_t qfl = 0u;
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 2u, rtp6, sizeof(rtp6),
+	    e->udelay_hook_qmap, sizeof(e->udelay_hook_qmap), &qfl) == 0);
+	e->udelay_hook_qmap_len = qfl;
+	e->udelay_hook = w20_late_rx_udelay_hook;
+	e->udelay_hook_armed = true;
+	assert(hakios_ipa_gsi_irq_arm());
+	e->gsi_regs[HAKIOS_GSI_REG_SRC_IEOB_IRQ >> 2] = (1u << IPA_CHAN_MODEM_RX);
+	e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+	bool fired = hakios_ipa_gsi_irq_disarm();
+	assert(fired);
+	uint32_t drained = hakios_ipa_poll();
+	e->udelay_hook = NULL;
+	assert(drained == 1u && g_ipa.gsi_irq_redrain_hits == 1u);
+	hakios_ipa_gsi_irq_note_poll(fired, drained);
+	hakios_ipa_get_stats(&st);
+	assert(st.gsi_irq_spurious_cnt == 0u && st.pdp_rx_pkts[1] == 1u);
+	assert(__atomic_load_n(&g_ipa.gsi_irq_coalesce_until_ms, __ATOMIC_ACQUIRE) == 0ULL);
+
+	/* 3. Per-cause RX drop diagnostics: pdp_down + qmap + bad_ev -> w10(rd=1,drp=1/1/1/0) */
+	assert(hakios_ipa_set_pdp_family_state(1u, 4u, false, 0u) == 0);
+	uint8_t ip4[64], q4[128];
+	size_t q4l = 0u;
+	make_ipv4_udp(ip4, sizeof(ip4), 0x66u);
+	assert(hakios_qmap_encap(HAKIOS_QMAP_MODE_V5, false, 1u, ip4, sizeof(ip4), q4, sizeof(q4), &q4l) == 0);
+	assert(emu_try_inject_modem_rx(e, q4, q4l));
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.rx_drop_pdp_down == 1u);
+
+	uint8_t bad_qmap[16];
+	memset(bad_qmap, 0, sizeof(bad_qmap));
+	bad_qmap[0] = 0x40u; bad_qmap[1] = 1u; wr_be16(bad_qmap + 2u, 4096u); /* truncated payload len */
+	assert(emu_try_inject_modem_rx(e, bad_qmap, sizeof(bad_qmap)));
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.rx_drop_qmap == 1u);
+
+	emu_push_gsi_event(e, HAKIOS_IPA_CH_AP_MODEM_RX, 0xDEAD0003ULL, 64u, HAKIOS_GSI_EVT_CODE_EOT);
+	assert(hakios_ipa_poll() == 1u);
+	assert(g_ipa.rx_drop_bad_ev == 1u);
+	hakios_ipa_get_stats(&st);
+	assert(st.rx_drops == 3u);
+	assert(hakios_ipa_format_stats(sbuf, sizeof(sbuf)) > 0u);
+	assert(strstr(sbuf, "w10(rd=1,drp=1/1/1/0)") != NULL);
+
+	/* 4. Real 2-thread SMP ISR vs disarm() TSan barrier stress (0 races, 0 unarmed/storm) */
+	pthread_mutex_init(&e->gic_mtx, NULL);
+	e->gic_main_tid = pthread_self();
+	__atomic_store_n(&e->gic_isr_entering, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&e->gic_mtx_inited, true, __ATOMIC_RELEASE);
+	struct w20_isr_race_ctx rctx;
+	memset(&rctx, 0, sizeof(rctx));
+	rctx.e = e;
+	pthread_t th;
+	assert(pthread_create(&th, NULL, w20_isr_race_thread, &rctx) == 0);
+	__atomic_store_n(&rctx.start, 1u, __ATOMIC_RELEASE);
+	uint32_t rounds = tsan_fast ? 800u : 1500u;
+	uint32_t fired_seen = 0u;
+	for (uint32_t i = 0u; i < rounds; i++) {
+		if (hakios_ipa_gsi_irq_arm()) {
+			if ((i & 1u) == 0u) {
+				sched_yield();
+			}
+			bool f = hakios_ipa_gsi_irq_disarm();
+			if (f) {
+				fired_seen++;
+				hakios_ipa_gsi_irq_note_poll(true, 1u);
+			}
+		}
+	}
+	__atomic_store_n(&rctx.stop, 1u, __ATOMIC_RELEASE);
+	assert(pthread_join(th, NULL) == 0);
+	__atomic_store_n(&e->gic_mtx_inited, false, __ATOMIC_RELEASE);
+	pthread_mutex_destroy(&e->gic_mtx);
+	hakios_ipa_get_stats(&st);
+	assert(st.gsi_irq_storm == 0u && __atomic_load_n(&g_ipa.gsi_irq_unarmed_cnt, __ATOMIC_ACQUIRE) == 0u);
+
+	assert(hakios_ipa_quiesce(true) == 0);
+	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees);
+	printf("  [PASS] Suite Z: Wave 20 GSI late-IEOB re-drain (0 spurious), arm-latch guard, per-cause rx_drop & 2-thread SMP ISR-vs-disarm TSan stress (fired=%u)\n",
+	    fired_seen);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4035,6 +4218,7 @@ main(int argc, char **argv)
 
 	if (tsan_only) {
 		test_concurrent_tx_ctrl_quiesce_stress();
+		test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(true);
 		test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(25000u);
 		free(emu);
 		printf("ALL_IPA_V55_TSAN_PASS\n");
@@ -4057,6 +4241,7 @@ main(int argc, char **argv)
 	test_v58_wave9_timeseries_telemetry_e2e();
 	test_v58_wave10_serial_e2e_and_fuzz();
 	test_v58_wave18_pdp1_rtp_vs_sip_and_priority_flush();
+	test_wave20_gsi_redrain_arm_disarm_smp_and_rx_drop_diag(false);
 	test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(50000u);
 
 	free(emu);
@@ -4345,7 +4530,8 @@ test_v58_wave18_passive_radio_observer(void)
 	assert(hakios_bb_qmux_format_radio_stats(rbuf, sizeof(rbuf)) > 20U);
 	assert(strstr(rbuf, "sub0(reg=0,srv=0,rat=NONE,endc=0/0,obs=0)") != NULL);
 	assert(strstr(rbuf, "sig(obs=0,lte=0:na,nr=0:na,bars=0)") != NULL);
-	printf("  [PASS] Suite Y: v58-wave18 passive zero-PII UIM/NAS/NR5G-NSA/RSRP-SNR observer & SSR reset\n");
+	assert(strstr(rbuf, "dms(op=-1,obs=0)") != NULL);
+	printf("  [PASS] Suite Y: v58-wave18..20 passive zero-PII UIM/DMS/NAS/NR5G-NSA/RSRP-SNR observer & SSR reset\n");
 }
 
 int
@@ -4673,6 +4859,7 @@ def check_static_invariants() -> None:
     assert "nx789j_ipa_ul_batch" in src, "missing hw.nx789j_ipa_ul_batch sysctl in v58-wave8"
     assert "w8(ub=%u/%u/%u,vi=%u)" in src, "missing Wave 8 telemetry format"
     assert "w9(rtp=%u,sig=%u,sgap=%u,p1imm=%u)" in src, "missing Wave 18 w9 RTP/SIP & pdp1 priority-flush telemetry format"
+    assert "w10(rd=%u,drp=%u/%u/%u/%u)" in src, "missing Wave 20 w10 late-IEOB re-drain & per-cause rx_drop telemetry format"
     assert "ipa_pdp1_classify_pkt(" in src, "missing Wave 18 zero-PII L3/L4 pdp_ip1 RTP vs IMS signaling classifier"
     if BB_QMUX_C.is_file():
         qmux_src = BB_QMUX_C.read_text(encoding="utf-8")
