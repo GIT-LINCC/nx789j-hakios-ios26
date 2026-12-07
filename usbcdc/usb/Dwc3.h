@@ -47,8 +47,9 @@ struct dwc3_platform {
 };
 
 struct dwc3;
-#define DWC3_INIT_FLAG_NO_NCM (1u << 0)
-#define DWC3_INIT_FLAG_NO_MTP (1u << 1)
+#define DWC3_INIT_FLAG_NO_NCM     (1u << 0)
+#define DWC3_INIT_FLAG_NO_MTP     (1u << 1)
+#define DWC3_INIT_FLAG_SUPERSPEED (1u << 2)
 
 struct dwc3_init_diag {
     uint32_t snpsid;
@@ -190,4 +191,10 @@ uint32_t dwc3_event_pending_bytes(struct dwc3 *dev);
 int dwc3_stop(struct dwc3 *dev);
 const void *dwc3_descriptor(const struct dwc3 *dev, unsigned int type, unsigned int index,
                                int full_speed, size_t *length);
+
+/* Opt-in USB 3.x SuperSpeed (5 Gbps) status & safe runtime toggle (default HS preserved). */
+int dwc3_superspeed_capable(const struct dwc3 *dev);
+int dwc3_superspeed_active(const struct dwc3 *dev);
+uint32_t dwc3_link_speed_mbps(const struct dwc3 *dev);
+int dwc3_set_superspeed_mode(struct dwc3 *dev, int enable);
 #endif

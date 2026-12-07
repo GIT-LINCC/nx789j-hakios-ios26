@@ -400,7 +400,7 @@ static void host_ctrl_out(struct mock_hw *hw, struct dwc3 *d,
     push_depevt(hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
     assert(dwc3_poll(d, 16) >= 1);
     memcpy(hw->dma + 8192u, payload, wLen);
-    mock_trb(hw, 0)->size = 64u - wLen;
+    mock_trb(hw, 0)->size = (dwc3_superspeed_active(d) ? 512u : 64u) - wLen;
     push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
     assert(dwc3_poll(d, 16) >= 1);
     if (expect_stall) return;
@@ -1454,7 +1454,132 @@ static void test_xnu_mtp_wait_guards(void) {
     assert(usb_mtp_needs_zlp(513u, 512u) == 0);
     assert(usb_mtp_needs_zlp(1024u, 512u) == 1);
     assert(usb_mtp_needs_zlp(64u, 64u) == 1);
+    assert(usb_mtp_needs_zlp(512u, 1024u) == 0);
+    assert(usb_mtp_needs_zlp(1024u, 1024u) == 1);
     printf("  [2C] XNU /dev/redwood-mtp zero-power wait guards & UsbMtp ZLP helpers PASS\n");
+}
+
+static void test_wave21_mtp_superspeed_328b_and_1024b_zlp(void) {
+    static uint8_t ctx_mem[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma_mem[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    };
+    struct dwc3_identity id = { 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" };
+
+    /* 1. 4-function SuperSpeed (COM6 + COM7 + NCM + MTP): 328B Config + 6B 0x30 Companion + 0..4 FIFO untouched */
+    init_mock_hw(&hw, dma_mem, 32u, 16u, 32u, 32u, 32u, 4096u);
+    assert(dwc3_init_flags(ctx_mem, sizeof(ctx_mem), &plat, &id, dma_mem, 0x90000000ULL, sizeof(dma_mem),
+                           DWC3_INIT_FLAG_SUPERSPEED) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx_mem;
+    assert(dwc3_superspeed_capable(d) == 1 && dwc3_ncm_enabled(d) == 1 && dwc3_mtp_enabled(d) == 1);
+    assert(hw.txfifo_writes_0_4 == 0u);
+    struct dwc3_mtp_stats mst;
+    dwc3_mtp_get_stats(d, &mst);
+    assert(mst.txfifo_depth_words == 262u); /* 2 * 131 words for 1024B SS burst */
+
+    assert(dwc3_start(d) == 0);
+    hw.regs[DWC3_DSTS / 4u] = DWC3_DSTS_SUPERSPEED;
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_superspeed_active(d) == 1 && dwc3_mtp_max_packet(d) == 1024u);
+
+    size_t clen = 0u;
+    const uint8_t *cfg = (const uint8_t *)dwc3_descriptor(d, 2u, 0u, 0, &clen);
+    assert(cfg != NULL && clen == 328u && rd_le16(cfg + 2u) == 328u && cfg[4] == 7u && cfg[8] == 62u);
+    size_t pos = 0u;
+    int ep_cnt = 0, comp_cnt = 0, mtp_comp_ok = 0;
+    uint8_t prev_ep = 0u;
+    while (pos < clen) {
+        uint8_t bl = cfg[pos], bt = cfg[pos + 1u];
+        assert(bl >= 2u && pos + bl <= clen);
+        if (bt == 5u) {
+            ep_cnt++;
+            prev_ep = cfg[pos + 2u];
+            if ((cfg[pos + 3u] & 3u) == 2u) assert(rd_le16(cfg + pos + 4u) == 1024u);
+        } else if (bt == 0x30u) {
+            assert(bl == 6u && prev_ep != 0u);
+            comp_cnt++;
+            if (prev_ep == USB_MTP_EP_OUT_ADDR || prev_ep == USB_MTP_EP_IN_ADDR) {
+                assert(cfg[pos + 2u] == 1u); /* MTP Bulk SS burst == 1 */
+                mtp_comp_ok++;
+            } else if (prev_ep == USB_MTP_EP_INTR_ADDR) {
+                assert(cfg[pos + 2u] == 0u && rd_le16(cfg + pos + 4u) == USB_MTP_INTR_MAX_PACKET);
+                mtp_comp_ok++;
+            } else if (prev_ep == 0x02u || prev_ep == 0x82u || prev_ep == 0x04u || prev_ep == 0x84u) {
+                assert(cfg[pos + 2u] == 0u); /* COM6/COM7 strictly burst == 0 */
+            }
+            prev_ep = 0u;
+        }
+        pos += bl;
+    }
+    assert(pos == clen && ep_cnt == 12 && comp_cnt == 12 && mtp_comp_ok == 3);
+
+    /* MS OS 1.0 Compat ID & SET_CONFIGURATION(1) work seamlessly in SS mode */
+    uint8_t msos[64];
+    uint32_t got = 0u;
+    host_ctrl_in(&hw, d, 0xc0u, USB_MTP_MS_VENDOR_CODE, 0u, USB_MTP_MS_WINDEX_COMPAT_ID, 40u, msos, &got, 0);
+    assert(got == 40u && memcmp(msos + 18u, "MTP\0", 4u) == 0);
+    host_ctrl_out(&hw, d, 0x00u, 9u, 1u, 0u, NULL, 0u, 0);
+    assert(dwc3_mtp_active(d) == 1 && dwc3_mtp_max_packet(d) == 1024u);
+
+    /* Safe HS fallback drops MTP MPS cleanly from 1024 -> 512 */
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    assert(dwc3_poll(d, 16) == 1);
+    hw.regs[DWC3_DSTS / 4u] = DWC3_DSTS_HIGHSPEED;
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_superspeed_active(d) == 0 && dwc3_mtp_max_packet(d) == 512u);
+    assert(dwc3_stop(d) == 0);
+
+    /* 2. redwood_mtpd.c under SS 1024B MPS: 1012B file (+12B hdr = 1024B) emits ZLP; 500B file (+12B = 512B) does NOT! */
+    char tmpl[] = "/tmp/nx789j_mtp_ss_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char dcim[512], dl[512], p[1024];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0);
+    uint8_t f1012[1012], f500[500];
+    memset(f1012, 0x5au, sizeof(f1012));
+    memset(f500, 0xa5u, sizeof(f500));
+    snprintf(p, sizeof(p), "%s/EXACT_1024.BIN", dl); write_file_bytes(p, f1012, sizeof(f1012));
+    snprintf(p, sizeof(p), "%s/HALF_512.BIN", dl);   write_file_bytes(p, f500, sizeof(f500));
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 1024u;
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush, .get_status_fn = mock_bus_status,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL && mtpd_init_ctx(ctx, &io, dcim, dl, "NX789J SS") == 0);
+    uint32_t sid = 1u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 1u, 1u, &sid, NULL, 0u);
+    uint32_t q_all[3] = { 0xFFFFFFFFu, 0u, 0u };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_HANDLES, 2u, 3u, q_all, NULL, 0u);
+    uint32_t h1012 = 0u, h500 = 0u;
+    uint32_t cnt = rd_le32(bus.xfers[0].data + 12u);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        uint32_t h = rd_le32(bus.xfers[0].data + 16u + i * 4u);
+        struct mtpd_obj *o = mtpd_find_obj(ctx, h);
+        if (o && strcmp(o->name, "EXACT_1024.BIN") == 0) h1012 = h;
+        if (o && strcmp(o->name, "HALF_512.BIN") == 0) h500 = h;
+    }
+    assert(h1012 != 0u && h500 != 0u);
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 3u, 1u, &h1012, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && bus.xfers[0].len == 1024u && bus.xfers[0].zlp == 1u);
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT, 4u, 1u, &h500, NULL, 0u);
+    assert(bus.xfer_cnt == 2u && bus.xfers[0].len == 512u && bus.xfers[0].zlp == 0u);
+
+    mtpd_destroy_ctx(ctx); free(ctx); bus_free(&bus);
+    snprintf(p, sizeof(p), "%s/EXACT_1024.BIN", dl); unlink(p);
+    snprintf(p, sizeof(p), "%s/HALF_512.BIN", dl); unlink(p);
+    rmdir(dcim); rmdir(dl); rmdir(root);
+    printf("  [2E] Wave 21 MTP SuperSpeed 328B Companion TLV + 1024B ZLP boundary + HS fallback PASS\n");
 }
 
 int main(void) {
@@ -1462,6 +1587,7 @@ int main(void) {
     test_mtpd_wpd_e2e_and_security();
     test_wave20_mtp_events_exif_rename_partial64_and_recovery();
     test_xnu_mtp_wait_guards();
+    test_wave21_mtp_superspeed_328b_and_1024b_zlp();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
 }

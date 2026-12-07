@@ -35,6 +35,8 @@ REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).reso
 NCM_H = REPO / "usbcdc/usb/UsbCdcNcm.h"
 DWC3_H = REPO / "usbcdc/usb/Dwc3.h"
 DWC3_C = REPO / "usbcdc/usb/Dwc3.c"
+PHY_H = REPO / "usbcdc/include/QcomSm8750Phy.h"
+PHY_C = REPO / "usbcdc/soc/QcomSm8750Phy.c"
 DMA_DOM_H = REPO / "usbcdc/soc/QcomUsbDmaDomain.h"
 USB_DBG_H = REPO / "usbcdc/include/QcomXnuUsbDebug.h"
 USB_DBG_C = REPO / "usbcdc/kernel/QcomXnuUsbDebug.c"
@@ -102,7 +104,7 @@ def run_with_tsan_fallback(bin_path: Path, env: dict[str, str]) -> subprocess.Co
 def test_static_invariants() -> None:
     forbidden = b"anni" + b"bale"
     files = (
-        NCM_H, DWC3_H, DWC3_C, DMA_DOM_H, USB_DBG_H, USB_DBG_C,
+        NCM_H, DWC3_H, DWC3_C, PHY_H, PHY_C, DMA_DOM_H, USB_DBG_H, USB_DBG_C,
         PEXP_USB_H, USB_DATA_C, USB_NCM_H, PARITY_DOC, VERIFY_PY, SELF_PATH,
     )
     for p in files:
@@ -114,12 +116,25 @@ def test_static_invariants() -> None:
     for label, path in (
         ("UsbCdcNcm.h", NCM_H),
         ("Dwc3.c", DWC3_C),
+        ("QcomSm8750Phy.c", PHY_C),
         ("QcomXnuUsbDebug.c", USB_DBG_C),
         ("redwood_usb_data.c", USB_DATA_C),
         ("redwood_usb_ncm.h", USB_NCM_H),
     ):
         nc = strip_c_comments(path.read_text(encoding="utf-8"))
         assert not re.search(r"\b(float|double)\b", nc), f"FP type found in {label}"
+
+    # Wave 21 suspend/resume 4-function recovery checks in QcomXnuUsbDebug.c
+    dbg_c_s = USB_DBG_C.read_text(encoding="utf-8")
+    susp_fn = between(dbg_c_s, "int qcom_usb_debug_suspend_for_host(void)", "int qcom_usb_debug_resume_device(void)")
+    assert "ncm_mark_down_owned();" in susp_fn and "mtp_mark_down_owned();" in susp_fn
+    assert "usb_data_tx_spsc" in susp_fn and "usb_data_on_io_cb" in susp_fn
+    res_fn = between(dbg_c_s, "int qcom_usb_debug_resume_device(void)", "void qcom_usb_debug_set_irq_quiesce_cb(")
+    assert "ncm_sync_init_owned();" in res_fn and "mtp_sync_init_owned();" in res_fn
+    assert "usb_data_wake_worker_cb" in res_fn and "usb_ncm_wake_worker_cb" in res_fn and "usb_mtp_wake_worker_cb" in res_fn
+    assert "usb_ncm_on_event_cb" in res_fn and "usb_mtp_on_io_cb" in res_fn and "usb_data_on_io_cb" in res_fn
+    assert "QcomSm8750UsbSsReady(" in PHY_H.read_text(encoding="utf-8")
+    assert "QcomSm8750UsbSsReady(" in PHY_C.read_text(encoding="utf-8")
 
     dwc3_nc = strip_c_comments(DWC3_C.read_text(encoding="utf-8"))
     assert "| DWC3_GUSB2PHYCFG_SUSPHY" not in dwc3_nc, "FORBIDDEN: USB2 SUSPHY enabled"
@@ -201,6 +216,7 @@ def build_asan_harness() -> str:
 
 #include "Dwc3.h"
 #include "Dwc3Regs.h"
+#include "QcomSm8750Phy.h"
 #include "UsbCdcNcm.h"
 #include "redwood_usb_ncm.h"
 
@@ -230,6 +246,7 @@ struct mock_hw {{
     uint32_t startxfer_count[16];
     uint32_t setepcfg_count[16];
     uint32_t setrsc_count[16];
+    uint32_t last_depcfg_p0[16];
 }};
 
 static uint32_t hw_rd(void *cookie, uint32_t off) {{
@@ -255,7 +272,10 @@ static void hw_wr(void *cookie, uint32_t off, uint32_t val) {{
     }} else if (off >= DWC3_DEPCMD(0) && off <= DWC3_DEPCMD(15) && ((off - DWC3_DEPCMD(0)) & 0xfu) == 0u) {{
         unsigned ep = (off - DWC3_DEPCMD(0)) >> 4;
         uint32_t op = val & 0xfu;
-        if (op == DWC3_DEPCMD_SETEPCONFIG) hw->setepcfg_count[ep]++;
+        if (op == DWC3_DEPCMD_SETEPCONFIG) {{
+            hw->setepcfg_count[ep]++;
+            hw->last_depcfg_p0[ep] = hw->regs[DWC3_DEPCMDPAR0(ep) / 4u];
+        }}
         if (op == DWC3_DEPCMD_SETTRANSFRESOURCE) hw->setrsc_count[ep]++;
         if (op == DWC3_DEPCMD_ENDTRANSFER) hw->endxfer_count[ep]++;
         if (op == DWC3_DEPCMD_CLEARSTALL) hw->clearstall_count[ep]++;
@@ -370,7 +390,9 @@ static void host_ctrl_out(struct mock_hw *hw, struct dwc3 *d,
     push_depevt(hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
     assert(dwc3_poll(d, 16) >= 1);
     memcpy(hw->dma + 8192u, payload, wLen);
-    mock_trb(hw, 0)->size = 64u - wLen;
+    uint32_t ep0_mps = dwc3_superspeed_active(d) ? 512u : 64u;
+    assert((mock_trb(hw, 0)->size & DWC3_TRB_SIZE_MASK) == ep0_mps);
+    mock_trb(hw, 0)->size = ep0_mps - wLen;
     push_depevt(hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
     assert(dwc3_poll(d, 16) >= 1);
     if (expect_stall) return;
@@ -1329,6 +1351,266 @@ static void test_wave20_ncm_zero_tx_drop_max_dgrams_and_ep0_guard(void) {{
     assert(dwc3_stop(d) == 0);
 }}
 
+static void test_wave21_superspeed_bos_fallback_and_200mb_concurrent(void) {{
+    static uint8_t ctx[DWC3_CONTEXT_BYTES] __attribute__((aligned(8)));
+    static uint8_t dma[DWC3_DMA_BYTES] __attribute__((aligned(4096)));
+    struct mock_hw hw;
+    struct dwc3_platform plat = {{
+        .cookie = &hw, .read32 = hw_rd, .write32 = hw_wr,
+        .delay_us = hw_delay, .dma_sync = hw_sync, .barrier = hw_barrier,
+    }};
+    struct dwc3_identity id = {{ 0x1209u, 0x316eu, "UniXNU", "Qualcomm XNU Debug", "QcomXnuUsbDebug" }};
+
+    /* 0. QcomSm8750UsbSsReady() deterministic QMP PCS + PIPE clock gate */
+    QCOM_SM8750_PHY_DIAG pdiag;
+    memset(&pdiag, 0, sizeof(pdiag));
+    assert(QcomSm8750UsbSsReady(NULL) == 0);
+    pdiag.stage = QSM8750_PHY_OK; pdiag.suberror = 0; pdiag.final_ss_pcs = 0u; pdiag.final_pipe_cbcr = 1u;
+    assert(QcomSm8750UsbSsReady(&pdiag) == 1);
+    pdiag.suberror = -110; /* QMP timeout -> MUST fall back to HS! */
+    assert(QcomSm8750UsbSsReady(&pdiag) == 0);
+    pdiag.suberror = 0; pdiag.final_ss_pcs = (1u << 6); /* PHYSTATUS stuck high */
+    assert(QcomSm8750UsbSsReady(&pdiag) == 0);
+    pdiag.final_ss_pcs = 0u; pdiag.final_pipe_cbcr = (1u << 31); /* PIPE CLK_OFF */
+    assert(QcomSm8750UsbSsReady(&pdiag) == 0);
+
+    /* 1. Default HS init (flags=0): SS disabled, BOS absent, GUSB3PIPECTL.SUSPHY=1 */
+    init_mock_hw(&hw, dma, 32u, 16u, 136u, 4096u);
+    assert(dwc3_init(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma)) == 0);
+    struct dwc3 *d = (struct dwc3 *)(void *)ctx;
+    assert(dwc3_superspeed_capable(d) == 0 && dwc3_superspeed_active(d) == 0);
+    assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_SPEED_MASK) == DWC3_DCFG_HIGHSPEED);
+    assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_LPM_CAP) == 0u);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) != 0u);
+    size_t dlen = 0u;
+    assert(dwc3_descriptor(d, 0x0fu, 0u, 0, &dlen) == NULL && dlen == 0u);
+
+    /* 2. Opt-in SuperSpeed (DWC3_INIT_FLAG_SUPERSPEED): 5 Gbps SS + BOS (LPM=0!) + 280B SS Config */
+    init_mock_hw(&hw, dma, 32u, 16u, 32u, 4096u);
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma),
+                           DWC3_INIT_FLAG_SUPERSPEED) == 0);
+    assert(dwc3_superspeed_capable(d) == 1 && dwc3_superspeed_active(d) == 0);
+    assert(hw.txfifo_writes_0_4 == 0u); /* COM6/COM7 TX FIFOs 0..4 strictly untouched! */
+    assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_SPEED_MASK) == DWC3_DCFG_SUPERSPEED);
+    assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_LPM_CAP) == 0u);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    struct dwc3_ncm_stats nst;
+    dwc3_ncm_get_stats(d, &nst);
+    assert(nst.txfifo_depth_words == 262u); /* 2 * ((1024+8)/8 + 2) = 2 * 131 = 262 words -> burst=1 */
+
+    assert(dwc3_start(d) == 0);
+    hw.regs[DWC3_DSTS / 4u] = DWC3_DSTS_SUPERSPEED;
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_superspeed_active(d) == 1 && dwc3_link_speed_mbps(d) == 5000u);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    /* Verify DEPCFG MPS=1024 + BURST_SIZE=0 on COM6/COM7, BURST_SIZE=1 on NCM EP12/EP13 */
+    assert(((hw.last_depcfg_p0[0] >> 3) & 0x7ffu) == 512u);
+    assert(((hw.last_depcfg_p0[5] >> 3) & 0x7ffu) == 1024u && ((hw.last_depcfg_p0[5] >> 22) & 0xfu) == 0u);
+    assert(((hw.last_depcfg_p0[9] >> 3) & 0x7ffu) == 1024u && ((hw.last_depcfg_p0[9] >> 22) & 0xfu) == 0u);
+    assert(((hw.last_depcfg_p0[12] >> 3) & 0x7ffu) == 1024u && ((hw.last_depcfg_p0[12] >> 22) & 0xfu) == 1u);
+    assert(((hw.last_depcfg_p0[13] >> 3) & 0x7ffu) == 1024u && ((hw.last_depcfg_p0[13] >> 22) & 0xfu) == 1u);
+
+    uint8_t desc[384];
+    uint32_t got = 0u;
+    /* DEVICE descriptor: bcdUSB=0x0300, bMaxPacketSize0=9 (2^9=512B) */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0100, 0, 18, desc, &got, 0);
+    assert(got == 18u && desc[2] == 0x00u && desc[3] == 0x03u && desc[7] == 9u);
+    /* BOS descriptor (0x0F): 22B, USB 2.0 Ext bmAttributes==0 (ZERO LPM!), SS Cap=0x0E */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0f00, 0, 22, desc, &got, 0);
+    assert(got == 22u && desc[0] == 5u && desc[1] == 0x0fu && desc[4] == 2u);
+    assert(desc[5] == 7u && desc[6] == 0x10u && desc[7] == 0x02u &&
+           desc[8] == 0u && desc[9] == 0u && desc[10] == 0u && desc[11] == 0u);
+    assert(desc[12] == 10u && desc[13] == 0x10u && desc[14] == 0x03u && desc[16] == 0x0eu);
+    /* DEVICE_QUALIFIER (6) & OTHER_SPEED (7) MUST STALL in SuperSpeed per USB 3.0 sec 9.2.6.6 */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0600, 0, 10, desc, &got, 1);
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0700, 0, 64, desc, &got, 1);
+    /* SS Config descriptor: 280B TLV walk + 6B 0x30 Companion after EVERY EP */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0200, 0, 384, desc, &got, 0);
+    assert(got == 280u && usb_ncm_get_le16(desc + 2) == 280u && desc[4] == 6u && desc[8] == 62u);
+    {{
+        size_t pos = 0u;
+        int ep_cnt = 0, comp_cnt = 0;
+        uint8_t prev_ep = 0u;
+        while (pos < got) {{
+            uint8_t bl = desc[pos], bt = desc[pos + 1];
+            assert(bl >= 2u && pos + bl <= got);
+            if (bt == 5u) {{
+                ep_cnt++;
+                prev_ep = desc[pos + 2];
+                if ((desc[pos + 3] & 3u) == 2u) assert(usb_ncm_get_le16(desc + pos + 4) == 1024u);
+            }} else if (bt == 0x30u) {{
+                assert(bl == 6u && prev_ep != 0u);
+                comp_cnt++;
+                if (prev_ep == 0x06u || prev_ep == 0x86u) assert(desc[pos + 2] == 1u);
+                else assert(desc[pos + 2] == 0u); /* COM6/COM7 strictly bMaxBurst=0 */
+                prev_ep = 0u;
+            }}
+            pos += bl;
+        }}
+        assert(pos == got && ep_cnt == 9 && comp_cnt == 9);
+    }}
+
+    /* USB 3.0 standard EP0 requests: SET_ADDRESS, SET_SEL (6B over 512B EP0 OUT!), SET_ISOCH_DELAY, U1/U2 */
+    host_ctrl_out(&hw, d, 0x00, 5, 7, 0, NULL, 0, 0);
+    uint8_t sel6[6] = {{ 0x0au, 0x0au, 0x20u, 0x00u, 0x40u, 0x00u }};
+    host_ctrl_out(&hw, d, 0x00, 0x30, 0, 0, sel6, 6, 0);
+    host_ctrl_out(&hw, d, 0x00, 0x31, 40, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x00, 3, 48, 0, NULL, 0, 1); /* SET_FEATURE(U1_ENABLE) stalls */
+    host_ctrl_out(&hw, d, 0x00, 3, 49, 0, NULL, 0, 1); /* SET_FEATURE(U2_ENABLE) stalls */
+    host_ctrl_out(&hw, d, 0x00, 1, 48, 0, NULL, 0, 0); /* CLEAR_FEATURE(U1_ENABLE) accepted */
+    host_ctrl_out(&hw, d, 0x00, 1, 49, 0, NULL, 0, 0); /* CLEAR_FEATURE(U2_ENABLE) accepted */
+
+    /* SET_CONFIGURATION(1), DTR on COM6/COM7, SET_INTERFACE(5, 1) -> NCM speed == 4294967295u */
+    host_ctrl_out(&hw, d, 0x00, 9, 1, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 0, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x21, 0x22, 3, 2, NULL, 0, 0);
+    host_ctrl_out(&hw, d, 0x01, 11, 1, 5, NULL, 0, 0);
+    assert(dwc3_ncm_speed_bps(d) == 4294967295u);
+    /* Complete CONNECTION_SPEED_CHANGE notification on EP11 & check 32-bit wire rate */
+    assert(usb_ncm_get_le32(hw.dma + 0x20000u + 8u) == 4294967295u);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+
+    /* 3. 200 MiB COM7 + Concurrent NCM Bidirectional Stress in SuperSpeed (unaligned fast copy!) */
+    static uint8_t tx_chunk[32768];
+    static uint8_t rx_chunk[32768];
+    uint8_t ncm_frame[1500];
+    for (uint32_t i = 0u; i < sizeof(ncm_frame); i++) ncm_frame[i] = (uint8_t)((i * 29u + 5u) & 0xffu);
+    uint64_t total_target = 200ULL * 1024ULL * 1024ULL;
+    uint64_t tx_done = 0ULL, rx_done = 0ULL;
+    uint32_t tx_hash = 0x811c9dc5u, rx_hash = 0x811c9dc5u;
+    uint32_t step = 0u, ncm_tx_rounds = 0u, ncm_rx_rounds = 0u;
+    while (tx_done < total_target || rx_done < total_target) {{
+        /* Alternate unaligned sizes (32765, 32767, 32768) to stress unaligned 8B copy wraparound */
+        uint32_t csz = (step % 3u == 0u) ? 32765u : ((step % 3u == 1u) ? 32767u : 32768u);
+        if (tx_done < total_target) {{
+            uint32_t want = (total_target - tx_done < csz) ? (uint32_t)(total_target - tx_done) : csz;
+            uint8_t seed = (uint8_t)((step * 37u + 13u) & 0xffu);
+            tx_chunk[0] = seed;
+            tx_chunk[want / 2u] = (uint8_t)(seed ^ 0x5au);
+            tx_chunk[want - 1u] = (uint8_t)(seed ^ 0xa5u);
+            tx_hash = (tx_hash ^ seed) * 16777619u;
+            tx_hash = (tx_hash ^ tx_chunk[want - 1u]) * 16777619u;
+            assert(dwc3_data_write(d, tx_chunk, want) == want);
+            assert(dwc3_poll(d, 16) >= 0);
+            uint32_t ep9_sz = mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK;
+            assert(ep9_sz == want);
+            assert(hw.dma[0x18000u] == tx_chunk[0] &&
+                   hw.dma[0x18000u + want / 2u] == tx_chunk[want / 2u] &&
+                   hw.dma[0x18000u + want - 1u] == tx_chunk[want - 1u]);
+            mock_trb(&hw, 9)->size = 0u;
+            push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) >= 1);
+            if ((want % 1024u) == 0u) {{
+                /* Drain SS 1024B ZLP on exact 32768B multiple */
+                assert((mock_trb(&hw, 9)->size & DWC3_TRB_SIZE_MASK) == 0u);
+                mock_trb(&hw, 9)->size = 0u;
+                push_depevt(&hw, 9, DWC3_DEPEVT_XFERCOMPLETE, 0);
+                assert(dwc3_poll(d, 16) >= 1);
+            }}
+            tx_done += want;
+        }}
+        if (rx_done < total_target) {{
+            uint32_t want = (total_target - rx_done < csz) ? (uint32_t)(total_target - rx_done) : csz;
+            uint8_t seed = (uint8_t)((step * 37u + 13u) & 0xffu);
+            hw.dma[0x10000u] = seed;
+            hw.dma[0x10000u + want / 2u] = (uint8_t)(seed ^ 0x5au);
+            hw.dma[0x10000u + want - 1u] = (uint8_t)(seed ^ 0xa5u);
+            mock_trb(&hw, 8)->size = 32768u - want;
+            push_depevt(&hw, 8, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) >= 1);
+            assert(dwc3_data_read(d, rx_chunk, want) == want);
+            assert(rx_chunk[0] == seed && rx_chunk[want / 2u] == (uint8_t)(seed ^ 0x5au) &&
+                   rx_chunk[want - 1u] == (uint8_t)(seed ^ 0xa5u));
+            rx_hash = (rx_hash ^ rx_chunk[0]) * 16777619u;
+            rx_hash = (rx_hash ^ rx_chunk[want - 1u]) * 16777619u;
+            rx_done += want;
+        }}
+        /* Interleave NCM 16 KiB NTB16 TX + RX every 32 COM7 chunks (~1 MiB) -> 200+ concurrent NCM bursts */
+        if ((step & 31u) == 0u) {{
+            uint32_t ncap = 0u;
+            uint8_t *ntx = dwc3_ncm_tx_buffer(d, &ncap);
+            assert(ntx != NULL && ncap == 16384u);
+            struct usb_ncm_ntb16_builder b;
+            assert(usb_ncm_ntb16_begin(&b, ntx, ncap, (uint16_t)ncm_tx_rounds) == USB_NCM_OK);
+            for (int k = 0; k < 8; k++) assert(usb_ncm_ntb16_add(&b, ncm_frame, 1500u) == USB_NCM_OK);
+            uint32_t nlen = usb_ncm_ntb16_finish(&b);
+            assert(dwc3_ncm_tx_commit(d, nlen) == 0);
+            mock_trb(&hw, 13)->size = 0u;
+            push_depevt(&hw, 13, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) >= 1);
+            if ((nlen % 1024u) == 0u && nlen < 16384u) {{
+                mock_trb(&hw, 13)->size = 0u;
+                push_depevt(&hw, 13, DWC3_DEPEVT_XFERCOMPLETE, 0);
+                assert(dwc3_poll(d, 16) >= 1);
+            }}
+            ncm_tx_rounds++;
+
+            /* Concurrent NCM RX NTB16 */
+            memcpy(hw.dma + 0x24000u, ntx, nlen);
+            mock_trb(&hw, 12)->size = 16384u - nlen;
+            push_depevt(&hw, 12, DWC3_DEPEVT_XFERCOMPLETE, 0);
+            assert(dwc3_poll(d, 16) >= 1);
+            assert(dwc3_ncm_rx_ready(d) == 1);
+            uint32_t rlen = 0u;
+            const uint8_t *rptr = dwc3_ncm_rx_peek(d, &rlen);
+            assert(rptr != NULL && rlen == nlen && memcmp(rptr, ntx, nlen) == 0);
+            dwc3_ncm_rx_consume(d);
+            assert(dwc3_poll(d, 16) >= 0);
+            ncm_rx_rounds++;
+        }}
+        step++;
+    }}
+    assert(tx_done == total_target && rx_done == total_target && tx_hash == rx_hash);
+    assert(ncm_tx_rounds >= 200u && ncm_rx_rounds == ncm_tx_rounds);
+    dwc3_ncm_get_stats(d, &nst);
+    assert(nst.tx_errors == 0u && nst.rx_errors == 0u && hw.txfifo_writes_0_4 == 0u);
+    struct dwc3_snapshot snap;
+    dwc3_snapshot(d, &snap);
+    assert(snap.failed == 0 && dwc3_ready(d) == 1 && dwc3_data_ready(d) == 1);
+
+    /* 4. Safe Automatic HS Fallback on USB Reset + HS CONNECTDONE (GUSB3PIPECTL.SUSPHY -> 1!) */
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    assert(dwc3_poll(d, 16) == 1);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    hw.regs[DWC3_DSTS / 4u] = DWC3_DSTS_HIGHSPEED;
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(dwc3_superspeed_capable(d) == 1 && dwc3_superspeed_active(d) == 0);
+    assert(dwc3_link_speed_mbps(d) == 480u);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) != 0u);
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0100, 0, 18, desc, &got, 0);
+    assert(got == 18u && desc[2] == 0x10u && desc[3] == 0x02u && desc[7] == 64u); /* bcdUSB 2.10 */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0f00, 0, 22, desc, &got, 0);
+    assert(got == 22u); /* BOS still readable in USB 2.10 HS fallback! */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0200, 0, 384, desc, &got, 0);
+    assert(got == 226u); /* HS 3-IAD config */
+    host_ctrl_in(&hw, d, 0x80, 6, 0x0600, 0, 10, desc, &got, 0);
+    assert(got == 10u);  /* DEVICE_QUALIFIER works in HS */
+
+    /* 5. Runtime dwc3_set_superspeed_mode() toggle (SS -> HS -> SS) */
+    assert(dwc3_set_superspeed_mode(d, 0) == 0);
+    assert(dwc3_superspeed_capable(d) == 0 && (hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_SPEED_MASK) == DWC3_DCFG_HIGHSPEED);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) != 0u);
+    assert(dwc3_set_superspeed_mode(d, 1) == 0);
+    assert(dwc3_superspeed_capable(d) == 1 && (hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_SPEED_MASK) == DWC3_DCFG_SUPERSPEED);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) == 0u);
+    assert(dwc3_stop(d) == 0);
+
+    /* 6. Constrained RAM1 safe HS fallback: fits HS (67w) but not SS (131w) -> drops SS, keeps NCM alive! */
+    init_mock_hw(&hw, dma, 32u, 16u, 32u, 580u); /* 580 - 492 = 88 words free -> fits 67w HS, not 131w SS */
+    assert(dwc3_init_flags(ctx, sizeof(ctx), &plat, &id, dma, 0x90000000ULL, sizeof(dma),
+                           DWC3_INIT_FLAG_SUPERSPEED) == 0);
+    assert(dwc3_superspeed_capable(d) == 0 && dwc3_ncm_enabled(d) == 1 && hw.txfifo_writes_0_4 == 0u);
+    assert((hw.regs[DWC3_GUSB3PIPECTL(0) / 4u] & DWC3_GUSB3PIPECTL_SUSPHY) != 0u);
+    assert(dwc3_set_superspeed_mode(d, 1) == -2); /* Fail-closed when FIFO < 131w */
+}}
+
 int main(void) {{
     test_descriptors_and_fifo_budget();
     test_ep0_protocol_ntb16_hotplug_and_com7_64mb();
@@ -1336,7 +1618,8 @@ int main(void) {{
     test_wave19_dhcpv4_p2p_and_ms_ntb16_full_mtu();
     test_wave17b_win11_26100_fifo_and_isolation();
     test_wave20_ncm_zero_tx_drop_max_dgrams_and_ep0_guard();
-    printf("    [PASS] Wave 20 CDC-NCM 1.0 + tx_drop=0 + max_dgrams + EP0 guard + DHCPv4 50k fuzz + COM7 64MiB\\n");
+    test_wave21_superspeed_bos_fallback_and_200mb_concurrent();
+    printf("    [PASS] Wave 21 USB3.x SS BOS/Fallback + 200MiB COM7+NCM Concurrent + Wave 20 NCM/DHCPv4 PASS\\n");
     return 0;
 }}
 """
@@ -1560,8 +1843,9 @@ def run_dual_compiler_suites() -> None:
                 "-fno-sanitize-recover=undefined",
                 "-fno-omit-frame-pointer",
                 "-I", str(dwc3_dir),
+                "-I", str(REPO / "usbcdc/include"),
                 "-I", str(bsd_dev_dir),
-                str(asan_c), str(DWC3_C),
+                str(asan_c), str(DWC3_C), str(PHY_C),
                 "-o", str(out_bin),
             ]
             subprocess.run(cmd, check=True, timeout=120)

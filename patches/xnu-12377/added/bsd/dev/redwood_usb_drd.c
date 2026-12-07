@@ -329,11 +329,19 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 			ctx->altmode.hpd_state = (p[6] & 1u) != 0u ? 1u : 0u;
 			ctx->altmode.hpd_irq = (p[6] & 2u) != 0u ? 1u : 0u;
 			ctx->altmode.notify_count++;
+			if (ctx->current_role == RWDRD_ROLE_HOST &&
+			    (ctx->altmode.orientation == 1u || ctx->altmode.orientation == 2u)) {
+				(void)rwdrd_apply_qmp_orientation(ctx, rwdrd_detect_orientation(ctx));
+			}
 		} else if (opcode == RWDRD_ALTMODE_SC8180X_IND && len >= 16u) {
 			uint32_t word = rd_le32(data + 12u);
 			ctx->altmode.orientation = (uint8_t)(word & 0xffu);
 			ctx->altmode.mux_ctrl = (uint8_t)((word >> 8) & 0xffu);
 			ctx->altmode.notify_count++;
+			if (ctx->current_role == RWDRD_ROLE_HOST &&
+			    (ctx->altmode.orientation == 1u || ctx->altmode.orientation == 2u)) {
+				(void)rwdrd_apply_qmp_orientation(ctx, rwdrd_detect_orientation(ctx));
+			}
 		}
 	}
 }
@@ -372,6 +380,9 @@ rollback_to_device(struct rwdrd_ctx *ctx)
 	if (ctx->ops.dwc3_rd32 != NULL && ctx->ops.dwc3_wr32 != NULL) {
 		dwc3_ensure_no_usb2_lpm(ctx);
 		dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
+		if (ctx->ops.delay_us != NULL) {
+			ctx->ops.delay_us(ctx->ops.cookie, 1000u);
+		}
 	}
 	(void)rwdrd_set_eusb2_repeater_mode(ctx, false);
 	if (ctx->qscratch_vbus_saved && ctx->ops.qscratch_rd32 != NULL && ctx->ops.qscratch_wr32 != NULL) {
@@ -386,6 +397,7 @@ rollback_to_device(struct rwdrd_ctx *ctx)
 			ctx->device_suspended = false;
 		}
 	}
+	ctx->drp_host_streak = 0u;
 	ctx->current_role = RWDRD_ROLE_DEVICE;
 }
 
@@ -481,6 +493,9 @@ rwdrd_switch_role(struct rwdrd_ctx *ctx, enum rwdrd_role target)
 	}
 	dwc3_ensure_no_usb2_lpm(ctx);
 	dwc3_set_prtcap(ctx, RWDRD_GCTL_PRTCAP_DEVICE);
+	if (ctx->ops.delay_us != NULL) {
+		ctx->ops.delay_us(ctx->ops.cookie, 1000u);
+	}
 	(void)rwdrd_set_eusb2_repeater_mode(ctx, false);
 	if (ctx->qscratch_vbus_saved && ctx->ops.qscratch_rd32 != NULL && ctx->ops.qscratch_wr32 != NULL) {
 		uint32_t cur = ctx->ops.qscratch_rd32(ctx->ops.cookie, RWDRD_QSCRATCH_HS_PHY_CTRL);
@@ -517,11 +532,20 @@ rwdrd_eval_auto_role(struct rwdrd_ctx *ctx)
 	if (ctx->policy_mode != RWDRD_ROLE_AUTO) {
 		return 0;
 	}
-	bool sink_attached = (ctx->battmgr_scope == 1) || (ctx->battmgr_online != 0) ||
-	    (ctx->ucsi.connected != 0u && ctx->ucsi.power_dir == 0u);
-	bool source_otg = !sink_attached &&
-	    ((ctx->battmgr_scope == 2) ||
-	     (ctx->ucsi.connected != 0u && ctx->ucsi.power_dir == 1u && ctx->ucsi.partner_type == 2u));
+	/* UCSI 1.2/2.0 partner arbitration (aligned with upstream QcomDwc3 QcomUcsi):
+	 *   partner_type 1 = DFP (Host/PC)             -> immediate DEVICE (COM6/COM7/NCM/MTP)
+	 *   partner_type 2 = UFP, 4 = Cable+UFP (dock) -> HOST after 2 consecutive observations
+	 *   partner_type 3 = Powered cable only        -> stay DEVICE (avoid spurious host switch)
+	 *   ucsi_con_seen (drp_reserved[0]) & !conn    -> immediate DEVICE even if battmgr lags */
+	bool ucsi_con_seen = (ctx->drp_reserved[0] != 0u);
+	bool ucsi_disconnected = ucsi_con_seen && (ctx->ucsi.connected == 0u);
+	bool ucsi_dfp_host = (ctx->ucsi.connected != 0u) &&
+	    (ctx->ucsi.power_dir == 0u || ctx->ucsi.partner_type == 1u);
+	bool ucsi_ufp_otg = (ctx->ucsi.connected != 0u) && (ctx->ucsi.power_dir == 1u) &&
+	    (ctx->ucsi.partner_type == 2u || ctx->ucsi.partner_type == 4u);
+	bool sink_attached = (ctx->battmgr_scope == 1) || (ctx->battmgr_online != 0) || ucsi_dfp_host;
+	bool source_otg = !sink_attached && !ucsi_disconnected &&
+	    (ucsi_ufp_otg || (!ucsi_con_seen && ctx->battmgr_scope == 2));
 
 	if (source_otg) {
 		if (ctx->drp_host_streak < 2u) {
@@ -531,12 +555,15 @@ rwdrd_eval_auto_role(struct rwdrd_ctx *ctx)
 			int rc = rwdrd_switch_role(ctx, RWDRD_ROLE_HOST);
 			if (rc == 0) {
 				ctx->drp_auto_host_switches++;
+			} else {
+				/* Clear streak after rollback so transient OTG faults do not thrash. */
+				ctx->drp_host_streak = 0u;
 			}
 			return rc;
 		}
 		return 0;
 	}
-	/* Disconnected or Sink/PC attached: immediately fail-safe back to DEVICE (COM6/COM7) */
+	/* Disconnected or Sink/PC attached: immediately fail-safe back to DEVICE (COM6/COM7/en1/MTP) */
 	ctx->drp_host_streak = 0u;
 	if (ctx->current_role == RWDRD_ROLE_HOST) {
 		int rc = rwdrd_switch_role(ctx, RWDRD_ROLE_DEVICE);
@@ -826,6 +853,7 @@ rwpd_ingest_ucsi_con_status(struct rwdrd_ctx *ctx, const uint8_t *msg_in, uint32
 	ctx->ucsi.connected = (uint8_t)((flags >> 3) & 1u);
 	ctx->ucsi.power_dir = (uint8_t)((flags >> 4) & 1u);
 	ctx->ucsi.partner_type = (uint8_t)((flags >> 13) & 0x07u);
+	ctx->drp_reserved[0] = 1u; /* mark live UCSI GET_CONNECTOR_STATUS observed */
 
 	ctx->pd.pwr_op_mode = opmode;
 	if (opmode == RWPD_UCSI_OPMODE_PD_EPR) {
@@ -1366,7 +1394,12 @@ drd_on_pmic_glink_rx(const uint8_t *data, uint32_t len)
 		return;
 	}
 	lck_mtx_lock(&rwdrd_lock);
+	uint32_t prev_reads = rwdrd_kern.ucsi.read_count;
 	rwdrd_pmic_glink_rx(&rwdrd_kern, data, len);
+	if (rwdrd_kern.policy_mode == RWDRD_ROLE_AUTO &&
+	    rwdrd_kern.ucsi.read_count != prev_reads) {
+		(void)rwdrd_eval_auto_role(&rwdrd_kern);
+	}
 	lck_mtx_unlock(&rwdrd_lock);
 }
 
@@ -1607,9 +1640,23 @@ sysctl_nx789j_usb_role(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 	    (val != RWDRD_ROLE_DEVICE && val != RWDRD_ROLE_HOST && val != RWDRD_ROLE_AUTO)) {
 		return EINVAL;
 	}
+	bool do_ucsi_ro_sync = false;
 	lck_mtx_lock(&rwdrd_lock);
 	int rc = rwdrd_set_policy(&rwdrd_kern, (enum rwdrd_role)val);
+	if (rc == 0 && val == RWDRD_ROLE_AUTO &&
+	    rwdrd_kern.ucsi.read_count == 0u && redwood_adsp_pmic_glink_is_open()) {
+		do_ucsi_ro_sync = true;
+	}
 	lck_mtx_unlock(&rwdrd_lock);
+	if (do_ucsi_ro_sync) {
+		uint8_t rreq[16];
+		uint32_t rlen = rwdrd_build_ucsi_read_req(rreq, sizeof(rreq));
+		if (rlen > 0u && redwood_adsp_pmic_glink_send(rreq, rlen) == 0) {
+			lck_mtx_lock(&rwdrd_lock);
+			rwdrd_kern.ucsi_auto_reads++;
+			lck_mtx_unlock(&rwdrd_lock);
+		}
+	}
 	return rc < 0 ? -rc : 0;
 }
 
@@ -1642,12 +1689,26 @@ rwdrd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 		return 0;
 	case RWDRD_IOC_SET_ROLE: {
 		uint32_t role = *(uint32_t *)(void *)data;
+		bool do_ucsi_ro_sync = false;
 		if (role != RWDRD_ROLE_DEVICE && role != RWDRD_ROLE_HOST && role != RWDRD_ROLE_AUTO) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&rwdrd_lock);
 		int rc = rwdrd_set_policy(&rwdrd_kern, (enum rwdrd_role)role);
+		if (rc == 0 && role == RWDRD_ROLE_AUTO &&
+		    rwdrd_kern.ucsi.read_count == 0u && redwood_adsp_pmic_glink_is_open()) {
+			do_ucsi_ro_sync = true;
+		}
 		lck_mtx_unlock(&rwdrd_lock);
+		if (do_ucsi_ro_sync) {
+			uint8_t rreq[16];
+			uint32_t rlen = rwdrd_build_ucsi_read_req(rreq, sizeof(rreq));
+			if (rlen > 0u && redwood_adsp_pmic_glink_send(rreq, rlen) == 0) {
+				lck_mtx_lock(&rwdrd_lock);
+				rwdrd_kern.ucsi_auto_reads++;
+				lck_mtx_unlock(&rwdrd_lock);
+			}
+		}
 		return rc < 0 ? -rc : 0;
 	}
 	case RWDRD_IOC_UCSI_POLL: {

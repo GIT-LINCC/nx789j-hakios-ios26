@@ -630,7 +630,8 @@ QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *plat
     if (!set_mask32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_GUSB2PHYCFG0,
                     DWC3_GUSB2_SUSPHY | DWC3_GUSB2_ENBLSLPM, 0u) ||
         !set_mask32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_GUSB3PIPECTL0,
-                    DWC3_GUSB3_SUSPHY, 0u)) {
+                    ctx.diag->suberror == 0 ? DWC3_GUSB3_SUSPHY : 0u,
+                    ctx.diag->suberror == 0 ? 0u : DWC3_GUSB3_SUSPHY)) {
         ctx.diag->stage = QSM8750_PHY_ERR_IO;
         return QSM8750_PHY_ERR_IO;
     }
@@ -648,4 +649,21 @@ QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *plat
 
     ctx.diag->stage = QSM8750_PHY_OK;
     return QSM8750_PHY_OK;
+}
+
+int QcomSm8750UsbSsReady(const QCOM_SM8750_PHY_DIAG *diag)
+{
+    if (!diag) {
+        return 0;
+    }
+    if (diag->stage != QSM8750_PHY_OK || diag->suberror != 0) {
+        return 0;
+    }
+    if ((diag->final_ss_pcs & QMP_PCS_PHYSTATUS) != 0u) {
+        return 0;
+    }
+    if ((diag->final_pipe_cbcr & (1u << 31)) != 0u) {
+        return 0;
+    }
+    return 1;
 }

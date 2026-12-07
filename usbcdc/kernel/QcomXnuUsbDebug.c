@@ -3024,12 +3024,20 @@ int qcom_usb_debug_suspend_for_host(void)
         }
         return 0;
     }
+    /* Flush COM7/NCM/MTP device-side TX staging cleanly so Host takeover leaks zero stale state. */
+    {
+        uint32_t dh = __atomic_load_n(&usb_data_tx_spsc.head, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&usb_data_tx_spsc.tail, dh, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&usb_data_ready_flag, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_ncm_link_flag, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_ncm_alt_cached, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&usb_ncm_speed_cached, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_burst_until, 0u, __ATOMIC_RELEASE);
+    ncm_mark_down_owned();
     mtp_mark_down_owned();
     release(flags);
+    {
+        qcom_usb_data_callback dcb = __atomic_load_n(&usb_data_on_io_cb, __ATOMIC_ACQUIRE);
+        if (dcb) dcb();
+    }
     {
         qcom_usb_ncm_event_cb ncb = __atomic_load_n(&usb_ncm_on_event_cb, __ATOMIC_ACQUIRE);
         if (ncb) ncb();
@@ -3084,11 +3092,20 @@ int qcom_usb_debug_resume_device(void)
     }
     ret = dwc3_start(native.core);
     if (ret || native.status.io_failed) {
+        (void)dwc3_stop(native.core);
         release(flags);
         return 0;
     }
+    __atomic_store_n(&usb_data_ready_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_data_gen_cached, dwc3_data_rx_generation(native.core), __ATOMIC_RELEASE);
     ncm_sync_init_owned();
     mtp_sync_init_owned();
+    /* Bounded 250 ms re-enumeration burst window so the poll worker drains USB reset/setup
+     * and re-arms INTID 165 cleanly without any permanent idle wakeups. */
+    if (native.status.counter_frequency) {
+        __atomic_store_n(&usb_data_burst_until,
+                         counter() + native.status.counter_frequency / 4u, __ATOMIC_RELEASE);
+    }
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
     __atomic_store_n(&usb_irq_armed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_host_suspended, 0u, __ATOMIC_RELEASE);
@@ -3096,6 +3113,28 @@ int qcom_usb_debug_resume_device(void)
     {
         qcom_usb_irq_quiesce_cb qcb = __atomic_load_n(&usb_irq_quiesce_cb, __ATOMIC_ACQUIRE);
         if (qcb) qcb(0);
+    }
+    /* Wake the USB poll worker (deduplicated) so GEVNTSIZ0.INTMASK is re-armed immediately
+     * after HOST -> DEVICE handoff, and notify COM7 / NCM en1 / MTP consumers to re-sync. */
+    {
+        qcom_usb_data_callback w1 = __atomic_load_n(&usb_data_wake_worker_cb, __ATOMIC_ACQUIRE);
+        qcom_usb_ncm_event_cb  w2 = __atomic_load_n(&usb_ncm_wake_worker_cb, __ATOMIC_ACQUIRE);
+        qcom_usb_mtp_callback  w3 = __atomic_load_n(&usb_mtp_wake_worker_cb, __ATOMIC_ACQUIRE);
+        if (w1) w1();
+        if (w2 && w2 != w1) w2();
+        if (w3 && w3 != w1 && w3 != w2) w3();
+    }
+    {
+        qcom_usb_data_callback dcb = __atomic_load_n(&usb_data_on_io_cb, __ATOMIC_ACQUIRE);
+        if (dcb) dcb();
+    }
+    {
+        qcom_usb_ncm_event_cb ncb = __atomic_load_n(&usb_ncm_on_event_cb, __ATOMIC_ACQUIRE);
+        if (ncb) ncb();
+    }
+    {
+        qcom_usb_mtp_callback mcb = __atomic_load_n(&usb_mtp_on_io_cb, __ATOMIC_ACQUIRE);
+        if (mcb) mcb();
     }
     return 1;
 }

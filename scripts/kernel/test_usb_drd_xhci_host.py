@@ -78,6 +78,17 @@ def test_static_redlines():
     assert m_batt.group(1).index("lck_mtx_unlock(&rwdrd_lock)") < m_batt.group(1).index("if (do_ucsi_ro_sync)"), (
         "One-shot RO UCSI read MUST execute outside rwdrd_lock"
     )
+    # Wave 21: UCSI GLink RX evaluates ROLE_AUTO & sysctl/ioctl RO UCSI sync runs outside rwdrd_lock
+    m_grx = re.search(r"drd_on_pmic_glink_rx\([^)]*\)\s*\{(.+?)\n\}", drd_txt, flags=re.S)
+    assert m_grx is not None and "rwdrd_eval_auto_role(&rwdrd_kern)" in m_grx.group(1), (
+        "drd_on_pmic_glink_rx() MUST evaluate ROLE_AUTO on UCSI READ_BUF updates"
+    )
+    m_role = re.search(r"sysctl_nx789j_usb_role\([^)]*\)\s*\{(.+?)\n\}", drd_txt, flags=re.S)
+    assert m_role is not None
+    assert m_role.group(1).index("lck_mtx_unlock(&rwdrd_lock)") < m_role.group(1).index("if (do_ucsi_ro_sync)"), (
+        "sysctl_nx789j_usb_role() RO UCSI read MUST execute outside rwdrd_lock"
+    )
+    assert "partner_type == 4u" in drd_txt, "Missing UCSI Cable+UFP (partner_type=4) support"
     assert "return rc < 0 ? -rc : rc;" in drd_txt
     for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
                  "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active",
@@ -2624,6 +2635,111 @@ test_wave20_drd_ucsi_cci_error_and_susphy_clear(void)
 	printf("[PASS] Wave-20 DRD UCSI CCI error/busy guard & dual SUSPHY|ENBLSLPM clear verified\n");
 }
 
+static void
+build_ucsi_constat_resp(uint8_t *out, uint8_t connected, uint8_t power_dir, uint8_t partner_type)
+{
+	memset(out, 0, 12u + 48u + 4u);
+	out[0] = (uint8_t)(32779u & 0xffu); out[1] = (uint8_t)(32779u >> 8);
+	out[4] = 1u; out[8] = RWDRD_UCSI_READ_BUF_REQ;
+	out[12] = 0x20u; out[13] = 0x01u; /* UCSI v1.20 */
+	out[12 + 5] = 9u;                 /* CCI length = 9 */
+	uint16_t flags = (uint16_t)(3u | ((connected & 1u) << 3) | ((power_dir & 1u) << 4) |
+	                            ((partner_type & 7u) << 13));
+	out[12 + 16 + 2] = (uint8_t)(flags & 0xffu);
+	out[12 + 16 + 3] = (uint8_t)(flags >> 8);
+}
+
+static void
+test_wave21_drd_role_auto_ucsi_and_unplug_recovery(void)
+{
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x3332020au;
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID;
+	md.gpio61 = 0u; /* CC1 */
+
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+
+	uint8_t uresp[12u + 48u + 4u];
+
+	/* 1. Default policy is strictly DEVICE: UCSI Cable+UFP (partner_type=4) MUST NOT switch roles! */
+	assert(ctx.policy_mode == RWDRD_ROLE_DEVICE && ctx.current_role == RWDRD_ROLE_DEVICE);
+	build_ucsi_constat_resp(uresp, 1u, 1u, 4u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0 && rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && md.suspend_calls == 0);
+
+	/* 2. Switch to ROLE_AUTO: Powered cable ONLY (partner_type=3) MUST stay DEVICE (no false switch) */
+	build_ucsi_constat_resp(uresp, 1u, 1u, 3u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	ctx.battmgr_scope = 2; /* Even if battmgr hints source, empty cable keeps DEVICE! */
+	assert(rwdrd_set_policy(&ctx, RWDRD_ROLE_AUTO) == 0);
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.drp_host_streak == 0u);
+
+	/* 3. Active USB-C hub/dock (partner_type=4 Cable+UFP, power_dir=1): 2 observations -> HOST */
+	build_ucsi_constat_resp(uresp, 1u, 1u, 4u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0 && ctx.current_role == RWDRD_ROLE_DEVICE && ctx.drp_host_streak == 1u);
+	assert(rwdrd_eval_auto_role(&ctx) == 0 && ctx.current_role == RWDRD_ROLE_HOST && ctx.drp_auto_host_switches == 1u);
+	assert(md.dev_suspended && md.host_running && (md.qmp_typec & 3u) == 2u); /* CC1 + SW_MUX_EN */
+
+	/* 4. Live AltMode CC2 orientation update while in HOST updates QMP v8 mux immediately */
+	uint8_t alt_ntf[24];
+	memset(alt_ntf, 0, sizeof(alt_ntf));
+	alt_ntf[0] = (uint8_t)(32780u & 0xffu); alt_ntf[1] = (uint8_t)(32780u >> 8);
+	alt_ntf[4] = 2u; alt_ntf[8] = RWDRD_ALTMODE_NOTIFY_IND;
+	alt_ntf[13] = 2u; alt_ntf[14] = 1u; /* CC2, USB */
+	rwdrd_pmic_glink_rx(&ctx, alt_ntf, sizeof(alt_ntf));
+	assert((md.qmp_typec & 3u) == 3u); /* CC2 + SW_MUX_EN */
+
+	/* 5. UCSI unplug (connected=0) with STALE battmgr_scope=2 -> IMMEDIATE 1-step recovery to DEVICE! */
+	md.dwc3_gusb2 |= RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	build_ucsi_constat_resp(uresp, 0u, 0u, 0u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.drp_auto_dev_switches == 1u);
+	assert(!md.dev_suspended && !md.host_running && md.resume_calls == 1);
+	assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+	assert((md.qscratch_hs & RWDRD_QSCRATCH_VBUS_VALID) == RWDRD_QSCRATCH_VBUS_VALID);
+
+	/* 6. UCSI DFP/Host PC with PD Power Role Swap (partner_type=1, power_dir=1) -> IMMEDIATE DEVICE! */
+	build_ucsi_constat_resp(uresp, 1u, 1u, 2u); /* UFP attach -> HOST */
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0 && rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_HOST);
+	build_ucsi_constat_resp(uresp, 1u, 1u, 1u); /* PC DFP even while phone sources power! */
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && !md.dev_suspended && md.resume_calls == 2);
+
+	/* 7. Failed HOST switch inside ROLE_AUTO rolls back AND clears drp_host_streak=0 (anti-thrash!) */
+	md.fail_start_host = true;
+	build_ucsi_constat_resp(uresp, 1u, 1u, 2u);
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(rwdrd_eval_auto_role(&ctx) == 0 && ctx.drp_host_streak == 1u);
+	assert(rwdrd_eval_auto_role(&ctx) == -ETIMEDOUT);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE && ctx.drp_host_streak == 0u && !md.dev_suspended);
+	/* Next single eval only bumps streak to 1 (no immediate thrash) */
+	assert(rwdrd_eval_auto_role(&ctx) == 0 && ctx.drp_host_streak == 1u && ctx.current_role == RWDRD_ROLE_DEVICE);
+	assert(ctx.pd.pmic_writes == 0u);
+	printf("[PASS] Wave-21 DRD ROLE_AUTO UCSI DFP/UFP/Cable+UFP, stale-scope unplug & anti-thrash recovery verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2646,6 +2762,7 @@ int main(int argc, char **argv)
 	test_wave14_50k_usb_host_class_strict_fuzz();
 	test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress();
 	test_wave20_drd_ucsi_cci_error_and_susphy_clear();
+	test_wave21_drd_role_auto_ucsi_and_unplug_recovery();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

@@ -66,4 +66,11 @@ typedef struct {
 QCOM_SM8750_PHY_RESULT QcomSm8750UsbPhyWake(const QCOM_SM8750_PHY_PLATFORM *platform,
                                             QCOM_SM8750_PHY_DIAG *diag);
 
+/**
+ * Return 1 when QcomSm8750UsbPhyWake() completed with both QMP SuperSpeed PCS
+ * and GCC PIPE clock locked (safe for opt-in USB 3.x SuperSpeed), or 0 when
+ * the caller must remain on USB 2.0 High-Speed fallback.
+ */
+int QcomSm8750UsbSsReady(const QCOM_SM8750_PHY_DIAG *diag);
+
 #endif /* QCOM_SM8750_PHY_H */
