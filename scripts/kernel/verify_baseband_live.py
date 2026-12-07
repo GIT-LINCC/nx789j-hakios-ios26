@@ -87,7 +87,26 @@ VALID_PROFILES = (
     "bulk-5g-upload",
     "qmap-fc-backpressure",
     "dark-wake-volte",
+    "boot-idle",
+    "quiesced-safe",
 )
+
+IPA_STATE_NAMES: dict[int, str] = {
+    0: "UNINIT",
+    1: "INIT_READY",
+    2: "HW_UP",
+    3: "HANDSHAKE_SENT",
+    4: "DATA_READY",
+    5: "QUIESCED",
+}
+
+TRANSIENT_COM7_ERROR_RE = re.compile(
+    r"(?:Access is denied|could not open port|PermissionError|resource busy|"
+    r"Timed out waiting for HOTR|com7_hot_.*_timeout|timeout|busy|EAGAIN|EBUSY)",
+    re.IGNORECASE,
+)
+
+MAX_COM7_RETRIES = 3
 
 VALID_SERIAL_PROFILES = (
     "any",
@@ -488,28 +507,60 @@ def evaluate_snapshot(
     core = ipa_parsed.get("core", {})
     irq = ipa_parsed.get("irq", {})
     girq = ipa_parsed.get("gsi_irq", {})
+    traffic = ipa_parsed.get("traffic", {})
     w7 = ipa_parsed.get("w7", {})
     w8 = ipa_parsed.get("w8", {})
     pdp1 = ipa_parsed.get("pdp1", {})
 
     if core:
-        if core["enabled"] != 1:
-            errors.append(f"ipa_not_enabled(en={core['enabled']})")
-        if core["state"] != 4:
-            errors.append(f"ipa_not_data_ready(st={core['state']})")
-        if core["smmu_ready"] != 1:
-            errors.append("ipa_smmu_not_ready")
-        if core["hw_ver"] not in (0x18, 0x505):
-            warnings.append(f"unexpected_ipa_hw_ver(0x{core['hw_ver']:x})")
+        core["state_name"] = IPA_STATE_NAMES.get(core["state"], f"UNKNOWN_{core['state']}")
+
+    hw_fault_clean = (
+        (not irq or irq["gsi_err_log"] == 0)
+        and (not girq or girq["storm"] == 0)
+    )
+    is_clean_disabled = bool(core) and core["enabled"] == 0 and core["state"] in (0, 1) and hw_fault_clean
+    is_clean_quiesced = bool(core) and core["enabled"] == 1 and core["state"] == 5 and hw_fault_clean
+    is_clean_booting = bool(core) and core["enabled"] == 1 and core["state"] in (1, 2, 3) and hw_fault_clean
+
     if irq and irq["gsi_err_log"] != 0:
         errors.append(f"ipa_gsi_err_log_nonzero(0x{irq['gsi_err_log']:x})")
     if girq:
         if girq["storm"] != 0:
             errors.append("gsi_irq_storm_guard_tripped")
-        if girq["attached"] != 1:
-            errors.append("gsi_irq_detached")
         if girq["pdp1_gaps_gt60ms"] > 0:
             warnings.append(f"volte_pdp1_rx_gaps_gt60ms={girq['pdp1_gaps_gt60ms']}")
+
+    if core:
+        st_name = core["state_name"]
+        if is_clean_disabled:
+            if expect_profile != "boot-idle":
+                errors.append(f"ipa_disabled_boot_idle(en={core['enabled']},st={core['state']}:{st_name},hw_clean=1)")
+            elif traffic and (traffic.get("tx_drops", 0) != 0 or traffic.get("rx_drops", 0) != 0):
+                errors.append("profile_boot_idle_nonzero_drops")
+        elif is_clean_quiesced:
+            if expect_profile != "quiesced-safe":
+                errors.append(f"ipa_quiesced_mpss_inactive(st={core['state']}:{st_name},hw_clean=1)")
+        elif is_clean_booting:
+            errors.append(f"ipa_handshake_pending(st={core['state']}:{st_name},hw_clean=1)")
+            if core["state"] >= 2 and core["smmu_ready"] != 1:
+                errors.append("ipa_smmu_not_ready")
+        else:
+            if core["enabled"] != 1:
+                errors.append(f"ipa_not_enabled(en={core['enabled']})")
+            if core["state"] != 4:
+                errors.append(f"ipa_not_data_ready(st={core['state']}:{st_name})")
+            if core["smmu_ready"] != 1:
+                errors.append("ipa_smmu_not_ready")
+            if girq and girq["attached"] != 1:
+                errors.append("gsi_irq_detached")
+        if core["hw_ver"] not in (0, 0x18, 0x505):
+            warnings.append(f"unexpected_ipa_hw_ver(0x{core['hw_ver']:x})")
+        elif core["hw_ver"] == 0 and not is_clean_disabled:
+            warnings.append("unexpected_ipa_hw_ver(0x0)")
+    elif girq and girq["attached"] != 1:
+        errors.append("gsi_irq_detached")
+
     if w7:
         if w7["pdp1_wake_lat_max_ms"] > 500:
             errors.append(f"dark_volte_wake_latency_too_high({w7['pdp1_wake_lat_max_ms']}ms)")
@@ -526,7 +577,13 @@ def evaluate_snapshot(
             errors.append(f"invalid_dsds_policy({dsds['policy']})")
         if dsds["sim_present_mask"] & dsds["sim_absent_mask"]:
             errors.append("corrupt_dsds_sim_masks_overlap")
-        if dsds["policy"] == 1 and dsds["sim_present_mask"] == 1 and dsds["sim_absent_mask"] == 2:
+        if (
+            not is_clean_disabled
+            and not is_clean_quiesced
+            and dsds["policy"] == 1
+            and dsds["sim_present_mask"] == 1
+            and dsds["sim_absent_mask"] == 2
+        ):
             if dsds["applied_mask"] != 1 and dsds["call_defer_cnt"] == 0:
                 errors.append(f"single_sim_dsds_not_armed(tgt=0x{dsds['applied_mask']:x})")
 
@@ -562,15 +619,53 @@ def evaluate_snapshot(
             errors.append("profile_dark_voice_wake_not_observed")
         if w7.get("pdp1_wake_sig", 0) < 1 or w7.get("pdp1_wake_lat_max_ms", 9999) > 100:
             errors.append("profile_dark_pdp1_sig_wake_failed")
+    elif expect_profile == "boot-idle":
+        if not is_clean_disabled:
+            errors.append(
+                f"profile_boot_idle_expected_ipa_disabled(en={core.get('enabled')},st={core.get('state')}:{core.get('state_name', 'UNKNOWN')})"
+            )
+    elif expect_profile == "quiesced-safe":
+        if not is_clean_quiesced:
+            errors.append(
+                f"profile_quiesced_safe_expected_st5(en={core.get('enabled')},st={core.get('state')}:{core.get('state_name', 'UNKNOWN')})"
+            )
+
+    zero_pii_ok = not any(e.startswith("pii_leak") for e in errors)
+    if not errors:
+        if is_clean_disabled:
+            diagnostic_tier = "INACTIVE_BB_IPA_DISABLED"
+            remediation_hint = "IPA v5.5 cleanly disabled in boot-idle state (bb_ipa=0, 0 HW errors)"
+        elif is_clean_quiesced:
+            diagnostic_tier = "INACTIVE_MPSS_QUIESCED"
+            remediation_hint = "IPA v5.5 cleanly quiesced (st=5:QUIESCED, 0 HW errors, 0 SMMU/GSI faults)"
+        else:
+            diagnostic_tier = "ACTIVE_HEALTHY"
+            remediation_hint = "IPA v5.5 DATA_READY + DSDS/QMI healthy"
+    elif zero_pii_ok and is_clean_disabled and all(e.startswith("ipa_disabled_boot_idle") for e in errors):
+        diagnostic_tier = "INACTIVE_BB_IPA_DISABLED"
+        remediation_hint = "IPA v5.5 disabled (bb_ipa=0 default); enable bb_ipa=1 or verify with --expect-profile boot-idle"
+    elif zero_pii_ok and is_clean_quiesced and all(e.startswith("ipa_quiesced_mpss_inactive") for e in errors):
+        diagnostic_tier = "INACTIVE_MPSS_QUIESCED"
+        remediation_hint = "IPA v5.5 cleanly quiesced (st=5:QUIESCED, 0 HW errors) while MPSS is inactive/post-SSR; check hw.nx789j_mpss_m1"
+    elif zero_pii_ok and is_clean_booting and all(e.startswith("ipa_handshake_pending") for e in errors):
+        diagnostic_tier = "BOOTING_HANDSHAKE_PENDING"
+        remediation_hint = (
+            f"IPA v5.5 awaiting MPSS QMI handshake (st={core['state']}:{core['state_name']}, 0 HW errors); re-poll after MPSS READY"
+        )
+    else:
+        diagnostic_tier = "HARDWARE_OR_SAFETY_FAULT"
+        remediation_hint = f"Inspect blocking errors: {', '.join(errors[:3])}"
 
     status = "PASS" if not errors else "FAIL"
     out: dict[str, Any] = {
         "schema": VERIFY_SCHEMA,
         "status": status,
         "profile": expect_profile,
+        "diagnostic_tier": diagnostic_tier,
+        "remediation_hint": remediation_hint,
         "readonly": True,
         "lun5_touched": False,
-        "zero_pii_ok": not any(e.startswith("pii_leak") for e in errors),
+        "zero_pii_ok": zero_pii_ok,
         "errors": errors,
         "warnings": warnings,
         "bb": bb_parsed,
@@ -1807,7 +1902,9 @@ ul{{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:12px 2
     <span class="pill">LUN5 TOUCHED: {_esc(payload.get("lun5_touched", False))}</span>
     <span class="pill">ZERO-PII: {_esc(payload.get("zero_pii_ok", True))}</span>
     <span class="pill">SAMPLES: {_esc(payload.get("sample_count", payload.get("total", 1)))}</span>
+    {f'<span class="pill">TIER: {_esc(payload.get("diagnostic_tier"))}</span>' if payload.get("diagnostic_tier") else ""}
   </div>
+  {f'<div class="card" style="margin-bottom:16px"><h3>Diagnostic Guidance</h3><div class="s">{_esc(payload.get("remediation_hint"))}</div></div>' if payload.get("remediation_hint") else ""}
   <div class="grid">
     <div class="card">
       <h3>IPA v5.5 Data Plane</h3>
@@ -1856,6 +1953,10 @@ def render_report_md(payload: dict[str, Any]) -> str:
         f"- **Profile**: `{profile}`",
         f"- **Safety**: `readonly={payload.get('readonly', True)}`, `lun5_touched={payload.get('lun5_touched', False)}`, `zero_pii_ok={payload.get('zero_pii_ok', True)}`",
     ]
+    if payload.get("diagnostic_tier"):
+        lines.append(
+            f"- **Diagnostic Tier**: `{payload.get('diagnostic_tier')}` — {payload.get('remediation_hint', '')}"
+        )
     if schema == SERIES_SCHEMA and "timeline" in payload:
         sm = payload.get("summary", {})
         lines.extend(
@@ -2028,6 +2129,34 @@ OFFLINE_FIXTURES: dict[str, dict[str, Any]] = {
         "profile": "any",
         "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)"),
         "ipa": _base_ipa(w8=""),
+    },
+    "v58-wave6-quiesced-safe": {
+        "expect_pass": True,
+        "profile": "quiesced-safe",
+        "bb": "ready=0 in_reset=0 bootstage=0 servers=0 clients=0 ctl_reqs=0 local_handled=0 dropped=0 qmux1_tx=0 qmux1_rx=0 qmux2_tx=0 qmux2_rx=0",
+        "qmi": _base_qmi("dsds(p=1,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0)"),
+        "ipa": (
+            "en=1 st=5 ver=0x18 qmap=v5 smmu=0(cb=28,pg=0) uc=0 smp2p=0 "
+            "qmi(reg=0,req=0,rsp=0,done=0,ind=0,fltr=0) flt(0/0) cmd(0/0) "
+            "irq(g=0,i=0,err=0x0) tx(0/0B,d=0) rx(0/0B,d=0) ctrl(0/0) "
+            "pdp(v4=0x0,v6=0x0,mtu=1500/1428/1500/1500) pdp1(tx=0/0B,rx=0/0B) dad=0 "
+            "gsi_irq(h=0,a=0,s=0,sp=0,un=0,rec=0) rx_mb=0 pdp1_gap(max=0,g60=0) "
+            "w6(db=0,mc=0/0,csk=0,ew=0) w7(b=0/0/0,fc=0/0/0,wm=0,p1w=0/0/0) w8(ub=0/0/0,vi=0)"
+        ),
+    },
+    "boot-idle-ipa-disabled": {
+        "expect_pass": True,
+        "profile": "boot-idle",
+        "bb": "ready=0 in_reset=0 bootstage=0 servers=0 clients=0 ctl_reqs=0 local_handled=0 dropped=0 qmux1_tx=0 qmux1_rx=0 qmux2_tx=0 qmux2_rx=0",
+        "qmi": _base_qmi("dsds(p=1,sim=0x0/0x0,srv=255/255,tgt=0x0,t=0,d=0,em=0)"),
+        "ipa": (
+            "en=0 st=0 ver=0x0 qmap=v5 smmu=0(cb=0,pg=0) uc=0 smp2p=0 "
+            "qmi(reg=0,req=0,rsp=0,done=0,ind=0,fltr=0) flt(0/0) cmd(0/0) "
+            "irq(g=0,i=0,err=0x0) tx(0/0B,d=0) rx(0/0B,d=0) ctrl(0/0) "
+            "pdp(v4=0x0,v6=0x0,mtu=1500/1428/1500/1500) pdp1(tx=0/0B,rx=0/0B) dad=0 "
+            "gsi_irq(h=0,a=0,s=0,sp=0,un=0,rec=0) rx_mb=0 pdp1_gap(max=0,g60=0) "
+            "w6(db=0,mc=0/0,csk=0,ew=0) w7(b=0/0/0,fc=0/0/0,wm=0,p1w=0/0/0) w8(ub=0/0/0,vi=0)"
+        ),
     },
 }
 
@@ -2680,6 +2809,44 @@ def _default_com7_runner(
     return (last_rc if last_rc != 0 else 1), "\n".join(ordered_lines), "; ".join(err_parts)
 
 
+def is_transient_com7_error(rc: int, stderr: str) -> bool:
+    """Return True only for transient COM7 serial-busy/timeout errors eligible for bounded retry."""
+    if rc == 124:
+        return True
+    if rc == 127:
+        return False
+    return bool(TRANSIENT_COM7_ERROR_RE.search(stderr or ""))
+
+
+def _validate_com7_retries(retries: int) -> int:
+    if retries < 0 or retries > MAX_COM7_RETRIES:
+        raise ValueError(f"com7_retries_out_of_range(0..{MAX_COM7_RETRIES}, got={retries})")
+    return retries
+
+
+def _run_with_transient_retries(
+    fn: Callable[[str, str, str], tuple[int, str, str]],
+    port: str,
+    hot_py: str,
+    cmd_str: str,
+    retries: int,
+    sleeper: Callable[[float], None],
+) -> tuple[int, str, str, int]:
+    max_r = _validate_com7_retries(retries)
+    attempts = 0
+    rc, stdout, stderr = 1, "", ""
+    for attempt in range(1, max_r + 2):
+        attempts = attempt
+        rc, stdout, stderr = fn(port, hot_py, cmd_str)
+        if rc == 0:
+            break
+        if attempt <= max_r and is_transient_com7_error(rc, stderr):
+            sleeper(min(1.0, 0.2 * attempt))
+            continue
+        break
+    return rc, stdout, stderr, attempts
+
+
 def run_com7_readonly(
     port: str,
     hot_py: str,
@@ -2690,11 +2857,16 @@ def run_com7_readonly(
     runner: Callable[[str, str, str], tuple[int, str, str]] | None = None,
     timeout_s: int = 30,
     ipa_only: bool = False,
+    retries: int = 0,
+    sleeper: Callable[[float], None] = time.sleep,
 ) -> int:
     assert_valid_com7_port(port)
     assert_readonly_command(READONLY_SYSCTL_CMD)
+    max_r = _validate_com7_retries(retries)
     fn = runner if runner is not None else (lambda p, h, c: _default_com7_runner(p, h, c, timeout_s=timeout_s))
-    rc, stdout, stderr = fn(port, hot_py, READONLY_SYSCTL_CMD)
+    rc, stdout, stderr, attempts = _run_with_transient_retries(
+        fn, port, hot_py, READONLY_SYSCTL_CMD, max_r, sleeper
+    )
     if rc != 0:
         err_snip = sanitize_serial_text(stderr).strip()[:400]
         pii_errs = check_zero_pii(err_snip)
@@ -2702,9 +2874,13 @@ def run_com7_readonly(
             "schema": VERIFY_SCHEMA,
             "mode": "com7-readonly",
             "status": "FAIL",
+            "diagnostic_tier": "COM7_TRANSPORT_ERROR",
+            "remediation_hint": "Verify USB-C hotd COM7 link is free and retry with --com7-retries 2",
             "readonly": True,
             "lun5_touched": False,
             "zero_pii_ok": len(pii_errs) == 0,
+            "com7_attempts": attempts,
+            "com7_retried": attempts > 1,
             "errors": [f"com7_readonly_cmd_failed(rc={rc})"] + pii_errs,
             "warnings": [],
             "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
@@ -2716,8 +2892,10 @@ def run_com7_readonly(
     pol = parse_policy_sysctls(stdout)
     res = evaluate_snapshot(qmi, ipa, bb, expect_profile=profile, ipa_only=ipa_only, policy_sysctls=pol)
     res["mode"] = "com7-readonly"
+    res["com7_attempts"] = attempts
+    res["com7_retried"] = attempts > 1
     write_optional_reports(res, html_path, md_path)
-    print(json.dumps(res, indent=2, sort_keys=True) if as_json else f"VERDICT={res['status']} errors={res['errors']}")
+    print(json.dumps(res, indent=2, sort_keys=True) if as_json else f"VERDICT={res['status']} tier={res['diagnostic_tier']} errors={res['errors']}")
     return 0 if res["status"] == "PASS" else 2
 
 
@@ -2734,8 +2912,10 @@ def collect_com7_series(
     runner: Callable[[str, str, str], tuple[int, str, str]] | None = None,
     sleeper: Callable[[float], None] = time.sleep,
     timeout_s: int = 30,
+    retries: int = 0,
 ) -> int:
     assert_valid_com7_port(port)
+    max_r = _validate_com7_retries(retries)
     if count < 2 or count > 60:
         raise ValueError(f"com7_series_count_out_of_range(2..60, got={count})")
     if interval_ms < 100 or interval_ms > 60000:
@@ -2743,9 +2923,13 @@ def collect_com7_series(
 
     fn = runner if runner is not None else (lambda p, h, c: _default_com7_runner(p, h, c, timeout_s=timeout_s))
     samples: list[dict[str, Any]] = []
+    total_attempts = 0
     for idx in range(count):
         assert_readonly_command(READONLY_SYSCTL_CMD)
-        rc, stdout, stderr = fn(port, hot_py, READONLY_SYSCTL_CMD)
+        rc, stdout, stderr, attempts = _run_with_transient_retries(
+            fn, port, hot_py, READONLY_SYSCTL_CMD, max_r, sleeper
+        )
+        total_attempts += attempts
         if rc != 0:
             err_snip = sanitize_serial_text(stderr).strip()[:400]
             pii_errs = check_zero_pii(err_snip)
@@ -2753,10 +2937,13 @@ def collect_com7_series(
                 "schema": SERIES_SCHEMA,
                 "mode": "com7-series-readonly",
                 "status": "FAIL",
+                "diagnostic_tier": "COM7_TRANSPORT_ERROR",
                 "readonly": True,
                 "lun5_touched": False,
                 "zero_pii_ok": len(pii_errs) == 0,
                 "sample_count": len(samples),
+                "com7_attempts": total_attempts,
+                "com7_retried": total_attempts > (idx + 1),
                 "errors": [f"com7_series_capture_failed(sample={idx},rc={rc})"] + pii_errs,
                 "warnings": [],
                 "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
@@ -2771,6 +2958,8 @@ def collect_com7_series(
 
     res = evaluate_series(samples, expect_profile=profile, ipa_only=ipa_only, interval_ms=interval_ms)
     res["mode"] = "com7-series-readonly"
+    res["com7_attempts"] = total_attempts
+    res["com7_retried"] = total_attempts > count
     write_optional_reports(res, html_path, md_path)
     if as_json:
         print(json.dumps(res, indent=2, sort_keys=True))
@@ -2808,6 +2997,7 @@ def main() -> int:
     ap.add_argument("--bb-stats-file", type=Path)
     ap.add_argument("--com7", type=str, help="Read-only COM7 port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, help="Capture N readonly time-series samples over --com7 (2..60)")
+    ap.add_argument("--com7-retries", type=int, default=0, help="Bounded retries (0..3) on transient COM7 busy/timeout errors")
     ap.add_argument("--interval-ms", type=int, default=500, help="Interval between time-series samples in ms (default 500)")
     ap.add_argument("--hot-py", type=str, default=DEFAULT_HOT_PY, help="Path to scripts/host/hot.py")
     ap.add_argument("--timeout", type=int, default=30, help="Per-query COM7 timeout in seconds (default 30)")
@@ -2817,6 +3007,9 @@ def main() -> int:
     ap.add_argument("--report-md", type=Path, help="Write concise pure-LF Markdown summary report")
     ap.add_argument("--json", action="store_true", help="Emit machine-parseable JSON verdict")
     args = ap.parse_args()
+
+    if args.com7_retries < 0 or args.com7_retries > MAX_COM7_RETRIES:
+        ap.error(f"--com7-retries must be within 0..{MAX_COM7_RETRIES}")
 
     if args.offline_fixture:
         return run_offline_fixtures(args.offline_fixture, args.json, args.report_html, args.report_md)
@@ -2863,6 +3056,7 @@ def main() -> int:
             args.report_html,
             args.report_md,
             timeout_s=args.timeout,
+            retries=args.com7_retries,
         )
 
     if args.com7:
@@ -2875,6 +3069,7 @@ def main() -> int:
             args.report_md,
             timeout_s=args.timeout,
             ipa_only=args.ipa_only,
+            retries=args.com7_retries,
         )
 
     if args.series is not None or args.series_stdin:

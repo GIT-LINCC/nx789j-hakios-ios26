@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave12`）
+> 最后核验与更新：2026-12-07（`v58-wave13`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -43,6 +43,9 @@
 - **Wave 12（`v58-wave12`）真实 `scripts/host/hot.py` 三级只读适配 + COM6 长数字时间戳零 PII 误报校准**：
   - **真实 `hot.py` 原始字节与 PATH 适配（`scripts/kernel/verify_baseband_live.py`）**：默认自动定位 `scripts/host/hot.py` 并新增 `--timeout` / 端口注入白名单校验（`assert_valid_com7_port`）；实现三级严格只读采集链——Tier 1 直调原生 `hot.py sysctl <key>` 原始字节流解码（剥离 `status=0:`、尾 `\x00` 与 ANSI CSI/OSC，原生解包 `SYSCTL_INT` 4B/8B 小端二进制整数并零写参数），Tier 2 自动回退 `hot.py run /var/jb/usr/bin/sh -c "export PATH=...; sysctl ..."`（剥离 `[exit=N]`），Tier 3 在缺 `/var/jb/usr/bin/sh` 时直调 `/usr/sbin/sysctl`。
   - **真机 COM6 长数字时间戳零 PII 误报校准与 31 组离线回归**：精准排除真实 COM6 19 位纳秒 epoch 时间戳、`UINT64_MAX`、小数秒、日期戳及显式内核时间/字节键（`mach_time=`/`uptime_ns=`/`ts=`/`bytes=`）的假阳性，同时保持对裸/带键 IMEI、IMSI、18–20 位 `89...` ICCID 及 USIM AID 十六进制的 100% 无条件 fail-closed 拦截；离线夹具扩至 **31 组**（含 `serial-real-com6-timestamps` 与 `serial-fail-bare-unlabeled-pii`），并在 `test_ipa_v55_host.py` 补齐 Tier 1/2/3 `mock_hot.py` 子进程协议闭环与 16 项 PII 正/负矩阵回归。
+- **Wave 13（`v58-wave13`）`--com7-retries` 瞬态串口重试 + 非活跃态分级诊断（`st=5:QUIESCED` / `bb_ipa=0`）+ 100,000 步全特性耦合 IPA Fuzz**：
+  - **真机非活跃态分级提示与重试（`scripts/kernel/verify_baseband_live.py`）**：呼应 `#1113` `v58-wave6` 真机 `hot.py` 洁净解析反馈，新增 `--com7-retries 0..3` 对齐 `fleet_dashboard.py` Wave 25 瞬态串口忙/超时重试（对非瞬态错如 `hot_py_not_found` 零重试）；在 `evaluate_snapshot()` 为 IPA `st=0..5` 标注状态名并输出结构化 `diagnostic_tier` + `remediation_hint`（`ACTIVE_HEALTHY` / `INACTIVE_MPSS_QUIESCED` / `INACTIVE_BB_IPA_DISABLED` / `BOOTING_HANDSHAKE_PENDING` / `HARDWARE_OR_SAFETY_FAULT`），默认 `any` 保持 fail-closed 拦截同时新增 `quiesced-safe` / `boot-idle` 显式校验档与 2 组实机模型夹具（离线夹具升至 **33/33**）。
+  - **Suite U 升级至 100,000 步全特性耦合 IPA Fuzz（`scripts/kernel/test_ipa_v55_host.py`）**：联合压测 8 轮中途 MPSS SSR（显式校验中途 `HAKIOS_IPA_STATE_HW_UP` 与终态 `HAKIOS_IPA_STATE_QUIESCED` 及零内存/DMA 泄漏）、暗屏 VoLTE `pdp_ip1` SIP 唤醒脉冲、8x UL 合批、64 槽低水位 RX 缓存、QMAP 流控 15s 看门狗与动态开关翻转；叠加上游 Suite V 50,000 步 C++17 DSDS Fuzz，基带双轨确定性 ASan+LSan+UBSan 压测总计达 **150,000 步**。
 
 ---
 

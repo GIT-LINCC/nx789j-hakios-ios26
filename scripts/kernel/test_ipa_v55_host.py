@@ -3581,7 +3581,7 @@ test_v58_wave10_serial_e2e_and_fuzz(void)
 	assert(hakios_ipa_poll() == 1u);
 	e->emit_serial_logs = false;
 
-	/* 2. 25,000-step deterministic ASan+LSan+UBSan IPA v5.5 Wave 6-8 state-machine fuzz + 4x SSR */
+	/* 2. 100,000-step deterministic ASan+LSan+UBSan IPA v5.5 Wave 6-13 state-machine fuzz + 8x SSR + dark VoLTE wake */
 	const uint8_t *ptrs[8];
 	size_t lens[8];
 	for (uint32_t i = 0u; i < 8u; i++) {
@@ -3599,14 +3599,16 @@ test_v58_wave10_serial_e2e_and_fuzz(void)
 	uint32_t rng = 0x58A10F01u;
 	uint32_t ssr_cycles = 0u;
 	uint32_t fuzz_tx_ok = 0u;
-	for (uint32_t step = 0u; step < 25000u; step++) {
+	uint32_t dark_wakes_inj = 0u;
+	for (uint32_t step = 0u; step < 100000u; step++) {
 		rng = rng * 1664525u + 1013904223u;
 		uint32_t op = (rng >> 24) % 16u;
 		e->now_ms_val += (uint64_t)((rng >> 16) & 7u) + 1ULL;
 
-		if (step > 0u && (step % 5000u) == 0u) {
+		if (step > 0u && (step % 12000u) == 0u) {
 			/* Mid-flight MPSS SSR cycle under live traffic */
 			assert(hakios_ipa_quiesce(false) == 0);
+			assert(g_ipa.state == HAKIOS_IPA_STATE_HW_UP);
 			assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
 			assert(hakios_ipa_ssr_post_shutdown() == 0);
 			hakios_ipa_ssr_before_powerup();
@@ -3638,6 +3640,19 @@ test_v58_wave10_serial_e2e_and_fuzz(void)
 		} else if (op == 12u) {
 			__atomic_store_n(&g_ipa.tx_ul_batch_en, (rng >> 10) & 1u, __ATOMIC_RELEASE);
 			__atomic_store_n(&g_ipa.gsi_irq_coalesce_en, (rng >> 11) & 1u, __ATOMIC_RELEASE);
+		} else if (op == 13u && ((rng >> 12) & 7u) == 0u) {
+			/* Dark-screen VoLTE SIP pdp_ip1 wake pulse (>500ms silence -> hard IRQ -> immediate poll) */
+			(void)hakios_ipa_poll();
+			e->now_ms_val += 600ULL;
+			if (hakios_ipa_gsi_irq_arm()) {
+				if (emu_try_inject_modem_rx(e, qsip, qsipl)) {
+					e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
+					dark_wakes_inj++;
+				}
+				(void)hakios_ipa_gsi_irq_disarm();
+			}
+			e->now_ms_val += 3ULL;
+			(void)hakios_ipa_poll();
 		} else {
 			(void)hakios_ipa_poll();
 		}
@@ -3650,17 +3665,18 @@ test_v58_wave10_serial_e2e_and_fuzz(void)
 	for (uint32_t d = 0u; d < 8u; d++) {
 		(void)hakios_ipa_poll();
 	}
-	assert(ssr_cycles == 4u && fuzz_tx_ok > 1000u);
-	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u);
+	assert(ssr_cycles == 8u && fuzz_tx_ok > 40000u && dark_wakes_inj > 100u);
+	assert(g_ipa.gsi_irq_storm == 0u && g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u);
 
 	hakios_ipa_set_rx_cb(NULL, NULL);
 	hakios_ipa_set_tx_wake_cb(NULL, NULL);
 	hakios_ipa_set_rx_irq_wake_cb(NULL, NULL);
 	assert(hakios_ipa_quiesce(true) == 0);
+	assert(g_ipa.state == HAKIOS_IPA_STATE_QUIESCED);
 	assert(g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u && g_ipa.rx_mbuf_cache_cnt == 0u);
 	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees && e->smmu_lock_depth == 0);
-	printf("  [PASS] Suite U: v58-wave10 real C->Py COM6 serial log E2E + 25,000-step ASan/UBSan IPA fuzz (%u SSR, tx_ok=%u, allocs==frees==%u)\n",
-	    ssr_cycles, fuzz_tx_ok, e->dma_allocs);
+	printf("  [PASS] Suite U: v58-wave10..13 real C->Py COM6 serial E2E + 100,000-step ASan/UBSan IPA fuzz (%u SSR, tx_ok=%u, dark_wakes=%u, allocs==frees==%u)\n",
+	    ssr_cycles, fuzz_tx_ok, dark_wakes_inj, e->dma_allocs);
 }
 
 int
@@ -4301,14 +4317,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-12 verify_baseband_live.py fixtures, hot.py protocol, PII calibration, E2E & reports...")
+    print("[3c/5] Running Wave 8-13 verify_baseband_live.py fixtures, hot.py retries, degraded tiers, PII & E2E...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (9 single + 6 series + 10 serial + 6 diff = 31/31)
+    # 1. Offline fixtures (11 single + 6 series + 10 serial + 6 diff = 33/33)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4317,9 +4333,9 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 31 and fx_obj["matched"] == 31
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 33 and fx_obj["matched"] == 33
     assert (
-        fx_obj["single_total"] == 9
+        fx_obj["single_total"] == 11
         and fx_obj["series_total"] == 6
         and fx_obj["serial_total"] == 10
         and fx_obj["diff_total"] == 6
@@ -4819,6 +4835,99 @@ def run_verify_live_e2e_tests(
         ):
             assert len(vmod.check_zero_pii(leak)) > 0, f"missed real PII leak: {leak!r}"
 
+        # 5e. Wave 13 graded inactive/quiesced diagnostics & --com7-retries transient retry E2E
+        q_fx = vmod.OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
+        # Under strict default 'any', st=5 (QUIESCED) MUST still FAIL fail-closed with crisp INACTIVE_MPSS_QUIESCED tier
+        q_any = vmod.evaluate_snapshot(q_fx["qmi"], q_fx["ipa"], q_fx["bb"], expect_profile="any")
+        assert q_any["status"] == "FAIL" and q_any["diagnostic_tier"] == "INACTIVE_MPSS_QUIESCED"
+        assert q_any["ipa"]["core"]["state_name"] == "QUIESCED"
+        assert q_any["errors"] == ["ipa_quiesced_mpss_inactive(st=5:QUIESCED,hw_clean=1)"]
+        # Under explicit 'quiesced-safe', clean st=5 PASSES with warnings=[]
+        q_ok = vmod.evaluate_snapshot(q_fx["qmi"], q_fx["ipa"], q_fx["bb"], expect_profile="quiesced-safe")
+        assert q_ok["status"] == "PASS" and q_ok["warnings"] == [] and q_ok["diagnostic_tier"] == "INACTIVE_MPSS_QUIESCED"
+        # Corrupted st=5 with HW error MUST FAIL even under 'quiesced-safe'
+        q_bad = vmod.evaluate_snapshot(
+            q_fx["qmi"],
+            q_fx["ipa"].replace("err=0x0", "err=0xdead"),
+            q_fx["bb"],
+            expect_profile="quiesced-safe",
+        )
+        assert q_bad["status"] == "FAIL" and q_bad["diagnostic_tier"] == "HARDWARE_OR_SAFETY_FAULT"
+
+        # bb_ipa=0 boot-idle: strict 'any' -> FAIL INACTIVE_BB_IPA_DISABLED; explicit 'boot-idle' -> PASS
+        b_fx = vmod.OFFLINE_FIXTURES["boot-idle-ipa-disabled"]
+        b_any = vmod.evaluate_snapshot(b_fx["qmi"], b_fx["ipa"], b_fx["bb"], expect_profile="any")
+        assert b_any["status"] == "FAIL" and b_any["diagnostic_tier"] == "INACTIVE_BB_IPA_DISABLED"
+        assert b_any["ipa"]["core"]["state_name"] == "UNINIT"
+        b_ok = vmod.evaluate_snapshot(b_fx["qmi"], b_fx["ipa"], b_fx["bb"], expect_profile="boot-idle")
+        assert b_ok["status"] == "PASS" and b_ok["warnings"] == []
+
+        # Subprocess flaky COM7 busy mock: fails first 2 calls with Access is denied, succeeds on 3rd attempt
+        flaky_cnt = td_p / "flaky_cnt.txt"
+        flaky_cnt.write_text("0", encoding="utf-8")
+        mock_hot_flaky = td_p / "mock_hot_flaky.py"
+        mock_hot_flaky.write_text(
+            "import json, pathlib, sys\n"
+            f"IPA_ONE = {json.dumps(live_ipa_sample)}\n"
+            f"QMI_ONE = {json.dumps(mock_qmi)}\n"
+            f"CNT = pathlib.Path({json.dumps(str(flaky_cnt))})\n"
+            "args = sys.argv[1:]\n"
+            "key = args[3]\n"
+            "n = int(CNT.read_text())\n"
+            "if n < 2:\n"
+            "    CNT.write_text(str(n + 1))\n"
+            "    sys.stderr.write('PermissionError(13, Access is denied: COM7 busy)\\n')\n"
+            "    raise SystemExit(1)\n"
+            "out = sys.stdout.buffer\n"
+            "if key == 'hw.nx789j_ipa_stats':\n"
+            "    out.write(b'status=0: ' + IPA_ONE.encode('utf-8') + b'\\x00\\n')\n"
+            "elif key == 'hw.nx789j_bb_qmi_stats':\n"
+            "    out.write(b'status=0: ' + QMI_ONE.encode('utf-8') + b'\\x00\\n')\n"
+            "elif key == 'hw.nx789j_bb_stats':\n"
+            "    out.write(b'status=0: ready=1 in_reset=0 bootstage=2\\x00\\n')\n"
+            "else:\n"
+            "    out.write(b'status=0: \\x01\\x00\\x00\\x00\\n')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        flaky_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7_MOCK",
+                "--hot-py", str(mock_hot_flaky),
+                "--com7-retries", "2",
+                "--expect-profile", "bulk-5g-upload",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert flaky_ok.returncode == 0, f"--com7-retries 2 recovery failed: {flaky_ok.stdout}\n{flaky_ok.stderr}"
+        flaky_obj = json.loads(flaky_ok.stdout)
+        assert flaky_obj["status"] == "PASS" and flaky_obj["com7_attempts"] == 3 and flaky_obj["com7_retried"] is True
+
+        # Out-of-range --com7-retries 9 MUST be rejected
+        bad_ret = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7", "COM7_MOCK", "--com7-retries", "9", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert bad_ret.returncode != 0
+
+        # Non-transient error (hot_py_not_found rc=127) MUST NOT retry even with retries=3
+        miss_calls = 0
+
+        def miss_runner(_p: str, _h: str, _c: str) -> tuple[int, str, str]:
+            nonlocal miss_calls
+            miss_calls += 1
+            return 127, "", "hot_py_not_found(/nonexistent/hot.py)"
+
+        miss_rc = vmod.run_com7_readonly(
+            "COM7_MOCK", "/nonexistent/hot.py", "any", True,
+            runner=miss_runner, retries=3, sleeper=lambda _s: None,
+        )
+        assert miss_rc == 2 and miss_calls == 1
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -4830,9 +4939,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 31/31 offline fixtures [9 single + 6 series + 10 serial + 6 diff], "
-        "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 raw-bytes+PATH mock PASS, "
-        "PII calibration 8/8 benign+8/8 leak PASS, readonly guard 6/6+5/5 port rejected, offline HTML/MD SVG+XSS PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 33/33 offline fixtures [11 single + 6 series + 10 serial + 6 diff], "
+        "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, "
+        "graded inactive/quiesced tiers PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
 
