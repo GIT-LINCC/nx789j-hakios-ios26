@@ -604,23 +604,32 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert forbidden not in raw.decode("utf-8").lower(), f"Forbidden token in {vscript}"
     py_compile.compile(str(vscript), doraise=True)
 
-    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity (incl. Wave 10 diff-all & --compare)
-    hp = subprocess.run([sys.executable, str(vscript), "--help"], capture_output=True, text=True, check=True)
-    htxt = hp.stdout + "\n" + hp.stderr
-    for tok in ("--offline-fixture", "series-all", "serial-all", "diff-all", "--compare", "--com7", "--com7-series", "--interval-ms", "--hot-py", "--timeout", "--serial-log"):
+    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity (incl. Wave 10 diff-all & Wave 11 bundle-all/retries)
+    env80 = dict(os.environ)
+    env80["COLUMNS"] = "80"
+    hp = subprocess.run([sys.executable, str(vscript), "--help"], capture_output=True, text=True, check=True, env=env80)
+    htxt = re.sub(r"-\s*\r?\n\s*", "-", hp.stdout + "\n" + hp.stderr)
+    for tok in (
+        "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all",
+        "--compare", "--verify-bundle", "--export-bundle", "--require-pass",
+        "--com7", "--com7-series", "--com7-retries", "--com7-retry-delay-ms",
+        "--interval-ms", "--hot-py", "--timeout", "--serial-log",
+    ):
         assert tok in htxt, f"Missing fleet_dashboard discovery token {tok!r} in --help"
     assert re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M), "Missing standalone --json in --help"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), "Unexpected --port flag in --help"
 
-    # 2. All 4 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
+    # 2. All 5 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
     expected_modes = [
         ("all", "nx789j.cam_video_arkit.verify.v1", 9),
         ("series-all", "nx789j.cam_video_arkit.series.v1", 5),
         ("serial-all", "nx789j.cam_video_arkit.serial.v1", 6),
         ("diff-all", "nx789j.cam_video_arkit.diff.v1", 9),
+        ("bundle-all", "nx789j.cam_video_arkit.bundle_verify.v1", 8),
     ]
     total_asserts = 0
-    with tempfile.TemporaryDirectory(prefix="v58_w10_rep_") as td:
+    total_negs = 0
+    with tempfile.TemporaryDirectory(prefix="v58_w11_rep_") as td:
         tdp = Path(td)
         for mode, schema, n_neg in expected_modes:
             hp_out = tdp / f"{mode}.html"
@@ -643,6 +652,7 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
             ng = doc.get("negative_guards") or {}
             assert len(ng) == n_neg and all(v == "CAUGHT" for v in ng.values()), f"Negative guards mismatch in {mode}: {ng}"
             total_asserts += int(doc["checks_passed"])
+            total_negs += len(ng)
 
             hbytes = hp_out.read_bytes()
             mbytes = mp_out.read_bytes()
@@ -784,9 +794,163 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in xss_html
     assert "&lt;img src=x onerror=&quot;alert(2)&quot;&gt;" in xss_html
 
+    # 5. Wave 11: CLI --export-bundle / --verify-bundle (7 checks + GNU sha256sum -c + tamper traps rc=2)
+    with tempfile.TemporaryDirectory(prefix="v58_w11_bundle_") as td_b:
+        tdp = Path(td_b)
+        b_ok = tdp / "b_ok"
+        p_exp = subprocess.run(
+            [
+                sys.executable, str(vscript),
+                "--offline-fixture", "all",
+                "--export-bundle", str(b_ok),
+                "--wave-name", "v58-w11-test",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(p_exp.stdout)["verdict"] == "PASS"
+        p_ver = subprocess.run(
+            [
+                sys.executable, str(vscript),
+                "--verify-bundle", str(b_ok),
+                "--require-pass", "--json",
+                "--report-html", str(tdp / "bv.html"),
+                "--report-md", str(tdp / "bv.md"),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        bv = json.loads(p_ver.stdout)
+        assert bv["schema"] == "nx789j.cam_video_arkit.bundle_verify.v1"
+        assert bv["verdict"] == "PASS" and bv["overall_pass"] is True
+        assert bv["checks_passed"] == 7 and bv["checks_failed"] == 0
+        sha_bin = shutil.which("sha256sum")
+        if sha_bin:
+            sc = subprocess.run([sha_bin, "-c", "SHA256SUMS.txt"], cwd=str(b_ok), capture_output=True, text=True)
+            assert sc.returncode == 0, f"sha256sum -c failed: {sc.stdout}\n{sc.stderr}"
+
+        # Mutually exclusive flags -> rc=2
+        p_mut = subprocess.run(
+            [sys.executable, str(vscript), "--verify-bundle", str(b_ok), "--export-bundle", str(tdp / "b_mut"), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_mut.returncode == 2 and json.loads(p_mut.stdout)["verdict"] == "FAIL"
+
+        # Tamper 1 byte -> --verify-bundle exits rc=2
+        vp_ok = b_ok / "cam_video_arkit_verdict.json"
+        orig_bytes = vp_ok.read_bytes()
+        vp_ok.write_bytes(orig_bytes[:-1] + b" \n")
+        p_t1 = subprocess.run(
+            [sys.executable, str(vscript), "--verify-bundle", str(b_ok), "--require-pass", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_t1.returncode == 2 and json.loads(p_t1.stdout)["verdict"] == "FAIL"
+        vp_ok.write_bytes(orig_bytes)
+
+        # Wild untracked file -> rc=2
+        (b_ok / "stray.tmp").write_text("x\n", encoding="utf-8")
+        p_t2 = subprocess.run(
+            [sys.executable, str(vscript), "--verify-bundle", str(b_ok), "--require-pass", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_t2.returncode == 2 and json.loads(p_t2.stdout)["verdict"] == "FAIL"
+        (b_ok / "stray.tmp").unlink()
+
+    # 6. Wave 11: CLI --com7-retries 0..3 flaky transient recovery + 0-retry on real contract FAIL + bounds rc=2
+    with tempfile.TemporaryDirectory(prefix="v58_w11_retry_") as td_r:
+        tdp = Path(td_r)
+        state_file = tdp / "flaky_state.txt"
+        flaky_hot = tdp / "flaky_hot.py"
+        flaky_hot.write_text(
+            "import pathlib, sys\n"
+            "sf = pathlib.Path(" + repr(str(state_file)) + ")\n"
+            "args = sys.argv[1:]\n"
+            "sub = args[2]\n"
+            "if sub == 'sysctl':\n"
+            "    n = int(sf.read_text()) if sf.exists() else 0\n"
+            "    sf.write_text(str(n + 1))\n"
+            "    if n == 0:\n"
+            "        sys.stderr.write('SerialException: Access is denied on COM7\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    if n == 1:\n"
+            "        sys.stderr.write('HOTR CRC timeout reading response\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    sys.stdout.buffer.write(b'status=0: live_frames=300 live_err=0 pd_err=0 s3a_sf=0x0\\x00\\n')\n"
+            "elif sub == 'pull':\n"
+            "    remote, local = args[3], pathlib.Path(args[4])\n"
+            "    if 'volatile.stamp' in remote:\n"
+            "        local.write_bytes(b'v58-w10-arkit-overcost-v1\\n')\n"
+            "    else:\n"
+            "        local.write_text(" + repr(e2e_lines["4k60-hlg"] + "\n") + ", encoding='utf-8')\n"
+            "else:\n"
+            "    raise SystemExit(9)\n",
+            encoding="utf-8",
+        )
+        # retries=0 fails on busy COM7 (0 retries used)
+        p_r0 = subprocess.run(
+            [sys.executable, str(vscript), "--com7", "COM7", "--hot-py", str(flaky_hot),
+             "--profile", "4k60-hlg", "--com7-retries", "0", "--com7-retry-delay-ms", "1", "--json"],
+            capture_output=True, text=True,
+        )
+        r0_doc = json.loads(p_r0.stdout)
+        assert r0_doc["com7_retries_used"] == 0
+
+        # retries=2 recovers on 3rd sysctl attempt -> PASS with com7_retries_used=2
+        state_file.unlink(missing_ok=True)
+        p_r2 = subprocess.run(
+            [sys.executable, str(vscript), "--com7", "COM7", "--hot-py", str(flaky_hot),
+             "--profile", "4k60-hlg", "--com7-retries", "2", "--com7-retry-delay-ms", "1", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        r2_doc = json.loads(p_r2.stdout)
+        assert r2_doc["verdict"] == "PASS" and r2_doc["com7_retries_used"] == 2
+
+        # Real contract FAIL (overcost -11872) must perform 0 retries even with --com7-retries 3
+        fail_hot = tdp / "fail_contract_hot.py"
+        calls_file = tdp / "calls.txt"
+        fail_hot.write_text(
+            "import pathlib, sys\n"
+            "cf = pathlib.Path(" + repr(str(calls_file)) + ")\n"
+            "cf.write_text(str((int(cf.read_text()) if cf.exists() else 0) + 1))\n"
+            "args = sys.argv[1:]\n"
+            "sub = args[2]\n"
+            "if sub == 'sysctl':\n"
+            "    sys.stdout.write('status=0: live_frames=300 live_err=0 pd_err=0 s3a_sf=0x0\\n')\n"
+            "elif sub == 'pull':\n"
+            "    remote, local = args[3], pathlib.Path(args[4])\n"
+            "    if 'volatile.stamp' in remote:\n"
+            "        local.write_text('v58-w10-arkit-overcost-v1\\n', encoding='utf-8')\n"
+            "    else:\n"
+            "        local.write_text(" + repr(e2e_lines["arkit-measure"] + "\novercost error Code=-11872\n") + ", encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        p_rf = subprocess.run(
+            [sys.executable, str(vscript), "--com7", "COM7", "--hot-py", str(fail_hot),
+             "--profile", "arkit-measure", "--com7-retries", "3", "--com7-retry-delay-ms", "1", "--json"],
+            capture_output=True, text=True,
+        )
+        rf_doc = json.loads(p_rf.stdout)
+        assert p_rf.returncode == 1 and rf_doc["verdict"] == "FAIL"
+        assert rf_doc["com7_retries_used"] == 0 and int(calls_file.read_text()) == 3
+
+        # Out-of-range --com7-retries 5 / -1 -> rc=2 structured JSON
+        for bad_r in ("5", "-1"):
+            p_bad = subprocess.run(
+                [sys.executable, str(vscript), "--offline-fixture", "all", "--com7-retries", bad_r, "--json"],
+                capture_output=True, text=True,
+            )
+            assert p_bad.returncode == 2 and json.loads(p_bad.stdout)["readonly"] is True
+
+        # Missing hot.py -> rc=2 structured JSON (0 retries)
+        p_miss = subprocess.run(
+            [sys.executable, str(vscript), "--com7", "COM7", "--hot-py", str(tdp / "no_such_hot.py"),
+             "--com7-retries", "3", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_miss.returncode == 2 and json.loads(p_miss.stdout)["verdict"] == "FAIL"
+
     print(
-        f"[PASS] Gate 2C: Wave 10 verify_cam_video_arkit_live.py 4-mode offline ({total_asserts} asserts, 29/29 neg CAUGHT), "
-        f"--compare rc=0/2, 6/6 C->Py E2E, Mock COM7 RO whitelist, zero-CDN SVG & XSS escape PASS"
+        f"[PASS] Gate 2C: Wave 11 verify_cam_video_arkit_live.py 5-mode offline ({total_asserts} asserts, {total_negs}/{total_negs} neg CAUGHT), "
+        f"--compare rc=0/2, 7-check signed bundle & tamper traps rc=2, --com7-retries flaky/0-retry-fail, 6/6 C->Py E2E, zero-CDN SVG & XSS PASS"
     )
 
 

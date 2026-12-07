@@ -7,8 +7,10 @@ Auto-discovered by scripts/cam_eval/fleet_dashboard.py for:
   - --offline-fixture series-all (nx789j.cam_video_arkit.series.v1)
   - --offline-fixture serial-all (nx789j.cam_video_arkit.serial.v1)
   - --offline-fixture diff-all   (nx789j.cam_video_arkit.diff.v1)
+  - --offline-fixture bundle-all (nx789j.cam_video_arkit.bundle_verify.v1)
   - --compare BASE_JSON CAND_JSON [--json] (exit 0 clean/improved, exit 2 on regression)
-  - --com7 PORT [--com7-series N --interval-ms MS] [--hot-py PATH] [--timeout SEC] --json
+  - --com7 PORT [--com7-retries 0..3] [--com7-series N --interval-ms MS] [--hot-py PATH] [--timeout SEC] --json
+  - --export-bundle DIR [--wave-name NAME] / --verify-bundle DIR [--require-pass] --json
   - --serial-log FILE [--json]
   - --report-html PATH / --report-md PATH (zero-CDN inline SVG, html.escape XSS-safe, pure LF)
 """
@@ -16,6 +18,7 @@ Auto-discovered by scripts/cam_eval/fleet_dashboard.py for:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import pathlib
@@ -30,6 +33,24 @@ VERIFY_SCHEMA = "nx789j.cam_video_arkit.verify.v1"
 SERIES_SCHEMA = "nx789j.cam_video_arkit.series.v1"
 SERIAL_SCHEMA = "nx789j.cam_video_arkit.serial.v1"
 DIFF_SCHEMA = "nx789j.cam_video_arkit.diff.v1"
+BUNDLE_SCHEMA = "nx789j.cam_video_arkit.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.cam_video_arkit.bundle_verify.v1"
+
+COM7_RETRIES_MAX = 3
+COM7_RETRY_DELAY_MS_MAX = 5000
+TRANSIENT_COM7_RE = re.compile(
+    r"busy|access is denied|permissionerror|serialexception|resource temporarily unavailable|"
+    r"timed?\s*out|hotr|crc|short read|device not configured|broken pipe|cannot open|"
+    r"could not open port|port is already open|in use|i/o error|eagain|ebusy",
+    re.I,
+)
+BUNDLE_CORE_FILES = (
+    "cam_video_arkit_verdict.json",
+    "cam_video_arkit_report.md",
+    "cam_video_arkit_report.html",
+    "bundle_manifest.json",
+    "SHA256SUMS.txt",
+)
 
 EXPECTED_VOLATILE_STAMP = "v58-w10-arkit-overcost-v1"
 ARKIT_REQUIRED_FORMATS = ("1920x1440-Binned", "1080p60-Binned", "720p60-Binned")
@@ -813,6 +834,11 @@ def render_report_html(payload: Dict[str, Any]) -> str:
     fail_html = f"<h2>Failures / Blocking Reasons</h2><ul>{fail_items}</ul>" if fail_items else ""
     imp_items = "".join(f"<li><code>{esc(imp)}</code></li>" for imp in (payload.get("improvements") or []))
     imp_html = f"<h2>Improvements</h2><ul>{imp_items}</ul>" if imp_items else ""
+    extra_meta = ""
+    if "com7_retries_used" in payload:
+        extra_meta += f" | COM7 Retries: <code>{esc(payload.get('com7_retries_used'))}</code>"
+    if payload.get("bundle_dir"):
+        extra_meta += f" | Bundle: <code>{esc(payload.get('bundle_dir'))}</code>"
     doc = (
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         f"<title>{esc(payload.get('schema', 'cam_video_arkit'))}</title>"
@@ -822,7 +848,7 @@ def render_report_html(payload: Dict[str, Any]) -> str:
         f"<h1>NX789J Camera Video / ARKit / Magnifier Report "
         f"<span style='background:{badge_bg};color:{badge_fg};padding:2px 10px;border-radius:6px'>{esc(verdict)}</span></h1>\n"
         f"<p>Schema: <code>{esc(payload.get('schema'))}</code> | Mode: <code>{esc(payload.get('mode'))}</code> | "
-        f"Readonly: <code>{esc(payload.get('readonly'))}</code> | Checks: <code>{esc(payload.get('checks_passed'))} PASS / {esc(payload.get('checks_failed'))} FAIL</code></p>\n"
+        f"Readonly: <code>{esc(payload.get('readonly'))}</code> | Checks: <code>{esc(payload.get('checks_passed'))} PASS / {esc(payload.get('checks_failed'))} FAIL</code>{extra_meta}</p>\n"
         f"{svg}\n{fail_html}\n{imp_html}\n"
         "<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>\n"
         + "\n".join(rows)
@@ -838,10 +864,16 @@ def render_report_md(payload: Dict[str, Any]) -> str:
         f"- **Schema**: `{payload.get('schema')}`",
         f"- **Mode**: `{payload.get('mode')}` | **Readonly**: `{payload.get('readonly')}`",
         f"- **Checks**: `{payload.get('checks_passed')} PASS / {payload.get('checks_failed')} FAIL`",
+    ]
+    if "com7_retries_used" in payload:
+        lines.append(f"- **COM7 Retries Used**: `{payload.get('com7_retries_used')}`")
+    if payload.get("bundle_dir"):
+        lines.append(f"- **Bundle Dir**: `{payload.get('bundle_dir')}`")
+    lines.extend([
         "",
         "| Check | Status | Detail |",
         "| --- | --- | --- |",
-    ]
+    ])
     for c in payload.get("checks") or []:
         st = "PASS" if c.get("ok") else "FAIL"
         det = str(c.get("detail", "")).replace("|", "\\|")
@@ -1298,41 +1330,131 @@ def run_offline_diff_all() -> Dict[str, Any]:
     }
 
 
-def _run_readonly_com7_cmd(port: str, hot_py: pathlib.Path, cmd: str, timeout_s: int) -> str:
-    """Execute one strictly whitelisted readonly query via real hot.py (sysctl / pull / ps)."""
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _validate_com7_retry_args(retries: int, retry_delay_ms: int) -> Tuple[int, int]:
+    r = int(retries)
+    d = int(retry_delay_ms)
+    if r < 0 or r > COM7_RETRIES_MAX:
+        raise RuntimeError(f"com7-retries out of range (0..{COM7_RETRIES_MAX}): {r}")
+    if d < 0 or d > COM7_RETRY_DELAY_MS_MAX:
+        raise RuntimeError(f"com7-retry-delay-ms out of range (0..{COM7_RETRY_DELAY_MS_MAX}): {d}")
+    return r, d
+
+
+def _is_transient_com7_error(rc: int, out: str, err: str, timed_out: bool) -> bool:
+    if timed_out:
+        return True
+    combined = f"{out}\n{err}"
+    if TRANSIENT_COM7_RE.search(combined):
+        return True
+    if rc != 0 and not combined.strip():
+        return True
+    return False
+
+
+def _run_readonly_com7_cmd(
+    port: str,
+    hot_py: pathlib.Path,
+    cmd: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 120,
+    retry_counter: Optional[List[int]] = None,
+) -> str:
+    """Execute one strictly whitelisted readonly query via real hot.py (sysctl / pull / ps) with bounded transient retry."""
     assert_valid_port(port)
     assert_readonly_command(cmd)
-    if cmd == "sysctl -n hw.nx789j_cam_stats":
-        proc = subprocess.run(
-            [sys.executable, str(hot_py), "--port", port, "sysctl", "hw.nx789j_cam_stats"],
-            capture_output=True,
-            timeout=timeout_s,
-        )
-        out = proc.stdout.replace(b"\x00", b"").decode("utf-8", errors="replace")
-        out = re.sub(r"^status=\d+:\s*", "", out.strip())
-        return out
-    if cmd == "pgrep -x cameracaptured":
-        proc = subprocess.run(
-            [sys.executable, str(hot_py), "--port", port, "ps"],
-            capture_output=True,
-            timeout=timeout_s,
-        )
-        out = proc.stdout.replace(b"\x00", b"").decode("utf-8", errors="replace")
-        return "\n".join(ln for ln in out.splitlines() if "cameracaptured" in ln)
-    remote = "/private/var/tmp/redwood_cam_volatile.stamp" if cmd.startswith("cat ") else "/tmp/cameracaptured.log"
-    with tempfile.TemporaryDirectory(prefix="cam_w9_pull_") as td:
-        local = pathlib.Path(td) / "pulled.txt"
-        subprocess.run(
-            [sys.executable, str(hot_py), "--port", port, "pull", remote, str(local)],
-            capture_output=True,
-            timeout=timeout_s,
-        )
-        if not local.is_file():
+    max_r, delay_ms = _validate_com7_retry_args(retries, retry_delay_ms)
+    if not hot_py.is_file():
+        raise RuntimeError(f"hot.py not found: {hot_py}")
+
+    last_out = ""
+    for attempt in range(1, max_r + 2):
+        timed_out = False
+        rc = 0
+        out = ""
+        err = ""
+        if cmd == "sysctl -n hw.nx789j_cam_stats":
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(hot_py), "--port", port, "sysctl", "hw.nx789j_cam_stats"],
+                    capture_output=True,
+                    timeout=timeout_s,
+                )
+                rc = proc.returncode
+                out = proc.stdout.replace(b"\x00", b"").decode("utf-8", errors="replace")
+                err = proc.stderr.replace(b"\x00", b"").decode("utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
+                err = f"com7_timeout(>{timeout_s}s) on {port}"
+            out_clean = re.sub(r"^status=\d+:\s*", "", out.strip())
+            last_out = out_clean
+            if attempt <= max_r and _is_transient_com7_error(rc, out, err, timed_out):
+                if retry_counter is not None:
+                    retry_counter[0] += 1
+                if delay_ms > 0:
+                    time.sleep(min(0.6, (delay_ms * attempt) / 1000.0))
+                continue
+            return out_clean
+
+        if cmd == "pgrep -x cameracaptured":
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(hot_py), "--port", port, "ps"],
+                    capture_output=True,
+                    timeout=timeout_s,
+                )
+                rc = proc.returncode
+                out = proc.stdout.replace(b"\x00", b"").decode("utf-8", errors="replace")
+                err = proc.stderr.replace(b"\x00", b"").decode("utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
+                err = f"com7_timeout(>{timeout_s}s) on {port}"
+            matched = "\n".join(ln for ln in out.splitlines() if "cameracaptured" in ln)
+            last_out = matched
+            if attempt <= max_r and _is_transient_com7_error(rc, out, err, timed_out):
+                if retry_counter is not None:
+                    retry_counter[0] += 1
+                if delay_ms > 0:
+                    time.sleep(min(0.6, (delay_ms * attempt) / 1000.0))
+                continue
+            return matched
+
+        remote = "/private/var/tmp/redwood_cam_volatile.stamp" if cmd.startswith("cat ") else "/tmp/cameracaptured.log"
+        with tempfile.TemporaryDirectory(prefix="cam_w9_pull_") as td:
+            local = pathlib.Path(td) / "pulled.txt"
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(hot_py), "--port", port, "pull", remote, str(local)],
+                    capture_output=True,
+                    timeout=timeout_s,
+                )
+                rc = proc.returncode
+                out = proc.stdout.replace(b"\x00", b"").decode("utf-8", errors="replace")
+                err = proc.stderr.replace(b"\x00", b"").decode("utf-8", errors="replace")
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
+                err = f"com7_timeout(>{timeout_s}s) on {port}"
+            if rc == 0 and local.is_file():
+                text = local.read_bytes().replace(b"\x00", b"").decode("utf-8", errors="replace")
+                if cmd.startswith("tail -n 400 "):
+                    return "\n".join(text.splitlines()[-400:])
+                return text
+            last_out = ""
+            if attempt <= max_r and _is_transient_com7_error(rc, out, err, timed_out):
+                if retry_counter is not None:
+                    retry_counter[0] += 1
+                if delay_ms > 0:
+                    time.sleep(min(0.6, (delay_ms * attempt) / 1000.0))
+                continue
             return ""
-        text = local.read_bytes().replace(b"\x00", b"").decode("utf-8", errors="replace")
-        if cmd.startswith("tail -n 400 "):
-            return "\n".join(text.splitlines()[-400:])
-        return text
+    return last_out
 
 
 def collect_com7_snapshot(
@@ -1340,8 +1462,11 @@ def collect_com7_snapshot(
     hot_py: pathlib.Path,
     timeout_s: int,
     runner: Optional[Callable[[str, pathlib.Path, str, int], str]] = None,
+    retries: int = 0,
+    retry_delay_ms: int = 120,
+    retry_counter: Optional[List[int]] = None,
 ) -> str:
-    fn = runner or _run_readonly_com7_cmd
+    max_r, delay_ms = _validate_com7_retry_args(retries, retry_delay_ms)
     chunks: List[str] = []
     for cmd in (
         "cat /private/var/tmp/redwood_cam_volatile.stamp",
@@ -1349,12 +1474,479 @@ def collect_com7_snapshot(
         "tail -n 400 /tmp/cameracaptured.log",
     ):
         assert_readonly_command(cmd)
-        out = fn(port, hot_py, cmd, timeout_s)
+        if runner is not None:
+            out = runner(port, hot_py, cmd, timeout_s)
+        else:
+            out = _run_readonly_com7_cmd(
+                port,
+                hot_py,
+                cmd,
+                timeout_s,
+                retries=max_r,
+                retry_delay_ms=delay_ms,
+                retry_counter=retry_counter,
+            )
         if cmd.startswith("cat ") and out.strip():
             chunks.append(f"volatile_stamp={out.strip().splitlines()[0]}")
         else:
             chunks.append(out)
     return "\n".join(chunks)
+
+
+def _safe_bundle_member(bundle_dir: pathlib.Path, rel: str) -> Tuple[Optional[pathlib.Path], Optional[str]]:
+    """Validate that `rel` is a safe relative path strictly inside `bundle_dir` (no traversal/symlinks)."""
+    if not rel or rel.startswith("/") or rel.startswith("\\") or "\\" in rel or ":" in rel:
+        return None, f"UNSAFE_PATH:{rel}"
+    parts = pathlib.PurePosixPath(rel).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None, f"PATH_TRAVERSAL:{rel}"
+    root_res = bundle_dir.resolve()
+    cand = bundle_dir.joinpath(*parts)
+    if cand.is_symlink():
+        return None, f"SYMLINK_REJECTED:{rel}"
+    try:
+        cand_res = cand.resolve()
+        cand_res.relative_to(root_res)
+    except Exception:
+        return None, f"ESCAPE_BUNDLE_ROOT:{rel}"
+    return cand, None
+
+
+def export_bundle(
+    payload: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    wave_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export self-contained tamper-evident pure-LF signed bundle (`nx789j.cam_video_arkit.bundle.v1`)."""
+    bundle_dir = pathlib.Path(bundle_dir)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    verdict_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+    md_bytes = render_report_md(payload).replace("\r\n", "\n").encode("utf-8")
+    html_bytes = render_report_html(payload).replace("\r\n", "\n").encode("utf-8")
+
+    (bundle_dir / "cam_video_arkit_verdict.json").write_bytes(verdict_bytes)
+    (bundle_dir / "cam_video_arkit_report.md").write_bytes(md_bytes)
+    (bundle_dir / "cam_video_arkit_report.html").write_bytes(html_bytes)
+
+    artifacts: List[Dict[str, Any]] = []
+    for rel in ("cam_video_arkit_report.html", "cam_video_arkit_report.md", "cam_video_arkit_verdict.json"):
+        raw = (bundle_dir / rel).read_bytes()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    overall_ok = (
+        bool(payload.get("overall_pass"))
+        if "overall_pass" in payload
+        else (str(payload.get("verdict") or "").upper() == "PASS")
+    )
+    lun5_touched = bool(payload.get("lun5_touched", False))
+    zero_pii_ok = bool(payload.get("zero_pii_ok", True))
+    safety_breaches = list(payload.get("safety_breaches") or [])
+    safety_ok = (not lun5_touched) and zero_pii_ok and (len(safety_breaches) == 0)
+
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "source_schema": str(payload.get("schema") or VERIFY_SCHEMA),
+        "wave_name": wave_name or "v58-wave11",
+        "verdict": "PASS" if overall_ok else "FAIL",
+        "overall_pass": overall_ok,
+        "safety_invariants_ok": safety_ok,
+        "lun5_touched": lun5_touched,
+        "zero_pii_ok": zero_pii_ok,
+        "checks_passed": int(payload.get("checks_passed") or 0),
+        "checks_failed": int(payload.get("checks_failed") or 0),
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_bytes = "".join(f"{h}  {p}\n" for p, h in sum_entries).encode("utf-8")
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(sums_bytes)
+    return manifest
+
+
+def verify_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check anti-tamper/SHA256/pure-LF/zero-CDN/PII verifier (`nx789j.cam_video_arkit.bundle_verify.v1`)."""
+    bundle_dir = pathlib.Path(bundle_dir)
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    # 1. Directory, core files & manifest structure
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in BUNDLE_CORE_FILES if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                    and len(man["artifacts"]) >= 3
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. SHA256SUMS.txt + manifest bijection + path-traversal & symlink safety
+    sums_errs: List[str] = []
+    man_errs: List[str] = []
+    listed: Dict[str, str] = {}
+    sp = bundle_dir / "SHA256SUMS.txt"
+    if bundle_dir.is_dir() and sp.is_file() and not sp.is_symlink():
+        lines = [ln for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            sums_errs.append("EMPTY_SHA256SUMS")
+        for ln in lines:
+            parts = ln.split("  ", 1)
+            if len(parts) != 2:
+                sums_errs.append(f"MALFORMED:{ln[:40]}")
+                continue
+            exp_h, rel = parts[0].strip().lower(), parts[1].strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", exp_h):
+                sums_errs.append(f"BAD_HEX:{rel}")
+                continue
+            fp, perr = _safe_bundle_member(bundle_dir, rel)
+            if perr or fp is None:
+                sums_errs.append(perr or f"UNSAFE:{rel}")
+                continue
+            if rel in listed:
+                sums_errs.append(f"DUPLICATE:{rel}")
+                continue
+            listed[rel] = exp_h
+            if not fp.is_file():
+                sums_errs.append(f"MISSING:{rel}")
+            elif _sha256_bytes(fp.read_bytes()) != exp_h:
+                sums_errs.append(f"SHA256_MISMATCH:{rel}")
+        if "bundle_manifest.json" not in listed:
+            sums_errs.append("MANIFEST_NOT_IN_SHA256SUMS")
+    else:
+        sums_errs.append("MISSING_SHA256SUMS")
+
+    if man_ok and bundle_dir.is_dir():
+        seen_art = set()
+        for art in man.get("artifacts", []):
+            if not isinstance(art, dict):
+                man_errs.append("BAD_ARTIFACT_ENTRY")
+                continue
+            rel = str(art.get("path") or "")
+            fp, perr = _safe_bundle_member(bundle_dir, rel)
+            if perr or fp is None:
+                man_errs.append(perr or f"UNSAFE_ART:{rel}")
+                continue
+            seen_art.add(rel)
+            if not fp.is_file():
+                man_errs.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or "").lower():
+                man_errs.append(f"MISMATCH:{rel}")
+            if rel not in listed or listed[rel] != str(art.get("sha256") or "").lower():
+                man_errs.append(f"UNLISTED_IN_SUMS:{rel}")
+        if int(man.get("artifact_count") or -1) != len(seen_art) + 1:
+            man_errs.append(f"ARTIFACT_COUNT_MISMATCH:{man.get('artifact_count')}!={len(seen_art) + 1}")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        len(sums_errs) == 0 and len(man_errs) == 0,
+        f"sums_errs={sums_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    # 3. Zero untracked / stray files
+    untracked: List[str] = []
+    if bundle_dir.is_dir() and sp.is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_symlink():
+                untracked.append(f"SYMLINK:{fp.name}")
+                continue
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    _chk(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and sp.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: List[str] = []
+    text_exts = {".json", ".md", ".html", ".txt", ".csv"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. Zero external URLs / CDN / <script> in all HTML artifacts
+    html_issues: List[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            ht = fp.read_text(encoding="utf-8", errors="replace")
+            low = ht.lower()
+            if not ht.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk(
+        "html_zero_external_urls_and_scripts",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. All JSON artifacts valid, readonly=true, canonical schema & zero PII
+    json_issues: List[str] = []
+    json_checked = 0
+    verdict_obj: Dict[str, Any] = {}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.json")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            json_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict) or obj.get("readonly") is not True:
+                    json_issues.append(f"{rel}:not_readonly")
+                if rel == "cam_video_arkit_verdict.json":
+                    verdict_obj = obj if isinstance(obj, dict) else {}
+                    if not str(verdict_obj.get("schema") or "").startswith("nx789j.cam_video_arkit."):
+                        json_issues.append(f"{rel}:bad_schema({verdict_obj.get('schema')})")
+            except Exception as exc:
+                json_issues.append(f"{rel}:parse_err({exc})")
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                if PII_RE.search(fp.read_text(encoding="utf-8", errors="replace")):
+                    json_issues.append(f"{fp.relative_to(bundle_dir).as_posix()}:pii_detected")
+    _chk(
+        "verdict_json_valid_readonly_zero_pii",
+        json_checked >= 2 and bool(verdict_obj) and len(json_issues) == 0,
+        f"checked={json_checked} issues={json_issues[:5]}",
+    )
+
+    # 7. Safety invariants & optional --require-pass gate
+    man_pass = bool(man.get("overall_pass")) if man_ok else False
+    v_pass = str(verdict_obj.get("verdict") or "").upper() == "PASS" if verdict_obj else False
+    lun5_ok = (not bool(man.get("lun5_touched", False))) and (not bool(verdict_obj.get("lun5_touched", False)))
+    pii_ok = bool(man.get("zero_pii_ok", True)) and bool(verdict_obj.get("zero_pii_ok", True))
+    saf_ok = bool(man.get("safety_invariants_ok", False)) and lun5_ok and pii_ok if man_ok else False
+    gate_ok = saf_ok and ((man_pass and v_pass) if require_pass else True) if (man_ok and verdict_obj) else False
+    _chk(
+        "bundle_verdict_and_safety_gate",
+        gate_ok,
+        f"safety_ok={saf_ok} man_pass={man_pass} verdict_pass={v_pass} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "overall_pass": failed == 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "failures": failures,
+        "warnings": [],
+        "lun5_touched": not lun5_ok,
+        "zero_pii_ok": pii_ok,
+    }
+
+
+def _resign_bundle_for_test(bundle_dir: pathlib.Path) -> None:
+    """Recompute manifest sizes/hashes and SHA256SUMS.txt (used by negative tamper self-tests)."""
+    mp = bundle_dir / "bundle_manifest.json"
+    man = json.loads(mp.read_text(encoding="utf-8"))
+    for art in man["artifacts"]:
+        raw = (bundle_dir / art["path"]).read_bytes()
+        art["bytes"] = len(raw)
+        art["sha256"] = _sha256_bytes(raw)
+    man_bytes = (json.dumps(man, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    mp.write_bytes(man_bytes)
+    entries = sorted(
+        [(a["path"], a["sha256"]) for a in man["artifacts"]] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    (bundle_dir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
+
+
+def run_offline_bundle_all() -> Dict[str, Any]:
+    """Self-contained offline signed-bundle anti-tamper CI suite (`--offline-fixture bundle-all`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    neg_guards: Dict[str, str] = {}
+    bundles_summary: Dict[str, Dict[str, Any]] = {}
+
+    with tempfile.TemporaryDirectory(prefix="cam_video_arkit_bundle_ci_") as td:
+        root = pathlib.Path(td)
+
+        # 5 positive bundle exports & 7-check audits (35 checks)
+        fail_snap = _offline_positive_snapshots()["arkit-measure"] + "\novercost error Error Domain=AVFoundationErrorDomain Code=-11872\n"
+        fail_verdict = verify_snapshot(fail_snap, profile="arkit-measure")
+        pos_cases = [
+            ("verify", run_offline_all(), True),
+            ("series", run_offline_series_all(), True),
+            ("serial", run_offline_serial_all(), True),
+            ("diff", run_offline_diff_all(), True),
+            ("fail_archived_ro", fail_verdict, False),
+        ]
+        for label, payload, req_pass in pos_cases:
+            bdir = root / f"pos_{label}"
+            export_bundle(payload, bdir, wave_name=f"v58-w11-{label}")
+            vr = verify_bundle(bdir, require_pass=req_pass)
+            bundles_summary[label] = {
+                "verdict": vr["verdict"],
+                "checks_passed": vr["checks_passed"],
+                "checks_failed": vr["checks_failed"],
+            }
+            for c in vr["checks"]:
+                checks.append({
+                    "name": f"bundle:{label}:{c['name']}",
+                    "ok": c["ok"],
+                    "detail": c["detail"],
+                })
+                if not c["ok"]:
+                    failures.append(f"bundle:{label}:{c['name']}:{c['detail']}")
+
+        # 8 independent negative tamper guards (all MUST fail audit -> CAUGHT)
+        def _prep(name: str, src_payload: Dict[str, Any]) -> pathlib.Path:
+            d = root / f"neg_{name}"
+            export_bundle(src_payload, d, wave_name=f"neg-{name}")
+            return d
+
+        base_ok = run_offline_all()
+
+        # 1. 1-byte flip in verdict JSON
+        d1 = _prep("1byte_json", base_ok)
+        vp1 = d1 / "cam_video_arkit_verdict.json"
+        b1 = bytearray(vp1.read_bytes())
+        b1[-2] = ord(" ") if b1[-2] != ord(" ") else ord("\t")
+        vp1.write_bytes(bytes(b1))
+        r1 = verify_bundle(d1, require_pass=True)
+
+        # 2. Untracked stray file
+        d2 = _prep("wild_file", base_ok)
+        (d2 / "rogue.txt").write_text("untracked\n", encoding="utf-8")
+        r2 = verify_bundle(d2, require_pass=True)
+
+        # 3. Re-signed CRLF injection in Markdown
+        d3 = _prep("crlf_resigned", base_ok)
+        mp3 = d3 / "cam_video_arkit_report.md"
+        mp3.write_bytes(mp3.read_bytes().replace(b"\n", b"\r\n", 1))
+        _resign_bundle_for_test(d3)
+        r3 = verify_bundle(d3, require_pass=True)
+
+        # 4. Re-signed HTML <script> + external CDN URL injection
+        d4 = _prep("html_script_cdn", base_ok)
+        hp4 = d4 / "cam_video_arkit_report.html"
+        hp4.write_bytes(
+            hp4.read_bytes().replace(
+                b"</body>",
+                b'<script src="https://cdn.example.invalid/x.js"></script></body>',
+            )
+        )
+        _resign_bundle_for_test(d4)
+        r4 = verify_bundle(d4, require_pass=True)
+
+        # 5. Path traversal entry in SHA256SUMS.txt
+        d5 = _prep("path_traversal", base_ok)
+        sp5 = d5 / "SHA256SUMS.txt"
+        sp5.write_bytes(sp5.read_bytes() + b"0" * 64 + b"  ../escape.txt\n")
+        r5 = verify_bundle(d5, require_pass=True)
+
+        # 6. Re-signed readonly=false tampering
+        d6 = _prep("readonly_false", base_ok)
+        vp6 = d6 / "cam_video_arkit_verdict.json"
+        o6 = json.loads(vp6.read_text(encoding="utf-8"))
+        o6["readonly"] = False
+        vp6.write_bytes((json.dumps(o6, indent=2) + "\n").encode("utf-8"))
+        _resign_bundle_for_test(d6)
+        r6 = verify_bundle(d6, require_pass=True)
+
+        # 7. FAIL bundle with --require-pass
+        d7 = root / "pos_fail_archived_ro"
+        r7 = verify_bundle(d7, require_pass=True)
+
+        # 8. Missing bundle directory
+        r8 = verify_bundle(root / "does_not_exist_bundle", require_pass=True)
+
+        neg_cases = [
+            ("tamper_1byte_verdict_json", r1),
+            ("tamper_untracked_wild_file", r2),
+            ("tamper_crlf_resigned", r3),
+            ("tamper_html_script_cdn_resigned", r4),
+            ("tamper_path_traversal_sums", r5),
+            ("tamper_readonly_false_resigned", r6),
+            ("tamper_fail_bundle_require_pass", r7),
+            ("tamper_missing_bundle_dir", r8),
+        ]
+        for nname, nr in neg_cases:
+            caught = (nr["verdict"] == "FAIL" and not nr["overall_pass"])
+            neg_guards[nname] = "CAUGHT" if caught else "MISSED"
+            checks.append({
+                "name": f"neg:{nname}",
+                "ok": caught,
+                "detail": f"failures={nr['failures'][:2]}",
+            })
+            if not caught:
+                failures.append(f"neg:{nname}:MISSED")
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "mode": "offline-bundle-all",
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "overall_pass": failed == 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "bundles": bundles_summary,
+        "negative_guards": neg_guards,
+        "failures": failures,
+        "warnings": [],
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+    }
 
 
 def _write_optional_reports(payload: Dict[str, Any], html_path: Optional[str], md_path: Optional[str]) -> None:
@@ -1375,8 +1967,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--offline-fixture",
-        choices=["all", "series-all", "serial-all", "diff-all"],
-        help="Offline CI suites: all | series-all | serial-all | diff-all",
+        choices=["all", "series-all", "serial-all", "diff-all", "bundle-all"],
+        help="Offline CI suites: all | series-all | serial-all | diff-all | bundle-all",
     )
     ap.add_argument(
         "--compare",
@@ -1384,12 +1976,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar=("BASE_JSON", "CAND_JSON"),
         help="Cross-wave readonly regression gate (exit 0 clean/improved, exit 2 on regression)",
     )
+    ap.add_argument("--verify-bundle", metavar="DIR", help="Readonly 7-check anti-tamper audit of a signed bundle (exit 2 on fail)")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require archived verdict PASS")
+    ap.add_argument("--export-bundle", metavar="DIR", help="Export self-contained pure-LF signed bundle with SHA256SUMS.txt")
+    ap.add_argument("--wave-name", default=None, help="Optional wave label recorded in bundle_manifest.json")
     ap.add_argument("--stdin", action="store_true", help="Read single snapshot log from stdin")
     ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample series from stdin")
     ap.add_argument("--series-file", help="Read multi-sample series from file")
     ap.add_argument("--serial-log", help="Readonly COM6/boot/camera serial log replay (or '-' for stdin)")
     ap.add_argument("--com7", help="Readonly live COM7 port (e.g. COM7)")
     ap.add_argument("--com7-series", type=int, default=0, help="Readonly multi-sample COM7 count (2..60)")
+    ap.add_argument("--com7-retries", type=int, default=0, help="Transient COM7 serial retry count (0..3)")
+    ap.add_argument("--com7-retry-delay-ms", type=int, default=120, help="Transient COM7 retry backoff base ms (0..5000)")
     ap.add_argument("--interval-ms", type=int, default=500, help="Interval between COM7 series samples (ms)")
     ap.add_argument("--hot-py", default="scripts/host/hot.py", help="Path to hot.py for readonly COM7 queries")
     ap.add_argument("--timeout", type=int, default=20, help="Per-query timeout in seconds")
@@ -1410,8 +2008,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        is_compare_mode = False
-        if args.offline_fixture == "all":
+        _validate_com7_retry_args(args.com7_retries, args.com7_retry_delay_ms)
+        if args.verify_bundle and args.export_bundle:
+            raise RuntimeError("--verify-bundle and --export-bundle are mutually exclusive")
+
+        strict_rc2_mode = False
+        if args.verify_bundle:
+            strict_rc2_mode = True
+            payload = verify_bundle(pathlib.Path(args.verify_bundle), require_pass=args.require_pass)
+        elif args.offline_fixture == "all":
             payload = run_offline_all()
         elif args.offline_fixture == "series-all":
             payload = run_offline_series_all()
@@ -1419,8 +2024,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             payload = run_offline_serial_all()
         elif args.offline_fixture == "diff-all":
             payload = run_offline_diff_all()
+        elif args.offline_fixture == "bundle-all":
+            strict_rc2_mode = True
+            payload = run_offline_bundle_all()
         elif args.compare:
-            is_compare_mode = True
+            strict_rc2_mode = True
             base_obj = json.loads(pathlib.Path(args.compare[0]).read_text(encoding="utf-8"))
             cand_obj = json.loads(pathlib.Path(args.compare[1]).read_text(encoding="utf-8"))
             if not isinstance(base_obj, dict) or not isinstance(cand_obj, dict):
@@ -1436,21 +2044,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             payload = verify_snapshot(sys.stdin.read(), profile=args.profile)
         elif args.com7:
             hot_py = pathlib.Path(args.hot_py)
+            retry_ctr = [0]
             if args.com7_series >= 2:
                 if args.com7_series > 60:
                     raise RuntimeError(f"com7-series out of range (2..60): {args.com7_series}")
                 samples = []
                 for i in range(args.com7_series):
-                    samples.append(collect_com7_snapshot(args.com7, hot_py, args.timeout))
+                    samples.append(
+                        collect_com7_snapshot(
+                            args.com7,
+                            hot_py,
+                            args.timeout,
+                            retries=args.com7_retries,
+                            retry_delay_ms=args.com7_retry_delay_ms,
+                            retry_counter=retry_ctr,
+                        )
+                    )
                     if i + 1 < args.com7_series:
                         time.sleep(max(0.05, args.interval_ms / 1000.0))
                 payload = verify_series(samples, profile=args.profile)
             else:
-                snap = collect_com7_snapshot(args.com7, hot_py, args.timeout)
+                snap = collect_com7_snapshot(
+                    args.com7,
+                    hot_py,
+                    args.timeout,
+                    retries=args.com7_retries,
+                    retry_delay_ms=args.com7_retry_delay_ms,
+                    retry_counter=retry_ctr,
+                )
                 payload = verify_snapshot(snap, profile=args.profile)
+            payload["com7_retries_used"] = retry_ctr[0]
         else:
             ap.print_help()
             return 2
+
+        if args.export_bundle:
+            export_bundle(payload, pathlib.Path(args.export_bundle), wave_name=args.wave_name)
 
         _write_optional_reports(payload, args.report_html, args.report_md)
         if args.json:
@@ -1460,7 +2089,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"{payload['schema']} verdict={payload['verdict']} "
                 f"passed={payload['checks_passed']} failed={payload['checks_failed']}"
             )
-        if is_compare_mode:
+        if strict_rc2_mode:
             return 0 if payload.get("overall_pass") and payload["verdict"] == "PASS" else 2
         return 0 if payload["verdict"] == "PASS" else 1
     except Exception as exc:
