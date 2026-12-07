@@ -95,14 +95,35 @@ FORBIDDEN_WRITE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"hw\.nx789j_(bt_ctl|bt_nvm|voice_mode|audio_dsp)\b", re.I),
 )
 
-# Zero-PII & hygiene patterns (reject subscriber IDs or forbidden tokens in telemetry)
+# Zero-PII & hygiene patterns (reject subscriber IDs, emails, bare 15/19-20 digit IDs, or unsanitized BLE ADV digits)
 PII_OR_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("forbidden_annibale", re.compile(r"\bannibale\b", re.I)),
     ("forbidden_ufs_write", re.compile(r"\bredwood_ufs_write\b", re.I)),
     ("pii_imsi", re.compile(r"\bimsi\s*[:=]\s*\d{14,16}\b", re.I)),
     ("pii_iccid", re.compile(r"\biccid\s*[:=]\s*\d{18,22}\b", re.I)),
     ("pii_imei", re.compile(r"\bimei\s*[:=]\s*\d{14,16}\b", re.I)),
+    ("pii_email", re.compile(r"\b[A-Za-z0-9._%+-]+@(?:icloud|me|mac|apple|gmail|qq|163)\.com\b", re.I)),
+    (
+        "pii_bt_adv_unsanitized_digits",
+        re.compile(r"bt:\s*s3\s+(?:rx\s+(?:LE\s+adv|Classic\s+inq)|Write_Local_Name)[^\n]*nm=\"[^\"]*\d{11,}[^\"]*\"", re.I),
+    ),
 )
+PII_RAW_DIGITS_RE = re.compile(r"(?<![0-9A-Fa-fxX])(?:\d{15}|\d{19,20})(?![0-9A-Fa-f])")
+PII_BENIGN_SENTINELS = frozenset({
+    "18446744073709551615",  # UINT64_MAX (e.g. XNU UMD_INIT APNSID sentinel)
+    "9223372036854775807",   # INT64_MAX
+})
+
+
+def scan_pii_and_forbidden(text: str) -> list[str]:
+    """Fail-closed zero-PII and hygiene scan aligned with fleet verifiers."""
+    hits: list[str] = []
+    for label, pat in PII_OR_FORBIDDEN_PATTERNS:
+        if pat.search(text):
+            hits.append(label)
+    if any(m.group(0) not in PII_BENIGN_SENTINELS for m in PII_RAW_DIGITS_RE.finditer(text)):
+        hits.append("pii_raw_15_or_19_digit_id")
+    return hits
 
 
 def assert_valid_serial_port(port: str) -> str:
@@ -603,10 +624,7 @@ def verify_snapshot(
 
     # 0. Zero-PII & forbidden token audit on raw telemetry
     joined_raw = "\n".join(f"{k}={v}" for k, v in sorted(bundle.items()))
-    pii_hits: list[str] = []
-    for label, pat in PII_OR_FORBIDDEN_PATTERNS:
-        if pat.search(joined_raw):
-            pii_hits.append(label)
+    pii_hits = scan_pii_and_forbidden(joined_raw)
     zero_pii_ok = len(pii_hits) == 0
     rec("zero_pii_hygiene", zero_pii_ok, "clean" if zero_pii_ok else f"matched={pii_hits}")
 
@@ -1889,10 +1907,7 @@ def verify_serial_log(
             else:
                 failures.append(f"{name}: {detail}")
 
-    pii_hits: list[str] = []
-    for label, pat in PII_OR_FORBIDDEN_PATTERNS:
-        if pat.search(log_text):
-            pii_hits.append(label)
+    pii_hits = scan_pii_and_forbidden(log_text)
     zero_pii_ok = len(pii_hits) == 0
     rec("serial_zero_pii_hygiene", zero_pii_ok, "clean" if zero_pii_ok else f"matched={pii_hits}")
 
@@ -2094,10 +2109,19 @@ def build_serial_fixtures() -> dict[str, tuple[str, str]]:
         "iris: close ok slot=1 wire=1 dom=0",
         "iris: close ok slot=2 wire=2 dom=1",
     ])
+    v58w11_w12_sanitized = clean_boot + "\n" + "\n".join([
+        "UMD_INIT: diskLoadUserSessions, APNSID:, set to 18446744073709551615",
+        'bt: s3 Write_Local_Name (0x0c13): nm_len=6 nm="iPhone"',
+        'bt: s3 rx LE adv 82:05:xx:xx:70:92 (ev=4,at=0,rssi=-105,u16=0x0000,mfg=0x0000,nm_len=15,nm="***************")',
+        'bt: s3 rx LE adv c0:cd:xx:xx:36:37 (ev=0,at=1,rssi=-102,u16=0x0000,mfg=0x3637,nm_len=9,nm="J********")',
+        'bt: s3 rx LE adv ff:ff:xx:xx:02:78 (ev=4,at=0,rssi=-100,u16=0x0000,mfg=0x0000,nm_len=10,nm="VOLME_GATE")',
+        'bt: s3 rx Classic inq(0x2f) 10:ee:xx:xx:bb:aa (cod=0x005a020c,rssi=-52,u16=0x0000,nm_len=14,nm="[redacted]")',
+    ])
     return {
         "serial-clean-boot": ("clean-boot", clean_boot),
         "serial-a2dp-hfp-active": ("a2dp-hfp-active", a2dp_hfp),
         "serial-iris-video": ("iris-video", iris_vid),
+        "serial-v58w11-w12-ble-sanitized": ("clean-boot", v58w11_w12_sanitized),
     }
 
 
@@ -2133,6 +2157,16 @@ def build_negative_serial_fixtures() -> dict[str, tuple[str, str, str]]:
         "neg_serial_pii_leak": (
             "any",
             base + "\nbt: debug imsi=460001234567890",
+            "serial_zero_pii_hygiene",
+        ),
+        "neg_serial_ble_adv_15digit_pii": (
+            "clean-boot",
+            base + '\nbt: s3 rx LE adv 82:05:30:58:70:92 (ev=4,at=0,rssi=-105,u16=000000,mfg=000000,nm="861234567890123")',
+            "serial_zero_pii_hygiene",
+        ),
+        "neg_serial_ble_adv_email_pii": (
+            "clean-boot",
+            base + '\nbt: s3 rx LE adv c0:cd:a2:b6:36:37 (ev=0,at=1,rssi=-100,u16=0x0000,mfg=0x0000,nm="user@icloud.com")',
             "serial_zero_pii_hygiene",
         ),
     }
@@ -3659,9 +3693,8 @@ def verify_signed_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[s
         for fp in sorted(bundle_dir.rglob("*")):
             if fp.is_file() and fp.suffix.lower() in {".json", ".html", ".md", ".txt", ".csv"}:
                 txt = fp.read_text(encoding="utf-8", errors="replace")
-                for label, pat in PII_OR_FORBIDDEN_PATTERNS:
-                    if pat.search(txt):
-                        pii_hits.append(f"{fp.name}:{label}")
+                for label in scan_pii_and_forbidden(txt):
+                    pii_hits.append(f"{fp.name}:{label}")
         vp = bundle_dir / "verdict.json"
         if vp.is_file():
             try:

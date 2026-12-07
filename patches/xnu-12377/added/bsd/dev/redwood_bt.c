@@ -1374,17 +1374,160 @@ redwood_bt_compute_route_hint(uint8_t serving, uint8_t sco_cnt, uint8_t a2dp_act
 	return REDWOOD_BT_ROUTE_HINT_LOCAL;
 }
 
+static inline bool
+bt_ascii_ieq_at(const char *s, size_t len, size_t pos, const char *kw, size_t kw_len)
+{
+	if (pos + kw_len > len) {
+		return false;
+	}
+	for (size_t i = 0; i < kw_len; i++) {
+		char a = s[pos + i];
+		if (a >= 'A' && a <= 'Z') {
+			a = (char)(a + ('a' - 'A'));
+		}
+		if (a != kw[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * Zero-PII diagnostic name sanitizer for kernel COM6 logs ONLY.
+ * NEVER alters raw HCI / Skywalk payloads delivered to bluetoothd userland.
+ *   - Replaces non-printable ASCII, '"', and '\\' with '?'.
+ *   - Redacts emails ('@'), MAC-like hex strings, and subscriber PII tokens
+ *     (imei/imsi/iccid/msisdn/aid/appleid/apple_id/subscriber_id followed by ':'/'=')
+ *     to "[redacted]".
+ *   - Masks any contiguous run of >= 6 decimal digits (or all digits when >= 8
+ *     total digits appear) with '*' so nearby BLE/Classic IMEI/IMSI/ICCID/phone
+ *     broadcasts (e.g. 15-digit 86... names seen on v58-wave11 COM6) never trip
+ *     fleet zero-PII gates.
+ */
+static void
+redwood_bt_sanitize_log_name(const uint8_t *raw, uint32_t raw_len, char *out, size_t out_cap)
+{
+	if (out == NULL || out_cap == 0) {
+		return;
+	}
+	out[0] = '\0';
+	if (raw == NULL || raw_len == 0 || out_cap <= 1u) {
+		return;
+	}
+	uint32_t scan = raw_len < 256u ? raw_len : 256u;
+	uint32_t copy = raw_len < (uint32_t)(out_cap - 1u) ? raw_len : (uint32_t)(out_cap - 1u);
+	uint32_t total_digits = 0;
+	uint32_t colon_cnt = 0;
+	uint32_t dash_cnt = 0;
+	uint32_t hex_cnt = 0;
+	bool redact_all = false;
+
+	for (uint32_t k = 0; k < scan; k++) {
+		uint8_t c = raw[k];
+		char ch = (c >= 0x20u && c < 0x7fu && c != '"' && c != '\\') ? (char)c : '?';
+		if (k < copy) {
+			out[k] = ch;
+		}
+		if (ch >= '0' && ch <= '9') {
+			total_digits++;
+			hex_cnt++;
+		} else if ((ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			hex_cnt++;
+		} else if (ch == ':') {
+			colon_cnt++;
+		} else if (ch == '-') {
+			dash_cnt++;
+		} else if (ch == '@') {
+			redact_all = true;
+		}
+	}
+	out[copy] = '\0';
+
+	if ((colon_cnt >= 4u || dash_cnt >= 5u) && hex_cnt >= 10u) {
+		redact_all = true;
+	}
+
+	if (!redact_all) {
+		static const char *const kws[] = {
+			"imei", "imsi", "iccid", "msisdn", "aid", "appleid", "apple_id", "subscriber_id"
+		};
+		static const size_t kw_lens[] = { 4u, 4u, 5u, 6u, 3u, 7u, 8u, 13u };
+		for (size_t i = 0; i < (size_t)scan && !redact_all; i++) {
+			if (i > 0) {
+				char prev = (char)raw[i - 1u];
+				bool prev_alnum = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+				    (prev >= '0' && prev <= '9') || prev == '_';
+				if (prev_alnum) {
+					continue;
+				}
+			}
+			for (size_t w = 0; w < sizeof(kws) / sizeof(kws[0]); w++) {
+				if (bt_ascii_ieq_at((const char *)raw, (size_t)scan, i, kws[w], kw_lens[w])) {
+					size_t p = i + kw_lens[w];
+					while (p < (size_t)scan && (raw[p] == ' ' || raw[p] == '\t')) {
+						p++;
+					}
+					if (p < (size_t)scan && (raw[p] == ':' || raw[p] == '=')) {
+						redact_all = true;
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	if (redact_all) {
+		static const char tag[] = "[redacted]";
+		size_t n = sizeof(tag) - 1u;
+		if (n >= out_cap) {
+			n = out_cap - 1u;
+		}
+		memcpy(out, tag, n);
+		out[n] = '\0';
+		return;
+	}
+
+	if (total_digits >= 8u) {
+		for (uint32_t k = 0; k < copy; k++) {
+			if (out[k] >= '0' && out[k] <= '9') {
+				out[k] = '*';
+			}
+		}
+	} else {
+		uint32_t k = 0;
+		while (k < copy) {
+			if (out[k] >= '0' && out[k] <= '9') {
+				uint32_t start = k;
+				while (k < copy && out[k] >= '0' && out[k] <= '9') {
+					k++;
+				}
+				if (k - start >= 6u) {
+					for (uint32_t j = start; j < k; j++) {
+						out[j] = '*';
+					}
+				}
+			} else {
+				k++;
+			}
+		}
+	}
+}
+
 /*
  * Non-mutating AD / EIR parser for bounded Stage 3 discovery diagnostics:
- * Extracts sanitized Shortened/Complete Local Name (AD types 0x08/0x09) and
- * first 16-bit Service UUID (AD types 0x02/0x03) or Company ID (AD type 0xff).
+ * Extracts zero-PII sanitized Shortened/Complete Local Name (AD types 0x08/0x09),
+ * raw name byte length, and first 16-bit Service UUID (0x02/0x03) or Company ID (0xff).
  */
 static void
 redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
-    char *name_out, size_t name_cap, uint16_t *uuid16_out, uint16_t *mfg_out)
+    char *name_out, size_t name_cap, uint32_t *name_len_out,
+    uint16_t *uuid16_out, uint16_t *mfg_out)
 {
 	if (name_out != NULL && name_cap > 0) {
 		name_out[0] = '\0';
+	}
+	if (name_len_out != NULL) {
+		*name_len_out = 0;
 	}
 	if (uuid16_out != NULL) {
 		*uuid16_out = 0;
@@ -1396,6 +1539,7 @@ redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
 		return;
 	}
 	uint32_t i = 0;
+	bool got_name = false;
 	while (i + 1u < ad_len) {
 		uint32_t flen = ad[i];
 		if (flen == 0 || i + 1u + flen > ad_len) {
@@ -1405,14 +1549,14 @@ redwood_bt_parse_ad_summary(const uint8_t *ad, uint32_t ad_len,
 		const uint8_t *fval = ad + i + 2u;
 		uint32_t vlen = flen - 1u;
 
-		if ((ftype == 0x08u || ftype == 0x09u) && vlen > 0 &&
-		    name_out != NULL && name_cap > 1u && name_out[0] == '\0') {
-			uint32_t copy = vlen < (uint32_t)(name_cap - 1u) ? vlen : (uint32_t)(name_cap - 1u);
-			for (uint32_t k = 0; k < copy; k++) {
-				uint8_t c = fval[k];
-				name_out[k] = (c >= 0x20u && c < 0x7fu && c != '"') ? (char)c : '?';
+		if ((ftype == 0x08u || ftype == 0x09u) && vlen > 0 && !got_name) {
+			got_name = true;
+			if (name_len_out != NULL) {
+				*name_len_out = vlen;
 			}
-			name_out[copy] = '\0';
+			if (name_out != NULL && name_cap > 1u) {
+				redwood_bt_sanitize_log_name(fval, vlen, name_out, name_cap);
+			}
 		} else if ((ftype == 0x02u || ftype == 0x03u) && vlen >= 2u &&
 		    uuid16_out != NULL && *uuid16_out == 0) {
 			*uuid16_out = bt_le16(fval);
@@ -2969,6 +3113,7 @@ bt_se14_pull(void)
 		uint32_t cod;
 		uint16_t uuid16;
 		uint16_t mfg;
+		uint32_t name_len;
 		char     name[24];
 	} dlog;
 	uint32_t got = 0;
@@ -3020,11 +3165,12 @@ bt_se14_pull(void)
 							if (15u + dlen <= flen &&
 							    (le_disc_logged < 12u || le_named_logged < 8u)) {
 								char tmp_name[24];
+								uint32_t tmp_nlen = 0;
 								uint16_t u16 = 0, mfg = 0;
 								redwood_bt_parse_ad_summary(f + 14u, dlen,
-								    tmp_name, sizeof(tmp_name), &u16, &mfg);
+								    tmp_name, sizeof(tmp_name), &tmp_nlen, &u16, &mfg);
 								if (le_disc_logged < 12u ||
-								    ((tmp_name[0] != '\0' || u16 != 0) &&
+								    ((tmp_nlen != 0 || u16 != 0) &&
 								     le_named_logged < 8u)) {
 									dlog.kind = 1u;
 									dlog.ev_type = f[5];
@@ -3034,6 +3180,7 @@ bt_se14_pull(void)
 									dlog.cod = 0;
 									dlog.uuid16 = u16;
 									dlog.mfg = mfg;
+									dlog.name_len = tmp_nlen;
 									memcpy(dlog.name, tmp_name, sizeof(dlog.name));
 								}
 							}
@@ -3052,6 +3199,7 @@ bt_se14_pull(void)
 								dlog.rssi = 0;
 								dlog.uuid16 = 0;
 								dlog.mfg = 0;
+								dlog.name_len = 0;
 								dlog.name[0] = '\0';
 							} else {
 								dlog.cod = (uint32_t)f[12] |
@@ -3061,10 +3209,11 @@ bt_se14_pull(void)
 								if (ec == QCA_HCI_EVT_EXT_INQ_RESULT && flen > 18u) {
 									redwood_bt_parse_ad_summary(f + 18u,
 									    flen - 18u, dlog.name, sizeof(dlog.name),
-									    &dlog.uuid16, &dlog.mfg);
+									    &dlog.name_len, &dlog.uuid16, &dlog.mfg);
 								} else {
 									dlog.uuid16 = 0;
 									dlog.mfg = 0;
+									dlog.name_len = 0;
 									dlog.name[0] = '\0';
 								}
 							}
@@ -3099,16 +3248,16 @@ bt_se14_pull(void)
 		} else {
 			le_named_logged++;
 		}
-		say("bt: s3 rx LE adv %02x:%02x:%02x:%02x:%02x:%02x (ev=%u,at=%u,rssi=%d,u16=%#06x,mfg=%#06x,nm=\"%s\")\n",
-		    dlog.addr[5], dlog.addr[4], dlog.addr[3], dlog.addr[2], dlog.addr[1], dlog.addr[0],
+		say("bt: s3 rx LE adv %02x:%02x:xx:xx:%02x:%02x (ev=%u,at=%u,rssi=%d,u16=0x%04x,mfg=0x%04x,nm_len=%u,nm=\"%s\")\n",
+		    dlog.addr[5], dlog.addr[4], dlog.addr[1], dlog.addr[0],
 		    (unsigned)dlog.ev_type, (unsigned)dlog.addr_type, (int)dlog.rssi,
-		    (unsigned)dlog.uuid16, (unsigned)dlog.mfg, dlog.name);
+		    (unsigned)dlog.uuid16, (unsigned)dlog.mfg, (unsigned)dlog.name_len, dlog.name);
 	} else if (dlog.kind == 2u) {
 		inq_disc_logged++;
-		say("bt: s3 rx Classic inq(%#04x) %02x:%02x:%02x:%02x:%02x:%02x (cod=%#08x,rssi=%d,u16=%#06x,nm=\"%s\")\n",
+		say("bt: s3 rx Classic inq(%#04x) %02x:%02x:xx:xx:%02x:%02x (cod=%#08x,rssi=%d,u16=0x%04x,nm_len=%u,nm=\"%s\")\n",
 		    (unsigned)dlog.ev_type,
-		    dlog.addr[5], dlog.addr[4], dlog.addr[3], dlog.addr[2], dlog.addr[1], dlog.addr[0],
-		    dlog.cod, (int)dlog.rssi, (unsigned)dlog.uuid16, dlog.name);
+		    dlog.addr[5], dlog.addr[4], dlog.addr[1], dlog.addr[0],
+		    dlog.cod, (int)dlog.rssi, (unsigned)dlog.uuid16, (unsigned)dlog.name_len, dlog.name);
 	} else if (dlog.kind == 3u) {
 		inq_comp_logged++;
 		say("bt: s3 rx Inquiry_Complete (status=%#04x)\n", (unsigned)dlog.ev_type);
@@ -3811,14 +3960,13 @@ bt_h4_observe_tx_cmd(const uint8_t *cmd, uint32_t len)
 		}
 	} else if (op == QCA_HCI_OP_WRITE_LOCAL_NAME && len > 4u && name_logged < 4u) {
 		char nm[48];
-		uint32_t n = 0;
-		for (uint32_t i = 4u; i < len && n + 1u < sizeof(nm) && cmd[i] != '\0'; i++) {
-			uint8_t c = cmd[i];
-			nm[n++] = (c >= 0x20u && c < 0x7fu && c != '"') ? (char)c : '?';
+		uint32_t raw_n = 0;
+		while (4u + raw_n < len && cmd[4u + raw_n] != '\0') {
+			raw_n++;
 		}
-		nm[n] = '\0';
+		redwood_bt_sanitize_log_name(cmd + 4u, raw_n, nm, sizeof(nm));
 		name_logged++;
-		say("bt: s3 Write_Local_Name (0x0c13): \"%s\"\n", nm);
+		say("bt: s3 Write_Local_Name (0x0c13): nm_len=%u nm=\"%s\"\n", (unsigned)raw_n, nm);
 	} else if (op == QCA_HCI_OP_RESET) {
 		g_bt.s3_hci_resets++;
 		lck_mtx_lock(&g_h4_lock);

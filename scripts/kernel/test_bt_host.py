@@ -77,8 +77,8 @@ def run_c_test(name: str, code: str):
         ]
         if not clang.lower().endswith(".exe"):
             cmd.insert(-3, "-fsanitize=address,undefined")
-        subprocess.run(cmd, check=True)
-        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        subprocess.run(cmd, check=True, timeout=60)
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
             raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         for ln in res.stdout.strip().splitlines():
@@ -308,6 +308,8 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static bool\nredwood_bt_inspect_acl_audio("),
         extract_func(BT_C, "static uint8_t\nredwood_bt_compute_hfp_codec("),
         extract_func(BT_C, "static uint8_t\nredwood_bt_compute_route_hint("),
+        extract_func(BT_C, "static inline bool\nbt_ascii_ieq_at("),
+        extract_func(BT_C, "static void\nredwood_bt_sanitize_log_name("),
         extract_func(BT_C, "static void\nredwood_bt_parse_ad_summary("),
         extract_func(BT_C, "static void\nbt_handle_list_add("),
         extract_func(BT_C, "static bool\nbt_handle_list_remove("),
@@ -704,11 +706,70 @@ int main(void) {
     };
     char ad_name[24];
     uint16_t ad_u16 = 0, ad_mfg = 0;
-    redwood_bt_parse_ad_summary(ad_sample, sizeof(ad_sample), ad_name, sizeof(ad_name), &ad_u16, &ad_mfg);
+    redwood_bt_parse_ad_summary(ad_sample, sizeof(ad_sample), ad_name, sizeof(ad_name), NULL, &ad_u16, &ad_mfg);
     assert(strcmp(ad_name, "Key?Pad") == 0 && ad_u16 == 0x1812u && ad_mfg == 0x004cu);
     uint8_t ad_trunc[] = { 0x09, 0x09, 'A', 'B' }; /* length overflows buffer -> must not OOB read */
-    redwood_bt_parse_ad_summary(ad_trunc, sizeof(ad_trunc), ad_name, sizeof(ad_name), &ad_u16, &ad_mfg);
+    redwood_bt_parse_ad_summary(ad_trunc, sizeof(ad_trunc), ad_name, sizeof(ad_name), NULL, &ad_u16, &ad_mfg);
     assert(ad_name[0] == '\0' && ad_u16 == 0u && ad_mfg == 0u);
+
+    /* Wave-13: Zero-PII BLE/Classic/LocalName serial diagnostic sanitizer (v58-wave11 L7848 15-digit 86... fix) */
+    {
+        uint32_t ad_nlen = 0;
+        /* 15-digit IMEI-like BLE ADV name (exact v58-wave11 L7848 class) -> masked with '*' + exact nm_len */
+        uint8_t ad_imei15[] = {
+            0x10, 0x09, '8','6','1','2','3','4','5','6','7','8','9','0','1','2','3'
+        };
+        redwood_bt_parse_ad_summary(ad_imei15, sizeof(ad_imei15), ad_name, sizeof(ad_name), &ad_nlen, &ad_u16, &ad_mfg);
+        assert(ad_nlen == 15u && strcmp(ad_name, "***************") == 0);
+
+        /* 19-digit ICCID-like BLE ADV name */
+        uint8_t ad_iccid19[] = {
+            0x14, 0x09, '8','9','8','6','0','1','2','3','4','5','6','7','8','9','0','1','2','3','4'
+        };
+        redwood_bt_parse_ad_summary(ad_iccid19, sizeof(ad_iccid19), ad_name, sizeof(ad_name), &ad_nlen, &ad_u16, &ad_mfg);
+        assert(ad_nlen == 19u && strcmp(ad_name, "*******************") == 0);
+
+        /* 8-digit prefixed BLE ADV name (exact v58-wave11 L7742 class: "J12345678") */
+        uint8_t ad_j8[] = { 0x0a, 0x09, 'J','1','2','3','4','5','6','7','8' };
+        redwood_bt_parse_ad_summary(ad_j8, sizeof(ad_j8), ad_name, sizeof(ad_name), &ad_nlen, &ad_u16, &ad_mfg);
+        assert(ad_nlen == 9u && strcmp(ad_name, "J********") == 0);
+
+        /* 6-digit contiguous run ("BT-123456") + spaced 11-digit phone ("138-1234-5678") */
+        char sn[32];
+        redwood_bt_sanitize_log_name((const uint8_t *)"BT-123456", 9u, sn, sizeof(sn));
+        assert(strcmp(sn, "BT-******") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"138-1234-5678", 13u, sn, sizeof(sn));
+        assert(strcmp(sn, "***-****-****") == 0);
+
+        /* Emails, MAC-like strings, and subscriber PII labels -> "[redacted]" */
+        redwood_bt_sanitize_log_name((const uint8_t *)"alice@icloud.com", 16u, sn, sizeof(sn));
+        assert(strcmp(sn, "[redacted]") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"AA:BB:CC:DD:EE:FF", 17u, sn, sizeof(sn));
+        assert(strcmp(sn, "[redacted]") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"aa-bb-cc-dd-ee-ff", 17u, sn, sizeof(sn));
+        assert(strcmp(sn, "[redacted]") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"IMEI:1234", 9u, sn, sizeof(sn));
+        assert(strcmp(sn, "[redacted]") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"imsi=46001", 10u, sn, sizeof(sn));
+        assert(strcmp(sn, "[redacted]") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"apple_id=x", 10u, sn, sizeof(sn));
+        assert(strcmp(sn, "[redacted]") == 0);
+
+        /* Benign names & word-boundary checks stay intact */
+        redwood_bt_sanitize_log_name((const uint8_t *)"AIMA-37B7B8", 11u, sn, sizeof(sn));
+        assert(strcmp(sn, "AIMA-37B7B8") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"VOLME_GATE", 10u, sn, sizeof(sn));
+        assert(strcmp(sn, "VOLME_GATE") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"BYD BLE3", 8u, sn, sizeof(sn));
+        assert(strcmp(sn, "BYD BLE3") == 0);
+        redwood_bt_sanitize_log_name((const uint8_t *)"Paid:1", 6u, sn, sizeof(sn));
+        assert(strcmp(sn, "Paid:1") == 0);
+
+        /* Tiny output buffer safety (no OOB) */
+        char tiny[4];
+        redwood_bt_sanitize_log_name((const uint8_t *)"alice@icloud.com", 16u, tiny, sizeof(tiny));
+        assert(strcmp(tiny, "[re") == 0);
+    }
 
     /* 11. Stage 3 BlueTool policy: 7-dict plist upgrade detection + nx789j_bt=0 + no Wi-Fi race */
     assert(bluetool_plist_needs_upgrade(NULL) == true);
@@ -2046,6 +2107,42 @@ int main(void) {
     assert(memcmp(tmp_chk + 16u, adv_split, sizeof(adv_split)) == 0);
     assert(g_h4_rx_filter.le_adv_evts == 2u && g_h4_rx_asm.resync_drops == 0u);
 
+    /* Case 3c-pii (Wave-13): Nearby 15-digit IMEI-like BLE ADV (v58-wave11 L7848) + email BLE ADV +
+     * phone-number Write_Local_Name -> COM6 log MUST be zero-PII sanitized while HCI/Skywalk payload
+     * delivered to bluetoothd userland MUST remain 100% byte-for-byte UNTOUCHED! */
+    {
+        uint8_t adv_pii_15d[32] = {
+            0x04, 0x3e, 0x1d, 0x02, 0x01, 0x04, 0x00,
+            0x92, 0x70, 0x58, 0x30, 0x05, 0x82, /* peer MAC 82:05:30:58:70:92 */
+            0x11,                               /* AD length = 17 */
+            0x10, 0x09, '8','6','1','2','3','4','5','6','7','8','9','0','1','2','3',
+            (uint8_t)(int8_t)-105,
+        };
+        uint8_t adv_pii_email[31] = {
+            0x04, 0x3e, 0x1c, 0x02, 0x01, 0x00, 0x01,
+            0xff, 0xee, 0xdd, 0xcc, 0xbb, 0xaa, /* peer MAC aa:bb:cc:dd:ee:ff */
+            0x10,                               /* AD length = 16 */
+            0x0f, 0x09, 'b','o','b','@','i','c','l','o','u','d','.','c','o','m',
+            (uint8_t)(int8_t)-92,
+        };
+        uint8_t rx_pii[64];
+        q_push(adv_pii_15d, sizeof(adv_pii_15d));
+        assert(bt_se14_pull() == sizeof(adv_pii_15d));
+        assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == sizeof(adv_pii_15d));
+        assert(memcmp(rx_pii, adv_pii_15d, sizeof(adv_pii_15d)) == 0); /* 100% untouched userland payload! */
+
+        q_push(adv_pii_email, sizeof(adv_pii_email));
+        assert(bt_se14_pull() == sizeof(adv_pii_email));
+        assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == sizeof(adv_pii_email));
+        assert(memcmp(rx_pii, adv_pii_email, sizeof(adv_pii_email)) == 0); /* 100% untouched userland payload! */
+
+        uint8_t wln_pii[] = { 0x01, 0x13, 0x0c, 0x0c, '1','3','8','1','2','3','4','5','6','7','8','\0' };
+        redwood_bt_sk_put(wln_pii, sizeof(wln_pii));
+        assert(bt_se14_pull() == 7u);
+        assert(redwood_bt_sk_take(rx_pii, sizeof(rx_pii)) == 7u);
+        assert(g_h4_rx_filter.le_adv_evts == 4u && g_h4_rx_asm.resync_drops == 0u);
+    }
+
     /* Case 3d: Classic Inquiry (0x0401) + Write_Scan_Enable (0x0c1a) + 258-byte EIR (0x2f) + Inquiry Complete (0x01) */
     uint8_t classic_tx[] = {
         0x01, 0x1a, 0x0c, 0x01, 0x03,                         /* Write_Scan_Enable = Inq+Page */
@@ -2442,12 +2539,45 @@ int main(void) {
     s_hwe["hw.nx789j_bt_stats"] = c2py["C2PY_BT_STATS_HWE"]
     p3 = subprocess.run(
         [sys.executable, str(VERIFIER_PATH), "--stdin", "--json"],
-        input=json.dumps(s_hwe), capture_output=True, text=True, check=False,
+        input=json.dumps(s_hwe), capture_output=True, text=True, check=False, timeout=30,
     )
     assert p3.returncode == 1, f"BT C->Py HWE negative guard missed:\n{p3.stdout}"
     obj_hwe = json.loads(p3.stdout)
     assert any("bt_zero_hw_errors" in f for f in obj_hwe["failures"]), obj_hwe["failures"]
-    print("[PASS] Wave-7 real C->Python BT E2E (bt-a2dp PASS + a2dp-disconnect series PASS + real hwe=1 CAUGHT)")
+
+    # Wave-13: Verify real kernel C COM6 stdout sanitized BLE 15-digit/email/MAC & Write_Local_Name with ZERO PII leak
+    assert '82:05:xx:xx:70:92' in out_txt and 'nm_len=15,nm="***************"' in out_txt, out_txt
+    assert 'aa:bb:xx:xx:ee:ff' in out_txt and 'nm_len=14,nm="[redacted]"' in out_txt, out_txt
+    assert 'Write_Local_Name (0x0c13): nm_len=11 nm="***********"' in out_txt, out_txt
+    for leaked in ("861234567890123", "bob@icloud.com", "13812345678", "82:05:30:58:70:92", "aa:bb:cc:dd:ee:ff"):
+        assert leaked not in out_txt, f"PII leaked in kernel COM6 output: {leaked}"
+    # Feed captured kernel C BT COM6 log (stripped of intentional Case 3e HW Error) straight into verifier --serial-log
+    clean_bt_com6 = "\n".join(
+        ln for ln in out_txt.splitlines()
+        if not ln.startswith("C2PY_") and "Hardware Error" not in ln and "HCI_RESET try" not in ln
+    )
+    syn_full_com6 = "\n".join([
+        clean_bt_com6,
+        "speaker: the amplifier bottom: chip ID 0x2013, AW88261",
+        "speaker: the amplifier top: chip ID 0x2013, AW88261",
+        "speaker: the amplifier top: Receiver profile (profile=10) of 42 registers; RCV_MODE=1, -13.500 dB (0x006c)",
+        "speaker: BOTH AMPLIFIERS ARE CONFIGURED as Android's Music profile has them: powered down, muted, at the lowest volume",
+        "daudio: ADSP audio graphs ready (48 kHz stereo)",
+    ])
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8", newline="\n") as tf:
+        tf.write(syn_full_com6 + "\n")
+        tf_path = Path(tf.name)
+    try:
+        p4 = subprocess.run(
+            [sys.executable, str(VERIFIER_PATH), "--serial-log", str(tf_path), "--serial-profile", "clean-boot", "--json"],
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+        assert p4.returncode == 0, f"Wave-13 BT C->Py COM6 zero-PII replay failed:\n{p4.stdout}\n{p4.stderr}"
+        obj_com6 = json.loads(p4.stdout)
+        assert obj_com6["verdict"] == "PASS" and obj_com6["zero_pii_ok"] is True
+    finally:
+        tf_path.unlink(missing_ok=True)
+    print("[PASS] Wave-7/13 real C->Python BT E2E (bt-a2dp PASS + a2dp-disconnect PASS + hwe=1 CAUGHT + BLE ADV zero-PII COM6 PASS)")
 
 
 def test_suite_btsk_host():
@@ -2700,8 +2830,8 @@ int main(void) {
         ]
         if not clang.lower().endswith(".exe"):
             cmd.insert(-3, "-fsanitize=address,undefined")
-        subprocess.run(cmd, check=True)
-        res = subprocess.run([str(exe)], capture_output=True, text=True)
+        subprocess.run(cmd, check=True, timeout=60)
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
             raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         print(res.stdout.strip())
