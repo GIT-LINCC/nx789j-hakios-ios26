@@ -212,6 +212,152 @@ pandora_sink_large_alloc_size_w22(uint32_t msgh_size, uint32_t trailer_size)
 }
 /* PANDORA_SINK_W22_PURE_END */
 
+/* PANDORA_SINK_W24_PURE_START */
+#define PANDORA_LOG_SLOTS_W24           32u
+#define PANDORA_LOG_CONSOLE_BUDGET_W24  32u
+#define PANDORA_LOG_OSLOG_BUDGET_W24    128u
+#define PANDORA_LOG_SUMMARY_NS_W24      (60ull * 1000ull * 1000ull * 1000ull)
+
+#define PANDORA_ACT_MIG_ERR_W24         1u
+#define PANDORA_ACT_IMM_DROP_W24        2u
+#define PANDORA_ACT_BURST_W24           3u
+#define PANDORA_ACT_ADAPT_HOLD_W24      4u
+#define PANDORA_ACT_HOLD_1S_W24         5u
+
+struct pandora_log_slot_w24 {
+	int32_t  svc_idx;
+	int32_t  msgh_id;
+	uint8_t  action;
+	uint8_t  used;
+	uint16_t pad;
+	uint64_t total_count;
+	uint64_t suppressed;
+	uint64_t last_emit_ns;
+};
+
+struct pandora_log_tracker_w24 {
+	struct pandora_log_slot_w24 slots[PANDORA_LOG_SLOTS_W24];
+	uint64_t total_messages;
+	uint64_t overflow_messages;
+	uint32_t oslog_emitted;
+	uint32_t console_emitted;
+};
+
+struct pandora_log_decision_w24 {
+	bool     emit_oslog;
+	bool     emit_console;
+	bool     is_summary;
+	uint64_t key_total;
+	uint64_t key_suppressed;
+};
+
+static inline bool
+pandora_sink_is_milestone_w24(uint64_t count)
+{
+	if (count == 64ull || count == 256ull || count == 1024ull) {
+		return true;
+	}
+	return (count >= 4096ull) && ((count % 4096ull) == 0ull);
+}
+
+/*
+ * Wave-24 bounded per-(service, msgh_id, action) log coalescer (message-driven, ZERO timers):
+ *   - Always preserves exact message counters (never drops accounting).
+ *   - First occurrence of each unique (svc_idx, msgh_id, action) emits 1 concise line immediately.
+ *   - Duplicate spam is coalesced silently until a geometric count milestone (64/256/1024/4096...)
+ *     or >=60 s elapsed upon arrival of a new message, bounded by global console/os_log budgets.
+ */
+static inline void
+pandora_sink_log_record_w24(struct pandora_log_tracker_w24 *tr, int32_t svc_idx, int32_t msgh_id,
+    uint8_t action, uint64_t now_ns, struct pandora_log_decision_w24 *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->emit_oslog = false;
+	out->emit_console = false;
+	out->is_summary = false;
+	out->key_total = 0ull;
+	out->key_suppressed = 0ull;
+	if (tr == NULL) {
+		return;
+	}
+	if (tr->total_messages < UINT64_MAX) {
+		tr->total_messages++;
+	}
+
+	struct pandora_log_slot_w24 *slot = NULL;
+	for (uint32_t i = 0u; i < PANDORA_LOG_SLOTS_W24; i++) {
+		if (tr->slots[i].used &&
+		    tr->slots[i].svc_idx == svc_idx &&
+		    tr->slots[i].msgh_id == msgh_id &&
+		    tr->slots[i].action == action) {
+			slot = &tr->slots[i];
+			break;
+		}
+		if (!tr->slots[i].used && slot == NULL) {
+			slot = &tr->slots[i];
+		}
+	}
+	if (slot == NULL) {
+		if (tr->overflow_messages < UINT64_MAX) {
+			tr->overflow_messages++;
+		}
+		return;
+	}
+	if (!slot->used) {
+		slot->svc_idx = svc_idx;
+		slot->msgh_id = msgh_id;
+		slot->action = action;
+		slot->used = 1u;
+		slot->pad = 0u;
+		slot->total_count = 1ull;
+		slot->suppressed = 0ull;
+		slot->last_emit_ns = now_ns;
+		out->key_total = 1ull;
+		out->key_suppressed = 0ull;
+		out->is_summary = false;
+		if (tr->oslog_emitted < PANDORA_LOG_OSLOG_BUDGET_W24) {
+			tr->oslog_emitted++;
+			out->emit_oslog = true;
+		}
+		if (tr->console_emitted < PANDORA_LOG_CONSOLE_BUDGET_W24) {
+			tr->console_emitted++;
+			out->emit_console = true;
+		}
+		return;
+	}
+
+	if (slot->total_count < UINT64_MAX) {
+		slot->total_count++;
+	}
+	if (slot->suppressed < UINT64_MAX) {
+		slot->suppressed++;
+	}
+	bool time_due = (now_ns >= slot->last_emit_ns) &&
+	    ((now_ns - slot->last_emit_ns) >= PANDORA_LOG_SUMMARY_NS_W24);
+	bool count_due = pandora_sink_is_milestone_w24(slot->total_count);
+	out->key_total = slot->total_count;
+	out->key_suppressed = slot->suppressed;
+	if (!time_due && !count_due) {
+		return;
+	}
+	if (tr->oslog_emitted < PANDORA_LOG_OSLOG_BUDGET_W24) {
+		tr->oslog_emitted++;
+		out->emit_oslog = true;
+	}
+	if (tr->console_emitted < PANDORA_LOG_CONSOLE_BUDGET_W24) {
+		tr->console_emitted++;
+		out->emit_console = true;
+	}
+	if (out->emit_oslog || out->emit_console) {
+		out->is_summary = true;
+		slot->suppressed = 0ull;
+		slot->last_emit_ns = now_ns;
+	}
+}
+/* PANDORA_SINK_W24_PURE_END */
+
 static mach_msg_header_t *held[HOLD_MAX];
 static uint64_t held_until[HOLD_MAX];
 static unsigned held_head, held_count;
@@ -469,7 +615,8 @@ main(int argc, char **argv)
 		return 0;
 	}
 
-	unsigned logged = 0;
+	struct pandora_log_tracker_w24 log_tr;
+	memset(&log_tr, 0, sizeof(log_tr));
 	while (!g_stop) {
 		union {
 			mach_msg_header_t head;
@@ -532,16 +679,37 @@ main(int argc, char **argv)
 		} else if (!mig && svc_idx >= 0) {
 			slow_hold_ns = pandora_sink_next_hold_ns(&hold_state[svc_idx], msg_now);
 		}
-		if (logged < 64) {
+		{
+			const uint8_t act_code = (mig && reply) ? PANDORA_ACT_MIG_ERR_W24 :
+			    (is_imm ? (imm_backoff_ns ? PANDORA_ACT_BURST_W24 : PANDORA_ACT_IMM_DROP_W24) :
+			    (slow_hold_ns > HOLD_NS ? PANDORA_ACT_ADAPT_HOLD_W24 : PANDORA_ACT_HOLD_1S_W24));
 			const char *action = (mig && reply) ? "MIG error reply" :
 			    (is_imm ? (imm_backoff_ns ? "burst-throttled" : "dropped immediately") :
 			    (slow_hold_ns > HOLD_NS ? "dropped after adaptive hold" : "dropped after 1 s"));
-			logged++;
-			os_log_error(sink_log, "pandora-sink %{public}s: message %d on %{public}s, %{public}s",
-			    job, in.head.msgh_id, service, action);
-			if (logged <= 24) {
-				sink_console_log("pandora-sink %s: message %d on %s, %s\n",
-				    job, in.head.msgh_id, service, action);
+			struct pandora_log_decision_w24 dec;
+			pandora_sink_log_record_w24(&log_tr, (int32_t)svc_idx, (int32_t)in.head.msgh_id,
+			    act_code, msg_now, &dec);
+			if (dec.emit_oslog) {
+				if (dec.is_summary) {
+					os_log_error(sink_log,
+					    "pandora-sink %{public}s: message %d on %{public}s, %{public}s (total=%llu, +%llu coalesced)",
+					    job, in.head.msgh_id, service, action,
+					    (unsigned long long)dec.key_total, (unsigned long long)dec.key_suppressed);
+				} else {
+					os_log_error(sink_log, "pandora-sink %{public}s: message %d on %{public}s, %{public}s",
+					    job, in.head.msgh_id, service, action);
+				}
+			}
+			if (dec.emit_console) {
+				if (dec.is_summary) {
+					sink_console_log(
+					    "pandora-sink %s: message %d on %s, %s (total=%llu, +%llu coalesced)\n",
+					    job, in.head.msgh_id, service, action,
+					    (unsigned long long)dec.key_total, (unsigned long long)dec.key_suppressed);
+				} else {
+					sink_console_log("pandora-sink %s: message %d on %s, %s\n",
+					    job, in.head.msgh_id, service, action);
+				}
 			}
 		}
 		if (!mig) {
@@ -573,6 +741,11 @@ main(int argc, char **argv)
 		mach_msg_destroy(&in.head);
 	}
 	release_all_held();
+	if (log_tr.total_messages > (uint64_t)log_tr.console_emitted) {
+		sink_console_log("pandora-sink %s: shutdown summary total=%llu console_lines=%u overflow=%llu\n",
+		    job, (unsigned long long)log_tr.total_messages, log_tr.console_emitted,
+		    (unsigned long long)log_tr.overflow_messages);
+	}
 	if (console_fd >= 0) {
 		close(console_fd);
 		console_fd = -1;

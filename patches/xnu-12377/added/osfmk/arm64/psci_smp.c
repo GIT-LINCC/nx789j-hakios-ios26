@@ -89,6 +89,8 @@ static volatile uint32_t psci_idle_policy_flags;        /* bit0=interactive touc
 static volatile uint64_t psci_c4_ok, psci_cl5_ok, psci_cl5_c0_ok, psci_cl5_c1_ok;
 static volatile uint64_t psci_cl5_denied, psci_idle_errs, psci_wfi_skips;
 static volatile uint64_t psci_cl5_short_kept, psci_cl5_sib_skips, psci_cl5_cool_blocks; /* v58-w23 telemetry */
+static volatile uint32_t psci_bright_cl5_inhibit;       /* v58-w24: bright high-concurrency CL5 inhibit (C4 untouched) */
+static volatile uint64_t psci_cl5_busy_skips;           /* v58-w24: CL5 attempts skipped by bright concurrency inhibit */
 static volatile int64_t  psci_idle_last_err;
 static uint32_t psci_cl5_bright = 2u;                   /* v58-w8: default 2 = Prime-only CL5 while lit & quiet; 0=dark-only, 1=both */
 static uint64_t psci_cl5_win_ticks;                     /* v25: 1 s DENIED storm window in mach ticks */
@@ -402,6 +404,20 @@ psci_c4_floor_w23_ns(uint64_t base_c4_ns, bool dark, bool interactive, bool is_p
 }
 /* W23_PSCI_CL5_OPT_PURE_END */
 
+/* W24_PSCI_BRIGHT_CL5_PURE_START */
+/*
+ * Wave-24 bright high-concurrency CL5 inhibit (host-testable, lock-free, FP_ARITH=0):
+ *   - Decoupled from interactive C4 floor (keeps 1000 us quiet C4 retention active without extra
+ *     wfiskip) and strictly inactive during panel_dark (dark=true ALWAYS returns false, preserving
+ *     dark standby Core-0 / Cluster-0 / Cluster-1 CL5 residency).
+ */
+static inline bool __attribute__((unused))
+psci_cl5_bright_busy_block_w24(bool dark, bool busy_inhibit)
+{
+	return !dark && busy_inhibit;
+}
+/* W24_PSCI_BRIGHT_CL5_PURE_END */
+
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
 #define PSCI_SMP_STOP_SECONDS   3       /* ... and the cores that were told to stop */
 
@@ -657,6 +673,12 @@ psci_smp_idle(uint64_t rem_ns)
 		cl5_block = true;
 		os_atomic_inc(&psci_cl5_cool_blocks, relaxed);
 	}
+	if (!cl5_block && psci_cl5_bright_busy_block_w24(dark,
+	    os_atomic_load(&psci_bright_cl5_inhibit, relaxed) != 0u)) {
+		/* v58-w24: bright high-concurrency burst -> skip doomed Prime CL5 while keeping C4 floor untouched */
+		cl5_block = true;
+		os_atomic_inc(&psci_cl5_busy_skips, relaxed);
+	}
 	vote_cl5 = tracked && psci_should_vote_cl5_w23(psci_idle_mode, psci_osi_active, cl5_block, interactive, rem_ns);
 	if (vote_cl5) {
 		uint64_t capped_ns = rem_ns > PSCI_REM_TICKS_CAP_NS_W23 ? PSCI_REM_TICKS_CAP_NS_W23 : rem_ns;
@@ -847,6 +869,24 @@ psci_smp_w23_stats(uint64_t *short_c4_kept, uint64_t *sib_skips, uint64_t *cool_
 	if (short_c4_kept) *short_c4_kept = os_atomic_load(&psci_cl5_short_kept, relaxed);
 	if (sib_skips) *sib_skips = os_atomic_load(&psci_cl5_sib_skips, relaxed);
 	if (cool_blocks) *cool_blocks = os_atomic_load(&psci_cl5_cool_blocks, relaxed);
+}
+
+/* v58-w24: bright high-concurrency CL5 inhibit (decoupled from C4 floor; dark always ignores). */
+void hakios_psci_set_bright_cl5_inhibit(bool inhibit);
+void
+hakios_psci_set_bright_cl5_inhibit(bool inhibit)
+{
+	uint32_t v = inhibit ? 1u : 0u;
+	if (os_atomic_load(&psci_bright_cl5_inhibit, relaxed) != v) {
+		os_atomic_store(&psci_bright_cl5_inhibit, v, release);
+	}
+}
+
+uint64_t psci_smp_cl5_busy_skips(void);
+uint64_t
+psci_smp_cl5_busy_skips(void)
+{
+	return os_atomic_load(&psci_cl5_busy_skips, relaxed);
 }
 
 /* A processor other than the boot processor says how far it has come. */

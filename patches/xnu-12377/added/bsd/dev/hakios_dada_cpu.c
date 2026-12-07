@@ -559,6 +559,8 @@ static volatile int      g_cl5_backoff_en = 1;     /* 0=v54 legacy, 1=Wave-22 br
 static volatile uint32_t g_stat_cl5_backoff_lvl;   /* active bright CL5 storm backoff tier (0..3) */
 static volatile uint64_t g_stat_cl5_backoff_trips; /* total Wave-22 bright CL5 backoff activations */
 static volatile uint64_t g_stat_touch_dark_ignored;/* dark-screen stray touch hints dropped before PSCI/idle clobber */
+static volatile uint32_t g_stat_cl5_busy_inh;      /* active Wave-24 bright high-concurrency CL5 inhibit */
+static volatile uint64_t g_stat_prime_ramp_damps;  /* total Wave-24 non-touch Prime ramp/thermal dampings */
 
 static inline bool dada_cpu_touch_hint_allowed_w22(bool gov_running, bool panel_dark);
 
@@ -1094,7 +1096,9 @@ cpu_thread(void *arg, wait_result_t w __unused)
 		in[1] = dom[d].top_sustained;
 		r = scmi(SCMI_PERF, 7, in, 2, out, 8, &n);
 		in[0] = d;
-		(void)scmi(SCMI_PERF, 8, in, 1, out + 4, 4, &n);
+		if (scmi(SCMI_PERF, 8, in, 1, out + 4, 4, &n) == 0 && n > 1 && out[4] == 0u && out[5] < dom[d].levels) {
+			dom[d].now = out[5];
+		}
 		say("domain %u asked for level %u (%u kHz): %d/%d, level now %d\n", d, dom[d].top_sustained,
 		    dom[d].khz[dom[d].top_sustained], r, (int)out[0], (int)out[5]);
 	}
@@ -2337,6 +2341,118 @@ dada_quiet_light_update_w22(int eff_mode, int profile, bool panel_dark, uint32_t
 }
 /* ---- End pure v58-w22 CPU CL5 anti-storm backoff, quiet-light & GPU ceiling helpers ---- */
 
+/* ---- Pure v58-w24 bright CL5 concurrency inhibit & Prime thermal ramp damping (host-testable, FP_ARITH=0) ---- */
+#define DADA_CL5_INH_PRIME_EMA_HI_W24   250u    /* >=25% Prime EWMA inhibits bright Prime CL5 */
+#define DADA_CL5_INH_PRIME_SUM_HI_W24   450u    /* >=45% combined dual-Prime load inhibits bright CL5 */
+#define DADA_CL5_INH_PERF_EMA_HI_W24    550u    /* >=55% Perf EWMA (boot/compute IPI storm) inhibits bright CL5 */
+#define DADA_CL5_INH_HOLD_MS_W24        400u    /* 400 ms cooldown after burst before re-arming bright CL5 */
+
+#define DADA_PRIME_RAMP_HOT_DC_W24      780     /* 78.0 C passive SoC: tighten non-touch Prime step to +1 OPP/tick */
+#define DADA_PRIME_SOFT_WARM_DC_W24     820     /* 82.0 C passive SoC: non-touch Prime pre-throttle soft cap */
+#define DADA_PRIME_SOFT_HOT_DC_W24      850     /* 85.0 C passive SoC: tighter non-touch Prime pre-throttle soft cap */
+#define DADA_PRIME_SOFT_WARM_KHZ_W24    2880000u
+#define DADA_PRIME_SOFT_HOT_KHZ_W24     2668800u
+
+struct dada_bright_cl5_inhibit_w24 {
+	uint32_t hold_ms;
+	uint8_t  active;
+};
+
+/*
+ * Seed governor starting OPP from real SCMI hardware level (when valid and <= top_sustained)
+ * instead of blindly assuming top_sustained (eliminates tick-1 3.07/3.53 GHz demand hallucination).
+ */
+static inline uint32_t
+dada_cpu_init_level_w24(uint32_t hw_now, uint32_t top_sustained, uint32_t levels)
+{
+	if (levels > 0u && hw_now < levels && hw_now <= top_sustained) {
+		return hw_now;
+	}
+	return top_sustained;
+}
+
+/*
+ * Wave-24 bright-screen high-concurrency CL5 inhibit (decoupled from interactive C4 floor):
+ *   - While panel_dark==true or disabled: ALWAYS false (100% preserves dark Core-0/CL5 residency).
+ *   - While bright under active Prime/Perf concurrency (e.g. boot 34..44% Prime / 55..65% Perf):
+ *     suppresses doomed bright Prime CL5 power-collapses & EL3 PSCI_DENIED traps while keeping
+ *     C4 retention active at the 1000 us quiet floor.
+ *   - Releases cleanly 400 ms after concurrency subsides so quiet-bright Prime CL5 resumes.
+ */
+static inline bool
+dada_bright_cl5_inhibit_update_w24(struct dada_bright_cl5_inhibit_w24 *st, bool enabled,
+    bool panel_dark, uint32_t window_ms, uint32_t prime_ema, uint32_t prime_busy_sum, uint32_t perf_ema)
+{
+	if (st == NULL) {
+		return false;
+	}
+	if (!enabled || panel_dark) {
+		st->hold_ms = 0u;
+		st->active = 0u;
+		return false;
+	}
+	bool high_conc = (prime_ema >= DADA_CL5_INH_PRIME_EMA_HI_W24) ||
+	    (prime_busy_sum >= DADA_CL5_INH_PRIME_SUM_HI_W24) ||
+	    (perf_ema >= DADA_CL5_INH_PERF_EMA_HI_W24);
+	if (high_conc) {
+		st->hold_ms = DADA_CL5_INH_HOLD_MS_W24;
+		st->active = 1u;
+		return true;
+	}
+	if (st->hold_ms > 0u) {
+		uint32_t dt = (window_ms < WINDOW_MS) ? WINDOW_MS : (window_ms > 60000u ? 60000u : window_ms);
+		st->hold_ms = (dt >= st->hold_ms) ? 0u : (st->hold_ms - dt);
+		st->active = (st->hold_ms > 0u) ? 1u : 0u;
+		return st->active != 0u;
+	}
+	st->active = 0u;
+	return false;
+}
+
+/*
+ * Wave-24 thermal-aware non-touch Prime ramp damping above V^2*f knee:
+ *   - 100% bypassed for Perf (domain!=1), active touch (touch_stage!=0), Gaming (profile==2),
+ *     legacy (eff_mode<=0), dark screen, or sub-knee requests (want_lvl<=knee_lvl).
+ *   - Smooths 1-tick non-touch 2.25->3.53 GHz Prime teleports (+2 OPP/20ms cool -> full 3.53 GHz
+ *     in 60 ms on sustained Geekbench/compute; +1 OPP/20ms at passive >=78 C) and applies a gentle
+ *     pre-throttle soft ceiling (<=2.88 GHz @ >=82 C, <=2.67 GHz @ >=85 C, passive fan<40% only)
+ *     to shave boot/burst junction spikes before hitting the 90 C hard thermal cliff.
+ */
+static inline uint32_t
+dada_cpu_prime_ramp_damp_lvl_w24(int eff_mode, int profile, uint32_t domain, bool panel_dark,
+    uint32_t touch_stage, int32_t soc_temp_dc, int fan_duty, uint32_t cur_lvl, uint32_t want_lvl,
+    uint32_t knee_lvl, uint32_t max_lvl, const uint32_t *khz)
+{
+	if (domain != 1u || eff_mode <= 0 || profile == 2 || panel_dark || touch_stage != 0u ||
+	    khz == NULL || max_lvl == 0u || want_lvl <= knee_lvl) {
+		return want_lvl;
+	}
+	if (want_lvl > max_lvl) {
+		want_lvl = max_lvl;
+	}
+	bool valid_temp = (soc_temp_dc > -2000 && soc_temp_dc < 1500);
+	bool passive = (fan_duty < 40);
+	bool hot_passive = valid_temp && passive && (soc_temp_dc >= DADA_PRIME_RAMP_HOT_DC_W24);
+
+	if (want_lvl > cur_lvl) {
+		uint32_t step = hot_passive ? 1u : 2u;
+		uint32_t base = (cur_lvl > knee_lvl) ? cur_lvl : knee_lvl;
+		uint32_t limit = (base <= max_lvl - step) ? (base + step) : max_lvl;
+		if (want_lvl > limit) {
+			want_lvl = limit;
+		}
+	}
+	if (valid_temp && passive && soc_temp_dc >= DADA_PRIME_SOFT_WARM_DC_W24) {
+		uint32_t soft_khz = (soc_temp_dc >= DADA_PRIME_SOFT_HOT_DC_W24)
+		    ? DADA_PRIME_SOFT_HOT_KHZ_W24 : DADA_PRIME_SOFT_WARM_KHZ_W24;
+		while (want_lvl > knee_lvl && khz[want_lvl] > soft_khz) {
+			want_lvl--;
+		}
+	}
+	return want_lvl;
+}
+/* ---- End pure v58-w24 bright CL5 concurrency inhibit & Prime thermal ramp damping ---- */
+
 /* Pure-integer GPU DVFS step helper: when screen is on and GPU load spikes >70%
  * (e.g. app-launch zoom/blur after tap boost ends), jump immediately to at least
  * gpu_boost (734 MHz) instead of crawling from 342 MHz over 100+ ms, while keeping
@@ -2395,6 +2511,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 	uint64_t gpu_submits_was = (hakios_dada_gpu_total_submits != NULL) ? hakios_dada_gpu_total_submits() : 0ull;
 	bool gpu_dark_idle = false, gpu_bright_idle = false, acv_dropped = false, quiet_light = false;
 	struct dada_cl5_backoff_w22 cl5_bo = { 0 };
+	struct dada_bright_cl5_inhibit_w24 cl5_inh = { 0 };
 	uint32_t ddr_dark_arg = ddr_dark_ib;
 	bool ddr_dark_explicit = false;
 	(void)PE_parse_boot_argn("dadacpu_log", &gov_log, sizeof(gov_log));
@@ -2491,7 +2608,7 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		    pcfg.cpu_too_hot_dc, gpu_mhz[gpu_high], gpu_mhz[gpu_low], touch_boost_ms, boost_khz);
 	}
 	for (uint32_t d = 0; d < domains; d++) {
-		level[d] = dom[d].top_sustained;
+		level[d] = dada_cpu_init_level_w24(dom[d].now, dom[d].top_sustained, dom[d].levels);
 		cap[d] = dom[d].top_sustained;
 	}
 	g_gov_running = true;
@@ -2831,6 +2948,17 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 				}
 			}
 			want = MIN(want, eff_cap[d]);
+			if (d == 1u) {
+				uint32_t knee_lvl = dada_cpu_level_for_max_khz(dom[d].khz, dom[d].levels,
+				    dom[d].top_sustained, knee_khz);
+				uint32_t damped = dada_cpu_prime_ramp_damp_lvl_w24(eff_mode, g_cpu_profile, d,
+				    panel_dark, touch_stage, temp, fan_duty_now, level[d], want, knee_lvl,
+				    eff_cap[d], dom[d].khz);
+				if (damped < want) {
+					want = damped;
+					__atomic_add_fetch(&g_stat_prime_ramp_damps, 1ull, __ATOMIC_RELAXED);
+				}
+			}
 			if (short_sample && touch_woken && want < level[d]) {
 				/* Early touch wake only boosts upward; never step down on a sub-window wake. */
 				want = level[d];
@@ -2863,6 +2991,18 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			          touch_stage, p0_dem, p1_dem, gpu_ema, window_ms, &quiet_light_ticks);
 			if (hakios_cpu_idle_set_quiet_light != NULL) {
 				hakios_cpu_idle_set_quiet_light(quiet_light);
+			}
+			{
+				extern void hakios_psci_set_bright_cl5_inhibit(bool inhibit) __attribute__((weak));
+				uint32_t p0_ema = domains > 0 ? cpu_ema[0] : 0u;
+				uint32_t p1_ema = domains > 1 ? cpu_ema[1] : 0u;
+				uint32_t p1_sum = domains > 1 ? busy_sum[1] : 0u;
+				bool inh = dada_bright_cl5_inhibit_update_w24(&cl5_inh, g_cl5_backoff_en != 0,
+				    panel_dark, short_sample ? 0u : window_ms, p1_ema, p1_sum, p0_ema);
+				g_stat_cl5_busy_inh = inh ? 1u : 0u;
+				if (hakios_psci_set_bright_cl5_inhibit != NULL) {
+					hakios_psci_set_bright_cl5_inhibit(inh);
+				}
 			}
 		}
 
@@ -3313,10 +3453,14 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		}
 	}
 	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
+		extern uint64_t psci_smp_cl5_busy_skips(void) __attribute__((weak));
+		uint64_t cl5_bsk = (psci_smp_cl5_busy_skips != NULL) ? psci_smp_cl5_busy_skips() : 0ull;
 		int extra4 = snprintf(buf + len, sizeof(buf) - (size_t)len,
-		    " cl5_bo=%u/%llu td_ign=%llu", g_stat_cl5_backoff_lvl,
+		    " cl5_bo=%u/%llu td_ign=%llu cl5_inh=%u/%llu pr_damp=%llu", g_stat_cl5_backoff_lvl,
 		    (unsigned long long)__atomic_load_n(&g_stat_cl5_backoff_trips, __ATOMIC_RELAXED),
-		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED));
+		    (unsigned long long)__atomic_load_n(&g_stat_touch_dark_ignored, __ATOMIC_RELAXED),
+		    g_stat_cl5_busy_inh, (unsigned long long)cl5_bsk,
+		    (unsigned long long)__atomic_load_n(&g_stat_prime_ramp_damps, __ATOMIC_RELAXED));
 		if (extra4 > 0) {
 			len += extra4;
 		}
