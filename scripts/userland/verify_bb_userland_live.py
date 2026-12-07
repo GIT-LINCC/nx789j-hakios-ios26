@@ -1641,12 +1641,42 @@ def _natural_wave_sort_key(name: str) -> Tuple[Tuple[int, Any], ...]:
     return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p != "")
 
 
-def load_trend_dir_entries(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
-    """Read-only auto-discovery of chronological wave verdicts/bundles in `trend_dir` (natural wave order)."""
+def _canonical_wave_key(name: str) -> str:
+    """Canonicalize flat JSON stems and signed bundle dir names for same-wave deduplication."""
+    s = re.sub(r"[_\s]+", "-", name.strip().lower())
+    s = re.sub(r"(?:-(?:bundle|signed|verdict|archive))+$", "", s)
+    return s or name.strip().lower()
+
+
+def load_trend_dir_entries(
+    trend_dir: pathlib.Path,
+    *,
+    verify_bundles: bool = True,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Read-only auto-discovery of chronological wave verdicts/bundles in `trend_dir`.
+
+    Deduplicates same-wave flat JSON vs signed bundle subdirectory pairs by strictly
+    preferring the 7-gate verified signed bundle. Any tampered signed bundle fails closed.
+    """
     if not trend_dir.exists() or not trend_dir.is_dir() or trend_dir.is_symlink():
         raise ValueError(f"--trend-dir path must be an existing non-symlink directory: {trend_dir}")
 
-    discovered: List[Tuple[str, Dict[str, Any]]] = []
+    # Map canonical wave key -> (is_signed_bundle, label, obj)
+    by_wave: Dict[str, Tuple[bool, str, Dict[str, Any]]] = {}
+
+    def _consider(label: str, obj: Dict[str, Any], is_signed: bool) -> None:
+        ckey = _canonical_wave_key(label)
+        existing = by_wave.get(ckey)
+        if existing is None:
+            by_wave[ckey] = (is_signed, label, obj)
+            return
+        ex_signed, ex_label, _ = existing
+        # Strictly prefer 7-gate verified signed bundle over flat/unsigned JSON; deterministic tie-break
+        if is_signed and not ex_signed:
+            by_wave[ckey] = (is_signed, label, obj)
+        elif is_signed == ex_signed and _natural_wave_sort_key(label) < _natural_wave_sort_key(ex_label):
+            by_wave[ckey] = (is_signed, label, obj)
+
     for child in sorted(trend_dir.iterdir(), key=lambda p: _natural_wave_sort_key(p.name)):
         if child.is_symlink() or child.name.startswith("."):
             continue
@@ -1658,33 +1688,52 @@ def load_trend_dir_entries(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str,
             except Exception:
                 continue
             if isinstance(obj, dict) and obj.get("schema") in VALID_TREND_INPUT_SCHEMAS:
-                discovered.append((child.stem, obj))
+                _consider(child.stem, obj, is_signed=False)
         elif child.is_dir():
-            cand_files: List[pathlib.Path] = []
             man_p = child / "bundle_manifest.json"
+            sums_p = child / "SHA256SUMS.txt"
+            is_signed = (
+                man_p.is_file() and not man_p.is_symlink()
+                and sums_p.is_file() and not sums_p.is_symlink()
+            )
+            man_prim_schema = ""
+            cand_files: List[pathlib.Path] = []
             if man_p.is_file() and not man_p.is_symlink():
                 try:
                     man = json.loads(man_p.read_text(encoding="utf-8"))
-                    prim_rel = str(man.get("primary_artifact") or "") if isinstance(man, dict) else ""
-                    s_ok, fp, _ = _is_safe_bundle_relpath(child, prim_rel)
-                    if s_ok and fp is not None and fp.is_file():
-                        cand_files.append(fp)
+                    if isinstance(man, dict):
+                        man_prim_schema = str(man.get("primary_schema") or "")
+                        prim_rel = str(man.get("primary_artifact") or "")
+                        s_ok, fp, _ = _is_safe_bundle_relpath(child, prim_rel)
+                        if s_ok and fp is not None and fp.is_file():
+                            cand_files.append(fp)
                 except Exception:
-                    pass
+                    if is_signed and verify_bundles:
+                        raise ValueError(f"Tampered signed bundle in --trend-dir: {child.name}: invalid bundle_manifest.json")
+            if is_signed and verify_bundles and man_prim_schema in ("", *VALID_TREND_INPUT_SCHEMAS):
+                vb = verify_bb_userland_bundle(child, require_pass=False)
+                if vb["verdict"] != "PASS":
+                    raise ValueError(
+                        f"Tampered signed bundle in --trend-dir: {child.name}: {vb['failures'][:2]}"
+                    )
             for pname in ("bb_userland_verdict.json", "bb_userland_series.json", "bb_userland_serial.json"):
                 fp = child / pname
                 if fp.is_file() and not fp.is_symlink() and fp not in cand_files:
                     cand_files.append(fp)
+            matched_obj: Optional[Dict[str, Any]] = None
             for fp in cand_files:
                 try:
                     obj = json.loads(fp.read_text(encoding="utf-8"))
                 except Exception:
                     continue
                 if isinstance(obj, dict) and obj.get("schema") in VALID_TREND_INPUT_SCHEMAS:
-                    discovered.append((child.name, obj))
+                    matched_obj = obj
                     break
+            if matched_obj is not None:
+                _consider(child.name, matched_obj, is_signed=is_signed)
 
-    discovered.sort(key=lambda item: _natural_wave_sort_key(item[0]))
+    ordered = sorted(by_wave.items(), key=lambda kv: _natural_wave_sort_key(kv[0]))
+    discovered = [(lbl, obj) for _, (_, lbl, obj) in ordered]
     if len(discovered) < 2:
         raise ValueError(
             f"--trend-dir {trend_dir} requires at least 2 valid wave verdict JSONs, found {len(discovered)}"
@@ -2382,6 +2431,60 @@ def run_offline_trend_suite(fixture: str) -> Dict[str, Any]:
             total_failed += 1
             all_ok = False
             failures.append(f"trend-dir-natural-order: labels={td_labels} verdict={td_res['verdict']}")
+
+    # 5th positive suite: same-wave dual-source dedup preferring 7-gate verified signed bundle over flat JSON
+    with tempfile.TemporaryDirectory(prefix="bb_trend_dedup_ci_") as td:
+        droot = pathlib.Path(td)
+        _write_lf(droot / "v58-wave6.json", json.dumps(v_w6, indent=2) + "\n")
+        _write_lf(droot / "v58-wave7.json", json.dumps(v_w6, indent=2) + "\n")  # stale flat boot-ready (ims=0)
+        export_bb_userland_bundle(v_ims, droot / "v58-wave7_bundle")            # verified signed ims-ready (ims>=1)
+        _write_lf(droot / "v58-wave10.json", json.dumps(v_w7, indent=2) + "\n")
+        dd_entries = load_trend_dir_entries(droot, verify_bundles=True)
+        dd_labels = [lbl for lbl, _ in dd_entries]
+        dd_res = compute_bb_userland_trend(dd_entries)
+        dd_ok = (
+            dd_labels == ["v58-wave6", "v58-wave7_bundle", "v58-wave10"]
+            and dd_res["verdict"] == "PASS"
+            and dd_res["status"] == "IMPROVED"
+            and len(dd_res["rows"]) == 3
+            and int(dd_res["rows"][1]["ims_patch_count"]) >= 1
+        )
+        profiles["trend-dir-signed-dedup"] = {
+            "verdict": "PASS" if dd_ok else "FAIL",
+            "status": dd_res["status"],
+            "wave_count": dd_res["wave_count"],
+            "checks_passed": dd_res["checks_passed"],
+            "checks_failed": dd_res["checks_failed"],
+        }
+        total_imps += int(dd_res["improvement_count"])
+        if dd_ok:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append(f"trend-dir-signed-dedup: labels={dd_labels} verdict={dd_res['verdict']}")
+
+    # 6th negative guard: tampered signed bundle in --trend-dir MUST fail closed (never silently fall back to flat JSON)
+    with tempfile.TemporaryDirectory(prefix="bb_trend_tamper_ci_") as td:
+        broot = pathlib.Path(td)
+        _write_lf(broot / "v58-wave6.json", json.dumps(v_w6, indent=2) + "\n")
+        _write_lf(broot / "v58-wave7.json", json.dumps(v_w6, indent=2) + "\n")
+        bsub = broot / "v58-wave7_bundle"
+        export_bb_userland_bundle(v_ims, bsub)
+        vp = bsub / "bb_userland_verdict.json"
+        _write_lf(vp, vp.read_text(encoding="utf-8") + " \n")
+        caught_tamper = False
+        try:
+            load_trend_dir_entries(broot, verify_bundles=True)
+        except ValueError as exc:
+            caught_tamper = "Tampered signed bundle" in str(exc)
+        neg_results["trend-dir-tampered-bundle-rejected"] = "CAUGHT" if caught_tamper else "MISSED"
+        if caught_tamper:
+            total_passed += 1
+        else:
+            total_failed += 1
+            all_ok = False
+            failures.append("trend-dir-tampered-bundle-rejected: expected ValueError on tampered signed bundle")
 
     for name, entries, req_code in neg_specs:
         res = compute_bb_userland_trend(entries)

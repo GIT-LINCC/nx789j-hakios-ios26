@@ -545,7 +545,7 @@ main(void)
 		}
 	}
 
-	/* CXX-4a: 12-thread strict-oracle stress (6 Verifiers + 6 Mergers x 3,000 = 36,000 concurrent ops) */
+	/* CXX-4a: 12-thread strict-oracle stress (6 Verifiers + 6 Mergers x 3,500 = 42,000 concurrent ops) */
 	rw_bb26_host_set_gates(1, 1);
 	rw_bb26_host_set_oom_after(-1);
 	rw_bb26_host_reset_counters();
@@ -556,7 +556,7 @@ main(void)
 		for (uint32_t t = 0u; t < 12u; t++) {
 			cfgs[t].tid = t;
 			cfgs[t].role = (t < 6u) ? ROLE_VERIFIER : ROLE_STRICT_MERGER;
-			cfgs[t].iters = 3000u;
+			cfgs[t].iters = 3500u;
 			CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
 		}
 		for (uint32_t t = 0u; t < 12u; t++) {
@@ -569,10 +569,10 @@ main(void)
 
 	uint32_t ims_strict = 0u, sms_strict = 0u, bypass_strict = 0u;
 	rw_bb26_host_get_counters(&ims_strict, &sms_strict, &bypass_strict);
-	CXX_ASSERT(bypass_strict >= 18000u);
-	CXX_ASSERT(ims_strict >= 7000u && sms_strict >= 3500u);
+	CXX_ASSERT(bypass_strict >= 21000u);
+	CXX_ASSERT(ims_strict >= 8000u && sms_strict >= 4000u);
 
-	/* CXX-4b: 16-thread Chaos Storm (4 Verifiers + 6 Chaos Mergers + 2 Gate Togglers + 2 OOM + 2 RB-Tree x 1,500 = 24,000 ops) */
+	/* CXX-4b: 16-thread Chaos Storm (4 Verifiers + 6 Chaos Mergers + 2 Gate Togglers + 2 OOM + 2 RB-Tree x 1,875 = 30,000 ops) */
 	g_mt_failures.store(0u, std::memory_order_relaxed);
 	g_mt_oom_unwinds.store(0u, std::memory_order_relaxed);
 	g_mt_rbtree_ops.store(0u, std::memory_order_relaxed);
@@ -592,7 +592,7 @@ main(void)
 			} else {
 				cfgs[t].role = ROLE_RBTREE;
 			}
-			cfgs[t].iters = 1500u;
+			cfgs[t].iters = 1875u;
 			CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
 		}
 		for (uint32_t t = 0u; t < 16u; t++) {
@@ -607,9 +607,9 @@ main(void)
 
 	uint32_t oom_phase4b = g_mt_oom_unwinds.load(std::memory_order_acquire);
 	uint32_t rbt_phase4b = g_mt_rbtree_ops.load(std::memory_order_acquire);
-	CXX_ASSERT(oom_phase4b >= 1200u && rbt_phase4b == 3000u);
+	CXX_ASSERT(oom_phase4b >= 1500u && rbt_phase4b == 3750u);
 
-	/* CXX-6 (Wave 13-14): 16-thread Deep-Nested 1..8-Level Re-entrancy + Malformed CarrierBundle Storm (40,000 ops) */
+	/* CXX-6 (Wave 13-15): 16-thread Deep-Nested 1..8-Level Re-entrancy + Malformed CarrierBundle Storm (48,000 ops) */
 	g_mt_failures.store(0u, std::memory_order_relaxed);
 	g_mt_nested_ops.store(0u, std::memory_order_relaxed);
 	{
@@ -628,7 +628,7 @@ main(void)
 			} else {
 				cfgs[t].role = ROLE_RBTREE;
 			}
-			cfgs[t].iters = 2500u; /* 16 x 2500 = 40,000 ops -> 100,000 total C++17 concurrent ops */
+			cfgs[t].iters = 3000u; /* 16 x 3000 = 48,000 ops -> 120,000 total C++17 concurrent ops */
 			CXX_ASSERT(pthread_create(&threads[t], nullptr, mt_worker_entry, &cfgs[t]) == 0);
 		}
 		for (uint32_t t = 0u; t < 16u; t++) {
@@ -646,10 +646,10 @@ main(void)
 	uint32_t oom_cnt = g_mt_oom_unwinds.load(std::memory_order_acquire);
 	uint32_t rbt_cnt = g_mt_rbtree_ops.load(std::memory_order_acquire);
 	uint32_t nested_cnt = g_mt_nested_ops.load(std::memory_order_acquire);
-	CXX_ASSERT(oom_cnt >= 2500u && rbt_cnt == 8000u && nested_cnt == 30000u);
+	CXX_ASSERT(oom_cnt >= 3000u && rbt_cnt == 9750u && nested_cnt == 36000u);
 
 	std::printf(
-	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress (6/6 suites, up to 16 threads, depth 1..8, 100000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u nested=%u, 0 leaks, ASan+LSan+UBSan/TSan clean)\n",
+	    "[PASS] inject_bb26_cxx host C++17 MT+RAII+OOM+Chaos+Reentrancy stress (6/6 suites, up to 16 threads, depth 1..8, 120000 concurrent ops, ims=%u sms=%u verify_bypass=%u oom_unwind=%u rbtree=%u nested=%u, 0 leaks, ASan+LSan+UBSan/TSan clean)\n",
 	    ims_cnt, sms_cnt, bypass_cnt, oom_cnt, rbt_cnt, nested_cnt);
 	return 0;
 }
