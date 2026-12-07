@@ -1066,10 +1066,10 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     assert obj_all["verdict"] == "PASS"
     assert obj_all["zero_pii_ok"] is True
     assert obj_all["lun5_touched"] is False
-    assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 125
-    assert obj_all["readonly_guard_checks"] >= 8
+    assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 145
+    assert obj_all["readonly_guard_checks"] >= 16
     neg = obj_all["negative_guards"]
-    assert len(neg) >= 10 and all(v == "CAUGHT" for v in neg.values()), f"Negative guard missed: {neg}"
+    assert len(neg) >= 11 and all(v == "CAUGHT" for v in neg.values()), f"Negative guard missed: {neg}"
 
     p_ser = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "series-all"],
@@ -1091,9 +1091,9 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     assert p_log.returncode == 0, f"serial-all failed:\n{p_log.stdout}\n{p_log.stderr}"
     obj_log = json.loads(p_log.stdout)
     assert obj_log["schema"] == "nx789j.efsgate.serial.v1" and obj_log["verdict"] == "PASS"
-    assert obj_log["checks_failed"] == 0 and obj_log["checks_passed"] >= 30
+    assert obj_log["checks_failed"] == 0 and obj_log["checks_passed"] >= 45
     neg_log = obj_log["negative_guards"]
-    assert len(neg_log) >= 6 and all(v == "CAUGHT" for v in neg_log.values()), f"Serial negative guard missed: {neg_log}"
+    assert len(neg_log) >= 9 and all(v == "CAUGHT" for v in neg_log.values()), f"Serial negative guard missed: {neg_log}"
 
     p_diff = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "diff-all"],
@@ -1104,9 +1104,9 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
     obj_diff = json.loads(p_diff.stdout)
     assert obj_diff["schema"] == "nx789j.efsgate.diff.v1" and obj_diff["verdict"] == "PASS"
     assert obj_diff["has_regression"] is False
-    assert obj_diff["checks_failed"] == 0 and obj_diff["checks_passed"] >= 30
+    assert obj_diff["checks_failed"] == 0 and obj_diff["checks_passed"] >= 40
     neg_diff = obj_diff["negative_guards"]
-    assert len(neg_diff) >= 8 and all(v == "CAUGHT" for v in neg_diff.values()), f"Diff negative guard missed: {neg_diff}"
+    assert len(neg_diff) >= 10 and all(v == "CAUGHT" for v in neg_diff.values()), f"Diff negative guard missed: {neg_diff}"
 
     # 5c. Real C hakios_bb_efs_format_status() -> Python --stdin (4 single-shot) + --series-stdin (2 time-series) E2E
     e2e_matrix = (
@@ -1393,15 +1393,191 @@ def gate5_verify_efsgate_live_contract(c_bundles: dict[str, str]) -> None:
         reg_codes = {r["code"] for r in cmp_bad_obj["regressions"]}
         assert "SAFETY_LUN5_BREACH" in reg_codes and "SSR_ROLLBACK_ERR_INCREASE" in reg_codes
         bad_h_txt = diff_bad_html.read_text(encoding="utf-8")
-        assert "<svg" in bad_h_txt and "<script" not in bad_h_txt.lower()
+        assert bad_h_txt and "<svg" in bad_h_txt and "<script" not in bad_h_txt.lower()
         assert "http://" not in bad_h_txt and "https://" not in bad_h_txt
         assert diff_bad_html.read_bytes().count(b"\r") == 0 and diff_bad_md.read_bytes().count(b"\r") == 0
 
+        # 5e. Wave 10: Real-hardware >=128 binary counter U+FFFD auto/always/never readonly shell fallback
+        fb_log = td_p / "shell_fb_calls.jsonl"
+        mock_hot_fb = td_p / "mock_hot_fb.py"
+        mock_hot_fb.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, struct, sys\n"
+            f"LOG = {str(fb_log)!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(LOG, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(args) + '\\n')\n"
+            "VALS = {\n"
+            "  'kern.hakios_bb_efs.status': 'en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=1 denied=200 v_ok=384 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=5 wr=0',\n"
+            "  'kern.hakios_bb_efs.denied': 200,\n"
+            "  'kern.hakios_bb_efs.verify_ok': 384,\n"
+            "  'kern.hakios_bb_efs.verify_fail': 0,\n"
+            "  'kern.hakios_bb_efs.tamper_latched': 0,\n"
+            "  'kern.hakios_bb_efs.dirty_mask': 0,\n"
+            "  'kern.hakios_bb_efs.epoch': 0,\n"
+            "  'kern.hakios_bb_efs.rollbacks': 0,\n"
+            "  'kern.hakios_bb_efs.rollback_errs': 0,\n"
+            "  'kern.hakios_bb_efs.iovec_rejected': 0,\n"
+            "  'kern.hakios_bb_efs.fsg_ro_blocked': 0,\n"
+            "  'kern.redwood.ufs_write_refused': 200,\n"
+            "  'kern.redwood.ufs_write_errors': 0,\n"
+            "  'kern.redwood.ufs_var_ready': 1,\n"
+            "  'kern.redwood.ufs_var_errors': 0,\n"
+            "}\n"
+            "if args[2] == 'sysctl':\n"
+            "    key = args[3]\n"
+            "    v = VALS[key]\n"
+            "    if isinstance(v, str):\n"
+            "        raw = v.encode('utf-8') + b'\\x00'\n"
+            "    elif key in ('kern.hakios_bb_efs.tamper_latched', 'kern.hakios_bb_efs.dirty_mask', 'kern.hakios_bb_efs.epoch', 'kern.redwood.ufs_var_ready'):\n"
+            "        raw = struct.pack('<I', v).decode('utf-8', errors='replace').encode('utf-8')\n"
+            "    else:\n"
+            "        raw = struct.pack('<Q', v).decode('utf-8', errors='replace').encode('utf-8')\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + raw + b'\\n')\n"
+            "elif args[2] == 'run':\n"
+            "    assert args[3] == '/var/jb/usr/bin/sh' and args[4] == '-c', f'bad run args: {args}'\n"
+            "    cmd_s = args[5]\n"
+            "    assert 'sysctl -n ' in cmd_s and 'sysctl -w' not in cmd_s and ';' in cmd_s\n"
+            "    key = cmd_s.rsplit('sysctl -n ', 1)[1].strip()\n"
+            "    print(VALS[key])\n"
+            "    print('[exit=0]')\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # auto mode: ONLY the 3 >=128 U+FFFD-corrupted keys (denied=200, verify_ok=384, ufs_write_refused=200) use shell fallback
+        p_fb_auto = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(mock_hot_fb),
+                "--com7-shell-fallback", "auto",
+                "--expect-profile", "gate-refusal-audited",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_fb_auto.returncode == 0, f"shell-fallback auto failed:\n{p_fb_auto.stdout}\n{p_fb_auto.stderr}"
+        fb_auto_obj = json.loads(p_fb_auto.stdout)
+        assert fb_auto_obj["verdict"] == "PASS" and fb_auto_obj["readonly"] is True
+        assert fb_auto_obj["parsed"]["efs_discrete"]["verify_ok"] == 384
+        assert fb_auto_obj["parsed"]["efs_discrete"]["denied"] == 200
+        assert fb_auto_obj["parsed"]["ufs_discrete"]["ufs_write_refused"] == 200
+        auto_calls = [json.loads(ln) for ln in fb_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        auto_runs = [c for c in auto_calls if c[2] == "run"]
+        assert len(auto_runs) == 3, f"Expected exactly 3 auto shell fallbacks for >=128 counters, got {len(auto_runs)}: {auto_runs}"
+        for rc_args in auto_runs:
+            assert rc_args[3] == "/var/jb/usr/bin/sh" and rc_args[4] == "-c"
+            vmod.assert_readonly_shell_cmd(rc_args[5])
+
+        # always mode: all 15 queries via strictly whitelisted shell fallback, 0 sysctl binary calls
+        fb_log.unlink()
+        p_fb_all = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(mock_hot_fb),
+                "--com7-shell-fallback", "always",
+                "--expect-profile", "gate-refusal-audited",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_fb_all.returncode == 0, f"shell-fallback always failed:\n{p_fb_all.stdout}\n{p_fb_all.stderr}"
+        fb_all_obj = json.loads(p_fb_all.stdout)
+        assert fb_all_obj["verdict"] == "PASS" and fb_all_obj["parsed"]["ufs_discrete"]["ufs_write_refused"] == 200
+        all_calls = [json.loads(ln) for ln in fb_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(all_calls) == len(vmod.COM7_QUERY_ORDER) and all(c[2] == "run" for c in all_calls)
+
+        # never mode: 0 run calls; redundant corrupted EFS keys omitted, status stays authoritative
+        fb_log.unlink()
+        p_fb_never = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "MOCK_COM7",
+                "--hot-py", str(mock_hot_fb),
+                "--com7-shell-fallback", "never",
+                "--expect-profile", "gate-refusal-audited",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_fb_never.returncode == 0, f"shell-fallback never failed:\n{p_fb_never.stdout}\n{p_fb_never.stderr}"
+        never_calls = [json.loads(ln) for ln in fb_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert all(c[2] == "sysctl" for c in never_calls)
+
+        # 5f. Wave 10: Desensitized real-silicon v58-wave6 & v58-wave7 replay suite (COM7 + COM6 + cross-wave diff)
+        p_w6_c7 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "v58-wave6-live-com7"],
+            capture_output=True, text=True,
+        )
+        assert p_w6_c7.returncode == 0, f"v58-wave6-live-com7 failed:\n{p_w6_c7.stdout}\n{p_w6_c7.stderr}"
+        w6_c7_obj = json.loads(p_w6_c7.stdout)
+        assert w6_c7_obj["verdict"] == "PASS" and w6_c7_obj["lun5_touched"] is False and w6_c7_obj["checks_passed"] == 19
+        assert any("10 discrete keys matched" in c.get("detail", "") for c in w6_c7_obj["checks"])
+
+        w6_ser_log = dict((n, t) for n, _p, t in vmod._negative_serial_fixtures())["serial_v58_wave6_qrtr_reclaim"]
+        w7_ser_log = vmod._serial_fixtures()["serial-v58-wave7-ssr-clean"][1]
+        w6_ser_j = td_p / "v58_w6_serial.json"
+        w7_ser_j = td_p / "v58_w7_serial.json"
+        w6_w7_html = td_p / "w6_w7_diff.html"
+        w6_w7_md = td_p / "w6_w7_diff.md"
+
+        p_w6_ser = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--serial-profile", "clean-boot", "--json-out", str(w6_ser_j)],
+            input=w6_ser_log, capture_output=True, text=True,
+        )
+        assert p_w6_ser.returncode == 1, f"v58-wave6 COM6 replay must FAIL on QRTR reclaim/rmts fatal, got rc={p_w6_ser.returncode}"
+        w6_ser_obj = json.loads(p_w6_ser.stdout)
+        assert w6_ser_obj["verdict"] == "FAIL" and w6_ser_obj["zero_pii_ok"] is True and w6_ser_obj["lun5_touched"] is False
+        assert w6_ser_obj["summary"]["qrtr_rmtfs_reclaim_count"] == 2
+        assert w6_ser_obj["summary"]["rmts_iovec_fatal_count"] == 1
+        assert w6_ser_obj["summary"]["rmtfs_shadow_open_count"] == 2
+        assert w6_ser_obj["summary"]["verify_clean_count"] == 1
+
+        p_w7_ser = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--serial-log-stdin", "--serial-profile", "ssr-recovered", "--json-out", str(w7_ser_j)],
+            input=w7_ser_log, capture_output=True, text=True,
+        )
+        assert p_w7_ser.returncode == 0, f"v58-wave7 COM6 replay failed:\n{p_w7_ser.stdout}\n{p_w7_ser.stderr}"
+        w7_ser_obj = json.loads(p_w7_ser.stdout)
+        assert w7_ser_obj["verdict"] == "PASS" and w7_ser_obj["zero_pii_ok"] is True and w7_ser_obj["lun5_touched"] is False
+        assert w7_ser_obj["summary"]["rollback_ok_count"] == 1
+        assert w7_ser_obj["summary"]["qrtr_rmtfs_reclaim_count"] == 0
+        assert w7_ser_obj["summary"]["rmts_iovec_fatal_count"] == 0
+
+        # Forward diff v58-wave6 -> v58-wave7: IMPROVED (rc=0)
+        p_w6_to_w7 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--compare", str(w6_ser_j), str(w7_ser_j),
+                "--report-html", str(w6_w7_html), "--report-md", str(w6_w7_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_w6_to_w7.returncode == 0, f"v58-w6->w7 compare failed:\n{p_w6_to_w7.stdout}\n{p_w6_to_w7.stderr}"
+        w6_to_w7_obj = json.loads(p_w6_to_w7.stdout)
+        assert w6_to_w7_obj["verdict"] == "IMPROVED" and w6_to_w7_obj["has_regression"] is False
+        assert w6_to_w7_obj["metrics_delta"]["qrtr_rmtfs_reclaim_delta"] == -2
+        assert w6_to_w7_obj["metrics_delta"]["rmts_iovec_fatal_delta"] == -1
+        assert w6_w7_html.read_bytes().count(b"\r") == 0 and w6_w7_md.read_bytes().count(b"\r") == 0
+
+        # Reverse diff v58-wave7 -> v58-wave6: REGRESSION (rc=2) with QRTR + RMTS codes & lun5_touched=False
+        p_w7_to_w6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--compare", str(w7_ser_j), str(w6_ser_j)],
+            capture_output=True, text=True,
+        )
+        assert p_w7_to_w6.returncode == 2, f"v58-w7->w6 reverse compare MUST exit rc=2, got {p_w7_to_w6.returncode}"
+        w7_to_w6_obj = json.loads(p_w7_to_w6.stdout)
+        rev_codes = {r["code"] for r in w7_to_w6_obj["regressions"]}
+        assert "SERIAL_QRTR_RMTFS_RECLAIM_NEW" in rev_codes and "SERIAL_RMTS_IOVEC_FATAL_NEW" in rev_codes
+        assert w7_to_w6_obj["lun5_touched"] is False
+
+    tot_off = obj_all["checks_passed"] + obj_ser["checks_passed"] + obj_log["checks_passed"] + obj_diff["checks_passed"]
+    tot_neg = len(neg) + len(neg_ser) + len(neg_log) + len(neg_diff)
     print(
         f"  PASS: verify_efsgate_live.py ({len(vmod.READONLY_ALLOWED_SYSCTLS)}/21 kernel CTLFLAG_RD, "
-        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}=228 offline + "
-        f"{len(neg)+len(neg_ser)+len(neg_log)+len(neg_diff)}/31 neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
-        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO, HTML/SVG/MD XSS-safe)"
+        f"{obj_all['checks_passed']}+{obj_ser['checks_passed']}+{obj_log['checks_passed']}+{obj_diff['checks_passed']}={tot_off} offline + "
+        f"{tot_neg}/{tot_neg} neg CAUGHT, 8/8 real C->Py single+series+diff E2E, "
+        f"{3 * len(vmod.COM7_QUERY_ORDER)}/45 mock --com7-series RO + >=128 shell-fallback + v58-w6/w7 replay, HTML/SVG/MD XSS-safe)"
     )
 
 

@@ -138,16 +138,17 @@ RE_SERIAL_LOADER_GATE = re.compile(
 RE_SERIAL_VERIFY_CLEAN = re.compile(
     r"(?:EFS LUN5 verify(?:\s*\([^)]+\))?:\s*CLEAN|verify_efs\s*[:=]\s*0\b|EFS LUN5 verify\b.*\brc=0\b)"
 )
-RE_SERIAL_SHUTDOWN_CLEAN = re.compile(r"EFS LUN5 verify\s*\(shutdown\):\s*CLEAN")
+RE_SERIAL_SHUTDOWN_CLEAN = re.compile(r"EFS LUN5 verify\s*\((?:shutdown|exit)\):\s*CLEAN", re.IGNORECASE)
 RE_SERIAL_ROLLBACK_OK = re.compile(
-    r"bb_efs:\s+shadow rollback\s+(?:clean|ok|complete|epoch=\d+)",
+    r"bb_efs:\s+shadow rollback\s+(?:mask=0x[0-9a-fA-F]+\s+epoch=\d+|clean|ok|complete|epoch=\d+)",
     re.IGNORECASE,
 )
 RE_SERIAL_DENIED = re.compile(r"(?:bb_efs|bb_efs_gate|nx_ufshc_scsi_write_guard):\s*DENIED\b")
 RE_SERIAL_TAMPER = re.compile(
     r"(?:VERIFY SHA-256 MISMATCH|VERIFY GEOMETRY CHANGED|rollback SHA-256 MISMATCH|"
     r"rollback GEOMETRY MISMATCH|bb_efs:\s*verify FAILED|verify_efs\s*[:=]\s*-1\b|"
-    r"EFS LUN5 verify(?:\s*\([^)]+\))?:\s*FAIL)"
+    r"EFS LUN5 verify(?:\s*\([^)]+\))?:\s*(?:FAIL|MISMATCH))",
+    re.IGNORECASE,
 )
 RE_SERIAL_ZTECFG_BREACH = re.compile(
     r"(?:FATAL:\s*ztecfg|overlaps ztecfg|ztecfg\s+(?:touched|read|written)\b)",
@@ -156,6 +157,56 @@ RE_SERIAL_ZTECFG_BREACH = re.compile(
 RE_SERIAL_BAD_9E_ALLOW = re.compile(
     r"0x9e.*(?:sa=0x(?!10\b)[0-9a-f]+).*allow",
     re.IGNORECASE,
+)
+# Cross-layer QRTR/RMTFS lifecycle & regression patterns matching hakios_nx789j_modem.c (#1081 v58-wave6)
+RE_SERIAL_RMTFS_OPEN_SHADOW = re.compile(
+    r'rmtfs\s+OPEN\s+"(?P<path>[^"]+)"\s*->\s*caller=(?P<caller>\d+)\s*\(EFS-RAM-shadow\b',
+    re.IGNORECASE,
+)
+RE_SERIAL_QRTR_RMTFS_RECLAIM = re.compile(
+    r"QRTR\s+DEL_CLIENT\s+(?P<node>\d+):(?P<port>\d+)\s*->\s*reclaimed\s+(?P<count>[1-9]\d*)\s+rmtfs\s+handle",
+    re.IGNORECASE,
+)
+RE_SERIAL_RMTS_IOVEC_FATAL = re.compile(
+    r"(?:rmts_(?:read|write)_iovec\s+failed|"
+    r"fs_rmts_pm\.c:\d+[^\r\n]*rmts_(?:read|write)_iovec|"
+    r"rmtfs\s+ALLOC_BUFF\s+refused\b|"
+    r"rmtfs\s+OPEN\s+rejected\s+unknown/blocked\s+path\b)",
+    re.IGNORECASE,
+)
+
+# Strictly whitelisted readonly shell fallback for >=128 binary sysctl counters corrupted by hot.py UTF-8 replace
+READONLY_SHELL_BIN = "/var/jb/usr/bin/sh"
+READONLY_SHELL_PATH_EXPORT = (
+    "export PATH=/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/bin:/usr/sbin:/sbin:/usr/bin:/bin; "
+)
+VALID_SHELL_FALLBACK_MODES = ("auto", "always", "never")
+RE_READONLY_SHELL_SYSCTL_CMD = re.compile(
+    r"^" + re.escape(READONLY_SHELL_PATH_EXPORT) + r"sysctl -n (?P<key>(?:kern\.hakios_bb_efs|kern\.redwood)\.[a-z0-9_]+)$"
+)
+FORBIDDEN_SHELL_TOKENS = (
+    "sysctl -w",
+    "nvram",
+    "reboot",
+    "shutdown",
+    "halt",
+    "rm ",
+    "dd ",
+    "mv ",
+    "cp ",
+    "chmod",
+    "chown",
+    "tee ",
+    ">",
+    "<",
+    "|",
+    "&",
+    "`",
+    "$(",
+    "/dev/block",
+    "/dev/disk",
+    "/dev/rdisk",
+    "sdf",
 )
 
 EFS_LEAF_TO_STATUS_KEY: dict[str, str] = {
@@ -189,6 +240,30 @@ def assert_readonly_sysctl(name: str) -> str:
     if name not in READONLY_ALLOWED_SYSCTLS:
         raise ValueError(f"Sysctl {name!r} is NOT in READONLY_ALLOWED_SYSCTLS")
     return name
+
+
+def build_readonly_shell_sysctl_cmd(name: str) -> str:
+    """Construct the exact whitelisted read-only `sysctl -n <KEY>` command for shell fallback."""
+    safe_key = assert_readonly_sysctl(name)
+    return f"{READONLY_SHELL_PATH_EXPORT}sysctl -n {safe_key}"
+
+
+def assert_readonly_shell_cmd(cmd: str) -> str:
+    """Hard readonly guard for `hot.py run /var/jb/usr/bin/sh -c <CMD>` fallback (ZERO writes)."""
+    if not isinstance(cmd, str) or not cmd or "\n" in cmd or "\r" in cmd or "\x00" in cmd:
+        raise ValueError("Malformed or multiline shell command rejected by readonly guard")
+    m = RE_READONLY_SHELL_SYSCTL_CMD.fullmatch(cmd)
+    if not m:
+        raise ValueError(f"Shell command does not match exact readonly sysctl -n whitelist: {cmd!r}")
+    key = assert_readonly_sysctl(m.group("key"))
+    # Strip the fixed benign PATH assignment before scanning for forbidden write/shell tokens
+    tail = cmd[len(READONLY_SHELL_PATH_EXPORT):].lower()
+    if "=" in tail or ";" in tail:
+        raise ValueError(f"Write or command chaining syntax rejected in shell command: {cmd!r}")
+    for tok in FORBIDDEN_SHELL_TOKENS:
+        if tok in tail:
+            raise ValueError(f"Forbidden token {tok!r} rejected in readonly shell command: {cmd!r}")
+    return f"{READONLY_SHELL_PATH_EXPORT}sysctl -n {key}"
 
 
 def check_zero_pii(text: str) -> tuple[bool, list[str]]:
@@ -707,10 +782,13 @@ def evaluate_efsgate_serial(
     verify_clean_count = 0
     shutdown_clean_seen = False
     rollback_ok_count = 0
+    rmtfs_shadow_open_count = 0
     denied_lines: list[str] = []
     tamper_lines: list[str] = []
     ztecfg_lines: list[str] = []
     bad_9e_lines: list[str] = []
+    qrtr_rmtfs_reclaim_lines: list[str] = []
+    rmts_iovec_fatal_lines: list[str] = []
     embedded_statuses: list[dict[str, int]] = []
     timeline: list[dict[str, Any]] = []
 
@@ -726,6 +804,9 @@ def evaluate_efsgate_serial(
         if RE_SERIAL_LOADER_GATE.search(ln):
             loader_gate_seen = True
             timeline.append({"line": lineno, "event": "loader_gate", "detail": ln[:100]})
+        if RE_SERIAL_RMTFS_OPEN_SHADOW.search(ln):
+            rmtfs_shadow_open_count += 1
+            timeline.append({"line": lineno, "event": "rmtfs_open_efs_shadow", "detail": ln[:100]})
         if RE_SERIAL_VERIFY_CLEAN.search(ln):
             verify_clean_count += 1
             timeline.append({"line": lineno, "event": "verify_clean", "detail": ln[:100]})
@@ -743,6 +824,12 @@ def evaluate_efsgate_serial(
             ztecfg_lines.append(f"L{lineno}: {ln[:100]}")
         if RE_SERIAL_BAD_9E_ALLOW.search(ln):
             bad_9e_lines.append(f"L{lineno}: {ln[:100]}")
+        if RE_SERIAL_QRTR_RMTFS_RECLAIM.search(ln):
+            qrtr_rmtfs_reclaim_lines.append(f"L{lineno}: {ln[:100]}")
+            timeline.append({"line": lineno, "event": "qrtr_rmtfs_reclaim", "detail": ln[:100]})
+        if RE_SERIAL_RMTS_IOVEC_FATAL.search(ln):
+            rmts_iovec_fatal_lines.append(f"L{lineno}: {ln[:100]}")
+            timeline.append({"line": lineno, "event": "rmts_iovec_fatal", "detail": ln[:100]})
         st = parse_efsgate_status_line(ln)
         if st is not None:
             embedded_statuses.append(st)
@@ -776,6 +863,20 @@ def evaluate_efsgate_serial(
         "serial_zero_unsafe_0x9e_allow",
         len(bad_9e_lines) == 0,
         "0x9E strictly SA=0x10" if not bad_9e_lines else "; ".join(bad_9e_lines[:3]),
+    )
+    record(
+        "serial_zero_qrtr_rmtfs_reclaim",
+        len(qrtr_rmtfs_reclaim_lines) == 0,
+        "0 QRTR DEL_CLIENT rmtfs handle reclaims"
+        if not qrtr_rmtfs_reclaim_lines
+        else "; ".join(qrtr_rmtfs_reclaim_lines[:3]),
+    )
+    record(
+        "serial_zero_rmts_iovec_fatal",
+        len(rmts_iovec_fatal_lines) == 0,
+        "0 rmtfs iovec/alloc/path faults"
+        if not rmts_iovec_fatal_lines
+        else "; ".join(rmts_iovec_fatal_lines[:3]),
     )
     record(
         "serial_verify_clean_present",
@@ -829,6 +930,9 @@ def evaluate_efsgate_serial(
             "verify_clean_count": verify_clean_count,
             "shutdown_clean_seen": shutdown_clean_seen,
             "rollback_ok_count": rollback_ok_count,
+            "rmtfs_shadow_open_count": rmtfs_shadow_open_count,
+            "qrtr_rmtfs_reclaim_count": len(qrtr_rmtfs_reclaim_lines),
+            "rmts_iovec_fatal_count": len(rmts_iovec_fatal_lines),
             "denied_count": len(denied_lines),
             "tamper_count": len(tamper_lines),
         },
@@ -839,9 +943,21 @@ def evaluate_efsgate_serial(
     }
 
 
-def _decode_hot_sysctl_payload(key: str, raw_stdout: bytes) -> str | None:
-    """Decode `hot.py sysctl` output (handles ASCII text, NUL-terminated strings, and raw 4B/8B LE ints)."""
-    # Strip ONLY the single trailing newline emitted by hot.py's print() (preserve interior binary bytes).
+def _strip_hot_exit_marker(text: str) -> str:
+    """Strip trailing `[exit=<rc>]` diagnostic line appended by `scripts/host/hot.py run`."""
+    lines = text.splitlines()
+    while lines and re.match(r"^\[exit=-?\d+\]\s*$", lines[-1].strip()):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def _decode_hot_sysctl_payload_ex(key: str, raw_stdout: bytes) -> tuple[str | None, bool]:
+    """Decode `hot.py sysctl` output -> (decoded_line, needs_shell_fallback).
+
+    Handles ASCII text, NUL-terminated strings, and raw 4B/8B LE binary integers.
+    Sets `needs_shell_fallback=True` when `hot.py`'s UTF-8 replace corrupted bytes >=128
+    (U+FFFD / 0xEF 0xBF 0xBD) or produced an undecodable binary integer payload.
+    """
     if raw_stdout.endswith(b"\r\n"):
         trimmed = raw_stdout[:-2]
     elif raw_stdout.endswith(b"\n"):
@@ -849,7 +965,7 @@ def _decode_hot_sysctl_payload(key: str, raw_stdout: bytes) -> str | None:
     else:
         trimmed = raw_stdout
     if not trimmed:
-        return None
+        return None, True
     marker = b"status=0: "
     idx = trimmed.rfind(marker)
     if idx >= 0:
@@ -859,35 +975,70 @@ def _decode_hot_sysctl_payload(key: str, raw_stdout: bytes) -> str | None:
 
     if key == "kern.hakios_bb_efs.status":
         s = payload.replace(b"\x00", b"").decode("utf-8", errors="replace").strip()
-        return f"{key}: {s}" if s else None
+        if not s or "\ufffd" in s:
+            return None, True
+        return f"{key}: {s}", False
 
     # Real hardware hot.py emits raw 4-byte (SYSCTL_UINT) or 8-byte (SYSCTL_QUAD) little-endian ints
     # containing NUL high bytes. Unpack exact 4B/8B binary payloads BEFORE ASCII parsing so e.g. 48 (0x30)
     # is never misread as ASCII '0'.
     if b"\x00" in payload and b"\xef\xbf\xbd" not in payload:
         if len(payload) == 4:
-            return f"{key}: {struct.unpack('<I', payload)[0]}"
+            return f"{key}: {struct.unpack('<I', payload)[0]}", False
         if len(payload) == 8:
-            return f"{key}: {struct.unpack('<Q', payload)[0]}"
+            return f"{key}: {struct.unpack('<Q', payload)[0]}", False
 
     # Clean ASCII integer (mock hot.py or text sysctl output)
     no_nul = payload.replace(b"\x00", b"").strip()
     if no_nul and all(b in b"0123456789abcdefABCDEFxX-" for b in no_nul):
         s_ascii = no_nul.decode("ascii", errors="ignore")
         if _parse_int_val(s_ascii) is not None:
-            return f"{key}: {s_ascii}"
+            return f"{key}: {s_ascii}", False
 
-    # If hot.py's UTF-8 replace corrupted a >=128 byte in a redundant discrete int counter,
-    # omit that duplicate discrete line so kern.hakios_bb_efs.status (CTLTYPE_STRING) stays authoritative.
-    if key.startswith("kern.hakios_bb_efs.") and b"\xef\xbf\xbd" in payload:
-        return None
+    # UTF-8 replacement character indicates a >=128 byte inside a binary uint32/uint64 counter.
+    # Request lossless readonly shell fallback (`sysctl -n <KEY>`); if unavailable, omit duplicate EFS key.
+    if b"\xef\xbf\xbd" in payload:
+        return None, True
 
     s_fallback = payload.replace(b"\x00", b"").decode("utf-8", errors="replace").strip()
     if not s_fallback:
-        return None
+        return None, True
     if s_fallback.startswith(key):
-        return s_fallback
-    return f"{key}: {s_fallback}"
+        return s_fallback, False
+    return f"{key}: {s_fallback}", _parse_int_val(s_fallback) is None
+
+
+def _decode_hot_sysctl_payload(key: str, raw_stdout: bytes) -> str | None:
+    """Backward-compatible wrapper returning decoded line or None."""
+    decoded, _ = _decode_hot_sysctl_payload_ex(key, raw_stdout)
+    return decoded
+
+
+def _query_com7_shell_readonly_key(
+    port: str,
+    safe_key: str,
+    *,
+    hot_py: Path,
+    timeout_s: float = 10.0,
+) -> str | None:
+    """Losslessly read one whitelisted CTLFLAG_RD sysctl via strict readonly `hot.py run /var/jb/usr/bin/sh -c`."""
+    safe_cmd = assert_readonly_shell_cmd(build_readonly_shell_sysctl_cmd(safe_key))
+    cmd = [sys.executable, str(hot_py), "--port", port, "run", READONLY_SHELL_BIN, "-c", safe_cmd]
+    proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s, shell=False)
+    if proc.returncode != 0:
+        return None
+    out = _strip_hot_exit_marker(proc.stdout.decode("utf-8", errors="replace"))
+    if not out:
+        return None
+    val = out.splitlines()[-1].strip()
+    if not val:
+        return None
+    if safe_key == "kern.hakios_bb_efs.status":
+        return f"{safe_key}: {val}"
+    iv = _parse_int_val(val)
+    if iv is None:
+        return None
+    return f"{safe_key}: {iv}"
 
 
 def query_com7_readonly(
@@ -896,19 +1047,32 @@ def query_com7_readonly(
     hot_py: Path,
     timeout_s: float = 10.0,
     sysctls: tuple[str, ...] = COM7_QUERY_ORDER,
+    shell_fallback: str = "auto",
 ) -> str:
     """Query strictly whitelisted CTLFLAG_RD sysctls over COM7 via hot.py (ZERO writes, shell=False)."""
     if not hot_py.is_file():
         raise FileNotFoundError(f"hot.py not found: {hot_py}")
+    if shell_fallback not in VALID_SHELL_FALLBACK_MODES:
+        raise ValueError(f"Invalid shell_fallback mode: {shell_fallback!r}")
     lines: list[str] = []
     for key in sysctls:
         safe_key = assert_readonly_sysctl(key)
+        if shell_fallback == "always":
+            decoded = _query_com7_shell_readonly_key(port, safe_key, hot_py=hot_py, timeout_s=timeout_s)
+            if decoded is None:
+                raise RuntimeError(f"COM7 readonly shell sysctl -n {safe_key} returned no valid value")
+            lines.append(decoded)
+            continue
         cmd = [sys.executable, str(hot_py), "--port", port, "sysctl", safe_key]
         proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s, shell=False)
         if proc.returncode != 0:
             err_s = proc.stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"COM7 sysctl {safe_key} failed (rc={proc.returncode}): {err_s}")
-        decoded = _decode_hot_sysctl_payload(safe_key, proc.stdout)
+        decoded, needs_fb = _decode_hot_sysctl_payload_ex(safe_key, proc.stdout)
+        if needs_fb and shell_fallback == "auto":
+            fb_line = _query_com7_shell_readonly_key(port, safe_key, hot_py=hot_py, timeout_s=timeout_s)
+            if fb_line:
+                decoded = fb_line
         if decoded:
             lines.append(decoded)
     return "\n".join(lines) + "\n"
@@ -921,6 +1085,7 @@ def query_com7_series_readonly(
     interval_ms: int,
     hot_py: Path,
     timeout_s: float = 10.0,
+    shell_fallback: str = "auto",
 ) -> list[str]:
     """Collect `count` strictly read-only sysctl bundles over COM7 with interval pacing."""
     if count < 2 or count > 60:
@@ -929,7 +1094,14 @@ def query_com7_series_readonly(
         raise ValueError(f"--interval-ms must be in [0, 30000], got {interval_ms}")
     samples: list[str] = []
     for i in range(count):
-        samples.append(query_com7_readonly(port, hot_py=hot_py, timeout_s=timeout_s))
+        samples.append(
+            query_com7_readonly(
+                port,
+                hot_py=hot_py,
+                timeout_s=timeout_s,
+                shell_fallback=shell_fallback,
+            )
+        )
         if i + 1 < count and interval_ms > 0:
             time.sleep(interval_ms / 1000.0)
     return samples
@@ -1024,6 +1196,27 @@ def _fixture_samples() -> dict[str, tuple[str, str]]:
                 "kern.hakios_bb_efs.verify_fail: 0",
                 "kern.hakios_bb_efs.tamper_latched: 0",
                 "kern.redwood.ufs_write_refused: 2",
+                "kern.redwood.ufs_write_errors: 0",
+                "kern.redwood.ufs_var_ready: 1",
+                "kern.redwood.ufs_var_errors: 0",
+            ]),
+        ),
+        # Desensitized real-hardware v58-wave6 COM7 capture (#1081/#1101: 18/18 PASS, 10 discrete keys matched)
+        "v58-wave6-live-com7": (
+            "boot-clean",
+            "\n".join([
+                "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=3 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0",
+                "kern.hakios_bb_efs.denied: 0",
+                "kern.hakios_bb_efs.verify_ok: 3",
+                "kern.hakios_bb_efs.verify_fail: 0",
+                "kern.hakios_bb_efs.tamper_latched: 0",
+                "kern.hakios_bb_efs.dirty_mask: 0",
+                "kern.hakios_bb_efs.epoch: 0",
+                "kern.hakios_bb_efs.rollbacks: 0",
+                "kern.hakios_bb_efs.rollback_errs: 0",
+                "kern.hakios_bb_efs.iovec_rejected: 0",
+                "kern.hakios_bb_efs.fsg_ro_blocked: 0",
+                "kern.redwood.ufs_write_refused: 0",
                 "kern.redwood.ufs_write_errors: 0",
                 "kern.redwood.ufs_var_ready: 1",
                 "kern.redwood.ufs_var_errors: 0",
@@ -1155,18 +1348,46 @@ def _serial_fixtures() -> dict[str, tuple[str, str]]:
                 "[31.260] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=2 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=24 wr=5",
             ]),
         ),
+        # Desensitized real-kernel v58-wave7 post-fix COM6 template (verbatim hakios_bb_efs.c & hakios_nx789j_modem.c)
+        "serial-v58-wave7-ssr-clean": (
+            "ssr-recovered",
+            "\n".join([
+                "[0.128] loader: EFS gate active (LUN 5 RO, Slot B RO, 0x9E SA=0x10 only)",
+                "[1.412] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)",
+                '[38.210] mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+                '[38.214] mpss-m1:   rmtfs OPEN "/boot/modem_fs2" -> caller=2 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+                "[38.219] mpss-m1:   rmtfs ALLOC_BUFF caller=1 sz=4194304 -> pa=0xc1274000",
+                "[44.100] bb_efs: shadow rollback mask=0x3 epoch=1 (RO LUN5 SHA-256 verified, ztecfg untouched)",
+                "[44.140] mpss-m1:   EFS LUN5 verify (post-ssr): CLEAN (0 disk bytes modified) (rc=0)",
+                "[61.400] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=0 fsg_ro=1 denied=0 v_ok=4 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=64 wr=12",
+            ]),
+        ),
     }
 
 
 def _negative_serial_fixtures() -> list[tuple[str, str, str]]:
-    """Negative COM6 serial log tamper fixtures."""
+    """Negative COM6 serial log tamper & cross-layer QRTR/RMTFS regression fixtures."""
     syn_imei = "86" + "1234567890123"
     base_ok = "[1.400] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)\n"
+    v58_wave6_com6_bug = "\n".join([
+        "[0.128] loader: EFS gate active (LUN 5 RO, Slot B RO, 0x9E SA=0x10 only)",
+        "[1.412] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)",
+        '[38.210] mpss-m1:   rmtfs OPEN "/boot/modem_fs1" -> caller=1 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+        "[38.211] mpss-m1:   QRTR DEL_CLIENT 0:8 -> reclaimed 1 rmtfs handle(s)",
+        '[38.214] mpss-m1:   rmtfs OPEN "/boot/modem_fs2" -> caller=2 (EFS-RAM-shadow, sz=4194304 B, reconn=0, zero LUN5 writes)',
+        "[38.215] mpss-m1:   QRTR DEL_CLIENT 0:9 -> reclaimed 1 rmtfs handle(s)",
+        "[38.219] mpss-m1:   rmtfs ALLOC_BUFF caller=1 sz=4194304 -> pa=0xc1274000",
+        '[38.320] mpss-m1:   MPSS FATAL during resident run (+101 ms): "fs_rmts_pm.c:1014:[5, 6] rmts_read_iovec failed"',
+        "[41.500] mpss-m1:   EFS LUN5 verify (post-ssr): CLEAN (0 disk bytes modified) (rc=0)",
+        "[61.400] kern.hakios_bb_efs.status: en=1 rdy=1 epoch=0 dirty=0x0 tamper=0 fsg_ro=0 denied=0 v_ok=3 v_fail=0 rb=0/0 iov_rej=0 fsg_blk=0 rd=0 wr=0",
+    ]) + "\n"
     return [
         ("serial_sha256_mismatch", "clean-boot",
          base_ok + "[5.100] bb_efs: VERIFY SHA-256 MISMATCH on modemst1 (lba 32..1055, 4194304 bytes)\n"),
         ("serial_geom_changed", "clean-boot",
          base_ok + "[5.100] bb_efs: VERIFY GEOMETRY CHANGED on fsg\n"),
+        ("serial_mpss_efs_mismatch", "clean-boot",
+         base_ok + "[5.120] mpss-m1:   EFS LUN5 verify (boot): MISMATCH! (rc=-1)\n"),
         ("serial_unexpected_denied", "clean-boot",
          base_ok + "[4.000] bb_efs: DENIED op=WRITE lun=5 part=modemst1 caller=ufs_write\n[5.000] EFS LUN5 verify: CLEAN\n"),
         ("serial_ztecfg_violation", "clean-boot",
@@ -1175,6 +1396,12 @@ def _negative_serial_fixtures() -> list[tuple[str, str, str]]:
          "[0.120] loader: EFS gate active (0x9E SA=0x10)\n[4.000] EFS LUN5 verify: CLEAN\n"),
         ("serial_pii_leak", "clean-boot",
          base_ok + f"[4.200] mpss-m1: EFS LUN5 verify: CLEAN imei={syn_imei}\n"),
+        ("serial_v58_wave6_qrtr_reclaim", "clean-boot", v58_wave6_com6_bug),
+        ("serial_rmts_read_iovec_fatal", "clean-boot",
+         base_ok
+         + '[38.320] mpss-m1:   MPSS FATAL during resident run (+101 ms): "fs_rmts_pm.c:1014:[5, 6] rmts_read_iovec failed"\n'
+         + "[38.350] mpss-m1:   rmtfs ALLOC_BUFF refused caller=1 sz=8388608 cap=4194304\n"
+         + "[41.500] mpss-m1:   EFS LUN5 verify (post-ssr): CLEAN (0 disk bytes modified) (rc=0)\n"),
     ]
 
 
@@ -1335,6 +1562,30 @@ def run_offline_fixture(fixture_name: str) -> dict[str, Any]:
             failures.append(f"readonly_guard_missed: {bad!r}")
     neg_out["com7_write_sysctl_refused"] = "CAUGHT" if ro_blocked == len(forbidden_probes) else "MISSED"
 
+    forbidden_shell_probes = (
+        READONLY_SHELL_PATH_EXPORT + "sysctl -w kern.hakios_bb_efs.denied=0",
+        READONLY_SHELL_PATH_EXPORT + "sysctl -n kern.redwood.var_save",
+        READONLY_SHELL_PATH_EXPORT + "sysctl -n kern.hakios_bb_efs.status; reboot",
+        READONLY_SHELL_PATH_EXPORT + "sysctl -n kern.hakios_bb_efs.status > /tmp/out",
+        READONLY_SHELL_PATH_EXPORT + "sysctl -n $(id)",
+        READONLY_SHELL_PATH_EXPORT + "dd if=/dev/zero of=/dev/block/sdf bs=4096 count=1",
+        "sysctl -n kern.hakios_bb_efs.status",
+        READONLY_SHELL_PATH_EXPORT + "sysctl -n kern.hakios_bb_efs.status\nreboot",
+    )
+    shell_blocked = 0
+    for bad_cmd in forbidden_shell_probes:
+        try:
+            assert_readonly_shell_cmd(bad_cmd)
+        except ValueError:
+            shell_blocked += 1
+            total_pass += 1
+        else:
+            total_fail += 1
+            failures.append(f"readonly_shell_guard_missed: {bad_cmd!r}")
+    neg_out["com7_shell_fallback_write_refused"] = (
+        "CAUGHT" if shell_blocked == len(forbidden_shell_probes) else "MISSED"
+    )
+
     verdict = "PASS" if (total_fail == 0 and not failures) else "FAIL"
     return {
         "schema": VERIFY_SCHEMA,
@@ -1346,7 +1597,7 @@ def run_offline_fixture(fixture_name: str) -> dict[str, Any]:
         "boot_b_intact": True,
         "checks_passed": total_pass,
         "checks_failed": total_fail,
-        "readonly_guard_checks": ro_blocked,
+        "readonly_guard_checks": ro_blocked + shell_blocked,
         "profiles": profiles_out,
         "negative_guards": neg_out,
         "failures": failures,
@@ -1521,10 +1772,16 @@ def compare_efsgate_reports(
         if cv > bv or cv != 0:
             add_reg("UFS_WRITE_ERR_INCREASE", "P0", f"{uk} {bv} -> {cv}")
 
-    # 6. COM6 Serial milestone regression diff
+    # 6. COM6 Serial milestone & cross-layer QRTR/RMTFS regression diff
     if base_schema == SERIAL_SCHEMA and cand_schema == SERIAL_SCHEMA:
         b_sm = base_obj.get("summary") or {}
         c_sm = cand_obj.get("summary") or {}
+        b_qrtr = int(b_sm.get("qrtr_rmtfs_reclaim_count") or 0)
+        c_qrtr = int(c_sm.get("qrtr_rmtfs_reclaim_count") or 0)
+        b_rmts = int(b_sm.get("rmts_iovec_fatal_count") or 0)
+        c_rmts = int(c_sm.get("rmts_iovec_fatal_count") or 0)
+        metrics_delta["qrtr_rmtfs_reclaim_delta"] = c_qrtr - b_qrtr
+        metrics_delta["rmts_iovec_fatal_delta"] = c_rmts - b_rmts
         if c_sm.get("snapshot_parts") != 4:
             add_reg("SERIAL_SNAPSHOT_LOST", "P0", f"snapshot_parts={c_sm.get('snapshot_parts')}")
         if int(c_sm.get("verify_clean_count") or 0) < 1:
@@ -1533,6 +1790,16 @@ def compare_efsgate_reports(
             add_reg("SERIAL_DENIED_INCREASE", "P0", f"denied_count {b_sm.get('denied_count')} -> {c_sm.get('denied_count')}")
         if int(c_sm.get("tamper_count") or 0) > int(b_sm.get("tamper_count") or 0):
             add_reg("SERIAL_TAMPER_INCREASE", "P0", f"tamper_count {b_sm.get('tamper_count')} -> {c_sm.get('tamper_count')}")
+        if c_qrtr > b_qrtr or c_qrtr != 0:
+            add_reg("SERIAL_QRTR_RMTFS_RECLAIM_NEW", "P0", f"qrtr_rmtfs_reclaim_count {b_qrtr} -> {c_qrtr}")
+        if c_rmts > b_rmts or c_rmts != 0:
+            add_reg("SERIAL_RMTS_IOVEC_FATAL_NEW", "P0", f"rmts_iovec_fatal_count {b_rmts} -> {c_rmts}")
+        if (b_qrtr > 0 or b_rmts > 0) and c_qrtr == 0 and c_rmts == 0:
+            add_ok(
+                "serial_qrtr_rmtfs_recovered",
+                f"qrtr_reclaim {b_qrtr}->0, rmts_fatal {b_rmts}->0",
+                improved=True,
+            )
 
     has_regression = len(regressions) > 0
     verdict = "REGRESSION" if has_regression else ("IMPROVED" if improvements else "NO_REGRESSION")
@@ -1611,13 +1878,32 @@ def _run_diff_all_fixtures() -> dict[str, Any]:
         source="cand:series",
     )
 
+    ser_log_pos = _serial_fixtures()
+    ser_log_neg = {name: (prof, txt) for name, prof, txt in _negative_serial_fixtures()}
+    base_w6_serial = evaluate_efsgate_serial(
+        ser_log_neg["serial_v58_wave6_qrtr_reclaim"][1],
+        profile="clean-boot",
+        source="base:v58-wave6-com6",
+    )
+    cand_w7_serial = evaluate_efsgate_serial(
+        ser_log_pos["serial-v58-wave7-ssr-clean"][1],
+        profile="ssr-recovered",
+        source="cand:v58-wave7-com6",
+    )
+    cand_rmts_only = evaluate_efsgate_serial(
+        ser_log_neg["serial_rmts_read_iovec_fatal"][1],
+        profile="clean-boot",
+        source="cand:rmts-fatal-com6",
+    )
+
     pos_cases = (
         ("diff-unchanged-clean", base_clean, cand_same, "NO_REGRESSION"),
         ("diff-improved-fsg-ro", base_clean, cand_fsg_improved, "IMPROVED"),
         ("diff-series-improved", base_ser, cand_ser, "IMPROVED"),
+        ("diff-serial-w6-to-w7-recovered", base_w6_serial, cand_w7_serial, "IMPROVED"),
     )
 
-    # 8 negative regression cases (each MUST trigger has_regression=True and specific code)
+    # 10 negative regression cases (each MUST trigger has_regression=True and specific code)
     cand_tamper = evaluate_efsgate(
         "kern.hakios_bb_efs.status: en=1 rdy=1 epoch=1 dirty=0x0 tamper=1 fsg_ro=1 denied=0 v_ok=1 v_fail=0 rb=1/0 iov_rej=0 fsg_blk=0 rd=4 wr=0\n",
         profile="boot-clean", source="cand:tamper",
@@ -1653,6 +1939,8 @@ def _run_diff_all_fixtures() -> dict[str, Any]:
         ("diff_reg_denied_spike", base_clean, cand_denied, "DENIED_INCREASE"),
         ("diff_reg_fsg_ro_dropped", cand_fsg_improved, cand_fsg_dropped, "FSG_RO_DISABLED"),
         ("diff_reg_checks_shrunk", base_clean, cand_shrunk, "CHECKS_SHRINK"),
+        ("diff_reg_serial_qrtr_reclaim", cand_w7_serial, base_w6_serial, "SERIAL_QRTR_RMTFS_RECLAIM_NEW"),
+        ("diff_reg_serial_rmts_fatal", cand_w7_serial, cand_rmts_only, "SERIAL_RMTS_IOVEC_FATAL_NEW"),
     )
 
     scenarios_out: dict[str, Any] = {}
@@ -1783,12 +2071,13 @@ def _render_inline_svg(result: dict[str, Any]) -> str:
         stages = [
             ("Loader Gate", bool(sm.get("loader_gate_seen")), "#38bdf8"),
             ("LUN5 RO Snap", sm.get("snapshot_parts") == 4, "#22c55e"),
+            ("RMTFS/QRTR", int(sm.get("qrtr_rmtfs_reclaim_count") or 0) == 0 and int(sm.get("rmts_iovec_fatal_count") or 0) == 0, "#22c55e"),
             ("Verify Clean", int(sm.get("verify_clean_count") or 0) >= 1, "#22c55e"),
             ("Zero Tamper", int(sm.get("tamper_count") or 0) == 0 and int(sm.get("denied_count") or 0) == 0, "#22c55e"),
         ]
         nodes = []
         for idx, (label, ok, col) in enumerate(stages):
-            cx = 90 + idx * 175
+            cx = 72 + idx * 144
             fill = col if ok else "#ef4444"
             nodes.append(
                 f'<circle cx="{cx}" cy="62" r="16" fill="{fill}"/>'
@@ -1799,8 +2088,8 @@ def _render_inline_svg(result: dict[str, Any]) -> str:
         return (
             '<svg viewBox="0 0 720 120" width="100%" height="120" role="img" aria-label="COM6 EFS Serial Timeline">'
             '<rect x="0" y="0" width="720" height="120" rx="8" fill="#0f172a"/>'
-            '<text x="16" y="20" fill="#cbd5e1" font-size="12" font-family="monospace">COM6 EFS Gate Lifecycle Milestones (RO)</text>'
-            '<line x1="90" y1="62" x2="615" y2="62" stroke="#334155" stroke-width="3"/>'
+            '<text x="16" y="20" fill="#cbd5e1" font-size="12" font-family="monospace">COM6 EFS Gate + RMTFS/QRTR Lifecycle Milestones (RO)</text>'
+            '<line x1="72" y1="62" x2="648" y2="62" stroke="#334155" stroke-width="3"/>'
             + "".join(nodes)
             + "</svg>"
         )
@@ -1997,6 +2286,12 @@ def main(argv: list[str] | None = None) -> int:
 
     ap.add_argument("--com7-series", type=int, default=0, metavar="N", help="With --com7, collect N sequential RO samples (2..60).")
     ap.add_argument("--interval-ms", type=int, default=500, help="Delay between --com7-series samples in ms.")
+    ap.add_argument(
+        "--com7-shell-fallback",
+        choices=VALID_SHELL_FALLBACK_MODES,
+        default="auto",
+        help="Readonly hot.py run sh -c sysctl -n fallback for >=128 binary ints (auto|always|never).",
+    )
     ap.add_argument("--raw-file", type=Path, help="Optional extra raw UFS/EFS sysctl file appended to --status-file.")
     ap.add_argument(
         "--hot-py",
@@ -2054,10 +2349,16 @@ def main(argv: list[str] | None = None) -> int:
                     interval_ms=args.interval_ms,
                     hot_py=args.hot_py,
                     timeout_s=args.timeout,
+                    shell_fallback=args.com7_shell_fallback,
                 )
                 result = evaluate_efsgate_series(samples, profile=args.series_profile, source=f"com7-series:{args.com7}")
             else:
-                raw = query_com7_readonly(args.com7, hot_py=args.hot_py, timeout_s=args.timeout)
+                raw = query_com7_readonly(
+                    args.com7,
+                    hot_py=args.hot_py,
+                    timeout_s=args.timeout,
+                    shell_fallback=args.com7_shell_fallback,
+                )
                 result = evaluate_efsgate(raw, profile=args.expect_profile, source=f"com7:{args.com7}")
     except Exception as exc:
         err_payload = {
