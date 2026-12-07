@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave16`）
+> 最后核验与更新：2026-12-07（`v58-wave17`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -55,6 +55,9 @@
 - **Wave 16（`v58-wave16`）`--trend-dir` 自然波次发现 + RFC-4180 纯 LF CSV 签章账本 + 严格 `-fno-sanitize-recover=undefined` 200,000 步基带双轨压测**：
   - **自然波次序目录发现与签章 CSV 账本（`scripts/kernel/verify_baseband_live.py`）**：新增 `--trend-dir DIR`（递归发现 `verify.v1`/`series.v1` 快照与签章包并按自然波次序 `v58-wave6 -> wave7 -> wave10` 排序）与 `--report-csv PATH`（纯 LF RFC-4180 CSV + 表格公式注入转义防护）；`TREND_SCHEMA`/`SERIES_SCHEMA` 签章归档自动导出并签章 `baseband_ledger.csv`（纳入 7 门 SHA-256 / 纯 LF / CSV 结构与零 PII 审计），`bundle-all` 扩至 **5 场景 + 8 项防篡改 = 43/0 PASS**。
   - **严格 UBSan 200,000 步耦合混沌压测（`scripts/kernel/test_ipa_v55_host.py` Suite W）**：全部 C/C++17 宿主机测试升级为严格 `-fsanitize=address,undefined -fno-sanitize-recover=undefined`，新增 Suite W 50,000 步耦合混沌 Fuzz（2 路并发只读 `hakios_ipa_format_stats()`/`get_stats()` 后台线程与主线程 6 轮 MPSS SSR、8 包 UL 合批、`ENOBUFS` 饱和唤醒、QMAP 流控 15s 看门狗、暗屏 VoLTE SIP 唤醒及动态开关翻转并行压测），叠加 Suite U 100k + Suite V 50k，基带双轨严格 ASan+LSan+UBSan 模糊压测总计突破 **200,000 步 0 故障 0 泄漏**。
+- **Wave 17（`v58-wave17`）实机 `v58-wave9` COM6 `mpss-ipa:` 解析校准 + `--trend-dir` 双源去重验签 + `hakios_ipa_v55.c` C11/ARM64e SMP 零数据竞争加固（`clang-18` + `gcc 13` 双编译器 TSan 与严格 UBSan 逐字节一致）**：
+  - **实机 `v58-wave9` 1.21 MB COM6 只读审计与解析校准（`scripts/kernel/verify_baseband_live.py`）**：只读回放真机 `com6_v58_wave9_20261207-094033.log` 定位并修复实机 XNU `mpss_ipa_log()` 输出 `mpss-ipa:  `（双空格）前缀未匹配的解析缺口，实机回放即刻转为 `7/7` 阶段全绿（`HW_START_OK`/`QMI_0021_OK`/`QMI_0022_OK`/`DATA_READY#1`/`QCI1_FLTR_OK`/`BB_MODEM_READY`/`4x pdp1_wake_0ms`、`zero_pii_ok=true`、`lun5_touched=false`）；固化 `v58-wave9-live-unicom`、`serial-v58-wave9-live-com6` 与 4 波次演进趋势 `trend-v58-4wave-live-silicon`（主离线夹具升至 **38/38**，`trend-all` **4/4**，`bundle-all` **43/0**），并新增 `--trend-dir` 同波次双源智能去重（已签章包恒优先于平铺 JSON）与 `--verify-signed-inputs` 7 门防篡改 fail-closed 拦截（篡改 1B 或删除 `SHA256SUMS.txt` 均拒退 `rc=2`）。
+  - **TSan 实锤内核数据竞争根治与双编译器门禁（`hakios_ipa_v55.c` + `test_ipa_v55_host.py` Gate `[3d/5]`）**：通过真实 `clang-18 -fsanitize=thread` 捕获并根治两类真机级 SMP 竞态：(a) SSR 恢复期间 `hakios_ipa_poll()`/`hakios_ipa_handle_gsi_irq()`/`ipa_has_pending_events_rx_locked()` 未以 `wan_chans_up` 门控 WAN 通道且误扫同步 `IPA_CHAN_CMD_TX` 事件环导致与 `ipa_start_wan_channels()`/`ipa_submit_imm_cmd()` 并发冲突；(b) `state`/`wan_chans_up`/`tx_quiescing`/`uc_ready`/`rx_mbuf_cache_cnt`/`db_batched_saved`/`smmu_ready`/`smmu_mapped_pages`/`ul_flt_v4_cnt`/`ul_flt_v6_cnt`/`smp2p_ready`/`qmi_*`/`imm_cmds_*` 跨锁与无锁原子混用（同步消除 `hakios_ipa_get_stats()` 整结构体非原子拷贝）；门禁 `[3d/5]` 接入 **`clang-18` + `gcc 13` 双编译器 ThreadSanitizer**（Suite J 3T+3xSSR + Suite W 10k 耦合混沌+2T 只读 `sysctl` **0 data race / 0 deadlock**）及 **`gcc 13` + `g++ 13` 双编译器严格 UBSan 200,000 步压测**（与 `clang-18` 遥测输出逐字节完全一致，单轮全双编译器+TSan 消毒总步数达 **420,000+ 步**）。
 
 ---
 

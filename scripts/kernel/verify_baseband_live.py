@@ -1107,14 +1107,15 @@ def evaluate_serial_log(
     bb_modem_ready = False
     gsi_irq_attached_ok = True
 
+    ipa_pfx = r"(?:ipa-v55|mpss-ipa):\s+"
     phase_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
-        ("0.1_rpmh", re.compile(r"ipa-v55:\s*hw_start phase 0\.1 rpmh OK")),
-        ("0.2_smmu", re.compile(r"ipa-v55:\s*hw_start phase 0\.2 smmu OK \(cb=(\d+) smr=(\d+),(\d+)\)")),
-        ("0.3_pas15", re.compile(r"ipa-v55:\s*hw_start phase 0\.3 pas15 OK \(loaded=(\d+)\)")),
-        ("0.4_gsi_en", re.compile(r"ipa-v55:\s*hw_start phase 0\.4 gsi_en OK \(ch=(\d+) ev=(\d+)\)")),
-        ("1_global_irq", re.compile(r"ipa-v55:\s*hw_start phase 1 global/irq OK \(gsi_irq intid=(\d+) attached=(\d+) rc=(-?\d+)\)")),
-        ("2_cmd_lan", re.compile(r"ipa-v55:\s*hw_start phase 2 cmd/lan chans OK")),
-        ("3_sram_tables", re.compile(r"ipa-v55:\s*hw_start phase 3 sram/tables OK \(baddr=0x([0-9a-fA-F]+) sz=0x([0-9a-fA-F]+)\)")),
+        ("0.1_rpmh", re.compile(ipa_pfx + r"hw_start phase 0\.1 rpmh OK")),
+        ("0.2_smmu", re.compile(ipa_pfx + r"hw_start phase 0\.2 smmu OK \(cb=(\d+) smr=(\d+),(\d+)\)")),
+        ("0.3_pas15", re.compile(ipa_pfx + r"hw_start phase 0\.3 pas15 OK \(loaded=(\d+)\)")),
+        ("0.4_gsi_en", re.compile(ipa_pfx + r"hw_start phase 0\.4 gsi_en OK \(ch=(\d+) ev=(\d+)\)")),
+        ("1_global_irq", re.compile(ipa_pfx + r"hw_start phase 1 global/irq OK \(gsi_irq intid=(\d+) attached=(\d+) rc=(-?\d+)\)")),
+        ("2_cmd_lan", re.compile(ipa_pfx + r"hw_start phase 2 cmd/lan chans OK")),
+        ("3_sram_tables", re.compile(ipa_pfx + r"hw_start phase 3 sram/tables OK \(baddr=0x([0-9a-fA-F]+) sz=0x([0-9a-fA-F]+)\)")),
     )
 
     for lineno, line in enumerate(clean.splitlines(), 1):
@@ -1131,7 +1132,7 @@ def evaluate_serial_log(
             errors.append(f"serial_baseband_kernel_panic(line={lineno})")
             add_ms(lineno, "fault", "KERNEL_PANIC", ok=False)
 
-        if "ipa-v55: boot_init enabled" in s:
+        if re.search(ipa_pfx + r"boot_init enabled", s):
             add_ms(lineno, "boot", "boot_init")
 
         for pname, pat in phase_patterns:
@@ -1151,17 +1152,17 @@ def evaluate_serial_log(
                 else:
                     add_ms(lineno, "phase", f"phase_{pname}")
 
-        m_fail = re.search(r"ipa-v55:\s*hw_start FAIL stage=([^\s]+) rc=(-?\d+)", s)
+        m_fail = re.search(ipa_pfx + r"hw_start FAIL stage=([^\s]+) rc=(-?\d+)", s)
         if m_fail:
             hw_start_fail_cnt += 1
             errors.append(f"serial_ipa_hw_start_failed(stage={m_fail.group(1)},rc={m_fail.group(2)})")
             add_ms(lineno, "fault", f"FAIL:{m_fail.group(1)}", ok=False)
 
-        if "ipa-v55: HW start OK (IPA v5.5 / GSI v5.5)" in s:
+        if re.search(ipa_pfx + r"HW start OK \(IPA v5\.5 / GSI v5\.5\)", s):
             hw_start_ok = True
             add_ms(lineno, "boot", "HW_START_OK")
 
-        m_21 = re.search(r"ipa-v55:\s*qmi rx 0x0021 RSP from \d+:\d+ res=(\d+) err=(\d+) pending=(\d+)", s)
+        m_21 = re.search(ipa_pfx + r"qmi rx 0x0021 RSP from \d+:\d+ res=(\d+) err=(\d+) pending=(\d+)", s)
         if m_21:
             r_val = int(m_21.group(1))
             if r_val != 0:
@@ -1170,7 +1171,7 @@ def evaluate_serial_log(
             else:
                 add_ms(lineno, "qmi", "QMI_0021_OK")
 
-        m_22 = re.search(r"ipa-v55:\s*qmi tx 0x0022 INIT_COMPLETE_IND -> \d+:\d+ rc=(-?\d+)", s)
+        m_22 = re.search(ipa_pfx + r"qmi tx 0x0022 INIT_COMPLETE_IND -> \d+:\d+ rc=(-?\d+)", s)
         if m_22:
             rc22 = int(m_22.group(1))
             if rc22 != 0:
@@ -1179,11 +1180,11 @@ def evaluate_serial_log(
             else:
                 add_ms(lineno, "qmi", "QMI_0022_OK")
 
-        if "ipa-v55: state -> DATA_READY" in s:
+        if re.search(ipa_pfx + r"state -> DATA_READY", s):
             data_ready_cnt += 1
             add_ms(lineno, "ready", f"DATA_READY#{data_ready_cnt}")
 
-        m_flt = re.search(r"ipa-v55:\s*qmi tx 0x0024 FLTR_INSTALLED_NOTIF -> \d+:\d+ \(ep=\d+ spec=(\d+) ex=(\d+) rc=(-?\d+)\)", s)
+        m_flt = re.search(ipa_pfx + r"qmi tx 0x0024 FLTR_INSTALLED_NOTIF -> \d+:\d+ \(ep=\d+ spec=(\d+) ex=(\d+) rc=(-?\d+)\)", s)
         if m_flt:
             frc = int(m_flt.group(3))
             if frc != 0:
@@ -1192,7 +1193,7 @@ def evaluate_serial_log(
                 qci1_fltr_cnt += 1
                 add_ms(lineno, "volte", "QCI1_FLTR_OK")
 
-        m_pw = re.search(r"ipa-v55:\s*pdp1 wake #(\d+) lat=(\d+)ms sig=(\d+) len=(\d+)", s)
+        m_pw = re.search(ipa_pfx + r"pdp1 wake #(\d+) lat=(\d+)ms sig=(\d+) len=(\d+)", s)
         if m_pw:
             lat = int(m_pw.group(2))
             pdp1_wake_cnt += 1
@@ -1204,13 +1205,13 @@ def evaluate_serial_log(
             else:
                 add_ms(lineno, "volte", f"pdp1_wake_{lat}ms")
 
-        if "ipa-v55: gsi_irq storm guard triggered" in s:
+        if re.search(ipa_pfx + r"gsi_irq storm guard triggered", s):
             gsi_irq_storm_cnt += 1
             errors.append(f"serial_gsi_irq_storm_triggered(line={lineno})")
             add_ms(lineno, "fault", "GSI_IRQ_STORM", ok=False)
 
         m_herr = re.search(
-            r"ipa-v55:\s*hw_err poll:\s*gsi_glob=0x([0-9a-fA-F]+) err_log=0x([0-9a-fA-F]+) "
+            ipa_pfx + r"hw_err poll:\s*gsi_glob=0x([0-9a-fA-F]+) err_log=0x([0-9a-fA-F]+) "
             r"gsi_gen=0x([0-9a-fA-F]+) ipa_irq=0x([0-9a-fA-F]+)",
             s,
         )
@@ -1230,11 +1231,11 @@ def evaluate_serial_log(
                 errors.append(f"serial_ipa_smmu_fault(fsr=0x{fsr:x})")
                 add_ms(lineno, "fault", f"SMMU_FSR:0x{fsr:x}", ok=False)
 
-        if "ipa-v55: rx_drop(qmap):" in s:
+        if re.search(ipa_pfx + r"rx_drop\(qmap\):", s):
             qmap_drop_cnt += 1
 
         m_spre = re.search(
-            r"ipa-v55:\s*ssr_pre_shutdown:\s*fc_en=(\d+)/4 tbl_rc=(-?\d+) ex=(\d+)/5 "
+            ipa_pfx + r"ssr_pre_shutdown:\s*fc_en=(\d+)/4 tbl_rc=(-?\d+) ex=(\d+)/5 "
             r"fc_dis=(\d+)/4 wan=(\d+) halt=(\d+)/9\(fail=0x([0-9a-fA-F]+)\)",
             s,
         )
@@ -1248,7 +1249,7 @@ def evaluate_serial_log(
             else:
                 add_ms(lineno, "ssr", f"SSR_PRE#{ssr_pre_cnt}")
 
-        m_spost = re.search(r"ipa-v55:\s*ssr_post_shutdown:\s*sram_zero=(\d+)/4 rc=(-?\d+) q6_smem=keep", s)
+        m_spost = re.search(ipa_pfx + r"ssr_post_shutdown:\s*sram_zero=(\d+)/4 rc=(-?\d+) q6_smem=keep", s)
         if m_spost:
             ssr_post_cnt += 1
             if int(m_spost.group(1)) != 4 or int(m_spost.group(2)) != 0:
@@ -1256,7 +1257,7 @@ def evaluate_serial_log(
             else:
                 add_ms(lineno, "ssr", f"SSR_POST#{ssr_post_cnt}")
 
-        if "ipa-v55: IPA v5.5 SSR BEFORE_POWERUP ready" in s:
+        if re.search(ipa_pfx + r"IPA v5\.5 SSR BEFORE_POWERUP ready", s):
             ssr_pre_boot_cnt += 1
             add_ms(lineno, "ssr", f"SSR_PREBOOT#{ssr_pre_boot_cnt}")
 
@@ -1829,12 +1830,53 @@ def _natural_wave_key(label: str) -> list[tuple[int, int | str]]:
     return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
 
 
-def discover_trend_dir(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Recursively discover baseband verify/series JSON snapshots inside `trend_dir` in natural wave order."""
-    found: list[tuple[str, dict[str, Any]]] = []
+def _is_signed_bundle_dir(d: Path) -> bool:
+    return d.is_dir() and (d / "bundle_manifest.json").is_file() and (d / "SHA256SUMS.txt").is_file()
+
+
+def _is_baseband_bundle_candidate(d: Path) -> bool:
+    if not d.is_dir():
+        return False
+    man = d / "bundle_manifest.json"
+    sums = d / "SHA256SUMS.txt"
+    if not man.is_file() and not sums.is_file():
+        return False
+    if man.is_file():
+        try:
+            doc = json.loads(man.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and "schema" in doc:
+                return doc.get("schema") == BUNDLE_SCHEMA
+        except Exception:
+            pass
+    return any((d / nm).is_file() for nm in ("baseband_verdict.json", "baseband_series.json", "baseband_report.md"))
+
+
+def discover_trend_dir(
+    trend_dir: Path,
+    *,
+    verify_signed_inputs: bool = False,
+    input_errors: list[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Recursively discover baseband verify/series snapshots in natural wave order with dual-source signed-bundle preference."""
     if not trend_dir.is_dir():
-        return found
-    seen_labels: set[str] = set()
+        return []
+    verified_dirs: set[Path] = set()
+    if verify_signed_inputs:
+        cand_dirs: set[Path] = set()
+        for marker in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            for mp in sorted(trend_dir.rglob(marker)):
+                if mp.is_file() and _is_baseband_bundle_candidate(mp.parent):
+                    cand_dirs.add(mp.parent)
+        for bdir in sorted(cand_dirs):
+            verified_dirs.add(bdir)
+            vres = verify_baseband_bundle(bdir, require_pass=False)
+            if not vres.get("overall_pass"):
+                top = (vres.get("errors") or ["bundle_verify_failed"])[0]
+                if input_errors is not None:
+                    input_errors.append(f"trend_signed_input_tampered({bdir.name}:{top})")
+
+    # Map canonical lowercase wave label -> (is_signed, label, obj, source_dir)
+    chosen: dict[str, tuple[bool, str, dict[str, Any], Path]] = {}
     for fp in sorted(trend_dir.rglob("*.json")):
         if not fp.is_file() or fp.name == "bundle_manifest.json":
             continue
@@ -1849,26 +1891,33 @@ def discover_trend_dir(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
             continue
         if isinstance(obj.get("results"), list) and "ipa" not in obj and "timeline" not in obj:
             continue
+        is_signed = _is_signed_bundle_dir(fp.parent)
         label = str(obj.get("wave_name") or "")
-        if not label:
-            man = fp.parent / "bundle_manifest.json"
-            if man.is_file():
-                try:
-                    w = json.loads(man.read_text(encoding="utf-8")).get("wave_name")
-                    if w:
-                        label = str(w)
-                except Exception:
-                    pass
+        if not label and (fp.parent / "bundle_manifest.json").is_file():
+            try:
+                w = json.loads((fp.parent / "bundle_manifest.json").read_text(encoding="utf-8")).get("wave_name")
+                if w:
+                    label = str(w)
+            except Exception:
+                pass
         if not label:
             label = fp.parent.name if fp.name in ("baseband_verdict.json", "baseband_series.json") and fp.parent != trend_dir else fp.stem
-        base_lbl = label
-        idx = 2
-        while label in seen_labels:
-            label = f"{base_lbl}_{idx}"
-            idx += 1
-        seen_labels.add(label)
+        key = label.strip().lower()
+        prev = chosen.get(key)
+        # Dual-source dedup: strictly prefer signed bundle over loose flat JSON for the same wave!
+        if prev is None or (is_signed and not prev[0]):
+            chosen[key] = (is_signed, label, obj, fp.parent)
+
+    ordered = sorted(chosen.values(), key=lambda item: _natural_wave_key(item[1]))
+    found: list[tuple[str, dict[str, Any]]] = []
+    for is_signed, label, obj, src_dir in ordered:
+        if verify_signed_inputs and is_signed and src_dir not in verified_dirs:
+            vres = verify_baseband_bundle(src_dir, require_pass=False)
+            if not vres.get("overall_pass"):
+                top = (vres.get("errors") or ["bundle_verify_failed"])[0]
+                if input_errors is not None:
+                    input_errors.append(f"trend_signed_input_tampered({label}:{top})")
         found.append((label, obj))
-    found.sort(key=lambda item: _natural_wave_key(item[0]))
     return found
 
 
@@ -1926,7 +1975,12 @@ def render_report_csv(payload: dict[str, Any]) -> str:
     return buf.getvalue().replace("\r\n", "\n").replace("\r", "")
 
 
-def load_trend_inputs(paths: list[Path]) -> list[tuple[str, dict[str, Any]]]:
+def load_trend_inputs(
+    paths: list[Path],
+    *,
+    verify_signed_inputs: bool = False,
+    input_errors: list[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
     entries: list[tuple[str, dict[str, Any]]] = []
     for p in paths:
         if p.is_dir():
@@ -1935,9 +1989,6 @@ def load_trend_inputs(paths: list[Path]) -> list[tuple[str, dict[str, Any]]]:
                 if (p / nm).is_file():
                     cand = p / nm
                     break
-            if cand is None:
-                continue
-            obj = json.loads(cand.read_text(encoding="utf-8"))
             label = p.name
             man = p / "bundle_manifest.json"
             if man.is_file():
@@ -1947,6 +1998,20 @@ def load_trend_inputs(paths: list[Path]) -> list[tuple[str, dict[str, Any]]]:
                         label = str(w)
                 except Exception:
                     pass
+            if verify_signed_inputs and _is_baseband_bundle_candidate(p):
+                vres = verify_baseband_bundle(p, require_pass=False)
+                if not vres.get("overall_pass"):
+                    top = (vres.get("errors") or ["bundle_verify_failed"])[0]
+                    if input_errors is not None:
+                        input_errors.append(f"trend_signed_input_tampered({label}:{top})")
+            if cand is None:
+                continue
+            try:
+                obj = json.loads(cand.read_text(encoding="utf-8"))
+            except Exception as exc:
+                if input_errors is not None:
+                    input_errors.append(f"trend_input_invalid_json({label}:{exc})")
+                continue
             entries.append((label, obj))
         elif p.is_file():
             obj = json.loads(p.read_text(encoding="utf-8"))
@@ -2978,6 +3043,20 @@ OFFLINE_FIXTURES: dict[str, dict[str, Any]] = {
             "w6(db=22,mc=39/0,csk=0,ew=0) w7(b=30/8/3,fc=0/0/0,wm=0,p1w=5/2/1) w8(ub=0/0/1,vi=22)"
         ),
     },
+    "v58-wave9-live-unicom": {
+        "expect_pass": True,
+        "profile": "any",
+        "bb": "ready=1 in_reset=0 bootstage=2 servers=54 clients=18 ctl_reqs=32 local_handled=10 dropped=0 qmux1_tx=100 qmux1_rx=100 qmux2_tx=12 qmux2_rx=12",
+        "qmi": _base_qmi("dsds(p=1,sim=0x1/0x2,srv=2/255,tgt=0x1,t=1,d=0,em=0)", "wk(v=4,s=0,dv=2,g=18000)"),
+        "ipa": (
+            "en=1 st=4 ver=0x18 qmap=v5 smmu=1(cb=81,pg=146) uc=1 smp2p=1 "
+            "qmi(reg=1,req=1,rsp=1,done=1,ind=1,fltr=1) flt(4/5) cmd(22/0) "
+            "irq(g=37,i=2,err=0x0) tx(51/10953B,d=0) rx(40/13300B,d=0) ctrl(2/2) "
+            "pdp(v4=0x1,v6=0x2,mtu=1450/1450/1500/1500) pdp1(tx=22/6913B,rx=20/5523B) dad=1 "
+            "gsi_irq(h=37,a=1,s=0,sp=0,un=0,rec=0) rx_mb=3 pdp1_gap(max=16,g60=0) "
+            "w6(db=22,mc=40/0,csk=0,ew=0) w7(b=30/8/3,fc=0/0/0,wm=0,p1w=4/2/0) w8(ub=0/0/1,vi=22)"
+        ),
+    },
 }
 
 
@@ -3268,6 +3347,35 @@ SERIAL_FIXTURES: dict[str, dict[str, Any]] = {
             ]
         ),
     },
+    "serial-v58-wave9-live-com6": {
+        "expect_pass": True,
+        "profile": "clean-boot",
+        "log": "\n".join(
+            [
+                "ipa-v55: boot_init enabled (bb_ipa=1, pdp_ip0..3 attached)",
+                "HakiosBaseband: published 23/23 services (fake_boot=1 bootstage=0 in_reset=1 mpss_probe=6 ipa_ep=4/1 a1_pt=1 asubs=0)",
+                "mpss-ipa:  hw_start phase 0.1 rpmh OK",
+                "mpss-ipa:  hw_start phase 0.2 smmu OK (cb=81 smr=9,10)",
+                "mpss-ipa:  hw_start phase 0.3 pas15 OK (loaded=36864)",
+                "mpss-ipa:  hw_start phase 0.4 gsi_en OK (ch=28 ev=27)",
+                "mpss-ipa:  hw_start phase 1 global/irq OK (gsi_irq intid=464 attached=1 rc=0)",
+                "mpss-ipa:  hw_start phase 2 cmd/lan chans OK",
+                "mpss-ipa:  hw_start phase 3 sram/tables OK (baddr=0x0 sz=0x5000)",
+                "mpss-ipa:  HW start OK (IPA v5.5 / GSI v5.5)",
+                "mpss-ipa:  qmi tx 0x0021 INIT_MODEM_DRV -> 0:30 (len=182 rt_hi=10 ctrl_ep=24 skip_uc=0 smem=0xd800 pstats=0x81deb1d8 rc=0)",
+                "mpss-ipa:  qmi rx 0x0021 RSP from 0:30 res=0 err=0 pending=1 ctrl_ep=22 def_ep=22",
+                "mpss-ipa:  wan_chans start OK (EP2/Ch11 TX, EP24/Ch1 RX, qmap=v5 ul_cs=0 dl_cs=0)",
+                "mpss-ipa:  qmi tx 0x0022 INIT_COMPLETE_IND -> 0:33 rc=0",
+                "mpss-ipa:  state -> DATA_READY (uc=1 ind_sent=1)",
+                "mpss-ipa:  qmi tx 0x0024 FLTR_INSTALLED_NOTIF -> 0:30 (ep=2 spec=2 ex=2 rc=0)",
+                "HakiosBaseband: modem_ready=1 in_reset=0 bootstage=2 servers=54",
+                "mpss-ipa:  pdp1 wake #1 lat=0ms sig=1 len=64",
+                "mpss-ipa:  pdp1 wake #2 lat=0ms sig=0 len=72",
+                "mpss-ipa:  pdp1 wake #3 lat=0ms sig=0 len=72",
+                "mpss-ipa:  pdp1 wake #4 lat=0ms sig=1 len=60",
+            ]
+        ),
+    },
 }
 
 
@@ -3335,9 +3443,11 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
     w6_q_fx = OFFLINE_FIXTURES["v58-wave6-quiesced-safe"]
     w7_l_fx = OFFLINE_FIXTURES["v58-wave7-live-unicom"]
     w8_h_fx = OFFLINE_FIXTURES["healthy-single-sim"]
+    w9_l_fx = OFFLINE_FIXTURES["v58-wave9-live-unicom"]
     w6_snap = evaluate_snapshot(w6_q_fx["qmi"], w6_q_fx["ipa"], w6_q_fx["bb"], expect_profile="any")
     w7_snap = evaluate_snapshot(w7_l_fx["qmi"], w7_l_fx["ipa"], w7_l_fx["bb"], expect_profile="any")
     w8_snap = evaluate_snapshot(w8_h_fx["qmi"], w8_h_fx["ipa"], w8_h_fx["bb"], expect_profile="any")
+    w9_snap = evaluate_snapshot(w9_l_fx["qmi"], w9_l_fx["ipa"], w9_l_fx["bb"], expect_profile="any")
     storm_fx = OFFLINE_FIXTURES["fail-storm-degraded"]
     storm_snap = evaluate_snapshot(storm_fx["qmi"], storm_fx["ipa"], expect_profile="any")
     bad_saf = dict(w7_snap)
@@ -3351,6 +3461,15 @@ def _build_trend_fixtures() -> dict[str, dict[str, Any]]:
                 ("v58-wave6-quiesced", w6_snap),
                 ("v58-wave7-live-unicom", w7_snap),
                 ("v58-wave8-sustained-5g", w8_snap),
+            ],
+        },
+        "trend-v58-4wave-live-silicon": {
+            "expect_pass": True,
+            "waves": [
+                ("v58-wave6-quiesced", w6_snap),
+                ("v58-wave7-live-unicom", w7_snap),
+                ("v58-wave8-sustained-5g", w8_snap),
+                ("v58-wave9-live-unicom", w9_snap),
             ],
         },
         "trend-fail-late-regression": {
@@ -4107,6 +4226,7 @@ def main() -> int:
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
     ap.add_argument("--trend", nargs="+", type=Path, metavar="WAVE_PATH", help="Read-only multi-wave evolution trend across 2+ JSON files or bundle dirs")
     ap.add_argument("--trend-dir", type=Path, help="Auto-discover baseband wave snapshots in natural wave order for --trend evaluation")
+    ap.add_argument("--verify-signed-inputs", action="store_true", help="With --trend/--trend-dir, enforce 7-gate cryptographic verification on all signed bundle inputs")
     ap.add_argument("--max-ul-sav-drop-pct", type=float, default=15.0, help="Max allowed UL doorbell savings drop percentage in --trend (default 15.0)")
     ap.add_argument("--verify-bundle", type=Path, help="Read-only 7-gate SHA256/LF/zero-CDN/zero-PII audit of an exported bundle dir")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundle_manifest.overall_pass == true")
@@ -4177,10 +4297,21 @@ def main() -> int:
         return 0 if res["overall_pass"] else 2
 
     if args.trend is not None or args.trend_dir is not None:
-        wave_entries = discover_trend_dir(args.trend_dir) if args.trend_dir is not None else load_trend_inputs(args.trend)
+        sig_errs: list[str] = []
+        wave_entries = (
+            discover_trend_dir(args.trend_dir, verify_signed_inputs=args.verify_signed_inputs, input_errors=sig_errs)
+            if args.trend_dir is not None
+            else load_trend_inputs(args.trend, verify_signed_inputs=args.verify_signed_inputs, input_errors=sig_errs)
+        )
         res = evaluate_trend(wave_entries, max_ul_sav_drop_pct=args.max_ul_sav_drop_pct)
+        if sig_errs:
+            res["errors"] = list(sig_errs) + list(res.get("errors", []))
+            res["overall_pass"] = False
+            res["status"] = "FAIL"
+            res["verdict"] = "FAIL"
         if args.trend_dir is not None:
             res["mode"] = "trend-dir"
+        res["verify_signed_inputs"] = bool(args.verify_signed_inputs)
         write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name, args.report_csv)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))

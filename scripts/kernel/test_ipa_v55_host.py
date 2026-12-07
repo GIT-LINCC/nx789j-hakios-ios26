@@ -35,6 +35,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -857,8 +858,11 @@ emu_log(void *ctx, const char *msg)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
 	if (e != NULL && msg != NULL) {
+		pthread_mutex_lock(&e->emu_lock);
 		(void)snprintf(e->last_log, sizeof(e->last_log), "%s", msg);
-		if (e->emit_serial_logs) {
+		bool emit = e->emit_serial_logs;
+		pthread_mutex_unlock(&e->emu_lock);
+		if (emit) {
 			printf("LIVE_COM6_SERIAL_LINE: ipa-v55: %s\n", msg);
 		}
 	}
@@ -941,7 +945,7 @@ static uint64_t
 emu_now_ms(void *ctx)
 {
 	struct hw_emu *e = (struct hw_emu *)ctx;
-	return e->now_ms_val;
+	return __atomic_load_n(&e->now_ms_val, __ATOMIC_RELAXED);
 }
 
 static int
@@ -3712,7 +3716,7 @@ w16_ro_sysctl_reader(void *arg)
 }
 
 static void
-test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(void)
+test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(uint32_t max_steps)
 {
 	struct hw_emu *e = g_emu_ptr;
 	struct hakios_ipa_ops ops;
@@ -3757,13 +3761,14 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(void)
 
 	uint64_t rng = 0x9E3779B97F4A7C15ULL;
 	uint32_t tx_ok = 0u, ssr_cnt = 0u, dark_wakes = 0u, enobufs_hits = 0u;
-	for (uint32_t step = 0u; step < 50000u; step++) {
+	uint32_t ssr_stride = (max_steps >= 50000u) ? 8000u : 2500u;
+	for (uint32_t step = 0u; step < max_steps; step++) {
 		rng ^= rng << 13;
 		rng ^= rng >> 7;
 		rng ^= rng << 17;
 		uint32_t op = (uint32_t)(rng & 15u);
 
-		if (step > 0u && (step % 8000u) == 0u) {
+		if (step > 0u && (step % ssr_stride) == 0u) {
 			/* Mid-chaos MPSS SSR cycle with concurrent RO sysctl readers active! */
 			for (uint32_t d = 0u; d < 4u; d++) (void)hakios_ipa_poll();
 			assert(hakios_ipa_quiesce(false) == 0);
@@ -3808,14 +3813,14 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(void)
 			fc_cmd[4] = ((rng >> 8) & 1u) ? HAKIOS_QMAP_CMD_FLOW_DISABLE : HAKIOS_QMAP_CMD_FLOW_ENABLE;
 			(void)emu_try_inject_modem_rx(e, fc_cmd, sizeof(fc_cmd));
 			if (fc_cmd[4] == HAKIOS_QMAP_CMD_FLOW_DISABLE && ((rng >> 9) & 3u) == 0u) {
-				e->now_ms_val += IPA_QMAP_FC_MAX_HOLD_MS;
+				__atomic_fetch_add(&e->now_ms_val, IPA_QMAP_FC_MAX_HOLD_MS, __ATOMIC_RELAXED);
 			}
 		} else if (op == 11u) {
 			__atomic_store_n(&g_ipa.tx_ul_batch_en, (uint32_t)((rng >> 10) & 1u), __ATOMIC_RELEASE);
 			__atomic_store_n(&g_ipa.gsi_irq_coalesce_en, (uint32_t)((rng >> 11) & 1u), __ATOMIC_RELEASE);
 		} else if (op == 12u && ((rng >> 12) & 7u) == 0u) {
 			(void)hakios_ipa_poll();
-			e->now_ms_val += 800ULL;
+			__atomic_fetch_add(&e->now_ms_val, 800ULL, __ATOMIC_RELAXED);
 			if (hakios_ipa_gsi_irq_arm()) {
 				if (emu_try_inject_modem_rx(e, qsip, qsipl)) {
 					e->irq_handler(e->irq_hctx, HAKIOS_GSI_IRQ_INTID);
@@ -3823,7 +3828,7 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(void)
 				}
 				(void)hakios_ipa_gsi_irq_disarm();
 			}
-			e->now_ms_val += 2ULL;
+			__atomic_fetch_add(&e->now_ms_val, 2ULL, __ATOMIC_RELAXED);
 			(void)hakios_ipa_poll();
 		} else {
 			(void)hakios_ipa_poll();
@@ -3841,7 +3846,11 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(void)
 		assert(pthread_join(rth[t], NULL) == 0);
 	}
 	uint32_t tot_reads = rctx[0].reads_ok + rctx[1].reads_ok;
-	assert(ssr_cnt == 6u && tx_ok > 30000u && dark_wakes > 50u && tot_reads > 100u);
+	if (max_steps >= 50000u) {
+		assert(ssr_cnt == 6u && tx_ok > 30000u && dark_wakes > 50u && tot_reads > 100u);
+	} else {
+		assert(ssr_cnt >= 3u && tx_ok > (max_steps / 2u) && dark_wakes > 5u && tot_reads > 10u);
+	}
 	assert(g_ipa.gsi_irq_storm == 0u && g_ipa.tx_ul_pending_tres == 0u && g_ipa.tx_slots_in_use == 0u);
 
 	hakios_ipa_set_rx_cb(NULL, NULL);
@@ -3850,16 +3859,25 @@ test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(void)
 	assert(hakios_ipa_quiesce(true) == 0);
 	assert(g_ipa.state == HAKIOS_IPA_STATE_QUIESCED);
 	assert(e->dma_allocs > 0u && e->dma_allocs == e->dma_frees && e->smmu_lock_depth == 0);
-	printf("  [PASS] Suite W: v58-wave16 50,000-step strict UBSan coupled chaos + 2-thread RO sysctl (%u SSR, tx_ok=%u, wakes=%u, enobufs=%u, ro_reads=%u, allocs==frees==%u)\n",
-	    ssr_cnt, tx_ok, dark_wakes, enobufs_hits, tot_reads, e->dma_allocs);
+	printf("  [PASS] Suite W: v58-wave16/17 %u-step strict UBSan/TSan coupled chaos + 2-thread RO sysctl (%u SSR, tx_ok=%u, wakes=%u, enobufs=%u, ro_reads=%u, allocs==frees==%u)\n",
+	    max_steps, ssr_cnt, tx_ok, dark_wakes, enobufs_hits, tot_reads, e->dma_allocs);
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	bool tsan_only = (argc > 1 && strcmp(argv[1], "--tsan-only") == 0);
 	struct hw_emu *emu = (struct hw_emu *)calloc(1u, sizeof(*emu));
 	assert(emu != NULL);
 	g_emu_ptr = emu;
+
+	if (tsan_only) {
+		test_concurrent_tx_ctrl_quiesce_stress();
+		test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(10000u);
+		free(emu);
+		printf("ALL_IPA_V55_TSAN_PASS\n");
+		return 0;
+	}
 
 	test_status_v55_golden();
 	test_qmap_protocol_and_fuzz();
@@ -3876,7 +3894,7 @@ main(void)
 	test_v58_wave8_ul_batch_and_volte_imm();
 	test_v58_wave9_timeseries_telemetry_e2e();
 	test_v58_wave10_serial_e2e_and_fuzz();
-	test_v58_wave16_coupled_concurrent_chaos_50k_fuzz();
+	test_v58_wave16_coupled_concurrent_chaos_50k_fuzz(50000u);
 
 	free(emu);
 	printf("ALL_IPA_V55_HOST_TESTS_PASS\n");
@@ -4434,11 +4452,134 @@ def run_dsds_bb_asan_tests() -> None:
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=120)
         print(run.stdout, end="")
         if run.returncode != 0 or "ALL_DSDS_BB_HOST_TESTS_PASS" not in run.stdout:
             print("DSDS HOST RUN STDERR:\n" + run.stderr)
             raise AssertionError(f"DSDS host ASan+UBSan run failed (rc={run.returncode})")
+
+
+def run_dual_compiler_and_tsan_tests(
+    clang_live_sample: str | None,
+    clang_series_samples: list[str],
+) -> None:
+    print("[3d/5] Running Wave 17 dual-compiler ThreadSanitizer (clang + gcc) & gcc/g++ strict UBSan byte-parity...")
+    clang = shutil.which("clang") or shutil.which("clang-18")
+    gcc = shutil.which("gcc")
+    gxx = shutil.which("g++")
+    setarch = shutil.which("setarch")
+    arch = platform.machine() or "x86_64"
+
+    def _run_tsan(cc_bin: str, label: str, td_p: Path, harness: Path) -> None:
+        exe = td_p / f"test_ipa_v55_tsan_{label}"
+        cmd = [
+            cc_bin, "-std=c11", "-O1", "-g", "-pthread",
+            "-Wall", "-Wextra", "-Wformat=2",
+            *(["-Wno-tsan"] if label == "gcc" else []),
+            "-Werror",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
+            "-DHAKIOS_IPA_HOST_TEST",
+            "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+            "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+            str(harness), "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            print(f"TSAN ({label}) COMPILE STDERR:\n" + res.stderr)
+            raise AssertionError(f"TSan ({label}) compile failed (rc={res.returncode})")
+        env = os.environ.copy()
+        env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        argv = ([setarch, arch, "-R", str(exe), "--tsan-only"] if setarch else [str(exe), "--tsan-only"])
+        run = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+        if run.returncode != 0 or "ALL_IPA_V55_TSAN_PASS" not in run.stdout or "WARNING: ThreadSanitizer" in run.stderr:
+            print(f"TSAN ({label}) STDOUT:\n" + run.stdout)
+            print(f"TSAN ({label}) STDERR:\n" + run.stderr[:4000])
+            raise AssertionError(f"TSan ({label}) zero-race check failed (rc={run.returncode})")
+        print(f"  [PASS] TSan ({label}, zero data race / zero deadlock): Suite J (3T+3xSSR) + Suite W (10k coupled chaos+2T RO sysctl)")
+
+    with tempfile.TemporaryDirectory(prefix="ipa_v55_w17_dualcc_") as td:
+        td_p = Path(td)
+        harness = td_p / "harness_ipa_v55.c"
+        harness.write_text(C_HARNESS, encoding="utf-8", newline="\n")
+
+        if clang is not None:
+            _run_tsan(clang, "clang", td_p, harness)
+        if gcc is not None:
+            _run_tsan(gcc, "gcc", td_p, harness)
+
+            # Dual-compiler GCC 13 strict ASan+LSan+UBSan + byte-for-byte telemetry parity vs clang-18
+            exe_gcc = td_p / "test_ipa_v55_gcc"
+            g_cmd = [
+                gcc, "-std=c11", "-O1", "-g", "-pthread",
+                "-Wall", "-Wextra", "-Wformat=2", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                "-DHAKIOS_IPA_HOST_TEST",
+                "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                "-I", str(REPO / "patches/xnu-12377/added/bsd/dev"),
+                str(harness), "-o", str(exe_gcc),
+            ]
+            gc = subprocess.run(g_cmd, capture_output=True, text=True, timeout=120)
+            if gc.returncode != 0:
+                print("GCC IPA COMPILE STDERR:\n" + gc.stderr)
+                raise AssertionError(f"GCC IPA ASan+UBSan compile failed (rc={gc.returncode})")
+            env = os.environ.copy()
+            env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            gr = subprocess.run([str(exe_gcc)], env=env, capture_output=True, text=True, timeout=120)
+            if gr.returncode != 0 or "ALL_IPA_V55_HOST_TESTS_PASS" not in gr.stdout:
+                print("GCC IPA RUN STDERR:\n" + gr.stderr[:3000])
+                raise AssertionError(f"GCC IPA ASan+UBSan run failed (rc={gr.returncode})")
+            gcc_live = None
+            gcc_series: list[str] = []
+            for ln in gr.stdout.splitlines():
+                if ln.startswith("LIVE_IPA_STATS_SAMPLE: "):
+                    gcc_live = ln.split("LIVE_IPA_STATS_SAMPLE: ", 1)[1].strip()
+                elif ln.startswith("LIVE_IPA_SERIES_SAMPLE: "):
+                    gcc_series.append(ln.split("LIVE_IPA_SERIES_SAMPLE: ", 1)[1].strip())
+            assert gcc_live == clang_live_sample, f"clang vs gcc LIVE_IPA_STATS_SAMPLE drift:\n  clang={clang_live_sample}\n  gcc  ={gcc_live}"
+            assert gcc_series == clang_series_samples, "clang vs gcc LIVE_IPA_SERIES_SAMPLE drift"
+            print("  [PASS] GCC strict ASan+LSan+UBSan (150k IPA+chaos fuzz, byte-identical telemetry vs clang)")
+
+        if gcc is not None and gxx is not None and BB_QMUX_C.is_file() and BB_IOKIT_CPP.is_file():
+            qmux_o = td_p / "qmux_gcc.o"
+            h_cpp = td_p / "harness_dsds.cpp"
+            h_cpp.write_text(CPP_DSDS_HARNESS, encoding="utf-8", newline="\n")
+            exe_dsds = td_p / "test_dsds_gxx"
+            r_c = subprocess.run(
+                [
+                    gcc, "-std=c11", "-O1", "-g",
+                    "-Wall", "-Wextra", "-Wformat=2", "-Wno-type-limits", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                    "-c", str(BB_QMUX_C), "-o", str(qmux_o),
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            if r_c.returncode != 0:
+                print("GCC QMUX COMPILE STDERR:\n" + r_c.stderr)
+                raise AssertionError(f"GCC QMUX compile failed (rc={r_c.returncode})")
+            r_x = subprocess.run(
+                [
+                    gxx, "-std=c++17", "-O1", "-g",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                    "-I", str(REPO / "patches/xnu-12377/added/iokit/Kernel"),
+                    "-I", str(REPO / "patches/xnu-12377/added/bsd"),
+                    str(h_cpp), str(qmux_o), "-o", str(exe_dsds),
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            if r_x.returncode != 0:
+                print("G++ DSDS COMPILE STDERR:\n" + r_x.stderr)
+                raise AssertionError(f"G++ DSDS compile failed (rc={r_x.returncode})")
+            env = os.environ.copy()
+            env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            r_run = subprocess.run([str(exe_dsds)], env=env, capture_output=True, text=True, timeout=120)
+            if r_run.returncode != 0 or "ALL_DSDS_BB_HOST_TESTS_PASS" not in r_run.stdout:
+                print("G++ DSDS RUN STDERR:\n" + r_run.stderr[:2000])
+                raise AssertionError(f"G++ DSDS run failed (rc={r_run.returncode})")
+            print("  [PASS] GCC+G++ C++17 DSDS strict ASan+LSan+UBSan (50k DSDS fuzz, 0 active_call breaches)")
 
 
 def run_asan_ubsan_tests() -> tuple[str | None, list[str], list[str]]:
@@ -4467,7 +4608,7 @@ def run_asan_ubsan_tests() -> tuple[str | None, list[str], list[str]]:
         env = os.environ.copy()
         env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+        run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=120)
         print(run.stdout, end="")
         if run.returncode != 0 or "ALL_IPA_V55_HOST_TESTS_PASS" not in run.stdout:
             print("HOST RUN STDERR:\n" + run.stderr)
@@ -4493,14 +4634,14 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-16 verify_baseband_live.py fixtures, v58-w7 live baseline, bundle-all CI, trend-dir/CSV, hot.py retries, PII & E2E...")
+    print("[3c/5] Running Wave 8-17 verify_baseband_live.py fixtures, v58-w9 COM6/live baselines, bundle-all CI, trend-dir dedup/--verify-signed-inputs, hot.py retries, PII & E2E...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
     py_chk = subprocess.run([sys.executable, "-m", "py_compile", str(VERIFY_LIVE_PY)], capture_output=True, text=True)
     assert py_chk.returncode == 0, f"verify_baseband_live.py py_compile failed: {py_chk.stderr}"
 
-    # 1. Offline fixtures (12 single + 6 series + 10 serial + 8 diff = 36/36) + bundle-all (43/43) + trend-all (3/3)
+    # 1. Offline fixtures (13 single + 6 series + 11 serial + 8 diff = 38/38) + bundle-all (43/43) + trend-all (4/4)
     fx = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--json"],
         capture_output=True,
@@ -4509,11 +4650,11 @@ def run_verify_live_e2e_tests(
     assert fx.returncode == 0, f"verify_baseband_live.py --offline-fixture all failed (rc={fx.returncode}): {fx.stdout}\n{fx.stderr}"
     fx_obj = json.loads(fx.stdout)
     assert fx_obj["schema"] == "nx789j.baseband.verify.v1"
-    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 36 and fx_obj["matched"] == 36
+    assert fx_obj["status"] == "PASS" and fx_obj["total"] == 38 and fx_obj["matched"] == 38
     assert (
-        fx_obj["single_total"] == 12
+        fx_obj["single_total"] == 13
         and fx_obj["series_total"] == 6
-        and fx_obj["serial_total"] == 10
+        and fx_obj["serial_total"] == 11
         and fx_obj["diff_total"] == 8
     )
 
@@ -4535,7 +4676,7 @@ def run_verify_live_e2e_tests(
     assert fx_c.returncode == 0
     fx_cobj = json.loads(fx_c.stdout)
     assert fx_cobj["schema"] == "nx789j.baseband.serial.v1"
-    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 10 and fx_cobj["matched"] == 10
+    assert fx_cobj["status"] == "PASS" and fx_cobj["total"] == 11 and fx_cobj["matched"] == 11
 
     fx_d = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "diff-all", "--json"],
@@ -4567,7 +4708,7 @@ def run_verify_live_e2e_tests(
     assert fx_t.returncode == 0, f"trend-all failed: {fx_t.stdout}\n{fx_t.stderr}"
     fx_tobj = json.loads(fx_t.stdout)
     assert fx_tobj["schema"] == "nx789j.baseband.trend.v1"
-    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 3 and fx_tobj["total"] == 3
+    assert fx_tobj["overall_pass"] is True and fx_tobj["matched"] == 4 and fx_tobj["total"] == 4
     assert fx_tobj["trajectory"] == "IMPROVED"
 
     # 2. Wave 8 single-snapshot C->Py E2E
@@ -5418,6 +5559,72 @@ def run_verify_live_e2e_tests(
         assert vmod._csv_safe_cell("=CMD|' /C calc'!A0").startswith("'=CMD")
         assert vmod._csv_safe_cell("-12.5%") == "-12.5%"
 
+        # 5i. Wave 17 real v58-wave9 COM6 mpss-ipa prefix, live baseline, 4-wave trend, --trend-dir dual-source dedup & --verify-signed-inputs
+        w9_fx = vmod.OFFLINE_FIXTURES["v58-wave9-live-unicom"]
+        w9_res = vmod.evaluate_snapshot(w9_fx["qmi"], w9_fx["ipa"], w9_fx["bb"], expect_profile="any")
+        assert w9_res["status"] == "PASS" and w9_res["diagnostic_tier"] == "ACTIVE_HEALTHY"
+        assert w9_res["ipa"]["core"]["smmu_cb"] == 81 and w9_res["ipa"]["traffic"]["tx_pkts"] == 51 and w9_res["ipa"]["traffic"]["rx_pkts"] == 40
+        assert w9_res["ipa"]["pdp1"]["tx_pkts"] == 22 and w9_res["ipa"]["pdp1"]["rx_pkts"] == 20
+        assert w9_res["ipa"]["gsi_irq"]["hard_cnt"] == 37 and w9_res["ipa"]["w7"]["pdp1_wake_lat_max_ms"] == 0
+
+        w9_com6_fx = vmod.SERIAL_FIXTURES["serial-v58-wave9-live-com6"]
+        w9_com6_res = vmod.evaluate_serial_log(w9_com6_fx["log"], expect_profile="clean-boot")
+        assert w9_com6_res["status"] == "PASS" and len(w9_com6_res["phases_seen"]) == 7
+        assert w9_com6_res["hw_start_ok"] is True and w9_com6_res["data_ready_count"] == 1
+        assert w9_com6_res["qci1_fltr_count"] == 1 and w9_com6_res["pdp1_wake_count"] == 4 and w9_com6_res["pdp1_wake_max_ms"] == 0
+        assert w9_com6_res["zero_pii_ok"] is True and w9_com6_res["lun5_touched"] is False
+
+        tr4_fx = vmod.TREND_FIXTURES["trend-v58-4wave-live-silicon"]
+        tr4_res = vmod.evaluate_trend(tr4_fx["waves"])
+        assert tr4_res["overall_pass"] is True and tr4_res["wave_count"] == 4 and tr4_res["trajectory"] == "IMPROVED"
+        assert [w["wave"] for w in tr4_res["waves"]] == [
+            "v58-wave6-quiesced",
+            "v58-wave7-live-unicom",
+            "v58-wave8-sustained-5g",
+            "v58-wave9-live-unicom",
+        ]
+
+        # Same-wave dual-source dedup (signed bundle MUST beat flat JSON) + --verify-signed-inputs fail-closed tamper rejection
+        dedup_dir = td_p / "trend_dedup_signed"
+        dedup_dir.mkdir()
+        (dedup_dir / "v58-wave6.json").write_text(json.dumps(rec_fx["base"], indent=2), encoding="utf-8", newline="\n")
+        stale_w7 = json.loads(json.dumps(w7_res))
+        stale_w7["ipa"]["traffic"]["tx_pkts"] = 10
+        (dedup_dir / "v58-wave7.json").write_text(json.dumps(stale_w7, indent=2), encoding="utf-8", newline="\n")
+        w7_signed = dedup_dir / "v58-wave7_signed"
+        vmod.export_baseband_bundle(w7_res, w7_signed, wave_name="v58-wave7")
+        (dedup_dir / "v58-wave9.json").write_text(json.dumps(w9_res, indent=2), encoding="utf-8", newline="\n")
+
+        dd_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(dedup_dir), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True,
+        )
+        assert dd_ok.returncode == 0, f"--trend-dir dedup+verify failed: {dd_ok.stdout}\n{dd_ok.stderr}"
+        dd_obj = json.loads(dd_ok.stdout)
+        assert dd_obj["overall_pass"] is True and dd_obj["verify_signed_inputs"] is True
+        assert dd_obj["wave_count"] == 3 and [w["wave"] for w in dd_obj["waves"]] == ["v58-wave6", "v58-wave7", "v58-wave9"]
+        assert dd_obj["waves"][1]["tx_pkts"] == 52, "signed bundle must win over stale flat JSON for same wave"
+
+        # Tamper 1 byte in signed bundle -> --verify-signed-inputs MUST fail closed rc=2 (never fall back to flat JSON!)
+        (w7_signed / "baseband_report.md").write_bytes((w7_signed / "baseband_report.md").read_bytes() + b" ")
+        dd_tamp = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(dedup_dir), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True,
+        )
+        assert dd_tamp.returncode == 2
+        dd_tobj = json.loads(dd_tamp.stdout)
+        assert dd_tobj["overall_pass"] is False and any("trend_signed_input_tampered" in e for e in dd_tobj["errors"])
+
+        # Delete SHA256SUMS.txt from signed bundle -> MUST still fail closed rc=2 (cannot downgrade bundle to unsigned!)
+        (w7_signed / "SHA256SUMS.txt").unlink()
+        dd_del = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--trend-dir", str(dedup_dir), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True,
+        )
+        assert dd_del.returncode == 2
+        dd_dobj = json.loads(dd_del.stdout)
+        assert dd_dobj["overall_pass"] is False and any("trend_signed_input_tampered" in e for e in dd_dobj["errors"])
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -5429,9 +5636,9 @@ def run_verify_live_e2e_tests(
     pii_obj = json.loads(pii_neg.stdout)
     assert pii_obj["status"] == "FAIL" and pii_obj["zero_pii_ok"] is False
     print(
-        "  PASS: verify_baseband_live.py (py_compile OK, 36/36 offline fixtures [12 single + 6 series + 10 serial + 8 diff] + "
-        "bundle-all 43/43 [5 scenarios + 8/8 tamper CAUGHT] + trend-all 3/3, --trend-dir & RFC-4180 CSV PASS, "
-        "v58-w7 live baseline & --trend E2E PASS, C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
+        "  PASS: verify_baseband_live.py (py_compile OK, 38/38 offline fixtures [13 single + 6 series + 11 serial + 8 diff] + "
+        "bundle-all 43/43 [5 scenarios + 8/8 tamper CAUGHT] + trend-all 4/4, v58-w9 COM6 mpss-ipa & 4-wave trend PASS, "
+        "--trend-dir dual-source dedup + --verify-signed-inputs tamper/strip-sums PASS, C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
 
@@ -5571,6 +5778,7 @@ def main() -> int:
     check_static_invariants()
     live_ipa_sample, series_samples, serial_lines = run_asan_ubsan_tests()
     run_dsds_bb_asan_tests()
+    run_dual_compiler_and_tsan_tests(live_ipa_sample, series_samples)
     run_verify_live_e2e_tests(live_ipa_sample, series_samples, serial_lines)
     check_xnu_shadow_compile()
     print_digests()
