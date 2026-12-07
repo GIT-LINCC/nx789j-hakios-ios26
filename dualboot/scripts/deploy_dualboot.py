@@ -40,6 +40,25 @@ MAX_BOOT_PART_BYTES = 128 * MIB
 LUN4_PARTITION_DEV_RE = re.compile(r"^/dev/block/sde[0-9]+$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
+# Read-only diagnostic provenance labels for known NX789J boot_b SHA-256 digests.
+# Purely informational to prevent false alarms or stale-hash confusion; NEVER weakens verification.
+LEGACY_STALE_BOOT_B_SHAS: Dict[str, str] = {
+    "eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639": "legacy-t134v4-stale-dualboot",
+}
+KNOWN_BOOT_B_SHA_LABELS: Dict[str, str] = {
+    "fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866": "nx789j-live-v58-wave17-verified",
+    "0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da": "nx789j-factory-stock-backup",
+}
+
+
+def describe_boot_b_sha(sha: str) -> str:
+    low = sha.strip().lower()
+    if low in LEGACY_STALE_BOOT_B_SHAS:
+        return f"STALE LEGACY ({LEGACY_STALE_BOOT_B_SHAS[low]})"
+    if low in KNOWN_BOOT_B_SHA_LABELS:
+        return f"known ({KNOWN_BOOT_B_SHA_LABELS[low]})"
+    return "local/custom"
+
 MODE_ALLOWED_PARTITIONS: Dict[str, FrozenSet[str]] = {
     "slot-a": frozenset({"boot_a"}),
     "boot-b": frozenset({"boot_b"}),
@@ -426,6 +445,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--serial", default=None, help="ADB device serial (default: auto-detect)")
     ap.add_argument("--confirm-boot-b", action="store_true", help="Required safety acknowledgment when using --mode boot-b")
     ap.add_argument(
+        "--boot-b-sha",
+        default=None,
+        help="In --mode slot-a, explicitly pin expected on-device boot_b SHA-256 (source=cli_explicit_boot_b_sha; vendor_boot_b still strictly matches golden backup)",
+    )
+    ap.add_argument(
         "--allow-custom-boot-b",
         action="store_true",
         help="In --mode slot-a, allow existing on-device boot_b to differ from stock backup (still verifies boot_b unchanged pre/post)",
@@ -437,8 +461,40 @@ def main(argv: Optional[List[str]] = None) -> int:
     target_part = "boot_a" if args.mode == "slot-a" else "boot_b"
     assert_mode_partition_policy(args.mode, target_part, args.confirm_boot_b)
 
-    stock_boot_b, stock_boot_b_sha, exp_vboot_b = verify_backup(args.backup_dir.resolve())
-    print(f"[deploy] Verified golden backup boot_b.img ({stock_boot_b_sha[:12]}...)", flush=True)
+    cli_boot_b_sha: Optional[str] = None
+    if args.boot_b_sha is not None:
+        if args.mode != "slot-a":
+            raise SystemExit(
+                f"SAFETY BLOCK: --boot-b-sha is only permitted in --mode slot-a (refused in --mode {args.mode})."
+            )
+        cli_boot_b_sha = parse_sha256_token(args.boot_b_sha, "--boot-b-sha")
+        if cli_boot_b_sha in LEGACY_STALE_BOOT_B_SHAS:
+            print(
+                f"[deploy] WARNING: --boot-b-sha {cli_boot_b_sha[:12]}... matches known STALE legacy hash "
+                f"({LEGACY_STALE_BOOT_B_SHAS[cli_boot_b_sha]}); current verified live Slot B is fcee9ee8...",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    backup_dir_res = args.backup_dir.resolve()
+    stock_boot_b, stock_boot_b_sha, exp_vboot_b = verify_backup(backup_dir_res)
+    if cli_boot_b_sha is not None:
+        boot_b_source = "cli_explicit_boot_b_sha"
+        exp_boot_b_live: Optional[str] = cli_boot_b_sha
+    elif args.allow_custom_boot_b:
+        boot_b_source = "live_device_custom_boot_b"
+        exp_boot_b_live = None
+    elif (backup_dir_res / "sha256sums.json").is_file():
+        boot_b_source = "golden_backup_manifest"
+        exp_boot_b_live = stock_boot_b_sha
+    else:
+        boot_b_source = "golden_backup_file"
+        exp_boot_b_live = stock_boot_b_sha
+    print(
+        f"[deploy] Verified golden backup boot_b.img ({stock_boot_b_sha[:12]}..., "
+        f"slot_b_baseline_source={boot_b_source})",
+        flush=True,
+    )
 
     img_sha: Optional[str] = None
     if args.mode in ("slot-a", "boot-b"):
@@ -453,6 +509,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.dry_run:
         print(
             f"[deploy] DRY-RUN PASS: mode={args.mode} target={target_part} lun=4(sde) "
+            f"boot_b_source={boot_b_source} boot_b_expected={(exp_boot_b_live or 'device-live')[:12]} "
             f"boot_b_backup={stock_boot_b_sha[:12]}... image_sha={(img_sha or stock_boot_b_sha)[:12]}...",
             flush=True,
         )
@@ -479,10 +536,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("[deploy] vendor_boot_b intact.", flush=True)
 
     if args.mode == "slot-a":
-        if not args.allow_custom_boot_b and pre_slot_b["boot_b"] != stock_boot_b_sha:
+        if exp_boot_b_live is not None and pre_slot_b["boot_b"] != exp_boot_b_live:
+            exp_desc = describe_boot_b_sha(exp_boot_b_live)
+            dev_desc = describe_boot_b_sha(pre_slot_b["boot_b"])
             raise SystemExit(
-                f"SAFETY BLOCK: on-device boot_b SHA ({pre_slot_b['boot_b']}) differs from golden backup "
-                f"({stock_boot_b_sha})! Pass --allow-custom-boot-b only if boot_b intentionally carries a known DualBoot image."
+                f"SAFETY BLOCK: on-device boot_b SHA ({pre_slot_b['boot_b']} [{dev_desc}]) differs from expected "
+                f"({exp_boot_b_live} [source={boot_b_source}, {exp_desc}])! "
+                "Update --boot-b-sha / golden backup manifest or pass --allow-custom-boot-b only if boot_b intentionally carries a known DualBoot image."
             )
         flash_partition_verified(serial, args.image.resolve(), "boot_a")
         arm_slot_a_single_trial(serial)

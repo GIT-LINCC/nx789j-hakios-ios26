@@ -134,6 +134,14 @@ STATIC CONST M3_PALETTE mPalPurple = {
 #define STATUS_BAND_Y1          2218
 #define STATUS_BAND_H           (STATUS_BAND_Y1 - STATUS_BAND_Y0)
 
+/* Compile-time layout & string-capacity invariants */
+_Static_assert (sizeof (mExpLut) == 256U, "mExpLut must have 256 entries");
+_Static_assert (VISOR_MAIN_COUNT == 4U && VISOR_MODES_COUNT == 7U, "Unexpected VisorUi menu item counts");
+_Static_assert (TELEM_BAND_Y1 > TELEM_BAND_Y0 && STATUS_BAND_Y1 > STATUS_BAND_Y0, "Invalid UI band geometry");
+_Static_assert (sizeof (((VISOR_UI_CTX *)0)->DiagBadge) >= 88U, "DiagBadge buffer too small");
+_Static_assert (sizeof (((VISOR_UI_CTX *)0)->TelemetryPill) >= 96U, "TelemetryPill buffer too small");
+_Static_assert (sizeof (((VISOR_UI_CTX *)0)->PreflightLine1) >= 96U, "PreflightLine1 buffer too small");
+
 /* ========================================================================= */
 /* SM8750 DPU 12.0 + BOE NT37801 120Hz Hardware Double-Buffering Engine      */
 /* ========================================================================= */
@@ -339,6 +347,7 @@ STATIC VOID DpuEnable120Hz (VISOR_DPU_CTX *Dpu) {
 }
 
 STATIC VOID DpuInit (VISOR_UI_CTX *Ctx) {
+  if (Ctx == NULL) return;
   VISOR_DPU_CTX *Dpu = &Ctx->Dpu;
   ZeroMem (Dpu, sizeof (*Dpu));
   Dpu->Shown = -1; Dpu->MeasuredHz = 60U;
@@ -400,6 +409,7 @@ STATIC VOID DpuInit (VISOR_UI_CTX *Ctx) {
 }
 
 STATIC VOID DpuFlipBuffer (VISOR_UI_CTX *Ctx, INT32 NextIdx) {
+  if (Ctx == NULL) return;
   VISOR_DPU_CTX *Dpu = &Ctx->Dpu;
   if (!Dpu->Ready) return;
   if (Dpu->BufIsWc) __asm__ volatile ("dsb sy" ::: "memory");
@@ -415,6 +425,7 @@ STATIC VOID DpuFlipBuffer (VISOR_UI_CTX *Ctx, INT32 NextIdx) {
 }
 
 STATIC UINT32 *DpuAcquireBack (VISOR_UI_CTX *Ctx, INT32 *OutNextIdx) {
+  if (Ctx == NULL) return NULL;
   VISOR_DPU_CTX *Dpu = &Ctx->Dpu;
   if (Dpu->Pending) { (VOID)DpuFlushTaken (Dpu, 25000U); Dpu->Pending = FALSE; }
   INT32 Next = (Dpu->Shown == 0) ? 1 : 0;
@@ -1897,13 +1908,14 @@ VisorUiRenderPress (
   )
 {
   INT32 Rx, Ry, Rw, Rh, Rr;
-  if (Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL || Ctx->Height == 0U) return;
   if (!GetItemRect (Page, Sel, HitIdx, &Rx, &Ry, &Rw, &Rh, &Rr)) return;
 
   INT32 BandY0 = Ry - 8;
   INT32 BandY1 = Ry + Rh + 8;
   if (BandY0 < 0) BandY0 = 0;
   if (BandY1 > (INT32)Ctx->Height) BandY1 = (INT32)Ctx->Height;
+  if (BandY1 <= BandY0) return;
 
   /* Restore clean base band from BackBuf into TargetBuf before applying live press effect */
   CopyMem (
@@ -1942,9 +1954,11 @@ VisorUiEndPress (
   IN     BOOLEAN       CommitToBackBuf
   )
 {
-  if (!Ctx->PressActive || Ctx->BackBuf == NULL) return;
+  if (Ctx == NULL || !Ctx->PressActive || Ctx->BackBuf == NULL) return;
   INT32 Y0 = Ctx->PressBandY0, Y1 = Ctx->PressBandY1;
   Ctx->PressActive = FALSE;
+  if (Y0 < 0) Y0 = 0;
+  if (Y1 > (INT32)Ctx->Height) Y1 = (INT32)Ctx->Height;
   if (Y1 <= Y0) return;
 
   if (CommitToBackBuf && Ctx->TargetBuf != NULL) {
@@ -2082,6 +2096,11 @@ VisorUiInit (
   IN  CONST CHAR8   *PrecheckSub
   )
 {
+  if (Ctx == NULL || Fb == NULL ||
+      Width < 320U || Height < 480U || Width > 4096U || Height > 4096U ||
+      Stride < Width || Stride > 8192U) {
+    return FALSE;
+  }
   ZeroMem (Ctx, sizeof (*Ctx));
   ClearGlyphCache ();
   Ctx->Fb = Fb; Ctx->Width = Width; Ctx->Height = Height; Ctx->Stride = Stride;
@@ -2137,7 +2156,8 @@ VisorUiRender (
   )
 {
   if (WasInterrupted != NULL) *WasInterrupted = FALSE;
-  if (Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL ||
+      Ctx->Width < 320U || Ctx->Height < 480U) return;
   UINTN FbBytes = (UINTN)Ctx->Width * Ctx->Height * sizeof (UINT32);
 
   /* Compose clean static scene into TargetBuf & snapshot clean StatusBgBuf + TelemBgBuf */
@@ -2186,9 +2206,11 @@ VisorUiUpdateStatus (
   IN     INT32         ProgressPct
   )
 {
-  if (Ctx->BackBuf == NULL || Ctx->StatusBgBuf == NULL) return;
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->StatusBgBuf == NULL ||
+      STATUS_BAND_Y0 >= (INT32)Ctx->Height) return;
   INT32 Y0 = STATUS_BAND_Y0, Y1 = STATUS_BAND_Y1;
   if (Y1 > (INT32)Ctx->Height) Y1 = (INT32)Ctx->Height;
+  if (Y1 <= Y0) return;
 
   CopyMem (Ctx->BackBuf + (UINTN)Y0 * Ctx->Width, Ctx->StatusBgBuf,
            (UINTN)(Y1 - Y0) * Ctx->Width * sizeof (UINT32));
@@ -2429,9 +2451,13 @@ VisorUiRenderLogModal (
 
       CHAR8 Fit[80];
       CONST CHAR8 *SrcLine = LinesFlat + (UINTN)i * LineStride;
-      UINTN MaxCopy = (LineStride > 1U && (UINTN)(LineStride - 1U) < (sizeof (Fit) - 1U))
+      UINTN MaxCopy = ((UINTN)(LineStride - 1U) < (sizeof (Fit) - 1U))
                       ? (UINTN)(LineStride - 1U) : (sizeof (Fit) - 1U);
-      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, MaxCopy);
+      if (MaxCopy == 0U) {
+        Fit[0] = 0;
+      } else {
+        AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, MaxCopy);
+      }
       UINTN Flen = AsciiStrLen (Fit);
       while (Flen > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 21) > MaxTextW) {
         Flen--;
@@ -2586,9 +2612,13 @@ VisorUiRenderPreflightModal (
 
       CHAR8 Fit[84];
       CONST CHAR8 *SrcLine = LinesFlat + (UINTN)i * LineStride;
-      UINTN MaxCopy = (LineStride > 1U && (UINTN)(LineStride - 1U) < (sizeof (Fit) - 1U))
+      UINTN MaxCopy = ((UINTN)(LineStride - 1U) < (sizeof (Fit) - 1U))
                       ? (UINTN)(LineStride - 1U) : (sizeof (Fit) - 1U);
-      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, MaxCopy);
+      if (MaxCopy == 0U) {
+        Fit[0] = 0;
+      } else {
+        AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, MaxCopy);
+      }
       UINTN Flen = AsciiStrLen (Fit);
       while (Flen > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 21) > MaxTextW) {
         Flen--; Fit[Flen] = 0;
@@ -2649,6 +2679,7 @@ VisorUiDeinit (
   IN     BOOLEAN       RevertPanel60Hz
   )
 {
+  if (Ctx == NULL) return;
   VISOR_DPU_CTX *Dpu = &Ctx->Dpu;
   if (Dpu->Ready) {
     if (Dpu->Pending) { (VOID)DpuFlushTaken (Dpu, 40000U); Dpu->Pending = FALSE; }
@@ -2672,7 +2703,7 @@ VisorUiDeinit (
   }
 
   /* Restore Display_Reserved offscreen DPU buffer pages back to original WT | XP attribute */
-  if (Dpu->BufIsWc && Dpu->BufPa[0] != 0U && Dpu->BufBytes != 0U) {
+  if (Dpu->BufIsWc && Dpu->BufPa[0] != 0U && Dpu->Buf[0] != NULL && Dpu->BufBytes != 0U) {
     UINTN TwoBufBytes = (UINTN)Dpu->BufBytes * 2U;
     ZeroMem (Dpu->Buf[0], TwoBufBytes);
     WriteBackInvalidateDataCacheRange (Dpu->Buf[0], TwoBufBytes);

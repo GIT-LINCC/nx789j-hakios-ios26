@@ -282,7 +282,10 @@ typedef struct {
   DB_BOOL  HasPanic;
   DB_BOOL  HasBootError;
   DB_BOOL  SawXnuSession;
+  DB_BOOL  SawIosUserspace;    /* Previous boot reached iOS userspace (launchd/SpringBoard/backboardd/Metal) */
   DB_BOOL  SawOrderlyExit;
+  DB_BOOL  SawQuiesceBeforePanic; /* Panic struck during quiesce / shutdown handoff (e.g. loader_return_for) */
+  DB_U32   PanicLineCount;     /* Total panic / fatal-abort lines in previous boot segment (storm counter) */
   DB_BOOL  SawPrevWdtFallback; /* Previous boot logged [DualBoot-WDT] warm-reboot fallback (RO) */
   DB_BOOL  PrevWdtEscalatedPsci;
   DB_BOOL  SlotAFailedTrial;   /* Slot A present && !Successful && (TriesRemaining==0 || Unbootable) */
@@ -1989,6 +1992,7 @@ DualBootAnalyzeLinearLogRo (
   CrumbHead[0] = '\0';
   DB_BOOL  ExpectPanicNextLine = DB_FALSE;
   DB_BOOL  PanicHasSpecificMsg = DB_FALSE;
+  DB_BOOL  SawQuiesceMarker    = DB_FALSE;
 
   Off = PrevStart;
   while (Off < PrevEnd) {
@@ -2025,61 +2029,102 @@ DualBootAnalyzeLinearLogRo (
     {
       DB_U32  Pos = 0U;
 
-      /* Track XNU session & orderly shutdown markers */
+      /* Track XNU kernel, iOS userspace reachability & orderly/quiesce shutdown markers */
       if (DualBootBytesFindSubstr (Line, Len, "== XNULOADER/XNU ==", NULL) ||
           DualBootBytesFindSubstr (Line, Len, "Darwin Kernel Version", NULL) ||
           DualBootBytesFindSubstr (Line, Len, "nxlog-id=", NULL) ||
           DualBootBytesFindSubstr (Line, Len, "hakios:", NULL)) {
         Out->SawXnuSession = DB_TRUE;
       }
+      if (DualBootBytesFindSubstr (Line, Len, "com.apple.xpc.launchd", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "init: library insertion:", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "SpringBoard", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "backboardd", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "RedwoodMetal", NULL) ||
+          DualBootBytesFindSubstr (Line, Len, "cam3ad", NULL)) {
+        Out->SawXnuSession   = DB_TRUE;
+        Out->SawIosUserspace = DB_TRUE;
+      }
+      if (DualBootBytesFindSubstr (Line, Len, "loader_return_for: quiesce done", NULL)) {
+        SawQuiesceMarker = DB_TRUE;
+      }
       if (DualBootBytesFindSubstr (Line, Len, "--- orderly poweroff requested by iOS ---", NULL) ||
           DualBootBytesFindSubstr (Line, Len, "--- orderly restart requested by iOS ---", NULL)) {
         Out->SawOrderlyExit = DB_TRUE;
+        SawQuiesceMarker    = DB_TRUE;
       }
 
-      /* 1. Highest priority: explicit XNU panic / fatal kernel abort signatures */
+      /* 1. Highest priority: explicit XNU panic / fatal kernel abort / critical-process reboot.
+       * Preserve the FIRST non-empty root-cause panic so a recursive nested-panic storm or
+       * mid-line truncated reset tail ("== PANIC: ") never wipes out the root cause! */
       if (DualBootBytesFindSubstr (Line, Len, "== EARLY PANIC:", &Pos)) {
-        Out->HasPanic        = DB_TRUE;
-        Out->SawOrderlyExit  = DB_FALSE;
-        PanicHasSpecificMsg  = DB_TRUE;
-        ExpectPanicNextLine  = DB_FALSE;
-        DualBootCopySanitizedExcerpt (Line + Pos + 15U, Len - (Pos + 15U), PanicHead, sizeof (PanicHead));
+        Out->HasPanic       = DB_TRUE;
+        Out->SawOrderlyExit = DB_FALSE;
+        if (SawQuiesceMarker && Out->PanicLineCount == 0U) Out->SawQuiesceBeforePanic = DB_TRUE;
+        if (Out->PanicLineCount < 0xFFFFFFFFU) Out->PanicLineCount++;
+        ExpectPanicNextLine = DB_FALSE;
+        if (!PanicHasSpecificMsg || PanicHead[0] == '\0') {
+          DualBootCopySanitizedExcerpt (Line + Pos + 15U, Len - (Pos + 15U), PanicHead, sizeof (PanicHead));
+          if (PanicHead[0] != '\0') PanicHasSpecificMsg = DB_TRUE;
+        }
       } else if (DualBootBytesFindSubstr (Line, Len, "== PANIC:", &Pos)) {
-        Out->HasPanic        = DB_TRUE;
-        Out->SawOrderlyExit  = DB_FALSE;
-        PanicHasSpecificMsg  = DB_TRUE;
-        ExpectPanicNextLine  = DB_FALSE;
-        DualBootCopySanitizedExcerpt (Line + Pos + 9U, Len - (Pos + 9U), PanicHead, sizeof (PanicHead));
+        Out->HasPanic       = DB_TRUE;
+        Out->SawOrderlyExit = DB_FALSE;
+        if (SawQuiesceMarker && Out->PanicLineCount == 0U) Out->SawQuiesceBeforePanic = DB_TRUE;
+        if (Out->PanicLineCount < 0xFFFFFFFFU) Out->PanicLineCount++;
+        ExpectPanicNextLine = DB_FALSE;
+        if (!PanicHasSpecificMsg || PanicHead[0] == '\0') {
+          DualBootCopySanitizedExcerpt (Line + Pos + 9U, Len - (Pos + 9U), PanicHead, sizeof (PanicHead));
+          if (PanicHead[0] != '\0') PanicHasSpecificMsg = DB_TRUE;
+        }
       } else if (DualBootBytesFindSubstr (Line, Len, "panic(cpu ", &Pos)) {
-        Out->HasPanic        = DB_TRUE;
-        Out->SawOrderlyExit  = DB_FALSE;
-        PanicHasSpecificMsg  = DB_TRUE;
-        ExpectPanicNextLine  = DB_FALSE;
-        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+        Out->HasPanic       = DB_TRUE;
+        Out->SawOrderlyExit = DB_FALSE;
+        if (SawQuiesceMarker && Out->PanicLineCount == 0U) Out->SawQuiesceBeforePanic = DB_TRUE;
+        if (Out->PanicLineCount < 0xFFFFFFFFU) Out->PanicLineCount++;
+        ExpectPanicNextLine = DB_FALSE;
+        if (!PanicHasSpecificMsg || PanicHead[0] == '\0') {
+          DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+          if (PanicHead[0] != '\0') PanicHasSpecificMsg = DB_TRUE;
+        }
       } else if (DualBootBytesFindSubstr (Line, Len, "Debugger called:", &Pos)) {
-        Out->HasPanic        = DB_TRUE;
-        Out->SawOrderlyExit  = DB_FALSE;
-        PanicHasSpecificMsg  = DB_TRUE;
-        ExpectPanicNextLine  = DB_FALSE;
-        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+        Out->HasPanic       = DB_TRUE;
+        Out->SawOrderlyExit = DB_FALSE;
+        if (SawQuiesceMarker && Out->PanicLineCount == 0U) Out->SawQuiesceBeforePanic = DB_TRUE;
+        if (Out->PanicLineCount < 0xFFFFFFFFU) Out->PanicLineCount++;
+        ExpectPanicNextLine = DB_FALSE;
+        if (!PanicHasSpecificMsg || PanicHead[0] == '\0') {
+          DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+          if (PanicHead[0] != '\0') PanicHasSpecificMsg = DB_TRUE;
+        }
       } else if (DualBootBytesFindSubstr (Line, Len, "Kernel data abort", &Pos) ||
                  DualBootBytesFindSubstr (Line, Len, "Kernel instruction abort", &Pos) ||
                  DualBootBytesFindSubstr (Line, Len, "Kernel SError", &Pos) ||
+                 DualBootBytesFindSubstr (Line, Len, "Invalid kernel stack pointer", &Pos) ||
+                 DualBootBytesFindSubstr (Line, Len, "Nested panic detected", &Pos) ||
+                 DualBootBytesFindSubstr (Line, Len, "rebooting due to critical process crashes", &Pos) ||
                  DualBootBytesFindSubstr (Line, Len, "Watchdog timeout", &Pos)) {
-        Out->HasPanic        = DB_TRUE;
-        Out->SawOrderlyExit  = DB_FALSE;
-        PanicHasSpecificMsg  = DB_TRUE;
-        ExpectPanicNextLine  = DB_FALSE;
-        DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+        Out->HasPanic       = DB_TRUE;
+        Out->SawOrderlyExit = DB_FALSE;
+        if (SawQuiesceMarker && Out->PanicLineCount == 0U) Out->SawQuiesceBeforePanic = DB_TRUE;
+        if (Out->PanicLineCount < 0xFFFFFFFFU) Out->PanicLineCount++;
+        ExpectPanicNextLine = DB_FALSE;
+        if (!PanicHasSpecificMsg || PanicHead[0] == '\0') {
+          DualBootCopySanitizedExcerpt (Line + Pos, Len - Pos, PanicHead, sizeof (PanicHead));
+          if (PanicHead[0] != '\0') PanicHasSpecificMsg = DB_TRUE;
+        }
       } else if (DualBootBytesFindSubstr (Line, Len, "--- panic buffer ---", NULL) ||
                  DualBootBytesFindSubstr (Line, Len, "== PANIC ==", NULL)) {
         Out->HasPanic       = DB_TRUE;
         Out->SawOrderlyExit = DB_FALSE;
+        if (SawQuiesceMarker && Out->PanicLineCount == 0U) Out->SawQuiesceBeforePanic = DB_TRUE;
+        if (Out->PanicLineCount < 0xFFFFFFFFU) Out->PanicLineCount++;
         ExpectPanicNextLine = DB_TRUE;
       } else if (ExpectPanicNextLine) {
         ExpectPanicNextLine = DB_FALSE;
-        if (!PanicHasSpecificMsg && Line[0] != '-') {
+        if ((!PanicHasSpecificMsg || PanicHead[0] == '\0') && Line[0] != '-') {
           DualBootCopySanitizedExcerpt (Line, Len, PanicHead, sizeof (PanicHead));
+          if (PanicHead[0] != '\0') PanicHasSpecificMsg = DB_TRUE;
         }
       }
 
@@ -2248,6 +2293,9 @@ DualBootClassifyLogLineSev (
       DualBootBytesFindSubstr (Line, Len, "Kernel data abort", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "Kernel instruction abort", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "Kernel SError", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Invalid kernel stack pointer", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "Nested panic detected", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "rebooting due to critical process crashes", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "Watchdog timeout", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "--- panic buffer ---", NULL)) {
     return DB_DIAG_SEV_PANIC;
@@ -2356,16 +2404,18 @@ DualBootExtractLogViewRo (
     ScopeEnd   = LogLen;
   }
 
-  /* Pass A: count sanitized non-empty non-echo lines & locate anchor line ordinal */
+  /* Pass A: count sanitized non-empty non-echo lines & locate root-cause anchor ordinal.
+   * Anchor on the FIRST panic line (not the last) so recursive panic storms open directly
+   * on the pre-crash context + root-cause panic instead of repeated tail recursion. */
   DB_U32  TotalLines    = 0U;
-  DB_I32  LastPanicOrd  = -1;
+  DB_I32  FirstPanicOrd = -1;
   DB_I32  LastWarnOrd   = -1;
   char    TmpLine[DUALBOOT_LOG_VIEW_LINE_CAP];
 
   for (DB_U32 TryFallback = 0U; TryFallback < 2U; TryFallback++) {
-    TotalLines   = 0U;
-    LastPanicOrd = -1;
-    LastWarnOrd  = -1;
+    TotalLines    = 0U;
+    FirstPanicOrd = -1;
+    LastWarnOrd   = -1;
     Off = ScopeStart;
     while (Off < ScopeEnd) {
       DB_U32  End = Off;
@@ -2381,8 +2431,11 @@ DualBootExtractLogViewRo (
         DualBootCopySanitizedExcerpt (Line, Len, TmpLine, (DB_U32)sizeof (TmpLine));
         if (TmpLine[0] != '\0') {
           DB_U8  Sev = DualBootClassifyLogLineSev (Line, Len);
-          if (Sev == DB_DIAG_SEV_PANIC)     LastPanicOrd = (DB_I32)TotalLines;
-          else if (Sev == DB_DIAG_SEV_WARN) LastWarnOrd  = (DB_I32)TotalLines;
+          if (Sev == DB_DIAG_SEV_PANIC) {
+            if (FirstPanicOrd < 0) FirstPanicOrd = (DB_I32)TotalLines;
+          } else if (Sev == DB_DIAG_SEV_WARN) {
+            LastWarnOrd = (DB_I32)TotalLines;
+          }
           TotalLines++;
         }
       }
@@ -2397,7 +2450,7 @@ DualBootExtractLogViewRo (
   ViewOut->TotalSourceLines = TotalLines;
   if (TotalLines == 0U) return;
 
-  DB_I32  AnchorOrd = (LastPanicOrd >= 0) ? LastPanicOrd : LastWarnOrd;
+  DB_I32  AnchorOrd = (FirstPanicOrd >= 0) ? FirstPanicOrd : LastWarnOrd;
   DB_U32  WinStart  = 0U;
   DB_U32  WinEnd    = TotalLines;
   if (AnchorOrd >= 0) {

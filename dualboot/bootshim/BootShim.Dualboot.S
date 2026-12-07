@@ -42,6 +42,31 @@
 #define RAMOOPS_SIZE          0x00200000
 #endif
 
+/* Compile-time layout & alignment invariants (C preprocessor, zero binary overhead) */
+#if (DUALBOOT_HANDOFF_PA & 63) != 0
+  #error "DUALBOOT_HANDOFF_PA must be 64-byte aligned"
+#endif
+#if (DUALBOOT_COOKIE_A + 0x100) > DUALBOOT_HANDOFF_PA
+  #error "DUALBOOT_COOKIE_A bank overlaps DUALBOOT_HANDOFF_PA"
+#endif
+#if (ANDROID_TARGET_PA & 0x1FFFFF) != 0
+  #error "ANDROID_TARGET_PA must be 2 MiB aligned per ARM64 boot protocol"
+#endif
+#if ANDROID_KERNEL_BYTES > ANDROID_IMAGE_SIZE
+  #error "ANDROID_KERNEL_BYTES exceeds ANDROID_IMAGE_SIZE"
+#endif
+#if defined(FD_BASE) && defined(FD_SIZE)
+  #if (FD_BASE + FD_SIZE) > DUALBOOT_COOKIE_A
+    #error "UEFI FD window overlaps Cookie Bank A / Handoff"
+  #endif
+  #if ANDROID_KERNEL_OFFSET < (0x1000 + FD_SIZE)
+    #error "ANDROID_KERNEL_OFFSET overlaps BootShim + SILICIUM_UEFI.fd"
+  #endif
+#endif
+#if (SHIM_TRAMPOLINE_PA + 0x200) > SHIM_SCRATCH_STACK
+  #error "SHIM_TRAMPOLINE_PA overlaps SHIM_SCRATCH_STACK"
+#endif
+
 .section .text.head, "ax"
 .global _Head
 _Head:
@@ -443,7 +468,10 @@ _LogShimRamoops:
   bl    _CleanDcacheRange
   add   x10, x9, #12
   add   x10, x10, x25
-  mov   x11, #256
+  sub   x11, x12, x25
+  mov   x13, #256
+  cmp   x11, x13
+  csel  x11, x11, x13, lo
   bl    _CleanDcacheRange
   add   x10, x9, #12
   mov   x11, #256

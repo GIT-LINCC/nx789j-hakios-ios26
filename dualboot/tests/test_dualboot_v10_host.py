@@ -722,10 +722,43 @@ static void test_ramoops_zero_write_diag_and_badge(void) {
   assert(!diag.HasPanic && !diag.HasBootError && diag.Severity == DB_DIAG_SEV_NONE);
   assert(diag.SawPrevWdtFallback && diag.PrevWdtEscalatedPsci && strcmp(diag.PrevWdtReason, "ebs-fail") == 0);
 
+  /* 11. Wave 23: real v58-wave17 25s quiesce recursive panic storm + truncated reset tail ("== PANIC: ")
+   *     MUST preserve the FIRST root-cause panic and detect SawIosUserspace + SawQuiesceBeforePanic! */
+  const char *log_w17_storm =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "Darwin Kernel Version 12377.121.6: root:xnu-12377/RELEASE_ARM64\n"
+    "com.apple.xpc.launchd (user/501/com.apple.SpringBoard) spawned\n"
+    "com.apple.xpc.launchd (user/501/com.apple.backboardd [23]) exited due to SIGABRT\n"
+    "nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=0)\n"
+    "== PANIC: Attempt to take mutex 0xfffffff00841d170 with preemption disabled (2) @lock_mtx.c:184 ==\n"
+    "== PANIC: Attempt to take mutex 0xfffffff00841d170 with preemption disabled (3) @lock_mtx.c:184 ==\n"
+    "Nested panic detected - entry count: 2\n"
+    "== PANIC: Invalid kernel stack pointer (probable corruption)\n"
+    "== PANIC: \n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_w17_storm, 512U);
+  meta.SlotA.Successful = false; meta.SlotA.TriesRemaining = 0U;
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.HasPanic && diag.SawXnuSession && diag.SawIosUserspace && diag.SawQuiesceBeforePanic);
+  assert(diag.PanicLineCount >= 5U && diag.Severity == DB_DIAG_SEV_PANIC);
+  assert(strstr(diag.Headline, "preemption disabled (2)") != NULL);
+
+  /* Critical process crash reboot without kernel panic still flags HasPanic + SawIosUserspace */
+  const char *log_crit_reboot =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "Darwin Kernel Version 12377.121.6\n"
+    "com.apple.xpc.launchd <Critical>: rebooting due to critical process crashes: backboardd\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, log_crit_reboot, 64U);
+  assert(DualBootScanRamoopsRingRo(ring, RING_SZ, scr, RING_SZ, &diag));
+  DualBootFinalizeDiagSummary(&diag, &tel, &meta);
+  assert(diag.HasPanic && diag.SawIosUserspace && strstr(diag.Headline, "critical process crashes") != NULL);
+
   free(ring);
   free(ref);
   free(scr);
-  printf("[PASS] zero-write RAMOOPS DBGC diagnostics, wraparound, ANSI CSI strip, WDT obs & panic badge (10 suites)\n");
+  printf("[PASS] zero-write RAMOOPS DBGC diagnostics, wraparound, ANSI CSI strip, WDT obs & W23 panic-storm root-cause (11 suites)\n");
 }
 
 static void test_ramoops_36line_paged_log_view_ro(void) {
@@ -865,10 +898,28 @@ static void test_ramoops_36line_paged_log_view_ro(void) {
   assert(strstr(view.Lines[1], "[DualBoot-v10] menu ready") != NULL && strstr(view.Lines[1], "[32m") == NULL);
   assert(strstr(view.Lines[2], "colored_crash") != NULL && strstr(view.Lines[2], "[1;31m") == NULL && strstr(view.Lines[2], "[0m") == NULL);
 
+  /* 8. Wave 23: Recursive panic storm anchors on FIRST root-cause panic (showing pre-crash quiesce context!) */
+  p = 0;
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  for (int i = 1; i <= 28; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "runtime-ctx-%02d ok\n", i);
+  }
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "nx789j: loader_return_for: quiesce done, jumping to loader\n");
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "== PANIC: Attempt to take mutex 0x1 with preemption disabled (2) ==\n");
+  for (int i = 3; i <= 25; i++) {
+    p += (size_t)snprintf(buf + p, sizeof(buf) - p, "== PANIC: Attempt to take mutex 0x1 with preemption disabled (%d) ==\n", i);
+  }
+  p += (size_t)snprintf(buf + p, sizeof(buf) - p, "== PANIC: \n\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n");
+  build_dbgc_ring(ring, RING_SZ, buf, 128U);
+  assert(DualBootScanRamoopsWithLogViewRo(ring, RING_SZ, scr, RING_SZ, &diag, &view));
+  assert(view.Valid && view.LineCount == 36U && view.HighlightIdx == 27);
+  assert(strstr(view.Lines[view.HighlightIdx], "preemption disabled (2)") != NULL);
+  assert(strstr(view.Lines[view.HighlightIdx - 1], "quiesce done") != NULL);
+
   free(ring);
   free(ref);
   free(scr);
-  printf("[PASS] on-demand zero-write 36-line 3-page RAMOOPS log view, ANSI CSI strip & Vol+/- paging (7 suites)\n");
+  printf("[PASS] on-demand zero-write 36-line 3-page RAMOOPS log view, ANSI CSI strip & W23 root-cause anchor (8 suites)\n");
 }
 
 static void test_live_preflight_evaluator_ro(void) {
@@ -3912,6 +3963,252 @@ def test_wave22_diag_headroom_and_live_e2e(repo: Path) -> None:
     print("[PASS] Wave 22 BootShim headroom gates, HTML/MD renderer fixes, serial trailing-marker & mocked --live E2E (5 suites / 14 cases)")
 
 
+def test_wave23_rollback_classification_and_boot_b_provenance(repo: Path) -> None:
+    """Wave 23 tests: v58-wave17 iOS not-booted vs runtime-crash-rollback classification & boot_b SHA provenance."""
+    deploy_mod = _load_py_module(repo / "dualboot" / "scripts" / "deploy_dualboot.py", "deploy_dualboot_w23")
+    verify_mod = _load_py_module(repo / "dualboot" / "scripts" / "verify_v10_slot_a.py", "verify_v10_w23")
+
+    STALE_SHA = "eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639"
+    LIVE_SHA = "fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866"
+    STOCK_SHA = "0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da"
+
+    # 1. iOS Lifecycle / Rollback Stage Classification (6 distinct cases)
+    # 1a. Pre-loader stall ("iOS not booted")
+    log_pre = (
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=85%(4120mV) chg=0 direct=1\n"
+        "[DualBoot-Diag] ro=1 dbgc=1 size=400 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\n"
+        "DualBootToIos failed: vendor_boot_a XNUP missing\n"
+    )
+    la_pre = verify_mod.analyze_v10_boot_log(log_pre, expect_outcome="ios")
+    assert la_pre["ok"] is False
+    lc_pre = la_pre["ios_lifecycle"]
+    assert lc_pre["stage"] == "not_booted_pre_loader"
+    assert lc_pre["ios_kernel_booted"] is False and lc_pre["ios_userspace_booted"] is False
+    assert lc_pre["runtime_crash_rollback"] is False
+
+    # 1b. Reached loader.efi / XNUP without XNU kernel ("iOS not booted: loader stall")
+    log_ldr = (
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=85%(4120mV) chg=0 direct=1\n"
+        "[DualBoot-Diag] ro=1 dbgc=1 size=400 prev=0 sev=NONE kind=CLEAN a_try0=0 shim=?/U\n"
+        "Pre-handoff 128 MiB <4G lowdma self-test: PASS\n"
+        "Starting HakiOS loader.efi\n"
+        "== XNULOADER/XNU ==\n"
+    )
+    la_ldr = verify_mod.analyze_v10_boot_log(log_ldr, expect_outcome="ios")
+    assert la_ldr["ios_lifecycle"]["stage"] == "not_booted_loader_stall"
+    assert la_ldr["ios_lifecycle"]["ios_reached_loader"] is True and la_ldr["ios_lifecycle"]["ios_kernel_booted"] is False
+
+    # 1c. XNU kernel early panic (before userspace)
+    log_early = (
+        "Darwin Kernel Version 12377.121.6: root:xnu-12377/DEVELOPMENT_ARM64_BCM2837\n"
+        "== EARLY PANIC: AMFI: No PMGR? ==\n"
+    )
+    la_early = verify_mod.analyze_v10_boot_log(log_early, expect_outcome="any")
+    assert la_early["ok"] is False
+    assert la_early["ios_lifecycle"]["stage"] == "ios_kernel_early_panic"
+    assert la_early["ios_lifecycle"]["ios_kernel_booted"] is True and la_early["ios_lifecycle"]["ios_userspace_booted"] is False
+    assert la_early["ios_lifecycle"]["runtime_crash_rollback"] is True
+
+    # 1d. Real v58-wave17 25s runtime crash + quiesce recursive panic storm + truncated reset tail
+    log_w17 = (
+        "QCOM XNU USB CDC ACM v2 (dual-port)\n"
+        "Darwin Kernel Version 12377.121.6: Mon Dec  7 00:22:59 CST 2026; root:xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837\n"
+        "init: library insertion: /redwood/lib/libredwood26.dylib backboardd SpringBoard\n"
+        "com.apple.xpc.launchd|2026-12-08 06:49:11.154162 (user/501/com.apple.SpringBoard [11]) <Notice>: service spawned\n"
+        "com.apple.xpc.launchd|2026-12-08 06:49:16.211618 (user/501/com.apple.backboardd [23]) <Notice>: exited due to SIGABRT | ran for 5040ms\n"
+        "userabort: backboardd[23] aborts, shared cache slide 0x1ae0c000\n"
+        "hakios: crash backboardd[23] signal 6 pc 24dd201d0\n"
+        "com.apple.xpc.launchd|2026-12-08 06:49:25.659888 (user/501/com.apple.backboardd [167]) <Notice>: exited due to SIGABRT | ran for 4446ms\n"
+        "com.apple.xpc.launchd|2026-12-08 06:49:35.999000 (user/501/com.apple.backboardd [200]) <Notice>: exited due to SIGABRT | ran for 4100ms\n"
+        "com.apple.xpc.launchd|2026-12-08 06:49:36.474727 <Critical>: rebooting due to critical process crashes: backboardd\n"
+        "nx789j: loader_return_for: quiesce done, jumping to loader (poweroff=0)\n"
+        "== PANIC: Attempt to take mutex 0xfffffff00841d170 with preemption disabled (2) @lock_mtx.c:184 ==\n"
+        "panic(cpu 0 caller 0xfffffff007eea840): Attempt to take mutex 0xfffffff00841d170 with preemption disabled (2) @lock_mtx.c:184\n"
+        "== PANIC: Attempt to take mutex 0xfffffff00841d170 with preemption disabled (3) @lock_mtx.c:184 ==\n"
+        "Nested panic detected - entry count: 2 panic_caller: 0xfffffff007eea840\n"
+        "== PANIC: Invalid kernel stack pointer (probable corruption)\n"
+        "== PANIC: \n"
+    )
+    la_w17 = verify_mod.analyze_v10_boot_log(log_w17, expect_outcome="any")
+    assert la_w17["ok"] is False and la_w17["dualboot_mode"] == "single-slot-xnu-passthrough"
+    assert all("verified 0 XNU panics" not in w for w in la_w17["warnings"]), f"Contradictory warning: {la_w17['warnings']}"
+    lc_w17 = la_w17["ios_lifecycle"]
+    assert lc_w17["stage"] == "ios_runtime_crash_rollback"
+    assert lc_w17["ios_kernel_booted"] is True and lc_w17["ios_userspace_booted"] is True
+    assert lc_w17["runtime_crash_rollback"] is True and lc_w17["panic_during_quiesce"] is True
+    assert "preemption disabled (2)" in (lc_w17["first_panic"] or "")
+    assert lc_w17["last_panic"] == "== PANIC:"
+    assert lc_w17["nested_panics_count"] == 2
+    assert lc_w17["user_aborts_count"] == 2
+    assert "com.apple.backboardd:SIGABRT (x3)" in lc_w17["process_crashes"]
+    assert len(lc_w17["critical_process_reboots"]) == 1 and "backboardd" in lc_w17["critical_process_reboots"][0]
+    assert any("preemption disabled (2)" in e and "+4 nested/subsequent" in e for e in la_w17["errors"])
+
+    # 1e. Healthy iOS boot
+    log_ok_ios = (
+        "Darwin Kernel Version 12377.121.6\n"
+        "com.apple.xpc.launchd (user/501/com.apple.SpringBoard) spawned\n"
+        "RedwoodMetal: healthy\n"
+    )
+    la_ok_ios = verify_mod.analyze_v10_boot_log(log_ok_ios, expect_outcome="any")
+    assert la_ok_ios["ok"] is True
+    assert la_ok_ios["ios_lifecycle"]["stage"] == "ios_booted_healthy"
+    assert la_ok_ios["ios_lifecycle"]["runtime_crash_rollback"] is False
+    assert any("verified 0 XNU panics" in w for w in la_ok_ios["warnings"])
+
+    # 1f. Post-rollback prior-boot classification from DBGC RAMOOPS after returning to Slot B
+    log_post_rb = (
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "Darwin Kernel Version 12377.121.6\n"
+        "com.apple.xpc.launchd (user/501/com.apple.SpringBoard) spawned\n"
+        "== PANIC: Attempt to take mutex 0x1 with preemption disabled (2) ==\n"
+        "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+        "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=82%(4100mV) chg=1 direct=1\n"
+        '[DualBoot-Diag] ro=1 dbgc=1 size=9000 prev=4000 sev=PANIC kind=XNU_PANIC a_try0=1 shim=U/U summary="preemption disabled (2)"\n'
+    )
+    la_rb = verify_mod.analyze_v10_boot_log(log_post_rb, expect_outcome="panic-badge")
+    assert la_rb["ok"] is True
+    assert la_rb["ios_lifecycle"]["prior_ios_stage"] == "ios_runtime_crash_rollback"
+    assert "preemption disabled (2)" in (la_rb["ios_lifecycle"]["prior_first_panic"] or "")
+
+    # 2. boot_b SHA-256 baseline provenance resolution (stale eb3f58e... vs live fcee9ee8... vs golden backup)
+    with tempfile.TemporaryDirectory(prefix="dbv10-w23-bootb-") as td:
+        tmp = Path(td)
+        arts = verify_mod._build_fixture_artifacts(tmp)
+        bdir = tmp / "backup"
+        bdir.mkdir()
+        boot_b_bytes = arts["stock_boot"].read_bytes()
+        (bdir / "boot_b.img").write_bytes(boot_b_bytes)
+        bak_sha = hashlib.sha256(boot_b_bytes).hexdigest()
+        vb_sha = hashlib.sha256(b"STOCK_VENDOR_BOOT_B").hexdigest()
+        (bdir / "sha256sums.json").write_text(
+            json.dumps({"partitions": {"boot_b": {"sha256": bak_sha}, "vendor_boot_b": {"sha256": vb_sha}}}),
+            encoding="utf-8",
+        )
+
+        # 2a. golden_backup_manifest
+        r_man = verify_mod.resolve_boot_b_baseline(backup_dir=bdir, observed_boot_b_sha=bak_sha)
+        assert r_man["ok"] is True and r_man["source"] == "golden_backup_manifest" and r_man["is_legacy_stale"] is False
+
+        # 2b. cli_explicit_boot_b_sha with real live fcee9ee8... matching device
+        r_live = verify_mod.resolve_boot_b_baseline(
+            backup_dir=bdir, cli_boot_b_sha=LIVE_SHA, observed_boot_b_sha=LIVE_SHA
+        )
+        assert r_live["ok"] is True and r_live["source"] == "cli_explicit_boot_b_sha"
+        assert r_live["reference_label"] == "nx789j-live-v58-wave17-verified" and r_live["is_legacy_stale"] is False
+        assert r_live["warnings"], "Should warn when CLI pin differs from golden stock backup"
+
+        # 2c. Stale legacy eb3f58e... vs live fcee9ee8... -> clear stale-hash diagnostic error!
+        r_stale = verify_mod.resolve_boot_b_baseline(
+            backup_dir=bdir, cli_boot_b_sha=STALE_SHA, observed_boot_b_sha=LIVE_SHA
+        )
+        assert r_stale["ok"] is False and r_stale["is_legacy_stale"] is True
+        assert "STALE_LEGACY" in (r_stale["reference_label"] or "")
+        assert any("STALE legacy" in w for w in r_stale["warnings"])
+        assert any("STALE legacy" in e and "nx789j-live-v58-wave17-verified" in e for e in r_stale["errors"])
+
+        # 2d. live_device_custom_boot_b + factory stock label + malformed hex reject
+        r_cust = verify_mod.resolve_boot_b_baseline(backup_dir=bdir, allow_custom_boot_b=True, observed_boot_b_sha=LIVE_SHA)
+        assert r_cust["ok"] is True and r_cust["source"] == "live_device_custom_boot_b"
+        r_stk = verify_mod.resolve_boot_b_baseline(cli_boot_b_sha=STOCK_SHA)
+        assert r_stk["ok"] is True and r_stk["reference_label"] == "nx789j-factory-stock-backup"
+        r_bad = verify_mod.resolve_boot_b_baseline(cli_boot_b_sha="not-a-valid-sha")
+        assert r_bad["ok"] is False
+
+        # 2e. HTML & Markdown render both iOS Lifecycle and Slot B Baseline Provenance cleanly
+        rep_vis = {
+            "schema": verify_mod.VERIFY_SCHEMA,
+            "readonly": True,
+            "mode": "offline",
+            "ok": False,
+            "log_audit": la_w17,
+            "boot_b_baseline": r_live,
+        }
+        verify_mod.finalize_report_summary(rep_vis)
+        assert rep_vis["checks"]["boot_b_baseline"] == "pass" and rep_vis["checks"]["log"] == "fail"
+        h_vis = verify_mod.render_preflight_html_report(rep_vis)
+        m_vis = verify_mod.render_preflight_markdown_report(rep_vis)
+        for doc in (h_vis, m_vis):
+            assert "\r" not in doc
+            assert "ios_runtime_crash_rollback" in doc
+            assert "preemption disabled (2)" in doc
+            assert "cli_explicit_boot_b_sha" in doc
+            assert "nx789j-live-v58-wave17-verified" in doc
+
+        # 3. deploy_dualboot.py --boot-b-sha safety gates & mocked ADB
+        cand_bytes = b"ANDROID!" + b"\x5A" * (16384 - 8)
+        cand_img = tmp / "dualboot_w23.img"
+        cand_img.write_bytes(cand_bytes)
+        assert deploy_mod.main(
+            ["--mode", "slot-a", "--image", str(cand_img), "--backup-dir", str(bdir), "--boot-b-sha", LIVE_SHA, "--dry-run"]
+        ) == 0
+        try:
+            deploy_mod.main(
+                ["--mode", "boot-b", "--confirm-boot-b", "--image", str(cand_img), "--backup-dir", str(bdir), "--boot-b-sha", LIVE_SHA, "--dry-run"]
+            )
+            raise AssertionError("Expected SAFETY BLOCK for --boot-b-sha in --mode boot-b")
+        except SystemExit as exc:
+            assert "SAFETY BLOCK" in str(exc)
+
+        # 4. Mocked verify_v10_slot_a.py --live with --boot-b-sha fcee9ee8... + v58-wave17 crash rollback diagnosis
+        img_ok = verify_mod.verify_boot_image(arts["boot_a"], uefi_fd_path=arts["uefi_fd"], stock_boot_path=arts["stock_boot"])
+        recorded_deploy: list[list[str]] = []
+        fake_args = argparse.Namespace(
+            confirm_slot_a_live=True,
+            image=arts["boot_a"],
+            backup_dir=bdir,
+            serial="MOCK_NX789J",
+            no_reboot=False,
+            boot_b_sha=LIVE_SHA,
+            allow_custom_boot_b=False,
+            wait_return_sec=30,
+            serial_port=None,
+            capture_sec=2.0,
+            capture_out=None,
+            expect_outcome="any",
+        )
+        rep_live = {
+            "schema": verify_mod.VERIFY_SCHEMA,
+            "readonly": False,
+            "mode": "live",
+            "ok": True,
+            "image_audit": img_ok,
+            "checks": {},
+            "errors": [],
+        }
+
+        def fake_adb(_s, *a, timeout=120):
+            val = {"ro.product.model": "NX789J", "ro.boot.slot_suffix": "_b", "sys.boot_completed": "1"}[a[2]]
+            return subprocess.CompletedProcess([], 0, stdout=(val + "\n").encode(), stderr=b"")
+
+        def fake_su_text(_s, cmd, timeout=120):
+            if cmd == "id -u":
+                return "0"
+            return f"{LIVE_SHA}  /dev/block/by-name/boot_b\n{vb_sha}  /dev/block/by-name/vendor_boot_b"
+
+        pstore_w17 = verify_mod._wrap_dbgc_ring(log_w17.encode("utf-8"))
+        with (
+            mock.patch.object(verify_mod, "_resolve_adb_serial", return_value="MOCK_NX789J"),
+            mock.patch.object(verify_mod, "_adb_run", side_effect=fake_adb),
+            mock.patch.object(verify_mod, "_su_text", side_effect=fake_su_text),
+            mock.patch.object(verify_mod, "_su_bytes", return_value=pstore_w17),
+            mock.patch.object(verify_mod.subprocess, "run", side_effect=lambda cmd, **kw: (recorded_deploy.append(list(cmd)), subprocess.CompletedProcess(cmd, 0))[1]),
+            mock.patch.object(verify_mod.time, "sleep", return_value=None),
+        ):
+            rc_live = verify_mod.run_live_slot_a_trial(fake_args, repo, rep_live)
+        assert rc_live == 1
+        assert "--boot-b-sha" in recorded_deploy[0] and LIVE_SHA in recorded_deploy[0]
+        rb_diag = rep_live["live"]["rollback_diagnosis"]
+        assert rb_diag["stage"] == "ios_runtime_crash_rollback"
+        assert rb_diag["ios_kernel_booted"] is True and rb_diag["ios_userspace_booted"] is True
+        assert rb_diag["panic_during_quiesce"] is True and rb_diag["b_unchanged"] is True
+        assert rb_diag["boot_b_baseline_source"] == "cli_explicit_boot_b_sha"
+
+    print("[PASS] Wave 23 v58-wave17 iOS rollback classification (6 stages) & boot_b SHA provenance (eb3f58e stale vs fcee9ee8 live) suites")
+
+
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
     total_fp = 0
     checked = 0
@@ -4107,6 +4404,9 @@ def main() -> int:
 
     # 2c. Wave 22: BootShim headroom gates, renderer fixes, serial trailing-marker & mocked --live E2E suites
     test_wave22_diag_headroom_and_live_e2e(repo)
+
+    # 2d. Wave 23: v58-wave17 iOS rollback classification & boot_b SHA provenance suites
+    test_wave23_rollback_classification_and_boot_b_provenance(repo)
 
     # 3. Run v9 regression suite (covers BootShim, DirectAndroidHandoff, checksum avalanche, overlap copy)
     v9_cmd = ["python3", str(repo / "dualboot" / "tests" / "test_dualboot_v9_host.py"), "--repo-root", str(repo)]

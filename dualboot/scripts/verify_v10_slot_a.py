@@ -90,6 +90,18 @@ ANDROID_TARGET_PA = 0xA8000000
 KERNEL_WIN_END = 0xB8000000
 BOOT_A_MAX_BYTES = 96 * 1024 * 1024
 GPT_SECTOR = 4096
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Read-only diagnostic provenance labels for known NX789J boot_b SHA-256 digests.
+# Distinguishes baseline origin (golden backup vs CLI pin vs live device) and flags stale legacy hashes
+# without ever weakening cryptographic SHA-256 verification.
+LEGACY_STALE_BOOT_B_SHAS: Dict[str, str] = {
+    "eb3f58e1cef43ced6b940b7d205f6d05a2d80eb0338c4317ac15af1f5a768639": "legacy-t134v4-stale-dualboot",
+}
+KNOWN_BOOT_B_SHA_LABELS: Dict[str, str] = {
+    "fcee9ee8f30056aa2b8543819a6ae7b482f6a5feac5a49c2be5ded30218ad866": "nx789j-live-v58-wave17-verified",
+    "0c17a73b0b4267d326de5123d1be0ed00c874a7c386ae3e9caf36f69d6f493da": "nx789j-factory-stock-backup",
+}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -956,12 +968,32 @@ def capture_serial_stream(
     return text, meta
 
 
+def _extract_first_informative_panic(panics: List[str]) -> Optional[str]:
+    """Return the first root-cause panic line with message content (avoiding bare truncated '== PANIC:')."""
+    if not panics:
+        return None
+    for ln in panics:
+        s = ln.strip()
+        if s and s not in ("== PANIC:", "== PANIC ==", "== EARLY PANIC:"):
+            return s
+    return panics[0].strip()
+
+
+def _format_panic_err(prefix: str, panics: List[str]) -> str:
+    first = _extract_first_informative_panic(panics) or ""
+    if len(panics) > 1:
+        return f"{prefix}: {first} (+{len(panics) - 1} nested/subsequent)"
+    return f"{prefix}: {first}"
+
+
 def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str, Any]:
     """Validate DualBoot v10 serial / RAMOOPS / USB-CDC log markers against expected boot outcome.
 
     Sanitizes ANSI escapes, NULs, and raw COM6 control bytes before parsing. When expect_outcome == 'any'
     and a real single-slot XNU COM6 capture contains zero DualBoot v10 markers but valid XNU/BootShim
     markers, classifies it as 'single-slot-xnu-passthrough' and still strictly enforces zero XNU panics.
+    Emits structured `ios_lifecycle` distinguishing pre-boot stalls ('iOS not booted') from
+    runtime/quiesce crash rollbacks (e.g. v58-wave17 25s backboardd + quiesce panic rollback).
     """
     clean_text, sanitization = sanitize_serial_log_text(log_text)
     lines = clean_text.splitlines()
@@ -982,6 +1014,62 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
     current_panics: List[str] = []
     single_slot_markers: List[str] = []
     warnings: List[str] = []
+
+    # iOS boot lifecycle & runtime crash rollback trackers (separate prior vs current boot session)
+    cur_reached_loader = False
+    cur_kernel_booted = False
+    cur_userspace_booted = False
+    cur_quiesce_seen = False
+    cur_panic_during_quiesce = False
+    cur_nested_panics = 0
+    cur_crit_reboots: List[str] = []
+    cur_user_aborts: List[str] = []
+    cur_proc_crash_counts: Dict[str, int] = {}
+
+    prior_reached_loader = False
+    prior_kernel_booted = False
+    prior_userspace_booted = False
+    prior_crit_reboots: List[str] = []
+
+    xnu_kernel_tokens = ("Darwin Kernel Version", "vm_page_bootstrap:", "scale_setup:")
+    ios_userspace_tokens = (
+        "com.apple.xpc.launchd",
+        "init: library insertion:",
+        "SpringBoard",
+        "backboardd",
+        "hakios: springboard ready",
+        "hakios: multi-subsystem bringup healthy",
+        "RedwoodMetal",
+        "cam3ad",
+        "nxlog-id=",
+    )
+    loader_tokens = ("Starting HakiOS loader.efi", "== XNULOADER/XNU ==", "xnuloader:")
+    quiesce_tokens = (
+        "loader_return_for: quiesce done",
+        "--- orderly restart requested by iOS ---",
+        "--- orderly poweroff requested by iOS ---",
+    )
+    panic_tokens = (
+        "== EARLY PANIC:",
+        "== PANIC:",
+        "panic(cpu ",
+        "Debugger called:",
+        "Kernel data abort",
+        "Kernel instruction abort",
+        "Kernel SError",
+        "Invalid kernel stack pointer",
+        "Watchdog timeout",
+    )
+    crit_reboot_tokens = (
+        "rebooting due to critical process crashes",
+    )
+    user_abort_tokens = (
+        "userabort:",
+        "hakios: crash",
+    )
+    re_proc_crash = re.compile(
+        r"\((?:user/\d+/|system/|pid/\d+/)?([^)\s\[]+)(?:\s*\[\d+\])?\).*exited due to (SIGABRT|SIGSEGV|SIGBUS|SIGILL|SIGTRAP)"
+    )
 
     re_shim = re.compile(r"\[DB_SHIM\].*\bact=([A-Z])")
     re_menu = re.compile(
@@ -1013,6 +1101,7 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
     for idx, ln in enumerate(lines):
         if "[DualBoot-Diag]" in ln:
             continue
+        is_prior = (last_shim_idx >= 0 and idx < last_shim_idx)
         mw = re_wdt.search(ln)
         if mw:
             warm_fallback = True
@@ -1084,22 +1173,44 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
             ios_start_loader = True
         if "DualBootToIos failed:" in ln:
             ios_failed.append(ln.strip())
-        if any(
-            tok in ln
-            for tok in (
-                "== EARLY PANIC:",
-                "== PANIC:",
-                "panic(cpu ",
-                "Debugger called:",
-                "Kernel data abort",
-                "Kernel instruction abort",
-                "Kernel SError",
-                "Watchdog timeout",
-            )
-        ):
-            if last_shim_idx >= 0 and idx < last_shim_idx:
+
+        if any(tok in ln for tok in loader_tokens):
+            if is_prior:
+                prior_reached_loader = True
+            else:
+                cur_reached_loader = True
+        if any(tok in ln for tok in xnu_kernel_tokens):
+            if is_prior:
+                prior_kernel_booted = True
+            else:
+                cur_kernel_booted = True
+        if any(tok in ln for tok in ios_userspace_tokens):
+            if is_prior:
+                prior_userspace_booted = True
+            else:
+                cur_userspace_booted = True
+        if not is_prior and any(tok in ln for tok in quiesce_tokens):
+            cur_quiesce_seen = True
+        if not is_prior and ("Nested panic detected" in ln or "Invalid kernel stack pointer" in ln):
+            cur_nested_panics += 1
+        if any(tok in ln for tok in crit_reboot_tokens):
+            if is_prior:
+                prior_crit_reboots.append(ln.strip()[:200])
+            else:
+                cur_crit_reboots.append(ln.strip()[:200])
+        if not is_prior and any(tok in ln for tok in user_abort_tokens):
+            cur_user_aborts.append(ln.strip()[:160])
+        if not is_prior:
+            mc = re_proc_crash.search(ln)
+            if mc:
+                ckey = f"{mc.group(1)}:{mc.group(2)}"
+                cur_proc_crash_counts[ckey] = cur_proc_crash_counts.get(ckey, 0) + 1
+        if any(tok in ln for tok in panic_tokens):
+            if is_prior:
                 prior_panics.append(ln.strip())
             else:
+                if not current_panics and cur_quiesce_seen:
+                    cur_panic_during_quiesce = True
                 current_panics.append(ln.strip())
 
     has_dualboot_markers = bool(
@@ -1121,15 +1232,30 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         expect_outcome == "any" and not has_dualboot_markers and bool(single_slot_markers)
     )
 
+    first_cur_panic = _extract_first_informative_panic(current_panics)
+    first_prior_panic = _extract_first_informative_panic(prior_panics)
+    proc_crashes_summary = [
+        f"{k} (x{v})" if v > 1 else k for k, v in sorted(cur_proc_crash_counts.items())
+    ]
+
     errors: List[str] = []
     if is_single_slot_passthrough:
         dualboot_mode = "single-slot-xnu-passthrough"
-        warnings.append(
-            "Single-slot XNU COM6 boot log detected without DualBoot v10 menu markers "
-            f"(matched {', '.join(single_slot_markers[:3])}); verified 0 XNU panics"
-        )
-        if current_panics:
-            errors.append(f"XNU panic detected in single-slot COM6 log: {current_panics[-1]}")
+        if current_panics or cur_crit_reboots:
+            warnings.append(
+                "Single-slot XNU COM6 boot log detected without DualBoot v10 menu markers "
+                f"(matched {', '.join(single_slot_markers[:3])}); detected {len(current_panics)} XNU panic(s) "
+                f"and {len(cur_crit_reboots)} critical-process reboot(s)"
+            )
+            if current_panics:
+                errors.append(_format_panic_err("XNU panic detected in single-slot COM6 log", current_panics))
+            if cur_crit_reboots:
+                errors.append(f"Critical process crash reboot in single-slot COM6 log: {cur_crit_reboots[0]}")
+        else:
+            warnings.append(
+                "Single-slot XNU COM6 boot log detected without DualBoot v10 menu markers "
+                f"(matched {', '.join(single_slot_markers[:3])}); verified 0 XNU panics"
+            )
     else:
         dualboot_mode = "dualboot-v10" if has_dualboot_markers else "unknown"
         if not shim_acts:
@@ -1162,18 +1288,84 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
             if warm_fallback:
                 errors.append("Unexpected warm-reboot fallback during direct-android verification")
             if current_panics:
-                errors.append(f"Unexpected current-session XNU panic line in log: {current_panics[-1]}")
+                errors.append(_format_panic_err("Unexpected current-session XNU panic line in log", current_panics))
+            if cur_crit_reboots:
+                errors.append(f"Unexpected critical process reboot in direct-android log: {cur_crit_reboots[0]}")
         elif expect_outcome == "ios":
             if not ios_lowdma_pass:
                 errors.append("Missing 'Pre-handoff 128 MiB <4G lowdma self-test: PASS'")
             if current_panics:
-                errors.append(f"XNU panic detected in iOS trial log: {current_panics[-1]}")
+                errors.append(_format_panic_err("XNU panic detected in iOS trial log", current_panics))
+            if cur_crit_reboots:
+                errors.append(f"Critical process crash reboot in iOS trial log: {cur_crit_reboots[0]}")
         elif expect_outcome == "panic-badge":
             if diag_info is None or diag_info["sev"] not in ("PANIC", "WARN"):
                 errors.append(f"Expected [DualBoot-Diag] sev=PANIC|WARN, got {diag_info}")
         elif expect_outcome in ("menu", "any"):
             if current_panics:
-                errors.append(f"Unexpected current-session XNU panic in log: {current_panics[-1]}")
+                errors.append(_format_panic_err("Unexpected current-session XNU panic in log", current_panics))
+            if cur_crit_reboots:
+                errors.append(f"Critical process crash reboot in log: {cur_crit_reboots[0]}")
+
+    has_cur_crash = bool(current_panics or cur_crit_reboots)
+    if direct_handoff and not has_cur_crash and not cur_kernel_booted:
+        lc_stage = "android_direct_handoff"
+        lc_summary = "Direct Android 15 in-place handoff (iOS not selected)"
+    elif warm_fallback and not has_cur_crash and not cur_kernel_booted:
+        lc_stage = "android_warm_fallback"
+        lc_summary = "Android 15 warm-reboot fallback via VIRT_WDT/cookie (iOS not selected)"
+    elif cur_userspace_booted and has_cur_crash:
+        lc_stage = "ios_runtime_crash_rollback"
+        lc_summary = (
+            "iOS booted to userspace then crashed/panicked during quiesce (runtime crash rollback)"
+            if cur_panic_during_quiesce
+            else "iOS booted to userspace then crashed/panicked (runtime crash rollback)"
+        )
+    elif cur_kernel_booted and has_cur_crash:
+        lc_stage = "ios_kernel_early_panic"
+        lc_summary = "XNU kernel booted then panicked before userspace (early kernel rollback)"
+    elif cur_kernel_booted or cur_userspace_booted:
+        lc_stage = "ios_booted_healthy"
+        lc_summary = "iOS booted cleanly (0 XNU panics, 0 critical-process reboots)"
+    elif cur_reached_loader:
+        lc_stage = "not_booted_loader_stall"
+        lc_summary = "iOS NOT booted: reached loader.efi/XNUP without XNU kernel banner"
+    elif menu_info is not None and not ios_failed and not has_cur_crash:
+        lc_stage = "dualboot_menu_only"
+        lc_summary = "Reached DualBoot v10 menu (iOS not launched)"
+    else:
+        lc_stage = "not_booted_pre_loader"
+        lc_summary = "iOS NOT booted: stopped before loader.efi / XNU kernel"
+
+    prior_ios_stage: Optional[str] = None
+    if prior_panics or prior_crit_reboots or (diag_info and diag_info.get("kind") in ("XNU_PANIC", "TRIAL_A_FAIL")):
+        if prior_userspace_booted:
+            prior_ios_stage = "ios_runtime_crash_rollback"
+        elif prior_kernel_booted:
+            prior_ios_stage = "ios_kernel_early_panic"
+        elif prior_reached_loader:
+            prior_ios_stage = "not_booted_loader_stall"
+        else:
+            prior_ios_stage = "not_booted_pre_loader"
+
+    ios_lifecycle: Dict[str, Any] = {
+        "stage": lc_stage,
+        "ios_reached_loader": cur_reached_loader,
+        "ios_kernel_booted": cur_kernel_booted,
+        "ios_userspace_booted": cur_userspace_booted,
+        "runtime_crash_rollback": lc_stage in ("ios_runtime_crash_rollback", "ios_kernel_early_panic"),
+        "quiesce_entered": cur_quiesce_seen,
+        "panic_during_quiesce": cur_panic_during_quiesce,
+        "first_panic": first_cur_panic,
+        "last_panic": current_panics[-1] if current_panics else None,
+        "nested_panics_count": cur_nested_panics,
+        "critical_process_reboots": cur_crit_reboots,
+        "user_aborts_count": len(cur_user_aborts),
+        "process_crashes": proc_crashes_summary,
+        "prior_ios_stage": prior_ios_stage,
+        "prior_first_panic": first_prior_panic,
+        "summary": lc_summary,
+    }
 
     return {
         "ok": len(errors) == 0,
@@ -1193,6 +1385,7 @@ def analyze_v10_boot_log(log_text: str, expect_outcome: str = "any") -> Dict[str
         "wdt_telemetry": wdt_telemetry,
         "ios_lowdma_pass": ios_lowdma_pass,
         "ios_start_loader": ios_start_loader,
+        "ios_lifecycle": ios_lifecycle,
         "prior_panics_count": len(prior_panics),
         "current_panics_count": len(current_panics),
         "errors": errors,
@@ -1344,6 +1537,145 @@ def verify_slot_a_safety_invariants(repo_root: Path) -> Dict[str, Any]:
     }
 
 
+def _label_boot_b_sha(sha: Optional[str]) -> Optional[str]:
+    if not sha:
+        return None
+    low = sha.strip().lower()
+    if low in LEGACY_STALE_BOOT_B_SHAS:
+        return f"STALE_LEGACY:{LEGACY_STALE_BOOT_B_SHAS[low]}"
+    if low in KNOWN_BOOT_B_SHA_LABELS:
+        return KNOWN_BOOT_B_SHA_LABELS[low]
+    return "local/custom"
+
+
+def resolve_boot_b_baseline(
+    *,
+    backup_dir: Optional[Path] = None,
+    cli_boot_b_sha: Optional[str] = None,
+    stock_boot_path: Optional[Path] = None,
+    allow_custom_boot_b: bool = False,
+    observed_boot_b_sha: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve and audit Slot B (`boot_b`) SHA-256 baseline with explicit provenance & stale-hash detection.
+
+    Strictly distinguishes baseline source (`cli_explicit_boot_b_sha`, `golden_backup_manifest`,
+    `golden_backup_file`, `stock_boot_file`, `live_device_custom_boot_b`, or `unconfigured`)
+    so legacy docs/scripts carrying stale `eb3f58e...` never cause ambiguous mismatch errors
+    against verified live `fcee9ee8...` or golden backups.
+    """
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    norm_cli: Optional[str] = None
+    if cli_boot_b_sha is not None:
+        cand = cli_boot_b_sha.strip().lower()
+        if not SHA256_HEX_RE.match(cand):
+            errors.append(f"Malformed --boot-b-sha (expected 64 lowercase hex chars): {cli_boot_b_sha!r}")
+        else:
+            norm_cli = cand
+
+    norm_obs: Optional[str] = None
+    if observed_boot_b_sha is not None:
+        cand_obs = observed_boot_b_sha.strip().lower()
+        if not SHA256_HEX_RE.match(cand_obs):
+            errors.append(f"Malformed observed boot_b SHA-256: {observed_boot_b_sha!r}")
+        else:
+            norm_obs = cand_obs
+
+    manifest_boot_b: Optional[str] = None
+    manifest_vboot_b: Optional[str] = None
+    golden_file_sha: Optional[str] = None
+    if backup_dir is not None and backup_dir.is_dir():
+        man_p = backup_dir / "sha256sums.json"
+        if man_p.is_file():
+            try:
+                parts = json.loads(man_p.read_text(encoding="utf-8")).get("partitions", {})
+                if "boot_b" in parts and isinstance(parts["boot_b"], dict):
+                    ms = str(parts["boot_b"].get("sha256", "")).strip().lower()
+                    if SHA256_HEX_RE.match(ms):
+                        manifest_boot_b = ms
+                    else:
+                        errors.append(f"Malformed boot_b sha256 in {man_p}: {ms!r}")
+                if "vendor_boot_b" in parts and isinstance(parts["vendor_boot_b"], dict):
+                    vs = str(parts["vendor_boot_b"].get("sha256", "")).strip().lower()
+                    if SHA256_HEX_RE.match(vs):
+                        manifest_vboot_b = vs
+                    else:
+                        errors.append(f"Malformed vendor_boot_b sha256 in {man_p}: {vs!r}")
+            except Exception as exc:
+                errors.append(f"Failed to parse {man_p}: {exc}")
+        bak_img = backup_dir / "boot_b.img"
+        if bak_img.is_file():
+            golden_file_sha = sha256_file(bak_img)
+            if manifest_boot_b and golden_file_sha != manifest_boot_b:
+                errors.append(
+                    f"Golden backup boot_b.img SHA ({golden_file_sha}) != sha256sums.json ({manifest_boot_b})"
+                )
+
+    stock_file_sha: Optional[str] = None
+    if stock_boot_path is not None and stock_boot_path.is_file():
+        stock_file_sha = sha256_file(stock_boot_path)
+
+    golden_sha = manifest_boot_b or golden_file_sha
+    if norm_cli is not None:
+        source = "cli_explicit_boot_b_sha"
+        expected_sha: Optional[str] = norm_cli
+    elif allow_custom_boot_b:
+        source = "live_device_custom_boot_b"
+        expected_sha = norm_obs
+    elif manifest_boot_b is not None:
+        source = "golden_backup_manifest"
+        expected_sha = manifest_boot_b
+    elif golden_file_sha is not None:
+        source = "golden_backup_file"
+        expected_sha = golden_file_sha
+    elif stock_file_sha is not None:
+        source = "stock_boot_file"
+        expected_sha = stock_file_sha
+    else:
+        source = "unconfigured"
+        expected_sha = None
+
+    is_legacy_stale = bool(expected_sha and expected_sha in LEGACY_STALE_BOOT_B_SHAS)
+    if is_legacy_stale and expected_sha is not None:
+        warnings.append(
+            f"Baseline boot_b SHA {expected_sha[:12]}... (source={source}) matches known STALE legacy hash "
+            f"({LEGACY_STALE_BOOT_B_SHAS[expected_sha]}); current verified live NX789J Slot B is fcee9ee8..."
+        )
+    if norm_cli and golden_sha and norm_cli != golden_sha:
+        warnings.append(
+            f"Explicit --boot-b-sha ({norm_cli[:12]}...) differs from golden stock backup ({golden_sha[:12]}...); "
+            "using explicit CLI pin for pre/post Slot B immutability check"
+        )
+
+    if norm_obs is not None and expected_sha is not None and norm_obs != expected_sha:
+        exp_lbl = _label_boot_b_sha(expected_sha)
+        obs_lbl = _label_boot_b_sha(norm_obs)
+        hint = (
+            " (expected hash is a known STALE legacy t134v4 digest; update --boot-b-sha to live verified baseline)"
+            if is_legacy_stale
+            else ""
+        )
+        errors.append(
+            f"CRITICAL: pre-trial boot_b SHA mismatch: observed={norm_obs} [{obs_lbl}] != "
+            f"expected={expected_sha} [source={source}, {exp_lbl}]{hint}"
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "source": source,
+        "expected_sha256": expected_sha,
+        "reference_label": _label_boot_b_sha(expected_sha),
+        "is_legacy_stale": is_legacy_stale,
+        "golden_backup_sha256": golden_sha,
+        "vendor_boot_b_sha256": manifest_vboot_b,
+        "observed_sha256": norm_obs,
+        "observed_label": _label_boot_b_sha(norm_obs),
+        "warnings": warnings,
+        "errors": errors,
+    }
+
+
 def _adb_run(serial: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(["adb", "-s", serial, *args], capture_output=True, check=True, timeout=timeout)
 
@@ -1405,14 +1737,24 @@ def run_live_slot_a_trial(
     pre_b = _su_text(serial, "sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b")
     pre_hashes = {ln.split()[1].rsplit("/", 1)[-1]: ln.split()[0].lower() for ln in pre_b.splitlines() if ln.strip()}
     allow_custom_b = bool(getattr(args, "allow_custom_boot_b", False))
-    manifest_p = backup_dir / "sha256sums.json"
-    if manifest_p.is_file():
-        parts = json.loads(manifest_p.read_text(encoding="utf-8")).get("partitions", {})
-        for k in ("boot_b", "vendor_boot_b"):
-            if k == "boot_b" and allow_custom_b:
-                continue
-            if k in parts and pre_hashes.get(k) != str(parts[k]["sha256"]).lower():
-                raise SystemExit(f"CRITICAL: pre-trial {k} SHA mismatch vs backup manifest!")
+    cli_boot_b_sha = getattr(args, "boot_b_sha", None)
+    b_base = resolve_boot_b_baseline(
+        backup_dir=backup_dir,
+        cli_boot_b_sha=cli_boot_b_sha,
+        allow_custom_boot_b=allow_custom_b,
+        observed_boot_b_sha=pre_hashes.get("boot_b"),
+    )
+    report["boot_b_baseline"] = b_base
+    for bw in b_base["warnings"]:
+        print(f"[verify-v10] WARNING: {bw}", file=sys.stderr, flush=True)
+    if not b_base["ok"]:
+        raise SystemExit("; ".join(b_base["errors"]))
+    exp_vboot_b = b_base.get("vendor_boot_b_sha256")
+    if exp_vboot_b and pre_hashes.get("vendor_boot_b") != exp_vboot_b:
+        raise SystemExit(
+            f"CRITICAL: pre-trial vendor_boot_b SHA mismatch vs backup manifest! "
+            f"observed={pre_hashes.get('vendor_boot_b')} != expected={exp_vboot_b}"
+        )
 
     img_sha = (report.get("image_audit") or {}).get("image_sha256") or sha256_file(args.image.resolve())
     deploy_cmd = [
@@ -1429,17 +1771,24 @@ def run_live_slot_a_trial(
         "--serial",
         serial,
     ]
+    if cli_boot_b_sha:
+        deploy_cmd.extend(["--boot-b-sha", str(b_base["expected_sha256"])])
     if allow_custom_b:
         deploy_cmd.append("--allow-custom-boot-b")
     if args.no_reboot:
         deploy_cmd.append("--no-reboot")
 
-    print(f"[verify-v10] Invoking deploy_dualboot.py --mode slot-a on {serial}...", flush=True)
+    print(
+        f"[verify-v10] Invoking deploy_dualboot.py --mode slot-a on {serial} "
+        f"(boot_b_source={b_base['source']})...",
+        flush=True,
+    )
     subprocess.run(deploy_cmd, check=True)
     live_errors: List[str] = []
     report["live"] = {
         "serial": serial,
         "pre_b_hashes": pre_hashes,
+        "boot_b_baseline_source": b_base["source"],
         "expected_image_sha256": str(img_sha),
         "deployed_slot_a": True,
         "errors": live_errors,
@@ -1538,6 +1887,23 @@ def run_live_slot_a_trial(
 
     if "log_audit" not in report and "serial_log_audit" in report["live"]:
         report["log_audit"] = report["live"]["serial_log_audit"]
+
+    lg_final = report.get("log_audit")
+    if isinstance(lg_final, dict) and isinstance(lg_final.get("ios_lifecycle"), dict):
+        lc = lg_final["ios_lifecycle"]
+        report["live"]["rollback_diagnosis"] = {
+            "stage": lc.get("stage"),
+            "ios_kernel_booted": bool(lc.get("ios_kernel_booted", False)),
+            "ios_userspace_booted": bool(lc.get("ios_userspace_booted", False)),
+            "runtime_crash_rollback": bool(lc.get("runtime_crash_rollback", False)),
+            "panic_during_quiesce": bool(lc.get("panic_during_quiesce", False)),
+            "prior_ios_stage": lc.get("prior_ios_stage"),
+            "first_panic": lc.get("first_panic"),
+            "returned_to_b": report["live"].get("returned_to_b"),
+            "b_unchanged": report["live"].get("b_unchanged"),
+            "boot_b_baseline_source": b_base["source"],
+            "summary": lc.get("summary"),
+        }
 
     report["live"]["ok"] = len(live_errors) == 0
     if live_errors:
@@ -1701,6 +2067,16 @@ def finalize_report_summary(report: Dict[str, Any]) -> None:
             report["boot_a_retries_armed"] = gpt["boot_a_retries_armed"]
     else:
         report.setdefault("boot_b_intact", True)
+    bb = report.get("boot_b_baseline")
+    if isinstance(bb, dict):
+        bb_ok = bool(bb.get("ok", False))
+        checks["boot_b_baseline"] = "pass" if bb_ok else "fail"
+        if bb_ok:
+            passed_cnt += 1
+        else:
+            failed_cnt += 1
+            for berr in bb.get("errors", []):
+                agg_errors.append(f"[boot_b_baseline] {berr}")
     live = report.get("live")
     if isinstance(live, dict):
         if live.get("b_unchanged") is False:
@@ -1850,6 +2226,18 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
         sections.append(f'<section class="card"><h2>Hardware &amp; LUN 4 GPT Safety Invariants</h2><table>{tr}</table></section>')
 
+    bb = report.get("boot_b_baseline")
+    if isinstance(bb, dict):
+        rows = [
+            ("Baseline Source", str(bb.get("source", "unconfigured"))),
+            ("Expected boot_b SHA", f"{bb.get('expected_sha256') or '-'} ({bb.get('reference_label') or '-'})"),
+            ("Legacy Stale Flag", str(bool(bb.get("is_legacy_stale", False)))),
+            ("Observed boot_b SHA", f"{bb.get('observed_sha256') or 'n/a'} ({bb.get('observed_label') or '-'})"),
+            ("Golden Backup SHA", str(bb.get("golden_backup_sha256") or "n/a")),
+        ]
+        tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
+        sections.append(f'<section class="card"><h2>Slot B Baseline Provenance</h2><table>{tr}</table></section>')
+
     lg = report.get("log_audit")
     if isinstance(lg, dict):
         diag = lg.get("diag") or {}
@@ -1865,16 +2253,27 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
             if wdt_list
             else "none"
         )
+        lc = lg.get("ios_lifecycle") or {}
+        lc_str = (
+            f"stage={lc.get('stage', '?')} kernel={lc.get('ios_kernel_booted', False)} "
+            f"userspace={lc.get('ios_userspace_booted', False)} runtime_crash_rollback={lc.get('runtime_crash_rollback', False)} "
+            f"quiesce_panic={lc.get('panic_during_quiesce', False)}"
+        )
         rows = [
             ("Expected Outcome / Mode", f"{lg.get('expect_outcome', 'any')} | mode={lg.get('dualboot_mode', 'dualboot-v10')}"),
+            ("iOS Lifecycle / Rollback", lc_str),
             ("COM6 Sanitization", f"ansi_stripped={san.get('ansi_stripped', 0)} ctrl_stripped={san.get('ctrl_stripped', 0)}"),
             ("BootShim Acts", ", ".join(lg.get("shim_acts", [])) or "none"),
             ("Direct Android Handoff", f"prejump={lg.get('prejump_pass', False)} direct={lg.get('direct_handoff', False)} warm_fallback={lg.get('warm_fallback', False)}"),
             ("[DualBoot-WDT]", wdt_str),
             ("[DualBoot-Diag]", f"ro={diag.get('ro', '-')} sev={diag.get('sev', '-')} kind={diag.get('kind', '-')} summary={diag.get('summary', '-')}"),
             ("[DualBoot-Preflight]", f"ro={pf.get('ro', '-')} direct={pf.get('direct', '-')} hdr={pf.get('hdr', '-')} fdt={pf.get('fdt', '-')} kern={pf.get('kern', '-')} slotA_try={pf.get('slot_a_tries', '-')} slotB_safe={pf.get('slot_b_safe', '-')}" if pf else "not present"),
-            ("Panics (Prior / Current)", f"{lg.get('prior_panics_count', 0)} / {lg.get('current_panics_count', 0)}"),
+            ("Panics (Prior / Current)", f"{lg.get('prior_panics_count', 0)} / {lg.get('current_panics_count', 0)} (nested={lc.get('nested_panics_count', 0)})"),
         ]
+        if lc.get("first_panic"):
+            rows.append(("First Root-Cause Panic", str(lc.get("first_panic"))[:180]))
+        if lc.get("process_crashes"):
+            rows.append(("Process Crashes", ", ".join(lc.get("process_crashes", [])[:6])))
         tr = "".join(f"<tr><th>{_esc(k)}</th><td><code>{_esc(v)}</code></td></tr>" for k, v in rows)
         sections.append(f'<section class="card"><h2>Serial / RAMOOPS Log Audit</h2><table>{tr}</table></section>')
 
@@ -2056,16 +2455,31 @@ def render_preflight_markdown_report(report: Dict[str, Any]) -> str:
             "",
         ]
 
+    bb = report.get("boot_b_baseline")
+    if isinstance(bb, dict):
+        lines += [
+            "## Slot B (`boot_b`) Baseline Provenance",
+            "",
+            f"- Source: `{bb.get('source', 'unconfigured')}` | Legacy Stale: `{bool(bb.get('is_legacy_stale', False))}`",
+            f"- Expected: `{bb.get('expected_sha256') or '-'}` (`{bb.get('reference_label') or '-'}`)",
+            f"- Observed: `{bb.get('observed_sha256') or 'n/a'}` (`{bb.get('observed_label') or '-'}`)",
+            "",
+        ]
+
     lg = report.get("log_audit")
     if isinstance(lg, dict):
         diag = lg.get("diag") or {}
         wdt_list = lg.get("wdt_telemetry") or []
+        lc = lg.get("ios_lifecycle") or {}
         lines += [
             "## Serial / RAMOOPS Log Audit",
             "",
             f"- Mode: `{lg.get('dualboot_mode', 'dualboot-v10')}` | Outcome: `{lg.get('expect_outcome', 'any')}` | Direct: `{lg.get('direct_handoff', False)}` | Warm-Fallback: `{lg.get('warm_fallback', False)}`",
+            f"- iOS Lifecycle: `stage={lc.get('stage', '?')}` `kernel={lc.get('ios_kernel_booted', False)}` `userspace={lc.get('ios_userspace_booted', False)}` `runtime_crash_rollback={lc.get('runtime_crash_rollback', False)}` `quiesce_panic={lc.get('panic_during_quiesce', False)}`",
             f"- `[DualBoot-Diag]`: `ro={diag.get('ro', '-')}` `sev={diag.get('sev', '-')}` `kind={diag.get('kind', '-')}` | Panics (prior/cur): `{lg.get('prior_panics_count', 0)}/{lg.get('current_panics_count', 0)}`",
         ]
+        if lc.get("first_panic"):
+            lines.append(f"- Root-Cause Panic: `{str(lc.get('first_panic'))[:180]}`")
         if wdt_list:
             w0 = wdt_list[-1]
             lines.append(
@@ -4486,6 +4900,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--serial", default=None, help="ADB serial (--live)")
     ap.add_argument("--no-reboot", action="store_true", help="Do not reboot after Slot-A flash (--live)")
     ap.add_argument(
+        "--boot-b-sha",
+        default=None,
+        help="Optional explicit expected boot_b SHA-256 baseline (source=cli_explicit_boot_b_sha; flags stale legacy eb3f58e... and forwards to deploy_dualboot.py in --live)",
+    )
+    ap.add_argument(
         "--allow-custom-boot-b",
         action="store_true",
         help="With --live, allow boot_b to differ from golden backup manifest (propagated to deploy_dualboot.py; post-trial boot_b immutability still strictly enforced)",
@@ -4830,6 +5249,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         bds_res = verify_bds_efi_binary(args.audit_bds_efi)
         report["bds_efi_audit"] = bds_res
         if not bds_res["ok"]:
+            report["ok"] = False
+
+    if args.boot_b_sha is not None and not args.live:
+        bb_res = resolve_boot_b_baseline(
+            backup_dir=args.backup_dir.resolve() if args.backup_dir.is_dir() else None,
+            cli_boot_b_sha=args.boot_b_sha,
+            stock_boot_path=args.stock_boot,
+            allow_custom_boot_b=args.allow_custom_boot_b,
+        )
+        report["boot_b_baseline"] = bb_res
+        if not bb_res["ok"]:
             report["ok"] = False
 
     if not args.skip_safety_audit:

@@ -566,13 +566,25 @@ def audit_bootshim(repo_root: Path, clang: str, lld: str, objcopy: str, objdump:
             ("handoff mul mix",    r"mul\s+x11,\s+x11,\s+x12"),
             ("handoff lsr #31",    r"eor\s+x11,\s+x11,\s+x11,\s+lsr\s+#0x1f|eor\s+x11,\s+x11,\s+x11,\s+lsr\s+#31"),
             ("handoff dc cvac",    r"dc\s+cvac,\s+x10"),
+            ("ramoops tail clamp", r"csel\s+x11,\s+x11,\s+x13,\s+lo"),
         ):
             assert re.search(pat, dis_low), f"BootShim missing {label} ({pat})"
+        # Verify _AndroidTrampoline fits strictly inside the 0x200 D-cache clean span at SHIM_TRAMPOLINE_PA
+        syms_out = subprocess.check_output([objdump, "-t", str(shim_elf)], text=True)
+        sym_addr = {}
+        for ln in syms_out.splitlines():
+            m = re.match(r"^([0-9a-fA-F]+)\s+.*\s+(_AndroidTrampoline(?:End)?)$", ln.strip())
+            if m:
+                sym_addr[m.group(2)] = int(m.group(1), 16)
+        assert "_AndroidTrampoline" in sym_addr and "_AndroidTrampolineEnd" in sym_addr
+        tramp_sz = sym_addr["_AndroidTrampolineEnd"] - sym_addr["_AndroidTrampoline"]
+        assert 0 < tramp_sz <= 0x200, f"_AndroidTrampoline size {tramp_sz} exceeds 0x200 D-cache span!"
+
         fp_cnt, _ = check_fp_arith_zero(objdump, [shim_o, chg_o])
         assert fp_cnt == 0, f"FP_ARITH={fp_cnt} in BootShim!"
         print(
-            f"[PASS] BootShim.Dualboot.S compiled ({len(raw)} B <= 4096 B, headroom={headroom} B >= 256 B, PIC-clean), "
-            f"handoff literals & checksum loop verified, FP_ARITH=0"
+            f"[PASS] BootShim.Dualboot.S compiled ({len(raw)} B <= 4096 B, headroom={headroom} B >= 256 B, "
+            f"tramp={tramp_sz} B <= 512 B, PIC-clean), handoff literals & checksum loop verified, FP_ARITH=0"
         )
 
 
@@ -641,6 +653,12 @@ def main() -> int:
         )
         dis = subprocess.check_output([objdump, "-d", str(handoff_o)], text=True)
         audit_direct_handoff_asm(dis)
+        # Verify DirectAndroidHandoff.o .text fits strictly inside SelfEntryPa 8 KiB validation span
+        sec_hdr = subprocess.check_output([objdump, "-h", str(handoff_o)], text=True)
+        m_txt = re.search(r"\.text\s+([0-9a-fA-F]+)\s+", sec_hdr)
+        assert m_txt, f"Missing .text section in {handoff_o}"
+        handoff_text_sz = int(m_txt.group(1), 16)
+        assert 0 < handoff_text_sz <= 0x2000, f"DirectAndroidHandoff .text ({handoff_text_sz} B) > 0x2000 SelfEntryPa span!"
         fp_h, _ = check_fp_arith_zero(objdump, [handoff_o])
         assert fp_h == 0
 
