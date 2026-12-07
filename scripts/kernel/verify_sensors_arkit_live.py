@@ -40,6 +40,7 @@ VERIFY_SCHEMA = "nx789j.sensors_arkit.verify.v1"
 SERIES_SCHEMA = "nx789j.sensors_arkit.series.v1"
 SERIAL_SCHEMA = "nx789j.sensors_arkit.serial.v1"
 DIFF_SCHEMA = "nx789j.sensors_arkit.diff.v1"
+TREND_SCHEMA = "nx789j.sensors_arkit.trend.v1"
 BUNDLE_SCHEMA = "nx789j.sensors_arkit.bundle.v1"
 BUNDLE_VERIFY_SCHEMA = "nx789j.sensors_arkit.bundle_verify.v1"
 
@@ -758,6 +759,16 @@ def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
             "measure",
             True,
         ),
+        "live-v58-wave8-measure": (
+            _mk_stats(
+                sub="0x3", ind=5200, accel_c=3100, gyro_c=1557, mag_c=885, mag_ut=None,
+                accel_mg="(12,-998,45,a=3)", gyro_mrad="(11,-6,3,a=3,refs=1,seq=1557)",
+                imu_refs="(a=1@100,m=0@0)", rpc_rerr=1, rpc_pst="1/321",
+            ),
+            all4,
+            "measure",
+            True,
+        ),
         "dark-standby": (
             _mk_stats(state="suspended", sub="0x0", dark=1, ind=9200, accel_c=4200, gyro_c=4180, mag_ut=None),
             "",
@@ -996,6 +1007,17 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "[1.48] sensors: Stage 2 auto-enabled (en=0x3, found=5/5, panel-off zero-power armed)\n"
         "[1.49] sensors: subscribed accel (stage2, 20000 mHz)\n"
     )
+    good_v58_wave8_measure = (
+        "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:21, registry=1, found=5/5, tx=14 resp=14 ind=12 err=0)\n"
+        "[4.10] [redwood26-sensors] ready: Redwood motion / Redwood gyro / Redwood compass / Redwood fusion\n"
+        "[38.2] [redwood26-sensors] imu slot=0 hz=0->100\n"
+        "[38.2] [redwood26-sensors] imu slot=1 hz=0->100\n"
+        + _mk_stats(
+            sub="0x3", ind=5200, accel_c=3100, gyro_c=1557, mag_c=885, mag_ut=None,
+            accel_mg="(12,-998,45,a=3)", gyro_mrad="(11,-6,3,a=3,refs=1,seq=1557)",
+            imu_refs="(a=1@100,m=0@0)", rpc_rerr=1, rpc_pst="1/321",
+        ) + "\n"
+    )
     neg_logs = {
         "fault_missing_4service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion Redwood gyro Redwood compass ready\n",
         "fault_hid_65292_5_not_ready": good_measure + "[14.2] [CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready\n",
@@ -1015,6 +1037,7 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         ("boot_compass_ansi", good_boot),
         ("boot_measure_arkit", good_measure),
         ("boot_kernel_only_com6", good_kernel_com6),
+        ("live_v58_wave8_measure_oslog", good_v58_wave8_measure),
     ):
         r = verify_serial_log(txt, label=name)
         assertions_total += r["checks_passed"] + r["checks_failed"]
@@ -1139,6 +1162,16 @@ def compare_sensor_reports(
         c_sub = int(cp.get("sub_mask") or 0)
         add_chk("dark_standby_preserved", not (c_dark == 1 and c_sub != 0), f"cand dark={c_dark} sub={hex(c_sub)}", "DARK_STANDBY_REGRESSION")
 
+        b_fails_txt = " ".join(str(x) for x in (base.get("failures") or []))
+        c_imu = cp.get("imu_refs") or {}
+        if (
+            ("hid_service_missing" in b_fails_txt or "arkit_overcost_or_sensor_fail" in b_fails_txt or "arkit_6dof_imu_active" in b_fails_txt)
+            and c_fail == 0
+            and int(cp.get("gyro_refs") or 0) > 0
+            and int(c_imu.get("accel_hz") or 0) >= 100
+        ):
+            improvements.append("MEASURE_ARKIT_6DOF_RECOVERED")
+
     # Series delta sanity
     if b_schema == SERIES_SCHEMA and c_schema == SERIES_SCHEMA:
         b_sc = int(base.get("sample_count") or 0)
@@ -1173,11 +1206,21 @@ def compare_sensor_reports(
 
 
 def run_offline_diff_suite() -> Dict[str, Any]:
-    """Run deterministic cross-wave regression suite (3 positive + 6 negative tamper guards)."""
+    """Run deterministic cross-wave regression suite (5 positive incl. v58-w6->w8 Measure recovery + 7 negative guards)."""
     base_single = verify_sensor_snapshot(_mk_stats(sub="0x13", ind=3500, accel_c=1800, mag_c=420, mag_ut="(-20.5,32.9,168.7,a=3)", imu_refs="(a=0@20,m=1@50)"), profile="compass")
     cand_live = verify_sensor_snapshot(_mk_stats(sub="0x13", ind=7272, accel_c=6243, gyro_c=144, mag_c=885, accel_mg="(12,45,998,a=3)", mag_ut="(20.7,39.1,207.9,a=3)", gyro_mrad="(-2,-1,-1,a=3,refs=1,seq=144)", imu_refs="(a=0@20,m=1@50)", rpc_rerr=1, rpc_pst="1/321"), profile="compass")
     base_dark = verify_sensor_snapshot(_mk_stats(state="suspended", sub="0x0", dark=1, ind=7200, accel_c=6000, mag_ut=None), profile="dark")
     cand_w7_dark = verify_sensor_snapshot(_mk_stats(state="suspended", sub="0x0", dark=1, ind=7272, accel_c=6243, gyro_c=144, mag_c=885, mag_ut=None, rpc_rerr=1, rpc_pst="1/321"), profile="dark")
+    base_w6_measure_fail = verify_sensor_snapshot(
+        _mk_stats(sub="0x3", ind=3200, accel_c=1600, gyro_c=0, mag_c=885, mag_ut=None, imu_refs="(a=0@20,m=0@0)", rpc_rerr=1, rpc_pst="1/321"),
+        profile="measure",
+        extra_log="[CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready\nAVFoundationErrorDomain Code=-11872",
+    )
+    cand_w8_measure = verify_sensor_snapshot(
+        _mk_stats(sub="0x3", ind=5200, accel_c=3100, gyro_c=1557, mag_c=885, mag_ut=None, accel_mg="(12,-998,45,a=3)", gyro_mrad="(11,-6,3,a=3,refs=1,seq=1557)", imu_refs="(a=1@100,m=0@0)", rpc_rerr=1, rpc_pst="1/321"),
+        profile="measure",
+        extra_log="Redwood motion Redwood gyro Redwood compass Redwood fusion",
+    )
     base_all = run_offline_single_suite("all")
     base_series = run_offline_series_suite()
 
@@ -1185,6 +1228,7 @@ def run_offline_diff_suite() -> Dict[str, Any]:
         ("identical_single", base_single, base_single),
         ("wave1_to_live_v58_wave6", base_single, cand_live),
         ("dark_to_live_v58_wave7_dark", base_dark, cand_w7_dark),
+        ("live_v58_w6_to_w8_measure_recovered", base_w6_measure_fail, cand_w8_measure),
         ("series_regression_clean", base_series, base_series),
     )
 
@@ -1199,6 +1243,7 @@ def run_offline_diff_suite() -> Dict[str, Any]:
         ("reg_qerr_spike", base_single, cand_qerr),
         ("reg_suid_lost", base_single, cand_suid_lost),
         ("reg_dark_standby_leak", base_single, cand_dark_leak),
+        ("reg_v58_w8_to_w6_measure_lost", cand_w8_measure, base_w6_measure_fail),
         ("reg_lun5_safety_breach", base_single, cand_lun5),
         ("reg_neg_guard_missed", base_all, cand_neg_missed),
         ("reg_schema_mismatch", base_single, cand_schema_mismatch),
@@ -1243,6 +1288,294 @@ def run_offline_diff_suite() -> Dict[str, Any]:
         "blocking_reasons": list(failures),
         "failures": failures,
         "improvements": [],
+        "warnings": [],
+    }
+
+
+# ---- Multi-Wave Read-Only Evolution Trend Engine (--trend / trend-all) ----
+
+def _parse_labeled_trend_arg(spec: str) -> Tuple[str, pathlib.Path]:
+    """Parse `[LABEL=]PATH` while keeping Windows drive letters (`C:\\...`) intact."""
+    if "=" in spec:
+        lbl, rest = spec.split("=", 1)
+        if lbl.strip() and rest.strip():
+            return lbl.strip(), pathlib.Path(rest.strip())
+    p = pathlib.Path(spec)
+    return p.stem, p
+
+
+def compute_sensors_trend(
+    entries: Sequence[Tuple[str, Dict[str, Any]]],
+    label: str = "trend",
+) -> Dict[str, Any]:
+    """Build chronological multi-wave Sensors/Compass/ARKit evolution ledger (`nx789j.sensors_arkit.trend.v1`).
+
+    Fail-closed on any safety breach (non-readonly / LUN 5 / PII), verdict regression (PASS->FAIL),
+    SUID loss, QMI/bad/tx_err/ovf growth, dark-standby violation, or final wave FAIL.
+    Allows healthy recovery transitions (e.g. v58-w6 Measure FAIL -> v58-w8 Measure PASS -> IMPROVED).
+    """
+    if len(entries) < 2:
+        raise ValueError(f"--trend requires at least 2 chronological wave reports, got {len(entries)}")
+
+    points: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, str]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+    checks: List[Dict[str, Any]] = []
+    safety_breaches = 0
+    any_lun5 = False
+    all_zero_pii = True
+    valid_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+
+    def add_reg(code: str, detail: str) -> None:
+        regressions.append({"code": code, "detail": detail})
+        blocking.append(f"{code}: {detail}")
+
+    for idx, (wave_lbl, obj) in enumerate(entries):
+        if not isinstance(obj, dict):
+            raise ValueError(f"Wave {wave_lbl!r} payload is not a JSON object")
+        sch = str(obj.get("schema") or "")
+        if sch not in valid_schemas:
+            add_reg("TREND_SCHEMA_INVALID", f"{wave_lbl}: unsupported schema {sch!r}")
+        ro_ok = obj.get("readonly") is not False
+        lun5 = bool(obj.get("lun5_touched", False))
+        pii_ok = obj.get("zero_pii_ok") is not False
+        saf_ok = ro_ok and (not lun5) and pii_ok
+        if lun5:
+            any_lun5 = True
+        if not pii_ok:
+            all_zero_pii = False
+        if not saf_ok:
+            safety_breaches += 1
+            add_reg("TREND_SAFETY_BREACH", f"{wave_lbl}: readonly={ro_ok} lun5={lun5} zero_pii={pii_ok}")
+
+        rank = _verdict_rank(obj)
+        ok = rank >= 2 and int(obj.get("checks_failed") or 0) == 0 and saf_ok
+        c_pass = int(obj.get("checks_passed") or 0)
+        c_fail = int(obj.get("checks_failed") or 0)
+        p = obj.get("parsed") if isinstance(obj.get("parsed"), dict) else {}
+        suids_n = sum(1 for s in REQUIRED_SUIDS if (p.get("suids") or {}).get(s, {}).get("discovered")) if p else None
+        imu_r = p.get("imu_refs") if isinstance(p.get("imu_refs"), dict) else {}
+        accel_hz = int(imu_r.get("accel_hz") or p.get("accel_hz") or 0) if p else None
+        gyro_seq = int(p.get("gyro_seq") or 0) if p else None
+        mag_c = int((p.get("suids") or {}).get("mag", {}).get("samples") or 0) if p else None
+        dark = p.get("dark") if p else None
+        sub_mask = p.get("sub_mask") if p else None
+        qerr = int(p.get("qerr") or 0) if p else 0
+        bad = int(p.get("bad") or 0) if p else 0
+        tx_err = int(p.get("tx_err") or 0) if p else 0
+        rpc_ovf = int((p.get("rpc") or {}).get("overflow_cnt") or 0) if p else 0
+
+        if dark == 1 and (sub_mask or 0) != 0:
+            add_reg("TREND_DARK_STANDBY_LEAK", f"{wave_lbl}: dark=1 sub={hex(sub_mask or 0)}")
+
+        step_status = "BASELINE"
+        if idx > 0:
+            prev = points[-1]
+            if rank < prev["rank"]:
+                step_status = "REGRESSED"
+                add_reg("TREND_VERDICT_REGRESSION", f"{prev['wave']}({prev['verdict']})->{wave_lbl}({obj.get('verdict')})")
+            elif rank > prev["rank"]:
+                step_status = "IMPROVED"
+                improvements.append(f"VERDICT_RECOVERED({prev['wave']}->{wave_lbl})")
+            else:
+                step_status = "STEADY" if ok else "HOLD"
+            if prev["suids_discovered"] is not None and suids_n is not None and suids_n < prev["suids_discovered"]:
+                step_status = "REGRESSED"
+                add_reg("TREND_SUID_LOSS", f"{prev['wave']}({prev['suids_discovered']}/5)->{wave_lbl}({suids_n}/5)")
+            for fld, val, prev_val, code in (
+                ("qerr", qerr, prev["qerr"], "TREND_QERR_GROWTH"),
+                ("bad", bad, prev["bad"], "TREND_BAD_PKT_GROWTH"),
+                ("tx_err", tx_err, prev["tx_err"], "TREND_TX_ERR_GROWTH"),
+                ("rpc_ovf", rpc_ovf, prev["rpc_ovf"], "TREND_FASTRPC_OVF_GROWTH"),
+            ):
+                if val > prev_val:
+                    step_status = "REGRESSED"
+                    add_reg(code, f"{prev['wave']}({prev_val})->{wave_lbl}({val})")
+            if prev["overall_pass"] and ok and c_pass > prev["checks_passed"]:
+                if step_status == "STEADY":
+                    step_status = "IMPROVED"
+                improvements.append(f"ASSERTIONS_GREW({prev['wave']}:{prev['checks_passed']}->{wave_lbl}:{c_pass})")
+            if prev["overall_pass"] and ok and c_pass < prev["checks_passed"] and prev["schema"] == sch and prev["mode"] == str(obj.get("mode") or ""):
+                step_status = "REGRESSED"
+                add_reg("TREND_ASSERTIONS_DROPPED", f"{prev['wave']}({prev['checks_passed']})->{wave_lbl}({c_pass})")
+
+        points.append({
+            "wave": wave_lbl,
+            "schema": sch,
+            "mode": str(obj.get("mode") or ""),
+            "verdict": str(obj.get("verdict") or ("PASS" if ok else "FAIL")),
+            "overall_pass": ok,
+            "rank": rank,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "suids_discovered": suids_n,
+            "accel_hz": accel_hz,
+            "gyro_seq": gyro_seq,
+            "mag_c": mag_c,
+            "dark": dark,
+            "sub_mask": sub_mask,
+            "qerr": qerr,
+            "bad": bad,
+            "tx_err": tx_err,
+            "rpc_ovf": rpc_ovf,
+            "safety_ok": saf_ok,
+            "step_status": step_status,
+        })
+
+    if not points[-1]["overall_pass"]:
+        add_reg("TREND_LATEST_WAVE_FAILED", f"latest wave {points[-1]['wave']} verdict={points[-1]['verdict']}")
+
+    # Structured check entries
+    checks.append({"name": "trend_min_2_waves", "ok": len(points) >= 2, "detail": f"waves={len(points)}"})
+    checks.append({"name": "trend_zero_safety_breaches", "ok": safety_breaches == 0, "detail": f"breaches={safety_breaches}"})
+    checks.append({"name": "trend_latest_wave_pass", "ok": points[-1]["overall_pass"], "detail": f"latest={points[-1]['wave']}({points[-1]['verdict']})"})
+    checks.append({"name": "trend_zero_regressions", "ok": len(regressions) == 0, "detail": f"regressions={len(regressions)} improvements={len(improvements)}"})
+
+    net_delta = points[-1]["checks_passed"] - points[0]["checks_passed"]
+    waves_pass = sum(1 for pt in points if pt["overall_pass"])
+    waves_fail = len(points) - waves_pass
+    overall_pass = len(regressions) == 0 and safety_breaches == 0 and points[-1]["overall_pass"]
+    c_pass = sum(1 for c in checks if c["ok"])
+    c_fail = len(checks) - c_pass
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "lun5_touched": any_lun5,
+        "zero_pii_ok": all_zero_pii,
+        "mode": label,
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "wave_count": len(points),
+        "total_waves": len(points),
+        "waves_pass": waves_pass,
+        "waves_fail": waves_fail,
+        "checks_passed": c_pass,
+        "checks_failed": c_fail,
+        "net_assertions_delta": net_delta,
+        "total_safety_breaches_ever": safety_breaches,
+        "blocking_reasons": blocking,
+        "regressions": regressions,
+        "improvements": improvements,
+        "failures": list(blocking),
+        "warnings": [],
+        "waves": [pt["wave"] for pt in points],
+        "points": points,
+        "checks": checks,
+    }
+
+
+def render_trend_csv(trend: Dict[str, Any]) -> str:
+    """Render RFC-4180 pure-LF CSV evolution ledger for `--trend` / `trend.csv`."""
+    cols = (
+        "wave", "schema", "verdict", "overall_pass", "checks_passed", "checks_failed",
+        "suids_discovered", "accel_hz", "gyro_seq", "mag_c", "dark", "qerr", "bad",
+        "tx_err", "rpc_ovf", "safety_ok", "step_status",
+    )
+
+    def _cell(val: Any) -> str:
+        s = "" if val is None else str(val)
+        if any(ch in s for ch in (",", '"', "\n", "\r")):
+            return '"' + s.replace('"', '""') + '"'
+        return s
+
+    lines = [",".join(cols)]
+    for pt in (trend.get("points") or []):
+        lines.append(",".join(_cell(pt.get(c)) for c in cols))
+    return "\n".join(lines).replace("\r\n", "\n") + "\n"
+
+
+def run_offline_trend_suite() -> Dict[str, Any]:
+    """Run deterministic multi-wave trend suite (2 positive evolutions incl. v58-w6->w7->w8 + 4 tamper guards)."""
+    w6_meas_fail = verify_sensor_snapshot(
+        _mk_stats(sub="0x3", ind=3200, accel_c=1600, gyro_c=0, mag_c=885, mag_ut=None, imu_refs="(a=0@20,m=0@0)", rpc_rerr=1, rpc_pst="1/321"),
+        profile="measure",
+        extra_log="[CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready\nAVFoundationErrorDomain Code=-11872",
+    )
+    w7_dark = verify_sensor_snapshot(
+        _mk_stats(state="suspended", sub="0x0", dark=1, ind=7272, accel_c=6243, gyro_c=144, mag_c=885, mag_ut=None, rpc_rerr=1, rpc_pst="1/321"),
+        profile="dark",
+    )
+    w8_meas_pass = verify_sensor_snapshot(
+        _mk_stats(sub="0x3", ind=5200, accel_c=3100, gyro_c=1557, mag_c=885, mag_ut=None, accel_mg="(12,-998,45,a=3)", gyro_mrad="(11,-6,3,a=3,refs=1,seq=1557)", imu_refs="(a=1@100,m=0@0)", rpc_rerr=1, rpc_pst="1/321"),
+        profile="measure",
+        extra_log="Redwood motion Redwood gyro Redwood compass Redwood fusion",
+    )
+
+    all_cur = run_offline_single_suite("all")
+    all_w2 = dict(all_cur, checks_passed=max(1, all_cur["checks_passed"] - 36))
+    all_w3 = dict(all_cur, checks_passed=max(1, all_cur["checks_passed"] - 12))
+
+    pos_cases = (
+        ("v58_w6_to_w7_to_w8_measure_recovery", [("v58-wave6", w6_meas_fail), ("v58-wave7", w7_dark), ("v58-wave8", w8_meas_pass)]),
+        ("steady_3wave_offline_all_growth", [("v58-wave2", all_w2), ("v58-wave3", all_w3), ("v58-wave5", all_cur)]),
+    )
+
+    w_suid_lost = verify_sensor_snapshot(_mk_stats(mag_missing=True), profile="any")
+    w_dark_leak = verify_sensor_snapshot(_mk_stats(dark=1, sub="0x3"), profile="dark")
+    w_lun5 = dict(w8_meas_pass, lun5_touched=True)
+
+    neg_cases = (
+        ("trend_reg_verdict_drop", [("v58-wave7", w7_dark), ("v58-wave8", w8_meas_pass), ("v58-bad", w6_meas_fail)]),
+        ("trend_reg_safety_lun5_breach", [("v58-wave7", w7_dark), ("v58-bad-lun5", w_lun5)]),
+        ("trend_reg_suid_lost", [("v58-wave7", w7_dark), ("v58-bad-suid", w_suid_lost)]),
+        ("trend_reg_dark_sub_leak", [("v58-wave7", w7_dark), ("v58-bad-dark", w_dark_leak)]),
+    )
+
+    scenarios_out: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    failures: List[str] = []
+    assertions_total = 0
+    primary_points: List[Dict[str, Any]] = []
+
+    for name, seq in pos_cases:
+        r = compute_sensors_trend(seq, label=name)
+        assertions_total += r["checks_passed"] + r["checks_failed"]
+        if not primary_points:
+            primary_points = r["points"]
+        scenarios_out[name] = {
+            "verdict": r["verdict"],
+            "checks": r["checks_passed"],
+            "waves": r["wave_count"],
+            "net_delta": r["net_assertions_delta"],
+        }
+        if not r["overall_pass"]:
+            failures.append(f"trend positive {name} failed: {r['blocking_reasons']}")
+
+    for name, seq in neg_cases:
+        r = compute_sensors_trend(seq, label=name)
+        assertions_total += r["checks_passed"] + r["checks_failed"]
+        caught = not r["overall_pass"]
+        neg_guards[name] = "CAUGHT" if caught else "MISSED"
+        if not caught:
+            failures.append(f"trend negative {name} was NOT caught!")
+
+    c_fail = len(failures)
+    return {
+        "schema": TREND_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "trend-all",
+        "verdict": "PASS" if c_fail == 0 else "REGRESSED",
+        "overall_pass": c_fail == 0,
+        "wave_count": len(primary_points),
+        "total_waves": len(primary_points),
+        "waves_pass": sum(1 for pt in primary_points if pt["overall_pass"]),
+        "waves_fail": sum(1 for pt in primary_points if not pt["overall_pass"]),
+        "checks_passed": assertions_total if c_fail == 0 else max(0, assertions_total - c_fail),
+        "checks_failed": c_fail,
+        "assertions_total": assertions_total,
+        "net_assertions_delta": (primary_points[-1]["checks_passed"] - primary_points[0]["checks_passed"]) if primary_points else 0,
+        "total_safety_breaches_ever": 0,
+        "blocking_reasons": list(failures),
+        "regressions": [],
+        "improvements": ["v58-wave6->v58-wave8: Measure/ARKit FAIL->PASS"],
+        "scenarios": scenarios_out,
+        "negative_guards": neg_guards,
+        "waves": [pt["wave"] for pt in primary_points],
+        "points": primary_points,
+        "failures": failures,
         "warnings": [],
     }
 
@@ -1468,6 +1801,8 @@ def export_sensors_bundle(
         ("report.html", html_bytes),
         ("report.md", md_bytes),
     ]
+    if report.get("schema") == TREND_SCHEMA and isinstance(report.get("points"), list) and report.get("points"):
+        files_to_write.append(("trend.csv", render_trend_csv(report).encode("utf-8")))
     artifacts: List[Dict[str, Any]] = []
     for rel, raw in files_to_write:
         (bundle_dir / rel).write_bytes(raw)
@@ -1680,7 +2015,7 @@ def verify_sensors_bundle(
     # 6. JSON contracts readonly & zero forbidden hardware / PII leaks
     json_issues: List[str] = []
     verdict_obj: Dict[str, Any] = {}
-    valid_rep_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    valid_rep_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA}
     if dir_ok:
         for fp in sorted(bundle_dir.rglob("*.json")):
             if not fp.is_file() or fp.is_symlink():
@@ -1766,12 +2101,13 @@ def run_offline_bundle_suite() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="nx789j_sensors_bundle_ci_") as td:
         root = pathlib.Path(td)
 
-        # 4 positive signed bundles across all 4 verifier report schemas (4 * 7 = 28 checks)
+        # 5 positive signed bundles across all 5 verifier report schemas (5 * 7 = 35 checks)
         pos_reports = (
             ("bundle_verify_all", run_offline_single_suite("all")),
             ("bundle_series_all", run_offline_series_suite()),
             ("bundle_serial_all", run_offline_serial_suite()),
             ("bundle_diff_all", run_offline_diff_suite()),
+            ("bundle_trend_all", run_offline_trend_suite()),
         )
         for sname, rep in pos_reports:
             bdir = root / sname
@@ -1925,6 +2261,37 @@ def _svg_diff_bars(report: Dict[str, Any]) -> str:
     )
 
 
+def _svg_trend_chart(points: Sequence[Dict[str, Any]]) -> str:
+    if len(points) < 2:
+        return ""
+    esc = lambda v: html.escape(str(v), quote=True)
+    w, h, pad = 640, 180, 36
+    xs = [pad + (w - 2 * pad) * i / max(1, len(points) - 1) for i in range(len(points))]
+    ymax = max(1, max(int(pt.get("checks_passed") or 0) for pt in points))
+    pts = []
+    dots = []
+    labels = []
+    for i, pt in enumerate(points):
+        val = int(pt.get("checks_passed") or 0)
+        x = xs[i]
+        y = h - pad - (h - 2 * pad) * (val / ymax)
+        pts.append(f"{x:.1f},{y:.1f}")
+        col = "#22c55e" if pt.get("overall_pass") else "#ef4444"
+        dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{col}"/>')
+        labels.append(f'<text x="{x:.1f}" y="{h - 10}" text-anchor="middle" fill="#94a3b8" font-size="10">{esc(pt.get("wave"))}</text>')
+    return (
+        f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+        f'style="background:#0f172a;border-radius:8px;max-width:100%">'
+        f'<line x1="{pad}" y1="{h - pad}" x2="{w - pad}" y2="{h - pad}" stroke="#334155"/>'
+        f'<line x1="{pad}" y1="{pad}" x2="{pad}" y2="{h - pad}" stroke="#334155"/>'
+        f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.4" points="{" ".join(pts)}"/>'
+        + "".join(dots)
+        + "".join(labels)
+        + f'<text x="{pad + 8}" y="20" fill="#38bdf8" font-size="11">Assertions Passed Across Waves (max={ymax})</text>'
+        + "</svg>"
+    )
+
+
 def render_report_markdown(report: Dict[str, Any]) -> str:
     lines = [
         "# NX789J Sensors, Compass & Measure/ARKit Verification Report",
@@ -1936,6 +2303,16 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
         lines.append("## Failures")
         for f in report["failures"]:
             lines.append(f"- {f}")
+        lines.append("")
+    if isinstance(report.get("points"), list) and report["points"]:
+        lines.extend(["## Multi-Wave Trend", "| Wave | Verdict | Checks (P/F) | SUIDs | Accel Hz | Gyro Seq | Step |", "| --- | :---: | :---: | :---: | ---: | ---: | :---: |"])
+        for pt in report["points"]:
+            lines.append(
+                f"| `{pt.get('wave')}` | **{pt.get('verdict')}** | {pt.get('checks_passed')}/{pt.get('checks_failed')} "
+                f"| {pt.get('suids_discovered') if pt.get('suids_discovered') is not None else '-'} "
+                f"| {pt.get('accel_hz') if pt.get('accel_hz') is not None else '-'} "
+                f"| {pt.get('gyro_seq') if pt.get('gyro_seq') is not None else '-'} | {pt.get('step_status')} |"
+            )
         lines.append("")
     if isinstance(report.get("checks"), list) and report["checks"]:
         lines.extend(["## Checks", "| Check | Status | Detail |", "| --- | :---: | --- |"])
@@ -1964,7 +2341,7 @@ def render_report_html(report: Dict[str, Any]) -> str:
     esc = lambda v: html.escape(str(v), quote=True)
     verdict = str(report.get("verdict") or "FAIL")
     badge_bg = "#16a34a" if verdict == "PASS" else "#dc2626"
-    svg = _svg_imu_series(report.get("frames") or []) or _svg_diff_bars(report)
+    svg = _svg_imu_series(report.get("frames") or []) or _svg_trend_chart(report.get("points") or []) or _svg_diff_bars(report)
 
     rows: List[str] = []
     for c in (report.get("checks") or []):
@@ -1973,6 +2350,12 @@ def render_report_html(report: Dict[str, Any]) -> str:
             f"<tr><td><code>{esc(c.get('name'))}</code></td>"
             f"<td style='color:{'#22c55e' if ok else '#f87171'};font-weight:700'>{'PASS' if ok else 'FAIL'}</td>"
             f"<td>{esc(c.get('detail'))}</td></tr>"
+        )
+    for pt in (report.get("points") or []):
+        rows.append(
+            f"<tr><td><code>wave:{esc(pt.get('wave'))}</code></td>"
+            f"<td><b>{esc(pt.get('verdict'))}</b></td>"
+            f"<td>checks={esc(pt.get('checks_passed'))}/{esc(pt.get('checks_failed'))} step={esc(pt.get('step_status'))}</td></tr>"
         )
     for k, v in (report.get("profiles") or {}).items():
         rows.append(f"<tr><td><code>profile:{esc(k)}</code></td><td><b>{esc(v.get('verdict'))}</b></td><td>checks={esc(v.get('checks'))}</td></tr>")
@@ -1999,7 +2382,7 @@ def render_report_html(report: Dict[str, Any]) -> str:
         f"<div class='kpi'>Mode: <b>{esc(report.get('mode'))}</b></div>"
         f"<div class='kpi'>Readonly: <b>{esc(report.get('readonly'))}</b></div>"
         f"<div class='kpi'>Checks: <b>{esc(report.get('checks_passed'))}/{esc(report.get('checks_failed'))}</b></div>\n"
-        + (f"<section><h2>IMU Sample Counter Timeline</h2>{svg}</section>\n" if svg else "")
+        + (f"<section><h2>Telemetry &amp; Evolution Chart</h2>{svg}</section>\n" if svg else "")
         + fail_html
         + "<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>\n"
         + "\n".join(rows)
@@ -2015,9 +2398,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--offline-fixture",
-        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | bundle-all |\n  boot-idle | compass-active | live-v58-wave6-compass | live-v58-wave7-dark-standby | measure-arkit-active | dark-standby",
+        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | trend-all | bundle-all |\n  boot-idle | compass-active | live-v58-wave6-compass | live-v58-wave7-dark-standby | live-v58-wave8-measure | measure-arkit-active | dark-standby",
     )
     p.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, help="Read-only cross-wave regression comparison (exit 2 on regression)")
+    p.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Read-only chronological multi-wave trend ledger (exit 2 on regression)")
+    p.add_argument("--csv-out", type=pathlib.Path, default=None, help="Write RFC-4180 pure-LF CSV evolution ledger (for --trend / trend-all)")
     p.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Read-only 7-check anti-tamper audit of a signed bundle dir (exit 2 on fail)")
     p.add_argument("--export-bundle", type=pathlib.Path, default=None, help="Export self-contained pure-LF signed archive bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt)")
     p.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle_manifest.overall_pass == true")
@@ -2049,10 +2434,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         validate_com7_retry_args(args.com7_retries, args.retry_delay_ms)
         if args.verify_bundle is not None:
-            if args.com7 or args.com7_series is not None or args.export_bundle is not None or args.compare is not None:
-                raise ValueError("--verify-bundle cannot be combined with --com7 / --export-bundle / --compare")
+            if args.com7 or args.com7_series is not None or args.export_bundle is not None or args.compare is not None or args.trend is not None:
+                raise ValueError("--verify-bundle cannot be combined with --com7 / --export-bundle / --compare / --trend")
             exit_code_on_fail = 2
             report = verify_sensors_bundle(args.verify_bundle, require_pass=args.require_pass)
+        elif args.trend is not None:
+            if args.com7 or args.com7_series is not None or args.compare is not None:
+                raise ValueError("--trend cannot be combined with --com7 / --com7-series / --compare")
+            exit_code_on_fail = 2
+            entries: List[Tuple[str, Dict[str, Any]]] = []
+            for spec in args.trend:
+                lbl, fp = _parse_labeled_trend_arg(spec)
+                entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
+            report = compute_sensors_trend(entries, label="trend")
         elif args.compare is not None:
             if args.com7 or args.com7_series is not None:
                 raise ValueError("--compare cannot be combined with --com7 / --com7-series")
@@ -2069,6 +2463,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             elif fx == "diff-all":
                 exit_code_on_fail = 2
                 report = run_offline_diff_suite()
+            elif fx == "trend-all":
+                exit_code_on_fail = 2
+                report = run_offline_trend_suite()
             elif fx == "bundle-all":
                 exit_code_on_fail = 2
                 report = run_offline_bundle_suite()
@@ -2100,7 +2497,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             report = run_offline_single_suite("all")
     except (ValueError, KeyError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         err_obj = {
-            "schema": BUNDLE_VERIFY_SCHEMA if args.verify_bundle is not None else VERIFY_SCHEMA,
+            "schema": BUNDLE_VERIFY_SCHEMA if args.verify_bundle is not None else (TREND_SCHEMA if args.trend is not None else VERIFY_SCHEMA),
             "readonly": True,
             "lun5_touched": False,
             "zero_pii_ok": True,
@@ -2123,6 +2520,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md is not None:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_markdown(report), encoding="utf-8", newline="\n")
+    if args.csv_out is not None and report.get("schema") == TREND_SCHEMA:
+        args.csv_out.parent.mkdir(parents=True, exist_ok=True)
+        args.csv_out.write_text(render_trend_csv(report), encoding="utf-8", newline="\n")
     if args.export_bundle is not None:
         export_sensors_bundle(report, args.export_bundle, wave_name=args.wave_name)
 

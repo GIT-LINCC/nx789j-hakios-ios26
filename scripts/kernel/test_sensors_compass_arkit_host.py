@@ -547,6 +547,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_all["checks_failed"] == 0 and j_all["readonly_guard_checks"] >= 20
         assert "live-v58-wave6-compass" in j_all["profiles"]
         assert "live-v58-wave7-dark-standby" in j_all["profiles"]
+        assert "live-v58-wave8-measure" in j_all["profiles"]
         assert j_all["negative_guards"].get("fault-bright-suspended") == "CAUGHT"
         assert j_all["negative_guards"].get("fault-hid-65292-5-not-ready") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_all["negative_guards"].values())
@@ -576,7 +577,22 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         ])
         assert rc_dif == 0 and j_dif["verdict"] == "PASS", f"diff-all failed: {j_dif}"
         assert j_dif["schema"] == "nx789j.sensors_arkit.diff.v1"
+        assert "live_v58_w6_to_w8_measure_recovered" in j_dif["scenarios"]
+        assert j_dif["negative_guards"].get("reg_v58_w8_to_w6_measure_lost") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_dif["negative_guards"].values())
+
+        rc_trd, j_trd = run_verifier([
+            "--offline-fixture", "trend-all", "--json",
+            "--report-html", str(tdp / "trend.html"),
+            "--report-md", str(tdp / "trend.md"),
+            "--csv-out", str(tdp / "trend.csv"),
+        ])
+        assert rc_trd == 0 and j_trd["verdict"] == "PASS", f"trend-all failed: {j_trd}"
+        assert j_trd["schema"] == "nx789j.sensors_arkit.trend.v1"
+        assert j_trd["checks_failed"] == 0 and len(j_trd["negative_guards"]) == 4
+        assert all(v == "CAUGHT" for v in j_trd["negative_guards"].values())
+        csv_raw = (tdp / "trend.csv").read_bytes()
+        assert b"\r" not in csv_raw and b"v58-wave8" in csv_raw
 
         rc_bnd, j_bnd = run_verifier([
             "--offline-fixture", "bundle-all", "--json",
@@ -585,10 +601,11 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         ])
         assert rc_bnd == 0 and j_bnd["verdict"] == "PASS", f"bundle-all failed: {j_bnd}"
         assert j_bnd["schema"] == "nx789j.sensors_arkit.bundle_verify.v1"
+        assert "bundle_trend_all" in j_bnd["scenarios"]
         assert j_bnd["checks_failed"] == 0 and len(j_bnd["negative_guards"]) == 7
         assert all(v == "CAUGHT" for v in j_bnd["negative_guards"].values())
 
-        # Direct --compare CLI positive (RC=0) & regression (RC=2) verification
+        # Direct --compare & --trend CLI positive (RC=0) & regression (RC=2) verification
         base_f = tdp / "base.json"
         cand_ok_f = tdp / "cand_ok.json"
         cand_bad_f = tdp / "cand_bad.json"
@@ -602,22 +619,29 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_cmp_bad == 2 and j_cmp_bad["verdict"] == "REGRESSED"
         assert "VERDICT_REGRESSION" in j_cmp_bad["blocking_reasons"]
 
-        # Direct --export-bundle + --verify-bundle [--require-pass] CLI across all 4 report types
+        rc_tr_ok, j_tr_ok = run_verifier(["--trend", f"w6={cand_bad_f}", f"w8={cand_ok_f}", "--json"])
+        assert rc_tr_ok == 0 and j_tr_ok["verdict"] == "PASS" and j_tr_ok["wave_count"] == 2, j_tr_ok
+        rc_tr_bad, j_tr_bad = run_verifier(["--trend", f"w8={cand_ok_f}", f"w9={cand_bad_f}", "--json"])
+        assert rc_tr_bad == 2 and j_tr_bad["verdict"] == "REGRESSED", j_tr_bad
+
+        # Direct --export-bundle + --verify-bundle [--require-pass] CLI across all 5 report types
         tree_dir = tdp / "signed_tree"
         for sub_name, fx_name in (
             ("sensors_all", "all"),
             ("sensors_series", "series-all"),
             ("sensors_serial", "serial-all"),
             ("sensors_diff", "diff-all"),
+            ("sensors_trend", "trend-all"),
         ):
             bsub = tree_dir / sub_name
             rc_ex, _ = run_verifier([
                 "--offline-fixture", fx_name, "--export-bundle", str(bsub),
-                "--wave-name", "v58-wave4", "--json",
+                "--wave-name", "v58-wave5", "--json",
             ])
             assert rc_ex == 0, f"export-bundle failed for {fx_name}"
             rc_vb, j_vb = run_verifier(["--verify-bundle", str(bsub), "--require-pass", "--json"])
             assert rc_vb == 0 and j_vb["verdict"] == "PASS" and j_vb["checks_passed"] == 7, j_vb
+        assert (tree_dir / "sensors_trend" / "trend.csv").is_file()
         # CLI tamper guard (RC=2) + mutually-exclusive flag guard (RC=2)
         tamper_dir = tdp / "tamper_cli"
         rc_tex, _ = run_verifier(["--offline-fixture", "all", "--export-bundle", str(tamper_dir), "--json"])
@@ -628,8 +652,8 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         rc_mx, j_mx = run_verifier(["--verify-bundle", str(tamper_dir), "--export-bundle", str(tamper_dir), "--json"])
         assert rc_mx == 2 and j_mx["verdict"] == "FAIL", j_mx
 
-        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html", tdp / "diff.html", tdp / "bundle.html",
-                   tdp / "all.md", tdp / "series.md", tdp / "serial.md", tdp / "diff.md", tdp / "bundle.md"):
+        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html", tdp / "diff.html", tdp / "trend.html", tdp / "bundle.html",
+                   tdp / "all.md", tdp / "series.md", tdp / "serial.md", tdp / "diff.md", tdp / "trend.md", tdp / "bundle.md"):
             raw = rp.read_bytes()
             assert b"\r" not in raw, f"CR found in generated report {rp.name}"
             txt = raw.decode("utf-8")
@@ -638,6 +662,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
                 assert "<script" not in txt.lower(), f"Script tag in {rp.name}"
         assert "<svg " in (tdp / "series.html").read_text(encoding="utf-8"), "Inline SVG missing from series.html"
         assert "<svg " in (tdp / "diff.html").read_text(encoding="utf-8"), "Inline SVG missing from diff.html"
+        assert "<svg " in (tdp / "trend.html").read_text(encoding="utf-8"), "Inline SVG missing from trend.html"
 
         # 2. Explicit HTML XSS escaping check via module import
         spec = importlib.util.spec_from_file_location("verify_sensors_arkit_live_mod", str(VERIFY_PY))
@@ -884,7 +909,7 @@ int main(void) {
                 assert brow is not None and brow["domain"] == "sensors_arkit" and brow["verdict"] == "PASS" and brow["neg_guards_caught"] == 7, brow
             if hasattr(fmod, "verify_bundle_tree"):
                 tres = fmod.verify_bundle_tree(tree_dir, require_pass=True)
-                assert tres["overall_pass"] is True and tres["bundles_total"] == 4 and tres["bundles_pass"] == 4 and tres["checks_passed"] == 28 and tres["checks_failed"] == 0, tres
+                assert tres["overall_pass"] is True and tres["bundles_total"] == 5 and tres["bundles_pass"] == 5 and tres["checks_passed"] == 35 and tres["checks_failed"] == 0, tres
                 # Prove verify_bundle_tree catches 1-byte tamper in any signed sub-bundle
                 t_mod = bytearray((tree_dir / "sensors_diff" / "verdict.json").read_bytes())
                 t_mod[2] ^= 0x20
@@ -926,8 +951,8 @@ int main(void) {
     print(
         f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
         f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, "
-        f"diff={j_dif['checks_passed']}, bundle={j_bnd['checks_passed']}), "
-        "C->Py E2E, mock COM7 RO+retries, XSS escape & fleet_dashboard 8/8 + verify_bundle_tree(4/4=28/28) verified"
+        f"diff={j_dif['checks_passed']}, trend={j_trd['checks_passed']}, bundle={j_bnd['checks_passed']}), "
+        "C->Py E2E, mock COM7 RO+retries, XSS escape & fleet_dashboard 8/8 + verify_bundle_tree(5/5=35/35) verified"
     )
 
 
