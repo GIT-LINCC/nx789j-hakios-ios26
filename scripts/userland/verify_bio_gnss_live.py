@@ -1091,28 +1091,75 @@ def _clean_hot_output(raw_bytes: bytes, mode: str) -> str:
     return text.strip()
 
 
+def _is_transient_com7_err(stderr_text: str, timed_out: bool) -> bool:
+    if timed_out:
+        return True
+    low = (stderr_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "busy",
+            "access is denied",
+            "permissionerror",
+            "could not open port",
+            "timed out",
+            "timeout",
+            "crc mismatch",
+            "resource temporarily unavailable",
+            "temporarily unavailable",
+        )
+    )
+
+
 def _run_readonly_hot_argv(
     hot_py: Path,
     port: str,
     hot_argv: tuple[str, ...] | list[str],
     timeout_s: int,
     optional: bool = False,
+    retries: int = 0,
+    retry_delay_ms: int = 250,
+    stats_out: dict[str, int] | None = None,
 ) -> str:
     """Execute a strictly whitelisted read-only real scripts/host/hot.py invocation over COM7."""
     valid_port = _validate_serial_port(port)
     _assert_readonly_hot_argv(hot_argv)
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", valid_port, *hot_argv],
-        capture_output=True,
-        timeout=timeout_s,
-    )
-    out = _clean_hot_output(proc.stdout or b"", mode=hot_argv[0])
-    if proc.returncode != 0 and not out:
-        if optional:
-            return ""
-        err_s = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"COM7 read-only hot.py {hot_argv[0]} failed (rc={proc.returncode}): {err_s}")
-    return out
+    if not (0 <= retries <= 5):
+        raise ValueError(f"--com7-retries must be in [0, 5], got {retries}")
+    if not (0 <= retry_delay_ms <= 10000):
+        raise ValueError(f"--com7-retry-delay-ms must be in [0, 10000], got {retry_delay_ms}")
+
+    last_err = ""
+    last_rc = 1
+    for attempt in range(retries + 1):
+        timed_out = False
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(hot_py), "--port", valid_port, *hot_argv],
+                capture_output=True,
+                timeout=timeout_s,
+            )
+            out = _clean_hot_output(proc.stdout or b"", mode=hot_argv[0])
+            last_rc = proc.returncode
+            last_err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            if proc.returncode == 0 or out:
+                return out
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            last_rc = -1
+            last_err = f"timeout after {timeout_s}s ({exc})"
+
+        if attempt < retries and _is_transient_com7_err(last_err, timed_out):
+            if stats_out is not None:
+                stats_out["retries_used"] = stats_out.get("retries_used", 0) + 1
+            if retry_delay_ms > 0:
+                time.sleep((retry_delay_ms * (attempt + 1)) / 1000.0)
+            continue
+        break
+
+    if optional:
+        return ""
+    raise RuntimeError(f"COM7 read-only hot.py {hot_argv[0]} failed (rc={last_rc}): {last_err}")
 
 
 def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int, optional: bool = False) -> str:
@@ -1131,13 +1178,35 @@ def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int, op
     raise RuntimeError(f"Refusing non-whitelisted COM7 command: {cmd}")
 
 
-def _capture_com7_once(hot_py: Path, port: str, timeout_s: int) -> dict[str, str | None]:
+def _capture_com7_once(
+    hot_py: Path,
+    port: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 250,
+    stats_out: dict[str, int] | None = None,
+) -> dict[str, str | None]:
     """Capture one strictly read-only snapshot over COM7 using real scripts/host/hot.py protocol."""
-    qtee_out = _run_readonly_hot_argv(hot_py, port, READONLY_HOT_PROBE_QTEE_ARGV, timeout_s)
-    f2_out = _run_readonly_hot_argv(hot_py, port, READONLY_HOT_FP_F2_STATUS_ARGV, timeout_s)
-    gps_out = _run_readonly_hot_argv(hot_py, port, ("sysctl", "hw.nx789j_gps_probe"), timeout_s)
-    fp_out = _run_readonly_hot_argv(hot_py, port, ("sysctl", "hw.nx789j_fp_probe"), timeout_s, optional=True)
-    gnssd_out = _run_readonly_hot_argv(hot_py, port, READONLY_HOT_GNSSD_DIAG_ARGV, timeout_s, optional=True)
+    qtee_out = _run_readonly_hot_argv(
+        hot_py, port, READONLY_HOT_PROBE_QTEE_ARGV, timeout_s,
+        retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats_out,
+    )
+    f2_out = _run_readonly_hot_argv(
+        hot_py, port, READONLY_HOT_FP_F2_STATUS_ARGV, timeout_s,
+        retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats_out,
+    )
+    gps_out = _run_readonly_hot_argv(
+        hot_py, port, ("sysctl", "hw.nx789j_gps_probe"), timeout_s,
+        retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats_out,
+    )
+    fp_out = _run_readonly_hot_argv(
+        hot_py, port, ("sysctl", "hw.nx789j_fp_probe"), timeout_s, optional=True,
+        retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats_out,
+    )
+    gnssd_out = _run_readonly_hot_argv(
+        hot_py, port, READONLY_HOT_GNSSD_DIAG_ARGV, timeout_s, optional=True,
+        retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats_out,
+    )
     if "GNSSD_RO_DIAG:" not in gnssd_out:
         gnssd_out = ""
     return {
@@ -1149,16 +1218,28 @@ def _capture_com7_once(hot_py: Path, port: str, timeout_s: int) -> dict[str, str
     }
 
 
-def run_com7_live(port: str, hot_py_arg: str | None, expect_profile: str, timeout_s: int) -> dict[str, Any]:
+def run_com7_live(
+    port: str,
+    hot_py_arg: str | None,
+    expect_profile: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 250,
+) -> dict[str, Any]:
     """Read-only live capture over COM7 for Coordinator's overnight post-flash harness."""
     hot_py = _find_hot_py(hot_py_arg)
-    snap = _capture_com7_once(hot_py, port, timeout_s)
-    return verify_capture(
+    stats: dict[str, int] = {"retries_used": 0}
+    snap = _capture_com7_once(
+        hot_py, port, timeout_s, retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats
+    )
+    res = verify_capture(
         snap["probe_qtee"], snap["fp_f2_status"], snap["gps_probe"],
         fp_probe_text=snap["fp_probe"],
         gnssd_diag_text=snap["gnssd_diag"],
         expect_profile=expect_profile,
     )
+    res["com7_retries_used"] = stats["retries_used"]
+    return res
 
 
 def run_com7_series(
@@ -1168,6 +1249,8 @@ def run_com7_series(
     hot_py_arg: str | None,
     expect_series: str,
     timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 250,
 ) -> dict[str, Any]:
     """Read-only multi-sample soak capture over COM7 (strict zero-write)."""
     if not (2 <= count <= 120):
@@ -1175,12 +1258,19 @@ def run_com7_series(
     if not (100 <= interval_ms <= 60000):
         raise ValueError(f"--interval-ms must be in [100, 60000], got {interval_ms}")
     hot_py = _find_hot_py(hot_py_arg)
+    stats: dict[str, int] = {"retries_used": 0}
     samples: list[dict[str, str | None]] = []
     for idx in range(count):
         if idx > 0:
             time.sleep(interval_ms / 1000.0)
-        samples.append(_capture_com7_once(hot_py, port, timeout_s))
-    return verify_series(samples, expect_series=expect_series, interval_ms=interval_ms)
+        samples.append(
+            _capture_com7_once(
+                hot_py, port, timeout_s, retries=retries, retry_delay_ms=retry_delay_ms, stats_out=stats
+            )
+        )
+    res = verify_series(samples, expect_series=expect_series, interval_ms=interval_ms)
+    res["com7_retries_used"] = stats["retries_used"]
+    return res
 
 
 # ============================================================================
@@ -2991,6 +3081,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hot-py", help="Explicit path to hot.py (for --com7 / --com7-series mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
     ap.add_argument(
+        "--com7-retries",
+        type=int,
+        default=0,
+        help="Max retries (0..5) on transient COM7 serial-busy/timeout errors (aligned with fleet_dashboard W25).",
+    )
+    ap.add_argument(
+        "--com7-retry-delay-ms",
+        type=int,
+        default=250,
+        help="Base backoff delay in ms between --com7-retries attempts (0..10000, default: 250).",
+    )
+    ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
         default="any",
@@ -3032,6 +3134,10 @@ def main(argv: list[str] | None = None) -> int:
         args.serial_log, args.serial_log_stdin,
     )):
         ap.error("--com7-series may only be used standalone or paired with --com7 PORT")
+    if args.com7_retries < 0 or args.com7_retries > 5:
+        ap.error("--com7-retries must be between 0 and 5")
+    if args.com7_retry_delay_ms < 0 or args.com7_retry_delay_ms > 10000:
+        ap.error("--com7-retry-delay-ms must be between 0 and 10000")
 
     is_compare_mode = bool(args.compare) or args.offline_fixture == "diff-all"
     try:
@@ -3082,9 +3188,15 @@ def main(argv: list[str] | None = None) -> int:
             verdict = verify_serial_log(sys.stdin.read(), expect_serial=args.expect_serial)
         elif args.com7_series is not None:
             port = args.com7 if args.com7 else args.port
-            verdict = run_com7_series(port, args.com7_series, args.interval_ms, args.hot_py, args.expect_series, args.timeout)
+            verdict = run_com7_series(
+                port, args.com7_series, args.interval_ms, args.hot_py, args.expect_series, args.timeout,
+                retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms,
+            )
         else:
-            verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
+            verdict = run_com7_live(
+                args.com7, args.hot_py, args.expect_profile, args.timeout,
+                retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms,
+            )
     except Exception as exc:
         err_schema = (
             DIFF_SCHEMA if is_compare_mode

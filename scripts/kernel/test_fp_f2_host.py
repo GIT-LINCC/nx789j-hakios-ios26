@@ -1067,6 +1067,282 @@ static void test_wave10_qtee_session_pool_and_10k_fuzz(void) {
     for (size_t i = 0; i < sizeof(backing_dma); i++) assert(backing_dma[i] == 0u);
 }
 
+struct hal_qtee_bridge_ctx {
+    struct rw_fp_f2_qtee_session *sess;
+    struct mock_qtee_scm         *scm;
+    uint32_t                      next_id;
+    bool                          next_match;
+    uint32_t                      ta_calls;
+    uint32_t                      cancel_calls;
+};
+
+static bool hal_qtee_is_loaded(void *ctx) {
+    struct hal_qtee_bridge_ctx *b = (struct hal_qtee_bridge_ctx *)ctx;
+    return b->sess != NULL && b->sess->state == RW_FP_F2_QSESS_TA_LOADED;
+}
+
+static int hal_qtee_auth_local(void *ctx, uint32_t *out_id, uint32_t *out_conf) {
+    struct hal_qtee_bridge_ctx *b = (struct hal_qtee_bridge_ctx *)ctx;
+    uint8_t cmd[RW_GF95_TA_LEN_AUTH_ID], resp[64];
+    uint32_t rlen = 0u;
+    memset(cmd, 0, sizeof(cmd));
+    wr32(cmd + 4u, RW_GF95_TA_TARGET_CORE);
+    wr32(cmd + 8u, RW_GF95_TA_CMD_GET_AUTH_ID);
+    b->ta_calls++;
+    int rc = rw_fp_f2_qtee_sess_send_ta_cmd(b->sess, cmd, sizeof(cmd), resp, sizeof(resp), &rlen);
+    if (rc != RW_FP_F2_OK) {
+        *out_id = 0u;
+        *out_conf = 0u;
+        return -1;
+    }
+    if (b->next_match) {
+        *out_id = b->next_id;
+        *out_conf = 97u;
+        return 0;
+    }
+    *out_id = 0u;
+    *out_conf = 18u;
+    return -1;
+}
+
+static void hal_qtee_cancel(void *ctx) {
+    struct hal_qtee_bridge_ctx *b = (struct hal_qtee_bridge_ctx *)ctx;
+    b->cancel_calls++;
+    if (b->sess != NULL && b->sess->state == RW_FP_F2_QSESS_TA_LOADED) {
+        (void)rw_fp_f2_qtee_sess_close(b->sess);
+    }
+}
+
+static const struct rw_bio_qsee_ops k_hal_qtee_bridge_ops = {
+    .is_ta_loaded       = hal_qtee_is_loaded,
+    .authenticate_local = hal_qtee_auth_local,
+    .cancel             = hal_qtee_cancel,
+};
+
+static uint64_t f2_fuzz_rng(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static void test_wave14_bio_hal_qtee_50k_full_fuzz(void) {
+    struct rw_fp_state fp_st;
+    struct rw_fp_ring ring;
+    struct mock_hw hw;
+    struct rw_bio_hal hal;
+    struct bk_rec log;
+    struct rw_fp_f2_qtee_gate gate;
+    struct redwood_fp_qtee_caps qcaps;
+    struct rw_fp_f2_dma_pool pool;
+    struct rw_fp_f2_qtee_session sess;
+    struct mock_qtee_scm scm;
+    struct hal_qtee_bridge_ctx bctx;
+    struct redwood_fp_event ev;
+    static uint8_t dma_ram[4u * 8192u];
+
+    rw_fp_state_reset(&fp_st);
+    rw_fp_ring_reset(&ring);
+    memset(&hw, 0, sizeof(hw));
+    hw.dbv = 0x0400u;
+    memset(&log, 0, sizeof(log));
+    memset(&scm, 0, sizeof(scm));
+    rw_fp_f2_qtee_gate_init(&gate);
+
+    struct rw_fp_hw_ops qops = k_hw_ops;
+    qops.scm_is_call_avail = mock_scm_avail_both;
+    rw_fp_probe_qtee_caps(&fp_st, &qops, NULL, &qcaps);
+    assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_OK);
+    assert(rw_fp_f2_dma_pool_init(&pool, &gate, 0x8A000000ULL, dma_ram, sizeof(dma_ram), 8192u) == RW_FP_F2_OK);
+    rw_fp_f2_qtee_sess_init(&sess, &gate, &pool, &k_mock_scm_ops, &scm);
+
+    memset(&bctx, 0, sizeof(bctx));
+    bctx.sess = &sess;
+    bctx.scm = &scm;
+    rw_bio_hal_init(&hal, NULL, on_bk_evt, &log);
+    rw_bio_hal_attach_qsee(&hal, &k_hal_qtee_bridge_ops, &bctx);
+
+    uint64_t rng = 0xB10F2202650000ULL;
+    uint64_t now_ms = 2000ULL;
+    uint32_t sep_blocked = 0u, dos_aborts = 0u, path_blocked = 0u, dma_blocked = 0u;
+    uint32_t matches = 0u, lockouts = 0u;
+
+    /*
+     * 50,000-step strict -fno-sanitize-recover=undefined ASan+UBSan coupled fuzz:
+     * Bridges Phase F1 UFP/HBM + BiometricKit HAL + Boot-OFF QTEE Gate + Low-4GiB DMA Pool
+     * + SHM_BRIDGE/SMCINVOKE goodixfp TA session + Apple Pay/SEP hard isolation!
+     */
+    for (uint32_t step = 0u; step < 50000u; step++) {
+        uint64_t r = f2_fuzz_rng(&rng);
+        now_ms += 15ULL + (r % 200ULL);
+        uint32_t act = (uint32_t)((r >> 8) % 14u);
+
+        scm.pending_cb_hops = ((r >> 16) % 29u == 0u) ? (RW_GF95_SMCINVOKE_MAX_CB_HOPS + 2u) : (uint32_t)((r >> 18) % 3u);
+        scm.fail_create_next = ((r >> 22) % 31u == 0u);
+        scm.fail_create_second = ((r >> 27) % 37u == 0u);
+        scm.fail_exec_next = ((r >> 33) % 23u == 0u);
+        scm.fail_cb_next = ((r >> 39) % 41u == 0u);
+
+        switch (act) {
+        case 0u: { /* Open QTEE session & load goodixfp TA (plus hostile path/DMA rejection checks) */
+            if (((r >> 45) & 7u) == 0u) {
+                assert(rw_fp_f2_qtee_sess_load_ta(&sess, "goodixfp", "/data/vendor/goodix/", 0ULL, 0u, 0u) != RW_FP_F2_OK);
+                path_blocked++;
+            } else if (((r >> 45) & 7u) == 1u) {
+                assert(rw_fp_f2_qtee_sess_load_ta(&sess, "goodixfp", RW_GF95_TA_FW_DIR, 0x100000000ULL, 4096u, 0u) != RW_FP_F2_OK);
+                dma_blocked++;
+            } else {
+                if (sess.state == RW_FP_F2_QSESS_CLOSED || sess.state == RW_FP_F2_QSESS_FAULTED) {
+                    (void)rw_fp_f2_qtee_sess_open(&sess);
+                }
+                if (sess.state == RW_FP_F2_QSESS_LOADER_OPEN) {
+                    (void)rw_fp_f2_qtee_sess_load_ta(&sess, RW_GF95_TA_NAME, RW_GF95_TA_FW_DIR, 0x8B000000ULL, 4096u, 0x3001u);
+                }
+            }
+            break;
+        }
+        case 1u: case 2u: { /* HARD SECURITY REDLINE: Apple Pay / SEP / AppStore MUST NEVER invoke QTEE SMC */
+            uint32_t before_exec = scm.exec_cnt;
+            assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPLE_PAY) == RW_BIO_ERR_SEP_REQUIRED);
+            assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_SEP_KEYCHAIN) == RW_BIO_ERR_SEP_REQUIRED);
+            assert(rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_APPSTORE_BUY) == RW_BIO_ERR_SEP_REQUIRED);
+            assert(scm.exec_cnt == before_exec); /* ZERO QTEE traffic for SEP purposes! */
+            sep_blocked += 3u;
+            break;
+        }
+        case 3u: case 4u: case 5u: { /* Start or continue LOCAL_UNLOCK + UFP touch down/hold -> drives QTEE OP_MOD_CMD! */
+            if (hal.locked_out && ((r >> 46) & 3u) == 0u) {
+                rw_bio_hal_clear_lockout_after_passcode(&hal);
+            }
+            if (hal.active_purpose == RW_BIO_PURPOSE_FINGER_DETECT && ((r >> 43) & 1u) == 0u) {
+                rw_bio_hal_cancel(&hal);
+            }
+            if (sess.state != RW_FP_F2_QSESS_TA_LOADED && ((r >> 44) & 1u) == 0u) {
+                if (sess.state == RW_FP_F2_QSESS_CLOSED || sess.state == RW_FP_F2_QSESS_FAULTED) {
+                    (void)rw_fp_f2_qtee_sess_open(&sess);
+                }
+                if (sess.state == RW_FP_F2_QSESS_LOADER_OPEN) {
+                    (void)rw_fp_f2_qtee_sess_load_ta(&sess, RW_GF95_TA_NAME, RW_GF95_TA_FW_DIR, 0x8B000000ULL, 4096u, 0x3001u);
+                }
+            }
+            bctx.next_match = ((r >> 48) & 1u) != 0u;
+            bctx.next_id = 1u + (uint32_t)((r >> 49) % 4u);
+            (void)rw_fp_power_ctrl(&fp_st, &ring, &k_hw_ops, &hw, true, now_ms, now_ms);
+            (void)rw_fp_set_hbm_policy(&fp_st, true, 800u);
+            hw.panel_off = false;
+            if (hal.active_purpose != RW_BIO_PURPOSE_LOCAL_UNLOCK) {
+                (void)rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_LOCAL_UNLOCK);
+            }
+            if (hal.active_purpose == RW_BIO_PURPOSE_LOCAL_UNLOCK) {
+                if (fp_st.finger_state != RW_FP_FINGER_ABSENT) {
+                    (void)rw_fp_on_touch(&fp_st, &ring, &k_hw_ops, &hw, 608u, 2024u, 52u, false, now_ms, now_ms);
+                    while (rw_fp_ring_pop(&ring, &ev)) {
+                        (void)rw_bio_hal_consume_fp_event(&hal, &ev);
+                    }
+                    now_ms += 10ULL;
+                }
+                (void)rw_fp_on_touch(&fp_st, &ring, &k_hw_ops, &hw, 608u, 2024u, 52u, true, now_ms, now_ms);
+                now_ms += 95ULL;
+                (void)rw_fp_poll_tick(&fp_st, &ring, &k_hw_ops, &hw, now_ms, now_ms);
+                while (rw_fp_ring_pop(&ring, &ev)) {
+                    uint32_t pre_match = hal.match_success_count;
+                    uint32_t pre_abort = sess.cb_loop_aborts;
+                    bool pre_lockout = hal.locked_out;
+                    (void)rw_bio_hal_consume_fp_event(&hal, &ev);
+                    if (hal.match_success_count > pre_match) matches++;
+                    if (sess.cb_loop_aborts > pre_abort) dos_aborts++;
+                    if (!pre_lockout && hal.locked_out) lockouts++;
+                }
+                (void)rw_fp_on_touch(&fp_st, &ring, &k_hw_ops, &hw, 608u, 2024u, 52u, false, now_ms + 10ULL, now_ms + 10ULL);
+                while (rw_fp_ring_pop(&ring, &ev)) {
+                    (void)rw_bio_hal_consume_fp_event(&hal, &ev);
+                }
+            }
+            break;
+        }
+        case 6u: { /* Mid-flight gate disarm -> MUST fail-closed on command, then re-arm */
+            rw_fp_f2_qtee_gate_disarm(&gate);
+            uint8_t dummy[16] = {0}, dresp[32];
+            uint32_t drl = 0u;
+            assert(rw_fp_f2_qtee_sess_send_ta_cmd(&sess, dummy, sizeof(dummy), dresp, sizeof(dresp), &drl) == RW_FP_F2_ERR_DISABLED);
+            assert(rw_fp_f2_qtee_gate_apply_caps(&gate, &qcaps, true) == RW_FP_F2_OK);
+            break;
+        }
+        case 7u: { /* HAL cancel -> cleanly tears down active QTEE session */
+            rw_bio_hal_cancel(&hal);
+            break;
+        }
+        case 8u: { /* Explicit QTEE close */
+            (void)rw_fp_f2_qtee_sess_close(&sess);
+            break;
+        }
+        case 9u: { /* Explicit QTEE abort (simulating TA fault / DoS / crash) */
+            rw_fp_f2_qtee_sess_abort(&sess);
+            break;
+        }
+        case 10u: { /* Panel-off + anti-burn-in HBM shutoff */
+            hw.panel_off = true;
+            (void)rw_fp_poll_tick(&fp_st, &ring, &k_hw_ops, &hw, now_ms, now_ms);
+            assert(!fp_st.hbm_active);
+            break;
+        }
+        case 11u: { /* Writer release cleanup */
+            rw_fp_release_writer_cleanup(&fp_st, &ring, &k_hw_ops, &hw, now_ms, now_ms);
+            assert(!fp_st.hbm_active && fp_st.spi_clk_refcnt == 0u);
+            break;
+        }
+        case 12u: { /* FINGER_DETECT non-QTEE path */
+            if (rw_bio_hal_start_operation(&hal, RW_BIO_PURPOSE_FINGER_DETECT) == RW_BIO_OK) {
+                (void)rw_fp_on_touch(&fp_st, &ring, &k_hw_ops, &hw, 608u, 2024u, 48u, true, now_ms, now_ms);
+                while (rw_fp_ring_pop(&ring, &ev)) {
+                    (void)rw_bio_hal_consume_fp_event(&hal, &ev);
+                }
+                (void)rw_fp_on_touch(&fp_st, &ring, &k_hw_ops, &hw, 608u, 2024u, 48u, false, now_ms + 10ULL, now_ms + 10ULL);
+                while (rw_fp_ring_pop(&ring, &ev)) {
+                    (void)rw_bio_hal_consume_fp_event(&hal, &ev);
+                }
+                if (((r >> 47) & 1u) == 0u) {
+                    rw_bio_hal_cancel(&hal);
+                }
+            }
+            break;
+        }
+        default: { /* Power off -> must leave zero HBM & zero SPI clk */
+            (void)rw_fp_power_ctrl(&fp_st, &ring, &k_hw_ops, &hw, false, now_ms, now_ms);
+            assert(!fp_st.hbm_active && fp_st.spi_clk_refcnt == 0u);
+            break;
+        }
+        }
+
+        /* Strict per-step zero-leak, zero-lingering-biometric-RAM & SEP isolation proof */
+        assert(pool.in_use_count <= pool.num_slots);
+        assert(fp_st.spi_tz_exclusive);
+        if (sess.state == RW_FP_F2_QSESS_CLOSED || sess.state == RW_FP_F2_QSESS_FAULTED) {
+            assert(pool.in_use_count == 0u && scm.active_bridges == 0u);
+            assert(sess.shm_created_count == sess.shm_deleted_count);
+            assert(sess.loader_tzhandle == 0u && sess.ta_tzhandle == 0u);
+        } else {
+            assert(pool.in_use_count == 2u && scm.active_bridges == 2u);
+        }
+        if ((step % 500u) == 0u) {
+            for (size_t i = 0; i < sizeof(dma_ram); i++) {
+                assert(dma_ram[i] == 0u); /* zero biometric residue in DMA backing RAM */
+            }
+        }
+    }
+
+    assert(rw_fp_f2_qtee_sess_close(&sess) == RW_FP_F2_OK);
+    assert(pool.in_use_count == 0u && scm.active_bridges == 0u && scm.create_cnt == scm.delete_cnt);
+    rw_fp_f2_dma_pool_teardown(&pool);
+    for (size_t i = 0; i < sizeof(dma_ram); i++) assert(dma_ram[i] == 0u);
+    assert(sep_blocked >= 10000u && bctx.ta_calls >= 1000u && matches >= 300u);
+    assert(dos_aborts >= 20u && path_blocked >= 100u && dma_blocked >= 100u && lockouts >= 5u);
+    printf("WAVE14_HAL_QTEE_50K_FUZZ_PASS: steps=50000 ta_calls=%u matches=%u lockouts=%u dos_aborts=%u sep_blocked=%u path_blocked=%u dma_blocked=%u\n",
+           bctx.ta_calls, matches, lockouts, dos_aborts, sep_blocked, path_blocked, dma_blocked);
+}
+
 int main(void) {
     test_boot_disabled_and_security_guards();
     test_enroll_hat_and_template_lifecycle();
@@ -1074,6 +1350,7 @@ int main(void) {
     test_wave6_delmar_pipeline_and_qtee_abi();
     test_wave7_shm_bridge_and_smcinvoke_builder();
     test_wave10_qtee_session_pool_and_10k_fuzz();
+    test_wave14_bio_hal_qtee_50k_full_fuzz();
     printf("FP_F2_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -1130,7 +1407,7 @@ def check_asan_ubsan() -> dict[str, str]:
         cmd = [
             cc, "-std=c11", "-O2", "-g",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-I", str(FP_H.parent),
             "-I", str(F2_H.parent),
             str(FP_C), str(HAL_C), str(F2_C), str(h), "-o", str(exe),
@@ -1148,6 +1425,8 @@ def check_asan_ubsan() -> dict[str, str]:
                 e2e["qtee_caps"] = line.split("E2E_QTEE_CAPS: ", 1)[1].strip()
             elif line.startswith("E2E_FP_PROBE: "):
                 e2e["fp_probe"] = line.split("E2E_FP_PROBE: ", 1)[1].strip()
+            elif line.startswith("WAVE14_HAL_QTEE_50K_FUZZ_PASS: "):
+                print("  " + line)
     print("  PASS: ASan+UBSan Phase F2 + SHM_BRIDGE/SMCINVOKE + BiometricKit integration 100% passed")
     return e2e
 
@@ -1550,10 +1829,96 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r_mutex.returncode == 2, f"--compare + --com7 must be rejected, got {r_mutex.returncode}"
         _ = xss_name_f
 
+        # Wave 14: Deterministic transient COM7 serial-busy retry backoff test (--com7-retries)
+        busy_cnt_f = td_p / "busy_attempts.txt"
+        mock_busy_hot = td_p / "mock_busy_hot.py"
+        mock_busy_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"CNT = Path({str(busy_cnt_f)!r})\n"
+            "args = sys.argv[1:]\n"
+            "sub = args[2]\n"
+            "rest = args[3:]\n"
+            "if sub == 'run' and rest == ['/redwood/bin/redwood_bio_ctl', 'probe-qtee']:\n"
+            "    n = int(CNT.read_text()) if CNT.exists() else 0\n"
+            "    n += 1\n"
+            "    CNT.write_text(str(n))\n"
+            "    if n <= 2:\n"
+            "        sys.stderr.write('PermissionError: COM7 busy (Access is denied)\\n')\n"
+            "        sys.exit(1)\n"
+            f"    print({mock_qtee!r})\n"
+            "    print('[exit=0]')\n"
+            "elif sub == 'run' and rest == ['/redwood/bin/redwood_bio_ctl', 'fp-f2-status']:\n"
+            "    print('fp_f2_optin: off (boot-default OFF; store=/private/var/hakios/goodix/ isolated; /data/vendor/goodix/ FORBIDDEN)')\n"
+            "    print('ufp_lockout: strikes=0/5 locked=0 verifies=1 hbm_timeouts=0')\n"
+            f"    print({mock_qtee!r})\n"
+            "    print('[exit=0]')\n"
+            "elif sub == 'sysctl' and rest == ['hw.nx789j_gps_probe']:\n"
+            "    payload = (\n"
+            "        'state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro '\n"
+            "        'loc=1(0:33,v2.0) cdfw=1 slim=1 dms_op=0 ro(tx=0x1f,resp=0x1f,ind=0x1f,off=0x0) '\n"
+            "        'supp=16B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x1f '\n"
+            "        'orbits=262144/1024(valid=72h,xtra=0/0) assist(utc=0,pos=0) '\n"
+            "        'eng=off s2=0 rx=12/0 tx=12/0 fix=0/0 ttff=0ms areq=0 xto=0 '\n"
+            "        'pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=1/4,drop=0)'\n"
+            "    ).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(b'status=0: ' + payload + b'\\x00\\n')\n"
+            "elif sub == 'sysctl' and rest == ['hw.nx789j_fp_probe']:\n"
+            f"    sys.stdout.buffer.write(b'status=0: ' + {mock_fp!r}.encode('utf-8') + b'\\x00\\n')\n"
+            "else:\n"
+            "    print('[exit=0]')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # retries=0 fails cleanly on first busy error with RC=2
+        r_no_ret = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--hot-py", str(mock_busy_hot),
+                "--com7-retries", "0", "--com7-retry-delay-ms", "0",
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_no_ret.returncode == 2 and json.loads(r_no_ret.stdout)["verdict"] == "FAIL"
+        # Reset counter: retries=2 recovers on 3rd attempt and reports com7_retries_used == 2
+        busy_cnt_f.unlink()
+        r_ret = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--hot-py", str(mock_busy_hot),
+                "--com7-retries", "2", "--com7-retry-delay-ms", "0",
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ret.returncode == 0, f"--com7-retries recovery failed: {r_ret.stdout}\n{r_ret.stderr}"
+        v_ret = json.loads(r_ret.stdout)
+        assert v_ret["verdict"] == "PASS" and v_ret["com7_retries_used"] == 2
+        # Out-of-range retry/delay CLI arguments MUST fail-closed with RC=2
+        for bad_cli in (
+            ["--com7-retries", "-1", "--offline-fixture", "all"],
+            ["--com7-retries", "6", "--offline-fixture", "all"],
+            ["--com7-retry-delay-ms", "-1", "--offline-fixture", "all"],
+            ["--com7-retry-delay-ms", "10001", "--offline-fixture", "all"],
+        ):
+            r_bad_cli = subprocess.run([sys.executable, str(VERIFY_LIVE_PY)] + bad_cli, capture_output=True, text=True)
+            assert r_bad_cli.returncode == 2, f"Expected RC=2 for {bad_cli}, got {r_bad_cli.returncode}"
+        # Refused write argv with retries=2 MUST still refuse before spawning hot.py
+        before_retry_refuse = len([ln for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        refused_with_retry = False
+        try:
+            vmod._run_readonly_hot_argv(
+                mock_hot, "COM7", ("run", "/redwood/bin/redwood_bio_ctl", "enroll-face"), 5, retries=2, retry_delay_ms=0
+            )
+        except RuntimeError:
+            refused_with_retry = True
+        assert refused_with_retry
+        after_retry_refuse = len([ln for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        assert after_retry_refuse == before_retry_refuse, "refused write argv retried or spawned hot.py!"
+
     print(
         f"  PASS: verify_bio_gnss_live.py (single {verdict['checks_passed']} + series {vs['checks_passed']} + "
         f"serial {v_ser['checks_passed']} + diff {v_diff['checks_passed']} checks, 7+8+6+6 negative guards CAUGHT, "
-        f"12/12 write-cmd refusals, mock --com7-series 3x5 PASS, --compare RC=0/RC=2 & XSS escaped, C->Py E2E PASS)"
+        f"12+10+4 write/port refusals, mock --com7-series 3x5 + --com7-retries=2 PASS, --compare RC=0/RC=2 & XSS escaped, C->Py E2E PASS)"
     )
 
 
