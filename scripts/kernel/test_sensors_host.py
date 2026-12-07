@@ -2130,10 +2130,61 @@ int main(void) {
     BCHECK(strcmp(rw_sensors_orient_label(4u), "land_right") == 0);
     BCHECK(strcmp(rw_sensors_orient_label(0u), "unknown") == 0);
 
-    printf("PASS test_sensors_bridge_host (ABI + scoping + 23G90 HID usage mapping)\n");
+    /* Wave 11 P0 regression: exact 23G90 0x1000c67c4 proximityDetectionMode -> DetectionMode table */
+    {
+        static const uint32_t kExpDMode[15] = {
+            0u, /* 0: off */
+            1u, /* 1: passive */
+            4u, /* 2: monitoring */
+            2u, /* 3: active (call ear-blanking) */
+            0u, /* 4: off */
+            0u, /* 5: off */
+            2u, /* 6: active */
+            0u, /* 7: off */
+            0u, /* 8: off */
+            0u, /* 9: off */
+            0u, /* 10: off */
+            0u, /* 11: off */
+            4u, /* 12: monitoring */
+            5u, /* 13: passivePocket */
+            0u, /* 14+: out-of-range -> off */
+        };
+        for (uint32_t m = 0u; m < 15u; m++) {
+            BCHECK(rw_sensors_bks_prox_mode_to_detection_mode(m, false) == kExpDMode[m]);
+            BCHECK(rw_sensors_bks_prox_mode_to_detection_mode(m, true) == RW_PROX_DMODE_POCKET);
+        }
+        /* Idle / passive / monitoring / passivePocket MUST stay 0 refs (zero dark standby power!) */
+        BCHECK(rw_sensors_prox_mode_to_want(RW_PROX_DMODE_OFF) == RW_PROX_WANT_NONE);
+        BCHECK(rw_sensors_prox_mode_to_want(RW_PROX_DMODE_PASSIVE) == RW_PROX_WANT_NONE);
+        BCHECK(rw_sensors_prox_mode_to_want(RW_PROX_DMODE_MONITORING) == RW_PROX_WANT_NONE);
+        BCHECK(rw_sensors_prox_mode_to_want(RW_PROX_DMODE_PASSIVE_POCKET) == RW_PROX_WANT_NONE);
+        BCHECK(rw_sensors_prox_mode_to_want(99u) == RW_PROX_WANT_NONE);
+        /* Active call ear-blanking (2) -> wake_dark=1; pocket (3) -> bright-only wake_dark=0 */
+        BCHECK(rw_sensors_prox_mode_to_want(RW_PROX_DMODE_ACTIVE) == RW_PROX_WANT_ACTIVE_DARK);
+        BCHECK(rw_sensors_prox_mode_to_want(RW_PROX_DMODE_POCKET) == RW_PROX_WANT_BRIGHT);
+        BCHECK(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_NONE) == 0u);
+        BCHECK(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_BRIGHT) == 0u);
+        BCHECK(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_ACTIVE_DARK) == 1u);
+        /* Slot gating obeys DetectionMode + reporting_enabled + power_enabled */
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  true,  true, RW_PROX_DMODE_OFF) == 0u);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  true,  true, RW_PROX_DMODE_PASSIVE) == 0u);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  true,  true, RW_PROX_DMODE_MONITORING) == 0u);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  true,  true, RW_PROX_DMODE_PASSIVE_POCKET) == 0u);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  true,  true, RW_PROX_DMODE_POCKET) == RW_PROX_WANT_BRIGHT);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  true,  true, RW_PROX_DMODE_ACTIVE) == RW_PROX_WANT_ACTIVE_DARK);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, false, true,  true, RW_PROX_DMODE_ACTIVE) == 0u);
+        BCHECK(rw_sensors_slot_desired_hz(0u, 1u, 2u, true,  false, true, RW_PROX_DMODE_ACTIVE) == 0u);
+    }
+
+    printf("PASS test_sensors_bridge_host (ABI + scoping + 23G90 HID usage & prox DetectionMode mapping)\n");
     return 0;
 }
 """
+    # Static regression assertions for 23G90 sub_10006b864 Placement=1 + NeedsHostState=false
+    assert '"Placement"' in bridge_c, "Missing Placement property in build_sensors_bridge_t114.py (causes 23G90 backboardd SIGABRT x3)"
+    assert "rw_cf_int(1)" in bridge_c, "Placement must be CFNumber(1) (top placement) for 23G90 sub_10006b864"
+    assert '"NeedsHostState"' in bridge_c and "kCFBooleanFalse" in bridge_c, "Missing NeedsHostState=kCFBooleanFalse for BKHIDUIDiscreteProximityServiceWrapper"
+    assert '"DetectionMode"' in bridge_c, "Missing DetectionMode handler for BKHIDUIDiscreteProximityServiceWrapper"
     use_wsl = platform.system() == "Windows" and shutil.which("clang") is None and shutil.which("gcc") is None
     if use_wsl:
         wsl_inc = win_to_wsl(SENSORS_DIR)
@@ -2154,23 +2205,36 @@ int main(void) {
         )
         proc = subprocess.run(["wsl", "-e", "bash", "-c", tmp_sh], input=bridge_harness, text=True, capture_output=True, check=False)
     else:
-        cc = shutil.which("clang") or shutil.which("gcc")
-        assert cc is not None
+        ccs = []
+        for cand in ("clang-18", "clang", "gcc"):
+            p = shutil.which(cand)
+            if p and str(Path(p).resolve()) not in {str(Path(x).resolve()) for x in ccs}:
+                ccs.append(p)
+        assert ccs, "No host C compiler (clang/gcc) found"
+        out_txt = ""
         with tempfile.TemporaryDirectory(prefix="nx789j_sensors_bridge_test_") as td:
             tdp = Path(td)
             (tdp / "bridge_src.c").write_text(bridge_c, encoding="utf-8", newline="\n")
             (tdp / "test_bridge.c").write_text(bridge_harness, encoding="utf-8", newline="\n")
-            out_bin = tdp / "test_bridge"
-            cproc = subprocess.run(
-                [cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                 "-fsanitize=address,undefined", f"-I{tdp}", f"-I{SENSORS_DIR}",
-                 str(tdp / "test_bridge.c"), "-o", str(out_bin), "-lm"],
-                text=True, capture_output=True, check=False,
-            )
-            if cproc.returncode != 0:
-                sys.stderr.write(cproc.stdout + cproc.stderr)
-                raise SystemExit(cproc.returncode)
-            proc = subprocess.run([str(out_bin)], text=True, capture_output=True, check=False)
+            for idx, cc in enumerate(ccs):
+                out_bin = tdp / f"test_bridge_{idx}"
+                cproc = subprocess.run(
+                    [cc, "-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                     "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                     f"-I{tdp}", f"-I{SENSORS_DIR}",
+                     str(tdp / "test_bridge.c"), "-o", str(out_bin), "-lm"],
+                    text=True, capture_output=True, check=False,
+                )
+                if cproc.returncode != 0:
+                    sys.stderr.write(cproc.stdout + cproc.stderr)
+                    raise SystemExit(cproc.returncode)
+                proc = subprocess.run([str(out_bin)], text=True, capture_output=True, check=False)
+                if proc.returncode != 0:
+                    sys.stderr.write(proc.stdout + proc.stderr)
+                    raise SystemExit(proc.returncode)
+                out_txt = proc.stdout.strip()
+        print(f"{out_txt} [compilers={'+'.join(Path(c).name for c in ccs)}]")
+        return
 
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout + proc.stderr)

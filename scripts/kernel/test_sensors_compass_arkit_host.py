@@ -170,7 +170,13 @@ def gate1_static_and_lf() -> None:
         "Redwood compass",
         "Redwood fusion",
         "Redwood proximity",
+        "Placement",
+        "NeedsHostState",
+        "DetectionMode",
         "ProximityDetectionMode",
+        "rw_sensors_bks_prox_mode_to_detection_mode",
+        "rw_sensors_prox_mode_to_want",
+        "rw_sensors_prox_ctl_wake_dark",
         "RW_HID_PAGE_APPLE_SENSOR",
         "RW_HID_USAGE_FUSION",
         "0xFF0C",
@@ -720,17 +726,33 @@ int main(void) {
             assert(rw_sensors_imu_backoff_step(NULL, false, false) == RW_IMU_POLL_ACTIVE_US);
             assert(rw_sensors_imu_poll_sleep_us(UINT32_MAX) == RW_IMU_POLL_IDLE_DEEP_US);
         }
-        /* Wave 9: Proximity HID mask, unified slot desired_hz (power/reporting/prox) & eternal re-arm cadence */
+        /* Wave 9 + Wave 11: Proximity HID mask, exact 23G90 DetectionMode mapping, unified slot desired_hz & re-arm */
         {
             assert(rw_sensors_prox_to_hid_mask(true) == RW_HID_PROX_MASK_RECEIVER);
             assert(rw_sensors_prox_to_hid_mask(false) == 0u);
             assert(rw_sensors_slot_desired_hz(20000u, 10u, 100u, true,  true,  false, 0u) == 50u);
             assert(rw_sensors_slot_desired_hz(20000u, 10u, 100u, false, true,  false, 0u) == 0u);
             assert(rw_sensors_slot_desired_hz(20000u, 10u, 100u, true,  false, false, 0u) == 0u);
-            assert(rw_sensors_slot_desired_hz(0u,     1u,  1u,   true,  true,  true,  0u) == 0u);
-            assert(rw_sensors_slot_desired_hz(0u,     1u,  1u,   true,  true,  true,  1u) == 1u);
-            assert(rw_sensors_slot_desired_hz(0u,     1u,  1u,   true,  false, true,  1u) == 0u);
-            assert(rw_sensors_slot_desired_hz(100000u,1u,  1u,   true,  true,  true,  0u) == 1u);
+            /* 23G90 0x1000c67c4 table: off(0)/passive(1)/monitoring(4)/passivePocket(5) -> 0 refs (zero dark power!) */
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(0u, false) == RW_PROX_DMODE_OFF);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(1u, false) == RW_PROX_DMODE_PASSIVE);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(2u, false) == RW_PROX_DMODE_MONITORING);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(3u, false) == RW_PROX_DMODE_ACTIVE);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(6u, false) == RW_PROX_DMODE_ACTIVE);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(12u, false) == RW_PROX_DMODE_MONITORING);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(13u, false) == RW_PROX_DMODE_PASSIVE_POCKET);
+            assert(rw_sensors_bks_prox_mode_to_detection_mode(0u, true) == RW_PROX_DMODE_POCKET);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  true,  true,  RW_PROX_DMODE_OFF) == 0u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  true,  true,  RW_PROX_DMODE_PASSIVE) == 0u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  true,  true,  RW_PROX_DMODE_MONITORING) == 0u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  true,  true,  RW_PROX_DMODE_PASSIVE_POCKET) == 0u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  true,  true,  RW_PROX_DMODE_POCKET) == RW_PROX_WANT_BRIGHT);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  true,  true,  RW_PROX_DMODE_ACTIVE) == RW_PROX_WANT_ACTIVE_DARK);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  2u,   true,  false, true,  RW_PROX_DMODE_ACTIVE) == 0u);
+            assert(rw_sensors_slot_desired_hz(100000u,1u,  2u,   true,  true,  true,  RW_PROX_DMODE_OFF) == RW_PROX_WANT_BRIGHT);
+            assert(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_NONE) == 0u);
+            assert(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_BRIGHT) == 0u);
+            assert(rw_sensors_prox_ctl_wake_dark(RW_PROX_WANT_ACTIVE_DARK) == 1u);
 
             /* Verify re-arm fires at 8, 25, then every 16 polls forever (no saturation lockup after 4 min!) */
             uint32_t rem = 0u, fires = 0u;

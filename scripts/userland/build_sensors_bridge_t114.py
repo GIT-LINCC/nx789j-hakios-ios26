@@ -464,15 +464,69 @@ rw_sensors_imu_backoff_step(uint32_t *empty_streak, bool got_samples, bool cond_
 }
 
 /*
- * Wave 9: Proximity HID detection mask + unified vhid slot rate/power/mode helper +
- * post-watchdog / post-dark-resume keepalive re-arm cadence (shared with host tests).
+ * Wave 9 + Wave 11 (P0 live crash hotfix): Proximity HID detection mask, exact 23G90
+ * BKHIDUIDiscreteProximityServiceWrapper::applyUIMode: (0x100051094, table @ 0x1000c67c4,
+ * names @ 0x100104fe0) DetectionMode classification, unified vhid slot rate/power/mode helper,
+ * and post-watchdog / post-dark-resume keepalive re-arm cadence (shared with host tests).
+ *
+ * Exact 23G90 backboardd DetectionMode values:
+ *   0 = "off"           (idle / screen off)                      -> RW_PROX_WANT_NONE (0 refs)
+ *   1 = "passive"       (BKSHID mode 1: standby passive)         -> RW_PROX_WANT_NONE (preserve dark sub=0x0)
+ *   2 = "active"        (BKSHID mode 3/6: call ear-blanking)     -> RW_PROX_WANT_ACTIVE_DARK (wake_dark=1)
+ *   3 = "pocket"        (estimatedProximityMode / wake-unocclude)-> RW_PROX_WANT_BRIGHT (wake_dark=0)
+ *   4 = "monitoring"    (BKSHID mode 2/12: passive monitoring)   -> RW_PROX_WANT_NONE (preserve dark sub=0x0)
+ *   5 = "passivePocket" (BKSHID mode 13: passive lockscreen)     -> RW_PROX_WANT_NONE (preserve dark sub=0x0)
  */
 #define RW_HID_PROX_MASK_RECEIVER       0x0040u /* kIOHIDProximityDetectionReceiver (1 << 6) */
+
+#define RW_PROX_DMODE_OFF               0u
+#define RW_PROX_DMODE_PASSIVE           1u
+#define RW_PROX_DMODE_ACTIVE            2u
+#define RW_PROX_DMODE_POCKET            3u
+#define RW_PROX_DMODE_MONITORING        4u
+#define RW_PROX_DMODE_PASSIVE_POCKET    5u
+
+#define RW_PROX_WANT_NONE               0u
+#define RW_PROX_WANT_BRIGHT             1u      /* bright-only ON_CHANGE prox (wake_dark=0) */
+#define RW_PROX_WANT_ACTIVE_DARK        2u      /* active call ear-blanking prox (wake_dark=1) */
 
 static inline uint32_t
 rw_sensors_prox_to_hid_mask(bool near)
 {
 	return near ? RW_HID_PROX_MASK_RECEIVER : 0u;
+}
+
+static inline uint32_t
+rw_sensors_bks_prox_mode_to_detection_mode(uint32_t bks_mode, bool estimated_prox)
+{
+	static const uint8_t kTable[13] = {
+		1u, 4u, 2u, 0u, 0u, 2u, 0u, 0u, 0u, 0u, 0u, 4u, 5u
+	};
+	if (estimated_prox) {
+		return RW_PROX_DMODE_POCKET;
+	}
+	if (bks_mode >= 1u && bks_mode <= 13u) {
+		return (uint32_t)kTable[bks_mode - 1u];
+	}
+	return RW_PROX_DMODE_OFF;
+}
+
+static inline uint32_t
+rw_sensors_prox_mode_to_want(uint32_t det_mode)
+{
+	if (det_mode == RW_PROX_DMODE_ACTIVE) {
+		return RW_PROX_WANT_ACTIVE_DARK;
+	}
+	if (det_mode == RW_PROX_DMODE_POCKET) {
+		return RW_PROX_WANT_BRIGHT;
+	}
+	return RW_PROX_WANT_NONE;
+}
+
+static inline uint32_t
+rw_sensors_prox_ctl_wake_dark(uint32_t want_prox)
+{
+	return (want_prox == RW_PROX_WANT_ACTIVE_DARK) ? 1u : 0u;
 }
 
 static inline bool
@@ -506,7 +560,11 @@ rw_sensors_slot_desired_hz(uint32_t report_interval_us, uint32_t min_hz, uint32_
 		return 0u;
 	}
 	if (is_prox) {
-		return (prox_mode != 0u || report_interval_us != 0u) ? 1u : 0u;
+		uint32_t want = rw_sensors_prox_mode_to_want(prox_mode);
+		if (want != RW_PROX_WANT_NONE) {
+			return want;
+		}
+		return (report_interval_us != 0u) ? RW_PROX_WANT_BRIGHT : RW_PROX_WANT_NONE;
 	}
 	return rw_sensors_interval_us_to_hz(report_interval_us, min_hz, max_hz);
 }
@@ -830,9 +888,10 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 			} else if (strcmp(kbuf, "SensorPropertyPowerState") == 0) {
 				ctx->power_enabled = (num != 0);
 				upd = true;
-			} else if (strcmp(kbuf, "ProximityDetectionMode") == 0 ||
-			           strcmp(kbuf, "DetectionMode") == 0) {
-				ctx->prox_mode = (num != 0) ? 1u : 0u;
+			} else if (strcmp(kbuf, "DetectionMode") == 0 ||
+			           strcmp(kbuf, "ProximityDetectionMode") == 0 ||
+			           strcmp(kbuf, "ProxDetectionMode") == 0) {
+				ctx->prox_mode = (num <= 0 || num > 255) ? 0u : (uint32_t)num;
 				upd = true;
 			}
 			if (upd) {
@@ -971,6 +1030,24 @@ rw_build_vhid_props(int page, int usage, const char *product)
 		rw_dict_set_k(props, "DeviceUsagePairs", pairs);
 		CFRelease(pairs);
 	}
+	if (page == RW_HID_PAGE_APPLE_VENDOR && usage == RW_HID_USAGE_PROXIMITY) {
+		/*
+		 * 23G90 backboardd +[BKHIDUISensorConfiguratorFactory _proximityServiceWrapper]
+		 * (0x10006b790 / sub_10006b864) matches {0xFF00, 0x0008} and REQUIRES
+		 * "Placement" == 1 (top placement); omitting it returns nil into Apple's bs_map:
+		 * (0x100019c98 -> [NSNull null]) -> SIGABRT x3 in applyUIMode:.
+		 * "NeedsHostState" == false selects BKHIDUIDiscreteProximityServiceWrapper.
+		 */
+		CFNumberRef one_num = rw_cf_int(1);
+		if (one_num == NULL) {
+			CFRelease(props);
+			props = NULL;
+		} else {
+			rw_dict_set_k(props, "Placement", one_num);
+			CFRelease(one_num);
+			rw_dict_set_k(props, "NeedsHostState", kCFBooleanFalse);
+		}
+	}
 	CFRelease(pair);
 	CFRelease(page_num);
 	CFRelease(usage_num);
@@ -1070,7 +1147,7 @@ rw_create_sensor_vhid_services(const struct rw_hid_api *api)
 			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_GYRO,      RW_VHID_SLOT_GYRO,   RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood gyro" },
 			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_COMPASS,   RW_VHID_SLOT_MAG,    RW_IMU_MAG_HZ_MIN,  RW_IMU_MAG_HZ_MAX,  "Redwood compass" },
 			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_FUSION,    RW_VHID_SLOT_FUSION, RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood fusion" },
-			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_PROXIMITY, RW_VHID_SLOT_PROX,   1u,                 1u,                 "Redwood proximity" },
+			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_PROXIMITY, RW_VHID_SLOT_PROX,   1u,                 2u,                 "Redwood proximity" },
 		};
 		for (unsigned i = 0u; i < 4u; i++) {
 			(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[extra[i].slot],
@@ -1094,7 +1171,7 @@ rw_imu_pump_thread(void *arg)
 	uint64_t since_seq[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
 	uint64_t last_ts[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
 	uint32_t slot_empty[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
-	bool active_prox = false;
+	uint32_t active_prox = RW_PROX_WANT_NONE;
 	uint32_t prox_keep = 0u;
 	uint32_t empty_streak = 0u;
 	uint32_t burst_catchup = 0u;
@@ -1137,7 +1214,7 @@ rw_imu_pump_thread(void *arg)
 					busy = true;
 				}
 			}
-			if (active_prox) {
+			if (active_prox != RW_PROX_WANT_NONE) {
 				busy = true;
 			}
 			if (busy) {
@@ -1196,26 +1273,52 @@ rw_imu_pump_thread(void *arg)
 			}
 		}
 
-		/* On-demand call ear-blanking proximity control (strictly 0 idle refs when inactive) */
+		/*
+		 * On-demand proximity control (strictly 0 idle refs on off/passive/monitoring/passivePocket):
+		 *   RW_PROX_WANT_ACTIVE_DARK (2): DetectionMode==2 ("active", call ear-blanking) -> wake_dark=1
+		 *   RW_PROX_WANT_BRIGHT      (1): DetectionMode==3 ("pocket", wake-unocclude)    -> wake_dark=0
+		 *   RW_PROX_WANT_NONE        (0): all standby/idle modes                         -> release ref
+		 */
 		{
-			bool want_prox = (want_hz[RW_VHID_SLOT_PROX] != 0u);
+			uint32_t want_prox = want_hz[RW_VHID_SLOT_PROX];
 			if (want_prox != active_prox) {
-				struct rw_imu_ctl pctl = {
-					.enable = want_prox ? 1u : 0u,
-					.rate_hz = want_prox ? 1u : 0u, /* wake_dark=1 for call ear-away wake */
-				};
-				if (ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl) == 0 || !want_prox) {
-					active_prox = want_prox;
+				if (want_prox == RW_PROX_WANT_NONE) {
+					struct rw_imu_ctl pctl = { .enable = 0u, .rate_hz = 0u };
+					(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl);
+					say("[redwood26-sensors] prox mode=%u->0\n", active_prox);
+					active_prox = RW_PROX_WANT_NONE;
 					prox_keep = 0u;
 				} else {
-					ctl_failed = true;
+					bool dropped_dark = (active_prox == RW_PROX_WANT_ACTIVE_DARK &&
+					    want_prox == RW_PROX_WANT_BRIGHT);
+					if (dropped_dark) {
+						struct rw_imu_ctl rctl = { .enable = 0u, .rate_hz = 0u };
+						(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &rctl);
+					}
+					struct rw_imu_ctl pctl = {
+						.enable = (active_prox == RW_PROX_WANT_NONE || dropped_dark) ? 1u : 2u,
+						.rate_hz = rw_sensors_prox_ctl_wake_dark(want_prox),
+					};
+					if (ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl) == 0) {
+						say("[redwood26-sensors] prox mode=%u->%u\n", active_prox, want_prox);
+						active_prox = want_prox;
+						prox_keep = 0u;
+					} else {
+						if (dropped_dark) {
+							active_prox = RW_PROX_WANT_NONE;
+						}
+						ctl_failed = true;
+					}
 				}
-			} else if (active_prox && ++prox_keep >= 8u) {
-				struct rw_imu_ctl pctl = { .enable = 2u, .rate_hz = 1u };
+			} else if (active_prox != RW_PROX_WANT_NONE && ++prox_keep >= 8u) {
+				struct rw_imu_ctl pctl = {
+					.enable = 2u,
+					.rate_hz = rw_sensors_prox_ctl_wake_dark(active_prox),
+				};
 				(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl);
 				prox_keep = 0u;
 			}
-			if (active_prox) {
+			if (active_prox != RW_PROX_WANT_NONE) {
 				any_active = true;
 			}
 		}
@@ -1973,6 +2076,9 @@ def main() -> int:
         "Redwood compass",
         "Redwood fusion",
         "Redwood proximity",
+        "Placement",
+        "NeedsHostState",
+        "DetectionMode",
         "ProximityDetectionMode",
         "ReportInterval",
         "com.apple.backboardd.rawOrientation",
