@@ -489,7 +489,7 @@ test_pxfer_intrinsics_remapper(void)
 }
 
 static void
-test_wave12_25k_hfr_hdr_intrinsics_fuzz(void)
+test_wave13_50k_hfr_hdr_intrinsics_fuzz(void)
 {
 	const uint32_t pfs[6] = {
 		0x34323066u, 0x34323076u, 0x78343230u,
@@ -505,7 +505,7 @@ test_wave12_25k_hfr_hdr_intrinsics_fuzz(void)
 	uint32_t remap_ok = 0u, remap_rej = 0u;
 	uint8_t src_b[48], dst_b[48];
 
-	for (uint32_t step = 0; step < 25000u; step++) {
+	for (uint32_t step = 0; step < 50000u; step++) {
 		rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
 		uint32_t a = (uint32_t)rng;
 		uint32_t b = (uint32_t)(rng >> 32);
@@ -576,8 +576,8 @@ test_wave12_25k_hfr_hdr_intrinsics_fuzz(void)
 			remap_rej++;
 		}
 	}
-	assert(remap_ok > 10000u && remap_rej > 2000u);
-	printf("[C-PASS] Test 2.4 (Wave 12): 25,000-step strict UBSan HFR/HDR pacing + 48B intrinsics Fuzz (remap_ok=%u rej=%u)\n",
+	assert(remap_ok > 20000u && remap_rej > 4000u);
+	printf("[C-PASS] Test 2.4 (Wave 13): 50,000-step strict UBSan HFR/HDR pacing + 48B intrinsics Fuzz (remap_ok=%u rej=%u)\n",
 	    remap_ok, remap_rej);
 }
 
@@ -587,16 +587,138 @@ main(void)
 	test_color_tag_and_profile_matrix();
 	test_pacing_simulations();
 	test_pxfer_intrinsics_remapper();
-	test_wave12_25k_hfr_hdr_intrinsics_fuzz();
+	test_wave13_50k_hfr_hdr_intrinsics_fuzz();
 	printf("V58_W8_HDR_SLOMO_ASAN_ALL_PASS\n");
+	return 0;
+}
+"""
+
+TSAN_HARNESS_C_TEMPLATE = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+__STREAM_W8_CORE__
+
+__PXFER_W8_CORE__
+
+struct w13_tsan_ctx {
+	pthread_mutex_t mon_lock;
+	struct cam_hfr_hdr_pacing_monitor mon;
+	uint64_t pts;
+	uint64_t seq;
+};
+
+struct w13_tsan_arg {
+	struct w13_tsan_ctx *ctx;
+	uint32_t tid;
+	uint32_t iters;
+	uint32_t done;
+};
+
+static void *
+w13_tsan_worker(void *vp)
+{
+	struct w13_tsan_arg *a = (struct w13_tsan_arg *)vp;
+	uint64_t rng = 0x5813a5a599887766ull ^ ((uint64_t)(a->tid + 1u) * 0x9e3779b97f4a7c15ull);
+	uint8_t src[48], dst[48];
+	memset(src, 0, sizeof(src));
+	float fx0 = 1386.42f, fy0 = 1386.42f, ox0 = 960.0f, oy0 = 720.0f, m22 = 1.0f;
+	memcpy(src + 0, &fx0, 4);
+	memcpy(src + 20, &fy0, 4);
+	memcpy(src + 32, &ox0, 4);
+	memcpy(src + 36, &oy0, 4);
+	memcpy(src + 40, &m22, 4);
+
+	for (uint32_t i = 0; i < a->iters; i++) {
+		rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+		if (a->tid == 0u) {
+			/* Writer thread: advance streaming pacing monitor under mutex */
+			pthread_mutex_lock(&a->ctx->mon_lock);
+			if ((i % 250u) == 0u) {
+				cam_pacing_mon_init(&a->ctx->mon, 3840u, 2160u, 60u, CAM_COLOR_TAG_BT2020_HLG);
+				a->ctx->pts = 1000000000ull;
+				a->ctx->seq = 1ull;
+			}
+			a->ctx->pts += 16666667ull + (uint64_t)(rng & 0xffffu);
+			a->ctx->seq += 1ull;
+			cam_pacing_mon_step(&a->ctx->mon, a->ctx->seq, a->ctx->pts, 16666667ull,
+			    3840u, 2160u, 60u, CAM_COLOR_TAG_BT2020_HLG, false, 0ull, true);
+			pthread_mutex_unlock(&a->ctx->mon_lock);
+		} else if (a->tid == 1u) {
+			/* Reader thread: concurrent snapshot readback of pacing stats */
+			char line[280];
+			pthread_mutex_lock(&a->ctx->mon_lock);
+			double eff = cam_pacing_mon_eff_fps(&a->ctx->mon);
+			int n = cam_pacing_mon_format(&a->ctx->mon, line, sizeof(line));
+			pthread_mutex_unlock(&a->ctx->mon_lock);
+			assert(isfinite(eff) && eff >= 0.0);
+			assert(n > 20 && line[sizeof(line) - 1u] == '\0');
+		} else {
+			/* Parallel stateless intrinsics remap + HDR color-tag classification */
+			const int rots[4] = { 0, 90, 180, 270 };
+			int rot = rots[(rng >> 4) & 3u];
+			bool swap = (rot == 90 || rot == 270);
+			uint32_t dw = swap ? 1440u : 1920u;
+			uint32_t dh = swap ? 1920u : 1440u;
+			assert(rw_pxfer_remap_intrinsics_48b(src, 0u, 0u, 1920u, 1440u,
+			    dw, dh, rot, (rng & 1u) != 0u, (rng & 2u) != 0u, dst));
+			enum cam_color_tag_mode ct = cam_select_color_tag_mode(0x78343230u, 2, true);
+			assert(ct == CAM_COLOR_TAG_BT2020_HLG);
+			assert(cam_classify_stream_profile(3840u, 2160u, 60u, ct) == CAM_PROF_4K60_HLG);
+			assert(cam_pacing_report_cadence(60u) == 300u);
+		}
+		a->done++;
+	}
+	return NULL;
+}
+
+int
+main(void)
+{
+	struct w13_tsan_ctx ctx;
+	pthread_mutex_init(&ctx.mon_lock, NULL);
+	cam_pacing_mon_init(&ctx.mon, 3840u, 2160u, 60u, CAM_COLOR_TAG_BT2020_HLG);
+	ctx.pts = 1000000000ull;
+	ctx.seq = 1ull;
+	pthread_t th[4];
+	struct w13_tsan_arg args[4];
+	for (uint32_t t = 0; t < 4u; t++) {
+		args[t].ctx = &ctx;
+		args[t].tid = t;
+		args[t].iters = 12500u;
+		args[t].done = 0u;
+		assert(pthread_create(&th[t], NULL, w13_tsan_worker, &args[t]) == 0);
+	}
+	uint32_t tot = 0u;
+	for (uint32_t t = 0; t < 4u; t++) {
+		assert(pthread_join(th[t], NULL) == 0);
+		tot += args[t].done;
+	}
+	pthread_mutex_destroy(&ctx.mon_lock);
+	assert(tot == 50000u);
+	printf("W13_HDR_TSAN_4T_50K_PASS ops=%u\n", tot);
 	return 0;
 }
 """
 
 
 def run_host_asan_and_e2e_gates() -> dict[str, str]:
-    cc = _pick_tool(["/usr/bin/clang", shutil.which("clang") or "", shutil.which("gcc") or ""])
-    assert cc is not None, "No host C compiler found"
+    clang = _pick_tool(["/usr/bin/clang-18", "/usr/bin/clang", shutil.which("clang") or ""])
+    gcc = _pick_tool(["/usr/bin/gcc", shutil.which("gcc") or ""])
+    assert clang is not None or gcc is not None, "No host C compiler found"
+    compilers: list[tuple[str, str]] = []
+    if clang:
+        compilers.append(("clang", clang))
+    if gcc:
+        compilers.append(("gcc", gcc))
 
     stm_block = _extract_block(
         STREAM_INC.read_text(encoding="utf-8"),
@@ -613,37 +735,72 @@ def run_host_asan_and_e2e_gates() -> dict[str, str]:
         .replace("__STREAM_W8_CORE__", stm_block)
         .replace("__PXFER_W8_CORE__", pxfer_block)
     )
+    tsan_src_txt = (
+        TSAN_HARNESS_C_TEMPLATE
+        .replace("__STREAM_W8_CORE__", stm_block)
+        .replace("__PXFER_W8_CORE__", pxfer_block)
+    )
 
-    with tempfile.TemporaryDirectory(prefix="v58_w8_host_") as td:
+    first_stdout = ""
+    with tempfile.TemporaryDirectory(prefix="v58_w13_host_") as td:
         tdp = Path(td)
         hc = tdp / "w8_harness.c"
-        hbin = tdp / "w8_harness"
         hc.write_text(harness_src, encoding="utf-8")
-        subprocess.run(
-            [
-                cc, "-std=c11", "-O2",
-                "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                "-fno-omit-frame-pointer",
-                str(hc), "-lm", "-o", str(hbin),
-            ],
-            check=True,
-        )
         run_env = os.environ.copy()
         run_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
         run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        res = subprocess.run([str(hbin)], env=run_env, capture_output=True, text=True)
-        if res.stdout:
-            print(res.stdout.strip())
-        if res.stderr:
-            print(res.stderr.strip(), file=sys.stderr)
-        if res.returncode != 0:
-            raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
-        assert "V58_W8_HDR_SLOMO_ASAN_ALL_PASS" in res.stdout
+
+        for cname, cbin in compilers:
+            hbin = tdp / f"w8_harness_{cname}"
+            subprocess.run(
+                [
+                    cbin, "-std=c11", "-O2",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    "-fno-omit-frame-pointer",
+                    str(hc), "-lm", "-o", str(hbin),
+                ],
+                check=True,
+            )
+            res = subprocess.run([str(hbin)], env=run_env, capture_output=True, text=True)
+            if cname == compilers[0][0] and res.stdout:
+                print(res.stdout.strip())
+                first_stdout = res.stdout
+            if res.stderr:
+                print(res.stderr.strip(), file=sys.stderr)
+            if res.returncode != 0:
+                raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+            assert "V58_W8_HDR_SLOMO_ASAN_ALL_PASS" in res.stdout
+
+        # 4-thread ThreadSanitizer zero-data-race stress (50,000 concurrent ops)
+        if clang:
+            tc = tdp / "w13_hdr_tsan.c"
+            tbin = tdp / "w13_hdr_tsan"
+            tc.write_text(tsan_src_txt, encoding="utf-8")
+            subprocess.run(
+                [
+                    clang, "-std=c11", "-O2", "-g",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=thread", "-pthread",
+                    str(tc), "-lm", "-o", str(tbin),
+                ],
+                check=True,
+            )
+            tsan_env = os.environ.copy()
+            tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+            tres = subprocess.run([str(tbin)], env=tsan_env, capture_output=True, text=True)
+            if tres.returncode != 0:
+                if tres.stdout:
+                    print(tres.stdout, file=sys.stderr)
+                if tres.stderr:
+                    print(tres.stderr, file=sys.stderr)
+                raise subprocess.CalledProcessError(tres.returncode, tres.args, tres.stdout, tres.stderr)
+            assert "W13_HDR_TSAN_4T_50K_PASS" in tres.stdout
+            print(f"[C-PASS] Wave 13 Dual-Compiler ({'+'.join(c for c, _ in compilers)}) + 4T TSan ({tres.stdout.strip()})")
 
     # Gate 2B: Real C->Python E2E verification on emitted E2E_SIM[...] lines + Magnifier + 6 negative tamper guards
     e2e_lines: dict[str, str] = {}
-    for line in res.stdout.splitlines():
+    for line in first_stdout.splitlines():
         m = re.match(r"^E2E_SIM\[([a-z0-9-]+)\]\s+(.+)$", line.strip())
         if m:
             e2e_lines[m.group(1)] = m.group(2)
@@ -706,7 +863,7 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     htxt = re.sub(r"-\s*\r?\n\s*", "-", hp.stdout + "\n" + hp.stderr)
     for tok in (
         "--offline-fixture", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all",
-        "--compare", "--trend", "--trend-csv", "--verify-bundle", "--export-bundle", "--require-pass",
+        "--compare", "--trend", "--trend-dir", "--trend-csv", "--csv-out", "--verify-bundle", "--export-bundle", "--require-pass",
         "--com7", "--com7-series", "--com7-retries", "--com7-retry-delay-ms",
         "--interval-ms", "--hot-py", "--timeout", "--serial-log",
     ):
@@ -1121,9 +1278,63 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
         )
         assert p_t1.returncode == 2
 
+        # Wave 13: --trend-dir natural wave order across mixed raw JSONs + signed bundle dir + --csv-out
+        tdir = tdp / "mixed_waves"
+        tdir.mkdir()
+        (tdir / "v58-wave10.json").write_text(w10_json, encoding="utf-8")
+        (tdir / "v58-wave6.json").write_text(w6_json, encoding="utf-8")
+        (tdir / "noise.json").write_text('{"schema":"other.v1"}\n', encoding="utf-8")
+        b_w8 = tdir / "bundle_w8"
+        subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", "arkit-measure",
+             "--export-bundle", str(b_w8), "--wave-name", "v58-wave8", "--json"],
+            input=f"volatile_stamp={w10_stamp}\n{e2e_lines['arkit-measure']}\n",
+            capture_output=True, text=True, check=True,
+        )
+        tdir_csv = tdp / "tdir_ledger.csv"
+        tdir_bundle = tdp / "tdir_bundle"
+        p_td = subprocess.run(
+            [
+                sys.executable, str(vscript),
+                "--trend-dir", str(tdir),
+                "--csv-out", str(tdir_csv),
+                "--export-bundle", str(tdir_bundle),
+                "--wave-name", "v58-w13-tdir",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        tdd = json.loads(p_td.stdout)
+        assert [w["wave"] for w in tdd["waves"]] == ["v58-wave6", "v58-wave8", "v58-wave10"]
+        assert tdd["verdict"] == "PASS" and tdd["trend_status"] == "IMPROVED"
+        assert b"\r" not in tdir_csv.read_bytes() and len(tdir_csv.read_text(encoding="utf-8").splitlines()) == 4
+        assert json.loads(subprocess.run(
+            [sys.executable, str(vscript), "--verify-bundle", str(tdir_bundle), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        ).stdout)["verdict"] == "PASS"
+
+        # Labeled mixed --trend LABEL=bundle_dir LABEL=raw_json
+        p_lbl = subprocess.run(
+            [sys.executable, str(vscript), "--trend", f"w8_live={b_w8}", f"w10_hlg={f10}", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        lbld = json.loads(p_lbl.stdout)
+        assert [w["wave"] for w in lbld["waves"]] == ["w8_live", "w10_hlg"] and lbld["overall_pass"] is True
+
+        # Missing / <2 waves --trend-dir -> fail-closed rc=2
+        empty_d = tdp / "empty_waves"
+        empty_d.mkdir()
+        (empty_d / "only_one.json").write_text(w8_json, encoding="utf-8")
+        for bad_d in (tdp / "no_such_dir", empty_d):
+            pb = subprocess.run(
+                [sys.executable, str(vscript), "--trend-dir", str(bad_d), "--json"],
+                capture_output=True, text=True,
+            )
+            assert pb.returncode == 2
+
     print(
-        f"[PASS] Gate 2C: Wave 12 verify_cam_video_arkit_live.py 6-mode offline ({total_asserts} asserts, {total_negs}/{total_negs} neg CAUGHT), "
-        f"--compare/--trend/--trend-csv rc=0/2, 7-check signed bundles & tamper traps, --com7-retries, 6/6 C->Py E2E, zero-CDN SVG & XSS PASS"
+        f"[PASS] Gate 2C: Wave 13 verify_cam_video_arkit_live.py 6-mode offline ({total_asserts} asserts, {total_negs}/{total_negs} neg CAUGHT), "
+        f"--compare/--trend/--trend-dir/--csv-out rc=0/2, 7-check signed bundles & tamper traps, --com7-retries, 6/6 C->Py E2E, zero-CDN SVG & XSS PASS"
     )
 
 

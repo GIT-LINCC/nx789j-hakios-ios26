@@ -10,7 +10,7 @@ Auto-discovered by scripts/cam_eval/fleet_dashboard.py for:
   - --offline-fixture bundle-all (nx789j.cam_video_arkit.bundle_verify.v1)
   - --offline-fixture trend-all  (nx789j.cam_video_arkit.trend.v1)
   - --compare BASE_JSON CAND_JSON [--json] (exit 0 clean/improved, exit 2 on regression)
-  - --trend WAVE1.json WAVE2.json [...] [--trend-csv PATH] [--json] (exit 0 stable/improved, exit 2 regressed)
+  - --trend [LABEL=]WAVE_JSON_OR_BUNDLE [...] / --trend-dir DIR [--trend-csv/--csv-out PATH] [--json]
   - --com7 PORT [--com7-retries 0..3] [--com7-series N --interval-ms MS] [--hot-py PATH] [--timeout SEC] --json
   - --export-bundle DIR [--wave-name NAME] / --verify-bundle DIR [--require-pass] --json
   - --serial-log FILE [--json]
@@ -2080,6 +2080,105 @@ def _resign_bundle_for_test(bundle_dir: pathlib.Path) -> None:
     (bundle_dir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
 
 
+def _natural_wave_sort_key(label: str) -> Tuple[Any, ...]:
+    """Natural sort key so v58-wave6 < v58-wave8 < v58-wave10 < v58-wave12."""
+    parts = re.split(r"(\d+)", str(label).lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
+def _parse_trend_labeled_path(spec: str) -> Tuple[Optional[str], pathlib.Path]:
+    """Parse `[LABEL=]PATH_OR_BUNDLE` safely (does not split Windows drive letters)."""
+    if "=" in spec:
+        lhs, rhs = spec.split("=", 1)
+        if lhs and rhs and "/" not in lhs and "\\" not in lhs and ":" not in lhs:
+            return lhs.strip(), pathlib.Path(rhs.strip())
+    return None, pathlib.Path(spec)
+
+
+def _load_trend_input_path(path: pathlib.Path, explicit_label: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+    """Load one raw verdict/series/serial JSON or signed bundle directory for --trend / --trend-dir."""
+    allowed = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    if path.is_dir():
+        vp = path / "cam_video_arkit_verdict.json"
+        if not vp.is_file():
+            raise RuntimeError(f"Signed bundle dir missing cam_video_arkit_verdict.json: {path}")
+        obj = json.loads(vp.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict) or str(obj.get("schema") or "") not in allowed:
+            raise RuntimeError(f"Unsupported schema in bundle {path}: {obj.get('schema') if isinstance(obj, dict) else type(obj)}")
+        lbl = explicit_label
+        if not lbl:
+            mp = path / "bundle_manifest.json"
+            if mp.is_file():
+                try:
+                    man = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(man, dict) and man.get("wave_name"):
+                        lbl = str(man["wave_name"])
+                except Exception:
+                    pass
+        return lbl or str(obj.get("wave_name") or path.name), obj
+    if not path.is_file():
+        raise RuntimeError(f"--trend input path not found: {path}")
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict) or str(obj.get("schema") or "") not in allowed:
+        raise RuntimeError(f"Unsupported schema in {path}: {obj.get('schema') if isinstance(obj, dict) else type(obj)}")
+    return explicit_label or str(obj.get("wave_name") or path.stem), obj
+
+
+def discover_trend_dir_inputs(root_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively auto-discover raw verdict JSONs and signed bundle dirs in natural wave order."""
+    root_dir = pathlib.Path(root_dir)
+    if not root_dir.is_dir():
+        raise RuntimeError(f"--trend-dir not found or not a directory: {root_dir}")
+    allowed = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    bundle_dirs: set = set()
+    discovered: List[Tuple[str, str, Dict[str, Any]]] = []
+
+    # 1. Signed bundle directories (manifest + cam_video_arkit_verdict.json)
+    for mp in sorted(root_dir.rglob("bundle_manifest.json")):
+        if not mp.is_file() or mp.is_symlink():
+            continue
+        bdir = mp.parent
+        vp = bdir / "cam_video_arkit_verdict.json"
+        if not vp.is_file() or vp.is_symlink():
+            continue
+        try:
+            obj = json.loads(vp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or str(obj.get("schema") or "") not in allowed:
+            continue
+        bundle_dirs.add(bdir.resolve())
+        lbl = None
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            if isinstance(man, dict) and man.get("wave_name"):
+                lbl = str(man["wave_name"])
+        except Exception:
+            pass
+        wave_lbl = lbl or str(obj.get("wave_name") or bdir.name)
+        discovered.append((wave_lbl, bdir.relative_to(root_dir).as_posix(), obj))
+
+    # 2. Standalone raw verdict JSON files (skip anything inside an already-discovered bundle dir)
+    for fp in sorted(root_dir.rglob("*.json")):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        if fp.name == "bundle_manifest.json" or fp.parent.resolve() in bundle_dirs:
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or str(obj.get("schema") or "") not in allowed:
+            continue
+        wave_lbl = str(obj.get("wave_name") or fp.stem)
+        discovered.append((wave_lbl, fp.relative_to(root_dir).as_posix(), obj))
+
+    discovered.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
+    if len(discovered) < 2:
+        raise RuntimeError(f"--trend-dir requires at least 2 valid verdict JSONs/bundles, found {len(discovered)} in {root_dir}")
+    return [(lbl, obj) for lbl, _rel, obj in discovered]
+
+
 def run_offline_trend_all() -> Dict[str, Any]:
     """Deterministic multi-wave progression & regression trend CI suite (`--offline-fixture trend-all`)."""
     snaps = _offline_positive_snapshots()
@@ -2088,15 +2187,16 @@ def run_offline_trend_all() -> Dict[str, Any]:
         + "\n-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
         profile="arkit-measure",
     )
+    # #1196 sanitized v58-wave8 live silicon Measure / ARKit 60fps baseline (0 -11872, 0 Code=102, 0 crashes)
     w8_arkit = verify_snapshot(snaps["arkit-measure"], profile="arkit-measure")
     w10_hlg = verify_snapshot(snaps["4k60-hlg"], profile="4k60-hlg")
     w12_slomo240 = verify_snapshot(snaps["slomo-240"], profile="slomo-240")
 
     prog = compute_trend([
-        ("v58-w6-live-overcost", w6_overcost),
-        ("v58-w8-arkit-fixed", w8_arkit),
-        ("v58-w10-4k60-hlg", w10_hlg),
-        ("v58-w12-slomo240", w12_slomo240),
+        ("v58-wave6-live-overcost", w6_overcost),
+        ("v58-wave8-live-measure", w8_arkit),
+        ("v58-wave10-4k60-hlg", w10_hlg),
+        ("v58-wave12-slomo240", w12_slomo240),
     ])
 
     checks: List[Dict[str, Any]] = list(prog["checks"])
@@ -2109,6 +2209,21 @@ def run_offline_trend_all() -> Dict[str, Any]:
     checks.append({"name": "trend_csv_rfc4180_pure_lf", "ok": csv_ok, "detail": f"rows={len(csv_lines) - 1}"})
     if not csv_ok:
         failures.append("trend_csv_rfc4180_pure_lf")
+
+    # Verify --trend-dir natural wave ordering across mixed raw JSON + signed bundle dirs
+    with tempfile.TemporaryDirectory(prefix="cam_vid_tdir_ci_") as td_dir:
+        tdr = pathlib.Path(td_dir)
+        (tdr / "v58-wave10.json").write_text(json.dumps(w10_hlg, indent=2) + "\n", encoding="utf-8")
+        (tdr / "v58-wave6.json").write_text(json.dumps(w6_overcost, indent=2) + "\n", encoding="utf-8")
+        export_bundle(w8_arkit, tdr / "b_w8", wave_name="v58-wave8")
+        (tdr / "unrelated.json").write_text('{"schema":"other.v1"}\n', encoding="utf-8")
+        tdir_items = discover_trend_dir_inputs(tdr)
+        tdir_labels = [lbl for lbl, _ in tdir_items]
+        tdir_tr = compute_trend(tdir_items)
+        tdir_ok = (tdir_labels == ["v58-wave6", "v58-wave8", "v58-wave10"] and tdir_tr["overall_pass"] is True and tdir_tr["trend_status"] == "IMPROVED")
+        checks.append({"name": "trend_dir_natural_order_mixed_bundles", "ok": tdir_ok, "detail": f"order={tdir_labels} status={tdir_tr['trend_status']}"})
+        if not tdir_ok:
+            failures.append(f"trend_dir_natural_order_mixed_bundles:{tdir_labels}")
 
     # 5 independent negative trend regression / safety guards
     bad_overcost = verify_snapshot(
@@ -2350,10 +2465,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--trend",
         nargs="+",
-        metavar="WAVE_JSON",
-        help="Multi-wave readonly trend progression & regression gate (2+ JSONs, exit 2 on regression)",
+        metavar="[LABEL=]WAVE_JSON_OR_BUNDLE",
+        help="Multi-wave readonly trend gate (2+ JSONs or signed bundle dirs, exit 2 on regression)",
     )
-    ap.add_argument("--trend-csv", metavar="PATH", help="Write RFC-4180 pure-LF CSV table for --trend / trend-all")
+    ap.add_argument(
+        "--trend-dir",
+        metavar="DIR",
+        help="Auto-discover >=2 raw verdict JSONs or signed bundle dirs in natural wave order",
+    )
+    ap.add_argument("--trend-csv", "--csv-out", dest="trend_csv", metavar="PATH", help="Write RFC-4180 pure-LF CSV ledger for --trend / --trend-dir / trend-all")
     ap.add_argument("--verify-bundle", metavar="DIR", help="Readonly 7-check anti-tamper audit of a signed bundle (exit 2 on fail)")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require archived verdict PASS")
     ap.add_argument("--export-bundle", metavar="DIR", help="Export self-contained pure-LF signed bundle with SHA256SUMS.txt")
@@ -2408,18 +2528,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.offline_fixture == "trend-all":
             strict_rc2_mode = True
             payload = run_offline_trend_all()
-        elif args.trend:
+        elif args.trend or args.trend_dir:
             strict_rc2_mode = True
-            if len(args.trend) < 2:
-                raise RuntimeError(f"--trend requires at least 2 wave JSON files, got {len(args.trend)}")
             wave_items: List[Tuple[str, Dict[str, Any]]] = []
-            for pstr in args.trend:
-                fp = pathlib.Path(pstr)
-                obj = json.loads(fp.read_text(encoding="utf-8"))
-                if not isinstance(obj, dict):
-                    raise RuntimeError(f"--trend input is not a JSON object: {fp}")
-                label = str(obj.get("wave_name") or fp.stem)
-                wave_items.append((label, obj))
+            if args.trend_dir:
+                wave_items.extend(discover_trend_dir_inputs(pathlib.Path(args.trend_dir)))
+            if args.trend:
+                for pstr in args.trend:
+                    explicit_lbl, fp = _parse_trend_labeled_path(pstr)
+                    wave_items.append(_load_trend_input_path(fp, explicit_label=explicit_lbl))
+            if len(wave_items) < 2:
+                raise RuntimeError(f"--trend/--trend-dir requires at least 2 wave inputs, got {len(wave_items)}")
             payload = compute_trend(wave_items)
         elif args.compare:
             strict_rc2_mode = True

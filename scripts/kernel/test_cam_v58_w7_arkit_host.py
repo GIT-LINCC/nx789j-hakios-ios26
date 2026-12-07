@@ -820,10 +820,10 @@ int main(void) {{
     assert(!rw_arm64_decode_adrp_page((uintptr_t)(UINT64_MAX - 0x100ull), 0x90000088u, 8u, &wrap_p));
     assert(!rw_arm64_decode_adrp_page((uintptr_t)0x0ull, 0x90ffffe8u, 8u, &wrap_p));
 
-    /* 6. Wave 12: 25,000-step strict -fno-sanitize-recover=undefined ARM64 decoder & ISP cost Fuzz */
+    /* 6. Wave 12/13: 50,000-step strict -fno-sanitize-recover=undefined ARM64 decoder & ISP cost Fuzz */
     uint64_t rng = 0x5812a1c7d9e3f011ull;
     uint32_t dec_b_ok = 0u, dec_adrp_ok = 0u, cost_inf = 0u, cost_fin = 0u;
-    for (uint32_t step = 0; step < 25000u; step++) {{
+    for (uint32_t step = 0; step < 50000u; step++) {{
         rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
         uint32_t w0 = (uint32_t)rng;
         uint32_t w1 = (uint32_t)(rng >> 32);
@@ -875,38 +875,191 @@ int main(void) {{
         (void)pw;
         if (isinf(hc)) cost_inf++; else if (isfinite(hc)) {{ assert(hc >= 0.0f); cost_fin++; }}
     }}
-    assert(dec_b_ok > 3000u && dec_adrp_ok > 3000u && cost_inf > 1000u && cost_fin > 10000u);
+    assert(dec_b_ok > 6000u && dec_adrp_ok > 6000u && cost_inf > 2000u && cost_fin > 20000u);
 
-    printf("W10_OVERCOST_HOST_PASS c1440_tot=%.5f fuzz25k_b=%u fuzz25k_adrp=%u fin=%u inf=%u\\n",
+    printf("W10_OVERCOST_HOST_PASS c1440_tot=%.5f fuzz50k_b=%u fuzz50k_adrp=%u fin=%u inf=%u\\n",
         c1440_tot, dec_b_ok, dec_adrp_ok, cost_fin, cost_inf);
     return 0;
 }}
 """
-    with tempfile.TemporaryDirectory(prefix="v58_w10_overcost_") as td:
+    tsan_harness = f"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+{core_c}
+
+struct mc_cfg_obj {{
+    _Atomic int refcnt;
+    uint32_t generation;
+    uint32_t ports_mask;
+}};
+
+struct mc_device_mock {{
+    pthread_mutex_t lock;
+    struct mc_cfg_obj *cfg;
+    _Atomic uint64_t live_objs;
+}};
+
+static void mc_release(struct mc_device_mock *d, struct mc_cfg_obj *o) {{
+    if (o && atomic_fetch_sub_explicit(&o->refcnt, 1, memory_order_acq_rel) == 1) {{
+        free(o);
+        atomic_fetch_sub_explicit(&d->live_objs, 1, memory_order_relaxed);
+    }}
+}}
+
+struct tsan_worker_arg {{
+    struct mc_device_mock *dev;
+    uint32_t tid;
+    uint32_t iters;
+    uint32_t ok_ops;
+}};
+
+static void *tsan_worker(void *vp) {{
+    struct tsan_worker_arg *a = (struct tsan_worker_arg *)vp;
+    static const uint32_t fcp_id[8] = {{
+        0x901f3c48u, 0xf940bd08u, 0xb100051fu, 0x54000081u,
+        0x901f3c48u, 0xb9417100u, 0xd65f03c0u, 0xd503237fu,
+    }};
+    uint64_t rng = 0x5813f00d11223344ull ^ ((uint64_t)(a->tid + 1u) * 0x9e3779b97f4a7c15ull);
+    uint32_t ok = 0u;
+    for (uint32_t i = 0; i < a->iters; i++) {{
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        uintptr_t p = 0, id = 0;
+        assert(rw_arm64_decode_fcp_id_addr(0x1ae96c2c4ull, fcp_id, 8u, &p, &id));
+        assert(p == 0x1ed0f4000ull && id == 0x1ed0f4170ull);
+        float c = rw_isp_hw_chars_compute_hardware_cost(&RW_V53_ISP_HW_CHARS, 2016u, 1512u, 1u, 60u) * 60.0f;
+        assert(isfinite(c) && c > 0.05f && c < 0.15f);
+        if ((a->tid & 1u) == 0u) {{
+            /* Writer thread: mirrors camera_device.c MultiCamConfiguration mutex swap */
+            struct mc_cfg_obj *neo = (struct mc_cfg_obj *)malloc(sizeof(*neo));
+            assert(neo != NULL);
+            atomic_init(&neo->refcnt, 1);
+            neo->generation = i + 1u;
+            neo->ports_mask = (uint32_t)(rng & 0xfu);
+            atomic_fetch_add_explicit(&a->dev->live_objs, 1, memory_order_relaxed);
+            pthread_mutex_lock(&a->dev->lock);
+            struct mc_cfg_obj *old = a->dev->cfg;
+            a->dev->cfg = neo;
+            pthread_mutex_unlock(&a->dev->lock);
+            mc_release(a->dev, old);
+        }} else {{
+            /* Reader thread: retain under mutex, inspect outside lock, release */
+            pthread_mutex_lock(&a->dev->lock);
+            struct mc_cfg_obj *cur = a->dev->cfg;
+            if (cur) {{
+                atomic_fetch_add_explicit(&cur->refcnt, 1, memory_order_relaxed);
+            }}
+            pthread_mutex_unlock(&a->dev->lock);
+            if (cur) {{
+                assert(cur->generation > 0u && (cur->ports_mask & ~0xfu) == 0u);
+                mc_release(a->dev, cur);
+            }}
+        }}
+        ok++;
+    }}
+    a->ok_ops = ok;
+    return NULL;
+}}
+
+int main(void) {{
+    struct mc_device_mock dev;
+    pthread_mutex_init(&dev.lock, NULL);
+    dev.cfg = NULL;
+    atomic_init(&dev.live_objs, 0);
+    pthread_t th[4];
+    struct tsan_worker_arg args[4];
+    for (uint32_t t = 0; t < 4u; t++) {{
+        args[t].dev = &dev;
+        args[t].tid = t;
+        args[t].iters = 12500u;
+        args[t].ok_ops = 0u;
+        assert(pthread_create(&th[t], NULL, tsan_worker, &args[t]) == 0);
+    }}
+    uint32_t total = 0u;
+    for (uint32_t t = 0; t < 4u; t++) {{
+        assert(pthread_join(th[t], NULL) == 0);
+        total += args[t].ok_ops;
+    }}
+    pthread_mutex_lock(&dev.lock);
+    struct mc_cfg_obj *last = dev.cfg;
+    dev.cfg = NULL;
+    pthread_mutex_unlock(&dev.lock);
+    mc_release(&dev, last);
+    pthread_mutex_destroy(&dev.lock);
+    assert(total == 50000u && atomic_load(&dev.live_objs) == 0);
+    printf("W13_ARKIT_TSAN_4T_50K_PASS ops=%u live_objs=0\\n", total);
+    return 0;
+}}
+"""
+    compilers = [("clang", clang)]
+    gcc = _pick_tool(["/usr/bin/gcc", shutil.which("gcc") or ""])
+    if gcc:
+        compilers.append(("gcc", gcc))
+
+    with tempfile.TemporaryDirectory(prefix="v58_w13_overcost_") as td:
         src_p = Path(td) / "test_w10_overcost.c"
-        bin_p = Path(td) / "test_w10_overcost"
         src_p.write_text(harness, encoding="utf-8")
-        subprocess.run(
-            [
-                clang, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-                "-fno-omit-frame-pointer",
-                str(src_p), "-lm", "-o", str(bin_p),
-            ],
-            check=True,
-        )
         run_env = os.environ.copy()
         run_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
         run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        out = subprocess.run([str(bin_p)], env=run_env, capture_output=True, text=True)
-        if out.returncode != 0:
-            if out.stdout:
-                print(out.stdout, file=sys.stderr)
-            if out.stderr:
-                print(out.stderr, file=sys.stderr)
-            raise subprocess.CalledProcessError(out.returncode, out.args, out.stdout, out.stderr)
-        assert "W10_OVERCOST_HOST_PASS" in out.stdout, f"Unexpected W10 harness output: {out.stdout}"
-        print(f"[PASS] Gate 4 (Wave 10/12): Strict -fno-sanitize-recover=undefined ASan+UBSan 23G90 opcode decoder + 25k Fuzz ({out.stdout.strip()})")
+
+        summary_parts = []
+        for cname, cbin in compilers:
+            bin_p = Path(td) / f"test_w10_overcost_{cname}"
+            subprocess.run(
+                [
+                    cbin, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                    "-fno-omit-frame-pointer",
+                    str(src_p), "-lm", "-o", str(bin_p),
+                ],
+                check=True,
+            )
+            out = subprocess.run([str(bin_p)], env=run_env, capture_output=True, text=True)
+            if out.returncode != 0:
+                if out.stdout:
+                    print(out.stdout, file=sys.stderr)
+                if out.stderr:
+                    print(out.stderr, file=sys.stderr)
+                raise subprocess.CalledProcessError(out.returncode, out.args, out.stdout, out.stderr)
+            assert "W10_OVERCOST_HOST_PASS" in out.stdout, f"Unexpected {cname} output: {out.stdout}"
+            summary_parts.append(f"{cname}={out.stdout.strip()}")
+
+        # 4-thread ThreadSanitizer zero-data-race stress (50,000 concurrent ops)
+        tsan_src = Path(td) / "test_w13_tsan.c"
+        tsan_bin = Path(td) / "test_w13_tsan"
+        tsan_src.write_text(tsan_harness, encoding="utf-8")
+        subprocess.run(
+            [
+                clang, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread", "-pthread",
+                str(tsan_src), "-lm", "-o", str(tsan_bin),
+            ],
+            check=True,
+        )
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        tout = subprocess.run([str(tsan_bin)], env=tsan_env, capture_output=True, text=True)
+        if tout.returncode != 0:
+            if tout.stdout:
+                print(tout.stdout, file=sys.stderr)
+            if tout.stderr:
+                print(tout.stderr, file=sys.stderr)
+            raise subprocess.CalledProcessError(tout.returncode, tout.args, tout.stdout, tout.stderr)
+        assert "W13_ARKIT_TSAN_4T_50K_PASS" in tout.stdout, f"Unexpected TSan output: {tout.stdout}"
+        print(
+            f"[PASS] Gate 4 (Wave 10/13): Dual-compiler ({'+'.join(c for c, _ in compilers)}) strict UBSan 50k Fuzz + "
+            f"4T TSan ({tout.stdout.strip()}) | {summary_parts[0]}"
+        )
 
 
 def main() -> int:
