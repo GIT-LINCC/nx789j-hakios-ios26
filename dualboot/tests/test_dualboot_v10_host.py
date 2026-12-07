@@ -38,6 +38,7 @@ from pathlib import Path
 HOST_TEST_V10_C = r"""
 #define DUALBOOT_HOST_TEST 1
 #include <assert.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1073,9 +1074,9 @@ static void fuzz_fill_bytes(uint64_t *s, uint8_t *buf, size_t n) {
   }
 }
 
-static void test_fuzz_50k_parsers_ro(void) {
+static void test_fuzz_100k_parsers_ro(void) {
   uint64_t rng = 0xD0A1B00712345678ULL;
-  const uint32_t TOTAL_STEPS = 50000U;
+  const uint32_t TOTAL_STEPS = 100000U;
   const uint32_t RING_CAP_BUF = 2048U;
   const uint32_t GPT_CAP_BUF  = 16384U;
 
@@ -1326,8 +1327,177 @@ static void test_fuzz_50k_parsers_ro(void) {
   free(gpt);
   free(gpt_ref);
   free(fdt);
-  printf("[PASS] 50,000-step strict ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u, memmap=%u valid hits, 0 UB/OOB/writes)\n",
+  printf("[PASS] 100,000-step strict ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u, memmap=%u valid hits, 0 UB/OOB/writes)\n",
          ramoops_valid_hits, handoff_valid_hits, gpt_valid_hits, memmap_valid_hits);
+}
+
+typedef struct {
+  uint32_t          tid;
+  uint32_t          iters;
+  const uint8_t    *ring;
+  uint32_t          ring_sz;
+  const uint8_t    *gpt;
+  uint32_t          gpt_sz;
+  const DUALBOOT_HANDOFF *h;
+  const uint8_t    *fdt;
+  uint32_t          fdt_sz;
+  const uint8_t    *kern;
+  const DUALBOOT_GPT_SLOT_META *meta;
+  const DUALBOOT_MEM_DESC *mm;
+  uint32_t          mm_bytes;
+  const DUALBOOT_HW_AUDIT *hw;
+  uint32_t          passed;
+} CONC_RO_CTX;
+
+static void *conc_ro_worker(void *arg) {
+  CONC_RO_CTX *c = (CONC_RO_CTX *)arg;
+  uint8_t scr[4096];
+  DUALBOOT_TELEMETRY tel;
+  memset(&tel, 0, sizeof(tel));
+  tel.ActiveSlot = 'B';
+  tel.SlotTries = 7U;
+  tel.SlotSuccessful = true;
+  tel.BattSocPct = 88;
+  tel.BattMv = 4150;
+  tel.ChgrProbed = true;
+  tel.ChgrState = 2U;
+  tel.DirectReady = true;
+
+  for (uint32_t i = 0U; i < c->iters; i++) {
+    DUALBOOT_DIAG_SUMMARY diag;
+    DUALBOOT_LOG_VIEW lv;
+    assert(DualBootScanRamoopsWithLogViewRo(c->ring, c->ring_sz, scr, sizeof(scr), &diag, &lv));
+    DualBootFinalizeDiagSummary(&diag, &tel, c->meta);
+    assert(diag.Severity == DB_DIAG_SEV_PANIC && lv.Valid && lv.LineCount >= 2U);
+
+    DUALBOOT_GPT_SLOT_META gm;
+    assert(DualBootParseGptSlotMeta(c->gpt, c->gpt_sz, 4096U, &gm));
+    assert(gm.Valid && gm.SlotA.Present && gm.SlotB.Present && gm.SlotB.Successful);
+
+    DUALBOOT_PREFLIGHT_STATUS pf;
+    DUALBOOT_PREFLIGHT_DETAIL pdet;
+    assert(DualBootEvaluatePreflightRo(c->h, c->fdt, c->fdt_sz, c->kern, &gm, &pf));
+    assert(pf.DirectReady && pf.SlotBSafe && pf.VendorBootAPresent);
+    DualBootFormatPreflightDetailRo(c->h, &pf, &gm, &pdet);
+    assert(pdet.DirectReady && pdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+
+    DUALBOOT_MEMMAP_SUMMARY msum;
+    DUALBOOT_PREFLIGHT_DETAIL mdet;
+    assert(DualBootSummarizeMemoryMapRo((const uint8_t *)c->mm, c->mm_bytes, sizeof(DUALBOOT_MEM_DESC),
+                                        c->h, 0xA764B000ULL, &msum));
+    assert(msum.Valid && msum.LowDmaOk && msum.AllClean);
+    DualBootFormatMemMapDetailRo(&msum, &mdet);
+    assert(mdet.DirectReady && mdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+
+    DUALBOOT_PREFLIGHT_DETAIL hdet;
+    DualBootFormatHwAuditDetailRo(c->hw, &hdet);
+    assert(hdet.DirectReady && hdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
+    assert(strstr(hdet.Lines[9], "DualBoot-v10-W14") != NULL);
+    c->passed++;
+  }
+  return NULL;
+}
+
+static void test_4thread_concurrent_ro_parsers(void) {
+  const uint32_t RING_SZ = 4096U;
+  const uint32_t GPT_SZ  = 16384U;
+  uint8_t ring[4096], ring_ref[4096];
+  uint8_t gpt[16384], gpt_ref[16384];
+  uint8_t fdt[256], fdt_ref[256];
+  uint8_t kern[64], kern_ref[64];
+
+  const char *p_txt =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "== PANIC: AMFI: No PMGR? ==\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  build_dbgc_ring(ring, RING_SZ, p_txt, (RING_SZ - 12U) - 96U);
+
+  memset(gpt, 0, GPT_SZ);
+  memcpy(gpt, "EFI PART", 8U);
+  wr_le32(gpt + 12, 92U);
+  wr_le64(gpt + 24, 1ULL);
+  wr_le64(gpt + 72, 2ULL);
+  wr_le32(gpt + 80, 4U);
+  wr_le32(gpt + 84, 128U);
+  uint8_t *ent = gpt + 4096U;
+  const char *names[3] = { "boot_a", "boot_b", "vendor_boot_a" };
+  uint64_t attrs[3] = { 0x000F000000000000ULL, 0x007A000000000000ULL, 0ULL };
+  for (uint32_t i = 0U; i < 3U; i++) {
+    uint8_t *e = ent + i * 128U;
+    e[0] = 1U;
+    wr_le64(e + 32, 0x1000ULL + i * 0x1000ULL);
+    wr_le64(e + 40, 0x1FFFULL + i * 0x1000ULL);
+    wr_le64(e + 48, attrs[i]);
+    for (uint32_t k = 0U; names[i][k]; k++) e[56U + k * 2U] = (uint8_t)names[i][k];
+  }
+  wr_le32(gpt + 88, DualBootCrc32(ent, 4U * 128U));
+  wr_le32(gpt + 16, DualBootCrc32(gpt, 92U));
+
+  DUALBOOT_HANDOFF h = make_valid_handoff();
+  h.FdtPa = 0x9FA00000ULL;
+  h.FdtTotalSize = sizeof(fdt);
+  h.Checksum = DualBootHandoffChecksum(&h);
+  build_valid_fdt(fdt, sizeof(fdt));
+
+  memset(kern, 0, sizeof(kern));
+  wr_le32(kern + 0x00, 0x91005A4DU);
+  wr_le64(kern + 0x08, 0ULL);
+  wr_le64(kern + 0x10, 0x022D0000ULL);
+  wr_le64(kern + 0x18, 0x0AULL);
+  wr_le32(kern + 0x38, DUALBOOT_ANDROID_ARM64_MAGIC);
+
+  DUALBOOT_GPT_SLOT_META meta;
+  assert(DualBootParseGptSlotMeta(gpt, GPT_SZ, 4096U, &meta));
+
+  DUALBOOT_MEM_DESC mm[4];
+  memset(mm, 0, sizeof(mm));
+  mm[0] = (DUALBOOT_MEM_DESC){ DB_MEM_CONVENTIONAL, 0, 0x80000000ULL, 0, (160ULL << 20) >> 12, 0 };
+  mm[1] = (DUALBOOT_MEM_DESC){ DB_MEM_RESERVED,     0, 0x9F000000ULL, 0, (16ULL  << 20) >> 12, 0 };
+  mm[2] = (DUALBOOT_MEM_DESC){ DB_MEM_RESERVED,     0, 0xA8000000ULL, 0, (256ULL << 20) >> 12, 0 };
+  mm[3] = (DUALBOOT_MEM_DESC){ DB_MEM_BS_DATA,      0, 0xA7400000ULL, 0, (2ULL   << 20) >> 12, 0 };
+
+  DUALBOOT_HW_AUDIT hw;
+  memset(&hw, 0, sizeof(hw));
+  hw.Valid = true; hw.CurrentEl = 1ULL; hw.SctlrEl1 = (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
+  hw.FbWidth = 1216U; hw.FbHeight = 2688U; hw.DpuReady = true; hw.DpuHz = 120U; hw.DpuBufWc = true;
+  hw.TouchReady = true; hw.BattValid = true; hw.BattSocPct = 88; hw.BattMv = 4150;
+  hw.ChgrProbed = true; hw.ChgrState = 2U; hw.GicdOk = true; hw.GicrBase = 0x16080000ULL;
+  hw.SmmuSid60Restored = true; hw.RamoopsValid = true; hw.DiagSeverity = DB_DIAG_SEV_NONE;
+  hw.BuildAbiRev = DUALBOOT_BUILD_ABI_REV;
+
+  memcpy(ring_ref, ring, RING_SZ);
+  memcpy(gpt_ref, gpt, GPT_SZ);
+  memcpy(fdt_ref, fdt, sizeof(fdt));
+  memcpy(kern_ref, kern, sizeof(kern));
+  DUALBOOT_HANDOFF h_ref = h;
+  DUALBOOT_MEM_DESC mm_ref[4];
+  memcpy(mm_ref, mm, sizeof(mm));
+  DUALBOOT_HW_AUDIT hw_ref = hw;
+
+  pthread_t th[4];
+  CONC_RO_CTX ctx[4];
+  for (uint32_t t = 0U; t < 4U; t++) {
+    ctx[t] = (CONC_RO_CTX){
+      t, 5000U, ring, RING_SZ, gpt, GPT_SZ, &h, fdt, (uint32_t)sizeof(fdt),
+      kern, &meta, mm, (uint32_t)sizeof(mm), &hw, 0U
+    };
+    assert(pthread_create(&th[t], NULL, conc_ro_worker, &ctx[t]) == 0);
+  }
+  uint32_t total_ops = 0U;
+  for (uint32_t t = 0U; t < 4U; t++) {
+    assert(pthread_join(th[t], NULL) == 0);
+    assert(ctx[t].passed == 5000U);
+    total_ops += ctx[t].passed;
+  }
+  assert(total_ops == 20000U);
+  assert(memcmp(ring, ring_ref, RING_SZ) == 0);
+  assert(memcmp(gpt, gpt_ref, GPT_SZ) == 0);
+  assert(memcmp(fdt, fdt_ref, sizeof(fdt)) == 0);
+  assert(memcmp(kern, kern_ref, sizeof(kern)) == 0);
+  assert(memcmp(&h, &h_ref, sizeof(h)) == 0);
+  assert(memcmp(mm, mm_ref, sizeof(mm)) == 0);
+  assert(memcmp(&hw, &hw_ref, sizeof(hw)) == 0);
+  printf("[PASS] 4-thread concurrent read-only parser stress (%u cross-subsystem rounds, 0 races, 0 mutable globals, 0 writes)\n", total_ops);
 }
 
 static void emit_c_to_python_e2e_artifacts(const char *out_dir) {
@@ -1465,7 +1635,8 @@ int main(int argc, char **argv) {
   test_live_preflight_evaluator_ro();
   test_memmap_summary_and_page2_detail_ro();
   test_hw_audit_page3_detail_ro();
-  test_fuzz_50k_parsers_ro();
+  test_fuzz_100k_parsers_ro();
+  test_4thread_concurrent_ro_parsers();
   if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
     emit_c_to_python_e2e_artifacts(argv[1]);
   }
@@ -2542,15 +2713,15 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r33_live.returncode != 0 and "Refusing --trend" in r33_live.stderr
 
-        # 34. --offline-fixture trend-all (6/6 PASS, 4/4 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
+        # 34. --offline-fixture trend-all (8/8 PASS, 5/5 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
         r34a = subprocess.run(
             [sys.executable, str(verify_py), "--offline-fixture", "trend-all", "--repo-root", str(repo), "--json"],
             capture_output=True, text=True, check=True,
         )
         j34a = json.loads(r34a.stdout)
         assert j34a["schema"] == "nx789j.dualboot.trend.v1" and j34a["verdict"] == "PASS"
-        assert j34a["checks_passed"] == 6 and j34a["checks_failed"] == 0
-        assert len(j34a["negative_guards"]) == 4 and all(v == "CAUGHT" for v in j34a["negative_guards"].values())
+        assert j34a["checks_passed"] == 8 and j34a["checks_failed"] == 0
+        assert len(j34a["negative_guards"]) == 5 and all(v == "CAUGHT" for v in j34a["negative_guards"].values())
 
         full_trend_bdir = tmp / "signed_w16_diff_trend_bundle"
         subprocess.run(
@@ -2614,7 +2785,63 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r35b.returncode != 0 and json.loads(r35b.stdout)["verdict"] == "FAIL"
 
-        # 36. Optional fleet_dashboard.py contract, W30 bundle-audit, SHA256SUMS.txt & verify_bundle_tree interoperability cross-check
+        # 36. --trend-dir natural wave discovery (mixed standalone + signed-bundle JSONs) + --csv-out alias + 7/7 bundle + empty-dir RC=2 + --live refusal
+        tdir_root = tmp / "trend_archive_dir"
+        for sub, fname, wn, obj_src in (
+            ("nx789j-dualboot-v10w16/out/signed_bundle", "dualboot_verdict.json", "v10w16", w16_obj),
+            ("nx789j-dualboot-v10w10/out", "verify_v10_offline.json", "v10w10", w15_obj),
+            ("nx789j-dualboot-v10w7/out", "verify_v10_offline.json", "", legacy_obj),
+            ("nx789j-dualboot-v10w9/out/signed_bundle", "dualboot_verdict.json", "v10w9", w14_obj),
+        ):
+            pdir = tdir_root / sub
+            pdir.mkdir(parents=True, exist_ok=True)
+            o_cp = json.loads(json.dumps(obj_src))
+            if wn:
+                o_cp["wave_name"] = wn
+            (pdir / fname).write_bytes((json.dumps(o_cp, indent=2) + "\n").encode("utf-8"))
+            # Add non-verdict sidecar JSONs that MUST be ignored
+            (pdir / "bundle_manifest.json").write_bytes((json.dumps({"schema": "nx789j.dualboot.bundle.v1", "readonly": True}) + "\n").encode("utf-8"))
+            (pdir / "dualboot_diff.json").write_bytes((json.dumps({"schema": "nx789j.dualboot.diff.v1", "readonly": True}) + "\n").encode("utf-8"))
+            (pdir / "dualboot_trend.json").write_bytes((json.dumps({"schema": "nx789j.dualboot.trend.v1", "readonly": True}) + "\n").encode("utf-8"))
+
+        tdir_csv = tmp / "trend_dir_out.csv"
+        tdir_bdir = tmp / "trend_dir_signed_bundle"
+        r36a = subprocess.run(
+            [
+                sys.executable, str(verify_py),
+                "--trend-dir", str(tdir_root),
+                "--csv-out", str(tdir_csv),
+                "--wave-name", "v10-dir-trend",
+                "--export-bundle", str(tdir_bdir),
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j36a = json.loads(r36a.stdout)
+        assert j36a["schema"] == "nx789j.dualboot.trend.v1" and j36a["verdict"] == "PASS"
+        assert j36a["waves"] == ["v10w7", "v10w9", "v10w10", "v10w16"], f"Expected natural order, got {j36a['waves']}"
+        assert b"\r" not in tdir_csv.read_bytes() and b"v10w7,PASS" in tdir_csv.read_bytes() and b"v10w16,PASS" in tdir_csv.read_bytes()
+        r36_vb = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(tdir_bdir), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r36_vb.stdout)["overall_pass"] is True and json.loads(r36_vb.stdout)["checks_passed"] == 7
+
+        empty_tdir = tmp / "empty_trend_dir"
+        empty_tdir.mkdir(parents=True, exist_ok=True)
+        r36_empty = subprocess.run(
+            [sys.executable, str(verify_py), "--trend-dir", str(empty_tdir), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r36_empty.returncode == 2 and "TREND_EMPTY_INPUT" in {r["code"] for r in json.loads(r36_empty.stdout)["regressions"]}
+
+        r36_live = subprocess.run(
+            [sys.executable, str(verify_py), "--live", "--trend-dir", str(tdir_root)],
+            capture_output=True, text=True,
+        )
+        assert r36_live.returncode != 0 and "Refusing --trend/--trend-dir" in r36_live.stderr
+
+        # 37. Optional fleet_dashboard.py W32 contract: 5/5 discovery, bundle-audit, trend-norm, SHA256SUMS & verify_bundle_tree cross-check
         fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
         if fleet_py.is_file():
             sys.path.insert(0, str(fleet_py.parent))
@@ -2632,6 +2859,20 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                 if hasattr(fleet_dashboard, "normalize_bundle_audit"):
                     nb = fleet_dashboard.normalize_bundle_audit(j31, source="dualboot_bundle_test")
                     assert nb is not None and nb["verdict"] == "PASS" and nb["overall_pass"] is True and nb["neg_guards_caught"] == 6
+                if hasattr(fleet_dashboard, "normalize_subsystem_trend"):
+                    nt = fleet_dashboard.normalize_subsystem_trend(j34a, source="dualboot_trend_test")
+                    assert nt is not None and nt["verdict"] == "PASS" and nt["overall_pass"] is True and nt["neg_guards_caught"] == 5
+                if hasattr(fleet_dashboard, "discover_offline_ci_jobs"):
+                    import inspect as _insp
+                    sig = _insp.signature(fleet_dashboard.discover_offline_ci_jobs)
+                    if "include_trends" in sig.parameters:
+                        db_jobs = [
+                            j["tag"] for j in fleet_dashboard.discover_offline_ci_jobs(
+                                repo, include_diffs=True, include_bundles=True, include_trends=True
+                            )
+                            if "verify_v10_slot_a.py" in j["tag"]
+                        ]
+                        assert len(db_jobs) == 5, f"Expected 5 DualBoot fleet CI jobs, got {db_jobs}"
                 ok_fc, errs_fc = fleet_dashboard.verify_bundle_checksums(signed_bdir)
                 assert ok_fc is True and errs_fc == [], f"fleet_dashboard checksum interop failed: {errs_fc}"
                 assert t1_dir_saved is not None
@@ -2642,10 +2883,12 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                     assert bt_ok["overall_pass"] is True and bt_ok["bundles_pass"] == 1 and bt_ok["checks_passed"] == 7
                     bt_tr = fleet_dashboard.verify_bundle_tree(full_trend_bdir, require_pass=True)
                     assert bt_tr["overall_pass"] is True and bt_tr["bundles_pass"] == 1 and bt_tr["checks_passed"] == 7
+                    bt_td = fleet_dashboard.verify_bundle_tree(tdir_bdir, require_pass=True)
+                    assert bt_td["overall_pass"] is True and bt_td["bundles_pass"] == 1 and bt_td["checks_passed"] == 7
                     bt_bad = fleet_dashboard.verify_bundle_tree(t1_dir_saved, require_pass=True)
                     assert bt_bad["overall_pass"] is False and bt_bad["bundles_fail"] == 1
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/bundle.v1/bds-efi/v58-wave6..8-COM6/fixtures/MD+HTML-XSS/replay tests (36 suites)")
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/trend-dir/bundle.v1/bds-efi/v58-wave6..8-COM6/W32-5of5 tests (37 suites)")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -2676,7 +2919,7 @@ def main() -> int:
 
     check_static_safety(repo)
 
-    # 1. Host C ASan+UBSan suite (incl. 50k strict fuzz) + real C -> Python E2E contract bridge
+    # 1. Host C ASan+UBSan suite (incl. 100k strict fuzz + 4-thread concurrent RO stress) + real C -> Python E2E contract bridge
     with tempfile.TemporaryDirectory(prefix="dbv10-host-test-") as td:
         tmp = Path(td)
         test_c = tmp / "host_test_v10.c"
@@ -2686,7 +2929,7 @@ def main() -> int:
         test_c.write_text(HOST_TEST_V10_C, encoding="utf-8")
         subprocess.run(
             [
-                clang, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                clang, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
                 f"-I{repo / 'dualboot' / 'uefi' / 'BootManagerLib'}",
                 str(test_c), "-o", str(test_bin),

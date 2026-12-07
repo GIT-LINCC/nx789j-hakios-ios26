@@ -2110,6 +2110,45 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 c_fail += 1
                 errs_t.append(f"[{gname}] expected {expect_code}, got {sorted(got_codes)}")
 
+        # Natural-wave-order --trend-dir discovery (mixed standalone + signed-bundle verdict JSONs) + empty-dir guard
+        with tempfile.TemporaryDirectory(prefix="dbv10-tdir-fx-") as td:
+            troot = Path(td) / "waves"
+            for wn, sub, fname, obj in (
+                ("v10w10", "v10w10", "dualboot_verdict.json", series_ok[3][1]),
+                ("v10w2", "v10w2", "dualboot_verdict.json", series_ok[1][1]),
+                ("v10w1", "v10w1", "verify_v10_offline.json", series_ok[0][1]),
+            ):
+                d_sub = troot / sub
+                d_sub.mkdir(parents=True, exist_ok=True)
+                o2 = json.loads(json.dumps(obj))
+                o2["wave_name"] = wn
+                (d_sub / fname).write_bytes((json.dumps(o2, indent=2) + "\n").encode("utf-8"))
+                (d_sub / "bundle_manifest.json").write_bytes((json.dumps({"schema": BUNDLE_SCHEMA, "readonly": True}) + "\n").encode("utf-8"))
+                (d_sub / "dualboot_diff.json").write_bytes((json.dumps({"schema": DIFF_SCHEMA, "readonly": True}) + "\n").encode("utf-8"))
+            disc = discover_trend_verdicts_in_dir(troot)
+            disc_labels = [lbl for lbl, _obj, _p in disc]
+            tr_dir = compute_dualboot_trend([(lbl, obj) for lbl, obj, _p in disc])
+            ok_td = (disc_labels == ["v10w1", "v10w2", "v10w10"] and bool(tr_dir["ok"]) and tr_dir["wave_count"] == 3)
+            profiles_t["trend-dir-natural-sort"] = {
+                "ok": ok_td,
+                "detail": f"natural_order={disc_labels} (ignored manifests/diffs)",
+            }
+            c_pass += 1 if ok_td else 0
+            c_fail += 0 if ok_td else 1
+            if not ok_td:
+                errs_t.append(f"[trend-dir] unexpected order/verdict: labels={disc_labels} ok={tr_dir.get('ok')}")
+
+            empty_dir = Path(td) / "empty_waves"
+            empty_dir.mkdir(parents=True, exist_ok=True)
+            tr_empty = compute_dualboot_trend([(lbl, obj) for lbl, obj, _p in discover_trend_verdicts_in_dir(empty_dir)])
+            if tr_empty["regressed"] and "TREND_EMPTY_INPUT" in {r["code"] for r in tr_empty["regressions"]}:
+                nguards_t["neg_trend_dir_empty"] = "CAUGHT"
+                c_pass += 1
+            else:
+                nguards_t["neg_trend_dir_empty"] = "MISSED"
+                c_fail += 1
+                errs_t.append("[neg_trend_dir_empty] failed to reject empty trend directory")
+
         ok_all = (c_fail == 0 and not errs_t)
         return {
             "schema": TREND_SCHEMA,
@@ -3230,6 +3269,12 @@ def verify_bundle_checksums(bundle_dir: Path) -> Tuple[bool, List[str]]:
     return len(errors) == 0, errors
 
 
+def _natural_sort_key(text: str) -> Tuple[Any, ...]:
+    """Natural alphanumeric sort key so v10w7 < v10w9 < v10w10 < v10w18."""
+    parts = re.split(r"(\d+)", text.lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p != "")
+
+
 def _derive_wave_label(path: Path, obj: Dict[str, Any], index: int) -> str:
     """Derive a concise, stable wave label for multi-wave trend series."""
     wn = str(obj.get("wave_name") or "").strip()
@@ -3247,6 +3292,40 @@ def _derive_wave_label(path: Path, obj: Dict[str, Any], index: int) -> str:
             return m.group(1)
         return nm
     return f"wave-{index + 1}"
+
+
+def discover_trend_verdicts_in_dir(root_dir: Path) -> List[Tuple[str, Dict[str, Any], Path]]:
+    """Recursively discover DualBoot verdict JSONs in `root_dir` sorted in natural chronological wave order."""
+    if not root_dir.is_dir():
+        return []
+    skip_names = {
+        "bundle_manifest.json",
+        "dualboot_diff.json",
+        "dualboot_trend.json",
+        "bundle_verify.json",
+    }
+    found: List[Tuple[str, Dict[str, Any], Path]] = []
+    for fp in sorted(root_dir.rglob("*.json")):
+        if not fp.is_file():
+            continue
+        nm = fp.name.lower()
+        if nm in skip_names or nm.startswith("verify_v10_fixture_") or nm.startswith("diff_") or nm.startswith("trend_"):
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        schema = str(obj.get("schema") or "")
+        is_modern = schema in (VERIFY_SCHEMA, SERIAL_SCHEMA)
+        is_legacy = (not schema) and isinstance(obj.get("safety_audit"), dict) and ("ok" in obj)
+        if not (is_modern or is_legacy):
+            continue
+        label = _derive_wave_label(fp, obj, len(found))
+        found.append((label, obj, fp))
+    found.sort(key=lambda item: (_natural_sort_key(item[0]), _natural_sort_key(item[2].relative_to(root_dir).as_posix())))
+    return found
 
 
 def compute_dualboot_trend(
@@ -4069,6 +4148,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Compute read-only multi-wave headroom & safety evolution trend across chronological verdict JSONs (nx789j.dualboot.trend.v1; RC=2 on regression)",
     )
     ap.add_argument(
+        "--trend-dir",
+        type=Path,
+        default=None,
+        help="Recursively discover historical DualBoot verdict JSONs / signed bundles in DIR sorted in natural wave order (nx789j.dualboot.trend.v1; RC=2 on regression/empty)",
+    )
+    ap.add_argument(
         "--verify-bundle",
         type=Path,
         default=None,
@@ -4110,9 +4195,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--json-out", type=Path, default=None, help="Write structured JSON verdict report to path")
     ap.add_argument(
         "--report-csv",
+        "--csv-out",
+        dest="report_csv",
         type=Path,
         default=None,
-        help="Write pure-LF CSV summary table (supported with --trend)",
+        help="Write pure-LF CSV summary table (supported with --trend / --trend-dir)",
     )
     ap.add_argument(
         "--report-html",
@@ -4160,15 +4247,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.export_bundle is not None and args.live:
         raise SystemExit("Refusing --export-bundle together with --live (signed archive bundles are offline read-only).")
 
-    if args.trend is not None:
+    if args.trend is not None or args.trend_dir is not None:
         if args.live:
-            raise SystemExit("Refusing --trend together with --live.")
+            raise SystemExit("Refusing --trend/--trend-dir together with --live.")
         entries: List[Tuple[str, Dict[str, Any]]] = []
-        for idx, wp in enumerate(args.trend):
-            if not wp.is_file():
-                raise SystemExit(f"Missing --trend JSON file: {wp}")
-            obj = json.loads(wp.read_text(encoding="utf-8"))
-            entries.append((_derive_wave_label(wp, obj, idx), obj))
+        if args.trend_dir is not None:
+            tdir = args.trend_dir.resolve()
+            if not tdir.is_dir():
+                raise SystemExit(f"Missing --trend-dir directory: {tdir}")
+            for lbl, obj, _fp in discover_trend_verdicts_in_dir(tdir):
+                entries.append((lbl, obj))
+        if args.trend is not None:
+            for idx, wp in enumerate(args.trend):
+                if not wp.is_file():
+                    raise SystemExit(f"Missing --trend JSON file: {wp}")
+                obj = json.loads(wp.read_text(encoding="utf-8"))
+                entries.append((_derive_wave_label(wp, obj, idx), obj))
         trend = compute_dualboot_trend(
             entries,
             max_free_tail_drop=args.max_free_tail_drop,
