@@ -37,6 +37,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -601,11 +603,49 @@ rw_dd_validate_asset(const char *url, size_t dp_info_len, uint64_t file_size)
 	    (host_len > 12u && rw_dd_has_suffix_ci(host_start, host_len, ".mzstatic.com"));
 }
 
+/*
+ * v58-wave13: Realistic disk_usage estimator (1.5x compressed IPA or Apple uncompressedSize,
+ * preserving monotonicity against existing_disk_usage & overflow safety). Avoids 3x phantom
+ * inflation (823.6 MB for a 274.5 MB IPA) triggering false "insufficient storage" on 5.5 GiB /var.
+ */
+static inline uint64_t
+rw_dd_compute_disk_usage_ex(uint64_t existing_disk_usage, uint64_t file_size, uint64_t uncompressed_size)
+{
+	uint64_t half = file_size / 2ULL;
+	uint64_t est = (file_size <= (UINT64_MAX - half)) ? (file_size + half) : UINT64_MAX;
+	uint64_t need = (uncompressed_size > est) ? uncompressed_size : est;
+	return existing_disk_usage > need ? existing_disk_usage : need;
+}
+
 static inline uint64_t
 rw_dd_compute_disk_usage(uint64_t existing_disk_usage, uint64_t file_size)
 {
-	uint64_t need = (file_size <= (UINT64_MAX / 3ULL)) ? (file_size * 3ULL) : UINT64_MAX;
-	return existing_disk_usage > need ? existing_disk_usage : need;
+	return rw_dd_compute_disk_usage_ex(existing_disk_usage, file_size, 0ULL);
+}
+
+#define RW_STORE_LOG_MAX_BYTES 65536u
+
+static inline bool
+rw_store_log_should_tee(bool is_appstored, size_t cur_size, size_t line_len, size_t max_bytes)
+{
+	return is_appstored && line_len > 0u && max_bytes > 0u &&
+	    cur_size <= max_bytes && line_len <= (max_bytes - cur_size);
+}
+
+static inline bool
+rw_store_log_should_reset_on_init(bool is_appstored, int64_t file_mtime, int64_t boot_sec,
+    size_t file_size, size_t max_bytes)
+{
+	if (!is_appstored) {
+		return false;
+	}
+	if (max_bytes == 0u || file_size >= max_bytes) {
+		return true;
+	}
+	if (boot_sec <= 0 || file_mtime <= 0) {
+		return true;
+	}
+	return file_mtime < boot_sec;
 }
 
 /*
@@ -1268,10 +1308,90 @@ rw_dd_sha1(const uint8_t *data, size_t len, uint8_t out20[20])
 }
 /* END RW_V54_AUTH_LOGIC */
 
+#define RW_STORE_CONSOLE_LOG_PRIMARY "/private/var/tmp/store_console.log"
+#define RW_STORE_CONSOLE_LOG_FALLBACK "/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log"
+
+static int64_t
+rw_store_log_get_boot_sec(void)
+{
+	int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+	struct timeval bt;
+	size_t sz = sizeof(bt);
+	memset(&bt, 0, sizeof(bt));
+	if (sysctl(mib, 2, &bt, &sz, NULL, 0) == 0 && bt.tv_sec > 0) {
+		return (int64_t)bt.tv_sec;
+	}
+	return 0;
+}
+
+static void
+rw_store_log_reset_on_boot(void)
+{
+	if (!g_is_appstored) {
+		return;
+	}
+	static const char *const k_paths[2] = {
+		RW_STORE_CONSOLE_LOG_PRIMARY,
+		RW_STORE_CONSOLE_LOG_FALLBACK,
+	};
+	int64_t boot_sec = rw_store_log_get_boot_sec();
+	for (size_t i = 0u; i < 2u; i++) {
+		struct stat st;
+		bool need_trunc = true;
+		if (lstat(k_paths[i], &st) == 0) {
+			if (!S_ISREG(st.st_mode)) {
+				continue;
+			}
+			size_t cur_sz = (st.st_size > 0) ? (size_t)st.st_size : 0u;
+			need_trunc = rw_store_log_should_reset_on_init(true,
+			    (int64_t)st.st_mtime, boot_sec, cur_sz, RW_STORE_LOG_MAX_BYTES);
+		}
+		int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (need_trunc ? O_TRUNC : O_APPEND);
+		int fd = open(k_paths[i], flags, 0644);
+		if (fd >= 0) {
+			struct stat fst;
+			bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode));
+			close(fd);
+			if (ok) {
+				return;
+			}
+		}
+	}
+}
+
+static void
+rw_log_tee_appstored(const char *line, size_t len)
+{
+	if (!g_is_appstored || line == NULL || len == 0u) {
+		return;
+	}
+	static const char *const k_paths[2] = {
+		RW_STORE_CONSOLE_LOG_PRIMARY,
+		RW_STORE_CONSOLE_LOG_FALLBACK,
+	};
+	for (size_t i = 0u; i < 2u; i++) {
+		int fd = open(k_paths[i], O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (fd < 0) {
+			continue;
+		}
+		struct stat st;
+		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+			close(fd);
+			continue;
+		}
+		if (st.st_size >= 0 &&
+		    rw_store_log_should_tee(true, (size_t)st.st_size, len, RW_STORE_LOG_MAX_BYTES)) {
+			(void)write(fd, line, len);
+		}
+		close(fd);
+		return;
+	}
+}
+
 static void
 rw_log(const char *fmt, ...)
 {
-	char line[384];
+	char line[1024];
 	va_list ap;
 	int n;
 	int fd;
@@ -1285,10 +1405,21 @@ rw_log(const char *fmt, ...)
 	if (n > (int)sizeof(line) - 1) {
 		n = (int)sizeof(line) - 1;
 	}
+	if (line[n - 1] != '\n') {
+		if (n >= (int)sizeof(line) - 1) {
+			line[n - 1] = '\n';
+		} else {
+			line[n++] = '\n';
+			line[n] = '\0';
+		}
+	}
 	fd = open("/dev/console", O_WRONLY | O_APPEND);
 	if (fd >= 0) {
 		(void)write(fd, line, (size_t)n);
 		close(fd);
+	}
+	if (g_is_appstored) {
+		rw_log_tee_appstored(line, (size_t)n);
 	}
 }
 
@@ -5311,6 +5442,7 @@ typedef struct {
 	long plist_status;
 	size_t songs_count;
 	size_t dp_len;
+	uint64_t uncompressed_size;
 	char keys[128];
 	char msg[72];
 } rw_dd_diag_t;
@@ -5473,10 +5605,31 @@ rw_dd_parse_asset_plist(NSData *respData, const char *sourceTag,
 	diag->dp_len = dpLen;
 
 	uint64_t fileSize = 0ULL;
+	uint64_t uncompressedSize = 0ULL;
 	id assetInfo = item[@"asset-info"];
 	if ([assetInfo isKindOfClass:[NSDictionary class]]) {
-		fileSize = rw_obj_to_u64(((NSDictionary *)assetInfo)[@"file-size"]);
+		NSDictionary *ai = (NSDictionary *)assetInfo;
+		fileSize = rw_obj_to_u64(ai[@"file-size"]);
+		uncompressedSize = rw_obj_to_u64(ai[@"uncompressedSize"]);
+		if (uncompressedSize == 0ULL) {
+			uncompressedSize = rw_obj_to_u64(ai[@"uncompressed-size"]);
+		}
 	}
+	if (uncompressedSize == 0ULL) {
+		uncompressedSize = rw_obj_to_u64(item[@"uncompressedSize"]);
+	}
+	if (uncompressedSize == 0ULL) {
+		uncompressedSize = rw_obj_to_u64(item[@"uncompressed-size"]);
+	}
+	id metaObj = item[@"metadata"];
+	if (uncompressedSize == 0ULL && [metaObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *md = (NSDictionary *)metaObj;
+		uncompressedSize = rw_obj_to_u64(md[@"uncompressedSize"]);
+		if (uncompressedSize == 0ULL) {
+			uncompressedSize = rw_obj_to_u64(md[@"uncompressed-size"]);
+		}
+	}
+	diag->uncompressed_size = uncompressedSize;
 	if (!rw_dd_validate_asset(urlStr.UTF8String, dpLen, fileSize)) {
 		strlcpy(diag->fail, dpLen > 0u ? "has_dpinfo" : "bad_url", sizeof(diag->fail));
 		return false;
@@ -5628,10 +5781,13 @@ rw_dd_build_cloned_body(NSDictionary *winBuyBody, NSString *itemStr, NSString *e
 static bool
 rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
     NSString *storefrontHint,
-    NSString *__autoreleasing *outURL, uint64_t *outFileSize,
+    NSString *__autoreleasing *outURL, uint64_t *outFileSize, uint64_t *outUncompressedSize,
     NSArray<NSString *> *__autoreleasing *outChunkHashes, uint32_t *outChunkSize,
     NSData *__autoreleasing *outSinf, const char **outSourceTag)
 {
+	if (outUncompressedSize != NULL) {
+		*outUncompressedSize = 0ULL;
+	}
 	if (itemId == 0ULL || outURL == NULL) {
 		return false;
 	}
@@ -5968,6 +6124,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			    rw_dd_select_sign_mode(hasBag != 0, 0), winBuyBag, &sigUsed, &st6a);
 			if (st6a == 200 && rw_dd_parse_asset_plist(r6a, "ClonedAppStoreBuy",
 			        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+				if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 				return true;
 			}
 			if (st6a != 200) {
@@ -5993,6 +6150,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			    rw_dd_select_sign_mode(hasBag != 0, 1), winBuyBag, &sigUsed, &st6b);
 			if (st6b == 200 && rw_dd_parse_asset_plist(r6b, "ClonedAppStoreBuy",
 			        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+				if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 				return true;
 			}
 			if (st6b != 200) {
@@ -6023,6 +6181,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			    rw_dd_select_sign_mode(hasBag != 0, 0), winBuyBag, &sigUsed, &st6c);
 			if (st6c == 200 && rw_dd_parse_asset_plist(r6c, "ClonedAppStoreBuy",
 			        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+				if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 				return true;
 			}
 			if (st6c != 200) {
@@ -6058,6 +6217,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSData *r1 = rw_dd_post_plist_ex(u1, h1, b1, false, false, &st1);
 		if (st1 == 200 && rw_dd_parse_asset_plist(r1, "DownloadDispatch",
 		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+			if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 			return true;
 		}
 		if (st1 != 200) {
@@ -6093,6 +6253,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSData *r2 = rw_dd_post_plist_ex(u2, h2, b2, true, false, &st2);
 		if (st2 == 200 && rw_dd_parse_asset_plist(r2, "VolumeStore",
 		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+			if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 			return true;
 		}
 		if (st2 != 200) {
@@ -6127,6 +6288,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSData *r3 = rw_dd_post_plist_ex(u3, h3, b3, true, false, &st3);
 		if (st3 == 200 && rw_dd_parse_asset_plist(r3, "Redownload",
 		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+			if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 			return true;
 		}
 		if (st3 != 200) {
@@ -6158,6 +6320,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSData *r4 = rw_dd_post_plist_ex(u4, h4, b4, true, false, &st4);
 		if (st4 == 200 && rw_dd_parse_asset_plist(r4, "UpdateProduct",
 		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+			if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 			return true;
 		}
 		if (st4 != 200) {
@@ -6199,6 +6362,7 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		NSData *r5 = rw_dd_post_plist_ex(u5, h5, b5, false, true, &st5);
 		if (st5 == 200 && rw_dd_parse_asset_plist(r5, "ConfiguratorBuy",
 		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+			if (outUncompressedSize != NULL) *outUncompressedSize = diag.uncompressed_size;
 			return true;
 		}
 		if (st5 != 200) {
@@ -6258,20 +6422,21 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 				    ? (NSString *)instProps[@"storefront"] : nil;
 				NSString *assetURL = nil;
 				uint64_t fileSize = 0ULL;
+				uint64_t uncompressedSize = 0ULL;
 				NSArray<NSString *> *chunkHashes = nil;
 				uint32_t chunkSize = 0u;
 				NSData *sinfData = nil;
 				const char *sourceTag = NULL;
 				if (rw_dd_fetch_plaintext_asset(itemId, evid, dsid, sf,
-				        &assetURL, &fileSize, &chunkHashes, &chunkSize, &sinfData, &sourceTag)) {
+				        &assetURL, &fileSize, &uncompressedSize, &chunkHashes, &chunkSize, &sinfData, &sourceTag)) {
 					NSURL *newURL = [NSURL URLWithString:assetURL];
 					if (newURL != nil) {
 						NSMutableDictionary *mut = [pkgPropsObj isKindOfClass:[NSMutableDictionary class]]
 						    ? (NSMutableDictionary *)pkgPropsObj
 						    : [pkgProps mutableCopy];
 						uint64_t oldDisk = rw_obj_to_u64(mut[@"disk_usage"]);
-						uint64_t newDisk = (fileSize > 0ULL)
-						    ? rw_dd_compute_disk_usage(oldDisk, fileSize)
+						uint64_t newDisk = (fileSize > 0ULL || uncompressedSize > 0ULL)
+						    ? rw_dd_compute_disk_usage_ex(oldDisk, fileSize, uncompressedSize)
 						    : oldDisk;
 
 						mut[@"package_url"] = newURL;
@@ -6312,13 +6477,15 @@ hook_app_install_dl_main(id self, SEL _cmd, id handler)
 								object_setIvar(pkg, pvIv, mut);
 							}
 						}
-						rw_log("redwood_store[appstored]: plaintext IPA rewrite OK (src=%s item=%llu bytes=%llu disk=%llu chunks=%lu sinf=%lu)\n",
+						rw_log("redwood_store[appstored]: plaintext IPA rewrite OK (src=%s item=%llu bytes=%llu disk=%llu chunks=%lu sinf=%lu) old_disk=%llu uncomp=%llu\n",
 						    sourceTag != NULL ? sourceTag : "unknown",
 						    (unsigned long long)itemId,
 						    (unsigned long long)fileSize,
 						    (unsigned long long)newDisk,
 						    (unsigned long)chunkHashes.count,
-						    (unsigned long)sinfData.length);
+						    (unsigned long)sinfData.length,
+						    (unsigned long long)oldDisk,
+						    (unsigned long long)uncompressedSize);
 					}
 				}
 			}
@@ -6851,6 +7018,9 @@ redwood_store26_init(void)
 
 	g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
 	g_is_appstored = (strcmp(g_proc, "appstored") == 0);
+	if (g_is_appstored) {
+		rw_store_log_reset_on_boot();
+	}
 	g_is_accountsd = (strcmp(g_proc, "accountsd") == 0);
 	g_is_appleaccountd = (strcmp(g_proc, "appleaccountd") == 0);
 	g_is_preferences = rw_proc_is_preferences_only(g_proc);

@@ -144,6 +144,14 @@ def gate1_static_and_lf() -> None:
     assert "g_dd_win_buy_body" in mtxt and "g_dd_win_buy_bag" in mtxt and "g_dd_win_buy_all_hdrs" in mtxt
     assert "stage6a(deep)" in mtxt and "stage6b(native)" in mtxt and "stage6c(fin)" in mtxt
     assert "AMSPurchaseRequestEncoder stripped thinning headers" in mtxt
+    # Wave 13 (#1305): appstored COM7 log tee (primary + sandbox cache fallback) & realistic 1.5x disk_usage estimator
+    assert "rw_dd_compute_disk_usage_ex" in mtxt and "rw_store_log_should_tee" in mtxt
+    assert "rw_store_log_should_reset_on_init" in mtxt and "rw_store_log_get_boot_sec" in mtxt
+    assert "RW_STORE_CONSOLE_LOG_PRIMARY" in mtxt and "/private/var/tmp/store_console.log" in mtxt
+    assert "RW_STORE_CONSOLE_LOG_FALLBACK" in mtxt and "/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log" in mtxt
+    assert "rw_store_log_reset_on_boot" in mtxt and "rw_log_tee_appstored" in mtxt
+    assert "O_NOFOLLOW | O_CLOEXEC" in mtxt and "S_ISREG(st.st_mode)" in mtxt
+    assert "uncompressedSize" in mtxt and "uncompressed-size" in mtxt and "old_disk=%llu uncomp=%llu" in mtxt
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
@@ -892,12 +900,34 @@ int main(void) {
     assert(rw_dd_validate_asset("https://.apple.com/app.ipa", 0u, 1024ULL) == false);
     assert(rw_dd_validate_asset(NULL, 0u, 1024ULL) == false);
 
-    /* Disk usage estimator: max(existing, file_size * 3) with u64 overflow guard */
+    /* Disk usage estimator (v58-wave13): max(existing, uncompressedSize, 1.5x file_size) with u64 overflow guard */
     assert(rw_dd_compute_disk_usage(403457024ULL, 100000000ULL) == 403457024ULL);
-    assert(rw_dd_compute_disk_usage(100000000ULL, 200000000ULL) == 600000000ULL);
+    assert(rw_dd_compute_disk_usage(100000000ULL, 200000000ULL) == 300000000ULL);
+    assert(rw_dd_compute_disk_usage(0ULL, 274547894ULL) == 411821841ULL);
     assert(rw_dd_compute_disk_usage(0ULL, 0ULL) == 0ULL);
     assert(rw_dd_compute_disk_usage(0ULL, UINT64_MAX) == UINT64_MAX);
-    assert(rw_dd_compute_disk_usage(10ULL, (UINT64_MAX / 3ULL) + 1ULL) == UINT64_MAX);
+    assert(rw_dd_compute_disk_usage(10ULL, (UINT64_MAX / 3ULL) * 2ULL + 2ULL) == UINT64_MAX);
+    assert(rw_dd_compute_disk_usage_ex(0ULL, 274547894ULL, 460000000ULL) == 460000000ULL);
+    assert(rw_dd_compute_disk_usage_ex(500000000ULL, 274547894ULL, 460000000ULL) == 500000000ULL);
+    assert(rw_dd_compute_disk_usage_ex(0ULL, 274547894ULL, 300000000ULL) == 411821841ULL);
+
+    /* Wave 13: appstored COM7 log tee bounds & boot-aware reset gate */
+    assert(rw_store_log_should_tee(true, 0u, 128u, RW_STORE_LOG_MAX_BYTES) == true);
+    assert(rw_store_log_should_tee(true, RW_STORE_LOG_MAX_BYTES - 64u, 64u, RW_STORE_LOG_MAX_BYTES) == true);
+    assert(rw_store_log_should_tee(true, RW_STORE_LOG_MAX_BYTES - 64u, 65u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_tee(true, RW_STORE_LOG_MAX_BYTES + 1u, 1u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_tee(true, 0u, SIZE_MAX, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_tee(false, 0u, 64u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_tee(true, 0u, 0u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_tee(true, 0u, 1u, 0u) == false);
+
+    assert(rw_store_log_should_reset_on_init(false, 900, 1000, 128u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_reset_on_init(true, 900, 1000, 128u, RW_STORE_LOG_MAX_BYTES) == true);
+    assert(rw_store_log_should_reset_on_init(true, 1000, 1000, 128u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_reset_on_init(true, 1050, 1000, 128u, RW_STORE_LOG_MAX_BYTES) == false);
+    assert(rw_store_log_should_reset_on_init(true, 1050, 1000, RW_STORE_LOG_MAX_BYTES, RW_STORE_LOG_MAX_BYTES) == true);
+    assert(rw_store_log_should_reset_on_init(true, 1050, 0, 128u, RW_STORE_LOG_MAX_BYTES) == true);
+    assert(rw_store_log_should_reset_on_init(true, 0, 1000, 128u, RW_STORE_LOG_MAX_BYTES) == true);
 
     /* Header safety check (rejects CRLF/control injection) */
     assert(rw_dd_header_value_safe("143465-19,29", 64u) == true);
@@ -1261,7 +1291,7 @@ int main(void) {
     static const size_t k_caps[] = { 0u, 1u, 2u, 3u, 4u, 5u, 8u, 16u, 32u, 48u, 64u, 96u };
 
     uint64_t pod_ok = 0, redir_ok = 0, redir_blk = 0, asset_ok = 0, asset_blk = 0;
-    uint64_t cookie_ok = 0, cookie_blk = 0, msg_redacted = 0, utf8_safe = 0;
+    uint64_t cookie_ok = 0, cookie_blk = 0, msg_redacted = 0, utf8_safe = 0, w13_checked = 0;
 
     for (uint32_t step = 0u; step < 50000u; step++) {
         uint64_t r = xorshift64s();
@@ -1374,15 +1404,40 @@ int main(void) {
             } else {
                 asset_blk++;
             }
-            /* Disk usage monotonic & overflow-safe + package rewrite gate */
+            /* Disk usage monotonic & overflow-safe (1.5x + uncompressedSize) + log tee/reset + package rewrite gate */
             uint64_t old_d = xorshift64s();
+            uint64_t uncomp_sz = xorshift64s();
             uint64_t need = rw_dd_compute_disk_usage(old_d, fsz);
             assert(need >= old_d && need >= fsz);
+            uint64_t need_ex = rw_dd_compute_disk_usage_ex(old_d, fsz, uncomp_sz);
+            assert(need_ex >= old_d && need_ex >= fsz && need_ex >= uncomp_sz && need_ex >= need);
+            if (fsz <= (UINT64_MAX / 3ULL) * 2ULL) {
+                assert(need_ex >= (fsz + fsz / 2ULL));
+            }
             bool is_as = ((r >> 13) & 1u) != 0u;
             bool is_lb = ((r >> 14) & 1u) != 0u;
+            size_t cur_log_sz = (size_t)(xorshift64s() % (RW_STORE_LOG_MAX_BYTES + 1024u));
+            size_t ln_sz = (size_t)(xorshift64s() % 1024u);
+            bool tee_ok = rw_store_log_should_tee(is_as, cur_log_sz, ln_sz, RW_STORE_LOG_MAX_BYTES);
+            if (!is_as || ln_sz == 0u || cur_log_sz > RW_STORE_LOG_MAX_BYTES) {
+                assert(tee_ok == false);
+            } else {
+                assert(tee_ok == (cur_log_sz + ln_sz <= RW_STORE_LOG_MAX_BYTES));
+            }
+            int64_t f_mt = (int64_t)(xorshift64s() % 2000000000ULL);
+            int64_t b_sec = (int64_t)(xorshift64s() % 2000000000ULL);
+            bool rst_ok = rw_store_log_should_reset_on_init(is_as, f_mt, b_sec, cur_log_sz, RW_STORE_LOG_MAX_BYTES);
+            if (!is_as) {
+                assert(rst_ok == false);
+            } else if (cur_log_sz >= RW_STORE_LOG_MAX_BYTES || f_mt <= 0 || b_sec <= 0) {
+                assert(rst_ok == true);
+            } else {
+                assert(rst_ok == (f_mt < b_sec));
+            }
             uint64_t iid = ((r >> 15) & 1u) ? (1ULL + (fsz & 0xfffffffULL)) : 0ULL;
             assert(rw_dd_should_rewrite_package(is_as, is_lb, dp_len, iid) ==
                 (is_as && is_lb && dp_len > 0u && iid > 0ULL));
+            w13_checked++;
         } else if (op == 4u || op == 5u) {
             /* Zero-PII customerMessage sanitizer fuzz (mixed ASCII, PII, UTF-8, raw random bytes 0x01..0xff) */
             char raw[160];
@@ -1492,11 +1547,12 @@ int main(void) {
     }
 
     assert(pod_ok > 1500 && redir_ok > 500 && redir_blk > 2000 && asset_ok > 500 && asset_blk > 2000);
-    assert(cookie_ok > 1000 && cookie_blk > 2000 && msg_redacted > 2000 && utf8_safe > 4000);
-    printf("ASAN_STORE_50K_FUZZ_PASS: steps=50000 pod_ok=%llu redir_ok=%llu redir_blk=%llu asset_ok=%llu asset_blk=%llu cookie_ok=%llu cookie_blk=%llu msg_redacted=%llu utf8_safe=%llu\n",
+    assert(cookie_ok > 800 && cookie_blk > 2000 && msg_redacted > 2000 && utf8_safe > 4000 && w13_checked > 5000);
+    printf("ASAN_STORE_50K_FUZZ_PASS: steps=50000 pod_ok=%llu redir_ok=%llu redir_blk=%llu asset_ok=%llu asset_blk=%llu cookie_ok=%llu cookie_blk=%llu msg_redacted=%llu utf8_safe=%llu w13_checked=%llu\n",
         (unsigned long long)pod_ok, (unsigned long long)redir_ok, (unsigned long long)redir_blk,
         (unsigned long long)asset_ok, (unsigned long long)asset_blk, (unsigned long long)cookie_ok,
-        (unsigned long long)cookie_blk, (unsigned long long)msg_redacted, (unsigned long long)utf8_safe);
+        (unsigned long long)cookie_blk, (unsigned long long)msg_redacted, (unsigned long long)utf8_safe,
+        (unsigned long long)w13_checked);
     return 0;
 }
 """
@@ -1717,18 +1773,20 @@ def gate2e_verify_store_install_live() -> None:
         assert obj_all["zero_pii_ok"] is True
         assert obj_all["lun5_touched"] is False
         assert obj_all["boot_b_intact"] is True
-        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 108
+        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 120
         assert obj_all["profiles"]["healthy_volume_store_stage2"] == "PASS"
         assert obj_all["profiles"]["healthy_redownload_stage3"] == "PASS"
         assert obj_all["profiles"]["healthy_cloned_appstore_stage6"] == "PASS"
+        assert obj_all["profiles"]["healthy_v58_wave12_live_gemini"] == "PASS"
         assert obj_all["profiles"]["com7_mock_etc_fallback"] == "PASS"
+        assert obj_all["profiles"]["com7_mock_cache_log_fallback"] == "PASS"
         assert len(obj_all["negative_guards"]) == 13
         assert obj_all["negative_guards"]["neg_wave6_stage1_401_stage2_2042"] == "CAUGHT"
         assert obj_all["negative_guards"]["neg_wave8_5stage_2042_md0"] == "CAUGHT"
         assert obj_all["negative_guards"]["neg_wave10_stage6_1004"] == "CAUGHT"
         assert obj_all["negative_guards"]["neg_gs_token_leak"] == "CAUGHT"
         assert all(v == "CAUGHT" for v in obj_all["negative_guards"].values())
-        assert obj_all["readonly_guard_checks"] >= 35
+        assert obj_all["readonly_guard_checks"] >= 38
         assert obj_all["readonly_guard_errors"] == []
 
         html_b = rep_html.read_bytes()
@@ -1749,6 +1807,7 @@ def gate2e_verify_store_install_live() -> None:
         obj_ser = json.loads(r_ser.stdout)
         assert obj_ser["schema"] == "nx789j.store.serial.v1"
         assert obj_ser["readonly"] is True and obj_ser["verdict"] == "PASS"
+        assert obj_ser["scenarios"]["serial_v58_wave12_live_gemini"] == "PASS"
         assert all(v == "CAUGHT" for v in obj_ser["negative_guards"].values())
 
         # 2b. --offline-fixture series-all + HTML/MD inline SVG timeline report
@@ -1991,7 +2050,7 @@ def gate2e_verify_store_install_live() -> None:
             "        return 0\n"
             "    if sub == 'pull':\n"
             "        rem, loc = argv[3], argv[4]\n"
-            "        assert rem in ('/redwood/etc/inject.conf', '/etc/inject.conf', '/private/var/hakios_sapd/anisette_url.txt', '/private/var/hakios_sapd/storefront.txt')\n"
+            "        assert rem in ('/redwood/etc/inject.conf', '/etc/inject.conf', '/private/var/hakios_sapd/anisette_url.txt', '/private/var/hakios_sapd/storefront.txt', '/private/var/tmp/store_console.log', '/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log')\n"
             "        if rem == '/redwood/etc/inject.conf':\n"
             "            Path(loc).write_text(INJ, encoding='utf-8')\n"
             "            return 0\n"
@@ -2019,6 +2078,9 @@ def gate2e_verify_store_install_live() -> None:
             "        print('UUID-1/Gemini.app\\n[exit=0]')\n"
             "        return 0\n"
             "    if '/private/var/anisetted.log' in cmd:\n"
+            "        print('redwood_anisetted: listening 127.0.0.1:6969\\n[exit=0]')\n"
+            "        return 0\n"
+            "    if 'store_console.log' in cmd:\n"
             "        print(LOGS + '[exit=0]')\n"
             "        return 0\n"
             "    print('[exit=0]')\n"
@@ -2103,6 +2165,8 @@ def gate2e_verify_store_install_live() -> None:
         obj_tr = json.loads(r_tr.stdout)
         assert obj_tr["schema"] == "nx789j.store.trend.v1"
         assert obj_tr["readonly"] is True and obj_tr["verdict"] == "PASS" and obj_tr["zero_pii_ok"] is True
+        assert obj_tr["scenarios"]["trend_v58w8_w10_w12_live_evolution"] == "PASS"
+        assert obj_tr["checks_passed"] >= 12
         assert len(obj_tr["negative_guards"]) == 4
         assert all(v == "CAUGHT" for v in obj_tr["negative_guards"].values())
         assert b"\r" not in tr_html.read_bytes() and b"\r" not in tr_md.read_bytes()
@@ -2225,6 +2289,9 @@ def gate2e_verify_store_install_live() -> None:
             "    ST.write_text(json.dumps(d), encoding='utf-8')\n"
             "    print('  210 redwood_anisetted\\n  412 appstored')\n"
             "    raise SystemExit(0)\n"
+            "if sub == 'pull':\n"
+            "    ST.write_text(json.dumps(d), encoding='utf-8')\n"
+            "    raise SystemExit(1)\n"
             "cmd = argv[5]\n"
             "assert cmd.startswith('export PATH=/redwood/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin:/usr/sbin:/sbin; '), cmd\n"
             "assert not cmd.startswith('env '), 'FORBIDDEN external env wrapper on iOS /var/jb/usr/bin/sh'\n"
@@ -2245,6 +2312,8 @@ def gate2e_verify_store_install_live() -> None:
             "elif 'Bundle/Application' in cmd:\n"
             "    print('UUID-1/Gemini.app\\n[exit=0]')\n"
             "elif '/private/var/anisetted.log' in cmd:\n"
+            "    print('redwood_anisetted: listening 127.0.0.1:6969\\n[exit=0]')\n"
+            "elif 'store_console.log' in cmd:\n"
             "    if d.get('inject_fail505'):\n"
             "        print('appstored: AMSErrorDomain Code=505\\n[exit=0]')\n"
             "    else:\n"

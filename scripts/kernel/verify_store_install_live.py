@@ -84,6 +84,7 @@ READONLY_COM7_COMMANDS: Tuple[str, ...] = (
     "tail -n 300 /private/var/anisetted.log",
     "tail -n 300 /private/var/hakios_sapd/anisetted.log",
     "tail -n 300 /private/var/tmp/store_console.log",
+    "tail -n 300 /private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log",
 )
 
 # Strictly read-only small config/telemetry files permitted for `hot.py pull` fallback
@@ -92,6 +93,8 @@ READONLY_PULL_PATHS: Tuple[str, ...] = (
     "/etc/inject.conf",
     "/private/var/hakios_sapd/anisette_url.txt",
     "/private/var/hakios_sapd/storefront.txt",
+    "/private/var/tmp/store_console.log",
+    "/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log",
 )
 
 LIVE_PORT_RE = re.compile(
@@ -1093,6 +1096,18 @@ def collect_com7_snapshot(
     if not ani_log.strip():
         ani_log = run_cmd("tail -n 300 /private/var/hakios_sapd/anisetted.log")
     store_log = run_cmd("tail -n 300 /private/var/tmp/store_console.log")
+    if not store_log.strip():
+        store_log = run_cmd("tail -n 300 /private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log")
+    if runner_fn is None and not store_log.strip():
+        store_log = _run_hot_pull_readonly(
+            hot_script, port, "/private/var/tmp/store_console.log", timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        )
+    if runner_fn is None and not store_log.strip():
+        store_log = _run_hot_pull_readonly(
+            hot_script, port, "/private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log", timeout_sec,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
+        )
 
     return {
         "anisetted_health": health_obj,
@@ -1514,6 +1529,20 @@ def _base_healthy_snapshot(stage2: bool = False, source: Optional[str] = None) -
             "(src=ClonedAppStoreBuy item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
             "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
             "installd: installed com.google.gemini\n"
+        )
+    elif src_mode == "V58Wave12LiveGemini":
+        logs = (
+            "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+            "redwood_store[appstored]: AMS Reverse Push disabled (2)\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            "redwood_store[appstored]: AMSPurchaseRequestEncoder stripped thinning headers (1: X-Apple-TA-Device)\n"
+            "redwood_store[appstored]: DownloadDispatch ctx item=6477489729 pod=p26 guid_len=12 guid_src=win_buy xtok=buy_hdr gs=0 amd=1 md=0 imd=1 raw_ck=1 win_hdrs=Accept-Language,X-Apple-ADSID,X-Apple-Client-Application,X-Apple-I-MD,X-Apple-I-MD-M,X-Apple-Store-Front,X-Token win_body=clientCorrelationKey,guid,kbsync,mtEventTime,pg,price,pricingParameters,productType,salableAdamId bag=1 guid_raw=12 kb_t=data win_thin=X-Apple-TA-Device win_resp=http=200,fail=none,songs=1,dp=112,keys=keybag,songList\n"
+            "redwood_store[appstored]: mescal signaturePromiseFromData 20 -> 501 B\n"
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=ClonedAppStoreBuy item=6477489729 bytes=274547894 disk=411821841 chunks=27 sinf=1072) "
+            "old_disk=358000000 uncomp=0\n"
+            "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
+            "installd: installed com.google.gemini (MIFileManager HFSX compat + SINF compat)\n"
         )
     else:
         logs = (
@@ -2493,10 +2522,12 @@ def _run_trend_all_fixtures() -> Dict[str, Any]:
     w8_vol = verify_store_snapshot(_base_healthy_snapshot(source="VolumeStore"), mode="v58-wave8-rc1")
     w9_clone = verify_store_snapshot(_base_healthy_snapshot(source="ClonedAppStoreBuy"), mode="v58-wave9-clone")
     w9_dd = verify_store_snapshot(_base_healthy_snapshot(source="DownloadDispatch"), mode="v58-wave9-final")
+    w12_live = verify_store_snapshot(_base_healthy_snapshot(source="V58Wave12LiveGemini"), mode="v58-wave12-live-gemini")
 
     tr_rec = compute_store_trend([("v58-wave6", w6_fail), ("v58-wave8-rc1", w8_vol), ("v58-wave9-final", w9_dd)], mode="trend-recovery")
     tr_w8_rec = compute_store_trend([("v58-wave8", w8_fail), ("v58-wave9-clone", w9_clone), ("v58-wave9-final", w9_dd)], mode="trend-w8-2042-recovery")
     tr_w10_rec = compute_store_trend([("v58-wave8", w8_fail), ("v58-wave10", w10_fail), ("v58-wave11-clone", w9_clone)], mode="trend-w10-1004-recovery")
+    tr_w12_live = compute_store_trend([("v58-wave8", w8_fail), ("v58-wave10", w10_fail), ("v58-wave12-live", w12_live)], mode="trend-w12-live-gemini")
     tr_steady = compute_store_trend([("v58-w8a", w8_vol), ("v58-w9a", w9_clone), ("v58-w11", w9_dd)], mode="trend-steady")
 
     scenarios = {
@@ -2527,6 +2558,17 @@ def _run_trend_all_fixtures() -> Dict[str, Any]:
                 and tr_w10_rec["outcome"] == "IMPROVED"
                 and any(i["code"] == "TREND_VERDICT_RECOVERED" for i in tr_w10_rec["improvements"])
                 and any(i["code"] == "TREND_GATE1_REWRITE_RESTORED" for i in tr_w10_rec["improvements"])
+            )
+            else "FAIL"
+        ),
+        "trend_v58w8_w10_w12_live_evolution": (
+            "PASS"
+            if (
+                tr_w12_live["verdict"] == "PASS"
+                and tr_w12_live["outcome"] == "IMPROVED"
+                and any(i["code"] == "TREND_VERDICT_RECOVERED" for i in tr_w12_live["improvements"])
+                and any(i["code"] == "TREND_GATE1_REWRITE_RESTORED" for i in tr_w12_live["improvements"])
+                and any(i["code"] == "TREND_STAGE_MISSES_REDUCED" for i in tr_w12_live["improvements"])
             )
             else "FAIL"
         ),
@@ -2601,6 +2643,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
         pos_s3 = verify_store_serial_log(_base_healthy_snapshot(source="Redownload")["logs"], mode="serial-redownload")
         pos_s4 = verify_store_serial_log(_base_healthy_snapshot(source="ConfiguratorBuy")["logs"], mode="serial-stage2")
         pos_s5 = verify_store_serial_log(_base_healthy_snapshot(source="ClonedAppStoreBuy")["logs"], mode="serial-cloned-stage6")
+        pos_s6 = verify_store_serial_log(_base_healthy_snapshot(source="V58Wave12LiveGemini")["logs"], mode="serial-v58-wave12-live-gemini")
         neg_leak = verify_store_serial_log(
             _base_healthy_snapshot()["logs"] + "\nCookie: mz_at0-99=SECRETTOKENVALUE123456\n",
             mode="serial-neg-leak",
@@ -2613,7 +2656,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             "serial_neg_secret_leak": "CAUGHT" if (neg_leak["verdict"] == "FAIL" and not neg_leak["zero_pii_ok"]) else "MISSED",
             "serial_neg_ams_505": "CAUGHT" if neg_505["verdict"] == "FAIL" else "MISSED",
         }
-        pos_list = (pos_s1, pos_s2, pos_s3, pos_s4, pos_s5)
+        pos_list = (pos_s1, pos_s2, pos_s3, pos_s4, pos_s5, pos_s6)
         all_ok = (
             all(p["verdict"] == "PASS" for p in pos_list)
             and all(v == "CAUGHT" for v in neg_guards.values())
@@ -2637,6 +2680,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
                 "serial_redownload": pos_s3["verdict"],
                 "serial_stage2": pos_s4["verdict"],
                 "serial_cloned_stage6": pos_s5["verdict"],
+                "serial_v58_wave12_live_gemini": pos_s6["verdict"],
             },
             "negative_guards": neg_guards,
             "failures": [] if all_ok else ["serial-all fixture mismatch"],
@@ -2655,6 +2699,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             ("healthy_redownload_stage3", "Redownload"),
             ("healthy_configurator_fallback", "ConfiguratorBuy"),
             ("healthy_cloned_appstore_stage6", "ClonedAppStoreBuy"),
+            ("healthy_v58_wave12_live_gemini", "V58Wave12LiveGemini"),
         ):
             res = verify_store_snapshot(_base_healthy_snapshot(source=src_mode), mode=f"offline-{pname}", strict_app="com.google.gemini")
             profiles[pname] = res["verdict"]
@@ -2674,6 +2719,20 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
                     or pctx.get("win_thin") != "X-Apple-TA-Device,X-Apple-TA-OS-Version"
                 ):
                     failures.append(f"healthy_cloned_appstore_stage6 missing expected path_b_ctx: {pctx}")
+                else:
+                    assertions_total += 1
+            elif src_mode == "V58Wave12LiveGemini":
+                rws = res["telemetry"].get("rewrites") or []
+                if (
+                    len(rws) != 1
+                    or rws[0].get("src") != "ClonedAppStoreBuy"
+                    or rws[0].get("item") != 6477489729
+                    or rws[0].get("bytes") != 274547894
+                    or rws[0].get("disk") != 411821841
+                    or rws[0].get("chunks") != 27
+                    or rws[0].get("sinf") != 1072
+                ):
+                    failures.append(f"healthy_v58_wave12_live_gemini unexpected rewrite telemetry: {rws}")
                 else:
                     assertions_total += 1
 
@@ -2733,6 +2792,29 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
         assertions_total += fb_res["checks_passed"]
         if fb_res["verdict"] != "PASS" or "cat /redwood/etc/inject.conf" not in fb_cmds_seen or "cat /etc/inject.conf" not in fb_cmds_seen:
             failures.append(f"com7_mock_etc_fallback failed (cmds={fb_cmds_seen})")
+
+        # Tertiary mock (v58-wave13): verify fallback to appstored Caches redwood_store.log when /private/var/tmp/store_console.log is empty
+        w12_live_snap = _base_healthy_snapshot(source="V58Wave12LiveGemini")
+        cache_cmds_seen: List[str] = []
+
+        def mock_cache_log_runner(cmd: str, _timeout: int) -> Tuple[int, str, str]:
+            cache_cmds_seen.append(cmd)
+            if "store_console.log" in cmd:
+                return 1, "", "tail: /private/var/tmp/store_console.log: No such file or directory"
+            if "com.apple.appstored/redwood_store.log" in cmd:
+                return 0, w12_live_snap["logs"] + "\n[exit=0]\n", ""
+            return mock_runner(cmd, _timeout)
+
+        cache_snap = collect_com7_snapshot("COM7", runner_fn=mock_cache_log_runner)
+        cache_res = verify_store_snapshot(cache_snap, mode="com7-mock-cache-log-fallback", strict_app="com.google.gemini")
+        profiles["com7_mock_cache_log_fallback"] = cache_res["verdict"]
+        assertions_total += cache_res["checks_passed"]
+        if (
+            cache_res["verdict"] != "PASS"
+            or "tail -n 300 /private/var/tmp/store_console.log" not in cache_cmds_seen
+            or "tail -n 300 /private/var/mobile/Library/Caches/com.apple.appstored/redwood_store.log" not in cache_cmds_seen
+        ):
+            failures.append(f"com7_mock_cache_log_fallback failed (cmds={cache_cmds_seen})")
 
     neg_guards: Dict[str, str] = {}
     for nname, (nsnap, expected_check) in _negative_fixtures().items():
