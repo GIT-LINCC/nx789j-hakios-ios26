@@ -165,9 +165,12 @@ def gate1_static_and_lf() -> None:
         "IOHIDEventCreateGyroEvent",
         "IOHIDEventCreateCompassEvent",
         "IOHIDEventCreateVendorDefinedEvent",
+        "IOHIDEventCreateProximtyEvent",
         "Redwood gyro",
         "Redwood compass",
         "Redwood fusion",
+        "Redwood proximity",
+        "ProximityDetectionMode",
         "RW_HID_PAGE_APPLE_SENSOR",
         "RW_HID_USAGE_FUSION",
         "0xFF0C",
@@ -175,8 +178,12 @@ def gate1_static_and_lf() -> None:
         "RW_SNSIOC_ACCEL_CTL",
         "RW_SNSIOC_GYRO_CTL",
         "RW_SNSIOC_MAG_CTL",
+        "RW_SNSIOC_PROX_CTL",
         "rw_sensors_imu_poll_sleep_us",
         "rw_sensors_imu_backoff_step",
+        "rw_sensors_imu_rearm_step",
+        "rw_sensors_prox_to_hid_mask",
+        "rw_sensors_slot_desired_hz",
     ):
         assert tok in bridge_txt, f"Missing expected bridge token {tok!r}"
     assert "/System/Library/PrivateFrameworks/" not in bridge_txt, "PrivateFrameworks hard link forbidden"
@@ -193,6 +200,9 @@ def gate1_static_and_lf() -> None:
         "initWithDeviceMotion:internal:timestamp:",
         "rw_loc_verify_dm_type_encoding",
         "rw_compass_compute_device_motion",
+        "rw_loc_compass_backoff_step",
+        "rw_loc_compass_rearm_step",
+        "rw_loc_normalize_heading_orient",
         "native_seen",
     ):
         assert tok in nocmt, f"Missing expected inject_location26 token {tok!r}"
@@ -216,6 +226,7 @@ _Static_assert(sizeof(struct rw_mag_batch) == 784u, "rw_mag_batch 784 B");
 _Static_assert(sizeof(struct rw_accel_sample) == 24u, "rw_accel_sample 24 B");
 _Static_assert(sizeof(struct rw_accel_ctl) == 16u, "rw_accel_ctl 16 B");
 _Static_assert(sizeof(struct rw_accel_batch) == 784u, "rw_accel_batch 784 B");
+_Static_assert(sizeof(struct rw_prox_ctl) == 16u, "rw_prox_ctl 16 B");
 
 int main(void) {
     /* 1. High-rate accel selection against real SM8750 bmi26x advertised rates */
@@ -272,6 +283,42 @@ int main(void) {
     /* Even if a userland client left refs>0 when screen went dark, once kernel unsubs (sub=0, gyro=0), dark sleep is 5000 ms */
     uint32_t base_dark_refs = rw_sensors_worker_sleep_ms(true, 0u, RW_SENSOR_EN_DEFAULT_STAGE2, 2u, false);
     assert(rw_sensors_worker_sleep_ms_v26(base_dark_refs, true, 0u, false, true) == 5000u);
+
+    /* 4b. Wave 9: Dark-screen-aware MAG/GYRO/ACCEL ctl re-arm & on-demand PROX guard */
+    {
+        uint32_t refs = 0u, thz = 0u;
+        uint64_t lp = 0ULL;
+        /* Bright acquire wakes worker immediately */
+        assert(rw_sensors_ctl_apply_dark_aware(1u, 50u, 5u, 100u, 50u, false, &refs, &thz, &lp, 1000ULL) == true);
+        assert(refs == 1u && thz == 50u && lp == 1000ULL);
+        /* Bright steady keepalive at same rate refreshes poll timestamp with ZERO spurious wakeup */
+        assert(rw_sensors_ctl_apply_dark_aware(2u, 50u, 5u, 100u, 50u, false, &refs, &thz, &lp, 2000ULL) == false);
+        assert(refs == 1u && thz == 50u && lp == 2000ULL);
+        /* Bright rate escalation (50 -> 100 Hz) wakes worker without leaking extra ref */
+        assert(rw_sensors_ctl_apply_dark_aware(2u, 100u, 5u, 100u, 50u, false, &refs, &thz, &lp, 2500ULL) == true);
+        assert(refs == 1u && thz == 100u);
+        /* Simulate kernel stale-watchdog clearing refs while screen is dark */
+        refs = 0u; thz = 0u;
+        /* Dark keepalive (enable=2) MUST NOT resurrect stale refs or wake worker (preserves 5000 ms standby!) */
+        assert(rw_sensors_ctl_apply_dark_aware(2u, 50u, 5u, 100u, 50u, true, &refs, &thz, &lp, 8000ULL) == false);
+        assert(refs == 0u && thz == 0u);
+        /* Screen wakes (!dark): next keepalive (enable=2) immediately re-arms mag stream & wakes worker! */
+        assert(rw_sensors_ctl_apply_dark_aware(2u, 50u, 5u, 100u, 50u, false, &refs, &thz, &lp, 9000ULL) == true);
+        assert(refs == 1u && thz == 50u && lp == 9000ULL);
+        /* Dark release decrements cleanly without waking dark-suspended worker */
+        assert(rw_sensors_ctl_apply_dark_aware(0u, 0u, 5u, 100u, 50u, true, &refs, &thz, &lp, 10000ULL) == false);
+        assert(refs == 0u && thz == 0u);
+
+        /* On-demand proximity: normal dark standby = ALWAYS false (sub=0x0); active call wake_dark = true */
+        assert(rw_sensors_want_prox(true,  true,  false, 0u, false) == false);
+        assert(rw_sensors_want_prox(true,  true,  true,  0u, false) == false);
+        assert(rw_sensors_want_prox(true,  true,  false, 1u, false) == false);
+        assert(rw_sensors_want_prox(true,  true,  false, 1u, true)  == true);
+        assert(rw_sensors_want_prox(true,  false, true,  1u, true)  == false); /* svc down -> false */
+        assert(rw_sensors_want_prox(false, true,  false, 0u, false) == false);
+        assert(rw_sensors_want_prox(false, true,  false, 1u, false) == true);
+        assert(rw_sensors_want_prox(false, true,  true,  0u, false) == true);
+    }
 
     /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
     {
@@ -628,6 +675,32 @@ int main(void) {
             assert(rw_sensors_imu_backoff_step(NULL, false, false) == RW_IMU_POLL_ACTIVE_US);
             assert(rw_sensors_imu_poll_sleep_us(UINT32_MAX) == RW_IMU_POLL_IDLE_DEEP_US);
         }
+        /* Wave 9: Proximity HID mask, unified slot desired_hz (power/reporting/prox) & eternal re-arm cadence */
+        {
+            assert(rw_sensors_prox_to_hid_mask(true) == RW_HID_PROX_MASK_RECEIVER);
+            assert(rw_sensors_prox_to_hid_mask(false) == 0u);
+            assert(rw_sensors_slot_desired_hz(20000u, 10u, 100u, true,  true,  false, 0u) == 50u);
+            assert(rw_sensors_slot_desired_hz(20000u, 10u, 100u, false, true,  false, 0u) == 0u);
+            assert(rw_sensors_slot_desired_hz(20000u, 10u, 100u, true,  false, false, 0u) == 0u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  1u,   true,  true,  true,  0u) == 0u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  1u,   true,  true,  true,  1u) == 1u);
+            assert(rw_sensors_slot_desired_hz(0u,     1u,  1u,   true,  false, true,  1u) == 0u);
+            assert(rw_sensors_slot_desired_hz(100000u,1u,  1u,   true,  true,  true,  0u) == 1u);
+
+            /* Verify re-arm fires at 8, 25, then every 16 polls forever (no saturation lockup after 4 min!) */
+            uint32_t rem = 0u, fires = 0u;
+            for (uint32_t k = 1u; k <= 500u; k++) {
+                bool f = rw_sensors_imu_rearm_step(&rem, false);
+                if (k == 8u || k == 25u || (k > 25u && ((k - 25u) % 16u) == 0u)) {
+                    assert(f == true);
+                    fires++;
+                } else {
+                    assert(f == false);
+                }
+            }
+            assert(fires > 30u);
+            assert(rw_sensors_imu_rearm_step(&rem, true) == false && rem == 0u);
+        }
     }
 
     printf("  PASS: 4-service HID bridge, adaptive empty-batch backoff, 23G90 SPU 52 B fusion & 50,000-step strict Fuzz verified\n");
@@ -918,9 +991,48 @@ int main(void) {
         rw_compass_update_accel_mg(&st, 0, 0, 1000);
         assert(!rw_compass_update_mag_mut(&st, 0, 0, 0, 3));
         assert(!rw_compass_update_mag_mut(&st, 500000, 0, 0, 3));
-        /* Pure horizontal 200 uT is accepted by raw<=300 ceiling, then rejected by b_horiz>150 guard */
+        /* Pure horizontal 200 uT is accepted by raw<=350 ceiling, then rejected by b_horiz>150 guard */
         assert(rw_compass_update_mag_mut(&st, 200000, 0, 0, 3));
         assert(!rw_compass_compute_heading(&st, RW_CL_ORIENT_PORTRAIT, 780000200.0, &ch));
+        /* Wave 9: Verify 350 uT raw Z-offset ceiling alignment (320 uT Z-bias accepted, 360 uT rejected) */
+        rw_compass_init(&st);
+        rw_compass_update_accel_mg(&st, 0, 0, 1000);
+        assert(rw_compass_update_mag_mut(&st, -20000, 32000, 315000, 3));
+        assert(!rw_compass_update_mag_mut(&st, 0, 0, 360000, 3));
+    }
+
+    /* 4b. Wave 9: Compass adaptive backoff, eternal post-freeze re-arm & headingOrientation normalization */
+    {
+        uint32_t cst = 0u, crem = 0u, cfires = 0u;
+        assert(rw_loc_compass_backoff_step(&cst, true) == RW_LOC_POLL_ACTIVE_US && cst == 0u);
+        for (uint32_t k = 1u; k <= 400u; k++) {
+            uint32_t slp = rw_loc_compass_backoff_step(&cst, false);
+            if (k < 10u) {
+                assert(slp == RW_LOC_POLL_ACTIVE_US);
+            } else if (k < 25u) {
+                assert(slp == RW_LOC_POLL_MID_US);
+            } else {
+                assert(slp == RW_LOC_POLL_DEEP_US);
+            }
+            bool rf = rw_loc_compass_rearm_step(&crem, false);
+            if (k == 6u || k == 25u || (k > 25u && ((k - 25u) % 12u) == 0u)) {
+                assert(rf == true);
+                cfires++;
+            } else {
+                assert(rf == false);
+            }
+        }
+        assert(cfires > 30u);
+        assert(rw_loc_compass_backoff_step(&cst, true) == RW_LOC_POLL_ACTIVE_US && cst == 0u);
+        assert(rw_loc_compass_rearm_step(&crem, true) == false && crem == 0u);
+
+        assert(rw_loc_normalize_heading_orient(1) == RW_CL_ORIENT_PORTRAIT);
+        assert(rw_loc_normalize_heading_orient(2) == RW_CL_ORIENT_UPSIDE_DOWN);
+        assert(rw_loc_normalize_heading_orient(3) == RW_CL_ORIENT_LANDSCAPE_LEFT);
+        assert(rw_loc_normalize_heading_orient(4) == RW_CL_ORIENT_LANDSCAPE_RIGHT);
+        assert(rw_loc_normalize_heading_orient(0) == RW_CL_ORIENT_PORTRAIT);
+        assert(rw_loc_normalize_heading_orient(5) == RW_CL_ORIENT_PORTRAIT);
+        assert(rw_loc_normalize_heading_orient(-1) == RW_CL_ORIENT_PORTRAIT);
     }
 
     /* 5. Exact 23G90 CoreMotion sub_19c617228 gravity roundtrip across 10 diverse 3D postures */

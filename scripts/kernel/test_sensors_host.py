@@ -401,9 +401,10 @@ test_mount_and_rate(void)
 
 	/* Stage 2 default auto-enable policy (0 B cmdline, boot_mode & user_override gating) */
 	CHECK(RW_SENSOR_EN_DEFAULT_STAGE2 == (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS));
-	CHECK((RW_SENSOR_EN_DEFAULT_STAGE2 & (RW_SENSOR_EN_AUTO_BL | RW_SENSOR_EN_MAG)) == 0u);
-	CHECK(RW_SENSOR_EN_MAG == 0x10u && RW_SENSOR_EN_MASK == 0x1Fu);
+	CHECK((RW_SENSOR_EN_DEFAULT_STAGE2 & (RW_SENSOR_EN_AUTO_BL | RW_SENSOR_EN_MAG | RW_SENSOR_EN_PROX)) == 0u);
+	CHECK(RW_SENSOR_EN_MAG == 0x10u && RW_SENSOR_EN_PROX == 0x20u && RW_SENSOR_EN_MASK == 0x3Fu);
 	CHECK(REDWOOD_SENSOR_EVT_MAG == 5u && sizeof(struct redwood_sensor_event) == 32u);
+	CHECK(sizeof(struct rw_prox_ctl) == 16u);
 	CHECK(RW_SENSOR_EN_AUTO_BL_OPTIN == 0x07u);
 	CHECK(rw_sensors_default_enable_mask(2u, 0u, false, 0u) == 0u);  /* wait until >=1 sensor discovered */
 	CHECK(rw_sensors_default_enable_mask(2u, 1u, false, 0u) == RW_SENSOR_EN_DEFAULT_STAGE2);
@@ -1106,6 +1107,80 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 	printf("PASS test_regfs_vfs (json=%u, reg_files=%u, 16 KiB RAM overlay isolated)\n",
 	    vfs->json_count, vfs->persist_reg_files);
 
+	/* 3b. Wave 9: Path normalization, fstempfile 120x rename stress (0 ENOSPC), LRU & open-fd protection */
+	{
+		char nbuf[192];
+		rw_regfs_normalize_path("//mnt/vendor/persist//sensors/./registry/../registry/registry/foo", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "/mnt/vendor/persist/sensors/registry/registry/foo") == 0);
+		rw_regfs_normalize_path("/mnt/vendor/persist/sensors/registry/registry/registry/sns_node", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "/mnt/vendor/persist/sensors/registry/registry/sns_node") == 0);
+		rw_regfs_normalize_path("/mnt/vendor/persist/sensors/registry/registry/pakala_bmi26x_0.json.bmi26x_0", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "/mnt/vendor/persist/sensors/registry/registry/pakala_bmi26x_0.json.bmi26x_0") == 0);
+		rw_regfs_normalize_path("./sns_reg_config", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "sns_reg_config") == 0);
+		rw_regfs_normalize_path("/a/b/../../../etc/sensors/", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "/etc/sensors") == 0);
+		rw_regfs_normalize_path("/", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "/") == 0);
+		rw_regfs_normalize_path("", nbuf, sizeof(nbuf));
+		CHECK(strcmp(nbuf, "") == 0);
+
+		/* Hold an open overlay fd across 100+ fstempfile->target atomic renames to prove 0 ENOSPC & 0 corruption */
+		int32_t hold_fd = -1;
+		const char *hold_payload = "OPEN_FD_PINNED_PAYLOAD_WAVE9";
+		CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/hold_open.cal", "w", &hold_fd) == 0);
+		CHECK(rw_regfs_fwrite(vfs, hold_fd, (const uint8_t *)hold_payload, (uint32_t)strlen(hold_payload), &nwr, &weof) == 0);
+		CHECK(nwr == strlen(hold_payload));
+
+		for (unsigned it = 0u; it < 120u; it++) {
+			char dst[160];
+			char body[64];
+			int32_t tfd = -1;
+			unsigned target_id = (it < 100u) ? it : (80u + (it - 100u)); /* 100 unique (in-place + LRU) + 20 resident overwrites (reclaim) */
+			snprintf(dst, sizeof(dst), "/mnt/vendor/persist/sensors/registry/registry/cal_wave9_%u", target_id);
+			snprintf(body, sizeof(body), "cal_payload_iter_%u\n", it);
+			CHECK(rw_regfs_fopen(vfs, "/mnt/vendor/persist/sensors/registry/fstempfile", "w", &tfd) == 0);
+			CHECK(rw_regfs_fwrite(vfs, tfd, (const uint8_t *)body, (uint32_t)strlen(body), &nwr, &weof) == 0);
+			CHECK(nwr == strlen(body));
+			CHECK(rw_regfs_fclose(vfs, tfd) == 0);
+			CHECK(rw_regfs_rename(vfs, "/mnt/vendor/persist/sensors/registry/fstempfile", dst) == 0);
+
+			/* Immediately verify renamed target reads back verbatim */
+			uint8_t chk[64];
+			memset(chk, 0, sizeof(chk));
+			CHECK(rw_regfs_fopen(vfs, dst, "r", &tfd) == 0);
+			CHECK(rw_regfs_fread(vfs, tfd, chk, sizeof(chk), &nrd, &weof) == 0);
+			CHECK(nrd == strlen(body) && memcmp(chk, body, nrd) == 0);
+			CHECK(rw_regfs_fclose(vfs, tfd) == 0);
+		}
+		CHECK(vfs->overlay_evicts > 0u);
+		CHECK(vfs->overlay_reclaims > 0u);
+
+		/* Verify open fd was never evicted or corrupted */
+		uint8_t hold_rd[64];
+		memset(hold_rd, 0, sizeof(hold_rd));
+		CHECK(rw_regfs_fseek(vfs, hold_fd, 0, 0) == 0);
+		CHECK(rw_regfs_fread(vfs, hold_fd, hold_rd, sizeof(hold_rd), &nrd, &weof) == 0);
+		CHECK(nrd == strlen(hold_payload) && memcmp(hold_rd, hold_payload, nrd) == 0);
+		CHECK(rw_regfs_fclose(vfs, hold_fd) == 0);
+
+		/* Verify pinned parsed_file_list.csv survived 120-cycle LRU churn intact */
+		CHECK(rw_regfs_stat(vfs, "/mnt/vendor/persist/sensors/registry/parsed_file_list.csv", &vst) == 0);
+		CHECK(vst.size == 16384ULL);
+
+		/* Verify remove on RAM-only file reclaims slot without tombstone leak */
+		uint32_t reclaims_before = vfs->overlay_reclaims;
+		CHECK(rw_regfs_remove(vfs, "/mnt/vendor/persist/sensors/registry/hold_open.cal") == 0);
+		CHECK(vfs->overlay_reclaims == reclaims_before + 1u);
+		CHECK(rw_regfs_stat(vfs, "/mnt/vendor/persist/sensors/registry/hold_open.cal", &vst) == RW_LIN_ENOENT);
+
+		/* Verify remove on nonexistent path allocates zero tombstones */
+		CHECK(rw_regfs_remove(vfs, "/mnt/vendor/persist/sensors/registry/never_existed.tmp") == 0);
+
+		printf("PASS test_regfs_wave9_overlay (120x fstempfile->rename 0 ENOSPC, evicts=%u, reclaims=%u, path-norm OK)\n",
+		    vfs->overlay_evicts, vfs->overlay_reclaims);
+	}
+
 	/* 4. FastRPC wire invoke buffer packing & unpacking */
 	{
 		uint8_t slot[16384];
@@ -1298,8 +1373,68 @@ test_ext4_and_regfs_and_fastrpc(const char *ext4_img_path, const char *ext4_lega
 		sbuf_unpack_resp(sbuf_out, out_len, 2u, optrs, olens);
 		CHECK(strstr((const char *)optrs[1], "/vendor/etc/sensors") != NULL);
 
-		/* Verify harmless ENOENT on apps_std does not trip rev_err_cnt, while apps_mem EUNSUPPORTED does */
+		/* Verify harmless ENOENT on apps_std does not trip rev_err_cnt, increments open_err ONCE (not 5x),
+		 * and records the clean requested name in last_miss rather than synthetic .../registry/registry/<so>. */
 		CHECK(rstats.rev_err_cnt == 0u);
+		{
+			uint32_t oerr_before = vfs->open_err;
+			const char *s_tppe = "sns_tppe.so";
+			pin_fenv[2] = (uint32_t)strlen(s_tppe) + 1u;
+			iptrs5[3] = s_tppe; ilens5[3] = pin_fenv[2];
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs5, ilens5, 5u, olens1, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(19u, 5u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == RW_LIN_ENOENT);
+			CHECK(rstats.rev_err_cnt == 0u);
+			CHECK(vfs->open_err == oerr_before + 1u);
+			CHECK(strcmp(vfs->last_miss, "sns_tppe.so") == 0);
+
+			/* Bare registry node found in kRegSearchDirs[3] must incur ZERO open_err inflation */
+			oerr_before = vfs->open_err;
+			const char *s_regnode = "pakala_bmi26x_0.json.bmi26x_0";
+			pin_fenv[2] = (uint32_t)strlen(s_regnode) + 1u;
+			iptrs5[3] = s_regnode; ilens5[3] = pin_fenv[2];
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs5, ilens5, 5u, olens1, 1u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(19u, 5u, 1u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+			sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+			uint32_t reg_fd = u32_le(optrs[0]);
+			CHECK(reg_fd >= (uint32_t)RW_REGFS_FD_BASE);
+			CHECK(vfs->open_err == oerr_before);
+			uint32_t pin_cl2[1] = { reg_fd };
+			iptrs1[0] = pin_cl2; ilens1[0] = 4u;
+			slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs1, ilens1, 1u, NULL, 0u);
+			CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(3u, 1u, 0u),
+			    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+
+			/* 64x apps_std_frename (ext_mid=33) over reverse-RPC on fstempfile -> 0 ENOSPC, 0 rerr */
+			const char *s_tmp = "/mnt/vendor/persist/sensors/registry/fstempfile";
+			const char *s_wmode = "w";
+			for (unsigned r = 0u; r < 64u; r++) {
+				char rdst[160];
+				snprintf(rdst, sizeof(rdst), "/mnt/vendor/persist/sensors/registry/registry/rpc_cal_%u", r);
+				uint32_t pin_fo[2] = { (uint32_t)strlen(s_tmp) + 1u, (uint32_t)strlen(s_wmode) + 1u };
+				const void *ip_fo[3] = { pin_fo, s_tmp, s_wmode };
+				uint32_t il_fo[3] = { 8u, pin_fo[0], pin_fo[1] };
+				slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_fo, il_fo, 3u, olens1, 1u);
+				CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(0u, 3u, 1u),
+				    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+				sbuf_unpack_resp(sbuf_out, out_len, 1u, optrs, olens);
+				uint32_t tfd = u32_le(optrs[0]);
+				uint32_t pin_tc[1] = { tfd };
+				iptrs1[0] = pin_tc; ilens1[0] = 4u;
+				slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), iptrs1, ilens1, 1u, NULL, 0u);
+				CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(3u, 1u, 0u),
+				    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+
+				uint32_t pin_rn[3] = { 33u, (uint32_t)strlen(s_tmp) + 1u, (uint32_t)strlen(rdst) + 1u };
+				const void *ip_rn[3] = { pin_rn, s_tmp, rdst };
+				uint32_t il_rn[3] = { 12u, pin_rn[1], pin_rn[2] };
+				slen = sbuf_pack_req(sbuf_in, sizeof(sbuf_in), ip_rn, il_rn, 3u, NULL, 0u);
+				CHECK(rw_frpc_dispatch_rev(vfs, &rstats, RW_FRPC_H_APPS_STD, RW_FRPC_SCALARS(31u, 3u, 0u),
+				    sbuf_in, slen, sbuf_out, sizeof(sbuf_out), &out_len) == 0);
+			}
+			CHECK(rstats.rev_err_cnt == 0u);
+		}
 		const char *s_oem = "oemconfig.so";
 		pin_fenv[2] = (uint32_t)strlen(s_oem) + 1u;
 		iptrs5[3] = s_oem; ilens5[3] = pin_fenv[2];

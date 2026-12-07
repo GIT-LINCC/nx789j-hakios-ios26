@@ -113,7 +113,8 @@
 #define RW_SENSOR_EN_AUTO_BL            (1u << 2)       /* couple ALS -> MiniAppleARMBacklight (requires EN_ALS) */
 #define RW_SENSOR_EN_RAW_ACCEL_DEV      (1u << 3)       /* also push raw accel stream to /dev/redwood-sensors */
 #define RW_SENSOR_EN_MAG                (1u << 4)       /* opt-in subscribe "mag" (ak0991x, default OFF) */
-#define RW_SENSOR_EN_MASK               0x1Fu
+#define RW_SENSOR_EN_PROX               (1u << 5)       /* opt-in subscribe "proximity" (stk_stk3a7x, default OFF) */
+#define RW_SENSOR_EN_MASK               0x3Fu
 #define RW_SENSOR_EN_DEFAULT_STAGE2     (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS)
 #define RW_SENSOR_EN_AUTO_BL_OPTIN      (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_AUTO_BL)
 
@@ -293,6 +294,21 @@ struct rw_accel_batch {
 #define SNSIOC_ACCEL_CTL                _IOWR('S', 5, struct rw_accel_ctl)
 #define SNSIOC_G_ACCEL_BATCH            _IOWR('S', 6, struct rw_accel_batch)
 
+/*
+ * On-demand Proximity (stk_stk3a7x, ON_CHANGE st=1) interface for call ear-blanking.
+ * Strictly zero idle power when prox_client_refs == 0 (panel-off stays sub=0x0, 5000 ms standby).
+ * Only when an active telephony/backboardd client holds prox_client_refs > 0 with wake_dark != 0
+ * does ON_CHANGE proximity stay armed during panel-off so ear-away wakes the display.
+ */
+struct rw_prox_ctl {
+	uint32_t enable;                        /* in: 0=release ref, 1=acquire ref, 2=keepalive */
+	uint32_t wake_dark;                     /* in: 1=keep ON_CHANGE armed during dark=1 (active call) */
+	uint32_t active_refs;                   /* out: active client reference count */
+	uint32_t near_state;                    /* out: bit0=prox_valid, bit1=prox_near */
+};
+
+#define SNSIOC_PROX_CTL                 _IOWR('S', 7, struct rw_prox_ctl)
+
 /* ---- Decoded QMI & Protobuf structures (fixed size, zero heap) ---- */
 
 struct rw_ssc_suid {
@@ -432,6 +448,11 @@ uint32_t rw_sensors_effective_accel_hz(uint32_t base_hz, uint32_t accel_client_r
 uint32_t rw_sensors_effective_mag_hz(bool sysctl_mag_on, uint32_t mag_client_refs, uint32_t mag_target_hz);
 uint32_t rw_sensors_default_enable_mask(uint32_t boot_mode, unsigned discovered_count,
              bool user_override, uint32_t cur_mask);
+bool     rw_sensors_ctl_apply_dark_aware(uint32_t enable, uint32_t rate_hz, uint32_t hz_min,
+             uint32_t hz_max, uint32_t hz_def, bool panel_dark, uint32_t *refs,
+             uint32_t *target_hz, uint64_t *last_poll_ms, uint64_t now_ms);
+bool     rw_sensors_want_prox(bool panel_dark, bool svc_ok, bool sysctl_prox_on,
+             uint32_t prox_client_refs, bool prox_wake_dark);
 
 void rw_orient_fsm_init(struct rw_orient_fsm *fsm);
 bool rw_orient_fsm_update(struct rw_orient_fsm *fsm, int32_t ax_mg, int32_t ay_mg, int32_t az_mg,
@@ -662,7 +683,7 @@ int  rw_ext4_readdir(struct rw_ext4_fs *fs, struct rw_ext4_dir_cursor *cur,
 
 #define RW_REGFS_MAX_JSON               128u
 #define RW_REGFS_JSON_LST_CAP           8192u
-#define RW_REGFS_MAX_OVERLAY            16u
+#define RW_REGFS_MAX_OVERLAY            48u             /* > RW_REGFS_MAX_FDS (32) so LRU eviction always finds a closed slot */
 #define RW_REGFS_OVERLAY_CAP            24576u
 #define RW_REGFS_MAX_FDS                32u
 #define RW_REGFS_MAX_DIRS               8u
@@ -680,6 +701,7 @@ struct rw_regfs_overlay {
 	char     path[160];
 	uint32_t len;
 	int64_t  mtime;
+	uint64_t access_seq;
 	uint8_t  data[RW_REGFS_OVERLAY_CAP];
 };
 
@@ -727,6 +749,7 @@ struct rw_regfs {
 	struct rw_regfs_fd         fds[RW_REGFS_MAX_FDS];
 	struct rw_regfs_dir        dirs[RW_REGFS_MAX_DIRS];
 	uint64_t                   next_dir_handle;
+	uint64_t                   overlay_seq;
 
 	/* Diagnostic counters for hw.nx789j_sensor_stats */
 	uint32_t                   open_ok;
@@ -737,6 +760,8 @@ struct rw_regfs {
 	uint32_t                   write_ops;
 	uint32_t                   dir_ops;
 	uint32_t                   persist_reg_files;
+	uint32_t                   overlay_evicts;
+	uint32_t                   overlay_reclaims;
 	char                       last_path[96];
 	char                       last_miss[96];
 };
@@ -756,6 +781,7 @@ struct rw_frpc_rev_stats {
 	char     last_unknown_mod[48];
 };
 
+void rw_regfs_normalize_path(const char *in, char *out, size_t cap);
 void rw_regfs_init(struct rw_regfs *vfs, struct rw_ext4_fs *ext4);
 int  rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t *fd_out);
 int  rw_regfs_fclose(struct rw_regfs *vfs, int32_t fd);

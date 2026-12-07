@@ -463,6 +463,54 @@ rw_sensors_imu_backoff_step(uint32_t *empty_streak, bool got_samples, bool cond_
 	return rw_sensors_imu_poll_sleep_us(st);
 }
 
+/*
+ * Wave 9: Proximity HID detection mask + unified vhid slot rate/power/mode helper +
+ * post-watchdog / post-dark-resume keepalive re-arm cadence (shared with host tests).
+ */
+#define RW_HID_PROX_MASK_RECEIVER       0x0040u /* kIOHIDProximityDetectionReceiver (1 << 6) */
+
+static inline uint32_t
+rw_sensors_prox_to_hid_mask(bool near)
+{
+	return near ? RW_HID_PROX_MASK_RECEIVER : 0u;
+}
+
+static inline bool
+rw_sensors_imu_rearm_step(uint32_t *slot_empty, bool got_slot_samples)
+{
+	uint32_t st = (slot_empty != NULL) ? *slot_empty : 0u;
+	bool fire = false;
+
+	if (got_slot_samples) {
+		st = 0u;
+	} else {
+		st++;
+		if (st == 8u || st == RW_IMU_EMPTY_DEEP_STREAK) {
+			fire = true;
+		} else if (st >= RW_IMU_EMPTY_DEEP_STREAK + 16u) {
+			st = RW_IMU_EMPTY_DEEP_STREAK;
+			fire = true;
+		}
+	}
+	if (slot_empty != NULL) {
+		*slot_empty = st;
+	}
+	return fire;
+}
+
+static inline uint32_t
+rw_sensors_slot_desired_hz(uint32_t report_interval_us, uint32_t min_hz, uint32_t max_hz,
+    bool reporting_enabled, bool power_enabled, bool is_prox, uint32_t prox_mode)
+{
+	if (!reporting_enabled || !power_enabled) {
+		return 0u;
+	}
+	if (is_prox) {
+		return (prox_mode != 0u || report_interval_us != 0u) ? 1u : 0u;
+	}
+	return rw_sensors_interval_us_to_hz(report_interval_us, min_hz, max_hz);
+}
+
 #ifndef RW_SENSORS_BRIDGE_HOST_TEST
 
 #if defined(__clang__)
@@ -528,6 +576,7 @@ _Static_assert(sizeof(struct rw_imu_batch) == 784u, "rw_imu_batch ABI must be 78
 #define RW_SNSIOC_G_MAG_BATCH           _IOWR('S', 4, struct rw_imu_batch)
 #define RW_SNSIOC_ACCEL_CTL             _IOWR('S', 5, struct rw_imu_ctl)
 #define RW_SNSIOC_G_ACCEL_BATCH         _IOWR('S', 6, struct rw_imu_batch)
+#define RW_SNSIOC_PROX_CTL              _IOWR('S', 7, struct rw_imu_ctl)
 
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -571,14 +620,16 @@ struct rw_hid_api {
 	fn_ev_create_motion3_t     ev_compass;
 	fn_ev_create_vendor_t      ev_vendor;
 	fn_ev_set_int_t            ev_set_int;
+	fn_ev_create_orient_usage_t ev_prox;
 };
 
 #define RW_VHID_SLOT_ACCEL              0u
 #define RW_VHID_SLOT_GYRO               1u
 #define RW_VHID_SLOT_MAG                2u
 #define RW_VHID_SLOT_FUSION             3u
+#define RW_VHID_SLOT_PROX               4u
 #define RW_VHID_SLOT_HW_COUNT           3u
-#define RW_VHID_SLOT_COUNT              4u
+#define RW_VHID_SLOT_COUNT              5u
 
 struct rw_vhid_svc_ctx {
 	CFMutableDictionaryRef properties;
@@ -588,7 +639,9 @@ struct rw_vhid_svc_ctx {
 	uint32_t               max_hz;
 	uint32_t               report_interval_us;
 	uint32_t               desired_hz;
+	uint32_t               prox_mode;
 	bool                   reporting_enabled;
+	bool                   power_enabled;
 	IOHIDServiceClientRef  svc;
 };
 
@@ -597,6 +650,7 @@ struct rw_vhid_svc_ctx {
 #define RW_HID_PAGE_APPLE_VENDOR        0xFF00
 #define RW_HID_PAGE_APPLE_SENSOR        0xFF0C  /* CLIoHidInterface {65292, 4/5} Compass + SPU SensorFusion */
 #define RW_HID_USAGE_MOTION             0x0003  /* BKOrientationManager + CLIoHidInterface/ARIOMotionSensor Accel */
+#define RW_HID_USAGE_PROXIMITY          0x0008  /* BKProximitySensorHardware {0xFF00, 0x0008} Call Ear Proximity */
 #define RW_HID_USAGE_GYRO               0x0009  /* CLIoHidInterface + ARIOMotionSensor Gyro */
 #define RW_HID_USAGE_COMPASS            0x0004  /* CLIoHidInterface Compass/Magnetometer */
 #define RW_HID_USAGE_FUSION             0x0005  /* CLSensorFusionServiceSPU {65292, 5} 6-DoF DeviceMotion */
@@ -676,6 +730,22 @@ rw_vhid_copy_property(void *target, void *refcon, IOHIDServiceClientRef service,
 	return val;
 }
 
+static bool
+rw_cf_as_i64(CFTypeRef value, int64_t *out)
+{
+	if (value == NULL || out == NULL) {
+		return false;
+	}
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		return CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, out);
+	}
+	if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+		*out = CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0;
+		return true;
+	}
+	return false;
+}
+
 static Boolean
 rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
     CFStringRef key, CFTypeRef value)
@@ -698,6 +768,7 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 	}
 	if (value != NULL &&
 	    CFStringGetCString(key, kbuf, (CFIndex)sizeof(kbuf), kCFStringEncodingASCII)) {
+		int64_t num = 0;
 		if (strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
 		    CFGetTypeID(value) == CFBooleanGetTypeID() &&
 		    CFBooleanGetValue((CFBooleanRef)value)) {
@@ -706,28 +777,34 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 				g_imu_gen++;
 				pthread_cond_signal(&g_imu_cond);
 			}
-		} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
-			int64_t num = 0;
+		} else if (rw_cf_as_i64(value, &num)) {
 			bool upd = false;
-			if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num)) {
-				if (strcmp(kbuf, "ReportInterval") == 0 ||
-				    strcmp(kbuf, "ReportIntervalUS") == 0) {
-					ctx->report_interval_us = (num <= 0) ? 0u :
-					    (num > 10000000LL ? 10000000u : (uint32_t)num);
-					upd = true;
-				} else if (strcmp(kbuf, "SensorPropertyReportingState") == 0) {
-					ctx->reporting_enabled = (num != 0);
-					upd = true;
-				}
-				if (upd) {
-					uint32_t nhz = ctx->reporting_enabled ?
-					    rw_sensors_interval_us_to_hz(ctx->report_interval_us,
-					        ctx->min_hz, ctx->max_hz) : 0u;
-					if (nhz != ctx->desired_hz) {
-						ctx->desired_hz = nhz;
-						g_imu_gen++;
-						pthread_cond_signal(&g_imu_cond);
-					}
+			if (strcmp(kbuf, "ReportInterval") == 0 ||
+			    strcmp(kbuf, "ReportIntervalUS") == 0 ||
+			    strcmp(kbuf, "SensorPropertyReportInterval") == 0) {
+				ctx->report_interval_us = (num <= 0) ? 0u :
+				    (num > 10000000LL ? 10000000u : (uint32_t)num);
+				upd = true;
+			} else if (strcmp(kbuf, "SensorPropertyReportingState") == 0) {
+				ctx->reporting_enabled = (num != 0);
+				upd = true;
+			} else if (strcmp(kbuf, "SensorPropertyPowerState") == 0) {
+				ctx->power_enabled = (num != 0);
+				upd = true;
+			} else if (strcmp(kbuf, "ProximityDetectionMode") == 0 ||
+			           strcmp(kbuf, "DetectionMode") == 0) {
+				ctx->prox_mode = (num != 0) ? 1u : 0u;
+				upd = true;
+			}
+			if (upd) {
+				uint32_t nhz = rw_sensors_slot_desired_hz(
+				    ctx->report_interval_us, ctx->min_hz, ctx->max_hz,
+				    ctx->reporting_enabled, ctx->power_enabled,
+				    ctx->slot == RW_VHID_SLOT_PROX, ctx->prox_mode);
+				if (nhz != ctx->desired_hz) {
+					ctx->desired_hz = nhz;
+					g_imu_gen++;
+					pthread_cond_signal(&g_imu_cond);
 				}
 			}
 		}
@@ -746,7 +823,7 @@ static const struct rw_vhid_callbacks_v2 g_vhid_cbs = {
 static void
 rw_resolve_hid_api(struct rw_hid_api *api)
 {
-	static const char * const kSyms[11] = {
+	static const char * const kSyms[12] = {
 		"IOHIDEventSystemClientCreateWithType",
 		"IOHIDEventSystemClientScheduleWithDispatchQueue",
 		"IOHIDVirtualServiceClientCreateWithCallbacks",
@@ -758,10 +835,14 @@ rw_resolve_hid_api(struct rw_hid_api *api)
 		"IOHIDEventCreateCompassEvent",
 		"IOHIDEventCreateVendorDefinedEvent",
 		"IOHIDEventSetIntegerValue",
+		"IOHIDEventCreateProximtyEvent",
 	};
-	void *p[11];
-	for (unsigned i = 0u; i < 11u; i++) {
+	void *p[12];
+	for (unsigned i = 0u; i < 12u; i++) {
 		p[i] = dlsym(RTLD_DEFAULT, kSyms[i]);
+	}
+	if (p[11] == NULL) {
+		p[11] = dlsym(RTLD_DEFAULT, "IOHIDEventCreateProximityEvent");
 	}
 	memcpy(api, p, sizeof(p));
 }
@@ -877,7 +958,9 @@ rw_attach_one_vhid(const struct rw_hid_api *api, IOHIDEventSystemClientRef clien
 	ctx->max_hz = max_hz;
 	ctx->report_interval_us = 0u;
 	ctx->desired_hz = 0u;
+	ctx->prox_mode = 0u;
 	ctx->reporting_enabled = true;
+	ctx->power_enabled = true;
 	ctx->svc = NULL;
 	pthread_mutex_unlock(&g_imu_lock);
 
@@ -944,12 +1027,13 @@ rw_create_sensor_vhid_services(const struct rw_hid_api *api)
 			int page, usage;
 			uint32_t slot, min_hz, max_hz;
 			const char *name;
-		} extra[3] = {
-			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_GYRO,    RW_VHID_SLOT_GYRO,   RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood gyro" },
-			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_COMPASS, RW_VHID_SLOT_MAG,    RW_IMU_MAG_HZ_MIN,  RW_IMU_MAG_HZ_MAX,  "Redwood compass" },
-			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_FUSION,  RW_VHID_SLOT_FUSION, RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood fusion" },
+		} extra[4] = {
+			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_GYRO,      RW_VHID_SLOT_GYRO,   RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood gyro" },
+			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_COMPASS,   RW_VHID_SLOT_MAG,    RW_IMU_MAG_HZ_MIN,  RW_IMU_MAG_HZ_MAX,  "Redwood compass" },
+			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_FUSION,    RW_VHID_SLOT_FUSION, RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood fusion" },
+			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_PROXIMITY, RW_VHID_SLOT_PROX,   1u,                 1u,                 "Redwood proximity" },
 		};
-		for (unsigned i = 0u; i < 3u; i++) {
+		for (unsigned i = 0u; i < 4u; i++) {
 			(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[extra[i].slot],
 			    extra[i].page, extra[i].usage, extra[i].name,
 			    extra[i].slot, extra[i].min_hz, extra[i].max_hz);
@@ -969,6 +1053,9 @@ rw_imu_pump_thread(void *arg)
 	};
 	uint32_t active_hz[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
 	uint64_t since_seq[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
+	uint32_t slot_empty[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
+	bool active_prox = false;
+	uint32_t prox_keep = 0u;
 	uint32_t empty_streak = 0u;
 	uint32_t seen_gen = 0u;
 	struct rw_fusion6_state fusion;
@@ -1009,6 +1096,9 @@ rw_imu_pump_thread(void *arg)
 					busy = true;
 				}
 			}
+			if (active_prox) {
+				busy = true;
+			}
 			if (busy) {
 				if (seen_gen != g_imu_gen) {
 					seen_gen = g_imu_gen;
@@ -1043,11 +1133,13 @@ rw_imu_pump_thread(void *arg)
 					(void)ioctl(fd, kCtlCmd[i], &ctl);
 					active_hz[i] = 0u;
 					since_seq[i] = 0ULL;
+					slot_empty[i] = 0u;
 				} else {
 					ctl.enable = (active_hz[i] == 0u) ? 1u : 2u;
 					ctl.rate_hz = eff_hz[i];
 					if (ioctl(fd, kCtlCmd[i], &ctl) == 0) {
 						active_hz[i] = eff_hz[i];
+						slot_empty[i] = 0u;
 					} else {
 						ctl_failed = true;
 					}
@@ -1058,6 +1150,30 @@ rw_imu_pump_thread(void *arg)
 				}
 			}
 			if (active_hz[i] != 0u) {
+				any_active = true;
+			}
+		}
+
+		/* On-demand call ear-blanking proximity control (strictly 0 idle refs when inactive) */
+		{
+			bool want_prox = (want_hz[RW_VHID_SLOT_PROX] != 0u);
+			if (want_prox != active_prox) {
+				struct rw_imu_ctl pctl = {
+					.enable = want_prox ? 1u : 0u,
+					.rate_hz = want_prox ? 1u : 0u, /* wake_dark=1 for call ear-away wake */
+				};
+				if (ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl) == 0 || !want_prox) {
+					active_prox = want_prox;
+					prox_keep = 0u;
+				} else {
+					ctl_failed = true;
+				}
+			} else if (active_prox && ++prox_keep >= 8u) {
+				struct rw_imu_ctl pctl = { .enable = 2u, .rate_hz = 1u };
+				(void)ioctl(fd, RW_SNSIOC_PROX_CTL, &pctl);
+				prox_keep = 0u;
+			}
+			if (active_prox) {
 				any_active = true;
 			}
 		}
@@ -1089,6 +1205,10 @@ rw_imu_pump_thread(void *arg)
 			}
 			if (batch.count > 0u) {
 				got_samples = true;
+			}
+			if (rw_sensors_imu_rearm_step(&slot_empty[i], batch.count > 0u)) {
+				struct rw_imu_ctl rctl = { .enable = 2u, .rate_hz = active_hz[i] };
+				(void)ioctl(fd, kCtlCmd[i], &rctl);
 			}
 			for (uint32_t k = 0u; k < batch.count; k++) {
 				const struct rw_imu_sample *s = &batch.samples[k];
@@ -1227,11 +1347,12 @@ rw_sensors_bridge_thread(void *arg)
 	if (hid_client != NULL && pthread_create(&imu_thr, NULL, rw_imu_pump_thread, NULL) == 0) {
 		pthread_detach(imu_thr);
 	}
-	say("[redwood26-sensors] ready dev=%d vhid=%p/%p/%p/%p\n",
+	say("[redwood26-sensors] ready dev=%d vhid=%p/%p/%p/%p prox=%p\n",
 	    fd, (void *)g_vhid_ctxs[RW_VHID_SLOT_ACCEL].svc,
 	    (void *)g_vhid_ctxs[RW_VHID_SLOT_GYRO].svc,
 	    (void *)g_vhid_ctxs[RW_VHID_SLOT_MAG].svc,
-	    (void *)g_vhid_ctxs[RW_VHID_SLOT_FUSION].svc);
+	    (void *)g_vhid_ctxs[RW_VHID_SLOT_FUSION].svc,
+	    (void *)g_vhid_ctxs[RW_VHID_SLOT_PROX].svc);
 	(void)hid_client;
 
 	for (;;) {
@@ -1295,6 +1416,13 @@ rw_sensors_bridge_thread(void *arg)
 				    rw_sensors_mg_to_apple_g(ev.v0),
 				    rw_sensors_mg_to_apple_g(ev.v1),
 				    rw_sensors_mg_to_apple_g(ev.v2), 0u));
+			}
+		} else if (ev.type == RW_SENSOR_EVT_PROX) {
+			IOHIDServiceClientRef prox_svc = g_vhid_ctxs[RW_VHID_SLOT_PROX].svc;
+			if (prox_svc != NULL && g_hid_api.ev_prox != NULL) {
+				uint64_t ts = ev.timestamp_abs ? ev.timestamp_abs : mach_absolute_time();
+				uint32_t mask = rw_sensors_prox_to_hid_mask((ev.flags & 1u) != 0u);
+				rw_dispatch_hid(prox_svc, g_hid_api.ev_prox(NULL, ts, mask, 0u));
 			}
 		}
 	}
@@ -1788,9 +1916,12 @@ def main() -> int:
         "IOHIDEventCreateGyroEvent",
         "IOHIDEventCreateCompassEvent",
         "IOHIDEventCreateVendorDefinedEvent",
+        "IOHIDEventCreateProximtyEvent",
         "Redwood gyro",
         "Redwood compass",
         "Redwood fusion",
+        "Redwood proximity",
+        "ProximityDetectionMode",
         "ReportInterval",
         "com.apple.backboardd.rawOrientation",
         "com.apple.backboardd.orientation",

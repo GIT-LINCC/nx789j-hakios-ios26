@@ -1595,6 +1595,85 @@ rw_sensors_effective_mag_hz(bool sysctl_mag_on, uint32_t mag_client_refs, uint32
 }
 
 /*
+ * Dark-screen-aware on-demand client reference / rate control helper (FP_ARITH=0).
+ *   - enable == 0: decrement refcount; clear target_hz when refs drops to 0.
+ *   - enable == 1: acquire ref (capped at 16) and escalate target_hz; updates last_poll_ms.
+ *   - enable == 2: keepalive / rate update / post-watchdog re-arm without leaking extra refs.
+ *                  During panel_dark with *refs == 0, keepalive is intentionally a no-op so
+ *                  background/dark-screen polls never resurrect stale refs or break 5000 ms standby.
+ * Returns true iff the kernel worker should be woken immediately (!panel_dark and state changed).
+ */
+bool
+rw_sensors_ctl_apply_dark_aware(uint32_t enable, uint32_t rate_hz, uint32_t hz_min,
+    uint32_t hz_max, uint32_t hz_def, bool panel_dark, uint32_t *refs,
+    uint32_t *target_hz, uint64_t *last_poll_ms, uint64_t now_ms)
+{
+	uint32_t prev_refs, prev_hz;
+
+	if (refs == NULL || target_hz == NULL || last_poll_ms == NULL) {
+		return false;
+	}
+	prev_refs = *refs;
+	prev_hz = *target_hz;
+	if (enable != 0u) {
+		uint32_t hz = rate_hz ? rate_hz : hz_def;
+		if (hz < hz_min) {
+			hz = hz_min;
+		}
+		if (hz > hz_max) {
+			hz = hz_max;
+		}
+		if (enable == 2u) {
+			if (panel_dark && *refs == 0u) {
+				return false;
+			}
+			if (*refs == 0u) {
+				*refs = 1u;
+				*target_hz = hz;
+			} else if (*refs == 1u || hz > *target_hz) {
+				*target_hz = hz;
+			}
+		} else {
+			if (*refs < 16u) {
+				(*refs)++;
+			}
+			if (*refs == 1u || hz > *target_hz) {
+				*target_hz = hz;
+			}
+		}
+		*last_poll_ms = now_ms;
+	} else {
+		if (*refs > 0u) {
+			(*refs)--;
+		}
+		if (*refs == 0u) {
+			*target_hz = 0u;
+		}
+	}
+	return !panel_dark && (prev_refs != *refs || prev_hz != *target_hz);
+}
+
+/*
+ * On-demand proximity subscription decision (FP_ARITH=0):
+ *   - Normal standby (panel_dark && prox_client_refs == 0): strictly false -> sub=0x0, 5000 ms standby.
+ *   - Active phone call ear-blanking (panel_dark && prox_client_refs > 0 && prox_wake_dark): true
+ *     so ON_CHANGE proximity interrupt detects ear-away to wake the display.
+ *   - Bright screen (!panel_dark): true when sysctl RW_SENSOR_EN_PROX or prox_client_refs > 0.
+ */
+bool
+rw_sensors_want_prox(bool panel_dark, bool svc_ok, bool sysctl_prox_on,
+    uint32_t prox_client_refs, bool prox_wake_dark)
+{
+	if (!svc_ok) {
+		return false;
+	}
+	if (panel_dark) {
+		return (prox_client_refs > 0u && prox_wake_dark);
+	}
+	return sysctl_prox_on || (prox_client_refs > 0u);
+}
+
+/*
  * 4-way gravity orientation hysteresis FSM:
  *   - Rejects free-fall / vigorous shake: |g|^2 outside [500^2, 1600^2] mg^2
  *   - Rejects flat-on-table posture: |az| > 820 mg (tilt < ~35 deg from horizontal)
@@ -2608,35 +2687,81 @@ static const char kVirtRegConfig[] =
 
 static const char kVirtEmptyJson[] = "{}\n";
 
-static void
-regfs_normalize_path(const char *in, char *out, size_t cap)
+void
+rw_regfs_normalize_path(const char *in, char *out, size_t cap)
 {
+	const char *seg_ptr[24];
+	size_t seg_len[24];
+	size_t depth = 0u;
 	size_t w = 0u;
-	bool prev_slash = false;
+	bool abs_path;
+	const char *p;
 
 	if (out == NULL || cap == 0u) {
 		return;
 	}
-	if (in == NULL) {
+	if (in == NULL || in[0] == '\0') {
 		out[0] = '\0';
 		return;
 	}
-	for (size_t i = 0u; in[i] != '\0' && w + 1u < cap; i++) {
-		char c = in[i];
-		if (c == '/') {
-			if (prev_slash) {
-				continue;
-			}
-			prev_slash = true;
-		} else {
-			prev_slash = false;
+	abs_path = (in[0] == '/');
+	p = in;
+	while (*p != '\0') {
+		const char *start;
+		size_t slen;
+		while (*p == '/') {
+			p++;
 		}
-		out[w++] = c;
+		if (*p == '\0') {
+			break;
+		}
+		start = p;
+		while (*p != '\0' && *p != '/') {
+			p++;
+		}
+		slen = (size_t)(p - start);
+		if (slen == 1u && start[0] == '.') {
+			continue;
+		}
+		if (slen == 2u && start[0] == '.' && start[1] == '.') {
+			if (depth > 0u) {
+				depth--;
+			}
+			continue;
+		}
+		/* Collapse accidental triple ".../registry/registry/registry/..." -> ".../registry/registry/..." */
+		if (slen == 8u && memcmp(start, "registry", 8u) == 0 && depth >= 2u &&
+		    seg_len[depth - 1u] == 8u && memcmp(seg_ptr[depth - 1u], "registry", 8u) == 0 &&
+		    seg_len[depth - 2u] == 8u && memcmp(seg_ptr[depth - 2u], "registry", 8u) == 0) {
+			continue;
+		}
+		if (depth < 24u) {
+			seg_ptr[depth] = start;
+			seg_len[depth] = slen;
+			depth++;
+		}
 	}
-	while (w > 1u && out[w - 1u] == '/') {
-		w--;
+
+	if (abs_path) {
+		if (w + 1u < cap) {
+			out[w++] = '/';
+		}
+	}
+	for (size_t i = 0u; i < depth; i++) {
+		if (i > 0u && w + 1u < cap) {
+			out[w++] = '/';
+		}
+		for (size_t j = 0u; j < seg_len[i] && w + 1u < cap; j++) {
+			out[w++] = seg_ptr[i][j];
+		}
 	}
 	out[w] = '\0';
+}
+
+static void
+regfs_normalize_path(const char *in, char *out, size_t cap)
+{
+	rw_regfs_normalize_path(in, out, cap);
 }
 
 static bool
@@ -2917,6 +3042,36 @@ rw_regfs_init(struct rw_regfs *vfs, struct rw_ext4_fs *ext4)
 	regfs_index_persist(vfs);
 }
 
+static bool
+regfs_overlay_is_open(const struct rw_regfs *vfs, uint32_t ov_idx)
+{
+	for (uint32_t i = 0u; i < RW_REGFS_MAX_FDS; i++) {
+		if (vfs->fds[i].kind == RW_REGFS_FD_OVERLAY && vfs->fds[i].overlay_idx == ov_idx) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+regfs_exists_in_ext4(struct rw_regfs *vfs, const char *norm)
+{
+	const char *rel = regfs_strip_persist_prefix(norm);
+	struct rw_ext4_stat st;
+
+	if (rel == NULL || vfs->ext4 == NULL || !vfs->ext4->mounted) {
+		return false;
+	}
+	return rw_ext4_lookup(vfs->ext4, rel, &st);
+}
+
+static bool
+regfs_overlay_is_pinned_name(const char *path)
+{
+	return regfs_ends_with(path, "parsed_file_list.csv") ||
+	       regfs_ends_with(path, "sns_reg_config");
+}
+
 static int
 regfs_find_overlay(const struct rw_regfs *vfs, const char *norm)
 {
@@ -2928,23 +3083,75 @@ regfs_find_overlay(const struct rw_regfs *vfs, const char *norm)
 	return -1;
 }
 
+static void
+regfs_init_overlay_slot(struct rw_regfs *vfs, uint32_t idx, const char *norm)
+{
+	memset(&vfs->overlays[idx], 0, sizeof(vfs->overlays[idx]));
+	vfs->overlays[idx].used = true;
+	vfs->overlays[idx].mtime = RW_REGFS_DEFAULT_MTIME;
+	vfs->overlays[idx].access_seq = ++vfs->overlay_seq;
+	rw_copy_str(vfs->overlays[idx].path, norm, sizeof(vfs->overlays[idx].path));
+}
+
 static int
-regfs_alloc_overlay(struct rw_regfs *vfs, const char *norm)
+regfs_alloc_overlay_ex(struct rw_regfs *vfs, const char *norm, int exclude_idx)
 {
 	int idx = regfs_find_overlay(vfs, norm);
 	if (idx >= 0) {
+		vfs->overlays[idx].access_seq = ++vfs->overlay_seq;
 		return idx;
 	}
+	/* 1. Unused slot */
 	for (uint32_t i = 0u; i < RW_REGFS_MAX_OVERLAY; i++) {
 		if (!vfs->overlays[i].used) {
-			memset(&vfs->overlays[i], 0, sizeof(vfs->overlays[i]));
-			vfs->overlays[i].used = true;
-			vfs->overlays[i].mtime = RW_REGFS_DEFAULT_MTIME;
-			rw_copy_str(vfs->overlays[i].path, norm, sizeof(vfs->overlays[i].path));
+			regfs_init_overlay_slot(vfs, i, norm);
 			return (int)i;
 		}
 	}
+	/* 2. Reclaim closed deleted slot (prefer non-ext4 tombstones first) */
+	for (unsigned pass = 0u; pass < 2u; pass++) {
+		for (uint32_t i = 0u; i < RW_REGFS_MAX_OVERLAY; i++) {
+			if ((int)i == exclude_idx || !vfs->overlays[i].deleted ||
+			    regfs_overlay_is_open(vfs, i)) {
+				continue;
+			}
+			if (pass == 0u && regfs_exists_in_ext4(vfs, vfs->overlays[i].path)) {
+				continue;
+			}
+			vfs->overlay_reclaims++;
+			regfs_init_overlay_slot(vfs, i, norm);
+			return (int)i;
+		}
+	}
+	/* 3. LRU eviction of oldest closed overlay slot (keep registry index files resident first) */
+	for (unsigned pass = 0u; pass < 2u; pass++) {
+		int victim = -1;
+		uint64_t best_seq = UINT64_MAX;
+		for (uint32_t i = 0u; i < RW_REGFS_MAX_OVERLAY; i++) {
+			if ((int)i == exclude_idx || regfs_overlay_is_open(vfs, i)) {
+				continue;
+			}
+			if (pass == 0u && regfs_overlay_is_pinned_name(vfs->overlays[i].path)) {
+				continue;
+			}
+			if (victim < 0 || vfs->overlays[i].access_seq < best_seq) {
+				best_seq = vfs->overlays[i].access_seq;
+				victim = (int)i;
+			}
+		}
+		if (victim >= 0) {
+			vfs->overlay_evicts++;
+			regfs_init_overlay_slot(vfs, (uint32_t)victim, norm);
+			return victim;
+		}
+	}
 	return -1;
+}
+
+static int
+regfs_alloc_overlay(struct rw_regfs *vfs, const char *norm)
+{
+	return regfs_alloc_overlay_ex(vfs, norm, -1);
 }
 
 static struct rw_regfs_fd *
@@ -2974,8 +3181,9 @@ regfs_record_path(struct rw_regfs *vfs, const char *norm, bool hit)
 	}
 }
 
-int
-rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t *fd_out)
+static int
+regfs_fopen_inner(struct rw_regfs *vfs, const char *path, const char *mode, int32_t *fd_out,
+    bool track_err)
 {
 	char norm[192];
 	bool want_write = false, want_trunc = false, want_append = false;
@@ -3007,7 +3215,9 @@ rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t
 		}
 	}
 	if (slot < 0) {
-		vfs->open_err++;
+		if (track_err) {
+			vfs->open_err++;
+		}
 		return RW_LIN_EMFILE;
 	}
 
@@ -3015,8 +3225,10 @@ rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t
 	if (want_write) {
 		ov_idx = regfs_alloc_overlay(vfs, norm);
 		if (ov_idx < 0) {
-			vfs->open_err++;
-			regfs_record_path(vfs, norm, false);
+			if (track_err) {
+				vfs->open_err++;
+				regfs_record_path(vfs, norm, false);
+			}
 			return RW_LIN_ENOSPC;
 		}
 		if (want_trunc) {
@@ -3038,6 +3250,7 @@ rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t
 			}
 		}
 		vfs->overlays[ov_idx].deleted = false;
+		vfs->overlays[ov_idx].access_seq = ++vfs->overlay_seq;
 		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
 		vfs->fds[slot].kind = RW_REGFS_FD_OVERLAY;
 		vfs->fds[slot].writable = true;
@@ -3054,10 +3267,13 @@ rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t
 	ov_idx = regfs_find_overlay(vfs, norm);
 	if (ov_idx >= 0) {
 		if (vfs->overlays[ov_idx].deleted) {
-			vfs->open_err++;
-			regfs_record_path(vfs, norm, false);
+			if (track_err) {
+				vfs->open_err++;
+				regfs_record_path(vfs, norm, false);
+			}
 			return RW_LIN_ENOENT;
 		}
+		vfs->overlays[ov_idx].access_seq = ++vfs->overlay_seq;
 		memset(&vfs->fds[slot], 0, sizeof(vfs->fds[slot]));
 		vfs->fds[slot].kind = RW_REGFS_FD_OVERLAY;
 		vfs->fds[slot].overlay_idx = (uint32_t)ov_idx;
@@ -3083,8 +3299,10 @@ rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t
 			regfs_record_path(vfs, norm, true);
 			return 0;
 		}
-		vfs->open_err++;
-		regfs_record_path(vfs, norm, false);
+		if (track_err) {
+			vfs->open_err++;
+			regfs_record_path(vfs, norm, false);
+		}
 		return RW_LIN_ENOENT;
 	}
 
@@ -3122,20 +3340,39 @@ rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t
 		return 0;
 	}
 
-	vfs->open_err++;
-	regfs_record_path(vfs, norm, false);
+	if (track_err) {
+		vfs->open_err++;
+		regfs_record_path(vfs, norm, false);
+	}
 	return RW_LIN_ENOENT;
+}
+
+int
+rw_regfs_fopen(struct rw_regfs *vfs, const char *path, const char *mode, int32_t *fd_out)
+{
+	return regfs_fopen_inner(vfs, path, mode, fd_out, true);
 }
 
 int
 rw_regfs_fclose(struct rw_regfs *vfs, int32_t fd)
 {
 	struct rw_regfs_fd *f = regfs_get_fd(vfs, fd);
+	enum rw_regfs_fd_kind kind;
+	uint32_t ov_idx;
 
 	if (f == NULL) {
 		return RW_LIN_EBADF;
 	}
+	kind = f->kind;
+	ov_idx = f->overlay_idx;
 	memset(f, 0, sizeof(*f));
+	if (kind == RW_REGFS_FD_OVERLAY && ov_idx < RW_REGFS_MAX_OVERLAY &&
+	    vfs->overlays[ov_idx].used && vfs->overlays[ov_idx].deleted &&
+	    !regfs_overlay_is_open(vfs, ov_idx) &&
+	    !regfs_exists_in_ext4(vfs, vfs->overlays[ov_idx].path)) {
+		memset(&vfs->overlays[ov_idx], 0, sizeof(vfs->overlays[ov_idx]));
+		vfs->overlay_reclaims++;
+	}
 	return 0;
 }
 
@@ -3400,8 +3637,9 @@ regfs_is_virt_config_dir(const char *norm)
 	       strcmp(norm, "/etc/sensors/config") == 0;
 }
 
-int
-rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *st_out)
+static int
+regfs_stat_inner(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *st_out,
+    bool track_err)
 {
 	char norm[192];
 	int ov_idx;
@@ -3416,9 +3654,12 @@ rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *s
 	ov_idx = regfs_find_overlay(vfs, norm);
 	if (ov_idx >= 0) {
 		if (vfs->overlays[ov_idx].deleted) {
-			vfs->stat_err++;
+			if (track_err) {
+				vfs->stat_err++;
+			}
 			return RW_LIN_ENOENT;
 		}
+		vfs->overlays[ov_idx].access_seq = ++vfs->overlay_seq;
 		st_out->dev = 1ULL;
 		st_out->ino = (uint64_t)(0x9000 + ov_idx);
 		st_out->mode = RW_REGFS_MODE_REG;
@@ -3446,7 +3687,9 @@ rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *s
 			vfs->stat_ok++;
 			return 0;
 		}
-		vfs->stat_err++;
+		if (track_err) {
+			vfs->stat_err++;
+		}
 		return RW_LIN_ENOENT;
 	}
 
@@ -3503,8 +3746,16 @@ rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *s
 		}
 	}
 
-	vfs->stat_err++;
+	if (track_err) {
+		vfs->stat_err++;
+	}
 	return RW_LIN_ENOENT;
+}
+
+int
+rw_regfs_stat(struct rw_regfs *vfs, const char *path, struct rw_apps_std_stat *st_out)
+{
+	return regfs_stat_inner(vfs, path, st_out, true);
 }
 
 int
@@ -3515,7 +3766,7 @@ rw_regfs_file_exists(struct rw_regfs *vfs, const char *path, uint8_t *exists_out
 	if (vfs == NULL || path == NULL || exists_out == NULL) {
 		return RW_AEE_EBADPARM;
 	}
-	*exists_out = (rw_regfs_stat(vfs, path, &st) == 0) ? 1u : 0u;
+	*exists_out = (regfs_stat_inner(vfs, path, &st, false) == 0) ? 1u : 0u;
 	return 0;
 }
 
@@ -3675,7 +3926,7 @@ rw_regfs_mkdir(struct rw_regfs *vfs, const char *path, int32_t mode)
 	if (vfs == NULL || path == NULL) {
 		return RW_LIN_EINVAL;
 	}
-	if (rw_regfs_stat(vfs, path, &st) == 0) {
+	if (regfs_stat_inner(vfs, path, &st, false) == 0) {
 		return RW_LIN_EEXIST;
 	}
 	return 0;                           /* virtual success, never writes UFS */
@@ -3686,11 +3937,28 @@ rw_regfs_remove(struct rw_regfs *vfs, const char *path)
 {
 	char norm[192];
 	int ov_idx;
+	bool in_ext4;
 
 	if (vfs == NULL || path == NULL) {
 		return RW_LIN_EINVAL;
 	}
 	regfs_normalize_path(path, norm, sizeof(norm));
+	ov_idx = regfs_find_overlay(vfs, norm);
+	in_ext4 = regfs_exists_in_ext4(vfs, norm);
+	if (!in_ext4) {
+		/* Non-ext4 RAM-only file (e.g. fstempfile): reclaim slot immediately if closed, never leak tombstone */
+		if (ov_idx >= 0) {
+			if (!regfs_overlay_is_open(vfs, (uint32_t)ov_idx)) {
+				memset(&vfs->overlays[ov_idx], 0, sizeof(vfs->overlays[ov_idx]));
+				vfs->overlay_reclaims++;
+			} else {
+				vfs->overlays[ov_idx].deleted = true;
+				vfs->overlays[ov_idx].len = 0u;
+			}
+		}
+		return 0;
+	}
+	/* Underlying RO persist ext4 file: keep RAM tombstone so UFS is never mutated */
 	ov_idx = regfs_alloc_overlay(vfs, norm);
 	if (ov_idx >= 0) {
 		vfs->overlays[ov_idx].deleted = true;
@@ -3710,20 +3978,73 @@ rw_regfs_rename(struct rw_regfs *vfs, const char *oldp, const char *newp)
 	}
 	regfs_normalize_path(oldp, onorm, sizeof(onorm));
 	regfs_normalize_path(newp, nnorm, sizeof(nnorm));
+	if (strcmp(onorm, nnorm) == 0) {
+		return 0;
+	}
 	oidx = regfs_find_overlay(vfs, onorm);
 	if (oidx >= 0 && !vfs->overlays[oidx].deleted) {
-		nidx = regfs_alloc_overlay(vfs, nnorm);
+		bool old_open = regfs_overlay_is_open(vfs, (uint32_t)oidx);
+		bool old_ext4 = regfs_exists_in_ext4(vfs, onorm);
+		nidx = regfs_find_overlay(vfs, nnorm);
+		/* Fast path: atomic fstempfile -> registry/<node> in-place rename (0 extra slots, 0 memcpy) */
+		if (nidx < 0 && !old_open && !old_ext4) {
+			rw_copy_str(vfs->overlays[oidx].path, nnorm, sizeof(vfs->overlays[oidx].path));
+			vfs->overlays[oidx].deleted = false;
+			vfs->overlays[oidx].access_seq = ++vfs->overlay_seq;
+			regfs_record_path(vfs, nnorm, true);
+			return 0;
+		}
+		nidx = regfs_alloc_overlay_ex(vfs, nnorm, oidx);
 		if (nidx < 0) {
 			return RW_LIN_ENOSPC;
 		}
 		if (nidx != oidx) {
-			memcpy(vfs->overlays[nidx].data, vfs->overlays[oidx].data, vfs->overlays[oidx].len);
-			vfs->overlays[nidx].len = vfs->overlays[oidx].len;
+			uint32_t cpy = (vfs->overlays[oidx].len <= RW_REGFS_OVERLAY_CAP) ?
+			    vfs->overlays[oidx].len : RW_REGFS_OVERLAY_CAP;
+			if (cpy > 0u) {
+				memcpy(vfs->overlays[nidx].data, vfs->overlays[oidx].data, cpy);
+			}
+			vfs->overlays[nidx].len = cpy;
 			vfs->overlays[nidx].deleted = false;
-			vfs->overlays[oidx].deleted = true;
-			vfs->overlays[oidx].len = 0u;
+			vfs->overlays[nidx].access_seq = ++vfs->overlay_seq;
+			if (!old_open && !old_ext4) {
+				memset(&vfs->overlays[oidx], 0, sizeof(vfs->overlays[oidx]));
+				vfs->overlay_reclaims++;
+			} else {
+				vfs->overlays[oidx].deleted = true;
+				vfs->overlays[oidx].len = 0u;
+			}
 		}
+		regfs_record_path(vfs, nnorm, true);
 		return 0;
+	}
+	if (oidx < 0) {
+		/* Source lives only in RO persist ext4: copy into RAM overlay at new path + mask old path */
+		const char *rel = regfs_strip_persist_prefix(onorm);
+		struct rw_ext4_stat st;
+		if (rel != NULL && vfs->ext4 != NULL && vfs->ext4->mounted &&
+		    rw_ext4_lookup(vfs->ext4, rel, &st) && st.is_reg &&
+		    st.size <= RW_REGFS_OVERLAY_CAP) {
+			nidx = regfs_alloc_overlay_ex(vfs, nnorm, -1);
+			if (nidx < 0) {
+				return RW_LIN_ENOSPC;
+			}
+			size_t got = 0u;
+			if (st.size == 0ULL ||
+			    rw_ext4_read_file(vfs->ext4, st.ino, 0ULL, vfs->overlays[nidx].data,
+			        (size_t)st.size, &got) == 0) {
+				int tidx;
+				vfs->overlays[nidx].len = (uint32_t)got;
+				vfs->overlays[nidx].deleted = false;
+				vfs->overlays[nidx].access_seq = ++vfs->overlay_seq;
+				tidx = regfs_alloc_overlay_ex(vfs, onorm, nidx);
+				if (tidx >= 0 && tidx != nidx) {
+					vfs->overlays[tidx].deleted = true;
+					vfs->overlays[tidx].len = 0u;
+				}
+				regfs_record_path(vfs, nnorm, true);
+			}
+		}
 	}
 	return 0;
 }
@@ -4056,58 +4377,106 @@ static const char *const kRegSearchDirs[4] = {
 static int
 frpc_apps_std_open_search(struct rw_regfs *vfs, const char *name, const char *mode, int32_t *fd_out)
 {
+	char req_norm[192];
 	char full[224];
+	bool want_write = false;
+	bool is_so;
 	int rc;
 
-	if (name == NULL || mode == NULL || fd_out == NULL) {
+	if (vfs == NULL || name == NULL || mode == NULL || fd_out == NULL) {
 		return RW_LIN_EINVAL;
 	}
-	rc = rw_regfs_fopen(vfs, name, mode, fd_out);
-	if (rc == 0 || name[0] == '/') {
+	regfs_normalize_path(name, req_norm, sizeof(req_norm));
+	if (req_norm[0] == '\0') {
+		return RW_LIN_EINVAL;
+	}
+	for (size_t i = 0u; mode[i] != '\0'; i++) {
+		if (mode[i] == 'w' || mode[i] == 'a' || mode[i] == '+') {
+			want_write = true;
+			break;
+		}
+	}
+	if (req_norm[0] == '/' || want_write) {
+		return regfs_fopen_inner(vfs, req_norm, mode, fd_out, true);
+	}
+	rc = regfs_fopen_inner(vfs, req_norm, mode, fd_out, false);
+	if (rc == 0) {
+		return 0;
+	}
+	if (rc == RW_LIN_EMFILE) {
+		vfs->open_err++;
 		return rc;
 	}
+	is_so = regfs_ends_with(req_norm, ".so");
 	for (unsigned i = 0u; i < 4u; i++) {
-		size_t dl = strlen(kRegSearchDirs[i]);
-		size_t nl = strlen(name);
+		size_t dl, nl;
+		/* DSP shared objects (.so) never reside inside persist/sensors/registry/registry/ */
+		if (is_so && i == 3u) {
+			continue;
+		}
+		dl = strlen(kRegSearchDirs[i]);
+		nl = strlen(req_norm);
 		if (dl + 1u + nl + 1u <= sizeof(full)) {
 			memcpy(full, kRegSearchDirs[i], dl);
 			full[dl] = '/';
-			memcpy(full + dl + 1u, name, nl + 1u);
-			rc = rw_regfs_fopen(vfs, full, mode, fd_out);
+			memcpy(full + dl + 1u, req_norm, nl + 1u);
+			rc = regfs_fopen_inner(vfs, full, mode, fd_out, false);
 			if (rc == 0) {
 				return 0;
 			}
+			if (rc == RW_LIN_EMFILE) {
+				vfs->open_err++;
+				return rc;
+			}
 		}
 	}
+	/* Record ONE miss with the requested normalized name rather than 5x synthetic dir misses */
+	vfs->open_err++;
+	regfs_record_path(vfs, req_norm, false);
 	return RW_LIN_ENOENT;
 }
 
 static int
 frpc_apps_std_stat_search(struct rw_regfs *vfs, const char *name, struct rw_apps_std_stat *st_out)
 {
+	char req_norm[192];
 	char full[224];
+	bool is_so;
 	int rc;
 
-	if (name == NULL || st_out == NULL) {
+	if (vfs == NULL || name == NULL || st_out == NULL) {
 		return RW_LIN_EINVAL;
 	}
-	rc = rw_regfs_stat(vfs, name, st_out);
-	if (rc == 0 || name[0] == '/') {
-		return rc;
+	regfs_normalize_path(name, req_norm, sizeof(req_norm));
+	if (req_norm[0] == '\0') {
+		return RW_LIN_EINVAL;
 	}
+	if (req_norm[0] == '/') {
+		return regfs_stat_inner(vfs, req_norm, st_out, true);
+	}
+	rc = regfs_stat_inner(vfs, req_norm, st_out, false);
+	if (rc == 0) {
+		return 0;
+	}
+	is_so = regfs_ends_with(req_norm, ".so");
 	for (unsigned i = 0u; i < 4u; i++) {
-		size_t dl = strlen(kRegSearchDirs[i]);
-		size_t nl = strlen(name);
+		size_t dl, nl;
+		if (is_so && i == 3u) {
+			continue;
+		}
+		dl = strlen(kRegSearchDirs[i]);
+		nl = strlen(req_norm);
 		if (dl + 1u + nl + 1u <= sizeof(full)) {
 			memcpy(full, kRegSearchDirs[i], dl);
 			full[dl] = '/';
-			memcpy(full + dl + 1u, name, nl + 1u);
-			rc = rw_regfs_stat(vfs, full, st_out);
+			memcpy(full + dl + 1u, req_norm, nl + 1u);
+			rc = regfs_stat_inner(vfs, full, st_out, false);
 			if (rc == 0) {
 				return 0;
 			}
 		}
 	}
+	vfs->stat_err++;
 	return RW_LIN_ENOENT;
 }
 
@@ -4805,6 +5174,9 @@ static struct {
 	int32_t                 prox_near;
 	int32_t                 prox_dist;
 	int32_t                 prox_acc;
+	uint32_t                prox_client_refs;
+	bool                    prox_wake_dark;
+	uint64_t                prox_last_poll_ms;
 
 	bool                    mag_valid;
 	int32_t                 mag_mut[3];             /* mx/my/mz in milli-uT (ak0991x) */
@@ -5465,11 +5837,20 @@ sensors_subscribe_slot(enum rw_sensor_kind kind, uint32_t target_hz)
 	} else if (kind == RW_SENSOR_GYRO) {
 		rate_mhz = rw_ssc_pick_gyro_rate_milli_hz(&attr, target_hz ? target_hz : RW_SENSOR_GYRO_HZ_DEFAULT);
 		len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
+	} else if (kind == RW_SENSOR_PROX) {
+		if (!attr.has_stream_type || attr.stream_type == RW_SSC_STREAM_ON_CHANGE) {
+			len = rw_ssc_pb_encode_enable_onchange(uid, pb, sizeof(pb));
+		} else {
+			rate_mhz = (attr.rate_count > 0u && attr.rates_milli_hz[0] > 0u &&
+			    attr.rates_milli_hz[0] <= 10000u) ? attr.rates_milli_hz[0] : 2000u;
+			len = rw_ssc_pb_encode_enable_continuous(uid, rate_mhz, pb, sizeof(pb));
+		}
 	}
 	if (len > 0 && sensors_send_pb(pb, len)) {
 		uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
 		    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG :
-		    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS : 0u;
+		    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS :
+		    (kind == RW_SENSOR_PROX) ? RW_SENSOR_EN_PROX : 0u;
 		lck_mtx_lock(&sensors_lock);
 		g_sns.slots[kind].subscribed = true;
 		g_sns.slots[kind].active_rate_mhz = rate_mhz;
@@ -5496,7 +5877,8 @@ sensors_unsubscribe_slot(enum rw_sensor_kind kind, const char *reason)
 	int len;
 	uint32_t sub_bit = (kind == RW_SENSOR_ACCEL) ? RW_SENSOR_EN_ACCEL :
 	    (kind == RW_SENSOR_MAG) ? RW_SENSOR_EN_MAG :
-	    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS : 0u;
+	    (kind == RW_SENSOR_ALS) ? RW_SENSOR_EN_ALS :
+	    (kind == RW_SENSOR_PROX) ? RW_SENSOR_EN_PROX : 0u;
 
 	lck_mtx_lock(&sensors_lock);
 	was_sub = g_sns.slots[kind].subscribed;
@@ -5543,59 +5925,28 @@ sensors_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, _
 static int
 sensors_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
-	/* Last close of /dev/redwood-sensors: release any leaked on-demand IMU refs immediately */
+	/* Last close of /dev/redwood-sensors: release any leaked on-demand IMU/prox refs immediately */
 	lck_mtx_lock(&sensors_lock);
-	if (g_sns.gyro_client_refs > 0u || g_sns.mag_client_refs > 0u || g_sns.accel_client_refs > 0u) {
+	if (g_sns.gyro_client_refs > 0u || g_sns.mag_client_refs > 0u ||
+	    g_sns.accel_client_refs > 0u || g_sns.prox_client_refs > 0u) {
+		bool had_prox = (g_sns.prox_client_refs > 0u);
 		g_sns.gyro_client_refs = 0u;
 		g_sns.gyro_target_hz = 0u;
 		g_sns.mag_client_refs = 0u;
 		g_sns.mag_target_hz = 0u;
 		g_sns.accel_client_refs = 0u;
 		g_sns.accel_target_hz = 0u;
-		wakeup(&g_sns);
+		g_sns.prox_client_refs = 0u;
+		g_sns.prox_wake_dark = false;
+		if (!g_sns.panel_dark || had_prox) {
+			wakeup(&g_sns);
+		}
 	}
 	lck_mtx_unlock(&sensors_lock);
 	return 0;
 }
 
-static void
-sensors_ctl_update_locked(uint32_t enable, uint32_t rate_hz, uint32_t hz_min, uint32_t hz_max,
-    uint32_t hz_def, uint32_t *refs, uint32_t *target_hz, uint64_t *last_poll_ms, uint64_t now_ms)
-{
-	if (enable != 0u) {
-		uint32_t hz = rate_hz ? rate_hz : hz_def;
-		if (hz < hz_min) {
-			hz = hz_min;
-		}
-		if (hz > hz_max) {
-			hz = hz_max;
-		}
-		if (enable == 2u) {
-			/* Update rate / keepalive without leaking extra refs */
-			if (*refs == 0u) {
-				*refs = 1u;
-				*target_hz = hz;
-			} else if (*refs == 1u || hz > *target_hz) {
-				*target_hz = hz;
-			}
-		} else {
-			if (*refs < 16u) {
-				(*refs)++;
-			}
-			if (*refs == 1u || hz > *target_hz) {
-				*target_hz = hz;
-			}
-		}
-		*last_poll_ms = now_ms;
-	} else {
-		if (*refs > 0u) {
-			(*refs)--;
-		}
-		if (*refs == 0u) {
-			*target_hz = 0u;
-		}
-	}
-}
+_Static_assert(sizeof(struct rw_prox_ctl) == 16u, "rw_prox_ctl ABI must be 16 B");
 
 static uint64_t
 sensors_batch_window_locked(uint64_t since, uint64_t head, uint32_t ring_sz, uint32_t batch_max,
@@ -5625,14 +5976,19 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_GYRO_CTL) {
 		struct rw_gyro_ctl *ctl = (struct rw_gyro_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
+		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
-		sensors_ctl_update_locked(ctl->enable, ctl->rate_hz,
+		wake = rw_sensors_ctl_apply_dark_aware(ctl->enable, ctl->rate_hz,
 		    RW_SENSOR_GYRO_HZ_MIN, RW_SENSOR_GYRO_HZ_MAX, RW_SENSOR_GYRO_HZ_DEFAULT,
-		    &g_sns.gyro_client_refs, &g_sns.gyro_target_hz, &g_sns.gyro_last_poll_ms, now_ms);
+		    g_sns.panel_dark, &g_sns.gyro_client_refs, &g_sns.gyro_target_hz,
+		    &g_sns.gyro_last_poll_ms, now_ms);
 		ctl->active_refs = g_sns.gyro_client_refs;
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_GYRO].active_rate_mhz;
-		wakeup(&g_sns);
+		if (wake || (!g_sns.panel_dark && g_sns.gyro_client_refs > 0u &&
+		    !g_sns.slots[RW_SENSOR_GYRO].subscribed)) {
+			wakeup(&g_sns);
+		}
 		lck_mtx_unlock(&sensors_lock);
 		return 0;
 	}
@@ -5661,14 +6017,19 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_MAG_CTL) {
 		struct rw_mag_ctl *ctl = (struct rw_mag_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
+		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
-		sensors_ctl_update_locked(ctl->enable, ctl->rate_hz,
+		wake = rw_sensors_ctl_apply_dark_aware(ctl->enable, ctl->rate_hz,
 		    RW_SENSOR_MAG_HZ_MIN, RW_SENSOR_MAG_HZ_MAX, RW_SENSOR_MAG_HZ_DEFAULT,
-		    &g_sns.mag_client_refs, &g_sns.mag_target_hz, &g_sns.mag_last_poll_ms, now_ms);
+		    g_sns.panel_dark, &g_sns.mag_client_refs, &g_sns.mag_target_hz,
+		    &g_sns.mag_last_poll_ms, now_ms);
 		ctl->active_refs = g_sns.mag_client_refs;
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_MAG].active_rate_mhz;
-		wakeup(&g_sns);
+		if (wake || (!g_sns.panel_dark && g_sns.mag_client_refs > 0u &&
+		    !g_sns.slots[RW_SENSOR_MAG].subscribed)) {
+			wakeup(&g_sns);
+		}
 		lck_mtx_unlock(&sensors_lock);
 		return 0;
 	}
@@ -5697,15 +6058,19 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 	if (cmd == SNSIOC_ACCEL_CTL) {
 		struct rw_accel_ctl *ctl = (struct rw_accel_ctl *)data;
 		uint64_t now_ms = sensors_now_ms();
+		bool wake;
 
 		lck_mtx_lock(&sensors_lock);
-		sensors_ctl_update_locked(ctl->enable, ctl->rate_hz,
+		wake = rw_sensors_ctl_apply_dark_aware(ctl->enable, ctl->rate_hz,
 		    RW_SENSOR_ACCEL_HIGH_HZ_MIN, RW_SENSOR_ACCEL_HIGH_HZ_MAX,
-		    RW_SENSOR_ACCEL_HIGH_HZ_DEFAULT,
+		    RW_SENSOR_ACCEL_HIGH_HZ_DEFAULT, g_sns.panel_dark,
 		    &g_sns.accel_client_refs, &g_sns.accel_target_hz, &g_sns.accel_last_poll_ms, now_ms);
 		ctl->active_refs = g_sns.accel_client_refs;
 		ctl->applied_mhz = g_sns.slots[RW_SENSOR_ACCEL].active_rate_mhz;
-		wakeup(&g_sns);
+		if (wake || (!g_sns.panel_dark && g_sns.accel_client_refs > 0u &&
+		    !g_sns.slots[RW_SENSOR_ACCEL].subscribed)) {
+			wakeup(&g_sns);
+		}
 		lck_mtx_unlock(&sensors_lock);
 		return 0;
 	}
@@ -5728,6 +6093,53 @@ sensors_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int ffl
 		batch->since_seq = head;
 		batch->count = cnt;
 		batch->dropped = g_sns.accel_dropped;
+		lck_mtx_unlock(&sensors_lock);
+		return 0;
+	}
+	if (cmd == SNSIOC_PROX_CTL) {
+		struct rw_prox_ctl *ctl = (struct rw_prox_ctl *)data;
+		uint64_t now_ms = sensors_now_ms();
+		uint32_t prev_refs;
+		bool prev_wd;
+
+		lck_mtx_lock(&sensors_lock);
+		prev_refs = g_sns.prox_client_refs;
+		prev_wd = g_sns.prox_wake_dark;
+		if (ctl->enable == 1u) {
+			if (g_sns.prox_client_refs < 16u) {
+				g_sns.prox_client_refs++;
+			}
+			if (ctl->wake_dark != 0u) {
+				g_sns.prox_wake_dark = true;
+			}
+			g_sns.prox_last_poll_ms = now_ms;
+		} else if (ctl->enable == 2u) {
+			if (g_sns.prox_client_refs == 0u) {
+				if (!g_sns.panel_dark || ctl->wake_dark != 0u) {
+					g_sns.prox_client_refs = 1u;
+					g_sns.prox_wake_dark = (ctl->wake_dark != 0u);
+					g_sns.prox_last_poll_ms = now_ms;
+				}
+			} else {
+				if (ctl->wake_dark != 0u) {
+					g_sns.prox_wake_dark = true;
+				}
+				g_sns.prox_last_poll_ms = now_ms;
+			}
+		} else {
+			if (g_sns.prox_client_refs > 0u) {
+				g_sns.prox_client_refs--;
+			}
+			if (g_sns.prox_client_refs == 0u) {
+				g_sns.prox_wake_dark = false;
+			}
+		}
+		ctl->active_refs = g_sns.prox_client_refs;
+		ctl->near_state = (g_sns.prox_valid ? 1u : 0u) | (g_sns.prox_near ? 2u : 0u);
+		if (prev_refs != g_sns.prox_client_refs || prev_wd != g_sns.prox_wake_dark ||
+		    (g_sns.prox_client_refs > 0u && !g_sns.slots[RW_SENSOR_PROX].subscribed)) {
+			wakeup(&g_sns);
+		}
 		lck_mtx_unlock(&sensors_lock);
 		return 0;
 	}
@@ -6560,7 +6972,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		uint32_t live_dbv = 0u;
 		uint32_t en, active, want, target_hz, applied_hz;
 		uint32_t mag_hz = 0u, mag_applied_hz = 0u;
-		bool gyro_sub = false, want_gyro = false, gyro_stale = false, mag_stale = false;
+		bool gyro_sub = false, want_gyro = false, gyro_stale = false, mag_stale = false, prox_stale = false;
 		uint32_t gyro_hz = RW_SENSOR_GYRO_HZ_DEFAULT, gyro_applied_hz = 0u;
 		bool do_bl = false, need_attr = false, reg_ok = false, need_mseq_sync = false;
 		uint32_t bl_mn = 0u, bl_mseq = 0u;
@@ -6629,6 +7041,11 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 				g_sns.accel_client_refs = 0u;
 				g_sns.accel_target_hz = 0u;
 			}
+			if (g_sns.prox_client_refs > 0u && now_ms_w > g_sns.prox_last_poll_ms + 10000ULL) {
+				g_sns.prox_client_refs = 0u;
+				g_sns.prox_wake_dark = false;
+				prox_stale = true;
+			}
 		}
 		target_hz = rw_sensors_effective_accel_hz(g_sns.accel_hz, g_sns.accel_client_refs,
 		    g_sns.accel_target_hz);
@@ -6643,6 +7060,10 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			if (g_sns.mag_client_refs > 0u) {
 				want |= RW_SENSOR_EN_MAG;
 			}
+		}
+		if (rw_sensors_want_prox(dark, svc_ok, (en & RW_SENSOR_EN_PROX) != 0u,
+		    g_sns.prox_client_refs, g_sns.prox_wake_dark)) {
+			want |= RW_SENSOR_EN_PROX;
 		}
 		gyro_sub = g_sns.slots[RW_SENSOR_GYRO].subscribed;
 		gyro_hz = g_sns.gyro_target_hz ? g_sns.gyro_target_hz : RW_SENSOR_GYRO_HZ_DEFAULT;
@@ -6660,7 +7081,8 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		}
 		if (!svc_ok) {
 			strlcpy(g_sns.state, "svc_down", sizeof(g_sns.state));
-		} else if (dark && (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_MAG)) != 0u) {
+		} else if (dark && active == 0u &&
+		    (en & (RW_SENSOR_EN_ACCEL | RW_SENSOR_EN_ALS | RW_SENSOR_EN_MAG | RW_SENSOR_EN_PROX)) != 0u) {
 			strlcpy(g_sns.state, "suspended", sizeof(g_sns.state));
 		} else if (active != 0u) {
 			strlcpy(g_sns.state, "streaming", sizeof(g_sns.state));
@@ -6713,6 +7135,10 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 			sensors_unsubscribe_slot(RW_SENSOR_MAG,
 			    dark ? "panel-off" : (mag_stale ? "stale-watchdog" : "disabled"));
 		}
+		if ((active & RW_SENSOR_EN_PROX) != 0u && (want & RW_SENSOR_EN_PROX) == 0u) {
+			sensors_unsubscribe_slot(RW_SENSOR_PROX,
+			    dark ? "panel-off" : (prox_stale ? "stale-watchdog" : "disabled"));
+		}
 		if (gyro_sub && !want_gyro) {
 			sensors_unsubscribe_slot(RW_SENSOR_GYRO,
 			    dark ? "panel-off" : (gyro_stale ? "stale-watchdog" : "idle"));
@@ -6729,6 +7155,9 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 		if ((want & RW_SENSOR_EN_MAG) != 0u &&
 		    ((active & RW_SENSOR_EN_MAG) == 0u || mag_hz != mag_applied_hz)) {
 			sensors_subscribe_slot(RW_SENSOR_MAG, mag_hz ? mag_hz : 10u);
+		}
+		if ((want & RW_SENSOR_EN_PROX) != 0u && (active & RW_SENSOR_EN_PROX) == 0u) {
+			sensors_subscribe_slot(RW_SENSOR_PROX, 0u);
 		}
 		if (want_gyro && (!gyro_sub || gyro_hz != gyro_applied_hz)) {
 			sensors_subscribe_slot(RW_SENSOR_GYRO, gyro_hz);
@@ -6774,7 +7203,8 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 				(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 			}
 			bool coalesce = (v26_coal != 0u);
-			uint32_t any_refs = g_sns.gyro_client_refs + g_sns.mag_client_refs + g_sns.accel_client_refs;
+			uint32_t any_refs = g_sns.gyro_client_refs + g_sns.mag_client_refs +
+			    g_sns.accel_client_refs + g_sns.prox_client_refs;
 			uint32_t base_ms = rw_sensors_worker_sleep_ms(
 			    g_sns.panel_dark, g_sns.active_sub_mask, g_sns.enable_mask,
 			    any_refs, g_sns.slots[RW_SENSOR_GYRO].subscribed);
@@ -6794,6 +7224,7 @@ sensors_worker_thread(__unused void *param, __unused wait_result_t wres)
 	sensors_unsubscribe_slot(RW_SENSOR_ACCEL, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_GYRO, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_ALS, "shutdown");
+	sensors_unsubscribe_slot(RW_SENSOR_PROX, "shutdown");
 	sensors_unsubscribe_slot(RW_SENSOR_MAG, "shutdown");
 	redwood_adsp_qrtr_set_rx(0u, NULL);
 	(void)redwood_adsp_qrtr_del_client(RW_SSC_QRTR_LOCAL_PORT);
@@ -6957,7 +7388,7 @@ sysctl_nx789j_sensor_enable(__unused struct sysctl_oid *oidp, __unused void *arg
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, nx789j_sensor_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_nx789j_sensor_enable, "I", "NX789J SSC Stage 2 bitmask (1=accel 2=als 4=auto_bl 8=raw_dev 16=mag)");
+    NULL, 0, sysctl_nx789j_sensor_enable, "I", "NX789J SSC Stage 2 bitmask (1=accel 2=als 4=auto_bl 8=raw_dev 16=mag 32=prox)");
 
 static int
 sysctl_nx789j_sensor_accel_hz(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,

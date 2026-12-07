@@ -328,7 +328,7 @@ rw_wmm2025_declination_deg(double lat_deg, double lon_deg)
 #define RW_MAG_FIELD_MIN_UT             10.0    /* below 10 uT -> invalid / shielded */
 #define RW_MAG_FIELD_MAX_UT             150.0   /* above 150 uT -> strong local magnet interference */
 #define RW_MAG_RAW_HI_TRIGGER_UT        80.0    /* >80 uT exceeds Earth field (~25..65 uT) -> force hard-iron cal even if a==3 */
-#define RW_MAG_RAW_MAX_UT               300.0   /* hard ceiling rejecting gross local magnet saturation */
+#define RW_MAG_RAW_MAX_UT               350.0   /* hard ceiling rejecting gross local magnet saturation (aligned with verify_sensors_arkit_live.py) */
 #define RW_ACCEL_MIN_G                  0.35    /* reject free-fall / severe shock */
 #define RW_ACCEL_MAX_G                  2.20
 #define RW_COMP_HARD_IRON_SPAN_UT       15.0    /* min axis span before trusting adaptive bias */
@@ -772,30 +772,31 @@ rw_parse_sensor_stats_mag(const char *stats, int32_t *mx_mut, int32_t *my_mut,
 {
 	const char *p;
 	int mx = 0, my = 0, mz = 0, acc = 0;
+	bool ok = false;
 
 	if (stats == NULL) {
 		return false;
 	}
 	p = strstr(stats, "mag_mut=(");
 	if (p != NULL && sscanf(p, "mag_mut=(%d,%d,%d,a=%d)", &mx, &my, &mz, &acc) == 4) {
-		if (mx_mut) *mx_mut = mx;
-		if (my_mut) *my_mut = my;
-		if (mz_mut) *mz_mut = mz;
-		if (acc_out) *acc_out = acc;
-		return true;
-	}
-	p = strstr(stats, "mag_ut=(");
-	if (p != NULL) {
+		ok = true;
+	} else if ((p = strstr(stats, "mag_ut=(")) != NULL) {
 		double dx = 0.0, dy = 0.0, dz = 0.0;
 		if (sscanf(p, "mag_ut=(%lf,%lf,%lf,a=%d)", &dx, &dy, &dz, &acc) == 4) {
-			if (mx_mut) *mx_mut = (int32_t)llround(dx * 1000.0);
-			if (my_mut) *my_mut = (int32_t)llround(dy * 1000.0);
-			if (mz_mut) *mz_mut = (int32_t)llround(dz * 1000.0);
-			if (acc_out) *acc_out = acc;
-			return true;
+			mx = (int)llround(dx * 1000.0);
+			my = (int)llround(dy * 1000.0);
+			mz = (int)llround(dz * 1000.0);
+			ok = true;
 		}
 	}
-	return false;
+	if (!ok) {
+		return false;
+	}
+	if (mx_mut) *mx_mut = mx;
+	if (my_mut) *my_mut = my;
+	if (mz_mut) *mz_mut = mz;
+	if (acc_out) *acc_out = acc;
+	return true;
 }
 
 static inline bool
@@ -1163,6 +1164,7 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 	}
 
 	st->outlier_streak = 0u;
+	memset(&st->gnss, 0, sizeof(st->gnss));
 	st->gnss.source = RW_LOC_SRC_GNSS;
 	st->gnss.lat_deg = lat;
 	st->gnss.lon_deg = lon;
@@ -1179,11 +1181,6 @@ rw_loc_fusion_ingest_gnss(struct rw_loc_fusion_state *st, const struct rw_loc_gp
 	st->gnss.utc_ms = ev->utc_ms;
 	st->gnss.mono_ms = now_mono_ms;
 	st->gnss.sv_tracking = ev->sv_tracking;
-	st->gnss.l5_tracked = 0u;
-	st->gnss.constellation_count = 0u;
-	st->gnss.dual_freq_lock = false;
-	st->gnss.baro_fused = false;
-	st->gnss.dead_reckoning = false;
 	st->has_gnss = true;
 	st->gnss_accepted++;
 	return true;
@@ -1264,6 +1261,76 @@ rw_loc_fusion_select(const struct rw_loc_fusion_state *st, uint64_t now_mono_ms,
 	return RW_LOC_SRC_NONE;
 }
 
+/*
+ * Wave 9: Adaptive empty-batch backoff + post-freeze/dark-resume MAG_CTL keepalive re-arm
+ * + CLDeviceOrientation normalization (pure C, shared verbatim with host ASan+UBSan tests).
+ */
+#define RW_LOC_POLL_ACTIVE_US           50000u  /* 20 Hz while magnetometer streaming */
+#define RW_LOC_POLL_MID_US              150000u /* ~6.7 Hz after 10 empty batches */
+#define RW_LOC_POLL_DEEP_US             250000u /* 4 Hz during dark-screen / idle */
+#define RW_LOC_EMPTY_MID_STREAK         10u
+#define RW_LOC_EMPTY_DEEP_STREAK        25u
+
+static inline uint32_t
+rw_loc_compass_poll_sleep_us(uint32_t empty_streak)
+{
+	if (empty_streak >= RW_LOC_EMPTY_DEEP_STREAK) {
+		return RW_LOC_POLL_DEEP_US;
+	}
+	if (empty_streak >= RW_LOC_EMPTY_MID_STREAK) {
+		return RW_LOC_POLL_MID_US;
+	}
+	return RW_LOC_POLL_ACTIVE_US;
+}
+
+static inline uint32_t
+rw_loc_compass_backoff_step(uint32_t *empty_streak, bool got_samples)
+{
+	uint32_t st = (empty_streak != NULL) ? *empty_streak : 0u;
+
+	if (got_samples) {
+		st = 0u;
+	} else if (st < 1000u) {
+		st++;
+	}
+	if (empty_streak != NULL) {
+		*empty_streak = st;
+	}
+	return rw_loc_compass_poll_sleep_us(st);
+}
+
+static inline bool
+rw_loc_compass_rearm_step(uint32_t *rearm_streak, bool got_samples)
+{
+	uint32_t st = (rearm_streak != NULL) ? *rearm_streak : 0u;
+	bool fire = false;
+
+	if (got_samples) {
+		st = 0u;
+	} else {
+		st++;
+		if (st == 6u || st == RW_LOC_EMPTY_DEEP_STREAK) {
+			fire = true;
+		} else if (st >= RW_LOC_EMPTY_DEEP_STREAK + 12u) {
+			st = RW_LOC_EMPTY_DEEP_STREAK;
+			fire = true;
+		}
+	}
+	if (rearm_streak != NULL) {
+		*rearm_streak = st;
+	}
+	return fire;
+}
+
+static inline int32_t
+rw_loc_normalize_heading_orient(int64_t raw_orient)
+{
+	if (raw_orient >= RW_CL_ORIENT_PORTRAIT && raw_orient <= RW_CL_ORIENT_LANDSCAPE_RIGHT) {
+		return (int32_t)raw_orient;
+	}
+	return RW_CL_ORIENT_PORTRAIT;
+}
+
 /* ========================================================================== *
  * Darwin / iOS 26 Runtime Integration (arm64e dylib only; skipped in tests)  *
  * ========================================================================== */
@@ -1321,6 +1388,14 @@ say(const char *fmt, ...)
 	}
 }
 
+static void
+rw_objc_rel(id obj)
+{
+	if (obj != nil) {
+		((void (*)(id, SEL))objc_msgSend)(obj, sel_registerName("release"));
+	}
+}
+
 static bool
 rw_responds(id obj, SEL sel)
 {
@@ -1362,8 +1437,6 @@ rw_locationd_init(void)
 	CFPropertyListRef cur;
 	bool seeded = false;
 	int enabled_state = -1;
-	int wifi_loc_sup = -1;
-	int wifi_svc_sup = -1;
 	void *pool = objc_autoreleasePoolPush();
 
 	rw_mkdir_p("/private/var/root/Library/Caches/locationd", 0755);
@@ -1376,13 +1449,14 @@ rw_locationd_init(void)
 	 *                          CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost)
 	 * Only seed true if completely absent (NULL) on a fresh boot; NEVER override explicit user false!
 	 */
-	cur = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
-	    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
+	CFStringRef k_en = CFSTR("LocationServicesEnabledIn8.0");
+	CFStringRef k_dom = CFSTR("com.apple.locationd");
+	CFStringRef k_mob = CFSTR("mobile");
+
+	cur = CFPreferencesCopyValue(k_en, k_dom, k_mob, kCFPreferencesCurrentHost);
 	if (cur == NULL) {
-		CFPreferencesSetValue(CFSTR("LocationServicesEnabledIn8.0"),
-		    kCFBooleanTrue, CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
-		(void)CFPreferencesSynchronize(CFSTR("com.apple.locationd"),
-		    CFSTR("mobile"), kCFPreferencesCurrentHost);
+		CFPreferencesSetValue(k_en, kCFBooleanTrue, k_dom, k_mob, kCFPreferencesCurrentHost);
+		(void)CFPreferencesSynchronize(k_dom, k_mob, kCFPreferencesCurrentHost);
 		seeded = true;
 		enabled_state = 1;
 	} else {
@@ -1392,6 +1466,8 @@ rw_locationd_init(void)
 		CFRelease(cur);
 	}
 
+	int wifi_loc_sup = -1;
+	int wifi_svc_sup = -1;
 	Class wlp = objc_getClass("CLWifiLocationProviderAdapter");
 	Class wsv = objc_getClass("CLWifiServiceAdapter");
 	SEL s_sup = sel_registerName("isSupported");
@@ -1437,6 +1513,7 @@ static struct rw_mgr_slot g_mgrs[RW_MAX_HEADING_MANAGERS];
 static struct rw_cm_slot g_cm_mgrs[RW_MAX_CM_MANAGERS];
 static struct rw_compass_state g_compass;
 static struct rw_loc_fusion_state g_fusion;
+static int32_t g_heading_orient; /* 0 in __bss (normalized to RW_CL_ORIENT_PORTRAIT on read; zero __DATA page bloat!) */
 
 typedef BOOL     (*fn_cls_bool_t)(id, SEL);
 typedef uint64_t (*fn_cls_u64_t)(id, SEL);
@@ -1445,21 +1522,25 @@ typedef void     (*fn_void_id_t)(id, SEL, id);
 typedef void     (*fn_void_u64_t)(id, SEL, uint64_t);
 typedef id       (*fn_id_t)(id, SEL);
 
-static fn_cls_bool_t g_orig_cls_heading_avail = NULL;
-static fn_cls_bool_t g_orig_inst_heading_avail = NULL;
-static fn_void_t     g_orig_start_heading = NULL;
-static fn_void_t     g_orig_stop_heading = NULL;
-static fn_id_t       g_orig_get_heading = NULL;
-static fn_void_id_t  g_orig_on_client_heading = NULL;
-static fn_void_t     g_orig_dealloc = NULL;
+enum {
+	RW_ORIG_CL_CLS_AVAIL = 0,
+	RW_ORIG_CL_INST_AVAIL,
+	RW_ORIG_CL_START,
+	RW_ORIG_CL_STOP,
+	RW_ORIG_CL_GET,
+	RW_ORIG_CL_ON_EVT,
+	RW_ORIG_CL_DEALLOC,
+	RW_ORIG_CM_AVAIL,
+	RW_ORIG_CM_FRAMES,
+	RW_ORIG_CM_START,
+	RW_ORIG_CM_START_REF,
+	RW_ORIG_CM_STOP,
+	RW_ORIG_CM_DM,
+	RW_ORIG_CM_DEALLOC,
+	RW_ORIG_COUNT
+};
 
-static fn_cls_bool_t g_orig_cm_avail = NULL;
-static fn_cls_u64_t  g_orig_cm_frames = NULL;
-static fn_void_t     g_orig_cm_start = NULL;
-static fn_void_u64_t g_orig_cm_start_ref = NULL;
-static fn_void_t     g_orig_cm_stop = NULL;
-static fn_id_t       g_orig_cm_dm = NULL;
-static fn_void_t     g_orig_cm_dealloc = NULL;
+static IMP g_orig[RW_ORIG_COUNT];
 
 static bool
 rw_sensors_available_on_device(void)
@@ -1557,12 +1638,30 @@ struct rw_heading_dispatch_ctx {
 	id mgrs[RW_MAX_HEADING_MANAGERS]; /* strongly retained via objc_loadWeakRetained; released in main cb */
 };
 
+static int32_t
+rw_read_heading_orient(id mgr)
+{
+	SEL s_ho = sel_registerName("headingOrientation");
+	if (rw_responds(mgr, s_ho)) {
+		return rw_loc_normalize_heading_orient(
+		    (int64_t)((int (*)(id, SEL))objc_msgSend)(mgr, s_ho));
+	}
+	return RW_CL_ORIENT_PORTRAIT;
+}
+
+static inline bool
+rw_loc_mag_ctl(int fd, uint32_t en)
+{
+	struct rw_loc_imu_ctl ctl = { .enable = en, .rate_hz = en ? 50u : 0u };
+	return (fd >= 0) && (ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl) == 0);
+}
+
 static void
 rw_dispatch_heading_main_cb(void *raw_ctx)
 {
 	struct rw_heading_dispatch_ctx *ctx = (struct rw_heading_dispatch_ctx *)raw_ctx;
 	void *pool;
-	SEL s_del, s_cb, s_loc, s_coord, s_hacc, s_hfilt, s_ret, s_rel;
+	SEL s_del, s_cb, s_loc, s_coord, s_hacc, s_hfilt, s_ret;
 
 	if (ctx == NULL) {
 		return;
@@ -1575,7 +1674,6 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 	s_hacc = sel_registerName("horizontalAccuracy");
 	s_hfilt = sel_registerName("headingFilter");
 	s_ret = sel_registerName("retain");
-	s_rel = sel_registerName("release");
 
 	for (unsigned i = 0u; i < ctx->count; i++) {
 		id mgr = ctx->mgrs[i]; /* strongly retained until loop iteration end */
@@ -1594,7 +1692,7 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 		}
 		os_unfair_lock_unlock(&g_loc_lock);
 		if (!still_active) {
-			((void (*)(id, SEL))objc_msgSend)(mgr, s_rel);
+			rw_objc_rel(mgr);
 			continue;
 		}
 
@@ -1621,10 +1719,11 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 		if (rw_responds(mgr, s_hfilt)) {
 			filter_deg = ((double (*)(id, SEL))objc_msgSend)(mgr, s_hfilt);
 		}
+		int32_t norm_o = rw_read_heading_orient(mgr);
 
 		id heading = rw_make_cl_heading(&ctx->ch);
 		if (heading == nil) {
-			((void (*)(id, SEL))objc_msgSend)(mgr, s_rel);
+			rw_objc_rel(mgr);
 			continue;
 		}
 
@@ -1633,6 +1732,7 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 		id new_h_ret = ((id (*)(id, SEL))objc_msgSend)(heading, s_ret);
 
 		os_unfair_lock_lock(&g_loc_lock);
+		g_heading_orient = norm_o;
 		for (unsigned j = 0u; j < RW_MAX_HEADING_MANAGERS; j++) {
 			if (g_mgrs[j].mgr_key == key && !g_mgrs[j].native_seen) {
 				should_deliver = rw_heading_filter_should_deliver(
@@ -1646,12 +1746,8 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 		os_unfair_lock_unlock(&g_loc_lock);
 
 		/* Always release ObjC objects strictly OUTSIDE os_unfair_lock */
-		if (old_h != nil) {
-			((void (*)(id, SEL))objc_msgSend)(old_h, s_rel);
-		}
-		if (new_h_ret != nil) {
-			((void (*)(id, SEL))objc_msgSend)(new_h_ret, s_rel);
-		}
+		rw_objc_rel(old_h);
+		rw_objc_rel(new_h_ret);
 
 		if (should_deliver && rw_responds(mgr, s_del)) {
 			id del = ((id (*)(id, SEL))objc_msgSend)(mgr, s_del);
@@ -1659,8 +1755,8 @@ rw_dispatch_heading_main_cb(void *raw_ctx)
 				((void (*)(id, SEL, id, id))objc_msgSend)(del, s_cb, mgr, heading);
 			}
 		}
-		((void (*)(id, SEL))objc_msgSend)(heading, s_rel);
-		((void (*)(id, SEL))objc_msgSend)(mgr, s_rel);
+		rw_objc_rel(heading);
+		rw_objc_rel(mgr);
 	}
 	objc_autoreleasePoolPop(pool);
 	free(ctx);
@@ -1695,11 +1791,8 @@ rw_dispatch_heading_on_main(struct rw_cl_client_heading ch)
 	}
 	os_unfair_lock_unlock(&g_loc_lock);
 
-	if (reaped_cnt > 0u) {
-		SEL s_rel = sel_registerName("release");
-		for (unsigned i = 0u; i < reaped_cnt; i++) {
-			((void (*)(id, SEL))objc_msgSend)(reaped_headings[i], s_rel);
-		}
+	for (unsigned i = 0u; i < reaped_cnt; i++) {
+		rw_objc_rel(reaped_headings[i]);
 	}
 	if (ctx->count == 0u) {
 		free(ctx);
@@ -1747,10 +1840,11 @@ rw_compass_reader_thread(void *arg)
 {
 	int fd = -1;
 	int gps_fd = -1;
-	int32_t last_orient = RW_CL_ORIENT_PORTRAIT;
 	bool has_last_emit = false;
 	uint64_t last_emit_mono_ms = 0u;
 	bool mag_ctl_held = false;
+	uint32_t empty_streak = 0u;
+	uint32_t rearm_streak = 0u;
 	uint64_t accel_seq = 0ULL;
 	uint64_t mag_seq = 0ULL;
 	char stats_buf[1280];
@@ -1759,12 +1853,7 @@ rw_compass_reader_thread(void *arg)
 	pthread_setname_np("redwood compass");
 
 	fd = open(RW_LOC_SENSORS_DEV_PATH, O_RDONLY | O_NONBLOCK);
-	if (fd >= 0) {
-		struct rw_loc_imu_ctl ctl = { .enable = 1u, .rate_hz = 50u };
-		if (ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl) == 0) {
-			mag_ctl_held = true;
-		}
-	}
+	mag_ctl_held = rw_loc_mag_ctl(fd, 1u);
 	gps_fd = open(RW_LOC_GPS_DEV_PATH, O_RDONLY | O_NONBLOCK);
 
 	for (;;) {
@@ -1818,7 +1907,8 @@ rw_compass_reader_thread(void *arg)
 		    rw_rate_limit_allow(&has_last_emit, &last_emit_mono_ms, rw_mono_uptime_ms(), 100ULL)) {
 			struct rw_cl_client_heading ch;
 			os_unfair_lock_lock(&g_loc_lock);
-			bool ok = rw_compass_compute_heading(&g_compass, last_orient,
+			bool ok = rw_compass_compute_heading(&g_compass,
+			    rw_loc_normalize_heading_orient(g_heading_orient),
 			    (double)CFAbsoluteTimeGetCurrent(), &ch);
 			os_unfair_lock_unlock(&g_loc_lock);
 			if (ok) {
@@ -1826,13 +1916,18 @@ rw_compass_reader_thread(void *arg)
 			}
 		}
 
-		usleep(50000u);
+		{
+			uint32_t sleep_us = rw_loc_compass_backoff_step(&empty_streak, updated_mag);
+			if (rw_loc_compass_rearm_step(&rearm_streak, updated_mag) && rw_loc_mag_ctl(fd, 2u)) {
+				mag_ctl_held = true;
+			}
+			usleep(sleep_us);
+		}
 	}
 
 	if (fd >= 0) {
 		if (mag_ctl_held) {
-			struct rw_loc_imu_ctl ctl = { .enable = 0u };
-			(void)ioctl(fd, RW_LOC_SNSIOC_MAG_CTL, &ctl);
+			(void)rw_loc_mag_ctl(fd, 0u);
 		}
 		close(fd);
 	}
@@ -1843,21 +1938,23 @@ rw_compass_reader_thread(void *arg)
 }
 
 static BOOL
+rw_avail_common(id self, SEL cmd, unsigned orig_idx, bool abi_ok)
+{
+	fn_cls_bool_t orig = (fn_cls_bool_t)g_orig[orig_idx];
+	return ((orig != NULL && orig(self, cmd)) ||
+	        (abi_ok && rw_sensors_available_on_device())) ? YES : NO;
+}
+
+static BOOL
 rw_cls_heading_available(id self, SEL cmd)
 {
-	if (g_orig_cls_heading_avail != NULL && g_orig_cls_heading_avail(self, cmd)) {
-		return YES;
-	}
-	return (g_heading_abi_ok && rw_sensors_available_on_device()) ? YES : NO;
+	return rw_avail_common(self, cmd, RW_ORIG_CL_CLS_AVAIL, g_heading_abi_ok);
 }
 
 static BOOL
 rw_inst_heading_available(id self, SEL cmd)
 {
-	if (g_orig_inst_heading_avail != NULL && g_orig_inst_heading_avail(self, cmd)) {
-		return YES;
-	}
-	return (g_heading_abi_ok && rw_sensors_available_on_device()) ? YES : NO;
+	return rw_avail_common(self, cmd, RW_ORIG_CL_INST_AVAIL, g_heading_abi_ok);
 }
 
 static void
@@ -1885,9 +1982,7 @@ rw_cl_detach(id self)
 	old_h = rw_remove_mgr_locked(self);
 	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
-	if (old_h != nil) {
-		((void (*)(id, SEL))objc_msgSend)(old_h, sel_registerName("release"));
-	}
+	rw_objc_rel(old_h);
 }
 
 static void
@@ -1896,14 +1991,17 @@ rw_start_updating_heading(id self, SEL cmd)
 	bool start_thread = false;
 	uintptr_t key = (uintptr_t)self;
 
-	if (g_orig_start_heading != NULL) {
-		g_orig_start_heading(self, cmd);
+	fn_void_t orig = (fn_void_t)g_orig[RW_ORIG_CL_START];
+	if (orig != NULL) {
+		orig(self, cmd);
 	}
 	if (!g_heading_abi_ok || self == nil) {
 		return;
 	}
+	int32_t norm_o = rw_read_heading_orient(self);
 
 	os_unfair_lock_lock(&g_loc_lock);
+	g_heading_orient = norm_o;
 	bool found = false;
 	for (unsigned i = 0u; i < RW_MAX_HEADING_MANAGERS; i++) {
 		if (g_mgrs[i].mgr_key == key) {
@@ -1929,27 +2027,39 @@ rw_start_updating_heading(id self, SEL cmd)
 }
 
 static void
+rw_cm_detach(id mgr);
+
+static void
+rw_detach_and_call(id self, SEL cmd, unsigned orig_idx, bool is_cm)
+{
+	fn_void_t orig = (fn_void_t)g_orig[orig_idx];
+	if (is_cm) {
+		rw_cm_detach(self);
+	} else {
+		rw_cl_detach(self);
+	}
+	if (orig != NULL) {
+		orig(self, cmd);
+	}
+}
+
+static void
 rw_stop_updating_heading(id self, SEL cmd)
 {
-	rw_cl_detach(self);
-	if (g_orig_stop_heading != NULL) {
-		g_orig_stop_heading(self, cmd);
-	}
+	rw_detach_and_call(self, cmd, RW_ORIG_CL_STOP, false);
 }
 
 static void
 rw_mgr_dealloc(id self, SEL cmd)
 {
-	rw_cl_detach(self);
-	if (g_orig_dealloc != NULL) {
-		g_orig_dealloc(self, cmd);
-	}
+	rw_detach_and_call(self, cmd, RW_ORIG_CL_DEALLOC, false);
 }
 
 static id
 rw_get_heading(id self, SEL cmd)
 {
-	id native_h = (g_orig_get_heading != NULL) ? g_orig_get_heading(self, cmd) : nil;
+	fn_id_t orig = (fn_id_t)g_orig[RW_ORIG_CL_GET];
+	id native_h = (orig != NULL) ? orig(self, cmd) : nil;
 	if (native_h != nil) {
 		return native_h;
 	}
@@ -1983,63 +2093,76 @@ rw_on_client_event_heading(id self, SEL cmd, id evt)
 	rw_reader_ctl_on_stop(&g_reader_ctl, rw_active_mgr_count_locked());
 	os_unfair_lock_unlock(&g_loc_lock);
 
-	if (g_orig_on_client_heading != NULL) {
-		g_orig_on_client_heading(self, cmd, evt);
+	fn_void_id_t orig = (fn_void_id_t)g_orig[RW_ORIG_CL_ON_EVT];
+	if (orig != NULL) {
+		orig(self, cmd, evt);
 	}
 }
 
-static IMP
-rw_swizzle(Class cls, bool is_cls, const char *sel_name, IMP imp, int *cnt)
-{
-	SEL s = sel_registerName(sel_name);
-	Method m = is_cls ? class_getClassMethod(cls, s) : class_getInstanceMethod(cls, s);
-	if (m == NULL) {
-		return NULL;
-	}
-	if (cnt != NULL) {
-		(*cnt)++;
-	}
-	return method_setImplementation(m, imp);
-}
+struct rw_swizzle_spec {
+	const char *sel;
+	IMP         imp;
+	uint8_t     idx;
+	bool        is_cls;
+};
 
 static void
-rw_try_hook_corelocation(void)
+rw_try_hook_group(bool *hooked, bool *abi_ok, const char *cls_name, const char *abi_cls,
+    const char *abi_sel, bool is_dm, const struct rw_swizzle_spec *specs,
+    unsigned n, const char *label, const char *abi_tag)
 {
 	os_unfair_lock_lock(&g_loc_lock);
-	if (g_cl_hooked) {
+	if (*hooked) {
 		os_unfair_lock_unlock(&g_loc_lock);
 		return;
 	}
-	Class clm = objc_getClass("CLLocationManager");
-	Class clh = objc_getClass("CLHeading");
-	if (clm == Nil || clh == Nil) {
+	Class target = objc_getClass(cls_name);
+	Class abi_c = objc_getClass(abi_cls);
+	if (target == Nil || abi_c == Nil) {
 		os_unfair_lock_unlock(&g_loc_lock);
 		return;
 	}
-
-	Method m_init_h = class_getInstanceMethod(clh, sel_registerName("initWithClientHeading:"));
-	g_heading_abi_ok = (m_init_h != NULL) &&
-	    rw_loc_verify_heading_type_encoding(method_getTypeEncoding(m_init_h));
+	Method m_abi = class_getInstanceMethod(abi_c, sel_registerName(abi_sel));
+	const char *enc = (m_abi != NULL) ? method_getTypeEncoding(m_abi) : NULL;
+	*abi_ok = (enc != NULL) && (is_dm ? rw_loc_verify_dm_type_encoding(enc) :
+	    rw_loc_verify_heading_type_encoding(enc));
 
 	int hooks = 0;
-	g_orig_cls_heading_avail  = (fn_cls_bool_t)rw_swizzle(clm, true,  "headingAvailable",       (IMP)rw_cls_heading_available,  &hooks);
-	g_orig_inst_heading_avail = (fn_cls_bool_t)rw_swizzle(clm, false, "headingAvailable",       (IMP)rw_inst_heading_available, &hooks);
-	g_orig_start_heading      = (fn_void_t)    rw_swizzle(clm, false, "startUpdatingHeading",   (IMP)rw_start_updating_heading, &hooks);
-	g_orig_stop_heading       = (fn_void_t)    rw_swizzle(clm, false, "stopUpdatingHeading",    (IMP)rw_stop_updating_heading,  &hooks);
-	g_orig_get_heading        = (fn_id_t)      rw_swizzle(clm, false, "heading",                (IMP)rw_get_heading,            &hooks);
-	g_orig_on_client_heading  = (fn_void_id_t) rw_swizzle(clm, false, "onClientEventHeading:",  (IMP)rw_on_client_event_heading,&hooks);
-	g_orig_dealloc            = (fn_void_t)    rw_swizzle(clm, false, "dealloc",                (IMP)rw_mgr_dealloc,            &hooks);
-
+	for (unsigned i = 0u; i < n; i++) {
+		SEL s = sel_registerName(specs[i].sel);
+		Method m = specs[i].is_cls ? class_getClassMethod(target, s) : class_getInstanceMethod(target, s);
+		if (m != NULL) {
+			g_orig[specs[i].idx] = method_setImplementation(m, specs[i].imp);
+			hooks++;
+		}
+	}
 	if (!g_state_inited) {
 		rw_compass_init(&g_compass);
 		rw_loc_fusion_init(&g_fusion);
 		g_state_inited = true;
 	}
-	g_cl_hooked = true;
+	*hooked = true;
 	os_unfair_lock_unlock(&g_loc_lock);
 
-	say("[redwood26-location] %s CoreLocation heading bridge armed (hooks=%d, abi88=%d)\n",
-	    getprogname() ? getprogname() : "?", hooks, g_heading_abi_ok ? 1 : 0);
+	say("[redwood26-location] %s %s armed (hooks=%d, %s=%d)\n",
+	    getprogname() ? getprogname() : "?", label, hooks, abi_tag, *abi_ok ? 1 : 0);
+}
+
+static inline void
+rw_try_hook_corelocation(void)
+{
+	static const struct rw_swizzle_spec kClSpecs[7] = {
+		{ "headingAvailable",      (IMP)rw_cls_heading_available,  RW_ORIG_CL_CLS_AVAIL,  true  },
+		{ "headingAvailable",      (IMP)rw_inst_heading_available, RW_ORIG_CL_INST_AVAIL, false },
+		{ "startUpdatingHeading",  (IMP)rw_start_updating_heading, RW_ORIG_CL_START,      false },
+		{ "stopUpdatingHeading",   (IMP)rw_stop_updating_heading,  RW_ORIG_CL_STOP,       false },
+		{ "heading",               (IMP)rw_get_heading,            RW_ORIG_CL_GET,        false },
+		{ "onClientEventHeading:", (IMP)rw_on_client_event_heading,RW_ORIG_CL_ON_EVT,     false },
+		{ "dealloc",               (IMP)rw_mgr_dealloc,            RW_ORIG_CL_DEALLOC,    false },
+	};
+	rw_try_hook_group(&g_cl_hooked, &g_heading_abi_ok, "CLLocationManager", "CLHeading",
+	    "initWithClientHeading:", false, kClSpecs, 7u,
+	    "CoreLocation heading bridge", "abi88");
 }
 
 /* ---- Native-yielding CMMotionManager DeviceMotion fallback (Compass / Maps / Weather) ---- */
@@ -2095,22 +2218,23 @@ rw_cm_start_common(id self, uint64_t ref_frame)
 static BOOL
 rw_cm_is_dm_available(id self, SEL cmd)
 {
-	return (g_orig_cm_avail != NULL && g_orig_cm_avail(self, cmd)) ||
-	       (g_dm_abi_ok && rw_sensors_available_on_device());
+	return rw_avail_common(self, cmd, RW_ORIG_CM_AVAIL, g_dm_abi_ok);
 }
 
 static uint64_t
 rw_cm_avail_ref_frames(id self, SEL cmd)
 {
-	uint64_t orig = (g_orig_cm_frames != NULL) ? g_orig_cm_frames(self, cmd) : 0ULL;
+	fn_cls_u64_t orig_fn = (fn_cls_u64_t)g_orig[RW_ORIG_CM_FRAMES];
+	uint64_t orig = (orig_fn != NULL) ? orig_fn(self, cmd) : 0ULL;
 	return (g_dm_abi_ok && rw_sensors_available_on_device()) ? (orig | 0xFULL) : orig;
 }
 
 static void
 rw_cm_start_dm(id self, SEL cmd)
 {
-	if (g_orig_cm_start != NULL) {
-		g_orig_cm_start(self, cmd);
+	fn_void_t orig = (fn_void_t)g_orig[RW_ORIG_CM_START];
+	if (orig != NULL) {
+		orig(self, cmd);
 	}
 	rw_cm_start_common(self, 4ULL);
 }
@@ -2118,8 +2242,9 @@ rw_cm_start_dm(id self, SEL cmd)
 static void
 rw_cm_start_dm_ref(id self, SEL cmd, uint64_t ref_frame)
 {
-	if (g_orig_cm_start_ref != NULL) {
-		g_orig_cm_start_ref(self, cmd, ref_frame);
+	fn_void_u64_t orig = (fn_void_u64_t)g_orig[RW_ORIG_CM_START_REF];
+	if (orig != NULL) {
+		orig(self, cmd, ref_frame);
 	}
 	rw_cm_start_common(self, ref_frame);
 }
@@ -2127,25 +2252,20 @@ rw_cm_start_dm_ref(id self, SEL cmd, uint64_t ref_frame)
 static void
 rw_cm_stop_dm(id self, SEL cmd)
 {
-	rw_cm_detach(self);
-	if (g_orig_cm_stop != NULL) {
-		g_orig_cm_stop(self, cmd);
-	}
+	rw_detach_and_call(self, cmd, RW_ORIG_CM_STOP, true);
 }
 
 static void
 rw_cm_dealloc(id self, SEL cmd)
 {
-	rw_cm_detach(self);
-	if (g_orig_cm_dealloc != NULL) {
-		g_orig_cm_dealloc(self, cmd);
-	}
+	rw_detach_and_call(self, cmd, RW_ORIG_CM_DEALLOC, true);
 }
 
 static id
 rw_cm_get_device_motion(id self, SEL cmd)
 {
-	id native_dm = (g_orig_cm_dm != NULL) ? g_orig_cm_dm(self, cmd) : nil;
+	fn_id_t orig = (fn_id_t)g_orig[RW_ORIG_CM_DM];
+	id native_dm = (orig != NULL) ? orig(self, cmd) : nil;
 	uintptr_t key = (uintptr_t)self;
 
 	if (native_dm != nil) {
@@ -2207,45 +2327,32 @@ rw_cm_get_device_motion(id self, SEL cmd)
 	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
 }
 
-static void
+static inline void
 rw_try_hook_coremotion(void)
 {
-	os_unfair_lock_lock(&g_loc_lock);
-	if (g_cm_hooked) {
-		os_unfair_lock_unlock(&g_loc_lock);
-		return;
+	static const struct rw_swizzle_spec kCmSpecs[7] = {
+		{ "isDeviceMotionAvailable",                      (IMP)rw_cm_is_dm_available,   RW_ORIG_CM_AVAIL,     false },
+		{ "availableAttitudeReferenceFrames",             (IMP)rw_cm_avail_ref_frames,  RW_ORIG_CM_FRAMES,    true  },
+		{ "startDeviceMotionUpdates",                     (IMP)rw_cm_start_dm,          RW_ORIG_CM_START,     false },
+		{ "startDeviceMotionUpdatesUsingReferenceFrame:", (IMP)rw_cm_start_dm_ref,      RW_ORIG_CM_START_REF, false },
+		{ "stopDeviceMotionUpdates",                      (IMP)rw_cm_stop_dm,           RW_ORIG_CM_STOP,      false },
+		{ "deviceMotion",                                 (IMP)rw_cm_get_device_motion, RW_ORIG_CM_DM,        false },
+		{ "dealloc",                                      (IMP)rw_cm_dealloc,           RW_ORIG_CM_DEALLOC,   false },
+	};
+	rw_try_hook_group(&g_cm_hooked, &g_dm_abi_ok, "CMMotionManager", "CMDeviceMotion",
+	    "initWithDeviceMotion:internal:timestamp:", true, kCmSpecs, 7u,
+	    "CoreMotion fallback", "dm_abi");
+}
+
+static void
+rw_try_hook_all(void)
+{
+	if (!g_cl_hooked) {
+		rw_try_hook_corelocation();
 	}
-	Class cmm = objc_getClass("CMMotionManager");
-	Class cmdm = objc_getClass("CMDeviceMotion");
-	if (cmm == Nil || cmdm == Nil) {
-		os_unfair_lock_unlock(&g_loc_lock);
-		return;
+	if (!g_cm_hooked) {
+		rw_try_hook_coremotion();
 	}
-
-	Method m_init_dm = class_getInstanceMethod(cmdm,
-	    sel_registerName("initWithDeviceMotion:internal:timestamp:"));
-	g_dm_abi_ok = (m_init_dm != NULL) &&
-	    rw_loc_verify_dm_type_encoding(method_getTypeEncoding(m_init_dm));
-
-	int hooks = 0;
-	g_orig_cm_avail     = (fn_cls_bool_t)rw_swizzle(cmm, false, "isDeviceMotionAvailable",                      (IMP)rw_cm_is_dm_available, &hooks);
-	g_orig_cm_frames    = (fn_cls_u64_t) rw_swizzle(cmm, true,  "availableAttitudeReferenceFrames",             (IMP)rw_cm_avail_ref_frames,&hooks);
-	g_orig_cm_start     = (fn_void_t)    rw_swizzle(cmm, false, "startDeviceMotionUpdates",                     (IMP)rw_cm_start_dm,        &hooks);
-	g_orig_cm_start_ref = (fn_void_u64_t)rw_swizzle(cmm, false, "startDeviceMotionUpdatesUsingReferenceFrame:", (IMP)rw_cm_start_dm_ref,    &hooks);
-	g_orig_cm_stop      = (fn_void_t)    rw_swizzle(cmm, false, "stopDeviceMotionUpdates",                      (IMP)rw_cm_stop_dm,         &hooks);
-	g_orig_cm_dm        = (fn_id_t)      rw_swizzle(cmm, false, "deviceMotion",                                 (IMP)rw_cm_get_device_motion,&hooks);
-	g_orig_cm_dealloc   = (fn_void_t)    rw_swizzle(cmm, false, "dealloc",                                      (IMP)rw_cm_dealloc,         &hooks);
-
-	if (!g_state_inited) {
-		rw_compass_init(&g_compass);
-		rw_loc_fusion_init(&g_fusion);
-		g_state_inited = true;
-	}
-	g_cm_hooked = true;
-	os_unfair_lock_unlock(&g_loc_lock);
-
-	say("[redwood26-location] %s CoreMotion fallback armed (hooks=%d, dm_abi=%d)\n",
-	    getprogname() ? getprogname() : "?", hooks, g_dm_abi_ok ? 1 : 0);
 }
 
 static void
@@ -2253,12 +2360,7 @@ rw_location_add_image_cb(const struct mach_header *header, intptr_t slide)
 {
 	(void)header;
 	(void)slide;
-	if (!g_cl_hooked) {
-		rw_try_hook_corelocation();
-	}
-	if (!g_cm_hooked) {
-		rw_try_hook_coremotion();
-	}
+	rw_try_hook_all();
 }
 
 __attribute__((constructor)) static void
@@ -2269,8 +2371,7 @@ rw_location26_init(void)
 	if (role == RW_LOC_ROLE_LOCATIOND) {
 		rw_locationd_init();
 	} else if (role == RW_LOC_ROLE_CLIENT_APP) {
-		rw_try_hook_corelocation();
-		rw_try_hook_coremotion();
+		rw_try_hook_all();
 		if (!g_cl_hooked || !g_cm_hooked) {
 			_dyld_register_func_for_add_image(rw_location_add_image_cb);
 		}
