@@ -2280,9 +2280,8 @@ m3_hdr_pass_a_rows(int row0, int row1, int tid, void *vctx)
 			const float wb_max = fmaxf(fmaxf(w0, w1), fmaxf(w2v, w3));
 			const float lum_lin = 0.70f * wb_avg + 0.30f * wb_max;
 			const float x_norm = fmaxf(rmax, lum_lin) * norm_scale;
-			int b = (int)(x_norm * bin_scale);
-			if (b < 0) b = 0;
-			if (b > 255) b = 255;
+			const float bf = x_norm * bin_scale;
+			int b = (!isfinite(bf) || bf <= 0.0f) ? 0 : ((bf >= 255.0f) ? 255 : (int)bf);
 			hloc[b]++;
 			tot++;
 		}
@@ -2577,6 +2576,1164 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 	}
 }
 
+/* ---- Wave 12 DeghostHDR Hardening: Stock-style fix_hdr_gain + Short-Frame Alignment +
+ *      Bidirectional Ghost Fusion & Edge-Preserving Highlight Weight Refinement ---- */
+
+typedef struct {
+	float a, b, tx;
+	float c, d, ty;
+	bool  is_identity;
+	bool  is_pure_trans;
+} m3_hdr_affine_t;
+
+static inline void
+m3_hdr_affine_identity(m3_hdr_affine_t *h)
+{
+	h->a = 1.0f; h->b = 0.0f; h->tx = 0.0f;
+	h->c = 0.0f; h->d = 1.0f; h->ty = 0.0f;
+	h->is_identity = true;
+	h->is_pure_trans = true;
+}
+
+static inline int
+m3_hdr_clamp_i(int v, int lo, int hi)
+{
+	return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+static inline int64_t
+m3_hdr_safe_i64(double v, int64_t lo, int64_t hi)
+{
+	if (!isfinite(v) || v <= (double)lo) return lo;
+	if (v >= (double)hi) return hi;
+	return (int64_t)llround(v);
+}
+
+/* Measure actual exposure ratio (normal / short) via shift-invariant green-channel quantile matching
+ * (aligned with Stock libmfnr_network.so::fix_hdr_gain, extended to dark high-contrast text scenes). */
+static bool
+m3_hdr_measure_short_ratio(const uint16_t *normal_raw, const uint16_t *short_raw,
+                           int w, int h, float bl, float wl, float *ratio_out)
+{
+	if (normal_raw == NULL || short_raw == NULL || ratio_out == NULL ||
+	    w < 16 || h < 16 || !isfinite(bl) || !isfinite(wl) || wl <= bl + 1e-3f) {
+		return false;
+	}
+	uint32_t h_norm[1024];
+	uint32_t h_short[1024];
+	memset(h_norm, 0, sizeof(h_norm));
+	memset(h_short, 0, sizeof(h_short));
+
+	const int w2 = w >> 1;
+	const int h2 = h >> 1;
+	const int step = (w2 >= 1024 && h2 >= 768) ? 8 : ((w2 >= 512 && h2 >= 384) ? 4 : 1);
+	const int32_t bl_i = (int32_t)m3_hdr_safe_i64((double)bl, -65536LL, 65536LL);
+	const int64_t scale_q16 = m3_hdr_safe_i64((1023.0 * 65536.0) / fmax((double)wl - (double)bl, 1e-3), 0LL, (1LL << 32));
+	uint64_t total = 0ULL;
+
+	for (int qy = 0; qy < h2; qy += step) {
+		const size_t r0 = (size_t)(qy * 2) * (size_t)w;
+		const size_t r1 = r0 + (size_t)w;
+		for (int qx = 0; qx < w2; qx += step) {
+			const size_t x0 = (size_t)(qx * 2);
+			/* Histogram Gr and Gb separately (never average across diagonal pixels, which halves
+			 * sharp 1px text edges when shifted by odd pixel offsets!). */
+			const int32_t gn0 = (int32_t)normal_raw[r0 + x0 + 1u] - bl_i;
+			const int32_t gn1 = (int32_t)normal_raw[r1 + x0]      - bl_i;
+			const int32_t gs0 = (int32_t)short_raw[r0 + x0 + 1u]  - bl_i;
+			const int32_t gs1 = (int32_t)short_raw[r1 + x0]       - bl_i;
+			int bn0 = (gn0 > 0) ? (int)(((int64_t)gn0 * scale_q16 + 32768LL) >> 16) : 0;
+			int bn1 = (gn1 > 0) ? (int)(((int64_t)gn1 * scale_q16 + 32768LL) >> 16) : 0;
+			int bs0 = (gs0 > 0) ? (int)(((int64_t)gs0 * scale_q16 + 32768LL) >> 16) : 0;
+			int bs1 = (gs1 > 0) ? (int)(((int64_t)gs1 * scale_q16 + 32768LL) >> 16) : 0;
+			if (bn0 > 1023) bn0 = 1023;
+			if (bn1 > 1023) bn1 = 1023;
+			if (bs0 > 1023) bs0 = 1023;
+			if (bs1 > 1023) bs1 = 1023;
+			h_norm[bn0]++;
+			h_norm[bn1]++;
+			h_short[bs0]++;
+			h_short[bs1]++;
+			total += 2ULL;
+		}
+	}
+	if (total < 64ULL) {
+		return false;
+	}
+
+	const int bands[3][2] = { { 123, 920 }, { 41, 950 }, { 12, 980 } };
+	for (int bi = 0; bi < 3; bi++) {
+		const int lo = bands[bi][0];
+		const int hi = bands[bi][1];
+		uint64_t below = 0ULL, mid = 0ULL;
+		double sum_n = 0.0;
+		for (int b = 0; b < lo; b++) below += h_norm[b];
+		for (int b = lo; b <= hi; b++) {
+			mid += h_norm[b];
+			sum_n += (double)b * (double)h_norm[b];
+		}
+		const uint64_t min_cnt = (bi == 0)
+		    ? ((total / 400ULL > 64ULL) ? (total / 400ULL) : 64ULL)
+		    : ((total / 1000ULL > 32ULL) ? (total / 1000ULL) : 32ULL);
+		if (mid < min_cnt) continue;
+
+		/* Match trimmed [20%..80%] core of the band in BOTH histograms so bimodal text/highlight cliffs
+		 * never spill over into the mean ratio when shifted by odd pixels or optical PSF. */
+		const uint64_t trim = mid / 5ULL;
+		const uint64_t q_lo = below + trim;
+		const uint64_t q_hi = below + mid - trim;
+		if (q_hi <= q_lo + 16ULL) continue;
+
+		uint64_t cum_n = 0ULL, got_n = 0ULL;
+		double sum_n_trim = 0.0;
+		for (int b = 0; b < 1024 && cum_n < q_hi; b++) {
+			const uint64_t c = h_norm[b];
+			const uint64_t next = cum_n + c;
+			if (next > q_lo && c > 0ULL) {
+				const uint64_t s0 = (cum_n > q_lo) ? cum_n : q_lo;
+				const uint64_t s1 = (next < q_hi) ? next : q_hi;
+				if (s1 > s0) {
+					const uint64_t take = s1 - s0;
+					sum_n_trim += (double)b * (double)take;
+					got_n += take;
+				}
+			}
+			cum_n = next;
+		}
+		uint64_t cum_s = 0ULL, got_s = 0ULL;
+		double sum_s = 0.0;
+		for (int b = 0; b < 1024 && cum_s < q_hi; b++) {
+			const uint64_t c = h_short[b];
+			const uint64_t next = cum_s + c;
+			if (next > q_lo && c > 0ULL) {
+				const uint64_t s0 = (cum_s > q_lo) ? cum_s : q_lo;
+				const uint64_t s1 = (next < q_hi) ? next : q_hi;
+				if (s1 > s0) {
+					const uint64_t take = s1 - s0;
+					sum_s += (double)b * (double)take;
+					got_s += take;
+				}
+			}
+			cum_s = next;
+		}
+		(void)sum_n;
+		if (got_n < 16ULL || got_s < 16ULL) continue;
+		const double mean_n = sum_n_trim / (double)got_n;
+		const double mean_s = sum_s / (double)got_s;
+		if (mean_n >= 10.0 && mean_s >= 2.0) {
+			*ratio_out = (float)(mean_n / mean_s);
+			return true;
+		}
+	}
+	return false;
+}
+
+typedef struct {
+	const uint16_t *raw;
+	uint8_t        *l0;
+	int             w, w4;
+	float           bl, gain_scale;
+} m3_hdr_pyr_l0_ctx_t;
+
+static void
+m3_hdr_pyr_l0_rows(int y0, int y1, int tid, void *vctx)
+{
+	(void)tid;
+	const m3_hdr_pyr_l0_ctx_t *p = (const m3_hdr_pyr_l0_ctx_t *)vctx;
+	const uint16_t *raw = p->raw;
+	uint8_t *l0 = p->l0;
+	const int w = p->w, w4 = p->w4;
+	const int32_t bl2 = (int32_t)m3_hdr_safe_i64((double)p->bl * 2.0, -131072LL, 131072LL);
+	const int64_t gsc_q16 = m3_hdr_safe_i64((double)p->gain_scale * 32768.0, 0LL, (1LL << 32)); /* (1/2) * 65536 */
+	for (int y = y0; y < y1; y++) {
+		/* Single-row Gr pair: 4x lower RAW memory bandwidth (6 MiB vs 24 MiB) across normal + short0 + short1 */
+		const uint16_t *r0 = raw + (size_t)(y * 4) * (size_t)w;
+		uint8_t *dst = l0 + (size_t)y * (size_t)w4;
+		for (int x = 0; x < w4; x++) {
+			const size_t x0 = (size_t)(x * 4);
+			const int32_t g_sum = (int32_t)r0[x0 + 1u] + (int32_t)r0[x0 + 3u] - bl2;
+			if (g_sum <= 0) {
+				dst[x] = 0u;
+			} else {
+				const int64_t v = ((int64_t)g_sum * gsc_q16 + 32768LL) >> 16;
+				dst[x] = (v >= 255LL) ? 255u : (uint8_t)v;
+			}
+		}
+	}
+}
+
+static void
+m3_hdr_pyr_down2(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
+{
+	for (int y = 0; y < dh; y++) {
+		const int sy0 = y * 2;
+		const int sy1 = (sy0 + 1 < sh) ? (sy0 + 1) : (sh - 1);
+		const uint8_t *r0 = src + (size_t)sy0 * (size_t)sw;
+		const uint8_t *r1 = src + (size_t)sy1 * (size_t)sw;
+		uint8_t *out = dst + (size_t)y * (size_t)dw;
+		for (int x = 0; x < dw; x++) {
+			const int sx0 = x * 2;
+			const int sx1 = (sx0 + 1 < sw) ? (sx0 + 1) : (sw - 1);
+			out[x] = (uint8_t)(((uint32_t)r0[sx0] + r0[sx1] + r1[sx0] + r1[sx1] + 2u) >> 2);
+		}
+	}
+}
+
+/* Pre-clamped contiguous-x SAD (auto-vectorizes to 16-wide uabd/vpsadbw on ARM64 & x86_64) */
+static uint64_t
+m3_hdr_pyr_sad_box(const uint8_t *ref, const uint8_t *mov, int pw, int ph,
+                   int x0, int y0, int x1, int y1, int dx, int dy, int ystep)
+{
+	int ys = y0, ye = y1;
+	if (ys + dy < 0)  ys = -dy;
+	if (ye + dy > ph) ye = ph - dy;
+	int xs = x0, xe = x1;
+	if (xs + dx < 0)  xs = -dx;
+	if (xe + dx > pw) xe = pw - dx;
+	if (ys >= ye || xs >= xe) return UINT64_MAX >> 2;
+
+	const int nx = xe - xs;
+	uint64_t sad = 0ULL;
+	uint64_t rows = 0ULL;
+	for (int y = ys; y < ye; y += ystep) {
+		const uint8_t *rr = ref + (size_t)y * (size_t)pw + (size_t)xs;
+		const uint8_t *mr = mov + (size_t)(y + dy) * (size_t)pw + (size_t)(xs + dx);
+		uint32_t row_sad = 0u;
+		for (int i = 0; i < nx; i++) {
+			int d = (int)rr[i] - (int)mr[i];
+			row_sad += (uint32_t)(d < 0 ? -d : d);
+		}
+		sad += (uint64_t)row_sad;
+		rows++;
+	}
+	const uint64_t cnt = rows * (uint64_t)nx;
+	if (cnt == 0ULL) return UINT64_MAX >> 2;
+	/* Fixed-point mean SAD (scaled x256) so out-of-bounds shrinkage never biases toward large shifts */
+	return (sad << 8) / cnt;
+}
+
+typedef struct {
+	const uint8_t *ref;
+	const uint8_t *mov;
+	int            pw, ph, x0, y0, x1, y1, ystep;
+	int            pen_shift;
+	const int     *cand_dx;
+	const int     *cand_dy;
+	uint64_t      *scores;
+} m3_hdr_pyr_search_ctx_t;
+
+static void
+m3_hdr_pyr_search_worker(int i0, int i1, int tid, void *vctx)
+{
+	(void)tid;
+	m3_hdr_pyr_search_ctx_t *p = (m3_hdr_pyr_search_ctx_t *)vctx;
+	for (int i = i0; i < i1; i++) {
+		const int dx = p->cand_dx[i];
+		const int dy = p->cand_dy[i];
+		const uint64_t s = m3_hdr_pyr_sad_box(p->ref, p->mov, p->pw, p->ph,
+		                                      p->x0, p->y0, p->x1, p->y1, dx, dy, p->ystep);
+		p->scores[i] = s + (s >> p->pen_shift) * (uint64_t)(abs(dx) + abs(dy));
+	}
+}
+
+static uint64_t
+m3_hdr_quad_sad(const uint16_t *norm_raw, const uint16_t *short_raw,
+                int w, int w2, int h2, float bl, float wl, float exp_gain,
+                int dxq, int dyq, int margin_q, int step_q)
+{
+	const double w_b = fmax((double)wl - (double)bl, 1e-3);
+	const int32_t bl2 = (int32_t)m3_hdr_safe_i64((double)bl * 2.0, -131072LL, 131072LL);
+	const int64_t sc_n = m3_hdr_safe_i64((255.0 * 32768.0) / w_b, 0LL, (1LL << 32));
+	const int64_t sc_s = m3_hdr_safe_i64(((double)exp_gain * 255.0 * 32768.0) / w_b, 0LL, (1LL << 32));
+	int y_lo = margin_q;
+	int y_hi = h2 - margin_q;
+	int x_lo = margin_q;
+	int x_hi = w2 - margin_q;
+	if (y_lo + dyq < 0)   y_lo = -dyq;
+	if (y_hi + dyq > h2)  y_hi = h2 - dyq;
+	if (x_lo + dxq < 0)   x_lo = -dxq;
+	if (x_hi + dxq > w2)  x_hi = w2 - dxq;
+	if (y_lo >= y_hi || x_lo >= x_hi) return UINT64_MAX >> 2;
+
+	uint64_t sad = 0ULL;
+	for (int qy = y_lo; qy < y_hi; qy += step_q) {
+		const int sy = qy + dyq;
+		const size_t nr0 = (size_t)(qy * 2) * (size_t)w;
+		const size_t nr1 = nr0 + (size_t)w;
+		const size_t sr0 = (size_t)(sy * 2) * (size_t)w;
+		const size_t sr1 = sr0 + (size_t)w;
+		uint32_t row_sad = 0u;
+		for (int qx = x_lo; qx < x_hi; qx += step_q) {
+			const size_t nx0 = (size_t)(qx * 2);
+			const size_t sx0 = (size_t)((qx + dxq) * 2);
+			int32_t gn_raw = (int32_t)norm_raw[nr0 + nx0 + 1u] + (int32_t)norm_raw[nr1 + nx0] - bl2;
+			int32_t gs_raw = (int32_t)short_raw[sr0 + sx0 + 1u] + (int32_t)short_raw[sr1 + sx0] - bl2;
+			int32_t gn = (gn_raw > 0) ? (int32_t)(((int64_t)gn_raw * sc_n) >> 16) : 0;
+			int32_t gs = (gs_raw > 0) ? (int32_t)(((int64_t)gs_raw * sc_s) >> 16) : 0;
+			if (gn > 255) gn = 255;
+			if (gs > 255) gs = 255;
+			int32_t d = gn - gs;
+			row_sad += (uint32_t)(d < 0 ? -d : d);
+		}
+		sad += (uint64_t)row_sad;
+	}
+	return sad;
+}
+
+typedef struct {
+	const uint16_t *norm_raw;
+	const uint16_t *short_raw;
+	int             w, w2, h2, margin_q, step_q;
+	float           bl, wl, exp_gain;
+	int             dx_list[26];
+	int             dy_list[26];
+	uint64_t        scores[26];
+} m3_hdr_quad_search_ctx_t;
+
+static void
+m3_hdr_quad_search_worker(int i0, int i1, int tid, void *vctx)
+{
+	(void)tid;
+	m3_hdr_quad_search_ctx_t *p = (m3_hdr_quad_search_ctx_t *)vctx;
+	for (int i = i0; i < i1; i++) {
+		p->scores[i] = m3_hdr_quad_sad(p->norm_raw, p->short_raw, p->w, p->w2, p->h2,
+		                               p->bl, p->wl, p->exp_gain,
+		                               p->dx_list[i], p->dy_list[i], p->margin_q, p->step_q);
+	}
+}
+
+typedef struct {
+	const uint8_t *n_l0;
+	const uint8_t *s_l0;
+	int            w4, h4, pad_x, pad_y, cw, ch, dx0, dy0, sr_p, ystep_p;
+	double         px[9], py[9], ux[9], uy[9];
+	uint8_t        ok[9];
+} m3_hdr_patch_ctx_t;
+
+static float
+m3_hdr_parabolic_sub(uint64_t s_m, uint64_t s_0, uint64_t s_p)
+{
+	const double denom = (double)s_m - 2.0 * (double)s_0 + (double)s_p;
+	if (denom <= 1e-6) return 0.0f;
+	const double delta = 0.5 * ((double)s_m - (double)s_p) / denom;
+	if (delta < -0.5) return -0.5f;
+	if (delta >  0.5) return  0.5f;
+	return (float)delta;
+}
+
+static void
+m3_hdr_patch_worker(int i0, int i1, int tid, void *vctx)
+{
+	(void)tid;
+	m3_hdr_patch_ctx_t *p = (m3_hdr_patch_ctx_t *)vctx;
+	const int w4 = p->w4, h4 = p->h4, cw = p->cw, ch = p->ch;
+	const int sr_p = p->sr_p, ystep_p = p->ystep_p;
+	for (int idx = i0; idx < i1; idx++) {
+		const int gy = idx / 3;
+		const int gx = idx % 3;
+		const int x0 = p->pad_x + gx * cw;
+		const int y0 = p->pad_y + gy * ch;
+		const int x1 = x0 + cw;
+		const int y1 = y0 + ch;
+		p->ok[idx] = 0u;
+
+		uint64_t sum_v = 0ULL, cnt_v = 0ULL;
+		for (int y = y0; y < y1; y += ystep_p) {
+			const uint8_t *rr = p->n_l0 + (size_t)y * (size_t)w4;
+			for (int x = x0; x < x1; x += 2) { sum_v += rr[x]; cnt_v++; }
+		}
+		if (cnt_v == 0ULL) continue;
+		const int mean_v = (int)(sum_v / cnt_v);
+		uint64_t mad_v = 0ULL;
+		for (int y = y0; y < y1; y += ystep_p) {
+			const uint8_t *rr = p->n_l0 + (size_t)y * (size_t)w4;
+			for (int x = x0; x < x1; x += 2) {
+				int d = (int)rr[x] - mean_v;
+				mad_v += (uint64_t)(d < 0 ? -d : d);
+			}
+		}
+		if ((double)mad_v / (double)cnt_v < 4.0) continue;
+
+		uint64_t pg[7][7];
+		uint64_t pb = UINT64_MAX;
+		int pbx = sr_p, pby = sr_p;
+		for (int oy = -sr_p; oy <= sr_p; oy++) {
+			for (int ox = -sr_p; ox <= sr_p; ox++) {
+				uint64_t s = m3_hdr_pyr_sad_box(p->n_l0, p->s_l0, w4, h4,
+				                                x0, y0, x1, y1, p->dx0 + ox, p->dy0 + oy, ystep_p);
+				pg[oy + sr_p][ox + sr_p] = s;
+				if (s < pb) { pb = s; pbx = ox + sr_p; pby = oy + sr_p; }
+			}
+		}
+		float pfx = 0.0f, pfy = 0.0f;
+		if (pbx > 0 && pbx < 2 * sr_p) pfx = m3_hdr_parabolic_sub(pg[pby][pbx - 1], pg[pby][pbx], pg[pby][pbx + 1]);
+		if (pby > 0 && pby < 2 * sr_p) pfy = m3_hdr_parabolic_sub(pg[pby - 1][pbx], pg[pby][pbx], pg[pby + 1][pbx]);
+		const double cx_q = (double)(x0 + x1); /* l0*2 == quad coords */
+		const double cy_q = (double)(y0 + y1);
+		p->px[idx] = cx_q;
+		p->py[idx] = cy_q;
+		p->ux[idx] = cx_q + 2.0 * ((double)(p->dx0 + pbx - sr_p) + (double)pfx);
+		p->uy[idx] = cy_q + 2.0 * ((double)(p->dy0 + pby - sr_p) + (double)pfy);
+		p->ok[idx] = 1u;
+	}
+}
+
+static bool
+m3_hdr_solve_3x3(const double A[3][3], const double b[3], double x_out[3])
+{
+	double m[3][4];
+	for (int r = 0; r < 3; r++) {
+		for (int c = 0; c < 3; c++) m[r][c] = A[r][c];
+		m[r][3] = b[r];
+	}
+	for (int col = 0; col < 3; col++) {
+		int piv = col;
+		double best = fabs(m[col][col]);
+		for (int r = col + 1; r < 3; r++) {
+			if (fabs(m[r][col]) > best) { best = fabs(m[r][col]); piv = r; }
+		}
+		if (best < 1e-9) return false;
+		if (piv != col) {
+			for (int c = col; c < 4; c++) {
+				double tmp = m[col][c]; m[col][c] = m[piv][c]; m[piv][c] = tmp;
+			}
+		}
+		const double inv = 1.0 / m[col][col];
+		for (int r = col + 1; r < 3; r++) {
+			const double f = m[r][col] * inv;
+			for (int c = col; c < 4; c++) m[r][c] -= f * m[col][c];
+		}
+	}
+	for (int r = 2; r >= 0; r--) {
+		double s = m[r][3];
+		for (int c = r + 1; c < 3; c++) s -= m[r][c] * x_out[c];
+		x_out[r] = s / m[r][r];
+		if (!isfinite(x_out[r])) return false;
+	}
+	return true;
+}
+
+/* Estimate exposure-normalized 2D translation + optional 6-DOF affine homography (in half-res quad coords)
+ * mapping each normal_fused quad (qx, qy) -> corresponding short_raw quad (sx_q, sy_q). */
+static void
+m3_hdr_align_short_to_normal(const uint16_t *norm_raw, const uint8_t *n_l0, const uint8_t *n_l1, const uint8_t *n_l2,
+                             const uint16_t *short_raw, uint8_t *s_l0, uint8_t *s_l1, uint8_t *s_l2,
+                             int w, int h, float bl, float wl, float exp_gain, bool allow_affine,
+                             m3_hdr_affine_t *out_h)
+{
+	m3_hdr_affine_identity(out_h);
+	const int w2 = w >> 1, h2 = h >> 1;
+	const int w4 = w >> 2, h4 = h >> 2;
+	const int w8 = w4 >> 1, h8 = h4 >> 1;
+	const int w16 = w8 >> 1, h16 = h8 >> 1;
+	if (!norm_raw || !short_raw || !n_l0 || !s_l0 || w4 < 16 || h4 < 12) return;
+
+	m3_hdr_pyr_l0_ctx_t sctx = { short_raw, s_l0, w, w4, bl, exp_gain * (255.0f / (wl - bl)) };
+	cam3ad_ocl_parallel_for_tid(h4, 64, m3_hdr_pyr_l0_rows, &sctx);
+	if (n_l1 && s_l1 && w8 >= 8 && h8 >= 6) {
+		m3_hdr_pyr_down2(s_l0, w4, h4, s_l1, w8, h8);
+	}
+	if (n_l2 && s_l2 && w16 >= 8 && h16 >= 6) {
+		m3_hdr_pyr_down2(s_l1, w8, h8, s_l2, w16, h16);
+	}
+
+	int cand_dx[256], cand_dy[256];
+	uint64_t cand_sc[256];
+
+	int dx2 = 0, dy2 = 0;
+	if (n_l2 && s_l2 && w16 >= 20 && h16 >= 16) {
+		int sr = (w16 / 12 < h16 / 10) ? (w16 / 12) : (h16 / 10);
+		if (sr > 6) sr = 6;
+		if (sr < 2) sr = 2;
+		const int mx = sr + 2, my = sr + 2;
+		int nc = 0;
+		for (int dy = -sr; dy <= sr; dy++) {
+			for (int dx = -sr; dx <= sr; dx++) {
+				cand_dx[nc] = dx;
+				cand_dy[nc] = dy;
+				nc++;
+			}
+		}
+		const int ystep2 = (h16 >= 128) ? 2 : 1;
+		m3_hdr_pyr_search_ctx_t sc2 = { n_l2, s_l2, w16, h16, mx, my, w16 - mx, h16 - my, ystep2, 7, cand_dx, cand_dy, cand_sc };
+		cam3ad_ocl_parallel_for_tid(nc, 8, m3_hdr_pyr_search_worker, &sc2);
+		uint64_t best = UINT64_MAX;
+		for (int i = 0; i < nc; i++) {
+			if (cand_sc[i] < best) { best = cand_sc[i]; dx2 = cand_dx[i]; dy2 = cand_dy[i]; }
+		}
+	}
+
+	int dx1 = dx2 * 2, dy1 = dy2 * 2;
+	if (n_l1 && s_l1 && w8 >= 24 && h8 >= 20) {
+		const int sr = (w16 >= 20 && h16 >= 16) ? 2 : 4;
+		const int ystep1 = (h8 >= 256) ? 4 : 1;
+		const int max_s = (abs(dx1) > abs(dy1) ? abs(dx1) : abs(dy1)) + sr;
+		const int mx = m3_hdr_clamp_i(max_s + 4, 4, w8 / 4);
+		const int my = m3_hdr_clamp_i(max_s + 4, 4, h8 / 4);
+		const int seeds[2][2] = { { 0, 0 }, { dx1, dy1 } };
+		const int n_seeds = (dx1 == 0 && dy1 == 0) ? 1 : 2;
+		int nc = 0;
+		for (int si = 0; si < n_seeds; si++) {
+			for (int dy = seeds[si][1] - sr; dy <= seeds[si][1] + sr; dy++) {
+				for (int dx = seeds[si][0] - sr; dx <= seeds[si][0] + sr; dx++) {
+					if (si == 1 && abs(dx) <= sr && abs(dy) <= sr) continue;
+					cand_dx[nc] = dx;
+					cand_dy[nc] = dy;
+					nc++;
+				}
+			}
+		}
+		m3_hdr_pyr_search_ctx_t sc1 = { n_l1, s_l1, w8, h8, mx, my, w8 - mx, h8 - my, ystep1, 7, cand_dx, cand_dy, cand_sc };
+		cam3ad_ocl_parallel_for_tid(nc, 4, m3_hdr_pyr_search_worker, &sc1);
+		uint64_t best = UINT64_MAX;
+		int bx = 0, by = 0;
+		for (int i = 0; i < nc; i++) {
+			if (cand_sc[i] < best) { best = cand_sc[i]; bx = cand_dx[i]; by = cand_dy[i]; }
+		}
+		dx1 = bx; dy1 = by;
+	}
+
+	int dx0 = dx1 * 2, dy0 = dy1 * 2;
+	{
+		const int sr = (w8 >= 24 && h8 >= 20) ? 1 : 6;
+		const int ystep0 = (h4 >= 512) ? 6 : ((h4 >= 192) ? 2 : 1);
+		const int max_s = (abs(dx0) > abs(dy0) ? abs(dx0) : abs(dy0)) + sr;
+		const int mx = m3_hdr_clamp_i(max_s + 6, 6, w4 / 4);
+		const int my = m3_hdr_clamp_i(max_s + 6, 6, h4 / 4);
+		const int seeds[2][2] = { { 0, 0 }, { dx0, dy0 } };
+		const int n_seeds = (dx0 == 0 && dy0 == 0) ? 1 : 2;
+		int nc = 0;
+		for (int si = 0; si < n_seeds; si++) {
+			for (int dy = seeds[si][1] - sr; dy <= seeds[si][1] + sr; dy++) {
+				for (int dx = seeds[si][0] - sr; dx <= seeds[si][0] + sr; dx++) {
+					if (si == 1 && abs(dx) <= sr && abs(dy) <= sr) continue;
+					if (nc < 256) {
+						cand_dx[nc] = dx;
+						cand_dy[nc] = dy;
+						nc++;
+					}
+				}
+			}
+		}
+		m3_hdr_pyr_search_ctx_t sc0 = { n_l0, s_l0, w4, h4, mx, my, w4 - mx, h4 - my, ystep0, 8, cand_dx, cand_dy, cand_sc };
+		cam3ad_ocl_parallel_for_tid(nc, 4, m3_hdr_pyr_search_worker, &sc0);
+		uint64_t best = UINT64_MAX;
+		int bx = 0, by = 0;
+		for (int i = 0; i < nc; i++) {
+			if (cand_sc[i] < best) { best = cand_sc[i]; bx = cand_dx[i]; by = cand_dy[i]; }
+		}
+		dx0 = bx; dy0 = by;
+		if (!allow_affine) {
+			/* Fast path for secondary alt_short (low_deghost_merge only): parabolic sub-pixel on L0, 0 full-RAW sweeps */
+			if (dx0 == 0 && dy0 == 0) {
+				m3_hdr_affine_identity(out_h);
+				return;
+			}
+			uint64_t s_xm = UINT64_MAX, s_xp = UINT64_MAX, s_ym = UINT64_MAX, s_yp = UINT64_MAX;
+			for (int i = 0; i < nc; i++) {
+				if (cand_dx[i] == dx0 - 1 && cand_dy[i] == dy0) s_xm = cand_sc[i];
+				else if (cand_dx[i] == dx0 + 1 && cand_dy[i] == dy0) s_xp = cand_sc[i];
+				else if (cand_dx[i] == dx0 && cand_dy[i] == dy0 - 1) s_ym = cand_sc[i];
+				else if (cand_dx[i] == dx0 && cand_dy[i] == dy0 + 1) s_yp = cand_sc[i];
+			}
+			float fx0 = (s_xm != UINT64_MAX && s_xp != UINT64_MAX) ? m3_hdr_parabolic_sub(s_xm, best, s_xp) : 0.0f;
+			float fy0 = (s_ym != UINT64_MAX && s_yp != UINT64_MAX) ? m3_hdr_parabolic_sub(s_ym, best, s_yp) : 0.0f;
+			out_h->a = 1.0f; out_h->b = 0.0f; out_h->tx = 2.0f * ((float)dx0 + fx0);
+			out_h->c = 0.0f; out_h->d = 1.0f; out_h->ty = 2.0f * ((float)dy0 + fy0);
+			out_h->is_identity = (fabsf(out_h->tx) < 0.08f && fabsf(out_h->ty) < 0.08f);
+			out_h->is_pure_trans = true;
+			if (out_h->is_identity) m3_hdr_affine_identity(out_h);
+			return;
+		}
+	}
+
+	/* Direct half-res Bayer-quad refinement (adaptive 3x3 -> border-expand up to +/-2 quads = +/-4 full-res px)
+	 * + parabolic sub-quad fit, evaluated in parallel with integer fixed-point arithmetic */
+	const int cxq = dx0 * 2, cyq = dy0 * 2;
+	const int max_abs = (abs(cxq) > abs(cyq)) ? abs(cxq) : abs(cyq);
+	const int margin_q = m3_hdr_clamp_i(max_abs + 6, 8, (w2 < h2 ? w2 : h2) / 3);
+	const int step_q = (w2 >= 1024) ? 16 : ((w2 >= 256) ? 2 : 1);
+	m3_hdr_quad_search_ctx_t qctx;
+	qctx.norm_raw  = norm_raw;
+	qctx.short_raw = short_raw;
+	qctx.w         = w;
+	qctx.w2        = w2;
+	qctx.h2        = h2;
+	qctx.margin_q  = margin_q;
+	qctx.step_q    = step_q;
+	qctx.bl        = bl;
+	qctx.wl        = wl;
+	qctx.exp_gain  = exp_gain;
+	int n_q = 0;
+	for (int iy = -1; iy <= 1; iy++) {
+		for (int ix = -1; ix <= 1; ix++) {
+			qctx.dx_list[n_q] = cxq + ix;
+			qctx.dy_list[n_q] = cyq + iy;
+			n_q++;
+		}
+	}
+	const bool zero_in_3x3 = (cxq >= -1 && cxq <= 1 && cyq >= -1 && cyq <= 1);
+	if (!zero_in_3x3) {
+		qctx.dx_list[n_q] = 0;
+		qctx.dy_list[n_q] = 0;
+		n_q++;
+	}
+	cam3ad_ocl_parallel_for_tid(n_q, 2, m3_hdr_quad_search_worker, &qctx);
+
+	/* Fill 5x5 cache centered at (cxq, cyq) where index (2+ox, 2+oy) holds score (UINT64_MAX = uncomputed) */
+	uint64_t grid[5][5];
+	for (int iy = 0; iy < 5; iy++)
+		for (int ix = 0; ix < 5; ix++)
+			grid[iy][ix] = UINT64_MAX;
+	uint64_t best_q = UINT64_MAX;
+	int bix = 2, biy = 2;
+	for (int iy = -1; iy <= 1; iy++) {
+		for (int ix = -1; ix <= 1; ix++) {
+			const uint64_t s = qctx.scores[(iy + 1) * 3 + (ix + 1)];
+			grid[iy + 2][ix + 2] = s;
+			if (s < best_q) { best_q = s; bix = ix + 2; biy = iy + 2; }
+		}
+	}
+	const uint64_t sad_zero = zero_in_3x3 ? grid[2 - cyq][2 - cxq] : qctx.scores[9];
+
+	/* If optimum touched the 3x3 border (index 1 or 3), evaluate missing cardinal neighbors in parallel
+	 * so +/-2 quad shifts and parabolic sub-quad fitting remain exact */
+	if (bix == 1 || bix == 3 || biy == 1 || biy == 3) {
+		int ex_ix[8], ex_iy[8];
+		int n_ex = 0;
+		const int d4[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+		for (int k = 0; k < 4; k++) {
+			const int nix = bix + d4[k][0];
+			const int niy = biy + d4[k][1];
+			if (nix >= 0 && nix < 5 && niy >= 0 && niy < 5 && grid[niy][nix] == UINT64_MAX) {
+				qctx.dx_list[n_ex] = cxq + (nix - 2);
+				qctx.dy_list[n_ex] = cyq + (niy - 2);
+				ex_ix[n_ex] = nix;
+				ex_iy[n_ex] = niy;
+				n_ex++;
+			}
+		}
+		if (n_ex > 0) {
+			cam3ad_ocl_parallel_for_tid(n_ex, 1, m3_hdr_quad_search_worker, &qctx);
+			for (int k = 0; k < n_ex; k++) {
+				const uint64_t s = qctx.scores[k];
+				grid[ex_iy[k]][ex_ix[k]] = s;
+				if (s < best_q) { best_q = s; bix = ex_ix[k]; biy = ex_iy[k]; }
+			}
+		}
+	}
+	const int best_dxq = cxq + (bix - 2);
+	const int best_dyq = cyq + (biy - 2);
+
+	/* Keep exact identity on static scenes (0-LSB zero-warp overhead, immune to tiny ghost patches) */
+	if (sad_zero == 0ULL || (best_dxq == 0 && best_dyq == 0 && (double)best_q >= (double)sad_zero * 0.995) ||
+	    (abs(best_dxq) <= 1 && abs(best_dyq) <= 1 && (double)best_q >= (double)sad_zero * 0.985)) {
+		m3_hdr_affine_identity(out_h);
+		return;
+	}
+
+	float fx = 0.0f, fy = 0.0f;
+	if (bix > 0 && bix < 4 && grid[biy][bix - 1] != UINT64_MAX && grid[biy][bix + 1] != UINT64_MAX) {
+		fx = m3_hdr_parabolic_sub(grid[biy][bix - 1], grid[biy][bix], grid[biy][bix + 1]);
+	}
+	if (biy > 0 && biy < 4 && grid[biy - 1][bix] != UINT64_MAX && grid[biy + 1][bix] != UINT64_MAX) {
+		fy = m3_hdr_parabolic_sub(grid[biy - 1][bix], grid[biy][bix], grid[biy + 1][bix]);
+	}
+	const float tx_q = (float)best_dxq + fx;
+	const float ty_q = (float)best_dyq + fy;
+
+	out_h->a = 1.0f; out_h->b = 0.0f; out_h->tx = tx_q;
+	out_h->c = 0.0f; out_h->d = 1.0f; out_h->ty = ty_q;
+	out_h->is_identity = (fabsf(tx_q) < 0.08f && fabsf(ty_q) < 0.08f);
+	out_h->is_pure_trans = true;
+	if (out_h->is_identity || !allow_affine) {
+		if (out_h->is_identity) m3_hdr_affine_identity(out_h);
+		return;
+	}
+
+	/* Optional parallel 3x3 patch-grid 6-DOF affine upgrade to remove handheld wrist roll/scale */
+	if (w4 >= 128 && h4 >= 96) {
+		const int sr_p = 3;
+		const int pad_x = m3_hdr_clamp_i(abs(dx0) + sr_p + 6, 10, w4 / 6);
+		const int pad_y = m3_hdr_clamp_i(abs(dy0) + sr_p + 6, 10, h4 / 6);
+		const int cw = (w4 - 2 * pad_x) / 3;
+		const int ch = (h4 - 2 * pad_y) / 3;
+		if (cw >= 16 && ch >= 12) {
+			m3_hdr_patch_ctx_t pctx;
+			memset(&pctx, 0, sizeof(pctx));
+			pctx.n_l0    = n_l0;
+			pctx.s_l0    = s_l0;
+			pctx.w4      = w4;
+			pctx.h4      = h4;
+			pctx.pad_x   = pad_x;
+			pctx.pad_y   = pad_y;
+			pctx.cw      = cw;
+			pctx.ch      = ch;
+			pctx.dx0     = dx0;
+			pctx.dy0     = dy0;
+			pctx.sr_p    = sr_p;
+			pctx.ystep_p = (ch >= 160) ? 4 : 2;
+			cam3ad_ocl_parallel_for_tid(9, 1, m3_hdr_patch_worker, &pctx);
+
+			double px[9], py[9], ux[9], uy[9];
+			int n_ok = 0;
+			for (int idx = 0; idx < 9; idx++) {
+				if (pctx.ok[idx]) {
+					px[n_ok] = pctx.px[idx];
+					py[n_ok] = pctx.py[idx];
+					ux[n_ok] = pctx.ux[idx];
+					uy[n_ok] = pctx.uy[idx];
+					n_ok++;
+				}
+			}
+			if (n_ok >= 5) {
+				/* Two-pass IRLS affine fit vs pure translation residual */
+				double wts[9];
+				for (int i = 0; i < n_ok; i++) wts[i] = 1.0;
+				double sol_x[3] = { 1.0, 0.0, (double)tx_q };
+				double sol_y[3] = { 0.0, 1.0, (double)ty_q };
+				bool ok_fit = false;
+				for (int iter = 0; iter < 2; iter++) {
+					double A[3][3] = { {0,0,0}, {0,0,0}, {0,0,0} };
+					double bx_v[3] = { 0, 0, 0 }, by_v[3] = { 0, 0, 0 };
+					int inl = 0;
+					for (int i = 0; i < n_ok; i++) {
+						if (wts[i] <= 0.0) continue;
+						inl++;
+						const double v[3] = { px[i], py[i], 1.0 };
+						for (int r = 0; r < 3; r++) {
+							bx_v[r] += wts[i] * v[r] * ux[i];
+							by_v[r] += wts[i] * v[r] * uy[i];
+							for (int c = 0; c < 3; c++) A[r][c] += wts[i] * v[r] * v[c];
+						}
+					}
+					if (inl < 5 || !m3_hdr_solve_3x3(A, bx_v, sol_x) || !m3_hdr_solve_3x3(A, by_v, sol_y)) {
+						ok_fit = false;
+						break;
+					}
+					ok_fit = true;
+					for (int i = 0; i < n_ok; i++) {
+						const double ex = (sol_x[0] * px[i] + sol_x[1] * py[i] + sol_x[2]) - ux[i];
+						const double ey = (sol_y[0] * px[i] + sol_y[1] * py[i] + sol_y[2]) - uy[i];
+						const double e = sqrt(ex * ex + ey * ey);
+						wts[i] = (e <= 1.5) ? 1.0 : 0.0;
+					}
+				}
+				if (ok_fit &&
+				    fabs(sol_x[0] - 1.0) <= 0.03 && fabs(sol_y[1] - 1.0) <= 0.03 &&
+				    fabs(sol_x[1]) <= 0.07 && fabs(sol_y[0]) <= 0.07) {
+					double err_aff = 0.0, err_tr = 0.0;
+					int inl = 0;
+					for (int i = 0; i < n_ok; i++) {
+						if (wts[i] <= 0.0) continue;
+						const double exa = (sol_x[0] * px[i] + sol_x[1] * py[i] + sol_x[2]) - ux[i];
+						const double eya = (sol_y[0] * px[i] + sol_y[1] * py[i] + sol_y[2]) - uy[i];
+						const double ext = (px[i] + (double)tx_q) - ux[i];
+						const double eyt = (py[i] + (double)ty_q) - uy[i];
+						err_aff += sqrt(exa * exa + eya * eya);
+						err_tr  += sqrt(ext * ext + eyt * eyt);
+						inl++;
+					}
+					if (inl >= 5 && (err_tr / (double)inl) > 0.65 && err_aff < err_tr * 0.80) {
+						out_h->a = (float)sol_x[0]; out_h->b = (float)sol_x[1]; out_h->tx = (float)sol_x[2];
+						out_h->c = (float)sol_y[0]; out_h->d = (float)sol_y[1]; out_h->ty = (float)sol_y[2];
+						out_h->is_identity = false;
+						out_h->is_pure_trans = false;
+					}
+				}
+			}
+		}
+	}
+}
+
+typedef struct {
+	const uint16_t *short_raw;
+	uint16_t       *under_wb;
+	int             w, w2, h2;
+	float           bl, sc0, sc1, sc2, sc3;
+	m3_hdr_affine_t H;
+} m3_hdr_warp_wb_ctx_t;
+
+static inline uint16_t
+m3_hdr_u16_wb_sat(float v, float bl, float sc)
+{
+	float x = (v - bl) * sc;
+	if (x <= 0.0f) return 0u;
+	if (x >= 65535.0f) return 65535u;
+	return (uint16_t)(x + 0.5f);
+}
+
+static void
+m3_hdr_warp_wb_rows(int qy0, int qy1, int tid, void *vctx)
+{
+	(void)tid;
+	const m3_hdr_warp_wb_ctx_t *p = (const m3_hdr_warp_wb_ctx_t *)vctx;
+	const uint16_t *src = p->short_raw;
+	uint16_t *dst = p->under_wb;
+	const int w = p->w, w2 = p->w2, h2 = p->h2;
+	const float bl = p->bl, sc0 = p->sc0, sc1 = p->sc1, sc2 = p->sc2, sc3 = p->sc3;
+	const m3_hdr_affine_t H = p->H;
+
+	if (H.is_pure_trans) {
+		const int kx = (int)lrintf(H.tx);
+		const int ky = (int)lrintf(H.ty);
+		if (fabsf(H.tx - (float)kx) < 0.12f && fabsf(H.ty - (float)ky) < 0.12f) {
+			/* Exact integer-quad Bayer-phase copy + WB scaling (0 interpolation blur, SIMD float interior!) */
+			const int qx_lo = (kx < 0) ? m3_hdr_clamp_i(-kx, 0, w2) : 0;
+			const int qx_hi = (kx > 0) ? m3_hdr_clamp_i(w2 - kx, 0, w2) : w2;
+			const float s0 = (isfinite(sc0) && sc0 > 0.0f) ? fminf(sc0, 16777216.0f) : 0.0f;
+			const float s1 = (isfinite(sc1) && sc1 > 0.0f) ? fminf(sc1, 16777216.0f) : 0.0f;
+			const float s2 = (isfinite(sc2) && sc2 > 0.0f) ? fminf(sc2, 16777216.0f) : 0.0f;
+			const float s3 = (isfinite(sc3) && sc3 > 0.0f) ? fminf(sc3, 16777216.0f) : 0.0f;
+			for (int qy = qy0; qy < qy1; qy++) {
+				const int sy = m3_hdr_clamp_i(qy + ky, 0, h2 - 1);
+				const uint16_t *sr0 = src + (size_t)(sy * 2) * (size_t)w;
+				const uint16_t *sr1 = sr0 + (size_t)w;
+				uint16_t *dr0 = dst + (size_t)(qy * 2) * (size_t)w;
+				uint16_t *dr1 = dr0 + (size_t)w;
+				for (int qx = 0; qx < qx_lo; qx++) {
+					const size_t dx0 = (size_t)(qx * 2);
+					dr0[dx0]      = m3_hdr_u16_wb_sat((float)sr0[0], bl, s0);
+					dr0[dx0 + 1u] = m3_hdr_u16_wb_sat((float)sr0[1], bl, s1);
+					dr1[dx0]      = m3_hdr_u16_wb_sat((float)sr1[0], bl, s2);
+					dr1[dx0 + 1u] = m3_hdr_u16_wb_sat((float)sr1[1], bl, s3);
+				}
+				const uint16_t *sp0 = sr0 + (size_t)((qx_lo + kx) * 2);
+				const uint16_t *sp1 = sr1 + (size_t)((qx_lo + kx) * 2);
+				uint16_t *dp0 = dr0 + (size_t)(qx_lo * 2);
+				uint16_t *dp1 = dr1 + (size_t)(qx_lo * 2);
+				const int n_in = qx_hi - qx_lo;
+				for (int i = 0; i < n_in; i++) {
+					const size_t o = (size_t)i * 2u;
+					const float v0 = fminf(fmaxf(((float)sp0[o]      - bl) * s0, 0.0f), 65535.0f);
+					const float v1 = fminf(fmaxf(((float)sp0[o + 1u] - bl) * s1, 0.0f), 65535.0f);
+					const float v2 = fminf(fmaxf(((float)sp1[o]      - bl) * s2, 0.0f), 65535.0f);
+					const float v3 = fminf(fmaxf(((float)sp1[o + 1u] - bl) * s3, 0.0f), 65535.0f);
+					dp0[o]      = (uint16_t)(v0 + 0.5f);
+					dp0[o + 1u] = (uint16_t)(v1 + 0.5f);
+					dp1[o]      = (uint16_t)(v2 + 0.5f);
+					dp1[o + 1u] = (uint16_t)(v3 + 0.5f);
+				}
+				const size_t sx_last = (size_t)((w2 - 1) * 2);
+				for (int qx = qx_hi; qx < w2; qx++) {
+					const size_t dx0 = (size_t)(qx * 2);
+					dr0[dx0]      = m3_hdr_u16_wb_sat((float)sr0[sx_last],      bl, s0);
+					dr0[dx0 + 1u] = m3_hdr_u16_wb_sat((float)sr0[sx_last + 1u], bl, s1);
+					dr1[dx0]      = m3_hdr_u16_wb_sat((float)sr1[sx_last],      bl, s2);
+					dr1[dx0 + 1u] = m3_hdr_u16_wb_sat((float)sr1[sx_last + 1u], bl, s3);
+				}
+			}
+			return;
+		}
+		/* Pure fractional translation (constant bilinear weights across whole frame -> zero floorf, unclamped interior!) */
+		const int ix0 = (int)floorf(H.tx);
+		const int iy0 = (int)floorf(H.ty);
+		const int ax = m3_hdr_clamp_i((int)lrintf((H.tx - (float)ix0) * 256.0f), 0, 256);
+		const int ay = m3_hdr_clamp_i((int)lrintf((H.ty - (float)iy0) * 256.0f), 0, 256);
+		const int32_t iw00 = ((256 - ax) * (256 - ay) + 128) >> 8;
+		const int32_t iw01 = (ax * (256 - ay) + 128) >> 8;
+		const int32_t iw10 = ((256 - ax) * ay + 128) >> 8;
+		const int32_t iw11 = 256 - iw00 - iw01 - iw10;
+		const int qx_lo = m3_hdr_clamp_i(-ix0, 0, w2);
+		const int qx_hi = m3_hdr_clamp_i(w2 - 1 - ix0, qx_lo, w2);
+		const int32_t bl256 = (int32_t)m3_hdr_safe_i64((double)bl * 256.0, -16777216LL, 16777216LL);
+		const int64_t f0 = m3_hdr_safe_i64((double)sc0 * 256.0, 0LL, (1LL << 32));
+		const int64_t f1 = m3_hdr_safe_i64((double)sc1 * 256.0, 0LL, (1LL << 32));
+		const int64_t f2 = m3_hdr_safe_i64((double)sc2 * 256.0, 0LL, (1LL << 32));
+		const int64_t f3 = m3_hdr_safe_i64((double)sc3 * 256.0, 0LL, (1LL << 32));
+		for (int qy = qy0; qy < qy1; qy++) {
+			const int sy0 = m3_hdr_clamp_i(qy + iy0,     0, h2 - 1) * 2;
+			const int sy1 = m3_hdr_clamp_i(qy + iy0 + 1, 0, h2 - 1) * 2;
+			const uint16_t *r00 = src + (size_t)sy0 * (size_t)w;
+			const uint16_t *r01 = r00 + (size_t)w;
+			const uint16_t *r10 = src + (size_t)sy1 * (size_t)w;
+			const uint16_t *r11 = r10 + (size_t)w;
+			uint16_t *dr0 = dst + (size_t)(qy * 2) * (size_t)w;
+			uint16_t *dr1 = dr0 + (size_t)w;
+			for (int qx = 0; qx < qx_lo; qx++) {
+				const int sx0 = m3_hdr_clamp_i(qx + ix0,     0, w2 - 1) * 2;
+				const int sx1 = m3_hdr_clamp_i(qx + ix0 + 1, 0, w2 - 1) * 2;
+				const size_t dx0 = (size_t)(qx * 2);
+				const int32_t q0 = (int32_t)r00[sx0] * iw00 + (int32_t)r00[sx1] * iw01 + (int32_t)r10[sx0] * iw10 + (int32_t)r10[sx1] * iw11 - bl256;
+				const int32_t q1 = (int32_t)r00[sx0 + 1] * iw00 + (int32_t)r00[sx1 + 1] * iw01 + (int32_t)r10[sx0 + 1] * iw10 + (int32_t)r10[sx1 + 1] * iw11 - bl256;
+				const int32_t q2 = (int32_t)r01[sx0] * iw00 + (int32_t)r01[sx1] * iw01 + (int32_t)r11[sx0] * iw10 + (int32_t)r11[sx1] * iw11 - bl256;
+				const int32_t q3 = (int32_t)r01[sx0 + 1] * iw00 + (int32_t)r01[sx1 + 1] * iw01 + (int32_t)r11[sx0 + 1] * iw10 + (int32_t)r11[sx1 + 1] * iw11 - bl256;
+				const int64_t v0 = (q0 > 0) ? (((int64_t)q0 * f0 + 32768LL) >> 16) : 0LL;
+				const int64_t v1 = (q1 > 0) ? (((int64_t)q1 * f1 + 32768LL) >> 16) : 0LL;
+				const int64_t v2 = (q2 > 0) ? (((int64_t)q2 * f2 + 32768LL) >> 16) : 0LL;
+				const int64_t v3 = (q3 > 0) ? (((int64_t)q3 * f3 + 32768LL) >> 16) : 0LL;
+				dr0[dx0]      = (v0 >= 65535LL) ? 65535u : (uint16_t)v0;
+				dr0[dx0 + 1u] = (v1 >= 65535LL) ? 65535u : (uint16_t)v1;
+				dr1[dx0]      = (v2 >= 65535LL) ? 65535u : (uint16_t)v2;
+				dr1[dx0 + 1u] = (v3 >= 65535LL) ? 65535u : (uint16_t)v3;
+			}
+			const int n_in = qx_hi - qx_lo;
+			const uint16_t *p00 = r00 + (size_t)((qx_lo + ix0) * 2);
+			const uint16_t *p01 = r01 + (size_t)((qx_lo + ix0) * 2);
+			const uint16_t *p10 = r10 + (size_t)((qx_lo + ix0) * 2);
+			const uint16_t *p11 = r11 + (size_t)((qx_lo + ix0) * 2);
+			uint16_t *dp0 = dr0 + (size_t)(qx_lo * 2);
+			uint16_t *dp1 = dr1 + (size_t)(qx_lo * 2);
+			const float bl256_f = (float)bl256;
+			const float sf0 = (float)f0 * (1.0f / 65536.0f);
+			const float sf1 = (float)f1 * (1.0f / 65536.0f);
+			const float sf2 = (float)f2 * (1.0f / 65536.0f);
+			const float sf3 = (float)f3 * (1.0f / 65536.0f);
+			for (int i = 0; i < n_in; i++) {
+				const size_t o = (size_t)i * 2u;
+				const float q0 = (float)((int32_t)p00[o] * iw00 + (int32_t)p00[o + 2u] * iw01 + (int32_t)p10[o] * iw10 + (int32_t)p10[o + 2u] * iw11) - bl256_f;
+				const float q1 = (float)((int32_t)p00[o + 1u] * iw00 + (int32_t)p00[o + 3u] * iw01 + (int32_t)p10[o + 1u] * iw10 + (int32_t)p10[o + 3u] * iw11) - bl256_f;
+				const float q2 = (float)((int32_t)p01[o] * iw00 + (int32_t)p01[o + 2u] * iw01 + (int32_t)p11[o] * iw10 + (int32_t)p11[o + 2u] * iw11) - bl256_f;
+				const float q3 = (float)((int32_t)p01[o + 1u] * iw00 + (int32_t)p01[o + 3u] * iw01 + (int32_t)p11[o + 1u] * iw10 + (int32_t)p11[o + 3u] * iw11) - bl256_f;
+				const float v0 = fminf(fmaxf(q0 * sf0, 0.0f), 65535.0f);
+				const float v1 = fminf(fmaxf(q1 * sf1, 0.0f), 65535.0f);
+				const float v2 = fminf(fmaxf(q2 * sf2, 0.0f), 65535.0f);
+				const float v3 = fminf(fmaxf(q3 * sf3, 0.0f), 65535.0f);
+				dp0[o]      = (uint16_t)(v0 + 0.5f);
+				dp0[o + 1u] = (uint16_t)(v1 + 0.5f);
+				dp1[o]      = (uint16_t)(v2 + 0.5f);
+				dp1[o + 1u] = (uint16_t)(v3 + 0.5f);
+			}
+			for (int qx = qx_hi; qx < w2; qx++) {
+				const int sx0 = m3_hdr_clamp_i(qx + ix0,     0, w2 - 1) * 2;
+				const int sx1 = m3_hdr_clamp_i(qx + ix0 + 1, 0, w2 - 1) * 2;
+				const size_t dx0 = (size_t)(qx * 2);
+				const int32_t q0 = (int32_t)r00[sx0] * iw00 + (int32_t)r00[sx1] * iw01 + (int32_t)r10[sx0] * iw10 + (int32_t)r10[sx1] * iw11 - bl256;
+				const int32_t q1 = (int32_t)r00[sx0 + 1] * iw00 + (int32_t)r00[sx1 + 1] * iw01 + (int32_t)r10[sx0 + 1] * iw10 + (int32_t)r10[sx1 + 1] * iw11 - bl256;
+				const int32_t q2 = (int32_t)r01[sx0] * iw00 + (int32_t)r01[sx1] * iw01 + (int32_t)r11[sx0] * iw10 + (int32_t)r11[sx1] * iw11 - bl256;
+				const int32_t q3 = (int32_t)r01[sx0 + 1] * iw00 + (int32_t)r01[sx1 + 1] * iw01 + (int32_t)r11[sx0 + 1] * iw10 + (int32_t)r11[sx1 + 1] * iw11 - bl256;
+				const int64_t v0 = (q0 > 0) ? (((int64_t)q0 * f0 + 32768LL) >> 16) : 0LL;
+				const int64_t v1 = (q1 > 0) ? (((int64_t)q1 * f1 + 32768LL) >> 16) : 0LL;
+				const int64_t v2 = (q2 > 0) ? (((int64_t)q2 * f2 + 32768LL) >> 16) : 0LL;
+				const int64_t v3 = (q3 > 0) ? (((int64_t)q3 * f3 + 32768LL) >> 16) : 0LL;
+				dr0[dx0]      = (v0 >= 65535LL) ? 65535u : (uint16_t)v0;
+				dr0[dx0 + 1u] = (v1 >= 65535LL) ? 65535u : (uint16_t)v1;
+				dr1[dx0]      = (v2 >= 65535LL) ? 65535u : (uint16_t)v2;
+				dr1[dx0 + 1u] = (v3 >= 65535LL) ? 65535u : (uint16_t)v3;
+			}
+		}
+		return;
+	}
+
+	/* Per-Bayer-subchannel Q16-DDA bilinear warp + WB scaling (6-DOF affine wrist-roll, zero floorf!) */
+	const int32_t bl256 = (int32_t)m3_hdr_safe_i64((double)bl * 256.0, -16777216LL, 16777216LL);
+	const int64_t f0 = m3_hdr_safe_i64((double)sc0 * 256.0, 0LL, (1LL << 32));
+	const int64_t f1 = m3_hdr_safe_i64((double)sc1 * 256.0, 0LL, (1LL << 32));
+	const int64_t f2 = m3_hdr_safe_i64((double)sc2 * 256.0, 0LL, (1LL << 32));
+	const int64_t f3 = m3_hdr_safe_i64((double)sc3 * 256.0, 0LL, (1LL << 32));
+	const int64_t da_q16 = m3_hdr_safe_i64((double)H.a * 65536.0, -(1LL << 28), (1LL << 28));
+	const int64_t dc_q16 = m3_hdr_safe_i64((double)H.c * 65536.0, -(1LL << 28), (1LL << 28));
+	const int64_t bias_q16 = (16384LL << 16);
+	for (int qy = qy0; qy < qy1; qy++) {
+		uint16_t *dr0 = dst + (size_t)(qy * 2) * (size_t)w;
+		uint16_t *dr1 = dr0 + (size_t)w;
+		int64_t fx_q16 = m3_hdr_safe_i64(((double)H.b * (double)qy + (double)H.tx) * 65536.0, -(1LL << 29), (1LL << 29)) + bias_q16;
+		int64_t fy_q16 = m3_hdr_safe_i64(((double)H.d * (double)qy + (double)H.ty) * 65536.0, -(1LL << 29), (1LL << 29)) + bias_q16;
+		for (int qx = 0; qx < w2; qx++) {
+			const uint64_t ux = (fx_q16 > 0LL) ? (uint64_t)fx_q16 : 0ULL;
+			const uint64_t uy = (fy_q16 > 0LL) ? (uint64_t)fy_q16 : 0ULL;
+			const int ix0 = (int)(ux >> 16) - 16384;
+			const int iy0 = (int)(uy >> 16) - 16384;
+			const int32_t ax = (int32_t)((ux >> 8) & 255ULL);
+			const int32_t ay = (int32_t)((uy >> 8) & 255ULL);
+			const int32_t iw00 = ((256 - ax) * (256 - ay) + 128) >> 8;
+			const int32_t iw01 = (ax * (256 - ay) + 128) >> 8;
+			const int32_t iw10 = ((256 - ax) * ay + 128) >> 8;
+			const int32_t iw11 = 256 - iw00 - iw01 - iw10;
+			const int sx0 = m3_hdr_clamp_i(ix0,     0, w2 - 1) * 2;
+			const int sx1 = m3_hdr_clamp_i(ix0 + 1, 0, w2 - 1) * 2;
+			const int sy0 = m3_hdr_clamp_i(iy0,     0, h2 - 1) * 2;
+			const int sy1 = m3_hdr_clamp_i(iy0 + 1, 0, h2 - 1) * 2;
+			const uint16_t *r00 = src + (size_t)sy0 * (size_t)w;
+			const uint16_t *r01 = r00 + (size_t)w;
+			const uint16_t *r10 = src + (size_t)sy1 * (size_t)w;
+			const uint16_t *r11 = r10 + (size_t)w;
+			const size_t dx0 = (size_t)(qx * 2);
+
+			const int32_t q0 = (int32_t)r00[sx0] * iw00 + (int32_t)r00[sx1] * iw01 + (int32_t)r10[sx0] * iw10 + (int32_t)r10[sx1] * iw11 - bl256;
+			const int32_t q1 = (int32_t)r00[sx0 + 1] * iw00 + (int32_t)r00[sx1 + 1] * iw01 + (int32_t)r10[sx0 + 1] * iw10 + (int32_t)r10[sx1 + 1] * iw11 - bl256;
+			const int32_t q2 = (int32_t)r01[sx0] * iw00 + (int32_t)r01[sx1] * iw01 + (int32_t)r11[sx0] * iw10 + (int32_t)r11[sx1] * iw11 - bl256;
+			const int32_t q3 = (int32_t)r01[sx0 + 1] * iw00 + (int32_t)r01[sx1 + 1] * iw01 + (int32_t)r11[sx0 + 1] * iw10 + (int32_t)r11[sx1 + 1] * iw11 - bl256;
+			const int64_t v0 = (q0 > 0) ? (((int64_t)q0 * f0 + 32768LL) >> 16) : 0LL;
+			const int64_t v1 = (q1 > 0) ? (((int64_t)q1 * f1 + 32768LL) >> 16) : 0LL;
+			const int64_t v2 = (q2 > 0) ? (((int64_t)q2 * f2 + 32768LL) >> 16) : 0LL;
+			const int64_t v3 = (q3 > 0) ? (((int64_t)q3 * f3 + 32768LL) >> 16) : 0LL;
+			dr0[dx0]      = (v0 >= 65535LL) ? 65535u : (uint16_t)v0;
+			dr0[dx0 + 1u] = (v1 >= 65535LL) ? 65535u : (uint16_t)v1;
+			dr1[dx0]      = (v2 >= 65535LL) ? 65535u : (uint16_t)v2;
+			dr1[dx0 + 1u] = (v3 >= 65535LL) ? 65535u : (uint16_t)v3;
+			fx_q16 += da_q16;
+			fy_q16 += dc_q16;
+		}
+	}
+}
+
+typedef struct {
+	const uint16_t *normal_max_g;
+	const uint16_t *under_max_g;
+	uint8_t        *weight;
+	uint8_t        *ghost_half;
+	int             w2, h2;
+	float           inv_hdr;
+	m3_hdr_affine_t H;
+	uint64_t        ghost_cnt[M3_PAR_MAX_WORKERS];
+} m3_hdr_deghost_ctx_t;
+
+static void
+m3_hdr_deghost_pre_blur_rows(int qy0, int qy1, int tid, void *vctx)
+{
+	m3_hdr_deghost_ctx_t *p = (m3_hdr_deghost_ctx_t *)vctx;
+	const uint16_t *nmg = p->normal_max_g;
+	const uint16_t *umg = p->under_max_g;
+	uint8_t *weight = p->weight;
+	uint8_t *gh = p->ghost_half;
+	const int w2 = p->w2, h2 = p->h2;
+	const float inv_hdr = p->inv_hdr;
+	const m3_hdr_affine_t H = p->H;
+	uint64_t gcnt = 0ULL;
+
+	const int oob_qx_lo = (!H.is_identity && H.is_pure_trans) ? m3_hdr_clamp_i((int)ceilf(-H.tx), 0, w2) : 0;
+	const int oob_qx_hi = (!H.is_identity && H.is_pure_trans) ? m3_hdr_clamp_i((int)floorf((float)(w2 - 1) - H.tx) + 1, oob_qx_lo, w2) : w2;
+	const int oob_qy_lo = (!H.is_identity && H.is_pure_trans) ? m3_hdr_clamp_i((int)ceilf(-H.ty), 0, h2) : 0;
+	const int oob_qy_hi = (!H.is_identity && H.is_pure_trans) ? m3_hdr_clamp_i((int)floorf((float)(h2 - 1) - H.ty) + 1, oob_qy_lo, h2) : h2;
+
+	for (int qy = qy0; qy < qy1; qy++) {
+		const size_t row = (size_t)qy * (size_t)w2;
+		uint8_t *wrow = weight + row;
+		uint8_t *grow = gh + row;
+		if (!H.is_identity && H.is_pure_trans) {
+			if (qy < oob_qy_lo || qy >= oob_qy_hi) {
+				memset(grow, 0, (size_t)w2);
+				memset(wrow, 255, (size_t)w2);
+				continue;
+			}
+			if (oob_qx_lo > 0) {
+				memset(grow, 0, (size_t)oob_qx_lo);
+				memset(wrow, 255, (size_t)oob_qx_lo);
+			}
+			if (oob_qx_hi < w2) {
+				memset(grow + oob_qx_hi, 0, (size_t)(w2 - oob_qx_hi));
+				memset(wrow + oob_qx_hi, 255, (size_t)(w2 - oob_qx_hi));
+			}
+		}
+		const int x_beg = (!H.is_identity && H.is_pure_trans) ? oob_qx_lo : 0;
+		const int x_end = (!H.is_identity && H.is_pure_trans) ? oob_qx_hi : w2;
+		const bool check_aff_oob = (!H.is_identity && !H.is_pure_trans);
+		for (int qx = x_beg; qx < x_end; ) {
+			if (!check_aff_oob && qx + 8 <= x_end) {
+				uint64_t w8, g8;
+				memcpy(&w8, wrow + qx, 8u);
+				memcpy(&g8, grow + qx, 8u);
+				if (w8 == UINT64_MAX && g8 == UINT64_MAX) {
+					qx += 8;
+					continue;
+				}
+			}
+			if (check_aff_oob) {
+				const float sx = H.a * (float)qx + H.b * (float)qy + H.tx;
+				const float sy = H.c * (float)qx + H.d * (float)qy + H.ty;
+				if (sx < 0.0f || sx > (float)(w2 - 1) || sy < 0.0f || sy > (float)(h2 - 1)) {
+					grow[qx] = 0u;
+					wrow[qx] = 255u;
+					qx++;
+					continue;
+				}
+			}
+			const uint8_t wv = wrow[qx];
+			const uint8_t gv = grow[qx];
+			if (wv == 255u && gv != 0u) { qx++; continue; }
+			if (gv == 0u) {
+				wrow[qx] = 255u;
+				gcnt++;
+				qx++;
+				continue;
+			}
+			const size_t pos = row + (size_t)qx;
+			const uint16_t nl = nmg[pos];
+			const float n_exp = (float)nl * inv_hdr;
+			const float u_exp = (float)umg[pos];
+			/* Bidirectional thin-stroke & moving-object ghost guard:
+			 *  (1) Clipped normal whose short frame fell far below lower bound (moving bright object left);
+			 *  (2) Unclipped normal whose short frame strongly disagrees in either direction. */
+			if ((nl >= 64000u && u_exp < n_exp * 0.72f) ||
+			    (nl < 61000u && (u_exp > n_exp * 1.45f + 1200.0f || u_exp < n_exp * 0.55f - 1200.0f))) {
+				grow[qx] = 0u;
+				wrow[qx] = 255u;
+				gcnt++;
+			}
+			qx++;
+		}
+	}
+	if (tid >= 0 && tid < M3_PAR_MAX_WORKERS) {
+		p->ghost_cnt[tid] = gcnt;
+	}
+}
+
+/* Post-mean_blur_5 joint-brightness edge-preserving weight guard:
+ * Prevents 10x10-px mean_blur_5 from bleeding under_wb onto unclipped dark text gaps / backgrounds
+ * while preserving smooth highlight feathering on sky/lamp ramps (70%..90% -> 100%) and honoring ghost_half. */
+static void
+m3_hdr_refine_weight_post_blur_rows(int qy0, int qy1, int tid, void *vctx)
+{
+	m3_hdr_deghost_ctx_t *p = (m3_hdr_deghost_ctx_t *)vctx;
+	const uint16_t *nmg = p->normal_max_g;
+	const uint16_t *umg = p->under_max_g;
+	uint8_t *wblur = p->weight;
+	const uint8_t *gh = p->ghost_half;
+	const int w2 = p->w2;
+	const float inv_hdr = p->inv_hdr;
+	uint64_t gcnt = 0ULL;
+
+	for (int qy = qy0; qy < qy1; qy++) {
+		const size_t row = (size_t)qy * (size_t)w2;
+		uint8_t *wrow = wblur + row;
+		for (int qx = 0; qx < w2; ) {
+			if (qx + 8 <= w2) {
+				uint64_t w8;
+				memcpy(&w8, wrow + qx, 8u);
+				if (w8 == UINT64_MAX) {
+					qx += 8;
+					continue;
+				}
+			}
+			const size_t pos = row + (size_t)qx;
+			uint8_t wv = wrow[qx];
+			if (wv == 255u) { qx++; continue; }
+			if (gh[pos] == 0u) {
+				wrow[qx] = 255u;
+				qx++;
+				continue;
+			}
+			const uint16_t nl = nmg[pos];
+			if (nl <= 45875u) {
+				/* <= 70% of WB full scale: zero clipping -> never bleed under_wb into dark gaps/text edges */
+				wrow[qx] = 255u;
+				qx++;
+				continue;
+			}
+			if (nl < 58982u) {
+				/* Smooth ramp across 70%..90% WB full scale (preserves sky/lamp highlight feathering) */
+				const uint8_t min_w = (uint8_t)((255u * (uint32_t)(58982u - nl) + 6553u) / 13107u);
+				if (wv < min_w) wv = min_w;
+			}
+			const float n_exp = (float)nl * inv_hdr;
+			const float u_exp = (float)umg[pos];
+			if ((nl >= 64000u && u_exp < n_exp * 0.72f) ||
+			    (nl < 61000u && (u_exp > n_exp * 1.45f + 1200.0f || u_exp < n_exp * 0.55f - 1200.0f))) {
+				wrow[qx] = 255u;
+				gcnt++;
+				qx++;
+				continue;
+			}
+			wrow[qx] = wv;
+			qx++;
+		}
+	}
+	if (tid >= 0 && tid < M3_PAR_MAX_WORKERS) {
+		p->ghost_cnt[tid] = gcnt;
+	}
+}
+
 int
 cam3ad_m3_exec_stock_ocl_hdr_raw(
     uint16_t *const *normal_frames, uint32_t num_normal,
@@ -2599,7 +3756,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	for (uint32_t i = 0u; i < num_short; i++)  if (short_frames[i] == NULL)  return -2;
 	if (out_qual != NULL) memset(out_qual, 0, sizeof(*out_qual));
 
-	const float eff_hdr_gain = (isfinite(hdr_gain) && hdr_gain > 1.25f) ? hdr_gain : 4.0f;
+	const float eff_hdr_gain = m3_clamp_f((isfinite(hdr_gain) && hdr_gain > 1.25f) ? hdr_gain : 4.0f, 1.25f, 32.0f);
 	/* Honor QTI AEC ADRC gain (matching Stock libmfnr_network.so::tone_map_raw hdr_gain * adrc_gain)
 	 * coordinated with Step 7 cam3ad_m3_compute_m4_handoff() post-HDR M4 drc compression so total
 	 * Stage 3 * M4 midtone exposure matches Stock Android seamlessly without -1.3 EV underexposure. */
@@ -2632,7 +3789,8 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	 * Hold one outer job scope across noise estimation, Step 1 MFNR, Stage 3 HDR & final stats so workers & SVM slabs stay hot.
 	 * Allocate normal_fused (24 MiB at 12MP) from the SVM slab cache so it recycles directly into pyr0_u16 / ratio_u16. */
 	cam3ad_ocl_job_scope_begin();
-	const float anchor_std = (out_qual != NULL) ? m3_estimate_bayer_noise_std(normal_frames[0], width, height) : 0.0f;
+	float anchor_std = (out_qual != NULL && num_normal < 2u)
+	    ? m3_estimate_bayer_noise_std(normal_frames[0], width, height) : 0.0f;
 	const uint16_t clip_thr = (uint16_t)(white_level - 8.0f);
 
 	m3_ocl_runner_t r;
@@ -2658,6 +3816,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 			cam3ad_ocl_job_scope_end();
 			return -4;
 		}
+		if (out_qual != NULL) anchor_std = mfnr_q.anchor_noise_std;
 	} else {
 		memcpy(normal_fused, normal_frames[0], npix * sizeof(uint16_t));
 	}
@@ -2667,7 +3826,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	if (wb4 != NULL) {
 		float wmin = 1e9f;
 		for (int c = 0; c < 4; c++) {
-			float v = (isfinite(wb4[c]) && wb4[c] > 0.1f) ? wb4[c] : 1.0f;
+			float v = (isfinite(wb4[c]) && wb4[c] > 0.1f) ? m3_clamp_f(wb4[c], 0.1f, 32.0f) : 1.0f;
 			wb_local[c] = v;
 			if (v < wmin) wmin = v;
 		}
@@ -2708,20 +3867,114 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	int rc = 0;
 	const float w_b = white_level - black_level;
 
-	/* Step 2: [28/32] raw_to_wb on short frame 0 -> 16-bit WB-scaled under_wb */
-	rc = m3_dispatch_raw_to_wb(&r, short_frames[0], black_level, white_level, w, h,
-	                           65535.0f / w_b, wb_svm, under_wb);
+	/* Step 1.5 (Wave 12): Stock-style fix_hdr_gain exposure verification + lagged short-frame guard +
+	 * exposure-normalized multi-scale alignment of short_frames[0..1] to normal_fused. */
+	const uint16_t *primary_short = short_frames[0];
+	const uint16_t *alt_short     = (num_short >= 2u) ? short_frames[1] : NULL;
+	float use_hdr_gain = eff_hdr_gain;
+	bool have_valid_short = true;
+	{
+		float r_meas[CAM3AD_M3_MAX_SHORT_FRAMES] = { 0.0f };
+		bool  r_ok[CAM3AD_M3_MAX_SHORT_FRAMES]   = { false };
+		for (uint32_t si = 0u; si < num_short && si < CAM3AD_M3_MAX_SHORT_FRAMES; si++) {
+			r_ok[si] = m3_hdr_measure_short_ratio(normal_fused, short_frames[si],
+			                                      w, h, black_level, white_level, &r_meas[si]);
+		}
+		if (num_short >= 2u && r_ok[0] && r_ok[1]) {
+			/* Guard OV50E40 1-frame shadow lag where short_frames[0] still carries normal/transition exposure
+			 * while short_frames[1] carries the genuine -2EV short exposure. */
+			const float lag_thr = fmaxf(1.35f, 0.72f * eff_hdr_gain);
+			if (r_meas[0] < lag_thr && r_meas[1] >= lag_thr) {
+				primary_short = short_frames[1];
+				alt_short = NULL;
+				use_hdr_gain = m3_clamp_f(r_meas[1], 1.35f, fmaxf(eff_hdr_gain * 1.35f, 16.0f));
+			} else if (r_meas[0] < 1.35f && r_meas[1] < 1.35f) {
+				/* Total exposure bracket lag: no short frame is actually underexposed -> skip highlight blend */
+				have_valid_short = false;
+				alt_short = NULL;
+			} else {
+				const float r_pri = r_meas[0];
+				if (r_pri >= 1.35f) {
+					if (fabsf(r_pri - eff_hdr_gain) >= 0.02f * eff_hdr_gain) {
+						use_hdr_gain = m3_clamp_f(r_pri, 1.35f, fmaxf(eff_hdr_gain * 1.35f, 16.0f));
+					}
+					if (fabsf(r_meas[1] - r_pri) > 0.25f * r_pri) {
+						alt_short = NULL;
+					}
+				} else if (r_meas[1] >= 1.35f) {
+					primary_short = short_frames[1];
+					alt_short = NULL;
+					use_hdr_gain = m3_clamp_f(r_meas[1], 1.35f, fmaxf(eff_hdr_gain * 1.35f, 16.0f));
+				}
+			}
+		} else if (r_ok[0]) {
+			if (r_meas[0] < 1.35f) {
+				have_valid_short = false;
+				alt_short = NULL;
+			} else if (fabsf(r_meas[0] - eff_hdr_gain) >= 0.02f * eff_hdr_gain) {
+				use_hdr_gain = m3_clamp_f(r_meas[0], 1.35f, fmaxf(eff_hdr_gain * 1.35f, 16.0f));
+			}
+		}
+	}
+
+	m3_hdr_affine_t H_s0, H_s1;
+	m3_hdr_affine_identity(&H_s0);
+	m3_hdr_affine_identity(&H_s1);
+	if (have_valid_short) {
+		/* Zero-alloc scratch reuse: weight0 & weight0_tmp (each npix2 = 4*npix4 bytes) are unused until Step 4,
+		 * while L0+L1+L2 occupy only 1.3125*npix4 bytes -> 0 mallocs, 0 SVM slab evictions, 0 page faults! */
+		const int w8 = w4 >> 1, h8 = h4 >> 1;
+		const int w16 = w8 >> 1, h16 = h8 >> 1;
+		const size_t npix8 = (size_t)w8 * (size_t)h8;
+		const size_t npix16 = (size_t)w16 * (size_t)h16;
+		uint8_t *n_l0 = weight0;
+		uint8_t *s_l0 = weight0_tmp;
+		uint8_t *n_l1 = (w8 >= 8 && h8 >= 6 && npix4 + npix8 <= npix2) ? (weight0 + npix4) : NULL;
+		uint8_t *s_l1 = (w8 >= 8 && h8 >= 6 && npix4 + npix8 <= npix2) ? (weight0_tmp + npix4) : NULL;
+		uint8_t *n_l2 = (n_l1 && w16 >= 8 && h16 >= 6 && npix4 + npix8 + npix16 <= npix2) ? (n_l1 + npix8) : NULL;
+		uint8_t *s_l2 = (s_l1 && w16 >= 8 && h16 >= 6 && npix4 + npix8 + npix16 <= npix2) ? (s_l1 + npix8) : NULL;
+
+		m3_hdr_pyr_l0_ctx_t nctx = { normal_fused, n_l0, w, w4, black_level, 255.0f / w_b };
+		cam3ad_ocl_parallel_for_tid(h4, 64, m3_hdr_pyr_l0_rows, &nctx);
+		if (n_l1 != NULL) m3_hdr_pyr_down2(n_l0, w4, h4, n_l1, w8, h8);
+		if (n_l2 != NULL) m3_hdr_pyr_down2(n_l1, w8, h8, n_l2, w16, h16);
+
+		m3_hdr_align_short_to_normal(normal_fused, n_l0, n_l1, n_l2, primary_short, s_l0, s_l1, s_l2,
+		                             w, h, black_level, white_level, use_hdr_gain, true, &H_s0);
+		if (alt_short != NULL) {
+			m3_hdr_align_short_to_normal(normal_fused, n_l0, n_l1, n_l2, alt_short, s_l0, s_l1, s_l2,
+			                             w, h, black_level, white_level, use_hdr_gain, false, &H_s1);
+		}
+	}
+
+	/* Step 2: [28/32] raw_to_wb (or fused Bayer-exact aligned warp + raw_to_wb) -> 16-bit WB-scaled under_wb */
+	if (have_valid_short) {
+		if (H_s0.is_identity) {
+			rc = m3_dispatch_raw_to_wb(&r, primary_short, black_level, white_level, w, h,
+			                           65535.0f / w_b, wb_svm, under_wb);
+		} else {
+			const float fac_wb = 65535.0f / w_b;
+			m3_hdr_warp_wb_ctx_t wctx = {
+				primary_short, under_wb, w, w2, h2, black_level,
+				wb_local[0] * fac_wb, wb_local[1] * fac_wb, wb_local[2] * fac_wb, wb_local[3] * fac_wb,
+				H_s0
+			};
+			cam3ad_ocl_parallel_for_tid(h2, 64, m3_hdr_warp_wb_rows, &wctx);
+		}
+	} else {
+		memset(under_wb, 0, npix * sizeof(uint16_t));
+	}
 
 	/* Step 3: Dual-short DeghostHDR ([10/32] cal_mismatch_mask -> [19/32] ghost_fix ->
-	 *         [24,25/32] mean_blur_5 -> [23/32] low_deghost_merge) when num_short >= 2 */
+	 *         [24,25/32] mean_blur_5 -> [23/32] low_deghost_merge with aligned H_s1) when alt_short != NULL */
 	uint64_t mismatch_ghost_px = 0ULL;
-	if (rc == 0 && num_short >= 2u) {
+	if (rc == 0 && have_valid_short && alt_short != NULL) {
 		uint8_t *mm = (uint8_t *)m3_svm_alloc(&r, npix4);
 		uint8_t *gf = (uint8_t *)m3_svm_alloc(&r, npix4);
 		uint8_t *gb_tmp = (uint8_t *)m3_svm_alloc(&r, npix4);
 		uint8_t *gb_out = (uint8_t *)m3_svm_alloc(&r, npix4);
-		float   *H_id = (float *)m3_svm_alloc(&r, 9u * sizeof(float));
-		if (!mm || !gf || !gb_tmp || !gb_out || !H_id) {
+		float   *H_ldm = (float *)m3_svm_alloc(&r, 9u * sizeof(float));
+		if (!mm || !gf || !gb_tmp || !gb_out || !H_ldm) {
 			rc = -7;
 		} else {
 			int32_t err = CAM3AD_CL_SUCCESS;
@@ -2734,7 +3987,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 				r.set_arg(k_mm, 4u, sizeof(float), &white_level);
 				r.set_arg(k_mm, 5u, sizeof(int), &w);
 				r.set_arg(k_mm, 6u, sizeof(int), &h);
-				r.set_arg(k_mm, 7u, sizeof(float), &eff_hdr_gain);
+				r.set_arg(k_mm, 7u, sizeof(float), &use_hdr_gain);
 				r.set_arg_svm(k_mm, 8u, mm);
 				size_t g4[2] = { (size_t)w4, (size_t)h4 };
 				err = r.enqueue(r.queue, k_mm, 2u, NULL, g4, NULL, 0u, NULL, NULL);
@@ -2768,18 +4021,19 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 				rc = m3_dispatch_mean_blur_5_u8(&r, gf, w4, h4, gb_tmp, gb_out);
 			}
 			if (rc == 0) {
-				H_id[0] = 1.0f; H_id[1] = 0.0f; H_id[2] = 0.0f;
-				H_id[3] = 0.0f; H_id[4] = 1.0f; H_id[5] = 0.0f;
-				H_id[6] = 0.0f; H_id[7] = 0.0f; H_id[8] = 1.0f;
+				/* Convert half-res quad affine H_s1 into Stock low_deghost_merge down_sample=0.5 convention */
+				H_ldm[0] = H_s1.a; H_ldm[1] = H_s1.b; H_ldm[2] = H_s1.tx * 0.5f;
+				H_ldm[3] = H_s1.c; H_ldm[4] = H_s1.d; H_ldm[5] = H_s1.ty * 0.5f;
+				H_ldm[6] = 0.0f;   H_ldm[7] = 0.0f;   H_ldm[8] = 1.0f;
 				void *k_ldm = r.create_kernel(r.program, "low_deghost_merge", &err);
 				if (k_ldm != NULL && err == CAM3AD_CL_SUCCESS) {
 					r.set_arg_svm(k_ldm, 0u, under_wb);
-					r.set_arg_svm(k_ldm, 1u, short_frames[1]);
+					r.set_arg_svm(k_ldm, 1u, alt_short);
 					r.set_arg_svm(k_ldm, 2u, normal_fused);
 					r.set_arg_svm(k_ldm, 3u, gb_out);
-					r.set_arg_svm(k_ldm, 4u, H_id);
+					r.set_arg_svm(k_ldm, 4u, H_ldm);
 					r.set_arg_svm(k_ldm, 5u, wb_svm);
-					r.set_arg(k_ldm, 6u, sizeof(float), &eff_hdr_gain);
+					r.set_arg(k_ldm, 6u, sizeof(float), &use_hdr_gain);
 					r.set_arg(k_ldm, 7u, sizeof(float), &black_level);
 					r.set_arg(k_ldm, 8u, sizeof(float), &white_level);
 					r.set_arg(k_ldm, 9u, sizeof(int), &w);
@@ -2792,7 +4046,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 				if (err != CAM3AD_CL_SUCCESS) rc = -10;
 			}
 		}
-		m3_svm_free(&r, H_id);
+		m3_svm_free(&r, H_ldm);
 		m3_svm_free(&r, gb_out);
 		m3_svm_free(&r, gb_tmp);
 		m3_svm_free(&r, gf);
@@ -2800,59 +4054,79 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	}
 
 	/* Step 4: [09/32] cal_max_gray -> [08/32] cal_init_surround_merge_weight ->
-	 *         [07/32] cal_ghost_mask -> [24,25/32] mean_blur_5 */
-	if (rc == 0) {
+	 *         [07/32] cal_ghost_mask -> pre-blur ghost merge -> [24,25/32] mean_blur_5 ->
+	 *         post-blur edge-preserving weight refinement */
+	uint64_t ghost_half_px = 0ULL;
+	if (rc == 0 && have_valid_short) {
 		rc = m3_dispatch_cal_max_gray(&r, normal_fused, wb_svm, w2, h2,
 		                              black_level, 1.0f / w_b, normal_max_g);
-	}
-	if (rc == 0) {
-		rc = m3_dispatch_cal_max_gray(&r, under_wb, wb_unity, w2, h2,
-		                              0.0f, 1.0f / 65535.0f, under_max_g);
-	}
-	if (rc == 0) {
-		int32_t err = CAM3AD_CL_SUCCESS;
-		void *k_w = r.create_kernel(r.program, "cal_init_surround_merge_weight", &err);
-		if (k_w != NULL && err == CAM3AD_CL_SUCCESS) {
-			r.set_arg_svm(k_w, 0u, under_max_g);
-			r.set_arg_svm(k_w, 1u, normal_max_g);
-			r.set_arg(k_w, 2u, sizeof(int), &w2);
-			r.set_arg(k_w, 3u, sizeof(int), &h2);
-			r.set_arg(k_w, 4u, sizeof(float), &eff_hdr_gain);
-			r.set_arg_svm(k_w, 5u, weight0);
-			size_t g2[2] = { (size_t)w2, (size_t)h2 };
-			err = r.enqueue(r.queue, k_w, 2u, NULL, g2, NULL, 0u, NULL, NULL);
-			r.finish(r.queue);
-			r.release_kernel(k_w);
+		if (rc == 0) {
+			rc = m3_dispatch_cal_max_gray(&r, under_wb, wb_unity, w2, h2,
+			                              0.0f, 1.0f / 65535.0f, under_max_g);
 		}
-		if (err != CAM3AD_CL_SUCCESS) rc = -11;
-	}
-	if (rc == 0) {
-		int32_t err = CAM3AD_CL_SUCCESS;
-		void *k_gm = r.create_kernel(r.program, "cal_ghost_mask", &err);
-		if (k_gm != NULL && err == CAM3AD_CL_SUCCESS) {
-			r.set_arg_svm(k_gm, 0u, under_max_g);
-			r.set_arg_svm(k_gm, 1u, normal_max_g);
-			r.set_arg_svm(k_gm, 2u, weight0);
-			r.set_arg_svm(k_gm, 3u, normal_fused);
-			r.set_arg(k_gm, 4u, sizeof(float), &black_level);
-			r.set_arg(k_gm, 5u, sizeof(float), &white_level);
-			r.set_arg(k_gm, 6u, sizeof(int), &w);
-			r.set_arg(k_gm, 7u, sizeof(int), &h);
-			r.set_arg(k_gm, 8u, sizeof(float), &eff_hdr_gain);
-			r.set_arg_svm(k_gm, 9u, ghost_half);
-			size_t g2[2] = { (size_t)w2, (size_t)h2 };
-			err = r.enqueue(r.queue, k_gm, 2u, NULL, g2, NULL, 0u, NULL, NULL);
-			r.finish(r.queue);
-			r.release_kernel(k_gm);
+		if (rc == 0) {
+			int32_t err = CAM3AD_CL_SUCCESS;
+			void *k_w = r.create_kernel(r.program, "cal_init_surround_merge_weight", &err);
+			if (k_w != NULL && err == CAM3AD_CL_SUCCESS) {
+				r.set_arg_svm(k_w, 0u, under_max_g);
+				r.set_arg_svm(k_w, 1u, normal_max_g);
+				r.set_arg(k_w, 2u, sizeof(int), &w2);
+				r.set_arg(k_w, 3u, sizeof(int), &h2);
+				r.set_arg(k_w, 4u, sizeof(float), &use_hdr_gain);
+				r.set_arg_svm(k_w, 5u, weight0);
+				size_t g2[2] = { (size_t)w2, (size_t)h2 };
+				err = r.enqueue(r.queue, k_w, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(k_w);
+			}
+			if (err != CAM3AD_CL_SUCCESS) rc = -11;
 		}
-		if (err != CAM3AD_CL_SUCCESS) rc = -12;
-	}
-	uint64_t ghost_half_px = 0ULL;
-	if (rc == 0) {
-		for (size_t i = 0u; i < npix2; i++) {
-			if (ghost_half[i] == 0u) ghost_half_px++;
+		if (rc == 0) {
+			int32_t err = CAM3AD_CL_SUCCESS;
+			void *k_gm = r.create_kernel(r.program, "cal_ghost_mask", &err);
+			if (k_gm != NULL && err == CAM3AD_CL_SUCCESS) {
+				r.set_arg_svm(k_gm, 0u, under_max_g);
+				r.set_arg_svm(k_gm, 1u, normal_max_g);
+				r.set_arg_svm(k_gm, 2u, weight0);
+				r.set_arg_svm(k_gm, 3u, normal_fused);
+				r.set_arg(k_gm, 4u, sizeof(float), &black_level);
+				r.set_arg(k_gm, 5u, sizeof(float), &white_level);
+				r.set_arg(k_gm, 6u, sizeof(int), &w);
+				r.set_arg(k_gm, 7u, sizeof(int), &h);
+				r.set_arg(k_gm, 8u, sizeof(float), &use_hdr_gain);
+				r.set_arg_svm(k_gm, 9u, ghost_half);
+				size_t g2[2] = { (size_t)w2, (size_t)h2 };
+				err = r.enqueue(r.queue, k_gm, 2u, NULL, g2, NULL, 0u, NULL, NULL);
+				r.finish(r.queue);
+				r.release_kernel(k_gm);
+			}
+			if (err != CAM3AD_CL_SUCCESS) rc = -12;
 		}
-		rc = m3_dispatch_mean_blur_5_u8(&r, weight0, w2, h2, weight0_tmp, weight0_blur);
+		if (rc == 0) {
+			m3_hdr_deghost_ctx_t dctx;
+			memset(&dctx, 0, sizeof(dctx));
+			dctx.normal_max_g = normal_max_g;
+			dctx.under_max_g  = under_max_g;
+			dctx.weight       = weight0;
+			dctx.ghost_half   = ghost_half;
+			dctx.w2           = w2;
+			dctx.h2           = h2;
+			dctx.inv_hdr      = 1.0f / use_hdr_gain;
+			dctx.H            = H_s0;
+			cam3ad_ocl_parallel_for_tid(h2, 128, m3_hdr_deghost_pre_blur_rows, &dctx);
+			for (int t = 0; t < M3_PAR_MAX_WORKERS; t++) ghost_half_px += dctx.ghost_cnt[t];
+
+			rc = m3_dispatch_mean_blur_5_u8(&r, weight0, w2, h2, weight0_tmp, weight0_blur);
+			if (rc == 0) {
+				memset(dctx.ghost_cnt, 0, sizeof(dctx.ghost_cnt));
+				dctx.weight = weight0_blur;
+				cam3ad_ocl_parallel_for_tid(h2, 128, m3_hdr_refine_weight_post_blur_rows, &dctx);
+				for (int t = 0; t < M3_PAR_MAX_WORKERS; t++) ghost_half_px += dctx.ghost_cnt[t];
+			}
+		}
+	} else if (rc == 0) {
+		/* No valid underexposed short frame available: preserve crisp normal_fused cleanly */
+		memset(weight0_blur, 255, npix2);
 	}
 
 	/* Release intermediate half-res maps before allocating hdr_f32 (48 MiB at 12MP) */
@@ -2877,7 +4151,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 				r.set_arg_svm(k_hm, 1u, under_wb);
 				r.set_arg_svm(k_hm, 2u, weight0_blur);
 				r.set_arg_svm(k_hm, 3u, wb_svm);
-				r.set_arg(k_hm, 4u, sizeof(float), &eff_hdr_gain);
+				r.set_arg(k_hm, 4u, sizeof(float), &use_hdr_gain);
 				r.set_arg(k_hm, 5u, sizeof(int), &w);
 				r.set_arg(k_hm, 6u, sizeof(int), &h);
 				r.set_arg(k_hm, 7u, sizeof(float), &black_level);
@@ -2940,7 +4214,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 			 * gain0=1.0 (highlights), gain_i=sqrt(G*raw_adrc), gain1=G*raw_adrc (ADRC-lifted normal), gain2=gain1*lift */
 			if (rc == 0) {
 				float g0  = 1.0f;
-				float g1  = eff_hdr_gain * raw_adrc;
+				float g1  = use_hdr_gain * raw_adrc;
 				float gi  = sqrtf(g0 * g1);
 				float g2v = g1 * (is_night_hdr ? 1.25f : 1.10f);
 				void *k_gen = r.create_kernel(r.program, "gen_merge_inputs", &err);
@@ -3068,7 +4342,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 				} else {
 					float g0 = 1.0f;
 					float isp_g = 1.0f;
-					float max_g = eff_hdr_gain * raw_adrc * (is_night_hdr ? 1.45f : 1.30f);
+					float max_g = use_hdr_gain * raw_adrc * (is_night_hdr ? 1.45f : 1.30f);
 					float min_v = 16.0f;
 					void *kt = r.create_kernel(r.program, "tm_ratio", &err);
 					if (kt != NULL && err == CAM3AD_CL_SUCCESS) {
@@ -3095,8 +4369,8 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 						memset(hist, 0, sizeof(hist));
 						uint64_t hist_total = 0ULL;
 						const float inv_wb = 1.0f / w_b;
-						const float norm_scale = inv_wb * eff_hdr_gain;
-						const float bin_scale = 255.0f / eff_hdr_gain;
+						const float norm_scale = inv_wb * use_hdr_gain;
+						const float bin_scale = 255.0f / use_hdr_gain;
 						m3_hdr_pass_a_ctx_t pa_ctx;
 						memset(&pa_ctx, 0, sizeof(pa_ctx));
 						pa_ctx.hdr_f32     = hdr_f32;
@@ -3128,7 +4402,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 								}
 							}
 						}
-						L_hi = m3_clamp_f(L_hi, 1.0f, eff_hdr_gain);
+						L_hi = m3_clamp_f(L_hi, 1.0f, use_hdr_gain);
 						const float y_hi = 0.94f;
 						const float k_sh = fmaxf(0.0f, (raw_adrc / y_hi) - (1.0f / L_hi));
 
@@ -3157,7 +4431,7 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 						pb_ctx.raw_adrc     = raw_adrc;
 						pb_ctx.k_sh         = k_sh;
 						pb_ctx.y_hi         = y_hi;
-						pb_ctx.eff_hdr_gain = eff_hdr_gain;
+						pb_ctx.eff_hdr_gain = use_hdr_gain;
 						m3_parallel_for(h2, 128, m3_hdr_pass_b_rows, &pb_ctx);
 						double sig_gain_sum = 0.0;
 						uint64_t sig_gain_cnt = 0ULL;

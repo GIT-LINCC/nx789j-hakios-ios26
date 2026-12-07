@@ -3635,6 +3635,266 @@ def gate4i_wave11_dual_compiler_4t_tsan(repo: pathlib.Path, cc: str) -> None:
         print(f"  [PASS] Gate 4I Wave 11 Dual-Compiler ({'+'.join(tc_names)}) 4T ThreadSanitizer (25k x {len(tc_names)} ops, setarch -R): {last_line}")
 
 
+GATE4J_TEXT_DGHDR_HARNESS_C = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+/* Wave 12 real-device IMG_0290/IMG_0291 reproduction:
+ * Dark monitor background (G~34 above bl=64) + 3 rows of crisp bold white boxed Chinese-like glyphs
+ * (4px strokes, 8px inner dark holes, 12px inter-glyph dark gaps) under OV50E40 WB={2.34,1.0,1.0,1.73},
+ * ADRC=3.00, ratio=4.00x. Exercises static, even/odd handheld shift, 1.2-deg wrist roll, optical PSF,
+ * OV50E40 1-frame shadow exposure lag (short[0]=1.0x/0.45x, short[1]=0.25x), total lag, and local ghost. */
+static void make_text_scene(uint16_t *buf, int W, int H, float exp_scale, int dx, int dy,
+                            float rot_deg, bool psf, bool mov_ghost)
+{
+    const float bl = 64.0f;
+    const float wb[4] = { 2.34f, 1.0f, 1.0f, 1.73f };
+    const float rad = rot_deg * 3.14159265f / 180.0f;
+    const float ca = cosf(rad), sa = sinf(rad);
+    const float cx = 0.5f * (float)W, cy = 0.5f * (float)H;
+    float *lmap = (float *)calloc((size_t)W * (size_t)H, sizeof(float));
+    assert(lmap != NULL);
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            float rx = (float)x - cx, ry = (float)y - cy;
+            int sx = (int)lrintf(ca * rx + sa * ry + cx - (float)dx);
+            int sy = (int)lrintf(-sa * rx + ca * ry + cy - (float)dy);
+            float lum = 0.035f;
+            if (sx >= 64 && sx < W - 64 && sy >= 64 && sy < H - 64) {
+                int gx = (sx - 64) % 44;
+                int gy = (sy - 64) % 44;
+                int row_id = (sy - 64) / 44;
+                int col_id = (sx - 64) / 44;
+                float lc = (row_id == 0) ? 0.35f : ((row_id == 1) ? 1.35f : 2.10f);
+                if (mov_ghost && row_id == 1 && col_id == 2) {
+                    gx = (sx - 64 - 10) % 44;
+                    if (gx < 0) gx += 44;
+                }
+                if (gx < 32 && gy < 32) {
+                    bool stroke = (gx < 4 || gx >= 28 || gy < 4 || gy >= 28 ||
+                                   (gx >= 14 && gx < 18) || (gy >= 14 && gy < 18));
+                    bool aa = !stroke && !psf && (gx < 5 || gx >= 27 || gy < 5 || gy >= 27 ||
+                                                  (gx >= 13 && gx < 19) || (gy >= 13 && gy < 19));
+                    if (stroke) lum = lc;
+                    else if (aa) lum = 0.035f + 0.35f * (lc - 0.035f);
+                }
+            }
+            lmap[(size_t)y * (size_t)W + (size_t)x] = lum;
+        }
+    }
+    if (psf) {
+        float *tmp = (float *)calloc((size_t)W * (size_t)H, sizeof(float));
+        assert(tmp != NULL);
+        const float k[5] = { 0.06f, 0.24f, 0.40f, 0.24f, 0.06f };
+        for (int y = 0; y < H; y++) {
+            for (int x = 2; x < W - 2; x++) {
+                float s = 0.0f;
+                for (int i = -2; i <= 2; i++) s += lmap[(size_t)y * (size_t)W + (size_t)(x + i)] * k[i + 2];
+                tmp[(size_t)y * (size_t)W + (size_t)x] = s;
+            }
+        }
+        for (int y = 2; y < H - 2; y++) {
+            for (int x = 2; x < W - 2; x++) {
+                float s = 0.0f;
+                for (int i = -2; i <= 2; i++) s += tmp[(size_t)(y + i) * (size_t)W + (size_t)x] * k[i + 2];
+                lmap[(size_t)y * (size_t)W + (size_t)x] = s;
+            }
+        }
+        free(tmp);
+    }
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            int ch = ((y & 1) << 1) | (x & 1);
+            float v = bl + (lmap[(size_t)y * (size_t)W + (size_t)x] * exp_scale / wb[ch]) * 959.0f;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1023.0f) v = 1023.0f;
+            buf[(size_t)y * (size_t)W + (size_t)x] = (uint16_t)lrintf(v);
+        }
+    }
+    free(lmap);
+}
+
+typedef struct {
+    double hole_r1_max, halo_r1_max, strk_r1;
+    double hole_r2_max, halo_r2_max, strk_r2;
+    double wb_rg_strk, wb_bg_strk;
+    float  hl_rec, ghost_pct;
+} text_eval_t;
+
+static text_eval_t run_case(int W, int H, int dx0, int dy0, int dx1, int dy1,
+                            float rot_deg, float es0, float es1, bool psf, bool mov_ghost)
+{
+    const size_t npix = (size_t)W * (size_t)H;
+    uint16_t *nf[3], *sf[2];
+    uint16_t *out = (uint16_t *)malloc(npix * sizeof(uint16_t));
+    assert(out != NULL);
+    for (int i = 0; i < 3; i++) {
+        nf[i] = (uint16_t *)malloc(npix * sizeof(uint16_t));
+        assert(nf[i] != NULL);
+        make_text_scene(nf[i], W, H, 1.0f, 0, 0, 0.0f, psf, false);
+    }
+    sf[0] = (uint16_t *)malloc(npix * sizeof(uint16_t));
+    sf[1] = (uint16_t *)malloc(npix * sizeof(uint16_t));
+    assert(sf[0] && sf[1]);
+    make_text_scene(sf[0], W, H, es0, dx0, dy0, rot_deg, psf, mov_ghost);
+    make_text_scene(sf[1], W, H, es1, dx1, dy1, rot_deg, psf, false);
+
+    const float wb[4] = { 2.34f, 1.0f, 1.0f, 1.73f };
+    cam3ad_m3_raw_quality_t q;
+    memset(&q, 0, sizeof(q));
+    int rc = cam3ad_m3_exec_stock_ocl_hdr_raw(nf, 3u, sf, 2u, (uint32_t)W, (uint32_t)H,
+                                              0, 1000, 250, 64.0f, 1023.0f, 0,
+                                              wb, 4.0f, 3.0f, false, out, &q);
+    assert(rc == 0);
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+    assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    cam3ad_stock_opencl_stats_t os;
+    cam3ad_stock_opencl_get_stats(&os);
+    assert(os.svm_live_bytes == 0ULL && os.buf_live_bytes == 0ULL);
+
+    text_eval_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.hl_rec = q.hl_recovered_pct;
+    ev.ghost_pct = q.ghost_rejected_pct;
+    double sr1 = 0.0, sr2 = 0.0, wb_r = 0.0, wb_g = 0.0, wb_b = 0.0;
+    int c1 = 0, c2 = 0, cw = 0;
+    for (int y = 64; y < H - 64; y++) {
+        int row_id = (y - 64) / 44;
+        int gy = (y - 64) % 44;
+        for (int x = 64; x < W - 64; x++) {
+            int gx = (x - 64) % 44;
+            bool is_g = (((y & 1) == 0 && (x & 1) == 1) || ((y & 1) == 1 && (x & 1) == 0));
+            if (is_g) {
+                double v = (double)out[(size_t)y * (size_t)W + (size_t)x] - 64.0;
+                bool in_hole = (gx >= 7 && gx < 11 && gy >= 7 && gy < 11);
+                bool in_strk = (gx >= 1 && gx < 3 && gy >= 6 && gy < 12);
+                bool in_halo = (gx >= 35 && gx < 39 && gy >= 8 && gy < 24);
+                if (row_id == 1) {
+                    if (in_hole && v > ev.hole_r1_max) ev.hole_r1_max = v;
+                    if (in_halo && v > ev.halo_r1_max) ev.halo_r1_max = v;
+                    if (in_strk) { sr1 += v; c1++; }
+                } else if (row_id == 2) {
+                    if (in_hole && v > ev.hole_r2_max) ev.hole_r2_max = v;
+                    if (in_halo && v > ev.halo_r2_max) ev.halo_r2_max = v;
+                    if (in_strk) { sr2 += v; c2++; }
+                }
+            }
+            if ((y & 1) == 0 && (x & 1) == 0 && row_id == 1 && gx >= 14 && gx < 17 && gy >= 6 && gy < 12) {
+                double r = (double)out[(size_t)y * (size_t)W + (size_t)x] - 64.0;
+                double g = 0.5 * ((double)out[(size_t)y * (size_t)W + (size_t)(x + 1)] +
+                                  (double)out[(size_t)(y + 1) * (size_t)W + (size_t)x]) - 64.0;
+                double b = (double)out[(size_t)(y + 1) * (size_t)W + (size_t)(x + 1)] - 64.0;
+                wb_r += r * 2.34; wb_g += g; wb_b += b * 1.73; cw++;
+            }
+        }
+    }
+    ev.strk_r1 = (c1 > 0) ? (sr1 / (double)c1) : 0.0;
+    ev.strk_r2 = (c2 > 0) ? (sr2 / (double)c2) : 0.0;
+    ev.wb_rg_strk = (cw > 0 && wb_g > 1.0) ? (wb_r / wb_g) : 0.0;
+    ev.wb_bg_strk = (cw > 0 && wb_g > 1.0) ? (wb_b / wb_g) : 0.0;
+
+    for (int i = 0; i < 3; i++) free(nf[i]);
+    free(sf[0]); free(sf[1]); free(out);
+    return ev;
+}
+
+int main(void)
+{
+    /* 1. Static 0px baseline */
+    text_eval_t a = run_case(384, 256, 0, 0, 0, 0, 0.0f, 0.25f, 0.25f, false, false);
+    assert(a.hole_r1_max < 80.0 && a.halo_r1_max < 80.0 && a.hole_r2_max < 80.0 && a.halo_r2_max < 80.0);
+    assert(a.strk_r2 > a.strk_r1 + 30.0 && a.hl_rec >= 99.0f);
+
+    /* 2. Handheld even shift (+8,+4): previously exploded to hole=442, halo=331! */
+    text_eval_t b2 = run_case(384, 256, 8, 4, 8, 4, 0.0f, 0.25f, 0.25f, false, false);
+    assert(b2.hole_r1_max < 80.0 && b2.halo_r1_max < 80.0 && b2.hole_r2_max < 80.0 && b2.halo_r2_max < 80.0);
+    assert(b2.strk_r2 > b2.strk_r1 + 25.0 && b2.hl_rec >= 99.0f);
+
+    /* 3. Handheld ODD shift (+5,+3) + optical PSF: must preserve Bayer CFA WB neutrality & sharp dark holes */
+    text_eval_t b3 = run_case(384, 256, 5, 3, 7, 5, 0.0f, 0.25f, 0.25f, true, false);
+    assert(b3.hole_r1_max < 95.0 && b3.halo_r1_max < 95.0 && b3.hole_r2_max < 95.0 && b3.halo_r2_max < 95.0);
+    assert(fabs(b3.wb_rg_strk - 1.0) < 0.10 && fabs(b3.wb_bg_strk - 1.0) < 0.10);
+
+    /* 4. OV50E40 1-frame shadow lag (s0=1.00x shifted 6,2 + s1=0.25x shifted 8,2): previously hole=641 == stroke 643! */
+    text_eval_t e = run_case(384, 256, 6, 2, 8, 2, 0.0f, 1.00f, 0.25f, false, false);
+    assert(e.hole_r1_max < 80.0 && e.halo_r1_max < 80.0 && e.hole_r2_max < 80.0 && e.halo_r2_max < 80.0);
+    assert(e.strk_r2 > e.strk_r1 + 25.0 && e.hl_rec >= 99.0f);
+
+    /* 5. OV50E40 partial gain lag (s0=0.45x + s1=0.25x): promotes s1 cleanly */
+    text_eval_t c = run_case(384, 256, 4, 2, 6, 2, 0.0f, 0.45f, 0.25f, true, false);
+    assert(c.hole_r1_max < 95.0 && c.halo_r1_max < 95.0 && c.hole_r2_max < 95.0 && c.halo_r2_max < 95.0);
+
+    /* 6. Total bracket failure fallback (BOTH s0=s1=1.00x): zero white-block blowout */
+    text_eval_t f = run_case(384, 256, 6, 2, 8, 2, 0.0f, 1.00f, 1.00f, false, false);
+    assert(f.hole_r1_max < 85.0 && f.halo_r1_max < 85.0 && f.hole_r2_max < 85.0 && f.halo_r2_max < 85.0);
+
+    /* 7. Local moving bright glyph ghost (+10px local motion): real ghost_rejected_pct > 0, zero ghost stamp */
+    text_eval_t g = run_case(384, 256, 0, 0, 0, 0, 0.0f, 0.25f, 0.25f, false, true);
+    assert(g.ghost_pct > 0.05f);
+    assert(g.hole_r1_max < 80.0 && g.halo_r1_max < 80.0 && g.hole_r2_max < 80.0 && g.halo_r2_max < 80.0);
+
+    /* 8. Handheld 6px,4px + 1.2deg wrist roll (640x480 optical PSF): 6-DOF affine lock */
+    text_eval_t h = run_case(640, 480, 6, 4, 8, 6, 1.2f, 0.25f, 0.25f, true, false);
+    assert(h.hole_r1_max < 95.0 && h.halo_r1_max < 95.0 && h.hole_r2_max < 95.0 && h.halo_r2_max < 95.0);
+
+    printf("GATE4J_WAVE12_TEXT_DGHDR_PASS b2_hole=%.0f b3_wb=(%.2f,%.2f) lag_e_hole=%.0f "
+           "lag_e_strk=(%.0f,%.0f) mov_gh=%.2f%% roll_hole=%.0f\n",
+           b2.hole_r2_max, b3.wb_rg_strk, b3.wb_bg_strk, e.hole_r2_max,
+           e.strk_r1, e.strk_r2, g.ghost_pct, h.hole_r2_max);
+    return 0;
+}
+'''
+
+
+def gate4j_wave12_high_contrast_text_deghost_hdr(repo: pathlib.Path, cc: str) -> None:
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+    bsd_inc = repo / "patches/xnu-12377/added/bsd"
+    compilers = find_host_compilers(cc)
+    assert len(compilers) >= 1
+
+    with tempfile.TemporaryDirectory(prefix="m3f_g4j_text_") as td:
+        tdp = pathlib.Path(td)
+        src = tdp / "g4j_text.c"
+        src.write_text(GATE4J_TEXT_DGHDR_HARNESS_C, encoding="utf-8", newline="\n")
+        tc_names: list[str] = []
+        last_line = ""
+        for idx, (label, tc) in enumerate(compilers):
+            exe = tdp / f"g4j_text_{idx}"
+            subprocess.run([
+                tc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+                str(src),
+                str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+                str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+                str(cam3ad / "cam3ad_mfnr_network.c"),
+                str(cam3ad / "bionic_elf.c"),
+                str(cam3ad / "bionic_shims.c"),
+                "-lm", "-lz", "-lpthread", "-o", str(exe),
+            ], check=True, timeout=180)
+            env = os.environ.copy()
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+            env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
+            res = subprocess.run([str(exe)], env=env, check=False, capture_output=True, text=True, timeout=120)
+            assert res.returncode == 0 and "GATE4J_WAVE12_TEXT_DGHDR_PASS" in res.stdout, (
+                f"[{label} Gate 4J] rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+            last_line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4J_WAVE12_TEXT_DGHDR_PASS" in ln][0]
+            tc_names.append(label)
+        print(f"  [PASS] Gate 4J Wave 12 Dual-Compiler ({'+'.join(tc_names)}) High-Contrast White-Text DeghostHDR 8-Scenario Regression: {last_line}")
+
+
 def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
     xnu_clang = pathlib.Path("/root/hakios-nx789j/host-bin/xnu-clang")
     ios_sdk = pathlib.Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
@@ -3771,6 +4031,7 @@ def main() -> int:
     gate4g_wave9_50k_fuzz_and_burst_steadystate(repo, cc)
     gate4h_wave10_malformed_shm_fuzz_and_afunix_diag_cli(repo, cc)
     gate4i_wave11_dual_compiler_4t_tsan(repo, cc)
+    gate4j_wave12_high_contrast_text_deghost_hdr(repo, cc)
     gate5_cross_compile_dual_arch(repo)
     print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
     return 0
