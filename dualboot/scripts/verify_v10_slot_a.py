@@ -2171,6 +2171,46 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             if not ok_dedup:
                 errs_t.append(f"[trend-dir-dedup] failed: labels={dedup_labels} w10={w10_hits}")
 
+            # Mixed-prefix cross-wave chronological sort (v10w9 < v10w14 < v58-dualboot-w15 < v10w18) + --verify-signed-inputs anti-tamper guard
+            mix_root = Path(td) / "mixed_waves"
+            for sub, wn, obj_m, as_signed in (
+                ("w18", "v10w18", series_ok[3][1], False),
+                ("w15", "v58-dualboot-w15", series_ok[2][1], True),
+                ("w14", "v10w14", series_ok[1][1], False),
+                ("w9", "v10w9", series_ok[0][1], False),
+            ):
+                mdir = mix_root / sub
+                if as_signed:
+                    export_dualboot_bundle(obj_m, mdir, wave_name=wn)
+                else:
+                    mdir.mkdir(parents=True, exist_ok=True)
+                    o_m = json.loads(json.dumps(obj_m))
+                    o_m["wave_name"] = wn
+                    (mdir / "verify_v10_offline.json").write_bytes((json.dumps(o_m, indent=2) + "\n").encode("utf-8"))
+            disc_mix = discover_trend_verdicts_in_dir(mix_root)
+            mix_labels = [lbl for lbl, _o, _p in disc_mix]
+            clean_sig_errs = audit_signed_trend_inputs(disc_mix)
+            ok_mix = (mix_labels == ["v10w9", "v10w14", "v58-dualboot-w15", "v10w18"] and clean_sig_errs == [])
+            profiles_t["trend-dir-mixed-prefix-wave-sort"] = {
+                "ok": ok_mix,
+                "detail": f"wave_order={mix_labels} signed_precheck_errs={len(clean_sig_errs)}",
+            }
+            c_pass += 1 if ok_mix else 0
+            c_fail += 0 if ok_mix else 1
+            if not ok_mix:
+                errs_t.append(f"[trend-dir-mixed] expected chronological order & 0 errs, got labels={mix_labels} errs={clean_sig_errs}")
+
+            # Tamper 1 byte inside signed bundle w15 and confirm audit_signed_trend_inputs catches it
+            (mix_root / "w15" / "dualboot_report.md").write_bytes((mix_root / "w15" / "dualboot_report.md").read_bytes() + b"x")
+            tamper_errs = audit_signed_trend_inputs(discover_trend_verdicts_in_dir(mix_root))
+            if tamper_errs:
+                nguards_t["neg_trend_dir_tampered_signed_input"] = "CAUGHT"
+                c_pass += 1
+            else:
+                nguards_t["neg_trend_dir_tampered_signed_input"] = "MISSED"
+                c_fail += 1
+                errs_t.append("[neg_trend_dir_tampered_signed_input] failed to catch 1B tamper in signed trend-dir input")
+
             empty_dir = Path(td) / "empty_waves"
             empty_dir.mkdir(parents=True, exist_ok=True)
             tr_empty = compute_dualboot_trend([(lbl, obj) for lbl, obj, _p in discover_trend_verdicts_in_dir(empty_dir)])
@@ -2534,6 +2574,16 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         "[1796605003800000000] hw.nx789j_touch_power: mode=2 sleeping=1 avdd_off=1 poll_us=12000 | hw.nx789j_mpss_m1: state=running ssr(tot=0) guard(efs_fsg_ro=1) crash=clean\r\n"
         "[1796605004200000000] hakios: cam3ad lazy-idle OK | Measure/ARKit 0 Code=102 (0 panics)\r\n"
     )
+    v58_wave9_com6_log = (
+        "\x1b]0;NX789J COM6 v58-wave9\x07"
+        "[1796609001001234567] \x00Darwin Kernel Version 12377.121.6: Mon Dec  7 00:22:59 CST 2026; root:xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837\r\n"
+        "[1796609001400000000] hakios: psci_smp_init: secondary-entry found, size 8, 0xc1687240\r\n"
+        "[1796609001800000000] \x1b[32mbb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)\x1b[0m\r\n"
+        "[1796609002200000000] rm-fan: ready (OFF at boot, 0 hw writes; pwm190=a611/o0 lpg1eb=a616/o0/s0xb; 0x1ee hard-skipped)\r\n"
+        "[1796609002600000000] ipa-v55: boot_init enabled (bb_ipa=1, pdp_ip0..3 attached) | mpss-l1: scheduled MPSS probe mode=6 for nx789j (zero LUN5 writes)\r\n"
+        "[1796609003200000000] \x1b[36mIOAcceleratorES: MetalPluginName = RedwoodMetal\x1b[0m | redwood-metal: G24-v58+G25-v58\r\n"
+        "[1796609003800000000] com.apple.xpc.launchd: nxlog-id=v58w9 | pending spawn, domain in on-demand-only mode: com.redwood.cam3ad\r\n"
+    )
 
     profiles: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
@@ -2573,6 +2623,7 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 "serial-v58-wave6-com6",
                 "serial-v58-wave7-com6",
                 "serial-v58-wave8-com6",
+                "serial-v58-wave9-com6",
             )
             if fixture_name in ("all", "serial-all")
             else (fixture_name,)
@@ -2731,6 +2782,27 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             checks_passed += 1 if ok else 0
             checks_failed += 0 if ok else 1
 
+        if "serial-v58-wave9-com6" in want_profiles:
+            la = analyze_v10_boot_log(v58_wave9_com6_log, expect_outcome="any")
+            san = la.get("sanitization") or {}
+            mks = la.get("single_slot_markers", [])
+            ok = (
+                bool(la["ok"])
+                and la.get("dualboot_mode") == "single-slot-xnu-passthrough"
+                and la["current_panics_count"] == 0
+                and int(san.get("ansi_stripped", 0)) >= 5
+                and int(san.get("ctrl_stripped", 0)) >= 1
+                and {"Darwin Kernel Version", "hakios:", "RedwoodMetal", "nxlog-id=", "cam3ad"} <= set(mks)
+            )
+            if not ok:
+                errors.extend(f"[serial-v58-wave9-com6] {e}" for e in (la["errors"] or ["v58-wave9 COM6 replay assertion failed"]))
+            profiles["serial-v58-wave9-com6"] = {
+                "ok": ok,
+                "detail": "v58-wave9-COM6(G25+bb_efs-RO+rm-fan-0x1ee-skip+cam3ad+0-panic)",
+            }
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
         if fixture_name == "all":
             bds_r = verify_bds_efi_binary(arts["bds_efi"])
             report["bds_efi_audit"] = bds_r
@@ -2770,6 +2842,8 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 ("neg_v58_wave7_com6_serror", v58_wave7_com6_log + "[1796601009100000000] Kernel SError abort in v58-wave7 session\r\n", "any"),
                 ("neg_v58_wave8_com6_panic", v58_wave8_com6_log + "[1796605009000000000] panic(cpu 1 caller 0xfffffff0): v58-wave8 fault\r\n", "any"),
                 ("neg_v58_wave8_com6_serror", v58_wave8_com6_log + "[1796605009100000000] Kernel SError abort in v58-wave8 session\r\n", "any"),
+                ("neg_v58_wave9_com6_panic", v58_wave9_com6_log + "[1796609009000000000] panic(cpu 3 caller 0xfffffff0): v58-wave9 fault\r\n", "any"),
+                ("neg_v58_wave9_com6_serror", v58_wave9_com6_log + "[1796609009100000000] Kernel SError abort in v58-wave9 session\r\n", "any"),
             )
             for gname, bad_txt, exp in serial_negs:
                 la_bad = analyze_v10_boot_log(bad_txt, expect_outcome=exp)
@@ -3308,6 +3382,14 @@ def _natural_sort_key(text: str) -> Tuple[Any, ...]:
     return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p != "")
 
 
+def _wave_order_key(label: str, rel_path: str) -> Tuple[Any, ...]:
+    """Chronological wave-number sort key normalizing mixed prefixes (v10w14 < v58-dualboot-w15 < v10w18)."""
+    m = re.search(r"(?:^|[-_v0-9])w(?:ave)?[-_]?(\d+)\b", label.lower())
+    if m:
+        return (0, int(m.group(1)), _natural_sort_key(label), _natural_sort_key(rel_path))
+    return (1, 0, _natural_sort_key(label), _natural_sort_key(rel_path))
+
+
 def _derive_wave_label(path: Path, obj: Dict[str, Any], index: int) -> str:
     """Derive a concise, stable wave label for multi-wave trend series."""
     wn = str(obj.get("wave_name") or "").strip()
@@ -3390,8 +3472,24 @@ def discover_trend_verdicts_in_dir(root_dir: Path) -> List[Tuple[str, Dict[str, 
             by_label[key] = (label, obj, fp, is_signed)
 
     found = [(lbl, obj, fp) for lbl, obj, fp, _is_sig in by_label.values()]
-    found.sort(key=lambda item: (_natural_sort_key(item[0]), _natural_sort_key(item[2].relative_to(root_res).as_posix())))
+    found.sort(key=lambda item: _wave_order_key(item[0], item[2].relative_to(root_res).as_posix()))
     return found
+
+
+def audit_signed_trend_inputs(discovered: List[Tuple[str, Dict[str, Any], Path]]) -> List[str]:
+    """Run 7-gate read-only bundle verification on every signed-bundle input discovered for `--trend-dir`."""
+    tamper_errors: List[str] = []
+    for label, _obj, fp in discovered:
+        if (
+            fp.name.lower() == "dualboot_verdict.json"
+            and (fp.parent / "SHA256SUMS.txt").is_file()
+            and (fp.parent / "bundle_manifest.json").is_file()
+        ):
+            vres = verify_dualboot_bundle(fp.parent, require_pass=False)
+            if not vres["overall_pass"]:
+                detail = "; ".join(vres.get("failures", ["integrity_failed"])[:2])
+                tamper_errors.append(f"{label} ({fp.parent.name}): {detail}")
+    return tamper_errors
 
 
 def compute_dualboot_trend(
@@ -4220,6 +4318,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Recursively discover historical DualBoot verdict JSONs / signed bundles in DIR sorted in natural wave order (nx789j.dualboot.trend.v1; RC=2 on regression/empty)",
     )
     ap.add_argument(
+        "--verify-signed-inputs",
+        action="store_true",
+        help="With --trend-dir, run 7-gate read-only integrity audit on every signed-bundle input before aggregating (fail-closed RC=2 on any tamper)",
+    )
+    ap.add_argument(
         "--verify-bundle",
         type=Path,
         default=None,
@@ -4317,11 +4420,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.live:
             raise SystemExit("Refusing --trend/--trend-dir together with --live.")
         entries: List[Tuple[str, Dict[str, Any]]] = []
+        signed_input_tamper_errs: List[str] = []
         if args.trend_dir is not None:
             tdir = args.trend_dir.resolve()
             if not tdir.is_dir():
                 raise SystemExit(f"Missing --trend-dir directory: {tdir}")
-            for lbl, obj, _fp in discover_trend_verdicts_in_dir(tdir):
+            discovered = discover_trend_verdicts_in_dir(tdir)
+            if args.verify_signed_inputs:
+                signed_input_tamper_errs = audit_signed_trend_inputs(discovered)
+            for lbl, obj, _fp in discovered:
                 entries.append((lbl, obj))
         if args.trend is not None:
             for idx, wp in enumerate(args.trend):
@@ -4334,6 +4441,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_free_tail_drop=args.max_free_tail_drop,
             min_free_tail_bytes=args.min_free_tail_bytes,
         )
+        if signed_input_tamper_errs:
+            for te in signed_input_tamper_errs:
+                trend["regressions"].append({"code": "TREND_SIGNED_INPUT_TAMPERED", "detail": te})
+                msg = f"TREND_SIGNED_INPUT_TAMPERED: {te}"
+                trend["errors"].append(msg)
+                trend["failures"].append(msg)
+            trend["regressed"] = True
+            trend["ok"] = False
+            trend["verdict"] = "FAIL"
+            trend["checks_passed"] = 0
+            trend["checks_failed"] = len(trend["regressions"])
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_bytes((json.dumps(trend, indent=2) + "\n").encode("utf-8"))

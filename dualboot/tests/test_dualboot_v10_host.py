@@ -1398,7 +1398,7 @@ static void *conc_ro_worker(void *arg) {
   return NULL;
 }
 
-static void test_4thread_concurrent_ro_parsers(void) {
+static void test_8thread_concurrent_ro_parsers(void) {
   const uint32_t RING_SZ = 4096U;
   const uint32_t GPT_SZ  = 16384U;
   uint8_t ring[4096], ring_ref[4096];
@@ -1474,9 +1474,9 @@ static void test_4thread_concurrent_ro_parsers(void) {
   memcpy(mm_ref, mm, sizeof(mm));
   DUALBOOT_HW_AUDIT hw_ref = hw;
 
-  pthread_t th[4];
-  CONC_RO_CTX ctx[4];
-  for (uint32_t t = 0U; t < 4U; t++) {
+  pthread_t th[8];
+  CONC_RO_CTX ctx[8];
+  for (uint32_t t = 0U; t < 8U; t++) {
     ctx[t] = (CONC_RO_CTX){
       t, 5000U, ring, RING_SZ, gpt, GPT_SZ, &h, fdt, (uint32_t)sizeof(fdt),
       kern, &meta, mm, (uint32_t)sizeof(mm), &hw, 0U
@@ -1484,12 +1484,12 @@ static void test_4thread_concurrent_ro_parsers(void) {
     assert(pthread_create(&th[t], NULL, conc_ro_worker, &ctx[t]) == 0);
   }
   uint32_t total_ops = 0U;
-  for (uint32_t t = 0U; t < 4U; t++) {
+  for (uint32_t t = 0U; t < 8U; t++) {
     assert(pthread_join(th[t], NULL) == 0);
     assert(ctx[t].passed == 5000U);
     total_ops += ctx[t].passed;
   }
-  assert(total_ops == 20000U);
+  assert(total_ops == 40000U);
   assert(memcmp(ring, ring_ref, RING_SZ) == 0);
   assert(memcmp(gpt, gpt_ref, GPT_SZ) == 0);
   assert(memcmp(fdt, fdt_ref, sizeof(fdt)) == 0);
@@ -1497,7 +1497,7 @@ static void test_4thread_concurrent_ro_parsers(void) {
   assert(memcmp(&h, &h_ref, sizeof(h)) == 0);
   assert(memcmp(mm, mm_ref, sizeof(mm)) == 0);
   assert(memcmp(&hw, &hw_ref, sizeof(hw)) == 0);
-  printf("[PASS] 4-thread concurrent read-only parser stress (%u cross-subsystem rounds, 0 races, 0 mutable globals, 0 writes)\n", total_ops);
+  printf("[PASS] 8-thread concurrent read-only parser stress (%u cross-subsystem rounds, 0 races, 0 mutable globals, 0 writes)\n", total_ops);
 }
 
 static void emit_c_to_python_e2e_artifacts(const char *out_dir) {
@@ -1647,7 +1647,7 @@ int main(int argc, char **argv) {
   if (!tsan_only) {
     test_fuzz_100k_parsers_ro();
   }
-  test_4thread_concurrent_ro_parsers();
+  test_8thread_concurrent_ro_parsers();
   if (emit_dir != NULL) {
     emit_c_to_python_e2e_artifacts(emit_dir);
   }
@@ -2147,16 +2147,16 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f15 = json.loads(r15.stdout)
         assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
-        assert f15["checks_passed"] == 33 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["checks_passed"] == 36 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
         assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
-        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 11
-        assert len(f15["negative_guards"]) == 19 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 12
+        assert len(f15["negative_guards"]) == 21 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
         md_bytes = fx_md.read_bytes()
         assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
         fh_bytes = fx_html.read_bytes()
         assert b"\r" not in fh_bytes and b"Offline Fixture Profiles" in fh_bytes and b"<script" not in fh_bytes.lower()
 
-        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (8 profiles + 10 guards)
+        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (9 profiles + 12 guards)
         ser_md = tmp / "fixture_serial.md"
         r16 = subprocess.run(
             [
@@ -2170,9 +2170,9 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f16 = json.loads(r16.stdout)
         assert f16["schema"] == "nx789j.dualboot.serial.v1" and f16["verdict"] == "PASS" and f16["readonly"] is True
-        assert f16["checks_passed"] == 18 and f16["checks_failed"] == 0
-        assert len(f16["profiles"]) == 8 and all(p["ok"] for p in f16["profiles"].values())
-        assert len(f16["negative_guards"]) == 10 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
+        assert f16["checks_passed"] == 21 and f16["checks_failed"] == 0
+        assert len(f16["profiles"]) == 9 and all(p["ok"] for p in f16["profiles"].values())
+        assert len(f16["negative_guards"]) == 12 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
         assert b"nx789j.dualboot.serial.v1" in ser_md.read_bytes()
 
         # 17. Individual fixtures direct-android / ios / panic-badge ALL PASS
@@ -2724,15 +2724,15 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r33_live.returncode != 0 and "Refusing --trend" in r33_live.stderr
 
-        # 34. --offline-fixture trend-all (9/9 PASS, 5/5 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
+        # 34. --offline-fixture trend-all (11/11 PASS, 6/6 CAUGHT) + 11-artifact signed bundle (--prev-verdict + --trend-history) + idempotent purge
         r34a = subprocess.run(
             [sys.executable, str(verify_py), "--offline-fixture", "trend-all", "--repo-root", str(repo), "--json"],
             capture_output=True, text=True, check=True,
         )
         j34a = json.loads(r34a.stdout)
         assert j34a["schema"] == "nx789j.dualboot.trend.v1" and j34a["verdict"] == "PASS"
-        assert j34a["checks_passed"] == 9 and j34a["checks_failed"] == 0
-        assert len(j34a["negative_guards"]) == 5 and all(v == "CAUGHT" for v in j34a["negative_guards"].values())
+        assert j34a["checks_passed"] == 11 and j34a["checks_failed"] == 0
+        assert len(j34a["negative_guards"]) == 6 and all(v == "CAUGHT" for v in j34a["negative_guards"].values())
 
         full_trend_bdir = tmp / "signed_w16_diff_trend_bundle"
         subprocess.run(
@@ -2860,7 +2860,70 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         assert r36_live.returncode != 0 and "Refusing --trend/--trend-dir" in r36_live.stderr
 
-        # 37. Optional fleet_dashboard.py W32 contract: 5/5 discovery, bundle-audit, trend-norm, SHA256SUMS & verify_bundle_tree cross-check
+        # 37. Real v58-wave9 COM6 replay (G25 + bb_efs RO + rm-fan 0x1ee-skip + cam3ad) + mixed-prefix --trend-dir --verify-signed-inputs (PASS & tamper RC=2)
+        v58w9_log = tmp / "v58_wave9_com6.log"
+        v58w9_log.write_bytes(
+            b"\x1b]0;NX789J COM6 v58-wave9\x07"
+            b"[1796609001001234567] \x00Darwin Kernel Version 12377.121.6: root:xnu-12377/BUILD/obj/DEVELOPMENT_ARM64_BCM2837\r\n"
+            b"[1796609001400000000] hakios: psci_smp_init: secondary-entry found, size 8\r\n"
+            b"[1796609001800000000] \x1b[32mbb_efs: LUN5 RO snapshot ready (4 parts, ztecfg untouched)\x1b[0m\r\n"
+            b"[1796609002200000000] rm-fan: ready (OFF at boot, 0 hw writes; 0x1ee hard-skipped)\r\n"
+            b"[1796609003200000000] \x1b[36mIOAcceleratorES: MetalPluginName = RedwoodMetal\x1b[0m | redwood-metal: G24-v58+G25-v58\r\n"
+            b"[1796609003800000000] com.apple.xpc.launchd: nxlog-id=v58w9 | on-demand-only: com.redwood.cam3ad\r\n"
+        )
+        r37a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58w9_log), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j37a = json.loads(r37a.stdout)
+        assert j37a["verdict"] == "PASS" and j37a["log_audit"]["dualboot_mode"] == "single-slot-xnu-passthrough"
+        assert {"Darwin Kernel Version", "hakios:", "RedwoodMetal", "nxlog-id=", "cam3ad"} <= set(j37a["log_audit"]["single_slot_markers"])
+
+        v58w9_pan = tmp / "v58_wave9_panic.log"
+        v58w9_pan.write_bytes(v58w9_log.read_bytes() + b"[1796609009000000000] panic(cpu 3 caller 0xfffffff0): v58-w9 fault\r\n")
+        r37b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58w9_pan), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r37b.returncode != 0 and json.loads(r37b.stdout)["verdict"] == "FAIL"
+
+        # Mixed-prefix chronological sort + --verify-signed-inputs pre-gate (clean PASS, 1B tamper RC=2)
+        mix_tdir = tmp / "mixed_signed_trend_dir"
+        (mix_tdir / "w18").mkdir(parents=True, exist_ok=True)
+        (mix_tdir / "w14").mkdir(parents=True, exist_ok=True)
+        (mix_tdir / "w9").mkdir(parents=True, exist_ok=True)
+        for sub, wn, src_o in (("w18", "v10w18", w16_obj), ("w14", "v10w14", w14_obj), ("w9", "v10w9", legacy_obj)):
+            oo = json.loads(json.dumps(src_o))
+            oo["wave_name"] = wn
+            (mix_tdir / sub / "verify_v10_offline.json").write_bytes((json.dumps(oo, indent=2) + "\n").encode("utf-8"))
+        # Export a genuine signed bundle named v58-dualboot-w15 inside mix_tdir/w15/signed_bundle
+        subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo), "--image", str(db_path),
+                "--wave-name", "v58-dualboot-w15",
+                "--export-bundle", str(mix_tdir / "w15" / "signed_bundle"),
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        r37_clean = subprocess.run(
+            [sys.executable, str(verify_py), "--trend-dir", str(mix_tdir), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j37_clean = json.loads(r37_clean.stdout)
+        assert j37_clean["verdict"] == "PASS" and j37_clean["waves"] == ["v10w9", "v10w14", "v58-dualboot-w15", "v10w18"]
+
+        # Flip 1 byte inside v58-dualboot-w15 signed bundle -> --verify-signed-inputs MUST fail closed with RC=2
+        t_rep = mix_tdir / "w15" / "signed_bundle" / "dualboot_report.md"
+        t_rep.write_bytes(t_rep.read_bytes() + b"tamper\n")
+        r37_tamp = subprocess.run(
+            [sys.executable, str(verify_py), "--trend-dir", str(mix_tdir), "--verify-signed-inputs", "--json"],
+            capture_output=True, text=True,
+        )
+        assert r37_tamp.returncode == 2
+        assert "TREND_SIGNED_INPUT_TAMPERED" in {r["code"] for r in json.loads(r37_tamp.stdout)["regressions"]}
+
+        # 38. Optional fleet_dashboard.py W32/W34 contract: 5/5 discovery, bundle-audit, trend-norm, SHA256SUMS & verify_bundle_tree cross-check
         fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
         if fleet_py.is_file():
             sys.path.insert(0, str(fleet_py.parent))
@@ -2870,7 +2933,7 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                 print(f"[SKIP] fleet_dashboard.py optional cross-check (missing optional dep: {exc})")
                 fleet_dashboard = None
             if fleet_dashboard is not None:
-                for payload_obj in (f15, f16, j26a, j27a, j28a, j32a, j35a):
+                for payload_obj in (f15, f16, j26a, j27a, j28a, j32a, j35a, j37a):
                     norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
                     assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
                 ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
@@ -2880,7 +2943,7 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                     assert nb is not None and nb["verdict"] == "PASS" and nb["overall_pass"] is True and nb["neg_guards_caught"] == 6
                 if hasattr(fleet_dashboard, "normalize_subsystem_trend"):
                     nt = fleet_dashboard.normalize_subsystem_trend(j34a, source="dualboot_trend_test")
-                    assert nt is not None and nt["verdict"] == "PASS" and nt["overall_pass"] is True and nt["neg_guards_caught"] == 5
+                    assert nt is not None and nt["verdict"] == "PASS" and nt["overall_pass"] is True and nt["neg_guards_caught"] == 6
                 if hasattr(fleet_dashboard, "discover_offline_ci_jobs"):
                     import inspect as _insp
                     sig = _insp.signature(fleet_dashboard.discover_offline_ci_jobs)
@@ -2907,7 +2970,7 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                     bt_bad = fleet_dashboard.verify_bundle_tree(t1_dir_saved, require_pass=True)
                     assert bt_bad["overall_pass"] is False and bt_bad["bundles_fail"] == 1
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/trend-dir/bundle.v1/bds-efi/v58-wave6..8-COM6/W32-5of5 tests (37 suites)")
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/trend-dir/bundle.v1/bds-efi/v58-wave6..9-COM6/W34-5of5 tests (38 suites)")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -2957,8 +3020,10 @@ def main() -> int:
         )
         subprocess.run([str(test_bin), str(e2e_dir)], check=True)
 
-        # 1b. clang-18 ThreadSanitizer (TSan) 4-thread 20,000-round zero-data-race verification
+        # 1b. clang-18 ThreadSanitizer (TSan) 8-thread 40,000-round zero-data-race verification
         import os as _os
+        import platform as _plat
+        tsan_env = dict(_os.environ, TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1")
         tsan_bin = tmp / "host_test_v10_tsan"
         subprocess.run(
             [
@@ -2967,11 +3032,10 @@ def main() -> int:
             ],
             check=True,
         )
-        tsan_env = dict(_os.environ, TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1")
         subprocess.run([str(tsan_bin), "--tsan-only"], env=tsan_env, check=True)
-        print("[PASS] clang-18 ThreadSanitizer (TSan) 4-thread 20,000-round zero-data-race verification")
+        print("[PASS] clang-18 ThreadSanitizer (TSan) 8-thread 40,000-round zero-data-race verification")
 
-        # 1c. Dual-compiler gcc strict ASan+UBSan verification (100k fuzz + 4-thread 20k RO)
+        # 1c. Dual-compiler gcc strict ASan+UBSan (100k fuzz + 8-thread 40k RO) + gcc ThreadSanitizer (TSan) 8-thread zero-race
         gcc = shutil.which("gcc")
         if gcc:
             gcc_bin = tmp / "host_test_v10_gcc"
@@ -2984,7 +3048,25 @@ def main() -> int:
                 check=True,
             )
             subprocess.run([str(gcc_bin)], check=True)
-            print("[PASS] gcc dual-compiler strict ASan+UBSan (100k fuzz + 4-thread 20k RO) verification")
+            print("[PASS] gcc dual-compiler strict ASan+UBSan (100k fuzz + 8-thread 40k RO) verification")
+
+            gcc_tsan_bin = tmp / "host_test_v10_gcc_tsan"
+            subprocess.run(
+                [
+                    gcc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
+                    "-fsanitize=thread", inc_flag, str(test_c), "-o", str(gcc_tsan_bin),
+                ],
+                check=True,
+            )
+            r_gt = subprocess.run([str(gcc_tsan_bin), "--tsan-only"], env=tsan_env, capture_output=True, text=True)
+            if r_gt.returncode == 0:
+                print(r_gt.stdout, end="")
+                print("[PASS] gcc ThreadSanitizer (TSan direct) 8-thread 40,000-round zero-data-race verification")
+            else:
+                setarch = shutil.which("setarch")
+                assert setarch, f"gcc TSan failed and setarch unavailable:\n{r_gt.stderr}"
+                subprocess.run([setarch, _plat.machine(), "-R", str(gcc_tsan_bin), "--tsan-only"], env=tsan_env, check=True)
+                print("[PASS] gcc ThreadSanitizer (TSan setarch -R) 8-thread 40,000-round zero-data-race verification")
 
         # Feed REAL C-formatted firmware telemetry, 64B DUALBOOT_HANDOFF & wrapped DBGC ring into verify_v10_slot_a.py
         verify_py = repo / "dualboot" / "scripts" / "verify_v10_slot_a.py"
