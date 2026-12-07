@@ -1,6 +1,6 @@
 # NX789J 蜂窝基带（SM8750 + iOS 26 `Mav25`）上游情报与架构演进记录
 
-> 最后核验与更新：2026-12-07（`v58-wave13`）
+> 最后核验与更新：2026-12-07（`v58-wave14`）
 > 适用目标：红魔 10 Pro（`NX789J`，SM8750 / Pakala，iOS 26.6.2 `23G90` / `iPhone18,1` / `V53AP`）  
 > **硬件安全红线**：永久严禁向物理 `LUN 5`（`/dev/block/sdf`：`modemst1` / `modemst2` / `fsg` / `fsc` / `ztecfg`）及 `boot_b` / `vendor_boot_b` 执行任何写入操作；所有 `rmtfs` 写操作严格拦截隔离在 RAM / 非 `LUN 5` 独立缓冲中。
 
@@ -46,6 +46,9 @@
 - **Wave 13（`v58-wave13`）`--com7-retries` 瞬态串口重试 + 非活跃态分级诊断（`st=5:QUIESCED` / `bb_ipa=0`）+ 100,000 步全特性耦合 IPA Fuzz**：
   - **真机非活跃态分级提示与重试（`scripts/kernel/verify_baseband_live.py`）**：呼应 `#1113` `v58-wave6` 真机 `hot.py` 洁净解析反馈，新增 `--com7-retries 0..3` 对齐 `fleet_dashboard.py` Wave 25 瞬态串口忙/超时重试（对非瞬态错如 `hot_py_not_found` 零重试）；在 `evaluate_snapshot()` 为 IPA `st=0..5` 标注状态名并输出结构化 `diagnostic_tier` + `remediation_hint`（`ACTIVE_HEALTHY` / `INACTIVE_MPSS_QUIESCED` / `INACTIVE_BB_IPA_DISABLED` / `BOOTING_HANDSHAKE_PENDING` / `HARDWARE_OR_SAFETY_FAULT`），默认 `any` 保持 fail-closed 拦截同时新增 `quiesced-safe` / `boot-idle` 显式校验档与 2 组实机模型夹具（离线夹具升至 **33/33**）。
   - **Suite U 升级至 100,000 步全特性耦合 IPA Fuzz（`scripts/kernel/test_ipa_v55_host.py`）**：联合压测 8 轮中途 MPSS SSR（显式校验中途 `HAKIOS_IPA_STATE_HW_UP` 与终态 `HAKIOS_IPA_STATE_QUIESCED` 及零内存/DMA 泄漏）、暗屏 VoLTE `pdp_ip1` SIP 唤醒脉冲、8x UL 合批、64 槽低水位 RX 缓存、QMAP 流控 15s 看门狗与动态开关翻转；叠加上游 Suite V 50,000 步 C++17 DSDS Fuzz，基带双轨确定性 ASan+LSan+UBSan 压测总计达 **150,000 步**。
+- **Wave 14（`v58-wave14`）防篡改只读基带签名归档包（`nx789j.baseband.bundle.v1`）+ 7 门只读完整性审计（`nx789j.baseband.bundle_verify.v1`）**：
+  - **一键自包含证据归档与 7 门防篡改审计（`scripts/kernel/verify_baseband_live.py`）**：新增 `--export-bundle DIR`、`--verify-bundle DIR`、`--require-pass` 与 `--wave-name NAME`，在单帧/时序/COM6 串口/跨波次 diff/离线夹具全模式下导出纯 LF 零外链归档目录（含 `baseband_{verdict,series,serial,diff}.json`、`baseband_report.html`、`baseband_report.md`、`bundle_manifest.json` 与 GNU `SHA256SUMS.txt`，无缝兼容 `fleet_dashboard.py --fleet-dir` / `--verify-bundle-tree` 自动发现且无 manifest 冲突）；7 门只读审计覆盖清单与核心文件校验、SHA-256 与清单双向集合绑定（拦截 `../` 路径穿越）、零未追踪文件、全文本纯 LF（`CR=0`）、HTML 零外部 CDN/零 `<script>`/内联 `<svg>`、全 JSON 只读/零 `LUN 5`/主判决一致性/全文本零 PII 守卫以及 `--require-pass` 判决门禁，并支持渲染内联 SVG 7 门审计 HTML/MD 报告。
+  - **8 向量防篡改回归矩阵（`scripts/kernel/test_ipa_v55_host.py` Section 5f）**：在真实 C→Py `series.v1` / `serial.v1` / `diff-all` 导出闭环基础上，实测拦截 1 字节位翻转、未追踪恶意文件注入、重签后 CRLF 注入、重签后 `<script>`+CDN 外链注入、重签后裸 IMSI PII 注入、`../` 路径穿越、`--require-pass` 拦截 FAIL 快照及重签伪造 `bundle_manifest.overall_pass=true` 全部 8 类篡改。
 
 ---
 

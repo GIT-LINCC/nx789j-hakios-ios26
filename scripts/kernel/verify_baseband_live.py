@@ -24,6 +24,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -39,6 +40,8 @@ VERIFY_SCHEMA = "nx789j.baseband.verify.v1"
 SERIES_SCHEMA = "nx789j.baseband.series.v1"
 SERIAL_SCHEMA = "nx789j.baseband.serial.v1"
 DIFF_SCHEMA = "nx789j.baseband.diff.v1"
+BUNDLE_SCHEMA = "nx789j.baseband.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.baseband.bundle_verify.v1"
 
 DEFAULT_HOT_PY = "scripts/host/hot.py"
 READONLY_PATH_EXPORT = (
@@ -1755,6 +1758,19 @@ def render_report_html(payload: dict[str, Any]) -> str:
         svg_block = _render_serial_svg(payload.get("milestones", []))
     elif schema == DIFF_SCHEMA and "metrics" in payload:
         svg_block = _render_diff_svg(payload.get("metrics", []))
+    elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
+        chks = payload.get("checks", [])
+        svg_block = _render_kpi_bars_svg(
+            [
+                (
+                    str(c.get("name", "gate"))[:28],
+                    100.0 if c.get("pass") else 12.0,
+                    "PASS" if c.get("pass") else "FAIL",
+                    "#34d399" if c.get("pass") else "#f87171",
+                )
+                for c in chks
+            ]
+        )
     else:
         lat_pct = max(0.0, min(100.0, 100.0 - (p1_lat / 5.0)))
         svg_block = _render_kpi_bars_svg(
@@ -1825,6 +1841,24 @@ def render_report_html(payload: dict[str, Any]) -> str:
             "<h2>Cross-Wave Metric Comparison</h2>"
             "<table><thead><tr>"
             "<th>Metric</th><th>Baseline</th><th>Candidate</th><th>Delta</th><th>Outcome</th>"
+            "</tr></thead><tbody>"
+            + "".join(rows)
+            + "</tbody></table>"
+        )
+    elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
+        rows = []
+        for c in payload.get("checks", []):
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(c.get('name'))}</td>"
+                f"<td>{'PASS' if c.get('pass') else 'FAIL'}</td>"
+                f"<td>{_esc(c.get('detail'))}</td>"
+                "</tr>"
+            )
+        extra_table_html = (
+            "<h2>Signed Bundle 7-Gate Tamper-Evident Audit</h2>"
+            "<table><thead><tr>"
+            "<th>Gate</th><th>Verdict</th><th>Detail</th>"
             "</tr></thead><tbody>"
             + "".join(rows)
             + "</tbody></table>"
@@ -1999,6 +2033,17 @@ def render_report_md(payload: dict[str, Any]) -> str:
             lines.append(
                 f"| {m['name']} | {m['base']} {m['unit']} | {m['cand']} {m['unit']} | {m['delta']} | {m['outcome']} |"
             )
+    elif schema == BUNDLE_VERIFY_SCHEMA and isinstance(payload.get("checks"), list):
+        lines.extend(
+            [
+                f"- **Bundle Audit**: `wave={payload.get('wave_name')}`, `checks={payload.get('checks_passed')}/{int(payload.get('checks_passed', 0)) + int(payload.get('checks_failed', 0))}`, `artifacts={payload.get('artifact_count', 0)}`, `require_pass={payload.get('require_pass', False)}`",
+                "",
+                "| Gate | Result | Detail |",
+                "| :--- | :---: | :--- |",
+            ]
+        )
+        for c in payload.get("checks", []):
+            lines.append(f"| `{c.get('name')}` | **{'PASS' if c.get('pass') else 'FAIL'}** | {c.get('detail')} |")
     elif isinstance(payload.get("results"), list):
         lines.append(f"- **Offline Fixtures**: `{payload.get('matched')}/{payload.get('total')}` matched")
     else:
@@ -2014,13 +2059,353 @@ def render_report_md(payload: dict[str, Any]) -> str:
     return "\n".join(lines).replace("\r\n", "\n").replace("\r", "")
 
 
-def write_optional_reports(payload: dict[str, Any], html_path: Path | None, md_path: Path | None) -> None:
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _is_safe_bundle_relpath(bundle_root: Path, rel: str) -> bool:
+    if not rel or rel.startswith("/") or rel.startswith("\\") or "\\" in rel or ":" in rel:
+        return False
+    parts = Path(rel).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return False
+    try:
+        root_res = bundle_root.resolve()
+        cand_res = (root_res / rel).resolve()
+        return cand_res.is_relative_to(root_res) and cand_res != root_res
+    except Exception:
+        return False
+
+
+def export_baseband_bundle(
+    payload: dict[str, Any],
+    bundle_dir: Path,
+    wave_name: str | None = None,
+) -> dict[str, Any]:
+    """Export self-contained tamper-evident pure-LF zero-CDN baseband archive (`bundle_manifest.json` + `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    schema = str(payload.get("schema") or VERIFY_SCHEMA)
+    if schema == DIFF_SCHEMA:
+        primary_name = "baseband_diff.json"
+    elif schema == SERIAL_SCHEMA:
+        primary_name = "baseband_serial.json"
+    elif schema == SERIES_SCHEMA:
+        primary_name = "baseband_series.json"
+    else:
+        primary_name = "baseband_verdict.json"
+
+    primary_bytes = (json.dumps(payload, indent=2, sort_keys=True) + "\n").replace("\r\n", "\n").encode("utf-8")
+    (bundle_dir / primary_name).write_bytes(primary_bytes)
+    (bundle_dir / "baseband_report.html").write_bytes(render_report_html(payload).encode("utf-8"))
+    (bundle_dir / "baseband_report.md").write_bytes(render_report_md(payload).encode("utf-8"))
+
+    artifacts: list[dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    status_u = str(payload.get("status") or payload.get("verdict") or "FAIL").upper()
+    overall_pass = bool(payload.get("overall_pass")) if "overall_pass" in payload else (status_u == "PASS")
+    wave_id = str(wave_name or payload.get("wave_name") or "latest").strip() or "latest"
+    ro_ok = bool(payload.get("readonly", True))
+    lun5_ok = bool(payload.get("lun5_touched", False))
+    pii_ok = bool(payload.get("zero_pii_ok", True))
+    manifest: dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": ro_ok,
+        "lun5_touched": lun5_ok,
+        "zero_pii_ok": pii_ok,
+        "safety_invariants_ok": ro_ok and (not lun5_ok) and pii_ok,
+        "wave_name": wave_id,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "primary_schema": schema,
+        "primary_artifact": primary_name,
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").replace("\r\n", "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_text = "".join(f"{h}  {p}\n" for p, h in sum_entries)
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(sums_text.encode("utf-8"))
+    return manifest
+
+
+def verify_baseband_bundle(
+    bundle_dir: Path,
+    *,
+    require_pass: bool = False,
+) -> dict[str, Any]:
+    """Strictly read-only 7-gate integrity, SHA-256, pure-LF, zero-CDN/XSS, zero-PII & anti-tamper bundle auditor."""
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    man_path = bundle_dir / "bundle_manifest.json"
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    man: dict[str, Any] = {}
+    man_ok = False
+    missing_core: list[str] = []
+
+    # 1. Directory, required core files & manifest structure
+    if bundle_dir.is_dir():
+        for req_f in ("bundle_manifest.json", "SHA256SUMS.txt", "baseband_report.html", "baseband_report.md"):
+            if not (bundle_dir / req_f).is_file():
+                missing_core.append(req_f)
+        if man_path.is_file():
+            try:
+                loaded = json.loads(man_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("schema") == BUNDLE_SCHEMA
+                    and loaded.get("readonly") is True
+                    and isinstance(loaded.get("artifacts"), list)
+                    and isinstance(loaded.get("primary_artifact"), str)
+                    and _is_safe_bundle_relpath(bundle_dir, loaded["primary_artifact"])
+                ):
+                    man = loaded
+                    if not (bundle_dir / man["primary_artifact"]).is_file():
+                        missing_core.append(man["primary_artifact"])
+                    else:
+                        man_ok = True
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    # 2. Cryptographic GNU SHA256SUMS.txt & manifest artifact consistency (zero path traversal)
+    sum_errs: list[str] = []
+    tracked_paths: set[str] = set()
+    if bundle_dir.is_dir() and sums_path.is_file():
+        sum_lines = [ln for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not sum_lines:
+            sum_errs.append("EMPTY_SHA256SUMS_TXT")
+        for ln in sum_lines:
+            m_sum = re.fullmatch(r"([0-9a-f]{64})  (.+)", ln)
+            if not m_sum:
+                sum_errs.append(f"MALFORMED_SUM:{ln[:48]}")
+                continue
+            exp_hex, rel_p = m_sum.group(1), m_sum.group(2)
+            if not _is_safe_bundle_relpath(bundle_dir, rel_p):
+                sum_errs.append(f"UNSAFE_PATH:{rel_p[:48]}")
+                continue
+            tracked_paths.add(rel_p)
+            fp = bundle_dir / rel_p
+            if not fp.is_file():
+                sum_errs.append(f"MISSING_FILE:{rel_p}")
+                continue
+            if _sha256_bytes(fp.read_bytes()) != exp_hex:
+                sum_errs.append(f"SHA256_MISMATCH:{rel_p}")
+        if "bundle_manifest.json" not in tracked_paths:
+            sum_errs.append("UNTRACKED_MANIFEST")
+    else:
+        sum_errs.append("SHA256SUMS_UNAVAILABLE")
+
+    man_errs: list[str] = []
+    manifest_paths: set[str] = set()
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            if not isinstance(art, dict):
+                man_errs.append("MALFORMED_ARTIFACT_ENTRY")
+                continue
+            rel = str(art.get("path") or "")
+            if not _is_safe_bundle_relpath(bundle_dir, rel):
+                man_errs.append(f"UNSAFE_MANIFEST_PATH:{rel[:48]}")
+                continue
+            manifest_paths.add(rel)
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_errs.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes", -1)) or _sha256_bytes(raw) != str(art.get("sha256") or ""):
+                man_errs.append(f"MANIFEST_MISMATCH:{rel}")
+        if man.get("primary_artifact") not in manifest_paths:
+            man_errs.append("PRIMARY_ARTIFACT_UNLISTED")
+        if tracked_paths and (manifest_paths | {"bundle_manifest.json"}) != tracked_paths:
+            man_errs.append("MANIFEST_SHA256SUMS_SET_MISMATCH")
+        if int(man.get("artifact_count", -1)) != len(manifest_paths) + 1:
+            man_errs.append("ARTIFACT_COUNT_MISMATCH")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        len(sum_errs) == 0 and len(man_errs) == 0 and len(tracked_paths) > 0,
+        f"verified={len(tracked_paths)} sum_errs={sum_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    # 3. Zero untracked / rogue injected files inside bundle_dir
+    untracked: list[str] = []
+    if bundle_dir.is_dir() and sums_path.is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in tracked_paths:
+                untracked.append(rel)
+    _chk(
+        "no_untracked_files_in_bundle",
+        bundle_dir.is_dir() and sums_path.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: list[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt", ".log"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "pure_lf_all_text_artifacts",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. Zero external URLs, zero <script> tags & inline <svg> in all HTML artifacts
+    html_issues: list[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+            if "<svg " not in txt:
+                html_issues.append(f"{rel}:missing_svg")
+    _chk(
+        "html_zero_cdn_script_svg_safe",
+        html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. JSON contracts parseable, readonly=true, lun5_touched=false & zero-PII across ALL text files
+    json_issues: list[str] = []
+    pii_issues: list[str] = []
+    json_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            ext = fp.suffix.lower()
+            if ext in text_exts:
+                txt = fp.read_text(encoding="utf-8", errors="replace")
+                hits = check_zero_pii(txt)
+                if hits:
+                    pii_issues.append(f"{rel}:{','.join(hits)}")
+                if ext == ".json":
+                    json_checked += 1
+                    try:
+                        doc = json.loads(txt)
+                    except Exception as exc:
+                        json_issues.append(f"{rel}:invalid_json({exc})")
+                        continue
+                    if not isinstance(doc, dict):
+                        json_issues.append(f"{rel}:root_not_object")
+                        continue
+                    if doc.get("readonly") is not True:
+                        json_issues.append(f"{rel}:not_readonly")
+                    if doc.get("lun5_touched") is True:
+                        json_issues.append(f"{rel}:lun5_touched")
+                    if man_ok and rel == man.get("primary_artifact"):
+                        doc_st = str(doc.get("status") or doc.get("verdict") or "FAIL").upper()
+                        doc_pass = bool(doc.get("overall_pass")) if "overall_pass" in doc else (doc_st == "PASS")
+                        if doc_pass != bool(man.get("overall_pass")):
+                            json_issues.append(f"{rel}:manifest_verdict_mismatch")
+                    if doc.get("schema") == DIFF_SCHEMA:
+                        if doc.get("mode") == "offline-diff-fixture":
+                            for req_k in ("results", "matched", "total"):
+                                if req_k not in doc:
+                                    json_issues.append(f"{rel}:diff_fixture_missing_{req_k}")
+                        else:
+                            for req_k in ("verdict", "overall_pass", "regressions", "metrics"):
+                                if req_k not in doc:
+                                    json_issues.append(f"{rel}:diff_missing_{req_k}")
+    zero_pii_ok = len(pii_issues) == 0
+    _chk(
+        "json_contracts_readonly_and_zero_pii",
+        json_checked >= 2 and len(json_issues) == 0 and zero_pii_ok,
+        f"json_checked={json_checked} json_issues={json_issues[:4]} pii_issues={pii_issues[:4]}",
+    )
+
+    # 7. Safety invariants & optional --require-pass gate
+    saf_ok = (
+        man_ok
+        and man.get("readonly") is True
+        and man.get("lun5_touched") is False
+        and man.get("zero_pii_ok") is True
+        and zero_pii_ok
+    )
+    ver_ok = bool(man.get("overall_pass")) if man_ok else False
+    gate_ok = saf_ok and (ver_ok if require_pass else True)
+    _chk(
+        "manifest_safety_and_verdict_gate",
+        gate_ok,
+        f"safety_ok={saf_ok} overall_pass={ver_ok} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0 and passed == 7
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "mode": "verify-bundle",
+        "status": "PASS" if overall_pass else "FAIL",
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": zero_pii_ok,
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "require_pass": bool(require_pass),
+        "artifact_count": int(man.get("artifact_count", 0)) if man_ok else 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+        "errors": failures,
+        "warnings": [],
+    }
+
+
+def write_optional_reports(
+    payload: dict[str, Any],
+    html_path: Path | None,
+    md_path: Path | None,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
+) -> None:
     if html_path is not None:
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_bytes(render_report_html(payload).encode("utf-8"))
     if md_path is not None:
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_bytes(render_report_md(payload).encode("utf-8"))
+    if bundle_dir is not None:
+        export_baseband_bundle(payload, bundle_dir, wave_name=wave_name)
 
 
 def _base_qmi(dsds: str, wk: str = "wk(v=0,s=0,dv=0,g=0)") -> str:
@@ -2509,6 +2894,8 @@ def run_offline_fixtures(
     as_json: bool,
     html_path: Path | None = None,
     md_path: Path | None = None,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
 ) -> int:
     single_targets: list[str] = []
     series_targets: list[str] = []
@@ -2616,7 +3003,7 @@ def run_offline_fixtures(
         "matched": sum(1 for r in results if r["fixture_matched"]),
         "results": results,
     }
-    write_optional_reports(summary, html_path, md_path)
+    write_optional_reports(summary, html_path, md_path, bundle_dir, wave_name)
     if as_json:
         print(json.dumps(summary, indent=2, sort_keys=True))
     else:
@@ -2859,6 +3246,8 @@ def run_com7_readonly(
     ipa_only: bool = False,
     retries: int = 0,
     sleeper: Callable[[float], None] = time.sleep,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
 ) -> int:
     assert_valid_com7_port(port)
     assert_readonly_command(READONLY_SYSCTL_CMD)
@@ -2885,7 +3274,7 @@ def run_com7_readonly(
             "warnings": [],
             "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
         }
-        write_optional_reports(err_obj, html_path, md_path)
+        write_optional_reports(err_obj, html_path, md_path, bundle_dir, wave_name)
         print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
         return 2
     bb, qmi, ipa = split_combined_sysctl_text(stdout)
@@ -2894,7 +3283,7 @@ def run_com7_readonly(
     res["mode"] = "com7-readonly"
     res["com7_attempts"] = attempts
     res["com7_retried"] = attempts > 1
-    write_optional_reports(res, html_path, md_path)
+    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name)
     print(json.dumps(res, indent=2, sort_keys=True) if as_json else f"VERDICT={res['status']} tier={res['diagnostic_tier']} errors={res['errors']}")
     return 0 if res["status"] == "PASS" else 2
 
@@ -2913,6 +3302,8 @@ def collect_com7_series(
     sleeper: Callable[[float], None] = time.sleep,
     timeout_s: int = 30,
     retries: int = 0,
+    bundle_dir: Path | None = None,
+    wave_name: str | None = None,
 ) -> int:
     assert_valid_com7_port(port)
     max_r = _validate_com7_retries(retries)
@@ -2948,7 +3339,7 @@ def collect_com7_series(
                 "warnings": [],
                 "stderr": "<REDACTED_PII>" if pii_errs else err_snip,
             }
-            write_optional_reports(err_obj, html_path, md_path)
+            write_optional_reports(err_obj, html_path, md_path, bundle_dir, wave_name)
             print(json.dumps(err_obj, indent=2) if as_json else f"FAIL: {err_obj['errors'][0]}")
             return 2
         bb, qmi, ipa = split_combined_sysctl_text(stdout)
@@ -2960,7 +3351,7 @@ def collect_com7_series(
     res["mode"] = "com7-series-readonly"
     res["com7_attempts"] = total_attempts
     res["com7_retried"] = total_attempts > count
-    write_optional_reports(res, html_path, md_path)
+    write_optional_reports(res, html_path, md_path, bundle_dir, wave_name)
     if as_json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:
@@ -2983,9 +3374,13 @@ def main() -> int:
         *SERIAL_FIXTURES.keys(),
         *DIFF_FIXTURES.keys(),
     ]
-    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series, COM6 serial & diff verifier")
+    ap = argparse.ArgumentParser(description="Zero-write readonly NX789J baseband telemetry, time-series, COM6 serial, diff & signed bundle verifier")
     ap.add_argument("--offline-fixture", choices=fixture_choices)
     ap.add_argument("--compare", nargs=2, type=Path, metavar=("BASE_JSON", "CUR_JSON"), help="Read-only cross-wave regression comparison")
+    ap.add_argument("--verify-bundle", type=Path, help="Read-only 7-gate SHA256/LF/zero-CDN/zero-PII audit of an exported bundle dir")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundle_manifest.overall_pass == true")
+    ap.add_argument("--export-bundle", type=Path, help="Export self-contained tamper-evident bundle (JSON/HTML/MD + manifest + SHA256SUMS.txt)")
+    ap.add_argument("--wave-name", type=str, default=None, help="Optional wave label embedded in exported bundle_manifest.json")
     ap.add_argument("--stdin", action="store_true", help="Read combined single-snapshot sysctl lines from stdin")
     ap.add_argument("--series", type=Path, help="Read multi-sample time-series file (JSON array, NDJSON, or text)")
     ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample time-series from stdin")
@@ -3011,15 +3406,34 @@ def main() -> int:
     if args.com7_retries < 0 or args.com7_retries > MAX_COM7_RETRIES:
         ap.error(f"--com7-retries must be within 0..{MAX_COM7_RETRIES}")
 
+    if args.verify_bundle is not None:
+        res = verify_baseband_bundle(args.verify_bundle, require_pass=args.require_pass)
+        write_optional_reports(res, args.report_html, args.report_md)
+        if args.json:
+            print(json.dumps(res, indent=2, sort_keys=True))
+        else:
+            print(
+                f"BASEBAND_BUNDLE_VERIFY_{res['status']} checks={res['checks_passed']}/7 "
+                f"artifacts={res['artifact_count']} errors={res['errors']}"
+            )
+        return 0 if res["overall_pass"] else 2
+
     if args.offline_fixture:
-        return run_offline_fixtures(args.offline_fixture, args.json, args.report_html, args.report_md)
+        return run_offline_fixtures(
+            args.offline_fixture,
+            args.json,
+            args.report_html,
+            args.report_md,
+            args.export_bundle,
+            args.wave_name,
+        )
 
     if args.compare is not None:
         base_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
         cand_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
         res = compare_verdicts(base_obj, cand_obj)
         res["mode"] = "compare"
-        write_optional_reports(res, args.report_html, args.report_md)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -3033,7 +3447,7 @@ def main() -> int:
         raw_log = sys.stdin.read() if args.serial_log_stdin else args.serial_log.read_text(encoding="utf-8", errors="replace")
         res = evaluate_serial_log(raw_log, expect_profile=args.serial_profile)
         res["mode"] = "serial-log-stdin" if args.serial_log_stdin else "serial-log-file"
-        write_optional_reports(res, args.report_html, args.report_md)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -3057,6 +3471,8 @@ def main() -> int:
             args.report_md,
             timeout_s=args.timeout,
             retries=args.com7_retries,
+            bundle_dir=args.export_bundle,
+            wave_name=args.wave_name,
         )
 
     if args.com7:
@@ -3070,6 +3486,8 @@ def main() -> int:
             timeout_s=args.timeout,
             ipa_only=args.ipa_only,
             retries=args.com7_retries,
+            bundle_dir=args.export_bundle,
+            wave_name=args.wave_name,
         )
 
     if args.series is not None or args.series_stdin:
@@ -3082,7 +3500,7 @@ def main() -> int:
             interval_ms=args.interval_ms,
         )
         res["mode"] = "series-stdin" if args.series_stdin else "series-file"
-        write_optional_reports(res, args.report_html, args.report_md)
+        write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
         if args.json:
             print(json.dumps(res, indent=2, sort_keys=True))
         else:
@@ -3105,10 +3523,10 @@ def main() -> int:
         ipa_t = args.ipa_stats_file.read_text(encoding="utf-8").strip()
 
     if bb_t is None and qmi_t is None and ipa_t is None:
-        ap.error("Specify one of --offline-fixture, --stdin, --series, --series-stdin, --com7, --com7-series, or stats files")
+        ap.error("Specify one of --offline-fixture, --compare, --verify-bundle, --stdin, --series, --series-stdin, --com7, --com7-series, or stats files")
 
     res = evaluate_snapshot(qmi_t, ipa_t, bb_t, expect_profile=args.expect_profile, ipa_only=args.ipa_only)
-    write_optional_reports(res, args.report_html, args.report_md)
+    write_optional_reports(res, args.report_html, args.report_md, args.export_bundle, args.wave_name)
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     else:

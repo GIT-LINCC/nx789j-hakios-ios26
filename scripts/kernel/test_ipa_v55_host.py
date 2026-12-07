@@ -4317,7 +4317,7 @@ def run_verify_live_e2e_tests(
     series_samples: list[str],
     serial_lines: list[str],
 ) -> None:
-    print("[3c/5] Running Wave 8-13 verify_baseband_live.py fixtures, hot.py retries, degraded tiers, PII & E2E...")
+    print("[3c/5] Running Wave 8-14 verify_baseband_live.py fixtures, hot.py retries, degraded tiers, signed bundle 7-gate anti-tamper, PII & E2E...")
     if not VERIFY_LIVE_PY.is_file():
         print("  SKIP: verify_baseband_live.py not present")
         return
@@ -4928,6 +4928,198 @@ def run_verify_live_e2e_tests(
         )
         assert miss_rc == 2 and miss_calls == 1
 
+        # 5f. Wave 14 Signed Archive Bundle Export & 7-Gate Anti-Tamper Read-Only Audit E2E
+        b_ser = td_p / "bundle_series"
+        exp_ser = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--series-stdin", "--ipa-only",
+                "--export-bundle", str(b_ser),
+                "--wave-name", "v58-wave14",
+                "--json",
+            ],
+            input="\n".join(f"hw.nx789j_ipa_stats: {s}" for s in series_samples) + "\n",
+            capture_output=True,
+            text=True,
+        )
+        assert exp_ser.returncode == 0, f"Wave 14 series bundle export failed: {exp_ser.stdout}\n{exp_ser.stderr}"
+        assert (b_ser / "baseband_series.json").is_file()
+        assert (b_ser / "bundle_manifest.json").is_file()
+        assert (b_ser / "SHA256SUMS.txt").is_file()
+
+        vb_html = td_p / "bundle_verify.html"
+        vb_md = td_p / "bundle_verify.md"
+        ver_ser = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--verify-bundle", str(b_ser),
+                "--require-pass",
+                "--report-html", str(vb_html),
+                "--report-md", str(vb_md),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert ver_ser.returncode == 0, f"Wave 14 series bundle verify failed: {ver_ser.stdout}\n{ver_ser.stderr}"
+        v_obj = json.loads(ver_ser.stdout)
+        assert v_obj["schema"] == "nx789j.baseband.bundle_verify.v1"
+        assert v_obj["overall_pass"] is True and v_obj["checks_passed"] == 7 and v_obj["checks_failed"] == 0
+        assert v_obj["readonly"] is True and v_obj["lun5_touched"] is False and v_obj["zero_pii_ok"] is True
+        assert v_obj["wave_name"] == "v58-wave14" and v_obj["artifact_count"] == 4
+        v_html_raw = vb_html.read_bytes()
+        assert b"\r" not in v_html_raw and b"<svg " in v_html_raw
+        assert b"http://" not in v_html_raw.lower() and b"https://" not in v_html_raw.lower() and b"<script" not in v_html_raw.lower()
+        assert b"\r" not in vb_md.read_bytes() and "Signed Bundle" in vb_html.read_text(encoding="utf-8")
+
+        # Also verify real C->Py COM6 serial bundle & offline diff-all bundle round-trips
+        b_com6 = td_p / "bundle_serial"
+        exp_com6 = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--serial-log", str(com6_file),
+                "--serial-profile", "clean-boot",
+                "--export-bundle", str(b_com6),
+                "--wave-name", "v58-wave14-com6",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert exp_com6.returncode == 0 and (b_com6 / "baseband_serial.json").is_file()
+        ver_com6 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_com6), "--require-pass", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert ver_com6.returncode == 0 and json.loads(ver_com6.stdout)["checks_passed"] == 7
+
+        b_diff = td_p / "bundle_diff"
+        exp_diff = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "diff-all",
+                "--export-bundle", str(b_diff),
+                "--wave-name", "v58-wave14-diff",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert exp_diff.returncode == 0 and (b_diff / "baseband_diff.json").is_file()
+        ver_diff = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_diff), "--require-pass", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert ver_diff.returncode == 0 and json.loads(ver_diff.stdout)["checks_passed"] == 7
+
+        def _resign_bundle(bdir: Path) -> None:
+            man_p = bdir / "bundle_manifest.json"
+            man_d = json.loads(man_p.read_text(encoding="utf-8"))
+            arts = []
+            for fp in sorted(bdir.rglob("*")):
+                if fp.is_file() and fp.name not in ("bundle_manifest.json", "SHA256SUMS.txt"):
+                    raw = fp.read_bytes()
+                    arts.append({"path": fp.relative_to(bdir).as_posix(), "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+            man_d["artifacts"] = arts
+            man_d["artifact_count"] = len(arts) + 1
+            mb = (json.dumps(man_d, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            man_p.write_bytes(mb)
+            entries = sorted([(a["path"], a["sha256"]) for a in arts] + [("bundle_manifest.json", hashlib.sha256(mb).hexdigest())])
+            (bdir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
+
+        # 8-vector anti-tamper rejection matrix:
+        # (1) 1-byte bit-flip in baseband_report.md -> Gate 2 FAIL
+        t_flip = td_p / "tamper_flip"
+        shutil.copytree(b_ser, t_flip)
+        (t_flip / "baseband_report.md").write_bytes((t_flip / "baseband_report.md").read_bytes() + b" ")
+        r_flip = vmod.verify_baseband_bundle(t_flip, require_pass=True)
+        assert r_flip["overall_pass"] is False and any("sha256sums_and_manifest_verified" in e for e in r_flip["errors"])
+
+        # (2) Untracked rogue file injected -> Gate 3 FAIL
+        t_rogue = td_p / "tamper_rogue"
+        shutil.copytree(b_ser, t_rogue)
+        (t_rogue / "rogue.txt").write_text("injected\n", encoding="utf-8", newline="\n")
+        r_rogue = vmod.verify_baseband_bundle(t_rogue, require_pass=True)
+        assert r_rogue["overall_pass"] is False and any("no_untracked_files_in_bundle" in e for e in r_rogue["errors"])
+
+        # (3) CRLF injected (even after re-signing!) -> Gate 4 FAIL
+        t_crlf = td_p / "tamper_crlf"
+        shutil.copytree(b_ser, t_crlf)
+        (t_crlf / "baseband_report.md").write_bytes((t_crlf / "baseband_report.md").read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle(t_crlf)
+        r_crlf = vmod.verify_baseband_bundle(t_crlf, require_pass=True)
+        assert r_crlf["overall_pass"] is False and any("pure_lf_all_text_artifacts" in e for e in r_crlf["errors"])
+
+        # (4) <script> & external CDN URL injected into HTML (even after re-signing!) -> Gate 5 FAIL
+        t_xss = td_p / "tamper_xss"
+        shutil.copytree(b_ser, t_xss)
+        (t_xss / "baseband_report.html").write_bytes(
+            (t_xss / "baseband_report.html").read_bytes().replace(b"</body>", b"<script src=\"https://evil.example/x.js\"></script></body>")
+        )
+        _resign_bundle(t_xss)
+        r_xss = vmod.verify_baseband_bundle(t_xss, require_pass=True)
+        assert r_xss["overall_pass"] is False and any("html_zero_cdn_script_svg_safe" in e for e in r_xss["errors"])
+
+        # (5) Bare IMSI PII leak injected into MD (even after re-signing!) -> Gate 6 & 7 FAIL
+        t_pii = td_p / "tamper_pii"
+        shutil.copytree(b_ser, t_pii)
+        (t_pii / "baseband_report.md").write_bytes((t_pii / "baseband_report.md").read_bytes() + b"\n460011234567890\n")
+        _resign_bundle(t_pii)
+        r_pii = vmod.verify_baseband_bundle(t_pii, require_pass=True)
+        assert r_pii["overall_pass"] is False and r_pii["zero_pii_ok"] is False
+        assert any("json_contracts_readonly_and_zero_pii" in e for e in r_pii["errors"])
+
+        # (6) Path traversal entry appended to SHA256SUMS.txt -> Gate 2 FAIL
+        t_trav = td_p / "tamper_trav"
+        shutil.copytree(b_ser, t_trav)
+        (t_trav / "SHA256SUMS.txt").write_bytes(
+            (t_trav / "SHA256SUMS.txt").read_bytes() + b"0" * 64 + b"  ../escape.txt\n"
+        )
+        r_trav = vmod.verify_baseband_bundle(t_trav, require_pass=True)
+        assert r_trav["overall_pass"] is False and any("UNSAFE_PATH" in e for e in r_trav["errors"])
+
+        # (7) FAILing snapshot bundle: --verify-bundle passes structurally (rc=0), --require-pass strictly rejects (rc=2)
+        b_fail = td_p / "bundle_fail_snap"
+        exp_fail = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--stdin", "--ipa-only",
+                "--export-bundle", str(b_fail),
+                "--wave-name", "v58-wave14-fail-snap",
+                "--json",
+            ],
+            input=f"hw.nx789j_ipa_stats: {q_fx['ipa']}\n",
+            capture_output=True,
+            text=True,
+        )
+        assert exp_fail.returncode == 2
+        v_fail_struct = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_fail), "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert v_fail_struct.returncode == 0 and json.loads(v_fail_struct.stdout)["checks_passed"] == 7
+        v_fail_req = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_fail), "--require-pass", "--json"],
+            capture_output=True,
+            text=True,
+        )
+        assert v_fail_req.returncode == 2
+        assert any("manifest_safety_and_verdict_gate" in e for e in json.loads(v_fail_req.stdout)["errors"])
+
+        # (8) Forged bundle_manifest.json claiming overall_pass=true on FAILing primary JSON (even after re-signing!) -> Gate 6 FAIL
+        t_forge = td_p / "tamper_forge"
+        shutil.copytree(b_fail, t_forge)
+        fm = json.loads((t_forge / "bundle_manifest.json").read_text(encoding="utf-8"))
+        fm["overall_pass"] = True
+        fm["verdict"] = "PASS"
+        (t_forge / "bundle_manifest.json").write_bytes((json.dumps(fm, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        _resign_bundle(t_forge)
+        r_forge = vmod.verify_baseband_bundle(t_forge, require_pass=True)
+        assert r_forge["overall_pass"] is False and any("manifest_verdict_mismatch" in e for e in r_forge["errors"])
+
     # 6. Fail-closed zero-PII guard test on real C telemetry output
     pii_neg = subprocess.run(
         [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--ipa-only", "--json"],
@@ -4941,7 +5133,7 @@ def run_verify_live_e2e_tests(
     print(
         "  PASS: verify_baseband_live.py (py_compile OK, 33/33 offline fixtures [11 single + 6 series + 10 serial + 6 diff], "
         "C->Py series/COM6-serial/--compare E2E PASS, real hot.py Tier1/2/3 + --com7-retries PASS, "
-        "graded inactive/quiesced tiers PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
+        "graded inactive/quiesced tiers PASS, signed bundle 7/7 + 8-vector anti-tamper PASS, PII 8/8+8/8 PASS, readonly guard 6/6+5/5 PASS)"
     )
 
 
