@@ -2452,6 +2452,16 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
         "[1796601003800000000] kern.hakios_bb_efs.status: en=1 fsg_ro=1 wr=0 | hw.nx789j_gps_probe: loc=1(v2.0) lun5_touched=0\r\n"
         "[1796601004200000000] hakios: cam3ad neon_kernels=11 daemon_cur_rss_kb=34259 daemon_svm_live_kb=0 (0 panics)\r\n"
     )
+    v58_wave8_com6_log = (
+        "\x1b]0;NX789J COM6 v58-wave8\x07"
+        "[1796605001001234567] \x00[BootShim] nx789j v58-wave8 single-slot boot kernel=c28d0e79\r\n"
+        "[1796605001420000000] == XNULOADER/XNU == boot_time=75.5s ips=0 live_fleet=12/14\r\n"
+        "[1796605002150000000] \x1b[32mDarwin Kernel Version 25.4.0: v58-wave8/RELEASE_ARM64_SM8750\x1b[0m\r\n"
+        "[1796605003000000000] \x1b[36mhw.nx789j_sensor_stats\x1b[0m: state=streaming gyro refs=1 seq=1557 imu_refs=(a=1@100) measure_60fps=1 overcost_11872=0\r\n"
+        "[1796605003400000000] hw.nx789j_usb_xhci_stats: running=0 halted=1 dma_contig=1 gsnpsid_ok=1 otg_preflight=ready msc_ro=1 pmic_wr=0 err=0\r\n"
+        "[1796605003800000000] hw.nx789j_touch_power: mode=2 sleeping=1 avdd_off=1 poll_us=12000 | hw.nx789j_mpss_m1: state=running ssr(tot=0) guard(efs_fsg_ro=1) crash=clean\r\n"
+        "[1796605004200000000] hakios: cam3ad lazy-idle OK | Measure/ARKit 0 Code=102 (0 panics)\r\n"
+    )
 
     profiles: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
@@ -2490,6 +2500,7 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 "serial-single-slot-xnu",
                 "serial-v58-wave6-com6",
                 "serial-v58-wave7-com6",
+                "serial-v58-wave8-com6",
             )
             if fixture_name in ("all", "serial-all")
             else (fixture_name,)
@@ -2625,6 +2636,29 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
             checks_passed += 1 if ok else 0
             checks_failed += 0 if ok else 1
 
+        if "serial-v58-wave8-com6" in want_profiles:
+            la = analyze_v10_boot_log(v58_wave8_com6_log, expect_outcome="any")
+            san = la.get("sanitization") or {}
+            mks = la.get("single_slot_markers", [])
+            ok = (
+                bool(la["ok"])
+                and la.get("dualboot_mode") == "single-slot-xnu-passthrough"
+                and la["current_panics_count"] == 0
+                and int(san.get("ansi_stripped", 0)) >= 5
+                and int(san.get("ctrl_stripped", 0)) >= 1
+                and "hw.nx789j_" in mks
+                and "cam3ad" in mks
+                and "hakios:" in mks
+            )
+            if not ok:
+                errors.extend(f"[serial-v58-wave8-com6] {e}" for e in (la["errors"] or ["v58-wave8 COM6 replay assertion failed"]))
+            profiles["serial-v58-wave8-com6"] = {
+                "ok": ok,
+                "detail": "v58-wave8-COM6(Measure/ARKit-60fps+gyro100Hz+xhci+touch+0-panic)",
+            }
+            checks_passed += 1 if ok else 0
+            checks_failed += 0 if ok else 1
+
         if fixture_name == "all":
             bds_r = verify_bds_efi_binary(arts["bds_efi"])
             report["bds_efi_audit"] = bds_r
@@ -2662,6 +2696,8 @@ def run_offline_fixture_suite(fixture_name: str, repo_root: Path) -> Dict[str, A
                 ("neg_v58_wave6_com6_serror", v58_wave6_com6_log + "[1796597718999000000] Kernel SError abort in single-slot session\r\n", "any"),
                 ("neg_v58_wave7_com6_panic", v58_wave7_com6_log + "[1796601009000000000] panic(cpu 2 caller 0xfffffff0): v58-wave7 fault\r\n", "any"),
                 ("neg_v58_wave7_com6_serror", v58_wave7_com6_log + "[1796601009100000000] Kernel SError abort in v58-wave7 session\r\n", "any"),
+                ("neg_v58_wave8_com6_panic", v58_wave8_com6_log + "[1796605009000000000] panic(cpu 1 caller 0xfffffff0): v58-wave8 fault\r\n", "any"),
+                ("neg_v58_wave8_com6_serror", v58_wave8_com6_log + "[1796605009100000000] Kernel SError abort in v58-wave8 session\r\n", "any"),
             )
             for gname, bad_txt, exp in serial_negs:
                 la_bad = analyze_v10_boot_log(bad_txt, expect_outcome=exp)

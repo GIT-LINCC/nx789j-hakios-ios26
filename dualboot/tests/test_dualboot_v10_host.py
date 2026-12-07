@@ -1073,9 +1073,9 @@ static void fuzz_fill_bytes(uint64_t *s, uint8_t *buf, size_t n) {
   }
 }
 
-static void test_fuzz_20k_parsers_ro(void) {
+static void test_fuzz_50k_parsers_ro(void) {
   uint64_t rng = 0xD0A1B00712345678ULL;
-  const uint32_t TOTAL_STEPS = 20000U;
+  const uint32_t TOTAL_STEPS = 50000U;
   const uint32_t RING_CAP_BUF = 2048U;
   const uint32_t GPT_CAP_BUF  = 16384U;
 
@@ -1109,15 +1109,22 @@ static void test_fuzz_20k_parsers_ro(void) {
     uint32_t kstep = step / 5U;
 
     if (kind == 0U) {
-      /* Fuzz RAMOOPS DBGC ring + 36-line 3-page LogView + GetPage/StepPage + strict RO memcmp */
+      /* Fuzz RAMOOPS DBGC ring (incl. full-ring wraparound, NULs, self-echo) + 36-line LogView + strict RO */
       uint32_t rsz = 16U + (uint32_t)(fuzz_xorshift64(&rng) % (RING_CAP_BUF - 16U));
       fuzz_fill_bytes(&rng, ring, rsz);
       if ((kstep & 1U) == 0U) {
-        /* Valid DBGC signature with adversarial Start/Size & mixed text tokens */
         wr_le32(ring + 0, DUALBOOT_RAMOOPS_SIG);
         uint32_t cap = (rsz > 12U) ? (rsz - 12U) : 1U;
-        uint32_t st  = (kstep % 15U == 0U) ? 0xFFFFFFFFU : (uint32_t)(fuzz_xorshift64(&rng) % (cap + 16U));
-        uint32_t sz  = (kstep % 25U == 0U) ? 0xFFFFFFFFU : (uint32_t)(fuzz_xorshift64(&rng) % (cap + 16U));
+        uint32_t st;
+        uint32_t sz;
+        if ((kstep % 10U) == 0U) {
+          /* Full-ring wraparound boundary: size == cap, start at 0 or cap - 1 */
+          st = ((kstep % 20U) == 0U) ? 0U : (cap - 1U);
+          sz = cap;
+        } else {
+          st = (kstep % 15U == 0U) ? 0xFFFFFFFFU : (uint32_t)(fuzz_xorshift64(&rng) % (cap + 16U));
+          sz = (kstep % 25U == 0U) ? 0xFFFFFFFFU : (uint32_t)(fuzz_xorshift64(&rng) % (cap + 16U));
+        }
         wr_le32(ring + 4, st);
         wr_le32(ring + 8, sz);
         static const char *toks[6] = {
@@ -1133,6 +1140,9 @@ static void test_fuzz_20k_parsers_ro(void) {
           size_t tl = strlen(tk);
           size_t off = 12U + (size_t)(fuzz_xorshift64(&rng) % (rsz - 12U - tl));
           memcpy(ring + off, tk, tl);
+          if ((kstep % 7U) == 0U) {
+            ring[12U + (size_t)(fuzz_xorshift64(&rng) % (rsz - 12U))] = 0U;
+          }
         }
       }
       memcpy(ring_ref, ring, rsz);
@@ -1161,13 +1171,14 @@ static void test_fuzz_20k_parsers_ro(void) {
       uint8_t khdr[64];
       fuzz_fill_bytes(&rng, khdr, sizeof(khdr));
       if ((kstep % 4U) == 0U) {
-        /* Mutate a valid seed with recomputed checksum to reach deep boundary checks */
         h = make_valid_handoff();
         h.FdtTotalSize = 256ULL;
         build_valid_fdt(fdt, 256U);
         fdt_sz = 256U;
         if ((kstep % 8U) == 0U) {
           h.FdtPa = 0x9FA00000ULL + ((fuzz_xorshift64(&rng) & 0xFFULL) << 12);
+        } else if ((kstep % 12U) == 0U) {
+          h.FdtPa = 0xA8000003ULL; /* unaligned + overlap probe */
         } else {
           fdt[fuzz_xorshift64(&rng) % 256U] ^= (uint8_t)(fuzz_xorshift64(&rng) & 0xFFU);
         }
@@ -1192,7 +1203,7 @@ static void test_fuzz_20k_parsers_ro(void) {
       DualBootFormatPreflightDetailRo(&h, &pf, NULL, &det);
       assert(det.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
     } else if (kind == 2U) {
-      /* Fuzz LUN 4 GPT parser (valid-CRC mutations + overflow EntLba + random garbage) */
+      /* Fuzz LUN 4 GPT parser (valid-CRC mutations + adversarial UTF-16LE names + overflow EntLba) */
       uint32_t gsz = 512U + (uint32_t)(fuzz_xorshift64(&rng) % (GPT_CAP_BUF - 512U));
       uint32_t sec = ((kstep & 1U) == 0U) ? 4096U : 512U;
       fuzz_fill_bytes(&rng, gpt, gsz);
@@ -1204,18 +1215,27 @@ static void test_fuzz_20k_parsers_ro(void) {
         uint64_t ent_lba = (kstep % 12U == 0U) ? 0x0004000000000002ULL : (2ULL + (fuzz_xorshift64(&rng) % 2U));
         wr_le64(gpt + 72, ent_lba);
         uint32_t nent = 1U + (uint32_t)(fuzz_xorshift64(&rng) % 16U);
+        uint32_t esz = (kstep % 20U == 0U) ? 256U : 128U;
         wr_le32(gpt + 80, nent);
-        wr_le32(gpt + 84, 128U);
+        wr_le32(gpt + 84, esz);
         if (ent_lba >= 2ULL && ent_lba - 1ULL <= (gsz / sec)) {
           uint64_t toff = (ent_lba - 1ULL) * (uint64_t)sec;
-          uint64_t tsz  = (uint64_t)nent * 128ULL;
+          uint64_t tsz  = (uint64_t)nent * (uint64_t)esz;
           if (toff < gsz && tsz <= (gsz - toff)) {
-            if ((kstep % 8U) == 0U && tsz >= 128ULL) {
-              /* Write valid boot_a UTF-16LE name */
-              memset(gpt + toff, 0, 128U);
+            if ((kstep % 8U) == 0U && tsz >= esz) {
+              static const char *pnames[4] = {"boot_a", "boot_b", "vendor_boot_a", "non_ascii_part"};
+              const char *nm = pnames[(kstep / 8U) % 4U];
+              memset(gpt + toff, 0, esz);
               gpt[toff] = 1U;
-              const char *nm = "boot_a";
-              for (uint32_t k = 0U; nm[k]; k++) gpt[toff + 56U + k * 2U] = (uint8_t)nm[k];
+              if (((kstep / 8U) % 4U) == 3U) {
+                /* Non-NUL-terminated 36-wchar adversarial UTF-16LE name with non-zero high bytes */
+                for (uint32_t k = 0U; k < 36U; k++) {
+                  gpt[toff + 56U + k * 2U] = (uint8_t)('a' + (k % 26U));
+                  gpt[toff + 57U + k * 2U] = (uint8_t)((k & 1U) ? 0x26U : 0x00U);
+                }
+              } else {
+                for (uint32_t k = 0U; nm[k]; k++) gpt[toff + 56U + k * 2U] = (uint8_t)nm[k];
+              }
             }
             wr_le32(gpt + 88, DualBootCrc32(gpt + toff, tsz));
           }
@@ -1228,13 +1248,13 @@ static void test_fuzz_20k_parsers_ro(void) {
       if (DualBootParseGptSlotMeta(gpt, gsz, sec, &meta)) gpt_valid_hits++;
       assert(memcmp(gpt, gpt_ref, gsz) == 0);
     } else if (kind == 3U) {
-      /* Fuzz UEFI MemoryMap verifier + Page 2 LowDMA summarizer + formatter (strict RO & alignment-safe) */
+      /* Fuzz UEFI MemoryMap verifier + Page 2 LowDMA (incl. 4 GiB boundary & u64 page overflow) */
       DUALBOOT_MEM_DESC descs[12];
       DUALBOOT_MEM_DESC descs_ref[12];
       fuzz_fill_bytes(&rng, (uint8_t *)descs, sizeof(descs));
       uint32_t nd = (uint32_t)(fuzz_xorshift64(&rng) % 13U);
       uint64_t dsz = (kstep % 5U == 0U) ? (fuzz_xorshift64(&rng) % 64U) : (uint64_t)sizeof(DUALBOOT_MEM_DESC);
-      if ((kstep % 4U) == 0U && nd >= 2U) {
+      if ((kstep % 4U) == 0U && nd >= 3U) {
         dsz = (uint64_t)sizeof(DUALBOOT_MEM_DESC);
         descs[0].Type = DB_MEM_CONVENTIONAL;
         descs[0].PhysicalStart = 0x80000000ULL + ((fuzz_xorshift64(&rng) & 0xFFULL) << 12);
@@ -1242,6 +1262,9 @@ static void test_fuzz_20k_parsers_ro(void) {
         descs[1].Type = DB_MEM_RESERVED;
         descs[1].PhysicalStart = 0xA8000000ULL;
         descs[1].NumberOfPages = (256ULL << 20) >> 12;
+        descs[2].Type = DB_MEM_CONVENTIONAL;
+        descs[2].PhysicalStart = ((kstep % 16U) == 0U) ? 0xFFFFF000ULL : 0xFF000000ULL;
+        descs[2].NumberOfPages = ((kstep % 32U) == 0U) ? 0xFFFFFFFFFFFFFFFFULL : (64ULL << 8);
       }
       memcpy(descs_ref, descs, sizeof(descs));
       const char *err = NULL;
@@ -1262,7 +1285,7 @@ static void test_fuzz_20k_parsers_ro(void) {
       assert(mdet.LineCount == DUALBOOT_PREFLIGHT_DETAIL_LINES);
       assert(memcmp(descs, descs_ref, sizeof(descs)) == 0);
     } else {
-      /* Fuzz bootconfig slot parser & SMEM battery parser */
+      /* Fuzz bootconfig slot parser, SMEM battery parser & Page 3 HW/Build audit */
       uint8_t txt[160];
       uint32_t tlen = (uint32_t)(fuzz_xorshift64(&rng) % sizeof(txt));
       fuzz_fill_bytes(&rng, txt, tlen);
@@ -1303,11 +1326,135 @@ static void test_fuzz_20k_parsers_ro(void) {
   free(gpt);
   free(gpt_ref);
   free(fdt);
-  printf("[PASS] 20,000-step ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u, memmap=%u valid hits, 0 UB/OOB/writes)\n",
+  printf("[PASS] 50,000-step strict ASan+UBSan parser fuzz (ramoops=%u, handoff=%u, gpt=%u, memmap=%u valid hits, 0 UB/OOB/writes)\n",
          ramoops_valid_hits, handoff_valid_hits, gpt_valid_hits, memmap_valid_hits);
 }
 
-int main(void) {
+static void emit_c_to_python_e2e_artifacts(const char *out_dir) {
+  char path[512];
+  FILE *fp;
+
+  /* 1. Real C DUALBOOT_HANDOFF (64B) + DualBootEvaluatePreflightRo + DualBootFinalizeDiagSummary -> Direct-Android */
+  DUALBOOT_HANDOFF h = make_valid_handoff();
+  h.FdtPa = 0xAB000000ULL;
+  h.FdtTotalSize = 256ULL;
+  h.Checksum = DualBootHandoffChecksum(&h);
+
+  uint8_t fdt[256];
+  build_valid_fdt(fdt, sizeof(fdt));
+  uint8_t kern[64];
+  memset(kern, 0, sizeof(kern));
+  wr_le32(kern + 0x00, 0x91005A4DU);
+  wr_le64(kern + 0x08, 0ULL);
+  wr_le64(kern + 0x10, 0x022D0000ULL);
+  wr_le64(kern + 0x18, 0x0AULL);
+  wr_le32(kern + 0x38, DUALBOOT_ANDROID_ARM64_MAGIC);
+
+  DUALBOOT_GPT_SLOT_META meta;
+  memset(&meta, 0, sizeof(meta));
+  meta.Valid = true;
+  meta.SlotA.Present = true; meta.SlotA.Active = true; meta.SlotA.TriesRemaining = 1U;
+  meta.SlotB.Present = true; meta.SlotB.Successful = true; meta.SlotB.TriesRemaining = 7U;
+  meta.VendorBootAPresent = true; meta.VendorBootAStartLba = 0x1000ULL; meta.VendorBootAEndLba = 0x6FFFULL;
+
+  DUALBOOT_PREFLIGHT_STATUS pf;
+  assert(DualBootEvaluatePreflightRo(&h, fdt, sizeof(fdt), kern, &meta, &pf));
+  assert(pf.DirectReady && pf.SlotBSafe && pf.VendorBootAPresent);
+
+  DUALBOOT_TELEMETRY tel;
+  memset(&tel, 0, sizeof(tel));
+  tel.ActiveSlot = 'A'; tel.SlotTries = 1U; tel.SlotSuccessful = false;
+  tel.BattSocPct = 88; tel.BattMv = 4150; tel.ChgrProbed = true; tel.ChgrState = 2U; tel.DirectReady = true;
+
+  uint8_t ring[4096], scr[4096];
+  const char *clean_ring_txt = "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\nDXE clean boot\n";
+  build_dbgc_ring(ring, sizeof(ring), clean_ring_txt, 128U);
+  DUALBOOT_DIAG_SUMMARY diag_clean;
+  assert(DualBootScanRamoopsRingRo(ring, sizeof(ring), scr, sizeof(scr), &diag_clean));
+  DualBootFinalizeDiagSummary(&diag_clean, &tel, &meta);
+  assert(diag_clean.SerialLine[0] != '\0');
+
+  snprintf(path, sizeof(path), "%s/c_e2e_handoff.bin", out_dir);
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  assert(fwrite(&h, 1, sizeof(h), fp) == sizeof(h));
+  fclose(fp);
+
+  snprintf(path, sizeof(path), "%s/c_e2e_direct_android.log", out_dir);
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  fprintf(fp,
+    "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=%c tries=%u ok=%u batt=%d%%(%dmV) chg=%u direct=%u\n"
+    "[DualBoot-Preflight] ro=1 direct=%u hdr=%u fdt=%u kern=%u slot_meta=%u slotA_try=%u slotB_safe=%u vba=%u\n"
+    "%s\n"
+    "[DualBoot-v10] Pre-jump verify PASS: el=1 ee=0 mmap=48 fdt=v17(256B) kern=ARM64(flags=0xa,img=0x22d0000) initrd=40MB gicd=0x16000000 gicr=0x16080000 sp=0xa764b000\n"
+    "[DualBoot-v10] Direct Android handoff: src=0xa8400000->0xa8000000 copy=35904000 span=0x22d0000 fdt=0xab000000 tramp=0xa75fe000\n",
+    tel.ActiveSlot, (unsigned)tel.SlotTries, tel.SlotSuccessful ? 1U : 0U,
+    tel.BattSocPct, tel.BattMv, (unsigned)tel.ChgrState, tel.DirectReady ? 1U : 0U,
+    pf.DirectReady ? 1U : 0U, pf.HeaderValid ? 1U : 0U, pf.FdtValid ? 1U : 0U, pf.KernelValid ? 1U : 0U,
+    pf.SlotMetaValid ? 1U : 0U, (unsigned)pf.SlotATries, pf.SlotBSafe ? 1U : 0U, pf.VendorBootAPresent ? 1U : 0U,
+    diag_clean.SerialLine);
+  fclose(fp);
+
+  /* 2. Real C wrapped DBGC ring + XNU panic recovery badge -> Panic-Badge E2E */
+  const char *panic_ring_txt =
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "== PANIC: AMFI: No PMGR? ==\n"
+    "\n[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n";
+  uint8_t ring_p[4096];
+  build_dbgc_ring(ring_p, sizeof(ring_p), panic_ring_txt, (sizeof(ring_p) - 12U) - 80U);
+  meta.SlotA.Active = false; meta.SlotA.TriesRemaining = 0U;
+  tel.ActiveSlot = 'B'; tel.SlotTries = 7U; tel.SlotSuccessful = true;
+  DUALBOOT_DIAG_SUMMARY diag_panic;
+  DUALBOOT_LOG_VIEW lv_panic;
+  assert(DualBootScanRamoopsWithLogViewRo(ring_p, sizeof(ring_p), scr, sizeof(scr), &diag_panic, &lv_panic));
+  DualBootFinalizeDiagSummary(&diag_panic, &tel, &meta);
+  assert(diag_panic.Severity == DB_DIAG_SEV_PANIC && diag_panic.SerialLine[0] != '\0');
+
+  snprintf(path, sizeof(path), "%s/c_e2e_panic_badge.log", out_dir);
+  char panic_full[1024];
+  int plen = snprintf(panic_full, sizeof(panic_full),
+    "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "== PANIC: AMFI: No PMGR? ==\n"
+    "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=B tries=7 ok=1 batt=88%%(4150mV) chg=2 direct=1\n"
+    "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=0 slotB_safe=1 vba=1\n"
+    "%s\n",
+    diag_panic.SerialLine);
+  assert(plen > 0 && (size_t)plen < sizeof(panic_full));
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  assert(fwrite(panic_full, 1, (size_t)plen, fp) == (size_t)plen);
+  fclose(fp);
+
+  /* Wrap complete panic-badge boot log across DBGC ring tail->head for standalone --ramoops-bin verification */
+  build_dbgc_ring(ring_p, sizeof(ring_p), panic_full, (sizeof(ring_p) - 12U) - 120U);
+  snprintf(path, sizeof(path), "%s/c_e2e_ramoops_panic.bin", out_dir);
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  assert(fwrite(ring_p, 1, sizeof(ring_p), fp) == sizeof(ring_p));
+  fclose(fp);
+
+  /* 3. Real C LowDMA MemoryMap verifier + iOS loader.efi handoff -> iOS E2E */
+  DUALBOOT_MEM_DESC mm[2];
+  memset(mm, 0, sizeof(mm));
+  mm[0] = (DUALBOOT_MEM_DESC){ DB_MEM_CONVENTIONAL, 0, 0x80000000ULL, 0, (160ULL << 20) >> 12, 0 };
+  mm[1] = (DUALBOOT_MEM_DESC){ DB_MEM_RESERVED,     0, 0xA8000000ULL, 0, (256ULL << 20) >> 12, 0 };
+  DUALBOOT_MEMMAP_SUMMARY msum;
+  assert(DualBootSummarizeMemoryMapRo((const uint8_t *)mm, sizeof(mm), sizeof(DUALBOOT_MEM_DESC), &h, 0xA764B000ULL, &msum));
+  assert(msum.LowDmaOk && msum.LowMaxContigMib >= 128U);
+
+  snprintf(path, sizeof(path), "%s/c_e2e_ios.log", out_dir);
+  fp = fopen(path, "wb"); assert(fp != NULL);
+  fprintf(fp,
+    "[DB_SHIM] x0=00000000AB000000 x20=00000000A8000000 m=00/00 act=U\n"
+    "[DualBoot-v10] 120Hz Menu (1216x2688) dpu=1 hz=120 touch=1 slot=A tries=1 ok=0 batt=88%%(4150mV) chg=2 direct=1\n"
+    "[DualBoot-Preflight] ro=1 direct=1 hdr=1 fdt=1 kern=1 slot_meta=1 slotA_try=1 slotB_safe=1 vba=1\n"
+    "%s\n"
+    "Pre-handoff 128 MiB <4G lowdma self-test: PASS\n"
+    "Starting HakiOS loader.efi\n",
+    diag_clean.SerialLine);
+  fclose(fp);
+}
+
+int main(int argc, char **argv) {
   test_memory_map_validation();
   test_fdt_blob_validation();
   test_arm64_kernel_header_validation();
@@ -1318,7 +1465,10 @@ int main(void) {
   test_live_preflight_evaluator_ro();
   test_memmap_summary_and_page2_detail_ro();
   test_hw_audit_page3_detail_ro();
-  test_fuzz_20k_parsers_ro();
+  test_fuzz_50k_parsers_ro();
+  if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
+    emit_c_to_python_e2e_artifacts(argv[1]);
+  }
   printf("ALL_V10_HOST_C_TESTS_PASSED\n");
   return 0;
 }
@@ -1815,16 +1965,16 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f15 = json.loads(r15.stdout)
         assert f15["schema"] == "nx789j.dualboot.verify.v1" and f15["verdict"] == "PASS" and f15["readonly"] is True
-        assert f15["checks_passed"] == 30 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
+        assert f15["checks_passed"] == 33 and f15["checks_failed"] == 0 and f15["lun5_touched"] is False
         assert f15["boot_b_intact"] is True and f15["boot_a_retries_armed"] == 1
-        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 10
-        assert len(f15["negative_guards"]) == 17 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
+        assert all(p["ok"] for p in f15["profiles"].values()) and len(f15["profiles"]) == 11
+        assert len(f15["negative_guards"]) == 19 and all(v == "CAUGHT" for v in f15["negative_guards"].values())
         md_bytes = fx_md.read_bytes()
         assert b"\r" not in md_bytes and b"Negative Tamper Guards" in md_bytes and b"**PASS**" in md_bytes
         fh_bytes = fx_html.read_bytes()
         assert b"\r" not in fh_bytes and b"Offline Fixture Profiles" in fh_bytes and b"<script" not in fh_bytes.lower()
 
-        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (7 profiles + 8 guards)
+        # 16. --offline-fixture serial-all --json --report-md -> nx789j.dualboot.serial.v1 PASS (8 profiles + 10 guards)
         ser_md = tmp / "fixture_serial.md"
         r16 = subprocess.run(
             [
@@ -1838,9 +1988,9 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         )
         f16 = json.loads(r16.stdout)
         assert f16["schema"] == "nx789j.dualboot.serial.v1" and f16["verdict"] == "PASS" and f16["readonly"] is True
-        assert f16["checks_passed"] == 15 and f16["checks_failed"] == 0
-        assert len(f16["profiles"]) == 7 and all(p["ok"] for p in f16["profiles"].values())
-        assert len(f16["negative_guards"]) == 8 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
+        assert f16["checks_passed"] == 18 and f16["checks_failed"] == 0
+        assert len(f16["profiles"]) == 8 and all(p["ok"] for p in f16["profiles"].values())
+        assert len(f16["negative_guards"]) == 10 and all(v == "CAUGHT" for v in f16["negative_guards"].values())
         assert b"nx789j.dualboot.serial.v1" in ser_md.read_bytes()
 
         # 17. Individual fixtures direct-android / ios / panic-badge ALL PASS
@@ -2438,7 +2588,33 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
         assert not (idemp_tdir / "dualboot_trend.json").exists() and not (idemp_tdir / "dualboot_trend.csv").exists()
         assert subprocess.run([sys.executable, str(verify_py), "--verify-bundle", str(idemp_tdir), "--require-pass"], capture_output=True).returncode == 0
 
-        # 35. Optional fleet_dashboard.py contract, SHA256SUMS.txt & verify_bundle_tree interoperability cross-check
+        # 35. Real v58-wave8 live-silicon COM6 replay (75.5s boot, Measure/ARKit 60fps + 100Hz gyro + xHCI + Touch) -> PASS; panic/SError -> FAIL
+        v58w8_log = tmp / "v58_wave8_com6.log"
+        v58w8_log.write_bytes(
+            b"\x1b]0;NX789J COM6 v58-wave8\x07"
+            b"[1796605001001234567] \x00[BootShim] nx789j v58-wave8 kernel=c28d0e79 boot_time=75.5s ips=0\r\n"
+            b"[1796605003000000000] \x1b[36mhw.nx789j_sensor_stats\x1b[0m: state=streaming gyro refs=1 seq=1557 imu_refs=(a=1@100) overcost_11872=0\r\n"
+            b"[1796605003400000000] hw.nx789j_usb_xhci_stats: otg_preflight=ready msc_ro=1 pmic_wr=0 err=0\r\n"
+            b"[1796605003800000000] hw.nx789j_touch_power: mode=2 sleeping=1 avdd_off=1 poll_us=12000\r\n"
+            b"[1796605004200000000] hakios: cam3ad lazy-idle OK | Measure/ARKit 0 Code=102\r\n"
+        )
+        r35a = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58w8_log), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        j35a = json.loads(r35a.stdout)
+        assert j35a["verdict"] == "PASS" and j35a["log_audit"]["dualboot_mode"] == "single-slot-xnu-passthrough"
+        assert {"hw.nx789j_", "cam3ad", "hakios:"} <= set(j35a["log_audit"]["single_slot_markers"])
+
+        v58w8_serr = tmp / "v58_wave8_serror.log"
+        v58w8_serr.write_bytes(v58w8_log.read_bytes() + b"[1796605009100000000] Kernel SError abort in v58-wave8\r\n")
+        r35b = subprocess.run(
+            [sys.executable, str(verify_py), "--offline", "--repo-root", str(repo), "--serial-log", str(v58w8_serr), "--json"],
+            capture_output=True, text=True,
+        )
+        assert r35b.returncode != 0 and json.loads(r35b.stdout)["verdict"] == "FAIL"
+
+        # 36. Optional fleet_dashboard.py contract, W30 bundle-audit, SHA256SUMS.txt & verify_bundle_tree interoperability cross-check
         fleet_py = repo / "scripts" / "cam_eval" / "fleet_dashboard.py"
         if fleet_py.is_file():
             sys.path.insert(0, str(fleet_py.parent))
@@ -2448,11 +2624,14 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                 print(f"[SKIP] fleet_dashboard.py optional cross-check (missing optional dep: {exc})")
                 fleet_dashboard = None
             if fleet_dashboard is not None:
-                for payload_obj in (f15, f16, j26a, j27a, j28a, j32a):
+                for payload_obj in (f15, f16, j26a, j27a, j28a, j32a, j35a):
                     norm = fleet_dashboard.normalize_subsystem_verdict(payload_obj, source="dualboot_test")
                     assert norm is not None and norm["status"] == "PASS" and not norm["safety_breaches"]
                 ndiff = fleet_dashboard.normalize_subsystem_diff(d23, source="dualboot_diff_test")
                 assert ndiff is not None and ndiff["verdict"] == "PASS" and ndiff["overall_pass"] is True
+                if hasattr(fleet_dashboard, "normalize_bundle_audit"):
+                    nb = fleet_dashboard.normalize_bundle_audit(j31, source="dualboot_bundle_test")
+                    assert nb is not None and nb["verdict"] == "PASS" and nb["overall_pass"] is True and nb["neg_guards_caught"] == 6
                 ok_fc, errs_fc = fleet_dashboard.verify_bundle_checksums(signed_bdir)
                 assert ok_fc is True and errs_fc == [], f"fleet_dashboard checksum interop failed: {errs_fc}"
                 assert t1_dir_saved is not None
@@ -2466,7 +2645,7 @@ def test_verify_v10_slot_a_script(repo: Path) -> None:
                     bt_bad = fleet_dashboard.verify_bundle_tree(t1_dir_saved, require_pass=True)
                     assert bt_bad["overall_pass"] is False and bt_bad["bundles_fail"] == 1
 
-    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/bundle.v1/bds-efi/v58-wave6+7-COM6/fixtures/MD+HTML-XSS/replay tests (35 suites)")
+    print("[PASS] verify_v10_slot_a.py unified verify.v1/serial.v1/diff.v1/trend.v1/bundle.v1/bds-efi/v58-wave6..8-COM6/fixtures/MD+HTML-XSS/replay tests (36 suites)")
 
 
 def check_fp_arith_zero(objdump: str, obj_paths: list[Path]) -> tuple[int, int]:
@@ -2497,11 +2676,13 @@ def main() -> int:
 
     check_static_safety(repo)
 
-    # 1. Host C ASan+UBSan suite for all v10 modules
+    # 1. Host C ASan+UBSan suite (incl. 50k strict fuzz) + real C -> Python E2E contract bridge
     with tempfile.TemporaryDirectory(prefix="dbv10-host-test-") as td:
         tmp = Path(td)
         test_c = tmp / "host_test_v10.c"
         test_bin = tmp / "host_test_v10"
+        e2e_dir = tmp / "c_to_py_e2e"
+        e2e_dir.mkdir(parents=True, exist_ok=True)
         test_c.write_text(HOST_TEST_V10_C, encoding="utf-8")
         subprocess.run(
             [
@@ -2512,7 +2693,77 @@ def main() -> int:
             ],
             check=True,
         )
-        subprocess.run([str(test_bin)], check=True)
+        subprocess.run([str(test_bin), str(e2e_dir)], check=True)
+
+        # Feed REAL C-formatted firmware telemetry, 64B DUALBOOT_HANDOFF & wrapped DBGC ring into verify_v10_slot_a.py
+        verify_py = repo / "dualboot" / "scripts" / "verify_v10_slot_a.py"
+        e2e_bundle = tmp / "c_e2e_signed_bundle"
+        r_e2e_and = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--handoff-bin", str(e2e_dir / "c_e2e_handoff.bin"),
+                "--serial-log", str(e2e_dir / "c_e2e_direct_android.log"),
+                "--expect-outcome", "direct-android",
+                "--wave-name", "c-e2e-direct",
+                "--export-bundle", str(e2e_bundle),
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j_e2e_and = json.loads(r_e2e_and.stdout)
+        assert j_e2e_and["verdict"] == "PASS" and j_e2e_and["handoff_audit"]["ok"] is True
+        assert j_e2e_and["log_audit"]["direct_handoff"] is True and j_e2e_and["log_audit"]["diag"]["ro"] == 1
+        assert j_e2e_and["log_audit"]["preflight"]["ro"] == 1
+
+        r_e2e_vb = subprocess.run(
+            [sys.executable, str(verify_py), "--verify-bundle", str(e2e_bundle), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(r_e2e_vb.stdout)["overall_pass"] is True and json.loads(r_e2e_vb.stdout)["checks_passed"] == 7
+
+        r_e2e_pan = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--serial-log", str(e2e_dir / "c_e2e_panic_badge.log"),
+                "--expect-outcome", "panic-badge",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j_e2e_pan = json.loads(r_e2e_pan.stdout)
+        assert j_e2e_pan["verdict"] == "PASS" and j_e2e_pan["log_audit"]["prior_panics_count"] == 1
+        assert j_e2e_pan["log_audit"]["current_panics_count"] == 0 and j_e2e_pan["log_audit"]["diag"]["sev"] == "PANIC"
+
+        r_e2e_dbgc = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--ramoops-bin", str(e2e_dir / "c_e2e_ramoops_panic.bin"),
+                "--expect-outcome", "panic-badge",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j_e2e_dbgc = json.loads(r_e2e_dbgc.stdout)
+        assert j_e2e_dbgc["verdict"] == "PASS" and j_e2e_dbgc["ramoops_meta"]["format"] == "dbgc"
+        assert j_e2e_dbgc["log_audit"]["prior_panics_count"] == 1 and j_e2e_dbgc["log_audit"]["diag"]["sev"] == "PANIC"
+
+        r_e2e_ios = subprocess.run(
+            [
+                sys.executable, str(verify_py), "--offline",
+                "--repo-root", str(repo),
+                "--serial-log", str(e2e_dir / "c_e2e_ios.log"),
+                "--expect-outcome", "ios",
+                "--json",
+            ],
+            capture_output=True, text=True, check=True,
+        )
+        j_e2e_ios = json.loads(r_e2e_ios.stdout)
+        assert j_e2e_ios["verdict"] == "PASS" and j_e2e_ios["log_audit"]["ios_lowdma_pass"] is True
+        assert j_e2e_ios["log_audit"]["ios_start_loader"] is True
+        print("[PASS] Real C -> Python E2E contract bridge (handoff64 + direct-android + wrapped DBGC panic-badge + ios + 7/7 signed bundle)")
 
     # 2. Host unit tests for verify_v10_slot_a.py (offline image/DBGC/log/GPT/safety refusal)
     test_verify_v10_slot_a_script(repo)
