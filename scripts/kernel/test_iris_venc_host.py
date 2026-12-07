@@ -751,6 +751,27 @@ static const uint8_t FAKE_HEVC_IDR[] = {
 static const uint8_t FAKE_HEVC_P[] = {
 	0,0,0,1, 0x02,0x01, 0xd0,0x55,0x66
 };
+/* Fake Annex-B H.264 IDR (SPS=7, PPS=8, IDR=5) and P-slice (1) */
+static const uint8_t FAKE_H264_IDR[] = {
+	0,0,0,1, 0x67,0x64,0x00,0x29,
+	0,0,0,1, 0x68,0xee,0x3c,0x80,
+	0,0,0,1, 0x65,0x88,0x84,0x21,0x11
+};
+static const uint8_t FAKE_H264_P[] = {
+	0,0,0,1, 0x41,0x9a,0x22,0x33
+};
+
+static void
+mock_pick_bs(bool is_kf, const uint8_t **bs_out, size_t *len_out)
+{
+	if (g_mock.last_open.codec_type == IRIS_CODEC_H264) {
+		*bs_out = is_kf ? FAKE_H264_IDR : FAKE_H264_P;
+		*len_out = is_kf ? sizeof(FAKE_H264_IDR) : sizeof(FAKE_H264_P);
+	} else {
+		*bs_out = is_kf ? FAKE_HEVC_IDR : FAKE_HEVC_P;
+		*len_out = is_kf ? sizeof(FAKE_HEVC_IDR) : sizeof(FAKE_HEVC_P);
+	}
+}
 
 static int iris_enc_sys_open(const char *p, int fl) { (void)p; (void)fl; return 77; }
 static int iris_enc_sys_close(int fd) { (void)fd; return 0; }
@@ -796,8 +817,9 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 			g_mock.draining = true;
 			if (g_mock.has_queued) {
 				/* Call 1 of drain: emit last queued frame WITHOUT EOS yet */
-				const uint8_t *bs = g_mock.queued_kf ? FAKE_HEVC_IDR : FAKE_HEVC_P;
-				size_t blen = g_mock.queued_kf ? sizeof(FAKE_HEVC_IDR) : sizeof(FAKE_HEVC_P);
+				const uint8_t *bs = NULL;
+				size_t blen = 0;
+				mock_pick_bs(g_mock.queued_kf, &bs, &blen);
 				memcpy((void *)(uintptr_t)ef->out_user_addr, bs, blen);
 				ef->out_len = (uint32_t)blen;
 				ef->out_tag = g_mock.queued_tag;
@@ -825,8 +847,9 @@ iris_enc_sys_ioctl(int fd, unsigned long cmd, void *arg)
 		bool kf = ((ef->flags & IRIS_ENC_FLAG_FORCE_KEYFRAME) != 0) || (g_mock.encode_calls == 1u);
 		if (g_mock.has_queued) {
 			/* 1-frame pipeline delay: emit previous frame now, queue current frame */
-			const uint8_t *bs = g_mock.queued_kf ? FAKE_HEVC_IDR : FAKE_HEVC_P;
-			size_t blen = g_mock.queued_kf ? sizeof(FAKE_HEVC_IDR) : sizeof(FAKE_HEVC_P);
+			const uint8_t *bs = NULL;
+			size_t blen = 0;
+			mock_pick_bs(g_mock.queued_kf, &bs, &blen);
 			memcpy((void *)(uintptr_t)ef->out_user_addr, bs, blen);
 			ef->out_len = (uint32_t)blen;
 			ef->out_tag = g_mock.queued_tag;
@@ -1162,11 +1185,198 @@ test_gap_b_encoder_lifecycle(void)
 	printf("  [PASS] Gap (b) iris_vt_encoder.c lifecycle + Wave-6 CBR/runtime-param/10bit-guard/dims (0 CF leaks)\n");
 }
 
+/* ---- Part 3: Wave-10 50,000-step deterministic Iris Encoder ASan+LSan+UBSan Fuzz ------------ */
+static void
+test_wave10_encoder_fuzz_50k(void)
+{
+	uint32_t rng = 0x56454E43u;
+	uint32_t dims_ok = 0u, annex_ok = 0u, enc_sess = 0u, enc_frames = 0u, rt_updates = 0u;
+	uint8_t src_buf[96], dst_buf[128], dummy_y[4096] = { 0 }, dummy_uv[4096] = { 0 };
+	struct iris_nal_parse_result nres;
+	static const int32_t sess_w[5] = { 640, 1280, 1920, 2160, 3840 };
+	static const int32_t sess_h[5] = { 360, 720, 1080, 3840, 2160 };
+
+	for (uint32_t step = 0u; step < 50000u; step++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+
+		/* 1. Dimension & bitrate gate fuzz (50,000x) */
+		int32_t rw = (int32_t)(rng % 4608u);
+		int32_t rh = (int32_t)((rng >> 13) % 4608u);
+		bool exp_dim = (rw >= 64 && rh >= 64 && (rw & 1) == 0 && (rh & 1) == 0 &&
+		    rw <= 4096 && rh <= 4096 && (uint64_t)rw * (uint64_t)rh <= 4096ULL * 2160ULL);
+		assert(iris_enc_dims_supported(rw, rh) == exp_dim);
+		if (exp_dim) {
+			uint32_t fps = 15u + ((rng >> 4) % 106u);
+			uint32_t br = iris_enc_default_bitrate((uint32_t)rw, (uint32_t)rh, fps,
+			    (rng & 1u) ? IRIS_CODEC_HEVC : IRIS_CODEC_H264);
+			assert(br >= 500000u && br <= 200000000u);
+			dims_ok++;
+		}
+
+		/* 2. Annex-B -> HVCC/AVCC splitter & PS extractor fuzz (50,000x) */
+		uint32_t fcodec = ((rng >> 2) & 1u) ? IRIS_CODEC_HEVC : IRIS_CODEC_H264;
+		if ((step & 1u) == 0u) {
+			bool is_idr = ((rng >> 3) & 1u) != 0u;
+			const uint8_t *src = (fcodec == IRIS_CODEC_HEVC)
+			    ? (is_idr ? FAKE_HEVC_IDR : FAKE_HEVC_P)
+			    : (is_idr ? FAKE_H264_IDR : FAKE_H264_P);
+			size_t slen = (fcodec == IRIS_CODEC_HEVC)
+			    ? (is_idr ? sizeof(FAKE_HEVC_IDR) : sizeof(FAKE_HEVC_P))
+			    : (is_idr ? sizeof(FAKE_H264_IDR) : sizeof(FAKE_H264_P));
+			size_t dcap = ((rng >> 6) % 16u == 0u) ? 4u : sizeof(dst_buf);
+			bool ok = iris_annexb_to_avcc_hvcc(src, slen, fcodec, dst_buf, dcap, &nres);
+			if (dcap == sizeof(dst_buf)) {
+				assert(ok);
+				assert(nres.is_keyframe == is_idr && nres.vcl_nal_count == 1u);
+				assert(nres.payload_len > 4u && nres.payload_len <= dcap);
+				if (is_idr) {
+					assert(nres.has_sps && nres.has_pps);
+					if (fcodec == IRIS_CODEC_HEVC) assert(nres.has_vps);
+				}
+				annex_ok++;
+			} else {
+				assert(!ok); /* Undersized dst_cap cleanly rejected */
+			}
+		} else {
+			size_t rlen = (size_t)((rng >> 5) % sizeof(src_buf));
+			for (size_t i = 0; i < rlen; i++) {
+				rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+				/* Bias some 0x00/0x01 bytes to hit 3-byte & 4-byte start code edge cases */
+				uint8_t b = (uint8_t)(rng & 0xffu);
+				src_buf[i] = (b < 48u) ? 0x00u : (b < 64u ? 0x01u : b);
+			}
+			size_t dcap = 4u + (size_t)((rng >> 11) % (sizeof(dst_buf) - 4u));
+			if (iris_annexb_to_avcc_hvcc(src_buf, rlen, fcodec, dst_buf, dcap, &nres)) {
+				assert(nres.ps_count <= IRIS_VT_ENC_PS_MAX);
+				assert(nres.ps_used <= IRIS_VT_ENC_PS_BUF_CAP);
+				assert(nres.payload_len <= dcap);
+				annex_ok++;
+			}
+		}
+
+		/* 3. Periodic full VTEncoder session lifecycle (250 cycles: H.264 8b + HEVC 8b/10b, CBR/VBR,
+		 *    live IRIS_IOC_SET_ENC_PARAM bitrate/GOP, mid-stream mismatch guard, mid-session drain EOS) */
+		if ((step % 200u) == 0u) {
+			memset(&g_mock, 0, sizeof(g_mock));
+			bool is_hevc = ((enc_sess % 3u) != 0u);
+			bool is_10bit = is_hevc && ((enc_sess % 3u) == 2u);
+			bool use_cbr = ((enc_sess & 1u) != 0u);
+			uint32_t di = enc_sess % 5u;
+			int32_t sw = sess_w[di], sh = sess_h[di];
+			CFTypeRef obj = NULL;
+			assert(iris_encoder_create_instance(is_hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+			    kCFAllocatorDefault, &obj) == noErr && obj != NULL);
+			assert(iris_vt_enc_start_session(obj, (VTEncoderSessionRef)0x1, (CMVideoDimensions){ sw, sh }, NULL) == noErr);
+
+			if (is_hevc) {
+				assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_ProfileLevel,
+				    CFSTR("HEVC_Main42210_AutoLevel")) == kVTPropertyNotSupportedErr);
+				assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_ProfileLevel,
+				    is_10bit ? CFSTR("HEVC_Main10_AutoLevel") : CFSTR("HEVC_Main_AutoLevel")) == noErr);
+			} else {
+				assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_ProfileLevel,
+				    CFSTR("HEVC_Main10_AutoLevel")) == kVTPropertyNotSupportedErr);
+			}
+
+			int32_t init_br = 4000000 + (int32_t)((rng >> 4) % 16000000u);
+			CFNumberRef cf_br = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &init_br);
+			assert(iris_vt_enc_set_property(obj,
+			    use_cbr ? CFSTR("ConstantBitRate") : kVTCompressionPropertyKey_AverageBitRate, cf_br) == noErr);
+			CFRelease(cf_br);
+
+			/* Undersized dims rejected before HW open; undersized stride rejected before any encode ioctl */
+			OSType good_pf = is_10bit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+			                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+			size_t good_stride = (size_t)sw * (is_10bit ? 2u : 1u);
+			CMTime pts = { 0, 60, 1, 0 }, dur = { 1, 60, 1, 0 };
+			VTEncodeInfoFlags fl = 0u;
+			struct mock_cf_pixelbuf *small_pb = make_pb(good_pf, (uint32_t)(sw - 16), (uint32_t)sh,
+			    good_stride, dummy_y, dummy_uv);
+			assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)(uintptr_t)(step + 1u), small_pb, &pts, &dur, NULL, &fl) == paramErr);
+			assert(g_mock.open_calls == 0u && g_mock.encode_calls == 0u);
+			CFRelease(small_pb);
+
+			struct mock_cf_pixelbuf *bad_pb = make_pb(good_pf, (uint32_t)sw, (uint32_t)sh,
+			    good_stride - 2u, dummy_y, dummy_uv);
+			assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)(uintptr_t)(step + 1u), bad_pb, &pts, &dur, NULL, &fl) == paramErr);
+			assert(g_mock.open_calls == 1u && g_mock.encode_calls == 0u);
+			CFRelease(bad_pb);
+
+			struct mock_cf_pixelbuf *pb = make_pb(good_pf, (uint32_t)sw, (uint32_t)sh, good_stride, dummy_y, dummy_uv);
+			if (is_10bit && (enc_sess & 2u)) {
+				CFDictionarySetValue(pb->attachments, CFSTR("CVImageBufferColorPrimaries"), CFSTR("ITU_R_2020"));
+				CFDictionarySetValue(pb->attachments, CFSTR("CVImageBufferYCbCrMatrix"), CFSTR("ITU_R_2020"));
+				CFDictionarySetValue(pb->attachments, CFSTR("CVImageBufferTransferFunction"), CFSTR("SMPTE_ST_2084_PQ"));
+			}
+
+			/* Encode 2 frames, then live runtime bitrate + GOP update via IRIS_IOC_SET_ENC_PARAM */
+			assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)(uintptr_t)(step + 2u), pb, &pts, &dur, NULL, &fl) == noErr);
+			pts.value = 1;
+			assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)(uintptr_t)(step + 3u), pb, &pts, &dur, NULL, &fl) == noErr);
+			uint32_t expect_opens = (is_10bit && (enc_sess & 2u)) ? 2u : 1u;
+			assert(g_mock.open_calls == expect_opens);
+			if (is_10bit && (enc_sess & 2u)) {
+				assert(((g_mock.last_open.color_full_range & IRIS_COLOR_SPACE_MASK) >>
+				    IRIS_COLOR_SPACE_SHIFT) == IRIS_COLOR_SPACE_BT2020_PQ);
+				assert((g_mock.last_open.color_full_range & IRIS_COLOR_FLAG_10BIT_P010) != 0u);
+			}
+			assert(g_mock.last_open.rc_mode == (use_cbr ? IRIS_RC_MODE_CBR : IRIS_RC_MODE_VBR));
+
+			int32_t new_br = 2000000 + (int32_t)((rng >> 8) % 24000000u);
+			if (new_br == init_br) new_br += 100000;
+			int32_t new_gop = 15 + (int32_t)((rng >> 12) % 105u);
+			if (new_gop == 30) new_gop = 45;
+			CFNumberRef cf_nbr = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &new_br);
+			CFNumberRef cf_ngop = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &new_gop);
+			assert(iris_vt_enc_set_property(obj,
+			    use_cbr ? CFSTR("ConstantBitRate") : kVTCompressionPropertyKey_AverageBitRate, cf_nbr) == noErr);
+			assert(iris_vt_enc_set_property(obj, kVTCompressionPropertyKey_MaxKeyFrameInterval, cf_ngop) == noErr);
+			assert(g_mock.rt_param_calls == 2u && g_mock.last_rt_param.gop_frames == (uint32_t)new_gop);
+			CFRelease(cf_nbr);
+			CFRelease(cf_ngop);
+			rt_updates += 2u;
+
+			/* Mid-stream 8b <-> 10b mismatch guard */
+			OSType wrong_pf = is_10bit ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+			                           : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+			struct mock_cf_pixelbuf *mis_pb = make_pb(wrong_pf, (uint32_t)sw, (uint32_t)sh,
+			    (size_t)sw * (is_10bit ? 1u : 2u), dummy_y, dummy_uv);
+			pts.value = 2;
+			assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)(uintptr_t)(step + 4u), mis_pb, &pts, &dur, NULL, &fl) == paramErr);
+			assert((fl & kVTEncodeInfo_FrameDropped) != 0u);
+			CFRelease(mis_pb);
+
+			/* Mid-session complete_frames (must drain to EOS) + post-drain continuation with ForceKeyFrame */
+			assert(iris_vt_enc_complete_frames(obj, NULL) == noErr);
+			assert(!g_mock.draining && g_mock.emitted_count == 2u);
+			CFMutableDictionaryRef fkf = CFDictionaryCreateMutable(kCFAllocatorDefault, 2, NULL, NULL);
+			CFDictionarySetValue(fkf, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+			pts.value = 3;
+			assert(iris_vt_enc_encode_frame(obj, (VTEncodeFrameRef)(uintptr_t)(step + 5u), pb, &pts, &dur, fkf, &fl) == noErr);
+			assert(iris_vt_enc_complete_frames(obj, NULL) == noErr);
+			assert(!g_mock.draining && g_mock.emitted_count == 3u && g_mock.emitted_kf >= 2u);
+			CFRelease(fkf);
+			CFRelease(pb);
+			if (g_mock.last_fmt) { CFRelease(g_mock.last_fmt); g_mock.last_fmt = NULL; }
+			destroy_encoder(obj);
+			assert(g_cf_alloc_live == 0);
+			enc_sess++;
+			enc_frames += 3u;
+		}
+	}
+	assert(dims_ok >= 5000u && annex_ok >= 23000u && enc_sess == 250u && rt_updates == 500u);
+	assert(g_cf_alloc_live == 0);
+	printf("  [PASS] Wave-10 50,000-step Iris VEnc fuzz "
+	    "(dims_ok=%u, annexb_ok=%u, enc_sess=%u, frames=%u, rt_param=%u, cf_leaks=0)\n",
+	    dims_ok, annex_ok, enc_sess, enc_frames, rt_updates);
+}
+
 int
 main(void)
 {
 	test_gap_a_union_getdirentries();
 	test_gap_b_encoder_lifecycle();
+	test_wave10_encoder_fuzz_50k();
 	printf("ALL GAP (a)+(b) HOST TESTS PASSED!\n");
 	return 0;
 }
@@ -1244,7 +1454,8 @@ def main() -> int:
             out = td_p / f"test_iris_venc_{idx}"
             cmd = [
                 cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
                 f"-I{td_p}", f"-I{inc_sys}", f"-I{repo}",
                 str(src), "-lpthread", "-lm", "-o", str(out),
             ]
@@ -1263,6 +1474,41 @@ def main() -> int:
             print(f"  [PASS] Compiler {pathlib.Path(cc).name} ASan+UBSan+LSan:")
             for line in res.stdout.strip().splitlines():
                 print(f"    {line}")
+
+        # 3. Wave-10: verify_bt_audio_iris_live.py --export-bundle / --verify-bundle (7-pt + 1-byte tamper) & --com7-retries
+        verifier = repo / "scripts/kernel/verify_bt_audio_iris_live.py"
+        assert verifier.is_file()
+        bdir = td_p / "w10_signed_bundle"
+        r_exp = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "diff-all", "--json", "--export-bundle", str(bdir)],
+            capture_output=True, text=True, check=True,
+        )
+        assert '"nx789j.btaudio_iris.diff.v1"' in r_exp.stdout
+        r_ver = subprocess.run(
+            [sys.executable, str(verifier), "--verify-bundle", str(bdir), "--require-pass", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert '"checks_passed": 7' in r_ver.stdout and '"verdict": "PASS"' in r_ver.stdout
+        rep_html = bdir / "report.html"
+        orig_h = rep_html.read_bytes()
+        rep_html.write_bytes(orig_h + b"X")
+        r_tamper = subprocess.run(
+            [sys.executable, str(verifier), "--verify-bundle", str(bdir), "--require-pass", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        rep_html.write_bytes(orig_h)
+        assert r_tamper.returncode == 1 and "sha256sums_and_manifest_verified" in r_tamper.stdout
+        r_bad_retry = subprocess.run(
+            [sys.executable, str(verifier), "--com7", "COM7", "--com7-retries", "4", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert r_bad_retry.returncode == 2
+        r_ball = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "bundle-all", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert '"nx789j.btaudio_iris.bundle_verify.v1"' in r_ball.stdout and '"checks_passed": 34' in r_ball.stdout
+        print("  [PASS] Wave-10 signed bundle (--export-bundle + 7/7 --verify-bundle + bundle-all 34/0 [6/6 tamper CAUGHT] + --com7-retries guard)")
 
     return 0
 
