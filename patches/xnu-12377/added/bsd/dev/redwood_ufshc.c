@@ -56,6 +56,7 @@
 #include <stdarg.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/hakios_rpmh.h>
@@ -931,6 +932,7 @@ extern bool ufshc_v24_needs_busy_wake(void) __attribute__((weak));
 extern void ufshc_v24_on_busy_locked(void) __attribute__((weak));
 extern void ufshc_v24_on_idle_locked(void) __attribute__((weak));
 extern bool ufshc_v24_hold_pending(void) __attribute__((weak));
+extern bool ufshc_v24_quiesce_can_cancel_call(void) __attribute__((weak));
 extern void ufshc_v24_on_quiesce(void) __attribute__((weak));
 
 static uint32_t
@@ -1131,8 +1133,9 @@ ufshc_power_io_end(void)
 void
 ufshc_power_quiesce(void)
 {
-	ufs_power_quiesced = true;
-	if (ufs_idle_call != NULL) {
+	__atomic_store_n(&ufs_power_quiesced, true, __ATOMIC_RELEASE);
+	if (ufs_idle_call != NULL &&
+	    (ufshc_v24_quiesce_can_cancel_call == NULL || ufshc_v24_quiesce_can_cancel_call())) {
 		(void)thread_call_cancel(ufs_idle_call);
 	}
 	if (ufshc_v24_on_quiesce != NULL) {
@@ -1371,6 +1374,22 @@ ufs_v24_can_program_ah8_w22(bool ah8_ready, bool hold_pending, bool panel_dark, 
 }
 /* ---- End pure v58-w22 UFS adaptive dark downscale hold & AH8 race-guard helpers ---- */
 
+/* ---- Pure v58-w23b UFS quiesce atomic-context safety helpers ---- */
+static inline bool
+ufs_v24_quiesce_is_atomic(int preempt_lvl, bool irqs_en)
+{
+	return (preempt_lvl != 0) || !irqs_en;
+}
+
+static inline bool
+ufs_v24_quiesce_can_cancel_call(int preempt_lvl, bool irqs_en)
+{
+	return !ufs_v24_quiesce_is_atomic(preempt_lvl, irqs_en);
+}
+/* ---- End pure v58-w23b UFS quiesce atomic-context safety helpers ---- */
+
+extern int get_preemption_level(void);
+
 extern const char *hakios_soc_device(void) __attribute__((weak));
 
 static bool
@@ -1561,16 +1580,29 @@ ufs_v24_apply_upscale_locked(bool force_full)
 }
 
 static void
+ufshc_v24_drain_doorbells_nolock(void)
+{
+	if (ufs_v24_hc == 0) {
+		return;
+	}
+	uint64_t t0 = mach_absolute_time();
+	while ((ufs_v24_hc_rd(UFSHC_UTRLDBR) != 0u || ufs_v24_hc_rd(UFSHC_UTMRLDBR) != 0u) &&
+	    hc_us_since(t0) < 50000ULL) {
+		__builtin_arm_yield();
+	}
+}
+
+static void
 ufshc_v24_restore_ah8_nolock(void)
 {
-	if (ufs_v24_hc == 0 || !ufs_v24_ah8_active) {
+	if (ufs_v24_hc == 0 || !__atomic_load_n(&ufs_v24_ah8_active, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	if (ufs_v24_hc_rd(UFSHC_UTRLDBR) == 0u && ufs_v24_hc_rd(UFSHC_UTMRLDBR) == 0u) {
 		ufs_v24_hc_wr(UFSHC_AHIT, ufs_v24_boot_ahit);
 		ufs_v24_hc_wr(UFSHC_UFS_AH8_CFG, ufs_v24_boot_ah8_cfg);
 		ufs_v24_cur_ahit = ufs_v24_boot_ahit;
-		ufs_v24_ah8_active = false;
+		__atomic_store_n(&ufs_v24_ah8_active, false, __ATOMIC_RELEASE);
 	}
 }
 
@@ -1678,7 +1710,8 @@ ufshc_v24_on_io_error(uint64_t status)
 {
 	bool latched = false;
 
-	if (!ufs_power_enabled || ufs_power_quiesced) {
+	if (!ufs_power_enabled || __atomic_load_n(&ufs_power_quiesced, __ATOMIC_ACQUIRE) ||
+	    ufs_v24_quiesce_is_atomic(get_preemption_level(), ml_get_interrupts_enabled())) {
 		return false;
 	}
 	lck_mtx_lock(&ufs_power_lock);
@@ -1806,15 +1839,24 @@ ufshc_v24_on_idle_locked(void)
 void
 ufshc_v24_on_quiesce(void)
 {
+	bool atomic_ctx = ufs_v24_quiesce_is_atomic(get_preemption_level(), ml_get_interrupts_enabled());
+
+	__atomic_store_n(&ufs_power_quiesced, true, __ATOMIC_RELEASE);
+	if (atomic_ctx) {
+		/*
+		 * Non-preemptible or IRQ-disabled quiesce (e.g. _gic_irq_handler -> _psci_smp_stop_here
+		 * -> _loader_return -> _redwood_ufs_close): NEVER acquire ufs_power_lock or RPMh mutexes,
+		 * NEVER call sleep_us / printf / hc_say, and NEVER raise RCG clocks without first raising
+		 * CX/MX voltage (leave valid SVS+201.5MHz or NOM+403MHz intact).
+		 */
+		__atomic_store_n(&ufs_v24_hold_pending, false, __ATOMIC_RELEASE);
+		ufshc_v24_drain_doorbells_nolock();
+		ufshc_v24_restore_ah8_nolock();
+		return;
+	}
 	lck_mtx_lock(&ufs_power_lock);
 	ufs_v24_hold_pending = false;
-	if (ufs_v24_hc != 0) {
-		uint64_t t0 = mach_absolute_time();
-		while ((ufs_v24_hc_rd(UFSHC_UTRLDBR) != 0u || ufs_v24_hc_rd(UFSHC_UTMRLDBR) != 0u) &&
-		    hc_us_since(t0) < 50000ULL) {
-			__builtin_arm_yield();
-		}
-	}
+	ufshc_v24_drain_doorbells_nolock();
 	ufs_v24_apply_upscale_locked(true);
 	ufshc_v24_restore_ah8_nolock();
 	lck_mtx_unlock(&ufs_power_lock);
@@ -1835,6 +1877,12 @@ ufshc_v24_sysctl_append(char *buf, size_t cap)
 	    ufs_v24_ah8_active ? 1u : 0u, cur_ahit, cur_cfg, ufs_v24_hwcg_mask,
 	    ufs_v24_dark_hold_ms, (unsigned long long)ufs_v24_hold_defer,
 	    ufs_v24_eff_hold_ms, (unsigned long long)ufs_v24_thrash_ext);
+}
+
+bool
+ufshc_v24_quiesce_can_cancel_call(void)
+{
+	return ufs_v24_quiesce_can_cancel_call(get_preemption_level(), ml_get_interrupts_enabled());
 }
 
 static int
@@ -2683,7 +2731,8 @@ redwood_ufs_quiesce(void)
 {
 	struct hc_put_back_result r;
 
-	ufs_power_quiesced = true;
+	__atomic_store_n(&ufs_power_quiesced, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&ufs_v24_hold_pending, false, __ATOMIC_RELEASE);
 	ufshc_v24_restore_ah8_nolock();
 	if (hc_kept_count != 0) {
 		hc_say_late("ufs: native: what happened in this run, again:\n");

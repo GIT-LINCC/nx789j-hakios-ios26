@@ -123,6 +123,7 @@ CORE_TIER_SUITES = FAST_TIER_SUITES | frozenset({
     "test_cam_spectra_exec_host.py",
     "test_cam_m2_dynamic_cdm_host.py",
     "test_cam_m3_m4_fusion_host.py",
+    "test_cam_m3_udc_dehaze_rpc_host.py",
     "test_cam_v58_r31a_pxfer_host.py",
     "test_cam_v58_video_hdr_eis_host.py",
     "test_cam_v58_portrait_host.py",
@@ -164,6 +165,7 @@ CORE_TIER_SUITES = FAST_TIER_SUITES | frozenset({
     "test_cam_exp_shadow_host.py",
     "test_cam_v56_m3_client_host.py",
     "test_fairplay_fpdec_host.py",
+    "test_fpdec_hardening_host.py",
     "test_fp_f2_host.py",
     "test_sensors_compass_arkit_host.py",
     "test_sensors_host.py",
@@ -207,7 +209,7 @@ def classify_subsystem(rel_path: str) -> str:
         return "bt"
     if any(k in name for k in ("usb", "nfc_", "battmgr", "battery_telemetry", "haptic", "bl_haptic")):
         return "usb"
-    if any(k in name for k in ("store26", "ne26", "fp_persona", "fairplay_", "jb_t114", "poster_", "settings_", "cjk_")):
+    if any(k in name for k in ("store26", "ne26", "fp_persona", "fairplay_", "fpdec_", "jb_t114", "poster_", "settings_", "cjk_")):
         return "store"
     if any(k in name for k in ("sysopt", "fb_", "wifi_", "wcn7860", "fan_", "ufs_", "hfs_", "xpc_sink", "hotd_", "shutdown", "bright_power", "power_ufs", "rpmh_", "touch_", "hid_", "pack_trial", "periph_", "system_full", "t109_", "p0_t123", "p1_t124", "b1_anim", "swift_clock")):
         return "sysopt"
