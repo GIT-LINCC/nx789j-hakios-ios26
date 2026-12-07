@@ -343,9 +343,65 @@ supported(const struct prop *p, size_t n)
 
 		put(one, "PropertyType", CFStringCreateWithCString(NULL, p[i].type, kCFStringEncodingUTF8));
 		put(one, "ReadWriteStatus", CFStringCreateWithCString(NULL, p[i].access, kCFStringEncodingUTF8));
-		put(all, p[i].name, one);
+		CFDictionaryRef one_imm = CFDictionaryCreateCopy(NULL, one);
+		CFRelease(one);
+		put(all, p[i].name, one_imm);
 	}
-	return all;
+	CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, all);
+	CFRelease(all);
+	return imm;
+}
+
+static CFDictionaryRef
+device_supported_cached(void)
+{
+	static CFDictionaryRef cached;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		cached = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
+	});
+	return (CFDictionaryRef)CFRetain(cached);
+}
+
+static CFDictionaryRef
+stream_supported_cached(bool has_profile, bool torch_capable)
+{
+	static CFDictionaryRef cached_torch_only;
+	static CFDictionaryRef cached_stream_no_torch;
+	static CFDictionaryRef cached_stream_with_torch;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		cached_torch_only = supported(torch_props, sizeof(torch_props) / sizeof(torch_props[0]));
+		cached_stream_no_torch = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
+		CFMutableDictionaryRef sup = CFDictionaryCreateMutableCopy(NULL, 0, cached_stream_no_torch);
+		CFMutableDictionaryRef tprop = (CFMutableDictionaryRef)new_dict();
+
+		put(tprop, "PropertyType", CFRetain(CFSTR("Number")));
+		put(tprop, "ReadWriteStatus", CFRetain(CFSTR("ReadWrite")));
+		CFDictionaryRef tprop_imm = CFDictionaryCreateCopy(NULL, tprop);
+		CFRelease(tprop);
+		put(sup, "TorchLevel", tprop_imm);
+		cached_stream_with_torch = CFDictionaryCreateCopy(NULL, sup);
+		CFRelease(sup);
+	});
+	if (!has_profile) {
+		return (CFDictionaryRef)CFRetain(cached_torch_only);
+	}
+	return (CFDictionaryRef)CFRetain(torch_capable ? cached_stream_with_torch : cached_stream_no_torch);
+}
+
+static CFArrayRef
+empty_formats_cached(void)
+{
+	static CFArrayRef cached;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		cached = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	});
+	return (CFArrayRef)CFRetain(cached);
 }
 
 /* ---- V53 (iPhone18,1) stream formats --------------------------------------------------------------- */
@@ -512,8 +568,21 @@ static bool
 camera_hdr10_enabled(void)
 {
 	const char *v = getenv("REDWOOD_HDR10_VIDEO");
-	return (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ||
-	       access("/private/var/tmp/redwood_hdr10_video", F_OK) == 0;
+	if (v != NULL && v[0] != '\0') {
+		return strcmp(v, "0") != 0;
+	}
+	/* Cache file-flag access() for 500 ms so 60-240 fps hot paths do zero per-frame VFS syscalls. */
+	static uint64_t g_hdr10_checked_ns;
+	static int g_hdr10_cached_val;
+	uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t last_ns = __atomic_load_n(&g_hdr10_checked_ns, __ATOMIC_ACQUIRE);
+	if (last_ns != 0ULL && now_ns >= last_ns && (now_ns - last_ns) < 500000000ULL) {
+		return __atomic_load_n(&g_hdr10_cached_val, __ATOMIC_RELAXED) != 0;
+	}
+	int val = (access("/private/var/tmp/redwood_hdr10_video", F_OK) == 0) ? 1 : 0;
+	__atomic_store_n(&g_hdr10_cached_val, val, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_hdr10_checked_ns, now_ns != 0ULL ? now_ns : 1ULL, __ATOMIC_RELEASE);
+	return val != 0;
 }
 
 #define MAX_ZOOM                16
@@ -576,6 +645,7 @@ struct stream {
 	int             video_stab_mode;   /* 0=Off, 1=Standard, 2=Cinematic, 3=CinematicExt, 4=ActionMode */
 	float           zoom;
 	uint32_t        zoom_bits;        /* atomic IEEE-754 float bits for lock-free 60-120Hz zoom slider */
+	uint32_t        zoom_anchor_bits; /* atomic cumulative micro-step anchor for 120Hz smooth drags */
 	uint64_t        zoom_update_mach; /* atomic mach_absolute_time() of latest ZoomFactor change */
 	uint64_t        zoom_log_mach;    /* rate-limit zoom say() to <= 2 Hz during rapid slider drags */
 	float           zoom_logged;
@@ -595,12 +665,15 @@ struct stream {
 	float           af_window[4];
 	struct output   out[OUTPUTS];
 	pthread_mutex_t lock;
+	pthread_cond_t  worker_done_cond;
 	pthread_t       worker;
 	dispatch_queue_t still_queue;
 	dispatch_queue_t still_deliver_queue;
 	struct still_slot still_pool[STILL_POOL_SLOTS];
 	volatile int    state;
 	bool            worker_started;
+	bool            worker_joining;
+	bool            torch_capable;
 	int             torch;
 	float           torch_level;
 	int             flash_mode;     /* 0 ForceFlashOff, 1 ForceFlashOn, 2 Auto */
@@ -616,6 +689,7 @@ struct stream {
 	uint32_t        last_af_pos;
 	bool            last_af_settled;
 	uint64_t        frames, stills_given;
+	uint64_t        idle_teardowns, active_stops;
 	/* Phase M3: ZSL 8-frame ring, hybrid gyro tracker, seamless zoom & gyro Panorama */
 	struct cam_gyro_tracker gyro_tracker;
 	struct cam_zsl_ring     zsl_ring;
@@ -653,6 +727,10 @@ output_index(CFStringRef name)
 static CFDictionaryRef stream_module_info(const struct stream *s);
 static CFDictionaryRef stream_raw_pool_requirements(const struct stream *s);
 static CFDictionaryRef stream_gdc_rects(const struct stream *s);
+static int stream_ensure_torch_fd(struct stream *s);
+static bool cam_zoom_prop_step(double raw_zoom, float max_zoom, float *clamped_out, float *anchor_io);
+static bool cam_sanitize_fps_prop(double raw_fps, double *clamped_out);
+static uint64_t cam_ticks_to_ns_safe(uint64_t ticks, uint32_t numer, uint32_t denom);
 
 static OSStatus
 stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
@@ -688,11 +766,20 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 	} else if (key_is(key, "PixelSize")) {
 		value = number_f(s->camera->pixel_size);
 	} else if (key_is(key, "FormatIndex")) {
-		value = number_i(s->format_index);
+		pthread_mutex_lock(&s->lock);
+		int fi = s->format_index;
+		pthread_mutex_unlock(&s->lock);
+		value = number_i(fi);
 	} else if (key_is(key, "MinimumFrameRate")) {
-		value = number_f(s->min_fps);
+		pthread_mutex_lock(&s->lock);
+		double mn = s->min_fps;
+		pthread_mutex_unlock(&s->lock);
+		value = number_f(mn);
 	} else if (key_is(key, "MaximumFrameRate")) {
-		value = number_f(s->max_fps);
+		pthread_mutex_lock(&s->lock);
+		double mx = s->max_fps;
+		pthread_mutex_unlock(&s->lock);
+		value = number_f(mx);
 	} else if (key_is(key, "MaximumAllowedFrameRate")) {
 		pthread_mutex_lock(&s->lock);
 		double maf = s->max_allowed_fps > 0.0 ? s->max_allowed_fps : s->max_fps;
@@ -707,8 +794,9 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel")) {
 		uint32_t level = 0;
+		int tfd = stream_ensure_torch_fd(s);
 
-		if (s->torch < 0 || read(s->torch, &level, sizeof(level)) != (ssize_t)sizeof(level)) {
+		if (tfd < 0 || read(tfd, &level, sizeof(level)) != (ssize_t)sizeof(level)) {
 			return ERR_NOT_AVAILABLE;
 		}
 		value = number_f(level / 1000.0);
@@ -813,20 +901,23 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		memcpy(&zf, &zb, sizeof(zf));
 		if (!isfinite(zf) || zf < 1.0f) {
 			zf = 1.0f;
+		} else if (zf > (float)MAX_ZOOM) {
+			zf = (float)MAX_ZOOM;
 		}
 		value = number_f(zf);
 	} else if (key_is(key, "SupportedColorSpaces")) {
-		if (camera_hdr10_enabled()) {
+		static CFArrayRef cs_hdr_cached;
+		static CFArrayRef cs_sdr_cached;
+		static dispatch_once_t cs_once;
+		dispatch_once(&cs_once, ^{
 			CFNumberRef cs_arr[3] = { number_i(0), number_i(1), number_i(2) };
-			value = CFArrayCreate(NULL, (const void **)cs_arr, 3, &kCFTypeArrayCallBacks);
+			cs_hdr_cached = CFArrayCreate(NULL, (const void **)cs_arr, 3, &kCFTypeArrayCallBacks);
+			cs_sdr_cached = CFArrayCreate(NULL, (const void **)&cs_arr[0], 1, &kCFTypeArrayCallBacks);
 			CFRelease(cs_arr[0]);
 			CFRelease(cs_arr[1]);
 			CFRelease(cs_arr[2]);
-		} else {
-			CFNumberRef srgb = number_i(0);
-			value = CFArrayCreate(NULL, (const void **)&srgb, 1, &kCFTypeArrayCallBacks);
-			CFRelease(srgb);
-		}
+		});
+		value = CFRetain(camera_hdr10_enabled() ? cs_hdr_cached : cs_sdr_cached);
 	} else if (key_is(key, "DeviceOrientation")) {
 		pthread_mutex_lock(&s->lock);
 		value = number_i(s->device_orientation);
@@ -944,14 +1035,20 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	if (key_is(key, "FormatIndex")) {
 		int64_t i = 0;
 
-		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-			CFNumberGetValue(value, kCFNumberSInt64Type, &i);
+		if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue(value, kCFNumberSInt64Type, &i)) {
+			return ERR_PARAM;
 		}
 		if (i < 0 || i >= CFArrayGetCount(s->formats)) {
 			return ERR_PARAM;
 		}
+		pthread_mutex_lock(&s->lock);
+		int prev = s->format_index;
 		s->format_index = (int)i;
-		say("stream: format %lld", (long long)i);
+		pthread_mutex_unlock(&s->lock);
+		if (prev != (int)i) {
+			say("stream: format %lld", (long long)i);
+		}
 		return 0;
 	}
 	if (key_is(key, "ZoomFactor")) {
@@ -960,46 +1057,60 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
 		}
-		if (!isfinite(zoom)) {
-			zoom = 1.0;
-		}
-		zoom = zoom < 1.0 ? 1.0 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
-		float zf = (float)zoom;
-		uint32_t prev_bits = __atomic_load_n(&s->zoom_bits, __ATOMIC_RELAXED);
-		float prev_z = 1.0f;
-		memcpy(&prev_z, &prev_bits, sizeof(prev_z));
+		uint32_t anchor_bits = __atomic_load_n(&s->zoom_anchor_bits, __ATOMIC_RELAXED);
+		float anchor_z = 1.0f;
+		memcpy(&anchor_z, &anchor_bits, sizeof(anchor_z));
+		float zf = 1.0f;
+		bool moved = cam_zoom_prop_step(zoom, (float)MAX_ZOOM, &zf, &anchor_z);
 		uint32_t zbits = 0u;
 		memcpy(&zbits, &zf, sizeof(zbits));
 		uint64_t now_m = mach_absolute_time();
 		__atomic_store_n(&s->zoom_bits, zbits, __ATOMIC_RELEASE);
-		if (fabsf(zf - prev_z) >= 0.005f) {
+		if (moved) {
+			uint32_t new_anchor_bits = 0u;
+			memcpy(&new_anchor_bits, &anchor_z, sizeof(new_anchor_bits));
+			__atomic_store_n(&s->zoom_anchor_bits, new_anchor_bits, __ATOMIC_RELAXED);
 			__atomic_store_n(&s->zoom_update_mach, now_m, __ATOMIC_RELEASE);
 		}
-		s->zoom = zf;
 		/* Rate-limit zoom log I/O during rapid Magnifier/Camera slider drags (>= 500 ms or return to 1x)
 		 * so zoomQueue never stalls on file writes or say() mutexes. */
 		static mach_timebase_info_data_t ztb;
-		if (ztb.denom == 0) {
+		static dispatch_once_t ztb_once;
+		dispatch_once(&ztb_once, ^{
 			mach_timebase_info(&ztb);
-		}
-		uint64_t dt_ns = (s->zoom_log_mach != 0 && now_m >= s->zoom_log_mach)
-		    ? ((now_m - s->zoom_log_mach) * ztb.numer / ztb.denom) : 1000000000ULL;
+			if (ztb.denom == 0u) {
+				ztb.numer = 1u;
+				ztb.denom = 1u;
+			}
+		});
+		bool should_log = false;
+		pthread_mutex_lock(&s->lock);
+		s->zoom = zf;
+		uint64_t dt_ns = (s->zoom_log_mach != 0ULL && now_m >= s->zoom_log_mach)
+		    ? cam_ticks_to_ns_safe(now_m - s->zoom_log_mach, ztb.numer, ztb.denom)
+		    : 1000000000ULL;
 		bool back_to_one = (zf <= 1.001f) && (s->zoom_logged > 1.001f);
 		if (back_to_one || (fabsf(zf - s->zoom_logged) >= 0.25f && dt_ns >= 500000000ULL)) {
 			s->zoom_log_mach = now_m;
 			s->zoom_logged = zf;
-			say("stream: zoom %.2fx", zoom);
+			should_log = true;
+		}
+		pthread_mutex_unlock(&s->lock);
+		if (should_log) {
+			say("stream: zoom %.2fx", (double)zf);
 		}
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate") ||
 	    key_is(key, "MaximumAllowedFrameRate")) {
-		double fps = 0;
+		double raw_fps = 0.0, fps = 0.0;
 		bool is_min = key_is(key, "MinimumFrameRate");
 		bool is_allowed = key_is(key, "MaximumAllowedFrameRate");
 
-		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
+		if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
+		    !CFNumberGetValue(value, kCFNumberDoubleType, &raw_fps) ||
+		    !cam_sanitize_fps_prop(raw_fps, &fps)) {
+			return ERR_PARAM;
 		}
 		pthread_mutex_lock(&s->lock);
 		double prev = is_min ? s->min_fps : (is_allowed ? s->max_allowed_fps : s->max_fps);
@@ -1298,7 +1409,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		    rigging_switch_on("REDWOOD_CAPTURE_DNG", "/private/var/tmp/redwood_capture_dng");
 		s->still_zsl_wanted = zsl_req ||
 		    rigging_switch_on("REDWOOD_ZSL_RING", "/private/var/tmp/redwood_zsl_ring");
-		if (s->torch >= 0 && (redeye || fm == 1 || (fm == 2 && s->last_lux > 320.0f))) {
+		if ((s->torch >= 0 || s->torch_capable) && (redeye || fm == 1 || (fm == 2 && s->last_lux > 320.0f))) {
 			s->still_flash_wanted = true;
 			s->still_night_wanted = false;
 		} else {
@@ -1358,14 +1469,45 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 	return 0;
 }
 
+/* Lazy /dev/redwood-torch opener: avoids opening 2 fds on every background 5s probe cycle. */
+static int
+stream_ensure_torch_fd(struct stream *s)
+{
+	if (s == NULL) {
+		return -1;
+	}
+	pthread_mutex_lock(&s->lock);
+	int fd = s->torch;
+	bool cap = s->torch_capable;
+	pthread_mutex_unlock(&s->lock);
+	if (fd >= 0 || !cap) {
+		return fd;
+	}
+	int nfd = open("/dev/redwood-torch", O_RDWR | O_CLOEXEC);
+	if (nfd < 0) {
+		return -1;
+	}
+	pthread_mutex_lock(&s->lock);
+	if (s->torch >= 0) {
+		fd = s->torch;
+		pthread_mutex_unlock(&s->lock);
+		close(nfd);
+		return fd;
+	}
+	s->torch = nfd;
+	pthread_mutex_unlock(&s->lock);
+	return nfd;
+}
+
 /* TorchLevel uses 0..1; /dev/redwood-torch accepts uint32_t thousandths. */
 static OSStatus
 torch_set(struct stream *s, CFTypeRef value)
 {
 	double level = 0;
 	uint32_t thousandths;
+	int tfd = stream_ensure_torch_fd(s);
 
-	if (s->torch < 0) {
+	if (tfd < 0) {
 		return ERR_NOT_AVAILABLE;
 	}
 	if (value == NULL || CFGetTypeID(value) != CFNumberGetTypeID() ||
@@ -1374,7 +1516,7 @@ torch_set(struct stream *s, CFTypeRef value)
 	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5);
-	if (write(s->torch, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
+	if (write(tfd, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
 		say("the flashlight write failed at %u of 1000", thousandths);
 		return ERR_NOT_AVAILABLE;
 	}
@@ -1451,7 +1593,8 @@ static OSStatus
 device_request_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef options)
 {
 	(void)o;
-	if (requests++ < 3) {
+	unsigned r = __atomic_fetch_add(&requests, 1u, __ATOMIC_RELAXED);
+	if (r < 3u) {
 		say("device: streams asked for (%ld)%s", streams ? (long)CFArrayGetCount(streams) : 0L, options ? ", with options" : "");
 		if (options != NULL) {
 			say_once("device: the request's options", CFSTR("RequestStreams"), options);
@@ -1465,10 +1608,11 @@ device_relinquish_streams(CMBaseObjectRef o, CFArrayRef streams, CFDictionaryRef
 {
 	(void)o;
 	(void)options;
-	if (relinquishes++ < 3) {
+	unsigned r = __atomic_fetch_add(&relinquishes, 1u, __ATOMIC_RELAXED);
+	if (r < 3u) {
 		say("device: streams given back (%ld)", streams ? (long)CFArrayGetCount(streams) : 0L);
-	} else if (relinquishes % 1000 == 0) {
-		say("device: streams given back %u times", relinquishes);
+	} else if ((r + 1u) % 1000u == 0u) {
+		say("device: streams given back %u times", r + 1u);
 	}
 	if (streams != NULL) {
 		CFIndex n = CFArrayGetCount(streams);
@@ -1523,13 +1667,79 @@ static const struct base_class device_base = {
 static const struct device_class device_derived = { 3, NULL, device_request_streams, device_relinquish_streams, NULL };
 static const struct device_vtable device_vtable = { NULL, &device_base, &device_derived };
 
+static int
+camera_probe_on_fd(int fd, uint32_t sensor, struct redwood_camera_profile *profile)
+{
+	struct redwood_camera_info info;
+
+	memset(profile, 0, sizeof(*profile));
+	if (sensor > 3u) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	if (fd < 0) {
+		return camera_native_probe(sensor, profile);
+	}
+	if (camera_native_select_sensor(fd, sensor) != 0) {
+		return -1;
+	}
+	memset(&info, 0, sizeof(info));
+	if (ioctl(fd, CAMIOC_G_INFO, &info) != 0) {
+		return -1;
+	}
+	if (!camera_native_fill_profile(sensor, &info, profile)) {
+		errno = ENOTSUP;
+		return -1;
+	}
+	return 0;
+}
+
+static void
+profile_to_probe_meta(const struct redwood_camera_profile *p, struct cam_probe_meta *m)
+{
+	memset(m, 0, sizeof(*m));
+	if (p == NULL || !p->valid) {
+		return;
+	}
+	m->valid      = p->valid;
+	m->sensor     = p->sensor;
+	m->width      = p->width;
+	m->height     = p->height;
+	m->stride     = p->stride;
+	m->bayer      = p->bayer;
+	m->black      = p->black;
+	m->fps_milli  = p->fps_milli;
+	m->info_flags = p->info_flags;
+	m->chip_id    = p->chip_id;
+}
+
+static void
+probe_meta_to_profile(const struct cam_probe_meta *m, struct redwood_camera_profile *p)
+{
+	memset(p, 0, sizeof(*p));
+	if (m == NULL || !m->valid) {
+		return;
+	}
+	p->valid      = m->valid;
+	p->sensor     = m->sensor;
+	p->width      = m->width;
+	p->height     = m->height;
+	p->stride     = m->stride;
+	p->bayer      = m->bayer;
+	p->black      = m->black;
+	p->fps_milli  = m->fps_milli;
+	p->info_flags = m->info_flags;
+	p->chip_id    = m->chip_id;
+}
+
 /* The vendor's device create function (as H16ISPCaptureDeviceCreate is called). */
 OSStatus redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out);
 
 OSStatus
 redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
-	static bool found, usable;
+	static dispatch_once_t find_once;
+	static bool usable;
 	CMBaseObjectRef device = NULL, stream[MAX_STREAMS] = { NULL };
 	CFIndex nstreams = 0;
 	struct device *d;
@@ -1538,39 +1748,107 @@ redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, 
 	if (out != NULL) {
 		*out = NULL;
 	}
-	if (!found) {
-		found = true;
+	dispatch_once(&find_once, ^{
 		usable = find_functions();
-	}
+	});
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	for (unsigned i = 0; i < sizeof(cameras) / sizeof(cameras[0]); i++) {
-		struct redwood_camera_profile profile;
+
+	const size_t ncam = sizeof(cameras) / sizeof(cameras[0]);
+	struct redwood_camera_profile profiles[MAX_STREAMS];
+	bool probed_ok[MAX_STREAMS];
+	bool need_cold[MAX_STREAMS];
+	bool any_miss = false;
+	bool any_cold = false;
+	bool torch_avail = false;
+
+	memset(profiles, 0, sizeof(profiles));
+	memset(probed_ok, 0, sizeof(probed_ok));
+	memset(need_cold, 0, sizeof(need_cold));
+
+	pthread_mutex_lock(&g_probe_cache_lock);
+	if (!g_probe_cache_inited) {
+		cam_probe_cache_init(&g_probe_cache);
+		g_probe_cache_inited = true;
+	}
+	torch_avail = g_probe_cache.torch_probed && g_probe_cache.torch_avail;
+	for (size_t i = 0; i < ncam && i < MAX_STREAMS; i++) {
+		struct cam_probe_meta meta;
+		if (cam_probe_cache_lookup(&g_probe_cache, cameras[i].sensor, &meta)) {
+			if (meta.valid) {
+				probe_meta_to_profile(&meta, &profiles[i]);
+				probed_ok[i] = true;
+			}
+		} else {
+			need_cold[i] = true;
+			any_miss = true;
+		}
+	}
+	pthread_mutex_unlock(&g_probe_cache_lock);
+
+	if (!torch_avail) {
+		torch_avail = (access("/dev/redwood-torch", R_OK | W_OK) == 0);
+		pthread_mutex_lock(&g_probe_cache_lock);
+		g_probe_cache.torch_probed = true;
+		g_probe_cache.torch_avail = torch_avail;
+		pthread_mutex_unlock(&g_probe_cache_lock);
+	}
+
+	/* Cold probe batches all uncached sensors onto a single /dev/redwood-camera fd (1 open vs 3).
+	 * Subsequent background 5s BWFigCaptureDeviceVendor wakeups do 0 kernel opens/ioctls. */
+	if (any_miss) {
+		int batch_fd = camera_native_open_fd();
+		for (size_t i = 0; i < ncam && i < MAX_STREAMS; i++) {
+			if (!need_cold[i]) {
+				continue;
+			}
+			int rc = (batch_fd >= 0) ? camera_probe_on_fd(batch_fd, cameras[i].sensor, &profiles[i]) : -1;
+			if (rc == 0) {
+				probed_ok[i] = true;
+				struct cam_probe_meta meta;
+				profile_to_probe_meta(&profiles[i], &meta);
+				pthread_mutex_lock(&g_probe_cache_lock);
+				(void)cam_probe_cache_store(&g_probe_cache, cameras[i].sensor, &meta);
+				pthread_mutex_unlock(&g_probe_cache_lock);
+				any_cold = true;
+			} else if (batch_fd >= 0) {
+				/* Device opened cleanly but sensor not present: cache negative probe. */
+				pthread_mutex_lock(&g_probe_cache_lock);
+				(void)cam_probe_cache_store(&g_probe_cache, cameras[i].sensor, NULL);
+				pthread_mutex_unlock(&g_probe_cache_lock);
+				any_cold = true;
+			}
+		}
+		if (batch_fd >= 0) {
+			close(batch_fd);
+		}
+	}
+
+	for (size_t i = 0; i < ncam && i < MAX_STREAMS; i++) {
 		CFStringRef port = cameras[i].sensor == 1 ? port_back :
 		    (cameras[i].sensor == 3 ? port_back_sw : port_front);
 
 		if (port == NULL) {
 			continue;
 		}
-		/* Stock DTS: both Rear Wide (camera-flash1) and Rear Ultra-Wide (camera-flash3) bind PM8550 flash LED */
-		int torch_fd = (cameras[i].sensor == 1 || cameras[i].sensor == 3) ? open("/dev/redwood-torch", O_RDWR) : -1;
-		int probed = camera_native_probe(cameras[i].sensor, &profile);
-
-		if (probed < 0 && torch_fd < 0) {
+		/* Stock DTS: both Rear Wide (camera-flash1) and Rear Ultra-Wide (camera-flash3) bind PM8550 flash LED.
+		 * Wave 14: open /dev/redwood-torch lazily on first TorchLevel/flash use (0 fds held during idle probes). */
+		bool torch_cap = torch_avail && (cameras[i].sensor == 1u || cameras[i].sensor == 3u);
+		if (!probed_ok[i] && !torch_cap) {
 			continue;
 		}
-		if (probed == 0) {
+		if (probed_ok[i] && need_cold[i]) {
 			say("probe sensor %u (%s): %ux%u stride=%u bayer=%u fps=%.2f chip=%#04x flags=%#x torch=%d",
-			    cameras[i].sensor, cameras[i].name, profile.width, profile.height, profile.stride,
-			    profile.bayer, profile.fps_milli / 1000.0, profile.chip_id, profile.info_flags, torch_fd >= 0);
+			    cameras[i].sensor, cameras[i].name, profiles[i].width, profiles[i].height,
+			    profiles[i].stride, profiles[i].bayer, profiles[i].fps_milli / 1000.0,
+			    profiles[i].chip_id, profiles[i].info_flags, torch_cap ? 1 : 0);
 		}
 		/* FigFlashlight requests the back port without stream control on iOS 26. */
-		CMBaseObjectRef one = stream_create(allocator, &cameras[i], port, probed == 0 ? &profile : NULL, torch_fd);
+		CMBaseObjectRef one = stream_create(allocator, &cameras[i], port,
+		    probed_ok[i] ? &profiles[i] : NULL, torch_cap);
 		if (one != NULL) {
 			stream[nstreams++] = one;
-		} else if (torch_fd >= 0) {
-			close(torch_fd);
 		}
 	}
 	if (nstreams == 0) {
@@ -1587,12 +1865,29 @@ redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, 
 	memset(d, 0, sizeof(*d));
 	pthread_mutex_init(&d->lock, NULL);
 	d->streams = CFArrayCreate(NULL, (const void **)stream, nstreams, &kCFTypeArrayCallBacks);
+	pthread_mutex_lock(&g_all_streams_lock);
+	for (CFIndex i = 0; i < MAX_STREAMS; i++) {
+		all_streams[i] = (i < nstreams) ? stream[i] : NULL;
+	}
+	pthread_mutex_unlock(&g_all_streams_lock);
 	for (CFIndex i = 0; i < nstreams; i++) {
-		all_streams[i] = stream[i];
 		CFRelease(stream[i]);
 	}
-	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
+	d->supported = device_supported_cached();
 	*out = device;
-	say("the device made: %ld streams", (long)nstreams);
+
+	uint64_t suppressed = 0ULL, warm_hits = 0ULL;
+	uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	pthread_mutex_lock(&g_probe_cache_lock);
+	enum cam_create_log_action log_act = cam_probe_cache_record_create(&g_probe_cache,
+	    any_cold, now_ns, &suppressed);
+	warm_hits = g_probe_cache.warm_hits;
+	pthread_mutex_unlock(&g_probe_cache_lock);
+	if (log_act == CAM_CREATE_LOG_FULL) {
+		say("the device made: %ld streams", (long)nstreams);
+	} else if (log_act == CAM_CREATE_LOG_WARM_SUMMARY) {
+		say("the device reused cached metadata: %ld streams (warm=%llu, suppressed=%llu)",
+		    (long)nstreams, (unsigned long long)warm_hits, (unsigned long long)suppressed);
+	}
 	return 0;
 }

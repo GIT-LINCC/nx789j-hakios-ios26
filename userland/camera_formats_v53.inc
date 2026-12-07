@@ -129,26 +129,39 @@ static const struct ios26_stream_format_spec v53_back_sw_specs[] = {
 	{ 4224, 2640, 0, 0, 1, 4224, 2240,  60, 1, 2, 0, 0 }, /* Video-Crop-ProResRaw-60 */
 };
 
+static CFArrayRef
+v53_pixel_formats_cached(bool include_bgra)
+{
+	static CFArrayRef yuv_only;
+	static CFArrayRef with_bgra;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		CFNumberRef pf[6] = {
+			number_i(PF_420F), number_i(PF_420V),
+			number_i(PF_X420), number_i(PF_X422),
+			number_i(PF_XF20), number_i(PF_BGRA)
+		};
+		yuv_only = CFArrayCreate(NULL, (const void **)pf, 5, &kCFTypeArrayCallBacks);
+		with_bgra = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
+		for (int i = 0; i < 6; i++) {
+			CFRelease(pf[i]);
+		}
+	});
+	return CFRetain(include_bgra ? with_bgra : yuv_only);
+}
+
 static CFDictionaryRef
 output_info(int width, int height, double max_fps, bool include_bgra)
 {
 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
-	CFNumberRef pf[6] = {
-		number_i(PF_420F), number_i(PF_420V),
-		number_i(PF_X420), number_i(PF_X422),
-		number_i(PF_XF20), number_i(PF_BGRA)
-	};
 	/* Match real Apple H16ISP/V53: PrimaryScaler/SecondaryScaler/StillImage output native YUV
 	 * only (never BGRA). Advertising BGRA on PrimaryScaler caused Magnifier's 4032x3024 BGRA
 	 * VideoDataOutput to bypass BWPixelTransferNode, feeding BGRA into fsbp_Autofocus
 	 * (per-frame "unexpected pixel format" err=-12780) and falling back to scalar isp_render_bgra
 	 * (~16.7 fps). Only StillImageRaw keeps PF_BGRA for Sashimi/Sushi raw pool compatibility. */
-	CFIndex n_pf = include_bgra ? 6 : 5;
-	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, n_pf, &kCFTypeArrayCallBacks);
+	CFArrayRef pfs = v53_pixel_formats_cached(include_bgra);
 
-	for (int i = 0; i < 6; i++) {
-		CFRelease(pf[i]);
-	}
 	put(o, "SupportedPixelFormats", pfs);
 	put(o, "NativeWidth", number_i(width));
 	put(o, "NativeHeight", number_i(height));
@@ -163,7 +176,9 @@ output_info(int width, int height, double max_fps, bool include_bgra)
 	put(o, "SushiRawPixelFormat", number_i(PF_BGRA));
 	put(o, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
 	put(o, "GeometricDistortionCorrectionSupported", CFRetain(kCFBooleanTrue));
-	return o;
+	CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, o);
+	CFRelease(o);
+	return imm;
 }
 
 static void
@@ -176,7 +191,9 @@ populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, doub
 	put(outputs, "IntermediateTap", output_info((int)width, (int)height, fps, false));
 	put(outputs, "StillImage", output_info((int)width, (int)height, fps, false));
 	put(outputs, "StillImageRaw", output_info((int)width, (int)height, fps, true));
-	put(f, "SupportedOutputs", outputs);
+	CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, outputs);
+	CFRelease(outputs);
+	put(f, "SupportedOutputs", imm);
 }
 
 static CFDictionaryRef
@@ -217,7 +234,9 @@ native_format(uint32_t sensor_w, uint32_t sensor_h, double fps, uint32_t width, 
 	put(f, "FrontEndScalerOutputWidth", number_i((int)width));
 	put(f, "FrontEndScalerOutputHeight", number_i((int)height));
 	populate_outputs(f, width, height, fps);
-	return f;
+	CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, f);
+	CFRelease(f);
+	return imm;
 }
 
 static CFDictionaryRef
@@ -271,7 +290,9 @@ v53_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
 	put(f, "GeometricDistortionCorrectedNativeWidth", number_i((int)out_w));
 	put(f, "GeometricDistortionCorrectedNativeHeight", number_i((int)out_h));
 	populate_outputs(f, out_w, out_h, max_fps);
-	return f;
+	CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, f);
+	CFRelease(f);
+	return imm;
 }
 
 static CFArrayRef
@@ -304,4 +325,61 @@ build_v53_stream_formats(uint32_t sensor_role, uint32_t native_w, uint32_t nativ
 		CFRelease(list[i]);
 	}
 	return arr;
+}
+
+struct v53_formats_cache_slot {
+	bool       valid;
+	uint32_t   native_w;
+	uint32_t   native_h;
+	uint32_t   fps_milli;
+	int32_t    fov_centi;
+	CFArrayRef formats;
+};
+
+static pthread_mutex_t g_v53_formats_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct v53_formats_cache_slot g_v53_formats_cache[4];
+
+/*
+ * Wave 14: Immutable process-wide SupportedFormatsArray cache keyed by
+ * (sensor_role, native_w, native_h, fps_milli, fov). Eliminates ~2,500 CF allocations
+ * per background 5s BWFigCaptureDeviceVendor probe/teardown cycle.
+ */
+static CFArrayRef
+build_v53_stream_formats_cached(uint32_t sensor_role, uint32_t native_w, uint32_t native_h,
+    uint32_t fps_milli, double field_of_view)
+{
+	double fps = fps_milli > 0u ? (double)fps_milli / 1000.0 : 30.0;
+	int32_t fov_centi = (int32_t)(field_of_view * 100.0 + 0.5);
+
+	if (sensor_role >= 4u) {
+		return build_v53_stream_formats(sensor_role, native_w, native_h, fps, field_of_view);
+	}
+	pthread_mutex_lock(&g_v53_formats_cache_lock);
+	struct v53_formats_cache_slot *slot = &g_v53_formats_cache[sensor_role];
+	if (slot->valid && slot->formats != NULL &&
+	    slot->native_w == native_w && slot->native_h == native_h &&
+	    slot->fps_milli == fps_milli && slot->fov_centi == fov_centi) {
+		CFArrayRef hit = (CFArrayRef)CFRetain(slot->formats);
+		pthread_mutex_unlock(&g_v53_formats_cache_lock);
+		return hit;
+	}
+	pthread_mutex_unlock(&g_v53_formats_cache_lock);
+
+	CFArrayRef built = build_v53_stream_formats(sensor_role, native_w, native_h, fps, field_of_view);
+	if (built == NULL) {
+		return NULL;
+	}
+	pthread_mutex_lock(&g_v53_formats_cache_lock);
+	if (slot->formats != NULL) {
+		CFRelease(slot->formats);
+	}
+	slot->valid = true;
+	slot->native_w = native_w;
+	slot->native_h = native_h;
+	slot->fps_milli = fps_milli;
+	slot->fov_centi = fov_centi;
+	slot->formats = built;
+	CFArrayRef out = (CFArrayRef)CFRetain(built);
+	pthread_mutex_unlock(&g_v53_formats_cache_lock);
+	return out;
 }

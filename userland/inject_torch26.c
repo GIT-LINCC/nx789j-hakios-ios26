@@ -1518,14 +1518,112 @@ rw_isp_hw_chars_compute_isp_power(const struct rw_isp_hw_chars *c,
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #define STRIP_FN(p) ((uintptr_t)ptrauth_strip((void *)(p), ptrauth_key_function_pointer))
-#define REDWOOD_LOG_CAP_BYTES (256u * 1024u)
+
+/* REDWOOD_LOG_W14_CORE_BEGIN */
+/*
+ * Wave 14 Bounded Log Rotation & Rate-Limit State Machine (portable C11, zero heap allocations):
+ * Keeps /tmp/cameracaptured.log strictly <= cap_bytes (256 KiB) without ever going permanently
+ * blind after filling once:
+ *   - Seeds byte counter from initial fstat(fd).st_size on process start/restart.
+ *   - On overflow of a regular file with >= min_rotate_ns (60 s) elapsed since previous rotation,
+ *     signals RW_LOG_ROTATE_AND_WRITE (caller ftruncate(fd, 0) + lseek(fd, 0, SEEK_SET) + 1-line
+ *     rotation banner + current line).
+ *   - During burst cooldown (< 60 s) or on non-regular fds, throttles cleanly and tracks dropped
+ *     lines/bytes so the next rotation banner reports exact drop telemetry.
+ */
+#define REDWOOD_LOG_CAP_BYTES              (256u * 1024u)
+#define REDWOOD_LOG_ROTATE_MIN_INTERVAL_NS 60000000000ULL /* 60 s */
+
+enum rw_log_action {
+	RW_LOG_WRITE            = 0,
+	RW_LOG_ROTATE_AND_WRITE = 1,
+	RW_LOG_DROP_THROTTLED   = 2,
+};
+
+struct rw_log_budget {
+	size_t   cap_bytes;
+	uint64_t min_rotate_ns;
+	size_t   cur_bytes;
+	uint64_t last_rotate_ns;
+	uint64_t rotations;
+	uint64_t dropped_lines;
+	uint64_t dropped_bytes;
+	bool     is_regular_file;
+	bool     have_rotated;
+};
+
+static void
+rw_log_budget_init(struct rw_log_budget *b, size_t cap_bytes, uint64_t min_rotate_ns,
+    size_t initial_size, bool is_regular_file)
+{
+	if (b == NULL) {
+		return;
+	}
+	memset(b, 0, sizeof(*b));
+	b->cap_bytes = cap_bytes > 0u ? cap_bytes : REDWOOD_LOG_CAP_BYTES;
+	b->min_rotate_ns = min_rotate_ns;
+	b->cur_bytes = initial_size;
+	b->is_regular_file = is_regular_file;
+}
+
+static enum rw_log_action
+rw_log_budget_decide(struct rw_log_budget *b, size_t len, uint64_t now_ns,
+    uint64_t *dropped_lines_out, uint64_t *dropped_bytes_out, uint64_t *gen_out)
+{
+	if (b == NULL || len == 0u) {
+		return RW_LOG_DROP_THROTTLED;
+	}
+	if (len > b->cap_bytes) {
+		b->dropped_lines++;
+		b->dropped_bytes += len;
+		return RW_LOG_DROP_THROTTLED;
+	}
+	if (b->cur_bytes <= b->cap_bytes && len <= b->cap_bytes - b->cur_bytes) {
+		b->cur_bytes += len;
+		return RW_LOG_WRITE;
+	}
+	bool cooldown_ok = !b->have_rotated ||
+	    (now_ns >= b->last_rotate_ns && (now_ns - b->last_rotate_ns) >= b->min_rotate_ns);
+	if (b->is_regular_file && cooldown_ok) {
+		if (dropped_lines_out != NULL) *dropped_lines_out = b->dropped_lines;
+		if (dropped_bytes_out != NULL) *dropped_bytes_out = b->dropped_bytes;
+		b->rotations++;
+		if (gen_out != NULL) *gen_out = b->rotations;
+		b->dropped_lines = 0ULL;
+		b->dropped_bytes = 0ULL;
+		b->cur_bytes = len;
+		b->last_rotate_ns = now_ns;
+		b->have_rotated = true;
+		return RW_LOG_ROTATE_AND_WRITE;
+	}
+	b->dropped_lines++;
+	b->dropped_bytes += len;
+	return RW_LOG_DROP_THROTTLED;
+}
+
+static void
+rw_log_budget_account_banner(struct rw_log_budget *b, size_t banner_len)
+{
+	if (b == NULL) {
+		return;
+	}
+	if (b->cur_bytes <= b->cap_bytes && banner_len <= b->cap_bytes - b->cur_bytes) {
+		b->cur_bytes += banner_len;
+	} else {
+		b->cur_bytes = b->cap_bytes;
+	}
+}
+/* REDWOOD_LOG_W14_CORE_END */
 
 static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
-static size_t g_log_bytes;
+static struct rw_log_budget g_log_budget;
+static bool g_log_budget_inited;
 static int g_log_file_fd = -2; /* -2 uninitialized, -1 unavailable/unused, >=0 fallback file */
+static int g_log_reg_fd = -1;  /* regular file fd eligible for bounded ftruncate rotation */
 
 void redwood_media_log_line(const char *buf, size_t len);
 
@@ -1536,34 +1634,81 @@ redwood_media_log_line(const char *buf, size_t len)
 		return;
 	}
 	pthread_mutex_lock(&g_log_lock);
-	if (g_log_bytes >= REDWOOD_LOG_CAP_BYTES) {
-		pthread_mutex_unlock(&g_log_lock);
-		return;
-	}
 	if (g_log_file_fd == -2) {
 		struct stat st;
+		size_t init_sz = 0u;
 		const char *prog = getprogname();
+		g_log_reg_fd = -1;
 		if (prog != NULL && strcmp(prog, "Camera") == 0) {
 			const char *td = getenv("TMPDIR");
 			if (td != NULL && td[0] != '\0') {
 				char p[256];
 				snprintf(p, sizeof(p), "%s/redwood_camui.log", td);
-				g_log_file_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+				g_log_file_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+				if (g_log_file_fd >= 0 && fstat(g_log_file_fd, &st) == 0 && S_ISREG(st.st_mode)) {
+					g_log_reg_fd = g_log_file_fd;
+					init_sz = st.st_size > 0 ? (size_t)st.st_size : 0u;
+				}
 			} else {
 				g_log_file_fd = -1;
 			}
 		} else if (fstat(2, &st) == 0 && S_ISREG(st.st_mode)) {
 			/* launchd StandardErrorPath already points fd 2 at /tmp/cameracaptured.log */
 			g_log_file_fd = -1;
+			g_log_reg_fd = 2;
+			init_sz = st.st_size > 0 ? (size_t)st.st_size : 0u;
 		} else {
-			g_log_file_fd = open("/tmp/cameracaptured.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+			g_log_file_fd = open("/tmp/cameracaptured.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+			if (g_log_file_fd >= 0 && fstat(g_log_file_fd, &st) == 0 && S_ISREG(st.st_mode)) {
+				g_log_reg_fd = g_log_file_fd;
+				init_sz = st.st_size > 0 ? (size_t)st.st_size : 0u;
+			}
+		}
+		rw_log_budget_init(&g_log_budget, REDWOOD_LOG_CAP_BYTES,
+		    REDWOOD_LOG_ROTATE_MIN_INTERVAL_NS, init_sz, g_log_reg_fd >= 0);
+		g_log_budget_inited = true;
+	}
+	if (!g_log_budget_inited) {
+		rw_log_budget_init(&g_log_budget, REDWOOD_LOG_CAP_BYTES,
+		    REDWOOD_LOG_ROTATE_MIN_INTERVAL_NS, 0u, g_log_reg_fd >= 0);
+		g_log_budget_inited = true;
+	}
+	uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t drop_lines = 0ULL, drop_bytes = 0ULL, gen = 0ULL;
+	enum rw_log_action act = rw_log_budget_decide(&g_log_budget, len, now_ns,
+	    &drop_lines, &drop_bytes, &gen);
+	if (act == RW_LOG_DROP_THROTTLED) {
+		pthread_mutex_unlock(&g_log_lock);
+		return;
+	}
+	if (act == RW_LOG_ROTATE_AND_WRITE) {
+		if (g_log_reg_fd >= 0 && ftruncate(g_log_reg_fd, 0) == 0) {
+			(void)lseek(g_log_reg_fd, 0, SEEK_SET);
+			char banner[128];
+			int bn = snprintf(banner, sizeof(banner),
+			    "redwood: log: rotated gen=%llu (cap=%uB dropped=%llu lines/%lluB)\n",
+			    (unsigned long long)gen, (unsigned)REDWOOD_LOG_CAP_BYTES,
+			    (unsigned long long)drop_lines, (unsigned long long)drop_bytes);
+			if (bn > 0) {
+				size_t blen = (size_t)(bn >= (int)sizeof(banner) ? (int)sizeof(banner) - 1 : bn);
+				(void)write(2, banner, blen);
+				if (g_log_file_fd >= 0) {
+					(void)write(g_log_file_fd, banner, blen);
+				}
+				rw_log_budget_account_banner(&g_log_budget, blen);
+			}
+		} else {
+			/* ftruncate unsupported on this fd: fall back cleanly to hard byte cap */
+			g_log_budget.is_regular_file = false;
+			g_log_budget.cur_bytes = g_log_budget.cap_bytes;
+			pthread_mutex_unlock(&g_log_lock);
+			return;
 		}
 	}
 	(void)write(2, buf, len);
 	if (g_log_file_fd >= 0) {
 		(void)write(g_log_file_fd, buf, len);
 	}
-	g_log_bytes += len;
 	pthread_mutex_unlock(&g_log_lock);
 }
 
@@ -1889,8 +2034,11 @@ shared_vendor_with_func(id self, SEL selector, void *func)
 		say("redwood: media: camera device node appeared (/dev/redwood-camera)\n");
 	}
 	if (func == NULL && camera_present) {
+		static bool said_supply;
 		func = (void *)redwood_camera_device_create;
-		say("redwood: media: supplying redwood_camera_device_create to sharedCaptureDeviceVendor\n");
+		if (!__atomic_exchange_n(&said_supply, true, __ATOMIC_ACQ_REL)) {
+			say("redwood: media: supplying redwood_camera_device_create to sharedCaptureDeviceVendor\n");
+		}
 	}
 	return ((id (*)(id, SEL, void *))original_shared_vendor_with_func)(self, selector, func);
 }
@@ -2377,20 +2525,28 @@ time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
 	id node = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("node"));
 	static uint64_t began;
 	static mach_timebase_info_data_t timebase;
+	static dispatch_once_t tb_once;
 
 	if (is_node(node, "BWPhotoEncoderNode")) {
-		if (began != 0) {
-			if (timebase.denom == 0) {
+		uint64_t t0 = __atomic_exchange_n(&began, 0ULL, __ATOMIC_ACQ_REL);
+		if (t0 != 0ULL) {
+			dispatch_once(&tb_once, ^{
 				mach_timebase_info(&timebase);
-			}
+				if (timebase.denom == 0u) {
+					timebase.numer = 1u;
+					timebase.denom = 1u;
+				}
+			});
+			uint64_t now_t = mach_absolute_time();
+			uint64_t dt_t = now_t >= t0 ? (now_t - t0) : 0ULL;
+			uint64_t dt_ns = (dt_t / timebase.denom) * timebase.numer +
+			    ((dt_t % timebase.denom) * timebase.numer) / timebase.denom;
 			size_t blk_len = block != NULL ? CMBlockBufferGetDataLength(block) : 0;
 			size_t w = image != NULL ? CVPixelBufferGetWidth(image) : 0;
 			size_t h = image != NULL ? CVPixelBufferGetHeight(image) : 0;
 			say("redwood: media: photo (%zux%zu, block=%zu B) encoded in %.0f ms\n",
-			    w, h, blk_len,
-			    (double)(mach_absolute_time() - began) * timebase.numer / timebase.denom / 1e6);
+			    w, h, blk_len, (double)dt_ns / 1e6);
 		}
-		began = 0;
 		return;
 	}
 	if (image == NULL || CVPixelBufferGetWidth(image) < 1000) {
@@ -2399,7 +2555,7 @@ time_photo_encoder(id output, CMSampleBufferRef sample_buffer)
 	id connection = ((id (*)(id, SEL))objc_msgSend)(output, sel_registerName("connection"));
 	id input = connection != nil ? ((id (*)(id, SEL))objc_msgSend)(connection, sel_registerName("input")) : nil;
 	if (input != nil && is_node(((id (*)(id, SEL))objc_msgSend)(input, sel_registerName("node")), "BWPhotoEncoderNode")) {
-		began = mach_absolute_time();
+		__atomic_store_n(&began, mach_absolute_time(), __ATOMIC_RELEASE);
 	}
 }
 
@@ -2417,8 +2573,9 @@ graph_commit(id self, SEL selector, int64_t config_id, id *error)
 {
 	BOOL ok = ((BOOL (*)(id, SEL, int64_t, id *))original_graph_commit)(self, selector, config_id, error);
 	static unsigned log_cnt;
-	if (!ok || log_cnt < 8) {
-		log_cnt++;
+	unsigned cur = __atomic_load_n(&log_cnt, __ATOMIC_RELAXED);
+	if (!ok || cur < 8u) {
+		__atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED);
 		id err = (error != NULL) ? *error : nil;
 		long code = 0;
 		const char *desc = "nil";
@@ -2444,8 +2601,9 @@ graph_start(id self, SEL selector, id *error)
 {
 	BOOL ok = ((BOOL (*)(id, SEL, id *))original_graph_start)(self, selector, error);
 	static unsigned log_cnt;
-	if (!ok || log_cnt < 16) {
-		log_cnt++;
+	unsigned cur = __atomic_load_n(&log_cnt, __ATOMIC_RELAXED);
+	if (!ok || cur < 16u) {
+		__atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED);
 		id err = (error != NULL) ? *error : nil;
 		long code = 0;
 		const char *desc = "nil";
@@ -2469,7 +2627,10 @@ static int
 ms_configure(id self, SEL selector, id *error)
 {
 	int err = ((int (*)(id, SEL, id *))original_ms_configure)(self, selector, error);
-	say("redwood: media: -[BWMultiStreamCameraSourceNode configure:] -> %d\n", err);
+	static unsigned log_cnt;
+	if (err != 0 || __atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		say("redwood: media: -[BWMultiStreamCameraSourceNode configure:] -> %d\n", err);
+	}
 	return err;
 }
 
@@ -2484,8 +2645,7 @@ static int
 ms_allocate_pools(id self, SEL selector, id node)
 {
 	static unsigned log_cnt;
-	if (log_cnt < 8 && self != nil) {
-		log_cnt++;
+	if (self != nil && __atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
 		id pout = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("previewOutput"));
 		id pconn = pout != nil ? ((id (*)(id, SEL))objc_msgSend)(pout, sel_registerName("connection")) : nil;
 		id vfmt = pout != nil ? ((id (*)(id, SEL))objc_msgSend)(pout, sel_registerName("videoFormat")) : nil;
@@ -2497,23 +2657,35 @@ ms_allocate_pools(id self, SEL selector, id node)
 		    pf_ch(pf, 24), pf_ch(pf, 16), pf_ch(pf, 8), pf_ch(pf, 0), pw, ph);
 	}
 	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
-	say("redwood: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d\n", err);
+	static unsigned res_cnt;
+	if (err != 0 || __atomic_fetch_add(&res_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		say("redwood: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d\n", err);
+	}
 	return err;
 }
 
 static void
 ms_prepare(id self, SEL selector)
 {
-	say("redwood: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] begin\n");
+	static unsigned log_cnt;
+	bool verbose = __atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED) < 16u;
+	if (verbose) {
+		say("redwood: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] begin\n");
+	}
 	((void (*)(id, SEL))original_ms_prepare)(self, selector);
-	say("redwood: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] done\n");
+	if (verbose) {
+		say("redwood: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] done\n");
+	}
 }
 
 static BOOL
 ms_start(id self, SEL selector, id *error)
 {
 	BOOL ok = ((BOOL (*)(id, SEL, id *))original_ms_start)(self, selector, error);
-	say("redwood: media: -[BWMultiStreamCameraSourceNode start:] -> %d\n", (int)ok);
+	static unsigned log_cnt;
+	if (!ok || __atomic_fetch_add(&log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		say("redwood: media: -[BWMultiStreamCameraSourceNode start:] -> %d\n", (int)ok);
+	}
 	return ok;
 }
 
@@ -2525,8 +2697,7 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 	static unsigned preview_trace_count;
 
 	if (sample_buffer == NULL) {
-		if (!said_null) {
-			said_null = true;
+		if (!__atomic_exchange_n(&said_null, true, __ATOMIC_ACQ_REL)) {
 			say("redwood: media: dropping NULL sample buffer (silent audio source)\n");
 		}
 		return;
@@ -2537,11 +2708,17 @@ emit_sample_buffer(id self, SEL selector, CMSampleBufferRef sample_buffer)
 	BOOL preview_src = NO;
 	unsigned preview_seq = 0;
 	if (is_node(node, "BWMultiStreamCameraSourceNode")) {
-		preview_seq = ++preview_trace_count;
-		preview_src = (preview_seq <= 3 || preview_seq == 15 || preview_seq == 45);
+		preview_seq = __atomic_add_fetch(&preview_trace_count, 1u, __ATOMIC_RELAXED);
+		preview_src = (preview_seq <= 3u || preview_seq == 15u || preview_seq == 45u);
 	}
-	if ((still && emit_trace_count < 32) || preview_src) {
-		unsigned seq = still ? ++emit_trace_count : preview_seq;
+	unsigned still_seq = 0u;
+	bool trace_still = false;
+	if (still && __atomic_load_n(&emit_trace_count, __ATOMIC_RELAXED) < 32u) {
+		still_seq = __atomic_add_fetch(&emit_trace_count, 1u, __ATOMIC_RELAXED);
+		trace_still = (still_seq <= 32u);
+	}
+	if (trace_still || preview_src) {
+		unsigned seq = trace_still ? still_seq : preview_seq;
 		CVImageBufferRef img = CMSampleBufferGetImageBuffer(sample_buffer);
 		CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sample_buffer);
 		unsigned surf = 0, lum = 0;
@@ -2813,7 +2990,18 @@ hdr10_video_enabled(void)
 	if (env != NULL && env[0] != '\0') {
 		return atoi(env) != 0;
 	}
-	return access("/private/var/tmp/redwood_hdr10_video", F_OK) == 0;
+	/* 500 ms monotonic TTL avoids per-frame VFS access() storm on 60/120/240fps pipelines. */
+	static uint64_t checked_ns;
+	static int cached_val;
+	uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t last_ns = __atomic_load_n(&checked_ns, __ATOMIC_ACQUIRE);
+	if (last_ns != 0ULL && now_ns >= last_ns && (now_ns - last_ns) < 500000000ULL) {
+		return __atomic_load_n(&cached_val, __ATOMIC_RELAXED) != 0;
+	}
+	int val = (access("/private/var/tmp/redwood_hdr10_video", F_OK) == 0) ? 1 : 0;
+	__atomic_store_n(&cached_val, val, __ATOMIC_RELAXED);
+	__atomic_store_n(&checked_ns, now_ns != 0ULL ? now_ns : 1ULL, __ATOMIC_RELEASE);
+	return val != 0;
 }
 
 static bool
@@ -3511,7 +3699,17 @@ pxfer_neon_disabled(void)
 	if (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) {
 		return true;
 	}
-	return access("/private/var/tmp/redwood_pxfer_neon_off", F_OK) == 0;
+	static uint64_t checked_ns;
+	static int cached_val;
+	uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	uint64_t last_ns = __atomic_load_n(&checked_ns, __ATOMIC_ACQUIRE);
+	if (last_ns != 0ULL && now_ns >= last_ns && (now_ns - last_ns) < 500000000ULL) {
+		return __atomic_load_n(&cached_val, __ATOMIC_RELAXED) != 0;
+	}
+	int val = (access("/private/var/tmp/redwood_pxfer_neon_off", F_OK) == 0) ? 1 : 0;
+	__atomic_store_n(&cached_val, val, __ATOMIC_RELAXED);
+	__atomic_store_n(&checked_ns, now_ns != 0ULL ? now_ns : 1ULL, __ATOMIC_RELEASE);
+	return val != 0;
 }
 
 /* REDWOOD_PXFER_W8_HDR_INTR_BEGIN */
@@ -3606,15 +3804,20 @@ pxfer_ensure_p010_hdr_attachments(CVPixelBufferRef src_pb)
 		return;
 	}
 	CFTypeRef cur_cp = CVBufferCopyAttachment(src_pb, kCVImageBufferColorPrimariesKey, NULL);
+	CFTypeRef cur_ym = CVBufferCopyAttachment(src_pb, kCVImageBufferYCbCrMatrixKey, NULL);
 	CFTypeRef cur_tf = CVBufferCopyAttachment(src_pb, kCVImageBufferTransferFunctionKey, NULL);
 	bool has_2020 = (cur_cp != NULL && CFGetTypeID(cur_cp) == CFStringGetTypeID() &&
 	    CFEqual(cur_cp, kCVImageBufferColorPrimaries_ITU_R_2020));
+	bool has_ym_2020 = (cur_ym != NULL && CFGetTypeID(cur_ym) == CFStringGetTypeID() &&
+	    CFEqual(cur_ym, kCVImageBufferYCbCrMatrix_ITU_R_2020));
 	bool has_hdr_tf = (cur_tf != NULL && CFGetTypeID(cur_tf) == CFStringGetTypeID() &&
 	    (CFEqual(cur_tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG) ||
 	     CFEqual(cur_tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)));
 	if (!has_2020) {
 		CVBufferSetAttachment(src_pb, kCVImageBufferColorPrimariesKey,
 		    kCVImageBufferColorPrimaries_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
+	}
+	if (!has_ym_2020) {
 		CVBufferSetAttachment(src_pb, kCVImageBufferYCbCrMatrixKey,
 		    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVAttachmentMode_ShouldPropagate);
 	}
@@ -3627,6 +3830,7 @@ pxfer_ensure_p010_hdr_attachments(CVPixelBufferRef src_pb)
 	CVBufferSetAttachment(src_pb, kCVImageBufferChromaLocationBottomFieldKey,
 	    kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
 	if (cur_cp != NULL) CFRelease(cur_cp);
+	if (cur_ym != NULL) CFRelease(cur_ym);
 	if (cur_tf != NULL) CFRelease(cur_tf);
 	(void)__atomic_add_fetch(&g_pxfer_p010_hdr_tagged, 1ULL, __ATOMIC_RELAXED);
 }
@@ -3907,10 +4111,17 @@ pxfer_node_render(id self, SEL selector, CMSampleBufferRef sbuf, id input)
 	}
 
 	static mach_timebase_info_data_t px_tb;
-	if (px_tb.denom == 0u) {
+	static dispatch_once_t px_tb_once;
+	dispatch_once(&px_tb_once, ^{
 		mach_timebase_info(&px_tb);
-	}
-	uint64_t dt_us = ((mach_absolute_time() - t0) * px_tb.numer / px_tb.denom) / 1000ULL;
+		if (px_tb.denom == 0u) {
+			px_tb.numer = 1u;
+			px_tb.denom = 1u;
+		}
+	});
+	uint64_t dt_t = mach_absolute_time() - t0;
+	uint64_t dt_us = ((dt_t / px_tb.denom) * px_tb.numer +
+	    ((dt_t % px_tb.denom) * px_tb.numer) / px_tb.denom) / 1000ULL;
 	uint64_t n = __atomic_add_fetch(&g_pxfer_fast_frames, 1ULL, __ATOMIC_RELAXED);
 	if (dst_bgra) {
 		(void)__atomic_add_fetch(&g_pxfer_bgra_frames, 1ULL, __ATOMIC_RELAXED);
@@ -4212,8 +4423,10 @@ redwood_torch26_init(void)
 
 	metal_left_alone = !boot_arg("mediamtl=0");
 	preload_shaders_allowed = boot_arg("campreload=1");
-	torch_fd = open("/dev/redwood-torch", O_WRONLY);
 	camera_present = access("/dev/redwood-camera", F_OK) == 0;
+	/* When /dev/redwood-camera is present, camera_device.c opens /dev/redwood-torch lazily;
+	 * fallback flashlight_set() also opens on demand so idle daemons hold zero torch fds. */
+	torch_fd = camera_present ? -1 : open("/dev/redwood-torch", O_WRONLY | O_CLOEXEC);
 	register_flashlight_classes();
 	_dyld_register_func_for_add_image(image_added);
 
@@ -4233,7 +4446,13 @@ redwood_torch26_init(void)
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
 		align_cmcapture_isp_hw_characteristics();
-		front_cam_rotation_watch_start();
+		/* Wave 14: do not spawn the 10 Hz front-rotation polling thread when no override exists
+		 * (eliminates 864,000 idle open() wakeups/day in cameracaptured). */
+		if (REDWOOD_FRONT_CAM_ROTATION_DEFAULT >= 0 ||
+		    getenv(FRONT_CAM_ROTATION_ENV) != NULL ||
+		    access(FRONT_CAM_ROTATION_PATH, F_OK) == 0) {
+			front_cam_rotation_watch_start();
+		}
 	}
 	Dl_info dl_self = { 0 };
 	(void)dladdr((const void *)STRIP_FN(&redwood_torch26_init), &dl_self);

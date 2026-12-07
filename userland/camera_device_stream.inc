@@ -424,6 +424,256 @@ cam_pacing_mon_format(const struct cam_hfr_hdr_pacing_monitor *m, char *buf, siz
 }
 /* REDWOOD_STREAM_W8_HDR_SLOMO_END */
 
+/* REDWOOD_STREAM_W14_LIFECYCLE_BEGIN */
+/*
+ * Wave 14 Stream Lifecycle, Probe Metadata Cache, Pool Reclamation & Zoom/FPS Guard Core
+ * (portable C11, zero heap allocations, host dual-compiler ASan+UBSan+TSan testable).
+ */
+#define CAM_PROBE_CACHE_SLOTS       4u
+#define CAM_PROBE_WARM_LOG_MIN_NS   300000000000ULL /* 300 s between warm create summaries */
+#define CAM_ZOOM_W14_PROP_EPS       0.005f
+#define CAM_ZOOM_W14_ISZ_OFF_THR    1.90f
+#define CAM_FPS_W14_MAX_VALID       240.0
+
+struct cam_probe_meta {
+	uint32_t valid;
+	uint32_t sensor;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t bayer;
+	uint32_t black;
+	uint32_t fps_milli;
+	uint32_t info_flags;
+	uint16_t chip_id;
+};
+
+struct cam_probe_cache {
+	struct cam_probe_meta slot[CAM_PROBE_CACHE_SLOTS];
+	bool                  probed[CAM_PROBE_CACHE_SLOTS];
+	bool                  torch_probed;
+	bool                  torch_avail;
+	uint64_t              device_creates;
+	uint64_t              cold_probes;
+	uint64_t              warm_hits;
+	uint64_t              warm_suppressed_logs;
+	uint64_t              last_warm_log_ns;
+};
+
+enum cam_create_log_action {
+	CAM_CREATE_LOG_SILENT       = 0,
+	CAM_CREATE_LOG_FULL         = 1,
+	CAM_CREATE_LOG_WARM_SUMMARY = 2,
+};
+
+enum cam_stop_action {
+	CAM_STOP_IDLE_NOOP    = 0, /* never started & zero pending state -> silent fast-exit */
+	CAM_STOP_WAIT_JOINER  = 1, /* another thread owns worker join -> wait on condvar */
+	CAM_STOP_JOIN_WORKER  = 2, /* caller owns single-owner pthread_join(s->worker, NULL) */
+	CAM_STOP_CLEANUP_ONLY = 3, /* no worker to join, but had active/faulted/frames/flash */
+};
+
+static void
+cam_probe_cache_init(struct cam_probe_cache *c)
+{
+	if (c == NULL) {
+		return;
+	}
+	memset(c, 0, sizeof(*c));
+}
+
+static bool
+cam_probe_cache_lookup(const struct cam_probe_cache *c, uint32_t sensor,
+    struct cam_probe_meta *out)
+{
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (c == NULL || sensor >= CAM_PROBE_CACHE_SLOTS || !c->probed[sensor]) {
+		return false;
+	}
+	if (out != NULL && c->slot[sensor].valid) {
+		*out = c->slot[sensor];
+	}
+	return true;
+}
+
+static bool
+cam_probe_cache_store(struct cam_probe_cache *c, uint32_t sensor,
+    const struct cam_probe_meta *meta)
+{
+	if (c == NULL || sensor >= CAM_PROBE_CACHE_SLOTS) {
+		return false;
+	}
+	struct cam_probe_meta next;
+	memset(&next, 0, sizeof(next));
+	if (meta != NULL && meta->valid) {
+		next = *meta;
+	}
+	bool changed = !c->probed[sensor] ||
+	    memcmp(&c->slot[sensor], &next, sizeof(next)) != 0;
+	c->slot[sensor] = next;
+	c->probed[sensor] = true;
+	return changed;
+}
+
+static void
+cam_probe_cache_invalidate(struct cam_probe_cache *c, uint32_t sensor)
+{
+	if (c == NULL || sensor >= CAM_PROBE_CACHE_SLOTS) {
+		return;
+	}
+	memset(&c->slot[sensor], 0, sizeof(c->slot[sensor]));
+	c->probed[sensor] = false;
+}
+
+static enum cam_create_log_action
+cam_probe_cache_record_create(struct cam_probe_cache *c, bool any_cold,
+    uint64_t now_ns, uint64_t *suppressed_out)
+{
+	if (suppressed_out != NULL) {
+		*suppressed_out = 0ULL;
+	}
+	if (c == NULL) {
+		return any_cold ? CAM_CREATE_LOG_FULL : CAM_CREATE_LOG_SILENT;
+	}
+	c->device_creates++;
+	if (any_cold) {
+		c->cold_probes++;
+		return CAM_CREATE_LOG_FULL;
+	}
+	c->warm_hits++;
+	bool interval_ok = (c->warm_hits == 1ULL) ||
+	    (now_ns >= c->last_warm_log_ns &&
+	     (now_ns - c->last_warm_log_ns) >= CAM_PROBE_WARM_LOG_MIN_NS);
+	if (interval_ok) {
+		if (suppressed_out != NULL) {
+			*suppressed_out = c->warm_suppressed_logs;
+		}
+		c->warm_suppressed_logs = 0ULL;
+		c->last_warm_log_ns = now_ns;
+		return CAM_CREATE_LOG_WARM_SUMMARY;
+	}
+	c->warm_suppressed_logs++;
+	return CAM_CREATE_LOG_SILENT;
+}
+
+static enum cam_stop_action
+cam_life_begin_stop(int *state_io, bool worker_started, bool *worker_joining_io,
+    bool has_pending_work, uint64_t *idle_teardowns_io, uint64_t *active_stops_io)
+{
+	if (state_io == NULL || worker_joining_io == NULL) {
+		return CAM_STOP_IDLE_NOOP;
+	}
+	if (*worker_joining_io) {
+		return CAM_STOP_WAIT_JOINER;
+	}
+	int prev_state = *state_io;
+	if (!worker_started && prev_state == 0 /* CAM_STREAM_STOPPED */ && !has_pending_work) {
+		if (idle_teardowns_io != NULL) {
+			(*idle_teardowns_io)++;
+		}
+		return CAM_STOP_IDLE_NOOP;
+	}
+	*state_io = 0; /* CAM_STREAM_STOPPED */
+	if (active_stops_io != NULL) {
+		(*active_stops_io)++;
+	}
+	if (worker_started) {
+		*worker_joining_io = true;
+		return CAM_STOP_JOIN_WORKER;
+	}
+	return CAM_STOP_CLEANUP_ONLY;
+}
+
+static uint32_t
+cam_pool_held_limit(uint32_t pf, uint32_t width, uint32_t height, uint32_t max_held)
+{
+	if (max_held == 0u) {
+		return 0u;
+	}
+	bool is_p010 = (pf == 0x78343230u /* 'x420' */ || pf == 0x78663230u /* 'xf20' */);
+	if (is_p010 || width >= 3200u || height >= 1800u) {
+		return 1u;
+	}
+	return max_held;
+}
+
+static uint32_t
+cam_pool_reclaim_slot(uint32_t held_next, uint32_t attempt, uint32_t max_held)
+{
+	if (max_held == 0u) {
+		return 0u;
+	}
+	return (held_next + attempt) % max_held;
+}
+
+static bool
+cam_zoom_prop_step(double raw_zoom, float max_zoom, float *clamped_out, float *anchor_io)
+{
+	float lim = (isfinite(max_zoom) && max_zoom >= 1.0f) ? max_zoom : 16.0f;
+	double z = isfinite(raw_zoom) ? raw_zoom : 1.0;
+	if (z < 1.0) z = 1.0;
+	if (z > (double)lim) z = (double)lim;
+	float zf = (float)z;
+	if (clamped_out != NULL) {
+		*clamped_out = zf;
+	}
+	if (anchor_io == NULL) {
+		return false;
+	}
+	float anchor = (isfinite(*anchor_io) && *anchor_io >= 1.0f) ? *anchor_io : 1.0f;
+	if (fabsf(zf - anchor) >= CAM_ZOOM_W14_PROP_EPS) {
+		*anchor_io = zf;
+		return true;
+	}
+	return false;
+}
+
+static bool
+cam_zoom_should_hold_isz(uint32_t active_mode, float target_zoom, bool drag_guard_held)
+{
+	if (!drag_guard_held) {
+		return false;
+	}
+	float z = (isfinite(target_zoom) && target_zoom >= 1.0f) ? target_zoom : 1.0f;
+	/* Never pin hardware 2x ISZ mode (2.0x optical floor) while zooming out below 1.90x:
+	 * releasing immediately preserves strict magnification monotonicity down to 1.0x. */
+	if (active_mode == 200u && z < CAM_ZOOM_W14_ISZ_OFF_THR) {
+		return false;
+	}
+	return true;
+}
+
+static bool
+cam_sanitize_fps_prop(double raw_fps, double *clamped_out)
+{
+	if (!isfinite(raw_fps) || raw_fps < 0.0) {
+		return false;
+	}
+	double v = raw_fps > CAM_FPS_W14_MAX_VALID ? CAM_FPS_W14_MAX_VALID : raw_fps;
+	if (clamped_out != NULL) {
+		*clamped_out = v;
+	}
+	return true;
+}
+
+static uint64_t
+cam_ticks_to_ns_safe(uint64_t ticks, uint32_t numer, uint32_t denom)
+{
+	if (denom == 0u || numer == denom) {
+		return ticks;
+	}
+	uint64_t q = ticks / (uint64_t)denom;
+	uint64_t r = ticks % (uint64_t)denom;
+	return q * (uint64_t)numer + (r * (uint64_t)numer) / (uint64_t)denom;
+}
+/* REDWOOD_STREAM_W14_LIFECYCLE_END */
+
+static pthread_mutex_t g_probe_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam_probe_cache g_probe_cache;
+static bool g_probe_cache_inited;
+
 static float
 stream_read_zoom_atomic(const struct stream *s)
 {
@@ -432,6 +682,8 @@ stream_read_zoom_atomic(const struct stream *s)
 	memcpy(&zf, &zb, sizeof(zf));
 	if (!isfinite(zf) || zf < 1.0f) {
 		zf = 1.0f;
+	} else if (zf > (float)MAX_ZOOM) {
+		zf = (float)MAX_ZOOM;
 	}
 	return zf;
 }
@@ -441,10 +693,9 @@ stream_read_zoom_atomic(const struct stream *s)
  *   V53 DefaultSensorIDs: PortTypeBack = 0x0903, PortTypeFrontSuperWide = 0x0914.
  */
 static CFDictionaryRef
-stream_module_info(const struct stream *s)
+stream_module_info_build(int32_t sensor_id)
 {
 	CFMutableDictionaryRef m = (CFMutableDictionaryRef)new_dict();
-	int32_t sensor_id = s->camera->sensor == 1 ? 0x0903 : (s->camera->sensor == 3 ? 0x0972 : 0x0914);
 
 	put(m, "sensorID", number_i32(sensor_id));
 	put(m, "SensorID", number_i32(sensor_id));
@@ -452,7 +703,26 @@ stream_module_info(const struct stream *s)
 	put(m, "ModuleActuatorID", number_i32(1));
 	put(m, "ModuleLensID", number_i32(1));
 	put(m, "ModuleIntegratorID", number_i32(1));
-	return m;
+	CFDictionaryRef imm = CFDictionaryCreateCopy(NULL, m);
+	CFRelease(m);
+	return imm;
+}
+
+static CFDictionaryRef
+stream_module_info(const struct stream *s)
+{
+	static CFDictionaryRef cached_back, cached_front, cached_sw;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		cached_back = stream_module_info_build(0x0903);
+		cached_front = stream_module_info_build(0x0914);
+		cached_sw = stream_module_info_build(0x0972);
+	});
+	uint32_t sensor = s->camera->sensor;
+	CFDictionaryRef pick = (sensor == 1u) ? cached_back :
+	    (sensor == 3u ? cached_sw : cached_front);
+	return (CFDictionaryRef)CFRetain(pick);
 }
 
 static CFDictionaryRef
@@ -585,22 +855,30 @@ output_buffer(struct output *out)
 		}
 		return NULL;
 	}
-	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
-		unsigned oldest = (out->held_next + i) % HELD;
-
-		if (out->held[oldest] != NULL) {
-			CVPixelBufferRelease(out->held[oldest]);
-			out->held[oldest] = NULL;
-		}
-		if (!out->said_pool) {
-			out->said_pool = true;
-			say("%s: the graph's pool will not grow by %u: fewer pictures kept", out->name, HELD);
+	if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess || pb == NULL) {
+		pb = NULL;
+		for (unsigned i = 0; i < HELD; i++) {
+			unsigned victim = cam_pool_reclaim_slot(out->held_next, i, HELD);
+			if (out->held[victim] == NULL) {
+				continue;
+			}
+			CVPixelBufferRelease(out->held[victim]);
+			out->held[victim] = NULL;
+			if (!out->said_pool) {
+				out->said_pool = true;
+				say("%s: the graph's pool will not grow by %u: fewer pictures kept", out->name, HELD);
+			}
+			if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) == kCVReturnSuccess && pb != NULL) {
+				break;
+			}
+			pb = NULL;
 		}
 	}
 	if (pb == NULL) {
-		if (out->refused++ % 300 == 0) {
+		uint64_t ref = __atomic_fetch_add(&out->refused, 1ULL, __ATOMIC_RELAXED);
+		if (ref % 300ULL == 0ULL) {
 			say("%s: the graph's pool has no buffer to spare (%llu frames so)", out->name,
-			    (unsigned long long)out->refused);
+			    (unsigned long long)(ref + 1ULL));
 		}
 		return NULL;
 	}
@@ -619,26 +897,35 @@ output_buffer_from_pool(struct stream *s, struct output *out, CVPixelBufferPoolR
 		}
 		return NULL;
 	}
-	for (unsigned i = 0; CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess && i < HELD; i++) {
-		CVPixelBufferRef drop = NULL;
+	if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) != kCVReturnSuccess || pb == NULL) {
+		pb = NULL;
+		for (unsigned i = 0; i < HELD; i++) {
+			CVPixelBufferRef drop = NULL;
 
-		pthread_mutex_lock(&s->lock);
-		unsigned oldest = (out->held_next + i) % HELD;
-		drop = out->held[oldest];
-		out->held[oldest] = NULL;
-		pthread_mutex_unlock(&s->lock);
-		if (drop != NULL) {
+			pthread_mutex_lock(&s->lock);
+			unsigned victim = cam_pool_reclaim_slot(out->held_next, i, HELD);
+			drop = out->held[victim];
+			out->held[victim] = NULL;
+			pthread_mutex_unlock(&s->lock);
+			if (drop == NULL) {
+				continue;
+			}
 			CVPixelBufferRelease(drop);
-		}
-		if (!out->said_pool) {
-			out->said_pool = true;
-			say("%s: the graph's pool will not grow by %u: fewer pictures kept", out->name, HELD);
+			if (!out->said_pool) {
+				out->said_pool = true;
+				say("%s: the graph's pool will not grow by %u: fewer pictures kept", out->name, HELD);
+			}
+			if (CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb) == kCVReturnSuccess && pb != NULL) {
+				break;
+			}
+			pb = NULL;
 		}
 	}
 	if (pb == NULL) {
-		if (out->refused++ % 300 == 0) {
+		uint64_t ref = __atomic_fetch_add(&out->refused, 1ULL, __ATOMIC_RELAXED);
+		if (ref % 300ULL == 0ULL) {
 			say("%s: the graph's pool has no buffer to spare (%llu frames so)", out->name,
-			    (unsigned long long)out->refused);
+			    (unsigned long long)(ref + 1ULL));
 		}
 		return NULL;
 	}
@@ -738,7 +1025,7 @@ make_shot_env(const struct stream *s, const struct isp *isp, const struct redwoo
 		.iso              = iso,
 		.redeye           = s->still_redeye_wanted,
 		.flash_lit        = s->flash_lit,
-		.torch            = s->torch >= 0,
+		.torch            = (s->torch >= 0 || s->torch_capable),
 		.exif_orientation = still_exif_orientation(s),
 	};
 }
@@ -1600,7 +1887,7 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 
 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(pts_ticks != 0 ? pts_ticks : f->time);
 
-	if (snap->handler != NULL && s->state == CAM_STREAM_ACTIVE) {
+	if (snap->handler != NULL && __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) {
 		((pixel_buffer_handler)snap->handler)(pb, pts);
 	}
 	if (!is_still) {
@@ -1676,20 +1963,34 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 			CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
 		}
 		/* Re-acquire s->lock briefly to park pb in out->held[]; drop cleanly if stream stopped
-		 * or BufferPool was hot-switched during unlocked render/delivery (zero IOSurface leak). */
-		CVPixelBufferRef drop = NULL;
+		 * or BufferPool was hot-switched during unlocked render/delivery (zero IOSurface leak).
+		 * Wave 14: cap 4K / P010 HDR10-HLG parked ring to 1 IOSurface so Iris VPU / compressor
+		 * retains 5 of 6 pool buffers without stalling or starving. */
+		CVPixelBufferRef drops[HELD] = { NULL };
+		unsigned ndrops = 0u;
 		bool keep = false;
+		uint32_t keep_limit = cam_pool_held_limit(pf, width, height, HELD);
 		pthread_mutex_lock(&s->lock);
-		if (s->state == CAM_STREAM_ACTIVE && out->config != NULL &&
-		    CFDictionaryGetValue(out->config, CFSTR("BufferPool")) == (CFTypeRef)snap->pool) {
-			drop = out->held[out->held_next];
-			out->held[out->held_next] = pb;
-			out->held_next = (out->held_next + 1) % HELD;
+		if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE && out->config != NULL &&
+		    CFDictionaryGetValue(out->config, CFSTR("BufferPool")) == (CFTypeRef)snap->pool &&
+		    keep_limit > 0u) {
+			for (unsigned k = keep_limit; k < HELD; k++) {
+				if (out->held[k] != NULL) {
+					drops[ndrops++] = out->held[k];
+					out->held[k] = NULL;
+				}
+			}
+			unsigned slot = out->held_next % keep_limit;
+			if (out->held[slot] != NULL) {
+				drops[ndrops++] = out->held[slot];
+			}
+			out->held[slot] = pb;
+			out->held_next = (slot + 1u) % keep_limit;
 			keep = true;
 		}
 		pthread_mutex_unlock(&s->lock);
-		if (drop != NULL) {
-			CVPixelBufferRelease(drop);
+		for (unsigned k = 0u; k < ndrops; k++) {
+			CVPixelBufferRelease(drops[k]);
 		}
 		if (!keep) {
 			CVPixelBufferRelease(pb);
@@ -1697,7 +1998,7 @@ deliver_ex(struct stream *s, struct output *out, const struct vid_deliver_snap *
 	} else {
 		CVPixelBufferRelease(pb);
 	}
-	if (out->delivered++ == 0) {
+	if (__atomic_fetch_add(&out->delivered, 1ULL, __ATOMIC_RELAXED) == 0ULL) {
 		say("%s: the first picture given (%ux%u %c%c%c%c%s)", out->name, width, height, pf >> 24, pf >> 16 & 255,
 		    pf >> 8 & 255, pf & 255, reused ? " reuse" : "");
 	}
@@ -1953,14 +2254,34 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
 }
 
 static void
+stream_ensure_still_queues_locked(struct stream *s)
+{
+	if (s->still_queue != NULL && s->still_deliver_queue != NULL) {
+		return;
+	}
+	dispatch_queue_attr_t still_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+	    QOS_CLASS_USER_INITIATED, 0);
+	if (s->still_queue == NULL) {
+		s->still_queue = dispatch_queue_create("redwood-camera-still", still_attr);
+	}
+	if (s->still_deliver_queue == NULL) {
+		s->still_deliver_queue = dispatch_queue_create("redwood-camera-still-deliver", still_attr);
+	}
+}
+
+static void
 still_dispatch(struct stream *s, struct still_job *j, const uint8_t *frame)
 {
 	if (frame != NULL) {
 		memcpy(s->still_pool[j->slot_idx].buf, frame, j->frame_bytes);
 	}
 	j->enqueued = mach_absolute_time();
-	if (s->still_queue != NULL) {
-		dispatch_async_f(s->still_queue, j, still_run);
+	pthread_mutex_lock(&s->lock);
+	stream_ensure_still_queues_locked(s);
+	dispatch_queue_t sq = s->still_queue;
+	pthread_mutex_unlock(&s->lock);
+	if (sq != NULL) {
+		dispatch_async_f(sq, j, still_run);
 	} else {
 		say("%s: the stills' queue is not there: the photograph is skipped", j->out->name);
 		still_free(j);
@@ -3495,10 +3816,7 @@ stream_update_fe_lsc(const struct isp *isp, uint32_t sensor_id, float lux, float
 static inline uint64_t
 stream_ticks_to_ns(uint64_t ticks, mach_timebase_info_data_t tb)
 {
-	if (tb.denom == 0u) {
-		return ticks;
-	}
-	return (uint64_t)(((__uint128_t)ticks * (__uint128_t)tb.numer) / (__uint128_t)tb.denom);
+	return cam_ticks_to_ns_safe(ticks, tb.numer, tb.denom);
 }
 
 static inline uint64_t
@@ -3931,11 +4249,21 @@ worker(void *context)
 	pthread_setname_np("redwood-camera");
 	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
-		say("no %s (%s): no frames", REDWOOD_CAMERA_DEVICE, strerror(errno));
+		int open_err = errno;
+		say("no %s (%s): no frames", REDWOOD_CAMERA_DEVICE, strerror(open_err));
+		if (open_err != EBUSY) {
+			pthread_mutex_lock(&g_probe_cache_lock);
+			cam_probe_cache_invalidate(&g_probe_cache, s->camera->sensor);
+			pthread_mutex_unlock(&g_probe_cache_lock);
+		}
 		free(aec_bg_grid);
 		free(bg_grid);
 		cam3ad_client_close(&cam3ad);
-		s->state = CAM_STREAM_FAULTED;
+		pthread_mutex_lock(&s->lock);
+		if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) {
+			__atomic_store_n(&s->state, CAM_STREAM_FAULTED, __ATOMIC_RELEASE);
+		}
+		pthread_mutex_unlock(&s->lock);
 		return NULL;
 	}
 	say("stream: live sensor %u mode %u (%ux%u @ %.2f fps, pdaf=%u)", s->camera->sensor, active_mode,
@@ -3961,7 +4289,11 @@ worker(void *context)
 		free(bg_grid);
 		cam3ad_client_close(&cam3ad);
 		camera_native_stop(device);
-		s->state = CAM_STREAM_FAULTED;
+		pthread_mutex_lock(&s->lock);
+		if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) {
+			__atomic_store_n(&s->state, CAM_STREAM_FAULTED, __ATOMIC_RELEASE);
+		}
+		pthread_mutex_unlock(&s->lock);
 		return NULL;
 	}
 	unsigned consecutive_failures = 0;
@@ -4017,7 +4349,7 @@ worker(void *context)
 	} else if (s->exif_mode < 0) {
 		say("stream: photographs ExifOrientation auto from DeviceOrientation");
 	}
-	while (s->state == CAM_STREAM_ACTIVE) {
+	while (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) {
 		if (saved_zoom_base_digital > 0.0f) {
 			isp.digital = saved_zoom_base_digital;
 			saved_zoom_base_digital = 0.0f;
@@ -4026,8 +4358,9 @@ worker(void *context)
 		uint64_t loop_zupd_ns = stream_ticks_to_ns(
 		    __atomic_load_n(&s->zoom_update_mach, __ATOMIC_ACQUIRE), tb);
 		float loop_zoom = stream_read_zoom_atomic(s);
-		bool zoom_hold_isz_loop = cam_zoom_drag_guard_is_isz_held(&zguard, loop_zoom,
+		bool zoom_drag_held = cam_zoom_drag_guard_is_isz_held(&zguard, loop_zoom,
 		    loop_now_ns, loop_zupd_ns);
+		bool zoom_hold_isz_loop = cam_zoom_should_hold_isz(active_mode, loop_zoom, zoom_drag_held);
 		uint32_t want_mode = stream_desired_hw_mode(s, active_mode,
 		    burst_have > 0u || hdr_brk.active || zoom_hold_isz_loop);
 		if (zoom_hold_isz_loop) {
@@ -4061,6 +4394,11 @@ worker(void *context)
 			if (s->still_queue != NULL) {
 				dispatch_sync(s->still_queue, ^{});
 			}
+			pthread_mutex_lock(&s->lock);
+			for (int oi = 0; oi < OUTPUTS; oi++) {
+				let_go(&s->out[oi]);
+			}
+			pthread_mutex_unlock(&s->lock);
 			isp_spectra_shutdown();
 			camera_native_stop(device);
 			device = camera_native_open_mode(s->camera->sensor, want_mode, &next_prof);
@@ -4798,7 +5136,7 @@ worker(void *context)
 			}
 		}
 		mark[3] = mach_absolute_time();
-		s->frames++;
+		uint64_t cur_frames = __atomic_add_fetch(&s->frames, 1ULL, __ATOMIC_RELAXED);
 
 		/* Strictly monotonic wall-clock-locked timestamp (<= 2 ms drift) for AVAssetWriter / CoreAudio */
 		uint64_t pts_ticks = stream_ns_to_ticks(synced_pts_ns, tb);
@@ -4843,8 +5181,14 @@ worker(void *context)
 		bool need_pre_shutter_polish = false;
 		if (in_mfnr_burst) {
 			hold_still = true;
-		} else if (s->stills_wanted > 0 && !s->still_redeye_wanted && s->still_flash_wanted && s->torch >= 0) {
-			if (!s->flash_lit) {
+		} else if (s->stills_wanted > 0 && !s->still_redeye_wanted && s->still_flash_wanted &&
+		    (s->torch >= 0 || s->torch_capable)) {
+			if (s->torch < 0 && s->torch_capable) {
+				s->torch = open("/dev/redwood-torch", O_RDWR | O_CLOEXEC);
+			}
+			if (s->torch < 0) {
+				s->still_flash_wanted = false;
+			} else if (!s->flash_lit) {
 				bool used_legacy = false;
 				if (flash_strobe_fire(s->torch, REDWOOD_TORCH_STROBE_PREFLASH, 200u, 350u, &used_legacy)) {
 					s->flash_lit = true;
@@ -5443,7 +5787,7 @@ worker(void *context)
 			pace_from = got;
 			longest = work = rendering = 0;
 		}
-		if (s->frames == 1 || s->frames == 10 || s->frames == 30 || s->frames == 60 || s->frames % 300 == 0) {
+		if (cur_frames == 1 || cur_frames == 10 || cur_frames == 30 || cur_frames == 60 || cur_frames % 300 == 0) {
 			say("frame %llu: s%u %ux%u RAW10, green %.0f above black; wb R %.2f B %.2f; exp=%u gain=%#x vts=%u focus=%#x dgain=%.2f",
 			    (unsigned long long)f->sequence, f->sensor, f->width, f->height, st.mean[1], isp.wb[0], isp.wb[2],
 			    f->exposure_lines, f->gain, f->frame_lines, f->focus, isp.digital);
@@ -5453,7 +5797,7 @@ worker(void *context)
 		cam_warm_save(s->camera->sensor, active_mode, &last_warm_frame, &isp,
 		    lux, cct, &af, auto_fps.lowlight_30fps);
 	}
-	if (sp_m3_hdr_bracket_abort(&hdr_brk)) {
+	if (sp_m3_hdr_bracket_abort(&hdr_brk) && device >= 0) {
 		struct redwood_camera_command rc_exp = { 0 };
 		rc_exp.command = REDWOOD_CAMERA_EXPOSURE;
 		rc_exp.a = hdr_brk.base_lines;
@@ -5490,24 +5834,38 @@ worker(void *context)
 	s->still_flash_wanted = false;
 	s->still_redeye_wanted = false;
 	s->still_night_wanted = false;
-	pthread_mutex_unlock(&s->lock);
-	if (s->state == CAM_STREAM_ACTIVE) {
-		s->state = CAM_STREAM_FAULTED;
+	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) {
+		__atomic_store_n(&s->state, CAM_STREAM_FAULTED, __ATOMIC_RELEASE);
 	}
+	uint64_t end_frames = __atomic_load_n(&s->frames, __ATOMIC_RELAXED);
+	pthread_mutex_unlock(&s->lock);
 	if (pacing_mon.delivered_frames > 0ULL) {
 		char pbuf[280];
 		if (cam_pacing_mon_format(&pacing_mon, pbuf, sizeof(pbuf)) > 0) {
 			say("stop %s", pbuf);
 		}
 	}
-	say("the frames stopped (%llu)", (unsigned long long)s->frames);
+	say("the frames stopped (%llu)", (unsigned long long)end_frames);
 	return NULL;
 }
 
 /* Frames are read from the kernel from the graph's Start of a stream until its Stop. */
 #define MAX_STREAMS 3
+static pthread_mutex_t g_all_streams_lock = PTHREAD_MUTEX_INITIALIZER;
 static CMBaseObjectRef all_streams[MAX_STREAMS];
 static OSStatus stream_stop(CMBaseObjectRef o);
+
+static void
+stream_unregister_global(CMBaseObjectRef o)
+{
+	pthread_mutex_lock(&g_all_streams_lock);
+	for (int i = 0; i < MAX_STREAMS; i++) {
+		if (all_streams[i] == o) {
+			all_streams[i] = NULL;
+		}
+	}
+	pthread_mutex_unlock(&g_all_streams_lock);
+}
 
 static OSStatus
 stream_start(CMBaseObjectRef o)
@@ -5517,31 +5875,67 @@ stream_start(CMBaseObjectRef o)
 	if (!s->profile.valid) {
 		return ERR_NOT_AVAILABLE;
 	}
-	if (s->state == CAM_STREAM_FAULTED && s->worker_started) {
-		pthread_join(s->worker, NULL);
-		s->worker_started = false;
-		s->state = CAM_STREAM_STOPPED;
-	}
-	if (s->state == CAM_STREAM_ACTIVE) {
-		return 0;
-	}
+
+	/* Snapshot & CFRetain active peer streams under g_all_streams_lock before stopping them
+	 * outside both g_all_streams_lock and s->lock (zero AB-BA deadlock, zero peer UAF). */
+	CMBaseObjectRef peers[MAX_STREAMS] = { NULL };
+	int npeers = 0;
+	pthread_mutex_lock(&g_all_streams_lock);
 	for (int i = 0; i < MAX_STREAMS; i++) {
-		if (all_streams[i] != NULL && all_streams[i] != o &&
-		    stream_of(all_streams[i])->state != CAM_STREAM_STOPPED) {
-			say("stream: the %s's frames stop for the %s's", stream_of(all_streams[i])->camera->name, s->camera->name);
-			(void)stream_stop(all_streams[i]);
+		if (all_streams[i] != NULL && all_streams[i] != o) {
+			peers[npeers++] = (CMBaseObjectRef)CFRetain(all_streams[i]);
 		}
 	}
-	s->state = CAM_STREAM_ACTIVE;
-	s->frames = 0;
+	pthread_mutex_unlock(&g_all_streams_lock);
+	for (int i = 0; i < npeers; i++) {
+		struct stream *ps = stream_of(peers[i]);
+		pthread_mutex_lock(&ps->lock);
+		bool peer_busy = (__atomic_load_n(&ps->state, __ATOMIC_ACQUIRE) != CAM_STREAM_STOPPED) ||
+		    ps->worker_started || ps->worker_joining;
+		pthread_mutex_unlock(&ps->lock);
+		if (peer_busy) {
+			say("stream: the %s's frames stop for the %s's", ps->camera->name, s->camera->name);
+			(void)stream_stop(peers[i]);
+		}
+		CFRelease(peers[i]);
+	}
+
+	pthread_mutex_lock(&s->lock);
+	for (;;) {
+		while (s->worker_joining) {
+			pthread_cond_wait(&s->worker_done_cond, &s->lock);
+		}
+		if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_FAULTED && s->worker_started) {
+			s->worker_joining = true;
+			pthread_mutex_unlock(&s->lock);
+			pthread_join(s->worker, NULL);
+			pthread_mutex_lock(&s->lock);
+			s->worker_started = false;
+			s->worker_joining = false;
+			__atomic_store_n(&s->state, CAM_STREAM_STOPPED, __ATOMIC_RELEASE);
+			pthread_cond_broadcast(&s->worker_done_cond);
+			continue;
+		}
+		break;
+	}
+	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE) {
+		pthread_mutex_unlock(&s->lock);
+		return 0;
+	}
+	stream_ensure_still_queues_locked(s);
+	__atomic_store_n(&s->state, CAM_STREAM_ACTIVE, __ATOMIC_RELEASE);
+	__atomic_store_n(&s->frames, 0ULL, __ATOMIC_RELAXED);
 	s->still_wait_frames = 0;
 	s->still_af_retried = false;
-	say("stream: the graph starts the stream (format %d)", s->format_index);
+	int fmt_idx = s->format_index;
 	if (pthread_create(&s->worker, NULL, worker, o) != 0) {
-		s->state = CAM_STREAM_STOPPED;
+		__atomic_store_n(&s->state, CAM_STREAM_STOPPED, __ATOMIC_RELEASE);
+		pthread_mutex_unlock(&s->lock);
 		return ERR_UNSUPPORTED;
 	}
 	s->worker_started = true;
+	pthread_mutex_unlock(&s->lock);
+	say("stream: the graph starts the stream (format %d)", fmt_idx);
 	return 0;
 }
 
@@ -5549,19 +5943,52 @@ static OSStatus
 stream_stop(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
-	bool had_worker = s->worker_started;
+	enum cam_stop_action act;
+	bool had_worker = false;
+	uint64_t snap_frames = 0ULL;
+	uint64_t snap_delivered = 0ULL;
 
-	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)s->frames,
-	    (unsigned long long)s->out[0].delivered);
 	pthread_mutex_lock(&s->lock);
-	s->state = CAM_STREAM_STOPPED;
-	for (int i = 0; i < OUTPUTS; i++) {
-		let_go(&s->out[i]);
+	for (;;) {
+		bool has_held = false;
+		for (int i = 0; i < OUTPUTS && !has_held; i++) {
+			for (unsigned h = 0; h < HELD; h++) {
+				if (s->out[i].held[h] != NULL) {
+					has_held = true;
+					break;
+				}
+			}
+		}
+		int st_val = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+		uint64_t cur_f = __atomic_load_n(&s->frames, __ATOMIC_RELAXED);
+		bool has_pending = has_held || cur_f != 0ULL ||
+		    s->flash_lit || s->stills_wanted != 0u || s->still_flash_wanted ||
+		    s->pano_active || s->isz_active;
+		act = cam_life_begin_stop(&st_val, s->worker_started, &s->worker_joining,
+		    has_pending, &s->idle_teardowns, &s->active_stops);
+		if (act == CAM_STOP_WAIT_JOINER) {
+			pthread_cond_wait(&s->worker_done_cond, &s->lock);
+			continue;
+		}
+		if (act == CAM_STOP_IDLE_NOOP) {
+			pthread_mutex_unlock(&s->lock);
+			return 0;
+		}
+		__atomic_store_n(&s->state, st_val, __ATOMIC_RELEASE);
+		had_worker = (act == CAM_STOP_JOIN_WORKER);
+		snap_frames = cur_f;
+		snap_delivered = __atomic_load_n(&s->out[0].delivered, __ATOMIC_RELAXED);
+		for (int i = 0; i < OUTPUTS; i++) {
+			let_go(&s->out[i]);
+		}
+		break;
 	}
 	pthread_mutex_unlock(&s->lock);
-	if (s->worker_started) {
+
+	say("stream: stop (%llu frames, %llu pictures given)", (unsigned long long)snap_frames,
+	    (unsigned long long)snap_delivered);
+	if (had_worker) {
 		pthread_join(s->worker, NULL);
-		s->worker_started = false;
 	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		isp_tnr_destroy(&s->out[i].tnr);
@@ -5569,6 +5996,10 @@ stream_stop(CMBaseObjectRef o)
 	cam_zsl_ring_destroy(&s->zsl_ring);
 	cam_pano_destroy(&s->pano_ctx);
 	pthread_mutex_lock(&s->lock);
+	if (had_worker) {
+		s->worker_started = false;
+		s->worker_joining = false;
+	}
 	/* Second pass after worker join guarantees zero leaked IOSurface buffers from any
 	 * in-flight unlocked deliver_ex() racing with stop or front<->rear hot-switch. */
 	for (int i = 0; i < OUTPUTS; i++) {
@@ -5603,6 +6034,10 @@ stream_stop(CMBaseObjectRef o)
 	s->stills_wanted = 0;
 	s->still_wait_frames = 0;
 	s->still_af_retried = false;
+	__atomic_store_n(&s->frames, 0ULL, __ATOMIC_RELAXED);
+	if (had_worker) {
+		pthread_cond_broadcast(&s->worker_done_cond);
+	}
 	pthread_mutex_unlock(&s->lock);
 	return 0;
 }
@@ -5676,20 +6111,24 @@ stream_ensure_image_color_attachments(const struct stream *s, CVImageBufferRef i
 		return;
 	}
 	CFTypeRef cur_cp = CVBufferCopyAttachment(image, kCVImageBufferColorPrimariesKey, NULL);
+	CFTypeRef cur_ym = CVBufferCopyAttachment(image, kCVImageBufferYCbCrMatrixKey, NULL);
 	CFTypeRef cur_tf = CVBufferCopyAttachment(image, kCVImageBufferTransferFunctionKey, NULL);
-	bool need_stamp = (cur_cp == NULL || cur_tf == NULL);
+	bool need_stamp = (cur_cp == NULL || cur_ym == NULL || cur_tf == NULL);
 	if (!need_stamp && (ctag == CAM_COLOR_TAG_BT2020_HLG || ctag == CAM_COLOR_TAG_BT2020_PQ)) {
 		CFStringRef want_tf = (ctag == CAM_COLOR_TAG_BT2020_PQ)
 		    ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ
 		    : kCVImageBufferTransferFunction_ITU_R_2100_HLG;
 		if (CFGetTypeID(cur_cp) != CFStringGetTypeID() ||
 		    !CFEqual(cur_cp, kCVImageBufferColorPrimaries_ITU_R_2020) ||
+		    CFGetTypeID(cur_ym) != CFStringGetTypeID() ||
+		    !CFEqual(cur_ym, kCVImageBufferYCbCrMatrix_ITU_R_2020) ||
 		    CFGetTypeID(cur_tf) != CFStringGetTypeID() ||
 		    !CFEqual(cur_tf, want_tf)) {
 			need_stamp = true;
 		}
 	}
 	if (cur_cp != NULL) CFRelease(cur_cp);
+	if (cur_ym != NULL) CFRelease(cur_ym);
 	if (cur_tf != NULL) CFRelease(cur_tf);
 	if (need_stamp) {
 		CFDictionaryRef ca = (ctag == CAM_COLOR_TAG_BT2020_HLG) ? colour_attachments_hlg() :
@@ -5754,6 +6193,7 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
 static OSStatus
 stream_invalidate(CMBaseObjectRef o)
 {
+	stream_unregister_global(o);
 	(void)stream_stop(o);
 	return 0;
 }
@@ -5763,47 +6203,58 @@ stream_finalize(CMBaseObjectRef o)
 {
 	struct stream *s = stream_of(o);
 
+	stream_unregister_global(o);
 	(void)stream_stop(o);
-	for (int i = 0; i < MAX_STREAMS; i++) {
-		if (all_streams[i] == o) {
-			all_streams[i] = NULL;
-		}
-	}
 	for (int i = 0; i < OUTPUTS; i++) {
 		if (s->out[i].config) {
 			CFRelease(s->out[i].config);
+			s->out[i].config = NULL;
 		}
 		if (s->out[i].handler) {
 			CFRelease(s->out[i].handler);
+			s->out[i].handler = NULL;
 		}
 	}
 	if (s->formats) {
 		CFRelease(s->formats);
+		s->formats = NULL;
 	}
 	if (s->supported) {
 		CFRelease(s->supported);
+		s->supported = NULL;
 	}
 	if (s->face_config) {
 		CFRelease(s->face_config);
+		s->face_config = NULL;
 	}
 	if (s->meta_config) {
 		CFRelease(s->meta_config);
+		s->meta_config = NULL;
 	}
 	if (s->metadata) {
 		CFRelease(s->metadata);
+		s->metadata = NULL;
 	}
 	if (s->still_queue != NULL) {
 		dispatch_release(s->still_queue);
+		s->still_queue = NULL;
 	}
 	if (s->still_deliver_queue != NULL) {
 		dispatch_release(s->still_deliver_queue);
+		s->still_deliver_queue = NULL;
 	}
 	for (int i = 0; i < STILL_POOL_SLOTS; i++) {
 		free(s->still_pool[i].buf);
+		s->still_pool[i].buf = NULL;
+		s->still_pool[i].cap = 0;
 	}
 	if (s->torch >= 0) {
 		close(s->torch);
+		s->torch = -1;
 	}
+	pthread_cond_destroy(&s->worker_done_cond);
+	pthread_mutex_destroy(&s->metadata_lock);
+	pthread_mutex_destroy(&s->lock);
 }
 
 static CFStringRef
@@ -5821,7 +6272,7 @@ static const struct stream_vtable stream_vtable = { NULL, &stream_base, &stream_
 
 static CMBaseObjectRef
 stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef port,
-    const struct redwood_camera_profile *profile, int torch_fd)
+    const struct redwood_camera_profile *profile, bool torch_capable)
 {
 	CMBaseObjectRef o = NULL;
 	struct stream *s;
@@ -5834,13 +6285,14 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	memset(s, 0, sizeof(*s));
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
-	dispatch_queue_attr_t still_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
-	    QOS_CLASS_USER_INITIATED, 0);
-	s->still_queue = dispatch_queue_create("redwood-camera-still", still_attr);
-	s->still_deliver_queue = dispatch_queue_create("redwood-camera-still-deliver", still_attr);
-	s->torch = torch_fd;
+	pthread_cond_init(&s->worker_done_cond, NULL);
+	/* Wave 14: still_queue/still_deliver_queue and /dev/redwood-torch fd are created lazily
+	 * on actual stream_start() / TorchLevel use (0 queues & 0 fds during 5s idle probes). */
+	s->torch = -1;
+	s->torch_capable = torch_capable;
 	s->zoom = 1.0f;
-	s->zoom_bits = 0x3f800000u; /* IEEE-754 1.0f */
+	s->zoom_bits = 0x3f800000u;        /* IEEE-754 1.0f */
+	s->zoom_anchor_bits = 0x3f800000u; /* IEEE-754 1.0f */
 	s->zoom_logged = 1.0f;
 	s->exposure_bias = s->said_bias = 256;
 	s->af_search = (struct af_search){ 9, { 13, 42, 72, 102, 132, 162, 193, 224, 255 }, true, 2, 48 / 256.0f,
@@ -5860,22 +6312,12 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	if (profile != NULL && profile->valid) {
 		s->profile = *profile;
 		s->min_fps = s->max_fps = profile->fps_milli / 1000.0;
-		s->formats = build_v53_stream_formats(profile->sensor, profile->width, profile->height,
-		    s->max_fps, camera->field_of_view);
-		CFMutableDictionaryRef sup = (CFMutableDictionaryRef)supported(stream_props,
-		    sizeof(stream_props) / sizeof(stream_props[0]));
-
-		if (torch_fd >= 0) {
-			CFMutableDictionaryRef tprop = (CFMutableDictionaryRef)new_dict();
-
-			put(tprop, "PropertyType", CFRetain(CFSTR("Number")));
-			put(tprop, "ReadWriteStatus", CFRetain(CFSTR("ReadWrite")));
-			put(sup, "TorchLevel", tprop);
-		}
-		s->supported = sup;
+		s->formats = build_v53_stream_formats_cached(profile->sensor, profile->width, profile->height,
+		    profile->fps_milli, camera->field_of_view);
+		s->supported = stream_supported_cached(true, torch_capable);
 	} else {
-		s->formats = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
-		s->supported = supported(torch_props, sizeof(torch_props) / sizeof(torch_props[0]));
+		s->formats = empty_formats_cached();
+		s->supported = stream_supported_cached(false, torch_capable);
 	}
 	return o;
 }
