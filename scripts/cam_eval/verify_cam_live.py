@@ -2492,15 +2492,19 @@ def export_cam_bundle(
 ) -> Dict[str, Any]:
     """Export self-contained tamper-evident pure-LF camera bundle (`nx789j.cam.bundle.v1` + `SHA256SUMS.txt`)."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    (bundle_dir / "cam_verdict.json").write_text(
-        json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
-    )
+    res_json_txt = json.dumps(res, indent=2, ensure_ascii=False) + "\n"
+    (bundle_dir / "cam_verdict.json").write_text(res_json_txt, encoding="utf-8", newline="\n")
     (bundle_dir / "cam_report.md").write_text(
         render_report_markdown(res, title=title), encoding="utf-8", newline="\n"
     )
     (bundle_dir / "cam_report.html").write_text(
         render_report_html(res, title=title), encoding="utf-8", newline="\n"
     )
+    if str(res.get("schema") or "") == TREND_SCHEMA:
+        (bundle_dir / "cam_trend.json").write_text(res_json_txt, encoding="utf-8", newline="\n")
+        (bundle_dir / "cam_trend.csv").write_text(
+            format_camera_trend_csv(res), encoding="utf-8", newline="\n"
+        )
 
     artifacts: List[Dict[str, Any]] = []
     for fp in sorted(bundle_dir.rglob("*")):
@@ -2548,12 +2552,11 @@ def verify_cam_bundle(
         if not ok:
             failures.append(f"{name}: {detail}")
 
-    req_core = ("cam_verdict.json", "cam_report.md", "cam_report.html", "bundle_manifest.json", "SHA256SUMS.txt")
+    req_core = ["cam_verdict.json", "cam_report.md", "cam_report.html", "bundle_manifest.json", "SHA256SUMS.txt"]
     man: Dict[str, Any] = {}
     man_ok = False
     missing_core: List[str] = []
     if bundle_dir.is_dir():
-        missing_core = [f for f in req_core if not (bundle_dir / f).is_file()]
         mp = bundle_dir / "bundle_manifest.json"
         if mp.is_file():
             try:
@@ -2566,6 +2569,9 @@ def verify_cam_bundle(
                 )
             except Exception:
                 man_ok = False
+        if man_ok and man.get("source_schema") == TREND_SCHEMA:
+            req_core.extend(["cam_trend.json", "cam_trend.csv"])
+        missing_core = [f for f in req_core if not (bundle_dir / f).is_file()]
     _chk(
         "bundle_dir_and_manifest_valid",
         bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
@@ -2623,7 +2629,7 @@ def verify_cam_bundle(
     cr_files: List[str] = []
     if bundle_dir.is_dir():
         for fp in sorted(bundle_dir.rglob("*")):
-            if fp.is_file() and fp.suffix.lower() in (".json", ".md", ".html", ".txt") and b"\r" in fp.read_bytes():
+            if fp.is_file() and fp.suffix.lower() in (".json", ".md", ".html", ".txt", ".csv") and b"\r" in fp.read_bytes():
                 cr_files.append(fp.relative_to(bundle_dir).as_posix())
     _chk("pure_lf_all_text_artifacts", bundle_dir.is_dir() and len(cr_files) == 0, f"cr_files={cr_files[:5]}")
 
@@ -2721,7 +2727,21 @@ def run_offline_bundle_suite() -> Dict[str, Any]:
         if not v2["overall_pass"]:
             all_ok = False
 
-        # 5 Negative anti-tamper guards (ALL MUST BE CAUGHT)
+        # Positive 3: Export & verify multi-wave camera trend signed bundle (incl. cam_trend.json + cam_trend.csv)
+        b3 = tdp / "b_trend"
+        export_cam_bundle(run_offline_trend_suite(), b3)
+        v3 = verify_cam_bundle(b3, require_pass=True)
+        scenarios["export-and-verify-trend-bundle"] = {
+            "verdict": v3["verdict"],
+            "checks_passed": v3["checks_passed"],
+            "checks_failed": v3["checks_failed"],
+        }
+        total_passed += v3["checks_passed"]
+        total_failed += v3["checks_failed"]
+        if not v3["overall_pass"]:
+            all_ok = False
+
+        # 6 Negative anti-tamper guards (ALL MUST BE CAUGHT)
         orig_md = (b1 / "cam_report.md").read_bytes()
         orig_html = (b1 / "cam_report.html").read_bytes()
 
@@ -2757,6 +2777,14 @@ def run_offline_bundle_suite() -> Dict[str, Any]:
         c5 = not verify_cam_bundle(b_fail, require_pass=True)["overall_pass"]
         neg_guards["tamper_fail_bundle_require_pass"] = "CAUGHT" if c5 else "MISSED"
 
+        # N6: CRLF injected into cam_trend.csv inside signed trend bundle
+        orig_csv = (b3 / "cam_trend.csv").read_bytes()
+        (b3 / "cam_trend.csv").write_bytes(orig_csv.replace(b"\n", b"\r\n"))
+        v3_bad = verify_cam_bundle(b3)
+        (b3 / "cam_trend.csv").write_bytes(orig_csv)
+        c6 = (not v3_bad["overall_pass"]) and any("pure_lf_all_text_artifacts" in f for f in v3_bad["failures"])
+        neg_guards["tamper_trend_csv_crlf"] = "CAUGHT" if c6 else "MISSED"
+
         for st in neg_guards.values():
             if st == "CAUGHT":
                 total_passed += 1
@@ -2777,14 +2805,62 @@ def run_offline_bundle_suite() -> Dict[str, Any]:
     }
 
 
+def _natural_wave_sort_key(text: str) -> List[Tuple[int, Any]]:
+    """Natural chronological sort key so `v58-wave2` precedes `v58-wave10`."""
+    out: List[Tuple[int, Any]] = []
+    for tok in re.split(r"(\d+)", str(text)):
+        if not tok:
+            continue
+        if tok.isdigit():
+            out.append((0, int(tok)))
+        else:
+            out.append((1, tok.lower()))
+    return out
+
+
 def _parse_trend_labeled_path(spec: str) -> Tuple[str, pathlib.Path]:
-    """Parse `[LABEL=]PATH` safely across POSIX and Windows paths."""
+    """Parse `[LABEL=]PATH` safely across POSIX and Windows paths (JSON file or signed bundle dir)."""
     if "=" in spec:
         left, right = spec.split("=", 1)
         if left.strip() and right.strip() and not pathlib.Path(spec).exists():
             return left.strip(), pathlib.Path(right.strip())
     p = pathlib.Path(spec)
-    return p.stem, p
+    if p.is_dir():
+        return p.name, p
+    lbl = p.parent.name if p.name.lower() == "cam_verdict.json" else p.stem
+    return lbl, p
+
+
+def _load_camera_trend_input_path(fp: pathlib.Path) -> Dict[str, Any]:
+    """Load a single wave camera report from either a JSON file or an exported camera bundle dir."""
+    target = (fp / "cam_verdict.json") if fp.is_dir() else fp
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def discover_camera_trend_inputs(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively scan `trend_dir` for `nx789j.cam.verify.v1`/`.series.v1` JSONs & signed camera bundles in natural wave order."""
+    if not trend_dir.exists():
+        return []
+    found: List[Tuple[str, str, Dict[str, Any]]] = []
+    skip_names = {"bundle_manifest.json", "cam_trend.json"}
+    for fp in sorted(trend_dir.rglob("*.json")):
+        if not fp.is_file() or fp.name.lower() in skip_names or fp.name.endswith("_SEALED_KEY.json"):
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        sch = str(obj.get("schema") or "")
+        if sch not in (VERIFY_SCHEMA, SERIES_SCHEMA):
+            continue
+        raw_lbl = str(obj.get("wave_name") or "").strip()
+        if not raw_lbl:
+            raw_lbl = fp.parent.name if fp.name.lower() == "cam_verdict.json" else fp.stem
+        found.append((raw_lbl, fp.as_posix(), obj))
+    found.sort(key=lambda item: (_natural_wave_sort_key(item[0]), _natural_wave_sort_key(item[1])))
+    return [(lbl, obj) for lbl, _, obj in found]
 
 
 def _render_cam_trend_svg(rows: Sequence[Dict[str, Any]]) -> str:
@@ -3114,7 +3190,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Zero-write read-only NX789J live camera contract verifier (nx789j.cam.verify.v1)"
     )
     ap.add_argument("--compare", nargs=2, type=pathlib.Path, metavar=("BASE_JSON", "CAND_JSON"), help="Read-only cross-wave diff between two verify_cam_live JSON reports (nx789j.cam.diff.v1; exits 2 on regression)")
-    ap.add_argument("--trend", nargs="+", metavar="[LABEL=]WAVE_JSON", help="Read-only multi-wave evolution trend across >=2 verify_cam_live JSON reports (nx789j.cam.trend.v1; exits 2 on regression)")
+    ap.add_argument("--trend", nargs="+", metavar="[LABEL=]WAVE_JSON_OR_BUNDLE", help="Read-only multi-wave evolution trend across >=2 verify_cam_live JSON reports or signed camera bundle dirs (nx789j.cam.trend.v1; exits 2 on regression)")
+    ap.add_argument("--trend-dir", type=pathlib.Path, help="Recursively auto-discover >=2 verify_cam_live JSON reports or signed camera bundle dirs in natural wave order (nx789j.cam.trend.v1; exits 2 on regression)")
     ap.add_argument("--csv-out", type=pathlib.Path, help="Write pure-LF RFC-4180 CSV ledger (for --trend or --offline-fixture trend-all)")
     ap.add_argument("--offline-fixture", choices=ALL_FIXTURES, help="Run deterministic offline CI fixture suite")
     ap.add_argument("--stdin", action="store_true", help="Read combined camera telemetry stream from stdin")
@@ -3167,11 +3244,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         b_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
         c_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
         res = compare_camera_reports(b_obj, c_obj)
-    elif args.trend:
+    elif args.trend or args.trend_dir:
         t_entries: List[Tuple[str, Dict[str, Any]]] = []
-        for spec in args.trend:
-            lbl, fp = _parse_trend_labeled_path(spec)
-            t_entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
+        if args.trend_dir:
+            t_entries.extend(discover_camera_trend_inputs(args.trend_dir))
+        if args.trend:
+            for spec in args.trend:
+                lbl, fp = _parse_trend_labeled_path(spec)
+                t_entries.append((lbl, _load_camera_trend_input_path(fp)))
         res = build_camera_trend(t_entries)
     elif args.offline_fixture:
         res = run_offline_suite(args.offline_fixture)
@@ -3250,7 +3330,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.csv_out.write_text(format_camera_trend_csv(res), encoding="utf-8", newline="\n")
     if args.export_bundle:
         export_cam_bundle(res, args.export_bundle, title=args.report_title)
-    if args.compare or args.trend:
+    if args.compare or args.trend or args.trend_dir:
         return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
 

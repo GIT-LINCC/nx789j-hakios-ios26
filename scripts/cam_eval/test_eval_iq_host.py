@@ -4626,11 +4626,13 @@ class TestEvalIQ(unittest.TestCase):
         self.assertEqual(obj["schema"], "nx789j.cam.bundle_verify.v1")
         self.assertEqual(obj["verdict"], "PASS")
         self.assertTrue(obj["overall_pass"])
-        self.assertEqual(obj["checks_passed"], 19)
+        self.assertGreaterEqual(obj["checks_passed"], 27)
         self.assertEqual(obj["checks_failed"], 0)
         self.assertIn("export-and-verify-wave10-diag", obj["scenarios"])
+        self.assertIn("export-and-verify-trend-bundle", obj["scenarios"])
         ng = obj["negative_guards"]
-        self.assertEqual(len(ng), 5)
+        self.assertGreaterEqual(len(ng), 6)
+        self.assertEqual(ng.get("tamper_trend_csv_crlf"), "CAUGHT")
         self.assertTrue(all(v == "CAUGHT" for v in ng.values()), ng)
 
         # Wave 9 (neon_kernels=11) -> Wave 10 (neon_kernels=16) upgrade & downgrade guard
@@ -5271,6 +5273,209 @@ class TestEvalIQ(unittest.TestCase):
 
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 108)
+
+    def test_109_fleet_trend_csv_svg_and_regression_gate_for_subsystem_trends(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        diff_cam = {"schema": "nx789j.cam.diff.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 16, "checks_failed": 0}
+        ba_cam = {"schema": "nx789j.cam.bundle_verify.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "checks_passed": 27, "checks_failed": 0}
+        tr_cam = {"schema": "nx789j.cam.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 11, "checks_failed": 0}
+        tr_fan = {"schema": "nx789j.fan.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 5, "checks_failed": 0}
+        tr_bb = {"schema": "nx789j.baseband.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "matched": 3, "total": 3}
+
+        f_w30 = fd.build_fleet_summary([("c", sub_cam), ("dc", diff_cam), ("bc", ba_cam)])
+        f_w31 = fd.build_fleet_summary([("c", sub_cam), ("dc", diff_cam), ("bc", ba_cam), ("tc", tr_cam), ("tf", tr_fan)])
+        f_w32 = fd.build_fleet_summary([("c", sub_cam), ("dc", diff_cam), ("bc", ba_cam), ("tc", tr_cam), ("tf", tr_fan), ("tb", tr_bb)])
+        f_drop = fd.build_fleet_summary([("c", sub_cam), ("dc", diff_cam), ("bc", ba_cam), ("tc", tr_cam)])
+
+        with tempfile.TemporaryDirectory(prefix="test_ftr_trends_") as td:
+            tdp = pathlib.Path(td)
+            p30, p31, p32, pdrop = tdp / "w30.json", tdp / "w31.json", tdp / "w32.json", tdp / "w33_drop.json"
+            for p, obj in ((p30, f_w30), (p31, f_w31), (p32, f_w32), (pdrop, f_drop)):
+                p.write_text(json.dumps(obj), encoding="utf-8", newline="\n")
+
+            csv_p, html_p, md_p, json_p = tdp / "ft.csv", tdp / "ft.html", tdp / "ft.md", tdp / "ft.json"
+            r_ok = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-wave30={p30}", f"v58-wave31={p31}", f"v58-wave32={p32}",
+                    "--csv-out", str(csv_p), "--html-out", str(html_p), "--md-out", str(md_p), "--json-out", str(json_p),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            led = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertTrue(led["overall_pass"])
+            self.assertEqual(led["latest_trends_pass"], 3)
+            self.assertEqual(led["latest_trends_total"], 3)
+            self.assertEqual(led["net_trends_delta"], 3)
+            csv_raw = csv_p.read_bytes()
+            self.assertEqual(csv_raw.count(b"\r"), 0)
+            csv_txt = csv_raw.decode("utf-8")
+            self.assertIn("trends_pass,trends_total,trends_fail", csv_txt)
+            html_txt = html_p.read_text(encoding="utf-8")
+            self.assertEqual(html_txt.count("\r"), 0)
+            self.assertNotIn("<script", html_txt.lower())
+            self.assertNotIn("http://", html_txt.lower())
+            self.assertNotIn("https://", html_txt.lower())
+            self.assertIn("Multi-Wave Trend Gates Passing", html_txt)
+            self.assertIn("T3", html_txt)
+            md_txt = md_p.read_text(encoding="utf-8")
+            self.assertIn("| Trends |", md_txt)
+            self.assertIn("Trends: `3/3` (`+3` net)", md_txt)
+
+            # Silent drop in passing trend gates (3 -> 1) MUST exit 2 and mark REGRESSED
+            bad_json_p = tdp / "ft_bad.json"
+            r_bad = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--fleet-trend", f"v58-wave32={p32}", f"v58-wave33={pdrop}",
+                    "--json-out", str(bad_json_p),
+                    "--fail-on-regression",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            led_bad = json.loads(bad_json_p.read_text(encoding="utf-8"))
+            self.assertFalse(led_bad["overall_pass"])
+            self.assertEqual(led_bad["rows"][-1]["trend_status"], "REGRESSED")
+
+    def test_110_verify_cam_live_trend_dir_natural_wave_order_and_signed_bundle_discovery(self) -> None:
+        import verify_cam_live as vcl
+
+        pw7, sw7, psw7, cw7, lw7, profw7 = vcl._make_fixture("v58-wave7-live")
+        dw7 = json.loads(vcl._make_fixture_diag("v58-wave7-live"))
+        r_w2 = vcl.verify_camera_live(
+            "CAM3AD_PING_OK status=0 libs=1 awb=0 aec=0 pdlib=0 sessions=0 f3a=0 fpd=0\n",
+            sw7, psw7, cw7, lw7, expect_profile=profw7,
+        )
+        r_w7 = vcl.verify_camera_live(pw7, sw7, psw7, cw7, lw7, expect_profile=profw7, diag_json_text=json.dumps(dw7))
+        r_w10 = vcl.verify_camera_live(
+            pw7, sw7, psw7, cw7, lw7, expect_profile=profw7,
+            diag_json_text=json.dumps(dict(dw7, neon_kernels=16, daemon_cur_rss_kb=35800)),
+        )
+
+        with tempfile.TemporaryDirectory(prefix="test_vcl_tdir_") as td:
+            tdp = pathlib.Path(td)
+            tdir = tdp / "waves"
+            tdir.mkdir()
+            # Mixed raw JSON + signed camera bundle subdirs + decoy diff/manifest JSONs
+            (tdir / "v58-wave2.json").write_text(json.dumps(r_w2) + "\n", encoding="utf-8", newline="\n")
+            vcl.export_cam_bundle(r_w10, tdir / "v58-wave10")
+            vcl.export_cam_bundle(r_w7, tdir / "v58-wave7")
+            (tdir / "ignore_diff.json").write_text(json.dumps(vcl.compare_camera_reports(r_w2, r_w7)) + "\n", encoding="utf-8", newline="\n")
+
+            csv_p, html_p, md_p = tdp / "dir_trend.csv", tdp / "dir_trend.html", tdp / "dir_trend.md"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--trend-dir", str(tdir),
+                    "--csv-out", str(csv_p), "--report-html", str(html_p), "--report-md", str(md_p),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            obj = json.loads(r.stdout)
+            self.assertEqual(obj["schema"], "nx789j.cam.trend.v1")
+            self.assertTrue(obj["overall_pass"])
+            self.assertEqual([row["wave"] for row in obj["rows"]], ["v58-wave2", "v58-wave7", "v58-wave10"])
+            self.assertEqual(obj["latest_neon_kernels"], 16)
+            self.assertEqual(csv_p.read_bytes().count(b"\r"), 0)
+            self.assertIn("<svg ", html_p.read_text(encoding="utf-8"))
+
+            # Direct --trend with signed camera bundle dir paths MUST also work
+            r_bargs = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--trend", str(tdir / "v58-wave7"), str(tdir / "v58-wave10")],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_bargs.returncode, 0, r_bargs.stdout + r_bargs.stderr)
+            self.assertEqual([row["wave"] for row in json.loads(r_bargs.stdout)["rows"]], ["v58-wave7", "v58-wave10"])
+
+            # Empty --trend-dir MUST fail-closed with exit code 2
+            empty_d = tdp / "empty_waves"
+            empty_d.mkdir()
+            r_empty = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--trend-dir", str(empty_d)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_empty.returncode, 2)
+            self.assertIn("TREND_MIN_WAVES_REQUIRED", r_empty.stdout)
+
+    def test_111_verify_cam_live_trend_7check_signed_bundle_and_fleet_bundle_tree_interop(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_vcl_tbun_") as td:
+            tdp = pathlib.Path(td)
+            root = tdp / "signed_root"
+            bdir = root / "cam_trend_bundle"
+            r_exp = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "trend-all", "--export-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_exp.returncode, 0, r_exp.stdout + r_exp.stderr)
+            for fname in ("cam_verdict.json", "cam_trend.json", "cam_trend.csv", "cam_report.md", "cam_report.html", "bundle_manifest.json", "SHA256SUMS.txt"):
+                fp = bdir / fname
+                self.assertTrue(fp.is_file(), f"missing {fname}")
+                self.assertEqual(fp.read_bytes().count(b"\r"), 0, f"CR found in {fname}")
+
+            r_vb = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_vb.returncode, 0, r_vb.stdout + r_vb.stderr)
+            vb = json.loads(r_vb.stdout)
+            self.assertEqual((vb["checks_passed"], vb["checks_failed"]), (7, 0))
+
+            # Fleet --verify-bundle-tree MUST audit the signed camera trend bundle cleanly (1/1, 7/7 PASS)
+            r_tree = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(root), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_tree.returncode, 0, r_tree.stdout + r_tree.stderr)
+            tj = json.loads(r_tree.stdout)
+            self.assertEqual((tj["bundles_pass"], tj["bundles_total"], tj["checks_passed"]), (1, 1, 7))
+
+            # Tamper guard 1: CRLF injected into cam_trend.csv MUST fail with exit 2
+            orig_csv = (bdir / "cam_trend.csv").read_bytes()
+            (bdir / "cam_trend.csv").write_bytes(orig_csv.replace(b"\n", b"\r\n"))
+            r_crlf = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_crlf.returncode, 2)
+            self.assertIn("pure_lf_all_text_artifacts", r_crlf.stdout)
+            (bdir / "cam_trend.csv").write_bytes(orig_csv)
+
+            # Tamper guard 2: Deleting cam_trend.csv MUST fail Check 1 (bundle_dir_and_manifest_valid)
+            (bdir / "cam_trend.csv").unlink()
+            r_miss = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_miss.returncode, 2)
+            self.assertIn("bundle_dir_and_manifest_valid", r_miss.stdout)
+
+    def test_112_fleet_compare_fleet_trends_diff_rendering_and_112_test_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        sub_cam = {"schema": "nx789j.cam.verify.v1", "verdict": "PASS", "readonly": True, "checks_passed": 85, "checks_failed": 0}
+        tr1 = {"schema": "nx789j.cam.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 11, "checks_failed": 0}
+        tr2 = {"schema": "nx789j.fan.trend.v1", "verdict": "PASS", "overall_pass": True, "readonly": True, "wave_count": 3, "checks_passed": 5, "checks_failed": 0}
+        f_b = fd.build_fleet_summary([("c", sub_cam), ("t1", tr1)])
+        f_c = fd.build_fleet_summary([("c", sub_cam), ("t1", tr1), ("t2", tr2)])
+        diff = fd.compare_fleet_summaries(f_b, f_c)
+        self.assertTrue(diff["overall_pass"])
+        md = fd.render_fleet_diff_markdown(diff)
+        ht = fd.render_fleet_diff_html(diff)
+        self.assertIn("Trends: `1/1 -> 2/2 (+1)`", md)
+        self.assertIn("Trend Gates (Base &rarr; Cand)", ht)
+        self.assertEqual(ht.count("\r"), 0)
+        self.assertNotIn("<script", ht.lower())
+        self.assertNotIn("http://", ht.lower())
+        self.assertNotIn("https://", ht.lower())
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 112)
 
 
 if __name__ == "__main__":
