@@ -164,11 +164,18 @@ def gate1_static_and_lf() -> None:
     assert "rw_store_log_reset_on_boot" in mtxt and "rw_log_tee_appstored" in mtxt
     assert "O_NOFOLLOW | O_CLOEXEC" in mtxt and "S_ISREG(st.st_mode)" in mtxt
     assert "uncompressedSize" in mtxt and "uncompressed-size" in mtxt and "old_disk=%llu uncomp=%llu" in mtxt
-    # Wave 15 hardening invariants: bounded rolling log, sync HTTP timeout race guard, SecItem reentrancy guard, monotonic budget
+    # Wave 15+16 hardening invariants: bounded rolling log, sync HTTP timeout race guard, SecItem reentrancy guard, monotonic budget,
+    # exponential backoff circuit breakers, fairplayd negative-cache storm suppression, main-thread timeout cap & ARC/memory hygiene
     assert "RW_STORE_LOG_TAIL_KEEP_BYTES" in mtxt and "rw_store_log_plan_write" in mtxt and "rw_store_log_tail_offset" in mtxt
     assert "g_store_log_mu" in mtxt and "rw_sync_http_request" in mtxt and "g_sync_http_mu" in mtxt
     assert "t_in_sapd_sign" in mtxt and "t_in_sec_item" in mtxt and "errSecUnimplemented" in mtxt
     assert "g_metal_vfx_mu" in mtxt and "rw_monotonic_ms" in mtxt
+    assert "rw_backoff_is_open" in mtxt and "rw_backoff_record_failure" in mtxt and "rw_backoff_record_success" in mtxt
+    assert "rw_sync_effective_timeout_sec" in mtxt and "pthread_main_np()" in mtxt
+    assert "AMSFairPlayContext" in mtxt and "fairplayContextIDWithError:" in mtxt
+    assert "SSDevice" in mtxt and "_fairPlayDeviceTypeString" in mtxt
+    assert "SSVFairPlaySubscriptionController" in mtxt and "_enumerateSubscriptionInfoUsingBlock:" in mtxt
+    assert "rw_fp_cb_record_fail" in mtxt and "memmem(" in mtxt and "pthread_cond_timedwait_relative_np" in mtxt
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
@@ -212,6 +219,8 @@ def gate1_static_and_lf() -> None:
     assert "RW_FPDEC_MAX_DEBOUNCE_MS" in amtxt and "RW_FPDEC_COOLDOWN_MS" in amtxt and "RW_FPDEC_LOG_TAIL_KEEP_BYTES" in amtxt
     assert "rw_fpdec_debounce_next_timeout_ms" in amtxt and "rw_fpdec_log_tail_offset" in amtxt
     assert "rw_safe_nsstr" in amtxt and "rw_json_escape" in amtxt and "rw_set_socket_flags" in amtxt
+    assert "rw_ani_backoff_is_open" in amtxt and "rw_ani_backoff_on_failure" in amtxt and "rw_ani_backoff_on_success" in amtxt
+    assert "gsa_backoff" in amtxt and "store_backoff" in amtxt and "until_ms" in amtxt
     assert "annibale" not in amtxt.lower()
     fpdec_h = REPO / "userland/redwood_fpdec.h"
     fpdec_c = REPO / "userland/redwood_fpdec.c"
@@ -2642,6 +2651,45 @@ int main(void) {
     rw_fpdec_debounce_on_event(&deb, INT64_MAX - 10LL);
     assert(rw_fpdec_debounce_next_timeout_ms(&deb, INT64_MAX) == 1490LL);
 
+    /* 6. Wave 16 monotonic exponential backoff & main-thread timeout cap */
+    rw_backoff_state_t cb = { 0u, 0LL };
+    assert(!rw_backoff_is_open(&cb, 1000LL));
+    assert(rw_backoff_record_failure(&cb, 1000LL, 2000LL, 16000LL) == 2000LL);
+    assert(rw_backoff_is_open(&cb, 2999LL));
+    assert(!rw_backoff_is_open(&cb, 3000LL));
+    assert(rw_backoff_record_failure(&cb, 3000LL, 2000LL, 16000LL) == 4000LL);
+    assert(rw_backoff_record_failure(&cb, 7000LL, 2000LL, 16000LL) == 8000LL);
+    assert(rw_backoff_record_failure(&cb, 15000LL, 2000LL, 16000LL) == 16000LL);
+    assert(rw_backoff_record_failure(&cb, 31000LL, 2000LL, 16000LL) == 16000LL);
+    /* INT64_MAX overflow immunity */
+    assert(rw_backoff_record_failure(&cb, INT64_MAX - 10LL, 15000LL, 120000LL) == 120000LL);
+    assert(cb.until_ms == INT64_MAX);
+    rw_backoff_record_success(&cb);
+    assert(cb.fail_streak == 0u && !rw_backoff_is_open(&cb, 0LL));
+    assert(rw_backoff_record_failure(NULL, 1000LL, 2000LL, 16000LL) == 0LL);
+    assert(rw_backoff_record_failure(&cb, 1000LL, 0LL, 16000LL) == 0LL);
+
+    assert(rw_sync_effective_timeout_sec(18LL, false) == 18LL);
+    assert(rw_sync_effective_timeout_sec(18LL, true) == 3LL);
+    assert(rw_sync_effective_timeout_sec(2LL, true) == 2LL);
+    assert(rw_sync_effective_timeout_sec(120LL, false) == 60LL);
+    assert(rw_sync_effective_timeout_sec(0LL, false) == 0LL);
+    assert(rw_sync_effective_timeout_sec(-5LL, true) == 0LL);
+
+    rw_ani_backoff_t ab;
+    rw_ani_backoff_init(&ab);
+    assert(!rw_ani_backoff_is_open(&ab, 500LL));
+    assert(rw_ani_backoff_on_failure(&ab, 500LL, 2000LL, 30000LL) == 2000LL);
+    assert(rw_ani_backoff_is_open(&ab, 2499LL) && !rw_ani_backoff_is_open(&ab, 2500LL));
+    assert(rw_ani_backoff_on_failure(&ab, 2500LL, 2000LL, 30000LL) == 4000LL);
+    assert(rw_ani_backoff_on_failure(&ab, 6500LL, 2000LL, 30000LL) == 8000LL);
+    assert(rw_ani_backoff_on_failure(&ab, 14500LL, 2000LL, 30000LL) == 16000LL);
+    assert(rw_ani_backoff_on_failure(&ab, 30500LL, 2000LL, 30000LL) == 30000LL);
+    assert(rw_ani_backoff_on_failure(&ab, INT64_MAX - 5LL, 2000LL, 30000LL) == 30000LL);
+    assert(ab.until_ms == INT64_MAX);
+    rw_ani_backoff_on_success(&ab);
+    assert(!rw_ani_backoff_is_open(&ab, 0LL) && ab.fail_streak == 0u);
+
     puts("WAVE15_STORE_ANI_ASAN_PASS");
     return 0;
 }
@@ -2650,6 +2698,9 @@ int main(void) {
     tsan_body = r"""
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_prov_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_backoff_state_t g_tsan_cb = { 0u, 0LL };
+static rw_ani_backoff_t g_tsan_ab = { 0u, 0LL };
 static rw_prov_slot_meta_t g_slots[RW_ANI_MAX_PROV_SESSIONS];
 static uint32_t g_sid_ctr = 1u;
 static char g_tsan_log[256];
@@ -2714,6 +2765,18 @@ static void *tsan_worker(void *arg) {
         size_t dlen = 0u;
         const char *chk = "4\r\ntest\r\n0\r\n\r\n";
         assert(rw_ani_decode_chunked_bounds((const uint8_t *)chk, strlen(chk), dec, sizeof(dec), &dlen) && dlen == 4u);
+        /* 4. Concurrent circuit-breaker & anisetted backoff state transitions */
+        pthread_mutex_lock(&g_cb_mu);
+        int64_t tms = now * 1000LL + (int64_t)(tid * 37);
+        if ((i + tid) % 5 == 0) {
+            rw_backoff_record_success(&g_tsan_cb);
+            rw_ani_backoff_on_success(&g_tsan_ab);
+        } else if (!rw_backoff_is_open(&g_tsan_cb, tms)) {
+            (void)rw_backoff_record_failure(&g_tsan_cb, tms, 2000LL, 16000LL);
+            (void)rw_ani_backoff_on_failure(&g_tsan_ab, tms, 2000LL, 30000LL);
+        }
+        (void)rw_ani_backoff_is_open(&g_tsan_ab, tms + 100LL);
+        pthread_mutex_unlock(&g_cb_mu);
     }
     return NULL;
 }

@@ -56,8 +56,8 @@ def gate1_static_no_create_la_context() -> None:
     assert "RW_LA_ERR_INVALID_CTX" in txt and "(-10L)" in txt
     assert "RW_LA_ERR_UNKNOWN" in txt and "(-1000L)" in txt
     assert "RW_LA_ERR_PASSCODE_NOT_SET" in txt and "(-5L)" in txt
-    # Wave 15 hardening invariants
-    assert "t_in_ne_hook" in txt and "g_mkb_fail_count" in txt
+    # Wave 15+16 hardening invariants
+    assert "t_in_ne_hook" in txt and "g_mkb_fail_count" in txt and "g_la_fail_count" in txt
     assert "O_CLOEXEC" in txt and "cur_imp == replacement" in txt
 
     pack_txt = PACK_PY.read_text(encoding="utf-8")
@@ -329,6 +329,7 @@ static void reset_counters(void) {
 static void reset_la_cache(void) {
     g_la_ctx_cls = Nil;
     g_la_resolved = 0;
+    g_la_fail_count = 0;
     g_mock_la_preloaded = false;
 }
 
@@ -563,6 +564,17 @@ int main(void) {
     assert(rw_ne_hook_class_method("NEUserNotification", "shouldPromptForLocalAuthentication",
         (IMP)hook_should_prompt_local_auth, &saved_orig) == true);
     assert(saved_orig == (IMP)mock_orig_should_prompt);
+
+    /* Case 7f: Wave 16 LAContext dlopen bounded 3-attempt retry cap (no dlopen storm) */
+    reset_counters();
+    reset_la_cache();
+    g_mock_dlopen_succeeds = false;
+    for (int k = 0; k < 6; k++) {
+        assert(rw_ne_alloc_init_la_context() == nil);
+    }
+    assert(g_dlopen_la_calls == 3 && g_alloc_calls == 0 && g_live_la_objects == 0);
+    g_mock_dlopen_succeeds = true;
+    reset_la_cache();
 
     puts("ASAN_NE26_MOCK_OBJC_PASS");
     return 0;

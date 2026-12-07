@@ -83,6 +83,8 @@ def gate1_static_and_lf() -> None:
     assert "g_fpdec_tmp_seq" in ctxt and "O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC" in ctxt
     assert "O_NONBLOCK" in ctxt and "ends_with_ci" in ctxt
     assert "st.st_mode & (mode_t)0777u" in ctxt
+    assert "RW_FPDEC_SPAWN_TIMEOUT_MS" in ctxt and "rw_fpdec_monotonic_ms" in ctxt
+    assert "malloc(copy_cap)" in ctxt
     print("  PASS: static & LF invariants verified")
 
 
@@ -92,6 +94,7 @@ def gate2_asan_ubsan_boundaries(cc: str, vec_c: str) -> None:
         "#define _POSIX_C_SOURCE 200809L\n"
         "#define _DEFAULT_SOURCE 1\n"
         "#include <assert.h>\n"
+        "#include <dirent.h>\n"
         "#include <errno.h>\n"
         "#include <fcntl.h>\n"
         "#include <stdbool.h>\n"
@@ -337,6 +340,45 @@ int main(void) {
         &cred, 1u, NULL, true, &pages, &unmatched);
     assert(terr == RW_FPDEC_ERR_IO || terr == RW_FPDEC_ERR_FORMAT);
 
+    /* 6b. Wave 16 hung ldid timeout + SIGKILL + zero orphan temp files + original binary intact */
+    char hung_bin[256], hung_ldid[256];
+    snprintf(hung_bin, sizeof(hung_bin), "%s/hung_target", dir);
+    snprintf(hung_ldid, sizeof(hung_ldid), "%s/hung_ldid.sh", dir);
+    {
+        int hfd = open(hung_ldid, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        assert(hfd >= 0);
+        const char *hscr = "#!/bin/sh\nexec sleep 30\n";
+        assert(write(hfd, hscr, strlen(hscr)) == (ssize_t)strlen(hscr));
+        close(hfd);
+    }
+    {
+        int bfd = open(hung_bin, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(bfd >= 0 && write(bfd, k_enc_sig, sizeof(k_enc_sig)) == (ssize_t)sizeof(k_enc_sig));
+        close(bfd);
+    }
+    rw_fpdec_err_t herr = rw_fpdec_decrypt_file_atomic(hung_bin, k_sinf, sizeof(k_sinf),
+        k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+        &cred, 1u, hung_ldid, false, &pages, &unmatched);
+    assert(herr == RW_FPDEC_ERR_RESIGN);
+    {
+        uint8_t *orig_chk = (uint8_t *)malloc(sizeof(k_enc_sig));
+        assert(orig_chk != NULL);
+        int cfd = open(hung_bin, O_RDONLY);
+        assert(cfd >= 0 && read(cfd, orig_chk, sizeof(k_enc_sig)) == (ssize_t)sizeof(k_enc_sig));
+        close(cfd);
+        assert(memcmp(orig_chk, k_enc_sig, sizeof(k_enc_sig)) == 0);
+        free(orig_chk);
+        DIR *dd = opendir(dir);
+        assert(dd != NULL);
+        struct dirent *dde;
+        while ((dde = readdir(dd)) != NULL) {
+            assert(strstr(dde->d_name, ".fpdec.") == NULL);
+            assert(strstr(dde->d_name, ".ent.plist") == NULL);
+        }
+        closedir(dd);
+    }
+    unlink(hung_bin); unlink(hung_ldid);
+
     unlink(ro_path); unlink(fifo_path); unlink(trunc_path); unlink(ldid_path); unlink(ldid_mark);
     rmdir(dir);
 
@@ -352,6 +394,7 @@ int main(void) {
         flags = [
             "-O1", "-g", "-Wall", "-Wextra", "-Werror",
             "-DRW_FPDEC_LIBRARY_ONLY", "-DRW_FPDEC_FORCE_PORTABLE_CRYPTO",
+            "-DRW_FPDEC_SPAWN_TIMEOUT_MS=250LL",
             f"-I{REPO / 'userland'}",
         ]
         if os.name != "nt":

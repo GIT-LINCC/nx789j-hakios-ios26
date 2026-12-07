@@ -389,6 +389,52 @@ rw_ani_skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t off, size_t *nex
 	}
 	return false;
 }
+
+typedef struct {
+	uint32_t fail_streak;
+	int64_t  until_ms;
+} rw_ani_backoff_t;
+
+static inline __attribute__((unused)) void
+rw_ani_backoff_init(rw_ani_backoff_t *b)
+{
+	if (b == NULL) return;
+	b->fail_streak = 0u;
+	b->until_ms = 0LL;
+}
+
+static inline __attribute__((unused)) bool
+rw_ani_backoff_is_open(const rw_ani_backoff_t *b, int64_t now_ms)
+{
+	if (b == NULL || b->fail_streak == 0u || b->until_ms <= 0LL) return false;
+	return now_ms < b->until_ms;
+}
+
+static inline __attribute__((unused)) int64_t
+rw_ani_backoff_on_failure(rw_ani_backoff_t *b, int64_t now_ms, int64_t base_ms, int64_t max_ms)
+{
+	if (b == NULL || base_ms <= 0LL || max_ms < base_ms) return 0LL;
+	if (b->fail_streak < 16u) b->fail_streak++;
+	int64_t delay = base_ms;
+	for (uint32_t i = 1u; i < b->fail_streak; i++) {
+		if (delay >= max_ms / 2LL) {
+			delay = max_ms;
+			break;
+		}
+		delay *= 2LL;
+	}
+	if (delay > max_ms) delay = max_ms;
+	b->until_ms = (now_ms <= INT64_MAX - delay) ? (now_ms + delay) : INT64_MAX;
+	return delay;
+}
+
+static inline __attribute__((unused)) void
+rw_ani_backoff_on_success(rw_ani_backoff_t *b)
+{
+	if (b == NULL) return;
+	b->fail_streak = 0u;
+	b->until_ms = 0LL;
+}
 /* END RW_V55_ANISETTE_HTTP_LOGIC */
 
 /* BEGIN RW_V58_FPDEC_WATCH_LOGIC */
@@ -860,8 +906,24 @@ udp_dns_a_all(const char *server_ip, const char *host, std::vector<struct in_add
 		close(fd);
 		return;
 	}
+	int64_t dns_deadline = rw_ani_monotonic_ms() + 2000LL;
+	ssize_t n = -1;
 	uint8_t resp[512];
-	ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
+	while (!g_stop) {
+		int64_t rem = dns_deadline - rw_ani_monotonic_ms();
+		if (rem <= 0) break;
+		int wait_ms = (rem < 250LL) ? (int)rem : 250;
+		struct pollfd dpfd;
+		dpfd.fd = fd;
+		dpfd.events = POLLIN;
+		dpfd.revents = 0;
+		int pr = poll(&dpfd, 1, wait_ms);
+		if (pr > 0 && (dpfd.revents & POLLIN) != 0) {
+			n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
+			break;
+		}
+		if (pr < 0 && errno != EINTR) break;
+	}
 	close(fd);
 	if (n < 12 || resp[0] != pkt[0] || resp[1] != pkt[1] || (resp[2] & 0x80u) == 0u) return;
 
@@ -955,7 +1017,7 @@ discover_ipv4_dns_servers(void)
 
 struct BadIpEntry {
 	uint32_t addr;
-	time_t   until;
+	int64_t  until_ms;
 };
 static BadIpEntry g_bad_ips[16];
 static pthread_mutex_t g_bad_ip_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -963,11 +1025,11 @@ static pthread_mutex_t g_bad_ip_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool
 is_bad_ip(struct in_addr a)
 {
-	time_t now = time(NULL);
+	int64_t now_ms = rw_ani_monotonic_ms();
 	bool bad = false;
 	pthread_mutex_lock(&g_bad_ip_mu);
 	for (size_t i = 0; i < sizeof(g_bad_ips) / sizeof(g_bad_ips[0]); i++) {
-		if (g_bad_ips[i].addr == a.s_addr && g_bad_ips[i].until > now) {
+		if (g_bad_ips[i].addr == a.s_addr && g_bad_ips[i].until_ms > now_ms) {
 			bad = true;
 			break;
 		}
@@ -979,17 +1041,25 @@ is_bad_ip(struct in_addr a)
 static void
 mark_bad_ip(struct in_addr a)
 {
-	time_t now = time(NULL);
+	int64_t now_ms = rw_ani_monotonic_ms();
 	pthread_mutex_lock(&g_bad_ip_mu);
 	size_t slot = 0;
+	int64_t oldest_until = INT64_MAX;
+	bool found = false;
 	for (size_t i = 0; i < sizeof(g_bad_ips) / sizeof(g_bad_ips[0]); i++) {
-		if (g_bad_ips[i].addr == a.s_addr || g_bad_ips[i].until <= now) {
+		if (g_bad_ips[i].addr == a.s_addr || g_bad_ips[i].until_ms <= now_ms) {
 			slot = i;
+			found = true;
 			break;
 		}
+		if (g_bad_ips[i].until_ms < oldest_until) {
+			oldest_until = g_bad_ips[i].until_ms;
+			slot = i;
+		}
 	}
+	(void)found;
 	g_bad_ips[slot].addr = a.s_addr;
-	g_bad_ips[slot].until = now + 600;
+	g_bad_ips[slot].until_ms = now_ms + 600000LL;
 	pthread_mutex_unlock(&g_bad_ip_mu);
 }
 
@@ -1018,18 +1088,24 @@ connect_nonblock_ms(struct in_addr addr, uint16_t port, int timeout_ms)
 	if (rc != 0) {
 		int64_t deadline = rw_ani_monotonic_ms() + (int64_t)timeout_ms;
 		for (;;) {
+			if (g_stop) {
+				close(fd);
+				return -1;
+			}
 			int64_t rem = deadline - rw_ani_monotonic_ms();
 			if (rem <= 0) {
 				close(fd);
 				return -1;
 			}
+			int slice = (rem < 250LL) ? (int)rem : 250;
 			struct pollfd pfd;
 			pfd.fd = fd;
 			pfd.events = POLLOUT;
 			pfd.revents = 0;
-			int pr = poll(&pfd, 1, (int)rem);
+			int pr = poll(&pfd, 1, slice);
 			if (pr < 0 && errno == EINTR) continue;
-			if (pr <= 0) {
+			if (pr == 0) continue;
+			if (pr < 0) {
 				close(fd);
 				return -1;
 			}
@@ -1105,6 +1181,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	std::vector<struct in_addr> ips;
 	auto servers = discover_ipv4_dns_servers();
 	for (const auto &srv : servers) {
+		if (g_stop) return nil;
 		udp_dns_a_all(srv.c_str(), host.UTF8String, ips);
 		size_t good = 0;
 		for (const auto &ip : ips) {
@@ -1112,6 +1189,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 		}
 		if (good >= 2u) break;
 	}
+	if (g_stop) return nil;
 	if (ips.empty()) {
 		struct addrinfo hints, *res = NULL;
 		memset(&hints, 0, sizeof(hints));
@@ -1131,9 +1209,9 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	int tls_attempts = 0;
 	/* Pass 1: try non-blacklisted IPs first (1.8s fast failover + TLS handshake failover);
 	 * Pass 2: fallback to blacklisted IPs if all failed. */
-	for (int pass = 0; pass < 2 && ssl == NULL; pass++) {
+	for (int pass = 0; pass < 2 && ssl == NULL && !g_stop; pass++) {
 		for (const auto &ip : ips) {
-			if (tls_attempts >= 4) break;
+			if (g_stop || tls_attempts >= 4) break;
 			bool bad = is_bad_ip(ip);
 			if ((pass == 0 && bad) || (pass == 1 && !bad)) continue;
 			inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
@@ -1192,7 +1270,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	uint8_t buf[4096];
 	int64_t read_deadline = rw_ani_monotonic_ms() + 20000LL;
 	for (;;) {
-		if (rw_ani_monotonic_ms() >= read_deadline) {
+		if (g_stop || rw_ani_monotonic_ms() >= read_deadline) {
 			break;
 		}
 		size_t n = 0;
@@ -1250,6 +1328,8 @@ struct AnisetteState {
 	rw_prov_slot_meta_t prov_meta[RW_ANI_MAX_PROV_SESSIONS] = {};
 	std::unique_ptr<apple_auth::ProvisioningSession> prov_sessions[RW_ANI_MAX_PROV_SESSIONS];
 	uint32_t next_prov_sid = 1u;
+	rw_ani_backoff_t gsa_backoff = { 0u, 0LL };
+	rw_ani_backoff_t store_backoff = { 0u, 0LL };
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
@@ -1361,8 +1441,13 @@ struct AnisetteState {
 		if (force_reset) {
 			profile.reset();
 			unlink(prof_path().c_str());
+			rw_ani_backoff_on_success(&gsa_backoff);
 		}
 		if (profile) return true;
+		int64_t now_ms = rw_ani_monotonic_ms();
+		if (!force_reset && rw_ani_backoff_is_open(&gsa_backoff, now_ms)) {
+			return false;
+		}
 
 		(void)mkdir("/private/var/hakios_sapd", 0755);
 		(void)mkdir(state_dir.c_str(), 0700);
@@ -1384,7 +1469,8 @@ struct AnisetteState {
 		long st = 0;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
 		if (st != 200 || !bagData.length) {
-			fprintf(stderr, "[redwood_anisetted] lookup failed http=%ld\n", st);
+			int64_t dms = rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] lookup failed http=%ld (backoff=%lldms)\n", st, (long long)dms);
 			return false;
 		}
 		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
@@ -1393,6 +1479,7 @@ struct AnisetteState {
 		NSString *endUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midFinishProvisioning"] : nil;
 		if (![startUrl isKindOfClass:[NSString class]] || !startUrl.length ||
 		    ![endUrl isKindOfClass:[NSString class]] || !endUrl.length) {
+			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			fprintf(stderr, "[redwood_anisetted] lookup missing provisioning URLs\n");
 			return false;
 		}
@@ -1403,6 +1490,7 @@ struct AnisetteState {
 		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
 		NSData *spimResp = https_apple_ipv4(@"POST", startUrl, hdrs, [startXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 		if (st != 200 || !spimResp.length) {
+			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			fprintf(stderr, "[redwood_anisetted] midStartProvisioning failed http=%ld\n", st);
 			return false;
 		}
@@ -1411,6 +1499,7 @@ struct AnisetteState {
 		NSString *spimB64 = [spimRespDict isKindOfClass:[NSDictionary class]] ? spimRespDict[@"spim"] : nil;
 		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
 		if (!spim.length) {
+			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			fprintf(stderr, "[redwood_anisetted] missing spim\n");
 			return false;
 		}
@@ -1429,6 +1518,7 @@ struct AnisetteState {
 			    "<key>cpim</key><string>%s</string></dict></dict></plist>", cpimB64.c_str()];
 			NSData *endResp = https_apple_ipv4(@"POST", endUrl, hdrs, [endXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 			if (st != 200 || !endResp.length) {
+				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 				fprintf(stderr, "[redwood_anisetted] midFinishProvisioning failed http=%ld\n", st);
 				return false;
 			}
@@ -1440,6 +1530,7 @@ struct AnisetteState {
 			NSData *ptm = [ptmB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:ptmB64 options:0] : nil;
 			NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
 			if (!ptm.length || tk.length != 16) {
+				(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 				fprintf(stderr, "[redwood_anisetted] invalid ptm/tk\n");
 				return false;
 			}
@@ -1457,10 +1548,12 @@ struct AnisetteState {
 			(void)save_meta_locked();
 			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
+			rw_ani_backoff_on_success(&gsa_backoff);
 			fprintf(stderr, "[redwood_anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
 			    blob.size(), routing_info.c_str());
 			return true;
 		} catch (const std::exception &e) {
+			(void)rw_ani_backoff_on_failure(&gsa_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			fprintf(stderr, "[redwood_anisetted] provision exception: %s\n", e.what());
 			return false;
 		}
@@ -1500,8 +1593,13 @@ struct AnisetteState {
 		if (force_reset) {
 			store_profile.reset();
 			unlink(store_prof_path().c_str());
+			rw_ani_backoff_on_success(&store_backoff);
 		}
 		if (store_profile) return true;
+		int64_t now_ms = rw_ani_monotonic_ms();
+		if (!force_reset && rw_ani_backoff_is_open(&store_backoff, now_ms)) {
+			return false;
+		}
 
 		(void)mkdir("/private/var/hakios_sapd", 0755);
 		(void)mkdir(state_dir.c_str(), 0700);
@@ -1523,13 +1621,15 @@ struct AnisetteState {
 		long st = 0;
 		NSData *bagData = https_apple_ipv4(@"GET", @"https://gsa.apple.com/grandslam/GsService2/lookup", hdrs, nil, &st);
 		if (st != 200 || !bagData.length) {
-			fprintf(stderr, "[redwood_anisetted] store lookup failed http=%ld\n", st);
+			int64_t dms = rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			fprintf(stderr, "[redwood_anisetted] store lookup failed http=%ld (backoff=%lldms)\n", st, (long long)dms);
 			return false;
 		}
 		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
 		NSDictionary *urls = [bagPl isKindOfClass:[NSDictionary class]] ? bagPl[@"urls"] : nil;
 		NSString *startUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midStartProvisioning"] : nil;
 		if (![startUrl isKindOfClass:[NSString class]] || !startUrl.length) {
+			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			return false;
 		}
 
@@ -1539,6 +1639,7 @@ struct AnisetteState {
 		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
 		NSData *spimResp = https_apple_ipv4(@"POST", startUrl, hdrs, [startXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 		if (st != 200 || !spimResp.length) {
+			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			fprintf(stderr, "[redwood_anisetted] store midStartProvisioning failed http=%ld\n", st);
 			return false;
 		}
@@ -1546,7 +1647,10 @@ struct AnisetteState {
 		NSDictionary *spimRespDict = [spimPl isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"] : nil;
 		NSString *spimB64 = [spimRespDict isKindOfClass:[NSDictionary class]] ? spimRespDict[@"spim"] : nil;
 		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
-		if (!spim.length) return false;
+		if (!spim.length) {
+			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
+			return false;
+		}
 
 		try {
 			apple_auth::ProvisioningSession ps(
@@ -1569,6 +1673,7 @@ struct AnisetteState {
 			NSData *endResp = https_apple_ipv4(@"POST", @RW_ANI_STORE_FINISH_URL, storeHdrs,
 			    [endXml dataUsingEncoding:NSUTF8StringEncoding], &st);
 			if (st != 200 || !endResp.length) {
+				(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 				fprintf(stderr, "[redwood_anisetted] store amd-finish-provisioning failed http=%ld\n", st);
 				return false;
 			}
@@ -1578,6 +1683,7 @@ struct AnisetteState {
 			NSData *si = [siB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:siB64 options:0] : nil;
 			NSData *tk = [tkB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:tkB64 options:0] : nil;
 			if (!si.length || tk.length != 16) {
+				(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 				fprintf(stderr, "[redwood_anisetted] store invalid settingInfo/transportKey\n");
 				return false;
 			}
@@ -1589,9 +1695,11 @@ struct AnisetteState {
 			(void)save_meta_locked();
 			(void)atomic_write_file(store_prof_path(), blob.data(), blob.size(), 0600);
 			store_profile = std::make_unique<apple_auth::Profile>(std::move(p));
+			rw_ani_backoff_on_success(&store_backoff);
 			fprintf(stderr, "[redwood_anisetted] provisioned Store AMD OK (blob=%zu B)\n", blob.size());
 			return true;
 		} catch (const std::exception &e) {
+			(void)rw_ani_backoff_on_failure(&store_backoff, rw_ani_monotonic_ms(), 2000LL, 30000LL);
 			fprintf(stderr, "[redwood_anisetted] store provision exception: %s\n", e.what());
 			return false;
 		}
@@ -1913,6 +2021,7 @@ struct AnisetteState {
 		pthread_mutex_lock(&mu);
 		store_profile.reset();
 		unlink(store_prof_path().c_str());
+		rw_ani_backoff_on_success(&store_backoff);
 		for (size_t i = 0u; i < RW_ANI_MAX_PROV_SESSIONS; i++) {
 			if (prov_meta[i].active && prov_meta[i].is_store_amd) {
 				prov_meta[i].active = false;
@@ -2124,7 +2233,12 @@ struct FairPlayAutoDecrypt {
 		if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
 
 		posix_spawn_file_actions_t fa;
-		posix_spawn_file_actions_init(&fa);
+		if (posix_spawn_file_actions_init(&fa) != 0) {
+			close(pfd[0]);
+			close(pfd[1]);
+			pthread_mutex_unlock(&scan_mu);
+			return "{\"status\":\"error\",\"error\":\"spawn_init_failed\"}";
+		}
 		int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
 		if (devnull >= 0) {
 			(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
@@ -2161,6 +2275,10 @@ struct FairPlayAutoDecrypt {
 		bool timed_out = false;
 		char buf[1024];
 		for (;;) {
+			if (g_stop) {
+				timed_out = true;
+				break;
+			}
 			int64_t now_ms = rw_ani_monotonic_ms();
 			if (now_ms >= deadline_ms) {
 				timed_out = true;
@@ -2540,9 +2658,16 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,
 			want = RW_ANI_MAX_HDR_BYTES - raw.size();
 		}
 		ssize_t n = recv(cfd, chunk, want, 0);
-		if (n < 0 && errno == EINTR) continue;
+		if (n < 0 && errno == EINTR) {
+			if (g_stop) {
+				err_status_out = 0;
+				return false;
+			}
+			continue;
+		}
 		if (n <= 0) {
-			err_status_out = 400;
+			/* Clean EOF before any request bytes (probe / disconnected short connection): skip useless reply */
+			err_status_out = (n == 0 && raw.empty()) ? 0 : 400;
 			return false;
 		}
 		raw.insert(raw.end(), (const uint8_t *)chunk, (const uint8_t *)chunk + n);
@@ -2594,9 +2719,16 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,
 		size_t remain = total_need - raw.size();
 		size_t want = remain < sizeof(chunk) ? remain : sizeof(chunk);
 		ssize_t n = recv(cfd, chunk, want, 0);
-		if (n < 0 && errno == EINTR) continue;
+		if (n < 0 && errno == EINTR) {
+			if (g_stop) {
+				err_status_out = 0;
+				return false;
+			}
+			continue;
+		}
 		if (n <= 0) {
-			err_status_out = 400;
+			/* Clean EOF before any request bytes (probe / disconnected short connection): skip useless reply */
+			err_status_out = (n == 0 && raw.empty()) ? 0 : 400;
 			return false;
 		}
 		raw.insert(raw.end(), (const uint8_t *)chunk, (const uint8_t *)chunk + n);
@@ -2660,8 +2792,10 @@ handle_client(int cfd)
 		std::vector<uint8_t> req_body;
 		int err_st = 400;
 		if (!recv_http_request(cfd, method_str, path_str, req_body, err_st)) {
-			send_http_json(cfd, err_st, http_reason(err_st),
-			    err_st == 413 ? "{\"error\":\"payload_too_large\"}" : "{\"error\":\"bad_request\"}");
+			if (err_st != 0) {
+				send_http_json(cfd, err_st, http_reason(err_st),
+				    err_st == 413 ? "{\"error\":\"payload_too_large\"}" : "{\"error\":\"bad_request\"}");
+			}
 			close(cfd);
 			return;
 		}
@@ -2927,8 +3061,17 @@ main(int argc, char **argv)
 		/* Zero idle dark-standby timer wakeups (0.000/s): sleep indefinitely until request or SIGTERM */
 		int pr = poll(&pfd, 1, -1);
 		if (pr <= 0) continue;
+		if ((pfd.revents & (POLLERR | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+			break;
+		}
 		int cfd = accept(lfd, NULL, NULL);
-		if (cfd < 0) continue;
+		if (cfd < 0) {
+			if (errno == EMFILE || errno == ENFILE) {
+				struct timespec nap = { 0, 50000000L };
+				(void)nanosleep(&nap, NULL);
+			}
+			continue;
+		}
 		rw_set_socket_flags(cfd);
 		handle_client(cfd);
 	}

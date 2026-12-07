@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__) && !defined(RW_FPDEC_FORCE_PORTABLE_CRYPTO)
@@ -1777,6 +1779,20 @@ select_cred_for_sinf(const rw_fpdec_cred_t *creds, size_t cred_count,
 	return RW_FPDEC_ERR_KEY_MISMATCH;
 }
 
+#ifndef RW_FPDEC_SPAWN_TIMEOUT_MS
+#define RW_FPDEC_SPAWN_TIMEOUT_MS 30000LL
+#endif
+
+static int64_t
+rw_fpdec_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+	}
+	return 0LL;
+}
+
 static int
 spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 {
@@ -1799,8 +1815,30 @@ spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 	if (sp != 0 || pid <= 0) return -1;
 
 	int status = 0;
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR) return -1;
+	int64_t deadline_ms = rw_fpdec_monotonic_ms() + (int64_t)RW_FPDEC_SPAWN_TIMEOUT_MS;
+	long sleep_ms = 1L;
+	for (;;) {
+		pid_t wr = waitpid(pid, &status, WNOHANG);
+		if (wr == pid) {
+			break;
+		}
+		if (wr < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (rw_fpdec_monotonic_ms() >= deadline_ms) {
+			(void)kill(pid, SIGKILL);
+			while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+			}
+			return -1;
+		}
+		struct timespec nap;
+		nap.tv_sec = 0;
+		nap.tv_nsec = sleep_ms * 1000000L;
+		(void)nanosleep(&nap, NULL);
+		if (sleep_ms < 20L) {
+			sleep_ms = (sleep_ms < 5L) ? 5L : 20L;
+		}
 	}
 	if (!WIFEXITED(status)) return -1;
 	return WEXITSTATUS(status);
@@ -1988,15 +2026,21 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 		return oerr;
 	}
 
-	/* Step 1: Stream copy full file in 64 KB chunks (skipping encrypted regions handled in Step 2 or copying all) */
-	uint8_t copy_buf[65536];
+	/* Step 1: Stream copy full file in heap-allocated 64 KB chunks (keeps thread stack lean on iOS) */
+	const size_t copy_cap = 65536u;
+	uint8_t *copy_buf = (uint8_t *)malloc(copy_cap);
+	if (copy_buf == NULL) {
+		err = RW_FPDEC_ERR_OOM;
+		goto fail_cleanup;
+	}
 	uint64_t off = 0ULL;
 	while (off < file_size) {
 		uint64_t rem = file_size - off;
-		size_t chunk = (rem > sizeof(copy_buf)) ? sizeof(copy_buf) : (size_t)rem;
+		size_t chunk = (rem > copy_cap) ? copy_cap : (size_t)rem;
 		if (!slice_offset_is_encrypted(&macho, off, chunk)) {
 			if (pread_exact(in_fd, copy_buf, chunk, off) != 0 ||
 			    pwrite_exact(out_fd, copy_buf, chunk, off) != 0) {
+				free(copy_buf);
 				err = RW_FPDEC_ERR_IO;
 				goto fail_cleanup;
 			}
@@ -2010,6 +2054,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 				if (!slice_offset_is_encrypted(&macho, sub, step)) {
 					if (pread_exact(in_fd, copy_buf, step, sub) != 0 ||
 					    pwrite_exact(out_fd, copy_buf, step, sub) != 0) {
+						free(copy_buf);
 						err = RW_FPDEC_ERR_IO;
 						goto fail_cleanup;
 					}
@@ -2019,6 +2064,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 		}
 		off += chunk;
 	}
+	free(copy_buf);
 
 	/* Step 2: Stream-decrypt each 4 KB encrypted page + zero LC_ENCRYPTION_INFO_64.cryptid */
 	rw_fpdec_ecb_ctx_t ecb;

@@ -218,6 +218,7 @@ static int g_mkb_fail_count = 0;
 static pthread_mutex_t g_la_lock = PTHREAD_MUTEX_INITIALIZER;
 static Class g_la_ctx_cls = Nil;
 static volatile int g_la_resolved = 0;
+static int g_la_fail_count = 0;
 static _Thread_local int t_in_ne_hook = 0;
 
 static void
@@ -299,6 +300,12 @@ rw_ne_resolve_la_context_class(void)
 			if (cls != Nil) {
 				__atomic_store_n(&g_la_ctx_cls, cls, __ATOMIC_RELEASE);
 				__atomic_store_n(&g_la_resolved, 1, __ATOMIC_RELEASE);
+			} else {
+				/* Bounded retry cap prevents dlopen storms if LocalAuthentication is unavailable. */
+				g_la_fail_count++;
+				if (g_la_fail_count >= 3) {
+					__atomic_store_n(&g_la_resolved, 1, __ATOMIC_RELEASE);
+				}
 			}
 		}
 		pthread_mutex_unlock(&g_la_lock);
