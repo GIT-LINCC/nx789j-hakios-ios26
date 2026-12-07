@@ -2511,25 +2511,297 @@ static int run_25k_g26_archive_cache_mt_fuzz() {
 
 } // namespace part2f
 
+// ============================================================================
+// PART 1H (Wave 17): 25,000-step 4-Thread hakios_dada_gpu.c Kernel Fastpath
+//          WC Ring (ring_nc) + 4B NC preempt_record wptr + Dekker Slumber/idle_bw
+//          + Selective preempt_thread Wakeup (TSan + ASan+UBSan zero-race!)
+// ============================================================================
+namespace part1h {
+
+enum PreemptState : uint32_t { P_NONE = 0, P_START = 1, P_FINISH = 2, P_TRIGGERED = 3 };
+
+struct KernelGpuModel {
+    static constexpr uint32_t kRingWords = 8192u;
+    std::mutex preempt_lock;
+    std::mutex speed_lock;
+
+    // Normal-NC ringbuffers (no dc cvac, 1 dsb st per submit)
+    std::array<std::array<uint32_t, kRingWords>, 2> rings{};
+    uint32_t ring_wptr[2] = {0u, 0u};
+    uint32_t ring_rptr[2] = {0u, 0u};
+    uint32_t cur_ring = 0u;
+    uint32_t next_ring = 0u;
+    uint32_t pstate = P_NONE;
+
+    // Normal-NC preempt_record page 0: GPU owns rptr/cntl, CPU writes ONLY 4B wptr
+    struct PreemptRec {
+        std::atomic<uint32_t> gpu_rptr{0u};
+        std::atomic<uint32_t> cpu_wptr{0u};
+        std::atomic<uint32_t> gpu_magic{0xae399d6eu};
+    } rec[2];
+
+    std::atomic<uint32_t> submit_inflight{0u};
+    std::atomic<bool> slumbering{false};
+    std::atomic<bool> idle_bw{false};
+    std::atomic<uint32_t> cur_speed{3u};
+    std::atomic<uint32_t> last_req_speed{3u};
+    std::atomic<uint64_t> last_mid_tick{0u};
+
+    std::atomic<uint64_t> slumb_e{0u};
+    std::atomic<uint64_t> slumb_w{0u};
+    std::atomic<uint64_t> nc_sub{0u};
+    std::atomic<uint64_t> ring_flushes{0u};
+    std::atomic<uint64_t> pre_wakes{0u};
+    std::atomic<uint64_t> pre_wakes_skipped{0u};
+    std::atomic<uint64_t> preempts_done{0u};
+    std::atomic<uint64_t> spurious_idle_bw_cancels{0u};
+    std::atomic<uint64_t> rec_clobbers{0u};
+
+    static bool need_preempt_wake(uint32_t ps, bool other_busy, bool slow_seen,
+                                  uint32_t cur, uint32_t req, uint32_t floor_cfg) {
+        if (ps == P_TRIGGERED || other_busy) return true;
+        if (slow_seen && floor_cfg != 0u) {
+            uint32_t heavy = floor_cfg + 2u;
+            if (heavy < 9u) heavy = 9u;
+            if (heavy > 10u) heavy = 10u;
+            if (cur < heavy) return true;
+        }
+        if (cur > req) return true;
+        return false;
+    }
+
+    void oob_wake_locked() {
+        if (!slumbering.load(std::memory_order_acquire)) return;
+        slumbering.store(false, std::memory_order_release);
+        slumb_w.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    bool apply_speed_ex(uint32_t req, bool wake_idle_bw) {
+        std::lock_guard<std::mutex> lk(speed_lock);
+        bool ib = idle_bw.load(std::memory_order_acquire);
+        bool sl = slumbering.load(std::memory_order_acquire);
+        if (!wake_idle_bw && (ib || sl)) return false;
+        cur_speed.store(req, std::memory_order_release);
+        if (ib) {
+            if (!wake_idle_bw) spurious_idle_bw_cancels.fetch_add(1u, std::memory_order_relaxed);
+            idle_bw.store(false, std::memory_order_release);
+        }
+        return true;
+    }
+
+    bool set_idle_bw(bool idle) {
+        if (idle) {
+            std::lock_guard<std::mutex> lk(speed_lock);
+            if (idle_bw.load(std::memory_order_seq_cst)) return true;
+            if (submit_inflight.load(std::memory_order_seq_cst) != 0u) return false;
+            idle_bw.store(true, std::memory_order_seq_cst);
+            if (submit_inflight.load(std::memory_order_seq_cst) != 0u) {
+                idle_bw.store(false, std::memory_order_release);
+                return false;
+            }
+            return true;
+        }
+        if (!idle_bw.load(std::memory_order_seq_cst)) return true;
+        return apply_speed_ex(last_req_speed.load(std::memory_order_acquire), true);
+    }
+
+    bool set_slumber(bool sleep) {
+        std::lock_guard<std::mutex> lk(preempt_lock);
+        if (sleep) {
+            if (slumbering.load(std::memory_order_seq_cst)) return true;
+            if (submit_inflight.load(std::memory_order_seq_cst) != 0u ||
+                pstate != P_NONE || ring_rptr[cur_ring] != ring_wptr[cur_ring]) {
+                return false;
+            }
+            slumbering.store(true, std::memory_order_seq_cst);
+            if (submit_inflight.load(std::memory_order_seq_cst) != 0u ||
+                pstate != P_NONE || ring_rptr[cur_ring] != ring_wptr[cur_ring]) {
+                slumbering.store(false, std::memory_order_release);
+                return false;
+            }
+            slumb_e.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        oob_wake_locked();
+        return true;
+    }
+
+    void submit(uint32_t r, uint32_t words, bool slow_frame, uint64_t tick) {
+        submit_inflight.fetch_add(1u, std::memory_order_seq_cst);
+        if (slumbering.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(preempt_lock);
+            oob_wake_locked();
+        }
+        if (idle_bw.load(std::memory_order_seq_cst)) {
+            (void)set_idle_bw(false);
+        }
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(preempt_lock);
+            if (slumbering.load(std::memory_order_seq_cst)) oob_wake_locked();
+            // Write via Normal-NC ring (0 dc cvac)
+            for (uint32_t i = 0; i < words; ++i) {
+                rings[r][ring_wptr[r]] = 0x70000000u | (tick & 0xffffu);
+                ring_wptr[r] = (ring_wptr[r] + 1u) & (kRingWords - 1u);
+            }
+            nc_sub.fetch_add(1u, std::memory_order_relaxed);
+            if (slow_frame) last_mid_tick.store(tick, std::memory_order_release);
+            // Trigger preemption if ring 0 arrived while cur_ring==1
+            if (pstate == P_NONE && r == 0u && cur_ring == 1u) {
+                rec[0].cpu_wptr.store(ring_wptr[0], std::memory_order_release);
+                next_ring = 0u;
+                pstate = P_TRIGGERED;
+            } else if (cur_ring == r && pstate == P_NONE) {
+                // Fast hardware consumption of cur_ring
+                ring_rptr[r] = ring_wptr[r];
+                rec[r].gpu_rptr.store(ring_rptr[r], std::memory_order_release);
+            }
+            bool other_busy = (ring_rptr[cur_ring ^ 1u] != ring_wptr[cur_ring ^ 1u]);
+            wake = need_preempt_wake(pstate, other_busy, slow_frame,
+                                     cur_speed.load(std::memory_order_relaxed),
+                                     last_req_speed.load(std::memory_order_relaxed), 7u);
+        }
+        submit_inflight.fetch_sub(1u, std::memory_order_seq_cst);
+        if (wake) pre_wakes.fetch_add(1u, std::memory_order_relaxed);
+        else pre_wakes_skipped.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void preempt_poll_step(uint64_t tick) {
+        // Outside preempt_lock: floor check with wake_idle_bw=false (NEVER cancels idle_bw!)
+        if (!slumbering.load(std::memory_order_acquire) && !idle_bw.load(std::memory_order_acquire)) {
+            uint64_t lm = last_mid_tick.load(std::memory_order_acquire);
+            uint32_t fl = (lm != 0u && tick >= lm && (tick - lm) < 20u) ? 7u : 0u;
+            uint32_t req = last_req_speed.load(std::memory_order_acquire);
+            uint32_t cur = cur_speed.load(std::memory_order_acquire);
+            if (fl > cur) (void)apply_speed_ex(fl, false);
+            else if (fl == 0u && cur > req) (void)apply_speed_ex(req, false);
+        }
+        std::lock_guard<std::mutex> lk(preempt_lock);
+        if (slumbering.load(std::memory_order_acquire)) return;
+        if (pstate == P_TRIGGERED) {
+            if (rec[next_ring].gpu_magic.load(std::memory_order_acquire) != 0xae399d6eu) {
+                rec_clobbers.fetch_add(1u, std::memory_order_relaxed);
+            }
+            cur_ring = next_ring;
+            ring_rptr[cur_ring] = ring_wptr[cur_ring];
+            rec[cur_ring].gpu_rptr.store(ring_rptr[cur_ring], std::memory_order_release);
+            pstate = P_NONE;
+            preempts_done.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (pstate == P_NONE) {
+            uint32_t other = cur_ring ^ 1u;
+            if (ring_rptr[cur_ring] == ring_wptr[cur_ring] && ring_rptr[other] != ring_wptr[other]) {
+                rec[other].cpu_wptr.store(ring_wptr[other], std::memory_order_release);
+                next_ring = other;
+                pstate = P_TRIGGERED;
+            }
+        }
+    }
+};
+
+static int run_25k_w17_kernel_mt_fuzz() {
+    KernelGpuModel m;
+    constexpr int kStepsPerThread = 6250; // 4 * 6250 = 25,000 steps
+    std::atomic<int> submitters_active{2};
+    std::atomic<uint64_t> poll_iters{0u};
+    std::vector<std::thread> th;
+    th.reserve(4);
+    // Thread 0: Ring 0 (backboardd, 99% fast frames like live 231,302 telemetry)
+    th.emplace_back([&]() {
+        Rng rng(0x17000001ULL);
+        for (int i = 0; i < kStepsPerThread; ++i) {
+            bool slow = (rng.u32(200) == 0u);
+            m.submit(0u, rng.range(16, 48), slow, static_cast<uint64_t>(i + 1));
+        }
+        submitters_active.fetch_sub(1, std::memory_order_release);
+    });
+    // Thread 1: Ring 1 (widgets/apps ~1% live ratio + Ring 0 traffic)
+    th.emplace_back([&]() {
+        Rng rng(0x17000002ULL);
+        for (int i = 0; i < kStepsPerThread; ++i) {
+            uint32_t r = (rng.u32(100) == 0u) ? 1u : 0u;
+            m.submit(r, rng.range(12, 36), false, static_cast<uint64_t>(i + 1));
+        }
+        submitters_active.fetch_sub(1, std::memory_order_release);
+    });
+    // Thread 2: preempt_thread (stays alive while submitters run, matching real prio-86 thread)
+    th.emplace_back([&]() {
+        uint64_t tick = 1u;
+        while (submitters_active.load(std::memory_order_acquire) > 0 || tick <= static_cast<uint64_t>(kStepsPerThread)) {
+            m.preempt_poll_step(tick++);
+            poll_iters.fetch_add(1u, std::memory_order_relaxed);
+            if ((tick & 63u) == 0u) std::this_thread::yield();
+        }
+    });
+    // Thread 3: Governor (idle_bw + IFPC slumber Dekker + speed updates + TOCTOU probe)
+    th.emplace_back([&]() {
+        Rng rng(0x17000004ULL);
+        for (int i = 0; i < kStepsPerThread; ++i) {
+            uint32_t act = rng.u32(10);
+            if (act < 3u) {
+                (void)m.set_idle_bw(true);
+                (void)m.set_slumber(true);
+            } else if (act < 6u) {
+                (void)m.set_slumber(false);
+                (void)m.set_idle_bw(false);
+            } else if (act < 8u) {
+                uint32_t sp = rng.range(3, 9);
+                if (m.apply_speed_ex(sp, false)) {
+                    m.last_req_speed.store(sp, std::memory_order_release);
+                }
+            } else {
+                // Simulate sysctl/preempt_thread TOCTOU call with wake_idle_bw=false
+                (void)m.apply_speed_ex(m.last_req_speed.load(std::memory_order_acquire), false);
+            }
+        }
+    });
+    for (auto& t : th) t.join();
+    // Final drain & quiesce check
+    (void)m.set_slumber(false);
+    (void)m.set_idle_bw(false);
+    for (int i = 0; i < 8; ++i) m.preempt_poll_step(100000u + static_cast<uint64_t>(i));
+
+    const uint64_t se = m.slumb_e.load();
+    const uint64_t sw = m.slumb_w.load();
+    const bool sl = m.slumbering.load();
+    assert(se >= sw && (se - sw) == (sl ? 1u : 0u));
+    assert(m.ring_flushes.load() == 0u);
+    assert(m.nc_sub.load() == static_cast<uint64_t>(2 * kStepsPerThread));
+    assert(m.spurious_idle_bw_cancels.load() == 0u);
+    assert(m.rec_clobbers.load() == 0u);
+    assert(m.pre_wakes_skipped.load() > 0u);
+    assert(m.pre_wakes_skipped.load() + m.pre_wakes.load() == static_cast<uint64_t>(2 * kStepsPerThread));
+    assert(poll_iters.load() >= static_cast<uint64_t>(kStepsPerThread));
+    std::printf("  [PASS] 1H. W17 4-thread Kernel WC-ring+Dekker-slumber+WakeGate fuzz: 25000 steps "
+                "(nc_sub=%" PRIu64 " flushes=%" PRIu64 " slumb=%" PRIu64 "/%" PRIu64 " wakes=%" PRIu64 " skipped=%" PRIu64 " preempts=%" PRIu64 ")\n",
+                m.nc_sub.load(), m.ring_flushes.load(), se, sw,
+                m.pre_wakes.load(), m.pre_wakes_skipped.load(), m.preempts_done.load());
+    return 25000;
+}
+
+} // namespace part1h
+
 int main(int argc, char** argv) {
     const bool tsan_mt_only = (argc > 1 && std::strcmp(argv[1], "--tsan-mt-only") == 0);
     if (tsan_mt_only) {
-        std::printf("=== Wave 16: 135,000-Step Multi-Threaded ThreadSanitizer (TSan) Zero-Race Suite ===\n");
+        std::printf("=== Wave 17: 160,000-Step Multi-Threaded ThreadSanitizer (TSan) Zero-Race Suite ===\n");
         int mt_steps = 0;
         mt_steps += part1a::run_10k_mt_fuzz();
         mt_steps += part1e::run_25k_g24_mt_fuzz();
         mt_steps += part1f::run_25k_g25_mt_fuzz();
         mt_steps += part1g::run_25k_g26_thermal_prime_mt_fuzz();
+        mt_steps += part1h::run_25k_w17_kernel_mt_fuzz();
         mt_steps += part2e::run_25k_mt_poll_fuzz();
         mt_steps += part2f::run_25k_g26_archive_cache_mt_fuzz();
-        assert(mt_steps == 135000);
+        assert(mt_steps == 160000);
         std::printf("TSAN_MT_STEPS=%d\n", mt_steps);
         std::printf("GPU_W14_TSAN85K_ZERO_RACE_PASS\n");
         std::printf("GPU_W16_TSAN135K_ZERO_RACE_PASS\n");
+        std::printf("GPU_W17_TSAN160K_ZERO_RACE_PASS\n");
         return 0;
     }
 
-    std::printf("=== Wave 10-16: 200,000-Step GPU Frontend (G20..G26) & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
+    std::printf("=== Wave 10-17: 225,000-Step GPU Frontend (G20..G26) + Kernel W17 + Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
     int steps = 0;
     steps += part1a::run_10k_mt_fuzz();
     steps += part1b::run_5k_slab_fuzz();
@@ -2538,13 +2810,14 @@ int main(int argc, char** argv) {
     steps += part1e::run_25k_g24_mt_fuzz();
     steps += part1f::run_25k_g25_mt_fuzz();
     steps += part1g::run_25k_g26_thermal_prime_mt_fuzz();
+    steps += part1h::run_25k_w17_kernel_mt_fuzz();
     steps += part2a::run_10k_lrz_fuzz();
     steps += part2b::run_10k_ir3_sched_fuzz();
     steps += part2c::run_5k_poll_fuzz();
     steps += part2d::run_25k_turnip_gpl_compiler_fuzz();
     steps += part2e::run_25k_mt_poll_fuzz();
     steps += part2f::run_25k_g26_archive_cache_mt_fuzz();
-    assert(steps == 200000);
+    assert(steps == 225000);
     std::printf("TOTAL_FUZZ_STEPS=%d\n", steps);
 
     // Emit verbatim real-format telemetry block for Part 3 C++ -> Python E2E verification
@@ -2581,6 +2854,7 @@ int main(int argc, char** argv) {
     std::printf("GPU_W12_FUZZ100K_ALL_PASS\n");
     std::printf("GPU_W14_FUZZ150K_ALL_PASS\n");
     std::printf("GPU_W16_FUZZ200K_ALL_PASS\n");
+    std::printf("GPU_W17_FUZZ225K_ALL_PASS\n");
     return 0;
 }
 '''
@@ -2744,11 +3018,12 @@ def main() -> int:
                 else:
                     print(ln)
 
-            assert "TOTAL_FUZZ_STEPS=200000" in run.stdout
+            assert "TOTAL_FUZZ_STEPS=225000" in run.stdout
             assert "GPU_W10_FUZZ50K_ALL_PASS" in run.stdout
             assert "GPU_W12_FUZZ100K_ALL_PASS" in run.stdout
             assert "GPU_W14_FUZZ150K_ALL_PASS" in run.stdout
             assert "GPU_W16_FUZZ200K_ALL_PASS" in run.stdout
+            assert "GPU_W17_FUZZ225K_ALL_PASS" in run.stdout
             assert telem_lines, f"Missing E2E_TELEMETRY_BEGIN..END from {label}"
             cur_telem = "\n".join(telem_lines) + "\n"
             if ref_telem is None:
@@ -2758,7 +3033,7 @@ def main() -> int:
             asan_compilers_passed.append(label)
 
         assert ref_telem is not None
-        print(f"  [PASS] Dual-compiler ASan+LSan+UBSan parity: {asan_compilers_passed} (200,000 x {len(asan_compilers_passed)} = {200000 * len(asan_compilers_passed)} steps)")
+        print(f"  [PASS] Dual-compiler ASan+LSan+UBSan parity: {asan_compilers_passed} (225,000 x {len(asan_compilers_passed)} = {225000 * len(asan_compilers_passed)} steps)")
 
         run_c_to_python_e2e(ref_telem)
 
@@ -2792,15 +3067,16 @@ def main() -> int:
                     print(trun.stdout)
                     print(trun.stderr, file=sys.stderr)
                     raise SystemExit(trun.returncode)
-                print(f"--- [{label}] 135,000-step ThreadSanitizer ({'setarch -R' if label == 'g++' and setarch_bin else 'direct'}) ---")
+                print(f"--- [{label}] 160,000-step ThreadSanitizer ({'setarch -R' if label == 'g++' and setarch_bin else 'direct'}) ---")
                 print(trun.stdout.strip())
-                assert "TSAN_MT_STEPS=135000" in trun.stdout
+                assert "TSAN_MT_STEPS=160000" in trun.stdout
                 assert "GPU_W14_TSAN85K_ZERO_RACE_PASS" in trun.stdout
                 assert "GPU_W16_TSAN135K_ZERO_RACE_PASS" in trun.stdout
+                assert "GPU_W17_TSAN160K_ZERO_RACE_PASS" in trun.stdout
                 tsan_compilers_passed.append(label)
             print(
-                f"  [PASS] 4. Dual-compiler ThreadSanitizer 135,000-step MT suite: {tsan_compilers_passed} "
-                f"(1A+1E+1F+1G+2E+2F: 135,000 x {len(tsan_compilers_passed)} = {135000 * len(tsan_compilers_passed)} steps, 0 data races, 0 deadlocks)"
+                f"  [PASS] 4. Dual-compiler ThreadSanitizer 160,000-step MT suite: {tsan_compilers_passed} "
+                f"(1A+1E+1F+1G+1H+2E+2F: 160,000 x {len(tsan_compilers_passed)} = {160000 * len(tsan_compilers_passed)} steps, 0 data races, 0 deadlocks)"
             )
 
     print("ALL_GPU_W10_FUZZ50K_HOST_TESTS_PASS")

@@ -54,6 +54,13 @@ BUNDLE_VERIFY_SCHEMA = "nx789j.gpu.bundle_verify.v1"
 TREND_SCHEMA = "nx789j.gpu.trend.v1"
 
 DEFAULT_EXPECTED_RUNTIME_ID = "f8fcb6abbe64cdd789acdc1de82d16fb"
+LOCKED_REDWOOD_METAL_GPU26_SHA256 = "adcf55e6b5c8f7a5650237cd56436c6c1e4d7282bac1e24b0d11166c87087d55"
+LOCKED_TURNIP_GPU19_SHA256 = "e386a6a73b1892c85665808c45d6356087aa4929420cc61ed4b3e1f885805040"
+V58_WAVE16B_LIVE_GPU_STATS = (
+    "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+    "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+    "ring_flushes=233517 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134"
+)
 DEFAULT_MIN_GMEM_PCT = 65.0
 DEFAULT_MAX_GMEM_DROP_PCT = 5.0
 DEFAULT_MAX_C2C_REG_PCT = 25.0
@@ -76,6 +83,8 @@ ALL_FIXTURES = (
     "trend-all",
     "healthy-g22",
     "prime-warming",
+    "v58-wave16b-soak-8h2",
+    "w17-kernel-nc-ring",
     "gmem-regression",
     "imageio-fallback",
     "espresso-fail",
@@ -84,6 +93,8 @@ ALL_FIXTURES = (
     "prime-inventory-fail",
     "fault-crash",
     "fault-pii",
+    "fault-slumber-imbalance",
+    "fault-scratch-nc-fallback",
 )
 
 # Strictly fixed read-only commands used in --com7 / --com7-series mode (zero writes ever).
@@ -242,9 +253,32 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
     cleaned = strip_hot_footer(text)
     out: Dict[str, Any] = {
         "present": False,
+        "ready": None,
         "gpu_mhz": None,
+        "cur_idx": None,
+        "max_idx": None,
+        "max_mhz": None,
+        "bus": None,
+        "bus_kbps": None,
         "busy_us": None,
         "gpu_util_pct": None,
+        "submits_r0": None,
+        "submits_r1": None,
+        "submits_total": None,
+        "preempts": None,
+        "scratch_nc": None,
+        "ring_flushes": None,
+        "ring_flush_ratio": None,
+        "ring_nc": None,
+        "rec_nc": None,
+        "nc_sub": None,
+        "pre_wakes": None,
+        "slumber": None,
+        "idle_bw": None,
+        "floor_hot_dc": None,
+        "splash_zc": None,
+        "slumb_e": None,
+        "slumb_w": None,
         "kernel_gpu_faults": 0,
         "kernel_gpu_hangs": 0,
         "kernel_gpu_resets": 0,
@@ -254,9 +288,28 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         "boot_uuid": None,
     }
     patterns = (
+        ("ready", r"\bready\s*[=:]\s*([0-9]+)"),
         ("gpu_mhz", r"(?:cur_mhz|freq_mhz|gpu_mhz)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
+        ("max_mhz", r"\bmax_mhz\s*[=:]\s*([0-9]+)"),
+        ("bus", r"\bbus\s*[=:]\s*([0-9]+)"),
+        ("bus_kbps", r"\bbus_kbps\s*[=:]\s*([0-9]+)"),
         ("gpu_util_pct", r"(?:util_pct|busy_pct|load_pct)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
         ("busy_us", r"\bbusy_us\s*[=:]\s*([0-9]+)"),
+        ("submits_r0", r"\bsubmits_r0\s*[=:]\s*([0-9]+)"),
+        ("submits_r1", r"\bsubmits_r1\s*[=:]\s*([0-9]+)"),
+        ("preempts", r"\bpreempts\s*[=:]\s*([0-9]+)"),
+        ("scratch_nc", r"\bscratch_nc\s*[=:]\s*([0-9]+)"),
+        ("ring_flushes", r"\bring_flushes\s*[=:]\s*([0-9]+)"),
+        ("ring_nc", r"\bring_nc\s*[=:]\s*([0-9]+)"),
+        ("rec_nc", r"\brec_nc\s*[=:]\s*([0-9]+)"),
+        ("nc_sub", r"\bnc_sub\s*[=:]\s*([0-9]+)"),
+        ("pre_wakes", r"\bpre_wakes\s*[=:]\s*([0-9]+)"),
+        ("slumber", r"\bslumber\s*[=:]\s*([0-9]+)"),
+        ("idle_bw", r"\bidle_bw\s*[=:]\s*([0-9]+)"),
+        ("floor_hot_dc", r"\bfloor_hot_dc\s*[=:]\s*([0-9]+)"),
+        ("splash_zc", r"\bsplash_zc\s*[=:]\s*([0-9]+)"),
+        ("slumb_e", r"\bslumb_e\s*[=:]\s*([0-9]+)"),
+        ("slumb_w", r"\bslumb_w\s*[=:]\s*([0-9]+)"),
         ("soc_dc", r"\bsoc_dc\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
         ("soc_c", r"(?:soc_c|gpu_c|temp_c|soc_temp)\s*[=:]\s*([0-9]+(?:\.[0-9]+)?)"),
         ("batt_dc", r"\bbatt_dc\s*[=:]\s*(-?[0-9]+(?:\.[0-9]+)?)"),
@@ -271,21 +324,32 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         m = re.search(pat, cleaned, re.IGNORECASE)
         if m:
             raw_nums[key] = float(m.group(1))
-            if key in ("gpu_mhz", "busy_us", "kernel_gpu_faults", "kernel_gpu_hangs"):
+            if key in ("gpu_mhz", "busy_us", "kernel_gpu_faults", "kernel_gpu_hangs", "submits_r0"):
                 out["present"] = True
+
+    m_idx = re.search(r"\bidx\s*[=:]\s*([0-9]+)\s*/\s*([0-9]+)", cleaned, re.IGNORECASE)
+    if m_idx:
+        out["cur_idx"] = int(m_idx.group(1))
+        out["max_idx"] = int(m_idx.group(2))
 
     if "gpu_mhz" in raw_nums:
         out["gpu_mhz"] = round(raw_nums["gpu_mhz"], 1)
     if "gpu_util_pct" in raw_nums:
         out["gpu_util_pct"] = round(raw_nums["gpu_util_pct"], 1)
-    if "busy_us" in raw_nums:
-        out["busy_us"] = int(raw_nums["busy_us"])
-    if "kernel_gpu_faults" in raw_nums:
-        out["kernel_gpu_faults"] = int(raw_nums["kernel_gpu_faults"])
-    if "kernel_gpu_hangs" in raw_nums:
-        out["kernel_gpu_hangs"] = int(raw_nums["kernel_gpu_hangs"])
-    if "kernel_gpu_resets" in raw_nums:
-        out["kernel_gpu_resets"] = int(raw_nums["kernel_gpu_resets"])
+    for int_key in (
+        "ready", "max_mhz", "bus", "bus_kbps", "busy_us",
+        "submits_r0", "submits_r1", "preempts", "scratch_nc",
+        "ring_flushes", "ring_nc", "rec_nc", "nc_sub", "pre_wakes",
+        "slumber", "idle_bw", "floor_hot_dc", "splash_zc", "slumb_e", "slumb_w",
+        "kernel_gpu_faults", "kernel_gpu_hangs", "kernel_gpu_resets",
+    ):
+        if int_key in raw_nums:
+            out[int_key] = int(raw_nums[int_key])
+    if out["submits_r0"] is not None or out["submits_r1"] is not None:
+        tot = int(out["submits_r0"] or 0) + int(out["submits_r1"] or 0)
+        out["submits_total"] = tot
+        if out["ring_flushes"] is not None and tot > 0:
+            out["ring_flush_ratio"] = round(float(out["ring_flushes"]) / float(tot), 4)
     if "fan_rpm" in raw_nums:
         out["fan_rpm"] = round(raw_nums["fan_rpm"], 1)
 
@@ -978,6 +1042,39 @@ def verify_gpu_live(
         f"soc_c={soc_c} batt_c={batt_c} gpu_mhz={sysctls.get('gpu_mhz')} fan_rpm={sysctls.get('fan_rpm')}",
     )
 
+    # 9b. Wave 17 kernel IFPC slumber balance & Normal-NC fastpath gates (when extended hw.nx789j_gpu_stats fields exist)
+    kernel_slumber_balanced: Optional[bool] = None
+    if (
+        sysctls.get("slumb_e") is not None
+        and sysctls.get("slumb_w") is not None
+        and sysctls.get("slumber") is not None
+    ):
+        se = int(sysctls["slumb_e"])
+        sw = int(sysctls["slumb_w"])
+        sl = int(sysctls["slumber"])
+        kernel_slumber_balanced = (se >= sw) and ((se - sw) == sl)
+        _chk(
+            "kernel_gpu_slumber_balance",
+            kernel_slumber_balanced,
+            f"slumb_e={se} slumb_w={sw} slumber={sl} delta={se - sw}",
+        )
+    if sysctls.get("scratch_nc") is not None or sysctls.get("ready") is not None:
+        ready_ok = sysctls.get("ready") in (None, 1)
+        scratch_ok = sysctls.get("scratch_nc") in (None, 1)
+        ring_nc_val = sysctls.get("ring_nc")
+        nc_sub_val = sysctls.get("nc_sub")
+        rflush_val = sysctls.get("ring_flushes")
+        nc_flush_ok = True
+        if ring_nc_val == 1 and nc_sub_val is not None and nc_sub_val >= 100 and rflush_val is not None:
+            nc_flush_ok = rflush_val < nc_sub_val
+        _chk(
+            "kernel_gpu_nc_fastpath",
+            ready_ok and scratch_ok and nc_flush_ok,
+            f"ready={sysctls.get('ready')} scratch_nc={sysctls.get('scratch_nc')} "
+            f"ring_nc={ring_nc_val} rec_nc={sysctls.get('rec_nc')} "
+            f"nc_sub={nc_sub_val} ring_flushes={rflush_val} pre_wakes={sysctls.get('pre_wakes')}",
+        )
+
     # 10. Profile-specific contract assertions
     if expect_profile == "healthy-g22":
         has_g22 = any("G22" in t for t in banner["wave_tags"])
@@ -1037,6 +1134,8 @@ def verify_gpu_live(
         "commit_to_complete_count": telem["c2c"]["n"] if telem.get("c2c") else 0,
         "frame_gpu_under_8ms_pct": telem.get("frame_gpu_under_8ms_pct"),
         "gpu_work_mean_us": telem.get("gpu_work_mean_us"),
+        "kernel_slumber_balanced": kernel_slumber_balanced,
+        "kernel_ring_flush_ratio": sysctls.get("ring_flush_ratio"),
         "gpu_faults": total_gpu_faults,
         "gpu_fault_detected": total_gpu_faults > 0,
         "checks_passed": passed,
@@ -1157,6 +1256,60 @@ def build_offline_fixture(name: str) -> Tuple[Dict[str, str], str, bool]:
             sys_other_passes=5,
         )
         return snap, "prime-warming", True
+    if name == "v58-wave16b-soak-8h2":
+        snap = _make_snapshot_bundle(
+            wave_tag="G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58",
+            gpu_mhz=342,
+            busy_us=509340465,
+            soc_dc=412,
+            batt_dc=312,
+            fan_rpm=0,
+        )
+        snap["stats"] = (
+            V58_WAVE16B_LIVE_GPU_STATS + "\n"
+            "hw.nx789j_fan_stats: soc_dc=412 batt_dc=312 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "healthy-g22", True
+    if name == "w17-kernel-nc-ring":
+        snap = _make_snapshot_bundle(
+            wave_tag="G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58",
+            gpu_mhz=342,
+            busy_us=509340465,
+            soc_dc=408,
+            batt_dc=310,
+            fan_rpm=0,
+        )
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+            "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
+            "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450\n"
+            "hw.nx789j_fan_stats: soc_dc=408 batt_dc=310 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "healthy-g22", True
+    if name == "fault-slumber-imbalance":
+        snap = _make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+            "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=130 "
+            "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450\n"
+            "hw.nx789j_fan_stats: soc_dc=412 batt_dc=312 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "any", False
+    if name == "fault-scratch-nc-fallback":
+        snap = _make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=0 "
+            "ring_flushes=233517 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134\n"
+            "hw.nx789j_fan_stats: soc_dc=412 batt_dc=312 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "any", False
     if name == "gmem-regression":
         snap = _make_snapshot_bundle(
             gmem_passes=120,
@@ -2219,6 +2372,23 @@ def run_offline_serial_suite(
             "64 KB out of the cache in 30 us a submission; the GPU worked 78 us on each of 51\n"
         ),
     )
+    w16b_live_log = _make_serial_boot_log(
+        runtime_id=expected_runtime_id,
+        extra_lines=(
+            "[35.100] dgpu: ring_nc=1/1 rec_nc=1/1 (scratch_nc=1)\n"
+            "[36.800] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+            "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58 "
+            "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+            "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)\n"
+            "[29520.000] redwood-metal T4 RM gmem 3420 8120M | sys auto 7140 5980M other 2280 52M | exact 0\n"
+            "[29520.001] redwood-metal T4 PR compiling=0 libs=120/120 made=0 rate=0 resumed=6134 yield=0\n"
+            "[29520.002] redwood-metal T4 PRc state=1 failed=0 refused=0 bad=0 missing=0\n"
+            "[29520.003] redwood-metal T4 G commit-to-complete n=2410 total=5760ms max=15ms mean=2390us\n"
+            "[29520.004] redwood-metal T4 H frame-gpu <1=340 <2=890 <4=780 <8=384 <16=15 <32=1 <64=0 <128=0 <256=0 more=0\n"
+            "[29520.005] RedwoodGPU: 48 submissions in 5002 ms: 96 command buffers and 1940 buffers named, "
+            "58 KB out of the cache in 28 us a submission; the GPU worked 74 us on each of 48\n"
+        ),
+    )
     pos_cases = (
         ("boot-cold-g22-ready", _make_serial_boot_log(runtime_id=expected_runtime_id), True),
         ("boot-preempt-ifpc-active", _make_serial_boot_log(
@@ -2229,6 +2399,7 @@ def run_offline_serial_suite(
         ("boot-v58-wave8-live-prc-active", w8_live_log, True),
         ("boot-v58-wave9-gpu25-live", w9_live_log, True),
         ("boot-v58-wave11-gpu26-live", w11_live_log, True),
+        ("boot-v58-wave16b-8h2-gpu26", w16b_live_log, True),
         ("boot-kernel-only-probe", _make_serial_boot_log(include_metal=False), False),
     )
     scenarios: Dict[str, Any] = {}
@@ -2594,6 +2765,7 @@ def run_offline_diff_suite(
     w8_real = _make_trend_wave_obj(gmem_pct=24.49, c2c_us=2691, gpu_work_us=3332, under_8ms_pct=97.86, runtime_id=expected_runtime_id)
     w9_real = _make_trend_wave_obj(gmem_pct=23.67, c2c_us=2421, gpu_work_us=2040, under_8ms_pct=99.50, runtime_id=expected_runtime_id)
     w11_real = _make_trend_wave_obj(gmem_pct=25.44, c2c_us=2581, gpu_work_us=78, under_8ms_pct=99.03, runtime_id=expected_runtime_id)
+    w16b_real = _make_trend_wave_obj(gmem_pct=26.64, c2c_us=2390, gpu_work_us=74, under_8ms_pct=99.34, runtime_id=expected_runtime_id)
 
     pos_cases = (
         ("clean-parity-g22-to-g23", base_rep, cand_same),
@@ -2601,6 +2773,7 @@ def run_offline_diff_suite(
         ("real-hw-v58-w6-to-w8-live", w6_real, w8_real),
         ("real-hw-v58-w8-to-w9-gpu25-live", w8_real, w9_real),
         ("real-hw-v58-w9-to-w11-gpu26-live", w9_real, w11_real),
+        ("real-hw-v58-w11-to-w16b-8h2-soak", w11_real, w16b_real),
     )
     scenarios: Dict[str, Any] = {}
     total_passed = 0
@@ -3602,6 +3775,7 @@ def run_offline_trend_suite(
     w9_lock = _make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80, runtime_id=expected_runtime_id)
     w9_real_gpu25 = _make_trend_wave_obj(gmem_pct=23.67, c2c_us=2421, gpu_work_us=2040, under_8ms_pct=99.50, runtime_id=expected_runtime_id)
     w11_real_gpu26 = _make_trend_wave_obj(gmem_pct=25.44, c2c_us=2581, gpu_work_us=78, under_8ms_pct=99.03, runtime_id=expected_runtime_id)
+    w16b_real_gpu26 = _make_trend_wave_obj(gmem_pct=26.64, c2c_us=2390, gpu_work_us=74, under_8ms_pct=99.34, runtime_id=expected_runtime_id)
     real_hw_seq = [("v58-wave6-gpu22", w6), ("v58-wave7-gpu23", w7), ("v58-wave9-gpu25", w9_lock)]
     real_hw_active_ui_seq = [("v58-wave6-gpu22", w6), ("v58-wave8-live", w8), ("v58-wave9-gpu25-live", w9_real_gpu25)]
     real_hw_4wave_gpu26_seq = [
@@ -3610,8 +3784,9 @@ def run_offline_trend_suite(
         ("v58-wave9-gpu25-live", w9_real_gpu25),
         ("v58-wave11-gpu26-live", w11_real_gpu26),
     ]
+    real_hw_5wave_w16b_seq = real_hw_4wave_gpu26_seq + [("v58-wave16b-8h2-soak", w16b_real_gpu26)]
 
-    # Positive 4: 4-wave steady high-GMEM soak progression
+    # Positive 5: 4-wave steady high-GMEM soak progression
     steady_seq = [
         ("soak-w1", _make_trend_wave_obj(gmem_pct=90.50, c2c_us=2200, gpu_work_us=2550, under_8ms_pct=99.10, runtime_id=expected_runtime_id)),
         ("soak-w2", _make_trend_wave_obj(gmem_pct=91.20, c2c_us=2180, gpu_work_us=2520, under_8ms_pct=99.30, runtime_id=expected_runtime_id)),
@@ -3623,6 +3798,7 @@ def run_offline_trend_suite(
         ("real-hw-v58-w6-to-w7-to-w9", real_hw_seq),
         ("real-hw-v58-w6-to-w8-to-w9-gpu25", real_hw_active_ui_seq),
         ("real-hw-v58-w6-to-w8-to-w9-to-w11-gpu26", real_hw_4wave_gpu26_seq),
+        ("real-hw-v58-w6-to-w16b-5wave-gpu26", real_hw_5wave_w16b_seq),
         ("steady-multiwave-soak", steady_seq),
     )
     scenarios: Dict[str, Any] = {}

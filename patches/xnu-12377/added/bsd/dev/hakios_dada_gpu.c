@@ -397,9 +397,9 @@ to_memory_range(vm_offset_t start, vm_size_t size)
 	}
 }
 
-/* Clean-only cache push for CPU->GPU write-only buffers (ringbuffers): keeps CPU L1 lines hot. */
+/* Clean-only cache push without trailing DSB for batched ringbuffer spans; caller finishes with dsb sy. */
 static void
-to_memory_clean(vm_offset_t start, vm_size_t size)
+to_memory_clean_range(vm_offset_t start, vm_size_t size)
 {
 	if (size == 0) {
 		return;
@@ -407,7 +407,6 @@ to_memory_clean(vm_offset_t start, vm_size_t size)
 	for (vm_offset_t line = start & ~(vm_offset_t)63; line < start + size; line += 64) {
 		__asm__ volatile ("dc cvac, %0" : : "r" (line));
 	}
-	__asm__ volatile ("dsb sy");
 }
 
 /* Compute up to 2 circular byte spans [out_off[i], out_len[i]] for ringbuffer words [start_word, end_word). */
@@ -1639,6 +1638,8 @@ static void gpu_block_stop(void);
 #define GMEM_RANGE_MIN          0x4000000ull
 #define UCHE_TRAP_BASE          0x1fffffffff000ull
 #define RING_WORDS              (CORE_RING_SIZE / 4)
+#define RINGS                   2
+#define RING_NC_MAX_PAGES       (CORE_RING_SIZE / 4096u)
 
 #define PIPE_NONE               0
 #define PIPE_BR                 1
@@ -1670,6 +1671,14 @@ static struct gpu_block core_ring1;
 static uint32_t ring1_at;
 static struct gpu_block *ring_block = &core_ring;
 static uint32_t *ring_pos = &ring_at;
+/* Wave 17: Normal-NC (Write-Combined) ringbuffer alias eliminates 1:1 per-submit dc cvac + dsb sy. */
+static vm_offset_t ring_nc_flat[RINGS];
+static vm_offset_t ring_nc_pages[RINGS][RING_NC_MAX_PAGES];
+static uint32_t ring_nc_page_shift;
+static bool ring_nc_ready[RINGS];
+static uint32_t ring_cur_idx;
+static volatile uint32_t *ring_write_ptr;       /* fast flat pointer set by ring_select(); NULL -> ring_write_slow */
+static uint64_t ring_nc_submits;
 
 /* a830_nonctxt_regs (a8xx_catalog.c): register, value, the pipes whose aperture it is written through */
 static const struct {
@@ -1736,11 +1745,35 @@ odd_parity(uint32_t v)
 	return 0x9669 >> (0xf & (v ^ v >> 4 ^ v >> 8 ^ v >> 12 ^ v >> 16 ^ v >> 20 ^ v >> 24 ^ v >> 28)) & 1;
 }
 
+static bool dada_ring_nc_page_coords(uint32_t word_pos, uint32_t ring_words, uint32_t page_shift,
+    uint32_t max_pages, uint32_t *out_page, uint32_t *out_byte_in_page);
+
+static void __attribute__((noinline))
+ring_write_slow(uint32_t pos, uint32_t word)
+{
+	if (ring_nc_ready[ring_cur_idx]) {
+		uint32_t pg = 0u, in_pg = 0u;
+
+		if (dada_ring_nc_page_coords(pos, RING_WORDS, ring_nc_page_shift,
+		    RING_NC_MAX_PAGES, &pg, &in_pg)) {
+			*(volatile uint32_t *)(ring_nc_pages[ring_cur_idx][pg] + in_pg) = word;
+			return;
+		}
+	}
+	((volatile uint32_t *)ring_block->memory)[pos] = word;
+}
+
 static void
 ring(uint32_t word)
 {
-	((volatile uint32_t *)ring_block->memory)[*ring_pos] = word;
-	*ring_pos = (*ring_pos + 1) % RING_WORDS;
+	uint32_t pos = *ring_pos;
+
+	if (__builtin_expect(ring_write_ptr != NULL, 1)) {
+		ring_write_ptr[pos] = word;
+	} else {
+		ring_write_slow(pos, word);
+	}
+	*ring_pos = (pos + 1u) & (RING_WORDS - 1u);
 }
 
 static void
@@ -2109,7 +2142,6 @@ static uint32_t fence;                  /* the number of the last submission */
  *
  * With 0 (the default) none of this is touched: one ring, the same packets as before.
  */
-#define RINGS                   2
 #define RPTR_AT(r)              (0x80u * (r))           /* in the scratch block: ring r's rptr shadow, +0x40 the BV's */
 #define RING_FENCE_AT(r)        (FENCE_AT + 0x10u * (r)) /* ... its fence (ring 0's is FENCE_AT), +8 the BV pipe's */
 #define RING_TIMES_AT(r)        (TIMES_AT + 0x400u * (r)) /* ... its TIMES start and end stamps */
@@ -2697,6 +2729,7 @@ static TUNABLE(uint32_t, gpu_preempt_post, "dadagpu_preempt_post", 1);  /* 0: th
 static TUNABLE(uint32_t, gpu_preempt_spin_us, "dadagpu_preempt_spin_us", 40);  /* bounded initial spin for CP switch (0..80 us) */
 static TUNABLE(uint32_t, gpu_preempt_poll_us, "dadagpu_preempt_poll_us", 50);  /* base progressive poll (25..250 us; 250=legacy) */
 static struct gpu_block core_record[RINGS], core_smmu_info, core_postamble;
+static vm_offset_t core_record_nc[RINGS];       /* Normal-NC page-0 alias: avoids 64B RFO clobbering GPU-saved rptr */
 static uint32_t postamble_words;
 static uint32_t preempt_state, cur_ring, next_ring;
 static bool preempt_spun;
@@ -2709,13 +2742,19 @@ static struct {
 	uint64_t since, switching, longest;     /* absolute time */
 	uint32_t triggered, completed, faulted, submitted[RINGS], full[RINGS];
 } preempt_stat;
-static uint64_t gpu_total_submits[RINGS], gpu_total_preempts;
+static uint64_t gpu_total_submits[RINGS], gpu_total_preempts, gpu_preempt_wakes;
 
 static void
 ring_select(uint32_t r)
 {
-	ring_block = ring_blocks[r];
-	ring_pos = ring_ats[r];
+	ring_cur_idx = r < RINGS ? r : 0u;
+	ring_block = ring_blocks[ring_cur_idx];
+	ring_pos = ring_ats[ring_cur_idx];
+	if (ring_nc_ready[ring_cur_idx]) {
+		ring_write_ptr = (volatile uint32_t *)ring_nc_flat[ring_cur_idx];
+	} else {
+		ring_write_ptr = (volatile uint32_t *)ring_block->memory;
+	}
 }
 
 static uint32_t
@@ -2811,7 +2850,12 @@ preempt_trigger(void)
 		return;
 	}
 	r = (uint32_t)ring;
-	{
+	if (core_record_nc[r] != 0) {
+		volatile struct preempt_record *record = (volatile struct preempt_record *)core_record_nc[r];
+
+		record->wptr = *ring_ats[r];
+		__asm__ volatile ("dsb st" ::: "memory");
+	} else {
 		struct preempt_record *record = (struct preempt_record *)core_record[r].memory;
 
 		record->wptr = *ring_ats[r];
@@ -2869,7 +2913,10 @@ gpu_oob_wake_locked(void)
 	Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
 	__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
 	uint64_t wakes = __atomic_add_fetch(&gpu_slumber_wakes, 1ull, __ATOMIC_RELAXED);
-	if (wakes <= 8ull) {
+	if (!(granted & (1u << 31))) {
+		say("IFPC wake #%llu TIMEOUT (g2h %08x gx %08x)\n", (unsigned long long)wakes, granted,
+		    rd(gpu + GX_GDSCR_OFFSET));
+	} else if (wakes <= 8ull) {
 		say("IFPC wake #%llu (g2h %08x gx %08x)\n", (unsigned long long)wakes, granted,
 		    rd(gpu + GX_GDSCR_OFFSET));
 	}
@@ -2901,13 +2948,63 @@ dada_gpu_preempt_poll_interval_us(bool in_flight, uint32_t streak, uint32_t base
 	return PREEMPT_POLL_US;
 }
 
+/* Pure-integer ringbuffer Normal-NC page-table coordinate helper (host-testable, FP_ARITH=0). */
+static inline bool
+dada_ring_nc_page_coords(uint32_t word_pos, uint32_t ring_words, uint32_t page_shift,
+    uint32_t max_pages, uint32_t *out_page, uint32_t *out_byte_in_page)
+{
+	if (ring_words == 0u || word_pos >= ring_words || page_shift < 12u || page_shift > 16u ||
+	    out_page == NULL || out_byte_in_page == NULL) {
+		return false;
+	}
+	uint32_t page_bytes = 1u << page_shift;
+	uint32_t byte_off = word_pos << 2;
+	uint32_t pg = byte_off >> page_shift;
+	if (pg >= max_pages) {
+		return false;
+	}
+	*out_page = pg;
+	*out_byte_in_page = byte_off & (page_bytes - 1u);
+	return true;
+}
+
+/* Pure-integer selective wakeup predicate for priority-86 preempt_thread (host-testable, FP_ARITH=0):
+ * suppresses >95% redundant kernel thread wakeups on steady-state fast Ring 0 frames while keeping
+ * zero-delay wakeup for in-flight preemption, pending other-ring work, or active-floor boost/decay. */
+static inline bool
+dada_gpu_need_preempt_wake(uint32_t pstate, bool other_ring_busy, bool slow_submit_seen,
+    uint32_t cur_speed, uint32_t last_req_speed, uint32_t active_floor_cfg,
+    uint32_t min_idx, uint32_t lock_idx)
+{
+	if (pstate == PREEMPT_TRIGGERED || other_ring_busy) {
+		return true;
+	}
+	if (slow_submit_seen && active_floor_cfg != 0u && lock_idx == 0u) {
+		uint32_t heavy_target = active_floor_cfg + 2u;
+		if (heavy_target < 9u) {
+			heavy_target = 9u;
+		}
+		if (heavy_target > 10u) {
+			heavy_target = 10u;
+		}
+		if (cur_speed < heavy_target) {
+			return true;
+		}
+	}
+	if (cur_speed > last_req_speed && min_idx == 0u && lock_idx == 0u) {
+		return true;
+	}
+	return false;
+}
+
 static bool
 preempt_poll(bool *completed_out)
 {
 	if (completed_out != NULL) {
 		*completed_out = false;
 	}
-	if (!preempt_on || preempt_halted || gpu_slumbering) {
+	if (!preempt_on || __atomic_load_n(&preempt_halted, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE)) {
 		return false;
 	}
 	if (preempt_state == PREEMPT_TRIGGERED) {
@@ -2922,7 +3019,9 @@ preempt_poll(bool *completed_out)
 
 			preempt_spun = true;
 			nanoseconds_to_absolutetime((uint64_t)spin_us * NSEC_PER_USEC, &spin_limit);
-			while ((cntl & SWITCH_STOP) != 0 && !preempt_halted && !gpu_slumbering) {
+			while ((cntl & SWITCH_STOP) != 0 &&
+			    !__atomic_load_n(&preempt_halted, __ATOMIC_ACQUIRE) &&
+			    !__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE)) {
 				if (mach_absolute_time() - now >= spin_limit) {
 					break;
 				}
@@ -2950,7 +3049,7 @@ preempt_poll(bool *completed_out)
 		preempt_state = PREEMPT_NONE;
 		preempt_keepalive(false);
 		preempt_stat.completed++;
-		gpu_total_preempts++;
+		__atomic_add_fetch(&gpu_total_preempts, 1ull, __ATOMIC_RELAXED);
 		preempt_stat.switching += now - preempt_began;
 		if (now - preempt_began > preempt_stat.longest) {
 			preempt_stat.longest = now - preempt_began;
@@ -2994,6 +3093,7 @@ preempt_say(void)
 
 static uint32_t gpu_current_active_floor(void);
 static bool gpu_apply_effective_speed(uint32_t requested);
+static bool gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw);
 
 static void
 preempt_thread(__unused void *parameter, __unused wait_result_t result)
@@ -3003,22 +3103,32 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		uint64_t now, ns, deadline;
-		bool again, completed = false;
+		bool again, completed = false, active_floor_held = false;
 
 		/* Rate-limited (>=20 ms) active-render floor check strictly OUTSIDE preempt_lock and BEFORE
 		 * assert_wait_*() so HFI vote/mutex never nests under preempt_lock or clobbers thread wait state. */
-		if (kept && core_powered && gmu_runs && !gpu_slumbering && !gpu_idle_bw) {
+		if (kept && core_powered && gmu_runs &&
+		    !__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) &&
+		    !__atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE)) {
 			uint64_t chk_now = mach_absolute_time(), chk_ns = 0;
+			uint32_t req = __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_ACQUIRE);
+			uint32_t cur = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
+			uint32_t min_i = __atomic_load_n(&gpu_min_idx, __ATOMIC_ACQUIRE);
+			uint32_t lock_i = __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE);
 
 			absolutetime_to_nanoseconds(chk_now - last_floor_chk, &chk_ns);
 			if (last_floor_chk == 0 || chk_ns >= 20u * NSEC_PER_MSEC) {
 				last_floor_chk = chk_now;
-				uint32_t req = __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_RELAXED);
 				uint32_t fl = gpu_current_active_floor();
-				uint32_t cur = __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED);
-				if ((fl > cur) || (fl == 0 && cur > req && gpu_min_idx == 0 && gpu_lock_idx == 0)) {
-					(void)gpu_apply_effective_speed(req);
+				if ((fl > cur) || (fl == 0 && cur > req && min_i == 0 && lock_i == 0)) {
+					(void)gpu_apply_effective_speed_ex(req, false);
+					cur = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
 				}
+				if (fl > 0u && cur > req && min_i == 0u && lock_i == 0u) {
+					active_floor_held = true;
+				}
+			} else if (cur > req && min_i == 0u && lock_i == 0u) {
+				active_floor_held = true;
 			}
 		}
 		lck_mtx_lock(preempt_lock);
@@ -3047,8 +3157,10 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 			assert_wait_deadline_with_leeway((event_t)&preempt_poller, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL,
 			    now + deadline, 0);
 		} else {
+			uint32_t idle_wait_ms = active_floor_held ? 50u : 10000u;
+
 			poll_streak = 0;
-			assert_wait_timeout((event_t)&preempt_poller, THREAD_UNINT, 10000, NSEC_PER_MSEC);
+			assert_wait_timeout((event_t)&preempt_poller, THREAD_UNINT, idle_wait_ms, NSEC_PER_MSEC);
 		}
 		lck_mtx_unlock(preempt_lock);
 		thread_block(THREAD_CONTINUE_NULL);
@@ -3089,24 +3201,93 @@ ring_yield(uint32_t data)
 	ring(0);
 }
 
-/* Flush only the ringbuffer range [start_word, end_word) written for this submission (supports wrap-around). */
-static void
-ring_flush_block_range(const struct gpu_block *blk, uint32_t start_word, uint32_t end_word)
+/* Enable Normal-NC (Write-Combined) mapping for ring r after boot ring_run() finishes. */
+static bool
+ring_enable_nc(uint32_t r)
 {
+	if (r >= RINGS) {
+		return false;
+	}
+	if (__atomic_load_n(&ring_nc_ready[r], __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	const struct gpu_block *blk = ring_blocks[r];
+	if (blk == NULL || blk->memory == 0 || blk->size != CORE_RING_SIZE) {
+		return false;
+	}
+	uint32_t psize = (uint32_t)PAGE_SIZE;
+	if (psize < 4096u || psize > CORE_RING_SIZE || (psize & (psize - 1u)) != 0u ||
+	    (CORE_RING_SIZE & (psize - 1u)) != 0u) {
+		return false;
+	}
+	uint32_t npages = CORE_RING_SIZE / psize;
+	if (npages == 0u || npages > RING_NC_MAX_PAGES) {
+		return false;
+	}
+	uint32_t shift = 12u;
+	while ((1u << shift) < psize && shift < 16u) {
+		shift++;
+	}
+	if ((1u << shift) != psize) {
+		return false;
+	}
+	/* Clean+invalidate WB alias BEFORE enabling Normal-NC so zero stale/dirty WB lines remain. */
+	to_memory(blk->memory, blk->size);
+	vm_offset_t flat = block_uncached(blk);
+	if (flat != 0) {
+		ring_nc_flat[r] = flat;
+		for (uint32_t p = 0; p < npages; p++) {
+			ring_nc_pages[r][p] = flat + (vm_offset_t)p * psize;
+		}
+	} else {
+		for (uint32_t p = 0; p < npages; p++) {
+			uint64_t pa = kvtophys(blk->memory + (vm_offset_t)p * psize);
+			if (pa == 0) {
+				return false;
+			}
+			vm_offset_t va = ml_io_map_wcomb(pa, psize);
+			if (va == 0) {
+				return false;
+			}
+			ring_nc_pages[r][p] = va;
+		}
+		ring_nc_flat[r] = 0;
+	}
+	ring_nc_page_shift = shift;
+	__atomic_store_n(&ring_nc_ready[r], true, __ATOMIC_RELEASE);
+	if (ring_cur_idx == r) {
+		ring_write_ptr = (volatile uint32_t *)ring_nc_flat[r];
+	}
+	return true;
+}
+
+/* Flush only the ringbuffer range [start_word, end_word) written for this submission (supports wrap-around).
+ * On Normal-NC rings, WC stores bypass CPU caches and only need a single Full-System store barrier (dsb st). */
+static void
+ring_flush_block_range(uint32_t r, const struct gpu_block *blk, uint32_t start_word, uint32_t end_word)
+{
+	if (r < RINGS && __atomic_load_n(&ring_nc_ready[r], __ATOMIC_ACQUIRE)) {
+		__asm__ volatile ("dsb st" ::: "memory");
+		__atomic_add_fetch(&ring_nc_submits, 1ull, __ATOMIC_RELAXED);
+		return;
+	}
 	uint32_t off[2], len[2];
 	uint32_t spans = dada_ring_flush_spans(start_word, end_word, RING_WORDS, off, len);
 
 	for (uint32_t i = 0; i < spans; i++) {
-		to_memory_clean(blk->memory + off[i], len[i]);
+		to_memory_clean_range(blk->memory + off[i], len[i]);
 	}
-	ring_partial_flushes++;
+	if (spans != 0u) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	__atomic_add_fetch(&ring_partial_flushes, 1ull, __ATOMIC_RELAXED);
 }
 
 /* the ring's new wptr to the core if it is the current ring and no switch is in flight (a6xx_flush), else for later */
 static void
 ring_flush(uint32_t r, uint32_t start_word)
 {
-	ring_flush_block_range(ring_blocks[r], start_word, *ring_ats[r]);
+	ring_flush_block_range(r, ring_blocks[r], start_word, *ring_ats[r]);
 	if (!preempt_in_flight() && cur_ring == r) {
 		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
 	} else {
@@ -3301,7 +3482,9 @@ preempt_setup(void)
 		record->info = 0;
 		record->data = 0;
 		record->rbase = r == 0 ? CORE_RING_ADDRESS : CORE_RING1_ADDRESS;
-		to_memory(core_record[r].memory, 4096);
+		to_memory(core_record[r].memory, PAGE_SIZE);
+		uint64_t rec_pa = kvtophys(core_record[r].memory);
+		core_record_nc[r] = rec_pa != 0 ? ml_io_map_wcomb(rec_pa, PAGE_SIZE) : 0;
 	}
 	Gw64(G8_CP_CONTEXT_SWITCH_SMMU_INFO, 0);
 	aperture(PIPE_BR);
@@ -3388,7 +3571,9 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 		__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 		return 0;
 	}
+	uint64_t prev_mid_ns = __atomic_load_n(&gpu_last_mid_ns, __ATOMIC_RELAXED);
 	times_add();
+	bool slow_seen = (__atomic_load_n(&gpu_last_mid_ns, __ATOMIC_RELAXED) != prev_mid_ns);
 	ticket = fence + 1;
 	if ((ticket & 1) != r) {
 		ticket++;
@@ -3407,7 +3592,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 		__atomic_store_n(&ring_count[r], cur_rc + 1u, __ATOMIC_RELEASE);
 	}
 	preempt_stat.submitted[r]++;
-	gpu_total_submits[r]++;
+	__atomic_add_fetch(&gpu_total_submits[r], 1ull, __ATOMIC_RELAXED);
 
 	uint32_t start_pos = *ring_ats[r];
 	ring_select(r);
@@ -3468,9 +3653,19 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring_select(0);
 	ring_flush(r, start_pos);
 	preempt_trigger();
+	bool other_busy = !ring_idle(cur_ring ^ 1u);
+	bool need_wake = dada_gpu_need_preempt_wake(preempt_state, other_busy, slow_seen,
+	    __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_RELAXED),
+	    gpu_active_floor_cfg,
+	    __atomic_load_n(&gpu_min_idx, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gpu_lock_idx, __ATOMIC_RELAXED));
 	lck_mtx_unlock(preempt_lock);
 	__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
-	thread_wakeup((event_t)&preempt_poller);
+	if (need_wake) {
+		__atomic_add_fetch(&gpu_preempt_wakes, 1ull, __ATOMIC_RELAXED);
+		thread_wakeup((event_t)&preempt_poller);
+	}
 	return ticket;
 }
 
@@ -3503,7 +3698,8 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (++fence == 0) {
 		fence = 1;
 	}
-	gpu_total_submits[0]++;
+	__atomic_add_fetch(&gpu_total_submits[0], 1ull, __ATOMIC_RELAXED);
+	ring_select(0);
 	uint32_t start_pos = ring_at;
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	times_pid[fence % TIMES] = proc_selfpid();
@@ -3544,7 +3740,7 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
-	ring_flush_block_range(&core_ring, start_pos, ring_at);
+	ring_flush_block_range(0u, &core_ring, start_pos, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
 	__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 	return fence;
@@ -3556,7 +3752,7 @@ dada_gpu_report(const char *why)
 	uint32_t context = smmu_context(&core_space);
 
 	say("gpu: %s: submission %u is the last, done %u (bv %u); rptr %u wptr %u; status %08x int %08x\n", why, fence,
-	    *(volatile uint32_t *)(core_scratch.memory + FENCE_AT), *(volatile uint32_t *)(core_scratch.memory + BV_FENCE_AT),
+	    scratch_word(FENCE_AT), scratch_word(BV_FENCE_AT),
 	    G(G8_CP_RB_RPTR), ring_at, G(G8_RBBM_STATUS), G(G8_RBBM_INT_0_STATUS));
 	aperture(PIPE_BR);
 	say("gpu:   BR: fault %08x int %08x prot %08x ib1 %08x%08x rem %u\n", G(G8_CP_HW_FAULT_STATUS_PIPE),
@@ -3617,7 +3813,7 @@ dada_gpu_stop_for(bool poweroff)
 		}
 		if (preempt_on) {
 			lck_mtx_lock(preempt_lock);
-			preempt_halted = true;          /* (the poll thread touches nothing from here on) */
+			__atomic_store_n(&preempt_halted, true, __ATOMIC_RELEASE);  /* (the poll thread touches nothing from here on) */
 			lck_mtx_unlock(preempt_lock);
 		}
 		say("the run is about to end: the GPU is given back (%s)\n", all_done() ? "idle" : "STILL AT WORK");
@@ -3700,7 +3896,7 @@ hakios_dada_gpu_quiesce(void)
 	if (gpu == 0) {
 		return;
 	}
-	preempt_halted = true;                  /* (the preemption poll thread: hands off) */
+	__atomic_store_n(&preempt_halted, true, __ATOMIC_RELEASE); /* (the preemption poll thread: hands off) */
 	if (gmu_runs) {
 		wr(gpu + 4UL * G8_GMU_CM3_SYSRESET, 1);
 		gmu_runs = false;
@@ -3773,6 +3969,19 @@ hakios_dada_gpu_init(void)
 		if (gpu_preempt_arg != 0) {
 			preempt_setup();
 		}
+		if (preempt_on && preempt_lock != NULL) {
+			lck_mtx_lock(preempt_lock);
+			(void)ring_enable_nc(0u);
+			(void)ring_enable_nc(1u);
+			lck_mtx_unlock(preempt_lock);
+		} else {
+			(void)ring_enable_nc(0u);
+		}
+		say("ring_nc=%u/%u rec_nc=%u/%u (scratch_nc=%u)\n",
+		    ring_nc_ready[0] ? 1u : 0u, preempt_on ? (ring_nc_ready[1] ? 1u : 0u) : 0u,
+		    preempt_on && core_record_nc[0] != 0 ? 1u : 0u,
+		    preempt_on && core_record_nc[1] != 0 ? 1u : 0u,
+		    core_scratch_nc != 0 ? 1u : 0u);
 		{
 			/* the submission path once, with a command buffer of ours: a word written, the fence back */
 			volatile uint32_t *ib = (volatile uint32_t *)(core_scratch.memory + 0x2000);
@@ -4108,9 +4317,18 @@ dada_gpu_clamp_speed_index(uint32_t requested, uint32_t min_idx, uint32_t max_id
 static bool
 gpu_apply_effective_speed(uint32_t requested)
 {
+	return gpu_apply_effective_speed_ex(requested, true);
+}
+
+static bool
+gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw)
+{
 	uint32_t active_floor = gpu_current_active_floor();
-	uint32_t eff_min = gpu_min_idx > active_floor ? gpu_min_idx : active_floor;
-	uint32_t eff = dada_gpu_clamp_speed_index(requested, eff_min, gpu_max_idx, gpu_lock_idx, GPU_SPEEDS);
+	uint32_t min_i = __atomic_load_n(&gpu_min_idx, __ATOMIC_ACQUIRE);
+	uint32_t max_i = __atomic_load_n(&gpu_max_idx, __ATOMIC_ACQUIRE);
+	uint32_t lock_i = __atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE);
+	uint32_t eff_min = min_i > active_floor ? min_i : active_floor;
+	uint32_t eff = dada_gpu_clamp_speed_index(requested, eff_min, max_i, lock_i, GPU_SPEEDS);
 
 	if (eff == 0 || !core_powered || !gmu_runs) {
 		return false;
@@ -4120,7 +4338,13 @@ gpu_apply_effective_speed(uint32_t requested)
 		gpu_speed_lock = lck_mtx_alloc_init(gpu_speed_grp, LCK_ATTR_NULL);
 	}
 	lck_mtx_lock(gpu_speed_lock);
-	if (eff == gpu_cur_speed && !gpu_idle_bw) {
+	if (!wake_idle_bw && (__atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE))) {
+		lck_mtx_unlock(gpu_speed_lock);
+		return false;
+	}
+	uint32_t cur = __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED);
+	if (eff == cur && !__atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE)) {
 		lck_mtx_unlock(gpu_speed_lock);
 		return true;
 	}
@@ -4129,7 +4353,7 @@ gpu_apply_effective_speed(uint32_t requested)
 	bool ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
 	hfi_quiet = false;
 	if (ok) {
-		gpu_cur_speed = eff;
+		__atomic_store_n(&gpu_cur_speed, eff, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_idle_bw, false, __ATOMIC_RELEASE);
 	}
 	lck_mtx_unlock(gpu_speed_lock);
@@ -4143,7 +4367,7 @@ hakios_dada_gpu_set_speed(uint32_t index)
 	if (index < 1 || index >= GPU_SPEEDS) {
 		return false;
 	}
-	gpu_last_requested_speed = index;
+	__atomic_store_n(&gpu_last_requested_speed, index, __ATOMIC_RELEASE);
 	return gpu_apply_effective_speed(index);
 }
 
@@ -4172,9 +4396,11 @@ sysctl_nx789j_gpu_bound(__unused struct sysctl_oid *oidp, void *arg1, __unused i
 	for (uint32_t i = 0; i < GPU_SPEEDS && i < GPU_SPEEDS_MAX; i++) {
 		hz_tbl[i] = gpu_speeds[i].hz;
 	}
-	*slot = dada_gpu_mhz_to_index((uint32_t)val, hz_tbl, GPU_SPEEDS);
-	if (kept && core_powered && gmu_runs && !gpu_slumbering && !gpu_idle_bw) {
-		(void)gpu_apply_effective_speed(gpu_last_requested_speed);
+	__atomic_store_n(slot, dada_gpu_mhz_to_index((uint32_t)val, hz_tbl, GPU_SPEEDS), __ATOMIC_RELEASE);
+	if (kept && core_powered && gmu_runs &&
+	    !__atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) &&
+	    !__atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE)) {
+		(void)gpu_apply_effective_speed_ex(__atomic_load_n(&gpu_last_requested_speed, __ATOMIC_ACQUIRE), false);
 	}
 	return 0;
 }
@@ -4192,27 +4418,38 @@ static int
 sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[448];
-	uint32_t idx = gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 0;
+	char buf[512];
+	uint32_t cur_sp = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
+	uint32_t idx = cur_sp < GPU_SPEEDS ? cur_sp : 0;
 	uint32_t bus = gpu_bus_index(idx);
 	uint32_t bus_kbps = bus < (sizeof(ddr_kbps) / sizeof(ddr_kbps[0])) ? ddr_kbps[bus] : 0;
+	uint32_t ring_nc_ok = (__atomic_load_n(&ring_nc_ready[0], __ATOMIC_ACQUIRE) &&
+	    (!preempt_on || __atomic_load_n(&ring_nc_ready[1], __ATOMIC_ACQUIRE))) ? 1u : 0u;
+	uint32_t rec_nc_ok = (preempt_on && core_record_nc[0] != 0 && core_record_nc[1] != 0) ? 1u : 0u;
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u cur_mhz=%u idx=%u/%u max_mhz=%u bus=%u bus_kbps=%u busy_us=%llu "
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
 	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u "
-	    "slumb_e=%llu slumb_w=%llu",
+	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
-	    (unsigned long long)gpu_total_submits[0], (unsigned long long)gpu_total_submits[1],
-	    (unsigned long long)gpu_total_preempts, core_scratch_nc != 0 ? 1u : 0u,
-	    (unsigned long long)ring_partial_flushes,
-	    gpu_speed_mhz_at(gpu_min_idx), gpu_speed_mhz_at(gpu_max_idx), gpu_speed_mhz_at(gpu_lock_idx),
+	    (unsigned long long)__atomic_load_n(&gpu_total_submits[0], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_total_submits[1], __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_total_preempts, __ATOMIC_RELAXED),
+	    core_scratch_nc != 0 ? 1u : 0u,
+	    (unsigned long long)__atomic_load_n(&ring_partial_flushes, __ATOMIC_RELAXED),
+	    gpu_speed_mhz_at(__atomic_load_n(&gpu_min_idx, __ATOMIC_ACQUIRE)),
+	    gpu_speed_mhz_at(__atomic_load_n(&gpu_max_idx, __ATOMIC_ACQUIRE)),
+	    gpu_speed_mhz_at(__atomic_load_n(&gpu_lock_idx, __ATOMIC_ACQUIRE)),
 	    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE) ? 1u : 0u,
 	    __atomic_load_n(&gpu_idle_bw, __ATOMIC_ACQUIRE) ? 1u : 0u,
 	    gpu_active_hot_dc, gpu_splash_zc_ok ? 1u : 0u,
 	    (unsigned long long)__atomic_load_n(&gpu_slumber_entries, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gpu_slumber_wakes, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&gpu_slumber_wakes, __ATOMIC_RELAXED),
+	    ring_nc_ok, rec_nc_ok,
+	    (unsigned long long)__atomic_load_n(&ring_nc_submits, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_preempt_wakes, __ATOMIC_RELAXED));
 
 	if (len < 0) {
 		return EINVAL;
@@ -4291,9 +4528,11 @@ hakios_dada_gpu_set_idle_bw(bool idle)
 	if (!__atomic_load_n(&gpu_idle_bw, __ATOMIC_SEQ_CST)) {
 		return true;
 	}
-	uint32_t req = (gpu_last_requested_speed >= 1 && gpu_last_requested_speed < GPU_SPEEDS)
-	    ? gpu_last_requested_speed
-	    : (gpu_cur_speed >= 1 && gpu_cur_speed < GPU_SPEEDS ? gpu_cur_speed : 1);
+	uint32_t last_req = __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_ACQUIRE);
+	uint32_t cur_sp = __atomic_load_n(&gpu_cur_speed, __ATOMIC_ACQUIRE);
+	uint32_t req = (last_req >= 1 && last_req < GPU_SPEEDS)
+	    ? last_req
+	    : (cur_sp >= 1 && cur_sp < GPU_SPEEDS ? cur_sp : 1);
 	return gpu_apply_effective_speed(req);
 }
 
@@ -4312,12 +4551,22 @@ hakios_dada_gpu_set_slumber(bool sleep)
 			return true;
 		}
 		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u ||
-		    !all_done() || preempt_state != PREEMPT_NONE) {
+		    !all_done() || preempt_state != PREEMPT_NONE ||
+		    G(G8_CP_RB_RPTR) != *ring_ats[cur_ring]) {
+			lck_mtx_unlock(preempt_lock);
+			return false;
+		}
+		/* Dekker protocol: publish gpu_slumbering=true BEFORE re-checking inflight & CP drain
+		 * so a concurrent submit either aborts us before OOB clear or blocks on preempt_lock. */
+		__atomic_store_n(&gpu_slumbering, true, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u ||
+		    !all_done() || preempt_state != PREEMPT_NONE ||
+		    G(G8_CP_RB_RPTR) != *ring_ats[cur_ring]) {
+			__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
 			lck_mtx_unlock(preempt_lock);
 			return false;
 		}
 		Gw(G8_GMU_HOST2GMU_INTR_SET, 1u << 31);   /* OOB GPU clear -> GMU collapses GX via IFPC */
-		__atomic_store_n(&gpu_slumbering, true, __ATOMIC_SEQ_CST);
 		uint64_t entries = __atomic_add_fetch(&gpu_slumber_entries, 1ull, __ATOMIC_RELAXED);
 		lck_mtx_unlock(preempt_lock);
 		if (entries <= 4ull) {

@@ -109,10 +109,14 @@ def test_offline_all_and_series_all() -> None:
         assert d1["lun5_touched"] is False
         assert d1["boot_b_intact"] is True
         assert d1["checks_failed"] == 0
-        assert d1["fixtures_passed"] == d1["fixtures_total"] == 10
+        assert d1["fixtures_passed"] == d1["fixtures_total"] == 14
+        assert "v58-wave16b-soak-8h2" in d1["scenarios"]
+        assert "w17-kernel-nc-ring" in d1["scenarios"]
         assert d1["readonly_guard_checks"] >= 16
         assert all(v == "CAUGHT" for v in d1["negative_guards"].values())
-        assert len(d1["negative_guards"]) == 8
+        assert len(d1["negative_guards"]) == 10
+        assert d1["negative_guards"].get("fault-slumber-imbalance") == "CAUGHT"
+        assert d1["negative_guards"].get("fault-scratch-nc-fallback") == "CAUGHT"
 
         # Check HTML/MD report properties
         h1 = html_all.read_bytes()
@@ -161,6 +165,8 @@ def test_individual_negative_fixtures() -> None:
         "prime-inventory-fail": "gpu_prime_zero_inventory_failures",
         "fault-crash": "zero_gpu_daemon_crashes",
         "fault-pii": "zero_pii_telemetry",
+        "fault-slumber-imbalance": "kernel_gpu_slumber_balance",
+        "fault-scratch-nc-fallback": "kernel_gpu_nc_fastpath",
     }
     for name, check_key in expected_fail_keys.items():
         p = run_cli("--offline-fixture", name)
@@ -447,10 +453,11 @@ def test_serial_log_audit_and_offline_suite() -> None:
         assert d["verdict"] == "PASS"
         assert d["readonly"] is True and d["zero_pii_ok"] is True and d["lun5_touched"] is False
         assert d["checks_failed"] == 0
-        assert d["fixtures_passed"] == d["fixtures_total"] == 13
+        assert d["fixtures_passed"] == d["fixtures_total"] == 14
         assert "boot-v58-wave8-live-prc-active" in d["scenarios"]
         assert "boot-v58-wave9-gpu25-live" in d["scenarios"]
         assert "boot-v58-wave11-gpu26-live" in d["scenarios"]
+        assert "boot-v58-wave16b-8h2-gpu26" in d["scenarios"]
         assert len(d["negative_guards"]) == 7 and all(v == "CAUGHT" for v in d["negative_guards"].values())
 
         hs = html_s.read_text(encoding="utf-8")
@@ -567,10 +574,11 @@ def test_compare_diff_and_com7_live_fallback() -> None:
         d = json.loads(p.stdout)
         assert d["schema"] == "nx789j.gpu.diff.v1"
         assert d["verdict"] == "PASS" and d["overall_pass"] is True
-        assert d["fixtures_passed"] == d["fixtures_total"] == 11
+        assert d["fixtures_passed"] == d["fixtures_total"] == 12
         assert "real-hw-v58-w6-to-w8-live" in d["scenarios"]
         assert "real-hw-v58-w8-to-w9-gpu25-live" in d["scenarios"]
         assert "real-hw-v58-w9-to-w11-gpu26-live" in d["scenarios"]
+        assert "real-hw-v58-w11-to-w16b-8h2-soak" in d["scenarios"]
         assert len(d["negative_guards"]) == 6 and all(v == "CAUGHT" for v in d["negative_guards"].values())
         assert d["negative_guards"].get("reg-c2c-latency-spike") == "CAUGHT"
         assert d["base_c2c_mean_us"] == 3135 and d["cand_c2c_mean_us"] == 2600
@@ -794,9 +802,10 @@ def test_multiwave_trend_engine() -> None:
         assert dt["schema"] == "nx789j.gpu.trend.v1"
         assert dt["verdict"] == "PASS" and dt["overall_pass"] is True
         assert dt["trend_status"] == "IMPROVED"
-        assert dt["fixtures_passed"] == dt["fixtures_total"] == 9
+        assert dt["fixtures_passed"] == dt["fixtures_total"] == 10
         assert "real-hw-v58-w6-to-w8-to-w9-gpu25" in dt["scenarios"]
         assert "real-hw-v58-w6-to-w8-to-w9-to-w11-gpu26" in dt["scenarios"]
+        assert "real-hw-v58-w6-to-w16b-5wave-gpu26" in dt["scenarios"]
         assert len(dt["negative_guards"]) == 5 and all(v == "CAUGHT" for v in dt["negative_guards"].values())
         assert dt["net_c2c_mean_us_delta"] == -995.0 and dt["net_gmem_pct_delta"] == 19.29
 
@@ -870,8 +879,49 @@ def test_multiwave_trend_engine() -> None:
     print("  [PASS] 12. --trend / --trend-dir (dual-source dedup + --verify-signed-inputs) / --csv-out / trend-all (9/9, w6->w8->w9->w11 gpu26, 5/5 reg CAUGHT, rc=2) + signed CSV bundle 8/8 PASS")
 
 
+def test_wave17_v58_w16b_live_kernel_baseline_and_sha_lock() -> None:
+    # Verify locked binary SHA-256 constants (read-only metadata lock: no blind binary churn)
+    assert len(vgl.LOCKED_REDWOOD_METAL_GPU26_SHA256) == 64
+    assert len(vgl.LOCKED_TURNIP_GPU19_SHA256) == 64
+    # Verbatim 8.2h real-HW v58-wave16b hw.nx789j_gpu_stats parsing & balance verification
+    sc = vgl.parse_gpu_sysctls(vgl.V58_WAVE16B_LIVE_GPU_STATS)
+    assert sc["present"] is True and sc["ready"] == 1
+    assert sc["gpu_mhz"] == 342.0 and sc["cur_idx"] == 3 and sc["max_idx"] == 14 and sc["max_mhz"] == 1100
+    assert sc["bus"] == 3 and sc["bus_kbps"] == 5285156 and sc["busy_us"] == 509340465
+    assert sc["submits_r0"] == 231302 and sc["submits_r1"] == 2215 and sc["submits_total"] == 233517
+    assert sc["preempts"] == 1309 and sc["scratch_nc"] == 1 and sc["ring_flushes"] == 233517
+    assert sc["ring_flush_ratio"] == 1.0
+    assert sc["slumber"] == 1 and sc["idle_bw"] == 1 and sc["floor_hot_dc"] == 810 and sc["splash_zc"] == 1
+    assert sc["slumb_e"] == 135 and sc["slumb_w"] == 134
+
+    # Wave 17 post-fix NC ring fixture must report 0 ring flushes, ring_nc=1, rec_nc=1, balanced slumber
+    p17 = run_cli("--offline-fixture", "w17-kernel-nc-ring", "--json")
+    assert p17.returncode == 0, p17.stdout
+    d17 = json.loads(p17.stdout)
+    assert d17["verdict"] == "PASS" and d17["kernel_slumber_balanced"] is True
+    assert d17["kernel_ring_flush_ratio"] == 0.0
+    sc17 = d17["parsed"]["sysctls"]
+    assert sc17["ring_nc"] == 1 and sc17["rec_nc"] == 1 and sc17["nc_sub"] == 233517 and sc17["pre_wakes"] == 2450
+
+    # Regression guard: ring_nc=1 yet ring_flushes still 1:1 with nc_sub -> MUST FAIL kernel_gpu_nc_fastpath!
+    snap_bad_nc = vgl._make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+    snap_bad_nc["stats"] = (
+        "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+        "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+        "ring_flushes=233517 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
+        "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450\n"
+    )
+    r_bad_nc = vgl.verify_gpu_live(
+        stats_text=snap_bad_nc["stats"], prime_text=snap_bad_nc["prime"],
+        log_text=snap_bad_nc["log"], ps_text=snap_bad_nc["ps"],
+    )
+    assert r_bad_nc["verdict"] == "FAIL"
+    assert any(f.startswith("kernel_gpu_nc_fastpath:") for f in r_bad_nc["failures"]), r_bad_nc["failures"]
+    print("  [PASS] 13. Wave 17 v58-wave16b 8.2h live hw.nx789j_gpu_stats baseline, slumber balance & NC ring gates PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-16) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-17) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -884,6 +934,7 @@ def main() -> int:
     test_compare_diff_and_com7_live_fallback()
     test_signed_bundle_export_verify_and_fleet_tree()
     test_multiwave_trend_engine()
+    test_wave17_v58_w16b_live_kernel_baseline_and_sha_lock()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 
