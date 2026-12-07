@@ -41,8 +41,10 @@ from pathlib import Path
 BASE = Path("/root/hakios-nx789j")
 IOS_SDK = BASE / "sdk/iPhoneOS.sdk"
 DEFAULT_OUT_DYLIB = BASE / "tmp_test/libredwood26_sensors.dylib"
-MAX_ZLIB_BYTES = 10240
-TARGET_ZLIB_BYTES = 8192
+# Aligned with build_location_t117.py (MAX_DYLIB_ZLIB_BYTES = 12288) after adding the 4th
+# built-in virtual HID service {0xFF0C, 5} (Redwood fusion / 6-DoF SPU DeviceMotion).
+MAX_ZLIB_BYTES = 12288
+TARGET_ZLIB_BYTES = 10240
 
 BUILD_ENV = os.environ.copy()
 BUILD_ENV["PATH"] = (
@@ -59,6 +61,7 @@ SENSORS_BRIDGE_T114_C = r'''/*
  * via [BKHIDSystemInterface sharedInstance] -hidSystem:receivedUpdatedDeviceOrientation:.
  * Zero hardcoded slide offsets, zero hard links to private IOKit SPIs, strictly backboardd-scoped.
  */
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -236,13 +239,10 @@ rw_sensors_interval_us_to_hz(uint32_t interval_us, uint32_t min_hz, uint32_t max
 static inline const char *
 rw_sensors_orient_label(uint32_t orient)
 {
-	switch (orient) {
-	case 1u: return "portrait";
-	case 2u: return "upside_down";
-	case 3u: return "land_left";
-	case 4u: return "land_right";
-	default: return "unknown";
-	}
+	static const char * const kLabels[5] = {
+		"unknown", "portrait", "upside_down", "land_left", "land_right"
+	};
+	return (orient <= 4u) ? kLabels[orient] : kLabels[0];
 }
 
 /*
@@ -254,6 +254,12 @@ rw_sensors_orient_label(uint32_t orient)
  *   Clamping EDR headroom to 1.0f in backboardd keeps GPU compositing and Direct Scanout
  *   bit-identical (RGB 255, NitsPhysical == Nits) while preserving manual backlight control.
  */
+#ifdef RW_SENSORS_BRIDGE_HOST_TEST
+#define RW_NOINLINE_PROD
+#else
+#define RW_NOINLINE_PROD __attribute__((noinline))
+#endif
+
 static inline bool
 rw_bb_edr_clamp_disabled(const char *env_val)
 {
@@ -264,7 +270,7 @@ rw_bb_edr_clamp_disabled(const char *env_val)
 	       strcmp(env_val, "TRUE") == 0 || strcmp(env_val, "yes") == 0;
 }
 
-static inline float
+static RW_NOINLINE_PROD __attribute__((unused)) float
 rw_bb_clamp_edr_headroom(float h)
 {
 	if (!(h == h) || h <= 0.0f || h > 1.0f) {
@@ -273,7 +279,154 @@ rw_bb_clamp_edr_headroom(float h)
 	return h;
 }
 
+/*
+ * Exact 23G90 CoreMotion CLSensorFusionServiceSPU::populateDeviceMotion (0x19c614204)
+ * VendorDefined HID report layout for usage pair {0xFF0C, 0x0005} ({65292, 5}):
+ *   - Size table @ 0x19c9ad340: type 1=5 B, type 2=100 B, type 3=52 B, type 4=52 B.
+ *   - Quaternion order verified from 0x19c6141a8 & 0x19c61567c: scalar w LAST {qx, qy, qz, qw}.
+ *   - Gravity formula verified from 0x19c63f850:
+ *       gx = 2*(qy*qw - qx*qz), gy = -2*(qx*qw + qy*qz), gz = 2*(qx*qx + qy*qy) - 1.
+ */
+struct __attribute__((packed)) rw_spu_fusion_report_v3 {
+	uint8_t  type;          /* +0x00: 3 (6-DoF SPU fusion, 52 B) */
+	uint16_t status;        /* +0x01: 0x0100 = initialized */
+	uint8_t  pad0;          /* +0x03: 0 */
+	uint64_t client_id;     /* +0x04: monotonic sample sequence */
+	float    qx;            /* +0x0c: unit quaternion x */
+	float    qy;            /* +0x10: unit quaternion y */
+	float    qz;            /* +0x14: unit quaternion z */
+	float    qw;            /* +0x18: unit quaternion w (scalar LAST) */
+	float    rx;            /* +0x1c: rotationRate.x (rad/s) */
+	float    ry;            /* +0x20: rotationRate.y (rad/s) */
+	float    rz;            /* +0x24: rotationRate.z (rad/s) */
+	float    ax;            /* +0x28: userAcceleration.x (g) */
+	float    ay;            /* +0x2c: userAcceleration.y (g) */
+	float    az;            /* +0x30: userAcceleration.z (g) */
+};
+
+_Static_assert(sizeof(struct rw_spu_fusion_report_v3) == 52u,
+    "23G90 CLSensorFusionServiceSPU type-3 report ABI must be 52 B");
+
+struct rw_fusion6_state {
+	float    qx, qy, qz, qw;
+	float    last_ax, last_ay, last_az;
+	uint64_t last_ts_abs;
+	uint64_t seq;
+	bool     initialized;
+	bool     has_accel;
+};
+
+static inline uint32_t
+rw_sensors_effective_slot_hz(uint32_t slot_hz, uint32_t fusion_hz)
+{
+	return (fusion_hz > slot_hz) ? fusion_hz : slot_hz;
+}
+
+static inline void
+rw_fusion6_init(struct rw_fusion6_state *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->qw = 1.0f;
+	st->last_az = -1.0f;
+}
+
+static RW_NOINLINE_PROD __attribute__((unused)) void
+rw_fusion6_gravity(float qx, float qy, float qz, float qw,
+    float *gx, float *gy, float *gz)
+{
+	*gx = 2.0f * (qy * qw - qx * qz);
+	*gy = -2.0f * (qx * qw + qy * qz);
+	*gz = 2.0f * (qx * qx + qy * qy) - 1.0f;
+}
+
+static inline void
+rw_fusion6_feed_accel(struct rw_fusion6_state *st, int32_t mg_x, int32_t mg_y, int32_t mg_z)
+{
+	float ax = -(float)mg_x * 0.001f;
+	float ay = -(float)mg_y * 0.001f;
+	float az = -(float)mg_z * 0.001f;
+	float n2 = ax * ax + ay * ay + az * az;
+
+	if (!(n2 == n2) || n2 < 0.09f || n2 > 9.0f) {
+		return;
+	}
+	st->last_ax = ax;
+	st->last_ay = ay;
+	st->last_az = az;
+	st->has_accel = true;
+	if (!st->initialized) {
+		float inv = 1.0f / sqrtf(n2);
+		float ux = ax * inv, uy = ay * inv, uz = az * inv;
+		float w = 1.0f - uz;
+		if (w < 1e-4f) {
+			/* Antipodal face-down (u ~= (0,0,+1)): 180 deg around +X */
+			st->qx = 1.0f; st->qy = 0.0f; st->qz = 0.0f; st->qw = 0.0f;
+		} else {
+			float qx = -uy, qy = ux, qn = sqrtf(qx * qx + qy * qy + w * w);
+			st->qx = qx / qn; st->qy = qy / qn; st->qz = 0.0f; st->qw = w / qn;
+		}
+		st->initialized = true;
+	}
+}
+
+static inline void
+rw_fusion6_step_gyro(struct rw_fusion6_state *st, int32_t mrad_x, int32_t mrad_y,
+    int32_t mrad_z, float dt_s, struct rw_spu_fusion_report_v3 *out)
+{
+	float rx = (float)mrad_x * 0.001f;
+	float ry = (float)mrad_y * 0.001f;
+	float rz = (float)mrad_z * 0.001f;
+	float wx = rx, wy = ry, wz = rz;
+	float gx, gy, gz, qx, qy, qz, qw, qn;
+
+	if (!(dt_s == dt_s) || dt_s <= 0.0f) {
+		dt_s = 0.01f;
+	} else if (dt_s < 0.0005f) {
+		dt_s = 0.0005f;
+	} else if (dt_s > 0.05f) {
+		dt_s = 0.05f;
+	}
+	if (st->has_accel) {
+		float a2 = st->last_ax * st->last_ax + st->last_ay * st->last_ay + st->last_az * st->last_az;
+		if (a2 >= 0.36f && a2 <= 1.96f) {
+			float inv = 1.0f / sqrtf(a2);
+			float mx = st->last_ax * inv, my = st->last_ay * inv, mz = st->last_az * inv;
+			rw_fusion6_gravity(st->qx, st->qy, st->qz, st->qw, &gx, &gy, &gz);
+			/* Complementary tilt feedback: e = g_meas x g_pred cancels pitch/roll drift */
+			wx += 1.5f * (my * gz - mz * gy);
+			wy += 1.5f * (mz * gx - mx * gz);
+			wz += 1.5f * (mx * gy - my * gx);
+		}
+	}
+	qx = st->qx + 0.5f * dt_s * ( st->qw * wx + st->qy * wz - st->qz * wy);
+	qy = st->qy + 0.5f * dt_s * ( st->qw * wy + st->qz * wx - st->qx * wz);
+	qz = st->qz + 0.5f * dt_s * ( st->qw * wz + st->qx * wy - st->qy * wx);
+	qw = st->qw + 0.5f * dt_s * (-st->qx * wx - st->qy * wy - st->qz * wz);
+	qn = sqrtf(qx * qx + qy * qy + qz * qz + qw * qw);
+	if (!(qn == qn) || qn < 1e-6f) {
+		st->qx = 0.0f; st->qy = 0.0f; st->qz = 0.0f; st->qw = 1.0f;
+	} else {
+		st->qx = qx / qn; st->qy = qy / qn; st->qz = qz / qn; st->qw = qw / qn;
+	}
+	rw_fusion6_gravity(st->qx, st->qy, st->qz, st->qw, &gx, &gy, &gz);
+	memset(out, 0, sizeof(*out));
+	out->type = 3u;
+	out->status = 0x0100u;
+	out->client_id = ++st->seq;
+	out->qx = st->qx; out->qy = st->qy; out->qz = st->qz; out->qw = st->qw;
+	out->rx = rx; out->ry = ry; out->rz = rz;
+	if (st->has_accel) {
+		out->ax = st->last_ax - gx;
+		out->ay = st->last_ay - gy;
+		out->az = st->last_az - gz;
+	}
+}
+
 #ifndef RW_SENSORS_BRIDGE_HOST_TEST
+
+#if defined(__clang__)
+#pragma clang attribute push (__attribute__((minsize)), apply_to = function)
+#endif
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -360,6 +513,8 @@ typedef Boolean (*fn_vhid_remove_t)(IOHIDServiceClientRef);
 typedef Boolean (*fn_vhid_dispatch_t)(IOHIDServiceClientRef, IOHIDEventRef);
 typedef IOHIDEventRef (*fn_ev_create_orient_usage_t)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 typedef IOHIDEventRef (*fn_ev_create_motion3_t)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+typedef IOHIDEventRef (*fn_ev_create_vendor_t)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+    const uint8_t *, CFIndex, uint32_t);
 typedef void (*fn_ev_set_int_t)(IOHIDEventRef, uint32_t, CFIndex);
 
 struct rw_hid_api {
@@ -372,13 +527,16 @@ struct rw_hid_api {
 	fn_ev_create_motion3_t     ev_accel;
 	fn_ev_create_motion3_t     ev_gyro;
 	fn_ev_create_motion3_t     ev_compass;
+	fn_ev_create_vendor_t      ev_vendor;
 	fn_ev_set_int_t            ev_set_int;
 };
 
 #define RW_VHID_SLOT_ACCEL              0u
 #define RW_VHID_SLOT_GYRO               1u
 #define RW_VHID_SLOT_MAG                2u
-#define RW_VHID_SLOT_COUNT              3u
+#define RW_VHID_SLOT_FUSION             3u
+#define RW_VHID_SLOT_HW_COUNT           3u
+#define RW_VHID_SLOT_COUNT              4u
 
 struct rw_vhid_svc_ctx {
 	CFMutableDictionaryRef properties;
@@ -395,10 +553,11 @@ struct rw_vhid_svc_ctx {
 #define RW_HID_CLIENT_SIMPLE            4
 #define RW_HID_CLIENT_RATE_CONTROLLED   3
 #define RW_HID_PAGE_APPLE_VENDOR        0xFF00
-#define RW_HID_PAGE_APPLE_SENSOR        0xFF0C  /* CLIoHidInterface {65292, 4} Magnetometer/Compass */
+#define RW_HID_PAGE_APPLE_SENSOR        0xFF0C  /* CLIoHidInterface {65292, 4/5} Compass + SPU SensorFusion */
 #define RW_HID_USAGE_MOTION             0x0003  /* BKOrientationManager + CLIoHidInterface/ARIOMotionSensor Accel */
 #define RW_HID_USAGE_GYRO               0x0009  /* CLIoHidInterface + ARIOMotionSensor Gyro */
 #define RW_HID_USAGE_COMPASS            0x0004  /* CLIoHidInterface Compass/Magnetometer */
+#define RW_HID_USAGE_FUSION             0x0005  /* CLSensorFusionServiceSPU {65292, 5} 6-DoF DeviceMotion */
 #define RW_HID_FIELD_IS_BUILT_IN        0x0004u
 
 static pthread_mutex_t g_imu_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -479,7 +638,7 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
     CFStringRef key, CFTypeRef value)
 {
 	struct rw_vhid_svc_ctx *ctx = (struct rw_vhid_svc_ctx *)refcon;
-	bool notify_pump = false;
+	char kbuf[40];
 
 	(void)target;
 	(void)service;
@@ -495,38 +654,35 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 		}
 	}
 	if (value != NULL &&
-	    CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
-	    CFGetTypeID(value) == CFBooleanGetTypeID() &&
-	    CFBooleanGetValue((CFBooleanRef)value)) {
-		ctx->opened = true;
-	} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-		int64_t num = 0;
-		if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num)) {
-			if (CFEqual(key, CFSTR("ReportInterval")) ||
-			    CFEqual(key, CFSTR("ReportIntervalUS"))) {
-				uint32_t iv = (num <= 0) ? 0u :
-				    (num > 10000000LL ? 10000000u : (uint32_t)num);
-				uint32_t nhz = ctx->reporting_enabled ?
-				    rw_sensors_interval_us_to_hz(iv, ctx->min_hz, ctx->max_hz) : 0u;
-				ctx->report_interval_us = iv;
-				if (nhz != ctx->desired_hz) {
-					ctx->desired_hz = nhz;
-					notify_pump = true;
+	    CFStringGetCString(key, kbuf, (CFIndex)sizeof(kbuf), kCFStringEncodingASCII)) {
+		if (strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
+		    CFGetTypeID(value) == CFBooleanGetTypeID() &&
+		    CFBooleanGetValue((CFBooleanRef)value)) {
+			ctx->opened = true;
+		} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t num = 0;
+			bool upd = false;
+			if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &num)) {
+				if (strcmp(kbuf, "ReportInterval") == 0 ||
+				    strcmp(kbuf, "ReportIntervalUS") == 0) {
+					ctx->report_interval_us = (num <= 0) ? 0u :
+					    (num > 10000000LL ? 10000000u : (uint32_t)num);
+					upd = true;
+				} else if (strcmp(kbuf, "SensorPropertyReportingState") == 0) {
+					ctx->reporting_enabled = (num != 0);
+					upd = true;
 				}
-			} else if (CFEqual(key, CFSTR("SensorPropertyReportingState"))) {
-				bool en = (num != 0);
-				uint32_t nhz = en ?
-				    rw_sensors_interval_us_to_hz(ctx->report_interval_us, ctx->min_hz, ctx->max_hz) : 0u;
-				ctx->reporting_enabled = en;
-				if (nhz != ctx->desired_hz) {
-					ctx->desired_hz = nhz;
-					notify_pump = true;
+				if (upd) {
+					uint32_t nhz = ctx->reporting_enabled ?
+					    rw_sensors_interval_us_to_hz(ctx->report_interval_us,
+					        ctx->min_hz, ctx->max_hz) : 0u;
+					if (nhz != ctx->desired_hz) {
+						ctx->desired_hz = nhz;
+						pthread_cond_signal(&g_imu_cond);
+					}
 				}
 			}
 		}
-	}
-	if (notify_pump) {
-		pthread_cond_signal(&g_imu_cond);
 	}
 	pthread_mutex_unlock(&g_imu_lock);
 	return true;
@@ -542,17 +698,39 @@ static const struct rw_vhid_callbacks_v2 g_vhid_cbs = {
 static void
 rw_resolve_hid_api(struct rw_hid_api *api)
 {
-	memset(api, 0, sizeof(*api));
-	api->client_create   = (fn_hid_client_create_t)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientCreateWithType");
-	api->client_sched    = (fn_hid_client_sched_t)dlsym(RTLD_DEFAULT, "IOHIDEventSystemClientScheduleWithDispatchQueue");
-	api->vhid_create     = (fn_vhid_create_t)dlsym(RTLD_DEFAULT, "IOHIDVirtualServiceClientCreateWithCallbacks");
-	api->vhid_remove     = (fn_vhid_remove_t)dlsym(RTLD_DEFAULT, "IOHIDVirtualServiceClientRemove");
-	api->vhid_dispatch   = (fn_vhid_dispatch_t)dlsym(RTLD_DEFAULT, "IOHIDVirtualServiceClientDispatchEvent");
-	api->ev_orient_usage = (fn_ev_create_orient_usage_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDeviceOrientationEventWithUsage");
-	api->ev_accel        = (fn_ev_create_motion3_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateAccelerometerEvent");
-	api->ev_gyro         = (fn_ev_create_motion3_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateGyroEvent");
-	api->ev_compass      = (fn_ev_create_motion3_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateCompassEvent");
-	api->ev_set_int      = (fn_ev_set_int_t)dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+	static const char * const kSyms[11] = {
+		"IOHIDEventSystemClientCreateWithType",
+		"IOHIDEventSystemClientScheduleWithDispatchQueue",
+		"IOHIDVirtualServiceClientCreateWithCallbacks",
+		"IOHIDVirtualServiceClientRemove",
+		"IOHIDVirtualServiceClientDispatchEvent",
+		"IOHIDEventCreateDeviceOrientationEventWithUsage",
+		"IOHIDEventCreateAccelerometerEvent",
+		"IOHIDEventCreateGyroEvent",
+		"IOHIDEventCreateCompassEvent",
+		"IOHIDEventCreateVendorDefinedEvent",
+		"IOHIDEventSetIntegerValue",
+	};
+	void *p[11];
+	for (unsigned i = 0u; i < 11u; i++) {
+		p[i] = dlsym(RTLD_DEFAULT, kSyms[i]);
+	}
+	memcpy(api, p, sizeof(p));
+}
+
+static void
+rw_dispatch_hid(IOHIDServiceClientRef svc, IOHIDEventRef hev)
+{
+	if (hev == NULL) {
+		return;
+	}
+	if (svc != NULL && g_hid_api.vhid_dispatch != NULL) {
+		if (g_hid_api.ev_set_int != NULL) {
+			g_hid_api.ev_set_int(hev, RW_HID_FIELD_IS_BUILT_IN, 1);
+		}
+		(void)g_hid_api.vhid_dispatch(svc, hev);
+	}
+	CFRelease(hev);
 }
 
 static CFNumberRef
@@ -561,8 +739,28 @@ rw_cf_int(int v)
 	return CFNumberCreate(NULL, kCFNumberIntType, &v);
 }
 
+static void
+rw_dict_set_k(CFMutableDictionaryRef d, const char *k, CFTypeRef v)
+{
+	CFStringRef ks = CFStringCreateWithCString(NULL, k, kCFStringEncodingASCII);
+	if (ks != NULL) {
+		CFDictionarySetValue(d, ks, v);
+		CFRelease(ks);
+	}
+}
+
+static void
+rw_dict_set_s(CFMutableDictionaryRef d, const char *k, const char *v)
+{
+	CFStringRef vs = CFStringCreateWithCString(NULL, v, kCFStringEncodingASCII);
+	if (vs != NULL) {
+		rw_dict_set_k(d, k, vs);
+		CFRelease(vs);
+	}
+}
+
 static CFMutableDictionaryRef
-rw_build_vhid_props(int page, int usage, CFStringRef product)
+rw_build_vhid_props(int page, int usage, const char *product)
 {
 	CFMutableDictionaryRef props, pair;
 	CFNumberRef page_num, usage_num, zero_num;
@@ -574,33 +772,37 @@ rw_build_vhid_props(int page, int usage, CFStringRef product)
 	usage_num = rw_cf_int(usage);
 	zero_num = rw_cf_int(0);
 	if (props == NULL || pair == NULL || page_num == NULL || usage_num == NULL || zero_num == NULL) {
-		if (props != NULL) CFRelease(props);
-		if (pair != NULL) CFRelease(pair);
-		if (page_num != NULL) CFRelease(page_num);
-		if (usage_num != NULL) CFRelease(usage_num);
-		if (zero_num != NULL) CFRelease(zero_num);
+		CFTypeRef objs[5] = { props, pair, page_num, usage_num, zero_num };
+		for (unsigned i = 0u; i < 5u; i++) {
+			if (objs[i] != NULL) CFRelease(objs[i]);
+		}
 		return NULL;
 	}
-	CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_num);
-	CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage_num);
+	rw_dict_set_k(pair, "DeviceUsagePage", page_num);
+	rw_dict_set_k(pair, "DeviceUsage", usage_num);
 	pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
 
-	CFDictionarySetValue(props, CFSTR("PrimaryUsagePage"), page_num);
-	CFDictionarySetValue(props, CFSTR("PrimaryUsage"), usage_num);
-	CFDictionarySetValue(props, CFSTR("DeviceUsagePage"), page_num);
-	CFDictionarySetValue(props, CFSTR("DeviceUsage"), usage_num);
+	static const char * const kKeys[9] = {
+		"PrimaryUsagePage", "PrimaryUsage",
+		"DeviceUsagePage",  "DeviceUsage",
+		"Built-In",         "VendorID",
+		"ProductID",        "ReportInterval",
+		"BatchInterval",
+	};
+	CFTypeRef vals[9] = {
+		page_num, usage_num, page_num, usage_num,
+		kCFBooleanTrue, zero_num, zero_num, zero_num, zero_num,
+	};
+	for (unsigned i = 0u; i < 9u; i++) {
+		rw_dict_set_k(props, kKeys[i], vals[i]);
+	}
+	rw_dict_set_s(props, "Transport", "SSC");
+	rw_dict_set_s(props, "Manufacturer", "redwood");
+	rw_dict_set_s(props, "Product", product);
 	if (pairs != NULL) {
-		CFDictionarySetValue(props, CFSTR("DeviceUsagePairs"), pairs);
+		rw_dict_set_k(props, "DeviceUsagePairs", pairs);
 		CFRelease(pairs);
 	}
-	CFDictionarySetValue(props, CFSTR("Built-In"), kCFBooleanTrue);
-	CFDictionarySetValue(props, CFSTR("Transport"), CFSTR("SSC"));
-	CFDictionarySetValue(props, CFSTR("Manufacturer"), CFSTR("redwood"));
-	CFDictionarySetValue(props, CFSTR("Product"), product);
-	CFDictionarySetValue(props, CFSTR("VendorID"), zero_num);
-	CFDictionarySetValue(props, CFSTR("ProductID"), zero_num);
-	CFDictionarySetValue(props, CFSTR("ReportInterval"), zero_num);
-	CFDictionarySetValue(props, CFSTR("BatchInterval"), zero_num);
 	CFRelease(pair);
 	CFRelease(page_num);
 	CFRelease(usage_num);
@@ -610,7 +812,7 @@ rw_build_vhid_props(int page, int usage, CFStringRef product)
 
 static IOHIDServiceClientRef
 rw_attach_one_vhid(const struct rw_hid_api *api, IOHIDEventSystemClientRef client,
-    struct rw_vhid_svc_ctx *ctx, int page, int usage, CFStringRef product,
+    struct rw_vhid_svc_ctx *ctx, int page, int usage, const char *product,
     uint32_t slot, uint32_t min_hz, uint32_t max_hz)
 {
 	CFMutableDictionaryRef props = rw_build_vhid_props(page, usage, product);
@@ -679,7 +881,7 @@ rw_create_sensor_vhid_services(const struct rw_hid_api *api)
 		}
 		api->client_sched(client, q);
 		if (rw_attach_one_vhid(api, client, &g_vhid_ctxs[RW_VHID_SLOT_ACCEL],
-		    RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_MOTION, CFSTR("Redwood motion"),
+		    RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_MOTION, "Redwood motion",
 		    RW_VHID_SLOT_ACCEL, RW_IMU_ACCEL_HZ_MIN, RW_IMU_ACCEL_HZ_MAX) != NULL) {
 			break;
 		}
@@ -689,30 +891,48 @@ rw_create_sensor_vhid_services(const struct rw_hid_api *api)
 	if (client == NULL) {
 		return NULL;
 	}
-	(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[RW_VHID_SLOT_GYRO],
-	    RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_GYRO, CFSTR("Redwood gyro"),
-	    RW_VHID_SLOT_GYRO, RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX);
-	(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[RW_VHID_SLOT_MAG],
-	    RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_COMPASS, CFSTR("Redwood compass"),
-	    RW_VHID_SLOT_MAG, RW_IMU_MAG_HZ_MIN, RW_IMU_MAG_HZ_MAX);
+	{
+		static const struct {
+			int page, usage;
+			uint32_t slot, min_hz, max_hz;
+			const char *name;
+		} extra[3] = {
+			{ RW_HID_PAGE_APPLE_VENDOR, RW_HID_USAGE_GYRO,    RW_VHID_SLOT_GYRO,   RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood gyro" },
+			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_COMPASS, RW_VHID_SLOT_MAG,    RW_IMU_MAG_HZ_MIN,  RW_IMU_MAG_HZ_MAX,  "Redwood compass" },
+			{ RW_HID_PAGE_APPLE_SENSOR, RW_HID_USAGE_FUSION,  RW_VHID_SLOT_FUSION, RW_IMU_GYRO_HZ_MIN, RW_IMU_GYRO_HZ_MAX, "Redwood fusion" },
+		};
+		for (unsigned i = 0u; i < 3u; i++) {
+			(void)rw_attach_one_vhid(api, client, &g_vhid_ctxs[extra[i].slot],
+			    extra[i].page, extra[i].usage, extra[i].name,
+			    extra[i].slot, extra[i].min_hz, extra[i].max_hz);
+		}
+	}
 	return client;
 }
 
 static void *
 rw_imu_pump_thread(void *arg)
 {
-	static const unsigned long kCtlCmd[RW_VHID_SLOT_COUNT] = {
+	static const unsigned long kCtlCmd[RW_VHID_SLOT_HW_COUNT] = {
 		RW_SNSIOC_ACCEL_CTL, RW_SNSIOC_GYRO_CTL, RW_SNSIOC_MAG_CTL
 	};
-	static const unsigned long kBatchCmd[RW_VHID_SLOT_COUNT] = {
+	static const unsigned long kBatchCmd[RW_VHID_SLOT_HW_COUNT] = {
 		RW_SNSIOC_G_ACCEL_BATCH, RW_SNSIOC_G_GYRO_BATCH, RW_SNSIOC_G_MAG_BATCH
 	};
-	uint32_t active_hz[RW_VHID_SLOT_COUNT] = { 0u, 0u, 0u };
-	uint64_t since_seq[RW_VHID_SLOT_COUNT] = { 0ULL, 0ULL, 0ULL };
+	uint32_t active_hz[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
+	uint64_t since_seq[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
+	struct rw_fusion6_state fusion;
+	mach_timebase_info_data_t tb = { 0u, 0u };
 	int fd = -1;
 
 	(void)arg;
 	pthread_setname_np("redwood imu");
+	rw_fusion6_init(&fusion);
+	(void)mach_timebase_info(&tb);
+	if (tb.denom == 0u) {
+		tb.numer = 1u;
+		tb.denom = 1u;
+	}
 	fd = open(RW_SENSORS_DEVICE_PATH, O_RDONLY);
 	if (fd < 0) {
 		return NULL;
@@ -720,6 +940,7 @@ rw_imu_pump_thread(void *arg)
 
 	for (;;) {
 		uint32_t want_hz[RW_VHID_SLOT_COUNT];
+		uint32_t eff_hz[RW_VHID_SLOT_HW_COUNT];
 		IOHIDServiceClientRef svcs[RW_VHID_SLOT_COUNT];
 		bool any_active = false;
 
@@ -729,7 +950,12 @@ rw_imu_pump_thread(void *arg)
 			for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
 				want_hz[i] = g_vhid_ctxs[i].desired_hz;
 				svcs[i] = g_vhid_ctxs[i].svc;
-				if (want_hz[i] != 0u || active_hz[i] != 0u) {
+				if (want_hz[i] != 0u) {
+					busy = true;
+				}
+			}
+			for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
+				if (active_hz[i] != 0u) {
 					busy = true;
 				}
 			}
@@ -740,13 +966,22 @@ rw_imu_pump_thread(void *arg)
 		}
 		pthread_mutex_unlock(&g_imu_lock);
 
+		eff_hz[RW_VHID_SLOT_ACCEL] = rw_sensors_effective_slot_hz(
+		    want_hz[RW_VHID_SLOT_ACCEL], want_hz[RW_VHID_SLOT_FUSION]);
+		eff_hz[RW_VHID_SLOT_GYRO] = rw_sensors_effective_slot_hz(
+		    want_hz[RW_VHID_SLOT_GYRO], want_hz[RW_VHID_SLOT_FUSION]);
+		eff_hz[RW_VHID_SLOT_MAG] = want_hz[RW_VHID_SLOT_MAG];
+		if (want_hz[RW_VHID_SLOT_FUSION] == 0u && fusion.initialized) {
+			rw_fusion6_init(&fusion);
+		}
+
 		bool ctl_failed = false;
-		for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
-			if (want_hz[i] != active_hz[i]) {
+		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
+			if (eff_hz[i] != active_hz[i]) {
 				struct rw_imu_ctl ctl;
 				uint32_t prev_hz = active_hz[i];
 				memset(&ctl, 0, sizeof(ctl));
-				if (want_hz[i] == 0u) {
+				if (eff_hz[i] == 0u) {
 					ctl.enable = 0u;
 					ctl.rate_hz = 0u;
 					(void)ioctl(fd, kCtlCmd[i], &ctl);
@@ -754,9 +989,9 @@ rw_imu_pump_thread(void *arg)
 					since_seq[i] = 0ULL;
 				} else {
 					ctl.enable = (active_hz[i] == 0u) ? 1u : 2u;
-					ctl.rate_hz = want_hz[i];
+					ctl.rate_hz = eff_hz[i];
 					if (ioctl(fd, kCtlCmd[i], &ctl) == 0) {
-						active_hz[i] = want_hz[i];
+						active_hz[i] = eff_hz[i];
 					} else {
 						ctl_failed = true;
 					}
@@ -778,12 +1013,11 @@ rw_imu_pump_thread(void *arg)
 			continue;
 		}
 
-		for (unsigned i = 0u; i < RW_VHID_SLOT_COUNT; i++) {
+		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
 			struct rw_imu_batch batch;
 			fn_ev_create_motion3_t mk = (i == RW_VHID_SLOT_ACCEL) ? g_hid_api.ev_accel :
 			    (i == RW_VHID_SLOT_GYRO) ? g_hid_api.ev_gyro : g_hid_api.ev_compass;
-			if (active_hz[i] == 0u || svcs[i] == NULL || mk == NULL ||
-			    g_hid_api.vhid_dispatch == NULL) {
+			if (active_hz[i] == 0u) {
 				continue;
 			}
 			memset(&batch, 0, sizeof(batch));
@@ -798,29 +1032,32 @@ rw_imu_pump_thread(void *arg)
 			for (uint32_t k = 0u; k < batch.count; k++) {
 				const struct rw_imu_sample *s = &batch.samples[k];
 				uint64_t ts = s->timestamp_abs ? s->timestamp_abs : mach_absolute_time();
-				double x, y, z;
-				IOHIDEventRef hev;
+				double div = (i == RW_VHID_SLOT_ACCEL) ? -1000.0 : 1000.0;
+				double x = (double)s->v0 / div;
+				double y = (double)s->v1 / div;
+				double z = (double)s->v2 / div;
 
-				if (i == RW_VHID_SLOT_ACCEL) {
-					x = rw_sensors_mg_to_apple_g(s->v0);
-					y = rw_sensors_mg_to_apple_g(s->v1);
-					z = rw_sensors_mg_to_apple_g(s->v2);
-				} else if (i == RW_VHID_SLOT_GYRO) {
-					x = rw_sensors_mrad_to_apple_rad(s->v0);
-					y = rw_sensors_mrad_to_apple_rad(s->v1);
-					z = rw_sensors_mrad_to_apple_rad(s->v2);
-				} else {
-					x = rw_sensors_mut_to_apple_ut(s->v0);
-					y = rw_sensors_mut_to_apple_ut(s->v1);
-					z = rw_sensors_mut_to_apple_ut(s->v2);
+				if (i == RW_VHID_SLOT_ACCEL && want_hz[RW_VHID_SLOT_FUSION] != 0u) {
+					rw_fusion6_feed_accel(&fusion, s->v0, s->v1, s->v2);
 				}
-				hev = mk(NULL, ts, x, y, z, 0u);
-				if (hev != NULL) {
-					if (g_hid_api.ev_set_int != NULL) {
-						g_hid_api.ev_set_int(hev, RW_HID_FIELD_IS_BUILT_IN, 1);
+				if (want_hz[i] != 0u && svcs[i] != NULL && mk != NULL) {
+					rw_dispatch_hid(svcs[i], mk(NULL, ts, x, y, z, 0u));
+				}
+				if (i == RW_VHID_SLOT_GYRO && want_hz[RW_VHID_SLOT_FUSION] != 0u &&
+				    svcs[RW_VHID_SLOT_FUSION] != NULL && g_hid_api.ev_vendor != NULL) {
+					struct rw_spu_fusion_report_v3 rep;
+					float dt_s = 1.0f / (float)active_hz[RW_VHID_SLOT_GYRO];
+					if (fusion.last_ts_abs != 0ULL && ts > fusion.last_ts_abs &&
+					    (ts - fusion.last_ts_abs) < (1ULL << 40)) {
+						uint64_t dns = ((ts - fusion.last_ts_abs) * tb.numer) / tb.denom;
+						dt_s = (float)dns * 1e-9f;
 					}
-					(void)g_hid_api.vhid_dispatch(svcs[i], hev);
-					CFRelease(hev);
+					fusion.last_ts_abs = ts;
+					rw_fusion6_step_gyro(&fusion, s->v0, s->v1, s->v2, dt_s, &rep);
+					rw_dispatch_hid(svcs[RW_VHID_SLOT_FUSION],
+					    g_hid_api.ev_vendor(NULL, ts, RW_HID_PAGE_APPLE_SENSOR,
+					        RW_HID_USAGE_FUSION, 0u, (const uint8_t *)&rep,
+					        (CFIndex)sizeof(rep), 0u));
 				}
 			}
 		}
@@ -883,8 +1120,7 @@ rw_sensors_bridge_thread(void *arg)
 		}
 	}
 	if (fd < 0) {
-		say("[redwood26-sensors] open(%s) failed: %s; exiting\n",
-		    RW_SENSORS_DEVICE_PATH, strerror(errno));
+		say("[redwood26-sensors] open(%s) err=%d\n", RW_SENSORS_DEVICE_PATH, errno);
 		return NULL;
 	}
 
@@ -903,10 +1139,11 @@ rw_sensors_bridge_thread(void *arg)
 	if (hid_client != NULL && pthread_create(&imu_thr, NULL, rw_imu_pump_thread, NULL) == 0) {
 		pthread_detach(imu_thr);
 	}
-	say("[redwood26-sensors] ready: dev=%d bkhid=%p vhid=(a=%p g=%p m=%p)\n",
-	    fd, (void *)hid_iface, (void *)g_vhid_ctxs[RW_VHID_SLOT_ACCEL].svc,
+	say("[redwood26-sensors] ready dev=%d vhid=%p/%p/%p/%p\n",
+	    fd, (void *)g_vhid_ctxs[RW_VHID_SLOT_ACCEL].svc,
 	    (void *)g_vhid_ctxs[RW_VHID_SLOT_GYRO].svc,
-	    (void *)g_vhid_ctxs[RW_VHID_SLOT_MAG].svc);
+	    (void *)g_vhid_ctxs[RW_VHID_SLOT_MAG].svc,
+	    (void *)g_vhid_ctxs[RW_VHID_SLOT_FUSION].svc);
 	(void)hid_client;
 
 	for (;;) {
@@ -917,8 +1154,7 @@ rw_sensors_bridge_thread(void *arg)
 			if (errno == EINTR) {
 				continue;
 			}
-			say("[redwood26-sensors] read(%s) error: %s; stopping\n",
-			    RW_SENSORS_DEVICE_PATH, strerror(errno));
+			say("[redwood26-sensors] read err=%d\n", errno);
 			break;
 		}
 		if (nr != (ssize_t)sizeof(ev)) {
@@ -947,18 +1183,11 @@ rw_sensors_bridge_thread(void *arg)
 				((void (*)(id, SEL, id, long long))objc_msgSend)(
 				    hid_iface, s_recv_orient, sys, (long long)orient);
 				via = "BKHIDSystemInterface";
-			} else if (motion_svc != NULL && g_hid_api.ev_orient_usage != NULL && g_hid_api.vhid_dispatch != NULL) {
+			} else if (motion_svc != NULL && g_hid_api.ev_orient_usage != NULL) {
 				uint32_t usage = rw_sensors_orient_to_hid_usage(orient);
 				uint64_t ts = ev.timestamp_abs ? ev.timestamp_abs : mach_absolute_time();
-				IOHIDEventRef hev = g_hid_api.ev_orient_usage(NULL, ts, usage, 0u);
-				if (hev != NULL) {
-					if (g_hid_api.ev_set_int != NULL) {
-						g_hid_api.ev_set_int(hev, RW_HID_FIELD_IS_BUILT_IN, 1);
-					}
-					(void)g_hid_api.vhid_dispatch(motion_svc, hev);
-					CFRelease(hev);
-					via = "IOHIDVirtualService";
-				}
+				rw_dispatch_hid(motion_svc, g_hid_api.ev_orient_usage(NULL, ts, usage, 0u));
+				via = "IOHIDVirtualService";
 			}
 			objc_autoreleasePoolPop(pool);
 
@@ -972,19 +1201,12 @@ rw_sensors_bridge_thread(void *arg)
 				    via, (unsigned long long)raw_st, (unsigned long long)eff_st, orient_sent);
 			}
 		} else if (ev.type == RW_SENSOR_EVT_ACCEL) {
-			if (motion_svc != NULL && g_hid_api.ev_accel != NULL && g_hid_api.vhid_dispatch != NULL) {
+			if (motion_svc != NULL && g_hid_api.ev_accel != NULL) {
 				uint64_t ts = ev.timestamp_abs ? ev.timestamp_abs : mach_absolute_time();
-				IOHIDEventRef aev = g_hid_api.ev_accel(NULL, ts,
+				rw_dispatch_hid(motion_svc, g_hid_api.ev_accel(NULL, ts,
 				    rw_sensors_mg_to_apple_g(ev.v0),
 				    rw_sensors_mg_to_apple_g(ev.v1),
-				    rw_sensors_mg_to_apple_g(ev.v2), 0u);
-				if (aev != NULL) {
-					if (g_hid_api.ev_set_int != NULL) {
-						g_hid_api.ev_set_int(aev, RW_HID_FIELD_IS_BUILT_IN, 1);
-					}
-					(void)g_hid_api.vhid_dispatch(motion_svc, aev);
-					CFRelease(aev);
-				}
+				    rw_sensors_mg_to_apple_g(ev.v2), 0u));
 			}
 		}
 	}
@@ -1003,75 +1225,45 @@ static bool g_sb_notify_armed = false;
 static int g_sb_raw_tok = NOTIFY_TOKEN_INVALID;
 static unsigned g_sb_raw_seen = 0u;
 
+static void *
+rw_ivar_ptr(id obj, const char *ivar_name)
+{
+	Ivar iv;
+
+	if (obj == nil || ivar_name == NULL) {
+		return NULL;
+	}
+	iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
+	return (iv != NULL) ? ((char *)obj + ivar_getOffset(iv)) : NULL;
+}
+
 static bool
 rw_ivar_read_bool(id obj, const char *ivar_name, int *out_val)
 {
-	Ivar iv;
-	ptrdiff_t off;
-
-	if (obj == nil || ivar_name == NULL || out_val == NULL) {
+	const uint8_t *p = (const uint8_t *)rw_ivar_ptr(obj, ivar_name);
+	if (p == NULL || out_val == NULL) {
 		return false;
 	}
-	iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
-	if (iv == NULL) {
-		return false;
-	}
-	off = ivar_getOffset(iv);
-	*out_val = (*(const uint8_t *)((const char *)obj + off)) ? 1 : 0;
+	*out_val = (*p) ? 1 : 0;
 	return true;
 }
 
 static bool
 rw_ivar_write_bool(id obj, const char *ivar_name, uint8_t val)
 {
-	Ivar iv;
-	ptrdiff_t off;
-
-	if (obj == nil || ivar_name == NULL) {
+	uint8_t *p = (uint8_t *)rw_ivar_ptr(obj, ivar_name);
+	if (p == NULL) {
 		return false;
 	}
-	iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
-	if (iv == NULL) {
-		return false;
-	}
-	off = ivar_getOffset(iv);
-	*(uint8_t *)((char *)obj + off) = val ? 1u : 0u;
+	*p = val ? 1u : 0u;
 	return true;
 }
 
 static id
 rw_ivar_read_id(id obj, const char *ivar_name)
 {
-	Ivar iv;
-	ptrdiff_t off;
-
-	if (obj == nil || ivar_name == NULL) {
-		return nil;
-	}
-	iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
-	if (iv == NULL) {
-		return nil;
-	}
-	off = ivar_getOffset(iv);
-	return *(id *)((char *)obj + off);
-}
-
-static bool
-rw_ivar_read_i64(id obj, const char *ivar_name, int64_t *out_val)
-{
-	Ivar iv;
-	ptrdiff_t off;
-
-	if (obj == nil || ivar_name == NULL || out_val == NULL) {
-		return false;
-	}
-	iv = class_getInstanceVariable(object_getClass(obj), ivar_name);
-	if (iv == NULL) {
-		return false;
-	}
-	off = ivar_getOffset(iv);
-	*out_val = *(const int64_t *)((const char *)obj + off);
-	return true;
+	id *p = (id *)rw_ivar_ptr(obj, ivar_name);
+	return (p != NULL) ? *p : nil;
 }
 
 static id
@@ -1086,92 +1278,56 @@ rw_sb_backlight_controller(void)
 	return ((id (*)(Class, SEL))objc_msgSend)(cls, s_shared);
 }
 
-static long long
-rw_sb_active_interface_orientation(void)
-{
-	Class cls = objc_getClass("UIApplication");
-	SEL s_app = sel_registerName("sharedApplication");
-	SEL s_active = sel_registerName("activeInterfaceOrientation");
-	id app;
-
-	if (cls == Nil || !rw_responds((id)cls, s_app)) {
-		return -1;
-	}
-	app = ((id (*)(Class, SEL))objc_msgSend)(cls, s_app);
-	if (app == nil || !rw_responds(app, s_active)) {
-		return -1;
-	}
-	return ((long long (*)(id, SEL))objc_msgSend)(app, s_active);
-}
-
 struct rw_sb_state_snap {
 	int bc_on;
-	long long bls_state;
 	int ivar_bk;
 	int acc_en;
-	int user_lock;
-	int eff_lock;
-	int64_t val_lock;
 	int val_defer;
 	int sys_defer;
 	id bc;
-	id acc;
 };
+
+static int
+rw_call_bool(id obj, const char *sel_name)
+{
+	SEL s = sel_registerName(sel_name);
+	if (obj == nil || !rw_responds(obj, s)) {
+		return -1;
+	}
+	return ((BOOL (*)(id, SEL))objc_msgSend)(obj, s) ? 1 : 0;
+}
 
 static void
 rw_sb_capture_state(id pipeline, struct rw_sb_state_snap *st)
 {
-	SEL s_screen_on = sel_registerName("screenIsOn");
-	SEL s_bl_state = sel_registerName("backlightState");
-	SEL s_acc_en = sel_registerName("orientationEventsEnabled");
-	SEL s_user_lock = sel_registerName("isUserLocked");
-	SEL s_eff_lock = sel_registerName("isEffectivelyLocked");
-	SEL s_sys_defer = sel_registerName("isCurrentlyDeferringOrientationUpdates");
-	id lock_mgr, val_obj, sys_mgr;
-
-	memset(st, 0, sizeof(*st));
-	st->bc_on = -1;
-	st->bls_state = -1;
-	st->ivar_bk = -1;
-	st->acc_en = -1;
-	st->user_lock = -1;
-	st->eff_lock = -1;
-	st->val_lock = -1;
-	st->val_defer = -1;
-	st->sys_defer = -1;
+	id val_obj;
 
 	st->bc = rw_sb_backlight_controller();
-	if (st->bc != nil) {
-		if (rw_responds(st->bc, s_screen_on)) {
-			st->bc_on = ((BOOL (*)(id, SEL))objc_msgSend)(st->bc, s_screen_on) ? 1 : 0;
-		}
-		if (rw_responds(st->bc, s_bl_state)) {
-			st->bls_state = ((long long (*)(id, SEL))objc_msgSend)(st->bc, s_bl_state);
-		}
-	}
+	st->bc_on = rw_call_bool(st->bc, "screenIsOn");
+	st->ivar_bk = -1;
 	(void)rw_ivar_read_bool(pipeline, "_backlightIsOn", &st->ivar_bk);
-	st->acc = rw_ivar_read_id(pipeline, "_accelerometer");
-	if (st->acc != nil && rw_responds(st->acc, s_acc_en)) {
-		st->acc_en = ((BOOL (*)(id, SEL))objc_msgSend)(st->acc, s_acc_en) ? 1 : 0;
-	}
-	lock_mgr = rw_ivar_read_id(pipeline, "_userOrientationLockManager");
-	if (lock_mgr != nil) {
-		if (rw_responds(lock_mgr, s_user_lock)) {
-			st->user_lock = ((BOOL (*)(id, SEL))objc_msgSend)(lock_mgr, s_user_lock) ? 1 : 0;
-		}
-		if (rw_responds(lock_mgr, s_eff_lock)) {
-			st->eff_lock = ((BOOL (*)(id, SEL))objc_msgSend)(lock_mgr, s_eff_lock) ? 1 : 0;
-		}
-	}
+	st->acc_en = rw_call_bool(rw_ivar_read_id(pipeline, "_accelerometer"), "orientationEventsEnabled");
+	st->val_defer = -1;
 	val_obj = rw_ivar_read_id(pipeline, "_orientationLockInputsValidator");
 	if (val_obj != nil) {
-		(void)rw_ivar_read_i64(val_obj, "_lockOrientation", &st->val_lock);
 		(void)rw_ivar_read_bool(val_obj, "_prefersDeferringOrientationUpdates", &st->val_defer);
 	}
-	sys_mgr = rw_ivar_read_id(pipeline, "_systemOrientationLockManager");
-	if (sys_mgr != nil && rw_responds(sys_mgr, s_sys_defer)) {
-		st->sys_defer = ((BOOL (*)(id, SEL))objc_msgSend)(sys_mgr, s_sys_defer) ? 1 : 0;
+	st->sys_defer = rw_call_bool(rw_ivar_read_id(pipeline, "_systemOrientationLockManager"),
+	    "isCurrentlyDeferringOrientationUpdates");
+}
+
+static void
+rw_sb_forward_raw_cb(void *ctx)
+{
+	void *pool = objc_autoreleasePoolPush();
+	id pl = g_sb_pipeline;
+	id acc = rw_ivar_read_id(pl, "_accelerometer");
+	SEL s_did = sel_registerName("accelerometer:didChangeDeviceOrientation:");
+	if (pl != nil && rw_responds(pl, s_did)) {
+		((void (*)(id, SEL, id, long long))objc_msgSend)(
+		    pl, s_did, acc, (long long)(uintptr_t)ctx);
 	}
+	objc_autoreleasePoolPop(pool);
 }
 
 static uint32_t
@@ -1207,35 +1363,26 @@ rw_sb_sync_pipeline(id pipeline, const char *reason, uint32_t raw_orient, bool v
 		}
 	}
 	if ((act & RW_SB_ACT_FORWARD_RAW) != 0u) {
-		/*
-		 * Turning orientationEventsEnabled 0->1 triggers backboardd's one-time
-		 * CMDeviceOrientationManager deviceOrientationBlocking (0x10009b408), which
-		 * briefly emits Unknown (0) on non-SPU hardware. Re-deliver raw_orient after
-		 * 60 ms on the main queue so it lands cleanly after that one-time reset.
-		 */
-		uint32_t captured_raw = raw_orient;
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_MSEC),
-		    dispatch_get_main_queue(), ^{
-			void *pool = objc_autoreleasePoolPush();
-			id pl = g_sb_pipeline;
-			id acc = rw_ivar_read_id(pl, "_accelerometer");
-			SEL s_did = sel_registerName("accelerometer:didChangeDeviceOrientation:");
-			if (pl != nil && rw_responds(pl, s_did)) {
-				((void (*)(id, SEL, id, long long))objc_msgSend)(
-				    pl, s_did, acc, (long long)captured_raw);
-			}
-			objc_autoreleasePoolPop(pool);
-		});
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), (void *)(uintptr_t)raw_orient, rw_sb_forward_raw_cb);
 	}
 	if (verbose || act != 0u) {
-		struct rw_sb_state_snap after;
-		rw_sb_capture_state(pipeline, &after);
-		say("[redwood26-sensors-sb] sync(%s): bc=%d(bls=%lld) ivar=%d->%d accEn=%d->%d lock=%d/%d/%lld defer=%d/%d act=0x%x\n",
-		    reason, after.bc_on, after.bls_state, st.ivar_bk, after.ivar_bk,
-		    st.acc_en, after.acc_en, after.user_lock, after.eff_lock,
-		    (long long)after.val_lock, after.val_defer, after.sys_defer, act);
+		say("[redwood26-sensors-sb] %s bc=%d iv=%d acc=%d act=%#x\n",
+		    reason, st.bc_on, st.ivar_bk, st.acc_en, act);
 	}
 	return act;
+}
+
+static void
+rw_sb_resync_cb(void *ctx)
+{
+	void *pool = objc_autoreleasePoolPush();
+	uint64_t raw = 0;
+	if (g_sb_raw_tok != NOTIFY_TOKEN_INVALID) {
+		(void)notify_get_state(g_sb_raw_tok, &raw);
+	}
+	(void)rw_sb_sync_pipeline(g_sb_pipeline, (const char *)ctx, (uint32_t)raw, false);
+	objc_autoreleasePoolPop(pool);
 }
 
 static void
@@ -1253,27 +1400,10 @@ rw_sb_arm_raw_orientation_observer(void)
 		(void)notify_get_state(tok, &raw);
 		g_sb_raw_seen++;
 		if (pl != nil) {
-			struct rw_sb_state_snap st;
 			uint32_t act = rw_sb_sync_pipeline(pl, "notify", (uint32_t)raw, false);
-			rw_sb_capture_state(pl, &st);
-			if (g_sb_raw_seen <= 16u || (g_sb_raw_seen % 16u) == 0u) {
-				long long aif = rw_sb_active_interface_orientation();
-				say("[redwood26-sensors-sb] raw=%llu (%s) bc=%d ivar=%d accEn=%d lock=%d/%d/%lld defer=%d/%d act=0x%x activeIF=%lld (#%u)\n",
-				    (unsigned long long)raw, rw_sensors_orient_label((uint32_t)raw),
-				    st.bc_on, st.ivar_bk, st.acc_en, st.user_lock, st.eff_lock,
-				    (long long)st.val_lock, st.val_defer, st.sys_defer,
-				    act, aif, g_sb_raw_seen);
-				if (raw >= 1ULL && raw <= 4ULL && g_sb_raw_seen <= 12u) {
-					uint64_t captured_raw = raw;
-					dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250LL * NSEC_PER_MSEC),
-					    dispatch_get_main_queue(), ^{
-						void *p2 = objc_autoreleasePoolPush();
-						long long settled_if = rw_sb_active_interface_orientation();
-						say("[redwood26-sensors-sb] settled raw=%llu -> activeIF=%lld\n",
-						    (unsigned long long)captured_raw, settled_if);
-						objc_autoreleasePoolPop(p2);
-					});
-				}
+			if (g_sb_raw_seen <= 8u || (g_sb_raw_seen % 16u) == 0u) {
+				say("[redwood26-sensors-sb] raw=%llu(%s) act=%#x\n",
+				    (unsigned long long)raw, rw_sensors_orient_label((uint32_t)raw), act);
 			}
 		}
 		objc_autoreleasePoolPop(pool);
@@ -1290,34 +1420,12 @@ rw_sb_setup_default_pipeline_hook(id self, SEL _cmd, id arbiter)
 	}
 	g_sb_pipeline = self;
 	g_sb_bc_observer_added = (rw_sb_backlight_controller() != nil);
-	/*
-	 * Fix 23G90 0x2246b4a74 vs 0x2246b4b98 boot ordering bug immediately after
-	 * setupDefaultPipelineForArbiter: has read screenIsOn, plus schedule delayed
-	 * boot-settle re-syncs in case SBBacklightController finishes init slightly later.
-	 */
 	(void)rw_sb_sync_pipeline(self, "setup", 0u, true);
 	rw_sb_arm_raw_orientation_observer();
-
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC),
-	    dispatch_get_main_queue(), ^{
-		void *pool = objc_autoreleasePoolPush();
-		uint64_t raw = 0;
-		if (g_sb_raw_tok != NOTIFY_TOKEN_INVALID) {
-			(void)notify_get_state(g_sb_raw_tok, &raw);
-		}
-		(void)rw_sb_sync_pipeline(g_sb_pipeline, "boot+2s", (uint32_t)raw, false);
-		objc_autoreleasePoolPop(pool);
-	});
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6LL * NSEC_PER_SEC),
-	    dispatch_get_main_queue(), ^{
-		void *pool = objc_autoreleasePoolPush();
-		uint64_t raw = 0;
-		if (g_sb_raw_tok != NOTIFY_TOKEN_INVALID) {
-			(void)notify_get_state(g_sb_raw_tok, &raw);
-		}
-		(void)rw_sb_sync_pipeline(g_sb_pipeline, "boot+6s", (uint32_t)raw, false);
-		objc_autoreleasePoolPop(pool);
-	});
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), (void *)"boot+2s", rw_sb_resync_cb);
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 6LL * NSEC_PER_SEC),
+	    dispatch_get_main_queue(), (void *)"boot+6s", rw_sb_resync_cb);
 }
 
 static bool
@@ -1349,93 +1457,91 @@ typedef void (*fn_cb_set_f_t)(id, SEL, float);
 typedef float (*fn_cb_get_f_t)(id, SEL);
 typedef float (*fn_cb_map_f_t)(id, SEL, float);
 
-static fn_cbedr_init_t g_orig_cbedr_init;
-static fn_cb_set_f_t g_orig_cbedr_set_max;
-static fn_cb_map_f_t g_orig_cbedr_clamp;
-static fn_cb_get_f_t g_orig_cbedr_avail;
-static fn_cb_map_f_t g_orig_cbedr_capped;
-static fn_cb_set_f_t g_orig_proxy_set_hr;
-static fn_cb_set_f_t g_orig_proxy_set_pot;
-static fn_cb_set_f_t g_orig_proxy_set_ref;
+static SEL g_bb_sel[8];
+static IMP g_bb_orig[8];
 
-static int
-rw_bb_hook_inst(Class cls, const char *sel_name, IMP repl, IMP *orig)
+static IMP
+rw_bb_find_orig(SEL cmd, unsigned lo, unsigned hi)
 {
-	Method m = cls != Nil ? class_getInstanceMethod(cls, sel_registerName(sel_name)) : NULL;
-	IMP cur;
-
-	if (m == NULL) {
-		return 0;
-	}
-	cur = method_getImplementation(m);
-	if (cur != repl) {
-		if (orig != NULL && *orig == NULL) {
-			*orig = cur;
+	for (unsigned i = lo; i < hi; i++) {
+		if (g_bb_sel[i] == cmd) {
+			return g_bb_orig[i];
 		}
-		method_setImplementation(m, repl);
 	}
-	return 1;
+	return NULL;
 }
 
 static id
 rw_bb_cbedr_init_hook(id self, SEL _cmd, unsigned long policy, float pot, float ref)
 {
+	fn_cbedr_init_t orig = (fn_cbedr_init_t)g_bb_orig[0];
 	pot = rw_bb_clamp_edr_headroom(pot);
 	ref = rw_bb_clamp_edr_headroom(ref);
-	return g_orig_cbedr_init != NULL ? g_orig_cbedr_init(self, _cmd, policy, pot, ref) : self;
-}
-
-static void
-rw_bb_cbedr_set_max_hook(id self, SEL _cmd, float h)
-{
-	if (g_orig_cbedr_set_max != NULL) {
-		g_orig_cbedr_set_max(self, _cmd, rw_bb_clamp_edr_headroom(h));
-	}
-}
-
-static float
-rw_bb_cbedr_clamp_hook(id self, SEL _cmd, float h)
-{
-	float r = g_orig_cbedr_clamp != NULL ? g_orig_cbedr_clamp(self, _cmd, rw_bb_clamp_edr_headroom(h)) : 1.0f;
-	return rw_bb_clamp_edr_headroom(r);
+	return orig != NULL ? orig(self, _cmd, policy, pot, ref) : self;
 }
 
 static float
 rw_bb_cbedr_avail_hook(id self, SEL _cmd)
 {
-	float r = g_orig_cbedr_avail != NULL ? g_orig_cbedr_avail(self, _cmd) : 1.0f;
-	return rw_bb_clamp_edr_headroom(r);
+	fn_cb_get_f_t orig = (fn_cb_get_f_t)g_bb_orig[1];
+	return rw_bb_clamp_edr_headroom(orig != NULL ? orig(self, _cmd) : 1.0f);
 }
 
 static float
-rw_bb_cbedr_capped_hook(id self, SEL _cmd, float h)
+rw_bb_map_f_hook(id self, SEL _cmd, float h)
 {
-	float r = g_orig_cbedr_capped != NULL ? g_orig_cbedr_capped(self, _cmd, rw_bb_clamp_edr_headroom(h)) : 1.0f;
+	fn_cb_map_f_t orig = (fn_cb_map_f_t)rw_bb_find_orig(_cmd, 2u, 4u);
+	float r = orig != NULL ? orig(self, _cmd, rw_bb_clamp_edr_headroom(h)) : 1.0f;
 	return rw_bb_clamp_edr_headroom(r);
 }
 
 static void
-rw_bb_proxy_set_hr_hook(id self, SEL _cmd, float h)
+rw_bb_set_f_hook(id self, SEL _cmd, float h)
 {
-	if (g_orig_proxy_set_hr != NULL) {
-		g_orig_proxy_set_hr(self, _cmd, rw_bb_clamp_edr_headroom(h));
+	fn_cb_set_f_t orig = (fn_cb_set_f_t)rw_bb_find_orig(_cmd, 4u, 8u);
+	if (orig != NULL) {
+		orig(self, _cmd, rw_bb_clamp_edr_headroom(h));
 	}
 }
 
-static void
-rw_bb_proxy_set_pot_hook(id self, SEL _cmd, float h)
+static int
+rw_bb_install_range(Class cls, unsigned lo, unsigned hi)
 {
-	if (g_orig_proxy_set_pot != NULL) {
-		g_orig_proxy_set_pot(self, _cmd, rw_bb_clamp_edr_headroom(h));
-	}
-}
+	static const char * const kSels[8] = {
+		"initWithRampPolicy:potentialHeadroom:andReferenceHeadroom:",
+		"availableHeadroom",
+		"clampHeadroom:",
+		"cappedHeadroomFromUncapped:",
+		"setMaxHeadroom:",
+		"setHeadroom:",
+		"setPotentialHeadroom:",
+		"setReferenceHeadroom:",
+	};
+	int mask = 0;
 
-static void
-rw_bb_proxy_set_ref_hook(id self, SEL _cmd, float h)
-{
-	if (g_orig_proxy_set_ref != NULL) {
-		g_orig_proxy_set_ref(self, _cmd, rw_bb_clamp_edr_headroom(h));
+	for (unsigned i = lo; i < hi; i++) {
+		SEL s = sel_registerName(kSels[i]);
+		Method m = class_getInstanceMethod(cls, s);
+		IMP repl = (i == 0u) ? (IMP)rw_bb_cbedr_init_hook :
+		           (i == 1u) ? (IMP)rw_bb_cbedr_avail_hook :
+		           (i < 4u)  ? (IMP)rw_bb_map_f_hook : (IMP)rw_bb_set_f_hook;
+		IMP cur;
+
+		if (m == NULL) {
+			continue;
+		}
+		cur = method_getImplementation(m);
+		if (cur != repl) {
+			g_bb_sel[i] = s;
+			if (g_bb_orig[i] == NULL) {
+				g_bb_orig[i] = cur;
+			}
+			__sync_synchronize();
+			method_setImplementation(m, repl);
+		}
+		mask |= (1 << (i - lo));
 	}
+	return mask;
 }
 
 static void
@@ -1447,29 +1553,13 @@ rw_bb_apply_edr_hooks(void)
 	if (!g_bb_edr_cbedr_hooked) {
 		Class c = objc_getClass("CBEDR");
 		if (c != Nil && __sync_bool_compare_and_swap(&g_bb_edr_cbedr_hooked, 0, 1)) {
-			int h1 = rw_bb_hook_inst(c, "initWithRampPolicy:potentialHeadroom:andReferenceHeadroom:",
-			    (IMP)rw_bb_cbedr_init_hook, (IMP *)&g_orig_cbedr_init);
-			int h2 = rw_bb_hook_inst(c, "setMaxHeadroom:",
-			    (IMP)rw_bb_cbedr_set_max_hook, (IMP *)&g_orig_cbedr_set_max);
-			int h3 = rw_bb_hook_inst(c, "clampHeadroom:",
-			    (IMP)rw_bb_cbedr_clamp_hook, (IMP *)&g_orig_cbedr_clamp);
-			int h4 = rw_bb_hook_inst(c, "availableHeadroom",
-			    (IMP)rw_bb_cbedr_avail_hook, (IMP *)&g_orig_cbedr_avail);
-			int h5 = rw_bb_hook_inst(c, "cappedHeadroomFromUncapped:",
-			    (IMP)rw_bb_cbedr_capped_hook, (IMP *)&g_orig_cbedr_capped);
-			say("[redwood26-sensors] edr-clamp: CBEDR hooks=%d/%d/%d/%d/%d\n", h1, h2, h3, h4, h5);
+			say("[redwood26-sensors] edr CBEDR=%#x\n", rw_bb_install_range(c, 0u, 5u));
 		}
 	}
 	if (!g_bb_edr_proxy_hooked) {
 		Class p = objc_getClass("CBBrightnessProxyCA");
 		if (p != Nil && __sync_bool_compare_and_swap(&g_bb_edr_proxy_hooked, 0, 1)) {
-			int h1 = rw_bb_hook_inst(p, "setHeadroom:",
-			    (IMP)rw_bb_proxy_set_hr_hook, (IMP *)&g_orig_proxy_set_hr);
-			int h2 = rw_bb_hook_inst(p, "setPotentialHeadroom:",
-			    (IMP)rw_bb_proxy_set_pot_hook, (IMP *)&g_orig_proxy_set_pot);
-			int h3 = rw_bb_hook_inst(p, "setReferenceHeadroom:",
-			    (IMP)rw_bb_proxy_set_ref_hook, (IMP *)&g_orig_proxy_set_ref);
-			say("[redwood26-sensors] edr-clamp: CBBrightnessProxyCA hooks=%d/%d/%d\n", h1, h2, h3);
+			say("[redwood26-sensors] edr Proxy=%#x\n", rw_bb_install_range(p, 5u, 8u));
 		}
 	}
 }
@@ -1485,16 +1575,19 @@ rw_bb_edr_image_added(const struct mach_header *mh, intptr_t slide)
 static void
 rw_bb_init_edr_clamp(void)
 {
+	static const char * const kEnv[5][2] = {
+		{ "CA_DISPLAY_EDR_HEADROOM",     "1" },
+		{ "CA_FRAMEBUFFER_EDR_HEADROOM", "1" },
+		{ "CA_FP16_MIN_HEADROOM",        "1e30" },
+		{ "CA_ALLOW_EDR_MIRRORING",      "0" },
+		{ "CA_USE_IOMFB_EDRFACTOR",      "0" },
+	};
 	if (rw_bb_edr_clamp_disabled(getenv("RW_ALLOW_EDR"))) {
-		say("[redwood26-sensors] edr-clamp: bypassed via RW_ALLOW_EDR\n");
 		return;
 	}
-	/* Set QuartzCore EDR/IOMFB env vars at constructor time BEFORE CARenderServerStart(). */
-	setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
-	setenv("CA_FRAMEBUFFER_EDR_HEADROOM", "1", 1);
-	setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
-	setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
-	setenv("CA_USE_IOMFB_EDRFACTOR", "0", 1);
+	for (unsigned i = 0u; i < 5u; i++) {
+		setenv(kEnv[i][0], kEnv[i][1], 1);
+	}
 	g_bb_edr_enabled = 1;
 	rw_bb_apply_edr_hooks();
 	_dyld_register_func_for_add_image(rw_bb_edr_image_added);
@@ -1520,6 +1613,10 @@ redwood26_sensors_init(void)
 		    hooked ? 1 : 0);
 	}
 }
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
 
 #endif /* !RW_SENSORS_BRIDGE_HOST_TEST */
 '''
@@ -1562,7 +1659,9 @@ def main() -> int:
             "xnu-clang", "-arch", "arm64e",
             "-isysroot", str(IOS_SDK),
             "-miphoneos-version-min=17.0",
-            "-Oz", "-fblocks", "-dynamiclib",
+            "-Oz", "-fno-math-errno", "-fvisibility=hidden", "-fmerge-all-constants",
+            "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
+            "-fblocks", "-dynamiclib", "-Wl,-dead_strip",
             "-Wall", "-Wextra", "-Wformat=2", "-Werror",
             "-install_name", "/redwood/lib/libredwood26_sensors.dylib",
             "-framework", "CoreFoundation",
@@ -1600,8 +1699,10 @@ def main() -> int:
         "IOHIDEventCreateAccelerometerEvent",
         "IOHIDEventCreateGyroEvent",
         "IOHIDEventCreateCompassEvent",
+        "IOHIDEventCreateVendorDefinedEvent",
         "Redwood gyro",
         "Redwood compass",
+        "Redwood fusion",
         "ReportInterval",
         "com.apple.backboardd.rawOrientation",
         "com.apple.backboardd.orientation",

@@ -32,8 +32,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 VERIFY_SCHEMA = "nx789j.sensors_arkit.verify.v1"
 SERIES_SCHEMA = "nx789j.sensors_arkit.series.v1"
 SERIAL_SCHEMA = "nx789j.sensors_arkit.serial.v1"
+DIFF_SCHEMA = "nx789j.sensors_arkit.diff.v1"
 
 REQUIRED_SUIDS = ("accel", "gyro", "als", "prox", "mag")
+REQUIRED_VHID_SERVICES = ("Redwood motion", "Redwood gyro", "Redwood compass", "Redwood fusion")
 
 LIVE_PORT_RE = re.compile(r"^(?:COM\d{1,3}|/dev/(?:tty(?:USB|ACM|S)\d+|(?:tty|cu)\.[A-Za-z0-9._-]+))$", re.I)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -305,8 +307,16 @@ def verify_sensor_snapshot(
             "parsed": parsed,
         }
 
+    dark = parsed["dark"]
+    sub = parsed["sub_mask"] or 0
+    # Live v58-wave7 (#1158): during dark-screen standby (dark=1, sub=0x0), redwood_sensors
+    # legitimately transitions to state=suspended (zero SSC power). Screen-on (dark=0) still
+    # strictly requires streaming/ready so unexpected suspend is caught fail-closed.
+    state_ok = (parsed["state"] in ("streaming", "ready")) or (
+        parsed["state"] == "suspended" and dark == 1 and sub == 0
+    )
     add_check("qrtr_svc_400_online", parsed["svc_id"] == 400 and (parsed["svc_node"] or 0) > 0, f"svc={parsed['svc_id']}@{parsed['svc_node']}:{parsed['svc_port']}")
-    add_check("driver_state_healthy", parsed["state"] in ("streaming", "ready"), f"state={parsed['state']}")
+    add_check("driver_state_healthy", state_ok, f"state={parsed['state']} dark={dark} sub={hex(sub)}")
     add_check("registry_found", parsed["reg"] == 1, f"reg={parsed['reg']}")
 
     missing_suids = [s for s in REQUIRED_SUIDS if not parsed["suids"].get(s, {}).get("discovered")]
@@ -319,9 +329,17 @@ def verify_sensor_snapshot(
 
     rpc = parsed["rpc"]
     if rpc:
+        # SM8750 sensorspd reliably probes 1 optional missing .so on boot (rerr=1(16:0x24:0x14) across ~1746 rev calls);
+        # verified on live v58-wave6 (#1094): allow rev_err_cnt <= 2 when rpc=running, ovf=0, pst=1.
+        rpc_ok = (
+            rpc.get("state") == "running"
+            and rpc.get("overflow_cnt", 1) == 0
+            and rpc.get("rev_err_cnt", 99) <= 2
+            and rpc.get("persist_mounted", 0) == 1
+        )
         add_check(
             "fastrpc_sensorspd_healthy",
-            rpc.get("overflow_cnt", 1) == 0 and rpc.get("rev_err_cnt", 1) == 0 and rpc.get("persist_mounted", 0) == 1,
+            rpc_ok,
             f"rpc={rpc.get('state')} ovf={rpc.get('overflow_cnt')} rerr={rpc.get('rev_err_cnt')} pst={rpc.get('persist_mounted')}/{rpc.get('persist_reg_files')}",
         )
     else:
@@ -361,10 +379,12 @@ def verify_sensor_snapshot(
     elif prof in ("dark", "dark-standby"):
         add_check("dark_profile_expected", dark == 1 and sub == 0, f"dark={dark} sub={hex(sub)}")
 
-    # Optional userland/oslog error checks
+    # Optional userland/oslog error checks (including live Measure #1093 OSLog signatures)
     bad_log_pats = (
         ("arkit_empty_formats", r"supportedVideoFormats is empty|Code=200.*ARWorldTracking"),
-        ("hid_service_missing", r"CLIoHidInterface.*no service matched.*(?:65280.*9|65292.*4)"),
+        ("arkit_overcost_or_sensor_fail", r"AVFoundationErrorDomain\s+Code=-11872|com\.apple\.arkit\.error\s+Code=102"),
+        ("hid_service_missing", r"CLIoHidInterface.*(?:no service matched.*(?:65280.*9|65292.*4|65292.*5)|Service for device with usage pair.*(?:65280.*9|65292.*4|65292.*5).*is not ready)"),
+        ("hid_property_giveup", r"CLIoHidInterface.*Could not set all properties after too many retries"),
         ("smmu_or_panic", r"SMMU fault|panic\(cpu"),
         ("forbidden_hw_touch", r"\b0x1ee\b|\bs7i\b|/dev/sdf"),
     )
@@ -373,10 +393,10 @@ def verify_sensor_snapshot(
         if hit:
             add_check(cname, False, f"Matched error in log: {hit.group(0)!r}")
 
-    # Positive userland HID bridge markers if present in combined log
-    hid_markers = [t for t in ("Redwood motion", "Redwood gyro", "Redwood compass") if t in combined_log]
-    if hid_markers and len(hid_markers) < 3:
-        add_check("vhid_3_services_complete", False, f"Partial virtual HID registration: {hid_markers}")
+    # Positive userland HID bridge markers if present in combined log (4/4 built-in services)
+    hid_markers = [t for t in REQUIRED_VHID_SERVICES if t in combined_log]
+    if hid_markers and len(hid_markers) < len(REQUIRED_VHID_SERVICES):
+        add_check("vhid_4_services_complete", False, f"Partial virtual HID registration: {hid_markers} (need 4/4 incl. Redwood fusion)")
 
     c_pass = sum(1 for c in checks if c["ok"])
     c_fail = len(checks) - c_pass
@@ -585,15 +605,15 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
         f_cnt = int(m_found.group(1))
         add_check("kernel_stage1_5_of_5_suids", f_cnt == 5, f"found={f_cnt}/5")
 
-    # 3-service built-in virtual HID bridge registration in backboardd:
+    # 4-service built-in virtual HID bridge registration in backboardd:
     # Pure COM6 kernel logs do not carry backboardd stderr; if any userland HID marker appears,
-    # require all 3/3 (motion + gyro + compass) so partial registration is caught fail-closed.
-    present_vhid = [svc for svc in ("Redwood motion", "Redwood gyro", "Redwood compass") if svc in clean]
+    # require all 4/4 (motion + gyro + compass + fusion) so partial registration is caught fail-closed.
+    present_vhid = [svc for svc in REQUIRED_VHID_SERVICES if svc in clean]
     if present_vhid:
-        missing_vhid = [svc for svc in ("Redwood motion", "Redwood gyro", "Redwood compass") if svc not in clean]
-        add_check("backboardd_3_vhid_services", len(missing_vhid) == 0, f"missing={missing_vhid}" if missing_vhid else "3/3 motion+gyro+compass registered")
+        missing_vhid = [svc for svc in REQUIRED_VHID_SERVICES if svc not in clean]
+        add_check("backboardd_4_vhid_services", len(missing_vhid) == 0, f"missing={missing_vhid}" if missing_vhid else "4/4 motion+gyro+compass+fusion registered")
     else:
-        add_check("backboardd_3_vhid_services", True, "kernel-only COM6 log (userland backboardd markers not expected)")
+        add_check("backboardd_4_vhid_services", True, "kernel-only COM6 log (userland backboardd markers not expected)")
 
     # Forbidden boot / runtime errors
     forbidden_pats = (
@@ -601,7 +621,8 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
         ("zero_qrtr_svc400_timeout", r"QRTR service 400 not observed"),
         ("zero_smmu_fault", r"SMMU fault|FastRPC SMMU map failed|sgfsr=0x[1-9a-fA-F]"),
         ("zero_kernel_panic", r"panic\(cpu|Debugger message: panic"),
-        ("zero_arkit_empty_formats", r"supportedVideoFormats is empty|ARWorldTrackingConfiguration.*Code=200"),
+        ("zero_arkit_empty_formats", r"supportedVideoFormats is empty|ARWorldTrackingConfiguration.*Code=200|AVFoundationErrorDomain\s+Code=-11872|com\.apple\.arkit\.error\s+Code=102"),
+        ("zero_hid_65292_5_not_ready", r"Service for device with usage pair \{65292,\s*5\} is not ready"),
         ("zero_forbidden_hw_touch", r"\b0x1ee\b|\bs7i\b|/dev/sdf|LUN\s*5\s*write"),
     )
     for cname, pat in forbidden_pats:
@@ -702,32 +723,57 @@ def _mk_stats(
 
 def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
     """Return name -> (stats_line, extra_log, profile, expect_pass)."""
+    all4 = "Redwood motion Redwood gyro Redwood compass Redwood fusion"
     return {
-        "boot-idle": (_mk_stats(ind=1200, accel_c=600, mag_ut=None), "Redwood motion Redwood gyro Redwood compass", "any", True),
+        "boot-idle": (_mk_stats(ind=1200, accel_c=600, mag_ut=None), all4, "any", True),
         "compass-active": (
             _mk_stats(sub="0x13", ind=3500, accel_c=1800, mag_c=420, mag_ut="(-20.5,32.9,168.7,a=3)", imu_refs="(a=0@20,m=1@50)"),
-            "Redwood motion Redwood gyro Redwood compass CoreMotion fallback armed",
+            all4 + " CoreMotion fallback armed",
+            "compass",
+            True,
+        ),
+        "live-v58-wave6-compass": (
+            _mk_stats(
+                sub="0x13", ind=7272, accel_c=6243, gyro_c=144, mag_c=885,
+                accel_mg="(12,45,998,a=3)", mag_ut="(20.7,39.1,207.9,a=3)",
+                gyro_mrad="(-2,-1,-1,a=3,refs=1,seq=144)", imu_refs="(a=0@20,m=1@50)",
+                rpc_rerr=1, rpc_pst="1/321",
+            ),
+            all4,
             "compass",
             True,
         ),
         "measure-arkit-active": (
             _mk_stats(sub="0x3", ind=9200, accel_c=4200, gyro_c=4180, gyro_mrad="(12,-8,4,a=3,refs=1,seq=4180)", imu_refs="(a=1@100,m=0@0)"),
-            "Redwood motion Redwood gyro Redwood compass",
+            all4,
             "measure",
             True,
         ),
         "dark-standby": (
-            _mk_stats(sub="0x0", dark=1, ind=9200, accel_c=4200, gyro_c=4180, mag_ut=None),
+            _mk_stats(state="suspended", sub="0x0", dark=1, ind=9200, accel_c=4200, gyro_c=4180, mag_ut=None),
             "",
             "dark",
             True,
         ),
+        "live-v58-wave7-dark-standby": (
+            _mk_stats(
+                state="suspended", sub="0x0", dark=1, ind=7272, accel_c=6243, gyro_c=144, mag_c=885,
+                mag_ut=None, rpc_rerr=1, rpc_pst="1/321",
+            ),
+            "",
+            "dark",
+            True,
+        ),
+        "fault-bright-suspended": (_mk_stats(state="suspended", dark=0, sub="0x3"), "", "any", False),
         "fault-missing-mag-suid": (_mk_stats(mag_missing=True), "", "any", False),
         "fault-qerr-spike": (_mk_stats(qerr=3), "", "any", False),
         "fault-bad-packets": (_mk_stats(bad=2), "", "any", False),
         "fault-dark-sub-leak": (_mk_stats(dark=1, sub="0x3"), "", "dark", False),
         "fault-fastrpc-ovf": (_mk_stats(rpc_ovf=1), "", "any", False),
+        "fault-fastrpc-rerr-spike": (_mk_stats(rpc_rerr=5), "", "any", False),
         "fault-arkit-empty-formats": (_mk_stats(), "ARKitCore: supportedVideoFormats is empty Code=200", "any", False),
+        "fault-hid-65292-5-not-ready": (_mk_stats(), "[CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready", "any", False),
+        "fault-arkit-overcost-11872": (_mk_stats(), "AVFoundationErrorDomain Code=-11872 com.apple.arkit.error Code=102", "any", False),
         "fault-mag-saturated-500ut": (_mk_stats(sub="0x13", mag_c=10, mag_ut="(500.0,0.0,0.0,a=3)"), "", "compass", False),
     }
 
@@ -828,7 +874,7 @@ def run_offline_series_suite() -> Dict[str, Any]:
         {"raw": _mk_stats(sub="0x13", ind=2300, accel_c=950, gyro_c=0, mag_c=310, mag_ut="(-19.8,33.4,168.5,a=3)", imu_refs="(a=0@20,m=1@50)"), "profile": "compass"},
         {"raw": _mk_stats(sub="0x3", ind=4800, accel_c=2100, gyro_c=1200, mag_c=310, gyro_mrad="(10,-5,2,a=3,refs=1,seq=1200)", imu_refs="(a=1@100,m=0@0)"), "profile": "measure"},
         {"raw": _mk_stats(sub="0x3", ind=7400, accel_c=3300, gyro_c=2450, mag_c=310, gyro_mrad="(-4,7,-1,a=3,refs=1,seq=2450)", imu_refs="(a=1@100,m=0@0)"), "profile": "measure"},
-        {"raw": _mk_stats(sub="0x0", dark=1, ind=7400, accel_c=3300, gyro_c=2450, mag_c=310, mag_ut=None), "profile": "dark"},
+        {"raw": _mk_stats(state="suspended", sub="0x0", dark=1, ind=7400, accel_c=3300, gyro_c=2450, mag_c=310, mag_ut=None), "profile": "dark"},
     ]
     # Healthy 2: Steady 200 Hz ARKit VIO soak (4 frames)
     arkit_soak = [
@@ -923,13 +969,14 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "[4.12] [redwood26-sensors] vhid attached: Redwood motion {0xFF00,0x0003}\n"
         "[4.13] [redwood26-sensors] vhid attached: Redwood gyro {0xFF00,0x0009}\n"
         "[4.14] [redwood26-sensors] vhid attached: Redwood compass {0xFF0C,0x0004}\n"
+        "[4.15] [redwood26-sensors] vhid attached: Redwood fusion {0xFF0C,0x0005}\n"
         "[6.20] [redwood26-location] Compass CoreLocation heading bridge armed (hooks=7, abi88=1)\n"
         "[6.21] [redwood26-location] Compass CoreMotion fallback armed (hooks=7, dm_abi=1)\n"
         + _mk_stats(sub="0x13", ind=2200, accel_c=1100, mag_c=180, imu_refs="(a=0@20,m=1@50)") + "\n"
     )
     good_measure = (
         "[1.40] sensors: streaming svc=400@5:21\n"
-        "[4.10] [redwood26-sensors] Redwood motion / Redwood gyro / Redwood compass ready\n"
+        "[4.10] [redwood26-sensors] Redwood motion / Redwood gyro / Redwood compass / Redwood fusion ready\n"
         "[12.0] [redwood26-sensors] imu slot=0 hz=0->100\n"
         "[12.0] [redwood26-sensors] imu slot=1 hz=0->200\n"
         + _mk_stats(sub="0x3", ind=6100, accel_c=3100, gyro_c=3000, gyro_mrad="(8,-2,1,a=3,refs=1,seq=3000)", imu_refs="(a=1@100,m=0@0)") + "\n"
@@ -941,7 +988,8 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "[1.49] sensors: subscribed accel (stage2, 20000 mHz)\n"
     )
     neg_logs = {
-        "fault_missing_3service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion ready\n",
+        "fault_missing_4service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion Redwood gyro Redwood compass ready\n",
+        "fault_hid_65292_5_not_ready": good_measure + "[14.2] [CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready\n",
         "fault_partial_4of5_suids": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:21, registry=1, found=4/5, tx=14 resp=14 ind=10 err=0)\n",
         "fault_fastrpc_init_fail": good_boot + "[1.9] sensors: FastRPC listener init2 failed (trc=-5 dsp=0x2)\n",
         "fault_smmu_fault": good_boot + "[5.2] arm-smmu: SMMU fault sid=0x1003 sgfsr=0x2\n",
@@ -988,6 +1036,204 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "scenarios": scenarios_out,
         "negative_guards": neg_guards,
         "failures": failures,
+        "warnings": [],
+    }
+
+
+# ---- Cross-Wave Read-Only Regression Comparison (--compare / diff-all) ----
+
+def _verdict_rank(obj: Dict[str, Any]) -> int:
+    v = str(obj.get("verdict") or ("PASS" if obj.get("overall_pass") else "FAIL")).upper()
+    if v in ("PASS", "OK", "CLEAN"):
+        return 2
+    if v in ("WARN", "WARNING", "DEGRADED"):
+        return 1
+    return 0
+
+
+def compare_sensor_reports(
+    base: Dict[str, Any],
+    cand: Dict[str, Any],
+    label: str = "compare",
+) -> Dict[str, Any]:
+    """Compare baseline vs candidate nx789j.sensors_arkit.{verify,series,serial}.v1 reports.
+
+    Fail-closed on any safety breach, verdict regression, check failure increase,
+    SUID loss, QMI/bad/tx_err/ovf growth, dark-screen standby violation, or missed tamper guard.
+    """
+    checks: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+
+    def add_chk(name: str, ok: bool, detail: str, reason_code: Optional[str] = None) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            blocking.append(reason_code or f"{name}: {detail}")
+
+    b_schema = str(base.get("schema") or "")
+    c_schema = str(cand.get("schema") or "")
+    valid_schemas = (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA)
+    schema_ok = (b_schema in valid_schemas) and (c_schema == b_schema)
+    add_chk("schema_family_match", schema_ok, f"base={b_schema!r} cand={c_schema!r}", "SCHEMA_MISMATCH")
+
+    # Hard safety invariants (never regress)
+    add_chk("safety_readonly", cand.get("readonly") is not False, f"readonly={cand.get('readonly')}", "SAFETY_NON_READONLY")
+    add_chk("safety_lun5_untouched", cand.get("lun5_touched") is not True, f"lun5_touched={cand.get('lun5_touched')}", "SAFETY_LUN5_TOUCHED")
+    add_chk("safety_zero_pii", cand.get("zero_pii_ok") is not False, f"zero_pii_ok={cand.get('zero_pii_ok')}", "SAFETY_PII_LEAK")
+
+    b_rank, c_rank = _verdict_rank(base), _verdict_rank(cand)
+    add_chk("verdict_non_regressed", c_rank >= b_rank and c_rank >= 2, f"base={base.get('verdict')} -> cand={cand.get('verdict')}", "VERDICT_REGRESSION")
+    if c_rank > b_rank:
+        improvements.append(f"VERDICT_IMPROVED({base.get('verdict')}->{cand.get('verdict')})")
+
+    b_fail = int(base.get("checks_failed") or 0)
+    c_fail = int(cand.get("checks_failed") or 0)
+    b_pass = int(base.get("checks_passed") or 0)
+    c_pass = int(cand.get("checks_passed") or 0)
+    add_chk("checks_failed_non_increased", c_fail <= b_fail and c_fail == 0, f"failed: {b_fail} -> {c_fail}", "CHECKS_FAILED_INCREASED")
+    add_chk("assertions_non_shrunk", c_pass >= b_pass, f"passed: {b_pass} -> {c_pass}", "ASSERTIONS_DROPPED")
+    if c_fail < b_fail:
+        improvements.append(f"FAILURES_REDUCED({b_fail}->{c_fail})")
+    if c_pass > b_pass:
+        improvements.append(f"ASSERTIONS_ADDED({b_pass}->{c_pass})")
+
+    # Negative tamper guard preservation (never CAUGHT -> MISSED)
+    b_neg = base.get("negative_guards") if isinstance(base.get("negative_guards"), dict) else {}
+    c_neg = cand.get("negative_guards") if isinstance(cand.get("negative_guards"), dict) else {}
+    missed_guards = [k for k, v in c_neg.items() if str(v).upper() != "CAUGHT"]
+    dropped_guards = [k for k in b_neg if k not in c_neg]
+    add_chk(
+        "negative_guards_preserved",
+        len(missed_guards) == 0 and len(dropped_guards) == 0,
+        f"missed={missed_guards} dropped={dropped_guards}" if (missed_guards or dropped_guards) else f"{len(c_neg)} guard(s) CAUGHT",
+        "NEGATIVE_GUARD_MISSED",
+    )
+
+    # Parsed telemetry comparison for single-shot verify reports
+    bp = base.get("parsed") if isinstance(base.get("parsed"), dict) else {}
+    cp = cand.get("parsed") if isinstance(cand.get("parsed"), dict) else {}
+    if bp and cp:
+        b_suids = sum(1 for s in REQUIRED_SUIDS if (bp.get("suids") or {}).get(s, {}).get("discovered"))
+        c_suids = sum(1 for s in REQUIRED_SUIDS if (cp.get("suids") or {}).get(s, {}).get("discovered"))
+        add_chk("suids_5of5_preserved", c_suids >= b_suids and c_suids == 5, f"suids: {b_suids}/5 -> {c_suids}/5", "SUID_COUNT_REGRESSION")
+
+        for field, rcode in (("qerr", "QERR_REGRESSION"), ("bad", "BAD_PKT_REGRESSION"), ("tx_err", "TX_ERR_REGRESSION")):
+            bv = int(bp.get(field) or 0)
+            cv = int(cp.get(field) or 0)
+            add_chk(f"{field}_non_increased", cv <= bv and cv == 0, f"{field}: {bv} -> {cv}", rcode)
+
+        b_ovf = int((bp.get("rpc") or {}).get("overflow_cnt") or 0)
+        c_ovf = int((cp.get("rpc") or {}).get("overflow_cnt") or 0)
+        add_chk("fastrpc_ovf_zero", c_ovf <= b_ovf and c_ovf == 0, f"rpc.ovf: {b_ovf} -> {c_ovf}", "FASTRPC_OVF_REGRESSION")
+
+        c_dark = cp.get("dark")
+        c_sub = int(cp.get("sub_mask") or 0)
+        add_chk("dark_standby_preserved", not (c_dark == 1 and c_sub != 0), f"cand dark={c_dark} sub={hex(c_sub)}", "DARK_STANDBY_REGRESSION")
+
+    # Series delta sanity
+    if b_schema == SERIES_SCHEMA and c_schema == SERIES_SCHEMA:
+        b_sc = int(base.get("sample_count") or 0)
+        c_sc = int(cand.get("sample_count") or 0)
+        add_chk("series_coverage_preserved", c_sc >= min(2, b_sc), f"samples: {b_sc} -> {c_sc}", "SERIES_SAMPLES_DROPPED")
+
+    passed_cnt = sum(1 for c in checks if c["ok"])
+    failed_cnt = len(checks) - passed_cnt
+    ok = failed_cnt == 0
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": label,
+        "base_schema": b_schema,
+        "cand_schema": c_schema,
+        "verdict": "PASS" if ok else "REGRESSED",
+        "overall_pass": ok,
+        "checks_passed": passed_cnt,
+        "checks_failed": failed_cnt,
+        "base_checks_passed": b_pass,
+        "cand_checks_passed": c_pass,
+        "base_checks_failed": b_fail,
+        "cand_checks_failed": c_fail,
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def run_offline_diff_suite() -> Dict[str, Any]:
+    """Run deterministic cross-wave regression suite (3 positive + 6 negative tamper guards)."""
+    base_single = verify_sensor_snapshot(_mk_stats(sub="0x13", ind=3500, accel_c=1800, mag_c=420, mag_ut="(-20.5,32.9,168.7,a=3)", imu_refs="(a=0@20,m=1@50)"), profile="compass")
+    cand_live = verify_sensor_snapshot(_mk_stats(sub="0x13", ind=7272, accel_c=6243, gyro_c=144, mag_c=885, accel_mg="(12,45,998,a=3)", mag_ut="(20.7,39.1,207.9,a=3)", gyro_mrad="(-2,-1,-1,a=3,refs=1,seq=144)", imu_refs="(a=0@20,m=1@50)", rpc_rerr=1, rpc_pst="1/321"), profile="compass")
+    base_dark = verify_sensor_snapshot(_mk_stats(state="suspended", sub="0x0", dark=1, ind=7200, accel_c=6000, mag_ut=None), profile="dark")
+    cand_w7_dark = verify_sensor_snapshot(_mk_stats(state="suspended", sub="0x0", dark=1, ind=7272, accel_c=6243, gyro_c=144, mag_c=885, mag_ut=None, rpc_rerr=1, rpc_pst="1/321"), profile="dark")
+    base_all = run_offline_single_suite("all")
+    base_series = run_offline_series_suite()
+
+    pos_cases = (
+        ("identical_single", base_single, base_single),
+        ("wave1_to_live_v58_wave6", base_single, cand_live),
+        ("dark_to_live_v58_wave7_dark", base_dark, cand_w7_dark),
+        ("series_regression_clean", base_series, base_series),
+    )
+
+    cand_qerr = verify_sensor_snapshot(_mk_stats(sub="0x13", mag_c=100, qerr=2), profile="compass")
+    cand_suid_lost = verify_sensor_snapshot(_mk_stats(mag_missing=True), profile="any")
+    cand_dark_leak = verify_sensor_snapshot(_mk_stats(dark=1, sub="0x3"), profile="dark")
+    cand_lun5 = dict(base_single, lun5_touched=True)
+    cand_neg_missed = dict(base_all, negative_guards=dict(base_all["negative_guards"], **{"fault-qerr-spike": "MISSED"}))
+    cand_schema_mismatch = dict(base_series)
+
+    neg_cases = (
+        ("reg_qerr_spike", base_single, cand_qerr),
+        ("reg_suid_lost", base_single, cand_suid_lost),
+        ("reg_dark_standby_leak", base_single, cand_dark_leak),
+        ("reg_lun5_safety_breach", base_single, cand_lun5),
+        ("reg_neg_guard_missed", base_all, cand_neg_missed),
+        ("reg_schema_mismatch", base_single, cand_schema_mismatch),
+    )
+
+    scenarios_out: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    failures: List[str] = []
+    assertions_total = 0
+
+    for name, b, c in pos_cases:
+        r = compare_sensor_reports(b, c, label=name)
+        assertions_total += r["checks_passed"] + r["checks_failed"]
+        scenarios_out[name] = {"verdict": r["verdict"], "checks": r["checks_passed"]}
+        if not r["overall_pass"]:
+            failures.append(f"diff positive {name} failed: {r['blocking_reasons']}")
+
+    for name, b, c in neg_cases:
+        r = compare_sensor_reports(b, c, label=name)
+        assertions_total += r["checks_passed"] + r["checks_failed"]
+        caught = not r["overall_pass"]
+        neg_guards[name] = "CAUGHT" if caught else "MISSED"
+        if not caught:
+            failures.append(f"diff negative {name} was NOT caught!")
+
+    c_fail = len(failures)
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+        "mode": "diff-all",
+        "verdict": "PASS" if c_fail == 0 else "REGRESSED",
+        "overall_pass": c_fail == 0,
+        "checks_passed": assertions_total if c_fail == 0 else max(0, assertions_total - c_fail),
+        "checks_failed": c_fail,
+        "assertions_total": assertions_total,
+        "base_checks_passed": base_all["checks_passed"],
+        "cand_checks_passed": base_all["checks_passed"],
+        "scenarios": scenarios_out,
+        "negative_guards": neg_guards,
+        "blocking_reasons": list(failures),
+        "failures": failures,
+        "improvements": [],
         "warnings": [],
     }
 
@@ -1066,6 +1312,26 @@ def _svg_imu_series(frames: Sequence[Dict[str, Any]]) -> str:
     )
 
 
+def _svg_diff_bars(report: Dict[str, Any]) -> str:
+    if report.get("schema") != DIFF_SCHEMA:
+        return ""
+    bp = int(report.get("base_checks_passed") or 0)
+    cp = int(report.get("cand_checks_passed") or 0)
+    mx = max(1, bp, cp)
+    bw = int(round(360.0 * bp / mx))
+    cw = int(round(360.0 * cp / mx))
+    ccol = "#22c55e" if report.get("overall_pass") else "#ef4444"
+    return (
+        '<svg viewBox="0 0 520 96" width="520" height="96" '
+        'style="background:#0f172a;border-radius:8px;max-width:100%">'
+        f'<text x="12" y="34" fill="#94a3b8" font-size="12">Base ({bp})</text>'
+        f'<rect x="115" y="20" width="{bw}" height="20" rx="4" fill="#38bdf8"/>'
+        f'<text x="12" y="72" fill="#94a3b8" font-size="12">Cand ({cp})</text>'
+        f'<rect x="115" y="58" width="{cw}" height="20" rx="4" fill="{ccol}"/>'
+        "</svg>"
+    )
+
+
 def render_report_markdown(report: Dict[str, Any]) -> str:
     lines = [
         "# NX789J Sensors, Compass & Measure/ARKit Verification Report",
@@ -1105,7 +1371,7 @@ def render_report_html(report: Dict[str, Any]) -> str:
     esc = lambda v: html.escape(str(v), quote=True)
     verdict = str(report.get("verdict") or "FAIL")
     badge_bg = "#16a34a" if verdict == "PASS" else "#dc2626"
-    svg = _svg_imu_series(report.get("frames") or [])
+    svg = _svg_imu_series(report.get("frames") or []) or _svg_diff_bars(report)
 
     rows: List[str] = []
     for c in (report.get("checks") or []):
@@ -1156,8 +1422,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--offline-fixture",
-        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | boot-idle | compass-active | measure-arkit-active | dark-standby",
+        help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | boot-idle | compass-active | live-v58-wave6-compass | measure-arkit-active | dark-standby",
     )
+    p.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, help="Read-only cross-wave regression comparison (exit 2 on regression)")
     p.add_argument("--stdin", action="store_true", help="Read single hw.nx789j_sensor_stats snapshot from stdin")
     p.add_argument("--stats-file", type=pathlib.Path, help="Read single hw.nx789j_sensor_stats snapshot from file")
     p.add_argument("--series-file", type=pathlib.Path, help="Read multi-sample time-series (JSON/NDJSON/SAMPLE) from file")
@@ -1179,13 +1446,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    is_compare = False
     try:
-        if args.offline_fixture:
+        if args.compare is not None:
+            if args.com7 or args.com7_series is not None:
+                raise ValueError("--compare cannot be combined with --com7 / --com7-series")
+            is_compare = True
+            base_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
+            cand_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
+            report = compare_sensor_reports(base_obj, cand_obj, label=f"compare:{args.compare[0].name}->{args.compare[1].name}")
+        elif args.offline_fixture:
             fx = args.offline_fixture.strip()
             if fx == "series-all":
                 report = run_offline_series_suite()
             elif fx == "serial-all":
                 report = run_offline_serial_suite()
+            elif fx == "diff-all":
+                is_compare = True
+                report = run_offline_diff_suite()
             else:
                 report = run_offline_single_suite(fx)
         elif args.serial_log is not None:
@@ -1229,7 +1507,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.report_md.write_text(render_report_markdown(report), encoding="utf-8", newline="\n")
 
     print(out_json, end="")
-    return 0 if report.get("overall_pass") else 1
+    if report.get("overall_pass"):
+        return 0
+    return 2 if is_compare else 1
 
 
 if __name__ == "__main__":

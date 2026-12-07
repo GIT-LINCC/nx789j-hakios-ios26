@@ -90,9 +90,12 @@ def gate1_static_and_lf() -> None:
     for tok in (
         "IOHIDEventCreateGyroEvent",
         "IOHIDEventCreateCompassEvent",
+        "IOHIDEventCreateVendorDefinedEvent",
         "Redwood gyro",
         "Redwood compass",
+        "Redwood fusion",
         "RW_HID_PAGE_APPLE_SENSOR",
+        "RW_HID_USAGE_FUSION",
         "0xFF0C",
         "ReportInterval",
         "RW_SNSIOC_ACCEL_CTL",
@@ -249,7 +252,89 @@ int main(void) {
     assert(rw_bb_clamp_edr_headroom(1.2f) == 1.0f);
     assert(rw_bb_clamp_edr_headroom(0.8f) == 0.8f);
 
-    printf("  PASS: virtual HID bridge ReportInterval->Hz & accel/gyro/compass unit helpers verified\n");
+    /* 4. Exact 23G90 CLSensorFusionServiceSPU {0xFF0C, 5} 52 B type-3 report, 6-DoF gravity & 50,000-step Fuzz */
+    assert(sizeof(struct rw_spu_fusion_report_v3) == 52u);
+    assert(rw_sensors_effective_slot_hz(0u, 100u) == 100u);
+    assert(rw_sensors_effective_slot_hz(200u, 100u) == 200u);
+    assert(rw_sensors_effective_slot_hz(0u, 0u) == 0u);
+    {
+        /* Verify 10 diverse 3D postures + antipodal face-down match 0x19c63f850 gravity with ~0 userAccel */
+        const int32_t postures[][3] = {
+            {    0,    0,  1000 }, /* flat face-up */
+            {    0,    0, -1000 }, /* antipodal face-down */
+            {    0, 1000,     0 }, /* upright portrait */
+            {    0,-1000,     0 }, /* upside-down */
+            { 1000,    0,     0 }, /* landscape left */
+            {-1000,    0,     0 }, /* landscape right */
+            {  500,  500,   707 }, /* diagonal 3D tilt */
+            { -420,  640,  -643 }, /* inverted diagonal */
+            {  300, -900,   316 }, /* steep portrait */
+            {  -12,  -45,  -998 }, /* almost face-down */
+        };
+        for (size_t i = 0; i < sizeof(postures) / sizeof(postures[0]); i++) {
+            struct rw_fusion6_state fst;
+            struct rw_spu_fusion_report_v3 rep;
+            float gx, gy, gz;
+            rw_fusion6_init(&fst);
+            rw_fusion6_feed_accel(&fst, postures[i][0], postures[i][1], postures[i][2]);
+            assert(fst.initialized);
+            rw_fusion6_step_gyro(&fst, 0, 0, 0, 0.01f, &rep);
+            assert(rep.type == 3u && rep.status == 0x0100u && rep.client_id == 1ULL);
+            float qn = sqrtf(rep.qx*rep.qx + rep.qy*rep.qy + rep.qz*rep.qz + rep.qw*rep.qw);
+            assert(fabsf(qn - 1.0f) < 1e-4f);
+            rw_fusion6_gravity(rep.qx, rep.qy, rep.qz, rep.qw, &gx, &gy, &gz);
+            double exp_x = rw_sensors_mg_to_apple_g(postures[i][0]);
+            double exp_y = rw_sensors_mg_to_apple_g(postures[i][1]);
+            double exp_z = rw_sensors_mg_to_apple_g(postures[i][2]);
+            double en = sqrt(exp_x*exp_x + exp_y*exp_y + exp_z*exp_z);
+            assert(fabs(gx - exp_x / en) < 1e-3);
+            assert(fabs(gy - exp_y / en) < 1e-3);
+            assert(fabs(gz - exp_z / en) < 1e-3);
+            assert(fabsf(rep.ax) < 5e-3f && fabsf(rep.ay) < 5e-3f && fabsf(rep.az) < 5e-3f);
+        }
+        /* Verify 90-degree gyro pitch integration around +X from flat face-up */
+        struct rw_fusion6_state rot;
+        struct rw_spu_fusion_report_v3 rrep;
+        float rgx, rgy, rgz;
+        rw_fusion6_init(&rot);
+        rot.has_accel = false; /* pure gyro integration check */
+        for (int step = 0; step < 100; step++) {
+            /* +pi/2 rad over 1.0 s (100 steps @ 0.01s -> 1571 mrad/s) */
+            rw_fusion6_step_gyro(&rot, 1571, 0, 0, 0.01f, &rrep);
+        }
+        rw_fusion6_gravity(rrep.qx, rrep.qy, rrep.qz, rrep.qw, &rgx, &rgy, &rgz);
+        assert(fabsf(rgx) < 0.02f && fabsf(rgy - (-1.0f)) < 0.02f && fabsf(rgz) < 0.02f);
+
+        /* 50,000-step deterministic xorshift64 ASan+UBSan fuzz on 6-DoF SPU fusion */
+        struct rw_fusion6_state fz;
+        uint64_t rng = 0x5EED123498765432ULL;
+        rw_fusion6_init(&fz);
+        for (uint32_t step = 0; step < 50000u; step++) {
+            struct rw_spu_fusion_report_v3 frep;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            if ((step & 3u) == 0u) {
+                int32_t ax = (int32_t)((rng & 0x1FFFu) - 4096u);
+                int32_t ay = (int32_t)(((rng >> 13) & 0x1FFFu) - 4096u);
+                int32_t az = (int32_t)(((rng >> 26) & 0x1FFFu) - 4096u);
+                rw_fusion6_feed_accel(&fz, ax, ay, az);
+            }
+            if ((step % 5000u) == 4999u) {
+                rw_fusion6_init(&fz); /* simulate Measure stop/restart reset */
+            }
+            int32_t gx_m = (int32_t)(((rng >> 5) & 0x3FFFu) - 8192u);
+            int32_t gy_m = (int32_t)(((rng >> 19) & 0x3FFFu) - 8192u);
+            int32_t gz_m = (int32_t)(((rng >> 33) & 0x3FFFu) - 8192u);
+            float dt = ((step % 97u) == 0u) ? -0.1f : (((step % 89u) == 0u) ? 5.0f : (0.001f + (float)(rng & 0x3Fu) * 0.0005f));
+            rw_fusion6_step_gyro(&fz, gx_m, gy_m, gz_m, dt, &frep);
+            float qn = sqrtf(frep.qx*frep.qx + frep.qy*frep.qy + frep.qz*frep.qz + frep.qw*frep.qw);
+            assert(frep.type == 3u && frep.status == 0x0100u);
+            assert(qn > 0.999f && qn < 1.001f);
+            assert(isfinite(frep.ax) && isfinite(frep.ay) && isfinite(frep.az));
+            assert(isfinite(frep.rx) && isfinite(frep.ry) && isfinite(frep.rz));
+        }
+    }
+
+    printf("  PASS: 4-service HID bridge, 23G90 SPU 52 B fusion report, 10-posture gravity & 50,000-step Fuzz verified\n");
     return 0;
 }
 '''
@@ -460,6 +545,10 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_all["schema"] == "nx789j.sensors_arkit.verify.v1"
         assert j_all["readonly"] is True and j_all["lun5_touched"] is False and j_all["zero_pii_ok"] is True
         assert j_all["checks_failed"] == 0 and j_all["readonly_guard_checks"] >= 20
+        assert "live-v58-wave6-compass" in j_all["profiles"]
+        assert "live-v58-wave7-dark-standby" in j_all["profiles"]
+        assert j_all["negative_guards"].get("fault-bright-suspended") == "CAUGHT"
+        assert j_all["negative_guards"].get("fault-hid-65292-5-not-ready") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_all["negative_guards"].values())
 
         rc_ser, j_ser = run_verifier([
@@ -480,8 +569,31 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_log["schema"] == "nx789j.sensors_arkit.serial.v1"
         assert all(v == "CAUGHT" for v in j_log["negative_guards"].values())
 
-        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html",
-                   tdp / "all.md", tdp / "series.md", tdp / "serial.md"):
+        rc_dif, j_dif = run_verifier([
+            "--offline-fixture", "diff-all", "--json",
+            "--report-html", str(tdp / "diff.html"),
+            "--report-md", str(tdp / "diff.md"),
+        ])
+        assert rc_dif == 0 and j_dif["verdict"] == "PASS", f"diff-all failed: {j_dif}"
+        assert j_dif["schema"] == "nx789j.sensors_arkit.diff.v1"
+        assert all(v == "CAUGHT" for v in j_dif["negative_guards"].values())
+
+        # Direct --compare CLI positive (RC=0) & regression (RC=2) verification
+        base_f = tdp / "base.json"
+        cand_ok_f = tdp / "cand_ok.json"
+        cand_bad_f = tdp / "cand_bad.json"
+        base_f.write_text(json.dumps(j_all), encoding="utf-8")
+        cand_ok_f.write_text(json.dumps(j_all), encoding="utf-8")
+        bad_obj = dict(j_all, checks_failed=1, verdict="FAIL", overall_pass=False)
+        cand_bad_f.write_text(json.dumps(bad_obj), encoding="utf-8")
+        rc_cmp_ok, j_cmp_ok = run_verifier(["--compare", str(base_f), str(cand_ok_f), "--json"])
+        assert rc_cmp_ok == 0 and j_cmp_ok["verdict"] == "PASS"
+        rc_cmp_bad, j_cmp_bad = run_verifier(["--compare", str(base_f), str(cand_bad_f), "--json"])
+        assert rc_cmp_bad == 2 and j_cmp_bad["verdict"] == "REGRESSED"
+        assert "VERDICT_REGRESSION" in j_cmp_bad["blocking_reasons"]
+
+        for rp in (tdp / "all.html", tdp / "series.html", tdp / "serial.html", tdp / "diff.html",
+                   tdp / "all.md", tdp / "series.md", tdp / "serial.md", tdp / "diff.md"):
             raw = rp.read_bytes()
             assert b"\r" not in raw, f"CR found in generated report {rp.name}"
             txt = raw.decode("utf-8")
@@ -489,6 +601,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
                 assert "http://" not in txt and "https://" not in txt, f"External URL in {rp.name}"
                 assert "<script" not in txt.lower(), f"Script tag in {rp.name}"
         assert "<svg " in (tdp / "series.html").read_text(encoding="utf-8"), "Inline SVG missing from series.html"
+        assert "<svg " in (tdp / "diff.html").read_text(encoding="utf-8"), "Inline SVG missing from diff.html"
 
         # 2. Explicit HTML XSS escaping check via module import
         spec = importlib.util.spec_from_file_location("verify_sensors_arkit_live_mod", str(VERIFY_PY))
@@ -599,7 +712,7 @@ int main(void) {
            "als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=16) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) "
            "mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=240)] accel_mg=(12,-998,45,a=3) orient=portrait(1,chg=1,tst=0) "
            "lux=110.00(a=3,bl=0/0/0,hold=0,xt=0) prox=na gyro_mrad=(6,-3,2,a=3,refs=1,seq=1400) imu_refs=(a=1@100,m=0@0) %s\n", rpc);
-    printf("state=streaming svc=400@5:21 en=0x3 sub=0x0 hz=20 dark=1 reg=1 tx=28/0 resp=28 ind=4600 bad=0 qerr=0(0x0/0x0) "
+    printf("state=suspended svc=400@5:21 en=0x3 sub=0x0 hz=20 dark=1 reg=1 tx=28/0 resp=28 ind=4600 bad=0 qerr=0(0x0/0x0) "
            "suids=[accel:e2170123456789ab:1111222233334444(n=1,st=0,c=2100) gyro:b5120123456789ab:5555666677778888(n=1,st=0,c=1400) "
            "als:30f10123456789ab:9999aaaabbbbcccc(n=1,st=1,c=16) prox:99a00123456789ab:ddddeeeeffff0001(n=1,st=1,c=0) "
            "mag:77c40123456789ab:0123456789abcdef(n=1,st=0,c=240)] accel_mg=(12,-998,45,a=3) orient=portrait(1,chg=1,tst=0) "
@@ -645,7 +758,7 @@ int main(void) {
                     else:
                         sys.modules["eval_iq"] = prev_eval_iq
 
-            ci_jobs = fmod.discover_offline_ci_jobs(REPO)
+            ci_jobs = fmod.discover_offline_ci_jobs(REPO, include_diffs=True) if "include_diffs" in fmod.discover_offline_ci_jobs.__code__.co_varnames else fmod.discover_offline_ci_jobs(REPO)
             ci_tags = {j["tag"] for j in ci_jobs}
             for want in (
                 "scripts/kernel/verify_sensors_arkit_live.py:all",
@@ -653,6 +766,13 @@ int main(void) {
                 "scripts/kernel/verify_sensors_arkit_live.py:serial-all",
             ):
                 assert want in ci_tags, f"fleet_dashboard missed offline CI job {want}; found={sorted(ci_tags)}"
+            if "include_diffs" in fmod.discover_offline_ci_jobs.__code__.co_varnames:
+                assert "scripts/kernel/verify_sensors_arkit_live.py:diff-all" in ci_tags
+            if hasattr(fmod, "normalize_subsystem_diff"):
+                drow = fmod.normalize_subsystem_diff(j_dif, source="diff-all")
+                assert drow is not None and drow["domain"] == "sensors_arkit" and drow["verdict"] == "PASS" and not drow["blocking_reasons"], drow
+                drow_bad = fmod.normalize_subsystem_diff(j_cmp_bad, source="cmp-bad")
+                assert drow_bad is not None and drow_bad["verdict"] == "REGRESSED" and "VERDICT_REGRESSION" in drow_bad["blocking_reasons"], drow_bad
 
             live_jobs = fmod.discover_live_com7_jobs(
                 REPO, "COM7", hot_py=mock_hot, include_series=3, interval_ms=50,
@@ -680,8 +800,8 @@ int main(void) {
 
     print(
         f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
-        f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}), "
-        "C->Py E2E, mock COM7 RO guard, XSS escape & fleet_dashboard 6/6 auto-discovery verified"
+        f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, diff={j_dif['checks_passed']}), "
+        "C->Py E2E, mock COM7 RO guard, XSS escape & fleet_dashboard 7/7 auto-discovery verified"
     )
 
 
