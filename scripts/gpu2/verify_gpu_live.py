@@ -32,8 +32,10 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import pathlib
 import re
@@ -2150,7 +2152,37 @@ def _make_serial_boot_log(
 def run_offline_serial_suite(
     expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
 ) -> Dict[str, Any]:
-    """Deterministic CI suite for COM6 GPU boot/runtime serial replay (3 positive + 7 fault injections)."""
+    """Deterministic CI suite for COM6 GPU boot/runtime serial replay (4 positive + 7 fault injections)."""
+    w8_live_log = _make_serial_boot_log(
+        runtime_id=expected_runtime_id,
+        extra_lines=(
+            "[42.100] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+            "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86 "
+            "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+            "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)\n"
+            "[96.200] redwood-metal T4 RM gmem 424 1480M | sys auto 1120 3400M other 187 420M | exact 410\n"
+            "[96.201] redwood-metal T4 G commit-to-complete n=1966 total=5290ms max=23ms mean=2691us\n"
+            "[96.202] redwood-metal T4 H frame-gpu <1=180 <2=360 <4=920 <8=464 <16=38 <32=4 <64=0 <128=0 <256=0 more=0\n"
+            "[96.203] redwood-metal T4 PRc state=0 failed=3 refused=22 bad=1 missing=0\n"
+            "[96.204] RedwoodGPU: 412 submissions in 5004 ms: 1966 command buffers and 29400 buffers named, "
+            "260 KB out of the cache in 38 us a submission; the GPU worked 3332 us on each of 412\n"
+        ),
+    )
+    w9_live_log = _make_serial_boot_log(
+        runtime_id=expected_runtime_id,
+        extra_lines=(
+            "[40.800] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+            "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58 "
+            "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+            "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)\n"
+            "[78.500] redwood-metal T2 RM gmem 380 1240M | sys auto 1045 3100M other 180 390M | exact 370\n"
+            "[78.501] redwood-metal T2 G commit-to-complete n=1602 total=3878ms max=19ms mean=2421us\n"
+            "[78.502] redwood-metal T2 H frame-gpu <1=210 <2=420 <4=740 <8=224 <16=6 <32=2 <64=0 <128=0 <256=0 more=0\n"
+            "[78.503] redwood-metal T2 PRc state=0 failed=0 refused=0 bad=0 missing=0\n"
+            "[78.504] RedwoodGPU: 405 submissions in 5002 ms: 1602 command buffers and 25800 buffers named, "
+            "240 KB out of the cache in 35 us a submission; the GPU worked 2040 us on each of 405\n"
+        ),
+    )
     pos_cases = (
         ("boot-cold-g22-ready", _make_serial_boot_log(runtime_id=expected_runtime_id), True),
         ("boot-preempt-ifpc-active", _make_serial_boot_log(
@@ -2158,6 +2190,8 @@ def run_offline_serial_suite(
             extra_lines="[18.100] dgpu: IFPC wake (g2h 00000001 gx 80000001)\n"
                         "[22.000] gpu2-metal[backboardd 142]: problem: BinaryArchiveMiss for probe\n",
         ), True),
+        ("boot-v58-wave8-live-prc-active", w8_live_log, True),
+        ("boot-v58-wave9-gpu25-live", w9_live_log, True),
         ("boot-kernel-only-probe", _make_serial_boot_log(include_metal=False), False),
     )
     scenarios: Dict[str, Any] = {}
@@ -2519,10 +2553,15 @@ def run_offline_diff_suite(
         log_text=imp_snap["log"], ps_text=imp_snap["ps"], crash_text=imp_snap["crashes"],
         expected_runtime_id=expected_runtime_id,
     )
+    w6_real = _make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66, runtime_id=expected_runtime_id)
+    w8_real = _make_trend_wave_obj(gmem_pct=24.49, c2c_us=2691, gpu_work_us=3332, under_8ms_pct=97.86, runtime_id=expected_runtime_id)
+    w9_real = _make_trend_wave_obj(gmem_pct=23.67, c2c_us=2421, gpu_work_us=2040, under_8ms_pct=99.50, runtime_id=expected_runtime_id)
 
     pos_cases = (
         ("clean-parity-g22-to-g23", base_rep, cand_same),
         ("gmem-and-c2c-improved-g18-to-g19", base_rep, cand_imp),
+        ("real-hw-v58-w6-to-w8-live", w6_real, w8_real),
+        ("real-hw-v58-w8-to-w9-gpu25-live", w8_real, w9_real),
     )
     scenarios: Dict[str, Any] = {}
     total_passed = 0
@@ -2606,6 +2645,71 @@ def run_offline_diff_suite(
     }
 
 
+TREND_CSV_COLUMNS = (
+    "wave_index",
+    "wave",
+    "schema",
+    "verdict",
+    "nmb_runtime_id",
+    "gmem_pct",
+    "commit_to_complete_mean_us",
+    "gpu_work_mean_us",
+    "frame_gpu_under_8ms_pct",
+    "gpu_faults",
+    "prime_inventory_failed",
+    "readonly",
+    "zero_pii_ok",
+    "lun5_touched",
+    "boot_b_intact",
+)
+
+
+def render_trend_csv(res: Dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV ledger for multi-wave GPU trend or single-wave reports."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(TREND_CSV_COLUMNS), lineterminator="\n")
+    writer.writeheader()
+    waves = res.get("waves")
+    if isinstance(waves, list) and waves:
+        for idx, w in enumerate(waves, start=1):
+            writer.writerow({
+                "wave_index": idx,
+                "wave": w.get("wave", f"wave-{idx}"),
+                "schema": w.get("schema", res.get("schema", "")),
+                "verdict": w.get("verdict", ""),
+                "nmb_runtime_id": w.get("nmb_runtime_id", ""),
+                "gmem_pct": "" if w.get("gmem_pct") is None else w.get("gmem_pct"),
+                "commit_to_complete_mean_us": "" if w.get("commit_to_complete_mean_us") is None else w.get("commit_to_complete_mean_us"),
+                "gpu_work_mean_us": "" if w.get("gpu_work_mean_us") is None else w.get("gpu_work_mean_us"),
+                "frame_gpu_under_8ms_pct": "" if w.get("frame_gpu_under_8ms_pct") is None else w.get("frame_gpu_under_8ms_pct"),
+                "gpu_faults": w.get("gpu_faults", 0),
+                "prime_inventory_failed": w.get("prime_inventory_failed", 0),
+                "readonly": res.get("readonly", True),
+                "zero_pii_ok": res.get("zero_pii_ok", True),
+                "lun5_touched": res.get("lun5_touched", False),
+                "boot_b_intact": res.get("boot_b_intact", True),
+            })
+    else:
+        writer.writerow({
+            "wave_index": 1,
+            "wave": res.get("wave_name") or res.get("profile") or res.get("mode") or "single",
+            "schema": res.get("schema", ""),
+            "verdict": res.get("verdict", ""),
+            "nmb_runtime_id": res.get("nmb_runtime_id", ""),
+            "gmem_pct": "" if res.get("gmem_pct") is None else res.get("gmem_pct"),
+            "commit_to_complete_mean_us": "" if res.get("commit_to_complete_mean_us") is None else res.get("commit_to_complete_mean_us"),
+            "gpu_work_mean_us": "" if res.get("gpu_work_mean_us") is None else res.get("gpu_work_mean_us"),
+            "frame_gpu_under_8ms_pct": "" if res.get("frame_gpu_under_8ms_pct") is None else res.get("frame_gpu_under_8ms_pct"),
+            "gpu_faults": res.get("gpu_faults", 0),
+            "prime_inventory_failed": res.get("prime_inventory_failed", 0),
+            "readonly": res.get("readonly", True),
+            "zero_pii_ok": res.get("zero_pii_ok", True),
+            "lun5_touched": res.get("lun5_touched", False),
+            "boot_b_intact": res.get("boot_b_intact", True),
+        })
+    return buf.getvalue().replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -2621,8 +2725,9 @@ def export_gpu_bundle(
       - `gpu_verdict.json`
       - `gpu_report.html` (zero-CDN inline SVG, XSS-safe, pure LF)
       - `gpu_report.md` (pure LF)
+      - `gpu_trend.csv` (auto-embedded & signed pure-LF RFC-4180 ledger when `schema == TREND_SCHEMA`)
       - `bundle_manifest.json` (`nx789j.gpu.bundle.v1`, `readonly=true`, SHA-256 + byte sizes)
-      - `SHA256SUMS.txt` (GNU two-space format covering all 4 files above)
+      - `SHA256SUMS.txt` (GNU two-space format covering all artifact files + manifest)
     """
     bundle_dir.mkdir(parents=True, exist_ok=True)
     verdict_bytes = (json.dumps(res, indent=2, ensure_ascii=False).replace("\r\n", "\n") + "\n").encode("utf-8")
@@ -2632,11 +2737,14 @@ def export_gpu_bundle(
         md_text += "\n"
     md_bytes = md_text.encode("utf-8")
 
-    core_files = (
+    core_files: List[Tuple[str, bytes]] = [
         ("gpu_verdict.json", verdict_bytes),
         ("gpu_report.html", html_bytes),
         ("gpu_report.md", md_bytes),
-    )
+    ]
+    if res.get("schema") == TREND_SCHEMA:
+        csv_bytes = render_trend_csv(res).encode("utf-8")
+        core_files.append(("gpu_trend.csv", csv_bytes))
     artifacts: List[Dict[str, Any]] = []
     for fname, raw in core_files:
         (bundle_dir / fname).write_bytes(raw)
@@ -2700,21 +2808,24 @@ def verify_gpu_bundle(
     man_ok = False
     missing_core: List[str] = []
     if bundle_dir.is_dir():
-        missing_core = [f for f in required_core + ("bundle_manifest.json", "SHA256SUMS.txt") if not (bundle_dir / f).is_file()]
         mp = bundle_dir / "bundle_manifest.json"
+        req_files = list(required_core)
         if mp.is_file() and not mp.is_symlink():
             try:
                 man = json.loads(mp.read_text(encoding="utf-8"))
+                if man.get("verdict_schema") == TREND_SCHEMA:
+                    req_files.append("gpu_trend.csv")
                 art_paths = {a.get("path") for a in (man.get("artifacts") or []) if isinstance(a, dict)}
                 man_ok = (
                     isinstance(man, dict)
                     and man.get("schema") == BUNDLE_SCHEMA
                     and man.get("readonly") is True
                     and isinstance(man.get("artifacts"), list)
-                    and all(req in art_paths for req in required_core)
+                    and all(req in art_paths for req in req_files)
                 )
             except Exception:
                 man_ok = False
+        missing_core = [f for f in tuple(req_files) + ("bundle_manifest.json", "SHA256SUMS.txt") if not (bundle_dir / f).is_file()]
     _chk(
         "bundle_manifest_valid",
         bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
@@ -2920,7 +3031,7 @@ def run_offline_bundle_suite(
     expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
     min_gmem_pct: float = DEFAULT_MIN_GMEM_PCT,
 ) -> Dict[str, Any]:
-    """Deterministic CI suite verifying 4 signed bundles (all/series/serial/diff) + 6 tamper guards."""
+    """Deterministic CI suite verifying all 5 signed bundles (all/series/serial/diff/trend+CSV) + 8 tamper guards."""
     scenarios: Dict[str, Any] = {}
     neg_guards: Dict[str, str] = {}
     total_passed = 0
@@ -2931,22 +3042,25 @@ def run_offline_bundle_suite(
 
     with tempfile.TemporaryDirectory(prefix="gpu_bundle_ci_") as td:
         root = pathlib.Path(td)
+        trend_rep = run_offline_trend_suite(expected_runtime_id=expected_runtime_id)
         pos_suites = (
             ("bundle-verify-all", run_offline_suite("all", expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)),
             ("bundle-series-all", run_offline_series_suite(expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)),
             ("bundle-serial-all", run_offline_serial_suite(expected_runtime_id=expected_runtime_id)),
             ("bundle-diff-all", run_offline_diff_suite(expected_runtime_id=expected_runtime_id)),
+            ("bundle-trend-all", trend_rep),
         )
         base_rep = pos_suites[0][1]
         for name, rep in pos_suites:
             bdir = root / name
-            export_gpu_bundle(rep, bdir, wave_name="v58-w11-ci")
+            export_gpu_bundle(rep, bdir, wave_name="v58-w14-ci")
             vr = verify_gpu_bundle(bdir, require_pass=True)
             scenarios[name] = {
                 "verdict": vr["verdict"],
                 "checks_passed": vr["checks_passed"],
                 "checks_failed": vr["checks_failed"],
                 "verdict_schema": rep.get("schema"),
+                "artifact_count": vr.get("artifact_count"),
             }
             total_passed += vr["checks_passed"]
             total_failed += vr["checks_failed"]
@@ -2956,11 +3070,11 @@ def run_offline_bundle_suite(
                 all_ok = False
                 failures.append(f"bundle_positive_failed:{name}:{vr['failures']}")
 
-        # 6 independent tamper-injection negative guards (every one MUST return overall_pass=False!)
+        # 8 independent tamper-injection negative guards (every one MUST return overall_pass=False!)
         def _run_tamper(name: str, mutate_fn: Callable[[pathlib.Path], None], *, src_rep: Dict[str, Any] = base_rep, req_pass: bool = False) -> None:
             nonlocal total_passed, total_failed, fixtures_passed, all_ok
             bdir = root / name
-            export_gpu_bundle(src_rep, bdir, wave_name="v58-w11-tamper")
+            export_gpu_bundle(src_rep, bdir, wave_name="v58-w14-tamper")
             mutate_fn(bdir)
             vr = verify_gpu_bundle(bdir, require_pass=req_pass)
             caught = (not vr["overall_pass"]) and vr["verdict"] == "FAIL"
@@ -3008,12 +3122,27 @@ def run_offline_bundle_suite(
         # 6. Cleanly signed FAIL bundle audited with --require-pass
         fail_rep = run_offline_suite("gpu-fault", expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)
 
+        # 7. Trend bundle CSV CRLF injection + re-signed
+        def _m_trend_csv_crlf(d: pathlib.Path) -> None:
+            p = d / "gpu_trend.csv"
+            p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+            _resign_bundle_for_tamper_test(d)
+
+        # 8. Trend bundle CSV 1-byte tamper without re-signing
+        def _m_trend_csv_bitflip(d: pathlib.Path) -> None:
+            p = d / "gpu_trend.csv"
+            raw = bytearray(p.read_bytes())
+            raw[-2] ^= 0x01
+            p.write_bytes(bytes(raw))
+
         _run_tamper("tamper-1byte-bitflip", _m_bitflip)
         _run_tamper("tamper-untracked-file", _m_untracked)
         _run_tamper("tamper-crlf-resigned", _m_crlf)
         _run_tamper("tamper-html-xss-cdn-resigned", _m_xss)
         _run_tamper("tamper-safety-breach-resigned", _m_safety)
         _run_tamper("tamper-fail-bundle-require-pass", lambda _d: None, src_rep=fail_rep, req_pass=True)
+        _run_tamper("tamper-trend-csv-crlf-resigned", _m_trend_csv_crlf, src_rep=trend_rep)
+        _run_tamper("tamper-trend-csv-1byte", _m_trend_csv_bitflip, src_rep=trend_rep)
 
     return {
         "schema": BUNDLE_VERIFY_SCHEMA,
@@ -3039,6 +3168,63 @@ def run_offline_bundle_suite(
 
 def _natural_wave_key(name: str) -> List[Any]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
+
+
+def _load_wave_entry(path: pathlib.Path) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Load one wave verdict from either a JSON file or a signed GPU bundle directory."""
+    if path.is_dir():
+        vp = path / "gpu_verdict.json"
+        if not vp.is_file():
+            return None
+        obj = json.loads(vp.read_text(encoding="utf-8"))
+        mp = path / "bundle_manifest.json"
+        lbl = path.name
+        if mp.is_file():
+            try:
+                wn = str(json.loads(mp.read_text(encoding="utf-8")).get("wave_name") or "").strip()
+                if wn:
+                    lbl = wn
+            except Exception:
+                pass
+        return (lbl, obj)
+    if path.is_file():
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            return None
+        return (path.stem, obj)
+    return None
+
+
+def discover_gpu_trend_inputs(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Discover wave snapshots (raw *.json and signed GPU bundle directories) in natural wave order."""
+    if not trend_dir.is_dir():
+        return []
+    valid_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    candidates: List[Tuple[str, pathlib.Path]] = []
+    bundle_dirs: set = set()
+    for mp in sorted(trend_dir.rglob("bundle_manifest.json")):
+        if mp.is_file() and (mp.parent / "gpu_verdict.json").is_file():
+            bundle_dirs.add(mp.parent.resolve())
+            candidates.append((mp.parent.name, mp.parent))
+    for jp in sorted(trend_dir.rglob("*.json")):
+        if not jp.is_file() or jp.name == "bundle_manifest.json":
+            continue
+        if jp.parent.resolve() in bundle_dirs:
+            continue
+        candidates.append((jp.stem, jp))
+    candidates.sort(key=lambda item: _natural_wave_key(item[0]))
+    loaded: List[Tuple[str, Dict[str, Any]]] = []
+    for _, p in candidates:
+        try:
+            entry = _load_wave_entry(p)
+        except Exception:
+            continue
+        if entry is None:
+            continue
+        lbl, obj = entry
+        if obj.get("schema") in valid_schemas:
+            loaded.append((lbl, obj))
+    return loaded
 
 
 def analyze_gpu_trend(
@@ -3263,11 +3449,14 @@ def run_offline_trend_suite(
     expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
 ) -> Dict[str, Any]:
     """Deterministic CI suite for multi-wave GPU trend analysis (2 positive + 5 negative regression guards)."""
-    # Positive 1: Sanitized real-hardware NX789J trajectory (v58-wave6 -> v58-wave7 -> v58-wave9 gpu24 target)
+    # Positive 1 & 2: Sanitized REAL-HARDWARE NX789J trajectories (#1158 v58-w7, #1196 v58-w8, #1246 v58-w9 gpu25!)
     w6 = _make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66, runtime_id=expected_runtime_id)
     w7 = _make_trend_wave_obj(gmem_pct=42.05, c2c_us=2292, gpu_work_us=3009, under_8ms_pct=93.75, runtime_id=expected_runtime_id)
-    w9 = _make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80, runtime_id=expected_runtime_id)
-    real_hw_seq = [("v58-wave6-gpu22", w6), ("v58-wave7-gpu23", w7), ("v58-wave9-gpu24", w9)]
+    w8 = _make_trend_wave_obj(gmem_pct=24.49, c2c_us=2691, gpu_work_us=3332, under_8ms_pct=97.86, runtime_id=expected_runtime_id)
+    w9_lock = _make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80, runtime_id=expected_runtime_id)
+    w9_real_gpu25 = _make_trend_wave_obj(gmem_pct=23.67, c2c_us=2421, gpu_work_us=2040, under_8ms_pct=99.50, runtime_id=expected_runtime_id)
+    real_hw_seq = [("v58-wave6-gpu22", w6), ("v58-wave7-gpu23", w7), ("v58-wave9-gpu25", w9_lock)]
+    real_hw_active_ui_seq = [("v58-wave6-gpu22", w6), ("v58-wave8-live", w8), ("v58-wave9-gpu25-live", w9_real_gpu25)]
 
     # Positive 2: 4-wave steady high-GMEM soak progression
     steady_seq = [
@@ -3279,6 +3468,7 @@ def run_offline_trend_suite(
 
     pos_cases = (
         ("real-hw-v58-w6-to-w7-to-w9", real_hw_seq),
+        ("real-hw-v58-w6-to-w8-to-w9-gpu25", real_hw_active_ui_seq),
         ("steady-multiwave-soak", steady_seq),
     )
     scenarios: Dict[str, Any] = {}
@@ -3691,6 +3881,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
     ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN inline-SVG HTML report to file")
     ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown audit report to file")
+    ap.add_argument("--csv-out", type=pathlib.Path, help="Write pure-LF RFC-4180 CSV ledger (multi-wave trend or single-wave summary)")
     ap.add_argument("--export-bundle", type=pathlib.Path, help="Export pure-LF signed GPU bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt) to directory")
     ap.add_argument("--verify-bundle", type=pathlib.Path, help="Strictly read-only 7-check integrity & anti-tamper audit on a signed GPU bundle directory (exit 2 on fail)")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle verdict overall_pass=true (exit 2 otherwise)")
@@ -3706,19 +3897,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             min_gmem_pct=args.min_gmem_pct,
         )
     elif args.trend or args.trend_dir:
-        trend_paths: List[pathlib.Path] = []
+        loaded_waves: List[Tuple[str, Dict[str, Any]]] = []
         if args.trend_dir:
-            trend_paths.extend(
-                sorted(
-                    [p for p in args.trend_dir.glob("*.json") if p.is_file()],
-                    key=lambda p: _natural_wave_key(p.stem),
-                )
-            )
+            loaded_waves.extend(discover_gpu_trend_inputs(args.trend_dir))
         if args.trend:
-            trend_paths.extend(pathlib.Path(x) for x in args.trend)
-        loaded_waves: List[Tuple[str, Dict[str, Any]]] = [
-            (p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in trend_paths
-        ]
+            for item in args.trend:
+                entry = _load_wave_entry(pathlib.Path(item))
+                if entry is not None:
+                    loaded_waves.append(entry)
         res = analyze_gpu_trend(
             loaded_waves,
             max_gmem_drop_pct=args.max_gmem_drop_pct,
@@ -3831,6 +4017,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_md(res), encoding="utf-8", newline="\n")
+    if args.csv_out:
+        args.csv_out.parent.mkdir(parents=True, exist_ok=True)
+        args.csv_out.write_text(render_trend_csv(res), encoding="utf-8", newline="\n")
     if args.export_bundle and not args.verify_bundle:
         export_gpu_bundle(res, args.export_bundle, wave_name=args.wave_name)
     if res.get("schema") in (DIFF_SCHEMA, BUNDLE_VERIFY_SCHEMA, TREND_SCHEMA):

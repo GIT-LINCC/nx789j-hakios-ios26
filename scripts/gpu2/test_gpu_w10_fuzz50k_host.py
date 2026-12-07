@@ -55,10 +55,12 @@ CPP_FUZZ_SOURCE = r'''
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1552,19 +1554,630 @@ static int run_25k_turnip_gpl_compiler_fuzz() {
 
 } // namespace part2d
 
-int main() {
-    std::printf("=== Wave 10-12: 100,000-Step GPU Frontend (G20..G24) & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
+// ============================================================================
+// PART 1F (Wave 14): 25,000-step G25 7-Thread Concurrent NBCommandBuffer
+//          commit (8B trivial encodeLaterPinned) + didSchedule + finish
+//          (zero-block default queue==nil vs async completionQueue + empty
+//          handler copy skip) — ASan+LSan+UBSan AND ThreadSanitizer clean!
+// ============================================================================
+namespace part1f {
+
+struct AsyncCompQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> q;
+    bool stop = false;
+    std::atomic<uint64_t> ran{0};
+
+    void push(std::function<void()> fn) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(std::move(fn));
+        }
+        cv.notify_one();
+    }
+
+    void loop() {
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stop || !q.empty(); });
+                if (q.empty() && stop) break;
+                fn = std::move(q.front());
+                q.pop_front();
+            }
+            fn();
+            ran.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+    }
+};
+
+struct G25Stats {
+    std::atomic<int64_t> live_cbs{0};
+    std::atomic<uint64_t> submitted{0};
+    std::atomic<uint64_t> sync_zero_block{0};
+    std::atomic<uint64_t> async_heap_blocks{0};
+    std::atomic<uint64_t> array_copies{0};
+    std::atomic<uint64_t> gpu_loss_events{0};
+};
+
+struct MockCBG25 {
+    G25Stats* stats = nullptr;
+    uint64_t id = 0;
+    std::atomic<uint64_t> magic{0x62500000A830CAFEULL};
+    bool has_completion_queue = false;
+    bool failed_locally = false;
+    bool device_lost = false;
+    int expected_sched = 0;
+    int expected_comp = 0;
+
+    std::mutex cb_lock;
+    bool scheduling_delivered = false;
+    bool completion_delivered = false;
+    std::vector<int> sched_handlers;
+    std::vector<int> comp_handlers;
+
+    std::atomic<int> grp_sched{0};
+    std::atomic<int> grp_comp{0};
+    std::atomic<int> sched_ran{0};
+    std::atomic<int> comp_ran{0};
+    std::mutex order_mu;
+    std::vector<int> event_order; // 1=scheduled, 2=completed
+
+    MockCBG25(G25Stats* st, uint64_t i) : stats(st), id(i) {
+        stats->live_cbs.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~MockCBG25() {
+        assert(grp_sched.load(std::memory_order_acquire) == 0);
+        assert(grp_comp.load(std::memory_order_acquire) == 0);
+        assert(sched_ran.load(std::memory_order_acquire) == expected_sched);
+        assert(comp_ran.load(std::memory_order_acquire) == expected_comp);
+        bool seen_comp = false;
+        for (int ev : event_order) {
+            if (ev == 2) seen_comp = true;
+            else assert(!seen_comp); // Scheduled handler NEVER runs after completed handler!
+        }
+        magic.store(0xDEADDEADDEADDEADULL, std::memory_order_release);
+        stats->live_cbs.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    void didSchedule() {
+        assert(magic.load(std::memory_order_acquire) == 0x62500000A830CAFEULL);
+        std::vector<int> handlers;
+        bool leave = false;
+        {
+            std::lock_guard<std::mutex> lk(cb_lock);
+            if (!scheduling_delivered) {
+                scheduling_delivered = true;
+                leave = true;
+                if (!sched_handlers.empty()) {
+                    stats->array_copies.fetch_add(1, std::memory_order_relaxed);
+                    handlers = sched_handlers;
+                    sched_handlers.clear();
+                }
+            }
+        }
+        if (leave) {
+            if (!handlers.empty()) {
+                std::lock_guard<std::mutex> olk(order_mu);
+                for (int h : handlers) {
+                    (void)h;
+                    sched_ran.fetch_add(1, std::memory_order_relaxed);
+                    event_order.push_back(1);
+                }
+            }
+            int prev = grp_sched.fetch_sub(1, std::memory_order_acq_rel);
+            assert(prev == 1);
+        }
+    }
+
+    void finish(AsyncCompQueue& async_q, const std::shared_ptr<MockCBG25>& self_keep) {
+        assert(magic.load(std::memory_order_acquire) == 0x62500000A830CAFEULL);
+        std::vector<int> sched_h;
+        bool leave_sched = false;
+        std::vector<int> comp_h;
+        {
+            std::lock_guard<std::mutex> lk(cb_lock);
+            if (!scheduling_delivered) {
+                scheduling_delivered = true;
+                leave_sched = true;
+                if (!sched_handlers.empty()) {
+                    stats->array_copies.fetch_add(1, std::memory_order_relaxed);
+                    sched_h = sched_handlers;
+                    sched_handlers.clear();
+                }
+            }
+            completion_delivered = true;
+            if (!comp_handlers.empty()) {
+                stats->array_copies.fetch_add(1, std::memory_order_relaxed);
+                comp_h = comp_handlers;
+                comp_handlers.clear();
+            }
+        }
+        if (leave_sched) {
+            if (!sched_h.empty()) {
+                std::lock_guard<std::mutex> olk(order_mu);
+                for (int h : sched_h) {
+                    (void)h;
+                    sched_ran.fetch_add(1, std::memory_order_relaxed);
+                    event_order.push_back(1);
+                }
+            }
+            int prev = grp_sched.fetch_sub(1, std::memory_order_acq_rel);
+            assert(prev == 1);
+        }
+        const bool lost = !failed_locally && device_lost;
+        if (!has_completion_queue) {
+            // M25-2: Zero heap block allocation on default queue == nil path!
+            stats->sync_zero_block.fetch_add(1, std::memory_order_relaxed);
+            if (!comp_h.empty()) {
+                std::lock_guard<std::mutex> olk(order_mu);
+                for (int h : comp_h) {
+                    (void)h;
+                    comp_ran.fetch_add(1, std::memory_order_relaxed);
+                    event_order.push_back(2);
+                }
+            }
+            int prev = grp_comp.fetch_sub(1, std::memory_order_acq_rel);
+            assert(prev == 1);
+            if (lost) stats->gpu_loss_events.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            stats->async_heap_blocks.fetch_add(1, std::memory_order_relaxed);
+            async_q.push([self_keep, comp_h = std::move(comp_h), lost]() {
+                assert(self_keep->magic.load(std::memory_order_acquire) == 0x62500000A830CAFEULL);
+                if (!comp_h.empty()) {
+                    std::lock_guard<std::mutex> olk(self_keep->order_mu);
+                    for (int h : comp_h) {
+                        (void)h;
+                        self_keep->comp_ran.fetch_add(1, std::memory_order_relaxed);
+                        self_keep->event_order.push_back(2);
+                    }
+                }
+                int prev = self_keep->grp_comp.fetch_sub(1, std::memory_order_acq_rel);
+                assert(prev == 1);
+                if (lost) self_keep->stats->gpu_loss_events.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+    }
+};
+
+struct GpuCompleteQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<MockCBG25>> q;
+    bool stop = false;
+
+    void push(std::shared_ptr<MockCBG25> cb) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(std::move(cb));
+        }
+        cv.notify_one();
+    }
+
+    void loop(
+        AsyncCompQueue& async_q,
+        std::mutex& in_flight_mu,
+        std::unordered_map<uint64_t, std::shared_ptr<MockCBG25>>& in_flight
+    ) {
+        Rng rng(0x6256C011ULL);
+        for (;;) {
+            std::shared_ptr<MockCBG25> cb;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stop || !q.empty(); });
+                if (q.empty() && stop) break;
+                cb = std::move(q.front());
+                q.pop_front();
+            }
+            {
+                std::lock_guard<std::mutex> flk(in_flight_mu);
+                in_flight.erase(cb->id);
+            }
+            if (rng.u32(5) != 0) {
+                cb->didSchedule();
+                cb->didSchedule(); // idempotent duplicate
+            }
+            cb->finish(async_q, cb);
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+    }
+};
+
+class CommitBatchG25 {
+    struct Header { void (*run)(void*); size_t size; };
+    static constexpr size_t kAlign = 16;
+    static constexpr size_t rounded(size_t n) { return (n + kAlign - 1) & ~(kAlign - 1); }
+    std::vector<uint8_t> buf_;
+    std::vector<std::shared_ptr<MockCBG25>> pinned_;
+
+public:
+    size_t count = 0;
+    CommitBatchG25() { buf_.reserve(8192); }
+    void pin(const std::shared_ptr<MockCBG25>& cb) { pinned_.push_back(cb); }
+
+    template <class F>
+    void addTrivial(F&& work) {
+        using Closure = std::decay_t<F>;
+        static_assert(std::is_trivially_destructible_v<Closure>, "G25 commit closure MUST be trivially destructible");
+        static_assert(sizeof(Closure) <= 48, "G25 test closure bounded");
+        const size_t need = rounded(sizeof(Header)) + rounded(sizeof(Closure));
+        const size_t off = buf_.size();
+        buf_.resize(off + need);
+        uint8_t* slot = buf_.data() + off;
+        ++count;
+        new (slot) Header{[](void* p) { (*static_cast<Closure*>(p))(); }, need};
+        new (slot + rounded(sizeof(Header))) Closure(std::forward<F>(work));
+    }
+
+    void run() {
+        for (size_t off = 0; off < buf_.size();) {
+            const Header& h = *reinterpret_cast<const Header*>(buf_.data() + off);
+            h.run(buf_.data() + off + rounded(sizeof(Header)));
+            off += h.size;
+        }
+        buf_.clear();
+        pinned_.clear();
+        count = 0;
+    }
+};
+
+struct CommitEncodeQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<CommitBatchG25*> q;
+    bool stop = false;
+
+    void submit(CommitBatchG25* b) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(b);
+        }
+        cv.notify_one();
+    }
+
+    void loop() {
+        for (;;) {
+            CommitBatchG25* b = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stop || !q.empty(); });
+                if (q.empty() && stop) break;
+                b = q.front();
+                q.pop_front();
+            }
+            b->run();
+            delete b;
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+    }
+};
+
+static int run_25k_g25_mt_fuzz() {
+    G25Stats stats;
+    std::mutex in_flight_mu;
+    std::unordered_map<uint64_t, std::shared_ptr<MockCBG25>> in_flight;
+    in_flight.reserve(4096);
+
+    AsyncCompQueue async_q;
+    GpuCompleteQueue gpu_q;
+    CommitEncodeQueue enc_q;
+
+    std::thread async_th([&]() { async_q.loop(); });
+    std::thread gpu_th([&]() { gpu_q.loop(async_q, in_flight_mu, in_flight); });
+    std::thread enc_th([&]() { enc_q.loop(); });
+
+    constexpr int kProducers = 4;
+    constexpr int kStepsPerProd = 6250; // 4 * 6250 = 25,000 steps
+    std::atomic<uint64_t> expected_loss{0};
+
+    std::vector<std::thread> producers;
+    producers.reserve(kProducers);
+    for (int tid = 0; tid < kProducers; ++tid) {
+        producers.emplace_back([&, tid]() {
+            Rng rng(0x62514000ULL + static_cast<uint64_t>(tid) * 0x10007ULL);
+            CommitBatchG25* batch = new CommitBatchG25();
+
+            for (int step = 0; step < kStepsPerProd; ++step) {
+                uint64_t cid = (static_cast<uint64_t>(tid) << 32) | static_cast<uint64_t>(step + 1);
+                auto cb = std::make_shared<MockCBG25>(&stats, cid);
+                uint32_t ns = (rng.u32(4) == 0) ? rng.u32(4) : 0;
+                uint32_t nc = (rng.u32(3) == 0) ? rng.u32(4) : 0;
+                cb->expected_sched = static_cast<int>(ns);
+                cb->expected_comp = static_cast<int>(nc);
+                for (uint32_t i = 0; i < ns; ++i) cb->sched_handlers.push_back(static_cast<int>(i));
+                for (uint32_t i = 0; i < nc; ++i) cb->comp_handlers.push_back(static_cast<int>(i));
+                cb->has_completion_queue = (rng.u32(5) == 0);
+                cb->failed_locally = (rng.u32(10) == 0);
+                cb->device_lost = (!cb->failed_locally && rng.u32(50) == 0);
+                if (cb->device_lost) expected_loss.fetch_add(1, std::memory_order_relaxed);
+                cb->grp_sched.store(1, std::memory_order_relaxed);
+                cb->grp_comp.store(1, std::memory_order_relaxed);
+
+                {
+                    std::lock_guard<std::mutex> flk(in_flight_mu);
+                    in_flight.emplace(cid, cb);
+                }
+
+                // Exact production M25-1 closure size static check (8 bytes!)
+                MockCBG25* raw_cb = cb.get();
+                auto prod_submit = [raw_cb]() { (void)raw_cb; };
+                static_assert(std::is_trivially_destructible_v<decltype(prod_submit)>);
+                static_assert(sizeof(prod_submit) == sizeof(void*));
+                (void)prod_submit;
+
+                batch->pin(cb);
+                batch->addTrivial([raw_cb, &stats, &in_flight_mu, &in_flight, &gpu_q, &async_q]() {
+                    assert(raw_cb->magic.load(std::memory_order_acquire) == 0x62500000A830CAFEULL);
+                    stats.submitted.fetch_add(1, std::memory_order_relaxed);
+                    std::shared_ptr<MockCBG25> strong;
+                    {
+                        std::lock_guard<std::mutex> flk(in_flight_mu);
+                        auto it = in_flight.find(raw_cb->id);
+                        assert(it != in_flight.end());
+                        strong = it->second;
+                        if (raw_cb->failed_locally) {
+                            // Erase from gInFlight early while batch.pinned keeps raw_cb valid!
+                            in_flight.erase(it);
+                        }
+                    }
+                    assert(raw_cb->magic.load(std::memory_order_acquire) == 0x62500000A830CAFEULL);
+                    if (raw_cb->failed_locally) {
+                        strong->finish(async_q, strong);
+                    } else {
+                        gpu_q.push(std::move(strong));
+                    }
+                });
+
+                if (batch->count >= 32) {
+                    enc_q.submit(batch);
+                    batch = new CommitBatchG25();
+                }
+            }
+            if (batch->count > 0) enc_q.submit(batch);
+            else delete batch;
+        });
+    }
+
+    for (auto& th : producers) th.join();
+    enc_q.shutdown();
+    enc_th.join();
+    gpu_q.shutdown();
+    gpu_th.join();
+    async_q.shutdown();
+    async_th.join();
+
+    assert(in_flight.empty());
+    assert(stats.submitted.load() == 25000);
+    assert(stats.live_cbs.load() == 0);
+    assert(stats.gpu_loss_events.load() == expected_loss.load());
+    assert(stats.sync_zero_block.load() > 15000 && stats.async_heap_blocks.load() > 3000);
+    assert(async_q.ran.load() == stats.async_heap_blocks.load());
+    assert(stats.array_copies.load() < 16000);
+    std::printf("  [PASS] 1F. G25 7-thread commit+didSchedule+finish fuzz: 25000 steps (submitted=%" PRIu64
+                " sync_zero_block=%" PRIu64 " async_q=%" PRIu64 " array_copies=%" PRIu64 " live_cbs=0)\n",
+                stats.submitted.load(), stats.sync_zero_block.load(),
+                stats.async_heap_blocks.load(), stats.array_copies.load());
+    return 25000;
+}
+
+} // namespace part1f
+
+// ============================================================================
+// PART 2E (Wave 14): 25,000-step 8-Poller + 1-Writer Concurrent tu_darwin_poll
+//          Dual-Ring Negative Cache + 32-bit seqno 0xFFFFFFFF Wraparound
+//          (Lock-free acquire fast-path + per-ring mutex slow-path, TSan clean!)
+// ============================================================================
+namespace part2e {
+
+static inline bool seqno_ge(uint32_t a, uint32_t b) {
+    return static_cast<int32_t>(a - b) >= 0;
+}
+
+struct DualRingMtPoll {
+    // Single 64-bit atomic packs (epoch << 32) | hw_done so hardware retirement + epoch
+    // advance atomically with zero torn-state window (linearizable lock-free snapshot).
+    std::atomic<uint64_t> hw_state[2];
+    std::atomic<uint32_t> cached_done_fast[2];
+    std::mutex ring_mu[2];
+    uint32_t cached_done[2] = {0xFFFFFFF0u, 0xFFFFFFE8u};
+    uint32_t neg_min_pending[2] = {0u, 0u};
+    uint32_t neg_epoch[2] = {0u, 0u};
+    bool neg_valid[2] = {false, false};
+
+    std::atomic<uint64_t> fast_hits{0};
+    std::atomic<uint64_t> neg_hits{0};
+    std::atomic<uint64_t> kern_polls{0};
+    std::atomic<uint64_t> wrap_crossings{0};
+    std::atomic<uint64_t> false_hides{0};
+
+    static inline uint64_t pack_state(uint32_t ep, uint32_t hd) {
+        return (static_cast<uint64_t>(ep) << 32) | static_cast<uint64_t>(hd);
+    }
+    static inline uint32_t unpack_ep(uint64_t st) { return static_cast<uint32_t>(st >> 32); }
+    static inline uint32_t unpack_hd(uint64_t st) { return static_cast<uint32_t>(st & 0xFFFFFFFFULL); }
+
+    DualRingMtPoll() {
+        for (int r = 0; r < 2; ++r) {
+            hw_state[r].store(pack_state(1u, cached_done[r]), std::memory_order_relaxed);
+            cached_done_fast[r].store(cached_done[r], std::memory_order_relaxed);
+        }
+    }
+
+    uint32_t load_hw_done(int r) const {
+        return unpack_hd(hw_state[r].load(std::memory_order_acquire));
+    }
+
+    void advance_hw(int r, uint32_t delta) {
+        uint64_t cur = hw_state[r].load(std::memory_order_relaxed);
+        uint32_t ep = unpack_ep(cur);
+        uint32_t prev = unpack_hd(cur);
+        uint32_t next = prev + delta;
+        if (next < prev) wrap_crossings.fetch_add(1, std::memory_order_relaxed);
+        hw_state[r].store(pack_state(ep + 1u, next), std::memory_order_release);
+    }
+
+    bool poll_fence(int r, uint32_t target) {
+        // 1. Lock-free acquire fast-path (matches tu_knl_darwin.cc cached completion)
+        uint32_t cd = cached_done_fast[r].load(std::memory_order_acquire);
+        if (seqno_ge(cd, target)) {
+            fast_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        // 2. Per-ring locked slow-path with epoch-guarded negative cache
+        std::lock_guard<std::mutex> lk(ring_mu[r]);
+        if (seqno_ge(cached_done[r], target)) {
+            fast_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        uint64_t st = hw_state[r].load(std::memory_order_acquire);
+        uint32_t ep = unpack_ep(st);
+        uint32_t hd = unpack_hd(st);
+        if (neg_valid[r] && neg_epoch[r] == ep && seqno_ge(target, neg_min_pending[r])) {
+            neg_hits.fetch_add(1, std::memory_order_relaxed);
+            // Linearizable safety invariant: same atomic (ep, hd) snapshot MUST NOT have hd >= target
+            if (seqno_ge(hd, target)) {
+                false_hides.fetch_add(1, std::memory_order_relaxed);
+            }
+            return false;
+        }
+        // 3. Kernel poll using the atomic (ep, hd) snapshot
+        kern_polls.fetch_add(1, std::memory_order_relaxed);
+        if (seqno_ge(hd, cached_done[r])) {
+            cached_done[r] = hd;
+            cached_done_fast[r].store(hd, std::memory_order_release);
+        }
+        if (seqno_ge(hd, target)) {
+            if (neg_valid[r] && seqno_ge(hd, neg_min_pending[r])) neg_valid[r] = false;
+            return true;
+        }
+        neg_valid[r] = true;
+        neg_epoch[r] = ep;
+        neg_min_pending[r] = target;
+        return false;
+    }
+};
+
+static int run_25k_mt_poll_fuzz() {
+    DualRingMtPoll m;
+    std::atomic<bool> stop_writer{false};
+
+    // 1 Hardware writer thread advancing both rings repeatedly across 0xFFFFFFFF wraparound
+    std::thread writer([&]() {
+        Rng rng(0x2E001401ULL);
+        int ticks = 0;
+        while (!stop_writer.load(std::memory_order_acquire) || ticks < 64) {
+            int r = ticks & 1;
+            m.advance_hw(r, rng.range(1, 5));
+            ++ticks;
+            if ((ticks & 3) == 0) std::this_thread::yield();
+        }
+    });
+
+    // 8 Concurrent poller threads x 3,125 polls = 25,000 steps
+    constexpr int kPollers = 8;
+    constexpr int kPollsPerThread = 3125;
+    std::mutex track_mu;
+    std::vector<std::pair<int, uint32_t>> tracked;
+    tracked.reserve(256);
+
+    std::vector<std::thread> pollers;
+    pollers.reserve(kPollers);
+    for (int tid = 0; tid < kPollers; ++tid) {
+        pollers.emplace_back([&, tid]() {
+            Rng rng(0x2E800001ULL + static_cast<uint64_t>(tid) * 0x9E37ULL);
+            for (int step = 0; step < kPollsPerThread; ++step) {
+                int r = static_cast<int>(rng.u32(2));
+                uint32_t snap = m.load_hw_done(r);
+                int32_t delta = static_cast<int32_t>(rng.range(0, 20)) - 4; // [-4, +16]
+                uint32_t target = snap + static_cast<uint32_t>(delta);
+                bool done = m.poll_fence(r, target);
+                if (done) {
+                    // Completion must be monotonically backed by current hw_done
+                    uint32_t now_hd = m.load_hw_done(r);
+                    assert(seqno_ge(now_hd, target));
+                } else if ((step & 127) == 0) {
+                    std::lock_guard<std::mutex> tlk(track_mu);
+                    if (tracked.size() < 256) tracked.emplace_back(r, target);
+                }
+            }
+        });
+    }
+
+    for (auto& th : pollers) th.join();
+    stop_writer.store(true, std::memory_order_release);
+    writer.join();
+
+    // Advance both rings far past all tracked fences and verify EVERY tracked fence completes!
+    m.advance_hw(0, 4096);
+    m.advance_hw(1, 4096);
+    for (auto [r, target] : tracked) {
+        assert(m.poll_fence(r, target) == true);
+    }
+    assert(m.false_hides.load() == 0);
+    assert(m.wrap_crossings.load() >= 2);
+    assert(m.fast_hits.load() > 0 && m.kern_polls.load() > 0);
+    std::printf("  [PASS] 2E. 8-poller+1-writer tu_darwin_poll wraparound fuzz: 25000 steps (fast=%" PRIu64
+                " neg=%" PRIu64 " kern=%" PRIu64 " wraps=%" PRIu64 " false_hides=0)\n",
+                m.fast_hits.load(), m.neg_hits.load(), m.kern_polls.load(), m.wrap_crossings.load());
+    return 25000;
+}
+
+} // namespace part2e
+
+int main(int argc, char** argv) {
+    const bool tsan_mt_only = (argc > 1 && std::strcmp(argv[1], "--tsan-mt-only") == 0);
+    if (tsan_mt_only) {
+        std::printf("=== Wave 14: 85,000-Step Multi-Threaded ThreadSanitizer (TSan) Zero-Race Suite ===\n");
+        int mt_steps = 0;
+        mt_steps += part1a::run_10k_mt_fuzz();
+        mt_steps += part1e::run_25k_g24_mt_fuzz();
+        mt_steps += part1f::run_25k_g25_mt_fuzz();
+        mt_steps += part2e::run_25k_mt_poll_fuzz();
+        assert(mt_steps == 85000);
+        std::printf("TSAN_MT_STEPS=%d\n", mt_steps);
+        std::printf("GPU_W14_TSAN85K_ZERO_RACE_PASS\n");
+        return 0;
+    }
+
+    std::printf("=== Wave 10-14: 150,000-Step GPU Frontend (G20..G25) & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
     int steps = 0;
     steps += part1a::run_10k_mt_fuzz();
     steps += part1b::run_5k_slab_fuzz();
     steps += part1c::run_5k_pool_arena_fuzz();
     steps += part1d::run_5k_xr10_fuzz();
     steps += part1e::run_25k_g24_mt_fuzz();
+    steps += part1f::run_25k_g25_mt_fuzz();
     steps += part2a::run_10k_lrz_fuzz();
     steps += part2b::run_10k_ir3_sched_fuzz();
     steps += part2c::run_5k_poll_fuzz();
     steps += part2d::run_25k_turnip_gpl_compiler_fuzz();
-    assert(steps == 100000);
+    steps += part2e::run_25k_mt_poll_fuzz();
+    assert(steps == 150000);
     std::printf("TOTAL_FUZZ_STEPS=%d\n", steps);
 
     // Emit verbatim real-format telemetry block for Part 3 C++ -> Python E2E verification
@@ -1599,6 +2212,7 @@ int main() {
     std::printf("E2E_TELEMETRY_END\n");
     std::printf("GPU_W10_FUZZ50K_ALL_PASS\n");
     std::printf("GPU_W12_FUZZ100K_ALL_PASS\n");
+    std::printf("GPU_W14_FUZZ150K_ALL_PASS\n");
     return 0;
 }
 '''
@@ -1669,31 +2283,36 @@ def run_c_to_python_e2e(telemetry_block: str) -> None:
         assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
         assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_reg["blocking_reasons"]), d_reg["blocking_reasons"]
 
-        # 3. Wave 12: C++ -> Python --trend + --export-bundle + --verify-bundle --require-pass E2E
+        # 3. Wave 12-14: C++ -> Python --trend + --csv-out + --export-bundle (with signed gpu_trend.csv) + --verify-bundle 7/7 E2E
         w7_rep = dict(cand_rep, gmem_pct=93.5, commit_to_complete_mean_us=2292, gpu_work_mean_us=3009)
         f_w7 = tdir / "w7.json"
         f_w7.write_text(json.dumps(w7_rep), encoding="utf-8", newline="\n")
         b_out = tdir / "c2py_trend_bundle"
+        csv_out = tdir / "c2py_trend.csv"
         p_tr = subprocess.run(
             [sys.executable, str(VERIFIER), "--trend", str(f_base), str(f_cand), str(f_w7),
-             "--export-bundle", str(b_out), "--wave-name", "v58-w12-c2py"],
+             "--csv-out", str(csv_out), "--export-bundle", str(b_out), "--wave-name", "v58-w14-c2py"],
             capture_output=True, text=True, timeout=30,
         )
         assert p_tr.returncode == 0, f"C->Py --trend failed: {p_tr.stdout}\n{p_tr.stderr}"
         d_tr = json.loads(p_tr.stdout)
         assert d_tr["schema"] == "nx789j.gpu.trend.v1" and d_tr["trend_status"] == "IMPROVED"
+        assert csv_out.is_file() and b"\r" not in csv_out.read_bytes()
+        assert (b_out / "gpu_trend.csv").is_file() and b"\r" not in (b_out / "gpu_trend.csv").read_bytes()
         p_vb = subprocess.run(
             [sys.executable, str(VERIFIER), "--verify-bundle", str(b_out), "--require-pass"],
             capture_output=True, text=True, timeout=30,
         )
-        assert p_vb.returncode == 0 and json.loads(p_vb.stdout)["checks_passed"] == 7
+        d_vb = json.loads(p_vb.stdout)
+        assert p_vb.returncode == 0 and d_vb["checks_passed"] == 7 and d_vb["artifact_count"] == 4
 
-    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin, --compare rc=0/2, --trend, signed bundle 7/7)")
+    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin, --compare rc=0/2, --trend, --csv-out, signed CSV bundle 7/7)")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Wave 10: 50,000-step GPU Frontend & Turnip A8XX ASan+LSan+UBSan Fuzz")
+    ap = argparse.ArgumentParser(description="Wave 10-14: 150,000-step GPU Frontend & Turnip A8XX ASan+LSan+UBSan + 85,000-step TSan Fuzz")
     ap.add_argument("--no-asan", action="store_true", help="Disable ASan/UBSan flags (only for hosts lacking sanitizer libs)")
+    ap.add_argument("--no-tsan", action="store_true", help="Disable ThreadSanitizer 85,000-step multi-threaded pass")
     args = ap.parse_args()
 
     # Pure-LF & compile self-check
@@ -1702,10 +2321,10 @@ def main() -> int:
     py_compile.compile(str(Path(__file__)), doraise=True)
 
     cxx = _find_compiler()
-    with tempfile.TemporaryDirectory(prefix="gpu_w10_fuzz50k_") as td:
+    with tempfile.TemporaryDirectory(prefix="gpu_w14_fuzz150k_") as td:
         tdir = Path(td)
-        src = tdir / "gpu_w10_fuzz50k.cpp"
-        exe = tdir / "gpu_w10_fuzz50k"
+        src = tdir / "gpu_w14_fuzz150k.cpp"
+        exe = tdir / "gpu_w14_fuzz150k"
         src.write_text(CPP_FUZZ_SOURCE, encoding="utf-8", newline="\n")
 
         cmd = [cxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"]
@@ -1724,7 +2343,7 @@ def main() -> int:
             env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
             env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
 
-        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=180)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=240)
         if run.returncode != 0:
             print(run.stdout)
             print(run.stderr, file=sys.stderr)
@@ -1745,12 +2364,39 @@ def main() -> int:
             else:
                 print(ln)
 
-        assert "TOTAL_FUZZ_STEPS=100000" in run.stdout
+        assert "TOTAL_FUZZ_STEPS=150000" in run.stdout
         assert "GPU_W10_FUZZ50K_ALL_PASS" in run.stdout
         assert "GPU_W12_FUZZ100K_ALL_PASS" in run.stdout
+        assert "GPU_W14_FUZZ150K_ALL_PASS" in run.stdout
         assert telem_lines, "Missing E2E_TELEMETRY_BEGIN..END output from C++ harness"
 
         run_c_to_python_e2e("\n".join(telem_lines) + "\n")
+
+        # 4. Wave 14: Dedicated clang++ ThreadSanitizer (-fsanitize=thread) 85,000-step multi-threaded pass
+        clangxx = shutil.which("clang++")
+        if not args.no_tsan and clangxx:
+            tsan_exe = tdir / "gpu_w14_tsan85k"
+            tsan_cmd = [
+                clangxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread",
+                str(src), "-o", str(tsan_exe),
+            ]
+            tcomp = subprocess.run(tsan_cmd, capture_output=True, text=True, timeout=120)
+            if tcomp.returncode != 0:
+                print(tcomp.stdout)
+                print(tcomp.stderr, file=sys.stderr)
+                raise SystemExit(tcomp.returncode)
+            tenv = os.environ.copy()
+            tenv["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+            trun = subprocess.run([str(tsan_exe), "--tsan-mt-only"], capture_output=True, text=True, env=tenv, timeout=240)
+            if trun.returncode != 0:
+                print(trun.stdout)
+                print(trun.stderr, file=sys.stderr)
+                raise SystemExit(trun.returncode)
+            print(trun.stdout.strip())
+            assert "TSAN_MT_STEPS=85000" in trun.stdout
+            assert "GPU_W14_TSAN85K_ZERO_RACE_PASS" in trun.stdout
+            print("  [PASS] 4. clang++ ThreadSanitizer 85,000-step MT suite (1A+1E+1F+2E: 0 data races, 0 deadlocks)")
 
     print("ALL_GPU_W10_FUZZ50K_HOST_TESTS_PASS")
     return 0

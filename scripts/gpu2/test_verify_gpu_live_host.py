@@ -447,7 +447,9 @@ def test_serial_log_audit_and_offline_suite() -> None:
         assert d["verdict"] == "PASS"
         assert d["readonly"] is True and d["zero_pii_ok"] is True and d["lun5_touched"] is False
         assert d["checks_failed"] == 0
-        assert d["fixtures_passed"] == d["fixtures_total"] == 10
+        assert d["fixtures_passed"] == d["fixtures_total"] == 12
+        assert "boot-v58-wave8-live-prc-active" in d["scenarios"]
+        assert "boot-v58-wave9-gpu25-live" in d["scenarios"]
         assert len(d["negative_guards"]) == 7 and all(v == "CAUGHT" for v in d["negative_guards"].values())
 
         hs = html_s.read_text(encoding="utf-8")
@@ -521,7 +523,7 @@ def test_serial_log_audit_and_offline_suite() -> None:
             extra_lines="redwood-metal T4 PRc state=0 failed=12 refused=0 bad=0 missing=0\n"
         )
         assert run_cli("--serial-stdin", stdin_text=bad_spike_log).returncode == 1
-    print("  [PASS] 9. COM6 --serial-log / --serial-stdin / serial-all (10/10, 7/7 faults CAUGHT) + real-HW calibration + 5-phase SVG")
+    print("  [PASS] 9. COM6 --serial-log / --serial-stdin / serial-all (12/12, v58-w8/w9 gpu25 live, 7/7 faults CAUGHT) + real-HW calibration + 5-phase SVG")
 
 
 def test_compare_diff_and_com7_live_fallback() -> None:
@@ -538,7 +540,9 @@ def test_compare_diff_and_com7_live_fallback() -> None:
         d = json.loads(p.stdout)
         assert d["schema"] == "nx789j.gpu.diff.v1"
         assert d["verdict"] == "PASS" and d["overall_pass"] is True
-        assert d["fixtures_passed"] == d["fixtures_total"] == 8
+        assert d["fixtures_passed"] == d["fixtures_total"] == 10
+        assert "real-hw-v58-w6-to-w8-live" in d["scenarios"]
+        assert "real-hw-v58-w8-to-w9-gpu25-live" in d["scenarios"]
         assert len(d["negative_guards"]) == 6 and all(v == "CAUGHT" for v in d["negative_guards"].values())
         assert d["negative_guards"].get("reg-c2c-latency-spike") == "CAUGHT"
         assert d["base_c2c_mean_us"] == 3135 and d["cand_c2c_mean_us"] == 2600
@@ -659,7 +663,7 @@ def test_compare_diff_and_com7_live_fallback() -> None:
             )
             pf = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20)
             assert pf.returncode == 0 and "FLEET_GPU_DIFF_NORM_OK" in pf.stdout, pf.stdout + pf.stderr
-    print("  [PASS] 10. --compare / diff-all (8/8, c2c rc=2) + --com7-retries + v58-wave6 c2c/hist/work parse + fleet diff norm")
+    print("  [PASS] 10. --compare / diff-all (10/10, w6->w8->w9 gpu25 live, c2c rc=2) + --com7-retries + v58-wave6 c2c/hist/work parse + fleet diff norm")
 
 
 def test_signed_bundle_export_verify_and_fleet_tree() -> None:
@@ -677,25 +681,31 @@ def test_signed_bundle_export_verify_and_fleet_tree() -> None:
         db = json.loads(pb.stdout)
         assert db["schema"] == "nx789j.gpu.bundle_verify.v1"
         assert db["verdict"] == "PASS" and db["overall_pass"] is True
-        assert db["fixtures_passed"] == db["fixtures_total"] == 10
-        assert len(db["negative_guards"]) == 6 and all(v == "CAUGHT" for v in db["negative_guards"].values())
+        assert db["fixtures_passed"] == db["fixtures_total"] == 13
+        assert "bundle-trend-all" in db["scenarios"] and db["scenarios"]["bundle-trend-all"]["artifact_count"] == 4
+        assert len(db["negative_guards"]) == 8 and all(v == "CAUGHT" for v in db["negative_guards"].values())
+        assert db["negative_guards"].get("tamper-trend-csv-crlf-resigned") == "CAUGHT"
+        assert db["negative_guards"].get("tamper-trend-csv-1byte") == "CAUGHT"
         hb = html_b.read_text(encoding="utf-8")
         assert "GPU Signed Bundle Integrity Audit" in hb and "<svg " in hb
         for bad in ("http://", "https://", "<script", "cdn.", "@import"):
             assert bad not in hb.lower()
 
-        # 11b. CLI --export-bundle + --verify-bundle --require-pass across all 4 core modes
+        # 11b. CLI --export-bundle + --verify-bundle --require-pass across ALL 5 modes (including trend+CSV)
         tree_root = tdir / "signed_tree"
-        for mode in ("all", "series-all", "serial-all", "diff-all"):
+        for mode in ("all", "series-all", "serial-all", "diff-all", "trend-all"):
             bdir = tree_root / f"gpu_{mode}"
-            pe = run_cli("--offline-fixture", mode, "--export-bundle", str(bdir), "--wave-name", "v58-wave11")
+            pe = run_cli("--offline-fixture", mode, "--export-bundle", str(bdir), "--wave-name", "v58-wave14")
             assert pe.returncode == 0, f"export {mode} failed: {pe.stdout}\n{pe.stderr}"
+            if mode == "trend-all":
+                csv_f = bdir / "gpu_trend.csv"
+                assert csv_f.is_file() and b"\r" not in csv_f.read_bytes()
             pv = run_cli("--verify-bundle", str(bdir), "--require-pass")
             assert pv.returncode == 0, f"verify {mode} failed: {pv.stdout}\n{pv.stderr}"
             dv = json.loads(pv.stdout)
             assert dv["schema"] == "nx789j.gpu.bundle_verify.v1" and dv["checks_passed"] == 7 and dv["checks_failed"] == 0
 
-        # 11c. Cross-repo fleet_dashboard.py --verify-bundle-tree --require-pass (4/4 bundles, 28/28 PASS!)
+        # 11c. Cross-repo fleet_dashboard.py --verify-bundle-tree --require-pass (5/5 bundles, 35/35 PASS!)
         fleet_py = Path(r"H:\nx789j-hakios-sysopt\scripts\cam_eval\fleet_dashboard.py")
         if fleet_py.is_file():
             pt = subprocess.run(
@@ -705,23 +715,23 @@ def test_signed_bundle_export_verify_and_fleet_tree() -> None:
             assert pt.returncode == 0, f"fleet --verify-bundle-tree failed: {pt.stdout}\n{pt.stderr}"
             dt = json.loads(pt.stdout)
             assert dt["verdict"] == "PASS" and dt["overall_pass"] is True
-            assert dt["bundles_pass"] == dt["bundles_total"] == 4
-            assert dt["checks_passed"] == 28 and dt["checks_failed"] == 0
+            assert dt["bundles_pass"] == dt["bundles_total"] == 5
+            assert dt["checks_passed"] == 35 and dt["checks_failed"] == 0
 
-        # 11d. Tamper 1 byte in one bundle -> BOTH --verify-bundle (rc=2) AND fleet --verify-bundle-tree (rc=2) catch it!
-        target_md = tree_root / "gpu_all" / "gpu_report.md"
-        raw = bytearray(target_md.read_bytes())
-        raw[0] ^= 0x20
-        target_md.write_bytes(bytes(raw))
-        pv_bad = run_cli("--verify-bundle", str(tree_root / "gpu_all"), "--require-pass")
-        assert pv_bad.returncode == 2, f"Expected rc=2 on tampered bundle, got {pv_bad.returncode}"
+        # 11d. Tamper 1 byte in gpu_trend.csv -> BOTH --verify-bundle (rc=2) AND fleet --verify-bundle-tree (rc=2) catch it!
+        target_csv = tree_root / "gpu_trend-all" / "gpu_trend.csv"
+        raw = bytearray(target_csv.read_bytes())
+        raw[-2] ^= 0x01
+        target_csv.write_bytes(bytes(raw))
+        pv_bad = run_cli("--verify-bundle", str(tree_root / "gpu_trend-all"), "--require-pass")
+        assert pv_bad.returncode == 2, f"Expected rc=2 on tampered trend CSV bundle, got {pv_bad.returncode}"
         if fleet_py.is_file():
             pt_bad = subprocess.run(
                 [sys.executable, str(fleet_py), "--verify-bundle-tree", str(tree_root), "--require-pass"],
                 capture_output=True, text=True, timeout=30,
             )
-            assert pt_bad.returncode == 2, f"Expected fleet tree rc=2 on tampered bundle, got {pt_bad.returncode}"
-    print("  [PASS] 11. --export-bundle / --verify-bundle / bundle-all (10/10, 6/6 tamper CAUGHT) + fleet --verify-bundle-tree (4/4, 28/28 PASS)")
+            assert pt_bad.returncode == 2, f"Expected fleet tree rc=2 on tampered trend CSV bundle, got {pt_bad.returncode}"
+    print("  [PASS] 11. --export-bundle / --verify-bundle / bundle-all (13/13, 5 bundles, 8/8 tamper CAUGHT) + fleet --verify-bundle-tree (5/5, 35/35 PASS)")
 
 
 def test_multiwave_trend_engine() -> None:
@@ -729,19 +739,29 @@ def test_multiwave_trend_engine() -> None:
         tdir = Path(td)
         html_t = tdir / "trend.html"
         md_t = tdir / "trend.md"
+        csv_t = tdir / "trend.csv"
         pt = run_cli(
             "--offline-fixture", "trend-all", "--json",
             "--report-html", str(html_t),
             "--report-md", str(md_t),
+            "--csv-out", str(csv_t),
         )
         assert pt.returncode == 0, f"trend-all failed: {pt.stdout}\n{pt.stderr}"
         dt = json.loads(pt.stdout)
         assert dt["schema"] == "nx789j.gpu.trend.v1"
         assert dt["verdict"] == "PASS" and dt["overall_pass"] is True
         assert dt["trend_status"] == "IMPROVED"
-        assert dt["fixtures_passed"] == dt["fixtures_total"] == 7
+        assert dt["fixtures_passed"] == dt["fixtures_total"] == 8
+        assert "real-hw-v58-w6-to-w8-to-w9-gpu25" in dt["scenarios"]
         assert len(dt["negative_guards"]) == 5 and all(v == "CAUGHT" for v in dt["negative_guards"].values())
         assert dt["net_c2c_mean_us_delta"] == -995.0 and dt["net_gmem_pct_delta"] == 19.29
+
+        # Pure-LF RFC-4180 CSV ledger checks
+        raw_csv = csv_t.read_bytes()
+        assert b"\r" not in raw_csv, "CR found in --csv-out ledger"
+        csv_lines = raw_csv.decode("utf-8").splitlines()
+        assert len(csv_lines) == 4 and csv_lines[0].startswith("wave_index,wave,schema,verdict,"), csv_lines
+        assert "v58-wave6-gpu22" in csv_lines[1] and "v58-wave7-gpu23" in csv_lines[2] and "v58-wave9-gpu25" in csv_lines[3]
 
         ht = html_t.read_text(encoding="utf-8")
         assert "Multi-Wave GPU Evolution" in ht and "<polyline " in ht
@@ -750,45 +770,50 @@ def test_multiwave_trend_engine() -> None:
         mt = md_t.read_text(encoding="utf-8")
         assert "## Multi-Wave GPU Evolution" in mt and "v58-wave6-gpu22" in mt and "v58-wave7-gpu23" in mt
 
-        # File-based --trend-dir + signed bundle export/verify + regression exit code 2
+        # File-based + signed-bundle mixed --trend-dir (natural wave order) + signed trend bundle with embedded CSV + rc=2
         wdir = tdir / "waves"
         wdir.mkdir()
         (wdir / "v58-wave6.json").write_text(
             json.dumps(vgl._make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66)),
             encoding="utf-8", newline="\n",
         )
-        (wdir / "v58-wave7.json").write_text(
-            json.dumps(vgl._make_trend_wave_obj(gmem_pct=42.05, c2c_us=2292, gpu_work_us=3009, under_8ms_pct=93.75)),
-            encoding="utf-8", newline="\n",
+        # Put wave 7 inside an exported signed GPU bundle subdir to test mixed bundle+json auto-discovery!
+        w7_bdir = wdir / "v58-wave7"
+        vgl.export_gpu_bundle(
+            vgl._make_trend_wave_obj(gmem_pct=42.05, c2c_us=2292, gpu_work_us=3009, under_8ms_pct=93.75),
+            w7_bdir,
+            wave_name="v58-wave7-bundle",
         )
-        (wdir / "v58-wave9.json").write_text(
+        (wdir / "v58-wave10.json").write_text(
             json.dumps(vgl._make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80)),
             encoding="utf-8", newline="\n",
         )
         tb = tdir / "trend_bundle"
-        p_ok = run_cli("--trend-dir", str(wdir), "--export-bundle", str(tb), "--wave-name", "v58-w12-trend")
+        p_ok = run_cli("--trend-dir", str(wdir), "--export-bundle", str(tb), "--wave-name", "v58-w14-trend")
         assert p_ok.returncode == 0, p_ok.stdout
         d_ok = json.loads(p_ok.stdout)
         assert d_ok["verdict"] == "PASS" and d_ok["trend_status"] == "IMPROVED" and d_ok["wave_count"] == 3
+        assert [w["wave"] for w in d_ok["waves"]] == ["v58-wave6", "v58-wave7-bundle", "v58-wave10"]
+        assert (tb / "gpu_trend.csv").is_file() and b"\r" not in (tb / "gpu_trend.csv").read_bytes()
         pv = run_cli("--verify-bundle", str(tb), "--require-pass")
         assert pv.returncode == 0 and json.loads(pv.stdout)["checks_passed"] == 7
 
-        # Regressed wave 10 -> exit code 2
-        f_bad = tdir / "v58-wave10-bad.json"
+        # Regressed wave 11 -> exit code 2
+        f_bad = tdir / "v58-wave11-bad.json"
         f_bad.write_text(
             json.dumps(vgl._make_trend_wave_obj(gmem_pct=42.0, c2c_us=3950, gpu_work_us=3100, under_8ms_pct=88.0)),
             encoding="utf-8", newline="\n",
         )
-        p_reg = run_cli("--trend", str(wdir / "v58-wave6.json"), str(wdir / "v58-wave7.json"), str(f_bad))
+        p_reg = run_cli("--trend", str(wdir / "v58-wave6.json"), str(w7_bdir), str(f_bad))
         assert p_reg.returncode == 2, f"Expected rc=2 on trend regression, got {p_reg.returncode}"
         d_reg = json.loads(p_reg.stdout)
         assert d_reg["verdict"] == "REGRESSED" and d_reg["overall_pass"] is False
         assert any("COMMIT_TO_COMPLETE_LATENCY_REGRESSION" in r for r in d_reg["blocking_reasons"])
-    print("  [PASS] 12. --trend / --trend-dir / trend-all (7/7, 5/5 reg CAUGHT, rc=2) + dual-line SVG + trend bundle 7/7 PASS")
+    print("  [PASS] 12. --trend / --trend-dir (mixed bundle+json) / --csv-out / trend-all (8/8, 5/5 reg CAUGHT, rc=2) + signed CSV bundle 7/7 PASS")
 
 
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-12) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-14) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
