@@ -994,6 +994,17 @@ grep -qa "/private/var/hakios/fairplay" "$BIN_OUT/redwood_fpdec"
 ! grep -qia "annibale" "$BIN_OUT/redwood_fpdec"
 echo "  [10i/19] redwood_fpdec (arm64e PAC00 pure-C FairPlay offline decryptor, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/redwood_fpdec") B)"
 
+# 2.10j arm64e pandora_sink (v58-wave15: adaptive XPC sink backoff 1s->3s->10s for StatusKit/MobileSMS freeze cure, 0 PrivateFrameworks)
+xnu-clang -arch arm64e -isysroot "$IOS_SDK" -miphoneos-version-min=26.0 \
+  -Os -Wall -Wextra -Werror \
+  "$USR/pandora_sink.c" -framework CoreFoundation \
+  -o "$BIN_OUT/pandora_sink"
+"$CODESIGN" -f -s - "$BIN_OUT/pandora_sink"
+"$CODESIGN" -v "$BIN_OUT/pandora_sink"
+file "$BIN_OUT/pandora_sink" | grep -q "arm64e (caps: PAC00)"
+! "$OTOOL_BIN" -L "$BIN_OUT/pandora_sink" | grep -q "PrivateFrameworks"
+echo "  [10j/20] pandora_sink (arm64e PAC00 adaptive XPC sink backoff, 0 PrivateFrameworks) OK ($(stat -c%s "$BIN_OUT/pandora_sink") B)"
+
 # 2.11 + 2.12 arm64e patched CommCenter + dual-TU (C + C++) libredwood26_bb.dylib via mk_commcenter_bb.py
 BB_REPO_ROOT="{bb_repo_root}"
 PYTHONDONTWRITEBYTECODE=1 python3 "$BB_REPO_ROOT/scripts/userland/mk_commcenter_bb.py" \
@@ -1131,6 +1142,8 @@ install -m 0755 "$BIN_OUT/libredwood26_ne.dylib" "$STAGE/lib/libredwood26_ne.dyl
 install -m 0755 "$BIN_OUT/redwood_anisetted" "$STAGE/bin/redwood_anisetted"
 install -m 0755 "$BIN_OUT/redwood_fpdec" "$STAGE/bin/redwood_fpdec"
 "$CODESIGN" -v "$STAGE/bin/redwood_fpdec"
+install -m 0755 "$BIN_OUT/pandora_sink" "$STAGE/bin/pandora_sink"
+"$CODESIGN" -v "$STAGE/bin/pandora_sink"
 install -m 0644 "$USR/com.redwood.anisetted.plist" "$STAGE/LaunchDaemons/com.redwood.anisetted.plist"
 install -m 0644 "$USR/com.redwood.clashmgr.plist" "$STAGE/LaunchDaemons/com.redwood.clashmgr.plist"
 install -m 0644 "$USR/com.redwood.sapd.plist" "$STAGE/LaunchDaemons/com.redwood.sapd.plist"
