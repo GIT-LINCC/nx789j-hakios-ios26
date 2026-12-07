@@ -3,14 +3,14 @@
 
 Validates verbatim kernel telemetry from `sysctl -n hw.nx789j_wifi_stats` (or `nx789j_wifi_probe stats`):
   - Zero PII / Zero secrets guarantee (forbids SSID, BSSID, MAC, PSK, passphrase, PMK, IP leaks)
-  - Required Wave 1/2 key schema completeness (all 35 telemetry keys)
+  - Required Wave 1/2/3 key schema completeness (all 48 telemetry keys; --compat-wave2 for legacy 35-key)
   - Hardware & DMA heap safety invariants (hp_bad_frees == 0, rddm == 0, hp_oom == 0)
   - PCIe ASPM/L1SS arming & stage health (aspm_armed == 1, stage >= 6)
-  - Backpressure, roam/rejoin, deauth/bmiss & dark-scan arithmetic invariants
+  - Backpressure, ctrl-TX, roam/rejoin, disconnect/join root-cause & dark-scan arithmetic invariants
 
 Modes:
-  1. --offline-fixture {all,healthy,bad-free,rddm,pii-leak,aspm-unarmed,hp-oom,tx-bp-corrupt,missing-key}
-  2. --stdin / --file <path>
+  1. --offline-fixture {all,healthy,bad-free,rddm,pii-leak,aspm-unarmed,hp-oom,tx-bp-corrupt,missing-key,root-cause-corrupt,deauth-sub-corrupt,ctrl-drop-corrupt}
+  2. --stdin / --file <path> [--compat-wave2]
   3. --com7 <COMx> [--hot-py PATH] [--timeout SEC]  (strictly read-only allowlist; hard write refusal)
 
 Output schema: nx789j.wifi.stats.verify.v1
@@ -28,7 +28,7 @@ from typing import Any
 
 SCHEMA_VERSION = "nx789j.wifi.stats.verify.v1"
 
-REQUIRED_KEYS: tuple[str, ...] = (
+REQUIRED_KEYS_BASE: tuple[str, ...] = (
     "stage", "state", "freq", "rssi",
     "aspm_armed", "l1ss",
     "hp_live", "hp_peak_kib", "hp_oom", "hp_bad_frees",
@@ -42,6 +42,14 @@ REQUIRED_KEYS: tuple[str, ...] = (
     "link_loss", "deauth_cnt", "bmiss_cnt", "last_reason",
     "vdev_dirty",
 )
+
+WAVE3_KEYS: tuple[str, ...] = (
+    "boot_ms", "ctrl_tx", "ctrl_tx_drop",
+    "join_ok", "join_fail", "join_nf", "join_to", "join_key", "join_rej",
+    "nf_retry_ok", "disc_to", "deauth_inact", "deauth_auth",
+)
+
+REQUIRED_KEYS: tuple[str, ...] = REQUIRED_KEYS_BASE + WAVE3_KEYS
 
 # Strictly read-only COM7 allowlist (exact strings; zero writes, zero sysctl -w, zero shell metacharacters)
 READONLY_COM7_COMMANDS: tuple[str, ...] = (
@@ -74,9 +82,12 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=42000 tx_pkts=21000 tx_drop=0 tx_ring_full=4 "
         "tx_bp_retry=4 tx_bp_ok=2 tx_oom=0 "
         "roam_cnt=1 rejoin_cnt=1 disc_cnt=1 link_loss=1 "
-        "deauth_cnt=1 bmiss_cnt=0 last_reason=4 vdev_dirty=0",
+        "deauth_cnt=1 bmiss_cnt=0 last_reason=4 vdev_dirty=0 "
+        "boot_ms=14820 ctrl_tx=16 ctrl_tx_drop=0 "
+        "join_ok=2 join_fail=1 join_nf=1 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=1 disc_to=0 deauth_inact=1 deauth_auth=0",
         True,
-        "Healthy WCN7860 associated 5GHz L1SS state",
+        "Healthy WCN7860 associated 5GHz L1SS + Wave-3 root-cause state",
     ),
     "bad-free": (
         "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
@@ -86,7 +97,10 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
         "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
         "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
-        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0",
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
         False,
         "Negative tamper: non-zero DMA heap bad_frees must FAIL",
     ),
@@ -98,7 +112,10 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
         "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
         "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=1 "
-        "deauth_cnt=0 bmiss_cnt=1 last_reason=0 vdev_dirty=1",
+        "deauth_cnt=0 bmiss_cnt=1 last_reason=0 vdev_dirty=1 "
+        "boot_ms=15000 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
         False,
         "Negative tamper: firmware RDDM crash flag must FAIL",
     ),
@@ -110,7 +127,10 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
         "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
         "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
-        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 bssid=aa:bb:cc:dd:ee:ff",
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0 bssid=aa:bb:cc:dd:ee:ff",
         False,
         "Negative tamper: BSSID/MAC PII leak must FAIL",
     ),
@@ -122,7 +142,10 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
         "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
         "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
-        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0",
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
         False,
         "Negative tamper: stage>=6 with aspm_armed=0 must FAIL",
     ),
@@ -134,7 +157,10 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
         "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
         "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
-        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0",
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
         False,
         "Negative tamper: non-zero DMA heap OOM must FAIL",
     ),
@@ -146,7 +172,10 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=1 "
         "tx_bp_retry=2 tx_bp_ok=5 tx_oom=0 "
         "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
-        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0",
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
         False,
         "Negative tamper: tx_bp_ok > tx_bp_retry arithmetic violation must FAIL",
     ),
@@ -154,6 +183,51 @@ FIXTURES: dict[str, tuple[str, bool, str]] = {
         "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 hp_live=120",
         False,
         "Negative tamper: truncated stats missing required keys must FAIL",
+    ),
+    "root-cause-corrupt": (
+        "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
+        "hp_live=120 hp_peak_kib=8192 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=2 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=0 "
+        "dark_scan_ms=180000 dark_scan_coal=0 scan_coal=0 ctrl_fast_flush=5 "
+        "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=1 join_nf=1 join_to=1 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
+        False,
+        "Negative tamper: join_nf+join_to+join_key+join_rej > join_fail must FAIL",
+    ),
+    "deauth-sub-corrupt": (
+        "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
+        "hp_live=120 hp_peak_kib=8192 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=2 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=0 "
+        "dark_scan_ms=180000 dark_scan_coal=0 scan_coal=0 ctrl_fast_flush=5 "
+        "rx_pkts=100 tx_pkts=50 tx_drop=0 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=1 "
+        "deauth_cnt=1 bmiss_cnt=0 last_reason=4 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=0 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=1 deauth_auth=1",
+        False,
+        "Negative tamper: deauth_inact+deauth_auth > deauth_cnt must FAIL",
+    ),
+    "ctrl-drop-corrupt": (
+        "stage=8 state=6 freq=5180 rssi=-55 aspm_armed=1 l1ss=1 "
+        "hp_live=120 hp_peak_kib=8192 hp_oom=0 hp_bad_frees=0 "
+        "hot_resets=2 cycles=0 rddm=0 burst_yields=0 dark_wakes=0 hs_caps=0 "
+        "dark_scan_ms=180000 dark_scan_coal=0 scan_coal=0 ctrl_fast_flush=5 "
+        "rx_pkts=100 tx_pkts=50 tx_drop=1 tx_ring_full=0 "
+        "tx_bp_retry=0 tx_bp_ok=0 tx_oom=0 "
+        "roam_cnt=0 rejoin_cnt=0 disc_cnt=0 link_loss=0 "
+        "deauth_cnt=0 bmiss_cnt=0 last_reason=0 vdev_dirty=0 "
+        "boot_ms=14500 ctrl_tx=2 ctrl_tx_drop=2 "
+        "join_ok=1 join_fail=0 join_nf=0 join_to=0 join_key=0 join_rej=0 "
+        "nf_retry_ok=0 disc_to=0 deauth_inact=0 deauth_auth=0",
+        False,
+        "Negative tamper: ctrl_tx_drop > tx_drop must FAIL",
     ),
 }
 
@@ -181,7 +255,11 @@ def extract_stats_line(raw_text: str) -> str:
     return raw_text.strip()
 
 
-def verify_wifi_stats(raw_text: str, require_associated: bool = False) -> dict[str, Any]:
+def verify_wifi_stats(
+    raw_text: str,
+    require_associated: bool = False,
+    compat_wave2: bool = False,
+) -> dict[str, Any]:
     line = extract_stats_line(raw_text)
     errors: list[str] = []
     warnings: list[str] = []
@@ -212,15 +290,17 @@ def verify_wifi_stats(raw_text: str, require_associated: bool = False) -> dict[s
             errors.append(f"duplicate key: {k}")
         parsed[k] = v
 
-    # 3. Required key completeness
-    missing = [k for k in REQUIRED_KEYS if k not in parsed]
+    # 3. Required key completeness (48 keys strict by default; 35 keys only under --compat-wave2 with 0 partial Wave-3 keys)
+    wave3_present = [k for k in WAVE3_KEYS if k in parsed]
+    expected_keys = REQUIRED_KEYS_BASE if (compat_wave2 and not wave3_present) else REQUIRED_KEYS
+    missing = [k for k in expected_keys if k not in parsed]
     if missing:
         errors.append(f"missing required keys: {','.join(missing)}")
 
     if not missing:
         # 4. Range & non-negative bounds
         signed_keys = {"rssi", "last_reason"}
-        for k in REQUIRED_KEYS:
+        for k in expected_keys:
             if k not in signed_keys and parsed[k] < 0:
                 errors.append(f"negative unsigned counter {k}={parsed[k]}")
 
@@ -264,6 +344,29 @@ def verify_wifi_stats(raw_text: str, require_associated: bool = False) -> dict[s
             )
         if parsed["ctrl_fast_flush"] > parsed["rx_pkts"]:
             errors.append(f"ctrl_fast_flush ({parsed['ctrl_fast_flush']}) > rx_pkts ({parsed['rx_pkts']})")
+
+        # 7. Wave-3 cold-boot, ctrl-TX & disconnect/join root-cause arithmetic invariants
+        if expected_keys == REQUIRED_KEYS:
+            if parsed["ctrl_tx"] > parsed["tx_pkts"]:
+                errors.append(f"ctrl_tx ({parsed['ctrl_tx']}) > tx_pkts ({parsed['tx_pkts']})")
+            if parsed["ctrl_tx_drop"] > parsed["tx_drop"]:
+                errors.append(f"ctrl_tx_drop ({parsed['ctrl_tx_drop']}) > tx_drop ({parsed['tx_drop']})")
+            rc_sum = parsed["join_nf"] + parsed["join_to"] + parsed["join_key"] + parsed["join_rej"]
+            if rc_sum > parsed["join_fail"]:
+                errors.append(f"join root-cause sum ({rc_sum}) > join_fail ({parsed['join_fail']})")
+            if parsed["nf_retry_ok"] > parsed["join_ok"]:
+                errors.append(f"nf_retry_ok ({parsed['nf_retry_ok']}) > join_ok ({parsed['join_ok']})")
+            if parsed["disc_to"] > parsed["disc_cnt"]:
+                errors.append(f"disc_to ({parsed['disc_to']}) > disc_cnt ({parsed['disc_cnt']})")
+            if parsed["deauth_inact"] + parsed["deauth_auth"] > parsed["deauth_cnt"]:
+                errors.append(
+                    f"deauth_inact+deauth_auth ({parsed['deauth_inact']}+{parsed['deauth_auth']}) "
+                    f"> deauth_cnt ({parsed['deauth_cnt']})"
+                )
+            if parsed["ctrl_tx_drop"] > 0:
+                warnings.append(f"ctrl_tx_drop={parsed['ctrl_tx_drop']}")
+            if parsed["disc_to"] > 0:
+                warnings.append(f"disc_to={parsed['disc_to']}")
 
         if require_associated and (parsed["stage"] < 8 or parsed["state"] != 6):
             errors.append(f"not associated: stage={parsed['stage']} state={parsed['state']}")
@@ -350,6 +453,7 @@ def main() -> int:
     ap.add_argument("--hot-py", default="scripts/host/hot.py")
     ap.add_argument("--timeout", type=int, default=15)
     ap.add_argument("--require-associated", action="store_true")
+    ap.add_argument("--compat-wave2", action="store_true", help="Accept legacy 35-key Wave-2 telemetry")
     args = ap.parse_args()
 
     if args.offline_fixture is not None:
@@ -364,7 +468,11 @@ def main() -> int:
     else:
         return run_offline_fixtures("all")
 
-    res = verify_wifi_stats(raw, require_associated=args.require_associated)
+    res = verify_wifi_stats(
+        raw,
+        require_associated=args.require_associated,
+        compat_wave2=args.compat_wave2,
+    )
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0 if res["ok"] else 1
 

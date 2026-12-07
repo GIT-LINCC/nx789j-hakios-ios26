@@ -244,7 +244,7 @@ cmd_status(const char *ifname)
 	    bssid[0] ? bssid : "-", ssid[0] ? ssid : "-");
 #ifdef __APPLE__
 	{
-		char kstats[640];
+		char kstats[1024];
 		size_t klen = sizeof(kstats) - 1;
 		if (sysctlbyname("hw.nx789j_wifi_stats", kstats, &klen, NULL, 0) == 0 && klen > 0) {
 			if (klen >= sizeof(kstats)) {
@@ -639,7 +639,7 @@ static int
 cmd_stats(void)
 {
 #ifdef __APPLE__
-	char buf[640];
+	char buf[1024];
 	size_t len = sizeof(buf) - 1;
 
 	memset(buf, 0, sizeof(buf));

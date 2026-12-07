@@ -3255,7 +3255,18 @@ wifi_log_is_chatter(const char *line, bool verbose)
 		"chan info report completed", "mac clean scan vdev", "mac remove link interface",
 		"mac stop 11d for vdev", "send 11d scan stop", "WMI vdev delete id",
 		"vdev delete resp for vdev", " deleted, vdev_id ", " created, vdev_id ",
-		"txpower to set in hw ", "wmi rx reorder queue setup", "wmi wmm set ac "
+		"txpower to set in hw ", "wmi rx reorder queue setup", "wmi wmm set ac ",
+		/* Wave-3: suppress cold-boot SRNG/regulatory/beacon/tx_big UART chatter (~180+ lines / ~1.3 s at 115200 bps). */
+		"tx_big #", "ath12k_dp_tx_htt_srng_setup", "ring_id:",
+		"ring not part of an ext_group", "hal reg_base ",
+		"wifi: frame ", "wifi: beacon ",
+		"processing regulatory ext", "processed regulatory ext",
+		"num_2g_reg_rules", "num_6g_reg_rules",
+		"6g Regular client:", "6g Subordinate client:", "6g client_type:",
+		"ath12k_pull_reg_chan_list_ext_update_ev:", "wmi_ext2_service bitmap",
+		"frequency range: ", "hw_mode_cfg ", "hw_idx ",
+		"mac pdev 0 freq limit updated", "dp_htt rx msg type",
+		"WMI pdev set param", "mgmt tx compl ev"
 	};
 
 	for (size_t k = 0; k < sizeof(always_chatter) / sizeof(always_chatter[0]); k++) {
@@ -3523,8 +3534,9 @@ plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 		file = which == 2 ? "phy_ucode20.elf" : "phy_ucode.elf";
 	} else if (strcmp(base, "aux_ucode.bin") == 0) {
 		file = which == 2 ? "aux_ucode20.elf" : "aux_ucode.elf";
-	} else if (strcmp(base, "board.bin") == 0 || strcmp(base, "board-2.bin") == 0 || strcmp(base, "caldata.bin") == 0) {
-		return 2;               /* not on this phone: the driver falls back (bdwlan.e<id> for the board; no calibration file) */
+	} else if (strcmp(base, "board.bin") == 0 || strcmp(base, "board-2.bin") == 0 ||
+	    strcmp(base, "caldata.bin") == 0 || strcmp(base, "firmware-2.bin") == 0) {
+		return 2;               /* not on this phone: the driver falls back (API v1 amss.bin / bdwlan.e<id>; no caldata) */
 	} else if (strncmp(base, "bdwlan.", 7) == 0) {
 		static char other[32];
 		char bd_opt[24] = { 0 };
@@ -3571,9 +3583,13 @@ plat_fw_get(const char *name, const uint8_t **data, size_t *size)
 		return 2;
 	}
 	say("fw: %s (for %s): %u bytes at %p\n", file, base, n, buf);
-	link_state("the firmware file");
+	if (hakios_dada_wifi_verbose() != 0) {
+		link_state("the firmware file");
+	}
 	wifi_slow(5);
-	link_state("a pause after it");
+	if (hakios_dada_wifi_verbose() != 0) {
+		link_state("a pause after it");
+	}
 	*data = buf;
 	*size = n;
 	return 0;
@@ -3983,7 +3999,7 @@ hakios_dada_wifi_no_async_sbs(void)
 	return no_sbs;
 }
 
-/* Wave-2 lock-free telemetry counters consumed by hakios_dada_wifi_get_diag() / hw.nx789j_wifi_stats. */
+/* Wave-2/3 lock-free telemetry counters consumed by hakios_dada_wifi_get_diag() / hw.nx789j_wifi_stats. */
 static volatile uint32_t wifi_aspm_armed;
 static volatile uint32_t wifi_aspm_l1ss_ok;
 static volatile uint32_t wifi_hot_resets;
@@ -3991,6 +4007,8 @@ static volatile uint32_t wifi_power_cycles;
 static volatile uint32_t wifi_burst_yields;
 static volatile uint32_t wifi_dark_wakes;
 static volatile uint32_t wifi_hs_poll_caps;
+static volatile uint64_t wifi_boot_start_ms;
+static volatile uint32_t wifi_boot_ready_ms;
 
 /*
  * Verify and restore endpoint PCIe config registers (BAR0, Command, 128B MaxReadReq, LTR/L1SS, MSI) right after
@@ -4290,6 +4308,7 @@ struct hakios_dada_wifi_diag {
 	uint32_t dark_wakes;
 	uint32_t hs_poll_caps;
 	uint32_t rddm_seen;
+	uint32_t boot_ms;
 };
 
 void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out);
@@ -4312,6 +4331,7 @@ hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out)
 	out->dark_wakes = __atomic_load_n(&wifi_dark_wakes, __ATOMIC_RELAXED);
 	out->hs_poll_caps = __atomic_load_n(&wifi_hs_poll_caps, __ATOMIC_RELAXED);
 	out->rddm_seen = __atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) != 0ULL ? 1u : 0u;
+	out->boot_ms = __atomic_load_n(&wifi_boot_ready_ms, __ATOMIC_ACQUIRE);
 }
 
 int hakios_dada_wifi_just_cycled(void);
@@ -4672,6 +4692,58 @@ wifi_wave2_sleep_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
 }
 /* ---- End pure Wave-2 handshake & dark-wake recovery cadence cap --------------------------------- */
 
+/* ---- Pure Wave-3 cold-boot readiness wait & post-join RA holdover (host-testable, FP_ARITH=0) --- */
+#define WIFI_COLDBOOT_NX_MPSS_FLOOR_MS   6000u  /* ADSP up in ~5.2s on NX789J; poll MPSS immediately after */
+#define WIFI_COLDBOOT_NX_NOMPSS_FLOOR_MS 12000u /* NX789J without MPSS boot-arg: clears ADSP + early launchd */
+#define WIFI_COLDBOOT_LEGACY_FLOOR_MS    20000u /* Non-NX789J (dada) preserves exact legacy 20 s delay */
+#define WIFI_COLDBOOT_MPSS_SETTLE_MS     3000u  /* Clears MPSS TFTP RFFE (+1.97s) & DMS ONLINE (+2.60s) */
+#define WIFI_POSTJOIN_HOLD_MS            5000u  /* Bright-only 5 s DHCPv4 + IPv6 RS/RA/DAD settlement window */
+#define WIFI_POSTJOIN_CAP_US             2000u
+
+static inline uint32_t
+wifi_coldboot_floor_ms(bool is_nx789j, bool wait_mpss)
+{
+	if (!is_nx789j) {
+		return WIFI_COLDBOOT_LEGACY_FLOOR_MS;
+	}
+	return wait_mpss ? WIFI_COLDBOOT_NX_MPSS_FLOOR_MS : WIFI_COLDBOOT_NX_NOMPSS_FLOOR_MS;
+}
+
+static inline uint32_t
+wifi_coldboot_mpss_settle_ms(bool is_nx789j, int mpss_state)
+{
+	if (is_nx789j && mpss_state > 0) {
+		return WIFI_COLDBOOT_MPSS_SETTLE_MS;
+	}
+	return 0u;
+}
+
+static inline uint32_t
+wifi_wave3_postjoin_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
+    uint32_t stage, bool dark, uint64_t now_ms, uint64_t stage8_ms,
+    uint32_t *leeway_out, bool *capped_out)
+{
+	uint32_t out_us = sleep_us;
+	uint32_t out_lw = leeway_us;
+	bool capped = false;
+
+	if (!poll_custom && !dark && stage >= 8u && stage8_ms != 0ULL &&
+	    now_ms >= stage8_ms && (now_ms - stage8_ms) < (uint64_t)WIFI_POSTJOIN_HOLD_MS &&
+	    out_us > WIFI_POSTJOIN_CAP_US) {
+		out_us = WIFI_POSTJOIN_CAP_US;
+		out_lw = 0u;
+		capped = true;
+	}
+	if (leeway_out != NULL) {
+		*leeway_out = out_lw;
+	}
+	if (capped_out != NULL) {
+		*capped_out = capped;
+	}
+	return out_us;
+}
+/* ---- End pure Wave-3 cold-boot readiness wait & post-join RA holdover --------------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -4813,6 +4885,7 @@ driver(void)
 	/* the driver runs on this thread: it is pumped, and where it stands is said as it moves and every few seconds */
 	int err_was = 0;
 	bool was_dark = false;
+	uint64_t stage8_at_ms = 0ULL;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		extern void hakios_dada_wlan_poll(void);
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
@@ -4831,6 +4904,13 @@ driver(void)
 		    (nw_wifi_stats.stage == 7u || nw_wifi_stats.stage == 8u)) {
 			/* Entering AUTH/ASSOC/KEYS or just reaching UP (DHCPv4/IPv6-RA): reset quiet for sub-ms response */
 			quiet = 0;
+		}
+		if (nw_wifi_stats.stage >= 8u) {
+			if (stage_was < 8u || stage8_at_ms == 0ULL) {
+				stage8_at_ms = now_ms();
+			}
+		} else {
+			stage8_at_ms = 0ULL;
 		}
 
 		if (rddm_at != 0 && !rddm_scanned && now_ms() - rddm_at > 3000) {
@@ -4869,6 +4949,8 @@ driver(void)
 			if (hs_capped && nw_wifi_stats.stage == 7u) {
 				__atomic_fetch_add(&wifi_hs_poll_caps, 1u, __ATOMIC_RELAXED);
 			}
+			sleep_us_now = wifi_wave3_postjoin_cap_us(sleep_us_now, lw_us, poll_custom,
+			    nw_wifi_stats.stage, dark, now_ms(), stage8_at_ms, &lw_us, NULL);
 			if (wifi_poll_wait_us(sleep_us_now, lw_us)) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {
@@ -4885,6 +4967,14 @@ driver(void)
 			}
 		}
 		if (nw_wifi_stats.stage >= 6) {
+			if (__atomic_load_n(&wifi_boot_ready_ms, __ATOMIC_ACQUIRE) == 0u) {
+				uint64_t t0 = __atomic_load_n(&wifi_boot_start_ms, __ATOMIC_ACQUIRE);
+				uint64_t t1 = now_ms();
+				uint64_t dt = (t0 != 0ULL && t1 >= t0) ? (t1 - t0) : 1ULL;
+				uint32_t clamped = (dt == 0ULL) ? 1u : (dt > 0xffffffffULL ? 0xffffffffu : (uint32_t)dt);
+
+				__atomic_store_n(&wifi_boot_ready_ms, clamped, __ATOMIC_RELEASE);
+			}
 			if (__atomic_load_n(&wifi_aspm_armed, __ATOMIC_ACQUIRE) == 0u) {
 				uint32_t aspm = 0;
 				(void)PE_parse_boot_argn("dadawifi_aspm", &aspm, sizeof(aspm));
@@ -4966,19 +5056,31 @@ wifi_thread(void *arg, wait_result_t w __unused)
 {
 	uint32_t stage = (uint32_t)(uintptr_t)arg;
 
-	/* (after the audio DSP: RPMh's command database and sequencer are set up by then) */
-	ms(20000);
+	__atomic_store_n(&wifi_boot_start_ms, now_ms(), __ATOMIC_RELEASE);
 	{
-		/* the modem first, when it is brought up (dadampss=1 or mpss_probe>=5): with the Wi-Fi's start beside it, it never came up (w131, w133a) */
 		extern volatile int hakios_mpss_state;
 		uint32_t mpss = 0, mpss_probe = 0;
+		bool nx = is_nx789j_board();
+		bool wait_mpss = (PE_parse_boot_argn("dadampss", &mpss, sizeof(mpss)) && mpss != 0) ||
+		    (PE_parse_boot_argn("mpss_probe", &mpss_probe, sizeof(mpss_probe)) && mpss_probe >= 5);
+		uint32_t floor_ms = wifi_coldboot_floor_ms(nx, wait_mpss);
 
-		if ((PE_parse_boot_argn("dadampss", &mpss, sizeof(mpss)) && mpss != 0) ||
-		    (PE_parse_boot_argn("mpss_probe", &mpss_probe, sizeof(mpss_probe)) && mpss_probe >= 5)) {
-			for (unsigned waited = 0; hakios_mpss_state == 0 && waited < 150; waited++) {
-				ms(1000);
+		/* (after the audio DSP: RPMh's command database and sequencer are set up by then) */
+		ms(floor_ms);
+		if (wait_mpss) {
+			/* the modem first, when it is brought up (dadampss=1 or mpss_probe>=5): with the Wi-Fi's start beside it, it never came up (w131, w133a) */
+			uint32_t waited_ms = 0u;
+			while (__atomic_load_n(&hakios_mpss_state, __ATOMIC_ACQUIRE) == 0 && waited_ms < 150000u) {
+				ms(200);
+				waited_ms += 200u;
 			}
-			say("the modem is %s: the Wi-Fi goes on\n", hakios_mpss_state > 0 ? "up" : "NOT up");
+			int st = __atomic_load_n(&hakios_mpss_state, __ATOMIC_ACQUIRE);
+			uint32_t settle_ms = wifi_coldboot_mpss_settle_ms(nx, st);
+			if (settle_ms != 0u) {
+				ms(settle_ms);
+			}
+			say("the modem is %s: the Wi-Fi goes on (floor=%ums waited=%ums settle=%ums)\n",
+			    st > 0 ? "up" : "NOT up", floor_ms, waited_ms, settle_ms);
 		}
 	}
 	look("as the boot left it");
