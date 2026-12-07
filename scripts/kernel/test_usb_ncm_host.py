@@ -148,7 +148,11 @@ def test_static_invariants() -> None:
         "size_t qcom_usb_ncm_rx_dequeue(void *frame_out, size_t cap);",
         "int qcom_usb_ncm_link_up(void);",
         "uint32_t qcom_usb_ncm_speed_bps(void);",
+        "void qcom_usb_ncm_refresh_link(void);",
         "void qcom_usb_ncm_get_stats(struct qcom_usb_ncm_stats *out);",
+        "uint64_t notif_tx;",
+        "uint32_t notif_stage;",
+        "uint32_t ep11_active;",
     ):
         assert proto in dbg_h_s, f"Missing in QcomXnuUsbDebug.h: {proto}"
         assert proto in pexp_h_s, f"Missing in pexpert/qcom_usb_debug.h: {proto}"
@@ -429,7 +433,15 @@ static void test_descriptors_and_fifo_budget(void) {{
                 if (cfg[pos + 2] == 5u && cfg[pos + 3] == 1u && cfg[pos + 4] == 2u &&
                     cfg[pos + 5] == 0x0au && cfg[pos + 7] == 0x01u) saw_ncm_alt1 = 1;
             }}
-            if (dtype == 0x05u) ep_cnt++;
+            if (dtype == 0x05u) {{
+                ep_cnt++;
+                /* Verify EP11 (0x85) Interrupt IN uses MPS=64 (short-packet termination for Win11 UsbNcm!) */
+                if (cfg[pos + 2] == 0x85u) {{
+                    assert(cfg[pos + 3] == 0x03u);
+                    assert(usb_ncm_get_le16(cfg + pos + 4) == 64u);
+                    assert(cfg[pos + 6] == (fs ? 10u : 7u));
+                }}
+            }}
             if (dtype == 0x24u && cfg[pos + 2] == 0x0fu) {{
                 assert(dlen == 13u && cfg[pos + 3] == 4u && usb_ncm_get_le16(cfg + pos + 8) == 1514u);
                 saw_ncm_eth = 1;
@@ -562,6 +574,37 @@ static void test_ep0_protocol_ntb16_hotplug_and_com7_64mb(void) {{
     push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
     assert(dwc3_poll(d, 16) == 1);
     assert(hw.startxfer_count[11] == intr_starts_before); /* 0 idle Interrupt IN polls! */
+    struct dwc3_ncm_stats nst_notif;
+    dwc3_ncm_get_stats(d, &nst_notif);
+    assert(nst_notif.notif_tx == 2u && nst_notif.notif_stage == 0u && nst_notif.ep11_active == 0u);
+
+    /* Wave 17c: 1-shot dwc3_ncm_refresh_link() emits SPEED_CHANGE + NETWORK_CONNECTION(1), then goes silent! */
+    dwc3_ncm_refresh_link(d);
+    assert(dwc3_poll(d, 16) == 0);
+    assert(hw.startxfer_count[11] == intr_starts_before + 1u);
+    assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x2Au);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    assert(hw.dma[0x20000u + 0] == 0xA1u && hw.dma[0x20000u + 1] == 0x00u && usb_ncm_get_le16(hw.dma + 0x20000u + 2) == 1u);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    dwc3_ncm_get_stats(d, &nst_notif);
+    assert(nst_notif.notif_tx == 4u && nst_notif.notif_stage == 0u && nst_notif.ep11_active == 0u);
+    assert(hw.startxfer_count[11] == intr_starts_before + 2u);
+
+    /* Wave 17c: SET_ETHERNET_PACKET_FILTER while alt==1 triggers 1-shot refresh if EP11 is idle */
+    host_ctrl_out(&hw, d, 0x21, USB_NCM_REQ_SET_ETH_PKT_FILTER, 0x000Eu, 4, NULL, 0, 0);
+    assert(hw.startxfer_count[11] == intr_starts_before + 3u);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    mock_trb(&hw, 11)->size = 0u;
+    push_depevt(&hw, 11, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) == 1);
+    dwc3_ncm_get_stats(d, &nst_notif);
+    assert(nst_notif.notif_tx == 6u && nst_notif.notif_stage == 0u && nst_notif.ep11_active == 0u);
 
     /* End-to-end TX NTB16 aggregation (8 frames) directly into DMA buffer + loopback into RX */
     assert(dwc3_ncm_tx_can_submit(d) == 1);
@@ -756,6 +799,8 @@ static void test_ntb16_fuzz_100k_and_ifnet_helpers(void) {{
     assert(rwncm_select_baudrate(true, 5000000000ULL) == 5000000000ULL);
     assert(rwncm_validate_mtu(1500u) && rwncm_validate_mtu(576u) && !rwncm_validate_mtu(575u) && !rwncm_validate_mtu(1501u));
     assert(rwncm_frame_len_valid(14u) && rwncm_frame_len_valid(1518u) && !rwncm_frame_len_valid(13u) && !rwncm_frame_len_valid(1519u));
+    assert(rwncm_should_auto_assign_ipv4(true, false) && !rwncm_should_auto_assign_ipv4(true, true) && !rwncm_should_auto_assign_ipv4(false, false));
+    assert(rwncm_is_linklocal_ipv4(RWNCM_LL_IPV4_HOST) && !rwncm_is_linklocal_ipv4(0xC0A80101u) && !rwncm_is_linklocal_ipv4(0x0A000001u));
 
     assert(!rwusb_write_should_skip_wait(10u, 10u, 0u, 1, 1));
     assert(rwusb_write_should_skip_wait(11u, 10u, 0u, 1, 1));
@@ -818,6 +863,8 @@ static void test_wave17b_win11_26100_fifo_and_isolation(void) {{
     host_ctrl_out(&hw, d, 0x01, 11, 0, 4, NULL, 0, 0);
     host_ctrl_out(&hw, d, 0x01, 11, 0, 5, NULL, 0, 0);
     assert(hw.startxfer_count[11] == 0u && hw.endxfer_count[11] == 0u); /* NO unsolicited Intr IN! */
+    /* Wave 17c: verify EP11 got reconfigured on CONNECTDONE + DATA0 reset on SET_CONFIG(1) & SET_INTERFACE(4,0), without extra SETTRANSFRESOURCE! */
+    assert(hw.setepcfg_count[11] >= 4u && hw.setrsc_count[11] == 1u);
     /* QueryString(4, 0x0409) + GET_NTB_PARAMETERS */
     host_ctrl_in(&hw, d, 0x80, 6, 0x0304, 0x0409, 26, tmp, &got, 0);
     assert(got == 26u);

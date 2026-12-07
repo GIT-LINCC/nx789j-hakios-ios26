@@ -110,6 +110,9 @@ struct dwc3_ncm_stats {
     uint32_t setup_reqs;
     uint32_t stalls;
     uint32_t last_setup_req;
+    uint32_t notif_stage;
+    uint32_t ep11_active;
+    uint64_t notif_tx;
     uint64_t rx_ntbs;
     uint64_t rx_bytes;
     uint64_t tx_ntbs;
@@ -123,6 +126,7 @@ uint8_t dwc3_ncm_alt(const struct dwc3 *dev);
 uint32_t dwc3_ncm_speed_bps(const struct dwc3 *dev);
 uint32_t dwc3_ncm_generation(const struct dwc3 *dev);
 uint32_t dwc3_ncm_ntb_in_max(const struct dwc3 *dev);
+void dwc3_ncm_refresh_link(struct dwc3 *dev);
 int dwc3_ncm_rx_ready(const struct dwc3 *dev);
 const uint8_t *dwc3_ncm_rx_peek(const struct dwc3 *dev, uint32_t *len_out);
 void dwc3_ncm_rx_consume(struct dwc3 *dev);

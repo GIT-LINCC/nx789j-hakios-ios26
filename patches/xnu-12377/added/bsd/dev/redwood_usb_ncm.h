@@ -29,8 +29,22 @@
 #define RWNCM_ETH_MTU_MIN        576u
 #define RWNCM_FRAME_MAX          1518u
 #define RWNCM_RX_BATCH_MAX       64u
+#define RWNCM_LL_IPV4_HOST       0xA9FE4E02u /* 169.254.78.2 (RFC 3927 link-local, 0 default gw) */
+#define RWNCM_LL_MASK_HOST       0xFFFF0000u /* 255.255.0.0 (/16) */
+#define RWNCM_LL_BCAST_HOST      0xA9FEFFFFu /* 169.254.255.255 */
 
 /* ---- Pure Wave 17 USB CDC-NCM ifnet policy helpers (host-testable, FP_ARITH=0) ---- */
+static inline bool
+rwncm_should_auto_assign_ipv4(bool link_up, bool has_ipv4)
+{
+	return link_up && !has_ipv4;
+}
+
+static inline bool
+rwncm_is_linklocal_ipv4(uint32_t ipv4_host_order)
+{
+	return (ipv4_host_order & 0xFFFF0000u) == 0xA9FE0000u;
+}
 static inline bool
 rwncm_should_skip_wait(uint32_t seq_now, uint32_t seq_before, bool link_now, bool link_applied,
                        uint32_t speed_now, uint32_t speed_applied, uint32_t rx_ring_used)
@@ -84,10 +98,13 @@ rwncm_frame_len_valid(size_t len)
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
+#include <netinet/in.h>
 #include <pexpert/qcom_usb_debug.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/kpi_socket.h>
+#include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -113,12 +130,86 @@ static volatile uint64_t rwncm_if_tx_drop;
 static volatile uint64_t rwncm_if_rx_ok;
 static volatile uint64_t rwncm_if_rx_drop;
 static volatile uint64_t rwncm_link_transitions;
+static volatile uint32_t rwncm_auto_ip_state; /* 0=none 1=assigned 2=existing 3=err */
 
 static void
 rwncm_on_usb_event(void)
 {
 	__atomic_add_fetch(&rwncm_event_seq, 1u, __ATOMIC_RELEASE);
 	thread_wakeup((event_t)&rwncm_wait_chan);
+}
+
+static void
+rwncm_bring_up_and_configure_ipv4(ifnet_t ifp)
+{
+	static const struct sockaddr_in blank_sin = {
+		.sin_len = sizeof(struct sockaddr_in),
+		.sin_family = AF_INET,
+		.sin_port = 0,
+		.sin_addr = { .s_addr = 0 },
+		.sin_zero = { 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	socket_t so = NULL;
+	struct ifreq ifr;
+	struct ifaliasreq ifra;
+	errno_t err;
+	bool has_ipv4 = false;
+
+	if (ifp == NULL) {
+		return;
+	}
+	/* Raise IFF_UP | IFF_RUNNING immediately so ARP/IPv4/IPv6 start without manual ifconfig. */
+	ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+
+	err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
+	if (err != 0 || so == NULL) {
+		__atomic_store_n(&rwncm_auto_ip_state, 3u, __ATOMIC_RELEASE);
+		printf("redwood-usb-ncm: en1 auto-up sock_socket failed: %d\n", err);
+		return;
+	}
+
+	bzero(&ifr, sizeof(ifr));
+	strlcpy(ifr.ifr_name, "en1", sizeof(ifr.ifr_name));
+	err = sock_ioctl(so, SIOCPROTOATTACH, &ifr);
+	if (err != 0 && err != EEXIST) {
+		printf("redwood-usb-ncm: en1 SIOCPROTOATTACH err=%d\n", err);
+	}
+
+	bzero(&ifr, sizeof(ifr));
+	strlcpy(ifr.ifr_name, "en1", sizeof(ifr.ifr_name));
+	if (sock_ioctl(so, SIOCGIFFLAGS, &ifr) == 0) {
+		ifr.ifr_flags |= (short)IFF_UP;
+		(void)sock_ioctl(so, SIOCSIFFLAGS, &ifr);
+	}
+
+	bzero(&ifr, sizeof(ifr));
+	strlcpy(ifr.ifr_name, "en1", sizeof(ifr.ifr_name));
+	if (sock_ioctl(so, SIOCGIFADDR, &ifr) == 0) {
+		struct sockaddr_in sin;
+		bcopy(&ifr.ifr_addr, &sin, sizeof(sin));
+		if (sin.sin_family == AF_INET && sin.sin_addr.s_addr != 0u) {
+			has_ipv4 = true;
+		}
+	}
+
+	if (rwncm_should_auto_assign_ipv4(true, has_ipv4)) {
+		bzero(&ifra, sizeof(ifra));
+		strlcpy(ifra.ifra_name, "en1", sizeof(ifra.ifra_name));
+		*((struct sockaddr_in *)(void *)&ifra.ifra_addr) = blank_sin;
+		((struct sockaddr_in *)(void *)&ifra.ifra_addr)->sin_addr.s_addr = htonl(RWNCM_LL_IPV4_HOST);
+		*((struct sockaddr_in *)(void *)&ifra.ifra_mask) = blank_sin;
+		((struct sockaddr_in *)(void *)&ifra.ifra_mask)->sin_addr.s_addr = htonl(RWNCM_LL_MASK_HOST);
+		*((struct sockaddr_in *)(void *)&ifra.ifra_broadaddr) = blank_sin;
+		((struct sockaddr_in *)(void *)&ifra.ifra_broadaddr)->sin_addr.s_addr = htonl(RWNCM_LL_BCAST_HOST);
+		/* Assign /16 RFC 3927 link-local ONLY (zero default gateway; en0/pdp_ip0 untouched). */
+		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
+		__atomic_store_n(&rwncm_auto_ip_state, (err == 0) ? 1u : 3u, __ATOMIC_RELEASE);
+		printf("redwood-usb-ncm: en1 auto-up ipv4=169.254.78.2/16 (err=%d)\n", err);
+	} else {
+		__atomic_store_n(&rwncm_auto_ip_state, 2u, __ATOMIC_RELEASE);
+	}
+
+	sock_close(so);
 }
 
 static void
@@ -268,7 +359,15 @@ rwncm_rx_thread(__unused void *parameter, __unused wait_result_t result)
 				(void)__atomic_add_fetch(&rwncm_link_transitions, 1u, __ATOMIC_RELAXED);
 				printf("redwood-usb-ncm: en1 link %s (%u Mbps)\n",
 				    cur_link ? "up" : "down", cur_speed / 1000000u);
+				if (cur_link) {
+					rwncm_bring_up_and_configure_ipv4(ifp);
+				}
 				rwncm_post_link_event(ifp, cur_link ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+				if (cur_link) {
+					/* Re-emit 1-shot SPEED_CHANGE + NETWORK_CONNECTION(1) once en1
+					 * is UP & addressed so Win11 UsbNcm.sys always transitions Connected. */
+					qcom_usb_ncm_refresh_link();
+				}
 			}
 			applied_link = cur_link;
 			applied_speed = cur_speed;
@@ -336,28 +435,32 @@ sysctl_nx789j_usb_ncm_stats(__unused struct sysctl_oid *oidp, __unused void *arg
                             __unused int arg2, struct sysctl_req *req)
 {
 	struct qcom_usb_ncm_stats st;
-	char buf[384];
+	char buf[512];
 	int len;
 
 	qcom_usb_ncm_get_stats(&st);
 	len = snprintf(buf, sizeof(buf),
 	    "if=%s en=%u rsn=%u link=%u alt=%u speed_mbps=%u ntb_max=%u filt=0x%x txf=%u gen=%u "
-	    "reqs=%u stalls=%u last_req=0x%08x "
-	    "rx_ntb=%llu rx_pkt=%llu rx_bytes=%llu rx_drop=%llu "
-	    "tx_ntb=%llu tx_pkt=%llu tx_bytes=%llu tx_drop=%llu "
-	    "link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x",
+	    "reqs=%u stalls=%u last_req=0x%08x notif_tx=%llu notif_st=%u ep11=%u "
+	    "rx_ntb=%llu rx_pkt=%llu rx_bytes=%llu rx_drop=%llu rx_err=%llu "
+	    "tx_ntb=%llu tx_pkt=%llu tx_bytes=%llu tx_drop=%llu tx_err=%llu "
+	    "ip_st=%u link_ev=%llu mac=%02x:%02x:%02x:%02x:%02x:%02x",
 	    rwncm_ifp != NULL ? "en1" : "none",
 	    st.enabled, st.disable_reason, st.link_up, st.alt_setting, st.speed_bps / 1000000u,
 	    st.ntb_in_max, st.pkt_filter, st.txfifo_depth_words, st.generation,
 	    st.setup_reqs, st.stalls, st.last_setup_req,
+	    (unsigned long long)st.notif_tx, st.notif_stage, st.ep11_active,
 	    (unsigned long long)st.rx_ntbs,
 	    (unsigned long long)__atomic_load_n(&rwncm_if_rx_ok, __ATOMIC_RELAXED),
 	    (unsigned long long)st.rx_bytes,
 	    (unsigned long long)(st.rx_drops + __atomic_load_n(&rwncm_if_rx_drop, __ATOMIC_RELAXED)),
+	    (unsigned long long)st.rx_errors,
 	    (unsigned long long)st.tx_ntbs,
 	    (unsigned long long)__atomic_load_n(&rwncm_if_tx_ok, __ATOMIC_RELAXED),
 	    (unsigned long long)st.tx_bytes,
 	    (unsigned long long)(st.tx_drops + __atomic_load_n(&rwncm_if_tx_drop, __ATOMIC_RELAXED)),
+	    (unsigned long long)st.tx_errors,
+	    __atomic_load_n(&rwncm_auto_ip_state, __ATOMIC_ACQUIRE),
 	    (unsigned long long)__atomic_load_n(&rwncm_link_transitions, __ATOMIC_RELAXED),
 	    rwncm_dev_mac[0], rwncm_dev_mac[1], rwncm_dev_mac[2],
 	    rwncm_dev_mac[3], rwncm_dev_mac[4], rwncm_dev_mac[5]);

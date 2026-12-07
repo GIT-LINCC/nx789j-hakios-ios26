@@ -175,16 +175,21 @@ struct qcom_usb_ncm_stats {
     uint32_t setup_reqs;
     uint32_t stalls;
     uint32_t last_setup_req;
+    uint32_t notif_stage;
+    uint32_t ep11_active;
     uint32_t rx_ring_used;
     uint32_t tx_ring_used;
+    uint64_t notif_tx;
     uint64_t rx_ntbs;
     uint64_t rx_frames;
     uint64_t rx_bytes;
     uint64_t rx_drops;
+    uint64_t rx_errors;
     uint64_t tx_ntbs;
     uint64_t tx_frames;
     uint64_t tx_bytes;
     uint64_t tx_drops;
+    uint64_t tx_errors;
 };
 typedef void (*qcom_usb_ncm_event_cb)(void);
 void qcom_usb_ncm_set_callbacks(qcom_usb_ncm_event_cb on_event, qcom_usb_ncm_event_cb wake_worker);
@@ -192,6 +197,7 @@ int qcom_usb_ncm_tx_enqueue(const void *frame, size_t len);
 size_t qcom_usb_ncm_rx_dequeue(void *frame_out, size_t cap);
 int qcom_usb_ncm_link_up(void);
 uint32_t qcom_usb_ncm_speed_bps(void);
+void qcom_usb_ncm_refresh_link(void);
 void qcom_usb_ncm_get_stats(struct qcom_usb_ncm_stats *out);
 
 #ifdef __cplusplus

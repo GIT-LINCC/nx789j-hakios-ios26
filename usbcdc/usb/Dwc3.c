@@ -82,7 +82,7 @@ struct dwc3 {
     uint32_t ncm_ntb_in_size, ncm_rx_len, ncm_in_length, ncm_generation, ncm_txfifo_depth;
     uint32_t ncm_disable_reason, ncm_setup_reqs, ncm_stalls, ncm_last_setup_req;
     struct dwc3_init_diag init_diag;
-    uint64_t ncm_rx_ntbs, ncm_rx_bytes, ncm_tx_ntbs, ncm_tx_bytes, ncm_tx_errors, ncm_rx_errors;
+    uint64_t ncm_notif_tx, ncm_rx_ntbs, ncm_rx_bytes, ncm_tx_ntbs, ncm_tx_bytes, ncm_tx_errors, ncm_rx_errors;
     int failed;
     uint32_t events, commands, last_event;
     uint64_t dropped;
@@ -125,7 +125,7 @@ static const uint8_t qualifier[] = {10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 
     5, 0x24, 0x06, if_comm, if_data, \
     13, 0x24, 0x0f, mac_str_idx, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0, \
     6, 0x24, 0x1a, 0x00, 0x01, 0x00, \
-    7, 5, ep_int, 0x03, 16, 0, intr_iv, \
+    7, 5, ep_int, 0x03, 64, 0, intr_iv, \
     9, 4, if_data, 0, 0, 0x0a, 0x00, 0x01, 0, \
     9, 4, if_data, 1, 2, 0x0a, 0x00, 0x01, 0, \
     7, 5, ep_out, 0x02, mpslo, mpshi, 0, \
@@ -148,10 +148,10 @@ static const uint8_t config_hs[] = {CONFIG_BYTES(0, 2, 2)};
 static const uint8_t config_fs[] = {CONFIG_BYTES(64, 0, 2)};
 static const uint8_t other_hs[] = {CONFIG_BYTES(0, 2, 7)};
 static const uint8_t other_fs[] = {CONFIG_BYTES(64, 0, 7)};
-static const uint8_t config_hs_ncm[] = {CONFIG_NCM_BYTES(0, 2, 2, 9)};
-static const uint8_t config_fs_ncm[] = {CONFIG_NCM_BYTES(64, 0, 2, 32)};
-static const uint8_t other_hs_ncm[] = {CONFIG_NCM_BYTES(0, 2, 7, 9)};
-static const uint8_t other_fs_ncm[] = {CONFIG_NCM_BYTES(64, 0, 7, 32)};
+static const uint8_t config_hs_ncm[] = {CONFIG_NCM_BYTES(0, 2, 2, 7)};
+static const uint8_t config_fs_ncm[] = {CONFIG_NCM_BYTES(64, 0, 2, 10)};
+static const uint8_t other_hs_ncm[] = {CONFIG_NCM_BYTES(0, 2, 7, 7)};
+static const uint8_t other_fs_ncm[] = {CONFIG_NCM_BYTES(64, 0, 7, 10)};
 static const uint8_t language[] = {4, 3, 9, 4};
 
 _Static_assert(sizeof(config_hs) == 141, "config_hs length mismatch");
@@ -378,7 +378,8 @@ static int configure_ep_action(struct dwc3 *d, unsigned ep, unsigned type,
                   DWC3_DEPCFG_EP_NUMBER(ep);
     if (ep & 1u) p0 |= DWC3_DEPCFG_FIFO_NUMBER(ep >> 1);
     if (type == DWC3_DEPCMD_TYPE_INTR) {
-        p1 |= DWC3_DEPCFG_BINTERVAL_M1(ep == EP_NCM_NOTIFY ? 8u : 9u);
+        uint32_t biv = (ep == EP_NCM_NOTIFY) ? (d->full_speed ? 9u : 6u) : 9u;
+        p1 |= DWC3_DEPCFG_BINTERVAL_M1(biv);
     }
     if (ep_command(d, ep, DWC3_DEPCMD_SETEPCONFIG, p0, p1, 0)) return -4;
     if (alloc_resource && ep_command(d, ep, DWC3_DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) return -4;
@@ -486,6 +487,13 @@ static int set_configuration(struct dwc3 *d, unsigned value)
     d->data_dtr = 0;
     data_rings_reset(d);
     ncm_state_reset(d);
+    if (value && d->ncm_enabled && !d->active[EP_NCM_NOTIFY]) {
+        /* USB 2.0 sec 9.1.1.5: SET_CONFIGURATION resets Interrupt IN data toggle to DATA0. */
+        if (configure_ep_action(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR,
+                                64u, CONFIG_ACTION_INIT, 0)) {
+            d->ncm_tx_errors++;
+        }
+    }
     wr(d, DWC3_DALEPENA, 3u | (value ? eps : 0u));
     return 0;
 }
@@ -596,6 +604,13 @@ static int setup_request(struct dwc3 *d)
     } else if (s[0] == 1 && s[1] == 11 && index < max_if && length == 0) {
         if (d->ncm_enabled && index == 5u && value <= 1u) {
             if (ncm_set_alt(d, (uint8_t)value) == 0) ok = 1;
+        } else if (d->ncm_enabled && index == 4u && value == 0u) {
+            if (!d->active[EP_NCM_NOTIFY] &&
+                configure_ep_action(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR,
+                                    64u, CONFIG_ACTION_INIT, 0)) {
+                d->ncm_tx_errors++;
+            }
+            ok = 1;
         } else if (value == 0u) {
             ok = 1;
         }
@@ -676,6 +691,9 @@ static int setup_request(struct dwc3 *d)
     } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_ETH_PKT_FILTER &&
                index == 4u && length == 0u) {
         d->ncm_pkt_filter = value;
+        if (d->ncm_alt == 1u && !d->active[EP_NCM_NOTIFY] && d->ncm_notify_stage == 0u) {
+            d->ncm_notify_stage = 1u;
+        }
         ok = 1;
     } else if (d->ncm_enabled && s[0] == 0x21 && s[1] == USB_NCM_REQ_SET_ETH_MCAST &&
                index == 4u) {
@@ -912,7 +930,8 @@ static int device_event(struct dwc3 *d, unsigned event)
             configure_ep(d, EP_DATA_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
             configure_ep(d, EP_DATA_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) return -4;
         if (d->ncm_enabled) {
-            if (configure_ep(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
+            if (configure_ep(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR, 64, 1) ||
+                configure_ep(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1) ||
                 configure_ep(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK, d->packet_size, 1)) {
                 d->ncm_tx_errors++;
                 d->ncm_enabled = 0u;
@@ -992,6 +1011,7 @@ static int handle_event(struct dwc3 *d, uint32_t event)
             d->data_zlp_pending = d->data_in_length != 0 && residual == 0 &&
                                   (d->data_in_length % d->packet_size) == 0;
         } else if (ep == EP_NCM_NOTIFY) {
+            d->ncm_notif_tx++;
             if (d->ncm_notify_stage == 1u) d->ncm_notify_stage = 2u;
             else d->ncm_notify_stage = 0u;
         } else if (ep == EP_NCM_OUT) {
@@ -1166,7 +1186,7 @@ int dwc3_init_flags(void *context, size_t context_bytes,
         int resized = 0;
 
         if (mdbytes < 4u || mdbytes > 64u) mdbytes = 8u;
-        min_intr = ((16u + mdbytes) / mdbytes) + 2u;
+        min_intr = ((64u + mdbytes) / mdbytes) + 2u;
         if (min_intr < 8u) min_intr = 8u;
         min_bulk = ((512u + mdbytes) / mdbytes) + 2u;
 
@@ -1249,7 +1269,7 @@ int dwc3_init_flags(void *context, size_t context_bytes,
         if (configure_ep(d, ep, type, mps, 0)) goto fail;
     }
     if (d->ncm_enabled) {
-        if (configure_ep(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR, 16, 0) ||
+        if (configure_ep(d, EP_NCM_NOTIFY, DWC3_DEPCMD_TYPE_INTR, 64, 0) ||
             configure_ep(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK, 512, 0) ||
             configure_ep(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK, 512, 0)) {
             d->ncm_enabled = 0u;
@@ -1377,6 +1397,13 @@ uint32_t dwc3_ncm_speed_bps(const struct dwc3 *d)
 }
 uint32_t dwc3_ncm_generation(const struct dwc3 *d) { return d ? d->ncm_generation : 0u; }
 uint32_t dwc3_ncm_ntb_in_max(const struct dwc3 *d) { return d ? d->ncm_ntb_in_size : 0u; }
+void dwc3_ncm_refresh_link(struct dwc3 *d)
+{
+    if (!dwc3_ncm_link_up(d)) return;
+    if (!d->active[EP_NCM_NOTIFY] && d->ncm_notify_stage == 0u) {
+        d->ncm_notify_stage = 1u;
+    }
+}
 int dwc3_ncm_rx_ready(const struct dwc3 *d)
 {
     return dwc3_ncm_link_up(d) && d->ncm_rx_pending && d->ncm_rx_len > 0u;
@@ -1440,6 +1467,9 @@ void dwc3_ncm_get_stats(const struct dwc3 *d, struct dwc3_ncm_stats *out)
     out->setup_reqs = d->ncm_setup_reqs;
     out->stalls = d->ncm_stalls;
     out->last_setup_req = d->ncm_last_setup_req;
+    out->notif_stage = d->ncm_notify_stage;
+    out->ep11_active = d->active[EP_NCM_NOTIFY];
+    out->notif_tx = d->ncm_notif_tx;
     out->rx_ntbs = d->ncm_rx_ntbs;
     out->rx_bytes = d->ncm_rx_bytes;
     out->tx_ntbs = d->ncm_tx_ntbs;
