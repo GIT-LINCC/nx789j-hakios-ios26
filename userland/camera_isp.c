@@ -9,6 +9,8 @@
  */
 #include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -231,6 +233,14 @@ static inline void lsc_at(const struct isp *isp, float u, float v, float g[3]);
 void
 isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
 {
+	if (s == NULL) {
+		return;
+	}
+	if (f == NULL || raw == NULL || f->width < 2u || f->height < 2u || f->stride == 0u ||
+	    f->black >= WHITE) {
+		memset(s, 0, sizeof(*s));
+		return;
+	}
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	double sum[3] = { 0, 0, 0 }, logs = 0, log_w = 0;
 	/*
@@ -573,14 +583,34 @@ isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const u
  * the frame's lines at the shortest frame, then gain to 16x, then frames up to max_frame_lines, then
  * gain to the most; beyond that, digital gain (up to 4x).
  */
+uint32_t
+isp_sensor_exposure_delay_frames(uint32_t sensor)
+{
+	/* Stock sensormodule group-launch latency:
+	 *   OV02F10 (0): bank-1 0xfe=0x02 commit -> N+1
+	 *   OV50E40 (1), OV16A1Q UDC (2), OV50D40 UW (3): 0x3208=0xA0 -> N+2 */
+	return (sensor == 0u) ? ISP_SENSOR_EXP_DELAY_OV02F10 : ISP_SENSOR_EXP_DELAY_OV50E40;
+}
+
+uint32_t
+isp_ae_readback_frames_for_sensor(uint32_t sensor)
+{
+	uint32_t delay = isp_sensor_exposure_delay_frames(sensor);
+	return (delay > 1u) ? (ISP_AE_READBACK_FRAMES + (delay - 1u)) : ISP_AE_READBACK_FRAMES;
+}
+
 bool
 isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_stats *s, struct redwood_camera_command *c)
 {
-	if (f->exposure_lines == 0 || f->line_ns == 0 || f->gain == 0 || f->gain_unity == 0 ||
-	    f->gain_max < f->gain_unity || f->frame_lines_min <= f->margin || f->frame_lines_max < f->frame_lines_min) {
+	if (isp == NULL || f == NULL || s == NULL || c == NULL ||
+	    f->exposure_lines == 0 || f->line_ns == 0 || f->gain == 0 || f->gain_unity == 0 ||
+	    f->gain_max < f->gain_unity || f->frame_lines_min <= f->margin || f->frame_lines_max < f->frame_lines_min ||
+	    f->black >= WHITE || !isfinite(s->key) || !isfinite(s->bright)) {
 		return false;
 	}
-	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
+	float cur_dig = (isfinite(isp->digital) && isp->digital > 0.0f) ? isp->digital : 1.0f;
+	float cur_bias = (isfinite(isp->bias) && isp->bias > 0.0f) ? isp->bias : 1.0f;
+	double now = (double)f->exposure_lines * f->gain / f->gain_unity * cur_dig, ratio, want;
 	/*
 	 * Qualcomm Titan 980 Stock-Calibrated Split AEC (t149, blind-verified 8.5/10):
 	 *   - OV50E40 (sensor==1, Spectra Titan 980): Qualcomm EXIF ISO includes ADRC, so stock Android
@@ -592,10 +622,10 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	 */
 	bool is_spectra_wide = (f->sensor == 1u);
 	double white = WHITE - f->black;
-	double target = (is_spectra_wide ? 0.078 : 0.180) * white * isp->bias;
-	double preview_target = (is_spectra_wide ? 0.132 : 0.180) * white * isp->bias;
-	double mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
-	double bright = s->bright * isp->digital;
+	double target = (is_spectra_wide ? 0.078 : 0.180) * white * cur_bias;
+	double preview_target = (is_spectra_wide ? 0.132 : 0.180) * white * cur_bias;
+	double mean = s->key * cur_dig > 0.5 ? s->key * cur_dig : 0.5;
+	double bright = s->bright * cur_dig;
 	double hi_lim = is_spectra_wide ? 0.56 * white : 0.90 * white;
 	uint32_t def_longest = (f->frame_lines_min * 3u) / 2u; /* 20 fps low-light floor (avoids choppy 15fps blur) */
 	if (def_longest > f->frame_lines_max) {
@@ -717,7 +747,7 @@ isp_ae(struct isp *isp, const struct redwood_camera_frame *f, const struct isp_s
 	isp->asked_lines = lines;
 	isp->asked_gain = gain;
 	isp->asked_frame_lines = frame_lines;
-	isp->ae_wait = ISP_AE_READBACK_FRAMES;
+	isp->ae_wait = isp_ae_readback_frames_for_sensor(f->sensor);
 	isp->ae_settle = 1u;
 	memset(c, 0, sizeof(*c));
 	c->command = REDWOOD_CAMERA_EXPOSURE;
@@ -826,11 +856,15 @@ on_reference_line(const struct isp_tuning *t, float rg, float bg, uint32_t *seg_
 float
 isp_cct(const struct isp *isp)
 {
+	if (isp == NULL) {
+		return 0;
+	}
 	const struct isp_tuning *t = isp->tuning;
 	uint32_t ia, ib;
 	float u;
 
-	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
+	if (t == NULL || t->refs < 2 || !isfinite(isp->wb[0]) || !isfinite(isp->wb[2]) ||
+	    isp->wb[0] <= 0 || isp->wb[2] <= 0) {
 		return 0;
 	}
 	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &ia, &ib, &u, NULL);
@@ -840,14 +874,19 @@ isp_cct(const struct isp *isp)
 void
 isp_awb(struct isp *isp, const struct isp_stats *s)
 {
+	if (isp == NULL || s == NULL) {
+		return;
+	}
 	/*
 	 * Prefer the dual-illuminant spatial-grid grey estimate (s->grey) on cold start (frames < 8)
 	 * so frame-0/1 never self-locks onto a wrong initial wb via s->neutral; in steady state,
 	 * blend 70% s->grey + 30% s->neutral in log space so ambient light remains authoritative.
 	 */
 	float r, b;
-	bool have_grey = (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01);
-	bool have_neut = (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01);
+	bool have_grey = (s->cells > 0u && (uint64_t)s->grey_cells * 16ULL >= (uint64_t)s->cells &&
+	    isfinite(s->grey[0]) && isfinite(s->grey[1]) && s->grey[0] > 0.01 && s->grey[1] > 0.01);
+	bool have_neut = (s->cells > 0u && (uint64_t)s->neutral_cells * 32ULL >= (uint64_t)s->cells &&
+	    isfinite(s->neutral[0]) && isfinite(s->neutral[1]) && s->neutral[0] > 0.01 && s->neutral[1] > 0.01);
 
 	if (have_grey && have_neut && isp->awb_frames >= 8u) {
 		float rg = (float)(1.0 / s->grey[0]), bg = (float)(1.0 / s->grey[1]);
@@ -860,7 +899,8 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 	} else if (have_neut) {
 		r = (float)(1.0 / s->neutral[0]);
 		b = (float)(1.0 / s->neutral[1]);
-	} else if (s->mean[0] >= 2 && s->mean[1] >= 2 && s->mean[2] >= 2) {
+	} else if (isfinite(s->mean[0]) && isfinite(s->mean[1]) && isfinite(s->mean[2]) &&
+	    s->mean[0] >= 2 && s->mean[1] >= 2 && s->mean[2] >= 2) {
 		r = (float)(s->mean[1] / s->mean[0]);
 		b = (float)(s->mean[1] / s->mean[2]);
 	} else {
@@ -893,12 +933,15 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
 		r = expf(logf(r) * (1.0f - pull) + logf(r_line) * pull);
 		b = expf(logf(b) * (1.0f - pull) + logf(b_line) * pull);
 	}
-	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
-	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
+	r = (!isfinite(r) || r < 0.5f) ? 0.5f : (r > 4.0f ? 4.0f : r);
+	b = (!isfinite(b) || b < 0.5f) ? 0.5f : (b > 4.0f ? 4.0f : b);
+	float prev_r = (isfinite(isp->wb[0]) && isp->wb[0] >= 0.25f && isp->wb[0] <= 8.0f) ? isp->wb[0] : r;
+	float prev_b = (isfinite(isp->wb[2]) && isp->wb[2] >= 0.25f && isp->wb[2] <= 8.0f) ? isp->wb[2] : b;
 	/* Fast cold-start AWB lock (immediate on frame 0, rapid settle frames 1..4, smooth afterwards) */
 	float alpha = (isp->awb_frames == 0u) ? 1.0f : (isp->awb_frames < 5u ? 0.55f : 0.12f);
-	isp->wb[0] = isp->wb[0] * (1.0f - alpha) + r * alpha;
-	isp->wb[2] = isp->wb[2] * (1.0f - alpha) + b * alpha;
+	isp->wb[0] = prev_r * (1.0f - alpha) + r * alpha;
+	isp->wb[1] = 1.0f;
+	isp->wb[2] = prev_b * (1.0f - alpha) + b * alpha;
 	isp->awb_frames++;
 }
 
@@ -942,6 +985,14 @@ crop(const struct isp *isp, const struct redwood_camera_frame *f, uint32_t width
 void
 isp_set_ccm(struct isp *isp, const float m[9])
 {
+	if (isp == NULL || m == NULL) {
+		return;
+	}
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(m[i]) || fabsf(m[i]) > 16.0f) {
+			return;
+		}
+	}
 	for (int i = 0; i < 9; i++) {
 		isp->ccm[i / 3][i % 3] = m[i];
 	}
@@ -3914,7 +3965,8 @@ tune_set(const uint8_t **p, const uint8_t *end, struct isp_tune_set *set, size_t
 {
 	uint32_t n;
 
-	if (end - *p < 4) {
+	if (p == NULL || *p == NULL || end == NULL || set == NULL || *p > end ||
+	    (size_t)(end - *p) < 4u || floats > (SIZE_MAX / 4u) - 2u) {
 		return false;
 	}
 	memcpy(&n, *p, 4);
@@ -3927,25 +3979,30 @@ tune_set(const uint8_t **p, const uint8_t *end, struct isp_tune_set *set, size_t
 		return false;
 	}
 	set->lights = n;
+	const size_t entry_bytes = (2u + floats) * 4u;
 	for (uint32_t i = 0; i < n; i++) {
-		if (end - *p < 12) {
+		if ((size_t)(end - *p) < 12u) {
 			return false;
 		}
 		memcpy(&set->light[i].lux_from, *p, 4);
 		memcpy(&set->light[i].lux_to, *p + 4, 4);
 		memcpy(&set->light[i].ccts, *p + 8, 4);
 		*p += 12;
-		if (set->light[i].ccts == 0 || set->light[i].ccts > TUNE_CCTS) {
+		if (!isfinite(set->light[i].lux_from) || !isfinite(set->light[i].lux_to) ||
+		    set->light[i].ccts == 0 || set->light[i].ccts > TUNE_CCTS) {
 			return false;
 		}
 		for (uint32_t j = 0; j < set->light[i].ccts; j++) {
-			if ((size_t)(end - *p) < (2 + floats) * 4) {
+			if ((size_t)(end - *p) < entry_bytes) {
 				return false;
 			}
 			memcpy(&set->light[i].cct_from[j], *p, 4);
 			memcpy(&set->light[i].cct_to[j], *p + 4, 4);
+			if (!isfinite(set->light[i].cct_from[j]) || !isfinite(set->light[i].cct_to[j])) {
+				return false;
+			}
 			set->light[i].v[j] = (const float *)(const void *)(*p + 8);     /* (every field is 4 bytes) */
-			*p += (2 + floats) * 4;
+			*p += entry_bytes;
 		}
 	}
 	return true;
@@ -4009,14 +4066,31 @@ isp_load_tuning(struct isp *isp, const char *path)
 static void
 pick(const float *from, const float *to, uint32_t n, float x, uint32_t *a, uint32_t *b, float *t)
 {
-	*a = *b = n - 1;
-	*t = 0;
+	if (n == 0u || from == NULL || to == NULL) {
+		*a = *b = 0u;
+		*t = 0.0f;
+		return;
+	}
+	if (!isfinite(x)) {
+		*a = *b = 0u;
+		*t = 0.0f;
+		return;
+	}
+	*a = *b = n - 1u;
+	*t = 0.0f;
 	for (uint32_t i = 0; i < n; i++) {
 		if (x <= to[i]) {
 			*a = *b = i;
-			if (i > 0 && x < from[i]) {
-				*a = i - 1;
-				*t = (x - to[i - 1]) / (from[i] - to[i - 1]);
+			if (i > 0u && x < from[i]) {
+				float span = from[i] - to[i - 1u];
+				if (isfinite(span) && span > 1e-6f) {
+					*a = i - 1u;
+					float frac = (x - to[i - 1u]) / span;
+					*t = (frac < 0.0f) ? 0.0f : (frac > 1.0f ? 1.0f : frac);
+				} else {
+					*a = i;
+					*t = 0.0f;
+				}
 			}
 			return;
 		}
@@ -4030,20 +4104,26 @@ tune_blend(const struct isp_tune_set *set, float lux_index, float cct, size_t fl
 	float from[TUNE_LIGHTS], to[TUNE_LIGHTS], tl;
 	uint32_t la, lb;
 
+	memset(out, 0, floats * sizeof(float));
+	if (set == NULL || set->lights == 0u || set->lights > TUNE_LIGHTS) {
+		return;
+	}
 	for (uint32_t i = 0; i < set->lights; i++) {
 		from[i] = set->light[i].lux_from;
 		to[i] = set->light[i].lux_to;
 	}
 	pick(from, to, set->lights, lux_index, &la, &lb, &tl);
-	memset(out, 0, floats * sizeof(float));
 	for (int k = 0; k < 2; k++) {
 		uint32_t l = k ? lb : la, ca, cb;
 		float w = k ? tl : 1 - tl, tc;
 
-		if (w == 0) {
+		if (w == 0 || set->light[l].ccts == 0u || set->light[l].ccts > TUNE_CCTS) {
 			continue;
 		}
 		pick(set->light[l].cct_from, set->light[l].cct_to, set->light[l].ccts, cct, &ca, &cb, &tc);
+		if (set->light[l].v[ca] == NULL || set->light[l].v[cb] == NULL) {
+			continue;
+		}
 		for (size_t i = 0; i < floats; i++) {
 			out[i] += w * ((1 - tc) * set->light[l].v[ca][i] + tc * set->light[l].v[cb][i]);
 		}
@@ -4063,16 +4143,20 @@ tune_blend_ccm(const struct isp_tune_set *set, float lux_index, float cct, float
 	float from[TUNE_LIGHTS], to[TUNE_LIGHTS], tl;
 	uint32_t la, lb;
 
+	memset(out, 0, 9u * sizeof(float));
+	if (set == NULL || set->lights == 0u || set->lights > TUNE_LIGHTS) {
+		out[0] = out[4] = out[8] = 1.0f;
+		return;
+	}
 	for (uint32_t i = 0; i < set->lights; i++) {
 		from[i] = set->light[i].lux_from;
 		to[i] = set->light[i].lux_to;
 	}
 	pick(from, to, set->lights, lux_index, &la, &lb, &tl);
-	memset(out, 0, 9u * sizeof(float));
 	for (int k = 0; k < 2; k++) {
 		uint32_t l = k ? lb : la;
 		float w = k ? tl : 1 - tl;
-		if (w == 0) {
+		if (w == 0 || set->light[l].ccts == 0u || set->light[l].ccts > TUNE_CCTS) {
 			continue;
 		}
 		uint32_t keep[TUNE_CCTS];
@@ -4080,6 +4164,9 @@ tune_blend_ccm(const struct isp_tune_set *set, float lux_index, float cct, float
 		uint32_t nkeep = 0;
 		for (uint32_t ci = 0; ci < set->light[l].ccts && ci < TUNE_CCTS; ci++) {
 			const float *m = set->light[l].v[ci];
+			if (m == NULL) {
+				continue;
+			}
 			if (m[2] > 0.20f && m[7] < -1.20f) {
 				continue;
 			}
@@ -4097,6 +4184,9 @@ tune_blend_ccm(const struct isp_tune_set *set, float lux_index, float cct, float
 		} else {
 			pick(set->light[l].cct_from, set->light[l].cct_to, set->light[l].ccts, cct, &ca, &cb, &tc);
 		}
+		if (set->light[l].v[ca] == NULL || set->light[l].v[cb] == NULL) {
+			continue;
+		}
 		for (size_t i = 0; i < 9u; i++) {
 			out[i] += w * ((1 - tc) * set->light[l].v[ca][i] + tc * set->light[l].v[cb][i]);
 		}
@@ -4106,16 +4196,24 @@ tune_blend_ccm(const struct isp_tune_set *set, float lux_index, float cct, float
 void
 isp_tune(struct isp *isp, float lux_index, float cct)
 {
+	if (isp == NULL || isp->tuning == NULL) {
+		return;
+	}
 	const struct isp_tuning *t = isp->tuning;
 	float m[9], g[4 * LSC_H * LSC_W];
 	const int grid = LSC_H * LSC_W;
 
-	if (t == NULL) {
-		return;
+	if (!isfinite(lux_index)) {
+		lux_index = 250.0f;
 	}
-	tune_blend_ccm(&t->ccm, lux_index, cct, m);
-	isp_set_ccm(isp, m);
-	if (t->lsc.lights == 0) {
+	if (!isfinite(cct) || cct <= 0.0f) {
+		cct = 5000.0f;
+	}
+	if (t->ccm.lights > 0u && t->ccm.lights <= TUNE_LIGHTS) {
+		tune_blend_ccm(&t->ccm, lux_index, cct, m);
+		isp_set_ccm(isp, m);
+	}
+	if (t->lsc.lights == 0u || t->lsc.lights > TUNE_LIGHTS) {
 		isp->lsc.on = false;
 		return;
 	}
@@ -4123,10 +4221,13 @@ isp_tune(struct isp *isp, float lux_index, float cct)
 	for (int gy = 0; gy < LSC_H; gy++) {
 		for (int gx = 0; gx < LSC_W; gx++) {
 			int at = gy * LSC_W + gx;
+			float gr = g[at];
+			float gg = (g[grid + at] + g[2 * grid + at]) * 0.5f;
+			float gb = g[3 * grid + at];
 
-			isp->lsc.gain[0][gy][gx] = g[at];
-			isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;
-			isp->lsc.gain[2][gy][gx] = g[3 * grid + at];
+			isp->lsc.gain[0][gy][gx] = (isfinite(gr) && gr > 0.0f && gr <= 16.0f) ? gr : 1.0f;
+			isp->lsc.gain[1][gy][gx] = (isfinite(gg) && gg > 0.0f && gg <= 16.0f) ? gg : 1.0f;
+			isp->lsc.gain[2][gy][gx] = (isfinite(gb) && gb > 0.0f && gb <= 16.0f) ? gb : 1.0f;
 		}
 	}
 	isp->lsc.on = true;
@@ -5975,6 +6076,7 @@ isp_udc_global_contrast_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
     const int32_t roi[4], float clahe_strength, float roi_strength, float *gain_out)
 {
 	if (raw16 == NULL || width < 16u || height < 16u ||
+	    width > 16384u || height > 16384u ||
 	    (width & 1u) != 0u || (height & 1u) != 0u || white_level <= black_level + 16u) {
 		return false;
 	}
@@ -6588,7 +6690,10 @@ isp_udc_global_contrast_raw10(uint8_t *raw10, uint32_t width, uint32_t height,
     const float wb[3], const int32_t roi[4], float clahe_strength, float roi_strength)
 {
 	if (raw10 == NULL || width < 16u || height < 16u ||
-	    (width & 3u) != 0u || (height & 1u) != 0u || stride < (width * 5u) / 4u) {
+	    width > ISP_UDC_STOCK_MAX_DIM || height > ISP_UDC_STOCK_MAX_DIM ||
+	    (width & 3u) != 0u || (height & 1u) != 0u ||
+	    (uint64_t)stride < ((uint64_t)width * 5ULL) / 4ULL ||
+	    (uint64_t)width * (uint64_t)height > (32ULL * 1024ULL * 1024ULL)) {
 		return false;
 	}
 	uint16_t *u16 = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
@@ -7094,6 +7199,7 @@ udc_ov16a1q_vst_params(float iso, float *out_kr, float *out_q)
 	*out_q = s / ((*out_kr) * (*out_kr));
 }
 
+#if !CAM_ISP_NEON
 static inline float
 udc_ft_fwd(float x, float kr, float q)
 {
@@ -7113,6 +7219,7 @@ udc_ft_inv(float z, float kr, float q)
 	float x = kr * (0.25f * d * d - q);
 	return (x > 0.0f) ? x : 0.0f;
 }
+#endif
 
 bool
 isp_udc_stageb_run_tiled_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
@@ -7124,6 +7231,7 @@ isp_udc_stageb_run_tiled_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
 		memset(stats_out, 0, sizeof(*stats_out));
 	}
 	if (raw16 == NULL || tile_fn == NULL || width < 8u || height < 8u ||
+	    width > ISP_UDC_STOCK_MAX_DIM || height > ISP_UDC_STOCK_MAX_DIM ||
 	    (width & 1u) != 0u || (height & 1u) != 0u || white_level <= black_level + 8u ||
 	    tile_quads < 8u || tile_quads > 1024u) {
 		return false;
@@ -7131,6 +7239,10 @@ isp_udc_stageb_run_tiled_raw16(uint16_t *raw16, uint32_t width, uint32_t height,
 
 	const uint32_t qw = width >> 1;
 	const uint32_t qh = height >> 1;
+	if ((uint64_t)qw * (uint64_t)qh > (6ULL * 1024ULL * 1024ULL)) {
+		/* Jetsam safety cap: 9 floats/quad (~216 MiB at 6M quads) stays well below 368 MiB */
+		return false;
+	}
 	struct isp_udc_tile_grid grid;
 	if (!isp_udc_plan_tile_grid(qw, qh, tile_quads, tile_quads, min_overlap, &grid)) {
 		return false;
@@ -7320,7 +7432,10 @@ isp_udc_stageb_run_tiled_raw10(uint8_t *raw10, uint32_t width, uint32_t height,
     isp_udc_raw4_tile_fn tile_fn, void *tile_ctx, struct isp_udc_tile_stats *stats_out)
 {
 	if (raw10 == NULL || tile_fn == NULL || width < 8u || height < 8u ||
-	    (width & 3u) != 0u || (height & 1u) != 0u || stride < (width * 5u) / 4u) {
+	    width > ISP_UDC_STOCK_MAX_DIM || height > ISP_UDC_STOCK_MAX_DIM ||
+	    (width & 3u) != 0u || (height & 1u) != 0u ||
+	    (uint64_t)stride < ((uint64_t)width * 5ULL) / 4ULL ||
+	    (uint64_t)(width >> 1) * (uint64_t)(height >> 1) > (6ULL * 1024ULL * 1024ULL)) {
 		return false;
 	}
 	uint16_t *u16 = (uint16_t *)malloc((size_t)width * height * sizeof(uint16_t));
@@ -7351,6 +7466,7 @@ isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t
 		memset(stats_out, 0, sizeof(*stats_out));
 	}
 	if (y == NULL || uv == NULL || tile_fn == NULL || width < 8u || height < 8u ||
+	    width > ISP_UDC_STOCK_MAX_DIM || height > ISP_UDC_STOCK_MAX_DIM ||
 	    (width & 1u) != 0u || (height & 1u) != 0u || y_stride < width || uv_stride < width ||
 	    tile_quads < 8u || tile_quads > 1024u) {
 		return false;
@@ -7358,6 +7474,10 @@ isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t
 
 	const uint32_t qw = width >> 1;
 	const uint32_t qh = height >> 1;
+	if ((uint64_t)qw * (uint64_t)qh > (2ULL * 1024ULL * 1024ULL)) {
+		/* Jetsam safety cap: 25 floats/quad (~200 MiB at 2M quads = 8MP) stays below 368 MiB */
+		return false;
+	}
 	struct isp_udc_tile_grid grid;
 	if (!isp_udc_plan_tile_grid(qw, qh, tile_quads, tile_quads, min_overlap, &grid)) {
 		return false;
@@ -8699,4 +8819,446 @@ isp_av_sync_step(struct isp_av_sync *av, uint64_t raw_ns, uint64_t seq, uint64_t
 	av->last_raw_ns = raw_ns;
 	av->last_seq = seq;
 	return pts;
+}
+
+/* ---- Wave 13: Explicit Stock libdehaze_nvx.so UDC ABI Bridge & Zero-Silent-Fallback Telemetry ---- */
+
+static _Atomic uint32_t g_udc_bridge_ops_lock = 0u;
+static bool g_udc_bridge_has_default_ops = false;
+static struct isp_udc_stock_bridge_ops g_udc_bridge_default_ops;
+
+static _Atomic uint64_t g_udc_stat_calls_total = 0u;
+static _Atomic uint64_t g_udc_stat_stock_so_ok = 0u;
+static _Atomic uint64_t g_udc_stat_stock_so_fail = 0u;
+static _Atomic uint64_t g_udc_stat_c_fallback = 0u;
+static _Atomic uint64_t g_udc_stat_fail_closed = 0u;
+static _Atomic uint64_t g_udc_stat_repacked = 0u;
+static _Atomic uint64_t g_udc_stat_roi = 0u;
+static _Atomic int32_t  g_udc_stat_last_rc = 0;
+static _Atomic uint32_t g_udc_stat_last_flags = 0u;
+
+static inline void
+udc_bridge_ops_lock(void)
+{
+	while (atomic_exchange_explicit(&g_udc_bridge_ops_lock, 1u, memory_order_acquire) != 0u) {
+		/* Brief bounded spin while snapshotting ~64-byte ops table */
+	}
+}
+
+static inline void
+udc_bridge_ops_unlock(void)
+{
+	atomic_store_explicit(&g_udc_bridge_ops_lock, 0u, memory_order_release);
+}
+
+void
+isp_udc_stock_preset_params(uint32_t preset, float *sat_max, float *roi_reserve, float *manual_add)
+{
+	if (preset == ISP_UDC_STOCK_PRESET_FAST) {
+		if (sat_max != NULL) *sat_max = 1.00f;
+		if (roi_reserve != NULL) *roi_reserve = 1.00f;
+		if (manual_add != NULL) *manual_add = 0.00f;
+	} else {
+		if (sat_max != NULL) *sat_max = 1.00f;
+		if (roi_reserve != NULL) *roi_reserve = 0.85f;
+		if (manual_add != NULL) *manual_add = 0.00f;
+	}
+}
+
+void
+isp_udc_stock_normalize_roi(const int32_t *roi_in, bool has_roi, uint32_t width, uint32_t height,
+    int32_t roi_out[4], bool *valid_roi_out)
+{
+	if (valid_roi_out != NULL) {
+		*valid_roi_out = false;
+	}
+	if (roi_out == NULL) {
+		return;
+	}
+	if (!has_roi || roi_in == NULL || width == 0u || height == 0u ||
+	    (roi_in[0] == -1 && roi_in[1] == -1 && roi_in[2] == -1 && roi_in[3] == -1)) {
+		roi_out[0] = -1;
+		roi_out[1] = -1;
+		roi_out[2] = -1;
+		roi_out[3] = -1;
+		return;
+	}
+	int32_t max_w = (width > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)width;
+	int32_t max_h = (height > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)height;
+	int32_t l = roi_in[0];
+	int32_t t = roi_in[1];
+	int32_t r = roi_in[2];
+	int32_t b = roi_in[3];
+	if (l < 0) l = 0;
+	if (t < 0) t = 0;
+	if (r > max_w) r = max_w;
+	if (b > max_h) b = max_h;
+	if (r <= l || b <= t) {
+		roi_out[0] = -1;
+		roi_out[1] = -1;
+		roi_out[2] = -1;
+		roi_out[3] = -1;
+		return;
+	}
+	roi_out[0] = l;
+	roi_out[1] = t;
+	roi_out[2] = r;
+	roi_out[3] = b;
+	if (valid_roi_out != NULL) {
+		*valid_roi_out = true;
+	}
+}
+
+bool
+isp_udc_stock_bridge_set_default_ops(const struct isp_udc_stock_bridge_ops *ops)
+{
+	if (ops != NULL && ops->abi_version != ISP_UDC_STOCK_BRIDGE_ABI_V1) {
+		return false;
+	}
+	udc_bridge_ops_lock();
+	if (ops == NULL) {
+		memset(&g_udc_bridge_default_ops, 0, sizeof(g_udc_bridge_default_ops));
+		g_udc_bridge_has_default_ops = false;
+	} else {
+		g_udc_bridge_default_ops = *ops;
+		g_udc_bridge_has_default_ops = true;
+	}
+	udc_bridge_ops_unlock();
+	return true;
+}
+
+void
+isp_udc_stock_bridge_get_stats(struct isp_udc_stock_bridge_stats *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->calls_total       = atomic_load_explicit(&g_udc_stat_calls_total, memory_order_relaxed);
+	out->stock_so_ok       = atomic_load_explicit(&g_udc_stat_stock_so_ok, memory_order_relaxed);
+	out->stock_so_fail     = atomic_load_explicit(&g_udc_stat_stock_so_fail, memory_order_relaxed);
+	out->c_fallback_count  = atomic_load_explicit(&g_udc_stat_c_fallback, memory_order_relaxed);
+	out->fail_closed_count = atomic_load_explicit(&g_udc_stat_fail_closed, memory_order_relaxed);
+	out->repacked_frames   = atomic_load_explicit(&g_udc_stat_repacked, memory_order_relaxed);
+	out->roi_frames        = atomic_load_explicit(&g_udc_stat_roi, memory_order_relaxed);
+	out->last_stock_rc     = atomic_load_explicit(&g_udc_stat_last_rc, memory_order_relaxed);
+	out->last_flags        = atomic_load_explicit(&g_udc_stat_last_flags, memory_order_relaxed);
+}
+
+void
+isp_udc_stock_bridge_reset_stats(void)
+{
+	atomic_store_explicit(&g_udc_stat_calls_total, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_stock_so_ok, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_stock_so_fail, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_c_fallback, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_fail_closed, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_repacked, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_roi, 0u, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_last_rc, 0, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_last_flags, 0u, memory_order_relaxed);
+}
+
+static void
+udc_bridge_emit_diag(const struct isp_udc_stock_bridge_ops *ops,
+    struct isp_udc_stock_bridge_result *res, uint32_t width, uint32_t height,
+    const char *mode_tag)
+{
+	char line[224];
+	snprintf(line, sizeof(line),
+	    "redwood: udc_stock_bridge[%s]: %ux%u exp_delay=N+%u rc=%d flags=0x%x reason=%s",
+	    mode_tag, width, height, res->exp_delay_frames,
+	    res->stock_so_rc, res->flags, res->reason);
+	if (ops != NULL && ops->log_fn != NULL) {
+		ops->log_fn(ops->log_ctx, line);
+	} else {
+		fprintf(stderr, "%s\n", line);
+	}
+	res->diag_logged = true;
+}
+
+static void
+udc_bridge_clamp_video_range_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height)
+{
+	const uint32_t uv_h = height >> 1;
+	for (uint32_t r = 0u; r < height; r++) {
+		uint8_t *yr = y + (size_t)r * y_stride;
+		for (uint32_t c = 0u; c < width; c++) {
+			uint8_t v = yr[c];
+			if (v < 16u) yr[c] = 16u;
+			else if (v > 235u) yr[c] = 235u;
+		}
+	}
+	for (uint32_t r = 0u; r < uv_h; r++) {
+		uint8_t *cr = uv + (size_t)r * uv_stride;
+		for (uint32_t c = 0u; c < width; c++) {
+			uint8_t v = cr[c];
+			if (v < 16u) cr[c] = 16u;
+			else if (v > 240u) cr[c] = 240u;
+		}
+	}
+}
+
+static void
+udc_bridge_record_stats(const struct isp_udc_stock_bridge_result *res)
+{
+	atomic_fetch_add_explicit(&g_udc_stat_calls_total, 1u, memory_order_relaxed);
+	if ((res->flags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) != 0u) {
+		atomic_fetch_add_explicit(&g_udc_stat_stock_so_ok, 1u, memory_order_relaxed);
+	} else {
+		atomic_fetch_add_explicit(&g_udc_stat_stock_so_fail, 1u, memory_order_relaxed);
+	}
+	if ((res->flags & ISP_UDC_BRIDGE_F_FALLBACK_C) != 0u) {
+		atomic_fetch_add_explicit(&g_udc_stat_c_fallback, 1u, memory_order_relaxed);
+	}
+	if ((res->flags & ISP_UDC_BRIDGE_F_FAIL_CLOSED) != 0u) {
+		atomic_fetch_add_explicit(&g_udc_stat_fail_closed, 1u, memory_order_relaxed);
+	}
+	if ((res->flags & ISP_UDC_BRIDGE_F_REPACKED) != 0u) {
+		atomic_fetch_add_explicit(&g_udc_stat_repacked, 1u, memory_order_relaxed);
+	}
+	if ((res->flags & ISP_UDC_BRIDGE_F_USED_ROI) != 0u) {
+		atomic_fetch_add_explicit(&g_udc_stat_roi, 1u, memory_order_relaxed);
+	}
+	atomic_store_explicit(&g_udc_stat_last_rc, res->stock_so_rc, memory_order_relaxed);
+	atomic_store_explicit(&g_udc_stat_last_flags, res->flags, memory_order_relaxed);
+}
+
+bool
+isp_udc_stock_dehaze_nv12(const struct isp_udc_stock_bridge_ops *ops,
+    const struct isp_udc_stock_bridge_cfg *cfg, const struct isp *isp,
+    const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    struct isp_udc_stock_bridge_result *res_out)
+{
+	struct isp_udc_stock_bridge_result res;
+	memset(&res, 0, sizeof(res));
+	res.effective_roi[0] = -1;
+	res.effective_roi[1] = -1;
+	res.effective_roi[2] = -1;
+	res.effective_roi[3] = -1;
+
+	/* Default sensor is OV16A1Q Front UDC (sensor=2, Stock sensormodule delay = N+2). */
+	uint32_t eff_sensor = 2u;
+	if (f != NULL) {
+		eff_sensor = f->sensor;
+	} else if (cfg != NULL && cfg->has_sensor) {
+		eff_sensor = cfg->sensor;
+	}
+	res.exp_delay_frames = isp_sensor_exposure_delay_frames(eff_sensor);
+
+	struct isp_udc_stock_bridge_ops local_ops;
+	const struct isp_udc_stock_bridge_ops *eff_ops = ops;
+	if (eff_ops == NULL) {
+		udc_bridge_ops_lock();
+		bool have = g_udc_bridge_has_default_ops;
+		if (have) {
+			local_ops = g_udc_bridge_default_ops;
+		}
+		udc_bridge_ops_unlock();
+		if (have) {
+			eff_ops = &local_ops;
+		}
+	}
+
+	uint32_t eff_preset = (cfg != NULL && cfg->preset == ISP_UDC_STOCK_PRESET_FAST)
+	    ? ISP_UDC_STOCK_PRESET_FAST : ISP_UDC_STOCK_PRESET_FULL;
+	float eff_sat = 1.00f, eff_roi_res = 0.85f, eff_manual = 0.00f;
+	isp_udc_stock_preset_params(eff_preset, &eff_sat, &eff_roi_res, &eff_manual);
+	bool use_custom = (cfg != NULL && cfg->use_custom);
+	if (use_custom) {
+		eff_sat     = udc_clampf(isfinite(cfg->sat_max) ? cfg->sat_max : eff_sat, 0.0f, 2.0f);
+		eff_roi_res = udc_clampf(isfinite(cfg->roi_reserve) ? cfg->roi_reserve : eff_roi_res, 0.0f, 1.0f);
+		eff_manual  = udc_clampf(isfinite(cfg->manual_add) ? cfg->manual_add : eff_manual, -1.0f, 1.0f);
+	}
+	res.eff_sat_max = eff_sat;
+	res.eff_roi_reserve = eff_roi_res;
+	res.eff_manual_add = eff_manual;
+
+	const bool video_range = (cfg != NULL && cfg->video_range);
+	const bool allow_fallback = (cfg != NULL && cfg->allow_c_fallback);
+
+	/* 1. Validate frame pointers, even dimensions, strides & Jetsam repack cap. */
+	if (y == NULL || uv == NULL || width < 16u || height < 16u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u || y_stride < width || uv_stride < width) {
+		res.stock_so_rc = ISP_UDC_STOCK_ERR_INVALID;
+		res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+		snprintf(res.reason, sizeof(res.reason), "invalid NV12 args (%ux%u stride=%zu/%zu)",
+		    width, height, y_stride, uv_stride);
+		udc_bridge_emit_diag(eff_ops, &res, width, height, "invalid");
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return false;
+	}
+	if (width > ISP_UDC_STOCK_MAX_DIM || height > ISP_UDC_STOCK_MAX_DIM) {
+		res.stock_so_rc = ISP_UDC_STOCK_ERR_JETSAM_CAP;
+		res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+		snprintf(res.reason, sizeof(res.reason), "dims %ux%u exceed Jetsam max %u",
+		    width, height, ISP_UDC_STOCK_MAX_DIM);
+		udc_bridge_emit_diag(eff_ops, &res, width, height, "jetsam_cap");
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return false;
+	}
+	const uint64_t y_bytes64 = (uint64_t)width * (uint64_t)height;
+	const uint64_t uv_bytes64 = (uint64_t)width * (uint64_t)(height >> 1);
+	const uint64_t total_tight64 = y_bytes64 + uv_bytes64;
+	if (total_tight64 > (uint64_t)ISP_UDC_STOCK_MAX_REPACK_BYTES) {
+		res.stock_so_rc = ISP_UDC_STOCK_ERR_JETSAM_CAP;
+		res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+		snprintf(res.reason, sizeof(res.reason), "tight NV12 %llu B exceeds %u B cap",
+		    (unsigned long long)total_tight64, ISP_UDC_STOCK_MAX_REPACK_BYTES);
+		udc_bridge_emit_diag(eff_ops, &res, width, height, "jetsam_cap");
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return false;
+	}
+
+	bool valid_roi = false;
+	isp_udc_stock_normalize_roi(cfg != NULL ? cfg->roi : NULL, cfg != NULL && cfg->has_roi,
+	    width, height, res.effective_roi, &valid_roi);
+	if (valid_roi) {
+		res.flags |= ISP_UDC_BRIDGE_F_USED_ROI;
+	}
+
+	/* 2. Execute genuine Stock libdehaze_nvx.so backend (RPC -> direct plane -> direct contig). */
+	int32_t rc = ISP_UDC_STOCK_ERR_NO_BACKEND;
+	if (eff_ops == NULL) {
+		snprintf(res.reason, sizeof(res.reason), "no Stock libdehaze_nvx.so ops registered");
+	} else if (eff_ops->abi_version != ISP_UDC_STOCK_BRIDGE_ABI_V1) {
+		rc = ISP_UDC_STOCK_ERR_ABI_VERSION;
+		snprintf(res.reason, sizeof(res.reason), "bridge ABI mismatch (got=%u expect=%u)",
+		    eff_ops->abi_version, ISP_UDC_STOCK_BRIDGE_ABI_V1);
+	} else if (eff_ops->rpc_dehaze_nv12 != NULL) {
+		uint32_t bflags = 0u;
+		int32_t rpc_rc = eff_ops->rpc_dehaze_nv12(eff_ops->backend_ctx,
+		    y, y_stride, uv, uv_stride, width, height, eff_preset, use_custom,
+		    eff_sat, eff_roi_res, eff_manual, res.effective_roi, &bflags);
+		if (rpc_rc != 0) {
+			rc = (rpc_rc < 0) ? rpc_rc : ISP_UDC_STOCK_ERR_RUNTIME;
+			snprintf(res.reason, sizeof(res.reason), "cam3ad Stock RPC failed (rc=%d)", rpc_rc);
+		} else if ((bflags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0u) {
+			rc = ISP_UDC_STOCK_ERR_ABI_FLAG;
+			snprintf(res.reason, sizeof(res.reason),
+			    "RPC returned ok without USED_STOCK_SO(0x08) (flags=0x%x)", bflags);
+		} else {
+			rc = ISP_UDC_STOCK_OK;
+			res.flags |= ISP_UDC_BRIDGE_F_USED_STOCK_SO | ISP_UDC_BRIDGE_F_RPC_BACKEND;
+			if ((bflags & ISP_UDC_BRIDGE_F_REPACKED) != 0u) {
+				res.flags |= ISP_UDC_BRIDGE_F_REPACKED;
+			}
+			snprintf(res.reason, sizeof(res.reason), "ok: cam3ad Stock libdehaze_nvx.so");
+		}
+	} else if (eff_ops->nvx_plane_with_roi != NULL) {
+		if (y_stride == (size_t)width && uv_stride == (size_t)width) {
+			eff_ops->nvx_plane_with_roi(y, uv, (int32_t)width, (int32_t)height,
+			    res.effective_roi, y, uv, eff_sat, eff_roi_res, eff_manual);
+			rc = ISP_UDC_STOCK_OK;
+			res.flags |= ISP_UDC_BRIDGE_F_USED_STOCK_SO | ISP_UDC_BRIDGE_F_DIRECT_PLANE_ABI;
+			snprintf(res.reason, sizeof(res.reason), "ok: direct dehaze_for_nvx_plane_with_roi");
+		} else {
+			uint8_t *tight = (uint8_t *)malloc((size_t)total_tight64);
+			if (tight == NULL) {
+				rc = ISP_UDC_STOCK_ERR_OOM;
+				snprintf(res.reason, sizeof(res.reason), "OOM allocating %llu B tight plane repack",
+				    (unsigned long long)total_tight64);
+			} else {
+				uint8_t *ty = tight;
+				uint8_t *tuv = tight + (size_t)y_bytes64;
+				const uint32_t uv_h = height >> 1;
+				for (uint32_t r = 0u; r < height; r++) {
+					memcpy(ty + (size_t)r * width, y + (size_t)r * y_stride, width);
+				}
+				for (uint32_t r = 0u; r < uv_h; r++) {
+					memcpy(tuv + (size_t)r * width, uv + (size_t)r * uv_stride, width);
+				}
+				eff_ops->nvx_plane_with_roi(ty, tuv, (int32_t)width, (int32_t)height,
+				    res.effective_roi, ty, tuv, eff_sat, eff_roi_res, eff_manual);
+				for (uint32_t r = 0u; r < height; r++) {
+					memcpy(y + (size_t)r * y_stride, ty + (size_t)r * width, width);
+				}
+				for (uint32_t r = 0u; r < uv_h; r++) {
+					memcpy(uv + (size_t)r * uv_stride, tuv + (size_t)r * width, width);
+				}
+				free(tight);
+				rc = ISP_UDC_STOCK_OK;
+				res.flags |= ISP_UDC_BRIDGE_F_USED_STOCK_SO |
+				    ISP_UDC_BRIDGE_F_DIRECT_PLANE_ABI | ISP_UDC_BRIDGE_F_REPACKED;
+				snprintf(res.reason, sizeof(res.reason),
+				    "ok: direct dehaze_for_nvx_plane_with_roi (repacked)");
+			}
+		}
+	} else if (eff_ops->nvx_with_roi != NULL) {
+		if (y_stride == (size_t)width && uv_stride == (size_t)width &&
+		    uv == (y + (size_t)y_bytes64)) {
+			eff_ops->nvx_with_roi(y, (int32_t)width, (int32_t)height,
+			    res.effective_roi, y, eff_sat, eff_roi_res, eff_manual);
+			rc = ISP_UDC_STOCK_OK;
+			res.flags |= ISP_UDC_BRIDGE_F_USED_STOCK_SO | ISP_UDC_BRIDGE_F_DIRECT_CONTIG_ABI;
+			snprintf(res.reason, sizeof(res.reason), "ok: direct dehaze_for_nvx_with_roi");
+		} else {
+			uint8_t *tight = (uint8_t *)malloc((size_t)total_tight64);
+			if (tight == NULL) {
+				rc = ISP_UDC_STOCK_ERR_OOM;
+				snprintf(res.reason, sizeof(res.reason), "OOM allocating %llu B contiguous repack",
+				    (unsigned long long)total_tight64);
+			} else {
+				uint8_t *ty = tight;
+				uint8_t *tuv = tight + (size_t)y_bytes64;
+				const uint32_t uv_h = height >> 1;
+				for (uint32_t r = 0u; r < height; r++) {
+					memcpy(ty + (size_t)r * width, y + (size_t)r * y_stride, width);
+				}
+				for (uint32_t r = 0u; r < uv_h; r++) {
+					memcpy(tuv + (size_t)r * width, uv + (size_t)r * uv_stride, width);
+				}
+				eff_ops->nvx_with_roi(tight, (int32_t)width, (int32_t)height,
+				    res.effective_roi, tight, eff_sat, eff_roi_res, eff_manual);
+				for (uint32_t r = 0u; r < height; r++) {
+					memcpy(y + (size_t)r * y_stride, ty + (size_t)r * width, width);
+				}
+				for (uint32_t r = 0u; r < uv_h; r++) {
+					memcpy(uv + (size_t)r * uv_stride, tuv + (size_t)r * width, width);
+				}
+				free(tight);
+				rc = ISP_UDC_STOCK_OK;
+				res.flags |= ISP_UDC_BRIDGE_F_USED_STOCK_SO |
+				    ISP_UDC_BRIDGE_F_DIRECT_CONTIG_ABI | ISP_UDC_BRIDGE_F_REPACKED;
+				snprintf(res.reason, sizeof(res.reason),
+				    "ok: direct dehaze_for_nvx_with_roi (repacked)");
+			}
+		}
+	} else {
+		snprintf(res.reason, sizeof(res.reason), "Stock ops struct has all entry points NULL");
+	}
+
+	res.stock_so_rc = rc;
+	if (rc == ISP_UDC_STOCK_OK) {
+		if (video_range) {
+			udc_bridge_clamp_video_range_nv12(y, y_stride, uv, uv_stride, width, height);
+			res.flags |= ISP_UDC_BRIDGE_F_VIDEO_RANGE;
+		}
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return true;
+	}
+
+	/* 3. Stock execution failed: NEVER silently downgrade! Always emit diagnostic telemetry. */
+	if (allow_fallback) {
+		res.flags |= ISP_UDC_BRIDGE_F_FALLBACK_C;
+		if (video_range) {
+			res.flags |= ISP_UDC_BRIDGE_F_VIDEO_RANGE;
+		}
+		udc_bridge_emit_diag(eff_ops, &res, width, height, "explicit_c_fallback");
+		isp_apply_udc_dehaze_nv12(isp, f, y, y_stride, uv, uv_stride, width, height, video_range);
+		udc_bridge_record_stats(&res);
+		if (res_out != NULL) *res_out = res;
+		return true;
+	}
+
+	res.flags |= ISP_UDC_BRIDGE_F_FAIL_CLOSED;
+	udc_bridge_emit_diag(eff_ops, &res, width, height, "fail_closed");
+	udc_bridge_record_stats(&res);
+	if (res_out != NULL) *res_out = res;
+	return false;
 }

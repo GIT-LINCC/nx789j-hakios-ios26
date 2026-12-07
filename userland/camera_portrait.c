@@ -161,7 +161,7 @@ portrait_now_us(void)
 static inline float
 clampf_p(float v, float lo, float hi)
 {
-	if (v < lo) return lo;
+	if (!(v >= lo)) return lo;
 	if (v > hi) return hi;
 	return v;
 }
@@ -728,6 +728,9 @@ vision_segment_person_nv12(const uint8_t *y, size_t y_stride, const uint8_t *uv,
 				memcpy(g_vision.prev_mask, mask, msz);
 				g_vision.prev_w = mw;
 				g_vision.prev_h = mh;
+			} else {
+				g_vision.prev_w = 0u;
+				g_vision.prev_h = 0u;
 			}
 		}
 		g_vision.prev_frame_w = width;
@@ -828,8 +831,10 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
     float *fg_ratio_out, float *sep_score_out)
 {
 	if (y == NULL || uv == NULL || out_mask == NULL ||
-	    width < 32u || height < 32u || y_stride < width || uv_stride < width ||
-	    mask_w < 16u || mask_h < 16u) {
+	    width < 32u || height < 32u || width > CAM_PORTRAIT_MAX_DIM || height > CAM_PORTRAIT_MAX_DIM ||
+	    (width & 1u) != 0u || (height & 1u) != 0u || y_stride < width || uv_stride < width ||
+	    mask_w < 16u || mask_h < 16u ||
+	    mask_w > CAM_PORTRAIT_MAX_GEODESIC_DIM || mask_h > CAM_PORTRAIT_MAX_GEODESIC_DIM) {
 		return false;
 	}
 	if (!isfinite(focus_cx) || focus_cx < 0.05f || focus_cx > 0.95f) focus_cx = 0.5f;
@@ -1274,6 +1279,11 @@ camera_portrait_segment_geodesic_nv12(const uint8_t *y, size_t y_stride,
 static void
 box_filter_f32(const float *src, float *dst, float *tmp, uint32_t w, uint32_t h, uint32_t r)
 {
+	if (src == NULL || dst == NULL || tmp == NULL ||
+	    w == 0u || h == 0u || w > CAM_PORTRAIT_MAX_GUIDE_DIM || h > CAM_PORTRAIT_MAX_GUIDE_DIM) {
+		return;
+	}
+	if (r > 64u) r = 64u;
 	const int ir = (int)r;
 	const int iw = (int)w;
 	const int ih = (int)h;
@@ -1417,7 +1427,8 @@ camera_portrait_refine_guided_matte(const uint8_t *guide_y, uint32_t gw, uint32_
     float *out_a, float *out_b, uint32_t radius, float eps)
 {
 	if (guide_y == NULL || coarse_mask == NULL || out_a == NULL || out_b == NULL ||
-	    gw < 4u || gh < 4u || mw < 2u || mh < 2u) {
+	    gw < 4u || gh < 4u || gw > CAM_PORTRAIT_MAX_GUIDE_DIM || gh > CAM_PORTRAIT_MAX_GUIDE_DIM ||
+	    mw < 2u || mh < 2u || mw > CAM_PORTRAIT_MAX_MASK_DIM || mh > CAM_PORTRAIT_MAX_MASK_DIM) {
 		return;
 	}
 	if (radius < 1u) radius = 1u;
@@ -1635,7 +1646,8 @@ camera_portrait_refine_guided_matte_ycbcr(const uint8_t *guide_y, const uint8_t 
 {
 	if (guide_y == NULL || coarse_mask == NULL ||
 	    out_ay == NULL || out_au == NULL || out_av == NULL || out_b == NULL ||
-	    gw < 4u || gh < 4u || mw < 2u || mh < 2u) {
+	    gw < 4u || gh < 4u || gw > CAM_PORTRAIT_MAX_GUIDE_DIM || gh > CAM_PORTRAIT_MAX_GUIDE_DIM ||
+	    mw < 2u || mh < 2u || mw > CAM_PORTRAIT_MAX_MASK_DIM || mh > CAM_PORTRAIT_MAX_MASK_DIM) {
 		return;
 	}
 	if (guide_u == NULL || guide_v == NULL) {
@@ -1739,6 +1751,13 @@ struct disk_tap {
 static uint32_t
 build_circular_disk(struct disk_tap *taps, uint32_t max_taps, float radius)
 {
+	if (taps == NULL || max_taps == 0u) {
+		return 0u;
+	}
+	if (max_taps > CAM_PORTRAIT_MAX_DISK_TAPS) {
+		max_taps = CAM_PORTRAIT_MAX_DISK_TAPS;
+	}
+	radius = clampf_p(radius, 0.0f, 4.0f);
 	int ir = (int)ceilf(radius);
 	uint32_t cnt = 0u;
 	float wsum = 0.0f;
@@ -1778,11 +1797,20 @@ convolve_disk_normalized_aos_rows(const float *xyzw,
     uint32_t w, uint32_t h, const struct disk_tap *taps, uint32_t ntaps,
     uint32_t r_start, uint32_t r_end)
 {
+	if (xyzw == NULL || raw_y == NULL || raw_u == NULL || raw_v == NULL ||
+	    out_y == NULL || out_u == NULL || out_v == NULL || taps == NULL ||
+	    w == 0u || h == 0u || w > CAM_PORTRAIT_MAX_GUIDE_DIM || h > CAM_PORTRAIT_MAX_GUIDE_DIM ||
+	    r_start >= r_end || r_end > h || ntaps == 0u) {
+		return;
+	}
+	if (ntaps > CAM_PORTRAIT_MAX_DISK_TAPS) {
+		ntaps = CAM_PORTRAIT_MAX_DISK_TAPS;
+	}
 	const int iw = (int)w;
 	const int ih = (int)h;
 	int max_r = 0;
-	int32_t tap_off4[81];
-	float tap_w[81];
+	int32_t tap_off4[CAM_PORTRAIT_MAX_DISK_TAPS];
+	float tap_w[CAM_PORTRAIT_MAX_DISK_TAPS];
 	for (uint32_t t = 0u; t < ntaps; t++) {
 		int ax = taps[t].dx < 0 ? -taps[t].dx : taps[t].dx;
 		int ay = taps[t].dy < 0 ? -taps[t].dy : taps[t].dy;
@@ -2465,8 +2493,8 @@ render_optical_bokeh_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_st
 		    guide_y, guide_u, guide_v, gw, gh);
 		/* Scale guided filter radius to coarse-mask cell size so low-res neural masks snap onto
 		 * true full-res hair/contour/color edges while high-res masks stay crisp. */
-		uint32_t scale_x = (gw + mw - 1u) / mw;
-		uint32_t scale_y = (gh + mh - 1u) / mh;
+		uint32_t scale_x = (uint32_t)(((uint64_t)gw + (uint64_t)mw - 1ULL) / (uint64_t)mw);
+		uint32_t scale_y = (uint32_t)(((uint64_t)gh + (uint64_t)mh - 1ULL) / (uint64_t)mh);
 		uint32_t scale = (scale_x > scale_y) ? scale_x : scale_y;
 		uint32_t g_rad = (scale <= 2u) ? 3u : (scale + 2u);
 		if (g_rad > 12u) g_rad = 12u;
@@ -2630,8 +2658,10 @@ camera_portrait_apply_with_mask_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, s
     float focus_cx, float focus_cy, float strength, bool refine_guided)
 {
 	if (y == NULL || uv == NULL || coarse_mask == NULL ||
-	    width < 32u || height < 32u || y_stride < width || uv_stride < width ||
-	    mask_w < 8u || mask_h < 8u || !isfinite(strength) || strength <= 0.01f) {
+	    width < 32u || height < 32u || width > CAM_PORTRAIT_MAX_DIM || height > CAM_PORTRAIT_MAX_DIM ||
+	    (width & 1u) != 0u || (height & 1u) != 0u || y_stride < width || uv_stride < width ||
+	    mask_w < 8u || mask_h < 8u || mask_w > CAM_PORTRAIT_MAX_MASK_DIM || mask_h > CAM_PORTRAIT_MAX_MASK_DIM ||
+	    !isfinite(strength) || strength <= 0.01f) {
 		return false;
 	}
 	(void)focus_cx;
@@ -2690,6 +2720,8 @@ camera_portrait_apply_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_s
 		return false;
 	}
 	if (y == NULL || uv == NULL || width < 32u || height < 32u ||
+	    width > CAM_PORTRAIT_MAX_DIM || height > CAM_PORTRAIT_MAX_DIM ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
 	    y_stride < width || uv_stride < width || !isfinite(strength) || strength <= 0.01f) {
 		return false;
 	}

@@ -256,6 +256,51 @@ struct cam_warm_handoff_out {
 
 bool cam_warm_handoff_transfer(const struct cam_warm_handoff_in *in, struct cam_warm_handoff_out *out);
 
+/*
+ * Wave 13: Per-module EEPROM OTP AWB calibration, Stock sensormodule exposure delay lookup,
+ * smooth row-sum-preserving CCM interpolation, and extended ISZ/OTP/CCM-aware warm handoff.
+ */
+struct cam_sensor_otp_cal {
+	bool     valid;
+	uint16_t awb_rg;      /* Unit module R/G from factory EEPROM (0 = absent) */
+	uint16_t awb_bg;      /* Unit module B/G from factory EEPROM (0 = absent) */
+	uint16_t awb_gold_rg; /* Golden reference R/G from factory EEPROM (0 = absent) */
+	uint16_t awb_gold_bg; /* Golden reference B/G from factory EEPROM (0 = absent) */
+};
+
+/* Stock sensormodule exposure group-launch latency (OV50E40/OV50D40/OV16A1Q=2, OV02F10=1). */
+uint32_t cam_sensor_exposure_delay_frames(uint32_t sensor);
+
+/* Cross-sensor WB conversion combining Stock Chromatix refPtV1 spectral curves with optional
+ * per-unit EEPROM OTP unit-to-golden ratios (safely clamped [0.65..1.55] against corrupt OTP). */
+bool cam_convert_wb_cross_sensor_otp(uint32_t src_sensor, uint32_t dst_sensor, float cct_k,
+    const float src_wb[3], const struct cam_sensor_otp_cal *src_otp,
+    const struct cam_sensor_otp_cal *dst_otp, float dst_wb[3]);
+
+/* Finite, row-sum-preserving 3x3 CCM smooth blend for multi-cam / zoom transitions. */
+bool cam_blend_ccm_smooth(const float src_ccm[9], const float dst_ccm[9],
+    float alpha, float out_ccm[9]);
+
+struct cam_warm_handoff_ex_in {
+	struct cam_warm_handoff_in base;
+	bool                       src_isz; /* true if source stream is OV50E40 2x ISZ */
+	bool                       dst_isz; /* true if target stream is OV50E40 2x ISZ */
+	struct cam_sensor_otp_cal  src_otp;
+	struct cam_sensor_otp_cal  dst_otp;
+};
+
+struct cam_warm_handoff_ex_out {
+	struct cam_warm_handoff_out base;
+	bool                        otp_applied;          /* true if valid OTP ratio was applied */
+	bool                        dst_ccm_invalidated;  /* true on cross-sensor switch -> reload dst CCM */
+	uint32_t                    dst_exp_delay_frames; /* Stock sensormodule N+2 / N+1 latency */
+	float                       otp_rg_scale;         /* Effective OTP R-gain multiplier */
+	float                       otp_bg_scale;         /* Effective OTP B-gain multiplier */
+};
+
+bool cam_warm_handoff_transfer_ex(const struct cam_warm_handoff_ex_in *in,
+    struct cam_warm_handoff_ex_out *out);
+
 /* ============================================================================
  * 4. DNG 1.4 / ProRAW Standard Encapsulation
  * ============================================================================ */

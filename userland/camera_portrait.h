@@ -38,6 +38,13 @@
 extern "C" {
 #endif
 
+/* Wave 13 Jetsam & memory-boundary upper caps (0 OOB, 0 uint32 wrap, peak < 368 MiB). */
+#define CAM_PORTRAIT_MAX_DIM          16384u
+#define CAM_PORTRAIT_MAX_MASK_DIM     4096u
+#define CAM_PORTRAIT_MAX_GUIDE_DIM    2048u
+#define CAM_PORTRAIT_MAX_GEODESIC_DIM 1024u
+#define CAM_PORTRAIT_MAX_DISK_TAPS    81u
+
 enum camera_portrait_backend {
 	CAM_PORTRAIT_BACKEND_NONE            = 0,
 	CAM_PORTRAIT_BACKEND_VISION_BALANCED = 1,

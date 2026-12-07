@@ -115,9 +115,23 @@ float isp_sharpness(const struct redwood_camera_frame *f, const uint8_t *raw, fl
 void isp_measure(const struct isp *isp, const struct redwood_camera_frame *f, const uint8_t *raw, struct isp_stats *s);
 #define ISP_AE_READBACK_FRAMES 4u
 
+/* Stock sensormodule exposure group-launch latency (CAMERA_STOCK_PARITY_RULES.md):
+ *   OV50E40 (1), OV16A1Q UDC (2), OV50D40 UW (3): OmniVision 0x3208=0xA0 -> N+2 frames
+ *   OV02F10 Macro (0): bank-1 0xfe=0x02 commit -> N+1 frame */
+#define ISP_SENSOR_EXP_DELAY_OV02F10 1u
+#define ISP_SENSOR_EXP_DELAY_OV50E40 2u
+#define ISP_SENSOR_EXP_DELAY_OV16A1Q 2u
+#define ISP_SENSOR_EXP_DELAY_OV50D40 2u
+
+uint32_t isp_sensor_exposure_delay_frames(uint32_t sensor);
+uint32_t isp_ae_readback_frames_for_sensor(uint32_t sensor);
+
 static inline bool
 isp_ae_pending(const struct isp *isp, const struct redwood_camera_frame *f)
 {
+	if (isp == NULL || f == NULL) {
+		return false;
+	}
 	if (isp->ae_wait > 0 && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain)) {
 		return true;
 	}
@@ -542,5 +556,125 @@ bool isp_udc_depurple_run_tiled_nv12(uint8_t *y, size_t y_stride, uint8_t *uv, s
     uint32_t width, uint32_t height, bool video_range, bool use_magenta_mask, float strength,
     uint32_t tile_quads, uint32_t min_overlap, isp_udc_r4g4b4_tile_fn tile_fn, void *tile_ctx,
     struct isp_udc_tile_stats *stats_out);
+
+/* ---- Wave 13: Explicit Stock libdehaze_nvx.so UDC ABI Bridge & Zero-Silent-Fallback Telemetry ---- */
+
+#define ISP_UDC_STOCK_SONAME                 "libdehaze_nvx.so"
+#define ISP_UDC_STOCK_DEFAULT_DIR            "/private/var/hakios/cam3a"
+#define ISP_UDC_STOCK_SYM_NVX_WITH_ROI       "dehaze_for_nvx_with_roi"
+#define ISP_UDC_STOCK_SYM_NVX_PLANE_WITH_ROI "dehaze_for_nvx_plane_with_roi"
+#define ISP_UDC_STOCK_BRIDGE_ABI_V1          1u
+
+/* Exact Stock ChiUDCEffectEnhanceNode presets verified from libcamxudceffectenhance.so */
+#define ISP_UDC_STOCK_PRESET_FULL            1u /* sat_max=1.00, roi_reserve=0.85, manual_add=0.00 */
+#define ISP_UDC_STOCK_PRESET_FAST            2u /* sat_max=1.00, roi_reserve=1.00, manual_add=0.00 */
+
+/* Observable bridge status flags — bit 3 (0x08) matches CAM3AD_M3_RESP_F_USED_STOCK_SO */
+#define ISP_UDC_BRIDGE_F_FALLBACK_C          (1u << 0) /* 0x01: Explicit logged C fallback executed */
+#define ISP_UDC_BRIDGE_F_FAIL_CLOSED         (1u << 1) /* 0x02: Stock failed & C fallback disabled */
+#define ISP_UDC_BRIDGE_F_USED_ROI            (1u << 2) /* 0x04: Clamped face ROI passed to Stock .so */
+#define ISP_UDC_BRIDGE_F_USED_STOCK_SO       (1u << 3) /* 0x08: Genuine Stock libdehaze_nvx.so ran */
+#define ISP_UDC_BRIDGE_F_REPACKED            (1u << 4) /* 0x10: Tight-stride repack buffer allocated */
+#define ISP_UDC_BRIDGE_F_VIDEO_RANGE         (1u << 5) /* 0x20: 420v legal [16..235]/[16..240] enforced */
+#define ISP_UDC_BRIDGE_F_RPC_BACKEND         (1u << 6) /* 0x40: Executed via cam3ad RPC backend */
+#define ISP_UDC_BRIDGE_F_DIRECT_PLANE_ABI    (1u << 7) /* 0x80: Executed via dehaze_for_nvx_plane_with_roi */
+#define ISP_UDC_BRIDGE_F_DIRECT_CONTIG_ABI   (1u << 8) /* 0x100: Executed via dehaze_for_nvx_with_roi */
+
+#define ISP_UDC_STOCK_MAX_DIM                8192u
+#define ISP_UDC_STOCK_MAX_REPACK_BYTES       (48u * 1024u * 1024u)
+
+enum isp_udc_stock_rc {
+	ISP_UDC_STOCK_OK              =  0,
+	ISP_UDC_STOCK_ERR_INVALID     = -1,
+	ISP_UDC_STOCK_ERR_NO_BACKEND  = -2,
+	ISP_UDC_STOCK_ERR_JETSAM_CAP  = -3,
+	ISP_UDC_STOCK_ERR_OOM         = -4,
+	ISP_UDC_STOCK_ERR_RUNTIME     = -5,
+	ISP_UDC_STOCK_ERR_FAIL_CLOSED = -6,
+	ISP_UDC_STOCK_ERR_ABI_FLAG    = -7,
+	ISP_UDC_STOCK_ERR_ABI_VERSION = -8,
+};
+
+/* Exact C entry-point signatures verified by ARM64 disassembly of Stock libdehaze_nvx.so */
+typedef void (*isp_udc_stock_nvx_with_roi_fn)(
+    uint8_t *in_nvx, int32_t width, int32_t height, int32_t *roi4,
+    uint8_t *out_nvx, float sat_max, float roi_reserve, float manual_add);
+
+typedef void (*isp_udc_stock_nvx_plane_with_roi_fn)(
+    uint8_t *in_y, uint8_t *in_uv, int32_t width, int32_t height, int32_t *roi4,
+    uint8_t *out_y, uint8_t *out_uv, float sat_max, float roi_reserve, float manual_add);
+
+/* Out-of-process Stock backend callback (e.g. cam3ad_client_udc_dehaze_nv12_ex).
+ * Must return 0 on success and set ISP_UDC_BRIDGE_F_USED_STOCK_SO (0x08) in *out_backend_flags. */
+typedef int32_t (*isp_udc_stock_rpc_nv12_fn)(
+    void *ctx, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset, bool use_custom,
+    float sat_max, float roi_reserve, float manual_add,
+    const int32_t roi4[4], uint32_t *out_backend_flags);
+
+typedef void (*isp_udc_stock_log_fn)(void *ctx, const char *msg);
+
+struct isp_udc_stock_bridge_ops {
+	uint32_t                            abi_version;        /* Must be ISP_UDC_STOCK_BRIDGE_ABI_V1 */
+	isp_udc_stock_rpc_nv12_fn           rpc_dehaze_nv12;    /* Preferred: cam3ad Stock ELF RPC */
+	isp_udc_stock_nvx_plane_with_roi_fn nvx_plane_with_roi; /* Direct Stock plane symbol */
+	isp_udc_stock_nvx_with_roi_fn       nvx_with_roi;       /* Direct Stock contiguous symbol */
+	void                               *backend_ctx;
+	isp_udc_stock_log_fn                log_fn;             /* Optional non-silent diagnostic sink */
+	void                               *log_ctx;
+};
+
+struct isp_udc_stock_bridge_cfg {
+	uint32_t preset;           /* ISP_UDC_STOCK_PRESET_FULL (1) or FAST (2); 0 -> FULL */
+	bool     use_custom;       /* true: apply custom sat_max/roi_reserve/manual_add */
+	float    sat_max;          /* Clamped [0.0..2.0], default 1.00f */
+	float    roi_reserve;      /* Clamped [0.0..1.0], default 0.85f (FULL) / 1.00f (FAST) */
+	float    manual_add;       /* Clamped [-1.0..1.0], default 0.00f */
+	int32_t  roi[4];           /* {left, top, right, bottom} or {-1,-1,-1,-1} whole-frame */
+	bool     has_roi;          /* false forces Stock {-1,-1,-1,-1} sentinel */
+	bool     video_range;      /* true enforces legal 420v range post-Stock */
+	bool     allow_c_fallback; /* Stock-First default=false (fail-closed); true logs & runs C fallback */
+	bool     has_sensor;       /* true to honor explicit sensor below; false defaults to 2 (OV16A1Q) */
+	uint32_t sensor;           /* Sensor ID when has_sensor=true (default 2 = OV16A1Q UDC, N+2) */
+};
+
+struct isp_udc_stock_bridge_result {
+	uint32_t flags;            /* ISP_UDC_BRIDGE_F_* (0x08 == USED_STOCK_SO) */
+	int32_t  stock_so_rc;      /* 0 on Stock success, negative isp_udc_stock_rc on failure */
+	uint32_t exp_delay_frames; /* Aligned Stock sensormodule exposure delay (OV16A1Q = 2) */
+	int32_t  effective_roi[4]; /* Exact 4-int ROI passed to libdehaze_nvx.so */
+	float    eff_sat_max;
+	float    eff_roi_reserve;
+	float    eff_manual_add;
+	bool     diag_logged;      /* True whenever any failure or fallback occurred (never silent) */
+	char     reason[96];
+};
+
+struct isp_udc_stock_bridge_stats {
+	uint64_t calls_total;
+	uint64_t stock_so_ok;
+	uint64_t stock_so_fail;
+	uint64_t c_fallback_count;
+	uint64_t fail_closed_count;
+	uint64_t repacked_frames;
+	uint64_t roi_frames;
+	int32_t  last_stock_rc;
+	uint32_t last_flags;
+};
+
+void isp_udc_stock_preset_params(uint32_t preset, float *sat_max, float *roi_reserve, float *manual_add);
+
+void isp_udc_stock_normalize_roi(const int32_t *roi_in, bool has_roi, uint32_t width, uint32_t height,
+    int32_t roi_out[4], bool *valid_roi_out);
+
+bool isp_udc_stock_bridge_set_default_ops(const struct isp_udc_stock_bridge_ops *ops);
+void isp_udc_stock_bridge_get_stats(struct isp_udc_stock_bridge_stats *out);
+void isp_udc_stock_bridge_reset_stats(void);
+
+bool isp_udc_stock_dehaze_nv12(const struct isp_udc_stock_bridge_ops *ops,
+    const struct isp_udc_stock_bridge_cfg *cfg, const struct isp *isp,
+    const struct redwood_camera_frame *f, uint8_t *y, size_t y_stride,
+    uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height,
+    struct isp_udc_stock_bridge_result *res_out);
 
 #endif

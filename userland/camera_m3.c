@@ -346,12 +346,18 @@ cam_zsl_ring_push(struct cam_zsl_ring *ring, const struct cam_zsl_meta *meta,
 	if (ring == NULL || meta == NULL || y == NULL || uv == NULL) {
 		return false;
 	}
-	if (meta->width < 2u || meta->height < 2u || (meta->width & 1u) != 0u || (meta->height & 1u) != 0u ||
+	if (meta->width < 2u || meta->height < 2u || meta->width > 8192u || meta->height > 6144u ||
+	    (meta->width & 1u) != 0u || (meta->height & 1u) != 0u ||
 	    y_stride < meta->width || uv_stride < meta->width) {
 		return false;
 	}
-	size_t y_need = (size_t)meta->width * (size_t)meta->height;
-	size_t uv_need = (size_t)meta->width * (size_t)(meta->height / 2u);
+	uint64_t y_need64 = (uint64_t)meta->width * (uint64_t)meta->height;
+	uint64_t uv_need64 = (uint64_t)meta->width * (uint64_t)(meta->height / 2u);
+	if (y_need64 + uv_need64 > (72ULL * 1024ULL * 1024ULL)) {
+		return false;
+	}
+	size_t y_need = (size_t)y_need64;
+	size_t uv_need = (size_t)uv_need64;
 	struct cam_zsl_slot *sl = &ring->slots[ring->head];
 
 	if (sl->y_cap < y_need) {
@@ -869,6 +875,163 @@ cam_warm_handoff_transfer(const struct cam_warm_handoff_in *in, struct cam_warm_
 	return true;
 }
 
+uint32_t
+cam_sensor_exposure_delay_frames(uint32_t sensor)
+{
+	/* Stock sensormodule group-launch latency:
+	 *   OV02F10 (0): bank-1 commit -> N+1
+	 *   OV50E40 (1), OV16A1Q UDC (2), OV50D40 UW (3): 0x3208=0xA0 -> N+2 */
+	return (sensor == 0u) ? 1u : 2u;
+}
+
+static bool
+cam_otp_valid_ratios(const struct cam_sensor_otp_cal *otp, float *rg_ratio_out, float *bg_ratio_out)
+{
+	if (otp == NULL || !otp->valid ||
+	    otp->awb_rg == 0u || otp->awb_bg == 0u ||
+	    otp->awb_gold_rg == 0u || otp->awb_gold_bg == 0u) {
+		if (rg_ratio_out != NULL) *rg_ratio_out = 1.0f;
+		if (bg_ratio_out != NULL) *bg_ratio_out = 1.0f;
+		return false;
+	}
+	float r_rat = (float)otp->awb_rg / (float)otp->awb_gold_rg;
+	float b_rat = (float)otp->awb_bg / (float)otp->awb_gold_bg;
+	if (!isfinite(r_rat) || !isfinite(b_rat) ||
+	    r_rat < 0.50f || r_rat > 2.00f || b_rat < 0.50f || b_rat > 2.00f) {
+		if (rg_ratio_out != NULL) *rg_ratio_out = 1.0f;
+		if (bg_ratio_out != NULL) *bg_ratio_out = 1.0f;
+		return false;
+	}
+	if (rg_ratio_out != NULL) *rg_ratio_out = m3_clampf(r_rat, 0.65f, 1.55f);
+	if (bg_ratio_out != NULL) *bg_ratio_out = m3_clampf(b_rat, 0.65f, 1.55f);
+	return true;
+}
+
+bool
+cam_convert_wb_cross_sensor_otp(uint32_t src_sensor, uint32_t dst_sensor, float cct_k,
+    const float src_wb[3], const struct cam_sensor_otp_cal *src_otp,
+    const struct cam_sensor_otp_cal *dst_otp, float dst_wb[3])
+{
+	if (src_wb == NULL || dst_wb == NULL || src_sensor > 3u || dst_sensor > 3u) {
+		return false;
+	}
+	if (!isfinite(src_wb[0]) || !isfinite(src_wb[2]) || src_wb[0] < 0.25f || src_wb[2] < 0.25f) {
+		return false;
+	}
+	float src_rg_rat = 1.0f, src_bg_rat = 1.0f;
+	float dst_rg_rat = 1.0f, dst_bg_rat = 1.0f;
+	(void)cam_otp_valid_ratios(src_otp, &src_rg_rat, &src_bg_rat);
+	(void)cam_otp_valid_ratios(dst_otp, &dst_rg_rat, &dst_bg_rat);
+
+	/* Normalize source unit WB onto source golden reference:
+	 *   rg_unit = rg_gold * (awb_rg / awb_gold_rg) => wb_gold = wb_unit * (awb_rg / awb_gold_rg) */
+	float wb_src_gold[3] = {
+		m3_clampf(src_wb[0] * src_rg_rat, 0.40f, 6.00f),
+		1.0f,
+		m3_clampf(src_wb[2] * src_bg_rat, 0.40f, 6.00f),
+	};
+	float wb_dst_gold[3] = { 1.0f, 1.0f, 1.0f };
+	if (!cam_convert_wb_cross_sensor(src_sensor, dst_sensor, cct_k, wb_src_gold, wb_dst_gold)) {
+		return false;
+	}
+	/* Apply target module unit-vs-golden OTP offset (exact round-trip with inverse switch). */
+	dst_wb[0] = m3_clampf(wb_dst_gold[0] / dst_rg_rat, 0.40f, 6.00f);
+	dst_wb[1] = 1.0f;
+	dst_wb[2] = m3_clampf(wb_dst_gold[2] / dst_bg_rat, 0.40f, 6.00f);
+	return true;
+}
+
+bool
+cam_blend_ccm_smooth(const float src_ccm[9], const float dst_ccm[9], float alpha, float out_ccm[9])
+{
+	if (src_ccm == NULL || dst_ccm == NULL || out_ccm == NULL || !isfinite(alpha)) {
+		return false;
+	}
+	for (int i = 0; i < 9; i++) {
+		if (!isfinite(src_ccm[i]) || !isfinite(dst_ccm[i]) ||
+		    fabsf(src_ccm[i]) > 16.0f || fabsf(dst_ccm[i]) > 16.0f) {
+			return false;
+		}
+	}
+	float a = m3_clampf(alpha, 0.0f, 1.0f);
+	float ia = 1.0f - a;
+	for (int r = 0; r < 3; r++) {
+		float row_sum = 0.0f;
+		for (int c = 0; c < 3; c++) {
+			float v = src_ccm[r * 3 + c] * ia + dst_ccm[r * 3 + c] * a;
+			out_ccm[r * 3 + c] = v;
+			row_sum += v;
+		}
+		/* Preserve white-point neutrality (rows sum to 1.0 when near-unity valid CCMs). */
+		if (isfinite(row_sum) && fabsf(row_sum) > 0.25f && fabsf(row_sum - 1.0f) > 1e-4f) {
+			float inv_sum = 1.0f / row_sum;
+			for (int c = 0; c < 3; c++) {
+				out_ccm[r * 3 + c] *= inv_sum;
+			}
+		}
+	}
+	return true;
+}
+
+bool
+cam_warm_handoff_transfer_ex(const struct cam_warm_handoff_ex_in *in,
+    struct cam_warm_handoff_ex_out *out)
+{
+	if (in == NULL || out == NULL || in->base.src_sensor > 3u || in->base.dst_sensor > 3u ||
+	    in->base.src_exp_ns < 10000ULL || !isfinite(in->base.src_gain_x) || in->base.src_gain_x < 0.5f) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	float ev_ratio = cam_sensor_ev_ratio_ex(in->base.src_sensor, in->src_isz,
+	    in->base.dst_sensor, in->dst_isz);
+	double scaled_ev_ns = (double)in->base.src_exp_ns * (double)in->base.src_gain_x * (double)ev_ratio;
+	double dst_exp_ns = (double)in->base.src_exp_ns;
+	double dst_gain = scaled_ev_ns / dst_exp_ns;
+	if (dst_gain < 1.0) {
+		dst_exp_ns = scaled_ev_ns;
+		dst_gain = 1.0;
+	} else if (dst_gain > 32.0) {
+		dst_exp_ns = scaled_ev_ns / 32.0;
+		dst_gain = 32.0;
+	}
+	if (dst_exp_ns < 50000.0) {
+		dst_exp_ns = 50000.0;
+	}
+	if (dst_exp_ns > 100000000.0) {
+		dst_exp_ns = 100000000.0;
+	}
+	out->base.dst_exp_ns = (uint64_t)(dst_exp_ns + 0.5);
+	out->base.dst_gain_x = (float)dst_gain;
+
+	float src_rg_rat = 1.0f, src_bg_rat = 1.0f;
+	float dst_rg_rat = 1.0f, dst_bg_rat = 1.0f;
+	bool src_otp_ok = cam_otp_valid_ratios(&in->src_otp, &src_rg_rat, &src_bg_rat);
+	bool dst_otp_ok = cam_otp_valid_ratios(&in->dst_otp, &dst_rg_rat, &dst_bg_rat);
+	out->otp_applied = (src_otp_ok || dst_otp_ok);
+	out->otp_rg_scale = src_rg_rat / dst_rg_rat;
+	out->otp_bg_scale = src_bg_rat / dst_bg_rat;
+
+	if (!cam_convert_wb_cross_sensor_otp(in->base.src_sensor, in->base.dst_sensor,
+	    in->base.src_cct, in->base.src_wb,
+	    src_otp_ok ? &in->src_otp : NULL,
+	    dst_otp_ok ? &in->dst_otp : NULL,
+	    out->base.dst_wb)) {
+		out->base.dst_wb[0] = 1.0f;
+		out->base.dst_wb[1] = 1.0f;
+		out->base.dst_wb[2] = 1.0f;
+	}
+	out->base.dst_lux = isfinite(in->base.src_lux) ? in->base.src_lux : -1.0f;
+	out->base.dst_cct = (isfinite(in->base.src_cct) && in->base.src_cct >= 1500.0f)
+	    ? in->base.src_cct : cam_sensor_estimate_cct_from_wb(in->base.src_sensor, in->base.src_wb);
+	out->base.dst_drc = (isfinite(in->base.src_drc) && in->base.src_drc >= 1.0f && in->base.src_drc <= 3.0f)
+	    ? in->base.src_drc : 1.0f;
+	out->base.ev_ratio = ev_ratio;
+	out->base.cross_sensor = (in->base.src_sensor != in->base.dst_sensor);
+	out->dst_ccm_invalidated = out->base.cross_sensor;
+	out->dst_exp_delay_frames = cam_sensor_exposure_delay_frames(in->base.dst_sensor);
+	return true;
+}
+
 static void
 cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t now_ms,
     float cur_lux, float cur_cct, bool spectral_convert, const float cur_wb[3], float cur_drc,
@@ -900,11 +1063,12 @@ cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t
 		float sev = (isfinite(zc->start_ev_scale) && zc->start_ev_scale > 0.1f) ? zc->start_ev_scale : 1.0f;
 		float sw0 = (isfinite(zc->start_wb[0]) && zc->start_wb[0] > 0.25f) ? zc->start_wb[0] : wb_in[0];
 		float sw2 = (isfinite(zc->start_wb[2]) && zc->start_wb[2] > 0.25f) ? zc->start_wb[2] : wb_in[2];
+		float sdrc = (isfinite(zc->start_drc) && zc->start_drc >= 1.0f && zc->start_drc <= 3.0f) ? zc->start_drc : drc_in;
 		cur_ev_inflight = expf(logf(sev) * (1.0f - ap));
 		cur_wb_inflight[0] = expf(logf(sw0) * (1.0f - ap) + logf(wb_in[0]) * ap);
 		cur_wb_inflight[1] = 1.0f;
 		cur_wb_inflight[2] = expf(logf(sw2) * (1.0f - ap) + logf(wb_in[2]) * ap);
-		cur_drc_inflight = zc->start_drc * (1.0f - ap) + drc_in * ap;
+		cur_drc_inflight = sdrc * (1.0f - ap) + drc_in * ap;
 	}
 
 	uint32_t want_sensor = prev_sensor;
@@ -1018,11 +1182,12 @@ cam_zoom_ctrl_step_impl(struct cam_zoom_ctrl *zc, float requested_zoom, uint64_t
 		float sev = (isfinite(zc->start_ev_scale) && zc->start_ev_scale > 0.1f) ? zc->start_ev_scale : 1.0f;
 		float sw0 = (isfinite(zc->start_wb[0]) && zc->start_wb[0] > 0.25f) ? zc->start_wb[0] : wb_in[0];
 		float sw2 = (isfinite(zc->start_wb[2]) && zc->start_wb[2] > 0.25f) ? zc->start_wb[2] : wb_in[2];
+		float sdrc = (isfinite(zc->start_drc) && zc->start_drc >= 1.0f && zc->start_drc <= 3.0f) ? zc->start_drc : drc_in;
 		out->smooth_ev_scale = expf(logf(sev) * (1.0f - alpha));
 		out->smooth_wb[0] = expf(logf(sw0) * (1.0f - alpha) + logf(wb_in[0]) * alpha);
 		out->smooth_wb[1] = 1.0f;
 		out->smooth_wb[2] = expf(logf(sw2) * (1.0f - alpha) + logf(wb_in[2]) * alpha);
-		out->smooth_drc   = zc->start_drc * (1.0f - alpha) + drc_in * alpha;
+		out->smooth_drc   = sdrc * (1.0f - alpha) + drc_in * alpha;
 	}
 }
 
@@ -1235,7 +1400,10 @@ static void
 dng_pack_srational9(const double m[9], uint8_t out[72])
 {
 	for (int i = 0; i < 9; i++) {
-		int32_t num = (int32_t)llround(m[i] * 10000.0);
+		double v = isfinite(m[i]) ? m[i] : 0.0;
+		if (v < -100.0) v = -100.0;
+		else if (v > 100.0) v = 100.0;
+		int32_t num = (int32_t)llround(v * 10000.0);
 		dng_put_i32(out + i * 8, num);
 		dng_put_i32(out + i * 8 + 4, 10000);
 	}
@@ -1371,11 +1539,14 @@ cam_dng_encode_raw10(const struct cam_dng_params *p, uint8_t **out_buf, size_t *
 		return false;
 	}
 	const struct redwood_camera_frame *f = p->frame;
-	if (f->width < 4u || f->height < 4u || (f->width & 3u) != 0u || (f->height & 1u) != 0u) {
+	if (f->width < 4u || f->height < 4u || f->width > 16384u || f->height > 16384u ||
+	    (f->width & 3u) != 0u || (f->height & 1u) != 0u) {
 		return false;
 	}
-	uint32_t min_stride = (f->width * 5u) / 4u;
-	if (f->stride < min_stride || p->raw10_bytes < (size_t)f->stride * (size_t)f->height) {
+	uint64_t min_stride64 = ((uint64_t)f->width * 5ULL) / 4ULL;
+	uint64_t raw_need64 = (uint64_t)f->stride * (uint64_t)f->height;
+	if ((uint64_t)f->stride < min_stride64 || (uint64_t)p->raw10_bytes < raw_need64 ||
+	    (uint64_t)f->width * (uint64_t)f->height > (64ULL * 1024ULL * 1024ULL)) {
 		return false;
 	}
 
@@ -1782,6 +1953,7 @@ cam_pano_start(struct cam_pano_ctx *ctx, uint32_t frame_w, uint32_t frame_h,
     float hfov_deg, uint32_t max_canvas_w, float max_pan_deg)
 {
 	if (ctx == NULL || frame_w < 128u || frame_h < 96u ||
+	    frame_w > 8192u || frame_h > 8192u ||
 	    (frame_w & 1u) != 0u || (frame_h & 1u) != 0u) {
 		return false;
 	}
@@ -1800,9 +1972,14 @@ cam_pano_start(struct cam_pano_ctx *ctx, uint32_t frame_w, uint32_t frame_h,
 		v_margin = 0u;
 		canvas_h = frame_h;
 	}
+	uint64_t cy_bytes64 = (uint64_t)max_canvas_w * (uint64_t)canvas_h;
+	uint64_t cuv_bytes64 = (uint64_t)max_canvas_w * (uint64_t)(canvas_h / 2u);
+	if (cy_bytes64 + cuv_bytes64 > (64ULL * 1024ULL * 1024ULL)) {
+		return false;
+	}
 
 	uint8_t *cy = (uint8_t *)calloc((size_t)max_canvas_w, (size_t)canvas_h);
-	uint8_t *cuv = (uint8_t *)malloc((size_t)max_canvas_w * (size_t)(canvas_h / 2u));
+	uint8_t *cuv = (uint8_t *)malloc((size_t)cuv_bytes64);
 	if (cy == NULL || cuv == NULL) {
 		free(cy);
 		free(cuv);
