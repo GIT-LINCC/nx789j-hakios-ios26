@@ -194,8 +194,13 @@ load_ufp_state(struct rw_bio_ufp_state *st)
 {
 	rw_bio_ufp_state_init(st);
 	if (!rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return false;
-	int fd = open(RW_BIO_UFP_STATE_PATH, O_RDONLY);
-	if (fd < 0) return true;
+	int fd = open(RW_BIO_UFP_STATE_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) return (errno == ENOENT);
+	struct stat sb;
+	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size != (off_t)sizeof(*st)) {
+		close(fd);
+		return false;
+	}
 	struct rw_bio_ufp_state tmp;
 	ssize_t n = read(fd, &tmp, sizeof(tmp));
 	close(fd);
@@ -490,6 +495,19 @@ cmd_status(void)
 	printf("ufp_lockout: strikes=%u/%u locked_out=%u verifies=%u hbm_to=%u fp_f2_optin=%s\n",
 	    ust.failed_strikes, RW_BIO_UFP_MAX_STRIKES, ust.locked_out,
 	    ust.total_verifies, ust.total_hbm_timeouts, read_fp_f2_opt() ? "on" : "off");
+#ifdef __APPLE__
+	char ks_line[256];
+	size_t ks_len = sizeof(ks_line) - 1u;
+	memset(ks_line, 0, sizeof(ks_line));
+	if (sysctlbyname("hw.nx789j_keystore", ks_line, &ks_len, NULL, 0) == 0 && ks_len > 0u) {
+		ks_line[ks_len < sizeof(ks_line) ? ks_len : sizeof(ks_line) - 1u] = '\0';
+		struct rw_bio_ks_telemetry ks;
+		if (rw_bio_parse_keystore_sysctl(ks_line, &ks)) {
+			printf("keystore_ro: has_pass=%u locked=%u unlocked_once=%u pending=%u damaged=%u sls=%u blocked_sec=%u\n",
+			    ks.has_pass, ks.locked, ks.unlocked_once, ks.pending, ks.damaged, ks.sls, ks.blocked_sec);
+		}
+	}
+#endif
 	return 0;
 }
 
@@ -844,6 +862,11 @@ main(int argc, char **argv)
 			return 3;
 		}
 		int src = rw_bio_save_store_file(&st);
+#ifdef __APPLE__
+		if (src == RW_BIO_FACE_OK) {
+			(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+		}
+#endif
 		printf("UNLOCK_FACE_%s poses=%u strikes=0 locked=0 save_rc=%d\n",
 		    src == RW_BIO_FACE_OK ? "OK" : "FAIL", st.pose_count, src);
 		return src == RW_BIO_FACE_OK ? 0 : 3;
@@ -853,6 +876,11 @@ main(int argc, char **argv)
 		(void)load_ufp_state(&ust);
 		rw_bio_ufp_state_unlock(&ust);
 		int src = save_ufp_state(&ust);
+#ifdef __APPLE__
+		if (src == 0) {
+			(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+		}
+#endif
 		printf("UNLOCK_UFP_%s strikes=0 locked=0 save_rc=%d\n", src == 0 ? "OK" : "FAIL", src);
 		return src == 0 ? 0 : 3;
 	}
@@ -908,6 +936,11 @@ main(int argc, char **argv)
 		}
 		float self_sim = (st.pose_count >= 2u) ? rw_bio_face_cosine(st.poses[0], st.poses[1]) : 1.0f;
 		int src = rw_bio_save_store_file(&st);
+#ifdef __APPLE__
+		if (src == RW_BIO_FACE_OK) {
+			(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+		}
+#endif
 		printf("ENROLL_FACE_OK poses=%d self_cos=%.4f save_rc=%d path=%s\n",
 		    added, self_sim, src, RW_BIO_TEMPLATE_PATH);
 		return src == RW_BIO_FACE_OK ? 0 : 3;
@@ -930,6 +963,9 @@ main(int argc, char **argv)
 	}
 	if (strcmp(cmd, "clear-face") == 0) {
 		unlink(RW_BIO_TEMPLATE_PATH);
+#ifdef __APPLE__
+		(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+#endif
 		printf("CLEAR_FACE_OK\n");
 		return 0;
 	}

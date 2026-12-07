@@ -93,14 +93,15 @@
 #define RW_GPS_LOC_EVT_INJECT_POS_REQ           (1ULL << 6)
 #define RW_GPS_LOC_EVT_ENGINE_STATE             (1ULL << 7)
 #define RW_GPS_LOC_EVT_FIX_SESSION_STATE        (1ULL << 8)
-#define RW_GPS_LOC_EVT_STAGE2_DEFAULT           (RW_GPS_LOC_EVT_POSITION_REPORT | \
+#define RW_GPS_LOC_EVT_STAGE2_CORE              (RW_GPS_LOC_EVT_POSITION_REPORT | \
                                                  RW_GPS_LOC_EVT_GNSS_SV_INFO | \
                                                  RW_GPS_LOC_EVT_NMEA | \
-                                                 RW_GPS_LOC_EVT_INJECT_TIME_REQ | \
-                                                 RW_GPS_LOC_EVT_INJECT_ORBITS_REQ | \
-                                                 RW_GPS_LOC_EVT_INJECT_POS_REQ | \
                                                  RW_GPS_LOC_EVT_ENGINE_STATE | \
                                                  RW_GPS_LOC_EVT_FIX_SESSION_STATE)
+#define RW_GPS_LOC_EVT_STAGE2_DEFAULT           (RW_GPS_LOC_EVT_STAGE2_CORE | \
+                                                 RW_GPS_LOC_EVT_INJECT_TIME_REQ | \
+                                                 RW_GPS_LOC_EVT_INJECT_ORBITS_REQ | \
+                                                 RW_GPS_LOC_EVT_INJECT_POS_REQ)
 
 /* QMI_LOC NMEA type bitmask (libqmi QmiLocNmeaType) */
 #define RW_GPS_NMEA_GGA                         (1u << 0)
@@ -177,6 +178,11 @@ enum rw_gps_engine_state {
 	RW_GPS_ENGINE_UNKNOWN        = 0,
 	RW_GPS_ENGINE_ON             = 1,
 	RW_GPS_ENGINE_OFF            = 2,
+};
+
+enum rw_gps_fix_session_state {
+	RW_GPS_FIX_SESS_STARTED      = 1,
+	RW_GPS_FIX_SESS_STOPPED      = 2,
 };
 
 enum rw_gps_constellation {
@@ -413,6 +419,9 @@ struct rw_gps_probe_state {
 	uint64_t first_fix_ms;
 	uint64_t last_valid_fix_ts_abs;
 	bool     has_last_valid_fix;
+	bool     reg_events_fallback;           /* true if modem rejected extended REG_EVENTS mask -> retry CORE */
+	uint16_t last_start_qmi_err;            /* last non-zero QMI error from 0x0022 START_RESP */
+	uint16_t last_reg_qmi_err;              /* last non-zero QMI error from 0x0021 REG_EVENTS_RESP */
 
 	/* Stage 2 live positioning telemetry (opt-in only; idle during Stage 1) */
 	bool     stage2_active;
@@ -429,6 +438,7 @@ struct rw_gps_probe_state {
 	uint32_t nmea_bad_csum_cnt;
 	uint64_t last_rx_ms;
 	struct rw_gps_pos_report last_pos;
+	struct rw_gps_pos_report last_valid_pos; /* never clobbered by IN_PROGRESS/TIMEOUT reports */
 	struct rw_gps_sv_report  last_sv;
 	char     last_nmea[RW_GPS_MAX_NMEA_LEN];
 };

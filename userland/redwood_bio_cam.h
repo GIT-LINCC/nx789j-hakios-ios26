@@ -43,34 +43,59 @@ rw_bio_ensure_dir_mobile(void)
 static inline int
 rw_bio_load_store_file(struct rw_bio_face_store *st)
 {
-	if (!rw_bio_validate_path(RW_BIO_TEMPLATE_PATH)) {
+	if (st == NULL || !rw_bio_validate_path(RW_BIO_TEMPLATE_PATH)) {
 		return RW_BIO_FACE_ERR_PATH;
 	}
-	int fd = open(RW_BIO_TEMPLATE_PATH, O_RDONLY);
+	int fd = open(RW_BIO_TEMPLATE_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		return RW_BIO_FACE_ERR_IO;
 	}
-	ssize_t n = read(fd, st, sizeof(*st));
-	close(fd);
-	if (n != (ssize_t)sizeof(*st)) {
+	struct stat sb;
+	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size != (off_t)sizeof(*st)) {
+		close(fd);
 		return RW_BIO_FACE_ERR_CORRUPT;
 	}
+	uint8_t *dst = (uint8_t *)st;
+	size_t off = 0u;
+	while (off < sizeof(*st)) {
+		ssize_t n = read(fd, dst + off, sizeof(*st) - off);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			close(fd);
+			return RW_BIO_FACE_ERR_CORRUPT;
+		}
+		off += (size_t)n;
+	}
+	close(fd);
 	return rw_bio_store_validate(st);
 }
 
 static inline int
 rw_bio_write_atomic_file(const char *path, const void *data, size_t len, mode_t mode)
 {
+	static uint32_t g_rw_bio_atomic_seq = 0u;
 	if (path == NULL || data == NULL || len == 0u || !rw_bio_validate_path(path)) {
 		return -1;
 	}
 	rw_bio_ensure_dir_mobile();
-	char tmp[192];
-	int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
-	if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
-		return -2;
+	char tmp[224];
+	int fd = -1;
+	for (int attempt = 0; attempt < 8; attempt++) {
+		uint32_t seq = __atomic_fetch_add(&g_rw_bio_atomic_seq, 1u, __ATOMIC_RELAXED) + 1u;
+		int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%u", path, (long)getpid(), (unsigned)seq);
+		if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+			return -2;
+		}
+		fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+		if (fd >= 0) {
+			break;
+		}
+		if (errno != EEXIST) {
+			return -3;
+		}
 	}
-	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
 	if (fd < 0) {
 		return -3;
 	}

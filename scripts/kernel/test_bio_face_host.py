@@ -454,6 +454,51 @@ int main(void) {
     assert(rw_bio_settings_find_insert_index(NULL, NULL, 0u) == 0u);
     printf("WAVE22_SETTINGS_PASSCODE_AND_LOCAL_BIO_UI_PASS\n");
 
+    /* 18. Wave 24: KeyStore pending= gate + Preferences real-passcode policy=2 ACM passthrough */
+    struct rw_bio_ks_telemetry ks24;
+    assert(rw_bio_parse_keystore_sysctl(
+        "has_pass=1 locked=1 unlocked_once=1 damaged=0 sls=1 blocked_sec=0 pending=1", &ks24));
+    assert(ks24.valid && ks24.pending == 1u);
+    gin.mode_kind = 1;
+    gin.lockscreen_opt_in = true;
+    gin.mode_ready = true;
+    gin.screen_is_on = true;
+    gin.ui_is_locked = true;
+    gin.last_fail_ms = 0ULL;
+    gin.ks = ks24;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_DENY_PENDING_CHANGE);
+
+    /* Backward compatibility when pending= token is omitted */
+    assert(rw_bio_parse_keystore_sysctl(
+        "has_pass=1 locked=1 unlocked_once=1 damaged=0 sls=1 blocked_sec=0", &ks24));
+    assert(ks24.valid && ks24.pending == 0u);
+    gin.ks = ks24;
+    assert(rw_bio_lockscreen_gate_decide(&gin) == RW_BIO_LS_ALLOW_AFU);
+
+    /* Preferences policy=2 with real passcode MUST pass through to stock ACM/PIN keypad */
+    struct rw_bio_la_policy_input p24;
+    memset(&p24, 0, sizeof(p24));
+    p24.proc_allowed = true;
+    p24.policy = 2L;
+    p24.mode_kind = 3;
+    p24.mode_ready = true;
+    p24.is_preferences = true;
+    p24.has_real_passcode = true;
+    assert(rw_bio_la_policy_decide(&p24) == RW_BIO_LA_PASSTHROUGH_ACM);
+    /* Passwordless Preferences or policy=1 or non-Preferences AppStore policy=2 still allow local bio */
+    p24.has_real_passcode = false;
+    assert(rw_bio_la_policy_decide(&p24) == RW_BIO_LA_ALLOW_LOCAL);
+    p24.has_real_passcode = true;
+    p24.policy = 1L;
+    assert(rw_bio_la_policy_decide(&p24) == RW_BIO_LA_ALLOW_LOCAL);
+    p24.policy = 2L;
+    p24.is_preferences = false;
+    assert(rw_bio_la_policy_decide(&p24) == RW_BIO_LA_ALLOW_LOCAL);
+    /* LAOptionNotInteractive (1004) ALWAYS passes through to stock ACM */
+    p24.not_interactive = true;
+    assert(rw_bio_la_policy_decide(&p24) == RW_BIO_LA_PASSTHROUGH_ACM);
+    printf("WAVE24_BIO_REAL_PASSCODE_AND_HARDENING_PASS\n");
+
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
     return 0;
@@ -590,6 +635,7 @@ def main():
     assert "rw_bio_store_verify_burst(" in cam_h
     assert "rw_bio_enroll_face_inproc_cancellable(" in cam_h and "rw_bio_write_lockscreen_opt_file(" in cam_h
     assert "CAMIOC_STOP" in cam_h
+    assert "O_NOFOLLOW" in cam_h and "O_EXCL" in cam_h, "Wave 24: cam store I/O must use O_NOFOLLOW & O_EXCL"
     bio_m = (HDR_DIR / "inject_bio26.m").read_text(encoding="utf-8")
     assert "posix_spawn" not in bio_m, "inject_bio26.m must run in-process (no sandbox-blocked posix_spawn)"
     assert "rw_bio_verify_face_inproc" in bio_m
@@ -613,10 +659,14 @@ def main():
     assert "LAPSPasscodePersistenceLAAdapter" in bio_m and "canRemovePasscode:" in bio_m
     assert "PABSPasscodeLockController" in bio_m and "RW_LOCAL_BIO_GROUP" in bio_m
     assert "rw_bio_enroll_face_inproc_cancellable" in bio_m and "rw_bio_write_lockscreen_opt_file" in bio_m
+    # Wave 24 real-passcode ACM passthrough, TOCTOU guard, and notify_post config sync
+    assert bio_m.count("g_tls_stock_la_passthrough") >= 7, "all 6 LAContext hooks must respect g_tls_stock_la_passthrough"
+    assert "not_interactive" in bio_m and "has_real_passcode" in bio_m and "O_NOFOLLOW" in bio_m
     ctl_c = (HDR_DIR / "redwood_bio_ctl.c").read_text(encoding="utf-8")
     assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and '"lockscreen"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
     assert '"unlock-ufp"' in ctl_c and '"probe-qtee"' in ctl_c and '"fp-f2-status"' in ctl_c
     assert '"self-check-ro"' in ctl_c and "BIO_GNSS_RO_SELFCHECK:" in ctl_c and "rw_bio_store_clear_lockout(" in ctl_c
+    assert "notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED)" in ctl_c and "keystore_ro:" in ctl_c and "O_NOFOLLOW" in ctl_c
 
     compilers = []
     for tag, cands in (
@@ -665,6 +715,7 @@ def main():
                 "TEST_BIO_FACE_HOST_PASS" in r.stdout
                 and "WAVE21_BIO_ZERO_POLL_AND_FACE_HARDEN_PASS" in r.stdout
                 and "WAVE22_SETTINGS_PASSCODE_AND_LOCAL_BIO_UI_PASS" in r.stdout
+                and "WAVE24_BIO_REAL_PASSCODE_AND_HARDENING_PASS" in r.stdout
             )
 
             if os.name != "nt":

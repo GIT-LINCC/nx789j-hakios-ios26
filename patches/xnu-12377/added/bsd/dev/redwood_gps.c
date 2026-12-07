@@ -1286,17 +1286,37 @@ rw_gps_state_on_qrtr_server(struct rw_gps_probe_state *st, uint32_t svc,
 			st->loc_inst = inst_word >> 8;
 		} else if (st->loc_node != node || st->loc_port != port) {
 			/*
-			 * Wave 21: MPSS SSR / QMI_LOC service restart on a new QRTR endpoint.
-			 * Rebind cleanly and clear stale inflight/session state so redwood_gnssd
-			 * re-arms outdoor positioning without manual reboot.
+			 * Wave 21/24: MPSS SSR / QMI_LOC service restart on a new QRTR endpoint.
+			 * Rebind cleanly, reset Stage 1 RO slots so capabilities re-probe cleanly,
+			 * clear stale inflight/session state, and auto-rearm Stage 2 if it was active.
 			 */
+			bool was_active = st->stage2_active;
 			st->loc_node = node;
 			st->loc_port = port;
 			st->loc_ver = inst_word & 0xFFu;
 			st->loc_inst = inst_word >> 8;
+			st->ro_sent_mask = 0u;
+			st->ro_resp_ok_mask = 0u;
+			st->ro_ind_ok_mask = 0u;
+			st->ro_offline_mask = 0u;
+			st->ro_first_sent_ms = 0ULL;
+			for (unsigned i = 0u; i < RW_GPS_RO_QUERY_COUNT; i++) {
+				memset(&st->ro[i], 0, sizeof(st->ro[i]));
+				st->ro[i].ind_status = -1;
+			}
 			st->stage2_active = false;
+			st->fix_session_state = 0u;
+			st->engine_state = (uint32_t)RW_GPS_ENGINE_UNKNOWN;
+			st->stage2_start_ms = 0ULL;
+			st->first_fix_ms = 0ULL;
+			st->reg_events_fallback = false;
 			st->xtra_inflight = false;
 			st->xtra_sent_ms = 0ULL;
+			if (was_active) {
+				st->pending_cmd_mask |= RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE |
+				    RW_GPS_CMD_START_SESSION;
+				st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
+			}
 		}
 	} else if (svc == RW_GPS_QRTR_SVC_GNSS_CDFW) {
 		st->cdfw_found = true;
@@ -1705,15 +1725,38 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 			}
 			return true;
 		}
-		if (msg_id == RW_GPS_LOC_START && has_res && res == 0u) {
-			st->stage2_active = true;
-			if (st->stage2_start_ms == 0ULL) {
-				st->stage2_start_ms = now_ms;
+		if (msg_id == RW_GPS_LOC_REG_EVENTS) {
+			if (!has_res || res != 0u) {
+				st->last_reg_qmi_err = has_res ? err : 1u;
+				if (!st->reg_events_fallback) {
+					/* Modem rejected extended event mask: fall back to core 5-event mask */
+					st->reg_events_fallback = true;
+					st->pending_cmd_mask |= RW_GPS_CMD_START_SESSION;
+				}
+			} else {
+				st->last_reg_qmi_err = 0u;
 			}
-			return true;
+			return has_res;
+		}
+		if (msg_id == RW_GPS_LOC_START) {
+			if (has_res && res == 0u) {
+				st->stage2_active = true;
+				st->last_start_qmi_err = 0u;
+				if (st->stage2_start_ms == 0ULL) {
+					st->stage2_start_ms = now_ms;
+				}
+			} else {
+				st->stage2_active = false;
+				st->stage2_start_ms = 0ULL;
+				st->first_fix_ms = 0ULL;
+				st->last_start_qmi_err = has_res ? err : 1u;
+			}
+			return has_res;
 		}
 		if (msg_id == RW_GPS_LOC_STOP && has_res && res == 0u) {
 			st->stage2_active = false;
+			st->stage2_start_ms = 0ULL;
+			st->first_fix_ms = 0ULL;
 			return true;
 		}
 		if (msg_id == RW_GPS_LOC_INJECT_PREDICTED_ORBITS && (!has_res || res != 0u)) {
@@ -1855,6 +1898,7 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 			    (pos.valid_mask & (RW_GPS_POS_VALID_LAT | RW_GPS_POS_VALID_LON)) ==
 			    (RW_GPS_POS_VALID_LAT | RW_GPS_POS_VALID_LON)) {
 				st->pos_fix_cnt++;
+				st->last_valid_pos = pos;
 				st->has_last_valid_fix = true;
 				st->last_valid_fix_ts_abs = ts_abs;
 				if (st->stage2_start_ms > 0ULL && st->first_fix_ms == 0ULL &&
@@ -1863,6 +1907,13 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 					st->first_fix_ms = now_ms;
 					st->last_ttff_ms = (dt > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)dt;
 				}
+			} else if (pos.session_status == (uint32_t)RW_GPS_SESS_USER_ENDED ||
+			    pos.session_status == (uint32_t)RW_GPS_SESS_BAD_PARAMETER ||
+			    pos.session_status == (uint32_t)RW_GPS_SESS_PHONE_OFFLINE) {
+				/* Terminal session abort reported by MPSS: sync stage2_active for re-arm */
+				st->stage2_active = false;
+				st->stage2_start_ms = 0ULL;
+				st->first_fix_ms = 0ULL;
 			}
 			gps_emit_pos_event(ring, st, ts_abs);
 			return true;
@@ -1921,6 +1972,16 @@ rw_gps_state_on_qmi_rx_ring(struct rw_gps_probe_state *st, struct rw_gps_ring *r
 		if (msg_id == RW_GPS_LOC_EVENT_FIX_SESSION_STATE_IND) {
 			if (gps_qmi_find_tlv(tlvs, tlv_len, 0x01u, &v, &vl) && vl >= 4u) {
 				st->fix_session_state = gps_rd32(v);
+				if (st->fix_session_state == (uint32_t)RW_GPS_FIX_SESS_STARTED) {
+					st->stage2_active = true;
+					if (st->stage2_start_ms == 0ULL) {
+						st->stage2_start_ms = now_ms;
+					}
+				} else if (st->fix_session_state == (uint32_t)RW_GPS_FIX_SESS_STOPPED) {
+					st->stage2_active = false;
+					st->stage2_start_ms = 0ULL;
+					st->first_fix_ms = 0ULL;
+				}
 				gps_emit_session_state_event(ring, st, st->fix_session_state, ts_abs);
 				return true;
 			}
@@ -1952,14 +2013,19 @@ rw_gps_state_start_stage2(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	if (st == NULL || tx_fn == NULL || !st->loc_found) {
 		return ENOTCONN;
 	}
-	len = rw_gps_encode_reg_events_req(pkt, sizeof(pkt), gps_alloc_txn(st),
-	    RW_GPS_LOC_EVT_STAGE2_DEFAULT);
+	uint64_t evt_mask = st->reg_events_fallback ?
+	    RW_GPS_LOC_EVT_STAGE2_CORE : RW_GPS_LOC_EVT_STAGE2_DEFAULT;
+	len = rw_gps_encode_reg_events_req(pkt, sizeof(pkt), gps_alloc_txn(st), evt_mask);
 	if (len == 0u) {
 		return EINVAL;
 	}
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->desired_session_id = session_id;
+		st->desired_min_interval_ms = min_interval_ms;
+		st->pending_cmd_mask |= RW_GPS_CMD_START_SESSION;
+		st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
 		return rc;
 	}
 	st->tx_packets++;
@@ -1976,6 +2042,10 @@ rw_gps_state_start_stage2(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->desired_session_id = session_id;
+		st->desired_min_interval_ms = min_interval_ms;
+		st->pending_cmd_mask |= RW_GPS_CMD_START_SESSION;
+		st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2010,12 +2080,27 @@ rw_gps_state_start_configured(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	st->desired_accuracy_level = (cfg->reserved[0] >= (uint8_t)RW_GPS_ACCURACY_LOW &&
 	    cfg->reserved[0] <= (uint8_t)RW_GPS_ACCURACY_HIGH) ?
 	    cfg->reserved[0] : (uint8_t)RW_GPS_ACCURACY_HIGH;
+	st->stage2_start_ms = 0ULL;
+	st->first_fix_ms = 0ULL;
 
 	if (tx_fn == NULL || !st->loc_found) {
 		st->pending_cmd_mask |= RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE |
 		    RW_GPS_CMD_START_SESSION;
 		st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
 		return ENOTCONN;
+	}
+
+	/* If switching session_id while another session is active, stop the old session first */
+	if (st->stage2_active && st->session_id != 0u && st->session_id != sid) {
+		len = rw_gps_encode_stop_req(pkt, sizeof(pkt), gps_alloc_txn(st), st->session_id);
+		if (len > 0u) {
+			if (tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len) == 0) {
+				st->tx_packets++;
+				st->stage2_active = false;
+			} else {
+				st->tx_errors++;
+			}
+		}
 	}
 
 	len = rw_gps_encode_set_nmea_types_req(pkt, sizeof(pkt), gps_alloc_txn(st), nmea_mask);
@@ -2025,6 +2110,9 @@ rw_gps_state_start_configured(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->pending_cmd_mask |= RW_GPS_CMD_SET_NMEA | RW_GPS_CMD_SET_OPMODE |
+		    RW_GPS_CMD_START_SESSION;
+		st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2036,6 +2124,8 @@ rw_gps_state_start_configured(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->pending_cmd_mask |= RW_GPS_CMD_SET_OPMODE | RW_GPS_CMD_START_SESSION;
+		st->pending_cmd_mask &= ~RW_GPS_CMD_STOP_SESSION;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2054,7 +2144,10 @@ rw_gps_state_stop_stage2(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn, void
 		return EINVAL;
 	}
 	st->pending_cmd_mask &= ~(RW_GPS_CMD_START_SESSION | RW_GPS_CMD_SET_OPMODE | RW_GPS_CMD_SET_NMEA);
+	st->stage2_start_ms = 0ULL;
+	st->first_fix_ms = 0ULL;
 	if (tx_fn == NULL || !st->loc_found) {
+		st->stage2_active = false;
 		return ENOTCONN;
 	}
 	len = rw_gps_encode_stop_req(pkt, sizeof(pkt), gps_alloc_txn(st), st->session_id);
@@ -2064,6 +2157,7 @@ rw_gps_state_stop_stage2(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn, void
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->pending_cmd_mask |= RW_GPS_CMD_STOP_SESSION;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2098,6 +2192,10 @@ rw_gps_state_inject_utc(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->pending_utc_ms = utc->utc_time_ms;
+		st->pending_utc_unc_ms = utc->time_unc_ms;
+		st->pending_utc_src = utc->time_source;
+		st->pending_cmd_mask |= RW_GPS_CMD_INJECT_UTC;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2139,6 +2237,14 @@ rw_gps_state_inject_pos(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->pending_pos_lat_e7 = pos->lat_e7;
+		st->pending_pos_lon_e7 = pos->lon_e7;
+		st->pending_pos_hor_unc_mm = pos->hor_unc_mm;
+		st->pending_pos_src = pos->pos_source;
+		st->pending_pos_utc_ms = pos->utc_ms;
+		st->pending_pos_conf = pos->hor_conf;
+		st->pending_pos_rel = pos->hor_rel;
+		st->pending_cmd_mask |= RW_GPS_CMD_INJECT_POS;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2159,6 +2265,15 @@ rw_gps_state_inject_xtra_part(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	if (tx_fn == NULL || !st->loc_found) {
 		return ENOTCONN;
 	}
+	if (part->total_size == 0u || part->total_parts == 0u ||
+	    part->part_num == 0u || part->part_num > part->total_parts ||
+	    part->data_len == 0u || part->data_len > RW_GPS_XTRA_MAX_PART_BYTES) {
+		return EINVAL;
+	}
+	if ((uint64_t)part->total_parts * (uint64_t)RW_GPS_XTRA_MAX_PART_BYTES <
+	    (uint64_t)part->total_size) {
+		return EINVAL;
+	}
 	/* Enforce modem-reported max file / max part limits when known */
 	if (st->orbits_max_file > 0u && part->total_size > st->orbits_max_file) {
 		return EINVAL;
@@ -2170,13 +2285,7 @@ rw_gps_state_inject_xtra_part(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	if (st->xtra_inflight) {
 		return EBUSY;
 	}
-	if (part->part_num == 1u) {
-		st->xtra_total_bytes = part->total_size;
-		st->xtra_total_parts = part->total_parts;
-		st->xtra_parts_acked = 0u;
-		st->xtra_last_part_sent = 0u;
-		st->xtra_last_ind_status = -1;
-	} else {
+	if (part->part_num != 1u) {
 		if (part->total_size != st->xtra_total_bytes ||
 		    part->total_parts != st->xtra_total_parts ||
 		    part->part_num != (uint16_t)(st->xtra_parts_acked + 1u)) {
@@ -2194,6 +2303,13 @@ rw_gps_state_inject_xtra_part(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 		return rc;
 	}
 	st->tx_packets++;
+	/* Commit part-1 metadata ONLY after packet encode + TX enqueue succeeded */
+	if (part->part_num == 1u) {
+		st->xtra_total_bytes = part->total_size;
+		st->xtra_total_parts = part->total_parts;
+		st->xtra_parts_acked = 0u;
+		st->xtra_last_ind_status = -1;
+	}
 	st->xtra_last_part_sent = part->part_num;
 	st->xtra_inflight = true;
 	st->xtra_sent_ms = 0ULL; /* stamped on first poll_runtime tick for 3000ms timeout guard */
@@ -2222,6 +2338,7 @@ rw_gps_state_query_orbits_validity(struct rw_gps_probe_state *st, rw_gps_tx_fn t
 	rc = tx_fn(tx_ctx, RW_GPS_QRTR_LOCAL_PORT, st->loc_node, st->loc_port, pkt, len);
 	if (rc != 0) {
 		st->tx_errors++;
+		st->pending_cmd_mask |= RW_GPS_CMD_QUERY_VALIDITY;
 		return rc;
 	}
 	st->tx_packets++;
@@ -2275,17 +2392,17 @@ rw_gps_state_fill_last_fix(const struct rw_gps_probe_state *st, struct redwood_g
 	out->version = RW_GPS_EVENT_VERSION;
 	out->type = RW_GPS_EVENT_TYPE_POSITION;
 	out->timestamp_abs = st->last_valid_fix_ts_abs;
-	out->utc_ms = st->last_pos.utc_ms;
-	out->lat_e7 = st->last_pos.lat_e7;
-	out->lon_e7 = st->last_pos.lon_e7;
-	out->alt_msl_mm = st->last_pos.alt_msl_mm;
-	out->hor_unc_mm = st->last_pos.hor_unc_mm;
-	out->vert_unc_mm = st->last_pos.vert_unc_mm;
-	out->speed_mm_s = st->last_pos.speed_mm_s;
-	out->heading_mdeg = st->last_pos.heading_mdeg;
-	out->valid_mask = st->last_pos.valid_mask;
-	out->tech_mask = st->last_pos.tech_mask;
-	out->session_status = st->last_pos.session_status;
+	out->utc_ms = st->last_valid_pos.utc_ms;
+	out->lat_e7 = st->last_valid_pos.lat_e7;
+	out->lon_e7 = st->last_valid_pos.lon_e7;
+	out->alt_msl_mm = st->last_valid_pos.alt_msl_mm;
+	out->hor_unc_mm = st->last_valid_pos.hor_unc_mm;
+	out->vert_unc_mm = st->last_valid_pos.vert_unc_mm;
+	out->speed_mm_s = st->last_valid_pos.speed_mm_s;
+	out->heading_mdeg = st->last_valid_pos.heading_mdeg;
+	out->valid_mask = st->last_valid_pos.valid_mask;
+	out->tech_mask = st->last_valid_pos.tech_mask;
+	out->session_status = st->last_valid_pos.session_status;
 	out->sv_visible = st->last_sv.count;
 	out->sv_tracking = st->last_sv.tracking_count;
 	out->max_snr_mdb = st->last_sv.max_snr_mdb;
@@ -2470,6 +2587,7 @@ static void *g_gps_tx_ctx;
 static volatile uint32_t g_gps_quiesced;
 static bool g_gps_devfs_ready;
 static int g_gps_ctrl_mode;
+static uint32_t g_gps_writer_opens;
 
 static void
 gps_ensure_init_locked(void)
@@ -2481,25 +2599,37 @@ gps_ensure_init_locked(void)
 }
 
 static int
-gps_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+gps_dev_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
 {
 	if (__atomic_load_n(&g_gps_quiesced, __ATOMIC_ACQUIRE) != 0u) {
 		return ENXIO;
 	}
 	lck_mtx_lock(&gps_lock);
 	gps_ensure_init_locked();
+	if ((flags & FWRITE) != 0) {
+		g_gps_writer_opens++;
+	}
 	lck_mtx_unlock(&gps_lock);
 	return 0;
 }
 
 static int
-gps_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, struct proc *p)
+gps_dev_close(__unused dev_t dev, int flags, __unused int devtype, struct proc *p)
 {
+	lck_mtx_lock(&gps_lock);
 	if (p != NULL) {
-		lck_mtx_lock(&gps_lock);
 		rw_gps_ring_release_pid(&g_gps_ring, (int32_t)proc_pid(p));
-		lck_mtx_unlock(&gps_lock);
 	}
+	if ((flags & FWRITE) != 0 && g_gps_writer_opens > 0u) {
+		g_gps_writer_opens--;
+		/* Prevent orphaned MPSS GNSS RF power drain if redwood_gnssd crashes or is SIGKILLed */
+		if (g_gps_writer_opens == 0u && g_gps_ctrl_mode == 0 &&
+		    (g_gps_state.stage2_active ||
+		    (g_gps_state.pending_cmd_mask & RW_GPS_CMD_START_SESSION) != 0u)) {
+			(void)rw_gps_state_stop_stage2(&g_gps_state, g_gps_tx_fn, g_gps_tx_ctx);
+		}
+	}
+	lck_mtx_unlock(&gps_lock);
 	return 0;
 }
 

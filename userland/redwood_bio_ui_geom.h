@@ -367,6 +367,7 @@ struct rw_bio_ks_telemetry {
 	uint32_t damaged;
 	uint32_t sls;
 	uint32_t blocked_sec;
+	uint32_t pending;           /* Wave 23/24: 1 while two-phase passcode change is staged */
 };
 
 static inline bool
@@ -411,6 +412,7 @@ rw_bio_parse_keystore_sysctl(const char *s, struct rw_bio_ks_telemetry *out)
 	bool ok_dm = rw_bio_parse_kv_u32(s, "damaged=", &out->damaged);
 	(void)rw_bio_parse_kv_u32(s, "sls=", &out->sls);
 	(void)rw_bio_parse_kv_u32(s, "blocked_sec=", &out->blocked_sec);
+	(void)rw_bio_parse_kv_u32(s, "pending=", &out->pending);
 
 	out->valid = (ok_hp && ok_lk && ok_uo && ok_dm);
 	return out->valid;
@@ -426,6 +428,7 @@ enum rw_bio_ls_decision {
 	RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED  = 6, /* BFU hard gate: MUST enter native passcode first */
 	RW_BIO_LS_DENY_NOT_READY              = 7,
 	RW_BIO_LS_DENY_COOLDOWN               = 8,
+	RW_BIO_LS_DENY_PENDING_CHANGE         = 9, /* Two-phase passcode commit in progress */
 };
 
 struct rw_bio_ls_gate_input {
@@ -465,6 +468,9 @@ rw_bio_lockscreen_gate_decide(const struct rw_bio_ls_gate_input *in)
 		}
 		if (in->ks.blocked_sec > 0u) {
 			return RW_BIO_LS_DENY_BACKOFF;
+		}
+		if (in->ks.pending != 0u) {
+			return RW_BIO_LS_DENY_PENDING_CHANGE;
 		}
 		if (in->ks.has_pass != 0u && in->ks.unlocked_once == 0u) {
 			return RW_BIO_LS_DENY_FIRST_UNLOCK_REQUIRED;
@@ -631,15 +637,28 @@ struct rw_bio_la_policy_input {
 	bool mode_ready;
 	bool sep_or_pay_restricted;/* true if caller/options require hardware SEP/Apple Pay */
 	bool local_locked_out;
+	bool is_preferences;       /* Wave 24: true inside Preferences (Settings) */
+	bool has_real_passcode;    /* Wave 24: true when hw.nx789j_keystore has_pass==1 */
+	bool not_interactive;      /* Wave 24: true if LAOptionNotInteractive(1004) requested */
 };
 
 static inline enum rw_bio_la_decision
 rw_bio_la_policy_decide(const struct rw_bio_la_policy_input *in)
 {
-	if (in == NULL || !in->proc_allowed || in->sep_or_pay_restricted) {
+	if (in == NULL || !in->proc_allowed || in->sep_or_pay_restricted || in->not_interactive) {
 		return RW_BIO_LA_PASSTHROUGH_ACM;
 	}
 	if (in->policy != 1L && in->policy != 2L) {
+		return RW_BIO_LA_PASSTHROUGH_ACM;
+	}
+	/*
+	 * Wave 24 real-passcode Settings guard: when a real KeyStore passcode is active,
+	 * Preferences uses policy=2 (DeviceOwnerAuthentication) to verify the user's PIN and
+	 * populate the LAContext kernel ACM credential handle for keybagd (Change Passcode /
+	 * Turn Passcode Off / Passcode Settings). NEVER hijack policy=2 in Preferences when
+	 * has_real_passcode is true, or keybagd receives an empty ACM handle and fails closed!
+	 */
+	if (in->is_preferences && in->has_real_passcode && in->policy == 2L) {
 		return RW_BIO_LA_PASSTHROUGH_ACM;
 	}
 	if (in->mode_kind <= 0) {

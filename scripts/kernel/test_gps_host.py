@@ -966,8 +966,167 @@ static void test_wave21_mpss_ssr_qrtr_rebind(void) {
     rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 148u);
     assert(st.loc_found && st.loc_node == 0u && st.loc_port == 148u);
     assert(!st.stage2_active && !st.xtra_inflight && st.xtra_sent_ms == 0ULL);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_START_SESSION) != 0u);
     assert(!st.lun5_touched);
     printf("WAVE21_GPS_SSR_REBIND_PASS\n");
+}
+
+static void test_wave24_gnss_live_online_hardening(void) {
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring ring;
+    struct mock_tx tx;
+    uint8_t pkt[256], tlvs[192];
+
+    rw_gps_state_reset(&st);
+    rw_gps_ring_reset(&ring);
+    memset(&tx, 0, sizeof(tx));
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, 0x0002u, 0u, 140u);
+
+    /* 1. Transient QRTR TX failures latch into pending_cmd_mask & drain on next poll_runtime */
+    tx.fail_after = 0; /* force every TX to fail with EAGAIN */
+    struct redwood_gps_ioctl_start cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.session_id = 3u;
+    cfg.reserved[0] = (uint8_t)RW_GPS_ACCURACY_HIGH;
+    cfg.min_interval_ms = 1000u;
+    cfg.op_mode = RW_GPS_OPMODE_STANDALONE;
+    cfg.nmea_mask = RW_GPS_NMEA_DEFAULT_MASK;
+    assert(rw_gps_state_start_configured(&st, mock_send, &tx, &cfg) != 0);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_START_SESSION) != 0u && !st.stage2_active);
+    struct redwood_gps_ioctl_utc utc = { 1796600000000ULL, 1000u, RW_GPS_TIME_SRC_NTP };
+    assert(rw_gps_state_inject_utc(&st, mock_send, &tx, &utc) != 0);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_INJECT_UTC) != 0u);
+    struct redwood_gps_ioctl_pos pos;
+    memset(&pos, 0, sizeof(pos));
+    pos.lat_e7 = 399042111LL; pos.lon_e7 = 1164073963LL;
+    pos.hor_unc_mm = 50000; pos.pos_source = RW_GPS_POS_SRC_WIFI; pos.hor_conf = 68u;
+    assert(rw_gps_state_inject_pos(&st, mock_send, &tx, &pos) != 0);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_INJECT_POS) != 0u);
+    assert(rw_gps_state_query_orbits_validity(&st, mock_send, &tx) != 0);
+    assert((st.pending_cmd_mask & RW_GPS_CMD_QUERY_VALIDITY) != 0u);
+
+    /* Restore TX -> poll_runtime drains queued UTC/POS/VALIDITY/START in order! */
+    tx.fail_after = -1;
+    tx.count = 0u;
+    assert(rw_gps_state_poll_runtime(&st, mock_send, &tx, 5000ULL) > 0);
+    assert((st.pending_cmd_mask & (RW_GPS_CMD_INJECT_UTC | RW_GPS_CMD_INJECT_POS |
+                                   RW_GPS_CMD_QUERY_VALIDITY | RW_GPS_CMD_START_SESSION)) == 0u);
+    assert(st.session_id == 3u && st.stage2_start_ms == 5000ULL && !st.stage2_active);
+    /* Modem ACK (QMI_LOC_START_RESP res=0) activates stage2_active */
+    uint32_t plen = w16_build_result_resp(pkt, 0x0200u, RW_GPS_LOC_START, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5050ULL, 5050000ULL));
+    assert(st.stage2_active && st.last_start_qmi_err == 0);
+
+    /* 2. REG_EVENTS non-zero QMI RESP triggers STAGE2_CORE fallback + re-queues START */
+    plen = w16_build_result_resp(pkt, 0x0201u, RW_GPS_LOC_REG_EVENTS, 1u, 48u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5100ULL, 5100000ULL));
+    assert(st.reg_events_fallback && st.last_reg_qmi_err == 48 &&
+           (st.pending_cmd_mask & RW_GPS_CMD_START_SESSION) != 0u);
+    tx.count = 0u;
+    assert(rw_gps_state_poll_runtime(&st, mock_send, &tx, 5200ULL) > 0);
+    assert(tx.count >= 2u);
+    /* Confirm REG_EVENTS fallback mask == RW_GPS_LOC_EVT_STAGE2_CORE */
+    bool saw_core_reg = false;
+    for (uint32_t i = 0u; i < tx.count && i < 32u; i++) {
+        uint16_t mid = rd16(tx.pkt[i] + 3u);
+        if (mid == RW_GPS_LOC_REG_EVENTS && tx.len[i] >= 18u) {
+            uint64_t mask = rd64(tx.pkt[i] + 10u);
+            if (mask == RW_GPS_LOC_EVT_STAGE2_CORE) saw_core_reg = true;
+        }
+    }
+    assert(saw_core_reg);
+
+    /* 3. START non-zero QMI RESP clears stage2_active & records last_start_qmi_err */
+    assert(st.stage2_active);
+    plen = w16_build_result_resp(pkt, 0x0202u, RW_GPS_LOC_START, 1u, 71u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5300ULL, 5300000ULL));
+    assert(!st.stage2_active && st.last_start_qmi_err == 71);
+
+    /* 4. FIX_SESSION_STATE_IND STARTED -> active, STOPPED -> clears stage2_active */
+    uint8_t u32_started[4] = { 1, 0, 0, 0 };
+    uint8_t u32_stopped[4] = { 2, 0, 0, 0 };
+    size_t tl = put_tlv(tlvs, 0u, 0x01u, u32_started, 4u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0x0203u, RW_GPS_LOC_EVENT_FIX_SESSION_STATE_IND, tlvs, (uint16_t)tl);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5400ULL, 5400000ULL));
+    assert(st.stage2_active);
+    tl = put_tlv(tlvs, 0u, 0x01u, u32_stopped, 4u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0x0204u, RW_GPS_LOC_EVENT_FIX_SESSION_STATE_IND, tlvs, (uint16_t)tl);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 5500ULL, 5500000ULL));
+    assert(!st.stage2_active);
+
+    /* 5. Separate last_valid_pos: IN_PROGRESS & TIMEOUT NEVER clobber last_fix to (0,0)! */
+    st.stage2_active = true;
+    uint8_t sess_ok[4] = { 0, 0, 0, 0 };
+    uint8_t sid[1] = { 3u };
+    uint8_t lat_b[8], lon_b[8], unc_b[4];
+    wr64(lat_b, f64_bits(39.9042111));
+    wr64(lon_b, f64_bits(116.4073963));
+    wr32(unc_b, f32_bits(4.0f));
+    tl = 0u;
+    tl = put_tlv(tlvs, tl, 0x01u, sess_ok, 4u);
+    tl = put_tlv(tlvs, tl, 0x02u, sid, 1u);
+    tl = put_tlv(tlvs, tl, 0x10u, lat_b, 8u);
+    tl = put_tlv(tlvs, tl, 0x11u, lon_b, 8u);
+    tl = put_tlv(tlvs, tl, 0x12u, unc_b, 4u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0x0205u, RW_GPS_LOC_EVENT_POSITION_REPORT_IND, tlvs, (uint16_t)tl);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 6000ULL, 6000000ULL));
+    struct redwood_gps_event last_ev;
+    assert(rw_gps_state_fill_last_fix(&st, &last_ev));
+    assert(llabs(last_ev.lat_e7 - 399042111LL) <= 2LL && llabs(last_ev.lon_e7 - 1164073963LL) <= 2LL);
+
+    /* Now feed IN_PROGRESS with zero lat/lon -> last_valid_pos MUST remain Beijing! */
+    uint8_t sess_inprog[4] = { 1, 0, 0, 0 };
+    tl = 0u;
+    tl = put_tlv(tlvs, tl, 0x01u, sess_inprog, 4u);
+    tl = put_tlv(tlvs, tl, 0x02u, sid, 1u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0x0206u, RW_GPS_LOC_EVENT_POSITION_REPORT_IND, tlvs, (uint16_t)tl);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 7000ULL, 7000000ULL));
+    assert(rw_gps_state_fill_last_fix(&st, &last_ev));
+    assert(llabs(last_ev.lat_e7 - 399042111LL) <= 2LL && llabs(last_ev.lon_e7 - 1164073963LL) <= 2LL);
+
+    /* Terminal POSITION_REPORT_IND (USER_ENDED=4) clears stage2_active while preserving last_valid_pos */
+    uint8_t sess_ended[4] = { 4, 0, 0, 0 };
+    tl = 0u;
+    tl = put_tlv(tlvs, tl, 0x01u, sess_ended, 4u);
+    tl = put_tlv(tlvs, tl, 0x02u, sid, 1u);
+    plen = build_qmi(pkt, RW_GPS_QMI_FLAG_IND, 0x0207u, RW_GPS_LOC_EVENT_POSITION_REPORT_IND, tlvs, (uint16_t)tl);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 8000ULL, 8000000ULL));
+    assert(!st.stage2_active);
+    assert(rw_gps_state_fill_last_fix(&st, &last_ev));
+    assert(llabs(last_ev.lat_e7 - 399042111LL) <= 2LL);
+
+    /* 6. Switching active session_id sends STOP for old session_id before starting new */
+    st.stage2_active = true;
+    st.session_id = 3u;
+    cfg.session_id = 7u;
+    tx.count = 0u;
+    assert(rw_gps_state_start_configured(&st, mock_send, &tx, &cfg) == 0);
+    bool saw_stop_old = false;
+    for (uint32_t i = 0u; i < tx.count && i < 32u; i++) {
+        if (rd16(tx.pkt[i] + 3u) == RW_GPS_LOC_STOP && tx.len[i] >= 11u && tx.pkt[i][10] == 3u) {
+            saw_stop_old = true;
+        }
+    }
+    assert(saw_stop_old && st.session_id == 7u);
+
+    /* 7. XTRA part 1 invalid capacity or TX failure does NOT corrupt prior XTRA metadata */
+    st.xtra_total_bytes = 4096u;
+    st.xtra_total_parts = 4u;
+    struct redwood_gps_ioctl_xtra_part bad_xp;
+    memset(&bad_xp, 0, sizeof(bad_xp));
+    bad_xp.total_size = 50000u; bad_xp.total_parts = 2u; bad_xp.part_num = 1u; bad_xp.data_len = 1024u;
+    uint8_t xscratch[RW_GPS_MAX_XTRA_QMI_REQ];
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &bad_xp, xscratch, sizeof(xscratch)) == EINVAL);
+    assert(st.xtra_total_bytes == 4096u && st.xtra_total_parts == 4u);
+    tx.fail_after = 0;
+    struct redwood_gps_ioctl_xtra_part ok_xp;
+    memset(&ok_xp, 0, sizeof(ok_xp));
+    ok_xp.total_size = 1024u; ok_xp.total_parts = 1u; ok_xp.part_num = 1u; ok_xp.data_len = 1024u;
+    assert(rw_gps_state_inject_xtra_part(&st, mock_send, &tx, &ok_xp, xscratch, sizeof(xscratch)) != 0);
+    assert(st.xtra_total_bytes == 4096u && st.xtra_total_parts == 4u && !st.xtra_inflight);
+    assert(!st.lun5_touched);
+    printf("WAVE24_GPS_LIVE_ONLINE_HARDENING_PASS\n");
 }
 
 int main(void) {
@@ -978,6 +1137,7 @@ int main(void) {
     test_wave13_qmi_loc_50k_wire_fuzz();
     test_wave16_v58w7_live_online_promotion_and_ro_diag();
     test_wave21_mpss_ssr_qrtr_rebind();
+    test_wave24_gnss_live_online_hardening();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -1705,6 +1865,75 @@ static void test_wave21_gnssd_outdoor_readiness(void) {
     printf("WAVE21_GNSSD_OUTDOOR_READINESS_PASS\n");
 }
 
+static void test_wave24_gnssd_hardening(void) {
+    /* 1. XTRA / seed path security isolation (zero LUN 5 / modemst / goodix / traversal) */
+    assert(rw_gnssd_validate_xtra_path("/private/var/hakios/xtra3grc.bin"));
+    assert(rw_gnssd_validate_xtra_path(RW_GNSSD_COARSE_SEED_PATH));
+    assert(!rw_gnssd_validate_xtra_path(NULL));
+    assert(!rw_gnssd_validate_xtra_path("relative/xtra.bin"));
+    assert(!rw_gnssd_validate_xtra_path("/private/var/hakios/../dev/sdf"));
+    assert(!rw_gnssd_validate_xtra_path("/dev/block/sdf"));
+    assert(!rw_gnssd_validate_xtra_path("/data/vendor/goodix/xtra.bin"));
+    assert(!rw_gnssd_validate_xtra_path("/private/var/hakios/modemst1.bin"));
+    assert(!rw_gnssd_validate_xtra_path("/private/var/hakios/fsg"));
+    assert(!rw_gnssd_validate_xtra_path("/private/var/hakios/fsc"));
+
+    /* 2. XTRA payload sanity validation */
+    uint8_t xbad[256];
+    memset(xbad, 0x00, sizeof(xbad));
+    assert(!rw_gnssd_validate_xtra_payload(xbad, sizeof(xbad)));
+    memset(xbad, 0xFF, sizeof(xbad));
+    assert(!rw_gnssd_validate_xtra_payload(xbad, sizeof(xbad)));
+    memcpy(xbad, "<!DOCTYPE html><html>404</html>", 31u);
+    assert(!rw_gnssd_validate_xtra_payload(xbad, sizeof(xbad)));
+    memcpy(xbad, "HTTP/1.1 502 Bad Gateway", 24u);
+    assert(!rw_gnssd_validate_xtra_payload(xbad, sizeof(xbad)));
+    for (size_t i = 0u; i < sizeof(xbad); i++) xbad[i] = (uint8_t)(0x31u + (i * 13u));
+    assert(rw_gnssd_validate_xtra_payload(xbad, sizeof(xbad)));
+    assert(!rw_gnssd_validate_xtra_payload(xbad, 16u)); /* too small */
+
+    /* 3. XTRA retry backoff (15s -> 30s -> 60s) separate from 5-min success cooldown */
+    assert(rw_gnssd_xtra_retry_backoff_ms(1u) == 15000ULL);
+    assert(rw_gnssd_xtra_retry_backoff_ms(2u) == 30000ULL);
+    assert(rw_gnssd_xtra_retry_backoff_ms(3u) == 60000ULL);
+    assert(rw_gnssd_xtra_retry_backoff_ms(9u) == 60000ULL);
+    assert(!rw_gnssd_xtra_can_attempt(24u, 0ULL, 0ULL, 10000ULL));          /* fresh orbits */
+    assert(!rw_gnssd_xtra_can_attempt(0u, 10000ULL, 0ULL, 100000ULL));      /* 5m ok cooldown */
+    assert(!rw_gnssd_xtra_can_attempt(0u, 0ULL, 25000ULL, 20000ULL));       /* retry backoff active */
+    assert(rw_gnssd_xtra_can_attempt(0u, 0ULL, 25000ULL, 25000ULL));        /* retry backoff expired */
+
+    /* 4. Coarse position seed builder & text parser (rejects Null Island / NaN / Inf) */
+    struct redwood_gps_ioctl_pos cpos;
+    assert(rw_gnssd_build_coarse_pos(39.9042111, 116.4073963, 250.0, RW_GPS_POS_SRC_WIFI,
+                                     1796600000000ULL, &cpos));
+    assert(cpos.lat_e7 == 399042111LL && cpos.lon_e7 == 1164073963LL && cpos.hor_unc_mm == 250000);
+    assert(rw_gnssd_build_coarse_pos(39.9042, 116.4074, 2.0, 0u, 0ULL, &cpos) && cpos.hor_unc_mm == 10000);
+    assert(rw_gnssd_build_coarse_pos(39.9042, 116.4074, 999999.0, 0u, 0ULL, &cpos) && cpos.hor_unc_mm == 50000000);
+    assert(!rw_gnssd_build_coarse_pos(0.0, 0.0, 100.0, 0u, 0ULL, &cpos));   /* Null Island */
+    assert(!rw_gnssd_build_coarse_pos(91.0, 116.0, 100.0, 0u, 0ULL, &cpos));
+    assert(!rw_gnssd_build_coarse_pos(39.9, 116.4, -5.0, 0u, 0ULL, &cpos));
+    assert(!rw_gnssd_build_coarse_pos(NAN, 116.4, 100.0, 0u, 0ULL, &cpos));
+    assert(!rw_gnssd_build_coarse_pos(39.9, INFINITY, 100.0, 0u, 0ULL, &cpos));
+    assert(rw_gnssd_parse_coarse_pos_text("31.230416,121.473701,300,1796600000000", 0ULL, &cpos) &&
+           cpos.lat_e7 == 312304160LL && cpos.lon_e7 == 1214737010LL && cpos.utc_ms == 1796600000000ULL);
+    assert(rw_gnssd_parse_coarse_pos_text("31.230416 121.473701 500", 1796600005000ULL, &cpos) &&
+           cpos.utc_ms == 1796600005000ULL);
+    assert(!rw_gnssd_parse_coarse_pos_text("0,0,100", 0ULL, &cpos));
+
+    /* 5. Opt-in --on-demand session FSM (0 idle RF + 15s grace hold before STOP) */
+    struct rw_gnssd_demand_fsm df;
+    rw_gnssd_demand_init(&df, false, 15000ULL);
+    assert(df.session_wanted && rw_gnssd_demand_step(&df, 0ULL, 1000ULL) == RW_GNSSD_DEMAND_NOOP && df.session_wanted);
+    rw_gnssd_demand_init(&df, true, 15000ULL);
+    assert(!df.session_wanted);
+    assert(rw_gnssd_demand_step(&df, 0ULL, 1000ULL) == RW_GNSSD_DEMAND_NOOP && !df.session_wanted);
+    assert(rw_gnssd_demand_step(&df, 1ULL, 2000ULL) == RW_GNSSD_DEMAND_START && df.session_wanted);
+    assert(rw_gnssd_demand_step(&df, 1ULL, 5000ULL) == RW_GNSSD_DEMAND_NOOP && df.session_wanted);
+    assert(rw_gnssd_demand_step(&df, 0ULL, 19000ULL) == RW_GNSSD_DEMAND_NOOP && df.session_wanted);
+    assert(rw_gnssd_demand_step(&df, 0ULL, 20000ULL) == RW_GNSSD_DEMAND_STOP && !df.session_wanted);
+    printf("WAVE24_GNSSD_HARDENING_PASS\n");
+}
+
 int main(void) {
     test_hybrid_fusion_and_gnssd();
     test_wave2_dual_freq_multiconst_and_imu_baro_ekf();
@@ -1712,6 +1941,7 @@ int main(void) {
     test_wave10_urban_canyon_cn0_and_tunnel_exit_ekf();
     test_wave11_ekf_50k_spd_fuzz();
     test_wave21_gnssd_outdoor_readiness();
+    test_wave24_gnssd_hardening();
     printf("GPS_USERLAND_HOST_TESTS_PASS\n");
     return 0;
 }
@@ -2034,9 +2264,16 @@ def check_static_invariants() -> None:
     assert '"redwood-gps"' in src_c
     assert "(fflag & FWRITE) == 0" in src_c, "mutating gps_dev_ioctl commands must enforce FWRITE permission"
     assert "lck_mtx_lock(&gps_lock);\n\tval = g_gps_ctrl_mode;\n\tlck_mtx_unlock(&gps_lock);" in src_c
+    assert "g_gps_writer_opens" in src_c, "Wave 24: gps_dev_close must stop orphaned Stage 2 RF on last FWRITE close"
+    gnssd_src = GNSSD_C.read_text(encoding="utf-8")
+    assert "SNSIOC_G_ACCEL_BATCH" in gnssd_src and "SNSIOC_G_GYRO_BATCH" in gnssd_src, (
+        "Wave 24: redwood_gnssd must read IMU via non-destructive batch ioctls (zero backboardd contention)"
+    )
+    assert "read(sfd," not in gnssd_src, "Wave 24: destructive read(sfd, ...) on /dev/redwood-sensors must be removed"
+    assert "O_NOFOLLOW" in gnssd_src and "S_ISREG" in gnssd_src, "Wave 24: XTRA/seed reads must reject symlinks & non-regular files"
     loc_src = INJECT_LOC_C.read_text(encoding="utf-8")
     assert "!g_mgrs[i].native_seen" in loc_src, "compass reader must stop polling once native locationd heading arrives"
-    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, FWRITE gate, /dev/redwood-gps + read-only probe + lockless quiesce + locked ctrl read")
+    print("  PASS: 0 FP types, 0 __uint128_t, 0 UFS/LUN5/heap/MMIO calls, FWRITE gate, /dev/redwood-gps + non-destructive IMU batch + O_NOFOLLOW")
 
 
 def pick_host_cc() -> str | None:

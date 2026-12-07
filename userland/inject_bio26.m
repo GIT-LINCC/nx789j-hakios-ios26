@@ -203,8 +203,13 @@ rw_ufp_load_state_file(struct rw_bio_ufp_state *st)
 	if (st == NULL) return false;
 	rw_bio_ufp_state_init(st);
 	if (!rw_bio_validate_path(RW_BIO_UFP_STATE_PATH)) return false;
-	int fd = open(RW_BIO_UFP_STATE_PATH, O_RDONLY);
-	if (fd < 0) return true; /* fresh clean state on first run */
+	int fd = open(RW_BIO_UFP_STATE_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) return (errno == ENOENT); /* fresh clean state only when absent */
+	struct stat sb;
+	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size != (off_t)sizeof(*st)) {
+		close(fd);
+		return false;
+	}
 	struct rw_bio_ufp_state tmp;
 	ssize_t n = read(fd, &tmp, sizeof(tmp));
 	close(fd);
@@ -270,8 +275,23 @@ rw_mode_locked_out(enum rw_bio_mode_kind m)
 	return false;
 }
 
+static void rw_bio_query_keystore_telemetry(struct rw_bio_ks_telemetry *out);
+
+static bool
+rw_eval_options_not_interactive(id options)
+{
+	if (options == nil || ![options isKindOfClass:[NSDictionary class]]) {
+		return false;
+	}
+	id val = [(NSDictionary *)options objectForKey:@(1004)]; /* LAOptionNotInteractive */
+	if (val != nil && [val respondsToSelector:sel_registerName("boolValue")]) {
+		return [val boolValue] != NO;
+	}
+	return false;
+}
+
 static enum rw_bio_la_decision
-rw_eval_policy_gate(long policy, enum rw_bio_mode_kind *mode_out)
+rw_eval_policy_gate(long policy, id options, enum rw_bio_mode_kind *mode_out)
 {
 	enum rw_bio_mode_kind m = rw_read_active_mode();
 	if (mode_out != NULL) *mode_out = m;
@@ -286,6 +306,13 @@ rw_eval_policy_gate(long policy, enum rw_bio_mode_kind *mode_out)
 	pin.mode_ready = rw_mode_ready(m);
 	pin.sep_or_pay_restricted = false;
 	pin.local_locked_out = rw_mode_locked_out(m);
+	pin.is_preferences = g_is_preferences;
+	pin.not_interactive = rw_eval_options_not_interactive(options);
+	if (g_is_preferences && policy == RW_LA_POLICY_OWNER_AUTH) {
+		struct rw_bio_ks_telemetry ks;
+		rw_bio_query_keystore_telemetry(&ks);
+		pin.has_real_passcode = (ks.valid && ks.has_pass != 0u);
+	}
 	return rw_bio_la_policy_decide(&pin);
 }
 
@@ -377,7 +404,7 @@ hook_can_eval(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
 		return orig_can_eval(self, _cmd, policy, error);
 	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
-	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, nil, &m);
 	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
 		if (error != NULL) *error = nil;
 		return YES;
@@ -401,7 +428,7 @@ hook_can_eval_core(id self, SEL _cmd, long policy, NSError *__autoreleasing *err
 		return orig_can_eval_core(self, _cmd, policy, error);
 	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
-	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, nil, &m);
 	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
 		if (error != NULL) *error = nil;
 		return YES;
@@ -1098,8 +1125,11 @@ static id (*orig_eval_opts_sync)(id, SEL, long, id, NSError *__autoreleasing *);
 static id
 hook_eval_opts_sync(id self, SEL _cmd, long policy, id options, NSError *__autoreleasing *error)
 {
+	if (rw_bio_should_bypass_la_hook_in_can_remove_passcode(g_tls_stock_la_passthrough > 0)) {
+		return orig_eval_opts_sync(self, _cmd, policy, options, error);
+	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
-	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, options, &m);
 	if (dec == RW_BIO_LA_DENY_LOCKOUT) {
 		if (error != NULL) {
 			*error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
@@ -1130,8 +1160,12 @@ static void (*orig_eval_reason)(id, SEL, long, id, void (^)(BOOL, NSError *));
 static void
 hook_eval_reason(id self, SEL _cmd, long policy, id reason, void (^reply)(BOOL, NSError *))
 {
+	if (rw_bio_should_bypass_la_hook_in_can_remove_passcode(g_tls_stock_la_passthrough > 0)) {
+		orig_eval_reason(self, _cmd, policy, reason, reply);
+		return;
+	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
-	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, nil, &m);
 	if (reply != nil && dec == RW_BIO_LA_DENY_LOCKOUT) {
 		NSError *err = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
 		                                   code:RW_LA_ERR_LOCKOUT
@@ -1150,8 +1184,12 @@ static void (*orig_eval_opts)(id, SEL, long, id, void (^)(NSDictionary *, NSErro
 static void
 hook_eval_opts(id self, SEL _cmd, long policy, id options, void (^reply)(NSDictionary *, NSError *))
 {
+	if (rw_bio_should_bypass_la_hook_in_can_remove_passcode(g_tls_stock_la_passthrough > 0)) {
+		orig_eval_opts(self, _cmd, policy, options, reply);
+		return;
+	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
-	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
+	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, options, &m);
 	if (reply != nil && dec == RW_BIO_LA_DENY_LOCKOUT) {
 		NSError *err = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
 		                                   code:RW_LA_ERR_LOCKOUT
@@ -1364,13 +1402,24 @@ rw_sb_try_eval_on_queue(void)
 		int ok = rw_eval_local_auth_sync(m, &score, &locked);
 		bool unlocked_now = false;
 		if (ok == 0) {
-			struct rw_bio_ls_gate_input recheck = gin;
+			/* Wave 24 TOCTOU guard: re-verify live mode, lockscreen opt-in, display/lock state & keystore */
+			struct rw_bio_ls_gate_input recheck;
+			memset(&recheck, 0, sizeof(recheck));
+			enum rw_bio_mode_kind cur_m = rw_read_active_mode();
+			bool cur_ls = rw_read_lockscreen_opt_in();
+			bool cur_screen_on = false, cur_ui_locked = false;
+			rw_sb_query_lock_and_backlight_sync(&cur_screen_on, &cur_ui_locked);
+			recheck.mode_kind = (int)cur_m;
+			recheck.lockscreen_opt_in = cur_ls;
+			recheck.mode_ready = rw_mode_ready(cur_m);
+			recheck.screen_is_on = cur_screen_on;
+			recheck.ui_is_locked = cur_ui_locked;
 			rw_bio_query_keystore_telemetry(&recheck.ks);
 			recheck.now_ms = rw_bio_mono_ms();
 			recheck.last_fail_ms = 0ULL;
 			if (rw_bio_lockscreen_gate_decide(&recheck) == RW_BIO_LS_ALLOW_AFU) {
 				rw_bio_log("redwood_bio[SpringBoard]: AFU convenience unlock granted (mode=%d score=%.3f)\n",
-				    (int)m, score);
+				    (int)cur_m, score);
 				rw_sb_request_convenience_unlock_main();
 				unlocked_now = true;
 			}
@@ -1394,13 +1443,22 @@ rw_sb_reconcile_on_queue(void)
 		return;
 	}
 	if (act == RW_BIO_SB_ACT_ARM) {
+		rw_sb_disarm_os_observers_on_queue();
 		notify_handler_t on_os_evt = ^(int tok) {
 			(void)tok;
 			rw_sb_try_eval_on_queue();
 		};
-		(void)notify_register_dispatch(RW_BIO_NOTIFY_SB_LOCKSTATE, &g_sb_tok_lock, g_sb_bio_queue, on_os_evt);
-		(void)notify_register_dispatch(RW_BIO_NOTIFY_SB_BLANKED, &g_sb_tok_blank, g_sb_bio_queue, on_os_evt);
-		(void)notify_register_dispatch(RW_BIO_NOTIFY_KEYBAG_LOCK, &g_sb_tok_keybag, g_sb_bio_queue, on_os_evt);
+		uint32_t armed_cnt = 0u;
+		if (notify_register_dispatch(RW_BIO_NOTIFY_SB_LOCKSTATE, &g_sb_tok_lock, g_sb_bio_queue, on_os_evt) == NOTIFY_STATUS_OK) {
+			armed_cnt++;
+		}
+		if (notify_register_dispatch(RW_BIO_NOTIFY_SB_BLANKED, &g_sb_tok_blank, g_sb_bio_queue, on_os_evt) == NOTIFY_STATUS_OK) {
+			armed_cnt++;
+		}
+		if (notify_register_dispatch(RW_BIO_NOTIFY_KEYBAG_LOCK, &g_sb_tok_keybag, g_sb_bio_queue, on_os_evt) == NOTIFY_STATUS_OK) {
+			armed_cnt++;
+		}
+		g_sb_watch.os_observers_active = armed_cnt;
 		rw_bio_log("redwood_bio[SpringBoard]: armed event-driven AFU observers (mode=%d os_observers=%u idle_poll_hz=0)\n",
 		    (int)m, g_sb_watch.os_observers_active);
 		rw_sb_try_eval_on_queue();
@@ -1551,6 +1609,7 @@ rw_pabs_enroll_face_tapped(id self, SEL _cmd, id spec)
 		return;
 	}
 	__atomic_store_n(&g_settings_enroll_cancel, 0, __ATOMIC_RELEASE);
+	__weak id weakSelf = self;
 
 	id progressAlert = rw_settings_present_alert(
 	    self,
@@ -1569,31 +1628,50 @@ rw_pabs_enroll_face_tapped(id self, SEL _cmd, id spec)
 		if (rc == RW_BIO_FACE_OK) {
 			int cur = (int)rw_read_active_mode();
 			int next = rw_bio_settings_on_face_enrolled(cur);
-			(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
-			rw_bio_log("redwood_bio[Preferences]: enrolled local 2D face poses=%d self_cos=%.3f mode=%s\n",
-			    added, sim, rw_bio_settings_mode_to_cstr(next));
+			int wrc = rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+			rw_bio_log("redwood_bio[Preferences]: enrolled local 2D face poses=%d self_cos=%.3f mode=%s write_rc=%d\n",
+			    added, sim, rw_bio_settings_mode_to_cstr(next), wrc);
 		} else {
 			rw_bio_log("redwood_bio[Preferences]: local 2D face enroll exited rc=%d\n", rc);
 		}
 		dispatch_async(dispatch_get_main_queue(), ^{
+			__block bool finished = false;
 			void (^finishUI)(void) = ^{
+				if (finished) {
+					return;
+				}
+				finished = true;
 				__atomic_store_n(&g_settings_enrolling, 0, __ATOMIC_RELEASE);
-				rw_settings_reload_vc(self);
+				id strongSelf = weakSelf;
+				if (strongSelf == nil) {
+					return;
+				}
+				rw_settings_reload_vc(strongSelf);
 				if (rc == RW_BIO_FACE_ERR_CANCELLED) {
 					return;
+				}
+				/* Guard against presenting alert on a view controller already popped from navigation stack */
+				SEL vSel = sel_registerName("viewIfLoaded");
+				SEL wSel = sel_registerName("window");
+				if ([strongSelf respondsToSelector:vSel]) {
+					id v = ((id (*)(id, SEL))objc_msgSend)(strongSelf, vSel);
+					if (v == nil || ([v respondsToSelector:wSel] &&
+					    ((id (*)(id, SEL))objc_msgSend)(v, wSel) == nil)) {
+						return;
+					}
 				}
 				if (rc == RW_BIO_FACE_OK) {
 					NSString *msg = [NSString stringWithFormat:
 					    @"已原子保存 %d 帧本地面容模板（不经过 Apple SEP）。可在下方开关中按需启用 App 认证或首次密码解锁后的便捷解锁。",
 					    added];
-					(void)rw_settings_present_alert(self, @"本地面容已设置", msg,
+					(void)rw_settings_present_alert(strongSelf, @"本地面容已设置", msg,
 					    @"好", NO, nil, nil, nil);
 				} else if (rc == RW_BIO_FACE_ERR_QUALITY) {
-					(void)rw_settings_present_alert(self, @"未能采集清晰画面",
+					(void)rw_settings_present_alert(strongSelf, @"未能采集清晰画面",
 					    @"光线偏暗或面部特征不清晰，前摄已自动断电。请在明亮环境中重试。",
 					    @"好", NO, nil, nil, nil);
 				} else {
-					(void)rw_settings_present_alert(self, @"无法打开前置摄像头",
+					(void)rw_settings_present_alert(strongSelf, @"无法打开前置摄像头",
 					    @"前置摄像头忙或不可用，设备已安全释放，请关闭占用相机的应用后重试。",
 					    @"好", NO, nil, nil, nil);
 				}
@@ -1619,6 +1697,7 @@ rw_pabs_remove_face_tapped(id self, SEL _cmd, id spec)
 {
 	(void)_cmd;
 	(void)spec;
+	__weak id weakSelf = self;
 	(void)rw_settings_present_alert(
 	    self,
 	    @"移除本地面容",
@@ -1628,10 +1707,10 @@ rw_pabs_remove_face_tapped(id self, SEL _cmd, id spec)
 		(void)unlink(RW_BIO_TEMPLATE_PATH);
 		int cur = (int)rw_read_active_mode();
 		int next = rw_bio_settings_on_face_removed(cur);
-		(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
-		rw_bio_log("redwood_bio[Preferences]: removed local 2D face template -> mode=%s\n",
-		    rw_bio_settings_mode_to_cstr(next));
-		rw_settings_reload_vc(self);
+		int wrc = rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+		rw_bio_log("redwood_bio[Preferences]: removed local 2D face template -> mode=%s write_rc=%d\n",
+		    rw_bio_settings_mode_to_cstr(next), wrc);
+		rw_settings_reload_vc(weakSelf);
 	    },
 	    @"取消", nil);
 }
@@ -1656,9 +1735,9 @@ rw_pabs_set_ufp_enabled(id self, SEL _cmd, id val, id spec)
 	int cur = (int)rw_read_active_mode();
 	bool face_ok = rw_face_template_ready();
 	int next = rw_bio_settings_on_ufp_toggled(cur, face_ok, on);
-	(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
-	rw_bio_log("redwood_bio[Preferences]: ufp_toggle=%d -> mode=%s\n",
-	    on ? 1 : 0, rw_bio_settings_mode_to_cstr(next));
+	int wrc = rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+	rw_bio_log("redwood_bio[Preferences]: ufp_toggle=%d -> mode=%s write_rc=%d\n",
+	    on ? 1 : 0, rw_bio_settings_mode_to_cstr(next), wrc);
 	rw_settings_reload_vc(self);
 }
 
@@ -1681,9 +1760,9 @@ rw_pabs_set_app_auth_enabled(id self, SEL _cmd, id val, id spec)
 	int cur = (int)rw_read_active_mode();
 	bool face_ok = rw_face_template_ready();
 	int next = rw_bio_settings_on_app_auth_toggled(cur, face_ok, on);
-	(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
-	rw_bio_log("redwood_bio[Preferences]: app_auth_toggle=%d -> mode=%s\n",
-	    on ? 1 : 0, rw_bio_settings_mode_to_cstr(next));
+	int wrc = rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+	rw_bio_log("redwood_bio[Preferences]: app_auth_toggle=%d -> mode=%s write_rc=%d\n",
+	    on ? 1 : 0, rw_bio_settings_mode_to_cstr(next), wrc);
 	rw_settings_reload_vc(self);
 }
 
@@ -1705,8 +1784,9 @@ rw_pabs_set_lockscreen_enabled(id self, SEL _cmd, id val, id spec)
 	    ([val boolValue] != NO) : false;
 	bool new_ls = false;
 	(void)rw_bio_settings_on_lockscreen_toggled((int)rw_read_active_mode(), on, &new_ls);
-	(void)rw_bio_write_lockscreen_opt_file(new_ls);
-	rw_bio_log("redwood_bio[Preferences]: lockscreen_afu_toggle=%d\n", new_ls ? 1 : 0);
+	int wrc = rw_bio_write_lockscreen_opt_file(new_ls);
+	rw_bio_log("redwood_bio[Preferences]: lockscreen_afu_toggle=%d write_rc=%d\n",
+	    new_ls ? 1 : 0, wrc);
 	rw_settings_reload_vc(self);
 }
 
