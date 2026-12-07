@@ -4777,6 +4777,10 @@ sp_apply_dyn_3a_locked(const struct spg3_3a_params *a)
 static pthread_mutex_t g_swreg_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct cam3ad_client g_swreg_cli;
 static bool g_swreg_cli_inited = false;
+static pthread_mutex_t g_udc_bridge_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct cam3ad_client g_udc_bridge_cli;
+static bool g_udc_bridge_cli_inited = false;
+static uint64_t g_udc_bridge_seq = 0ULL;
 static bool g_m4_still_active = false;
 static uint32_t g_m4_consec_fails = 0u;
 static bool g_m4_breaker_tripped = false;
@@ -6107,6 +6111,84 @@ isp_spectra_render_still_hdr_nv12(const struct isp *isp, const struct redwood_ca
 	return ok;
 }
 
+static void
+sp_udc_stock_bridge_log_cb(void *ctx, const char *msg)
+{
+	(void)ctx;
+	if (msg != NULL && msg[0] != '\0') {
+		redwood_camera_say("%s", msg);
+	}
+}
+
+static int32_t
+sp_udc_stock_rpc_bridge_cb(void *ctx,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset, bool use_custom,
+    float sat_max, float roi_reserve, float manual_add,
+    const int32_t roi4[4], uint32_t *out_backend_flags)
+{
+	if (out_backend_flags != NULL) {
+		*out_backend_flags = 0u;
+	}
+	if (y == NULL || uv == NULL ||
+	    y_stride > (size_t)UINT32_MAX || uv_stride > (size_t)UINT32_MAX) {
+		return ISP_UDC_STOCK_ERR_INVALID;
+	}
+	const bool repacked = (y_stride != (size_t)width || uv_stride != (size_t)width ||
+	    uv != y + (size_t)width * (size_t)height);
+
+	cam3ad_udc_dehaze_resp_t resp;
+	memset(&resp, 0, sizeof(resp));
+
+	pthread_mutex_lock(&g_udc_bridge_lock);
+	struct cam3ad_client *cli = (struct cam3ad_client *)ctx;
+	if (cli == NULL) {
+		if (!g_udc_bridge_cli_inited) {
+			cam3ad_client_init(&g_udc_bridge_cli);
+			g_udc_bridge_cli_inited = true;
+		}
+		cli = &g_udc_bridge_cli;
+	}
+	uint64_t seq = ++g_udc_bridge_seq;
+	bool ok = cam3ad_client_udc_dehaze_nv12_roi(cli, seq,
+	    y, (uint32_t)y_stride, uv, (uint32_t)uv_stride,
+	    width, height, preset, use_custom,
+	    sat_max, roi_reserve, manual_add, roi4, &resp);
+	pthread_mutex_unlock(&g_udc_bridge_lock);
+
+	int32_t eff_status = ok ? resp.status
+	    : ((resp.status < 0) ? resp.status : ISP_UDC_STOCK_ERR_RUNTIME);
+	uint32_t eff_stock = ok ? resp.used_stock_so : 0u;
+	if (!ok && resp.status == 0 && resp.used_stock_so != 1u) {
+		/* Preserve explicit Stock-First silent-downgrade rejection -> ERR_ABI_FLAG (-7) */
+		eff_status = 0;
+		eff_stock = resp.used_stock_so;
+	}
+	int32_t rc = isp_udc_stock_bridge_map_cam3ad_reply(
+	    eff_status, eff_stock, repacked, out_backend_flags);
+	if (rc != ISP_UDC_STOCK_OK) {
+		redwood_camera_say(
+		    "udc-stock-rpc: WARN Stock libdehaze_nvx.so RPC failed "
+		    "(rc=%d rpc_status=%d used_stock_so=%u %ux%u preset=%u rss=%uKB)",
+		    rc, resp.status, resp.used_stock_so, width, height, preset, resp.rss_kb);
+	}
+	return rc;
+}
+
+bool
+isp_spectra_bind_udc_stock_rpc(void)
+{
+	return isp_udc_stock_bridge_bind_rpc(
+	    sp_udc_stock_rpc_bridge_cb, NULL, sp_udc_stock_bridge_log_cb, NULL);
+}
+
+__attribute__((constructor))
+static void
+sp_udc_stock_bridge_auto_bind_ctor(void)
+{
+	(void)isp_spectra_bind_udc_stock_rpc();
+}
+
 void
 isp_spectra_shutdown(void)
 {
@@ -6132,6 +6214,13 @@ isp_spectra_shutdown(void)
 		g_swreg_cli_inited = false;
 	}
 	pthread_mutex_unlock(&g_swreg_lock);
+
+	pthread_mutex_lock(&g_udc_bridge_lock);
+	if (g_udc_bridge_cli_inited) {
+		cam3ad_client_close(&g_udc_bridge_cli);
+		g_udc_bridge_cli_inited = false;
+	}
+	pthread_mutex_unlock(&g_udc_bridge_lock);
 }
 
 #endif /* !CAMERA_ISP_SPECTRA_HOST_TEST */

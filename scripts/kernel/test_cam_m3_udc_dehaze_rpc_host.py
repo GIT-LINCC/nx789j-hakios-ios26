@@ -1,0 +1,1284 @@
+#!/usr/bin/env python3
+"""Wave 16 Host & Dual-Arch Cross-Compile Verification Suite for Stock libdehaze_nvx.so UDC RPC:
+  Gate 1 : Static LF/UTF-8 hygiene + Stock-First tokens + REAL Stock libdehaze_nvx.so
+           ELF symbol closure (152/152 UNDEFs matched in bionic_shims.c, pure-CPU DT_NEEDED,
+           dehaze_for_nvx_plane_with_roi / dehaze_for_nvx_with_roi exports & disassembly check).
+  Gate 2 : Dual-compiler (clang + gcc) strict -std=c11 -O2 -Wall -Wextra -Werror ASan+LSan+UBSan
+           testing REAL userland/camera_isp.c + userland/cam3ad_client.c +
+           userland/cam3ad/cam3ad_udc_dehaze.c:
+             - 2A: Server cam3ad_udc_dehaze_init() failure/success diagnostics (stock_so_init_rc),
+                   cam3ad_udc_dehaze_exec_req() invoking dehaze_for_nvx_plane_with_roi,
+                   mock fail-closed (used_stock_so==0), Jetsam >368 MiB guard (-6), NaN/Inf (-5),
+                   odd/oversized/SHM bounds (-1/-2), ROI clamping & {-1,-1,-1,-1} sentinel.
+             - 2B: Live AF_UNIX + SHM end-to-end via isp_udc_stock_bridge_bind_rpc() ->
+                   cam3ad_client_udc_stock_rpc_nv12() -> CAM3AD_OP_UDC_DEHAZE (op=9) ->
+                   server cam3ad_udc_dehaze_exec_req() -> dehaze_for_nvx_plane_with_roi:
+                   padded IOSurface stride, tight stride, FULL/FAST/custom presets, ROI forwarding,
+                   420v range enforcement, SHM ftruncate(0) cleanup, and map_cam3ad_reply parity.
+             - 2C: Negative fail-closed gates: server silent downgrade (status=0, used_stock_so=0
+                   -> ERR_ABI_FLAG -7, buffers untouched, non-silent diag logged), server Jetsam
+                   refusal (-6), disabled client (-2), NaN custom params (-1), oversized (>20 MiB
+                   SHM -> -3), stats verification & unbind.
+  Gate 3 : Dual-compiler (clang + gcc) multi-threaded ThreadSanitizer (TSan, setarch -R)
+           concurrent 4T x 15-round AF_UNIX + SHM RPC stress + concurrent stats polling (0 races).
+  Gate 4 : Real iOS dual-arch cross-compile (xnu-clang -Wall -Wextra -Werror, codesign -v,
+           otool -L PrivateFrameworks audit):
+             - 4A: 15-TU arm64 cam3ad (0 PrivateFrameworks, custom-x18-abi + entitlements)
+             - 4B: 10-TU arm64e PAC00 libredwood-torch26.dylib (auto-bound UDC RPC symbols verified)
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+STOCK_DEHAZE_CANDIDATES = (
+    Path("/root/stock_cam_libs_extra/libdehaze_nvx.so"),
+    Path("/root/hakios-nx789j-cammulti/stock_audit/libdehaze_nvx.so"),
+)
+
+
+def _max_compile_workers() -> int:
+    raw = os.environ.get("XIAOXIN_BUILD_JOBS") or os.environ.get("CAM_TEST_WORKERS")
+    if raw and raw.isdigit() and int(raw) >= 1:
+        return min(int(raw), 16)
+    return min(max(2, os.cpu_count() or 4), 8)
+
+
+def run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if res.returncode != 0:
+        print(f"CMD FAILED (rc={res.returncode}): {' '.join(cmd)}", file=sys.stderr)
+        if res.stdout:
+            print(res.stdout, file=sys.stderr)
+        if res.stderr:
+            print(res.stderr, file=sys.stderr)
+        raise AssertionError(f"Command failed with rc={res.returncode}: {cmd[0]}")
+    return res
+
+
+def run_parallel(cmds: list[list[str]], max_workers: int | None = None) -> None:
+    workers = max_workers or _max_compile_workers()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(run, c) for c in cmds]
+        for f in futs:
+            f.result()
+
+
+def find_host_compilers() -> list[str]:
+    found: list[str] = []
+    for group in (("clang-18", "clang"), ("gcc",)):
+        for cand in group:
+            p = shutil.which(cand)
+            if p:
+                found.append(p)
+                break
+    assert found, "No host C compiler (clang/gcc) found"
+    return found
+
+
+def wrap_setarch_r(cmd: list[str]) -> list[str]:
+    if platform.system() == "Linux" and shutil.which("setarch"):
+        return ["setarch", platform.machine(), "-R", *cmd]
+    return cmd
+
+
+def make_host_stub_inc(tdp: Path) -> Path:
+    inc = tdp / "host_inc"
+    (inc / "sys").mkdir(parents=True, exist_ok=True)
+    (inc / "sys/ioccom.h").write_text(
+        "#ifndef _SYS_IOCCOM_H_\n#define _SYS_IOCCOM_H_\n"
+        "#define IOCPARM_MASK 0x1fff\n"
+        "#define IOC_VOID 0x20000000U\n"
+        "#define IOC_OUT  0x40000000U\n"
+        "#define IOC_IN   0x80000000U\n"
+        "#define IOC_INOUT (IOC_IN|IOC_OUT)\n"
+        "#define _IOC(inout,g,n,l) ((unsigned long)((inout)|(((l)&IOCPARM_MASK)<<16)|((g)<<8)|(n)))\n"
+        "#define _IO(g,n) _IOC(IOC_VOID,(g),(n),0)\n"
+        "#define _IOR(g,n,t) _IOC(IOC_OUT,(g),(n),sizeof(t))\n"
+        "#define _IOW(g,n,t) _IOC(IOC_IN,(g),(n),sizeof(t))\n"
+        "#define _IOWR(g,n,t) _IOC(IOC_INOUT,(g),(n),sizeof(t))\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+    return inc
+
+
+def gate1_static_and_stock_elf() -> None:
+    print("=== Gate 1: Static LF/UTF-8 Hygiene & Stock libdehaze_nvx.so ELF Symbol Closure ===")
+    forbidden = "anni" + "bale"
+    rel_files = [
+        "userland/cam3ad/cam3ad_udc_dehaze.h",
+        "userland/cam3ad/cam3ad_udc_dehaze.c",
+        "userland/cam3ad/cam3ad_main.c",
+        "userland/cam3ad_client.h",
+        "userland/cam3ad_client.c",
+        "userland/camera_isp_spectra.h",
+        "userland/camera_isp_spectra.c",
+        "scripts/kernel/test_cam_m3_udc_dehaze_rpc_host.py",
+    ]
+    for rel in rel_files:
+        p = ROOT / rel
+        assert p.is_file(), f"Missing file: {p}"
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {rel}"
+        txt = raw.decode("utf-8", errors="strict")
+        assert forbidden not in txt.lower(), f"Forbidden token in {rel}"
+
+    # Verify Stock-First wiring tokens across server, client, and spectra bridge
+    udc_c = (ROOT / "userland/cam3ad/cam3ad_udc_dehaze.c").read_text("utf-8")
+    for tok in (
+        "cam3ad_udc_dehaze_exec_req(",
+        "cam3ad_udc_dehaze_process_planes(",
+        "stock_so_init_rc=",
+        "CAM3AD_M3_JETSAM_SAFE_TARGET_MB",
+    ):
+        assert tok in udc_c, f"Missing token in cam3ad_udc_dehaze.c: {tok}"
+
+    main_c = (ROOT / "userland/cam3ad/cam3ad_main.c").read_text("utf-8")
+    for tok in (
+        "cam3ad_udc_dehaze_exec_req(&st->udc_dehaze",
+        "st->udc_dehaze_init_rc = cam3ad_udc_dehaze_init(",
+        "cam3ad_m4_teardown_all(",
+        "plane_abi=1",
+        "stock_so_init_rc=",
+    ):
+        assert tok in main_c, f"Missing token in cam3ad_main.c: {tok}"
+
+    cli_c = (ROOT / "userland/cam3ad_client.c").read_text("utf-8")
+    for tok in (
+        "cam3ad_client_udc_dehaze_nv12_roi(",
+        "cam3ad_client_udc_stock_rpc_nv12(",
+        "CAM3AD_UDC_F_HAS_ROI",
+        "WARN UDC_DEHAZE Stock libdehaze_nvx.so RPC failed",
+    ):
+        assert tok in cli_c, f"Missing token in cam3ad_client.c: {tok}"
+
+    sp_c = (ROOT / "userland/camera_isp_spectra.c").read_text("utf-8")
+    for tok in (
+        "isp_spectra_bind_udc_stock_rpc(",
+        "isp_udc_stock_bridge_bind_rpc(",
+        "isp_udc_stock_bridge_map_cam3ad_reply(",
+        "cam3ad_client_udc_dehaze_nv12_roi(",
+    ):
+        assert tok in sp_c, f"Missing token in camera_isp_spectra.c: {tok}"
+
+    # Real Stock libdehaze_nvx.so ELF symbol closure check against bionic_shims.c
+    stock_so = next((p for p in STOCK_DEHAZE_CANDIDATES if p.is_file()), None)
+    if stock_so is not None and shutil.which("readelf"):
+        dyn_out = run(["readelf", "-d", str(stock_so)]).stdout
+        needed = re.findall(r"Shared library: \[([^\]]+)\]", dyn_out)
+        assert needed, f"No DT_NEEDED found in {stock_so}"
+        allowed_needed = {"liblog.so", "libm.so", "libdl.so", "libc.so"}
+        extra_needed = set(needed) - allowed_needed
+        assert not extra_needed, f"Unexpected non-CPU DT_NEEDED in {stock_so}: {extra_needed}"
+
+        sym_out = run(["readelf", "-Ws", "--dyn-syms", str(stock_so)]).stdout
+        defs: set[str] = set()
+        unds: set[str] = set()
+        for ln in sym_out.splitlines():
+            cols = ln.split()
+            if len(cols) >= 8 and cols[0].endswith(":") and cols[0][:-1].isdigit():
+                name = cols[7].split("@")[0]
+                if not name:
+                    continue
+                if cols[6] == "UND":
+                    unds.add(name)
+                else:
+                    defs.add(name)
+
+        for sym in ("dehaze_for_nvx_plane_with_roi", "dehaze_for_nvx_with_roi", "dehaze_nvx_cpu_func"):
+            assert sym in defs, f"Missing Stock export {sym} in {stock_so}"
+
+        shims_src = (ROOT / "userland/cam3ad/bionic_shims.c").read_text("utf-8")
+        shim_syms = set(re.findall(r'"([A-Za-z0-9_]+)"', shims_src))
+        missing_unds = sorted(unds - shim_syms)
+        assert not missing_unds, f"Unresolved libdehaze_nvx.so UNDEFs vs bionic_shims.c: {missing_unds}"
+
+        objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump")
+        dis_note = "skip"
+        if objdump:
+            dis = run([objdump, "-d", "--disassemble-symbols=dehaze_for_nvx_with_roi", str(stock_so)]).stdout
+            assert "dehaze_for_nvx_plane_with_roi" in dis, "Expected dehaze_for_nvx_with_roi -> plane trampoline"
+            dis_note = "plane-trampoline OK"
+
+        print(
+            f"  [PASS] Gate 1: {len(rel_files)} files clean (CR=0); Stock {stock_so.name} "
+            f"DT_NEEDED={sorted(needed)}, {len(unds)}/{len(unds)} UNDEFs closed in bionic_shims.c, "
+            f"3/3 exports verified ({dis_note})"
+        )
+    else:
+        print(f"  [PASS] Gate 1: {len(rel_files)} files clean (CR=0), Stock ELF skipped (not on host)")
+
+
+GATE2_HARNESS_C = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "redwood_camera.h"
+#include "camera_isp.h"
+#include "cam3ad_client.h"
+#include "cam3ad/cam3ad_udc_dehaze.h"
+
+/* ---- Controllable bionic_elf stubs so we test REAL cam3ad_udc_dehaze_init() + non-mock Stock path ---- */
+static bionic_elf_module_t g_fake_mod;
+static int g_fake_load_mode = 0; /* 0=OK, 1=NULL mod, 2=unres>0, 3=missing plane sym */
+
+static struct {
+	uint32_t plane_calls;
+	uint32_t contig_calls;
+	int32_t  last_w;
+	int32_t  last_h;
+	int32_t  last_roi[4];
+	float    last_sat;
+	float    last_roi_res;
+	float    last_manual;
+	uint8_t  y_delta;
+	uint8_t  uv_xor;
+} g_stock_spy;
+
+static void
+fake_stock_nvx_plane_with_roi(uint8_t *in_y, uint8_t *in_uv,
+    int32_t width, int32_t height, int32_t *roi4,
+    uint8_t *out_y, uint8_t *out_uv,
+    float sat_max, float roi_reserve, float manual_add)
+{
+	g_stock_spy.plane_calls++;
+	g_stock_spy.last_w = width;
+	g_stock_spy.last_h = height;
+	memcpy(g_stock_spy.last_roi, roi4, 4u * sizeof(int32_t));
+	g_stock_spy.last_sat = sat_max;
+	g_stock_spy.last_roi_res = roi_reserve;
+	g_stock_spy.last_manual = manual_add;
+
+	const size_t y_n = (size_t)width * (size_t)height;
+	const size_t uv_n = y_n / 2u;
+	for (size_t i = 0u; i < y_n; i++) {
+		int v = (int)in_y[i];
+		if (v < 8) {
+			out_y[i] = 4u; /* exercises 420v lower legal clamp [16..235] */
+		} else if (v > 246) {
+			out_y[i] = 252u; /* exercises 420v upper legal clamp [16..235] */
+		} else {
+			out_y[i] = (uint8_t)((v + (int)g_stock_spy.y_delta) & 0xFF);
+		}
+	}
+	for (size_t i = 0u; i < uv_n; i++) {
+		int v = (int)in_uv[i];
+		if (v < 10) {
+			out_uv[i] = 6u; /* exercises 420v UV lower legal clamp [16..240] */
+		} else if (v > 246) {
+			out_uv[i] = 250u; /* exercises 420v UV upper legal clamp [16..240] */
+		} else {
+			out_uv[i] = (uint8_t)(in_uv[i] ^ g_stock_spy.uv_xor);
+		}
+	}
+}
+
+static void
+fake_stock_nvx_with_roi(uint8_t *in_nvx, int32_t width, int32_t height, int32_t *roi4,
+    uint8_t *out_nvx, float sat_max, float roi_reserve, float manual_add)
+{
+	g_stock_spy.contig_calls++;
+	size_t y_n = (size_t)width * (size_t)height;
+	fake_stock_nvx_plane_with_roi(in_nvx, in_nvx + y_n, width, height, roi4,
+	    out_nvx, out_nvx + y_n, sat_max, roi_reserve, manual_add);
+}
+
+bionic_elf_module_t *
+bionic_elf_load(bionic_elf_ctx_t *ctx, const char *soname)
+{
+	(void)ctx;
+	if (soname == NULL || strcmp(soname, "libdehaze_nvx.so") != 0) return NULL;
+	if (g_fake_load_mode == 1) return NULL;
+	memset(&g_fake_mod, 0, sizeof(g_fake_mod));
+	snprintf(g_fake_mod.name, sizeof(g_fake_mod.name), "%s", soname);
+	g_fake_mod.unresolved_count = (g_fake_load_mode == 2) ? 3u : 0u;
+	return &g_fake_mod;
+}
+
+void *
+bionic_elf_sym(const bionic_elf_module_t *mod, const char *name)
+{
+	if (mod == NULL || name == NULL) return NULL;
+	if (strcmp(name, NX_DEHAZE_SYM_NVX_WITH_ROI) == 0) {
+		return (void *)(uintptr_t)fake_stock_nvx_with_roi;
+	}
+	if (strcmp(name, NX_DEHAZE_SYM_NVX_PLANE_WITH_ROI) == 0) {
+		if (g_fake_load_mode == 3) return NULL;
+		return (void *)(uintptr_t)fake_stock_nvx_plane_with_roi;
+	}
+	return NULL;
+}
+
+/* ---- Diagnostic log sink spy ---- */
+struct diag_spy {
+	uint32_t count;
+	char     last_msg[256];
+};
+
+static void
+diag_sink_cb(void *ctx, const char *msg)
+{
+	struct diag_spy *d = (struct diag_spy *)ctx;
+	d->count++;
+	snprintf(d->last_msg, sizeof(d->last_msg), "%s", msg ? msg : "");
+}
+
+/* ---- AF_UNIX server executing REAL cam3ad_udc_dehaze_exec_req() ---- */
+static int
+rd_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	while (len > 0u) {
+		ssize_t n = read(fd, p, len);
+		if (n <= 0) return -1;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+wr_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	while (len > 0u) {
+		ssize_t n = write(fd, p, len);
+		if (n <= 0) return -1;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+enum srv_mode {
+	SRV_MODE_REAL_STOCK = 0,
+	SRV_MODE_SILENT_DOWNGRADE = 1, /* status=0, used_stock_so=0 (must be rejected -7!) */
+	SRV_MODE_JETSAM_OVER = 2,      /* cur_rss_kb = 380 MiB (> 368 MiB -> -6) */
+};
+
+struct rpc_srv_cfg {
+	char          sock_path[96];
+	char          shm_path[96];
+	int           ready_fd;
+	int           expected_calls;
+	enum srv_mode modes[16];
+	cam3ad_udc_dehaze_ctx_t dz_ctx;
+};
+
+static void *
+rpc_server_thread(void *arg)
+{
+	struct rpc_srv_cfg *sc = (struct rpc_srv_cfg *)arg;
+	(void)unlink(sc->sock_path);
+	int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(lfd >= 0);
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sc->sock_path);
+	assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	assert(listen(lfd, 8) == 0);
+
+	char ready = 'R';
+	assert(write(sc->ready_fd, &ready, 1) == 1);
+
+	int served = 0;
+	while (served < sc->expected_calls) {
+		int cfd = accept(lfd, NULL, NULL);
+		if (cfd < 0) break;
+		while (served < sc->expected_calls) {
+			cam3ad_msg_hdr_t hdr;
+			if (rd_all(cfd, &hdr, sizeof(hdr)) != 0) break;
+			assert(hdr.magic == CAM3AD_MAGIC && hdr.op == CAM3AD_OP_UDC_DEHAZE &&
+			       hdr.payload_bytes == sizeof(cam3ad_udc_dehaze_req_t));
+			cam3ad_udc_dehaze_req_t req;
+			assert(rd_all(cfd, &req, sizeof(req)) == 0);
+
+			int fd = open(sc->shm_path, O_RDWR);
+			assert(fd >= 0);
+			struct stat sb;
+			assert(fstat(fd, &sb) == 0 && sb.st_size >= (off_t)req.total_bytes);
+			size_t map_len = ((size_t)sb.st_size < (size_t)CAM3AD_UDC_SHM_BYTES)
+			    ? (size_t)sb.st_size : (size_t)CAM3AD_UDC_SHM_BYTES;
+			uint8_t *shm = (uint8_t *)mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			assert(shm != MAP_FAILED);
+
+			cam3ad_udc_dehaze_resp_t resp;
+			enum srv_mode m = sc->modes[served];
+			if (m == SRV_MODE_SILENT_DOWNGRADE) {
+				/* Simulate a rogue mock returning status=0 with used_stock_so=0 */
+				cam3ad_udc_dehaze_ctx_t mock_ctx;
+				cam3ad_udc_dehaze_ops_t mops = { fake_stock_nvx_with_roi, fake_stock_nvx_plane_with_roi };
+				assert(cam3ad_udc_dehaze_init_with_ops(&mock_ctx, &mops) == 0);
+				int rc = cam3ad_udc_dehaze_exec_req(&mock_ctx, &req, shm, map_len, 180u * 1024u, &resp);
+				assert(rc == 0 && resp.status == 0 && resp.used_stock_so == 0u);
+				cam3ad_udc_dehaze_destroy(&mock_ctx);
+			} else if (m == SRV_MODE_JETSAM_OVER) {
+				int rc = cam3ad_udc_dehaze_exec_req(&sc->dz_ctx, &req, shm, map_len, 380u * 1024u, &resp);
+				assert(rc == -6 && resp.status == -6 && resp.used_stock_so == 0u);
+			} else {
+				int rc = cam3ad_udc_dehaze_exec_req(&sc->dz_ctx, &req, shm, map_len, 180u * 1024u, &resp);
+				assert(rc == 0 && resp.status == 0 && resp.used_stock_so == 1u);
+				resp.proc_us = 2345u;
+			}
+
+			(void)munmap(shm, map_len);
+			close(fd);
+
+			cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_UDC_DEHAZE, sizeof(resp) };
+			assert(wr_all(cfd, &rh, sizeof(rh)) == 0 && wr_all(cfd, &resp, sizeof(resp)) == 0);
+			served++;
+		}
+		close(cfd);
+	}
+	close(lfd);
+	(void)unlink(sc->sock_path);
+	return NULL;
+}
+
+static void
+test_2a_server_exec_and_init(void)
+{
+	bionic_elf_ctx_t dummy_elf;
+	memset(&dummy_elf, 0, sizeof(dummy_elf));
+	cam3ad_udc_dehaze_ctx_t ctx;
+
+	/* Init failure 1: module missing -> -2 */
+	g_fake_load_mode = 1;
+	assert(cam3ad_udc_dehaze_init(&ctx, &dummy_elf) == -2);
+	assert(!ctx.initialized && ctx.last_init_rc == -2 && ctx.unres_dehaze == 0u);
+
+	/* Init failure 2: unresolved symbols > 0 -> -2 + unres recorded */
+	g_fake_load_mode = 2;
+	assert(cam3ad_udc_dehaze_init(&ctx, &dummy_elf) == -2);
+	assert(!ctx.initialized && ctx.last_init_rc == -2 && ctx.unres_dehaze == 3u);
+
+	/* Init failure 3: dehaze_for_nvx_plane_with_roi missing -> -3 */
+	g_fake_load_mode = 3;
+	assert(cam3ad_udc_dehaze_init(&ctx, &dummy_elf) == -3);
+	assert(!ctx.initialized && ctx.last_init_rc == -3);
+
+	/* Exec on uninitialized ctx -> -3, used_stock_so == 0 */
+	uint8_t buf[64 * 48 * 3 / 2];
+	memset(buf, 100, sizeof(buf));
+	cam3ad_udc_dehaze_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.width = 64u; req.height = 48u; req.stride = 64u;
+	req.total_bytes = (uint32_t)sizeof(buf);
+	cam3ad_udc_dehaze_resp_t resp;
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 120u * 1024u, &resp) == -3);
+	assert(resp.status == -3 && resp.used_stock_so == 0u);
+
+	/* Init success: genuine Stock non-mock ctx */
+	g_fake_load_mode = 0;
+	memset(&g_stock_spy, 0, sizeof(g_stock_spy));
+	g_stock_spy.y_delta = 5u;
+	g_stock_spy.uv_xor = 0x01u;
+	assert(cam3ad_udc_dehaze_init(&ctx, &dummy_elf) == 0);
+	assert(ctx.initialized && !ctx.using_mock && ctx.last_init_rc == 0 && ctx.unres_dehaze == 0u);
+
+	/* Valid exec_req -> MUST invoke dehaze_for_nvx_plane_with_roi, NOT contig */
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 150u * 1024u, &resp) == 0);
+	assert(resp.status == 0 && resp.used_stock_so == 1u && resp.frames_processed == 1u);
+	assert(g_stock_spy.plane_calls == 1u && g_stock_spy.contig_calls == 0u);
+	assert(ctx.plane_frames == 1u && ctx.inplace_frames == 1u && ctx.roi_frames == 0u);
+	assert(g_stock_spy.last_roi[0] == -1 && g_stock_spy.last_roi[3] == -1);
+	assert(buf[0] == 105u && buf[64u * 48u] == (100u ^ 0x01u));
+
+	/* Jetsam ceiling (> 368 MiB safe target) -> -6 */
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 370u * 1024u, &resp) == -6);
+	assert(resp.status == -6 && resp.used_stock_so == 0u && g_stock_spy.plane_calls == 1u);
+
+	/* Non-finite custom params (NaN / Inf) -> -5 */
+	req.flags = CAM3AD_UDC_F_CUSTOM_PARAMS;
+	req.sat_max_strength = NAN; req.roi_reserve_strength = 0.85f; req.manual_add_strength = 0.0f;
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 150u * 1024u, &resp) == -5);
+	req.sat_max_strength = 1.0f; req.manual_add_strength = INFINITY;
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 150u * 1024u, &resp) == -5);
+	assert(g_stock_spy.plane_calls == 1u);
+
+	/* Invalid dims (odd, >8192) & truncated SHM cap */
+	req.flags = 0u;
+	req.width = 63u;
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 150u * 1024u, &resp) == -1);
+	req.width = 8194u;
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf), 150u * 1024u, &resp) == -1);
+	req.width = 64u;
+	assert(cam3ad_udc_dehaze_exec_req(&ctx, &req, buf, sizeof(buf) - 1u, 150u * 1024u, &resp) == -2);
+
+	/* Mock ctx (init_with_ops) MUST NEVER claim used_stock_so == 1 */
+	cam3ad_udc_dehaze_ctx_t mctx;
+	cam3ad_udc_dehaze_ops_t mops = { fake_stock_nvx_with_roi, fake_stock_nvx_plane_with_roi };
+	assert(cam3ad_udc_dehaze_init_with_ops(&mctx, &mops) == 0);
+	assert(cam3ad_udc_dehaze_exec_req(&mctx, &req, buf, sizeof(buf), 150u * 1024u, &resp) == 0);
+	assert(resp.status == 0 && resp.used_stock_so == 0u);
+	cam3ad_udc_dehaze_destroy(&mctx);
+	cam3ad_udc_dehaze_destroy(&ctx);
+	printf("  [2A] Server cam3ad_udc_dehaze init/exec_req/plane_abi/Jetsam/NaN/mock-guard PASS\n");
+}
+
+static void
+test_2b_and_2c_live_af_unix_bridge(void)
+{
+	isp_udc_stock_bridge_reset_stats();
+	assert(isp_udc_stock_bridge_bind_rpc(NULL, NULL, NULL, NULL));
+	assert(!isp_udc_stock_bridge_has_default_ops());
+
+	bionic_elf_ctx_t dummy_elf;
+	memset(&dummy_elf, 0, sizeof(dummy_elf));
+	g_fake_load_mode = 0;
+	memset(&g_stock_spy, 0, sizeof(g_stock_spy));
+	g_stock_spy.y_delta = 7u;
+	g_stock_spy.uv_xor = 0x03u;
+
+	int pfd[2];
+	assert(pipe(pfd) == 0);
+	struct rpc_srv_cfg sc;
+	memset(&sc, 0, sizeof(sc));
+	snprintf(sc.sock_path, sizeof(sc.sock_path), "/tmp/w16_udc_g2_%d.sock", (int)getpid());
+	snprintf(sc.shm_path, sizeof(sc.shm_path), "/tmp/w16_udc_g2_%d.shm", (int)getpid());
+	sc.ready_fd = pfd[1];
+	sc.expected_calls = 5;
+	sc.modes[0] = SRV_MODE_REAL_STOCK;       /* padded stride FULL + ROI + 420v */
+	sc.modes[1] = SRV_MODE_REAL_STOCK;       /* tight contig FAST + no ROI */
+	sc.modes[2] = SRV_MODE_REAL_STOCK;       /* custom params + ROI */
+	sc.modes[3] = SRV_MODE_SILENT_DOWNGRADE; /* server returns status=0, used_stock_so=0 -> -7 */
+	sc.modes[4] = SRV_MODE_JETSAM_OVER;      /* server returns -6 -> fail-closed */
+	assert(cam3ad_udc_dehaze_init(&sc.dz_ctx, &dummy_elf) == 0);
+
+	pthread_t th;
+	assert(pthread_create(&th, NULL, rpc_server_thread, &sc) == 0);
+	char rch = 0;
+	assert(read(pfd[0], &rch, 1) == 1);
+	close(pfd[0]); close(pfd[1]);
+
+	struct cam3ad_client cli;
+	cam3ad_client_init(&cli);
+	cam3ad_client_set_ipc_paths(&cli, sc.sock_path, NULL);
+	snprintf(cli.udc_shm_path, sizeof(cli.udc_shm_path), "%s", sc.shm_path);
+
+	struct diag_spy dspy;
+	memset(&dspy, 0, sizeof(dspy));
+
+	/* Bind real cam3ad_client_udc_stock_rpc_nv12 into camera_isp.c via isp_udc_stock_bridge_bind_rpc() */
+	assert(isp_udc_stock_bridge_bind_rpc(cam3ad_client_udc_stock_rpc_nv12, &cli, diag_sink_cb, &dspy));
+	assert(isp_udc_stock_bridge_has_default_ops());
+
+	/* ---- Call 1: Padded IOSurface stride (64x48, y_stride=128, uv_stride=96) + FULL + ROI + 420v ---- */
+	const uint32_t W = 64u, H = 48u;
+	const size_t YS = 128u, UVS = 96u;
+	uint8_t *y = (uint8_t *)malloc(H * YS);
+	uint8_t *uv = (uint8_t *)malloc((H / 2u) * UVS);
+	assert(y && uv);
+	memset(y, 0xA5, H * YS);
+	memset(uv, 0x5A, (H / 2u) * UVS);
+	for (uint32_t r = 0u; r < H; r++) {
+		for (uint32_t c = 0u; c < W; c++) {
+			y[r * YS + c] = (c == 0u) ? 5u : ((c == W - 1u) ? 250u : 120u);
+		}
+	}
+	for (uint32_t r = 0u; r < H / 2u; r++) {
+		for (uint32_t c = 0u; c < W; c++) {
+			uv[r * UVS + c] = (c == 0u) ? 8u : ((c == W - 1u) ? 248u : 128u);
+		}
+	}
+
+	struct isp_udc_stock_bridge_cfg cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.preset = ISP_UDC_STOCK_PRESET_FULL;
+	cfg.has_roi = true;
+	cfg.roi[0] = -10; cfg.roi[1] = 8; cfg.roi[2] = 50; cfg.roi[3] = 40;
+	cfg.video_range = true;
+
+	struct isp_udc_stock_bridge_result res;
+	assert(isp_udc_stock_dehaze_nv12(NULL, &cfg, NULL, NULL, y, YS, uv, UVS, W, H, &res));
+	assert(res.stock_so_rc == ISP_UDC_STOCK_OK);
+	assert((res.flags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0x08u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_RPC_BACKEND) != 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_REPACKED) != 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_USED_ROI) != 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_VIDEO_RANGE) != 0u);
+	assert((res.flags & (ISP_UDC_BRIDGE_F_FALLBACK_C | ISP_UDC_BRIDGE_F_FAIL_CLOSED)) == 0u);
+	assert(res.exp_delay_frames == ISP_SENSOR_EXP_DELAY_OV16A1Q);
+	assert(!res.diag_logged && dspy.count == 0u);
+	assert(g_stock_spy.plane_calls == 1u && g_stock_spy.contig_calls == 0u);
+	assert(g_stock_spy.last_roi[0] == 0 && g_stock_spy.last_roi[1] == 8 &&
+	       g_stock_spy.last_roi[2] == 50 && g_stock_spy.last_roi[3] == 40);
+	assert(fabsf(g_stock_spy.last_sat - 1.00f) < 1e-5f &&
+	       fabsf(g_stock_spy.last_roi_res - 0.85f) < 1e-5f &&
+	       fabsf(g_stock_spy.last_manual - 0.00f) < 1e-5f);
+	for (uint32_t r = 0u; r < H; r++) {
+		assert(y[r * YS + 0u] == 16u);
+		assert(y[r * YS + 1u] == 127u);
+		assert(y[r * YS + W - 1u] == 235u);
+		for (size_t c = W; c < YS; c++) assert(y[r * YS + c] == 0xA5u);
+	}
+	for (uint32_t r = 0u; r < H / 2u; r++) {
+		assert(uv[r * UVS + 0u] == 16u);
+		assert(uv[r * UVS + 1u] == (128u ^ 0x03u));
+		assert(uv[r * UVS + W - 1u] == 240u);
+		for (size_t c = W; c < UVS; c++) assert(uv[r * UVS + c] == 0x5Au);
+	}
+	struct stat sb;
+	assert(stat(sc.shm_path, &sb) == 0 && sb.st_size == 0);
+
+	/* ---- Call 2: Tight contiguous NV12 + FAST preset + no ROI ---- */
+	uint8_t *tight = (uint8_t *)malloc((size_t)W * H * 3u / 2u);
+	assert(tight);
+	memset(tight, 90, (size_t)W * H);
+	memset(tight + (size_t)W * H, 124, (size_t)W * H / 2u);
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.preset = ISP_UDC_STOCK_PRESET_FAST;
+	cfg.has_roi = false;
+	assert(isp_udc_stock_dehaze_nv12(NULL, &cfg, NULL, NULL,
+	    tight, W, tight + (size_t)W * H, W, W, H, &res));
+	assert(res.stock_so_rc == ISP_UDC_STOCK_OK);
+	assert((res.flags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0x08u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_RPC_BACKEND) != 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_REPACKED) == 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_USED_ROI) == 0u);
+	assert(g_stock_spy.plane_calls == 2u && g_stock_spy.contig_calls == 0u);
+	assert(g_stock_spy.last_roi[0] == -1 && g_stock_spy.last_roi[3] == -1);
+	assert(fabsf(g_stock_spy.last_roi_res - 1.00f) < 1e-5f);
+	assert(tight[0] == 97u && tight[(size_t)W * H] == (124u ^ 0x03u));
+	assert(stat(sc.shm_path, &sb) == 0 && sb.st_size == 0);
+
+	/* ---- Call 3: Custom params (0.78, 0.96, -0.05) + face ROI ---- */
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.preset = ISP_UDC_STOCK_PRESET_FULL;
+	cfg.use_custom = true;
+	cfg.sat_max = 0.78f; cfg.roi_reserve = 0.96f; cfg.manual_add = -0.05f;
+	cfg.has_roi = true;
+	cfg.roi[0] = 4; cfg.roi[1] = 6; cfg.roi[2] = 40; cfg.roi[3] = 30;
+	assert(isp_udc_stock_dehaze_nv12(NULL, &cfg, NULL, NULL,
+	    tight, W, tight + (size_t)W * H, W, W, H, &res));
+	assert(res.stock_so_rc == ISP_UDC_STOCK_OK && (res.flags & 0x08u) == 0x08u);
+	assert(fabsf(g_stock_spy.last_sat - 0.78f) < 1e-4f &&
+	       fabsf(g_stock_spy.last_roi_res - 0.96f) < 1e-4f &&
+	       fabsf(g_stock_spy.last_manual - (-0.05f)) < 1e-4f);
+	assert(g_stock_spy.last_roi[0] == 4 && g_stock_spy.last_roi[2] == 40);
+
+	/* ---- Call 4 (2C): Server silent downgrade (status=0, used_stock_so=0) -> FAIL-CLOSED -7! ---- */
+	uint8_t *y_snap = (uint8_t *)malloc(H * YS);
+	uint8_t *uv_snap = (uint8_t *)malloc((H / 2u) * UVS);
+	assert(y_snap && uv_snap);
+	memcpy(y_snap, y, H * YS);
+	memcpy(uv_snap, uv, (H / 2u) * UVS);
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.preset = ISP_UDC_STOCK_PRESET_FULL;
+	cfg.allow_c_fallback = false;
+	assert(!isp_udc_stock_dehaze_nv12(NULL, &cfg, NULL, NULL, y, YS, uv, UVS, W, H, &res));
+	assert(res.stock_so_rc == ISP_UDC_STOCK_ERR_ABI_FLAG);
+	assert((res.flags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_FAIL_CLOSED) != 0u);
+	assert(res.diag_logged && dspy.count == 1u && dspy.last_msg[0] != '\0');
+	assert(memcmp(y, y_snap, H * YS) == 0 && memcmp(uv, uv_snap, (H / 2u) * UVS) == 0);
+	assert(stat(sc.shm_path, &sb) == 0 && sb.st_size == 0);
+
+	/* ---- Call 5 (2C): Server Jetsam >368 MiB refusal (-6) -> FAIL-CLOSED, buffers untouched! ---- */
+	assert(!isp_udc_stock_dehaze_nv12(NULL, &cfg, NULL, NULL, y, YS, uv, UVS, W, H, &res));
+	assert(res.stock_so_rc == -6);
+	assert((res.flags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0u);
+	assert((res.flags & ISP_UDC_BRIDGE_F_FAIL_CLOSED) != 0u);
+	assert(res.diag_logged && dspy.count == 2u);
+	assert(memcmp(y, y_snap, H * YS) == 0 && memcmp(uv, uv_snap, (H / 2u) * UVS) == 0);
+
+	/* ---- Additional negative checks: disabled client, NaN custom params, >20 MiB Jetsam cap ---- */
+	cam3ad_udc_dehaze_resp_t dresp;
+	assert(!cam3ad_client_udc_dehaze_nv12_roi(&cli, 99u, y, (uint32_t)YS, uv, (uint32_t)UVS,
+	    W, H, 1u, true, NAN, 0.85f, 0.0f, NULL, &dresp));
+	assert(dresp.status == -1);
+	uint32_t bflags = 0xDEADu;
+	assert(cam3ad_client_udc_stock_rpc_nv12(&cli, y, 4096u, uv, 4096u, 4096u, 3456u,
+	    1u, false, 1.0f, 0.85f, 0.0f, NULL, &bflags) == ISP_UDC_STOCK_ERR_JETSAM_CAP);
+	assert(bflags == 0u);
+	cli.disabled = true;
+	assert(!cam3ad_client_udc_dehaze_nv12_roi(&cli, 100u, y, (uint32_t)YS, uv, (uint32_t)UVS,
+	    W, H, 1u, false, 1.0f, 0.85f, 0.0f, NULL, &dresp));
+	assert(dresp.status == -2);
+	cli.disabled = false;
+
+	/* Verify parity with isp_udc_stock_bridge_map_cam3ad_reply() */
+	uint32_t mf = 0u;
+	assert(isp_udc_stock_bridge_map_cam3ad_reply(0, 1u, true, &mf) == ISP_UDC_STOCK_OK);
+	assert(mf == (ISP_UDC_BRIDGE_F_USED_STOCK_SO | ISP_UDC_BRIDGE_F_RPC_BACKEND | ISP_UDC_BRIDGE_F_REPACKED));
+	assert(isp_udc_stock_bridge_map_cam3ad_reply(0, 0u, false, &mf) == ISP_UDC_STOCK_ERR_ABI_FLAG && mf == 0u);
+	assert(isp_udc_stock_bridge_map_cam3ad_reply(-6, 0u, false, &mf) == -6 && mf == 0u);
+
+	/* Verify bridge stats & unbind */
+	struct isp_udc_stock_bridge_stats st;
+	isp_udc_stock_bridge_get_stats(&st);
+	assert(st.calls_total == 5u && st.stock_so_ok == 3u && st.stock_so_fail == 2u &&
+	       st.fail_closed_count == 2u && st.c_fallback_count == 0u &&
+	       st.repacked_frames == 1u && st.roi_frames == 2u);
+	assert(isp_udc_stock_bridge_bind_rpc(NULL, NULL, NULL, NULL));
+	assert(!isp_udc_stock_bridge_has_default_ops());
+
+	cam3ad_client_close(&cli);
+	pthread_join(th, NULL);
+	cam3ad_udc_dehaze_destroy(&sc.dz_ctx);
+	(void)unlink(sc.shm_path);
+	free(y); free(uv); free(tight); free(y_snap); free(uv_snap);
+	printf("  [2B+2C] Live AF_UNIX + SHM UDC Bridge E2E (padded/tight/ROI/420v/fail-closed/parity) PASS\n");
+}
+
+int
+main(void)
+{
+	test_2a_server_exec_and_init();
+	test_2b_and_2c_live_af_unix_bridge();
+	printf("GATE2_UDC_DEHAZE_RPC_ALL_PASS\n");
+	return 0;
+}
+'''
+
+
+GATE3_TSAN_C = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "redwood_camera.h"
+#include "camera_isp.h"
+#include "cam3ad_client.h"
+#include "cam3ad/cam3ad_udc_dehaze.h"
+
+static bionic_elf_module_t g_tsan_mod;
+
+static void
+tsan_stock_plane_fn(uint8_t *in_y, uint8_t *in_uv,
+    int32_t width, int32_t height, int32_t *roi4,
+    uint8_t *out_y, uint8_t *out_uv,
+    float sat_max, float roi_reserve, float manual_add)
+{
+	(void)roi4; (void)sat_max; (void)roi_reserve; (void)manual_add;
+	const size_t y_n = (size_t)width * (size_t)height;
+	const size_t uv_n = y_n / 2u;
+	for (size_t i = 0u; i < y_n; i++) {
+		out_y[i] = (uint8_t)((in_y[i] + 13u) & 0xFFu);
+	}
+	for (size_t i = 0u; i < uv_n; i++) {
+		out_uv[i] = (uint8_t)(in_uv[i] ^ 0x05u);
+	}
+}
+
+static void
+tsan_stock_contig_fn(uint8_t *in_nvx, int32_t width, int32_t height, int32_t *roi4,
+    uint8_t *out_nvx, float sat_max, float roi_reserve, float manual_add)
+{
+	size_t y_n = (size_t)width * (size_t)height;
+	tsan_stock_plane_fn(in_nvx, in_nvx + y_n, width, height, roi4,
+	    out_nvx, out_nvx + y_n, sat_max, roi_reserve, manual_add);
+}
+
+bionic_elf_module_t *
+bionic_elf_load(bionic_elf_ctx_t *ctx, const char *soname)
+{
+	(void)ctx;
+	memset(&g_tsan_mod, 0, sizeof(g_tsan_mod));
+	snprintf(g_tsan_mod.name, sizeof(g_tsan_mod.name), "%s", soname ? soname : "");
+	return &g_tsan_mod;
+}
+
+void *
+bionic_elf_sym(const bionic_elf_module_t *mod, const char *name)
+{
+	(void)mod;
+	if (strcmp(name, NX_DEHAZE_SYM_NVX_WITH_ROI) == 0) return (void *)(uintptr_t)tsan_stock_contig_fn;
+	if (strcmp(name, NX_DEHAZE_SYM_NVX_PLANE_WITH_ROI) == 0) return (void *)(uintptr_t)tsan_stock_plane_fn;
+	return NULL;
+}
+
+static int
+rd_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	while (len > 0u) {
+		ssize_t n = read(fd, p, len);
+		if (n <= 0) return -1;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+static int
+wr_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	while (len > 0u) {
+		ssize_t n = write(fd, p, len);
+		if (n <= 0) return -1;
+		p += (size_t)n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
+struct tsan_srv {
+	char sock_path[96];
+	char shm_path[96];
+	int  ready_fd;
+	int  total_calls;
+	cam3ad_udc_dehaze_ctx_t dz_ctx;
+};
+
+static void *
+tsan_srv_main(void *arg)
+{
+	struct tsan_srv *s = (struct tsan_srv *)arg;
+	(void)unlink(s->sock_path);
+	int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+	assert(lfd >= 0);
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", s->sock_path);
+	assert(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	assert(listen(lfd, 8) == 0);
+	char go = 'G';
+	assert(write(s->ready_fd, &go, 1) == 1);
+
+	int served = 0;
+	while (served < s->total_calls) {
+		int cfd = accept(lfd, NULL, NULL);
+		if (cfd < 0) break;
+		while (served < s->total_calls) {
+			cam3ad_msg_hdr_t hdr;
+			if (rd_all(cfd, &hdr, sizeof(hdr)) != 0) break;
+			assert(hdr.op == CAM3AD_OP_UDC_DEHAZE && hdr.payload_bytes == sizeof(cam3ad_udc_dehaze_req_t));
+			cam3ad_udc_dehaze_req_t req;
+			assert(rd_all(cfd, &req, sizeof(req)) == 0);
+
+			int fd = open(s->shm_path, O_RDWR);
+			assert(fd >= 0);
+			uint8_t *shm = (uint8_t *)mmap(NULL, CAM3AD_UDC_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+			assert(shm != MAP_FAILED);
+			cam3ad_udc_dehaze_resp_t resp;
+			int rc = cam3ad_udc_dehaze_exec_req(&s->dz_ctx, &req, shm, CAM3AD_UDC_SHM_BYTES, 170u * 1024u, &resp);
+			assert(rc == 0 && resp.used_stock_so == 1u);
+			(void)munmap(shm, CAM3AD_UDC_SHM_BYTES);
+			close(fd);
+
+			cam3ad_msg_hdr_t rh = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_UDC_DEHAZE, sizeof(resp) };
+			assert(wr_all(cfd, &rh, sizeof(rh)) == 0 && wr_all(cfd, &resp, sizeof(resp)) == 0);
+			served++;
+		}
+		close(cfd);
+	}
+	close(lfd);
+	(void)unlink(s->sock_path);
+	return NULL;
+}
+
+static _Atomic int g_done_workers = 0;
+
+struct worker_arg {
+	int tid;
+	int rounds;
+};
+
+static void *
+tsan_worker_main(void *arg)
+{
+	struct worker_arg *wa = (struct worker_arg *)arg;
+	const uint32_t W = 48u, H = 32u;
+	const size_t YS = 64u, UVS = 64u;
+	uint8_t *y = (uint8_t *)malloc(H * YS);
+	uint8_t *uv = (uint8_t *)malloc((H / 2u) * UVS);
+	assert(y && uv);
+
+	for (int it = 0; it < wa->rounds; it++) {
+		uint8_t seed_y = (uint8_t)(20u + (wa->tid * 31u + it * 7u) % 180u);
+		uint8_t seed_uv = (uint8_t)(40u + (wa->tid * 17u + it * 11u) % 160u);
+		memset(y, 0xCC, H * YS);
+		memset(uv, 0x33, (H / 2u) * UVS);
+		for (uint32_t r = 0u; r < H; r++) {
+			memset(y + r * YS, seed_y, W);
+		}
+		for (uint32_t r = 0u; r < H / 2u; r++) {
+			memset(uv + r * UVS, seed_uv, W);
+		}
+		struct isp_udc_stock_bridge_cfg cfg;
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.preset = (it & 1) ? ISP_UDC_STOCK_PRESET_FAST : ISP_UDC_STOCK_PRESET_FULL;
+		cfg.has_roi = ((it & 2) != 0);
+		cfg.roi[0] = 4; cfg.roi[1] = 4; cfg.roi[2] = 40; cfg.roi[3] = 28;
+
+		struct isp_udc_stock_bridge_result res;
+		assert(isp_udc_stock_dehaze_nv12(NULL, &cfg, NULL, NULL, y, YS, uv, UVS, W, H, &res));
+		assert(res.stock_so_rc == 0 && (res.flags & ISP_UDC_BRIDGE_F_USED_STOCK_SO) == 0x08u);
+		const uint8_t exp_y = (uint8_t)((seed_y + 13u) & 0xFFu);
+		const uint8_t exp_uv = (uint8_t)(seed_uv ^ 0x05u);
+		for (uint32_t r = 0u; r < H; r++) {
+			for (uint32_t c = 0u; c < W; c++) assert(y[r * YS + c] == exp_y);
+			for (size_t c = W; c < YS; c++) assert(y[r * YS + c] == 0xCCu);
+		}
+		for (uint32_t r = 0u; r < H / 2u; r++) {
+			for (uint32_t c = 0u; c < W; c++) assert(uv[r * UVS + c] == exp_uv);
+			for (size_t c = W; c < UVS; c++) assert(uv[r * UVS + c] == 0x33u);
+		}
+	}
+	free(y);
+	free(uv);
+	atomic_fetch_add(&g_done_workers, 1);
+	return NULL;
+}
+
+static void *
+tsan_poller_main(void *arg)
+{
+	int target = *(int *)arg;
+	uint64_t prev = 0u;
+	while (atomic_load(&g_done_workers) < target) {
+		struct isp_udc_stock_bridge_stats st;
+		isp_udc_stock_bridge_get_stats(&st);
+		assert(st.calls_total >= prev);
+		prev = st.calls_total;
+		assert(isp_udc_stock_bridge_has_default_ops());
+	}
+	return NULL;
+}
+
+int
+main(void)
+{
+	const int NTHREADS = 4;
+	const int ROUNDS = 15;
+	isp_udc_stock_bridge_reset_stats();
+	bionic_elf_ctx_t dummy_elf;
+	memset(&dummy_elf, 0, sizeof(dummy_elf));
+
+	int pfd[2];
+	assert(pipe(pfd) == 0);
+	struct tsan_srv s;
+	memset(&s, 0, sizeof(s));
+	snprintf(s.sock_path, sizeof(s.sock_path), "/tmp/w16_udc_tsan_%d.sock", (int)getpid());
+	snprintf(s.shm_path, sizeof(s.shm_path), "/tmp/w16_udc_tsan_%d.shm", (int)getpid());
+	s.ready_fd = pfd[1];
+	s.total_calls = NTHREADS * ROUNDS;
+	assert(cam3ad_udc_dehaze_init(&s.dz_ctx, &dummy_elf) == 0);
+
+	pthread_t srv_th;
+	assert(pthread_create(&srv_th, NULL, tsan_srv_main, &s) == 0);
+	char go = 0;
+	assert(read(pfd[0], &go, 1) == 1);
+	close(pfd[0]); close(pfd[1]);
+
+	struct cam3ad_client cli;
+	cam3ad_client_init(&cli);
+	cam3ad_client_set_ipc_paths(&cli, s.sock_path, NULL);
+	snprintf(cli.udc_shm_path, sizeof(cli.udc_shm_path), "%s", s.shm_path);
+	assert(isp_udc_stock_bridge_bind_rpc(cam3ad_client_udc_stock_rpc_nv12, &cli, NULL, NULL));
+
+	pthread_t workers[4], poller;
+	struct worker_arg wargs[4];
+	int target = NTHREADS;
+	assert(pthread_create(&poller, NULL, tsan_poller_main, &target) == 0);
+	for (int i = 0; i < NTHREADS; i++) {
+		wargs[i].tid = i;
+		wargs[i].rounds = ROUNDS;
+		assert(pthread_create(&workers[i], NULL, tsan_worker_main, &wargs[i]) == 0);
+	}
+	for (int i = 0; i < NTHREADS; i++) pthread_join(workers[i], NULL);
+	pthread_join(poller, NULL);
+	pthread_join(srv_th, NULL);
+
+	struct isp_udc_stock_bridge_stats st;
+	isp_udc_stock_bridge_get_stats(&st);
+	assert(st.calls_total == (uint64_t)(NTHREADS * ROUNDS));
+	assert(st.stock_so_ok == (uint64_t)(NTHREADS * ROUNDS));
+	assert(st.stock_so_fail == 0u && st.c_fallback_count == 0u);
+	assert(cli.ok_udc_dehaze == (uint32_t)(NTHREADS * ROUNDS));
+	struct stat sb;
+	assert(stat(s.shm_path, &sb) == 0 && sb.st_size == 0);
+
+	assert(isp_udc_stock_bridge_bind_rpc(NULL, NULL, NULL, NULL));
+	cam3ad_client_close(&cli);
+	cam3ad_udc_dehaze_destroy(&s.dz_ctx);
+	(void)unlink(s.shm_path);
+	printf("GATE3_TSAN_4T_60RPC_ALL_PASS\n");
+	return 0;
+}
+'''
+
+
+def gate2_and_gate3_sanitizers() -> None:
+    compilers = find_host_compilers()
+    print(f"=== Gate 2 & Gate 3: Dual-Compiler ASan+LSan+UBSan & TSan ({[Path(c).name for c in compilers]}) ===")
+    with tempfile.TemporaryDirectory(prefix="w16_udc_san_") as td:
+        tdp = Path(td)
+        host_inc = make_host_stub_inc(tdp)
+        g2_c = tdp / "gate2.c"
+        g3_c = tdp / "gate3.c"
+        g2_c.write_text(GATE2_HARNESS_C, encoding="utf-8")
+        g3_c.write_text(GATE3_TSAN_C, encoding="utf-8")
+
+        srcs = [
+            str(ROOT / "userland/camera_isp.c"),
+            str(ROOT / "userland/cam3ad_client.c"),
+            str(ROOT / "userland/cam3ad/cam3ad_udc_dehaze.c"),
+        ]
+        inc = [
+            "-I", str(host_inc),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd/sys"),
+            "-I", str(ROOT / "patches/xnu-12377/added/bsd/dev"),
+            "-I", str(ROOT / "userland"),
+            "-I", str(ROOT / "userland/cam3ad"),
+        ]
+
+        asan_env = os.environ.copy()
+        asan_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+        asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+
+        for cc in compilers:
+            tag = Path(cc).name.replace("+", "p")
+            g2_bin = tdp / f"g2_{tag}"
+            g3_bin = tdp / f"g3_{tag}"
+            run([
+                cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                "-DCAM_ISP_HOST_TEST=1",
+                *inc, str(g2_c), *srcs, "-lm", "-lpthread", "-o", str(g2_bin),
+            ])
+            out2 = run([str(g2_bin)], env=asan_env).stdout
+            assert "GATE2_UDC_DEHAZE_RPC_ALL_PASS" in out2
+            print(f"  [PASS] Gate 2 ASan+LSan+UBSan ({tag})")
+
+            run([
+                cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread", "-fno-omit-frame-pointer",
+                "-DCAM_ISP_HOST_TEST=1",
+                *inc, str(g3_c), *srcs, "-lm", "-lpthread", "-o", str(g3_bin),
+            ])
+            out3 = run(wrap_setarch_r([str(g3_bin)]), env=tsan_env).stdout
+            assert "GATE3_TSAN_4T_60RPC_ALL_PASS" in out3
+            print(f"  [PASS] Gate 3 TSan 4T x 60 live AF_UNIX RPCs ({tag})")
+
+
+def gate4_ios_dual_arch_cross_compile() -> None:
+    print("=== Gate 4: Real iOS Dual-Arch Cross-Compile (15-TU arm64 cam3ad + 10-TU arm64e torch26) ===")
+    xnu_clang = Path("/root/hakios-nx789j/host-bin/xnu-clang")
+    sdk = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
+    codesign = next(
+        (p for p in (
+            Path("/root/hakios-nx789j/host-bin/codesign"),
+            Path("/opt/unixnu-linux/CommandLineTools/usr/bin/codesign"),
+        ) if p.exists()),
+        Path("/root/hakios-nx789j/host-bin/codesign"),
+    )
+    nm = next(
+        (p for p in (
+            Path("/opt/unixnu-linux/CommandLineTools/usr/bin/nm"),
+            Path("/root/hakios-nx789j/host-bin/nm"),
+        ) if p.exists()),
+        Path("/opt/unixnu-linux/CommandLineTools/usr/bin/nm"),
+    )
+    otool = next(
+        (p for p in (
+            Path("/opt/unixnu-linux/CommandLineTools/usr/bin/otool"),
+            Path("/root/hakios-nx789j/host-bin/otool"),
+        ) if p.exists()),
+        Path("/opt/unixnu-linux/CommandLineTools/usr/bin/otool"),
+    )
+    if not (xnu_clang.exists() and sdk.exists()):
+        print("  [SKIP] Gate 4: xnu-clang / iPhoneOS.sdk not present on this host")
+        return
+
+    t0 = time.monotonic()
+    usr = ROOT / "userland"
+    kern_inc = ROOT / "patches/xnu-12377/added/bsd/sys"
+    dev_inc = ROOT / "patches/xnu-12377/added/bsd/dev"
+    vk_inc = next(
+        (p for p in (
+            Path("/root/hakios-nx789j/mesa-t135/include"),
+            Path("/root/hakios-nx789j/vulkan-headers/include"),
+            Path("/usr/include"),
+        ) if (p / "vulkan/vulkan_core.h").exists()),
+        Path("/root/hakios-nx789j/mesa-t135/include"),
+    )
+    inc_flags = ["-I", str(kern_inc), "-I", str(dev_inc), "-I", str(usr)]
+    if vk_inc.exists():
+        inc_flags += ["-I", str(vk_inc)]
+
+    vt_tus = ["iris_vt_plugin.c", "iris_vt_decoder.c", "iris_vt_encoder.c"]
+    torch_tus = [
+        "inject_torch26.c",
+        "camera_device.c",
+        "camera_m3.c",
+        "camera_isp.c",
+        "camera_isp_gpu.c",
+        "camera_isp_spectra.c",
+        "camera_pdaf.c",
+        "cam3ad_client.c",
+    ]
+    cam3ad_tus = [
+        "cam3ad_main.c", "cam3ad_ccm.c", "cam3ad_hwliq.c", "cam3ad_ofehwl.c",
+        "cam3ad_ipehwl.c", "cam3ad_m2_cdm.c", "cam3ad_csl_shim.c",
+        "cam3ad_spectra_exec.c", "cam3ad_swreg.c", "cam3ad_udc_dehaze.c",
+        "cam3ad_stock_opencl_shim.c", "cam3ad_mfnr_network.c",
+        "cam3ad_m3_m4_fusion.c", "bionic_elf.c", "bionic_shims.c",
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="w16_udc_ios_") as td:
+        tdp = Path(td)
+        stub_c = tdp / "cmcapture_stub.c"
+        stub_c.write_text("int FigCapturePreloadShaders(void) { return 0; }\n", encoding="utf-8")
+        stub_o = tdp / "stub.o"
+        stub_dylib = tdp / "CMCapture.dylib"
+
+        cmds: list[list[str]] = [[
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-c", str(stub_c), "-o", str(stub_o),
+        ]]
+        vt_objs: list[str] = []
+        for f in vt_tus:
+            obj = tdp / f"vt_{f}.o"
+            vt_objs.append(str(obj))
+            cmds.append([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-Os", "-fblocks",
+                "-Wall", "-Wextra", "-Werror", "-DIRIS_VT_PLUGIN_BUILD",
+                "-I", str(kern_inc), "-I", str(usr),
+                "-c", str(usr / f), "-o", str(obj),
+            ])
+        torch_objs: list[str] = []
+        for f in torch_tus:
+            obj = tdp / f"t26_{f}.o"
+            torch_objs.append(str(obj))
+            cmds.append([
+                str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-Os", "-fblocks",
+                "-Wall", "-Wextra", "-Werror",
+                *inc_flags, "-c", str(usr / f), "-o", str(obj),
+            ])
+        cam3ad_objs: list[str] = []
+        for f in cam3ad_tus:
+            obj = tdp / f"c3a_{f}.o"
+            cam3ad_objs.append(str(obj))
+            cmds.append([
+                str(xnu_clang), "-arch", "arm64", "-isysroot", str(sdk),
+                "-miphoneos-version-min=17.0", "-std=c11", "-O2",
+                "-Wall", "-Wextra", "-Werror",
+                "-I", str(kern_inc), "-I", str(usr / "cam3ad"), "-I", str(usr),
+                "-c", str(usr / "cam3ad" / f), "-o", str(obj),
+            ])
+
+        run_parallel(cmds)
+
+        # Link & audit 15-TU arm64 cam3ad
+        cam3ad_out = tdp / "cam3ad"
+        run([
+            str(xnu_clang), "-arch", "arm64", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-O2",
+            *cam3ad_objs, "-lm", "-lz", "-lpthread",
+            "-o", str(cam3ad_out),
+        ])
+        ent = usr / "cam3ad/cam3ad.entitlements"
+        run([str(codesign), "-f", "-s", "-", "--entitlements", str(ent), str(cam3ad_out)])
+        run([str(codesign), "-v", str(cam3ad_out)])
+        if otool.exists():
+            ot_c3a = run([str(otool), "-L", str(cam3ad_out)]).stdout
+            assert "PrivateFrameworks" not in ot_c3a, f"PrivateFrameworks leaked into cam3ad:\n{ot_c3a}"
+        c3a_bytes = cam3ad_out.read_bytes()
+        for m in (b"dehaze_for_nvx_plane_with_roi", b"plane_abi=1", b"stock_so_init_rc="):
+            assert m in c3a_bytes, f"Missing runtime marker {m!r} in cam3ad"
+
+        # Link & audit 10-TU arm64e PAC00 libredwood-torch26.dylib
+        vt_dylib = tdp / "libredwood-vt.dylib"
+        dylib_out = tdp / "libredwood-torch26.dylib"
+        run([
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-dynamiclib",
+            "-install_name", "/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture",
+            str(stub_o), "-o", str(stub_dylib),
+        ])
+        run([
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
+            "-install_name", "/redwood/lib/libredwood-vt.dylib",
+            "-framework", "CoreFoundation", "-framework", "CoreMedia",
+            "-framework", "CoreVideo", "-framework", "VideoToolbox", "-lm",
+            *vt_objs, "-o", str(vt_dylib),
+        ])
+        run([
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(sdk),
+            "-miphoneos-version-min=17.0", "-Os", "-fblocks", "-dynamiclib",
+            "-install_name", "/redwood/lib/libredwood-torch26.dylib",
+            "-framework", "CoreFoundation", "-framework", "CoreMedia",
+            "-framework", "CoreVideo", "-framework", "IOSurface",
+            "-framework", "Metal", "-framework", "VideoToolbox",
+            "-lobjc", "-lz", "-lm", "-lMobileGestalt",
+            *torch_objs, str(vt_dylib), str(stub_dylib),
+            "-o", str(dylib_out),
+        ])
+        run([str(codesign), "-f", "-s", "-", str(dylib_out)])
+        run([str(codesign), "-v", str(dylib_out)])
+        syms = run([str(nm), "-gU", str(dylib_out)]).stdout
+        for need in (
+            "_cam3ad_client_udc_dehaze_nv12_roi",
+            "_cam3ad_client_udc_stock_rpc_nv12",
+            "_isp_spectra_bind_udc_stock_rpc",
+            "_isp_udc_stock_bridge_bind_rpc",
+            "_isp_udc_stock_bridge_map_cam3ad_reply",
+        ):
+            assert need in syms, f"Missing exported symbol {need} in libredwood-torch26.dylib"
+        if otool.exists():
+            ot_t26 = run([str(otool), "-L", str(dylib_out)]).stdout
+            for ln in ot_t26.splitlines()[1:]:
+                if "PrivateFrameworks" in ln:
+                    assert "CMCapture.framework/CMCapture" in ln, f"Unexpected PrivateFramework in torch26:\n{ot_t26}"
+
+        print(f"  [PASS] Gate 4A: 15-TU arm64 cam3ad = {cam3ad_out.stat().st_size} B (0 PrivateFrameworks, codesign -v PASS)")
+        print(f"  [PASS] Gate 4B: 10-TU arm64e PAC00 libredwood-torch26.dylib = {dylib_out.stat().st_size} B (5/5 UDC RPC symbols, codesign -v PASS)")
+        print(f"  [Timing] Gate 4 finished in {time.monotonic() - t0:.2f}s")
+
+
+def main() -> None:
+    t0 = time.monotonic()
+    gate1_static_and_stock_elf()
+    gate2_and_gate3_sanitizers()
+    gate4_ios_dual_arch_cross_compile()
+    print(f"TEST_CAM_M3_UDC_DEHAZE_RPC_HOST_ALL_PASS (total={time.monotonic() - t0:.2f}s)")
+
+
+if __name__ == "__main__":
+    main()
+

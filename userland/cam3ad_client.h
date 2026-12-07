@@ -14,6 +14,8 @@
 
 #define CAM3AD_CLIENT_HAS_UDC_DEHAZE      1
 #define CAM3AD_CLIENT_HAS_UDC_DEHAZE_EX   1
+#define CAM3AD_CLIENT_HAS_UDC_DEHAZE_ROI  1
+#define CAM3AD_CLIENT_HAS_UDC_STOCK_RPC   1
 #define CAM3AD_CLIENT_HAS_UDC_STAGEB      1
 #define CAM3AD_CLIENT_HAS_RENDER_STILL_MF 1
 #define CAM3AD_CLIENT_HAS_ISZ2X_LSC       1
@@ -265,6 +267,34 @@ bool cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id
     uint32_t width, uint32_t height, uint32_t preset,
     bool use_custom_params, float sat_max_strength, float roi_reserve_strength,
     float manual_add_strength, uint32_t *proc_us_out);
+
+/*
+ * Full ROI-aware Stage A Stock UDC Dehaze RPC (CAM3AD_OP_UDC_DEHAZE, op=9).
+ * Forwards optional face roi4[4] ({left,top,right,bottom}, setting CAM3AD_UDC_F_HAS_ROI when
+ * roi4 != NULL && roi4[0] >= 0; otherwise Stock {-1,-1,-1,-1} sentinel) and returns the full
+ * cam3ad_udc_dehaze_resp_t. Fail-closed: caller planes stay 100% untouched unless transport
+ * succeeds AND resp.status == 0 && resp.used_stock_so == 1; emits explicit non-silent WARN
+ * diagnostics on every failure/downgrade.
+ */
+bool cam3ad_client_udc_dehaze_nv12_roi(struct cam3ad_client *c, uint64_t frame_id,
+    uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset,
+    bool use_custom_params, float sat_max_strength, float roi_reserve_strength,
+    float manual_add_strength, const int32_t roi4[4],
+    cam3ad_udc_dehaze_resp_t *resp_out);
+
+/*
+ * Thread-safe adapter matching camera_isp.h::isp_udc_stock_rpc_nv12_fn (#32 contract).
+ * Pass a struct cam3ad_client * as ctx when binding via isp_udc_stock_bridge_bind_rpc().
+ * Returns 0 and sets *out_backend_flags = (USED_STOCK_SO 0x08 | RPC_BACKEND 0x40 [| REPACKED])
+ * ONLY when genuine Stock libdehaze_nvx.so executed (status == 0 && used_stock_so == 1).
+ * Any server silent downgrade (status == 0 && used_stock_so != 1) returns -7 (ERR_ABI_FLAG).
+ */
+int32_t cam3ad_client_udc_stock_rpc_nv12(void *ctx,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset, bool use_custom,
+    float sat_max, float roi_reserve, float manual_add,
+    const int32_t roi4[4], uint32_t *out_backend_flags);
 
 /* v57 Stage B Front UDC OV16A1Q RAW Neural Denoise (CAM3AD_OP_UDC_STAGEB_RAW, op=12).
  * Runs Stock Freeman-Tukey 256/959 VST + TFLite denoised_{608,528}.so on MIPI RAW10 via lazy SHM. */

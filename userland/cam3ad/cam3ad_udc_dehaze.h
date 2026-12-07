@@ -16,7 +16,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "bionic_elf.h"
+#include "cam3ad_m3_m4_fusion.h"
 #include "nx789j_stock_algo_c_abi.h"
+
+#define CAM3AD_UDC_DEHAZE_MAX_DIM 8192
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,6 +49,10 @@ typedef struct {
 	uint64_t                 frames_processed;
 	uint64_t                 inplace_frames;
 	uint64_t                 roi_frames;
+	int32_t                  last_init_rc;
+	uint32_t                 unres_dehaze;
+	uint64_t                 plane_frames;
+	uint64_t                 error_frames;
 } cam3ad_udc_dehaze_ctx_t;
 
 void cam3ad_udc_dehaze_preset_params(cam3ad_udc_dehaze_preset_t preset,
@@ -73,6 +80,15 @@ int  cam3ad_udc_dehaze_process_planes(cam3ad_udc_dehaze_ctx_t *ctx,
                                       int32_t width, int32_t height,
                                       const nx_dehaze_roi_t *roi,
                                       const cam3ad_udc_dehaze_params_t *params);
+
+/* Canonical CAM3AD_OP_UDC_DEHAZE (op=9) server executor: validates bounds/params/Jetsam,
+ * invokes genuine Stock dehaze_for_nvx_plane_with_roi in-place on tight Y + UV SHM planes,
+ * enforces used_stock_so==1 ONLY for real non-mock Stock .so, and logs non-silent WARNs. */
+int  cam3ad_udc_dehaze_exec_req(cam3ad_udc_dehaze_ctx_t *ctx,
+                                const cam3ad_udc_dehaze_req_t *req,
+                                uint8_t *shm_buf, size_t shm_cap,
+                                uint32_t cur_rss_kb,
+                                cam3ad_udc_dehaze_resp_t *resp);
 
 void cam3ad_udc_dehaze_destroy(cam3ad_udc_dehaze_ctx_t *ctx);
 

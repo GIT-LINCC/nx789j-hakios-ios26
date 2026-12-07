@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +38,14 @@ client_now_ns(void)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 #endif
+}
+
+static inline void
+client_ftruncate_zero(int fd)
+{
+	if (ftruncate(fd, 0) != 0) {
+		/* Best-effort SHM shrink; ignore transient errors on teardown */
+	}
 }
 
 static inline uint16_t
@@ -1190,7 +1199,12 @@ cam3ad_client_connect(struct cam3ad_client *c)
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
 	const char *spath = (c->sock_path[0] != '\0') ? c->sock_path : CAM3AD_SOCK_PATH;
-	strncpy(addr.sun_path, spath, sizeof(addr.sun_path) - 1);
+	size_t spath_len = strlen(spath);
+	if (spath_len >= sizeof(addr.sun_path)) {
+		spath_len = sizeof(addr.sun_path) - 1u;
+	}
+	memcpy(addr.sun_path, spath, spath_len);
+	addr.sun_path[spath_len] = '\0';
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
 		close(fd);
 		c->retry_after_ns = now + 2000000000ULL;
@@ -1639,40 +1653,107 @@ cam3ad_client_still_shutdown(struct cam3ad_client *c, cam3ad_still_shutdown_resp
 	return ok && resp->status == 0;
 }
 
+static _Atomic uint32_t g_udc_rpc_lock = 0u;
+static _Atomic uint64_t g_udc_rpc_seq = 0u;
+
+static void
+udc_rpc_lock(void)
+{
+	while (atomic_exchange_explicit(&g_udc_rpc_lock, 1u, memory_order_acquire) != 0u) {
+		struct timespec ts = { 0, 50000 };
+		(void)nanosleep(&ts, NULL);
+	}
+}
+
+static void
+udc_rpc_unlock(void)
+{
+	atomic_store_explicit(&g_udc_rpc_lock, 0u, memory_order_release);
+}
+
 bool
-cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id,
+cam3ad_client_udc_dehaze_nv12_roi(struct cam3ad_client *c, uint64_t frame_id,
     uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
     uint32_t width, uint32_t height, uint32_t preset,
     bool use_custom_params, float sat_max_strength, float roi_reserve_strength,
-    float manual_add_strength, uint32_t *proc_us_out)
+    float manual_add_strength, const int32_t roi4[4],
+    cam3ad_udc_dehaze_resp_t *resp_out)
 {
-	if (proc_us_out != NULL) *proc_us_out = 0u;
+	cam3ad_udc_dehaze_resp_t local_resp;
+	memset(&local_resp, 0, sizeof(local_resp));
+	if (resp_out != NULL) memset(resp_out, 0, sizeof(*resp_out));
+
 	if (c == NULL || y_plane == NULL || uv_plane == NULL ||
-	    width < 16u || height < 16u || (width & 1u) != 0u || (height & 1u) != 0u ||
-	    y_stride < width || uv_stride < width || cam3ad_client_is_disabled(c)) {
+	    width < 16u || height < 16u || width > 8192u || height > 8192u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < width || uv_stride < width) {
+		local_resp.status = -1;
+		if (resp_out != NULL) *resp_out = local_resp;
+		return false;
+	}
+	if (use_custom_params &&
+	    (!isfinite(sat_max_strength) || !isfinite(roi_reserve_strength) ||
+	     !isfinite(manual_add_strength))) {
+		local_resp.status = -1;
+		if (resp_out != NULL) *resp_out = local_resp;
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE rejected non-finite custom params (status=-1 stock_so=0)\n");
+		return false;
+	}
+	if (cam3ad_client_is_disabled(c)) {
+		local_resp.status = -2;
+		if (resp_out != NULL) *resp_out = local_resp;
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE skipped (cam3ad client disabled, status=-2 stock_so=0)\n");
 		return false;
 	}
 	const uint64_t y_bytes = (uint64_t)width * (uint64_t)height;
 	const uint64_t uv_bytes = y_bytes / 2ULL;
 	const uint64_t total_bytes = y_bytes + uv_bytes;
-	if (total_bytes == 0ULL || total_bytes > (uint64_t)CAM3AD_UDC_SHM_BYTES) return false;
+	if (total_bytes == 0ULL || total_bytes > (uint64_t)CAM3AD_UDC_SHM_BYTES) {
+		local_resp.status = -3;
+		if (resp_out != NULL) *resp_out = local_resp;
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE %ux%u total=%llu > SHM cap %u (status=-3 stock_so=0)\n",
+		    width, height, (unsigned long long)total_bytes, CAM3AD_UDC_SHM_BYTES);
+		return false;
+	}
 
 	const char *shm_path = (c->udc_shm_path[0] != '\0') ? c->udc_shm_path : CAM3AD_UDC_SHM_PATH;
 	int fd = open(shm_path, O_RDWR | O_CREAT, 0666);
-	if (fd < 0) return false;
+	if (fd < 0) {
+		local_resp.status = -4;
+		if (resp_out != NULL) *resp_out = local_resp;
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE open(%s) failed errno=%d (status=-4 stock_so=0)\n",
+		    shm_path, errno);
+		return false;
+	}
 	(void)fchmod(fd, 0666);
 	if (ftruncate(fd, (off_t)CAM3AD_UDC_SHM_BYTES) != 0) {
+		int err = errno;
 		close(fd);
+		local_resp.status = -4;
+		if (resp_out != NULL) *resp_out = local_resp;
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE ftruncate(%s) failed errno=%d (status=-4 stock_so=0)\n",
+		    shm_path, err);
 		return false;
 	}
 	uint8_t *shm = (uint8_t *)mmap(NULL, CAM3AD_UDC_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (shm == MAP_FAILED) {
-		(void)ftruncate(fd, 0);
+		int err = errno;
+		client_ftruncate_zero(fd);
 		close(fd);
+		local_resp.status = -4;
+		if (resp_out != NULL) *resp_out = local_resp;
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE mmap(%s) failed errno=%d (status=-4 stock_so=0)\n",
+		    shm_path, err);
 		return false;
 	}
 
-	/* Tight contiguous NV12 packing (libdehaze_nvx.so takes tight W*H + W*H/2, symmetric NV12/NV21) */
+	/* Tight contiguous NV12 packing (libdehaze_nvx.so takes tight W*H + W*H/2 planes) */
 	for (uint32_t r = 0u; r < height; r++) {
 		memcpy(shm + (size_t)r * (size_t)width, y_plane + (size_t)r * (size_t)y_stride, width);
 	}
@@ -1696,23 +1777,43 @@ cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id,
 		req.roi_reserve_strength = roi_reserve_strength;
 		req.manual_add_strength = manual_add_strength;
 	}
-	req.roi_left = -1; req.roi_top = -1; req.roi_right = -1; req.roi_bottom = -1;
+	req.roi_left   = -1;
+	req.roi_top    = -1;
+	req.roi_right  = -1;
+	req.roi_bottom = -1;
+	if (roi4 != NULL &&
+	    !(roi4[0] == -1 && roi4[1] == -1 && roi4[2] == -1 && roi4[3] == -1)) {
+		int32_t rl = roi4[0] < 0 ? 0 : roi4[0];
+		int32_t rt = roi4[1] < 0 ? 0 : roi4[1];
+		int32_t rr = roi4[2] > (int32_t)width  ? (int32_t)width  : roi4[2];
+		int32_t rb = roi4[3] > (int32_t)height ? (int32_t)height : roi4[3];
+		if (rr > rl && rb > rt) {
+			req.flags |= CAM3AD_UDC_F_HAS_ROI;
+			req.roi_left   = rl;
+			req.roi_top    = rt;
+			req.roi_right  = rr;
+			req.roi_bottom = rb;
+		}
+	}
 
-	cam3ad_udc_dehaze_resp_t resp;
-	memset(&resp, 0, sizeof(resp));
 	bool ok = false;
 	if (cam3ad_client_connect(c)) {
 		struct timeval rtv_udc = { .tv_sec = 2, .tv_usec = 0 };
 		(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_udc, sizeof(rtv_udc));
 		ok = cam3ad_rpc(c, CAM3AD_OP_UDC_DEHAZE, &req, (uint32_t)sizeof(req),
-		                &resp, (uint32_t)sizeof(resp));
+		                &local_resp, (uint32_t)sizeof(local_resp));
 		if (c->fd >= 0) {
 			struct timeval rtv_fast = { .tv_sec = 0, .tv_usec = 80000 };
 			(void)setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &rtv_fast, sizeof(rtv_fast));
 		}
 	}
+	if (!ok) {
+		local_resp.status = -5;
+		local_resp.used_stock_so = 0u;
+	}
+	if (resp_out != NULL) *resp_out = local_resp;
 
-	bool success = (ok && resp.status == 0 && resp.used_stock_so == 1u);
+	bool success = (ok && local_resp.status == 0 && local_resp.used_stock_so == 1u);
 	if (success) {
 		for (uint32_t r = 0u; r < height; r++) {
 			memcpy(y_plane + (size_t)r * (size_t)y_stride, shm + (size_t)r * (size_t)width, width);
@@ -1721,16 +1822,41 @@ cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id,
 			memcpy(uv_plane + (size_t)r * (size_t)uv_stride, shm_uv + (size_t)r * (size_t)width, width);
 		}
 		c->ok_udc_dehaze++;
-		if (proc_us_out != NULL) *proc_us_out = resp.proc_us;
+	} else {
+		fprintf(stderr,
+		    "cam3ad_client: WARN UDC_DEHAZE Stock libdehaze_nvx.so RPC failed "
+		    "(transport_ok=%d status=%d used_stock_so=%u %ux%u preset=%u rss=%uKB)\n",
+		    ok ? 1 : 0, local_resp.status, local_resp.used_stock_so,
+		    width, height, preset, local_resp.rss_kb);
 	}
 
 #ifdef MADV_DONTNEED
 	(void)madvise(shm, CAM3AD_UDC_SHM_BYTES, MADV_DONTNEED);
 #endif
 	(void)munmap(shm, CAM3AD_UDC_SHM_BYTES);
-	(void)ftruncate(fd, 0);
+	client_ftruncate_zero(fd);
 	close(fd);
 	return success;
+}
+
+bool
+cam3ad_client_udc_dehaze_nv12_ex(struct cam3ad_client *c, uint64_t frame_id,
+    uint8_t *y_plane, uint32_t y_stride, uint8_t *uv_plane, uint32_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset,
+    bool use_custom_params, float sat_max_strength, float roi_reserve_strength,
+    float manual_add_strength, uint32_t *proc_us_out)
+{
+	if (proc_us_out != NULL) *proc_us_out = 0u;
+	cam3ad_udc_dehaze_resp_t resp;
+	bool ok = cam3ad_client_udc_dehaze_nv12_roi(c, frame_id,
+	    y_plane, y_stride, uv_plane, uv_stride,
+	    width, height, preset, use_custom_params,
+	    sat_max_strength, roi_reserve_strength, manual_add_strength,
+	    NULL, &resp);
+	if (ok && proc_us_out != NULL) {
+		*proc_us_out = resp.proc_us;
+	}
+	return ok;
 }
 
 bool
@@ -1740,6 +1866,66 @@ cam3ad_client_udc_dehaze_nv12(struct cam3ad_client *c, uint64_t frame_id,
 {
 	return cam3ad_client_udc_dehaze_nv12_ex(c, frame_id, y_plane, y_stride, uv_plane, uv_stride,
 	    width, height, preset, false, 0.0f, 0.0f, 0.0f, proc_us_out);
+}
+
+int32_t
+cam3ad_client_udc_stock_rpc_nv12(void *ctx,
+    uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride,
+    uint32_t width, uint32_t height, uint32_t preset, bool use_custom,
+    float sat_max, float roi_reserve, float manual_add,
+    const int32_t roi4[4], uint32_t *out_backend_flags)
+{
+	/* Exact #32 / camera_isp.h ISP_UDC_BRIDGE_F_* & isp_udc_stock_rc contract (zero link dep on camera_isp.c) */
+	enum {
+		UDC_F_USED_STOCK_SO = (1u << 3), /* 0x08 */
+		UDC_F_REPACKED      = (1u << 4), /* 0x10 */
+		UDC_F_RPC_BACKEND   = (1u << 6), /* 0x40 */
+	};
+	if (out_backend_flags != NULL) *out_backend_flags = 0u;
+	if (ctx == NULL || y == NULL || uv == NULL ||
+	    width < 16u || height < 16u ||
+	    (width & 1u) != 0u || (height & 1u) != 0u ||
+	    y_stride < (size_t)width || uv_stride < (size_t)width ||
+	    y_stride > (size_t)UINT32_MAX || uv_stride > (size_t)UINT32_MAX) {
+		return -1; /* ISP_UDC_STOCK_ERR_INVALID */
+	}
+	if (width > 8192u || height > 8192u) {
+		return -3; /* ISP_UDC_STOCK_ERR_JETSAM_CAP */
+	}
+	const uint64_t total_bytes = (uint64_t)width * (uint64_t)height * 3ULL / 2ULL;
+	if (total_bytes == 0ULL || total_bytes > (uint64_t)CAM3AD_UDC_SHM_BYTES) {
+		return -3; /* ISP_UDC_STOCK_ERR_JETSAM_CAP */
+	}
+	const bool repacked = (y_stride != (size_t)width || uv_stride != (size_t)width ||
+	    uv != y + (size_t)width * (size_t)height);
+
+	struct cam3ad_client *c = (struct cam3ad_client *)ctx;
+	cam3ad_udc_dehaze_resp_t resp;
+	memset(&resp, 0, sizeof(resp));
+	uint64_t seq = atomic_fetch_add_explicit(&g_udc_rpc_seq, 1u, memory_order_relaxed) + 1u;
+
+	udc_rpc_lock();
+	bool ok = cam3ad_client_udc_dehaze_nv12_roi(c, seq,
+	    y, (uint32_t)y_stride, uv, (uint32_t)uv_stride,
+	    width, height, preset, use_custom,
+	    sat_max, roi_reserve, manual_add, roi4, &resp);
+	udc_rpc_unlock();
+
+	if (!ok) {
+		if (resp.status == 0 && resp.used_stock_so != 1u) {
+			return -7; /* ISP_UDC_STOCK_ERR_ABI_FLAG: reject silent non-stock downgrade */
+		}
+		return (resp.status < 0) ? resp.status : -5; /* ISP_UDC_STOCK_ERR_RUNTIME */
+	}
+	if (resp.used_stock_so != 1u) {
+		return -7; /* ISP_UDC_STOCK_ERR_ABI_FLAG */
+	}
+	if (out_backend_flags != NULL) {
+		uint32_t flags = (uint32_t)UDC_F_USED_STOCK_SO | (uint32_t)UDC_F_RPC_BACKEND;
+		if (repacked) flags |= (uint32_t)UDC_F_REPACKED;
+		*out_backend_flags = flags;
+	}
+	return 0; /* ISP_UDC_STOCK_OK */
 }
 
 bool
@@ -1771,7 +1957,7 @@ cam3ad_client_udc_stageb_raw10(struct cam3ad_client *c, uint64_t frame_id,
 	}
 	uint8_t *shm = (uint8_t *)mmap(NULL, CAM3AD_UDC_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (shm == MAP_FAILED) {
-		(void)ftruncate(fd, 0);
+		client_ftruncate_zero(fd);
 		close(fd);
 		return false;
 	}
@@ -1818,7 +2004,7 @@ cam3ad_client_udc_stageb_raw10(struct cam3ad_client *c, uint64_t frame_id,
 	(void)madvise(shm, CAM3AD_UDC_SHM_BYTES, MADV_DONTNEED);
 #endif
 	(void)munmap(shm, CAM3AD_UDC_SHM_BYTES);
-	(void)ftruncate(fd, 0);
+	client_ftruncate_zero(fd);
 	close(fd);
 	return success;
 }
@@ -1847,7 +2033,7 @@ cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t 
 	}
 	uint8_t *shm = (uint8_t *)mmap(NULL, req->total_shm_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (shm == MAP_FAILED) {
-		(void)ftruncate(fd, 0);
+		client_ftruncate_zero(fd);
 		close(fd);
 		return false;
 	}
@@ -1856,7 +2042,7 @@ cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t 
 		if (raw10_frames[i] == NULL ||
 		    (uint64_t)sl->shm_offset + (uint64_t)sl->byte_length > (uint64_t)req->total_shm_bytes) {
 			(void)munmap(shm, req->total_shm_bytes);
-			(void)ftruncate(fd, 0);
+			client_ftruncate_zero(fd);
 			close(fd);
 			return false;
 		}
@@ -1893,7 +2079,7 @@ cam3ad_client_render_still_mf(struct cam3ad_client *c, const cam3ad_m3_mf_req_t 
 	}
 	int tfd = open(shm_path, O_RDWR);
 	if (tfd >= 0) {
-		(void)ftruncate(tfd, 0);
+		client_ftruncate_zero(tfd);
 		close(tfd);
 	}
 	if (success) c->ok_render_still_mf++;

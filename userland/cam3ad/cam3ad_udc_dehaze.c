@@ -3,7 +3,9 @@
  */
 #include "cam3ad_udc_dehaze.h"
 
+#include <limits.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +32,13 @@ cam3ad_udc_dehaze_init(cam3ad_udc_dehaze_ctx_t *ctx, bionic_elf_ctx_t *elf)
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->mod_dehaze = bionic_elf_load(elf, "libdehaze_nvx.so");
 	if (ctx->mod_dehaze == NULL || ctx->mod_dehaze->unresolved_count != 0u) {
+		ctx->unres_dehaze = (ctx->mod_dehaze != NULL) ? ctx->mod_dehaze->unresolved_count : 0u;
+		ctx->last_init_rc = -2;
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN Stock libdehaze_nvx.so load FAILED "
+		    "(stock_so_init_rc=-2 mod=%p unres=%u)\n",
+		    (void *)ctx->mod_dehaze, ctx->unres_dehaze);
+		fflush(stderr);
 		return -2;
 	}
 	ctx->ops.nvx_with_roi =
@@ -37,9 +46,24 @@ cam3ad_udc_dehaze_init(cam3ad_udc_dehaze_ctx_t *ctx, bionic_elf_ctx_t *elf)
 	ctx->ops.nvx_plane_with_roi =
 	    (nx_dehaze_nvx_plane_with_roi_fn)(uintptr_t)bionic_elf_sym(ctx->mod_dehaze, NX_DEHAZE_SYM_NVX_PLANE_WITH_ROI);
 	if (ctx->ops.nvx_with_roi == NULL || ctx->ops.nvx_plane_with_roi == NULL) {
+		ctx->last_init_rc = -3;
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN Stock libdehaze_nvx.so symbol lookup FAILED "
+		    "(stock_so_init_rc=-3 nvx=%p plane=%p)\n",
+		    (void *)(uintptr_t)ctx->ops.nvx_with_roi,
+		    (void *)(uintptr_t)ctx->ops.nvx_plane_with_roi);
+		fflush(stderr);
 		return -3;
 	}
 	ctx->initialized = true;
+	ctx->using_mock = false;
+	ctx->last_init_rc = 0;
+	ctx->unres_dehaze = 0u;
+	fprintf(stderr,
+	    "cam3ad_udc_dehaze: Stock libdehaze_nvx.so loaded OK "
+	    "(0 UNDEFs, dehaze_for_nvx_plane_with_roi=%p)\n",
+	    (void *)(uintptr_t)ctx->ops.nvx_plane_with_roi);
+	fflush(stderr);
 	return 0;
 }
 
@@ -96,9 +120,41 @@ normalize_roi(const nx_dehaze_roi_t *roi, int32_t width, int32_t height,
 static int
 validate_dims(int32_t width, int32_t height)
 {
-	if (width < 16 || height < 16 || (width & 1) != 0 || (height & 1) != 0) {
+	if (width < 16 || height < 16 ||
+	    width > CAM3AD_UDC_DEHAZE_MAX_DIM || height > CAM3AD_UDC_DEHAZE_MAX_DIM ||
+	    (width & 1) != 0 || (height & 1) != 0) {
 		return -1;
 	}
+	if ((uint64_t)width * (uint64_t)height > ((uint64_t)INT32_MAX / 2ULL)) {
+		return -1;
+	}
+	return 0;
+}
+
+static float
+clamp_f32_finite(float v, float lo, float hi)
+{
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
+}
+
+static int
+validate_and_clamp_params(const cam3ad_udc_dehaze_params_t *in, cam3ad_udc_dehaze_params_t *out)
+{
+	if (out == NULL) return -1;
+	if (in == NULL) {
+		cam3ad_udc_dehaze_preset_params(CAM3AD_UDC_DEHAZE_PRESET_FULL, out);
+		return 0;
+	}
+	if (!isfinite(in->sat_max_strength) ||
+	    !isfinite(in->roi_reserve_strength) ||
+	    !isfinite(in->manual_add_strength)) {
+		return -3;
+	}
+	out->sat_max_strength     = clamp_f32_finite(in->sat_max_strength, 0.0f, 2.0f);
+	out->roi_reserve_strength = clamp_f32_finite(in->roi_reserve_strength, 0.0f, 1.0f);
+	out->manual_add_strength  = clamp_f32_finite(in->manual_add_strength, -1.0f, 1.0f);
 	return 0;
 }
 
@@ -109,17 +165,19 @@ cam3ad_udc_dehaze_process_nvx(cam3ad_udc_dehaze_ctx_t *ctx,
                               const nx_dehaze_roi_t *roi,
                               const cam3ad_udc_dehaze_params_t *params)
 {
-	if (ctx == NULL || !ctx->initialized || in_nvx == NULL || out_nvx == NULL) {
+	if (ctx == NULL || !ctx->initialized || in_nvx == NULL || out_nvx == NULL ||
+	    ctx->ops.nvx_with_roi == NULL) {
+		if (ctx != NULL) ctx->error_frames++;
 		return -1;
 	}
 	if (validate_dims(width, height) != 0) {
+		ctx->error_frames++;
 		return -2;
 	}
 	cam3ad_udc_dehaze_params_t p;
-	if (params != NULL) {
-		p = *params;
-	} else {
-		cam3ad_udc_dehaze_preset_params(CAM3AD_UDC_DEHAZE_PRESET_FULL, &p);
+	if (validate_and_clamp_params(params, &p) != 0) {
+		ctx->error_frames++;
+		return -3;
 	}
 	int32_t roi4[4];
 	bool has_roi = false;
@@ -142,17 +200,19 @@ cam3ad_udc_dehaze_process_planes(cam3ad_udc_dehaze_ctx_t *ctx,
                                  const cam3ad_udc_dehaze_params_t *params)
 {
 	if (ctx == NULL || !ctx->initialized ||
-	    in_y == NULL || in_uv == NULL || out_y == NULL || out_uv == NULL) {
+	    in_y == NULL || in_uv == NULL || out_y == NULL || out_uv == NULL ||
+	    ctx->ops.nvx_plane_with_roi == NULL) {
+		if (ctx != NULL) ctx->error_frames++;
 		return -1;
 	}
 	if (validate_dims(width, height) != 0) {
+		ctx->error_frames++;
 		return -2;
 	}
 	cam3ad_udc_dehaze_params_t p;
-	if (params != NULL) {
-		p = *params;
-	} else {
-		cam3ad_udc_dehaze_preset_params(CAM3AD_UDC_DEHAZE_PRESET_FULL, &p);
+	if (validate_and_clamp_params(params, &p) != 0) {
+		ctx->error_frames++;
+		return -3;
 	}
 	int32_t roi4[4];
 	bool has_roi = false;
@@ -161,9 +221,115 @@ cam3ad_udc_dehaze_process_planes(cam3ad_udc_dehaze_ctx_t *ctx,
 	ctx->ops.nvx_plane_with_roi(in_y, in_uv, width, height, roi4, out_y, out_uv,
 	                            p.sat_max_strength, p.roi_reserve_strength, p.manual_add_strength);
 	ctx->frames_processed++;
+	ctx->plane_frames++;
 	if (in_y == out_y && in_uv == out_uv) ctx->inplace_frames++;
 	if (has_roi) ctx->roi_frames++;
 	return 0;
+}
+
+int
+cam3ad_udc_dehaze_exec_req(cam3ad_udc_dehaze_ctx_t *ctx,
+                           const cam3ad_udc_dehaze_req_t *req,
+                           uint8_t *shm_buf, size_t shm_cap,
+                           uint32_t cur_rss_kb,
+                           cam3ad_udc_dehaze_resp_t *resp)
+{
+	if (resp == NULL) return -1;
+	memset(resp, 0, sizeof(*resp));
+	resp->rss_kb = cur_rss_kb;
+	if (ctx == NULL || req == NULL || shm_buf == NULL) {
+		resp->status = -1;
+		return -1;
+	}
+	if (req->width < 16u || req->height < 16u ||
+	    req->width > (uint32_t)CAM3AD_UDC_DEHAZE_MAX_DIM ||
+	    req->height > (uint32_t)CAM3AD_UDC_DEHAZE_MAX_DIM ||
+	    (req->width & 1u) != 0u || (req->height & 1u) != 0u) {
+		resp->status = -1;
+		ctx->error_frames++;
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN invalid dims %ux%u (status=-1 stock_so=0)\n",
+		    req->width, req->height);
+		fflush(stderr);
+		return -1;
+	}
+	const uint64_t y_bytes = (uint64_t)req->width * (uint64_t)req->height;
+	const uint64_t tight_bytes = y_bytes + (y_bytes / 2ULL);
+	if (req->total_bytes < tight_bytes || req->total_bytes > CAM3AD_UDC_SHM_BYTES ||
+	    shm_cap < (size_t)tight_bytes) {
+		resp->status = -2;
+		ctx->error_frames++;
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN invalid SHM bounds total=%u need=%llu cap=%zu (status=-2 stock_so=0)\n",
+		    req->total_bytes, (unsigned long long)tight_bytes, shm_cap);
+		fflush(stderr);
+		return -2;
+	}
+	if (cur_rss_kb > CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u) {
+		resp->status = -6;
+		ctx->error_frames++;
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN Jetsam safe ceiling exceeded rss=%uKB > %uKB "
+		    "(status=-6 stock_so=0 stock_so_init_rc=%d)\n",
+		    cur_rss_kb, CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u, ctx->last_init_rc);
+		fflush(stderr);
+		return -6;
+	}
+	if (!ctx->initialized) {
+		resp->status = -3;
+		ctx->error_frames++;
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN Stock libdehaze_nvx.so uninitialized "
+		    "(status=-3 stock_so=0 stock_so_init_rc=%d unres=%u rss=%uKB)\n",
+		    ctx->last_init_rc, ctx->unres_dehaze, cur_rss_kb);
+		fflush(stderr);
+		return -3;
+	}
+	cam3ad_udc_dehaze_params_t params;
+	if ((req->flags & CAM3AD_UDC_F_CUSTOM_PARAMS) != 0u) {
+		cam3ad_udc_dehaze_params_t raw_p;
+		raw_p.sat_max_strength     = req->sat_max_strength;
+		raw_p.roi_reserve_strength = req->roi_reserve_strength;
+		raw_p.manual_add_strength  = req->manual_add_strength;
+		if (validate_and_clamp_params(&raw_p, &params) != 0) {
+			resp->status = -5;
+			ctx->error_frames++;
+			fprintf(stderr,
+			    "cam3ad_udc_dehaze: WARN non-finite custom params rejected "
+			    "(status=-5 stock_so=0)\n");
+			fflush(stderr);
+			return -5;
+		}
+	} else {
+		cam3ad_udc_dehaze_preset_t p = ((req->flags & CAM3AD_UDC_F_FAST_PRESET) != 0u)
+		    ? CAM3AD_UDC_DEHAZE_PRESET_FAST : CAM3AD_UDC_DEHAZE_PRESET_FULL;
+		cam3ad_udc_dehaze_preset_params(p, &params);
+	}
+	nx_dehaze_roi_t roi;
+	const nx_dehaze_roi_t *roi_ptr = NULL;
+	if ((req->flags & CAM3AD_UDC_F_HAS_ROI) != 0u) {
+		roi.left   = req->roi_left;
+		roi.top    = req->roi_top;
+		roi.right  = req->roi_right;
+		roi.bottom = req->roi_bottom;
+		roi_ptr = &roi;
+	}
+	uint8_t *shm_y  = shm_buf;
+	uint8_t *shm_uv = shm_buf + (size_t)y_bytes;
+	int rc = cam3ad_udc_dehaze_process_planes(ctx, shm_y, shm_uv, shm_y, shm_uv,
+	    (int32_t)req->width, (int32_t)req->height, roi_ptr, &params);
+	resp->status = rc;
+	resp->used_stock_so = (rc == 0 && !ctx->using_mock) ? 1u : 0u;
+	resp->frames_processed = ctx->frames_processed;
+	if (rc != 0 || resp->used_stock_so != 1u) {
+		fprintf(stderr,
+		    "cam3ad_udc_dehaze: WARN UDC_DEHAZE non-stock/error "
+		    "(status=%d stock_so=%u using_mock=%u stock_so_init_rc=%d rss=%uKB)\n",
+		    rc, resp->used_stock_so, ctx->using_mock ? 1u : 0u,
+		    ctx->last_init_rc, cur_rss_kb);
+		fflush(stderr);
+	}
+	return rc;
 }
 
 void

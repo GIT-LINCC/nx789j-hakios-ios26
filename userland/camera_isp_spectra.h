@@ -767,6 +767,14 @@ bool isp_spectra_render_still_nv12_ex(const struct isp *isp, const struct redwoo
     uint32_t width, uint32_t height, bool video_range, double *spectra_ms_out);
 
 /*
+ * Bind the genuine Stock libdehaze_nvx.so cam3ad RPC backend (CAM3AD_OP_UDC_DEHAZE=9,
+ * dehaze_for_nvx_plane_with_roi) into camera_isp.c's default UDC Stock Bridge via
+ * isp_udc_stock_bridge_bind_rpc(). Invoked automatically on dylib load and safe to
+ * call idempotently before isp_udc_stock_dehaze_nv12(NULL, ...).
+ */
+bool isp_spectra_bind_udc_stock_rpc(void);
+
+/*
  * Wait for any in-flight Titan 980 shot to finish, destroy ICP handles, free SMMU buffers,
  * and shut down icp0/icp1 cleanly. MUST be called before /dev/redwood-camera collapses
  * titan_top_gdsc or CAMCC PLL0 on stream stop / sensor mode switch!

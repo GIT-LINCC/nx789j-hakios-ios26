@@ -367,10 +367,12 @@ typedef struct {
 	/* Step 1 Pure-CPU UDC Dehaze + v57 Stage B RAW TFLite Denoise (lazy init, 0 idle footprint) */
 	cam3ad_udc_dehaze_ctx_t udc_dehaze;
 	bool                 udc_dehaze_tried;
+	int32_t              udc_dehaze_init_rc;
 	cam3ad_udc_stageb_ctx_t udc_stageb;
 	bool                 udc_stageb_tried;
 	uint64_t             frames_udc_stageb;
 	uint8_t             *udc_shm;
+	size_t               udc_shm_len;
 	int                  udc_shm_fd;
 	uint64_t             frames_udc_dehaze;
 	/* Step 2 M3+M4 Multi-Frame MFNR / RawHDR / DeghostHDR lazy runtime */
@@ -2352,12 +2354,29 @@ cam3ad_handle_still_shutdown(cam3ad_state_t *st, cam3ad_still_shutdown_resp_t *r
 }
 
 static void
+unmap_udc_shm_keep_file(cam3ad_state_t *st)
+{
+	if (st->udc_shm != NULL) {
+		size_t len = (st->udc_shm_len > 0u) ? st->udc_shm_len : (size_t)CAM3AD_UDC_SHM_BYTES;
+		(void)munmap(st->udc_shm, len);
+		st->udc_shm = NULL;
+		st->udc_shm_len = 0u;
+	}
+	if (st->udc_shm_fd >= 0) {
+		close(st->udc_shm_fd);
+		st->udc_shm_fd = -1;
+	}
+}
+
+static void
 release_udc_shm(cam3ad_state_t *st)
 {
 	if (st->udc_shm != NULL) {
-		(void)madvise(st->udc_shm, CAM3AD_UDC_SHM_BYTES, MADV_DONTNEED);
-		(void)munmap(st->udc_shm, CAM3AD_UDC_SHM_BYTES);
+		size_t len = (st->udc_shm_len > 0u) ? st->udc_shm_len : (size_t)CAM3AD_UDC_SHM_BYTES;
+		(void)madvise(st->udc_shm, len, MADV_DONTNEED);
+		(void)munmap(st->udc_shm, len);
 		st->udc_shm = NULL;
+		st->udc_shm_len = 0u;
 	}
 	if (st->udc_shm_fd >= 0) {
 		(void)ftruncate(st->udc_shm_fd, 0);
@@ -2370,22 +2389,28 @@ static int
 map_udc_shm(cam3ad_state_t *st, size_t need_bytes)
 {
 	if (need_bytes == 0u || need_bytes > CAM3AD_UDC_SHM_BYTES) return -1;
-	if (st->udc_shm != NULL) return 0;
+	if (st->udc_shm != NULL) {
+		if (st->udc_shm_len >= need_bytes) return 0;
+		unmap_udc_shm_keep_file(st);
+	}
 	int fd = open(CAM3AD_UDC_SHM_PATH, O_RDWR | O_CREAT, 0666);
 	if (fd < 0) return -1;
 	(void)fchmod(fd, 0666);
 	struct stat sb;
-	if (fstat(fd, &sb) != 0 || (size_t)sb.st_size < need_bytes) {
+	if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)need_bytes) {
 		close(fd);
 		return -1;
 	}
-	void *p = mmap(NULL, CAM3AD_UDC_SHM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	size_t map_len = ((size_t)sb.st_size < (size_t)CAM3AD_UDC_SHM_BYTES)
+	    ? (size_t)sb.st_size : (size_t)CAM3AD_UDC_SHM_BYTES;
+	void *p = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (p == MAP_FAILED) {
 		close(fd);
 		return -1;
 	}
 	st->udc_shm_fd = fd;
 	st->udc_shm = (uint8_t *)p;
+	st->udc_shm_len = map_len;
 	return 0;
 }
 
@@ -2396,60 +2421,95 @@ cam3ad_handle_udc_dehaze(cam3ad_state_t *st, const cam3ad_udc_dehaze_req_t *req,
 	memset(resp, 0, sizeof(*resp));
 	uint64_t t0 = mono_us();
 	if (!st->libs_loaded || req->width < 16u || req->height < 16u ||
+	    req->width > (uint32_t)CAM3AD_UDC_DEHAZE_MAX_DIM ||
+	    req->height > (uint32_t)CAM3AD_UDC_DEHAZE_MAX_DIM ||
 	    (req->width & 1u) != 0u || (req->height & 1u) != 0u) {
 		resp->status = -1;
+		resp->rss_kb = cam3ad_m4_get_rss_kb();
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_DEHAZE rejected (libs_loaded=%u %ux%u status=-1 stock_so=0 rss=%uKB)\n",
+		    st->libs_loaded ? 1u : 0u, req->width, req->height, resp->rss_kb);
+		fflush(stderr);
 		return;
 	}
 	const uint64_t tight_bytes = (uint64_t)req->width * (uint64_t)req->height * 3ULL / 2ULL;
 	if (req->total_bytes < tight_bytes || req->total_bytes > CAM3AD_UDC_SHM_BYTES) {
 		resp->status = -2;
+		resp->rss_kb = cam3ad_m4_get_rss_kb();
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_DEHAZE bad total_bytes=%u need=%llu (status=-2 stock_so=0 rss=%uKB)\n",
+		    req->total_bytes, (unsigned long long)tight_bytes, resp->rss_kb);
+		fflush(stderr);
 		return;
+	}
+	/* Park inactive rear M4 warm dual-ICP (~125 MiB) so Front UDC stays well below 368 MiB Jetsam cap! */
+	if (st->m4_rt.active || st->m4_shm != NULL) {
+		cam3ad_m4_teardown_all(st, NULL, NULL);
 	}
 	if (!st->udc_dehaze.initialized && !st->udc_dehaze_tried) {
 		st->udc_dehaze_tried = true;
-		(void)cam3ad_udc_dehaze_init(&st->udc_dehaze, &st->elf);
+		st->udc_dehaze_init_rc = cam3ad_udc_dehaze_init(&st->udc_dehaze, &st->elf);
 	}
 	if (!st->udc_dehaze.initialized) {
 		resp->status = -3;
+		resp->used_stock_so = 0u;
+		resp->rss_kb = cam3ad_m4_get_rss_kb();
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_DEHAZE Stock libdehaze_nvx.so unavailable "
+		    "(status=-3 stock_so=0 stock_so_init_rc=%d unres=%u rss=%uKB)\n",
+		    st->udc_dehaze_init_rc, st->udc_dehaze.unres_dehaze, resp->rss_kb);
+		fflush(stderr);
+		return;
+	}
+	uint32_t pre_rss_kb = cam3ad_m4_get_rss_kb();
+	if (pre_rss_kb > CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u) {
+		resp->status = -6;
+		resp->used_stock_so = 0u;
+		resp->rss_kb = pre_rss_kb;
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_DEHAZE Jetsam safe ceiling exceeded pre_rss=%uKB > %uKB "
+		    "(status=-6 stock_so=0 stock_so_init_rc=%d)\n",
+		    pre_rss_kb, CAM3AD_M3_JETSAM_SAFE_TARGET_MB * 1024u, st->udc_dehaze_init_rc);
+		fflush(stderr);
 		return;
 	}
 	if (map_udc_shm(st, req->total_bytes) != 0) {
 		resp->status = -4;
+		resp->rss_kb = pre_rss_kb;
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_DEHAZE map_udc_shm(%u) failed (status=-4 stock_so=0 rss=%uKB)\n",
+		    req->total_bytes, pre_rss_kb);
+		fflush(stderr);
 		return;
 	}
-	cam3ad_udc_dehaze_params_t params;
-	if ((req->flags & CAM3AD_UDC_F_CUSTOM_PARAMS) != 0u) {
-		params.sat_max_strength = req->sat_max_strength;
-		params.roi_reserve_strength = req->roi_reserve_strength;
-		params.manual_add_strength = req->manual_add_strength;
-	} else {
-		cam3ad_udc_dehaze_preset_t p = ((req->flags & CAM3AD_UDC_F_FAST_PRESET) != 0u)
-		    ? CAM3AD_UDC_DEHAZE_PRESET_FAST : CAM3AD_UDC_DEHAZE_PRESET_FULL;
-		cam3ad_udc_dehaze_preset_params(p, &params);
-	}
-	nx_dehaze_roi_t roi;
-	const nx_dehaze_roi_t *roi_ptr = NULL;
-	if ((req->flags & CAM3AD_UDC_F_HAS_ROI) != 0u) {
-		roi.left = req->roi_left; roi.top = req->roi_top;
-		roi.right = req->roi_right; roi.bottom = req->roi_bottom;
-		roi_ptr = &roi;
-	}
-	int rc = cam3ad_udc_dehaze_process_nvx(&st->udc_dehaze, st->udc_shm, st->udc_shm,
-	    (int32_t)req->width, (int32_t)req->height, roi_ptr, &params);
-	if (st->udc_shm != NULL) {
-		(void)munmap(st->udc_shm, CAM3AD_UDC_SHM_BYTES);
-		st->udc_shm = NULL;
-	}
-	if (st->udc_shm_fd >= 0) {
-		close(st->udc_shm_fd);
-		st->udc_shm_fd = -1;
-	}
-	resp->status = rc;
+	int rc = cam3ad_udc_dehaze_exec_req(&st->udc_dehaze, req,
+	    st->udc_shm, st->udc_shm_len, pre_rss_kb, resp);
+	unmap_udc_shm_keep_file(st);
 	resp->proc_us = (uint32_t)(mono_us() - t0);
-	resp->used_stock_so = (rc == 0 && !st->udc_dehaze.using_mock) ? 1u : 0u;
 	resp->rss_kb = cam3ad_m4_get_rss_kb();
 	if (rc == 0) st->frames_udc_dehaze++;
 	resp->frames_processed = st->frames_udc_dehaze;
+	cam3ad_stock_opencl_stats_t ocl;
+	cam3ad_stock_opencl_get_stats(&ocl);
+	fprintf(stderr,
+	    "cam3ad: UDC_DEHAZE %ux%u plane_abi=1 preset=%s custom=%u roi=%u[%d,%d,%d,%d] "
+	    "status=%d stock_so=%u stock_so_init_rc=%d %.1fms svm_live=%uKB rss=%uKB\n",
+	    req->width, req->height,
+	    ((req->flags & CAM3AD_UDC_F_FAST_PRESET) != 0u) ? "FAST" : "FULL",
+	    ((req->flags & CAM3AD_UDC_F_CUSTOM_PARAMS) != 0u) ? 1u : 0u,
+	    ((req->flags & CAM3AD_UDC_F_HAS_ROI) != 0u) ? 1u : 0u,
+	    req->roi_left, req->roi_top, req->roi_right, req->roi_bottom,
+	    resp->status, resp->used_stock_so, st->udc_dehaze_init_rc,
+	    (double)resp->proc_us / 1000.0,
+	    (uint32_t)(ocl.svm_live_bytes / 1024ULL), resp->rss_kb);
+	if (resp->status != 0 || resp->used_stock_so != 1u || ocl.svm_live_bytes != 0ULL) {
+		fprintf(stderr,
+		    "cam3ad: WARN UDC_DEHAZE anomaly (status=%d stock_so=%u stock_so_init_rc=%d "
+		    "svm_live=%lluB rss=%uKB)\n",
+		    resp->status, resp->used_stock_so, st->udc_dehaze_init_rc,
+		    (unsigned long long)ocl.svm_live_bytes, resp->rss_kb);
+	}
+	fflush(stderr);
 }
 
 static void
@@ -2500,14 +2560,7 @@ cam3ad_handle_udc_stageb_raw(cam3ad_state_t *st, const cam3ad_udc_stageb_req_t *
 	int rc = cam3ad_udc_stageb_process_raw10(&st->udc_stageb, st->udc_shm,
 	    req->width, req->height, req->stride, req->bayer & 3u, bl, wl,
 	    (req->iso > 0) ? req->iso : 800, req->min_net_ratio, &sb_st);
-	if (st->udc_shm != NULL) {
-		(void)munmap(st->udc_shm, CAM3AD_UDC_SHM_BYTES);
-		st->udc_shm = NULL;
-	}
-	if (st->udc_shm_fd >= 0) {
-		close(st->udc_shm_fd);
-		st->udc_shm_fd = -1;
-	}
+	unmap_udc_shm_keep_file(st);
 	resp->status = rc;
 	resp->proc_us = (uint32_t)(mono_us() - t0);
 	resp->used_stock_tflite = (rc == 0 && sb_st.used_stock_tflite) ? 1u : 0u;
@@ -2820,7 +2873,7 @@ cam3ad_handle_m3_status(cam3ad_state_t *st, cam3ad_m3_status_resp_t *resp)
 	cam3ad_stock_opencl_stats_t ocl;
 	cam3ad_stock_opencl_get_stats(&ocl);
 	resp->status = 0;
-	resp->udc_ready = st->udc_dehaze.initialized ? 1u : 0u;
+	resp->udc_ready = (st->udc_dehaze.initialized && !st->udc_dehaze.using_mock) ? 1u : 0u;
 	resp->mfnr_ready = (st->mfnr_ctx.initialized && st->mfnr_ctx.model_loaded) ? 1u : 0u;
 	resp->hdr_ready = st->mfnr_ctx.hdr_ready ? 1u : 0u;
 	resp->ocl_kernels = (uint32_t)cam3ad_stock_opencl_kernel_count();
