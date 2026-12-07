@@ -311,6 +311,10 @@ static void test_unit_and_fuzz(void) {{
     /* Sustained heavy burst at knee (ema >= 680 cool / >= 720 warm) unlocks full 2x Turbo! */
     assert(dada_cpu_target_khz_v56(1, 1, 0u, 1785600u, 900u, 750u, 1600000u, 2000u, false, 0u, 350, 0) >= 3072000ull);
     assert(dada_cpu_target_khz_v56(1, 1, 0u, 1785600u, 900u, 750u, 1600000u, 2000u, false, 0u, 380, 0) >= 3072000ull);
+    /* Wave 17 anti-Turbo-ratchet (exact v58-w11 bright_idle_t40s point): dem=1042 MHz < 70%*1785.6 must NOT unlock 3.07 GHz! */
+    assert(dada_cpu_target_khz_v56(1, 1, 0u, 1785600u, 950u, 890u, 1042000u, 1100u, false, 0u, 360, 0) <= 1785600ull);
+    /* Wave 17 2-tick 556.8 MHz micro-burst steps cleanly to 960 MHz (L3, DDR stays 0x600) instead of teleporting 3.2x to 1.79 GHz! */
+    assert(dada_cpu_target_khz_v56(1, 1, 0u, 556800u, 950u, 720u, 388000u, 1050u, false, 0u, 360, 0) == 960000ull);
     /* Light load (busy0=13% @ 2745.6 MHz, busy0=4% @ 1363.2 MHz) drops straight to low OPP */
     assert(cpu_lvl_for_khz(PERF_KHZ, 14u, dada_cpu_target_khz_v56(1, 1, 0u, 2745600u, 130u, 130u, 357000u, 300u, false, 0u, 380, 0)) <= 1u);
     assert(cpu_lvl_for_khz(PERF_KHZ, 14u, dada_cpu_target_khz_v56(1, 1, 0u, 1363200u,  40u,  40u,  55000u, 100u, false, 0u, 380, 0)) == 0u);
@@ -422,7 +426,8 @@ enum wl_kind {{
     WL3_V55B_BRIGHT_TRUE_IDLE,
     WL4_CC_125HZ_DRAG,
     WL5_HEAVY_3D_GAME,
-    WL6_GEEKBENCH_SC
+    WL6_GEEKBENCH_SC,
+    WL8_V58W11_BRIGHT_10HZ_BURSTS
 }};
 
 static struct sim_stats run_closed_loop(enum wl_kind wl, bool use_v56, int eff_mode, int profile) {{
@@ -474,6 +479,12 @@ static struct sim_stats run_closed_loop(enum wl_kind wl, bool use_v56, int eff_m
             touch_stage = 0u;
             work0_mhz = 80u; other0_mhz = 60u;
             work1_mhz = 3400u; other1_mhz = 0u;
+        }} else if (wl == WL8_V58W11_BRIGHT_10HZ_BURSTS) {{
+            /* Real-silicon v58-w11 bright Home Screen (10 Hz Clock + 60 ms 3-tick daemon/shell bursts every 1 s, batt=36.0 C) */
+            batt_dc = 360;
+            bool burst = ((t % 50u) < 3u);
+            work0_mhz = burst ? 650u : 70u;
+            other0_mhz = burst ? 240u : 130u;
         }}
 
         gpu_ema = panel_dark ? 0u : dada_gpu_ema_update(gpu_ema, gpu_busy);
@@ -601,6 +612,8 @@ static void test_7_workloads(void) {{
     struct sim_stats w5_56 = run_closed_loop(WL5_HEAVY_3D_GAME, true,  1, 1);
 
     struct sim_stats w6_56 = run_closed_loop(WL6_GEEKBENCH_SC, true, 1, 1);
+    struct sim_stats w8_54 = run_closed_loop(WL8_V58W11_BRIGHT_10HZ_BURSTS, false, 1, 1);
+    struct sim_stats w8_56 = run_closed_loop(WL8_V58W11_BRIGHT_10HZ_BURSTS, true,  1, 1);
 
     /* WL7: Post-touch reading Prime-drain convergence */
     const uint64_t NX_PRIME = 0x60ULL, NX_ALL = 0x7fULL;
@@ -646,6 +659,10 @@ static void test_7_workloads(void) {{
         w6_56.avg_prime_mhz, w6_56.ticks_to_peak, w6_56.pct_qlight);
     printf("    WL7 PostTouchDrain v56     : oneShotMoves=%u steadyPmig=%u steadyPrimeWakes=%u\\n",
         drain_moves, steady_pmig, steady_prime);
+    printf("    WL8 W11-10HzBurst  v54->w17: Perf=%u->%u MHz (>=2G:%u%%->%u%%) DDR2k=%u%%->%u%% DDR600=%u%%->%u%% qlt=%u%% SoC~%u->%u mW\\n",
+        w8_54.avg_perf_mhz, w8_56.avg_perf_mhz, w8_54.pct_perf_ge2g, w8_56.pct_perf_ge2g,
+        w8_54.pct_ddr_2k, w8_56.pct_ddr_2k, w8_54.pct_ddr_600, w8_56.pct_ddr_600,
+        w8_56.pct_qlight, w8_54.est_mw, w8_56.est_mw);
     fflush(stdout);
 
     /* Quantitative pass gates */
@@ -689,6 +706,13 @@ static void test_7_workloads(void) {{
     assert(drain_moves == 4u);
     assert(steady_pmig == 0u);
     assert(steady_prime == 0u);
+
+    /* WL8: Wave 17 real-silicon v58-w11 10 Hz Home Screen + 60 ms bursts: 0% >=2GHz, 0% DDR 0x2000, >=90% DDR 0x600! */
+    assert(w8_56.pct_perf_ge2g == 0u);
+    assert(w8_56.pct_ddr_2k == 0u);
+    assert(w8_56.avg_perf_mhz <= 520u);
+    assert(w8_56.pct_ddr_600 >= 90u);
+    assert(w8_56.pct_qlight >= 85u);
 }}
 
 int main(void) {{

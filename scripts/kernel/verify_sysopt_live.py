@@ -509,6 +509,10 @@ def extract_bundle_lines(text: str) -> dict[str, str]:
             out["hw.nx789j_ufs_power"] = s.split(":", 1)[1].strip()
         elif s.startswith("hw.nx789j_slider_stats:"):
             out["hw.nx789j_slider_stats"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.ncpu:"):
+            out["hw.ncpu"] = s.split(":", 1)[1].strip()
+        elif s.startswith("hw.activecpu:"):
+            out["hw.activecpu"] = s.split(":", 1)[1].strip()
         elif s.startswith("sysopt_health:"):
             out["sysopt_health"] = s.split(":", 1)[1].strip()
         elif "rd=md0" in s and ("ufs=" in s or "cpus=" in s):
@@ -663,10 +667,31 @@ def verify_snapshot(
                     bp["cl5b"] == cpu["cl5_bright"],
                     f"bright_power.cl5b={bp['cl5b']} vs cpu_stats.cl5_bright={cpu['cl5_bright']}",
                 )
+                if (bp["pflags"] & 2) != 0 and cpu["gbusy_pct"] == 0:
+                    dark_prime_ok = cpu["prime_khz"] < 3000000 and cpu["busy1_pct"] < 95
+                    add_check(
+                        "cpu_dark_no_offline_prime_lock",
+                        dark_prime_ok,
+                        f"dark prime_khz={cpu['prime_khz']} busy1={cpu['busy1_pct']}% (P0 guard: <3.0GHz & <95%)",
+                    )
         except ValueError as exc:
             add_check("bright_power_parse", False, str(exc))
     else:
         add_check("bright_power_present", False, "missing hw.nx789j_bright_power")
+
+    # 3b. Optional hw.ncpu / hw.activecpu all-online guard (Wave 17 P0 regression lock)
+    if "hw.ncpu" in raw_lines and "hw.activecpu" in raw_lines:
+        try:
+            ncpu = _parse_int(raw_lines["hw.ncpu"], "hw.ncpu")
+            act = _parse_int(raw_lines["hw.activecpu"], "hw.activecpu")
+            parsed["cpu_topology"] = {"ncpu": ncpu, "activecpu": act}
+            add_check(
+                "cpu_all_active_online",
+                ncpu > 0 and act == ncpu,
+                f"hw.activecpu={act}/{ncpu} (all configured CPUs online)",
+            )
+        except ValueError as exc:
+            add_check("cpu_all_active_online", False, str(exc))
 
     # 4. Optional hw.nx789j_bl_stats
     if "hw.nx789j_bl_stats" in raw_lines and raw_lines["hw.nx789j_bl_stats"].strip():
@@ -693,7 +718,7 @@ def verify_snapshot(
         try:
             tp = parse_touch_power(raw_lines["hw.nx789j_touch_power"])
             parsed["touch_power"] = tp
-            max_poll_us = 1000000 if tp["sleeping"] != 0 else 100000
+            max_poll_us = 5000000 if tp["sleeping"] != 0 else 100000
             tp_ok = (
                 tp["fallbacks"] == 0
                 and tp["last_wake_ms"] <= MAX_TOUCH_WAKE_MS
@@ -1129,6 +1154,22 @@ def verify_serial_log(
         "0 LUN 5 / Slot B write lines" if not lun5_hits else f"lun5_hits={len(lun5_hits)}",
     )
 
+    # Wave 16/17 P0 offline-CPU regression guard: when Wave 16+ online cpu mask banner is present,
+    # strictly require every configured CPU online (e.g. 0x7f / 7) and 0 PSCI CPU_ON join timeouts.
+    om_re = re.compile(r"dcpu:\s*the governor:\s*online cpu mask\s+0x([0-9a-fA-F]+)\s+\((\d+)\s+configured\)")
+    om_match = next((m for ln in lines if (m := om_re.search(ln)) is not None), None)
+    not_joined_hits = [ln.strip() for ln in lines if "was started 5 seconds ago and has not joined" in ln]
+    if om_match is not None:
+        om_val = int(om_match.group(1), 16)
+        om_cfg = int(om_match.group(2))
+        exp_mask = (1 << om_cfg) - 1 if 0 < om_cfg <= 32 else 0
+        om_ok = (exp_mask != 0 and om_val == exp_mask and len(not_joined_hits) == 0)
+        add_check(
+            "serial_all_cpus_online",
+            om_ok,
+            f"online_mask={om_val:#x} expected={exp_mask:#x} ({om_cfg} configured, not_joined={len(not_joined_hits)})",
+        )
+
     failed = [c for c in checks if not c["ok"]]
     passed_cnt = len(checks) - len(failed)
     return {
@@ -1472,6 +1513,64 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["v58w9_live_verbatim_dark"] = (w9_verbatim, True, None)
 
+    # Positive 7: v58-wave11 verbatim real-silicon dark COM7 capture (#1301: 62.8s record cold boot, 7/7 CPUs,
+    # prime_khz=1017600, busy1=0%, cl5_c1=4100, gslp=2000, ddr_ib=0x200, poll_us=5000000, +121 mA, 0 .ips)
+    w11_dark = _base_healthy_snapshot()
+    w11_dark["kern.bootargs"] = HEALTHY_V58W8_CMDLINE.replace("nxlog-id=v58w8", "nxlog-id=t155fp")
+    w11_dark["hw.ncpu"] = "7"
+    w11_dark["hw.activecpu"] = "7"
+    w11_dark["hw.nx789j_cpu_stats"] = (
+        "gov=1 profile=1 perf_khz=384000/3072000 busy0=1% prime_khz=1017600/3513600 busy1=0% "
+        "gpu_mhz=342/1100 gbusy=0% soc_dc=428 gpu_dc=428 hot_s=202 ddr_ib=0x200 "
+        "psci_c4=158758 cl5=7494 cl5_c0=3394 cl5_c1=4100 cl5_den=886 osi=1 perr=0(0) wfiskip=14324 "
+        "pbias=1 pmask=0x60 p2p=14161 p2e=81837 pmig=5566 twake=0 "
+        "c0_m=2 c0_fb=0 c0_c4=332 c0_cl5=116 c0_sgi=436 c0_tmr=12 c0_err=0(0) c0_stray=0 "
+        "cl5_storm=0 cl5_bright=2 gavg=0% gema=0% gov_eff=1 batt_dc=360 btherm=0/1 bslumb=2/5 "
+        "cema=1/0 qlt=0 dem=7/1 gslp=2000"
+    )
+    w11_dark["hw.nx789j_bright_power"] = (
+        "vs_idle_hz=30 vs_slowed=0 vs_slow=0 vs_kick=0 c4v54=1 c4q_us=1000 c4a_us=2000 cl5b=2 pflags=2 "
+        "c4=158771 cl5=7494 wfiskip=14324 p2p=14161 p2e=81845 pmig=5566 sq_keep=25622 sq_perf=9333 touch=0"
+    )
+    w11_dark["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK
+    w11_dark["hw.nx789j_touch_power"] = (
+        "mode=2 sleeping=1 avdd_off=1 sleeps=1 wakes=0 pre_wakes=0 fallbacks=0 last_wake_ms=0 poll_us=5000000"
+    )
+    w11_dark["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_DARK
+    w11_dark["sysopt_health"] = (
+        "uptime_s=123 mem_total_mb=16384 mem_free_mb=10420 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.3 max_daemon_cpu_pct=1.0 max_daemon_name=hotd"
+    )
+    out["v58w11_live_verbatim_dark"] = (w11_dark, True, None)
+
+    # Positive 8: v58-wave11 bright Home Screen idle + Wave 17 ambient governor (gslp=60, perf=384 MHz, ddr=0x600)
+    w11_bright = _base_healthy_snapshot()
+    w11_bright["kern.bootargs"] = HEALTHY_V58W8_CMDLINE.replace("nxlog-id=v58w8", "nxlog-id=t155fp")
+    w11_bright["hw.ncpu"] = "7"
+    w11_bright["hw.activecpu"] = "7"
+    w11_bright["hw.nx789j_cpu_stats"] = (
+        "gov=1 profile=1 perf_khz=384000/3072000 busy0=18% prime_khz=1017600/3513600 busy1=0% "
+        "gpu_mhz=342/1100 gbusy=0% soc_dc=440 gpu_dc=440 hot_s=202 ddr_ib=0x600 "
+        "psci_c4=275498 cl5=9363 cl5_c0=3449 cl5_c1=5914 cl5_den=1200 osi=1 perr=0(0) wfiskip=32952 "
+        "pbias=1 pmask=0x60 p2p=28359 p2e=140805 pmig=18511 twake=4 "
+        "c0_m=2 c0_fb=0 c0_c4=413 c0_cl5=116 c0_sgi=508 c0_tmr=21 c0_err=0(0) c0_stray=0 "
+        "cl5_storm=0 cl5_bright=2 gavg=0% gema=0% gov_eff=1 batt_dc=360 btherm=0/1 bslumb=2/5 "
+        "cema=18/0 qlt=1 dem=72/0 gslp=60"
+    )
+    w11_bright["hw.nx789j_bright_power"] = (
+        "vs_idle_hz=30 vs_slowed=0 vs_slow=0 vs_kick=0 c4v54=1 c4q_us=1000 c4a_us=2000 cl5b=2 pflags=0 "
+        "c4=275498 cl5=9363 wfiskip=32952 p2p=28359 p2e=140816 pmig=18511 sq_keep=36771 sq_perf=20845 touch=0"
+    )
+    w11_bright["hw.nx789j_touch_power"] = (
+        "mode=2 sleeping=0 avdd_off=0 sleeps=1 wakes=1 pre_wakes=1 fallbacks=0 last_wake_ms=186 poll_us=20000"
+    )
+    w11_bright["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_BRIGHT
+    w11_bright["sysopt_health"] = (
+        "uptime_s=185 mem_total_mb=16384 mem_free_mb=10240 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.3 max_daemon_cpu_pct=13.6 max_daemon_name=backboardd"
+    )
+    out["v58w11_live_bright_w17"] = (w11_bright, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -1532,6 +1631,22 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     f12 = _base_healthy_snapshot()
     f12["hw.nx789j_slider_stats"] = HEALTHY_SLIDER_BRIGHT.replace("poll_ms=30", "poll_ms=500")
     out["neg_slider_poll_oob"] = (f12, False, "slider_buttons_healthy")
+
+    # Negative 13: Wave 16/17 P0 regression guard — dark standby Prime locked at 3.51 GHz / 100% busy (v58-w9 offline CPU 6 bug)
+    f13 = _base_healthy_snapshot()
+    f13["hw.nx789j_cpu_stats"] = (
+        HEALTHY_CPU_DARK
+        .replace("prime_khz=1017600/4320000 busy1=0%", "prime_khz=3513600/3513600 busy1=100%")
+        .replace("ddr_ib=0x200", "ddr_ib=0x2000")
+    )
+    f13["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("pflags=0", "pflags=2")
+    out["neg_dark_offline_prime_lock"] = (f13, False, "cpu_dark_no_offline_prime_lock")
+
+    # Negative 14: Wave 17 P0 regression guard — hw.activecpu < hw.ncpu (offline secondary core)
+    f14 = _base_healthy_snapshot()
+    f14["hw.ncpu"] = "7"
+    f14["hw.activecpu"] = "6"
+    out["neg_activecpu_drop"] = (f14, False, "cpu_all_active_online")
 
     return out
 
@@ -1682,10 +1797,26 @@ dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
 """
 
 
+HEALTHY_SERIAL_V58W11_LIVE = """\
+hakios: this is the nx789j (panel 1216x2688)
+hakios: psci_smp_init: secondary-entry found, size 8, 0xc1687240
+hakios: psci_smp_init: CPU_SUSPEND feat=3 (0x3) psci_idle=2 osi=0(ldr=1) cl5=1 core0_idle=2 cl5_bright=2
+hakios: psci_smp_init: v54 c4 floors: v54 quiet=1000 us active=2000 us dark=600 us
+MiniIOMobileFramebuffer: display 1216x2688 on a panel of 1216x2688
+ddpu: panel ready 120Hz DBV=1703
+dcpu: the governor: 7 CPUs (clusters 0 0 0 0 0 1 1 0), 2 domains, GPU 15 speeds
+dcpu: the governor: online cpu mask 0x7f (7 configured)
+nxtouch: GT9916 ready (120Hz IRQ)
+daudio: ADSP audio ready (codec=2 mic=3)
+dwifi: WCN7860 ready (gen=2 smps_auto=1 coexidle=1)
+"""
+
+
 def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
     out: dict[str, tuple[str, bool, str | None]] = {}
     out["serial_healthy_v58w8_boot"] = (HEALTHY_SERIAL_LOG, True, None)
     out["serial_v58w9_live_boot"] = (HEALTHY_SERIAL_V58W9_LIVE, True, None)
+    out["serial_v58w11_live_boot"] = (HEALTHY_SERIAL_V58W11_LIVE, True, None)
     out["serial_neg_kernel_panic"] = (
         HEALTHY_SERIAL_LOG + "panic(cpu 2 caller 0xfffffe001234): test fault\n",
         False,
@@ -1705,6 +1836,11 @@ def build_serial_offline_fixtures() -> dict[str, tuple[str, bool, str | None]]:
         HEALTHY_SERIAL_LOG.replace("hakios: this is the nx789j (panel 1216x2688)", "hakios: unknown board"),
         False,
         "serial_board_nx789j",
+    )
+    out["serial_neg_offline_cpu_mask"] = (
+        HEALTHY_SERIAL_V58W11_LIVE.replace("online cpu mask 0x7f (7 configured)", "online cpu mask 0x3f (7 configured)"),
+        False,
+        "serial_all_cpus_online",
     )
     return out
 
@@ -2447,11 +2583,12 @@ def run_trend_all_suite() -> dict[str, Any]:
     w7_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w7-com6")
     w8_ser = verify_serial_log(HEALTHY_SERIAL_LOG, source="v58-w8-com6")
     w9_ser = verify_serial_log(HEALTHY_SERIAL_V58W9_LIVE, source="v58-w9-com6-72.3s")
+    w11_ser = verify_serial_log(HEALTHY_SERIAL_V58W11_LIVE, source="v58-w11-com6-62.8s-7of7")
 
     cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
         ("trend_v58w6_to_w12_5wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w9", w9), ("v58-w12", w12)], True, None),
         ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
-        ("trend_v58_4wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser)], True, None),
+        ("trend_v58_5wave_real_silicon_serial", [("v58-w6", w6_ser), ("v58-w7", w7_ser), ("v58-w8", w8_ser), ("v58-w9", w9_ser), ("v58-w11", w11_ser)], True, None),
         ("trend_neg_cmdline_bloat", [("v58-w7", w7), ("v58-bloat", _mk_wave(extra_cmd="x1=1111111 x2=2222222 x3=3333333"))], False, "trend_cmdline_bloat"),
         ("trend_neg_cl5_bright_drop", [("v58-w7", w7), ("v58-cl5b0", _mk_wave(cl5b=0, allow_legacy=True))], False, "trend_cl5_bright_regressed"),
         ("trend_neg_dark_wake_climb", [("v58-w8", w8), ("v58-dw", _mk_wave(dw=8.5))], False, "trend_dark_wake_regressed"),

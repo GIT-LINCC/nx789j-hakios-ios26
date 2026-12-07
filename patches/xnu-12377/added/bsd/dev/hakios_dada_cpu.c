@@ -849,6 +849,51 @@ dada_cpu_sample_busy_online_w16(bool online, bool was_online, uint64_t elapsed,
 }
 /* ---- End pure v58-w16 offline-CPU-safe governor busy sampling helper -------------------------- */
 
+/* ---- Pure v58-w17 ambient-light bright-idle governor cadence & coalescing (FP_ARITH=0) --------- */
+#define DADA_GOV_W17_AMBIENT_IDLE_MS    60u     /* eff_mode=1: 16.7 Hz (-66.7% vs 50 Hz) on 10 Hz Clock Home Screen */
+#define DADA_GOV_W17_AMBIENT_ECO_MS     100u    /* eff_mode=2: 10 Hz (-80% vs 50 Hz) */
+#define DADA_GOV_W17_AMBIENT_LEEWAY_MAX 15u     /* <= 15 ms coalescing aligns with 10 Hz Clock / 20 ms touch */
+#define DADA_GOV_W17_PERF_DEM_MAX_KHZ   400000u /* freq-invariant Perf demand < 400 MHz (e.g. 18% @ 384 MHz = 69 MHz) */
+#define DADA_GOV_W17_PRIME_DEM_MAX_KHZ  200000u /* freq-invariant Prime demand < 200 MHz */
+
+/*
+ * Real-silicon v58-wave11 finding: iOS Home Screen's live Clock icon submits 1 tiny (<1 ms) GPU
+ * frame every ~98 ms (10 Hz, gavg=0%, gema=0%, gbusy=0%), resetting bright_gpu_idle_ticks every
+ * 5 ticks so gpu_bright_idle stays false and Wave 10's 100/160 ms sleep never engages (gslp=20 ms)
+ * even while quiet_light=true, touch=0, Prime=0%, and Perf sits at 384 MHz.
+ *
+ * When Wave 10 did not already step down (cur_sleep_ms == 20 ms), allow a safe ambient-light
+ * cadence (60 ms bal / 100 ms eco) gated on frequency-invariant CPU demand (<400/<200 MHz),
+ * quiet_light, zero GPU load (gpu_busy==0 && gpu_ema==0), and !touch_active. Any touch wakes the
+ * governor in <0.1 ms via hakios_dada_cpu_touch_hint() (g_gov_boost_armed covers sleep_ms > 20 ms).
+ */
+static inline uint32_t __attribute__((unused))
+dada_gov_bright_sleep_ms_w17(uint32_t cur_sleep_ms, bool dark_sleep, int eff_mode, int profile,
+    bool quiet_light, uint32_t perf_demand_khz, uint32_t prime_demand_khz,
+    uint32_t gpu_busy, uint32_t gpu_ema, bool touch_active)
+{
+	if (dark_sleep || cur_sleep_ms != 20u || eff_mode <= 0 || profile == 2 || touch_active) {
+		return cur_sleep_ms;
+	}
+	if (!quiet_light || gpu_busy != 0u || gpu_ema != 0u ||
+	    perf_demand_khz >= DADA_GOV_W17_PERF_DEM_MAX_KHZ ||
+	    prime_demand_khz >= DADA_GOV_W17_PRIME_DEM_MAX_KHZ) {
+		return cur_sleep_ms;
+	}
+	return (eff_mode >= 2) ? DADA_GOV_W17_AMBIENT_ECO_MS : DADA_GOV_W17_AMBIENT_IDLE_MS;
+}
+
+static inline uint32_t __attribute__((unused))
+dada_gov_bright_leeway_ms_w17(uint32_t cur_leeway_ms, uint32_t sleep_ms, bool dark_sleep, bool coalesce)
+{
+	if (cur_leeway_ms != 0u || dark_sleep || !coalesce || sleep_ms < 50u) {
+		return cur_leeway_ms;
+	}
+	uint32_t lw = sleep_ms / 4u;
+	return (lw > DADA_GOV_W17_AMBIENT_LEEWAY_MAX) ? DADA_GOV_W17_AMBIENT_LEEWAY_MAX : lw;
+}
+/* ---- End pure v58-w17 ambient-light bright-idle governor cadence & coalescing ------------------ */
+
 /* ---- Pure Wave-4 anti-hitch DVFS target & hysteresis helpers (host-testable, FP_ARITH=0) -------- */
 
 /*
@@ -1800,8 +1845,13 @@ dada_cpu_target_khz_v56(int eff_mode, int profile, uint32_t domain, uint32_t cur
 	bool warm_passive = (batt_dc >= 375 && batt_dc <= 1000 && fan_duty < 40);
 	uint32_t hi_ema = (eff_mode >= 2) ? 740u : (warm_passive ? 720u : 680u);
 	uint64_t mult = (panel_dark || eff_mode >= 2) ? 120ull : 125ull;
-	bool high_demand = (cur_khz >= knee_khz) ||
-	    ((uint64_t)demand_ema_khz * 100ull >= (uint64_t)knee_khz * 70ull);
+	/*
+	 * v58-w17: require genuine frequency-invariant demand (>=70% of knee_khz) to unlock Turbo (>knee);
+	 * removing the legacy (cur_khz >= knee_khz) bypass stops brief 40-60 ms non-touch bursts
+	 * (dem=942..1042 MHz in v58-wave11) from self-ratcheting straight to 3.07 GHz + DDR 0x2000,
+	 * while sustained Geekbench/3D loads still cross 70% demand and hit full peak in <=3-4 ticks.
+	 */
+	bool high_demand = ((uint64_t)demand_ema_khz * 100ull >= (uint64_t)knee_khz * 70ull);
 	bool turbo_ok = (cpu_ema >= hi_ema) && high_demand;
 
 	/*
@@ -1819,14 +1869,19 @@ dada_cpu_target_khz_v56(int eff_mode, int profile, uint32_t domain, uint32_t cur
 	}
 	if (!panel_dark) {
 		if (domain == 0u) {
-			/* Only jump to knee on true sustained saturation (>=90% busy, not 64% @ 556 MHz!) */
-			if (eff_busy >= 900u && cpu_ema >= hi_ema) {
+			/* v58-w17: step 384..556 MHz 2-tick saturation smoothly to 960 MHz (keeps DDR 0x600 & qlt=1);
+			 * only snap to knee_khz (1.79 GHz) once already >=748.8 MHz so 40 ms bursts cannot teleport 3.2x. */
+			if (eff_busy >= 900u && cpu_ema >= hi_ema && cur_khz >= 748800u) {
 				if (want_khz < (uint64_t)knee_khz) {
 					want_khz = (uint64_t)knee_khz;
 				}
 			} else if (eff_busy >= 900u && cpu_ema >= 480u && cur_khz >= 748800u) {
 				if (want_khz < 1363200ull) {
 					want_khz = 1363200ull;
+				}
+			} else if (eff_busy >= 900u && cpu_ema >= hi_ema) {
+				if (want_khz < 960000ull) {
+					want_khz = 960000ull;
 				}
 			}
 			if (busy_sum >= 2800u && eff_busy >= 850u && cpu_ema >= hi_ema && want_khz < 1363200ull) {
@@ -2254,8 +2309,12 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			}
 			sleep_ms = dada_gov_bright_sleep_ms_w10(sleep_ms, dark_sleep, g_gov_eff, g_cpu_profile,
 			    quiet_light, gpu_bright_idle, last_max_cpu_busy, last_gpu_busy, w10_touch);
+			sleep_ms = dada_gov_bright_sleep_ms_w17(sleep_ms, dark_sleep, g_gov_eff, g_cpu_profile,
+			    quiet_light, domains > 0 ? cpu_demand_khz[0] : 0u, domains > 1 ? cpu_demand_khz[1] : 0u,
+			    last_gpu_busy, gpu_ema, w10_touch);
 			if (leeway_ms == 0u) {
 				leeway_ms = dada_gov_bright_leeway_ms_w10(sleep_ms, dark_sleep, coalesce);
+				leeway_ms = dada_gov_bright_leeway_ms_w17(leeway_ms, sleep_ms, dark_sleep, coalesce);
 			}
 		}
 		g_stat_gov_sleep_ms = sleep_ms;
@@ -2693,7 +2752,8 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 			bool gpu_below_boost = (gpu_speeds > 0 && s1_gpu_boost > 0 && gpu < MIN(s1_gpu_boost, eff_gpu_cap));
 			bool ddr_below_boost = (ddr_dynamic && cur_ddr_ib < ddr_active_ib);
 			bool need_wake = (touch_boost_ms != 0) &&
-			    (panel_dark || gpu_dark_idle || gpu_bright_idle || cpu_below_boost || gpu_below_boost || ddr_below_boost);
+			    (panel_dark || gpu_dark_idle || gpu_bright_idle || cpu_below_boost || gpu_below_boost ||
+			     ddr_below_boost || g_stat_gov_sleep_ms > WINDOW_MS);
 			__atomic_store_n(&g_gov_boost_armed, need_wake ? 1u : 0u, __ATOMIC_RELEASE);
 		}
 

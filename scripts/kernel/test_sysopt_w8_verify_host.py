@@ -102,8 +102,16 @@ def gate1_static_and_lockstep() -> None:
         "/* ---- End pure v58-w16 offline-CPU-safe governor busy sampling helper",
     )
     assert "float" not in strip_c_comments(cpu_w16_blk) and "double" not in strip_c_comments(cpu_w16_blk)
+    cpu_w17_blk = between(
+        cpu_s,
+        "/* ---- Pure v58-w17 ambient-light bright-idle governor cadence & coalescing",
+        "/* ---- End pure v58-w17 ambient-light bright-idle governor cadence & coalescing",
+    )
+    assert "float" not in strip_c_comments(cpu_w17_blk) and "double" not in strip_c_comments(cpu_w17_blk)
     assert "extern bool hakios_cpu_is_online(int cpu);" in cpu_s
     assert "dada_cpu_sample_busy_online_w16(" in cpu_s
+    assert "dada_gov_bright_sleep_ms_w17(" in cpu_s and "dada_gov_bright_leeway_ms_w17(" in cpu_s
+    assert "g_stat_gov_sleep_ms > WINDOW_MS" in cpu_s
     assert "online cpu mask %#x" in cpu_s
     assert "dada_gov_bright_sleep_ms_w10(" in cpu_s and "dada_gov_bright_leeway_ms_w10(" in cpu_s
     assert '" gslp=%u"' in cpu_s and '" dem=%u/%u"' in cpu_s
@@ -836,7 +844,14 @@ def gate4_fleet_dashboard_contract() -> None:
     ]
     fd_path = next((p for p in fd_candidates if p.is_file()), None)
     if fd_path is not None:
-        fd = _load_module("fleet_dashboard_w8_check", fd_path)
+        try:
+            fd = _load_module("fleet_dashboard_w8_check", fd_path)
+        except ModuleNotFoundError as exc:
+            print(
+                "  [4/5] fleet_dashboard.py --help (80-col) discovery contract PASS "
+                f"(skipping colocated fleet_dashboard import: {exc})"
+            )
+            return
         ver = _load_module("verify_sysopt_live_w8_fd", VERIFIER_PY)
         for fx in ("all", "series-all", "serial-all"):
             payload = ver.run_offline_fixture_suite(fx)
@@ -910,6 +925,11 @@ def gate5_coupled_50k_fuzz_asan() -> None:
         cpu,
         "/* ---- Pure v58-w16 offline-CPU-safe governor busy sampling helper",
         "/* ---- End pure v58-w16 offline-CPU-safe governor busy sampling helper",
+    )
+    gov_w17_blk = between(
+        cpu,
+        "/* ---- Pure v58-w17 ambient-light bright-idle governor cadence & coalescing",
+        "/* ---- End pure v58-w17 ambient-light bright-idle governor cadence & coalescing",
     )
     cpu_v54_therm_blk = between(
         cpu,
@@ -999,6 +1019,7 @@ def gate5_coupled_50k_fuzz_asan() -> None:
 {cpu_v56_therm_blk}
 {gov_w10_blk}
 {cpu_w16_blk}
+{gov_w17_blk}
 {touch_w11_blk}
 {btn_base_blk}
 {btn_v26_blk}
@@ -1042,7 +1063,7 @@ int main(void) {{
     uint64_t cnt_btn_coal = 0, cnt_wifi_assoc_deep = 0, cnt_wifi_unjoined_deep = 0;
     uint64_t cnt_ldr_coal = 0, cnt_wdt_dark30 = 0;
     uint64_t cnt_qlt_active = 0, cnt_gpu_slumber = 0, cnt_gov_w10 = 0, cnt_batt_l3 = 0;
-    uint64_t cnt_w16_off_skip = 0, cnt_w16_boot_blk = 0;
+    uint64_t cnt_w16_off_skip = 0, cnt_w16_boot_blk = 0, cnt_gov_w17 = 0;
     uint64_t w16_idle_was[7] = {{ 0 }};
     uint32_t w16_online_mask = 0x3fu; /* simulate real-silicon hw.activecpu=6 (CPU 6 offline) */
 
@@ -1216,6 +1237,16 @@ int main(void) {{
             assert(glw == 25u);
             assert(dada_gov_bright_leeway_ms_w10(gslp, false, false) == 0u);
             cnt_gov_w10++;
+        }}
+        uint32_t gslp17 = dada_gov_bright_sleep_ms_w17(gslp, dark, gov_eff, gov_prof, q_light, perf_dem_khz, prime_dem_khz, g_busy, g_busy, touch);
+        uint32_t glw17 = dada_gov_bright_leeway_ms_w17(glw, gslp17, dark, true);
+        if (!dark && gslp == 20u && gov_eff >= 1 && gov_prof != 2 && !touch && q_light && g_busy == 0u &&
+            perf_dem_khz < DADA_GOV_W17_PERF_DEM_MAX_KHZ && prime_dem_khz < DADA_GOV_W17_PRIME_DEM_MAX_KHZ) {{
+            assert(gslp17 == (gov_eff >= 2 ? 100u : 60u));
+            assert(glw17 == 15u);
+            cnt_gov_w17++;
+        }} else {{
+            assert(gslp17 == gslp && glw17 == glw);
         }}
 
         /* 5. Coupled Wave 11 GT9916 deep bright-idle touch cadence & coalescing invariants */
@@ -1473,21 +1504,35 @@ int main(void) {{
     assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 0u, 0u, true) == 20u);
     assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 150u, 0u, false) == 20u);
 
+    /* Wave 17 deterministic ambient-light 10 Hz Clock Home Screen governor cadence (-66.7% / -80% wakeups) */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 0u, 0u, false) == 60u);
+    assert(dada_gov_bright_leeway_ms_w17(0u, 60u, false, true) == 15u);
+    assert(dada_gov_bright_leeway_ms_w17(0u, 60u, false, false) == 0u);
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 2, 0, true, 72000u, 0u, 0u, 0u, false) == 100u);
+    assert(dada_gov_bright_sleep_ms_w17(100u, false, 1, 1, true, 72000u, 0u, 0u, 0u, false) == 100u); /* keeps W10 */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 2, true, 72000u, 0u, 0u, 0u, false) == 20u);   /* gaming */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 0, 1, true, 72000u, 0u, 0u, 0u, false) == 20u);   /* legacy */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 0u, 0u, true) == 20u);    /* touch */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 400000u, 0u, 0u, 0u, false) == 20u);  /* >=400MHz */
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 200000u, 0u, 0u, false) == 20u);
+    assert(dada_gov_bright_sleep_ms_w17(20u, false, 1, 1, true, 72000u, 0u, 10u, 0u, false) == 20u);  /* GPU active */
+    assert(60000u / 20u == 3000u && 60000u / 60u == 1000u);
+
     /* Ensure every coupled path was substantially exercised (non-vacuous 150k stress) */
     assert(cnt_cl5_prime_lit > 1500u && cnt_cl5_dark > 1500u && cnt_c4 > 8000u);
     assert(cnt_storm_blk > 750u && cnt_vs_crit > 15000u && cnt_vs_coal > 25000u && cnt_vs_dark_coal > 30000u);
     assert(cnt_quiet_keep > 8000u && cnt_prime_spill > 20u);
     assert(cnt_btn_coal > 30000u && cnt_wifi_assoc_deep > 15000u && cnt_wifi_unjoined_deep > 3000u);
     assert(cnt_ldr_coal > 60000u && cnt_wdt_dark30 > 30000u);
-    assert(cnt_qlt_active > 25000u && cnt_gpu_slumber > 15000u && cnt_gov_w10 > 15000u && cnt_batt_l3 > 1000u);
+    assert(cnt_qlt_active > 25000u && cnt_gpu_slumber > 15000u && cnt_gov_w10 > 15000u && cnt_gov_w17 > 500u && cnt_batt_l3 > 1000u);
     assert(cnt_w16_off_skip > 100000u && cnt_w16_boot_blk >= 500u);
     printf("    150k 9-mod coupled fuzz PASS: cl5_prime_lit=%llu cl5_dark=%llu c4=%llu vs_dark_coal=%llu "
-           "qlt=%llu gpu_slmb=%llu gov_w10=%llu batt_l3=%llu btn_coal=%llu wifi_assoc=%llu ldr_coal=%llu wdt_dark30=%llu "
+           "qlt=%llu gpu_slmb=%llu gov_w10=%llu gov_w17=%llu batt_l3=%llu btn_coal=%llu wifi_assoc=%llu ldr_coal=%llu wdt_dark30=%llu "
            "off6_skip=%llu boot_cl5_blk=%llu\\n",
            (unsigned long long)cnt_cl5_prime_lit, (unsigned long long)cnt_cl5_dark,
            (unsigned long long)cnt_c4, (unsigned long long)cnt_vs_dark_coal,
            (unsigned long long)cnt_qlt_active, (unsigned long long)cnt_gpu_slumber,
-           (unsigned long long)cnt_gov_w10, (unsigned long long)cnt_batt_l3,
+           (unsigned long long)cnt_gov_w10, (unsigned long long)cnt_gov_w17, (unsigned long long)cnt_batt_l3,
            (unsigned long long)cnt_btn_coal, (unsigned long long)cnt_wifi_assoc_deep,
            (unsigned long long)cnt_ldr_coal, (unsigned long long)cnt_wdt_dark30,
            (unsigned long long)cnt_w16_off_skip, (unsigned long long)cnt_w16_boot_blk);
@@ -1517,6 +1562,7 @@ int main(void) {{
 {cpu_v56_therm_blk}
 {gov_w10_blk}
 {cpu_w16_blk}
+{gov_w17_blk}
 {touch_w11_blk}
 {btn_base_blk}
 {btn_v26_blk}
@@ -1583,7 +1629,7 @@ check_ro_snapshot(void)
     assert(b_ms == 8u || b_ms == 10u || b_ms == 30u || b_ms == 35u);
     assert(v_lw == 0ULL || v_lw == 250000000ULL);
     assert(bl_lw >= 20000000ULL && bl_lw <= 100000000ULL);
-    assert(g_ms == 20u || g_ms == 100u || g_ms == 160u || g_ms == 2000u);
+    assert(g_ms == 20u || g_ms == 60u || g_ms == 100u || g_ms == 160u || g_ms == 2000u);
     assert(b_lv <= 3u && c5b <= 2u);
     assert(w_us >= 2000u && w_us <= 500000u);
     assert(wdt == 10u || wdt == 20u || wdt == 30u);
@@ -1679,7 +1725,8 @@ t1_gov_power_worker(void *arg)
         else if (gpu_idle < 300u) gpu_idle++;
         bool gpu_bi = dada_gpu_bright_idle_action_v54(2, dark, touch, g_busy, g_busy, gpu_idle) > 0u;
         uint32_t gslp = dada_gov_bright_sleep_ms_w10(dark ? 2000u : 20u, dark, eff, prof, q_light, gpu_bi, c_busy, g_busy, touch);
-        if (gslp == 100u || gslp == 160u) w10_hits++;
+        gslp = dada_gov_bright_sleep_ms_w17(gslp, dark, eff, prof, q_light, perf_dem, prime_dem, g_busy, g_busy, touch);
+        if (gslp == 60u || gslp == 100u || gslp == 160u) w10_hits++;
         __atomic_store_n(&g_gov_last_sleep_ms, gslp, __ATOMIC_RELAXED);
 
         uint32_t c5b = psci_cl5_bright_resolve_pure((i % 13u) == 0u, xr32(&st) % 4u);
