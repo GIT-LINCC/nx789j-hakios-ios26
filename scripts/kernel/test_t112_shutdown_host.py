@@ -650,7 +650,7 @@ int main(void) {
     assert((uint64_t)block_shared.answer.status == 0x800000000000000FULL);
     do_req(0, BLOCK_OP_WRITE, BLOCK_NX_WRITE_END - 512, 1024); /* straddle upper guard */
     assert((uint64_t)block_shared.answer.status == 0x800000000000000FULL);
-    do_req(0, BLOCK_OP_WRITE, 5242880ULL, 1); /* 20 GiB HKFONT01 */
+    do_req(0, BLOCK_OP_WRITE, BLOCK_NX_WRITE_END + 16ULL, 1); /* past 32 GiB unixnu */
     assert((uint64_t)block_shared.answer.status == 0x800000000000000FULL);
     do_req(1, BLOCK_OP_WRITE, BLOCK_NX_WRITE_FIRST, 1); /* wrong partition */
     assert((uint64_t)block_shared.answer.status == 0x800000000000000FULL);
