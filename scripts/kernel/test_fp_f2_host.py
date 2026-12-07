@@ -1759,6 +1759,7 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert v_diff["checks_failed"] == 0 and len(v_diff["negative_guards"]) == 7
         assert all(v == "CAUGHT" for v in v_diff["negative_guards"].values())
         assert v_diff["profiles"]["diff-v58w6-to-v58w7-live"]["improvements"] >= 1
+        assert v_diff["profiles"]["diff-v58w7-to-v58w9-target"]["improvements"] >= 1
         d_html_txt = diff_html.read_text(encoding="utf-8")
         d_md_txt = diff_md.read_text(encoding="utf-8")
         assert "<svg " in d_html_txt and "<script" not in d_html_txt.lower()

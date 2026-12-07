@@ -352,6 +352,8 @@ struct rw_gps_probe_state {
 
 	uint16_t supported_msgs_bytes;          /* 0x001E bitmap length */
 	bool     supports_start_stop;           /* bits 0x0022 & 0x0023 present in 0x001E */
+	uint8_t  ro_supp_mask;                  /* 5-bit support mask of RO queries 0..4 from 0x001E */
+	uint8_t  stage2_supp_mask;              /* 6-bit support mask: 3E/4A/35/37/38/39 from 0x001E */
 	uint32_t engine_lock;                   /* enum rw_gps_lock_type */
 	uint32_t op_mode;                       /* enum rw_gps_op_mode */
 	uint32_t nmea_types;                    /* QmiLocNmeaType mask */

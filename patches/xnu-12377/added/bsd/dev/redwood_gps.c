@@ -1480,6 +1480,13 @@ rw_gps_state_poll_runtime(struct rw_gps_probe_state *st, rw_gps_tx_fn tx_fn,
 	return sent;
 }
 
+static bool
+gps_bm_has_msg(const uint8_t *bm, uint16_t cnt, uint16_t msg_id)
+{
+	uint16_t byte_idx = (uint16_t)(msg_id >> 3);
+	return (byte_idx < cnt) && ((bm[byte_idx] & (uint8_t)(1u << (msg_id & 7u))) != 0u);
+}
+
 static void
 gps_handle_supported_msgs_resp(struct rw_gps_probe_state *st, const uint8_t *tlvs, uint32_t tlv_len)
 {
@@ -1496,12 +1503,36 @@ gps_handle_supported_msgs_resp(struct rw_gps_probe_state *st, const uint8_t *tlv
 		cnt = (uint16_t)(vl - 2u);
 	}
 	st->supported_msgs_bytes = cnt;
-	/* Check bits for 0x0022 (byte 4, bit 2) and 0x0023 (byte 4, bit 3) */
-	if (cnt > 4u) {
+	st->ro_supp_mask = 0u;
+	st->stage2_supp_mask = 0u;
+	if (cnt > 0u) {
 		const uint8_t *bm = v + 2u;
-		bool has_start = (bm[0x22u >> 3] & (1u << (0x22u & 7u))) != 0u;
-		bool has_stop = (bm[0x23u >> 3] & (1u << (0x23u & 7u))) != 0u;
+		bool has_start = gps_bm_has_msg(bm, cnt, RW_GPS_LOC_START);
+		bool has_stop = gps_bm_has_msg(bm, cnt, RW_GPS_LOC_STOP);
 		st->supports_start_stop = has_start && has_stop;
+		for (unsigned i = 0u; i < RW_GPS_RO_QUERY_COUNT; i++) {
+			if (gps_bm_has_msg(bm, cnt, gps_ro_msg_ids[i])) {
+				st->ro_supp_mask |= (uint8_t)(1u << i);
+			}
+		}
+		if (gps_bm_has_msg(bm, cnt, RW_GPS_LOC_SET_NMEA_TYPES)) {
+			st->stage2_supp_mask |= (1u << 0);
+		}
+		if (gps_bm_has_msg(bm, cnt, RW_GPS_LOC_SET_OPERATION_MODE)) {
+			st->stage2_supp_mask |= (1u << 1);
+		}
+		if (gps_bm_has_msg(bm, cnt, RW_GPS_LOC_INJECT_PREDICTED_ORBITS)) {
+			st->stage2_supp_mask |= (1u << 2);
+		}
+		if (gps_bm_has_msg(bm, cnt, RW_GPS_LOC_GET_ORBITS_VALIDITY)) {
+			st->stage2_supp_mask |= (1u << 3);
+		}
+		if (gps_bm_has_msg(bm, cnt, RW_GPS_LOC_INJECT_UTC_TIME)) {
+			st->stage2_supp_mask |= (1u << 4);
+		}
+		if (gps_bm_has_msg(bm, cnt, RW_GPS_LOC_INJECT_POSITION)) {
+			st->stage2_supp_mask |= (1u << 5);
+		}
 	}
 }
 
@@ -2265,7 +2296,15 @@ rw_gps_state_verdict(const struct rw_gps_probe_state *st)
 		return "ro_blocked_offline";
 	}
 	if ((st->ro_ind_ok_mask & ~1u) != 0u) {
-		return (st->dms_op_mode == 0) ? "ro_ok_online" : "ro_ok_offline";
+		/*
+		 * Promote to ro_ok_online when live QMI_LOC RO queries succeeded with zero
+		 * PHONE_OFFLINE errors and DMS has not explicitly reported an offline/LPM mode
+		 * (dms_op_mode == -1 means DMS was not polled by M1 yet, e.g. M3 owns DMS).
+		 */
+		if (st->dms_op_mode > 0 || st->ro_offline_mask != 0u) {
+			return "ro_ok_offline";
+		}
+		return "ro_ok_online";
 	}
 	if (st->ro_sent_mask != 0u) {
 		return "ro_probing";
@@ -2376,6 +2415,18 @@ rw_gps_format_probe_ex(const struct rw_gps_probe_state *st, const struct rw_gps_
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;
+	}
+	if ((st->ro_supp_mask != 0u ||
+	    (st->ro_sent_mask & (~st->ro_resp_ok_mask | ~st->ro_ind_ok_mask)) != 0u) &&
+	    (size_t)n < cap) {
+		int extra = snprintf(buf + (size_t)n, cap - (size_t)n,
+		    " ro_diag(supp=0x%x,s2=0x%x,e3=%u,i3=%d,e4=%u,i4=%d)",
+		    (unsigned)st->ro_supp_mask, (unsigned)st->stage2_supp_mask,
+		    (unsigned)st->ro[3].qmi_error, (int)st->ro[3].ind_status,
+		    (unsigned)st->ro[4].qmi_error, (int)st->ro[4].ind_status);
+		if (extra > 0) {
+			n += extra;
+		}
 	}
 	return ((size_t)n >= cap) ? (cap - 1u) : (size_t)n;
 }

@@ -24,6 +24,8 @@
 #include <kern/clock.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
@@ -36,8 +38,13 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
+#include <vm/memory_types.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern uint64_t kvtophys(vm_offset_t va);
+extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 extern uint32_t hakios_dada_panel_get_brightness(void) __attribute__((weak));
 extern bool hakios_dada_panel_set_brightness(uint32_t dbv) __attribute__((weak));
@@ -371,29 +378,81 @@ rw_fp_fill_state(const struct rw_fp_state *st, struct redwood_fp_ioctl_state *ou
 	out->current_dbv = st->current_dbv;
 }
 
+static int16_t
+fp_clamp_i16(int64_t v)
+{
+	if (v > 32767LL) {
+		return 32767;
+	}
+	if (v < -32768LL) {
+		return -32768;
+	}
+	return (int16_t)v;
+}
+
 /*
  * Opt-in read-only SM8750 QTEE capability probe:
  *   - SHM Bridge (0x02000C1C..1E) lives in ARM_SMCCC_OWNER_SIP (0x02), so QCOM_SCM_SVC_INFO(0x06) /
  *     IS_CALL_AVAIL(0x01) accurately reports availability (verified live on NX789J SM8750).
  *   - SMCINVOKE lives in ARM_SMCCC_OWNER_TRUSTED_OS (0x32), which IS_CALL_AVAIL does NOT cover.
- *     Matching upstream mainline Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init),
- *     we probe SMCINVOKE via a strictly zero-write empty-buffer SMC64 call 0x72000600
- *     (arginfo=0x224, args={0,0,0,0}) with SMC32 0x32000600 fallback: any return code other than
- *     SMCCC_RET_NOT_SUPPORTED (-1) or QCOM_SCM_EOPNOTSUPP (-4) (e.g. -2 EINVAL_ARG) proves the
- *     QTEE SMCINVOKE syscall handler is alive without allocating DMA or touching TZ SPI MMIO.
+ *     Matching upstream mainline Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init ->
+ *     qcom_scm_qtee_invoke_smc) and qcom_scm-smc.c nargs>3 extended-arg ABI (x5 = phys(ext_args)),
+ *     we probe strictly read-only empty-buffer calls {0x72000602, 0x72000600, 0x32000602, 0x32000600}
+ *     with arginfo=0x224, args={0,0,0,0}, and a valid zeroed <4 GiB DCache-flushed ext_args buffer
+ *     in x5. Any return code other than -1 (NOT_SUPPORTED/QCOM_SCM_ERROR) or -4 (EOPNOTSUPP) proves
+ *     the QTEE SMCINVOKE handler is alive without touching TZ SPI MMIO or allocating payload DMA.
  */
 void
 rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, void *ops_ctx,
     struct redwood_fp_qtee_caps *out)
 {
 	if (st != NULL && !st->qtee_probed && ops != NULL &&
-	    (ops->scm_is_call_avail != NULL || ops->scm_probe_qtee_invoke != NULL)) {
+	    (ops->scm_is_call_avail != NULL || ops->scm_probe_qtee_invoke != NULL ||
+	     ops->scm_probe_qtee_invoke_ex != NULL)) {
 		bool smc_ok = false;
 		bool shm_ok = false;
 		uint32_t method = RW_FP_QTEE_PROBE_METHOD_AVAIL;
 		int32_t raw_rc = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+		int16_t raw_a1 = 0;
+		uint16_t raw_a2 = 0u;
 
-		if (ops->scm_probe_qtee_invoke != NULL) {
+		if (ops->scm_probe_qtee_invoke_ex != NULL) {
+			static const struct {
+				uint32_t fn;
+				uint32_t method;
+			} k_probes[4] = {
+				{ RW_FP_QCOM_SMC_SMCINVOKE_V2_64, RW_FP_QTEE_PROBE_METHOD_V2_64 },
+				{ RW_FP_QCOM_SMC_SMCINVOKE_64,    RW_FP_QTEE_PROBE_METHOD_SMC64 },
+				{ RW_FP_QCOM_SMC_SMCINVOKE_V2,    RW_FP_QTEE_PROBE_METHOD_V2_32 },
+				{ RW_FP_QCOM_SMC_SMCINVOKE,       RW_FP_QTEE_PROBE_METHOD_SMC32 },
+			};
+			bool have_diag = false;
+
+			for (unsigned i = 0u; i < 4u; i++) {
+				int32_t rc_i = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
+				int64_t a1_i = 0;
+				uint64_t a2_i = 0ULL;
+				bool ok_i = ops->scm_probe_qtee_invoke_ex(ops_ctx, k_probes[i].fn,
+				    &rc_i, &a1_i, &a2_i);
+				if (ok_i) {
+					smc_ok = true;
+					method = k_probes[i].method;
+					raw_rc = rc_i;
+					raw_a1 = fp_clamp_i16(a1_i);
+					raw_a2 = (uint16_t)(a2_i & 0xFFFFu);
+					break;
+				}
+				if (!have_diag ||
+				    (raw_rc == RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
+				     rc_i != RW_FP_QCOM_SMCCC_NOT_SUPPORTED)) {
+					have_diag = true;
+					method = k_probes[i].method;
+					raw_rc = rc_i;
+					raw_a1 = fp_clamp_i16(a1_i);
+					raw_a2 = (uint16_t)(a2_i & 0xFFFFu);
+				}
+			}
+		} else if (ops->scm_probe_qtee_invoke != NULL) {
 			method = RW_FP_QTEE_PROBE_METHOD_SMC64;
 			smc_ok = ops->scm_probe_qtee_invoke(ops_ctx, RW_FP_QCOM_SMC_SMCINVOKE_64, &raw_rc);
 			if (!smc_ok) {
@@ -419,6 +478,8 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 		st->qtee_shm_bridge_avail = shm_ok;
 		st->qtee_probe_method = method;
 		st->qtee_probe_rc = raw_rc;
+		st->qtee_probe_a1 = raw_a1;
+		st->qtee_probe_a2 = raw_a2;
 	}
 	if (out == NULL) {
 		return;
@@ -439,6 +500,8 @@ rw_fp_probe_qtee_caps(struct rw_fp_state *st, const struct rw_fp_hw_ops *ops, vo
 		out->spi_clk_disable_count = st->spi_clk_disable_count;
 		out->smcinvoke_probe_method = st->qtee_probe_method;
 		out->smcinvoke_probe_rc = st->qtee_probe_rc;
+		out->smcinvoke_probe_a1 = st->qtee_probe_a1;
+		out->smcinvoke_probe_a2 = st->qtee_probe_a2;
 	}
 }
 
@@ -777,8 +840,9 @@ rw_fp_format_probe(const struct rw_fp_state *st, char *buf, size_t cap)
 	}
 	if (st->qtee_probe_method != 0u && (size_t)n < cap) {
 		int extra = snprintf(buf + (size_t)n, cap - (size_t)n,
-		    " qtee_probe=(m=%u,rc=%d)",
-		    (unsigned)st->qtee_probe_method, (int)st->qtee_probe_rc);
+		    " qtee_probe=(m=%u,rc=%d,a1=%d,a2=0x%x)",
+		    (unsigned)st->qtee_probe_method, (int)st->qtee_probe_rc,
+		    (int)st->qtee_probe_a1, (unsigned)st->qtee_probe_a2);
 		if (extra > 0) {
 			n += extra;
 		}
@@ -925,32 +989,78 @@ fp_hw_scm_is_call_avail(__unused void *ctx, uint32_t target_fn_id)
 	return false;
 }
 
+/* Cache-line aligned zeroed extended-arg buffer for Qualcomm SMCCC nargs > 3 ABI (protected by fp_lock) */
+static uint64_t g_fp_scm_ext_args[8] __attribute__((aligned(64)));
+
 /*
- * Strictly read-only, zero-DMA, zero-write empty-buffer SMCINVOKE probe matching upstream
- * mainline Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init -> qcom_scm_qtee_invoke_smc(0,0,0,0)).
- * Hard-whitelisted to 0x72000600 (SMC64) or 0x32000600 (SMC32) with arginfo=0x224 and args={0,0,0,0}.
- * Returns true iff QTEE syscall handler responds with a code other than -1 (NOT_SUPPORTED) or -4 (EOPNOTSUPP).
+ * Strictly read-only, zero-payload-DMA empty-buffer SMCINVOKE probe matching upstream mainline
+ * Linux drivers/firmware/qcom/qcom_scm.c (qcom_scm_qtee_init -> qcom_scm_qtee_invoke_smc(0,0,0,0))
+ * and qcom_scm-smc.c nargs > 3 extended-arg ABI:
+ *   - Hard-whitelisted to {0x72000602, 0x72000600, 0x32000602, 0x32000600} with arginfo=0x224.
+ *   - Because nargs=4 > 3, x5 MUST carry a valid < 4 GiB cache-cleaned physical address holding
+ *     extra_args[0] = outbuf_size (0). Passing x5=0 causes SM8750 TZ to reject with QCOM_SCM_ERROR (-1).
+ *   - Returns true iff QTEE responds with x0 != -1 (NOT_SUPPORTED/QCOM_SCM_ERROR) and x0 != -4 (EOPNOTSUPP),
+ *     while exporting raw x0 (rc), x1 (result), and x2 (response_type) for deterministic telemetry.
  */
 static bool
-fp_hw_scm_probe_qtee_invoke(__unused void *ctx, uint32_t fn_id, int32_t *raw_rc_out)
+fp_hw_scm_probe_qtee_invoke_ex(__unused void *ctx, uint32_t fn_id,
+    int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out)
 {
 	if (raw_rc_out != NULL) {
 		*raw_rc_out = RW_FP_QCOM_SMCCC_NOT_SUPPORTED;
 	}
-	if (fn_id != RW_FP_QCOM_SMC_SMCINVOKE_64 && fn_id != RW_FP_QCOM_SMC_SMCINVOKE) {
+	if (res_a1_out != NULL) {
+		*res_a1_out = 0;
+	}
+	if (res_a2_out != NULL) {
+		*res_a2_out = 0ULL;
+	}
+	if (fn_id != RW_FP_QCOM_SMC_SMCINVOKE_V2_64 &&
+	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE_64 &&
+	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE_V2 &&
+	    fn_id != RW_FP_QCOM_SMC_SMCINVOKE) {
 		return false;
 	}
 #if defined(__aarch64__) || defined(__arm64__)
+	vm_offset_t fallback_va = 0;
+	void *ext_va = (void *)g_fp_scm_ext_args;
+	uint64_t ext_pa = kvtophys((vm_offset_t)g_fp_scm_ext_args);
+
+	if (ext_pa == 0ULL || ext_pa > RW_FP_QTEE_DMA_MAX_PHYS || (ext_pa & 0x3FULL) != 0ULL) {
+		ppnum_t max_pnum = (ppnum_t)(0x100000000ULL >> PAGE_SHIFT);
+		if (kmem_alloc_contig(kernel_map, &fallback_va, PAGE_SIZE, PAGE_MASK, max_pnum, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			if (raw_rc_out != NULL) {
+				*raw_rc_out = -ENOMEM;
+			}
+			return false;
+		}
+		ext_va = (void *)fallback_va;
+		ext_pa = kvtophys(fallback_va);
+		if (ext_pa == 0ULL || ext_pa > RW_FP_QTEE_DMA_MAX_PHYS) {
+			kmem_free(kernel_map, fallback_va, PAGE_SIZE);
+			if (raw_rc_out != NULL) {
+				*raw_rc_out = -ENOMEM;
+			}
+			return false;
+		}
+	}
+
+	memset(ext_va, 0, sizeof(g_fp_scm_ext_args));
+	FlushPoC_DcacheRegion((vm_offset_t)ext_va, sizeof(g_fp_scm_ext_args));
+	__asm__ volatile ("dsb sy" ::: "memory");
+
 	const uint64_t fn = (uint64_t)fn_id;
 	uint64_t session = 0ULL;
+	bool alive = false;
 
 	for (int i = 0; i < 64; i++) {
 		register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
 		register uint64_t x1 __asm__("x1") = (uint64_t)RW_FP_QCOM_SMC_SMCINVOKE_ARGI;
-		register uint64_t x2 __asm__("x2") = 0ULL; /* inbuf = 0 (empty, zero DMA) */
-		register uint64_t x3 __asm__("x3") = 0ULL; /* inbuf_size = 0 */
-		register uint64_t x4 __asm__("x4") = 0ULL; /* outbuf = 0 */
-		register uint64_t x5 __asm__("x5") = 0ULL; /* outbuf_size = 0 */
+		register uint64_t x2 __asm__("x2") = 0ULL; /* args[0]: inbuf = 0 (empty, zero DMA) */
+		register uint64_t x3 __asm__("x3") = 0ULL; /* args[1]: inbuf_size = 0 */
+		register uint64_t x4 __asm__("x4") = 0ULL; /* args[2]: outbuf = 0 */
+		register uint64_t x5 __asm__("x5") = ext_pa; /* extended-arg <4GiB PA holding args[3]=0 */
 		register uint64_t x6 __asm__("x6") = session;
 		register uint64_t x7 __asm__("x7") = 0ULL;
 
@@ -965,24 +1075,43 @@ fp_hw_scm_probe_qtee_invoke(__unused void *ctx, uint32_t fn_id, int32_t *raw_rc_
 			if (raw_rc_out != NULL) {
 				*raw_rc_out = rc;
 			}
-			return (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
+			if (res_a1_out != NULL) {
+				*res_a1_out = (int64_t)x1;
+			}
+			if (res_a2_out != NULL) {
+				*res_a2_out = x2;
+			}
+			alive = (rc != RW_FP_QCOM_SMCCC_NOT_SUPPORTED &&
 			    rc != RW_FP_QCOM_SCM_EOPNOTSUPP);
+			break;
 		}
 	}
-#endif
+	if (fallback_va != 0) {
+		kmem_free(kernel_map, fallback_va, PAGE_SIZE);
+	}
+	return alive;
+#else
 	return false;
+#endif
+}
+
+static bool
+fp_hw_scm_probe_qtee_invoke(void *ctx, uint32_t fn_id, int32_t *raw_rc_out)
+{
+	return fp_hw_scm_probe_qtee_invoke_ex(ctx, fn_id, raw_rc_out, NULL, NULL);
 }
 
 static const struct rw_fp_hw_ops g_fp_hw_ops = {
-	.gpio_set_pwr          = fp_hw_set_pwr,
-	.gpio_set_rst          = fp_hw_set_rst,
-	.gpio_read_irq_low     = fp_hw_read_irq_low,
-	.delay_ms              = fp_hw_delay_ms,
-	.panel_is_off          = fp_hw_panel_is_off,
-	.panel_get_dbv         = fp_hw_panel_get_dbv,
-	.panel_set_dbv         = fp_hw_panel_set_dbv,
-	.scm_is_call_avail     = fp_hw_scm_is_call_avail,
-	.scm_probe_qtee_invoke = fp_hw_scm_probe_qtee_invoke,
+	.gpio_set_pwr             = fp_hw_set_pwr,
+	.gpio_set_rst             = fp_hw_set_rst,
+	.gpio_read_irq_low        = fp_hw_read_irq_low,
+	.delay_ms                 = fp_hw_delay_ms,
+	.panel_is_off             = fp_hw_panel_is_off,
+	.panel_get_dbv            = fp_hw_panel_get_dbv,
+	.panel_set_dbv            = fp_hw_panel_set_dbv,
+	.scm_is_call_avail        = fp_hw_scm_is_call_avail,
+	.scm_probe_qtee_invoke    = fp_hw_scm_probe_qtee_invoke,
+	.scm_probe_qtee_invoke_ex = fp_hw_scm_probe_qtee_invoke_ex,
 };
 
 static void

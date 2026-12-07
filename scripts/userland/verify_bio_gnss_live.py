@@ -82,6 +82,7 @@ VALID_PROFILES = (
     "degraded-offline",
     "v58w6-live-baseline",
     "v58w7-live-baseline",
+    "v58w9-target-online",
     "qtee-smc64-probed",
 )
 
@@ -166,7 +167,7 @@ RE_QTEE_CAPS = re.compile(
     r"dma_max=0x(?P<dma_max>[0-9a-fA-F]+)\s+"
     r"spi_clk\(ref=(?P<ref>\d+),en=(?P<en>\d+),dis=(?P<dis>\d+)\)\s+"
     r"sep_apple_pay=(?P<sep>\d+)"
-    r"(?:\s+probe\(m=(?P<probe_m>\d+),rc=(?P<probe_rc>-?\d+)\))?"
+    r"(?:\s+probe\(m=(?P<probe_m>\d+),rc=(?P<probe_rc>-?\d+)(?:,a1=(?P<probe_a1>-?\d+),a2=0x(?P<probe_a2>[0-9a-fA-F]+))?\))?"
 )
 
 RE_FP_F2_OPTIN = re.compile(
@@ -197,7 +198,7 @@ RE_FP_PROBE = re.compile(
     r"tz_denied=(?P<tz_denied>\d+)"
     r"(?:\s+qtee\(probed=(?P<q_probed>\d+),smc=(?P<q_smc>\d+),shm=(?P<q_shm>\d+)\)\s+"
     r"spi_clk=(?P<clk_en>\d+)/(?P<clk_dis>\d+))?"
-    r"(?:\s+qtee_probe=\(m=(?P<qp_m>\d+),rc=(?P<qp_rc>-?\d+)\))?"
+    r"(?:\s+qtee_probe=\(m=(?P<qp_m>\d+),rc=(?P<qp_rc>-?\d+)(?:,a1=(?P<qp_a1>-?\d+),a2=0x(?P<qp_a2>[0-9a-fA-F]+))?\))?"
 )
 
 RE_GPS_PROBE = re.compile(
@@ -227,6 +228,8 @@ RE_GPS_PROBE = re.compile(
     r"sv=\((?P<sv_trk>\d+)/(?P<sv_vis>\d+),snr=(?P<snr>-?\d+)mdb\)"
     r"(?:\s+duty=\((?P<duty_ms>\d+)ms,acc=(?P<duty_acc>\d+)\))?"
     r"(?:\s+ring\(r=(?P<ring_act>\d+)/(?P<ring_max>\d+),drop=(?P<ring_drop>\d+)\))?"
+    r"(?:\s+ro_diag\(supp=0x(?P<ro_supp>[0-9a-fA-F]+),s2=0x(?P<s2_supp>[0-9a-fA-F]+),"
+    r"e3=(?P<ro_e3>\d+),i3=(?P<ro_i3>-?\d+),e4=(?P<ro_e4>\d+),i4=(?P<ro_i4>-?\d+)\))?"
 )
 
 RE_GNSSD_DIAG = re.compile(
@@ -266,6 +269,9 @@ def parse_qtee_caps(text: str) -> dict[str, Any] | None:
     if m.group("probe_m") is not None:
         out["probe_method"] = int(m.group("probe_m"))
         out["probe_rc"] = int(m.group("probe_rc"))
+        if m.group("probe_a1") is not None:
+            out["probe_a1"] = int(m.group("probe_a1"))
+            out["probe_a2"] = int(m.group("probe_a2"), 16)
     return out
 
 
@@ -328,6 +334,9 @@ def parse_fp_probe(text: str) -> dict[str, Any] | None:
     if m.group("qp_m") is not None:
         out["qtee_probe_method"] = int(m.group("qp_m"))
         out["qtee_probe_rc"] = int(m.group("qp_rc"))
+        if m.group("qp_a1") is not None:
+            out["qtee_probe_a1"] = int(m.group("qp_a1"))
+            out["qtee_probe_a2"] = int(m.group("qp_a2"), 16)
     return out
 
 
@@ -392,6 +401,13 @@ def parse_gps_probe(text: str) -> dict[str, Any] | None:
         out["ring_active_readers"] = int(m.group("ring_act"))
         out["ring_max_readers"] = int(m.group("ring_max"))
         out["ring_drops"] = int(m.group("ring_drop"))
+    if m.group("ro_supp") is not None:
+        out["ro_supp_mask"] = int(m.group("ro_supp"), 16)
+        out["stage2_supp_mask"] = int(m.group("s2_supp"), 16)
+        out["ro_e3"] = int(m.group("ro_e3"))
+        out["ro_i3"] = int(m.group("ro_i3"))
+        out["ro_e4"] = int(m.group("ro_e4"))
+        out["ro_i4"] = int(m.group("ro_i4"))
     return out
 
 
@@ -725,12 +741,32 @@ def verify_capture(
                       f"state={gps['state']} loc={gps['loc_found']} rx={gps['rx_ok']}/{gps['rx_bad']} "
                       f"shm={qtee['shm_bridge_avail'] if qtee else None} "
                       f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
+        elif expect_profile == "v58w9-target-online":
+            # Wave 16 target hardware profile: QTEE V2 SMC64 0x72000602 + x5 ext_pa ALIVE (m=3, rc=0/a1!=0 or rc=-2)
+            # + live SM8750 QMI LOC v2.0 promoted cleanly from ro_ok_offline -> ro_ok_online with ro_diag telemetry.
+            add_check("profile_v58w9_qtee_and_gps_online",
+                      gps["state"] == "ro_ok_online"
+                      and gps["subsys"] == "bound"
+                      and gps["loc_found"] == 1
+                      and gps["lun5_touched"] == 0
+                      and gps["ro_off"] == 0
+                      and "ro_supp_mask" in gps
+                      and qtee is not None
+                      and qtee["smcinvoke_avail"] == 1
+                      and qtee["shm_bridge_avail"] == 1
+                      and qtee["sep_apple_pay"] == 0
+                      and qtee.get("probe_method") in (1, 2, 3, 4)
+                      and qtee.get("probe_rc") not in (None, -1, -4),
+                      f"state={gps['state']} ro_supp=0x{gps.get('ro_supp_mask', 0):x} "
+                      f"smc={qtee['smcinvoke_avail'] if qtee else None} "
+                      f"m={qtee.get('probe_method') if qtee else None} "
+                      f"rc={qtee.get('probe_rc') if qtee else None}")
         elif expect_profile == "qtee-smc64-probed":
             add_check("profile_qtee_smc64_empty_buf_alive",
                       qtee is not None
                       and qtee["smcinvoke_avail"] == 1
                       and qtee["shm_bridge_avail"] == 1
-                      and qtee.get("probe_method") in (1, 2)
+                      and qtee.get("probe_method") in (1, 2, 3, 4)
                       and qtee.get("probe_rc") not in (None, -1, -4),
                       f"smc={qtee['smcinvoke_avail'] if qtee else None} "
                       f"m={qtee.get('probe_method') if qtee else None} "
@@ -924,6 +960,27 @@ def _make_fixture(profile: str) -> dict[str, str]:
             "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
             + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
         }
+    if profile == "v58w9-target-online":
+        # Wave 16 target hardware fixture: SM8750 QTEE V2 SMC64 0x72000602 + x5 ext_pa ALIVE
+        # + live SM8750 QMI LOC v2.0 promoted cleanly to ro_ok_online with ro_diag telemetry.
+        q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=3,rc=0,a1=-22,a2=0x0)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=1, shm=1, en=0, dis=0)
+            + " qtee_probe=(m=3,rc=0,a1=-22,a2=0x0)",
+            "gps_probe": (
+                "state=ro_ok_online subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:135,v2.0) cdfw=1 slim=1 dms_op=-1 ro(tx=0x1f,resp=0x17,ind=0x7,off=0x0) "
+                "supp=22B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=off s2=0 rx=8/0 tx=5/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0) "
+                "ro_diag(supp=0x17,s2=0x3f,e3=94,i3=-1,e4=0,i4=3)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
+        }
     if profile == "qtee-smc64-probed":
         # Wave 12 SM8750 empty-buffer SMC64 0x72000600 probe (raw_rc=-2 EINVAL_ARG -> handler ALIVE)
         q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=1,rc=-2)"
@@ -961,6 +1018,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "degraded-offline",
         "v58w6-live-baseline",
         "v58w7-live-baseline",
+        "v58w9-target-online",
         "qtee-smc64-probed",
     )
     results: dict[str, Any] = {}
@@ -2990,6 +3048,11 @@ def run_offline_diff_suite() -> dict[str, Any]:
         fx_w7_live["probe_qtee"], fx_w7_live["fp_f2_status"], fx_w7_live["gps_probe"],
         fx_w7_live["fp_probe"], fx_w7_live["gnssd_diag"], expect_profile="v58w7-live-baseline",
     )
+    fx_w9_tgt = _make_fixture("v58w9-target-online")
+    rep_w9_tgt = verify_capture(
+        fx_w9_tgt["probe_qtee"], fx_w9_tgt["fp_f2_status"], fx_w9_tgt["gps_probe"],
+        fx_w9_tgt["fp_probe"], fx_w9_tgt["gnssd_diag"], expect_profile="v58w9-target-online",
+    )
     base_series = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
     cur_series = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
     base_serial = verify_serial_log(_make_serial_fixture("serial-indoor-outdoor"), expect_serial="serial-indoor-outdoor")
@@ -2998,6 +3061,7 @@ def run_offline_diff_suite() -> dict[str, Any]:
     pos_cases = (
         ("diff-single-wave11-upgrade", base_single, cur_single),
         ("diff-v58w6-to-v58w7-live", rep_w6_live, rep_w7_live),
+        ("diff-v58w7-to-v58w9-target", rep_w7_live, rep_w9_tgt),
         ("diff-series-indoor-outdoor", base_series, cur_series),
         ("diff-serial-indoor-outdoor", base_serial, cur_serial),
     )
@@ -3616,6 +3680,7 @@ def main(argv: list[str] | None = None) -> int:
             "degraded-offline",
             "v58w6-live-baseline",
             "v58w7-live-baseline",
+            "v58w9-target-online",
             "qtee-smc64-probed",
             "series-all",
             "series-boot-soak",

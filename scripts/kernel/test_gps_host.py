@@ -840,12 +840,122 @@ static void test_wave13_qmi_loc_50k_wire_fuzz(void) {
            malformed_rx, valid_pos_rx, sv_rx, nmea_rx, ssr_cycles, ev_popped);
 }
 
+static uint32_t w16_build_result_resp(uint8_t *out, uint16_t txn, uint16_t msg_id, uint16_t res, uint16_t err) {
+    uint8_t tlvs[16], rval[4];
+    wr16(rval, res);
+    wr16(rval + 2, err);
+    uint32_t tl = put_tlv(tlvs, 0u, 0x02u, rval, 4u);
+    return build_qmi(out, RW_GPS_QMI_FLAG_RESP, txn, msg_id, tlvs, (uint16_t)tl);
+}
+
+static uint32_t w16_build_ind(uint8_t *out, uint16_t txn, uint16_t msg_id, uint32_t ind_st,
+                              uint8_t extra_t, const void *extra_v, uint16_t extra_l) {
+    uint8_t tlvs[32], stv[4];
+    wr32(stv, ind_st);
+    uint32_t tl = put_tlv(tlvs, 0u, 0x01u, stv, 4u);
+    if (extra_v != NULL && extra_l > 0u) {
+        tl = put_tlv(tlvs, tl, extra_t, extra_v, extra_l);
+    }
+    return build_qmi(out, RW_GPS_QMI_FLAG_IND, txn, msg_id, tlvs, (uint16_t)tl);
+}
+
+static void test_wave16_v58w7_live_online_promotion_and_ro_diag(void) {
+    struct rw_gps_probe_state st;
+    struct rw_gps_ring ring;
+    struct mock_tx tx;
+    uint8_t pkt[128], tlvs[64];
+    char pbuf[640];
+
+    rw_gps_state_reset(&st);
+    rw_gps_ring_reset(&ring);
+    memset(&tx, 0, sizeof(tx));
+    tx.fail_after = -1;
+    st.transport_bound = true;
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_LOC, (0u << 8) | 2u, 0u, 135u);
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_GNSS_CDFW, 1u, 0u, 136u);
+    rw_gps_state_on_qrtr_server(&st, RW_GPS_QRTR_SVC_SLIM, 1u, 0u, 137u);
+    assert(rw_gps_state_poll_stage1(&st, mock_send, &tx, 1000ULL) == 5u);
+    assert(st.ro_sent_mask == 0x1fu && st.tx_packets == 5u);
+
+    /* Replay exact #1158 live SM8750 v58-wave7 RX sequence (dms_op=-1, off=0x0, rx=8/0, tx=5/0):
+     *   1) 0x001E GET_SUPPORTED_MSGS RESP (22B bitmap: bits 0x001E, 0x0022, 0x0023, 0x003B, 0x004B, 0x0036 + stage2 bits; NO 0x003F)
+     */
+    uint8_t supp_tlv[24];
+    memset(supp_tlv, 0, sizeof(supp_tlv));
+    supp_tlv[0] = 22u;
+    supp_tlv[1] = 0u;
+    const uint16_t supp_ids[] = {
+        RW_GPS_LOC_GET_SUPPORTED_MSGS, RW_GPS_LOC_START, RW_GPS_LOC_STOP,
+        RW_GPS_LOC_GET_ENGINE_LOCK, RW_GPS_LOC_GET_OPERATION_MODE, RW_GPS_LOC_GET_ORBITS_SOURCE,
+        RW_GPS_LOC_SET_NMEA_TYPES, RW_GPS_LOC_SET_OPERATION_MODE,
+        RW_GPS_LOC_INJECT_PREDICTED_ORBITS, RW_GPS_LOC_GET_ORBITS_VALIDITY,
+        RW_GPS_LOC_INJECT_UTC_TIME, RW_GPS_LOC_INJECT_POSITION,
+    };
+    for (unsigned i = 0u; i < sizeof(supp_ids) / sizeof(supp_ids[0]); i++) {
+        uint16_t mid = supp_ids[i];
+        supp_tlv[2u + (mid >> 3)] |= (uint8_t)(1u << (mid & 7u));
+    }
+    uint8_t ok_res[4] = {0, 0, 0, 0};
+    uint32_t tl = put_tlv(tlvs, 0u, 0x02u, ok_res, 4u);
+    tl = put_tlv(tlvs, tl, 0x10u, supp_tlv, 24u);
+    uint32_t plen = build_qmi(pkt, RW_GPS_QMI_FLAG_RESP, 0x0100u, RW_GPS_LOC_GET_SUPPORTED_MSGS, tlvs, (uint16_t)tl);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, plen, 1010ULL, 1010000ULL));
+
+    /* 2) 0x003B GET_ENGINE_LOCK RESP(ok) + IND(SUCCESS, lock=NONE=1) */
+    uint32_t l_resp = w16_build_result_resp(pkt, 0x0101u, RW_GPS_LOC_GET_ENGINE_LOCK, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_resp, 1020ULL, 1020000ULL));
+    uint8_t u32_1[4] = {1, 0, 0, 0};
+    uint32_t l_ind = w16_build_ind(pkt, 0x0101u, RW_GPS_LOC_GET_ENGINE_LOCK, 0u, 0x10u, u32_1, 4u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_ind, 1025ULL, 1025000ULL));
+
+    /* 3) 0x004B GET_OPERATION_MODE RESP(ok) + IND(SUCCESS, STANDALONE=4) */
+    l_resp = w16_build_result_resp(pkt, 0x0102u, RW_GPS_LOC_GET_OPERATION_MODE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_resp, 1030ULL, 1030000ULL));
+    uint8_t u32_4[4] = {4, 0, 0, 0};
+    l_ind = w16_build_ind(pkt, 0x0102u, RW_GPS_LOC_GET_OPERATION_MODE, 0u, 0x10u, u32_4, 4u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_ind, 1035ULL, 1035000ULL));
+
+    /* 4) 0x003F GET_NMEA_TYPES RESP(FAILURE, QMI_ERR_NOT_SUPPORTED=94) -> bit 3 missing in ro_resp_ok_mask! */
+    l_resp = w16_build_result_resp(pkt, 0x0103u, RW_GPS_LOC_GET_NMEA_TYPES, 1u, 94u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_resp, 1040ULL, 1040000ULL));
+
+    /* 5) 0x0036 GET_ORBITS_SOURCE RESP(ok) + IND(UNSUPPORTED=3) -> bit 4 missing in ro_ind_ok_mask! */
+    l_resp = w16_build_result_resp(pkt, 0x0104u, RW_GPS_LOC_GET_ORBITS_SOURCE, 0u, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_resp, 1050ULL, 1050000ULL));
+    l_ind = w16_build_ind(pkt, 0x0104u, RW_GPS_LOC_GET_ORBITS_SOURCE, 3u, 0u, NULL, 0u);
+    assert(rw_gps_state_on_qmi_rx_ring(&st, &ring, pkt, l_ind, 1055ULL, 1055000ULL));
+
+    /* Verify exact #1158 counters + Wave 16 ro_ok_online promotion + ro_diag telemetry! */
+    assert(st.rx_packets == 8u && st.rx_bad_packets == 0u && st.tx_packets == 5u && st.tx_errors == 0u);
+    assert(st.ro_sent_mask == 0x1fu && st.ro_resp_ok_mask == 0x17u && st.ro_ind_ok_mask == 0x07u && st.ro_offline_mask == 0u);
+    assert(st.ro_supp_mask == 0x17u && st.stage2_supp_mask == 0x3fu);
+    assert(st.dms_op_mode == -1);
+    assert(strcmp(rw_gps_state_verdict(&st), "ro_ok_online") == 0);
+    assert(rw_gps_format_probe_ex(&st, &ring, pbuf, sizeof(pbuf)) > 120u);
+    assert(strstr(pbuf, "state=ro_ok_online") != NULL);
+    assert(strstr(pbuf, "ro_diag(supp=0x17,s2=0x3f,e3=94,i3=-1,e4=0,i4=3)") != NULL);
+    printf("E2E_W16_GPS_PROBE: %s\n", pbuf);
+
+    /* Explicit DMS offline (3 or 5) MUST still fail-closed to ro_ok_offline! */
+    rw_gps_state_on_dms_op_mode(&st, 3);
+    assert(strcmp(rw_gps_state_verdict(&st), "ro_ok_offline") == 0);
+    rw_gps_state_on_dms_op_mode(&st, 0);
+    assert(strcmp(rw_gps_state_verdict(&st), "ro_ok_online") == 0);
+    /* Any PHONE_OFFLINE indication MUST also drop to ro_ok_offline even with dms_op == -1! */
+    rw_gps_state_on_dms_op_mode(&st, -1);
+    st.ro_offline_mask = (1u << 4);
+    assert(strcmp(rw_gps_state_verdict(&st), "ro_ok_offline") == 0);
+    assert(!st.lun5_touched);
+    printf("WAVE16_GPS_ONLINE_PROMOTE_PASS\n");
+}
+
 int main(void) {
     test_bidirectional_ieee754();
     test_all_qmi_loc_wire_encoders();
     test_stage2_full_flow_xtra_and_rings();
     test_wave6_ttff_agnss_watchdog_and_per_pid_ring();
     test_wave13_qmi_loc_50k_wire_fuzz();
+    test_wave16_v58w7_live_online_promotion_and_ro_diag();
     printf("GPS_KERNEL_HOST_TESTS_PASS\n");
     return 0;
 }

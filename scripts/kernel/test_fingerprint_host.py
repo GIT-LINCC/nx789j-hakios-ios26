@@ -458,7 +458,7 @@ static void test_wave12_smc64_qtee_empty_buf_probe(void) {
     assert(m.calls64 == 1u && m.calls32 == 0u && m.avail_calls == 3u);
     assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
     assert(strstr(pbuf, "qtee(probed=1,smc=1,shm=1)") != NULL);
-    assert(strstr(pbuf, "qtee_probe=(m=1,rc=-2)") != NULL);
+    assert(strstr(pbuf, "qtee_probe=(m=1,rc=-2,a1=0,a2=0x0)") != NULL);
 
     /* Case B: SMC64 returns -4 (EOPNOTSUPP), SMC32 0x32000600 returns -2 -> fallback to SMC32 alive */
     rw_fp_state_reset(&st);
@@ -667,6 +667,90 @@ static void test_wave13_fp_50k_concurrent_fuzz(void) {
            st.ufp_down_count, hbm_to_seen, tz_denies, sep_denies, cleanups, evts_popped);
 }
 
+struct mock_qtee_ex_hw {
+    int32_t  rc[4];     /* [0]=0x72000602, [1]=0x72000600, [2]=0x32000602, [3]=0x32000600 */
+    int64_t  a1[4];
+    uint64_t a2[4];
+    uint32_t calls[4];
+    bool     shm_ok;
+};
+
+static bool hw_ex_scm_is_call_avail(void *ctx, uint32_t fn_id) {
+    struct mock_qtee_ex_hw *m = (struct mock_qtee_ex_hw *)ctx;
+    if (fn_id == RW_FP_QCOM_SMC_SHM_ENABLE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_DELETE ||
+        fn_id == RW_FP_QCOM_SMC_SHM_CREATE) {
+        return m->shm_ok;
+    }
+    return false;
+}
+
+static bool hw_ex_scm_probe_qtee_invoke_ex(void *ctx, uint32_t fn_id,
+    int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out) {
+    struct mock_qtee_ex_hw *m = (struct mock_qtee_ex_hw *)ctx;
+    int idx = -1;
+    if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE_V2_64) idx = 0;
+    else if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE_64) idx = 1;
+    else if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE_V2) idx = 2;
+    else if (fn_id == RW_FP_QCOM_SMC_SMCINVOKE) idx = 3;
+    else return false;
+    m->calls[idx]++;
+    if (raw_rc_out) *raw_rc_out = m->rc[idx];
+    if (res_a1_out) *res_a1_out = m->a1[idx];
+    if (res_a2_out) *res_a2_out = m->a2[idx];
+    return (m->rc[idx] != RW_FP_QCOM_SMCCC_NOT_SUPPORTED && m->rc[idx] != RW_FP_QCOM_SCM_EOPNOTSUPP);
+}
+
+static void test_wave16_qtee_ext_arg_v2_probe(void) {
+    struct rw_fp_hw_ops ops_ex = k_mock_ops;
+    ops_ex.scm_is_call_avail = hw_ex_scm_is_call_avail;
+    ops_ex.scm_probe_qtee_invoke_ex = hw_ex_scm_probe_qtee_invoke_ex;
+
+    struct rw_fp_state st;
+    struct mock_qtee_ex_hw m;
+    struct redwood_fp_qtee_caps qc;
+    char pbuf[512];
+
+    /* Case A: Modern SM8750 V2 SMC64 0x72000602 + ext_args x5 responds rc=0, a1=-22, a2=0x0 */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc[0] = 0;  m.a1[0] = -22; m.a2[0] = 0x0u;
+    m.rc[1] = -1; m.rc[2] = -1;  m.rc[3] = -1;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops_ex, &m, &qc);
+    assert(sizeof(qc) == 64u);
+    assert(qc.probed == 1u && qc.smcinvoke_avail == 1u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_64);
+    assert(qc.smcinvoke_probe_rc == 0 && qc.smcinvoke_probe_a1 == -22 && qc.smcinvoke_probe_a2 == 0u);
+    assert(m.calls[0] == 1u && m.calls[1] == 0u && m.calls[2] == 0u && m.calls[3] == 0u);
+    assert(rw_fp_format_probe(&st, pbuf, sizeof(pbuf)) > 80u);
+    assert(strstr(pbuf, "qtee_probe=(m=3,rc=0,a1=-22,a2=0x0)") != NULL);
+
+    /* Case B: 0x72000602 -> -1, 0x72000600 -> -1, 0x32000602 -> -2 (large a1 saturated cleanly) */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc[0] = -1; m.rc[1] = -1;
+    m.rc[2] = -2; m.a1[2] = 999999LL; m.a2[2] = 0x10005ULL;
+    m.rc[3] = -1;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops_ex, &m, &qc);
+    assert(qc.smcinvoke_avail == 1u && qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_V2_32);
+    assert(qc.smcinvoke_probe_rc == -2 && qc.smcinvoke_probe_a1 == 32767 && qc.smcinvoke_probe_a2 == 5u);
+    assert(m.calls[0] == 1u && m.calls[1] == 1u && m.calls[2] == 1u && m.calls[3] == 0u);
+
+    /* Case C: All 4 unsupported (-1, -4, -1, -1) -> fail closed & retain informative -4 diagnostic */
+    rw_fp_state_reset(&st);
+    memset(&m, 0, sizeof(m));
+    m.rc[0] = -1; m.rc[1] = -4; m.a1[1] = -999999LL; m.rc[2] = -1; m.rc[3] = -1;
+    m.shm_ok = true;
+    rw_fp_probe_qtee_caps(&st, &ops_ex, &m, &qc);
+    assert(qc.smcinvoke_avail == 0u && qc.shm_bridge_avail == 1u);
+    assert(qc.smcinvoke_probe_method == RW_FP_QTEE_PROBE_METHOD_SMC64 && qc.smcinvoke_probe_rc == -4);
+    assert(qc.smcinvoke_probe_a1 == -32768 && qc.sep_apple_pay_supported == 0u);
+    assert(m.calls[0] == 1u && m.calls[1] == 1u && m.calls[2] == 1u && m.calls[3] == 1u);
+    printf("WAVE16_QTEE_EXT_ARG_PROBE_PASS\n");
+}
+
 int main(void) {
     test_dts_caps_and_ufp_geometry();
     test_gpio_tz_boundary_and_hbm_burnin_guard();
@@ -674,6 +758,7 @@ int main(void) {
     test_wave6_qtee_probe_spiclk_and_per_pid_ring();
     test_wave12_smc64_qtee_empty_buf_probe();
     test_wave13_fp_50k_concurrent_fuzz();
+    test_wave16_qtee_ext_arg_v2_probe();
     printf("FP_HOST_C_TESTS_ALL_PASS\n");
     return 0;
 }
@@ -707,6 +792,9 @@ def check_static_invariants() -> None:
     assert "caps->sep_apple_pay_supported = 0u;" in src_c
     assert "void\nredwood_fingerprint_quiesce(void)" in src_c
     assert "(fflag & FWRITE) == 0" in src_c, "mutating fp_dev_ioctl commands must enforce FWRITE permission"
+    assert "FlushPoC_DcacheRegion(" in src_c and "kvtophys(" in src_c, "nargs>3 SCM probe must clean low-4G ext_args PA"
+    assert "register uint64_t x5 __asm__(\"x5\") = ext_pa;" in src_c, "QTEE SMCINVOKE nargs=4 must pass ext_pa in x5 (never 0)"
+    assert "RW_FP_QCOM_SMC_SMCINVOKE_V2_64" in src_c
     assert "RW_BIO_ERR_SEP_REQUIRED" in hal_c
     assert "RW_BIO_PURPOSE_APPLE_PAY" in hal_c
     touch_c = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_touch.c"

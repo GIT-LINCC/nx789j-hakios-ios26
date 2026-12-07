@@ -75,14 +75,18 @@
 /* Verified SM8750 Qualcomm QTEE / SMCINVOKE / SHM Bridge SMCCC IDs (read-only capability probe) */
 #define RW_FP_QCOM_SMC_SVC_INFO         0x06u
 #define RW_FP_QCOM_SMC_IS_CALL_AVAIL    0x01u
-#define RW_FP_QCOM_SMC_SMCINVOKE        0x32000600u     /* SMC32 OWNER_TRUSTED_OS(0x32), SVC=6, CMD=0 */
-#define RW_FP_QCOM_SMC_SMCINVOKE_64     0x72000600u     /* SMC64 ARM_SMCCC_SMC_64 | 0x32000600 (Linux qcom_scm_qtee_init) */
-#define RW_FP_QCOM_SMC_SMCINVOKE_ARGI   0x00000224u     /* QCOM_SCM_ARGS(4, QCOM_SCM_RW, VAL, RW, VAL) */
+#define RW_FP_QCOM_SMC_SMCINVOKE        0x32000600u     /* SMC32 OWNER_TRUSTED_OS(0x32), SVC=6, CMD=0 (INVOKE_LEGACY) */
+#define RW_FP_QCOM_SMC_SMCINVOKE_64     0x72000600u     /* SMC64 ARM_SMCCC_SMC_64 | 0x32000600 (INVOKE_LEGACY) */
+#define RW_FP_QCOM_SMC_SMCINVOKE_V2     0x32000602u     /* SMC32 OWNER_TRUSTED_OS(0x32), SVC=6, CMD=2 (INVOKE) */
+#define RW_FP_QCOM_SMC_SMCINVOKE_V2_64  0x72000602u     /* SMC64 QCOM_SCM_SMCINVOKE_INVOKE (Linux qcom_scm_qtee_invoke_smc) */
+#define RW_FP_QCOM_SMC_SMCINVOKE_ARGI   0x00000224u     /* QCOM_SCM_ARGS(4, QCOM_SCM_RW, VAL, RW, VAL) -> nargs=4 uses x5 ext_pa */
 #define RW_FP_QCOM_SMCCC_NOT_SUPPORTED  (-1)
 #define RW_FP_QCOM_SCM_EOPNOTSUPP       (-4)
 #define RW_FP_QTEE_PROBE_METHOD_AVAIL   0u              /* legacy SIP IS_CALL_AVAIL fallback */
-#define RW_FP_QTEE_PROBE_METHOD_SMC64   1u              /* empty-buf zero-write SMC64 0x72000600 */
-#define RW_FP_QTEE_PROBE_METHOD_SMC32   2u              /* empty-buf zero-write SMC32 0x32000600 */
+#define RW_FP_QTEE_PROBE_METHOD_SMC64   1u              /* empty-buf zero-write SMC64 0x72000600 (INVOKE_LEGACY) */
+#define RW_FP_QTEE_PROBE_METHOD_SMC32   2u              /* empty-buf zero-write SMC32 0x32000600 (INVOKE_LEGACY) */
+#define RW_FP_QTEE_PROBE_METHOD_V2_64   3u              /* empty-buf zero-write SMC64 0x72000602 (INVOKE + x5 ext_pa) */
+#define RW_FP_QTEE_PROBE_METHOD_V2_32   4u              /* empty-buf zero-write SMC32 0x32000602 (INVOKE + x5 ext_pa) */
 #define RW_FP_QCOM_SMC_SHM_ENABLE       0x02000C1Cu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1C */
 #define RW_FP_QCOM_SMC_SHM_DELETE       0x02000C1Du     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1D */
 #define RW_FP_QCOM_SMC_SHM_CREATE       0x02000C1Eu     /* QCOM_SCM_SVC_MP(0x0C), CMD=0x1E */
@@ -209,9 +213,10 @@ struct redwood_fp_qtee_caps {
 	uint32_t spi_clk_disable_count;
 	uint64_t dma_max_phys_addr;             /* 0xFFFFFFFF (< 4 GiB low-DMA rule) */
 	uint32_t sep_apple_pay_supported;       /* ALWAYS 0 (hard security boundary) */
-	uint32_t smcinvoke_probe_method;        /* 0=legacy IS_CALL_AVAIL, 1=SMC64 0x72000600, 2=SMC32 */
-	int32_t  smcinvoke_probe_rc;            /* raw QTEE x0 rc from empty-buf probe (e.g. -2 EINVAL_ARG) */
-	uint32_t reserved;
+	uint32_t smcinvoke_probe_method;        /* 0=avail, 1=0x72000600, 2=0x32000600, 3=0x72000602, 4=0x32000602 */
+	int32_t  smcinvoke_probe_rc;            /* raw QTEE x0 rc from empty-buf probe */
+	int16_t  smcinvoke_probe_a1;            /* saturated QTEE x1 result from empty-buf probe */
+	uint16_t smcinvoke_probe_a2;            /* low 16-bit QTEE x2 response_type from empty-buf probe */
 };
 _Static_assert(sizeof(struct redwood_fp_qtee_caps) == 64u, "redwood_fp_qtee_caps ABI must be 64 bytes");
 
@@ -237,7 +242,9 @@ struct rw_fp_hw_ops {
 	uint32_t (*panel_get_dbv)(void *ctx);
 	bool     (*panel_set_dbv)(void *ctx, uint32_t dbv);
 	bool     (*scm_is_call_avail)(void *ctx, uint32_t target_fn_id); /* RO SIP IS_CALL_AVAIL */
-	bool     (*scm_probe_qtee_invoke)(void *ctx, uint32_t fn_id, int32_t *raw_rc_out); /* RO empty-buf SMC64/32 probe */
+	bool     (*scm_probe_qtee_invoke)(void *ctx, uint32_t fn_id, int32_t *raw_rc_out); /* legacy RO empty-buf probe */
+	bool     (*scm_probe_qtee_invoke_ex)(void *ctx, uint32_t fn_id,
+	             int32_t *raw_rc_out, int64_t *res_a1_out, uint64_t *res_a2_out); /* Wave 16 ext-arg x5 + a1/a2 probe */
 };
 
 struct rw_fp_reader_slot {
@@ -290,6 +297,8 @@ struct rw_fp_state {
 	bool     qtee_shm_bridge_avail;
 	uint32_t qtee_probe_method;
 	int32_t  qtee_probe_rc;
+	int16_t  qtee_probe_a1;
+	uint16_t qtee_probe_a2;
 	uint32_t spi_clk_refcnt;
 	uint32_t spi_clk_enable_count;
 	uint32_t spi_clk_disable_count;
