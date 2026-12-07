@@ -4380,6 +4380,240 @@ class TestEvalIQ(unittest.TestCase):
             )
             self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
 
+    def test_93_verify_cam_live_com7_retries_transient_recovery_and_no_retry_real_fail(self) -> None:
+        import verify_cam_live as vcl
+
+        ping, stats, _, _, log, _ = vcl._make_fixture("post-capture")
+        bad_stats = stats.replace("live_err=0", "live_err=5")
+
+        with tempfile.TemporaryDirectory(prefix="test_vcl_retry_") as td:
+            tdp = pathlib.Path(td)
+            state_f = tdp / "ping_cnt.txt"
+            mock_hot = tdp / "mock_hot_retry.py"
+            mock_hot.write_text(
+                "import argparse, pathlib, sys\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--port')\n"
+                "sub = ap.add_subparsers(dest='sub', required=True)\n"
+                "pr = sub.add_parser('run')\n"
+                "pr.add_argument('cmd', nargs=argparse.REMAINDER)\n"
+                "sub.add_parser('ps')\n"
+                "args = ap.parse_args()\n"
+                f"SF = pathlib.Path({str(state_f)!r})\n"
+                f"PING = {ping!r}\n"
+                f"STATS = {stats!r}\n"
+                f"LOG = {log!r}\n"
+                "if args.sub == 'ps':\n"
+                "    print('312 /redwood/bin/cam3ad')\n"
+                "    print('418 /usr/libexec/cameracaptured')\n"
+                "    sys.exit(0)\n"
+                "c = args.cmd[2]\n"
+                "if '--ping' in c:\n"
+                "    n = int(SF.read_text()) if SF.exists() else 0\n"
+                "    SF.write_text(str(n + 1))\n"
+                "    if n == 0:\n"
+                "        sys.stderr.write('PermissionError: Access is denied on COM7\\n')\n"
+                "        sys.exit(1)\n"
+                "    sys.stdout.write(PING)\n"
+                "elif 'hw.nx789j_cam_stats' in c:\n"
+                "    sys.stdout.write(STATS)\n"
+                "elif 'tail -n' in c:\n"
+                "    sys.stdout.write(LOG)\n"
+                "print('[exit=0]')\n",
+                encoding="utf-8",
+            )
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--com7", "COM7", "--hot-py", str(mock_hot),
+                    "--com7-retries", "2", "--no-probe-diag-json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout)
+            self.assertEqual(out["verdict"], "PASS")
+            self.assertEqual(out["com7_retries_used"], 1)
+
+            # Real contract FAIL (live_err=5 with rc=0) MUST NOT trigger serial retries
+            mock_fail = tdp / "mock_hot_fail.py"
+            mock_fail.write_text(
+                mock_hot.read_text(encoding="utf-8").replace(repr(stats), repr(bad_stats)).replace("if n == 0:", "if False:"),
+                encoding="utf-8",
+            )
+            rf = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "verify_cam_live.py"),
+                    "--com7", "COM7", "--hot-py", str(mock_fail),
+                    "--com7-retries", "2", "--no-probe-diag-json",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rf.returncode, 1)
+            jf = json.loads(rf.stdout)
+            self.assertEqual(jf["verdict"], "FAIL")
+            self.assertEqual(jf["com7_retries_used"], 0)
+
+    def test_94_verify_cam_live_export_and_verify_bundle_7checks_and_tamper_guards(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_vcl_bundle_") as td:
+            bdir = pathlib.Path(td) / "cam_bundle"
+            rexp = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "all", "--export-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rexp.returncode, 0, rexp.stdout + rexp.stderr)
+            rv = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir), "--require-pass"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
+            vj = json.loads(rv.stdout)
+            self.assertEqual(vj["schema"], "nx789j.cam.bundle_verify.v1")
+            self.assertEqual(vj["checks_passed"], 7)
+            self.assertEqual(vj["checks_failed"], 0)
+
+            # 1) 1-byte tamper
+            orig_md = (bdir / "cam_report.md").read_bytes()
+            (bdir / "cam_report.md").write_bytes(orig_md + b"X")
+            rt1 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt1.returncode, 2)
+            self.assertIn("SHA256_MISMATCH", rt1.stdout)
+            (bdir / "cam_report.md").write_bytes(orig_md)
+
+            # 2) Rogue untracked file
+            rogue = bdir / "rogue.txt"
+            rogue.write_text("hi\n", encoding="utf-8")
+            rt2 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt2.returncode, 2)
+            self.assertIn("no_untracked_files_in_bundle", rt2.stdout)
+            rogue.unlink()
+
+            # 3) CRLF injection
+            (bdir / "cam_report.md").write_bytes(orig_md.replace(b"\n", b"\r\n"))
+            rt3 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt3.returncode, 2)
+            self.assertIn("pure_lf_all_text_artifacts", rt3.stdout)
+            (bdir / "cam_report.md").write_bytes(orig_md)
+
+            # 4) <script> injection
+            orig_html = (bdir / "cam_report.html").read_bytes()
+            (bdir / "cam_report.html").write_bytes(orig_html + b"<script>x()</script>\n")
+            rt4 = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--verify-bundle", str(bdir)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt4.returncode, 2)
+            self.assertIn("html_zero_external_urls_and_scripts", rt4.stdout)
+
+    def test_95_fleet_verify_bundle_tree_mixed_fleet_and_subsystem_bundles_pass(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_btree_ok_") as td:
+            root = pathlib.Path(td) / "archive_root"
+            b_fleet = root / "morning_fleet"
+            b_cam = root / "subsystems" / "camera"
+            b_mpss = root / "subsystems" / "mpss"
+
+            green_in, _, _ = fd._make_offline_fleet_fixtures()
+            f_ok = fd.build_fleet_summary(green_in)
+            fd.export_morning_bundle(f_ok, b_fleet, wave_name="v58-w29")
+
+            r_cam = subprocess.run(
+                [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "all", "--export-bundle", str(b_cam)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_cam.returncode, 0, r_cam.stdout + r_cam.stderr)
+
+            # Generic subsystem signed bundle (e.g. mpss)
+            b_mpss.mkdir(parents=True)
+            v_bytes = (json.dumps({"schema": "nx789j.mpss.verify.v1", "verdict": "PASS", "readonly": True}) + "\n").encode("utf-8")
+            (b_mpss / "mpss_verdict.json").write_bytes(v_bytes)
+            vh = fd._sha256_bytes(v_bytes)
+            m_bytes = (json.dumps({
+                "schema": "nx789j.mpss.bundle.v1", "readonly": True, "verdict": "PASS", "overall_pass": True,
+                "artifact_count": 2, "artifacts": [{"path": "mpss_verdict.json", "bytes": len(v_bytes), "sha256": vh}],
+            }, indent=2) + "\n").encode("utf-8")
+            (b_mpss / "bundle_manifest.json").write_bytes(m_bytes)
+            (b_mpss / "SHA256SUMS.txt").write_text(
+                f"{fd._sha256_bytes(m_bytes)}  bundle_manifest.json\n{vh}  mpss_verdict.json\n",
+                encoding="utf-8", newline="\n",
+            )
+
+            h_out = pathlib.Path(td) / "tree.html"
+            m_out = pathlib.Path(td) / "tree.md"
+            j_out = pathlib.Path(td) / "tree.json"
+            r = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--verify-bundle-tree", str(root), "--require-pass",
+                    "--html-out", str(h_out), "--md-out", str(m_out), "--json-out", str(j_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            tj = json.loads(j_out.read_text(encoding="utf-8"))
+            self.assertEqual(tj["schema"], "nx789j.fleet.bundle_tree.v1")
+            self.assertEqual(tj["bundles_total"], 3)
+            self.assertEqual(tj["bundles_pass"], 3)
+            self.assertEqual(tj["bundles_fail"], 0)
+            self.assertEqual(tj["checks_passed"], 21)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("\r", ht)
+            self.assertNotIn("http://", ht)
+            self.assertNotIn("https://", ht)
+            self.assertNotIn("<script", ht.lower())
+            self.assertIn("nx789j.cam.bundle.v1", ht)
+            self.assertIn("nx789j.mpss.bundle.v1", ht)
+
+    def test_96_fleet_verify_bundle_tree_catches_single_bundle_tamper_empty_dir_and_xss_exit2(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_btree_bad_") as td:
+            tdp = pathlib.Path(td)
+            empty_d = tdp / "empty_tree"
+            empty_d.mkdir()
+            re_empty = subprocess.run(
+                [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(empty_d)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(re_empty.returncode, 2)
+            self.assertIn("NO_SIGNED_BUNDLES_FOUND_IN", re_empty.stdout)
+
+            root = tdp / "tamper_tree"
+            b_cam = root / "sub_cam_ok"
+            b_bad = root / "sub_bad_cam"
+            for bd in (b_cam, b_bad):
+                r = subprocess.run(
+                    [sys.executable, str(THIS_DIR / "verify_cam_live.py"), "--offline-fixture", "all", "--export-bundle", str(bd)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0)
+            # Tamper 1 byte inside b_bad and inject XSS into failure surface
+            (b_bad / "cam_verdict.json").write_text("{\"tampered\": \"<script>bt()</script>\"}\n", encoding="utf-8", newline="\n")
+            h_out = tdp / "bad_tree.html"
+            rt = subprocess.run(
+                [
+                    sys.executable, str(THIS_DIR / "fleet_dashboard.py"),
+                    "--verify-bundle-tree", str(root), "--html-out", str(h_out),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(rt.returncode, 2)
+            tj = json.loads(rt.stdout)
+            self.assertFalse(tj["overall_pass"])
+            self.assertEqual(tj["bundles_pass"], 1)
+            self.assertEqual(tj["bundles_fail"], 1)
+            ht = h_out.read_text(encoding="utf-8")
+            self.assertNotIn("<script>bt()</script>", ht)
+            self.assertNotIn("<script", ht.lower())
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestEvalIQ)

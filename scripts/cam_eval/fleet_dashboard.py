@@ -54,6 +54,7 @@ FLEET_DIFF_SCHEMA = "nx789j.fleet.diff.v1"
 FLEET_TREND_SCHEMA = "nx789j.fleet.trend.v1"
 FLEET_BUNDLE_SCHEMA = "nx789j.fleet.bundle.v1"
 FLEET_BUNDLE_VERIFY_SCHEMA = "nx789j.fleet.bundle_verify.v1"
+FLEET_BUNDLE_TREE_SCHEMA = "nx789j.fleet.bundle_tree.v1"
 CAM_BATCH_DIFF_SCHEMA = "nx789j.cam_iq.compare_batch.v1"
 
 SUBSYSTEM_META: Dict[str, Tuple[str, str, int]] = {
@@ -1067,7 +1068,7 @@ def discover_fleet_inputs(fleet_dir: pathlib.Path) -> List[Tuple[str, Dict[str, 
         is_contract = (
             schema.startswith("nx789j.")
             and (".verify." in schema or ".series." in schema or ".serial." in schema or ".diff." in schema or ".compare." in schema or schema == CAM_BATCH_DIFF_SCHEMA)
-            and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA)
+            and schema not in (FLEET_SCHEMA, FLEET_DIFF_SCHEMA, FLEET_TREND_SCHEMA, FLEET_BUNDLE_SCHEMA, FLEET_BUNDLE_VERIFY_SCHEMA, FLEET_BUNDLE_TREE_SCHEMA)
         )
         is_cam = (
             ("wave_name" in obj and ("eval_1x" in obj or "multicam" in obj or "video" in obj))
@@ -2753,6 +2754,284 @@ def render_bundle_verify_markdown(res: Dict[str, Any], title: str = "NX789J Morn
     return "\n".join(lines) + "\n"
 
 
+def _verify_generic_signed_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Generic 7-check read-only tamper/SHA256/pure-LF/zero-CDN/readonly verifier for any subsystem signed bundle."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    man: Dict[str, Any] = {}
+    man_ok = False
+    mp = bundle_dir / "bundle_manifest.json"
+    if bundle_dir.is_dir() and mp.is_file():
+        try:
+            man = json.loads(mp.read_text(encoding="utf-8"))
+            man_ok = isinstance(man, dict) and (man.get("readonly") is not False)
+        except Exception:
+            man_ok = False
+    _chk(
+        "bundle_manifest_valid",
+        bundle_dir.is_dir() and man_ok,
+        f"schema={man.get('schema')} readonly={man.get('readonly')}",
+    )
+
+    sums_ok, sums_errs = verify_bundle_checksums(bundle_dir) if bundle_dir.is_dir() else (False, ["DIR_NOT_FOUND"])
+    man_errs: List[str] = []
+    if man_ok and isinstance(man.get("artifacts"), list):
+        for art in man["artifacts"]:
+            if not isinstance(art, dict):
+                continue
+            rel = str(art.get("path") or "")
+            if not rel:
+                continue
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_errs.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if "bytes" in art and len(raw) != int(art.get("bytes") or -1):
+                man_errs.append(f"SIZE:{rel}")
+            if "sha256" in art and _sha256_bytes(raw) != str(art.get("sha256") or "").lower():
+                man_errs.append(f"SHA256:{rel}")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        sums_ok and len(man_errs) == 0,
+        f"sums_errs={sums_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    untracked: List[str] = []
+    sp = bundle_dir / "SHA256SUMS.txt"
+    if bundle_dir.is_dir() and sp.is_file():
+        listed = set()
+        for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = ln.split("  ", 1)
+            if len(parts) == 2:
+                listed.add(parts[1].strip())
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    _chk("no_untracked_files_in_bundle", bundle_dir.is_dir() and sp.is_file() and len(untracked) == 0, f"untracked={untracked[:5]}")
+
+    cr_files: List[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in text_exts and b"\r" in fp.read_bytes():
+                cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk("pure_lf_all_text_artifacts", bundle_dir.is_dir() and len(cr_files) == 0, f"cr_files={cr_files[:5]}")
+
+    html_issues: List[str] = []
+    html_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.html")):
+            if not fp.is_file():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+    _chk("html_zero_external_urls_and_scripts", len(html_issues) == 0, f"html_checked={html_checked} issues={html_issues[:5]}")
+
+    json_issues: List[str] = []
+    json_checked = 0
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*.json")):
+            if not fp.is_file():
+                continue
+            json_checked += 1
+            rel = fp.relative_to(bundle_dir).as_posix()
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(obj, dict) and obj.get("readonly") is False:
+                    json_issues.append(f"{rel}:not_readonly")
+            except Exception as exc:
+                json_issues.append(f"{rel}:parse_err({exc})")
+    _chk("json_artifacts_valid_and_readonly", json_checked >= 1 and len(json_issues) == 0, f"checked={json_checked} issues={json_issues[:5]}")
+
+    man_pass = bool(man.get("overall_pass")) if "overall_pass" in man else (str(man.get("verdict") or "").upper() == "PASS")
+    saf_ok = bool(man.get("safety_invariants_ok", True)) if man_ok else False
+    gate_ok = saf_ok and (man_pass if require_pass else True) if man_ok else False
+    _chk("bundle_verdict_and_safety_gate", gate_ok, f"safety_ok={saf_ok} overall_pass={man_pass} require_pass={require_pass}")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": str(man.get("schema") or "unknown.bundle.v1"),
+        "readonly": True,
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "overall_pass": failed == 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "artifact_count": int(man.get("artifact_count") or len(man.get("artifacts") or [])) if man_ok else 0,
+        "failures": failures,
+        "checks": checks,
+    }
+
+
+def verify_bundle_tree(
+    root_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Recursively verify every signed morning/subsystem bundle under `root_dir` (`nx789j.fleet.bundle_tree.v1`)."""
+    bundle_dirs: List[pathlib.Path] = []
+    if root_dir.is_dir():
+        seen: set = set()
+        for marker in ("SHA256SUMS.txt", "bundle_manifest.json"):
+            for fp in sorted(root_dir.rglob(marker)):
+                if fp.is_file():
+                    bdir = fp.parent.resolve()
+                    if bdir not in seen:
+                        seen.add(bdir)
+                        bundle_dirs.append(bdir)
+        bundle_dirs.sort(key=lambda p: p.as_posix())
+
+    entries: List[Dict[str, Any]] = []
+    total_passed = 0
+    total_failed = 0
+    b_pass = 0
+    b_fail = 0
+    failures: List[str] = []
+
+    for bdir in bundle_dirs:
+        rel = bdir.relative_to(root_dir.resolve()).as_posix() if bdir != root_dir.resolve() else "."
+        mp = bdir / "bundle_manifest.json"
+        b_schema = ""
+        if mp.is_file():
+            try:
+                b_schema = str(json.loads(mp.read_text(encoding="utf-8")).get("schema") or "")
+            except Exception:
+                b_schema = ""
+        if b_schema == FLEET_BUNDLE_SCHEMA:
+            res = verify_morning_bundle(bdir, require_pass=require_pass)
+            kind = "fleet_morning"
+        else:
+            res = _verify_generic_signed_bundle(bdir, require_pass=require_pass)
+            kind = "subsystem"
+        ok = bool(res["overall_pass"])
+        if ok:
+            b_pass += 1
+        else:
+            b_fail += 1
+            for f in (res.get("failures") or ["bundle_verify_failed"])[:3]:
+                failures.append(f"{rel}: {f}")
+        total_passed += int(res["checks_passed"])
+        total_failed += int(res["checks_failed"])
+        entries.append({
+            "rel_path": rel,
+            "kind": kind,
+            "bundle_schema": b_schema or res.get("schema") or "unknown",
+            "verdict": res["verdict"],
+            "overall_pass": ok,
+            "checks_passed": int(res["checks_passed"]),
+            "checks_failed": int(res["checks_failed"]),
+            "artifact_count": int(res.get("artifact_count") or 0),
+            "failures": list(res.get("failures") or []),
+        })
+
+    if not bundle_dirs:
+        failures.append(f"NO_SIGNED_BUNDLES_FOUND_IN:{root_dir}")
+
+    overall_pass = (len(bundle_dirs) >= 1 and b_fail == 0)
+    return {
+        "schema": FLEET_BUNDLE_TREE_SCHEMA,
+        "readonly": True,
+        "root_dir": str(root_dir),
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "bundles_total": len(entries),
+        "bundles_pass": b_pass,
+        "bundles_fail": b_fail,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "failures": failures,
+        "bundles": entries,
+    }
+
+
+def render_bundle_tree_markdown(res: Dict[str, Any], title: str = "NX789J Recursive Signed Bundle Tree Audit") -> str:
+    """Render concise Markdown report for `--verify-bundle-tree`."""
+    lines = [
+        f"# {title}",
+        (
+            f"- **Verdict**: **{res['verdict']}** | **Schema**: `{res['schema']}` | "
+            f"**Bundles**: `{res['bundles_pass']}/{res['bundles_total']} PASS` | "
+            f"**Checks**: `{res['checks_passed']}/{res['checks_passed'] + res['checks_failed']}`"
+        ),
+        "",
+        "| Bundle Path | Kind | Schema | Verdict | Checks (P/F) | Artifacts | Top Failure |",
+        "| --- | :---: | --- | :---: | :---: | ---: | --- |",
+    ]
+    for b in res.get("bundles", []):
+        top_f = b["failures"][0] if b["failures"] else "none"
+        lines.append(
+            f"| `{b['rel_path']}` | {b['kind']} | `{b['bundle_schema']}` | **{b['verdict']}** "
+            f"| {b['checks_passed']}/{b['checks_failed']} | {b['artifact_count']} | {top_f} |"
+        )
+    if not res.get("bundles"):
+        lines.append("| (none found) | - | - | **FAIL** | 0/0 | 0 | no signed bundles found |")
+    return "\n".join(lines) + "\n"
+
+
+def render_bundle_tree_html(res: Dict[str, Any], title: str = "NX789J Recursive Signed Bundle Tree Audit") -> str:
+    """Render zero-CDN single-file offline HTML5 report for `--verify-bundle-tree` (XSS-safe, pure LF)."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    ok = bool(res["overall_pass"])
+    rows = []
+    for b in res.get("bundles", []):
+        pcls = "pill-ok" if b["overall_pass"] else "pill-fail"
+        top_f = b["failures"][0] if b["failures"] else "none"
+        rows.append(
+            f"<tr><td><code>{esc(b['rel_path'])}</code></td><td>{esc(b['kind'])}</td>"
+            f"<td><code>{esc(b['bundle_schema'])}</code></td>"
+            f"<td><span class='pill {pcls}'>{esc(b['verdict'])}</span></td>"
+            f"<td>{int(b['checks_passed'])} / {int(b['checks_failed'])}</td>"
+            f"<td>{int(b['artifact_count'])}</td><td>{esc(top_f)}</td></tr>"
+        )
+    if not rows:
+        rows.append("<tr><td colspan='7' class='empty-note'>No signed bundles discovered.</td></tr>")
+    css = (
+        "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}"
+        ".wrap{max-width:1120px;margin:0 auto;}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;}"
+        "h1{margin:0;font-size:1.45rem;color:#f8fafc;}.card{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:16px;}"
+        "table{width:100%;border-collapse:collapse;font-size:0.84rem;}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #334155;}"
+        "th{color:#94a3b8;background:#162033;}code{background:#0f172a;padding:1px 5px;border-radius:4px;font-family:ui-monospace,Consolas,monospace;font-size:0.82em;}"
+        ".pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:0.74rem;font-weight:700;}"
+        ".pill-ok{background:#14532d;color:#86efac;}.pill-fail{background:#7f1d1d;color:#fecaca;}"
+        ".badge-pass{background:#14532d;color:#86efac;border:1px solid #22c55e;padding:6px 14px;border-radius:999px;font-weight:700;}"
+        ".badge-fail{background:#7f1d1d;color:#fecaca;border:1px solid #ef4444;padding:6px 14px;border-radius:999px;font-weight:700;}"
+        ".empty-note{color:#94a3b8;text-align:center;padding:12px;}footer{color:#64748b;font-size:0.78rem;text-align:center;margin-top:16px;}"
+    )
+    return (
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\"/>\n"
+        f"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\n<title>{esc(title)}</title>\n"
+        f"<style>{css}</style>\n</head>\n<body><div class=\"wrap\">\n"
+        f"<header><div><h1>{esc(title)}</h1><div>Schema: <code>{FLEET_BUNDLE_TREE_SCHEMA}</code> | Bundles: <b>{int(res['bundles_pass'])}/{int(res['bundles_total'])}</b> | Checks: <b>{int(res['checks_passed'])}/{int(res['checks_passed']) + int(res['checks_failed'])}</b></div></div>"
+        f"<div class=\"{'badge-pass' if ok else 'badge-fail'}\">{esc(res['verdict'])}</div></header>\n"
+        "<section class=\"card\"><table><thead><tr><th>Bundle Path</th><th>Kind</th><th>Schema</th><th>Verdict</th><th>Checks (P/F)</th><th>Artifacts</th><th>Top Failure</th></tr></thead>"
+        "<tbody>" + "\n".join(rows) + "</tbody></table></section>\n"
+        "<footer>Generated offline by scripts/cam_eval/fleet_dashboard.py --verify-bundle-tree (zero external assets).</footer>\n"
+        "</div></body>\n</html>\n"
+    )
+
+
 def export_morning_bundle(
     fleet: Dict[str, Any],
     bundle_dir: pathlib.Path,
@@ -3164,7 +3443,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--wave-name", default=None, help="Wave identifier for fleet summary & --export-bundle (e.g. v58-wave22)")
     ap.add_argument("--export-bundle", type=pathlib.Path, default=None, help="One-shot morning archive dir (fleet + diff + trend HTML/MD/CSV/JSON + SHA256SUMS.txt)")
     ap.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Strictly read-only integrity/SHA256/pure-LF/zero-CDN/zero-script audit of an exported morning bundle dir")
-    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle_manifest.overall_pass == true")
+    ap.add_argument("--verify-bundle-tree", type=pathlib.Path, default=None, help="Recursively verify every signed morning & subsystem bundle under DIR (`nx789j.fleet.bundle_tree.v1`, exits 2 on tamper/fail)")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle / --verify-bundle-tree, also require bundle_manifest.overall_pass == true")
     ap.add_argument("--history-dir", type=pathlib.Path, default=None, help="Snapshot history directory for --export-bundle (default: <bundle-dir>/history)")
     ap.add_argument("--prev-fleet", type=pathlib.Path, default=None, help="Optional baseline nx789j.fleet.dashboard.v1 JSON for --export-bundle regression diff")
     ap.add_argument("--html-out", type=pathlib.Path, help="Write single-file offline HTML5 fleet dashboard")
@@ -3173,6 +3453,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write normalized JSON fleet summary")
     ap.add_argument("--fail-on-regression", action="store_true", help="Exit 2 if fleet verdict is FAIL")
     args = ap.parse_args(argv)
+
+    if args.verify_bundle_tree:
+        tres = verify_bundle_tree(args.verify_bundle_tree, require_pass=args.require_pass)
+        out_txt = json.dumps(tres, indent=2, ensure_ascii=False)
+        print(out_txt)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(out_txt + "\n", encoding="utf-8", newline="\n")
+        if args.md_out:
+            args.md_out.parent.mkdir(parents=True, exist_ok=True)
+            args.md_out.write_text(render_bundle_tree_markdown(tres), encoding="utf-8", newline="\n")
+        if args.html_out:
+            args.html_out.parent.mkdir(parents=True, exist_ok=True)
+            args.html_out.write_text(render_bundle_tree_html(tres), encoding="utf-8", newline="\n")
+        return 0 if tres["overall_pass"] else 2
 
     if args.verify_bundle:
         bres = verify_morning_bundle(args.verify_bundle, require_pass=args.require_pass)

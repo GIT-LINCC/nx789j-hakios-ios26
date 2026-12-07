@@ -30,6 +30,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import pathlib
@@ -43,6 +44,8 @@ VERIFY_SCHEMA = "nx789j.cam.verify.v1"
 SERIES_SCHEMA = "nx789j.cam.series.v1"
 SERIAL_SCHEMA = "nx789j.cam.serial.v1"
 DIFF_SCHEMA = "nx789j.cam.diff.v1"
+BUNDLE_SCHEMA = "nx789j.cam.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.cam.bundle_verify.v1"
 
 VALID_PROFILES = (
     "any",
@@ -2124,33 +2127,122 @@ def _strip_hot_exit_marker(text: str) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
-def _run_readonly_com7_cmd(hot_py: pathlib.Path, port: str, cmd: str, timeout_s: int) -> str:
+def _is_transient_serial_error(rc: int, stdout: str, stderr: str, timed_out: bool) -> bool:
+    """Return True ONLY for transient COM7 serial-busy/timeout/transport errors (never real contract FAILs)."""
+    if timed_out:
+        return True
+    if rc == 0 and stdout.strip():
+        return False
+    blob = ((stderr or "") + "\n" + (stdout or "")).lower()
+    if not blob.strip() and rc != 0:
+        return True
+    transient_tokens = (
+        "access is denied",
+        "permissionerror",
+        "serialexception",
+        "clearcommerror",
+        "timed out",
+        "timeout",
+        "hotr",
+        "crc",
+        "busy",
+        "disconnected",
+        "broken pipe",
+        "in use",
+        "device not ready",
+    )
+    return any(tok in blob for tok in transient_tokens)
+
+
+def _run_readonly_com7_cmd(
+    hot_py: pathlib.Path,
+    port: str,
+    cmd: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 120,
+    retry_counter: Optional[List[int]] = None,
+) -> str:
     """Execute a strictly read-only shell command via `hot.py --port PORT run /var/jb/usr/bin/sh -c CMD`."""
     assert_readonly_command(cmd)
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "run", "/var/jb/usr/bin/sh", "-c", cmd],
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
-    out = _strip_hot_exit_marker(proc.stdout or "")
-    err = (proc.stderr or "").strip()
-    return (out + (err + "\n" if err else ""))
+    max_r = max(0, min(3, int(retries)))
+    last_combined = ""
+    for attempt in range(1, max_r + 2):
+        timed_out = False
+        rc = 0
+        raw_out = ""
+        raw_err = ""
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(hot_py), "--port", port, "run", "/var/jb/usr/bin/sh", "-c", cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+            rc = proc.returncode
+            raw_out = proc.stdout or ""
+            raw_err = proc.stderr or ""
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = 124
+            raw_err = f"com7_timeout(>{timeout_s}s) on {port}"
+
+        out = _strip_hot_exit_marker(raw_out)
+        err = raw_err.strip()
+        last_combined = out + (err + "\n" if err else "")
+        if attempt <= max_r and _is_transient_serial_error(rc, out, raw_err, timed_out):
+            if retry_counter is not None:
+                retry_counter[0] += 1
+            if retry_delay_ms > 0:
+                time.sleep(min(0.6, (retry_delay_ms * attempt) / 1000.0))
+            continue
+        return last_combined
+    return last_combined
 
 
-def _run_readonly_com7_ps(hot_py: pathlib.Path, port: str, timeout_s: int) -> str:
+def _run_readonly_com7_ps(
+    hot_py: pathlib.Path,
+    port: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_counter: Optional[List[int]] = None,
+) -> str:
     """Read process list via `READONLY_PS_CMD`, falling back to native `hot.py ps` (OP_PS) if empty."""
-    out = _run_readonly_com7_cmd(hot_py, port, READONLY_PS_CMD, timeout_s)
+    out = _run_readonly_com7_cmd(hot_py, port, READONLY_PS_CMD, timeout_s, retries=retries, retry_counter=retry_counter)
     parsed = parse_ps_output(out)
     if parsed["cam3ad_alive"] or parsed["cameracaptured_alive"]:
         return out
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "ps"],
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
-    native = _strip_hot_exit_marker(proc.stdout or "")
+    max_r = max(0, min(3, int(retries)))
+    native = ""
+    for attempt in range(1, max_r + 2):
+        timed_out = False
+        rc = 0
+        raw_out = ""
+        raw_err = ""
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(hot_py), "--port", port, "ps"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+            rc = proc.returncode
+            raw_out = proc.stdout or ""
+            raw_err = proc.stderr or ""
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            rc = 124
+        native = _strip_hot_exit_marker(raw_out)
+        if attempt <= max_r and _is_transient_serial_error(rc, native, raw_err, timed_out):
+            if retry_counter is not None:
+                retry_counter[0] += 1
+            time.sleep(min(0.6, (120 * attempt) / 1000.0))
+            continue
+        break
     return native if native.strip() else out
 
 
@@ -2160,6 +2252,8 @@ def _resolve_adaptive_diag_json(
     timeout_s: int,
     ping_parsed: Dict[str, Any],
     probe_diag_json: Optional[bool],
+    retries: int = 0,
+    retry_counter: Optional[List[int]] = None,
 ) -> Tuple[str, str]:
     """Safely probe `cam3ad --diag-json` without invoking unsupported legacy binaries.
 
@@ -2180,7 +2274,9 @@ def _resolve_adaptive_diag_json(
     if not strict and not supports_diag_flag:
         return "", "unsupported_skipped"
 
-    raw_diag = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_JSON_CMD, timeout_s)
+    raw_diag = _run_readonly_com7_cmd(
+        hot_py, port, READONLY_DIAG_JSON_CMD, timeout_s, retries=retries, retry_counter=retry_counter
+    )
     parsed_d = parse_cam3ad_diag_json(raw_diag)
     if parsed_d["valid_json"]:
         return raw_diag, "ok"
@@ -2198,14 +2294,16 @@ def run_com7_live(
     expect_profile: str,
     timeout_s: int,
     probe_diag_json: Optional[bool] = None,
+    retries: int = 0,
 ) -> Dict[str, Any]:
     """Read-only live capture over COM7 for Coordinator's post-flash harness."""
     hot_py = _find_hot_py(hot_py_arg)
-    ping_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PING_CMD, timeout_s)
-    stats_out = _run_readonly_com7_cmd(hot_py, port, READONLY_STATS_CMD, timeout_s)
-    ps_out = _run_readonly_com7_ps(hot_py, port, timeout_s)
-    crash_out = _run_readonly_com7_cmd(hot_py, port, READONLY_CRASH_CMD, timeout_s)
-    log_out = _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s)
+    retry_ctr = [0]
+    ping_out = _run_readonly_com7_cmd(hot_py, port, READONLY_PING_CMD, timeout_s, retries=retries, retry_counter=retry_ctr)
+    stats_out = _run_readonly_com7_cmd(hot_py, port, READONLY_STATS_CMD, timeout_s, retries=retries, retry_counter=retry_ctr)
+    ps_out = _run_readonly_com7_ps(hot_py, port, timeout_s, retries=retries, retry_counter=retry_ctr)
+    crash_out = _run_readonly_com7_cmd(hot_py, port, READONLY_CRASH_CMD, timeout_s, retries=retries, retry_counter=retry_ctr)
+    log_out = _run_readonly_com7_cmd(hot_py, port, READONLY_LOG_CMD, timeout_s, retries=retries, retry_counter=retry_ctr)
     ping_parsed = parse_cam3ad_ping(ping_out)
     diag_out, diag_probe_status = _resolve_adaptive_diag_json(
         hot_py=hot_py,
@@ -2213,6 +2311,8 @@ def run_com7_live(
         timeout_s=timeout_s,
         ping_parsed=ping_parsed,
         probe_diag_json=probe_diag_json,
+        retries=retries,
+        retry_counter=retry_ctr,
     )
     res = verify_camera_live(
         ping_text=ping_out,
@@ -2225,7 +2325,199 @@ def run_com7_live(
         diag_json_text=diag_out,
     )
     res["diag_probe_status"] = diag_probe_status
+    res["com7_retries_used"] = retry_ctr[0]
     return res
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def export_cam_bundle(
+    res: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    title: str = "NX789J Camera Live Health Diagnostic Report",
+) -> Dict[str, Any]:
+    """Export self-contained tamper-evident pure-LF camera bundle (`nx789j.cam.bundle.v1` + `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    (bundle_dir / "cam_verdict.json").write_text(
+        json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "cam_report.md").write_text(
+        render_report_markdown(res, title=title), encoding="utf-8", newline="\n"
+    )
+    (bundle_dir / "cam_report.html").write_text(
+        render_report_html(res, title=title), encoding="utf-8", newline="\n"
+    )
+
+    artifacts: List[Dict[str, Any]] = []
+    for fp in sorted(bundle_dir.rglob("*")):
+        if not fp.is_file() or fp.name in ("bundle_manifest.json", "SHA256SUMS.txt"):
+            continue
+        raw = fp.read_bytes()
+        rel = fp.relative_to(bundle_dir).as_posix()
+        artifacts.append({"path": rel, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    overall_ok = bool(res.get("overall_pass")) if "overall_pass" in res else (str(res.get("verdict") or "").upper() == "PASS")
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "source_schema": str(res.get("schema") or VERIFY_SCHEMA),
+        "verdict": "PASS" if overall_ok else "FAIL",
+        "overall_pass": overall_ok,
+        "checks_passed": int(res.get("checks_passed") or 0),
+        "checks_failed": int(res.get("checks_failed") or 0),
+        "artifact_count": len(artifacts) + 1,
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(a["path"], a["sha256"]) for a in artifacts] + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    (bundle_dir / "SHA256SUMS.txt").write_text(
+        "".join(f"{h}  {p}\n" for p, h in sum_entries), encoding="utf-8", newline="\n"
+    )
+    return manifest
+
+
+def verify_cam_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check integrity/SHA256/pure-LF/zero-CDN/zero-script audit (`nx789j.cam.bundle_verify.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    req_core = ("cam_verdict.json", "cam_report.md", "cam_report.html", "bundle_manifest.json", "SHA256SUMS.txt")
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in req_core if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_dir_and_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} missing_core={missing_core}",
+    )
+
+    sums_errs: List[str] = []
+    listed: set = set()
+    sp = bundle_dir / "SHA256SUMS.txt"
+    if bundle_dir.is_dir() and sp.is_file():
+        lines = [ln for ln in sp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            sums_errs.append("EMPTY_SHA256SUMS")
+        for ln in lines:
+            parts = ln.split("  ", 1)
+            if len(parts) != 2:
+                sums_errs.append(f"MALFORMED:{ln[:40]}")
+                continue
+            exp_h, rel = parts[0].strip().lower(), parts[1].strip()
+            listed.add(rel)
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                sums_errs.append(f"MISSING:{rel}")
+            elif _sha256_bytes(fp.read_bytes()) != exp_h:
+                sums_errs.append(f"SHA256_MISMATCH:{rel}")
+    else:
+        sums_errs.append("MISSING_SHA256SUMS")
+    man_errs: List[str] = []
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            fp = bundle_dir / rel
+            if not fp.is_file():
+                man_errs.append(f"MISSING:{rel}")
+            else:
+                raw = fp.read_bytes()
+                if len(raw) != int(art.get("bytes") or -1) or _sha256_bytes(raw) != str(art.get("sha256") or ""):
+                    man_errs.append(f"MISMATCH:{rel}")
+    _chk(
+        "sha256sums_and_manifest_verified",
+        len(sums_errs) == 0 and len(man_errs) == 0,
+        f"sums_errs={sums_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    untracked: List[str] = []
+    if bundle_dir.is_dir() and sp.is_file():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if not fp.is_file() or fp.name == "SHA256SUMS.txt":
+                continue
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if rel not in listed:
+                untracked.append(rel)
+    _chk("no_untracked_files_in_bundle", bundle_dir.is_dir() and sp.is_file() and len(untracked) == 0, f"untracked={untracked[:5]}")
+
+    cr_files: List[str] = []
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and fp.suffix.lower() in (".json", ".md", ".html", ".txt") and b"\r" in fp.read_bytes():
+                cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk("pure_lf_all_text_artifacts", bundle_dir.is_dir() and len(cr_files) == 0, f"cr_files={cr_files[:5]}")
+
+    html_issues: List[str] = []
+    hp = bundle_dir / "cam_report.html"
+    if hp.is_file():
+        ht = hp.read_text(encoding="utf-8", errors="replace")
+        low = ht.lower()
+        if not ht.startswith("<!DOCTYPE html>"):
+            html_issues.append("missing_doctype")
+        if "http://" in low or "https://" in low:
+            html_issues.append("external_url")
+        if "<script" in low:
+            html_issues.append("script_tag")
+    else:
+        html_issues.append("missing_html")
+    _chk("html_zero_external_urls_and_scripts", len(html_issues) == 0, f"issues={html_issues}")
+
+    v_ok = False
+    v_det = "missing"
+    vp = bundle_dir / "cam_verdict.json"
+    if vp.is_file():
+        try:
+            vo = json.loads(vp.read_text(encoding="utf-8"))
+            v_ok = isinstance(vo, dict) and str(vo.get("schema") or "").startswith("nx789j.cam.") and vo.get("readonly") is True
+            v_det = f"schema={vo.get('schema')} readonly={vo.get('readonly')}"
+        except Exception as exc:
+            v_det = f"invalid_json:{exc}"
+    _chk("verdict_json_valid_and_readonly", v_ok, v_det)
+
+    gate_ok = (bool(man.get("overall_pass")) if require_pass else True) if man_ok else False
+    _chk("bundle_verdict_gate", gate_ok, f"require_pass={require_pass} manifest_overall_pass={man.get('overall_pass')}")
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "readonly": True,
+        "bundle_dir": str(bundle_dir),
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "overall_pass": failed == 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "failures": failures,
+        "checks": checks,
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2253,13 +2545,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-require-live-ready", action="store_true", help="Allow Stage 1-3B probe-only serial logs without Stage 4 live ready")
     ap.add_argument("--hot-py", help="Path to hot.py for --com7 mode")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout seconds in --com7 mode (default: 15)")
+    ap.add_argument("--com7-retries", type=int, default=0, help="Max transient serial-busy/timeout retries (0..3) per COM7 command")
     ap.add_argument("--expect-profile", choices=VALID_PROFILES, default="any", help="Expected camera runtime profile")
     ap.add_argument("--no-require-ps", action="store_true", help="Do not fail if --ps-file is omitted")
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
     ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN single-file offline HTML5 diagnostic report")
     ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown diagnostic summary report")
+    ap.add_argument("--export-bundle", type=pathlib.Path, help="Export self-contained tamper-evident bundle dir (JSON/MD/HTML + manifest + SHA256SUMS.txt)")
+    ap.add_argument("--verify-bundle", type=pathlib.Path, help="Strictly read-only 7-check integrity audit of an exported camera bundle dir (exits 2 on tamper/fail)")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle overall_pass == true")
     ap.add_argument("--report-title", default="NX789J Camera Live Health Diagnostic Report", help="Custom title for --report-html/--report-md")
     args = ap.parse_args(argv)
+
+    if args.verify_bundle:
+        bres = verify_cam_bundle(args.verify_bundle, require_pass=args.require_pass)
+        out_txt = json.dumps(bres, indent=2, ensure_ascii=False)
+        print(out_txt)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(out_txt + "\n", encoding="utf-8", newline="\n")
+        if args.report_md:
+            args.report_md.parent.mkdir(parents=True, exist_ok=True)
+            args.report_md.write_text(render_report_markdown(bres, title=args.report_title), encoding="utf-8", newline="\n")
+        if args.report_html:
+            args.report_html.parent.mkdir(parents=True, exist_ok=True)
+            args.report_html.write_text(render_report_html(bres, title=args.report_title), encoding="utf-8", newline="\n")
+        return 0 if bres["overall_pass"] else 2
 
     if args.compare:
         b_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
@@ -2277,7 +2588,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_com7_series(args.com7, args.hot_py, args.com7_series, args.interval_ms, args.series_mode, args.timeout)
     elif args.com7:
         probe_mode: Optional[bool] = False if args.no_probe_diag_json else (True if args.probe_diag_json else None)
-        res = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout, probe_diag_json=probe_mode)
+        res = run_com7_live(
+            args.com7, args.hot_py, args.expect_profile, args.timeout,
+            probe_diag_json=probe_mode, retries=args.com7_retries,
+        )
     elif args.stdin or args.bundle_file:
         raw = sys.stdin.read() if args.stdin else args.bundle_file.read_text(encoding="utf-8", errors="replace")
         sec = split_combined_bundle(raw)
@@ -2334,6 +2648,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_markdown(res, title=args.report_title), encoding="utf-8", newline="\n")
+    if args.export_bundle:
+        export_cam_bundle(res, args.export_bundle, title=args.report_title)
     if args.compare:
         return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
