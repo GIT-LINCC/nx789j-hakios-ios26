@@ -1756,8 +1756,9 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         assert r_diff_all.returncode == 0, f"diff-all failed: {r_diff_all.stdout}\n{r_diff_all.stderr}"
         v_diff = json.loads(r_diff_all.stdout)
         assert v_diff["schema"] == "nx789j.bio_gnss.diff.v1" and v_diff["verdict"] == "PASS"
-        assert v_diff["checks_failed"] == 0 and len(v_diff["negative_guards"]) == 6
+        assert v_diff["checks_failed"] == 0 and len(v_diff["negative_guards"]) == 7
         assert all(v == "CAUGHT" for v in v_diff["negative_guards"].values())
+        assert v_diff["profiles"]["diff-v58w6-to-v58w7-live"]["improvements"] >= 1
         d_html_txt = diff_html.read_text(encoding="utf-8")
         d_md_txt = diff_md.read_text(encoding="utf-8")
         assert "<svg " in d_html_txt and "<script" not in d_html_txt.lower()
@@ -1915,10 +1916,132 @@ def check_verify_live_e2e(e2e: dict[str, str]) -> None:
         after_retry_refuse = len([ln for ln in cmd_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
         assert after_retry_refuse == before_retry_refuse, "refused write argv retried or spawned hot.py!"
 
+        # Wave 15: --offline-fixture bundle-all + real CLI --export-bundle / --verify-bundle [--require-pass] + 6 tamper guards
+        b_html = td_p / "bundle_all.html"
+        b_md = td_p / "bundle_all.md"
+        r_ba = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--offline-fixture", "bundle-all",
+                "--report-html", str(b_html),
+                "--report-md", str(b_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ba.returncode == 0, f"bundle-all failed: {r_ba.stdout}\n{r_ba.stderr}"
+        v_ba = json.loads(r_ba.stdout)
+        assert v_ba["schema"] == "nx789j.bio_gnss.bundle_verify.v1" and v_ba["verdict"] == "PASS"
+        assert v_ba["checks_passed"] == 34 and v_ba["checks_failed"] == 0
+        assert len(v_ba["negative_guards"]) == 6 and all(v == "CAUGHT" for v in v_ba["negative_guards"].values())
+        bh_txt = b_html.read_text(encoding="utf-8")
+        assert "\r" not in bh_txt and "\r" not in b_md.read_text(encoding="utf-8")
+        assert "<script" not in bh_txt.lower() and "http://" not in bh_txt and "https://" not in bh_txt
+
+        # Real CLI export & strictly read-only verify across all 4 report schemas
+        tree_root = td_p / "signed_tree"
+        for bmode, bsub in (
+            ("all", "single"),
+            ("series-all", "series"),
+            ("serial-all", "serial"),
+            ("diff-all", "diff"),
+        ):
+            bdir = tree_root / bsub
+            r_exp = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--offline-fixture", bmode,
+                    "--export-bundle", str(bdir),
+                    "--wave-name", f"v58-w15-{bsub}",
+                ],
+                capture_output=True, text=True,
+            )
+            assert r_exp.returncode == 0, f"--export-bundle {bmode} failed: {r_exp.stdout}\n{r_exp.stderr}"
+            before_files = {p.name: p.read_bytes() for p in sorted(bdir.iterdir())}
+            assert sorted(before_files.keys()) == [
+                "SHA256SUMS.txt",
+                "bio_gnss_report.html",
+                "bio_gnss_report.md",
+                "bio_gnss_verdict.json",
+                "bundle_manifest.json",
+            ]
+            r_ver = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--verify-bundle", str(bdir),
+                    "--require-pass",
+                    "--report-html", str(td_p / f"ver_{bsub}.html"),
+                    "--report-md", str(td_p / f"ver_{bsub}.md"),
+                ],
+                capture_output=True, text=True,
+            )
+            assert r_ver.returncode == 0, f"--verify-bundle {bsub} failed: {r_ver.stdout}\n{r_ver.stderr}"
+            v_ver = json.loads(r_ver.stdout)
+            assert v_ver["schema"] == "nx789j.bio_gnss.bundle_verify.v1" and v_ver["checks_passed"] == 7 and v_ver["checks_failed"] == 0
+            after_files = {p.name: p.read_bytes() for p in sorted(bdir.iterdir())}
+            assert after_files == before_files, "--verify-bundle mutated bundle_dir!"
+
+        # 6 independent real CLI tamper detections (all MUST return RC=2)
+        src_clean = tree_root / "single"
+
+        t_1b = td_p / "cli_tamper_1byte"
+        shutil.copytree(src_clean, t_1b)
+        p_1b = t_1b / "bio_gnss_verdict.json"
+        b_1b = bytearray(p_1b.read_bytes())
+        b_1b[3] ^= 0x01
+        p_1b.write_bytes(bytes(b_1b))
+        r_t1 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_1b)], capture_output=True, text=True)
+        assert r_t1.returncode == 2 and json.loads(r_t1.stdout)["verdict"] == "FAIL"
+
+        t_rogue = td_p / "cli_tamper_rogue"
+        shutil.copytree(src_clean, t_rogue)
+        (t_rogue / "injected.txt").write_text("rogue\n", encoding="utf-8", newline="\n")
+        r_t2 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_rogue)], capture_output=True, text=True)
+        assert r_t2.returncode == 2 and json.loads(r_t2.stdout)["verdict"] == "FAIL"
+
+        t_crlf = td_p / "cli_tamper_crlf"
+        shutil.copytree(src_clean, t_crlf)
+        (t_crlf / "bio_gnss_report.md").write_bytes((t_crlf / "bio_gnss_report.md").read_bytes().replace(b"\n", b"\r\n"))
+        vmod._resign_bundle_for_negative_test(t_crlf)
+        r_t3 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_crlf)], capture_output=True, text=True)
+        assert r_t3.returncode == 2 and json.loads(r_t3.stdout)["verdict"] == "FAIL"
+
+        t_xss = td_p / "cli_tamper_xss"
+        shutil.copytree(src_clean, t_xss)
+        (t_xss / "bio_gnss_report.html").write_bytes(
+            (t_xss / "bio_gnss_report.html").read_bytes().replace(b"</body>", b"<script>alert(1)</script></body>")
+        )
+        vmod._resign_bundle_for_negative_test(t_xss)
+        r_t4 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_xss)], capture_output=True, text=True)
+        assert r_t4.returncode == 2 and json.loads(r_t4.stdout)["verdict"] == "FAIL"
+
+        t_fail_req = td_p / "cli_tamper_fail_req"
+        fx_bs = vmod._make_fixture("boot-safe")
+        v_miss = vmod.verify_capture(
+            fx_bs["probe_qtee"], fx_bs["fp_f2_status"], fx_bs["gps_probe"],
+            fx_bs["fp_probe"], fx_bs["gnssd_diag"], expect_profile="gps-fix",
+        )
+        vmod.export_signed_bundle(v_miss, t_fail_req, wave_name="v58-w15-neg-fail")
+        r_t5_ok = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_fail_req)], capture_output=True, text=True)
+        assert r_t5_ok.returncode == 0
+        r_t5_fail = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(t_fail_req), "--require-pass"], capture_output=True, text=True)
+        assert r_t5_fail.returncode == 2 and json.loads(r_t5_fail.stdout)["verdict"] == "FAIL"
+
+        r_t6_missing = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(td_p / "does_not_exist")], capture_output=True, text=True)
+        assert r_t6_missing.returncode == 2 and json.loads(r_t6_missing.stdout)["verdict"] == "FAIL"
+
+        for bad_bundle_cli in (
+            ["--verify-bundle", str(src_clean), "--export-bundle", str(td_p / "x")],
+            ["--offline-fixture", "all", "--require-pass"],
+            ["--offline-fixture", "bundle-all", "--export-bundle", str(td_p / "y")],
+        ):
+            r_bm = subprocess.run([sys.executable, str(VERIFY_LIVE_PY)] + bad_bundle_cli, capture_output=True, text=True)
+            assert r_bm.returncode == 2, f"Expected RC=2 for {bad_bundle_cli}, got {r_bm.returncode}"
+
     print(
         f"  PASS: verify_bio_gnss_live.py (single {verdict['checks_passed']} + series {vs['checks_passed']} + "
-        f"serial {v_ser['checks_passed']} + diff {v_diff['checks_passed']} checks, 7+8+6+6 negative guards CAUGHT, "
-        f"12+10+4 write/port refusals, mock --com7-series 3x5 + --com7-retries=2 PASS, --compare RC=0/RC=2 & XSS escaped, C->Py E2E PASS)"
+        f"serial {v_ser['checks_passed']} + diff {v_diff['checks_passed']} + bundle {v_ba['checks_passed']} checks, "
+        f"7+8+6+6+6 negative guards CAUGHT, 12+10+4 write/port refusals, mock --com7-series 3x5 + --com7-retries=2 PASS, "
+        f"--export-bundle/--verify-bundle 4x7 + 6 CLI tampers RC=2, --compare RC=0/RC=2 & XSS escaped, C->Py E2E PASS)"
     )
 
 

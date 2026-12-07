@@ -36,11 +36,14 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -49,7 +52,13 @@ VERIFY_SCHEMA = "nx789j.bio_gnss.verify.v1"
 SERIES_SCHEMA = "nx789j.bio_gnss.series.v1"
 SERIAL_SCHEMA = "nx789j.bio_gnss.serial.v1"
 DIFF_SCHEMA = "nx789j.bio_gnss.diff.v1"
+BUNDLE_SCHEMA = "nx789j.bio_gnss.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.bio_gnss.bundle_verify.v1"
 COMPARABLE_SCHEMAS = (VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA)
+VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA})
+BUNDLE_CORE_FILES = ("bio_gnss_verdict.json", "bio_gnss_report.html", "bio_gnss_report.md")
+RE_SHA256_LINE = re.compile(r"^([0-9a-f]{64})  ([^\r\n]+)$")
+RE_HTML_INLINE_EVENT = re.compile(r"\bon[a-z]{2,20}\s*=", re.I)
 
 VALID_GPS_STATES = {
     "uninit",
@@ -72,6 +81,7 @@ VALID_PROFILES = (
     "gps-indoor-lp",
     "degraded-offline",
     "v58w6-live-baseline",
+    "v58w7-live-baseline",
     "qtee-smc64-probed",
 )
 
@@ -697,6 +707,24 @@ def verify_capture(
                       and qtee["sep_apple_pay"] == 0,
                       f"subsys={gps['subsys']} shm={qtee['shm_bridge_avail'] if qtee else None} "
                       f"smc={qtee['smcinvoke_avail'] if qtee else None}")
+        elif expect_profile == "v58w7-live-baseline":
+            # Exact #1158 live NX789J SM8750 v58-wave7 baseline: QMI LOC v2.0 bound live (loc=1, cdfw=1, slim=1, rx=8/0, tx=5/0, lun5=0),
+            # QTEE SMC64 0x72000600 null-buffer probe returned probe(m=1,rc=-1) while shm_bridge=1 & sep_apple_pay=0.
+            add_check("profile_v58w7_live_hardware_facts",
+                      gps["subsys"] == "bound"
+                      and gps["loc_found"] == 1
+                      and gps["cdfw"] == 1
+                      and gps["slim"] == 1
+                      and gps["lun5_touched"] == 0
+                      and gps["rx_ok"] >= 5
+                      and gps["rx_bad"] == 0
+                      and qtee is not None
+                      and qtee["shm_bridge_avail"] == 1
+                      and qtee["sep_apple_pay"] == 0
+                      and qtee.get("probe_method") == 1,
+                      f"state={gps['state']} loc={gps['loc_found']} rx={gps['rx_ok']}/{gps['rx_bad']} "
+                      f"shm={qtee['shm_bridge_avail'] if qtee else None} "
+                      f"probe=({qtee.get('probe_method') if qtee else None},{qtee.get('probe_rc') if qtee else None})")
         elif expect_profile == "qtee-smc64-probed":
             add_check("profile_qtee_smc64_empty_buf_alive",
                       qtee is not None
@@ -876,6 +904,26 @@ def _make_fixture(profile: str) -> dict[str, str]:
             "gnssd_diag": gnssd_base.format(loc=0, s2=0, fix=0)
             + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
         }
+    if profile == "v58w7-live-baseline":
+        # Verbatim #1158 live NX789J SM8750 v58-wave7 telemetry:
+        #   GPS QMI LOC v2.0 bound live (0:135,v2.0, cdfw=1, slim=1, ro tx=0x1f/resp=0x17/ind=0x7, supp=22B, rx=8/0, tx=5/0, lun5=0)
+        #   QTEE SMC64 0x72000600 null-buffer returned probe(m=1,rc=-1), shm_bridge(0x02000c1e)=1, sep_apple_pay=0
+        q = qtee_base.format(smc=0, shm=1, en=0, dis=0) + " probe(m=1,rc=-1)"
+        return {
+            "probe_qtee": q,
+            "fp_f2_status": f2_base.format(optin="off", strikes=0, locked=0, ver=0) + q,
+            "fp_probe": fp_probe_base.format(pwr="off", smc=0, shm=1, en=0, dis=0) + " qtee_probe=(m=1,rc=-1)",
+            "gps_probe": (
+                "state=ro_ok_offline subsys=mpss(bound) lun5_touched=0 efs=ram_shadow_ro "
+                "loc=1(0:135,v2.0) cdfw=1 slim=1 dms_op=-1 ro(tx=0x1f,resp=0x17,ind=0x7,off=0x0) "
+                "supp=22B(ss=1) lock=none(1) opmode=standalone(4) nmea=0x0 "
+                "orbits=0/0(valid=0h,xtra=0/0) assist(utc=0,pos=0) "
+                "eng=off s2=0 rx=8/0 tx=5/0 fix=0/0 ttff=0ms areq=0 xto=0 "
+                "pos=(0,0,u=0mm,alt=0mm) sv=(0/0,snr=0mdb) duty=(1000ms,acc=3) ring(r=0/4,drop=0)"
+            ),
+            "gnssd_diag": gnssd_base.format(loc=1, s2=0, fix=0)
+            + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.60/2.15 tunnel_max_step=4.80m",
+        }
     if profile == "qtee-smc64-probed":
         # Wave 12 SM8750 empty-buffer SMC64 0x72000600 probe (raw_rc=-2 EINVAL_ARG -> handler ALIVE)
         q = qtee_base.format(smc=1, shm=1, en=0, dis=0) + " probe(m=1,rc=-2)"
@@ -912,6 +960,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
         "gps-indoor-lp",
         "degraded-offline",
         "v58w6-live-baseline",
+        "v58w7-live-baseline",
         "qtee-smc64-probed",
     )
     results: dict[str, Any] = {}
@@ -1851,6 +1900,17 @@ def render_html_report(verdict: dict[str, Any]) -> str:
             ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
              "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
         ]
+    elif schema == BUNDLE_VERIFY_SCHEMA:
+        kpis = [
+            ("Bundle Audit", verdict.get("verdict", "FAIL"), badge_cls),
+            ("Checks", f"{verdict.get('checks_passed', 0)} pass / {verdict.get('checks_failed', 0)} fail",
+             "ok" if verdict.get("checks_failed", 0) == 0 else "fail"),
+            ("Artifacts", str(verdict.get("artifact_count", len(profiles_map))), "info"),
+            ("Safety Gate", "INTACT" if summary.get("safety_invariants_ok", is_pass) else "VIOLATION",
+             "ok" if summary.get("safety_invariants_ok", is_pass) else "fail"),
+            ("Require Pass", str(bool(verdict.get("require_pass", False))).lower(), "info"),
+            ("Wave", str(verdict.get("wave_name") or verdict.get("mode") or "-"), "info"),
+        ]
     else:
         kpis = [
             ("Verdict", verdict.get("verdict", "FAIL"), badge_cls),
@@ -2054,6 +2114,13 @@ def render_markdown_report(verdict: dict[str, Any]) -> str:
         )
     if verdict.get("error"):
         lines.append(f"- **Error**: `{verdict['error']}`")
+
+    if schema == BUNDLE_VERIFY_SCHEMA:
+        lines.append(
+            f"- **Bundle Dir**: `{verdict.get('bundle_dir', '-')}` | "
+            f"**Require Pass**: `{verdict.get('require_pass', False)}` | "
+            f"**Artifacts**: `{verdict.get('artifact_count', 0)}`"
+        )
 
     if schema == DIFF_SCHEMA:
         lines.append(
@@ -2913,6 +2980,16 @@ def run_offline_diff_suite() -> dict[str, Any]:
         fx_fix["gnssd_diag"] + " ekf_canyon_ok=1 ekf_tunnel_ok=1 canyon_scale=0.58/2.15 tunnel_max_step=4.90m",
         expect_profile="gps-fix",
     )
+    fx_w6_live = _make_fixture("v58w6-live-baseline")
+    rep_w6_live = verify_capture(
+        fx_w6_live["probe_qtee"], fx_w6_live["fp_f2_status"], fx_w6_live["gps_probe"],
+        fx_w6_live["fp_probe"], fx_w6_live["gnssd_diag"], expect_profile="v58w6-live-baseline",
+    )
+    fx_w7_live = _make_fixture("v58w7-live-baseline")
+    rep_w7_live = verify_capture(
+        fx_w7_live["probe_qtee"], fx_w7_live["fp_f2_status"], fx_w7_live["gps_probe"],
+        fx_w7_live["fp_probe"], fx_w7_live["gnssd_diag"], expect_profile="v58w7-live-baseline",
+    )
     base_series = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
     cur_series = verify_series(_make_series_fixture("series-indoor-outdoor"), expect_series="series-indoor-outdoor")
     base_serial = verify_serial_log(_make_serial_fixture("serial-indoor-outdoor"), expect_serial="serial-indoor-outdoor")
@@ -2920,6 +2997,7 @@ def run_offline_diff_suite() -> dict[str, Any]:
 
     pos_cases = (
         ("diff-single-wave11-upgrade", base_single, cur_single),
+        ("diff-v58w6-to-v58w7-live", rep_w6_live, rep_w7_live),
         ("diff-series-indoor-outdoor", base_series, cur_series),
         ("diff-serial-indoor-outdoor", base_serial, cur_serial),
     )
@@ -2974,6 +3052,7 @@ def run_offline_diff_suite() -> dict[str, Any]:
         ("regress_ring_drops_spike", base_single, tamper_drops),
         ("regress_series_spi_clk_leak", base_series, tamper_series_clk),
         ("regress_schema_mismatch", base_single, base_series),
+        ("regress_v58w7_to_v58w6_loc_lost", rep_w7_live, rep_w6_live),
     )
     neg_results: dict[str, str] = {}
     for nname, brep, crep in neg_cases:
@@ -2999,9 +3078,531 @@ def run_offline_diff_suite() -> dict[str, Any]:
     }
 
 
+# ============================================================================
+# Wave 15: Self-Contained Signed Archive Bundles & 7-Check Tamper-Proof Audit
+#          (`nx789j.bio_gnss.bundle.v1` / `nx789j.bio_gnss.bundle_verify.v1`)
+# ============================================================================
+
+def _sha256_bytes(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _is_safe_bundle_relpath(rel: str) -> bool:
+    if not rel or rel.startswith("/") or rel.startswith("\\") or "\\" in rel or ":" in rel:
+        return False
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+
+def _derive_safety_invariants_ok(verdict: dict[str, Any]) -> bool:
+    if not isinstance(verdict, dict) or verdict.get("readonly") is False:
+        return False
+    schema = str(verdict.get("schema") or "")
+    summary = verdict.get("summary")
+    if schema == DIFF_SCHEMA:
+        if len(verdict.get("safety_regressions") or []) > 0:
+            return False
+        if isinstance(summary, dict) and int(summary.get("safety_regression_count", 0)) > 0:
+            return False
+        if "profiles" in verdict:
+            return verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 1)) == 0
+        return True
+    if schema == SERIAL_SCHEMA:
+        if isinstance(summary, dict):
+            return (
+                bool(summary.get("lun5_safe", False))
+                and bool(summary.get("tz_spi_safe", False))
+                and bool(summary.get("android_goodix_isolated", False))
+            )
+        return verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 1)) == 0
+    if schema in (VERIFY_SCHEMA, SERIES_SCHEMA):
+        if isinstance(summary, dict):
+            return (
+                bool(summary.get("lun5_safe", False))
+                and bool(summary.get("sep_isolated", False))
+                and bool(summary.get("android_goodix_isolated", False))
+            )
+        return verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 1)) == 0
+    return False
+
+
+def export_signed_bundle(
+    verdict: dict[str, Any],
+    bundle_dir: Path | str,
+    wave_name: str | None = None,
+) -> dict[str, Any]:
+    """Export a pure-LF, zero-CDN, SHA-256 signed self-contained Bio/GNSS acceptance bundle."""
+    vschema = str(verdict.get("schema") or "")
+    if vschema not in VALID_BUNDLE_VERDICT_SCHEMAS:
+        raise ValueError(f"Unsupported verdict schema for signed bundle export: {vschema!r}")
+
+    bdir = Path(bundle_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+
+    verdict_bytes = (
+        (json.dumps(verdict, ensure_ascii=False, indent=2) + "\n")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .encode("utf-8")
+    )
+    html_bytes = render_html_report(verdict).encode("utf-8")
+    md_bytes = render_markdown_report(verdict).encode("utf-8")
+
+    payloads: dict[str, bytes] = {
+        "bio_gnss_verdict.json": verdict_bytes,
+        "bio_gnss_report.html": html_bytes,
+        "bio_gnss_report.md": md_bytes,
+    }
+    artifacts: list[dict[str, Any]] = []
+    for fname in sorted(payloads.keys()):
+        raw = payloads[fname]
+        if b"\r" in raw:
+            raise RuntimeError(f"CR byte detected while exporting {fname}")
+        (bdir / fname).write_bytes(raw)
+        artifacts.append({
+            "path": fname,
+            "bytes": len(raw),
+            "sha256": _sha256_bytes(raw),
+        })
+
+    overall_pass = verdict.get("verdict") == "PASS" and int(verdict.get("checks_failed", 0)) == 0
+    manifest: dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "subsystem": "bio_gnss",
+        "wave_name": wave_name,
+        "verdict_schema": vschema,
+        "verdict_file": "bio_gnss_verdict.json",
+        "verdict": str(verdict.get("verdict") or "FAIL"),
+        "overall_pass": overall_pass,
+        "safety_invariants_ok": _derive_safety_invariants_ok(verdict),
+        "checks_passed": int(verdict.get("checks_passed", 0)),
+        "checks_failed": int(verdict.get("checks_failed", 0)),
+        "artifact_count": len(artifacts),
+        "artifacts": artifacts,
+    }
+    manifest_bytes = (
+        (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .encode("utf-8")
+    )
+    (bdir / "bundle_manifest.json").write_bytes(manifest_bytes)
+
+    sum_files = sorted(list(payloads.keys()) + ["bundle_manifest.json"])
+    sum_lines = [f"{_sha256_bytes((bdir / fn).read_bytes())}  {fn}\n" for fn in sum_files]
+    (bdir / "SHA256SUMS.txt").write_bytes("".join(sum_lines).encode("utf-8"))
+    return manifest
+
+
+def verify_signed_bundle(bundle_dir: Path | str, require_pass: bool = False) -> dict[str, Any]:
+    """Strictly read-only 7-check cryptographic & tamper-proof audit of a Bio/GNSS signed bundle."""
+    bdir = Path(bundle_dir)
+    checks: list[dict[str, Any]] = []
+    failures: list[str] = []
+
+    def add_chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    dir_ok = bdir.exists() and bdir.is_dir() and not bdir.is_symlink()
+    bdir_resolved = bdir.resolve() if dir_ok else None
+
+    # 1. Manifest structure & required core files
+    man: dict[str, Any] = {}
+    man_ok = False
+    missing_core: list[str] = []
+    required_all = list(BUNDLE_CORE_FILES) + ["bundle_manifest.json", "SHA256SUMS.txt"]
+    if dir_ok:
+        for fn in required_all:
+            fp = bdir / fn
+            if not fp.is_file() or fp.is_symlink():
+                missing_core.append(fn)
+        mp = bdir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                loaded = json.loads(mp.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("schema") == BUNDLE_SCHEMA
+                    and loaded.get("readonly") is True
+                    and loaded.get("verdict_schema") in VALID_BUNDLE_VERDICT_SCHEMAS
+                    and isinstance(loaded.get("artifacts"), list)
+                    and len(loaded["artifacts"]) == len(BUNDLE_CORE_FILES)
+                    and int(loaded.get("artifact_count", -1)) == len(loaded["artifacts"])
+                ):
+                    man = loaded
+                    man_ok = True
+            except Exception:
+                man_ok = False
+    add_chk(
+        "bundle_manifest_valid",
+        dir_ok and man_ok and len(missing_core) == 0,
+        f"schema={man.get('schema')} readonly={man.get('readonly')} missing={missing_core}",
+    )
+
+    # 2. SHA256SUMS.txt + bundle_manifest.json cryptographic verification (with path traversal defense)
+    sums_errs: list[str] = []
+    man_errs: list[str] = []
+    listed_in_sums: set[str] = set()
+    sp = bdir / "SHA256SUMS.txt"
+    if not (dir_ok and sp.is_file() and not sp.is_symlink()):
+        sums_errs.append("SHA256SUMS_MISSING")
+    else:
+        raw_sums = sp.read_bytes()
+        lines = raw_sums.decode("utf-8", errors="replace").splitlines()
+        if not lines:
+            sums_errs.append("SHA256SUMS_EMPTY")
+        for idx, ln in enumerate(lines, start=1):
+            m = RE_SHA256_LINE.match(ln)
+            if not m:
+                sums_errs.append(f"BAD_LINE:{idx}")
+                continue
+            exp_hex, rel = m.group(1), m.group(2)
+            if not _is_safe_bundle_relpath(rel):
+                sums_errs.append(f"UNSAFE_PATH:{rel}")
+                continue
+            if rel in listed_in_sums:
+                sums_errs.append(f"DUP:{rel}")
+                continue
+            listed_in_sums.add(rel)
+            fp = bdir / rel
+            if not fp.is_file() or fp.is_symlink() or (bdir_resolved is not None and fp.resolve().parent != bdir_resolved):
+                sums_errs.append(f"MISSING_OR_ESCAPE:{rel}")
+                continue
+            if _sha256_bytes(fp.read_bytes()) != exp_hex:
+                sums_errs.append(f"SHA256_MISMATCH:{rel}")
+        expected_signed = set(BUNDLE_CORE_FILES) | {"bundle_manifest.json"}
+        for req in sorted(expected_signed):
+            if req not in listed_in_sums:
+                sums_errs.append(f"UNSIGNED:{req}")
+
+    if man_ok and dir_ok:
+        seen_art: set[str] = set()
+        for art in man.get("artifacts", []):
+            if not isinstance(art, dict):
+                man_errs.append("BAD_ART_ENTRY")
+                continue
+            rel = str(art.get("path") or "")
+            if not _is_safe_bundle_relpath(rel) or rel in seen_art:
+                man_errs.append(f"BAD_ART_PATH:{rel}")
+                continue
+            seen_art.add(rel)
+            fp = bdir / rel
+            if not fp.is_file() or fp.is_symlink():
+                man_errs.append(f"MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if int(art.get("bytes", -1)) != len(raw):
+                man_errs.append(f"SIZE:{rel}")
+            if str(art.get("sha256") or "").lower() != _sha256_bytes(raw):
+                man_errs.append(f"SHA256:{rel}")
+        if seen_art != set(BUNDLE_CORE_FILES):
+            man_errs.append(f"CORE_SET_MISMATCH:{sorted(seen_art)}")
+    add_chk(
+        "sha256sums_and_manifest_verified",
+        dir_ok and man_ok and len(sums_errs) == 0 and len(man_errs) == 0,
+        f"sums_errs={sums_errs[:4]} man_errs={man_errs[:4]}",
+    )
+
+    # 3. Zero untracked rogue files, subdirectories, or symlinks inside bundle_dir
+    untracked: list[str] = []
+    if dir_ok:
+        for fp in sorted(bdir.rglob("*")):
+            rel = fp.relative_to(bdir).as_posix()
+            if fp.is_symlink():
+                untracked.append(f"symlink:{rel}")
+            elif fp.is_dir():
+                untracked.append(f"dir:{rel}")
+            elif fp.is_file() and rel != "SHA256SUMS.txt" and rel not in listed_in_sums:
+                untracked.append(rel)
+    add_chk(
+        "no_untracked_files_in_bundle",
+        dir_ok and sp.is_file() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text artifacts
+    cr_files: list[str] = []
+    text_exts = {".html", ".md", ".csv", ".json", ".txt"}
+    if dir_ok:
+        for fp in sorted(bdir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bdir).as_posix())
+    add_chk(
+        "pure_lf_all_text_artifacts",
+        dir_ok and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. HTML zero external URLs, zero <script>, zero inline event handlers
+    html_issues: list[str] = []
+    html_checked = 0
+    if dir_ok:
+        for fp in sorted(bdir.rglob("*.html")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            html_checked += 1
+            rel = fp.relative_to(bdir).as_posix()
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            low = txt.lower()
+            if not txt.startswith("<!DOCTYPE html>"):
+                html_issues.append(f"{rel}:missing_doctype")
+            if "http://" in low or "https://" in low:
+                html_issues.append(f"{rel}:external_url")
+            if "<script" in low:
+                html_issues.append(f"{rel}:script_tag")
+            if "javascript:" in low or RE_HTML_INLINE_EVENT.search(txt):
+                html_issues.append(f"{rel}:inline_js")
+    add_chk(
+        "html_zero_external_urls_and_scripts",
+        dir_ok and html_checked >= 1 and len(html_issues) == 0,
+        f"html_checked={html_checked} issues={html_issues[:5]}",
+    )
+
+    # 6. All JSON artifacts valid, readonly=True, and bio_gnss_verdict.json matches manifest
+    json_issues: list[str] = []
+    json_checked = 0
+    verdict_obj: dict[str, Any] = {}
+    if dir_ok:
+        for fp in sorted(bdir.rglob("*.json")):
+            if not fp.is_file() or fp.is_symlink():
+                continue
+            json_checked += 1
+            rel = fp.relative_to(bdir).as_posix()
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict):
+                    json_issues.append(f"{rel}:not_object")
+                elif obj.get("readonly") is not True:
+                    json_issues.append(f"{rel}:not_readonly")
+                if rel == "bio_gnss_verdict.json" and isinstance(obj, dict):
+                    verdict_obj = obj
+            except Exception as exc:
+                json_issues.append(f"{rel}:parse_err({exc})")
+        if not verdict_obj:
+            json_issues.append("bio_gnss_verdict.json:missing")
+        else:
+            if verdict_obj.get("schema") not in VALID_BUNDLE_VERDICT_SCHEMAS:
+                json_issues.append(f"verdict_schema_invalid:{verdict_obj.get('schema')}")
+            if man_ok:
+                if verdict_obj.get("schema") != man.get("verdict_schema"):
+                    json_issues.append("manifest_verdict_schema_mismatch")
+                if verdict_obj.get("verdict") != man.get("verdict"):
+                    json_issues.append("manifest_verdict_mismatch")
+    add_chk(
+        "json_artifacts_valid_and_readonly",
+        dir_ok and json_checked >= 2 and len(json_issues) == 0,
+        f"checked={json_checked} issues={json_issues[:5]}",
+    )
+
+    # 7. Hardware safety invariants & optional --require-pass gate (anti-forgery re-derivation)
+    derived_safety = _derive_safety_invariants_ok(verdict_obj) if verdict_obj else False
+    man_safety = bool(man.get("safety_invariants_ok", False)) if man_ok else False
+    man_pass = bool(man.get("overall_pass", False)) if man_ok else False
+    verdict_pass = (
+        bool(verdict_obj)
+        and verdict_obj.get("verdict") == "PASS"
+        and int(verdict_obj.get("checks_failed", 0)) == 0
+    )
+    safety_gate_ok = man_ok and man_safety and derived_safety
+    pass_gate_ok = (not require_pass) or (man_pass and verdict_pass)
+    add_chk(
+        "bundle_verdict_and_safety_gate",
+        safety_gate_ok and pass_gate_ok,
+        f"man_safety={man_safety} derived_safety={derived_safety} verdict_pass={verdict_pass} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "overall_pass": failed == 0,
+        "readonly": True,
+        "bundle_dir": str(bdir),
+        "require_pass": bool(require_pass),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "artifact_count": int(man.get("artifact_count", 0)) if man_ok else 0,
+        "failures": failures,
+        "checks": checks,
+        "summary": {
+            "lun5_safe": safety_gate_ok,
+            "sep_isolated": safety_gate_ok,
+            "android_goodix_isolated": safety_gate_ok,
+            "safety_invariants_ok": safety_gate_ok,
+            "bundle_verdict": man.get("verdict") if man_ok else "UNKNOWN",
+            "verdict_schema": man.get("verdict_schema") if man_ok else "unknown",
+        },
+    }
+
+
+def _resign_bundle_for_negative_test(bdir: Path) -> None:
+    """Recompute bundle_manifest.json + SHA256SUMS.txt to prove non-hash audits still catch tampered content."""
+    mp = bdir / "bundle_manifest.json"
+    man = json.loads(mp.read_text(encoding="utf-8"))
+    for art in man["artifacts"]:
+        fp = bdir / art["path"]
+        raw = fp.read_bytes()
+        art["bytes"] = len(raw)
+        art["sha256"] = _sha256_bytes(raw)
+    mp.write_bytes((json.dumps(man, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    sum_files = sorted([a["path"] for a in man["artifacts"]] + ["bundle_manifest.json"])
+    lines = [f"{_sha256_bytes((bdir / fn).read_bytes())}  {fn}\n" for fn in sum_files]
+    (bdir / "SHA256SUMS.txt").write_bytes("".join(lines).encode("utf-8"))
+
+
+def run_offline_bundle_suite() -> dict[str, Any]:
+    """Export & audit 4 clean signed bundles (single/series/serial/diff) + 6 tamper-proof negative guards."""
+    profiles: dict[str, Any] = {}
+    neg_results: dict[str, str] = {}
+    all_ok = True
+    total_passed = 0
+    total_failed = 0
+
+    with tempfile.TemporaryDirectory(prefix="bio_gnss_bundle_ci_") as td:
+        root = Path(td)
+        clean_cases = (
+            ("bundle-single", run_offline_suite("all"), "offline-ci-single"),
+            ("bundle-series", run_offline_series_suite("series-all"), "offline-ci-series"),
+            ("bundle-serial", run_offline_serial_suite("serial-all"), "offline-ci-serial"),
+            ("bundle-diff", run_offline_diff_suite(), "offline-ci-diff"),
+        )
+        single_dir = root / "bundle-single"
+        for name, vobj, wname in clean_cases:
+            bdir = root / name
+            export_signed_bundle(vobj, bdir, wave_name=wname)
+            res = verify_signed_bundle(bdir, require_pass=True)
+            profiles[name] = {
+                "verdict": res["verdict"],
+                "checks_passed": res["checks_passed"],
+                "checks_failed": res["checks_failed"],
+                "artifact_count": res["artifact_count"],
+                "verdict_schema": res["summary"]["verdict_schema"],
+            }
+            total_passed += res["checks_passed"]
+            total_failed += res["checks_failed"]
+            if res["verdict"] != "PASS":
+                all_ok = False
+
+        # Negative Guard 1: 1-byte corruption in bio_gnss_verdict.json
+        t1 = root / "neg_1byte"
+        shutil.copytree(single_dir, t1)
+        vp = t1 / "bio_gnss_verdict.json"
+        vb = bytearray(vp.read_bytes())
+        vb[2] ^= 0x01
+        vp.write_bytes(bytes(vb))
+        r1 = verify_signed_bundle(t1, require_pass=True)
+        c1 = r1["verdict"] == "FAIL" and any("sha256sums_and_manifest_verified" in f for f in r1["failures"])
+        neg_results["tamper_bundle_1byte_corrupt"] = "CAUGHT" if c1 else "MISSED"
+
+        # Negative Guard 2: Untracked rogue file injection
+        t2 = root / "neg_untracked"
+        shutil.copytree(single_dir, t2)
+        (t2 / "injected.txt").write_text("rogue\n", encoding="utf-8", newline="\n")
+        r2 = verify_signed_bundle(t2, require_pass=True)
+        c2 = r2["verdict"] == "FAIL" and any("no_untracked_files_in_bundle" in f for f in r2["failures"])
+        neg_results["tamper_bundle_untracked_file"] = "CAUGHT" if c2 else "MISSED"
+
+        # Negative Guard 3: Re-signed CRLF injection in Markdown report
+        t3 = root / "neg_crlf"
+        shutil.copytree(single_dir, t3)
+        mdp = t3 / "bio_gnss_report.md"
+        mdp.write_bytes(mdp.read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle_for_negative_test(t3)
+        r3 = verify_signed_bundle(t3, require_pass=True)
+        c3 = r3["verdict"] == "FAIL" and any("pure_lf_all_text_artifacts" in f for f in r3["failures"])
+        neg_results["tamper_bundle_resigned_crlf"] = "CAUGHT" if c3 else "MISSED"
+
+        # Negative Guard 4: Re-signed <script> + external CDN URL injection in HTML report
+        t4 = root / "neg_html_xss"
+        shutil.copytree(single_dir, t4)
+        hp = t4 / "bio_gnss_report.html"
+        hp.write_bytes(
+            hp.read_bytes().replace(
+                b"</body>",
+                b'<script>alert(1)</script><a href="https://cdn.example/x">x</a></body>',
+            )
+        )
+        _resign_bundle_for_negative_test(t4)
+        r4 = verify_signed_bundle(t4, require_pass=True)
+        c4 = r4["verdict"] == "FAIL" and any("html_zero_external_urls_and_scripts" in f for f in r4["failures"])
+        neg_results["tamper_bundle_resigned_html_xss_cdn"] = "CAUGHT" if c4 else "MISSED"
+
+        # Negative Guard 5: Non-safety FAIL verdict rejected by --require-pass
+        t5 = root / "neg_fail_require_pass"
+        fx_boot = _make_fixture("boot-safe")
+        v_fail_prof = verify_capture(
+            fx_boot["probe_qtee"], fx_boot["fp_f2_status"], fx_boot["gps_probe"],
+            fx_boot["fp_probe"], fx_boot["gnssd_diag"], expect_profile="gps-fix",
+        )
+        export_signed_bundle(v_fail_prof, t5, wave_name="offline-ci-neg-fail")
+        r5_loose = verify_signed_bundle(t5, require_pass=False)
+        r5_strict = verify_signed_bundle(t5, require_pass=True)
+        c5 = (
+            r5_loose["verdict"] == "PASS"
+            and r5_strict["verdict"] == "FAIL"
+            and any("bundle_verdict_and_safety_gate" in f for f in r5_strict["failures"])
+        )
+        neg_results["tamper_bundle_fail_require_pass"] = "CAUGHT" if c5 else "MISSED"
+
+        # Negative Guard 6: Forged safety_invariants_ok=true on a LUN5-tampered verdict (re-signed)
+        t6 = root / "neg_forged_safety"
+        fx_lun5 = _make_fixture("gps-fix")
+        fx_lun5["gps_probe"] = fx_lun5["gps_probe"].replace("lun5_touched=0", "lun5_touched=1")
+        v_lun5 = verify_capture(
+            fx_lun5["probe_qtee"], fx_lun5["fp_f2_status"], fx_lun5["gps_probe"],
+            fx_lun5["fp_probe"], fx_lun5["gnssd_diag"], expect_profile="gps-fix",
+        )
+        export_signed_bundle(v_lun5, t6, wave_name="offline-ci-neg-lun5")
+        mp6 = t6 / "bundle_manifest.json"
+        m6 = json.loads(mp6.read_text(encoding="utf-8"))
+        m6["safety_invariants_ok"] = True
+        mp6.write_bytes((json.dumps(m6, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+        _resign_bundle_for_negative_test(t6)
+        r6 = verify_signed_bundle(t6, require_pass=False)
+        c6 = r6["verdict"] == "FAIL" and any("bundle_verdict_and_safety_gate" in f for f in r6["failures"])
+        neg_results["tamper_bundle_forged_safety_manifest"] = "CAUGHT" if c6 else "MISSED"
+
+        for outcome in neg_results.values():
+            if outcome == "CAUGHT":
+                total_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "mode": "offline-fixture-bundle-all",
+        "require_pass": True,
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "artifact_count": len(clean_cases) * len(BUNDLE_CORE_FILES),
+        "profiles": profiles,
+        "negative_guards": neg_results,
+        "summary": {
+            "lun5_safe": all_ok,
+            "sep_isolated": all_ok,
+            "android_goodix_isolated": all_ok,
+            "safety_invariants_ok": all_ok,
+            "bundle_verdict": "PASS" if all_ok else "FAIL",
+            "verdict_schema": "multi(verify+series+serial+diff)",
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff acceptance verifier (Wave 6-11)."
+        description="Zero-write NX789J Bio (QTEE/Goodix F1+F2) & GNSS live/soak/serial/diff/bundle acceptance verifier (Wave 6-15)."
     )
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
@@ -3014,6 +3615,7 @@ def main(argv: list[str] | None = None) -> int:
             "gps-indoor-lp",
             "degraded-offline",
             "v58w6-live-baseline",
+            "v58w7-live-baseline",
             "qtee-smc64-probed",
             "series-all",
             "series-boot-soak",
@@ -3024,8 +3626,14 @@ def main(argv: list[str] | None = None) -> int:
             "serial-clean-boot",
             "serial-indoor-outdoor",
             "diff-all",
+            "bundle-all",
         ),
-        help="Run deterministic single-sample, multi-sample soak, COM6 serial-log, or cross-wave diff fixture suite (host CI).",
+        help="Run deterministic single-sample, soak, COM6 serial, cross-wave diff, or signed-bundle fixture suite (host CI).",
+    )
+    src.add_argument(
+        "--verify-bundle",
+        metavar="BUNDLE_DIR",
+        help="Strictly read-only 7-check cryptographic & tamper-proof audit of an exported Bio/GNSS bundle dir (exits RC=2 on fail).",
     )
     src.add_argument(
         "--compare",
@@ -3113,10 +3721,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     ap.add_argument("--report-html", help="Optional path to write zero-dependency offline HTML5 dashboard.")
     ap.add_argument("--report-md", help="Optional path to write pure-LF Markdown diagnostic report.")
+    ap.add_argument(
+        "--export-bundle",
+        metavar="BUNDLE_DIR",
+        help="Export pure-LF signed archive bundle (verdict JSON/HTML/MD + bundle_manifest.json + SHA256SUMS.txt).",
+    )
+    ap.add_argument(
+        "--wave-name",
+        default=None,
+        help="Optional wave identifier recorded in bundle_manifest.json when using --export-bundle.",
+    )
+    ap.add_argument(
+        "--require-pass",
+        action="store_true",
+        help="With --verify-bundle, also require archived verdict == PASS (otherwise exit RC=2).",
+    )
     args = ap.parse_args(argv)
 
     has_src = any((
         args.offline_fixture,
+        args.verify_bundle,
         args.compare,
         args.stdin,
         args.files,
@@ -3128,21 +3752,33 @@ def main(argv: list[str] | None = None) -> int:
         args.com7_series is not None,
     ))
     if not has_src:
-        ap.error("one of --offline-fixture, --compare, --stdin, --files, --series-file, --series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required")
+        ap.error(
+            "one of --offline-fixture, --verify-bundle, --compare, --stdin, --files, --series-file, "
+            "--series-stdin, --serial-log, --serial-log-stdin, --com7, --com7-series is required"
+        )
     if args.com7_series is not None and any((
-        args.offline_fixture, args.compare, args.stdin, args.files, args.series_file, args.series_stdin,
-        args.serial_log, args.serial_log_stdin,
+        args.offline_fixture, args.verify_bundle, args.compare, args.stdin, args.files, args.series_file,
+        args.series_stdin, args.serial_log, args.serial_log_stdin,
     )):
         ap.error("--com7-series may only be used standalone or paired with --com7 PORT")
+    if args.export_bundle and (args.verify_bundle or args.offline_fixture == "bundle-all"):
+        ap.error("--export-bundle cannot be combined with read-only --verify-bundle or --offline-fixture bundle-all")
+    if args.require_pass and not args.verify_bundle:
+        ap.error("--require-pass may only be used with --verify-bundle")
     if args.com7_retries < 0 or args.com7_retries > 5:
         ap.error("--com7-retries must be between 0 and 5")
     if args.com7_retry_delay_ms < 0 or args.com7_retry_delay_ms > 10000:
         ap.error("--com7-retry-delay-ms must be between 0 and 10000")
 
     is_compare_mode = bool(args.compare) or args.offline_fixture == "diff-all"
+    is_bundle_verify_mode = bool(args.verify_bundle) or args.offline_fixture == "bundle-all"
     try:
-        if args.offline_fixture:
-            if args.offline_fixture == "diff-all":
+        if args.verify_bundle:
+            verdict = verify_signed_bundle(args.verify_bundle, require_pass=args.require_pass)
+        elif args.offline_fixture:
+            if args.offline_fixture == "bundle-all":
+                verdict = run_offline_bundle_suite()
+            elif args.offline_fixture == "diff-all":
                 verdict = run_offline_diff_suite()
             elif args.offline_fixture.startswith("series-"):
                 verdict = run_offline_series_suite(args.offline_fixture)
@@ -3197,12 +3833,17 @@ def main(argv: list[str] | None = None) -> int:
                 args.com7, args.hot_py, args.expect_profile, args.timeout,
                 retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms,
             )
+        if args.export_bundle:
+            export_signed_bundle(verdict, args.export_bundle, wave_name=args.wave_name)
     except Exception as exc:
         err_schema = (
-            DIFF_SCHEMA if is_compare_mode
+            BUNDLE_VERIFY_SCHEMA if is_bundle_verify_mode
             else (
-                SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
-                else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                DIFF_SCHEMA if is_compare_mode
+                else (
+                    SERIAL_SCHEMA if (args.serial_log or args.serial_log_stdin)
+                    else (SERIES_SCHEMA if (args.series_file or args.series_stdin or args.com7_series is not None) else VERIFY_SCHEMA)
+                )
             )
         )
         verdict = {
@@ -3219,7 +3860,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(out_s)
     if verdict.get("verdict") == "PASS":
         return 0
-    return 2 if is_compare_mode else 1
+    return 2 if (is_compare_mode or is_bundle_verify_mode) else 1
 
 
 if __name__ == "__main__":
