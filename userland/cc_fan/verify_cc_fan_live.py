@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-20).
+"""Zero-write automated acceptance verifier for NX789J cooling fan (Wave 6-21).
 
 Strictly READ-ONLY: NEVER writes hw.nx789j_fan_{duty,auto,invert} or any PMIC/TLMM
 register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, optional raw
@@ -17,11 +17,16 @@ register. Consumes `rw-fanctl json`, `rw-fanctl json-burst`, `rw-fanctl diag`, o
     zero FAIL-CLOSED/SPMI/cc-fan errors, optional boot-silent check, ANSI/NUL sanitization)
   - Wave-17 cross-wave read-only regression gate (`--compare BASE_JSON CUR_JSON`,
     `nx789j.fan.diff.v1`, exit code 2 on regression)
-  - Wave-18..20 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
+  - Wave-18..21 real `scripts/host/hot.py` protocol hardening (`sysctl` raw bytes + `run
     /var/jb/usr/bin/sh -c` + `stat` allowlisted `--check-install` userland asset probe +
+    bounded transient COM7 retries `--com7-retries 0..3` never retrying contract FAILs +
     ANSI/NUL/`[exit=N]` sanitization + `v58-wave6-live` fixture +
     `parse_raw_stats_to_telemetry()` zero-shell `--com7-sysctl-only` & seamless fallback when
     ramdisk carries legacy `rw-fanctl` without `json`)
+  - Wave-21 self-contained signed archive bundles (`--export-bundle DIR` with SHA256SUMS.txt
+    + `bundle_manifest.json` + pure-LF HTML/MD/JSON, and strictly read-only 7-check anti-tamper
+    auditor `--verify-bundle DIR [--require-pass]`, `nx789j.fan.bundle_verify.v1`, exit code 2
+    on tamper/audit failure)
   - Self-contained offline single-file HTML (--report-html, inline dual-axis Duty+RPM
     SVG, COM6 serial summary, diff report, zero external CDN/JS, strict html.escape XSS safety)
     & Markdown (--report-md)
@@ -32,17 +37,19 @@ Modes:
   --json-file PATH [--diag-file PATH] [--raw-stats-file PATH] [--expect-profile PROFILE]
   --series PATH [--interval-ms MS] [--assume-unplugged]
   --series-stdin [--interval-ms MS] [--assume-unplugged]
-  --com7 COM7 [--com7-sysctl-only] [--check-install] [--hot-py PATH] [--expect-profile PROFILE]
-  --com7-sysctl-only [--port COM7] [--check-install] [--hot-py PATH] [--expect-profile PROFILE]
-  --com7-series N [--port COM7] [--com7-sysctl-only] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
-  --com7-burst N [--port COM7] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
+  --com7 COM7 [--com7-sysctl-only] [--check-install] [--com7-retries 0..3] [--hot-py PATH] [--expect-profile PROFILE]
+  --com7-sysctl-only [--port COM7] [--check-install] [--com7-retries 0..3] [--hot-py PATH] [--expect-profile PROFILE]
+  --com7-series N [--port COM7] [--com7-sysctl-only] [--com7-retries 0..3] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
+  --com7-burst N [--port COM7] [--com7-retries 0..3] [--interval-ms MS] [--hot-py PATH] [--series-out PATH]
   --serial-log PATH [--expect-boot-silent]
   --serial-stdin [--expect-boot-silent]
   --compare BASE_JSON CUR_JSON [--report-html PATH] [--report-md PATH]
+  --verify-bundle DIR [--require-pass] [--report-html PATH] [--report-md PATH]
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import re
@@ -56,7 +63,44 @@ VERIFY_SCHEMA = "nx789j.fan.verify.v1"
 SERIES_SCHEMA = "nx789j.fan.series.v1"
 SERIAL_SCHEMA = "nx789j.fan.serial.v1"
 DIFF_SCHEMA = "nx789j.fan.diff.v1"
+BUNDLE_MANIFEST_SCHEMA = "nx789j.fan.bundle_manifest.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.fan.bundle_verify.v1"
 TELEM_SCHEMA = "nx789j.fan.v1"
+
+COM7_MAX_RETRIES = 3
+TRANSIENT_COM7_PATTERNS = (
+    "busy",
+    "access is denied",
+    "permissionerror",
+    "serialexception",
+    "clearcommerror",
+    "timed out",
+    "timeout",
+    "hotr",
+    "crc",
+    "eof",
+    "broken pipe",
+    "disconnected",
+    "in use",
+    "device not ready",
+    "device not configured",
+    "empty output",
+)
+NON_TRANSIENT_COM7_PATTERNS = (
+    "refusing non-allowlisted",
+    "syntaxerror",
+    "indentationerror",
+    "modulenotfounderror",
+    "importerror",
+    "unrecognized arguments",
+    "invalid choice",
+    "usage:",
+)
+BUNDLE_CONTENT_FILES = ("report.html", "report.md", "verdict.json")
+BUNDLE_SIGNED_FILES = ("bundle_manifest.json", "report.html", "report.md", "verdict.json")
+BUNDLE_ALL_FILES = frozenset({"SHA256SUMS.txt", "bundle_manifest.json", "report.html", "report.md", "verdict.json"})
+VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA})
+SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$")
 
 VALID_STATUSES = {"OK", "DEGRADED", "STALLED", "FAULT", "UNAVAILABLE"}
 VALID_MODES = {"off", "quiet", "auto", "low", "mid", "max", "manual"}
@@ -1635,48 +1679,129 @@ def _find_hot_py(explicit: str | None) -> Path:
     raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin")
 
 
-def _run_readonly_com7_sysctl(hot_py: Path, port: str, name: str, timeout_s: int) -> str:
-    """Execute a strictly allowlisted read-only `hot.py sysctl <name>` (zero value arg, zero writes, Wave 18)."""
+def _validate_com7_retry_args(retries: int, retry_delay_ms: int) -> None:
+    if retries < 0 or retries > COM7_MAX_RETRIES:
+        raise ValueError(f"--com7-retries must be in 0..{COM7_MAX_RETRIES}, got {retries}")
+    if retry_delay_ms < 10 or retry_delay_ms > 5000:
+        raise ValueError(f"--com7-retry-delay-ms must be in 10..5000, got {retry_delay_ms}")
+
+
+def _is_transient_com7_error(exc: Exception) -> bool:
+    """Return True ONLY for transient COM7 serial/transport errors; NEVER retry allowlist/arg/contract failures."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return True
+    if isinstance(exc, (FileNotFoundError, ValueError)):
+        return False
+    msg = str(exc).lower()
+    if any(tok in msg for tok in NON_TRANSIENT_COM7_PATTERNS):
+        return False
+    if any(tok in msg for tok in TRANSIENT_COM7_PATTERNS):
+        return True
+    if "rc=" in msg and msg.rstrip().endswith(":"):
+        return True
+    return False
+
+
+def _call_with_com7_retries(
+    fn: Any,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
+) -> Any:
+    _validate_com7_retry_args(retries, retry_delay_ms)
+    for attempt in range(retries + 1):
+        if retry_stats is not None:
+            retry_stats["calls"] = retry_stats.get("calls", 0) + 1
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt < retries and _is_transient_com7_error(exc):
+                if retry_stats is not None:
+                    retry_stats["retries"] = retry_stats.get("retries", 0) + 1
+                time.sleep((retry_delay_ms * (attempt + 1)) / 1000.0)
+                continue
+            raise
+
+
+def _make_com7_transport_summary(retries: int, retry_delay_ms: int, retry_stats: dict[str, int]) -> dict[str, int]:
+    return {
+        "retries_configured": int(retries),
+        "retry_delay_ms": int(retry_delay_ms),
+        "transient_retries_used": int(retry_stats.get("retries", 0)),
+        "calls": int(retry_stats.get("calls", 0)),
+    }
+
+
+def _run_readonly_com7_sysctl(
+    hot_py: Path,
+    port: str,
+    name: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
+) -> str:
+    """Execute a strictly allowlisted read-only `hot.py sysctl <name>` (zero value arg, zero writes, Wave 18-21)."""
     if name not in ALLOWED_READONLY_SYSCTLS:
         raise RuntimeError(f"Refusing non-allowlisted / non-readonly sysctl: {name}")
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "sysctl", name],
-        capture_output=True,
-        text=False,
-        timeout=timeout_s,
-    )
-    out = _sanitize_serial_bytes(proc.stdout)
-    err = _sanitize_serial_bytes(proc.stderr)
-    if proc.returncode != 0 and not out.strip():
-        raise RuntimeError(f"COM7 read-only sysctl failed (rc={proc.returncode}): {err.strip()}")
-    for line in out.splitlines():
-        s = line.strip()
-        m = HOT_SYSCTL_PREFIX_RE.match(s)
-        if m:
-            st = int(m.group(1))
-            if st != 0:
-                raise RuntimeError(f"COM7 sysctl {name} returned status={st}: {m.group(2)}")
-            return m.group(2).strip()
-        if "ready=" in s and "duty=" in s:
-            return s
-    return out.strip()
+
+    def _once() -> str:
+        proc = subprocess.run(
+            [sys.executable, str(hot_py), "--port", port, "sysctl", name],
+            capture_output=True,
+            text=False,
+            timeout=timeout_s,
+        )
+        out = _sanitize_serial_bytes(proc.stdout)
+        err = _sanitize_serial_bytes(proc.stderr)
+        if proc.returncode != 0 and not out.strip():
+            raise RuntimeError(f"COM7 read-only sysctl failed (rc={proc.returncode}): {err.strip() or 'empty output'}")
+        if not out.strip():
+            raise RuntimeError("COM7 read-only sysctl returned empty output")
+        for line in out.splitlines():
+            s = line.strip()
+            m = HOT_SYSCTL_PREFIX_RE.match(s)
+            if m:
+                st = int(m.group(1))
+                if st != 0:
+                    raise RuntimeError(f"COM7 sysctl {name} returned status={st}: {m.group(2)}")
+                return m.group(2).strip()
+            if "ready=" in s and "duty=" in s:
+                return s
+        return out.strip()
+
+    return str(_call_with_com7_retries(_once, retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=retry_stats))
 
 
-def _run_readonly_com7_cmd(hot_py: Path, port: str, cmd: str, timeout_s: int) -> str:
+def _run_readonly_com7_cmd(
+    hot_py: Path,
+    port: str,
+    cmd: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
+) -> str:
     """Execute a strictly allowlisted read-only command via real `scripts/host/hot.py run /var/jb/usr/bin/sh -c`."""
     if not _is_allowed_readonly_com7_cmd(cmd):
         raise RuntimeError(f"Refusing non-allowlisted / non-readonly command: {cmd}")
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "run", HOT_RUN_SH, "-c", cmd],
-        capture_output=True,
-        text=False,
-        timeout=timeout_s,
-    )
-    out = _strip_hot_run_trailer(_sanitize_serial_bytes(proc.stdout))
-    err = _sanitize_serial_bytes(proc.stderr)
-    if proc.returncode != 0 and not out.strip():
-        raise RuntimeError(f"COM7 read-only command failed (rc={proc.returncode}): {err.strip()}")
-    return out
+
+    def _once() -> str:
+        proc = subprocess.run(
+            [sys.executable, str(hot_py), "--port", port, "run", HOT_RUN_SH, "-c", cmd],
+            capture_output=True,
+            text=False,
+            timeout=timeout_s,
+        )
+        out = _strip_hot_run_trailer(_sanitize_serial_bytes(proc.stdout))
+        err = _sanitize_serial_bytes(proc.stderr)
+        if proc.returncode != 0 and not out.strip():
+            raise RuntimeError(f"COM7 read-only command failed (rc={proc.returncode}): {err.strip() or 'empty output'}")
+        if not out.strip():
+            raise RuntimeError("COM7 read-only command returned empty output")
+        return out
+
+    return str(_call_with_com7_retries(_once, retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=retry_stats))
 
 
 def _extract_first_json_line(text: str) -> str | None:
@@ -1695,69 +1820,97 @@ def _extract_raw_stats_line(text: str) -> str | None:
     return None
 
 
-def _run_readonly_com7_stat(hot_py: Path, port: str, remote_path: str, timeout_s: int) -> dict[str, Any]:
-    """Execute a strictly allowlisted read-only `hot.py stat <path>` (zero writes, zero PII, Wave 20)."""
+def _run_readonly_com7_stat(
+    hot_py: Path,
+    port: str,
+    remote_path: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Execute a strictly allowlisted read-only `hot.py stat <path>` (zero writes, zero PII, Wave 20-21)."""
     if remote_path not in ALLOWED_READONLY_STAT_PATHS:
         raise RuntimeError(f"Refusing non-allowlisted stat path: {remote_path}")
-    proc = subprocess.run(
-        [sys.executable, str(hot_py), "--port", port, "stat", remote_path],
-        capture_output=True,
-        text=False,
-        timeout=timeout_s,
-    )
-    out = _sanitize_serial_bytes(proc.stdout)
-    for line in out.splitlines():
-        s = line.strip()
-        m = HOT_SYSCTL_PREFIX_RE.match(s)
-        if not m:
-            continue
-        st = int(m.group(1))
-        body = m.group(2).strip()
-        if st != 0:
-            return {"present": False, "path": remote_path, "status": st, "detail": body}
-        fm = HOT_STAT_FIELDS_RE.search(body)
-        if fm:
-            kind = fm.group(1)
-            mode_str = fm.group(2)
-            size = int(fm.group(3))
-            link = (fm.group(4) or "").strip()
-            mode_val = int(mode_str, 8)
-            executable = kind == "symlink" or ((mode_val & 0o111) != 0)
-            present = kind == "symlink" or (kind == "file" and size > 0)
-            return {
-                "present": present,
-                "path": remote_path,
-                "status": 0,
-                "type": kind,
-                "mode": mode_str,
-                "size": size,
-                "executable": executable,
-                "link": link,
-            }
-        return {"present": True, "path": remote_path, "status": 0, "detail": body}
-    return {
-        "present": False,
-        "path": remote_path,
-        "status": proc.returncode if proc.returncode != 0 else -1,
-        "detail": out.strip()[:120],
-    }
+
+    def _once() -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, str(hot_py), "--port", port, "stat", remote_path],
+            capture_output=True,
+            text=False,
+            timeout=timeout_s,
+        )
+        out = _sanitize_serial_bytes(proc.stdout)
+        err = _sanitize_serial_bytes(proc.stderr)
+        if not out.strip() and (proc.returncode != 0 or err.strip()):
+            raise RuntimeError(f"COM7 read-only stat failed (rc={proc.returncode}): {err.strip() or 'empty output'}")
+        for line in out.splitlines():
+            s = line.strip()
+            m = HOT_SYSCTL_PREFIX_RE.match(s)
+            if not m:
+                continue
+            st = int(m.group(1))
+            body = m.group(2).strip()
+            if st != 0:
+                return {"present": False, "path": remote_path, "status": st, "detail": body}
+            fm = HOT_STAT_FIELDS_RE.search(body)
+            if fm:
+                kind = fm.group(1)
+                mode_str = fm.group(2)
+                size = int(fm.group(3))
+                link = (fm.group(4) or "").strip()
+                mode_val = int(mode_str, 8)
+                executable = kind == "symlink" or ((mode_val & 0o111) != 0)
+                present = kind == "symlink" or (kind == "file" and size > 0)
+                return {
+                    "present": present,
+                    "path": remote_path,
+                    "status": 0,
+                    "type": kind,
+                    "mode": mode_str,
+                    "size": size,
+                    "executable": executable,
+                    "link": link,
+                }
+            return {"present": True, "path": remote_path, "status": 0, "detail": body}
+        return {
+            "present": False,
+            "path": remote_path,
+            "status": proc.returncode if proc.returncode != 0 else -1,
+            "detail": out.strip()[:120],
+        }
+
+    return dict(_call_with_com7_retries(_once, retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=retry_stats))
 
 
-def probe_install_assets_com7(hot_py: Path, port: str, timeout_s: int) -> dict[str, Any]:
-    """Read-only `hot.py stat` verification of deployed CC Fan userland assets (Wave 20)."""
+def probe_install_assets_com7(
+    hot_py: Path,
+    port: str,
+    timeout_s: int,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Read-only `hot.py stat` verification of deployed CC Fan userland assets (Wave 20-21)."""
     assets: dict[str, Any] = {}
     for key, candidates in CC_FAN_INSTALL_CANDIDATES.items():
         found: dict[str, Any] | None = None
         last_res: dict[str, Any] = {"present": False, "path": candidates[0], "status": 2}
         for path in candidates:
-            res = _run_readonly_com7_stat(hot_py, port, path, timeout_s)
+            res = _run_readonly_com7_stat(
+                hot_py, port, path, timeout_s,
+                retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=retry_stats,
+            )
             last_res = res
             if res.get("present"):
                 found = res
                 break
         assets[key] = found if found is not None else last_res
 
-    ks = _run_readonly_com7_stat(hot_py, port, CC_FAN_KILL_SWITCH_PATH, timeout_s)
+    ks = _run_readonly_com7_stat(
+        hot_py, port, CC_FAN_KILL_SWITCH_PATH, timeout_s,
+        retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=retry_stats,
+    )
     ks_active = bool(ks.get("status") == 0)
     all_ok = (
         all(bool(assets[k].get("present")) and bool(assets[k].get("executable", True)) for k in CC_FAN_INSTALL_CANDIDATES)
@@ -1817,31 +1970,51 @@ def run_com7_live(
     timeout_s: int,
     sysctl_only: bool = False,
     check_install: bool = False,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_SYSCTL + seamless fallback, Wave 19-20)."""
+    """Read-only live capture over COM7 via real `scripts/host/hot.py` (OP_SYSCTL + seamless fallback + transient retries, Wave 19-21)."""
+    _validate_com7_retry_args(retries, retry_delay_ms)
+    rstats = retry_stats if retry_stats is not None else {"calls": 0, "retries": 0}
     hot_py = _find_hot_py(hot_py_arg)
-    stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
+    stats_out = _run_readonly_com7_sysctl(
+        hot_py, port, "hw.nx789j_fan_stats", timeout_s,
+        retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+    )
     raw_stats = _extract_raw_stats_line(stats_out)
 
     if sysctl_only:
         if raw_stats is None:
-            return _finalize_verdict(
+            verdict = _finalize_verdict(
                 expect_profile,
                 [{"name": "com7_sysctl_capture", "ok": False, "detail": f"No fan stats in sysctl output: {stats_out[:160]!r}"}],
                 None,
             )
+            verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
+            return verdict
         jline = json.dumps(parse_raw_stats_to_telemetry(raw_stats), separators=(",", ":"))
         verdict = verify_telemetry(jline, None, raw_stats, expect_profile=expect_profile)
         verdict["capture_source"] = "com7-sysctl-only"
         if check_install:
-            _attach_install_checks(verdict, probe_install_assets_com7(hot_py, port, timeout_s))
+            _attach_install_checks(
+                verdict,
+                probe_install_assets_com7(
+                    hot_py, port, timeout_s,
+                    retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+                ),
+            )
+        verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
         return verdict
 
     jline: str | None = None
     diag_out: str | None = None
     fallback_reason: str | None = None
     try:
-        json_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
+        json_out = _run_readonly_com7_cmd(
+            hot_py, port, READONLY_JSON_CMD, timeout_s,
+            retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+        )
         jline = _extract_first_json_line(json_out)
         if jline is None:
             if "usage:" in json_out.lower():
@@ -1853,7 +2026,10 @@ def run_com7_live(
 
     if jline is not None:
         try:
-            d_raw = _run_readonly_com7_cmd(hot_py, port, READONLY_DIAG_CMD, timeout_s)
+            d_raw = _run_readonly_com7_cmd(
+                hot_py, port, READONLY_DIAG_CMD, timeout_s,
+                retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+            )
             if "NX789J Cooling Fan Diagnostics" in d_raw:
                 diag_out = d_raw
         except Exception:
@@ -1861,7 +2037,14 @@ def run_com7_live(
         verdict = verify_telemetry(jline, diag_out, raw_stats, expect_profile=expect_profile)
         verdict["capture_source"] = "com7-rw-fanctl+sysctl"
         if check_install:
-            _attach_install_checks(verdict, probe_install_assets_com7(hot_py, port, timeout_s))
+            _attach_install_checks(
+                verdict,
+                probe_install_assets_com7(
+                    hot_py, port, timeout_s,
+                    retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+                ),
+            )
+        verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
         return verdict
 
     if raw_stats is not None:
@@ -1870,14 +2053,23 @@ def run_com7_live(
         verdict["capture_source"] = "com7-sysctl-fallback"
         verdict["fallback_reason"] = fallback_reason or "rw_fanctl_json_unavailable"
         if check_install:
-            _attach_install_checks(verdict, probe_install_assets_com7(hot_py, port, timeout_s))
+            _attach_install_checks(
+                verdict,
+                probe_install_assets_com7(
+                    hot_py, port, timeout_s,
+                    retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+                ),
+            )
+        verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
         return verdict
 
-    return _finalize_verdict(
+    verdict = _finalize_verdict(
         expect_profile,
         [{"name": "com7_json_capture", "ok": False, "detail": f"Both rw-fanctl json ({fallback_reason}) and sysctl failed"}],
         None,
     )
+    verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
+    return verdict
 
 
 def run_com7_series_live(
@@ -1890,13 +2082,18 @@ def run_com7_series_live(
     series_out: str | None = None,
     captured_out: list[dict[str, Any]] | None = None,
     sysctl_only: bool = False,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Read-only live multi-sample time-series capture over COM7 (Wave 12-19, seamless sysctl fallback)."""
+    """Read-only live multi-sample time-series capture over COM7 (Wave 12-21, seamless sysctl fallback + retries)."""
+    _validate_com7_retry_args(retries, retry_delay_ms)
     if count < 2 or count > 60:
         raise ValueError(f"--com7-series count must be in 2..60, got {count}")
     if interval_ms < 10 or interval_ms > 30000:
         raise ValueError(f"--interval-ms must be in 10..30000, got {interval_ms}")
 
+    rstats = retry_stats if retry_stats is not None else {"calls": 0, "retries": 0}
     hot_py = _find_hot_py(hot_py_arg)
     samples: list[str] = []
     use_sysctl = sysctl_only
@@ -1909,7 +2106,10 @@ def run_com7_series_live(
         raw_diag = ""
         if not use_sysctl:
             try:
-                raw_out = _run_readonly_com7_cmd(hot_py, port, READONLY_JSON_CMD, timeout_s)
+                raw_out = _run_readonly_com7_cmd(
+                    hot_py, port, READONLY_JSON_CMD, timeout_s,
+                    retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+                )
                 raw_diag = raw_out
                 jline = _extract_first_json_line(raw_out)
             except Exception as exc:
@@ -1921,7 +2121,10 @@ def run_com7_series_live(
                 fallback_reason = "legacy_rw_fanctl_no_json" if "usage:" in raw_diag.lower() else "rw_fanctl_json_unavailable"
 
         if use_sysctl:
-            stats_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_fan_stats", timeout_s)
+            stats_out = _run_readonly_com7_sysctl(
+                hot_py, port, "hw.nx789j_fan_stats", timeout_s,
+                retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+            )
             raw_diag = stats_out
             rs = _extract_raw_stats_line(stats_out)
             if rs is not None:
@@ -1938,6 +2141,7 @@ def run_com7_series_live(
                 "requested_samples": count,
                 "captured_samples": len(samples),
                 "interval_ms": interval_ms,
+                "com7_transport": _make_com7_transport_summary(retries, retry_delay_ms, rstats),
                 "checks_passed": 0,
                 "checks_failed": 1,
                 "checks": [
@@ -1974,6 +2178,7 @@ def run_com7_series_live(
     verdict["requested_samples"] = count
     verdict["captured_samples"] = len(samples)
     verdict["interval_ms"] = interval_ms
+    verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
     return verdict
 
 
@@ -1986,12 +2191,20 @@ def run_com7_burst_live(
     assume_unplugged: bool = False,
     series_out: str | None = None,
     captured_out: list[dict[str, Any]] | None = None,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_stats: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Read-only single-exec live burst NDJSON capture via `rw-fanctl json-burst` over COM7 (Wave 16)."""
+    """Read-only single-exec live burst NDJSON capture via `rw-fanctl json-burst` over COM7 (Wave 16-21)."""
+    _validate_com7_retry_args(retries, retry_delay_ms)
     cmd = _build_readonly_burst_cmd(count, interval_ms)
+    rstats = retry_stats if retry_stats is not None else {"calls": 0, "retries": 0}
     hot_py = _find_hot_py(hot_py_arg)
     effective_timeout = max(timeout_s, int((count * interval_ms) / 1000.0) + 15)
-    raw_out = _run_readonly_com7_cmd(hot_py, port, cmd, effective_timeout)
+    raw_out = _run_readonly_com7_cmd(
+        hot_py, port, cmd, effective_timeout,
+        retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=rstats,
+    )
 
     samples: list[str] = []
     for line in raw_out.splitlines():
@@ -2017,6 +2230,7 @@ def run_com7_burst_live(
             "requested_samples": count,
             "captured_samples": len(samples),
             "interval_ms": interval_ms,
+            "com7_transport": _make_com7_transport_summary(retries, retry_delay_ms, rstats),
             "checks_passed": 0,
             "checks_failed": 1,
             "checks": [
@@ -2056,6 +2270,7 @@ def run_com7_burst_live(
     verdict["requested_samples"] = count
     verdict["captured_samples"] = len(samples)
     verdict["interval_ms"] = interval_ms
+    verdict["com7_transport"] = _make_com7_transport_summary(retries, retry_delay_ms, rstats)
     return verdict
 
 
@@ -2629,7 +2844,11 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
     diff_summary = verdict.get("diff_summary")
     if isinstance(diff_summary, dict):
         svg_html = f'<div class="chart">{_render_diff_svg(verdict)}</div>\n'
-    elif bool(sample_list) or (not isinstance(serial_summary, dict) and not isinstance(verdict.get("serial_suites"), dict)):
+    elif bool(sample_list) or (
+        not isinstance(serial_summary, dict)
+        and not isinstance(verdict.get("serial_suites"), dict)
+        and verdict.get("schema") != BUNDLE_VERIFY_SCHEMA
+    ):
         svg_html = f'<div class="chart">{_render_svg_waveform(sample_list)}</div>\n'
     else:
         svg_html = ""
@@ -2640,6 +2859,15 @@ def render_report_html(verdict: dict[str, Any], samples: list[dict[str, Any]] | 
         ("Read-Only Guard", "ENFORCED" if verdict.get("readonly") else "UNKNOWN"),
         ("Checks", f"{passed} PASS / {failed} FAIL"),
     ]
+    com7_tr = verdict.get("com7_transport")
+    if isinstance(com7_tr, dict):
+        cards.append((
+            "COM7 Transport",
+            f"calls={com7_tr.get('calls', 0)} retries={com7_tr.get('transient_retries_used', 0)}/{com7_tr.get('retries_configured', 0)}",
+        ))
+    if verdict.get("schema") == BUNDLE_VERIFY_SCHEMA:
+        cards.append(("Manifest Verdict", str(verdict.get("manifest_verdict") or "UNKNOWN")))
+        cards.append(("Require Pass", "YES" if verdict.get("require_pass") else "NO"))
     summary = verdict.get("summary")
     telem = verdict.get("telemetry")
     if isinstance(diff_summary, dict):
@@ -2853,6 +3081,18 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
     ]
     if verdict.get("error"):
         lines.append(f"- **Error**: `{verdict['error']}`")
+    com7_tr = verdict.get("com7_transport")
+    if isinstance(com7_tr, dict):
+        lines.append(
+            f"- **COM7 Transport**: `calls={com7_tr.get('calls', 0)}` "
+            f"`retries={com7_tr.get('transient_retries_used', 0)}/{com7_tr.get('retries_configured', 0)}` "
+            f"`delay_ms={com7_tr.get('retry_delay_ms', 0)}`"
+        )
+    if verdict.get("schema") == BUNDLE_VERIFY_SCHEMA:
+        lines.append(
+            f"- **Bundle Audit**: `manifest_verdict={verdict.get('manifest_verdict')}` "
+            f"`manifest_schema={verdict.get('manifest_schema')}` `require_pass={verdict.get('require_pass', False)}`"
+        )
 
     diff_summary = verdict.get("diff_summary")
     if isinstance(diff_summary, dict):
@@ -2980,6 +3220,270 @@ def render_report_markdown(verdict: dict[str, Any], samples: list[dict[str, Any]
     return "\n".join(lines) + "\n"
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _verdict_safety_invariants_ok(verdict: dict[str, Any]) -> bool:
+    if verdict.get("readonly") is not True:
+        return False
+    telem = verdict.get("telemetry")
+    if isinstance(telem, dict) and telem.get("dark_pause") is True:
+        return False
+    return True
+
+
+def export_verification_bundle(
+    bundle_dir: Path,
+    verdict: dict[str, Any],
+    report_samples: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Export self-contained pure-LF signed archive bundle (`verdict.json`, `report.html`, `report.md`, `bundle_manifest.json`, `SHA256SUMS.txt`)."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    content_map = {
+        "verdict.json": json.dumps(verdict, ensure_ascii=False, indent=2) + "\n",
+        "report.html": render_report_html(verdict, report_samples),
+        "report.md": render_report_markdown(verdict, report_samples),
+    }
+    artifacts: list[dict[str, Any]] = []
+    for name in sorted(content_map):
+        fp = bundle_dir / name
+        fp.write_text(content_map[name], encoding="utf-8", newline="\n")
+        raw = fp.read_bytes()
+        artifacts.append({"path": name, "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+
+    safety_ok = _verdict_safety_invariants_ok(verdict)
+    manifest = {
+        "schema": BUNDLE_MANIFEST_SCHEMA,
+        "readonly": True,
+        "verdict_schema": str(verdict.get("schema", VERIFY_SCHEMA)),
+        "verdict": str(verdict.get("verdict", "FAIL")),
+        "overall_pass": verdict.get("verdict") == "PASS",
+        "safety_invariants_ok": safety_ok,
+        "mode": str(verdict.get("mode") or verdict.get("profile") or "single"),
+        "checks_passed": int(verdict.get("checks_passed", 0) or 0),
+        "checks_failed": int(verdict.get("checks_failed", 0) or 0),
+        "artifacts": artifacts,
+    }
+    man_path = bundle_dir / "bundle_manifest.json"
+    man_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+    sum_lines = []
+    for name in sorted(BUNDLE_SIGNED_FILES):
+        raw = (bundle_dir / name).read_bytes()
+        sum_lines.append(f"{_sha256_bytes(raw)}  {name}")
+    (bundle_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8", newline="\n")
+    return manifest
+
+
+def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[str, Any]:
+    """Strictly read-only 7-check cryptographic, pure-LF, zero-CDN/XSS & contract tamper auditor (`nx789j.fan.bundle_verify.v1`)."""
+    checks: list[dict[str, Any]] = []
+
+    def add_chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    dir_ok = bundle_dir.is_dir() and not bundle_dir.is_symlink()
+
+    # 1. Manifest & required files structure
+    man: dict[str, Any] = {}
+    man_ok = False
+    missing_files: list[str] = []
+    symlink_files: list[str] = []
+    if dir_ok:
+        for fname in sorted(BUNDLE_ALL_FILES):
+            fp = bundle_dir / fname
+            if fp.is_symlink():
+                symlink_files.append(fname)
+            elif not fp.is_file():
+                missing_files.append(fname)
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                loaded = json.loads(mp.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("schema") == BUNDLE_MANIFEST_SCHEMA
+                    and loaded.get("readonly") is True
+                    and isinstance(loaded.get("artifacts"), list)
+                ):
+                    art_paths = [str(a.get("path", "")) for a in loaded["artifacts"] if isinstance(a, dict)]
+                    if sorted(art_paths) == list(BUNDLE_CONTENT_FILES):
+                        man = loaded
+                        man_ok = True
+            except Exception:
+                man_ok = False
+    add_chk(
+        "bundle_manifest_valid",
+        dir_ok and man_ok and not missing_files and not symlink_files,
+        f"dir_ok={dir_ok} manifest_ok={man_ok} missing={missing_files} symlinks={symlink_files}",
+    )
+
+    # 2. Cryptographic SHA256SUMS.txt + manifest artifacts byte/hash verification
+    sum_errs: list[str] = []
+    listed_signed: list[str] = []
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if dir_ok and sums_path.is_file() and not sums_path.is_symlink():
+        try:
+            lines = [ln for ln in sums_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except Exception as exc:
+            lines = []
+            sum_errs.append(f"read_err:{exc}")
+        if not lines:
+            sum_errs.append("empty_sha256sums")
+        for ln in lines:
+            m = SHA256_LINE_RE.match(ln)
+            if not m:
+                sum_errs.append(f"malformed_line:{ln[:48]}")
+                continue
+            exp_hex, fname = m.group(1), m.group(2)
+            listed_signed.append(fname)
+            fp = bundle_dir / fname
+            if not fp.is_file() or fp.is_symlink():
+                sum_errs.append(f"missing:{fname}")
+                continue
+            if _sha256_bytes(fp.read_bytes()) != exp_hex:
+                sum_errs.append(f"sha256_mismatch:{fname}")
+        if sorted(listed_signed) != list(BUNDLE_SIGNED_FILES):
+            sum_errs.append(f"signed_set_mismatch:{sorted(listed_signed)}")
+    else:
+        sum_errs.append("missing_sha256sums")
+
+    if man_ok and dir_ok:
+        for art in man["artifacts"]:
+            fname = str(art.get("path", ""))
+            fp = bundle_dir / fname
+            if not fp.is_file() or fp.is_symlink():
+                sum_errs.append(f"manifest_missing:{fname}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes", -1)) or _sha256_bytes(raw) != str(art.get("sha256", "")):
+                sum_errs.append(f"manifest_mismatch:{fname}")
+    else:
+        sum_errs.append("manifest_unverifiable")
+    add_chk(
+        "bundle_sha256sums_verified",
+        len(sum_errs) == 0,
+        "all 4 signed files & 3 manifest artifacts match SHA-256" if not sum_errs else f"errors={sum_errs[:5]}",
+    )
+
+    # 3. Zero untracked rogue files or subdirectories inside bundle_dir
+    untracked: list[str] = []
+    if dir_ok:
+        for entry in sorted(bundle_dir.rglob("*")):
+            rel = entry.relative_to(bundle_dir).as_posix()
+            if entry.is_dir() or entry.is_symlink() or rel not in BUNDLE_ALL_FILES:
+                untracked.append(rel)
+    add_chk(
+        "bundle_zero_untracked_files",
+        dir_ok and len(untracked) == 0,
+        "exact 5-file bundle set (0 untracked/subdirs)" if (dir_ok and not untracked) else f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (zero CR bytes across every file in bundle_dir)
+    cr_files: list[str] = []
+    checked_lf = 0
+    if dir_ok:
+        for entry in sorted(bundle_dir.rglob("*")):
+            if entry.is_file() and not entry.is_symlink():
+                checked_lf += 1
+                if b"\r" in entry.read_bytes():
+                    cr_files.append(entry.relative_to(bundle_dir).as_posix())
+    add_chk(
+        "bundle_pure_lf",
+        dir_ok and checked_lf >= len(BUNDLE_ALL_FILES) and len(cr_files) == 0,
+        f"checked={checked_lf} cr_files={cr_files[:5]}",
+    )
+
+    # 5. Offline HTML zero-CDN & zero-XSS/script audit
+    html_issues: list[str] = []
+    hp = bundle_dir / "report.html"
+    if dir_ok and hp.is_file() and not hp.is_symlink():
+        htxt = hp.read_text(encoding="utf-8", errors="replace")
+        hlow = htxt.lower()
+        if not htxt.startswith("<!DOCTYPE html>"):
+            html_issues.append("missing_doctype")
+        if "<script" in hlow:
+            html_issues.append("script_tag_detected")
+        if "http://" in hlow or "https://" in hlow:
+            html_issues.append("external_url_detected")
+        if any(tok in hlow for tok in ("javascript:", "onerror=", "onload=")):
+            html_issues.append("inline_js_handler_detected")
+    else:
+        html_issues.append("missing_report_html")
+    add_chk(
+        "bundle_html_zero_cdn_xss",
+        len(html_issues) == 0,
+        "report.html verified offline/zero-CDN/zero-script" if not html_issues else f"issues={html_issues}",
+    )
+
+    # 6. Verdict JSON contract & manifest consistency
+    vobj: dict[str, Any] = {}
+    v_issues: list[str] = []
+    vp = bundle_dir / "verdict.json"
+    if dir_ok and vp.is_file() and not vp.is_symlink():
+        try:
+            loaded_v = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(loaded_v, dict):
+                vobj = loaded_v
+            else:
+                v_issues.append("verdict_not_object")
+        except Exception as exc:
+            v_issues.append(f"verdict_parse_err:{exc}")
+    else:
+        v_issues.append("missing_verdict_json")
+
+    if vobj:
+        if vobj.get("schema") not in VALID_BUNDLE_VERDICT_SCHEMAS:
+            v_issues.append(f"invalid_schema:{vobj.get('schema')}")
+        if vobj.get("readonly") is not True:
+            v_issues.append("verdict_not_readonly")
+        if vobj.get("verdict") not in {"PASS", "FAIL", "REGRESSION"}:
+            v_issues.append(f"invalid_verdict:{vobj.get('verdict')}")
+        if man_ok:
+            if str(vobj.get("schema")) != str(man.get("verdict_schema")):
+                v_issues.append("manifest_schema_drift")
+            if str(vobj.get("verdict")) != str(man.get("verdict")):
+                v_issues.append("manifest_verdict_drift")
+            if int(vobj.get("checks_passed", 0) or 0) != int(man.get("checks_passed", -1)):
+                v_issues.append("manifest_checks_passed_drift")
+            if int(vobj.get("checks_failed", 0) or 0) != int(man.get("checks_failed", -1)):
+                v_issues.append("manifest_checks_failed_drift")
+            if (vobj.get("verdict") == "PASS") != bool(man.get("overall_pass")):
+                v_issues.append("manifest_overall_pass_drift")
+    add_chk(
+        "bundle_verdict_contract_valid",
+        bool(vobj) and man_ok and len(v_issues) == 0,
+        f"schema={vobj.get('schema')} verdict={vobj.get('verdict')} issues={v_issues[:5]}",
+    )
+
+    # 7. Safety invariants & optional --require-pass gate
+    safety_v = _verdict_safety_invariants_ok(vobj) if vobj else False
+    safety_m = bool(man.get("safety_invariants_ok")) if man_ok else False
+    pass_gate = (vobj.get("verdict") == "PASS" and bool(man.get("overall_pass"))) if require_pass else True
+    add_chk(
+        "bundle_safety_invariants_ok",
+        safety_v and safety_m and pass_gate,
+        f"safety_verdict={safety_v} safety_manifest={safety_m} require_pass={require_pass} verdict={vobj.get('verdict')}",
+    )
+
+    passed = sum(1 for c in checks if c["ok"])
+    failed = len(checks) - passed
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if failed == 0 else "FAIL",
+        "readonly": True,
+        "mode": "verify-bundle",
+        "bundle_dir": str(bundle_dir),
+        "require_pass": bool(require_pass),
+        "manifest_verdict": man.get("verdict") if man_ok else None,
+        "manifest_schema": man.get("verdict_schema") if man_ok else None,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks": checks,
+    }
+
+
 def _write_optional_outputs(
     verdict: dict[str, Any],
     report_samples: list[dict[str, Any]],
@@ -2998,7 +3502,7 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-20).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-21).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
@@ -3030,6 +3534,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar=("BASE_JSON", "CUR_JSON"),
         help="Read-only cross-wave diff gate (`nx789j.fan.diff.v1`, exit code 2 on regression).",
     )
+    src.add_argument(
+        "--verify-bundle",
+        metavar="DIR",
+        help="Strictly read-only 7-check cryptographic, pure-LF, zero-CDN/XSS & contract tamper audit (`nx789j.fan.bundle_verify.v1`, exit code 2 on failure).",
+    )
 
     ap.add_argument(
         "--com7-sysctl-only",
@@ -3042,6 +3551,18 @@ def main(argv: list[str] | None = None) -> int:
         help="In --com7 / --com7-sysctl-only, also probe installed CC Fan userland assets via strictly allowlisted read-only `hot.py stat`.",
     )
     ap.add_argument("--port", default="COM7", help="Serial port for --com7-series / --com7-burst / --com7-sysctl-only mode (default: COM7).")
+    ap.add_argument(
+        "--com7-retries",
+        type=int,
+        default=0,
+        help="Bounded transient COM7 serial/transport retries (0..3, default: 0; NEVER retries contract FAIL or allowlist refusals).",
+    )
+    ap.add_argument(
+        "--com7-retry-delay-ms",
+        type=int,
+        default=200,
+        help="Base linear backoff delay in ms between transient COM7 retries (10..5000, default: 200).",
+    )
     ap.add_argument("--diag-file", help="Optional path to captured `rw-fanctl diag` output for dual-source parity check.")
     ap.add_argument("--raw-stats", help="Optional raw `hw.nx789j_fan_stats` line for GPIO g210=0/0 boot verification.")
     ap.add_argument("--raw-stats-file", help="Optional path to raw `hw.nx789j_fan_stats` line.")
@@ -3067,10 +3588,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", help="Optional path to write the strict JSON verdict.")
     ap.add_argument("--report-html", help="Optional path to write standalone offline HTML report with inline dual-axis SVG.")
     ap.add_argument("--report-md", help="Optional path to write GitHub-Flavored Markdown verification report.")
+    ap.add_argument(
+        "--export-bundle",
+        metavar="DIR",
+        help="Export self-contained signed archive bundle (verdict.json + report.html + report.md + bundle_manifest.json + SHA256SUMS.txt).",
+    )
+    ap.add_argument(
+        "--require-pass",
+        action="store_true",
+        help="In --verify-bundle mode, also require the archived verdict to be PASS (else exit code 2).",
+    )
     args = ap.parse_args(argv)
 
     report_samples: list[dict[str, Any]] = []
+    com7_retry_stats: dict[str, int] = {"calls": 0, "retries": 0}
+    used_com7 = False
     try:
+        if args.verify_bundle and args.export_bundle:
+            raise ValueError("--export-bundle cannot be combined with read-only --verify-bundle")
         if args.offline_fixture:
             verdict = run_offline_suite(args.offline_fixture)
             if args.offline_fixture in ("all", "series"):
@@ -3079,7 +3614,10 @@ def main(argv: list[str] | None = None) -> int:
                 report_samples = [json.loads(x) for x in q_lines]
             elif isinstance(verdict.get("telemetry"), dict):
                 report_samples = [verdict["telemetry"]]
+        elif args.verify_bundle:
+            verdict = verify_verification_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
         elif args.com7_series is not None:
+            used_com7 = True
             verdict = run_com7_series_live(
                 count=args.com7_series,
                 port=args.port,
@@ -3090,8 +3628,12 @@ def main(argv: list[str] | None = None) -> int:
                 series_out=args.series_out,
                 captured_out=report_samples,
                 sysctl_only=args.com7_sysctl_only,
+                retries=args.com7_retries,
+                retry_delay_ms=args.com7_retry_delay_ms,
+                retry_stats=com7_retry_stats,
             )
         elif args.com7_burst is not None:
+            used_com7 = True
             verdict = run_com7_burst_live(
                 count=args.com7_burst,
                 port=args.port,
@@ -3101,6 +3643,9 @@ def main(argv: list[str] | None = None) -> int:
                 assume_unplugged=args.assume_unplugged,
                 series_out=args.series_out,
                 captured_out=report_samples,
+                retries=args.com7_retries,
+                retry_delay_ms=args.com7_retry_delay_ms,
+                retry_stats=com7_retry_stats,
             )
         elif args.series:
             lines = parse_series_stream(Path(args.series).read_text(encoding="utf-8"))
@@ -3151,6 +3696,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("--compare inputs must both be JSON objects")
             verdict = compare_reports(base_obj, cur_obj, base_label=bp.name, cur_label=cp.name)
         elif args.com7:
+            used_com7 = True
             verdict = run_com7_live(
                 args.com7,
                 args.hot_py,
@@ -3158,8 +3704,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.timeout,
                 sysctl_only=args.com7_sysctl_only,
                 check_install=args.check_install,
+                retries=args.com7_retries,
+                retry_delay_ms=args.com7_retry_delay_ms,
+                retry_stats=com7_retry_stats,
             )
         elif args.com7_sysctl_only:
+            used_com7 = True
             verdict = run_com7_live(
                 args.port,
                 args.hot_py,
@@ -3167,9 +3717,12 @@ def main(argv: list[str] | None = None) -> int:
                 args.timeout,
                 sysctl_only=True,
                 check_install=args.check_install,
+                retries=args.com7_retries,
+                retry_delay_ms=args.com7_retry_delay_ms,
+                retry_stats=com7_retry_stats,
             )
         else:
-            ap.error("one of --offline-fixture/--stdin/--json-file/--series/--series-stdin/--serial-log/--serial-stdin/--com7/--com7-sysctl-only/--com7-series/--com7-burst/--compare is required")
+            ap.error("one of --offline-fixture/--stdin/--json-file/--series/--series-stdin/--serial-log/--serial-stdin/--com7/--com7-sysctl-only/--com7-series/--com7-burst/--compare/--verify-bundle is required")
     except Exception as exc:
         verdict = {
             "schema": VERIFY_SCHEMA,
@@ -3177,9 +3730,16 @@ def main(argv: list[str] | None = None) -> int:
             "readonly": True,
             "error": str(exc),
         }
+        if used_com7:
+            verdict["com7_transport"] = _make_com7_transport_summary(
+                args.com7_retries, args.com7_retry_delay_ms, com7_retry_stats
+            )
         out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
         sys.stdout.write(out_s)
         return 2
+
+    if args.export_bundle:
+        export_verification_bundle(Path(args.export_bundle), verdict, report_samples)
 
     out_s = _write_optional_outputs(verdict, report_samples, args.json_out, args.report_html, args.report_md)
     sys.stdout.write(out_s)
@@ -3187,6 +3747,8 @@ def main(argv: list[str] | None = None) -> int:
     if v_state == "PASS":
         return 0
     if v_state == "REGRESSION":
+        return 2
+    if verdict.get("schema") == BUNDLE_VERIFY_SCHEMA:
         return 2
     return 1
 

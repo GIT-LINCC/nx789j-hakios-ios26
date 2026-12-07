@@ -2629,6 +2629,252 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
         assert viks["verdict"] == "FAIL" and viks["install_probe"]["kill_switch_active"] is True
         assert {c["name"]: c["ok"] for c in viks["checks"]}.get("install_kill_switch_clear") is False
 
+        # Wave-21: deterministic COM7 transient retry recovery / zero-retry on contract FAIL / OOB rejection
+        import hashlib as _hashlib
+        import shutil as _shutil
+
+        retry_state_file = tdp / "mock_retry_state.json"
+        mock_retry_hot = tdp / "mock_retry_hot.py"
+        mock_retry_hot.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"STF = Path({str(retry_state_file)!r})\n"
+            "st = json.loads(STF.read_text(encoding='utf-8'))\n"
+            "st['calls'] = int(st.get('calls', 0)) + 1\n"
+            "c = st['calls']\n"
+            "STF.write_text(json.dumps(st), encoding='utf-8', newline='\\n')\n"
+            "if c <= int(st.get('fail_first', 0)):\n"
+            "    sys.stderr.buffer.write(st.get('err_msg', 'SerialException: Access is denied\\r\\n').encode('utf-8'))\n"
+            "    raise SystemExit(1)\n"
+            "sys.stdout.buffer.write(b'status=0: ' + st['raw'].encode('utf-8') + b'\\x00\\r\\n')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        # 1) Transient recovery: fail x2 with SerialException -> succeed on 3rd attempt (retries=2, calls=3 -> PASS)
+        retry_state_file.write_text(
+            json.dumps({"calls": 0, "fail_first": 2, "raw": w6_raw}),
+            encoding="utf-8",
+            newline="\n",
+        )
+        retry_html = tdp / "retry_ok.html"
+        retry_md = tdp / "retry_ok.md"
+        r_ret_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--com7-sysctl-only", "--expect-profile", "v58-wave6-live",
+                "--com7-retries", "2", "--com7-retry-delay-ms", "10",
+                "--hot-py", str(mock_retry_hot),
+                "--report-html", str(retry_html),
+                "--report-md", str(retry_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ret_ok.returncode == 0, f"--com7-retries recovery failed:\n{r_ret_ok.stdout}\n{r_ret_ok.stderr}"
+        vrok = json.loads(r_ret_ok.stdout)
+        assert vrok["verdict"] == "PASS" and vrok["com7_transport"] == {
+            "retries_configured": 2, "retry_delay_ms": 10, "transient_retries_used": 2, "calls": 3,
+        }
+        assert "COM7 Transport" in retry_html.read_text(encoding="utf-8")
+        assert "**COM7 Transport**" in retry_md.read_text(encoding="utf-8")
+
+        # 2) Exhausted retries: fail x2 with --com7-retries 1 -> RC=2 FAIL, exact calls=2, retries=1
+        retry_state_file.write_text(
+            json.dumps({"calls": 0, "fail_first": 2, "raw": w6_raw}),
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ret_ex = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--com7-sysctl-only",
+                "--com7-retries", "1", "--com7-retry-delay-ms", "10",
+                "--hot-py", str(mock_retry_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ret_ex.returncode == 2
+        vrex = json.loads(r_ret_ex.stdout)
+        assert vrex["verdict"] == "FAIL" and vrex["readonly"] is True and "error" in vrex
+        assert vrex["com7_transport"] == {
+            "retries_configured": 1, "retry_delay_ms": 10, "transient_retries_used": 1, "calls": 2,
+        }
+
+        # 3) NEVER retry real contract FAIL (dark_pause=1 in valid sysctl output) -> RC=1 FAIL, calls=1, retries=0!
+        bad_contract_raw = w6_raw.replace("dark_pause=0", "dark_pause=1")
+        retry_state_file.write_text(
+            json.dumps({"calls": 0, "fail_first": 0, "raw": bad_contract_raw}),
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_ret_cfail = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--com7-sysctl-only",
+                "--com7-retries", "3", "--com7-retry-delay-ms", "10",
+                "--hot-py", str(mock_retry_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_ret_cfail.returncode == 1
+        vrcf = json.loads(r_ret_cfail.stdout)
+        assert vrcf["verdict"] == "FAIL" and vrcf["com7_transport"]["transient_retries_used"] == 0
+        assert vrcf["com7_transport"]["calls"] == 1
+        assert json.loads(retry_state_file.read_text(encoding="utf-8"))["calls"] == 1
+
+        # 4) NEVER retry legacy rw-fanctl `usage:` fallback -> RC=0 PASS, calls=2, retries=0!
+        r_leg_ret = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--com7", "COM7", "--expect-profile", "v58-wave6-live",
+                "--com7-retries", "3", "--com7-retry-delay-ms", "10",
+                "--hot-py", str(mock_leg_hot),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_leg_ret.returncode == 0
+        vlret = json.loads(r_leg_ret.stdout)
+        assert vlret["capture_source"] == "com7-sysctl-fallback"
+        assert vlret["com7_transport"]["transient_retries_used"] == 0 and vlret["com7_transport"]["calls"] == 2
+
+        # 5) OOB --com7-retries / --com7-retry-delay-ms rejected BEFORE spawning hot.py (RC=2, calls=0)
+        retry_state_file.write_text(
+            json.dumps({"calls": 0, "fail_first": 0, "raw": w6_raw}),
+            encoding="utf-8",
+            newline="\n",
+        )
+        for bad_retry_args in (
+            ["--com7-retries", "-1"],
+            ["--com7-retries", "4"],
+            ["--com7-retries", "1", "--com7-retry-delay-ms", "5"],
+            ["--com7-retries", "1", "--com7-retry-delay-ms", "5001"],
+        ):
+            r_roob = subprocess.run(
+                [
+                    sys.executable, str(VERIFY_LIVE_PY),
+                    "--com7", "COM7", "--com7-sysctl-only", *bad_retry_args,
+                    "--hot-py", str(mock_retry_hot),
+                ],
+                capture_output=True, text=True,
+            )
+            assert r_roob.returncode == 2 and json.loads(r_roob.stdout)["verdict"] == "FAIL"
+        assert json.loads(retry_state_file.read_text(encoding="utf-8"))["calls"] == 0
+
+        # Wave-21: self-contained signed archive bundle (--export-bundle) & 7-check read-only tamper audit (--verify-bundle)
+        def _resign_bundle(bdir: Path) -> None:
+            man_p = bdir / "bundle_manifest.json"
+            man = json.loads(man_p.read_text(encoding="utf-8"))
+            for art in man["artifacts"]:
+                raw_b = (bdir / art["path"]).read_bytes()
+                art["bytes"] = len(raw_b)
+                art["sha256"] = _hashlib.sha256(raw_b).hexdigest()
+            man_p.write_text(json.dumps(man, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+            slines = []
+            for fname in ("bundle_manifest.json", "report.html", "report.md", "verdict.json"):
+                slines.append(f"{_hashlib.sha256((bdir / fname).read_bytes()).hexdigest()}  {fname}")
+            (bdir / "SHA256SUMS.txt").write_text("\n".join(slines) + "\n", encoding="utf-8", newline="\n")
+
+        bdir_ok = tdp / "bundle_pass"
+        r_exp_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--offline-fixture", "all", "--export-bundle", str(bdir_ok)],
+            capture_output=True, text=True,
+        )
+        assert r_exp_ok.returncode == 0, f"--export-bundle failed:\n{r_exp_ok.stdout}\n{r_exp_ok.stderr}"
+        assert sorted(p.name for p in bdir_ok.iterdir()) == [
+            "SHA256SUMS.txt", "bundle_manifest.json", "report.html", "report.md", "verdict.json",
+        ]
+        for bf in bdir_ok.iterdir():
+            assert b"\r" not in bf.read_bytes(), f"CR byte found in exported bundle file {bf.name}"
+
+        bv_html = tdp / "bundle_audit.html"
+        bv_md = tdp / "bundle_audit.md"
+        r_vb_ok = subprocess.run(
+            [
+                sys.executable, str(VERIFY_LIVE_PY),
+                "--verify-bundle", str(bdir_ok), "--require-pass",
+                "--report-html", str(bv_html), "--report-md", str(bv_md),
+            ],
+            capture_output=True, text=True,
+        )
+        assert r_vb_ok.returncode == 0, f"--verify-bundle PASS failed:\n{r_vb_ok.stdout}\n{r_vb_ok.stderr}"
+        vb_ok = json.loads(r_vb_ok.stdout)
+        assert vb_ok["schema"] == "nx789j.fan.bundle_verify.v1" and vb_ok["verdict"] == "PASS" and vb_ok["readonly"] is True
+        assert vb_ok["checks_passed"] == 7 and vb_ok["checks_failed"] == 0
+        bvh_b = bv_html.read_bytes()
+        bvm_b = bv_md.read_bytes()
+        assert b"\r" not in bvh_b and b"\r" not in bvm_b
+        bvh = bvh_b.decode("utf-8")
+        assert "<script" not in bvh.lower() and "http://" not in bvh and "https://" not in bvh
+        assert "**Bundle Audit**" in bvm_b.decode("utf-8")
+
+        # Tamper #1: 1-byte tamper in verdict.json -> RC=2 FAIL (bundle_sha256sums_verified=False)
+        b_t1 = tdp / "bundle_tamper_byte"
+        _shutil.copytree(bdir_ok, b_t1)
+        vp1 = b_t1 / "verdict.json"
+        vp1.write_bytes(vp1.read_bytes() + b" ")
+        r_t1 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_t1)], capture_output=True, text=True)
+        assert r_t1.returncode == 2
+        vt1 = json.loads(r_t1.stdout)
+        assert vt1["schema"] == "nx789j.fan.bundle_verify.v1" and vt1["verdict"] == "FAIL"
+        assert {c["name"]: c["ok"] for c in vt1["checks"]}["bundle_sha256sums_verified"] is False
+
+        # Tamper #2: untracked injected file -> RC=2 FAIL (bundle_zero_untracked_files=False)
+        b_t2 = tdp / "bundle_tamper_untracked"
+        _shutil.copytree(bdir_ok, b_t2)
+        (b_t2 / "injected.txt").write_text("rogue\n", encoding="utf-8", newline="\n")
+        r_t2 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_t2)], capture_output=True, text=True)
+        assert r_t2.returncode == 2
+        assert {c["name"]: c["ok"] for c in json.loads(r_t2.stdout)["checks"]}["bundle_zero_untracked_files"] is False
+
+        # Tamper #3: CRLF injection in report.md (even after re-signing!) -> RC=2 FAIL (bundle_pure_lf=False)
+        b_t3 = tdp / "bundle_tamper_crlf"
+        _shutil.copytree(bdir_ok, b_t3)
+        mp3 = b_t3 / "report.md"
+        mp3.write_bytes(mp3.read_bytes().replace(b"\n", b"\r\n"))
+        _resign_bundle(b_t3)
+        r_t3 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_t3)], capture_output=True, text=True)
+        assert r_t3.returncode == 2
+        c_t3 = {c["name"]: c["ok"] for c in json.loads(r_t3.stdout)["checks"]}
+        assert c_t3["bundle_sha256sums_verified"] is True and c_t3["bundle_pure_lf"] is False
+
+        # Tamper #4: <script> injection in report.html (even after re-signing!) -> RC=2 FAIL (bundle_html_zero_cdn_xss=False)
+        b_t4 = tdp / "bundle_tamper_xss"
+        _shutil.copytree(bdir_ok, b_t4)
+        hp4 = b_t4 / "report.html"
+        hp4.write_text(hp4.read_text(encoding="utf-8") + "<script>alert(1)</script>\n", encoding="utf-8", newline="\n")
+        _resign_bundle(b_t4)
+        r_t4 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_t4)], capture_output=True, text=True)
+        assert r_t4.returncode == 2
+        c_t4 = {c["name"]: c["ok"] for c in json.loads(r_t4.stdout)["checks"]}
+        assert c_t4["bundle_sha256sums_verified"] is True and c_t4["bundle_html_zero_cdn_xss"] is False
+
+        # Tamper #5: valid FAIL verdict bundle passes integrity without --require-pass, fails with --require-pass (RC=2)
+        b_fail = tdp / "bundle_fail_verdict"
+        bad_boot_s = dict(vw6["telemetry"], starts=1)
+        r_exp_fail = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "boot-idle", "--export-bundle", str(b_fail)],
+            input=json.dumps(bad_boot_s) + "\n",
+            capture_output=True, text=True,
+        )
+        assert r_exp_fail.returncode == 1 and json.loads(r_exp_fail.stdout)["verdict"] == "FAIL"
+        r_vb_fail_np = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_fail)], capture_output=True, text=True)
+        assert r_vb_fail_np.returncode == 0 and json.loads(r_vb_fail_np.stdout)["verdict"] == "PASS"
+        r_vb_fail_rp = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(b_fail), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert r_vb_fail_rp.returncode == 2
+        c_t5 = {c["name"]: c["ok"] for c in json.loads(r_vb_fail_rp.stdout)["checks"]}
+        assert c_t5["bundle_safety_invariants_ok"] is False and c_t5["bundle_sha256sums_verified"] is True
+
+        # Missing bundle dir & read-only --verify-bundle + --export-bundle conflict -> RC=2
+        r_vb_miss = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tdp / "nonexistent_dir")], capture_output=True, text=True)
+        assert r_vb_miss.returncode == 2 and json.loads(r_vb_miss.stdout)["verdict"] == "FAIL"
+        r_vb_conf = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(bdir_ok), "--export-bundle", str(tdp / "bad_out")],
+            capture_output=True, text=True,
+        )
+        assert r_vb_conf.returncode == 2 and json.loads(r_vb_conf.stdout)["verdict"] == "FAIL"
+
     # Direct allowlist security test + Wave-19 100% C rw_fan_core.h <-> Python parse_raw_stats_to_telemetry() zero-drift parity
     import importlib.util
     spec = importlib.util.spec_from_file_location("verify_cc_fan_live_mod", str(VERIFY_LIVE_PY))
@@ -2712,9 +2958,13 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str)
     assert "_run_readonly_com7_sysctl(" in v_src and "_sanitize_serial_bytes(" in v_src and '"v58-wave6-live"' in v_src
     assert "parse_raw_stats_to_telemetry(" in v_src and "--com7-sysctl-only" in v_src and "com7-sysctl-fallback" in v_src
     assert "ALLOWED_READONLY_STAT_PATHS" in v_src and "_run_readonly_com7_stat(" in v_src and "probe_install_assets_com7(" in v_src and "--check-install" in v_src
+    assert 'BUNDLE_MANIFEST_SCHEMA = "nx789j.fan.bundle_manifest.v1"' in v_src and 'BUNDLE_VERIFY_SCHEMA = "nx789j.fan.bundle_verify.v1"' in v_src
+    assert "--com7-retries" in v_src and "--com7-retry-delay-ms" in v_src and "_is_transient_com7_error(" in v_src
+    assert "--export-bundle" in v_src and "--verify-bundle" in v_src and "--require-pass" in v_src
+    assert "export_verification_bundle(" in v_src and "verify_verification_bundle(" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
-    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
+    print("[PASS] verify_cc_fan_live.py offline suite (8 profiles + C<->Py parser zero-drift + legacy auto-fallback + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")
 
 
 def run_static_audits() -> None:
