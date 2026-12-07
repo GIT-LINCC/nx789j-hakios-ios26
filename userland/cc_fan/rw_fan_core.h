@@ -773,6 +773,108 @@ rw_fan_format_diag_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
 	    advice);
 }
 
+/*
+ * Wave-24 pure-integer cooling efficiency helpers (zero floating point):
+ *   rw_fan_rpm_per_pct_x10(): rounded tenths of (RPM / duty%) when ready && duty > 0, else -1.
+ *   rw_fan_efficiency_grade(): UNAVAILABLE | FAULT | STALLED | IDLE | ZERO_RPM | DEGRADED | NOMINAL | OPTIMAL.
+ */
+static inline int
+rw_fan_rpm_per_pct_x10(const rw_fan_telemetry_t *t)
+{
+	uint64_t num;
+
+	if (t == NULL || !t->valid || !t->ready || t->duty <= 0) {
+		return -1;
+	}
+	num = (uint64_t)t->rpm * 10ULL + ((uint64_t)t->duty / 2ULL);
+	return (int)(num / (uint64_t)t->duty);
+}
+
+static inline const char *
+rw_fan_efficiency_grade(const rw_fan_telemetry_t *t)
+{
+	int x10;
+
+	if (t == NULL || !t->valid || !t->ready) {
+		return "UNAVAILABLE";
+	}
+	if (t->broken) {
+		return "FAULT";
+	}
+	if (t->stalled) {
+		return "STALLED";
+	}
+	if (t->duty <= 0 || !t->running) {
+		return "IDLE";
+	}
+	if (t->rpm == 0u) {
+		return "ZERO_RPM";
+	}
+	x10 = rw_fan_rpm_per_pct_x10(t);
+	if (t->degraded || (t->duty >= 70 && x10 < 1500)) {
+		return "DEGRADED";
+	}
+	if (x10 >= 1900) {
+		return "OPTIMAL";
+	}
+	return "NOMINAL";
+}
+
+/* Format concise single-line read-only cooling efficiency summary for `rw-fanctl efficiency`. */
+static inline void
+rw_fan_format_efficiency_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
+{
+	char eff_tok[16];
+	char soc_str[24];
+	char batt_str[24];
+	int batt_dc;
+	int x10;
+	const char *grade;
+	const char *status;
+	const char *advice;
+	const char *mode_name;
+
+	if (buf == NULL || cap == 0) {
+		return;
+	}
+	grade = rw_fan_efficiency_grade(t);
+	status = rw_fan_health_label(t);
+	advice = rw_fan_health_advice(t);
+	if (t == NULL || !t->valid) {
+		(void)snprintf(buf, cap,
+		    "grade=%s status=%s mode=off duty=0%% rpm=0 rpm_per_pct=n/a spin_min=0 advice=%s\n",
+		    grade, status, advice);
+		return;
+	}
+	mode_name = rw_fan_mode_cli_name(rw_fan_classify_mode(t));
+	if (mode_name == NULL) {
+		mode_name = "manual";
+	}
+	x10 = rw_fan_rpm_per_pct_x10(t);
+	if (x10 >= 0) {
+		(void)snprintf(eff_tok, sizeof(eff_tok), "%d.%d", x10 / 10, x10 % 10);
+	} else {
+		(void)snprintf(eff_tok, sizeof(eff_tok), "n/a");
+	}
+	batt_dc = t->batt_dc;
+	if (!rw_fan_temp_dc_valid(batt_dc) && t->batt_c > -20 && t->batt_c <= 120) {
+		batt_dc = t->batt_c * 10;
+	}
+	if (rw_fan_temp_dc_valid(t->soc_dc)) {
+		rw_fan_format_temp_dc(t->soc_dc, soc_str, sizeof(soc_str));
+	} else {
+		(void)snprintf(soc_str, sizeof(soc_str), "n/a");
+	}
+	if (rw_fan_temp_dc_valid(batt_dc)) {
+		rw_fan_format_temp_dc(batt_dc, batt_str, sizeof(batt_str));
+	} else {
+		(void)snprintf(batt_str, sizeof(batt_str), "n/a");
+	}
+	(void)snprintf(buf, cap,
+	    "grade=%s status=%s mode=%s duty=%d%% rpm=%u rpm_per_pct=%s spin_min=%u soc=%s batt=%s advice=%s\n",
+	    grade, status, mode_name, t->duty, t->rpm, eff_tok, t->spin_minutes, soc_str, batt_str, advice);
+}
+
 /* Format strict RFC 8259 JSON diagnostic payload for `rw-fanctl json` automated scripts. */
 static inline void
 rw_fan_format_json_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
@@ -780,7 +882,9 @@ rw_fan_format_json_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
 	char soc_tok[16];
 	char batt_tok[16];
 	char bsoc_tok[16];
+	char eff_tok[16];
 	int batt_dc;
+	int eff_x10;
 	const char *status;
 	const char *advice;
 	const char *mode_name;
@@ -819,6 +923,12 @@ rw_fan_format_json_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
 	} else {
 		(void)snprintf(bsoc_tok, sizeof(bsoc_tok), "null");
 	}
+	eff_x10 = rw_fan_rpm_per_pct_x10(t);
+	if (eff_x10 >= 0) {
+		(void)snprintf(eff_tok, sizeof(eff_tok), "%d.%d", eff_x10 / 10, eff_x10 % 10);
+	} else {
+		(void)snprintf(eff_tok, sizeof(eff_tok), "null");
+	}
 	(void)snprintf(buf, cap,
 	    "{"
 	    "\"schema\":\"nx789j.fan.v1\","
@@ -850,7 +960,8 @@ rw_fan_format_json_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
 	    "\"stall_kicks\":%u,"
 	    "\"stall_recov\":%u,"
 	    "\"thrash_suppressed\":%u,"
-	    "\"spmi_errors\":%u"
+	    "\"spmi_errors\":%u,"
+	    "\"rpm_per_pct\":%s"
 	    "}\n",
 	    status, advice, mode_name,
 	    t->ready ? "true" : "false",
@@ -865,7 +976,8 @@ rw_fan_format_json_report(const rw_fan_telemetry_t *t, char *buf, size_t cap)
 	    t->duty, t->want_duty, t->target_duty, t->auto_mode, t->auto_duty,
 	    t->rpm, soc_tok, batt_tok, bsoc_tok,
 	    t->starts, t->stops, t->spin_minutes,
-	    t->stall_kicks, t->stall_recov, t->thrash_suppressed, t->spmi_errors);
+	    t->stall_kicks, t->stall_recov, t->thrash_suppressed, t->spmi_errors,
+	    eff_tok);
 }
 
 #ifdef __cplusplus

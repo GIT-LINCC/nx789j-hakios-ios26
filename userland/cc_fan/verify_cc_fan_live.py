@@ -181,6 +181,10 @@ READONLY_DIAG_CMD = (
     "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl diag; "
     "else /var/jb/usr/libexec/rw-fanctl diag; fi"
 )
+READONLY_EFFICIENCY_CMD = (
+    "if [ -x /redwood/bin/rw-fanctl ]; then /redwood/bin/rw-fanctl efficiency; "
+    "else /var/jb/usr/libexec/rw-fanctl efficiency; fi"
+)
 READONLY_STATS_CMD = (
     "if [ -x /usr/sbin/sysctl ]; then /usr/sbin/sysctl -n hw.nx789j_fan_stats; "
     "else sysctl -n hw.nx789j_fan_stats; fi"
@@ -189,6 +193,7 @@ LEGACY_READONLY_STATS_CMD = "sysctl -n hw.nx789j_fan_stats"
 ALLOWED_READONLY_COM7_CMDS = frozenset({
     READONLY_JSON_CMD,
     READONLY_DIAG_CMD,
+    READONLY_EFFICIENCY_CMD,
     READONLY_STATS_CMD,
     LEGACY_READONLY_STATS_CMD,
 })
@@ -450,6 +455,7 @@ def parse_raw_stats_to_telemetry(raw_stats: str) -> dict[str, Any]:
     soc_out = soc_dc if (-200 < soc_dc <= 1300) else None
     batt_out = eff_batt_dc if (-200 < eff_batt_dc <= 1300) else None
     bsoc_out = batt_soc if (0 <= batt_soc <= 100) else None
+    rpm_per_pct_out = (((rpm * 10) + (duty // 2)) // duty) / 10.0 if (ready and duty > 0) else None
 
     obj: dict[str, Any] = {
         "schema": TELEM_SCHEMA,
@@ -482,6 +488,7 @@ def parse_raw_stats_to_telemetry(raw_stats: str) -> dict[str, Any]:
         "stall_recov": stall_recov,
         "thrash_suppressed": thrash_suppressed,
         "spmi_errors": spmi_errors,
+        "rpm_per_pct": rpm_per_pct_out,
     }
     obj["advice"] = expected_advice(obj)
     return obj
@@ -707,6 +714,16 @@ def verify_telemetry(
     add_check("v54_dark_pause_removed", data["dark_pause"] is False, f"dark_pause={data['dark_pause']}")
     add_check("wear_starts_ge_stops", data["starts"] >= data["stops"],
               f"starts={data['starts']} stops={data['stops']}")
+
+    # Wave-24 optional zero-breaking rpm_per_pct parity check (legacy 30-field payloads without rpm_per_pct remain 100% PASS)
+    if "rpm_per_pct" in data:
+        rpp = data["rpm_per_pct"]
+        exp_rpp = (((data["rpm"] * 10) + (data["duty"] // 2)) // data["duty"]) / 10.0 if (data["ready"] and data["duty"] > 0) else None
+        if exp_rpp is None:
+            rpp_ok = rpp is None
+        else:
+            rpp_ok = isinstance(rpp, (int, float)) and (not isinstance(rpp, bool)) and abs(float(rpp) - exp_rpp) <= 0.11
+        add_check("rpm_per_pct_parity", rpp_ok, f"got={rpp!r} expected={exp_rpp!r}")
 
     # Fault fail-closed invariant
     if data["broken"]:
@@ -1124,6 +1141,12 @@ def _make_series_fixtures() -> tuple[dict[str, tuple[list[str], bool]], list[tup
     def mk(**kw: Any) -> str:
         d = dict(base_obj)
         d.update(kw)
+        if "rpm_per_pct" not in kw:
+            d["rpm_per_pct"] = (
+                (((d["rpm"] * 10) + (d["duty"] // 2)) // d["duty"]) / 10.0
+                if (d.get("ready") and d.get("duty", 0) > 0)
+                else None
+            )
         return json.dumps(d, separators=(",", ":"))
 
     # Positive 1: Quiet Auto (+5%/-4%) cold start -> climb -> gentle cooldown -> stop
@@ -1581,6 +1604,11 @@ def _make_fixture(profile: str) -> tuple[str, str, str | None]:
         f"kicks={base['stall_kicks']} recov={base['stall_recov']} "
         f"thrash={base['thrash_suppressed']} spmi_err={base['spmi_errors']}\n"
         f"advice={base['advice']}\n"
+    )
+    base["rpm_per_pct"] = (
+        (((base["rpm"] * 10) + (base["duty"] // 2)) // base["duty"]) / 10.0
+        if (base["ready"] and base["duty"] > 0)
+        else None
     )
     return json.dumps(base, separators=(",", ":")), diag, raw_stats
 

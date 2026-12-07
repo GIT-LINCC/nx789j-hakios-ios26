@@ -18,6 +18,7 @@
  *   rw-fanctl stats
  *   rw-fanctl health
  *   rw-fanctl diag
+ *   rw-fanctl efficiency
  *   rw-fanctl json
  *   rw-fanctl json-burst <2..30> [20..5000]
  */
@@ -139,6 +140,30 @@ main(int argc, char **argv)
 		return strcmp(rw_fan_health_label(&t), "OK") == 0 ? 0 : 1;
 	}
 
+	if (argc == 2 && strcmp(argv[1], "efficiency") == 0) {
+		char buf[640];
+		char report[256];
+		size_t len = sizeof(buf) - 1;
+		rw_fan_telemetry_t t;
+		const char *grade;
+		if (sysctlbyname("hw.nx789j_fan_stats", buf, &len, NULL, 0) != 0) {
+			rw_fan_format_efficiency_report(NULL, report, sizeof(report));
+			fputs(report, stdout);
+			return 1;
+		}
+		buf[len < sizeof(buf) ? len : sizeof(buf) - 1] = '\0';
+		if (!rw_fan_parse_stats(buf, &t)) {
+			rw_fan_format_efficiency_report(NULL, report, sizeof(report));
+			fputs(report, stdout);
+			return 1;
+		}
+		rw_fan_format_efficiency_report(&t, report, sizeof(report));
+		fputs(report, stdout);
+		grade = rw_fan_efficiency_grade(&t);
+		return (strcmp(grade, "IDLE") == 0 || strcmp(grade, "NOMINAL") == 0 ||
+		    strcmp(grade, "OPTIMAL") == 0) ? 0 : 1;
+	}
+
 	if (argc == 2 && strcmp(argv[1], "json") == 0) {
 		char buf[640];
 		char report[1024];
@@ -206,7 +231,7 @@ main(int argc, char **argv)
 	}
 
 	if (!rw_fanctl_parse_args(argc, (const char *const *)argv, &auto_val, &duty_val, &duty_first)) {
-		fprintf(stderr, "usage: rw-fanctl {off|auto|quiet|perf|low|mid|max|duty <0..100>|stats|health|diag|json|json-burst <2..30> [20..5000]}\n");
+		fprintf(stderr, "usage: rw-fanctl {off|auto|quiet|perf|low|mid|max|duty <0..100>|stats|health|diag|efficiency|json|json-burst <2..30> [20..5000]}\n");
 		return 2;
 	}
 

@@ -1957,6 +1957,80 @@ static void test_wave22_24h_long_soak_stress(void) {
     assert(actual_spin_min >= expected_spin_min - 1u && actual_spin_min <= expected_spin_min + 1u);
 }
 
+static void test_wave24_efficiency_and_rpm_per_pct(void) {
+    rw_fan_telemetry_t t;
+    char tiny1[1] = {'X'};
+    char sm16[16];
+    char eff_buf[256];
+    char jbuf[1024];
+
+    /* NULL / invalid / unavailable boundaries */
+    assert(rw_fan_rpm_per_pct_x10(NULL) == -1);
+    assert(strcmp(rw_fan_efficiency_grade(NULL), "UNAVAILABLE") == 0);
+    rw_fan_format_efficiency_report(NULL, tiny1, sizeof(tiny1));
+    assert(tiny1[0] == '\0');
+    rw_fan_format_efficiency_report(NULL, eff_buf, sizeof(eff_buf));
+    assert(strstr(eff_buf, "grade=UNAVAILABLE") != NULL && strstr(eff_buf, "rpm_per_pct=n/a") != NULL);
+
+    /* IDLE (duty=0, ready=1) -> rpm_per_pct_x10=-1, JSON null */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=0 target=0 auto=0 auto_duty=0 running=0 dark_pause=0 "
+        "rpm=0 starts=0 stops=0 batt_dc=430 soc_dc=580 err=0 batt_soc=36", &t));
+    assert(rw_fan_rpm_per_pct_x10(&t) == -1);
+    assert(strcmp(rw_fan_efficiency_grade(&t), "IDLE") == 0);
+    rw_fan_format_efficiency_report(&t, eff_buf, sizeof(eff_buf));
+    assert(strstr(eff_buf, "grade=IDLE") != NULL && strstr(eff_buf, "rpm_per_pct=n/a") != NULL);
+    rw_fan_format_json_report(&t, jbuf, sizeof(jbuf));
+    assert(strstr(jbuf, "\"rpm_per_pct\":null}") != NULL);
+
+    /* OPTIMAL (duty=65, rpm=14200 -> 218.5 RPM/%) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=65 target=0 auto=2 auto_duty=65 running=1 dark_pause=0 "
+        "rpm=14200 starts=3 stops=2 batt_dc=402 soc_dc=730 err=0 spin_min=35", &t));
+    assert(rw_fan_rpm_per_pct_x10(&t) == 2185);
+    assert(strcmp(rw_fan_efficiency_grade(&t), "OPTIMAL") == 0);
+    rw_fan_format_efficiency_report(&t, sm16, sizeof(sm16));
+    assert(strlen(sm16) < sizeof(sm16));
+    rw_fan_format_efficiency_report(&t, eff_buf, sizeof(eff_buf));
+    assert(strstr(eff_buf, "grade=OPTIMAL") != NULL && strstr(eff_buf, "rpm_per_pct=218.5") != NULL);
+    rw_fan_format_json_report(&t, jbuf, sizeof(jbuf));
+    assert(strstr(jbuf, "\"rpm_per_pct\":218.5}") != NULL);
+
+    /* Rounding & extreme sane boundary checks (duty=1, rpm=60000 -> 600000; duty=4, rpm=1 -> 3) */
+    t.duty = 1; t.rpm = 60000u;
+    assert(rw_fan_rpm_per_pct_x10(&t) == 600000);
+    t.duty = 4; t.rpm = 1u;
+    assert(rw_fan_rpm_per_pct_x10(&t) == 3);
+    t.duty = 2; t.rpm = 1u;
+    assert(rw_fan_rpm_per_pct_x10(&t) == 5);
+
+    /* NOMINAL (duty=50, rpm=8500 -> 170.0 RPM/%) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=50 target=50 auto=0 running=1 dark_pause=0 rpm=8500 err=0", &t));
+    assert(rw_fan_rpm_per_pct_x10(&t) == 1700);
+    assert(strcmp(rw_fan_efficiency_grade(&t), "NOMINAL") == 0);
+
+    /* DEGRADED (duty=75, rpm=5800 -> 77.3 RPM/%, degraded=1) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=75 target=75 auto=0 running=1 dark_pause=0 rpm=5800 degraded=1 err=0", &t));
+    assert(rw_fan_rpm_per_pct_x10(&t) == 773);
+    assert(strcmp(rw_fan_efficiency_grade(&t), "DEGRADED") == 0);
+
+    /* ZERO_RPM (duty=60, running=1, rpm=0) */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=60 target=60 auto=0 running=1 dark_pause=0 rpm=0 err=0", &t));
+    assert(rw_fan_rpm_per_pct_x10(&t) == 0);
+    assert(strcmp(rw_fan_efficiency_grade(&t), "ZERO_RPM") == 0);
+
+    /* STALLED & FAULT precedence */
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=0 duty=0 target=75 auto=0 running=0 dark_pause=0 rpm=0 stall=1 kicks=2 err=0", &t));
+    assert(strcmp(rw_fan_efficiency_grade(&t), "STALLED") == 0);
+    assert(rw_fan_parse_stats(
+        "ready=1 broken=1 duty=0 target=0 auto=0 running=0 dark_pause=0 rpm=0 err=4", &t));
+    assert(strcmp(rw_fan_efficiency_grade(&t), "FAULT") == 0);
+}
+
 int main(void) {
     test_v54_kernel_policy();
     test_wave6_ema_and_adaptive_curve();
@@ -1970,6 +2044,7 @@ int main(void) {
     test_wave17_six_state_coupled_fuzz();
     test_wave20_cc_ui_state_machine_fuzz();
     test_wave22_24h_long_soak_stress();
+    test_wave24_efficiency_and_rpm_per_pct();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -2021,9 +2096,9 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str, str]:
         j_lb, j_null, j_off = json_samples
         assert j_lb["schema"] == "nx789j.fan.v1" and j_lb["valid"] is True
         assert j_lb["status"] == "OK" and j_lb["low_batt_cap"] is True and j_lb["batt_soc"] == 14
-        assert j_lb["duty"] == 65 and j_lb["rpm"] == 14200 and j_lb["spin_min"] == 35
+        assert j_lb["duty"] == 65 and j_lb["rpm"] == 14200 and j_lb["spin_min"] == 35 and j_lb["rpm_per_pct"] == 218.5
         assert j_null["schema"] == "nx789j.fan.v1" and j_null["valid"] is False and j_null["status"] == "UNAVAILABLE"
-        assert j_off["valid"] is True and j_off["soc_dc"] is None and j_off["batt_dc"] is None and j_off["batt_soc"] is None
+        assert j_off["valid"] is True and j_off["soc_dc"] is None and j_off["batt_dc"] is None and j_off["batt_soc"] is None and j_off["rpm_per_pct"] is None
         e2e_blocks: list[tuple[str, str]] = []
         cur_prof: str | None = None
         cur_lines: list[str] = []
@@ -3353,6 +3428,38 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         r_t1 = subprocess.run([sys.executable, str(VERIFY_LIVE_PY), "--trend", str(tw6_f)], capture_output=True, text=True)
         assert r_t1.returncode == 2 and json.loads(r_t1.stdout)["verdict"] == "FAIL"
 
+        # Wave-24: zero-breaking backward compatibility (30-field legacy JSON without rpm_per_pct PASSES) + rpm_per_pct tamper rejection
+        legacy_30 = dict(overheat_lb)
+        legacy_30.pop("rpm_per_pct", None)
+        r_leg30 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "auto-running"],
+            input=json.dumps(legacy_30) + "\n", capture_output=True, text=True,
+        )
+        assert r_leg30.returncode == 0 and json.loads(r_leg30.stdout)["verdict"] == "PASS"
+
+        valid_31 = dict(legacy_30, rpm_per_pct=220.0)
+        r_v31 = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--stdin", "--expect-profile", "auto-running"],
+            input=json.dumps(valid_31) + "\n", capture_output=True, text=True,
+        )
+        v31_obj = json.loads(r_v31.stdout)
+        assert r_v31.returncode == 0 and {c["name"]: c["ok"] for c in v31_obj["checks"]}.get("rpm_per_pct_parity") is True
+
+        for bad_rpp_payload in (
+            dict(legacy_30, rpm_per_pct=999.9),
+            dict(legacy_30, rpm_per_pct=True),
+            dict(legacy_30, rpm_per_pct="220.0"),
+            dict(vw7["telemetry"], rpm_per_pct=200.0),  # duty=0 MUST have rpm_per_pct=null
+        ):
+            r_brpp = subprocess.run(
+                [sys.executable, str(VERIFY_LIVE_PY), "--stdin"],
+                input=json.dumps(bad_rpp_payload) + "\n", capture_output=True, text=True,
+            )
+            assert r_brpp.returncode == 1
+            brpp_obj = json.loads(r_brpp.stdout)
+            assert brpp_obj["verdict"] == "FAIL"
+            assert {c["name"]: c["ok"] for c in brpp_obj["checks"]}.get("rpm_per_pct_parity") is False
+
         # Wave-22: C-generated 24-hour (172,800-tick) diurnal long-soak milestone NDJSON -> verify_series + signed bundle round-trip
         b_soak = tdp / "bundle_soak24h"
         r_soak = subprocess.run(
@@ -3392,6 +3499,7 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
     assert py_bc["valid"] is True and py_bc["batt_dc"] == 380 and py_bc["mode"] == "low"
     py_bad = vmod.parse_raw_stats_to_telemetry("garbage no kv pairs")
     assert py_bad["valid"] is False and py_bad["status"] == "UNAVAILABLE" and py_bad["advice"] == "driver_not_ready"
+    assert vmod._is_allowed_readonly_com7_cmd(vmod.READONLY_EFFICIENCY_CMD) is True
     assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(2, 20)) is True
     assert vmod._is_allowed_readonly_com7_cmd(vmod._build_readonly_burst_cmd(30, 5000)) is True
     for bad_sysctl in (
@@ -3571,9 +3679,13 @@ def run_static_audits() -> None:
     ctl_src = FANCTL_C.read_text(encoding="utf-8")
     assert '"health"' in ctl_src and "rw_fan_health_label(" in ctl_src, "rw-fanctl health subcommand missing"
     assert '"diag"' in ctl_src and "rw_fan_format_diag_report(" in ctl_src, "rw-fanctl diag subcommand missing"
+    assert '"efficiency"' in ctl_src and "rw_fan_format_efficiency_report(" in ctl_src, "rw-fanctl efficiency subcommand missing"
     assert '"json"' in ctl_src and "rw_fan_format_json_report(" in ctl_src, "rw-fanctl json subcommand missing"
     assert '"json-burst"' in ctl_src and "rw_fanctl_parse_burst_args(" in ctl_src, "rw-fanctl json-burst subcommand missing"
     assert "CLOCK_MONOTONIC" in ctl_src and "nanosleep(" in ctl_src, "rw-fanctl json-burst monotonic cadence missing"
+    assert ctl_src.index('"efficiency"') < ctl_src.index("setuid(0)"), (
+        "rw-fanctl efficiency MUST execute strictly read-only before setuid(0)"
+    )
     assert ctl_src.index('"json-burst"') < ctl_src.index("setuid(0)"), (
         "rw-fanctl json-burst MUST execute strictly read-only before setuid(0)"
     )
