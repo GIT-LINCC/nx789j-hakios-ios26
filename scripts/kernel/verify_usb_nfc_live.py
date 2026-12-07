@@ -2055,9 +2055,14 @@ TREND_CSV_COLUMNS = (
 )
 
 
+def _canonical_wave_key(label: str) -> str:
+    """Normalize wave label for separator-invariant ordering & dual-source dedup (v58_wave8 == v58-wave8)."""
+    return re.sub(r"[^a-z0-9]+", "-", label.strip().lower()).strip("-")
+
+
 def _natural_wave_sort_key(name: str) -> tuple[tuple[int, Any], ...]:
-    """Natural alphanumeric key so v58_wave6 < v58_wave7 < v58_wave8 < v58_wave10."""
-    parts = re.split(r"(\d+)", name)
+    """Natural alphanumeric key (separator-normalized so v58_wave6 < v58_wave7 < v58-wave8 < v58_wave10)."""
+    parts = re.split(r"(\d+)", _canonical_wave_key(name))
     key: list[tuple[int, Any]] = []
     for part in parts:
         if not part:
@@ -2065,27 +2070,62 @@ def _natural_wave_sort_key(name: str) -> tuple[tuple[int, Any], ...]:
         if part.isdigit():
             key.append((0, int(part)))
         else:
-            key.append((1, part.lower()))
+            key.append((1, part))
     return tuple(key)
 
 
+_BUNDLE_INTEGRITY_CHECKS = {
+    "bundle_dir_and_manifest_valid",
+    "sha256sums_and_manifest_verified",
+    "no_untracked_files_in_bundle",
+    "pure_lf_all_text_artifacts",
+    "html_zero_external_urls_and_scripts",
+    "json_contracts_parseable_and_readonly",
+}
+
+
 def load_trend_dir(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
-    """Auto-discover >=2 read-only verdict JSONs in natural wave order (flat *.json or <wave>/usbnfc_verdict.json)."""
+    """Auto-discover >=2 read-only verdict JSONs in natural wave order with signed-bundle dedup.
+
+    Supports both flat `<wave>.json` files and `<wave>/usbnfc_verdict.json` bundle directories.
+    When both a flat JSON and an intact signed bundle exist for the same canonical wave key,
+    prefers the verified signed bundle and drops the duplicate flat file. Signed bundles that
+    fail cryptographic/structural integrity (checks 1..6) are rejected fail-closed.
+    """
     if not trend_dir.is_dir():
         raise ValueError(f"--trend-dir not found or not a directory: {trend_dir}")
-    candidates: list[tuple[str, Path]] = []
+
+    # canonical_key -> (priority, label, obj); priority 2 = intact signed bundle, 1 = unsigned/flat json
+    selected: dict[str, tuple[int, str, dict[str, Any]]] = {}
+
     for entry in sorted(trend_dir.iterdir(), key=lambda p: _natural_wave_sort_key(p.name)):
+        label = ""
+        fp: Path | None = None
+        priority = 1
         if entry.is_file() and entry.suffix.lower() == ".json":
             if entry.name.lower() == "bundle_manifest.json":
                 continue
-            candidates.append((entry.stem, entry))
+            label = entry.stem
+            fp = entry
+            priority = 1
         elif entry.is_dir():
             vp = entry / "usbnfc_verdict.json"
-            if vp.is_file():
-                candidates.append((entry.name, vp))
+            if not vp.is_file():
+                continue
+            label = entry.name
+            fp = vp
+            has_sig = (entry / "bundle_manifest.json").is_file() or (entry / "SHA256SUMS.txt").is_file()
+            if has_sig:
+                vres = verify_usbnfc_bundle(entry, require_pass=False)
+                failed = set(vres.get("failed_codes") or [])
+                if failed & _BUNDLE_INTEGRITY_CHECKS:
+                    continue
+                priority = 2
+            else:
+                priority = 1
+        else:
+            continue
 
-    snaps: list[tuple[str, dict[str, Any]]] = []
-    for label, fp in candidates:
         try:
             obj = json.loads(fp.read_text(encoding="utf-8"))
         except Exception:
@@ -2096,8 +2136,16 @@ def load_trend_dir(trend_dir: Path) -> list[tuple[str, dict[str, Any]]]:
             continue
         if str(obj.get("schema") or "") not in TREND_VALID_INPUT_SCHEMAS:
             continue
-        snaps.append((label, obj))
 
+        ckey = _canonical_wave_key(label) or label
+        prev = selected.get(ckey)
+        if prev is None or priority > prev[0]:
+            selected[ckey] = (priority, label, obj)
+
+    snaps = [
+        (lbl, obj)
+        for _, lbl, obj in sorted(selected.values(), key=lambda item: _natural_wave_sort_key(item[1]))
+    ]
     if len(snaps) < 2:
         raise ValueError(
             f"--trend-dir {trend_dir} yielded {len(snaps)} valid read-only verdict(s); require >= 2"
@@ -2674,6 +2722,40 @@ def run_trend_offline_fixture_suite() -> dict[str, Any]:
             "verdict": tr_dir["verdict"] if matched_dir else "FAIL",
             "failed_codes": [] if matched_dir else ["TREND_DIR_OR_CSV_MISMATCH"],
             "matched": matched_dir,
+        })
+
+    # Dual-source same-wave dedup (prefer intact signed bundle over flat JSON) & reject tampered signed bundle
+    with tempfile.TemporaryDirectory(prefix="usbnfc_trend_dedup_ci_") as td:
+        ddir = Path(td)
+        (ddir / "v58_wave6.json").write_bytes((json.dumps(w6) + "\n").encode("utf-8"))
+        (ddir / "v58_wave7.json").write_bytes((json.dumps(w7) + "\n").encode("utf-8"))
+        # Stale flat copy for wave 8 (w7 payload) vs authentic signed bundle for wave 8 (w8 OTG-ready payload)
+        (ddir / "v58_wave8.json").write_bytes((json.dumps(w7) + "\n").encode("utf-8"))
+        export_usbnfc_bundle(w8, ddir / "v58-wave8", wave_name="v58-wave8")
+        # Tampered signed bundle for wave 9 -> MUST be fail-closed rejected!
+        export_usbnfc_bundle(w8, ddir / "v58-wave9", wave_name="v58-wave9")
+        (ddir / "v58-wave9" / "usbnfc_verdict.json").write_bytes(
+            (ddir / "v58-wave9" / "usbnfc_verdict.json").read_bytes() + b"\n"
+        )
+        dedup_loaded = load_trend_dir(ddir)
+        tr_dedup = compute_usbnfc_trend(dedup_loaded)
+        dedup_ok = (
+            [lbl for lbl, _ in dedup_loaded] == ["v58_wave6", "v58_wave7", "v58-wave8"]
+            and tr_dedup["waves_total"] == 3
+            and tr_dedup["status"] == "IMPROVED"
+            and tr_dedup["verdict"] == "PASS"
+            and tr_dedup["rows"][-1]["xhci_otg_preflight"] == "ready"
+        )
+        total_assertions += len(tr_dedup["checks"]) + 5
+        if not dedup_ok:
+            all_ok = False
+        results.append({
+            "fixture": "trend-dir-dedup-prefer-signed",
+            "expected_status": "IMPROVED",
+            "status": tr_dedup["status"],
+            "verdict": tr_dedup["verdict"] if dedup_ok else "FAIL",
+            "failed_codes": [] if dedup_ok else ["TREND_DIR_DEDUP_MISMATCH"],
+            "matched": dedup_ok,
         })
 
     passed = sum(1 for r in results if r["matched"])

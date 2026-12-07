@@ -2551,8 +2551,13 @@ test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress(void)
 	    sh.drp_transitions, sh.pd_swaps, sh.ro_xhci_snaps + sh.ro_pd_snaps);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
+		test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress();
+		printf("ALL_USB_DRD_XHCI_TSAN_TESTS_PASSED\n");
+		return 0;
+	}
 	test_xhci_full_stack();
 	test_hid_and_uac2_parsers();
 	test_drd_glink_and_rollback();
@@ -3051,7 +3056,7 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     )
     j_tfix = json.loads(r_tfix.stdout)
     assert j_tfix["schema"] == "nx789j.usbnfc.trend.v1" and j_tfix["readonly"] is True
-    assert j_tfix["verdict"] == "PASS" and j_tfix["fixtures_passed"] == j_tfix["fixtures_total"] == 7
+    assert j_tfix["verdict"] == "PASS" and j_tfix["fixtures_passed"] == j_tfix["fixtures_total"] == 8
 
     # CLI --trend across 3 waves (v58-w6 -> v58-w7 -> v58-w8) + zero-CDN HTML/MD + pure-LF CSV + 7/7 signed bundle (5 artifacts incl. usbnfc_trend.csv)
     tw6 = tmpdir / "v58_wave6.json"
@@ -3143,6 +3148,36 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     j_tdir_reg = json.loads(r_tdir_reg.stdout)
     assert j_tdir_reg["status"] == "REGRESSED" and "PD_POWER_TIER_REGRESSION" in j_tdir_reg["failed_codes"]
 
+    # 8f. Wave-16: --trend-dir dual-source dedup (prefer signed bundle over flat JSON) & reject tampered signed bundle
+    tdir_dedup = tmpdir / "trend_dir_dedup"
+    tdir_dedup.mkdir()
+    _shutil.copyfile(tw6, tdir_dedup / "v58_wave6.json")
+    _shutil.copyfile(tw7, tdir_dedup / "v58_wave7.json")
+    # Stale flat copy for wave 8 (w7 payload) alongside intact signed bundle v58-wave8 (w8 OTG-ready payload)
+    _shutil.copyfile(tw7, tdir_dedup / "v58_wave8.json")
+    subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "live-nx789j-v58w8-otg-ready",
+         "--wave-name", "v58-wave8", "--export-bundle", str(tdir_dedup / "v58-wave8")],
+        capture_output=True, text=True, check=True,
+    )
+    # Tampered signed bundle v58-wave9 -> MUST be fail-closed rejected
+    subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "live-nx789j-v58w8-otg-ready",
+         "--wave-name", "v58-wave9", "--export-bundle", str(tdir_dedup / "v58-wave9")],
+        capture_output=True, text=True, check=True,
+    )
+    (tdir_dedup / "v58-wave9" / "usbnfc_verdict.json").write_bytes(
+        (tdir_dedup / "v58-wave9" / "usbnfc_verdict.json").read_bytes() + b"\n"
+    )
+    r_tded = subprocess.run(
+        [sys.executable, str(verify_py), "--trend-dir", str(tdir_dedup)],
+        capture_output=True, text=True, check=True,
+    )
+    j_tded = json.loads(r_tded.stdout)
+    assert j_tded["verdict"] == "PASS" and j_tded["status"] == "IMPROVED" and j_tded["waves_total"] == 3
+    assert [r["wave"] for r in j_tded["rows"]] == ["v58_wave6", "v58_wave7", "v58-wave8"]
+    assert j_tded["rows"][-1]["xhci_otg_preflight"] == "ready"
+
     # Regressed --trend (w8 -> w7 power drop) MUST exit rc=2
     r_tr_reg = subprocess.run(
         [sys.executable, str(verify_py), "--trend", str(tw7), str(tw8), str(tw7)],
@@ -3153,40 +3188,110 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
     assert j_tr_reg["status"] == "REGRESSED" and "PD_POWER_TIER_REGRESSION" in j_tr_reg["failed_codes"]
 
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-15 E2E: 19/19 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-16 E2E: 19/19 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
         f"6/6 diff ({j_dfix['assertions_total']}) + 14/14 bundle ({j_bfix['assertions_total']}) + "
-        f"7/7 trend ({j_tfix['assertions_total']}) + --trend-dir/--csv-out/usbnfc_trend.csv 7/7 bundle PASS"
+        f"8/8 trend ({j_tfix['assertions_total']}) + --trend-dir dual-source dedup & 7/7 bundle PASS"
     )
+
+
+def _find_compiler(names: tuple[str, ...]) -> str | None:
+    for cand in names:
+        if cand.startswith("/"):
+            if Path(cand).is_file():
+                return cand
+            continue
+        r = subprocess.run(["which", cand], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
+def _run_c_binary(exe: Path, args: list[str], env: dict[str, str], *, allow_setarch_fallback: bool = False) -> tuple[str, str]:
+    cmd = [str(exe), *args]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=120)
+    mode = "direct"
+    if (
+        allow_setarch_fallback
+        and res.returncode != 0
+        and "unexpected memory mapping" in (res.stderr or "")
+    ):
+        import platform as _plat, shutil as _shutil
+        sa = _shutil.which("setarch")
+        if sa:
+            res = subprocess.run([sa, _plat.machine(), "-R", *cmd], env=env, capture_output=True, text=True, check=False, timeout=120)
+            mode = "setarch-R"
+    if res.returncode != 0:
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+    return res.stdout, mode
 
 
 def main() -> int:
     test_static_redlines()
     cc = pick_host_cc()
+    clang_cc = _find_compiler(("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang"))
+    gcc_cc = _find_compiler(("/usr/bin/gcc", "gcc"))
     with tempfile.TemporaryDirectory(prefix="nx789j_usb_drd_") as td:
         tmp = Path(td)
         harness = tmp / "harness.c"
-        exe = tmp / "test_usb_drd_xhci"
         harness.write_text(HARNESS_C, encoding="utf-8")
+        common_inc = ["-I", str(XHCI_H.parent), "-I", str(USB_HC_H.parent)]
+        srcs = [str(XHCI_C), str(DRD_C), str(USB_HC_C), str(harness)]
+
+        # Track 1: Primary compiler (clang) strict ASan+LSan+UBSan (-fno-sanitize-recover=undefined)
+        exe = tmp / "test_usb_drd_xhci"
         cmd = [
             cc, "-std=gnu11", "-O1", "-g", "-pthread",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
             "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-            "-I", str(XHCI_H.parent),
-            "-I", str(USB_HC_H.parent),
-            str(XHCI_C), str(DRD_C), str(USB_HC_C), str(harness),
-            "-o", str(exe),
+            *common_inc, *srcs, "-o", str(exe),
         ]
         subprocess.run(cmd, check=True)
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run_c = subprocess.run([str(exe)], env=env, capture_output=True, text=True, check=False)
-        sys.stdout.write(run_c.stdout)
-        if run_c.returncode != 0:
-            sys.stderr.write(run_c.stderr)
-            raise subprocess.CalledProcessError(run_c.returncode, run_c.args, run_c.stdout, run_c.stderr)
-        test_verify_usb_nfc_live_e2e(run_c.stdout, tmp)
+        asan_env = os.environ.copy()
+        asan_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        c_stdout, _ = _run_c_binary(exe, [], asan_env)
+        sys.stdout.write(c_stdout)
+
+        # Track 2: Dual-compiler strict ASan+LSan+UBSan verification under GCC (when available)
+        if gcc_cc and Path(gcc_cc).resolve() != Path(cc).resolve():
+            exe_gcc = tmp / "test_usb_drd_xhci_gcc"
+            cmd_gcc = [
+                gcc_cc, "-std=gnu11", "-O1", "-g", "-pthread",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-type-limits",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
+                *common_inc, *srcs, "-o", str(exe_gcc),
+            ]
+            subprocess.run(cmd_gcc, check=True)
+            gcc_out, _ = _run_c_binary(exe_gcc, [], asan_env)
+            assert "ALL_USB_DRD_XHCI_HOST_TESTS_PASSED" in gcc_out
+            print(f"[PASS] Dual-compiler strict ASan+LSan+UBSan verified under {gcc_cc} (0 warnings, 0 UB, 0 leaks)")
+
+        # Track 3: 4-thread 50,000-step ThreadSanitizer (-fsanitize=thread) zero data-race / zero lock-inversion proof
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        tsan_compilers: list[tuple[str, str]] = []
+        if clang_cc:
+            tsan_compilers.append(("clang", clang_cc))
+        if gcc_cc:
+            tsan_compilers.append(("gcc", gcc_cc))
+        for tag, tcc in tsan_compilers:
+            exe_tsan = tmp / f"test_usb_drd_xhci_tsan_{tag}"
+            extra_w = ["-Wno-type-limits"] if tag == "gcc" else []
+            cmd_tsan = [
+                tcc, "-std=gnu11", "-O1", "-g", "-pthread",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", *extra_w,
+                "-fsanitize=thread", "-fno-omit-frame-pointer",
+                *common_inc, *srcs, "-o", str(exe_tsan),
+            ]
+            subprocess.run(cmd_tsan, check=True)
+            tsan_out, tmode = _run_c_binary(exe_tsan, ["--tsan-only"], tsan_env, allow_setarch_fallback=True)
+            assert "ALL_USB_DRD_XHCI_TSAN_TESTS_PASSED" in tsan_out
+            print(f"[PASS] Wave-16 4-thread 50k ThreadSanitizer ({tag}/{tmode}: {tcc}) 0 data-race / 0 lock-order-inversion clean")
+
+        test_verify_usb_nfc_live_e2e(c_stdout, tmp)
     return 0
 
 

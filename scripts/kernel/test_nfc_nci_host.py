@@ -17,6 +17,7 @@ Covers:
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -89,6 +90,7 @@ def test_static_redlines():
 HARNESS_C = r"""
 #include <assert.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1823,8 +1825,282 @@ test_wave13_50k_nfcd_bridge_serve_malformed_aid_fuzz(void)
 	    blk_total, ndef_ok, ipc_ok, drops);
 }
 
-int main(void)
+/* ====== Wave-16: 4-Thread 50,000-Step Concurrent NFC Kernel RO-Probe + --serve/AID/NDEF Stress ====== */
+
+struct w16_nfc_shared {
+	pthread_mutex_t nfc_lock;     /* Mirrors XNU rwnfc_lock */
+	pthread_mutex_t serve_lock;   /* Mirrors redwood_nfcd_bridge --serve event-loop state */
+	struct mock_nfc m;
+	struct rwnfc_ctx ctx;
+	struct mock_ro_bus ro_mb;
+	struct rwnfc_ctx ro_ctx;
+	struct mock_w13_apdu_card card;
+	struct rwnfc_bridge_ctx bctx;
+	struct rwnfc_serve_state sv;
+	struct rwnfc_info_u info;
+	uint64_t now_ms;
+	uint32_t t0_ops, t1_ops, t2_ops, t3_ops;
+	uint32_t probes_ok, ro_probes, aid_blocks, ndef_stateless_ok;
+};
+
+static void *
+w16_nfc_t0_kern_lifecycle(void *arg)
 {
+	struct w16_nfc_shared *sh = (struct w16_nfc_shared *)arg;
+	uint64_t rng = 0x5731364e46435430ULL;
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		uint32_t act = (uint32_t)(r % 6u);
+		pthread_mutex_lock(&sh->nfc_lock);
+		if (act == 0u) {
+			uint32_t sel = (uint32_t)((r >> 8) % 3u);
+			sh->m.active_addr = (sel == 0u) ? RWNFC_I2C_ADDR_SN300 : ((sel == 1u) ? RWNFC_I2C_ADDR_ST21NFC : 0x7fu);
+			sh->m.mfr_id = (sel == 1u) ? RWNFC_MFR_ST : RWNFC_MFR_NXP;
+			sh->m.inject_st_idle = (sel == 1u);
+			sh->m.busy_nack_left = (int)((r >> 12) & 1u);
+			sh->m.busy_ff_left = (int)((r >> 14) & 1u);
+			int rc = rwnfc_auto_probe_and_init(&sh->ctx);
+			if (sel == 2u) {
+				assert(rc == -ENODEV && !sh->ctx.powered && !sh->m.ven_high);
+			} else {
+				assert(rc == 0 && sh->ctx.powered && sh->ctx.nci_ready && sh->m.ven_high);
+				sh->probes_ok++;
+			}
+		} else if (act == 1u && sh->ctx.nci_ready) {
+			(void)rwnfc_start_discovery(&sh->ctx);
+		} else if (act == 2u && sh->ctx.nci_ready && sh->m.q_count < 12u) {
+			uint8_t ntf[25] = {
+				0x61u, 0x05u, 22u,
+				1u, RWNFC_IFACE_ISO_DEP, RWNFC_PROTO_ISO_DEP, RWNFC_TECH_A_PASSIVE_POLL,
+				252u, 2u, 10u,
+				0x00u, 0x04u, 0x04u, (uint8_t)(r >> 16), (uint8_t)(r >> 24), 0x26u, 0x90u,
+				0x01u, 0x00u, 0x00u,
+				RWNFC_TECH_A_PASSIVE_POLL, 0x00u, 0x00u, 0x00u, 0x00u
+			};
+			mock_push(&sh->m, ntf, sizeof(ntf));
+			assert(rwnfc_poll_once(&sh->ctx, 50u) == 0 && sh->ctx.last_tag.valid == 1u);
+		} else if (act == 3u && sh->ctx.nci_ready && sh->m.q_count < 12u) {
+			uint8_t dntf[5] = { 0x61u, 0x06u, 0x02u, RWNFC_DEACT_TYPE_IDLE, 0x00u };
+			mock_push(&sh->m, dntf, sizeof(dntf));
+			assert(rwnfc_poll_once(&sh->ctx, 50u) == 0 && sh->ctx.last_tag.valid == 0u && !sh->ctx.polling);
+		} else if (act == 4u) {
+			rwnfc_release_cleanup(&sh->ctx);
+			assert(!sh->ctx.powered && !sh->ctx.polling && !sh->m.ven_high);
+		} else {
+			struct rwnfc_nci_frame fr;
+			(void)rwnfc_rxq_pop(&sh->ctx, &fr);
+			assert(sh->ctx.rx_head < RWNFC_RX_QUEUE_SLOTS && sh->ctx.rx_tail < RWNFC_RX_QUEUE_SLOTS);
+		}
+		sh->t0_ops++;
+		pthread_mutex_unlock(&sh->nfc_lock);
+	}
+	return NULL;
+}
+
+static void *
+w16_nfc_t1_ro_probe_and_stats(void *arg)
+{
+	struct w16_nfc_shared *sh = (struct w16_nfc_shared *)arg;
+	uint64_t rng = 0x5731364e46435431ULL;
+	char pbuf[256];
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		struct rwnfc_probe_ro pr;
+		struct rwnfc_info snap;
+
+		pthread_mutex_lock(&sh->nfc_lock);
+		sh->ro_mb.ven_high = ((r >> 4) & 1u) != 0u;
+		sh->ro_mb.present_addr = ((r >> 5) & 1u) ? RWNFC_I2C_ADDR_SN300 : RWNFC_I2C_ADDR_ST21NFC;
+		int w0 = sh->ro_mb.write_calls;
+		int v0 = sh->ro_mb.ven_toggles;
+		assert(rwnfc_probe_ro(&sh->ro_ctx, &pr) == 0);
+		assert(pr.i2c_writes == 0u && sh->ro_mb.write_calls == w0 && sh->ro_mb.ven_toggles == v0);
+		rwnfc_snapshot_info(&sh->ctx, &snap);
+		sh->ro_probes++;
+		sh->t1_ops++;
+		pthread_mutex_unlock(&sh->nfc_lock);
+
+		/* Lock-free formatting outside mutex mirrors sysctl_nx789j_nfc_probe() */
+		int n = rwnfc_format_probe_ro(&pr, pbuf, sizeof(pbuf));
+		assert(n > 0 && strlen(pbuf) < sizeof(pbuf) && strstr(pbuf, "i2c_wr=0") != NULL);
+		assert(snap.mfr_info_len <= sizeof(snap.mfr_info));
+	}
+	return NULL;
+}
+
+static void *
+w16_nfc_t2_serve_clients_and_aid_guard(void *arg)
+{
+	struct w16_nfc_shared *sh = (struct w16_nfc_shared *)arg;
+	uint64_t rng = 0x5731364e46435432ULL;
+	static const char *const blocked_hex[6] = {
+		"00A4040007A0000000031010",
+		"00A40400000007A0000000031010",
+		"00A4040007A0000000041010",
+		"00A40400000008A000000151000000",
+		"00A404000E325041592E5359532E4444463031",
+		"00A40400000008A000000858010101",
+	};
+	char resp[768];
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		uint32_t act = (uint32_t)(r & 3u);
+		pthread_mutex_lock(&sh->serve_lock);
+		sh->now_ms += (r % 80u) + 1u;
+		uint64_t now = sh->now_ms;
+		int slot = rwnfc_serve_accept_slot(&sh->sv, (int)(30u + (i & 31u)), now);
+		if (slot >= 0) {
+			if (act == 0u) {
+				char cmdline[128];
+				snprintf(cmdline, sizeof(cmdline), "APDU %s\n", blocked_hex[(r >> 8) % 6u]);
+				uint32_t prev_tx = sh->card.tx_calls;
+				uint32_t prev_blk = sh->bctx.blocked_aid_hits;
+				int rl = rwnfc_serve_feed_client(&sh->sv, (uint32_t)slot, (const uint8_t *)cmdline,
+				    strlen(cmdline), now, &sh->bctx, &sh->info, resp, sizeof(resp));
+				assert(rl > 0 && strstr(resp, "blocked_aid") != NULL);
+				assert(sh->card.tx_calls == prev_tx && sh->bctx.blocked_aid_hits == prev_blk + 1u);
+				sh->aid_blocks++;
+			} else if (act == 1u) {
+				const char *ok_apdu = "APDU 00A4040007D276000085010100\n";
+				int rl = rwnfc_serve_feed_client(&sh->sv, (uint32_t)slot, (const uint8_t *)ok_apdu,
+				    strlen(ok_apdu), now, &sh->bctx, &sh->info, resp, sizeof(resp));
+				assert(rl > 0 && strstr(resp, "\"sw\":\"9000\"") != NULL);
+			} else if (act == 2u) {
+				const uint8_t nul_cmd[4] = { 'P', 0u, 'G', '\n' };
+				assert(rwnfc_serve_feed_client(&sh->sv, (uint32_t)slot, nul_cmd, sizeof(nul_cmd),
+				    now, &sh->bctx, &sh->info, resp, sizeof(resp)) == -EMSGSIZE);
+			} else {
+				const char *ping = "PING\n";
+				int rl = rwnfc_serve_feed_client(&sh->sv, (uint32_t)slot, (const uint8_t *)ping,
+				    strlen(ping), now, &sh->bctx, &sh->info, resp, sizeof(resp));
+				assert(rl > 0 && strstr(resp, "\"ok\":true") != NULL);
+			}
+			rwnfc_serve_release_slot(&sh->sv, (uint32_t)slot);
+		} else {
+			assert(slot == -EBUSY);
+		}
+		assert(sh->card.blocked_leaks == 0u && sh->sv.active_clients <= RWNFC_IPC_MAX_CLIENTS);
+		sh->t2_ops++;
+		pthread_mutex_unlock(&sh->serve_lock);
+	}
+	return NULL;
+}
+
+static void *
+w16_nfc_t3_stateless_ndef_and_housekeep(void *arg)
+{
+	struct w16_nfc_shared *sh = (struct w16_nfc_shared *)arg;
+	uint64_t rng = 0x5731364e46435433ULL;
+	static const uint8_t visa_aid[7] = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x03u, 0x10u, 0x10u };
+	char jbuf[512];
+	uint8_t raw[256];
+
+	for (uint32_t i = 0u; i < 12500u; i++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		/* Lock-free stateless verification under TSan: proves 0 mutable globals in NDEF/AID/JSON codecs! */
+		assert(rwnfc_aid_is_blocked(visa_aid, sizeof(visa_aid)));
+		uint32_t elen = 0u;
+		struct rwnfc_ndef_parsed np;
+		memset(&np, 0, sizeof(np));
+		if ((r & 1u) == 0u) {
+			assert(rwnfc_encode_ndef_uri("https://nx789j.local/\"w16\"", raw, sizeof(raw), &elen) == 0);
+		} else {
+			assert(rwnfc_encode_ndef_text("en", "wave16\\concurrent\nndef", raw, sizeof(raw), &elen) == 0);
+		}
+		assert(rwnfc_parse_ndef_tlv(raw, elen, &np) && np.valid);
+
+		struct rwnfc_tag_info_u tag;
+		memset(&tag, 0, sizeof(tag));
+		tag.valid = 1u; tag.seq = i + 1u; tag.rf_protocol = RWNFC_PROTO_ISO_DEP;
+		tag.rf_tech_mode = RWNFC_TECH_A_PASSIVE_POLL; tag.uid_len = 4u;
+		tag.uid[0] = (uint8_t)(r & 0xffu); tag.uid[1] = 0x16u; tag.uid[2] = 0x26u; tag.uid[3] = 0x90u;
+		int jr = rwnfc_format_tag_json(&tag, &np, jbuf, sizeof(jbuf));
+		assert(jr > 0 && strlen(jbuf) < sizeof(jbuf));
+
+		pthread_mutex_lock(&sh->serve_lock);
+		sh->now_ms += (r % 120u) + 1u;
+		uint64_t now = sh->now_ms;
+		if ((r & 3u) == 0u) {
+			rwnfc_serve_on_tag_activated(&sh->sv, &tag, &np, now);
+		} else if ((r & 3u) == 1u) {
+			rwnfc_serve_on_deactivate(&sh->sv, now);
+		} else if ((r & 3u) == 2u) {
+			int rl = rwnfc_ipc_handle_line_ex(&sh->bctx, &sh->info, &sh->sv.last_tag,
+			    &sh->sv.last_ndef, &sh->sv, now, "STATUS\n", jbuf, sizeof(jbuf));
+			assert(rl > 0 && strstr(jbuf, "\"applePayBlocked\":true") != NULL);
+		} else {
+			int ev_fds[4] = { -1, -1, -1, -1 };
+			uint32_t ev_cnt = 0u;
+			(void)rwnfc_serve_housekeep(&sh->sv, now, ev_fds, 4u, &ev_cnt);
+			assert(ev_cnt <= RWNFC_IPC_MAX_CLIENTS);
+		}
+		sh->ndef_stateless_ok++;
+		sh->t3_ops++;
+		pthread_mutex_unlock(&sh->serve_lock);
+	}
+	return NULL;
+}
+
+static void
+test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress(void)
+{
+	struct w16_nfc_shared sh;
+	memset(&sh, 0, sizeof(sh));
+	assert(pthread_mutex_init(&sh.nfc_lock, NULL) == 0);
+	assert(pthread_mutex_init(&sh.serve_lock, NULL) == 0);
+
+	sh.m.active_addr = RWNFC_I2C_ADDR_SN300;
+	sh.m.mfr_id = RWNFC_MFR_NXP;
+	struct rwnfc_ops ops = {
+		.cookie = &sh.m, .i2c_write = mock_i2c_write, .i2c_read = mock_i2c_read,
+		.set_ven = mock_set_ven, .get_irq = mock_get_irq, .get_clkreq = mock_get_clkreq,
+		.delay_ms = mock_delay_ms,
+	};
+	rwnfc_ctx_init(&sh.ctx, &ops);
+
+	sh.ro_mb.sda_high = true; sh.ro_mb.scl_high = true; sh.ro_mb.egpio_mask = 0x1fu;
+	sh.ro_mb.present_addr = RWNFC_I2C_ADDR_SN300;
+	struct rwnfc_ops ro_ops = {
+		.cookie = &sh.ro_mb, .i2c_write = mro_write, .i2c_read = mro_read,
+		.set_ven = mro_set_ven, .get_irq = mro_get_irq, .get_clkreq = mro_get_clkreq,
+		.i2c_probe_ro = mro_probe_ro, .get_ven = mro_get_ven, .get_bus_lines = mro_get_lines,
+	};
+	rwnfc_ctx_init(&sh.ro_ctx, &ro_ops);
+
+	struct rwnfc_bridge_ops bops = { .cookie = &sh.card, .nci_xchg = mock_w13_nci_xchg, .nci_recv = NULL };
+	rwnfc_bridge_init(&sh.bctx, &bops, 255u);
+	sh.now_ms = 1000ULL;
+	rwnfc_serve_init(&sh.sv, sh.now_ms, 4000ULL, 2500ULL, 60000ULL);
+	sh.info.chip_type = RWNFC_CHIP_NXP_SN300; sh.info.i2c_addr = 0x28u;
+	sh.info.nci_ready = 1u; sh.info.nci_version = 0x20u; sh.info.mfr_id = 0x04u;
+
+	pthread_t th[4];
+	assert(pthread_create(&th[0], NULL, w16_nfc_t0_kern_lifecycle, &sh) == 0);
+	assert(pthread_create(&th[1], NULL, w16_nfc_t1_ro_probe_and_stats, &sh) == 0);
+	assert(pthread_create(&th[2], NULL, w16_nfc_t2_serve_clients_and_aid_guard, &sh) == 0);
+	assert(pthread_create(&th[3], NULL, w16_nfc_t3_stateless_ndef_and_housekeep, &sh) == 0);
+	for (int k = 0; k < 4; k++) {
+		assert(pthread_join(th[k], NULL) == 0);
+	}
+
+	rwnfc_release_cleanup(&sh.ctx);
+	assert(!sh.ctx.powered && !sh.m.ven_high);
+	assert(sh.t0_ops == 12500u && sh.t1_ops == 12500u && sh.t2_ops == 12500u && sh.t3_ops == 12500u);
+	assert(sh.ro_mb.write_calls == 0 && sh.ro_mb.ven_toggles == 0 && sh.card.blocked_leaks == 0u);
+	assert(sh.probes_ok > 500u && sh.ro_probes == 12500u && sh.aid_blocks > 2000u && sh.ndef_stateless_ok == 12500u);
+	assert(pthread_mutex_destroy(&sh.serve_lock) == 0);
+	assert(pthread_mutex_destroy(&sh.nfc_lock) == 0);
+	printf("[PASS] Wave-16 50,000-step 4-thread concurrent NFC RO-probe + --serve/AID/NDEF stress (probes=%u, ro=%u, blk_aid=%u [0 leaks], ndef=%u, 0 race/UB) clean\n",
+	    sh.probes_ok, sh.ro_probes, sh.aid_blocks, sh.ndef_stateless_ok);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
+		test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress();
+		printf("ALL_NFC_NCI_TSAN_TESTS_PASSED\n");
+		return 0;
+	}
 	test_sn300_primary_flow();
 	test_st21nfc_fallback_and_multi_tech();
 	test_dead_bus_auto_power_down();
@@ -1838,34 +2114,89 @@ int main(void)
 	test_serve_backpressure_idle_and_multitag_cleanup();
 	test_wave10_50k_nfc_nci_state_machine_fuzz();
 	test_wave13_50k_nfcd_bridge_serve_malformed_aid_fuzz();
+	test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
 """
 
 
+def _find_compiler(names: tuple[str, ...]) -> str | None:
+    for cand in names:
+        if cand.startswith("/"):
+            if Path(cand).is_file():
+                return cand
+            continue
+        r = subprocess.run(["which", cand], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
+def _run_bin(exe: Path, args: list[str], env: dict[str, str], *, allow_setarch_fallback: bool = False) -> tuple[str, str]:
+    cmd = [str(exe), *args]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False, timeout=120)
+    mode = "direct"
+    if (
+        allow_setarch_fallback
+        and res.returncode != 0
+        and "unexpected memory mapping" in (res.stderr or "")
+    ):
+        import platform as _plat, shutil as _shutil
+        sa = _shutil.which("setarch")
+        if sa:
+            res = subprocess.run([sa, _plat.machine(), "-R", *cmd], env=env, capture_output=True, text=True, check=False, timeout=120)
+            mode = "setarch-R"
+    if res.returncode != 0:
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        raise subprocess.CalledProcessError(res.returncode, res.args, res.stdout, res.stderr)
+    return res.stdout, mode
+
+
 def main() -> int:
     test_static_redlines()
     cc = pick_host_cc()
+    clang_cc = _find_compiler(("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang"))
+    gcc_cc = _find_compiler(("/usr/bin/gcc", "gcc"))
     with tempfile.TemporaryDirectory(prefix="nx789j_nfc_nci_") as td:
         tmp = Path(td)
         harness = tmp / "harness.c"
-        exe = tmp / "test_nfc_nci"
         harness.write_text(HARNESS_C, encoding="utf-8")
-        cmd = [
-            cc, "-std=gnu11", "-O1", "-g",
-            "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
-            "-DNFCD_BRIDGE_HOST_TEST",
-            "-I", str(NFC_H.parent),
-            str(NFC_C), str(BRIDGE_C), str(harness),
-            "-o", str(exe),
-        ]
-        subprocess.run(cmd, check=True)
-        env = os.environ.copy()
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        subprocess.run([str(exe)], env=env, check=True)
+        common_flags = ["-std=gnu11", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-DNFCD_BRIDGE_HOST_TEST", "-I", str(NFC_H.parent)]
+        srcs = [str(NFC_C), str(BRIDGE_C), str(harness)]
+
+        # Track 1: Primary compiler (clang) strict ASan+LSan+UBSan (-fno-sanitize-recover=undefined)
+        exe = tmp / "test_nfc_nci"
+        subprocess.run([cc, *common_flags, "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer", *srcs, "-o", str(exe)], check=True)
+        asan_env = os.environ.copy()
+        asan_env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        asan_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        out1, _ = _run_bin(exe, [], asan_env)
+        sys.stdout.write(out1)
+
+        # Track 2: Dual-compiler strict ASan+LSan+UBSan verification under GCC
+        if gcc_cc and Path(gcc_cc).resolve() != Path(cc).resolve():
+            exe_gcc = tmp / "test_nfc_nci_gcc"
+            subprocess.run([gcc_cc, *common_flags, "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer", *srcs, "-o", str(exe_gcc)], check=True)
+            out_gcc, _ = _run_bin(exe_gcc, [], asan_env)
+            assert "ALL_NFC_NCI_HOST_TESTS_PASSED" in out_gcc
+            print(f"[PASS] Dual-compiler NFC strict ASan+LSan+UBSan verified under {gcc_cc} (0 warnings, 0 UB, 0 leaks)")
+
+        # Track 3: Dual-compiler 4-thread 50,000-step ThreadSanitizer (-fsanitize=thread) zero data-race proof
+        tsan_env = os.environ.copy()
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        tsan_compilers: list[tuple[str, str]] = []
+        if clang_cc:
+            tsan_compilers.append(("clang", clang_cc))
+        if gcc_cc:
+            tsan_compilers.append(("gcc", gcc_cc))
+        for tag, tcc in tsan_compilers:
+            exe_tsan = tmp / f"test_nfc_nci_tsan_{tag}"
+            subprocess.run([tcc, *common_flags, "-fsanitize=thread", "-fno-omit-frame-pointer", *srcs, "-o", str(exe_tsan)], check=True)
+            out_tsan, tmode = _run_bin(exe_tsan, ["--tsan-only"], tsan_env, allow_setarch_fallback=True)
+            assert "ALL_NFC_NCI_TSAN_TESTS_PASSED" in out_tsan
+            print(f"[PASS] Wave-16 NFC 4-thread 50k ThreadSanitizer ({tag}/{tmode}: {tcc}) 0 data-race / 0 lock-inversion clean")
     return 0
 
 
