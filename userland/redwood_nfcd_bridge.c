@@ -261,21 +261,32 @@ rwnfc_aid_is_blocked(const uint8_t *aid, size_t aid_len)
 	if (aid == NULL || aid_len < 5u) {
 		return false;
 	}
-	/* Block EMV / Apple Pay PPSE / Visa / Mastercard / UnionPay / JCB / Apple VAS */
-	static const uint8_t pfx_visa[]   = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x03u };
-	static const uint8_t pfx_mc[]     = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x04u };
-	static const uint8_t pfx_jcb[]    = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x65u };
-	static const uint8_t pfx_cup[]    = { 0xa0u, 0x00u, 0x00u, 0x03u, 0x33u };
-	static const uint8_t pfx_ppse[]   = { '2', 'P', 'A', 'Y', '.', 'S', 'Y', 'S' };
-	static const uint8_t pfx_vas[]    = { 'O', 'S', 'E', '.', 'V', 'A', 'S' };
+	/* Block EMV / Apple Pay PPSE+PSE / Visa / MC / Amex / Discover / CUP / JCB / GP ISD / Apple VAS+Access */
+	static const uint8_t pfx_visa[]     = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x03u };
+	static const uint8_t pfx_mc[]       = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x04u };
+	static const uint8_t pfx_amex[]     = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x25u };
+	static const uint8_t pfx_jcb[]      = { 0xa0u, 0x00u, 0x00u, 0x00u, 0x65u };
+	static const uint8_t pfx_gp_isd[]   = { 0xa0u, 0x00u, 0x00u, 0x01u, 0x51u };
+	static const uint8_t pfx_disc[]     = { 0xa0u, 0x00u, 0x00u, 0x01u, 0x52u };
+	static const uint8_t pfx_cup[]      = { 0xa0u, 0x00u, 0x00u, 0x03u, 0x33u };
+	static const uint8_t pfx_homekey[]  = { 0xa0u, 0x00u, 0x00u, 0x08u, 0x58u };
+	static const uint8_t pfx_ppse[]     = { '2', 'P', 'A', 'Y', '.', 'S', 'Y', 'S' };
+	static const uint8_t pfx_pse[]      = { '1', 'P', 'A', 'Y', '.', 'S', 'Y', 'S' };
+	static const uint8_t pfx_vas[]      = { 'O', 'S', 'E', '.', 'V', 'A', 'S' };
 
 	if (memcmp(aid, pfx_visa, sizeof(pfx_visa)) == 0 ||
 	    memcmp(aid, pfx_mc, sizeof(pfx_mc)) == 0 ||
+	    memcmp(aid, pfx_amex, sizeof(pfx_amex)) == 0 ||
 	    memcmp(aid, pfx_jcb, sizeof(pfx_jcb)) == 0 ||
-	    memcmp(aid, pfx_cup, sizeof(pfx_cup)) == 0) {
+	    memcmp(aid, pfx_gp_isd, sizeof(pfx_gp_isd)) == 0 ||
+	    memcmp(aid, pfx_disc, sizeof(pfx_disc)) == 0 ||
+	    memcmp(aid, pfx_cup, sizeof(pfx_cup)) == 0 ||
+	    memcmp(aid, pfx_homekey, sizeof(pfx_homekey)) == 0) {
 		return true;
 	}
-	if (aid_len >= sizeof(pfx_ppse) && memcmp(aid, pfx_ppse, sizeof(pfx_ppse)) == 0) {
+	if (aid_len >= sizeof(pfx_ppse) &&
+	    (memcmp(aid, pfx_ppse, sizeof(pfx_ppse)) == 0 ||
+	     memcmp(aid, pfx_pse, sizeof(pfx_pse)) == 0)) {
 		return true;
 	}
 	if (aid_len >= sizeof(pfx_vas) && memcmp(aid, pfx_vas, sizeof(pfx_vas)) == 0) {
@@ -488,10 +499,15 @@ rwnfc_apdu_transceive(struct rwnfc_bridge_ctx *b,
 	}
 	memset(rsp, 0, sizeof(*rsp));
 
-	/* Security redline: block SELECT by DF Name (INS=0xA4, P1=0x04) on Apple Pay / EMV AIDs */
+	/* Security redline: block SELECT by DF Name (INS=0xA4, P1=0x04) on Apple Pay / EMV / eSE AIDs (Short & Extended Lc) */
 	if (cmd[1] == 0xa4u && cmd[2] == 0x04u && cmd_len >= 6u) {
+		uint32_t aid_off = 5u;
 		uint32_t aid_len = cmd[4];
-		if (5u + aid_len <= cmd_len && rwnfc_aid_is_blocked(cmd + 5u, aid_len)) {
+		if (cmd[4] == 0x00u && cmd_len >= 8u) {
+			aid_off = 7u;
+			aid_len = ((uint32_t)cmd[5] << 8) | (uint32_t)cmd[6];
+		}
+		if (aid_len <= cmd_len - aid_off && rwnfc_aid_is_blocked(cmd + aid_off, aid_len)) {
 			b->blocked_aid_hits++;
 			return -EPERM;
 		}
@@ -1584,7 +1600,8 @@ rwnfc_parse_ndef_tlv(const uint8_t *raw, size_t raw_len, struct rwnfc_ndef_parse
 		}
 		id_len = ndef[idx++];
 	}
-	if (idx + type_len + id_len + payload_len > ndef_len) {
+	if ((size_t)type_len + (size_t)id_len > ndef_len - idx ||
+	    (size_t)payload_len > ndef_len - idx - (size_t)type_len - (size_t)id_len) {
 		return false;
 	}
 
@@ -1635,6 +1652,41 @@ rwnfc_parse_ndef_tlv(const uint8_t *raw, size_t raw_len, struct rwnfc_ndef_parse
 	return true;
 }
 
+static void
+json_escape_copy(const char *src, char *dst, size_t cap)
+{
+	if (dst == NULL || cap == 0u) {
+		return;
+	}
+	if (src == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t out = 0u;
+	for (size_t i = 0u; src[i] != '\0' && out + 1u < cap; i++) {
+		unsigned char ch = (unsigned char)src[i];
+		if (ch == '"' || ch == '\\') {
+			if (out + 2u >= cap) {
+				break;
+			}
+			dst[out++] = '\\';
+			dst[out++] = (char)ch;
+		} else if (ch < 0x20u || ch == 0x7fu) {
+			if (out + 6u >= cap) {
+				break;
+			}
+			int w = snprintf(dst + out, cap - out, "\\u%04x", (unsigned)ch);
+			if (w != 6) {
+				break;
+			}
+			out += 6u;
+		} else {
+			dst[out++] = (char)ch;
+		}
+	}
+	dst[out] = '\0';
+}
+
 int
 rwnfc_format_tag_json(const struct rwnfc_tag_info_u *tag, const struct rwnfc_ndef_parsed *ndef,
                       char *dst, size_t cap)
@@ -1659,15 +1711,28 @@ rwnfc_format_tag_json(const struct rwnfc_tag_info_u *tag, const struct rwnfc_nde
 	}
 
 	if (ndef != NULL && ndef->valid) {
+		char type_esc[64];
+		char text_esc[512];
+		json_escape_copy(ndef->type, type_esc, sizeof(type_esc));
+		json_escape_copy(ndef->text, text_esc, sizeof(text_esc));
 		return snprintf(dst, cap,
 		    "{\"seq\":%u,\"uid\":\"%s\",\"tech\":\"%s\",\"proto\":%u,\"sak\":%u,"
 		    "\"ndef\":{\"tnf\":%u,\"type\":\"%s\",\"text\":\"%s\"}}\n",
 		    tag->seq, uid_hex, tech, tag->rf_protocol, tag->sak,
-		    ndef->tnf, ndef->type, ndef->text);
+		    ndef->tnf, type_esc, text_esc);
 	}
 	return snprintf(dst, cap,
 	    "{\"seq\":%u,\"uid\":\"%s\",\"tech\":\"%s\",\"proto\":%u,\"sak\":%u}\n",
 	    tag->seq, uid_hex, tech, tag->rf_protocol, tag->sak);
+}
+
+static int
+hex_nibble_u(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+	if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+	return -1;
 }
 
 static int
@@ -1681,11 +1746,12 @@ parse_hex_bytes_u(const char *hex, uint8_t *out, size_t cap, uint32_t *len_out)
 		return -EINVAL;
 	}
 	for (size_t i = 0u; i < hlen; i += 2u) {
-		unsigned byte = 0u;
-		if (sscanf(hex + i, "%2x", &byte) != 1) {
+		int hi = hex_nibble_u(hex[i]);
+		int lo = hex_nibble_u(hex[i + 1u]);
+		if (hi < 0 || lo < 0) {
 			return -EINVAL;
 		}
-		out[i / 2u] = (uint8_t)byte;
+		out[i / 2u] = (uint8_t)((hi << 4) | lo);
 	}
 	*len_out = (uint32_t)(hlen / 2u);
 	return 0;

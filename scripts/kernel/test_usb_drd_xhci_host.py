@@ -2508,10 +2508,20 @@ def test_verify_usb_nfc_live_e2e(c_stdout: str, tmpdir: Path) -> None:
         j_t = json.loads(r_t.stdout)
         assert j_t["verdict"] == "FAIL" and exp_chk in j_t["failed_codes"], f"Tamper {tname}: {j_t['failed_codes']}"
 
+    # 8d. Wave-13: Offline signed bundle & 7-point tamper CI suite (--offline-fixture bundle-all)
+    r_bfix = subprocess.run(
+        [sys.executable, str(verify_py), "--offline-fixture", "bundle-all"],
+        capture_output=True, text=True, check=True,
+    )
+    j_bfix = json.loads(r_bfix.stdout)
+    assert j_bfix["schema"] == "nx789j.usbnfc.bundle_verify.v1" and j_bfix["readonly"] is True
+    assert j_bfix["verdict"] == "PASS" and j_bfix["fixtures_passed"] == j_bfix["fixtures_total"] == 11
+
     print(
-        f"[PASS] verify_usb_nfc_live.py Wave-12 E2E: 18/18 single ({j_fix['assertions_total']}) + "
+        f"[PASS] verify_usb_nfc_live.py Wave-13 E2E: 18/18 single ({j_fix['assertions_total']}) + "
         f"8/8 series ({j_sfix['assertions_total']}) + 10/10 serial ({j_lfix['assertions_total']}) + "
-        f"6/6 diff ({j_dfix['assertions_total']}) + --com7-retries + 7/7 signed bundle & 7/7 tamper CAUGHT PASS"
+        f"6/6 diff ({j_dfix['assertions_total']}) + 11/11 bundle ({j_bfix['assertions_total']}) + "
+        f"--com7-retries + 7/7 signed bundle & 7/7 tamper CAUGHT PASS"
     )
 
 

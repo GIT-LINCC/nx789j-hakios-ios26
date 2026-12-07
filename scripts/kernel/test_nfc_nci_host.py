@@ -183,6 +183,10 @@ extern int  rwnfc_serve_feed_client(struct rwnfc_serve_state *sv, uint32_t idx,
                                     const uint8_t *chunk, size_t chunk_len, uint64_t now_ms,
                                     struct rwnfc_bridge_ctx *b, const struct rwnfc_info_u *info,
                                     char *resp, size_t resp_cap);
+extern int  rwnfc_ipc_handle_line_ex(struct rwnfc_bridge_ctx *b, const struct rwnfc_info_u *info,
+                                     const struct rwnfc_tag_info_u *last_tag, const struct rwnfc_ndef_parsed *last_ndef,
+                                     struct rwnfc_serve_state *sv, uint64_t now_ms,
+                                     const char *line, char *resp, size_t resp_cap);
 
 extern bool     rwnfc_aid_is_blocked(const uint8_t *aid, size_t aid_len);
 extern void     rwnfc_bridge_init(struct rwnfc_bridge_ctx *b, const struct rwnfc_bridge_ops *ops, uint8_t max_data_payload);
@@ -1560,6 +1564,265 @@ test_wave10_50k_nfc_nci_state_machine_fuzz(void)
 	    probes_ok, deacts_seen, ro_checks);
 }
 
+/* ====== Wave-13: 50,000-Step Strict UBSan --serve / Long NDEF TLV / Extended-Lc AID Fuzz ====== */
+
+struct mock_w13_apdu_card {
+	uint32_t tx_calls;
+	uint32_t blocked_leaks;
+};
+
+static int
+mock_w13_nci_xchg(void *cookie, const uint8_t *tx, uint16_t tx_len,
+                  uint8_t *rx, uint16_t rx_cap, uint16_t *rx_len, uint32_t timeout_ms)
+{
+	(void)timeout_ms;
+	struct mock_w13_apdu_card *c = (struct mock_w13_apdu_card *)cookie;
+	c->tx_calls++;
+	/* Verify NO blocked AID ever leaked onto the RF wire */
+	if (tx_len >= 9u && tx[3] == 0x00u && tx[4] == 0xa4u && tx[5] == 0x04u) {
+		uint32_t aoff = 8u, alen = tx[7];
+		if (tx[7] == 0x00u && tx_len >= 11u) {
+			aoff = 10u;
+			alen = ((uint32_t)tx[8] << 8) | tx[9];
+		}
+		if (alen <= (uint32_t)tx_len - aoff && rwnfc_aid_is_blocked(tx + aoff, alen)) {
+			c->blocked_leaks++;
+		}
+	}
+	if (rx_cap < 5u) return -EMSGSIZE;
+	rx[0] = 0x00u; rx[1] = 0x00u; rx[2] = 0x02u; rx[3] = 0x90u; rx[4] = 0x00u;
+	*rx_len = 5u;
+	return 0;
+}
+
+static void
+test_wave13_50k_nfcd_bridge_serve_malformed_aid_fuzz(void)
+{
+	struct mock_w13_apdu_card card;
+	memset(&card, 0, sizeof(card));
+	struct rwnfc_bridge_ops bops = { .cookie = &card, .nci_xchg = mock_w13_nci_xchg, .nci_recv = NULL };
+	struct rwnfc_bridge_ctx bctx;
+	rwnfc_bridge_init(&bctx, &bops, 255u);
+
+	struct rwnfc_info_u info;
+	memset(&info, 0, sizeof(info));
+	info.chip_type = RWNFC_CHIP_NXP_SN300; info.i2c_addr = 0x28u;
+	info.nci_ready = 1u; info.nci_version = 0x20u; info.mfr_id = 0x04u;
+
+	struct rwnfc_tag_info_u tag;
+	memset(&tag, 0, sizeof(tag));
+	tag.valid = 1u; tag.seq = 1u; tag.rf_protocol = RWNFC_PROTO_ISO_DEP;
+	tag.rf_tech_mode = RWNFC_TECH_A_PASSIVE_POLL; tag.uid_len = 4u;
+	tag.uid[0] = 0x04u; tag.uid[1] = 0x13u; tag.uid[2] = 0x26u; tag.uid[3] = 0x90u;
+
+	/* 1. Explicit regression checks for all 4 Wave-13 security & robustness hardenings */
+	char resp[768];
+	/* 1a. Extended-Lc SELECT Apple Pay Visa AID MUST be hard-blocked with 0 wire TX! */
+	uint32_t tx0 = card.tx_calls;
+	assert(rwnfc_ipc_handle_line(&bctx, &info, &tag, NULL,
+	    "APDU 00A40400000007A0000000031010\n", resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "blocked_aid") != NULL && card.tx_calls == tx0 && bctx.blocked_aid_hits == 1u);
+
+	/* 1b. Expanded blocklist (Amex, Discover, GP eSE ISD, Apple HomeKey, EMV PSE) */
+	static const char *const extra_blocked_apdus[] = {
+		"APDU 00A4040006A00000002501\n",                     /* Amex short Lc */
+		"APDU 00A40400000007A0000001523010\n",               /* Discover ext Lc */
+		"APDU 00A4040008A000000151000000\n",                 /* GlobalPlatform ISD eSE */
+		"APDU 00A40400000008A000000858010101\n",             /* Apple HomeKey ext Lc */
+		"APDU 00A404000E315041592E5359532E4444463031\n",     /* 1PAY.SYS.DDF01 PSE */
+	};
+	for (size_t i = 0u; i < sizeof(extra_blocked_apdus) / sizeof(extra_blocked_apdus[0]); i++) {
+		uint32_t prev_tx = card.tx_calls;
+		uint32_t prev_blk = bctx.blocked_aid_hits;
+		assert(rwnfc_ipc_handle_line(&bctx, &info, &tag, NULL, extra_blocked_apdus[i], resp, sizeof(resp)) > 0);
+		assert(strstr(resp, "blocked_aid") != NULL && card.tx_calls == prev_tx && bctx.blocked_aid_hits == prev_blk + 1u);
+	}
+
+	/* 1c. Strict ASCII hex parser rejects whitespace / sign / non-hex injection */
+	static const char *const bad_hex_cmds[] = {
+		"APDU  0A40400\n", "APDU +0A40400\n", "APDU 00A4\t400\n", "APDU 00A4GG00\n", "APDU 00A40\n"
+	};
+	for (size_t i = 0u; i < sizeof(bad_hex_cmds) / sizeof(bad_hex_cmds[0]); i++) {
+		assert(rwnfc_ipc_handle_line(&bctx, &info, &tag, NULL, bad_hex_cmds[i], resp, sizeof(resp)) > 0);
+		assert(strstr(resp, "bad_hex") != NULL);
+	}
+
+	/* 1d. JSON escaping in rwnfc_format_tag_json() prevents JSON injection from untrusted NDEF */
+	struct rwnfc_ndef_parsed nasty;
+	memset(&nasty, 0, sizeof(nasty));
+	nasty.valid = true; nasty.tnf = 1u;
+	strcpy(nasty.type, "T\"\\");
+	strcpy(nasty.text, "hi \"quote\" \\slash\n\x01" "end");
+	assert(rwnfc_format_tag_json(&tag, &nasty, resp, sizeof(resp)) > 0);
+	assert(strstr(resp, "\\\"quote\\\"") != NULL && strstr(resp, "\\\\slash") != NULL &&
+	       strstr(resp, "\\u000a") != NULL && strstr(resp, "\\u0001") != NULL);
+	/* Ensure zero raw control bytes inside JSON line (only trailing \n allowed) */
+	size_t rlen0 = strlen(resp);
+	assert(rlen0 > 2u && resp[rlen0 - 1u] == '\n');
+	for (size_t i = 0u; i + 1u < rlen0; i++) {
+		assert((unsigned char)resp[i] >= 0x20u);
+	}
+
+	/* 2. 50,000-step deterministic multi-client --serve / long NDEF TLV / APDU AID joint fuzz */
+	struct rwnfc_serve_state sv;
+	uint64_t now_ms = 5000ULL;
+	rwnfc_serve_init(&sv, now_ms, 4000ULL, 2500ULL, 60000ULL);
+	uint64_t rng = 0x5741564531334e46ULL;
+
+	static const char *const fuzz_blocked_hex[6] = {
+		"00A4040007A0000000031010",
+		"00A40400000007A0000000031010",
+		"00A4040007A0000000041010",
+		"00A40400000008A000000151000000",
+		"00A404000E325041592E5359532E4444463031",
+		"00A40400000008A000000858010101",
+	};
+
+	uint32_t ndef_ok = 0u, ipc_ok = 0u, drops = 0u;
+	uint32_t blk_start = bctx.blocked_aid_hits;
+
+	for (uint32_t step = 0u; step < 50000u; step++) {
+		uint64_t r = nfc_fuzz_u64(&rng);
+		now_ms += (r % 250u);
+		uint32_t act = (uint32_t)((r >> 8) % 6u);
+
+		if (act == 0u) {
+			/* Long/exotic NDEF TLV (0..1024 B, 3-byte 0xFF len, SR=0 4B len, IL=1, URI/Text/ctrl chars) */
+			uint8_t raw[1024];
+			size_t len = (size_t)((r >> 12) % sizeof(raw));
+			uint32_t mode = (uint32_t)((r >> 24) & 3u);
+			if (mode == 0u) {
+				for (size_t j = 0u; j < len; j++) raw[j] = (uint8_t)(nfc_fuzz_u64(&rng) & 0xffu);
+			} else if (mode == 1u && len >= 16u) {
+				/* Valid 3-byte 0xFF TLV wrapping SR=0 (4-byte payload len) Well-Known URI/Text */
+				size_t pay = (len > 20u) ? (len - 16u) : 4u;
+				if (pay > 500u) pay = 500u;
+				size_t nlen = 7u + pay;
+				size_t p = 0u;
+				raw[p++] = 0x03u; raw[p++] = 0xffu;
+				raw[p++] = (uint8_t)((nlen >> 8) & 0xffu); raw[p++] = (uint8_t)(nlen & 0xffu);
+				raw[p++] = 0xc1u; raw[p++] = 0x01u;
+				raw[p++] = 0u; raw[p++] = 0u;
+				raw[p++] = (uint8_t)((pay >> 8) & 0xffu); raw[p++] = (uint8_t)(pay & 0xffu);
+				raw[p++] = ((r >> 28) & 1u) ? 'U' : 'T';
+				raw[p++] = ((r >> 28) & 1u) ? (uint8_t)((r >> 32) % 40u) : (uint8_t)((r >> 32) % 8u);
+				for (size_t j = 1u; j < pay; j++) {
+					uint8_t b = (uint8_t)(nfc_fuzz_u64(&rng) & 0x7fu);
+					raw[p++] = (b == 0u) ? '"' : b;
+				}
+				raw[p++] = 0xfeu;
+				len = p;
+			} else {
+				/* Round-trip encode_ndef_uri / encode_ndef_text with tricky chars */
+				char txt[128];
+				size_t tl = 4u + (size_t)((r >> 28) % 96u);
+				for (size_t j = 0u; j < tl; j++) {
+					static const char alph[] = "abcXYZ012\"\\\n\t/:._-";
+					txt[j] = alph[nfc_fuzz_u64(&rng) % (sizeof(alph) - 1u)];
+				}
+				txt[tl] = '\0';
+				uint32_t elen = 0u;
+				int erc = ((r >> 36) & 1u)
+				    ? rwnfc_encode_ndef_uri("https://nx789j.local/\"x\"", raw, sizeof(raw), &elen)
+				    : rwnfc_encode_ndef_text("en", txt, raw, sizeof(raw), &elen);
+				assert(erc == 0 && elen > 4u);
+				len = elen;
+			}
+			struct rwnfc_ndef_parsed np;
+			if (rwnfc_parse_ndef_tlv(raw, len, &np) && np.valid) {
+				ndef_ok++;
+				size_t jcap = 64u + (size_t)((r >> 40) % (sizeof(resp) - 64u));
+				int jr = rwnfc_format_tag_json(&tag, &np, resp, jcap);
+				assert(jr > 0 && strlen(resp) < jcap);
+				rwnfc_serve_on_tag_activated(&sv, &tag, &np, now_ms);
+			}
+		} else if (act == 1u) {
+			/* Blocked Apple Pay / EMV / eSE AID attack over --serve IPC (short & extended Lc) */
+			int slot = rwnfc_serve_accept_slot(&sv, (int)(30u + (step & 31u)), now_ms);
+			if (slot >= 0) {
+				char cmdline[128];
+				snprintf(cmdline, sizeof(cmdline), "APDU %s\n", fuzz_blocked_hex[(r >> 16) % 6u]);
+				uint32_t prev_tx = card.tx_calls;
+				uint32_t prev_blk = bctx.blocked_aid_hits;
+				int rl = rwnfc_serve_feed_client(&sv, (uint32_t)slot, (const uint8_t *)cmdline,
+				    strlen(cmdline), now_ms, &bctx, &info, resp, sizeof(resp));
+				assert(rl > 0 && strstr(resp, "blocked_aid") != NULL);
+				assert(card.tx_calls == prev_tx && bctx.blocked_aid_hits == prev_blk + 1u);
+				rwnfc_serve_release_slot(&sv, (uint32_t)slot);
+			}
+		} else if (act == 2u) {
+			/* Multi-client partial chunk / NUL / oversize flood */
+			int slot = rwnfc_serve_accept_slot(&sv, (int)(64u + (step & 31u)), now_ms);
+			if (slot >= 0) {
+				uint8_t chunk[600];
+				uint32_t kind = (uint32_t)((r >> 16) & 3u);
+				if (kind == 0u) {
+					/* Split valid command across 2 chunks */
+					assert(rwnfc_serve_feed_client(&sv, (uint32_t)slot, (const uint8_t *)"PI", 2u,
+					    now_ms, &bctx, &info, resp, sizeof(resp)) == 0);
+					int rl = rwnfc_serve_feed_client(&sv, (uint32_t)slot, (const uint8_t *)"NG\n", 3u,
+					    now_ms + 1u, &bctx, &info, resp, sizeof(resp));
+					assert(rl > 0 && strstr(resp, "\"ok\":true") != NULL);
+					ipc_ok++;
+				} else if (kind == 1u) {
+					/* Oversized flood (>512 B) -> -EMSGSIZE */
+					memset(chunk, 'Z', 530u);
+					assert(rwnfc_serve_feed_client(&sv, (uint32_t)slot, chunk, 530u,
+					    now_ms, &bctx, &info, resp, sizeof(resp)) == -EMSGSIZE);
+					drops++;
+				} else if (kind == 2u) {
+					/* NUL-byte injection -> -EMSGSIZE */
+					chunk[0] = 'T'; chunk[1] = 0u; chunk[2] = 'G'; chunk[3] = '\n';
+					assert(rwnfc_serve_feed_client(&sv, (uint32_t)slot, chunk, 4u,
+					    now_ms, &bctx, &info, resp, sizeof(resp)) == -EMSGSIZE);
+					drops++;
+				} else {
+					/* Random malformed line with bad hex or unknown command */
+					const char *bad = ((r >> 20) & 1u) ? "APDU +0A40400\n" : "NOPE_CMD 123\n";
+					int rl = rwnfc_serve_feed_client(&sv, (uint32_t)slot, (const uint8_t *)bad,
+					    strlen(bad), now_ms, &bctx, &info, resp, sizeof(resp));
+					assert(rl > 0 && strstr(resp, "\"ok\":false") != NULL);
+					ipc_ok++;
+				}
+				rwnfc_serve_release_slot(&sv, (uint32_t)slot);
+			} else {
+				assert(slot == -EBUSY);
+			}
+		} else if (act == 3u) {
+			/* Legitimate non-payment APDU (T4T NDEF AID D2760000850101) */
+			int slot = rwnfc_serve_accept_slot(&sv, (int)(96u + (step & 15u)), now_ms);
+			if (slot >= 0) {
+				const char *ok_apdu = "APDU 00A4040007D276000085010100\n";
+				int rl = rwnfc_serve_feed_client(&sv, (uint32_t)slot, (const uint8_t *)ok_apdu,
+				    strlen(ok_apdu), now_ms, &bctx, &info, resp, sizeof(resp));
+				assert(rl > 0 && strstr(resp, "\"sw\":\"9000\"") != NULL);
+				ipc_ok++;
+				if ((r >> 20) & 1u) rwnfc_serve_release_slot(&sv, (uint32_t)slot);
+			}
+		} else if (act == 4u) {
+			/* STATUS / TAG / DEACTIVATE with tight resp_cap */
+			size_t cap = 64u + (size_t)((r >> 16) % (sizeof(resp) - 64u));
+			static const char *const qcmds[3] = { "STATUS\n", "TAG\n", "DEACTIVATE\n" };
+			int rl = rwnfc_ipc_handle_line_ex(&bctx, &info, &sv.last_tag, &sv.last_ndef,
+			    &sv, now_ms, qcmds[(r >> 24) % 3u], resp, cap);
+			assert(rl > 0 && strlen(resp) < cap);
+			ipc_ok++;
+		} else {
+			/* Housekeeping idle client & stale tag eviction */
+			int ev_fds[4] = { -1, -1, -1, -1 };
+			uint32_t ev_cnt = 0u;
+			(void)rwnfc_serve_housekeep(&sv, now_ms, ev_fds, 4u, &ev_cnt);
+			assert(ev_cnt <= RWNFC_IPC_MAX_CLIENTS && sv.active_clients <= RWNFC_IPC_MAX_CLIENTS);
+		}
+		assert(card.blocked_leaks == 0u);
+		assert(sv.active_clients <= RWNFC_IPC_MAX_CLIENTS);
+	}
+	uint32_t blk_total = bctx.blocked_aid_hits - blk_start;
+	assert(card.blocked_leaks == 0u && blk_total > 4000u && ndef_ok > 2000u && ipc_ok > 5000u && drops > 1000u);
+	printf("[PASS] Wave-13 50,000-step strict UBSan/ASan --serve/NDEF/AID fuzz (blk_aid=%u [0 leaks], ndef=%u, ipc=%u, drops=%u) clean\n",
+	    blk_total, ndef_ok, ipc_ok, drops);
+}
+
 int main(void)
 {
 	test_sn300_primary_flow();
@@ -1574,6 +1837,7 @@ int main(void)
 	test_t5t_iso15693_uri_rtd_and_corenfc_ipc();
 	test_serve_backpressure_idle_and_multitag_cleanup();
 	test_wave10_50k_nfc_nci_state_machine_fuzz();
+	test_wave13_50k_nfcd_bridge_serve_malformed_aid_fuzz();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }
@@ -1591,7 +1855,7 @@ def main() -> int:
         cmd = [
             cc, "-std=gnu11", "-O1", "-g",
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer",
             "-DNFCD_BRIDGE_HOST_TEST",
             "-I", str(NFC_H.parent),
             str(NFC_C), str(BRIDGE_C), str(harness),

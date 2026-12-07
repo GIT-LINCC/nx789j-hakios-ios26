@@ -24,8 +24,10 @@ import hashlib
 import html
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -2208,7 +2210,122 @@ def run_diff_offline_fixture_suite() -> dict[str, Any]:
     }
 
 
+def run_bundle_offline_fixture_suite() -> dict[str, Any]:
+    """Run self-contained signed bundle export + 7-point tamper-rejection offline CI suite."""
+    guard_ok, guard_errs = run_readonly_guard_selftest()
+    results: list[dict[str, Any]] = []
+    all_ok = len(guard_errs) == 0
+    total_assertions = guard_ok
+
+    def _resign_dir(dst: Path) -> None:
+        man_p = dst / "bundle_manifest.json"
+        man = json.loads(man_p.read_text(encoding="utf-8"))
+        arts = []
+        for a in man.get("artifacts", []):
+            raw = (dst / a["path"]).read_bytes()
+            arts.append({"path": a["path"], "bytes": len(raw), "sha256": _sha256_bytes(raw)})
+        man["artifacts"] = arts
+        mb = (json.dumps(man, indent=2, sort_keys=False) + "\n").encode("utf-8")
+        man_p.write_bytes(mb)
+        entries = sorted(
+            [(a["path"], a["sha256"]) for a in arts] + [("bundle_manifest.json", _sha256_bytes(mb))],
+            key=lambda x: x[0],
+        )
+        (dst / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
+
+    with tempfile.TemporaryDirectory(prefix="usbnfc_bundle_ci_") as td:
+        root = Path(td)
+        pos_cases = (
+            ("bundle-live-v58w7-pass", verify_snapshot(build_offline_fixtures()["live-nx789j-v58w7-6sysctl"][0], source="offline-fixture:live-nx789j-v58w7-6sysctl")),
+            ("bundle-series-soak-pass", verify_series(build_series_offline_fixtures()["series-thermal-ramp-pass"][0], source="offline-fixture:series-thermal-ramp-pass")),
+            ("bundle-serial-boot-pass", verify_serial_log(build_serial_offline_fixtures()["serial-cold-boot-pass"][0], source="offline-fixture:serial-cold-boot-pass")),
+            ("bundle-diff-compare-pass", run_diff_offline_fixture_suite()),
+        )
+        base_dir = root / "bundle-live-v58w7-pass"
+        for name, obj in pos_cases:
+            bdir = root / name
+            export_usbnfc_bundle(obj, bdir, wave_name="v58-bundle-ci")
+            vres = verify_usbnfc_bundle(bdir, require_pass=True)
+            total_assertions += vres["checks_total"]
+            matched = vres["verdict"] == "PASS" and vres["checks_passed"] == 7 and vres["checks_failed"] == 0
+            if not matched:
+                all_ok = False
+            results.append({
+                "fixture": name,
+                "expect_pass": True,
+                "expected_fail_code": None,
+                "verdict": vres["verdict"],
+                "failed_codes": vres["failed_codes"],
+                "matched": matched,
+            })
+
+        tamper_cases = (
+            ("bundle-tamper-hash",
+             lambda d: (d / "usbnfc_report.md").write_bytes((d / "usbnfc_report.md").read_bytes() + b"x"),
+             False, False, "sha256sums_and_manifest_verified"),
+            ("bundle-tamper-untracked",
+             lambda d: (d / "rogue.txt").write_bytes(b"untracked\n"),
+             False, False, "no_untracked_files_in_bundle"),
+            ("bundle-tamper-crlf",
+             lambda d: (d / "usbnfc_report.md").write_bytes((d / "usbnfc_report.md").read_bytes().replace(b"\n", b"\r\n")),
+             True, False, "pure_lf_all_text_artifacts"),
+            ("bundle-tamper-external-url",
+             lambda d: (d / "usbnfc_report.html").write_bytes((d / "usbnfc_report.html").read_bytes().replace(b"</body>", b"<!-- https://cdn.example --></body>")),
+             True, False, "html_zero_external_urls_and_scripts"),
+            ("bundle-tamper-script-xss",
+             lambda d: (d / "usbnfc_report.html").write_bytes((d / "usbnfc_report.html").read_bytes().replace(b"</body>", b"<script>alert(1)</script></body>")),
+             True, False, "html_zero_external_urls_and_scripts"),
+            ("bundle-tamper-not-readonly",
+             lambda d: (d / "usbnfc_verdict.json").write_bytes((d / "usbnfc_verdict.json").read_bytes().replace(b'"readonly": true', b'"readonly": false')),
+             True, False, "json_contracts_parseable_and_readonly"),
+            ("bundle-tamper-safety-gate",
+             lambda d: (d / "bundle_manifest.json").write_bytes((d / "bundle_manifest.json").read_bytes().replace(b'"overall_pass": true', b'"overall_pass": false')),
+             True, True, "manifest_safety_and_verdict_gate"),
+        )
+        for name, mut_fn, resign, req_p, exp_code in tamper_cases:
+            tdst = root / name
+            shutil.copytree(base_dir, tdst)
+            mut_fn(tdst)
+            if resign:
+                _resign_dir(tdst)
+            vres = verify_usbnfc_bundle(tdst, require_pass=req_p)
+            total_assertions += vres["checks_total"]
+            matched = vres["verdict"] == "FAIL" and exp_code in vres["failed_codes"]
+            if not matched:
+                all_ok = False
+            results.append({
+                "fixture": name,
+                "expect_pass": False,
+                "expected_fail_code": exp_code,
+                "verdict": vres["verdict"],
+                "failed_codes": vres["failed_codes"],
+                "matched": matched,
+            })
+
+    passed = sum(1 for r in results if r["matched"])
+    failed = len(results) - passed
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "bundle-all",
+        "source": "offline-fixture:bundle-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly_guard_checks": guard_ok,
+        "readonly_guard_errors": guard_errs,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "checks_total": len(results),
+        "fixtures_passed": passed,
+        "fixtures_total": len(results),
+        "assertions_total": total_assertions,
+        "results": results,
+    }
+
+
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
+    if name == "bundle-all":
+        return run_bundle_offline_fixture_suite()
     if name == "diff-all":
         return run_diff_offline_fixture_suite()
     sfix = build_series_offline_fixtures()
@@ -2221,7 +2338,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            all_names = ", ".join(["all", "series-all", "serial-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
+            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", "bundle-all", *fixtures.keys(), *sfix.keys(), *serfix.keys()])
             raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
@@ -2586,7 +2703,7 @@ def export_usbnfc_bundle(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="NX789J strictly read-only USB-C & NFC live verifier")
-    ap.add_argument("--offline-fixture", help="Offline fixture: all, series-all, serial-all, diff-all")
+    ap.add_argument("--offline-fixture", help="all, series-all, serial-all, diff-all, bundle-all")
     ap.add_argument("--stdin", action="store_true", help="Read combined sysctl output from stdin")
     ap.add_argument("--bundle-file", help="Read combined sysctl output from file")
     ap.add_argument("--series-file", help="Read multi-sample NDJSON or '--- SAMPLE ---' capture file")
