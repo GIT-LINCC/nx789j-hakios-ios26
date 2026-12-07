@@ -24,8 +24,10 @@ Auto-discovered by `scripts/cam_eval/fleet_dashboard.py` (`--run-all-offline-ci 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import html
+import io
 import json
 import math
 import pathlib
@@ -838,6 +840,16 @@ def get_single_fixtures() -> Dict[str, Tuple[str, str, str, bool]]:
             "dark",
             True,
         ),
+        "live-v58-wave13-dark": (
+            _mk_stats(
+                state="suspended", svc="400@5:18", sub="0x0", dark=1, ind=4415,
+                accel_c=3626, gyro_c=0, als_c=331, mag_c=0,
+                accel_mg="(28,54,992,a=3)", mag_ut=None, rpc_rerr=1, rpc_pst="1/321",
+            ),
+            "",
+            "dark",
+            True,
+        ),
         "fault-bright-suspended": (_mk_stats(state="suspended", dark=0, sub="0x3"), "", "any", False),
         "fault-missing-mag-suid": (_mk_stats(mag_missing=True), "", "any", False),
         "fault-qerr-spike": (_mk_stats(qerr=3), "", "any", False),
@@ -1095,6 +1107,30 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         "[6.20] [redwood26-location] Compass CoreLocation heading bridge armed (hooks=7, abi88=1)\n"
         "[6.21] [redwood26-location] Compass CoreMotion fallback armed (hooks=7, dm_abi=1)\n"
     )
+    good_v58_wave13_com6_boot = (
+        "[0.14] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)\n"
+        "[0.23] torch: level 3 (SM8750 SPMI v7 / PM8550 0x1ee): iOS /dev/redwood-torch service\n"
+        "[0.25] rm-fan: ready (OFF at boot, 0 hw writes; pwm190=a611/o0; 0x1ee hard-skipped)\n"
+        "[0.26] periph-rm: 0x1ee HARD-SKIPPED (flash LED)\n"
+        "[0.30] bt: powered down (BT_EN=0 only, s7i/shared_rails untouched, err=0)\n"
+        "[1.18] sensors: FastRPC sensorspd active (dom=1, ext4=1, json=52, reg_files=321, dma=0xb9808000)\n"
+        "[1.22] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=0, found=0/5, tx=11 resp=11 ind=11 err=0)\n"
+        "[1.28] mpss-m1: === START M1+M2 RESIDENT+UIM/NAS MPSS MODE (mode=6, ZERO LUN5 writes) ===\n"
+        "[1.32] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=1/5, tx=12 resp=12 ind=14 err=0)\n"
+        "[1.36] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=3/5, tx=14 resp=14 ind=18 err=0)\n"
+        "[1.41] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=4/5, tx=16 resp=16 ind=21 err=0)\n"
+        "sensors:   accel         suid=424d9ff8d50e42b6:e8118510b84e37ce (n=1) name=\"?\" vendor=\"?\" st=0 rates=0 plc=0(0,0,0,0)\n"
+        "sensors:   gyro          suid=424d9ff8d50e42b6:e8118510b84e3a76 (n=1) name=\"bmi26x\" vendor=\"BOSCH\" st=0 rates=3 plc=12(100,100,100,0)\n"
+        "sensors:   ambient_light suid=4895ecea146f6a22:2a462eac2a9a1172 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=3 plc=0(0,0,0,0)\n"
+        "sensors:   proximity     suid=4895ecea14996a44:2a462eac2a9a1477 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=0 plc=0(0,0,0,0)\n"
+        "sensors:   mag           suid=ebd5604d09d379bc:a54dcf30ec041e0f (n=1) name=\"ak0991x\" vendor=\"akm\" st=0 rates=5 plc=12(0,0,0,0)\n"
+        "[1.42] sensors: subscribed accel (continuous, 20000 mHz)\n"
+        "[4.05] [redwood26-sensors] ready dev=8 vhid=0x10c09ca00/0x10d09bca0/0x10c09c780/0x10d248000\n"
+        "[4.10] [redwood26-sensors] imu slot=0 hz=0->20\n"
+        "[18.0] sensors: unsubscribed accel (panel-off)\n"
+        "[18.0] sensors: unsubscribed ambient_light (panel-off)\n"
+        "[24.0] [redwood26-sensors] imu slot=0 hz=20->0\n"
+    )
     neg_logs = {
         "fault_missing_4service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion Redwood gyro Redwood compass ready\n",
         "fault_vhid_null_4th_fusion_ptr": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=16 resp=16 ind=21 err=0)\n[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x0\n",
@@ -1119,6 +1155,7 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         ("boot_kernel_only_com6", good_kernel_com6),
         ("live_v58_wave8_measure_oslog", good_v58_wave8_measure),
         ("live_v58_wave9_com6_progressive", good_v58_wave9_com6_progressive),
+        ("live_v58_wave13_com6_boot", good_v58_wave13_com6_boot),
     ):
         r = verify_serial_log(txt, label=name)
         assertions_total += r["checks_passed"] + r["checks_failed"]
@@ -1164,24 +1201,75 @@ def _verdict_rank(obj: Dict[str, Any]) -> int:
     return 0
 
 
+def _load_compare_input(
+    path: pathlib.Path,
+    *,
+    side: str,
+    verify_signed_inputs: bool = False,
+    audit_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Load one `--compare` endpoint (flat JSON or signed bundle dir / verdict.json) with optional 8-gate pre-verification."""
+    if audit_meta is not None:
+        audit_meta.setdefault("signed_inputs_verified", 0)
+        audit_meta.setdefault("input_integrity_errors", [])
+
+    bdir: Optional[pathlib.Path] = None
+    vpath = path
+    if path.is_dir() and not path.is_symlink():
+        bdir = path
+        vpath = path / "verdict.json"
+    elif path.is_file() and not path.is_symlink() and path.name == "verdict.json":
+        if (path.parent / "bundle_manifest.json").exists() or (path.parent / "SHA256SUMS.txt").exists():
+            bdir = path.parent
+
+    if bdir is not None and verify_signed_inputs:
+        vres = verify_sensors_bundle(bdir, require_pass=False)
+        if not vres.get("overall_pass"):
+            top = (vres.get("failures") or ["bundle_verify_failed"])[0]
+            err = f"SIGNED_INPUT_TAMPERED:{side}:{bdir.name}({top})"
+            if audit_meta is not None:
+                audit_meta["input_integrity_errors"].append(err)
+            try:
+                return json.loads(vpath.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        if audit_meta is not None:
+            audit_meta["signed_inputs_verified"] += 1
+
+    return json.loads(vpath.read_text(encoding="utf-8"))
+
+
 def compare_sensor_reports(
     base: Dict[str, Any],
     cand: Dict[str, Any],
     label: str = "compare",
+    *,
+    verify_signed_inputs: bool = False,
+    signed_inputs_verified: int = 0,
+    input_integrity_errors: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Compare baseline vs candidate nx789j.sensors_arkit.{verify,series,serial}.v1 reports.
 
-    Fail-closed on any safety breach, verdict regression, check failure increase,
+    Fail-closed on any safety breach, signed-input tamper, verdict regression, check failure increase,
     SUID loss, QMI/bad/tx_err/ovf growth, dark-screen standby violation, or missed tamper guard.
     """
     checks: List[Dict[str, Any]] = []
     blocking: List[str] = []
     improvements: List[str] = []
+    integ_errs = list(input_integrity_errors or [])
 
     def add_chk(name: str, ok: bool, detail: str, reason_code: Optional[str] = None) -> None:
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
         if not ok:
             blocking.append(reason_code or f"{name}: {detail}")
+
+    if verify_signed_inputs or integ_errs:
+        add_chk(
+            "signed_inputs_integrity",
+            len(integ_errs) == 0,
+            f"verified_bundles={signed_inputs_verified}" if not integ_errs else "; ".join(integ_errs[:3]),
+            "SIGNED_INPUT_TAMPERED",
+        )
 
     b_schema = str(base.get("schema") or "")
     c_schema = str(cand.get("schema") or "")
@@ -1278,6 +1366,8 @@ def compare_sensor_reports(
         "cand_checks_passed": c_pass,
         "base_checks_failed": b_fail,
         "cand_checks_failed": c_fail,
+        "signed_inputs_verified": signed_inputs_verified,
+        "input_integrity_errors": integ_errs,
         "blocking_reasons": blocking,
         "failures": list(blocking),
         "improvements": improvements,
@@ -1349,6 +1439,51 @@ def run_offline_diff_suite() -> Dict[str, Any]:
         neg_guards[name] = "CAUGHT" if caught else "MISSED"
         if not caught:
             failures.append(f"diff negative {name} was NOT caught!")
+
+    # Dual-end signed-bundle compare + 8-gate --verify-signed-inputs tamper guard
+    with tempfile.TemporaryDirectory(prefix="sensors_diff_signed_") as td:
+        tdp = pathlib.Path(td)
+        b_dir = tdp / "base_bundle"
+        c_dir = tdp / "cand_bundle"
+        export_sensors_bundle(base_single, b_dir, wave_name="v58-wave6")
+        export_sensors_bundle(cand_live, c_dir, wave_name="v58-wave13")
+
+        m_ok: Dict[str, Any] = {}
+        b_ld = _load_compare_input(b_dir, side="base", verify_signed_inputs=True, audit_meta=m_ok)
+        c_ld = _load_compare_input(c_dir, side="cand", verify_signed_inputs=True, audit_meta=m_ok)
+        r_sok = compare_sensor_reports(
+            b_ld, c_ld, label="signed_bundles_verified_compare",
+            verify_signed_inputs=True,
+            signed_inputs_verified=m_ok.get("signed_inputs_verified", 0),
+            input_integrity_errors=m_ok.get("input_integrity_errors", []),
+        )
+        assertions_total += r_sok["checks_passed"] + r_sok["checks_failed"]
+        scenarios_out["signed_bundles_verified_compare"] = {
+            "verdict": r_sok["verdict"],
+            "checks": r_sok["checks_passed"],
+            "signed_verified": r_sok["signed_inputs_verified"],
+        }
+        if not (r_sok["overall_pass"] and r_sok["signed_inputs_verified"] == 2):
+            failures.append(f"diff signed_bundles_verified_compare failed: {r_sok}")
+
+        # Negative guard: 1-byte tamper in candidate signed bundle must fail closed SIGNED_INPUT_TAMPERED
+        c_raw = bytearray((c_dir / "report.html").read_bytes())
+        c_raw[-2] ^= 0x20
+        (c_dir / "report.html").write_bytes(bytes(c_raw))
+        m_bad: Dict[str, Any] = {}
+        b_ld2 = _load_compare_input(b_dir, side="base", verify_signed_inputs=True, audit_meta=m_bad)
+        c_ld2 = _load_compare_input(c_dir, side="cand", verify_signed_inputs=True, audit_meta=m_bad)
+        r_sbad = compare_sensor_reports(
+            b_ld2, c_ld2, label="reg_signed_compare_tampered_cand",
+            verify_signed_inputs=True,
+            signed_inputs_verified=m_bad.get("signed_inputs_verified", 0),
+            input_integrity_errors=m_bad.get("input_integrity_errors", []),
+        )
+        assertions_total += r_sbad["checks_passed"] + r_sbad["checks_failed"]
+        caught_s = (not r_sbad["overall_pass"]) and ("SIGNED_INPUT_TAMPERED" in r_sbad["blocking_reasons"])
+        neg_guards["reg_signed_compare_tampered_cand"] = "CAUGHT" if caught_s else "MISSED"
+        if not caught_s:
+            failures.append(f"diff negative reg_signed_compare_tampered_cand was NOT caught: {r_sbad}")
 
     c_fail = len(failures)
     return {
@@ -2179,7 +2314,7 @@ def verify_sensors_bundle(
     bundle_dir: pathlib.Path,
     require_pass: bool = False,
 ) -> Dict[str, Any]:
-    """Strictly read-only 7-check anti-tamper auditor (`nx789j.sensors_arkit.bundle_verify.v1`)."""
+    """Strictly read-only 8-check anti-tamper auditor (`nx789j.sensors_arkit.bundle_verify.v1`)."""
     checks: List[Dict[str, Any]] = []
     failures: List[str] = []
 
@@ -2384,6 +2519,51 @@ def verify_sensors_bundle(
         f"safety_ok={saf_ok} man_pass={man_pass} ver_pass={ver_pass} require_pass={require_pass}",
     )
 
+    # 8. Cross-artifact verdict.json <-> trend.csv semantic parity (catches forged re-signed CSV drift)
+    csv_path = bundle_dir / "trend.csv" if dir_ok else None
+    is_trend_with_pts = (
+        isinstance(verdict_obj, dict)
+        and verdict_obj.get("schema") == TREND_SCHEMA
+        and isinstance(verdict_obj.get("points"), list)
+        and len(verdict_obj["points"]) > 0
+    )
+    if not dir_ok or not verdict_obj:
+        add_chk("bundle_trend_csv_semantic_match", False, "verdict_unavailable")
+    elif is_trend_with_pts:
+        csv_errs: List[str] = []
+        if csv_path is None or csv_path.is_symlink() or not csv_path.is_file():
+            csv_errs.append("MISSING_TREND_CSV")
+        else:
+            raw_csv = csv_path.read_bytes()
+            if b"\r" in raw_csv:
+                csv_errs.append("CSV_CR_FOUND")
+            try:
+                got_rows = list(csv.reader(io.StringIO(raw_csv.decode("utf-8"))))
+                exp_rows = list(csv.reader(io.StringIO(render_trend_csv(verdict_obj))))
+                if not got_rows or got_rows[0] != exp_rows[0]:
+                    csv_errs.append("CSV_HEADER_MISMATCH")
+                elif len(got_rows) != len(exp_rows):
+                    csv_errs.append(f"CSV_ROW_COUNT_MISMATCH(got={len(got_rows) - 1},exp={len(exp_rows) - 1})")
+                else:
+                    for ridx in range(1, len(exp_rows)):
+                        if got_rows[ridx] != exp_rows[ridx]:
+                            csv_errs.append(f"CSV_ROW_{ridx}_SEMANTIC_DRIFT")
+                            break
+            except Exception as exc:
+                csv_errs.append(f"CSV_PARSE_ERR({exc})")
+        add_chk(
+            "bundle_trend_csv_semantic_match",
+            len(csv_errs) == 0,
+            f"rows={len(verdict_obj['points'])} exact parity" if not csv_errs else "; ".join(csv_errs[:3]),
+        )
+    else:
+        rogue_csv = csv_path is not None and csv_path.exists()
+        add_chk(
+            "bundle_trend_csv_semantic_match",
+            not rogue_csv,
+            "unexpected trend.csv in non-trend bundle" if rogue_csv else "not applicable (non-trend bundle)",
+        )
+
     c_pass = sum(1 for c in checks if c["ok"])
     c_fail = len(checks) - c_pass
     return {
@@ -2525,6 +2705,15 @@ def run_offline_bundle_suite() -> Dict[str, Any]:
 
         # Trap 7: Missing bundle directory
         _check_trap("tamper_missing_bundle_dir", verify_sensors_bundle(root / "does_not_exist", require_pass=True), "bundle_manifest_and_core_valid")
+
+        # Trap 8: Re-signed trend.csv semantic drift vs verdict.json (must be caught by Gate 8 even when hashes match!)
+        t8 = root / "trap_resigned_csv_drift"
+        export_sensors_bundle(pos_reports[4][1], t8, wave_name="v58-wave8-csv-drift")
+        csv_txt = (t8 / "trend.csv").read_text(encoding="utf-8")
+        assert ",FAIL,False," in csv_txt, "expected FAIL row in trend-all CSV fixture"
+        (t8 / "trend.csv").write_text(csv_txt.replace(",FAIL,False,", ",PASS,True,", 1), encoding="utf-8", newline="\n")
+        _resign_bundle_for_tamper_test(t8)
+        _check_trap("tamper_resigned_trend_csv_semantic_drift", verify_sensors_bundle(t8, require_pass=True), "bundle_trend_csv_semantic_match")
 
     c_fail = len(failures)
     return {
@@ -2732,12 +2921,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--offline-fixture",
         help="Run deterministic offline fixtures:\n  all | series-all | serial-all | diff-all | trend-all | bundle-all |\n  boot-idle | compass-active | live-v58-wave6-compass | live-v58-wave7-dark-standby | live-v58-wave8-measure | measure-arkit-active | dark-standby",
     )
-    p.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, help="Read-only cross-wave regression comparison (exit 2 on regression)")
+    p.add_argument("--compare", nargs=2, metavar=("BASE", "CAND"), type=pathlib.Path, help="Read-only cross-wave regression comparison across flat JSON or signed bundle dirs (exit 2 on regression)")
     p.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Read-only chronological multi-wave trend ledger (exit 2 on regression)")
     p.add_argument("--trend-dir", type=pathlib.Path, default=None, help="Recursively discover wave JSON / signed bundle verdicts in natural wave order for --trend (signed bundles preferred on same-wave dedup)")
-    p.add_argument("--verify-signed-inputs", action="store_true", help="With --trend / --trend-dir, enforce 7-gate verify_sensors_bundle() pre-verification on all signed bundles (fail-closed RC=2 on any tamper)")
+    p.add_argument("--verify-signed-inputs", action="store_true", help="With --compare / --trend / --trend-dir, enforce 8-gate verify_sensors_bundle() pre-verification on all signed bundles (fail-closed RC=2 on any tamper)")
     p.add_argument("--csv-out", type=pathlib.Path, default=None, help="Write RFC-4180 pure-LF CSV evolution ledger (for --trend / --trend-dir / trend-all)")
-    p.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Read-only 7-check anti-tamper audit of a signed bundle dir (exit 2 on fail)")
+    p.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Read-only 8-check anti-tamper audit of a signed bundle dir (exit 2 on fail)")
     p.add_argument("--export-bundle", type=pathlib.Path, default=None, help="Export self-contained pure-LF signed archive bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt)")
     p.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle_manifest.overall_pass == true")
     p.add_argument("--wave-name", default=None, help="Optional wave label recorded in bundle_manifest.json (for --export-bundle)")
@@ -2827,9 +3016,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.com7 or args.com7_series is not None:
                 raise ValueError("--compare cannot be combined with --com7 / --com7-series")
             exit_code_on_fail = 2
-            base_obj = json.loads(args.compare[0].read_text(encoding="utf-8"))
-            cand_obj = json.loads(args.compare[1].read_text(encoding="utf-8"))
-            report = compare_sensor_reports(base_obj, cand_obj, label=f"compare:{args.compare[0].name}->{args.compare[1].name}")
+            cmp_meta: Dict[str, Any] = {}
+            base_obj = _load_compare_input(
+                args.compare[0], side="base",
+                verify_signed_inputs=args.verify_signed_inputs, audit_meta=cmp_meta,
+            )
+            cand_obj = _load_compare_input(
+                args.compare[1], side="cand",
+                verify_signed_inputs=args.verify_signed_inputs, audit_meta=cmp_meta,
+            )
+            report = compare_sensor_reports(
+                base_obj, cand_obj,
+                label=f"compare:{args.compare[0].name}->{args.compare[1].name}",
+                verify_signed_inputs=args.verify_signed_inputs,
+                signed_inputs_verified=cmp_meta.get("signed_inputs_verified", 0),
+                input_integrity_errors=cmp_meta.get("input_integrity_errors", []),
+            )
         elif args.offline_fixture:
             fx = args.offline_fixture.strip()
             if fx == "series-all":

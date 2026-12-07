@@ -175,6 +175,8 @@ def gate1_static_and_lf() -> None:
         "RW_SNSIOC_ACCEL_CTL",
         "RW_SNSIOC_GYRO_CTL",
         "RW_SNSIOC_MAG_CTL",
+        "rw_sensors_imu_poll_sleep_us",
+        "rw_sensors_imu_backoff_step",
     ):
         assert tok in bridge_txt, f"Missing expected bridge token {tok!r}"
     assert "/System/Library/PrivateFrameworks/" not in bridge_txt, "PrivateFrameworks hard link forbidden"
@@ -198,7 +200,7 @@ def gate1_static_and_lf() -> None:
 
 
 def gate2_kernel_imu_rings(compilers: list[tuple[str, str]]) -> None:
-    print("[2/5] Testing kernel redwood_sensors.{c,h} on-demand IMU rings, dark-screen & dual-compiler + 4T TSan...")
+    print("[2/5] Testing kernel redwood_sensors.{c,h} on-demand IMU rings, dark-screen & dual-compiler + 8T TSan...")
     code = f'#include "{SENSORS_C.as_posix()}"\n' + r'''
 #include <assert.h>
 #include <inttypes.h>
@@ -424,32 +426,32 @@ int main(void) {
     rw_ssc_mount_matrix_identity(ctx.mat);
     ctx.orient_hits = 0u;
 
-    pthread_t th[4];
-    struct worker_arg wa[4];
-    for (uint32_t t = 0; t < 4u; t++) {
+    pthread_t th[8];
+    struct worker_arg wa[8];
+    for (uint32_t t = 0; t < 8u; t++) {
         wa[t].ctx = &ctx;
         wa[t].tid = t;
-        wa[t].steps = 6250u;
+        wa[t].steps = 5000u;
         wa[t].dark_hits = 0u;
         assert(pthread_create(&th[t], NULL, kernel_worker, &wa[t]) == 0);
     }
     uint32_t total_dark = 0u;
-    for (uint32_t t = 0; t < 4u; t++) {
+    for (uint32_t t = 0; t < 8u; t++) {
         assert(pthread_join(th[t], NULL) == 0);
         total_dark += wa[t].dark_hits;
     }
     pthread_mutex_destroy(&ctx.mu);
-    assert(total_dark > 5000u);
-    printf("TSAN_KERNEL_4T_25K_OK");
+    assert(total_dark > 10000u);
+    printf("TSAN_KERNEL_8T_40K_OK");
     return 0;
 }
 '''
     _, tsan_tcs = run_tsan_c(compilers, tsan_code, inc_dirs=[SENSORS_C.parent])
-    print(f"{out} [dual-UBSan={'+'.join(tcs)}, 4T-TSan-25k={'+'.join(tsan_tcs)}]")
+    print(f"{out} [dual-UBSan={'+'.join(tcs)}, 8T-TSan-40k={'+'.join(tsan_tcs)}]")
 
 
 def gate3_sensors_bridge_helpers(compilers: list[tuple[str, str]]) -> None:
-    print("[3/5] Testing libredwood26_sensors.dylib 4-service HID bridge, SPU fusion & dual-compiler + 4T TSan...")
+    print("[3/5] Testing libredwood26_sensors.dylib 4-service HID bridge, adaptive backoff, SPU fusion & dual-compiler + 8T TSan...")
     spec = importlib.util.spec_from_file_location("build_sensors_bridge_t114", str(BRIDGE_PY))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -589,9 +591,46 @@ int main(void) {
             float eqn = sqrtf(erep.qx*erep.qx + erep.qy*erep.qy + erep.qz*erep.qz + erep.qw*erep.qw);
             assert(isfinite(eqn) && eqn > 0.999f && eqn < 1.001f);
         }
+        /* Wave 8: Adaptive empty-batch dark-screen backoff state machine unit + saturation + rebound tests */
+        {
+            uint32_t streak = 0u;
+            /* Active streaming: stays 10 ms forever */
+            for (int k = 0; k < 50; k++) {
+                assert(rw_sensors_imu_backoff_step(&streak, true, false) == RW_IMU_POLL_ACTIVE_US);
+                assert(streak == 0u);
+            }
+            /* Consecutive empty batches: 1..9 -> 10ms, 10..24 -> 100ms, >=25 -> 250ms (saturated at 1000) */
+            for (uint32_t k = 1u; k <= 35u; k++) {
+                uint32_t slp = rw_sensors_imu_backoff_step(&streak, false, false);
+                assert(streak == k);
+                if (k < 10u) {
+                    assert(slp == RW_IMU_POLL_ACTIVE_US);
+                } else if (k < 25u) {
+                    assert(slp == RW_IMU_POLL_IDLE_MID_US);
+                } else {
+                    assert(slp == RW_IMU_POLL_IDLE_DEEP_US);
+                }
+            }
+            /* Saturation check: never overflows uint32 */
+            streak = 999u;
+            assert(rw_sensors_imu_backoff_step(&streak, false, false) == RW_IMU_POLL_IDLE_DEEP_US);
+            assert(streak == 1000u);
+            assert(rw_sensors_imu_backoff_step(&streak, false, false) == RW_IMU_POLL_IDLE_DEEP_US);
+            assert(streak == 1000u);
+            /* Immediate rebound on first sample arrival */
+            assert(rw_sensors_imu_backoff_step(&streak, true, false) == RW_IMU_POLL_ACTIVE_US);
+            assert(streak == 0u);
+            /* Immediate rebound on g_imu_cond wakeup signal */
+            streak = 50u;
+            assert(rw_sensors_imu_backoff_step(&streak, false, true) == RW_IMU_POLL_ACTIVE_US);
+            assert(streak == 0u);
+            /* NULL pointer safety */
+            assert(rw_sensors_imu_backoff_step(NULL, false, false) == RW_IMU_POLL_ACTIVE_US);
+            assert(rw_sensors_imu_poll_sleep_us(UINT32_MAX) == RW_IMU_POLL_IDLE_DEEP_US);
+        }
     }
 
-    printf("  PASS: 4-service HID bridge, 23G90 SPU 52 B fusion report, 10-posture gravity & 50,000-step strict Fuzz verified\n");
+    printf("  PASS: 4-service HID bridge, adaptive empty-batch backoff, 23G90 SPU 52 B fusion & 50,000-step strict Fuzz verified\n");
     return 0;
 }
 '''
@@ -602,12 +641,19 @@ int main(void) {
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <time.h>
 
 struct spu_shared {
     pthread_mutex_t mu;
+    pthread_cond_t  cond;
     struct rw_fusion6_state fst;
     struct rw_spu_fusion_report_v3 latest;
     uint32_t seq;
+    uint32_t imu_gen;
+    uint32_t seen_gen;
+    uint32_t empty_streak;
+    uint32_t wake_rebounds;
+    bool     stop_waiter;
 };
 
 struct spu_warg {
@@ -639,6 +685,27 @@ static void *spu_worker(void *p) {
             rw_fusion6_step_gyro(&wa->sh->fst, gx, gy, gz, 0.01f, &rep);
             wa->sh->latest = rep;
             wa->sh->seq++;
+            if ((i & 63u) == 0u) {
+                wa->sh->imu_gen++;
+                pthread_cond_signal(&wa->sh->cond);
+            }
+            pthread_mutex_unlock(&wa->sh->mu);
+            wa->ok_cnt++;
+        } else if (wa->tid == 1u) {
+            /* Exercise adaptive empty-batch backoff + g_imu_cond wakeup rebound under TSan */
+            uint32_t local_st = 30u;
+            assert(rw_sensors_imu_poll_sleep_us(local_st) == RW_IMU_POLL_IDLE_DEEP_US);
+            pthread_mutex_lock(&wa->sh->mu);
+            bool woken = (wa->sh->seen_gen != wa->sh->imu_gen);
+            if (woken) {
+                wa->sh->seen_gen = wa->sh->imu_gen;
+                wa->sh->wake_rebounds++;
+            }
+            uint32_t slp = rw_sensors_imu_backoff_step(&wa->sh->empty_streak, (i & 31u) == 0u, woken);
+            assert(slp == RW_IMU_POLL_ACTIVE_US || slp == RW_IMU_POLL_IDLE_MID_US || slp == RW_IMU_POLL_IDLE_DEEP_US);
+            if (woken) {
+                assert(wa->sh->empty_streak == 0u && slp == RW_IMU_POLL_ACTIVE_US);
+            }
             pthread_mutex_unlock(&wa->sh->mu);
             wa->ok_cnt++;
         } else {
@@ -657,40 +724,104 @@ static void *spu_worker(void *p) {
     return NULL;
 }
 
+/* Dedicated real pthread_cond_timedwait 250ms backoff -> immediate signal wakeup rebound test */
+static void *timedwait_rebound_sleeper(void *p) {
+    struct spu_shared *sh = (struct spu_shared *)p;
+    uint32_t streak = 30u;
+    uint32_t seen = 0u;
+    for (int round = 0; round < 16; round++) {
+        uint32_t slp = rw_sensors_imu_backoff_step(&streak, false, false);
+        assert(slp == RW_IMU_POLL_IDLE_DEEP_US);
+        struct timespec abs_ts;
+        clock_gettime(CLOCK_REALTIME, &abs_ts);
+        uint64_t nsec = (uint64_t)abs_ts.tv_nsec + (uint64_t)slp * 1000ULL;
+        abs_ts.tv_sec += (time_t)(nsec / 1000000000ULL);
+        abs_ts.tv_nsec = (long)(nsec % 1000000000ULL);
+        pthread_mutex_lock(&sh->mu);
+        sh->empty_streak = streak;
+        pthread_cond_signal(&sh->cond); /* tell signaller we are armed */
+        while (seen == sh->imu_gen && !sh->stop_waiter) {
+            (void)pthread_cond_timedwait(&sh->cond, &sh->mu, &abs_ts);
+        }
+        if (seen != sh->imu_gen) {
+            seen = sh->imu_gen;
+            assert(rw_sensors_imu_backoff_step(&streak, false, true) == RW_IMU_POLL_ACTIVE_US);
+            assert(streak == 0u);
+            sh->wake_rebounds++;
+        }
+        pthread_mutex_unlock(&sh->mu);
+        streak = 30u;
+    }
+    return NULL;
+}
+
 int main(void) {
     struct spu_shared sh;
     pthread_mutex_init(&sh.mu, NULL);
+    pthread_cond_init(&sh.cond, NULL);
     rw_fusion6_init(&sh.fst);
     rw_fusion6_feed_accel(&sh.fst, 0, 0, 1000);
     rw_fusion6_step_gyro(&sh.fst, 0, 0, 0, 0.01f, &sh.latest);
     sh.seq = 1u;
+    sh.imu_gen = 0u;
+    sh.seen_gen = 0u;
+    sh.empty_streak = 0u;
+    sh.wake_rebounds = 0u;
+    sh.stop_waiter = false;
 
-    pthread_t th[4];
-    struct spu_warg wa[4];
-    for (uint32_t t = 0; t < 4u; t++) {
+    pthread_t th[8];
+    struct spu_warg wa[8];
+    for (uint32_t t = 0; t < 8u; t++) {
         wa[t].sh = &sh;
         wa[t].tid = t;
-        wa[t].steps = 3125u;
+        wa[t].steps = 3750u;
         wa[t].ok_cnt = 0u;
         assert(pthread_create(&th[t], NULL, spu_worker, &wa[t]) == 0);
     }
     uint32_t total = 0u;
-    for (uint32_t t = 0; t < 4u; t++) {
+    for (uint32_t t = 0; t < 8u; t++) {
         assert(pthread_join(th[t], NULL) == 0);
         total += wa[t].ok_cnt;
     }
+    assert(total == 30000u && sh.seq == 3751u);
+
+    /* Real pthread_cond_timedwait wakeup-rebound timing verification (16 rounds x 250ms timeout MUST complete fast via signal!) */
+    sh.imu_gen = 0u;
+    sh.wake_rebounds = 0u;
+    sh.empty_streak = 0u;
+    sh.stop_waiter = false;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    pthread_t sleeper;
+    assert(pthread_create(&sleeper, NULL, timedwait_rebound_sleeper, &sh) == 0);
+    for (int r = 0; r < 16; r++) {
+        pthread_mutex_lock(&sh.mu);
+        while (sh.empty_streak < 25u) {
+            pthread_cond_wait(&sh.cond, &sh.mu);
+        }
+        sh.empty_streak = 0u;
+        sh.imu_gen++;
+        pthread_cond_signal(&sh.cond);
+        pthread_mutex_unlock(&sh.mu);
+    }
+    assert(pthread_join(sleeper, NULL) == 0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    assert(sh.wake_rebounds == 16u);
+    assert(elapsed_ms < 1500.0); /* 16 x 250ms = 4000ms without immediate wakeup! */
+
+    pthread_cond_destroy(&sh.cond);
     pthread_mutex_destroy(&sh.mu);
-    assert(total == 12500u && sh.seq == 3126u);
-    printf("TSAN_SPU_4T_12500_OK");
+    printf("TSAN_SPU_8T_30K_REBOUND_OK");
     return 0;
 }
 '''
         _, tsan_tcs = run_tsan_c(compilers, tsan_bridge)
-        print(f"{out} [dual-UBSan={'+'.join(tcs)}, 4T-TSan-12.5k={'+'.join(tsan_tcs)}]")
+        print(f"{out} [dual-UBSan={'+'.join(tcs)}, 8T-TSan-30k+rebound={'+'.join(tsan_tcs)}]")
 
 
 def gate4_compass_and_devicemotion(compilers: list[tuple[str, str]]) -> None:
-    print("[4/5] Testing inject_location26.c NX789J Z-offset Compass, CoreMotion ABI & dual-compiler + 4T TSan...")
+    print("[4/5] Testing inject_location26.c NX789J Z-offset Compass, CoreMotion ABI & dual-compiler + 8T TSan...")
     code = f'#define RW_LOCATION_HOST_TEST 1\n#include "{LOC_C.as_posix()}"\n' + r'''
 #include <assert.h>
 
@@ -1000,28 +1131,28 @@ int main(void) {
     assert(rw_compass_update_mag_mut(&sh.st, -20500, 32900, 168700, 3));
     sh.updates = 1u;
 
-    pthread_t th[4];
-    struct loc_warg wa[4];
-    for (uint32_t t = 0; t < 4u; t++) {
+    pthread_t th[8];
+    struct loc_warg wa[8];
+    for (uint32_t t = 0; t < 8u; t++) {
         wa[t].sh = &sh;
         wa[t].tid = t;
-        wa[t].steps = 3125u;
+        wa[t].steps = 3750u;
         wa[t].ok_cnt = 0u;
         assert(pthread_create(&th[t], NULL, loc_worker, &wa[t]) == 0);
     }
     uint32_t total = 0u;
-    for (uint32_t t = 0; t < 4u; t++) {
+    for (uint32_t t = 0; t < 8u; t++) {
         assert(pthread_join(th[t], NULL) == 0);
         total += wa[t].ok_cnt;
     }
     pthread_mutex_destroy(&sh.mu);
-    assert(total == 12500u && sh.updates == 3126u);
-    printf("TSAN_COMPASS_4T_12500_OK");
+    assert(total == 30000u && sh.updates == 3751u);
+    printf("TSAN_COMPASS_8T_30K_OK");
     return 0;
 }
 '''
     _, tsan_tcs = run_tsan_c(compilers, tsan_loc, inc_dirs=[LOC_C.parent])
-    print(f"{out} [dual-UBSan={'+'.join(tcs)}, 4T-TSan-12.5k={'+'.join(tsan_tcs)}]")
+    print(f"{out} [dual-UBSan={'+'.join(tcs)}, 8T-TSan-30k={'+'.join(tsan_tcs)}]")
 
 
 def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
@@ -1055,6 +1186,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert "live-v58-wave6-compass" in j_all["profiles"]
         assert "live-v58-wave7-dark-standby" in j_all["profiles"]
         assert "live-v58-wave8-measure" in j_all["profiles"]
+        assert "live-v58-wave13-dark" in j_all["profiles"]
         assert j_all["negative_guards"].get("fault-bright-suspended") == "CAUGHT"
         assert j_all["negative_guards"].get("fault-hid-65292-5-not-ready") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_all["negative_guards"].values())
@@ -1076,6 +1208,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_log == 0 and j_log["verdict"] == "PASS", f"serial-all failed: {j_log}"
         assert j_log["schema"] == "nx789j.sensors_arkit.serial.v1"
         assert "live_v58_wave9_com6_progressive" in j_log["scenarios"]
+        assert "live_v58_wave13_com6_boot" in j_log["scenarios"]
         for req_ng in (
             "fault_vhid_null_4th_fusion_ptr",
             "fault_real_lun5_write",
@@ -1093,7 +1226,9 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_dif == 0 and j_dif["verdict"] == "PASS", f"diff-all failed: {j_dif}"
         assert j_dif["schema"] == "nx789j.sensors_arkit.diff.v1"
         assert "live_v58_w6_to_w8_measure_recovered" in j_dif["scenarios"]
+        assert "signed_bundles_verified_compare" in j_dif["scenarios"]
         assert j_dif["negative_guards"].get("reg_v58_w8_to_w6_measure_lost") == "CAUGHT"
+        assert j_dif["negative_guards"].get("reg_signed_compare_tampered_cand") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_dif["negative_guards"].values())
 
         rc_trd, j_trd = run_verifier([
@@ -1119,7 +1254,8 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_bnd == 0 and j_bnd["verdict"] == "PASS", f"bundle-all failed: {j_bnd}"
         assert j_bnd["schema"] == "nx789j.sensors_arkit.bundle_verify.v1"
         assert "bundle_trend_all" in j_bnd["scenarios"]
-        assert j_bnd["checks_failed"] == 0 and len(j_bnd["negative_guards"]) == 7
+        assert j_bnd["checks_failed"] == 0 and len(j_bnd["negative_guards"]) == 8
+        assert j_bnd["negative_guards"].get("tamper_resigned_trend_csv_semantic_drift") == "CAUGHT"
         assert all(v == "CAUGHT" for v in j_bnd["negative_guards"].values())
 
         # Direct --compare & --trend CLI positive (RC=0) & regression (RC=2) verification
@@ -1164,9 +1300,9 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_td["signed_inputs_verified"] == 1 and j_td["dedup_dropped"] == 1 and not j_td["input_integrity_errors"], j_td
         assert b"\r" not in (tdp / "trend_dir.csv").read_bytes()
         rc_tdv, j_tdv = run_verifier(["--verify-bundle", str(tdir_bundle), "--require-pass", "--json"])
-        assert rc_tdv == 0 and j_tdv["verdict"] == "PASS" and j_tdv["checks_passed"] == 7, j_tdv
+        assert rc_tdv == 0 and j_tdv["verdict"] == "PASS" and j_tdv["checks_passed"] == 8, j_tdv
 
-        # Explicit --trend with bundle dirs + --verify-signed-inputs
+        # Explicit --trend & --compare with signed bundle dirs + --verify-signed-inputs
         rc_b8, _ = run_verifier([
             "--offline-fixture", "all", "--export-bundle", str(tdp / "bundle_w8_explicit"),
             "--wave-name", "v58-wave8", "--json",
@@ -1177,8 +1313,13 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
             "--verify-signed-inputs", "--json",
         ])
         assert rc_tx == 0 and j_tx["verdict"] == "PASS" and j_tx["signed_inputs_verified"] == 2, j_tx
+        rc_cmps, j_cmps = run_verifier([
+            "--compare", str(tdir / "bundle_w7"), str(tdp / "bundle_w8_explicit"),
+            "--verify-signed-inputs", "--json",
+        ])
+        assert rc_cmps == 0 and j_cmps["verdict"] == "PASS" and j_cmps["signed_inputs_verified"] == 2, j_cmps
 
-        # 1-byte tamper in bundle_w7 MUST fail closed RC=2 under --verify-signed-inputs even when clean flat v58-wave7 exists!
+        # 1-byte tamper in bundle_w7 MUST fail closed RC=2 under --verify-signed-inputs for --trend-dir, --trend, AND --compare!
         (tdir / "V58_wave07.json").write_text(json.dumps(j_all), encoding="utf-8", newline="\n")
         b7_html = bytearray((tdir / "bundle_w7" / "report.html").read_bytes())
         b7_html[-2] ^= 0x20
@@ -1187,6 +1328,8 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_tdb == 2 and j_tdb["overall_pass"] is False and any("SIGNED_INPUT_TAMPERED" in b for b in j_tdb["blocking_reasons"]), j_tdb
         rc_txb, j_txb = run_verifier(["--trend", str(tdir / "bundle_w7"), str(tdp / "bundle_w8_explicit"), "--verify-signed-inputs", "--json"])
         assert rc_txb == 2 and j_txb["overall_pass"] is False, j_txb
+        rc_cmpsb, j_cmpsb = run_verifier(["--compare", str(tdir / "bundle_w7"), str(tdp / "bundle_w8_explicit"), "--verify-signed-inputs", "--json"])
+        assert rc_cmpsb == 2 and j_cmpsb["overall_pass"] is False and "SIGNED_INPUT_TAMPERED" in j_cmpsb["blocking_reasons"], j_cmpsb
 
         empty_tdir = tdp / "empty_tdir"
         empty_tdir.mkdir()
@@ -1211,7 +1354,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
             ])
             assert rc_ex == 0, f"export-bundle failed for {fx_name}"
             rc_vb, j_vb = run_verifier(["--verify-bundle", str(bsub), "--require-pass", "--json"])
-            assert rc_vb == 0 and j_vb["verdict"] == "PASS" and j_vb["checks_passed"] == 7, j_vb
+            assert rc_vb == 0 and j_vb["verdict"] == "PASS" and j_vb["checks_passed"] == 8, j_vb
         assert (tree_dir / "sensors_trend" / "trend.csv").is_file()
         # CLI tamper guard (RC=2) + mutually-exclusive flag guard (RC=2)
         tamper_dir = tdp / "tamper_cli"
@@ -1345,7 +1488,7 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert j_fl2["com7_attempts"] == 3 and j_fl2["com7_retries_used"] == 2
         assert j_fl2["com7_transport"]["retried"] is True
         rc_lvb, j_lvb = run_verifier(["--verify-bundle", str(live_bdir), "--require-pass", "--json"])
-        assert rc_lvb == 0 and j_lvb["verdict"] == "PASS" and j_lvb["checks_passed"] == 7, j_lvb
+        assert rc_lvb == 0 and j_lvb["verdict"] == "PASS" and j_lvb["checks_passed"] == 8, j_lvb
 
         # Real contract FAIL (qerr=5, rc=0) must NEVER be retried even when --com7-retries 3 is set
         fail_cnt = tdp / "fail_cnt.txt"
@@ -1481,7 +1624,7 @@ int main(void) {
                 assert drow_bad is not None and drow_bad["verdict"] == "REGRESSED" and "VERDICT_REGRESSION" in drow_bad["blocking_reasons"], drow_bad
             if hasattr(fmod, "normalize_bundle_audit"):
                 brow = fmod.normalize_bundle_audit(j_bnd, source="bundle-all")
-                assert brow is not None and brow["domain"] == "sensors_arkit" and brow["verdict"] == "PASS" and brow["neg_guards_caught"] == 7, brow
+                assert brow is not None and brow["domain"] == "sensors_arkit" and brow["verdict"] == "PASS" and brow["neg_guards_caught"] == 8, brow
             if hasattr(fmod, "normalize_subsystem_trend"):
                 trow = fmod.normalize_subsystem_trend(j_trd, source="trend-all")
                 assert trow is not None and trow["domain"] == "sensors_arkit" and trow["verdict"] == "PASS" and trow["overall_pass"] is True and trow["neg_guards_caught"] == 5 and not trow["safety_breaches"], trow
@@ -1532,7 +1675,7 @@ int main(void) {
         f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
         f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, "
         f"diff={j_dif['checks_passed']}, trend={j_trd['checks_passed']}, bundle={j_bnd['checks_passed']}), "
-        "C->Py E2E, --trend-dir signed-dedup + --verify-signed-inputs, mock COM7 RO+retries, XSS escape & fleet_dashboard W35/W36 9/9 + verify_bundle_tree(5/5=35/35) verified"
+        "C->Py E2E, --compare/--trend-dir --verify-signed-inputs + Gate 8 CSV audit, mock COM7 RO+retries, XSS escape & fleet_dashboard 9/9 + verify_bundle_tree(5/5=35/35) verified"
     )
 
 
@@ -1545,7 +1688,7 @@ def main() -> int:
     gate3_sensors_bridge_helpers(compilers)
     gate4_compass_and_devicemotion(compilers)
     gate5_verify_live_and_fleet_e2e(cc)
-    print(f"\nALL 5/5 COMPASS & MEASURE/ARKIT IMU HOST VERIFICATION GATES PASSED! (200k steps/tc x {len(compilers)} toolchains)")
+    print(f"\nALL 5/5 COMPASS & MEASURE/ARKIT IMU HOST VERIFICATION GATES PASSED! (250k steps/tc x {len(compilers)} toolchains)")
     return 0
 
 

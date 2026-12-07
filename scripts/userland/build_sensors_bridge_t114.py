@@ -422,6 +422,47 @@ rw_fusion6_step_gyro(struct rw_fusion6_state *st, int32_t mrad_x, int32_t mrad_y
 	}
 }
 
+/*
+ * Wave 8: Adaptive empty-batch backoff for rw_imu_pump_thread() during dark-screen / stalled-client
+ * windows (when kernel redwoods_sensors unsubscribes SSC on panel-off while a client kept desired_hz>0).
+ *   - Active Compass / Measure / ARKit (got_samples==true) or g_imu_cond wakeup (cond_woken==true):
+ *     immediately resets empty_streak=0 -> 10 ms (100 Hz), zero active latency regression.
+ *   - Consecutive empty batches smoothly back off: 10 ms (<10) -> 100 ms (10..24) -> 250 ms (>=25, 25x fewer wakeups).
+ */
+#define RW_IMU_POLL_ACTIVE_US           10000u
+#define RW_IMU_POLL_IDLE_MID_US         100000u
+#define RW_IMU_POLL_IDLE_DEEP_US        250000u
+#define RW_IMU_EMPTY_MID_STREAK         10u
+#define RW_IMU_EMPTY_DEEP_STREAK        25u
+
+static inline uint32_t
+rw_sensors_imu_poll_sleep_us(uint32_t empty_streak)
+{
+	if (empty_streak >= RW_IMU_EMPTY_DEEP_STREAK) {
+		return RW_IMU_POLL_IDLE_DEEP_US;
+	}
+	if (empty_streak >= RW_IMU_EMPTY_MID_STREAK) {
+		return RW_IMU_POLL_IDLE_MID_US;
+	}
+	return RW_IMU_POLL_ACTIVE_US;
+}
+
+static inline uint32_t
+rw_sensors_imu_backoff_step(uint32_t *empty_streak, bool got_samples, bool cond_woken)
+{
+	uint32_t st = (empty_streak != NULL) ? *empty_streak : 0u;
+
+	if (got_samples || cond_woken) {
+		st = 0u;
+	} else if (st < 1000u) {
+		st++;
+	}
+	if (empty_streak != NULL) {
+		*empty_streak = st;
+	}
+	return rw_sensors_imu_poll_sleep_us(st);
+}
+
 #ifndef RW_SENSORS_BRIDGE_HOST_TEST
 
 #if defined(__clang__)
@@ -443,6 +484,7 @@ rw_fusion6_step_gyro(struct rw_fusion6_state *st, int32_t mrad_x, int32_t mrad_y
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Matches bsd/dev/redwood_sensors.h on-demand IMU ring ioctl ABI verbatim. */
@@ -562,6 +604,7 @@ struct rw_vhid_svc_ctx {
 
 static pthread_mutex_t g_imu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_imu_cond = PTHREAD_COND_INITIALIZER;
+static uint32_t        g_imu_gen = 0u;
 static struct rw_vhid_svc_ctx g_vhid_ctxs[RW_VHID_SLOT_COUNT];
 static struct rw_hid_api g_hid_api;
 
@@ -658,7 +701,11 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 		if (strcmp(kbuf, "DeviceOpenedByEventSystem") == 0 &&
 		    CFGetTypeID(value) == CFBooleanGetTypeID() &&
 		    CFBooleanGetValue((CFBooleanRef)value)) {
-			ctx->opened = true;
+			if (!ctx->opened) {
+				ctx->opened = true;
+				g_imu_gen++;
+				pthread_cond_signal(&g_imu_cond);
+			}
 		} else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
 			int64_t num = 0;
 			bool upd = false;
@@ -678,6 +725,7 @@ rw_vhid_set_property(void *target, void *refcon, IOHIDServiceClientRef service,
 					        ctx->min_hz, ctx->max_hz) : 0u;
 					if (nhz != ctx->desired_hz) {
 						ctx->desired_hz = nhz;
+						g_imu_gen++;
 						pthread_cond_signal(&g_imu_cond);
 					}
 				}
@@ -921,6 +969,8 @@ rw_imu_pump_thread(void *arg)
 	};
 	uint32_t active_hz[RW_VHID_SLOT_HW_COUNT] = { 0u, 0u, 0u };
 	uint64_t since_seq[RW_VHID_SLOT_HW_COUNT] = { 0ULL, 0ULL, 0ULL };
+	uint32_t empty_streak = 0u;
+	uint32_t seen_gen = 0u;
 	struct rw_fusion6_state fusion;
 	mach_timebase_info_data_t tb = { 0u, 0u };
 	int fd = -1;
@@ -960,8 +1010,14 @@ rw_imu_pump_thread(void *arg)
 				}
 			}
 			if (busy) {
+				if (seen_gen != g_imu_gen) {
+					seen_gen = g_imu_gen;
+					(void)rw_sensors_imu_backoff_step(&empty_streak, false, true);
+				}
 				break;
 			}
+			empty_streak = 0u;
+			seen_gen = g_imu_gen;
 			pthread_cond_wait(&g_imu_cond, &g_imu_lock);
 		}
 		pthread_mutex_unlock(&g_imu_lock);
@@ -1007,12 +1063,14 @@ rw_imu_pump_thread(void *arg)
 		}
 
 		if (!any_active) {
+			empty_streak = 0u;
 			if (ctl_failed) {
 				usleep(200000u);
 			}
 			continue;
 		}
 
+		bool got_samples = false;
 		for (unsigned i = 0u; i < RW_VHID_SLOT_HW_COUNT; i++) {
 			struct rw_imu_batch batch;
 			fn_ev_create_motion3_t mk = (i == RW_VHID_SLOT_ACCEL) ? g_hid_api.ev_accel :
@@ -1028,6 +1086,9 @@ rw_imu_pump_thread(void *arg)
 			since_seq[i] = batch.since_seq;
 			if (batch.count > RW_IMU_BATCH_MAX) {
 				batch.count = RW_IMU_BATCH_MAX;
+			}
+			if (batch.count > 0u) {
+				got_samples = true;
 			}
 			for (uint32_t k = 0u; k < batch.count; k++) {
 				const struct rw_imu_sample *s = &batch.samples[k];
@@ -1061,7 +1122,34 @@ rw_imu_pump_thread(void *arg)
 				}
 			}
 		}
-		usleep(10000u);
+		{
+			uint32_t sleep_us = rw_sensors_imu_backoff_step(&empty_streak, got_samples, false);
+			if (sleep_us <= RW_IMU_POLL_ACTIVE_US) {
+				usleep(sleep_us);
+			} else {
+				pthread_mutex_lock(&g_imu_lock);
+				if (seen_gen == g_imu_gen) {
+#if defined(__APPLE__)
+					struct timespec rel_ts;
+					rel_ts.tv_sec = (time_t)(sleep_us / 1000000u);
+					rel_ts.tv_nsec = (long)((sleep_us % 1000000u) * 1000u);
+					(void)pthread_cond_timedwait_relative_np(&g_imu_cond, &g_imu_lock, &rel_ts);
+#else
+					struct timespec abs_ts;
+					clock_gettime(CLOCK_REALTIME, &abs_ts);
+					uint64_t nsec = (uint64_t)abs_ts.tv_nsec + (uint64_t)sleep_us * 1000ULL;
+					abs_ts.tv_sec += (time_t)(nsec / 1000000000ULL);
+					abs_ts.tv_nsec = (long)(nsec % 1000000000ULL);
+					(void)pthread_cond_timedwait(&g_imu_cond, &g_imu_lock, &abs_ts);
+#endif
+				}
+				if (seen_gen != g_imu_gen) {
+					seen_gen = g_imu_gen;
+					(void)rw_sensors_imu_backoff_step(&empty_streak, false, true);
+				}
+				pthread_mutex_unlock(&g_imu_lock);
+			}
+		}
 	}
 	close(fd);
 	return NULL;
