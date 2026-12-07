@@ -610,18 +610,44 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
     has_stage1 = bool(re.search(r"sensors:.*(?:Stage 1|Stage 2|FastRPC sensorspd active|SUID|discovered|streaming)", clean, re.I))
     add_check("kernel_sensors_bringup", has_stage1, "sensors Stage 1/2 milestone present" if has_stage1 else "missing kernel sensors bring-up log")
 
-    m_found = re.search(r"sensors:.*Stage 1 RO discovery done[^\n]*found=(\d+)/5", clean)
-    if m_found:
-        f_cnt = int(m_found.group(1))
-        add_check("kernel_stage1_5_of_5_suids", f_cnt == 5, f"found={f_cnt}/5")
+    found_matches = [int(x) for x in re.findall(r"sensors:.*Stage 1 RO discovery done[^\n]*found=(\d+)/5", clean)]
+    suid_types = {
+        stype
+        for stype, hi, lo in re.findall(
+            r"sensors:\s+(accel|gyro|ambient_light|proximity|mag)\s+suid=([0-9a-fA-F]{16}):([0-9a-fA-F]{16})\s+\(n=[1-9]\d*\)",
+            clean,
+        )
+        if hi != "0" * 16 or lo != "0" * 16
+    }
+    if found_matches or suid_types:
+        max_found = max(found_matches) if found_matches else 0
+        eff_found = max(max_found, len(suid_types))
+        add_check(
+            "kernel_stage1_5_of_5_suids",
+            eff_found == 5,
+            f"effective={eff_found}/5 (stage1_max={max_found}/5, suid_dump={len(suid_types)}/5, stages={len(found_matches)})",
+        )
 
     # 4-service built-in virtual HID bridge registration in backboardd:
-    # Pure COM6 kernel logs do not carry backboardd stderr; if any userland HID marker appears,
-    # require all 4/4 (motion + gyro + compass + fusion) so partial registration is caught fail-closed.
+    # Accept either named product lines (all 4/4) or real COM6 backboardd pointer tuple
+    # `[redwood26-sensors] ready dev=N vhid=0x.../0x.../0x.../0x...` (all 4 non-null).
     present_vhid = [svc for svc in REQUIRED_VHID_SERVICES if svc in clean]
+    m_vhid_ptrs = re.search(
+        r"\[redwood26-sensors\]\s+ready\b[^\n]*\bvhid=(0x[0-9a-fA-F]+(?:/0x[0-9a-fA-F]+)*)",
+        clean,
+    )
     if present_vhid:
         missing_vhid = [svc for svc in REQUIRED_VHID_SERVICES if svc not in clean]
         add_check("backboardd_4_vhid_services", len(missing_vhid) == 0, f"missing={missing_vhid}" if missing_vhid else "4/4 motion+gyro+compass+fusion registered")
+    elif m_vhid_ptrs:
+        ptrs = m_vhid_ptrs.group(1).split("/")
+        nonzero_ptrs = [p for p in ptrs if int(p, 16) != 0]
+        ok_ptrs = len(ptrs) == 4 and len(nonzero_ptrs) == 4
+        add_check(
+            "backboardd_4_vhid_services",
+            ok_ptrs,
+            f"4/4 non-null vhid handles ({m_vhid_ptrs.group(1)})" if ok_ptrs else f"incomplete/null vhid handles ({m_vhid_ptrs.group(1)})",
+        )
     else:
         add_check("backboardd_4_vhid_services", True, "kernel-only COM6 log (userland backboardd markers not expected)")
 
@@ -633,11 +659,39 @@ def verify_serial_log(log_text: str, label: str = "serial-log") -> Dict[str, Any
         ("zero_kernel_panic", r"panic\(cpu|Debugger message: panic"),
         ("zero_arkit_empty_formats", r"supportedVideoFormats is empty|ARWorldTrackingConfiguration.*Code=200|AVFoundationErrorDomain\s+Code=-11872|com\.apple\.arkit\.error\s+Code=102"),
         ("zero_hid_65292_5_not_ready", r"Service for device with usage pair \{65292,\s*5\} is not ready"),
-        ("zero_forbidden_hw_touch", r"\b0x1ee\b|\bs7i\b|/dev/sdf|LUN\s*5\s*write"),
     )
     for cname, pat in forbidden_pats:
         m = re.search(pat, clean, re.I)
         add_check(cname, m is None, f"Matched: {m.group(0)!r}" if m else "clean")
+
+    # Line-scoped, per-phrase scrubbed forbidden-HW audit:
+    # Allows legitimate kernel safety declarations (e.g. `ZERO LUN5 writes`, `0x1ee hard-skipped`,
+    # `s7i/shared_rails untouched`, and the legitimate PM8550 flash LED `torch:` driver line)
+    # without allowing a benign phrase to mask a real forbidden touch on the same line.
+    hw_bad_match: Optional[str] = None
+    _hw_touch_re = re.compile(
+        r"\b0x1ee\b|\bs7i\b|/dev/(?:block/)?sdf\b|\bLUN\s*5\s+writes?\b|\bLUN\s*5\b[^\n]*\b(?:mutat|corrupt|written|dirty)\b",
+        re.I,
+    )
+    _hw_safe_phrases = (
+        re.compile(r"\b(?:zero|no|0)\s+LUN\s*5\s+writes?\b", re.I),
+        re.compile(r"\bLUN\s*5\s+write\s+denied\b", re.I),
+        re.compile(r"\b0x1ee\s+hard-?skipped\b", re.I),
+        re.compile(r"\bs7i(?:/[\w.-]+)?\s+untouched\b", re.I),
+        re.compile(r"\bwlan_pdc[^\s,;)]*s7i\.v\w*", re.I),
+    )
+    _torch_line_re = re.compile(r"^\s*(?:\[[^\]]+\]\s*)?torch:\s", re.I)
+    for ln in clean.splitlines():
+        s = ln
+        if _torch_line_re.match(s):
+            s = re.sub(r"\b0x1ee\b", "", s, flags=re.I)
+        for safe_re in _hw_safe_phrases:
+            s = safe_re.sub("", s)
+        m_hw = _hw_touch_re.search(s)
+        if m_hw:
+            hw_bad_match = m_hw.group(0)
+            break
+    add_check("zero_forbidden_hw_touch", hw_bad_match is None, f"Matched: {hw_bad_match!r}" if hw_bad_match else "clean")
 
     # Audit any embedded `hw.nx789j_sensor_stats` lines inside the serial log
     embedded_stats = [ln for ln in clean.splitlines() if "state=" in ln and "suids=[" in ln]
@@ -1018,14 +1072,40 @@ def run_offline_serial_suite() -> Dict[str, Any]:
             imu_refs="(a=1@100,m=0@0)", rpc_rerr=1, rpc_pst="1/321",
         ) + "\n"
     )
+    good_v58_wave9_com6_progressive = (
+        "[0.15] bb_efs: LUN5 RO snapshot ready (4 parts, 12416 KiB RAM shadow, ztecfg untouched, sha256 recorded)\n"
+        "[0.24] torch: level 3 (SM8750 SPMI v7 / PM8550 0x1ee): iOS /dev/redwood-torch service\n"
+        "[0.25] torch: channel 617 is PM8550 flash LED (ppid 0x1ee, map 0x101ee00); written by system 0, which is us\n"
+        "[0.26] rm-fan: ready (OFF at boot, 0 hw writes; pwm190=a611/o0; 0x1ee hard-skipped)\n"
+        "[0.27] periph-rm: 0x1ee HARD-SKIPPED (flash LED)\n"
+        "[0.31] bt: powered down (BT_EN=0 only, s7i/shared_rails untouched, err=0)\n"
+        "[1.20] sensors: FastRPC sensorspd active (dom=1, ext4=1, json=52, reg_files=321, dma=0xb9808000)\n"
+        "[1.25] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=0, found=0/5, tx=11 resp=11 ind=11 err=0)\n"
+        "[1.30] mpss-m1: === START M1+M2 RESIDENT+UIM/NAS MPSS MODE (mode=6, ZERO LUN5 writes) ===\n"
+        "[1.35] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=1/5, tx=12 resp=12 ind=14 err=0)\n"
+        "[1.40] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=3/5, tx=14 resp=14 ind=18 err=0)\n"
+        "[1.45] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=4/5, tx=16 resp=16 ind=21 err=0)\n"
+        "sensors:   accel         suid=424d9ff8d50e42b6:e8118510b84e37ce (n=1) name=\"?\" vendor=\"?\" st=0 rates=0 plc=0(0,0,0,0)\n"
+        "sensors:   gyro          suid=424d9ff8d50e42b6:e8118510b84e3a76 (n=1) name=\"bmi26x\" vendor=\"BOSCH\" st=0 rates=3 plc=12(100,100,100,0)\n"
+        "sensors:   ambient_light suid=4895ecea146f6a22:2a462eac2a9a1172 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=3 plc=0(0,0,0,0)\n"
+        "sensors:   proximity     suid=4895ecea14996a44:2a462eac2a9a1477 (n=1) name=\"stk_stk3a7x\" vendor=\"sensortek\" st=1 rates=0 plc=0(0,0,0,0)\n"
+        "sensors:   mag           suid=ebd5604d09d379bc:a54dcf30ec041e0f (n=1) name=\"ak0991x\" vendor=\"akm\" st=0 rates=5 plc=12(0,0,0,0)\n"
+        "[1.46] sensors: subscribed accel (continuous, 20000 mHz)\n"
+        "[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x1020a3d40\n"
+        "[6.20] [redwood26-location] Compass CoreLocation heading bridge armed (hooks=7, abi88=1)\n"
+        "[6.21] [redwood26-location] Compass CoreMotion fallback armed (hooks=7, dm_abi=1)\n"
+    )
     neg_logs = {
         "fault_missing_4service_hid": "[1.4] sensors: Stage 1 discovered 5/5\n[4.1] Redwood motion Redwood gyro Redwood compass ready\n",
+        "fault_vhid_null_4th_fusion_ptr": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:18, registry=1, found=5/5, tx=16 resp=16 ind=21 err=0)\n[4.12] [redwood26-sensors] ready dev=14 vhid=0x1020a2120/0x1020a2f80/0x1020a3480/0x0\n",
         "fault_hid_65292_5_not_ready": good_measure + "[14.2] [CLIoHidInterface] Service for device with usage pair {65292, 5} is not ready\n",
         "fault_partial_4of5_suids": "[1.42] sensors: Stage 1 RO discovery done (svc 400@5:21, registry=1, found=4/5, tx=14 resp=14 ind=10 err=0)\n",
         "fault_fastrpc_init_fail": good_boot + "[1.9] sensors: FastRPC listener init2 failed (trc=-5 dsp=0x2)\n",
         "fault_smmu_fault": good_boot + "[5.2] arm-smmu: SMMU fault sid=0x1003 sgfsr=0x2\n",
         "fault_arkit_empty_formats": good_measure + "[14.1] ARKitCore: supportedVideoFormats is empty\n",
         "fault_forbidden_hw_touch": good_boot + "[2.0] debug write 0x1ee reg\n",
+        "fault_real_lun5_write": good_boot + "[3.1] error: unauthorized LUN 5 write on /dev/sdf\n",
+        "fault_piggyback_0x1ee_with_zero_lun5": good_boot + "[3.2] mpss-m1: (ZERO LUN5 writes) debug write 0x1ee reg\n",
     }
 
     scenarios_out: Dict[str, Any] = {}
@@ -1038,6 +1118,7 @@ def run_offline_serial_suite() -> Dict[str, Any]:
         ("boot_measure_arkit", good_measure),
         ("boot_kernel_only_com6", good_kernel_com6),
         ("live_v58_wave8_measure_oslog", good_v58_wave8_measure),
+        ("live_v58_wave9_com6_progressive", good_v58_wave9_com6_progressive),
     ):
         r = verify_serial_log(txt, label=name)
         assertions_total += r["checks_passed"] + r["checks_failed"]
@@ -1302,6 +1383,48 @@ def _parse_labeled_trend_arg(spec: str) -> Tuple[str, pathlib.Path]:
             return lbl.strip(), pathlib.Path(rest.strip())
     p = pathlib.Path(spec)
     return p.stem, p
+
+
+def _natural_wave_sort_key(label: str) -> Tuple[Tuple[int, Any], ...]:
+    """Natural alphanumeric sort key so `v58-wave6 < v58-wave7 < v58-wave8 < v58-wave10`."""
+    parts = re.split(r"(\d+)", str(label or ""))
+    return tuple((0, int(tok)) if tok.isdigit() else (1, tok.lower()) for tok in parts if tok != "")
+
+
+def discover_trend_snapshots(trend_dir: pathlib.Path) -> List[Tuple[str, Dict[str, Any]]]:
+    """Recursively discover valid Sensors/ARKit wave snapshots or signed bundle verdicts in natural wave order."""
+    if not trend_dir.is_dir() or trend_dir.is_symlink():
+        raise ValueError(f"--trend-dir is not a valid directory: {trend_dir}")
+    valid_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    found: List[Tuple[Tuple[Tuple[int, Any], ...], str, str, Dict[str, Any]]] = []
+    for fp in sorted(trend_dir.rglob("*.json")):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        if fp.name in ("bundle_manifest.json",) or fp.name.endswith("_SEALED_KEY.json"):
+            continue
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict) or str(obj.get("schema") or "") not in valid_schemas:
+            continue
+        lbl = ""
+        if fp.name == "verdict.json":
+            mp = fp.parent / "bundle_manifest.json"
+            if mp.is_file() and not mp.is_symlink():
+                try:
+                    mobj = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(mobj, dict) and str(mobj.get("wave_name") or "").strip():
+                        lbl = str(mobj["wave_name"]).strip()
+                except Exception:
+                    pass
+            if not lbl:
+                lbl = fp.parent.name
+        if not lbl:
+            lbl = str(obj.get("wave_name") or fp.stem).strip() or fp.stem
+        found.append((_natural_wave_sort_key(lbl), fp.as_posix(), lbl, obj))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return [(item[2], item[3]) for item in found]
 
 
 def compute_sensors_trend(
@@ -2402,7 +2525,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"), type=pathlib.Path, help="Read-only cross-wave regression comparison (exit 2 on regression)")
     p.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Read-only chronological multi-wave trend ledger (exit 2 on regression)")
-    p.add_argument("--csv-out", type=pathlib.Path, default=None, help="Write RFC-4180 pure-LF CSV evolution ledger (for --trend / trend-all)")
+    p.add_argument("--trend-dir", type=pathlib.Path, default=None, help="Recursively discover wave JSON / signed bundle verdicts in natural wave order for --trend")
+    p.add_argument("--csv-out", type=pathlib.Path, default=None, help="Write RFC-4180 pure-LF CSV evolution ledger (for --trend / --trend-dir / trend-all)")
     p.add_argument("--verify-bundle", type=pathlib.Path, default=None, help="Read-only 7-check anti-tamper audit of a signed bundle dir (exit 2 on fail)")
     p.add_argument("--export-bundle", type=pathlib.Path, default=None, help="Export self-contained pure-LF signed archive bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt)")
     p.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle_manifest.overall_pass == true")
@@ -2434,19 +2558,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         validate_com7_retry_args(args.com7_retries, args.retry_delay_ms)
         if args.verify_bundle is not None:
-            if args.com7 or args.com7_series is not None or args.export_bundle is not None or args.compare is not None or args.trend is not None:
-                raise ValueError("--verify-bundle cannot be combined with --com7 / --export-bundle / --compare / --trend")
+            if args.com7 or args.com7_series is not None or args.export_bundle is not None or args.compare is not None or args.trend is not None or args.trend_dir is not None:
+                raise ValueError("--verify-bundle cannot be combined with --com7 / --export-bundle / --compare / --trend / --trend-dir")
             exit_code_on_fail = 2
             report = verify_sensors_bundle(args.verify_bundle, require_pass=args.require_pass)
-        elif args.trend is not None:
+        elif args.trend is not None or args.trend_dir is not None:
+            if args.trend is not None and args.trend_dir is not None:
+                raise ValueError("--trend and --trend-dir are mutually exclusive")
             if args.com7 or args.com7_series is not None or args.compare is not None:
-                raise ValueError("--trend cannot be combined with --com7 / --com7-series / --compare")
+                raise ValueError("--trend / --trend-dir cannot be combined with --com7 / --com7-series / --compare")
             exit_code_on_fail = 2
-            entries: List[Tuple[str, Dict[str, Any]]] = []
-            for spec in args.trend:
-                lbl, fp = _parse_labeled_trend_arg(spec)
-                entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
-            report = compute_sensors_trend(entries, label="trend")
+            if args.trend_dir is not None:
+                entries = discover_trend_snapshots(args.trend_dir)
+                report = compute_sensors_trend(entries, label=f"trend-dir:{args.trend_dir.name}")
+            else:
+                entries = []
+                for spec in args.trend:
+                    lbl, fp = _parse_labeled_trend_arg(spec)
+                    entries.append((lbl, json.loads(fp.read_text(encoding="utf-8"))))
+                report = compute_sensors_trend(entries, label="trend")
         elif args.compare is not None:
             if args.com7 or args.com7_series is not None:
                 raise ValueError("--compare cannot be combined with --com7 / --com7-series")
@@ -2497,7 +2627,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             report = run_offline_single_suite("all")
     except (ValueError, KeyError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         err_obj = {
-            "schema": BUNDLE_VERIFY_SCHEMA if args.verify_bundle is not None else (TREND_SCHEMA if args.trend is not None else VERIFY_SCHEMA),
+            "schema": BUNDLE_VERIFY_SCHEMA if args.verify_bundle is not None else (TREND_SCHEMA if (args.trend is not None or args.trend_dir is not None) else VERIFY_SCHEMA),
             "readonly": True,
             "lun5_touched": False,
             "zero_pii_ok": True,

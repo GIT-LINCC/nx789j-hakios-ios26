@@ -57,7 +57,8 @@ def run_asan_c(cc: str, code: str, extra_srcs: list[Path] | None = None, inc_dir
         src.write_text(code, encoding="utf-8", newline="\n")
         cmd = [
             cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+            "-fno-omit-frame-pointer",
         ]
         for inc in (inc_dirs or []):
             cmd.extend(["-I", str(inc)])
@@ -196,7 +197,82 @@ int main(void) {
     uint32_t base_dark_refs = rw_sensors_worker_sleep_ms(true, 0u, RW_SENSOR_EN_DEFAULT_STAGE2, 2u, false);
     assert(rw_sensors_worker_sleep_ms_v26(base_dark_refs, true, 0u, false, true) == 5000u);
 
-    printf("  PASS: kernel IMU ring ABI, bmi26x/ak0991x rate selectors, escalation & dark 5000 ms verified\n");
+    /* 5. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on kernel rate/escalation/dark/mount/orient/PB */
+    {
+        uint64_t rng = 0xC0FFEE123456789BULL;
+        struct rw_orient_fsm fsm;
+        int32_t mat[9];
+        rw_orient_fsm_init(&fsm);
+        rw_ssc_mount_matrix_identity(mat);
+        uint32_t dark_checks = 0u, orient_changes = 0u, pb_decoded = 0u;
+        for (uint32_t step = 0; step < 50000u; step++) {
+            struct rw_ssc_attr_info attr;
+            memset(&attr, 0, sizeof(attr));
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            uint32_t rc = (uint32_t)(rng % (RW_SSC_MAX_ATTR_RATES + 4u));
+            attr.rate_count = rc;
+            for (uint32_t j = 0; j < RW_SSC_MAX_ATTR_RATES; j++) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                attr.rates_milli_hz[j] = (uint32_t)((rng & 0x7FFFFu) * 10u);
+            }
+            uint32_t target_hz = (step % 61u == 0u) ? 0u : ((step % 59u == 0u) ? 0xFFFFFFFFu : (uint32_t)(rng % 500u));
+            uint32_t base_hz = 1u + (uint32_t)((rng >> 9) % 100u);
+            uint32_t refs = (uint32_t)((rng >> 17) & 3u);
+            bool sys_mag = ((rng >> 19) & 1u) != 0u;
+            bool dark = ((rng >> 20) & 1u) != 0u;
+            uint32_t sub = dark ? 0u : (uint32_t)((rng >> 21) & 0x1Fu);
+
+            uint32_t r_al = rw_ssc_pick_accel_rate_milli_hz(&attr, target_hz);
+            uint32_t r_ah = rw_ssc_pick_accel_high_rate_milli_hz(&attr, target_hz);
+            uint32_t r_gy = rw_ssc_pick_gyro_rate_milli_hz(&attr, target_hz);
+            uint32_t r_mg = rw_ssc_pick_mag_rate_milli_hz(&attr, target_hz);
+            assert(r_al > 0u && r_ah > 0u && r_gy > 0u && r_mg > 0u);
+
+            uint32_t clamped_base = (base_hz < RW_SENSOR_ACCEL_HZ_MIN) ? RW_SENSOR_ACCEL_HZ_MIN :
+                                    (base_hz > RW_SENSOR_ACCEL_HZ_MAX) ? RW_SENSOR_ACCEL_HZ_MAX : base_hz;
+            uint32_t eff_a = rw_sensors_effective_accel_hz(base_hz, refs, target_hz);
+            assert(eff_a >= clamped_base && eff_a <= RW_SENSOR_ACCEL_HIGH_HZ_MAX);
+            if (refs == 0u) assert(eff_a == clamped_base);
+            uint32_t eff_m = rw_sensors_effective_mag_hz(sys_mag, refs, target_hz);
+            if (!sys_mag && refs == 0u) assert(eff_m == 0u);
+            if (sys_mag || refs > 0u) assert(eff_m > 0u);
+
+            uint32_t base_slp = rw_sensors_worker_sleep_ms(dark, sub, RW_SENSOR_EN_DEFAULT_STAGE2, refs, false);
+            uint32_t v26_slp = rw_sensors_worker_sleep_ms_v26(base_slp, dark, sub, false, true);
+            if (dark && sub == 0u) {
+                assert(v26_slp == 5000u);
+                dark_checks++;
+            }
+
+            int32_t ox = 0, oy = 0, oz = 0;
+            int32_t mx = (int32_t)((int32_t)(rng & 0xFFFFu) - 32768);
+            int32_t my = (int32_t)((int32_t)((rng >> 16) & 0xFFFFu) - 32768);
+            int32_t mz = (int32_t)((int32_t)((rng >> 32) & 0xFFFFu) - 32768);
+            rw_ssc_apply_mount_matrix_mg(mat, mx, my, mz, &ox, &oy, &oz);
+            rw_ssc_apply_mount_matrix_mrad(mat, mx, my, mz, &ox, &oy, &oz);
+
+            uint32_t new_o = 0u;
+            if (rw_orient_fsm_update(&fsm, mx / 16, my / 16, mz / 16, (uint64_t)step * 100ULL, &new_o)) {
+                assert(new_o >= 1u && new_o <= 4u);
+                orient_changes++;
+            }
+
+            uint8_t pb_buf[24];
+            size_t pb_len = (size_t)(rng % sizeof(pb_buf));
+            for (size_t b = 0; b < pb_len; b++) {
+                pb_buf[b] = (uint8_t)((rng >> ((b & 7u) * 8u)) ^ (b * 37u));
+            }
+            struct rw_ssc_std_event sev;
+            if (rw_ssc_pb_decode_std_sensor_event(pb_buf, pb_len, &sev)) {
+                pb_decoded++;
+            }
+        }
+        assert(dark_checks > 10000u);
+        (void)orient_changes;
+        (void)pb_decoded;
+    }
+
+    printf("  PASS: kernel IMU ring ABI, bmi26x/ak0991x rate selectors, escalation, dark 5000 ms & 50,000-step strict Fuzz verified\n");
     return 0;
 }
 '''
@@ -332,9 +408,22 @@ int main(void) {
             assert(isfinite(frep.ax) && isfinite(frep.ay) && isfinite(frep.az));
             assert(isfinite(frep.rx) && isfinite(frep.ry) && isfinite(frep.rz));
         }
+        /* Adversarial extreme INT32_MIN/INT32_MAX & NaN/Inf dt_s under strict -fno-sanitize-recover=undefined */
+        {
+            struct rw_fusion6_state ext;
+            struct rw_spu_fusion_report_v3 erep;
+            rw_fusion6_init(&ext);
+            rw_fusion6_feed_accel(&ext, INT32_MIN, INT32_MAX, 0);
+            rw_fusion6_feed_accel(&ext, 0, 0, 1000);
+            rw_fusion6_step_gyro(&ext, INT32_MIN, INT32_MAX, 0, (float)NAN, &erep);
+            rw_fusion6_step_gyro(&ext, 0, 0, 0, (float)INFINITY, &erep);
+            rw_fusion6_step_gyro(&ext, 0, 0, 0, -(float)INFINITY, &erep);
+            float eqn = sqrtf(erep.qx*erep.qx + erep.qy*erep.qy + erep.qz*erep.qz + erep.qw*erep.qw);
+            assert(isfinite(eqn) && eqn > 0.999f && eqn < 1.001f);
+        }
     }
 
-    printf("  PASS: 4-service HID bridge, 23G90 SPU 52 B fusion report, 10-posture gravity & 50,000-step Fuzz verified\n");
+    printf("  PASS: 4-service HID bridge, 23G90 SPU 52 B fusion report, 10-posture gravity & 50,000-step strict Fuzz verified\n");
     return 0;
 }
 '''
@@ -509,7 +598,76 @@ int main(void) {
         assert_near_deg(dm_true.heading, rw_wrap_deg360(decl), 0.5, "dm_beijing_true");
     }
 
-    printf("  PASS: NX789J Z-offset Compass, 3D hard-iron, 10-posture CoreMotion gravity & ABI verified\n");
+    /* 7. 50,000-step deterministic xorshift64 strict ASan+UBSan Fuzz on Compass Z-offset / 3D Hard-Iron / WMM-2025 / CoreMotion ABI */
+    {
+        struct rw_compass_state fz;
+        uint64_t rng = 0xD15EA5E987654321ULL;
+        uint32_t valid_headings = 0u, valid_dm = 0u;
+        rw_compass_init(&fz);
+        for (uint32_t step = 0; step < 50000u; step++) {
+            struct rw_cl_client_heading ch;
+            struct rw_cm_device_motion_arg dm;
+            struct rw_cm_device_motion_internal_arg dmi;
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            if ((step % 4000u) == 0u) {
+                rw_compass_init(&fz);
+            }
+            int32_t ax, ay, az;
+            if ((step % 251u) == 0u) {
+                ax = INT32_MIN; ay = INT32_MAX; az = 0;
+            } else {
+                ax = (int32_t)((rng & 0xFFFu) - 2048u);
+                ay = (int32_t)(((rng >> 12) & 0xFFFu) - 2048u);
+                az = (int32_t)(((rng >> 24) & 0xFFFu) - 2048u);
+            }
+            rw_compass_update_accel_mg(&fz, ax, ay, az);
+
+            if ((step % 500u) == 0u) {
+                double lat = -90.0 + (double)(rng % 18001u) * 0.01;
+                double lon = -180.0 + (double)((rng >> 16) % 36001u) * 0.01;
+                rw_compass_update_location(&fz, lat, lon);
+                double dec = rw_wmm2025_declination_deg(lat, lon);
+                assert(isfinite(dec) && dec >= -180.0 && dec <= 180.0);
+            }
+
+            int32_t mx, my, mz;
+            if ((step % 199u) == 0u) {
+                mx = 0; my = 0; mz = 0;
+            } else if ((step % 197u) == 0u) {
+                mx = 600000; my = -600000; mz = 600000;
+            } else {
+                /* Mix realistic NX789J +169 uT Z-offset samples with arbitrary 3D vectors */
+                mx = (int32_t)(((rng >> 4) % 120001u) - 60000u);
+                my = (int32_t)(((rng >> 21) % 120001u) - 60000u);
+                mz = (int32_t)(((rng >> 38) % 240001u) - 40000u);
+            }
+            int32_t acc_lv = (int32_t)(rng & 3u);
+            (void)rw_compass_update_mag_mut(&fz, mx, my, mz, acc_lv);
+
+            int orient = 1 + (int)((rng >> 2) & 3u);
+            if (rw_compass_compute_heading(&fz, orient, 780000000.0 + (double)step * 0.02, &ch)) {
+                assert(isfinite(ch.magneticHeading) && ch.magneticHeading >= 0.0 && ch.magneticHeading < 360.0);
+                assert(isfinite(ch.trueHeading) && ch.trueHeading >= -1.0 && ch.trueHeading < 360.0);
+                assert(isfinite(ch.accuracy) && ch.accuracy >= 0.0);
+                valid_headings++;
+            }
+            bool use_true = ((rng >> 6) & 1u) != 0u;
+            if (rw_compass_compute_device_motion(&fz, use_true, &dm, &dmi)) {
+                double qn = sqrt(dm.quaternion.w * dm.quaternion.w + dm.quaternion.x * dm.quaternion.x +
+                                 dm.quaternion.y * dm.quaternion.y + dm.quaternion.z * dm.quaternion.z);
+                assert(isfinite(qn) && fabs(qn - 1.0) < 1e-4);
+                assert(isfinite(dm.heading) && dm.heading >= 0.0 && dm.heading < 360.0);
+                double g_out[3];
+                coremotion_sub_19c617228_gravity(dm.quaternion, g_out);
+                double gn = sqrt(g_out[0]*g_out[0] + g_out[1]*g_out[1] + g_out[2]*g_out[2]);
+                assert(isfinite(gn) && fabs(gn - 1.0) < 1e-3);
+                valid_dm++;
+            }
+        }
+        assert(valid_headings > 5000u && valid_dm > 5000u);
+    }
+
+    printf("  PASS: NX789J Z-offset Compass, 3D hard-iron, 10-posture CoreMotion gravity, ABI & 50,000-step strict Fuzz verified\n");
     return 0;
 }
 '''
@@ -568,6 +726,14 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         ])
         assert rc_log == 0 and j_log["verdict"] == "PASS", f"serial-all failed: {j_log}"
         assert j_log["schema"] == "nx789j.sensors_arkit.serial.v1"
+        assert "live_v58_wave9_com6_progressive" in j_log["scenarios"]
+        for req_ng in (
+            "fault_vhid_null_4th_fusion_ptr",
+            "fault_real_lun5_write",
+            "fault_piggyback_0x1ee_with_zero_lun5",
+            "fault_partial_4of5_suids",
+        ):
+            assert j_log["negative_guards"].get(req_ng) == "CAUGHT", j_log["negative_guards"]
         assert all(v == "CAUGHT" for v in j_log["negative_guards"].values())
 
         rc_dif, j_dif = run_verifier([
@@ -623,6 +789,33 @@ def gate5_verify_live_and_fleet_e2e(cc: str) -> None:
         assert rc_tr_ok == 0 and j_tr_ok["verdict"] == "PASS" and j_tr_ok["wave_count"] == 2, j_tr_ok
         rc_tr_bad, j_tr_bad = run_verifier(["--trend", f"w8={cand_ok_f}", f"w9={cand_bad_f}", "--json"])
         assert rc_tr_bad == 2 and j_tr_bad["verdict"] == "REGRESSED", j_tr_bad
+
+        # --trend-dir natural-wave-order auto-discovery across plain JSON + signed bundle subdirs
+        tdir = tdp / "trend_hist"
+        tdir.mkdir()
+        (tdir / "v58-wave10.json").write_text(json.dumps(j_all), encoding="utf-8", newline="\n")
+        (tdir / "v58-wave6.json").write_text(json.dumps(bad_obj), encoding="utf-8", newline="\n")
+        (tdir / "v58-wave8.json").write_text(json.dumps(j_all), encoding="utf-8", newline="\n")
+        rc_b7, _ = run_verifier([
+            "--offline-fixture", "all", "--export-bundle", str(tdir / "bundle_w7"),
+            "--wave-name", "v58-wave7", "--json",
+        ])
+        assert rc_b7 == 0
+        tdir_bundle = tdp / "trend_dir_signed"
+        rc_td, j_td = run_verifier([
+            "--trend-dir", str(tdir), "--csv-out", str(tdp / "trend_dir.csv"),
+            "--export-bundle", str(tdir_bundle), "--wave-name", "v58-wave10", "--json",
+        ])
+        assert rc_td == 0 and j_td["verdict"] == "PASS" and j_td["waves"] == ["v58-wave6", "v58-wave7", "v58-wave8", "v58-wave10"], j_td
+        assert b"\r" not in (tdp / "trend_dir.csv").read_bytes()
+        rc_tdv, j_tdv = run_verifier(["--verify-bundle", str(tdir_bundle), "--require-pass", "--json"])
+        assert rc_tdv == 0 and j_tdv["verdict"] == "PASS" and j_tdv["checks_passed"] == 7, j_tdv
+        empty_tdir = tdp / "empty_tdir"
+        empty_tdir.mkdir()
+        rc_tde, j_tde = run_verifier(["--trend-dir", str(empty_tdir), "--json"])
+        assert rc_tde == 2 and j_tde["verdict"] == "FAIL", j_tde
+        rc_tdc, j_tdc = run_verifier(["--trend-dir", str(tdir), "--trend", str(base_f), str(cand_ok_f), "--json"])
+        assert rc_tdc == 2 and j_tdc["verdict"] == "FAIL", j_tdc
 
         # Direct --export-bundle + --verify-bundle [--require-pass] CLI across all 5 report types
         tree_dir = tdp / "signed_tree"
@@ -887,6 +1080,8 @@ int main(void) {
                 dci_kw["include_diffs"] = True
             if "include_bundles" in dci_vars:
                 dci_kw["include_bundles"] = True
+            if "include_trends" in dci_vars:
+                dci_kw["include_trends"] = True
             ci_jobs = fmod.discover_offline_ci_jobs(REPO, **dci_kw)
             ci_tags = {j["tag"] for j in ci_jobs}
             for want in (
@@ -899,6 +1094,8 @@ int main(void) {
                 assert "scripts/kernel/verify_sensors_arkit_live.py:diff-all" in ci_tags
             if "include_bundles" in dci_vars:
                 assert "scripts/kernel/verify_sensors_arkit_live.py:bundle-all" in ci_tags
+            if "include_trends" in dci_vars:
+                assert "scripts/kernel/verify_sensors_arkit_live.py:trend-all" in ci_tags
             if hasattr(fmod, "normalize_subsystem_diff"):
                 drow = fmod.normalize_subsystem_diff(j_dif, source="diff-all")
                 assert drow is not None and drow["domain"] == "sensors_arkit" and drow["verdict"] == "PASS" and not drow["blocking_reasons"], drow
@@ -907,6 +1104,11 @@ int main(void) {
             if hasattr(fmod, "normalize_bundle_audit"):
                 brow = fmod.normalize_bundle_audit(j_bnd, source="bundle-all")
                 assert brow is not None and brow["domain"] == "sensors_arkit" and brow["verdict"] == "PASS" and brow["neg_guards_caught"] == 7, brow
+            if hasattr(fmod, "normalize_subsystem_trend"):
+                trow = fmod.normalize_subsystem_trend(j_trd, source="trend-all")
+                assert trow is not None and trow["domain"] == "sensors_arkit" and trow["verdict"] == "PASS" and trow["overall_pass"] is True and trow["neg_guards_caught"] == 4 and not trow["safety_breaches"], trow
+                trow_bad = fmod.normalize_subsystem_trend(j_tr_bad, source="trend-bad")
+                assert trow_bad is not None and trow_bad["overall_pass"] is False, trow_bad
             if hasattr(fmod, "verify_bundle_tree"):
                 tres = fmod.verify_bundle_tree(tree_dir, require_pass=True)
                 assert tres["overall_pass"] is True and tres["bundles_total"] == 5 and tres["bundles_pass"] == 5 and tres["checks_passed"] == 35 and tres["checks_failed"] == 0, tres
@@ -952,7 +1154,7 @@ int main(void) {
         f"  PASS: verify_sensors_arkit_live.py (all={j_all['checks_passed']}, "
         f"series={j_ser['checks_passed']}, serial={j_log['checks_passed']}, "
         f"diff={j_dif['checks_passed']}, trend={j_trd['checks_passed']}, bundle={j_bnd['checks_passed']}), "
-        "C->Py E2E, mock COM7 RO+retries, XSS escape & fleet_dashboard 8/8 + verify_bundle_tree(5/5=35/35) verified"
+        "C->Py E2E, --trend-dir, mock COM7 RO+retries, XSS escape & fleet_dashboard W32 9/9 + verify_bundle_tree(5/5=35/35) verified"
     )
 
 
