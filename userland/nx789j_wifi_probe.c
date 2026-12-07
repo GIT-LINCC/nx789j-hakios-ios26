@@ -9,6 +9,7 @@
  *   http-get <host> <port> <path> [timeout_s]      -- Wire-speed HTTP/1.1 GET throughput benchmark
  *   power <0|1>                                    -- Apple80211 SIOCSA80211 POWER (19)
  *   disassoc                                       -- Apple80211 SIOCSA80211 DISASSOCIATE (22)
+ *   stats                                          -- Read-only sysctl hw.nx789j_wifi_stats telemetry
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -32,6 +33,7 @@
 #ifdef __APPLE__
 #include <net/if_dl.h>
 #include <sys/sockio.h>
+#include <sys/sysctl.h>
 #ifndef IFM_ACTIVE
 #define IFM_ACTIVE 0x00000002
 #endif
@@ -240,6 +242,19 @@ cmd_status(const char *ifname)
 	printf("A80211 STATE=%d POWER=%d WOW=%d CHAN=%d RSSI=%d DEAUTH=%d BSSID=%s SSID=%s\n",
 	    a_state, a_power, a_wow, a_chan, a_rssi, a_deauth,
 	    bssid[0] ? bssid : "-", ssid[0] ? ssid : "-");
+#ifdef __APPLE__
+	{
+		char kstats[640];
+		size_t klen = sizeof(kstats) - 1;
+		if (sysctlbyname("hw.nx789j_wifi_stats", kstats, &klen, NULL, 0) == 0 && klen > 0) {
+			if (klen >= sizeof(kstats)) {
+				klen = sizeof(kstats) - 1;
+			}
+			kstats[klen] = '\0';
+			printf("WIFI_STATS %s\n", kstats);
+		}
+	}
+#endif
 	return found ? 0 : 1;
 }
 
@@ -620,17 +635,44 @@ cmd_disassoc(const char *ifname)
 #endif
 }
 
+static int
+cmd_stats(void)
+{
+#ifdef __APPLE__
+	char buf[640];
+	size_t len = sizeof(buf) - 1;
+
+	memset(buf, 0, sizeof(buf));
+	if (sysctlbyname("hw.nx789j_wifi_stats", buf, &len, NULL, 0) != 0) {
+		fprintf(stderr, "sysctl hw.nx789j_wifi_stats failed: %s\n", strerror(errno));
+		return 1;
+	}
+	if (len >= sizeof(buf)) {
+		len = sizeof(buf) - 1;
+	}
+	buf[len] = '\0';
+	printf("WIFI_STATS %s\n", buf);
+	return 0;
+#else
+	printf("WIFI_STATS unsupported_on_non_darwin\n");
+	return 1;
+#endif
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
-		fprintf(stderr, "usage: %s status [iface] | ping <ip> [cnt] [ival_ms] [to_ms] | "
+		fprintf(stderr, "usage: %s status [iface] | stats | ping <ip> [cnt] [ival_ms] [to_ms] | "
 		    "tcping <ip> <port> [cnt] [to_ms] | http-get <host> <port> <path> [to_s] | "
 		    "power <0|1> [iface] | disassoc [iface]\n", argv[0]);
 		return 2;
 	}
 	if (strcmp(argv[1], "status") == 0) {
 		return cmd_status(argc >= 3 ? argv[2] : "en0");
+	}
+	if (strcmp(argv[1], "stats") == 0) {
+		return cmd_stats();
 	}
 	if (strcmp(argv[1], "ping") == 0 && argc >= 3) {
 		int cnt = argc >= 4 ? atoi(argv[3]) : 10;

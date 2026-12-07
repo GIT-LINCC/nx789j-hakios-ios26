@@ -33,6 +33,7 @@ STUB_HEADERS: dict[str, str] = {
 #include <stdint.h>
 typedef int64_t clock_sec_t;
 typedef uint32_t clock_usec_t;
+#define NSEC_PER_USEC 1000ULL
 #define NSEC_PER_MSEC 1000000ULL
 #define NSEC_PER_SEC  1000000000ULL
 extern uint64_t stub_now_ns;
@@ -190,12 +191,15 @@ struct sysctl_oid { int unused; };
 struct sysctl_req { user_addr_t newptr; };
 #define OID_AUTO 0
 #define CTLTYPE_INT 2
+#define CTLTYPE_STRING 3
+#define CTLFLAG_RD 4
 #define CTLFLAG_RW 1
 #define CTLFLAG_LOCKED 2
 static inline int sysctl_handle_int(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
 	(void)oidp; (void)arg1; (void)arg2; (void)req;
 	return 0;
 }
+#define SYSCTL_OUT(req, p, l) ((void)(req), (void)(p), (void)(l), 0)
 #define SYSCTL_PROC(parent, nbr, name, access, ptr, arg, handler, fmt, descr) \
 	static void * const _stub_sysctl_##name __attribute__((unused)) = (void *)(uintptr_t)(handler)
 #endif

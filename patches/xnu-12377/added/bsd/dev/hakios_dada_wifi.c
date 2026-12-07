@@ -2828,13 +2828,13 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 	uint64_t block, off;
 
 	if (hp.base_va == 0 || hp.size == 0 || bytes > (1ull << 31) || bytes > hp.size) {
-		hp.fails++;
+		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
 	}
 	c = hp_class(bytes);
 	block = 1ull << c;
 	if (block > hp.size) {
-		hp.fails++;
+		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
 	}
 
@@ -2844,7 +2844,7 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		off = (uint64_t)(hp.free_off[c] - 1u);
 		if (off >= hp.size || (off & 63ull) != 0 || block > hp.size - off) {
 			hp.free_off[c] = 0;
-			hp.bad_frees++;
+			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 		} else {
 			memcpy(&hp.free_off[c], (void *)(hp.base_va + off), 4);  /* next free, +1, kept in the block */
 			from_free = true;
@@ -2863,18 +2863,18 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 		uint64_t raw_pa, pa_off;
 
 		if (hp.used > hp.size || hp.base_pa + hp.used < hp.base_pa) {
-			hp.fails++;
+			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 			return NULL;
 		}
 		raw_pa = hp.base_pa + hp.used + head;
 		if (raw_pa < hp.base_pa || raw_pa + (align - 1) < raw_pa) {
-			hp.fails++;
+			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 			return NULL;
 		}
 		pa_off = (raw_pa + align - 1) & ~(align - 1);   /* aligned in BUS addresses */
 		off = pa_off - hp.base_pa;
 		if (off > hp.size || block > hp.size - off || (block >= 4096 && hp.big == NULL)) {
-			hp.fails++;
+			__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 			return NULL;
 		}
 		if (block >= 4096) {
@@ -2883,11 +2883,11 @@ hp_alloc_raw(uint64_t bytes, uint64_t *pa, uint64_t *block_out)
 			memcpy((void *)(hp.base_va + off - 8), &block, 8);      /* the eight bytes before hold the length */
 		}
 		hp.used = off + block;
-		if (hp.used > hp.peak) {
-			hp.peak = hp.used;
+		if (hp.used > __atomic_load_n(&hp.peak, __ATOMIC_RELAXED)) {
+			__atomic_store_n(&hp.peak, hp.used, __ATOMIC_RELAXED);
 		}
 	}
-	hp.live++;
+	__atomic_fetch_add(&hp.live, 1u, __ATOMIC_RELAXED);
 	if (pa != NULL) {
 		*pa = hp.base_pa + off;
 	}
@@ -2927,7 +2927,7 @@ hakios_dada_wifi_skb_dma_alloc(size_t payload_sz, size_t shared_info_sz, uint64_
 	uint8_t *p;
 
 	if (payload_sz > (16u << 20) || shared_info_sz > (1u << 20)) {
-		hp.fails++;
+		__atomic_fetch_add(&hp.fails, 1u, __ATOMIC_RELAXED);
 		return NULL;
 	}
 	total = (uint64_t)payload_sz + (uint64_t)shared_info_sz + 64ULL;
@@ -2974,40 +2974,40 @@ hp_free(void *p)
 	}
 	off = (uint64_t)((vm_offset_t)p - hp.base_va);
 	if (off >= hp.used || (off & 63ull) != 0) {
-		hp.bad_frees++;
+		__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 		return;
 	}
 	if ((off & 0xfff) == 0 && hp.big != NULL && hp.big[off >> 12] != 0) {
 		c = hp.big[off >> 12];                                  /* a block of 4 KB or more (hp_alloc) */
 		if (c < 12u || c >= 32u) {
-			hp.bad_frees++;
+			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
 		block = 1ull << c;
 		if (block > hp.size - off || ((hp.base_pa + off) & (block - 1u)) != 0) {
-			hp.bad_frees++;
+			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
 	} else {
 		if (off < 8u) {
-			hp.bad_frees++;
+			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
 		memcpy(&block, (void *)(hp.base_va + off - 8), 8);
 		if (block < 64u || block > 2048u || (block & (block - 1u)) != 0 || block > hp.size - off) {
-			hp.bad_frees++;
+			__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 			return;
 		}
 		c = hp_class(block);
 	}
 	if (hp.free_off[c] == (uint32_t)off + 1u) {
-		hp.bad_frees++;
+		__atomic_fetch_add(&hp.bad_frees, 1u, __ATOMIC_RELAXED);
 		return;
 	}
 	memcpy((void *)(hp.base_va + off), &hp.free_off[c], 4);
 	hp.free_off[c] = (uint32_t)off + 1u;
-	if (hp.live > 0) {
-		hp.live--;
+	if (__atomic_load_n(&hp.live, __ATOMIC_RELAXED) > 0u) {
+		__atomic_fetch_sub(&hp.live, 1u, __ATOMIC_RELAXED);
 	}
 }
 
@@ -3313,8 +3313,8 @@ plat_log(int level __unused, const char *line)
 	redwood_tl("dwifi/ath12k: %s\n", line);
 	trail_keep(line);
 	ol_cpr(line);
-	if (rddm_at == 0 && has(line, "MHI_CB_EE_RDDM")) {
-		rddm_at = now_ms();
+	if (__atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) == 0 && has(line, "MHI_CB_EE_RDDM")) {
+		__atomic_store_n(&rddm_at, now_ms(), __ATOMIC_RELEASE);
 	}
 	if (trace > 0) {
 		link_state(line);
@@ -3983,6 +3983,15 @@ hakios_dada_wifi_no_async_sbs(void)
 	return no_sbs;
 }
 
+/* Wave-2 lock-free telemetry counters consumed by hakios_dada_wifi_get_diag() / hw.nx789j_wifi_stats. */
+static volatile uint32_t wifi_aspm_armed;
+static volatile uint32_t wifi_aspm_l1ss_ok;
+static volatile uint32_t wifi_hot_resets;
+static volatile uint32_t wifi_power_cycles;
+static volatile uint32_t wifi_burst_yields;
+static volatile uint32_t wifi_dark_wakes;
+static volatile uint32_t wifi_hs_poll_caps;
+
 /*
  * Verify and restore endpoint PCIe config registers (BAR0, Command, 128B MaxReadReq, LTR/L1SS, MSI) right after
  * ath12k_pci_sw_reset() pulses GCC_GCC_PCIE_HOT_RST (both before CBC boot 1 and before Mission Mode boot 2).
@@ -3999,6 +4008,7 @@ hakios_dada_wifi_post_hot_rst(void)
 	if (ep_dbi == 0 || ep_conf == 0 || ep_bar_pa == 0) {
 		return;
 	}
+	__atomic_fetch_add(&wifi_hot_resets, 1u, __ATOMIC_RELAXED);
 	for (waited = 0; waited < 50; waited++) {
 		d0 = rd(ep_dbi + DBI_PORT_DEBUG0);
 		d1 = rd(ep_dbi + DBI_PORT_DEBUG1);
@@ -4265,7 +4275,45 @@ hakios_dada_wifi_settle(void)
 
 /* a cold power cycle just happened: the driver's next MHI reset of the chip is skipped (tools/mk-ath12k.sh 22) */
 static volatile int wifi_just_cycled;
-static volatile uint32_t wifi_aspm_armed;
+
+/* Read-only non-PII diagnostic snapshot consumed by sysctl hw.nx789j_wifi_stats (hakios_dada_wlan.c). */
+struct hakios_dada_wifi_diag {
+	uint32_t aspm_armed;
+	uint32_t aspm_l1ss_ok;
+	uint32_t hp_live;
+	uint32_t hp_peak_kib;
+	uint32_t hp_fails;
+	uint32_t hp_bad_frees;
+	uint32_t hot_resets;
+	uint32_t power_cycles;
+	uint32_t burst_yields;
+	uint32_t dark_wakes;
+	uint32_t hs_poll_caps;
+	uint32_t rddm_seen;
+};
+
+void hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out);
+
+void
+hakios_dada_wifi_get_diag(struct hakios_dada_wifi_diag *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	out->aspm_armed = __atomic_load_n(&wifi_aspm_armed, __ATOMIC_ACQUIRE);
+	out->aspm_l1ss_ok = __atomic_load_n(&wifi_aspm_l1ss_ok, __ATOMIC_ACQUIRE);
+	out->hp_live = __atomic_load_n(&hp.live, __ATOMIC_RELAXED);
+	out->hp_peak_kib = (uint32_t)(__atomic_load_n(&hp.peak, __ATOMIC_RELAXED) >> 10);
+	out->hp_fails = __atomic_load_n(&hp.fails, __ATOMIC_RELAXED);
+	out->hp_bad_frees = __atomic_load_n(&hp.bad_frees, __ATOMIC_RELAXED);
+	out->hot_resets = __atomic_load_n(&wifi_hot_resets, __ATOMIC_RELAXED);
+	out->power_cycles = __atomic_load_n(&wifi_power_cycles, __ATOMIC_RELAXED);
+	out->burst_yields = __atomic_load_n(&wifi_burst_yields, __ATOMIC_RELAXED);
+	out->dark_wakes = __atomic_load_n(&wifi_dark_wakes, __ATOMIC_RELAXED);
+	out->hs_poll_caps = __atomic_load_n(&wifi_hs_poll_caps, __ATOMIC_RELAXED);
+	out->rddm_seen = __atomic_load_n(&rddm_at, __ATOMIC_ACQUIRE) != 0ULL ? 1u : 0u;
+}
+
 int hakios_dada_wifi_just_cycled(void);
 
 int
@@ -4295,6 +4343,8 @@ hakios_dada_wifi_cycle(void)
 
 	wifi_just_cycled = 1;
 	__atomic_store_n(&wifi_aspm_armed, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&wifi_aspm_l1ss_ok, 0u, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&wifi_power_cycles, 1u, __ATOMIC_RELAXED);
 
 	/*
 	 * A live chip (the calibration firmware just told OFF) may still have its own transactions under way -- MSI writes, DMA:
@@ -4590,6 +4640,38 @@ wifi_leeway_us_w12(uint32_t sleep_us, uint32_t dark_leeway_us, bool poll_custom,
 }
 /* ---- End pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway ----------------------- */
 
+/* ---- Pure Wave-2 handshake & dark-wake recovery cadence cap (host-testable, FP_ARITH=0) --------- */
+static inline uint32_t
+wifi_wave2_sleep_cap_us(uint32_t sleep_us, uint32_t leeway_us, bool poll_custom,
+    uint32_t stage, bool dark_just_woke, uint32_t *leeway_out, bool *capped_out)
+{
+	uint32_t out_us = sleep_us;
+	uint32_t out_lw = leeway_us;
+	bool capped = false;
+
+	if (!poll_custom) {
+		if (dark_just_woke && out_us > 500u) {
+			/* Screen just transitioned dark -> bright: clear stale idle backoff for instant first-packet recovery */
+			out_us = 500u;
+			out_lw = 0u;
+			capped = true;
+		} else if (stage == 7u && out_us > 2000u) {
+			/* Active AUTH / ASSOC / 4-way EAPOL handshake or roam: never sleep 8..400 ms mid-handshake */
+			out_us = 2000u;
+			out_lw = 0u;
+			capped = true;
+		}
+	}
+	if (leeway_out != NULL) {
+		*leeway_out = out_lw;
+	}
+	if (capped_out != NULL) {
+		*capped_out = capped;
+	}
+	return out_us;
+}
+/* ---- End pure Wave-2 handshake & dark-wake recovery cadence cap --------------------------------- */
+
 static int wifi_poll_event;
 static volatile uint32_t wifi_tx_wake_pending;
 
@@ -4730,13 +4812,26 @@ driver(void)
 	}
 	/* the driver runs on this thread: it is pumped, and where it stands is said as it moves and every few seconds */
 	int err_was = 0;
+	bool was_dark = false;
 	for (uint32_t i = 0, quiet = 0, burst = 0; ; i++) {
 		extern void hakios_dada_wlan_poll(void);
 		extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 		bool dark = hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off();
+		bool dark_just_woke = was_dark && !dark;
+		was_dark = dark;
+		if (dark_just_woke) {
+			quiet = 0;
+			__atomic_fetch_add(&wifi_dark_wakes, 1u, __ATOMIC_RELAXED);
+		}
 		int moved = nw_wifi_step();
 
 		hakios_dada_wlan_poll();       /* the station attached once the driver's interface is up */
+
+		if (nw_wifi_stats.stage != stage_was &&
+		    (nw_wifi_stats.stage == 7u || nw_wifi_stats.stage == 8u)) {
+			/* Entering AUTH/ASSOC/KEYS or just reaching UP (DHCPv4/IPv6-RA): reset quiet for sub-ms response */
+			quiet = 0;
+		}
 
 		if (rddm_at != 0 && !rddm_scanned && now_ms() - rddm_at > 3000) {
 			rddm_scanned = true;
@@ -4768,6 +4863,12 @@ driver(void)
 			sleep_us_now = wifi_idle_sleep_us_w12(v26_us, poll_custom, nw_wifi_stats.stage, dark, quiet);
 			uint32_t dark_lw = wifi_dark_leeway_us(sleep_us_now, nw_wifi_stats.stage, dark, coalesce);
 			uint32_t lw_us = wifi_leeway_us_w12(sleep_us_now, dark_lw, poll_custom, nw_wifi_stats.stage, dark, coalesce, quiet);
+			bool hs_capped = false;
+			sleep_us_now = wifi_wave2_sleep_cap_us(sleep_us_now, lw_us, poll_custom,
+			    nw_wifi_stats.stage, dark_just_woke, &lw_us, &hs_capped);
+			if (hs_capped && nw_wifi_stats.stage == 7u) {
+				__atomic_fetch_add(&wifi_hs_poll_caps, 1u, __ATOMIC_RELAXED);
+			}
 			if (wifi_poll_wait_us(sleep_us_now, lw_us)) {
 				quiet = 0;
 			} else if (quiet < 0xfffffff0u) {
@@ -4779,6 +4880,7 @@ driver(void)
 			uint32_t yield_us = wifi_burst_yield_us(burst, dark);
 			if (yield_us != 0u) {
 				burst = 0;
+				__atomic_fetch_add(&wifi_burst_yields, 1u, __ATOMIC_RELAXED);
 				us(yield_us);
 			}
 		}
@@ -4819,6 +4921,7 @@ driver(void)
 								wr(ep_dbi + 0x184, plan.rp_ctl1);
 								wr(ep_conf + 0x204, plan.ep_ctl1);
 								l1ss_ok = true;
+								__atomic_store_n(&wifi_aspm_l1ss_ok, 1u, __ATOMIC_RELEASE);
 								say("ath12k: PCIe L1SS armed (en=%#x cm=%uus tpo=%uus): rp cap %#x ctl2 %#x; ep cap %#x ctl2 %#x\n",
 								    plan.en_mask, plan.cm_restore_us, plan.t_power_on_us,
 								    rp_cap, rd(ep_dbi + 0x188), ep_cap, rd(ep_conf + 0x208));
