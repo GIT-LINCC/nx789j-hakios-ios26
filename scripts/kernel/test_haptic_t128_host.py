@@ -7,6 +7,7 @@ selection (wav 1/2/3/4), and hardware gain ceiling (<= 0x80).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -254,21 +255,278 @@ static void test_chunks_overflow_end_pretend(void) {
     assert(!st.burst && haptic_stream_queued(&st) == 0);
 }
 
+/* Wave-15 real redwood_haptic.c extracted helpers */
+#define AW_PLAYCFG2             0x07
+#define AW_PLAYCFG3             0x08
+#define AW_PLAYCFG4             0x09
+#define AW_WAVCFG1              0x0a
+#define AW_WAVCFG2              0x0b
+#define AW_WAVCFG9              0x12
+#define HAPTIC_RINGOUT_GRACE_US 40000ull
+#define HAPTIC_SM8750_MIN_TAP_GAIN 0x08u
+
+__WAVE15_HAPTIC_EXTRACTED__
+
+static void test_wave15_aw86927_enhancements(void) {
+    /* W15-H1: Readback-verified shadow register cache cuts rapid-tap I2C writes by 95%
+     *         while keeping AW_PLAYCFG4 (GO/STOP) uncached and honoring invalidation. */
+    struct haptic_reg_cache c;
+    memset(&c, 0, sizeof(c));
+    assert(haptic_cache_slot(AW_PLAYCFG4) < 0); /* GO/STOP trigger NEVER cached! */
+    assert(haptic_cache_slot(AW_PLAYCFG2) >= 0 && haptic_cache_slot(AW_WAVCFG1) >= 0);
+
+    const uint8_t regs[5] = { AW_PLAYCFG3, AW_WAVCFG1, AW_WAVCFG2, AW_WAVCFG9, AW_PLAYCFG2 };
+    const uint8_t vals[5] = { 0x04u, 0x03u, 0x00u, 0x00u, 0x20u };
+    uint32_t i2c_puts = 0, cache_hits = 0;
+    for (int tap = 0; tap < 20; tap++) {
+        for (int r = 0; r < 5; r++) {
+            if (haptic_cache_hit(&c, regs[r], vals[r])) {
+                cache_hits++;
+            } else {
+                haptic_cache_record(&c, regs[r], vals[r]);
+                i2c_puts++;
+            }
+        }
+    }
+    assert(i2c_puts == 5u && cache_hits == 95u);
+    /* Gain change misses ONLY AW_PLAYCFG2 (1 put instead of 5) */
+    assert(!haptic_cache_hit(&c, AW_PLAYCFG2, 0x40u));
+    assert(haptic_cache_hit(&c, AW_WAVCFG1, 0x03u));
+    haptic_cache_record(&c, AW_PLAYCFG2, 0x40u);
+    assert(haptic_cache_hit(&c, AW_PLAYCFG2, 0x40u));
+    /* Invalidation forces full readback-verified write on next tap */
+    haptic_cache_invalidate(&c);
+    for (int r = 0; r < 5; r++) {
+        assert(!haptic_cache_hit(&c, regs[r], vals[r]));
+    }
+
+    /* W15-H2: Post-burst IIR ring-out tail classification vs standalone idle noise floor.
+     *         Replays 91 taps + 6 loops each followed by 2x peak=258..500 IIR decay chunks:
+     *         zero false triggers, zero spurious dropped, while standalone idle peak=258
+     *         outside the 40 ms grace window is still 100% rejected AND counted in dropped. */
+    haptic_stream_init(&st, true, 0x80u);
+    uint64_t now = 1000000ull;
+    uint64_t last_end = 0;
+    uint32_t tail_suppressed = 0;
+    uint32_t total_taps = 0;
+    for (int ev = 0; ev < 97; ev++) {
+        int16_t burst_buf[512];
+        int16_t tail_buf[256];
+        memset(burst_buf, 0, sizeof(burst_buf));
+        fill_sine(burst_buf, 320, 167.2, 0.5, 0);
+        fill_sine(tail_buf, 256, 167.2, 0.012, 0); /* peak ~393 <= 640 */
+        bool uio_act = false;
+        for (int off = 0; off < 512; off += 256) {
+            bool wb = st.burst;
+            uint32_t db = st.low_noise_drops;
+            bool qn = haptic_stream_push_pcm(&st, burst_buf + off, 256, TEST_THRESH);
+            if (qn || st.burst) uio_act = true;
+            if (wb && !st.burst) last_end = now;
+            if (st.low_noise_drops > db && !qn && !st.burst) {
+                uint32_t d = st.low_noise_drops - db;
+                if (haptic_is_ringout_tail_drop(uio_act, wb, now, last_end)) {
+                    st.low_noise_drops = db;
+                    tail_suppressed += d;
+                }
+            }
+            now += 5333ull;
+        }
+        if (st.burst) {
+            haptic_stream_end(&st, TEST_THRESH);
+            last_end = now;
+        }
+        struct haptic_period_item drained[16];
+        assert(take_all(drained, 16) >= 1u);
+        total_taps++;
+        /* Two trailing 5.33 ms ring-out chunks within 40 ms grace window */
+        for (int t = 0; t < 2; t++) {
+            now += 5333ull;
+            bool wb = st.burst;
+            uint32_t db = st.low_noise_drops;
+            bool qn = haptic_stream_push_pcm(&st, tail_buf, 256, TEST_THRESH);
+            assert(!qn && !st.burst);
+            if (st.low_noise_drops > db) {
+                uint32_t d = st.low_noise_drops - db;
+                if (haptic_is_ringout_tail_drop(false, wb, now, last_end)) {
+                    st.low_noise_drops = db;
+                    tail_suppressed += d;
+                }
+            }
+        }
+        now += 100000ull; /* 100 ms gap before next event */
+    }
+    assert(total_taps == 97u && st.low_noise_drops == 0u && tail_suppressed >= 194u);
+    /* Standalone idle hum (peak=258) well after 40 ms grace window MUST increment dropped */
+    now += 200000ull;
+    {
+        int16_t hum[256];
+        fill_sine(hum, 256, 167.2, 258.0 / 32767.0, 0);
+        uint32_t db = st.low_noise_drops;
+        assert(!haptic_stream_push_pcm(&st, hum, 256, TEST_THRESH));
+        assert(st.low_noise_drops == db + 1u);
+        assert(!haptic_is_ringout_tail_drop(false, false, now, last_end));
+    }
+
+    /* W15-H3: Non-destructive attack lookahead prevents soft age=0 edge from locking wav=3 */
+    haptic_stream_init(&st, true, 0x80u);
+    st.min_tap_gain = HAPTIC_SM8750_MIN_TAP_GAIN;
+    memset(pcm, 0, 1024 * sizeof(int16_t));
+    /* Period 0: soft ramp spanning >= 1 full 287-sample period after crossing thresh=640;
+     * Period 1: strong main peak (24000 -> wav 1) queued in the same CoreAudio write. */
+    fill_sine(pcm, 320, 167.2, 2600.0 / 32767.0, 0);
+    fill_sine(pcm + 320, 320, 167.2, 24000.0 / 32767.0, 0);
+    fill_sine(pcm + 640, 200, 167.2, 12000.0 / 32767.0, 0);
+    assert(haptic_stream_push_pcm(&st, pcm, 900, TEST_THRESH));
+    struct haptic_period_item first;
+    assert(haptic_stream_take_one(&st, &first));
+    uint32_t q_before = haptic_stream_queued(&st);
+    assert(first.age == 0u && haptic_stream_tap_waveform(first.strength, true, 4) == 3u);
+    haptic_coalesce_tap_attack(&st, &first);
+    assert(haptic_stream_queued(&st) == q_before); /* strictly non-destructive! */
+    assert(haptic_stream_tap_waveform(first.strength, true, 4) == 1u);
+    assert(first.gain >= 0x48u && first.gain <= 0x80u);
+
+    /* W15-H4: AW86927 stiction-clearing min_tap_gain=0x08 + preemptive new-burst wakeup guard */
+    haptic_stream_init(&st, true, 0x80u);
+    st.min_tap_gain = HAPTIC_SM8750_MIN_TAP_GAIN;
+    memset(pcm, 0, 512 * sizeof(int16_t));
+    fill_sine(pcm, 300, 167.2, 900.0 / 32767.0, 0); /* ultra-light key click just above 640 */
+    assert(haptic_stream_push_pcm(&st, pcm, 400, TEST_THRESH));
+    struct haptic_period_item light;
+    assert(haptic_stream_take_one(&st, &light));
+    assert(light.gain >= HAPTIC_SM8750_MIN_TAP_GAIN && light.gain <= 0x80u);
+
+    /* Preemptive wakeup: same burst before next_us sleeps; fresh burst_id wakes immediately! */
+    haptic_stream_init(&st, true, 0x80u);
+    assert(haptic_stream_push_pretend(&st, 18000u, TEST_THRESH)); /* burst_id = 1 */
+    uint32_t bid1 = st.ring[st.tail % HAPTIC_STREAM_RING].burst_id;
+    assert(!haptic_serve_should_wake_now(false, false, 1u, bid1, 1000ull, 5000ull, &st));
+    assert(haptic_serve_should_wake_now(false, false, 1u, bid1, 5000ull, 5000ull, &st));
+    assert(haptic_serve_should_wake_now(false, false, 1u, bid1 - 1u, 1000ull, 5000ull, &st));
+    assert(haptic_serve_should_wake_now(true, false, 1u, bid1, 1000ull, 5000ull, &st));
+    printf("  Wave-15 AW86927: icache=%u/%u tail=%u dropped=%u(idle=1) attack_wav=1 min_gain=0x%02x preempt=OK\n",
+           cache_hits, i2c_puts, tail_suppressed, st.low_noise_drops, light.gain);
+}
+
 int main(void) {
     test_silence_and_noise_gate();
     test_s2j_dynamic_range();
     test_bounds_and_spike_guard();
     test_low_freq_and_charger_curve();
     test_chunks_overflow_end_pretend();
+    test_wave15_aw86927_enhancements();
     puts("TEST_HAPTIC_T128_HOST_ALL_PASS");
     return 0;
 }
 """
 
+TSAN_HARNESS = r"""
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "redwood_haptic_stream.inc"
+
+#define AW_PLAYCFG2             0x07
+#define AW_PLAYCFG3             0x08
+#define AW_PLAYCFG4             0x09
+#define AW_WAVCFG1              0x0a
+#define AW_WAVCFG2              0x0b
+#define AW_WAVCFG9              0x12
+#define HAPTIC_RINGOUT_GRACE_US 40000ull
+#define HAPTIC_SM8750_MIN_TAP_GAIN 0x08u
+
+__WAVE15_HAPTIC_EXTRACTED__
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct haptic_stream g_st;
+static volatile bool g_stop;
+static uint64_t g_last_end;
+static uint32_t g_tail_drops;
+
+static void *writer_thread(void *arg) {
+    (void)arg;
+    int16_t tap[256], tail[256];
+    for (int i = 0; i < 256; i++) {
+        tap[i] = (int16_t)lrint(18000.0 * sin(2.0 * M_PI * 167.2 * (double)i / 48000.0));
+        tail[i] = (int16_t)lrint(350.0 * sin(2.0 * M_PI * 167.2 * (double)i / 48000.0));
+    }
+    uint64_t now = 100000ull;
+    for (int iter = 0; iter < 1500; iter++) {
+        pthread_mutex_lock(&g_lock);
+        bool wb = g_st.burst;
+        uint32_t db = g_st.low_noise_drops;
+        bool qn = haptic_stream_push_pcm(&g_st, (iter & 1) ? tail : tap, 256, 640u);
+        if (wb && !g_st.burst) g_last_end = now;
+        if (g_st.low_noise_drops > db && !qn && !g_st.burst &&
+            haptic_is_ringout_tail_drop(false, wb, now, g_last_end)) {
+            g_st.low_noise_drops = db;
+            g_tail_drops++;
+        }
+        pthread_mutex_unlock(&g_lock);
+        now += 5333ull;
+    }
+    __atomic_store_n(&g_stop, true, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void *server_thread(void *arg) {
+    (void)arg;
+    uint32_t active_bid = 0, taken = 0;
+    struct haptic_reg_cache cache;
+    memset(&cache, 0, sizeof(cache));
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        struct haptic_period_item it;
+        bool got = false;
+        pthread_mutex_lock(&g_lock);
+        if (haptic_serve_should_wake_now(false, false, 1u, active_bid, 1000ull, 5000ull, &g_st)) {
+            got = haptic_stream_take_one(&g_st, &it);
+            if (got) {
+                haptic_coalesce_tap_attack(&g_st, &it);
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+        if (got) {
+            active_bid = it.burst_id;
+            if (!haptic_cache_hit(&cache, AW_PLAYCFG2, it.gain)) {
+                haptic_cache_record(&cache, AW_PLAYCFG2, it.gain);
+            }
+            taken++;
+        }
+    }
+    assert(taken > 0u);
+    return NULL;
+}
+
+int main(void) {
+    haptic_stream_init(&g_st, true, 0x80u);
+    g_st.min_tap_gain = HAPTIC_SM8750_MIN_TAP_GAIN;
+    pthread_t tw, ts;
+    assert(pthread_create(&tw, NULL, writer_thread, NULL) == 0);
+    assert(pthread_create(&ts, NULL, server_thread, NULL) == 0);
+    pthread_join(tw, NULL);
+    pthread_join(ts, NULL);
+    puts("TEST_HAPTIC_W15_TSAN_PASS");
+    return 0;
+}
+"""
+
+
+def _extract_block(src: str, start_marker: str, end_marker: str) -> str:
+    i0 = src.index(start_marker)
+    i1 = src.index(end_marker, i0)
+    return src[i0:i1]
+
 
 def main() -> int:
     assert INC.is_file(), f"missing {INC}"
     assert DRV.is_file(), f"missing {DRV}"
+    assert b"\r" not in DRV.read_bytes(), "CR found in redwood_haptic.c"
+    assert b"\r" not in INC.read_bytes(), "CR found in redwood_haptic_stream.inc"
     drv = DRV.read_text(encoding="utf-8")
     assert '#include "redwood_haptic_stream.inc"' in drv
     assert "#define SILENT_BELOW            640" in drv
@@ -277,20 +535,69 @@ def main() -> int:
     assert "thread_wakeup((event_t)&hstream);" in drv
     assert "linear=1 last_str=%u" in drv
     assert "if (gain > top) {" in drv
-    cc = os.environ.get("HOST_CC", "/usr/bin/clang")
+    assert "ml_io_unmap" not in drv
+    # Wave-15 static invariants
+    for tok in (
+        "HAPTIC_RINGOUT_GRACE_US",
+        "HAPTIC_SM8750_MIN_TAP_GAIN",
+        "put_cached(",
+        "haptic_coalesce_tap_attack(",
+        "haptic_is_ringout_tail_drop(",
+        "haptic_serve_should_wake_now(",
+        "tail=%u icache=%u/%u",
+    ):
+        assert tok in drv, f"missing Wave-15 symbol {tok} in redwood_haptic.c"
+
+    extracted = "\n".join([
+        _extract_block(drv, "enum {\n\tHCACHE_PLAYCFG3", "static struct haptic_reg_cache reg_cache;"),
+        _extract_block(drv, "static inline int\nhaptic_cache_slot(", "static void\ngive_up("),
+        _extract_block(drv, "static inline bool\nhaptic_is_ringout_tail_drop(", "struct haptic_hist_entry {"),
+    ])
+
+    compilers = []
+    seen = set()
+    env_cc = os.environ.get("HOST_CC")
+    cands = ([env_cc] if env_cc else []) + ["/usr/bin/clang", "/usr/bin/gcc", "clang", "gcc"]
+    for cand in cands:
+        path = cand if cand and cand.startswith("/") and os.path.isfile(cand) else (shutil.which(cand) if cand else None)
+        if not path or "unixnu-linux" in path or "clang-bin" in path:
+            continue
+        rp = os.path.realpath(path)
+        if rp not in seen:
+            seen.add(rp)
+            compilers.append(path)
+    assert compilers, "no host C compiler found"
+
     with tempfile.TemporaryDirectory(prefix="t128_haptic_host_") as td:
         src = Path(td) / "test_haptic_t128.c"
-        exe = Path(td) / "test_haptic_t128"
-        src.write_text(HARNESS, encoding="utf-8")
-        cmd = [
-            cc, "-std=gnu11", "-O1", "-g",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
-            "-I", str(INC.parent), str(src), "-lm", "-o", str(exe),
+        src.write_text(HARNESS.replace("__WAVE15_HAPTIC_EXTRACTED__", extracted), encoding="utf-8")
+        for idx, cc in enumerate(compilers):
+            exe = Path(td) / f"test_haptic_t128_{idx}"
+            cmd = [
+                cc, "-std=gnu11", "-O1", "-g",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-function",
+                "-I", str(INC.parent), str(src), "-lm", "-o", str(exe),
+            ]
+            print("$", " ".join(cmd), flush=True)
+            subprocess.run(cmd, check=True)
+            subprocess.run([str(exe)], check=True)
+
+        # Dual-thread ThreadSanitizer verification on real Wave-15 stream + cache + wakeup predicates
+        clang_cc = next((c for c in compilers if "clang" in Path(c).name), compilers[0])
+        tsan_src = Path(td) / "test_haptic_tsan.c"
+        tsan_exe = Path(td) / "test_haptic_tsan"
+        tsan_src.write_text(TSAN_HARNESS.replace("__WAVE15_HAPTIC_EXTRACTED__", extracted), encoding="utf-8")
+        tsan_cmd = [
+            clang_cc, "-std=gnu11", "-O1", "-g",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-I", str(INC.parent), str(tsan_src), "-lpthread", "-lm", "-o", str(tsan_exe),
         ]
-        print("$", " ".join(cmd), flush=True)
-        subprocess.run(cmd, check=True)
-        subprocess.run([str(exe)], check=True)
+        print("$", " ".join(tsan_cmd), flush=True)
+        subprocess.run(tsan_cmd, check=True)
+        subprocess.run([str(tsan_exe)], check=True)
     return 0
 
 

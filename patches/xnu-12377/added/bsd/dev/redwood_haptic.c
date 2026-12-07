@@ -373,10 +373,78 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
 #define SYSINT_FAULTS           0xe6            /* boost short circuit and over-voltage, under-voltage, over-current, over-temperature */
 #define HAPTIC_MAX_MS           1000
 
+/*
+ * Wave-15 readback-verified shadow cache for the 5 high-frequency AW86927 playback
+ * control registers. Eliminates ~7.8 ms of redundant 50 kHz bit-bang I2C traffic on
+ * rapid taps while preserving 100% write+readback verification on every value change
+ * and invalidating cleanly on configure()/play_effect()/give_up()/I2C failure.
+ */
+enum {
+	HCACHE_PLAYCFG3 = 0,
+	HCACHE_WAVCFG1,
+	HCACHE_WAVCFG2,
+	HCACHE_WAVCFG9,
+	HCACHE_PLAYCFG2,
+	HCACHE_SLOTS
+};
+
+struct haptic_reg_cache {
+	uint8_t  val[HCACHE_SLOTS];
+	uint8_t  valid_mask;
+	uint32_t hits;
+	uint32_t misses;
+};
+
+static struct haptic_reg_cache reg_cache;
+
+static inline int
+haptic_cache_slot(uint8_t reg)
+{
+	switch (reg) {
+	case AW_PLAYCFG3: return HCACHE_PLAYCFG3;
+	case AW_WAVCFG1:  return HCACHE_WAVCFG1;
+	case AW_WAVCFG2:  return HCACHE_WAVCFG2;
+	case AW_WAVCFG9:  return HCACHE_WAVCFG9;
+	case AW_PLAYCFG2: return HCACHE_PLAYCFG2;
+	default:          return -1;
+	}
+}
+
+static inline void
+haptic_cache_invalidate(struct haptic_reg_cache *c)
+{
+	if (c != NULL) {
+		c->valid_mask = 0u;
+	}
+}
+
+static inline bool
+haptic_cache_hit(const struct haptic_reg_cache *c, uint8_t reg, uint8_t value)
+{
+	int slot = haptic_cache_slot(reg);
+
+	if (c == NULL || slot < 0) {
+		return false;
+	}
+	return ((c->valid_mask & (uint8_t)(1u << slot)) != 0u) && (c->val[slot] == value);
+}
+
+static inline void
+haptic_cache_record(struct haptic_reg_cache *c, uint8_t reg, uint8_t value)
+{
+	int slot = haptic_cache_slot(reg);
+
+	if (c != NULL && slot >= 0) {
+		c->val[slot] = value;
+		c->valid_mask |= (uint8_t)(1u << slot);
+	}
+}
+
 static void
 give_up(const char *why)
 {
 	broken = true;
+	haptic_cache_invalidate(&reg_cache);
 	say("haptic: %s: THE CHIP IS PUT INTO RESET (gpio%u low) and nothing more is done\n", why, pin_reset);
 	if (tlmm != 0) {
 		reset_pin(false);
@@ -418,6 +486,26 @@ put(uint8_t reg, uint8_t value)
 		give_up("a register did not read back as written");
 		return false;
 	}
+	return true;
+}
+
+static bool
+put_cached(uint8_t reg, uint8_t value)
+{
+	if (broken) {
+		haptic_cache_invalidate(&reg_cache);
+		return false;
+	}
+	if (haptic_cache_hit(&reg_cache, reg, value)) {
+		reg_cache.hits++;
+		return true;
+	}
+	if (!put(reg, value)) {
+		haptic_cache_invalidate(&reg_cache);
+		return false;
+	}
+	haptic_cache_record(&reg_cache, reg, value);
+	reg_cache.misses++;
 	return true;
 }
 
@@ -582,6 +670,7 @@ configure(void)
 	    (unsigned)(sizeof(android_analog_redwood) / sizeof(android_analog_redwood[0]));
 
 	say("haptic: Android's %s configuration is written\n", sm8750 ? "NX789J" : "redwood");
+	haptic_cache_invalidate(&reg_cache);
 	for (unsigned i = 0; i < cfg_n; i++) {
 		if (!put(cfg[i][0], cfg[i][1])) {
 			return false;
@@ -708,6 +797,7 @@ play_effect(unsigned effect)
 	bool done;
 
 	say("haptic: waveform %u is played once, at Android's gain %#x\n", effect, ref[AW_PLAYCFG2]);
+	haptic_cache_invalidate(&reg_cache);
 	if (!wait_standby(250) || !put(AW_PLAYCFG3, 0x04) || !put(AW_WAVCFG1, (uint8_t)effect) || !put(AW_WAVCFG2, 0x00) ||
 	    !put(AW_WAVCFG9, 0x00) || !put(AW_PLAYCFG2, ref[AW_PLAYCFG2]) || !healthy("before playing")) {
 		return false;
@@ -741,10 +831,96 @@ play_effect(unsigned effect)
 /* ---- haptic=5: the motor for iOS (per-period linear first-difference mapping) ---------------------- */
 
 #define SILENT_BELOW            640             /* of 32768 (~2%): reject DSP/filter ring-out tails (e.g. peak=258) */
+#define HAPTIC_RINGOUT_GRACE_US 40000ull        /* 40 ms post-burst IIR decay tail classification window */
+#define HAPTIC_SM8750_MIN_TAP_GAIN 0x08u        /* 6.25% floor clears AW86927 X-axis LRA stiction deadzone */
 #define TOLD_EVENTS             24              /* the first so many taps and vibrations are each said */
 #define HAPTIC_HIST_LEN         8
 
 #include "redwood_haptic_stream.inc"
+
+/*
+ * Wave-15 post-burst IIR ring-out tail classifier:
+ * Distinguish harmless <=640 decay-tail chunks immediately following an active tap/loop
+ * (still silently rejected by haptic_stream_push_pcm with zero false triggers) from
+ * standalone idle noise floor spikes.
+ */
+static inline bool
+haptic_is_ringout_tail_drop(bool uio_had_active, bool was_burst, uint64_t now, uint64_t last_burst_end)
+{
+	if (uio_had_active || was_burst) {
+		return true;
+	}
+	if (last_burst_end != 0ull && now >= last_burst_end &&
+	    (now - last_burst_end) <= HAPTIC_RINGOUT_GRACE_US) {
+		return true;
+	}
+	return false;
+}
+
+/*
+ * Wave-15 non-destructive transient attack lookahead:
+ * When CoreAudio delivers >= 512 frames (10.7 ms) in one write, age=0 (soft attack edge)
+ * and age=1..2 (true tap peak) are already queued together for the same burst_id.
+ * Promote the initial TAP's strength/gain/peak to the peak of those queued transient
+ * periods WITHOUT consuming them so short taps select the right wav 1/2/3 immediately
+ * while sustained vibrations still transition seamlessly to LOOP at age >= 6.
+ */
+static void
+haptic_coalesce_tap_attack(const struct haptic_stream *s, struct haptic_period_item *it)
+{
+	uint32_t q;
+
+	if (s == NULL || it == NULL || it->age != 0u) {
+		return;
+	}
+	q = haptic_stream_queued(s);
+	if (q > 2u) {
+		q = 2u;
+	}
+	for (uint32_t i = 0; i < q; i++) {
+		const struct haptic_period_item *nxt = &s->ring[(s->tail + i) % HAPTIC_STREAM_RING];
+
+		if (nxt->burst_id != it->burst_id || nxt->age > 2u) {
+			break;
+		}
+		if (nxt->strength > it->strength) {
+			it->strength = nxt->strength;
+			it->gain = nxt->gain;
+			if (!nxt->off_res && it->off_res) {
+				it->off_res = 0u;
+				it->drive_us = nxt->drive_us;
+			}
+		}
+		if (nxt->peak > it->peak) {
+			it->peak = nxt->peak;
+		}
+	}
+}
+
+/*
+ * Wave-15 preemptive wakeup predicate:
+ * Matches serve()'s dequeue guard so a fresh burst_id arriving mid-TAP/LOOP wakes
+ * immediately instead of sleeping until the previous burst's next_us deadline.
+ */
+static inline bool
+haptic_serve_should_wake_now(bool leaving_f, bool broken_f, unsigned st_code,
+    uint32_t active_bid, uint64_t now, uint64_t next_us, const struct haptic_stream *s)
+{
+	uint32_t q;
+
+	if (leaving_f || broken_f) {
+		return true;
+	}
+	q = haptic_stream_queued(s);
+	if (st_code == 0u) { /* IDLE */
+		return q > 0u || s->burst;
+	}
+	if ((st_code == 1u || st_code == 2u) && q > 0u) { /* TAP or LOOP */
+		uint32_t peek_bid = s->ring[s->tail % HAPTIC_STREAM_RING].burst_id;
+		return now >= next_us || peek_bid != active_bid;
+	}
+	return false;
+}
 
 struct haptic_hist_entry {
 	uint64_t t_ms;
@@ -764,8 +940,10 @@ static LCK_SPIN_DECLARE(haptic_stream_lock, &haptic_lck_grp);
 static uint32_t haptic_thresh = SILENT_BELOW;   /* RW sysctl hw.nx789j_haptic_thresh (clamped 128..8192) */
 static struct haptic_stream hstream;            /* protected by haptic_stream_lock */
 static uint64_t wrote_us;                       /* last write timestamp (under haptic_stream_lock) */
+static uint64_t last_burst_end_us;              /* timestamp when last active burst ended (under haptic_stream_lock) */
 static uint64_t rest_until_us;                  /* cooldown end after HAPTIC_MAX_MS cut (under haptic_stream_lock) */
 static uint64_t written_frames;
+static uint32_t ringout_tail_drops;             /* post-burst <=thresh IIR ring-out tails silently suppressed */
 static unsigned taps, loops, capped;            /* what has been played, for the run's end */
 static struct haptic_hist_entry haptic_hist[HAPTIC_HIST_LEN];
 static unsigned haptic_hist_count;
@@ -804,6 +982,7 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	int16_t samples[256];
 	uint32_t thresh = haptic_thresh;
 	bool should_wake = false;
+	bool uio_had_active = false;
 	int error = 0;
 
 	if (broken) {
@@ -826,10 +1005,24 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_spin_lock(&haptic_stream_lock);
 		written_frames += count;
 		if (now >= rest_until_us) {
+			bool was_burst = hstream.burst;
+			uint32_t drops_before = hstream.low_noise_drops;
 			bool queued_new = haptic_stream_push_pcm(&hstream, samples, count, thresh);
+
 			if (queued_new || hstream.burst) {
 				wrote_us = now;
+				uio_had_active = true;
 				should_wake = true;
+			}
+			if (was_burst && !hstream.burst) {
+				last_burst_end_us = now;
+			}
+			if (hstream.low_noise_drops > drops_before && !queued_new && !hstream.burst) {
+				uint32_t delta = hstream.low_noise_drops - drops_before;
+				if (haptic_is_ringout_tail_drop(uio_had_active, was_burst, now, last_burst_end_us)) {
+					hstream.low_noise_drops = drops_before;
+					ringout_tail_drops += delta;
+				}
 			}
 		}
 		lck_spin_unlock(&haptic_stream_lock);
@@ -894,11 +1087,13 @@ start_waveform(unsigned waveform, bool forever, uint8_t gain)
 	if (gain > top) {
 		gain = top;
 	}
-	if (!put(AW_PLAYCFG3, 0x04) || !put(AW_WAVCFG1, (uint8_t)waveform) || !put(AW_WAVCFG2, 0x00) ||
-	    !put(AW_WAVCFG9, forever ? 0xf0 : 0x00) || !put(AW_PLAYCFG2, gain)) {
+	if (!put_cached(AW_PLAYCFG3, 0x04) || !put_cached(AW_WAVCFG1, (uint8_t)waveform) ||
+	    !put_cached(AW_WAVCFG2, 0x00) || !put_cached(AW_WAVCFG9, forever ? 0xf0 : 0x00) ||
+	    !put_cached(AW_PLAYCFG2, gain)) {
 		return false;
 	}
 	if (!regs_write(AW_PLAYCFG4, &go, 1)) {
+		haptic_cache_invalidate(&reg_cache);
 		give_up("the start was not acknowledged");
 		return false;
 	}
@@ -943,9 +1138,15 @@ serve(void)
 	}
 	lck_spin_lock(&haptic_stream_lock);
 	haptic_stream_init(&hstream, sm8750, active_regs()[AW_PLAYCFG2]);
+	if (sm8750 && hstream.min_tap_gain < HAPTIC_SM8750_MIN_TAP_GAIN) {
+		hstream.min_tap_gain = HAPTIC_SM8750_MIN_TAP_GAIN;
+	}
 	wrote_us = 0;
+	last_burst_end_us = 0;
 	rest_until_us = 0;
+	ringout_tail_drops = 0;
 	lck_spin_unlock(&haptic_stream_lock);
+	haptic_cache_invalidate(&reg_cache);
 
 	dev_ready = true;
 	for (unsigned tries = 0; tries < 20 && !ahs_published; tries++) {
@@ -971,6 +1172,7 @@ serve(void)
 		lck_spin_lock(&haptic_stream_lock);
 		if (hstream.burst && wrote_us != 0 && now - wrote_us >= HAPTIC_STREAM_IDLE_US) {
 			haptic_stream_end(&hstream, haptic_thresh);
+			last_burst_end_us = now;
 		}
 		rest_end = rest_until_us;
 		queued = haptic_stream_queued(&hstream);
@@ -981,6 +1183,9 @@ serve(void)
 				has_item = haptic_stream_take_one(&hstream, &it);
 				if (has_item) {
 					queued--;
+					if (state == IDLE || it.burst_id != active_burst_id) {
+						haptic_coalesce_tap_attack(&hstream, &it);
+					}
 				}
 			}
 		}
@@ -1043,8 +1248,8 @@ serve(void)
 							    it.off_res ? " off-res" : "", loop_wav, it.gain, HAPTIC_MAX_MS);
 						}
 					}
-				} else if (it.gain > playing_gain + 8u) {
-					if (put(AW_PLAYCFG2, it.gain)) {
+				} else if (it.gain >= playing_gain + 3u) {
+					if (put_cached(AW_PLAYCFG2, it.gain)) {
 						playing_gain = it.gain;
 						last_strength_seen = it.strength;
 						last_gain_seen = it.gain;
@@ -1052,7 +1257,7 @@ serve(void)
 				}
 				break;
 			}
-			if (state == TAP && !burst && queued == 0 && now >= since + 25000ull) {
+			if (state == TAP && !burst && queued == 0 && now >= since + 16000ull) {
 				if (wait_standby(0) || (now >= since + 60000ull && stop_waveform())) {
 					state = IDLE;
 				}
@@ -1086,7 +1291,7 @@ serve(void)
 				}
 				next_us = now + hstream.lra_period_us;
 				if (it.gain >= playing_gain + 2u || playing_gain >= it.gain + 2u) {
-					if (!put(AW_PLAYCFG2, it.gain)) {
+					if (!put_cached(AW_PLAYCFG2, it.gain)) {
 						break;
 					}
 					playing_gain = it.gain;
@@ -1154,9 +1359,8 @@ serve(void)
 		}
 		bool wake_now;
 		lck_spin_lock(&haptic_stream_lock);
-		wake_now = leaving || broken ||
-		    (state == IDLE && (haptic_stream_queued(&hstream) > 0 || hstream.burst)) ||
-		    ((state == TAP || state == LOOP) && now >= next_us && haptic_stream_queued(&hstream) > 0);
+		wake_now = haptic_serve_should_wake_now(leaving, broken, (unsigned)state,
+		    active_burst_id, now, next_us, &hstream);
 		lck_spin_unlock(&haptic_stream_lock);
 		if (wake_now) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1172,8 +1376,8 @@ static int
 sysctl_nx789j_haptic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char buf[384];
-	uint32_t drops, periods, off_res, pdrop;
+	char buf[448];
+	uint32_t drops, periods, off_res, pdrop, tail_drops;
 	uint64_t frames;
 
 	lck_spin_lock(&haptic_stream_lock);
@@ -1181,18 +1385,20 @@ sysctl_nx789j_haptic_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	periods = hstream.periods_emitted;
 	off_res = hstream.off_res_periods;
 	pdrop = hstream.periods_dropped;
+	tail_drops = ringout_tail_drops;
 	frames = written_frames;
 	lck_spin_unlock(&haptic_stream_lock);
 
 	int len = snprintf(buf, sizeof(buf),
 	    "mode=%u sm8750=%u found=%u chip=0x%04x nwav=%u ready=%u ahs=%u broken=%u taps=%u loops=%u capped=%u "
 	    "dropped=%u thresh=%u frames=%llu last_peak=%u last_gain=0x%02x linear=1 last_str=%u last_hz=%u "
-	    "last_wav=%u periods=%u off_res=%u pdrop=%u",
+	    "last_wav=%u periods=%u off_res=%u pdrop=%u tail=%u icache=%u/%u",
 	    level, sm8750 ? 1 : 0, chip_found ? 1 : 0, chip_id_seen, loaded_wavs,
 	    dev_ready ? 1 : 0, ahs_published ? 1 : 0, broken ? 1 : 0,
 	    taps, loops, capped, drops, haptic_thresh,
 	    (unsigned long long)frames, last_peak_seen, last_gain_seen,
-	    last_strength_seen, last_hz_seen, last_wav_seen, periods, off_res, pdrop);
+	    last_strength_seen, last_hz_seen, last_wav_seen, periods, off_res, pdrop,
+	    tail_drops, reg_cache.hits, reg_cache.misses);
 	if (len < 0) {
 		return EINVAL;
 	}

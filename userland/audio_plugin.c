@@ -2014,7 +2014,9 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 			__atomic_store_n(&receiver_io_active, 1u, __ATOMIC_RELEASE);
 			__atomic_store_n(&written, 0, __ATOMIC_RELAXED);
 			__atomic_store_n(&refused, 0, __ATOMIC_RELAXED);
-			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+			if (devices[DEV_IDX_SPEAKER].running == 0) {
+				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+			}
 			say("redwood: audio: receiver playing\n");
 		}
 		if (d->object == OBJECT_CODEC) {
@@ -2052,7 +2054,7 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			UInt64 r_now = __atomic_load_n(&refused, __ATOMIC_RELAXED);
 			__atomic_store_n(&receiver_io_active, 0u, __ATOMIC_RELEASE);
 			if (devices[DEV_IDX_SPEAKER].running > 0) {
-				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
+				__atomic_store_n(&spk_ramp_crossfade, 1u, __ATOMIC_RELEASE);
 			}
 			say("redwood: audio: receiver stopped after %llu.%02llu s (%llu frames not taken by %s)\n",
 			    w_now / REDWOOD_AUDIO_RATE, w_now % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE,

@@ -853,6 +853,22 @@ hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
 	return true;
 }
 
+/*
+ * Wave-15 zero-pop amp-off gate:
+ * Wait up to 8 ticks (40 ms) for fill_period()'s 10 ms de-pop fade-out to reach exact
+ * zero before cutting AW88261 amplifiers on any live local -> external (BT/USB-C) or
+ * local -> route-change transition while feeder() is running.
+ */
+bool hakios_dada_amp_watcher_should_wait_depop(bool amps_on, bool feeder_up,
+    bool depop_silent, uint32_t depop_wait_ticks);
+
+bool
+hakios_dada_amp_watcher_should_wait_depop(bool amps_on, bool feeder_up,
+    bool depop_silent, uint32_t depop_wait_ticks)
+{
+	return amps_on && feeder_up && !depop_silent && depop_wait_ticks < 8u;
+}
+
 struct hakios_dada_adv_snapshot {
 	uint32_t route;
 	uint32_t rchg;
@@ -2009,15 +2025,28 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 			extra = ex_now;
 			muted = mut_now;
 			vol_updated = true;
-			eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+			/* Wave-15 zero-pop external-route handoff: wait for 10 ms de-pop fade-out before cutting AW88261 */
+		if (!rp.local_amp_allowed && hakios_dada_amp_watcher_should_wait_depop(amps_on,
+		    __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) != 0u,
+		    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) != 0u,
+		    depop_wait_ticks)) {
+			depop_wait_ticks++;
+			delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
+			continue;
+		}
+		depop_wait_ticks = 0;
+
+		eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
 			say("sound: iOS volume update: %s%u.%03u dB below cap (eff %u.%03u dB under Android route=%u vmode=%u)\n",
 			    muted ? "muted; " : "", extra / 8, extra % 8 * 125, eff_below / 8,
 			    eff_below % 8 * 125, cur_route, vmode);
 		}
 		if (route_key != failed_route_key && rp.speaker_hw_route != cur_route && !given_up) {
 			/* Wait up to 40 ms for fill_period() 10 ms de-pop fade-out to reach zero before switching amps */
-			if (amps_on && __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) &&
-			    !__atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) && depop_wait_ticks < 8u) {
+			if (hakios_dada_amp_watcher_should_wait_depop(amps_on,
+			    __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) != 0u,
+			    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) != 0u,
+			    depop_wait_ticks)) {
 				depop_wait_ticks++;
 				delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
 				continue;
@@ -2041,7 +2070,18 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				feeder_kick();
 				failed_route_key = 0xffffffffu;
 				applied_below = 0xffffffffu;
-				eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
+				/* Wave-15 zero-pop external-route handoff: wait for 10 ms de-pop fade-out before cutting AW88261 */
+		if (!rp.local_amp_allowed && hakios_dada_amp_watcher_should_wait_depop(amps_on,
+		    __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) != 0u,
+		    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) != 0u,
+		    depop_wait_ticks)) {
+			depop_wait_ticks++;
+			delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
+			continue;
+		}
+		depop_wait_ticks = 0;
+
+		eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
 				if (!rp.local_amp_allowed || muted) {
 					redwood_guard_attenuation(REDWOOD_GUARD_SILENT);
 				} else {
@@ -2058,6 +2098,17 @@ nx_amp_watcher_thread(void *arg __unused, wait_result_t wr_ __unused)
 				failed_route_key = route_key;
 			}
 		}
+
+		/* Wave-15 zero-pop external-route handoff: wait for 10 ms de-pop fade-out before cutting AW88261 */
+		if (!rp.local_amp_allowed && hakios_dada_amp_watcher_should_wait_depop(amps_on,
+		    __atomic_load_n(&feeder_running, __ATOMIC_ACQUIRE) != 0u,
+		    __atomic_load_n(&spk_depop_silent, __ATOMIC_ACQUIRE) != 0u,
+		    depop_wait_ticks)) {
+			depop_wait_ticks++;
+			delay_for_interval(AMP_WATCH_ACTIVE_MS, NSEC_PER_MSEC);
+			continue;
+		}
+		depop_wait_ticks = 0;
 
 		eff_below = hakios_dada_effective_below(nx_below, cur_route, vmode, extra);
 		if (vol_updated || (amps_on && !muted && rp.local_amp_allowed && eff_below != applied_below)) {

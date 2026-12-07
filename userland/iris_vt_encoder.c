@@ -1970,37 +1970,41 @@ iris_register_encoders_once(void)
 	if ((info.codecs_mask & IRIS_CODEC_MASK_HEVC) != 0) {
 		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 12,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		if (k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
-		CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
-		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
-		if (k_name) CFDictionarySetValue(d, *k_name, CFSTR("HEVC (Qualcomm Iris VPU 3.5)"));
-		if (k_list_hw) CFDictionarySetValue(d, *k_list_hw, kCFBooleanTrue);
-		if (k_hw) CFDictionarySetValue(d, *k_hw, kCFBooleanTrue);
-		if (k_pv) CFDictionarySetValue(d, *k_pv, kCFBooleanTrue);
-		if (k_sbx) CFDictionarySetValue(d, *k_sbx, kCFBooleanTrue);
-		if (k_rating && cf_rating) CFDictionarySetValue(d, *k_rating, cf_rating);
-		if (k_qrating && cf_qrating) CFDictionarySetValue(d, *k_qrating, cf_qrating);
-		if (k_profs && cf_hevc_profs) CFDictionarySetValue(d, *k_profs, cf_hevc_profs);
-		s_hevc = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_HEVC, d,
-		    iris_encoder_create_instance);
-		CFRelease(d);
+		if (d != NULL) {
+			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
+			CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
+			    CFSTR("com.redwood.videotoolbox.videoencoder.iris.hevc"));
+			if (k_name && *k_name) CFDictionarySetValue(d, *k_name, CFSTR("HEVC (Qualcomm Iris VPU 3.5)"));
+			if (k_list_hw && *k_list_hw) CFDictionarySetValue(d, *k_list_hw, kCFBooleanTrue);
+			if (k_hw && *k_hw) CFDictionarySetValue(d, *k_hw, kCFBooleanTrue);
+			if (k_pv && *k_pv) CFDictionarySetValue(d, *k_pv, kCFBooleanTrue);
+			if (k_sbx && *k_sbx) CFDictionarySetValue(d, *k_sbx, kCFBooleanTrue);
+			if (k_rating && *k_rating && cf_rating) CFDictionarySetValue(d, *k_rating, cf_rating);
+			if (k_qrating && *k_qrating && cf_qrating) CFDictionarySetValue(d, *k_qrating, cf_qrating);
+			if (k_profs && *k_profs && cf_hevc_profs) CFDictionarySetValue(d, *k_profs, cf_hevc_profs);
+			s_hevc = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_HEVC, d,
+			    iris_encoder_create_instance);
+			CFRelease(d);
+		}
 	}
 	if ((info.codecs_mask & IRIS_CODEC_MASK_H264) != 0) {
 		CFMutableDictionaryRef d = CFDictionaryCreateMutable(kCFAllocatorDefault, 12,
 		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-		if (k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
-		CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
-		    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
-		if (k_name) CFDictionarySetValue(d, *k_name, CFSTR("H.264 (Qualcomm Iris VPU 3.5)"));
-		if (k_list_hw) CFDictionarySetValue(d, *k_list_hw, kCFBooleanTrue);
-		if (k_hw) CFDictionarySetValue(d, *k_hw, kCFBooleanTrue);
-		if (k_pv) CFDictionarySetValue(d, *k_pv, kCFBooleanTrue);
-		if (k_sbx) CFDictionarySetValue(d, *k_sbx, kCFBooleanTrue);
-		if (k_rating && cf_rating) CFDictionarySetValue(d, *k_rating, cf_rating);
-		if (k_qrating && cf_qrating) CFDictionarySetValue(d, *k_qrating, cf_qrating);
-		s_avc = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, d,
-		    iris_encoder_create_instance);
-		CFRelease(d);
+		if (d != NULL) {
+			if (k_id && *k_id) CFDictionarySetValue(d, *k_id, CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
+			CFDictionarySetValue(d, CFSTR("CMClassImplementationID"),
+			    CFSTR("com.redwood.videotoolbox.videoencoder.iris.avc"));
+			if (k_name && *k_name) CFDictionarySetValue(d, *k_name, CFSTR("H.264 (Qualcomm Iris VPU 3.5)"));
+			if (k_list_hw && *k_list_hw) CFDictionarySetValue(d, *k_list_hw, kCFBooleanTrue);
+			if (k_hw && *k_hw) CFDictionarySetValue(d, *k_hw, kCFBooleanTrue);
+			if (k_pv && *k_pv) CFDictionarySetValue(d, *k_pv, kCFBooleanTrue);
+			if (k_sbx && *k_sbx) CFDictionarySetValue(d, *k_sbx, kCFBooleanTrue);
+			if (k_rating && *k_rating && cf_rating) CFDictionarySetValue(d, *k_rating, cf_rating);
+			if (k_qrating && *k_qrating && cf_qrating) CFDictionarySetValue(d, *k_qrating, cf_qrating);
+			s_avc = VTRegisterVideoEncoderWithInfo(kCMVideoCodecType_H264, d,
+			    iris_encoder_create_instance);
+			CFRelease(d);
+		}
 	}
 	if (cf_hevc_profs) CFRelease(cf_hevc_profs);
 	if (cf_hevc_prof10) CFRelease(cf_hevc_prof10);

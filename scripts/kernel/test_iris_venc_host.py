@@ -1418,6 +1418,33 @@ def main() -> int:
     assert m is not None, "Missing iris_enc_test build block in pack_t155_full_platform.py"
     assert "iris_vt_encoder.c" not in m.group(0), "iris_enc_test must not statically link iris_vt_encoder.c"
 
+    # Wave-15 repo-wide static-link & PrivateFrameworks gate:
+    # ONLY libredwood-vt.dylib (with -DIRIS_VT_PLUGIN_BUILD) may compile iris_vt_encoder.c;
+    # no other build target across scripts/pack/*.py or scripts/userland/*.py may statically link it.
+    for build_dir in (repo / "scripts/pack", repo / "scripts/userland"):
+        for pyf in sorted(build_dir.glob("*.py")):
+            txt = pyf.read_text(encoding="utf-8", errors="replace")
+            if "iris_vt_encoder.c" not in txt:
+                continue
+            for m_cc in re.finditer(r"xnu-clang\b.*?-o\s+\S+", txt, re.S):
+                blk = m_cc.group(0)
+                if "iris_vt_encoder.c" in blk:
+                    assert "libredwood-vt.dylib" in blk, f"Non-plugin target statically links iris_vt_encoder.c in {pyf}"
+                    assert "-DIRIS_VT_PLUGIN_BUILD" in blk, f"libredwood-vt.dylib missing -DIRIS_VT_PLUGIN_BUILD in {pyf}"
+
+    # Zero PrivateFrameworks in all Wave-15 owned userland sources + safe dlsym deref in iris_vt_encoder.c
+    for up in (
+        repo / "userland/iris_vt_encoder.c",
+        repo / "userland/iris_vt_decoder.c",
+        repo / "userland/audio_plugin.c",
+        repo / "userland/bluetool_nx789j.c",
+    ):
+        utxt = up.read_text(encoding="utf-8")
+        assert "PrivateFrameworks" not in utxt, f"Forbidden PrivateFrameworks reference in {up}"
+        assert "annibale" not in utxt.lower(), f"Forbidden stale token in {up}"
+    enc_src = (repo / "userland/iris_vt_encoder.c").read_text(encoding="utf-8")
+    assert "if (k_id && *k_id)" in enc_src and "if (k_profs && *k_profs && cf_hevc_profs)" in enc_src
+
     enc_test_txt = (repo / "userland/iris_enc_test.c").read_text(encoding="utf-8")
     assert "kCVPixelBufferIOSurfacePropertiesKey" in enc_test_txt
     assert 'CFSTR("HDRMetadataInsertionMode"), CFSTR("None")' in enc_test_txt

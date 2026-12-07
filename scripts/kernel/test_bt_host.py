@@ -55,36 +55,54 @@ def strip_c_comments(src: str) -> str:
     return src
 
 
+def find_host_compilers():
+    found = []
+    seen = set()
+    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "clang", "gcc", "clang.exe"):
+        path = cand if cand.startswith("/") and Path(cand).is_file() else shutil.which(cand)
+        if not path or "unixnu-linux" in path or "clang-bin" in path:
+            continue
+        rp = str(Path(path).resolve())
+        if rp not in seen:
+            seen.add(rp)
+            found.append(path)
+    if not found:
+        raise RuntimeError("host C compiler not found in PATH")
+    return found
+
+
 def find_host_clang() -> str:
-    for cand in ("/usr/bin/clang", "clang", "clang.exe"):
-        found = shutil.which(cand)
-        if found:
-            return found
-    raise RuntimeError("host clang not found in PATH")
+    compilers = find_host_compilers()
+    return next((c for c in compilers if "clang" in Path(c).name.lower()), compilers[0])
 
 
 def run_c_test(name: str, code: str):
-    clang = find_host_clang()
+    compilers = find_host_compilers()
+    last_out = ""
     with tempfile.TemporaryDirectory(prefix=f"t111-bt-{name}-") as td:
         src = Path(td) / f"{name}.c"
-        exe = Path(td) / name
         src.write_text(code, encoding="utf-8")
-        cmd = [
-            clang, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
-            "-Wno-unused-function", "-Wno-unused-parameter",
-            "-I", str(BT_H_PATH.parent),
-            str(src), "-o", str(exe),
-        ]
-        if not clang.lower().endswith(".exe"):
-            cmd.insert(-3, "-fsanitize=address,undefined")
-        subprocess.run(cmd, check=True, timeout=60)
-        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=90)
-        if res.returncode != 0:
-            raise RuntimeError(f"{name} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-        for ln in res.stdout.strip().splitlines():
-            if not ln.startswith("C2PY_"):
-                print(ln)
-        return res.stdout
+        for idx, cc in enumerate(compilers):
+            exe = Path(td) / f"{name}_{idx}"
+            extra = ["-Wno-sign-compare", "-Wno-unknown-pragmas", "-Wno-attributes"] if "gcc" in Path(cc).name.lower() else []
+            cmd = [
+                cc, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-Wno-unused-function", "-Wno-unused-parameter", *extra,
+                "-I", str(BT_H_PATH.parent),
+                str(src), "-o", str(exe),
+            ]
+            if not cc.lower().endswith(".exe"):
+                cmd.insert(-3, "-fsanitize=address,undefined")
+            subprocess.run(cmd, check=True, timeout=60)
+            res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=90)
+            if res.returncode != 0:
+                raise RuntimeError(f"{name} ({Path(cc).name}) failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+            if idx == 0:
+                for ln in res.stdout.strip().splitlines():
+                    if not ln.startswith("C2PY_"):
+                        print(ln)
+            last_out = res.stdout
+    return last_out
 
 
 def test_static_redlines():
@@ -277,7 +295,19 @@ def test_static_redlines():
     assert "redwood_bt_get_audio_link(" in code_only
     assert "g_bt.s3_kctl_waits" in code_only
 
-    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2 checks (17/17 PASS)")
+    # 18. Wave-15 hardening invariants: 0x01ffffffu RX FIFO word-count mask (bit 28 excluded!),
+    #     M+S engine stop on baud switch, GENI S_IRQ drain clear, split-chunk H4 command reassembly,
+    #     and HCI_Reset clearing s3_scan_en_mode.
+    kctl_conn_fn = strip_c_comments(extract_func(BT_C, "static errno_t\nbt_kctl_connect("))
+    assert "0x01ffffffu" in kctl_conn_fn and "0x0fffffffu" not in kctl_conn_fn
+    reconf_fn = strip_c_comments(extract_func(BT_C, "static int BT_COLD\nbt_se14_reconfig_baud("))
+    assert "bt_se14_stop_m_cmd();" in reconf_fn and "bt_se14_stop_s_cmd();" in reconf_fn
+    assert "redwood_bt_se14_s_irq_plan(" in pull_fn
+    assert "redwood_bt_h4_tx_step_ex(" in disp_fn
+    obs_fn = strip_c_comments(extract_func(BT_C, "static void\nbt_h4_observe_tx_cmd("))
+    assert "__atomic_store_n(&g_bt.s3_scan_en_mode, 0u" in obs_fn
+
+    print("[PASS] Static redline, s7i protection, SPMI-lock, 7-dict debug plist & Phase B1/B2/Wave-15 checks (18/18 PASS)")
 
 
 def test_suite_protocol_and_policy():
@@ -305,6 +335,9 @@ def test_suite_protocol_and_policy():
         extract_func(BT_C, "static void\nredwood_bt_build_peri_baud_cmd("),
         extract_func(BT_C, "static bool\nredwood_bt_parse_peri_event("),
         extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step("),
+        BT_C[BT_C.index("struct redwood_bt_h4_cmd_reasm {"):BT_C.index("static bool\nredwood_bt_h4_tx_step_ex(")],
+        extract_func(BT_C, "static bool\nredwood_bt_h4_tx_step_ex("),
+        extract_func(BT_C, "static inline uint32_t\nredwood_bt_se14_s_irq_plan("),
         extract_func(BT_C, "static bool\nredwood_bt_inspect_acl_audio("),
         extract_func(BT_C, "static uint8_t\nredwood_bt_compute_hfp_codec("),
         extract_func(BT_C, "static uint8_t\nredwood_bt_compute_route_hint("),
@@ -341,6 +374,16 @@ def test_suite_protocol_and_policy():
 #define BT_DARK_IDLE_DEFAULT_MS 200u
 #define BT_DARK_IDLE_MIN_MS     45u
 #define BT_DARK_IDLE_MAX_MS     500u
+#define GENI_IRQ_CMD_DONE       (1u << 0)
+#define GENI_IRQ_CMD_CANCEL     (1u << 2)
+#define GENI_IRQ_CMD_ABORT      (1u << 5)
+#define GENI_S_IRQ_RX_FIFO_RD_ERR   (1u << 24)
+#define GENI_S_IRQ_RX_FIFO_WR_ERR   (1u << 25)
+#define GENI_S_IRQ_RX_FIFO_WM       (1u << 26)
+#define GENI_S_IRQ_RX_FIFO_LAST     (1u << 27)
+#define GENI_S_IRQ_RX_DRAIN_MASK    (GENI_S_IRQ_RX_FIFO_RD_ERR | GENI_S_IRQ_RX_FIFO_WR_ERR | \
+                                     GENI_S_IRQ_RX_FIFO_WM | GENI_S_IRQ_RX_FIFO_LAST)
+#define REDWOOD_BT_H4_CMD_MAX_LEN   259u
 #include "redwood_bt.h"
 
 ''' + "\n".join(funcs) + r'''
@@ -703,6 +746,43 @@ int main(void) {
     assert(redwood_bt_h4_tx_step(&txst, split_c3, sizeof(split_c3), &span, &is_cmd) && span == 5u && !is_cmd && txst.rem_bytes == 0u);
     assert(redwood_bt_h4_tx_step(&txst, split_c3 + 5u, 5u, &span, &is_cmd) && span == 5u && is_cmd);
     assert(txst.acl_pkts == 2u && txst.acl_bytes == 9u + 1029u);
+
+    /* 10d. Wave-15 split-chunk H4 command (0x01) reassembly across every split boundary 1..5
+     *      (prevents 512 B kctl chunking from leaking Broadcom VSC prefix to QCC2072!) */
+    {
+        uint8_t vsc_full[6] = { 0x01, 0xd7, 0xfd, 0x02, 0x3a, 0x99 };
+        for (uint32_t split = 1u; split < sizeof(vsc_full); split++) {
+            struct redwood_bt_h4_tx_state ts;
+            struct redwood_bt_h4_cmd_reasm rm;
+            memset(&ts, 0, sizeof(ts));
+            memset(&rm, 0, sizeof(rm));
+            uint32_t sp = 0, clen = 0;
+            bool ic = false, bufed = false;
+            uint8_t assembled[REDWOOD_BT_H4_CMD_MAX_LEN];
+
+            assert(redwood_bt_h4_tx_step_ex(&ts, &rm, vsc_full, split, &sp, &ic, &bufed, assembled, &clen));
+            assert(sp == split && !ic && bufed && rm.active && clen == 0u);
+
+            assert(redwood_bt_h4_tx_step_ex(&ts, &rm, vsc_full + split, (uint32_t)sizeof(vsc_full) - split,
+                &sp, &ic, &bufed, assembled, &clen));
+            assert(sp == (uint32_t)sizeof(vsc_full) - split && ic && !bufed && !rm.active);
+            assert(clen == sizeof(vsc_full) && memcmp(assembled, vsc_full, sizeof(vsc_full)) == 0);
+            uint8_t ev_out[16]; uint32_t ev_n = 0;
+            assert(redwood_bt_vsc_build_reply(assembled, clen, false, NULL, 0, NULL, 0, ev_out, &ev_n));
+            assert(ev_n == 16u && ev_out[4] == 0xd7u && ev_out[5] == 0xfdu && ev_out[7] == 0x3au);
+        }
+
+        /* Wave-15 GENI SE14 S_IRQ drain clear + overrun detection + rearm policy */
+        bool rearm = false, ovr = false;
+        uint32_t clr = redwood_bt_se14_s_irq_plan(GENI_S_IRQ_RX_FIFO_LAST | GENI_S_IRQ_RX_FIFO_WM, false, 0u, &rearm, &ovr);
+        assert(clr == (GENI_S_IRQ_RX_FIFO_LAST | GENI_S_IRQ_RX_FIFO_WM) && !rearm && !ovr);
+        clr = redwood_bt_se14_s_irq_plan(GENI_S_IRQ_RX_FIFO_WR_ERR, false, 2u, &rearm, &ovr);
+        assert(clr == GENI_S_IRQ_RX_FIFO_WR_ERR && !rearm && ovr);
+        clr = redwood_bt_se14_s_irq_plan(GENI_IRQ_CMD_CANCEL, false, 0u, &rearm, &ovr);
+        assert(clr == 0xffffffffu && rearm && !ovr);
+        clr = redwood_bt_se14_s_irq_plan(GENI_IRQ_CMD_CANCEL, false, 1u, &rearm, &ovr);
+        assert(clr == 0u && !rearm && !ovr); /* non-empty FIFO must finish draining before rearm */
+    }
 
     /* Non-mutating AD / EIR parser (name + UUID16 + mfg + malformed bounds) */
     uint8_t ad_sample[] = {
@@ -2385,11 +2465,41 @@ int main(void) {
         assert(*(uint32_t *)(mock_se14 + SE_GENI_S_CMD0) == UART_START_READ_CMD);
         assert(*(uint32_t *)(mock_se14 + SE_GENI_S_IRQ_STATUS) == 0u);
 
-        /* Host HCI_Reset (0x0c03) clears all stale ACL/SCO/ISO handles & A2DP active state immediately */
+        /* Wave-15: split-chunk Broadcom VSC across 512 B kctl boundary is reassembled & answered locally
+         *          (ZERO VSC fragment leaked to QCC2072!), and Write_Scan_Enable(0x03) -> HCI_Reset clears
+         *          s3_scan_en_mode back to 0 per BT Core Spec 7.3.2. */
+        {
+            uint32_t vsc_before_w15 = __atomic_load_n(&g_bt.s3_vsc_answered, __ATOMIC_RELAXED);
+            uint8_t split_vsc_c1[512];
+            memset(split_vsc_c1, 0xaa, sizeof(split_vsc_c1));
+            split_vsc_c1[0] = 0x02; split_vsc_c1[1] = 0x0b; split_vsc_c1[2] = 0x20;
+            split_vsc_c1[3] = (uint8_t)(505u & 0xffu); split_vsc_c1[4] = (uint8_t)(505u >> 8); /* 510 B ACL */
+            /* Trailing 2 bytes of 512 B chunk = prefix of 6 B Broadcom VSC 0xFDD7 */
+            split_vsc_c1[510] = 0x01; split_vsc_c1[511] = 0xd7;
+            uint8_t split_vsc_c2[4] = { 0xfd, 0x02, 0x7b, 0x00 };
+            mock_acl_rx_len = 0; mock_acl_rem = 0;
+            redwood_bt_sk_put(split_vsc_c1, sizeof(split_vsc_c1));
+            assert(__atomic_load_n(&g_bt.s3_vsc_answered, __ATOMIC_RELAXED) == vsc_before_w15);
+            assert(mock_acl_rx_len == 510u && mock_acl_rem == 0u);
+            redwood_bt_sk_put(split_vsc_c2, sizeof(split_vsc_c2));
+            assert(__atomic_load_n(&g_bt.s3_vsc_answered, __ATOMIC_RELAXED) == vsc_before_w15 + 1u);
+            uint8_t w15_cc[32];
+            assert(redwood_bt_sk_take(w15_cc, sizeof(w15_cc)) == 16u &&
+                   w15_cc[4] == 0xd7u && w15_cc[5] == 0xfdu && w15_cc[7] == 0x7bu);
+
+            /* Confirm SE14 RX_FIFO_LAST status bit is cleared by bt_se14_pull() even when idle */
+            *(uint32_t *)(mock_se14 + SE_GENI_S_IRQ_STATUS) = GENI_S_IRQ_RX_FIFO_LAST | GENI_S_IRQ_RX_FIFO_WM;
+            assert(bt_se14_pull() == 0u);
+            assert(*(uint32_t *)(mock_se14 + SE_GENI_S_IRQ_STATUS) == 0u);
+        }
+
+        /* Host HCI_Reset (0x0c03) clears all stale ACL/SCO/ISO handles, A2DP active state & s3_scan_en_mode */
+        assert(__atomic_load_n(&g_bt.s3_scan_en_mode, __ATOMIC_ACQUIRE) == 0x03u);
         uint8_t hci_rst_cmd[4] = { 0x01, 0x03, 0x0c, 0x00 };
-        uint32_t rst_before = g_bt.s3_hci_resets;
+        uint32_t rst_before = __atomic_load_n(&g_bt.s3_hci_resets, __ATOMIC_RELAXED);
         redwood_bt_sk_put(hci_rst_cmd, sizeof(hci_rst_cmd));
-        assert(g_bt.s3_hci_resets == rst_before + 1u);
+        assert(__atomic_load_n(&g_bt.s3_hci_resets, __ATOMIC_RELAXED) == rst_before + 1u);
+        assert(__atomic_load_n(&g_bt.s3_scan_en_mode, __ATOMIC_ACQUIRE) == 0u);
         assert(bt_se14_pull() == 7u);
         assert(redwood_bt_sk_take(drain_b2, sizeof(drain_b2)) == 7u);
         redwood_bt_get_audio_link(&alink);

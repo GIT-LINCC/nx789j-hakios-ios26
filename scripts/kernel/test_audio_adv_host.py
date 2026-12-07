@@ -588,6 +588,8 @@ extern bool hakios_dada_feeder_can_park_ex(bool idle_en, bool panel_off, bool am
     bool local_amp_allowed);
 extern bool hakios_dada_depop_local_ready(bool local_amp_allowed, bool has_nx_amp,
     uint32_t want_spk_route, uint32_t hw_spk_route);
+extern bool hakios_dada_amp_watcher_should_wait_depop(bool amps_on, bool feeder_up,
+    bool depop_silent, uint32_t depop_wait_ticks);
 struct hakios_dada_adv_snapshot {
 	uint32_t route, rchg, spk_route, mic_mode, mic_ch, mic_hw_ch;
 	uint32_t primary_amic, secondary_amic, aec_enable, mic_aec_enable;
@@ -1357,6 +1359,15 @@ main(void)
 		assert(switch_clears > 200u);
 		printf("  [PASS] Wave-14 10,000-step VoLTE+BT route-switch SM fuzz (clears=%u, depop_tr=%u, clip=0, ASan+UBSan clean)\n",
 		    switch_clears, sdep.transitions);
+
+		/* 12f. Wave-15 zero-pop external-route amp-off gate: waits up to 8 ticks (40 ms) for 10 ms fade-out */
+		assert(hakios_dada_amp_watcher_should_wait_depop(true,  true,  false, 0u) == true);
+		assert(hakios_dada_amp_watcher_should_wait_depop(true,  true,  false, 7u) == true);
+		assert(hakios_dada_amp_watcher_should_wait_depop(true,  true,  false, 8u) == false); /* bounded 40 ms cap */
+		assert(hakios_dada_amp_watcher_should_wait_depop(true,  true,  true,  0u) == false); /* already faded to 0 */
+		assert(hakios_dada_amp_watcher_should_wait_depop(false, true,  false, 0u) == false); /* amps already OFF */
+		assert(hakios_dada_amp_watcher_should_wait_depop(true,  false, false, 0u) == false); /* feeder not running */
+		printf("  [PASS] Wave-15 zero-pop local->external amp-off de-pop gate verified\n");
 	}
 
 	printf("ALL_DAUDIO_ADV_TESTS_PASS\n");
@@ -2174,6 +2185,42 @@ main(void)
 		g_capture_audio_writes = false;
 		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
 
+		/* 6d. Wave-15: Plan B live StartIO(OBJ_RECEIVER) / StopIO(OBJ_RECEIVER) while OBJ_SPEAKER streams
+		 *     MUST perform smooth 10 ms crossfade (0 DC-step pop, max adjacent sample delta <= 64/32768)! */
+		g_audio_out_frames = 0;
+		g_capture_audio_writes = true;
+		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		/* Hot-handoff Speaker -> Receiver (StartIO while Speaker still streaming) */
+		assert((*drv)->StartIO(drv, OBJ_RECEIVER, 1) == 0);
+		assert(g_kernel_route == 1u);
+		assert((*drv)->DoIOOperation(drv, OBJ_RECEIVER, OBJ_RECEIVER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() < 1024u); /* faded out smoothly to 0 before fading in */
+		assert((*drv)->DoIOOperation(drv, OBJ_RECEIVER, OBJ_RECEIVER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		/* Hot-handoff Receiver -> Speaker (StopIO while Speaker still streaming) */
+		assert((*drv)->StopIO(drv, OBJ_RECEIVER, 1) == 0);
+		assert(g_kernel_route == 0u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() < 1024u);
+		assert((*drv)->DoIOOperation(drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', 480, NULL, const_tone, NULL) == 0);
+		assert(redwood_audio_test_ramp_gain() == 32768u);
+		int32_t planb_max_delta = 0;
+		uint32_t planb_zero_hits = 0u;
+		for (uint32_t i = 1u; i < g_audio_out_frames; i++) {
+			int32_t d = (int32_t)g_audio_out_cap[i * 2u] - (int32_t)g_audio_out_cap[(i - 1u) * 2u];
+			if (d < 0) d = -d;
+			if (d > planb_max_delta) planb_max_delta = d;
+			if (i >= 480u && g_audio_out_cap[i * 2u] == 0) planb_zero_hits++;
+		}
+		assert(planb_max_delta <= 64 && planb_zero_hits >= 2u);
+		printf("  [PASS] Wave-15 Plan B live StartIO/StopIO(RECEIVER) crossfade: %u frames, max_delta=%d/32768 (<=64), zero_cross=%u\n",
+		    g_audio_out_frames, planb_max_delta, planb_zero_hits);
+		g_capture_audio_writes = false;
+		assert((*drv)->StopIO(drv, OBJ_SPEAKER, 1) == 0);
+
 		/* 6b. Wave-6 AUD-5: Background GetZeroTimeStamp() 3-tick BT exit debounce (prevents 100ms flicker pops) */
 		assert((*drv)->StartIO(drv, OBJ_SPEAKER, 1) == 0);
 		Float64 z_st = 0.0;
@@ -2929,6 +2976,7 @@ def check_static_invariants() -> None:
     assert "redwood_speaker_dsp_clear_history(" in dsph and "redwood_speaker_dsp_clear_history(" in dau
     assert "redwood_voice_dl_clear_history(" in dsph and "redwood_voice_dl_clear_history(" in dau
     assert "hakios_dada_depop_local_ready(" in dau
+    assert "hakios_dada_amp_watcher_should_wait_depop(" in dau
     assert "hakios_dada_feeder_can_park_ex(" in dau
     assert "hakios_dada_amp_watcher_sleep_ms_ex(" in dau
     assert "bt_pump_sleep_us_w14(" in btc
@@ -3519,9 +3567,13 @@ def run_ios_arm64e_userland_compile() -> None:
             raise RuntimeError(f"iOS arm64e audio_plugin.c build failed:\n{res.stdout}\n{res.stderr}")
         nsym = subprocess.run([llvm_nm, "-gU", str(bundle)], capture_output=True, text=True, check=True)
         assert "_RedwoodAudio_Create" in nsym.stdout, "missing _RedwoodAudio_Create export!"
+        otool_bin = shutil.which("otool") or "/opt/unixnu-linux/CommandLineTools/usr/bin/otool"
+        if Path(otool_bin).is_file():
+            libs_plg = subprocess.run([otool_bin, "-L", str(bundle)], capture_output=True, text=True, check=True).stdout
+            assert "PrivateFrameworks" not in libs_plg, f"RedwoodAudio links PrivateFrameworks:\n{libs_plg}"
         cs_plg = sign_and_verify(bundle)
         digest = hashlib.sha256(bundle.read_bytes()).hexdigest()[:16]
-        print(f"  [PASS] iOS arm64e RedwoodAudio bundle: {bundle.stat().st_size} B, 0 err/warn, {cs_plg}, sha256={digest}..")
+        print(f"  [PASS] iOS arm64e RedwoodAudio bundle: {bundle.stat().st_size} B, 0 err/warn, 0 PrivateFrameworks, {cs_plg}, sha256={digest}..")
 
         # 2. bluetool_nx789j executable
         bt_bin = td_p / "bluetool"
@@ -3533,9 +3585,12 @@ def run_ios_arm64e_userland_compile() -> None:
         res = subprocess.run(bt_cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"iOS arm64e bluetool_nx789j.c build failed:\n{res.stdout}\n{res.stderr}")
+        if Path(otool_bin).is_file():
+            libs_bt = subprocess.run([otool_bin, "-L", str(bt_bin)], capture_output=True, text=True, check=True).stdout
+            assert "PrivateFrameworks" not in libs_bt, f"bluetool links PrivateFrameworks:\n{libs_bt}"
         cs_bt = sign_and_verify(bt_bin)
         digest_bt = hashlib.sha256(bt_bin.read_bytes()).hexdigest()[:16]
-        print(f"  [PASS] iOS arm64e bluetool binary: {bt_bin.stat().st_size} B, 0 err/warn, {cs_bt}, sha256={digest_bt}..")
+        print(f"  [PASS] iOS arm64e bluetool binary: {bt_bin.stat().st_size} B, 0 err/warn, 0 PrivateFrameworks, {cs_bt}, sha256={digest_bt}..")
 
         # 3. btaudio_indoor_selftest executable (iOS arm64e + host ASan/UBSan unit check)
         st_bin = td_p / "btaudio_indoor_selftest"
