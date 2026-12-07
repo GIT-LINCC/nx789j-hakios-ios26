@@ -2603,6 +2603,556 @@ def gate4g_wave9_50k_fuzz_and_burst_steadystate(repo: pathlib.Path, cc: str) -> 
         print(f"  [PASS] Gate 4G Wave 9 50k Concurrent Job-Pool/OOM/SVM Fuzz + 12-Shot Burst Steady-State (ASan+LSan+UBSan): {line}")
 
 
+GATE4H_HARNESS_C = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include "cam3ad_m3_m4_fusion.h"
+#include "cam3ad_mfnr_network.h"
+#include "cam3ad_stock_opencl_shim.h"
+
+#define G4H_CAM3AD_MAGIC   0x43334144u
+#define G4H_CAM3AD_VERSION 1u
+#define G4H_CAM3AD_OP_PING 1u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t op;
+    uint32_t payload_bytes;
+} g4h_wire_hdr_t;
+
+typedef struct {
+    int32_t  status;
+    uint32_t libs_loaded;
+    uint32_t awb_ready;
+    uint32_t aec_ready;
+    uint32_t pdlib_ready;
+    uint32_t sessions;
+    uint64_t frames_3a;
+    uint64_t frames_pd;
+} g4h_wire_ping_t;
+
+_Static_assert(sizeof(g4h_wire_hdr_t) == 16u, "g4h_wire_hdr_t must be 16 B");
+_Static_assert(sizeof(g4h_wire_ping_t) == 40u, "g4h_wire_ping_t must be 40 B");
+
+static uint64_t g4h_rng(uint64_t *s)
+{
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static uint32_t g4h_mock_rss_kb(void *u) { (void)u; return 48000u; }
+
+static int g4h_write_all(int fd, const void *buf, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0u) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int g4h_read_all(int fd, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    while (n > 0u) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        p += (size_t)r;
+        n -= (size_t)r;
+    }
+    return 0;
+}
+
+typedef struct {
+    int  lfd;
+    bool malformed_mode;
+    int  served;
+} g4h_srv_arg_t;
+
+static void *g4h_unix_srv_thread(void *varg)
+{
+    g4h_srv_arg_t *a = (g4h_srv_arg_t *)varg;
+    for (int conn = 0; conn < 2; conn++) {
+        int cfd = accept(a->lfd, NULL, NULL);
+        if (cfd < 0) break;
+        g4h_wire_hdr_t req;
+        if (g4h_read_all(cfd, &req, sizeof(req)) == 0 && req.magic == G4H_CAM3AD_MAGIC) {
+            if (a->malformed_mode) {
+                if (conn == 0) {
+                    g4h_wire_hdr_t bad = { 0xDEADBEEFu, 1u, req.op, 40u };
+                    (void)g4h_write_all(cfd, &bad, sizeof(bad));
+                }
+                /* conn == 1: immediate EOF / truncated reply */
+            } else if (req.op == G4H_CAM3AD_OP_PING) {
+                g4h_wire_ping_t presp;
+                memset(&presp, 0, sizeof(presp));
+                presp.status      = 0;
+                presp.libs_loaded = 1u;
+                presp.awb_ready   = 1u;
+                presp.aec_ready   = 1u;
+                presp.pdlib_ready = 1u;
+                presp.sessions    = 3u;
+                presp.frames_3a   = 1337ULL;
+                presp.frames_pd   = 256ULL;
+                g4h_wire_hdr_t rh = { G4H_CAM3AD_MAGIC, G4H_CAM3AD_VERSION, G4H_CAM3AD_OP_PING, (uint32_t)sizeof(presp) };
+                (void)g4h_write_all(cfd, &rh, sizeof(rh));
+                (void)g4h_write_all(cfd, &presp, sizeof(presp));
+                a->served++;
+            } else if (req.op == CAM3AD_OP_M3_STATUS) {
+                cam3ad_m3_status_resp_t mresp;
+                memset(&mresp, 0, sizeof(mresp));
+                mresp.status            = 0;
+                mresp.udc_ready         = 1u;
+                mresp.mfnr_ready        = 1u;
+                mresp.hdr_ready         = 1u;
+                mresp.ocl_kernels       = 32u;
+                mresp.cur_rss_kb        = 51200u;
+                mresp.svm_live_kb       = 0u;
+                mresp.svm_peak_kb       = 12584u;
+                mresp.jetsam_soft_mb    = CAM3AD_M3_JETSAM_SOFT_MB;
+                mresp.jetsam_hard_mb    = CAM3AD_M3_JETSAM_HARD_MB;
+                mresp.mf_shots_served   = 19ULL;
+                mresp.udc_frames_served = 4ULL;
+                g4h_wire_hdr_t rh = { G4H_CAM3AD_MAGIC, G4H_CAM3AD_VERSION, CAM3AD_OP_M3_STATUS, (uint32_t)sizeof(mresp) };
+                (void)g4h_write_all(cfd, &rh, sizeof(rh));
+                (void)g4h_write_all(cfd, &mresp, sizeof(mresp));
+                a->served++;
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static int g4h_bind_unix(const char *path)
+{
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1u);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void g4h_write_file(const char *path, const char *s)
+{
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fputs(s, fp);
+    fclose(fp);
+}
+
+int main(int argc, char **argv)
+{
+    signal(SIGPIPE, SIG_IGN);
+    assert(argc >= 4);
+    const char *out_dir  = argv[1];
+    const char *libs4_dir = argv[2];
+    const char *libs6_dir = argv[3];
+
+    /* ---- Part A: 1,500-case Malformed-SHM / Truncated-Frame / OOM / Extreme-Param Fuzz ---- */
+    const uint32_t W = 128u, H = 96u;
+    const uint32_t stride = (W * 5u) / 4u;
+    const uint32_t slot_bytes = stride * H;
+    const size_t shm_bytes = (size_t)slot_bytes * 8u;
+    uint8_t  *mf_shm    = (uint8_t *)calloc(1u, shm_bytes);
+    uint16_t *tmp_u16   = (uint16_t *)malloc((size_t)W * (size_t)H * sizeof(uint16_t));
+    uint8_t  *out_raw10 = (uint8_t *)malloc((size_t)slot_bytes);
+    assert(mf_shm && tmp_u16 && out_raw10);
+
+    uint64_t rng = 0x71E4B20C93A5D6F1ULL;
+    for (uint32_t f = 0u; f < 8u; f++) {
+        for (uint32_t i = 0u; i < W * H; i++) {
+            uint16_t v = (uint16_t)(120u + ((i * 7u + f * 13u) & 511u));
+            tmp_u16[i] = (f >= 6u) ? (uint16_t)(64u + (v - 64u) / 4u) : v;
+        }
+        assert(cam3ad_m3_pack_mipi_raw10(tmp_u16, W, H, stride, mf_shm + (size_t)f * slot_bytes) == 0);
+    }
+    free(tmp_u16);
+
+    cam3ad_m3_m4_fusion_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.get_rss_kb = g4h_mock_rss_kb;
+
+    /* NULL pointer boundary checks */
+    cam3ad_m3_mf_req_t base_req;
+    memset(&base_req, 0, sizeof(base_req));
+    cam3ad_m3_mf_resp_t resp;
+    assert(cam3ad_m3_m4_execute_multiframe(&ops, NULL, mf_shm, shm_bytes, out_raw10, slot_bytes, &resp) < 0);
+    assert(cam3ad_m3_m4_execute_multiframe(&ops, &base_req, NULL, shm_bytes, out_raw10, slot_bytes, &resp) < 0);
+    assert(cam3ad_m3_m4_execute_multiframe(&ops, &base_req, mf_shm, shm_bytes, NULL, slot_bytes, &resp) < 0);
+    assert(cam3ad_m3_m4_execute_multiframe(&ops, &base_req, mf_shm, shm_bytes, out_raw10, slot_bytes, NULL) < 0);
+
+    uint32_t rejected = 0u, oom_rejected = 0u, sanitized_ok = 0u;
+    const uint32_t bad_dims[8] = { 0u, 1u, 7u, 63u, 65u, 70u, 130u, 4097u };
+    const size_t   oom_caps[4] = { 512u, 1024u, 2048u, 4096u };
+    const float    bad_floats[6] = { NAN, INFINITY, -INFINITY, 0.0f, -5.0f, 1e20f };
+
+    for (int step = 0; step < 1500; step++) {
+        uint64_t r = g4h_rng(&rng);
+        cam3ad_m3_mf_req_t req;
+        memset(&req, 0, sizeof(req));
+        req.frame_id = (uint64_t)(step + 1);
+        req.camera_id = (uint32_t)(r & 3u);
+        req.route = CAM3AD_M3_ROUTE_STAGE3_DGHDR;
+        req.width = W;
+        req.height = H;
+        req.stride = stride;
+        req.bayer = (uint32_t)((r >> 2) & 3u);
+        req.black_level = 64u;
+        req.white_level = 1023u;
+        req.num_normal = 2u;
+        req.num_short  = 1u;
+        req.total_shm_bytes = (uint32_t)shm_bytes;
+        req.flags = CAM3AD_M3_MF_F_SKIP_M4_ISP | CAM3AD_M3_MF_F_OCL_KERNEL_ONLY;
+        req.wb_r = 1.8f; req.wb_g = 1.0f; req.wb_b = 1.5f;
+        req.hdr_gain = 4.0f; req.adrc_gain = 1.5f;
+        for (uint32_t i = 0u; i < 3u; i++) {
+            req.slots[i].shm_offset  = (i < 2u ? i : 6u) * slot_bytes;
+            req.slots[i].byte_length = slot_bytes;
+            req.slots[i].sensor_gain = 4.0f;
+            req.slots[i].digital_gain = 1.0f;
+            req.slots[i].iso = (i < 2u) ? 800 : 200;
+            req.slots[i].is_short = (i < 2u) ? 0u : 1u;
+        }
+
+        size_t   pass_shm_sz = shm_bytes;
+        uint32_t pass_out_cap = slot_bytes;
+        bool     must_reject = true;
+        unsigned mode = (unsigned)(step % 15);
+
+        switch (mode) {
+        case 0: /* Truncated SHM smaller than slot end */
+            pass_shm_sz = (size_t)(r % (uint64_t)(slot_bytes * 2u));
+            break;
+        case 1: /* 32-bit wraparound shm_offset + byte_length */
+            req.slots[0].shm_offset  = 0xFFFFF000u;
+            req.slots[0].byte_length = 0x2000u;
+            break;
+        case 2: /* Truncated slot byte_length < stride * height */
+            req.slots[1].byte_length = slot_bytes - 1u - (uint32_t)(r % 128u);
+            break;
+        case 3: /* Invalid width/height */
+            if (r & 1u) req.width  = bad_dims[(r >> 4) % 8u];
+            else        req.height = bad_dims[(r >> 4) % 8u];
+            break;
+        case 4: /* Undersized non-zero stride */
+            req.stride = 1u + (uint32_t)(r % (uint64_t)(stride - 1u));
+            break;
+        case 5: /* num_normal == 0, > MAX, or uint32 wraparound */
+            if ((r % 3u) == 0u) req.num_normal = 0u;
+            else if ((r % 3u) == 1u) req.num_normal = CAM3AD_M3_MAX_NORMAL_FRAMES + 1u + (uint32_t)(r % 4u);
+            else { req.num_normal = 0xFFFFFFFEu; req.num_short = 3u; }
+            break;
+        case 6: /* num_short > MAX or total > MAX */
+            if (r & 1u) req.num_short = CAM3AD_M3_MAX_SHORT_FRAMES + 1u;
+            else { req.num_normal = 7u; req.num_short = 2u; }
+            break;
+        case 7: /* All slots marked is_short=1 => n_norm_found == 0 */
+            req.slots[0].is_short = 1u;
+            req.slots[1].is_short = 1u;
+            break;
+        case 8: /* Inverted black/white levels */
+            req.black_level = 1023u;
+            req.white_level = 64u;
+            must_reject = false; /* Orchestrator defaults wl<=bl safely to 64/1023; verify 0 crash/UB/leak */
+            break;
+        case 9: /* Undersized out_cap with SKIP_M4_ISP */
+            pass_out_cap = (uint32_t)(r % (uint64_t)slot_bytes);
+            break;
+        case 10: /* Missing render_m4_still callback when !SKIP_M4_ISP */
+            req.flags &= ~CAM3AD_M3_MF_F_SKIP_M4_ISP;
+            break;
+        case 11: /* OOM rejection inside MFNR (2..8F) via tight SVM cap */
+            req.route = CAM3AD_M3_ROUTE_STAGE2_MFNR;
+            req.num_normal = 2u + (uint32_t)(r % 7u);
+            req.num_short = 0u;
+            for (uint32_t i = 0u; i < req.num_normal; i++) {
+                req.slots[i].shm_offset  = (i % 6u) * slot_bytes;
+                req.slots[i].byte_length = slot_bytes;
+                req.slots[i].sensor_gain = 8.0f;
+                req.slots[i].digital_gain = 1.0f;
+                req.slots[i].iso = 1600;
+                req.slots[i].is_short = 0u;
+            }
+            /* Pass tiny SVM budget directly via tight pre-set cap on Stage 2 exec */
+            cam3ad_stock_opencl_set_mem_limit(oom_caps[(r >> 4) % 4u]);
+            must_reject = false; /* execute_multiframe sets plan.ocl_mem_limit_bytes; we also test direct OOM below */
+            break;
+        case 12: /* Direct OOM on cam3ad_m3_exec_stock_ocl_{mfnr,hdr}_raw under tight cap */
+        {
+            uint16_t *f0 = (uint16_t *)calloc((size_t)W * H, sizeof(uint16_t));
+            uint16_t *f1 = (uint16_t *)calloc((size_t)W * H, sizeof(uint16_t));
+            uint16_t *fo = (uint16_t *)calloc((size_t)W * H, sizeof(uint16_t));
+            assert(f0 && f1 && fo);
+            uint16_t *nf[2] = { f0, f1 };
+            uint16_t *sf[2] = { f1, f0 };
+            const float wb[4] = { 1.8f, 1.0f, 1.0f, 1.5f };
+            cam3ad_stock_opencl_set_mem_limit(oom_caps[(r >> 4) % 4u]);
+            int orc;
+            if (r & 1u) {
+                orc = cam3ad_m3_exec_stock_ocl_mfnr_raw(nf, 2u, W, H, 0, NX_MFNR_MODE_NIGHT,
+                                                        3200, 64.0f, 1023.0f, 0, fo, NULL);
+            } else {
+                orc = cam3ad_m3_exec_stock_ocl_hdr_raw(nf, 2u, sf, 2u, W, H, 0, 800, 200,
+                                                       64.0f, 1023.0f, 0, wb, 4.0f, 1.8f, false, fo, NULL);
+            }
+            assert(orc < 0);
+            oom_rejected++;
+            cam3ad_stock_opencl_set_mem_limit(0u);
+            free(f0); free(f1); free(fo);
+            goto check_invariants;
+        }
+        case 13: /* Extreme NaN/Inf/negative float sanitization */
+            req.wb_r      = bad_floats[(r >> 4) % 6u];
+            req.wb_g      = bad_floats[(r >> 8) % 6u];
+            req.wb_b      = bad_floats[(r >> 12) % 6u];
+            req.hdr_gain  = bad_floats[(r >> 16) % 6u];
+            req.adrc_gain = bad_floats[(r >> 20) % 6u];
+            req.slots[0].sensor_gain  = bad_floats[(r >> 24) % 6u];
+            req.slots[0].digital_gain = bad_floats[(r >> 28) % 6u];
+            must_reject = false;
+            break;
+        default: /* Route out-of-range + SHM size zero */
+            req.route = 99u;
+            pass_shm_sz = 0u;
+            break;
+        }
+
+        memset(&resp, 0, sizeof(resp));
+        int rc = cam3ad_m3_m4_execute_multiframe(&ops, &req, mf_shm, pass_shm_sz,
+                                                 out_raw10, pass_out_cap, &resp);
+        cam3ad_stock_opencl_set_mem_limit(0u);
+        if (must_reject) {
+            assert(rc < 0 && resp.status < 0);
+            rejected++;
+        } else if (rc == 0) {
+            assert((resp.resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0u);
+            sanitized_ok++;
+        } else {
+            rejected++;
+        }
+
+    check_invariants:
+        assert(cam3ad_ocl_job_pool_active_workers() == 0u);
+        assert(cam3ad_ocl_svm_cache_bytes() == 0ULL);
+        cam3ad_stock_opencl_stats_t st;
+        cam3ad_stock_opencl_get_stats(&st);
+        assert(st.svm_live_bytes == 0ULL && st.buf_live_bytes == 0ULL);
+    }
+
+    /* Post-storm clean recovery shot proves zero poisoned global state */
+    {
+        cam3ad_m3_mf_req_t ok_req;
+        memset(&ok_req, 0, sizeof(ok_req));
+        ok_req.frame_id = 9999u;
+        ok_req.camera_id = 0u;
+        ok_req.route = CAM3AD_M3_ROUTE_STAGE3_DGHDR;
+        ok_req.width = W; ok_req.height = H; ok_req.stride = stride;
+        ok_req.bayer = 0u; ok_req.black_level = 64u; ok_req.white_level = 1023u;
+        ok_req.num_normal = 3u; ok_req.num_short = 2u;
+        ok_req.total_shm_bytes = (uint32_t)shm_bytes;
+        ok_req.flags = CAM3AD_M3_MF_F_SKIP_M4_ISP | CAM3AD_M3_MF_F_OCL_KERNEL_ONLY;
+        ok_req.wb_r = 1.85f; ok_req.wb_g = 1.0f; ok_req.wb_b = 1.55f;
+        ok_req.hdr_gain = 4.0f; ok_req.adrc_gain = 1.6f;
+        for (uint32_t i = 0u; i < 5u; i++) {
+            ok_req.slots[i].shm_offset  = (i < 3u ? i : (3u + i)) * slot_bytes;
+            ok_req.slots[i].byte_length = slot_bytes;
+            ok_req.slots[i].sensor_gain = (i < 3u) ? 4.0f : 1.0f;
+            ok_req.slots[i].digital_gain = 1.0f;
+            ok_req.slots[i].iso = (i < 3u) ? 800 : 200;
+            ok_req.slots[i].is_short = (i < 3u) ? 0u : 1u;
+        }
+        memset(&resp, 0, sizeof(resp));
+        int rc = cam3ad_m3_m4_execute_multiframe(&ops, &ok_req, mf_shm, shm_bytes,
+                                                 out_raw10, slot_bytes, &resp);
+        assert(rc == 0 && resp.status == 0 && (resp.resp_flags & CAM3AD_M3_RESP_F_ZERO_SVM_LEAK) != 0u);
+        assert(cam3ad_ocl_job_pool_active_workers() == 0u && cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    }
+    free(out_raw10);
+    free(mf_shm);
+
+    /* ---- Part B: Real AF_UNIX --diag-json Closed-Loop CLI Probe (Offline / Online / Malformed) ---- */
+    char sock_off[256], sock_on[256], sock_bad[256];
+    char jpath_off[256], jpath_on[256], jpath_bad[256];
+    snprintf(sock_off,  sizeof(sock_off),  "%s/offline.sock",    out_dir);
+    snprintf(sock_on,   sizeof(sock_on),   "%s/online.sock",     out_dir);
+    snprintf(sock_bad,  sizeof(sock_bad),  "%s/malformed.sock",  out_dir);
+    snprintf(jpath_off, sizeof(jpath_off), "%s/g4h_offline.json",   out_dir);
+    snprintf(jpath_on,  sizeof(jpath_on),  "%s/g4h_online.json",    out_dir);
+    snprintf(jpath_bad, sizeof(jpath_bad), "%s/g4h_malformed.json", out_dir);
+
+    char jbuf[4096];
+    /* Mode 1: Offline (no socket + 4/6 stock libs) */
+    unlink(sock_off);
+    assert(cam3ad_m3_probe_diag_json(libs4_dir, sock_off, jbuf, sizeof(jbuf)) > 0);
+    g4h_write_file(jpath_off, jbuf);
+
+    /* Mode 2: Online live AF_UNIX mock daemon serving real OP_PING + OP_M3_STATUS + 6/6 libs */
+    int lfd_on = g4h_bind_unix(sock_on);
+    assert(lfd_on >= 0);
+    g4h_srv_arg_t srv_on = { lfd_on, false, 0 };
+    pthread_t th_on;
+    assert(pthread_create(&th_on, NULL, g4h_unix_srv_thread, &srv_on) == 0);
+    assert(cam3ad_m3_probe_diag_json(libs6_dir, sock_on, jbuf, sizeof(jbuf)) > 0);
+    assert(pthread_join(th_on, NULL) == 0);
+    close(lfd_on);
+    unlink(sock_on);
+    assert(srv_on.served == 2);
+    g4h_write_file(jpath_on, jbuf);
+
+    /* Mode 3: Malformed / bad-magic + immediate-EOF server (fail-closed readonly JSON!) */
+    int lfd_bad = g4h_bind_unix(sock_bad);
+    assert(lfd_bad >= 0);
+    g4h_srv_arg_t srv_bad = { lfd_bad, true, 0 };
+    pthread_t th_bad;
+    assert(pthread_create(&th_bad, NULL, g4h_unix_srv_thread, &srv_bad) == 0);
+    assert(cam3ad_m3_probe_diag_json(libs6_dir, sock_bad, jbuf, sizeof(jbuf)) > 0);
+    assert(pthread_join(th_bad, NULL) == 0);
+    close(lfd_bad);
+    unlink(sock_bad);
+    g4h_write_file(jpath_bad, jbuf);
+
+    assert(cam3ad_ocl_job_pool_active_workers() == 0u && cam3ad_ocl_svm_cache_bytes() == 0ULL);
+    printf("GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS fuzz=1500 rejected=%u oom=%u sanitized_ok=%u afunix_modes=3\n",
+           rejected, oom_rejected, sanitized_ok);
+    return 0;
+}
+'''
+
+
+def gate4h_wave10_malformed_shm_fuzz_and_afunix_diag_cli(repo: pathlib.Path, cc: str) -> None:
+    cam3ad = repo / "userland/cam3ad"
+    usr = repo / "userland"
+    sys_inc = repo / "patches/xnu-12377/added/bsd/sys"
+    bsd_inc = repo / "patches/xnu-12377/added/bsd"
+
+    # Also verify cam3ad_m3_probe_diag_json stays strictly readonly
+    fus_txt = (cam3ad / "cam3ad_m3_m4_fusion.c").read_text(encoding="utf-8")
+    m_probe = re.search(r"int\s+cam3ad_m3_probe_diag_json\b(.*?)\nint\s+cam3ad_m3_format_ping_line", fus_txt, re.S)
+    assert m_probe is not None, "cam3ad_m3_probe_diag_json not found"
+    probe_body = re.sub(r"/\*.*?\*/", "", m_probe.group(1), flags=re.S)
+    probe_body = re.sub(r"//[^\n]*", "", probe_body)
+    for forbidden in ("/dev/redwood", "O_RDWR", "O_WRONLY", "O_CREAT", "unlink(", "chmod(", "memorystatus_control"):
+        assert forbidden not in probe_body, f"cam3ad_m3_probe_diag_json must stay strictly readonly (found {forbidden!r})"
+
+    with tempfile.TemporaryDirectory(prefix="m3f_g4h_") as td:
+        tdp = pathlib.Path(td)
+        libs4 = tdp / "libs4"
+        libs6 = tdp / "libs6"
+        libs4.mkdir()
+        libs6.mkdir()
+        probe_names = [
+            "libcamxcoreutils.so",
+            "com.qti.stats.awb.so",
+            "com.qti.stats.aec.so",
+            "com.qti.stats.pdlib.so",
+            "libmfnr_network.so",
+            "libdehaze_nvx.so",
+        ]
+        for nm in probe_names[:4]:
+            (libs4 / nm).write_bytes(b"\x7fELF")
+        for nm in probe_names:
+            (libs6 / nm).write_bytes(b"\x7fELF")
+
+        src = tdp / "g4h.c"
+        exe = tdp / "g4h_asan"
+        src.write_text(GATE4H_HARNESS_C, encoding="utf-8", newline="\n")
+        subprocess.run([
+            cc, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+            f"-I{sys_inc}", f"-I{bsd_inc}", f"-I{cam3ad}", f"-I{usr}",
+            str(src),
+            str(cam3ad / "cam3ad_m3_m4_fusion.c"),
+            str(cam3ad / "cam3ad_stock_opencl_shim.c"),
+            str(cam3ad / "cam3ad_mfnr_network.c"),
+            str(cam3ad / "bionic_elf.c"),
+            str(cam3ad / "bionic_shims.c"),
+            "-lm", "-lz", "-lpthread", "-o", str(exe),
+        ], check=True)
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        env["UBSAN_OPTIONS"] = "halt_on_error=1:print_stacktrace=1"
+        res = subprocess.run([str(exe), str(tdp), str(libs4), str(libs6)],
+                             env=env, check=False, capture_output=True, text=True)
+        assert res.returncode == 0 and "GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS" in res.stdout, (
+            f"rc={res.returncode}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+
+        d_off = json.loads((tdp / "g4h_offline.json").read_text(encoding="utf-8"))
+        d_on  = json.loads((tdp / "g4h_online.json").read_text(encoding="utf-8"))
+        d_bad = json.loads((tdp / "g4h_malformed.json").read_text(encoding="utf-8"))
+
+        for obj in (d_off, d_on, d_bad):
+            assert obj["schema"] == "nx789j.cam3ad.diag.v1"
+            assert obj["readonly"] is True
+            assert obj["status"] == 0
+            assert obj["resident_threads"] == 0
+            assert obj["svm_cache_bytes"] == 0
+            assert obj["ocl_kernels"] == 32
+            assert obj["m3_ready"] is True and obj["m4_ready"] is True
+
+        assert d_off["stock_libs_present"] == 4 and d_off["stock_libs_checked"] == 6
+        assert d_off["daemon_ping_ok"] is False and d_off["daemon_m3_status_ok"] is False and d_off["daemon_status"] == -1
+
+        assert d_on["stock_libs_present"] == 6 and d_on["stock_libs_checked"] == 6
+        assert d_on["daemon_ping_ok"] is True and d_on["daemon_m3_status_ok"] is True
+        assert d_on["daemon_status"] == 0 and d_on["daemon_libs"] == 1 and d_on["daemon_sessions"] == 3
+        assert d_on["daemon_f3a"] == 1337 and d_on["daemon_fpd"] == 256
+        assert d_on["daemon_mfnr_ready"] == 1 and d_on["daemon_hdr_ready"] == 1 and d_on["daemon_udc_ready"] == 1
+        assert d_on["daemon_cur_rss_kb"] == 51200 and d_on["daemon_svm_live_kb"] == 0 and d_on["daemon_mf_shots"] == 19
+
+        assert d_bad["stock_libs_present"] == 6
+        assert d_bad["daemon_ping_ok"] is False and d_bad["daemon_m3_status_ok"] is False and d_bad["daemon_status"] == -1
+
+        vcl_path = repo / "scripts/cam_eval/verify_cam_live.py"
+        if vcl_path.is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_vcl_g4h", str(vcl_path))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "parse_cam3ad_diag_json"):
+                    for jname in ("g4h_offline.json", "g4h_online.json", "g4h_malformed.json"):
+                        jp = mod.parse_cam3ad_diag_json((tdp / jname).read_text(encoding="utf-8"))
+                        assert jp["valid_json"] is True and jp["status"] == 0 and jp["resident_threads"] == 0
+
+        line = [ln.strip() for ln in res.stdout.splitlines() if "GATE4H_WAVE10_SHM_FUZZ_AFUNIX_DIAG_PASS" in ln][0]
+        print(f"  [PASS] Gate 4H Wave 10 Malformed-SHM/OOM Fuzz + Real AF_UNIX --diag-json Closed-Loop (ASan+LSan+UBSan): {line}")
+
+
 def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
     xnu_clang = pathlib.Path("/root/hakios-nx789j/host-bin/xnu-clang")
     ios_sdk = pathlib.Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
@@ -2695,6 +3245,12 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                 ("ocl_tm_pre_strip",               None,                     [r"\bld2\b", r"\bfdiv\b[^\n]*\.4s", r"\bfmax(?:nm)?\b[^\n]*\.4s"]),
                 ("ocl_gen_merge_strip",            None,                     [r"\bfcvtnu\b[^\n]*\.4s", r"\bst4\b"]),
                 ("ocl_dpc_group_strip",            "ocl_dpc_check4_neon",    [r"\bld2\b", r"\bumax\b[^\n]*\.4h", r"\bumaxv\b"]),
+                ("ocl_cal_mean_down_strip",        None,                     [r"\buadd[lw]\b", r"\bfcvtnu\b[^\n]*\.4s"]),
+                ("ocl_cal_tile_var_strip",         None,                     [r"\buaddw\b", r"\bumin\b[^\n]*\.4h", r"\bumax\b[^\n]*\.4h", r"\bfdiv\b[^\n]*\.4s"]),
+                ("ocl_mean_blur_5_land_strip",     None,                     [r"\buadd[lw]\b", r"\bsqdmulh\b[^\n]*\.8h", r"\bext\b"]),
+                ("ocl_mean_blur_5_port_strip",     None,                     [r"\buadd[lw]\b", r"\bsqdmulh\b[^\n]*\.8h"]),
+                ("ocl_mismatch_strip",             None,                     [r"\bld4\b", r"\buadd[lw]\b", r"\bfmax(?:nm)?\b[^\n]*\.4s"]),
+                ("ocl_ghost_mask_strip",           None,                     [r"\bcmhi\b[^\n]*\.8h", r"\band\b[^\n]*\.8b", r"\b(?:umaxv|fmov)\b"]),
             ]:
                 m = re.search(rf"(?:<)?_{re.escape(fn_tok)}(?:>)?:(.*?)(?:\n\n|\Z)", d_ocl, re.S)
                 assert m is not None, f"Missing ARM64 symbol _{fn_tok}"
@@ -2705,10 +3261,12 @@ def gate5_cross_compile_dual_arch(repo: pathlib.Path) -> None:
                         body += "\n" + m2.group(1)
                 for pat in pats:
                     assert re.search(pat, body), f"Expected NEON instruction {pat} in _{fn_tok}!"
-            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 11/11 kernels verified "
+            print("  [PASS] Gate 5B Real ARM64 NEON Disassembly Audit: 17/17 kernels verified "
                   "(tbl/ushll, umin/shrn, fsqrt.4s/fdiv.4s/bsl, uaddl/w, mla.4s, ld2/fcvtnu.4s, "
                   "raw_to_wb ld2/st2, hdr_merge ld2/fmul.4s/st2, tm_pre ld2/fdiv.4s/fmax.4s, "
-                  "gen_merge fcvtnu.4s/st4, dpc ld2/umax.4h/umaxv) + scalar fallback -Werror OK")
+                  "gen_merge fcvtnu.4s/st4, dpc ld2/umax.4h/umaxv, cal_mean_down uadd/fcvtnu.4s, "
+                  "cal_tile_var uaddw/umin/umax/fdiv.4s, mean_blur_5(L+P) sqdmulh.8h/ext, "
+                  "mismatch ld4/fmax.4s, ghost cmhi.8h/umaxv) + scalar fallback -Werror OK")
 
 
 def main() -> int:
@@ -2726,6 +3284,7 @@ def main() -> int:
     gate4e_scalar_vs_vector_bitexact(repo, cc, args.real_raw_dir)
     gate4f_wave8_job_pool_svm_diag_json(repo, cc)
     gate4g_wave9_50k_fuzz_and_burst_steadystate(repo, cc)
+    gate4h_wave10_malformed_shm_fuzz_and_afunix_diag_cli(repo, cc)
     gate5_cross_compile_dual_arch(repo)
     print("TEST_CAM_M3_M4_FUSION_HOST_ALL_PASS")
     return 0

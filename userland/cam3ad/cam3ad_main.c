@@ -3014,77 +3014,13 @@ run_cli_ping(const char *sock_path)
 static int
 run_cli_diag_json(const char *arg_dir, const char *sock_path)
 {
-	/* Strictly read-only: NEVER opens /dev/redwood-camera, /dev/redwood-spectra, SHM, or mutates state. */
+	/* Strictly read-only: NEVER opens camera/spectra devs, SHM, or mutates state. */
+	_Static_assert(sizeof(cam3ad_msg_hdr_t) == 16u, "cam3ad_msg_hdr_t must stay 16 B");
+	_Static_assert(sizeof(cam3ad_ping_resp_t) == 40u, "cam3ad_ping_resp_t must stay 40 B");
 	const char *lib_dir = resolve_lib_dir(arg_dir);
 	const char *sp = (sock_path != NULL && sock_path[0] != '\0') ? sock_path : CAM3AD_SOCK_PATH;
-
-	static const char *const k_probe_libs[] = {
-		"libcamxcoreutils.so",
-		"com.qti.stats.awb.so",
-		"com.qti.stats.aec.so",
-		"com.qti.stats.pdlib.so",
-		"libmfnr_network.so",
-		"libdehaze_nvx.so",
-	};
-	const uint32_t n_probe = (uint32_t)(sizeof(k_probe_libs) / sizeof(k_probe_libs[0]));
-	uint32_t n_present = 0u;
-	for (uint32_t i = 0u; i < n_probe; i++) {
-		char path[512];
-		snprintf(path, sizeof(path), "%s/%s", lib_dir, k_probe_libs[i]);
-		if (access(path, R_OK) == 0) {
-			n_present++;
-		}
-	}
-
-	cam3ad_m3_diag_snapshot_t snap;
-	memset(&snap, 0, sizeof(snap));
-	snap.lib_dir = lib_dir;
-	snap.ipc_sock = sp;
-	snap.stock_libs_present = n_present;
-	snap.stock_libs_checked = n_probe;
-	snap.m3_ready = (cam3ad_stock_opencl_kernel_count() >= 32u);
-	snap.m4_ready = true;
-	snap.daemon_status = -1;
-
-	/* Best-effort read-only live daemon probe (CAM3AD_OP_PING + CAM3AD_OP_M3_STATUS only) */
-	int fd = cli_connect_readonly_sock(sp, 500L);
-	if (fd >= 0) {
-		cam3ad_msg_hdr_t req = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_PING, 0u };
-		cam3ad_msg_hdr_t rh;
-		cam3ad_ping_resp_t presp;
-		if (write_all(fd, &req, sizeof(req)) == 0 &&
-		    read_all(fd, &rh, sizeof(rh)) == 0 &&
-		    rh.magic == CAM3AD_MAGIC && rh.payload_bytes == sizeof(presp) &&
-		    read_all(fd, &presp, sizeof(presp)) == 0) {
-			snap.daemon_ping_ok  = true;
-			snap.daemon_status   = presp.status;
-			snap.daemon_libs     = presp.libs_loaded;
-			snap.daemon_awb      = presp.awb_ready;
-			snap.daemon_aec      = presp.aec_ready;
-			snap.daemon_pdlib    = presp.pdlib_ready;
-			snap.daemon_sessions = presp.sessions;
-			snap.daemon_f3a      = presp.frames_3a;
-			snap.daemon_fpd      = presp.frames_pd;
-		}
-		close(fd);
-	}
-	fd = cli_connect_readonly_sock(sp, 500L);
-	if (fd >= 0) {
-		cam3ad_msg_hdr_t req = { CAM3AD_MAGIC, CAM3AD_VERSION, CAM3AD_OP_M3_STATUS, 0u };
-		cam3ad_msg_hdr_t rh;
-		cam3ad_m3_status_resp_t mresp;
-		if (write_all(fd, &req, sizeof(req)) == 0 &&
-		    read_all(fd, &rh, sizeof(rh)) == 0 &&
-		    rh.magic == CAM3AD_MAGIC && rh.payload_bytes == sizeof(mresp) &&
-		    read_all(fd, &mresp, sizeof(mresp)) == 0) {
-			snap.daemon_m3_status_ok = true;
-			snap.daemon_m3 = mresp;
-		}
-		close(fd);
-	}
-
 	char jbuf[4096];
-	if (cam3ad_m3_format_diag_json(&snap, jbuf, sizeof(jbuf)) < 0) {
+	if (cam3ad_m3_probe_diag_json(lib_dir, sp, jbuf, sizeof(jbuf)) < 0) {
 		fprintf(stderr, "cam3ad --diag-json: format error\n");
 		return 1;
 	}

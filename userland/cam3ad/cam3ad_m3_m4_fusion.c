@@ -22,6 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -759,33 +762,94 @@ cam3ad_m3_pack_mipi_raw10(
 }
 
 /* ---- Robust Same-Channel Bayer Noise Estimator (continuous-CDF MAD of 2D Bayer Laplacian) ---- */
+typedef struct {
+	const uint16_t *raw;
+	uint32_t        w;
+	uint32_t        step_x;
+	uint32_t        step_y;
+	int32_t         hi_lim; /* < 0: all pixels; >= 0: dark-region filter (<= hi_lim) */
+	uint32_t        hist[M3_PAR_MAX_WORKERS][512];
+	uint64_t        total[M3_PAR_MAX_WORKERS];
+} m3_bayer_noise_ctx_t;
+
+static void
+m3_bayer_noise_rows(int r0, int r1, int tid, void *vctx)
+{
+	m3_bayer_noise_ctx_t *c = (m3_bayer_noise_ctx_t *)vctx;
+	if (tid < 0 || tid >= M3_PAR_MAX_WORKERS) return;
+	const uint16_t *raw = c->raw;
+	const uint32_t w = c->w, step_x = c->step_x, step_y = c->step_y;
+	const int32_t hi_lim = c->hi_lim;
+	uint32_t *hloc = c->hist[tid];
+	uint64_t tot = 0ULL;
+
+	if (hi_lim < 0) {
+		for (int r = r0; r < r1; r++) {
+			const uint32_t y = 4u + (uint32_t)r * step_y;
+			const uint16_t *row  = raw + (size_t)y * (size_t)w;
+			const uint16_t *row2 = raw + (size_t)(y + 2u) * (size_t)w;
+			for (uint32_t x = 4u; x + 4u < w; x += step_x) {
+				int32_t v00 = (int32_t)row[x];
+				int32_t v02 = (int32_t)row[x + 2u];
+				int32_t v20 = (int32_t)row2[x];
+				int32_t v22 = (int32_t)row2[x + 2u];
+				int32_t lap = abs(v00 - v02 - v20 + v22);
+				if (lap > 511) lap = 511;
+				hloc[lap]++;
+				tot++;
+			}
+		}
+	} else {
+		for (int r = r0; r < r1; r++) {
+			const uint32_t y = 4u + (uint32_t)r * step_y;
+			const uint16_t *row  = raw + (size_t)y * (size_t)w;
+			const uint16_t *row2 = raw + (size_t)(y + 2u) * (size_t)w;
+			for (uint32_t x = 4u; x + 4u < w; x += step_x) {
+				int32_t v00 = (int32_t)row[x];
+				int32_t v02 = (int32_t)row[x + 2u];
+				int32_t v20 = (int32_t)row2[x];
+				int32_t v22 = (int32_t)row2[x + 2u];
+				if (v00 > hi_lim || v02 > hi_lim || v20 > hi_lim || v22 > hi_lim) continue;
+				int32_t lap = abs(v00 - v02 - v20 + v22);
+				if (lap > 511) lap = 511;
+				hloc[lap]++;
+				tot++;
+			}
+		}
+	}
+	c->total[tid] = tot;
+}
+
 static float
-m3_estimate_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h)
+m3_estimate_bayer_noise_common(const uint16_t *raw, uint32_t w, uint32_t h,
+                               int32_t hi_lim, uint64_t min_samples)
 {
 	if (raw == NULL || w < 16u || h < 16u) return 0.0f;
+	const uint32_t step_y = (h >= 1024u) ? 4u : 2u;
+	const uint32_t step_x = (w >= 1024u) ? 4u : 2u;
+	const uint32_t n_rows = (h > 8u) ? (((h - 9u) / step_y) + 1u) : 0u;
+	if (n_rows == 0u) return 0.0f;
+
+	m3_bayer_noise_ctx_t ctx;
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.raw = raw;
+	ctx.w = w;
+	ctx.step_x = step_x;
+	ctx.step_y = step_y;
+	ctx.hi_lim = hi_lim;
+	m3_parallel_for((int)n_rows, 64, m3_bayer_noise_rows, &ctx);
+
 	uint32_t hist[512];
 	memset(hist, 0, sizeof(hist));
 	uint64_t total = 0ULL;
-
-	const uint32_t step_y = (h >= 1024u) ? 4u : 2u;
-	const uint32_t step_x = (w >= 1024u) ? 4u : 2u;
-	for (uint32_t y = 4u; y + 4u < h; y += step_y) {
-		const uint16_t *row = raw + (size_t)y * (size_t)w;
-		const uint16_t *row2 = raw + (size_t)(y + 2u) * (size_t)w;
-		for (uint32_t x = 4u; x + 4u < w; x += step_x) {
-			int32_t v00 = (int32_t)row[x];
-			int32_t v02 = (int32_t)row[x + 2u];
-			int32_t v20 = (int32_t)row2[x];
-			int32_t v22 = (int32_t)row2[x + 2u];
-			/* 2D Bayer Laplacian: eliminates linear gradients and measures pure sensor noise!
-			 * Var(v00 - v02 - v20 + v22) = 4 * sigma^2 -> |lap| ~ |N(0, 2*sigma)| */
-			int32_t lap = abs(v00 - v02 - v20 + v22);
-			if (lap > 511) lap = 511;
-			hist[lap]++;
-			total++;
+	for (int t = 0; t < M3_PAR_MAX_WORKERS; t++) {
+		if (ctx.total[t] == 0ULL) continue;
+		total += ctx.total[t];
+		for (uint32_t i = 0u; i < 512u; i++) {
+			hist[i] += ctx.hist[t][i];
 		}
 	}
-	if (total == 0ULL) return 0.0f;
+	if (total < min_samples) return 0.0f;
 	const double target = 0.5 * (double)total;
 	uint64_t acc = 0ULL;
 	double med_lap = 0.0;
@@ -802,48 +866,18 @@ m3_estimate_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h)
 	return (float)(med_lap / (2.0 * 0.67449));
 }
 
+static float
+m3_estimate_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h)
+{
+	return m3_estimate_bayer_noise_common(raw, w, h, -1, 1ULL);
+}
+
 /* Measure dark/low-luma same-channel Bayer noise std via 2D Bayer Laplacian MAD on pixels
  * within [bl, bl + 120] so cal_tile_var never underestimates real OV50E40 shadow read noise. */
 static float
 m3_estimate_dark_bayer_noise_std(const uint16_t *raw, uint32_t w, uint32_t h, float bl)
 {
-	if (raw == NULL || w < 16u || h < 16u) return 0.0f;
-	uint32_t hist[512];
-	memset(hist, 0, sizeof(hist));
-	uint64_t total = 0ULL;
-	const int32_t hi_lim = (int32_t)bl + 120;
-
-	const uint32_t step_y = (h >= 1024u) ? 4u : 2u;
-	const uint32_t step_x = (w >= 1024u) ? 4u : 2u;
-	for (uint32_t y = 4u; y + 4u < h; y += step_y) {
-		const uint16_t *row = raw + (size_t)y * (size_t)w;
-		const uint16_t *row2 = raw + (size_t)(y + 2u) * (size_t)w;
-		for (uint32_t x = 4u; x + 4u < w; x += step_x) {
-			int32_t v00 = (int32_t)row[x];
-			int32_t v02 = (int32_t)row[x + 2u];
-			int32_t v20 = (int32_t)row2[x];
-			int32_t v22 = (int32_t)row2[x + 2u];
-			if (v00 > hi_lim || v02 > hi_lim || v20 > hi_lim || v22 > hi_lim) continue;
-			int32_t lap = abs(v00 - v02 - v20 + v22);
-			if (lap > 511) lap = 511;
-			hist[lap]++;
-			total++;
-		}
-	}
-	if (total < 256ULL) return 0.0f;
-	const double target = 0.5 * (double)total;
-	uint64_t acc = 0ULL;
-	double med_lap = 0.0;
-	for (uint32_t i = 0u; i < 512u; i++) {
-		uint64_t next_acc = acc + hist[i];
-		if ((double)next_acc >= target) {
-			double frac = (hist[i] > 0u) ? ((target - (double)acc) / (double)hist[i]) : 0.0;
-			med_lap = (double)i + frac;
-			break;
-		}
-		acc = next_acc;
-	}
-	return (float)(med_lap / (2.0 * 0.67449));
+	return m3_estimate_bayer_noise_common(raw, w, h, (int32_t)bl + 120, 256ULL);
 }
 
 /* Thresholded L2 Tenengrad sharpness score in central 50% ROI using a shared burst noise
@@ -884,15 +918,18 @@ m3_frame_sharpness_score(const uint16_t *raw, uint32_t w, uint32_t h, double thr
 	return (score > 0.0) ? (float)sqrt(score) : 0.0f;
 }
 
-uint32_t
-cam3ad_m3_select_sharpest_anchor(
+static uint32_t
+m3_select_sharpest_anchor_ex(
     uint16_t *const *frames, uint32_t num_frames,
-    uint32_t width, uint32_t height)
+    uint32_t width, uint32_t height,
+    float *out_f0_std)
 {
+	if (out_f0_std != NULL) *out_f0_std = -1.0f;
 	if (frames == NULL || num_frames <= 1u || width < 32u || height < 32u) return 0u;
 	/* Single shared burst noise threshold eliminates cross-frame sigma jitter */
-	const double sigma0 = (frames[0] != NULL) ? (double)m3_estimate_bayer_noise_std(frames[0], width, height) : 0.0;
-	const double thr = 2.5 * sigma0;
+	const float f0_std = (frames[0] != NULL) ? m3_estimate_bayer_noise_std(frames[0], width, height) : 0.0f;
+	if (out_f0_std != NULL) *out_f0_std = f0_std;
+	const double thr = 2.5 * (double)f0_std;
 	const double thr2 = thr * thr;
 
 	uint32_t best_idx = 0u;
@@ -911,6 +948,14 @@ cam3ad_m3_select_sharpest_anchor(
 		return 0u;
 	}
 	return best_idx;
+}
+
+uint32_t
+cam3ad_m3_select_sharpest_anchor(
+    uint16_t *const *frames, uint32_t num_frames,
+    uint32_t width, uint32_t height)
+{
+	return m3_select_sharpest_anchor_ex(frames, num_frames, width, height, NULL);
 }
 
 /* Compute normalized Stock XML Poisson-Gaussian (k, sigma) for cal_tile_var & DPC.
@@ -1896,8 +1941,12 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 
 	const size_t npix = (size_t)width * (size_t)height;
 
+	/* Hold job-scoped pool across anchor selection, noise estimators, kernels & final stats (0 persistent threads) */
+	cam3ad_ocl_job_scope_begin();
+
 	/* Select sharpest anchor frame (without mutating caller's frames[] array) */
-	const uint32_t anchor_idx = cam3ad_m3_select_sharpest_anchor(frames, num_frames, width, height);
+	float f0_std = -1.0f;
+	const uint32_t anchor_idx = m3_select_sharpest_anchor_ex(frames, num_frames, width, height, &f0_std);
 	const uint16_t *ord[CAM3AD_M3_MAX_TOTAL_FRAMES];
 	ord[0] = frames[anchor_idx];
 	uint32_t ord_n = 1u;
@@ -1905,13 +1954,18 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 		if (i != anchor_idx) ord[ord_n++] = frames[i];
 	}
 
-	const float anchor_std = m3_estimate_bayer_noise_std(ord[0], width, height);
+	const float anchor_std = (out_qual != NULL)
+	    ? ((anchor_idx == 0u && f0_std >= 0.0f) ? f0_std : m3_estimate_bayer_noise_std(ord[0], width, height))
+	    : 0.0f;
 
 	cam3ad_stock_opencl_stats_t st_before;
 	cam3ad_stock_opencl_get_stats(&st_before);
 
 	m3_ocl_runner_t r;
-	if (m3_ocl_init(&r) != 0) return -3;
+	if (m3_ocl_init(&r) != 0) {
+		cam3ad_ocl_job_scope_end();
+		return -3;
+	}
 
 	float k_noise = 0.0f, sigma_noise = 0.0f;
 	m3_stock_noise_params(camera_id, mode_id, iso, black_level, white_level, &k_noise, &sigma_noise);
@@ -1937,6 +1991,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 	const int num_ty = (h >> 4) - 1;
 	if (num_tx <= 0 || num_ty <= 0) {
 		m3_ocl_destroy(&r);
+		cam3ad_ocl_job_scope_end();
 		return -4;
 	}
 	const size_t num_tiles = (size_t)num_tx * (size_t)num_ty;
@@ -1945,6 +2000,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 	uint16_t *ref_mean = (uint16_t *)m3_svm_alloc(&r, down_bytes);
 	if (ref_mean == NULL) {
 		m3_ocl_destroy(&r);
+		cam3ad_ocl_job_scope_end();
 		return -5;
 	}
 
@@ -1970,6 +2026,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 			out_qual->ocl_dispatches = (uint32_t)(st_after.kernel_dispatches - st_before.kernel_dispatches);
 			out_qual->ocl_svm_peak_kb = (uint32_t)(st_after.svm_peak_bytes / 1024ULL);
 		}
+		cam3ad_ocl_job_scope_end();
 		return rc;
 	}
 
@@ -1988,6 +2045,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 		m3_svm_free(&r, alt_down);
 		m3_svm_free(&r, ref_mean);
 		m3_ocl_destroy(&r);
+		cam3ad_ocl_job_scope_end();
 		return -7;
 	}
 
@@ -2095,6 +2153,7 @@ cam3ad_m3_exec_stock_ocl_mfnr_raw(
 		out_qual->ocl_dispatches = (uint32_t)(st_after.kernel_dispatches - st_before.kernel_dispatches);
 		out_qual->ocl_svm_peak_kb = (uint32_t)(st_after.svm_peak_bytes / 1024ULL);
 	}
+	cam3ad_ocl_job_scope_end();
 	return rc;
 }
 
@@ -2234,10 +2293,12 @@ m3_hdr_pass_a_rows(int row0, int row1, int tid, void *vctx)
 typedef struct {
 	const float    *hdr_f32;
 	const uint16_t *ratio_u16;
+	const uint16_t *norm0;
 	uint16_t       *out_raw;
 	int             w;
 	int             w2;
 	int             h2;
+	uint16_t        clip_thr;
 	float           black_level;
 	float           white_level;
 	float           wb_local[4];
@@ -2248,6 +2309,9 @@ typedef struct {
 	float           eff_hdr_gain;
 	double          sig_gain_sum[M3_PAR_MAX_WORKERS];
 	uint64_t        sig_gain_cnt[M3_PAR_MAX_WORKERS];
+	uint64_t        clipped_before[M3_PAR_MAX_WORKERS];
+	uint64_t        clipped_after[M3_PAR_MAX_WORKERS];
+	uint64_t        recovered_px[M3_PAR_MAX_WORKERS];
 } m3_hdr_pass_b_ctx_t;
 
 static void
@@ -2256,8 +2320,10 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 	m3_hdr_pass_b_ctx_t *c = (m3_hdr_pass_b_ctx_t *)vctx;
 	const float *hdr_f32 = c->hdr_f32;
 	const uint16_t *ratio_u16 = c->ratio_u16;
+	const uint16_t *norm0 = c->norm0;
 	uint16_t *out_raw = c->out_raw;
 	const int w = c->w, w2 = c->w2, h2 = c->h2;
+	const uint16_t clip_thr = c->clip_thr;
 	const float black_level = c->black_level, white_level = c->white_level;
 	const float wb0 = c->wb_local[0], wb1 = c->wb_local[1], wb2 = c->wb_local[2], wb3 = c->wb_local[3];
 	const float norm_scale = c->norm_scale, raw_adrc = c->raw_adrc;
@@ -2265,6 +2331,7 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 
 	double local_sum = 0.0;
 	uint64_t local_cnt = 0ULL;
+	uint64_t cb = 0ULL, ca = 0ULL, rec = 0ULL;
 
 	for (int qy = qy0; qy < qy1; qy++) {
 		const size_t r0 = (size_t)(qy * 2) * (size_t)w;
@@ -2327,50 +2394,32 @@ m3_hdr_pass_b_rows(int qy0, int qy1, int tid, void *vctx)
 			}
 
 			const float g_hdr = g_norm * eff_hdr_gain;
-			out_raw[r0 + x0]      = m3_round_clamp_u16(s0 * g_hdr + black_level, white_level);
-			out_raw[r0 + x0 + 1u] = m3_round_clamp_u16(s1 * g_hdr + black_level, white_level);
-			out_raw[r1 + x0]      = m3_round_clamp_u16(s2 * g_hdr + black_level, white_level);
-			out_raw[r1 + x0 + 1u] = m3_round_clamp_u16(s3 * g_hdr + black_level, white_level);
+			const uint16_t o0 = m3_round_clamp_u16(s0 * g_hdr + black_level, white_level);
+			const uint16_t o1 = m3_round_clamp_u16(s1 * g_hdr + black_level, white_level);
+			const uint16_t o2 = m3_round_clamp_u16(s2 * g_hdr + black_level, white_level);
+			const uint16_t o3 = m3_round_clamp_u16(s3 * g_hdr + black_level, white_level);
+			out_raw[r0 + x0]      = o0;
+			out_raw[r0 + x0 + 1u] = o1;
+			out_raw[r1 + x0]      = o2;
+			out_raw[r1 + x0 + 1u] = o3;
+			if (norm0 != NULL) {
+				const bool b0 = (norm0[r0 + x0]      >= clip_thr), a0 = (o0 >= clip_thr);
+				const bool b1 = (norm0[r0 + x0 + 1u] >= clip_thr), a1 = (o1 >= clip_thr);
+				const bool b2 = (norm0[r1 + x0]      >= clip_thr), a2 = (o2 >= clip_thr);
+				const bool b3 = (norm0[r1 + x0 + 1u] >= clip_thr), a3 = (o3 >= clip_thr);
+				cb  += (uint64_t)b0 + b1 + b2 + b3;
+				ca  += (uint64_t)a0 + a1 + a2 + a3;
+				rec += (uint64_t)(b0 && !a0) + (b1 && !a1) + (b2 && !a2) + (b3 && !a3);
+			}
 		}
 	}
 	if (tid >= 0 && tid < M3_PAR_MAX_WORKERS) {
-		c->sig_gain_sum[tid] = local_sum;
-		c->sig_gain_cnt[tid] = local_cnt;
+		c->sig_gain_sum[tid]   = local_sum;
+		c->sig_gain_cnt[tid]   = local_cnt;
+		c->clipped_before[tid] = cb;
+		c->clipped_after[tid]  = ca;
+		c->recovered_px[tid]   = rec;
 	}
-}
-
-typedef struct {
-	const uint16_t *norm0;
-	const uint16_t *out_raw;
-	int             w;
-	uint16_t        clip_thr;
-	uint64_t        clipped_before[M3_PAR_MAX_WORKERS];
-	uint64_t        clipped_after[M3_PAR_MAX_WORKERS];
-	uint64_t        recovered_px[M3_PAR_MAX_WORKERS];
-} m3_hdr_clip_stat_ctx_t;
-
-static void
-m3_hdr_clip_stat_rows(int y0, int y1, int tid, void *vctx)
-{
-	m3_hdr_clip_stat_ctx_t *c = (m3_hdr_clip_stat_ctx_t *)vctx;
-	if (tid < 0 || tid >= M3_PAR_MAX_WORKERS) return;
-	const int w = c->w;
-	const uint16_t thr = c->clip_thr;
-	uint64_t cb = 0ULL, ca = 0ULL, rec = 0ULL;
-	for (int y = y0; y < y1; y++) {
-		const uint16_t *nr = c->norm0 + (size_t)y * (size_t)w;
-		const uint16_t *orow = c->out_raw + (size_t)y * (size_t)w;
-		for (int x = 0; x < w; x++) {
-			const bool bc = (nr[x] >= thr);
-			const bool ac = (orow[x] >= thr);
-			if (bc) cb++;
-			if (ac) ca++;
-			if (bc && !ac) rec++;
-		}
-	}
-	c->clipped_before[tid] = cb;
-	c->clipped_after[tid]  = ca;
-	c->recovered_px[tid]   = rec;
 }
 
 int
@@ -2424,34 +2473,38 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	cam3ad_stock_opencl_stats_t st_before;
 	cam3ad_stock_opencl_get_stats(&st_before);
 
+	/* Step 1: Temporally denoise normal burst via Stock MFNR if num_normal >= 2.
+	 * Hold one outer job scope across noise estimation, Step 1 MFNR, Stage 3 HDR & final stats so workers & SVM slabs stay hot.
+	 * Allocate normal_fused (24 MiB at 12MP) from the SVM slab cache so it recycles directly into pyr0_u16 / ratio_u16. */
+	cam3ad_ocl_job_scope_begin();
 	const float anchor_std = (out_qual != NULL) ? m3_estimate_bayer_noise_std(normal_frames[0], width, height) : 0.0f;
 	const uint16_t clip_thr = (uint16_t)(white_level - 8.0f);
 
-	/* Step 1: Temporally denoise normal burst via Stock MFNR if num_normal >= 2.
-	 * Hold one outer job scope across Step 1 MFNR + Stage 3 HDR + clip stats so workers & SVM slabs stay hot. */
-	uint16_t *normal_fused = (uint16_t *)malloc(npix * sizeof(uint16_t));
-	if (normal_fused == NULL) return -3;
-	cam3ad_ocl_job_scope_begin();
+	m3_ocl_runner_t r;
+	if (m3_ocl_init(&r) != 0) {
+		cam3ad_ocl_job_scope_end();
+		return -5;
+	}
+	uint16_t *normal_fused = (uint16_t *)m3_svm_alloc(&r, npix * sizeof(uint16_t));
+	if (normal_fused == NULL) {
+		m3_ocl_destroy(&r);
+		cam3ad_ocl_job_scope_end();
+		return -3;
+	}
 	cam3ad_m3_raw_quality_t mfnr_q;
 	memset(&mfnr_q, 0, sizeof(mfnr_q));
 	if (num_normal >= 2u) {
 		int mrc = cam3ad_m3_exec_stock_ocl_mfnr_raw(normal_frames, num_normal, width, height,
 		    camera_id, is_night_hdr ? NX_MFNR_MODE_NIGHT : NX_MFNR_MODE_NORMAL,
-		    iso_normal, black_level, white_level, cfa, normal_fused, &mfnr_q);
+		    iso_normal, black_level, white_level, cfa, normal_fused, out_qual ? &mfnr_q : NULL);
 		if (mrc != 0) {
-			free(normal_fused);
+			m3_svm_free(&r, normal_fused);
+			m3_ocl_destroy(&r);
 			cam3ad_ocl_job_scope_end();
 			return -4;
 		}
 	} else {
 		memcpy(normal_fused, normal_frames[0], npix * sizeof(uint16_t));
-	}
-
-	m3_ocl_runner_t r;
-	if (m3_ocl_init(&r) != 0) {
-		free(normal_fused);
-		cam3ad_ocl_job_scope_end();
-		return -5;
 	}
 
 	/* Normalize white balance gains so min(wb) == 1.0f (Stock raw_to_wb / hdr_merge contract) */
@@ -2489,8 +2542,8 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 		m3_svm_free(&r, under_wb);
 		m3_svm_free(&r, wb_unity);
 		m3_svm_free(&r, wb_svm);
+		m3_svm_free(&r, normal_fused);
 		m3_ocl_destroy(&r);
-		free(normal_fused);
 		cam3ad_ocl_job_scope_end();
 		return -6;
 	}
@@ -2685,10 +2738,13 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 	}
 
 	/* Free normal_fused & under_wb & weight0_blur BEFORE allocating tone-map pyramid (Jetsam tight!) */
-	free(normal_fused);
-	normal_fused = NULL;
+	m3_svm_free(&r, normal_fused); normal_fused = NULL;
 	m3_svm_free(&r, under_wb);     under_wb = NULL;
 	m3_svm_free(&r, weight0_blur); weight0_blur = NULL;
+
+	uint64_t clipped_before = 0ULL;
+	uint64_t clipped_after  = 0ULL;
+	uint64_t recovered_px   = 0ULL;
 
 	/* Step 6: Stock Multi-Scale Raw Tone-Mapping:
 	 *   [30/32] tone_map_raw_preprocess -> [18/32] gen_merge_inputs ->
@@ -2930,10 +2986,12 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 						memset(&pb_ctx, 0, sizeof(pb_ctx));
 						pb_ctx.hdr_f32      = hdr_f32;
 						pb_ctx.ratio_u16    = ratio_u16;
+						pb_ctx.norm0        = (out_qual != NULL) ? normal_frames[0] : NULL;
 						pb_ctx.out_raw      = out_raw;
 						pb_ctx.w            = w;
 						pb_ctx.w2           = w2;
 						pb_ctx.h2           = h2;
+						pb_ctx.clip_thr     = clip_thr;
 						pb_ctx.black_level  = black_level;
 						pb_ctx.white_level  = white_level;
 						pb_ctx.wb_local[0]  = wb_local[0];
@@ -2949,8 +3007,11 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 						double sig_gain_sum = 0.0;
 						uint64_t sig_gain_cnt = 0ULL;
 						for (int t = 0; t < M3_PAR_MAX_WORKERS; t++) {
-							sig_gain_sum += pb_ctx.sig_gain_sum[t];
-							sig_gain_cnt += pb_ctx.sig_gain_cnt[t];
+							sig_gain_sum   += pb_ctx.sig_gain_sum[t];
+							sig_gain_cnt   += pb_ctx.sig_gain_cnt[t];
+							clipped_before += pb_ctx.clipped_before[t];
+							clipped_after  += pb_ctx.clipped_after[t];
+							recovered_px   += pb_ctx.recovered_px[t];
 						}
 						if (sig_gain_cnt > 0ULL) {
 							mean_sig_gain = m3_clamp_f((float)(sig_gain_sum / (double)sig_gain_cnt), 0.5f, 4.0f);
@@ -2978,21 +3039,6 @@ cam3ad_m3_exec_stock_ocl_hdr_raw(
 		cam3ad_stock_opencl_stats_t st_after;
 		cam3ad_stock_opencl_get_stats(&st_after);
 		const float fused_std = m3_estimate_bayer_noise_std(out_raw, width, height);
-		m3_hdr_clip_stat_ctx_t cs_ctx;
-		memset(&cs_ctx, 0, sizeof(cs_ctx));
-		cs_ctx.norm0    = normal_frames[0];
-		cs_ctx.out_raw  = out_raw;
-		cs_ctx.w        = w;
-		cs_ctx.clip_thr = clip_thr;
-		m3_parallel_for(h, 256, m3_hdr_clip_stat_rows, &cs_ctx);
-		uint64_t clipped_before = 0ULL;
-		uint64_t clipped_after  = 0ULL;
-		uint64_t recovered_px   = 0ULL;
-		for (int t = 0; t < M3_PAR_MAX_WORKERS; t++) {
-			clipped_before += cs_ctx.clipped_before[t];
-			clipped_after  += cs_ctx.clipped_after[t];
-			recovered_px   += cs_ctx.recovered_px[t];
-		}
 		out_qual->anchor_noise_std = anchor_std;
 		out_qual->fused_noise_std = fused_std;
 		out_qual->snr_gain_db = (anchor_std > 1e-4f && fused_std > 1e-4f)
@@ -3031,14 +3077,20 @@ cam3ad_m3_m4_execute_multiframe(
 	const uint32_t width = req->width;
 	const uint32_t height = req->height;
 	const uint32_t min_stride = (width * 5u) / 4u;
+	if (req->stride != 0u && req->stride < min_stride) {
+		resp_out->status = -2;
+		return -2;
+	}
 	const uint32_t stride = (req->stride >= min_stride) ? req->stride : min_stride;
-	const uint32_t total_req_frames = req->num_normal + req->num_short;
 	if (width < 64u || height < 64u || (width & 7u) != 0u || (height & 7u) != 0u ||
-	    req->num_normal < 1u || total_req_frames > CAM3AD_M3_MAX_TOTAL_FRAMES ||
+	    req->num_normal < 1u || req->num_normal > CAM3AD_M3_MAX_NORMAL_FRAMES ||
+	    req->num_short > CAM3AD_M3_MAX_SHORT_FRAMES ||
+	    (req->num_normal + req->num_short) > CAM3AD_M3_MAX_TOTAL_FRAMES ||
 	    req->total_shm_bytes > mf_shm_bytes) {
 		resp_out->status = -2;
 		return -2;
 	}
+	const uint32_t total_req_frames = req->num_normal + req->num_short;
 
 	/* Collect normal & short slot indices from request slots[] */
 	uint32_t norm_idx[CAM3AD_M3_MAX_NORMAL_FRAMES];
@@ -3454,7 +3506,7 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 
 #if defined(__aarch64__) && !defined(CAM3AD_FORCE_SCALAR)
 	const bool neon_enabled = true;
-	const uint32_t neon_kernels = 11u;
+	const uint32_t neon_kernels = 17u;
 #else
 	const bool neon_enabled = false;
 	const uint32_t neon_kernels = 0u;
@@ -3548,6 +3600,167 @@ cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf,
 	    (unsigned long long)(snap->daemon_m3_status_ok ? snap->daemon_m3.mf_shots_served : 0ULL));
 	if (n < 0 || (size_t)n >= out_cap) return -2;
 	return n;
+}
+
+typedef struct {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t op;
+	uint32_t payload_bytes;
+} m3_diag_wire_hdr_t;
+
+typedef struct {
+	int32_t  status;
+	uint32_t libs_loaded;
+	uint32_t awb_ready;
+	uint32_t aec_ready;
+	uint32_t pdlib_ready;
+	uint32_t sessions;
+	uint64_t frames_3a;
+	uint64_t frames_pd;
+} m3_diag_wire_ping_t;
+
+_Static_assert(sizeof(m3_diag_wire_hdr_t) == 16u, "m3_diag_wire_hdr_t must match cam3ad_msg_hdr_t (16 B)");
+_Static_assert(sizeof(m3_diag_wire_ping_t) == 40u, "m3_diag_wire_ping_t must match cam3ad_ping_resp_t (40 B)");
+
+static int
+m3_diag_read_all(int fd, void *buf, size_t n)
+{
+	uint8_t *p = (uint8_t *)buf;
+	while (n > 0u) {
+		ssize_t r = read(fd, p, n);
+		if (r <= 0) {
+			if (r < 0 && errno == EINTR) continue;
+			return -1;
+		}
+		p += (size_t)r;
+		n -= (size_t)r;
+	}
+	return 0;
+}
+
+static int
+m3_diag_write_all(int fd, const void *buf, size_t n)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	while (n > 0u) {
+#ifdef MSG_NOSIGNAL
+		ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+#else
+		ssize_t w = write(fd, p, n);
+#endif
+		if (w <= 0) {
+			if (w < 0 && errno == EINTR) continue;
+			return -1;
+		}
+		p += (size_t)w;
+		n -= (size_t)w;
+	}
+	return 0;
+}
+
+static int
+m3_diag_connect_ro_sock(const char *sock_path, long timeout_ms)
+{
+	if (sock_path == NULL || sock_path[0] == '\0') return -1;
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return -1;
+	struct timeval tv;
+	tv.tv_sec = timeout_ms / 1000L;
+	tv.tv_usec = (suseconds_t)((timeout_ms % 1000L) * 1000L);
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1u);
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+int
+cam3ad_m3_probe_diag_json(const char *lib_dir, const char *sock_path, char *out_buf, size_t out_cap)
+{
+	/* Strictly read-only: only R_OK checks + read-only OP_PING / OP_M3_STATUS socket probes. */
+	if (out_buf == NULL || out_cap < 256u) return -1;
+	const char *ld = (lib_dir != NULL && lib_dir[0] != '\0') ? lib_dir : "/private/var/hakios/cam3a";
+	const char *sp = (sock_path != NULL && sock_path[0] != '\0') ? sock_path : "/private/var/tmp/cam3ad.sock";
+
+	static const char *const k_probe_libs[] = {
+		"libcamxcoreutils.so",
+		"com.qti.stats.awb.so",
+		"com.qti.stats.aec.so",
+		"com.qti.stats.pdlib.so",
+		"libmfnr_network.so",
+		"libdehaze_nvx.so",
+	};
+	const uint32_t n_probe = (uint32_t)(sizeof(k_probe_libs) / sizeof(k_probe_libs[0]));
+	uint32_t n_present = 0u;
+	for (uint32_t i = 0u; i < n_probe; i++) {
+		char path[512];
+		snprintf(path, sizeof(path), "%s/%s", ld, k_probe_libs[i]);
+		if (access(path, R_OK) == 0) {
+			n_present++;
+		}
+	}
+
+	cam3ad_m3_diag_snapshot_t snap;
+	memset(&snap, 0, sizeof(snap));
+	snap.lib_dir = ld;
+	snap.ipc_sock = sp;
+	snap.stock_libs_present = n_present;
+	snap.stock_libs_checked = n_probe;
+	snap.m3_ready = (cam3ad_stock_opencl_kernel_count() >= 32u);
+	snap.m4_ready = true;
+	snap.daemon_status = -1;
+
+	/* Best-effort read-only live daemon probe (OP_PING=1u + CAM3AD_OP_M3_STATUS=11u) */
+	const uint32_t k_magic = 0x43334144u; /* "C3AD" */
+	const uint32_t k_ver   = 1u;
+	int fd = m3_diag_connect_ro_sock(sp, 500L);
+	if (fd >= 0) {
+		m3_diag_wire_hdr_t req = { k_magic, k_ver, 1u /* CAM3AD_OP_PING */, 0u };
+		m3_diag_wire_hdr_t rh;
+		m3_diag_wire_ping_t presp;
+		if (m3_diag_write_all(fd, &req, sizeof(req)) == 0 &&
+		    m3_diag_read_all(fd, &rh, sizeof(rh)) == 0 &&
+		    rh.magic == k_magic && rh.payload_bytes == sizeof(presp) &&
+		    m3_diag_read_all(fd, &presp, sizeof(presp)) == 0) {
+			snap.daemon_ping_ok  = true;
+			snap.daemon_status   = presp.status;
+			snap.daemon_libs     = presp.libs_loaded;
+			snap.daemon_awb      = presp.awb_ready;
+			snap.daemon_aec      = presp.aec_ready;
+			snap.daemon_pdlib    = presp.pdlib_ready;
+			snap.daemon_sessions = presp.sessions;
+			snap.daemon_f3a      = presp.frames_3a;
+			snap.daemon_fpd      = presp.frames_pd;
+		}
+		close(fd);
+	}
+	fd = m3_diag_connect_ro_sock(sp, 500L);
+	if (fd >= 0) {
+		m3_diag_wire_hdr_t req = { k_magic, k_ver, CAM3AD_OP_M3_STATUS, 0u };
+		m3_diag_wire_hdr_t rh;
+		cam3ad_m3_status_resp_t mresp;
+		if (m3_diag_write_all(fd, &req, sizeof(req)) == 0 &&
+		    m3_diag_read_all(fd, &rh, sizeof(rh)) == 0 &&
+		    rh.magic == k_magic && rh.payload_bytes == sizeof(mresp) &&
+		    m3_diag_read_all(fd, &mresp, sizeof(mresp)) == 0) {
+			snap.daemon_m3_status_ok = true;
+			snap.daemon_m3 = mresp;
+		}
+		close(fd);
+	}
+
+	return cam3ad_m3_format_diag_json(&snap, out_buf, out_cap);
 }
 
 int

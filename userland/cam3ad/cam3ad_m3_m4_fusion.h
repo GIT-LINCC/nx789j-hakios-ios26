@@ -409,6 +409,9 @@ typedef struct cam3ad_m3_diag_snapshot {
 /* Format strict RFC 8259 read-only JSON for `cam3ad --diag-json` (aligned with verify_cam_live.py) */
 int cam3ad_m3_format_diag_json(const cam3ad_m3_diag_snapshot_t *snap, char *out_buf, size_t out_cap);
 
+/* Strictly read-only end-to-end probe (R_OK stock lib check + AF_UNIX OP_PING/OP_M3_STATUS -> JSON) */
+int cam3ad_m3_probe_diag_json(const char *lib_dir, const char *sock_path, char *out_buf, size_t out_cap);
+
 /* Format backward-compatible `cam3ad --ping` banner with append-only NEON/M3/M4 telemetry tokens */
 int cam3ad_m3_format_ping_line(int32_t status, uint32_t libs, uint32_t awb, uint32_t aec,
                                uint32_t pdlib, uint32_t sessions, uint64_t f3a, uint64_t fpd,
