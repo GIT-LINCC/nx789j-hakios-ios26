@@ -21,6 +21,8 @@ Tests:
 from __future__ import annotations
 
 import json
+import os
+import platform
 import py_compile
 import re
 import shutil
@@ -41,7 +43,7 @@ BUILD_PY = REPO / "scripts/userland/build_cc_fan_module.py"
 
 
 def find_host_cc() -> str:
-    for cand in ("/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "gcc", "clang", "cc"):
+    for cand in ("/usr/bin/clang-18", "/usr/bin/clang", "/usr/bin/gcc", "/usr/bin/cc", "clang-18", "clang", "gcc", "cc"):
         if cand.startswith("/"):
             if Path(cand).is_file():
                 return cand
@@ -50,6 +52,37 @@ def find_host_cc() -> str:
         if p:
             return p
     raise RuntimeError("No host C compiler (clang/gcc/cc) found")
+
+
+def find_host_compilers() -> list[tuple[str, str]]:
+    """Discover distinct host C compilers (preferring both clang-18/clang and gcc for dual-backend parity)."""
+    found: list[tuple[str, str]] = []
+    seen_real: set[str] = set()
+
+    def _pick(family_cands: tuple[str, ...]) -> None:
+        for cand in family_cands:
+            resolved: str | None = None
+            if cand.startswith("/"):
+                if Path(cand).is_file():
+                    resolved = cand
+            else:
+                resolved = shutil.which(cand)
+            if not resolved:
+                continue
+            real = str(Path(resolved).resolve())
+            if real in seen_real:
+                return
+            seen_real.add(real)
+            label = Path(resolved).name
+            found.append((label, resolved))
+            return
+
+    _pick(("/usr/bin/clang-18", "/usr/bin/clang", "clang-18", "clang"))
+    _pick(("/usr/bin/gcc", "/usr/bin/gcc-13", "gcc"))
+    if not found:
+        cc = find_host_cc()
+        found.append((Path(cc).name, cc))
+    return found
 
 
 def extract_between(text: str, start_marker: str, end_marker: str) -> str:
@@ -2277,7 +2310,294 @@ static void test_wave26_4thread_concurrent_telemetry_stress(void) {
            g_w26_ops[2] == 12500u && g_w26_ops[3] == 12500u);
 }
 
-int main(void) {
+/* ---- Wave-27: 8-thread high-contention TSan + strict UBSan 50,000-op race stress ---- */
+static pthread_mutex_t g_w27_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char g_w27_stats[384];
+static int g_w27_req_auto = 2;
+static int g_w27_req_manual = 0;
+static bool g_w27_req_off_reset = false;
+static uint32_t g_w27_seq = 0u;
+static uint32_t g_w27_ops[8];
+
+static void *w27_writer_thread(void *arg) {
+    (void)arg;
+    int ema_batt = 350;
+    int ema_soc = 560;
+    bool batt_act = false;
+    bool soc_act = false;
+    bool low_batt_cap = false;
+    struct fan_stall_fsm_w7 st;
+    struct fan_wear_w8 wr;
+    struct fan_thrash_w8 th;
+    memset(&st, 0, sizeof(st));
+    memset(&wr, 0, sizeof(wr));
+    memset(&th, 0, sizeof(th));
+
+    int active_duty = 0;
+    uint32_t starts = 0u;
+    uint32_t stops = 0u;
+    uint64_t sim_ms = 5000ULL;
+    uint32_t rng = 0x27CAFE42u;
+
+    for (unsigned step = 0u; step < 6250u; step++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint32_t r2 = rng * 2654435761u;
+        sim_ms += 500ULL;
+
+        int auto_mode, manual;
+        bool req_reset;
+        assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+        auto_mode = g_w27_req_auto;
+        manual = g_w27_req_manual;
+        req_reset = g_w27_req_off_reset;
+        g_w27_req_off_reset = false;
+        assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+
+        if (req_reset && st.stalled) {
+            fan_stall_reset_w7(&st, true);
+        }
+        int raw_soc = 400 + (int)(r2 % 510u);
+        int raw_batt = 310 + (int)((r2 >> 8) % 145u);
+        int batt_soc = 8 + (int)((r2 >> 16) % 90u);
+        bool chgr = ((r2 >> 24) & 3u) == 0u;
+
+        ema_soc = fan_temp_ema_step_w6(ema_soc, raw_soc, -200, 1300, 860);
+        ema_batt = fan_temp_ema_step_w6(ema_batt, raw_batt, -200, 900, 440);
+        bool urgent = (ema_soc >= 860) || (ema_batt >= 440);
+        int ad = (auto_mode > 0)
+            ? fan_adaptive_thermal_duty_w6(auto_mode, ema_batt, ema_soc, chgr, (ema_batt >= 450) ? 2 : 1, &batt_act, &soc_act)
+            : 0;
+        int ad_capped = (auto_mode > 0)
+            ? fan_low_batt_cap_w9(ad, batt_soc, chgr, urgent, &low_batt_cap)
+            : 0;
+        int want = fan_effective_duty_v54(manual, auto_mode, ad_capped);
+        if (st.stalled) want = 0;
+        if (active_duty == 0 && want > 0) {
+            if (fan_thrash_check_start_w8(&th, sim_ms, urgent) > 0u) want = 0;
+        }
+        bool imm_off = (manual == 0 && auto_mode == 0) || st.stalled;
+        int next_duty = fan_acoustic_ramp_step_w11(active_duty, want, auto_mode, manual, imm_off, urgent);
+        if (active_duty == 0 && next_duty > 0) {
+            starts++;
+            fan_thrash_record_start_w8(&th, sim_ms);
+        } else if (active_duty > 0 && next_duty == 0) {
+            stops++;
+            fan_thrash_on_stop_w8(&th, sim_ms);
+        }
+        active_duty = next_duty;
+
+        uint32_t rpm = 0u;
+        if (active_duty > 0) {
+            fan_wear_accum_spin_ns_w8(&wr, 500ULL * 1000000ULL);
+            bool sim_jam = ((step % 419u) == 0u);
+            bool sim_dust = (!sim_jam && (step % 83u) == 0u);
+            rpm = sim_jam ? 0u : (sim_dust ? (uint32_t)(active_duty * 70) : (uint32_t)(active_duty * 218));
+            enum fan_stall_action_w7 act = fan_stall_on_tach_w7(&st, active_duty, rpm);
+            if (act == FAN_STALL_ACT_FAIL_CLOSED) {
+                active_duty = 0;
+                rpm = 0u;
+                stops++;
+                fan_thrash_on_stop_w8(&th, sim_ms);
+            } else {
+                (void)fan_wear_on_tach_w8(&wr, active_duty, rpm, active_duty != want, act == FAN_STALL_ACT_KICK_RETRY);
+            }
+        }
+
+        char next_stats[384];
+        (void)snprintf(next_stats, sizeof(next_stats),
+            "ready=1 broken=0 duty=%d want=%d target=%d auto=%d auto_duty=%d running=%d "
+            "dark_pause=0 rpm=%u starts=%u stops=%u batt_dc=%d soc_dc=%d err=0 ramp=%d "
+            "chgr=%d stall=%d kicks=%u recov=%u degraded=%d spin_min=%u thrash=%u lowbatt=%d batt_soc=%d",
+            active_duty, want, manual, auto_mode, (auto_mode > 0 ? ad_capped : 0), active_duty > 0 ? 1 : 0,
+            rpm, starts, stops, ema_batt, ema_soc, (active_duty != want && active_duty > 0) ? 1 : 0,
+            chgr ? 1 : 0, st.stalled ? 1 : 0, st.total_kicks, st.total_recov,
+            wr.degraded ? 1 : 0, fan_wear_spin_minutes_w8(&wr), th.suppressed,
+            low_batt_cap ? 1 : 0, batt_soc);
+
+        assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+        memcpy(g_w27_stats, next_stats, sizeof(g_w27_stats));
+        g_w27_seq++;
+        g_w27_ops[0]++;
+        assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+    }
+    return NULL;
+}
+
+static void *w27_ui_reader_thread(void *arg) {
+    unsigned tid = *(const unsigned *)arg;
+    rw_fan_mode_t saved = RW_FAN_MODE_PERF;
+    uint32_t prev_seq = 0u;
+    uint32_t prev_starts = 0u;
+    uint32_t prev_stops = 0u;
+    uint32_t prev_spin = 0u;
+
+    for (unsigned i = 0u; i < 6250u; i++) {
+        char snap[384];
+        uint32_t seq;
+        assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+        memcpy(snap, g_w27_stats, sizeof(snap));
+        seq = g_w27_seq;
+        assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+
+        assert(seq >= prev_seq);
+        prev_seq = seq;
+
+        rw_fan_telemetry_t t;
+        assert(rw_fan_parse_stats(snap, &t) && t.valid && t.ready && !t.dark_pause);
+        assert(t.starts >= t.stops && t.starts >= prev_starts && t.stops >= prev_stops && t.spin_minutes >= prev_spin);
+        if (t.stalled) assert(t.duty == 0 && !t.running);
+        prev_starts = t.starts;
+        prev_stops = t.stops;
+        prev_spin = t.spin_minutes;
+
+        rw_fan_mode_t m = rw_fan_classify_mode(&t);
+        saved = rw_fan_remember_on_mode(m, saved);
+        (void)rw_fan_next_toggle_mode(m, saved);
+        char cmp[64];
+        char exp[160];
+        rw_fan_format_compact_value(&t, ((i + tid) & 1u) != 0u, cmp, sizeof(cmp));
+        rw_fan_format_expanded_subtitle(&t, ((i + tid) & 1u) != 0u, exp, sizeof(exp));
+        assert(cmp[0] != '\0' && exp[0] != '\0');
+    }
+    assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+    g_w27_ops[tid] = 6250u;
+    assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+    return NULL;
+}
+
+static void *w27_cli_reader_thread(void *arg) {
+    unsigned tid = *(const unsigned *)arg;
+    uint32_t prev_seq = 0u;
+    for (unsigned i = 0u; i < 6250u; i++) {
+        char snap[384];
+        uint32_t seq;
+        assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+        memcpy(snap, g_w27_stats, sizeof(snap));
+        seq = g_w27_seq;
+        assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+        assert(seq >= prev_seq);
+        prev_seq = seq;
+
+        rw_fan_telemetry_t t;
+        assert(rw_fan_parse_stats(snap, &t) && t.valid && t.ready && !t.dark_pause);
+        char jbuf[1024];
+        char dbuf[768];
+        char ebuf[256];
+        rw_fan_format_json_report(&t, jbuf, sizeof(jbuf));
+        rw_fan_format_diag_report(&t, dbuf, sizeof(dbuf));
+        rw_fan_format_efficiency_report(&t, ebuf, sizeof(ebuf));
+        assert(strncmp(jbuf, "{\"schema\":\"nx789j.fan.v1\",", 26) == 0);
+        assert(strstr(dbuf, "NX789J Cooling Fan Diagnostics") != NULL);
+        const char *grade = rw_fan_efficiency_grade(&t);
+        assert(grade != NULL && strstr(ebuf, grade) != NULL);
+        int x10 = rw_fan_rpm_per_pct_x10(&t);
+        assert((t.duty > 0 && x10 >= 0) || (t.duty == 0 && x10 == -1));
+    }
+    assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+    g_w27_ops[tid] = 6250u;
+    assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+    return NULL;
+}
+
+static void *w27_mode_switch_thread(void *arg) {
+    unsigned tid = *(const unsigned *)arg;
+    static const rw_fan_mode_t modes[6] = {
+        RW_FAN_MODE_OFF, RW_FAN_MODE_QUIET, RW_FAN_MODE_PERF,
+        RW_FAN_MODE_LOW, RW_FAN_MODE_MID, RW_FAN_MODE_MAX,
+    };
+    uint32_t rng = 0x27001100u ^ (tid * 0x9E3779B9u);
+    for (unsigned i = 0u; i < 6250u; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        rw_fan_mode_t m = modes[rng % 6u];
+        int sa = -1, sd = -1;
+        bool df = false;
+        assert(rw_fan_mode_to_sysctls(m, &sa, &sd, &df));
+        const char *cli = rw_fan_mode_cli_name(m);
+        const char *argv_m[2] = {"rw-fanctl", cli};
+        int pa = -1, pd = -1;
+        bool pdf = false;
+        assert(rw_fanctl_parse_args(2, argv_m, &pa, &pd, &pdf));
+        assert(pa == sa && pd == sd && pdf == df);
+
+        assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+        g_w27_req_auto = sa;
+        g_w27_req_manual = sd;
+        if (m == RW_FAN_MODE_OFF) g_w27_req_off_reset = true;
+        g_w27_ops[tid]++;
+        assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+    }
+    return NULL;
+}
+
+static void *w27_burst_and_health_thread(void *arg) {
+    unsigned tid = *(const unsigned *)arg;
+    uint32_t rng = 0x27B05701u;
+    for (unsigned i = 0u; i < 6250u; i++) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        char cstr[16], istr[16];
+        int req_c = 2 + (int)(rng % 29u);
+        int req_i = 20 + (int)((rng >> 8) % 4981u);
+        (void)snprintf(cstr, sizeof(cstr), "%d", req_c);
+        (void)snprintf(istr, sizeof(istr), "%d", req_i);
+        const char *argv_ok[4] = {"rw-fanctl", "json-burst", cstr, istr};
+        int out_c = 0, out_i = 0;
+        assert(rw_fanctl_parse_burst_args(4, argv_ok, &out_c, &out_i));
+        assert(out_c == req_c && out_i == req_i);
+
+        const char *argv_bad[4] = {"rw-fanctl", "json-burst", "31", "500"};
+        assert(!rw_fanctl_parse_burst_args(4, argv_bad, &out_c, &out_i));
+
+        char snap[384];
+        assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+        memcpy(snap, g_w27_stats, sizeof(snap));
+        assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+        rw_fan_telemetry_t t;
+        assert(rw_fan_parse_stats(snap, &t) && t.valid);
+        assert(rw_fan_health_label(&t) != NULL && rw_fan_health_advice(&t) != NULL);
+    }
+    assert(pthread_mutex_lock(&g_w27_mtx) == 0);
+    g_w27_ops[tid] = 6250u;
+    assert(pthread_mutex_unlock(&g_w27_mtx) == 0);
+    return NULL;
+}
+
+static void test_wave27_tsan_8thread_contention_stress(void) {
+    memset(g_w27_ops, 0, sizeof(g_w27_ops));
+    g_w27_req_auto = 2;
+    g_w27_req_manual = 0;
+    g_w27_req_off_reset = false;
+    g_w27_seq = 0u;
+    (void)snprintf(g_w27_stats, sizeof(g_w27_stats),
+        "ready=1 broken=0 duty=0 want=0 target=0 auto=0 auto_duty=0 running=0 "
+        "dark_pause=0 rpm=0 starts=0 stops=0 batt_dc=415 soc_dc=545 err=0 ramp=0 "
+        "chgr=0 stall=0 kicks=0 recov=0 degraded=0 spin_min=0 thrash=0 lowbatt=0 batt_soc=40");
+
+    static const unsigned ids[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+    pthread_t tids[8];
+    assert(pthread_create(&tids[0], NULL, w27_writer_thread, NULL) == 0);
+    assert(pthread_create(&tids[1], NULL, w27_ui_reader_thread, (void *)&ids[1]) == 0);
+    assert(pthread_create(&tids[2], NULL, w27_ui_reader_thread, (void *)&ids[2]) == 0);
+    assert(pthread_create(&tids[3], NULL, w27_cli_reader_thread, (void *)&ids[3]) == 0);
+    assert(pthread_create(&tids[4], NULL, w27_cli_reader_thread, (void *)&ids[4]) == 0);
+    assert(pthread_create(&tids[5], NULL, w27_mode_switch_thread, (void *)&ids[5]) == 0);
+    assert(pthread_create(&tids[6], NULL, w27_mode_switch_thread, (void *)&ids[6]) == 0);
+    assert(pthread_create(&tids[7], NULL, w27_burst_and_health_thread, (void *)&ids[7]) == 0);
+    for (int i = 0; i < 8; i++) {
+        assert(pthread_join(tids[i], NULL) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        assert(g_w27_ops[i] == 6250u);
+    }
+    assert(g_w27_seq == 6250u);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
+        test_wave26_4thread_concurrent_telemetry_stress();
+        test_wave27_tsan_8thread_contention_stress();
+        printf("CC_FAN_HOST_TSAN_TESTS_OK\n");
+        return 0;
+    }
     test_v54_kernel_policy();
     test_wave6_ema_and_adaptive_curve();
     test_wave6_acoustic_ramp_and_cadence();
@@ -2292,6 +2612,7 @@ int main(void) {
     test_wave22_24h_long_soak_stress();
     test_wave24_efficiency_and_rpm_per_pct();
     test_wave26_4thread_concurrent_telemetry_stress();
+    test_wave27_tsan_8thread_contention_stress();
     test_stats_parsing();
     test_mode_transitions_and_sysctl_order();
     test_formatters();
@@ -2303,8 +2624,94 @@ int main(void) {
 """
 
 
+def _parse_harness_outputs(stdout: str) -> tuple[list[dict[str, object]], list[tuple[str, str]], str, str]:
+    json_samples = [
+        json.loads(line[len("JSON_SAMPLE:"):])
+        for line in stdout.splitlines()
+        if line.startswith("JSON_SAMPLE:")
+    ]
+    assert len(json_samples) == 3, f"Expected 3 JSON samples, got {len(json_samples)}"
+    j_lb, j_null, j_off = json_samples
+    assert j_lb["schema"] == "nx789j.fan.v1" and j_lb["valid"] is True
+    assert j_lb["status"] == "OK" and j_lb["low_batt_cap"] is True and j_lb["batt_soc"] == 14
+    assert j_lb["duty"] == 65 and j_lb["rpm"] == 14200 and j_lb["spin_min"] == 35 and j_lb["rpm_per_pct"] == 218.5
+    assert j_null["schema"] == "nx789j.fan.v1" and j_null["valid"] is False and j_null["status"] == "UNAVAILABLE"
+    assert j_off["valid"] is True and j_off["soc_dc"] is None and j_off["batt_dc"] is None and j_off["batt_soc"] is None and j_off["rpm_per_pct"] is None
+
+    e2e_blocks: list[tuple[str, str]] = []
+    cur_prof: str | None = None
+    cur_lines: list[str] = []
+    for line in stdout.splitlines():
+        if line.startswith("E2E_BEGIN:"):
+            cur_prof = line[len("E2E_BEGIN:"):]
+            cur_lines = []
+        elif line == "E2E_END" and cur_prof is not None:
+            e2e_blocks.append((cur_prof, "\n".join(cur_lines) + "\n"))
+            cur_prof = None
+        elif cur_prof is not None:
+            cur_lines.append(line)
+    assert len(e2e_blocks) == 5, f"Expected 5 C->Python E2E blocks, got {len(e2e_blocks)}"
+
+    series_lines: list[str] = []
+    in_series = False
+    for line in stdout.splitlines():
+        if line == "SERIES_E2E_BEGIN":
+            in_series = True
+        elif line == "SERIES_E2E_END":
+            in_series = False
+        elif in_series:
+            series_lines.append(line)
+    assert len(series_lines) == 12, f"Expected 12 C->Python NDJSON series lines, got {len(series_lines)}"
+    series_ndjson = "\n".join(series_lines) + "\n"
+
+    soak24h_lines: list[str] = []
+    in_soak = False
+    for line in stdout.splitlines():
+        if line == "SOAK24H_E2E_BEGIN":
+            in_soak = True
+        elif line == "SOAK24H_E2E_END":
+            in_soak = False
+        elif in_soak:
+            soak24h_lines.append(line)
+    assert len(soak24h_lines) == 12, f"Expected 12 C->Python 24h long-soak NDJSON lines, got {len(soak24h_lines)}"
+    soak24h_ndjson = "\n".join(soak24h_lines) + "\n"
+    return json_samples, e2e_blocks, series_ndjson, soak24h_ndjson
+
+
+def _run_tsan_binary(tsan_exe: Path, label: str) -> str:
+    env = dict(os.environ)
+    env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+    run_res = subprocess.run([str(tsan_exe), "--tsan-only"], capture_output=True, text=True, env=env)
+    mode = "direct"
+    # On Linux 6.6+/WSL2 with 32-bit ASLR entropy, gcc's libtsan shadow layout can hit
+    # `FATAL: ThreadSanitizer: unexpected memory mapping` before main(); retry with per-process
+    # `setarch -R` ONLY for that exact loader-mapping error (never for data races!).
+    if (
+        run_res.returncode != 0
+        and "unexpected memory mapping" in run_res.stderr
+        and "WARNING: ThreadSanitizer" not in run_res.stderr
+        and shutil.which("setarch")
+    ):
+        run_res = subprocess.run(
+            ["setarch", platform.machine(), "-R", str(tsan_exe), "--tsan-only"],
+            capture_output=True, text=True, env=env,
+        )
+        mode = "setarch-R"
+    if (
+        run_res.returncode != 0
+        or "CC_FAN_HOST_TSAN_TESTS_OK" not in run_res.stdout
+        or "WARNING: ThreadSanitizer" in run_res.stderr
+        or "SUMMARY: ThreadSanitizer" in run_res.stderr
+    ):
+        raise AssertionError(
+            f"Host TSan ({label}/{mode}) failed (rc={run_res.returncode}):\n"
+            f"STDOUT:\n{run_res.stdout}\nSTDERR:\n{run_res.stderr}"
+        )
+    return mode
+
+
 def run_host_c_tests() -> tuple[list[tuple[str, str]], str, str]:
-    cc = find_host_cc()
+    compilers = find_host_compilers()
     fan_src = FAN_C.read_text(encoding="utf-8")
     kernel_helpers = extract_between(
         fan_src,
@@ -2313,78 +2720,72 @@ def run_host_c_tests() -> tuple[list[tuple[str, str]], str, str]:
     )
     harness_src = HOST_C_HARNESS_TEMPLATE.replace("__KERNEL_HELPERS__", kernel_helpers)
 
+    primary_out: tuple[list[dict[str, object]], list[tuple[str, str]], str, str] | None = None
+    asan_passed: list[str] = []
+    tsan_passed: list[str] = []
+
     with tempfile.TemporaryDirectory(prefix="cc_fan_host_test_") as td:
         td_path = Path(td)
         harness = td_path / "harness.c"
-        exe = td_path / "harness"
         harness.write_text(harness_src, encoding="utf-8", newline="\n")
-        cmd = [
-            cc,
-            "-std=c11",
-            "-O1", "-g",
-            "-Wall", "-Wextra", "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer",
-            "-pthread",
-            "-I", str(CC_DIR),
-            str(harness),
-            "-o", str(exe),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise AssertionError(f"Host C harness build failed:\n{res.stdout}\n{res.stderr}")
-        run_res = subprocess.run([str(exe)], capture_output=True, text=True)
-        if run_res.returncode != 0 or "CC_FAN_HOST_C_TESTS_OK" not in run_res.stdout:
-            raise AssertionError(f"Host C harness failed:\n{run_res.stdout}\n{run_res.stderr}")
-        json_samples = [
-            json.loads(line[len("JSON_SAMPLE:"):])
-            for line in run_res.stdout.splitlines()
-            if line.startswith("JSON_SAMPLE:")
-        ]
-        assert len(json_samples) == 3, f"Expected 3 JSON samples, got {len(json_samples)}"
-        j_lb, j_null, j_off = json_samples
-        assert j_lb["schema"] == "nx789j.fan.v1" and j_lb["valid"] is True
-        assert j_lb["status"] == "OK" and j_lb["low_batt_cap"] is True and j_lb["batt_soc"] == 14
-        assert j_lb["duty"] == 65 and j_lb["rpm"] == 14200 and j_lb["spin_min"] == 35 and j_lb["rpm_per_pct"] == 218.5
-        assert j_null["schema"] == "nx789j.fan.v1" and j_null["valid"] is False and j_null["status"] == "UNAVAILABLE"
-        assert j_off["valid"] is True and j_off["soc_dc"] is None and j_off["batt_dc"] is None and j_off["batt_soc"] is None and j_off["rpm_per_pct"] is None
-        e2e_blocks: list[tuple[str, str]] = []
-        cur_prof: str | None = None
-        cur_lines: list[str] = []
-        for line in run_res.stdout.splitlines():
-            if line.startswith("E2E_BEGIN:"):
-                cur_prof = line[len("E2E_BEGIN:"):]
-                cur_lines = []
-            elif line == "E2E_END" and cur_prof is not None:
-                e2e_blocks.append((cur_prof, "\n".join(cur_lines) + "\n"))
-                cur_prof = None
-            elif cur_prof is not None:
-                cur_lines.append(line)
-        assert len(e2e_blocks) == 5, f"Expected 5 C->Python E2E blocks, got {len(e2e_blocks)}"
-        series_lines: list[str] = []
-        in_series = False
-        for line in run_res.stdout.splitlines():
-            if line == "SERIES_E2E_BEGIN":
-                in_series = True
-            elif line == "SERIES_E2E_END":
-                in_series = False
-            elif in_series:
-                series_lines.append(line)
-        assert len(series_lines) == 12, f"Expected 12 C->Python NDJSON series lines, got {len(series_lines)}"
-        series_ndjson = "\n".join(series_lines) + "\n"
-        soak24h_lines: list[str] = []
-        in_soak = False
-        for line in run_res.stdout.splitlines():
-            if line == "SOAK24H_E2E_BEGIN":
-                in_soak = True
-            elif line == "SOAK24H_E2E_END":
-                in_soak = False
-            elif in_soak:
-                soak24h_lines.append(line)
-        assert len(soak24h_lines) == 12, f"Expected 12 C->Python 24h long-soak NDJSON lines, got {len(soak24h_lines)}"
-        soak24h_ndjson = "\n".join(soak24h_lines) + "\n"
-    print("[PASS] Host strict ASan+UBSan C tests (Wave-6..26 + 410k+ fuzz/24h soak/4-thread 50k race + RFC 8259 JSON + gate)")
+
+        for idx, (label, cc) in enumerate(compilers):
+            # 1. Strict ASan + non-recoverable UBSan full suite
+            exe_asan = td_path / f"harness_asan_{idx}"
+            cmd_asan = [
+                cc,
+                "-std=c11",
+                "-O1", "-g",
+                "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                "-pthread",
+                "-I", str(CC_DIR),
+                str(harness),
+                "-o", str(exe_asan),
+            ]
+            res = subprocess.run(cmd_asan, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise AssertionError(f"Host C ASan+UBSan build failed ({label}):\n{res.stdout}\n{res.stderr}")
+            run_res = subprocess.run([str(exe_asan)], capture_output=True, text=True)
+            if run_res.returncode != 0 or "CC_FAN_HOST_C_TESTS_OK" not in run_res.stdout:
+                raise AssertionError(f"Host C ASan+UBSan run failed ({label}):\n{run_res.stdout}\n{run_res.stderr}")
+            parsed = _parse_harness_outputs(run_res.stdout)
+            if primary_out is None:
+                primary_out = parsed
+            else:
+                # Dual-compiler determinism: byte-exact parity across JSON/E2E/series/24h-soak streams!
+                assert parsed == primary_out, f"Dual-compiler output drift between {compilers[0][0]} and {label}!"
+            asan_passed.append(label)
+
+            # 2. Strict ThreadSanitizer (-fsanitize=thread) 4-thread + 8-thread (100,000 concurrent ops) race audit
+            exe_tsan = td_path / f"harness_tsan_{idx}"
+            cmd_tsan = [
+                cc,
+                "-std=c11",
+                "-O1", "-g",
+                "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=thread",
+                "-fno-omit-frame-pointer",
+                "-pthread",
+                "-I", str(CC_DIR),
+                str(harness),
+                "-o", str(exe_tsan),
+            ]
+            res_t = subprocess.run(cmd_tsan, capture_output=True, text=True)
+            if res_t.returncode != 0:
+                raise AssertionError(f"Host C TSan build failed ({label}):\n{res_t.stdout}\n{res_t.stderr}")
+            tmode = _run_tsan_binary(exe_tsan, label)
+            tsan_passed.append(f"{label}({tmode})")
+
+    assert primary_out is not None
+    _, e2e_blocks, series_ndjson, soak24h_ndjson = primary_out
+    print(
+        f"[PASS] Dual-compiler strict ASan+UBSan ({', '.join(asan_passed)}) + "
+        f"ThreadSanitizer 100k-op 4T+8T zero-race ({', '.join(tsan_passed)}) "
+        f"(Wave-6..27 + 460k+ fuzz/24h soak/concurrent stress + RFC 8259 JSON + gate)"
+    )
     return e2e_blocks, series_ndjson, soak24h_ndjson
 
 
@@ -3578,10 +3979,13 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
         assert r_ball.returncode == 0, f"--offline-fixture bundle-all failed:\n{r_ball.stdout}\n{r_ball.stderr}"
         vball = json.loads(r_ball.stdout)
         assert vball["schema"] == "nx789j.fan.bundle_verify.v1" and vball["verdict"] == "PASS" and vball["readonly"] is True
-        assert vball["checks_passed"] == 48 and vball["checks_failed"] == 0
+        assert vball["checks_passed"] == 50 and vball["checks_failed"] == 0
         assert len(vball["bundles"]) == 6 and all(b["verdict"] == "PASS" for b in vball["bundles"].values())
         assert vball["bundles"]["trend_bundle"]["verdict"] == "PASS"
-        assert len(vball["negative_guards"]) == 6 and all(g == "CAUGHT" for g in vball["negative_guards"].values())
+        assert vball["bundles"]["trend_bundle"]["artifact_count"] == 4
+        assert len(vball["negative_guards"]) == 8 and all(g == "CAUGHT" for g in vball["negative_guards"].values())
+        assert vball["negative_guards"]["tamper_bundle_trend_csv_1byte"] == "CAUGHT"
+        assert vball["negative_guards"]["tamper_bundle_trend_csv_row_drift_resigned"] == "CAUGHT"
         bah_b = ball_html.read_bytes()
         bam_b = ball_md.read_bytes()
         assert b"\r" not in bah_b and b"\r" not in bam_b
@@ -3826,7 +4230,24 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
             [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tdir_bundle), "--require-pass"],
             capture_output=True, text=True,
         )
-        assert r_tdir_aud.returncode == 0 and json.loads(r_tdir_aud.stdout)["checks_passed"] == 7
+        vtdir_aud = json.loads(r_tdir_aud.stdout)
+        assert r_tdir_aud.returncode == 0 and vtdir_aud["checks_passed"] == 7 and vtdir_aud["artifact_count"] == 4
+        # Wave-27: embedded signed trend.csv inside --trend-dir bundle matches --csv-out byte-for-byte + pure LF!
+        emb_csv_raw = (tdir_bundle / "trend.csv").read_bytes()
+        assert b"\r" not in emb_csv_raw and emb_csv_raw == csv_raw
+        emb_sums = (tdir_bundle / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+        assert len(emb_sums) == 5 and any(ln.endswith("  trend.csv") for ln in emb_sums)
+        emb_man = json.loads((tdir_bundle / "bundle_manifest.json").read_text(encoding="utf-8"))
+        assert emb_man["artifact_count"] == 4 and any(a["path"] == "trend.csv" for a in emb_man["artifacts"])
+        # Tampering embedded trend.csv (delete or 1-byte edit) MUST fail --verify-bundle with RC=2
+        tdir_bad = tdp / "bundle_trend_dir_bad_csv"
+        shutil.copytree(tdir_bundle, tdir_bad)
+        (tdir_bad / "trend.csv").unlink()
+        r_tbad = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--verify-bundle", str(tdir_bad), "--require-pass"],
+            capture_output=True, text=True,
+        )
+        assert r_tbad.returncode == 2 and json.loads(r_tbad.stdout)["verdict"] == "FAIL"
 
         # --offline-fixture trend-all --csv-out produces exact pure-LF CSV ledger
         tall_csv = tdp / "trend_all.csv"
@@ -3961,6 +4382,8 @@ def run_verify_live_tests(e2e_blocks: list[tuple[str, str]], series_ndjson: str,
     assert '"--efficiency-file"' in v_src and "trend_v58_3wave_live_silicon" in v_src
     assert '"--trend-dir"' in v_src and '"--csv-out"' in v_src and "_natural_wave_sort_key(" in v_src
     assert "load_trend_dir_entries(" in v_src and "render_trend_csv(" in v_src
+    assert "BUNDLE_TREND_CONTENT_FILES" in v_src and "_bundle_file_sets(" in v_src
+    assert "tamper_bundle_trend_csv_row_drift_resigned" in v_src
     assert '"scripts" / "host" / "hot.py"' in v_src
     assert "hw.nx789j_fan_duty=" not in v_src and "hw.nx789j_fan_auto=" not in v_src
     print("[PASS] verify_cc_fan_live.py offline suite (10 profiles incl. v58-w6/w7/w8 live + 3-source json/diag/efficiency parity + graceful legacy skip + C<->Py parser zero-drift + --com7-sysctl-only + --check-install RO stat + --com7-retries + signed --export/--verify-bundle + bundle-all + --trend/trend-all + 24h long-soak E2E + 4 series.v1 + 2 serial.v1 + diff-all + SVG/XSS)")

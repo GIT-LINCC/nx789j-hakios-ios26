@@ -107,8 +107,17 @@ NON_TRANSIENT_COM7_PATTERNS = (
 BUNDLE_CONTENT_FILES = ("report.html", "report.md", "verdict.json")
 BUNDLE_SIGNED_FILES = ("bundle_manifest.json", "report.html", "report.md", "verdict.json")
 BUNDLE_ALL_FILES = frozenset({"SHA256SUMS.txt", "bundle_manifest.json", "report.html", "report.md", "verdict.json"})
+BUNDLE_TREND_CONTENT_FILES = ("report.html", "report.md", "trend.csv", "verdict.json")
+BUNDLE_TREND_SIGNED_FILES = ("bundle_manifest.json", "report.html", "report.md", "trend.csv", "verdict.json")
+BUNDLE_TREND_ALL_FILES = frozenset({"SHA256SUMS.txt", "bundle_manifest.json", "report.html", "report.md", "trend.csv", "verdict.json"})
 VALID_BUNDLE_VERDICT_SCHEMAS = frozenset({VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA})
 SHA256_LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._-]+)$")
+
+
+def _bundle_file_sets(verdict_schema: str | None) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
+    if verdict_schema == TREND_SCHEMA:
+        return BUNDLE_TREND_CONTENT_FILES, BUNDLE_TREND_SIGNED_FILES, BUNDLE_TREND_ALL_FILES
+    return BUNDLE_CONTENT_FILES, BUNDLE_SIGNED_FILES, BUNDLE_ALL_FILES
 
 VALID_STATUSES = {"OK", "DEGRADED", "STALLED", "FAULT", "UNAVAILABLE"}
 VALID_MODES = {"off", "quiet", "auto", "low", "mid", "max", "manual"}
@@ -3897,13 +3906,17 @@ def export_verification_bundle(
     verdict: dict[str, Any],
     report_samples: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Export self-contained pure-LF signed archive bundle (`verdict.json`, `report.html`, `report.md`, `bundle_manifest.json`, `SHA256SUMS.txt`)."""
+    """Export self-contained pure-LF signed archive bundle (`verdict.json`, `report.html`, `report.md`, optional `trend.csv` for trend verdicts, `bundle_manifest.json`, `SHA256SUMS.txt`)."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
+    verdict_schema = str(verdict.get("schema", VERIFY_SCHEMA))
+    _, exp_signed, _ = _bundle_file_sets(verdict_schema)
     content_map = {
         "verdict.json": json.dumps(verdict, ensure_ascii=False, indent=2) + "\n",
         "report.html": render_report_html(verdict, report_samples),
         "report.md": render_report_markdown(verdict, report_samples),
     }
+    if verdict_schema == TREND_SCHEMA:
+        content_map["trend.csv"] = render_trend_csv(verdict)
     artifacts: list[dict[str, Any]] = []
     for name in sorted(content_map):
         fp = bundle_dir / name
@@ -3915,20 +3928,21 @@ def export_verification_bundle(
     manifest = {
         "schema": BUNDLE_MANIFEST_SCHEMA,
         "readonly": True,
-        "verdict_schema": str(verdict.get("schema", VERIFY_SCHEMA)),
+        "verdict_schema": verdict_schema,
         "verdict": str(verdict.get("verdict", "FAIL")),
         "overall_pass": verdict.get("verdict") == "PASS",
         "safety_invariants_ok": safety_ok,
         "mode": str(verdict.get("mode") or verdict.get("profile") or "single"),
         "checks_passed": int(verdict.get("checks_passed", 0) or 0),
         "checks_failed": int(verdict.get("checks_failed", 0) or 0),
+        "artifact_count": len(artifacts),
         "artifacts": artifacts,
     }
     man_path = bundle_dir / "bundle_manifest.json"
     man_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
     sum_lines = []
-    for name in sorted(BUNDLE_SIGNED_FILES):
+    for name in sorted(exp_signed):
         raw = (bundle_dir / name).read_bytes()
         sum_lines.append(f"{_sha256_bytes(raw)}  {name}")
     (bundle_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8", newline="\n")
@@ -3944,18 +3958,13 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
 
     dir_ok = bundle_dir.is_dir() and not bundle_dir.is_symlink()
 
-    # 1. Manifest & required files structure
+    # 1. Manifest & required files structure (6-file set incl. trend.csv for TREND_SCHEMA; 5-file set otherwise)
     man: dict[str, Any] = {}
     man_ok = False
+    exp_content, exp_signed, exp_all = _bundle_file_sets(None)
     missing_files: list[str] = []
     symlink_files: list[str] = []
     if dir_ok:
-        for fname in sorted(BUNDLE_ALL_FILES):
-            fp = bundle_dir / fname
-            if fp.is_symlink():
-                symlink_files.append(fname)
-            elif not fp.is_file():
-                missing_files.append(fname)
         mp = bundle_dir / "bundle_manifest.json"
         if mp.is_file() and not mp.is_symlink():
             try:
@@ -3966,16 +3975,25 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
                     and loaded.get("readonly") is True
                     and isinstance(loaded.get("artifacts"), list)
                 ):
+                    v_sch = str(loaded.get("verdict_schema", ""))
+                    exp_content, exp_signed, exp_all = _bundle_file_sets(v_sch)
                     art_paths = [str(a.get("path", "")) for a in loaded["artifacts"] if isinstance(a, dict)]
-                    if sorted(art_paths) == list(BUNDLE_CONTENT_FILES):
+                    cnt_ok = ("artifact_count" not in loaded) or (int(loaded.get("artifact_count", -1)) == len(exp_content))
+                    if sorted(art_paths) == list(exp_content) and cnt_ok:
                         man = loaded
                         man_ok = True
             except Exception:
                 man_ok = False
+        for fname in sorted(exp_all):
+            fp = bundle_dir / fname
+            if fp.is_symlink():
+                symlink_files.append(fname)
+            elif not fp.is_file():
+                missing_files.append(fname)
     add_chk(
         "bundle_manifest_valid",
         dir_ok and man_ok and not missing_files and not symlink_files,
-        f"dir_ok={dir_ok} manifest_ok={man_ok} missing={missing_files} symlinks={symlink_files}",
+        f"dir_ok={dir_ok} manifest_ok={man_ok} expected_files={len(exp_all)} missing={missing_files} symlinks={symlink_files}",
     )
 
     # 2. Cryptographic SHA256SUMS.txt + manifest artifacts byte/hash verification
@@ -4003,7 +4021,7 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
                 continue
             if _sha256_bytes(fp.read_bytes()) != exp_hex:
                 sum_errs.append(f"sha256_mismatch:{fname}")
-        if sorted(listed_signed) != list(BUNDLE_SIGNED_FILES):
+        if sorted(listed_signed) != list(exp_signed):
             sum_errs.append(f"signed_set_mismatch:{sorted(listed_signed)}")
     else:
         sum_errs.append("missing_sha256sums")
@@ -4023,7 +4041,7 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
     add_chk(
         "bundle_sha256sums_verified",
         len(sum_errs) == 0,
-        "all 4 signed files & 3 manifest artifacts match SHA-256" if not sum_errs else f"errors={sum_errs[:5]}",
+        f"all {len(exp_signed)} signed files & {len(exp_content)} manifest artifacts match SHA-256" if not sum_errs else f"errors={sum_errs[:5]}",
     )
 
     # 3. Zero untracked rogue files or subdirectories inside bundle_dir
@@ -4031,12 +4049,12 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
     if dir_ok:
         for entry in sorted(bundle_dir.rglob("*")):
             rel = entry.relative_to(bundle_dir).as_posix()
-            if entry.is_dir() or entry.is_symlink() or rel not in BUNDLE_ALL_FILES:
+            if entry.is_dir() or entry.is_symlink() or rel not in exp_all:
                 untracked.append(rel)
     add_chk(
         "bundle_zero_untracked_files",
         dir_ok and len(untracked) == 0,
-        "exact 5-file bundle set (0 untracked/subdirs)" if (dir_ok and not untracked) else f"untracked={untracked[:5]}",
+        f"exact {len(exp_all)}-file bundle set (0 untracked/subdirs)" if (dir_ok and not untracked) else f"untracked={untracked[:5]}",
     )
 
     # 4. Pure LF (zero CR bytes across every file in bundle_dir)
@@ -4050,7 +4068,7 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
                     cr_files.append(entry.relative_to(bundle_dir).as_posix())
     add_chk(
         "bundle_pure_lf",
-        dir_ok and checked_lf >= len(BUNDLE_ALL_FILES) and len(cr_files) == 0,
+        dir_ok and checked_lf >= len(exp_all) and len(cr_files) == 0,
         f"checked={checked_lf} cr_files={cr_files[:5]}",
     )
 
@@ -4076,7 +4094,7 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
         "report.html verified offline/zero-CDN/zero-script" if not html_issues else f"issues={html_issues}",
     )
 
-    # 6. Verdict JSON contract & manifest consistency
+    # 6. Verdict JSON contract, manifest consistency & trend.csv cross-parity
     vobj: dict[str, Any] = {}
     v_issues: list[str] = []
     vp = bundle_dir / "verdict.json"
@@ -4110,6 +4128,27 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
                 v_issues.append("manifest_checks_failed_drift")
             if (vobj.get("verdict") == "PASS") != bool(man.get("overall_pass")):
                 v_issues.append("manifest_overall_pass_drift")
+        if vobj.get("schema") == TREND_SCHEMA:
+            cp = bundle_dir / "trend.csv"
+            if not cp.is_file() or cp.is_symlink():
+                v_issues.append("missing_trend_csv")
+            else:
+                try:
+                    csv_rows = list(csv.reader(io.StringIO(cp.read_text(encoding="utf-8"))))
+                    v_rows = [r for r in (vobj.get("rows") or []) if isinstance(r, dict)]
+                    if not csv_rows or tuple(csv_rows[0]) != TREND_CSV_COLUMNS:
+                        v_issues.append("trend_csv_header_mismatch")
+                    elif len(csv_rows) - 1 != len(v_rows):
+                        v_issues.append(f"trend_csv_row_count_drift:{len(csv_rows) - 1}!={len(v_rows)}")
+                    else:
+                        for i_r, vr in enumerate(v_rows):
+                            got_w = csv_rows[i_r + 1][0] if csv_rows[i_r + 1] else ""
+                            exp_w = "" if vr.get("wave") is None else str(vr.get("wave"))
+                            if got_w != exp_w:
+                                v_issues.append(f"trend_csv_wave_drift:{i_r}:{got_w}!={exp_w}")
+                                break
+                except Exception as exc:
+                    v_issues.append(f"trend_csv_parse_err:{exc}")
     add_chk(
         "bundle_verdict_contract_valid",
         bool(vobj) and man_ok and len(v_issues) == 0,
@@ -4137,6 +4176,7 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
         "require_pass": bool(require_pass),
         "manifest_verdict": man.get("verdict") if man_ok else None,
         "manifest_schema": man.get("verdict_schema") if man_ok else None,
+        "artifact_count": len(man.get("artifacts") or []) if man_ok else 0,
         "checks_passed": passed,
         "checks_failed": failed,
         "checks": checks,
@@ -4146,20 +4186,22 @@ def verify_verification_bundle(bundle_dir: Path, require_pass: bool = False) -> 
 def _resign_bundle_for_self_test(bundle_dir: Path) -> None:
     man_p = bundle_dir / "bundle_manifest.json"
     man = json.loads(man_p.read_text(encoding="utf-8"))
+    _, exp_signed, _ = _bundle_file_sets(str(man.get("verdict_schema", "")))
     for art in man["artifacts"]:
         raw_b = (bundle_dir / art["path"]).read_bytes()
         art["bytes"] = len(raw_b)
         art["sha256"] = _sha256_bytes(raw_b)
+    man["artifact_count"] = len(man["artifacts"])
     man_p.write_text(json.dumps(man, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     sum_lines = [
         f"{_sha256_bytes((bundle_dir / fname).read_bytes())}  {fname}"
-        for fname in sorted(BUNDLE_SIGNED_FILES)
+        for fname in sorted(exp_signed)
     ]
     (bundle_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8", newline="\n")
 
 
 def run_offline_bundle_suite() -> dict[str, Any]:
-    """Self-contained offline signed-bundle export + 7-check audit + 6 tamper-guard CI suite (Wave 22)."""
+    """Self-contained offline signed-bundle export + 7-check audit + 8 tamper-guard CI suite (Wave 22-27)."""
     all_ok = True
     total_passed = 0
     total_failed = 0
@@ -4185,12 +4227,15 @@ def run_offline_bundle_suite() -> dict[str, Any]:
             ("fail_verdict_integrity_bundle", fail_verdict, [bad_boot_obj], False),
         )
         base_dir: Path | None = None
+        trend_dir: Path | None = None
         fail_dir: Path | None = None
         for bname, vobj, smps, req_pass in positive_specs:
             bdir = tdp / bname
             export_verification_bundle(bdir, vobj, smps)
             if bname == "verify_all_bundle":
                 base_dir = bdir
+            elif bname == "trend_bundle":
+                trend_dir = bdir
             elif bname == "fail_verdict_integrity_bundle":
                 fail_dir = bdir
             aud = verify_verification_bundle(bdir, require_pass=req_pass)
@@ -4198,6 +4243,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
                 "verdict": aud["verdict"],
                 "manifest_schema": aud.get("manifest_schema"),
                 "manifest_verdict": aud.get("manifest_verdict"),
+                "artifact_count": aud.get("artifact_count", 0),
                 "require_pass": req_pass,
                 "checks_passed": aud["checks_passed"],
                 "checks_failed": aud["checks_failed"],
@@ -4207,7 +4253,7 @@ def run_offline_bundle_suite() -> dict[str, Any]:
             if aud["verdict"] != "PASS":
                 all_ok = False
 
-        assert base_dir is not None and fail_dir is not None
+        assert base_dir is not None and trend_dir is not None and fail_dir is not None
 
         def _check_tamper(name: str, target_dir: Path, expect_failed_chk: str, require_pass: bool = False, expect_sha_ok: bool | None = None) -> None:
             nonlocal all_ok, total_passed, total_failed
@@ -4257,6 +4303,21 @@ def run_offline_bundle_suite() -> dict[str, Any]:
         # 6. Nonexistent bundle directory -> caught cleanly by bundle_manifest_valid
         _check_tamper("tamper_bundle_missing_dir", tdp / "does_not_exist", "bundle_manifest_valid")
 
+        # 7. Wave-27: 1-byte tamper in embedded signed trend.csv -> caught by bundle_sha256sums_verified
+        t7 = tdp / "tamper_trend_csv_1byte"
+        shutil.copytree(trend_dir, t7)
+        (t7 / "trend.csv").write_bytes((t7 / "trend.csv").read_bytes() + b" ")
+        _check_tamper("tamper_bundle_trend_csv_1byte", t7, "bundle_sha256sums_verified", expect_sha_ok=False)
+
+        # 8. Wave-27: Re-signed trend.csv row truncation -> caught independently by bundle_verdict_contract_valid
+        t8 = tdp / "tamper_trend_csv_row_drift"
+        shutil.copytree(trend_dir, t8)
+        cp8 = t8 / "trend.csv"
+        c_lines = cp8.read_text(encoding="utf-8").splitlines()
+        cp8.write_text("\n".join(c_lines[:-1]) + "\n", encoding="utf-8", newline="\n")
+        _resign_bundle_for_self_test(t8)
+        _check_tamper("tamper_bundle_trend_csv_row_drift_resigned", t8, "bundle_verdict_contract_valid", expect_sha_ok=True)
+
     return {
         "schema": BUNDLE_VERIFY_SCHEMA,
         "verdict": "PASS" if all_ok else "FAIL",
@@ -4293,7 +4354,7 @@ def _write_optional_outputs(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-26).")
+    ap = argparse.ArgumentParser(description="Zero-write NX789J cooling fan acceptance verifier (Wave 6-27).")
     src = ap.add_mutually_exclusive_group(required=False)
     src.add_argument(
         "--offline-fixture",
@@ -4395,7 +4456,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--export-bundle",
         metavar="DIR",
-        help="Export self-contained signed archive bundle (verdict.json + report.html + report.md + bundle_manifest.json + SHA256SUMS.txt).",
+        help="Export self-contained signed archive bundle (verdict.json + report.html + report.md [+ trend.csv for trend verdicts] + bundle_manifest.json + SHA256SUMS.txt).",
     )
     ap.add_argument(
         "--require-pass",
