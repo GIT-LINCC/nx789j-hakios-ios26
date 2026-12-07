@@ -68,6 +68,7 @@ VALID_SERIES_PROFILES = (
     "dark-wake-cycle",
     "long-soak-dark",
     "ssr-recovery-transition",
+    "long-soak-guard-evolution",
 )
 
 VALID_SERIAL_PROFILES = (
@@ -254,8 +255,9 @@ RE_SER_TFTP_FLUSH = re.compile(
     r"mpss-m1:\s+tftp guard flushed stuck pending sessions\s+\(stalled=(?P<stalled>\d+)\)"
 )
 RE_SER_RMTFS_ERR = re.compile(
-    r"mpss-m1:\s+(?:rmtfs (?:OPEN rejected|ALLOC_BUFF refused|iovec OOB|EFS write OOB)"
-    r"|QRTR DEL_CLIENT \d+:\d+ -> reclaimed \d+ rmtfs handle\(s\)).*$"
+    r"(?:mpss-m1:\s+(?:rmtfs (?:OPEN rejected|ALLOC_BUFF refused|iovec OOB|EFS write OOB)"
+    r"|QRTR DEL_CLIENT \d+:\d+ -> reclaimed \d+ rmtfs handle\(s\))"
+    r"|rmts_read_iovec failed).*$"
 )
 RE_SER_EFS_FSG_RO = re.compile(
     r"mpss-m1:\s+EFS golden fsg locked read-only post-boot \(ZERO LUN5 writes\)"
@@ -906,6 +908,20 @@ def _find_hot_py(explicit: str | None) -> Path:
     raise FileNotFoundError("hot.py not found; pass --hot-py PATH or use --stdin")
 
 
+RE_VALID_COM7_PORT = re.compile(
+    r"^(?:COM\d{1,3}|/dev/(?:tty|cu)\.[A-Za-z0-9._-]+|/dev/tty(?:USB|ACM|S)\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _validate_com7_port(port: str) -> str:
+    """Strictly validate serial port identifier (blocks shell/flag injection)."""
+    p = port.strip()
+    if not p or not RE_VALID_COM7_PORT.match(p):
+        raise ValueError(f"Refusing invalid serial port identifier: {port!r}")
+    return p
+
+
 def _validate_readonly_sysctl_name(sysctl_name: str) -> str:
     """Strictly enforce readonly sysctl allowlist (zero write / injection / stop / smoke risk)."""
     name = sysctl_name.strip()
@@ -914,21 +930,64 @@ def _validate_readonly_sysctl_name(sysctl_name: str) -> str:
     return name
 
 
+def _is_transient_com7_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(
+        k in low
+        for k in (
+            "timeout",
+            "timed out",
+            "access is denied",
+            "permissionerror",
+            "serialexception",
+            "busy",
+            "hotr",
+            "crc",
+            "empty response",
+            "resource temporarily unavailable",
+        )
+    )
+
+
 def _run_readonly_com7_sysctl(
     hot_py: Path,
     port: str,
     sysctl_name: str,
     timeout_s: int,
     runner=subprocess.run,
+    retries: int = 1,
+    sleeper=time.sleep,
 ) -> str:
-    """Invoke `hot.py --port PORT sysctl NAME` with strictly NO value argument (100% read-only)."""
+    """Invoke `hot.py --port PORT sysctl NAME` with strictly NO value argument (100% read-only, UTF-8 safe)."""
+    safe_port = _validate_com7_port(port)
     safe_name = _validate_readonly_sysctl_name(sysctl_name)
-    argv = [sys.executable, str(hot_py), "--port", port, "sysctl", safe_name]
-    proc = runner(argv, capture_output=True, text=True, timeout=timeout_s)
-    out = proc.stdout.rstrip("\r\n")
-    if proc.returncode != 0 and not out.strip(" \t\x00"):
-        raise RuntimeError(f"COM7 readonly sysctl {safe_name} failed (rc={proc.returncode}): {proc.stderr.strip()}")
-    return out
+    max_attempts = max(1, min(4, int(retries) + 1))
+    argv = [sys.executable, str(hot_py), "--port", safe_port, "sysctl", safe_name]
+    last_err = ""
+    for attempt in range(max_attempts):
+        try:
+            proc = runner(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+            )
+            out = (proc.stdout or "").rstrip("\r\n")
+            if proc.returncode == 0 or out.strip(" \t\x00"):
+                return out
+            err_s = (proc.stderr or "").strip() or "empty response"
+            last_err = f"COM7 readonly sysctl {safe_name} failed (rc={proc.returncode}): {err_s}"
+        except subprocess.TimeoutExpired as exc:
+            last_err = f"COM7 readonly sysctl {safe_name} timed out after {timeout_s}s: {exc}"
+        except OSError as exc:
+            last_err = f"COM7 readonly sysctl {safe_name} OS error: {exc}"
+        if attempt + 1 < max_attempts and _is_transient_com7_error(last_err):
+            sleeper(0.25)
+            continue
+        break
+    raise RuntimeError(last_err)
 
 
 def run_com7_live(
@@ -937,12 +996,15 @@ def run_com7_live(
     expect_profile: str,
     timeout_s: int,
     runner=subprocess.run,
+    retries: int = 1,
+    sleeper=time.sleep,
 ) -> dict[str, Any]:
     """Read-only live capture over COM7 via hot.py `sysctl` (zero writes ever)."""
+    safe_port = _validate_com7_port(port)
     hot_py = _find_hot_py(hot_py_arg)
-    m1_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_m1", timeout_s, runner=runner)
-    m2_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_m2", timeout_s, runner=runner)
-    efs_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner)
+    m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
+    m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
+    efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
     efs_rc = parse_verify_efs(efs_out)
     return verify_mpss_snapshot(m1_out, m2_out, efs_rc, expect_profile=expect_profile)
 
@@ -957,8 +1019,10 @@ def run_com7_series(
     max_ssr_delta: int = 1,
     runner=subprocess.run,
     sleeper=time.sleep,
+    retries: int = 1,
 ) -> dict[str, Any]:
     """Read-only multi-sample soak capture over COM7 via whitelisted hot.py `sysctl`."""
+    safe_port = _validate_com7_port(port)
     if not (2 <= count <= 120):
         raise ValueError(f"--com7-series count must be in 2..120 (got {count})")
     if not (50 <= interval_ms <= 60000):
@@ -966,9 +1030,9 @@ def run_com7_series(
     hot_py = _find_hot_py(hot_py_arg)
     samples: list[dict[str, Any]] = []
     for idx in range(count):
-        m1_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_m1", timeout_s, runner=runner)
-        m2_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_m2", timeout_s, runner=runner)
-        efs_out = _run_readonly_com7_sysctl(hot_py, port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner)
+        m1_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m1", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
+        m2_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_m2", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
+        efs_out = _run_readonly_com7_sysctl(hot_py, safe_port, "hw.nx789j_mpss_verify_efs", timeout_s, runner=runner, retries=retries, sleeper=sleeper)
         samples.append({
             "m1": m1_out,
             "m2": m2_out,
@@ -1290,6 +1354,27 @@ def verify_mpss_series(
         add("profile_ssr_recovery_transition",
             ssr_tot_delta == 1 and ce0_delta >= 1 and valid_chks[-1]["ok"] == 1,
             f"delta_tot={ssr_tot_delta} delta_ce0={ce0_delta} final_ok={valid_chks[-1]['ok']}")
+    elif series_profile == "long-soak-guard-evolution" and valid_chks:
+        g_list = [
+            (m2["guard"] if (m2 is not None and m2.get("guard") is not None) else None)
+            for m2 in parsed_m2
+        ]
+        g_valid = [g for g in g_list if g is not None]
+        saw_dark = any(c["dark_backoff"] == 1 and c["ipa_dark_idle"] == 1 for c in valid_chks)
+        saw_wake = any(c["dark_backoff"] == 0 and c["ipa_dark_idle"] == 0 for c in valid_chks)
+        g_ok = (
+            len(g_valid) >= 4
+            and all(g["efs_fsg_ro"] == 1 and g["efs_rb_err"] == 0 for g in g_valid)
+            and g_valid[-1]["efs_rollbacks"] > g_valid[0]["efs_rollbacks"]
+            and g_valid[-1]["gl_starve_recov"] > g_valid[0]["gl_starve_recov"]
+            and g_valid[-1]["gl_stale_evict"] > g_valid[0]["gl_stale_evict"]
+            and valid_chks[-1]["ok"] == 1
+        )
+        add("profile_long_soak_guard_evolution",
+            saw_dark and saw_wake and g_ok and ssr_tot_delta >= 1,
+            f"frames={len(g_valid)} rb={g_valid[0]['efs_rollbacks'] if g_valid else 0}->{g_valid[-1]['efs_rollbacks'] if g_valid else 0} "
+            f"gl_rec={g_valid[0]['gl_starve_recov'] if g_valid else 0}->{g_valid[-1]['gl_starve_recov'] if g_valid else 0} "
+            f"gl_ev={g_valid[0]['gl_stale_evict'] if g_valid else 0}->{g_valid[-1]['gl_stale_evict'] if g_valid else 0}")
 
     passed = sum(1 for c in checks if c["ok"])
     failed = len(checks) - passed
@@ -1392,6 +1477,18 @@ def _make_series_fixture(profile: str) -> list[dict[str, Any]]:
             _make_custom_frame(up_s=520, ts_ms=320000, dark=0, ipm=0, ssr_c=1, ssr_r=1, ssr_tot=1, ssr_hr=0, dr=1, ce0=1, efs_rb=1, gl_starve=1, crash="recovered_fatal"),
             _make_custom_frame(up_s=900, ts_ms=700000, dark=1, ipm=1, ssr_c=1, ssr_r=0, ssr_tot=1, ssr_hr=1, dr=1, ce0=1, efs_rb=1, efs_fsg_rej=1, gl_starve=1, crash="recovered_fatal"),
         ]
+    if profile == "long-soak-guard-evolution":
+        # 24h long-soak multi-SSR + dark/wake burst evolution verifying sticky fsg_ro=1 & monotonic guard counters
+        return [
+            _make_custom_frame(up_s=120, ts_ms=0, dark=0, ipm=0, efs_fsg_ro=1, efs_rb=0, efs_fsg_rej=0, gl_starve=0, gl_evict=0),
+            _make_custom_frame(up_s=3600, ts_ms=3480000, dark=1, ipm=1, glr=1, rmt_reaps=1, efs_fsg_ro=1, efs_rb=0, efs_fsg_rej=0, gl_starve=0, gl_evict=1),
+            _make_custom_frame(up_s=7200, ts_ms=7080000, dark=0, ipm=0, glr=1, rmt_reaps=1, efs_fsg_ro=1, efs_rb=0, efs_fsg_rej=1, gl_starve=1, gl_evict=1),
+            _make_custom_frame(up_s=14400, ts_ms=14280000, dark=1, ipm=1, ssr_c=1, ssr_r=1, ssr_tot=1, ssr_hr=0, dr=1, ce0=1, glr=2, rmt_reaps=2, efs_fsg_ro=1, efs_rb=1, efs_fsg_rej=1, gl_starve=1, gl_evict=1, crash="recovered_ssr_1"),
+            _make_custom_frame(up_s=28800, ts_ms=28680000, dark=0, ipm=0, ssr_c=1, ssr_r=0, ssr_tot=1, ssr_hr=1, dr=1, ce0=1, glr=2, rmt_reaps=2, tftp_rst=1, efs_fsg_ro=1, efs_rb=1, efs_fsg_rej=2, gl_starve=2, gl_evict=2, crash="recovered_ssr_1"),
+            _make_custom_frame(up_s=57600, ts_ms=57480000, dark=1, ipm=1, ssr_c=2, ssr_r=1, ssr_tot=2, ssr_hr=1, dr=2, ce0=2, glr=3, rmt_reaps=3, tftp_rst=1, efs_fsg_ro=1, efs_rb=2, efs_fsg_rej=2, gl_starve=2, gl_evict=2, crash="recovered_ssr_2"),
+            _make_custom_frame(up_s=72000, ts_ms=71880000, dark=0, ipm=0, ssr_c=2, ssr_r=0, ssr_tot=2, ssr_hr=2, dr=2, ce0=2, glr=3, rmt_reaps=3, tftp_rst=2, efs_fsg_ro=1, efs_rb=2, efs_fsg_rej=3, gl_starve=3, gl_evict=2, crash="recovered_ssr_2"),
+            _make_custom_frame(up_s=86400, ts_ms=86280000, dark=1, ipm=1, ssr_c=2, ssr_r=0, ssr_tot=2, ssr_hr=2, dr=2, ce0=2, glr=3, rmt_reaps=4, tftp_rst=2, efs_fsg_ro=1, efs_rb=2, efs_fsg_rej=3, gl_starve=3, gl_evict=2, crash="recovered_ssr_2"),
+        ]
     raise ValueError(f"Unknown series fixture profile: {profile}")
 
 
@@ -1401,12 +1498,17 @@ def run_offline_series_suite() -> dict[str, Any]:
     total_passed = 0
     total_failed = 0
 
-    for prof in ("dark-wake-cycle", "long-soak-dark", "ssr-recovery-transition"):
+    for prof, max_sd in (
+        ("dark-wake-cycle", 1),
+        ("long-soak-dark", 1),
+        ("ssr-recovery-transition", 1),
+        ("long-soak-guard-evolution", 2),
+    ):
         frames = _make_series_fixture(prof)
         # Round-trip through delimited text AND NDJSON parsers to validate both wire encodings
         ndjson = "\n".join(json.dumps(f, separators=(",", ":")) for f in frames) + "\n"
         parsed = parse_mpss_series_stream(ndjson)
-        res = verify_mpss_series(parsed, series_profile=prof)
+        res = verify_mpss_series(parsed, series_profile=prof, max_ssr_delta=max_sd)
         series_results[prof] = {
             "verdict": res["verdict"],
             "sample_count": res["sample_count"],
@@ -1529,6 +1631,11 @@ def run_offline_series_suite() -> dict[str, Any]:
         (
             "tamper_series_guard_counter_regression",
             [_make_custom_frame(up_s=100, gl_starve=2, gl_evict=2), _make_custom_frame(up_s=200, gl_starve=1, gl_evict=1)],
+            "any",
+        ),
+        (
+            "tamper_series_efs_rb_err_midrun",
+            [_make_custom_frame(up_s=100, efs_rb=1, efs_rb_err=0), _make_custom_frame(up_s=200, efs_rb=1, efs_rb_err=1)],
             "any",
         ),
     ]
@@ -3638,6 +3745,16 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             0,
             "healthy-resident",
         ),
+        (
+            "tamper_v58w6_del_client_rmtfs_fatal",
+            m1_base.replace("state=running", "state=ssr_exhausted")
+            .replace("ssr(c=0,r=0/3,tot=0,hr=0)", "ssr(c=4,r=3/3,tot=4,hr=0)")
+            .replace("rmtfs(o=4,a=4,r=64/262144B,w=8/32768B,e=0)", "rmtfs(o=8,a=4,r=0/0B,w=0/0B,e=4)")
+            .replace("crash=clean", "crash=fs_rmts_pm.c:1014:[5, 6] rmts_read_iovec failed"),
+            m2_base.replace("ssr=0/0/hr0", "ssr=4/4/hr0").replace("chk(ok=1", "chk(ok=0"),
+            0,
+            "any",
+        ),
     ]
 
     # Wave 12 backward-compatibility check: pre-Wave-12 firmware without guard(...) tail MUST still PASS
@@ -3665,7 +3782,7 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             total_failed += 1
             all_ok = False
 
-    # Negative readonly guard check: non-whitelisted / write sysctls MUST raise ValueError
+    # Negative readonly guard check: non-whitelisted / write sysctls & invalid ports MUST raise ValueError
     write_refused = True
     for bad_q in ("hw.nx789j_mpss_stop", "hw.nx789j_ipa_smoke", "hw.nx789j_mpss_m1=1", "hw.nx789j_mpss_m2;id"):
         try:
@@ -3675,6 +3792,46 @@ def run_offline_suite(fixture: str) -> dict[str, Any]:
             pass
     neg_results["tamper_com7_write_refused"] = "CAUGHT" if write_refused else "MISSED"
     if write_refused:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
+
+    bad_port_refused = True
+    for bad_p in ("COM7;rm -rf /", "--port=COM7", "COM9999", "/etc/passwd"):
+        try:
+            _validate_com7_port(bad_p)
+            bad_port_refused = False
+        except ValueError:
+            pass
+    neg_results["tamper_com7_bad_port_refused"] = "CAUGHT" if bad_port_refused else "MISSED"
+    if bad_port_refused:
+        total_passed += 1
+    else:
+        total_failed += 1
+        all_ok = False
+
+    # Wave 13: COM7 transient serial busy retry recovery check (fails once with SerialException busy -> recovers on retry)
+    retry_attempts = {"n": 0}
+    retry_sleeps: list[float] = []
+
+    def flaky_mock_runner(argv: list[str], **kwargs: Any) -> Any:
+        retry_attempts["n"] += 1
+        if retry_attempts["n"] == 1:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="SerialException: Access is denied (port busy)")
+        return mock_runner(argv, **kwargs)
+
+    retry_res = run_com7_live(
+        "COM7", str(mock_hot), "dark-soak", 5,
+        runner=flaky_mock_runner, retries=1, sleeper=lambda sec: retry_sleeps.append(sec),
+    )
+    retry_ok = (retry_res["verdict"] == "PASS" and retry_attempts["n"] == 4 and len(retry_sleeps) == 1)
+    results["com7-transient-retry-recovery"] = {
+        "verdict": "PASS" if retry_ok else "FAIL",
+        "checks_passed": 1 if retry_ok else 0,
+        "checks_failed": 0 if retry_ok else 1,
+    }
+    if retry_ok:
         total_passed += 1
     else:
         total_failed += 1
@@ -3867,6 +4024,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval-ms", type=int, default=1000, help="Delay between --com7-series samples in ms (50..60000).")
     ap.add_argument("--hot-py", help="Explicit path to scripts/host/hot.py (for --com7 mode).")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7 mode.")
+    ap.add_argument("--com7-retries", type=int, default=1, help="Retries (0..3) on transient COM7 busy/timeout errors.")
     ap.add_argument(
         "--expect-profile",
         choices=VALID_PROFILES,
@@ -3947,9 +4105,13 @@ def main(argv: list[str] | None = None) -> int:
             verdict = run_com7_series(
                 args.com7, args.com7_series, args.interval_ms, args.hot_py,
                 args.series_profile, args.timeout, max_ssr_delta=args.max_ssr_delta,
+                retries=args.com7_retries,
             )
         else:
-            verdict = run_com7_live(args.com7, args.hot_py, args.expect_profile, args.timeout)
+            verdict = run_com7_live(
+                args.com7, args.hot_py, args.expect_profile, args.timeout,
+                retries=args.com7_retries,
+            )
     except Exception as exc:
         err_schema = (
             BUNDLE_SCHEMA if args.verify_bundle

@@ -2182,6 +2182,445 @@ test_w11_glink_starve_and_100k_fuzz(void)
 	printf("  [PASS] Wave 11 dark->wake GLINK TX starvation recovery + 100,000-step deterministic ASan+UBSan state-machine fuzz (0 disk writes, 0 leaks)\n");
 }
 
+static int
+w13_fail_qmi_tx(void *ctx, uint32_t lport, uint32_t dnode, uint32_t dport, const uint8_t *pkt, uint32_t len)
+{
+	(void)ctx;
+	(void)lport;
+	(void)dnode;
+	(void)dport;
+	(void)pkt;
+	(void)len;
+	return -1;
+}
+
+static uint64_t
+w13_xorshift64(uint64_t *s)
+{
+	uint64_t x = *s;
+	x ^= x << 13;
+	x ^= x >> 7;
+	x ^= x << 17;
+	*s = x;
+	return x;
+}
+
+static void
+test_w13_multicaller_rmtfs_concurrent_fuzz(void)
+{
+	g_rmtfs_shm = (uint8_t *)calloc(1U, TEST_RMTFS_SZ);
+	uint8_t *bounce = (uint8_t *)calloc(1U, MPSS_M1_RMTFS_BOUNCE_SZ);
+	uint8_t *qreq = (uint8_t *)calloc(1U, 1024U);
+	uint8_t *ivbuf = (uint8_t *)calloc(1U, 1U + 44U * 12U);
+	uint8_t *oracle[HAKIOS_EFS_COUNT];
+	assert(g_rmtfs_shm != NULL && bounce != NULL && qreq != NULL && ivbuf != NULL);
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		oracle[p] = (uint8_t *)calloc(1U, STUB_EFS_PART_SZ);
+		assert(oracle[p] != NULL);
+	}
+
+	struct rmtfs_env env;
+	memset(&env, 0, sizeof(env));
+	struct mpss_m1_rmtfs rmtfs;
+	struct mpss_m1_rmtfs_ops rops = {
+		.ctx = &env, .tx = cap_qmi_tx, .log = NULL,
+		.write_shared = rmtfs_wr_shm, .zero_shared = rmtfs_zero_shm,
+		.read_shared = rmtfs_rd_shm, .barrier = rmtfs_bar,
+	};
+	mpss_m1_rmtfs_init(&rmtfs, &rops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+	stub_efs_reset(true);
+	hakios_bb_efs_set_fsg_readonly(true);
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		memcpy(oracle[p], g_efs_disk[p], STUB_EFS_PART_SZ);
+	}
+
+	const uint8_t *v = NULL;
+	uint16_t vl = 0U;
+
+	/* W13-A: Canonical EFS partition alias dedup across 12 aliases + 3 aux paths (MUST NOT exhaust 8 slots!) */
+	static const struct {
+		const char *path;
+		enum hakios_efs_part part;
+	} efs_aliases[12] = {
+		{ "/boot/modem_fs1", HAKIOS_EFS_FS1 }, { "modem_fs1", HAKIOS_EFS_FS1 }, { "modemst1", HAKIOS_EFS_FS1 },
+		{ "/boot/modem_fs2", HAKIOS_EFS_FS2 }, { "modem_fs2", HAKIOS_EFS_FS2 }, { "modemst2", HAKIOS_EFS_FS2 },
+		{ "/boot/modem_fsg", HAKIOS_EFS_FSG }, { "modem_fsg", HAKIOS_EFS_FSG }, { "fsg",      HAKIOS_EFS_FSG },
+		{ "/boot/modem_fsc", HAKIOS_EFS_FSC }, { "modem_fsc", HAKIOS_EFS_FSC }, { "fsc",      HAKIOS_EFS_FSC },
+	};
+	static const char *const aux_paths[3] = {
+		"/boot/modem_study", "/boot/modem_tunning", "/boot/modem_tng",
+	};
+	static const char *const bad_paths[3] = {
+		"/boot/ztecfg", "../etc/passwd", "/boot/modem_fs9",
+	};
+
+	uint32_t part_cid[HAKIOS_EFS_COUNT] = { 0U, 0U, 0U, 0U };
+	for (unsigned i = 0U; i < 12U; i++) {
+		uint32_t rp = 0U;
+		env.qcap.cnt = 0U;
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x01U, efs_aliases[i].path, (uint16_t)strlen(efs_aliases[i].path)));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 100U + i, (uint16_t)(i + 1U), QMI_RMTFS_OPEN, qreq, rp);
+		assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+		uint32_t cid = 0U;
+		assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+		memcpy(&cid, v, 4U);
+		assert(cid >= 1U && cid <= MPSS_RMTFS_MAX_VFILES);
+		unsigned p = (unsigned)efs_aliases[i].part;
+		if (part_cid[p] == 0U) {
+			part_cid[p] = cid;
+		} else {
+			assert(cid == part_cid[p]);
+		}
+		/* Simulate v58-wave6 immediate ephemeral port DEL_CLIENT right after OPEN */
+		assert(mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 100U + i, false) == 0U);
+	}
+	assert(rmtfs.open_active == 4U && rmtfs.reconnects == 8U);
+
+	for (unsigned i = 0U; i < 3U; i++) {
+		uint32_t rp = 0U;
+		env.qcap.cnt = 0U;
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x01U, aux_paths[i], (uint16_t)strlen(aux_paths[i])));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 200U + i, (uint16_t)(20U + i), QMI_RMTFS_OPEN, qreq, rp);
+		assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 0U);
+	}
+	assert(rmtfs.open_active == 7U && rmtfs.open_active <= MPSS_RMTFS_MAX_VFILES);
+
+	/* W13-B: Multi-entry READ with trailing OOB MUST NOT inflate rd_bytes */
+	{
+		uint64_t rd_before = rmtfs.rd_bytes;
+		uint32_t rp = 0U;
+		uint8_t dir_rd = 0U;
+		ivbuf[0] = 2U;
+		uint32_t e0[3] = { 0U, 0x1000U, 4U };        /* valid 2048 B */
+		uint32_t e1[3] = { 4U, 0xDEADBEEFU, 4U };    /* trailing SHM OOB */
+		memcpy(ivbuf + 1U, e0, 12U);
+		memcpy(ivbuf + 13U, e1, 12U);
+		env.qcap.cnt = 0U;
+		assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, part_cid[HAKIOS_EFS_FS1]));
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x02U, &dir_rd, 1U));
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x03U, ivbuf, 25U));
+		mpss_m1_rmtfs_handle_req(&rmtfs, 0U, 999U, 50U, QMI_RMTFS_RW_IOVEC, qreq, rp);
+		assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl) && v[0] == 1U);
+		assert(rmtfs.rd_bytes == rd_before);
+	}
+
+	/* W13-C: tx_errs accounting across OPEN / ALLOC_BUFF / RW_IOVEC / GET_DEV_ERROR / unknown msg_id */
+	{
+		struct mpss_m1_rmtfs txr;
+		struct mpss_m1_rmtfs_ops fops = rops;
+		fops.tx = w13_fail_qmi_tx;
+		mpss_m1_rmtfs_init(&txr, &fops, TEST_RMTFS_PA, TEST_RMTFS_SZ, bounce, MPSS_M1_RMTFS_BOUNCE_SZ);
+		uint32_t rp = 0U;
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x01U, "/boot/modem_fs1", 15U));
+		mpss_m1_rmtfs_handle_req(&txr, 0U, 10U, 1U, QMI_RMTFS_OPEN, qreq, rp);
+		assert(txr.tx_errs == 1U);
+		rp = 0U;
+		assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, 1U));
+		assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x02U, 4096U));
+		mpss_m1_rmtfs_handle_req(&txr, 0U, 11U, 2U, QMI_RMTFS_ALLOC_BUFF, qreq, rp);
+		assert(txr.tx_errs == 2U);
+		rp = 0U;
+		ivbuf[0] = 1U;
+		uint32_t e0[3] = { 0U, 0x1000U, 1U };
+		memcpy(ivbuf + 1U, e0, 12U);
+		uint8_t d0 = 0U;
+		assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, 1U));
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x02U, &d0, 1U));
+		assert(m1_tlv_put(qreq, 1024U, &rp, 0x03U, ivbuf, 13U));
+		mpss_m1_rmtfs_handle_req(&txr, 0U, 12U, 3U, QMI_RMTFS_RW_IOVEC, qreq, rp);
+		assert(txr.tx_errs == 3U);
+		mpss_m1_rmtfs_handle_req(&txr, 0U, 13U, 4U, QMI_RMTFS_GET_DEV_ERROR, NULL, 0U);
+		assert(txr.tx_errs == 4U);
+		mpss_m1_rmtfs_handle_req(&txr, 0U, 14U, 5U, 0x0099U, NULL, 0U);
+		assert(txr.tx_errs == 5U);
+		mpss_m1_rmtfs_cleanup(&txr);
+	}
+
+	/* W13-D: 50,000-step deterministic multi-caller_id cross-port concurrent Fuzz with byte-exact EFS Oracle */
+	uint64_t rng = 0x573133524D544653ULL;
+	uint32_t last_open_port = 100U;
+	uint32_t cnt_alias_reuse = 0U, cnt_del_client = 0U, cnt_alloc = 0U;
+	uint32_t cnt_dyn_big_wr = 0U, cnt_oob_atomic = 0U, cnt_rd_oracle = 0U;
+	uint32_t cnt_bye = 0U, cnt_ssr_ok = 0U, cnt_ssr_err = 0U;
+
+	for (uint32_t step = 0U; step < 50000U; step++) {
+		uint64_t r = w13_xorshift64(&rng);
+		uint32_t port = 8U + (uint32_t)(r % 4080U);
+		uint32_t op_bucket = (uint32_t)((r >> 12) % 100U);
+		uint32_t rp = 0U;
+		env.qcap.cnt = 0U;
+
+		if (op_bucket < 16U) {
+			/* OPEN across 12 EFS aliases + 3 aux + 3 rejected paths from random ephemeral ports */
+			uint32_t pick = (uint32_t)((r >> 20) % 18U);
+			const char *path = (pick < 12U) ? efs_aliases[pick].path
+			    : (pick < 15U) ? aux_paths[pick - 12U] : bad_paths[pick - 15U];
+			assert(m1_tlv_put(qreq, 1024U, &rp, 0x01U, path, (uint16_t)strlen(path)));
+			mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_OPEN, qreq, rp);
+			assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl));
+			if (pick >= 15U) {
+				assert(v[0] == 1U);
+			} else {
+				assert(v[0] == 0U);
+				uint32_t cid = 0U;
+				assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 4U);
+				memcpy(&cid, v, 4U);
+				assert(cid >= 1U && cid <= MPSS_RMTFS_MAX_VFILES);
+				if (pick < 12U) {
+					unsigned p = (unsigned)efs_aliases[pick].part;
+					assert(cid == part_cid[p]);
+					cnt_alias_reuse++;
+				}
+				last_open_port = port;
+			}
+		} else if (op_bucket < 30U) {
+			/* DEL_CLIENT storm on last opened or random port: MUST NEVER reap open handles */
+			uint32_t target_port = (((r >> 20) & 1U) != 0U) ? last_open_port : port;
+			uint32_t prev_open = rmtfs.open_active;
+			uint32_t reaped = mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, target_port, false);
+			assert(reaped == 0U && rmtfs.open_active == prev_open);
+			cnt_del_client++;
+		} else if (op_bucket < 38U) {
+			/* Cross-port ALLOC_BUFF (valid + invalid 0 / >cap) */
+			uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
+			bool bad_sz = (((r >> 24) & 3U) == 0U);
+			uint32_t bsz = bad_sz ? ((((r >> 26) & 1U) != 0U) ? 0U : (TEST_RMTFS_SZ + 512U))
+			    : (4096U + (uint32_t)(((r >> 28) % 64U) * 4096U));
+			assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, cid));
+			assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x02U, bsz));
+			mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_ALLOC_BUFF, qreq, rp);
+			assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl));
+			if (bad_sz) {
+				assert(v[0] == 1U);
+			} else {
+				assert(v[0] == 0U);
+				uint64_t pa = 0ULL;
+				assert(m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x10U, &v, &vl) && vl == 8U);
+				memcpy(&pa, v, 8U);
+				assert(pa == TEST_RMTFS_PA);
+			}
+			cnt_alloc++;
+		} else if (op_bucket < 62U) {
+			/* Cross-port RW_IOVEC WRITE: normal + ~15% big dyn_iov/dyn_stage (34..40 ents, >64 KiB) + ~15% tail OOB + FSG RO */
+			uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
+			bool big_batch = (((r >> 24) % 100U) < 15U);
+			bool inject_oob = (((r >> 31) % 100U) < 15U);
+			uint8_t count = big_batch ? (uint8_t)(34U + ((r >> 38) % 7U)) : (uint8_t)(1U + ((r >> 38) % 6U));
+			uint32_t sec_arr[40], cnt_arr[40], shm_off_arr[40];
+			uint32_t shm_cursor = (uint32_t)(((r >> 44) & 0x3FU) * 4096U);
+
+			ivbuf[0] = count;
+			for (uint8_t e = 0U; e < count; e++) {
+				uint64_t er = w13_xorshift64(&rng);
+				uint32_t scnt = big_batch ? 4U : (1U + (uint32_t)(er & 3U));
+				uint32_t sec = (uint32_t)((er >> 8) % (512U - scnt));
+				uint32_t bytes = scnt * MPSS_RMTFS_SECTOR_SIZE;
+				uint32_t soff = shm_cursor;
+				shm_cursor += bytes;
+				assert(shm_cursor <= TEST_RMTFS_SZ);
+
+				/* Fill deterministic pattern into shared memory slice */
+				uint8_t seed_b = (uint8_t)((step + e * 29U + (uint32_t)er) & 0xFFU);
+				for (uint32_t bi = 0U; bi < bytes; bi++) {
+					g_rmtfs_shm[soff + bi] = (uint8_t)(seed_b ^ (uint8_t)(bi * 13U + (bi >> 8)));
+				}
+				bool use_abs = (((er >> 20) & 1U) != 0U);
+				uint32_t phys = use_abs ? (uint32_t)(TEST_RMTFS_PA + soff) : soff;
+				if (inject_oob && e + 1U == count) {
+					if (((er >> 24) & 1U) != 0U) {
+						sec = 511U;
+						scnt = 4U; /* EFS OOB: 511*512 + 2048 > 256 KiB */
+					} else {
+						phys = 0xFFFFFF00U; /* SHM OOB */
+					}
+				}
+				sec_arr[e] = sec;
+				cnt_arr[e] = scnt;
+				shm_off_arr[e] = soff;
+				uint32_t ent[3] = { sec, phys, scnt };
+				memcpy(ivbuf + 1U + 12U * (uint32_t)e, ent, 12U);
+			}
+
+			bool was_open = rmtfs.vfiles[cid - 1U].open;
+			bool was_efs = was_open && rmtfs.vfiles[cid - 1U].use_efs;
+			enum hakios_efs_part ep = rmtfs.vfiles[cid - 1U].efs_part;
+			uint32_t fsg_rej_before = rmtfs.fsg_ro_rejects;
+			uint64_t wr_before = rmtfs.wr_bytes;
+
+			uint8_t dir_wr = 1U;
+			assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, cid));
+			assert(m1_tlv_put(qreq, 1024U, &rp, 0x02U, &dir_wr, 1U));
+			assert(m1_tlv_put(qreq, 1024U, &rp, 0x03U, ivbuf, (uint16_t)(1U + 12U * (uint32_t)count)));
+			mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_RW_IOVEC, qreq, rp);
+			assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl));
+
+			if (!was_open) {
+				assert(v[0] == 1U && rmtfs.wr_bytes == wr_before);
+			} else if (was_efs) {
+				if (inject_oob) {
+					assert(v[0] == 1U && rmtfs.wr_bytes == wr_before);
+					/* Atomic all-or-nothing: ZERO bytes mutated even for entries 0..count-2! */
+					assert(memcmp(g_efs_shadow[ep], oracle[ep], STUB_EFS_PART_SZ) == 0);
+					cnt_oob_atomic++;
+				} else if (ep == HAKIOS_EFS_FSG) {
+					assert(v[0] == 1U && rmtfs.wr_bytes == wr_before);
+					assert(rmtfs.fsg_ro_rejects == fsg_rej_before + 1U);
+					assert(memcmp(g_efs_shadow[HAKIOS_EFS_FSG], oracle[HAKIOS_EFS_FSG], STUB_EFS_PART_SZ) == 0);
+				} else {
+					assert(v[0] == 0U);
+					uint64_t exp_bytes = 0ULL;
+					for (uint8_t e = 0U; e < count; e++) {
+						uint32_t blen = cnt_arr[e] * MPSS_RMTFS_SECTOR_SIZE;
+						uint32_t foff = sec_arr[e] * MPSS_RMTFS_SECTOR_SIZE;
+						memcpy(oracle[ep] + foff, g_rmtfs_shm + shm_off_arr[e], blen);
+						exp_bytes += blen;
+					}
+					assert(rmtfs.wr_bytes == wr_before + exp_bytes);
+					assert(memcmp(g_efs_shadow[ep], oracle[ep], STUB_EFS_PART_SZ) == 0);
+					if (big_batch) {
+						cnt_dyn_big_wr++;
+					}
+				}
+			}
+		} else if (op_bucket < 80U) {
+			/* Cross-port RW_IOVEC READ + byte-exact Oracle verify + trailing OOB zero rd_bytes inflation */
+			uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
+			bool inject_oob = (((r >> 24) % 100U) < 15U);
+			uint8_t count = (uint8_t)(1U + ((r >> 30) % 5U));
+			uint32_t sec_arr[5], cnt_arr[5], shm_off_arr[5];
+			uint32_t shm_cursor = (uint32_t)(((r >> 36) & 0x3FU) * 4096U);
+
+			ivbuf[0] = count;
+			for (uint8_t e = 0U; e < count; e++) {
+				uint64_t er = w13_xorshift64(&rng);
+				uint32_t scnt = 1U + (uint32_t)(er & 7U);
+				uint32_t sec = (uint32_t)((er >> 8) % 520U); /* deliberately crosses 512 sector EOF to verify zero-pad! */
+				uint32_t bytes = scnt * MPSS_RMTFS_SECTOR_SIZE;
+				uint32_t soff = shm_cursor;
+				shm_cursor += bytes;
+				memset(g_rmtfs_shm + soff, 0xCC, bytes);
+				bool use_abs = (((er >> 20) & 1U) != 0U);
+				uint32_t phys = use_abs ? (uint32_t)(TEST_RMTFS_PA + soff) : soff;
+				if (inject_oob && e + 1U == count) {
+					phys = 0xFFFFFF00U;
+				}
+				sec_arr[e] = sec;
+				cnt_arr[e] = scnt;
+				shm_off_arr[e] = soff;
+				uint32_t ent[3] = { sec, phys, scnt };
+				memcpy(ivbuf + 1U + 12U * (uint32_t)e, ent, 12U);
+			}
+
+			bool was_open = rmtfs.vfiles[cid - 1U].open;
+			bool was_efs = was_open && rmtfs.vfiles[cid - 1U].use_efs;
+			enum hakios_efs_part ep = rmtfs.vfiles[cid - 1U].efs_part;
+			uint64_t rd_before = rmtfs.rd_bytes;
+
+			uint8_t dir_rd = 0U;
+			assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, cid));
+			assert(m1_tlv_put(qreq, 1024U, &rp, 0x02U, &dir_rd, 1U));
+			assert(m1_tlv_put(qreq, 1024U, &rp, 0x03U, ivbuf, (uint16_t)(1U + 12U * (uint32_t)count)));
+			mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_RW_IOVEC, qreq, rp);
+			assert(env.qcap.cnt == 1U && m1_tlv_find(env.qcap.pkt[0] + 7U, env.qcap.len[0] - 7U, 0x02U, &v, &vl));
+
+			if (!was_open || inject_oob) {
+				assert(v[0] == 1U && rmtfs.rd_bytes == rd_before);
+			} else if (was_efs) {
+				assert(v[0] == 0U);
+				uint64_t exp_bytes = 0ULL;
+				for (uint8_t e = 0U; e < count; e++) {
+					uint64_t blen = (uint64_t)cnt_arr[e] * MPSS_RMTFS_SECTOR_SIZE;
+					uint64_t foff = (uint64_t)sec_arr[e] * MPSS_RMTFS_SECTOR_SIZE;
+					const uint8_t *got = g_rmtfs_shm + shm_off_arr[e];
+					if (foff < STUB_EFS_PART_SZ) {
+						uint64_t in_part = STUB_EFS_PART_SZ - foff;
+						if (in_part > blen) in_part = blen;
+						assert(memcmp(got, oracle[ep] + foff, (size_t)in_part) == 0);
+						for (uint64_t z = in_part; z < blen; z++) {
+							assert(got[z] == 0U);
+						}
+					} else {
+						for (uint64_t z = 0U; z < blen; z++) {
+							assert(got[z] == 0U);
+						}
+					}
+					exp_bytes += blen;
+				}
+				assert(rmtfs.rd_bytes == rd_before + exp_bytes);
+				cnt_rd_oracle++;
+			}
+		} else if (op_bucket < 88U) {
+			/* Cross-port explicit CLOSE */
+			uint32_t cid = 1U + (uint32_t)((r >> 20) % MPSS_RMTFS_MAX_VFILES);
+			assert(m1_tlv_put_u32(qreq, 1024U, &rp, 0x01U, cid));
+			mpss_m1_rmtfs_handle_req(&rmtfs, 0U, port, (uint16_t)step, QMI_RMTFS_CLOSE, qreq, rp);
+			assert(env.qcap.cnt == 1U);
+		} else if (op_bucket < 94U) {
+			/* Whole-node QRTR_PKT_BYE: reaps all open handles, preserves EFS RAM shadows */
+			(void)mpss_m1_rmtfs_on_peer_gone(&rmtfs, 0U, 0U, true);
+			assert(rmtfs.open_active == 0U);
+			for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+				assert(memcmp(g_efs_shadow[p], oracle[p], STUB_EFS_PART_SZ) == 0);
+			}
+			cnt_bye++;
+		} else {
+			/* SSR teardown handle reset + EFS shadow rollback (95% clean, 5% injected rollback error) */
+			bool fail_rb = (((r >> 20) % 20U) == 0U);
+			uint32_t rb_before = rmtfs.efs_rollbacks;
+			uint32_t rbe_before = rmtfs.efs_rollback_errs;
+			if (fail_rb) {
+				g_efs_fail_next_rollback = true;
+			}
+			mpss_m1_rmtfs_reset_handles(&rmtfs, true);
+			assert(rmtfs.open_active == 0U);
+			if (fail_rb) {
+				assert(rmtfs.efs_rollback_errs == rbe_before + 1U && rmtfs.efs_rollbacks == rb_before);
+				cnt_ssr_err++;
+			} else {
+				assert(rmtfs.efs_rollbacks == rb_before + 1U && rmtfs.efs_rollback_errs == rbe_before);
+				for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+					memcpy(oracle[p], g_efs_disk[p], STUB_EFS_PART_SZ);
+					assert(memcmp(g_efs_shadow[p], oracle[p], STUB_EFS_PART_SZ) == 0);
+				}
+				cnt_ssr_ok++;
+			}
+		}
+
+		assert(rmtfs.open_active <= MPSS_RMTFS_MAX_VFILES);
+		assert(g_efs_disk_writes == 0U);
+		assert((g_efs_dirty_mask & (1U << HAKIOS_EFS_FSG)) == 0U);
+		if ((step % 2500U) == 2499U) {
+			for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+				assert(memcmp(g_efs_shadow[p], oracle[p], STUB_EFS_PART_SZ) == 0);
+			}
+		}
+	}
+
+	/* Final full 4-partition byte-exact Oracle + zero-LUN5-write + coverage assertions */
+	assert(g_efs_disk_writes == 0U && hakios_bb_efs_verify() == 0);
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		assert(memcmp(g_efs_shadow[p], oracle[p], STUB_EFS_PART_SZ) == 0);
+	}
+	assert(memcmp(g_efs_shadow[HAKIOS_EFS_FSG], g_efs_disk[HAKIOS_EFS_FSG], STUB_EFS_PART_SZ) == 0);
+	assert(cnt_alias_reuse > 0U && cnt_del_client > 0U && cnt_alloc > 0U);
+	assert(cnt_dyn_big_wr > 0U && cnt_oob_atomic > 0U && cnt_rd_oracle > 0U);
+	assert(cnt_bye > 0U && cnt_ssr_ok > 0U && cnt_ssr_err > 0U);
+	assert(rmtfs.fsg_ro_rejects > 0U && rmtfs.efs_iovec_batches > 0U);
+
+	mpss_m1_rmtfs_cleanup(&rmtfs);
+	for (unsigned p = 0U; p < HAKIOS_EFS_COUNT; p++) {
+		free(oracle[p]);
+	}
+	free(ivbuf);
+	free(qreq);
+	free(bounce);
+	free(g_rmtfs_shm);
+	g_rmtfs_shm = NULL;
+
+	printf("  [PASS] Wave 13 50,000-step multi-caller_id cross-port RMTFS Oracle fuzz (alias=%u delcli=%u dyn_big=%u oob_atom=%u rd_orac=%u bye=%u ssr=%u/%u; 0 disk writes, 0 leaks)\n",
+	    cnt_alias_reuse, cnt_del_client, cnt_dyn_big_wr, cnt_oob_atomic, cnt_rd_oracle, cnt_bye, cnt_ssr_ok, cnt_ssr_err);
+}
+
 int
 main(void)
 {
@@ -2195,6 +2634,7 @@ main(void)
 	test_w6_proxy_and_ssr_policy();
 	test_w7_glink_rmtfs_tftp_longsoak();
 	test_w11_glink_starve_and_100k_fuzz();
+	test_w13_multicaller_rmtfs_concurrent_fuzz();
 	free(g_fat_img);
 	printf("ALL_MPSS_M1_HOST_TESTS_PASS\n");
 	return 0;
@@ -2308,6 +2748,7 @@ def check_static_invariants() -> None:
     assert "def verify_mpss_serial_log(" in vtxt and "def compare_mpss_verdicts(" in vtxt
     assert "def export_mpss_bundle(" in vtxt and "def verify_mpss_bundle(" in vtxt
     assert "def render_report_html(" in vtxt and "def render_report_markdown(" in vtxt
+    assert "def _validate_com7_port(" in vtxt and '"long-soak-guard-evolution"' in vtxt
     assert "html.escape(" in vtxt
 
     # 3f. Wave 11-12 atomic EFS write_iovec / SSR rollback / post-boot fsg RO + GLINK starvation + guard(...) + P0 DEL_CLIENT fix

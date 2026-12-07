@@ -5729,9 +5729,11 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 				res[1] = 1U;
 				r->errs++;
 			} else {
-				/* Reuse existing slot with matching path (keeps fallback RAM across SSR) */
+				/* Reuse existing slot with matching path or canonical EFS partition (keeps fallback RAM across SSR & prevents alias exhaustion) */
 				for (unsigned i = 0U; i < MPSS_RMTFS_MAX_VFILES; i++) {
-					if (r->vfiles[i].path[0] != '\0' && strcmp(r->vfiles[i].path, path) == 0) {
+					if (r->vfiles[i].path[0] != '\0' &&
+					    (strcmp(r->vfiles[i].path, path) == 0 ||
+					     (is_efs && r->vfiles[i].efs_part == efs_part && efs_part < HAKIOS_EFS_COUNT))) {
 						slot = (int)i;
 						break;
 					}
@@ -5860,8 +5862,10 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			uint64_t pa = r->rmtfs_pa;
 			(void)m1_tlv_put(out, sizeof(out), &pos, 0x10U, &pa, sizeof(pa));
 		}
-		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
-		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		if (m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos) != 0) {
+			r->tx_errs++;
+		}
 		return;
 	}
 
@@ -5891,6 +5895,7 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			uint8_t count = iv[0];
 			uint32_t first_sec = 0U, first_phys = 0U;
 			uint64_t total_bytes = 0ULL;
+			uint64_t batch_rd_bytes = 0ULL, batch_wr_bytes = 0ULL;
 
 			if (direction != 0U && vf->use_efs && hakios_bb_efs_ready()) {
 				m1_rmtfs_efs_write_batch(r, vf, iv, count, res,
@@ -5958,7 +5963,7 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 						done += take;
 					}
 					if (res[0] == 0U) {
-						r->rd_bytes += bytes;
+						batch_rd_bytes += bytes;
 					}
 				} else {
 					/* Fallback: ephemeral zero-initialized RAM only (zero UFS access) */
@@ -5972,7 +5977,7 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 						} else {
 							r->ops.zero_shared(r->ops.ctx, buf_off, (size_t)bytes);
 						}
-						r->rd_bytes += bytes;
+						batch_rd_bytes += bytes;
 					} else {
 						if (vf->ram == NULL && r->shadow_cnt < MPSS_RMTFS_MAX_SHADOW_FILES) {
 							vf->ram = m1_alloc_zero((size_t)MPSS_RMTFS_MEM_SIZE);
@@ -5985,7 +5990,7 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 							uint64_t take = m1_min_u64(bytes, (uint64_t)vf->ram_sz - file_off);
 							r->ops.read_shared(r->ops.ctx, vf->ram + file_off, buf_off, (size_t)take);
 						}
-						r->wr_bytes += bytes;
+						batch_wr_bytes += bytes;
 					}
 				}
 				total_bytes += bytes;
@@ -5996,8 +6001,10 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			if (res[0] == 0U) {
 				if (direction == 0U) {
 					r->rd_ops++;
+					r->rd_bytes += batch_rd_bytes;
 				} else {
 					r->wr_ops++;
+					r->wr_bytes += batch_wr_bytes;
 				}
 			}
 			if (r->iovec_logged < 24U) {
@@ -6012,8 +6019,10 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 			}
 		}
 		(void)m1_tlv_put_result(out, sizeof(out), &pos, res[0], res[1]);
-		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
-		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		if (m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos) != 0) {
+			r->tx_errs++;
+		}
 		return;
 	}
 
@@ -6021,15 +6030,19 @@ mpss_m1_rmtfs_handle_req(struct mpss_m1_rmtfs *r, uint32_t src_node, uint32_t sr
 		uint8_t status = 0U;
 		(void)m1_tlv_put_result(out, sizeof(out), &pos, 0U, 0U);
 		(void)m1_tlv_put(out, sizeof(out), &pos, 0x10U, &status, sizeof(status));
-		(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
-		    QMI_FLAG_RESP, txn, msg_id, out, pos);
+		if (m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+		    QMI_FLAG_RESP, txn, msg_id, out, pos) != 0) {
+			r->tx_errs++;
+		}
 		return;
 	}
 
 	r->errs++;
 	(void)m1_tlv_put_result(out, sizeof(out), &pos, 1U, 1U);
-	(void)m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
-	    QMI_FLAG_RESP, txn, msg_id, out, pos);
+	if (m1_send_qmi(r->ops.tx, r->ops.ctx, QRTR_LOCAL_PORT_RMTFS, src_node, src_port,
+	    QMI_FLAG_RESP, txn, msg_id, out, pos) != 0) {
+		r->tx_errs++;
+	}
 }
 
 /* ---- 3. M1 SSREQ server (QRTR svc 53, v1 inst 16) ---- */

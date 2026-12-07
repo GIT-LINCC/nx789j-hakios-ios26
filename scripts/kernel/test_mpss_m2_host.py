@@ -915,11 +915,87 @@ test_m2_summary_privacy_and_format(void)
 		mpss_m2_format_summary(&m2, buf, sizeof(buf));
 		printf("M2_CMP_E2E_CUR_RBERR:%s\n", buf);
 
+		/* Wave 13: 5-frame long-soak multi-SSR guard(...) evolution (good) + 2-frame fsg-unlock/rb_err relapse (bad) */
+		m2.health.proxy_held_mask = 0U;
+		m2.health.gl_partial_cnt = 0U;
+		m2.health.sub1_ims_before = 1;
+		m2.health.sub1_ims_after = 0;
+		m2.health.sub1_skipped = 0U;
+		m2.health.dark_backoff = false;
+		m2.health.ipa_dark_idle = false;
+		m2.health.ssr_crashes = 0U;
+		m2.health.ssr_total_restarts = 0U;
+		m2.health.ssr_healthy_resets = 0U;
+		m2.health.ce0_brackets = 0U;
+		m2.health.gl_reaps_reconn = 0U;
+		m2.health.rmtfs_reaps = 0U;
+		m2.health.tftp_stall_resets = 0U;
+		m2.health.efs_fsg_ro = true;
+		m2.health.efs_rollbacks = 0U;
+		m2.health.efs_rb_err = 0U;
+		m2.health.efs_fsg_ro_rejects = 0U;
+		m2.health.gl_starve_recov = 0U;
+		m2.health.gl_stale_evict = 0U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_GOOD:%s\n", buf);
+
+		/* Frame 2: dark screen idle soak */
+		m2.health.dark_backoff = true;
+		m2.health.ipa_dark_idle = true;
+		m2.health.efs_fsg_ro_rejects = 1U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_GOOD:%s\n", buf);
+
+		/* Frame 3: wake + SSR #1 clean recovery + GLINK starve recov */
+		m2.health.dark_backoff = false;
+		m2.health.ipa_dark_idle = false;
+		m2.health.ssr_crashes = 1U;
+		m2.health.ssr_total_restarts = 1U;
+		m2.health.ssr_healthy_resets = 1U;
+		m2.health.ce0_brackets = 1U;
+		m2.health.gl_reaps_reconn = 1U;
+		m2.health.efs_rollbacks = 1U;
+		m2.health.gl_starve_recov = 1U;
+		m2.health.gl_stale_evict = 1U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_GOOD:%s\n", buf);
+
+		/* Frame 4: dark screen soak #2 */
+		m2.health.dark_backoff = true;
+		m2.health.ipa_dark_idle = true;
+		m2.health.efs_fsg_ro_rejects = 2U;
+		m2.health.tftp_stall_resets = 1U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_GOOD:%s\n", buf);
+
+		/* Frame 5: wake + SSR #2 clean recovery + monotonic lifetime guard counters */
+		m2.health.dark_backoff = false;
+		m2.health.ipa_dark_idle = false;
+		m2.health.ssr_crashes = 2U;
+		m2.health.ssr_total_restarts = 2U;
+		m2.health.ssr_healthy_resets = 2U;
+		m2.health.ce0_brackets = 2U;
+		m2.health.gl_reaps_reconn = 2U;
+		m2.health.rmtfs_reaps = 1U;
+		m2.health.efs_rollbacks = 2U;
+		m2.health.gl_starve_recov = 2U;
+		m2.health.gl_stale_evict = 2U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_GOOD:%s\n", buf);
+
+		/* Negative long-soak series: frame 0 healthy -> frame 1 fsg_ro drops 1->0 & efs_rb_err=1 */
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_BAD:%s\n", buf);
+		m2.health.efs_fsg_ro = false;
+		m2.health.efs_rb_err = 1U;
+		mpss_m2_format_summary(&m2, buf, sizeof(buf));
+		printf("M2_LONGSOAK_E2E_BAD:%s\n", buf);
+
 		mpss_m1_rmtfs_cleanup(&r);
 		g_m2_efs_ready = false;
 	}
 
-	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb, Wave 7 chk() & Wave 12 guard()) & privacy hygiene (%zu B)\n", strlen(buf));
+	printf("  [PASS] hw.nx789j_mpss_m2 pure-integer formatting (incl. dms_on/bb, Wave 7 chk() & Wave 12-13 guard()) & privacy hygiene (%zu B)\n", strlen(buf));
 }
 
 /* ==========================================================================
@@ -1885,6 +1961,8 @@ def run_asan_ubsan_tests() -> None:
         serial_e2e_lines: list[str] = []
         series_good: list[str] = []
         series_bad: list[str] = []
+        longsoak_good: list[str] = []
+        longsoak_bad: list[str] = []
         for ln in run.stdout.splitlines():
             if ln.startswith("M2_LIVE_E2E_"):
                 tag, val = ln.split(":", 1)
@@ -1898,6 +1976,10 @@ def run_asan_ubsan_tests() -> None:
                 series_good.append(ln.split(":", 1)[1])
             elif ln.startswith("M2_SERIES_E2E_BAD:"):
                 series_bad.append(ln.split(":", 1)[1])
+            elif ln.startswith("M2_LONGSOAK_E2E_GOOD:"):
+                longsoak_good.append(ln.split(":", 1)[1])
+            elif ln.startswith("M2_LONGSOAK_E2E_BAD:"):
+                longsoak_bad.append(ln.split(":", 1)[1])
             else:
                 print(ln)
         if run.returncode != 0 or "ALL_MPSS_M2_HOST_TESTS_PASS" not in run.stdout:
@@ -2232,9 +2314,118 @@ def run_asan_ubsan_tests() -> None:
         bad_chk_names = {c["name"] for c in sb_doc["checks"] if not c["ok"]}
         assert "sustained_proxy_released" in bad_chk_names and "zero_leaked_buffer_growth" in bad_chk_names
 
+        # Wave 13: Real C->Py 5-frame long-soak multi-SSR guard(...) evolution E2E (positive + negative relapse)
+        assert len(longsoak_good) == 5 and len(longsoak_bad) == 2
+        ls_good_ndjson = "\n".join(
+            json.dumps({"m2": f"hw.nx789j_mpss_m2: {line}", "efs_rc": 0, "ts_ms": i * 3600000})
+            for i, line in enumerate(longsoak_good)
+        ) + "\n"
+        ls_html = rep_dir / "longsoak_good.html"
+        ls_md = rep_dir / "longsoak_good.md"
+        p_lsg = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin",
+             "--series-profile", "long-soak-guard-evolution", "--max-ssr-delta", "2",
+             "--report-html", str(ls_html), "--report-md", str(ls_md)],
+            input=ls_good_ndjson,
+            capture_output=True, text=True, check=False,
+        )
+        assert p_lsg.returncode == 0, f"C->Py long-soak guard evolution E2E failed:\n{p_lsg.stdout}\n{p_lsg.stderr}"
+        lsg_doc = json.loads(p_lsg.stdout)
+        assert lsg_doc["schema"] == "nx789j.mpss.series.v1" and lsg_doc["verdict"] == "PASS" and lsg_doc["sample_count"] == 5
+        assert_clean_offline_report(ls_html, ls_md, "MPSS Soak Timeline:")
+
+        ls_bad_ndjson = "\n".join(
+            json.dumps({"m2": f"hw.nx789j_mpss_m2: {line}", "efs_rc": 0, "ts_ms": i * 3600000})
+            for i, line in enumerate(longsoak_bad)
+        ) + "\n"
+        p_lsb = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--series-stdin",
+             "--series-profile", "long-soak-guard-evolution", "--max-ssr-delta", "2"],
+            input=ls_bad_ndjson,
+            capture_output=True, text=True, check=False,
+        )
+        assert p_lsb.returncode == 1, f"C->Py long-soak relapse should fail:\n{p_lsb.stdout}"
+        lsb_doc = json.loads(p_lsb.stdout)
+        lsb_failed = {c["name"] for c in lsb_doc["checks"] if not c["ok"]}
+        assert "sustained_guard_efs_integrity" in lsb_failed
+
+        # Wave 13: Real subprocess mock_hot_w13.py --com7-retries transient busy recovery + NUL/LE4B/UTF-8 wire + bad port guard
+        mock_hot = rep_dir / "mock_hot_w13.py"
+        mock_state = rep_dir / "mock_hot_calls.txt"
+        dark_m2_line = e2e_lines["M2_LIVE_E2E_DARK_PASS"]
+        dark_m1_line = (
+            "state=running keep=1 up_s=420 "
+            "ssr(c=2,r=0/3,tot=2,hr=1) efs(rdy=1,vrc=0) "
+            "proxy(held=0x0,ho=1,fb=0,dr=1,ce0b=2) "
+            "dms(op=0/ONLINE,tr=1,p=4,off=0x0,hwr=0) "
+            "tftp(rrq=18/18,wrq=2/2,err=0,rej=0,req=0,tx=131072B,rx=4096B) "
+            "dhms(u=23552/28576K,s=4,q=7,a=4,f=0) "
+            "rmtfs(o=4,a=4,r=64/262144B,w=8/32768B,e=0) "
+            "ssreq(rx=0,pr=0) servreg(reg=1,i=1,a=1,st=0x7fffffff) "
+            "ims(st=done,en=1->0,v=1->1,reg=2->0,r=0) "
+            "sub1(st=done,en=1->0,sk=0) "
+            "guard(efs_fsg_ro=1,efs_rollbacks=2,efs_rb_err=0,efs_fsg_ro_rejects=1,gl_starve_recov=1,gl_stale_evict=1) "
+            "crash=clean"
+        )
+        mock_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"STATE = Path({str(mock_state)!r})\n"
+            f"M1 = {dark_m1_line!r}\n"
+            f"M2 = {dark_m2_line!r}\n"
+            "cnt = int(STATE.read_text(encoding='utf-8').strip()) if STATE.is_file() else 0\n"
+            "cnt += 1\n"
+            "STATE.write_text(str(cnt), encoding='utf-8')\n"
+            "args = sys.argv[1:]\n"
+            "idx = args.index('sysctl') if 'sysctl' in args else -1\n"
+            "assert idx >= 0 and idx + 1 == len(args) - 1, f'non-readonly argv: {args}'\n"
+            "key = args[idx + 1]\n"
+            "if cnt == 1:\n"
+            "    sys.stderr.write(\"SerialException: could not open port 'COM7': PermissionError(13, 'Access is denied.')\\n\")\n"
+            "    raise SystemExit(1)\n"
+            "if key == 'hw.nx789j_mpss_m1':\n"
+            "    sys.stdout.buffer.write(('status=0: ' + M1 + '\\x00\\n').encode('utf-8'))\n"
+            "elif key == 'hw.nx789j_mpss_m2':\n"
+            "    sys.stdout.buffer.write(('status=0: ' + M2 + '\\x00\\n').encode('utf-8'))\n"
+            "elif key == 'hw.nx789j_mpss_verify_efs':\n"
+            "    sys.stdout.buffer.write(b'status=0: \\x00\\x00\\x00\\x00\\n')\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_hot_ok = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7", "COM7",
+             "--hot-py", str(mock_hot), "--com7-retries", "1", "--expect-profile", "dark-soak"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_hot_ok.returncode == 0, f"--com7-retries 1 recovery failed:\n{p_hot_ok.stdout}\n{p_hot_ok.stderr}"
+        hot_ok_doc = json.loads(p_hot_ok.stdout)
+        assert hot_ok_doc["schema"] == "nx789j.mpss.verify.v1" and hot_ok_doc["verdict"] == "PASS"
+        assert int(mock_state.read_text(encoding="utf-8").strip()) == 4  # 1 transient fail + 3 readonly sysctl calls
+
+        # With --com7-retries 0, first transient busy MUST fail cleanly (rc=2)
+        mock_state.write_text("0", encoding="utf-8")
+        p_hot_nr = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7", "COM7",
+             "--hot-py", str(mock_hot), "--com7-retries", "0", "--expect-profile", "dark-soak"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_hot_nr.returncode == 2 and json.loads(p_hot_nr.stdout)["verdict"] == "FAIL"
+        assert int(mock_state.read_text(encoding="utf-8").strip()) == 1
+
+        # Port injection guard MUST block before spawning mock_hot
+        mock_state.write_text("0", encoding="utf-8")
+        p_bad_port = subprocess.run(
+            [sys.executable, str(VERIFY_LIVE_PY), "--com7", "COM7;id", "--hot-py", str(mock_hot)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_bad_port.returncode == 2 and json.loads(p_bad_port.stdout)["verdict"] == "FAIL"
+        assert int(mock_state.read_text(encoding="utf-8").strip()) == 0
+
     print(
-        f"  [PASS] Wave 8-11 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
-        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial replay + --compare diff + HTML/SVG/MD XSS-safe reports + 5/5 C->Py E2E"
+        f"  [PASS] Wave 8-13 verify_mpss_live.py offline suite ({v_doc['checks_passed']}/{v_doc['checks_passed']} checks, "
+        f"{len(v_doc['negative_guards'])} negative guards CAUGHT) + COM6 serial + --compare diff + --com7-retries E2E + long-soak guard evolution + HTML/SVG/MD reports"
     )
 
 
