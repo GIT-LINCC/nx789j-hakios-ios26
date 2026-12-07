@@ -1106,7 +1106,7 @@ STATIC VOID DrawDiagBadge (VISOR_UI_CTX *Ctx, UINT32 *Buf, UINT32 Page, UINT32 S
   INT32  MaxPw = (INT32)W - 120;
   INT32  MaxTw = MaxPw - 76;
   CHAR8  Fit[96];
-  AsciiStrCpyS (Fit, sizeof (Fit), Ctx->DiagBadge);
+  AsciiStrnCpyS (Fit, sizeof (Fit), Ctx->DiagBadge, sizeof (Fit) - 1U);
   UINTN  Len = AsciiStrLen (Fit);
   while (Len > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 19) > MaxTw) {
     Len--;
@@ -1464,7 +1464,7 @@ STATIC VOID DrawDynamicStatus (
   INT32 Ratio1000 = -1;
 
   if (StatusOverride != NULL && StatusOverride[0] != 0) {
-    AsciiStrCpyS (Status, sizeof (Status), StatusOverride);
+    AsciiStrnCpyS (Status, sizeof (Status), StatusOverride, sizeof (Status) - 1U);
     if (ProgressPct >= 0) {
       if (ProgressPct > 100) ProgressPct = 100;
       Ratio1000 = ProgressPct * 10;
@@ -2086,7 +2086,7 @@ VisorUiInit (
   ClearGlyphCache ();
   Ctx->Fb = Fb; Ctx->Width = Width; Ctx->Height = Height; Ctx->Stride = Stride;
   Ctx->PrecheckOk = PrecheckOk;
-  if (PrecheckSub != NULL && PrecheckSub[0] != 0) AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), PrecheckSub);
+  if (PrecheckSub != NULL && PrecheckSub[0] != 0) AsciiStrnCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), PrecheckSub, sizeof (Ctx->IosSub) - 1U);
   else AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), "HakiOS XNU  \xB7  vendor_boot_a");
   AsciiStrCpyS (Ctx->AndroidSub, sizeof (Ctx->AndroidSub), "Stock OS  \xB7  Direct Boot (<1s)");
   Ctx->TelemetryPill[0] = 0;
@@ -2250,14 +2250,14 @@ VisorUiSetTelemetry (
 {
   if (Ctx == NULL) return;
   if (TelemetryText != NULL) {
-    AsciiStrCpyS (Ctx->TelemetryPill, sizeof (Ctx->TelemetryPill), TelemetryText);
+    AsciiStrnCpyS (Ctx->TelemetryPill, sizeof (Ctx->TelemetryPill), TelemetryText, sizeof (Ctx->TelemetryPill) - 1U);
   }
   if (AndroidSub != NULL && AndroidSub[0] != 0) {
-    AsciiStrCpyS (Ctx->AndroidSub, sizeof (Ctx->AndroidSub), AndroidSub);
+    AsciiStrnCpyS (Ctx->AndroidSub, sizeof (Ctx->AndroidSub), AndroidSub, sizeof (Ctx->AndroidSub) - 1U);
     Ctx->SceneIosBuilt = FALSE;
   }
   if (IosSub != NULL && IosSub[0] != 0) {
-    AsciiStrCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), IosSub);
+    AsciiStrnCpyS (Ctx->IosSub, sizeof (Ctx->IosSub), IosSub, sizeof (Ctx->IosSub) - 1U);
     Ctx->SceneIosBuilt = FALSE;
   }
   if (LiveRepaint) {
@@ -2278,7 +2278,7 @@ VisorUiSetDiagBadge (
   if (Severity == 0U || BadgeText == NULL || BadgeText[0] == 0) {
     Ctx->DiagBadge[0] = 0;
   } else {
-    AsciiStrCpyS (Ctx->DiagBadge, sizeof (Ctx->DiagBadge), BadgeText);
+    AsciiStrnCpyS (Ctx->DiagBadge, sizeof (Ctx->DiagBadge), BadgeText, sizeof (Ctx->DiagBadge) - 1U);
   }
   if (LiveRepaint) {
     RepaintTelemetryAndDiagBand (Ctx);
@@ -2338,7 +2338,8 @@ VisorUiRenderLogModal (
   IN     BOOLEAN       Animate
   )
 {
-  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL ||
+      Ctx->Width < 320U || Ctx->Height < 480U) return;
   if (PageCount == 0U) PageCount = 1U;
   if (PageIdx >= PageCount) PageIdx = PageCount - 1U;
   UINT32 W = Ctx->Width, H = Ctx->Height;
@@ -2367,13 +2368,27 @@ VisorUiRenderLogModal (
   DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, "Last Boot Log (RO)",
                        Mx, Mw, My + 96, P->OnSurface, 64, 255);
   if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
-    UINTN Hw = TextWidthPx (&gVisorFontMono, HeaderMeta, 20);
+    CHAR8 FitMeta[96];
+    INT32 MaxPw = Mw - 64;
+    INT32 MaxTw = (MaxPw > 56) ? (MaxPw - 52) : 64;
+    AsciiStrnCpyS (FitMeta, sizeof (FitMeta), HeaderMeta, sizeof (FitMeta) - 1U);
+    UINTN Mlen = AsciiStrLen (FitMeta);
+    while (Mlen > 8U && (INT32)TextWidthPx (&gVisorFontMono, FitMeta, 20) > MaxTw) {
+      Mlen--;
+      FitMeta[Mlen] = 0;
+      if (Mlen >= 3U) {
+        FitMeta[Mlen - 3U] = '.';
+        FitMeta[Mlen - 2U] = '.';
+        FitMeta[Mlen - 1U] = '.';
+      }
+    }
+    UINTN Hw = TextWidthPx (&gVisorFontMono, FitMeta, 20);
     INT32 Pw = (INT32)Hw + 52;
-    if (Pw > Mw - 64) Pw = Mw - 64;
+    if (Pw > MaxPw) Pw = MaxPw;
     INT32 Px = Mx + (Mw - Pw) / 2;
     FillRoundRectBuf   (Buf, W, H, Px, My + 188, Pw, 44, 22, P->SurfContHigh, 240);
     StrokeRoundRectBuf (Buf, W, H, Px, My + 188, Pw, 44, 22, 1, P->OutlineVar, 200);
-    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, HeaderMeta, Px, Pw, My + 200, P->OnSurfaceVar, 20, 240);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, FitMeta, Px, Pw, My + 200, P->OnSurfaceVar, 20, 240);
   }
 
   /* 3. Monospace 12-line terminal pane */
@@ -2414,7 +2429,9 @@ VisorUiRenderLogModal (
 
       CHAR8 Fit[80];
       CONST CHAR8 *SrcLine = LinesFlat + (UINTN)i * LineStride;
-      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, sizeof (Fit) - 1U);
+      UINTN MaxCopy = (LineStride > 1U && (UINTN)(LineStride - 1U) < (sizeof (Fit) - 1U))
+                      ? (UINTN)(LineStride - 1U) : (sizeof (Fit) - 1U);
+      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, MaxCopy);
       UINTN Flen = AsciiStrLen (Fit);
       while (Flen > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 21) > MaxTextW) {
         Flen--;
@@ -2478,7 +2495,8 @@ VisorUiRenderPreflightModal (
   IN     BOOLEAN       Animate
   )
 {
-  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL) return;
+  if (Ctx == NULL || Ctx->BackBuf == NULL || Ctx->TargetBuf == NULL ||
+      Ctx->Width < 320U || Ctx->Height < 480U) return;
   if (PageCount == 0U) PageCount = 1U;
   if (PageIdx >= PageCount) PageIdx = PageCount - 1U;
   UINT32 W = Ctx->Width, H = Ctx->Height;
@@ -2508,13 +2526,27 @@ VisorUiRenderPreflightModal (
   DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, SubBanner, Mx, Mw, My + 52, P->Primary, 21, 235);
   DrawTextCenteredBuf (Ctx, Buf, &gVisorFontSans, Title, Mx, Mw, My + ((PageIdx >= 2U) ? 104 : 96), P->OnSurface, TitleSize, 255);
   if (HeaderMeta != NULL && HeaderMeta[0] != 0) {
-    UINTN Hw = TextWidthPx (&gVisorFontMono, HeaderMeta, 20);
+    CHAR8 FitMeta[96];
+    INT32 MaxPw = Mw - 64;
+    INT32 MaxTw = (MaxPw > 56) ? (MaxPw - 52) : 64;
+    AsciiStrnCpyS (FitMeta, sizeof (FitMeta), HeaderMeta, sizeof (FitMeta) - 1U);
+    UINTN Mlen = AsciiStrLen (FitMeta);
+    while (Mlen > 8U && (INT32)TextWidthPx (&gVisorFontMono, FitMeta, 20) > MaxTw) {
+      Mlen--;
+      FitMeta[Mlen] = 0;
+      if (Mlen >= 3U) {
+        FitMeta[Mlen - 3U] = '.';
+        FitMeta[Mlen - 2U] = '.';
+        FitMeta[Mlen - 1U] = '.';
+      }
+    }
+    UINTN Hw = TextWidthPx (&gVisorFontMono, FitMeta, 20);
     INT32 Pw = (INT32)Hw + 52;
-    if (Pw > Mw - 64) Pw = Mw - 64;
+    if (Pw > MaxPw) Pw = MaxPw;
     INT32 Px = Mx + (Mw - Pw) / 2;
     FillRoundRectBuf   (Buf, W, H, Px, My + 188, Pw, 44, 22, P->SurfContHigh, 240);
     StrokeRoundRectBuf (Buf, W, H, Px, My + 188, Pw, 44, 22, 1, P->OutlineVar, 200);
-    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, HeaderMeta, Px, Pw, My + 200, P->OnSurfaceVar, 20, 240);
+    DrawTextCenteredBuf (Ctx, Buf, &gVisorFontMono, FitMeta, Px, Pw, My + 200, P->OnSurfaceVar, 20, 240);
   }
 
   INT32 Tx = Mx + 32, Ty = My + 266, Tw = Mw - 64, Th = 1364;
@@ -2554,7 +2586,9 @@ VisorUiRenderPreflightModal (
 
       CHAR8 Fit[84];
       CONST CHAR8 *SrcLine = LinesFlat + (UINTN)i * LineStride;
-      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, sizeof (Fit) - 1U);
+      UINTN MaxCopy = (LineStride > 1U && (UINTN)(LineStride - 1U) < (sizeof (Fit) - 1U))
+                      ? (UINTN)(LineStride - 1U) : (sizeof (Fit) - 1U);
+      AsciiStrnCpyS (Fit, sizeof (Fit), SrcLine, MaxCopy);
       UINTN Flen = AsciiStrLen (Fit);
       while (Flen > 8U && (INT32)TextWidthPx (&gVisorFontMono, Fit, 21) > MaxTextW) {
         Flen--; Fit[Flen] = 0;

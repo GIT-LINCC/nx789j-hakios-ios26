@@ -81,6 +81,8 @@ HANDOFF_MAGIC_BYTES = struct.pack("<Q", HANDOFF_MAGIC_U64)
 TRAMPOLINE_PA = 0xA75FE000
 TRAMPOLINE_SIZE = 0x1000
 PAGE_SIZE = 4096
+BOOTSHIM_WARN_HEADROOM_BYTES = 128
+BOOTSHIM_DEFAULT_MIN_HEADROOM_BYTES = 64
 FD_OFFSET = 0x1000
 FD_SIZE = 0x300000
 ANDROID_KERNEL_OFFSET = 0x400000
@@ -183,11 +185,13 @@ def verify_boot_image(
         return {"ok": False, "errors": [f"Image file not found: {image_path}"]}
 
     img_bytes = image_path.read_bytes()
+    warnings: List[str] = []
     res: Dict[str, Any] = {
         "ok": False,
         "image_path": str(image_path),
         "image_bytes": len(img_bytes),
         "image_sha256": sha256_bytes(img_bytes),
+        "warnings": warnings,
         "errors": errors,
     }
 
@@ -227,8 +231,14 @@ def verify_boot_image(
     shim_text_off, shim_img_size, shim_flags = struct.unpack_from("<QQQ", shim, 0x08)
     shim_magic = shim[0x38:0x3C]
     shim_used = len(shim.rstrip(b"\x00"))
+    shim_headroom = FD_OFFSET - shim_used
+    shim_low = 0 <= shim_headroom < BOOTSHIM_WARN_HEADROOM_BYTES
     res["bootshim"] = {
         "used_bytes": shim_used,
+        "max_bytes": FD_OFFSET,
+        "headroom_bytes": shim_headroom,
+        "utilization_pct": round((shim_used * 100.0) / FD_OFFSET, 1),
+        "headroom_low": shim_low,
         "magic": shim_magic.decode("ascii", errors="replace"),
         "image_size": shim_img_size,
         "flags": shim_flags,
@@ -243,6 +253,11 @@ def verify_boot_image(
         errors.append(f"BootShim text_offset non-zero ({shim_text_off:#x})")
     if shim_used > FD_OFFSET:
         errors.append(f"BootShim exceeds 4096 B ({shim_used} B)")
+    elif shim_low:
+        warnings.append(
+            f"BootShim headroom low: {shim_used} B / {FD_OFFSET} B "
+            f"(only {shim_headroom} B free < {BOOTSHIM_WARN_HEADROOM_BYTES} B threshold)"
+        )
     if not res["bootshim"]["has_db_shim_tag"]:
         errors.append("BootShim missing '[DB_SHIM]' RAMOOPS diagnostic tag")
     if not res["bootshim"]["has_handoff_magic"]:
@@ -403,6 +418,7 @@ def verify_handoff_snapshot(
 
     if magic != HANDOFF_MAGIC_U64:
         errors.append(f"Bad handoff magic: {magic:#018x} != {HANDOFF_MAGIC_U64:#018x}")
+    res["checksum_match"] = (csum == exp_csum)
     if csum != exp_csum:
         errors.append(f"Handoff checksum mismatch: {csum:#018x} != {exp_csum:#018x}")
     if fdt_pa < 0x80000000 or fdt_pa >= 0xFFE00000 or (fdt_pa & 3) != 0:
@@ -425,13 +441,18 @@ def verify_handoff_snapshot(
     if _ranges_overlap(fdt_pa, fdt_sz, TRAMPOLINE_PA, TRAMPOLINE_SIZE):
         errors.append("FDT overlaps PIC trampoline page 0xA75FE000")
 
+    res["image_cross_check"] = "skip"
     if image_audit and image_audit.get("ok") and "android_kernel" in image_audit:
         ak = image_audit["android_kernel"]
+        cross_ok = True
         if ak["bytes"] != and_bytes:
             errors.append(f"Handoff android_bytes ({and_bytes}) != image embedded kernel ({ak['bytes']})")
+            cross_ok = False
         exp_img_sz = align_up(max(ak["image_size"], ak["bytes"]), 0x10000)
         if exp_img_sz != and_img_sz:
             errors.append(f"Handoff android_image_size ({and_img_sz:#x}) != image aligned image_size ({exp_img_sz:#x})")
+            cross_ok = False
+        res["image_cross_check"] = "pass" if cross_ok else "fail"
 
     res["ok"] = len(errors) == 0
     return res
@@ -863,12 +884,19 @@ def capture_serial_stream(
     line_buf = bytearray()
     chunks_read = 0
     stopped_on: Optional[str] = None
+    partial_match_mk: Optional[str] = None
+    partial_match_at: Optional[float] = None
 
     try:
         while time.monotonic() < deadline and len(raw) < max_bytes:
             chunk = transport.read(min(4096, max_bytes - len(raw)))
             if not chunk:
                 if eof_on_empty:
+                    if stopped_on is None and partial_match_mk is not None:
+                        stopped_on = partial_match_mk
+                    break
+                if partial_match_at is not None and (time.monotonic() - partial_match_at) >= 0.25:
+                    stopped_on = partial_match_mk
                     break
                 time.sleep(0.01)
                 continue
@@ -888,6 +916,20 @@ def capture_serial_stream(
                         break
                 if stopped_on is not None:
                     break
+                if len(line_buf) > 4096:
+                    del line_buf[:-4096]
+                if line_buf:
+                    tail_s = bytes(line_buf).decode("utf-8", errors="replace")
+                    matched_tail = next((mk for mk in stop_markers if mk in tail_s), None)
+                    if matched_tail is not None:
+                        if partial_match_mk is None:
+                            partial_match_mk = matched_tail
+                            partial_match_at = time.monotonic()
+                    else:
+                        partial_match_mk = None
+                        partial_match_at = None
+        if stopped_on is None and partial_match_mk is not None:
+            stopped_on = partial_match_mk
     finally:
         try:
             transport.close()
@@ -1362,13 +1404,17 @@ def run_live_slot_a_trial(
 
     pre_b = _su_text(serial, "sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b")
     pre_hashes = {ln.split()[1].rsplit("/", 1)[-1]: ln.split()[0].lower() for ln in pre_b.splitlines() if ln.strip()}
+    allow_custom_b = bool(getattr(args, "allow_custom_boot_b", False))
     manifest_p = backup_dir / "sha256sums.json"
     if manifest_p.is_file():
         parts = json.loads(manifest_p.read_text(encoding="utf-8")).get("partitions", {})
         for k in ("boot_b", "vendor_boot_b"):
+            if k == "boot_b" and allow_custom_b:
+                continue
             if k in parts and pre_hashes.get(k) != str(parts[k]["sha256"]).lower():
                 raise SystemExit(f"CRITICAL: pre-trial {k} SHA mismatch vs backup manifest!")
 
+    img_sha = (report.get("image_audit") or {}).get("image_sha256") or sha256_file(args.image.resolve())
     deploy_cmd = [
         sys.executable,
         str(repo_root / "dualboot" / "scripts" / "deploy_dualboot.py"),
@@ -1376,24 +1422,42 @@ def run_live_slot_a_trial(
         "slot-a",
         "--image",
         str(args.image.resolve()),
+        "--expected-sha256",
+        str(img_sha),
         "--backup-dir",
         str(backup_dir),
         "--serial",
         serial,
     ]
+    if allow_custom_b:
+        deploy_cmd.append("--allow-custom-boot-b")
     if args.no_reboot:
         deploy_cmd.append("--no-reboot")
 
     print(f"[verify-v10] Invoking deploy_dualboot.py --mode slot-a on {serial}...", flush=True)
     subprocess.run(deploy_cmd, check=True)
-    report["live"] = {"serial": serial, "pre_b_hashes": pre_hashes, "deployed_slot_a": True}
+    live_errors: List[str] = []
+    report["live"] = {
+        "serial": serial,
+        "pre_b_hashes": pre_hashes,
+        "expected_image_sha256": str(img_sha),
+        "deployed_slot_a": True,
+        "errors": live_errors,
+    }
 
     if not args.no_reboot and args.serial_port:
         stop_mks: Optional[Tuple[str, ...]] = None
         if args.expect_outcome == "direct-android":
-            stop_mks = ("[DualBoot-v10] Direct Android handoff:",)
+            stop_mks = (
+                "[DualBoot-v10] Direct Android handoff:",
+                "[DualBoot-WDT]",
+                "Android warm-reboot fallback:",
+            )
         elif args.expect_outcome == "ios":
-            stop_mks = ("Starting HakiOS loader.efi",)
+            stop_mks = (
+                "Starting HakiOS loader.efi",
+                "DualBootToIos failed:",
+            )
         elif args.expect_outcome in ("menu", "panic-badge"):
             stop_mks = ("[DualBoot-Diag]",)
         try:
@@ -1408,10 +1472,18 @@ def run_live_slot_a_trial(
             )
             cdc_meta["port"] = resolved_port
             report["live"]["serial_capture"] = cdc_meta
+            if not cdc_meta.get("zero_writes", False):
+                live_errors.append("Read-only serial capture transport recorded non-zero writes")
             if cdc_txt:
-                report["live"]["serial_log_audit"] = analyze_v10_boot_log(cdc_txt, expect_outcome=args.expect_outcome)
+                sla = analyze_v10_boot_log(cdc_txt, expect_outcome=args.expect_outcome)
+                report["live"]["serial_log_audit"] = sla
+                if not sla["ok"]:
+                    live_errors.extend(f"serial_log: {e}" for e in sla.get("errors", ["audit failed"]))
+            else:
+                live_errors.append("Serial/USB-CDC capture returned 0 bytes")
         except Exception as exc:
             report["live"]["serial_capture_error"] = str(exc)
+            live_errors.append(f"serial_capture_error: {exc}")
 
     if not args.no_reboot and args.wait_return_sec > 0:
         print(f"[verify-v10] Waiting up to {args.wait_return_sec}s for NX789J return to Android _b...", flush=True)
@@ -1430,22 +1502,47 @@ def run_live_slot_a_trial(
             time.sleep(3.0)
         if not returned:
             report["live"]["returned_to_b"] = False
+            live_errors.append(f"Timed out after {args.wait_return_sec}s waiting for Android _b return")
+            report["live"]["ok"] = False
+            if "log_audit" not in report and "serial_log_audit" in report["live"]:
+                report["log_audit"] = report["live"]["serial_log_audit"]
             return 1
 
+        report["live"]["returned_to_b"] = True
         post_b = _su_text(serial, "sha256sum /dev/block/by-name/boot_b /dev/block/by-name/vendor_boot_b")
         post_hashes = {ln.split()[1].rsplit("/", 1)[-1]: ln.split()[0].lower() for ln in post_b.splitlines() if ln.strip()}
         report["live"]["post_b_hashes"] = post_hashes
         report["live"]["b_unchanged"] = (post_hashes == pre_hashes)
         if post_hashes != pre_hashes:
+            report["boot_b_intact"] = False
+            live_errors.append(f"CRITICAL: Slot B hash changed after trial! pre={pre_hashes} post={post_hashes}")
+            report["live"]["ok"] = False
             raise SystemExit(f"CRITICAL: Slot B hash changed after trial! pre={pre_hashes} post={post_hashes}")
 
-        pstore_raw = _su_bytes(serial, "cat /sys/fs/pstore/console-ramoops-0 2>/dev/null || true")
+        pstore_raw = _su_bytes(
+            serial,
+            "if [ -r /sys/fs/pstore/console-ramoops-0 ]; then cat /sys/fs/pstore/console-ramoops-0; "
+            "elif [ -r /sys/fs/pstore/console-ramoops ]; then cat /sys/fs/pstore/console-ramoops; fi",
+        )
         if pstore_raw:
-            log_txt, meta = decode_ramoops_bytes(pstore_raw)
-            report["live"]["pstore_meta"] = meta
-            report["log_audit"] = analyze_v10_boot_log(log_txt, expect_outcome=args.expect_outcome)
-            if not report["log_audit"]["ok"]:
-                return 1
+            try:
+                log_txt, meta = decode_ramoops_bytes(pstore_raw)
+            except Exception as exc:
+                report["ramoops_audit"] = {"ok": False, "errors": [f"pstore decode failed: {exc}"]}
+                live_errors.append(f"pstore_decode: {exc}")
+            else:
+                report["live"]["pstore_meta"] = meta
+                report["log_audit"] = analyze_v10_boot_log(log_txt, expect_outcome=args.expect_outcome)
+                if not report["log_audit"]["ok"]:
+                    live_errors.extend(f"pstore_log: {e}" for e in report["log_audit"].get("errors", ["audit failed"]))
+
+    if "log_audit" not in report and "serial_log_audit" in report["live"]:
+        report["log_audit"] = report["live"]["serial_log_audit"]
+
+    report["live"]["ok"] = len(live_errors) == 0
+    if live_errors:
+        print("VERIFY_V10_SLOT_A_LIVE_FAIL", file=sys.stderr, flush=True)
+        return 1
 
     print("VERIFY_V10_SLOT_A_LIVE_PASS", flush=True)
     return 0
@@ -1604,6 +1701,19 @@ def finalize_report_summary(report: Dict[str, Any]) -> None:
             report["boot_a_retries_armed"] = gpt["boot_a_retries_armed"]
     else:
         report.setdefault("boot_b_intact", True)
+    live = report.get("live")
+    if isinstance(live, dict):
+        if live.get("b_unchanged") is False:
+            report["boot_b_intact"] = False
+        if "ok" in live:
+            live_ok = bool(live["ok"])
+            checks["live"] = "pass" if live_ok else "fail"
+            if live_ok:
+                passed_cnt += 1
+            else:
+                failed_cnt += 1
+                for lerr in live.get("errors", []):
+                    agg_errors.append(f"[live] {lerr}")
     report["lun5_touched"] = False
     report["verdict"] = "PASS" if (bool(report.get("ok")) and failed_cnt == 0 and not agg_errors) else "FAIL"
     report["checks"] = checks
@@ -1664,11 +1774,13 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         fd = img.get("uefi_fd", {})
         ak = img.get("android_kernel", {})
         sm = img.get("stock_match", {})
+        bs_used = bs.get("used_bytes", 0)
+        bs_hr = bs.get("headroom_bytes", (FD_OFFSET - bs_used) if isinstance(bs_used, int) else "-")
         rows = [
             ("Image Path", img.get("image_path", "-")),
             ("Size / Header", f"{_fmt_val(img.get('image_bytes', 0), ' B')} (Android v{img.get('header_version', '?')})"),
             ("Image SHA-256", img.get("image_sha256", "-")),
-            ("BootShim", f"{_fmt_val(bs.get('used_bytes', 0), ' B')} <= 4096 B | NXDBHFV9={bs.get('has_handoff_magic', False)}"),
+            ("BootShim", f"{_fmt_val(bs_used, ' B')} <= 4096 B (headroom={_fmt_val(bs_hr, ' B')}) | NXDBHFV9={bs.get('has_handoff_magic', False)}"),
             ("SILICIUM_UEFI.fd", f"{_fmt_val(fd.get('bytes', 0), ' B')} | free_tail={_fmt_val(fd.get('free_tail_bytes', 0), ' B')} | SHA={str(fd.get('sha256', '-'))[:16]}..."),
             ("Android GKI Kernel", f"{_fmt_val(ak.get('bytes', 0), ' B')} | image_size={_fmt_val(ak.get('image_size', 0), ' B')} | magic={ak.get('magic', '-')}"),
             ("Stock Match", f"kernel={sm.get('kernel_match', 'n/a')} ramdisk={sm.get('ramdisk_match', 'n/a')} avb={sm.get('avb_match', 'n/a')}" if sm else "skip"),
@@ -1678,16 +1790,23 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
 
     vb = report.get("vendor_boot_a_audit")
     if isinstance(vb, dict):
-        ents = vb.get("xnup_entries", [])
+        ents = vb.get("entries") if isinstance(vb.get("entries"), list) else vb.get("xnup_entries", [])
         ent_summary = ", ".join(f"{e.get('name', '?')} ({_fmt_val(e.get('size', 0), ' B')})" for e in ents[:8]) or "none"
-        le = vb.get("loader_efi", {})
-        xnup_off = vb.get("xnup_offset", 0)
+        le = vb.get("loader_efi") or {}
+        vbh = vb.get("vndrboot") or {}
+        xn = vb.get("xnup") or {}
+        xnup_off = vbh.get("xnup_offset", vb.get("xnup_offset", 0))
         xnup_off_s = f"0x{xnup_off:x}" if isinstance(xnup_off, int) else str(xnup_off)
+        vb_bytes = vb.get("bytes", vb.get("image_bytes", 0))
+        vb_ver = vbh.get("header_version", vb.get("header_version", "?"))
+        vb_page = vbh.get("page_size", vb.get("page_size", "?"))
+        vb_sha = vb.get("sha256", vb.get("image_sha256", "-"))
+        xn_sz = xn.get("size", vb.get("xnup_size", 0))
         rows = [
             ("vendor_boot_a Path", vb.get("vendor_boot_path", "-")),
-            ("Size / Header", f"{_fmt_val(vb.get('image_bytes', 0), ' B')} (VNDRBOOT v{vb.get('header_version', '?')}, page={vb.get('page_size', '?')})"),
-            ("SHA-256", vb.get("image_sha256", "-")),
-            ("XNUP Container", f"offset={xnup_off_s} size={_fmt_val(vb.get('xnup_size', 0), ' B')} entries={len(ents)}"),
+            ("Size / Header", f"{_fmt_val(vb_bytes, ' B')} (VNDRBOOT v{vb_ver}, page={vb_page})"),
+            ("SHA-256", vb_sha),
+            ("XNUP Container", f"offset={xnup_off_s} size={_fmt_val(xn_sz, ' B')} entries={len(ents)}"),
             ("Entries", ent_summary),
             ("loader.efi PE/COFF", f"machine={le.get('pe_machine', 'n/a')} size={_fmt_val(le.get('size', 0), ' B')}" if le else "missing"),
         ]
@@ -1736,11 +1855,22 @@ def render_preflight_html_report(report: Dict[str, Any]) -> str:
         diag = lg.get("diag") or {}
         pf = lg.get("preflight") or {}
         san = lg.get("sanitization") or {}
+        wdt_list = lg.get("wdt_telemetry") or []
+        wdt_str = (
+            ", ".join(
+                f"reason={w.get('reason', '?')} banks=0x{int(w.get('banks_mask', 0)):x} "
+                f"verify={w.get('verify_a', 0)}/{w.get('verify_b', 0)} mode={w.get('mode', '?')}"
+                for w in wdt_list[:3]
+            )
+            if wdt_list
+            else "none"
+        )
         rows = [
             ("Expected Outcome / Mode", f"{lg.get('expect_outcome', 'any')} | mode={lg.get('dualboot_mode', 'dualboot-v10')}"),
             ("COM6 Sanitization", f"ansi_stripped={san.get('ansi_stripped', 0)} ctrl_stripped={san.get('ctrl_stripped', 0)}"),
             ("BootShim Acts", ", ".join(lg.get("shim_acts", [])) or "none"),
             ("Direct Android Handoff", f"prejump={lg.get('prejump_pass', False)} direct={lg.get('direct_handoff', False)} warm_fallback={lg.get('warm_fallback', False)}"),
+            ("[DualBoot-WDT]", wdt_str),
             ("[DualBoot-Diag]", f"ro={diag.get('ro', '-')} sev={diag.get('sev', '-')} kind={diag.get('kind', '-')} summary={diag.get('summary', '-')}"),
             ("[DualBoot-Preflight]", f"ro={pf.get('ro', '-')} direct={pf.get('direct', '-')} hdr={pf.get('hdr', '-')} fdt={pf.get('fdt', '-')} kern={pf.get('kern', '-')} slotA_try={pf.get('slot_a_tries', '-')} slotB_safe={pf.get('slot_b_safe', '-')}" if pf else "not present"),
             ("Panics (Prior / Current)", f"{lg.get('prior_panics_count', 0)} / {lg.get('current_panics_count', 0)}"),
@@ -1877,12 +2007,14 @@ def render_preflight_markdown_report(report: Dict[str, Any]) -> str:
         bs = img.get("bootshim", {})
         fd = img.get("uefi_fd", {})
         ak = img.get("android_kernel", {})
+        bs_used = bs.get("used_bytes", 0)
+        bs_hr = bs.get("headroom_bytes", (FD_OFFSET - bs_used) if isinstance(bs_used, int) else "-")
         lines += [
             "## `boot_a` Image Audit",
             "",
             f"- Path: `{img.get('image_path', '-')}` (`{_fmt_val(img.get('image_bytes', 0), ' B')}`, Android v`{img.get('header_version', '?')}`)",
             f"- SHA-256: `{img.get('image_sha256', '-')}`",
-            f"- BootShim: `{bs.get('used_bytes', 0)} B <= 4096 B` (`NXDBHFV9={bs.get('has_handoff_magic', False)}`)",
+            f"- BootShim: `{bs_used} B <= 4096 B` (`headroom={bs_hr} B`, `NXDBHFV9={bs.get('has_handoff_magic', False)}`)",
             f"- `SILICIUM_UEFI.fd`: `{_fmt_val(fd.get('bytes', 0), ' B')}` (free tail `{_fmt_val(fd.get('free_tail_bytes', 0), ' B')}`)",
             f"- GKI Kernel: `{_fmt_val(ak.get('bytes', 0), ' B')}` (`magic={ak.get('magic', '-')}`, `image_size={_fmt_val(ak.get('image_size', 0), ' B')}`)",
             "",
@@ -1890,12 +2022,16 @@ def render_preflight_markdown_report(report: Dict[str, Any]) -> str:
 
     vb = report.get("vendor_boot_a_audit")
     if isinstance(vb, dict):
-        le = vb.get("loader_efi", {})
+        ents = vb.get("entries") if isinstance(vb.get("entries"), list) else vb.get("xnup_entries", [])
+        le = vb.get("loader_efi") or {}
+        vbh = vb.get("vndrboot") or {}
+        vb_bytes = vb.get("bytes", vb.get("image_bytes", 0))
+        vb_ver = vbh.get("header_version", vb.get("header_version", "?"))
         lines += [
             "## `vendor_boot_a` XNUP Audit",
             "",
-            f"- Path: `{vb.get('vendor_boot_path', '-')}` (`{_fmt_val(vb.get('image_bytes', 0), ' B')}`, `VNDRBOOT` v`{vb.get('header_version', '?')}`)",
-            f"- `XNUP` entries: `{len(vb.get('xnup_entries', []))}` | `loader.efi`: `machine={le.get('pe_machine', 'n/a')}` (`{_fmt_val(le.get('size', 0), ' B')}`)",
+            f"- Path: `{vb.get('vendor_boot_path', '-')}` (`{_fmt_val(vb_bytes, ' B')}`, `VNDRBOOT` v`{vb_ver}`)",
+            f"- `XNUP` entries: `{len(ents)}` | `loader.efi`: `machine={le.get('pe_machine', 'n/a')}` (`{_fmt_val(le.get('size', 0), ' B')}`)",
             "",
         ]
 
@@ -1919,6 +2055,24 @@ def render_preflight_markdown_report(report: Dict[str, Any]) -> str:
             f"- SHA-256: `{bd.get('sha256', '-')}` | Contract strings: `{len(bd.get('matched_strings', []))}/{len(BDS_EFI_REQUIRED_STRINGS)}`",
             "",
         ]
+
+    lg = report.get("log_audit")
+    if isinstance(lg, dict):
+        diag = lg.get("diag") or {}
+        wdt_list = lg.get("wdt_telemetry") or []
+        lines += [
+            "## Serial / RAMOOPS Log Audit",
+            "",
+            f"- Mode: `{lg.get('dualboot_mode', 'dualboot-v10')}` | Outcome: `{lg.get('expect_outcome', 'any')}` | Direct: `{lg.get('direct_handoff', False)}` | Warm-Fallback: `{lg.get('warm_fallback', False)}`",
+            f"- `[DualBoot-Diag]`: `ro={diag.get('ro', '-')}` `sev={diag.get('sev', '-')}` `kind={diag.get('kind', '-')}` | Panics (prior/cur): `{lg.get('prior_panics_count', 0)}/{lg.get('current_panics_count', 0)}`",
+        ]
+        if wdt_list:
+            w0 = wdt_list[-1]
+            lines.append(
+                f"- `[DualBoot-WDT]`: `reason={w0.get('reason', '?')}` `banks=0x{int(w0.get('banks_mask', 0)):x}` "
+                f"`verify={w0.get('verify_a', 0)}/{w0.get('verify_b', 0)}` `mode={w0.get('mode', '?')}`"
+            )
+        lines.append("")
 
     errs = report.get("errors") or []
     if errs:
@@ -3050,6 +3204,7 @@ def compare_preflight_reports(
     max_free_tail_drop: int = 262144,
     min_free_tail_bytes: int = 131072,
     allow_stock_change: bool = False,
+    min_bootshim_headroom: int = BOOTSHIM_DEFAULT_MIN_HEADROOM_BYTES,
 ) -> Dict[str, Any]:
     """Compare two DualBoot v10 preflight JSON verdicts and flag any size/integrity/safety regression."""
     regressions: List[Dict[str, str]] = []
@@ -3109,8 +3264,15 @@ def compare_preflight_reports(
     if isinstance(c_shim_b, int):
         if c_shim_b > PAGE_SIZE or c_shim_b <= 0:
             add_reg("BOOTSHIM_OVERFLOW", f"BootShim used_bytes={c_shim_b} exceeds 4096 B limit")
-        elif isinstance(b_shim_b, int) and c_shim_b < b_shim_b:
-            add_imp("BOOTSHIM_SHRANK", f"BootShim shrank {b_shim_b} B -> {c_shim_b} B ({c_shim_b - b_shim_b:+d} B)")
+        else:
+            c_shim_hr = PAGE_SIZE - c_shim_b
+            if min_bootshim_headroom > 0 and c_shim_hr < min_bootshim_headroom:
+                add_reg(
+                    "BOOTSHIM_HEADROOM_LOW",
+                    f"BootShim headroom={c_shim_hr} B ({c_shim_b}/4096 B) below floor {min_bootshim_headroom} B",
+                )
+            if isinstance(b_shim_b, int) and c_shim_b < b_shim_b:
+                add_imp("BOOTSHIM_SHRANK", f"BootShim shrank {b_shim_b} B -> {c_shim_b} B ({c_shim_b - b_shim_b:+d} B)")
     if c_bs and (c_bs.get("has_handoff_magic") is False or c_bs.get("has_db_shim_tag") is False):
         add_reg("BOOTSHIM_SIGNATURE_LOST", "BootShim missing NXDBHFV9 or [DB_SHIM] tag")
 
@@ -3216,7 +3378,10 @@ def compare_preflight_reports(
         "cand_verdict": cand_verdict,
         "base_bootshim_bytes": b_shim_b,
         "cand_bootshim_bytes": c_shim_b,
+        "base_bootshim_headroom_bytes": (PAGE_SIZE - b_shim_b) if isinstance(b_shim_b, int) else None,
+        "cand_bootshim_headroom_bytes": (PAGE_SIZE - c_shim_b) if isinstance(c_shim_b, int) else None,
         "bootshim_delta_bytes": (c_shim_b - b_shim_b) if (isinstance(b_shim_b, int) and isinstance(c_shim_b, int)) else None,
+        "min_bootshim_headroom_bytes": min_bootshim_headroom,
         "base_free_tail_bytes": b_tail,
         "cand_free_tail_bytes": c_tail,
         "free_tail_delta_bytes": (c_tail - b_tail) if (isinstance(b_tail, int) and isinstance(c_tail, int)) else None,
@@ -3536,6 +3701,7 @@ def compute_dualboot_trend(
     max_free_tail_drop: int = 262144,
     min_free_tail_bytes: int = 131072,
     max_bds_efi_growth: int = 131072,
+    min_bootshim_headroom: int = BOOTSHIM_DEFAULT_MIN_HEADROOM_BYTES,
 ) -> Dict[str, Any]:
     """Compute strictly read-only multi-wave DualBoot headroom, contract & safety trend (`nx789j.dualboot.trend.v1`)."""
     points: List[Dict[str, Any]] = []
@@ -3617,8 +3783,14 @@ def compute_dualboot_trend(
         last = points[-1]
         if not last["ok"]:
             add_reg("TREND_LATEST_VERDICT_FAIL", f"latest wave={last['wave']} verdict={last['verdict']}")
-        if last["bootshim_bytes"] is not None and (last["bootshim_bytes"] > PAGE_SIZE or last["bootshim_bytes"] <= 0):
-            add_reg("TREND_BOOTSHIM_OVERFLOW", f"latest wave={last['wave']} BootShim={last['bootshim_bytes']} B > 4096 B")
+        if last["bootshim_bytes"] is not None:
+            if last["bootshim_bytes"] > PAGE_SIZE or last["bootshim_bytes"] <= 0:
+                add_reg("TREND_BOOTSHIM_OVERFLOW", f"latest wave={last['wave']} BootShim={last['bootshim_bytes']} B > 4096 B")
+            elif min_bootshim_headroom > 0 and (PAGE_SIZE - last["bootshim_bytes"]) < min_bootshim_headroom:
+                add_reg(
+                    "TREND_BOOTSHIM_HEADROOM_LOW",
+                    f"latest wave={last['wave']} BootShim headroom={PAGE_SIZE - last['bootshim_bytes']} B < floor {min_bootshim_headroom} B",
+                )
         if last["uefi_fd_free_tail_bytes"] is not None and last["uefi_fd_free_tail_bytes"] < min_free_tail_bytes:
             add_reg(
                 "TREND_FREE_TAIL_FLOOR",
@@ -3850,6 +4022,7 @@ def export_dualboot_bundle(
     max_free_tail_drop: int = 262144,
     min_free_tail_bytes: int = 131072,
     allow_stock_change: bool = False,
+    min_bootshim_headroom: int = BOOTSHIM_DEFAULT_MIN_HEADROOM_BYTES,
 ) -> Dict[str, Any]:
     """Export pure-LF, zero-CDN, SHA-256 signed DualBoot archive bundle (`nx789j.dualboot.bundle.v1`)."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -3892,6 +4065,7 @@ def export_dualboot_bundle(
             max_free_tail_drop=max_free_tail_drop,
             min_free_tail_bytes=min_free_tail_bytes,
             allow_stock_change=allow_stock_change,
+            min_bootshim_headroom=min_bootshim_headroom,
         )
         diff_json_s = (json.dumps(diff_obj, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")
         (bundle_dir / "dualboot_diff.json").write_bytes(diff_json_s.encode("utf-8"))
@@ -3923,6 +4097,7 @@ def export_dualboot_bundle(
             trend_entries,
             max_free_tail_drop=max_free_tail_drop,
             min_free_tail_bytes=min_free_tail_bytes,
+            min_bootshim_headroom=min_bootshim_headroom,
         )
         t_json_s = (json.dumps(trend_obj, indent=2, ensure_ascii=False) + "\n").replace("\r\n", "\n").replace("\r", "\n")
         (bundle_dir / "dualboot_trend.json").write_bytes(t_json_s.encode("utf-8"))
@@ -4310,6 +4485,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--backup-dir", type=Path, default=Path("./work/backup"), help="Golden backup dir (--live)")
     ap.add_argument("--serial", default=None, help="ADB serial (--live)")
     ap.add_argument("--no-reboot", action="store_true", help="Do not reboot after Slot-A flash (--live)")
+    ap.add_argument(
+        "--allow-custom-boot-b",
+        action="store_true",
+        help="With --live, allow boot_b to differ from golden backup manifest (propagated to deploy_dualboot.py; post-trial boot_b immutability still strictly enforced)",
+    )
     ap.add_argument("--wait-return-sec", type=int, default=180, help="Seconds to wait for Android _b return (--live)")
     ap.add_argument(
         "--offline-fixture",
@@ -4393,6 +4573,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         type=int,
         default=131072,
         help="Hard minimum SILICIUM_UEFI.fd free_tail_bytes floor in --compare-preflight (default: 131072 B)",
+    )
+    ap.add_argument(
+        "--min-bootshim-headroom",
+        type=int,
+        default=BOOTSHIM_DEFAULT_MIN_HEADROOM_BYTES,
+        help=f"Minimum BootShim headroom below 4096 B in --compare/--trend (default: {BOOTSHIM_DEFAULT_MIN_HEADROOM_BYTES} B; 0 disables)",
     )
     ap.add_argument(
         "--allow-stock-change",
@@ -4479,6 +4665,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             entries,
             max_free_tail_drop=args.max_free_tail_drop,
             min_free_tail_bytes=args.min_free_tail_bytes,
+            min_bootshim_headroom=args.min_bootshim_headroom,
         )
         if signed_input_tamper_errs:
             for te in signed_input_tamper_errs:
@@ -4535,6 +4722,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_free_tail_drop=args.max_free_tail_drop,
             min_free_tail_bytes=args.min_free_tail_bytes,
             allow_stock_change=args.allow_stock_change,
+            min_bootshim_headroom=args.min_bootshim_headroom,
         )
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -4584,6 +4772,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_free_tail_drop=args.max_free_tail_drop,
                 min_free_tail_bytes=args.min_free_tail_bytes,
                 allow_stock_change=args.allow_stock_change,
+                min_bootshim_headroom=args.min_bootshim_headroom,
             )
         if args.json:
             print(json.dumps(report, indent=2), flush=True)
@@ -4723,6 +4912,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 max_free_tail_drop=args.max_free_tail_drop,
                 min_free_tail_bytes=args.min_free_tail_bytes,
                 allow_stock_change=args.allow_stock_change,
+                min_bootshim_headroom=args.min_bootshim_headroom,
             )
         if args.json:
             print(json.dumps(report, indent=2), flush=True)

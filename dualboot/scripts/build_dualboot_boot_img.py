@@ -36,6 +36,8 @@ ANDROID_KERNEL_OFFSET = 0x400000
 ANDROID_TARGET_PA = 0xA8000000
 KERNEL_WIN_END = 0xB8000000
 MAX_BOOT_PARTITION_BYTES = 96 * 1024 * 1024
+BOOTSHIM_MAX_BYTES = 0x1000
+BOOTSHIM_WARN_HEADROOM_BYTES = 128
 
 
 def align_up(val: int, align: int) -> int:
@@ -384,8 +386,10 @@ def compile_bootshim(
         )
         subprocess.run([objcopy, "-O", "binary", str(shim_elf), str(shim_bin)], check=True)
         out = shim_bin.read_bytes()
-        if len(out) > 0x1000 or out[0x38:0x3C] != ARM64_IMAGE_MAGIC:
-            raise SystemExit(f"Invalid BootShim output: len={len(out)}, magic={out[0x38:0x3C]!r}")
+        if len(out) > BOOTSHIM_MAX_BYTES or out[0x38:0x3C] != ARM64_IMAGE_MAGIC:
+            raise SystemExit(
+                f"Invalid BootShim output: len={len(out)} B (max {BOOTSHIM_MAX_BYTES} B), magic={out[0x38:0x3C]!r}"
+            )
         return out
 
 
@@ -463,7 +467,19 @@ def main() -> int:
         objcopy=objcopy,
         force_android=args.force_android,
     )
-    print(f"[dualboot] Compiled BootShim.Dualboot: {len(shim_bin)} B", flush=True)
+    shim_headroom = BOOTSHIM_MAX_BYTES - len(shim_bin)
+    shim_pct = (len(shim_bin) * 100.0) / BOOTSHIM_MAX_BYTES
+    print(
+        f"[dualboot] Compiled BootShim.Dualboot: {len(shim_bin)} B / {BOOTSHIM_MAX_BYTES} B "
+        f"(headroom={shim_headroom} B, {shim_pct:.1f}%)",
+        flush=True,
+    )
+    if shim_headroom < BOOTSHIM_WARN_HEADROOM_BYTES:
+        print(
+            f"[dualboot] WARNING: BootShim headroom critically low ({shim_headroom} B < {BOOTSHIM_WARN_HEADROOM_BYTES} B)! "
+            "Compact BootShim.Dualboot.S / charger_probe.c before adding code.",
+            flush=True,
+        )
 
     blob = bytearray(ANDROID_KERNEL_OFFSET + len(kern_img))
     blob[0 : len(shim_bin)] = shim_bin

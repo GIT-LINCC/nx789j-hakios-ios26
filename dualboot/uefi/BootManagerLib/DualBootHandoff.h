@@ -283,10 +283,13 @@ typedef struct {
   DB_BOOL  HasBootError;
   DB_BOOL  SawXnuSession;
   DB_BOOL  SawOrderlyExit;
-  DB_BOOL  SlotAFailedTrial;  /* Slot A present && !Successful && (TriesRemaining==0 || Unbootable) */
-  char     LastShimAct;       /* 'U'/'A'/'C'/'R'/'F' or '?' */
-  char     PrevShimAct;       /* Previous boot [DB_SHIM] act or '?' */
-  char     Headline[76];      /* Sanitized compact panic/error/breadcrumb excerpt */
+  DB_BOOL  SawPrevWdtFallback; /* Previous boot logged [DualBoot-WDT] warm-reboot fallback (RO) */
+  DB_BOOL  PrevWdtEscalatedPsci;
+  DB_BOOL  SlotAFailedTrial;   /* Slot A present && !Successful && (TriesRemaining==0 || Unbootable) */
+  char     LastShimAct;        /* 'U'/'A'/'C'/'R'/'F' or '?' */
+  char     PrevShimAct;        /* Previous boot [DB_SHIM] act or '?' */
+  char     PrevWdtReason[36];  /* Sanitized trigger reason from prior [DualBoot-WDT] line */
+  char     Headline[76];       /* Sanitized compact panic/error/breadcrumb excerpt */
   char     BadgeText[88];     /* Formatted on-screen pill string (empty if Severity == NONE) */
   char     SerialLine[208];   /* Formatted single-line zero-self-echo serial summary */
 } DUALBOOT_DIAG_SUMMARY;
@@ -366,12 +369,13 @@ typedef struct {
   DB_BOOL  KernelWinClean;    /* 0xA8000000..+KernelWinSpan covered & zero RT/MMIO */
   DB_U64   KernelWinSpan;
   DB_BOOL  TrampWinClean;     /* 0xA75FE000 (4K) covered & zero RT/MMIO */
+  DB_BOOL  HandoffWinClean;   /* 0xA75FF800 (64B) covered & zero RT/MMIO */
   DB_BOOL  FdtWinChecked;
   DB_BOOL  FdtWinClean;       /* H->FdtPa..+FdtTotalSize covered & zero RT/MMIO */
   DB_U64   FdtPa;
   DB_U64   LiveSp;
-  DB_BOOL  SpSafe;            /* LiveSp != 0 && disjoint from trampoline & kernel window */
-  DB_BOOL  AllClean;          /* Valid && LowDmaOk && KernelWinClean && TrampWinClean && Fdt && SpSafe */
+  DB_BOOL  SpSafe;            /* LiveSp != 0 && descending+current stack disjoint from tramp/hf/kern/FDT */
+  DB_BOOL  AllClean;          /* Valid && LowDmaOk && Kernel/Tramp/Handoff/Fdt clean && SpSafe */
 } DUALBOOT_MEMMAP_SUMMARY;
 
 /* Zero-write, zero-heap live Hardware & Build Fingerprints audit (Modal Page 3) */
@@ -1790,6 +1794,18 @@ DualBootCopySanitizedExcerpt (
   for (DB_U32 i = 0U; i < SrcLen && Pos + 1U < DstCap; i++) {
     DB_U8  c = Src[i];
     if (c == '\r' || c == '\n' || c == '\0') break;
+    /* Cleanly skip bounded ANSI CSI escape sequences (\x1b[...<final>) so COM6 colors never leak */
+    if (c == 0x1BU && (i + 1U) < SrcLen && Src[i + 1U] == '[') {
+      DB_U32  j = i + 2U;
+      DB_U32  Lim = (SrcLen < (j + 16U)) ? SrcLen : (j + 16U);
+      while (j < Lim && ((Src[j] >= '0' && Src[j] <= '9') || Src[j] == ';' || Src[j] == '?')) {
+        j++;
+      }
+      if (j < SrcLen && Src[j] >= 0x40U && Src[j] <= 0x7EU) {
+        i = j;
+        continue;
+      }
+    }
     if (c == '"' || c == '\'') continue;
     if (c < 0x20U || c > 0x7EU) {
       if (!PrevSpace && Pos + 1U < DstCap) {
@@ -1893,11 +1909,14 @@ DualBootAnalyzeLinearLogRo (
   Out->PrevSegBytes   = 0U;
   Out->HasPanic       = DB_FALSE;
   Out->HasBootError   = DB_FALSE;
-  Out->SawXnuSession  = DB_FALSE;
-  Out->SawOrderlyExit = DB_FALSE;
-  Out->LastShimAct    = '?';
-  Out->PrevShimAct    = '?';
-  Out->Headline[0]    = '\0';
+  Out->SawXnuSession        = DB_FALSE;
+  Out->SawOrderlyExit       = DB_FALSE;
+  Out->SawPrevWdtFallback   = DB_FALSE;
+  Out->PrevWdtEscalatedPsci = DB_FALSE;
+  Out->LastShimAct          = '?';
+  Out->PrevShimAct          = '?';
+  Out->PrevWdtReason[0]     = '\0';
+  Out->Headline[0]          = '\0';
   if (LogBuf == NULL || LogLen == 0U) return;
 
   /* Pass 1: Locate last two boot boundaries ([DB_SHIM] or single-slot [BootShim]) */
@@ -1979,10 +1998,29 @@ DualBootAnalyzeLinearLogRo (
     while (Len > 0U && LogBuf[Off + Len - 1U] == '\r') Len--;
 
     const DB_U8  *Line = LogBuf + Off;
+    if (Len > 0U && DualBootBytesFindSubstr (Line, Len, "[DualBoot-WDT]", NULL)) {
+      /* Record read-only observational prior-boot WDT fallback telemetry without setting
+       * HasPanic/HasBootError (preserves zero-self-echo immunity on clean fallback boots). */
+      DB_U32  RPos = 0U;
+      Out->SawPrevWdtFallback   = DB_TRUE;
+      Out->PrevWdtEscalatedPsci = DualBootBytesFindSubstr (Line, Len, "mode=psci", NULL);
+      if (DualBootBytesFindSubstr (Line, Len, "reason=", &RPos) && (RPos + 7U) < Len) {
+        DB_U32  ValOff = RPos + 7U;
+        DB_U32  ValLen = 0U;
+        while ((ValOff + ValLen) < Len &&
+               Line[ValOff + ValLen] != ' ' && Line[ValOff + ValLen] != '\t' &&
+               Line[ValOff + ValLen] != '\r' && Line[ValOff + ValLen] != '\n') {
+          ValLen++;
+        }
+        DualBootCopySanitizedExcerpt (Line + ValOff, ValLen, Out->PrevWdtReason,
+                                      (DB_U32)sizeof (Out->PrevWdtReason));
+      }
+      Off = (End < PrevEnd) ? (End + 1U) : PrevEnd;
+      continue;
+    }
     if (Len > 0U &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Diag]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "[DualBoot-Preflight]", NULL) &&
-        !DualBootBytesFindSubstr (Line, Len, "[DualBoot-WDT]", NULL) &&
         !DualBootBytesFindSubstr (Line, Len, "Pre-boot RO diag:", NULL))
     {
       DB_U32  Pos = 0U;
@@ -2048,6 +2086,9 @@ DualBootAnalyzeLinearLogRo (
       /* 2. Second priority: DualBoot / xnuloader fatal error lines */
       if (DualBootBytesFindSubstr (Line, Len, "Direct Android precheck failed", &Pos) ||
           DualBootBytesFindSubstr (Line, Len, "ExitBootServices failed", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "GetMemoryMap probe failed", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "OOM for ExitBootServices map", &Pos) ||
+          DualBootBytesFindSubstr (Line, Len, "lowdma self-test FAILED", &Pos) ||
           DualBootBytesFindSubstr (Line, Len, "DualBootToIos failed:", &Pos) ||
           DualBootBytesFindSubstr (Line, Len, "xnuloader: fatal", &Pos) ||
           DualBootBytesFindSubstr (Line, Len, "loader.efi not found", &Pos)) {
@@ -2213,6 +2254,9 @@ DualBootClassifyLogLineSev (
   }
   if (DualBootBytesFindSubstr (Line, Len, "Direct Android precheck failed", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "ExitBootServices failed", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "GetMemoryMap probe failed", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "OOM for ExitBootServices map", NULL) ||
+      DualBootBytesFindSubstr (Line, Len, "lowdma self-test FAILED", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "DualBootToIos failed:", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "xnuloader: fatal", NULL) ||
       DualBootBytesFindSubstr (Line, Len, "loader.efi not found", NULL)) {
@@ -2993,16 +3037,29 @@ DualBootSummarizeMemoryMapRo (
                           MapBytes, MapSize, DescSize,
                           DUALBOOT_ANDROID_TARGET_PA, KernSpan, DB_TRUE
                           );
-  Out->TrampWinClean  = DualBootMemRangeCoveredClean (
-                          MapBytes, MapSize, DescSize,
-                          DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE, DB_TRUE
-                          );
+  Out->TrampWinClean   = DualBootMemRangeCoveredClean (
+                           MapBytes, MapSize, DescSize,
+                           DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE, DB_TRUE
+                           );
+  Out->HandoffWinClean = DualBootMemRangeCoveredClean (
+                           MapBytes, MapSize, DescSize,
+                           DUALBOOT_HANDOFF_PA, sizeof (DUALBOOT_HANDOFF), DB_TRUE
+                           );
 
+  /* Align strictly with DualBootValidateMemoryMap(): check BOTH descending call frame
+   * [SpPage-8K..SpPage) and current frame [SpPage..SpPage+16K) against Trampoline,
+   * Handoff, Kernel target, and FDT (when validated). */
   if (LiveSp != 0ULL) {
     DB_U64  SpPage = LiveSp & ~0xFFFULL;
-    DB_BOOL OvTr   = DualBootRangesOverlap (SpPage, 0x4000ULL, DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE);
-    DB_BOOL OvKn   = DualBootRangesOverlap (SpPage, 0x4000ULL, DUALBOOT_ANDROID_TARGET_PA, KernSpan);
-    Out->SpSafe    = (!OvTr && !OvKn) ? DB_TRUE : DB_FALSE;
+    DB_U64  SpLow  = (SpPage >= 0x2000ULL) ? (SpPage - 0x2000ULL) : 0ULL;
+    DB_U64  SpSpan = (SpPage - SpLow) + 0x4000ULL;
+    DB_BOOL OvTr   = DualBootRangesOverlap (SpLow, SpSpan, DUALBOOT_DIRECT_TRAMP_PA, DUALBOOT_DIRECT_TRAMP_SIZE);
+    DB_BOOL OvHf   = DualBootRangesOverlap (SpLow, SpSpan, DUALBOOT_HANDOFF_PA, sizeof (DUALBOOT_HANDOFF));
+    DB_BOOL OvKn   = DualBootRangesOverlap (SpLow, SpSpan, DUALBOOT_ANDROID_TARGET_PA, KernSpan);
+    DB_BOOL OvFdt  = (Out->FdtWinChecked && H != NULL)
+                     ? DualBootRangesOverlap (SpLow, SpSpan, H->FdtPa, H->FdtTotalSize)
+                     : DB_FALSE;
+    Out->SpSafe    = (!OvTr && !OvHf && !OvKn && !OvFdt) ? DB_TRUE : DB_FALSE;
   } else {
     Out->SpSafe    = DB_FALSE;
   }
@@ -3011,6 +3068,7 @@ DualBootSummarizeMemoryMapRo (
                    Out->LowDmaOk &&
                    Out->KernelWinClean &&
                    Out->TrampWinClean &&
+                   Out->HandoffWinClean &&
                    (!Out->FdtWinChecked || Out->FdtWinClean) &&
                    Out->SpSafe) ? DB_TRUE : DB_FALSE;
   return DB_TRUE;
@@ -3141,11 +3199,12 @@ DualBootFormatMemMapDetailRo (
   }
   Row++;
 
-  /* Row 6: Independent 4 KiB Trampoline 0xA75FE000 clean coverage */
-  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "TRAMP  : 0xA75FE000 (4K)  clean=");
+  /* Row 6: Independent 4 KiB Trampoline 0xA75FE000 + 64B Handoff 0xA75FF800 clean coverage */
+  Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, 0U, "TRAMP  : 0xA75FE000 (4K) + HF  clean=");
   if (Ok) {
-    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, M->TrampWinClean ? "OK  (no RT/MMIO)" : "CONFLICT");
-    Out->LineTone[Row] = M->TrampWinClean ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
+    DB_BOOL  BothOk = (M->TrampWinClean && M->HandoffWinClean) ? DB_TRUE : DB_FALSE;
+    Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, BothOk ? "OK  (no RT/MMIO)" : "CONFLICT");
+    Out->LineTone[Row] = BothOk ? DB_PF_TONE_OK : DB_PF_TONE_FAIL;
   } else {
     Pos = DualBootBufAppendStr (Out->Lines[Row], Cap, Pos, "N/A");
     Out->LineTone[Row] = DB_PF_TONE_WARN;

@@ -342,14 +342,22 @@ static void test_charger_probe_bounds(void) {
   size_t n;
   n = build_fdt_with_bootargs(fdt, sizeof(fdt), "console=ttynull androidboot.mode=charger");
   assert(nx789j_probe_fdt_buf(fdt, n) == 1U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.bootmode = \"charger\"");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 1U);
   n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.mode=charger androidboot.mode=normal");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 0U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.bootmode=charger androidboot.mode=normal");
   assert(nx789j_probe_fdt_buf(fdt, n) == 0U);
   n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.bootmode='recovery' foo=1");
   assert(nx789j_probe_fdt_buf(fdt, n) == 2U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.mode='recovery' bar=2");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 2U);
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.fastboot=1");
+  assert(nx789j_probe_fdt_buf(fdt, n) == 2U);
   n = build_fdt_with_bootargs(fdt, sizeof(fdt), "androidboot.fastboot = \"1\"");
   assert(nx789j_probe_fdt_buf(fdt, n) == 2U);
-  /* Prefix boundary: fake key must NOT match */
-  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "xandroidboot.mode=charger androidboot.mode=chargers");
+  /* Prefix/suffix boundary: fake keys or extended values must NOT match */
+  n = build_fdt_with_bootargs(fdt, sizeof(fdt), "xandroidboot.mode=charger androidboot.mode=chargers androidboot.fastboot=10");
   assert(nx789j_probe_fdt_buf(fdt, n) == 0U);
 
   /* Malformed FDT near tail (tests pointer-past-end UB guard in FDT_BEGIN_NODE padding) */
@@ -374,13 +382,17 @@ static void test_charger_probe_bounds(void) {
   assert(nx789j_probe_bootconfig_buf(bc, bn) == 0U); /* normal Android boot */
   bn = build_bootconfig_blob(bc, sizeof(bc), "androidboot.mode = \"charger\"\nandroidboot.force_normal_boot = \"1\"\n");
   assert(nx789j_probe_bootconfig_buf(bc, bn) == 1U); /* offline charger */
+  /* Trailing 0-byte alignment padding after #BOOTCONFIG\n (GKI padded initrd trailer) */
+  memset(bc + bn, 0, 8U);
+  assert(nx789j_probe_bootconfig_buf(bc, bn + 4U) == 1U);
+  assert(nx789j_probe_bootconfig_buf(bc, bn + 8U) == 1U);
   /* Corrupt huge size field in #BOOTCONFIG trailer -> clean 0 without OOB */
   wr_le32_v9(bc + bn - 20U, 0xFFFF0000U);
   assert(nx789j_probe_bootconfig_buf(bc, bn) == 0U);
   assert(nx789j_probe_bootconfig_buf(NULL, 64U) == 0U);
   assert(nx789j_probe_bootconfig_buf(bc, 12U) == 0U);
 
-  printf("[PASS] charger_probe FDT/bootargs/#BOOTCONFIG & UB tail bounds (12 cases)\n");
+  printf("[PASS] charger_probe FDT/bootargs/#BOOTCONFIG & UB tail bounds (18 cases)\n");
 }
 
 int main(void) {
@@ -524,8 +536,17 @@ def audit_bootshim(repo_root: Path, clang: str, lld: str, objcopy: str, objdump:
         )
         subprocess.run([objcopy, "-O", "binary", str(shim_elf), str(shim_bin)], check=True)
         raw = shim_bin.read_bytes()
+        headroom = 0x1000 - len(raw)
         assert len(raw) <= 0x1000, f"BootShim too large: {len(raw)} > 4096"
+        assert headroom >= 256, (
+            f"BootShim headroom below 256 B safety floor: {len(raw)} B / 4096 B (headroom={headroom} B)"
+        )
         assert raw[0x38:0x3C] == b"ARM\x64", f"Bad BootShim ARM64 magic: {raw[0x38:0x3C]!r}"
+
+        # Verify charger_probe.o is 100% PIC-clean (zero ABS64 / GOT relocations for flat-binary 0x0 linkage)
+        relocs = subprocess.check_output([objdump, "-r", str(chg_o)], text=True)
+        for bad_rel in ("R_AARCH64_ABS64", "R_AARCH64_ADR_GOT_PAGE", "R_AARCH64_LD64_GOT_LO12"):
+            assert bad_rel not in relocs, f"PIC-unsafe relocation {bad_rel} in charger_probe.o!"
 
         # Verify handoff constants appear in binary literal pool (LE)
         for name, val in (
@@ -549,7 +570,10 @@ def audit_bootshim(repo_root: Path, clang: str, lld: str, objcopy: str, objdump:
             assert re.search(pat, dis_low), f"BootShim missing {label} ({pat})"
         fp_cnt, _ = check_fp_arith_zero(objdump, [shim_o, chg_o])
         assert fp_cnt == 0, f"FP_ARITH={fp_cnt} in BootShim!"
-        print(f"[PASS] BootShim.Dualboot.S compiled ({len(raw)} B <= 4096 B), handoff literals & checksum loop verified, FP_ARITH=0")
+        print(
+            f"[PASS] BootShim.Dualboot.S compiled ({len(raw)} B <= 4096 B, headroom={headroom} B >= 256 B, PIC-clean), "
+            f"handoff literals & checksum loop verified, FP_ARITH=0"
+        )
 
 
 def main() -> int:

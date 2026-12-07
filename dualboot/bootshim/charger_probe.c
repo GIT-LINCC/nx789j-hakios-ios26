@@ -2,7 +2,7 @@
  * charger_probe.c - Compact, bounded, read-only passthrough detector for Android 15 (SM8750)
  * Detects offline charger (1='C') and GKI v4 Recovery/Fastbootd (2='R') across BOTH
  * FDT /chosen/bootargs and initrd #BOOTCONFIG trailer (quoted or unquoted).
- * Zero MMIO, zero heap, zero libc, PIC-safe, optimized for <4 KiB BootShim budget.
+ * Zero MMIO, zero heap, zero libc, PIC-safe (zero .rodata pointers), optimized for <4 KiB BootShim.
  * SPDX-License-Identifier: BSD-2-Clause-Patent
  */
 #include <stdint.h>
@@ -11,13 +11,16 @@
 static uint32_t be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
+
 static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
+
 static int is_id(uint8_t c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
 }
+
 static int eq_n(const uint8_t *p, size_t n, const char *s) {
     size_t i = 0;
     while (s[i]) {
@@ -27,59 +30,77 @@ static int eq_n(const uint8_t *p, size_t n, const char *s) {
     return i == n;
 }
 
-/* Unified key=value / key-presence matcher for BOTH bootargs and #BOOTCONFIG.
- * If val == NULL, checks key presence; otherwise matches key[ ]=[ ]["']val["'] */
-static int has_kv(const uint8_t *b, size_t len, const char *key, const char *val) {
-    size_t kl = 0, vl = 0;
-    while (key[kl]) kl++;
-    if (val) while (val[vl]) vl++;
-    if (!kl || kl > len) return 0;
+/* Match NUL-terminated string s at *pp (bounded by end); advances *pp on match */
+static int match_str(const uint8_t **pp, const uint8_t *end, const char *s) {
+    const uint8_t *q = *pp;
+    while (*s) {
+        if (q >= end || *q != (uint8_t)*s) return 0;
+        q++;
+        s++;
+    }
+    *pp = q;
+    return 1;
+}
 
-    for (size_t i = 0; i + kl <= len; i++) {
-        if (i > 0 && is_id(b[i - 1])) continue;
-        size_t j = 0;
-        while (j < kl && b[i + j] == (uint8_t)key[j]) j++;
-        if (j != kl) continue;
-        size_t p = i + kl;
+static const uint8_t *skip_ws(const uint8_t *p, const uint8_t *end) {
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    return p;
+}
+
+/* Unified matcher for "androidboot.<subkey>" [=]["']<val>["'] (or key presence if val == NULL).
+ * Sharing the common "androidboot." prefix eliminates duplicate .rodata literals and cuts frame size. */
+static int has_ab_kv(const uint8_t *b, size_t len, const char *subkey, const char *val) {
+    const uint8_t *end = b + len;
+    for (const uint8_t *cur = b; cur < end; cur++) {
+        if (cur > b && is_id(cur[-1])) continue;
+        const uint8_t *p = cur;
+        if (!match_str(&p, end, "androidboot.") || !match_str(&p, end, subkey)) continue;
         if (!val) {
-            if (p == len || !is_id(b[p])) return 1;
+            if (p == end || !is_id(*p)) return 1;
             continue;
         }
-        while (p < len && (b[p] == ' ' || b[p] == '\t')) p++;
-        if (p >= len || b[p] != '=') continue;
-        p++;
-        while (p < len && (b[p] == ' ' || b[p] == '\t')) p++;
+        p = skip_ws(p, end);
+        if (p >= end || *p != '=') continue;
+        p = skip_ws(p + 1, end);
         uint8_t q = 0;
-        if (p < len && (b[p] == '"' || b[p] == '\'')) q = b[p++];
-        if (p + vl > len) continue;
-        size_t v = 0;
-        while (v < vl && b[p + v] == (uint8_t)val[v]) v++;
-        if (v != vl) continue;
-        p += vl;
-        if (q) { if (p >= len || b[p] != q) continue; p++; }
-        if (p == len || !is_id(b[p])) return 1;
+        if (p < end && (*p == '"' || *p == '\'')) q = *p++;
+        if (!match_str(&p, end, val)) continue;
+        if (q) {
+            if (p >= end || *p != q) continue;
+            p++;
+        }
+        if (p == end || !is_id(*p)) return 1;
     }
     return 0;
 }
 
-/* Scan either bootargs or #BOOTCONFIG text. is_bc=1 enables NX789J Recovery check
- * (LinuxLoader.efi @ 0x121d4 skips androidboot.force_normal_boot iff BootIntoRecovery==1). */
+/* Packed PIC-safe (zero .rodata pointers) list of 8 (subkey, val) rules for androidboot.*:
+ *   bit 0: mode=charger   bit 1: bootmode=charger   bit 2: mode=normal
+ *   bit 3: mode=recovery  bit 4: bootmode=recovery  bit 5: fastboot=1
+ *   bit 6: slot_suffix (presence)   bit 7: force_normal_boot (presence) */
 static int scan_kv_buf(const uint8_t *b, size_t len, int is_bc) {
-    if ((has_kv(b, len, "androidboot.mode", "charger") ||
-         has_kv(b, len, "androidboot.bootmode", "charger")) &&
-        !has_kv(b, len, "androidboot.mode", "normal")) {
-        return 1;
+    static const char rules[] =
+        "mode\0charger\0"
+        "bootmode\0charger\0"
+        "mode\0normal\0"
+        "mode\0recovery\0"
+        "bootmode\0recovery\0"
+        "fastboot\0" "1\0"
+        "slot_suffix\0\0"
+        "force_normal_boot\0\0";
+    unsigned mask = 0;
+    const char *r = rules;
+    for (unsigned bit = 1; bit < 256; bit <<= 1) {
+        const char *k = r;
+        while (*r) r++;
+        const char *v = ++r;
+        while (*r) r++;
+        r++;
+        if (has_ab_kv(b, len, k, *v ? v : NULL)) mask |= bit;
     }
-    if (has_kv(b, len, "androidboot.mode", "recovery") ||
-        has_kv(b, len, "androidboot.bootmode", "recovery") ||
-        has_kv(b, len, "androidboot.fastboot", "1")) {
-        return 2;
-    }
-    if (is_bc &&
-        has_kv(b, len, "androidboot.slot_suffix", NULL) &&
-        !has_kv(b, len, "androidboot.force_normal_boot", NULL)) {
-        return 2;
-    }
+    if ((mask & 0x03U) && !(mask & 0x04U)) return 1;
+    if (mask & 0x38U) return 2;
+    if (is_bc && (mask & 0x40U) && !(mask & 0x80U)) return 2;
     return 0;
 }
 
@@ -104,6 +125,11 @@ static int scan_bootconfig(uint64_t initrd_start, uint64_t initrd_end) {
 }
 #endif
 
+static const uint8_t *fdt_align4_checked(const uint8_t *b, const uint8_t *p, const uint8_t *end) {
+    size_t pad = (4 - ((size_t)(p - b) & 3)) & 3;
+    return (pad <= (size_t)(end - p)) ? (p + pad) : NULL;
+}
+
 static unsigned probe_fdt_buf_core(const void *fdt_ptr, size_t max_bytes) {
     const uint8_t *b = (const uint8_t *)fdt_ptr;
     if (be32(b) != 0xd00dfeedU) return 0;
@@ -124,9 +150,8 @@ static unsigned probe_fdt_buf_core(const void *fdt_ptr, size_t max_bytes) {
             while (p < end && *p) p++;
             if (p == end) return 0;
             size_t len = (size_t)(p - nm);
-            size_t adv = 1 + ((4 - (((size_t)(p - b) + 1) & 3)) & 3);
-            if (adv > (size_t)(end - p)) return 0;
-            p += adv;
+            p = fdt_align4_checked(b, p + 1, end);
+            if (!p) return 0;
             if (depth == 1 && eq_n(nm, len, "chosen")) chosen = 2;
             if (++depth > 64) return 0;
         } else if (tok == 2) {
@@ -150,10 +175,8 @@ static unsigned probe_fdt_buf_core(const void *fdt_ptr, size_t max_bytes) {
                     else if (eq_n(nm, nl, "linux,initrd-end")) iend = v;
                 }
             }
-            p += plen;
-            size_t pad = (4 - ((size_t)(p - b) & 3)) & 3;
-            if ((size_t)(end - p) < pad) return 0;
-            p += pad;
+            p = fdt_align4_checked(b, p + plen, end);
+            if (!p) return 0;
         } else if (tok == 9) {
             break;
         } else if (tok != 4) {

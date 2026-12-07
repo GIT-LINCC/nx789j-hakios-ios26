@@ -169,7 +169,8 @@ _WriteHandoff:
   b.hs  1f
   ldr   w12, [x19, #0]
   rev   w12, w12
-  ldr   w13, =0xD00DFEED
+  movz  w13, #0xFEED
+  movk  w13, #0xD00D, lsl #16
   cmp   w12, w13
   b.ne  1f
   ldr   w16, [x19, #4]
@@ -293,32 +294,29 @@ _AndroidTrampoline:
   b     11b
 3:
   /* Zero .bss tail [dst + exact_len, dst + ANDROID_IMAGE_SIZE) cleanly before cache clean */
+  movz  x7, #(ANDROID_IMAGE_SIZE & 0xFFFF)
+  movk  x7, #((ANDROID_IMAGE_SIZE >> 16) & 0xFFFF), lsl #16
+  add   x7, x0, x7
   add   x10, x0, x2
-  movz  x11, #(ANDROID_IMAGE_SIZE & 0xFFFF)
-  movk  x11, #((ANDROID_IMAGE_SIZE >> 16) & 0xFFFF), lsl #16
-  add   x11, x0, x11
 35:
   add   x12, x10, #16
-  cmp   x12, x11
+  cmp   x12, x7
   b.hi  37f
   stp   xzr, xzr, [x10], #16
   b     35b
 37:
-  cmp   x10, x11
+  cmp   x10, x7
   b.hs  36f
   strb  wzr, [x10], #1
   b     37b
 36:
   /* Clean D-cache for [dst, dst + ANDROID_IMAGE_SIZE) */
   mov   x10, x0
-  movz  x11, #(ANDROID_IMAGE_SIZE & 0xFFFF)
-  movk  x11, #((ANDROID_IMAGE_SIZE >> 16) & 0xFFFF), lsl #16
-  add   x11, x0, x11
   bic   x10, x10, x5
 4:
   dc    cvac, x10
   add   x10, x10, x4
-  cmp   x10, x11
+  cmp   x10, x7
   b.lo  4b
   dsb   sy
   ic    iallu
@@ -349,19 +347,17 @@ _CountCookie:
   eor   x4, x2, x11
   eor   x5, x3, x12
   mov   w6, #0
-  cbz   x4, 11f
 10:
+  cbz   x4, 11f
   sub   x7, x4, #1
   and   x4, x4, x7
   add   w6, w6, #1
-  cbnz  x4, 10b
+  b     10b
 11:
   cbz   x5, 13f
-12:
-  sub   x7, x5, #1
-  and   x5, x5, x7
-  add   w6, w6, #1
-  cbnz  x5, 12b
+  mov   x4, x5
+  mov   x5, xzr
+  b     10b
 13:
   cmp   w6, #24
   b.hi  2f
@@ -393,7 +389,8 @@ _ClearSlots:
 _LogShimRamoops:
   mov   x24, x30
   ldr   x9, =RAMOOPS_BASE
-  ldr   x12, =(RAMOOPS_SIZE - 12)
+  movz  x12, #(RAMOOPS_SIZE >> 16), lsl #16
+  sub   x12, x12, #12
   movz  w13, #0x4244
   movk  w13, #0x4347, lsl #16 /* 'DBGC' */
   ldr   w10, [x9, #0]

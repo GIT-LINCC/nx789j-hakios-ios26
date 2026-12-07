@@ -661,32 +661,18 @@ LoadXnupFromLun4VendorBootA (
 
   UINT8 *Gpt = AllocatePages (EFI_SIZE_TO_PAGES (8U * 4096U));
   if (Gpt == NULL) { NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "OOM reading LUN4 GPT"); return FALSE; }
-  if (!NxUfsRead4k (4U, 1ULL, 8U, Gpt) || CompareMem (Gpt, "EFI PART", 8) != 0) {
-    FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U)); NxUfsAbortCleanup ();
-    AsciiSPrint (DiagBuf, DiagCap, "LUN4 GPT header invalid/unreadable");
-    return FALSE;
-  }
-  UINT32 NumEnt = ReadUnaligned32 ((CONST UINT32 *)(Gpt + 80));
-  UINT32 EntSz  = ReadUnaligned32 ((CONST UINT32 *)(Gpt + 84));
-  if (EntSz < 128U || EntSz > 512U) {
-    FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U)); NxUfsAbortCleanup ();
-    AsciiSPrint (DiagBuf, DiagCap, "LUN4 GPT bad entry size (%u B)", EntSz);
-    return FALSE;
-  }
-  UINT32 MaxFit = (7U * 4096U) / EntSz;
-  if (NumEnt > MaxFit) NumEnt = MaxFit;
-  UINT64 VbStart = 0, VbEnd = 0;
-  for (UINT32 i = 0; i < NumEnt; i++) {
-    UINT8 *Ent = Gpt + 4096U + (UINTN)i * EntSz;
-    CHAR16 *Nm = (CHAR16 *)(Ent + 56);
-    if (StrnCmp (Nm, L"vendor_boot_a", 14) == 0 && Nm[13] == 0) {
-      VbStart = ReadUnaligned64 ((CONST UINT64 *)(Ent + 32));
-      VbEnd   = ReadUnaligned64 ((CONST UINT64 *)(Ent + 40));
-      break;
-    }
-  }
+  DUALBOOT_GPT_SLOT_META GptMeta;
+  BOOLEAN GptOk = NxUfsRead4k (4U, 1ULL, 8U, Gpt) &&
+                  DualBootParseGptSlotMeta (Gpt, 8ULL * 4096ULL, 4096U, &GptMeta);
   FreePages (Gpt, EFI_SIZE_TO_PAGES (8U * 4096U));
-  if (VbStart == 0 || VbEnd <= VbStart) {
+  if (!GptOk) {
+    NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "LUN4 GPT CRC32/header invalid or unreadable");
+    return FALSE;
+  }
+  UINT64 VbStart = GptMeta.VendorBootAStartLba;
+  UINT64 VbEnd   = GptMeta.VendorBootAEndLba;
+  if (!GptMeta.VendorBootAPresent || VbStart == 0ULL || VbEnd <= VbStart) {
     NxUfsAbortCleanup (); AsciiSPrint (DiagBuf, DiagCap, "vendor_boot_a missing in LUN4 GPT"); return FALSE;
   }
 
@@ -699,9 +685,19 @@ LoadXnupFromLun4VendorBootA (
   }
   UINT32 PageSz = ReadUnaligned32 ((CONST UINT32 *)(Hdr + 12));
   UINT32 HdrSz  = ReadUnaligned32 ((CONST UINT32 *)(Hdr + 8 + 20 + 2048 + 4 + 16));
-  if (PageSz == 0) PageSz = 4096U;
+  if (PageSz == 0U) PageSz = 4096U;
+  if (PageSz < 2048U || PageSz > 65536U || (PageSz & (PageSz - 1U)) != 0U || HdrSz > 65536U) {
+    FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "VNDRBOOT bad geometry (page=%u hdr=%u)", PageSz, HdrSz);
+    return FALSE;
+  }
   UINT32 RamLbaOff = ((HdrSz + PageSz - 1U) & ~(PageSz - 1U)) / 4096U;
-  if (RamLbaOff == 0) RamLbaOff = 1U;
+  if (RamLbaOff == 0U) RamLbaOff = 1U;
+  if (RamLbaOff > (VbEnd - VbStart)) {
+    FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsAbortCleanup ();
+    AsciiSPrint (DiagBuf, DiagCap, "VNDRBOOT XNUP offset +%u exceeds vendor_boot_a", RamLbaOff);
+    return FALSE;
+  }
   if (RamLbaOff != 1U && !NxUfsRead4k (4U, VbStart + RamLbaOff, 1U, Hdr + 4096U)) {
     FreePages (Hdr, EFI_SIZE_TO_PAGES (8192U)); NxUfsAbortCleanup ();
     AsciiSPrint (DiagBuf, DiagCap, "XNUP header read fail @ LBA +%u", RamLbaOff);
@@ -2288,8 +2284,11 @@ VOID XnuLoaderMain (VOID) {
 
       if (Lv.JustDown && !Lv.MultiTouchSeen) {
         INT32 Hit = VisorUiHitTest (Page, Lv.X, Lv.Y);
-        if (Hit == VISOR_HIT_DIAG_BADGE) {
-          if (Page == VISOR_PAGE_MAIN && Ui.DiagSeverity > 0U) {
+        if (Hit == VISOR_HIT_DIAG_BADGE || Hit == VISOR_HIT_PREFLIGHT_CARD) {
+          BOOLEAN Allowed = (Hit == VISOR_HIT_DIAG_BADGE)
+                            ? (Page == VISOR_PAGE_MAIN && Ui.DiagSeverity > 0U)
+                            : (Page == VISOR_PAGE_MODES);
+          if (Allowed) {
             mSafeRec.Armed = FALSE;
             PressHit       = Hit;
             PressFx        = (INT32)Lv.X;
@@ -2312,7 +2311,7 @@ VOID XnuLoaderMain (VOID) {
           PressHit = -1;
           continue;
         }
-        if (PressHit == VISOR_HIT_DIAG_BADGE) {
+        if (PressHit == VISOR_HIT_DIAG_BADGE || PressHit == VISOR_HIT_PREFLIGHT_CARD) {
           continue;
         }
         PressFx = (INT32)Lv.X;
@@ -2326,7 +2325,7 @@ VOID XnuLoaderMain (VOID) {
         BOOLEAN Valid   = Lv.IsCleanTap && (UpHit == SavedHit);
         PressHit        = -1;
 
-        if (SavedHit == VISOR_HIT_DIAG_BADGE) {
+        if (SavedHit == VISOR_HIT_DIAG_BADGE || SavedHit == VISOR_HIT_PREFLIGHT_CARD) {
           if (Valid) {
             HandleTapAction (&Ui, &Page, &Sel, SavedHit, MaxCountdownMs, ErrMsg, sizeof (ErrMsg), &PendingEv, &HasPendingEv);
           }
