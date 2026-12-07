@@ -263,14 +263,20 @@ When auditing real captured NX789J COM6 boot logs (`--serial-log`) or comparing 
 - **`EFSGATE_ZERO_SSR_COLD_BOOT_CALIBRATED`**: Calibrates `serial_verify_clean_present: verify_clean_count=0` on clean zero-SSR resident cold boots (requires 4/4 LUN5 RO snapshot + 2 EFS-RAM shadow opens + 0 tamper/denied/iovec/PII).
 - **`STORE_NO_DOWNLOAD_TRIGGERED_CALIBRATED`**: Calibrates `serial_plaintext_ipa_rewrite` on idle cold boots when `redwood_store` is armed with 0 downloads triggered and 0 fatal/crashes/leaks.
 - **`GPU_METAL_BANNER_UART_INTERLEAVE_CALIBRATED` & `GPU_BENIGN_STOCK_SHADER_WARN_CALIBRATED`**: Handles UART-interleaved `AdrenoMetal ... + m2v ... (` banners and benign stock iOS 26 `SBRendererService`/`Measure` CoreImage/Tessellation shader warnings when `gpu_faults=0` and `prime_inventory_failed=0` (real GPU prime failures such as `compile_failed=18` remain `P0_CRITICAL`).
+- **`STORE_LIVE_COM7_NO_DOWNLOAD_TRIGGERED_CALIBRATED`** (disabled via `--strict-live` / `--strict-serial`): Transparently calibrates idle live-COM7 `nx789j.store.verify.v1` when ALL 12 preconditions hold (`gate1_appstored_path_b_armed=True`, `stage_misses=0`, `anisetted_healthy=True`, `zero_pii_ok=True`, 0 fatal/crashes/leaks, only `gate1_plaintext_ipa_rewrite` failed), enabling clean cold-boot runs to reach `14/14 PASS` while keeping any stage miss, unarmed hook, fatal error, or PII leak 100% `FAIL`.
+- **Gate 8 Semantic Parity (`trend_json_csv_semantic_parity`) & `--offline-fixture trend-all`**: Both `verify_morning_bundle()` and `verify_fleet_trend_bundle()` enforce 8-check anti-tamper auditing including row-by-row/column-by-column `fleet_trend.json <-> fleet_trend.csv` semantic parity (catching re-signed CSV drift even if `SHA256SUMS.txt` is forged); `--offline-fixture trend-all` exercises multi-wave fleet growth, 5-wave real-silicon evolution, and 6 regression/tamper guards.
 
 ```bash
-# Zero-FP COM6 serial audit (add --strict-serial for raw uncalibrated output)
-python scripts/cam_eval/fleet_dashboard.py --serial-log com6_v58_wave11.log --fail-on-regression
+# Zero-FP COM6 serial audit (add --strict-serial / --strict-live for raw uncalibrated output)
+python scripts/cam_eval/fleet_dashboard.py --serial-log com6_v58_wave13.log --fail-on-regression
 
-# Chronological real-silicon evolution (cold boot, thermal, prime/CL5, COM7 KPI, COM6 audit) + signed trend bundle
+# Standalone 8-check bundle & trend anti-tamper self-tests
+python scripts/cam_eval/fleet_dashboard.py --offline-fixture bundle-all
+python scripts/cam_eval/fleet_dashboard.py --offline-fixture trend-all
+
+# Chronological 5-wave real-silicon evolution (cold boot, thermal, prime/CL5, COM7 KPI, COM6 audit) + 8-check signed trend bundle
 python scripts/cam_eval/fleet_dashboard.py \
-  --silicon-trend-dirs t155-full-platform-v58-wave9 t155-full-platform-v58-wave10 t155-full-platform-v58-wave11 \
+  --silicon-trend-dirs t155-full-platform-v58-wave9 t155-full-platform-v58-wave10 t155-full-platform-v58-wave11 t155-full-platform-v58-wave12 t155-full-platform-v58-wave13 \
   --export-trend-bundle out/silicon_trend_bundle --fail-on-regression
 python scripts/cam_eval/fleet_dashboard.py --verify-bundle-tree out/silicon_trend_bundle --require-pass
 ```

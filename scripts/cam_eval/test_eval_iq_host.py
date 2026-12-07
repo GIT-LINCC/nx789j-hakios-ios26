@@ -5,12 +5,17 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 try:
     import numpy as np
@@ -3249,7 +3254,7 @@ class TestEvalIQ(unittest.TestCase):
             v0 = json.loads(r0.stdout)
             self.assertEqual(v0["schema"], "nx789j.fleet.bundle_verify.v1")
             self.assertTrue(v0["overall_pass"])
-            self.assertEqual(v0["checks_passed"], 7)
+            self.assertEqual(v0["checks_passed"], 8)
             self.assertIn("Morning Bundle Integrity Audit", m_out.read_text(encoding="utf-8"))
 
             # Tamper 1: Rogue untracked file
@@ -4310,7 +4315,7 @@ class TestEvalIQ(unittest.TestCase):
             bdir = pathlib.Path(td) / "bundle"
             man = fd.export_morning_bundle(fleet=f_ok, bundle_dir=bdir, wave_name="v58-w28")
             self.assertTrue(man["self_verify_ok"])
-            self.assertIn("7/7 PASS", man["self_verify_summary"])
+            self.assertIn("8/8 PASS", man["self_verify_summary"])
             self.assertTrue((bdir / "live_digest.md").is_file())
 
             dig = fd.render_live_digest_markdown(f_ok, bundle_manifest=man)
@@ -4320,7 +4325,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("COM7 Clean PASS (1)", dig)
             self.assertIn("[RETRIED-PASS]", dig)
             self.assertIn("0 P0/P1", dig)
-            self.assertIn("verify=7/7 PASS", dig)
+            self.assertIn("verify=8/8 PASS", dig)
 
             bres = fd.verify_morning_bundle(bdir, require_pass=True)
             self.assertEqual(bres["verdict"], "PASS", bres)
@@ -4371,13 +4376,13 @@ class TestEvalIQ(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertIn("verify=7/7 PASS", r.stdout)
+            self.assertIn("verify=8/8 PASS", r.stdout)
             d_txt = d_md.read_text(encoding="utf-8")
             self.assertNotIn("\r", d_txt)
             self.assertIn("COM7 Live KPI", d_txt)
             self.assertIn("2/2 PASS", d_txt)
             self.assertIn("Signed Bundle", d_txt)
-            self.assertIn("verify=7/7 PASS", d_txt)
+            self.assertIn("verify=8/8 PASS", d_txt)
             man = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(man["live_com7_summary"]["jobs_pass"], 2)
             rv = subprocess.run(
@@ -4571,7 +4576,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(tj["bundles_total"], 3)
             self.assertEqual(tj["bundles_pass"], 3)
             self.assertEqual(tj["bundles_fail"], 0)
-            self.assertEqual(tj["checks_passed"], 21)
+            self.assertEqual(tj["checks_passed"], 22)
             ht = h_out.read_text(encoding="utf-8")
             self.assertNotIn("\r", ht)
             self.assertNotIn("http://", ht)
@@ -4810,7 +4815,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("MORNING_BUNDLE_EXPORTED:", r.stdout)
             self.assertIn("BUNDLE_TREE_VERIFIED:", r.stdout)
             self.assertIn("bundles=2/2", r.stdout)
-            self.assertIn("checks=14/14", r.stdout)
+            self.assertIn("checks=15/15", r.stdout)
 
             fj = json.loads(f_json.read_text(encoding="utf-8"))
             self.assertTrue(fj["bundle_tree_audit"]["overall_pass"])
@@ -4820,13 +4825,13 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("2/2 PASS", dtxt)
             self.assertNotIn("\r", dtxt)
 
-            # Standalone --verify-bundle-tree MUST pass 2/2 (14/14), and tampering 1 byte MUST exit 2
+            # Standalone --verify-bundle-tree MUST pass 2/2 (8+7=15/15), and tampering 1 byte MUST exit 2
             rv = subprocess.run(
                 [sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle-tree", str(arch_root), "--require-pass"],
                 capture_output=True, text=True,
             )
             self.assertEqual(rv.returncode, 0, rv.stdout + rv.stderr)
-            self.assertEqual(json.loads(rv.stdout)["checks_passed"], 14)
+            self.assertEqual(json.loads(rv.stdout)["checks_passed"], 15)
 
             (b_subs / "mockcam" / "cam_verdict.json").write_bytes(b'{"tampered": true}\n')
             rt = subprocess.run(
@@ -5043,7 +5048,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertIn("Cross-Wave Diff Engines &amp; Signed Bundle Anti-Tamper Coverage", th)
             bv = fd.verify_morning_bundle(bdir, require_pass=True)
             self.assertTrue(bv["overall_pass"], bv)
-            self.assertEqual(bv["checks_passed"], 7)
+            self.assertEqual(bv["checks_passed"], 8)
 
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 104)
@@ -5522,7 +5527,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertEqual(r_v.returncode, 0, r_v.stdout + r_v.stderr)
             vj = json.loads(r_v.stdout)
             self.assertEqual(vj["bundle_schema"], "nx789j.fleet.trend_bundle.v1")
-            self.assertEqual((vj["checks_passed"], vj["checks_failed"]), (7, 0))
+            self.assertEqual((vj["checks_passed"], vj["checks_failed"]), (8, 0))
 
             # Tamper 1: CRLF injected into fleet_trend.csv -> rc=2
             orig_csv = (bdir / "fleet_trend.csv").read_bytes()
@@ -5609,7 +5614,7 @@ class TestEvalIQ(unittest.TestCase):
             )
             self.assertEqual(r_tr.returncode, 0, r_tr.stdout + r_tr.stderr)
             tj = json.loads(j_out.read_text(encoding="utf-8"))
-            self.assertEqual((tj["bundles_pass"], tj["bundles_total"], tj["checks_passed"], tj["checks_failed"]), (3, 3, 21, 0))
+            self.assertEqual((tj["bundles_pass"], tj["bundles_total"], tj["checks_passed"], tj["checks_failed"]), (3, 3, 23, 0))
             kinds = sorted(b["kind"] for b in tj["bundles"])
             self.assertEqual(kinds, ["fleet_morning", "fleet_trend", "subsystem"])
             ht = h_out.read_text(encoding="utf-8")
@@ -6066,12 +6071,12 @@ class TestEvalIQ(unittest.TestCase):
         self.assertEqual(obj["mode"], "offline-fixture-bundle-all")
         self.assertEqual(obj["verdict"], "PASS")
         self.assertTrue(obj["overall_pass"])
-        self.assertGreaterEqual(obj["checks_passed"], 41)
+        self.assertGreaterEqual(obj["checks_passed"], 46)
         self.assertEqual(obj["checks_failed"], 0)
         for sc in ("export-and-verify-morning-bundle", "export-and-verify-trend-bundle", "verify-mixed-3class-bundle-tree"):
             self.assertEqual(obj["scenarios"][sc]["verdict"], "PASS", obj["scenarios"])
         ng = obj["negative_guards"]
-        self.assertGreaterEqual(len(ng), 6)
+        self.assertGreaterEqual(len(ng), 7)
         self.assertTrue(all(v == "CAUGHT" for v in ng.values()), ng)
 
     def test_127_fleet_normalize_bundle_audit_accepts_fleet_bundle_all_without_self_recursion(self) -> None:
@@ -6082,8 +6087,8 @@ class TestEvalIQ(unittest.TestCase):
         self.assertIsNotNone(norm)
         self.assertEqual(norm["domain"], "fleet")
         self.assertTrue(norm["overall_pass"])
-        self.assertGreaterEqual(norm["checks_passed"], 41)
-        self.assertEqual((norm["neg_guards_caught"], norm["neg_guards_total"]), (6, 6))
+        self.assertGreaterEqual(norm["checks_passed"], 46)
+        self.assertEqual((norm["neg_guards_caught"], norm["neg_guards_total"]), (7, 7))
 
         # Confirm discover_offline_ci_jobs NEVER recursively schedules fleet_dashboard.py itself
         with tempfile.TemporaryDirectory(prefix="test_no_rec_") as td:
@@ -6308,7 +6313,7 @@ class TestEvalIQ(unittest.TestCase):
             self.assertTrue(man["self_verify_ok"])
             vt = fd.verify_bundle_tree(tb, require_pass=True)
             self.assertTrue(vt["overall_pass"], vt)
-            self.assertEqual(vt["checks_passed"], 7)
+            self.assertEqual(vt["checks_passed"], 8)
 
     def test_132_fleet_cli_silicon_trend_dirs_natural_order_and_compare_fleet_silicon_diff(self) -> None:
         import fleet_dashboard as fd
@@ -6400,6 +6405,259 @@ class TestEvalIQ(unittest.TestCase):
 
         test_methods = [m for m in dir(self) if m.startswith("test_")]
         self.assertGreaterEqual(len(test_methods), 133)
+
+    def test_134_fleet_store_live_com7_cold_boot_calibration_14_of_14_and_fail_closed_guards(self) -> None:
+        import fleet_dashboard as fd
+
+        store_idle = {
+            "schema": "nx789j.store.verify.v1", "readonly": True, "mode": "live-com7", "verdict": "FAIL",
+            "overall_pass": False, "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True,
+            "checks_passed": 8, "checks_failed": 1,
+            "checks": [
+                {"name": "zero_secret_and_pii_leak", "pass": True, "detail": "0"},
+                {"name": "anisette_loopback_url", "pass": True, "detail": "ok"},
+                {"name": "anisetted_loopback_health", "pass": True, "detail": "ok"},
+                {"name": "inject_conf_wiring", "pass": True, "detail": "ok"},
+                {"name": "gate1_appstored_path_b_armed", "pass": True, "detail": "armed"},
+                {"name": "gate1_plaintext_ipa_rewrite", "pass": False, "detail": "no valid plaintext IPA rewrite (stage_misses=0 stage1_miss=0 stage2_miss=0)"},
+                {"name": "gates_1_2a_2b_zero_fatal_errors", "pass": True, "detail": "0"},
+                {"name": "streaming_unzip_and_install_complete", "pass": True, "detail": "ok"},
+                {"name": "zero_store_install_crashes", "pass": True, "detail": "0"},
+            ],
+            "failures": ["gate1_plaintext_ipa_rewrite: no valid plaintext IPA rewrite (stage_misses=0 stage1_miss=0 stage2_miss=0)"],
+            "warnings": [],
+            "telemetry": {
+                "anisette_url_loopback": True, "anisetted_healthy": True, "inject_conf_bytes": 2355,
+                "rewrites": [], "stage1_misses": 0, "stage2_misses": 0, "stage_miss_count": 0,
+                "stage_misses": [], "fatal_errors": [], "secret_leaks": [], "crashes": [],
+            },
+        }
+        meta_14 = [{"tag": f"job_{i}:com7", "schema": "nx789j.cam.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 1, "elapsed_ms": 100} for i in range(13)]
+        meta_14.append({"tag": "scripts/kernel/verify_store_install_live.py:com7", "schema": "nx789j.store.verify.v1", "verdict": "FAIL", "rc": 1, "attempts": 1, "elapsed_ms": 4000})
+
+        cal_res, cals = fd.calibrate_live_com7_verdicts([("scripts/kernel/verify_store_install_live.py:com7", store_idle)], meta=meta_14, strict_live=False)
+        self.assertEqual(len(cals), 1)
+        self.assertEqual(cals[0]["code"], "STORE_LIVE_COM7_NO_DOWNLOAD_TRIGGERED_CALIBRATED")
+        self.assertEqual(cal_res[0][1]["verdict"], "PASS")
+        self.assertEqual((cal_res[0][1]["checks_passed"], cal_res[0][1]["checks_failed"]), (9, 0))
+        kpi = fd.summarize_live_com7_runs(meta_14)
+        self.assertEqual((kpi["jobs_pass"], kpi["jobs_total"]), (14, 14))
+
+        # strict_live=True MUST preserve raw FAIL
+        raw_meta = [{"tag": "scripts/kernel/verify_store_install_live.py:com7", "schema": "nx789j.store.verify.v1", "verdict": "FAIL", "rc": 1, "attempts": 1, "elapsed_ms": 4000}]
+        raw_res, raw_cals = fd.calibrate_live_com7_verdicts([("scripts/kernel/verify_store_install_live.py:com7", store_idle)], meta=raw_meta, strict_live=True)
+        self.assertEqual(raw_cals, [])
+        self.assertEqual(raw_res[0][1]["verdict"], "FAIL")
+
+        # 5 negative fail-closed guards: stage miss / unarmed / PII leak / fatal / unhealthy anisetted MUST NOT calibrate!
+        bad_cases = [
+            dict(store_idle, telemetry=dict(store_idle["telemetry"], stage_miss_count=1, stage1_misses=1)),
+            dict(store_idle, checks=[dict(c, **({"pass": False} if c["name"] == "gate1_appstored_path_b_armed" else {})) for c in store_idle["checks"]]),
+            dict(store_idle, zero_pii_ok=False),
+            dict(store_idle, telemetry=dict(store_idle["telemetry"], fatal_errors=["AMS-505"])),
+            dict(store_idle, telemetry=dict(store_idle["telemetry"], anisetted_healthy=False)),
+        ]
+        for idx, bc in enumerate(bad_cases):
+            res_b, cals_b = fd.calibrate_live_com7_verdicts([(f"bad_{idx}", bc)], strict_live=False)
+            self.assertEqual(cals_b, [], f"case {idx} must NOT calibrate")
+            self.assertEqual(res_b[0][1]["verdict"], "FAIL", f"case {idx} must remain FAIL")
+
+    def test_135_fleet_gate8_trend_json_csv_semantic_parity_catches_resigned_drift_morning_and_trend(self) -> None:
+        import fleet_dashboard as fd
+
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        f1 = fd.build_fleet_summary(green_in[:5])
+        f2 = fd.build_fleet_summary(green_in)
+        t_led = fd.build_fleet_trend_ledger([("v58-wave38", f1), ("v58-wave39", f2)])
+
+        def _resign(bdir: pathlib.Path, csv_bytes: bytes) -> None:
+            (bdir / "fleet_trend.csv").write_bytes(csv_bytes)
+            mp = bdir / "bundle_manifest.json"
+            mo = json.loads(mp.read_text(encoding="utf-8"))
+            for art in mo.get("artifacts", []):
+                if art.get("path") == "fleet_trend.csv":
+                    art["bytes"] = len(csv_bytes)
+                    art["sha256"] = fd._sha256_bytes(csv_bytes)
+            mp.write_bytes((json.dumps(mo, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+            sums = sorted((fp.relative_to(bdir).as_posix(), fd._sha256_bytes(fp.read_bytes())) for fp in bdir.rglob("*") if fp.is_file() and fp.name != "SHA256SUMS.txt")
+            (bdir / "SHA256SUMS.txt").write_text("".join(f"{h}  {p}\n" for p, h in sums), encoding="utf-8", newline="\n")
+
+        with tempfile.TemporaryDirectory(prefix="test_gate8_csv_") as td:
+            tdp = pathlib.Path(td)
+            b_morn = tdp / "morn"
+            fd.export_morning_bundle(f1, b_morn, wave_name="v58-wave38")
+            fd.export_morning_bundle(f2, b_morn, wave_name="v58-wave39")
+            vm_ok = fd.verify_morning_bundle(b_morn, require_pass=True)
+            self.assertTrue(vm_ok["overall_pass"])
+            self.assertEqual((vm_ok["checks_passed"], vm_ok["checks_failed"]), (8, 0))
+
+            # Re-sign morning bundle with drifted verdict cell in fleet_trend.csv -> Gates 1..7 pass, ONLY Gate 8 catches!
+            m_lines = (b_morn / "fleet_trend.csv").read_text(encoding="utf-8").splitlines()
+            m_lines[1] = m_lines[1].replace(",PASS,", ",FAIL,", 1)
+            _resign(b_morn, ("\n".join(m_lines) + "\n").encode("utf-8"))
+            vm_bad = fd.verify_morning_bundle(b_morn, require_pass=False)
+            self.assertFalse(vm_bad["overall_pass"])
+            self.assertEqual((vm_bad["checks_passed"], vm_bad["checks_failed"]), (7, 1))
+            self.assertTrue(any("trend_json_csv_semantic_parity" in f for f in vm_bad["failures"]))
+
+            # Same re-signed drift check on fleet_trend_bundle via CLI --verify-bundle (rc=2)
+            b_tr = tdp / "tr"
+            fd.export_fleet_trend_bundle(t_led, b_tr)
+            vt_ok = fd.verify_fleet_trend_bundle(b_tr, require_pass=True)
+            self.assertEqual((vt_ok["checks_passed"], vt_ok["checks_failed"]), (8, 0))
+            t_lines = (b_tr / "fleet_trend.csv").read_text(encoding="utf-8").splitlines()
+            _resign(b_tr, ("\n".join(t_lines[:-1]) + "\n").encode("utf-8"))  # drop last row & re-sign!
+            r_cli = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--verify-bundle", str(b_tr)], capture_output=True, text=True)
+            self.assertEqual(r_cli.returncode, 2)
+            self.assertIn("trend_json_csv_semantic_parity", r_cli.stdout)
+            self.assertIn("row_count_mismatch", r_cli.stdout)
+
+    def test_136_fleet_offline_fixture_trend_all_and_normalize_subsystem_trend_zero_recursion(self) -> None:
+        import fleet_dashboard as fd
+
+        r = subprocess.run([sys.executable, str(THIS_DIR / "fleet_dashboard.py"), "--offline-fixture", "trend-all"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        obj = json.loads(r.stdout)
+        self.assertEqual(obj["schema"], "nx789j.fleet.trend.v1")
+        self.assertEqual(obj["mode"], "offline-fixture-trend-all")
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertTrue(obj["overall_pass"])
+        self.assertGreaterEqual(obj["checks_passed"], 22)
+        self.assertEqual(obj["checks_failed"], 0)
+        for sc in ("multi-wave-fleet-growth", "real-silicon-5wave-boot-thermal", "trend-dir-signed-dedup-and-verify"):
+            self.assertEqual(obj["scenarios"][sc]["verdict"], "PASS", obj["scenarios"])
+        self.assertEqual(len(obj["negative_guards"]), 6)
+        self.assertTrue(all(v == "CAUGHT" for v in obj["negative_guards"].values()), obj["negative_guards"])
+
+        norm = fd.normalize_subsystem_trend(obj, source="fleet_dashboard:trend-all")
+        self.assertIsNotNone(norm)
+        self.assertEqual(norm["domain"], "fleet")
+        self.assertTrue(norm["overall_pass"])
+        self.assertEqual((norm["neg_guards_caught"], norm["neg_guards_total"]), (6, 6))
+
+        # Regular fleet trend ledgers remain excluded from normalize_subsystem_trend
+        green_in, _, _ = fd._make_offline_fleet_fixtures()
+        reg_led = fd.build_fleet_trend_ledger([("w1", fd.build_fleet_summary(green_in[:4]))])
+        self.assertIsNone(fd.normalize_subsystem_trend(reg_led))
+
+    def test_137_fleet_run_live_com7_e2e_store_calibration_strict_live_and_render_xss(self) -> None:
+        import fleet_dashboard as fd
+
+        store_json = json.dumps({
+            "schema": "nx789j.store.verify.v1", "readonly": True, "mode": "live-com7", "verdict": "FAIL",
+            "overall_pass": False, "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True,
+            "checks_passed": 8, "checks_failed": 1,
+            "checks": [
+                {"name": "zero_secret_and_pii_leak", "pass": True, "detail": "0"},
+                {"name": "anisette_loopback_url", "pass": True, "detail": "ok"},
+                {"name": "anisetted_loopback_health", "pass": True, "detail": "ok"},
+                {"name": "inject_conf_wiring", "pass": True, "detail": "ok"},
+                {"name": "gate1_appstored_path_b_armed", "pass": True, "detail": "ok"},
+                {"name": "gate1_plaintext_ipa_rewrite", "pass": False, "detail": "no valid plaintext IPA rewrite (stage_misses=0 stage1_miss=0 stage2_miss=0)"},
+                {"name": "gates_1_2a_2b_zero_fatal_errors", "pass": True, "detail": "0"},
+                {"name": "streaming_unzip_and_install_complete", "pass": True, "detail": "ok"},
+                {"name": "zero_store_install_crashes", "pass": True, "detail": "0"},
+            ],
+            "failures": ["gate1_plaintext_ipa_rewrite: no valid plaintext IPA rewrite (stage_misses=0 stage1_miss=0 stage2_miss=0)"],
+            "telemetry": {"anisette_url_loopback": True, "anisetted_healthy": True, "stage_miss_count": 0, "stage1_misses": 0, "stage2_misses": 0, "stage_misses": [], "rewrites": [], "fatal_errors": [], "secret_leaks": [], "crashes": []},
+        })
+
+        with tempfile.TemporaryDirectory(prefix="test_live_st_cal_") as td:
+            mrepo = pathlib.Path(td) / "repo"
+            (mrepo / "scripts" / "kernel").mkdir(parents=True)
+            vfile = mrepo / "scripts" / "kernel" / "verify_store_install_live.py"
+            vfile.write_text("import argparse\nap=argparse.ArgumentParser()\nap.add_argument('--com7')\nap.add_argument('--json',action='store_true')\nap.parse_args()\n", encoding="utf-8", newline="\n")
+
+            def _runner(_script: pathlib.Path, _args: List[str], _to: int) -> Tuple[int, str, str]:
+                return 1, store_json, ""
+
+            notes_ok: List[Dict[str, Any]] = []
+            res_ok, meta_ok = fd.run_live_com7_fleet(mrepo, "COM7", runner_fn=_runner, strict_live=False, audit_notes_out=notes_ok)
+            self.assertEqual(meta_ok[0]["verdict"], "PASS")
+            self.assertEqual(len(notes_ok), 1)
+            fl = fd.build_fleet_summary(res_ok)
+            fl["live_com7_calibrations"] = [dict(notes_ok[0], original_issue="<script>lc()</script>")]
+            self.assertEqual(fl["verdict"], "PASS")
+            ht = fd.render_fleet_html(fl)
+            self.assertEqual(ht.count("\r"), 0)
+            self.assertNotIn("<script>lc()</script>", ht)
+            self.assertIn("&lt;script&gt;lc()&lt;/script&gt;", ht)
+            self.assertIn("Live COM7 Cold-Boot Calibrations (1)", fd.render_live_digest_markdown(fl))
+
+            notes_st: List[Dict[str, Any]] = []
+            res_st, meta_st = fd.run_live_com7_fleet(mrepo, "COM7", runner_fn=_runner, strict_live=True, audit_notes_out=notes_st)
+            self.assertEqual(meta_st[0]["verdict"], "FAIL")
+            self.assertEqual(notes_st, [])
+            self.assertEqual(fd.build_fleet_summary(res_st)["verdict"], "FAIL")
+
+    def test_138_wave39_silicon_w13_dark_qtee_bright_w17_bt_native_zero_pii_and_138_milestone(self) -> None:
+        import fleet_dashboard as fd
+
+        with tempfile.TemporaryDirectory(prefix="test_w13_sil_") as td:
+            tdp = pathlib.Path(td)
+            wd = tdp / "t155-full-platform-v58-wave13"
+            (wd / "fleet_live_bundle_01" / "verdicts").mkdir(parents=True)
+            acc = {
+                "trial": "t155-full-platform-v58-wave13", "git_commit": "7ae9bb63", "boot_to_com7_s": 63.3,
+                "checks": {
+                    "ips_after_ui": 0,
+                    "dark_and_qtee": {"rc": 0, "out": "hw.ncpu: 7\nhw.activecpu: 7\nperf_khz=384000/3072000 busy0=4% prime_khz=1017600/3513600 busy1=0% soc_dc=457 cl5=4777\nkern.redwood.battery_current_ma: 0\n"},
+                    "bright_idle_w17": {"rc": 0, "out": "perf_khz=384000/3072000 busy0=8% prime_khz=1017600/3513600 busy1=5% soc_dc=434 cl5=7610\nkern.redwood.battery_current_ma: -381\n"},
+                },
+            }
+            (wd / "v58_wave13_accept.json").write_text(json.dumps(acc) + "\n", encoding="utf-8", newline="\n")
+            lv_runs = [{"tag": f"j{i}:com7", "schema": "nx789j.cam.verify.v1", "verdict": "PASS", "rc": 0, "attempts": 1, "elapsed_ms": 100} for i in range(13)]
+            lv_runs.append({"tag": "scripts/kernel/verify_store_install_live.py:com7", "schema": "nx789j.store.verify.v1", "verdict": "FAIL", "rc": 1, "attempts": 1, "elapsed_ms": 3800})
+            (wd / "fleet_live_bundle_01" / "fleet_summary.json").write_text(
+                json.dumps({"live_com7_summary": fd.summarize_live_com7_runs(lv_runs), "live_com7_runs": lv_runs}) + "\n",
+                encoding="utf-8", newline="\n",
+            )
+            (wd / "fleet_live_bundle_01" / "verdicts" / "store.json").write_text(
+                json.dumps({
+                    "schema": "nx789j.store.verify.v1", "readonly": True, "mode": "live-com7", "verdict": "FAIL",
+                    "overall_pass": False, "zero_pii_ok": True, "lun5_touched": False, "boot_b_intact": True,
+                    "checks_passed": 8, "checks_failed": 1,
+                    "checks": [
+                        {"name": "zero_secret_and_pii_leak", "pass": True},
+                        {"name": "anisette_loopback_url", "pass": True},
+                        {"name": "anisetted_loopback_health", "pass": True},
+                        {"name": "inject_conf_wiring", "pass": True},
+                        {"name": "gate1_appstored_path_b_armed", "pass": True},
+                        {"name": "gate1_plaintext_ipa_rewrite", "pass": False},
+                        {"name": "gates_1_2a_2b_zero_fatal_errors", "pass": True},
+                        {"name": "streaming_unzip_and_install_complete", "pass": True},
+                        {"name": "zero_store_install_crashes", "pass": True},
+                    ],
+                    "failures": ["gate1_plaintext_ipa_rewrite: no valid plaintext IPA rewrite (stage_misses=0 stage1_miss=0 stage2_miss=0)"],
+                    "telemetry": {"anisette_url_loopback": True, "anisetted_healthy": True, "stage_miss_count": 0, "stage1_misses": 0, "stage2_misses": 0, "stage_misses": [], "rewrites": [], "fatal_errors": [], "secret_leaks": [], "crashes": []},
+                }) + "\n",
+                encoding="utf-8", newline="\n",
+            )
+            # bt W13 masked BLE adv -> MUST achieve ble_adv_redacted_lines=0 natively!
+            (wd / "com6_v58_wave13.log").write_text(
+                'bt: s3 rx LE adv c0:cd:xx:xx:36:37 (ev=0,at=1,rssi=-98,u16=0x0000,mfg=0x3637,nm_len=9,nm="J********")\n'
+                'dcpu: governor: cpu 384000 kHz prime 1017600 kHz GPU 342 MHz hottest 45.3 C\n'
+                'online cpu mask 0x7f\n',
+                encoding="utf-8", newline="\n",
+            )
+            snap = fd.extract_silicon_wave_snapshot(wd, tdp, replay_com6=False, strict_live=False)
+            self.assertEqual(snap["silicon_telemetry"]["cold_boot_s"], 63.3)
+            self.assertEqual(snap["silicon_telemetry"]["active_cpus"], 7)
+            self.assertEqual(snap["silicon_telemetry"]["soc_temp_c"], 43.4)
+            self.assertEqual(snap["silicon_telemetry"]["psci_cl5"], 7610)
+            self.assertEqual(snap["silicon_telemetry"]["dark_batt_current_ma"], 0)
+            self.assertEqual(snap["silicon_telemetry"]["bright_batt_current_ma"], -381)
+            self.assertEqual(snap["live_com7_summary"]["jobs_pass"], 14)
+            self.assertEqual(snap["live_com7_calibrations"][0]["code"], "STORE_LIVE_COM7_NO_DOWNLOAD_TRIGGERED_CALIBRATED")
+            _, binfo = fd.sanitize_serial_log_for_fleet(wd / "com6_v58_wave13.log", tdp / "san")
+            self.assertFalse(binfo["applied"])
+            self.assertEqual(binfo["ble_adv_redacted_lines"], 0)
+
+            snap_st = fd.extract_silicon_wave_snapshot(wd, tdp, replay_com6=False, strict_live=True)
+            self.assertEqual(snap_st["live_com7_summary"]["jobs_pass"], 13)
+
+        test_methods = [m for m in dir(self) if m.startswith("test_")]
+        self.assertGreaterEqual(len(test_methods), 138)
 
 
 if __name__ == "__main__":

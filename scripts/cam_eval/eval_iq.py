@@ -41,15 +41,23 @@ import tempfile
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-try:
-    import numpy as np
-except ImportError:  # pragma: no cover - stdlib-only dashboard hosts (e.g. Linux CI without numpy)
-    np = None  # type: ignore[assignment]
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
-try:
-    from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
-except ImportError:  # pragma: no cover - stdlib-only dashboard hosts
+if os.environ.get("EVAL_IQ_STDLIB_ONLY") == "1":
+    np = None  # type: ignore[assignment]
     ExifTags = Image = ImageDraw = ImageFont = ImageOps = None  # type: ignore[assignment]
+else:
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover - stdlib-only dashboard hosts (e.g. Linux CI without numpy)
+        np = None  # type: ignore[assignment]
+
+    try:
+        from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps
+    except ImportError:  # pragma: no cover - stdlib-only dashboard hosts
+        ExifTags = Image = ImageDraw = ImageFont = ImageOps = None  # type: ignore[assignment]
 
 
 # ---------------------------------------------------------------------------
