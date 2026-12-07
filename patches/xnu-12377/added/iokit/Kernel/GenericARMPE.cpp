@@ -36,7 +36,6 @@ void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
 void gic_v3_irq_signal(uint32_t phys_id);
 void loader_return_for(bool poweroff);
-void MiniAppleEffaceableStorageStart(void);
 }
 
 /*
@@ -359,7 +358,6 @@ GenericARMPE::start(IOService * provider)
 	MiniIOMobileFramebufferStart(this);
 	MiniAppleARMBacklightStart(this);
 	MiniAppleKeyStoreStart();
-	MiniAppleEffaceableStorageStart();
 	MiniIONetworkStackStart();
 	return true;
 }

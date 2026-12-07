@@ -44,6 +44,7 @@
 extern "C" {
 extern vfs_context_t vfs_context_kernel(void);
 void    MiniAppleCredentialManagerStart(void);
+void    MiniAppleEffaceableStorageStart(void);
 bool    MiniAppleCredentialManagerCopyPassphrase(const uint8_t *extHandle, size_t extLen,
             uint8_t *outBuf, size_t maxLen, size_t *outLen);
 bool    MiniAppleCredentialManagerAttachVerifiedPassphrase(const uint8_t *extHandle, size_t extLen,
@@ -60,6 +61,11 @@ void    MiniAppleKeyStoreQueryStateKernel(bool *hasPasscodeOut, bool *lockedOut,
  */
 extern "C" __attribute__((weak)) void
 MiniAppleCredentialManagerStart(void)
+{
+}
+
+extern "C" __attribute__((weak)) void
+MiniAppleEffaceableStorageStart(void)
 {
 }
 
@@ -1277,4 +1283,5 @@ MiniAppleKeyStoreStart(void)
 	    gKS.preferPbkdf2 ? "pbkdf2" : "argon2id",
 	    gKS.cfgArgon2KiB, gKS.cfgArgon2Passes, RW_AKS_BAG_PATH);
 	MiniAppleCredentialManagerStart();
+	MiniAppleEffaceableStorageStart();
 }
