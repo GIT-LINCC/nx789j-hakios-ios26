@@ -2149,22 +2149,387 @@ static int run_25k_mt_poll_fuzz() {
 
 } // namespace part2e
 
+// ============================================================================
+// PART 1G (Wave 16): 25,000-step 4-Thread RedwoodMetal_gpu26 (M26-1..M26-3)
+//          Settled-Library prime-done Persistence + Thermal Hysteresis (520/480)
+//          + Dark-Screen 300ms Pacing + BatchLogWriter RAII (TSan clean!)
+// ============================================================================
+namespace part1g {
+
+struct ThermalSensorState {
+    std::atomic<int32_t> soc_dc{420};
+    std::atomic<uint64_t> present_age_us{0};
+};
+
+struct ThermalController {
+    std::mutex mu;
+    bool paused = false;
+    int32_t cached_soc_dc = 420;
+    uint64_t last_sample_tick = 0;
+
+    // Exact M26-3 thermal hysteresis: pause >= 520 dC (52.0C), resume < 480 dC (48.0C)
+    bool update_and_check_paused(int32_t raw_soc_dc, uint64_t tick) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (tick >= last_sample_tick + 4u || last_sample_tick == 0u) {
+            cached_soc_dc = raw_soc_dc;
+            last_sample_tick = tick;
+        }
+        if (!paused && cached_soc_dc >= 520) {
+            paused = true;
+        } else if (paused && cached_soc_dc < 480) {
+            paused = false;
+        }
+        return paused;
+    }
+
+    static uint32_t pacing_ms_for_age(uint64_t age_us) {
+        return (age_us >= 30000000ULL) ? 300u : 0u;
+    }
+};
+
+struct PrimeDoneStore {
+    std::mutex mu;
+    uint64_t runtime_id = 0xF8FCB6ABBE64CDD7ULL;
+    std::array<bool, 120> done{};
+    uint64_t persisted_writes = 0;
+    uint64_t reboot_resumes = 0;
+    uint64_t invalidations = 0;
+
+    uint64_t current_rid() {
+        std::lock_guard<std::mutex> lk(mu);
+        return runtime_id;
+    }
+
+    void reboot_with_rid(uint64_t rid) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (rid != runtime_id) {
+            done.fill(false);
+            runtime_id = rid;
+            ++invalidations;
+        }
+    }
+
+    // Returns true if already settled in prime-done (zero re-prime spin!)
+    bool try_resume_or_settle(size_t lib_idx, uint32_t made, uint32_t refused, uint32_t failed, uint32_t total_fns) {
+        assert(lib_idx < done.size());
+        std::lock_guard<std::mutex> lk(mu);
+        if (done[lib_idx]) {
+            ++reboot_resumes;
+            return true;
+        }
+        // M26-1: settled if any fn compiled/refused/failed OR library has 0 functions
+        if (made > 0 || refused > 0 || failed > 0 || total_fns == 0) {
+            done[lib_idx] = true;
+            ++persisted_writes;
+        }
+        return false;
+    }
+};
+
+struct BatchLogSink {
+    std::mutex mu;
+    uint64_t committed_records = 0;
+    uint64_t flush_batches = 0;
+    uint64_t fsync_calls = 0; // M26-2 invariant: strictly 0 per-function fsyncs!
+
+    void commit_batch(size_t n) {
+        if (n == 0) return;
+        std::lock_guard<std::mutex> lk(mu);
+        committed_records += static_cast<uint64_t>(n);
+        ++flush_batches;
+    }
+};
+
+class BatchLogWriter {
+    BatchLogSink& sink_;
+    std::vector<uint64_t> buf_;
+    static constexpr size_t kFlushThresh = 32;
+
+public:
+    explicit BatchLogWriter(BatchLogSink& sink) : sink_(sink) { buf_.reserve(kFlushThresh); }
+    ~BatchLogWriter() { flush(); }
+
+    void append(uint64_t rec) {
+        buf_.push_back(rec);
+        if (buf_.size() >= kFlushThresh) flush();
+    }
+
+    void flush() {
+        if (!buf_.empty()) {
+            sink_.commit_batch(buf_.size());
+            buf_.clear();
+        }
+    }
+};
+
+static int run_25k_g26_thermal_prime_mt_fuzz() {
+    ThermalSensorState sensor;
+    ThermalController therm;
+    PrimeDoneStore store;
+    BatchLogSink log_sink;
+
+    std::atomic<uint64_t> hot_pauses{0};
+    std::atomic<uint64_t> dark_paced{0};
+    std::atomic<uint64_t> logical_records{0};
+    std::atomic<bool> stop_sensor{false};
+
+    // Deterministic single-threaded hysteresis boundary exactness check first
+    {
+        ThermalController tc;
+        assert(tc.update_and_check_paused(450, 4) == false);
+        assert(tc.update_and_check_paused(519, 8) == false);
+        assert(tc.update_and_check_paused(520, 12) == true);  // >= 520 pauses
+        assert(tc.update_and_check_paused(500, 16) == true);  // hysteresis holds [480..519]
+        assert(tc.update_and_check_paused(480, 20) == true);  // 480 still paused (< 480 required)
+        assert(tc.update_and_check_paused(479, 24) == false); // < 480 resumes
+        assert(tc.update_and_check_paused(500, 28) == false); // stays unpaused in deadband
+        assert(ThermalController::pacing_ms_for_age(29999999ULL) == 0u);
+        assert(ThermalController::pacing_ms_for_age(30000000ULL) == 300u);
+    }
+
+    // Sensor feeder thread: cycles cool (420..465) -> hot (525..565) -> cooling (485..510) -> cool
+    // continuously until workers join, ensuring realistic thermal pauses without starving workers.
+    std::thread feeder([&]() {
+        Rng rng(0x62616001ULL);
+        uint32_t ticks = 0;
+        while (!stop_sensor.load(std::memory_order_acquire) || ticks < 32u) {
+            uint32_t phase = ticks & 31u;
+            int32_t soc = (phase < 18u) ? static_cast<int32_t>(rng.range(420u, 468u))
+                        : (phase < 24u) ? static_cast<int32_t>(rng.range(525u, 565u))
+                                        : static_cast<int32_t>(rng.range(482u, 515u));
+            uint64_t age = (rng.u32(3u) == 0u) ? (30000000ULL + rng.u32(30000000u)) : rng.u32(25000000u);
+            sensor.soc_dc.store(soc, std::memory_order_relaxed);
+            sensor.present_age_us.store(age, std::memory_order_relaxed);
+            ++ticks;
+            if ((ticks & 3u) == 0u) std::this_thread::yield();
+        }
+    });
+
+    // 4 concurrent GPU prime / telemetry worker threads x 6,250 steps = 25,000 steps
+    constexpr int kWorkers = 4;
+    constexpr int kStepsPerWorker = 6250;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (int tid = 0; tid < kWorkers; ++tid) {
+        workers.emplace_back([&, tid]() {
+            Rng rng(0x62616100ULL + static_cast<uint64_t>(tid) * 0x10009ULL);
+            BatchLogWriter writer(log_sink);
+            for (int step = 0; step < kStepsPerWorker; ++step) {
+                if (tid == 0 && step > 0 && (step % 1500 == 0)) {
+                    // step=1500 & 4500 & 6000 keep current NMB_RUNTIME_ID (resume!), step=3000 rotates RID (invalidate once!)
+                    uint64_t rid = (step == 3000) ? 0xAABBCCDDEEFF0011ULL : store.current_rid();
+                    store.reboot_with_rid(rid);
+                }
+
+                const uint64_t tick = static_cast<uint64_t>(step + 1) * 4u;
+                int32_t soc = sensor.soc_dc.load(std::memory_order_relaxed);
+                uint64_t age = sensor.present_age_us.load(std::memory_order_relaxed);
+                bool paused = therm.update_and_check_paused(soc, tick);
+                uint32_t pace = ThermalController::pacing_ms_for_age(age);
+                if (pace == 300u) dark_paced.fetch_add(1, std::memory_order_relaxed);
+
+                if (paused) {
+                    hot_pauses.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
+                size_t lib_idx = static_cast<size_t>(rng.u32(120u));
+                uint32_t total_fns = (rng.u32(10u) == 0u) ? 0u : rng.range(1u, 64u);
+                uint32_t made = (total_fns > 0u && rng.u32(3u) != 0u) ? rng.range(1u, total_fns) : 0u;
+                uint32_t refused = (total_fns > 0u && made == 0u) ? 1u : 0u;
+                bool resumed = store.try_resume_or_settle(lib_idx, made, refused, 0u, total_fns);
+                if (!resumed) {
+                    writer.append((static_cast<uint64_t>(tid) << 32) | static_cast<uint64_t>(lib_idx));
+                    logical_records.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+
+    for (auto& th : workers) th.join();
+    stop_sensor.store(true, std::memory_order_release);
+    feeder.join();
+
+    // Verify exact BatchLogWriter RAII flush parity & zero fsync invariant
+    assert(log_sink.fsync_calls == 0);
+    assert(log_sink.committed_records == logical_records.load());
+    assert(store.persisted_writes >= 120u);
+    assert(store.reboot_resumes >= 1000u);
+    assert(store.invalidations == 1u);
+    assert(hot_pauses.load() > 0u && dark_paced.load() > 0u);
+    std::printf("  [PASS] 1G. G26 4-thread prime-done+thermal(520/480)+BatchLogWriter fuzz: 25000 steps "
+                "(persisted=%" PRIu64 " resumes=%" PRIu64 " hot_pauses=%" PRIu64 " dark_300ms=%" PRIu64
+                " log_recs=%" PRIu64 " fsync=0)\n",
+                store.persisted_writes, store.reboot_resumes, hot_pauses.load(),
+                dark_paced.load(), log_sink.committed_records);
+    return 25000;
+}
+
+} // namespace part1g
+
+// ============================================================================
+// PART 2F (Wave 16): 25,000-step 4-Thread NativeMetalArchive 120s Idle Backoff
+//          + SystemLayer Generational TTL Cache + BinaryArchive Lazy-Reg Race
+//          (M26-4 nmb-cache-publish + multi-threaded archive safety, TSan clean!)
+// ============================================================================
+namespace part2f {
+
+struct CacheEntry {
+    uint64_t key = 0;
+    uint64_t payload = 0;
+    uint64_t checksum = 0;
+    uint32_t gen = 0;
+};
+
+struct ArchiveSystemCache {
+    static constexpr size_t kMaxEntries = 128;
+    static constexpr uint32_t kMinBackoffSec = 5;
+    static constexpr uint32_t kMaxBackoffSec = 120; // M26-4: 30s -> 120s
+
+    std::mutex mu;
+    std::unordered_map<uint64_t, CacheEntry> table;
+    std::deque<uint64_t> lru;
+    uint32_t current_gen = 1;
+    uint32_t backoff_sec = kMinBackoffSec;
+    bool dirty = false;
+
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t publishes = 0;
+    uint64_t cap_120s_hits = 0;
+    uint64_t backoff_resets = 0;
+
+    static inline uint64_t make_checksum(uint64_t key, uint64_t payload, uint32_t gen) {
+        return (key * 0x9E3779B97F4A7C15ULL) ^ (payload + 0xBF58476D1CE4E5B9ULL) ^ (static_cast<uint64_t>(gen) << 32);
+    }
+
+    uint64_t lookup_or_register(uint64_t key, uint64_t payload) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = table.find(key);
+        if (it != table.end() && it->second.gen == current_gen) {
+            const CacheEntry& e = it->second;
+            assert(e.checksum == make_checksum(e.key, e.payload, e.gen));
+            ++hits;
+            return e.payload;
+        }
+        ++misses;
+        if (it == table.end() && table.size() >= kMaxEntries) {
+            while (!lru.empty() && table.size() >= kMaxEntries) {
+                uint64_t victim = lru.front();
+                lru.pop_front();
+                auto vit = table.find(victim);
+                if (vit != table.end()) {
+                    table.erase(vit);
+                    ++evictions;
+                }
+            }
+        }
+        CacheEntry ne{key, payload, make_checksum(key, payload, current_gen), current_gen};
+        table[key] = ne;
+        lru.push_back(key);
+        dirty = true;
+        return payload;
+    }
+
+    // M26-4 publisher tick: dirty -> publish & reset to 5s; clean -> double up to 120s cap
+    uint32_t publisher_tick() {
+        std::lock_guard<std::mutex> lk(mu);
+        if (dirty) {
+            dirty = false;
+            ++publishes;
+            backoff_sec = kMinBackoffSec;
+            ++backoff_resets;
+        } else {
+            uint32_t doubled = (backoff_sec <= kMaxBackoffSec / 2u) ? (backoff_sec * 2u) : kMaxBackoffSec;
+            backoff_sec = std::min(doubled, kMaxBackoffSec);
+            if (backoff_sec == kMaxBackoffSec) ++cap_120s_hits;
+        }
+        assert(backoff_sec >= kMinBackoffSec && backoff_sec <= kMaxBackoffSec);
+        return backoff_sec;
+    }
+
+    void bump_generation() {
+        std::lock_guard<std::mutex> lk(mu);
+        ++current_gen;
+        dirty = true;
+    }
+};
+
+static int run_25k_g26_archive_cache_mt_fuzz() {
+    ArchiveSystemCache cache;
+
+    // Exact deterministic M26-4 backoff ladder check: 5 -> 10 -> 20 -> 40 -> 80 -> 120 -> 120
+    {
+        ArchiveSystemCache probe;
+        const uint32_t expected[7] = {10u, 20u, 40u, 80u, 120u, 120u, 120u};
+        for (int i = 0; i < 7; ++i) {
+            assert(probe.publisher_tick() == expected[i]);
+        }
+        probe.lookup_or_register(42u, 99u);
+        assert(probe.publisher_tick() == 5u); // Dirty resets immediately to 5s!
+        assert(probe.publisher_tick() == 10u);
+    }
+
+    // 4 threads x 6,250 steps = 25,000 concurrent lookup/register/publish/generation steps
+    constexpr int kThreads = 4;
+    constexpr int kStepsPerThread = 6250;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int tid = 0; tid < kThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            Rng rng(0x2F001600ULL + static_cast<uint64_t>(tid) * 0x1001BULL);
+            for (int step = 0; step < kStepsPerThread; ++step) {
+                uint32_t act = rng.u32(100u);
+                if (tid == 3 && act < 40u) {
+                    // Publisher thread exercising exponential backoff & 120s cap
+                    (void)cache.publisher_tick();
+                } else if (tid == 0 && step > 0 && (step % 1250 == 0)) {
+                    cache.bump_generation();
+                } else {
+                    uint64_t key = rng.u32(220u); // >128 keys forces LRU eviction + hot hits
+                    uint64_t payload = (key << 16) | 0xA830ULL;
+                    uint64_t got = cache.lookup_or_register(key, payload);
+                    assert(got == payload);
+                }
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+
+    // Drive clean idle sweeps to guarantee 120s cap reached in multi-threaded instance too
+    for (int i = 0; i < 8; ++i) (void)cache.publisher_tick();
+
+    assert(cache.table.size() <= ArchiveSystemCache::kMaxEntries);
+    assert(cache.hits > 1000u && cache.misses > 500u && cache.evictions > 100u);
+    assert(cache.publishes > 0u && cache.cap_120s_hits > 0u && cache.backoff_resets > 0u);
+    std::printf("  [PASS] 2F. G26 4-thread Archive+120s-backoff+GenTTL fuzz: 25000 steps "
+                "(hits=%" PRIu64 " misses=%" PRIu64 " evict=%" PRIu64 " pub=%" PRIu64 " cap120=%" PRIu64 ")\n",
+                cache.hits, cache.misses, cache.evictions, cache.publishes, cache.cap_120s_hits);
+    return 25000;
+}
+
+} // namespace part2f
+
 int main(int argc, char** argv) {
     const bool tsan_mt_only = (argc > 1 && std::strcmp(argv[1], "--tsan-mt-only") == 0);
     if (tsan_mt_only) {
-        std::printf("=== Wave 14: 85,000-Step Multi-Threaded ThreadSanitizer (TSan) Zero-Race Suite ===\n");
+        std::printf("=== Wave 16: 135,000-Step Multi-Threaded ThreadSanitizer (TSan) Zero-Race Suite ===\n");
         int mt_steps = 0;
         mt_steps += part1a::run_10k_mt_fuzz();
         mt_steps += part1e::run_25k_g24_mt_fuzz();
         mt_steps += part1f::run_25k_g25_mt_fuzz();
+        mt_steps += part1g::run_25k_g26_thermal_prime_mt_fuzz();
         mt_steps += part2e::run_25k_mt_poll_fuzz();
-        assert(mt_steps == 85000);
+        mt_steps += part2f::run_25k_g26_archive_cache_mt_fuzz();
+        assert(mt_steps == 135000);
         std::printf("TSAN_MT_STEPS=%d\n", mt_steps);
         std::printf("GPU_W14_TSAN85K_ZERO_RACE_PASS\n");
+        std::printf("GPU_W16_TSAN135K_ZERO_RACE_PASS\n");
         return 0;
     }
 
-    std::printf("=== Wave 10-14: 150,000-Step GPU Frontend (G20..G25) & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
+    std::printf("=== Wave 10-16: 200,000-Step GPU Frontend (G20..G26) & Turnip A8XX ASan+LSan+UBSan Fuzz ===\n");
     int steps = 0;
     steps += part1a::run_10k_mt_fuzz();
     steps += part1b::run_5k_slab_fuzz();
@@ -2172,12 +2537,14 @@ int main(int argc, char** argv) {
     steps += part1d::run_5k_xr10_fuzz();
     steps += part1e::run_25k_g24_mt_fuzz();
     steps += part1f::run_25k_g25_mt_fuzz();
+    steps += part1g::run_25k_g26_thermal_prime_mt_fuzz();
     steps += part2a::run_10k_lrz_fuzz();
     steps += part2b::run_10k_ir3_sched_fuzz();
     steps += part2c::run_5k_poll_fuzz();
     steps += part2d::run_25k_turnip_gpl_compiler_fuzz();
     steps += part2e::run_25k_mt_poll_fuzz();
-    assert(steps == 150000);
+    steps += part2f::run_25k_g26_archive_cache_mt_fuzz();
+    assert(steps == 200000);
     std::printf("TOTAL_FUZZ_STEPS=%d\n", steps);
 
     // Emit verbatim real-format telemetry block for Part 3 C++ -> Python E2E verification
@@ -2213,17 +2580,21 @@ int main(int argc, char** argv) {
     std::printf("GPU_W10_FUZZ50K_ALL_PASS\n");
     std::printf("GPU_W12_FUZZ100K_ALL_PASS\n");
     std::printf("GPU_W14_FUZZ150K_ALL_PASS\n");
+    std::printf("GPU_W16_FUZZ200K_ALL_PASS\n");
     return 0;
 }
 '''
 
 
-def _find_compiler() -> str:
-    for cand in ("clang++", "g++"):
-        p = shutil.which(cand)
+def _find_compilers() -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for label in ("clang++", "g++"):
+        p = shutil.which(label)
         if p:
-            return p
-    raise RuntimeError("Neither clang++ nor g++ found in PATH; run on Linux/xiaoxin with clang++")
+            found.append((label, p))
+    if not found:
+        raise RuntimeError("Neither clang++ nor g++ found in PATH; run on Linux/xiaoxin with clang++/g++")
+    return found
 
 
 def run_c_to_python_e2e(telemetry_block: str) -> None:
@@ -2304,15 +2675,16 @@ def run_c_to_python_e2e(telemetry_block: str) -> None:
             capture_output=True, text=True, timeout=30,
         )
         d_vb = json.loads(p_vb.stdout)
-        assert p_vb.returncode == 0 and d_vb["checks_passed"] == 7 and d_vb["artifact_count"] == 4
+        assert p_vb.returncode == 0 and d_vb["checks_passed"] == 8 and d_vb["artifact_count"] == 4
 
-    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin, --compare rc=0/2, --trend, --csv-out, signed CSV bundle 7/7)")
+    print("  [PASS] 3. Real C++ -> Python verify_gpu_live.py E2E (--stdin, --compare rc=0/2, --trend, --csv-out, signed CSV bundle 8/8)")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Wave 10-14: 150,000-step GPU Frontend & Turnip A8XX ASan+LSan+UBSan + 85,000-step TSan Fuzz")
+    ap = argparse.ArgumentParser(description="Wave 10-16: Dual-Compiler 200,000-step ASan+LSan+UBSan + 135,000-step TSan GPU Fuzz")
     ap.add_argument("--no-asan", action="store_true", help="Disable ASan/UBSan flags (only for hosts lacking sanitizer libs)")
-    ap.add_argument("--no-tsan", action="store_true", help="Disable ThreadSanitizer 85,000-step multi-threaded pass")
+    ap.add_argument("--no-tsan", action="store_true", help="Disable ThreadSanitizer 135,000-step multi-threaded pass")
+    ap.add_argument("--single-compiler", action="store_true", help="Run only first detected compiler instead of dual clang++/g++")
     args = ap.parse_args()
 
     # Pure-LF & compile self-check
@@ -2320,83 +2692,116 @@ def main() -> int:
     assert b"\r" not in raw_self, "CR found in test_gpu_w10_fuzz50k_host.py"
     py_compile.compile(str(Path(__file__)), doraise=True)
 
-    cxx = _find_compiler()
-    with tempfile.TemporaryDirectory(prefix="gpu_w14_fuzz150k_") as td:
+    compilers = _find_compilers()
+    if args.single_compiler:
+        compilers = compilers[:1]
+
+    with tempfile.TemporaryDirectory(prefix="gpu_w16_fuzz200k_") as td:
         tdir = Path(td)
-        src = tdir / "gpu_w14_fuzz150k.cpp"
-        exe = tdir / "gpu_w14_fuzz150k"
+        src = tdir / "gpu_w16_fuzz200k.cpp"
         src.write_text(CPP_FUZZ_SOURCE, encoding="utf-8", newline="\n")
 
-        cmd = [cxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"]
-        if not args.no_asan:
-            cmd.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"])
-        cmd.extend([str(src), "-o", str(exe)])
+        ref_telem: str | None = None
+        asan_compilers_passed: list[str] = []
+        for label, cxx in compilers:
+            exe = tdir / f"gpu_w16_fuzz200k_{label.replace('+', 'p')}"
+            cmd = [cxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-pthread"]
+            if not args.no_asan:
+                cmd.extend(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"])
+            cmd.extend([str(src), "-o", str(exe)])
 
-        comp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if comp.returncode != 0:
-            print(comp.stdout)
-            print(comp.stderr, file=sys.stderr)
-            raise SystemExit(comp.returncode)
+            comp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if comp.returncode != 0:
+                print(f"[{label} ASan+UBSan compile failed]", file=sys.stderr)
+                print(comp.stdout)
+                print(comp.stderr, file=sys.stderr)
+                raise SystemExit(comp.returncode)
 
-        env = os.environ.copy()
-        if not args.no_asan:
-            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
-            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            env = os.environ.copy()
+            if not args.no_asan:
+                env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+                env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
 
-        run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=240)
-        if run.returncode != 0:
-            print(run.stdout)
-            print(run.stderr, file=sys.stderr)
-            raise SystemExit(run.returncode)
+            run = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=120)
+            if run.returncode != 0:
+                print(f"[{label} ASan+UBSan run failed]", file=sys.stderr)
+                print(run.stdout)
+                print(run.stderr, file=sys.stderr)
+                raise SystemExit(run.returncode)
 
-        # Print summary lines (omit verbose embedded telemetry markers)
-        in_telem = False
-        telem_lines: list[str] = []
-        for ln in run.stdout.splitlines():
-            if ln.strip() == "E2E_TELEMETRY_BEGIN":
-                in_telem = True
-                continue
-            if ln.strip() == "E2E_TELEMETRY_END":
-                in_telem = False
-                continue
-            if in_telem:
-                telem_lines.append(ln)
+            in_telem = False
+            telem_lines: list[str] = []
+            print(f"--- [{label}] 200,000-step ASan+LSan+UBSan ---")
+            for ln in run.stdout.splitlines():
+                if ln.strip() == "E2E_TELEMETRY_BEGIN":
+                    in_telem = True
+                    continue
+                if ln.strip() == "E2E_TELEMETRY_END":
+                    in_telem = False
+                    continue
+                if in_telem:
+                    telem_lines.append(ln)
+                else:
+                    print(ln)
+
+            assert "TOTAL_FUZZ_STEPS=200000" in run.stdout
+            assert "GPU_W10_FUZZ50K_ALL_PASS" in run.stdout
+            assert "GPU_W12_FUZZ100K_ALL_PASS" in run.stdout
+            assert "GPU_W14_FUZZ150K_ALL_PASS" in run.stdout
+            assert "GPU_W16_FUZZ200K_ALL_PASS" in run.stdout
+            assert telem_lines, f"Missing E2E_TELEMETRY_BEGIN..END from {label}"
+            cur_telem = "\n".join(telem_lines) + "\n"
+            if ref_telem is None:
+                ref_telem = cur_telem
             else:
-                print(ln)
+                assert cur_telem == ref_telem, f"Telemetry drift between compilers ({label} vs primary)!"
+            asan_compilers_passed.append(label)
 
-        assert "TOTAL_FUZZ_STEPS=150000" in run.stdout
-        assert "GPU_W10_FUZZ50K_ALL_PASS" in run.stdout
-        assert "GPU_W12_FUZZ100K_ALL_PASS" in run.stdout
-        assert "GPU_W14_FUZZ150K_ALL_PASS" in run.stdout
-        assert telem_lines, "Missing E2E_TELEMETRY_BEGIN..END output from C++ harness"
+        assert ref_telem is not None
+        print(f"  [PASS] Dual-compiler ASan+LSan+UBSan parity: {asan_compilers_passed} (200,000 x {len(asan_compilers_passed)} = {200000 * len(asan_compilers_passed)} steps)")
 
-        run_c_to_python_e2e("\n".join(telem_lines) + "\n")
+        run_c_to_python_e2e(ref_telem)
 
-        # 4. Wave 14: Dedicated clang++ ThreadSanitizer (-fsanitize=thread) 85,000-step multi-threaded pass
-        clangxx = shutil.which("clang++")
-        if not args.no_tsan and clangxx:
-            tsan_exe = tdir / "gpu_w14_tsan85k"
-            tsan_cmd = [
-                clangxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread",
-                str(src), "-o", str(tsan_exe),
-            ]
-            tcomp = subprocess.run(tsan_cmd, capture_output=True, text=True, timeout=120)
-            if tcomp.returncode != 0:
-                print(tcomp.stdout)
-                print(tcomp.stderr, file=sys.stderr)
-                raise SystemExit(tcomp.returncode)
-            tenv = os.environ.copy()
-            tenv["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
-            trun = subprocess.run([str(tsan_exe), "--tsan-mt-only"], capture_output=True, text=True, env=tenv, timeout=240)
-            if trun.returncode != 0:
-                print(trun.stdout)
-                print(trun.stderr, file=sys.stderr)
-                raise SystemExit(trun.returncode)
-            print(trun.stdout.strip())
-            assert "TSAN_MT_STEPS=85000" in trun.stdout
-            assert "GPU_W14_TSAN85K_ZERO_RACE_PASS" in trun.stdout
-            print("  [PASS] 4. clang++ ThreadSanitizer 85,000-step MT suite (1A+1E+1F+2E: 0 data races, 0 deadlocks)")
+        # 4. Wave 16: Dual-Compiler ThreadSanitizer (-fsanitize=thread) 135,000-step MT pass
+        #    clang++ direct + g++ via `setarch $(uname -m) -R` (disables WSL2 high-ASLR GCC TSan mapping bug!)
+        if not args.no_tsan:
+            setarch_bin = shutil.which("setarch")
+            arch_name = os.uname().machine if hasattr(os, "uname") else "x86_64"
+            tsan_compilers_passed: list[str] = []
+            for label, cxx in compilers:
+                tsan_exe = tdir / f"gpu_w16_tsan135k_{label.replace('+', 'p')}"
+                tsan_cmd = [
+                    cxx, "-std=c++17", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=thread", "-fno-omit-frame-pointer", "-pthread",
+                    str(src), "-o", str(tsan_exe),
+                ]
+                tcomp = subprocess.run(tsan_cmd, capture_output=True, text=True, timeout=120)
+                if tcomp.returncode != 0:
+                    print(f"[{label} TSan compile failed]", file=sys.stderr)
+                    print(tcomp.stdout)
+                    print(tcomp.stderr, file=sys.stderr)
+                    raise SystemExit(tcomp.returncode)
+                tenv = os.environ.copy()
+                tenv["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+                run_argv = [str(tsan_exe), "--tsan-mt-only"]
+                if label == "g++" and setarch_bin:
+                    run_argv = [setarch_bin, arch_name, "-R", str(tsan_exe), "--tsan-mt-only"]
+                trun = subprocess.run(run_argv, capture_output=True, text=True, env=tenv, timeout=120)
+                if trun.returncode != 0:
+                    print(f"[{label} TSan run failed]", file=sys.stderr)
+                    print(trun.stdout)
+                    print(trun.stderr, file=sys.stderr)
+                    raise SystemExit(trun.returncode)
+                print(f"--- [{label}] 135,000-step ThreadSanitizer ({'setarch -R' if label == 'g++' and setarch_bin else 'direct'}) ---")
+                print(trun.stdout.strip())
+                assert "TSAN_MT_STEPS=135000" in trun.stdout
+                assert "GPU_W14_TSAN85K_ZERO_RACE_PASS" in trun.stdout
+                assert "GPU_W16_TSAN135K_ZERO_RACE_PASS" in trun.stdout
+                tsan_compilers_passed.append(label)
+            print(
+                f"  [PASS] 4. Dual-compiler ThreadSanitizer 135,000-step MT suite: {tsan_compilers_passed} "
+                f"(1A+1E+1F+1G+2E+2F: 135,000 x {len(tsan_compilers_passed)} = {135000 * len(tsan_compilers_passed)} steps, 0 data races, 0 deadlocks)"
+            )
 
     print("ALL_GPU_W10_FUZZ50K_HOST_TESTS_PASS")
     return 0

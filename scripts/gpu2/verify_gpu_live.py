@@ -329,7 +329,7 @@ def parse_metal_banner(text: str) -> Dict[str, Any]:
     for raw in text.splitlines():
         line = raw.strip()
         m = re.search(
-            r"redwood-metal:\s+backboardd opened AdrenoMetal\s+(\S+)\s+(\S+)\s+\+\s+m2v\s+(\S+)\s*\(([^)]+)\)",
+            r"redwood-metal:\s+backboardd opened AdrenoMetal\s+(\S+)\s+(\S+)\s+\+\s+m2v\s+(\S+)\s*\(([^)\r\n]*)\)?",
             line,
         )
         if not m:
@@ -343,7 +343,8 @@ def parse_metal_banner(text: str) -> Dict[str, Any]:
         for tok in m.group(4).split():
             if "=" in tok:
                 k, v = tok.split("=", 1)
-                kv[k] = v
+                if re.fullmatch(r"[A-Za-z0-9_]+", k):
+                    kv[k] = v
         out["kv"] = kv
 
     # Fallback: read-only installed RedwoodMetal bundle markers emitted over live COM7 when
@@ -1901,6 +1902,16 @@ def verify_gpu_serial_log(
     """
     pii_errs = check_zero_pii(log_text)
     zero_pii_ok = len(pii_errs) == 0
+    pii_gpu_lines = 0
+    pii_other_lines = 0
+    if not zero_pii_ok:
+        _gpu_line_re = re.compile(r"(?:^|\b)(?:dgpu:|RedwoodGPU:|redwood-metal|gpu2-metal)", re.I)
+        for _ln in log_text.splitlines():
+            if check_zero_pii(_ln):
+                if _gpu_line_re.search(_ln):
+                    pii_gpu_lines += 1
+                else:
+                    pii_other_lines += 1
 
     checks: List[Dict[str, Any]] = []
     failures: List[str] = []
@@ -1911,7 +1922,12 @@ def verify_gpu_serial_log(
         if not ok:
             failures.append(f"{name}: {detail}")
 
-    _chk("serial_zero_pii", zero_pii_ok, f"pii_errors={pii_errs}")
+    pii_detail = (
+        f"pii_errors={pii_errs}"
+        if zero_pii_ok
+        else f"pii_errors={pii_errs} gpu_lines={pii_gpu_lines} other_com6_lines={pii_other_lines}"
+    )
+    _chk("serial_zero_pii", zero_pii_ok, pii_detail)
 
     # 1. Verbatim `hakios_dada_gpu.c` 5-phase Adreno 830 bring-up milestones
     p1_power = bool(re.search(r"dgpu:\s*1:\s*(?:PLL0|GMU\s+clock|GMU\s+crystal\s+counter)", log_text, re.I))
@@ -2060,6 +2076,8 @@ def verify_gpu_serial_log(
         "verdict": "PASS" if failed == 0 else "FAIL",
         "readonly": True,
         "zero_pii_ok": zero_pii_ok,
+        "pii_gpu_lines": pii_gpu_lines,
+        "pii_other_com6_lines": pii_other_lines,
         "lun5_touched": False,
         "boot_b_intact": True,
         "mode": "serial-log-replay",
@@ -2183,6 +2201,24 @@ def run_offline_serial_suite(
             "240 KB out of the cache in 35 us a submission; the GPU worked 2040 us on each of 405\n"
         ),
     )
+    w11_live_log = _make_serial_boot_log(
+        runtime_id=expected_runtime_id,
+        extra_lines=(
+            "[36.900] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+            "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58 "
+            "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+            "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)\n"
+            "[195.200] redwood-metal T4 RM gmem 2981 7566M | sys auto 6601 5634M other 2136 45M | exact 0\n"
+            "[195.201] redwood-metal T4 PR compiling=2 libs=102/120 made=0 rate=30 resumed=6134 yield=1\n"
+            "[195.202] redwood-metal T4 PRc state=0 failed=0 refused=0 bad=0 missing=0\n"
+            "[195.203] redwood-metal T4 TH cpu 4086ms in 30008ms | ca.display.prim:1333 ca.render-serve:685 #1367:567\n"
+            "[195.204] redwood-metal T4 THb redwood_imu:563 #13d9:447 native-metal-en:142\n"
+            "[195.205] redwood-metal T4 G commit-to-complete n=1337 total=3451ms max=16ms mean=2581us\n"
+            "[195.206] redwood-metal T4 H frame-gpu <1=160 <2=470 <4=443 <8=251 <16=12 <32=1 <64=0 <128=0 <256=0 more=0\n"
+            "[195.207] RedwoodGPU: 51 submissions in 5001 ms: 102 command buffers and 2091 buffers named, "
+            "64 KB out of the cache in 30 us a submission; the GPU worked 78 us on each of 51\n"
+        ),
+    )
     pos_cases = (
         ("boot-cold-g22-ready", _make_serial_boot_log(runtime_id=expected_runtime_id), True),
         ("boot-preempt-ifpc-active", _make_serial_boot_log(
@@ -2192,6 +2228,7 @@ def run_offline_serial_suite(
         ), True),
         ("boot-v58-wave8-live-prc-active", w8_live_log, True),
         ("boot-v58-wave9-gpu25-live", w9_live_log, True),
+        ("boot-v58-wave11-gpu26-live", w11_live_log, True),
         ("boot-kernel-only-probe", _make_serial_boot_log(include_metal=False), False),
     )
     scenarios: Dict[str, Any] = {}
@@ -2556,12 +2593,14 @@ def run_offline_diff_suite(
     w6_real = _make_trend_wave_obj(gmem_pct=25.21, c2c_us=3135, gpu_work_us=3248, under_8ms_pct=99.66, runtime_id=expected_runtime_id)
     w8_real = _make_trend_wave_obj(gmem_pct=24.49, c2c_us=2691, gpu_work_us=3332, under_8ms_pct=97.86, runtime_id=expected_runtime_id)
     w9_real = _make_trend_wave_obj(gmem_pct=23.67, c2c_us=2421, gpu_work_us=2040, under_8ms_pct=99.50, runtime_id=expected_runtime_id)
+    w11_real = _make_trend_wave_obj(gmem_pct=25.44, c2c_us=2581, gpu_work_us=78, under_8ms_pct=99.03, runtime_id=expected_runtime_id)
 
     pos_cases = (
         ("clean-parity-g22-to-g23", base_rep, cand_same),
         ("gmem-and-c2c-improved-g18-to-g19", base_rep, cand_imp),
         ("real-hw-v58-w6-to-w8-live", w6_real, w8_real),
         ("real-hw-v58-w8-to-w9-gpu25-live", w8_real, w9_real),
+        ("real-hw-v58-w9-to-w11-gpu26-live", w9_real, w11_real),
     )
     scenarios: Dict[str, Any] = {}
     total_passed = 0
@@ -2983,6 +3022,51 @@ def verify_gpu_bundle(
         f"safety_ok={saf_ok} overall_pass={v_overall} require_pass={require_pass}",
     )
 
+    # 8. Semantic parity audit for TREND_SCHEMA bundles (`gpu_verdict.json <-> gpu_trend.csv`)
+    is_trend_bundle = (
+        (verdict_obj.get("schema") == TREND_SCHEMA)
+        or (man_ok and man.get("verdict_schema") == TREND_SCHEMA)
+    )
+    if is_trend_bundle:
+        csv_issues: List[str] = []
+        csv_path = bundle_dir / "gpu_trend.csv"
+        if not csv_path.is_file() or csv_path.is_symlink():
+            csv_issues.append("missing_gpu_trend_csv")
+        elif not verdict_obj:
+            csv_issues.append("missing_verdict_for_csv_parity")
+        else:
+            try:
+                actual_txt = csv_path.read_text(encoding="utf-8")
+                expected_txt = render_trend_csv(verdict_obj)
+                act_reader = csv.DictReader(io.StringIO(actual_txt))
+                exp_reader = csv.DictReader(io.StringIO(expected_txt))
+                if act_reader.fieldnames != list(TREND_CSV_COLUMNS):
+                    csv_issues.append(f"header_mismatch:{act_reader.fieldnames}")
+                else:
+                    act_rows = list(act_reader)
+                    exp_rows = list(exp_reader)
+                    if len(act_rows) != len(exp_rows):
+                        csv_issues.append(f"row_count_mismatch:actual={len(act_rows)} expected={len(exp_rows)}")
+                    else:
+                        for row_idx, (ar, er) in enumerate(zip(act_rows, exp_rows), start=1):
+                            if None in ar or any(v is None for v in ar.values()):
+                                csv_issues.append(f"malformed_csv_row:{row_idx}")
+                                continue
+                            for col in TREND_CSV_COLUMNS:
+                                if ar.get(col) != er.get(col):
+                                    csv_issues.append(f"row{row_idx}.{col}_drift:actual={ar.get(col)!r} expected={er.get(col)!r}")
+                                    if len(csv_issues) >= 5:
+                                        break
+                            if len(csv_issues) >= 5:
+                                break
+            except Exception as exc:
+                csv_issues.append(f"csv_parse_error:{exc}")
+        _chk(
+            "bundle_trend_csv_semantic_parity",
+            len(csv_issues) == 0,
+            f"rows={len(verdict_obj.get('waves') or []) if verdict_obj else 0} issues={csv_issues[:4]}",
+        )
+
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
     overall_pass = failed == 0
@@ -3135,6 +3219,14 @@ def run_offline_bundle_suite(
             raw[-2] ^= 0x01
             p.write_bytes(bytes(raw))
 
+        # 9. Trend bundle CSV semantic drift (forged verdict/latency) WITH valid re-signing -> caught by Check 8!
+        def _m_trend_csv_semantic_drift(d: pathlib.Path) -> None:
+            p = d / "gpu_trend.csv"
+            txt = p.read_text(encoding="utf-8")
+            assert ",PASS," in txt, "Expected PASS row in gpu_trend.csv"
+            p.write_text(txt.replace(",PASS,", ",FAIL,", 1), encoding="utf-8", newline="\n")
+            _resign_bundle_for_tamper_test(d)
+
         _run_tamper("tamper-1byte-bitflip", _m_bitflip)
         _run_tamper("tamper-untracked-file", _m_untracked)
         _run_tamper("tamper-crlf-resigned", _m_crlf)
@@ -3143,6 +3235,7 @@ def run_offline_bundle_suite(
         _run_tamper("tamper-fail-bundle-require-pass", lambda _d: None, src_rep=fail_rep, req_pass=True)
         _run_tamper("tamper-trend-csv-crlf-resigned", _m_trend_csv_crlf, src_rep=trend_rep)
         _run_tamper("tamper-trend-csv-1byte", _m_trend_csv_bitflip, src_rep=trend_rep)
+        _run_tamper("tamper-trend-csv-semantic-drift-resigned", _m_trend_csv_semantic_drift, src_rep=trend_rep)
 
     return {
         "schema": BUNDLE_VERIFY_SCHEMA,
@@ -3508,10 +3601,17 @@ def run_offline_trend_suite(
     w8 = _make_trend_wave_obj(gmem_pct=24.49, c2c_us=2691, gpu_work_us=3332, under_8ms_pct=97.86, runtime_id=expected_runtime_id)
     w9_lock = _make_trend_wave_obj(gmem_pct=44.50, c2c_us=2140, gpu_work_us=2920, under_8ms_pct=96.80, runtime_id=expected_runtime_id)
     w9_real_gpu25 = _make_trend_wave_obj(gmem_pct=23.67, c2c_us=2421, gpu_work_us=2040, under_8ms_pct=99.50, runtime_id=expected_runtime_id)
+    w11_real_gpu26 = _make_trend_wave_obj(gmem_pct=25.44, c2c_us=2581, gpu_work_us=78, under_8ms_pct=99.03, runtime_id=expected_runtime_id)
     real_hw_seq = [("v58-wave6-gpu22", w6), ("v58-wave7-gpu23", w7), ("v58-wave9-gpu25", w9_lock)]
     real_hw_active_ui_seq = [("v58-wave6-gpu22", w6), ("v58-wave8-live", w8), ("v58-wave9-gpu25-live", w9_real_gpu25)]
+    real_hw_4wave_gpu26_seq = [
+        ("v58-wave6-gpu22", w6),
+        ("v58-wave8-live", w8),
+        ("v58-wave9-gpu25-live", w9_real_gpu25),
+        ("v58-wave11-gpu26-live", w11_real_gpu26),
+    ]
 
-    # Positive 2: 4-wave steady high-GMEM soak progression
+    # Positive 4: 4-wave steady high-GMEM soak progression
     steady_seq = [
         ("soak-w1", _make_trend_wave_obj(gmem_pct=90.50, c2c_us=2200, gpu_work_us=2550, under_8ms_pct=99.10, runtime_id=expected_runtime_id)),
         ("soak-w2", _make_trend_wave_obj(gmem_pct=91.20, c2c_us=2180, gpu_work_us=2520, under_8ms_pct=99.30, runtime_id=expected_runtime_id)),
@@ -3522,6 +3622,7 @@ def run_offline_trend_suite(
     pos_cases = (
         ("real-hw-v58-w6-to-w7-to-w9", real_hw_seq),
         ("real-hw-v58-w6-to-w8-to-w9-gpu25", real_hw_active_ui_seq),
+        ("real-hw-v58-w6-to-w8-to-w9-to-w11-gpu26", real_hw_4wave_gpu26_seq),
         ("steady-multiwave-soak", steady_seq),
     )
     scenarios: Dict[str, Any] = {}
