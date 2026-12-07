@@ -20,16 +20,17 @@ Validates the full v58-wave9 3-gate App Store pipeline (zero device mutation):
         and zero-binary HotClient read-only loopback tunnel fallback for 127.0.0.1:6969/health; zero iOS python3/nc)
 
 Input modes:
-  1. --offline-fixture <all|healthy|stage2-fallback|series-all|serial-all|diff-all|bundle-all|negative-all>
+  1. --offline-fixture <all|healthy|stage2-fallback|series-all|serial-all|diff-all|bundle-all|trend-all|negative-all>
   2. --stdin / --input <path>        (structured JSON snapshot or labeled text bundle)
   3. --series-file <path> / --series-stdin  (multi-sample retry/session-leak soak audit)
   4. --serial-log <path> / --serial-stdin  (COM6/console boot + download/install replay audit)
   5. --com7 <COMx> [--com7-series <N> --interval-ms <ms>] [--com7-retries 0..3] [--hot-py <path>] [--timeout-sec <sec>]
   6. --compare <BASE_JSON> <CAND_JSON>     (cross-wave regression diff gate, rc=2 on regression)
-  7. --verify-bundle <DIR> [--require-pass] (strictly read-only 7-check tamper/SHA256/pure-LF/zero-PII bundle audit, rc=2 on fail)
+  7. --trend <[LABEL=]JSON ...>            (chronological multi-wave Store evolution ledger, rc=2 on regression)
+  8. --verify-bundle <DIR> [--require-pass] (strictly read-only 7-check tamper/SHA256/pure-LF/zero-PII bundle audit, rc=2 on fail)
 
 Outputs RFC 8259 JSON with schema "nx789j.store.verify.v1", "nx789j.store.series.v1",
-"nx789j.store.serial.v1", "nx789j.store.diff.v1", or "nx789j.store.bundle_verify.v1".
+"nx789j.store.serial.v1", "nx789j.store.diff.v1", "nx789j.store.trend.v1", or "nx789j.store.bundle_verify.v1".
 Optional --report-html PATH, --report-md PATH, and --export-bundle DIR export self-contained zero-CDN XSS-safe offline reports/bundles.
 Exit code: 0 = PASS, 1 = FAIL, 2 = cross-wave regression / bundle tamper / invalid CLI usage.
 """
@@ -53,6 +54,7 @@ SCHEMA_VERSION = "nx789j.store.verify.v1"
 SERIES_SCHEMA_VERSION = "nx789j.store.series.v1"
 SERIAL_SCHEMA_VERSION = "nx789j.store.serial.v1"
 DIFF_SCHEMA_VERSION = "nx789j.store.diff.v1"
+TREND_SCHEMA_VERSION = "nx789j.store.trend.v1"
 BUNDLE_SCHEMA_VERSION = "nx789j.store.bundle.v1"
 BUNDLE_VERIFY_SCHEMA_VERSION = "nx789j.store.bundle_verify.v1"
 
@@ -74,8 +76,8 @@ READONLY_COM7_COMMANDS: Tuple[str, ...] = (
     "curl -fsS --max-time 3 http://127.0.0.1:6969/health",
     "cat /private/var/hakios_sapd/anisette_url.txt",
     "cat /private/var/hakios_sapd/storefront.txt",
-    "cat /etc/inject.conf",
     "cat /redwood/etc/inject.conf",
+    "cat /etc/inject.conf",
     "tail -n 200 /private/var/tmp/crash.log",
     "ls -1 /private/var/containers/Bundle/Application",
     "ps -ax -o pid,comm",
@@ -86,8 +88,8 @@ READONLY_COM7_COMMANDS: Tuple[str, ...] = (
 
 # Strictly read-only small config/telemetry files permitted for `hot.py pull` fallback
 READONLY_PULL_PATHS: Tuple[str, ...] = (
-    "/etc/inject.conf",
     "/redwood/etc/inject.conf",
+    "/etc/inject.conf",
     "/private/var/hakios_sapd/anisette_url.txt",
     "/private/var/hakios_sapd/storefront.txt",
 )
@@ -116,6 +118,7 @@ SECRET_LEAK_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("RAW_STORE_COOKIE_TOKEN", re.compile(r"\bmz_at(?:0|_ssl)-\d+\s*=\s*[^\s;]{8,}", re.IGNORECASE)),
     ("RAW_COOKIE_HEADER", re.compile(r"(?i)\bCookie\s*:\s*[^\r\n]*(?:mz_at|X-Dsid|itspod)[^\r\n]*")),
     ("RAW_XTOKEN_HEADER", re.compile(r"(?i)\bX-Token\s*[:=]\s*[^\s,\r\n]{8,}")),
+    ("RAW_GS_TOKEN_HEADER", re.compile(r"(?i)\bX-Apple-GS-Token\s*[:=]\s*[^\s,\r\n]{8,}")),
     ("SIGNED_CDN_ACCESS_KEY", re.compile(r"(?i)\baccessKey=[A-Za-z0-9_%+=-]{12,}")),
     ("RAW_AMD_MD_OTP_HEADER", re.compile(r"(?i)\bX-Apple-(?:A?MD(?:-M)?|I-MD(?:-M)?)\s*[:=]\s*[A-Za-z0-9+/=]{24,}")),
     ("RAW_KBSYNC_BLOB", re.compile(r'(?i)"kbsync"\s*:\s*"[A-Za-z0-9+/=]{40,}"')),
@@ -128,6 +131,7 @@ VALID_REWRITE_SOURCES: Tuple[str, ...] = (
     "Redownload",
     "UpdateProduct",
     "ConfiguratorBuy",
+    "ClonedAppStoreBuy",
 )
 
 REWRITE_OK_RE = re.compile(
@@ -141,13 +145,22 @@ REWRITE_OK_RE = re.compile(
 )
 STAGE_MISS_RE = re.compile(
     r"redwood_store\[appstored\]:\s+DownloadDispatch\s+"
-    r"(?P<stage>stage1|stage2(?:\(vol\))?|stage3\(rdl\)|stage4\(upd\)|stage5\(buy\))\s+miss\s+"
+    r"(?P<stage>stage1|stage2(?:\(vol\))?|stage3\(rdl\)|stage4\(upd\)|stage5\(buy\)|stage6\(clone\))\s+miss\s+"
     r"item=(?P<item>\d+)(?:\s+pod=(?P<pod>\S+))?\s+"
     r"http=(?P<http>-?\d+)\s+fail=(?P<fail>\S+)"
     r"(?:[^\n]*?\bdp=(?P<dp>\d+))?"
     r"(?:[^\n]*?\bxtok=(?P<xtok>\S+))?"
+    r"(?:[^\n]*?\bimd=(?P<imd>\d+))?"
+    r"(?:[^\n]*?\bgs=(?P<gs>\d+))?"
     r"(?:[^\n]*?\bkeys=(?P<keys>\S+))?"
     r'(?:[^\n]*?\bmsg="(?P<msg>[^"\n]*)")?'
+)
+PATH_B_CTX_RE = re.compile(
+    r"redwood_store\[appstored\]:\s+DownloadDispatch\s+ctx\s+"
+    r"item=(?P<item>\d+)\s+pod=(?P<pod>\S+)\s+guid_len=(?P<guid_len>\d+)\s+"
+    r"guid_src=(?P<guid_src>\S+)\s+xtok=(?P<xtok>\S+)\s+"
+    r"gs=(?P<gs>\d+)\s+amd=(?P<amd>\d+)\s+md=(?P<md>\d+)\s+imd=(?P<imd>\d+)\s+raw_ck=(?P<raw_ck>\d+)"
+    r"(?:\s+win_hdrs=(?P<win_hdrs>\S+))?(?:\s+win_body=(?P<win_body>\S+))?"
 )
 STAGE1_MISS_RE = re.compile(
     r"redwood_store\[appstored\]:\s+DownloadDispatch stage1 miss\s+"
@@ -245,12 +258,36 @@ def _extract_stage_misses(logs: str) -> List[Dict[str, Any]]:
             d["pod"] = m.group("pod")
         if m.group("xtok"):
             d["xtok"] = m.group("xtok")
+        if m.group("imd") is not None:
+            d["imd"] = int(m.group("imd"))
+        if m.group("gs") is not None:
+            d["gs"] = int(m.group("gs"))
         if m.group("keys"):
             d["keys"] = m.group("keys")
         if m.group("msg") is not None:
             d["msg"] = m.group("msg")
         misses.append(d)
     return misses
+
+
+def _extract_path_b_ctx(logs: str) -> Optional[Dict[str, Any]]:
+    last: Optional[Dict[str, Any]] = None
+    for m in PATH_B_CTX_RE.finditer(logs):
+        last = {
+            "item": int(m.group("item")),
+            "pod": m.group("pod"),
+            "guid_len": int(m.group("guid_len")),
+            "guid_src": m.group("guid_src"),
+            "xtok": m.group("xtok"),
+            "gs": int(m.group("gs")),
+            "amd": int(m.group("amd")),
+            "md": int(m.group("md")),
+            "imd": int(m.group("imd")),
+            "raw_ck": int(m.group("raw_ck")),
+            "win_hdrs": m.group("win_hdrs") or "none",
+            "win_body": m.group("win_body") or "none",
+        }
+    return last
 
 
 def scan_secret_leaks(text: str) -> List[str]:
@@ -522,6 +559,7 @@ def verify_store_snapshot(
             "stage2_misses": len(stage2_misses),
             "stage_miss_count": len(stage_misses),
             "stage_misses": stage_misses,
+            "path_b_ctx": _extract_path_b_ctx(logs),
             "fatal_errors": fatal_hits,
             "secret_leaks": leaks,
             "bundles_count": len(cont_list),
@@ -1004,17 +1042,17 @@ def collect_com7_snapshot(
             retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
         ).strip()
 
-    ic = run_cmd("cat /etc/inject.conf").strip()
+    ic = run_cmd("cat /redwood/etc/inject.conf").strip()
     if not ic:
-        ic = run_cmd("cat /redwood/etc/inject.conf").strip()
+        ic = run_cmd("cat /etc/inject.conf").strip()
     if runner_fn is None and not ic:
         ic = _run_hot_pull_readonly(
-            hot_script, port, "/etc/inject.conf", timeout_sec,
+            hot_script, port, "/redwood/etc/inject.conf", timeout_sec,
             retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
         ).strip()
     if runner_fn is None and not ic:
         ic = _run_hot_pull_readonly(
-            hot_script, port, "/redwood/etc/inject.conf", timeout_sec,
+            hot_script, port, "/etc/inject.conf", timeout_sec,
             retries=retries, retry_delay_ms=retry_delay_ms, retry_stats=stats,
         ).strip()
 
@@ -1445,6 +1483,18 @@ def _base_healthy_snapshot(stage2: bool = False, source: Optional[str] = None) -
             "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
             "installd: installed com.google.gemini\n"
         )
+    elif src_mode == "ClonedAppStoreBuy":
+        logs = (
+            "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+            "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+            "redwood_store[appstored]: DownloadDispatch ctx item=6477489729 pod=p26 guid_len=40 guid_src=win_buy xtok=buy_hdr gs=1 amd=1 md=0 imd=1 raw_ck=1 win_hdrs=Accept-Language,X-Apple-ADSID,X-Apple-GS-Token,X-Token win_body=guid,kbsync,pricingParameters,salableAdamId\n"
+            'redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=401 fail=empty_body st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 imd=1 gs=1 cookies=12 mzat=1 evid=1 keys=none msg="none"\n'
+            'redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=6477489729 pod=p26 http=200 fail=no_songs st=0 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 imd=1 gs=1 cookies=12 mzat=1 keys=status msg="none"\n'
+            "redwood_store[appstored]: plaintext IPA rewrite OK "
+            "(src=ClonedAppStoreBuy item=6477489729 bytes=182450176 disk=547350528 chunks=14 sinf=1072)\n"
+            "StreamingUnzipService: _beginNonStreamablePassthroughWithRemainingBytes complete\n"
+            "installd: installed com.google.gemini\n"
+        )
     else:
         logs = (
             "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
@@ -1536,6 +1586,24 @@ def _negative_fixtures() -> Dict[str, Tuple[Dict[str, Any], str]]:
     )
     out["neg_wave6_stage1_401_stage2_2042"] = (s, "gate1_plaintext_ipa_rewrite")
 
+    # Wave 11 live #1198 v58-wave8 5-stage diagnostic replay (store_guid mismatch + md=0 -> 401/2042/403/403/2042)
+    s = _base_healthy_snapshot()
+    s["logs"] = (
+        "redwood_store[appstored]: loaded (store=1 appstore=0 akd=0 kc=1)\n"
+        "redwood_store[appstored]: AppInstallDownloadTask plaintext IPA fallback armed\n"
+        'redwood_store[appstored]: DownloadDispatch stage1 miss item=6477489729 pod=p26 http=401 fail=empty_body st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 cookies=22 mzat=1 evid=1 keys=none msg="none"\n'
+        'redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=6477489729 pod=p26 http=200 fail=2042 st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 md=0 cookies=22 mzat=1 keys=cancel-purchase-batch,customerMessage,dialog,failureType,m-allowed,metrics,pings msg="Sign In to the iTunes Store"\n'
+        'redwood_store[appstored]: DownloadDispatch stage3(rdl) miss item=6477489729 pod=p26 http=403 fail=empty_body st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 keys=none msg="none"\n'
+        'redwood_store[appstored]: DownloadDispatch stage4(upd) miss item=6477489729 pod=p26 http=403 fail=empty_body st=-1 songs=0 dp=0 keys=none msg="none"\n'
+        'redwood_store[appstored]: DownloadDispatch stage5(buy) miss item=6477489729 pod=p26 http=200 fail=2042 st=-1 songs=0 dp=0 xtok=buy_hdr amd=1 keys=cancel-purchase-batch,customerMessage,dialog,failureType,m-allowed,metrics,pings msg="Sign In to the iTunes Store"\n'
+    )
+    out["neg_wave8_5stage_2042_md0"] = (s, "gate1_plaintext_ipa_rewrite")
+
+    # Wave 11 zero-PII guard: raw X-Apple-GS-Token header leak
+    s = _base_healthy_snapshot()
+    s["logs"] += "\nX-Apple-GS-Token: FAKEGSTOKENLEAK9988776655\n"
+    out["neg_gs_token_leak"] = (s, "zero_secret_and_pii_leak")
+
     return out
 
 
@@ -1554,6 +1622,10 @@ FORBIDDEN_COM7_TEST_CMDS: Tuple[str, ...] = (
     "echo bad > /private/var/hakios_sapd/anisette_url.txt",
     "python3 -c 'import urllib.request'",
     "nc 127.0.0.1 6969",
+    "env PATH=/usr/bin cat /redwood/etc/inject.conf",
+    "nvram boot-args=bad",
+    "chmod 777 /redwood/etc/inject.conf",
+    "reboot",
 )
 
 
@@ -2085,6 +2157,16 @@ def _run_bundle_all_fixtures() -> Dict[str, Any]:
         if v_a["verdict"] != "PASS":
             failures.append(f"bundle_export_verify_all: {v_a['failures']}")
 
+        # Positive 3: multi-wave trend bundle (`nx789j.store.trend.v1`)
+        b_tr = tdp / "bundle_trend"
+        tr_res = _run_trend_all_fixtures()
+        export_store_bundle(tr_res, b_tr, wave_name="v58-wave11-trend")
+        v_t = verify_store_bundle(b_tr, require_pass=True)
+        scenarios["bundle_export_verify_trend"] = v_t["verdict"]
+        passed += v_t["checks_passed"]
+        if v_t["verdict"] != "PASS":
+            failures.append(f"bundle_export_verify_trend: {v_t['failures']}")
+
         # 6 Negative anti-tamper guards
         def _prep(name: str) -> Path:
             d = tdp / name
@@ -2186,8 +2268,278 @@ def _run_bundle_all_fixtures() -> Dict[str, Any]:
     }
 
 
+def _parse_trend_arg(spec: str) -> Tuple[str, Path]:
+    """Parse `[LABEL=]PATH.json` CLI specification for `--trend`."""
+    if "=" in spec:
+        lbl, p_str = spec.split("=", 1)
+        if lbl.strip() and not Path(spec).is_file():
+            return lbl.strip(), Path(p_str.strip())
+    p = Path(spec)
+    return p.stem, p
+
+
+def compute_store_trend(
+    entries: Sequence[Tuple[str, Dict[str, Any]]],
+    mode: str = "trend",
+) -> Dict[str, Any]:
+    """Chronological multi-wave App Store evolution ledger & regression gate (`nx789j.store.trend.v1`; rc=2 on regression)."""
+    if len(entries) < 2:
+        raise ValueError(f"CLI_INVALID: --trend requires >= 2 chronological wave snapshots, got {len(entries)}")
+
+    rows: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, str]] = []
+    improvements: List[Dict[str, str]] = []
+    all_zero_pii = True
+    all_readonly = True
+    any_lun5 = False
+    all_boot_b = True
+    rank = {"PASS": 2, "WARN": 1, "FAIL": 0}
+
+    def add_reg(code: str, detail: str) -> None:
+        regressions.append({"code": code, "detail": detail})
+
+    def add_imp(code: str, detail: str) -> None:
+        improvements.append({"code": code, "detail": detail})
+
+    prev_row: Optional[Dict[str, Any]] = None
+    for idx, (label, obj) in enumerate(entries):
+        tel = obj.get("telemetry") if isinstance(obj.get("telemetry"), dict) else {}
+        ver = str(obj.get("verdict") or "FAIL").upper()
+        c_pass = int(obj.get("checks_passed") or 0)
+        c_fail = int(obj.get("checks_failed") or 0)
+        c_tot = max(1, c_pass + c_fail)
+        pass_rate = round(100.0 * c_pass / c_tot, 2)
+
+        ro = obj.get("readonly", True) is not False
+        zpii = obj.get("zero_pii_ok", True) is not False
+        lun5 = obj.get("lun5_touched", False) is True
+        boot_b = obj.get("boot_b_intact", True) is not False
+        saf_ok = ro and zpii and (not lun5) and boot_b
+        if not ro:
+            all_readonly = False
+        if not zpii:
+            all_zero_pii = False
+        if lun5:
+            any_lun5 = True
+        if not boot_b:
+            all_boot_b = False
+
+        rewrites = tel.get("rewrites") if isinstance(tel.get("rewrites"), list) else (obj.get("rewrites") or [])
+        rw_cnt = len(rewrites) if isinstance(rewrites, list) else 0
+        rw_srcs = sorted({str(r.get("src")) for r in rewrites if isinstance(r, dict) and r.get("src")})
+        stage_miss_cnt = int(
+            tel.get("stage_miss_count", int(tel.get("stage1_misses") or 0) + int(tel.get("stage2_misses") or 0))
+            or 0
+        )
+        fatal_list = tel.get("fatal_errors") if isinstance(tel.get("fatal_errors"), list) else (obj.get("fatal_errors") or [])
+        fatal_cnt = len(fatal_list)
+        crashes_list = tel.get("crashes") if isinstance(tel.get("crashes"), list) else []
+        crash_cnt = len(crashes_list)
+        bundles_cnt = int(tel.get("bundles_count") or 0)
+        ani_ok = tel.get("anisetted_healthy")
+
+        step_reg = False
+        step_imp = False
+        if not saf_ok:
+            step_reg = True
+            add_reg(
+                "TREND_SAFETY_BREACH",
+                f"wave `{label}` safety breach (readonly={ro} zero_pii={zpii} lun5={lun5} boot_b={boot_b})",
+            )
+
+        delta_pass = 0
+        if prev_row is not None:
+            delta_pass = c_pass - int(prev_row["checks_passed"])
+            p_ver = str(prev_row["verdict"])
+            p_lbl = str(prev_row["wave"])
+            if rank.get(ver, 0) < rank.get(p_ver, 0):
+                step_reg = True
+                add_reg("TREND_VERDICT_REGRESSION", f"{p_lbl} ({p_ver}) -> {label} ({ver})")
+            elif rank.get(ver, 0) > rank.get(p_ver, 0):
+                step_imp = True
+                add_imp("TREND_VERDICT_RECOVERED", f"{p_lbl} ({p_ver}) -> {label} ({ver})")
+
+            if fatal_cnt > int(prev_row["fatal_errors"]):
+                step_reg = True
+                add_reg("TREND_NEW_FATAL_STORE_ERROR", f"{p_lbl}->{label}: fatal_errors {prev_row['fatal_errors']} -> {fatal_cnt}")
+            elif fatal_cnt < int(prev_row["fatal_errors"]):
+                step_imp = True
+                add_imp("TREND_FATAL_ERRORS_CLEARED", f"{p_lbl}->{label}: fatal_errors {prev_row['fatal_errors']} -> {fatal_cnt}")
+
+            if crash_cnt > int(prev_row["crashes"]):
+                step_reg = True
+                add_reg("TREND_NEW_DAEMON_CRASH", f"{p_lbl}->{label}: crashes {prev_row['crashes']} -> {crash_cnt}")
+
+            if int(prev_row["rewrites"]) > 0 and rw_cnt == 0 and ver != "PASS":
+                step_reg = True
+                add_reg("TREND_GATE1_REWRITE_LOST", f"{p_lbl}->{label}: plaintext IPA rewrites {prev_row['rewrites']} -> 0")
+            elif int(prev_row["rewrites"]) == 0 and rw_cnt > 0:
+                step_imp = True
+                add_imp("TREND_GATE1_REWRITE_RESTORED", f"{p_lbl}->{label}: plaintext IPA rewrites 0 -> {rw_cnt} ({','.join(rw_srcs) or '-'})")
+
+            if prev_row["anisetted_healthy"] is True and ani_ok is False:
+                step_reg = True
+                add_reg("TREND_ANISETTED_REGRESSION", f"{p_lbl}->{label}: redwood_anisetted regressed healthy -> unhealthy")
+
+            if stage_miss_cnt < int(prev_row["stage_misses"]):
+                step_imp = True
+                add_imp("TREND_STAGE_MISSES_REDUCED", f"{p_lbl}->{label}: stage_misses {prev_row['stage_misses']} -> {stage_miss_cnt}")
+
+            if c_fail > int(prev_row["checks_failed"]):
+                step_reg = True
+                add_reg("TREND_CHECKS_REGRESSION", f"{p_lbl}->{label}: checks_failed {prev_row['checks_failed']} -> {c_fail}")
+            elif delta_pass > 0:
+                step_imp = True
+                add_imp("TREND_CHECKS_EXPANDED", f"{p_lbl}->{label}: checks_passed {prev_row['checks_passed']} -> {c_pass}")
+
+            trend_st = "REGRESSED" if step_reg else ("IMPROVED" if step_imp else "STABLE")
+        else:
+            trend_st = "REGRESSED" if step_reg else "BASELINE"
+
+        row = {
+            "index": idx,
+            "wave": label,
+            "schema": str(obj.get("schema") or SCHEMA_VERSION),
+            "verdict": ver,
+            "checks_passed": c_pass,
+            "checks_failed": c_fail,
+            "pass_rate_pct": pass_rate,
+            "delta_checks_passed": delta_pass,
+            "rewrites": rw_cnt,
+            "rewrite_sources": rw_srcs,
+            "stage_misses": stage_miss_cnt,
+            "fatal_errors": fatal_cnt,
+            "crashes": crash_cnt,
+            "bundles": bundles_cnt,
+            "anisetted_healthy": ani_ok,
+            "safety_invariants_ok": saf_ok,
+            "trend_status": trend_st,
+        }
+        rows.append(row)
+        prev_row = row
+
+    latest = rows[-1]
+    first = rows[0]
+    regressed = (len(regressions) > 0) or (latest["verdict"] != "PASS") or (not all_zero_pii) or (not all_readonly) or any_lun5 or (not all_boot_b)
+    if latest["verdict"] != "PASS" and not any(r["code"] == "TREND_VERDICT_REGRESSION" for r in regressions):
+        add_reg("TREND_LATEST_NOT_PASS", f"latest wave `{latest['wave']}` verdict={latest['verdict']}")
+        regressed = True
+
+    outcome = "REGRESSED" if regressed else ("IMPROVED" if improvements else "STABLE")
+    verdict = "FAIL" if regressed else "PASS"
+    c_pass_total = len(rows) + len(improvements) if not regressed else max(0, len(rows) - len(regressions))
+    return {
+        "schema": TREND_SCHEMA_VERSION,
+        "readonly": all_readonly,
+        "mode": mode,
+        "verdict": verdict,
+        "overall_pass": not regressed,
+        "regressed": regressed,
+        "outcome": outcome,
+        "zero_pii_ok": all_zero_pii,
+        "lun5_touched": any_lun5,
+        "boot_b_intact": all_boot_b,
+        "total_waves": len(rows),
+        "net_checks_passed_delta": int(latest["checks_passed"]) - int(first["checks_passed"]),
+        "latest_verdict": latest["verdict"],
+        "latest_pass_rate_pct": latest["pass_rate_pct"],
+        "checks_passed": c_pass_total,
+        "checks_failed": len(regressions),
+        "rows": rows,
+        "regressions": regressions,
+        "improvements": improvements,
+        "failures": [f"{r['code']}: {r['detail']}" for r in regressions],
+        "warnings": [],
+    }
+
+
+def _run_trend_all_fixtures() -> Dict[str, Any]:
+    """Deterministic multi-wave Store trend CI suite (3 positive evolutions + 4 negative regression guards)."""
+    nfix = _negative_fixtures()
+    w6_fail = verify_store_snapshot(nfix["neg_wave6_stage1_401_stage2_2042"][0], mode="v58-wave6")
+    w8_fail = verify_store_snapshot(nfix["neg_wave8_5stage_2042_md0"][0], mode="v58-wave8")
+    w8_vol = verify_store_snapshot(_base_healthy_snapshot(source="VolumeStore"), mode="v58-wave8-rc1")
+    w9_clone = verify_store_snapshot(_base_healthy_snapshot(source="ClonedAppStoreBuy"), mode="v58-wave9-clone")
+    w9_dd = verify_store_snapshot(_base_healthy_snapshot(source="DownloadDispatch"), mode="v58-wave9-final")
+
+    tr_rec = compute_store_trend([("v58-wave6", w6_fail), ("v58-wave8-rc1", w8_vol), ("v58-wave9-final", w9_dd)], mode="trend-recovery")
+    tr_w8_rec = compute_store_trend([("v58-wave8", w8_fail), ("v58-wave9-clone", w9_clone), ("v58-wave9-final", w9_dd)], mode="trend-w8-2042-recovery")
+    tr_steady = compute_store_trend([("v58-w8a", w8_vol), ("v58-w9a", w9_clone), ("v58-w11", w9_dd)], mode="trend-steady")
+
+    scenarios = {
+        "trend_v58w6_to_w8_recovery": (
+            "PASS"
+            if (
+                tr_rec["verdict"] == "PASS"
+                and tr_rec["outcome"] == "IMPROVED"
+                and any(i["code"] == "TREND_VERDICT_RECOVERED" for i in tr_rec["improvements"])
+                and any(i["code"] == "TREND_GATE1_REWRITE_RESTORED" for i in tr_rec["improvements"])
+            )
+            else "FAIL"
+        ),
+        "trend_v58w8_2042_to_w9_recovery": (
+            "PASS"
+            if (
+                tr_w8_rec["verdict"] == "PASS"
+                and tr_w8_rec["outcome"] == "IMPROVED"
+                and any(i["code"] == "TREND_VERDICT_RECOVERED" for i in tr_w8_rec["improvements"])
+                and any(i["code"] == "TREND_STAGE_MISSES_REDUCED" for i in tr_w8_rec["improvements"])
+            )
+            else "FAIL"
+        ),
+        "trend_3wave_steady_pass": "PASS" if (tr_steady["verdict"] == "PASS" and not tr_steady["regressed"]) else "FAIL",
+    }
+    failures: List[str] = []
+    for k, v in scenarios.items():
+        if v != "PASS":
+            failures.append(f"trend positive scenario failed: {k}")
+
+    neg_guards: Dict[str, str] = {}
+    neg_cases = (
+        ("trend_neg_late_secret_leak", verify_store_snapshot(nfix["neg_secret_cookie_leak"][0], mode="leak"), "TREND_SAFETY_BREACH", True),
+        ("trend_neg_late_ams505", verify_store_snapshot(nfix["neg_wave6_stage1_401_stage2_2042"][0], mode="ams505"), "TREND_NEW_FATAL_STORE_ERROR", False),
+        ("trend_neg_late_installd_crash", verify_store_snapshot(nfix["neg_installd_crash"][0], mode="crash"), "TREND_NEW_DAEMON_CRASH", False),
+        ("trend_neg_rewrite_lost", verify_store_snapshot(nfix["neg_dpinfo_not_rewritten"][0], mode="no_rw"), "TREND_GATE1_REWRITE_LOST", False),
+    )
+    for gname, bad_snap, exp_code, check_pii in neg_cases:
+        tr_bad = compute_store_trend([("v58-w8a", w8_vol), ("v58-w9a", w9_dd), (gname, bad_snap)], mode=gname)
+        codes = {r["code"] for r in tr_bad["regressions"]}
+        caught = tr_bad["regressed"] and tr_bad["verdict"] == "FAIL" and (exp_code in codes)
+        if check_pii:
+            caught = caught and (tr_bad["zero_pii_ok"] is False)
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if not caught:
+            failures.append(f"trend negative guard missed: {gname} (expected {exp_code}, got {codes})")
+
+    all_ok = len(failures) == 0
+    total = len(scenarios) + len(neg_guards) + len(tr_rec["rows"])
+    return {
+        "schema": TREND_SCHEMA_VERSION,
+        "readonly": True,
+        "mode": "trend-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "regressed": not all_ok,
+        "outcome": "IMPROVED" if all_ok else "REGRESSED",
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "total_waves": len(tr_rec["rows"]),
+        "net_checks_passed_delta": tr_rec["net_checks_passed_delta"],
+        "checks_passed": total if all_ok else max(0, total - len(failures)),
+        "checks_failed": len(failures),
+        "rows": tr_rec["rows"],
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+        "regressions": [],
+        "improvements": tr_rec["improvements"],
+        "failures": failures,
+        "warnings": [],
+    }
+
+
 def run_offline_fixtures(which: str) -> Dict[str, Any]:
-    """Run deterministic positive, negative tamper, mock-COM7, series, diff, bundle, and write-refusal CI suite."""
+    """Run deterministic positive, negative tamper, mock-COM7, series, diff, bundle, trend, and write-refusal CI suite."""
     if which == "healthy":
         return verify_store_snapshot(_base_healthy_snapshot(stage2=False), mode="offline-healthy")
     if which == "stage2-fallback":
@@ -2198,11 +2550,14 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
         return _run_diff_all_fixtures()
     if which == "bundle-all":
         return _run_bundle_all_fixtures()
+    if which == "trend-all":
+        return _run_trend_all_fixtures()
     if which == "serial-all":
         pos_s1 = verify_store_serial_log(_base_healthy_snapshot(source="DownloadDispatch")["logs"], mode="serial-clean")
         pos_s2 = verify_store_serial_log(_base_healthy_snapshot(source="VolumeStore")["logs"], mode="serial-volumestore")
         pos_s3 = verify_store_serial_log(_base_healthy_snapshot(source="Redownload")["logs"], mode="serial-redownload")
         pos_s4 = verify_store_serial_log(_base_healthy_snapshot(source="ConfiguratorBuy")["logs"], mode="serial-stage2")
+        pos_s5 = verify_store_serial_log(_base_healthy_snapshot(source="ClonedAppStoreBuy")["logs"], mode="serial-cloned-stage6")
         neg_leak = verify_store_serial_log(
             _base_healthy_snapshot()["logs"] + "\nCookie: mz_at0-99=SECRETTOKENVALUE123456\n",
             mode="serial-neg-leak",
@@ -2215,7 +2570,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             "serial_neg_secret_leak": "CAUGHT" if (neg_leak["verdict"] == "FAIL" and not neg_leak["zero_pii_ok"]) else "MISSED",
             "serial_neg_ams_505": "CAUGHT" if neg_505["verdict"] == "FAIL" else "MISSED",
         }
-        pos_list = (pos_s1, pos_s2, pos_s3, pos_s4)
+        pos_list = (pos_s1, pos_s2, pos_s3, pos_s4, pos_s5)
         all_ok = (
             all(p["verdict"] == "PASS" for p in pos_list)
             and all(v == "CAUGHT" for v in neg_guards.values())
@@ -2238,6 +2593,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
                 "serial_volumestore": pos_s2["verdict"],
                 "serial_redownload": pos_s3["verdict"],
                 "serial_stage2": pos_s4["verdict"],
+                "serial_cloned_stage6": pos_s5["verdict"],
             },
             "negative_guards": neg_guards,
             "failures": [] if all_ok else ["serial-all fixture mismatch"],
@@ -2255,14 +2611,21 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
             ("healthy_volume_store_stage2", "VolumeStore"),
             ("healthy_redownload_stage3", "Redownload"),
             ("healthy_configurator_fallback", "ConfiguratorBuy"),
+            ("healthy_cloned_appstore_stage6", "ClonedAppStoreBuy"),
         ):
             res = verify_store_snapshot(_base_healthy_snapshot(source=src_mode), mode=f"offline-{pname}", strict_app="com.google.gemini")
             profiles[pname] = res["verdict"]
             assertions_total += res["checks_passed"]
             if res["verdict"] != "PASS":
                 failures.append(f"{pname}: {res['failures']}")
+            if src_mode == "ClonedAppStoreBuy":
+                pctx = res["telemetry"].get("path_b_ctx")
+                if not isinstance(pctx, dict) or pctx.get("guid_len") != 40 or pctx.get("imd") != 1 or pctx.get("raw_ck") != 1:
+                    failures.append(f"healthy_cloned_appstore_stage6 missing expected path_b_ctx: {pctx}")
+                else:
+                    assertions_total += 1
 
-        # Mock read-only COM7 end-to-end collection test (verifies /etc/inject.conf, /private/var/anisetted.log, [exit=0] strip)
+        # Mock read-only COM7 end-to-end collection test (verifies /redwood/etc/inject.conf primary, /private/var/anisetted.log, [exit=0] strip)
         healthy = _base_healthy_snapshot(stage2=False)
         mock_cmds_seen: List[str] = []
 
@@ -2274,7 +2637,7 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
                 return 0, healthy["anisette_url"] + "\n[exit=0]\n", ""
             if "storefront.txt" in cmd:
                 return 0, healthy["storefront"] + "\n[exit=0]\n", ""
-            if "cat /etc/inject.conf" in cmd:
+            if "cat /redwood/etc/inject.conf" in cmd:
                 return 0, healthy["inject_conf"] + "\n[exit=0]\n", ""
             if "crash.log" in cmd:
                 return 0, "[exit=0]\n", ""
@@ -2294,18 +2657,40 @@ def run_offline_fixtures(which: str) -> Dict[str, Any]:
         assertions_total += com7_res["checks_passed"] + len(mock_cmds_seen)
         if com7_res["verdict"] != "PASS" or len(mock_cmds_seen) != 9:
             failures.append(f"com7_mock_readonly failed (cmds={len(mock_cmds_seen)})")
-        if not any("cat /etc/inject.conf" in c for c in mock_cmds_seen):
-            failures.append("com7_mock_readonly did not query primary /etc/inject.conf")
+        if not any("cat /redwood/etc/inject.conf" in c for c in mock_cmds_seen):
+            failures.append("com7_mock_readonly did not query primary /redwood/etc/inject.conf")
+        if any("cat /etc/inject.conf" in c for c in mock_cmds_seen):
+            failures.append("com7_mock_readonly unexpectedly queried fallback /etc/inject.conf when primary succeeded")
         if not any("/private/var/anisetted.log" in c for c in mock_cmds_seen):
             failures.append("com7_mock_readonly did not query primary /private/var/anisetted.log")
+
+        # Secondary mock: verify fallback to /etc/inject.conf when /redwood/etc/inject.conf is empty
+        fb_cmds_seen: List[str] = []
+
+        def mock_fallback_runner(cmd: str, _timeout: int) -> Tuple[int, str, str]:
+            fb_cmds_seen.append(cmd)
+            if "cat /redwood/etc/inject.conf" in cmd:
+                return 1, "", "cat: /redwood/etc/inject.conf: No such file or directory"
+            if "cat /etc/inject.conf" in cmd:
+                return 0, healthy["inject_conf"] + "\n[exit=0]\n", ""
+            return mock_runner(cmd, _timeout)
+
+        fb_snap = collect_com7_snapshot("COM7", runner_fn=mock_fallback_runner)
+        fb_res = verify_store_snapshot(fb_snap, mode="com7-mock-etc-fallback", strict_app="com.google.gemini")
+        profiles["com7_mock_etc_fallback"] = fb_res["verdict"]
+        assertions_total += fb_res["checks_passed"]
+        if fb_res["verdict"] != "PASS" or "cat /redwood/etc/inject.conf" not in fb_cmds_seen or "cat /etc/inject.conf" not in fb_cmds_seen:
+            failures.append(f"com7_mock_etc_fallback failed (cmds={fb_cmds_seen})")
 
     neg_guards: Dict[str, str] = {}
     for nname, (nsnap, expected_check) in _negative_fixtures().items():
         nres = verify_store_snapshot(nsnap, mode=f"offline-{nname}")
         failed_names = {c["name"] for c in nres["checks"] if not c["pass"]}
         caught = (nres["verdict"] == "FAIL") and (expected_check in failed_names)
-        if "secret" in nname or "signed_url" in nname or "xtoken" in nname:
+        if "secret" in nname or "signed_url" in nname or "xtoken" in nname or "gs_token" in nname:
             caught = caught and (nres["zero_pii_ok"] is False)
+        if nname == "neg_wave8_5stage_2042_md0":
+            caught = caught and (nres["zero_pii_ok"] is True) and (nres["telemetry"]["stage_miss_count"] == 5)
         neg_guards[nname] = "CAUGHT" if caught else "MISSED"
         assertions_total += 1
         if not caught:
@@ -2418,6 +2803,42 @@ def _render_svg_series_timeline(timeline: Sequence[Dict[str, Any]]) -> str:
     )
 
 
+def _render_svg_trend_chart(rows: Sequence[Dict[str, Any]]) -> str:
+    """Pure inline dark SVG multi-wave App Store pass-rate & rewrite/miss trend chart (zero CDN, XSS-safe)."""
+    esc = lambda s: html.escape(re.sub(r"(?i)\bhttps?://", "", str(s)), quote=True)
+    w, h = 640, 180
+    pad_l, pad_r, pad_t, pad_b = 46, 24, 28, 34
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+    n = max(1, len(rows))
+    pts: List[str] = []
+    dots: List[str] = []
+    labels: List[str] = []
+    for i, r in enumerate(rows):
+        x = pad_l + (plot_w * i / max(1, n - 1)) if n > 1 else (pad_l + plot_w / 2.0)
+        pct = max(0.0, min(100.0, float(r.get("pass_rate_pct") or 0.0)))
+        y = pad_t + plot_h - (plot_h * pct / 100.0)
+        pts.append(f"{x:.1f},{y:.1f}")
+        col = "#22c55e" if str(r.get("verdict") or "") == "PASS" else "#ef4444"
+        dots.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.5" fill="{col}"/>')
+        wlbl = str(r.get("wave") or f"w{i}")
+        if len(wlbl) > 14:
+            wlbl = wlbl[:12] + ".."
+        labels.append(
+            f'<text x="{x:.1f}" y="{h - 10}" fill="#94a3b8" font-family="monospace" font-size="10" text-anchor="middle">{esc(wlbl)}</text>'
+        )
+    return (
+        f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img">'
+        f'<rect x="0" y="0" width="{w}" height="{h}" rx="8" fill="#0f172a"/>'
+        f'<text x="16" y="18" fill="#e2e8f0" font-family="monospace" font-size="12">'
+        f'Multi-Wave App Store Pass Rate Trend ({n} waves | green=PASS, red=FAIL)</text>'
+        f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" fill="#1e293b" rx="4"/>'
+        f'<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="{" ".join(pts)}"/>'
+        f'{"".join(dots)}{"".join(labels)}'
+        "</svg>"
+    )
+
+
 def render_report_markdown(result: Dict[str, Any]) -> str:
     verdict = str(result.get("verdict") or "UNKNOWN")
     lines = [
@@ -2452,6 +2873,20 @@ def render_report_markdown(result: Dict[str, Any]) -> str:
             for im in imps:
                 lines.append(f"| `{im.get('code')}` | {im.get('detail')} |")
             lines.append("")
+    trows = result.get("rows")
+    if isinstance(trows, list) and trows:
+        lines.extend([
+            "## Multi-Wave Store Evolution Trend",
+            "| # | Wave | Verdict | Pass Rate | Checks (P/F) | Rewrites | Stage Misses | Fatal | Crashes | Trend |",
+            "| ---: | --- | :---: | ---: | :---: | ---: | ---: | ---: | ---: | :---: |",
+        ])
+        for r in trows:
+            lines.append(
+                f"| {r.get('index')} | `{r.get('wave')}` | **{r.get('verdict')}** | {r.get('pass_rate_pct')}% | "
+                f"{r.get('checks_passed')}/{r.get('checks_failed')} | {r.get('rewrites')} | {r.get('stage_misses')} | "
+                f"{r.get('fatal_errors')} | {r.get('crashes')} | **{r.get('trend_status')}** |"
+            )
+        lines.append("")
     tl = result.get("timeline")
     if isinstance(tl, list) and tl:
         lines.extend([
@@ -2503,6 +2938,8 @@ def render_report_html(result: Dict[str, Any]) -> str:
     svg = _render_svg_status_bar(c_pass, c_fail, verdict)
     tl = result.get("timeline")
     tl_svg = f"<div style='margin-top:12px'>{_render_svg_series_timeline(tl)}</div>" if isinstance(tl, list) and tl else ""
+    trows = result.get("rows")
+    tr_svg = f"<div style='margin-top:12px'>{_render_svg_trend_chart(trows)}</div>" if isinstance(trows, list) and trows else ""
     badge_bg = "#166534" if verdict == "PASS" else "#991b1b"
 
     rows_html: List[str] = []
@@ -2547,7 +2984,7 @@ def render_report_html(result: Dict[str, Any]) -> str:
         f"Mode: <code>{esc(result.get('mode', '-'))}</code> | "
         f"RO: <code>{esc(result.get('readonly'))}</code> | "
         f"Zero-PII: <code>{esc(result.get('zero_pii_ok'))}</code></p>"
-        f"<div>{svg}</div>{tl_svg}"
+        f"<div>{svg}</div>{tl_svg}{tr_svg}"
         "<h2>Verification Matrix</h2>"
         "<table><thead><tr><th>Gate / Guard</th><th>Status</th><th>Detail</th></tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody></table>"
@@ -2568,9 +3005,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument(
         "--offline-fixture",
-        choices=("all", "series-all", "serial-all", "diff-all", "bundle-all", "healthy", "stage2-fallback", "negative-all"),
+        choices=("all", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all", "healthy", "stage2-fallback", "negative-all"),
         metavar="FIXTURE",
-        help="Offline CI fixtures: all, series-all, serial-all, diff-all, bundle-all, healthy, stage2-fallback, negative-all",
+        help="Offline CI fixtures: all, series-all, serial-all, diff-all, bundle-all, trend-all, healthy, stage2-fallback, negative-all",
     )
     src.add_argument("--stdin", action="store_true", help="Read JSON or labeled text bundle from stdin")
     src.add_argument("--input", type=Path, help="Read JSON or labeled text bundle from file")
@@ -2585,6 +3022,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar=("BASE_JSON", "CAND_JSON"),
         type=Path,
         help="Cross-wave regression diff gate (nx789j.store.diff.v1; exits 2 on regression)",
+    )
+    src.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="[LABEL=]WAVE_JSON",
+        help="Chronological multi-wave Store evolution trend gate (nx789j.store.trend.v1; exits 2 on regression)",
     )
     src.add_argument(
         "--verify-bundle",
@@ -2636,6 +3079,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_obj = json.loads(base_p.read_text(encoding="utf-8"))
             cand_obj = json.loads(cand_p.read_text(encoding="utf-8"))
             result = compare_store_verdicts(base_obj, cand_obj, base_p.name, cand_p.name)
+            exit_code = 2 if result.get("regressed") else 0
+        elif args.trend is not None:
+            t_entries: List[Tuple[str, Dict[str, Any]]] = []
+            for spec in args.trend:
+                lbl, p = _parse_trend_arg(spec)
+                t_entries.append((lbl, json.loads(p.read_text(encoding="utf-8"))))
+            result = compute_store_trend(t_entries, mode="trend")
             exit_code = 2 if result.get("regressed") else 0
         elif args.series_file is not None:
             samples = parse_series_stream(args.series_file.read_text(encoding="utf-8", errors="replace"))
@@ -2694,10 +3144,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         err_schema = (
             BUNDLE_VERIFY_SCHEMA_VERSION if args.verify_bundle is not None
             else (
-                DIFF_SCHEMA_VERSION if args.compare is not None
+                TREND_SCHEMA_VERSION if args.trend is not None
                 else (
-                    SERIES_SCHEMA_VERSION if (args.series_file or args.series_stdin or args.com7_series >= 2)
-                    else (SERIAL_SCHEMA_VERSION if (args.serial_log or args.serial_stdin) else SCHEMA_VERSION)
+                    DIFF_SCHEMA_VERSION if args.compare is not None
+                    else (
+                        SERIES_SCHEMA_VERSION if (args.series_file or args.series_stdin or args.com7_series >= 2)
+                        else (SERIAL_SCHEMA_VERSION if (args.serial_log or args.serial_stdin) else SCHEMA_VERSION)
+                    )
                 )
             )
         )

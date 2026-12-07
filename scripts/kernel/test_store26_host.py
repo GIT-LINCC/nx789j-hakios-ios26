@@ -129,14 +129,25 @@ def gate1_static_and_lf() -> None:
     assert "rw_dd_cookie_domain_matches_host" in mtxt and "rw_dd_redirect_url_allowed" in mtxt
     assert "rw_dd_is_mzat_cookie_name" in mtxt and "rw_dd_is_safe_diag_key" in mtxt and "rw_dd_sanitize_customer_msg" in mtxt
     assert "rw_fetch_local_kbsync_ex" in mtxt and "install_appstored_download_hooks" in mtxt
-    # Wave 9 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
+    # Wave 11 (#1198): session-bound GUID, winning buyProduct auth/cookie cloning, general ADI fallback, MZFinance buyProduct & ClonedAppStoreBuy
+    assert "rw_dd_parse_hw_tail4_hex" in mtxt and "rw_dd_build_serial_bytes_tail4" in mtxt
+    assert "rw_dd_is_buy_product_path" in mtxt and "rw_dd_is_cloneable_auth_header" in mtxt and "rw_dd_is_safe_req_body_key" in mtxt
+    assert "rw_dd_set_header_ci" in mtxt and "rw_fetch_local_kbsync_for_hw" in mtxt
+    assert "RW_DD_FINANCE_BUY_PRODUCT_PATH" in mtxt and "g_dd_win_buy_hdrs" in mtxt and "g_dd_win_buy_cookie_raw" in mtxt
+    assert "g_dd_win_buy_ua" in mtxt and "g_dd_win_buy_url" in mtxt and "g_dd_win_buy_guid" in mtxt
+    assert "ClonedAppStoreBuy" in mtxt and "X-Apple-GS-Token" in mtxt and "DownloadDispatch ctx" in mtxt
+    # Wave 9+11 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
     assert "ams_rawPassword" not in mtxt[part4c_idx:]
-    # Security hygiene: never log raw Cookie, X-Token, ADSID, or signed asset URLs
+    # Security hygiene: never log raw Cookie, X-Token, GS-Token, DSID, GUID, ADSID, or signed asset URLs
     for ln in mtxt.splitlines():
         if "rw_log(" in ln:
-            for bad_tok in ("cookieHdr", "ddCookieHdr", "buyCookieHdr", "xtoken", "secToken", "assetURL", "adsid"):
+            for bad_tok in (
+                "cookieHdr", "ddCookieHdr", "buyCookieHdr", "effBuyCookie", "effDdCookie",
+                "winBuyCookieRaw", "winBuyHdrs", "winBuyGuid", "winBuyURL", "winBuyUA",
+                "xtoken", "secToken", "gsToken", "assetURL", "adsid", "dsidStr", "guidStr",
+            ):
                 assert bad_tok not in ln, f"Forbidden secret/URL logging ({bad_tok}) in {STORE_M}: {ln!r}"
     ani_h = REPO / "userland/redwood_anisette_util.h"
     assert ani_h.is_file() and b"\r\n" not in ani_h.read_bytes()
@@ -424,7 +435,7 @@ int main(void) {
         src = Path(td) / "t.c"
         exe = Path(td) / "t"
         src.write_text(c_code, encoding="utf-8")
-        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{REPO / 'userland'}"]
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", f"-I{REPO / 'userland'}"]
         if os.name != "nt":
             flags += ["-fsanitize=address,undefined"]
         subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
@@ -990,6 +1001,58 @@ int main(void) {
     char tiny4[4];
     rw_dd_sanitize_customer_msg("Sign in required", tiny4, sizeof(tiny4));
     assert(strlen(tiny4) < sizeof(tiny4));
+    rw_dd_sanitize_customer_msg("x://y", smsg, sizeof(smsg));
+    assert(strstr(smsg, "://") == NULL && strcmp(smsg, "<R>") == 0);
+
+    /* v58-wave11: 12-hex & 40-hex session GUID + tail4 serial + buyProduct path + auth/body allowlists */
+    uint8_t t4[4], ser_t4[9], hw6_cmp[6], ser_cmp[9];
+    char cg[41];
+    size_t hlen = 0u;
+    assert(rw_dd_parse_hw_tail4_hex("7c:01:09:e7:20:e5", t4, cg, &hlen) == true);
+    assert(hlen == 12u && strcmp(cg, "7C0109E720E5") == 0);
+    assert(rw_dd_parse_guid6_hex("7c:01:09:e7:20:e5", hw6_cmp, NULL) == true);
+    rw_dd_build_serial_bytes(hw6_cmp, ser_cmp);
+    rw_dd_build_serial_bytes_tail4(t4, ser_t4);
+    assert(memcmp(ser_t4, ser_cmp, 9u) == 0);
+    assert(rw_dd_parse_hw_tail4_hex("00112233445566778899aabbccddeeffdeadbeef", t4, cg, &hlen) == true);
+    assert(hlen == 40u && strcmp(cg, "00112233445566778899AABBCCDDEEFFDEADBEEF") == 0);
+    assert(t4[0] == 0xdeu && t4[1] == 0xadu && t4[2] == 0xbeu && t4[3] == 0xefu);
+    assert(rw_dd_parse_hw_tail4_hex("1234567890ab12", t4, cg, &hlen) == false && hlen == 0u);
+    assert(rw_dd_parse_hw_tail4_hex("00112233445566778899aabbccddeeffdeadbeez", t4, cg, &hlen) == false);
+    assert(rw_dd_parse_hw_tail4_hex(NULL, t4, cg, &hlen) == false);
+
+    assert(rw_dd_is_buy_product_path("/WebObjects/MZBuy.woa/wa/buyProduct") == true);
+    assert(rw_dd_is_buy_product_path("/WebObjects/MZFinance.woa/wa/buyProduct") == true);
+    assert(rw_dd_is_buy_product_path("/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct") == false);
+    assert(rw_dd_is_buy_product_path(NULL) == false);
+
+    char rhost_ent[128] = "";
+    assert(rw_dd_redirect_url_allowed("https://downloaddispatch.itunes.apple.com/ent/download?guid=7C0109E720E5",
+        rhost_ent, sizeof(rhost_ent)) == true);
+    assert(strcmp(rhost_ent, "downloaddispatch.itunes.apple.com") == 0);
+
+    assert(rw_dd_is_cloneable_auth_header("X-Apple-GS-Token") == true);
+    assert(rw_dd_is_cloneable_auth_header("x-apple-gs-token-identifier") == true);
+    assert(rw_dd_is_cloneable_auth_header("X-Token") == true);
+    assert(rw_dd_is_cloneable_auth_header("X-DSID") == true);
+    assert(rw_dd_is_cloneable_auth_header("iCloud-DSID") == true);
+    assert(rw_dd_is_cloneable_auth_header("X-Apple-I-MD") == true);
+    assert(rw_dd_is_cloneable_auth_header("X-MMe-Client-Info") == true);
+    assert(rw_dd_is_cloneable_auth_header("Cookie") == false);
+    assert(rw_dd_is_cloneable_auth_header("User-Agent") == false);
+    assert(rw_dd_is_cloneable_auth_header("Host") == false);
+    assert(rw_dd_is_cloneable_auth_header("X-Apple-ActionSignature") == false);
+    assert(rw_dd_is_cloneable_auth_header("X-Apple-Thinning-Variant") == false);
+    assert(rw_dd_is_cloneable_auth_header(NULL) == false);
+
+    assert(rw_dd_is_safe_req_body_key("salableAdamId") == true);
+    assert(rw_dd_is_safe_req_body_key("pricingParameters") == true);
+    assert(rw_dd_is_safe_req_body_key("guid") == true);
+    assert(rw_dd_is_safe_req_body_key("kbsync") == true);
+    assert(rw_dd_is_safe_req_body_key("password") == false);
+    assert(rw_dd_is_safe_req_body_key("appleId") == false);
+    assert(rw_dd_is_safe_req_body_key("passwordToken") == false);
+    assert(rw_dd_is_safe_req_body_key(NULL) == false);
 
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
@@ -1007,6 +1070,358 @@ int main(void) {
         r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
         assert "ASAN_AUTH_COMPAT_OK" in r.stdout
     print("  PASS: ASan+UBSan akd _publicAPSToken + AppleAccount/Preferences + AMSAnisette V55 decision matrix verified")
+
+
+def gate2c2_asan_store_50k_fuzz(cc: str) -> None:
+    print("[2c2/3] Running 50,000-step strict ASan+UBSan fuzz on inject_store26.m protocol/redirect/cookie/zero-PII logic...")
+    mtxt = STORE_M.read_text(encoding="utf-8")
+    start_tag = "/* BEGIN RW_V54_AUTH_LOGIC */"
+    end_tag = "/* END RW_V54_AUTH_LOGIC */"
+    i0 = mtxt.index(start_tag)
+    i1 = mtxt.index(end_tag, i0) + len(end_tag)
+    logic_c = mtxt[i0:i1]
+    c_code = (
+        "#define _POSIX_C_SOURCE 200809L\n"
+        "#define _DEFAULT_SOURCE 1\n"
+        "#include <assert.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        "#include \"redwood_anisette_util.h\"\n\n"
+        + logic_c
+        + r"""
+
+static uint64_t g_rng = 0x58cafe11a5a593f1ULL;
+
+static uint64_t xorshift64s(void) {
+    uint64_t x = g_rng;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    g_rng = x;
+    return x * 2685821657736338717ULL;
+}
+
+static void check_sanitized_invariants(const char *out, size_t cap) {
+    if (cap == 0u) return;
+    size_t len = strnlen(out, cap);
+    assert(len < cap);
+    size_t consec_digits = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)out[i];
+        assert(c >= 0x20u && c < 0x7fu);
+        assert(c != '@' && c != '=' && c != ';' && c != '"' && c != '\'' && c != '\\');
+        if (c >= '0' && c <= '9') {
+            consec_digits++;
+            assert(consec_digits < 8u);
+        } else {
+            consec_digits = 0u;
+        }
+    }
+    assert(strstr(out, "://") == NULL);
+}
+
+int main(void) {
+    static const char *const k_valid_hosts[] = {
+        "p26-buy.itunes.apple.com",
+        "p71-buy.itunes.apple.com",
+        "buy.itunes.apple.com",
+        "downloaddispatch.itunes.apple.com",
+        "itunes.apple.com",
+        "apps.apple.com",
+    };
+    static const char *const k_evil_hosts[] = {
+        "evil-itunes.apple.com",
+        "itunes.apple.com.evil.com",
+        "evil.example.com",
+        "p26-buy.itunes.apple.com:443",
+        "user@p26-buy.itunes.apple.com",
+        ".apple.com",
+        "apps.apple.com.attacker.net",
+        "bad host.itunes.apple.com",
+    };
+    static const char *const k_valid_paths[] = {
+        "/WebObjects/DownloadDispatch.woa/wa/ent/download?guid=7C0109E720E5",
+        "/ent/download?guid=7C0109E720E5",
+        "/r/redownload?guid=7C0109E720E5",
+        "/up/updateProduct?guid=7C0109E720E5",
+        "/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=7C0109E720E5",
+        "/WebObjects/MZFinance.woa/wa/redownloadProduct?guid=7C0109E720E5",
+        "/WebObjects/MZFinance.woa/wa/buyProduct?guid=7C0109E720E5",
+        "/WebObjects/MZBuy.woa/wa/buyProduct?guid=7C0109E720E5",
+    };
+    static const char *const k_evil_paths[] = {
+        "/WebObjects/MZBuy.woa/wa/buyProduct#frag",
+        "/WebObjects/MZBuy.woa/wa/buyProduct\r\nX-Inject: 1",
+        "/%2e%2e/etc/passwd",
+        "/steal/token",
+        "/r/redownload\\evil",
+        "",
+    };
+    static const char *const k_secret_keys[] = {
+        "kbsync", "passwordToken", "X-Token", "Cookie", "URL",
+        "sinfs", "dsid", "accessKey", "dpInfo", "X-Apple-AMD",
+    };
+    static const char *const k_pii_fragments[] = {
+        "alice.test@icloud.com",
+        "user+tag@example.org",
+        "12345678901234",
+        "98765432",
+        "AbCdEfGh1234MnOpQrStUvWxYz",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "https://iosapps.itunes.apple.com/app.ipa?accessKey=secret1234567890",
+        "mz_at0-123456=AQAAABSecretToken",
+        "key=value; \"quoted\"",
+        "\xe6\x97\xa0\xe6\xb3\x95\xe5\xae\x89\xe8\xa3\x85",
+        "\xf0\x9f\x94\x92\xff\xfe\x80\x01\r\n",
+        "Sign in required",
+        "License not found",
+        "Error 2042",
+    };
+    static const size_t k_caps[] = { 0u, 1u, 2u, 3u, 4u, 5u, 8u, 16u, 32u, 48u, 64u, 96u };
+
+    uint64_t pod_ok = 0, redir_ok = 0, redir_blk = 0, asset_ok = 0, asset_blk = 0;
+    uint64_t cookie_ok = 0, cookie_blk = 0, msg_redacted = 0, utf8_safe = 0;
+
+    for (uint32_t step = 0u; step < 50000u; step++) {
+        uint64_t r = xorshift64s();
+        uint32_t op = (uint32_t)(r & 7u);
+
+        if (op == 0u) {
+            /* Pod buyHost derivation + tag round-trip & invalid rejection */
+            char pod_in[32], bh[64], tag[16];
+            if ((r >> 3) & 1u) {
+                unsigned pod_num = 1u + (unsigned)((r >> 8) % 9999u);
+                const char *pfx = ((r >> 24) & 1u) ? "p" : (((r >> 25) & 1u) ? " P" : "");
+                snprintf(pod_in, sizeof(pod_in), "%s%u", pfx, pod_num);
+                size_t cap = ((r >> 28) & 7u) == 0u ? (size_t)((r >> 32) % 26u) : sizeof(bh);
+                bool ok = rw_dd_build_pod_buy_host(pod_in, bh, cap);
+                if (cap >= 28u) {
+                    assert(ok == true);
+                    assert(rw_dd_is_buy_host(bh) == true);
+                    rw_dd_extract_pod_tag(bh, tag, sizeof(tag));
+                    assert(tag[0] == 'p' && strcmp(tag, "none") != 0);
+                    pod_ok++;
+                } else if (ok) {
+                    assert(rw_dd_is_buy_host(bh) == true);
+                    pod_ok++;
+                }
+            } else {
+                const char *bad_pods[] = { "", "0", "00", "p0", "10000", "p26/x", "26\r\n", "-1", "abc", NULL };
+                const char *bp = bad_pods[(r >> 8) % (sizeof(bad_pods) / sizeof(bad_pods[0]))];
+                assert(rw_dd_build_pod_buy_host(bp, bh, sizeof(bh)) == false);
+                assert(bh[0] == '\0');
+            }
+        } else if (op == 1u) {
+            /* Redirect allowlist fuzz: strict https + Apple Store host + host-scoped allowlisted path */
+            char url[512], rhost[128];
+            bool use_https = ((r >> 3) & 3u) != 0u;
+            bool use_valid_h = ((r >> 5) & 1u) != 0u;
+            bool use_valid_p = ((r >> 6) & 1u) != 0u;
+            bool matched_pair = ((r >> 7) & 1u) != 0u;
+            const char *h;
+            const char *p;
+            if (use_valid_h && use_valid_p && matched_pair) {
+                if ((r >> 8) & 1u) {
+                    h = k_valid_hosts[3]; /* downloaddispatch.itunes.apple.com */
+                    p = k_valid_paths[(r >> 16) % 4u];
+                } else {
+                    h = k_valid_hosts[(r >> 9) % 3u]; /* buy hosts */
+                    p = k_valid_paths[4u + ((r >> 16) % 4u)];
+                }
+            } else {
+                h = use_valid_h
+                    ? k_valid_hosts[(r >> 8) % (sizeof(k_valid_hosts) / sizeof(k_valid_hosts[0]))]
+                    : k_evil_hosts[(r >> 8) % (sizeof(k_evil_hosts) / sizeof(k_evil_hosts[0]))];
+                p = use_valid_p
+                    ? k_valid_paths[(r >> 16) % (sizeof(k_valid_paths) / sizeof(k_valid_paths[0]))]
+                    : k_evil_paths[(r >> 16) % (sizeof(k_evil_paths) / sizeof(k_evil_paths[0]))];
+            }
+            snprintf(url, sizeof(url), "%s://%s%s", use_https ? "https" : "http", h, p);
+            bool ok = rw_dd_redirect_url_allowed(url, rhost, sizeof(rhost));
+            if (ok) {
+                assert(use_https && use_valid_h && use_valid_p);
+                assert(rw_dd_cookie_host_allowed(rhost) == true);
+                assert(strchr(url, '@') == NULL && strchr(url, '#') == NULL && strchr(url, '\r') == NULL);
+                redir_ok++;
+            } else {
+                assert(!(use_https && use_valid_h && use_valid_p && matched_pair));
+                redir_blk++;
+            }
+        } else if (op == 2u) {
+            /* Cookie domain matching boundary fuzz: non-Apple target host must NEVER match */
+            static const char *const k_doms[] = {
+                ".itunes.apple.com", "itunes.apple.com", ".apple.com", "p26-buy.itunes.apple.com",
+                "p25-buy.itunes.apple.com", ".evil.com", "evil-apple.com", "", NULL,
+            };
+            const char *dom = k_doms[(r >> 4) % (sizeof(k_doms) / sizeof(k_doms[0]))];
+            bool valid_tgt = ((r >> 12) & 1u) != 0u;
+            const char *tgt = valid_tgt
+                ? k_valid_hosts[(r >> 16) % (sizeof(k_valid_hosts) / sizeof(k_valid_hosts[0]))]
+                : k_evil_hosts[(r >> 16) % (sizeof(k_evil_hosts) / sizeof(k_evil_hosts[0]))];
+            bool m = rw_dd_cookie_domain_matches_host(dom, tgt);
+            if (!valid_tgt) {
+                assert(m == false);
+            }
+            if (m) {
+                assert(rw_dd_cookie_host_allowed(tgt) == true);
+                cookie_ok++;
+            } else {
+                cookie_blk++;
+            }
+        } else if (op == 3u) {
+            /* Asset URL & dpInfo validator fuzz: dp_len > 0 MUST always fail */
+            static const char *const k_cdn[] = {
+                "https://iosapps.itunes.apple.com/a.ipa?accessKey=xyz",
+                "https://iosapps.cdn-apple.com/assets/b.ipa",
+                "https://a1.mzstatic.com/c.ipa",
+                "http://iosapps.itunes.apple.com/a.ipa",
+                "https://evil.example.com/a.ipa",
+                "https://evil.com@iosapps.itunes.apple.com/a.ipa",
+                "https://iosapps.itunes.apple.com/a.ipa\r\nX: 1",
+                "https://iosapps.itunes.apple.com/a.ipa#frag",
+            };
+            const char *u = k_cdn[(r >> 4) % (sizeof(k_cdn) / sizeof(k_cdn[0]))];
+            size_t dp_len = ((r >> 12) & 1u) ? (size_t)(1u + ((r >> 16) % 256u)) : 0u;
+            uint64_t fsz = (r >> 24);
+            bool ok = rw_dd_validate_asset(u, dp_len, fsz);
+            if (dp_len > 0u) {
+                assert(ok == false);
+            }
+            if (ok) {
+                assert(strncmp(u, "https://", 8u) == 0);
+                asset_ok++;
+            } else {
+                asset_blk++;
+            }
+            /* Disk usage monotonic & overflow-safe + package rewrite gate */
+            uint64_t old_d = xorshift64s();
+            uint64_t need = rw_dd_compute_disk_usage(old_d, fsz);
+            assert(need >= old_d && need >= fsz);
+            bool is_as = ((r >> 13) & 1u) != 0u;
+            bool is_lb = ((r >> 14) & 1u) != 0u;
+            uint64_t iid = ((r >> 15) & 1u) ? (1ULL + (fsz & 0xfffffffULL)) : 0ULL;
+            assert(rw_dd_should_rewrite_package(is_as, is_lb, dp_len, iid) ==
+                (is_as && is_lb && dp_len > 0u && iid > 0ULL));
+        } else if (op == 4u || op == 5u) {
+            /* Zero-PII customerMessage sanitizer fuzz (mixed ASCII, PII, UTF-8, raw random bytes 0x01..0xff) */
+            char raw[160];
+            if (op == 4u) {
+                const char *f1 = k_pii_fragments[(r >> 4) % (sizeof(k_pii_fragments) / sizeof(k_pii_fragments[0]))];
+                const char *f2 = k_pii_fragments[(r >> 12) % (sizeof(k_pii_fragments) / sizeof(k_pii_fragments[0]))];
+                snprintf(raw, sizeof(raw), "%s %s", f1, f2);
+            } else {
+                size_t n = 1u + (size_t)((r >> 8) % 120u);
+                for (size_t i = 0u; i < n; i++) {
+                    unsigned char b = (unsigned char)(1u + (xorshift64s() % 255u));
+                    raw[i] = (char)b;
+                }
+                raw[n] = '\0';
+            }
+            size_t cap = k_caps[(r >> 20) % (sizeof(k_caps) / sizeof(k_caps[0]))];
+            char out[104];
+            memset(out, 0x5a, sizeof(out));
+            rw_dd_sanitize_customer_msg(raw, out, cap);
+            check_sanitized_invariants(out, cap);
+            if (cap == 0u) {
+                assert((unsigned char)out[0] == 0x5au);
+            } else {
+                if (strstr(out, "<R>") != NULL) msg_redacted++;
+                if (op == 5u) utf8_safe++;
+            }
+        } else if (op == 6u) {
+            /* mz_at cookie name + diag key allowlist + GUID/serial + kbsync hw mode */
+            const char *sk = k_secret_keys[(r >> 4) % (sizeof(k_secret_keys) / sizeof(k_secret_keys[0]))];
+            assert(rw_dd_is_safe_diag_key(sk) == false);
+
+            char ck[32];
+            uint64_t d = 1ULL + ((r >> 12) % 9999999999ULL);
+            if ((r >> 8) & 1u) {
+                snprintf(ck, sizeof(ck), "%s-%llu", ((r >> 9) & 1u) ? "mz_at0" : "mz_at_ssl", (unsigned long long)d);
+                assert(rw_dd_is_mzat_cookie_name(ck) == true);
+            } else {
+                snprintf(ck, sizeof(ck), "mz_at0-%llux", (unsigned long long)d);
+                assert(rw_dd_is_mzat_cookie_name(ck) == false);
+            }
+
+            char g_in[48], g12[13], cg[41], hw[41];
+            uint8_t hw6[6], t4[4], ser9[9], ser9_t4[9];
+            size_t hlen = 0u;
+            snprintf(g_in, sizeof(g_in), "%02x:%02x:%02x:%02x:%02x:%02x",
+                (unsigned)(r & 0xffu), (unsigned)((r >> 8) & 0xffu), (unsigned)((r >> 16) & 0xffu),
+                (unsigned)((r >> 24) & 0xffu), (unsigned)((r >> 32) & 0xffu), (unsigned)((r >> 40) & 0xffu));
+            assert(rw_dd_parse_guid6_hex(g_in, hw6, g12) == true);
+            rw_dd_build_serial_bytes(hw6, ser9);
+            assert(rw_dd_parse_hw_tail4_hex(g_in, t4, cg, &hlen) == true && hlen == 12u && strcmp(cg, g12) == 0);
+            rw_dd_build_serial_bytes_tail4(t4, ser9_t4);
+            assert(memcmp(ser9, ser9_t4, 9u) == 0);
+            assert(ser9[0] == 0x54u && ser9[5] == hw6[2] && ser9[8] == hw6[5]);
+            assert(rw_kbsync_select_hw_mode(g12, true, hw, sizeof(hw)) == false && hw[0] == '\0');
+            assert(rw_kbsync_select_hw_mode(g12, false, hw, sizeof(hw)) == true);
+            assert(strlen(hw) == 12u);
+
+            /* 40-hex iOS deviceGUID + Wave 11 auth header / body key allowlists */
+            uint64_t r2 = xorshift64s();
+            uint64_t r3 = xorshift64s();
+            snprintf(g_in, sizeof(g_in), "%016llx%016llx%08x",
+                (unsigned long long)r, (unsigned long long)r2, (unsigned)(r3 & 0xffffffffu));
+            assert(rw_dd_parse_hw_tail4_hex(g_in, t4, cg, &hlen) == true && hlen == 40u);
+            assert(t4[3] == (uint8_t)(r3 & 0xffu));
+            assert(rw_dd_is_cloneable_auth_header("Cookie") == false);
+            assert(rw_dd_is_cloneable_auth_header("User-Agent") == false);
+            assert(rw_dd_is_cloneable_auth_header("X-Apple-GS-Token") == true);
+            assert(rw_dd_is_safe_req_body_key("password") == false);
+            assert(rw_dd_is_safe_req_body_key("salableAdamId") == true);
+            assert(rw_dd_is_buy_product_path("/WebObjects/MZFinance.woa/wa/buyProduct") == true);
+        } else {
+            /* Anisette URL sanitizer / HTTP endpoint / strict u64 parser fuzz */
+            char u_in[96], u_out[96], host[64], path[64];
+            uint16_t port = 0u;
+            uint64_t v = 0ULL;
+            if ((r >> 4) & 1u) {
+                unsigned p = 1u + (unsigned)((r >> 8) % 65535u);
+                snprintf(u_in, sizeof(u_in), "http://127.0.0.1:%u/v3", p);
+                assert(rw_anisette_sanitize_url(u_in, u_out, sizeof(u_out)) == true);
+                assert(rw_anisette_is_loopback_url(u_out) == true);
+                assert(rw_anisette_parse_http_endpoint(u_out, host, sizeof(host), &port, path, sizeof(path)) == true);
+                assert(port == (uint16_t)p && strcmp(host, "127.0.0.1") == 0);
+            } else {
+                snprintf(u_in, sizeof(u_in), "http://127.0.0.1:%u", 65536u + (unsigned)((r >> 8) % 10000u));
+                assert(rw_anisette_parse_http_endpoint(u_in, host, sizeof(host), &port, path, sizeof(path)) == false);
+            }
+            char num_s[32];
+            uint64_t n = 1ULL + ((r >> 16) % 999999999999ULL);
+            snprintf(num_s, sizeof(num_s), "%llu", (unsigned long long)n);
+            assert(rw_anisette_parse_u64_strict(num_s, &v) == true && v == n);
+        }
+    }
+
+    assert(pod_ok > 1500 && redir_ok > 500 && redir_blk > 2000 && asset_ok > 500 && asset_blk > 2000);
+    assert(cookie_ok > 1000 && cookie_blk > 2000 && msg_redacted > 2000 && utf8_safe > 4000);
+    printf("ASAN_STORE_50K_FUZZ_PASS: steps=50000 pod_ok=%llu redir_ok=%llu redir_blk=%llu asset_ok=%llu asset_blk=%llu cookie_ok=%llu cookie_blk=%llu msg_redacted=%llu utf8_safe=%llu\n",
+        (unsigned long long)pod_ok, (unsigned long long)redir_ok, (unsigned long long)redir_blk,
+        (unsigned long long)asset_ok, (unsigned long long)asset_blk, (unsigned long long)cookie_ok,
+        (unsigned long long)cookie_blk, (unsigned long long)msg_redacted, (unsigned long long)utf8_safe);
+    return 0;
+}
+"""
+    )
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t_store_fuzz50k.c"
+        exe = Path(td) / "t_store_fuzz50k"
+        src.write_text(c_code, encoding="utf-8")
+        flags = ["-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", f"-I{REPO / 'userland'}"]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer"]
+        subprocess.run([cc, *flags, str(src), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise AssertionError(f"50k store fuzz failed rc={r.returncode}: {r.stderr.strip()}")
+        assert "ASAN_STORE_50K_FUZZ_PASS:" in r.stdout
+        print(f"  {r.stdout.strip()}")
+    print("  PASS: 50,000-step strict ASan+UBSan Store protocol/redirect/cookie/zero-PII fuzz verified")
 
 
 def gate2d_asan_anisetted_http(cc: str) -> None:
@@ -1209,13 +1624,17 @@ def gate2e_verify_store_install_live() -> None:
         assert obj_all["zero_pii_ok"] is True
         assert obj_all["lun5_touched"] is False
         assert obj_all["boot_b_intact"] is True
-        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 45
+        assert obj_all["checks_failed"] == 0 and obj_all["checks_passed"] >= 108
         assert obj_all["profiles"]["healthy_volume_store_stage2"] == "PASS"
         assert obj_all["profiles"]["healthy_redownload_stage3"] == "PASS"
-        assert len(obj_all["negative_guards"]) == 10
+        assert obj_all["profiles"]["healthy_cloned_appstore_stage6"] == "PASS"
+        assert obj_all["profiles"]["com7_mock_etc_fallback"] == "PASS"
+        assert len(obj_all["negative_guards"]) == 12
         assert obj_all["negative_guards"]["neg_wave6_stage1_401_stage2_2042"] == "CAUGHT"
+        assert obj_all["negative_guards"]["neg_wave8_5stage_2042_md0"] == "CAUGHT"
+        assert obj_all["negative_guards"]["neg_gs_token_leak"] == "CAUGHT"
         assert all(v == "CAUGHT" for v in obj_all["negative_guards"].values())
-        assert obj_all["readonly_guard_checks"] >= 30
+        assert obj_all["readonly_guard_checks"] >= 35
         assert obj_all["readonly_guard_errors"] == []
 
         html_b = rep_html.read_bytes()
@@ -1478,8 +1897,8 @@ def gate2e_verify_store_install_live() -> None:
             "        return 0\n"
             "    if sub == 'pull':\n"
             "        rem, loc = argv[3], argv[4]\n"
-            "        assert rem in ('/etc/inject.conf', '/redwood/etc/inject.conf', '/private/var/hakios_sapd/anisette_url.txt', '/private/var/hakios_sapd/storefront.txt')\n"
-            "        if rem == '/etc/inject.conf':\n"
+            "        assert rem in ('/redwood/etc/inject.conf', '/etc/inject.conf', '/private/var/hakios_sapd/anisette_url.txt', '/private/var/hakios_sapd/storefront.txt')\n"
+            "        if rem == '/redwood/etc/inject.conf':\n"
             "            Path(loc).write_text(INJ, encoding='utf-8')\n"
             "            return 0\n"
             "        return 1\n"
@@ -1534,7 +1953,7 @@ def gate2e_verify_store_install_live() -> None:
         assert obj_hot["telemetry"]["rewrites"][0]["src"] == "VolumeStore"
         calls = [json.loads(ln) for ln in hot_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert any(c.get("argv", [None, None, None])[2] == "ps" for c in calls), "Expected native `hot.py ps`"
-        assert any(c.get("argv", [None, None, None])[2] == "pull" and c["argv"][3] == "/etc/inject.conf" for c in calls), "Expected `hot.py pull /etc/inject.conf`"
+        assert any(c.get("argv", [None, None, None])[2] == "pull" and c["argv"][3] == "/redwood/etc/inject.conf" for c in calls), "Expected `hot.py pull /redwood/etc/inject.conf`"
         assert any(c.get("tunnel_op") == 14 for c in calls), "Expected HotClient OP_TUN_OPEN fallback"
         assert any(c.get("tunnel_op") == 15 for c in calls), "Expected HotClient OP_TUN_CLOSE cleanup"
 
@@ -1560,17 +1979,90 @@ def gate2e_verify_store_install_live() -> None:
         obj_bnd = json.loads(r_bnd.stdout)
         assert obj_bnd["schema"] == "nx789j.store.bundle_verify.v1"
         assert obj_bnd["readonly"] is True and obj_bnd["verdict"] == "PASS" and obj_bnd["zero_pii_ok"] is True
-        assert obj_bnd["checks_failed"] == 0 and obj_bnd["checks_passed"] >= 20
+        assert obj_bnd["checks_failed"] == 0 and obj_bnd["checks_passed"] >= 27
+        assert obj_bnd["scenarios"]["bundle_export_verify_trend"] == "PASS"
         assert len(obj_bnd["negative_guards"]) == 6
         assert all(v == "CAUGHT" for v in obj_bnd["negative_guards"].values())
         assert b"\r" not in bnd_html.read_bytes() and b"\r" not in bnd_md.read_bytes()
         bnd_html_s = bnd_html.read_text(encoding="utf-8")
         assert "<script" not in bnd_html_s.lower() and "http://" not in bnd_html_s and "https://" not in bnd_html_s
 
-        # Export 2 signed bundles into a bundle tree & verify CLI --verify-bundle + tamper rc=2
+        # 3d. Wave 11: --offline-fixture trend-all + CLI --trend (recovery rc=0, regression rc=2, <2 waves rc=2)
+        tr_html = tdp / "store_trend_all.html"
+        tr_md = tdp / "store_trend_all.md"
+        r_tr = subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "trend-all",
+                "--json",
+                "--report-html",
+                str(tr_html),
+                "--report-md",
+                str(tr_md),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        obj_tr = json.loads(r_tr.stdout)
+        assert obj_tr["schema"] == "nx789j.store.trend.v1"
+        assert obj_tr["readonly"] is True and obj_tr["verdict"] == "PASS" and obj_tr["zero_pii_ok"] is True
+        assert len(obj_tr["negative_guards"]) == 4
+        assert all(v == "CAUGHT" for v in obj_tr["negative_guards"].values())
+        assert b"\r" not in tr_html.read_bytes() and b"\r" not in tr_md.read_bytes()
+        tr_html_s = tr_html.read_text(encoding="utf-8")
+        assert "<polyline " in tr_html_s and "<script" not in tr_html_s.lower()
+        assert "http://" not in tr_html_s and "https://" not in tr_html_s
+        assert "## Multi-Wave Store Evolution Trend" in tr_md.read_text(encoding="utf-8")
+
+        # CLI --trend: FAIL -> PASS -> PASS recovery (rc=0) vs PASS -> PASS -> FAIL regression (rc=2)
+        w_fail = tdp / "w6_fail.json"
+        w_fail.write_text(r_w6.stdout, encoding="utf-8")
+        r_tr_ok = subprocess.run(
+            [sys.executable, str(vscript), "--trend", f"v58-w6={w_fail}", f"v58-w8={base_j}", f"v58-w11={cand_ok_j}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        tr_ok_obj = json.loads(r_tr_ok.stdout)
+        assert tr_ok_obj["verdict"] == "PASS" and tr_ok_obj["outcome"] == "IMPROVED" and tr_ok_obj["total_waves"] == 3
+        r_tr_reg = subprocess.run(
+            [sys.executable, str(vscript), "--trend", f"v58-w8={base_j}", f"v58-w11={cand_ok_j}", f"v58-bad={cand_bad_j}"],
+            capture_output=True,
+            text=True,
+        )
+        assert r_tr_reg.returncode == 2
+        tr_reg_obj = json.loads(r_tr_reg.stdout)
+        assert tr_reg_obj["regressed"] is True and tr_reg_obj["zero_pii_ok"] is False
+        r_tr_1 = subprocess.run(
+            [sys.executable, str(vscript), "--trend", str(base_j)],
+            capture_output=True,
+            text=True,
+        )
+        assert r_tr_1.returncode == 2
+
+        # Export 3 signed bundles (healthy + all + trend-all) into a bundle tree & verify CLI --verify-bundle + tamper rc=2
         tree_root = tdp / "signed_tree"
         b_healthy_dir = tree_root / "store_healthy"
         b_all_dir = tree_root / "store_all"
+        b_trend_dir = tree_root / "store_trend"
+        subprocess.run(
+            [
+                sys.executable,
+                str(vscript),
+                "--offline-fixture",
+                "trend-all",
+                "--wave-name",
+                "v58-wave11-trend",
+                "--export-bundle",
+                str(b_trend_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
         subprocess.run(
             [
                 sys.executable,
@@ -1654,7 +2146,7 @@ def gate2e_verify_store_install_live() -> None:
             "    print('http://127.0.0.1:6969\\n[exit=0]')\n"
             "elif 'storefront.txt' in cmd:\n"
             "    print('143465-19,29\\n[exit=0]')\n"
-            "elif 'cat /etc/inject.conf' in cmd:\n"
+            "elif 'cat /redwood/etc/inject.conf' in cmd:\n"
             "    print(INJ + '\\n[exit=0]')\n"
             "elif 'Bundle/Application' in cmd:\n"
             "    print('UUID-1/Gemini.app\\n[exit=0]')\n"
@@ -1741,7 +2233,7 @@ def gate2e_verify_store_install_live() -> None:
                 if hasattr(fd, "verify_bundle_tree"):
                     bt_ok = fd.verify_bundle_tree(tree_root, require_pass=True)
                     assert bt_ok["schema"] == "nx789j.fleet.bundle_tree.v1"
-                    assert bt_ok["overall_pass"] is True and bt_ok["bundles_pass"] == 2 and bt_ok["checks_failed"] == 0
+                    assert bt_ok["overall_pass"] is True and bt_ok["bundles_pass"] == 3 and bt_ok["checks_failed"] == 0
                     # Tamper 1 byte inside tree -> fleet_dashboard verify_bundle_tree + CLI --verify-bundle both catch it!
                     vp = b_healthy_dir / "store_verdict.json"
                     raw_b = bytearray(vp.read_bytes())
@@ -1900,6 +2392,7 @@ def main() -> int:
     gate2_asan_token_extractor(cc)
     gate2b_asan_ne26(cc)
     gate2c_asan_auth_compat(cc)
+    gate2c2_asan_store_50k_fuzz(cc)
     gate2d_asan_anisetted_http(cc)
     gate2e_verify_store_install_live()
     gate3_pack_ast_check()

@@ -771,6 +771,7 @@ rw_dd_redirect_url_allowed(const char *url, char *host_out, size_t host_cap)
 	bool ok = false;
 	if (strcmp(host, "downloaddispatch.itunes.apple.com") == 0) {
 		ok = strcmp(path, "/WebObjects/DownloadDispatch.woa/wa/ent/download") == 0 ||
+		    strcmp(path, "/ent/download") == 0 ||
 		    strcmp(path, "/r/redownload") == 0 ||
 		    strcmp(path, "/up/updateProduct") == 0;
 	} else if (rw_dd_is_buy_host(host)) {
@@ -890,7 +891,7 @@ rw_dd_sanitize_customer_msg(const char *raw, char *out, size_t cap)
 			p++;
 		}
 		size_t tlen = (size_t)(p - t0);
-		if (tlen >= 7u) {
+		if (tlen >= 3u) {
 			for (size_t j = 0u; j + 2u < tlen; j++) {
 				if (t0[j] == ':' && t0[j + 1u] == '/' && t0[j + 2u] == '/') {
 					redact = true;
@@ -930,6 +931,145 @@ rw_dd_sanitize_customer_msg(const char *raw, char *out, size_t cap)
 		return;
 	}
 	out[opos] = '\0';
+}
+
+/*
+ * v58-wave11: Session-bound GUID (12-hex MAC or 40-hex iOS deviceGUID) parser,
+ * winning buyProduct auth-header & structural body-key allowlists (zero PII).
+ */
+static inline bool
+rw_dd_parse_hw_tail4_hex(const char *raw, uint8_t tail4_out[4], char clean_out[41], size_t *hex_len_out)
+{
+	static const char k_hex[] = "0123456789ABCDEF";
+	uint8_t nibbles[40];
+	size_t n = 0u;
+
+	if (clean_out != NULL) {
+		clean_out[0] = '\0';
+	}
+	if (hex_len_out != NULL) {
+		*hex_len_out = 0u;
+	}
+	if (raw == NULL) {
+		return false;
+	}
+	for (size_t i = 0u; raw[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)raw[i];
+		if (i >= 64u) {
+			return false;
+		}
+		if (c == ':' || c == '-') {
+			continue;
+		}
+		int v = rw_dd_hex_nibble(c);
+		if (v < 0 || n >= 40u) {
+			return false;
+		}
+		nibbles[n++] = (uint8_t)v;
+	}
+	if (n != 12u && n != 40u) {
+		return false;
+	}
+	size_t nbytes = n / 2u;
+	for (size_t i = 0u; i < nbytes; i++) {
+		uint8_t b = (uint8_t)((nibbles[i * 2u] << 4) | nibbles[i * 2u + 1u]);
+		if (clean_out != NULL) {
+			clean_out[i * 2u] = k_hex[b >> 4];
+			clean_out[i * 2u + 1u] = k_hex[b & 0x0fu];
+		}
+		if (tail4_out != NULL && i >= (nbytes - 4u)) {
+			tail4_out[i - (nbytes - 4u)] = b;
+		}
+	}
+	if (clean_out != NULL) {
+		clean_out[n] = '\0';
+	}
+	if (hex_len_out != NULL) {
+		*hex_len_out = n;
+	}
+	return true;
+}
+
+static inline void
+rw_dd_build_serial_bytes_tail4(const uint8_t tail4[4], uint8_t out9[9])
+{
+	static const uint8_t k_prefix[5] = { 0x54u, 0xc8u, 0xb0u, 0xa9u, 0x88u };
+	if (tail4 == NULL || out9 == NULL) {
+		return;
+	}
+	memcpy(out9, k_prefix, 5u);
+	memcpy(out9 + 5u, tail4, 4u);
+}
+
+static inline bool
+rw_dd_is_buy_product_path(const char *path)
+{
+	if (path == NULL) {
+		return false;
+	}
+	return strcmp(path, "/WebObjects/MZBuy.woa/wa/buyProduct") == 0 ||
+	    strcmp(path, "/WebObjects/MZFinance.woa/wa/buyProduct") == 0;
+}
+
+static inline bool
+rw_dd_is_cloneable_auth_header(const char *name)
+{
+	static const char *const k_allowed[] = {
+		"X-Token",
+		"X-Dsid",
+		"iCloud-DSID",
+		"X-Apple-ADSID",
+		"X-Apple-GS-Token",
+		"X-Apple-GS-Token-Identifier",
+		"X-Apple-Store-Front",
+		"X-Apple-Tz",
+		"X-Apple-Client-Versions",
+		"X-Apple-Client-Application",
+		"X-Apple-I-MD",
+		"X-Apple-I-MD-M",
+		"X-Apple-I-MD-RINFO",
+		"X-Apple-I-MD-LU",
+		"X-Apple-I-SRL-NO",
+		"X-MMe-Client-Info",
+		"X-Mme-Device-Id",
+		"Accept-Language",
+		"X-Apple-Requesting-Process",
+		"X-Apple-Issuing-Process",
+	};
+	if (name == NULL || name[0] == '\0') {
+		return false;
+	}
+	for (size_t i = 0u; i < sizeof(k_allowed) / sizeof(k_allowed[0]); i++) {
+		if (rw_dd_str_eq_ci(name, k_allowed[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline bool
+rw_dd_is_safe_req_body_key(const char *key)
+{
+	static const char *const k_safe[] = {
+		"salableAdamId", "pricingParameters", "productType", "needDiv",
+		"guid", "kbsync", "sbsync", "serialNumber",
+		"buyWithoutAuthorization", "hasDoneAgeCheck", "hasAskedToFulfillPreorder",
+		"appExtVrsId", "externalVersionId", "creditDisplay", "price",
+		"origPage", "origPageLocation", "mtEventTime", "isRedownload",
+		"ageCheck", "deviceId", "machineName", "vid",
+		"hasAppThinning", "clientCorrelationKey", "pg", "quantity",
+		"bid", "bvrs", "appName", "offerName",
+		"hasConfirmedDownload", "requestType", "isFree", "isUpdate", "isInApp",
+	};
+	if (key == NULL || key[0] == '\0') {
+		return false;
+	}
+	for (size_t i = 0u; i < sizeof(k_safe) / sizeof(k_safe[0]); i++) {
+		if (strcmp(key, k_safe[i]) == 0) {
+			return true;
+		}
+	}
+	return false;
 }
 /* END RW_V54_AUTH_LOGIC */
 
@@ -3488,7 +3628,8 @@ static _Thread_local int t_in_kb_sync = 0;
 static _Thread_local int t_in_kb_import = 0;
 
 static NSData *
-rw_fetch_local_kbsync_ex(uint64_t dsid, bool force_store_guid, char *guid_out, size_t guid_cap)
+rw_fetch_local_kbsync_for_hw(uint64_t dsid, NSString *explicitHw, bool force_store_guid,
+    char *guid_out, size_t guid_cap)
 {
 	if (guid_out != NULL && guid_cap > 0u) {
 		guid_out[0] = '\0';
@@ -3502,7 +3643,10 @@ rw_fetch_local_kbsync_ex(uint64_t dsid, bool force_store_guid, char *guid_out, s
 	}
 	NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
 	char hw_buf[41] = "";
-	if (!force_store_guid) {
+	if (!force_store_guid && [explicitHw isKindOfClass:[NSString class]] && explicitHw.length > 0) {
+		(void)rw_kbsync_select_hw_mode(explicitHw.UTF8String, false, hw_buf, sizeof(hw_buf));
+	}
+	if (!force_store_guid && hw_buf[0] == '\0') {
 		Class devCls = objc_getClass("AMSDevice");
 		SEL guidSel = sel_registerName("deviceGUID");
 		if (devCls != Nil && [(id)devCls respondsToSelector:guidSel]) {
@@ -3565,6 +3709,12 @@ rw_fetch_local_kbsync_ex(uint64_t dsid, bool force_store_guid, char *guid_out, s
 		}
 	}
 	return pkt;
+}
+
+static NSData *
+rw_fetch_local_kbsync_ex(uint64_t dsid, bool force_store_guid, char *guid_out, size_t guid_cap)
+{
+	return rw_fetch_local_kbsync_for_hw(dsid, nil, force_store_guid, guid_out, guid_cap);
 }
 
 static NSData *
@@ -3987,15 +4137,20 @@ install_anisette_hooks(void)
 }
 
 /* ============================================================================
- * PART 4C: appstored Plaintext .ipa DownloadDispatch Compat (Path B, Wave 9)
+ * PART 4C: appstored Plaintext .ipa DownloadDispatch Compat (Path B, Wave 9+11)
  * Strictly scoped to g_is_appstored + active loopback redwood_anisetted.
  * When iOS buyProduct returns FairPlay dp_info ("hi32"), transparently fetches
- * a non-dpInfo plaintext universal .ipa via the 5-stage upstream waterfall:
- *   1. DownloadDispatch ent/download (Configurator/2.21 + X-Token + Store AMD + kbsync)
+ * a non-dpInfo plaintext universal .ipa using session-bound GUID (matching
+ * appstored's winning buyProduct / AMSDevice.deviceGUID), full allowlisted
+ * winning auth headers (X-Token, X-Dsid, iCloud-DSID, X-Apple-ADSID,
+ * X-Apple-GS-Token*, Store AMD, general ADI X-Apple-I-MD*), and unpolluted
+ * winning buyProduct Cookie header across a 6-stage upstream waterfall:
+ *   1. DownloadDispatch ent/download (Configurator/2.21 + paired kbsync/tail4 serial)
  *   2. volumeStoreDownloadProduct on account's exact pod (pXX-buy.itunes.apple.com)
  *   3. DownloadDispatch /r/redownload (appExtVrsId)
  *   4. DownloadDispatch /up/updateProduct (appExtVrsId, when evid > 0)
- *   5. ConfiguratorBuy MZBuy.woa/wa/buyProduct (STDRDL + X-Apple-ActionSignature via sapd)
+ *   5. ConfiguratorBuy MZFinance.woa/wa/buyProduct (STDRDL + sapd ActionSignature)
+ *   6. ClonedAppStoreBuy (appstored's exact winning buyProduct URL/UA/auth/cookie + needDiv=0)
  * Updates AppPackage->_propertyValues so stock appstored skips DecryptDataConsumer
  * and StreamingUnzipService extracts natively via non-streamable ZIP passthrough.
  * ============================================================================ */
@@ -4010,6 +4165,8 @@ install_anisette_hooks(void)
 	"https://downloaddispatch.itunes.apple.com/r/redownload"
 #define RW_DD_UPDATE_PRODUCT_URL \
 	"https://downloaddispatch.itunes.apple.com/up/updateProduct"
+#define RW_DD_FINANCE_BUY_PRODUCT_PATH \
+	"/WebObjects/MZFinance.woa/wa/buyProduct"
 #define RW_DD_BUY_PRODUCT_PATH \
 	"/WebObjects/MZBuy.woa/wa/buyProduct"
 #define RW_DD_DEFAULT_BUY_HOST "p25-buy.itunes.apple.com"
@@ -4043,6 +4200,13 @@ static NSString *g_dd_adsid = nil;
 static NSString *g_dd_storefront = nil;
 static uint64_t g_dd_dsid = 0ULL;
 static NSString *g_dd_buy_host = nil;
+static NSMutableDictionary<NSString *, NSString *> *g_dd_win_buy_hdrs = nil;
+static NSString *g_dd_win_buy_cookie_raw = nil;
+static NSString *g_dd_win_buy_ua = nil;
+static NSString *g_dd_win_buy_url = nil;
+static NSString *g_dd_win_buy_guid = nil;
+static NSString *g_dd_win_buy_hdr_names = nil;
+static NSString *g_dd_win_buy_body_keys = nil;
 static _Thread_local int t_in_dd_fetch = 0;
 
 static bool
@@ -4170,18 +4334,129 @@ rw_dd_merge_cookie_collection(NSMutableDictionary<NSString *, NSString *> *dst, 
 }
 
 static void
+rw_dd_set_header_ci(NSMutableDictionary<NSString *, NSString *> *dict, NSString *key, NSString *val)
+{
+	if (dict == nil || key == nil) {
+		return;
+	}
+	NSMutableArray<NSString *> *dups = nil;
+	for (NSString *ek in dict) {
+		if ([ek caseInsensitiveCompare:key] == NSOrderedSame && ![ek isEqualToString:key]) {
+			if (dups == nil) {
+				dups = [NSMutableArray arrayWithCapacity:2];
+			}
+			[dups addObject:ek];
+		}
+	}
+	for (NSString *dk in dups) {
+		[dict removeObjectForKey:dk];
+	}
+	if (val != nil && val.length > 0) {
+		dict[key] = val;
+	} else {
+		[dict removeObjectForKey:key];
+	}
+}
+
+static NSString *
+rw_dd_collect_allowlisted_csv(NSArray *keys, bool (*allow_fn)(const char *))
+{
+	if (keys.count == 0 || allow_fn == NULL) {
+		return nil;
+	}
+	NSArray *sorted = [keys sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+		NSString *sa = [a isKindOfClass:[NSString class]] ? (NSString *)a : @"";
+		NSString *sb = [b isKindOfClass:[NSString class]] ? (NSString *)b : @"";
+		return [sa caseInsensitiveCompare:sb];
+	}];
+	char buf[160] = "";
+	size_t pos = 0u;
+	size_t other = 0u;
+	for (id k in sorted) {
+		if (![k isKindOfClass:[NSString class]]) {
+			other++;
+			continue;
+		}
+		const char *ks = [(NSString *)k UTF8String];
+		if (ks == NULL || !allow_fn(ks)) {
+			other++;
+			continue;
+		}
+		size_t kl = strlen(ks);
+		if (pos + kl + 2u < sizeof(buf) - 12u) {
+			if (pos > 0u) {
+				buf[pos++] = ',';
+			}
+			memcpy(buf + pos, ks, kl);
+			pos += kl;
+			buf[pos] = '\0';
+		}
+	}
+	if (other > 0u) {
+		snprintf(buf + pos, sizeof(buf) - pos, "%s+%zu", pos > 0u ? "," : "", other);
+	}
+	return (buf[0] != '\0') ? [NSString stringWithUTF8String:buf] : nil;
+}
+
+static void
 rw_dd_capture_request_headers(id req)
 {
 	if (!g_is_appstored || t_in_dd_fetch > 0 || req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
 		return;
 	}
 	NSURLRequest *urlReq = (NSURLRequest *)req;
-	NSString *host = urlReq.URL.host;
+	NSURL *reqURL = urlReq.URL;
+	NSString *host = reqURL.host;
 	if (host == nil || !rw_dd_cookie_host_allowed(host.UTF8String)) {
 		return;
 	}
 	bool isBuyHost = rw_dd_is_buy_host(host.UTF8String);
+	NSString *path = reqURL.path;
+	bool isBuyProduct = isBuyHost && path != nil && rw_dd_is_buy_product_path(path.UTF8String);
 	NSDictionary<NSString *, NSString *> *hdrs = urlReq.allHTTPHeaderFields;
+
+	NSString *parsedWinURL = nil;
+	NSString *parsedWinGuid = nil;
+	NSString *parsedWinHdrNames = nil;
+	NSString *parsedWinBodyKeys = nil;
+	if (isBuyProduct) {
+		NSString *candURL = [NSString stringWithFormat:@"https://%@%@", [host lowercaseString], path];
+		if (rw_dd_redirect_url_allowed(candURL.UTF8String, NULL, 0u)) {
+			parsedWinURL = candURL;
+		}
+		NSURLComponents *comps = [NSURLComponents componentsWithURL:reqURL resolvingAgainstBaseURL:NO];
+		for (NSURLQueryItem *qi in comps.queryItems) {
+			if ([qi.name isKindOfClass:[NSString class]] &&
+			    [qi.name caseInsensitiveCompare:@"guid"] == NSOrderedSame &&
+			    [qi.value isKindOfClass:[NSString class]]) {
+				char cleanG[41] = "";
+				if (rw_dd_parse_hw_tail4_hex(qi.value.UTF8String, NULL, cleanG, NULL)) {
+					parsedWinGuid = [NSString stringWithUTF8String:cleanG];
+					break;
+				}
+			}
+		}
+		if (hdrs.count > 0) {
+			parsedWinHdrNames = rw_dd_collect_allowlisted_csv([hdrs allKeys], rw_dd_is_cloneable_auth_header);
+		}
+		NSData *body = urlReq.HTTPBody;
+		if (body.length > 0 && body.length <= 262144) {
+			id pl = [NSPropertyListSerialization propertyListWithData:body
+			                                                  options:NSPropertyListImmutable
+			                                                   format:NULL
+			                                                    error:nil];
+			if ([pl isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *bd = (NSDictionary *)pl;
+				parsedWinBodyKeys = rw_dd_collect_allowlisted_csv([bd allKeys], rw_dd_is_safe_req_body_key);
+				if (parsedWinGuid == nil && [bd[@"guid"] isKindOfClass:[NSString class]]) {
+					char cleanG[41] = "";
+					if (rw_dd_parse_hw_tail4_hex([(NSString *)bd[@"guid"] UTF8String], NULL, cleanG, NULL)) {
+						parsedWinGuid = [NSString stringWithUTF8String:cleanG];
+					}
+				}
+			}
+		}
+	}
 
 	pthread_mutex_lock(&g_dd_cache_mu);
 	if (g_dd_cookies == nil) {
@@ -4190,8 +4465,26 @@ rw_dd_capture_request_headers(id req)
 	if (g_dd_buy_cookies == nil) {
 		g_dd_buy_cookies = [NSMutableDictionary dictionaryWithCapacity:24];
 	}
+	if (g_dd_win_buy_hdrs == nil) {
+		g_dd_win_buy_hdrs = [NSMutableDictionary dictionaryWithCapacity:16];
+	}
 	if (isBuyHost) {
 		g_dd_buy_host = [host lowercaseString];
+	}
+	if (isBuyProduct) {
+		if (parsedWinURL.length > 0) {
+			g_dd_win_buy_url = parsedWinURL;
+		}
+		if (parsedWinGuid.length > 0) {
+			g_dd_win_buy_guid = parsedWinGuid;
+		}
+		if (parsedWinHdrNames.length > 0 &&
+		    (g_dd_win_buy_hdr_names == nil || parsedWinHdrNames.length >= g_dd_win_buy_hdr_names.length)) {
+			g_dd_win_buy_hdr_names = parsedWinHdrNames;
+		}
+		if (parsedWinBodyKeys.length > 0) {
+			g_dd_win_buy_body_keys = parsedWinBodyKeys;
+		}
 	}
 	for (NSString *k in hdrs) {
 		id vo = hdrs[k];
@@ -4203,6 +4496,13 @@ rw_dd_capture_request_headers(id req)
 			rw_dd_merge_cookie_header(g_dd_cookies, v);
 			if (isBuyHost) {
 				rw_dd_merge_cookie_header(g_dd_buy_cookies, v);
+				if (isBuyProduct && rw_dd_header_value_safe(v.UTF8String, 65536u)) {
+					g_dd_win_buy_cookie_raw = [v copy];
+				}
+			}
+		} else if ([k caseInsensitiveCompare:@"User-Agent"] == NSOrderedSame) {
+			if (isBuyProduct && rw_dd_header_value_safe(v.UTF8String, 512u)) {
+				g_dd_win_buy_ua = [v copy];
 			}
 		} else if ([k caseInsensitiveCompare:@"X-Token"] == NSOrderedSame) {
 			if (rw_dd_header_value_safe(v.UTF8String, 4096u)) {
@@ -4225,6 +4525,10 @@ rw_dd_capture_request_headers(id req)
 			if (rw_anisette_parse_u64_strict(v.UTF8String, &parsed)) {
 				g_dd_dsid = parsed;
 			}
+		}
+		if (isBuyProduct && rw_dd_is_cloneable_auth_header(k.UTF8String) &&
+		    rw_dd_header_value_safe(v.UTF8String, 4096u)) {
+			g_dd_win_buy_hdrs[k] = [v copy];
 		}
 	}
 	pthread_mutex_unlock(&g_dd_cache_mu);
@@ -4608,9 +4912,11 @@ rw_dd_post_plist_ex(NSString *urlStr, NSDictionary<NSString *, NSString *> *head
 		if (nextURL == nil || !rw_dd_redirect_url_allowed(nextURL.absoluteString.UTF8String, nextHost, sizeof(nextHost))) {
 			break;
 		}
-		/* Never forward X-Token across host boundary on redirect */
+		/* Never forward X-Token or X-Apple-GS-Token across host boundary on redirect */
 		if (origHost != nil && !rw_dd_str_eq_ci(origHost.UTF8String, nextHost)) {
-			[effHdrs removeObjectForKey:@"X-Token"];
+			rw_dd_set_header_ci(effHdrs, @"X-Token", nil);
+			rw_dd_set_header_ci(effHdrs, @"X-Apple-GS-Token", nil);
+			rw_dd_set_header_ci(effHdrs, @"X-Apple-GS-Token-Identifier", nil);
 		}
 		curURL = nextURL;
 	}
@@ -4872,6 +5178,13 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	NSString *cachedBuyHost = nil;
 	NSDictionary<NSString *, NSString *> *snapGenCookies = nil;
 	NSDictionary<NSString *, NSString *> *snapBuyCookies = nil;
+	NSDictionary<NSString *, NSString *> *winBuyHdrs = nil;
+	NSString *winBuyCookieRaw = nil;
+	NSString *winBuyUA = nil;
+	NSString *winBuyURL = nil;
+	NSString *winBuyGuid = nil;
+	NSString *winHdrNames = nil;
+	NSString *winBodyKeys = nil;
 
 	pthread_mutex_lock(&g_dd_cache_mu);
 	if (dsid == 0ULL) {
@@ -4884,6 +5197,13 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	cachedBuyHost = g_dd_buy_host;
 	snapGenCookies = (g_dd_cookies != nil) ? [g_dd_cookies copy] : nil;
 	snapBuyCookies = (g_dd_buy_cookies != nil) ? [g_dd_buy_cookies copy] : nil;
+	winBuyHdrs = (g_dd_win_buy_hdrs != nil) ? [g_dd_win_buy_hdrs copy] : nil;
+	winBuyCookieRaw = g_dd_win_buy_cookie_raw;
+	winBuyUA = g_dd_win_buy_ua;
+	winBuyURL = g_dd_win_buy_url;
+	winBuyGuid = g_dd_win_buy_guid;
+	winHdrNames = g_dd_win_buy_hdr_names;
+	winBodyKeys = g_dd_win_buy_body_keys;
 	pthread_mutex_unlock(&g_dd_cache_mu);
 
 	if (dsid == 0ULL) {
@@ -4892,21 +5212,45 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		return false;
 	}
 
-	/* Obtain paired (kbsync, store_guid6) from local redwood_anisetted */
+	/* Obtain session-bound GUID & paired kbsync:
+	 *   1. Exact winning buyProduct GUID (matches X-Token & mz_at0 session binding!)
+	 *   2. AMSDevice.deviceGUID (iOS 40-hex GUID used at sign-in)
+	 *   3. Fallback store_guid (12-hex) only if device GUID unavailable
+	 */
 	char rawGuid[48] = "";
-	NSData *kbsyncData = rw_fetch_local_kbsync_ex(dsid, true, rawGuid, sizeof(rawGuid));
-	uint8_t hw6[6];
-	char guid12[13] = "";
-	if (kbsyncData.length < 64 || !rw_dd_parse_guid6_hex(rawGuid, hw6, guid12)) {
-		rw_log("redwood_store[appstored]: DownloadDispatch skip item=%llu (kbsync/guid6 unavailable)\n",
+	const char *guidSrc = "none";
+	NSData *kbsyncData = nil;
+	if (winBuyGuid.length > 0) {
+		kbsyncData = rw_fetch_local_kbsync_for_hw(dsid, winBuyGuid, false, rawGuid, sizeof(rawGuid));
+		if (kbsyncData.length >= 64) {
+			guidSrc = "win_buy";
+		}
+	}
+	if (kbsyncData.length < 64) {
+		kbsyncData = rw_fetch_local_kbsync_for_hw(dsid, nil, false, rawGuid, sizeof(rawGuid));
+		if (kbsyncData.length >= 64) {
+			guidSrc = "dev_guid";
+		}
+	}
+	if (kbsyncData.length < 64) {
+		kbsyncData = rw_fetch_local_kbsync_ex(dsid, true, rawGuid, sizeof(rawGuid));
+		if (kbsyncData.length >= 64) {
+			guidSrc = "store_guid";
+		}
+	}
+	uint8_t tail4[4] = { 0u, 0u, 0u, 0u };
+	char cleanGuid[41] = "";
+	size_t guidHexLen = 0u;
+	if (kbsyncData.length < 64 || !rw_dd_parse_hw_tail4_hex(rawGuid, tail4, cleanGuid, &guidHexLen)) {
+		rw_log("redwood_store[appstored]: DownloadDispatch skip item=%llu (kbsync/guid unavailable)\n",
 		    (unsigned long long)itemId);
 		return false;
 	}
 	uint8_t serial9[9];
-	rw_dd_build_serial_bytes(hw6, serial9);
+	rw_dd_build_serial_bytes_tail4(tail4, serial9);
 	NSString *serialB64 = [[NSData dataWithBytes:serial9 length:sizeof(serial9)] base64EncodedStringWithOptions:0];
 	NSString *kbsyncB64 = [kbsyncData base64EncodedStringWithOptions:0];
-	NSString *guidStr = [NSString stringWithUTF8String:guid12];
+	NSString *guidStr = [NSString stringWithUTF8String:cleanGuid];
 	NSString *dsidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)dsid];
 	NSString *itemStr = [NSString stringWithFormat:@"%llu", (unsigned long long)itemId];
 	NSString *evidStr = (evid > 0ULL) ? [NSString stringWithFormat:@"%llu", (unsigned long long)evid] : nil;
@@ -4935,7 +5279,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		}
 	}
 
-	/* Build clean domain-filtered unexpired cookies for downloaddispatch & pod buy host */
+	/* Build clean domain-filtered unexpired cookies for downloaddispatch & pod buy host;
+	 * avoid merging general amp-api/apps cookies into buyHost when buyCookies already exist,
+	 * and prefer the exact unpolluted Cookie header from appstored's winning buyProduct. */
 	NSMutableDictionary<NSString *, NSString *> *ddCookieMap = [NSMutableDictionary dictionaryWithCapacity:24];
 	size_t ddCkCount = 0u;
 	bool ddHasMzAt = false;
@@ -4965,35 +5311,65 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	NSMutableDictionary<NSString *, NSString *> *buyCookieMap = [NSMutableDictionary dictionaryWithCapacity:24];
 	size_t buyCkCount = 0u;
 	bool buyHasMzAt = false;
+	NSDictionary<NSString *, NSString *> *buyGenFallback =
+	    (snapBuyCookies.count > 0) ? nil : snapGenCookies;
 	NSString *buyCookieHdr = rw_dd_build_cookie_header_for_host(
-	    acct, buyHost, snapGenCookies, snapBuyCookies,
+	    acct, buyHost, buyGenFallback, snapBuyCookies,
 	    buyCookieMap, &buyCkCount, &buyHasMzAt);
 
-	/* Attach Store AMD (type=2) + optional per-DSID MD (type=1) to ALL stages */
+	int hasRawCk = (winBuyCookieRaw.length > 0 &&
+	    rw_dd_header_value_safe(winBuyCookieRaw.UTF8String, 65536u)) ? 1 : 0;
+	NSString *effBuyCookie = (hasRawCk != 0) ? winBuyCookieRaw : buyCookieHdr;
+	NSString *effDdCookie = (hasRawCk != 0) ? winBuyCookieRaw : ddCookieHdr;
+
+	/* Attach all 3 Anisette channels: Store AMD (type=2), Store V1 MD (type=1),
+	 * and persistent general GSA ADI (X-Apple-I-MD* via GET /) so md=0 never starves. */
 	NSDictionary *amdHdrs = rw_fetch_store_amd_headers();
 	NSDictionary *mdHdrs = (acct != nil) ? rw_ams_anisette_headers_for_type(1L, acct) : nil;
+	NSDictionary *imdHdrs = rw_fetch_anisette_headers();
 	int hasAmd = (amdHdrs != nil && amdHdrs[@"X-Apple-AMD"] != nil && amdHdrs[@"X-Apple-AMD-M"] != nil) ? 1 : 0;
 	int hasMd = (mdHdrs != nil && mdHdrs[@"X-Apple-MD"] != nil && mdHdrs[@"X-Apple-MD-M"] != nil) ? 1 : 0;
+	int hasImd = (imdHdrs != nil && imdHdrs[@"X-Apple-I-MD"] != nil && imdHdrs[@"X-Apple-I-MD-M"] != nil) ? 1 : 0;
 
-	NSMutableDictionary<NSString *, NSString *> *baseHdrs = [NSMutableDictionary dictionaryWithDictionary:@{
-		@"User-Agent": @RW_DD_CONFIGURATOR_UA,
-		@"Accept": @"*/*",
-		@"Accept-Language": @"en-US",
-		@"X-Dsid": dsidStr,
-		@"iCloud-DSID": dsidStr,
-		@"X-Apple-Store-Front": storefront,
-	}];
+	NSMutableDictionary<NSString *, NSString *> *baseHdrs = [NSMutableDictionary dictionaryWithCapacity:24];
+	if (winBuyHdrs != nil) {
+		for (NSString *k in winBuyHdrs) {
+			if (!rw_dd_is_cloneable_auth_header(k.UTF8String)) {
+				continue;
+			}
+			NSString *v = winBuyHdrs[k];
+			if ([v isKindOfClass:[NSString class]] && rw_dd_header_value_safe(v.UTF8String, 4096u)) {
+				rw_dd_set_header_ci(baseHdrs, k, v);
+			}
+		}
+	}
+	rw_dd_set_header_ci(baseHdrs, @"User-Agent", @RW_DD_CONFIGURATOR_UA);
+	rw_dd_set_header_ci(baseHdrs, @"Accept", @"*/*");
+	rw_dd_set_header_ci(baseHdrs, @"Accept-Language", @"en-US");
+	rw_dd_set_header_ci(baseHdrs, @"X-Dsid", dsidStr);
+	rw_dd_set_header_ci(baseHdrs, @"iCloud-DSID", dsidStr);
+	rw_dd_set_header_ci(baseHdrs, @"X-Apple-Store-Front", storefront);
+	rw_dd_set_header_ci(baseHdrs, @"X-Apple-Tz", @"0");
+	rw_dd_set_header_ci(baseHdrs, @"X-Guid", guidStr);
 	if (secToken.length > 0) {
-		baseHdrs[@"X-Token"] = secToken;
+		rw_dd_set_header_ci(baseHdrs, @"X-Token", secToken);
 	}
 	if (adsid.length > 0) {
-		baseHdrs[@"X-Apple-ADSID"] = adsid;
+		rw_dd_set_header_ci(baseHdrs, @"X-Apple-ADSID", adsid);
+	}
+	if (imdHdrs != nil) {
+		for (NSString *k in imdHdrs) {
+			id v = imdHdrs[k];
+			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
+				rw_dd_set_header_ci(baseHdrs, k, (NSString *)v);
+			}
+		}
 	}
 	if (amdHdrs != nil) {
 		for (NSString *k in amdHdrs) {
 			id v = amdHdrs[k];
 			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
-				baseHdrs[k] = (NSString *)v;
+				rw_dd_set_header_ci(baseHdrs, k, (NSString *)v);
 			}
 		}
 	}
@@ -5001,20 +5377,34 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		for (NSString *k in mdHdrs) {
 			id v = mdHdrs[k];
 			if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) {
-				baseHdrs[k] = (NSString *)v;
+				rw_dd_set_header_ci(baseHdrs, k, (NSString *)v);
 			}
 		}
 	}
 
+	int hasGs = 0;
+	for (NSString *k in baseHdrs) {
+		if ([k caseInsensitiveCompare:@"X-Apple-GS-Token"] == NSOrderedSame && baseHdrs[k].length > 0) {
+			hasGs = 1;
+			break;
+		}
+	}
+
+	const char *hdrNamesC = (winHdrNames.length > 0) ? winHdrNames.UTF8String : "none";
+	const char *bodyKeysC = (winBodyKeys.length > 0) ? winBodyKeys.UTF8String : "none";
+	rw_log("redwood_store[appstored]: DownloadDispatch ctx item=%llu pod=%s guid_len=%zu guid_src=%s xtok=%s gs=%d amd=%d md=%d imd=%d raw_ck=%d win_hdrs=%.80s win_body=%.80s\n",
+	    (unsigned long long)itemId, podTag, guidHexLen, guidSrc, xtokSrc,
+	    hasGs, hasAmd, hasMd, hasImd, hasRawCk, hdrNamesC, bodyKeysC);
+
 	struct timeval tNow;
 	rw_dd_diag_t diag;
 
-	/* Stage 1: DownloadDispatch ent/download (Configurator/2.21 + X-Token + AMD + paired kbsync) */
+	/* Stage 1: DownloadDispatch ent/download (Configurator/2.21 + session GUID + kbsync + AMD/ADI) */
 	{
 		NSMutableDictionary<NSString *, NSString *> *h1 = [baseHdrs mutableCopy];
 		h1[@"Content-Type"] = @"application/x-www-form-urlencoded; charset=utf-8";
-		if (ddCookieHdr.length > 0) {
-			h1[@"Cookie"] = ddCookieHdr;
+		if (effDdCookie.length > 0) {
+			h1[@"Cookie"] = effDdCookie;
 		}
 		NSMutableDictionary *b1 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
@@ -5037,9 +5427,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			(void)rw_dd_parse_asset_plist(r1, "DownloadDispatch",
 			    NULL, NULL, NULL, NULL, NULL, NULL, &diag);
 		}
-		rw_log("redwood_store[appstored]: DownloadDispatch stage1 miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d md=%d cookies=%zu mzat=%d evid=%d keys=%.80s msg=\"%.48s\"\n",
+		rw_log("redwood_store[appstored]: DownloadDispatch stage1 miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d md=%d imd=%d gs=%d cookies=%zu mzat=%d evid=%d keys=%.80s msg=\"%.48s\"\n",
 		    (unsigned long long)itemId, podTag, st1, diag.fail, diag.plist_status,
-		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, hasMd,
+		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, hasMd, hasImd, hasGs,
 		    ddCkCount, ddHasMzAt ? 1 : 0, evid > 0ULL ? 1 : 0, diag.keys, diag.msg);
 	}
 
@@ -5048,8 +5438,8 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	if ((tNow.tv_sec - t0.tv_sec) < 24) {
 		NSMutableDictionary<NSString *, NSString *> *h2 = [baseHdrs mutableCopy];
 		h2[@"Content-Type"] = @"application/x-apple-plist";
-		if (buyCookieHdr.length > 0) {
-			h2[@"Cookie"] = buyCookieHdr;
+		if (effBuyCookie.length > 0) {
+			h2[@"Cookie"] = effBuyCookie;
 		}
 		NSMutableDictionary *b2 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
@@ -5072,9 +5462,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			(void)rw_dd_parse_asset_plist(r2, "VolumeStore",
 			    NULL, NULL, NULL, NULL, NULL, NULL, &diag);
 		}
-		rw_log("redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d md=%d cookies=%zu mzat=%d keys=%.80s msg=\"%.48s\"\n",
+		rw_log("redwood_store[appstored]: DownloadDispatch stage2(vol) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d md=%d imd=%d gs=%d cookies=%zu mzat=%d keys=%.80s msg=\"%.48s\"\n",
 		    (unsigned long long)itemId, podTag, st2, diag.fail, diag.plist_status,
-		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, hasMd,
+		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, hasMd, hasImd, hasGs,
 		    buyCkCount, buyHasMzAt ? 1 : 0, diag.keys, diag.msg);
 	}
 
@@ -5083,8 +5473,8 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	if ((tNow.tv_sec - t0.tv_sec) < 24) {
 		NSMutableDictionary<NSString *, NSString *> *h3 = [baseHdrs mutableCopy];
 		h3[@"Content-Type"] = @"application/x-apple-plist";
-		if (ddCookieHdr.length > 0) {
-			h3[@"Cookie"] = ddCookieHdr;
+		if (effDdCookie.length > 0) {
+			h3[@"Cookie"] = effDdCookie;
 		}
 		NSMutableDictionary *b3 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"creditDisplay": @"",
@@ -5106,9 +5496,9 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			(void)rw_dd_parse_asset_plist(r3, "Redownload",
 			    NULL, NULL, NULL, NULL, NULL, NULL, &diag);
 		}
-		rw_log("redwood_store[appstored]: DownloadDispatch stage3(rdl) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d keys=%.80s msg=\"%.48s\"\n",
+		rw_log("redwood_store[appstored]: DownloadDispatch stage3(rdl) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d imd=%d keys=%.80s msg=\"%.48s\"\n",
 		    (unsigned long long)itemId, podTag, st3, diag.fail, diag.plist_status,
-		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, diag.keys, diag.msg);
+		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, hasImd, diag.keys, diag.msg);
 	}
 
 	/* Stage 4: DownloadDispatch /up/updateProduct (when evid is known) */
@@ -5116,8 +5506,8 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 	if (evidStr != nil && (tNow.tv_sec - t0.tv_sec) < 24) {
 		NSMutableDictionary<NSString *, NSString *> *h4 = [baseHdrs mutableCopy];
 		h4[@"Content-Type"] = @"application/x-apple-plist";
-		if (ddCookieHdr.length > 0) {
-			h4[@"Cookie"] = ddCookieHdr;
+		if (effDdCookie.length > 0) {
+			h4[@"Cookie"] = effDdCookie;
 		}
 		NSDictionary *b4 = @{
 			@"creditDisplay": @"",
@@ -5142,15 +5532,61 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 		    diag.songs_count, diag.dp_len, diag.keys, diag.msg);
 	}
 
-	/* Stage 5: Last-resort ConfiguratorBuy on MZBuy.woa/wa/buyProduct (STDRDL + sapd Mescal signature) */
+	/* Stage 5: ConfiguratorBuy on MZFinance.woa/wa/buyProduct (STDRDL + sapd Mescal signature) */
 	gettimeofday(&tNow, NULL);
 	if ((tNow.tv_sec - t0.tv_sec) < 24) {
 		NSMutableDictionary<NSString *, NSString *> *h5 = [baseHdrs mutableCopy];
 		h5[@"Content-Type"] = @"application/x-apple-plist";
-		if (buyCookieHdr.length > 0) {
-			h5[@"Cookie"] = buyCookieHdr;
+		if (effBuyCookie.length > 0) {
+			h5[@"Cookie"] = effBuyCookie;
 		}
 		NSMutableDictionary *b5 = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"buyWithoutAuthorization": @"true",
+			@"creditDisplay": @"",
+			@"guid": guidStr,
+			@"hasAskedToFulfillPreorder": @"true",
+			@"hasDoneAgeCheck": @"true",
+			@"kbsync": kbsyncB64,
+			@"needDiv": @"0",
+			@"pricingParameters": @"STDRDL",
+			@"productType": @"C",
+			@"salableAdamId": @(itemId),
+			@"serialNumber": serialB64,
+		}];
+		if (evidStr != nil) {
+			b5[@"appExtVrsId"] = evidStr;
+		}
+		NSString *u5 = [NSString stringWithFormat:@"https://%@%s?guid=%@",
+		    buyHost, RW_DD_FINANCE_BUY_PRODUCT_PATH, guidStr];
+		long st5 = 0;
+		NSData *r5 = rw_dd_post_plist_ex(u5, h5, b5, false, true, &st5);
+		if (st5 == 200 && rw_dd_parse_asset_plist(r5, "ConfiguratorBuy",
+		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
+			return true;
+		}
+		if (st5 != 200) {
+			(void)rw_dd_parse_asset_plist(r5, "ConfiguratorBuy",
+			    NULL, NULL, NULL, NULL, NULL, NULL, &diag);
+		}
+		rw_log("redwood_store[appstored]: DownloadDispatch stage5(buy) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d imd=%d gs=%d keys=%.80s msg=\"%.48s\"\n",
+		    (unsigned long long)itemId, podTag, st5, diag.fail, diag.plist_status,
+		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, hasImd, hasGs, diag.keys, diag.msg);
+	}
+
+	/* Stage 6: ClonedAppStoreBuy (replays appstored's exact winning buyProduct URL/UA/auth/cookie
+	 * with universal needDiv=0 + STDRDL + zero thinning headers + sapd ActionSignature). */
+	gettimeofday(&tNow, NULL);
+	if ((winBuyUA.length > 0 || hasRawCk != 0) && (tNow.tv_sec - t0.tv_sec) < 24) {
+		NSMutableDictionary<NSString *, NSString *> *h6 = [baseHdrs mutableCopy];
+		[h6 removeObjectForKey:@"X-Guid"];
+		if (winBuyUA.length > 0) {
+			h6[@"User-Agent"] = winBuyUA;
+		}
+		h6[@"Content-Type"] = @"application/x-apple-plist";
+		if (effBuyCookie.length > 0) {
+			h6[@"Cookie"] = effBuyCookie;
+		}
+		NSMutableDictionary *b6 = [NSMutableDictionary dictionaryWithDictionary:@{
 			@"buyWithoutAuthorization": @"true",
 			@"creditDisplay": @"",
 			@"guid": guidStr,
@@ -5164,23 +5600,25 @@ rw_dd_fetch_plaintext_asset(uint64_t itemId, uint64_t evid, uint64_t dsidHint,
 			@"serialNumber": serialB64,
 		}];
 		if (evidStr != nil) {
-			b5[@"appExtVrsId"] = evidStr;
+			b6[@"appExtVrsId"] = evidStr;
 		}
-		NSString *u5 = [NSString stringWithFormat:@"https://%@%s?guid=%@",
-		    buyHost, RW_DD_BUY_PRODUCT_PATH, guidStr];
-		long st5 = 0;
-		NSData *r5 = rw_dd_post_plist_ex(u5, h5, b5, false, true, &st5);
-		if (st5 == 200 && rw_dd_parse_asset_plist(r5, "ConfiguratorBuy",
+		NSString *baseBuyURL = (winBuyURL.length > 0)
+		    ? winBuyURL
+		    : [NSString stringWithFormat:@"https://%@%s", buyHost, RW_DD_BUY_PRODUCT_PATH];
+		NSString *u6 = [NSString stringWithFormat:@"%@?guid=%@", baseBuyURL, guidStr];
+		long st6 = 0;
+		NSData *r6 = rw_dd_post_plist_ex(u6, h6, b6, false, true, &st6);
+		if (st6 == 200 && rw_dd_parse_asset_plist(r6, "ClonedAppStoreBuy",
 		        outURL, outFileSize, outChunkHashes, outChunkSize, outSinf, outSourceTag, &diag)) {
 			return true;
 		}
-		if (st5 != 200) {
-			(void)rw_dd_parse_asset_plist(r5, "ConfiguratorBuy",
+		if (st6 != 200) {
+			(void)rw_dd_parse_asset_plist(r6, "ClonedAppStoreBuy",
 			    NULL, NULL, NULL, NULL, NULL, NULL, &diag);
 		}
-		rw_log("redwood_store[appstored]: DownloadDispatch stage5(buy) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s amd=%d keys=%.80s msg=\"%.48s\"\n",
-		    (unsigned long long)itemId, podTag, st5, diag.fail, diag.plist_status,
-		    diag.songs_count, diag.dp_len, xtokSrc, hasAmd, diag.keys, diag.msg);
+		rw_log("redwood_store[appstored]: DownloadDispatch stage6(clone) miss item=%llu pod=%s http=%ld fail=%.24s st=%ld songs=%zu dp=%zu xtok=%s gs=%d amd=%d imd=%d raw_ck=%d keys=%.80s msg=\"%.48s\"\n",
+		    (unsigned long long)itemId, podTag, st6, diag.fail, diag.plist_status,
+		    diag.songs_count, diag.dp_len, xtokSrc, hasGs, hasAmd, hasImd, hasRawCk, diag.keys, diag.msg);
 	}
 	return false;
 }
