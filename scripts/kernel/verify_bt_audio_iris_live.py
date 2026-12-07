@@ -2844,6 +2844,7 @@ def run_offline_fixture(name: str) -> dict[str, Any]:
                 ("bundle_series_soak", run_offline_fixture("series-all")),
                 ("bundle_serial_com6", run_offline_fixture("serial-all")),
                 ("bundle_diff_matrix", run_offline_fixture("diff-all")),
+                ("bundle_trend_matrix", run_offline_fixture("trend-all")),
             )
             base_bdir: Path | None = None
             for bname, payload in clean_inputs:
@@ -3399,6 +3400,99 @@ def render_report_markdown(result: dict[str, Any]) -> str:
     return ("\n".join(lines) + "\n").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _natural_wave_sort_key(name: str) -> tuple[Any, ...]:
+    """Sort wave labels/filenames naturally (e.g. v58-wave6 < v58-wave7 < v58-wave10)."""
+    parts = re.split(r"(\d+)", str(name).lower())
+    return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts if p)
+
+
+def load_trend_dir_entries(dir_path: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Read-only natural-order discovery of verdict JSONs in a directory (flat *.json or <wave>/verdict.json)."""
+    if not dir_path.is_dir():
+        raise ValueError(f"trend_dir_not_found:{dir_path}")
+    allowed = {SINGLE_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    candidates: list[tuple[str, Path]] = []
+    for child in sorted(dir_path.iterdir(), key=lambda p: _natural_wave_sort_key(p.name)):
+        if child.is_file() and child.suffix.lower() == ".json":
+            if child.name.lower() == "bundle_manifest.json":
+                continue
+            candidates.append((child.stem, child))
+        elif child.is_dir():
+            vp = child / "verdict.json"
+            if vp.is_file():
+                candidates.append((child.name, vp))
+
+    entries: list[tuple[str, dict[str, Any]]] = []
+    for label, fp in candidates:
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(obj, dict) and str(obj.get("schema") or "") in allowed:
+            entries.append((label, obj))
+    if len(entries) < 2:
+        raise ValueError(f"trend_dir_insufficient_waves:found={len(entries)} (need>=2)")
+    return entries
+
+
+def _csv_escape(val: Any) -> str:
+    s = "" if val is None else str(val)
+    if any(ch in s for ch in (",", '"', "\n", "\r")):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+def render_trend_csv(result: dict[str, Any]) -> str:
+    """Render pure-LF RFC-4180 CSV ledger for multi-wave trend (or single-row summary fallback)."""
+    cols = (
+        "wave",
+        "schema",
+        "verdict",
+        "ok",
+        "readonly",
+        "zero_pii_ok",
+        "lun5_touched",
+        "shared_rails_touched",
+        "iris_dma_leak",
+        "bt_rx_tot",
+        "bt_hwe",
+        "aec_erle_db",
+        "iris_enc_avg_us",
+        "checks_passed",
+        "checks_failed",
+    )
+    rows = [",".join(cols)]
+    pts = result.get("points") if isinstance(result.get("points"), list) else None
+    if pts:
+        for p in pts:
+            rows.append(",".join(_csv_escape(p.get(c)) for c in cols))
+    else:
+        tel = result.get("telemetry") if isinstance(result.get("telemetry"), dict) else {}
+        bt = tel.get("bt") if isinstance(tel.get("bt"), dict) else {}
+        adv = tel.get("audio_adv") if isinstance(tel.get("audio_adv"), dict) else {}
+        iris = tel.get("iris") if isinstance(tel.get("iris"), dict) else {}
+        erle_x10 = adv.get("aec_erle_x10")
+        row = {
+            "wave": str(result.get("mode") or "single"),
+            "schema": str(result.get("schema") or ""),
+            "verdict": str(result.get("verdict") or "FAIL"),
+            "ok": str(result.get("verdict") or "").upper() in ("PASS", "WARN"),
+            "readonly": bool(result.get("readonly", True)),
+            "zero_pii_ok": bool(result.get("zero_pii_ok", True)),
+            "lun5_touched": bool(result.get("lun5_touched", False)),
+            "shared_rails_touched": int(result.get("shared_rails_touched") or 0),
+            "iris_dma_leak": int(result.get("iris_dma_leak") or 0),
+            "bt_rx_tot": bt.get("rx_tot"),
+            "bt_hwe": bt.get("s3_hwe"),
+            "aec_erle_db": round(int(erle_x10) / 10.0, 1) if isinstance(erle_x10, int) and erle_x10 > 0 else None,
+            "iris_enc_avg_us": iris.get("enc_avg_us"),
+            "checks_passed": int(result.get("checks_passed") or 0),
+            "checks_failed": int(result.get("checks_failed") or 0),
+        }
+        rows.append(",".join(_csv_escape(row.get(c)) for c in cols))
+    return ("\n".join(rows) + "\n").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _write_pure_lf(path_str: str, content: str) -> None:
     p = Path(path_str)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -3423,6 +3517,8 @@ def export_signed_bundle(result: dict[str, Any], bundle_dir: Path) -> dict[str, 
         ("report.html", html_txt.encode("utf-8")),
         ("report.md", md_txt.encode("utf-8")),
     ]
+    if str(result.get("schema") or "") == TREND_SCHEMA:
+        core_files.append(("trend.csv", render_trend_csv(result).encode("utf-8")))
     artifacts: list[dict[str, Any]] = []
     for fname, raw in core_files:
         (bundle_dir / fname).write_bytes(raw)
@@ -3532,7 +3628,7 @@ def verify_signed_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[s
     cr_files: list[str] = []
     if bundle_dir.is_dir():
         for fp in sorted(bundle_dir.rglob("*")):
-            if fp.is_file() and fp.suffix.lower() in {".json", ".html", ".md", ".txt"}:
+            if fp.is_file() and fp.suffix.lower() in {".json", ".html", ".md", ".txt", ".csv"}:
                 if b"\r" in fp.read_bytes():
                     cr_files.append(fp.relative_to(bundle_dir).as_posix())
     rec("pure_lf_all_text_artifacts", bundle_dir.is_dir() and not cr_files, f"cr_files={cr_files[:4]}")
@@ -3561,7 +3657,7 @@ def verify_signed_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[s
     verdict_json_ok = False
     if bundle_dir.is_dir():
         for fp in sorted(bundle_dir.rglob("*")):
-            if fp.is_file() and fp.suffix.lower() in {".json", ".html", ".md", ".txt"}:
+            if fp.is_file() and fp.suffix.lower() in {".json", ".html", ".md", ".txt", ".csv"}:
                 txt = fp.read_text(encoding="utf-8", errors="replace")
                 for label, pat in PII_OR_FORBIDDEN_PATTERNS:
                     if pat.search(txt):
@@ -3584,12 +3680,13 @@ def verify_signed_bundle(bundle_dir: Path, require_pass: bool = False) -> dict[s
     )
     rec("zero_pii_and_safety_invariants", safety_ok, f"pii_hits={pii_hits[:3]} safety_ok={safety_ok}")
 
-    # 7. Verdict JSON schema & optional require-pass gate
+    # 7. Verdict JSON schema & optional require-pass gate (+ signed trend.csv for TREND_SCHEMA)
     v_schema = str(verdict_obj.get("schema") or "")
     v_verdict = str(verdict_obj.get("verdict") or "")
     allowed_v = (SINGLE_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA, TREND_SCHEMA)
-    contract_ok = verdict_json_ok and (v_schema in allowed_v) and (not require_pass or v_verdict in ("PASS", "WARN"))
-    rec("verdict_json_contract_valid", contract_ok, f"schema={v_schema!r} verdict={v_verdict!r} require_pass={require_pass}")
+    csv_ok = (v_schema != TREND_SCHEMA) or ("trend.csv" in listed and (bundle_dir / "trend.csv").is_file())
+    contract_ok = verdict_json_ok and (v_schema in allowed_v) and csv_ok and (not require_pass or v_verdict in ("PASS", "WARN"))
+    rec("verdict_json_contract_valid", contract_ok, f"schema={v_schema!r} verdict={v_verdict!r} csv_ok={csv_ok} require_pass={require_pass}")
 
     c_pass = sum(1 for c in checks if c["pass"])
     c_fail = len(checks) - c_pass
@@ -3687,6 +3784,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--serial-stdin", action="store_true", help="Read-only COM6 serial log audit from stdin.")
     src.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CUR_JSON"), help="Cross-wave readonly regression diff between two verdict JSON files.")
     src.add_argument("--trend", nargs="+", metavar="[LABEL=]JSON", help="Multi-wave readonly evolution trend & regression gate across verdict JSON files.")
+    src.add_argument("--trend-dir", metavar="DIR", help="Read-only natural wave-order directory trend aggregator (>=2 verdict JSONs).")
     src.add_argument("--com7", metavar="PORT", help="Strictly read-only live COM7 collection via whitelisted hot.py sysctl.")
     src.add_argument("--verify-bundle", metavar="DIR", help="Read-only 7-point tamper-evident SHA256SUMS archive audit.")
 
@@ -3702,6 +3800,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json-out", help="Write strict JSON verdict to file (pure LF).")
     ap.add_argument("--report-html", help="Write zero-CDN self-contained offline HTML5 report (pure LF, XSS-safe).")
     ap.add_argument("--report-md", help="Write GitHub-Flavored Markdown diagnostic report (pure LF).")
+    ap.add_argument("--report-csv", help="Write pure-LF RFC-4180 CSV trend/summary ledger.")
     ap.add_argument("--export-bundle", metavar="DIR", help="Export tamper-evident pure-LF signed archive bundle (verdict/HTML/MD/manifest/SHA256SUMS).")
     ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, require bundled verdict.json to be PASS/WARN.")
     return ap
@@ -3711,7 +3810,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
     is_compare = bool(args.compare)
-    is_trend = bool(args.trend)
+    is_trend = bool(args.trend or args.trend_dir)
     is_verify_bundle = bool(args.verify_bundle)
     try:
         if args.offline_fixture:
@@ -3750,6 +3849,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tp = Path(pstr)
                 t_entries.append((lbl, json.loads(tp.read_text(encoding="utf-8"))))
             result = analyze_trend(t_entries)
+        elif args.trend_dir:
+            result = analyze_trend(load_trend_dir_entries(Path(args.trend_dir)))
+            result["mode"] = f"trend-dir:{Path(args.trend_dir).name}"
         elif args.verify_bundle:
             result = verify_signed_bundle(Path(args.verify_bundle), require_pass=bool(args.require_pass))
         elif args.com7:
@@ -3800,6 +3902,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_pure_lf(args.report_html, render_report_html(err_payload))
         if args.report_md:
             _write_pure_lf(args.report_md, render_report_markdown(err_payload))
+        if args.report_csv:
+            _write_pure_lf(args.report_csv, render_trend_csv(err_payload))
         if args.export_bundle and not is_verify_bundle:
             export_signed_bundle(err_payload, Path(args.export_bundle))
         out_json = json.dumps(err_payload, indent=2, sort_keys=False) + "\n"
@@ -3817,6 +3921,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_pure_lf(args.report_html, render_report_html(result))
     if args.report_md:
         _write_pure_lf(args.report_md, render_report_markdown(result))
+    if args.report_csv:
+        _write_pure_lf(args.report_csv, render_trend_csv(result))
     sys.stdout.write(out_json)
     if result["verdict"] in ("PASS", "WARN"):
         return 0

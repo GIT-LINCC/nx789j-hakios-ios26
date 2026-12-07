@@ -1472,7 +1472,7 @@ UInt64 host_mach_absolute_time(void) { return __atomic_add_fetch(&g_clock, 1000,
 
 int host_access(const char *path, int mode) {
 	(void)mode;
-	if (strcmp(path, "/dev/redwood-usbaudio") == 0) return g_usbc_present ? 0 : -1;
+	if (strcmp(path, "/dev/redwood-usbaudio") == 0) return __atomic_load_n(&g_usbc_present, __ATOMIC_RELAXED) ? 0 : -1;
 	return -1;
 }
 
@@ -1578,13 +1578,22 @@ int host_ioctl(int fd, unsigned long req, ...) {
 		return 0;
 	}
 	if (req == REDWOOD_AUDIO_SET_VOICE_MODE) {
-		if (!g_ioctl_voice_supported && k == FD_AUDIO) { errno = ENOTTY; return -1; }
+		pthread_mutex_lock(&g_fd_mtx);
+		bool sup = g_ioctl_voice_supported;
+		if (!sup && k == FD_AUDIO) {
+			pthread_mutex_unlock(&g_fd_mtx);
+			errno = ENOTTY;
+			return -1;
+		}
 		g_kernel_voice_mode = *(const uint32_t *)arg;
 		g_kernel_voice_ioctl_calls++;
+		pthread_mutex_unlock(&g_fd_mtx);
 		return 0;
 	}
 	if (req == REDWOOD_AUDIO_SET_ROUTE) {
+		pthread_mutex_lock(&g_fd_mtx);
 		g_kernel_route = *(const uint32_t *)arg;
+		pthread_mutex_unlock(&g_fd_mtx);
 		return 0;
 	}
 	if (req == REDWOOD_AUDIO_SET_MIC_CONFIG) {
@@ -1601,7 +1610,9 @@ int host_ioctl(int fd, unsigned long req, ...) {
 			c->samples[i] = (i & 1u) ? -4444 : 3333;
 		}
 		c->frames_got = req_f;
+		pthread_mutex_lock(&g_fd_mtx);
 		c->route = g_kernel_route;
+		pthread_mutex_unlock(&g_fd_mtx);
 		c->active = 1u;
 		return 0;
 	}
@@ -1611,22 +1622,32 @@ int host_ioctl(int fd, unsigned long req, ...) {
 
 int host_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
 	if (strcmp(name, "hw.nx789j_bt_audio_link") == 0 && oldp != NULL && oldlenp != NULL) {
-		if (g_mock_bt_audio_link[0] == '\0') { errno = ENOENT; return -1; }
+		pthread_mutex_lock(&g_fd_mtx);
+		if (g_mock_bt_audio_link[0] == '\0') {
+			pthread_mutex_unlock(&g_fd_mtx);
+			errno = ENOENT;
+			return -1;
+		}
 		size_t need = strlen(g_mock_bt_audio_link) + 1u;
 		size_t copy = (*oldlenp < need) ? *oldlenp : need;
 		memcpy(oldp, g_mock_bt_audio_link, copy);
 		*oldlenp = copy;
+		pthread_mutex_unlock(&g_fd_mtx);
 		return 0;
 	}
 	if (strcmp(name, "hw.nx789j_voice_mode") == 0 && newp != NULL && newlen == sizeof(int)) {
 		int v = *(const int *)newp;
 		if (v < 0 || v > 2) { errno = EINVAL; return -1; }
+		pthread_mutex_lock(&g_fd_mtx);
 		g_kernel_voice_mode = (uint32_t)v;
 		g_kernel_voice_sysctl_calls++;
+		pthread_mutex_unlock(&g_fd_mtx);
 		return 0;
 	}
 	if (strcmp(name, "hw.nx789j_audio_route") == 0 && newp != NULL && newlen == sizeof(int)) {
+		pthread_mutex_lock(&g_fd_mtx);
 		g_kernel_route = (uint32_t)(*(const int *)newp);
+		pthread_mutex_unlock(&g_fd_mtx);
 		return 0;
 	}
 	errno = ENOENT;
@@ -1676,6 +1697,141 @@ static void *fd_reuse_adversary_thread(void *arg) {
 		sched_yield();
 		for (int i = 0; i < 4; i++) if (fds[i] >= 0) host_close(fds[i]);
 	}
+	return NULL;
+}
+
+/* Wave-12: 4-thread 30,000-op CoreAudio HAL ThreadSanitizer zero-race stress threads */
+static AudioServerPlugInDriverRef g_tsan_drv;
+static uint64_t g_tsan_ops[4];
+
+static void *tsan_t0_lifecycle(void *arg) {
+	(void)arg;
+	uint32_t rng = 0x705A1001u;
+	bool spk = false, rcv = false, cod = false;
+	for (uint32_t i = 0; i < 7500u; i++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+		uint32_t w = rng % 3u;
+		if (w == 0u) {
+			if (!spk) { assert((*g_tsan_drv)->StartIO(g_tsan_drv, OBJ_SPEAKER, 1) == 0); spk = true; }
+			else      { assert((*g_tsan_drv)->StopIO(g_tsan_drv, OBJ_SPEAKER, 1) == 0); spk = false; }
+		} else if (w == 1u) {
+			if (!rcv) { assert((*g_tsan_drv)->StartIO(g_tsan_drv, OBJ_RECEIVER, 1) == 0); rcv = true; }
+			else      { assert((*g_tsan_drv)->StopIO(g_tsan_drv, OBJ_RECEIVER, 1) == 0); rcv = false; }
+		} else {
+			if (!cod) { assert((*g_tsan_drv)->StartIO(g_tsan_drv, OBJ_CODEC, 1) == 0); cod = true; }
+			else      { assert((*g_tsan_drv)->StopIO(g_tsan_drv, OBJ_CODEC, 1) == 0); cod = false; }
+		}
+		if ((i & 31u) == 0u) sched_yield();
+	}
+	if (cod) assert((*g_tsan_drv)->StopIO(g_tsan_drv, OBJ_CODEC, 1) == 0);
+	if (rcv) assert((*g_tsan_drv)->StopIO(g_tsan_drv, OBJ_RECEIVER, 1) == 0);
+	if (spk) assert((*g_tsan_drv)->StopIO(g_tsan_drv, OBJ_SPEAKER, 1) == 0);
+	__atomic_store_n(&g_tsan_ops[0], 7500u, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *tsan_t1_rt_io(void *arg) {
+	(void)arg;
+	uint32_t rng = 0x705A2002u;
+	int16_t wr_buf[128 * 2];
+	int16_t rd_buf[128 * 4];
+	for (int k = 0; k < 128; k++) { wr_buf[2 * k] = 9000; wr_buf[2 * k + 1] = -9000; }
+	for (uint32_t i = 0; i < 7500u; i++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+		UInt32 nfr = 16u + (rng % 112u);
+		uint32_t op = (rng >> 8) % 4u;
+		if (op == 0u) {
+			assert((*g_tsan_drv)->DoIOOperation(g_tsan_drv, OBJ_SPEAKER, OBJ_SPEAKER_OUT, 1, 'rite', nfr, NULL, wr_buf, NULL) == 0);
+		} else if (op == 1u) {
+			assert((*g_tsan_drv)->DoIOOperation(g_tsan_drv, OBJ_RECEIVER, OBJ_RECEIVER_OUT, 1, 'rite', nfr, NULL, wr_buf, NULL) == 0);
+		} else if (op == 2u) {
+			memset(rd_buf, 0, sizeof(rd_buf));
+			assert((*g_tsan_drv)->DoIOOperation(g_tsan_drv, OBJ_CODEC, OBJ_CODEC_IN, 1, 'read', nfr, NULL, rd_buf, NULL) == 0);
+		} else {
+			Float64 zst = 0.0; UInt64 zht = 0, zsd = 0;
+			AudioObjectID dev = ((rng >> 12) & 1u) ? OBJ_RECEIVER : OBJ_SPEAKER;
+			__atomic_add_fetch(&g_clock, 3000000ULL, __ATOMIC_RELAXED);
+			assert((*g_tsan_drv)->GetZeroTimeStamp(g_tsan_drv, dev, 1, &zst, &zht, &zsd) == 0);
+		}
+		assert(redwood_audio_test_ramp_gain() <= 32768u);
+	}
+	__atomic_store_n(&g_tsan_ops[1], 7500u, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *tsan_t2_props(void *arg) {
+	(void)arg;
+	uint32_t rng = 0x705A3003u;
+	AudioObjectPropertyAddress vol_a = { 'lcsv', 'glob', 0 };
+	AudioObjectPropertyAddress db_a  = { 'lcdv', 'glob', 0 };
+	AudioObjectPropertyAddress csrc_a = { 'scci', 'glob', 0 };
+	AudioObjectPropertyAddress ssrc_a = { 'scci', 'glob', 0 };
+	AudioObjectPropertyAddress run_a  = { 'goin', 'glob', 0 };
+	AudioObjectPropertyAddress act_a  = { 'sact', 'glob', 0 };
+	AudioObjectPropertyAddress unk_a  = { 'unkn', 'glob', 0 };
+	static const UInt32 msrcs[3] = { 'imic', 'tmic', 'ster' };
+	static const UInt32 ssrcs[2] = { 'spkr', 'earp' };
+	for (uint32_t i = 0; i < 7500u; i++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+		uint32_t op = rng % 6u;
+		UInt32 sz = 0;
+		if (op == 0u) {
+			Float32 sc = (float)((rng >> 4) % 101u) / 100.0f;
+			AudioObjectID vo = ((rng >> 12) & 1u) ? OBJ_RECEIVER_VOL : OBJ_SPEAKER_VOL;
+			assert((*g_tsan_drv)->SetPropertyData(g_tsan_drv, vo, 0, &vol_a, 0, NULL, sizeof(sc), &sc) == 0);
+		} else if (op == 1u) {
+			Float32 out_v = 0.0f;
+			AudioObjectID vo = ((rng >> 4) & 1u) ? OBJ_RECEIVER_VOL : OBJ_SPEAKER_VOL;
+			AudioObjectPropertyAddress *pa = ((rng >> 5) & 1u) ? &db_a : &vol_a;
+			assert((*g_tsan_drv)->GetPropertyData(g_tsan_drv, vo, 0, pa, 0, NULL, sizeof(out_v), &sz, &out_v) == 0);
+		} else if (op == 2u) {
+			UInt32 ms = msrcs[(rng >> 4) % 3u];
+			assert((*g_tsan_drv)->SetPropertyData(g_tsan_drv, OBJ_CODEC_SRC, 0, &csrc_a, 0, NULL, sizeof(ms), &ms) == 0);
+		} else if (op == 3u) {
+			UInt32 ss = ssrcs[(rng >> 4) & 1u];
+			assert((*g_tsan_drv)->SetPropertyData(g_tsan_drv, OBJ_SPEAKER_SRC, 0, &ssrc_a, 0, NULL, sizeof(ss), &ss) == 0);
+		} else if (op == 4u) {
+			UInt32 running = 0, active = 1;
+			assert((*g_tsan_drv)->GetPropertyData(g_tsan_drv, OBJ_SPEAKER, 0, &run_a, 0, NULL, sizeof(running), &sz, &running) == 0);
+			assert((*g_tsan_drv)->SetPropertyData(g_tsan_drv, OBJ_SPEAKER_OUT, 0, &act_a, 0, NULL, sizeof(active), &active) == 0);
+			assert((*g_tsan_drv)->GetPropertyData(g_tsan_drv, OBJ_SPEAKER_OUT, 0, &act_a, 0, NULL, sizeof(active), &sz, &active) == 0);
+		} else {
+			assert(!(*g_tsan_drv)->HasProperty(g_tsan_drv, OBJ_SPEAKER, 0, &unk_a));
+		}
+	}
+	__atomic_store_n(&g_tsan_ops[2], 7500u, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+static void *tsan_t3_bt_pll(void *arg) {
+	(void)arg;
+	uint32_t rng = 0x705A4004u;
+	double ippm = 0.0;
+	for (uint32_t i = 0; i < 7500u; i++) {
+		rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+		uint32_t bk = rng % 4u;
+		pthread_mutex_lock(&g_fd_mtx);
+		if (bk == 0u) {
+			snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+			    "srv=1 acl=1 sco=0 iso=0 a2dp=1 a2dp_codec=2 hfp_codec=0 hint=2 acl_tx=%u sco_tx=0 a2dp_tx=%u", i, i);
+		} else if (bk == 1u) {
+			snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+			    "srv=1 acl=1 sco=1 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=2 hint=3 acl_tx=%u sco_tx=%u a2dp_tx=0", i, i);
+		} else if (bk == 2u) {
+			snprintf(g_mock_bt_audio_link, sizeof(g_mock_bt_audio_link),
+			    "srv=0 acl=0 sco=0 iso=0 a2dp=0 a2dp_codec=0 hfp_codec=0 hint=0 acl_tx=0 sco_tx=0 a2dp_tx=0");
+		} else {
+			g_mock_bt_audio_link[0] = '\0';
+		}
+		pthread_mutex_unlock(&g_fd_mtx);
+		__atomic_store_n(&g_usbc_present, ((rng >> 5) & 7u) == 0u, __ATOMIC_RELAXED);
+		redwood_audio_test_poll_bt();
+		redwood_audio_test_set_kernel_aec((rng >> 8) & 1u);
+		assert(redwood_audio_test_get_route() <= 4u);
+		double ppm = redwood_audio_test_pll_step(&ippm, (int64_t)((rng >> 10) % 32768u), 1920);
+		assert(isfinite(ppm) && ppm >= -100.0 && ppm <= 100.0);
+	}
+	__atomic_store_n(&g_tsan_ops[3], 7500u, __ATOMIC_RELEASE);
 	return NULL;
 }
 
@@ -2235,8 +2391,319 @@ main(void)
 		    io_rd, io_wr, bt_polls, pll_steps, hfp_aec_zero);
 	}
 
+	/* 10. Wave-12: 4-Thread 30,000-op Concurrent CoreAudio HAL Race-Freedom Stress (runs under ASan+UBSan & TSan) */
+	{
+		g_tsan_drv = drv;
+		memset(g_tsan_ops, 0, sizeof(g_tsan_ops));
+		pthread_mutex_lock(&g_fd_mtx);
+		g_ioctl_voice_supported = true;
+		g_capture_audio_writes = false;
+		g_mock_bt_audio_link[0] = '\0';
+		pthread_mutex_unlock(&g_fd_mtx);
+		__atomic_store_n(&g_usbc_present, false, __ATOMIC_RELAXED);
+		__atomic_store_n(&g_fd_bad_reads, 0u, __ATOMIC_RELEASE);
+
+		pthread_t th[4];
+		assert(pthread_create(&th[0], NULL, tsan_t0_lifecycle, NULL) == 0);
+		assert(pthread_create(&th[1], NULL, tsan_t1_rt_io, NULL) == 0);
+		assert(pthread_create(&th[2], NULL, tsan_t2_props, NULL) == 0);
+		assert(pthread_create(&th[3], NULL, tsan_t3_bt_pll, NULL) == 0);
+		for (int k = 0; k < 4; k++) assert(pthread_join(th[k], NULL) == 0);
+
+		uint64_t tot_ops = 0;
+		for (int k = 0; k < 4; k++) tot_ops += __atomic_load_n(&g_tsan_ops[k], __ATOMIC_ACQUIRE);
+		assert(tot_ops == 30000ULL && __atomic_load_n(&g_fd_bad_reads, __ATOMIC_ACQUIRE) == 0u);
+		__atomic_store_n(&g_usbc_present, false, __ATOMIC_RELAXED);
+		pthread_mutex_lock(&g_fd_mtx);
+		g_mock_bt_audio_link[0] = '\0';
+		pthread_mutex_unlock(&g_fd_mtx);
+		redwood_audio_test_set_kernel_aec(0u);
+		redwood_audio_test_poll_bt();
+		printf("  [PASS] Wave-12 4-Thread 30,000-op Concurrent CoreAudio HAL stress (ops=%llu, bad_reads=0, 0 races)\n",
+		    (unsigned long long)tot_ops);
+	}
 	redwood_audio_test_reset();
 	printf("ALL_AUDIO_PLUGIN_ADV_TESTS_PASS\n");
+	return 0;
+}
+"""
+
+TSAN_BTSK_SHIM_H = r"""
+#ifndef BTSK_HOST_SHIM_H
+#define BTSK_HOST_SHIM_H
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+
+typedef int errno_t;
+typedef int boolean_t;
+typedef uint8_t uuid_t[16];
+typedef char uuid_string_t[37];
+typedef void *proc_t;
+typedef void *nexus_controller_t;
+typedef void *nexus_attr_t;
+typedef void *kern_nexus_domain_provider_t;
+typedef void *kern_nexus_provider_t;
+typedef void *kern_nexus_t;
+typedef void *kern_channel_t;
+typedef void *kern_pbufpool_t;
+typedef void *kern_channel_ring_t;
+typedef void *kern_channel_slot_t;
+typedef void *channel_slot_t;
+typedef uint64_t kern_packet_t;
+typedef void *kern_buflet_t;
+typedef uint32_t nexus_port_t;
+struct kern_slot_prop { uint32_t dummy; };
+
+#define KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION 1
+#define KERN_NEXUS_CURRENT_VERSION 1
+#define NEXUS_TYPE_KERNEL_PIPE 1
+#define NXPIF_VIRTUAL_DEVICE 1
+#define NEXUS_ATTR_ANONYMOUS 1
+#define NEXUS_ATTR_SLOT_BUF_SIZE 2
+
+struct kern_nexus_domain_provider_init {
+	uint32_t nxdpi_version, nxdpi_flags;
+	errno_t (*nxdpi_init)(kern_nexus_domain_provider_t);
+	void (*nxdpi_fini)(kern_nexus_domain_provider_t);
+};
+struct kern_nexus_provider_init {
+	uint32_t nxpi_version, nxpi_flags;
+	errno_t (*nxpi_pre_connect)(kern_nexus_provider_t, proc_t, kern_nexus_t, nexus_port_t, kern_channel_t, void **);
+	errno_t (*nxpi_connected)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t);
+	void (*nxpi_pre_disconnect)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t);
+	void (*nxpi_disconnected)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t);
+	errno_t (*nxpi_ring_init)(kern_nexus_provider_t, kern_nexus_t, kern_channel_t, kern_channel_ring_t, boolean_t, void **);
+	void (*nxpi_ring_fini)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t);
+	errno_t (*nxpi_slot_init)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, channel_slot_t, uint32_t, struct kern_slot_prop **, void **);
+	void (*nxpi_slot_fini)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, channel_slot_t, uint32_t);
+	errno_t (*nxpi_sync_tx)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, uint32_t);
+	errno_t (*nxpi_sync_rx)(kern_nexus_provider_t, kern_nexus_t, kern_channel_ring_t, uint32_t);
+	void *nxpi_tx_doorbell;
+};
+struct kern_nexus_init {
+	uint32_t nxi_version, nxi_flags;
+	kern_pbufpool_t nxi_tx_pbufpool, nxi_rx_pbufpool;
+};
+
+static inline int uuid_is_null(const uuid_t u) {
+	for (int i = 0; i < 16; i++) if (u[i]) return 0;
+	return 1;
+}
+static inline void uuid_unparse_upper(const uuid_t u, uuid_string_t out) {
+	(void)u; strcpy(out, "00000000-0000-0000-0000-000000000001");
+}
+
+extern errno_t kern_nexus_get_pbufpool(kern_nexus_t, kern_pbufpool_t *, kern_pbufpool_t *);
+extern kern_channel_slot_t kern_channel_get_next_slot(kern_channel_ring_t, kern_channel_slot_t, void *);
+extern kern_packet_t kern_channel_slot_get_packet(kern_channel_ring_t, kern_channel_slot_t);
+extern kern_buflet_t kern_packet_get_next_buflet(kern_packet_t, kern_buflet_t);
+extern uint8_t *kern_buflet_get_data_address(kern_buflet_t);
+extern uint32_t kern_buflet_get_data_length(kern_buflet_t);
+extern uint32_t kern_buflet_get_data_offset(kern_buflet_t);
+extern errno_t kern_buflet_set_data_offset(kern_buflet_t, uint16_t);
+extern errno_t kern_buflet_set_data_length(kern_buflet_t, uint16_t);
+extern errno_t kern_packet_finalize(kern_packet_t);
+extern errno_t kern_channel_slot_attach_packet(kern_channel_ring_t, kern_channel_slot_t, kern_packet_t);
+extern void kern_channel_advance_slot(kern_channel_ring_t, kern_channel_slot_t);
+extern errno_t kern_channel_reclaim(kern_channel_ring_t);
+extern errno_t kern_pbufpool_alloc_nosleep(kern_pbufpool_t, uint32_t, kern_packet_t *);
+extern void kern_pbufpool_free(kern_pbufpool_t, kern_packet_t);
+extern void kern_channel_notify(kern_channel_ring_t, uint32_t);
+extern errno_t kern_nexus_register_domain_provider(uint32_t, const uint8_t *, struct kern_nexus_domain_provider_init *, size_t, uuid_t *);
+extern errno_t kern_nexus_controller_create(nexus_controller_t *);
+extern errno_t kern_nexus_attr_create(nexus_attr_t *);
+extern errno_t kern_nexus_attr_set(nexus_attr_t, uint32_t, uint64_t);
+extern errno_t kern_nexus_controller_register_provider(nexus_controller_t, const uuid_t, const uint8_t *, struct kern_nexus_provider_init *, size_t, nexus_attr_t, uuid_t *);
+extern errno_t kern_nexus_controller_read_provider_attr(nexus_controller_t, const uuid_t, nexus_attr_t);
+extern errno_t kern_nexus_attr_get(nexus_attr_t, uint32_t, uint64_t *);
+extern errno_t kern_nexus_controller_alloc_provider_instance(nexus_controller_t, const uuid_t, void *, void *, uuid_t *, struct kern_nexus_init *);
+extern void kern_nexus_attr_destroy(nexus_attr_t);
+#endif
+"""
+
+TSAN_BTSK_HARNESS_C = r"""
+#include "btsk_host_shim.h"
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+
+extern void hakios_btsk_start(void);
+extern bool hakios_btsk_uuid(uint8_t uuid[16]);
+extern void hakios_btsk_kick(void);
+extern uint32_t hakios_btsk_rx_slot_cap(uint64_t bufsz);
+
+struct mock_pkt { uint8_t data[2064]; uint16_t off, len; bool in_use; };
+static struct kern_nexus_provider_init g_prov;
+static int g_pool_obj = 1, g_tx_ring_obj = 2, g_rx_ring_obj = 3;
+static pthread_mutex_t g_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+static struct mock_pkt g_rx_pool[8];
+static struct mock_pkt g_tx_pkts[4];
+static uint32_t g_pool_live = 0u;
+static uint64_t g_tx_bytes = 0u, g_rx_bytes = 0u, g_kicks = 0u, g_lifecycle = 0u;
+static uint32_t g_rx_gen = 1u;
+
+void hakios_bt_put(const uint8_t *p, uint32_t n) { (void)p; (void)n; }
+uint32_t hakios_bt_take(uint8_t *p, uint32_t most) { (void)p; (void)most; return 0u; }
+bool redwood_bt_sk_active(void) { return true; }
+void redwood_bt_sk_put(const uint8_t *p, uint32_t n) {
+	assert(p != NULL && n > 0u && n <= 2060u);
+	__atomic_fetch_add(&g_tx_bytes, n, __ATOMIC_RELAXED);
+}
+uint32_t redwood_bt_sk_take(uint8_t *p, uint32_t most) {
+	assert(most > 0u && most <= 2060u);
+	uint32_t seq = __atomic_fetch_add(&g_rx_gen, 1u, __ATOMIC_RELAXED);
+	if ((seq & 3u) == 0u) return 0u;
+	uint32_t len = 16u + (seq % 2045u);
+	if (len > most) len = most;
+	memset(p, (int)(seq & 0xffu), len);
+	__atomic_fetch_add(&g_rx_bytes, len, __ATOMIC_RELAXED);
+	return len;
+}
+
+errno_t kern_nexus_get_pbufpool(kern_nexus_t nx, kern_pbufpool_t *tx, kern_pbufpool_t *rx) {
+	(void)nx; *tx = &g_pool_obj; *rx = &g_pool_obj; return 0;
+}
+kern_channel_slot_t kern_channel_get_next_slot(kern_channel_ring_t r, kern_channel_slot_t prev, void *prop) {
+	(void)r; (void)prop;
+	uintptr_t idx = (uintptr_t)prev;
+	return (idx < 2u) ? (kern_channel_slot_t)(idx + 1u) : NULL;
+}
+kern_packet_t kern_channel_slot_get_packet(kern_channel_ring_t r, kern_channel_slot_t s) {
+	uintptr_t idx = (uintptr_t)s;
+	if (r == &g_tx_ring_obj && idx >= 1u && idx <= 4u) return (kern_packet_t)(uintptr_t)&g_tx_pkts[idx - 1u];
+	return 0;
+}
+kern_buflet_t kern_packet_get_next_buflet(kern_packet_t ph, kern_buflet_t prev) {
+	(void)prev; return (kern_buflet_t)(uintptr_t)ph;
+}
+uint8_t *kern_buflet_get_data_address(kern_buflet_t b) { return ((struct mock_pkt *)b)->data; }
+uint32_t kern_buflet_get_data_length(kern_buflet_t b) { return ((struct mock_pkt *)b)->len; }
+uint32_t kern_buflet_get_data_offset(kern_buflet_t b) { return ((struct mock_pkt *)b)->off; }
+errno_t kern_buflet_set_data_offset(kern_buflet_t b, uint16_t off) { ((struct mock_pkt *)b)->off = off; return 0; }
+errno_t kern_buflet_set_data_length(kern_buflet_t b, uint16_t len) { assert(len <= 2060u); ((struct mock_pkt *)b)->len = len; return 0; }
+errno_t kern_packet_finalize(kern_packet_t ph) { (void)ph; return 0; }
+errno_t kern_channel_slot_attach_packet(kern_channel_ring_t r, kern_channel_slot_t s, kern_packet_t ph) {
+	(void)r; (void)s;
+	/* Immediately return attached RX packet to pool (models consumer drain) */
+	kern_pbufpool_free(&g_pool_obj, ph);
+	return 0;
+}
+void kern_channel_advance_slot(kern_channel_ring_t r, kern_channel_slot_t s) { (void)r; (void)s; }
+errno_t kern_channel_reclaim(kern_channel_ring_t r) { (void)r; return 0; }
+errno_t kern_pbufpool_alloc_nosleep(kern_pbufpool_t pp, uint32_t cnt, kern_packet_t *out) {
+	(void)pp; (void)cnt;
+	pthread_mutex_lock(&g_pool_mtx);
+	for (int i = 0; i < 8; i++) {
+		if (!g_rx_pool[i].in_use) {
+			g_rx_pool[i].in_use = true;
+			g_pool_live++;
+			*out = (kern_packet_t)(uintptr_t)&g_rx_pool[i];
+			pthread_mutex_unlock(&g_pool_mtx);
+			return 0;
+		}
+	}
+	pthread_mutex_unlock(&g_pool_mtx);
+	return 12;
+}
+void kern_pbufpool_free(kern_pbufpool_t pp, kern_packet_t ph) {
+	(void)pp;
+	struct mock_pkt *p = (struct mock_pkt *)(uintptr_t)ph;
+	pthread_mutex_lock(&g_pool_mtx);
+	assert(p->in_use && g_pool_live > 0u);
+	p->in_use = false;
+	g_pool_live--;
+	pthread_mutex_unlock(&g_pool_mtx);
+}
+void kern_channel_notify(kern_channel_ring_t r, uint32_t fl) {
+	(void)fl;
+	assert(r == &g_rx_ring_obj);
+	__atomic_fetch_add(&g_kicks, 1u, __ATOMIC_RELAXED);
+}
+errno_t kern_nexus_register_domain_provider(uint32_t t, const uint8_t *n, struct kern_nexus_domain_provider_init *i, size_t s, uuid_t *u) {
+	(void)t; (void)n; (void)i; (void)s; memset(*u, 0x11, 16); return 0;
+}
+errno_t kern_nexus_controller_create(nexus_controller_t *c) { *c = &g_pool_obj; return 0; }
+errno_t kern_nexus_attr_create(nexus_attr_t *a) { *a = &g_pool_obj; return 0; }
+errno_t kern_nexus_attr_set(nexus_attr_t a, uint32_t k, uint64_t v) { (void)a; (void)k; (void)v; return 0; }
+errno_t kern_nexus_controller_register_provider(nexus_controller_t c, const uuid_t d, const uint8_t *n, struct kern_nexus_provider_init *pi, size_t s, nexus_attr_t a, uuid_t *u) {
+	(void)c; (void)d; (void)n; (void)s; (void)a; g_prov = *pi; memset(*u, 0x22, 16); return 0;
+}
+errno_t kern_nexus_controller_read_provider_attr(nexus_controller_t c, const uuid_t u, nexus_attr_t a) { (void)c; (void)u; (void)a; return 0; }
+errno_t kern_nexus_attr_get(nexus_attr_t a, uint32_t k, uint64_t *v) { (void)a; (void)k; *v = 4096u; return 0; }
+errno_t kern_nexus_controller_alloc_provider_instance(nexus_controller_t c, const uuid_t u, void *x, void *y, uuid_t *o, struct kern_nexus_init *ni) {
+	(void)c; (void)u; (void)x; (void)y; (void)ni; memset(*o, 0x33, 16); return 0;
+}
+void kern_nexus_attr_destroy(nexus_attr_t a) { (void)a; }
+
+static void *btsk_t0_lifecycle(void *arg) {
+	(void)arg;
+	void *ctx = NULL, *rctx = NULL;
+	for (uint32_t i = 0; i < 5000u; i++) {
+		assert(g_prov.nxpi_pre_connect(NULL, NULL, &g_pool_obj, 0, NULL, &ctx) == 0);
+		assert(g_prov.nxpi_ring_init(NULL, &g_pool_obj, NULL, &g_tx_ring_obj, 1, &rctx) == 0);
+		assert(g_prov.nxpi_ring_init(NULL, &g_pool_obj, NULL, &g_rx_ring_obj, 0, &rctx) == 0);
+		assert(g_prov.nxpi_connected(NULL, &g_pool_obj, NULL) == 0);
+		if ((i & 7u) == 0u) sched_yield();
+		g_prov.nxpi_pre_disconnect(NULL, &g_pool_obj, NULL);
+		g_prov.nxpi_disconnected(NULL, &g_pool_obj, NULL);
+		g_prov.nxpi_ring_fini(NULL, &g_pool_obj, &g_rx_ring_obj);
+		g_prov.nxpi_ring_fini(NULL, &g_pool_obj, &g_tx_ring_obj);
+		__atomic_fetch_add(&g_lifecycle, 1u, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+static void *btsk_t1_tx(void *arg) {
+	(void)arg;
+	for (uint32_t i = 0; i < 5000u; i++) {
+		assert(g_prov.nxpi_sync_tx(NULL, &g_pool_obj, &g_tx_ring_obj, 0) == 0);
+	}
+	return NULL;
+}
+static void *btsk_t2_rx(void *arg) {
+	(void)arg;
+	for (uint32_t i = 0; i < 5000u; i++) {
+		assert(g_prov.nxpi_sync_rx(NULL, &g_pool_obj, &g_rx_ring_obj, 0) == 0);
+	}
+	return NULL;
+}
+static void *btsk_t3_irq_kick(void *arg) {
+	(void)arg;
+	uint8_t u[16];
+	for (uint32_t i = 0; i < 5000u; i++) {
+		hakios_btsk_kick();
+		assert(hakios_btsk_uuid(u));
+		assert(hakios_btsk_rx_slot_cap(4096u) == 2060u);
+		if ((i & 15u) == 0u) sched_yield();
+	}
+	return NULL;
+}
+
+int main(void) {
+	for (int i = 0; i < 4; i++) {
+		g_tx_pkts[i].off = 0;
+		g_tx_pkts[i].len = (uint16_t)(64u + i * 512u);
+		memset(g_tx_pkts[i].data, 0xA5, g_tx_pkts[i].len);
+	}
+	hakios_btsk_start();
+	pthread_t th[4];
+	assert(pthread_create(&th[0], NULL, btsk_t0_lifecycle, NULL) == 0);
+	assert(pthread_create(&th[1], NULL, btsk_t1_tx, NULL) == 0);
+	assert(pthread_create(&th[2], NULL, btsk_t2_rx, NULL) == 0);
+	assert(pthread_create(&th[3], NULL, btsk_t3_irq_kick, NULL) == 0);
+	for (int i = 0; i < 4; i++) assert(pthread_join(th[i], NULL) == 0);
+	assert(g_pool_live == 0u && g_lifecycle == 5000ULL && g_tx_bytes > 0ULL && g_rx_bytes > 0ULL);
+	printf("  [PASS] Wave-12 4-Thread 20,000-op Skywalk hakios_dada_btsk.c TSan stress "
+	    "(lifecycle=%llu, tx_B=%llu, rx_B=%llu, kicks=%llu, pool_live=0, 0 races)\n",
+	    (unsigned long long)g_lifecycle, (unsigned long long)g_tx_bytes,
+	    (unsigned long long)g_rx_bytes, (unsigned long long)g_kicks);
+	printf("ALL_BTSK_TSAN_TESTS_PASS\n");
 	return 0;
 }
 """
@@ -2343,9 +2810,24 @@ def _find_clang() -> str:
     return cc
 
 
+def _find_host_compilers() -> list[str]:
+    compilers: list[str] = []
+    seen: set[str] = set()
+    for cand in ("/usr/bin/clang-18", "clang-18", "/usr/bin/gcc", "gcc", "clang"):
+        path = cand if cand.startswith("/") and os.path.isfile(cand) else shutil.which(cand)
+        if not path or "unixnu-linux" in path or "clang-bin" in path:
+            continue
+        rp = os.path.realpath(path)
+        if rp not in seen:
+            seen.add(rp)
+            compilers.append(path)
+    assert compilers, "no host C compiler found"
+    return compilers
+
+
 def run_speaker_asan_tests() -> None:
-    print("[3/7] Compiling & running redwood_speaker.c ASan + LSan + UBSan tests...")
-    cc = _find_clang()
+    print("[3/7] Compiling & running redwood_speaker.c strict ASan+LSan+UBSan tests (dual-compiler)...")
+    compilers = _find_host_compilers()
     real_acf: Path | None = None
     for cand in (
         XNU_BASE / "tmp_test/stage2_trial154_root/fw/aw882xx_acf.bin",
@@ -2360,28 +2842,31 @@ def run_speaker_asan_tests() -> None:
     with tempfile.TemporaryDirectory(prefix="p1_spk_") as td:
         td_p = Path(td)
         harness = td_p / "spk_test.c"
-        exe = td_p / "spk_test"
         harness.write_text(SPEAKER_HARNESS_C, encoding="utf-8")
-        cmd = [
-            cc, "-std=c11", "-O1", "-g",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer",
-            "-Wall", "-Wextra", "-Werror",
-            "-DHAKIOS_SPEAKER_HOST_TEST=1",
-            str(SPEAKER_C), str(harness), "-o", str(exe),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"speaker host build failed:\n{res.stdout}\n{res.stderr}")
-        env = dict(os.environ)
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        run_args = [str(exe)] + ([str(real_acf)] if real_acf is not None else [])
-        res = subprocess.run(run_args, capture_output=True, text=True, env=env)
-        if res.returncode != 0 or "ALL_SPEAKER_ADV_TESTS_PASS" not in res.stdout:
-            raise RuntimeError(f"speaker host tests failed:\n{res.stdout}\n{res.stderr}")
-        for line in res.stdout.strip().splitlines():
-            print(f"  {line}")
+        for idx, cc in enumerate(compilers):
+            exe = td_p / f"spk_test_{idx}"
+            extra_w = ["-Wno-sign-compare"] if "gcc" in Path(cc).name else []
+            cmd = [
+                cc, "-std=c11", "-O1", "-g",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", "-Werror", *extra_w,
+                "-DHAKIOS_SPEAKER_HOST_TEST=1",
+                str(SPEAKER_C), str(harness), "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(f"speaker host build ({cc}) failed:\n{res.stdout}\n{res.stderr}")
+            env = dict(os.environ)
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            run_args = [str(exe)] + ([str(real_acf)] if real_acf is not None else [])
+            res = subprocess.run(run_args, capture_output=True, text=True, env=env, timeout=90)
+            if res.returncode != 0 or "ALL_SPEAKER_ADV_TESTS_PASS" not in res.stdout:
+                raise RuntimeError(f"speaker host tests ({cc}) failed:\n{res.stdout}\n{res.stderr}")
+            print(f"  [PASS] Compiler {Path(cc).name} strict ASan+LSan+UBSan:")
+            for line in res.stdout.strip().splitlines():
+                print(f"    {line}")
 
 
 def run_daudio_asan_tests() -> None:
@@ -2401,13 +2886,13 @@ def run_daudio_asan_tests() -> None:
             f"-I{DAUDIO_C.parent}",
             str(DAUDIO_C), str(harness), "-lm", "-o", str(exe),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
             raise RuntimeError(f"daudio host build failed:\n{res.stdout}\n{res.stderr}")
         env = dict(os.environ)
         env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
         env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        res = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
+        res = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=90)
         if res.returncode != 0 or "ALL_DAUDIO_ADV_TESTS_PASS" not in res.stdout:
             raise RuntimeError(f"daudio host tests failed:\n{res.stdout}\n{res.stderr}")
         c2py_adv = ""
@@ -2573,43 +3058,123 @@ def run_daudio_asan_tests() -> None:
             capture_output=True, text=True, check=False,
         )
         assert p_tr_cli_bad.returncode == 2 and json.loads(p_tr_cli_bad.stdout)["verdict"] == "FAIL"
+
+        # Wave-12: --trend-dir natural order + --report-csv + embedded signed trend.csv + 5-family bundle-all (41/0)
+        assert (tr_bdir / "trend.csv").is_file() and b"\r" not in (tr_bdir / "trend.csv").read_bytes()
+        tdir = td_p / "w12_trend_dir"
+        tdir.mkdir()
+        (tdir / "v58-wave10.json").write_text(p_c2py.stdout, encoding="utf-8")
+        (tdir / "v58-wave6.json").write_text(p_c2py.stdout, encoding="utf-8")
+        (tdir / "v58-wave7.json").write_text(p_c2py.stdout, encoding="utf-8")
+        tr_csv = td_p / "w12_trend.csv"
+        p_tdir = subprocess.run(
+            [sys.executable, str(verifier), "--trend-dir", str(tdir), "--report-csv", str(tr_csv)],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tdir.returncode == 0
+        o_tdir = json.loads(p_tdir.stdout)
+        assert o_tdir["waves"] == ["v58-wave6", "v58-wave7", "v58-wave10"]
+        assert tr_csv.is_file() and b"\r" not in tr_csv.read_bytes()
+        assert len(tr_csv.read_text(encoding="utf-8").strip().splitlines()) == 4
+        p_tdir_bad = subprocess.run(
+            [sys.executable, str(verifier), "--trend-dir", str(td_p / "missing_dir")],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_tdir_bad.returncode == 2
+        p_ball = subprocess.run(
+            [sys.executable, str(verifier), "--offline-fixture", "bundle-all", "--json"],
+            capture_output=True, text=True, check=False,
+        )
+        assert p_ball.returncode == 0
+        o_ball = json.loads(p_ball.stdout)
+        assert o_ball["checks_passed"] == 41 and o_ball["checks_failed"] == 0
         print(
-            f"  [PASS] Wave-7/8/11 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
+            f"  [PASS] Wave-7/8/11/12 real C->Py Audio/AEC/DSP E2E (ERLE={v_obj['telemetry']['audio_adv']['aec_erle_x10']/10.0:.1f}dB) "
             f"+ verifier all({o_all['checks_passed']}/0) + series-all({o_ser['checks_passed']}/0) "
-            f"+ serial-all({o_sl['checks_passed']}/0) + trend-all({o_tr['checks_passed']}/0, 6/6 neg CAUGHT) "
-            f"+ compare/trend(rc=0/2) + bundle(7/7) + zero-CDN HTML/MD + XSS/PII OK"
+            f"+ serial-all({o_sl['checks_passed']}/0) + bundle-all({o_ball['checks_passed']}/0) "
+            f"+ trend-all({o_tr['checks_passed']}/0, 6/6 neg CAUGHT) + --trend-dir/--report-csv + signed trend.csv OK"
         )
 
 
 def run_plugin_asan_stress_tests() -> None:
-    print("[5/7] Compiling & running userland/audio_plugin.c ASan + LSan + UBSan + 2000-cycle stress...")
-    cc = _find_clang()
+    print("[5/7] Compiling & running userland/audio_plugin.c + hakios_dada_btsk.c dual-compiler ASan+UBSan & 50k TSan...")
+    compilers = _find_host_compilers()
     with tempfile.TemporaryDirectory(prefix="p1_plg_") as td:
         td_p = Path(td)
         (td_p / "audio_plugin_host_shim.h").write_text(PLUGIN_SHIM_H, encoding="utf-8")
         harness = td_p / "plg_test.c"
-        exe = td_p / "plg_test"
         harness.write_text(PLUGIN_HARNESS_C, encoding="utf-8")
-        cmd = [
-            cc, "-std=gnu11", "-O1", "-g", "-pthread",
-            "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-            "-fno-omit-frame-pointer",
+        for idx, cc in enumerate(compilers):
+            exe = td_p / f"plg_test_{idx}"
+            extra_w = ["-Wno-sign-compare"] if "gcc" in Path(cc).name else []
+            cmd = [
+                cc, "-std=gnu11", "-O1", "-g", "-pthread",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall", "-Wextra", "-Werror", "-Wno-multichar", *extra_w,
+                "-DHAKIOS_AUDIO_PLUGIN_HOST_TEST=1",
+                f"-I{td_p}",
+                str(PLUGIN_C), str(harness), "-lm", "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if res.returncode != 0:
+                raise RuntimeError(f"audio_plugin host build ({cc}) failed:\n{res.stdout}\n{res.stderr}")
+            env = dict(os.environ)
+            env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            res = subprocess.run([str(exe)], capture_output=True, text=True, env=env, timeout=90)
+            if res.returncode != 0 or "ALL_AUDIO_PLUGIN_ADV_TESTS_PASS" not in res.stdout:
+                raise RuntimeError(f"audio_plugin host tests ({cc}) failed:\n{res.stdout}\n{res.stderr}")
+            print(f"  [PASS] Compiler {Path(cc).name} strict ASan+LSan+UBSan:")
+            for line in res.stdout.strip().splitlines():
+                print(f"    {line}")
+
+        # Wave-12: ThreadSanitizer (-fsanitize=thread) 4-Thread 50,000-op zero-race proof (30k HAL + 20k Skywalk)
+        tsan_cc = _find_clang()
+        tsan_env = dict(os.environ)
+        tsan_env["TSAN_OPTIONS"] = "halt_on_error=1:second_deadlock_stack=1"
+        setarch_bin = shutil.which("setarch")
+        tsan_prefix = [setarch_bin, os.uname().machine, "-R"] if (setarch_bin and hasattr(os, "uname")) else []
+
+        hal_tsan = td_p / "plg_tsan"
+        cmd_hal_tsan = [
+            tsan_cc, "-std=gnu11", "-O1", "-g", "-pthread",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
             "-Wall", "-Wextra", "-Werror", "-Wno-multichar",
             "-DHAKIOS_AUDIO_PLUGIN_HOST_TEST=1",
             f"-I{td_p}",
-            str(PLUGIN_C), str(harness), "-lm", "-o", str(exe),
+            str(PLUGIN_C), str(harness), "-lm", "-o", str(hal_tsan),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd_hal_tsan, capture_output=True, text=True, timeout=60)
         if res.returncode != 0:
-            raise RuntimeError(f"audio_plugin host build failed:\n{res.stdout}\n{res.stderr}")
-        env = dict(os.environ)
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1:abort_on_error=1"
-        env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
-        res = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
-        if res.returncode != 0 or "ALL_AUDIO_PLUGIN_ADV_TESTS_PASS" not in res.stdout:
-            raise RuntimeError(f"audio_plugin host tests failed:\n{res.stdout}\n{res.stderr}")
+            raise RuntimeError(f"audio_plugin TSan build failed:\n{res.stdout}\n{res.stderr}")
+        res = subprocess.run(tsan_prefix + [str(hal_tsan)], capture_output=True, text=True, env=tsan_env, timeout=120)
+        if res.returncode != 0 or "ALL_AUDIO_PLUGIN_ADV_TESTS_PASS" not in res.stdout or "WARNING: ThreadSanitizer" in res.stderr:
+            raise RuntimeError(f"audio_plugin TSan failed:\n{res.stdout}\n{res.stderr}")
+        print(f"  [PASS] ThreadSanitizer ({Path(tsan_cc).name} -fsanitize=thread) CoreAudio HAL 4-Thread 30k zero-race PASS")
+
+        (td_p / "btsk_host_shim.h").write_text(TSAN_BTSK_SHIM_H, encoding="utf-8")
+        btsk_src = td_p / "btsk_tsan.c"
+        btsk_src.write_text(TSAN_BTSK_HARNESS_C, encoding="utf-8")
+        btsk_tsan = td_p / "btsk_tsan"
+        cmd_btsk_tsan = [
+            tsan_cc, "-std=gnu11", "-O1", "-g", "-pthread",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
+            "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
+            "-DHAKIOS_BTSK_HOST_TEST=1",
+            f"-I{td_p}",
+            str(BTSK_C), str(btsk_src), "-o", str(btsk_tsan),
+        ]
+        res = subprocess.run(cmd_btsk_tsan, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(f"btsk TSan build failed:\n{res.stdout}\n{res.stderr}")
+        res = subprocess.run(tsan_prefix + [str(btsk_tsan)], capture_output=True, text=True, env=tsan_env, timeout=120)
+        if res.returncode != 0 or "ALL_BTSK_TSAN_TESTS_PASS" not in res.stdout or "WARNING: ThreadSanitizer" in res.stderr:
+            raise RuntimeError(f"btsk TSan failed:\n{res.stdout}\n{res.stderr}")
         for line in res.stdout.strip().splitlines():
-            print(f"  {line}")
+            if line.strip().startswith("[PASS]") or "Wave-12" in line:
+                print(f"  {line.strip()}")
+        print(f"  [PASS] ThreadSanitizer ({Path(tsan_cc).name} -fsanitize=thread) Skywalk hakios_dada_btsk.c 4-Thread 20k zero-race PASS")
 
 
 def run_xnu_arm64e_compile() -> None:

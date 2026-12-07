@@ -1075,6 +1075,7 @@ struct value {
 	} u;
 };
 
+/* Called with lock held. */
 static struct value
 property(AudioObjectID object, const AudioObjectPropertyAddress *address, UInt32 qualifier_size, const void *qualifier)
 {
@@ -1429,23 +1430,29 @@ static void
 unknown(AudioObjectID object, const AudioObjectPropertyAddress *address)
 {
 	UInt32 s = address->mSelector, c = address->mScope;
+	bool should_say = false;
 
+	pthread_mutex_lock(&lock);
 	for (unsigned i = 0; i < unknown_count; i++) {
 		if (unknown_told[i][0] == object && unknown_told[i][1] == s && unknown_told[i][2] == c) {
+			pthread_mutex_unlock(&lock);
 			return;
 		}
 	}
-	if (unknown_count >= UNKNOWN_TOLD) {
-		return;
+	if (unknown_count < UNKNOWN_TOLD) {
+		unknown_told[unknown_count][0] = object;
+		unknown_told[unknown_count][1] = s;
+		unknown_told[unknown_count][2] = c;
+		unknown_count++;
+		should_say = true;
 	}
-	unknown_told[unknown_count][0] = object;
-	unknown_told[unknown_count][1] = s;
-	unknown_told[unknown_count][2] = c;
-	unknown_count++;
-	say("redwood: audio: asked of object %u (%s) what it does not have: '%c%c%c%c' (%#x), scope '%c%c%c%c', element %u\n",
-	    (unsigned)object, device_of(object) ? CFStringGetCStringPtr(device_of(object)->uid, kCFStringEncodingUTF8) : "-",
-	    (int)(s >> 24 & 0xff), (int)(s >> 16 & 0xff), (int)(s >> 8 & 0xff), (int)(s & 0xff), (unsigned)s,
-	    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)address->mElement);
+	pthread_mutex_unlock(&lock);
+	if (should_say) {
+		say("redwood: audio: asked of object %u (%s) what it does not have: '%c%c%c%c' (%#x), scope '%c%c%c%c', element %u\n",
+		    (unsigned)object, device_of(object) ? CFStringGetCStringPtr(device_of(object)->uid, kCFStringEncodingUTF8) : "-",
+		    (int)(s >> 24 & 0xff), (int)(s >> 16 & 0xff), (int)(s >> 8 & 0xff), (int)(s & 0xff), (unsigned)s,
+		    (int)(c >> 24 & 0xff), (int)(c >> 16 & 0xff), (int)(c >> 8 & 0xff), (int)(c & 0xff), (unsigned)address->mElement);
+	}
 }
 
 static Boolean
@@ -1457,7 +1464,9 @@ has_property(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, _
 	if (address == NULL) {
 		return false;
 	}
+	pthread_mutex_lock(&lock);
 	v = property(object, address, 0, NULL);
+	pthread_mutex_unlock(&lock);
 	if (v.size == 0 && !v.empty) {
 		unknown(object, address);
 	}
@@ -1501,7 +1510,9 @@ get_property_data_size(AudioServerPlugInDriverRef driver, AudioObjectID object, 
 	if (address == NULL || size == NULL || !has_property(driver, object, client, address)) {
 		return object < OBJECT_PLUGIN || object > OBJECT_LAST ? kAudioHardwareBadObjectError : kAudioHardwareUnknownPropertyError;
 	}
+	pthread_mutex_lock(&lock);
 	*size = property(object, address, qualifier_size, qualifier).size;
+	pthread_mutex_unlock(&lock);
 	return 0;
 }
 
@@ -1985,13 +1996,15 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->seed++;
 		if (d->object == OBJECT_SPEAKER) {
 			if (__atomic_load_n(&receiver_io_active, __ATOMIC_ACQUIRE) == 0u) {
-				written = refused = 0;
+				__atomic_store_n(&written, 0, __ATOMIC_RELAXED);
+				__atomic_store_n(&refused, 0, __ATOMIC_RELAXED);
 				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
 			}
 			say("redwood: audio: playing\n");
 		} else if (d->object == OBJECT_RECEIVER) {
 			__atomic_store_n(&receiver_io_active, 1u, __ATOMIC_RELEASE);
-			written = refused = 0;
+			__atomic_store_n(&written, 0, __ATOMIC_RELAXED);
+			__atomic_store_n(&refused, 0, __ATOMIC_RELAXED);
 			__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
 			say("redwood: audio: receiver playing\n");
 		}
@@ -2026,16 +2039,20 @@ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unus
 			}
 			codec_close();
 		} else if (d->object == OBJECT_RECEIVER) {
+			UInt64 w_now = __atomic_load_n(&written, __ATOMIC_RELAXED);
+			UInt64 r_now = __atomic_load_n(&refused, __ATOMIC_RELAXED);
 			__atomic_store_n(&receiver_io_active, 0u, __ATOMIC_RELEASE);
 			if (devices[DEV_IDX_SPEAKER].running > 0) {
 				__atomic_store_n(&spk_ramp_reset_in, 1u, __ATOMIC_RELEASE);
 			}
 			say("redwood: audio: receiver stopped after %llu.%02llu s (%llu frames not taken by %s)\n",
-			    written / REDWOOD_AUDIO_RATE, written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE,
-			    refused, REDWOOD_AUDIO_DEVICE);
+			    w_now / REDWOOD_AUDIO_RATE, w_now % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE,
+			    r_now, REDWOOD_AUDIO_DEVICE);
 		} else if (d->object == OBJECT_SPEAKER) {
-			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / REDWOOD_AUDIO_RATE,
-			    written % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE, refused, REDWOOD_AUDIO_DEVICE);
+			UInt64 w_now = __atomic_load_n(&written, __ATOMIC_RELAXED);
+			UInt64 r_now = __atomic_load_n(&refused, __ATOMIC_RELAXED);
+			say("redwood: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", w_now / REDWOOD_AUDIO_RATE,
+			    w_now % REDWOOD_AUDIO_RATE * 100 / REDWOOD_AUDIO_RATE, r_now, REDWOOD_AUDIO_DEVICE);
 		}
 		mode_changed = sync_voice_mode_locked(true);
 	}
@@ -2184,9 +2201,9 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames, bool mono_mirror)
 	/* Steady-state stereo OPEN fast path: zero-copy direct write to /dev/redwood-audio */
 	if (!mono_mirror && spk_ramp_mode == PLUGIN_DEPOP_OPEN && want_open != 0u) {
 		if (sink < 0 || write(sink, src, (size_t)frames * REDWOOD_AUDIO_FRAME) < 0) {
-			refused += frames;
+			__atomic_fetch_add(&refused, frames, __ATOMIC_RELAXED);
 		}
-		written += frames;
+		__atomic_fetch_add(&written, frames, __ATOMIC_RELAXED);
 		return;
 	}
 
@@ -2253,9 +2270,9 @@ speaker_write_with_depop(const int16_t *src, UInt32 frames, bool mono_mirror)
 			}
 		}
 		if (sink < 0 || write(sink, chunk_pcm, (size_t)n * REDWOOD_AUDIO_FRAME) < 0) {
-			refused += n;
+			__atomic_fetch_add(&refused, n, __ATOMIC_RELAXED);
 		}
-		written += n;
+		__atomic_fetch_add(&written, n, __ATOMIC_RELAXED);
 		done += n;
 	}
 	__atomic_store_n(&spk_ramp_gain_q15, g, __ATOMIC_RELEASE);

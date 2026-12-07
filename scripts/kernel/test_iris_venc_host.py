@@ -1507,8 +1507,8 @@ def main() -> int:
             [sys.executable, str(verifier), "--offline-fixture", "bundle-all", "--json"],
             capture_output=True, text=True, check=True,
         )
-        assert '"nx789j.btaudio_iris.bundle_verify.v1"' in r_ball.stdout and '"checks_passed": 34' in r_ball.stdout
-        print("  [PASS] Wave-10 signed bundle (--export-bundle + 7/7 --verify-bundle + bundle-all 34/0 [6/6 tamper CAUGHT] + --com7-retries guard)")
+        assert '"nx789j.btaudio_iris.bundle_verify.v1"' in r_ball.stdout and '"checks_passed": 41' in r_ball.stdout
+        print("  [PASS] Wave-10/12 signed bundle (--export-bundle + 7/7 --verify-bundle + bundle-all 41/0 [5x7 + 6/6 tamper CAUGHT] + --com7-retries guard)")
 
     return 0
 
