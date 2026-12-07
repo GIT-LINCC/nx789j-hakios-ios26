@@ -674,21 +674,29 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 	bool isAcm = (args->scalarInput[2] != 0u);
 	uint64_t reqHandle = args->scalarInput[0];
 	uint64_t genOpt = args->scalarInput[1];
+	bool acmOldResolved = false;
 
 	if (isAcm) {
-		/* Stage 2 bridge: oldSecret scalar[3..4] carries 16B ACM externalized context */
-		uint8_t acmHandle[16];
-		size_t hLen = 0u;
-		if (!copyUserBytes(args->scalarInput[3], args->scalarInput[4], acmHandle, sizeof(acmHandle), &hLen) ||
-		    hLen < 16u ||
-		    !MiniAppleCredentialManagerCopyPassphrase(acmHandle, hLen, oldSecret, sizeof(oldSecret), &oldLen) ||
-		    !copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
-			rw_aks_wipe(acmHandle, sizeof(acmHandle));
-			rw_aks_wipe(oldSecret, sizeof(oldSecret));
+		/*
+		 * Stage 2 bridge: oldSecret scalar[3..4] carries 16B ACM externalized context.
+		 * When turning passcode ON from passwordless state (!hadPasscode), oldSecret may
+		 * be empty or carry a fresh ACM handle without a prior passphrase; enforce
+		 * acmOldResolved strictly once hadPasscode is checked under gAKSLock below.
+		 */
+		if (!copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
 			rw_aks_wipe(newSecret, sizeof(newSecret));
-			return kIOReturnNotPermitted;
+			return kIOReturnBadArgument;
 		}
-		rw_aks_wipe(acmHandle, sizeof(acmHandle));
+		if (args->scalarInput[3] != 0u && args->scalarInput[4] > 0u) {
+			uint8_t acmHandle[16];
+			size_t hLen = 0u;
+			if (copyUserBytes(args->scalarInput[3], args->scalarInput[4], acmHandle, sizeof(acmHandle), &hLen) &&
+			    hLen >= 16u &&
+			    MiniAppleCredentialManagerCopyPassphrase(acmHandle, hLen, oldSecret, sizeof(oldSecret), &oldLen)) {
+				acmOldResolved = true;
+			}
+			rw_aks_wipe(acmHandle, sizeof(acmHandle));
+		}
 	} else if (!copyUserBytes(args->scalarInput[3], args->scalarInput[4], oldSecret, sizeof(oldSecret), &oldLen) ||
 	    !copyUserBytes(args->scalarInput[5], args->scalarInput[6], newSecret, sizeof(newSecret), &newLen)) {
 		rw_aks_wipe(oldSecret, sizeof(oldSecret));
@@ -729,6 +737,8 @@ AppleKeyStoreUserClient::handleChangeSecret(IOExternalMethodArguments *args, boo
 	if (!cryptoGood) {
 		ret = kIOReturnUnsupported;
 	} else if (damaged) {
+		ret = kIOReturnNotPermitted;
+	} else if (hadPasscode && isAcm && !acmOldResolved) {
 		ret = kIOReturnNotPermitted;
 	} else if (hadPasscode && oldPrep < 0) {
 		ret = (IOReturn)oldPrep;

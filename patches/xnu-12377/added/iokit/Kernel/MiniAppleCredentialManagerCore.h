@@ -582,6 +582,10 @@ rw_acm_active_count(const struct RwAcmEngine *eng)
 	return n;
 }
 
+/* Passcode-carrying ACMContextSetData dataTypes used by 23G90 ManagedConfiguration */
+#define RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE       5u
+#define RW_ACM_DATA_TYPE_MC_EXTRACTABLE_PASSCODE  7u
+
 /* Kernel-to-kernel lookup used by MiniAppleKeyStore (aks_*_with_acm) */
 static inline bool
 rw_acm_copy_passphrase(struct RwAcmEngine *eng, const uint8_t *extHandle, size_t extLen,
@@ -594,16 +598,50 @@ rw_acm_copy_passphrase(struct RwAcmEngine *eng, const uint8_t *extHandle, size_t
 	}
 	uint64_t nowNs = eng->ops.uptimeNs(eng->ops.ctx);
 	struct RwAcmContext *c = rw_acm_find_context(eng, extHandle, nowNs);
-	if (c == NULL || !c->hasPassphrase || c->passphraseLen > maxLen) {
+	if (c == NULL) {
 		eng->stats.aksLookupsMiss++;
 		return false;
 	}
-	if (c->passphraseLen > 0u) {
-		memcpy(outBuf, c->passphrase, c->passphraseLen);
+	if (c->hasPassphrase) {
+		if (c->passphraseLen > maxLen) {
+			eng->stats.aksLookupsMiss++;
+			return false;
+		}
+		if (c->passphraseLen > 0u) {
+			memcpy(outBuf, c->passphrase, c->passphraseLen);
+		}
+		*outLen = c->passphraseLen;
+		eng->stats.aksLookupsOk++;
+		return true;
 	}
-	*outLen = c->passphraseLen;
-	eng->stats.aksLookupsOk++;
-	return true;
+	/*
+	 * 23G90 ManagedConfiguration (MCSecurePasscodeContextWrapper=5,
+	 * MCExtractablePasscodeContextWrapper=7) attaches passcodes via ACMContextSetData
+	 * before passing the externalized handle to profiled/keybagd/AKS.
+	 */
+	const struct RwAcmDataSlot *mcSlot = NULL;
+	for (uint32_t i = 0u; i < RW_ACM_MAX_DATA_SLOTS; i++) {
+		if (!c->data[i].inUse) {
+			continue;
+		}
+		if (c->data[i].dataType == RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE) {
+			mcSlot = &c->data[i];
+			break;
+		}
+		if (c->data[i].dataType == RW_ACM_DATA_TYPE_MC_EXTRACTABLE_PASSCODE && mcSlot == NULL) {
+			mcSlot = &c->data[i];
+		}
+	}
+	if (mcSlot != NULL && mcSlot->length <= maxLen) {
+		if (mcSlot->length > 0u) {
+			memcpy(outBuf, mcSlot->bytes, mcSlot->length);
+		}
+		*outLen = mcSlot->length;
+		eng->stats.aksLookupsOk++;
+		return true;
+	}
+	eng->stats.aksLookupsMiss++;
+	return false;
 }
 
 /* =========================================================================

@@ -407,6 +407,53 @@ int main(void) {
     assert(rw_bio_validate_raw10_geom(9000u, 1728u, 12000u) == false);
     printf("WAVE21_BIO_ZERO_POLL_AND_FACE_HARDEN_PASS\n");
 
+    /* 17. Wave 22: Native Settings passcode DTO/removal gates & local non-SEP bio UI model */
+    assert(rw_bio_should_bypass_dto_ratchet_in_settings(true, false) == true);
+    assert(rw_bio_should_bypass_dto_ratchet_in_settings(true, true) == false);
+    assert(rw_bio_should_bypass_dto_ratchet_in_settings(false, false) == false);
+    assert(rw_bio_should_bypass_la_hook_in_can_remove_passcode(true) == true);
+    assert(rw_bio_should_bypass_la_hook_in_can_remove_passcode(false) == false);
+
+    /* Settings toggle truth table + SpringBoard 0-poll invariant across every state transition */
+    assert(strcmp(rw_bio_settings_mode_to_cstr(RW_BIO_SETTINGS_MODE_OFF), "off") == 0);
+    assert(strcmp(rw_bio_settings_mode_to_cstr(RW_BIO_SETTINGS_MODE_FACE), "face") == 0);
+    assert(strcmp(rw_bio_settings_mode_to_cstr(RW_BIO_SETTINGS_MODE_UFP), "ufp") == 0);
+    assert(strcmp(rw_bio_settings_mode_to_cstr(RW_BIO_SETTINGS_MODE_BOTH), "face+ufp") == 0);
+
+    assert(rw_bio_settings_on_face_enrolled(RW_BIO_SETTINGS_MODE_OFF) == RW_BIO_SETTINGS_MODE_FACE);
+    assert(rw_bio_settings_on_face_enrolled(RW_BIO_SETTINGS_MODE_UFP) == RW_BIO_SETTINGS_MODE_BOTH);
+    assert(rw_bio_settings_on_face_enrolled(RW_BIO_SETTINGS_MODE_BOTH) == RW_BIO_SETTINGS_MODE_BOTH);
+    assert(rw_bio_settings_on_face_removed(RW_BIO_SETTINGS_MODE_FACE) == RW_BIO_SETTINGS_MODE_OFF);
+    assert(rw_bio_settings_on_face_removed(RW_BIO_SETTINGS_MODE_BOTH) == RW_BIO_SETTINGS_MODE_UFP);
+    assert(rw_bio_settings_on_face_removed(RW_BIO_SETTINGS_MODE_UFP) == RW_BIO_SETTINGS_MODE_UFP);
+
+    assert(rw_bio_settings_on_ufp_toggled(RW_BIO_SETTINGS_MODE_OFF, false, true) == RW_BIO_SETTINGS_MODE_UFP);
+    assert(rw_bio_settings_on_ufp_toggled(RW_BIO_SETTINGS_MODE_FACE, true, true) == RW_BIO_SETTINGS_MODE_BOTH);
+    assert(rw_bio_settings_on_ufp_toggled(RW_BIO_SETTINGS_MODE_BOTH, true, false) == RW_BIO_SETTINGS_MODE_FACE);
+    assert(rw_bio_settings_on_ufp_toggled(RW_BIO_SETTINGS_MODE_UFP, false, false) == RW_BIO_SETTINGS_MODE_OFF);
+
+    assert(rw_bio_settings_on_app_auth_toggled(RW_BIO_SETTINGS_MODE_OFF, true, true) == RW_BIO_SETTINGS_MODE_FACE);
+    assert(rw_bio_settings_on_app_auth_toggled(RW_BIO_SETTINGS_MODE_OFF, false, true) == RW_BIO_SETTINGS_MODE_UFP);
+    assert(rw_bio_settings_on_app_auth_toggled(RW_BIO_SETTINGS_MODE_BOTH, true, false) == RW_BIO_SETTINGS_MODE_OFF);
+
+    bool ls_out = true;
+    assert(rw_bio_settings_on_lockscreen_toggled(RW_BIO_SETTINGS_MODE_OFF, true, &ls_out) == RW_BIO_SETTINGS_MODE_OFF);
+    assert(ls_out == true);
+    /* Double opt-in invariant: lockscreen=on while mode=off MUST keep os_observers_active == 0 & idle_poll_hz == 0 */
+    rw_bio_sb_watcher_init(&ws);
+    assert(rw_bio_sb_watcher_reconcile(&ws, RW_BIO_SETTINGS_MODE_OFF, ls_out) == RW_BIO_SB_ACT_NOOP);
+    assert(ws.os_observers_active == 0u && ws.idle_poll_hz == 0u);
+
+    /* PABSPasscodeLockController specifier insertion index calculation */
+    const char *pabs_ids_set[] = {"PASSCODE_GROUP", "PASSCODE_OFF", "CHANGE_PASSCODE", "GRACE_GROUP", "GRACE_PERIOD"};
+    const int pabs_types_set[] = {0, 13, 13, 0, 2};
+    assert(rw_bio_settings_find_insert_index(pabs_ids_set, pabs_types_set, 5u) == 3u);
+    const char *pabs_ids_off[] = {"PASSCODE_GROUP", "PASSCODE", "ALLOW_GROUP", "SIRI"};
+    const int pabs_types_off[] = {0, 13, 0, 6};
+    assert(rw_bio_settings_find_insert_index(pabs_ids_off, pabs_types_off, 4u) == 2u);
+    assert(rw_bio_settings_find_insert_index(NULL, NULL, 0u) == 0u);
+    printf("WAVE22_SETTINGS_PASSCODE_AND_LOCAL_BIO_UI_PASS\n");
+
     free(img);
     puts("TEST_BIO_FACE_HOST_PASS");
     return 0;
@@ -452,11 +499,15 @@ static void *bio_tsan_worker(void *raw) {
         if (role == 0u) {
             int mk = (int)(rng & 3u);
             bool ls = ((rng >> 2) & 1u) != 0u;
-            enum rw_bio_sb_watch_action act = rw_bio_sb_watcher_reconcile(&sh->ws, mk, ls);
+            bool fe = ((rng >> 6) & 1u) != 0u;
+            int next_m = ((rng >> 7) & 1u)
+                ? rw_bio_settings_on_ufp_toggled(mk, fe, ((rng >> 8) & 1u) != 0u)
+                : rw_bio_settings_on_app_auth_toggled(mk, fe, ((rng >> 8) & 1u) != 0u);
+            enum rw_bio_sb_watch_action act = rw_bio_sb_watcher_reconcile(&sh->ws, next_m, ls);
             if (act == RW_BIO_SB_ACT_ARM) sh->arm_cnt++;
             else if (act == RW_BIO_SB_ACT_DISARM) sh->disarm_cnt++;
             assert(sh->ws.idle_poll_hz == 0u);
-            if (mk == 0 || !ls) {
+            if (next_m == 0 || !ls) {
                 assert(!sh->ws.os_observers_armed && sh->ws.os_observers_active == 0u);
             }
         } else if (role == 1u) {
@@ -537,10 +588,14 @@ def main():
     assert "RW_BIO_MOBILE_UID" in cam_h and "fchown" in cam_h and "0644" in cam_h
     assert "rw_bio_validate_raw10_geom(" in cam_h and "rw_bio_write_atomic_file(" in cam_h
     assert "rw_bio_store_verify_burst(" in cam_h
+    assert "rw_bio_enroll_face_inproc_cancellable(" in cam_h and "rw_bio_write_lockscreen_opt_file(" in cam_h
+    assert "CAMIOC_STOP" in cam_h
     bio_m = (HDR_DIR / "inject_bio26.m").read_text(encoding="utf-8")
     assert "posix_spawn" not in bio_m, "inject_bio26.m must run in-process (no sandbox-blocked posix_spawn)"
     assert "rw_bio_verify_face_inproc" in bio_m
     assert "#import <UIKit/" not in bio_m and "#import <QuartzCore/" not in bio_m, "inject_bio26.m must stay zero-UIKit-link"
+    assert "#import <Preferences/" not in bio_m and "#import <PasscodeAndBiometricsSettings/" not in bio_m
+    assert "#import <LocalAuthenticationEmbeddedUI/" not in bio_m
     assert "g_is_ui_proc" in bio_m and "setUserInteractionEnabled:" in bio_m
     assert "UINotificationFeedbackGenerator" in bio_m and "UIImpactFeedbackGenerator" in bio_m
     assert "CABasicAnimation" in bio_m and "CAKeyframeAnimation" in bio_m
@@ -553,6 +608,11 @@ def main():
     assert "usleep(800000" not in bio_m and "usleep(500000" not in bio_m, "mode=off/idle polling usleep must be eliminated"
     assert "notify_register_dispatch" in bio_m and "RW_BIO_NOTIFY_CONFIG_CHANGED" in bio_m
     assert "rw_bio_sb_watcher_reconcile" in bio_m and "idle_poll_hz=0" in bio_m
+    # Wave 22 native Settings passcode compatibility & local non-SEP bio frontend UI guards
+    assert "LAPSPasscodeChangeAuthorizerDTOAdapter" in bio_m
+    assert "LAPSPasscodePersistenceLAAdapter" in bio_m and "canRemovePasscode:" in bio_m
+    assert "PABSPasscodeLockController" in bio_m and "RW_LOCAL_BIO_GROUP" in bio_m
+    assert "rw_bio_enroll_face_inproc_cancellable" in bio_m and "rw_bio_write_lockscreen_opt_file" in bio_m
     ctl_c = (HDR_DIR / "redwood_bio_ctl.c").read_text(encoding="utf-8")
     assert '"doctor"' in ctl_c and '"unlock-face"' in ctl_c and '"lockscreen"' in ctl_c and "rw_bio_parse_http_sig_resp" in ctl_c
     assert '"unlock-ufp"' in ctl_c and '"probe-qtee"' in ctl_c and '"fp-f2-status"' in ctl_c
@@ -601,7 +661,11 @@ def main():
             r = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
             if tag == compilers[0][0]:
                 print(r.stdout.strip())
-            assert "TEST_BIO_FACE_HOST_PASS" in r.stdout and "WAVE21_BIO_ZERO_POLL_AND_FACE_HARDEN_PASS" in r.stdout
+            assert (
+                "TEST_BIO_FACE_HOST_PASS" in r.stdout
+                and "WAVE21_BIO_ZERO_POLL_AND_FACE_HARDEN_PASS" in r.stdout
+                and "WAVE22_SETTINGS_PASSCODE_AND_LOCAL_BIO_UI_PASS" in r.stdout
+            )
 
             if os.name != "nt":
                 texe = Path(td) / f"test_bio_tsan_{tag}"

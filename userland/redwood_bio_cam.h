@@ -117,6 +117,9 @@ rw_bio_save_store_file(const struct rw_bio_face_store *st)
 	    RW_BIO_FACE_OK : RW_BIO_FACE_ERR_IO;
 }
 
+#define RW_BIO_FACE_ERR_CANCELLED (-6)
+#define RW_BIO_LOCKSCREEN_PATH_CAM "/private/var/hakios/bio/lockscreen.txt"
+
 static inline int
 rw_bio_write_mode_file(const char *mode_str)
 {
@@ -134,6 +137,19 @@ rw_bio_write_mode_file(const char *mode_str)
 	}
 	if (rw_bio_write_atomic_file(RW_BIO_MODE_PATH, line, (size_t)n, 0644) != 0) {
 		return -3;
+	}
+#ifdef __APPLE__
+	(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+#endif
+	return 0;
+}
+
+static inline int
+rw_bio_write_lockscreen_opt_file(bool on)
+{
+	const char *s = on ? "on\n" : "off\n";
+	if (rw_bio_write_atomic_file(RW_BIO_LOCKSCREEN_PATH_CAM, s, strlen(s), 0644) != 0) {
+		return -1;
 	}
 #ifdef __APPLE__
 	(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
@@ -222,10 +238,13 @@ rw_bio_open_front_native(struct redwood_camera_info *info_out, bool verbose)
 }
 
 static inline int
-rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, int *out_count,
-    bool verbose)
+rw_bio_capture_front_descs_cancellable(int want_frames, struct rw_bio_face_desc *out_descs,
+    int *out_count, volatile int *cancel_flag, bool verbose)
 {
 	*out_count = 0;
+	if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+		return RW_BIO_FACE_ERR_CANCELLED;
+	}
 	struct redwood_camera_info info;
 	int fd = rw_bio_open_front_native(&info, verbose);
 	if (fd < 0) {
@@ -263,7 +282,12 @@ rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, 
 	int ok_frames = 0;
 	int total_try = want_frames + 3; /* 3 warm-up/AE frames */
 	uint32_t cur_exp = 0, cur_gain = 0;
+	bool cancelled = false;
 	for (int i = 0; i < total_try; i++) {
+		if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+			cancelled = true;
+			break;
+		}
 		struct redwood_camera_capture cap;
 		memset(&cap, 0, sizeof(cap));
 		if (ioctl(fd, CAMIOC_CAPTURE, &cap) != 0 || !REDWOOD_CAM_CAPTURE_HAS_FRAME(&cap)) {
@@ -272,6 +296,10 @@ rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, 
 				    i + 1, cap.error, cap.state, cap.flags, errno);
 			}
 			continue;
+		}
+		if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+			cancelled = true;
+			break;
 		}
 		ssize_t n = read(fd, buf, frame_sz);
 		if (n != (ssize_t)frame_sz) {
@@ -336,12 +364,68 @@ rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, 
 		}
 	}
 
+	/* HARD SAFETY INVARIANT: ALWAYS power down OV16A1Q on every completion/cancel/error path */
 	(void)ioctl(fd, CAMIOC_STOP);
 	close(fd);
 	free(buf);
 	free(ybuf);
+	if (cancelled) {
+		*out_count = 0;
+		return RW_BIO_FACE_ERR_CANCELLED;
+	}
 	*out_count = ok_frames;
 	return ok_frames > 0 ? 0 : -1;
+}
+
+static inline int
+rw_bio_capture_front_descs(int want_frames, struct rw_bio_face_desc *out_descs, int *out_count,
+    bool verbose)
+{
+	return rw_bio_capture_front_descs_cancellable(want_frames, out_descs, out_count, NULL, verbose);
+}
+
+static inline int
+rw_bio_enroll_face_inproc_cancellable(volatile int *cancel_flag, int *poses_added_out,
+    float *self_sim_out, bool verbose)
+{
+	if (poses_added_out) *poses_added_out = 0;
+	if (self_sim_out) *self_sim_out = 0.0f;
+
+	struct rw_bio_face_desc descs[3];
+	int got = 0;
+	int cap_rc = rw_bio_capture_front_descs_cancellable(3, descs, &got, cancel_flag, verbose);
+	if (cap_rc == RW_BIO_FACE_ERR_CANCELLED) {
+		return RW_BIO_FACE_ERR_CANCELLED;
+	}
+	if (cap_rc != 0 || got <= 0) {
+		return RW_BIO_FACE_ERR_IO;
+	}
+	if (cancel_flag != NULL && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+		return RW_BIO_FACE_ERR_CANCELLED;
+	}
+
+	struct rw_bio_face_store st;
+	rw_bio_store_init(&st);
+	int added = 0;
+	for (int i = 0; i < got; i++) {
+		if (rw_bio_store_add_pose(&st, &descs[i]) == RW_BIO_FACE_OK) {
+			added++;
+		}
+	}
+	if (added == 0) {
+		return RW_BIO_FACE_ERR_QUALITY;
+	}
+	float self_sim = (st.pose_count >= 2u) ? rw_bio_face_cosine(st.poses[0], st.poses[1]) : 1.0f;
+	int src = rw_bio_save_store_file(&st);
+	if (src != RW_BIO_FACE_OK) {
+		return src;
+	}
+#ifdef __APPLE__
+	(void)notify_post(RW_BIO_NOTIFY_CONFIG_CHANGED);
+#endif
+	if (poses_added_out) *poses_added_out = added;
+	if (self_sim_out) *self_sim_out = self_sim;
+	return RW_BIO_FACE_OK;
 }
 
 static inline int

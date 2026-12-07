@@ -48,8 +48,15 @@ static char g_proc[64] = "unknown";
 static bool g_allowed_proc = false;
 static bool g_is_ui_proc = false;
 static bool g_is_springboard = false;
+static bool g_is_preferences = false;
+static __thread int g_tls_stock_la_passthrough = 0;
 static pthread_mutex_t g_bio_hook_lock = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_bio_hooked = 0;
+static volatile int g_settings_dto_hooked = 0;
+static volatile int g_settings_rm_hooked = 0;
+static volatile int g_settings_ui_hooked = 0;
+static volatile int g_settings_enrolling = 0;
+static volatile int g_settings_enroll_cancel = 0;
 static volatile uint64_t g_ui_gen_seq = 0;
 
 /* Main-queue-only foreground overlay references (zero static UIKit/QuartzCore linkage) */
@@ -366,6 +373,9 @@ static BOOL (*orig_can_eval)(id, SEL, long, NSError *__autoreleasing *);
 static BOOL
 hook_can_eval(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
 {
+	if (rw_bio_should_bypass_la_hook_in_can_remove_passcode(g_tls_stock_la_passthrough > 0)) {
+		return orig_can_eval(self, _cmd, policy, error);
+	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
 	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
 	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
@@ -387,6 +397,9 @@ static BOOL (*orig_can_eval_core)(id, SEL, long, NSError *__autoreleasing *);
 static BOOL
 hook_can_eval_core(id self, SEL _cmd, long policy, NSError *__autoreleasing *error)
 {
+	if (rw_bio_should_bypass_la_hook_in_can_remove_passcode(g_tls_stock_la_passthrough > 0)) {
+		return orig_can_eval_core(self, _cmd, policy, error);
+	}
 	enum rw_bio_mode_kind m = RW_MODE_OFF;
 	enum rw_bio_la_decision dec = rw_eval_policy_gate(policy, &m);
 	if (dec == RW_BIO_LA_ALLOW_LOCAL) {
@@ -408,6 +421,9 @@ static long (*orig_biometry_type)(id, SEL);
 static long
 hook_biometry_type(id self, SEL _cmd)
 {
+	if (rw_bio_should_bypass_la_hook_in_can_remove_passcode(g_tls_stock_la_passthrough > 0)) {
+		return orig_biometry_type(self, _cmd);
+	}
 	enum rw_bio_mode_kind m = rw_read_active_mode();
 	if (g_allowed_proc && (rw_mode_ready(m) || rw_mode_locked_out(m))) {
 		return (m == RW_MODE_UFP) ? RW_LA_BIOMETRY_TOUCHID : RW_LA_BIOMETRY_FACEID;
@@ -1391,6 +1407,524 @@ rw_sb_reconcile_on_queue(void)
 	}
 }
 
+/* =========================================================================
+ * Wave 22: Native Settings Passcode Compatibility & Local Non-SEP Bio UI
+ *   - Strictly scoped to Preferences process ONLY (g_is_preferences == true).
+ *   - ZERO static linkage to UIKit / Preferences / PrivateFrameworks
+ *     (100% objc_getClass + objc_msgSend with fail-closed Nil guards).
+ *   - Kernel MiniAppleCredentialManager continues to reject SEP/DTO Ratchet
+ *     honestly; inside Preferences, when DTO is not enabled, native Turn On /
+ *     Change / Turn Off passcode flows proceed directly to stock numeric PIN UI
+ *     -> MCProfileConnection -> keybagd -> MiniAppleKeyStore persistence.
+ * ========================================================================= */
+
+static void (*orig_laps_dto_authorize)(id, SEL, void (^)(NSError *));
+static void
+hook_laps_dto_authorize(id self, SEL _cmd, void (^completion)(NSError *))
+{
+	if (rw_bio_should_bypass_dto_ratchet_in_settings(g_is_preferences, false)) {
+		rw_bio_log("redwood_bio[Preferences]: DTO not enabled on non-SEP device -> proceeding to native passcode UI\n");
+		if (completion != nil) {
+			completion(nil);
+		}
+		return;
+	}
+	if (orig_laps_dto_authorize != NULL) {
+		orig_laps_dto_authorize(self, _cmd, completion);
+	}
+}
+
+static BOOL (*orig_laps_can_remove_passcode)(id, SEL, NSError *__autoreleasing *);
+static BOOL
+hook_laps_can_remove_passcode(id self, SEL _cmd, NSError *__autoreleasing *error)
+{
+	if (orig_laps_can_remove_passcode == NULL) {
+		return YES;
+	}
+	g_tls_stock_la_passthrough++;
+	BOOL ok = orig_laps_can_remove_passcode(self, _cmd, error);
+	g_tls_stock_la_passthrough--;
+	return ok;
+}
+
+static void
+rw_settings_reload_vc(id vc)
+{
+	if (vc == nil) {
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@try {
+			SEL rsel = sel_registerName("reloadSpecifiers");
+			if ([vc respondsToSelector:rsel]) {
+				((void (*)(id, SEL))objc_msgSend)(vc, rsel);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	});
+}
+
+static id
+rw_settings_present_alert(id vc, NSString *title, NSString *message,
+    NSString *primaryTitle, BOOL primaryDestructive, void (^primaryHandler)(void),
+    NSString *cancelTitle, void (^cancelHandler)(void))
+{
+	if (vc == nil) {
+		return nil;
+	}
+	Class alertCls = objc_getClass("UIAlertController");
+	Class actCls = objc_getClass("UIAlertAction");
+	if (alertCls == Nil || actCls == Nil) {
+		return nil;
+	}
+	SEL alertSel = sel_registerName("alertControllerWithTitle:message:preferredStyle:");
+	SEL actSel = sel_registerName("actionWithTitle:style:handler:");
+	SEL addSel = sel_registerName("addAction:");
+	SEL presSel = sel_registerName("presentViewController:animated:completion:");
+	if (![alertCls respondsToSelector:alertSel] || ![actCls respondsToSelector:actSel] ||
+	    ![vc respondsToSelector:presSel]) {
+		return nil;
+	}
+	@try {
+		id alert = ((id (*)(id, SEL, id, id, long))objc_msgSend)(
+		    (id)alertCls, alertSel, title, message, 1L);
+		if (alert == nil) {
+			return nil;
+		}
+		if (cancelTitle != nil) {
+			void (^cblk)(id) = ^(id a) {
+				(void)a;
+				if (cancelHandler != nil) {
+					cancelHandler();
+				}
+			};
+			id cact = ((id (*)(id, SEL, id, long, void (^)(id)))objc_msgSend)(
+			    (id)actCls, actSel, cancelTitle, 1L, cblk);
+			if (cact != nil) {
+				((void (*)(id, SEL, id))objc_msgSend)(alert, addSel, cact);
+			}
+		}
+		if (primaryTitle != nil) {
+			void (^pblk)(id) = ^(id a) {
+				(void)a;
+				if (primaryHandler != nil) {
+					primaryHandler();
+				}
+			};
+			id pact = ((id (*)(id, SEL, id, long, void (^)(id)))objc_msgSend)(
+			    (id)actCls, actSel, primaryTitle, primaryDestructive ? 2L : 0L, pblk);
+			if (pact != nil) {
+				((void (*)(id, SEL, id))objc_msgSend)(alert, addSel, pact);
+			}
+		}
+		((void (*)(id, SEL, id, BOOL, void (^)(void)))objc_msgSend)(vc, presSel, alert, YES, nil);
+		return alert;
+	} @catch (NSException *ex) {
+		(void)ex;
+		return nil;
+	}
+}
+
+static id
+rw_pabs_face_status_value(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	struct rw_bio_face_store st;
+	if (rw_bio_load_store_file(&st) != RW_BIO_FACE_OK || st.pose_count == 0u) {
+		return @"未设置";
+	}
+	if (st.locked_out != 0u) {
+		return @"已锁定（请重新录入）";
+	}
+	return @"已录入";
+}
+
+static void
+rw_pabs_enroll_face_tapped(id self, SEL _cmd, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	if (__atomic_exchange_n(&g_settings_enrolling, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	__atomic_store_n(&g_settings_enroll_cancel, 0, __ATOMIC_RELEASE);
+
+	id progressAlert = rw_settings_present_alert(
+	    self,
+	    @"本地面容录入（非 SEP）",
+	    @"请正对前置摄像头并保持光线充足，正在采集多帧本地 2D 特征…",
+	    nil, NO, nil,
+	    @"取消",
+	    ^{
+		__atomic_store_n(&g_settings_enroll_cancel, 1, __ATOMIC_RELEASE);
+	    });
+
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		int added = 0;
+		float sim = 0.0f;
+		int rc = rw_bio_enroll_face_inproc_cancellable(&g_settings_enroll_cancel, &added, &sim, false);
+		if (rc == RW_BIO_FACE_OK) {
+			int cur = (int)rw_read_active_mode();
+			int next = rw_bio_settings_on_face_enrolled(cur);
+			(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+			rw_bio_log("redwood_bio[Preferences]: enrolled local 2D face poses=%d self_cos=%.3f mode=%s\n",
+			    added, sim, rw_bio_settings_mode_to_cstr(next));
+		} else {
+			rw_bio_log("redwood_bio[Preferences]: local 2D face enroll exited rc=%d\n", rc);
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			void (^finishUI)(void) = ^{
+				__atomic_store_n(&g_settings_enrolling, 0, __ATOMIC_RELEASE);
+				rw_settings_reload_vc(self);
+				if (rc == RW_BIO_FACE_ERR_CANCELLED) {
+					return;
+				}
+				if (rc == RW_BIO_FACE_OK) {
+					NSString *msg = [NSString stringWithFormat:
+					    @"已原子保存 %d 帧本地面容模板（不经过 Apple SEP）。可在下方开关中按需启用 App 认证或首次密码解锁后的便捷解锁。",
+					    added];
+					(void)rw_settings_present_alert(self, @"本地面容已设置", msg,
+					    @"好", NO, nil, nil, nil);
+				} else if (rc == RW_BIO_FACE_ERR_QUALITY) {
+					(void)rw_settings_present_alert(self, @"未能采集清晰画面",
+					    @"光线偏暗或面部特征不清晰，前摄已自动断电。请在明亮环境中重试。",
+					    @"好", NO, nil, nil, nil);
+				} else {
+					(void)rw_settings_present_alert(self, @"无法打开前置摄像头",
+					    @"前置摄像头忙或不可用，设备已安全释放，请关闭占用相机的应用后重试。",
+					    @"好", NO, nil, nil, nil);
+				}
+			};
+			SEL dismissSel = sel_registerName("dismissViewControllerAnimated:completion:");
+			if (progressAlert != nil && [progressAlert respondsToSelector:dismissSel]) {
+				@try {
+					((void (*)(id, SEL, BOOL, void (^)(void)))objc_msgSend)(
+					    progressAlert, dismissSel, YES, finishUI);
+				} @catch (NSException *ex) {
+					(void)ex;
+					finishUI();
+				}
+			} else {
+				finishUI();
+			}
+		});
+	});
+}
+
+static void
+rw_pabs_remove_face_tapped(id self, SEL _cmd, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	(void)rw_settings_present_alert(
+	    self,
+	    @"移除本地面容",
+	    @"移除后将删除本机 /private/var/hakios/bio/face_v1.bin 模板文件，不会影响系统数字密码。",
+	    @"移除", YES,
+	    ^{
+		(void)unlink(RW_BIO_TEMPLATE_PATH);
+		int cur = (int)rw_read_active_mode();
+		int next = rw_bio_settings_on_face_removed(cur);
+		(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+		rw_bio_log("redwood_bio[Preferences]: removed local 2D face template -> mode=%s\n",
+		    rw_bio_settings_mode_to_cstr(next));
+		rw_settings_reload_vc(self);
+	    },
+	    @"取消", nil);
+}
+
+static id
+rw_pabs_ufp_enabled(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	enum rw_bio_mode_kind m = rw_read_active_mode();
+	return @(m == RW_MODE_UFP || m == RW_MODE_BOTH);
+}
+
+static void
+rw_pabs_set_ufp_enabled(id self, SEL _cmd, id val, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	bool on = (val != nil && [val respondsToSelector:sel_registerName("boolValue")]) ?
+	    ([val boolValue] != NO) : false;
+	int cur = (int)rw_read_active_mode();
+	bool face_ok = rw_face_template_ready();
+	int next = rw_bio_settings_on_ufp_toggled(cur, face_ok, on);
+	(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+	rw_bio_log("redwood_bio[Preferences]: ufp_toggle=%d -> mode=%s\n",
+	    on ? 1 : 0, rw_bio_settings_mode_to_cstr(next));
+	rw_settings_reload_vc(self);
+}
+
+static id
+rw_pabs_app_auth_enabled(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	return @(rw_read_active_mode() != RW_MODE_OFF);
+}
+
+static void
+rw_pabs_set_app_auth_enabled(id self, SEL _cmd, id val, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	bool on = (val != nil && [val respondsToSelector:sel_registerName("boolValue")]) ?
+	    ([val boolValue] != NO) : false;
+	int cur = (int)rw_read_active_mode();
+	bool face_ok = rw_face_template_ready();
+	int next = rw_bio_settings_on_app_auth_toggled(cur, face_ok, on);
+	(void)rw_bio_write_mode_file(rw_bio_settings_mode_to_cstr(next));
+	rw_bio_log("redwood_bio[Preferences]: app_auth_toggle=%d -> mode=%s\n",
+	    on ? 1 : 0, rw_bio_settings_mode_to_cstr(next));
+	rw_settings_reload_vc(self);
+}
+
+static id
+rw_pabs_lockscreen_enabled(id self, SEL _cmd, id spec)
+{
+	(void)self;
+	(void)_cmd;
+	(void)spec;
+	return @(rw_read_lockscreen_opt_in());
+}
+
+static void
+rw_pabs_set_lockscreen_enabled(id self, SEL _cmd, id val, id spec)
+{
+	(void)_cmd;
+	(void)spec;
+	bool on = (val != nil && [val respondsToSelector:sel_registerName("boolValue")]) ?
+	    ([val boolValue] != NO) : false;
+	bool new_ls = false;
+	(void)rw_bio_settings_on_lockscreen_toggled((int)rw_read_active_mode(), on, &new_ls);
+	(void)rw_bio_write_lockscreen_opt_file(new_ls);
+	rw_bio_log("redwood_bio[Preferences]: lockscreen_afu_toggle=%d\n", new_ls ? 1 : 0);
+	rw_settings_reload_vc(self);
+}
+
+static id
+rw_settings_make_spec(Class psSpecCls, NSString *name, id target, SEL setter, SEL getter,
+    long cellType, NSString *ident)
+{
+	SEL factorySel = sel_registerName("preferenceSpecifierNamed:target:set:get:detail:cell:edit:");
+	if (![psSpecCls respondsToSelector:factorySel]) {
+		return nil;
+	}
+	id spec = ((id (*)(id, SEL, id, id, SEL, SEL, Class, long, Class))objc_msgSend)(
+	    (id)psSpecCls, factorySel, name, target, setter, getter, Nil, cellType, Nil);
+	if (spec != nil && ident != nil) {
+		SEL idSel = sel_registerName("setIdentifier:");
+		if ([spec respondsToSelector:idSel]) {
+			((void (*)(id, SEL, id))objc_msgSend)(spec, idSel, ident);
+		}
+	}
+	return spec;
+}
+
+static id (*orig_pabs_specifiers)(id, SEL);
+static id
+hook_pabs_specifiers(id self, SEL _cmd)
+{
+	id arr = orig_pabs_specifiers != NULL ? orig_pabs_specifiers(self, _cmd) : nil;
+	if (!g_is_preferences || arr == nil || ![arr isKindOfClass:[NSMutableArray class]]) {
+		return arr;
+	}
+	Class psSpecCls = objc_getClass("PSSpecifier");
+	if (psSpecCls == Nil) {
+		return arr;
+	}
+	SEL grpSel = sel_registerName("groupSpecifierWithID:name:");
+	SEL propSel = sel_registerName("setProperty:forKey:");
+	SEL btnSel = sel_registerName("setButtonAction:");
+	SEL identSel = sel_registerName("identifier");
+	SEL cellSel = sel_registerName("cellType");
+	if (![psSpecCls respondsToSelector:grpSel]) {
+		return arr;
+	}
+	@try {
+		NSMutableArray *list = (NSMutableArray *)arr;
+		NSUInteger cnt = [list count];
+		const char *ids_buf[128];
+		int types_buf[128];
+		size_t scan = cnt < 128u ? (size_t)cnt : 128u;
+		for (size_t i = 0u; i < scan; i++) {
+			id item = [list objectAtIndex:i];
+			NSString *sid = nil;
+			if ([item respondsToSelector:identSel]) {
+				sid = ((id (*)(id, SEL))objc_msgSend)(item, identSel);
+			}
+			if (sid != nil && [sid isEqualToString:@"RW_LOCAL_BIO_GROUP"]) {
+				return arr; /* already attached for this specifier build */
+			}
+			ids_buf[i] = (sid != nil) ? [sid UTF8String] : NULL;
+			long ct = 0;
+			if ([item respondsToSelector:cellSel]) {
+				ct = ((long (*)(id, SEL))objc_msgSend)(item, cellSel);
+			}
+			types_buf[i] = (int)ct;
+		}
+
+		size_t insertIdx = rw_bio_settings_find_insert_index(ids_buf, types_buf, scan);
+		if (insertIdx > (size_t)cnt) {
+			insertIdx = (size_t)cnt;
+		}
+
+		struct rw_bio_face_store fst;
+		bool faceEnrolled = (rw_bio_load_store_file(&fst) == RW_BIO_FACE_OK && fst.pose_count > 0u);
+		enum rw_bio_mode_kind curMode = rw_read_active_mode();
+
+		NSMutableArray *section = [NSMutableArray arrayWithCapacity:8];
+
+		id grp = ((id (*)(id, SEL, id, id))objc_msgSend)(
+		    (id)psSpecCls, grpSel, @"RW_LOCAL_BIO_GROUP", @"面容与屏下解锁（本地非 SEP）");
+		if (grp != nil && [grp respondsToSelector:propSel]) {
+			NSString *footer =
+			    @"本地非 SEP 便捷确认，不替代 Apple SEP、Apple Pay 或硬件钥匙串 ACL。\n"
+			    @"• 本地面容：前摄 OV16A1Q 多帧 2D 匹配，模板隔离存储于 /private/var/hakios/bio/。\n"
+			    @"• 屏下指纹：当前为 Goodix 光学区域按压确认（非加密纹路比对），后续 QTEE TA 闭环后无感升级。\n"
+			    @"• 锁屏解锁：仅限开机首次数字密码解锁后（AFU）；关闭时后台零轮询（0 wakeups/s）。";
+			((void (*)(id, SEL, id, id))objc_msgSend)(grp, propSel, footer, @"footerText");
+			[section addObject:grp];
+		}
+
+		id statusSpec = rw_settings_make_spec(psSpecCls, @"本地面容状态", self, NULL,
+		    sel_registerName("rwBioFaceStatusValue:"), 4L, @"RW_LOCAL_BIO_FACE_STATUS");
+		if (statusSpec != nil) {
+			[section addObject:statusSpec];
+		}
+
+		id enrollSpec = rw_settings_make_spec(psSpecCls,
+		    faceEnrolled ? @"重新录入本地面容" : @"设置本地面容",
+		    self, NULL, NULL, 13L, @"RW_LOCAL_BIO_FACE_ENROLL");
+		if (enrollSpec != nil) {
+			if ([enrollSpec respondsToSelector:btnSel]) {
+				((void (*)(id, SEL, SEL))objc_msgSend)(
+				    enrollSpec, btnSel, sel_registerName("rwBioEnrollFaceTapped:"));
+			}
+			[section addObject:enrollSpec];
+		}
+
+		if (faceEnrolled) {
+			id removeSpec = rw_settings_make_spec(psSpecCls, @"移除本地面容",
+			    self, NULL, NULL, 13L, @"RW_LOCAL_BIO_FACE_REMOVE");
+			if (removeSpec != nil) {
+				if ([removeSpec respondsToSelector:btnSel]) {
+					((void (*)(id, SEL, SEL))objc_msgSend)(
+					    removeSpec, btnSel, sel_registerName("rwBioRemoveFaceTapped:"));
+				}
+				[section addObject:removeSpec];
+			}
+		}
+
+		id ufpSpec = rw_settings_make_spec(psSpecCls, @"屏下指纹区域确认（Goodix UFP）",
+		    self, sel_registerName("rwBioSetUfpEnabled:specifier:"),
+		    sel_registerName("rwBioUfpEnabled:"), 6L, @"RW_LOCAL_BIO_UFP_SWITCH");
+		if (ufpSpec != nil) {
+			[section addObject:ufpSpec];
+		}
+
+		id appAuthSpec = rw_settings_make_spec(psSpecCls, @"用于 App Store、密码与设置认证",
+		    self, sel_registerName("rwBioSetAppAuthEnabled:specifier:"),
+		    sel_registerName("rwBioAppAuthEnabled:"), 6L, @"RW_LOCAL_BIO_APP_AUTH_SWITCH");
+		if (appAuthSpec != nil) {
+			[section addObject:appAuthSpec];
+		}
+
+		id lsSpec = rw_settings_make_spec(psSpecCls, @"解锁屏幕（首次密码解锁后 / AFU）",
+		    self, sel_registerName("rwBioSetLockscreenEnabled:specifier:"),
+		    sel_registerName("rwBioLockscreenEnabled:"), 6L, @"RW_LOCAL_BIO_LOCKSCREEN_SWITCH");
+		if (lsSpec != nil) {
+			if ([lsSpec respondsToSelector:propSel]) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(
+				    lsSpec, propSel, @(curMode != RW_MODE_OFF), @"enabled");
+			}
+			[section addObject:lsSpec];
+		}
+
+		NSIndexSet *idxSet = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(insertIdx, [section count])];
+		[list insertObjects:section atIndexes:idxSet];
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return arr;
+}
+
+static void
+rw_bio_try_install_settings_hooks(void)
+{
+	if (!g_is_preferences) {
+		return;
+	}
+	pthread_mutex_lock(&g_bio_hook_lock);
+
+	if (!__atomic_load_n(&g_settings_dto_hooked, __ATOMIC_RELAXED)) {
+		Class dtoCls = objc_getClass("LAPSPasscodeChangeAuthorizerDTOAdapter");
+		if (dtoCls != Nil) {
+			Method m = class_getInstanceMethod(dtoCls, sel_registerName("authorizeWithCompletion:"));
+			if (m != NULL) {
+				orig_laps_dto_authorize = (void (*)(id, SEL, void (^)(NSError *)))method_getImplementation(m);
+				method_setImplementation(m, (IMP)hook_laps_dto_authorize);
+				__atomic_store_n(&g_settings_dto_hooked, 1, __ATOMIC_RELEASE);
+				rw_bio_log("redwood_bio[Preferences]: armed native passcode DTO non-SEP compatibility hook\n");
+			}
+		}
+	}
+
+	if (!__atomic_load_n(&g_settings_rm_hooked, __ATOMIC_RELAXED)) {
+		Class rmCls = objc_getClass("LAPSPasscodePersistenceLAAdapter");
+		if (rmCls != Nil) {
+			Method m = class_getInstanceMethod(rmCls, sel_registerName("canRemovePasscode:"));
+			if (m != NULL) {
+				orig_laps_can_remove_passcode = (BOOL (*)(id, SEL, NSError *__autoreleasing *))method_getImplementation(m);
+				method_setImplementation(m, (IMP)hook_laps_can_remove_passcode);
+				__atomic_store_n(&g_settings_rm_hooked, 1, __ATOMIC_RELEASE);
+				rw_bio_log("redwood_bio[Preferences]: armed passcode removal stock-LA passthrough hook\n");
+			}
+		}
+	}
+
+	if (!__atomic_load_n(&g_settings_ui_hooked, __ATOMIC_RELAXED)) {
+		Class pabsCls = objc_getClass("PABSPasscodeLockController");
+		if (pabsCls != Nil) {
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioFaceStatusValue:"),
+			    (IMP)rw_pabs_face_status_value, "@@:@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioEnrollFaceTapped:"),
+			    (IMP)rw_pabs_enroll_face_tapped, "v@:@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioRemoveFaceTapped:"),
+			    (IMP)rw_pabs_remove_face_tapped, "v@:@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioUfpEnabled:"),
+			    (IMP)rw_pabs_ufp_enabled, "@@:@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioSetUfpEnabled:specifier:"),
+			    (IMP)rw_pabs_set_ufp_enabled, "v@:@@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioAppAuthEnabled:"),
+			    (IMP)rw_pabs_app_auth_enabled, "@@:@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioSetAppAuthEnabled:specifier:"),
+			    (IMP)rw_pabs_set_app_auth_enabled, "v@:@@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioLockscreenEnabled:"),
+			    (IMP)rw_pabs_lockscreen_enabled, "@@:@");
+			(void)class_addMethod(pabsCls, sel_registerName("rwBioSetLockscreenEnabled:specifier:"),
+			    (IMP)rw_pabs_set_lockscreen_enabled, "v@:@@");
+			Method m = class_getInstanceMethod(pabsCls, sel_registerName("specifiers"));
+			if (m != NULL) {
+				orig_pabs_specifiers = (id (*)(id, SEL))method_getImplementation(m);
+				method_setImplementation(m, (IMP)hook_pabs_specifiers);
+				__atomic_store_n(&g_settings_ui_hooked, 1, __ATOMIC_RELEASE);
+				rw_bio_log("redwood_bio[Preferences]: mounted local non-SEP bio group on PABSPasscodeLockController\n");
+			}
+		}
+	}
+
+	pthread_mutex_unlock(&g_bio_hook_lock);
+}
+
 static void
 rw_bio_try_install_hooks(void)
 {
@@ -1454,6 +1988,12 @@ rw_bio_image_added(const struct mach_header *mh, intptr_t slide)
 	if (!__atomic_load_n(&g_bio_hooked, __ATOMIC_ACQUIRE)) {
 		rw_bio_try_install_hooks();
 	}
+	if (g_is_preferences &&
+	    (!__atomic_load_n(&g_settings_dto_hooked, __ATOMIC_ACQUIRE) ||
+	     !__atomic_load_n(&g_settings_rm_hooked, __ATOMIC_ACQUIRE) ||
+	     !__atomic_load_n(&g_settings_ui_hooked, __ATOMIC_ACQUIRE))) {
+		rw_bio_try_install_settings_hooks();
+	}
 }
 
 __attribute__((constructor))
@@ -1488,9 +2028,10 @@ redwood_bio26_init(void)
 		}
 		return;
 	}
+	g_is_preferences = (strcmp(g_proc, "Preferences") == 0);
 	g_is_ui_proc = (strcmp(g_proc, "AppStore") == 0 ||
 	                strcmp(g_proc, "Passwords") == 0 ||
-	                strcmp(g_proc, "Preferences") == 0);
+	                g_is_preferences);
 	g_allowed_proc = (g_is_ui_proc ||
 	                  strcmp(g_proc, "appstored") == 0 ||
 	                  strcmp(g_proc, "amsaccountsd") == 0 ||
@@ -1510,6 +2051,19 @@ redwood_bio26_init(void)
 		 */
 		(void)dlopen("/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", RTLD_LAZY);
 		rw_bio_try_install_hooks();
+	}
+	if (g_is_preferences) {
+		/*
+		 * Defer PasscodeAndBiometricsSettings / LocalAuthenticationEmbeddedUI dlopen
+		 * to the first main-queue turn after UIApplicationMain starts so UIKit/SwiftUI
+		 * initializers never run inside a pre-main dylib constructor.
+		 */
+		rw_bio_try_install_settings_hooks();
+		dispatch_async(dispatch_get_main_queue(), ^{
+			(void)dlopen("/System/Library/Frameworks/LocalAuthenticationEmbeddedUI.framework/LocalAuthenticationEmbeddedUI", RTLD_LAZY);
+			(void)dlopen("/System/Library/PrivateFrameworks/PasscodeAndBiometricsSettings.framework/PasscodeAndBiometricsSettings", RTLD_LAZY);
+			rw_bio_try_install_settings_hooks();
+		});
 	}
 	_dyld_register_func_for_add_image(rw_bio_image_added);
 }

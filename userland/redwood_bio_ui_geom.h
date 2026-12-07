@@ -773,4 +773,136 @@ rw_bio_sb_watcher_finish_eval(struct rw_bio_sb_watcher_state *ws, bool succeeded
 	}
 }
 
+/* =========================================================================
+ * Wave 22: Native Settings Passcode Flow Gate & Local Non-SEP Bio UI Model
+ *   - Strictly NEVER spoofs Apple SEP / Apple Pay / hardware Keychain ACL /
+ *     DTO Ratchet in kernel MiniAppleCredentialManager.
+ *   - Inside Preferences ONLY, bypasses the non-existent SEP DTO Ratchet
+ *     pre-check when DTO is disabled, and bypasses local LAContext hooks inside
+ *     LAPSPasscodePersistenceLAAdapter canRemovePasscode: so Turn Passcode Off
+ *     is never blocked by local Face/UFP opt-in.
+ *   - Pure-C Settings toggle transition table preserving SpringBoard 0-poll
+ *     invariant (idle_poll_hz == 0, os_observers == 0 whenever mode==off || !ls).
+ * ========================================================================= */
+
+#define RW_BIO_SETTINGS_MODE_OFF      0
+#define RW_BIO_SETTINGS_MODE_FACE     1
+#define RW_BIO_SETTINGS_MODE_UFP      2
+#define RW_BIO_SETTINGS_MODE_BOTH     3
+
+static inline bool
+rw_bio_should_bypass_dto_ratchet_in_settings(bool is_preferences, bool dto_enabled)
+{
+	return is_preferences && !dto_enabled;
+}
+
+static inline bool
+rw_bio_should_bypass_la_hook_in_can_remove_passcode(bool in_can_remove_passcode)
+{
+	return in_can_remove_passcode;
+}
+
+static inline const char *
+rw_bio_settings_mode_to_cstr(int mode_kind)
+{
+	if (mode_kind == RW_BIO_SETTINGS_MODE_FACE) return "face";
+	if (mode_kind == RW_BIO_SETTINGS_MODE_UFP)  return "ufp";
+	if (mode_kind == RW_BIO_SETTINGS_MODE_BOTH) return "face+ufp";
+	return "off";
+}
+
+static inline int
+rw_bio_settings_on_face_enrolled(int cur_mode)
+{
+	if (cur_mode == RW_BIO_SETTINGS_MODE_UFP || cur_mode == RW_BIO_SETTINGS_MODE_BOTH) {
+		return RW_BIO_SETTINGS_MODE_BOTH;
+	}
+	return RW_BIO_SETTINGS_MODE_FACE;
+}
+
+static inline int
+rw_bio_settings_on_face_removed(int cur_mode)
+{
+	if (cur_mode == RW_BIO_SETTINGS_MODE_BOTH || cur_mode == RW_BIO_SETTINGS_MODE_UFP) {
+		return RW_BIO_SETTINGS_MODE_UFP;
+	}
+	return RW_BIO_SETTINGS_MODE_OFF;
+}
+
+static inline int
+rw_bio_settings_on_ufp_toggled(int cur_mode, bool face_enrolled, bool on)
+{
+	bool has_face = (cur_mode == RW_BIO_SETTINGS_MODE_FACE || cur_mode == RW_BIO_SETTINGS_MODE_BOTH) &&
+	                face_enrolled;
+	if (on) {
+		return has_face ? RW_BIO_SETTINGS_MODE_BOTH : RW_BIO_SETTINGS_MODE_UFP;
+	}
+	return has_face ? RW_BIO_SETTINGS_MODE_FACE : RW_BIO_SETTINGS_MODE_OFF;
+}
+
+static inline int
+rw_bio_settings_on_app_auth_toggled(int cur_mode, bool face_enrolled, bool on)
+{
+	if (!on) {
+		return RW_BIO_SETTINGS_MODE_OFF;
+	}
+	if (cur_mode != RW_BIO_SETTINGS_MODE_OFF) {
+		if (cur_mode == RW_BIO_SETTINGS_MODE_FACE && !face_enrolled) {
+			return RW_BIO_SETTINGS_MODE_UFP;
+		}
+		if (cur_mode == RW_BIO_SETTINGS_MODE_BOTH && !face_enrolled) {
+			return RW_BIO_SETTINGS_MODE_UFP;
+		}
+		return cur_mode;
+	}
+	return face_enrolled ? RW_BIO_SETTINGS_MODE_FACE : RW_BIO_SETTINGS_MODE_UFP;
+}
+
+static inline int
+rw_bio_settings_on_lockscreen_toggled(int cur_mode, bool on, bool *ls_opt_out)
+{
+	if (ls_opt_out != NULL) {
+		*ls_opt_out = on;
+	}
+	/* Double opt-in: turning lockscreen toggle on/off NEVER silently activates mode=off */
+	return cur_mode;
+}
+
+/*
+ * Find clean insertion index for the "面容与屏下解锁（本地非 SEP）" group in
+ * PABSPasscodeLockController specifiers: immediately after the native passcode
+ * turn-on / change-passcode group (before the next PSGroupCell == 0), or 0 if empty.
+ */
+static inline size_t
+rw_bio_settings_find_insert_index(const char *const *ids, const int *cell_types, size_t count)
+{
+	if (ids == NULL || cell_types == NULL || count == 0u) {
+		return 0u;
+	}
+	size_t anchor = count;
+	for (size_t i = 0u; i < count; i++) {
+		if (ids[i] == NULL) continue;
+		if (strcmp(ids[i], "CHANGE_PASSCODE") == 0 ||
+		    strcmp(ids[i], "PASSCODE_OFF") == 0 ||
+		    strcmp(ids[i], "PASSCODE") == 0) {
+			anchor = i;
+		}
+	}
+	if (anchor == count) {
+		/* No passcode anchor found: insert after first group or at top */
+		for (size_t i = 1u; i < count; i++) {
+			if (cell_types[i] == 0) {
+				return i;
+			}
+		}
+		return count;
+	}
+	for (size_t i = anchor + 1u; i < count; i++) {
+		if (cell_types[i] == 0) {
+			return i;
+		}
+	}
+	return count;
+}
+
 #endif /* REDWOOD_BIO_UI_GEOM_H */

@@ -86,6 +86,8 @@ def run_static_checks() -> None:
         "RW_AKS_SYSTEM_HANDLE",
         "messageClients(RW_AKS_MSG_STATUS_CHANGED)",
         "messageClients(RW_AKS_MSG_FIRST_UNLOCK)",
+        "acmOldResolved",
+        "hadPasscode && isAcm && !acmOldResolved",
     ):
         assert tok in drv_txt, f"Missing required contract token {tok!r} in MiniAppleKeyStore.cpp"
 

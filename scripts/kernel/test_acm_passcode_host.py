@@ -1023,6 +1023,58 @@ main(void)
 			      sat == 1u && pr.state == RW_ACM_REQ_STATE_SATISFIED,
 			    "T9.27 right passcode satisfies after backoff expires (sat=1, state=2)");
 		}
+
+		/* Wave 22: ManagedConfiguration ACMContextSetData (dataType 5/7) bridge to AKS + strict non-passcode isolation */
+		{
+			uint8_t hMc[16];
+			auto cr = build_drcs(RW_ACM_CMD_CREATE, {});
+			CHECK(rw_acm_dispatch_drcs(&env.acm, cr.data(), cr.size(), out, sizeof(out), &outLen) == 0 && outLen == 17u,
+			    "T9.28 create MC passcode ACM context");
+			std::memcpy(hMc, out, 16);
+
+			/* Non-passcode dataType=99 MUST NOT be exposed by rw_acm_copy_passphrase */
+			std::vector<uint8_t> sd99(hMc, hMc + 16);
+			append_u32(sd99, 99u);
+			append_u32(sd99, 4u);
+			sd99.insert(sd99.end(), {'t', 'e', 's', 't'});
+			auto cmd99 = build_drcs(RW_ACM_CMD_SET_DATA, sd99);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, cmd99.data(), cmd99.size(), out, sizeof(out), &outLen) == 0,
+			    "T9.29 set non-passcode dataType=99");
+			uint8_t pbuf[64];
+			size_t plen = 0u;
+			CHECK(!rw_acm_copy_passphrase(&env.acm, hMc, 16, pbuf, sizeof(pbuf), &plen),
+			    "T9.30 rw_acm_copy_passphrase ignores non-passcode dataType=99");
+
+			/* MCExtractablePasscodeContextWrapper dataType=7 resolves cleanly */
+			std::vector<uint8_t> sd7(hMc, hMc + 16);
+			append_u32(sd7, RW_ACM_DATA_TYPE_MC_EXTRACTABLE_PASSCODE);
+			append_u32(sd7, (uint32_t)sizeof(goodPass));
+			sd7.insert(sd7.end(), goodPass, goodPass + sizeof(goodPass));
+			auto cmd7 = build_drcs(RW_ACM_CMD_SET_DATA, sd7);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, cmd7.data(), cmd7.size(), out, sizeof(out), &outLen) == 0 &&
+			      rw_acm_copy_passphrase(&env.acm, hMc, 16, pbuf, sizeof(pbuf), &plen) &&
+			      plen == sizeof(goodPass) && std::memcmp(pbuf, goodPass, sizeof(goodPass)) == 0,
+			    "T9.31 MC dataType=7 resolves exact passcode for AKS");
+
+			/* MCSecurePasscodeContextWrapper dataType=5 takes priority over dataType=7 */
+			const uint8_t secPass[] = {'9', '8', '7', '6', '5', '4'};
+			std::vector<uint8_t> sd5(hMc, hMc + 16);
+			append_u32(sd5, RW_ACM_DATA_TYPE_MC_SECURE_PASSCODE);
+			append_u32(sd5, (uint32_t)sizeof(secPass));
+			sd5.insert(sd5.end(), secPass, secPass + sizeof(secPass));
+			auto cmd5 = build_drcs(RW_ACM_CMD_SET_DATA, sd5);
+			CHECK(rw_acm_dispatch_drcs(&env.acm, cmd5.data(), cmd5.size(), out, sizeof(out), &outLen) == 0 &&
+			      rw_acm_copy_passphrase(&env.acm, hMc, 16, pbuf, sizeof(pbuf), &plen) &&
+			      plen == sizeof(secPass) && std::memcmp(pbuf, secPass, sizeof(secPass)) == 0,
+			    "T9.32 MC dataType=5 takes priority over dataType=7");
+
+			/* Delete wipes data slots so subsequent lookup fails */
+			auto del = build_drcs(RW_ACM_CMD_DELETE, std::vector<uint8_t>(hMc, hMc + 16));
+			CHECK(rw_acm_dispatch_drcs(&env.acm, del.data(), del.size(), out, sizeof(out), &outLen) == 0 &&
+			      !rw_acm_copy_passphrase(&env.acm, hMc, 16, pbuf, sizeof(pbuf), &plen),
+			    "T9.33 delete wipes MC passcode data slots");
+			rw_acm_wipe(pbuf, sizeof(pbuf));
+		}
 	}
 
 	CHECK(env.allocs == env.frees, "T10.1 zero heap leak (allocs == frees)");
