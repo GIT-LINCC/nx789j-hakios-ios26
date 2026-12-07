@@ -106,6 +106,7 @@ struct usb_ncm_ntb16_entry {
 struct usb_ncm_ntb16_builder {
     uint8_t *buf;
     uint32_t max_ntb_bytes;
+    uint32_t max_datagrams;
     uint32_t cursor;
     uint32_t count;
     uint16_t sequence;
@@ -146,8 +147,10 @@ static inline uint32_t usb_ncm_align4(uint32_t v)
 
 static inline void usb_ncm_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n)
 {
-    while (n >= 8u && ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u)) {
-        *(uint64_t *)(void *)dst = *(const uint64_t *)(const void *)src;
+    while (n >= 8u) {
+        uint64_t v;
+        __builtin_memcpy(&v, src, sizeof(v));
+        __builtin_memcpy(dst, &v, sizeof(v));
         dst += 8u;
         src += 8u;
         n -= 8u;
@@ -234,6 +237,7 @@ static inline int usb_ncm_ntb16_begin(struct usb_ncm_ntb16_builder *b,
     }
     b->buf = buf;
     b->max_ntb_bytes = max_ntb_bytes;
+    b->max_datagrams = USB_NCM_MAX_DATAGRAMS;
     /* Reserve 12B NTH16; first datagram starts at offset 14 so IP payload (14+14=28) is 4B-aligned. */
     b->cursor = USB_NCM_NTH16_LEN;
     b->count = 0u;
@@ -242,19 +246,31 @@ static inline int usb_ncm_ntb16_begin(struct usb_ncm_ntb16_builder *b,
     return USB_NCM_OK;
 }
 
+static inline void usb_ncm_ntb16_set_max_datagrams(struct usb_ncm_ntb16_builder *b,
+                                                   uint32_t max_datagrams)
+{
+    if (!b) return;
+    if (max_datagrams == 0u || max_datagrams > USB_NCM_MAX_DATAGRAMS) {
+        max_datagrams = USB_NCM_MAX_DATAGRAMS;
+    }
+    b->max_datagrams = max_datagrams;
+}
+
 /* Append one Ethernet frame to the NTB16 under construction.
  * Returns USB_NCM_OK if added, USB_NCM_ERR_NO_SPACE if full (caller keeps frame for next NTB),
  * or USB_NCM_ERR_ARG if frame length is outside Ethernet bounds. */
 static inline int usb_ncm_ntb16_add(struct usb_ncm_ntb16_builder *b,
                                     const uint8_t *frame, uint32_t frame_len)
 {
-    uint32_t dg_off, dg_end, ndp_off, ndp_len;
+    uint32_t dg_off, dg_end, ndp_off, ndp_len, max_dgrams;
 
     if (!b || !b->buf || !frame ||
         frame_len < USB_NCM_ETH_MIN_FRAME || frame_len > USB_NCM_ETH_MAX_FRAME) {
         return USB_NCM_ERR_ARG;
     }
-    if (b->count >= USB_NCM_MAX_DATAGRAMS) {
+    max_dgrams = (b->max_datagrams > 0u && b->max_datagrams <= USB_NCM_MAX_DATAGRAMS)
+                 ? b->max_datagrams : USB_NCM_MAX_DATAGRAMS;
+    if (b->count >= max_dgrams) {
         return USB_NCM_ERR_NO_SPACE;
     }
     /* NCM 1.0 §3.3.4: align (dg_off + 14) to wNdpInDivisor=4 with remainder=0 (matches Win11 UsbNcm). */

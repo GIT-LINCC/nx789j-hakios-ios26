@@ -128,11 +128,13 @@ struct dwc3_ncm_stats {
     uint64_t rx_errors;
 };
 int dwc3_ncm_enabled(const struct dwc3 *dev);
+int dwc3_ncm_configured(const struct dwc3 *dev);
 int dwc3_ncm_link_up(const struct dwc3 *dev);
 uint8_t dwc3_ncm_alt(const struct dwc3 *dev);
 uint32_t dwc3_ncm_speed_bps(const struct dwc3 *dev);
 uint32_t dwc3_ncm_generation(const struct dwc3 *dev);
 uint32_t dwc3_ncm_ntb_in_max(const struct dwc3 *dev);
+uint32_t dwc3_ncm_ntb_in_max_dgrams(const struct dwc3 *dev);
 void dwc3_ncm_refresh_link(struct dwc3 *dev);
 int dwc3_ncm_rx_ready(const struct dwc3 *dev);
 const uint8_t *dwc3_ncm_rx_peek(const struct dwc3 *dev, uint32_t *len_out);

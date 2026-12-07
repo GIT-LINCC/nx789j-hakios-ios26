@@ -279,7 +279,8 @@ static void
 parse_core_reset_ntf(struct rwnfc_ctx *ctx, const uint8_t *frame, uint32_t len)
 {
 	/* NCI 2.0 CORE_RESET_NTF: [60 00 L trigger cfg nci_ver mfr_id mfr_len mfr_info...] */
-	if (len < 8u || frame[0] != 0x60u || frame[1] != RWNFC_OID_CORE_RESET) {
+	if (len < 8u || !rwnfc_validate_frame(frame, len) ||
+	    frame[0] != 0x60u || frame[1] != RWNFC_OID_CORE_RESET) {
 		return;
 	}
 	const uint8_t *p = frame + 3u;
@@ -451,8 +452,10 @@ rwnfc_probe_ro(struct rwnfc_ctx *ctx, struct rwnfc_probe_ro *out)
 	out->irq_level = (ctx->ops.get_irq != NULL && ctx->ops.get_irq(ctx->ops.cookie)) ? 1u : 0u;
 	out->chip_hint = (uint32_t)ctx->chip_type;
 
-	/* Only probe I2C read-address ACK if chip VEN is already high (zero standby bus touches). */
-	if (out->ven_level != 0u && ctx->ops.i2c_probe_ro != NULL) {
+	/* Only probe I2C read-address ACK if chip VEN is already high AND both I2C bus lines
+	 * are pulled high (zero standby bus touches and zero clock-banging on unpowered rails). */
+	if (out->ven_level != 0u && out->sda_level != 0u && out->scl_level != 0u &&
+	    ctx->ops.i2c_probe_ro != NULL) {
 		if (ctx->ops.i2c_probe_ro(ctx->ops.cookie, RWNFC_I2C_ADDR_SN300) == 0) {
 			out->sn300_ack = 1u;
 		}
@@ -853,8 +856,12 @@ rwnfc_snapshot_info(struct rwnfc_ctx *ctx, struct rwnfc_info *out)
 	out->polling = ctx->polling ? 1u : 0u;
 	out->nci_version = ctx->nci_version;
 	out->mfr_id = ctx->mfr_id;
-	out->mfr_info_len = ctx->mfr_info_len;
-	memcpy(out->mfr_info, ctx->mfr_info, ctx->mfr_info_len);
+	uint8_t mlen = ctx->mfr_info_len <= sizeof(out->mfr_info)
+	                   ? ctx->mfr_info_len : (uint8_t)sizeof(out->mfr_info);
+	out->mfr_info_len = mlen;
+	if (mlen > 0u) {
+		memcpy(out->mfr_info, ctx->mfr_info, mlen);
+	}
 	out->max_ctrl_payload = ctx->max_ctrl_payload;
 	out->irq_level = (ctx->ops.get_irq != NULL && ctx->ops.get_irq(ctx->ops.cookie)) ? 1u : 0u;
 	out->clkreq_level = (ctx->ops.get_clkreq != NULL && ctx->ops.get_clkreq(ctx->ops.cookie)) ? 1u : 0u;
@@ -1097,12 +1104,14 @@ k_nfc_get_irq(void *c)
 	if (nfc_tlmm == 0) {
 		return false;
 	}
-	/* Enforce GPIO75 as input + pull-down + APPS eGPIO ownership matching nfc_int_active */
-	uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
-	uint32_t want = NFC_CFG_PULL_DOWN | egpio_bit(RWNFC_PIN_IRQ);
-	uint32_t mask = 3u | (0xfu << 2) | NFC_CFG_OE | NFC_CFG_EGPIO_ENABLE;
-	if ((cfg & mask) != (want & mask)) {
-		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ), want);
+	/* Strictly zero TLMM writes in standby / read-only sysctl; only enforce pinmux while powered. */
+	if (rwnfc_kern.powered) {
+		uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_IRQ));
+		uint32_t want = NFC_CFG_PULL_DOWN | egpio_bit(RWNFC_PIN_IRQ);
+		uint32_t mask = 3u | (0xfu << 2) | NFC_CFG_OE | NFC_CFG_EGPIO_ENABLE;
+		if ((cfg & mask) != (want & mask)) {
+			tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_IRQ), want);
+		}
 	}
 	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_IRQ)) & 1u) != 0u;
 }
@@ -1174,12 +1183,14 @@ k_nfc_get_clkreq(void *c)
 	if (nfc_tlmm == 0) {
 		return false;
 	}
-	/* Enforce GPIO35 as input + bias-disable + APPS eGPIO matching nfc_enable_active */
-	uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ));
-	uint32_t want = NFC_CFG_PULL_NONE | egpio_bit(RWNFC_PIN_CLKREQ);
-	uint32_t mask = 3u | (0xfu << 2) | NFC_CFG_OE | NFC_CFG_EGPIO_ENABLE;
-	if ((cfg & mask) != (want & mask)) {
-		tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ), want);
+	/* Strictly zero TLMM writes in standby / read-only sysctl; only enforce pinmux while powered. */
+	if (rwnfc_kern.powered) {
+		uint32_t cfg = tlmm_rd(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ));
+		uint32_t want = NFC_CFG_PULL_NONE | egpio_bit(RWNFC_PIN_CLKREQ);
+		uint32_t mask = 3u | (0xfu << 2) | NFC_CFG_OE | NFC_CFG_EGPIO_ENABLE;
+		if ((cfg & mask) != (want & mask)) {
+			tlmm_wr(NFC_GPIO_CFG(RWNFC_PIN_CLKREQ), want);
+		}
 	}
 	return (tlmm_rd(NFC_GPIO_IO(RWNFC_PIN_CLKREQ)) & 1u) != 0u;
 }

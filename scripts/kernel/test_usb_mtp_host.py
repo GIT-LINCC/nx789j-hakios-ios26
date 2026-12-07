@@ -198,8 +198,24 @@ def test_static_invariants() -> None:
         assert tok in pack_s, f"Missing {tok!r} in pack_t155_full_platform.py"
 
     # Zero PrivateFrameworks references in redwood_mtpd.c
-    assert "PrivateFrameworks" not in MTPD_C.read_text(encoding="utf-8")
-    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist & USB2 redlines PASS")
+    mtpd_s = MTPD_C.read_text(encoding="utf-8")
+    assert "PrivateFrameworks" not in mtpd_s
+
+    # Wave 20 MTP streaming, zero-spin & 0 Hz kqueue event invariants
+    dbg_c_s = USB_DBG_C.read_text(encoding="utf-8")
+    assert re.search(r"#define\s+QUD_MTP_EV_SLOTS\s+32u", dbg_c_s), "Missing QUD_MTP_EV_SLOTS=32u"
+    for tok in ("usb_mtp_tx_ready_flag", "usb_mtp_intr_ready_flag"):
+        assert tok in dbg_c_s, f"Missing Wave 20 MTP invariant in QcomXnuUsbDebug.c: {tok}"
+    for tok in (
+        "MTP_OP_RESET_DEVICE",
+        "MTP_OP_GET_PARTIAL_OBJECT_64",
+        "MTP_OP_SET_OBJ_PROP_VALUE",
+        "mtpd_rescan_and_notify",
+        "mtpd_parse_jpeg_exif_thumb_buf",
+        "EVFILT_VNODE",
+    ):
+        assert tok in mtpd_s, f"Missing Wave 20 MTP feature in redwood_mtpd.c: {tok}"
+    print("  [1/3] Static LF=clean, FP_ARITH=0, header/DMA parity, plist, Wave 20 & USB2 redlines PASS")
 
 
 def build_asan_harness() -> str:
@@ -482,6 +498,10 @@ static void test_dwc3_mtp_composite_and_ms_os(void) {
     push_devt(&hw, DWC3_DEVT_USBRST);
     push_devt(&hw, DWC3_DEVT_CONNECTDONE);
     assert(dwc3_poll(d, 16) >= 2);
+    /* Wave 20: pre-configuration USBRST MUST NOT inflate mtp_resets */
+    struct dwc3_mtp_stats mst0;
+    dwc3_mtp_get_stats(d, &mst0);
+    assert(mst0.resets == 0u && mst0.drops == 0u);
 
     uint8_t buf[64];
     uint32_t got = 0u;
@@ -583,6 +603,50 @@ static void test_dwc3_mtp_composite_and_ms_os(void) {
     host_ctrl_out(&hw, d, 0x02u, 1u, 0u, 0x88u, NULL, 0u, 0);
     assert(hw.clearstall_count[17] == 1u);
 
+    /* Wave 20: SET_INTERFACE(6, 0) aborts active EP15 cleanly + resets DATA0 toggle (0 drops) */
+    txp = dwc3_mtp_tx_buffer(d, &txcap);
+    assert(txp != NULL && dwc3_mtp_tx_commit(d, 512u) == 0);
+    assert(dwc3_mtp_tx_idle(d) == 0);
+    uint32_t ex15_si = hw.endxfer_count[15];
+    host_ctrl_out(&hw, d, 0x01u, 11u, 0u, 6u, NULL, 0u, 0);
+    assert(hw.endxfer_count[15] >= ex15_si + 1u && dwc3_mtp_tx_idle(d) == 1);
+    dwc3_mtp_get_stats(d, &mst0);
+    assert(mst0.drops == 0u);
+
+    /* Wave 20: dwc3_mtp_intr_send() while EP0 control transfer is in-flight defers (not dropped!) */
+    uint8_t *setup0 = hw.dma + 8192u;
+    setup0[0] = 0xA1u; setup0[1] = USB_MTP_REQ_GET_DEVICE_STATUS;
+    wr_le16(setup0 + 2u, 0u); wr_le16(setup0 + 4u, 6u); wr_le16(setup0 + 6u, 4u);
+    mock_trb(&hw, 0)->size = 0u;
+    push_depevt(&hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    uint32_t st17_before = hw.startxfer_count[17];
+    assert(dwc3_mtp_intr_send(d, ev16, 16u) == 0);
+    assert(hw.startxfer_count[17] == st17_before); /* deferred while EP0 busy! */
+    /* Complete EP0 DATA + STATUS -> deferred Intr IN pumps immediately */
+    push_depevt(&hw, 1, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_DATA);
+    assert(dwc3_poll(d, 16) >= 1);
+    mock_trb(&hw, 1)->size = 0u;
+    push_depevt(&hw, 1, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    push_depevt(&hw, 0, DWC3_DEPEVT_XFERNOTREADY, DEPEVT_STATUS_CONTROL_STATUS);
+    assert(dwc3_poll(d, 16) >= 1);
+    mock_trb(&hw, 0)->size = 0u;
+    push_depevt(&hw, 0, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+    assert(hw.startxfer_count[17] == st17_before + 1u);
+    mock_trb(&hw, 17)->size = 0u;
+    push_depevt(&hw, 17, DWC3_DEPEVT_XFERCOMPLETE, 0);
+    assert(dwc3_poll(d, 16) >= 1);
+
+    /* Wave 20: configured USBRST DOES increment mtp_resets by 1 */
+    uint64_t resets_before = mst0.resets;
+    push_devt(&hw, DWC3_DEVT_USBRST);
+    push_devt(&hw, DWC3_DEVT_CONNECTDONE);
+    assert(dwc3_poll(d, 16) >= 2);
+    dwc3_mtp_get_stats(d, &mst0);
+    assert(mst0.resets == resets_before + 1u);
+
     /* Verify USB2 redlines untouched */
     assert((hw.regs[DWC3_GUSB2PHYCFG(0) / 4u] & (DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8))) == 0u);
     assert((hw.regs[DWC3_DCFG / 4u] & DWC3_DCFG_LPM_CAP) == 0u);
@@ -649,6 +713,9 @@ struct mock_mtp_bus {
     size_t   rx_len;
     size_t   rx_pos;
     int      inject_reset_once;
+    int      inject_tx_sync_timeout_once;
+    uint32_t last_sync_tmo_ms;
+    uint32_t flush_cnt;
 
     uint8_t *cur_tx;
     size_t   cur_tx_len;
@@ -657,6 +724,10 @@ struct mock_mtp_bus {
     struct xfer_rec xfers[64];
     uint32_t xfer_cnt;
     uint32_t mps;
+
+    uint8_t  events[64][28];
+    size_t   event_lens[64];
+    uint32_t event_cnt;
 };
 
 static void bus_reset_tx(struct mock_mtp_bus *b) {
@@ -716,7 +787,12 @@ static ssize_t mock_bus_write(void *vctx, const void *buf, size_t len) {
 
 static int mock_bus_tx_sync(void *vctx, uint32_t send_zlp, uint32_t timeout_ms) {
     struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
-    (void)timeout_ms;
+    b->last_sync_tmo_ms = timeout_ms;
+    if (b->inject_tx_sync_timeout_once) {
+        b->inject_tx_sync_timeout_once = 0;
+        b->cur_tx_len = 0u;
+        return -ETIMEDOUT;
+    }
     assert(b->xfer_cnt < 64u);
     struct xfer_rec *xr = &b->xfers[b->xfer_cnt++];
     xr->len = b->cur_tx_len;
@@ -731,6 +807,18 @@ static int mock_bus_tx_sync(void *vctx, uint32_t send_zlp, uint32_t timeout_ms) 
 static int mock_bus_flush(void *vctx) {
     struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
     b->rx_pos = b->rx_len;
+    b->flush_cnt++;
+    return 0;
+}
+
+static int mock_bus_send_event(void *vctx, const void *buf, size_t len) {
+    struct mock_mtp_bus *b = (struct mock_mtp_bus *)vctx;
+    if (!buf || len == 0u || len > 28u) return -EINVAL;
+    if (b->event_cnt < 64u) {
+        memcpy(b->events[b->event_cnt], buf, len);
+        b->event_lens[b->event_cnt] = len;
+        b->event_cnt++;
+    }
     return 0;
 }
 
@@ -1065,6 +1153,283 @@ static void test_mtpd_wpd_e2e_and_security(void) {
     printf("  [2B] REAL redwood_mtpd.c WpdMtp.dll E2E + ZLP + 1.5MiB stream + sandbox security + 10k fuzz PASS\n");
 }
 
+static void wr_u16_end(uint8_t *p, uint16_t v, bool le) {
+    if (le) { p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)(v >> 8); }
+    else    { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xffu); }
+}
+static void wr_u32_end(uint8_t *p, uint32_t v, bool le) {
+    if (le) {
+        p[0] = (uint8_t)(v & 0xffu); p[1] = (uint8_t)((v >> 8) & 0xffu);
+        p[2] = (uint8_t)((v >> 16) & 0xffu); p[3] = (uint8_t)(v >> 24);
+    } else {
+        p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)((v >> 16) & 0xffu);
+        p[2] = (uint8_t)((v >> 8) & 0xffu); p[3] = (uint8_t)(v & 0xffu);
+    }
+}
+
+static size_t build_test_exif_jpeg(uint8_t *out, size_t cap, bool le,
+                                   const uint8_t *thumb, uint32_t thumb_len) {
+    uint32_t tiff_len = 44u + thumb_len;
+    uint32_t seg_len = 8u + tiff_len;
+    size_t total = 2u + 2u + seg_len + 2u;
+    assert(total <= cap && seg_len <= 0xffffu);
+    memset(out, 0, total);
+    out[0] = 0xFFu; out[1] = 0xD8u;
+    out[2] = 0xFFu; out[3] = 0xE1u;
+    out[4] = (uint8_t)(seg_len >> 8); out[5] = (uint8_t)(seg_len & 0xffu);
+    memcpy(out + 6u, "Exif\0\0", 6u);
+    uint8_t *tiff = out + 12u;
+    tiff[0] = le ? 'I' : 'M'; tiff[1] = le ? 'I' : 'M';
+    wr_u16_end(tiff + 2u, 0x002Au, le);
+    wr_u32_end(tiff + 4u, 8u, le);  /* IFD0 offset */
+    wr_u16_end(tiff + 8u, 0u, le);  /* n0 = 0 */
+    wr_u32_end(tiff + 10u, 14u, le);/* IFD1 offset */
+    wr_u16_end(tiff + 14u, 2u, le); /* n1 = 2 */
+    /* Tag 0x0201: JPEGInterchangeFormat */
+    wr_u16_end(tiff + 16u, 0x0201u, le); wr_u16_end(tiff + 18u, 4u, le);
+    wr_u32_end(tiff + 20u, 1u, le);      wr_u32_end(tiff + 24u, 44u, le);
+    /* Tag 0x0202: JPEGInterchangeFormatLength */
+    wr_u16_end(tiff + 28u, 0x0202u, le); wr_u16_end(tiff + 30u, 4u, le);
+    wr_u32_end(tiff + 32u, 1u, le);      wr_u32_end(tiff + 36u, thumb_len, le);
+    wr_u32_end(tiff + 40u, 0u, le);
+    memcpy(tiff + 44u, thumb, thumb_len);
+    out[total - 2u] = 0xFFu; out[total - 1u] = 0xD9u;
+    return total;
+}
+
+static void test_wave20_mtp_events_exif_rename_partial64_and_recovery(void) {
+    char tmpl[] = "/tmp/nx789j_mtp_w20_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+
+    char dcim[512], dl[512], a100[512], a101[512], p[1024], outside[512];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    snprintf(a100, sizeof(a100), "%s/DCIM/100APPLE", root);
+    snprintf(a101, sizeof(a101), "%s/DCIM/101APPLE", root);
+    snprintf(outside, sizeof(outside), "%s/outside.txt", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0 && mkdir(a100, 0755) == 0);
+    write_file_bytes(outside, (const uint8_t *)"SECRET", 6u);
+
+    /* 128 KiB file for GetPartialObject64 + dynamic RWMTP_TX_SYNC_MAX_MS check */
+    const size_t big_sz = 131072u;
+    uint8_t *big = (uint8_t *)malloc(big_sz);
+    assert(big != NULL);
+    for (size_t i = 0u; i < big_sz; ++i) big[i] = (uint8_t)((i * 19u + 5u) & 0xffu);
+    snprintf(p, sizeof(p), "%s/CLIP.MP4", a100);
+    write_file_bytes(p, big, big_sz);
+    snprintf(p, sizeof(p), "%s/note.txt", dl);
+    write_file_bytes(p, (const uint8_t *)"hello", 5u);
+    snprintf(p, sizeof(p), "%s/existing.txt", dl);
+    write_file_bytes(p, (const uint8_t *)"keep", 4u);
+
+    struct mock_mtp_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    bus.mps = 512u;
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = mock_bus_read, .write_fn = mock_bus_write,
+        .tx_sync_fn = mock_bus_tx_sync, .flush_fn = mock_bus_flush,
+        .get_status_fn = mock_bus_status, .send_event_fn = mock_bus_send_event,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL);
+    assert(mtpd_init_ctx(ctx, &io, dcim, dl, "NX789J (iOS)") == 0);
+
+    uint32_t sid = 1u;
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 1u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+
+    uint32_t q_all[3] = { 0xFFFFFFFFu, 0u, 0u };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_HANDLES, 2u, 3u, q_all, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    uint32_t h_clip = 0u, h_note = 0u;
+    uint32_t cnt = rd_le32(bus.xfers[0].data + 12u);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        uint32_t h = rd_le32(bus.xfers[0].data + 16u + i * 4u);
+        struct mtpd_obj *o = mtpd_find_obj(ctx, h);
+        if (o && strcmp(o->name, "CLIP.MP4") == 0) h_clip = h;
+        if (o && strcmp(o->name, "note.txt") == 0) h_note = h;
+    }
+    assert(h_clip && h_note);
+
+    /* 1. Real-time incremental camera capture events: ObjectAdded(0x4002), InfoChanged(0x4007), Removed(0x4003) */
+    uint8_t thumb128[128];
+    for (size_t i = 0u; i < sizeof(thumb128); ++i) thumb128[i] = (uint8_t)(0x20u + (i & 0x7fu));
+    thumb128[0] = 0xFFu; thumb128[1] = 0xD8u; thumb128[126] = 0xFFu; thumb128[127] = 0xD9u;
+    uint8_t exif_le[512], exif_be[512];
+    size_t exif_le_len = build_test_exif_jpeg(exif_le, sizeof(exif_le), true, thumb128, sizeof(thumb128));
+    size_t exif_be_len = build_test_exif_jpeg(exif_be, sizeof(exif_be), false, thumb128, sizeof(thumb128));
+
+    assert(mkdir(a101, 0755) == 0);
+    char jpg_new[1024], jpg_be[1024], bad_lnk[1024];
+    snprintf(jpg_new, sizeof(jpg_new), "%s/IMG_NEW.JPG", a101);
+    snprintf(jpg_be, sizeof(jpg_be), "%s/IMG_BE.JPG", a101);
+    snprintf(bad_lnk, sizeof(bad_lnk), "%s/evil.jpg", a101);
+    write_file_bytes(jpg_new, exif_le, exif_le_len);
+    write_file_bytes(jpg_be, exif_be, exif_be_len);
+    assert(symlink(outside, bad_lnk) == 0);
+
+    bus.event_cnt = 0u;
+    int em = mtpd_rescan_and_notify(ctx, MTP_STORAGE_DCIM);
+    assert(em == 3 && bus.event_cnt == 3u); /* 101APPLE + IMG_NEW.JPG + IMG_BE.JPG; symlink ignored! */
+    uint32_t h_new = 0u, h_be = 0u;
+    for (uint32_t e = 0u; e < bus.event_cnt; ++e) {
+        assert(bus.event_lens[e] == 16u);
+        assert(rd_le32(bus.events[e] + 0u) == 16u);
+        assert(rd_le16(bus.events[e] + 4u) == MTP_CONTAINER_EVENT);
+        assert(rd_le16(bus.events[e] + 6u) == MTP_EV_OBJECT_ADDED);
+        assert(rd_le32(bus.events[e] + 8u) == 0xFFFFFFFFu);
+        uint32_t eh = rd_le32(bus.events[e] + 12u);
+        struct mtpd_obj *o = mtpd_find_obj(ctx, eh);
+        assert(o != NULL && strcmp(o->name, "evil.jpg") != 0);
+        if (strcmp(o->name, "IMG_NEW.JPG") == 0) h_new = eh;
+        if (strcmp(o->name, "IMG_BE.JPG") == 0) h_be = eh;
+    }
+    assert(h_new && h_be);
+    /* Second rescan with no changes -> 0 spurious events! */
+    assert(mtpd_rescan_and_notify(ctx, MTP_STORAGE_DCIM) == 0);
+
+    /* 2. EXIF IFD1 JPEG thumbnail in GetObjectInfo & GetThumb (LE & BE) + 1,000-step EXIF fuzz */
+    for (int k = 0; k < 2; ++k) {
+        uint32_t hj = (k == 0) ? h_new : h_be;
+        run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_INFO, 10u + (uint32_t)k, 1u, &hj, NULL, 0u);
+        assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+        assert(rd_le16(bus.xfers[0].data + 24u) == MTP_FMT_EXIF_JPEG); /* ThumbFormat */
+        assert(rd_le32(bus.xfers[0].data + 26u) == sizeof(thumb128));  /* ThumbCompressedSize */
+
+        run_cmd(ctx, &bus, MTP_OP_GET_THUMB, 12u + (uint32_t)k, 1u, &hj, NULL, 0u);
+        assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+        assert(bus.xfers[0].len == 12u + sizeof(thumb128));
+        assert(memcmp(bus.xfers[0].data + 12u, thumb128, sizeof(thumb128)) == 0);
+    }
+    for (uint32_t f = 0u; f < 1000u; ++f) {
+        uint8_t mut[256];
+        size_t ml = (size_t)(next_u64() % sizeof(mut));
+        if ((f & 1u) == 0u && ml >= 32u) {
+            size_t cpy = ml < exif_le_len ? ml : exif_le_len;
+            memcpy(mut, exif_le, cpy);
+            mut[next_u64() % cpy] ^= (uint8_t)((next_u64() & 0xffu) | 1u);
+            ml = cpy;
+        } else {
+            for (size_t i = 0u; i < ml; ++i) mut[i] = (uint8_t)next_u64();
+        }
+        size_t to = 0u; uint32_t tl = 0u;
+        if (mtpd_parse_jpeg_exif_thumb_buf(mut, ml, &to, &tl)) {
+            assert(to <= ml && tl <= ml - to && mut[to] == 0xFFu && mut[to + 1u] == 0xD8u);
+        }
+    }
+
+    /* Modify IMG_NEW.JPG size -> ObjectInfoChanged (0x4007), then delete -> ObjectRemoved (0x4003) */
+    uint8_t grown[600];
+    memcpy(grown, exif_le, exif_le_len);
+    memset(grown + exif_le_len, 0, sizeof(grown) - exif_le_len);
+    write_file_bytes(jpg_new, grown, sizeof(grown));
+    bus.event_cnt = 0u;
+    assert(mtpd_rescan_and_notify(ctx, MTP_STORAGE_DCIM) == 1 && bus.event_cnt == 1u);
+    assert(rd_le16(bus.events[0] + 6u) == MTP_EV_OBJECT_INFO_CHANGED && rd_le32(bus.events[0] + 12u) == h_new);
+
+    assert(unlink(jpg_new) == 0);
+    bus.event_cnt = 0u;
+    assert(mtpd_rescan_and_notify(ctx, MTP_STORAGE_DCIM) == 1 && bus.event_cnt == 1u);
+    assert(rd_le16(bus.events[0] + 6u) == MTP_EV_OBJECT_REMOVED && rd_le32(bus.events[0] + 12u) == h_new);
+
+    /* 3. GetPartialObject64 (0x95C1) + dynamic RWMTP_TX_SYNC_MAX_MS (>= 64 KiB) */
+    uint32_t p64[4] = { h_clip, 8192u, 0u, 70000u };
+    uint32_t got64 = 0u;
+    run_cmd(ctx, &bus, MTP_OP_GET_PARTIAL_OBJECT_64, 20u, 4u, p64, NULL, 0u);
+    assert(resp_code_of(&bus, &got64) == MTP_RESP_OK && got64 == 70000u);
+    assert(bus.xfers[0].len == 12u + 70000u && memcmp(bus.xfers[0].data + 12u, big + 8192u, 70000u) == 0);
+    /* Response container (12B) resets last_sync_tmo_ms to DEFAULT; check big GetObject tx_sync timeout via inject */
+    assert(bus.last_sync_tmo_ms == RWMTP_TX_SYNC_DEFAULT_MS);
+    bus.inject_tx_sync_timeout_once = 1;
+    uint32_t fl_before = bus.flush_cnt;
+    uint32_t get_p[1] = { h_clip };
+    {
+        uint8_t pkt[16];
+        wr_le32(pkt, 16u); wr_le16(pkt + 4u, MTP_CONTAINER_CMD);
+        wr_le16(pkt + 6u, MTP_OP_GET_OBJECT); wr_le32(pkt + 8u, 21u); wr_le32(pkt + 12u, get_p[0]);
+        bus_reset_tx(&bus); bus_set_rx(&bus, pkt, sizeof(pkt));
+        assert(mtpd_step(ctx) == -ETIMEDOUT);
+        assert(bus.last_sync_tmo_ms == RWMTP_TX_SYNC_MAX_MS); /* >= 64 KiB used 10s sync timeout! */
+        assert(ctx->session_open == 0u && bus.flush_cnt > fl_before);
+    }
+
+    /* Re-open session & verify SetObjectPropValue (0x9804) safe rename + traversal/collision guard */
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 22u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJECT_HANDLES, 23u, 3u, q_all, NULL, 0u);
+    h_note = 0u;
+    cnt = rd_le32(bus.xfers[0].data + 12u);
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        uint32_t h = rd_le32(bus.xfers[0].data + 16u + i * 4u);
+        struct mtpd_obj *o = mtpd_find_obj(ctx, h);
+        if (o && strcmp(o->name, "note.txt") == 0) h_note = h;
+    }
+    assert(h_note != 0u);
+    uint32_t opd_fn[2] = { MTP_OPROP_OBJECT_FILENAME, MTP_FMT_TEXT };
+    run_cmd(ctx, &bus, MTP_OP_GET_OBJ_PROP_DESC, 24u, 2u, opd_fn, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && bus.xfers[0].data[16] == 1u); /* GetSet == 1 */
+
+    struct mtpd_buf rnb;
+    mbuf_init(&rnb); mbuf_put_ptp_str(&rnb, "renamed_ok.txt");
+    uint32_t sp[2] = { h_note, MTP_OPROP_OBJECT_FILENAME };
+    run_cmd(ctx, &bus, MTP_OP_SET_OBJ_PROP_VALUE, 25u, 2u, sp, rnb.data, rnb.len);
+    mbuf_free(&rnb);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    struct stat chk;
+    snprintf(p, sizeof(p), "%s/renamed_ok.txt", dl); assert(lstat(p, &chk) == 0);
+    snprintf(p, sizeof(p), "%s/note.txt", dl);       assert(lstat(p, &chk) != 0);
+
+    /* Reject traversal & collision renames */
+    mbuf_init(&rnb); mbuf_put_ptp_str(&rnb, "../escape.txt");
+    run_cmd(ctx, &bus, MTP_OP_SET_OBJ_PROP_VALUE, 26u, 2u, sp, rnb.data, rnb.len);
+    mbuf_free(&rnb);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_ACCESS_DENIED);
+    mbuf_init(&rnb); mbuf_put_ptp_str(&rnb, "existing.txt");
+    run_cmd(ctx, &bus, MTP_OP_SET_OBJ_PROP_VALUE, 27u, 2u, sp, rnb.data, rnb.len);
+    mbuf_free(&rnb);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_ACCESS_DENIED);
+
+    /* 4. Aborted SendObject mid-stream unlinks partial file & deletes handle atomically */
+    struct mtpd_buf oi;
+    build_objinfo(&oi, MTP_FMT_UNDEFINED, 65536u, "partial_abort.bin");
+    uint32_t send_p[2] = { MTP_STORAGE_DOWNLOADS, 0u };
+    run_cmd(ctx, &bus, MTP_OP_SEND_OBJECT_INFO, 28u, 2u, send_p, oi.data, oi.len);
+    mbuf_free(&oi);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK);
+    {
+        uint8_t trunc_pkt[12 + 12 + 64];
+        memset(trunc_pkt, 0, sizeof(trunc_pkt));
+        wr_le32(trunc_pkt, 12u); wr_le16(trunc_pkt + 4u, MTP_CONTAINER_CMD);
+        wr_le16(trunc_pkt + 6u, MTP_OP_SEND_OBJECT); wr_le32(trunc_pkt + 8u, 29u);
+        wr_le32(trunc_pkt + 12u, 12u + 65536u); wr_le16(trunc_pkt + 16u, MTP_CONTAINER_DATA);
+        wr_le16(trunc_pkt + 18u, MTP_OP_SEND_OBJECT); wr_le32(trunc_pkt + 20u, 29u);
+        bus_reset_tx(&bus); bus_set_rx(&bus, trunc_pkt, sizeof(trunc_pkt));
+        assert(mtpd_step(ctx) == -EPIPE);
+        snprintf(p, sizeof(p), "%s/partial_abort.bin", dl);
+        assert(lstat(p, &chk) != 0); /* partial file atomically unlinked! */
+        assert(ctx->session_open == 0u);
+    }
+
+    /* 5. ResetDevice (0x1010) closes session cleanly and replies OK */
+    run_cmd(ctx, &bus, MTP_OP_OPEN_SESSION, 30u, 1u, &sid, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && ctx->session_open == 1u);
+    run_cmd(ctx, &bus, MTP_OP_RESET_DEVICE, 31u, 0u, NULL, NULL, 0u);
+    assert(resp_code_of(&bus, NULL) == MTP_RESP_OK && ctx->session_open == 0u);
+
+    mtpd_destroy_ctx(ctx);
+    free(ctx);
+    bus_free(&bus);
+    free(big);
+
+    snprintf(p, sizeof(p), "%s/CLIP.MP4", a100); unlink(p); rmdir(a100);
+    unlink(jpg_be); unlink(bad_lnk); rmdir(a101); rmdir(dcim);
+    snprintf(p, sizeof(p), "%s/renamed_ok.txt", dl); unlink(p);
+    snprintf(p, sizeof(p), "%s/existing.txt", dl); unlink(p); rmdir(dl);
+    unlink(outside); rmdir(root);
+    printf("  [2D] Wave 20 MTP ObjectAdded/InfoChanged/Removed + EXIF thumb + Partial64 + rename + abort cleanup PASS\n");
+}
+
 static void test_xnu_mtp_wait_guards(void) {
     assert(rwmtp_read_should_skip_wait(1u, 1u, 0u, 1, 1u, 1u, 0u, 0u) == false);
     assert(rwmtp_read_should_skip_wait(2u, 1u, 0u, 1, 1u, 1u, 0u, 0u) == true);
@@ -1095,6 +1460,7 @@ static void test_xnu_mtp_wait_guards(void) {
 int main(void) {
     test_dwc3_mtp_composite_and_ms_os();
     test_mtpd_wpd_e2e_and_security();
+    test_wave20_mtp_events_exif_rename_partial64_and_recovery();
     test_xnu_mtp_wait_guards();
     printf("ALL_MTP_ASAN_TESTS_PASSED\n");
     return 0;
@@ -1104,7 +1470,11 @@ int main(void) {
 
 def build_tsan_harness() -> str:
     return r"""
+#define RWMTP_HOST_TEST 1
+#define RWMTPD_HOST_TEST 1
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#define _XOPEN_SOURCE 700
 #include <assert.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -1113,10 +1483,11 @@ def build_tsan_harness() -> str:
 #include <string.h>
 
 #include "UsbMtp.h"
+#include "redwood_mtpd.c"
 
 #define RING_BYTES 262144u
 #define RING_MASK  (RING_BYTES - 1u)
-#define EV_SLOTS   4u
+#define EV_SLOTS   32u
 #define EV_MASK    (EV_SLOTS - 1u)
 #define TOTAL_OPS  100000u
 
@@ -1138,6 +1509,8 @@ static struct mtp_ev_ring ev_ring;
 static volatile uint32_t active_flag = 1u;
 static volatile uint32_t zlp_req = 0u;
 static volatile uint32_t tx_idle_flag = 1u;
+static volatile uint32_t tx_ready_flag = 1u;
+static volatile uint32_t intr_ready_flag = 1u;
 static volatile uint32_t tx_flush_req = 0u;
 static uint32_t tx_flush_ack = 0u;
 static volatile uint32_t gen_cnt = 1u;
@@ -1208,14 +1581,17 @@ static void *worker_thread(void *arg) {
         uint32_t et = __atomic_load_n(&ev_ring.tail, __ATOMIC_RELAXED);
         uint32_t eh = __atomic_load_n(&ev_ring.head, __ATOMIC_ACQUIRE);
         if (eh != et) {
+            __atomic_store_n(&intr_ready_flag, 0u, __ATOMIC_SEQ_CST);
             volatile uint16_t l = ev_ring.len[et & EV_MASK];
             (void)l;
             __atomic_store_n(&ev_ring.tail, et + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&intr_ready_flag, 1u, __ATOMIC_SEQ_CST);
         }
 
         uint32_t idle = (spsc_used(&tx_spsc) == 0u &&
                          __atomic_load_n(&zlp_req, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
         __atomic_store_n(&tx_idle_flag, idle, __ATOMIC_RELEASE);
+        __atomic_store_n(&tx_ready_flag, idle, __ATOMIC_SEQ_CST);
         if ((i & 4095u) == 0u) {
             __atomic_add_fetch(&gen_cnt, 1u, __ATOMIC_RELEASE);
         }
@@ -1282,6 +1658,8 @@ static void *stats_reader_thread(void *arg) {
     while (!__atomic_load_n(&stop_all, __ATOMIC_ACQUIRE)) {
         sink += __atomic_load_n(&active_flag, __ATOMIC_ACQUIRE);
         sink += __atomic_load_n(&tx_idle_flag, __ATOMIC_ACQUIRE);
+        sink += __atomic_load_n(&tx_ready_flag, __ATOMIC_ACQUIRE);
+        sink += __atomic_load_n(&intr_ready_flag, __ATOMIC_ACQUIRE);
         sink += __atomic_load_n(&gen_cnt, __ATOMIC_ACQUIRE);
         sink += __atomic_load_n(&cancel_cnt, __ATOMIC_ACQUIRE);
         sink += __atomic_load_n(&rx_bytes_stat, __ATOMIC_RELAXED);
@@ -1290,6 +1668,109 @@ static void *stats_reader_thread(void *arg) {
     }
     assert(sink > 0u);
     return NULL;
+}
+
+struct tsan_mtpd_bus {
+    uint8_t  rx[64];
+    size_t   rx_len;
+    size_t   rx_pos;
+    uint32_t ev_cnt;
+};
+static ssize_t tsan_mtpd_read(void *v, void *buf, size_t len) {
+    struct tsan_mtpd_bus *b = (struct tsan_mtpd_bus *)v;
+    size_t av = b->rx_len - b->rx_pos;
+    if (!av) { errno = EPIPE; return -1; }
+    size_t tk = len < av ? len : av;
+    memcpy(buf, b->rx + b->rx_pos, tk);
+    b->rx_pos += tk;
+    return (ssize_t)tk;
+}
+static ssize_t tsan_mtpd_write(void *v, const void *buf, size_t len) { (void)v; (void)buf; return (ssize_t)len; }
+static int tsan_mtpd_sync(void *v, uint32_t zlp, uint32_t tmo) { (void)v; (void)zlp; (void)tmo; return 0; }
+static int tsan_mtpd_flush(void *v) { struct tsan_mtpd_bus *b = (struct tsan_mtpd_bus *)v; b->rx_pos = b->rx_len; return 0; }
+static int tsan_mtpd_status(void *v, struct rwmtp_status *out) { (void)v; memset(out, 0, sizeof(*out)); out->enabled = 1u; out->active = 1u; out->max_packet = 512u; return 0; }
+static int tsan_mtpd_ev(void *v, const void *buf, size_t len) {
+    struct tsan_mtpd_bus *b = (struct tsan_mtpd_bus *)v;
+    (void)buf; (void)len;
+    __atomic_add_fetch(&b->ev_cnt, 1u, __ATOMIC_RELAXED);
+    return 0;
+}
+
+struct tsan_mtpd_shared {
+    struct mtpd_ctx *ctx;
+    char dcim[512];
+    volatile uint32_t done;
+};
+
+static void *mtpd_watcher_tsan_thread(void *arg) {
+    struct tsan_mtpd_shared *sh = (struct tsan_mtpd_shared *)arg;
+    char fp[640];
+    for (unsigned i = 0u; i < 60u; ++i) {
+        if (i >= 16u && __atomic_load_n(&sh->done, __ATOMIC_ACQUIRE)) break;
+        snprintf(fp, sizeof(fp), "%s/IMG_%04u.JPG", sh->dcim, i & 7u);
+        int fd = open(fp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) { ssize_t wr = write(fd, "ABCD", 4u); (void)wr; close(fd); }
+        (void)mtpd_rescan_and_notify(sh->ctx, MTP_STORAGE_DCIM);
+        if ((i & 3u) == 3u) (void)unlink(fp);
+        (void)mtpd_rescan_and_notify(sh->ctx, MTP_STORAGE_DCIM);
+    }
+    return NULL;
+}
+
+static void run_mtpd_concurrent_tsan(void) {
+    char tmpl[] = "/tmp/nx789j_mtp_tsan_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    assert(root != NULL);
+    char dcim[512], dl[512];
+    snprintf(dcim, sizeof(dcim), "%s/DCIM", root);
+    snprintf(dl, sizeof(dl), "%s/Downloads", root);
+    assert(mkdir(dcim, 0755) == 0 && mkdir(dl, 0755) == 0);
+
+    struct tsan_mtpd_bus bus;
+    memset(&bus, 0, sizeof(bus));
+    struct mtpd_transport io = {
+        .ctx = &bus, .read_fn = tsan_mtpd_read, .write_fn = tsan_mtpd_write,
+        .tx_sync_fn = tsan_mtpd_sync, .flush_fn = tsan_mtpd_flush,
+        .get_status_fn = tsan_mtpd_status, .send_event_fn = tsan_mtpd_ev,
+    };
+    struct mtpd_ctx *ctx = (struct mtpd_ctx *)calloc(1u, sizeof(*ctx));
+    assert(ctx != NULL && mtpd_init_ctx(ctx, &io, dcim, dl, "NX789J") == 0);
+
+    /* OpenSession(1) + initial scan */
+    wr_le32(bus.rx, 16u); wr_le16(bus.rx + 4u, MTP_CONTAINER_CMD);
+    wr_le16(bus.rx + 6u, MTP_OP_OPEN_SESSION); wr_le32(bus.rx + 8u, 1u); wr_le32(bus.rx + 12u, 1u);
+    bus.rx_len = 16u; bus.rx_pos = 0u;
+    assert(mtpd_step(ctx) == 0);
+
+    wr_le32(bus.rx, 24u); wr_le16(bus.rx + 4u, MTP_CONTAINER_CMD);
+    wr_le16(bus.rx + 6u, MTP_OP_GET_OBJECT_HANDLES); wr_le32(bus.rx + 8u, 2u);
+    wr_le32(bus.rx + 12u, 0xFFFFFFFFu); wr_le32(bus.rx + 16u, 0u); wr_le32(bus.rx + 20u, 0u);
+    bus.rx_len = 24u; bus.rx_pos = 0u;
+    assert(mtpd_step(ctx) == 0);
+
+    struct tsan_mtpd_shared sh;
+    memset(&sh, 0, sizeof(sh));
+    sh.ctx = ctx;
+    snprintf(sh.dcim, sizeof(sh.dcim), "%s", dcim);
+    pthread_t wt;
+    assert(pthread_create(&wt, NULL, mtpd_watcher_tsan_thread, &sh) == 0);
+
+    for (uint32_t i = 0u; i < 120u; ++i) {
+        wr_le32(bus.rx, 24u); wr_le16(bus.rx + 4u, MTP_CONTAINER_CMD);
+        wr_le16(bus.rx + 6u, MTP_OP_GET_OBJECT_HANDLES); wr_le32(bus.rx + 8u, 10u + i);
+        wr_le32(bus.rx + 12u, MTP_STORAGE_DCIM); wr_le32(bus.rx + 16u, 0u); wr_le32(bus.rx + 20u, 0u);
+        bus.rx_len = 24u; bus.rx_pos = 0u;
+        assert(mtpd_step(ctx) == 0);
+    }
+    __atomic_store_n(&sh.done, 1u, __ATOMIC_RELEASE);
+    assert(pthread_join(wt, NULL) == 0);
+    assert(__atomic_load_n(&ctx->events_sent, __ATOMIC_RELAXED) > 0u);
+    mtpd_destroy_ctx(ctx);
+    free(ctx);
+
+    char fp[640];
+    for (unsigned i = 0u; i < 8u; ++i) { snprintf(fp, sizeof(fp), "%s/IMG_%04u.JPG", dcim, i); unlink(fp); }
+    rmdir(dcim); rmdir(dl); rmdir(root);
 }
 
 int main(void) {
@@ -1306,6 +1787,7 @@ int main(void) {
     }
     assert(__atomic_load_n(&rx_bytes_stat, __ATOMIC_RELAXED) > 0u);
     assert(__atomic_load_n(&tx_bytes_stat, __ATOMIC_RELAXED) > 0u);
+    run_mtpd_concurrent_tsan();
     printf("ALL_MTP_TSAN_TESTS_PASSED\n");
     return 0;
 }
@@ -1338,7 +1820,7 @@ def main() -> int:
         for label, cc in compilers:
             bin_asan = tmp / f"mtp_asan_{label}"
             cmd_asan = [
-                cc, "-std=gnu11", "-O2", "-g",
+                cc, "-std=gnu11", "-O2", "-g", "-pthread",
                 "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                 "-DDWC3_ENABLE_NCM=1", "-DDWC3_ENABLE_MTP=1",
                 "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
@@ -1359,7 +1841,7 @@ def main() -> int:
             bin_tsan = tmp / f"mtp_tsan_{label}"
             cmd_tsan = [
                 cc, "-std=gnu11", "-O1", "-g", "-pthread",
-                "-Wall", "-Wextra", "-Werror",
+                "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                 "-fsanitize=thread", "-fno-omit-frame-pointer",
                 *inc_args, str(tsan_c), "-o", str(bin_tsan),
             ]

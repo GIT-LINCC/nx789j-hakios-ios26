@@ -289,21 +289,28 @@ rwdrd_pmic_glink_rx(struct rwdrd_ctx *ctx, const uint8_t *data, uint32_t len)
 			if (ctx->ucsi.last_ret_code == 0u) {
 				ctx->ucsi.version = rd_le16(ubuf + 0);
 				ctx->ucsi.cci = rd_le32(ubuf + 4);
-				uint32_t cci_len = (ctx->ucsi.cci >> 8) & 0xffu;
-				if (ctx->ucsi_pending_cmd == RWPD_UCSI_CMD_GET_PDOS &&
-				    cci_len >= 4u && cci_len <= 16u && (cci_len & 3u) == 0u &&
-				    (16u + cci_len) <= buf_sz) {
-					uint32_t raw_pdos[4];
-					uint8_t n_pdos = (uint8_t)(cci_len / 4u);
-					for (uint8_t i = 0u; i < n_pdos; i++) {
-						raw_pdos[i] = rd_le32(ubuf + 16u + (uint32_t)i * 4u);
-					}
-					rwpd_ingest_ucsi_pdos(ctx, raw_pdos, n_pdos, true);
+				/* Reject Busy (bit 28) or Error (bit 30) CCI before parsing MESSAGE_IN. */
+				if ((ctx->ucsi.cci & ((1u << 28) | (1u << 30))) != 0u) {
 					ctx->ucsi_pending_cmd = 0u;
-				} else if (cci_len >= 9u && (16u + 9u) <= buf_sz) {
-					rwpd_ingest_ucsi_con_status(ctx, ubuf + 16u,
-					    cci_len <= (buf_sz - 16u) ? cci_len : (buf_sz - 16u));
+				} else {
+					uint32_t cci_len = (ctx->ucsi.cci >> 8) & 0xffu;
+					if (ctx->ucsi_pending_cmd == RWPD_UCSI_CMD_GET_PDOS &&
+					    cci_len >= 4u && cci_len <= 16u && (cci_len & 3u) == 0u &&
+					    (16u + cci_len) <= buf_sz) {
+						uint32_t raw_pdos[4];
+						uint8_t n_pdos = (uint8_t)(cci_len / 4u);
+						for (uint8_t i = 0u; i < n_pdos; i++) {
+							raw_pdos[i] = rd_le32(ubuf + 16u + (uint32_t)i * 4u);
+						}
+						rwpd_ingest_ucsi_pdos(ctx, raw_pdos, n_pdos, true);
+						ctx->ucsi_pending_cmd = 0u;
+					} else if (cci_len >= 9u && (16u + 9u) <= buf_sz) {
+						rwpd_ingest_ucsi_con_status(ctx, ubuf + 16u,
+						    cci_len <= (buf_sz - 16u) ? cci_len : (buf_sz - 16u));
+					}
 				}
+			} else {
+				ctx->ucsi_pending_cmd = 0u;
 			}
 		}
 		return;
@@ -346,10 +353,11 @@ dwc3_set_prtcap(struct rwdrd_ctx *ctx, uint32_t prtcap_bits)
 static void
 dwc3_ensure_no_usb2_lpm(struct rwdrd_ctx *ctx)
 {
-	/* Hard redline: NEVER enable USB2 LPM (GUSB2PHYCFG0.ENBLSLPM bit 8 must stay 0). */
+	/* Hard redline: NEVER enable USB2 LPM or SUSPHY (GUSB2PHYCFG0 bits 6 & 8 must stay 0). */
 	uint32_t g2 = ctx->ops.dwc3_rd32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0);
-	if ((g2 & RWDRD_GUSB2_ENBLSLPM) != 0u) {
-		ctx->ops.dwc3_wr32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~RWDRD_GUSB2_ENBLSLPM);
+	uint32_t bad = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	if ((g2 & bad) != 0u) {
+		ctx->ops.dwc3_wr32(ctx->ops.cookie, RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~bad);
 	}
 }
 
@@ -1362,20 +1370,42 @@ drd_on_pmic_glink_rx(const uint8_t *data, uint32_t len)
 	lck_mtx_unlock(&rwdrd_lock);
 }
 
+static bool drd_ucsi_ro_synced;
+
 void
 redwood_usb_drd_on_battmgr(int usb_scope, int cc_orient, int usb_online)
 {
+	bool do_ucsi_ro_sync = false;
 	if (!rwdrd_ready) {
 		return;
 	}
 	lck_mtx_lock(&rwdrd_lock);
+	int prev_online = rwdrd_kern.battmgr_online;
+	int prev_scope = rwdrd_kern.battmgr_scope;
 	rwdrd_kern.battmgr_scope = usb_scope;
 	rwdrd_kern.battmgr_cc_orient = cc_orient;
 	rwdrd_kern.battmgr_online = usb_online;
+	if ((!drd_ucsi_ro_synced || (prev_online == 0 && usb_online != 0) || prev_scope != usb_scope) &&
+	    rwdrd_kern.ucsi.read_count == 0u && redwood_adsp_pmic_glink_is_open()) {
+		drd_ucsi_ro_synced = true;
+		do_ucsi_ro_sync = true;
+	}
 	if (rwdrd_kern.policy_mode == RWDRD_ROLE_AUTO) {
 		(void)rwdrd_eval_auto_role(&rwdrd_kern);
 	}
 	lck_mtx_unlock(&rwdrd_lock);
+
+	/* Strictly read-only one-shot UCSI buffer sync (0 PMIC writes, 0 UCSI command writes,
+	 * 0 periodic wakeups) so already-attached cables populate UCSI telemetry after boot. */
+	if (do_ucsi_ro_sync) {
+		uint8_t rreq[16];
+		uint32_t rlen = rwdrd_build_ucsi_read_req(rreq, sizeof(rreq));
+		if (rlen > 0u && redwood_adsp_pmic_glink_send(rreq, rlen) == 0) {
+			lck_mtx_lock(&rwdrd_lock);
+			rwdrd_kern.ucsi_auto_reads++;
+			lck_mtx_unlock(&rwdrd_lock);
+		}
+	}
 }
 
 void
@@ -1627,7 +1657,7 @@ rwdrd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __
 			return ENOTCONN;
 		}
 		int rc = redwood_adsp_pmic_glink_send(msg, n);
-		return rc;
+		return rc < 0 ? -rc : rc;
 	}
 	case RWDRD_IOC_GET_PD_TELEM:
 		lck_mtx_lock(&rwdrd_lock);
@@ -1715,8 +1745,9 @@ redwood_usb_drd_quiesce(void)
 		redwood_xhci_kernel_quiesce();
 		if (drd_dwc3_va != 0) {
 			uint32_t g2 = kmmio_rd(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0);
-			if ((g2 & RWDRD_GUSB2_ENBLSLPM) != 0u) {
-				kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~RWDRD_GUSB2_ENBLSLPM);
+			uint32_t bad = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+			if ((g2 & bad) != 0u) {
+				kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GUSB2PHYCFG0, g2 & ~bad);
 			}
 			uint32_t gctl = kmmio_rd(drd_dwc3_va + RWDRD_DWC3_GCTL);
 			kmmio_wr(drd_dwc3_va + RWDRD_DWC3_GCTL,

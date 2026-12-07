@@ -71,6 +71,14 @@ def test_static_redlines():
     assert "RWDRD_DWC3_GSNPSID" in drd_txt
     assert "dwc3_ensure_no_usb2_lpm" in drd_txt
     assert "rwdrd_read_usb2_lpm(" in drd_txt and "usb2_lpm=%u" in drd_txt
+    assert "RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM" in drd_txt
+    assert "drd_ucsi_ro_synced" in drd_txt
+    m_batt = re.search(r"redwood_usb_drd_on_battmgr\([^)]*\)\s*\{(.+?)\n\}", drd_txt, flags=re.S)
+    assert m_batt is not None
+    assert m_batt.group(1).index("lck_mtx_unlock(&rwdrd_lock)") < m_batt.group(1).index("if (do_ucsi_ro_sync)"), (
+        "One-shot RO UCSI read MUST execute outside rwdrd_lock"
+    )
+    assert "return rc < 0 ? -rc : rc;" in drd_txt
     for node in ("nx789j_usb_pd_stats", "nx789j_usb_pd_caps", "nx789j_usb_pd_mv",
                  "nx789j_usb_pd_ma", "nx789j_usb_pd_mw", "nx789j_usb_pd_pps_active",
                  "nx789j_chg_thermal", "nx789j_usb_xhci_stats"):
@@ -2551,6 +2559,71 @@ test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress(void)
 	    sh.drp_transitions, sh.pd_swaps, sh.ro_xhci_snaps + sh.ro_pd_snaps);
 }
 
+static void
+test_wave20_drd_ucsi_cci_error_and_susphy_clear(void)
+{
+	struct mock_drd md;
+	memset(&md, 0, sizeof(md));
+	md.dwc3_gsnpsid = 0x3332020au;
+	md.dwc3_gctl = RWDRD_GCTL_PRTCAP_DEVICE;
+	md.dwc3_gusb2 = RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	md.qscratch_hs = RWDRD_QSCRATCH_VBUS_VALID;
+
+	struct rwdrd_ops ops = {
+		.cookie = &md,
+		.dwc3_rd32 = md_dwc3_rd, .dwc3_wr32 = md_dwc3_wr,
+		.qscratch_rd32 = md_qs_rd, .qscratch_wr32 = md_qs_wr,
+		.qmp_rd32 = md_qmp_rd, .qmp_wr32 = md_qmp_wr,
+		.gpio61_rd = md_g61,
+		.spmi_rptr_rd = md_spmi_rd, .spmi_rptr_wr = md_spmi_wr,
+		.glink_send = md_glink_send,
+		.suspend_device = md_susp, .resume_device = md_res,
+		.start_host = md_sh, .stop_host = md_th,
+	};
+	struct rwdrd_ctx ctx;
+	rwdrd_ctx_init(&ctx, &ops);
+
+	/* 1. UCSI non-zero ret_code clears pending command and refuses corrupted MESSAGE_IN */
+	uint8_t uresp[12u + 48u + 4u];
+	memset(uresp, 0, sizeof(uresp));
+	uresp[0] = (uint8_t)(32779u & 0xffu); uresp[1] = (uint8_t)(32779u >> 8);
+	uresp[4] = 1u; uresp[8] = RWDRD_UCSI_READ_BUF_REQ;
+	uresp[12] = 0x20u; uresp[13] = 0x01u;
+	uresp[12 + 5] = 8u; /* 2 bogus PDOs */
+	uresp[12 + 16] = 0x32u; uresp[12 + 17] = 0x90u; uresp[12 + 18] = 0x01u;
+	uresp[12 + 48] = 1u; /* ret_code = 1 (error) */
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(ctx.ucsi_pending_cmd == 0u && ctx.ucsi.version == 0u && ctx.pd.src_pdo_count == 0u);
+
+	/* 2. UCSI CCI Busy (bit 28) & Error (bit 30) clear pending command and skip MESSAGE_IN */
+	uresp[12 + 48] = 0u; /* ret_code = 0 */
+	uresp[12 + 7] = 0x10u; /* CCI bit 28 = Busy */
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(ctx.ucsi_pending_cmd == 0u && ctx.ucsi.version == 0x0120u && ctx.pd.src_pdo_count == 0u);
+
+	uresp[12 + 7] = 0x40u; /* CCI bit 30 = Error */
+	ctx.ucsi_pending_cmd = RWPD_UCSI_CMD_GET_PDOS;
+	rwdrd_pmic_glink_rx(&ctx, uresp, sizeof(uresp));
+	assert(ctx.ucsi_pending_cmd == 0u && ctx.pd.src_pdo_count == 0u);
+
+	/* 3. HOST -> DEVICE and fail-closed rollback clear BOTH SUSPHY (bit 6) and ENBLSLPM (bit 8) */
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == 0);
+	assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+	md.dwc3_gusb2 |= RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_DEVICE) == 0);
+	assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+
+	md.fail_start_host = true;
+	md.dwc3_gusb2 |= RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM;
+	assert(rwdrd_switch_role(&ctx, RWDRD_ROLE_HOST) == -ETIMEDOUT);
+	assert(ctx.current_role == RWDRD_ROLE_DEVICE);
+	assert((md.dwc3_gusb2 & (RWDRD_GUSB2_SUSPHY | RWDRD_GUSB2_ENBLSLPM)) == 0u);
+	assert(ctx.pd.pmic_writes == 0u);
+	printf("[PASS] Wave-20 DRD UCSI CCI error/busy guard & dual SUSPHY|ENBLSLPM clear verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2572,6 +2645,7 @@ int main(int argc, char **argv)
 	test_wave12_50k_pd_caps_xhci_preflight_fuzz();
 	test_wave14_50k_usb_host_class_strict_fuzz();
 	test_wave15_50k_4thread_concurrent_sysctl_hotplug_stress();
+	test_wave20_drd_ucsi_cci_error_and_susphy_clear();
 	printf("ALL_USB_DRD_XHCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

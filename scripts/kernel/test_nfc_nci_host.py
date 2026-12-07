@@ -80,6 +80,14 @@ def test_static_redlines():
     assert m_pr is not None and "CTLFLAG_RD" in m_pr.group(1) and "CTLFLAG_RW" not in m_pr.group(1)
     assert "if (i2c_level(RWNFC_PIN_SDA) && i2c_level(RWNFC_PIN_SCL))" in nfc_txt
     assert "egpio_bit(RWNFC_PIN_CLKREQ)" in nfc_txt
+    for kfn in ("k_nfc_get_irq", "k_nfc_get_clkreq"):
+        mk = re.search(rf"{kfn}\([^)]*\)\s*\{{(.+?)\n\}}", nfc_txt, flags=re.S)
+        assert mk is not None, f"Missing {kfn}() in redwood_nfc.c"
+        kb = mk.group(1)
+        assert "if (rwnfc_kern.powered)" in kb and kb.index("if (rwnfc_kern.powered)") < kb.index("tlmm_wr("), (
+            f"{kfn}() MUST guard tlmm_wr() behind if (rwnfc_kern.powered) for 0 standby TLMM writes"
+        )
+    assert "out->sda_level != 0u && out->scl_level != 0u" in nfc_txt
     assert "rwnfc_format_probe_ro(" in nfc_txt and "rwnfc_serve_housekeep(" in bridge_nc
     assert "--idle-timeout" in bridge_nc
     for forbidden_sig in ("alarm(", "SIGALRM", "sigaction(", "signal("):
@@ -2094,6 +2102,41 @@ test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress(void)
 	    sh.probes_ok, sh.ro_probes, sh.aid_blocks, sh.ndef_stateless_ok);
 }
 
+static void
+test_wave20_nfc_ro_probe_unpowered_bus_and_bounds(void)
+{
+	/* 1. Unpowered 0V I2C rails (SDA=0 or SCL=0) MUST skip i2c_probe_ro even if VEN reads high */
+	struct mock_ro_bus mb;
+	memset(&mb, 0, sizeof(mb));
+	mb.ven_high = true;
+	mb.sda_high = false;
+	mb.scl_high = false;
+	mb.present_addr = RWNFC_I2C_ADDR_SN300;
+	struct rwnfc_ops ro_ops = {
+		.cookie = &mb, .i2c_write = mro_write, .i2c_read = mro_read,
+		.set_ven = mro_set_ven, .get_irq = mro_get_irq, .get_clkreq = mro_get_clkreq,
+		.i2c_probe_ro = mro_probe_ro, .get_ven = mro_get_ven, .get_bus_lines = mro_get_lines,
+	};
+	struct rwnfc_ctx ctx;
+	rwnfc_ctx_init(&ctx, &ro_ops);
+	struct rwnfc_probe_ro pr;
+	assert(rwnfc_probe_ro(&ctx, &pr) == 0);
+	assert(mb.probe_calls == 0 && mb.write_calls == 0 && mb.ven_toggles == 0);
+	assert(pr.sn300_ack == 0u && pr.st21_ack == 0u && pr.i2c_writes == 0u && pr.chip_hint == RWNFC_CHIP_NONE);
+
+	mb.sda_high = true;
+	mb.scl_high = false;
+	assert(rwnfc_probe_ro(&ctx, &pr) == 0);
+	assert(mb.probe_calls == 0 && pr.sn300_ack == 0u && pr.i2c_writes == 0u);
+
+	/* 2. rwnfc_snapshot_info() clamps out-of-bounds mfr_info_len safely (zero ASan OOB) */
+	ctx.mfr_info_len = 250u;
+	struct rwnfc_info snap;
+	rwnfc_snapshot_info(&ctx, &snap);
+	assert(snap.mfr_info_len == sizeof(snap.mfr_info));
+	printf("[PASS] Wave-20 NFC RO-probe unpowered-rail guard (0 clock-banging) & mfr_info bounds clamp verified\n");
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && strcmp(argv[1], "--tsan-only") == 0) {
@@ -2115,6 +2158,7 @@ int main(int argc, char **argv)
 	test_wave10_50k_nfc_nci_state_machine_fuzz();
 	test_wave13_50k_nfcd_bridge_serve_malformed_aid_fuzz();
 	test_wave16_50k_4thread_concurrent_nfc_serve_and_ro_probe_stress();
+	test_wave20_nfc_ro_probe_unpowered_bus_and_bounds();
 	printf("ALL_NFC_NCI_HOST_TESTS_PASSED\n");
 	return 0;
 }

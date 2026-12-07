@@ -651,17 +651,27 @@ static int ncm_set_alt(struct dwc3 *d, uint8_t alt)
             d->ncm_notify_stage = 0u;
         }
     } else {
-        if (prev_alt == 0u) {
-            /* Reset Bulk Data Toggle (PID DATA0) per USB 2.0 sec 9.1.1.5 without
-             * reallocating transfer resources. Non-fatal if controller rejects. */
-            if (configure_ep_action(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK,
-                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
-                d->ncm_rx_errors++;
+        if (prev_alt != 0u) {
+            /* USB 2.0 sec 9.1.1.5: redundant SET_INTERFACE(5, 1) must unwind in-flight
+             * bulk TRBs before resetting endpoint data toggles back to DATA0. */
+            if (d->active[EP_NCM_OUT]) {
+                (void)end_transfer(d, EP_NCM_OUT);
+                d->active[EP_NCM_OUT] = 0;
             }
-            if (configure_ep_action(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK,
-                                    d->packet_size, CONFIG_ACTION_INIT, 0)) {
-                d->ncm_tx_errors++;
+            if (d->active[EP_NCM_IN]) {
+                (void)end_transfer(d, EP_NCM_IN);
+                d->active[EP_NCM_IN] = 0;
             }
+        }
+        /* Reset Bulk Data Toggle (PID DATA0) per USB 2.0 sec 9.1.1.5 without
+         * reallocating transfer resources. Non-fatal if controller rejects. */
+        if (configure_ep_action(d, EP_NCM_OUT, DWC3_DEPCMD_TYPE_BULK,
+                                d->packet_size, CONFIG_ACTION_INIT, 0)) {
+            d->ncm_rx_errors++;
+        }
+        if (configure_ep_action(d, EP_NCM_IN, DWC3_DEPCMD_TYPE_BULK,
+                                d->packet_size, CONFIG_ACTION_INIT, 0)) {
+            d->ncm_tx_errors++;
         }
         cur_ena |= (1u << EP_NCM_NOTIFY) | (1u << EP_NCM_OUT) | (1u << EP_NCM_IN);
         wr(d, DWC3_DALEPENA, cur_ena);
@@ -732,18 +742,18 @@ static int setup_request(struct dwc3 *d)
             }
             ok = 1;
         } else if (d->mtp_enabled && index == USB_MTP_IF_NUM && value == 0u) {
-            if (!d->active[EP_MTP_OUT] &&
-                configure_ep_action(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK,
+            /* USB 2.0 sec 9.1.1.5: abort active MTP transfers first so CONFIG_ACTION_INIT
+             * always resets EP14/15/17 data toggles to DATA0 (prevents WpdMtp timeout -> 0x66 reset). */
+            mtp_abort_transfers(d);
+            if (configure_ep_action(d, EP_MTP_OUT, DWC3_DEPCMD_TYPE_BULK,
                                     d->packet_size, CONFIG_ACTION_INIT, 0)) {
                 d->mtp_drops++;
             }
-            if (!d->active[EP_MTP_IN] &&
-                configure_ep_action(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK,
+            if (configure_ep_action(d, EP_MTP_IN, DWC3_DEPCMD_TYPE_BULK,
                                     d->packet_size, CONFIG_ACTION_INIT, 0)) {
                 d->mtp_drops++;
             }
-            if (!d->active[EP_MTP_INTR] &&
-                configure_ep_action(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR,
+            if (configure_ep_action(d, EP_MTP_INTR, DWC3_DEPCMD_TYPE_INTR,
                                     USB_MTP_INTR_MAX_PACKET, CONFIG_ACTION_INIT, 0)) {
                 d->mtp_drops++;
             }
@@ -1106,6 +1116,7 @@ static int device_event(struct dwc3 *d, unsigned event)
     unsigned i, speed;
     trace(d, DWC3_TRACE_DEVICE_EVENT, event, rd(d, DWC3_DSTS));
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
+        uint8_t was_configured = d->configured;
         d->configured = d->dtr = d->data_dtr = d->zlp_pending = d->data_zlp_pending = 0;
         d->in_length = 0;
         d->data_in_length = 0;
@@ -1114,7 +1125,11 @@ static int device_event(struct dwc3 *d, unsigned event)
         ncm_state_reset(d);
         if (d->mtp_enabled) {
             mtp_state_reset(d);
-            d->mtp_resets++;
+            /* Only count bus reset/disconnect after host configured the device (ignore
+             * pre-enumeration USB reset chatter during initial host attach). */
+            if (was_configured) {
+                d->mtp_resets++;
+            }
         }
         /* End ALL active endpoints (including EP0 CTRL_SETUP / CTRL_STATUS) best-effort without
          * poisoning d->failed so USB hotplug replug and Windows xHCI bus resets re-enumerate cleanly. */
@@ -1758,9 +1773,13 @@ size_t dwc3_data_tx_free(const struct dwc3 *d) { return d ? (DWC3_DATA_TX_BYTES 
 uint32_t dwc3_data_rx_generation(const struct dwc3 *d) { return d ? d->data_rx_generation : 0; }
 
 int dwc3_ncm_enabled(const struct dwc3 *d) { return d && d->initialized && d->ncm_enabled; }
+int dwc3_ncm_configured(const struct dwc3 *d)
+{
+    return d && d->running && !d->failed && d->configured && d->ncm_enabled;
+}
 int dwc3_ncm_link_up(const struct dwc3 *d)
 {
-    return d && d->running && !d->failed && d->configured && d->ncm_enabled && d->ncm_alt == 1u;
+    return dwc3_ncm_configured(d) && d->ncm_alt == 1u;
 }
 uint8_t dwc3_ncm_alt(const struct dwc3 *d) { return d ? d->ncm_alt : 0u; }
 uint32_t dwc3_ncm_speed_bps(const struct dwc3 *d)
@@ -1770,6 +1789,13 @@ uint32_t dwc3_ncm_speed_bps(const struct dwc3 *d)
 }
 uint32_t dwc3_ncm_generation(const struct dwc3 *d) { return d ? d->ncm_generation : 0u; }
 uint32_t dwc3_ncm_ntb_in_max(const struct dwc3 *d) { return d ? d->ncm_ntb_in_size : 0u; }
+uint32_t dwc3_ncm_ntb_in_max_dgrams(const struct dwc3 *d)
+{
+    if (!d || d->ncm_ntb_in_max_dgrams == 0u || d->ncm_ntb_in_max_dgrams > USB_NCM_MAX_DATAGRAMS) {
+        return USB_NCM_MAX_DATAGRAMS;
+    }
+    return d->ncm_ntb_in_max_dgrams;
+}
 void dwc3_ncm_refresh_link(struct dwc3 *d)
 {
     if (!dwc3_ncm_link_up(d)) return;
@@ -1796,7 +1822,8 @@ void dwc3_ncm_rx_consume(struct dwc3 *d)
 }
 int dwc3_ncm_tx_can_submit(const struct dwc3 *d)
 {
-    return dwc3_ncm_link_up(d) && !d->active[EP_NCM_IN] && !d->ncm_zlp_pending;
+    return dwc3_ncm_link_up(d) && d->control_state == CTRL_SETUP &&
+           !d->active[EP_NCM_IN] && !d->ncm_zlp_pending;
 }
 uint8_t *dwc3_ncm_tx_buffer(struct dwc3 *d, uint32_t *cap_out)
 {
@@ -1883,7 +1910,8 @@ void dwc3_mtp_rx_consume(struct dwc3 *d)
 }
 int dwc3_mtp_tx_can_submit(const struct dwc3 *d)
 {
-    return dwc3_mtp_active(d) && !d->active[EP_MTP_IN] && !d->mtp_zlp_pending;
+    return dwc3_mtp_active(d) && d->control_state == CTRL_SETUP &&
+           !d->active[EP_MTP_IN] && !d->mtp_zlp_pending;
 }
 int dwc3_mtp_tx_idle(const struct dwc3 *d)
 {
@@ -1911,7 +1939,7 @@ int dwc3_mtp_tx_commit(struct dwc3 *d, uint32_t bytes)
 int dwc3_mtp_tx_queue_zlp(struct dwc3 *d)
 {
     if (!dwc3_mtp_active(d)) return -1;
-    if (!d->active[EP_MTP_IN]) {
+    if (!d->active[EP_MTP_IN] && d->control_state == CTRL_SETUP) {
         if (transfer(d, EP_MTP_IN, DWC3_TRBCTL_NORMAL, 0u)) {
             d->mtp_drops++;
             return -4;
@@ -1929,6 +1957,11 @@ int dwc3_mtp_intr_send(struct dwc3 *d, const void *bytes, uint32_t len)
     if (d->active[EP_MTP_INTR] || d->mtp_intr_pending) return -2;
     copy(buffer(d, EP_MTP_INTR), bytes, len);
     d->mtp_intr_len = (uint16_t)len;
+    if (d->control_state != CTRL_SETUP) {
+        /* Defer STARTTRANSFER to pump() once EP0 returns to CTRL_SETUP (zero race). */
+        d->mtp_intr_pending = 1u;
+        return 0;
+    }
     if (transfer(d, EP_MTP_INTR, DWC3_TRBCTL_NORMAL, len)) {
         d->mtp_drops++;
         d->mtp_intr_len = 0u;

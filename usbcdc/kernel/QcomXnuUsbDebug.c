@@ -1803,8 +1803,10 @@ static void qud_fast_copy(void *dst, const void *src, size_t n)
 {
     uint8_t *d = dst;
     const uint8_t *s = src;
-    while (n >= 8u && (((uintptr_t)d | (uintptr_t)s) & 7u) == 0u) {
-        *(uint64_t *)(void *)d = *(const uint64_t *)(const void *)s;
+    while (n >= 8u) {
+        uint64_t v;
+        __builtin_memcpy(&v, s, sizeof(v));
+        __builtin_memcpy(d, &v, sizeof(v));
         d += 8u; s += 8u; n -= 8u;
     }
     while (n--) *d++ = *s++;
@@ -1942,13 +1944,16 @@ static unsigned int service_data_pipe_owned(void)
     return moved;
 }
 
-/* ---- Wave 17 3rd IAD: CDC-NCM 1.0 cross-CPU lock-free Ethernet frame rings ---- */
-#define QUD_NCM_RING_SLOTS 64u
-#define QUD_NCM_RING_MASK  (QUD_NCM_RING_SLOTS - 1u)
-#define QUD_NCM_FRAME_CAP  1536u
+/* ---- Wave 17/20 3rd IAD: CDC-NCM 1.0 cross-CPU lock-free Ethernet frame rings ---- */
+#define QUD_NCM_RING_SLOTS         256u
+#define QUD_NCM_RING_MASK          (QUD_NCM_RING_SLOTS - 1u)
+#define QUD_NCM_FRAME_CAP          1536u
+#define QUD_NCM_PRELINK_HOLD_SLOTS 32u
+#define QUD_NCM_COMMIT_MAX_RETRIES 4u
 
 struct qud_ncm_slot {
-    uint16_t len;
+    uint32_t len;
+    uint32_t pad;
     uint8_t  data[QUD_NCM_FRAME_CAP];
 };
 
@@ -1961,8 +1966,13 @@ struct qud_ncm_ring {
 static struct qud_ncm_ring usb_ncm_rx_ring;
 static struct qud_ncm_ring usb_ncm_tx_ring;
 static uint16_t usb_ncm_tx_seq;
+static uint64_t usb_ncm_alt0_hold_since;
+static uint32_t usb_ncm_tx_commit_retries;
 static volatile uint32_t usb_ncm_enabled_flag;
+static volatile uint32_t usb_ncm_configured_flag;
 static volatile uint32_t usb_ncm_link_flag;
+static volatile uint32_t usb_ncm_tx_ready_flag;
+static volatile uint32_t usb_ncm_rx_nak_held;
 static volatile uint32_t usb_ncm_alt_cached;
 static volatile uint32_t usb_ncm_speed_cached;
 static volatile uint32_t usb_ncm_ntb_max_cached;
@@ -1986,6 +1996,9 @@ static volatile uint64_t usb_ncm_tx_ntbs_cached;
 static volatile uint64_t usb_ncm_tx_frames_cnt;
 static volatile uint64_t usb_ncm_tx_bytes_cnt;
 static volatile uint64_t usb_ncm_tx_drops_cnt;
+static volatile uint64_t usb_ncm_tx_prelink_rej_cnt;
+static volatile uint64_t usb_ncm_tx_full_rej_cnt;
+static volatile uint64_t usb_ncm_tx_prelink_flush_cnt;
 static volatile uint64_t usb_ncm_tx_err_cached;
 static qcom_usb_ncm_event_cb usb_ncm_on_event_cb;
 static qcom_usb_ncm_event_cb usb_ncm_wake_worker_cb;
@@ -2011,7 +2024,7 @@ static int ncm_ring_push(struct qud_ncm_ring *r, const uint8_t *frame, uint32_t 
     }
     struct qud_ncm_slot *slot = &r->slots[h & QUD_NCM_RING_MASK];
     qud_fast_copy(slot->data, frame, len);
-    slot->len = (uint16_t)len;
+    slot->len = len;
     __atomic_store_n(&r->head, h + 1u, __ATOMIC_RELEASE);
     return 1;
 }
@@ -2043,17 +2056,33 @@ void qcom_usb_ncm_set_callbacks(qcom_usb_ncm_event_cb on_event, qcom_usb_ncm_eve
 
 int qcom_usb_ncm_tx_enqueue(const void *frame, size_t len)
 {
-    if (!frame || len < USB_NCM_ETH_MIN_FRAME || len > USB_NCM_ETH_MAX_FRAME ||
-        !__atomic_load_n(&usb_ncm_link_flag, __ATOMIC_ACQUIRE)) {
-        (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, 1u, __ATOMIC_RELAXED);
+    uint32_t link, cfg;
+    if (!frame || len < USB_NCM_ETH_MIN_FRAME || len > USB_NCM_ETH_MAX_FRAME) {
         return 0;
+    }
+    link = __atomic_load_n(&usb_ncm_link_flag, __ATOMIC_ACQUIRE);
+    cfg = __atomic_load_n(&usb_ncm_configured_flag, __ATOMIC_ACQUIRE);
+    if (!link) {
+        if (!cfg || ncm_ring_used(&usb_ncm_tx_ring) >= QUD_NCM_PRELINK_HOLD_SLOTS) {
+            /* Caller (redwood_usb_ncm.h) accounts rejected returns in rwncm_if_tx_drop;
+             * do not double-count in usb_ncm_tx_drops_cnt. */
+            (void)__atomic_add_fetch(&usb_ncm_tx_prelink_rej_cnt, 1u, __ATOMIC_RELAXED);
+            return 0;
+        }
     }
     if (!ncm_ring_push(&usb_ncm_tx_ring, (const uint8_t *)frame, (uint32_t)len)) {
-        (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, 1u, __ATOMIC_RELAXED);
+        (void)__atomic_add_fetch(&usb_ncm_tx_full_rej_cnt, 1u, __ATOMIC_RELAXED);
         return 0;
     }
-    qcom_usb_ncm_event_cb wake = __atomic_load_n(&usb_ncm_wake_worker_cb, __ATOMIC_ACQUIRE);
-    if (wake) wake();
+    if (link) {
+        /* Dekker fence paired with SEQ_CST store of usb_ncm_tx_ready_flag in service_ncm_pipe_owned():
+         * wake worker only when EP13 is ready to submit, eliminating redundant busy-TX kicks. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&usb_ncm_tx_ready_flag, __ATOMIC_ACQUIRE) != 0u) {
+            qcom_usb_ncm_event_cb wake = __atomic_load_n(&usb_ncm_wake_worker_cb, __ATOMIC_ACQUIRE);
+            if (wake) wake();
+        }
+    }
     return 1;
 }
 
@@ -2063,9 +2092,14 @@ size_t qcom_usb_ncm_rx_dequeue(void *frame_out, size_t cap)
     size_t got;
     if (!frame_out || cap < USB_NCM_ETH_MIN_FRAME) return 0u;
     got = ncm_ring_pop(&usb_ncm_rx_ring, (uint8_t *)frame_out, cap, &prev_used);
-    if (got && prev_used >= (QUD_NCM_RING_SLOTS / 2u)) {
-        qcom_usb_ncm_event_cb wake = __atomic_load_n(&usb_ncm_wake_worker_cb, __ATOMIC_ACQUIRE);
-        if (wake) wake();
+    if (got) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if ((__atomic_load_n(&usb_ncm_rx_nak_held, __ATOMIC_ACQUIRE) != 0u &&
+             ncm_ring_free(&usb_ncm_rx_ring) >= USB_NCM_MAX_DATAGRAMS) ||
+            prev_used >= (QUD_NCM_RING_SLOTS / 2u)) {
+            qcom_usb_ncm_event_cb wake = __atomic_load_n(&usb_ncm_wake_worker_cb, __ATOMIC_ACQUIRE);
+            if (wake) wake();
+        }
     }
     return got;
 }
@@ -2145,7 +2179,12 @@ static void ncm_sync_init_owned(void)
     if (!native.core_initialized) return;
     dwc3_ncm_get_stats(native.core, &st);
     __atomic_store_n(&usb_ncm_enabled_flag, st.enabled, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_configured_flag, dwc3_ncm_configured(native.core) ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_link_flag, st.link_up, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_tx_ready_flag, dwc3_ncm_tx_can_submit(native.core) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_rx_nak_held, 0u, __ATOMIC_RELEASE);
+    usb_ncm_alt0_hold_since = 0u;
+    usb_ncm_tx_commit_retries = 0u;
     __atomic_store_n(&usb_ncm_alt_cached, st.alt_setting, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_speed_cached, st.speed_bps, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_ntb_max_cached, st.ntb_in_max, __ATOMIC_RELEASE);
@@ -2167,23 +2206,30 @@ static void ncm_mark_down_owned(void)
 {
     uint32_t h = __atomic_load_n(&usb_ncm_tx_ring.head, __ATOMIC_ACQUIRE);
     __atomic_store_n(&usb_ncm_tx_ring.tail, h, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_configured_flag, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_link_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_tx_ready_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_rx_nak_held, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_alt_cached, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_speed_cached, 0u, __ATOMIC_RELEASE);
+    usb_ncm_alt0_hold_since = 0u;
+    usb_ncm_tx_commit_retries = 0u;
 }
 
 static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
 {
     struct dwc3_ncm_stats st;
     unsigned int moved = 0u;
-    uint32_t prev_link, prev_speed;
+    uint32_t prev_link, prev_speed, cfg, can_tx;
 
     if (!native.core_initialized) return 0u;
     dwc3_ncm_get_stats(native.core, &st);
+    cfg = dwc3_ncm_configured(native.core) ? 1u : 0u;
 
     prev_link = __atomic_load_n(&usb_ncm_link_flag, __ATOMIC_RELAXED);
     prev_speed = __atomic_load_n(&usb_ncm_speed_cached, __ATOMIC_RELAXED);
     __atomic_store_n(&usb_ncm_enabled_flag, st.enabled, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_ncm_configured_flag, cfg, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_link_flag, st.link_up, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_alt_cached, st.alt_setting, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_ncm_speed_cached, st.speed_bps, __ATOMIC_RELEASE);
@@ -2213,15 +2259,37 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
     }
 
     if (!st.link_up) {
-        /* Drop stale queued TX frames while host interface alt=0 or unplugged. */
         uint32_t h = __atomic_load_n(&usb_ncm_tx_ring.head, __ATOMIC_ACQUIRE);
         uint32_t t = __atomic_load_n(&usb_ncm_tx_ring.tail, __ATOMIC_RELAXED);
+        __atomic_store_n(&usb_ncm_tx_ready_flag, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&usb_ncm_rx_nak_held, 0u, __ATOMIC_RELEASE);
+        usb_ncm_tx_commit_retries = 0u;
         if (h != t) {
-            __atomic_store_n(&usb_ncm_tx_ring.tail, h, __ATOMIC_RELEASE);
-            (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, (uint64_t)(h - t), __ATOMIC_RELAXED);
+            /* While still USB-configured (e.g. Win11 SelectSetting alt=0 -> alt=1), hold up to
+             * 32 staged frames for 250 ms (lazy counter check, 0 timers/wakeups) so initial
+             * ARP/DHCP bursts flush cleanly into the first NTB16 with tx_drop=0. */
+            int should_flush = !cfg;
+            if (!should_flush) {
+                uint64_t now = counter();
+                uint64_t freq = native.status.counter_frequency;
+                if (usb_ncm_alt0_hold_since == 0u) {
+                    usb_ncm_alt0_hold_since = now ? now : 1u;
+                } else if (freq && (now - usb_ncm_alt0_hold_since) >= (freq / 4u)) {
+                    should_flush = 1;
+                }
+            }
+            if (should_flush) {
+                __atomic_store_n(&usb_ncm_tx_ring.tail, h, __ATOMIC_RELEASE);
+                (void)__atomic_add_fetch(&usb_ncm_tx_prelink_flush_cnt, (uint64_t)(h - t), __ATOMIC_RELAXED);
+                usb_ncm_alt0_hold_since = 0u;
+            }
+        } else {
+            usb_ncm_alt0_hold_since = 0u;
         }
         return 0u;
     }
+
+    usb_ncm_alt0_hold_since = 0u;
 
     /* RX: unpack 16 KiB NTB16 directly from DWC3 DMA buffer into lock-free Ethernet ring. */
     if (dwc3_ncm_rx_ready(native.core)) {
@@ -2249,12 +2317,16 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
                     }
                 }
                 dwc3_ncm_rx_consume(native.core);
+                __atomic_store_n(&usb_ncm_rx_nak_held, 0u, __ATOMIC_RELEASE);
                 moved = 1u;
             }
         } else {
-            /* Wake consumer to drain RX ring so NAK releases immediately. */
+            /* Flag NAK backpressure so qcom_usb_ncm_rx_dequeue() immediately wakes us once drained. */
+            __atomic_store_n(&usb_ncm_rx_nak_held, 1u, __ATOMIC_SEQ_CST);
             if (event_out) *event_out = 1u;
         }
+    } else {
+        __atomic_store_n(&usb_ncm_rx_nak_held, 0u, __ATOMIC_RELEASE);
     }
 
     /* TX: aggregate queued Ethernet frames directly into DWC3 16 KiB NTB16 DMA buffer (1 copy). */
@@ -2264,9 +2336,12 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
         if (tx_buf && tx_cap >= USB_NCM_NTB_MIN_SIZE) {
             struct usb_ncm_ntb16_builder b;
             if (usb_ncm_ntb16_begin(&b, tx_buf, tx_cap, usb_ncm_tx_seq) == USB_NCM_OK) {
-                uint32_t t = __atomic_load_n(&usb_ncm_tx_ring.tail, __ATOMIC_RELAXED);
+                uint32_t t0 = __atomic_load_n(&usb_ncm_tx_ring.tail, __ATOMIC_RELAXED);
                 uint32_t h = __atomic_load_n(&usb_ncm_tx_ring.head, __ATOMIC_ACQUIRE);
+                uint32_t t = t0;
                 uint64_t payload_bytes = 0u;
+                uint32_t bad_frames = 0u;
+                usb_ncm_ntb16_set_max_datagrams(&b, dwc3_ncm_ntb_in_max_dgrams(native.core));
                 while (t != h) {
                     const struct qud_ncm_slot *slot = &usb_ncm_tx_ring.slots[t & QUD_NCM_RING_MASK];
                     int rc = usb_ncm_ntb16_add(&b, slot->data, slot->len);
@@ -2276,33 +2351,52 @@ static unsigned int service_ncm_pipe_owned(unsigned int *event_out)
                     } else if (rc == USB_NCM_ERR_NO_SPACE) {
                         break;
                     } else {
-                        (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, 1u, __ATOMIC_RELAXED);
+                        bad_frames++;
                         t++;
                     }
                 }
-                __atomic_store_n(&usb_ncm_tx_ring.tail, t, __ATOMIC_RELEASE);
                 if (b.count > 0u) {
                     uint32_t ntb_len = usb_ncm_ntb16_finish(&b);
                     if (ntb_len > 0u && dwc3_ncm_tx_commit(native.core, ntb_len) == 0) {
+                        __atomic_store_n(&usb_ncm_tx_ring.tail, t, __ATOMIC_RELEASE);
+                        usb_ncm_tx_commit_retries = 0u;
                         usb_ncm_tx_seq++;
                         (void)__atomic_add_fetch(&usb_ncm_tx_frames_cnt, b.count, __ATOMIC_RELAXED);
                         (void)__atomic_add_fetch(&usb_ncm_tx_bytes_cnt, payload_bytes, __ATOMIC_RELAXED);
+                        if (bad_frames > 0u) {
+                            (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, bad_frames, __ATOMIC_RELAXED);
+                        }
                         moved = 1u;
-                    } else {
-                        (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, b.count, __ATOMIC_RELAXED);
+                    } else if (++usb_ncm_tx_commit_retries >= QUD_NCM_COMMIT_MAX_RETRIES) {
+                        /* Persistent HW failure after bounded retries: drop batch so ring never wedges. */
+                        __atomic_store_n(&usb_ncm_tx_ring.tail, t, __ATOMIC_RELEASE);
+                        usb_ncm_tx_commit_retries = 0u;
+                        (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, (uint64_t)b.count + bad_frames, __ATOMIC_RELAXED);
+                    }
+                    /* Otherwise keep tail at t0 so transient submit errors retry cleanly with 0 drops. */
+                } else if (t != t0) {
+                    __atomic_store_n(&usb_ncm_tx_ring.tail, t, __ATOMIC_RELEASE);
+                    if (bad_frames > 0u) {
+                        (void)__atomic_add_fetch(&usb_ncm_tx_drops_cnt, bad_frames, __ATOMIC_RELAXED);
                     }
                 }
             }
         }
     }
 
+    can_tx = dwc3_ncm_tx_can_submit(native.core) ? 1u : 0u;
+    __atomic_store_n(&usb_ncm_tx_ready_flag, can_tx, __ATOMIC_SEQ_CST);
+    if (can_tx && ncm_ring_used(&usb_ncm_tx_ring) > 0u && usb_ncm_tx_commit_retries == 0u) {
+        moved = 1u;
+    }
+
     return moved;
 }
 
-/* ---- Wave 18 4th function: USB Still Image / MTP 1.1 cross-CPU lock-free pipes ---- */
+/* ---- Wave 18/20 4th function: USB Still Image / MTP 1.1 cross-CPU lock-free pipes ---- */
 #define QUD_MTP_RING_BYTES 262144u
 #define QUD_MTP_RING_MASK  (QUD_MTP_RING_BYTES - 1u)
-#define QUD_MTP_EV_SLOTS   4u
+#define QUD_MTP_EV_SLOTS   32u
 #define QUD_MTP_EV_MASK    (QUD_MTP_EV_SLOTS - 1u)
 
 struct qud_mtp_spsc {
@@ -2333,6 +2427,8 @@ static volatile uint32_t usb_mtp_cancel_seq_cached;
 static volatile uint32_t usb_mtp_cancel_txid_cached;
 static volatile uint32_t usb_mtp_txf_cached;
 static volatile uint32_t usb_mtp_tx_idle_flag = 1u;
+static volatile uint32_t usb_mtp_tx_ready_flag;
+static volatile uint32_t usb_mtp_intr_ready_flag = 1u;
 static volatile uint32_t usb_mtp_zlp_req;
 static volatile uint32_t usb_mtp_tx_flush_req;
 static uint32_t usb_mtp_tx_flush_ack;
@@ -2511,6 +2607,8 @@ static void mtp_sync_init_owned(void)
     __atomic_store_n(&usb_mtp_cancel_txid_cached, st.cancel_txid, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_txf_cached, st.txfifo_depth_words, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_tx_ready_flag, dwc3_mtp_tx_can_submit(native.core) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
 }
 
 static void mtp_mark_down_owned(void)
@@ -2522,6 +2620,8 @@ static void mtp_mark_down_owned(void)
     __atomic_store_n(&usb_mtp_zlp_req, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_active_flag, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_tx_ready_flag, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
 }
 
 static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
@@ -2571,6 +2671,8 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
             __atomic_store_n(&usb_mtp_ev_ring.tail, eh, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&usb_mtp_tx_idle_flag, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&usb_mtp_tx_ready_flag, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
         return 0u;
     }
 
@@ -2616,16 +2718,34 @@ static unsigned int service_mtp_pipe_owned(unsigned int *event_out)
     if (mtp_ev_used() > 0u) {
         uint32_t et = __atomic_load_n(&usb_mtp_ev_ring.tail, __ATOMIC_RELAXED);
         const struct qud_mtp_ev_slot *es = &usb_mtp_ev_ring.slots[et & QUD_MTP_EV_MASK];
-        if (dwc3_mtp_intr_send(native.core, es->data, es->len) == 0) {
+        int ev_rc = dwc3_mtp_intr_send(native.core, es->data, es->len);
+        if (ev_rc == 0) {
             __atomic_store_n(&usb_mtp_ev_ring.tail, et + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
             moved = 1u;
+        } else if (ev_rc == -2) {
+            /* EP17 busy waiting for host IN token: park on INTID 165 IRQ instead of spinning. */
+            __atomic_store_n(&usb_mtp_intr_ready_flag, 0u, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&usb_mtp_ev_ring.tail, et + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
         }
+    } else {
+        __atomic_store_n(&usb_mtp_intr_ready_flag, 1u, __ATOMIC_RELEASE);
     }
 
     now_idle = (mtp_spsc_used(&usb_mtp_tx_spsc) == 0u &&
                 __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) == 0u &&
                 dwc3_mtp_tx_idle(native.core)) ? 1u : 0u;
     __atomic_store_n(&usb_mtp_tx_idle_flag, now_idle, __ATOMIC_RELEASE);
+    {
+        uint32_t can_tx = dwc3_mtp_tx_can_submit(native.core) ? 1u : 0u;
+        __atomic_store_n(&usb_mtp_tx_ready_flag, can_tx, __ATOMIC_SEQ_CST);
+        if (can_tx && (mtp_spsc_used(&usb_mtp_tx_spsc) > 0u ||
+                       __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u)) {
+            moved = 1u;
+        }
+    }
     if (!prev_idle && now_idle && event_out) {
         *event_out = 1u;
     }
@@ -2741,12 +2861,15 @@ int qcom_usb_debug_poll_active(void)
     if (until && counter() < until) return 2;
     if (spsc_used(&usb_data_tx_spsc) > 0u) return 2;
     if (__atomic_load_n(&usb_ncm_link_flag, __ATOMIC_ACQUIRE) &&
-        (ncm_ring_used(&usb_ncm_tx_ring) > 0u ||
+        ((__atomic_load_n(&usb_ncm_tx_ready_flag, __ATOMIC_ACQUIRE) != 0u &&
+          ncm_ring_used(&usb_ncm_tx_ring) > 0u) ||
          __atomic_load_n(&usb_ncm_refresh_pending, __ATOMIC_ACQUIRE) != 0u)) return 2;
     if (__atomic_load_n(&usb_mtp_active_flag, __ATOMIC_ACQUIRE) &&
-        (mtp_spsc_used(&usb_mtp_tx_spsc) > 0u ||
-         __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u ||
-         mtp_ev_used() > 0u)) return 2;
+        ((__atomic_load_n(&usb_mtp_tx_ready_flag, __ATOMIC_ACQUIRE) != 0u &&
+          (mtp_spsc_used(&usb_mtp_tx_spsc) > 0u ||
+           __atomic_load_n(&usb_mtp_zlp_req, __ATOMIC_ACQUIRE) != 0u)) ||
+         (__atomic_load_n(&usb_mtp_intr_ready_flag, __ATOMIC_ACQUIRE) != 0u &&
+          mtp_ev_used() > 0u))) return 2;
     return __atomic_load_n(&control_activity, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 void qcom_usb_debug_panic_prepare(void)

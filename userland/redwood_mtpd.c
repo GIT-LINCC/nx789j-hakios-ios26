@@ -39,12 +39,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
+#include <sys/event.h>
+#endif
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -65,6 +69,9 @@
 #define MTP_STREAM_CHUNK_BYTES          65536u
 #define MTP_MAX_HANDLES                 65536u
 #define MTP_MAX_DEPTH                   32u
+#define MTP_MAX_EVENTS_PER_SCAN         64u
+#define MTP_EXIF_SCAN_MAX               65536u
+#define MTP_WATCH_MAX_DIRS              64u
 
 /* Operation Codes */
 #define MTP_OP_GET_DEVICE_INFO          0x1001u
@@ -80,13 +87,23 @@
 #define MTP_OP_DELETE_OBJECT            0x100Bu
 #define MTP_OP_SEND_OBJECT_INFO         0x100Cu
 #define MTP_OP_SEND_OBJECT              0x100Du
+#define MTP_OP_RESET_DEVICE             0x1010u
 #define MTP_OP_GET_DEVICE_PROP_DESC     0x1014u
 #define MTP_OP_GET_DEVICE_PROP_VALUE    0x1015u
 #define MTP_OP_GET_PARTIAL_OBJECT       0x101Bu
+#define MTP_OP_GET_PARTIAL_OBJECT_64    0x95C1u
 #define MTP_OP_GET_OBJ_PROPS_SUPPORTED  0x9801u
 #define MTP_OP_GET_OBJ_PROP_DESC        0x9802u
 #define MTP_OP_GET_OBJ_PROP_VALUE       0x9803u
+#define MTP_OP_SET_OBJ_PROP_VALUE       0x9804u
 #define MTP_OP_GET_OBJ_PROP_LIST        0x9805u
+
+/* Event Codes (PIMA 15740 / MTP 1.1) */
+#define MTP_EV_OBJECT_ADDED             0x4002u
+#define MTP_EV_OBJECT_REMOVED           0x4003u
+#define MTP_EV_STORE_ADDED              0x4004u
+#define MTP_EV_STORE_REMOVED            0x4005u
+#define MTP_EV_OBJECT_INFO_CHANGED      0x4007u
 
 /* Response Codes */
 #define MTP_RESP_OK                     0x2001u
@@ -196,6 +213,8 @@ struct mtpd_ctx {
 	char serial_str[32];
 	uint32_t max_packet;
 
+	pthread_mutex_t lock;
+	uint8_t  lock_init;
 	uint8_t  session_open;
 	uint32_t session_id;
 
@@ -206,6 +225,7 @@ struct mtpd_ctx {
 
 	/* Staged SendObjectInfo -> SendObject state */
 	uint8_t  pending_send;
+	uint8_t  pending_existed;
 	uint32_t pending_handle;
 	uint32_t pending_storage_id;
 	uint32_t pending_parent_handle;
@@ -214,9 +234,31 @@ struct mtpd_ctx {
 	char     pending_name[256];
 	char     pending_path[PATH_MAX];
 
-	/* Constant-memory streaming I/O buffer (64 KiB) */
+	/* Incremental event push telemetry (strict 0 Hz idle via kqueue on Darwin) */
+	uint64_t events_sent;
+	uint64_t events_dropped;
+#if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
+	int       kq_fd;
+	pthread_t watch_thread;
+	uint8_t   watch_started;
+	uint8_t   watch_stop;
+#endif
+
+	/* Constant-memory streaming I/O buffer (64 KiB, main command thread only) */
 	uint8_t  stream_buf[MTP_STREAM_CHUNK_BYTES];
 };
+
+static inline void mtpd_lock(struct mtpd_ctx *ctx)
+{
+	if (ctx && ctx->lock_init) (void)pthread_mutex_lock(&ctx->lock);
+}
+
+static inline void mtpd_unlock(struct mtpd_ctx *ctx)
+{
+	if (ctx && ctx->lock_init) (void)pthread_mutex_unlock(&ctx->lock);
+}
+
+static void mtpd_watcher_kick(struct mtpd_ctx *ctx);
 
 /* ---- Little-Endian Wire Helpers ---- */
 static inline uint16_t rd_le16(const uint8_t *p)
@@ -594,6 +636,7 @@ static void mtpd_refresh_storage_roots(struct mtpd_ctx *ctx)
 static void mtpd_clear_pending_send(struct mtpd_ctx *ctx)
 {
 	ctx->pending_send = 0u;
+	ctx->pending_existed = 0u;
 	ctx->pending_handle = 0u;
 	ctx->pending_storage_id = 0u;
 	ctx->pending_parent_handle = 0u;
@@ -621,11 +664,19 @@ static void mtpd_free_objects(struct mtpd_ctx *ctx)
 	mtpd_clear_pending_send(ctx);
 }
 
-static void mtpd_reset_session(struct mtpd_ctx *ctx)
+static void mtpd_reset_session_locked(struct mtpd_ctx *ctx)
 {
 	ctx->session_open = 0u;
 	ctx->session_id = 0u;
 	mtpd_free_objects(ctx);
+}
+
+static void mtpd_reset_session(struct mtpd_ctx *ctx)
+{
+	mtpd_lock(ctx);
+	mtpd_reset_session_locked(ctx);
+	mtpd_unlock(ctx);
+	mtpd_watcher_kick(ctx);
 }
 
 static struct mtpd_obj *mtpd_find_obj(struct mtpd_ctx *ctx, uint32_t handle)
@@ -820,11 +871,130 @@ static int mtpd_finish_tx_container(struct mtpd_ctx *ctx, uint64_t total_wire_by
 {
 	uint32_t mps = mtpd_current_mps(ctx);
 	uint32_t need_zlp = (total_wire_bytes > 0u && (total_wire_bytes % (uint64_t)mps) == 0u) ? 1u : 0u;
+	uint32_t tmo_ms = total_wire_bytes >= MTP_STREAM_CHUNK_BYTES
+	                      ? RWMTP_TX_SYNC_MAX_MS
+	                      : RWMTP_TX_SYNC_DEFAULT_MS;
 	if (ctx->io.tx_sync_fn) {
-		int rc = ctx->io.tx_sync_fn(ctx->io.ctx, need_zlp, RWMTP_TX_SYNC_DEFAULT_MS);
+		int rc = ctx->io.tx_sync_fn(ctx->io.ctx, need_zlp, tmo_ms);
 		if (rc < 0) return rc;
 	}
 	return 0;
+}
+
+static int mtpd_emit_event(struct mtpd_ctx *ctx, uint16_t event_code, uint32_t param1)
+{
+	uint8_t ev[16];
+	if (!ctx || !ctx->io.send_event_fn) return -ENOTSUP;
+	wr_le32(ev + 0u, 16u);
+	wr_le16(ev + 4u, MTP_CONTAINER_EVENT);
+	wr_le16(ev + 6u, event_code);
+	wr_le32(ev + 8u, 0xFFFFFFFFu); /* PIMA 15740 sec 7.1.1: session-wide async event */
+	wr_le32(ev + 12u, param1);
+	int rc = ctx->io.send_event_fn(ctx->io.ctx, ev, sizeof(ev));
+	if (rc == 0) {
+		__atomic_add_fetch(&ctx->events_sent, 1u, __ATOMIC_RELAXED);
+	} else {
+		__atomic_add_fetch(&ctx->events_dropped, 1u, __ATOMIC_RELAXED);
+	}
+	return rc;
+}
+
+/* ---- Bounded Pure-C EXIF IFD1 JPEG Thumbnail Extractor (0 alloc, 0 FP) ---- */
+static inline uint16_t rd_u16_end(const uint8_t *p, bool le)
+{
+	return le ? (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8))
+	          : (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t rd_u32_end(const uint8_t *p, bool le)
+{
+	return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	             ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
+	          : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	             ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+}
+
+static bool mtpd_parse_jpeg_exif_thumb_buf(const uint8_t *buf, size_t n,
+                                           size_t *thumb_off_out, uint32_t *thumb_len_out)
+{
+	if (!buf || n < 24u || buf[0] != 0xFFu || buf[1] != 0xD8u) return false;
+	size_t pos = 2u;
+	for (uint32_t iter = 0u; iter < 32u && pos + 2u <= n; ++iter) {
+		if (buf[pos] != 0xFFu) return false;
+		while (pos < n && buf[pos] == 0xFFu) pos++;
+		if (pos >= n) return false;
+		uint8_t marker = buf[pos++];
+		if (marker == 0xDAu || marker == 0xD9u || marker == 0x00u) return false;
+		if ((marker >= 0xD0u && marker <= 0xD8u) || marker == 0x01u) continue;
+		if (pos + 2u > n) return false;
+		uint32_t seg_len = ((uint32_t)buf[pos] << 8) | (uint32_t)buf[pos + 1u];
+		if (seg_len < 2u || seg_len > n - pos) return false;
+		if (marker == 0xE1u && seg_len >= 16u && memcmp(buf + pos + 2u, "Exif\0\0", 6u) == 0) {
+			const uint8_t *tiff = buf + pos + 8u;
+			size_t tiff_len = (size_t)(seg_len - 8u);
+			bool le;
+			if (tiff_len < 16u) return false;
+			if (tiff[0] == 'I' && tiff[1] == 'I') le = true;
+			else if (tiff[0] == 'M' && tiff[1] == 'M') le = false;
+			else return false;
+			if (rd_u16_end(tiff + 2u, le) != 0x002Au) return false;
+			uint32_t ifd0 = rd_u32_end(tiff + 4u, le);
+			if (ifd0 < 8u || ifd0 > tiff_len - 2u) return false;
+			uint32_t n0 = rd_u16_end(tiff + ifd0, le);
+			if (n0 > 256u || (size_t)ifd0 + 2u + (size_t)n0 * 12u + 4u > tiff_len) return false;
+			uint32_t ifd1 = rd_u32_end(tiff + ifd0 + 2u + n0 * 12u, le);
+			if (ifd1 < 8u || ifd1 > tiff_len - 2u) return false;
+			uint32_t n1 = rd_u16_end(tiff + ifd1, le);
+			if (n1 == 0u || n1 > 128u || (size_t)ifd1 + 2u + (size_t)n1 * 12u > tiff_len) return false;
+			bool has_off = false, has_len = false;
+			uint32_t toff = 0u, tlen = 0u;
+			for (uint32_t i = 0u; i < n1; ++i) {
+				const uint8_t *e = tiff + ifd1 + 2u + i * 12u;
+				uint16_t tag = rd_u16_end(e + 0u, le);
+				uint16_t typ = rd_u16_end(e + 2u, le);
+				uint32_t cnt = rd_u32_end(e + 4u, le);
+				if (cnt != 1u || (typ != 3u && typ != 4u)) continue;
+				uint32_t val = (typ == 3u) ? (uint32_t)rd_u16_end(e + 8u, le) : rd_u32_end(e + 8u, le);
+				if (tag == 0x0201u) { toff = val; has_off = true; }
+				else if (tag == 0x0202u) { tlen = val; has_len = true; }
+			}
+			if (!has_off || !has_len || tlen < 4u || tlen > (MTP_STREAM_CHUNK_BYTES - MTP_HDR_BYTES)) {
+				return false;
+			}
+			if (toff > tiff_len || tlen > tiff_len - toff) return false;
+			if (tiff[toff] != 0xFFu || tiff[toff + 1u] != 0xD8u) return false;
+			if (thumb_off_out) *thumb_off_out = (size_t)((tiff + toff) - buf);
+			if (thumb_len_out) *thumb_len_out = tlen;
+			return true;
+		}
+		pos += seg_len;
+	}
+	return false;
+}
+
+static bool mtpd_probe_jpeg_thumb_file(const char *path, uint8_t *scan_buf, size_t scan_cap,
+                                       size_t *thumb_off_out, uint32_t *thumb_len_out)
+{
+	struct stat sb;
+	int fd = open(path, O_RDONLY | O_NOFOLLOW);
+	if (fd < 0) return false;
+	if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 24) {
+		close(fd);
+		return false;
+	}
+	size_t want = (uint64_t)sb.st_size < scan_cap ? (size_t)sb.st_size : scan_cap;
+	size_t got = 0u;
+	while (got < want) {
+		ssize_t r = read(fd, scan_buf + got, want - got);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (r == 0) break;
+		got += (size_t)r;
+	}
+	close(fd);
+	return mtpd_parse_jpeg_exif_thumb_buf(scan_buf, got, thumb_off_out, thumb_len_out);
 }
 
 static int mtpd_send_response(struct mtpd_ctx *ctx, uint16_t code, uint32_t txid,
@@ -983,16 +1153,144 @@ static int mtpd_delete_tree_safe(const struct mtpd_storage *st, const char *path
 	return rmdir(path) == 0 ? 0 : -errno;
 }
 
-static void mtpd_mark_subtree_deleted(struct mtpd_ctx *ctx, uint32_t handle)
+struct mtpd_pending_ev {
+	uint16_t code;
+	uint32_t handle;
+};
+
+static void mtpd_queue_ev(struct mtpd_pending_ev *evs, uint32_t *ev_cnt, uint32_t ev_cap,
+                          uint16_t code, uint32_t handle)
+{
+	if (evs && ev_cnt && *ev_cnt < ev_cap) {
+		evs[*ev_cnt].code = code;
+		evs[*ev_cnt].handle = handle;
+		(*ev_cnt)++;
+	}
+}
+
+static void mtpd_mark_subtree_deleted_notify(struct mtpd_ctx *ctx, uint32_t handle,
+                                             struct mtpd_pending_ev *evs,
+                                             uint32_t *ev_cnt, uint32_t ev_cap)
 {
 	struct mtpd_obj *o = mtpd_find_obj(ctx, handle);
 	if (!o) return;
-	o->deleted = 1u;
 	for (uint32_t i = 0u; i < ctx->obj_count; ++i) {
 		if (!ctx->objs[i].deleted && ctx->objs[i].parent_handle == handle) {
-			mtpd_mark_subtree_deleted(ctx, ctx->objs[i].handle);
+			mtpd_mark_subtree_deleted_notify(ctx, ctx->objs[i].handle, evs, ev_cnt, ev_cap);
 		}
 	}
+	o = mtpd_find_obj(ctx, handle);
+	if (o) {
+		o->deleted = 1u;
+		mtpd_queue_ev(evs, ev_cnt, ev_cap, MTP_EV_OBJECT_REMOVED, handle);
+	}
+}
+
+static void mtpd_mark_subtree_deleted(struct mtpd_ctx *ctx, uint32_t handle)
+{
+	mtpd_mark_subtree_deleted_notify(ctx, handle, NULL, NULL, 0u);
+}
+
+/* Incremental directory diff: detects newly captured photos/videos, modified sizes,
+ * new DCIM/101APPLE subdirs, and deletions while respecting sandbox & pending uploads. */
+static void mtpd_scan_dir_notify(struct mtpd_ctx *ctx, struct mtpd_storage *st,
+                                 uint32_t parent_handle, const char *dir_path,
+                                 uint32_t depth, struct mtpd_pending_ev *evs,
+                                 uint32_t *ev_cnt, uint32_t ev_cap)
+{
+	DIR *dp;
+	struct dirent *de;
+	if (!st || !st->root_ready || !dir_path || depth > MTP_MAX_DEPTH) return;
+
+	dp = opendir(dir_path);
+	if (!dp) return;
+
+	while ((de = readdir(dp)) != NULL) {
+		char child_path[PATH_MAX];
+		struct stat lst;
+		if (!mtpd_validate_filename(de->d_name)) continue;
+		if (!mtpd_build_safe_child_path(st, dir_path, de->d_name, child_path)) continue;
+		if (!mtpd_verify_existing_path_safe(st, child_path, &lst)) continue;
+		bool is_dir = S_ISDIR(lst.st_mode);
+		uint64_t fsize = is_dir ? 0u : (lst.st_size > 0 ? (uint64_t)lst.st_size : 0u);
+		int64_t fmtime = (int64_t)lst.st_mtime;
+		int64_t fctime = (int64_t)lst.st_ctime;
+		uint16_t fmt = mtpd_guess_format(de->d_name, is_dir);
+
+		struct mtpd_obj *existing = mtpd_find_obj_by_path(ctx, st->id, child_path);
+		uint32_t child_handle = 0u;
+		if (!existing) {
+			struct mtpd_obj *added = mtpd_add_or_update_obj(
+			    ctx, st->id, parent_handle, de->d_name, child_path, fmt, is_dir,
+			    fsize, fmtime, fctime);
+			if (!added) continue;
+			child_handle = added->handle;
+			if (!(ctx->pending_send && child_handle == ctx->pending_handle)) {
+				mtpd_queue_ev(evs, ev_cnt, ev_cap, MTP_EV_OBJECT_ADDED, child_handle);
+			}
+		} else {
+			child_handle = existing->handle;
+			bool changed = (!is_dir && (existing->size != fsize || existing->mtime != fmtime));
+			existing->size = fsize;
+			existing->mtime = fmtime;
+			existing->ctime = fctime;
+			existing->format = fmt;
+			existing->is_dir = is_dir ? 1u : 0u;
+			if (changed && !(ctx->pending_send && child_handle == ctx->pending_handle)) {
+				mtpd_queue_ev(evs, ev_cnt, ev_cap, MTP_EV_OBJECT_INFO_CHANGED, child_handle);
+			}
+		}
+		if (is_dir && child_handle > 0u) {
+			char subcopy[PATH_MAX];
+			snprintf(subcopy, sizeof(subcopy), "%.*s", (int)(sizeof(subcopy) - 1u), child_path);
+			mtpd_scan_dir_notify(ctx, st, child_handle, subcopy, depth + 1u, evs, ev_cnt, ev_cap);
+			struct mtpd_obj *after = mtpd_find_obj(ctx, child_handle);
+			if (after) after->children_scanned = 1u;
+		}
+	}
+	closedir(dp);
+
+	for (uint32_t i = 0u; i < ctx->obj_count; ++i) {
+		struct mtpd_obj *o = &ctx->objs[i];
+		if (!o->deleted && o->storage_id == st->id && o->parent_handle == parent_handle) {
+			if (ctx->pending_send && o->handle == ctx->pending_handle) continue;
+			struct stat chk;
+			if (!mtpd_verify_existing_path_safe(st, o->full_path, &chk)) {
+				mtpd_mark_subtree_deleted_notify(ctx, o->handle, evs, ev_cnt, ev_cap);
+			}
+		}
+	}
+}
+
+/* Host-testable incremental rescan + Interrupt IN event push (ObjectAdded 0x4002 /
+ * ObjectRemoved 0x4003 / ObjectInfoChanged 0x4007). Safe to call concurrently with mtpd_step(). */
+static int mtpd_rescan_and_notify(struct mtpd_ctx *ctx, uint32_t storage_id)
+{
+	struct mtpd_pending_ev evs[MTP_MAX_EVENTS_PER_SCAN];
+	uint32_t ev_cnt = 0u;
+	int emitted = 0;
+
+	if (!ctx) return -EINVAL;
+	mtpd_lock(ctx);
+	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
+		return 0;
+	}
+	mtpd_refresh_storage_roots(ctx);
+	for (uint32_t i = 0u; i < MTP_NUM_STORAGES; ++i) {
+		struct mtpd_storage *st = &ctx->storages[i];
+		if (storage_id != 0xFFFFFFFFu && st->id != storage_id) continue;
+		if (!ctx->root_scanned[i] || !st->root_ready) continue;
+		mtpd_scan_dir_notify(ctx, st, 0u, st->root_real, 0u, evs, &ev_cnt, MTP_MAX_EVENTS_PER_SCAN);
+	}
+	mtpd_unlock(ctx);
+
+	for (uint32_t k = 0u; k < ev_cnt; ++k) {
+		if (mtpd_emit_event(ctx, evs[k].code, evs[k].handle) == 0) {
+			emitted++;
+		}
+	}
+	return emitted;
 }
 
 /* ---- Individual MTP Command Handlers ---- */
@@ -1012,12 +1310,15 @@ static int handle_get_device_info(struct mtpd_ctx *ctx, uint32_t txid)
 		MTP_OP_DELETE_OBJECT,
 		MTP_OP_SEND_OBJECT_INFO,
 		MTP_OP_SEND_OBJECT,
+		MTP_OP_RESET_DEVICE,
 		MTP_OP_GET_DEVICE_PROP_DESC,
 		MTP_OP_GET_DEVICE_PROP_VALUE,
 		MTP_OP_GET_PARTIAL_OBJECT,
+		MTP_OP_GET_PARTIAL_OBJECT_64,
 		MTP_OP_GET_OBJ_PROPS_SUPPORTED,
 		MTP_OP_GET_OBJ_PROP_DESC,
 		MTP_OP_GET_OBJ_PROP_VALUE,
+		MTP_OP_SET_OBJ_PROP_VALUE,
 		MTP_OP_GET_OBJ_PROP_LIST,
 	};
 	static const uint16_t events[] = {
@@ -1073,7 +1374,9 @@ static int handle_get_storage_ids(struct mtpd_ctx *ctx, uint32_t txid)
 	struct mtpd_buf b;
 	uint32_t count = 0u;
 	int rc;
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	mtpd_refresh_storage_roots(ctx);
@@ -1085,6 +1388,7 @@ static int handle_get_storage_ids(struct mtpd_ctx *ctx, uint32_t txid)
 	for (uint32_t i = 0u; i < MTP_NUM_STORAGES; ++i) {
 		if (ctx->storages[i].root_ready) mbuf_put_u32(&b, ctx->storages[i].id);
 	}
+	mtpd_unlock(ctx);
 	rc = b.oom ? -ENOMEM : mtpd_send_data_buf(ctx, MTP_OP_GET_STORAGE_IDS, txid, b.data, b.len);
 	mbuf_free(&b);
 	if (rc < 0) return rc;
@@ -1098,17 +1402,27 @@ static int handle_get_storage_info(struct mtpd_ctx *ctx, uint32_t txid, uint32_t
 	struct mtpd_buf b;
 	uint64_t max_cap = 0u;
 	uint64_t free_bytes = 0u;
+	char root_copy[PATH_MAX];
+	char desc_copy[64], label_copy[32];
 	int rc;
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	mtpd_refresh_storage_roots(ctx);
 	st = mtpd_find_storage(ctx, storage_id);
 	if (!st || !st->root_ready) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_STORAGE_ID, txid, 0u, NULL);
 	}
-	if (statvfs(st->root_real, &vfs) == 0) {
+	snprintf(root_copy, sizeof(root_copy), "%.*s", (int)(sizeof(root_copy) - 1u), st->root_real);
+	snprintf(desc_copy, sizeof(desc_copy), "%.*s", (int)(sizeof(desc_copy) - 1u), st->desc);
+	snprintf(label_copy, sizeof(label_copy), "%.*s", (int)(sizeof(label_copy) - 1u), st->label);
+	mtpd_unlock(ctx);
+
+	if (statvfs(root_copy, &vfs) == 0) {
 		uint64_t frsize = vfs.f_frsize ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
 		max_cap = (uint64_t)vfs.f_blocks * frsize;
 		free_bytes = (uint64_t)vfs.f_bavail * frsize;
@@ -1121,8 +1435,8 @@ static int handle_get_storage_info(struct mtpd_ctx *ctx, uint32_t txid, uint32_t
 	mbuf_put_u64(&b, max_cap);         /* MaxCapacity */
 	mbuf_put_u64(&b, free_bytes);      /* FreeSpaceInBytes */
 	mbuf_put_u32(&b, 0xFFFFFFFFu);     /* FreeSpaceInImages/Objects */
-	mbuf_put_ptp_str(&b, st->desc);    /* StorageDescription */
-	mbuf_put_ptp_str(&b, st->label);   /* VolumeLabel */
+	mbuf_put_ptp_str(&b, desc_copy);   /* StorageDescription */
+	mbuf_put_ptp_str(&b, label_copy);  /* VolumeLabel */
 
 	rc = b.oom ? -ENOMEM : mtpd_send_data_buf(ctx, MTP_OP_GET_STORAGE_INFO, txid, b.data, b.len);
 	mbuf_free(&b);
@@ -1148,15 +1462,19 @@ static int handle_get_num_or_handles(struct mtpd_ctx *ctx, uint16_t op, uint32_t
 	uint32_t fmt = nparams >= 2u ? params[1] : 0u;
 	uint32_t parent = nparams >= 3u ? params[2] : 0u;
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	if (storage_id != 0xFFFFFFFFu && mtpd_storage_index(ctx, storage_id) < 0) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_STORAGE_ID, txid, 0u, NULL);
 	}
 	if (parent != 0u && parent != 0xFFFFFFFFu) {
 		struct mtpd_obj *po = mtpd_find_obj(ctx, parent);
 		if (!po || !po->is_dir) {
+			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx, MTP_RESP_INVALID_PARENT_OBJECT, txid, 0u, NULL);
 		}
 	}
@@ -1172,6 +1490,8 @@ static int handle_get_num_or_handles(struct mtpd_ctx *ctx, uint16_t op, uint32_t
 	}
 
 	if (op == MTP_OP_GET_NUM_OBJECTS) {
+		mtpd_unlock(ctx);
+		mtpd_watcher_kick(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_OK, txid, 1u, &count);
 	}
 
@@ -1183,6 +1503,8 @@ static int handle_get_num_or_handles(struct mtpd_ctx *ctx, uint16_t op, uint32_t
 			mbuf_put_u32(&b, ctx->objs[i].handle);
 		}
 	}
+	mtpd_unlock(ctx);
+	mtpd_watcher_kick(ctx);
 	int rc = b.oom ? -ENOMEM : mtpd_send_data_buf(ctx, op, txid, b.data, b.len);
 	mbuf_free(&b);
 	if (rc < 0) return rc;
@@ -1192,39 +1514,73 @@ static int handle_get_num_or_handles(struct mtpd_ctx *ctx, uint16_t op, uint32_t
 static int handle_get_object_info(struct mtpd_ctx *ctx, uint32_t txid, uint32_t handle)
 {
 	struct mtpd_obj *o;
+	struct mtpd_storage *st;
+	struct stat sb;
 	struct mtpd_buf b;
-	char ctime_s[32], mtime_s[32];
-	uint32_t size32;
+	char ctime_s[32], mtime_s[32], path_copy[PATH_MAX], name_copy[256];
+	uint32_t size32, storage_id, parent_handle;
+	uint16_t format, thumb_fmt = 0u;
+	uint32_t thumb_size = 0u;
+	uint8_t is_dir;
+	uint64_t fsize;
+	int64_t fctime, fmtime;
 	int rc;
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	o = mtpd_find_obj(ctx, handle);
 	if (!o) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
 	}
-	size32 = o->size >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)o->size;
-	mtpd_format_ptp_time(o->ctime, ctime_s);
-	mtpd_format_ptp_time(o->mtime, mtime_s);
+	st = mtpd_find_storage(ctx, o->storage_id);
+	if (!o->is_dir && st && mtpd_verify_existing_path_safe(st, o->full_path, &sb) && S_ISREG(sb.st_mode)) {
+		o->size = sb.st_size > 0 ? (uint64_t)sb.st_size : 0u;
+		o->mtime = (int64_t)sb.st_mtime;
+		o->ctime = (int64_t)sb.st_ctime;
+	}
+	storage_id = o->storage_id;
+	format = o->format;
+	parent_handle = o->parent_handle;
+	is_dir = o->is_dir;
+	fsize = o->size;
+	fctime = o->ctime;
+	fmtime = o->mtime;
+	snprintf(name_copy, sizeof(name_copy), "%.*s", (int)(sizeof(name_copy) - 1u), o->name);
+	snprintf(path_copy, sizeof(path_copy), "%.*s", (int)(sizeof(path_copy) - 1u), o->full_path);
+	mtpd_unlock(ctx);
+
+	if (!is_dir && format == MTP_FMT_EXIF_JPEG) {
+		if (mtpd_probe_jpeg_thumb_file(path_copy, ctx->stream_buf, sizeof(ctx->stream_buf),
+		                               NULL, &thumb_size)) {
+			thumb_fmt = MTP_FMT_EXIF_JPEG;
+		}
+	}
+
+	size32 = fsize >= 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)fsize;
+	mtpd_format_ptp_time(fctime, ctime_s);
+	mtpd_format_ptp_time(fmtime, mtime_s);
 
 	mbuf_init(&b);
-	mbuf_put_u32(&b, o->storage_id);                        /* StorageID */
-	mbuf_put_u16(&b, o->format);                            /* ObjectFormat */
+	mbuf_put_u32(&b, storage_id);                           /* StorageID */
+	mbuf_put_u16(&b, format);                               /* ObjectFormat */
 	mbuf_put_u16(&b, 0x0000u);                              /* ProtectionStatus */
 	mbuf_put_u32(&b, size32);                               /* ObjectCompressedSize */
-	mbuf_put_u16(&b, 0u);                                   /* ThumbFormat */
-	mbuf_put_u32(&b, 0u);                                   /* ThumbCompressedSize */
+	mbuf_put_u16(&b, thumb_fmt);                            /* ThumbFormat */
+	mbuf_put_u32(&b, thumb_size);                           /* ThumbCompressedSize */
 	mbuf_put_u32(&b, 0u);                                   /* ThumbPixWidth */
 	mbuf_put_u32(&b, 0u);                                   /* ThumbPixHeight */
 	mbuf_put_u32(&b, 0u);                                   /* ImagePixWidth */
 	mbuf_put_u32(&b, 0u);                                   /* ImagePixHeight */
 	mbuf_put_u32(&b, 0u);                                   /* ImageBitDepth */
-	mbuf_put_u32(&b, o->parent_handle);                     /* ParentObject */
-	mbuf_put_u16(&b, o->is_dir ? 0x0001u : 0x0000u);        /* AssociationType (GenericFolder) */
+	mbuf_put_u32(&b, parent_handle);                        /* ParentObject */
+	mbuf_put_u16(&b, is_dir ? 0x0001u : 0x0000u);           /* AssociationType (GenericFolder) */
 	mbuf_put_u32(&b, 0u);                                   /* AssociationDesc */
 	mbuf_put_u32(&b, 0u);                                   /* SequenceNumber */
-	mbuf_put_ptp_str(&b, o->name);                          /* Filename */
+	mbuf_put_ptp_str(&b, name_copy);                        /* Filename */
 	mbuf_put_ptp_str(&b, ctime_s);                          /* CaptureDate */
 	mbuf_put_ptp_str(&b, mtime_s);                          /* ModificationDate */
 	mbuf_put_ptp_str(&b, "");                               /* Keywords */
@@ -1235,30 +1591,95 @@ static int handle_get_object_info(struct mtpd_ctx *ctx, uint32_t txid, uint32_t 
 	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 }
 
+static int handle_get_thumb(struct mtpd_ctx *ctx, uint32_t txid, uint32_t handle)
+{
+	struct mtpd_obj *o;
+	struct mtpd_storage st_copy;
+	char path_copy[PATH_MAX];
+	uint16_t format;
+	struct stat sb;
+	size_t thumb_off = 0u;
+	uint32_t thumb_len = 0u;
+	int rc;
+
+	mtpd_lock(ctx);
+	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
+	}
+	o = mtpd_find_obj(ctx, handle);
+	if (!o || o->is_dir) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
+	}
+	struct mtpd_storage *st = mtpd_find_storage(ctx, o->storage_id);
+	if (!st || !st->root_ready) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_NO_THUMBNAIL, txid, 0u, NULL);
+	}
+	st_copy = *st;
+	format = o->format;
+	snprintf(path_copy, sizeof(path_copy), "%.*s", (int)(sizeof(path_copy) - 1u), o->full_path);
+	mtpd_unlock(ctx);
+
+	if (format != MTP_FMT_EXIF_JPEG || !mtpd_verify_existing_path_safe(&st_copy, path_copy, &sb) ||
+	    !S_ISREG(sb.st_mode)) {
+		return mtpd_send_response(ctx, MTP_RESP_NO_THUMBNAIL, txid, 0u, NULL);
+	}
+	if (!mtpd_probe_jpeg_thumb_file(path_copy, ctx->stream_buf, sizeof(ctx->stream_buf),
+	                                &thumb_off, &thumb_len)) {
+		return mtpd_send_response(ctx, MTP_RESP_NO_THUMBNAIL, txid, 0u, NULL);
+	}
+	/* Move extracted EXIF thumbnail in-place behind 12B MTP DATA header (0 malloc, 0 overlap UB). */
+	uint32_t total = MTP_HDR_BYTES + thumb_len;
+	memmove(ctx->stream_buf + MTP_HDR_BYTES, ctx->stream_buf + thumb_off, thumb_len);
+	wr_le32(ctx->stream_buf + 0u, total);
+	wr_le16(ctx->stream_buf + 4u, MTP_CONTAINER_DATA);
+	wr_le16(ctx->stream_buf + 6u, MTP_OP_GET_THUMB);
+	wr_le32(ctx->stream_buf + 8u, txid);
+	rc = mtpd_write_all(ctx, ctx->stream_buf, total);
+	if (rc < 0) return rc;
+	rc = mtpd_finish_tx_container(ctx, total);
+	if (rc < 0) return rc;
+	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
+}
+
 static int handle_get_object_range(struct mtpd_ctx *ctx, uint16_t op, uint32_t txid,
                                    uint32_t handle, uint64_t offset, uint64_t req_len,
                                    bool partial)
 {
 	struct mtpd_obj *o;
-	struct mtpd_storage *st;
+	struct mtpd_storage st_copy;
+	char path_copy[PATH_MAX];
 	struct stat sb;
 	int fd, rc;
 	uint64_t file_size, to_send, sent = 0u, total_wire;
 	uint8_t hdr[MTP_HDR_BYTES];
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	o = mtpd_find_obj(ctx, handle);
 	if (!o || o->is_dir) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
 	}
-	st = mtpd_find_storage(ctx, o->storage_id);
-	if (!mtpd_verify_existing_path_safe(st, o->full_path, &sb) || !S_ISREG(sb.st_mode)) {
+	struct mtpd_storage *st = mtpd_find_storage(ctx, o->storage_id);
+	if (!st || !st->root_ready) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
+	}
+	st_copy = *st;
+	snprintf(path_copy, sizeof(path_copy), "%.*s", (int)(sizeof(path_copy) - 1u), o->full_path);
+	mtpd_unlock(ctx);
+
+	if (!mtpd_verify_existing_path_safe(&st_copy, path_copy, &sb) || !S_ISREG(sb.st_mode)) {
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
 	}
 
-	fd = open(o->full_path, O_RDONLY | O_NOFOLLOW);
+	fd = open(path_copy, O_RDONLY | O_NOFOLLOW);
 	if (fd < 0) {
 		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 	}
@@ -1267,7 +1688,10 @@ static int handle_get_object_range(struct mtpd_ctx *ctx, uint16_t op, uint32_t t
 		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 	}
 	file_size = sb.st_size > 0 ? (uint64_t)sb.st_size : 0u;
-	o->size = file_size;
+	mtpd_lock(ctx);
+	o = mtpd_find_obj(ctx, handle);
+	if (o) o->size = file_size;
+	mtpd_unlock(ctx);
 
 	if (partial) {
 		if (offset >= file_size || offset > (uint64_t)INT64_MAX) {
@@ -1295,7 +1719,11 @@ static int handle_get_object_range(struct mtpd_ctx *ctx, uint16_t op, uint32_t t
 		memcpy(ctx->stream_buf, hdr, MTP_HDR_BYTES);
 		while (sent < to_send) {
 			ssize_t r = read(fd, ctx->stream_buf + MTP_HDR_BYTES + sent, (size_t)(to_send - sent));
-			if (r <= 0) break;
+			if (r < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (r == 0) break;
 			sent += (uint64_t)r;
 		}
 		close(fd);
@@ -1339,27 +1767,38 @@ static int handle_get_object_range(struct mtpd_ctx *ctx, uint16_t op, uint32_t t
 static int handle_delete_object(struct mtpd_ctx *ctx, uint32_t txid, uint32_t handle)
 {
 	struct mtpd_obj *o;
-	struct mtpd_storage *st;
+	struct mtpd_storage st_copy;
+	char path_copy[PATH_MAX];
 	int rc;
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	o = mtpd_find_obj(ctx, handle);
 	if (!o) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
 	}
-	st = mtpd_find_storage(ctx, o->storage_id);
+	struct mtpd_storage *st = mtpd_find_storage(ctx, o->storage_id);
 	if (!st || !st->root_ready) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_STORAGE_ID, txid, 0u, NULL);
 	}
-	rc = mtpd_delete_tree_safe(st, o->full_path, 0u);
+	st_copy = *st;
+	snprintf(path_copy, sizeof(path_copy), "%.*s", (int)(sizeof(path_copy) - 1u), o->full_path);
+	mtpd_unlock(ctx);
+
+	rc = mtpd_delete_tree_safe(&st_copy, path_copy, 0u);
 	if (rc < 0) {
 		return mtpd_send_response(ctx,
 		    (rc == -EACCES || rc == -EPERM) ? MTP_RESP_ACCESS_DENIED : MTP_RESP_GENERAL_ERROR,
 		    txid, 0u, NULL);
 	}
+	mtpd_lock(ctx);
 	mtpd_mark_subtree_deleted(ctx, handle);
+	mtpd_unlock(ctx);
 	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 }
 
@@ -1414,10 +1853,13 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 		}
 	}
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		free(payload);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
+	mtpd_unlock(ctx);
 	if (payload_len < 53u) {
 		free(payload);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_PARAMETER, txid, 0u, NULL);
@@ -1433,12 +1875,18 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 	}
 
+	mtpd_lock(ctx);
+	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
+	}
 	mtpd_refresh_storage_roots(ctx);
 	uint32_t target_sid = (req_storage == 0u || req_storage == 0xFFFFFFFFu)
 	                          ? MTP_STORAGE_DOWNLOADS
 	                          : req_storage;
 	struct mtpd_storage *st = mtpd_find_storage(ctx, target_sid);
 	if (!st || !st->root_ready) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_STORAGE_ID, txid, 0u, NULL);
 	}
 
@@ -1447,6 +1895,7 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 	if (req_parent != 0u && req_parent != 0xFFFFFFFFu) {
 		struct mtpd_obj *po = mtpd_find_obj(ctx, req_parent);
 		if (!po || !po->is_dir || po->storage_id != st->id) {
+			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx, MTP_RESP_INVALID_PARENT_OBJECT, txid, 0u, NULL);
 		}
 		parent_dir = po->full_path;
@@ -1455,33 +1904,55 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 
 	char target_path[PATH_MAX];
 	if (!mtpd_build_safe_child_path(st, parent_dir, fname, target_path)) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 	}
 	/* Refuse overwriting a pre-existing symlink at target_path. */
 	struct stat exist_st;
-	if (lstat(target_path, &exist_st) == 0 && S_ISLNK(exist_st.st_mode)) {
+	bool existed = (lstat(target_path, &exist_st) == 0);
+	if (existed && S_ISLNK(exist_st.st_mode)) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 	}
 
 	if (obj_fmt == MTP_FMT_ASSOCIATION) {
 		if (mkdir(target_path, 0755) != 0 && errno != EEXIST) {
+			int mkerr = errno;
+			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx,
-			    errno == ENOSPC ? MTP_RESP_STORE_FULL : MTP_RESP_ACCESS_DENIED,
+			    mkerr == ENOSPC ? MTP_RESP_STORE_FULL : MTP_RESP_ACCESS_DENIED,
 			    txid, 0u, NULL);
 		}
 		struct stat dsb;
 		if (!mtpd_verify_existing_path_safe(st, target_path, &dsb) || !S_ISDIR(dsb.st_mode)) {
+			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 		}
 		struct mtpd_obj *dir_obj = mtpd_add_or_update_obj(
 		    ctx, st->id, norm_parent, fname, target_path, MTP_FMT_ASSOCIATION, true,
 		    0u, (int64_t)dsb.st_mtime, (int64_t)dsb.st_ctime);
 		if (!dir_obj) {
+			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx, MTP_RESP_GENERAL_ERROR, txid, 0u, NULL);
 		}
-		mtpd_clear_pending_send(ctx);
 		uint32_t resp[3] = { st->id, norm_parent, dir_obj->handle };
+		mtpd_clear_pending_send(ctx);
+		mtpd_unlock(ctx);
+		mtpd_watcher_kick(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_OK, txid, 3u, resp);
+	}
+
+	/* Pre-flight free space check so oversized uploads fail fast with STORE_FULL. */
+	if (obj_size > 0u && obj_size != 0xFFFFFFFFu) {
+		struct statvfs vfs;
+		if (statvfs(st->root_real, &vfs) == 0) {
+			uint64_t frsize = vfs.f_frsize ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+			uint64_t free_bytes = (uint64_t)vfs.f_bavail * frsize;
+			if (free_bytes < (uint64_t)obj_size) {
+				mtpd_unlock(ctx);
+				return mtpd_send_response(ctx, MTP_RESP_STORE_FULL, txid, 0u, NULL);
+			}
+		}
 	}
 
 	/* Regular file: register handle and stage pending SendObject. */
@@ -1490,9 +1961,11 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 	    ctx, st->id, norm_parent, fname, target_path, eff_fmt, false, obj_size,
 	    (int64_t)time(NULL), (int64_t)time(NULL));
 	if (!fobj) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_GENERAL_ERROR, txid, 0u, NULL);
 	}
 	ctx->pending_send = 1u;
+	ctx->pending_existed = existed ? 1u : 0u;
 	ctx->pending_handle = fobj->handle;
 	ctx->pending_storage_id = st->id;
 	ctx->pending_parent_handle = norm_parent;
@@ -1502,7 +1975,23 @@ static int handle_send_object_info(struct mtpd_ctx *ctx, uint32_t txid,
 	snprintf(ctx->pending_path, sizeof(ctx->pending_path), "%.*s", (int)(sizeof(ctx->pending_path) - 1u), target_path);
 
 	uint32_t resp[3] = { st->id, norm_parent, fobj->handle };
+	mtpd_unlock(ctx);
 	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 3u, resp);
+}
+
+static void mtpd_abort_pending_file(struct mtpd_ctx *ctx, const char *path,
+                                    uint32_t handle, uint8_t existed)
+{
+	if (!existed && path && path[0] != '\0') {
+		(void)unlink(path);
+	}
+	mtpd_lock(ctx);
+	if (!existed && handle > 0u) {
+		struct mtpd_obj *o = mtpd_find_obj(ctx, handle);
+		if (o) o->deleted = 1u;
+	}
+	mtpd_clear_pending_send(ctx);
+	mtpd_unlock(ctx);
 }
 
 static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
@@ -1511,7 +2000,14 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 	uint32_t data_len;
 	uint16_t dtype, dcode;
 	uint64_t payload_len;
+	uint32_t pend_handle = 0u, pend_sid = 0u;
+	uint8_t pend_existed = 0u, is_open = 0u, has_pend = 0u;
+	char pend_path[PATH_MAX];
+	char root_real[PATH_MAX];
 	int rc;
+
+	pend_path[0] = '\0';
+	root_real[0] = '\0';
 
 	rc = mtpd_read_exact(ctx, hdr, MTP_HDR_BYTES);
 	if (rc < 0) return rc;
@@ -1520,32 +2016,52 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 	dcode = rd_le16(hdr + 6u);
 	if (dtype != MTP_CONTAINER_DATA || dcode != MTP_OP_SEND_OBJECT ||
 	    (data_len != 0xFFFFFFFFu && data_len < MTP_HDR_BYTES)) {
+		mtpd_lock(ctx);
 		mtpd_clear_pending_send(ctx);
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_GENERAL_ERROR, txid, 0u, NULL);
 	}
-	payload_len = (data_len == 0xFFFFFFFFu) ? ctx->pending_size : (uint64_t)(data_len - MTP_HDR_BYTES);
 
-	if (!ctx->session_open) {
-		mtpd_clear_pending_send(ctx);
+	mtpd_lock(ctx);
+	is_open = ctx->session_open;
+	has_pend = ctx->pending_send;
+	pend_existed = ctx->pending_existed;
+	pend_handle = ctx->pending_handle;
+	pend_sid = ctx->pending_storage_id;
+	payload_len = (data_len == 0xFFFFFFFFu) ? ctx->pending_size : (uint64_t)(data_len - MTP_HDR_BYTES);
+	if (has_pend) {
+		snprintf(pend_path, sizeof(pend_path), "%.*s", (int)(sizeof(pend_path) - 1u), ctx->pending_path);
+		struct mtpd_storage *st = mtpd_find_storage(ctx, pend_sid);
+		if (st && st->root_ready) {
+			snprintf(root_real, sizeof(root_real), "%.*s", (int)(sizeof(root_real) - 1u), st->root_real);
+		}
+	}
+	mtpd_unlock(ctx);
+
+	if (!is_open) {
+		mtpd_abort_pending_file(ctx, NULL, 0u, 1u);
 		if (data_len != 0xFFFFFFFFu) (void)mtpd_drain_rx_bytes(ctx, payload_len);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
-	if (!ctx->pending_send) {
+	if (!has_pend) {
 		if (data_len != 0xFFFFFFFFu) (void)mtpd_drain_rx_bytes(ctx, payload_len);
 		return mtpd_send_response(ctx, MTP_RESP_NO_VALID_OBJECT_INFO, txid, 0u, NULL);
 	}
+	if (data_len == 0xFFFFFFFFu && payload_len == 0xFFFFFFFFu) {
+		mtpd_abort_pending_file(ctx, NULL, pend_handle, pend_existed);
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_PARAMETER, txid, 0u, NULL);
+	}
 
-	struct mtpd_storage *st = mtpd_find_storage(ctx, ctx->pending_storage_id);
-	if (!st || !st->root_ready || !mtpd_path_within_root(ctx->pending_path, st->root_real)) {
-		mtpd_clear_pending_send(ctx);
+	if (root_real[0] == '\0' || !mtpd_path_within_root(pend_path, root_real)) {
+		mtpd_abort_pending_file(ctx, NULL, pend_handle, pend_existed);
 		(void)mtpd_drain_rx_bytes(ctx, payload_len);
 		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
 	}
 
-	int fd = open(ctx->pending_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+	int fd = open(pend_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
 	if (fd < 0) {
 		uint16_t err_code = (errno == ENOSPC) ? MTP_RESP_STORE_FULL : MTP_RESP_ACCESS_DENIED;
-		mtpd_clear_pending_send(ctx);
+		mtpd_abort_pending_file(ctx, NULL, pend_handle, pend_existed);
 		(void)mtpd_drain_rx_bytes(ctx, payload_len);
 		return mtpd_send_response(ctx, err_code, txid, 0u, NULL);
 	}
@@ -1558,7 +2074,7 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 		rc = mtpd_read_exact(ctx, ctx->stream_buf, chunk);
 		if (rc < 0) {
 			close(fd);
-			mtpd_clear_pending_send(ctx);
+			mtpd_abort_pending_file(ctx, pend_path, pend_handle, pend_existed);
 			return rc;
 		}
 		if (resp_code == MTP_RESP_OK) {
@@ -1578,17 +2094,25 @@ static int handle_send_object(struct mtpd_ctx *ctx, uint32_t txid)
 	}
 	close(fd);
 
-	struct mtpd_obj *o = mtpd_find_obj(ctx, ctx->pending_handle);
-	if (o && resp_code == MTP_RESP_OK) {
-		struct stat sb;
+	if (resp_code != MTP_RESP_OK) {
+		mtpd_abort_pending_file(ctx, pend_path, pend_handle, pend_existed);
+		return mtpd_send_response(ctx, resp_code, txid, 0u, NULL);
+	}
+
+	struct stat sb;
+	bool got_stat = (lstat(pend_path, &sb) == 0);
+	mtpd_lock(ctx);
+	struct mtpd_obj *o = mtpd_find_obj(ctx, pend_handle);
+	if (o) {
 		o->size = written;
-		if (lstat(ctx->pending_path, &sb) == 0) {
+		if (got_stat) {
 			o->mtime = (int64_t)sb.st_mtime;
 			o->ctime = (int64_t)sb.st_ctime;
 		}
 	}
 	mtpd_clear_pending_send(ctx);
-	return mtpd_send_response(ctx, resp_code, txid, 0u, NULL);
+	mtpd_unlock(ctx);
+	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 }
 
 static int handle_get_device_prop(struct mtpd_ctx *ctx, uint16_t op, uint32_t txid, uint32_t prop_code)
@@ -1637,7 +2161,10 @@ static int handle_get_obj_props_supported(struct mtpd_ctx *ctx, uint32_t txid)
 {
 	struct mtpd_buf b;
 	int rc;
-	if (!ctx->session_open) {
+	mtpd_lock(ctx);
+	uint8_t open = ctx->session_open;
+	mtpd_unlock(ctx);
+	if (!open) {
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	mbuf_init(&b);
@@ -1654,7 +2181,10 @@ static int handle_get_obj_prop_desc(struct mtpd_ctx *ctx, uint32_t txid, uint32_
 	struct mtpd_buf b;
 	int rc;
 
-	if (!ctx->session_open) {
+	mtpd_lock(ctx);
+	uint8_t open = ctx->session_open;
+	mtpd_unlock(ctx);
+	if (!open) {
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	dt = mtpd_obj_prop_datatype((uint16_t)prop_code);
@@ -1664,7 +2194,8 @@ static int handle_get_obj_prop_desc(struct mtpd_ctx *ctx, uint32_t txid, uint32_
 	mbuf_init(&b);
 	mbuf_put_u16(&b, (uint16_t)prop_code);
 	mbuf_put_u16(&b, dt);
-	mbuf_put_u8(&b, 0x00u); /* GetSet = GetOnly */
+	/* Allow safe in-sandbox rename via SetObjectPropValue on ObjectFileName (0xDC07). */
+	mbuf_put_u8(&b, (prop_code == MTP_OPROP_OBJECT_FILENAME) ? 0x01u : 0x00u);
 	switch (dt) {
 	case MTP_TYPE_UINT16: mbuf_put_u16(&b, 0u); break;
 	case MTP_TYPE_UINT32: mbuf_put_u32(&b, 0u); break;
@@ -1686,24 +2217,167 @@ static int handle_get_obj_prop_value(struct mtpd_ctx *ctx, uint32_t txid,
                                      uint32_t handle, uint32_t prop_code)
 {
 	struct mtpd_obj *o;
+	struct mtpd_storage *st;
+	struct stat sb;
 	struct mtpd_buf b;
 	int rc;
 
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	o = mtpd_find_obj(ctx, handle);
 	if (!o) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
 	}
+	st = mtpd_find_storage(ctx, o->storage_id);
+	if (!o->is_dir && st && mtpd_verify_existing_path_safe(st, o->full_path, &sb) && S_ISREG(sb.st_mode)) {
+		o->size = sb.st_size > 0 ? (uint64_t)sb.st_size : 0u;
+		o->mtime = (int64_t)sb.st_mtime;
+		o->ctime = (int64_t)sb.st_ctime;
+	}
 	mbuf_init(&b);
-	if (!mtpd_encode_obj_prop_value(&b, o, (uint16_t)prop_code)) {
+	bool ok = mtpd_encode_obj_prop_value(&b, o, (uint16_t)prop_code);
+	mtpd_unlock(ctx);
+	if (!ok) {
 		mbuf_free(&b);
 		return mtpd_send_response(ctx, MTP_RESP_OBJ_PROP_NOT_SUPP, txid, 0u, NULL);
 	}
 	rc = b.oom ? -ENOMEM : mtpd_send_data_buf(ctx, MTP_OP_GET_OBJ_PROP_VALUE, txid, b.data, b.len);
 	mbuf_free(&b);
 	if (rc < 0) return rc;
+	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
+}
+
+static void mtpd_update_renamed_prefix_locked(struct mtpd_ctx *ctx, uint32_t storage_id,
+                                              const char *old_prefix, const char *new_prefix)
+{
+	size_t olen = strlen(old_prefix);
+	for (uint32_t i = 0u; i < ctx->obj_count; ++i) {
+		struct mtpd_obj *c = &ctx->objs[i];
+		if (c->deleted || c->storage_id != storage_id || !c->full_path) continue;
+		if (strncmp(c->full_path, old_prefix, olen) == 0 && c->full_path[olen] == '/') {
+			char updated[PATH_MAX];
+			int n = snprintf(updated, sizeof(updated), "%s%s", new_prefix, c->full_path + olen);
+			if (n > 0 && (size_t)n < sizeof(updated)) {
+				char *dup = strdup(updated);
+				if (dup) {
+					free(c->full_path);
+					c->full_path = dup;
+				}
+			}
+		}
+	}
+}
+
+static int handle_set_obj_prop_value(struct mtpd_ctx *ctx, uint32_t txid,
+                                     uint32_t handle, uint32_t prop_code)
+{
+	uint8_t hdr[MTP_HDR_BYTES];
+	uint8_t pbuf[520];
+	uint32_t data_len, payload_len;
+	uint16_t dtype, dcode;
+	int rc;
+
+	/* Always consume Host->Device Data container first to keep Bulk OUT synchronized. */
+	rc = mtpd_read_exact(ctx, hdr, MTP_HDR_BYTES);
+	if (rc < 0) return rc;
+	data_len = rd_le32(hdr + 0u);
+	dtype = rd_le16(hdr + 4u);
+	dcode = rd_le16(hdr + 6u);
+	if (dtype != MTP_CONTAINER_DATA || dcode != MTP_OP_SET_OBJ_PROP_VALUE || data_len < MTP_HDR_BYTES) {
+		return mtpd_send_response(ctx, MTP_RESP_GENERAL_ERROR, txid, 0u, NULL);
+	}
+	payload_len = data_len - MTP_HDR_BYTES;
+	if (payload_len > sizeof(pbuf)) {
+		rc = mtpd_drain_rx_bytes(ctx, payload_len);
+		if (rc < 0) return rc;
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_PARAMETER, txid, 0u, NULL);
+	}
+	if (payload_len > 0u) {
+		rc = mtpd_read_exact(ctx, pbuf, payload_len);
+		if (rc < 0) return rc;
+	}
+
+	if (prop_code != MTP_OPROP_OBJECT_FILENAME && prop_code != MTP_OPROP_NAME) {
+		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
+	}
+	char new_name[256];
+	if (mtpd_decode_ptp_str(pbuf, payload_len, new_name, sizeof(new_name)) == 0u ||
+	    !mtpd_validate_filename(new_name)) {
+		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
+	}
+
+	mtpd_lock(ctx);
+	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
+	}
+	struct mtpd_obj *o = mtpd_find_obj(ctx, handle);
+	if (!o || (ctx->pending_send && handle == ctx->pending_handle)) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
+	}
+	struct mtpd_storage *st = mtpd_find_storage(ctx, o->storage_id);
+	if (!st || !st->root_ready) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_STORAGE_ID, txid, 0u, NULL);
+	}
+	const char *parent_dir = st->root_real;
+	if (o->parent_handle != 0u) {
+		struct mtpd_obj *po = mtpd_find_obj(ctx, o->parent_handle);
+		if (!po || !po->is_dir) {
+			mtpd_unlock(ctx);
+			return mtpd_send_response(ctx, MTP_RESP_INVALID_PARENT_OBJECT, txid, 0u, NULL);
+		}
+		parent_dir = po->full_path;
+	}
+	char new_path[PATH_MAX];
+	if (!mtpd_build_safe_child_path(st, parent_dir, new_name, new_path)) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
+	}
+	struct stat old_sb, new_sb;
+	if (!mtpd_verify_existing_path_safe(st, o->full_path, &old_sb)) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
+	}
+	if (strcmp(o->full_path, new_path) == 0) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
+	}
+	/* Refuse clobbering any existing file, directory, or symlink. */
+	if (lstat(new_path, &new_sb) == 0) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
+	}
+	if (rename(o->full_path, new_path) != 0) {
+		mtpd_unlock(ctx);
+		return mtpd_send_response(ctx, MTP_RESP_ACCESS_DENIED, txid, 0u, NULL);
+	}
+	char *dup_name = strdup(new_name);
+	char *dup_path = strdup(new_path);
+	if (dup_name && dup_path) {
+		char old_copy[PATH_MAX];
+		snprintf(old_copy, sizeof(old_copy), "%.*s", (int)(sizeof(old_copy) - 1u), o->full_path);
+		bool was_dir = (o->is_dir != 0u);
+		uint32_t sid = o->storage_id;
+		free(o->name);
+		free(o->full_path);
+		o->name = dup_name;
+		o->full_path = dup_path;
+		o->format = mtpd_guess_format(new_name, was_dir);
+		if (was_dir) {
+			mtpd_update_renamed_prefix_locked(ctx, sid, old_copy, new_path);
+		}
+	} else {
+		free(dup_name);
+		free(dup_path);
+	}
+	mtpd_unlock(ctx);
+	mtpd_watcher_kick(ctx);
 	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 }
 
@@ -1771,11 +2445,14 @@ static int handle_get_obj_prop_list(struct mtpd_ctx *ctx, uint32_t txid,
 	int rc;
 
 	(void)group_code;
+	mtpd_lock(ctx);
 	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
 	}
 	if (prop_code != 0u && prop_code != 0xFFFFFFFFu &&
 	    mtpd_obj_prop_datatype((uint16_t)prop_code) == 0u) {
+		mtpd_unlock(ctx);
 		return mtpd_send_response(ctx, MTP_RESP_OBJ_PROP_NOT_SUPP, txid, 0u, NULL);
 	}
 
@@ -1784,6 +2461,7 @@ static int handle_get_obj_prop_list(struct mtpd_ctx *ctx, uint32_t txid,
 	} else {
 		struct mtpd_obj *target = mtpd_find_obj(ctx, handle);
 		if (!target) {
+			mtpd_unlock(ctx);
 			return mtpd_send_response(ctx, MTP_RESP_INVALID_OBJECT_HANDLE, txid, 0u, NULL);
 		}
 		if (target->is_dir && depth > 0u) {
@@ -1831,6 +2509,8 @@ static int handle_get_obj_prop_list(struct mtpd_ctx *ctx, uint32_t txid,
 			}
 		}
 	}
+	mtpd_unlock(ctx);
+	mtpd_watcher_kick(ctx);
 
 	if (b.oom || b.len < 4u) {
 		mbuf_free(&b);
@@ -1843,6 +2523,149 @@ static int handle_get_obj_prop_list(struct mtpd_ctx *ctx, uint32_t txid,
 	return mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 }
 
+/* ---- Strict 0 Hz Idle kqueue DCIM/Downloads Watcher (Darwin Production) ---- */
+#if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
+static void mtpd_watcher_kick(struct mtpd_ctx *ctx)
+{
+	if (!ctx || ctx->kq_fd < 0) return;
+	struct kevent kev;
+	EV_SET(&kev, 1u, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+	(void)kevent(ctx->kq_fd, &kev, 1, NULL, 0, NULL);
+}
+
+static void mtpd_watch_close_fds(int *fds, uint32_t *cnt)
+{
+	for (uint32_t i = 0u; i < *cnt; ++i) {
+		if (fds[i] >= 0) close(fds[i]);
+	}
+	*cnt = 0u;
+}
+
+static void mtpd_watch_add_dir(int kq, int *fds, uint32_t *cnt, const char *path)
+{
+	if (*cnt >= MTP_WATCH_MAX_DIRS || !path || path[0] != '/') return;
+	int fd = open(path, O_EVTONLY | O_NOFOLLOW);
+	if (fd < 0) return;
+	struct kevent kev;
+	EV_SET(&kev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+	       NOTE_WRITE | NOTE_EXTEND | NOTE_DELETE | NOTE_RENAME | NOTE_ATTRIB, 0, NULL);
+	if (kevent(kq, &kev, 1, NULL, 0, NULL) != 0) {
+		close(fd);
+		return;
+	}
+	fds[(*cnt)++] = fd;
+}
+
+static void mtpd_watch_refresh_dirs(struct mtpd_ctx *ctx, int kq, int *fds, uint32_t *cnt)
+{
+	char dirs[MTP_WATCH_MAX_DIRS][PATH_MAX];
+	uint32_t ndirs = 0u;
+
+	mtpd_watch_close_fds(fds, cnt);
+	mtpd_lock(ctx);
+	if (!ctx->session_open) {
+		mtpd_unlock(ctx);
+		return;
+	}
+	for (uint32_t i = 0u; i < MTP_NUM_STORAGES && ndirs < MTP_WATCH_MAX_DIRS; ++i) {
+		if (ctx->storages[i].root_ready) {
+			snprintf(dirs[ndirs++], PATH_MAX, "%.*s",
+			         (int)(PATH_MAX - 1u), ctx->storages[i].root_real);
+		}
+	}
+	for (uint32_t i = 0u; i < ctx->obj_count && ndirs < MTP_WATCH_MAX_DIRS; ++i) {
+		const struct mtpd_obj *o = &ctx->objs[i];
+		if (!o->deleted && o->is_dir && o->full_path) {
+			snprintf(dirs[ndirs++], PATH_MAX, "%.*s", (int)(PATH_MAX - 1u), o->full_path);
+		}
+	}
+	mtpd_unlock(ctx);
+
+	for (uint32_t i = 0u; i < ndirs; ++i) {
+		mtpd_watch_add_dir(kq, fds, cnt, dirs[i]);
+	}
+}
+
+static void *mtpd_watcher_main(void *arg)
+{
+	struct mtpd_ctx *ctx = (struct mtpd_ctx *)arg;
+	int fds[MTP_WATCH_MAX_DIRS];
+	uint32_t fd_cnt = 0u;
+	struct kevent evs[8];
+
+	while (!__atomic_load_n(&ctx->watch_stop, __ATOMIC_ACQUIRE)) {
+		/* Block with NULL timeout: strictly 0.0 Hz CPU/wakeups while idle! */
+		int n = kevent(ctx->kq_fd, NULL, 0, evs, 8, NULL);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			break;
+		}
+		if (__atomic_load_n(&ctx->watch_stop, __ATOMIC_ACQUIRE)) break;
+
+		bool saw_vnode = false;
+		bool saw_user = false;
+		for (int i = 0; i < n; ++i) {
+			if (evs[i].filter == EVFILT_VNODE) saw_vnode = true;
+			if (evs[i].filter == EVFILT_USER) saw_user = true;
+		}
+		if (saw_vnode) {
+			/* Coalesce multi-write photo capture bursts (150 ms) before returning to 0 Hz sleep. */
+			struct timespec ts = { .tv_sec = 0, .tv_nsec = 150000000L };
+			for (int k = 0; k < 4; ++k) {
+				int m = kevent(ctx->kq_fd, NULL, 0, evs, 8, &ts);
+				if (m <= 0 || __atomic_load_n(&ctx->watch_stop, __ATOMIC_ACQUIRE)) break;
+			}
+			if (!__atomic_load_n(&ctx->watch_stop, __ATOMIC_ACQUIRE)) {
+				(void)mtpd_rescan_and_notify(ctx, 0xFFFFFFFFu);
+				mtpd_watch_refresh_dirs(ctx, ctx->kq_fd, fds, &fd_cnt);
+			}
+		} else if (saw_user) {
+			mtpd_watch_refresh_dirs(ctx, ctx->kq_fd, fds, &fd_cnt);
+		}
+	}
+	mtpd_watch_close_fds(fds, &fd_cnt);
+	return NULL;
+}
+
+static void mtpd_watcher_start(struct mtpd_ctx *ctx)
+{
+	if (!ctx || ctx->watch_started) return;
+	ctx->kq_fd = kqueue();
+	if (ctx->kq_fd < 0) return;
+	struct kevent kev;
+	EV_SET(&kev, 1u, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+	if (kevent(ctx->kq_fd, &kev, 1, NULL, 0, NULL) != 0) {
+		close(ctx->kq_fd);
+		ctx->kq_fd = -1;
+		return;
+	}
+	__atomic_store_n(&ctx->watch_stop, 0u, __ATOMIC_RELEASE);
+	if (pthread_create(&ctx->watch_thread, NULL, mtpd_watcher_main, ctx) == 0) {
+		ctx->watch_started = 1u;
+	} else {
+		close(ctx->kq_fd);
+		ctx->kq_fd = -1;
+	}
+}
+
+static void mtpd_watcher_stop(struct mtpd_ctx *ctx)
+{
+	if (!ctx) return;
+	if (ctx->watch_started) {
+		__atomic_store_n(&ctx->watch_stop, 1u, __ATOMIC_RELEASE);
+		mtpd_watcher_kick(ctx);
+		(void)pthread_join(ctx->watch_thread, NULL);
+		ctx->watch_started = 0u;
+	}
+	if (ctx->kq_fd >= 0) {
+		close(ctx->kq_fd);
+		ctx->kq_fd = -1;
+	}
+}
+#else
+static void mtpd_watcher_kick(struct mtpd_ctx *ctx) { (void)ctx; }
+#endif
+
 /* ---- Main Single-Command Dispatcher (Event-Driven, Host-Testable) ---- */
 static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
                          const char *dcim_root, const char *dl_root,
@@ -1850,6 +2673,11 @@ static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
 {
 	if (!ctx || !io || !io->read_fn || !io->write_fn) return -EINVAL;
 	memset(ctx, 0, sizeof(*ctx));
+#if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
+	ctx->kq_fd = -1;
+#endif
+	if (pthread_mutex_init(&ctx->lock, NULL) != 0) return -ENOMEM;
+	ctx->lock_init = 1u;
 	ctx->io = *io;
 	ctx->max_packet = 512u;
 	snprintf(ctx->friendly_name, sizeof(ctx->friendly_name), "%s",
@@ -1875,7 +2703,24 @@ static int mtpd_init_ctx(struct mtpd_ctx *ctx, const struct mtpd_transport *io,
 static void mtpd_destroy_ctx(struct mtpd_ctx *ctx)
 {
 	if (!ctx) return;
+#if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
+	mtpd_watcher_stop(ctx);
+#endif
 	mtpd_reset_session(ctx);
+	if (ctx->lock_init) {
+		(void)pthread_mutex_destroy(&ctx->lock);
+		ctx->lock_init = 0u;
+	}
+}
+
+static void mtpd_handle_transport_drop(struct mtpd_ctx *ctx, int rc)
+{
+	if (rc == -ECONNRESET || rc == -EPIPE || rc == -ETIMEDOUT) {
+		if (rc == -ETIMEDOUT && ctx->io.flush_fn) {
+			(void)ctx->io.flush_fn(ctx->io.ctx);
+		}
+		mtpd_reset_session(ctx);
+	}
 }
 
 static int mtpd_step(struct mtpd_ctx *ctx)
@@ -1889,9 +2734,7 @@ static int mtpd_step(struct mtpd_ctx *ctx)
 
 	rc = mtpd_read_exact(ctx, hdr, MTP_HDR_BYTES);
 	if (rc < 0) {
-		if (rc == -ECONNRESET) {
-			mtpd_reset_session(ctx);
-		}
+		mtpd_handle_transport_drop(ctx, rc);
 		return rc;
 	}
 	len = rd_le32(hdr + 0u);
@@ -1909,7 +2752,7 @@ static int mtpd_step(struct mtpd_ctx *ctx)
 	if (nparams > 0u) {
 		rc = mtpd_read_exact(ctx, pbuf, nparams * 4u);
 		if (rc < 0) {
-			if (rc == -ECONNRESET) mtpd_reset_session(ctx);
+			mtpd_handle_transport_drop(ctx, rc);
 			return rc;
 		}
 		for (uint32_t i = 0u; i < nparams; ++i) {
@@ -1924,23 +2767,43 @@ static int mtpd_step(struct mtpd_ctx *ctx)
 	case MTP_OP_OPEN_SESSION:
 		if (nparams < 1u || params[0] == 0u) {
 			rc = mtpd_send_response(ctx, MTP_RESP_INVALID_PARAMETER, txid, 0u, NULL);
-		} else if (ctx->session_open) {
-			uint32_t cur = ctx->session_id;
-			rc = mtpd_send_response(ctx, MTP_RESP_SESSION_ALREADY_OPEN, txid, 1u, &cur);
 		} else {
-			mtpd_free_objects(ctx);
-			ctx->session_open = 1u;
-			ctx->session_id = params[0];
+			uint32_t cur = 0u;
+			bool already = false;
+			mtpd_lock(ctx);
+			if (ctx->session_open) {
+				already = true;
+				cur = ctx->session_id;
+			} else {
+				mtpd_free_objects(ctx);
+				ctx->session_open = 1u;
+				ctx->session_id = params[0];
+			}
+			mtpd_unlock(ctx);
+			if (already) {
+				rc = mtpd_send_response(ctx, MTP_RESP_SESSION_ALREADY_OPEN, txid, 1u, &cur);
+			} else {
+				mtpd_watcher_kick(ctx);
+				rc = mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
+			}
+		}
+		break;
+	case MTP_OP_CLOSE_SESSION: {
+		mtpd_lock(ctx);
+		uint8_t was_open = ctx->session_open;
+		if (was_open) mtpd_reset_session_locked(ctx);
+		mtpd_unlock(ctx);
+		if (!was_open) {
+			rc = mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
+		} else {
+			mtpd_watcher_kick(ctx);
 			rc = mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 		}
 		break;
-	case MTP_OP_CLOSE_SESSION:
-		if (!ctx->session_open) {
-			rc = mtpd_send_response(ctx, MTP_RESP_SESSION_NOT_OPEN, txid, 0u, NULL);
-		} else {
-			mtpd_reset_session(ctx);
-			rc = mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
-		}
+	}
+	case MTP_OP_RESET_DEVICE:
+		mtpd_reset_session(ctx);
+		rc = mtpd_send_response(ctx, MTP_RESP_OK, txid, 0u, NULL);
 		break;
 	case MTP_OP_GET_STORAGE_IDS:
 		rc = handle_get_storage_ids(ctx, txid);
@@ -1966,10 +2829,18 @@ static int mtpd_step(struct mtpd_ctx *ctx)
 		                             nparams >= 3u ? (uint64_t)params[2] : 0u,
 		                             true);
 		break;
+	case MTP_OP_GET_PARTIAL_OBJECT_64: {
+		uint64_t off64 = (nparams >= 3u)
+		                     ? ((uint64_t)params[1] | ((uint64_t)params[2] << 32))
+		                     : (nparams >= 2u ? (uint64_t)params[1] : 0u);
+		uint64_t req64 = nparams >= 4u ? (uint64_t)params[3] : 0u;
+		rc = handle_get_object_range(ctx, code, txid,
+		                             nparams >= 1u ? params[0] : 0u,
+		                             off64, req64, true);
+		break;
+	}
 	case MTP_OP_GET_THUMB:
-		rc = mtpd_send_response(ctx,
-		    ctx->session_open ? MTP_RESP_NO_THUMBNAIL : MTP_RESP_SESSION_NOT_OPEN,
-		    txid, 0u, NULL);
+		rc = handle_get_thumb(ctx, txid, nparams >= 1u ? params[0] : 0u);
 		break;
 	case MTP_OP_DELETE_OBJECT:
 		rc = handle_delete_object(ctx, txid, nparams >= 1u ? params[0] : 0u);
@@ -1995,6 +2866,11 @@ static int mtpd_step(struct mtpd_ctx *ctx)
 		                               nparams >= 1u ? params[0] : 0u,
 		                               nparams >= 2u ? params[1] : 0u);
 		break;
+	case MTP_OP_SET_OBJ_PROP_VALUE:
+		rc = handle_set_obj_prop_value(ctx, txid,
+		                               nparams >= 1u ? params[0] : 0u,
+		                               nparams >= 2u ? params[1] : 0u);
+		break;
 	case MTP_OP_GET_OBJ_PROP_LIST:
 		rc = handle_get_obj_prop_list(ctx, txid, nparams, params);
 		break;
@@ -2003,9 +2879,7 @@ static int mtpd_step(struct mtpd_ctx *ctx)
 		break;
 	}
 
-	if (rc == -ECONNRESET) {
-		mtpd_reset_session(ctx);
-	}
+	mtpd_handle_transport_drop(ctx, rc);
 	return rc;
 }
 
@@ -2136,8 +3010,11 @@ int main(int argc, char **argv)
 		close(fd);
 		return 1;
 	}
+#if defined(__APPLE__) && !defined(RWMTPD_HOST_TEST)
+	mtpd_watcher_start(ctx);
+#endif
 
-	fprintf(stderr, "redwood_mtpd: ready on %s (DCIM=%s Downloads=%s, 0 Hz idle)\n",
+	fprintf(stderr, "redwood_mtpd: ready on %s (DCIM=%s Downloads=%s, 0 Hz idle + kqueue events)\n",
 	        dev_path, dcim_path, dl_path);
 
 	while (!g_stop_requested) {
