@@ -326,6 +326,7 @@ static const struct prop stream_props[] = {
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
+	{ "MultiCamConfiguration", "Collection", "ReadWrite" },
 }, torch_props[] = {
 	{ "PortType", "String", "ReadOnly" }, { "UniqueID", "String", "ReadOnly" }, { "NonLocalizedName", "String", "ReadOnly" },
 	{ "ModuleInfo", "Collection", "ReadOnly" }, { "SupportedFormatsArray", "Collection", "ReadOnly" },
@@ -1391,6 +1392,8 @@ torch_set(struct stream *s, CFTypeRef value)
 struct device {
 	CFArrayRef      streams;
 	CFDictionaryRef supported;
+	pthread_mutex_t lock;
+	CFDictionaryRef multicam_config;
 };
 
 static OSStatus
@@ -1408,6 +1411,10 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(d->supported);
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	} else if (key_is(key, "MultiCamConfiguration")) {
+		pthread_mutex_lock(&d->lock);
+		value = d->multicam_config != NULL ? CFRetain(d->multicam_config) : new_dict();
+		pthread_mutex_unlock(&d->lock);
 	} else {
 		say_once("device: no answer for", key, NULL);
 		return ERR_NOT_AVAILABLE;
@@ -1419,7 +1426,21 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 static OSStatus
 device_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
-	(void)o;
+	struct device *d = derived_storage(o);
+
+	if (key_is(key, "MultiCamConfiguration")) {
+		pthread_mutex_lock(&d->lock);
+		if (d->multicam_config != NULL) {
+			CFRelease(d->multicam_config);
+			d->multicam_config = NULL;
+		}
+		if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+			d->multicam_config = (CFDictionaryRef)CFRetain(value);
+		}
+		pthread_mutex_unlock(&d->lock);
+		say_once("device: MultiCamConfiguration updated", key, value);
+		return 0;
+	}
 	say_once("device: set (not used)", key, value);
 	return 0;
 }
@@ -1475,6 +1496,11 @@ device_finalize(CMBaseObjectRef o)
 {
 	struct device *d = derived_storage(o);
 
+	if (d->multicam_config) {
+		CFRelease(d->multicam_config);
+		d->multicam_config = NULL;
+	}
+	pthread_mutex_destroy(&d->lock);
 	if (d->streams) {
 		CFRelease(d->streams);
 	}
@@ -1559,6 +1585,7 @@ redwood_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, 
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
+	pthread_mutex_init(&d->lock, NULL);
 	d->streams = CFArrayCreate(NULL, (const void **)stream, nstreams, &kCFTypeArrayCallBacks);
 	for (CFIndex i = 0; i < nstreams; i++) {
 		all_streams[i] = stream[i];

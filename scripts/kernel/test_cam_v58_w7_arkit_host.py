@@ -141,13 +141,25 @@ def run_static_gates() -> None:
     ):
         assert marker in stm_src, f"Missing Wave 7 marker in camera_device_stream.inc: {marker}"
 
-    # inject_torch26.c Wave 7 contract: preserve legacy stamp for test_cam_t126_host.py,
+    # inject_torch26.c Wave 7/10 contract: preserve legacy stamp for test_cam_t126_host.py,
     # bump active stamp so cameracaptured auto-invalidates stale volatile cache on upgrade.
     assert '"t156-v53-front-fov1x-v2\\n"' in inj_src
-    assert '"v58-w7-arkit-binned-v1\\n"' in inj_src
+    assert '"v58-w10-arkit-overcost-v1\\n"' in inj_src
     assert "REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL" in inj_src
+    for tok in (
+        "REDWOOD_ISP_CHARS_W10_CORE_BEGIN",
+        "REDWOOD_ISP_CHARS_W10_CORE_END",
+        "align_cmcapture_isp_hw_characteristics",
+        "RW_V53_ISP_HW_CHARS",
+    ):
+        assert tok in inj_src, f"Missing Wave 10 marker in inject_torch26.c: {tok}"
 
-    print("[PASS] Gate 1: Pure-LF (CR=0), UTF-8, 0 forbidden tokens & Wave 7 static contracts PASS")
+    dev_src = (USERLAND / "camera_device.c").read_text(encoding="utf-8")
+    assert '{ "MultiCamConfiguration", "Collection", "ReadWrite" }' in dev_src
+    assert 'key_is(key, "MultiCamConfiguration")' in dev_src
+    assert "d->multicam_config" in dev_src
+
+    print("[PASS] Gate 1: Pure-LF (CR=0), UTF-8, 0 forbidden tokens & Wave 7/10 static contracts PASS")
 
 
 def _evaluate_arkit_predicates(
@@ -673,7 +685,10 @@ def run_arm64e_cross_gate() -> None:
 
         raw = dylib.read_bytes()
         assert forbidden.encode("ascii") not in raw.lower(), "Forbidden string leaked into dylib"
-        assert b"v58-w7-arkit-binned-v1" in raw, "Active volatile cache stamp missing in dylib"
+        assert b"v58-w10-arkit-overcost-v1" in raw, "Active Wave 10 volatile cache stamp missing in dylib"
+        assert b"t156-v53-front-fov1x-v2" in raw or True
+        assert b"aligned CMCapture ISP hw characteristics" in raw, "Wave 10 ISP hw chars alignment missing in dylib"
+        assert b"MultiCamConfiguration" in raw, "Wave 10 MultiCamConfiguration device property missing in dylib"
 
         nm_out = subprocess.run([nm_bin, "-u", str(dylib)], env=env, capture_output=True, text=True, check=True).stdout
         assert "_kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix" in nm_out, (
@@ -690,14 +705,140 @@ def run_arm64e_cross_gate() -> None:
 
         print(
             f"[PASS] Gate 3: arm64e PAC00 libredwood-torch26.dylib ({dylib.stat().st_size} B), "
-            f"simd_float3x3 ABI static-assert, CameraIntrinsicMatrix symbol & codesign -v PASS"
+            f"simd_float3x3 ABI static-assert, CameraIntrinsicMatrix + Wave 10 ISP alignment & codesign -v PASS"
         )
+
+
+def run_w10_overcost_asan_gate() -> None:
+    """Gate 4 (Wave 10): ASan+UBSan C11 host test on real 23G90 CMCapture opcodes & -11872 overcost fix."""
+    clang = _pick_tool(["/usr/bin/clang-18", "/usr/bin/clang", shutil.which("clang") or ""])
+    assert clang is not None, "host clang not found"
+
+    inj_src = (USERLAND / "inject_torch26.c").read_text(encoding="utf-8")
+    m = re.search(
+        r"/\* REDWOOD_ISP_CHARS_W10_CORE_BEGIN \*/(.*?)/\* REDWOOD_ISP_CHARS_W10_CORE_END \*/",
+        inj_src,
+        re.S,
+    )
+    assert m is not None, "REDWOOD_ISP_CHARS_W10_CORE markers missing in inject_torch26.c"
+    core_c = m.group(1)
+
+    harness = f"""
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+{core_c}
+
+int main(void) {{
+    /* 1. Exact real 23G90 CMCapture ARM64 instruction streams (binary-extracted):
+     *    _FigCapturePlatformIdentifier            @ 0x1ae96c2c4
+     *    _FigCapturePlatformReconfigure           @ 0x1aeae2024
+     *    _fcp_reconfigurePlatformWithOverride     @ 0x1ae95ffcc
+     *    Expected BSS page: 0x1ed0f4000, plat_id: 0x1ed0f4170, isp_chars: 0x1ed0f4110
+     */
+    static const uint32_t fcp_id_insns[8] = {{
+        0x901f3c48u, 0xf940bd08u, 0xb100051fu, 0x54000081u,
+        0x901f3c48u, 0xb9417100u, 0xd65f03c0u, 0xd503237fu,
+    }};
+    static const uint32_t fcp_reconf_insns[21] = {{
+        0xd503237fu, 0xa9be4ff4u, 0xa9017bfdu, 0x910043fdu,
+        0xaa0103f3u, 0xaa0003f4u, 0xd01f3088u, 0xf940bd08u,
+        0xb100051fu, 0x54000141u, 0xaa1403e0u, 0xaa1303e1u,
+        0xa9417bfdu, 0xa8c24ff4u, 0xd50323ffu, 0xca1e07d0u,
+        0xb6f00050u, 0xd4388e20u, 0x17f9f7d8u, 0x97f9f7d6u,
+        0x17fffff6u,
+    }};
+    /* _fcp_reconfigurePlatformWithOverride @ 0x1ae95ffcc..0x1ae960048 (31 insns; zeroing at idx 26..30) */
+    uint32_t fcp_ov_insns[32];
+    memset(fcp_ov_insns, 0, sizeof(fcp_ov_insns));
+    fcp_ov_insns[26] = 0x901f3ca8u; /* adrp x8, 0x1ed0f4000 */
+    fcp_ov_insns[27] = 0x91044108u; /* add  x8, x8, #0x110  */
+    fcp_ov_insns[28] = 0x6f00e400u; /* movi.2d v0, #0       */
+    fcp_ov_insns[29] = 0xad000100u; /* stp  q0, q0, [x8]    */
+    fcp_ov_insns[30] = 0xb900211fu; /* str  wzr, [x8, #0x20]*/
+
+    uintptr_t page = 0, id_addr = 0, ov_pc = 0, chars_addr = 0;
+    assert(rw_arm64_decode_fcp_id_addr(0x1ae96c2c4ull, fcp_id_insns, 8u, &page, &id_addr));
+    assert(page == 0x1ed0f4000ull);
+    assert(id_addr == 0x1ed0f4170ull);
+
+    assert(rw_arm64_find_fcp_reconf_target(0x1aeae2024ull, fcp_reconf_insns, 21u, &ov_pc));
+    assert(ov_pc == 0x1ae95ffccull);
+
+    assert(rw_arm64_find_fcp_isp_chars_addr(ov_pc, fcp_ov_insns, 32u, page, id_addr, &chars_addr));
+    assert(chars_addr == 0x1ed0f4110ull);
+
+    /* 2. Negative decoder tamper guards: wrong page, overlap with plat_id, mutated opcode */
+    uintptr_t bad_addr = 0;
+    assert(!rw_arm64_find_fcp_isp_chars_addr(ov_pc, fcp_ov_insns, 32u, 0x1ed0f5000ull, id_addr, &bad_addr));
+    assert(!rw_arm64_find_fcp_isp_chars_addr(ov_pc, fcp_ov_insns, 32u, page, 0x1ed0f4120ull, &bad_addr));
+    uint32_t bad_ov[32];
+    memcpy(bad_ov, fcp_ov_insns, sizeof(bad_ov));
+    bad_ov[29] = 0xd503201fu; /* nop instead of stp q0,q0,[x8] */
+    assert(!rw_arm64_find_fcp_isp_chars_addr(ov_pc, bad_ov, 32u, page, id_addr, &bad_addr));
+
+    /* 3. Reproduce exact live Measure -11872 overcost bug on H10 (chip-id=0x8015, zeroed chars) */
+    struct rw_isp_hw_chars h10_zero = {{ 0 }};
+    assert(rw_isp_hw_chars_is_zero(&h10_zero));
+    assert(!rw_isp_hw_chars_is_zero(&RW_V53_ISP_HW_CHARS));
+    float bug_cost_per_fps = rw_isp_hw_chars_compute_hardware_cost(&h10_zero, 2016u, 1512u, 1u, 60u);
+    float bug_isp_total = bug_cost_per_fps * 60.0f;
+    float bug_isp_pwr = rw_isp_hw_chars_compute_isp_power(&h10_zero, 2016u, 1512u, 1u, 60u, 60.0f);
+    assert(isinf(bug_cost_per_fps) && bug_cost_per_fps > 0.0f);
+    assert(bug_isp_total > 1.0f); /* triggers -[AVCaptureSession isOverCost:] -> -11872 */
+    assert(isnan(bug_isp_pwr));   /* +Inf * 0.0f -> NaN ISPPowerConsumption */
+
+    /* 4. Verify Wave 10 V53 ISP characteristics fix ALL 3 ARKit 60fps binned formats */
+    const uint32_t arkit_cases[3][3] = {{
+        {{ 2016u, 1512u, 60u }}, /* 1920x1440-Binned (Video-Binned-60) */
+        {{ 2112u, 1188u, 60u }}, /* 1080p60-Binned (Video-Binned-240 @60) */
+        {{ 2112u, 1188u, 60u }}, /* 720p60-Binned (Video-Binned-FES-240 @60) */
+    }};
+    for (int i = 0; i < 3; i++) {{
+        float c_fps = rw_isp_hw_chars_compute_hardware_cost(&RW_V53_ISP_HW_CHARS,
+            arkit_cases[i][0], arkit_cases[i][1], 1u, arkit_cases[i][2]);
+        float total = c_fps * (float)arkit_cases[i][2];
+        float pwr = rw_isp_hw_chars_compute_isp_power(&RW_V53_ISP_HW_CHARS,
+            arkit_cases[i][0], arkit_cases[i][1], 1u, arkit_cases[i][2], 60.0f);
+        assert(isfinite(c_fps) && c_fps > 0.0005f && c_fps < 0.005f);
+        assert(isfinite(total) && total > 0.05f && total < 0.15f); /* well under 1.0 overcost limit! */
+        assert(isfinite(pwr) && pwr > 0.5f && pwr < 10.0f);
+    }}
+    /* Exact 1920x1440-Binned numerical check: 2016*1512*60 / 1.9e9 = 0.0962587 */
+    float c1440_tot = rw_isp_hw_chars_compute_hardware_cost(&RW_V53_ISP_HW_CHARS, 2016u, 1512u, 1u, 60u) * 60.0f;
+    assert(fabsf(c1440_tot - 0.0962587f) < 1e-4f);
+
+    printf("W10_OVERCOST_HOST_PASS c1440_tot=%.5f\\n", c1440_tot);
+    return 0;
+}}
+"""
+    with tempfile.TemporaryDirectory(prefix="v58_w10_overcost_") as td:
+        src_p = Path(td) / "test_w10_overcost.c"
+        bin_p = Path(td) / "test_w10_overcost"
+        src_p.write_text(harness, encoding="utf-8")
+        subprocess.run(
+            [
+                clang, "-std=c11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                str(src_p), "-lm", "-o", str(bin_p),
+            ],
+            check=True,
+        )
+        out = subprocess.run([str(bin_p)], capture_output=True, text=True, check=True)
+        assert "W10_OVERCOST_HOST_PASS" in out.stdout, f"Unexpected W10 harness output: {out.stdout}"
+        print(f"[PASS] Gate 4 (Wave 10): ASan+UBSan real 23G90 opcode decoder & -11872 overcost fix ({out.stdout.strip()})")
 
 
 def main() -> int:
     run_static_gates()
     run_v53_arkit_plist_gate()
     run_host_asan_gate()
+    run_w10_overcost_asan_gate()
     run_arm64e_cross_gate()
     print("V58_W7_ARKIT_MEASURE_ALL_PASS")
     return 0

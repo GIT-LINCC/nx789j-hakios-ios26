@@ -604,22 +604,23 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert forbidden not in raw.decode("utf-8").lower(), f"Forbidden token in {vscript}"
     py_compile.compile(str(vscript), doraise=True)
 
-    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity
+    # 1. Exact fleet_dashboard.py 80-col --help auto-discovery parity (incl. Wave 10 diff-all & --compare)
     hp = subprocess.run([sys.executable, str(vscript), "--help"], capture_output=True, text=True, check=True)
     htxt = hp.stdout + "\n" + hp.stderr
-    for tok in ("--offline-fixture", "series-all", "serial-all", "--com7", "--com7-series", "--interval-ms", "--hot-py", "--timeout", "--serial-log"):
+    for tok in ("--offline-fixture", "series-all", "serial-all", "diff-all", "--compare", "--com7", "--com7-series", "--interval-ms", "--hot-py", "--timeout", "--serial-log"):
         assert tok in htxt, f"Missing fleet_dashboard discovery token {tok!r} in --help"
     assert re.search(r"(?:^|[\s,\[])--json(?=$|[\s,\]])", htxt, re.M), "Missing standalone --json in --help"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), "Unexpected --port flag in --help"
 
-    # 2. All 3 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
+    # 2. All 4 offline fixture modes + zero-CDN pure-LF inline SVG HTML/MD report generation
     expected_modes = [
-        ("all", "nx789j.cam_video_arkit.verify.v1", 8),
+        ("all", "nx789j.cam_video_arkit.verify.v1", 9),
         ("series-all", "nx789j.cam_video_arkit.series.v1", 5),
-        ("serial-all", "nx789j.cam_video_arkit.serial.v1", 5),
+        ("serial-all", "nx789j.cam_video_arkit.serial.v1", 6),
+        ("diff-all", "nx789j.cam_video_arkit.diff.v1", 9),
     ]
     total_asserts = 0
-    with tempfile.TemporaryDirectory(prefix="v58_w9_rep_") as td:
+    with tempfile.TemporaryDirectory(prefix="v58_w10_rep_") as td:
         tdp = Path(td)
         for mode, schema, n_neg in expected_modes:
             hp_out = tdp / f"{mode}.html"
@@ -652,8 +653,9 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
             assert "http://" not in ht.lower() and "https://" not in ht.lower(), f"External URL in {mode} HTML"
 
     # 3. Real C->Python E2E piping from Gate 2A compiled C harness into verify_cam_video_arkit_live.py
+    w10_stamp = "v58-w10-arkit-overcost-v1"
     for prof in ("4k60-hlg", "4k60-pq", "slomo-120", "slomo-240", "arkit-measure"):
-        txt = f"volatile_stamp=v58-w7-arkit-binned-v1\n{e2e_lines[prof]}\n"
+        txt = f"volatile_stamp={w10_stamp}\n{e2e_lines[prof]}\n"
         p = subprocess.run(
             [sys.executable, str(vscript), "--stdin", "--profile", prof, "--json"],
             input=txt, capture_output=True, text=True, check=True,
@@ -666,7 +668,7 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     s0 = e2e_lines["4k60-hlg"].replace("frames=300", "frames=100").replace("hdr_f=300", "hdr_f=100").replace("intr_f=300", "intr_f=100")
     s1 = e2e_lines["4k60-hlg"].replace("frames=300", "frames=200").replace("hdr_f=300", "hdr_f=200").replace("intr_f=300", "intr_f=200")
     s2 = e2e_lines["4k60-hlg"]
-    series_blob = f"volatile_stamp=v58-w7-arkit-binned-v1\n{s0}\n--- SAMPLE ---\nvolatile_stamp=v58-w7-arkit-binned-v1\n{s1}\n--- SAMPLE ---\nvolatile_stamp=v58-w7-arkit-binned-v1\n{s2}\n"
+    series_blob = f"volatile_stamp={w10_stamp}\n{s0}\n--- SAMPLE ---\nvolatile_stamp={w10_stamp}\n{s1}\n--- SAMPLE ---\nvolatile_stamp={w10_stamp}\n{s2}\n"
     ps = subprocess.run(
         [sys.executable, str(vscript), "--series-stdin", "--profile", "4k60-hlg", "--json"],
         input=series_blob, capture_output=True, text=True, check=True,
@@ -674,8 +676,50 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     sdoc = json.loads(ps.stdout)
     assert sdoc["schema"] == "nx789j.cam_video_arkit.series.v1" and sdoc["verdict"] == "PASS"
 
+    # 3b. Wave 10 CLI --compare BASE CAND exit 0 (clean/improved) & exit 2 (regression) + HTML/MD diff
+    with tempfile.TemporaryDirectory(prefix="v58_w10_cmp_") as td_c:
+        tdp = Path(td_c)
+        base_ok = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", "arkit-measure", "--json"],
+            input=f"volatile_stamp={w10_stamp}\n{e2e_lines['arkit-measure']}\n",
+            capture_output=True, text=True, check=True,
+        ).stdout
+        cand_reg = subprocess.run(
+            [sys.executable, str(vscript), "--stdin", "--profile", "arkit-measure", "--json"],
+            input=f"volatile_stamp={w10_stamp}\n{e2e_lines['arkit-measure']}\n-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
+            capture_output=True, text=True,
+        ).stdout
+        f_base = tdp / "base.json"
+        f_cand_ok = tdp / "cand_ok.json"
+        f_cand_reg = tdp / "cand_reg.json"
+        f_base.write_text(base_ok, encoding="utf-8")
+        f_cand_ok.write_text(base_ok, encoding="utf-8")
+        f_cand_reg.write_text(cand_reg, encoding="utf-8")
+
+        cmp_ok = subprocess.run(
+            [sys.executable, str(vscript), "--compare", str(f_base), str(f_cand_ok), "--json",
+             "--report-html", str(tdp / "diff_ok.html"), "--report-md", str(tdp / "diff_ok.md")],
+            capture_output=True, text=True,
+        )
+        assert cmp_ok.returncode == 0, f"--compare clean expected rc=0, got {cmp_ok.returncode}"
+        dok = json.loads(cmp_ok.stdout)
+        assert dok["schema"] == "nx789j.cam_video_arkit.diff.v1" and dok["verdict"] == "PASS" and dok["overall_pass"] is True
+
+        cmp_reg = subprocess.run(
+            [sys.executable, str(vscript), "--compare", str(f_base), str(f_cand_reg), "--json",
+             "--report-html", str(tdp / "diff_reg.html"), "--report-md", str(tdp / "diff_reg.md")],
+            capture_output=True, text=True,
+        )
+        assert cmp_reg.returncode == 2, f"--compare regression expected rc=2, got {cmp_reg.returncode}"
+        dreg = json.loads(cmp_reg.stdout)
+        assert dreg["schema"] == "nx789j.cam_video_arkit.diff.v1" and dreg["verdict"] == "REGRESSED" and dreg["overall_pass"] is False
+        assert any("11872" in r for r in dreg["blocking_reasons"]), f"Missing -11872 reason: {dreg['blocking_reasons']}"
+        for rep in (tdp / "diff_ok.html", tdp / "diff_reg.html"):
+            ht = rep.read_text(encoding="utf-8")
+            assert "<svg" in ht and "http://" not in ht.lower() and "https://" not in ht.lower()
+
     # 4. Mock COM7 readonly whitelist + invalid port rejection + XSS injection escape test
-    spec = importlib.util.spec_from_file_location("verify_cam_video_arkit_live_w9", str(vscript))
+    spec = importlib.util.spec_from_file_location("verify_cam_video_arkit_live_w10", str(vscript))
     vmod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(vmod)
 
@@ -683,7 +727,7 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     def mock_runner(port, hot_py, cmd, timeout_s):
         seen_cmds.append(cmd)
         if cmd.startswith("cat "):
-            return "v58-w7-arkit-binned-v1\n"
+            return f"{w10_stamp}\n"
         if cmd.startswith("sysctl "):
             return "live_frames=300 live_err=0 pd_err=0 s3a_sf=0x0 dma_held=0\n"
         return e2e_lines["4k60-hlg"] + "\n"
@@ -693,7 +737,7 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert vmod.verify_snapshot(snap_txt, profile="4k60-hlg")["verdict"] == "PASS"
 
     # Real subprocess mock-hot.py test verifying real hot.py `sysctl` / `pull` / `ps` subcommands & NUL stripping
-    with tempfile.TemporaryDirectory(prefix="v58_w9_hotpy_") as td_h:
+    with tempfile.TemporaryDirectory(prefix="v58_w10_hotpy_") as td_h:
         mock_hot = Path(td_h) / "mock_hot.py"
         mock_hot.write_text(
             "import pathlib, sys\n"
@@ -706,7 +750,7 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
             "elif sub == 'pull':\n"
             "    remote, local = args[3], pathlib.Path(args[4])\n"
             "    if 'volatile.stamp' in remote:\n"
-            "        local.write_bytes(b'v58-w7-arkit-binned-v1\\x00\\n')\n"
+            "        local.write_bytes(b'v58-w10-arkit-overcost-v1\\x00\\n')\n"
             "    else:\n"
             "        local.write_text(" + repr(e2e_lines["4k60-hlg"] + "\n") + ", encoding='utf-8')\n"
             "elif sub == 'ps':\n"
@@ -741,8 +785,8 @@ def run_w9_live_verifier_gate(e2e_lines: dict[str, str]) -> None:
     assert "&lt;img src=x onerror=&quot;alert(2)&quot;&gt;" in xss_html
 
     print(
-        f"[PASS] Gate 2C: Wave 9 verify_cam_video_arkit_live.py 3-mode offline ({total_asserts} asserts, 18/18 neg CAUGHT), "
-        f"6/6 C->Py E2E, Mock COM7 RO whitelist, zero-CDN SVG & XSS escape PASS"
+        f"[PASS] Gate 2C: Wave 10 verify_cam_video_arkit_live.py 4-mode offline ({total_asserts} asserts, 29/29 neg CAUGHT), "
+        f"--compare rc=0/2, 6/6 C->Py E2E, Mock COM7 RO whitelist, zero-CDN SVG & XSS escape PASS"
     )
 
 
@@ -852,7 +896,9 @@ def run_arm64e_cross_gate() -> None:
             b"ARKIT_4X3_60",
             b"intr_remap=",
             b"p010_hdr=",
-            b"v58-w7-arkit-binned-v1",
+            b"v58-w10-arkit-overcost-v1",
+            b"aligned CMCapture ISP hw characteristics",
+            b"MultiCamConfiguration",
         ):
             assert tok in raw, f"Missing Wave 8 token {tok!r} in arm64e dylib"
 

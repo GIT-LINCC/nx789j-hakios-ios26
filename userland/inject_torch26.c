@@ -1252,6 +1252,207 @@ rw_pxfer_nv12_to_nv12(
 	return true;
 }
 
+/* ============================================================================
+ * Wave 10: 23G90 CMCapture ISPHardwareCharacteristics Alignment (ARKit -11872)
+ *
+ * Root cause (disassembly-verified on 23G90 AVFCapture + CMCapture):
+ *   loader.c reports chip-id=0x8015 (A11 / H10 -> platformID=4). In CMCapture's
+ *   _fcp_reconfigurePlatformWithOverride(4, 5), the 36-byte global
+ *   ISPHardwareCharacteristics struct (9 x uint32_t) is zeroed and NOT populated
+ *   for platformID <= 4. For every format with MultiCamSupported=YES (Wave 7's
+ *   3 ARKit 60fps binned formats), _csu_createSourceFormatDictFromDeviceFormat
+ *   divides sensor pixel rate by (fe_ppc * fe_clk1 * 1e6) == 0 -> HardwareCost=+Inf
+ *   and ISPPowerConsumption=(+Inf * 0.0f) == NaN. AVCaptureMultiCamSession then
+ *   computes hardwareCost=+Inf > 1.0 and fails -[AVCaptureSession _buildAndRunGraph:]
+ *   with AVFoundationErrorDomain Code=-11872 (overcost).
+ *
+ * Fix: populate ONLY the zeroed 36-byte ISPHardwareCharacteristics struct with
+ *   exact V53 (iPhone18,1 / platformID=12) values from 23G90 CMCapture, leaving
+ *   platformID=4, FigCapturePlatformSupportsExclaves()=0, and all 4 compression
+ *   flags=0 completely untouched.
+ * ============================================================================ */
+/* REDWOOD_ISP_CHARS_W10_CORE_BEGIN */
+struct rw_isp_hw_chars {
+	uint32_t fe_ppc;        /* front-end pixels/clock (V53: 4) */
+	uint32_t fe_clk0_mhz;   /* front-end clock tier 0 (V53: 360) */
+	uint32_t fe_clk1_mhz;   /* front-end clock tier 1 used by HardwareCost (V53: 475) */
+	uint32_t fe_clk2_mhz;   /* front-end clock tier 2 (V53: 600) */
+	uint32_t be_ppc;        /* back-end pixels/clock (V53: 4) */
+	uint32_t be_clk0_mhz;   /* back-end clock tier 0 (V53: 356) */
+	uint32_t be_clk1_mhz;   /* back-end clock tier 1 used by HardwareCost (V53: 475) */
+	uint32_t be_clk2_mhz;   /* back-end clock tier 2 (V53: 600) */
+	uint32_t max_power_mw;  /* ISP max power budget in mW (V53: 800) */
+};
+
+_Static_assert(sizeof(struct rw_isp_hw_chars) == 36u, "rw_isp_hw_chars must match 23G90 CMCapture 36-byte struct");
+
+static const struct rw_isp_hw_chars RW_V53_ISP_HW_CHARS __attribute__((unused)) = {
+	4u, 360u, 475u, 600u,
+	4u, 356u, 475u, 600u,
+	800u,
+};
+
+static inline bool __attribute__((unused))
+rw_isp_hw_chars_is_zero(const struct rw_isp_hw_chars *c)
+{
+	if (c == NULL) {
+		return false;
+	}
+	return c->fe_ppc == 0u && c->fe_clk0_mhz == 0u && c->fe_clk1_mhz == 0u && c->fe_clk2_mhz == 0u &&
+	    c->be_ppc == 0u && c->be_clk0_mhz == 0u && c->be_clk1_mhz == 0u && c->be_clk2_mhz == 0u &&
+	    c->max_power_mw == 0u;
+}
+
+static inline bool __attribute__((unused))
+rw_arm64_decode_uncond_branch(uintptr_t pc, uint32_t insn, uintptr_t *target_out)
+{
+	if (target_out == NULL || (insn & 0xfc000000u) != 0x14000000u) {
+		return false;
+	}
+	int64_t imm26 = (int64_t)(insn & 0x03ffffffu);
+	imm26 = (imm26 << 38) >> 38;
+	*target_out = (uintptr_t)((int64_t)pc + (imm26 * 4));
+	return true;
+}
+
+static inline bool __attribute__((unused))
+rw_arm64_decode_adrp_page(uintptr_t pc, uint32_t i_adrp, uint32_t expected_rd, uintptr_t *page_out)
+{
+	if (page_out == NULL || (i_adrp & 0x9f00001fu) != (0x90000000u | (expected_rd & 0x1fu))) {
+		return false;
+	}
+	int64_t imm21 = (int64_t)((((i_adrp >> 5) & 0x7ffffu) << 2) | ((i_adrp >> 29) & 0x3u));
+	imm21 = (imm21 << 43) >> 43;
+	*page_out = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12);
+	return true;
+}
+
+/* Decode `adrp x8, page; ldr w0, [x8, #imm12*4]; ret` (23G90 _FigCapturePlatformIdentifier + 0x10). */
+static inline bool __attribute__((unused))
+rw_arm64_decode_fcp_id_addr(uintptr_t fn_pc, const uint32_t *insns, size_t n_insns,
+    uintptr_t *page_out, uintptr_t *id_addr_out)
+{
+	if (insns == NULL || n_insns < 7u || page_out == NULL || id_addr_out == NULL) {
+		return false;
+	}
+	/* +0x10 (insns[4..6]): adrp x8, page; ldr w0, [x8, #imm12*4]; ret */
+	uintptr_t page = 0;
+	if (!rw_arm64_decode_adrp_page(fn_pc + 0x10u, insns[4], 8u, &page)) {
+		return false;
+	}
+	uint32_t i_ldr = insns[5];
+	uint32_t i_ret = insns[6];
+	if ((i_ldr & 0xffc003ffu) != 0xb9400100u || i_ret != 0xd65f03c0u) {
+		return false;
+	}
+	uint32_t off = ((i_ldr >> 10) & 0xfffu) * 4u;
+	*page_out = page;
+	*id_addr_out = page + (uintptr_t)off;
+	return true;
+}
+
+/* Follow _FigCapturePlatformReconfigure tail `b _fcp_reconfigurePlatformWithOverride`. */
+static inline bool __attribute__((unused))
+rw_arm64_find_fcp_reconf_target(uintptr_t reconf_pc, const uint32_t *insns, size_t n_insns,
+    uintptr_t *target_out)
+{
+	if (insns == NULL || target_out == NULL) {
+		return false;
+	}
+	size_t limit = n_insns < 24u ? n_insns : 24u;
+	for (size_t i = 0; i < limit; i++) {
+		uintptr_t tgt = 0;
+		if (rw_arm64_decode_uncond_branch(reconf_pc + i * 4u, insns[i], &tgt)) {
+			/* Skip short intra-function backward branch at the cold stub (+0x50). */
+			if (tgt < reconf_pc || tgt >= reconf_pc + limit * 4u) {
+				*target_out = tgt;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* Locate the 36-byte ISPHardwareCharacteristics global zeroed in _fcp_reconfigurePlatformWithOverride:
+ *   adrp x8, page; add x8, x8, #imm12; movi.2d v0, #0; stp q0, q0, [x8]; str wzr, [x8, #0x20]
+ * Cross-checked against FigCapturePlatformIdentifier's __MergedGlobals BSS page. */
+static inline bool __attribute__((unused))
+rw_arm64_find_fcp_isp_chars_addr(uintptr_t override_pc, const uint32_t *insns, size_t n_insns,
+    uintptr_t expected_page, uintptr_t plat_id_addr, uintptr_t *chars_addr_out)
+{
+	if (insns == NULL || n_insns < 5u || chars_addr_out == NULL) {
+		return false;
+	}
+	size_t limit = n_insns < 48u ? n_insns : 48u;
+	for (size_t i = 0; i + 4u < limit; i++) {
+		uintptr_t page = 0;
+		if (!rw_arm64_decode_adrp_page(override_pc + i * 4u, insns[i], 8u, &page)) {
+			continue;
+		}
+		uint32_t i_add = insns[i + 1u];
+		uint32_t i_movi = insns[i + 2u];
+		uint32_t i_stp = insns[i + 3u];
+		uint32_t i_str = insns[i + 4u];
+		/* add x8, x8, #imm12 (sh=0): 0x91000108 mask 0xffc003ff */
+		if ((i_add & 0xffc003ffu) != 0x91000108u) {
+			continue;
+		}
+		if (i_movi != 0x6f00e400u || i_stp != 0xad000100u || i_str != 0xb900211fu) {
+			continue;
+		}
+		uint32_t off = (i_add >> 10) & 0xfffu;
+		uintptr_t addr = page + (uintptr_t)off;
+		if (expected_page != 0u && page != expected_page) {
+			return false;
+		}
+		if (plat_id_addr != 0u && (addr == plat_id_addr ||
+		    (addr < plat_id_addr && addr + sizeof(struct rw_isp_hw_chars) > plat_id_addr))) {
+			return false;
+		}
+		*chars_addr_out = addr;
+		return true;
+	}
+	return false;
+}
+
+/* Exact 1:1 mirror of 23G90 _csu_createSourceFormatDictFromDeviceFormat (0x1aeb939f4..0x1aeb93a68).
+ * Uses explicit IEEE-754 +Inf when fe_rate/be_rate == 0 (matching ARM64 fdiv by 0.0f without UBSan trap). */
+static inline float __attribute__((unused))
+rw_isp_hw_chars_compute_hardware_cost(const struct rw_isp_hw_chars *c,
+    uint32_t crop_w, uint32_t crop_h, uint32_t h_bin, uint32_t max_fps)
+{
+	if (c == NULL || max_fps == 0u) {
+		return __builtin_inff();
+	}
+	uint32_t hb = h_bin > 0u ? h_bin : 1u;
+	uint64_t fe_rate = (uint64_t)c->fe_ppc * (uint64_t)c->fe_clk1_mhz * 1000000ull;
+	uint64_t be_rate = (uint64_t)c->be_ppc * (uint64_t)c->be_clk1_mhz * 1000000ull;
+	if (fe_rate == 0ull || be_rate == 0ull) {
+		return __builtin_inff();
+	}
+	int64_t fe_px = (int64_t)((uint64_t)crop_w * (uint64_t)crop_h * (uint64_t)max_fps);
+	int64_t be_px = (int64_t)((uint64_t)(crop_w / hb) * (uint64_t)crop_h * (uint64_t)max_fps);
+	float s0 = (float)fe_px / (float)fe_rate;
+	float s1 = (float)be_px / (float)be_rate;
+	float s9 = s0 > s1 ? s0 : s1;
+	return s9 / (float)max_fps;
+}
+
+/* Exact 1:1 mirror of 23G90 ISPPowerConsumption tail (0x1aeb93b1c..0x1aeb93b34). */
+static inline float __attribute__((unused))
+rw_isp_hw_chars_compute_isp_power(const struct rw_isp_hw_chars *c,
+    uint32_t crop_w, uint32_t crop_h, uint32_t h_bin, uint32_t max_fps, float bw_power_mw)
+{
+	float hw_per_fps = rw_isp_hw_chars_compute_hardware_cost(c, crop_w, crop_h, h_bin, max_fps);
+	if (c == NULL || max_fps == 0u) {
+		return __builtin_nanf("");
+	}
+	float s9 = hw_per_fps * (float)max_fps;
+	float max_pwr = (float)c->max_power_mw;
+	return (s9 * max_pwr + bw_power_mw) / (float)max_fps;
+}
+/* REDWOOD_ISP_CHARS_W10_CORE_END */
+
 #ifndef REDWOOD_PXFER_HOST_TEST
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -2442,6 +2643,63 @@ align_cmcapture_compression_caps(void)
 	int r_h32 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC32x4Compression");
 	say("redwood: media: aligned CMCapture compression caps (univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
 	    r_univ, r_lossy, r_h16, r_h32);
+}
+
+/*
+ * Wave 10: populate CMCapture's zeroed 36-byte ISPHardwareCharacteristics BSS struct when
+ * platformID <= 4 (chip-id=0x8015 / H10) so MultiCamSupported ARKit formats compute a real
+ * finite HardwareCost (~0.00160/fps -> 0.096 <= 1.0) instead of +Inf (AVFoundationErrorDomain -11872),
+ * while leaving platformID=4, FigCapturePlatformSupportsExclaves()=0, and compression flags=0 intact.
+ */
+static void
+align_cmcapture_isp_hw_characteristics(void)
+{
+	typedef int (*plat_id_fn_t)(void);
+	typedef uint8_t (*exclaves_fn_t)(void);
+	void *raw_id = dlsym(RTLD_DEFAULT, "FigCapturePlatformIdentifier");
+	void *raw_reconf = dlsym(RTLD_DEFAULT, "FigCapturePlatformReconfigure");
+	if (raw_id == NULL || raw_reconf == NULL) {
+		say("redwood: media: ISP hw chars align skipped (symbols missing id=%p reconf=%p)\n",
+		    raw_id, raw_reconf);
+		return;
+	}
+	plat_id_fn_t id_fn = (plat_id_fn_t)raw_id;
+	int plat = id_fn(); /* forces ___fcp_identifyPlatform_block_invoke dispatch_once to complete */
+	if (plat > 4) {
+		say("redwood: media: CMCapture ISP hw chars already native (plat=%d)\n", plat);
+		return;
+	}
+	uintptr_t id_pc = STRIP_FN(raw_id);
+	uintptr_t reconf_pc = STRIP_FN(raw_reconf);
+	uintptr_t expected_page = 0, plat_id_addr = 0, override_pc = 0, chars_addr = 0;
+
+	if (!rw_arm64_decode_fcp_id_addr(id_pc, (const uint32_t *)id_pc, 8u, &expected_page, &plat_id_addr)) {
+		say("redwood: media: ISP hw chars align aborted (id opcode mismatch)\n");
+		return;
+	}
+	if (!rw_arm64_find_fcp_reconf_target(reconf_pc, (const uint32_t *)reconf_pc, 24u, &override_pc)) {
+		say("redwood: media: ISP hw chars align aborted (reconf branch not found)\n");
+		return;
+	}
+	if (!rw_arm64_find_fcp_isp_chars_addr(override_pc, (const uint32_t *)override_pc, 48u,
+	    expected_page, plat_id_addr, &chars_addr)) {
+		say("redwood: media: ISP hw chars align aborted (zero-init signature mismatch)\n");
+		return;
+	}
+	struct rw_isp_hw_chars *dst = (struct rw_isp_hw_chars *)chars_addr;
+	if (!rw_isp_hw_chars_is_zero(dst)) {
+		say("redwood: media: CMCapture ISP hw chars non-zero (plat=%d fe=%ux%uMHz)\n",
+		    plat, dst->fe_ppc, dst->fe_clk1_mhz);
+		return;
+	}
+	*dst = RW_V53_ISP_HW_CHARS;
+	int plat_after = id_fn();
+	exclaves_fn_t ex_fn = (exclaves_fn_t)dlsym(RTLD_DEFAULT, "FigCapturePlatformSupportsExclaves");
+	int exclaves = ex_fn != NULL ? (int)ex_fn() : -1;
+	say("redwood: media: aligned CMCapture ISP hw characteristics "
+	    "(plat=%d fe=%ux%uMHz be=%ux%uMHz pwr=%umW exclaves=%d)\n",
+	    plat_after, dst->fe_ppc, dst->fe_clk1_mhz, dst->be_ppc, dst->be_clk1_mhz,
+	    dst->max_power_mw, exclaves);
 }
 
 struct method_spec {
@@ -3808,9 +4066,10 @@ image_added(__unused const struct mach_header *header, __unused intptr_t image_s
 
 #define REDWOOD_CAM_VOLATILE_STAMP_PATH "/private/var/mobile/Library/Preferences/.redwood_v53_cam_stamp"
 /* Keep legacy t156 token defined for t126 host invariant compatibility; active stamp bumped for
- * Wave 7 so cameracaptured refreshes cached V53 SupportedFormats (ARKit MultiCamSupported binned 60fps). */
+ * Wave 10 so cameracaptured purges cached +Inf HardwareCost formats and rebuilds finite V53
+ * ARKit MultiCamSupported costs after align_cmcapture_isp_hw_characteristics(). */
 #define REDWOOD_CAM_VOLATILE_STAMP_VAL        "t156-v53-front-fov1x-v2\n"
-#define REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL "v58-w7-arkit-binned-v1\n"
+#define REDWOOD_CAM_VOLATILE_STAMP_ACTIVE_VAL "v58-w10-arkit-overcost-v1\n"
 
 /*
  * Clear any stale com.apple.VideoProcessing short-string plist keys (VCPHEVC reads our static
@@ -3903,6 +4162,7 @@ redwood_torch26_init(void)
 		nx789j_register_iris_video_decoders();
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
+		align_cmcapture_isp_hw_characteristics();
 		say("redwood: media: loaded in deferredmediad (pid %d)\n", getpid());
 		return;
 	}
@@ -3929,6 +4189,7 @@ redwood_torch26_init(void)
 		CFPreferencesAppSynchronize(CFSTR("com.apple.coremedia"));
 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
 		align_cmcapture_compression_caps();
+		align_cmcapture_isp_hw_characteristics();
 		front_cam_rotation_watch_start();
 	}
 	Dl_info dl_self = { 0 };

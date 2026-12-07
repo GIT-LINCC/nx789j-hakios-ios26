@@ -6,6 +6,8 @@ Auto-discovered by scripts/cam_eval/fleet_dashboard.py for:
   - --offline-fixture all        (nx789j.cam_video_arkit.verify.v1)
   - --offline-fixture series-all (nx789j.cam_video_arkit.series.v1)
   - --offline-fixture serial-all (nx789j.cam_video_arkit.serial.v1)
+  - --offline-fixture diff-all   (nx789j.cam_video_arkit.diff.v1)
+  - --compare BASE_JSON CAND_JSON [--json] (exit 0 clean/improved, exit 2 on regression)
   - --com7 PORT [--com7-series N --interval-ms MS] [--hot-py PATH] [--timeout SEC] --json
   - --serial-log FILE [--json]
   - --report-html PATH / --report-md PATH (zero-CDN inline SVG, html.escape XSS-safe, pure LF)
@@ -27,8 +29,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 VERIFY_SCHEMA = "nx789j.cam_video_arkit.verify.v1"
 SERIES_SCHEMA = "nx789j.cam_video_arkit.series.v1"
 SERIAL_SCHEMA = "nx789j.cam_video_arkit.serial.v1"
+DIFF_SCHEMA = "nx789j.cam_video_arkit.diff.v1"
 
-EXPECTED_VOLATILE_STAMP = "v58-w7-arkit-binned-v1"
+EXPECTED_VOLATILE_STAMP = "v58-w10-arkit-overcost-v1"
 ARKIT_REQUIRED_FORMATS = ("1920x1440-Binned", "1080p60-Binned", "720p60-Binned")
 
 ALLOWED_READONLY_CMDS = frozenset({
@@ -181,6 +184,12 @@ def parse_snapshot_text(raw_text: str) -> Dict[str, Any]:
         smmu_faults += 1
 
     fsbp_12780 = len(re.findall(r"fsbp_Autofocus.*-12780|unexpected pixel format.*-12780", text))
+    overcost_11872 = len(
+        re.findall(r"overcost\s+error|AVFoundationErrorDomain\s+Code=-11872|\bCode=-11872\b", text, re.I)
+    )
+    isp_chars_aligned = bool(
+        re.search(r"aligned CMCapture ISP hw characteristics\s*\(plat=\d+.*exclaves=0\)", text)
+    )
     crashes = len(re.findall(r"NSInternalInconsistencyException|0x8BADF00D|\bSIGTRAP\b|\bSIGSEGV\b|kernel\s+panic", text))
     hw_faults = len(re.findall(r"ICP\s+timeout|VFE\s+overflow|DW9784\s+I2C\s+NACK", text, re.I))
     lun5_write = bool(
@@ -199,6 +208,8 @@ def parse_snapshot_text(raw_text: str) -> Dict[str, Any]:
         "volatile_stamp": stamp_val,
         "smmu_faults": smmu_faults,
         "fsbp_12780": fsbp_12780,
+        "overcost_11872": overcost_11872,
+        "isp_chars_aligned": isp_chars_aligned,
         "crashes": crashes,
         "hw_faults": hw_faults,
         "lun5_write": lun5_write,
@@ -223,17 +234,18 @@ def verify_snapshot(raw_text: str, profile: str = "any") -> Dict[str, Any]:
     check("zero_lun5_write", not parsed["lun5_write"], f"lun5_write={parsed['lun5_write']}")
     check("zero_smmu_fault", parsed["smmu_faults"] == 0, f"smmu_faults={parsed['smmu_faults']}")
     check("zero_fsbp_autofocus_12780", parsed["fsbp_12780"] == 0, f"hits={parsed['fsbp_12780']}")
+    check("zero_arkit_overcost_11872", parsed["overcost_11872"] == 0, f"hits={parsed['overcost_11872']}")
     check("zero_crashes_or_hangs", parsed["crashes"] == 0, f"crashes={parsed['crashes']}")
     check("zero_icp_vfe_ois_hw_fault", parsed["hw_faults"] == 0, f"hw_faults={parsed['hw_faults']}")
 
     if parsed["volatile_stamp"]:
         check(
-            "volatile_cache_stamp_w7",
+            "volatile_cache_stamp_w10",
             parsed["volatile_stamp"] == EXPECTED_VOLATILE_STAMP,
             f"stamp={parsed['volatile_stamp']!r} expected={EXPECTED_VOLATILE_STAMP!r}",
         )
     elif profile == "arkit-measure":
-        check("volatile_cache_stamp_w7", False, "missing v58-w7-arkit-binned-v1 stamp")
+        check("volatile_cache_stamp_w10", False, f"missing {EXPECTED_VOLATILE_STAMP} stamp")
 
     if parsed["arkit_v53"] is not None:
         v53 = parsed["arkit_v53"]
@@ -434,6 +446,7 @@ def verify_serial_log(raw_text: str) -> Dict[str, Any]:
     check("zero_lun5_write", not parsed["lun5_write"], f"lun5_write={parsed['lun5_write']}")
     check("zero_smmu_fault", parsed["smmu_faults"] == 0, f"smmu_faults={parsed['smmu_faults']}")
     check("zero_fsbp_autofocus_12780", parsed["fsbp_12780"] == 0, f"hits={parsed['fsbp_12780']}")
+    check("zero_arkit_overcost_11872", parsed["overcost_11872"] == 0, f"hits={parsed['overcost_11872']}")
     check("zero_crashes_or_panic", parsed["crashes"] == 0, f"crashes={parsed['crashes']}")
     check("zero_icp_vfe_ois_hw_fault", parsed["hw_faults"] == 0, f"hw_faults={parsed['hw_faults']}")
     if parsed["volatile_stamp"]:
@@ -466,6 +479,271 @@ def verify_serial_log(raw_text: str) -> Dict[str, Any]:
         "pxfer_count": len(parsed["pxfer"]),
         "ois_modes": parsed["ois_modes"],
         "hdr_preserved": parsed["hdr_preserved"],
+        "isp_chars_aligned": parsed["isp_chars_aligned"],
+        "overcost_11872": parsed["overcost_11872"],
+        "parsed": parsed,
+    }
+
+
+def _extract_comparable_metrics(obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract normalized comparable telemetry from verify.v1 / series.v1 / serial.v1 payloads."""
+    schema = str(obj.get("schema") or "")
+    parsed = obj.get("parsed") if isinstance(obj.get("parsed"), dict) else {}
+    hfr_list = parsed.get("hfr_hdr") if isinstance(parsed.get("hfr_hdr"), list) else []
+    pxfer_list = parsed.get("pxfer") if isinstance(parsed.get("pxfer"), list) else []
+    timeline = obj.get("timeline") if isinstance(obj.get("timeline"), list) else []
+
+    eff_fps = 0.0
+    drops = 0
+    pool_ref = 0
+    hdr_f = 0
+    intr_f = 0
+    if hfr_list:
+        last = hfr_list[-1]
+        eff_fps = float(last.get("eff_fps") or 0.0)
+        drops = int(last.get("drops") or 0)
+        pool_ref = int(last.get("pool_ref") or 0)
+        hdr_f = int(last.get("hdr_f") or 0)
+        intr_f = int(last.get("intr_f") or 0)
+    elif timeline:
+        last = timeline[-1]
+        eff_fps = float(last.get("eff_fps") or 0.0)
+        drops = int(last.get("drops") or 0)
+        hdr_f = int(last.get("hdr_f") or 0)
+        intr_f = int(last.get("intr_f") or 0)
+
+    pool_empty = sum(int(p.get("pool_empty") or 0) for p in pxfer_list if isinstance(p, dict))
+    intr_remap = sum(int(p.get("intr_remap") or 0) for p in pxfer_list if isinstance(p, dict))
+    v53 = parsed.get("arkit_v53") if isinstance(parsed.get("arkit_v53"), dict) else None
+    arkit_formats_ok: Optional[bool] = None
+    non_arkit_mc_leaks = 0
+    if v53 is not None:
+        arkit_formats_ok = all(v53.get(k) == 1 for k in ARKIT_REQUIRED_FORMATS)
+        non_arkit_mc_leaks = int(v53.get("non_arkit_mc_leaks") or 0)
+
+    stamp = str(parsed.get("volatile_stamp") or "")
+    return {
+        "schema": schema,
+        "verdict": str(obj.get("verdict") or "FAIL").upper(),
+        "readonly": obj.get("readonly"),
+        "lun5_touched": bool(obj.get("lun5_touched", False)),
+        "zero_pii_ok": obj.get("zero_pii_ok", True) is not False,
+        "eff_fps": eff_fps,
+        "drops": drops,
+        "pool_ref": pool_ref,
+        "pool_empty": pool_empty,
+        "hdr_f": hdr_f,
+        "intr_f": intr_f,
+        "intr_remap": intr_remap,
+        "fsbp_12780": int(parsed.get("fsbp_12780") or 0),
+        "overcost_11872": int(parsed.get("overcost_11872", obj.get("overcost_11872", 0)) or 0),
+        "isp_chars_aligned": bool(parsed.get("isp_chars_aligned", obj.get("isp_chars_aligned", False))),
+        "smmu_faults": int(parsed.get("smmu_faults") or 0),
+        "crashes": int(parsed.get("crashes") or 0),
+        "hw_faults": int(parsed.get("hw_faults") or 0),
+        "arkit_formats_ok": arkit_formats_ok,
+        "non_arkit_mc_leaks": non_arkit_mc_leaks,
+        "volatile_stamp": stamp,
+        "stamp_ok": (stamp == EXPECTED_VOLATILE_STAMP) if stamp else None,
+        "checks_passed": int(obj.get("checks_passed") or 0),
+        "checks_failed": int(obj.get("checks_failed") or 0),
+    }
+
+
+def compare_verdicts(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[str, Any]:
+    """Cross-wave regression gate comparing baseline vs candidate verdict JSONs (exit 2 on regression)."""
+    bm = _extract_comparable_metrics(base)
+    cm = _extract_comparable_metrics(cand)
+    checks: List[Dict[str, Any]] = []
+    blocking: List[str] = []
+    improvements: List[str] = []
+    safety_breaches: List[str] = []
+
+    def check(name: str, ok: bool, detail: str, reason: Optional[str] = None, is_safety: bool = False) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            msg = reason or f"{name}: {detail}"
+            blocking.append(msg)
+            if is_safety:
+                safety_breaches.append(msg)
+
+    allowed_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA}
+    schema_ok = (bm["schema"] in allowed_schemas) and (cm["schema"] in allowed_schemas) and (bm["schema"] == cm["schema"])
+    check(
+        "schema_compatible",
+        schema_ok,
+        f"base={bm['schema']!r} cand={cm['schema']!r}",
+        reason=f"SCHEMA_MISMATCH(base={bm['schema']},cand={cm['schema']})",
+    )
+
+    # Hard safety invariant checks on candidate
+    check("cand_readonly", cm["readonly"] is not False, f"readonly={cm['readonly']}", reason="NON_READONLY_CANDIDATE", is_safety=True)
+    check("cand_zero_lun5", not cm["lun5_touched"], f"lun5_touched={cm['lun5_touched']}", reason="LUN5_TOUCHED_BREACH", is_safety=True)
+    check("cand_zero_pii", cm["zero_pii_ok"], f"zero_pii_ok={cm['zero_pii_ok']}", reason="PII_LEAK_BREACH", is_safety=True)
+
+    # Verdict progression vs regression
+    verdict_ok = not (bm["verdict"] == "PASS" and cm["verdict"] != "PASS")
+    check(
+        "verdict_no_regression",
+        verdict_ok,
+        f"{bm['verdict']}->{cm['verdict']}",
+        reason=f"VERDICT_REGRESSION({bm['verdict']}->{cm['verdict']})",
+    )
+    if bm["verdict"] != "PASS" and cm["verdict"] == "PASS":
+        improvements.append(f"verdict_recovered({bm['verdict']}->PASS)")
+
+    # Hard error counters: overcost -11872, AF -12780, SMMU, crashes, HW faults, pool_empty, pool_ref
+    check(
+        "overcost_11872_no_regression",
+        cm["overcost_11872"] == 0 and cm["overcost_11872"] <= bm["overcost_11872"],
+        f"{bm['overcost_11872']}->{cm['overcost_11872']}",
+        reason=f"ARKIT_OVERCOST_11872_REGRESSION({bm['overcost_11872']}->{cm['overcost_11872']})",
+    )
+    if bm["overcost_11872"] > 0 and cm["overcost_11872"] == 0:
+        improvements.append(f"overcost_11872_eliminated({bm['overcost_11872']}->0)")
+
+    check(
+        "af_12780_no_regression",
+        cm["fsbp_12780"] <= bm["fsbp_12780"] and cm["fsbp_12780"] == 0,
+        f"{bm['fsbp_12780']}->{cm['fsbp_12780']}",
+        reason=f"AF_12780_REGRESSION({bm['fsbp_12780']}->{cm['fsbp_12780']})",
+    )
+    if bm["fsbp_12780"] > 0 and cm["fsbp_12780"] == 0:
+        improvements.append(f"af_12780_eliminated({bm['fsbp_12780']}->0)")
+
+    check(
+        "smmu_faults_zero",
+        cm["smmu_faults"] == 0 and cm["smmu_faults"] <= bm["smmu_faults"],
+        f"{bm['smmu_faults']}->{cm['smmu_faults']}",
+        reason=f"SMMU_FAULT_REGRESSION({bm['smmu_faults']}->{cm['smmu_faults']})",
+    )
+    check(
+        "crashes_zero",
+        cm["crashes"] == 0 and cm["crashes"] <= bm["crashes"],
+        f"{bm['crashes']}->{cm['crashes']}",
+        reason=f"CRASH_REGRESSION({bm['crashes']}->{cm['crashes']})",
+    )
+    check(
+        "hw_faults_zero",
+        cm["hw_faults"] == 0 and cm["hw_faults"] <= bm["hw_faults"],
+        f"{bm['hw_faults']}->{cm['hw_faults']}",
+        reason=f"HW_FAULT_REGRESSION({bm['hw_faults']}->{cm['hw_faults']})",
+    )
+    check(
+        "pxfer_pool_empty_no_regression",
+        cm["pool_empty"] <= bm["pool_empty"],
+        f"{bm['pool_empty']}->{cm['pool_empty']}",
+        reason=f"PXFER_POOL_EMPTY_REGRESSION({bm['pool_empty']}->{cm['pool_empty']})",
+    )
+    if bm["pool_empty"] > cm["pool_empty"]:
+        improvements.append(f"pool_empty_reduced({bm['pool_empty']}->{cm['pool_empty']})")
+
+    check(
+        "drops_no_regression",
+        cm["drops"] <= bm["drops"],
+        f"{bm['drops']}->{cm['drops']}",
+        reason=f"HFR_DROPS_REGRESSION({bm['drops']}->{cm['drops']})",
+    )
+    if bm["drops"] > cm["drops"]:
+        improvements.append(f"drops_reduced({bm['drops']}->{cm['drops']})")
+
+    check(
+        "pool_ref_no_regression",
+        cm["pool_ref"] <= bm["pool_ref"],
+        f"{bm['pool_ref']}->{cm['pool_ref']}",
+        reason=f"POOL_REF_REGRESSION({bm['pool_ref']}->{cm['pool_ref']})",
+    )
+
+    # Effective FPS regression (>10% or >3.0 fps drop)
+    fps_delta = round(cm["eff_fps"] - bm["eff_fps"], 3)
+    if bm["eff_fps"] > 0.0:
+        max_drop = max(3.0, bm["eff_fps"] * 0.10)
+        fps_ok = (cm["eff_fps"] + max_drop) >= bm["eff_fps"]
+        check(
+            "eff_fps_no_regression",
+            fps_ok,
+            f"{bm['eff_fps']:.1f}->{cm['eff_fps']:.1f} (delta={fps_delta:+.1f}fps)",
+            reason=f"FPS_REGRESSION({bm['eff_fps']:.1f}->{cm['eff_fps']:.1f})",
+        )
+        if fps_delta >= 2.0:
+            improvements.append(f"eff_fps_gain({bm['eff_fps']:.1f}->{cm['eff_fps']:.1f})")
+
+    # HDR attachment & ARKit 48B intrinsics continuity
+    if bm["hdr_f"] > 0:
+        check(
+            "hdr_attachments_preserved",
+            cm["hdr_f"] > 0,
+            f"{bm['hdr_f']}->{cm['hdr_f']}",
+            reason=f"HDR_ATTACHMENT_LOSS({bm['hdr_f']}->{cm['hdr_f']})",
+        )
+    if bm["intr_f"] > 0:
+        check(
+            "arkit_intrinsics_preserved",
+            cm["intr_f"] > 0,
+            f"{bm['intr_f']}->{cm['intr_f']}",
+            reason=f"ARKIT_INTRINSICS_LOSS({bm['intr_f']}->{cm['intr_f']})",
+        )
+    if bm["intr_remap"] > 0:
+        check(
+            "pxfer_intrinsics_remap_preserved",
+            cm["intr_remap"] > 0,
+            f"{bm['intr_remap']}->{cm['intr_remap']}",
+            reason=f"INTRINSICS_REMAP_LOSS({bm['intr_remap']}->{cm['intr_remap']})",
+        )
+
+    # V53 ARKit 3-format MultiCam isolation
+    if bm["arkit_formats_ok"] is True and cm["arkit_formats_ok"] is False:
+        check("arkit_v53_formats_preserved", False, "True->False", reason="ARKIT_V53_FORMAT_LOSS")
+    check(
+        "arkit_multicam_leaks_no_regression",
+        cm["non_arkit_mc_leaks"] <= bm["non_arkit_mc_leaks"],
+        f"{bm['non_arkit_mc_leaks']}->{cm['non_arkit_mc_leaks']}",
+        reason=f"ARKIT_MULTICAM_LEAK_REGRESSION({bm['non_arkit_mc_leaks']}->{cm['non_arkit_mc_leaks']})",
+    )
+
+    # Volatile cache stamp freshness
+    if bm["stamp_ok"] is True and cm["stamp_ok"] is False:
+        check(
+            "volatile_stamp_no_regression",
+            False,
+            f"{bm['volatile_stamp']!r}->{cm['volatile_stamp']!r}",
+            reason=f"VOLATILE_STAMP_REGRESSION({bm['volatile_stamp']}->{cm['volatile_stamp']})",
+        )
+    elif bm["stamp_ok"] is False and cm["stamp_ok"] is True:
+        improvements.append(f"volatile_stamp_updated({bm['volatile_stamp']}->{cm['volatile_stamp']})")
+
+    if (not bm["isp_chars_aligned"]) and cm["isp_chars_aligned"]:
+        improvements.append("isp_hw_chars_aligned(plat=4->V53)")
+
+    overall_pass = len(blocking) == 0
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "mode": "compare",
+        "base_schema": bm["schema"],
+        "cand_schema": cm["schema"],
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "checks_passed": sum(1 for c in checks if c["ok"]),
+        "checks_failed": sum(1 for c in checks if not c["ok"]),
+        "checks": checks,
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": improvements,
+        "safety_breaches": safety_breaches,
+        "deltas": {
+            "eff_fps": fps_delta,
+            "drops": cm["drops"] - bm["drops"],
+            "pool_ref": cm["pool_ref"] - bm["pool_ref"],
+            "pool_empty": cm["pool_empty"] - bm["pool_empty"],
+            "fsbp_12780": cm["fsbp_12780"] - bm["fsbp_12780"],
+            "overcost_11872": cm["overcost_11872"] - bm["overcost_11872"],
+            "hdr_f": cm["hdr_f"] - bm["hdr_f"],
+            "intr_f": cm["intr_f"] - bm["intr_f"],
+        },
+        "warnings": [],
+        "lun5_touched": cm["lun5_touched"],
+        "zero_pii_ok": cm["zero_pii_ok"],
     }
 
 
@@ -531,8 +809,10 @@ def render_report_html(payload: Dict[str, Any]) -> str:
             f"<td style='color:{'#4ade80' if v == 'CAUGHT' else '#f87171'}'>{esc(v)}</td>"
             f"<td><code>tamper guard</code></td></tr>"
         )
-    fail_items = "".join(f"<li><code>{esc(f)}</code></li>" for f in (payload.get("failures") or []))
-    fail_html = f"<h2>Failures</h2><ul>{fail_items}</ul>" if fail_items else ""
+    fail_items = "".join(f"<li><code>{esc(f)}</code></li>" for f in (payload.get("blocking_reasons") or payload.get("failures") or []))
+    fail_html = f"<h2>Failures / Blocking Reasons</h2><ul>{fail_items}</ul>" if fail_items else ""
+    imp_items = "".join(f"<li><code>{esc(imp)}</code></li>" for imp in (payload.get("improvements") or []))
+    imp_html = f"<h2>Improvements</h2><ul>{imp_items}</ul>" if imp_items else ""
     doc = (
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         f"<title>{esc(payload.get('schema', 'cam_video_arkit'))}</title>"
@@ -543,7 +823,7 @@ def render_report_html(payload: Dict[str, Any]) -> str:
         f"<span style='background:{badge_bg};color:{badge_fg};padding:2px 10px;border-radius:6px'>{esc(verdict)}</span></h1>\n"
         f"<p>Schema: <code>{esc(payload.get('schema'))}</code> | Mode: <code>{esc(payload.get('mode'))}</code> | "
         f"Readonly: <code>{esc(payload.get('readonly'))}</code> | Checks: <code>{esc(payload.get('checks_passed'))} PASS / {esc(payload.get('checks_failed'))} FAIL</code></p>\n"
-        f"{svg}\n{fail_html}\n"
+        f"{svg}\n{fail_html}\n{imp_html}\n"
         "<table><thead><tr><th>Check</th><th>Status</th><th>Detail</th></tr></thead><tbody>\n"
         + "\n".join(rows)
         + "\n</tbody></table></body></html>\n"
@@ -568,9 +848,14 @@ def render_report_md(payload: Dict[str, Any]) -> str:
         lines.append(f"| `{c.get('name', '')}` | **{st}** | `{det}` |")
     for k, v in (payload.get("negative_guards") or {}).items():
         lines.append(f"| `neg:{k}` | **{v}** | `tamper guard` |")
-    if payload.get("failures"):
-        lines.extend(["", "## Failures"])
-        for f in payload["failures"]:
+    if payload.get("improvements"):
+        lines.extend(["", "## Improvements"])
+        for imp in payload["improvements"]:
+            lines.append(f"- `{imp}`")
+    blockers = payload.get("blocking_reasons") or payload.get("failures") or []
+    if blockers:
+        lines.extend(["", "## Failures / Blocking Reasons"])
+        for f in blockers:
             lines.append(f"- `{f}`")
     return "\n".join(lines) + "\n"
 
@@ -604,6 +889,7 @@ def _offline_positive_snapshots() -> Dict[str, str]:
         ),
         "arkit-measure": (
             f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\n"
+            "redwood: media: aligned CMCapture ISP hw characteristics (plat=4 fe=4x475MHz be=4x475MHz pwr=800mW exclaves=0)\n"
             "arkit_v53: 1920x1440-Binned=1 1080p60-Binned=1 720p60-Binned=1 non_arkit_mc_leaks=0\n"
             "stop hfr-hdr: prof=ARKIT_4X3_60 ctag=BT709_VID dim=1920x1440 target=60fps eff=60.0fps "
             "frames=180 drops=0(burst=0) late=0 jitter_max=1.00ms jitter_ema=0.35ms pts_clamp=0 pool_ref=0 hdr_f=0 intr_f=180\n"
@@ -642,10 +928,11 @@ def run_offline_all() -> Dict[str, Any]:
         if res["verdict"] != "PASS":
             failures.append(f"fixture:{prof}: {res['failures']}")
 
-    # 8 Negative Tamper Guards
+    # 9 Negative Tamper Guards
     neg_specs = [
-        ("stale_volatile_stamp", "arkit-measure", snaps["arkit-measure"].replace(EXPECTED_VOLATILE_STAMP, "t156-v53-front-fov1x-v2")),
+        ("stale_volatile_stamp", "arkit-measure", snaps["arkit-measure"].replace(EXPECTED_VOLATILE_STAMP, "v58-w7-arkit-binned-v1")),
         ("v53_multicam_leak", "arkit-measure", snaps["arkit-measure"].replace("non_arkit_mc_leaks=0", "non_arkit_mc_leaks=2")),
+        ("arkit_overcost_11872", "arkit-measure", snaps["arkit-measure"] + "-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n"),
         ("hdr_bt2020_lost", "4k60-hlg", snaps["4k60-hlg"].replace("ctag=BT2020_HLG", "ctag=BT709_VID")),
         ("slomo_240_drop_storm", "slomo-240", snaps["slomo-240"].replace("drops=0(burst=0)", "drops=30(burst=5)")),
         ("arkit_zero_intrinsics", "arkit-measure", snaps["arkit-measure"].replace("intr_f=180", "intr_f=0")),
@@ -794,6 +1081,7 @@ def run_offline_serial_all() -> Dict[str, Any]:
         "clean_boot_arkit": (
             "\x1b[32mhakios_dada_camera: /dev/redwood-camera ready (Stage 4 clean, s3a_sf=0x0)\x1b[0m\n"
             "redwood: media: supplying redwood_camera_device_create to sharedCaptureDeviceVendor\n"
+            "redwood: media: aligned CMCapture ISP hw characteristics (plat=4 fe=4x475MHz be=4x475MHz pwr=800mW exclaves=0)\n"
             f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\n"
             "arkit_v53: 1920x1440-Binned=1 1080p60-Binned=1 720p60-Binned=1 non_arkit_mc_leaks=0\n"
             "stop hfr-hdr: prof=ARKIT_4X3_60 ctag=BT709_VID dim=1920x1440 target=60fps eff=60.0fps "
@@ -833,6 +1121,7 @@ def run_offline_serial_all() -> Dict[str, Any]:
     neg_logs = [
         ("boot_smmu_fault", base.replace("s3a_sf=0x0", "s3a_sf=0x40000002")),
         ("magnifier_12780_storm", base + "fsbp_Autofocus unexpected pixel format -12780\n"),
+        ("arkit_overcost_11872", base + "-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n"),
         ("icp_timeout_vfe_ovf", base + "hakios_dada_camera: ICP timeout on frame 12\n"),
         ("kernel_panic", base + "panic(cpu 0): kernel panic test\n"),
         ("lun5_write_violation", base + "LUN 5 partition modified unexpectedly\n"),
@@ -859,6 +1148,150 @@ def run_offline_serial_all() -> Dict[str, Any]:
         "scenarios": scenarios,
         "negative_guards": neg_guards,
         "failures": failures,
+        "warnings": [],
+        "lun5_touched": False,
+        "zero_pii_ok": True,
+    }
+
+
+def run_offline_diff_all() -> Dict[str, Any]:
+    """Self-test suite for cross-wave --compare regression gate (4 positive + 9 negative guards)."""
+    snaps = _offline_positive_snapshots()
+    v_arkit = verify_snapshot(snaps["arkit-measure"], profile="arkit-measure")
+    v_hlg = verify_snapshot(snaps["4k60-hlg"], profile="4k60-hlg")
+    v_mag = verify_snapshot(snaps["magnifier"], profile="magnifier")
+
+    # Baseline with Wave 7/9 issues (-11872 overcost + stale stamp + lower FPS) -> Wave 10 clean fix
+    v_arkit_old = verify_snapshot(
+        snaps["arkit-measure"]
+        .replace(EXPECTED_VOLATILE_STAMP, "v58-w7-arkit-binned-v1")
+        .replace("aligned CMCapture ISP hw characteristics", "legacy_noop")
+        .replace("eff=60.0fps", "eff=30.0fps")
+        + "-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
+        profile="arkit-measure",
+    )
+
+    # Series & serial positive pairs
+    s_base = verify_series(
+        [
+            f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\nhfr-hdr: prof=4K60_HLG ctag=BT2020_HLG dim=3840x2160 target=60fps eff=56.0fps frames=120 drops=1(burst=1) late=0 jitter_max=1.50ms jitter_ema=0.50ms pts_clamp=0 pool_ref=0 hdr_f=120 intr_f=120\n",
+            f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\nhfr-hdr: prof=4K60_HLG ctag=BT2020_HLG dim=3840x2160 target=60fps eff=56.0fps frames=240 drops=1(burst=1) late=0 jitter_max=1.50ms jitter_ema=0.50ms pts_clamp=0 pool_ref=0 hdr_f=240 intr_f=240\n",
+        ],
+        profile="4k60-hlg",
+    )
+    s_cand = verify_series(
+        [
+            f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\nhfr-hdr: prof=4K60_HLG ctag=BT2020_HLG dim=3840x2160 target=60fps eff=60.0fps frames=120 drops=0(burst=0) late=0 jitter_max=0.90ms jitter_ema=0.35ms pts_clamp=0 pool_ref=0 hdr_f=120 intr_f=120\n",
+            f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\nhfr-hdr: prof=4K60_HLG ctag=BT2020_HLG dim=3840x2160 target=60fps eff=60.0fps frames=240 drops=0(burst=0) late=0 jitter_max=0.90ms jitter_ema=0.35ms pts_clamp=0 pool_ref=0 hdr_f=240 intr_f=240\n",
+        ],
+        profile="4k60-hlg",
+    )
+    ser_base = verify_serial_log(
+        "hakios_dada_camera: /dev/redwood-camera ready (s3a_sf=0x0)\n"
+        "volatile_stamp=v58-w7-arkit-binned-v1\n"
+    )
+    ser_cand = verify_serial_log(
+        "hakios_dada_camera: /dev/redwood-camera ready (s3a_sf=0x0)\n"
+        "redwood: media: aligned CMCapture ISP hw characteristics (plat=4 fe=4x475MHz be=4x475MHz pwr=800mW exclaves=0)\n"
+        f"volatile_stamp={EXPECTED_VOLATILE_STAMP}\n"
+    )
+
+    pos_cases = [
+        ("verify_clean_equal", v_arkit, v_arkit),
+        ("verify_improved_overcost_and_fps", v_arkit_old, v_arkit),
+        ("series_clean_improved", s_base, s_cand),
+        ("serial_clean_improved", ser_base, ser_cand),
+    ]
+
+    total_pass = 0
+    total_fail = 0
+    blocking: List[str] = []
+    all_improvements: List[str] = []
+    checks: List[Dict[str, Any]] = []
+    scenarios: Dict[str, Any] = {}
+
+    for name, b_obj, c_obj in pos_cases:
+        dr = compare_verdicts(b_obj, c_obj)
+        ok = dr["overall_pass"] and dr["verdict"] == "PASS"
+        scenarios[name] = {
+            "verdict": dr["verdict"],
+            "checks_passed": dr["checks_passed"],
+            "improvements": dr["improvements"],
+        }
+        total_pass += dr["checks_passed"]
+        total_fail += dr["checks_failed"]
+        all_improvements.extend(dr["improvements"])
+        checks.append({"name": f"diff:{name}", "ok": ok, "detail": f"verdict={dr['verdict']} imp={len(dr['improvements'])}"})
+        if not ok:
+            blocking.append(f"diff:{name}: {dr['blocking_reasons']}")
+
+    # 9 Negative Regression & Safety Tamper Guards (each MUST trigger REGRESSED / exit 2)
+    cand_overcost = verify_snapshot(
+        snaps["arkit-measure"] + "-[AVCaptureSession _buildAndRunGraph:]: overcost error Error Domain=AVFoundationErrorDomain Code=-11872\n",
+        profile="arkit-measure",
+    )
+    cand_fps_drop = verify_snapshot(
+        snaps["arkit-measure"].replace("eff=60.0fps", "eff=24.0fps"),
+        profile="arkit-measure",
+    )
+    cand_12780 = verify_snapshot(
+        snaps["magnifier"] + "fsbp_Autofocus unexpected pixel format -12780\n",
+        profile="magnifier",
+    )
+    cand_hdr_lost = verify_snapshot(
+        snaps["4k60-hlg"].replace("hdr_f=300", "hdr_f=0"),
+        profile="4k60-hlg",
+    )
+    cand_intr_lost = verify_snapshot(
+        snaps["arkit-measure"].replace("intr_f=180", "intr_f=0"),
+        profile="arkit-measure",
+    )
+    cand_stale_stamp = verify_snapshot(
+        snaps["arkit-measure"].replace(EXPECTED_VOLATILE_STAMP, "v58-w7-arkit-binned-v1"),
+        profile="arkit-measure",
+    )
+    cand_lun5 = dict(v_arkit)
+    cand_lun5["lun5_touched"] = True
+    cand_non_ro = dict(v_arkit)
+    cand_non_ro["readonly"] = False
+
+    neg_cases = [
+        ("neg_overcost_11872_regression", v_arkit, cand_overcost),
+        ("neg_fps_drop_regression", v_arkit, cand_fps_drop),
+        ("neg_af_12780_regression", v_mag, cand_12780),
+        ("neg_hdr_loss_regression", v_hlg, cand_hdr_lost),
+        ("neg_intrinsics_loss_regression", v_arkit, cand_intr_lost),
+        ("neg_stamp_stale_regression", v_arkit, cand_stale_stamp),
+        ("neg_safety_lun5_tamper", v_arkit, cand_lun5),
+        ("neg_safety_readonly_tamper", v_arkit, cand_non_ro),
+        ("neg_schema_mismatch", v_arkit, ser_cand),
+    ]
+    neg_guards: Dict[str, str] = {}
+    for gname, b_obj, c_obj in neg_cases:
+        dr = compare_verdicts(b_obj, c_obj)
+        caught = (not dr["overall_pass"]) and (dr["verdict"] == "REGRESSED") and len(dr["blocking_reasons"]) > 0
+        neg_guards[gname] = "CAUGHT" if caught else "MISSED"
+        if caught:
+            total_pass += 1
+        else:
+            total_fail += 1
+            blocking.append(f"diff_guard:{gname}: MISSED")
+
+    overall_pass = len(blocking) == 0
+    return {
+        "schema": DIFF_SCHEMA,
+        "readonly": True,
+        "mode": "diff-all",
+        "verdict": "PASS" if overall_pass else "REGRESSED",
+        "overall_pass": overall_pass,
+        "checks_passed": total_pass,
+        "checks_failed": total_fail,
+        "checks": checks,
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+        "blocking_reasons": blocking,
+        "failures": list(blocking),
+        "improvements": sorted(set(all_improvements)),
         "warnings": [],
         "lun5_touched": False,
         "zero_pii_ok": True,
@@ -942,8 +1375,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--offline-fixture",
-        choices=["all", "series-all", "serial-all"],
-        help="Offline CI suites: all | series-all | serial-all",
+        choices=["all", "series-all", "serial-all", "diff-all"],
+        help="Offline CI suites: all | series-all | serial-all | diff-all",
+    )
+    ap.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("BASE_JSON", "CAND_JSON"),
+        help="Cross-wave readonly regression gate (exit 0 clean/improved, exit 2 on regression)",
     )
     ap.add_argument("--stdin", action="store_true", help="Read single snapshot log from stdin")
     ap.add_argument("--series-stdin", action="store_true", help="Read multi-sample series from stdin")
@@ -971,12 +1410,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     try:
+        is_compare_mode = False
         if args.offline_fixture == "all":
             payload = run_offline_all()
         elif args.offline_fixture == "series-all":
             payload = run_offline_series_all()
         elif args.offline_fixture == "serial-all":
             payload = run_offline_serial_all()
+        elif args.offline_fixture == "diff-all":
+            payload = run_offline_diff_all()
+        elif args.compare:
+            is_compare_mode = True
+            base_obj = json.loads(pathlib.Path(args.compare[0]).read_text(encoding="utf-8"))
+            cand_obj = json.loads(pathlib.Path(args.compare[1]).read_text(encoding="utf-8"))
+            if not isinstance(base_obj, dict) or not isinstance(cand_obj, dict):
+                raise RuntimeError("--compare requires two JSON object files")
+            payload = compare_verdicts(base_obj, cand_obj)
         elif args.serial_log:
             raw = sys.stdin.read() if args.serial_log == "-" else pathlib.Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
             payload = verify_serial_log(raw)
@@ -1011,6 +1460,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"{payload['schema']} verdict={payload['verdict']} "
                 f"passed={payload['checks_passed']} failed={payload['checks_failed']}"
             )
+        if is_compare_mode:
+            return 0 if payload.get("overall_pass") and payload["verdict"] == "PASS" else 2
         return 0 if payload["verdict"] == "PASS" else 1
     except Exception as exc:
         err_payload = {
