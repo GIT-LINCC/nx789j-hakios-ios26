@@ -268,6 +268,11 @@ if "iokit/Kernel/MiniAppleCredentialManager.cpp" not in itxt:
     assert needle in itxt, "MiniAppleKeyStore.cpp anchor not found in iokit/conf/files"
     itxt = itxt.replace(needle, needle + "iokit/Kernel/MiniAppleCredentialManager.cpp\t\toptional iokitcpp\n", 1)
     changed_iokit = True
+if "iokit/Kernel/MiniAppleEffaceableStorage.cpp" not in itxt:
+    needle = "iokit/Kernel/MiniAppleKeyStore.cpp\t\t\toptional iokitcpp\n"
+    assert needle in itxt, "MiniAppleKeyStore.cpp anchor not found in iokit/conf/files"
+    itxt = itxt.replace(needle, needle + "iokit/Kernel/MiniAppleEffaceableStorage.cpp\t\toptional iokitcpp\n", 1)
+    changed_iokit = True
 if changed_iokit:
     iokit_files.write_text(itxt, encoding="utf-8")
 PY
@@ -278,8 +283,9 @@ else
   echo "=== [1/7] Reusing initialized $XNU (base patch fingerprint matches) ==="
 fi
 
-# Idempotently ensure MiniAppleCredentialManager.cpp is registered even on incremental cached XNU trees
-if ! grep -q "iokit/Kernel/MiniAppleCredentialManager.cpp" "$XNU/iokit/conf/files"; then
+# Idempotently ensure MiniAppleCredentialManager.cpp & MiniAppleEffaceableStorage.cpp are registered even on incremental cached XNU trees
+if ! grep -q "iokit/Kernel/MiniAppleCredentialManager.cpp" "$XNU/iokit/conf/files" || \
+   ! grep -q "iokit/Kernel/MiniAppleEffaceableStorage.cpp" "$XNU/iokit/conf/files"; then
   python3 - "$XNU/iokit/conf/files" <<'PY'
 import sys
 from pathlib import Path
@@ -287,7 +293,13 @@ p = Path(sys.argv[1])
 itxt = p.read_text(encoding="utf-8")
 needle = "iokit/Kernel/MiniAppleKeyStore.cpp\t\t\toptional iokitcpp\n"
 assert needle in itxt, "MiniAppleKeyStore.cpp anchor not found in iokit/conf/files"
-p.write_text(itxt.replace(needle, needle + "iokit/Kernel/MiniAppleCredentialManager.cpp\t\toptional iokitcpp\n", 1), encoding="utf-8")
+for extra in (
+    "iokit/Kernel/MiniAppleCredentialManager.cpp\t\toptional iokitcpp\n",
+    "iokit/Kernel/MiniAppleEffaceableStorage.cpp\t\toptional iokitcpp\n",
+):
+    if extra.split("\t", 1)[0] not in itxt:
+        itxt = itxt.replace(needle, needle + extra, 1)
+p.write_text(itxt, encoding="utf-8")
 PY
   NEED_RECONF=1
 fi
@@ -762,6 +774,7 @@ mandatory = [
     obj_root / "bsd/DEVELOPMENT/redwood_fingerprint.o",
     obj_root / "iokit/DEVELOPMENT/MiniAppleKeyStore.cpo",
     obj_root / "iokit/DEVELOPMENT/MiniAppleCredentialManager.cpo",
+    obj_root / "iokit/DEVELOPMENT/MiniAppleEffaceableStorage.cpo",
     obj_root / "bsd/DEVELOPMENT/vfs_syscalls.o",
     obj_root / "bsd/DEVELOPMENT/bsd_init.o",
 ]
@@ -1047,6 +1060,7 @@ groups = {
         "_MiniAppleCredentialManagerCopyPassphrase",
         "_MiniAppleKeyStoreVerifyPasscodeKernel",
         "_MiniAppleKeyStoreQueryStateKernel",
+        "_MiniAppleEffaceableStorageStart",
     ],
     "core_baseline": [
         "_redwood_ufs_init",
@@ -1135,6 +1149,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     scripts/kernel/test_cam_m2_dynamic_cdm_host.py \
     scripts/kernel/test_keystore_passcode_host.py \
     scripts/kernel/test_acm_passcode_host.py \
+    scripts/kernel/test_effaceable_storage_host.py \
     scripts/kernel/test_bio_face_host.py \
     scripts/kernel/test_store26_host.py \
     scripts/kernel/test_ne26_host.py; do
