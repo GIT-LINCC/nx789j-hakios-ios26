@@ -1053,9 +1053,14 @@ static TUNABLE(uint32_t, gpu_active_hold_ms, "dadagpu_active_hold_ms", 400);   /
 static TUNABLE(uint32_t, gpu_active_hot_dc, "dadagpu_floor_hot_dc", 810);      /* thermal cutoff in 0.1 C (default 81.0 C < dadahot 85 C) */
 static TUNABLE(uint32_t, gpu_splash_zc_cfg, "dadascan_zc", 0);                 /* opt-in zero-copy DPU splash scanout probe (0=off until verified) */
 static bool gpu_ifpc_ready, gpu_slumbering, gpu_idle_bw, gpu_splash_zc_ok;
-static volatile uint32_t gpu_submit_inflight;
+static volatile uint32_t gpu_submit_inflight, gpu_hfi_inflight;
 static volatile uint64_t gpu_slumber_entries, gpu_slumber_wakes;
 static uint64_t gpu_dark_wake_suppressed, gpu_spike_filtered;
+static uint64_t gpu_last_submit_ns, gpu_last_wake_ns, gpu_slumber_deferred;
+static uint64_t gpu_last_r0_submit_ns, gpu_r1_wait_start_ns;
+static uint32_t gpu_last_switch_us;
+static uint64_t gpu_r1_switch_deferred, gpu_total_preempt_faults;
+static uint64_t gpu_vm_reclaim_until_ns;
 static uint32_t gpu_cur_speed = 1;
 static uint32_t gpu_min_idx, gpu_max_idx, gpu_lock_idx, gpu_boot_cap_idx;
 static uint32_t gpu_last_requested_speed = 9;
@@ -2878,6 +2883,225 @@ preempt_keepalive(bool on)
 	Gw(G8_GMU_PWR_COL_PREEMPT_KEEPALIVE, on ? 1 : 0);
 }
 
+static inline uint64_t
+gpu_now_ns(void)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+#define DADA_SLUMBER_COOLDOWN_BRIGHT_NS  250000000ull   /* 250 ms post-submit / post-wake guard on bright screen */
+#define DADA_SLUMBER_COOLDOWN_DARK_NS     50000000ull   /* 50 ms guard on dark screen (fast overnight power collapse) */
+#define DADA_PREEMPT_SPIN_R0_MAX_US      120u           /* bounded Ring-0 spin catches ~55-110 us A830 GMEM switches */
+#define DADA_PREEMPT_SPIN_R0_DEF_US       80u           /* initial Ring-0 adaptive spin before first completion */
+#define DADA_PREEMPT_SPIN_R1_MAX_US       40u           /* conservative Ring-1 spin cap (background apps) */
+#define DADA_R0_COALESCE_NS           350000ull         /* 350 us Ring-0 burst coalescing before switching down to R1 */
+#define DADA_R1_MAX_DEFER_NS         1500000ull         /* 1500 us strict anti-starvation ceiling for Ring-1 */
+
+#define DADA_RECLAIM_LVL_ACTIVE            0u
+#define DADA_RECLAIM_LVL_SOFT              1u
+#define DADA_RECLAIM_LVL_DEEP              2u
+#define DADA_RECLAIM_CAP_ACTIVE_MB       192u           /* bright-screen wired zpool cap (0-hitch 120 Hz / 3D) */
+#define DADA_RECLAIM_CAP_SOFT_MB          64u           /* dark-screen soft trim cap (>=15 s slumber, 2x32 MiB warm) */
+#define DADA_RECLAIM_CAP_STRAY_MB         32u           /* dark-screen stray-submit transient cap (never bounces to 192 MiB) */
+#define DADA_RECLAIM_CAP_DEEP_MB           0u           /* dark-screen deep trim cap (>=120 s slumber, full 192 MiB reclaim) */
+#define DADA_RECLAIM_SOFT_DELAY_NS     15000000000ull   /* 15 s continuous dark+slumber before soft trim */
+#define DADA_RECLAIM_DEEP_DELAY_NS    120000000000ull   /* 120 s continuous dark+slumber before deep trim */
+#define DADA_RECLAIM_VM_COOLDOWN_NS    30000000000ull   /* 30 s refill suppression after VM pressure drain */
+
+struct dada_gpu_reclaim_state {
+	uint64_t dark_idle_since_ns;
+	uint64_t vm_cooldown_until_ns;
+	uint32_t level;
+	uint32_t target_cap_mb;
+};
+
+/* Pure-integer IFPC slumber cooldown hysteresis (host-testable, FP_ARITH=0):
+ * eliminates ~150 ms enter->wake thrashing observed in v58-wave17 COM6 logs by requiring a quiet
+ * post-submit / post-wake window (250 ms bright, 50 ms dark) before releasing OOB_GPU. */
+static inline bool
+dada_gpu_slumber_cooldown_ok(uint64_t now_ns, uint64_t last_submit_ns, uint64_t last_wake_ns,
+    bool panel_dark)
+{
+	uint64_t min_ns = panel_dark ? DADA_SLUMBER_COOLDOWN_DARK_NS : DADA_SLUMBER_COOLDOWN_BRIGHT_NS;
+
+	if (last_submit_ns != 0ull && (now_ns < last_submit_ns || (now_ns - last_submit_ns) < min_ns)) {
+		return false;
+	}
+	if (last_wake_ns != 0ull && (now_ns < last_wake_ns || (now_ns - last_wake_ns) < min_ns)) {
+		return false;
+	}
+	return true;
+}
+
+/* Pure-integer adaptive preemption spin budget (host-testable, FP_ARITH=0):
+ * catches typical 55-110 us Adreno 830 GMEM context switches on Ring-0 (backboardd 120 Hz) in
+ * zero timer sleeps (eliminating the 116-198 us tail jitter observed in v58-wave17 COM6 logs),
+ * while keeping Ring-1 conservative (<=40 us) and preserving cfg_spin_us==0 as kill-switch. */
+static inline uint32_t
+dada_gpu_preempt_spin_budget_us(uint32_t cfg_spin_us, uint32_t target_ring, uint32_t prev_switch_us)
+{
+	if (cfg_spin_us == 0u) {
+		return 0u;
+	}
+	if (target_ring != 0u) {
+		return cfg_spin_us > DADA_PREEMPT_SPIN_R1_MAX_US ? DADA_PREEMPT_SPIN_R1_MAX_US : cfg_spin_us;
+	}
+	uint32_t floor_us = cfg_spin_us > DADA_PREEMPT_SPIN_R0_MAX_US ? DADA_PREEMPT_SPIN_R0_MAX_US : cfg_spin_us;
+	uint32_t target;
+
+	if (prev_switch_us == 0u) {
+		target = DADA_PREEMPT_SPIN_R0_DEF_US;
+	} else if (prev_switch_us >= DADA_PREEMPT_SPIN_R0_MAX_US) {
+		target = DADA_PREEMPT_SPIN_R0_MAX_US;
+	} else {
+		target = prev_switch_us + 15u;
+	}
+	if (target < floor_us) {
+		target = floor_us;
+	}
+	if (target > DADA_PREEMPT_SPIN_R0_MAX_US) {
+		target = DADA_PREEMPT_SPIN_R0_MAX_US;
+	}
+	return target;
+}
+
+/* Pure-integer Ring-0 -> Ring-1 preemption coalescing holdoff (host-testable, FP_ARITH=0):
+ * holds Ring-0 ownership up to 350 us after Ring-0's latest submit to absorb closely spaced
+ * backboardd CBs without 2x168 us context-switch ping-pong, while enforcing a strict 1500 us
+ * anti-starvation ceiling for Ring-1 and bypassing deferral whenever Ring-1 is >50% full. */
+static inline bool
+dada_gpu_should_defer_r1_switch(uint32_t cur_ring_idx, uint32_t target_ring, uint64_t now_ns,
+    uint64_t last_r0_submit_ns, uint64_t r1_wait_start_ns, bool r1_near_full)
+{
+	if (cur_ring_idx != 0u || target_ring != 1u || r1_near_full) {
+		return false;
+	}
+	if (last_r0_submit_ns == 0ull || now_ns < last_r0_submit_ns) {
+		return false;
+	}
+	if ((now_ns - last_r0_submit_ns) >= DADA_R0_COALESCE_NS) {
+		return false;
+	}
+	if (r1_wait_start_ns != 0ull && now_ns >= r1_wait_start_ns &&
+	    (now_ns - r1_wait_start_ns) >= DADA_R1_MAX_DEFER_NS) {
+		return false;
+	}
+	return true;
+}
+
+/* Pure-integer 3-stage dark-screen reclaim hysteresis state machine (host-testable, FP_ARITH=0):
+ * - Bright screen (!panel_dark): restores ACTIVE (192 MiB) immediately unless 30 s VM-pressure
+ *   cooldown is active (holds 0 MiB to stop refill thrash).
+ * - Dark screen + slumbering: 0..15 s grace prevents lock-check thrash; >=15 s enters SOFT (64 MiB);
+ *   >=120 s enters DEEP (0 MiB, full 192 MiB overnight reclaim).
+ * - Stray dark-screen submit after trim: resets dark-idle clock but stays capped at <=32 MiB
+ *   (monotonically non-increasing on subsequent slumber) so dark background jobs never bounce to 192 MiB. */
+static inline uint32_t
+dada_gpu_dark_reclaim_step(struct dada_gpu_reclaim_state *st, uint64_t now_ns, bool panel_dark,
+    bool slumbering, bool submit_event, uint64_t *target_cap_mb_out)
+{
+	if (st == NULL) {
+		if (target_cap_mb_out != NULL) {
+			*target_cap_mb_out = DADA_RECLAIM_CAP_ACTIVE_MB;
+		}
+		return DADA_RECLAIM_LVL_ACTIVE;
+	}
+	bool vm_cooling = (st->vm_cooldown_until_ns != 0ull && now_ns < st->vm_cooldown_until_ns);
+
+	if (!panel_dark) {
+		st->dark_idle_since_ns = 0ull;
+		st->level = DADA_RECLAIM_LVL_ACTIVE;
+		st->target_cap_mb = vm_cooling ? DADA_RECLAIM_CAP_DEEP_MB : DADA_RECLAIM_CAP_ACTIVE_MB;
+	} else if (submit_event || !slumbering) {
+		st->dark_idle_since_ns = 0ull;
+		if (st->level == DADA_RECLAIM_LVL_ACTIVE) {
+			st->target_cap_mb = vm_cooling ? DADA_RECLAIM_CAP_DEEP_MB : DADA_RECLAIM_CAP_ACTIVE_MB;
+		} else {
+			st->level = DADA_RECLAIM_LVL_SOFT;
+			st->target_cap_mb = vm_cooling ? DADA_RECLAIM_CAP_DEEP_MB : DADA_RECLAIM_CAP_STRAY_MB;
+		}
+	} else {
+		if (st->dark_idle_since_ns == 0ull || now_ns < st->dark_idle_since_ns) {
+			st->dark_idle_since_ns = now_ns;
+		}
+		uint64_t idle_ns = now_ns - st->dark_idle_since_ns;
+		if (idle_ns >= DADA_RECLAIM_DEEP_DELAY_NS) {
+			st->level = DADA_RECLAIM_LVL_DEEP;
+			st->target_cap_mb = DADA_RECLAIM_CAP_DEEP_MB;
+		} else if (idle_ns >= DADA_RECLAIM_SOFT_DELAY_NS) {
+			uint32_t soft_cap = vm_cooling ? DADA_RECLAIM_CAP_DEEP_MB : DADA_RECLAIM_CAP_SOFT_MB;
+			uint32_t prev_cap = st->target_cap_mb;
+			if (st->level == DADA_RECLAIM_LVL_SOFT && prev_cap != 0u && prev_cap < soft_cap) {
+				soft_cap = prev_cap;
+			}
+			st->level = DADA_RECLAIM_LVL_SOFT;
+			st->target_cap_mb = soft_cap;
+		} else {
+			if (vm_cooling || st->level == DADA_RECLAIM_LVL_DEEP) {
+				st->target_cap_mb = DADA_RECLAIM_CAP_DEEP_MB;
+			} else if (st->level == DADA_RECLAIM_LVL_SOFT) {
+				if (st->target_cap_mb == 0u || st->target_cap_mb > DADA_RECLAIM_CAP_SOFT_MB) {
+					st->target_cap_mb = DADA_RECLAIM_CAP_SOFT_MB;
+				}
+			} else {
+				st->level = DADA_RECLAIM_LVL_ACTIVE;
+				st->target_cap_mb = DADA_RECLAIM_CAP_ACTIVE_MB;
+			}
+		}
+	}
+	if (target_cap_mb_out != NULL) {
+		*target_cap_mb_out = (uint64_t)st->target_cap_mb;
+	}
+	return st->level;
+}
+
+static struct dada_gpu_reclaim_state gpu_reclaim_st = {
+	0ull, 0ull, DADA_RECLAIM_LVL_ACTIVE, DADA_RECLAIM_CAP_ACTIVE_MB
+};
+static uint64_t gpu_reclaim_dark_since_pub;
+static uint32_t gpu_reclaim_lvl_pub = DADA_RECLAIM_LVL_ACTIVE;
+static uint32_t gpu_reclaim_cap_pub = DADA_RECLAIM_CAP_ACTIVE_MB;
+
+static void
+gpu_reclaim_update_locked(uint64_t now_ns, bool panel_dark, bool slumbering, bool submit_event)
+{
+	gpu_reclaim_st.vm_cooldown_until_ns = __atomic_load_n(&gpu_vm_reclaim_until_ns, __ATOMIC_ACQUIRE);
+	(void)dada_gpu_dark_reclaim_step(&gpu_reclaim_st, now_ns, panel_dark, slumbering, submit_event, NULL);
+	__atomic_store_n(&gpu_reclaim_dark_since_pub, gpu_reclaim_st.dark_idle_since_ns, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_reclaim_lvl_pub, gpu_reclaim_st.level, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_reclaim_cap_pub, gpu_reclaim_st.target_cap_mb, __ATOMIC_RELEASE);
+}
+
+/* Lock-free query for dark-screen reclaim level (0=ACTIVE/192M, 1=SOFT/64M or 32M stray, 2=DEEP/0M)
+ * evaluated live against current elapsed dark-slumber time without waking preempt_thread. */
+uint32_t hakios_dada_gpu_dark_reclaim_level(uint64_t *target_cap_mb_out);
+uint32_t
+hakios_dada_gpu_dark_reclaim_level(uint64_t *target_cap_mb_out)
+{
+	struct dada_gpu_reclaim_state snap;
+
+	snap.dark_idle_since_ns = __atomic_load_n(&gpu_reclaim_dark_since_pub, __ATOMIC_ACQUIRE);
+	snap.vm_cooldown_until_ns = __atomic_load_n(&gpu_vm_reclaim_until_ns, __ATOMIC_ACQUIRE);
+	snap.level = __atomic_load_n(&gpu_reclaim_lvl_pub, __ATOMIC_ACQUIRE);
+	snap.target_cap_mb = __atomic_load_n(&gpu_reclaim_cap_pub, __ATOMIC_ACQUIRE);
+	return dada_gpu_dark_reclaim_step(&snap, gpu_now_ns(), gpu_panel_is_dark(),
+	    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE), false, target_cap_mb_out);
+}
+
+/* Notify GPU reclaim hysteresis of a VM-pressure drain: suppresses pool refill for 30 s. */
+void hakios_dada_gpu_note_vm_reclaim(void);
+void
+hakios_dada_gpu_note_vm_reclaim(void)
+{
+	uint64_t until = gpu_now_ns() + DADA_RECLAIM_VM_COOLDOWN_NS;
+
+	__atomic_store_n(&gpu_vm_reclaim_until_ns, until, __ATOMIC_RELEASE);
+	__atomic_store_n(&gpu_reclaim_cap_pub, DADA_RECLAIM_CAP_DEEP_MB, __ATOMIC_RELEASE);
+}
+
 /*
  * a8xx_preempt_trigger, with the lock held: if a ring other than the current one should run (ring 0 has work, or the
  * current ring has nothing left and the other has), its record gets its wptr, the core the record's and the SMMU
@@ -2899,12 +3123,33 @@ preempt_trigger(void)
 	preempt_state = PREEMPT_START;
 	ring = preempt_next_ring();
 	if (ring < 0 || (uint32_t)ring == cur_ring) {
+		if (ring_idle(1u)) {
+			gpu_r1_wait_start_ns = 0ull;
+		}
 		preempt_state = PREEMPT_FINISH;
 		preempt_update_wptr(cur_ring);
 		preempt_state = PREEMPT_NONE;
 		return;
 	}
 	r = (uint32_t)ring;
+	if (cur_ring == 0u && r == 1u) {
+		uint64_t trig_ns = gpu_now_ns();
+		if (gpu_r1_wait_start_ns == 0ull) {
+			gpu_r1_wait_start_ns = trig_ns;
+		}
+		uint32_t r1_rptr = ring_rptr(1u) % RING_WORDS;
+		uint32_t r1_used = (*ring_ats[1] + RING_WORDS - r1_rptr) % RING_WORDS;
+		if (dada_gpu_should_defer_r1_switch(cur_ring, r, trig_ns,
+		    __atomic_load_n(&gpu_last_r0_submit_ns, __ATOMIC_ACQUIRE),
+		    gpu_r1_wait_start_ns, r1_used >= (RING_WORDS / 2u))) {
+			__atomic_add_fetch(&gpu_r1_switch_deferred, 1ull, __ATOMIC_RELAXED);
+			preempt_state = PREEMPT_FINISH;
+			preempt_update_wptr(cur_ring);
+			preempt_state = PREEMPT_NONE;
+			return;
+		}
+		gpu_r1_wait_start_ns = 0ull;
+	}
 	if (core_record_nc[r] != 0) {
 		volatile struct preempt_record *record = (volatile struct preempt_record *)core_record_nc[r];
 
@@ -2967,6 +3212,11 @@ gpu_oob_wake_locked(void)
 	}
 	Gw(G8_GMU_GMU2HOST_INTR_CLR, 1u << 31);
 	__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
+	{
+		uint64_t wake_ns = gpu_now_ns();
+		__atomic_store_n(&gpu_last_wake_ns, wake_ns, __ATOMIC_RELEASE);
+		gpu_reclaim_update_locked(wake_ns, gpu_panel_is_dark(), false, false);
+	}
 	uint64_t wakes = __atomic_add_fetch(&gpu_slumber_wakes, 1ull, __ATOMIC_RELAXED);
 	if (!(granted & (1u << 31))) {
 		say("IFPC wake #%llu TIMEOUT (g2h %08x gx %08x)\n", (unsigned long long)wakes, granted,
@@ -3107,10 +3357,11 @@ preempt_poll(bool *completed_out)
 		uint64_t now = mach_absolute_time(), ns;
 		uint32_t cntl = G(G8_CP_CONTEXT_SWITCH_CNTL);
 
-		/* First poll after trigger: bounded spin (<=80 us) catches typical 15-40 us CP switches
-		 * immediately without sleeping a full timer quantum, keeping GPU utilization high. */
-		if ((cntl & SWITCH_STOP) != 0 && !preempt_spun && gpu_preempt_spin_us != 0) {
-			uint32_t spin_us = gpu_preempt_spin_us > 80u ? 80u : gpu_preempt_spin_us;
+		/* First poll after trigger: adaptive spin (Ring-0 up to 120 us, Ring-1 <=40 us) catches typical
+		 * 55-110 us A830 GMEM CP switches without sleeping a full timer quantum, cutting tail jitter. */
+		uint32_t spin_us = dada_gpu_preempt_spin_budget_us(gpu_preempt_spin_us, next_ring,
+		    __atomic_load_n(&gpu_last_switch_us, __ATOMIC_RELAXED));
+		if ((cntl & SWITCH_STOP) != 0 && !preempt_spun && spin_us != 0u) {
 			uint64_t spin_limit = 0;
 
 			preempt_spun = true;
@@ -3133,6 +3384,7 @@ preempt_poll(bool *completed_out)
 			}
 			preempt_state = PREEMPT_FAULTED;
 			preempt_stat.faulted++;
+			__atomic_add_fetch(&gpu_total_preempt_faults, 1ull, __ATOMIC_RELAXED);
 			say("gpu: PREEMPTION FAULTED: the switch from ring %u to ring %u is not over after %u s (cntl %08x, level "
 			    "status %08x, int %08x); no more switches\n", cur_ring, next_ring, PREEMPT_WATCHDOG_S, cntl,
 			    G(G8_CP_CONTEXT_SWITCH_LEVEL_STATUS), G(G8_RBBM_INT_0_STATUS));
@@ -3140,12 +3392,20 @@ preempt_poll(bool *completed_out)
 			return false;
 		}
 		cur_ring = next_ring;
+		if (cur_ring == 1u) {
+			gpu_r1_wait_start_ns = 0ull;
+		}
 		preempt_state = PREEMPT_FINISH;
 		preempt_update_wptr(cur_ring);
 		preempt_state = PREEMPT_NONE;
 		preempt_keepalive(false);
 		preempt_stat.completed++;
 		__atomic_add_fetch(&gpu_total_preempts, 1ull, __ATOMIC_RELAXED);
+		{
+			uint64_t sw_us64 = ns / 1000ull;
+			uint32_t sw_us = sw_us64 > 1000000ull ? 1000000u : (uint32_t)sw_us64;
+			__atomic_store_n(&gpu_last_switch_us, sw_us, __ATOMIC_RELAXED);
+		}
 		preempt_stat.switching += now - preempt_began;
 		if (now - preempt_began > preempt_stat.longest) {
 			preempt_stat.longest = now - preempt_began;
@@ -3230,6 +3490,12 @@ preempt_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(preempt_lock);
 		again = preempt_poll(&completed);
 		now = mach_absolute_time();
+		{
+			uint64_t now_ns = 0;
+			absolutetime_to_nanoseconds(now, &now_ns);
+			gpu_reclaim_update_locked(now_ns, gpu_panel_is_dark(),
+			    __atomic_load_n(&gpu_slumbering, __ATOMIC_ACQUIRE), false);
+		}
 		absolutetime_to_nanoseconds(now - preempt_stat.since, &ns);
 		if (ns >= 10 * NSEC_PER_SEC) {
 			if (preempt_stat.submitted[0] + preempt_stat.submitted[1] != 0 || preempt_stat.faulted != 0) {
@@ -3753,9 +4019,19 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring_yield(1);
 	ring_select(0);
 	ring_flush(r, start_pos);
+	bool panel_dark = gpu_panel_is_dark();
+	{
+		uint64_t sub_ns = gpu_now_ns();
+		__atomic_store_n(&gpu_last_submit_ns, sub_ns, __ATOMIC_RELEASE);
+		if (r == 0u) {
+			__atomic_store_n(&gpu_last_r0_submit_ns, sub_ns, __ATOMIC_RELEASE);
+		} else if (cur_ring == 0u && gpu_r1_wait_start_ns == 0ull) {
+			gpu_r1_wait_start_ns = sub_ns;
+		}
+		gpu_reclaim_update_locked(sub_ns, panel_dark, false, true);
+	}
 	preempt_trigger();
 	bool other_busy = !ring_idle(cur_ring ^ 1u);
-	bool panel_dark = gpu_panel_is_dark();
 	bool need_wake = dada_gpu_need_preempt_wake(preempt_state, other_busy, slow_seen && !panel_dark,
 	    __atomic_load_n(&gpu_cur_speed, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gpu_last_requested_speed, __ATOMIC_RELAXED),
@@ -3847,6 +4123,11 @@ dada_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
 	ring_flush_block_range(0u, &core_ring, start_pos, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
+	{
+		uint64_t sub_ns = gpu_now_ns();
+		__atomic_store_n(&gpu_last_submit_ns, sub_ns, __ATOMIC_RELEASE);
+		gpu_reclaim_update_locked(sub_ns, gpu_panel_is_dark(), false, true);
+	}
 	__atomic_sub_fetch(&gpu_submit_inflight, 1u, __ATOMIC_SEQ_CST);
 	return fence;
 }
@@ -4464,6 +4745,13 @@ gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw)
 		lck_mtx_unlock(gpu_speed_lock);
 		return true;
 	}
+	/* Dekker-paired with set_slumber(true): guarantees HFI perf/bus vote never overlaps OOB_GPU clear. */
+	__atomic_add_fetch(&gpu_hfi_inflight, 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&gpu_slumbering, __ATOMIC_SEQ_CST)) {
+		__atomic_sub_fetch(&gpu_hfi_inflight, 1u, __ATOMIC_SEQ_CST);
+		lck_mtx_unlock(gpu_speed_lock);
+		return false;
+	}
 	uint32_t vote[4] = { 0, 1, eff, gpu_bus_index(eff) };
 	hfi_quiet = true;
 	bool ok = hfi_send("a speed", HFI_MSG_GX_BW_PERF_VOTE, vote, 4);
@@ -4472,6 +4760,7 @@ gpu_apply_effective_speed_ex(uint32_t requested, bool wake_idle_bw)
 		__atomic_store_n(&gpu_cur_speed, eff, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_idle_bw, false, __ATOMIC_RELEASE);
 	}
+	__atomic_sub_fetch(&gpu_hfi_inflight, 1u, __ATOMIC_SEQ_CST);
 	lck_mtx_unlock(gpu_speed_lock);
 	return ok;
 }
@@ -4542,11 +4831,14 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	uint32_t ring_nc_ok = (__atomic_load_n(&ring_nc_ready[0], __ATOMIC_ACQUIRE) &&
 	    (!preempt_on || __atomic_load_n(&ring_nc_ready[1], __ATOMIC_ACQUIRE))) ? 1u : 0u;
 	uint32_t rec_nc_ok = (preempt_on && core_record_nc[0] != 0 && core_record_nc[1] != 0) ? 1u : 0u;
+	uint64_t rclm_cap_mb = DADA_RECLAIM_CAP_ACTIVE_MB;
+	uint32_t rclm_lvl = hakios_dada_gpu_dark_reclaim_level(&rclm_cap_mb);
 	int len = snprintf(buf, sizeof(buf),
 	    "ready=%u cur_mhz=%u idx=%u/%u max_mhz=%u bus=%u bus_kbps=%u busy_us=%llu "
 	    "submits_r0=%llu submits_r1=%llu preempts=%llu scratch_nc=%u ring_flushes=%llu "
 	    "min_mhz=%u max_cap_mhz=%u lock_mhz=%u slumber=%u idle_bw=%u floor_hot_dc=%u splash_zc=%u "
-	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu dk_sup=%llu spk_flt=%llu",
+	    "slumb_e=%llu slumb_w=%llu ring_nc=%u rec_nc=%u nc_sub=%llu pre_wakes=%llu dk_sup=%llu spk_flt=%llu "
+	    "sl_def=%llu r1_def=%llu rclm=%u/%u pre_flt=%llu",
 	    kept ? 1u : 0u, gpu_speed_mhz_at(idx), idx, GPU_SPEEDS > 0 ? GPU_SPEEDS - 1u : 0u,
 	    GPU_SPEEDS > 1 ? gpu_speeds[GPU_SPEEDS - 1u].hz / 1000000u : 0u,
 	    bus, bus_kbps, (unsigned long long)hakios_dada_gpu_busy_us(),
@@ -4567,7 +4859,11 @@ sysctl_nx789j_gpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	    (unsigned long long)__atomic_load_n(&ring_nc_submits, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gpu_preempt_wakes, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&gpu_dark_wake_suppressed, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&gpu_spike_filtered, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&gpu_spike_filtered, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_slumber_deferred, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gpu_r1_switch_deferred, __ATOMIC_RELAXED),
+	    rclm_lvl, (uint32_t)rclm_cap_mb,
+	    (unsigned long long)__atomic_load_n(&gpu_total_preempt_faults, __ATOMIC_RELAXED));
 
 	if (len < 0) {
 		return EINVAL;
@@ -4666,20 +4962,33 @@ hakios_dada_gpu_set_slumber(bool sleep)
 	}
 	lck_mtx_lock(preempt_lock);
 	if (sleep) {
+		uint64_t now_ns = gpu_now_ns();
+		bool dark = gpu_panel_is_dark();
+
 		if (__atomic_load_n(&gpu_slumbering, __ATOMIC_SEQ_CST)) {
+			gpu_reclaim_update_locked(now_ns, dark, true, false);
 			lck_mtx_unlock(preempt_lock);
 			return true;
 		}
+		if (!dada_gpu_slumber_cooldown_ok(now_ns,
+		    __atomic_load_n(&gpu_last_submit_ns, __ATOMIC_ACQUIRE),
+		    __atomic_load_n(&gpu_last_wake_ns, __ATOMIC_ACQUIRE), dark)) {
+			__atomic_add_fetch(&gpu_slumber_deferred, 1ull, __ATOMIC_RELAXED);
+			lck_mtx_unlock(preempt_lock);
+			return false;
+		}
 		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u ||
+		    __atomic_load_n(&gpu_hfi_inflight, __ATOMIC_SEQ_CST) != 0u ||
 		    !all_done() || preempt_state != PREEMPT_NONE ||
 		    G(G8_CP_RB_RPTR) != *ring_ats[cur_ring]) {
 			lck_mtx_unlock(preempt_lock);
 			return false;
 		}
 		/* Dekker protocol: publish gpu_slumbering=true BEFORE re-checking inflight & CP drain
-		 * so a concurrent submit either aborts us before OOB clear or blocks on preempt_lock. */
+		 * so a concurrent submit or HFI speed vote either aborts us before OOB clear or backs off. */
 		__atomic_store_n(&gpu_slumbering, true, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&gpu_submit_inflight, __ATOMIC_SEQ_CST) != 0u ||
+		    __atomic_load_n(&gpu_hfi_inflight, __ATOMIC_SEQ_CST) != 0u ||
 		    !all_done() || preempt_state != PREEMPT_NONE ||
 		    G(G8_CP_RB_RPTR) != *ring_ats[cur_ring]) {
 			__atomic_store_n(&gpu_slumbering, false, __ATOMIC_RELEASE);
@@ -4690,6 +4999,7 @@ hakios_dada_gpu_set_slumber(bool sleep)
 		__atomic_store_n(&gpu_last_mid_ns, 0ull, __ATOMIC_RELEASE);
 		__atomic_store_n(&gpu_last_heavy_ns, 0ull, __ATOMIC_RELEASE);
 		uint64_t entries = __atomic_add_fetch(&gpu_slumber_entries, 1ull, __ATOMIC_RELAXED);
+		gpu_reclaim_update_locked(now_ns, dark, true, false);
 		lck_mtx_unlock(preempt_lock);
 		if (entries <= 4ull) {
 			sleep_ms(15);

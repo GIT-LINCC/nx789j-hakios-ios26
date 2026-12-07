@@ -339,7 +339,9 @@ struct W18GpuSim {
     std::mutex speed_lock;
 
     std::atomic<uint32_t> inflight{0u};
+    std::atomic<uint32_t> hfi_inflight{0u};
     std::atomic<bool> slumber{false};
+    std::atomic<bool> gx_powered{true};
     std::atomic<bool> idle_bw{false};
     std::atomic<bool> panel_dark{false};
     std::atomic<uint32_t> cur_speed{3u};
@@ -355,6 +357,7 @@ struct W18GpuSim {
 
     void oob_wake_locked() {
         if (!slumber.load(std::memory_order_acquire)) return;
+        gx_powered.store(true, std::memory_order_release);
         slumber.store(false, std::memory_order_release);
         slumb_w.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -368,12 +371,19 @@ struct W18GpuSim {
         if (!wake_idle_bw && ib) {
             return false;
         }
-        if (slumber.load(std::memory_order_acquire)) {
+        /* W19-K4 Dekker barrier: pair hfi_inflight++ with set_slumber() so HFI never overlaps OOB_GPU clear! */
+        hfi_inflight.fetch_add(1u, std::memory_order_seq_cst);
+        if (slumber.load(std::memory_order_seq_cst)) {
+            hfi_inflight.fetch_sub(1u, std::memory_order_seq_cst);
+            return false;
+        }
+        if (!gx_powered.load(std::memory_order_acquire)) {
             hfi_while_slumber_violations.fetch_add(1u, std::memory_order_relaxed);
         }
         cur_speed.store(req, std::memory_order_release);
         idle_bw.store(false, std::memory_order_release);
         if (voted_out) *voted_out = req;
+        hfi_inflight.fetch_sub(1u, std::memory_order_seq_cst);
         return true;
     }
 
@@ -406,12 +416,15 @@ struct W18GpuSim {
         std::lock_guard<std::mutex> lk(preempt_lock);
         if (sleep) {
             if (slumber.load(std::memory_order_seq_cst)) return true;
-            if (inflight.load(std::memory_order_seq_cst) != 0u) return false;
+            if (inflight.load(std::memory_order_seq_cst) != 0u ||
+                hfi_inflight.load(std::memory_order_seq_cst) != 0u) return false;
             slumber.store(true, std::memory_order_seq_cst);
-            if (inflight.load(std::memory_order_seq_cst) != 0u) {
+            if (inflight.load(std::memory_order_seq_cst) != 0u ||
+                hfi_inflight.load(std::memory_order_seq_cst) != 0u) {
                 slumber.store(false, std::memory_order_release);
                 return false;
             }
+            gx_powered.store(false, std::memory_order_release);
             /* W18-K2: clear stale active-floor clocks on slumber commit */
             last_mid_ns.store(0u, std::memory_order_release);
             last_heavy_ns.store(0u, std::memory_order_release);

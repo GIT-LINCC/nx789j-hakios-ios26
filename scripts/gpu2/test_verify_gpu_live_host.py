@@ -109,15 +109,19 @@ def test_offline_all_and_series_all() -> None:
         assert d1["lun5_touched"] is False
         assert d1["boot_b_intact"] is True
         assert d1["checks_failed"] == 0
-        assert d1["fixtures_passed"] == d1["fixtures_total"] == 15
+        assert d1["fixtures_passed"] == d1["fixtures_total"] == 19
         assert "v58-wave16b-soak-8h2" in d1["scenarios"]
         assert "w17-kernel-nc-ring" in d1["scenarios"]
         assert "w18-dark-spike-guard" in d1["scenarios"]
+        assert "w19-hysteresis-coalesce-gate" in d1["scenarios"]
         assert d1["readonly_guard_checks"] >= 16
         assert all(v == "CAUGHT" for v in d1["negative_guards"].values())
-        assert len(d1["negative_guards"]) == 10
+        assert len(d1["negative_guards"]) == 13
         assert d1["negative_guards"].get("fault-slumber-imbalance") == "CAUGHT"
         assert d1["negative_guards"].get("fault-scratch-nc-fallback") == "CAUGHT"
+        assert d1["negative_guards"].get("fault-preempt-fault-nonzero") == "CAUGHT"
+        assert d1["negative_guards"].get("fault-wake-rate-regression") == "CAUGHT"
+        assert d1["negative_guards"].get("fault-ring-nc-disabled") == "CAUGHT"
 
         # Check HTML/MD report properties
         h1 = html_all.read_bytes()
@@ -168,6 +172,9 @@ def test_individual_negative_fixtures() -> None:
         "fault-pii": "zero_pii_telemetry",
         "fault-slumber-imbalance": "kernel_gpu_slumber_balance",
         "fault-scratch-nc-fallback": "kernel_gpu_nc_fastpath",
+        "fault-preempt-fault-nonzero": "kernel_gpu_preempt_zero_faults",
+        "fault-wake-rate-regression": "kernel_gpu_wake_efficiency",
+        "fault-ring-nc-disabled": "kernel_gpu_nc_fastpath",
     }
     for name, check_key in expected_fail_keys.items():
         p = run_cli("--offline-fixture", name)
@@ -454,12 +461,16 @@ def test_serial_log_audit_and_offline_suite() -> None:
         assert d["verdict"] == "PASS"
         assert d["readonly"] is True and d["zero_pii_ok"] is True and d["lun5_touched"] is False
         assert d["checks_failed"] == 0
-        assert d["fixtures_passed"] == d["fixtures_total"] == 14
+        assert d["fixtures_passed"] == d["fixtures_total"] == 18
         assert "boot-v58-wave8-live-prc-active" in d["scenarios"]
         assert "boot-v58-wave9-gpu25-live" in d["scenarios"]
         assert "boot-v58-wave11-gpu26-live" in d["scenarios"]
         assert "boot-v58-wave16b-8h2-gpu26" in d["scenarios"]
-        assert len(d["negative_guards"]) == 7 and all(v == "CAUGHT" for v in d["negative_guards"].values())
+        assert "boot-v58-wave17-live-com6" in d["scenarios"]
+        assert len(d["negative_guards"]) == 10 and all(v == "CAUGHT" for v in d["negative_guards"].values())
+        assert d["negative_guards"].get("fault-serial-ring-nc-fallback") == "CAUGHT"
+        assert d["negative_guards"].get("fault-serial-preempt-window-faulted") == "CAUGHT"
+        assert d["negative_guards"].get("fault-serial-ifpc-wake-timeout") == "CAUGHT"
 
         hs = html_s.read_text(encoding="utf-8")
         assert "Adreno 830 COM6 Bring-up Phases" in hs and "<svg " in hs
@@ -930,8 +941,78 @@ def test_wave17_v58_w16b_live_kernel_baseline_and_sha_lock() -> None:
     print("  [PASS] 13. Wave 17-18 v58-wave16b 8.2h live hw.nx789j_gpu_stats baseline, slumber balance, NC ring & dark/spike gates PASS")
 
 
+def test_wave19_hysteresis_coalesce_and_v58_w17_com6_gates() -> None:
+    # 14a. Wave 19 full telemetry positive fixture
+    p19 = run_cli("--offline-fixture", "w19-hysteresis-coalesce-gate", "--json")
+    assert p19.returncode == 0, p19.stdout
+    d19 = json.loads(p19.stdout)
+    assert d19["verdict"] == "PASS" and d19["kernel_slumber_balanced"] is True
+    assert d19["kernel_ring_flush_ratio"] == 0.0
+    assert d19["kernel_preempt_faults"] == 0
+    assert d19["kernel_reclaim_level"] == 2 and d19["kernel_reclaim_cap_mb"] == 0
+    assert d19["kernel_preempt_wake_rate_pct"] is not None and d19["kernel_preempt_wake_rate_pct"] < 2.0
+    sc19 = d19["parsed"]["sysctls"]
+    assert sc19["sl_def"] == 18 and sc19["r1_def"] == 124 and sc19["pre_flt"] == 0
+    assert sc19["rclm_level"] == 2 and sc19["rclm_cap_mb"] == 0
+
+    # 14b. Negative guard: ring_nc=1 with even ring_flushes=1 (strict ==0 check) MUST FAIL!
+    snap_bad_fl = vgl._make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+    snap_bad_fl["stats"] = (
+        "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+        "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+        "ring_flushes=1 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
+        "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450 sl_def=10 r1_def=50 rclm=1/64 pre_flt=0\n"
+    )
+    r_bad_fl = vgl.verify_gpu_live(
+        stats_text=snap_bad_fl["stats"], prime_text=snap_bad_fl["prime"],
+        log_text=snap_bad_fl["log"], ps_text=snap_bad_fl["ps"],
+    )
+    assert r_bad_fl["verdict"] == "FAIL"
+    assert any(f.startswith("kernel_gpu_nc_fastpath:") for f in r_bad_fl["failures"]), r_bad_fl["failures"]
+
+    # 14c. Negative guard: inconsistent deep reclaim cap (rclm=2/192) MUST FAIL!
+    snap_bad_rclm = vgl._make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+    snap_bad_rclm["stats"] = (
+        "hw.nx789j_gpu_stats: ready=1 cur_mhz=195 idx=1/14 max_mhz=1100 bus=1 bus_kbps=1555000 "
+        "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+        "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
+        "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450 sl_def=10 r1_def=50 rclm=2/192 pre_flt=0\n"
+    )
+    r_bad_rclm = vgl.verify_gpu_live(
+        stats_text=snap_bad_rclm["stats"], prime_text=snap_bad_rclm["prime"],
+        log_text=snap_bad_rclm["log"], ps_text=snap_bad_rclm["ps"],
+    )
+    assert r_bad_rclm["verdict"] == "FAIL"
+    assert any(f.startswith("kernel_gpu_dark_reclaim_hysteresis:") for f in r_bad_rclm["failures"]), r_bad_rclm["failures"]
+
+    # 14d. Verbatim real-silicon v58-wave17 COM6 log milestones parse & gate verification
+    w17_com6 = vgl._make_serial_boot_log(
+        extra_lines=(
+            "[0.490] dgpu: ring_nc=1/1 rec_nc=1/1 (scratch_nc=1)\n"
+            "[0.494] dgpu: splash_zc probe PASS (pa=0xff2ff000 done=1 fault=0 word=5a0c0de9)\n"
+            "[48.500] dgpu: IFPC slumber entered #2 (gx 00000000)\n"
+            "[51.900] dgpu: IFPC wake #2 (g2h 80000000 gx 80000000)\n"
+            "[52.001] dgpu: gpu: preemption, 10 s: 2 triggered, 1 completed, 0 faulted; "
+            "a switch took 168 us on average, 168 at most; submissions 28 to ring 0, 1 to ring 1 (0, 0 waited for room); now on ring 0\n"
+            "[72.003] dgpu: gpu: preemption, 10 s: 3 triggered, 4 completed, 0 faulted; "
+            "a switch took 166 us on average, 198 at most; submissions 106 to ring 0, 1 to ring 1 (0, 0 waited for room); now on ring 0\n"
+            "[120.001] dgpu: the run is about to end: the GPU is given back (idle)\n"
+            "[120.002] dgpu: 7: the GMU does not answer (0) to prepare slumber\n"
+            "[120.003] dgpu: stop: the GPU block given back (cx fa22f801)\n"
+        )
+    )
+    r_ser = vgl.verify_gpu_serial_log(w17_com6)
+    assert r_ser["verdict"] == "PASS", r_ser["failures"]
+    assert any("shutdown_prepare_slumber_no_ack=1" in w for w in r_ser["warnings"]), r_ser["warnings"]
+    assert r_ser["ring_nc_ready"] is True and r_ser["rec_nc_ready"] is True and r_ser["scratch_nc_ready"] is True
+    assert r_ser["splash_zc_probe"] == "PASS"
+    assert r_ser["preempt_windows"] == 2 and r_ser["preempt_faulted_total"] == 0 and r_ser["preempt_max_switch_us"] == 198
+    assert r_ser["ifpc_slumber_entries"] == 2 and r_ser["ifpc_wakes"] == 2 and r_ser["ifpc_wake_timeouts"] == 0
+    print("  [PASS] 14. Wave 19 live gates (ring_nc/rec_nc/ring_flushes=0, wake_rate<=25%, pre_flt=0, rclm hysteresis) + real v58-wave17 COM6 parser PASS")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-18) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-19) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -945,6 +1026,7 @@ def main() -> int:
     test_signed_bundle_export_verify_and_fleet_tree()
     test_multiwave_trend_engine()
     test_wave17_v58_w16b_live_kernel_baseline_and_sha_lock()
+    test_wave19_hysteresis_coalesce_and_v58_w17_com6_gates()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 

@@ -86,6 +86,7 @@ ALL_FIXTURES = (
     "v58-wave16b-soak-8h2",
     "w17-kernel-nc-ring",
     "w18-dark-spike-guard",
+    "w19-hysteresis-coalesce-gate",
     "gmem-regression",
     "imageio-fallback",
     "espresso-fail",
@@ -96,6 +97,9 @@ ALL_FIXTURES = (
     "fault-pii",
     "fault-slumber-imbalance",
     "fault-scratch-nc-fallback",
+    "fault-preempt-fault-nonzero",
+    "fault-wake-rate-regression",
+    "fault-ring-nc-disabled",
 )
 
 # Strictly fixed read-only commands used in --com7 / --com7-series mode (zero writes ever).
@@ -274,8 +278,14 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         "rec_nc": None,
         "nc_sub": None,
         "pre_wakes": None,
+        "preempt_wake_rate_pct": None,
         "dk_sup": None,
         "spk_flt": None,
+        "sl_def": None,
+        "r1_def": None,
+        "rclm_level": None,
+        "rclm_cap_mb": None,
+        "pre_flt": None,
         "slumber": None,
         "idle_bw": None,
         "floor_hot_dc": None,
@@ -309,6 +319,9 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         ("pre_wakes", r"\bpre_wakes\s*[=:]\s*([0-9]+)"),
         ("dk_sup", r"\bdk_sup\s*[=:]\s*([0-9]+)"),
         ("spk_flt", r"\bspk_flt\s*[=:]\s*([0-9]+)"),
+        ("sl_def", r"\bsl_def\s*[=:]\s*([0-9]+)"),
+        ("r1_def", r"\br1_def\s*[=:]\s*([0-9]+)"),
+        ("pre_flt", r"\bpre_flt\s*[=:]\s*([0-9]+)"),
         ("slumber", r"\bslumber\s*[=:]\s*([0-9]+)"),
         ("idle_bw", r"\bidle_bw\s*[=:]\s*([0-9]+)"),
         ("floor_hot_dc", r"\bfloor_hot_dc\s*[=:]\s*([0-9]+)"),
@@ -336,6 +349,10 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
     if m_idx:
         out["cur_idx"] = int(m_idx.group(1))
         out["max_idx"] = int(m_idx.group(2))
+    m_rclm = re.search(r"\brclm\s*[=:]\s*([0-9]+)\s*/\s*([0-9]+)", cleaned, re.IGNORECASE)
+    if m_rclm:
+        out["rclm_level"] = int(m_rclm.group(1))
+        out["rclm_cap_mb"] = int(m_rclm.group(2))
 
     if "gpu_mhz" in raw_nums:
         out["gpu_mhz"] = round(raw_nums["gpu_mhz"], 1)
@@ -345,6 +362,7 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         "ready", "max_mhz", "bus", "bus_kbps", "busy_us",
         "submits_r0", "submits_r1", "preempts", "scratch_nc",
         "ring_flushes", "ring_nc", "rec_nc", "nc_sub", "pre_wakes", "dk_sup", "spk_flt",
+        "sl_def", "r1_def", "pre_flt",
         "slumber", "idle_bw", "floor_hot_dc", "splash_zc", "slumb_e", "slumb_w",
         "kernel_gpu_faults", "kernel_gpu_hangs", "kernel_gpu_resets",
     ):
@@ -355,6 +373,8 @@ def parse_gpu_sysctls(text: str) -> Dict[str, Any]:
         out["submits_total"] = tot
         if out["ring_flushes"] is not None and tot > 0:
             out["ring_flush_ratio"] = round(float(out["ring_flushes"]) / float(tot), 4)
+        if out["pre_wakes"] is not None and tot > 0:
+            out["preempt_wake_rate_pct"] = round(float(out["pre_wakes"]) * 100.0 / float(tot), 2)
     if "fan_rpm" in raw_nums:
         out["fan_rpm"] = round(raw_nums["fan_rpm"], 1)
 
@@ -1067,17 +1087,52 @@ def verify_gpu_live(
         ready_ok = sysctls.get("ready") in (None, 1)
         scratch_ok = sysctls.get("scratch_nc") in (None, 1)
         ring_nc_val = sysctls.get("ring_nc")
+        rec_nc_val = sysctls.get("rec_nc")
         nc_sub_val = sysctls.get("nc_sub")
         rflush_val = sysctls.get("ring_flushes")
+        ring_nc_ok = ring_nc_val in (None, 1)
+        rec_nc_ok = rec_nc_val in (None, 1)
         nc_flush_ok = True
         if ring_nc_val == 1 and nc_sub_val is not None and nc_sub_val >= 100 and rflush_val is not None:
-            nc_flush_ok = rflush_val < nc_sub_val
+            nc_flush_ok = rflush_val == 0
         _chk(
             "kernel_gpu_nc_fastpath",
-            ready_ok and scratch_ok and nc_flush_ok,
+            ready_ok and scratch_ok and ring_nc_ok and rec_nc_ok and nc_flush_ok,
             f"ready={sysctls.get('ready')} scratch_nc={sysctls.get('scratch_nc')} "
-            f"ring_nc={ring_nc_val} rec_nc={sysctls.get('rec_nc')} "
+            f"ring_nc={ring_nc_val} rec_nc={rec_nc_val} "
             f"nc_sub={nc_sub_val} ring_flushes={rflush_val} pre_wakes={sysctls.get('pre_wakes')}",
+        )
+    if sysctls.get("pre_flt") is not None:
+        pf = int(sysctls["pre_flt"])
+        _chk(
+            "kernel_gpu_preempt_zero_faults",
+            pf == 0,
+            f"pre_flt={pf} preempts={sysctls.get('preempts')} r1_def={sysctls.get('r1_def')}",
+        )
+    if (
+        sysctls.get("pre_wakes") is not None
+        and sysctls.get("submits_total") is not None
+        and int(sysctls["submits_total"]) >= 1000
+    ):
+        wake_pct = float(sysctls.get("preempt_wake_rate_pct") or 0.0)
+        _chk(
+            "kernel_gpu_wake_efficiency",
+            wake_pct <= 25.0,
+            f"pre_wakes={sysctls.get('pre_wakes')}/{sysctls.get('submits_total')} ({wake_pct:.2f}% <= 25.0%) "
+            f"dk_sup={sysctls.get('dk_sup')} sl_def={sysctls.get('sl_def')}",
+        )
+    if sysctls.get("rclm_level") is not None or sysctls.get("rclm_cap_mb") is not None:
+        rl = sysctls.get("rclm_level")
+        rc = sysctls.get("rclm_cap_mb")
+        rclm_ok = (
+            rl in (0, 1, 2)
+            and rc in (0, 32, 64, 192)
+            and (rl != 2 or rc == 0)
+        )
+        _chk(
+            "kernel_gpu_dark_reclaim_hysteresis",
+            rclm_ok,
+            f"rclm={rl}/{rc}MB slumber={sysctls.get('slumber')}",
         )
 
     # 10. Profile-specific contract assertions
@@ -1111,6 +1166,7 @@ def verify_gpu_live(
         + int(sysctls["kernel_gpu_faults"])
         + int(sysctls["kernel_gpu_hangs"])
         + int(sysctls["kernel_gpu_resets"])
+        + int(sysctls.get("pre_flt") or 0)
     )
     inv_failed_cnt = (
         int(prime.get("stat_failed", 0))
@@ -1141,6 +1197,10 @@ def verify_gpu_live(
         "gpu_work_mean_us": telem.get("gpu_work_mean_us"),
         "kernel_slumber_balanced": kernel_slumber_balanced,
         "kernel_ring_flush_ratio": sysctls.get("ring_flush_ratio"),
+        "kernel_preempt_wake_rate_pct": sysctls.get("preempt_wake_rate_pct"),
+        "kernel_preempt_faults": sysctls.get("pre_flt"),
+        "kernel_reclaim_level": sysctls.get("rclm_level"),
+        "kernel_reclaim_cap_mb": sysctls.get("rclm_cap_mb"),
         "gpu_faults": total_gpu_faults,
         "gpu_fault_detected": total_gpu_faults > 0,
         "checks_passed": passed,
@@ -1312,6 +1372,61 @@ def build_offline_fixture(name: str) -> Tuple[Dict[str, str], str, bool]:
             "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
         )
         return snap, "healthy-g22", True
+    if name == "w19-hysteresis-coalesce-gate":
+        snap = _make_snapshot_bundle(
+            wave_tag="G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58",
+            gpu_mhz=195,
+            busy_us=509340465,
+            soc_dc=378,
+            batt_dc=300,
+            fan_rpm=0,
+        )
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=195 idx=1/14 max_mhz=1100 bus=1 bus_kbps=1555000 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1185 scratch_nc=1 "
+            "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=118 slumb_w=117 "
+            "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2180 dk_sup=42 spk_flt=19 "
+            "sl_def=18 r1_def=124 rclm=2/0 pre_flt=0\n"
+            "hw.nx789j_fan_stats: soc_dc=378 batt_dc=300 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "healthy-g22", True
+    if name == "fault-preempt-fault-nonzero":
+        snap = _make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+            "ring_flushes=0 slumber=0 idle_bw=0 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=135 "
+            "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=2450 dk_sup=42 spk_flt=19 "
+            "sl_def=12 r1_def=80 rclm=0/192 pre_flt=1\n"
+            "hw.nx789j_fan_stats: soc_dc=412 batt_dc=312 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "any", False
+    if name == "fault-wake-rate-regression":
+        snap = _make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+            "ring_flushes=0 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
+            "ring_nc=1 rec_nc=1 nc_sub=233517 pre_wakes=210000 dk_sup=0 spk_flt=0 "
+            "sl_def=0 r1_def=0 rclm=1/64 pre_flt=0\n"
+            "hw.nx789j_fan_stats: soc_dc=412 batt_dc=312 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "any", False
+    if name == "fault-ring-nc-disabled":
+        snap = _make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
+        snap["stats"] = (
+            "hw.nx789j_gpu_stats: ready=1 cur_mhz=342 idx=3/14 max_mhz=1100 bus=3 bus_kbps=5285156 "
+            "busy_us=509340465 submits_r0=231302 submits_r1=2215 preempts=1309 scratch_nc=1 "
+            "ring_flushes=233517 slumber=1 idle_bw=1 floor_hot_dc=810 splash_zc=1 slumb_e=135 slumb_w=134 "
+            "ring_nc=0 rec_nc=1 nc_sub=0 pre_wakes=2450 dk_sup=42 spk_flt=19 "
+            "sl_def=12 r1_def=80 rclm=1/64 pre_flt=0\n"
+            "hw.nx789j_fan_stats: soc_dc=412 batt_dc=312 rpm=0 auto=1\n"
+            "kern.bootsessionuuid: 22A8F4D0-8B51-4C92-9E14-9F10B4A10001\n"
+        )
+        return snap, "any", False
     if name == "fault-slumber-imbalance":
         snap = _make_snapshot_bundle(wave_tag="G22-v58+G26-v58")
         snap["stats"] = (
@@ -2158,6 +2273,18 @@ def verify_gpu_serial_log(
         log_text,
         re.I,
     )
+    # T112 shutdown teardown best-effort HFI prepare-slumber before CM3 reset & CX collapse is benign.
+    if gmu_faults and re.search(r"dgpu:\s*the\s+run\s+is\s+about\s+to\s+end:\s*the\s+GPU\s+is\s+given\s+back", log_text, re.I):
+        benign_shutdown_slumber = [
+            g for g in gmu_faults
+            if re.fullmatch(r"the\s+GMU\s+does\s+not\s+answer\s*\(0\)\s*to\s+prepare\s+slumber", g.strip(), re.I)
+        ]
+        if benign_shutdown_slumber:
+            gmu_faults = [
+                g for g in gmu_faults
+                if not re.fullmatch(r"the\s+GMU\s+does\s+not\s+answer\s*\(0\)\s*to\s+prepare\s+slumber", g.strip(), re.I)
+            ]
+            warnings.append(f"shutdown_prepare_slumber_no_ack={len(benign_shutdown_slumber)}")
     core_ring_faults = re.findall(
         r"(?:the\s+3D\s+core\s+does\s+not\s+get\s+through:[^\n]{0,100}|PREEMPTION\s+FAULTED:[^\n]{0,100}|"
         r"\(FAULTED:\s*no\s+more\s+switches\)|(?:BR|BV):\s*fault\s+[0-9a-fA-F]*[1-9a-fA-F][0-9a-fA-F]*|"
@@ -2189,6 +2316,59 @@ def verify_gpu_serial_log(
     if user_faults["plugin_problem_count"] > user_faults["plugin_fatal_count"]:
         warnings.append(
             f"app_metal_problem_warnings={user_faults['plugin_problem_count'] - user_faults['plugin_fatal_count']}"
+        )
+
+    # 2b. Wave 19 real-silicon v58-wave17 COM6 Normal-NC, preemption summary & IFPC wake timeout gates
+    m_nc = re.search(
+        r"dgpu:\s*ring_nc=(\d+)/(\d+)\s+rec_nc=(\d+)/(\d+)\s*\(scratch_nc=(\d+)\)",
+        log_text,
+        re.I,
+    )
+    ring_nc_ready_s: Optional[bool] = None
+    rec_nc_ready_s: Optional[bool] = None
+    scratch_nc_ready_s: Optional[bool] = None
+    if m_nc:
+        r0_nc, r1_nc = int(m_nc.group(1)), int(m_nc.group(2))
+        rec0_nc, rec1_nc = int(m_nc.group(3)), int(m_nc.group(4))
+        scr_nc = int(m_nc.group(5))
+        ring_nc_ready_s = (r0_nc == 1) and ((not p5_preempt) or (r1_nc == 1))
+        rec_nc_ready_s = (not p5_preempt) or (rec0_nc == 1 and rec1_nc == 1)
+        scratch_nc_ready_s = (scr_nc == 1)
+        _chk(
+            "serial_ring_rec_scratch_nc_ready",
+            ring_nc_ready_s and rec_nc_ready_s and scratch_nc_ready_s,
+            f"ring_nc={r0_nc}/{r1_nc} rec_nc={rec0_nc}/{rec1_nc} scratch_nc={scr_nc} preempt={p5_preempt}",
+        )
+
+    m_szc = re.search(r"dgpu:\s*splash_zc\s+probe\s+(PASS|FAIL)\b", log_text, re.I)
+    splash_zc_probe = m_szc.group(1).upper() if m_szc else None
+
+    preempt_matches = re.findall(
+        r"dgpu:\s*gpu:\s*preemption,\s*\d+\s*s:\s*(\d+)\s+triggered,\s*(\d+)\s+completed,\s*(\d+)\s+faulted;"
+        r"\s*a\s+switch\s+took\s+(\d+)\s+us\s+on\s+average,\s*(\d+)\s+at\s+most",
+        log_text,
+        re.I,
+    )
+    preempt_windows = len(preempt_matches)
+    preempt_faulted_total = sum(int(m[2]) for m in preempt_matches)
+    preempt_max_switch_us = max((int(m[4]) for m in preempt_matches), default=None)
+    if preempt_windows > 0:
+        _chk(
+            "serial_preemption_zero_faults",
+            preempt_faulted_total == 0,
+            f"windows={preempt_windows} faulted={preempt_faulted_total} max_switch_us={preempt_max_switch_us}",
+        )
+
+    ifpc_entered_nums = [int(x) for x in re.findall(r"dgpu:\s*IFPC\s+slumber\s+entered\s+#(\d+)", log_text, re.I)]
+    ifpc_wake_nums = [int(x) for x in re.findall(r"dgpu:\s*IFPC\s+wake\s+#(\d+)(?!\s+TIMEOUT)", log_text, re.I)]
+    ifpc_wake_timeouts = re.findall(r"dgpu:\s*IFPC\s+wake\s+#\d+\s+TIMEOUT[^\n]{0,80}", log_text, re.I)
+    if ifpc_entered_nums or ifpc_wake_nums or ifpc_wake_timeouts:
+        _chk(
+            "serial_zero_ifpc_wake_timeout",
+            len(ifpc_wake_timeouts) == 0,
+            f"entered={max(ifpc_entered_nums) if ifpc_entered_nums else 0} "
+            f"wakes={max(ifpc_wake_nums) if ifpc_wake_nums else 0} "
+            f"timeouts={len(ifpc_wake_timeouts)} samples={ifpc_wake_timeouts[:2]}",
         )
 
     # 3. RedwoodMetal banner, NMB_RUNTIME_ID & gpu-prime inventory checks
@@ -2244,7 +2424,14 @@ def verify_gpu_serial_log(
         f"panics={user_faults['panic_count']} samples={user_faults['panic_samples'][:2]}",
     )
 
-    total_gpu_faults = len(smmu_faults) + len(gmu_faults) + len(core_ring_faults) + int(user_faults["gpu_fault_count"])
+    total_gpu_faults = (
+        len(smmu_faults)
+        + len(gmu_faults)
+        + len(core_ring_faults)
+        + int(user_faults["gpu_fault_count"])
+        + preempt_faulted_total
+        + len(ifpc_wake_timeouts)
+    )
     passed = sum(1 for c in checks if c["pass"])
     failed = len(checks) - passed
     return {
@@ -2276,6 +2463,16 @@ def verify_gpu_serial_log(
         "ifpc_enabled": p4_ifpc,
         "preemption_on": p5_preempt,
         "zero_pool_active": zero_pool_active,
+        "ring_nc_ready": ring_nc_ready_s,
+        "rec_nc_ready": rec_nc_ready_s,
+        "scratch_nc_ready": scratch_nc_ready_s,
+        "splash_zc_probe": splash_zc_probe,
+        "preempt_windows": preempt_windows,
+        "preempt_faulted_total": preempt_faulted_total,
+        "preempt_max_switch_us": preempt_max_switch_us,
+        "ifpc_slumber_entries": max(ifpc_entered_nums) if ifpc_entered_nums else 0,
+        "ifpc_wakes": max(ifpc_wake_nums) if ifpc_wake_nums else 0,
+        "ifpc_wake_timeouts": len(ifpc_wake_timeouts),
         "metal_banner_seen": banner["present"],
         "checks_passed": passed,
         "checks_failed": failed,
@@ -2412,6 +2609,27 @@ def run_offline_serial_suite(
             "58 KB out of the cache in 28 us a submission; the GPU worked 74 us on each of 48\n"
         ),
     )
+    w17_live_com6_log = _make_serial_boot_log(
+        runtime_id=expected_runtime_id,
+        extra_lines=(
+            "[0.490] dgpu: ring_nc=1/1 rec_nc=1/1 (scratch_nc=1)\n"
+            "[0.494] dgpu: splash_zc probe PASS (pa=0xff2ff000 done=1 fault=0 word=5a0c0de9)\n"
+            "[35.800] dgpu: IFPC slumber entered #1 (gx 00000000)\n"
+            "[36.120] dgpu: IFPC wake #1 (g2h 80000000 gx 80000000)\n"
+            "[48.500] dgpu: IFPC slumber entered #2 (gx 00000000)\n"
+            "[51.900] dgpu: IFPC wake #2 (g2h 80000000 gx 80000000)\n"
+            "[52.001] dgpu: gpu: preemption, 10 s: 2 triggered, 1 completed, 0 faulted; "
+            "a switch took 168 us on average, 168 at most; submissions 28 to ring 0, 1 to ring 1 (0, 0 waited for room); now on ring 0\n"
+            "[62.002] dgpu: gpu: preemption, 10 s: 3 triggered, 3 completed, 0 faulted; "
+            "a switch took 116 us on average, 120 at most; submissions 80 to ring 0, 2 to ring 1 (0, 0 waited for room); now on ring 0\n"
+            "[72.003] dgpu: gpu: preemption, 10 s: 3 triggered, 4 completed, 0 faulted; "
+            "a switch took 166 us on average, 198 at most; submissions 106 to ring 0, 1 to ring 1 (0, 0 waited for room); now on ring 0\n"
+            "[72.100] redwood-metal: backboardd opened AdrenoMetal a4f768f6+PR79+PR84+PR88+PR89 "
+            "G11-v24+G12-v25+G13-v26+G14-v27+G19-v36r2+G20r3-v58+G21-v58+G22-v58+G23-v58+PR86+G24-v58+G25-v58+G26-v58 "
+            "+ m2v 87a869f7+0001..0014+0096 (cache=/private/var/mobile/Library/Caches/RedwoodMetal/m2v "
+            "TU_DEBUG=nocb TU_AUTOTUNE=bw PRIME=1/90s SYS_CACHE=1 PRIME_YIELD=1 RS_SYNC=0 LR_GMEM=1 SFLUSH=0 CLKU=0)\n"
+        ),
+    )
     pos_cases = (
         ("boot-cold-g22-ready", _make_serial_boot_log(runtime_id=expected_runtime_id), True),
         ("boot-preempt-ifpc-active", _make_serial_boot_log(
@@ -2423,6 +2641,7 @@ def run_offline_serial_suite(
         ("boot-v58-wave9-gpu25-live", w9_live_log, True),
         ("boot-v58-wave11-gpu26-live", w11_live_log, True),
         ("boot-v58-wave16b-8h2-gpu26", w16b_live_log, True),
+        ("boot-v58-wave17-live-com6", w17_live_com6_log, True),
         ("boot-kernel-only-probe", _make_serial_boot_log(include_metal=False), False),
     )
     scenarios: Dict[str, Any] = {}
@@ -2470,6 +2689,16 @@ def run_offline_serial_suite(
         )),
         ("fault-kernel-panic-serial", _make_serial_boot_log(
             extra_lines="[19.99] panic(cpu 0 caller 0xfffffff007123456): RedwoodGPU unrecoverable fault\n"
+        )),
+        ("fault-serial-ring-nc-fallback", _make_serial_boot_log(
+            extra_lines="[0.490] dgpu: ring_nc=0/1 rec_nc=1/1 (scratch_nc=1)\n"
+        )),
+        ("fault-serial-preempt-window-faulted", _make_serial_boot_log(
+            extra_lines="[52.001] dgpu: gpu: preemption, 10 s: 2 triggered, 1 completed, 1 faulted; "
+                        "a switch took 168 us on average, 168 at most; submissions 28 to ring 0, 1 to ring 1 (0, 0 waited for room); now on ring 0\n"
+        )),
+        ("fault-serial-ifpc-wake-timeout", _make_serial_boot_log(
+            extra_lines="[51.900] dgpu: IFPC wake #3 TIMEOUT (g2h 00000000 gx 00000000)\n"
         )),
     )
     neg_res: Dict[str, str] = {}

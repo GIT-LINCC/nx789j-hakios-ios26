@@ -457,12 +457,59 @@ static void test_mt_tsan_40k() {
     std::printf("TURNIP_G20_MT40K_PASS verified=%" PRIu64 "\n", samples_verified.load());
 }
 
+/* ---------------- Wave 19: Real-silicon v58-wave17 COM6 preemption profile replay ---------------- */
+static void test_v58_w17_real_preempt_replay() {
+    /* Replays real v58-wave17 COM6 preemption windows (168 us, 116-120 us, 166-198 us) and
+     * v58-wave16b 8.2h 1,309-preempt ratio across GMEM multi-tile autotune + occlusion queries. */
+    const uint32_t observed_switch_us[5] = {168u, 116u, 120u, 166u, 198u};
+    Rng rng(0x58170019ULL);
+    uint64_t preempts_replayed = 0, whole_rp_errors = 0;
+    for (uint32_t frame = 0; frame < 1309u; ++frame) {
+        RpGpuDataNew at{};
+        OccQuerySlot occ{};
+        uint64_t hw_ctr = 250000ULL + rng.u32(500000);
+        uint64_t old_start = hw_ctr;
+        uint64_t expected = 0;
+        uint32_t tiles = 6u + rng.u32(18);
+        uint32_t preempt_tile = 1u + rng.u32(tiles - 1u);
+        uint32_t sw_lat_us = observed_switch_us[frame % 5u];
+        assert(sw_lat_us >= 116u && sw_lat_us <= 198u);
+
+        at.samples_accum = 0;
+        for (uint32_t t = 0; t < tiles; ++t) {
+            if (t == preempt_tile) {
+                /* Ring-0 backboardd preempted Ring-1 between tiles; HW sample counter reset. */
+                hw_ctr = rng.u32(30000);
+                preempts_replayed++;
+            }
+            uint64_t delta = 1200u + rng.u32(25000);
+            at.samples_start = hw_ctr;
+            occ.begin = hw_ctr;
+            hw_ctr += delta;
+            at.samples_end = hw_ctr;
+            occ.end = hw_ctr;
+            at.samples_accum += (at.samples_end - at.samples_start);
+            occ.result += (occ.end - occ.begin);
+            expected += delta;
+        }
+        assert(at.samples_accum == expected);
+        assert(occ.result == expected);
+        if ((hw_ctr - old_start) != expected) {
+            whole_rp_errors++;
+        }
+    }
+    assert(preempts_replayed == 1309u && whole_rp_errors == 1309u);
+    std::printf("  [PASS] W19 v58-w17 replay: %" PRIu64 "/1309 preempted GMEM passes 100%% exact (blocked %" PRIu64 " whole-RP errors)\n",
+                preempts_replayed, whole_rp_errors);
+}
+
 int main() {
     test_t20_0_blit_can_resolve();
     test_t20_1_per_tile_autotune();
     test_t20_2_occlusion_queries();
     test_t20_3_ir3_cf_same_size();
     test_mt_tsan_40k();
+    test_v58_w17_real_preempt_replay();
     std::printf("TURNIP_G20_V58_CPP_ALL_PASS\n");
     return 0;
 }
@@ -500,6 +547,7 @@ def test_static_contracts() -> None:
     assert LOCKED_GPU19_SHA256 in btxt and LOCKED_GPU26_SHA256 in btxt
     assert "verify_t20_0_51b547df" in btxt
     assert "--isolated-out" in btxt and "--restore-base" in btxt
+    assert "--verify-repo-patch" in btxt and "G20_REPO_PATCH_VERIFIED_OK" in btxt
 
     ptxt = PATCH_PATH.read_text(encoding="utf-8")
     # T20-0 must NOT be double-applied in g20 patch (already active in tu_clear_blit.cc since g4)

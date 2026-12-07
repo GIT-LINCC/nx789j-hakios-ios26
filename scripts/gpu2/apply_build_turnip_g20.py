@@ -1323,6 +1323,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Only apply patches, verify T20-0..T20-4, export patch, and exit (skip Ninja compile).",
     )
+    ap.add_argument(
+        "--verify-repo-patch",
+        type=Path,
+        default=None,
+        help="Assert byte-exact pure-LF parity between the exported G20 patch and a checked-in repository patch file.",
+    )
     return ap.parse_args()
 
 
@@ -1366,6 +1372,20 @@ def main() -> int:
 
         print("=== [3/6] Exporting reproducible pure-LF patch ===", flush=True)
         patch_path = export_patch(pre_dir, out_dir)
+        if args.verify_repo_patch is not None:
+            repo_patch = args.verify_repo_patch
+            assert repo_patch.is_file(), f"Missing --verify-repo-patch target: {repo_patch}"
+            gen_bytes = patch_path.read_bytes()
+            ref_bytes = repo_patch.read_bytes()
+            assert b"\r" not in gen_bytes and b"\r" not in ref_bytes, "CR byte detected in G20 patch!"
+            assert gen_bytes == ref_bytes, (
+                f"G20 patch drift vs {repo_patch}: gen_sha={hashlib.sha256(gen_bytes).hexdigest()} "
+                f"ref_sha={hashlib.sha256(ref_bytes).hexdigest()}"
+            )
+            print(
+                f"G20_REPO_PATCH_VERIFIED_OK sha256={hashlib.sha256(gen_bytes).hexdigest()} bytes={len(gen_bytes)}",
+                flush=True,
+            )
         if args.patch_only:
             print("TURNIP_GPU20_PATCH_ONLY_OK", flush=True)
             return 0
