@@ -253,6 +253,7 @@ rw_fpdec_ecb_free(rw_fpdec_ecb_ctx_t *ctx)
 int
 rw_fpdec_aes128_ecb_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
 {
+	if (key == NULL || in == NULL || out == NULL) return -1;
 	size_t moved = 0u;
 	CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES128, kCCOptionECBMode,
 	    key, 16u, NULL, in, 16u, out, 16u, &moved);
@@ -263,7 +264,8 @@ int
 rw_fpdec_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
     const uint8_t *in, uint8_t *out, size_t len)
 {
-	if (len == 0u || (len % 16u) != 0u) return -1;
+	if (key == NULL || iv == NULL || in == NULL || out == NULL ||
+	    len == 0u || (len % 16u) != 0u) return -1;
 	size_t moved = 0u;
 	CCCryptorStatus st = CCCrypt(kCCDecrypt, kCCAlgorithmAES128, 0u,
 	    key, 16u, iv, in, len, out, len, &moved);
@@ -275,6 +277,7 @@ rw_fpdec_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
 void
 rw_fpdec_md5(const uint8_t *in, size_t len, uint8_t out[16])
 {
+	if (out == NULL || (in == NULL && len > 0u)) return;
 	CC_MD5_CTX ctx;
 	CC_MD5_Init(&ctx);
 	size_t off = 0u;
@@ -285,11 +288,13 @@ rw_fpdec_md5(const uint8_t *in, size_t len, uint8_t out[16])
 		off += chunk;
 	}
 	CC_MD5_Final(out, &ctx);
+	rw_fpdec_secure_zero(&ctx, sizeof(ctx));
 }
 
 void
 rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20])
 {
+	if (out == NULL || (in == NULL && len > 0u)) return;
 	CC_SHA1_CTX ctx;
 	CC_SHA1_Init(&ctx);
 	size_t off = 0u;
@@ -300,6 +305,7 @@ rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20])
 		off += chunk;
 	}
 	CC_SHA1_Final(out, &ctx);
+	rw_fpdec_secure_zero(&ctx, sizeof(ctx));
 }
 #pragma clang diagnostic pop
 
@@ -477,6 +483,7 @@ rw_fpdec_ecb_free(rw_fpdec_ecb_ctx_t *ctx)
 int
 rw_fpdec_aes128_ecb_encrypt(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
 {
+	if (key == NULL || in == NULL || out == NULL) return -1;
 	uint8_t rk[176];
 	aes128_expand_key(key, rk);
 	aes128_encrypt_block_rk(rk, in, out);
@@ -488,7 +495,8 @@ int
 rw_fpdec_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
     const uint8_t *in, uint8_t *out, size_t len)
 {
-	if (len == 0u || (len % 16u) != 0u) return -1;
+	if (key == NULL || iv == NULL || in == NULL || out == NULL ||
+	    len == 0u || (len % 16u) != 0u) return -1;
 	uint8_t rk[176];
 	uint8_t chain[16];
 	uint8_t next_chain[16];
@@ -565,6 +573,7 @@ md5_transform(uint32_t st[4], const uint8_t blk[64])
 void
 rw_fpdec_md5(const uint8_t *in, size_t len, uint8_t out[16])
 {
+	if (out == NULL || (in == NULL && len > 0u)) return;
 	uint32_t st[4] = { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u };
 	size_t off = 0u;
 	while (off + 64u <= len) {
@@ -585,6 +594,8 @@ rw_fpdec_md5(const uint8_t *in, size_t len, uint8_t out[16])
 	wr_le32(blk + 60u, (uint32_t)(bits >> 32));
 	md5_transform(st, blk);
 	for (unsigned i = 0u; i < 4u; i++) wr_le32(out + i * 4u, st[i]);
+	rw_fpdec_secure_zero(blk, sizeof(blk));
+	rw_fpdec_secure_zero(st, sizeof(st));
 }
 
 static void
@@ -609,6 +620,7 @@ sha1_transform(uint32_t st[5], const uint8_t blk[64])
 void
 rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20])
 {
+	if (out == NULL || (in == NULL && len > 0u)) return;
 	uint32_t st[5] = { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u };
 	size_t off = 0u;
 	while (off + 64u <= len) {
@@ -632,6 +644,8 @@ rw_fpdec_sha1(const uint8_t *in, size_t len, uint8_t out[20])
 		out[i * 4u + 2u] = (uint8_t)(st[i] >> 8);
 		out[i * 4u + 3u] = (uint8_t)(st[i] & 0xffu);
 	}
+	rw_fpdec_secure_zero(blk, sizeof(blk));
+	rw_fpdec_secure_zero(st, sizeof(st));
 }
 
 #endif /* RW_FPDEC_USE_COMMONCRYPTO */
@@ -946,7 +960,9 @@ rw_fpdec_derive_work16(const rw_fpdec_cred_t *cred,
 {
 	if (cred == NULL || sinf == NULL || work16_out == NULL ||
 	    cred->kind == RW_FPDEC_CRED_NONE || sinf->priv_len < 48u ||
-	    sinf->priv_len > sizeof(sinf->priv)) {
+	    sinf->priv_len > sizeof(sinf->priv) ||
+	    sinf->name_trim_len > sizeof(sinf->name) ||
+	    sinf->righ_len > sizeof(sinf->righ)) {
 		return RW_FPDEC_ERR_INVALID_ARG;
 	}
 	size_t trailer = sinf->priv_len % 16u;
@@ -1081,7 +1097,8 @@ rw_fpdec_parse_supf(const uint8_t *buf, size_t len, rw_fpdec_supf_t *out)
 		if (end - payload < 4u) return RW_FPDEC_ERR_BOUNDS;
 		uint32_t pages = rd_be32(buf + payload);
 		size_t keys_off = payload + 4u;
-		if ((uint64_t)pages * 32ULL != (uint64_t)(end - keys_off)) {
+		if (pages > (RW_FPDEC_MAX_SUPF_BYTES / 32u) ||
+		    (uint64_t)pages * 32ULL != (uint64_t)(end - keys_off)) {
 			return RW_FPDEC_ERR_BOUNDS;
 		}
 		a->page_count = pages;
@@ -1112,14 +1129,17 @@ rw_fpdec_validate_supf_pair(const uint8_t *v3_buf, const rw_fpdec_supf_t *v3,
 	if (v3_buf == NULL || v3 == NULL || v5_buf == NULL || v5 == NULL || merged_v5_out == NULL) {
 		return RW_FPDEC_ERR_INVALID_ARG;
 	}
-	if (v3->variant != 3u || v5->variant != 5u || v3->arch_count != v5->arch_count) {
+	if (v3->variant != 3u || v5->variant != 5u ||
+	    v3->arch_count == 0u || v3->arch_count > RW_FPDEC_MAX_SUPF_ARCHS ||
+	    v3->arch_count != v5->arch_count) {
 		return RW_FPDEC_ERR_SUPF_MISMATCH;
 	}
 	*merged_v5_out = *v5;
 	for (size_t i = 0u; i < merged_v5_out->arch_count; i++) {
 		rw_fpdec_supf_arch_t *a5 = &merged_v5_out->archs[i];
 		const rw_fpdec_supf_arch_t *a3 = rw_fpdec_supf_find_arch(v3, a5->cpu_type, a5->cpu_subtype);
-		if (a3 == NULL || a3->page_count != a5->page_count) {
+		if (a3 == NULL || a3->page_count != a5->page_count ||
+		    a5->page_count > (RW_FPDEC_MAX_SUPF_BYTES / 32u)) {
 			return RW_FPDEC_ERR_SUPF_MISMATCH;
 		}
 		size_t rec_bytes = (size_t)a5->page_count * 32u;
@@ -1142,6 +1162,7 @@ rw_fpdec_validate_supf_pair(const uint8_t *v3_buf, const rw_fpdec_supf_t *v3,
 void
 rw_fpdec_page_fold(const uint8_t in[16], uint8_t out[16])
 {
+	if (in == NULL || out == NULL) return;
 	static const uint8_t k_perm[4][8] = {
 		{ 0, 1, 2, 3, 4, 5, 6, 7 },
 		{ 2, 1, 0, 3, 4, 7, 6, 5 },
@@ -1189,6 +1210,8 @@ rw_fpdec_page_fold(const uint8_t in[16], uint8_t out[16])
 		wr_be16(out + p * 4u, (uint16_t)(init[p * 2u] ^ (uint16_t)(x & 0xffffu)));
 		wr_be16(out + p * 4u + 2u, (uint16_t)(init[p * 2u + 1u] ^ (uint16_t)(x >> 16)));
 	}
+	rw_fpdec_secure_zero(init, sizeof(init));
+	rw_fpdec_secure_zero(st, sizeof(st));
 }
 
 static int
@@ -1208,6 +1231,7 @@ derive_page_key_with_ctx(const uint8_t wrapped16[16], uint64_t page_byte_offset,
 
 	for (unsigned i = 0u; i < 3u; i++) {
 		if (rw_fpdec_ecb_encrypt_ctx(ecb_ctx, src[i], enc[i]) != 0) {
+			rw_fpdec_secure_zero(src, sizeof(src));
 			rw_fpdec_secure_zero(enc, sizeof(enc));
 			return -1;
 		}
@@ -1220,6 +1244,7 @@ derive_page_key_with_ctx(const uint8_t wrapped16[16], uint64_t page_byte_offset,
 	for (unsigned i = 0u; i < 16u; i++) s[i] ^= enc[2][i];
 	rw_fpdec_page_fold(s, page_key_out);
 
+	rw_fpdec_secure_zero(src, sizeof(src));
 	rw_fpdec_secure_zero(enc, sizeof(enc));
 	rw_fpdec_secure_zero(s, sizeof(s));
 	return 0;
@@ -1244,6 +1269,10 @@ rw_fpdec_derive_page_key(const uint8_t wrapped16[16], uint64_t page_byte_offset,
 static int
 pread_exact(int fd, void *buf, size_t len, uint64_t off)
 {
+	if (len == 0u) return 0;
+	if (buf == NULL || off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off) {
+		return -1;
+	}
 	uint8_t *p = (uint8_t *)buf;
 	size_t got = 0u;
 	while (got < len) {
@@ -1258,6 +1287,10 @@ pread_exact(int fd, void *buf, size_t len, uint64_t off)
 static int
 pwrite_exact(int fd, const void *buf, size_t len, uint64_t off)
 {
+	if (len == 0u) return 0;
+	if (buf == NULL || off > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - off) {
+		return -1;
+	}
 	const uint8_t *p = (const uint8_t *)buf;
 	size_t put = 0u;
 	while (put < len) {
@@ -1331,6 +1364,7 @@ parse_arm64_slice_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
 
 	size_t pos = 0u;
 	size_t enc_cmds = 0u;
+	size_t sig_cmds = 0u;
 	for (uint32_t i = 0u; i < ncmds; i++) {
 		if (sizeofcmds - pos < 8u) {
 			free(cmds);
@@ -1341,6 +1375,10 @@ parse_arm64_slice_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
 		if (csz < 8u || csz > (uint32_t)(sizeofcmds - pos)) {
 			free(cmds);
 			return RW_FPDEC_ERR_BOUNDS;
+		}
+		if ((csz & 3u) != 0u) {
+			free(cmds);
+			return RW_FPDEC_ERR_FORMAT;
 		}
 		if (cmd == 0x2cu) { /* LC_ENCRYPTION_INFO_64 */
 			if (csz < 24u) {
@@ -1356,7 +1394,16 @@ parse_arm64_slice_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
 			out->cryptsize = rd_le32(cmds + pos + 12u);
 			out->cryptid = rd_le32(cmds + pos + 16u);
 			out->cryptid_file_offset = slice_off + 32ULL + (uint64_t)pos + 16ULL;
-		} else if (cmd == 0x1du && csz >= 16u) { /* LC_CODE_SIGNATURE */
+		} else if (cmd == 0x1du) { /* LC_CODE_SIGNATURE */
+			if (csz < 16u) {
+				free(cmds);
+				return RW_FPDEC_ERR_FORMAT;
+			}
+			sig_cmds++;
+			if (sig_cmds > 1u) {
+				free(cmds);
+				return RW_FPDEC_ERR_FORMAT;
+			}
 			out->sig_offset = rd_le32(cmds + pos + 8u);
 			out->sig_size = rd_le32(cmds + pos + 12u);
 		}
@@ -1367,9 +1414,18 @@ parse_arm64_slice_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
 	if (pos != sizeofcmds) {
 		return RW_FPDEC_ERR_FORMAT;
 	}
+	if (out->sig_size > 0u) {
+		if ((uint64_t)out->sig_offset > slice_size ||
+		    (uint64_t)out->sig_size > slice_size - (uint64_t)out->sig_offset) {
+			return RW_FPDEC_ERR_BOUNDS;
+		}
+	}
 	if (out->cryptid != 0u) {
 		if (out->cryptid != 1u || out->cryptsize == 0u || (out->cryptsize % RW_FPDEC_PAGE_SIZE) != 0u) {
 			return RW_FPDEC_ERR_FORMAT;
+		}
+		if ((uint64_t)out->cryptoff < 32ULL + (uint64_t)sizeofcmds) {
+			return RW_FPDEC_ERR_BOUNDS;
 		}
 		if ((uint64_t)out->cryptoff > slice_size ||
 		    (uint64_t)out->cryptsize > slice_size - (uint64_t)out->cryptoff) {
@@ -1380,6 +1436,15 @@ parse_arm64_slice_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
 		}
 		if (out->cryptid_file_offset + 4ULL > slice_off + (uint64_t)out->cryptoff) {
 			return RW_FPDEC_ERR_BOUNDS;
+		}
+		if (out->sig_size > 0u) {
+			uint64_t c0 = (uint64_t)out->cryptoff;
+			uint64_t c1 = c0 + (uint64_t)out->cryptsize;
+			uint64_t s0 = (uint64_t)out->sig_offset;
+			uint64_t s1 = s0 + (uint64_t)out->sig_size;
+			if (c0 < s1 && s0 < c1) {
+				return RW_FPDEC_ERR_BOUNDS;
+			}
 		}
 	}
 	return RW_FPDEC_OK;
@@ -1414,25 +1479,51 @@ parse_macho_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size, rw_fpdec_
 	out->is_fat = true;
 	uint32_t count = rd_be32(top + 4u);
 	size_t ent_sz = is_fat32 ? 20u : 32u;
-	if (count == 0u || count > RW_FPDEC_MAX_SLICES ||
-	    8ULL + (uint64_t)count * (uint64_t)ent_sz > file_size) {
+	uint64_t fat_hdr_end = 8ULL + (uint64_t)count * (uint64_t)ent_sz;
+	if (count == 0u || count > RW_FPDEC_MAX_SLICES || fat_hdr_end > file_size) {
 		return RW_FPDEC_ERR_FORMAT;
 	}
 	uint8_t tbl[RW_FPDEC_MAX_SLICES * 32u];
 	if (rfn(opaque, tbl, (size_t)count * ent_sz, 8ULL) != 0) return RW_FPDEC_ERR_IO;
 
+	/* Pass 1: validate every FAT entry's bounds & mutual non-overlap before parsing slices */
+	uint32_t all_cpu[RW_FPDEC_MAX_SLICES];
+	uint32_t all_sub[RW_FPDEC_MAX_SLICES];
+	uint64_t all_off[RW_FPDEC_MAX_SLICES];
+	uint64_t all_sz[RW_FPDEC_MAX_SLICES];
 	for (uint32_t i = 0u; i < count; i++) {
 		const uint8_t *e = tbl + (size_t)i * ent_sz;
 		uint32_t cpu = rd_be32(e + 0u);
 		uint32_t sub = rd_be32(e + 4u);
 		uint64_t off = is_fat32 ? (uint64_t)rd_be32(e + 8u) : rd_be64(e + 8u);
 		uint64_t sz  = is_fat32 ? (uint64_t)rd_be32(e + 12u) : rd_be64(e + 16u);
-		if (cpu != RW_FPDEC_CPU_TYPE_ARM64) continue;
+		if (off < fat_hdr_end || off > file_size || sz == 0ULL || sz > file_size - off) {
+			return RW_FPDEC_ERR_BOUNDS;
+		}
+		for (uint32_t prev = 0u; prev < i; prev++) {
+			if (off < all_off[prev] + all_sz[prev] && all_off[prev] < off + sz) {
+				return RW_FPDEC_ERR_BOUNDS;
+			}
+		}
+		all_cpu[i] = cpu;
+		all_sub[i] = sub;
+		all_off[i] = off;
+		all_sz[i] = sz;
+	}
+	/* Pass 2: parse each ARM64 slice and reject duplicate (cpu_type, cpu_subtype) */
+	for (uint32_t i = 0u; i < count; i++) {
+		if (all_cpu[i] != RW_FPDEC_CPU_TYPE_ARM64) continue;
 		if (out->slice_count >= RW_FPDEC_MAX_SLICES) return RW_FPDEC_ERR_FORMAT;
 		rw_fpdec_slice_t sl;
 		rw_fpdec_err_t err = parse_arm64_slice_common(rfn, opaque, file_size,
-		    off, sz, sub, true, &sl);
+		    all_off[i], all_sz[i], all_sub[i], true, &sl);
 		if (err != RW_FPDEC_OK) return err;
+		for (size_t prev = 0u; prev < out->slice_count; prev++) {
+			if (out->slices[prev].cpu_type == sl.cpu_type &&
+			    out->slices[prev].cpu_subtype == sl.cpu_subtype) {
+				return RW_FPDEC_ERR_FORMAT;
+			}
+		}
 		out->slices[out->slice_count++] = sl;
 		if (sl.cryptid == 1u) out->encrypted_count++;
 	}
@@ -1468,13 +1559,16 @@ static rw_fpdec_err_t
 validate_sig_binding_common(rw_read_fn_t rfn, void *opaque, uint64_t file_size,
     const rw_fpdec_slice_t *sl, const rw_fpdec_supf_arch_t *arch)
 {
-	if (!arch->has_sig_sha1 || bytes_all_zero(arch->sig_sha1, 20u) || sl->sig_size == 0u) {
+	if (!arch->has_sig_sha1 || bytes_all_zero(arch->sig_sha1, 20u)) {
 		return RW_FPDEC_OK;
 	}
-	if ((uint64_t)sl->sig_offset > sl->slice_size ||
+	if (sl->sig_size == 0u ||
+	    sl->slice_offset > file_size ||
+	    (uint64_t)sl->sig_offset > sl->slice_size ||
 	    (uint64_t)sl->sig_size > sl->slice_size - (uint64_t)sl->sig_offset ||
-	    sl->sig_size > 32u * 1024u * 1024u ||
-	    sl->slice_offset + (uint64_t)sl->sig_offset + (uint64_t)sl->sig_size > file_size) {
+	    sl->sig_size > RW_FPDEC_MAX_SIG_BYTES ||
+	    (uint64_t)sl->sig_offset > file_size - sl->slice_offset ||
+	    (uint64_t)sl->sig_size > file_size - sl->slice_offset - (uint64_t)sl->sig_offset) {
 		return RW_FPDEC_ERR_SIG_BINDING;
 	}
 	uint8_t *sig = (uint8_t *)malloc(sl->sig_size);
@@ -1555,6 +1649,12 @@ rw_fpdec_decrypt_buffer(uint8_t *macho_buf, size_t macho_len,
 		const rw_fpdec_slice_t *sl = &macho.slices[i];
 		if (sl->cryptid != 1u) continue;
 		const rw_fpdec_supf_arch_t *arch = rw_fpdec_supf_find_arch(&supf, sl->cpu_type, sl->cpu_subtype);
+		if (arch == NULL) {
+			rw_fpdec_secure_zero(page_key, sizeof(page_key));
+			rw_fpdec_secure_zero(plain_page, sizeof(plain_page));
+			rw_fpdec_ecb_free(&ecb);
+			return RW_FPDEC_ERR_SUPF_MISMATCH;
+		}
 		for (uint32_t p = 0u; p < arch->page_count; p++) {
 			const uint8_t *rec = supf_buf + arch->records_offset + (size_t)p * 32u;
 			uint64_t page_off = sl->slice_offset + (uint64_t)sl->cryptoff +
@@ -1583,12 +1683,41 @@ rw_fpdec_decrypt_buffer(uint8_t *macho_buf, size_t macho_len,
  * File I/O, Zero-Shell ldid Resign, and Streaming Atomic Decryption
  * ============================================================================ */
 
+static volatile uint64_t g_fpdec_tmp_seq = 0ULL;
+
+static int
+open_unique_temp_file(const char *prefix_path, const char *tag, char out_path[PATH_MAX], mode_t mode)
+{
+	if (prefix_path == NULL || tag == NULL || out_path == NULL) return -1;
+	long pid = (long)getpid();
+	for (unsigned attempt = 0u; attempt < 8u; attempt++) {
+		uint64_t seq = __atomic_fetch_add(&g_fpdec_tmp_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+		int tn = snprintf(out_path, PATH_MAX, "%s.%s.%ld.%llu.tmp",
+		    prefix_path, tag, pid, (unsigned long long)seq);
+		if (tn <= 0 || (size_t)tn >= PATH_MAX) {
+			errno = ENAMETOOLONG;
+			return -1;
+		}
+		int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+		if (fd >= 0) {
+			return fd;
+		}
+		if (errno != EEXIST) {
+			return -1;
+		}
+	}
+	return -1;
+}
+
 static rw_fpdec_err_t
 read_file_strict(const char *path, size_t max_bytes, uint8_t **out_buf, size_t *out_len)
 {
+	if (out_buf == NULL || out_len == NULL || path == NULL || path[0] == '\0') {
+		return RW_FPDEC_ERR_INVALID_ARG;
+	}
 	*out_buf = NULL;
 	*out_len = 0u;
-	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) return RW_FPDEC_ERR_IO;
 	struct stat st;
 	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
@@ -1610,6 +1739,13 @@ read_file_strict(const char *path, size_t max_bytes, uint8_t **out_buf, size_t *
 		free(buf);
 		close(fd);
 		return RW_FPDEC_ERR_IO;
+	}
+	uint8_t extra = 0u;
+	ssize_t tr = pread(fd, &extra, 1u, (off_t)sz);
+	if (tr > 0 && sz >= max_bytes) {
+		free(buf);
+		close(fd);
+		return RW_FPDEC_ERR_BOUNDS;
 	}
 	close(fd);
 	*out_buf = buf;
@@ -1650,11 +1786,11 @@ spawn_and_wait(const char *exe, char *const argv[], int stdout_fd)
 	if (devnull >= 0) {
 		(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
 		(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
-		if (stdout_fd >= 0) {
-			(void)posix_spawn_file_actions_adddup2(&fa, stdout_fd, STDOUT_FILENO);
-		} else {
-			(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDOUT_FILENO);
-		}
+	}
+	if (stdout_fd >= 0) {
+		(void)posix_spawn_file_actions_adddup2(&fa, stdout_fd, STDOUT_FILENO);
+	} else if (devnull >= 0) {
+		(void)posix_spawn_file_actions_adddup2(&fa, devnull, STDOUT_FILENO);
 	}
 	pid_t pid = -1;
 	int sp = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
@@ -1728,6 +1864,7 @@ resign_preserving_entitlements(const char *ldid_path, const char *orig_path, con
 static bool
 slice_offset_is_encrypted(const rw_fpdec_macho_t *macho, uint64_t off, uint64_t len)
 {
+	if (len == 0ULL || off > UINT64_MAX - len) return false;
 	uint64_t end = off + len;
 	for (size_t i = 0u; i < macho->slice_count; i++) {
 		const rw_fpdec_slice_t *sl = &macho->slices[i];
@@ -1754,7 +1891,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 		return RW_FPDEC_ERR_INVALID_ARG;
 	}
 
-	int in_fd = open(macho_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	int in_fd = open(macho_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (in_fd < 0) return RW_FPDEC_ERR_IO;
 	struct stat st;
 	if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) {
@@ -1762,6 +1899,7 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 		return RW_FPDEC_ERR_IO;
 	}
 	uint64_t file_size = (uint64_t)st.st_size;
+	mode_t target_mode = st.st_mode & (mode_t)0777u;
 
 	rw_fpdec_macho_t macho;
 	rw_fpdec_err_t err = rw_fpdec_parse_macho_fd(in_fd, file_size, &macho);
@@ -1842,20 +1980,12 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 	}
 
 	char tmp_path[PATH_MAX];
-	int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.fpdec.%ld.tmp", macho_path, (long)getpid());
-	if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
-		rw_fpdec_secure_zero(work16, sizeof(work16));
-		close(in_fd);
-		return RW_FPDEC_ERR_BOUNDS;
-	}
-	(void)unlink(tmp_path);
-
-	int out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-	    st.st_mode & 0777u);
+	int out_fd = open_unique_temp_file(macho_path, "fpdec", tmp_path, 0600);
 	if (out_fd < 0) {
+		rw_fpdec_err_t oerr = (errno == ENAMETOOLONG) ? RW_FPDEC_ERR_BOUNDS : RW_FPDEC_ERR_IO;
 		rw_fpdec_secure_zero(work16, sizeof(work16));
 		close(in_fd);
-		return RW_FPDEC_ERR_IO;
+		return oerr;
 	}
 
 	/* Step 1: Stream copy full file in 64 KB chunks (skipping encrypted regions handled in Step 2 or copying all) */
@@ -1907,6 +2037,13 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 		const rw_fpdec_slice_t *sl = &macho.slices[i];
 		if (sl->cryptid != 1u) continue;
 		const rw_fpdec_supf_arch_t *arch = rw_fpdec_supf_find_arch(&supf, sl->cpu_type, sl->cpu_subtype);
+		if (arch == NULL) {
+			rw_fpdec_secure_zero(page_key, sizeof(page_key));
+			rw_fpdec_secure_zero(plain_page, sizeof(plain_page));
+			rw_fpdec_ecb_free(&ecb);
+			err = RW_FPDEC_ERR_SUPF_MISMATCH;
+			goto fail_cleanup;
+		}
 		for (uint32_t p = 0u; p < arch->page_count; p++) {
 			const uint8_t *rec = supf_buf + arch->records_offset + (size_t)p * 32u;
 			uint64_t page_off = sl->slice_offset + (uint64_t)sl->cryptoff +
@@ -1947,31 +2084,58 @@ rw_fpdec_decrypt_file_atomic(const char *macho_path,
 	rw_fpdec_secure_zero(plain_page, sizeof(plain_page));
 	rw_fpdec_ecb_free(&ecb);
 
-	(void)fchmod(out_fd, st.st_mode & 07777u);
-	if (fchown(out_fd, st.st_uid, st.st_gid) != 0) {
-		/* Best-effort ownership preservation when running non-root */
-	}
 	if (fsync(out_fd) != 0) {
 		err = RW_FPDEC_ERR_IO;
 		goto fail_cleanup;
 	}
-	close(out_fd);
-	out_fd = -1;
-	close(in_fd);
-	in_fd = -1;
 
-	/* Step 3: Preserve entitlements & ad-hoc resign via ldid BEFORE atomic rename */
+	/* Step 3: Preserve entitlements & ad-hoc resign via ldid BEFORE applying final mode & atomic rename.
+	 * Keeping tmp_path mode 0600 until resign completes lets ldid update read-only (0444/0555) binaries safely. */
 	if (ldid_path != NULL && ldid_path[0] != '\0') {
+		close(out_fd);
+		out_fd = -1;
+		close(in_fd);
+		in_fd = -1;
+
 		err = resign_preserving_entitlements(ldid_path, macho_path, tmp_path);
 		if (err != RW_FPDEC_OK) {
 			(void)unlink(tmp_path);
 			return err;
 		}
-		/* Re-apply original mode/uid/gid after ldid in case ldid altered permissions */
-		(void)chmod(tmp_path, st.st_mode & 07777u);
-		if (chown(tmp_path, st.st_uid, st.st_gid) != 0) {
+		int rfd = open(tmp_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (rfd < 0) {
+			(void)unlink(tmp_path);
+			return RW_FPDEC_ERR_IO;
+		}
+		struct stat rst;
+		if (fstat(rfd, &rst) != 0 || !S_ISREG(rst.st_mode)) {
+			close(rfd);
+			(void)unlink(tmp_path);
+			return RW_FPDEC_ERR_UNSAFE_PATH;
+		}
+		if (fchown(rfd, st.st_uid, st.st_gid) != 0) {
 			/* Best-effort ownership preservation when running non-root */
 		}
+		(void)fchmod(rfd, target_mode);
+		if (fsync(rfd) != 0) {
+			close(rfd);
+			(void)unlink(tmp_path);
+			return RW_FPDEC_ERR_IO;
+		}
+		close(rfd);
+	} else {
+		if (fchown(out_fd, st.st_uid, st.st_gid) != 0) {
+			/* Best-effort ownership preservation when running non-root */
+		}
+		(void)fchmod(out_fd, target_mode);
+		if (fsync(out_fd) != 0) {
+			err = RW_FPDEC_ERR_IO;
+			goto fail_cleanup;
+		}
+		close(out_fd);
+		out_fd = -1;
+		close(in_fd);
+		in_fd = -1;
 	}
 
 	/* Step 4: Atomic rename -> brand new inode invalidates XNU cs_blobs cache */
@@ -2002,6 +2166,20 @@ ends_with(const char *s, const char *suf)
 	size_t sl = strlen(s);
 	size_t fl = strlen(suf);
 	return sl >= fl && strcmp(s + (sl - fl), suf) == 0;
+}
+
+static bool
+ends_with_ci(const char *s, const char *suf)
+{
+	size_t sl = strlen(s);
+	size_t fl = strlen(suf);
+	if (sl < fl) return false;
+	for (size_t i = 0u; i < fl; i++) {
+		int a = tolower((unsigned char)s[sl - fl + i]);
+		int b = tolower((unsigned char)suf[i]);
+		if (a != b) return false;
+	}
+	return true;
 }
 
 static bool
@@ -2100,10 +2278,10 @@ load_cred_dir(const char *dir_path, rw_fpdec_cred_t *creds, size_t max_creds)
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL && loaded < max_creds) {
 		if (de->d_name[0] == '.') continue;
-		if (ends_with(de->d_name, ".tmp")) continue;
-		if (!(ends_with(de->d_name, ".cred") || ends_with(de->d_name, ".bin") ||
-		      ends_with(de->d_name, ".hex") || ends_with(de->d_name, ".fpsenr2") ||
-		      ends_with(de->d_name, ".fpsenr1") || ends_with(de->d_name, ".model"))) {
+		if (ends_with_ci(de->d_name, ".tmp")) continue;
+		if (!(ends_with_ci(de->d_name, ".cred") || ends_with_ci(de->d_name, ".bin") ||
+		      ends_with_ci(de->d_name, ".hex") || ends_with_ci(de->d_name, ".fpsenr2") ||
+		      ends_with_ci(de->d_name, ".fpsenr1") || ends_with_ci(de->d_name, ".model"))) {
 			continue;
 		}
 		char full[PATH_MAX];
@@ -2327,8 +2505,10 @@ parse_manifest_plist_targets(const char *root_real, target_list_t *tl)
 	for (size_t ki = 0u; ki < 2u; ki++) {
 		const char *kp = strstr(xml, k_keys[ki]);
 		if (kp == NULL) continue;
-		const char *ap = strstr(kp, "<array>");
-		if (ap == NULL) continue;
+		const char *after_k = kp + strlen(k_keys[ki]);
+		const char *next_k = strstr(after_k, "<key>");
+		const char *ap = strstr(after_k, "<array>");
+		if (ap == NULL || (next_k != NULL && next_k < ap)) continue;
 		const char *ae = strstr(ap, "</array>");
 		if (ae == NULL) continue;
 		const char *p = ap + 7;
@@ -2358,7 +2538,11 @@ parse_manifest_plist_targets(const char *root_real, target_list_t *tl)
 				}
 			} else if (strncmp(rel, "SC_Info/", 8u) == 0) {
 				fname = rel + 8;
-				strcpy(parent_dir, root_real);
+				int dn = snprintf(parent_dir, sizeof(parent_dir), "%s", root_real);
+				if (dn <= 0 || (size_t)dn >= sizeof(parent_dir)) {
+					free(xml);
+					return RW_FPDEC_ERR_BOUNDS;
+				}
 			}
 			if (fname != NULL && ends_with(fname, ".sinf") && strchr(fname, '/') == NULL) {
 				char stem[256];
@@ -2476,7 +2660,7 @@ process_bundle(const char *bundle_path, const rw_fpdec_cred_t *creds, size_t cre
 		const bundle_target_t *t = &tl.items[i];
 		stats->binaries_inspected++;
 
-		int fd = open(t->bin_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		int fd = open(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0) {
 			stats->errors++;
 			worst_err = RW_FPDEC_ERR_IO;
@@ -2654,16 +2838,15 @@ cmd_import(const char *src_path, const char *dest_dir, const char *selector_opt,
 		snprintf(dst_name, sizeof(dst_name), "default.%s", ext);
 	}
 
-	char dst_path[PATH_MAX], tmp_path[PATH_MAX];
+	char dst_path[PATH_MAX], tmp_prefix[PATH_MAX], tmp_path[PATH_MAX];
 	int dn = snprintf(dst_path, sizeof(dst_path), "%s/%s", dest_dir, dst_name);
-	int tn = snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.%ld.tmp", dest_dir, dst_name, (long)getpid());
-	if (dn <= 0 || (size_t)dn >= sizeof(dst_path) || tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+	int pn = snprintf(tmp_prefix, sizeof(tmp_prefix), "%s/.%s", dest_dir, dst_name);
+	if (dn <= 0 || (size_t)dn >= sizeof(dst_path) || pn <= 0 || (size_t)pn >= sizeof(tmp_prefix)) {
 		rw_fpdec_secure_zero(raw, raw_len);
 		rw_fpdec_secure_zero(&cred, sizeof(cred));
 		free(raw);
 		return 1;
 	}
-	(void)unlink(tmp_path);
 
 	/* For raw16/hex32 normalize to exact 16 raw credential bytes on disk (0600); keep full model for FPSENR1/2 */
 	uint8_t norm16[16];
@@ -2675,7 +2858,7 @@ cmd_import(const char *src_path, const char *dest_dir, const char *selector_opt,
 		write_len = 16u;
 	}
 
-	int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	int fd = open_unique_temp_file(tmp_prefix, "imp", tmp_path, 0600);
 	bool wr_ok = false;
 	if (fd >= 0) {
 		wr_ok = (pwrite_exact(fd, write_ptr, write_len, 0ULL) == 0 &&
@@ -2718,10 +2901,16 @@ cmd_inspect(const char *target_path, const rw_fpdec_cred_t *creds, size_t cred_c
 		return 1;
 	}
 	if (S_ISREG(st.st_mode)) {
-		int fd = open(target_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		int fd = open(target_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0) return 1;
+		struct stat fst;
+		if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) {
+			close(fd);
+			if (as_json) printf("{\"status\":\"error\",\"error\":\"unsafe_or_missing_path\"}\n");
+			return 1;
+		}
 		rw_fpdec_macho_t macho;
-		rw_fpdec_err_t merr = rw_fpdec_parse_macho_fd(fd, (uint64_t)st.st_size, &macho);
+		rw_fpdec_err_t merr = rw_fpdec_parse_macho_fd(fd, (uint64_t)fst.st_size, &macho);
 		close(fd);
 		if (merr != RW_FPDEC_OK) {
 			if (as_json) printf("{\"status\":\"error\",\"error\":\"%s\"}\n", rw_fpdec_err_str(merr));
@@ -2760,10 +2949,10 @@ cmd_inspect(const char *target_path, const rw_fpdec_cred_t *creds, size_t cred_c
 	bool first = true;
 	for (size_t i = 0u; i < tl.count; i++) {
 		const bundle_target_t *t = &tl.items[i];
-		int fd = open(t->bin_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		int fd = open(t->bin_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 		if (fd < 0) continue;
 		struct stat fst;
-		if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); continue; }
+		if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) { close(fd); continue; }
 		rw_fpdec_macho_t macho;
 		rw_fpdec_err_t merr = rw_fpdec_parse_macho_fd(fd, (uint64_t)fst.st_size, &macho);
 		close(fd);

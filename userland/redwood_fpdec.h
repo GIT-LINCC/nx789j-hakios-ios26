@@ -30,6 +30,7 @@ extern "C" {
 #define RW_FPDEC_MAX_SIZEOFCMDS       (1024u * 1024u)
 #define RW_FPDEC_MAX_SINF_BYTES       (1024u * 1024u)
 #define RW_FPDEC_MAX_SUPF_BYTES       (64u * 1024u * 1024u)
+#define RW_FPDEC_MAX_SIG_BYTES        (32u * 1024u * 1024u)
 #define RW_FPDEC_MAX_CRED_BYTES       8192u
 #define RW_FPDEC_MAX_CREDS_LOADED     32u
 

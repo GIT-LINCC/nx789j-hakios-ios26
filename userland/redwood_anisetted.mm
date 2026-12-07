@@ -287,6 +287,108 @@ rw_prov_next_sid(uint32_t *counter)
 	*counter = (v >= 0x7fffffffu) ? 1u : (v + 1u);
 	return v;
 }
+
+static inline __attribute__((unused)) bool
+rw_ani_parse_http_status_line(const char *buf, size_t len, long *code_out)
+{
+	if (code_out != NULL) *code_out = 0L;
+	if (buf == NULL || len < 12u) return false;
+	if (memcmp(buf, "HTTP/1.", 7u) != 0 || (buf[7] != '0' && buf[7] != '1') || buf[8] != ' ') {
+		return false;
+	}
+	size_t i = 8u;
+	while (i < len && buf[i] == ' ') i++;
+	if (i + 3u > len) return false;
+	long code = 0L;
+	for (size_t k = 0u; k < 3u; k++) {
+		char c = buf[i + k];
+		if (c < '0' || c > '9') return false;
+		code = code * 10L + (long)(c - '0');
+	}
+	if (i + 3u < len && buf[i + 3u] != ' ' && buf[i + 3u] != '\r' && buf[i + 3u] != '\n') {
+		return false;
+	}
+	if (code < 100L || code > 599L) return false;
+	if (code_out != NULL) *code_out = code;
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+rw_ani_decode_chunked_bounds(const uint8_t *src, size_t src_len,
+    uint8_t *dst, size_t dst_cap, size_t *out_len)
+{
+	if (out_len != NULL) *out_len = 0u;
+	if (src == NULL || (dst == NULL && dst_cap > 0u)) return false;
+	size_t pos = 0u;
+	size_t out_pos = 0u;
+	while (pos < src_len) {
+		size_t crlf = pos;
+		while (crlf + 1u < src_len && !(src[crlf] == '\r' && src[crlf + 1u] == '\n')) {
+			crlf++;
+		}
+		if (crlf + 1u >= src_len) return false;
+		size_t hex_end = pos;
+		while (hex_end < crlf && src[hex_end] != ';' && src[hex_end] != ' ' && src[hex_end] != '\t') {
+			hex_end++;
+		}
+		if (hex_end == pos || (hex_end - pos) > 8u) return false;
+		uint64_t csz = 0ULL;
+		for (size_t i = pos; i < hex_end; i++) {
+			uint8_t c = src[i];
+			uint64_t nib = 0ULL;
+			if (c >= '0' && c <= '9') nib = (uint64_t)(c - '0');
+			else if (c >= 'a' && c <= 'f') nib = (uint64_t)(c - 'a' + 10);
+			else if (c >= 'A' && c <= 'F') nib = (uint64_t)(c - 'A' + 10);
+			else return false;
+			if (csz > (UINT64_MAX >> 4)) return false;
+			csz = (csz << 4) | nib;
+		}
+		pos = crlf + 2u;
+		if (csz == 0ULL) {
+			if (out_len != NULL) *out_len = out_pos;
+			return true;
+		}
+		if (csz > (uint64_t)(src_len - pos) || csz > (uint64_t)(dst_cap - out_pos)) {
+			return false;
+		}
+		if (dst != NULL) {
+			memcpy(dst + out_pos, src + pos, (size_t)csz);
+		}
+		out_pos += (size_t)csz;
+		pos += (size_t)csz;
+		if (pos + 2u > src_len || src[pos] != '\r' || src[pos + 1u] != '\n') {
+			return false;
+		}
+		pos += 2u;
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+rw_ani_skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t off, size_t *next_off_out)
+{
+	if (next_off_out != NULL) *next_off_out = off;
+	if (pkt == NULL || off >= pkt_len) return false;
+	for (unsigned steps = 0u; steps < 128u && off < pkt_len; steps++) {
+		uint8_t tag = pkt[off];
+		if (tag == 0u) {
+			if (next_off_out != NULL) *next_off_out = off + 1u;
+			return true;
+		}
+		if ((tag & 0xc0u) == 0xc0u) {
+			if (off + 2u > pkt_len) return false;
+			if (next_off_out != NULL) *next_off_out = off + 2u;
+			return true;
+		}
+		if ((tag & 0xc0u) != 0u) {
+			return false;
+		}
+		size_t adv = 1u + (size_t)tag;
+		if (adv > pkt_len - off) return false;
+		off += adv;
+	}
+	return false;
+}
 /* END RW_V55_ANISETTE_HTTP_LOGIC */
 
 /* BEGIN RW_V58_FPDEC_WATCH_LOGIC */
@@ -296,9 +398,96 @@ rw_prov_next_sid(uint32_t *counter)
 #define RW_FPDEC_LDID_DEFAULT        "/var/jb/usr/bin/ldid"
 #define RW_FPDEC_LOG_PATH_DEFAULT    "/var/log/redwood_fpdec.log"
 #define RW_FPDEC_DEBOUNCE_MS         1500u
+#define RW_FPDEC_MAX_DEBOUNCE_MS     10000u
+#define RW_FPDEC_COOLDOWN_MS         3000u
 #define RW_FPDEC_LOG_MAX_BYTES       65536u
+#define RW_FPDEC_LOG_TAIL_KEEP_BYTES 32768u
 #define RW_FPDEC_MAX_STDOUT_BYTES    32768u
 #define RW_FPDEC_MODEL_V2_SIZE       4184u
+
+typedef struct {
+	bool pending;
+	int64_t first_event_ms;
+	int64_t last_event_ms;
+	int64_t last_scan_done_ms;
+	bool has_scanned;
+} rw_fpdec_debounce_t;
+
+static inline __attribute__((unused)) void
+rw_fpdec_debounce_init(rw_fpdec_debounce_t *d)
+{
+	if (d == NULL) return;
+	d->pending = false;
+	d->first_event_ms = 0;
+	d->last_event_ms = 0;
+	d->last_scan_done_ms = 0;
+	d->has_scanned = false;
+}
+
+static inline __attribute__((unused)) void
+rw_fpdec_debounce_on_event(rw_fpdec_debounce_t *d, int64_t now_ms)
+{
+	if (d == NULL) return;
+	if (!d->pending || now_ms < d->first_event_ms) {
+		d->pending = true;
+		d->first_event_ms = now_ms;
+	}
+	d->last_event_ms = now_ms;
+}
+
+static inline __attribute__((unused)) void
+rw_fpdec_debounce_on_scan_done(rw_fpdec_debounce_t *d, int64_t now_ms)
+{
+	if (d == NULL) return;
+	d->pending = false;
+	d->first_event_ms = 0;
+	d->last_event_ms = 0;
+	d->last_scan_done_ms = now_ms;
+	d->has_scanned = true;
+}
+
+/* Returns -1 for zero-power infinite sleep, 0 to trigger scan now, or >0 ms remaining wait. */
+static inline __attribute__((unused)) int64_t
+rw_fpdec_debounce_next_timeout_ms(const rw_fpdec_debounce_t *d, int64_t now_ms)
+{
+	if (d == NULL || !d->pending) return -1;
+	if (now_ms < 0 || d->first_event_ms < 0 || d->last_event_ms < 0) {
+		return 0;
+	}
+	if (now_ms < d->last_event_ms || now_ms < d->first_event_ms) {
+		return 0;
+	}
+	int64_t quiet_elapsed = now_ms - d->last_event_ms;
+	int64_t quiet_rem = (quiet_elapsed >= (int64_t)RW_FPDEC_DEBOUNCE_MS)
+	    ? 0 : ((int64_t)RW_FPDEC_DEBOUNCE_MS - quiet_elapsed);
+	int64_t max_elapsed = now_ms - d->first_event_ms;
+	int64_t max_rem = (max_elapsed >= (int64_t)RW_FPDEC_MAX_DEBOUNCE_MS)
+	    ? 0 : ((int64_t)RW_FPDEC_MAX_DEBOUNCE_MS - max_elapsed);
+	int64_t rem = (quiet_rem < max_rem) ? quiet_rem : max_rem;
+	if (d->has_scanned && d->last_scan_done_ms >= 0 && now_ms >= d->last_scan_done_ms) {
+		int64_t cool_elapsed = now_ms - d->last_scan_done_ms;
+		int64_t cool_rem = (cool_elapsed >= (int64_t)RW_FPDEC_COOLDOWN_MS)
+		    ? 0 : ((int64_t)RW_FPDEC_COOLDOWN_MS - cool_elapsed);
+		if (cool_rem > rem) {
+			rem = cool_rem;
+		}
+	}
+	return rem;
+}
+
+static inline __attribute__((unused)) size_t
+rw_fpdec_log_tail_offset(const uint8_t *buf, size_t len, size_t keep_max)
+{
+	if (buf == NULL || len == 0u || keep_max == 0u) return len;
+	if (len <= keep_max) return 0u;
+	size_t start = len - keep_max;
+	for (size_t i = start; i < len; i++) {
+		if (buf[i] == '\n') {
+			return i + 1u;
+		}
+	}
+	return start;
+}
 
 static inline bool
 rw_fpdec_ends_with_ci(const char *s, const char *suf)
@@ -440,12 +629,66 @@ rw_fpdec_sanitize_scan_summary(const char *raw, size_t raw_len, char *out, size_
 /* END RW_V58_FPDEC_WATCH_LOGIC */
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile uint64_t g_ani_tmp_seq = 0ULL;
 
 static void
 handle_signal(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+static int64_t
+rw_ani_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+	}
+	return (int64_t)time(NULL) * 1000LL;
+}
+
+static NSString *
+rw_safe_nsstr(const char *s, NSString *fallback)
+{
+	if (s != NULL && s[0] != '\0') {
+		NSString *ns = [NSString stringWithUTF8String:s];
+		if (ns != nil) return ns;
+	}
+	return fallback != nil ? fallback : @"";
+}
+
+static std::string
+rw_json_escape(const std::string &s)
+{
+	std::string out;
+	out.reserve(s.size() + 8u);
+	for (unsigned char c : s) {
+		if (c == '"') out += "\\\"";
+		else if (c == '\\') out += "\\\\";
+		else if (c == '\n') out += "\\n";
+		else if (c == '\r') out += "\\r";
+		else if (c == '\t') out += "\\t";
+		else if (c < 0x20u || c == 0x7fu) {
+			char esc[8];
+			snprintf(esc, sizeof(esc), "\\u%04x", (unsigned)c);
+			out += esc;
+		} else {
+			out.push_back((char)c);
+		}
+	}
+	return out;
+}
+
+static void
+rw_set_socket_flags(int fd)
+{
+	if (fd < 0) return;
+	(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 }
 
 static std::string
@@ -494,8 +737,11 @@ hex_to_bytes(const char *hex, uint8_t *out, size_t want_len)
 static bool
 atomic_write_file(const std::string &path, const void *data, size_t len, mode_t mode)
 {
-	std::string tmp = path + ".tmp";
-	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+	uint64_t seq = __atomic_fetch_add(&g_ani_tmp_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+	char suffix[48];
+	snprintf(suffix, sizeof(suffix), ".%ld.%llu.tmp", (long)getpid(), (unsigned long long)seq);
+	std::string tmp = path + suffix;
+	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
 	if (fd < 0) {
 		return false;
 	}
@@ -511,10 +757,9 @@ atomic_write_file(const std::string &path, const void *data, size_t len, mode_t 
 		}
 		written += (size_t)n;
 	}
-	(void)fchmod(fd, mode);
-	(void)fsync(fd);
-	close(fd);
-	if (rename(tmp.c_str(), path.c_str()) != 0) {
+	bool ok = (fchmod(fd, mode) == 0 && fsync(fd) == 0);
+	if (close(fd) != 0) ok = false;
+	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
 		unlink(tmp.c_str());
 		return false;
 	}
@@ -524,7 +769,7 @@ atomic_write_file(const std::string &path, const void *data, size_t len, mode_t 
 static bool
 read_whole_file(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes)
 {
-	int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+	int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		return false;
 	}
@@ -570,8 +815,10 @@ push_unique_ip(std::vector<struct in_addr> &out, struct in_addr a)
 static void
 udp_dns_a_all(const char *server_ip, const char *host, std::vector<struct in_addr> &out)
 {
+	if (server_ip == NULL || host == NULL || host[0] == '\0' || strlen(host) > 200u) return;
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return;
+	rw_set_socket_flags(fd);
 	struct timeval tv = { 2, 0 };
 	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 	struct sockaddr_in sa;
@@ -592,10 +839,10 @@ udp_dns_a_all(const char *server_ip, const char *host, std::vector<struct in_add
 	pkt[5] = 0x01;
 	size_t pos = 12;
 	const char *p = host;
-	while (*p && pos + 64 < sizeof(pkt)) {
+	while (*p) {
 		const char *dot = strchr(p, '.');
 		size_t l = dot ? (size_t)(dot - p) : strlen(p);
-		if (l == 0 || l > 63) {
+		if (l == 0 || l > 63 || pos + 1u + l + 5u > sizeof(pkt)) {
 			close(fd);
 			return;
 		}
@@ -616,21 +863,25 @@ udp_dns_a_all(const char *server_ip, const char *host, std::vector<struct in_add
 	uint8_t resp[512];
 	ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
 	close(fd);
-	if (n < 12 || resp[0] != pkt[0] || resp[1] != pkt[1]) return;
+	if (n < 12 || resp[0] != pkt[0] || resp[1] != pkt[1] || (resp[2] & 0x80u) == 0u) return;
 
+	size_t rlen_total = (size_t)n;
+	uint16_t qdcount = (uint16_t)((resp[4] << 8) | resp[5]);
 	uint16_t ancount = (uint16_t)((resp[6] << 8) | resp[7]);
-	size_t off = pos;
-	for (uint16_t i = 0; i < ancount && off + 12 <= (size_t)n; i++) {
-		while (off < (size_t)n) {
-			if ((resp[off] & 0xc0u) == 0xc0u) { off += 2; break; }
-			if (resp[off] == 0u) { off += 1; break; }
-			off += 1u + resp[off];
+	size_t off = 12u;
+	for (uint16_t q = 0u; q < qdcount; q++) {
+		if (!rw_ani_skip_dns_name(resp, rlen_total, off, &off) || off + 4u > rlen_total) {
+			return;
 		}
-		if (off + 10 > (size_t)n) break;
+		off += 4u;
+	}
+	for (uint16_t i = 0; i < ancount && off < rlen_total; i++) {
+		if (!rw_ani_skip_dns_name(resp, rlen_total, off, &off)) break;
+		if (off + 10u > rlen_total) break;
 		uint16_t rtype = (uint16_t)((resp[off] << 8) | resp[off + 1]);
 		uint16_t rlen = (uint16_t)((resp[off + 8] << 8) | resp[off + 9]);
-		off += 10;
-		if (off + rlen > (size_t)n) break;
+		off += 10u;
+		if (rlen > rlen_total - off) break;
 		if (rtype == 1u && rlen == 4u) {
 			struct in_addr a;
 			memcpy(&a.s_addr, resp + off, 4);
@@ -642,6 +893,20 @@ udp_dns_a_all(const char *server_ip, const char *host, std::vector<struct in_add
 
 typedef const void *(*rw_sc_create_t)(CFAllocatorRef, CFStringRef, void *, void *);
 typedef CFPropertyListRef (*rw_sc_copy_t)(const void *, CFStringRef);
+
+static pthread_once_t g_sc_once = PTHREAD_ONCE_INIT;
+static rw_sc_create_t g_sc_create = NULL;
+static rw_sc_copy_t g_sc_copy = NULL;
+
+static void
+rw_resolve_sc_once(void)
+{
+	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY | RTLD_LOCAL);
+	if (sc != NULL) {
+		g_sc_create = (rw_sc_create_t)dlsym(sc, "SCDynamicStoreCreate");
+		g_sc_copy = (rw_sc_copy_t)dlsym(sc, "SCDynamicStoreCopyValue");
+	}
+}
 
 static std::vector<std::string>
 discover_ipv4_dns_servers(void)
@@ -655,34 +920,30 @@ discover_ipv4_dns_servers(void)
 		servers.push_back(ss);
 	};
 
-	void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
-	if (sc) {
-		rw_sc_create_t fnCreate = (rw_sc_create_t)dlsym(sc, "SCDynamicStoreCreate");
-		rw_sc_copy_t fnCopy = (rw_sc_copy_t)dlsym(sc, "SCDynamicStoreCopyValue");
-		if (fnCreate && fnCopy) {
-			const void *store = fnCreate(NULL, CFSTR("redwood_anisetted"), NULL, NULL);
-			if (store) {
-				CFPropertyListRef g4 = fnCopy(store, CFSTR("State:/Network/Global/IPv4"));
-				if (g4 && CFGetTypeID(g4) == CFDictionaryGetTypeID()) {
-					NSDictionary *d = (__bridge NSDictionary *)g4;
-					NSString *router = d[@"Router"];
-					if ([router isKindOfClass:[NSString class]]) add_v4(router.UTF8String);
-				}
-				if (g4) CFRelease(g4);
+	(void)pthread_once(&g_sc_once, rw_resolve_sc_once);
+	if (g_sc_create != NULL && g_sc_copy != NULL) {
+		const void *store = g_sc_create(NULL, CFSTR("redwood_anisetted"), NULL, NULL);
+		if (store) {
+			CFPropertyListRef g4 = g_sc_copy(store, CFSTR("State:/Network/Global/IPv4"));
+			if (g4 && CFGetTypeID(g4) == CFDictionaryGetTypeID()) {
+				NSDictionary *d = (__bridge NSDictionary *)g4;
+				NSString *router = d[@"Router"];
+				if ([router isKindOfClass:[NSString class]]) add_v4(router.UTF8String);
+			}
+			if (g4) CFRelease(g4);
 
-				CFPropertyListRef gd = fnCopy(store, CFSTR("State:/Network/Global/DNS"));
-				if (gd && CFGetTypeID(gd) == CFDictionaryGetTypeID()) {
-					NSDictionary *d = (__bridge NSDictionary *)gd;
-					NSArray *addrs = d[@"ServerAddresses"];
-					if ([addrs isKindOfClass:[NSArray class]]) {
-						for (id item in addrs) {
-							if ([item isKindOfClass:[NSString class]]) add_v4([(NSString *)item UTF8String]);
-						}
+			CFPropertyListRef gd = g_sc_copy(store, CFSTR("State:/Network/Global/DNS"));
+			if (gd && CFGetTypeID(gd) == CFDictionaryGetTypeID()) {
+				NSDictionary *d = (__bridge NSDictionary *)gd;
+				NSArray *addrs = d[@"ServerAddresses"];
+				if ([addrs isKindOfClass:[NSArray class]]) {
+					for (id item in addrs) {
+						if ([item isKindOfClass:[NSString class]]) add_v4([(NSString *)item UTF8String]);
 					}
 				}
-				if (gd) CFRelease(gd);
-				CFRelease(store);
 			}
+			if (gd) CFRelease(gd);
+			CFRelease(store);
 		}
 	}
 	/* Multi-carrier / multi-edge public DNS supplements (mitigates dead ISP Apple edge IPs) */
@@ -737,6 +998,7 @@ connect_nonblock_ms(struct in_addr addr, uint16_t port, int timeout_ms)
 {
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return -1;
+	rw_set_socket_flags(fd);
 	int fl = fcntl(fd, F_GETFL, 0);
 	if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
 		close(fd);
@@ -754,13 +1016,24 @@ connect_nonblock_ms(struct in_addr addr, uint16_t port, int timeout_ms)
 		return -1;
 	}
 	if (rc != 0) {
-		struct pollfd pfd;
-		pfd.fd = fd;
-		pfd.events = POLLOUT;
-		pfd.revents = 0;
-		if (poll(&pfd, 1, timeout_ms) <= 0) {
-			close(fd);
-			return -1;
+		int64_t deadline = rw_ani_monotonic_ms() + (int64_t)timeout_ms;
+		for (;;) {
+			int64_t rem = deadline - rw_ani_monotonic_ms();
+			if (rem <= 0) {
+				close(fd);
+				return -1;
+			}
+			struct pollfd pfd;
+			pfd.fd = fd;
+			pfd.events = POLLOUT;
+			pfd.revents = 0;
+			int pr = poll(&pfd, 1, (int)rem);
+			if (pr < 0 && errno == EINTR) continue;
+			if (pr <= 0) {
+				close(fd);
+				return -1;
+			}
+			break;
 		}
 		int so_err = 0;
 		socklen_t elen = sizeof(so_err);
@@ -788,7 +1061,11 @@ st_read(SSLConnectionRef conn, void *data, size_t *len)
 		if (n > 0) got += (size_t)n;
 		else if (n == 0) { *len = got; return errSSLClosedGraceful; }
 		else if (errno == EINTR) continue;
-		else if (errno == EAGAIN || errno == EWOULDBLOCK) { *len = got; return got > 0 ? noErr : errSSLWouldBlock; }
+		else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			/* Socket is blocking with SO_RCVTIMEO: EAGAIN means hard read timeout, never spin. */
+			*len = got;
+			return got > 0 ? noErr : errSSLClosedAbort;
+		}
 		else { *len = got; return errSSLClosedAbort; }
 	}
 	*len = got;
@@ -849,33 +1126,47 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	}
 
 	int fd = -1;
+	SSLContextRef ssl = NULL;
 	char ipbuf[64] = "";
-	/* Pass 1: try non-blacklisted IPs first (1.8s fast failover); Pass 2: fallback to blacklisted IPs if all failed */
-	for (int pass = 0; pass < 2 && fd < 0; pass++) {
+	int tls_attempts = 0;
+	/* Pass 1: try non-blacklisted IPs first (1.8s fast failover + TLS handshake failover);
+	 * Pass 2: fallback to blacklisted IPs if all failed. */
+	for (int pass = 0; pass < 2 && ssl == NULL; pass++) {
 		for (const auto &ip : ips) {
+			if (tls_attempts >= 4) break;
 			bool bad = is_bad_ip(ip);
 			if ((pass == 0 && bad) || (pass == 1 && !bad)) continue;
 			inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
-			fd = connect_nonblock_ms(ip, 443, 1800);
-			if (fd >= 0) break;
-			if (pass == 0) mark_bad_ip(ip);
+			int cand_fd = connect_nonblock_ms(ip, 443, 1800);
+			if (cand_fd < 0) {
+				if (pass == 0) mark_bad_ip(ip);
+				continue;
+			}
+			tls_attempts++;
+			SSLContextRef cand_ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
+			if (!cand_ssl) {
+				close(cand_fd);
+				continue;
+			}
+			fd = cand_fd;
+			SSLSetIOFuncs(cand_ssl, st_read, st_write);
+			SSLSetConnection(cand_ssl, &fd);
+			SSLSetPeerDomainName(cand_ssl, host.UTF8String, strlen(host.UTF8String));
+			OSStatus hs = SSLHandshake(cand_ssl);
+			if (hs != noErr) {
+				fprintf(stderr, "[redwood_anisetted] TLS handshake %s (%s) err=%d\n", host.UTF8String, ipbuf, (int)hs);
+				CFRelease(cand_ssl);
+				close(fd);
+				fd = -1;
+				if (pass == 0) mark_bad_ip(ip);
+				continue;
+			}
+			ssl = cand_ssl;
+			break;
 		}
 	}
-	if (fd < 0) {
-		fprintf(stderr, "[redwood_anisetted] connect failed for %s (%zu candidates)\n", host.UTF8String, ips.size());
-		return nil;
-	}
-
-	SSLContextRef ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
-	if (!ssl) { close(fd); return nil; }
-	SSLSetIOFuncs(ssl, st_read, st_write);
-	SSLSetConnection(ssl, &fd);
-	SSLSetPeerDomainName(ssl, host.UTF8String, strlen(host.UTF8String));
-	OSStatus hs = SSLHandshake(ssl);
-	if (hs != noErr) {
-		fprintf(stderr, "[redwood_anisetted] TLS handshake %s (%s) err=%d\n", host.UTF8String, ipbuf, (int)hs);
-		CFRelease(ssl);
-		close(fd);
+	if (fd < 0 || ssl == NULL) {
+		fprintf(stderr, "[redwood_anisetted] connect/TLS failed for %s (%zu candidates)\n", host.UTF8String, ips.size());
 		return nil;
 	}
 
@@ -890,7 +1181,7 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 
 	NSData *reqHdr = [req dataUsingEncoding:NSUTF8StringEncoding];
 	size_t processed = 0;
-	if (SSLWrite(ssl, reqHdr.bytes, reqHdr.length, &processed) != noErr) {
+	if (!reqHdr.length || SSLWrite(ssl, reqHdr.bytes, reqHdr.length, &processed) != noErr) {
 		SSLClose(ssl); CFRelease(ssl); close(fd); return nil;
 	}
 	if (body.length > 0 && SSLWrite(ssl, body.bytes, body.length, &processed) != noErr) {
@@ -899,14 +1190,18 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 
 	NSMutableData *raw = [NSMutableData data];
 	uint8_t buf[4096];
+	int64_t read_deadline = rw_ani_monotonic_ms() + 20000LL;
 	for (;;) {
+		if (rw_ani_monotonic_ms() >= read_deadline) {
+			break;
+		}
 		size_t n = 0;
 		OSStatus r = SSLRead(ssl, buf, sizeof(buf), &n);
 		if (n > 0) {
 			if (raw.length + n > 1048576u) break;
 			[raw appendBytes:buf length:n];
 		}
-		if (r == errSSLClosedGraceful || r == errSSLClosedNoNotify || (r != noErr && r != errSSLWouldBlock)) {
+		if (r != noErr) {
 			break;
 		}
 	}
@@ -916,36 +1211,22 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 
 	const char *bytes = (const char *)raw.bytes;
 	size_t len = raw.length;
-	const char *sep = NULL;
-	for (size_t i = 0; i + 3 < len; i++) {
-		if (bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n') {
-			sep = bytes + i;
-			break;
-		}
-	}
-	if (!sep) return nil;
+	size_t hdr_end = 0u;
+	if (!rw_ani_find_hdr_end(bytes, len, &hdr_end) || hdr_end < 4u) return nil;
+	const char *sep = bytes + (hdr_end - 4u);
 	long code = 0;
-	sscanf(bytes, "HTTP/%*s %ld", &code);
+	if (!rw_ani_parse_http_status_line(bytes, (size_t)(sep - bytes), &code)) return nil;
 	if (statusOut) *statusOut = code;
 	NSString *hdrStr = [[NSString alloc] initWithBytes:bytes length:(size_t)(sep - bytes) encoding:NSISOLatin1StringEncoding];
 	const uint8_t *bptr = (const uint8_t *)(sep + 4);
-	size_t blen = len - (size_t)(bptr - (const uint8_t *)bytes);
+	size_t blen = len - hdr_end;
 	if ([hdrStr.lowercaseString containsString:@"transfer-encoding: chunked"]) {
-		NSMutableData *unchunked = [NSMutableData data];
-		size_t pos = 0;
-		while (pos < blen) {
-			size_t crlf = pos;
-			while (crlf + 1 < blen && !(bptr[crlf] == '\r' && bptr[crlf + 1] == '\n')) crlf++;
-			char hex[32] = "";
-			size_t hl = crlf - pos < 31 ? crlf - pos : 31;
-			memcpy(hex, bptr + pos, hl);
-			unsigned long csz = strtoul(hex, NULL, 16);
-			pos = crlf + 2;
-			if (csz == 0 || pos + csz > blen) break;
-			[unchunked appendBytes:bptr + pos length:csz];
-			pos += csz + 2;
+		std::vector<uint8_t> unchunked(blen > 0u ? blen : 1u);
+		size_t out_len = 0u;
+		if (!rw_ani_decode_chunked_bounds(bptr, blen, unchunked.data(), unchunked.size(), &out_len)) {
+			return nil;
 		}
-		return unchunked;
+		return [NSData dataWithBytes:unchunked.data() length:out_len];
 	}
 	return [NSData dataWithBytes:bptr length:blen];
 }
@@ -1008,11 +1289,11 @@ struct AnisetteState {
 
 	bool save_meta_locked(void) const {
 		NSDictionary *d = @{
-			@"hw_hex": [NSString stringWithUTF8String:bytes_to_hex(hw.data(), hw.size(), false).c_str()],
-			@"device_id": [NSString stringWithUTF8String:device_id.c_str()],
-			@"local_user_hash": [NSString stringWithUTF8String:local_user_hash.c_str()],
-			@"store_guid": [NSString stringWithUTF8String:store_guid.c_str()],
-			@"rinfo": [NSString stringWithUTF8String:routing_info.c_str()],
+			@"hw_hex": rw_safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
+			@"device_id": rw_safe_nsstr(device_id.c_str(), @""),
+			@"local_user_hash": rw_safe_nsstr(local_user_hash.c_str(), @""),
+			@"store_guid": rw_safe_nsstr(store_guid.c_str(), @""),
+			@"rinfo": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
 		};
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 		if (!json.length) return false;
@@ -1091,11 +1372,11 @@ struct AnisetteState {
 		NSMutableDictionary *hdrs = [@{
 			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
-			@"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id.c_str()],
-			@"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash.c_str()],
+			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
+			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
 			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
-			@"X-Apple-I-Client-Time": [NSString stringWithUTF8String:iso_utc_now().c_str()],
+			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
 			@"X-Apple-I-TimeZone": @"UTC",
 			@"X-Apple-Locale": @"en_US",
 		} mutableCopy];
@@ -1110,12 +1391,13 @@ struct AnisetteState {
 		NSDictionary *urls = [bagPl isKindOfClass:[NSDictionary class]] ? bagPl[@"urls"] : nil;
 		NSString *startUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midStartProvisioning"] : nil;
 		NSString *endUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midFinishProvisioning"] : nil;
-		if (!startUrl.length || !endUrl.length) {
+		if (![startUrl isKindOfClass:[NSString class]] || !startUrl.length ||
+		    ![endUrl isKindOfClass:[NSString class]] || !endUrl.length) {
 			fprintf(stderr, "[redwood_anisetted] lookup missing provisioning URLs\n");
 			return false;
 		}
 
-		hdrs[@"X-Apple-I-Client-Time"] = [NSString stringWithUTF8String:iso_utc_now().c_str()];
+		hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
 		NSString *startXml = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
@@ -1125,7 +1407,8 @@ struct AnisetteState {
 			return false;
 		}
 		NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:NULL error:nil];
-		NSString *spimB64 = [spimPl isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"][@"spim"] : nil;
+		NSDictionary *spimRespDict = [spimPl isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"] : nil;
+		NSString *spimB64 = [spimRespDict isKindOfClass:[NSDictionary class]] ? spimRespDict[@"spim"] : nil;
 		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
 		if (!spim.length) {
 			fprintf(stderr, "[redwood_anisetted] missing spim\n");
@@ -1138,7 +1421,7 @@ struct AnisetteState {
 			    hw, (uint32_t)time(NULL), apple_auth::ProfilePlatform::mac);
 			std::string cpimB64 = apple_auth::base64(ps.request());
 
-			hdrs[@"X-Apple-I-Client-Time"] = [NSString stringWithUTF8String:iso_utc_now().c_str()];
+			hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
 			NSString *endXml = [NSString stringWithFormat:
 			    @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -1193,11 +1476,11 @@ struct AnisetteState {
 				std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
 				std::string now = iso_utc_now();
 				NSDictionary *d = @{
-					@"X-Apple-I-MD": [NSString stringWithUTF8String:otp.c_str()],
-					@"X-Apple-I-MD-M": [NSString stringWithUTF8String:mid.c_str()],
-					@"X-Apple-I-MD-RINFO": [NSString stringWithUTF8String:routing_info.c_str()],
-					@"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash.c_str()],
-					@"X-Apple-I-Client-Time": [NSString stringWithUTF8String:now.c_str()],
+					@"X-Apple-I-MD": rw_safe_nsstr(otp.c_str(), @""),
+					@"X-Apple-I-MD-M": rw_safe_nsstr(mid.c_str(), @""),
+					@"X-Apple-I-MD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
+					@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
+					@"X-Apple-I-Client-Time": rw_safe_nsstr(now.c_str(), @""),
 					@"X-Apple-I-TimeZone": @"UTC",
 					@"X-Apple-Locale": @"en_US",
 				};
@@ -1228,11 +1511,11 @@ struct AnisetteState {
 		NSMutableDictionary *hdrs = [@{
 			@"User-Agent": @RW_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
-			@"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id.c_str()],
-			@"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash.c_str()],
+			@"X-Mme-Device-Id": rw_safe_nsstr(device_id.c_str(), @""),
+			@"X-Apple-I-MD-LU": rw_safe_nsstr(local_user_hash.c_str(), @""),
 			@"X-MMe-Client-Info": @RW_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @RW_ANI_PROV_APP_NAME,
-			@"X-Apple-I-Client-Time": [NSString stringWithUTF8String:iso_utc_now().c_str()],
+			@"X-Apple-I-Client-Time": rw_safe_nsstr(iso_utc_now().c_str(), @""),
 			@"X-Apple-I-TimeZone": @"UTC",
 			@"X-Apple-Locale": @"en_US",
 		} mutableCopy];
@@ -1246,11 +1529,11 @@ struct AnisetteState {
 		NSDictionary *bagPl = [NSPropertyListSerialization propertyListWithData:bagData options:0 format:NULL error:nil];
 		NSDictionary *urls = [bagPl isKindOfClass:[NSDictionary class]] ? bagPl[@"urls"] : nil;
 		NSString *startUrl = [urls isKindOfClass:[NSDictionary class]] ? urls[@"midStartProvisioning"] : nil;
-		if (!startUrl.length) {
+		if (![startUrl isKindOfClass:[NSString class]] || !startUrl.length) {
 			return false;
 		}
 
-		hdrs[@"X-Apple-I-Client-Time"] = [NSString stringWithUTF8String:iso_utc_now().c_str()];
+		hdrs[@"X-Apple-I-Client-Time"] = rw_safe_nsstr(iso_utc_now().c_str(), @"");
 		NSString *startXml = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 		    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 		    "<plist version=\"1.0\"><dict><key>Header</key><dict/><key>Request</key><dict/></dict></plist>";
@@ -1260,7 +1543,8 @@ struct AnisetteState {
 			return false;
 		}
 		NSDictionary *spimPl = [NSPropertyListSerialization propertyListWithData:spimResp options:0 format:NULL error:nil];
-		NSString *spimB64 = [spimPl isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"][@"spim"] : nil;
+		NSDictionary *spimRespDict = [spimPl isKindOfClass:[NSDictionary class]] ? spimPl[@"Response"] : nil;
+		NSString *spimB64 = [spimRespDict isKindOfClass:[NSDictionary class]] ? spimRespDict[@"spim"] : nil;
 		NSData *spim = [spimB64 isKindOfClass:[NSString class]] ? [[NSData alloc] initWithBase64EncodedString:spimB64 options:0] : nil;
 		if (!spim.length) return false;
 
@@ -1322,9 +1606,9 @@ struct AnisetteState {
 				std::string mid = store_profile->machine_id_header();
 				std::string otp = store_profile->otp_header(apple_auth::time_counter(time(NULL)));
 				NSDictionary *d = @{
-					@"X-Apple-AMD": [NSString stringWithUTF8String:otp.c_str()],
-					@"X-Apple-AMD-M": [NSString stringWithUTF8String:mid.c_str()],
-					@"X-Apple-AMD-RINFO": [NSString stringWithUTF8String:routing_info.c_str()],
+					@"X-Apple-AMD": rw_safe_nsstr(otp.c_str(), @""),
+					@"X-Apple-AMD-M": rw_safe_nsstr(mid.c_str(), @""),
+					@"X-Apple-AMD-RINFO": rw_safe_nsstr(routing_info.c_str(), @RW_ANI_DEFAULT_RINFO),
 				};
 				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 				if (json.length) {
@@ -1374,10 +1658,10 @@ struct AnisetteState {
 			auto pkt = apple_auth::generate_kbsync(dsid, apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()));
 			std::string b64 = apple_auth::base64(pkt);
 			NSDictionary *d = @{
-				@"kbsync": [NSString stringWithUTF8String:b64.c_str()],
+				@"kbsync": rw_safe_nsstr(b64.c_str(), @""),
 				@"bytes": @(pkt.size()),
 				@"dsid": [NSString stringWithFormat:@"%llu", (unsigned long long)dsid],
-				@"guid": [NSString stringWithUTF8String:used_hex.c_str()],
+				@"guid": rw_safe_nsstr(used_hex.c_str(), @""),
 			};
 			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 			if (json.length) {
@@ -1433,8 +1717,8 @@ struct AnisetteState {
 			std::string mid = p->machine_id_header();
 			std::string otp = p->otp_header(apple_auth::time_counter(time(NULL)));
 			NSDictionary *d = @{
-				@"X-Apple-MD": [NSString stringWithUTF8String:otp.c_str()],
-				@"X-Apple-MD-M": [NSString stringWithUTF8String:mid.c_str()],
+				@"X-Apple-MD": rw_safe_nsstr(otp.c_str(), @""),
+				@"X-Apple-MD-M": rw_safe_nsstr(mid.c_str(), @""),
 			};
 			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 			if (json.length) {
@@ -1497,6 +1781,7 @@ struct AnisetteState {
 			std::string cpim_b64 = apple_auth::base64(ps->request());
 			size_t slot = rw_prov_pick_slot(prov_meta, RW_ANI_MAX_PROV_SESSIONS, now);
 			uint32_t sid = rw_prov_next_sid(&next_prov_sid);
+			prov_sessions[slot].reset();
 			prov_sessions[slot] = std::move(ps);
 			prov_meta[slot].session_id = sid;
 			prov_meta[slot].dsid = eff_dsid;
@@ -1506,7 +1791,7 @@ struct AnisetteState {
 
 			NSDictionary *d = @{
 				@"session_id": @(sid),
-				@"cpim": [NSString stringWithUTF8String:cpim_b64.c_str()],
+				@"cpim": rw_safe_nsstr(cpim_b64.c_str(), @""),
 			};
 			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 			if (json.length) {
@@ -1520,7 +1805,7 @@ struct AnisetteState {
 			    is_store_amd ? "store" : "md", (unsigned long long)eff_dsid, e.what());
 			NSDictionary *ed = @{
 				@"error": @"start_failed",
-				@"detail": [NSString stringWithUTF8String:e.what()],
+				@"detail": rw_safe_nsstr(e.what(), @"exception"),
 			};
 			NSData *ej = [NSJSONSerialization dataWithJSONObject:ed options:0 error:nil];
 			out_json = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"error\":\"start_failed\"}";
@@ -1598,7 +1883,7 @@ struct AnisetteState {
 			prov_meta[idx].dsid = 0ULL;
 			NSDictionary *ed = @{
 				@"error": @"finish_failed",
-				@"detail": [NSString stringWithUTF8String:e.what()],
+				@"detail": rw_safe_nsstr(e.what(), @"exception"),
 			};
 			NSData *ej = [NSJSONSerialization dataWithJSONObject:ed options:0 error:nil];
 			out_json = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"error\":\"finish_failed\"}";
@@ -1645,13 +1930,21 @@ struct AnisetteState {
 		bool prov = (profile != nullptr);
 		bool sprov = (store_profile != nullptr);
 		size_t md_cnt = md_profiles.size();
-		std::string ri = routing_info;
+		std::string ri = rw_json_escape(routing_info);
 		pthread_mutex_unlock(&mu);
-		char buf[320];
-		snprintf(buf, sizeof(buf),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"rinfo\":\"%s\",\"version\":\"%s\"}",
-		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt, ri.c_str(), apple_auth::version());
-		return std::string(buf);
+		std::string ver = rw_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
+		std::string out;
+		out.reserve(256u + ri.size() + ver.size());
+		char head[160];
+		snprintf(head, sizeof(head),
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"kbsync\":true,\"rinfo\":\"",
+		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt);
+		out += head;
+		out += ri;
+		out += "\",\"version\":\"";
+		out += ver;
+		out += "\"}";
+		return out;
 	}
 };
 
@@ -1664,6 +1957,7 @@ static AnisetteState g_state;
 struct FairPlayAutoDecrypt {
 	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 	pthread_mutex_t scan_mu = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
 	std::string cred_dir = RW_FPDEC_CRED_DIR_DEFAULT;
 	std::string apps_root = RW_FPDEC_APPS_ROOT_DEFAULT;
 	std::string fpdec_bin = RW_FPDEC_BIN_DEFAULT;
@@ -1715,7 +2009,7 @@ struct FairPlayAutoDecrypt {
 			char sel[18] = "";
 			bool got_sel = false;
 			if (fst.st_size == (off_t)RW_FPDEC_MODEL_V2_SIZE) {
-				int fd = open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+				int fd = open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 				if (fd >= 0) {
 					uint8_t hdr56[56];
 					ssize_t nr = pread(fd, hdr56, sizeof(hdr56), 0);
@@ -1741,20 +2035,68 @@ struct FairPlayAutoDecrypt {
 
 	void append_summary_log(const char *line, size_t len) {
 		if (line == NULL || len == 0u) return;
-		int cfd = open("/dev/console", O_WRONLY | O_APPEND | O_CLOEXEC);
+		if (len > RW_FPDEC_LOG_MAX_BYTES) len = RW_FPDEC_LOG_MAX_BYTES;
+		int cfd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 		if (cfd >= 0) {
 			(void)write(cfd, line, len);
 			close(cfd);
 		}
-		int lfd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0644);
+		pthread_mutex_lock(&log_mu);
+		int lfd = open(log_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
 		if (lfd >= 0) {
 			struct stat st;
-			if (fstat(lfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-			    (size_t)st.st_size + len <= RW_FPDEC_LOG_MAX_BYTES) {
-				(void)write(lfd, line, len);
+			if (fstat(lfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0) {
+				size_t cur = (size_t)st.st_size;
+				if (cur > RW_FPDEC_LOG_MAX_BYTES || len > RW_FPDEC_LOG_MAX_BYTES - cur) {
+					size_t keep_cap = (len < RW_FPDEC_LOG_TAIL_KEEP_BYTES)
+					    ? (RW_FPDEC_LOG_TAIL_KEEP_BYTES - len) : 0u;
+					size_t read_sz = (cur <= RW_FPDEC_LOG_MAX_BYTES) ? cur : RW_FPDEC_LOG_MAX_BYTES;
+					off_t read_off = (off_t)(cur - read_sz);
+					size_t kept_len = 0u;
+					if (keep_cap > 0u && read_sz > 0u) {
+						std::vector<uint8_t> tmp(read_sz);
+						size_t got = 0u;
+						while (got < read_sz) {
+							ssize_t nr = pread(lfd, tmp.data() + got, read_sz - got, read_off + (off_t)got);
+							if (nr < 0 && errno == EINTR) continue;
+							if (nr <= 0) break;
+							got += (size_t)nr;
+						}
+						if (got > 0u) {
+							size_t tail_off = rw_fpdec_log_tail_offset(tmp.data(), got, keep_cap);
+							size_t tail_len = got - tail_off;
+							size_t written = 0u;
+							while (written < tail_len) {
+								ssize_t nw = pwrite(lfd, tmp.data() + tail_off + written,
+								    tail_len - written, (off_t)written);
+								if (nw < 0 && errno == EINTR) continue;
+								if (nw <= 0) break;
+								written += (size_t)nw;
+							}
+							if (written == tail_len) {
+								kept_len = tail_len;
+							}
+						}
+					}
+					if (ftruncate(lfd, (off_t)kept_len) != 0) {
+						(void)ftruncate(lfd, 0);
+						kept_len = 0u;
+					}
+					(void)lseek(lfd, (off_t)kept_len, SEEK_SET);
+				} else {
+					(void)lseek(lfd, 0, SEEK_END);
+				}
+				size_t w = 0u;
+				while (w < len) {
+					ssize_t nw = write(lfd, line + w, len - w);
+					if (nw < 0 && errno == EINTR) continue;
+					if (nw <= 0) break;
+					w += (size_t)nw;
+				}
 			}
 			close(lfd);
 		}
+		pthread_mutex_unlock(&log_mu);
 	}
 
 	std::string run_scan_sync(const char *trigger) {
@@ -1815,21 +2157,26 @@ struct FairPlayAutoDecrypt {
 
 		std::string cap_out;
 		cap_out.reserve(2048u);
-		time_t deadline = time(NULL) + 120;
+		int64_t deadline_ms = rw_ani_monotonic_ms() + 120000LL;
 		bool timed_out = false;
 		char buf[1024];
 		for (;;) {
-			time_t now = time(NULL);
-			if (now >= deadline) {
+			int64_t now_ms = rw_ani_monotonic_ms();
+			if (now_ms >= deadline_ms) {
 				timed_out = true;
 				break;
 			}
+			int64_t rem_ms = deadline_ms - now_ms;
+			int poll_ms = (rem_ms < 500LL) ? (int)rem_ms : 500;
 			struct pollfd rpf;
 			rpf.fd = pfd[0];
 			rpf.events = POLLIN;
 			rpf.revents = 0;
-			int pr = poll(&rpf, 1, 500);
+			int pr = poll(&rpf, 1, poll_ms);
 			if (pr > 0) {
+				if ((rpf.revents & (POLLERR | POLLNVAL)) != 0 && (rpf.revents & POLLIN) == 0) {
+					break;
+				}
 				ssize_t nr = read(pfd[0], buf, sizeof(buf));
 				if (nr > 0) {
 					if (cap_out.size() < RW_FPDEC_MAX_STDOUT_BYTES) {
@@ -1853,10 +2200,17 @@ struct FairPlayAutoDecrypt {
 			(void)kill(pid, SIGKILL);
 		}
 		int status = 0;
-		while (waitpid(pid, &status, 0) < 0) {
-			if (errno != EINTR) break;
+		bool waited = false;
+		for (;;) {
+			pid_t wr = waitpid(pid, &status, 0);
+			if (wr == pid) {
+				waited = true;
+				break;
+			}
+			if (wr < 0 && errno == EINTR) continue;
+			break;
 		}
-		int exit_rc = (!timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+		int exit_rc = (waited && !timed_out && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
 
 		char clean[RW_FPDEC_MAX_STDOUT_BYTES + 64u];
 		(void)rw_fpdec_sanitize_scan_summary(cap_out.data(), cap_out.size(), clean, sizeof(clean));
@@ -1902,18 +2256,20 @@ struct FairPlayAutoDecrypt {
 		std::string summary = last_summary;
 		pthread_mutex_unlock(&mu);
 
+		std::string esc_dir = rw_json_escape(cred_dir);
 		std::string out;
-		out.reserve(512u + summary.size());
-		char head[384];
+		out.reserve(512u + esc_dir.size() + summary.size());
+		out += "{\"status\":\"ok\",\"cred_dir\":\"";
+		out += esc_dir;
+		char head[128];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"cred_dir\":\"%s\",\"fpdec_bin_present\":%s,"
-		    "\"cred_count\":%zu,\"selectors\":[",
-		    cred_dir.c_str(), bin_ok ? "true" : "false", cred_cnt);
+		    "\",\"fpdec_bin_present\":%s,\"cred_count\":%zu,\"selectors\":[",
+		    bin_ok ? "true" : "false", cred_cnt);
 		out += head;
 		for (size_t i = 0u; i < sels.size(); i++) {
 			if (i > 0u) out += ",";
 			out += "\"";
-			out += sels[i];
+			out += rw_json_escape(sels[i]);
 			out += "\"";
 		}
 		char tail[256];
@@ -1934,7 +2290,16 @@ struct FairPlayAutoDecrypt {
 		if (lstat(path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
 			return -1;
 		}
-		return open(path.c_str(), O_EVTONLY | O_CLOEXEC);
+		int fd = open(path.c_str(), O_EVTONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) {
+			return -1;
+		}
+		struct stat fst;
+		if (fstat(fd, &fst) != 0 || !S_ISDIR(fst.st_mode)) {
+			close(fd);
+			return -1;
+		}
+		return fd;
 	}
 
 	static void register_vnode_watch(int kq, int fd, void *udata) {
@@ -1967,40 +2332,57 @@ struct FairPlayAutoDecrypt {
 		watcher_active = true;
 		pthread_mutex_unlock(&mu);
 
+		rw_fpdec_debounce_t deb;
+		rw_fpdec_debounce_init(&deb);
+
 		/* One-shot startup scan ONLY if credentials are already installed (zero spawn otherwise) */
 		{
 			std::vector<std::string> sels;
 			if (rw_fpdec_should_spawn_scan(list_credentials(sels), access(fpdec_bin.c_str(), X_OK) == 0)) {
 				(void)run_scan_sync("boot");
+				rw_fpdec_debounce_on_scan_done(&deb, rw_ani_monotonic_ms());
 			}
 		}
 
-		bool debounce_pending = false;
-		struct timespec debounce_ts;
-		debounce_ts.tv_sec = (time_t)(RW_FPDEC_DEBOUNCE_MS / 1000u);
-		debounce_ts.tv_nsec = (long)((RW_FPDEC_DEBOUNCE_MS % 1000u) * 1000000u);
-
 		while (!g_stop) {
+			int64_t wait_ms = rw_fpdec_debounce_next_timeout_ms(&deb, rw_ani_monotonic_ms());
+			if (wait_ms == 0) {
+				if (cred_fd < 0) {
+					ensure_cred_dir();
+					cred_fd = open_evtonly_dir(cred_dir);
+					register_vnode_watch(kq, cred_fd, (void *)1);
+				}
+				if (apps_fd < 0) {
+					apps_fd = open_evtonly_dir(apps_root);
+					register_vnode_watch(kq, apps_fd, (void *)2);
+				}
+				(void)run_scan_sync("kqueue");
+				rw_fpdec_debounce_on_scan_done(&deb, rw_ani_monotonic_ms());
+				continue;
+			}
+			struct timespec wait_ts;
+			const struct timespec *ts_ptr = NULL;
+			if (wait_ms > 0) {
+				wait_ts.tv_sec = (time_t)(wait_ms / 1000LL);
+				wait_ts.tv_nsec = (long)((wait_ms % 1000LL) * 1000000LL);
+				ts_ptr = &wait_ts;
+			}
 			struct kevent evs[4];
 			/* Zero-power idle: infinite timeout (NULL) when no debounce window is active */
-			int n = kevent(kq, NULL, 0, evs, 4, debounce_pending ? &debounce_ts : NULL);
+			int n = kevent(kq, NULL, 0, evs, 4, ts_ptr);
 			if (g_stop) break;
 			if (n < 0) {
 				if (errno == EINTR) continue;
 				break;
 			}
 			if (n == 0) {
-				if (debounce_pending) {
-					debounce_pending = false;
-					if (apps_fd < 0) {
-						apps_fd = open_evtonly_dir(apps_root);
-						register_vnode_watch(kq, apps_fd, (void *)2);
-					}
-					(void)run_scan_sync("kqueue");
-				}
 				continue;
 			}
+			int64_t ev_now_ms = rw_ani_monotonic_ms();
 			for (int i = 0; i < n; i++) {
+				if ((evs[i].flags & EV_ERROR) != 0u) {
+					continue;
+				}
 				if (evs[i].filter == EVFILT_USER) {
 					continue;
 				}
@@ -2017,7 +2399,13 @@ struct FairPlayAutoDecrypt {
 							register_vnode_watch(kq, apps_fd, (void *)2);
 						}
 					}
-					debounce_pending = true;
+					if (evs[i].udata == (void *)2) {
+						std::vector<std::string> sels;
+						if (list_credentials(sels) == 0u) {
+							continue;
+						}
+					}
+					rw_fpdec_debounce_on_event(&deb, ev_now_ms);
 				}
 			}
 		}
@@ -2160,19 +2548,40 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,
 		raw.insert(raw.end(), (const uint8_t *)chunk, (const uint8_t *)chunk + n);
 	}
 
-	/* Parse request line safely inside [0, hdr_end) */
+	/* Parse request line safely inside [0, hdr_end): reject NUL/control bytes & truncated paths */
 	size_t rl_end = 0u;
 	while (rl_end + 1u < hdr_end && !(raw[rl_end] == '\r' && raw[rl_end + 1u] == '\n')) {
+		unsigned char c = raw[rl_end];
+		if (c < 0x20u || c == 0x7fu) {
+			err_status_out = 400;
+			return false;
+		}
 		rl_end++;
 	}
-	std::string rline((const char *)raw.data(), rl_end);
-	char mbuf[16] = "", pbuf[256] = "";
-	if (sscanf(rline.c_str(), "%15s %255s", mbuf, pbuf) != 2) {
+	const char *rl = (const char *)raw.data();
+	size_t sp1 = 0u;
+	while (sp1 < rl_end && rl[sp1] != ' ') sp1++;
+	if (sp1 == 0u || sp1 > 15u || sp1 + 1u >= rl_end) {
 		err_status_out = 400;
 		return false;
 	}
-	method_out = mbuf;
-	path_out = pbuf;
+	size_t pstart = sp1 + 1u;
+	size_t sp2 = pstart;
+	while (sp2 < rl_end && rl[sp2] != ' ') sp2++;
+	size_t plen = sp2 - pstart;
+	if (plen == 0u || plen > 255u || rl[pstart] != '/') {
+		err_status_out = 400;
+		return false;
+	}
+	if (sp2 < rl_end) {
+		size_t vstart = sp2 + 1u;
+		if (rl_end - vstart < 7u || memcmp(rl + vstart, "HTTP/1.", 7u) != 0) {
+			err_status_out = 400;
+			return false;
+		}
+	}
+	method_out.assign(rl, sp1);
+	path_out.assign(rl + pstart, plen);
 
 	size_t content_len = 0u;
 	if (!rw_ani_parse_content_length((const char *)raw.data(), hdr_end, &content_len, &err_status_out)) {
@@ -2486,6 +2895,7 @@ main(int argc, char **argv)
 		perror("socket");
 		return 1;
 	}
+	rw_set_socket_flags(lfd);
 	int one = 1;
 	(void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
@@ -2519,6 +2929,7 @@ main(int argc, char **argv)
 		if (pr <= 0) continue;
 		int cfd = accept(lfd, NULL, NULL);
 		if (cfd < 0) continue;
+		rw_set_socket_flags(cfd);
 		handle_client(cfd);
 	}
 

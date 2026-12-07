@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,17 @@ def pick_cc() -> str:
         if p:
             return p
     raise RuntimeError("No host C compiler found")
+
+
+def pick_ccs() -> list[str]:
+    out: list[str] = []
+    for cand in ("clang", "gcc"):
+        p = shutil.which(cand)
+        if p and p not in out:
+            out.append(p)
+    if not out:
+        out.append(pick_cc())
+    return out
 
 
 def gate1_static_and_lf() -> None:
@@ -152,6 +164,11 @@ def gate1_static_and_lf() -> None:
     assert "rw_store_log_reset_on_boot" in mtxt and "rw_log_tee_appstored" in mtxt
     assert "O_NOFOLLOW | O_CLOEXEC" in mtxt and "S_ISREG(st.st_mode)" in mtxt
     assert "uncompressedSize" in mtxt and "uncompressed-size" in mtxt and "old_disk=%llu uncomp=%llu" in mtxt
+    # Wave 15 hardening invariants: bounded rolling log, sync HTTP timeout race guard, SecItem reentrancy guard, monotonic budget
+    assert "RW_STORE_LOG_TAIL_KEEP_BYTES" in mtxt and "rw_store_log_plan_write" in mtxt and "rw_store_log_tail_offset" in mtxt
+    assert "g_store_log_mu" in mtxt and "rw_sync_http_request" in mtxt and "g_sync_http_mu" in mtxt
+    assert "t_in_sapd_sign" in mtxt and "t_in_sec_item" in mtxt and "errSecUnimplemented" in mtxt
+    assert "g_metal_vfx_mu" in mtxt and "rw_monotonic_ms" in mtxt
     # Wave 9+11+12 regression guards: no bogus ipatool client header & no raw password fallback for X-Token in PART 4C
     assert "me.majd.ipatool" not in mtxt
     part4c_idx = mtxt.index("PART 4C")
@@ -191,6 +208,10 @@ def gate1_static_and_lf() -> None:
     assert "poll(&pfd, 1, -1)" in amtxt and "/shutdown" in amtxt
     assert "RW_V58_FPDEC_WATCH_LOGIC" in amtxt and "/v1/fairplay/status" in amtxt and "/v1/fairplay/scan" in amtxt
     assert "EVFILT_VNODE" in amtxt and "NOTE_WRITE" in amtxt
+    assert "rw_ani_parse_http_status_line" in amtxt and "rw_ani_decode_chunked_bounds" in amtxt and "rw_ani_skip_dns_name" in amtxt
+    assert "RW_FPDEC_MAX_DEBOUNCE_MS" in amtxt and "RW_FPDEC_COOLDOWN_MS" in amtxt and "RW_FPDEC_LOG_TAIL_KEEP_BYTES" in amtxt
+    assert "rw_fpdec_debounce_next_timeout_ms" in amtxt and "rw_fpdec_log_tail_offset" in amtxt
+    assert "rw_safe_nsstr" in amtxt and "rw_json_escape" in amtxt and "rw_set_socket_flags" in amtxt
     assert "annibale" not in amtxt.lower()
     fpdec_h = REPO / "userland/redwood_fpdec.h"
     fpdec_c = REPO / "userland/redwood_fpdec.c"
@@ -1169,6 +1190,12 @@ int main(void) {
     rw_dd_sha1((const uint8_t *)v56, strlen(v56), sha);
     assert(memcmp(sha, k_sha_56, 20u) == 0);
 
+    /* Wave 15: store_console.log rolling write planner & tail alignment */
+    assert(rw_store_log_plan_write(true, 0u, 64u, RW_STORE_LOG_MAX_BYTES) == RW_STORE_LOG_APPEND);
+    assert(rw_store_log_plan_write(true, RW_STORE_LOG_MAX_BYTES, 64u, RW_STORE_LOG_MAX_BYTES) == RW_STORE_LOG_ROTATE_KEEP_TAIL);
+    assert(rw_store_log_plan_write(false, 0u, 64u, RW_STORE_LOG_MAX_BYTES) == RW_STORE_LOG_SKIP);
+    assert(rw_store_log_tail_offset((const uint8_t *)"a\nb\nc\n", 6u, 3u) == 4u);
+
     puts("ASAN_AUTH_COMPAT_OK");
     return 0;
 }
@@ -1720,6 +1747,16 @@ int main(void) {
     assert(rw_prov_next_sid(&wrap) == 2u);
     uint32_t zero_c = 0u;
     assert(rw_prov_next_sid(&zero_c) == 1u);
+
+    /* Wave 15: status line, chunked bounds, and DNS name skipper sanity */
+    long st_code = 0;
+    assert(rw_ani_parse_http_status_line("HTTP/1.1 200 OK\r\n", 17u, &st_code) && st_code == 200);
+    uint8_t dec_b[16];
+    size_t dec_n = 0u;
+    assert(rw_ani_decode_chunked_bounds((const uint8_t *)"2\r\nok\r\n0\r\n\r\n", 12u, dec_b, sizeof(dec_b), &dec_n) && dec_n == 2u);
+    const uint8_t dn_ok[] = { 1, 'a', 0 };
+    size_t dn_next = 0u;
+    assert(rw_ani_skip_dns_name(dn_ok, sizeof(dn_ok), 0u, &dn_next) && dn_next == 3u);
 
     puts("ASAN_ANISETTED_HTTP_OK");
     return 0;
@@ -2421,6 +2458,316 @@ def gate2e_verify_store_install_live() -> None:
     print("  PASS: verify_store_install_live.py (all + series-all + serial-all + diff-all + bundle-all + --com7-retries + --verify-bundle + fleet_dashboard tree) verified")
 
 
+def gate2f_wave15_hardening_dual_cc_and_tsan() -> None:
+    print("[2f/3] Running Wave 15 dual-compiler ASan+strict-UBSan + 8-thread TSan hardening tests (rolling log, HTTP/chunked/DNS, kqueue debounce)...")
+    mtxt = STORE_M.read_text(encoding="utf-8")
+    s0 = mtxt.index("/* BEGIN RW_V54_AUTH_LOGIC */")
+    s1 = mtxt.index("/* END RW_V54_AUTH_LOGIC */", s0) + len("/* END RW_V54_AUTH_LOGIC */")
+    store_logic_c = mtxt[s0:s1]
+
+    amtxt = (REPO / "userland/redwood_anisetted.mm").read_text(encoding="utf-8")
+    h0 = amtxt.index("/* BEGIN RW_V55_ANISETTE_HTTP_LOGIC */")
+    h1 = amtxt.index("/* END RW_V55_ANISETTE_HTTP_LOGIC */", h0) + len("/* END RW_V55_ANISETTE_HTTP_LOGIC */")
+    http_logic_c = amtxt[h0:h1]
+    w0 = amtxt.index("/* BEGIN RW_V58_FPDEC_WATCH_LOGIC */")
+    w1 = amtxt.index("/* END RW_V58_FPDEC_WATCH_LOGIC */", w0) + len("/* END RW_V58_FPDEC_WATCH_LOGIC */")
+    watch_logic_c = amtxt[w0:w1]
+
+    common_hdr = (
+        "#define _POSIX_C_SOURCE 200809L\n"
+        "#define _DEFAULT_SOURCE 1\n"
+        "#include <assert.h>\n"
+        "#include <errno.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <limits.h>\n"
+        "#include <pthread.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "#include <sys/stat.h>\n"
+        "#include <unistd.h>\n\n"
+        + store_logic_c + "\n\n"
+        + http_logic_c + "\n\n"
+        + watch_logic_c + "\n\n"
+    )
+
+    asan_body = r"""
+static void roll_append_file(const char *path, const char *line, size_t len) {
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+    assert(fd >= 0);
+    struct stat st;
+    assert(fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0);
+    size_t cur = (size_t)st.st_size;
+    rw_store_log_action_t act = rw_store_log_plan_write(true, cur, len, RW_STORE_LOG_MAX_BYTES);
+    if (act == RW_STORE_LOG_APPEND) {
+        assert(lseek(fd, 0, SEEK_END) >= 0);
+        assert(write(fd, line, len) == (ssize_t)len);
+    } else if (act == RW_STORE_LOG_ROTATE_KEEP_TAIL) {
+        size_t keep_cap = (len < RW_STORE_LOG_TAIL_KEEP_BYTES) ? (RW_STORE_LOG_TAIL_KEEP_BYTES - len) : 0u;
+        size_t read_sz = (cur <= RW_STORE_LOG_MAX_BYTES) ? cur : RW_STORE_LOG_MAX_BYTES;
+        uint8_t *buf = (uint8_t *)malloc(read_sz);
+        assert(buf != NULL);
+        ssize_t got = pread(fd, buf, read_sz, (off_t)(cur - read_sz));
+        assert(got > 0);
+        size_t off = rw_store_log_tail_offset(buf, (size_t)got, keep_cap);
+        size_t tail_len = (size_t)got - off;
+        if (tail_len > 0u) {
+            assert(pwrite(fd, buf + off, tail_len, 0) == (ssize_t)tail_len);
+        }
+        free(buf);
+        assert(ftruncate(fd, (off_t)tail_len) == 0);
+        assert(lseek(fd, (off_t)tail_len, SEEK_SET) == (off_t)tail_len);
+        assert(write(fd, line, len) == (ssize_t)len);
+    }
+    assert(fstat(fd, &st) == 0 && (size_t)st.st_size <= RW_STORE_LOG_MAX_BYTES);
+    close(fd);
+}
+
+int main(void) {
+    /* 1. store_console.log bounded rolling write planner & tail alignment */
+    assert(rw_store_log_plan_write(false, 0u, 10u, 65536u) == RW_STORE_LOG_SKIP);
+    assert(rw_store_log_plan_write(true, 0u, 0u, 65536u) == RW_STORE_LOG_SKIP);
+    assert(rw_store_log_plan_write(true, 0u, 10u, 0u) == RW_STORE_LOG_SKIP);
+    assert(rw_store_log_plan_write(true, 0u, 65537u, 65536u) == RW_STORE_LOG_SKIP);
+    assert(rw_store_log_plan_write(true, 0u, 65536u, 65536u) == RW_STORE_LOG_APPEND);
+    assert(rw_store_log_plan_write(true, 65500u, 36u, 65536u) == RW_STORE_LOG_APPEND);
+    assert(rw_store_log_plan_write(true, 65500u, 37u, 65536u) == RW_STORE_LOG_ROTATE_KEEP_TAIL);
+    assert(rw_store_log_plan_write(true, SIZE_MAX, 32u, 65536u) == RW_STORE_LOG_ROTATE_KEEP_TAIL);
+
+    const char *sample = "line1\nline2\nline3\n";
+    assert(rw_store_log_tail_offset((const uint8_t *)sample, strlen(sample), 100u) == 0u);
+    assert(rw_store_log_tail_offset((const uint8_t *)sample, strlen(sample), 10u) == 12u); /* keeps "line3\n" */
+    assert(rw_store_log_tail_offset((const uint8_t *)"no_newline_data", 15u, 5u) == 10u);
+    assert(rw_store_log_tail_offset(NULL, 10u, 5u) == 10u);
+    assert(rw_fpdec_log_tail_offset((const uint8_t *)sample, strlen(sample), 10u) == 12u);
+
+    /* Real FS 64KB->32KB bounded rolling test: 2000 lines (~160KB total), strictly <= 64KB, retains latest */
+    char ldir[] = "/tmp/rw_roll_log_XXXXXX";
+    assert(mkdtemp(ldir) != NULL);
+    char lpath[256];
+    snprintf(lpath, sizeof(lpath), "%s/store_console.log", ldir);
+    for (int i = 0; i < 2000; i++) {
+        char ln[128];
+        int n = snprintf(ln, sizeof(ln), "redwood_store[appstored]: seq=%04d mescal signData:bag 20 -> 168 B\n", i);
+        assert(n > 0);
+        roll_append_file(lpath, ln, (size_t)n);
+    }
+    struct stat lst;
+    assert(stat(lpath, &lst) == 0 && lst.st_size > 0 && (size_t)lst.st_size <= RW_STORE_LOG_MAX_BYTES);
+    {
+        char *all = (char *)malloc((size_t)lst.st_size + 1u);
+        assert(all != NULL);
+        int rfd = open(lpath, O_RDONLY);
+        assert(rfd >= 0 && read(rfd, all, (size_t)lst.st_size) == lst.st_size);
+        close(rfd);
+        all[lst.st_size] = '\0';
+        assert(strncmp(all, "redwood_store[appstored]: seq=", 30u) == 0);
+        assert(strstr(all, "seq=1999 ") != NULL);
+        assert(strstr(all, "seq=0000 ") == NULL);
+        free(all);
+    }
+    unlink(lpath);
+    rmdir(ldir);
+
+    /* 2. redwood_anisetted HTTP status line parser */
+    long stc = 0;
+    assert(rw_ani_parse_http_status_line("HTTP/1.1 200 OK\r\nHost: a", 24u, &stc) && stc == 200);
+    assert(rw_ani_parse_http_status_line("HTTP/1.0 503 Service Unavailable", 32u, &stc) && stc == 503);
+    assert(rw_ani_parse_http_status_line("HTTP/1.1 404", 12u, &stc) && stc == 404);
+    assert(!rw_ani_parse_http_status_line("HTTP/1.1 099 Bad", 16u, &stc));
+    assert(!rw_ani_parse_http_status_line("HTTP/1.1 2000 Bad", 17u, &stc));
+    assert(!rw_ani_parse_http_status_line("HTTP/2.0 200 OK", 15u, &stc));
+    assert(!rw_ani_parse_http_status_line("HTTP/1.1 20a OK", 15u, &stc));
+    assert(!rw_ani_parse_http_status_line("SHORT", 5u, &stc));
+    assert(!rw_ani_parse_http_status_line(NULL, 12u, &stc));
+
+    /* 3. Chunked decoder bounds & overflow safety */
+    uint8_t out[64];
+    size_t out_len = 0u;
+    const char *c_ok = "5;ext=1\r\nHello\r\n6\r\n World\r\n0\r\n\r\n";
+    assert(rw_ani_decode_chunked_bounds((const uint8_t *)c_ok, strlen(c_ok), out, sizeof(out), &out_len));
+    assert(out_len == 11u && memcmp(out, "Hello World", 11u) == 0);
+    const char *c_empty = "0\r\n\r\n";
+    assert(rw_ani_decode_chunked_bounds((const uint8_t *)c_empty, strlen(c_empty), out, sizeof(out), &out_len) && out_len == 0u);
+    const char *c_ovf = "ffffffffffffffff\r\nA\r\n0\r\n\r\n";
+    assert(!rw_ani_decode_chunked_bounds((const uint8_t *)c_ovf, strlen(c_ovf), out, sizeof(out), &out_len));
+    const char *c_trunc = "5\r\nHel";
+    assert(!rw_ani_decode_chunked_bounds((const uint8_t *)c_trunc, strlen(c_trunc), out, sizeof(out), &out_len));
+    const char *c_badcrlf = "2\r\nABXX0\r\n\r\n";
+    assert(!rw_ani_decode_chunked_bounds((const uint8_t *)c_badcrlf, strlen(c_badcrlf), out, sizeof(out), &out_len));
+    const char *c_nohex = "XYZ\r\n";
+    assert(!rw_ani_decode_chunked_bounds((const uint8_t *)c_nohex, strlen(c_nohex), out, sizeof(out), &out_len));
+    assert(!rw_ani_decode_chunked_bounds((const uint8_t *)c_ok, strlen(c_ok), out, 4u, &out_len));
+
+    /* 4. DNS name skipper bounds & compression pointer checks */
+    const uint8_t dns_ok[] = { 3, 'g', 's', 'a', 5, 'a', 'p', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0 };
+    size_t nxt = 0u;
+    assert(rw_ani_skip_dns_name(dns_ok, sizeof(dns_ok), 0u, &nxt) && nxt == sizeof(dns_ok));
+    const uint8_t dns_ptr[] = { 3, 'g', 's', 'a', 0xc0, 0x0c };
+    assert(rw_ani_skip_dns_name(dns_ptr, sizeof(dns_ptr), 0u, &nxt) && nxt == sizeof(dns_ptr));
+    const uint8_t dns_trunc_ptr[] = { 0xc0 };
+    assert(!rw_ani_skip_dns_name(dns_trunc_ptr, sizeof(dns_trunc_ptr), 0u, &nxt));
+    const uint8_t dns_bad_tag[] = { 0x40, 0x00 };
+    assert(!rw_ani_skip_dns_name(dns_bad_tag, sizeof(dns_bad_tag), 0u, &nxt));
+    const uint8_t dns_oob[] = { 10, 'a', 'b', 'c' };
+    assert(!rw_ani_skip_dns_name(dns_oob, sizeof(dns_oob), 0u, &nxt));
+
+    /* 5. FairPlay kqueue dual-window debounce + anti-starvation + cooldown + overflow immunity */
+    rw_fpdec_debounce_t deb;
+    rw_fpdec_debounce_init(&deb);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 1000LL) == -1LL);
+    rw_fpdec_debounce_on_event(&deb, 1000LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 1000LL) == 1500LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 2000LL) == 500LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 2500LL) == 0LL);
+    /* Continuous burst: anti-starvation cap triggers at first_event_ms + 10000 = 11000 */
+    for (int64_t t = 1500LL; t <= 10500LL; t += 500LL) {
+        rw_fpdec_debounce_on_event(&deb, t);
+    }
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 10500LL) == 500LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 11000LL) == 0LL);
+    /* Post-scan cooldown enforces 3000ms spacing */
+    rw_fpdec_debounce_on_scan_done(&deb, 11000LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 11000LL) == -1LL);
+    rw_fpdec_debounce_on_event(&deb, 11100LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 11100LL) == 2900LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 13999LL) == 1LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 14000LL) == 0LL);
+    /* Clock rollback & INT64_MAX boundary safety (zero signed overflow) */
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, 500LL) == 0LL);
+    rw_fpdec_debounce_init(&deb);
+    rw_fpdec_debounce_on_event(&deb, INT64_MAX - 10LL);
+    assert(rw_fpdec_debounce_next_timeout_ms(&deb, INT64_MAX) == 1490LL);
+
+    puts("WAVE15_STORE_ANI_ASAN_PASS");
+    return 0;
+}
+"""
+
+    tsan_body = r"""
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_prov_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_prov_slot_meta_t g_slots[RW_ANI_MAX_PROV_SESSIONS];
+static uint32_t g_sid_ctr = 1u;
+static char g_tsan_log[256];
+
+static void *tsan_worker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    rw_fpdec_debounce_t deb;
+    rw_fpdec_debounce_init(&deb);
+    for (int i = 0; i < 160; i++) {
+        /* 1. Concurrent rolling store_console.log writes */
+        char ln[96];
+        int n = snprintf(ln, sizeof(ln), "redwood_store[appstored]: tid=%d iter=%03d mescal OK\n", tid, i);
+        assert(n > 0);
+        pthread_mutex_lock(&g_log_mu);
+        int fd = open(g_tsan_log, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
+        assert(fd >= 0);
+        struct stat st;
+        assert(fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
+        size_t cur = (size_t)st.st_size;
+        rw_store_log_action_t act = rw_store_log_plan_write(true, cur, (size_t)n, RW_STORE_LOG_MAX_BYTES);
+        if (act == RW_STORE_LOG_APPEND) {
+            assert(lseek(fd, 0, SEEK_END) >= 0);
+            assert(write(fd, ln, (size_t)n) == (ssize_t)n);
+        } else if (act == RW_STORE_LOG_ROTATE_KEEP_TAIL) {
+            size_t keep_cap = RW_STORE_LOG_TAIL_KEEP_BYTES - (size_t)n;
+            uint8_t *buf = (uint8_t *)malloc(cur);
+            assert(buf != NULL);
+            ssize_t got = pread(fd, buf, cur, 0);
+            assert(got > 0);
+            size_t off = rw_store_log_tail_offset(buf, (size_t)got, keep_cap);
+            size_t tlen = (size_t)got - off;
+            if (tlen > 0u) assert(pwrite(fd, buf + off, tlen, 0) == (ssize_t)tlen);
+            free(buf);
+            assert(ftruncate(fd, (off_t)tlen) == 0);
+            assert(lseek(fd, (off_t)tlen, SEEK_SET) == (off_t)tlen);
+            assert(write(fd, ln, (size_t)n) == (ssize_t)n);
+        }
+        assert(fstat(fd, &st) == 0 && (size_t)st.st_size <= RW_STORE_LOG_MAX_BYTES);
+        close(fd);
+        pthread_mutex_unlock(&g_log_mu);
+
+        /* 2. Concurrent provisioning session slot churn */
+        int64_t now = 1000LL + (int64_t)(i * 2);
+        pthread_mutex_lock(&g_prov_mu);
+        (void)rw_prov_sweep_expired(g_slots, RW_ANI_MAX_PROV_SESSIONS, now);
+        size_t slot = rw_prov_pick_slot(g_slots, RW_ANI_MAX_PROV_SESSIONS, now);
+        uint32_t sid = rw_prov_next_sid(&g_sid_ctr);
+        uint64_t dsid = 50000ULL + (uint64_t)(tid * 1000 + i);
+        g_slots[slot].session_id = sid;
+        g_slots[slot].dsid = dsid;
+        g_slots[slot].created_at = now;
+        g_slots[slot].is_store_amd = false;
+        g_slots[slot].active = true;
+        int found = rw_prov_find_slot(g_slots, RW_ANI_MAX_PROV_SESSIONS, sid, dsid, false, now);
+        assert(found == (int)slot);
+        pthread_mutex_unlock(&g_prov_mu);
+
+        /* 3. Per-thread debounce & chunked/DNS parsing */
+        rw_fpdec_debounce_on_event(&deb, now * 1000LL);
+        (void)rw_fpdec_debounce_next_timeout_ms(&deb, now * 1000LL + 100LL);
+        uint8_t dec[32];
+        size_t dlen = 0u;
+        const char *chk = "4\r\ntest\r\n0\r\n\r\n";
+        assert(rw_ani_decode_chunked_bounds((const uint8_t *)chk, strlen(chk), dec, sizeof(dec), &dlen) && dlen == 4u);
+    }
+    return NULL;
+}
+
+int main(void) {
+    char dir[] = "/tmp/rw_store_tsan_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    snprintf(g_tsan_log, sizeof(g_tsan_log), "%s/store_console.log", dir);
+    memset(g_slots, 0, sizeof(g_slots));
+
+    pthread_t th[8];
+    for (int i = 0; i < 8; i++) {
+        assert(pthread_create(&th[i], NULL, tsan_worker, (void *)(intptr_t)i) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+    struct stat st;
+    assert(stat(g_tsan_log, &st) == 0 && st.st_size > 0 && (size_t)st.st_size <= RW_STORE_LOG_MAX_BYTES);
+    unlink(g_tsan_log);
+    rmdir(dir);
+    puts("WAVE15_STORE_ANI_TSAN_PASS");
+    return 0;
+}
+"""
+
+    for cc in pick_ccs():
+        with tempfile.TemporaryDirectory() as td:
+            src_a = Path(td) / "t_w15_asan.c"
+            exe_a = Path(td) / "t_w15_asan"
+            src_a.write_text(common_hdr + asan_body, encoding="utf-8")
+            flags_a = ["-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror"]
+            if os.name != "nt":
+                flags_a += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+            subprocess.run([cc, *flags_a, str(src_a), "-o", str(exe_a)], check=True)
+            ra = subprocess.run([str(exe_a)], capture_output=True, text=True, check=True)
+            assert "WAVE15_STORE_ANI_ASAN_PASS" in ra.stdout
+
+            if os.name != "nt":
+                src_t = Path(td) / "t_w15_tsan.c"
+                exe_t = Path(td) / "t_w15_tsan"
+                src_t.write_text(common_hdr + tsan_body, encoding="utf-8")
+                flags_t = [
+                    "-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-function", "-Werror",
+                    "-pthread", "-fsanitize=thread", "-fno-omit-frame-pointer",
+                ]
+                subprocess.run([cc, *flags_t, str(src_t), "-o", str(exe_t)], check=True)
+                tsan_cmd = ["setarch", platform.machine(), "-R", str(exe_t)] if shutil.which("setarch") else [str(exe_t)]
+                rt = subprocess.run(tsan_cmd, capture_output=True, text=True)
+                assert rt.returncode == 0, f"t_w15_tsan ({cc}) failed ({rt.returncode}):\n{rt.stdout}\n{rt.stderr}"
+                assert "WAVE15_STORE_ANI_TSAN_PASS" in rt.stdout
+        print(f"  PASS: Wave 15 ASan+strict-UBSan + 8-thread TSan ({Path(cc).name}) verified")
+
+
 def gate3_pack_ast_check() -> None:
     print("[3/3] Checking pack_t155_full_platform.py AST & patch_akd_plist sanitizer...")
     import ast
@@ -2565,6 +2912,7 @@ def main() -> int:
     gate2c2_asan_store_50k_fuzz(cc)
     gate2d_asan_anisetted_http(cc)
     gate2e_verify_store_install_live()
+    gate2f_wave15_hardening_dual_cc_and_tsan()
     gate3_pack_ast_check()
     print("TEST_STORE26_HOST_PASS")
     return 0

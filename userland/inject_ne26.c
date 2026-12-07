@@ -74,11 +74,20 @@ rw_ne_parse_flag_text(const char *buf, size_t len)
 	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
 		i++;
 	}
-	while (i < len && n + 1 < sizeof(tok) &&
+	while (i < len &&
 	       buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n' && buf[i] != '\0') {
+		if (n + 1 >= sizeof(tok)) {
+			return false;
+		}
 		tok[n++] = buf[i++];
 	}
 	tok[n] = '\0';
+	while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
+		i++;
+	}
+	if (i != len) {
+		return false;
+	}
 	return strcmp(tok, "1") == 0 ||
 	       strcmp(tok, "on") == 0 ||
 	       strcmp(tok, "ON") == 0 ||
@@ -136,7 +145,7 @@ rw_ne_validate_flag_stat(mode_t mode, uid_t uid, off_t size, uid_t expected_uid)
 static inline bool
 rw_ne_read_flag_file_uid(const char *path, uid_t expected_uid)
 {
-	char buf[32];
+	char buf[RW_NE_FLAG_MAX_BYTES + 2];
 	struct stat st;
 	int fd;
 	size_t total = 0;
@@ -145,7 +154,7 @@ rw_ne_read_flag_file_uid(const char *path, uid_t expected_uid)
 		return false;
 	}
 	do {
-		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
 	} while (fd < 0 && errno == EINTR);
 	if (fd < 0) {
 		return false;
@@ -155,8 +164,8 @@ rw_ne_read_flag_file_uid(const char *path, uid_t expected_uid)
 		close(fd);
 		return false;
 	}
-	while (total < sizeof(buf) - 1u) {
-		ssize_t r = read(fd, buf + total, (sizeof(buf) - 1u) - total);
+	while (total < (size_t)RW_NE_FLAG_MAX_BYTES + 1u) {
+		ssize_t r = read(fd, buf + total, ((size_t)RW_NE_FLAG_MAX_BYTES + 1u) - total);
 		if (r < 0) {
 			if (errno == EINTR) {
 				continue;
@@ -170,7 +179,7 @@ rw_ne_read_flag_file_uid(const char *path, uid_t expected_uid)
 		total += (size_t)r;
 	}
 	close(fd);
-	if (total == 0) {
+	if (total == 0 || total > (size_t)RW_NE_FLAG_MAX_BYTES) {
 		return false;
 	}
 	buf[total] = '\0';
@@ -205,9 +214,11 @@ static volatile int g_log_count = 0;
 static pthread_mutex_t g_mkb_lock = PTHREAD_MUTEX_INITIALIZER;
 static rw_mkb_lock_state_fn_t g_mkb_fn = NULL;
 static volatile int g_mkb_resolved = 0;
+static int g_mkb_fail_count = 0;
 static pthread_mutex_t g_la_lock = PTHREAD_MUTEX_INITIALIZER;
 static Class g_la_ctx_cls = Nil;
 static volatile int g_la_resolved = 0;
+static _Thread_local int t_in_ne_hook = 0;
 
 static void
 rw_ne_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -229,9 +240,10 @@ rw_ne_log(const char *fmt, ...)
 	if (n >= (int)sizeof(line)) {
 		n = (int)sizeof(line) - 1;
 	}
-	fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK);
+	fd = open("/dev/console", O_WRONLY | O_APPEND | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 	if (fd >= 0) {
-		(void)write(fd, line, (size_t)n);
+		ssize_t wr = write(fd, line, (size_t)n);
+		(void)wr;
 		close(fd);
 	}
 }
@@ -256,8 +268,16 @@ rw_ne_query_mkb_lock_state(void)
 			void *h = dlopen("/System/Library/PrivateFrameworks/MobileKeyBag.framework/MobileKeyBag",
 			    RTLD_LAZY | RTLD_LOCAL);
 			rw_mkb_lock_state_fn_t p = h != NULL ? (rw_mkb_lock_state_fn_t)dlsym(h, "MKBGetDeviceLockState") : NULL;
-			__atomic_store_n(&g_mkb_fn, p, __ATOMIC_RELEASE);
-			__atomic_store_n(&g_mkb_resolved, 1, __ATOMIC_RELEASE);
+			if (p != NULL) {
+				__atomic_store_n(&g_mkb_fn, p, __ATOMIC_RELEASE);
+				__atomic_store_n(&g_mkb_resolved, 1, __ATOMIC_RELEASE);
+			} else {
+				/* Bounded retry cap prevents both permanent failure on transient dlopen error and dlopen storms. */
+				g_mkb_fail_count++;
+				if (g_mkb_fail_count >= 3) {
+					__atomic_store_n(&g_mkb_resolved, 1, __ATOMIC_RELEASE);
+				}
+			}
 		}
 		pthread_mutex_unlock(&g_mkb_lock);
 	}
@@ -303,30 +323,44 @@ rw_ne_alloc_init_la_context(void)
 static bool
 rw_ne_cfstr_to_cstr(id obj, char *out, size_t cap)
 {
+	if (out != NULL && cap > 0) {
+		out[0] = '\0';
+	}
 	if (obj == nil || out == NULL || cap < 2) {
 		return false;
 	}
 	if (CFGetTypeID((CFTypeRef)obj) != CFStringGetTypeID()) {
 		return false;
 	}
-	return CFStringGetCString((CFStringRef)obj, out, (CFIndex)cap, kCFStringEncodingUTF8) != false;
+	if (!CFStringGetCString((CFStringRef)obj, out, (CFIndex)cap, kCFStringEncodingUTF8)) {
+		out[0] = '\0';
+		return false;
+	}
+	return true;
 }
 
 static BOOL
 hook_should_prompt_local_auth(id self, SEL _cmd)
 {
 	IMP orig_imp = __atomic_load_n(&g_orig_should_prompt, __ATOMIC_ACQUIRE);
-	BOOL orig = orig_imp != NULL ? ((rw_should_prompt_fn_t)orig_imp)(self, _cmd) : YES;
 
+	if (t_in_ne_hook > 0) {
+		return orig_imp != NULL ? ((rw_should_prompt_fn_t)orig_imp)(self, _cmd) : YES;
+	}
+	t_in_ne_hook++;
+	BOOL orig = orig_imp != NULL ? ((rw_should_prompt_fn_t)orig_imp)(self, _cmd) : YES;
 	if (!orig) {
+		t_in_ne_hook--;
 		return NO;
 	}
 	if (!rw_ne_compat_flag_enabled()) {
+		t_in_ne_hook--;
 		return YES;
 	}
 
 	int lock_state = rw_ne_query_mkb_lock_state();
 	if (lock_state != RW_MKB_LOCK_DISABLED) {
+		t_in_ne_hook--;
 		return YES;
 	}
 
@@ -360,18 +394,25 @@ hook_should_prompt_local_auth(id self, SEL _cmd)
 		}
 	}
 	objc_autoreleasePoolPop(pool);
+	t_in_ne_hook--;
 	return skip ? NO : YES;
 }
 
 static bool
 rw_ne_hook_class_method(const char *cls_name, const char *sel_name, IMP replacement, IMP *orig_out)
 {
-	Class cls = objc_getClass(cls_name);
-	SEL sel = sel_registerName(sel_name);
+	Class cls;
+	SEL sel;
 	Method m;
 	Class meta;
 	Class super_meta;
+	IMP cur_imp;
 
+	if (cls_name == NULL || sel_name == NULL || replacement == NULL) {
+		return false;
+	}
+	cls = objc_getClass(cls_name);
+	sel = sel_registerName(sel_name);
 	if (cls == Nil) {
 		return false;
 	}
@@ -379,14 +420,24 @@ rw_ne_hook_class_method(const char *cls_name, const char *sel_name, IMP replacem
 	if (m == NULL) {
 		return false;
 	}
+	cur_imp = method_getImplementation(m);
+	if (cur_imp == replacement) {
+		return true;
+	}
 	meta = object_getClass((id)cls);
+	if (meta == Nil) {
+		return false;
+	}
 	super_meta = class_getSuperclass(meta);
 	if (super_meta != Nil && class_getInstanceMethod(super_meta, sel) == m) {
-		IMP super_imp = method_getImplementation(m);
-		__atomic_store_n(orig_out, super_imp, __ATOMIC_RELEASE);
+		if (orig_out != NULL) {
+			__atomic_store_n(orig_out, cur_imp, __ATOMIC_RELEASE);
+		}
 		return class_addMethod(meta, sel, replacement, method_getTypeEncoding(m)) != NO;
 	}
-	__atomic_store_n(orig_out, method_getImplementation(m), __ATOMIC_RELEASE);
+	if (orig_out != NULL) {
+		__atomic_store_n(orig_out, cur_imp, __ATOMIC_RELEASE);
+	}
 	method_setImplementation(m, replacement);
 	return true;
 }

@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Wave 15 host ASan+strict-UBSan + 8-thread TSan + arm64e cross-compile hardening gate for redwood_fpdec.{c,h}."""
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+FPDEC_C = REPO / "userland/redwood_fpdec.c"
+FPDEC_H = REPO / "userland/redwood_fpdec.h"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_fairplay_fpdec_host as fp_oracle  # noqa: E402
+
+
+def pick_ccs() -> list[str]:
+    out: list[str] = []
+    for cand in ("clang", "gcc"):
+        p = shutil.which(cand)
+        if p and p not in out:
+            out.append(p)
+    if not out:
+        p = shutil.which("cc")
+        if p:
+            out.append(p)
+    if not out:
+        raise RuntimeError("No host C compiler found")
+    return out
+
+
+def c_arr(name: str, data: bytes) -> str:
+    body = ",".join(f"0x{b:02x}u" for b in data)
+    return f"static const uint8_t {name}[{len(data)}] = {{ {body} }};\n"
+
+
+def build_embedded_vectors() -> str:
+    cred = bytes.fromhex("4142434445464748494a4b4c4d4e4f50")
+    work16 = bytes.fromhex("a1b2c3d4e5f60718293a4b5c6d7e8f90")
+    sinf = fp_oracle.build_synthetic_sinf(cred, work16, 0x11223344, 0x55667788, 88)
+
+    # 1. Valid encrypted Mach-O WITH LC_CODE_SIGNATURE + matching SUPF v3
+    plain_sig, sig_payload = fp_oracle.build_synthetic_thin_macho(2, 4096, 2, cryptid=1, include_codesig=True, seed_tag=b"W15SIG")
+    enc_sig, supf_v3_sig, _ = fp_oracle.encrypt_macho_slices(
+        plain_sig, [(0, 2, 4096, 2, sig_payload)], work16, b"w15_sig"
+    )
+    plain_sig_clear, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 2, cryptid=0, include_codesig=True, seed_tag=b"W15SIG")
+
+    # 2. Encrypted Mach-O WITHOUT LC_CODE_SIGNATURE paired with SUPF v3 carrying non-zero sig_sha1 -> must FAIL CLOSED
+    plain_nosig, _ = fp_oracle.build_synthetic_thin_macho(2, 4096, 1, cryptid=1, include_codesig=False, seed_tag=b"W15NOSIG")
+    enc_nosig, _, _ = fp_oracle.encrypt_macho_slices(
+        plain_nosig, [(0, 2, 4096, 1, b"")], work16, b"w15_nosig"
+    )
+    fake_rec = hashlib.sha256(b"w15_nosig_rec").digest()
+    supf_v3_req_sig = fp_oracle.build_synthetic_supf(3, [(fp_oracle.ARM64_CPU, 2, [fake_rec], b"\x77" * 20)])
+
+    return (
+        c_arr("k_cred", cred)
+        + c_arr("k_sinf", sinf)
+        + c_arr("k_enc_sig", enc_sig)
+        + c_arr("k_plain_sig", plain_sig_clear)
+        + c_arr("k_supf_v3_sig", supf_v3_sig)
+        + c_arr("k_enc_nosig", enc_nosig)
+        + c_arr("k_supf_v3_req_sig", supf_v3_req_sig)
+    )
+
+
+def gate1_static_and_lf() -> None:
+    print("[1/4] Checking pure LF, zero PrivateFrameworks, and Wave 15 fpdec hardening invariants...")
+    for p in (FPDEC_C, FPDEC_H):
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"CR byte found in {p}"
+        assert b"annibale" not in raw.lower(), f"Forbidden string in {p}"
+    htxt = FPDEC_H.read_text(encoding="utf-8")
+    ctxt = FPDEC_C.read_text(encoding="utf-8")
+    assert "RW_FPDEC_MAX_SIG_BYTES" in htxt
+    assert "/PrivateFrameworks/" not in ctxt and "/PrivateFrameworks/" not in htxt
+    assert "g_fpdec_tmp_seq" in ctxt and "O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC" in ctxt
+    assert "O_NONBLOCK" in ctxt and "ends_with_ci" in ctxt
+    assert "st.st_mode & (mode_t)0777u" in ctxt
+    print("  PASS: static & LF invariants verified")
+
+
+def gate2_asan_ubsan_boundaries(cc: str, vec_c: str) -> None:
+    print(f"[2/4] ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, perms & FIFO gate...")
+    c_code = (
+        "#define _POSIX_C_SOURCE 200809L\n"
+        "#define _DEFAULT_SOURCE 1\n"
+        "#include <assert.h>\n"
+        "#include <errno.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "#include <sys/stat.h>\n"
+        "#include <unistd.h>\n"
+        '#include "redwood_fpdec.h"\n\n'
+        + vec_c
+        + r"""
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v);
+}
+static void put_be64(uint8_t *p, uint64_t v) {
+    put_be32(p, (uint32_t)(v >> 32));
+    put_be32(p + 4, (uint32_t)(v & 0xffffffffu));
+}
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v);       p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+int main(void) {
+    /* 1. API NULL & struct bounds guards */
+    uint8_t b16[16] = {0};
+    assert(rw_fpdec_aes128_ecb_encrypt(NULL, b16, b16) != 0);
+    assert(rw_fpdec_aes128_cbc_decrypt(b16, b16, b16, b16, 15u) != 0);
+    assert(rw_fpdec_aes128_cbc_decrypt(NULL, b16, b16, b16, 16u) != 0);
+    rw_fpdec_md5(NULL, 10u, NULL);
+    rw_fpdec_sha1(NULL, 10u, NULL);
+    rw_fpdec_page_fold(NULL, NULL);
+    rw_fpdec_cred_t bad_c;
+    rw_fpdec_sinf_t bad_s;
+    memset(&bad_c, 0, sizeof(bad_c));
+    memset(&bad_s, 0, sizeof(bad_s));
+    bad_c.kind = RW_FPDEC_CRED_RAW16;
+    bad_s.priv_len = 64u;
+    bad_s.name_trim_len = 999u;
+    assert(rw_fpdec_derive_work16(&bad_c, &bad_s, b16) == RW_FPDEC_ERR_INVALID_ARG);
+    bad_s.name_trim_len = 4u;
+    bad_s.righ_len = 999u;
+    assert(rw_fpdec_derive_work16(&bad_c, &bad_s, b16) == RW_FPDEC_ERR_INVALID_ARG);
+
+    /* 2. Malformed Thin Mach-O rejection matrix */
+    uint8_t m[8256];
+    rw_fpdec_macho_t parsed;
+
+    /* 2a. cryptoff < 32 + sizeofcmds (overlaps load commands) */
+    memset(m, 0, sizeof(m));
+    put_le32(m + 0, 0xFEEDFACFu);
+    put_le32(m + 4, RW_FPDEC_CPU_TYPE_ARM64);
+    put_le32(m + 16, 1u);
+    put_le32(m + 20, 24u);
+    put_le32(m + 32, 0x2cu);
+    put_le32(m + 36, 24u);
+    put_le32(m + 40, 32u); /* overlaps [32, 56) */
+    put_le32(m + 44, 4096u);
+    put_le32(m + 48, 1u);
+    assert(rw_fpdec_parse_macho_buf(m, sizeof(m), &parsed) == RW_FPDEC_ERR_BOUNDS);
+
+    /* 2b. Unaligned cmdsize */
+    memset(m, 0, sizeof(m));
+    put_le32(m + 0, 0xFEEDFACFu);
+    put_le32(m + 4, RW_FPDEC_CPU_TYPE_ARM64);
+    put_le32(m + 16, 1u);
+    put_le32(m + 20, 25u);
+    put_le32(m + 32, 0x2cu);
+    put_le32(m + 36, 25u);
+    assert(rw_fpdec_parse_macho_buf(m, sizeof(m), &parsed) == RW_FPDEC_ERR_FORMAT);
+
+    /* 2c. Truncated LC_CODE_SIGNATURE (csz < 16) */
+    memset(m, 0, sizeof(m));
+    put_le32(m + 0, 0xFEEDFACFu);
+    put_le32(m + 4, RW_FPDEC_CPU_TYPE_ARM64);
+    put_le32(m + 16, 1u);
+    put_le32(m + 20, 12u);
+    put_le32(m + 32, 0x1du);
+    put_le32(m + 36, 12u);
+    assert(rw_fpdec_parse_macho_buf(m, sizeof(m), &parsed) == RW_FPDEC_ERR_FORMAT);
+
+    /* 2d. Duplicate LC_CODE_SIGNATURE */
+    memset(m, 0, sizeof(m));
+    put_le32(m + 0, 0xFEEDFACFu);
+    put_le32(m + 4, RW_FPDEC_CPU_TYPE_ARM64);
+    put_le32(m + 16, 2u);
+    put_le32(m + 20, 32u);
+    put_le32(m + 32, 0x1du); put_le32(m + 36, 16u); put_le32(m + 40, 8192u); put_le32(m + 44, 32u);
+    put_le32(m + 48, 0x1du); put_le32(m + 52, 16u); put_le32(m + 56, 8192u); put_le32(m + 60, 32u);
+    assert(rw_fpdec_parse_macho_buf(m, sizeof(m), &parsed) == RW_FPDEC_ERR_FORMAT);
+
+    /* 2e. Encrypted region overlapping LC_CODE_SIGNATURE */
+    memset(m, 0, sizeof(m));
+    put_le32(m + 0, 0xFEEDFACFu);
+    put_le32(m + 4, RW_FPDEC_CPU_TYPE_ARM64);
+    put_le32(m + 16, 2u);
+    put_le32(m + 20, 40u);
+    put_le32(m + 32, 0x2cu); put_le32(m + 36, 24u); put_le32(m + 40, 4096u); put_le32(m + 44, 4096u); put_le32(m + 48, 1u);
+    put_le32(m + 56, 0x1du); put_le32(m + 60, 16u); put_le32(m + 64, 8000u); put_le32(m + 68, 128u);
+    assert(rw_fpdec_parse_macho_buf(m, sizeof(m), &parsed) == RW_FPDEC_ERR_BOUNDS);
+
+    /* 2f. LC_CODE_SIGNATURE OOB beyond slice size */
+    memset(m, 0, sizeof(m));
+    put_le32(m + 0, 0xFEEDFACFu);
+    put_le32(m + 4, RW_FPDEC_CPU_TYPE_ARM64);
+    put_le32(m + 16, 1u);
+    put_le32(m + 20, 16u);
+    put_le32(m + 32, 0x1du); put_le32(m + 36, 16u); put_le32(m + 40, 8192u); put_le32(m + 44, 1024u);
+    assert(rw_fpdec_parse_macho_buf(m, sizeof(m), &parsed) == RW_FPDEC_ERR_BOUNDS);
+
+    /* 3. Malformed FAT32 & FAT64 rejection matrix */
+    uint8_t fat[16384];
+
+    /* 3a. FAT32 slice overlapping FAT header (off = 8 < 28) */
+    memset(fat, 0, sizeof(fat));
+    put_be32(fat + 0, 0xCAFEBABEu);
+    put_be32(fat + 4, 1u);
+    put_be32(fat + 8, RW_FPDEC_CPU_TYPE_ARM64);
+    put_be32(fat + 16, 8u);
+    put_be32(fat + 20, 4096u);
+    assert(rw_fpdec_parse_macho_buf(fat, sizeof(fat), &parsed) == RW_FPDEC_ERR_BOUNDS);
+
+    /* 3b. FAT32 mutually overlapping slices */
+    memset(fat, 0, sizeof(fat));
+    put_be32(fat + 0, 0xCAFEBABEu);
+    put_be32(fat + 4, 2u);
+    put_be32(fat + 8, RW_FPDEC_CPU_TYPE_ARM64); put_be32(fat + 12, 0u); put_be32(fat + 16, 4096u); put_be32(fat + 20, 4096u);
+    put_be32(fat + 28, RW_FPDEC_CPU_TYPE_ARM64); put_be32(fat + 32, 2u); put_be32(fat + 36, 6144u); put_be32(fat + 40, 4096u);
+    put_le32(fat + 4096, 0xFEEDFACFu); put_le32(fat + 4100, RW_FPDEC_CPU_TYPE_ARM64); put_le32(fat + 4104, 0u);
+    assert(rw_fpdec_parse_macho_buf(fat, sizeof(fat), &parsed) == RW_FPDEC_ERR_BOUNDS);
+
+    /* 3c. FAT32 duplicate (cpu_type, cpu_subtype) arm64 slices */
+    memset(fat, 0, sizeof(fat));
+    put_be32(fat + 0, 0xCAFEBABEu);
+    put_be32(fat + 4, 2u);
+    put_be32(fat + 8, RW_FPDEC_CPU_TYPE_ARM64); put_be32(fat + 12, 2u); put_be32(fat + 16, 4096u); put_be32(fat + 20, 4096u);
+    put_be32(fat + 28, RW_FPDEC_CPU_TYPE_ARM64); put_be32(fat + 32, 2u); put_be32(fat + 36, 8192u); put_be32(fat + 40, 4096u);
+    put_le32(fat + 4096, 0xFEEDFACFu); put_le32(fat + 4100, RW_FPDEC_CPU_TYPE_ARM64); put_le32(fat + 4104, 2u);
+    put_le32(fat + 8192, 0xFEEDFACFu); put_le32(fat + 8196, RW_FPDEC_CPU_TYPE_ARM64); put_le32(fat + 8200, 2u);
+    assert(rw_fpdec_parse_macho_buf(fat, sizeof(fat), &parsed) == RW_FPDEC_ERR_FORMAT);
+
+    /* 3d. FAT64 overlapping slices */
+    memset(fat, 0, sizeof(fat));
+    put_be32(fat + 0, 0xCAFEBABFu);
+    put_be32(fat + 4, 2u);
+    put_be32(fat + 8, RW_FPDEC_CPU_TYPE_ARM64); put_be32(fat + 12, 0u); put_be64(fat + 16, 4096ULL); put_be64(fat + 24, 4096ULL);
+    put_be32(fat + 40, RW_FPDEC_CPU_TYPE_ARM64); put_be32(fat + 44, 2u); put_be64(fat + 48, 8000ULL); put_be64(fat + 56, 4096ULL);
+    put_le32(fat + 4096, 0xFEEDFACFu); put_le32(fat + 4100, RW_FPDEC_CPU_TYPE_ARM64); put_le32(fat + 4104, 0u);
+    assert(rw_fpdec_parse_macho_buf(fat, sizeof(fat), &parsed) == RW_FPDEC_ERR_BOUNDS);
+
+    /* 4. SUPF v3 fail-closed sig_binding when Mach-O lacks LC_CODE_SIGNATURE */
+    rw_fpdec_cred_t cred;
+    assert(rw_fpdec_parse_cred(k_cred, sizeof(k_cred), &cred) == RW_FPDEC_OK);
+    uint8_t *nosig_copy = (uint8_t *)malloc(sizeof(k_enc_nosig));
+    assert(nosig_copy != NULL);
+    memcpy(nosig_copy, k_enc_nosig, sizeof(k_enc_nosig));
+    uint64_t pages = 0ULL;
+    assert(rw_fpdec_decrypt_buffer(nosig_copy, sizeof(k_enc_nosig),
+        k_sinf, sizeof(k_sinf), k_supf_v3_req_sig, sizeof(k_supf_v3_req_sig),
+        &cred, &pages) == RW_FPDEC_ERR_SIG_BINDING);
+    free(nosig_copy);
+
+    /* 5. Positive buffer decrypt WITH matching LC_CODE_SIGNATURE + SUPF v3 */
+    uint8_t *sig_copy = (uint8_t *)malloc(sizeof(k_enc_sig));
+    assert(sig_copy != NULL);
+    memcpy(sig_copy, k_enc_sig, sizeof(k_enc_sig));
+    assert(rw_fpdec_decrypt_buffer(sig_copy, sizeof(k_enc_sig),
+        k_sinf, sizeof(k_sinf), k_supf_v3_sig, sizeof(k_supf_v3_sig),
+        &cred, &pages) == RW_FPDEC_OK);
+    assert(pages == 2ULL);
+    assert(memcmp(sig_copy, k_plain_sig, sizeof(k_plain_sig)) == 0);
+    free(sig_copy);
+
+    /* 6. Read-only (0444) file atomic decrypt + mock ldid resign + mode restoration + FIFO non-hang + truncated file */
+    char dir[] = "/tmp/rw_fpdec_w15_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    char ro_path[256], fifo_path[256], trunc_path[256], ldid_path[256], ldid_mark[256];
+    snprintf(ro_path, sizeof(ro_path), "%s/readonly_app", dir);
+    snprintf(fifo_path, sizeof(fifo_path), "%s/trap_fifo", dir);
+    snprintf(trunc_path, sizeof(trunc_path), "%s/trunc_bin", dir);
+    snprintf(ldid_path, sizeof(ldid_path), "%s/mock_ldid.sh", dir);
+    snprintf(ldid_mark, sizeof(ldid_mark), "%s/ldid_ran.txt", dir);
+
+    {
+        int lfd = open(ldid_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        assert(lfd >= 0);
+        char script[512];
+        int sn = snprintf(script, sizeof(script),
+            "#!/bin/sh\n"
+            "tgt=\"\"\n"
+            "for a in \"$@\"; do tgt=\"$a\"; done\n"
+            "test -w \"$tgt\" || exit 99\n"
+            "echo ok > \"%s\"\n"
+            "exit 0\n",
+            ldid_mark);
+        assert(sn > 0 && write(lfd, script, (size_t)sn) == sn);
+        close(lfd);
+    }
+
+    {
+        int mfd = open(ro_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        assert(mfd >= 0 && write(mfd, k_enc_sig, sizeof(k_enc_sig)) == (ssize_t)sizeof(k_enc_sig));
+        assert(fchmod(mfd, 0444) == 0);
+        close(mfd);
+    }
+    bool unmatched = false;
+    pages = 0ULL;
+    assert(rw_fpdec_decrypt_file_atomic(ro_path, k_sinf, sizeof(k_sinf),
+        k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+        &cred, 1u, ldid_path, false, &pages, &unmatched) == RW_FPDEC_OK);
+    assert(pages == 2ULL && !unmatched);
+    assert(access(ldid_mark, F_OK) == 0);
+    struct stat rst;
+    assert(stat(ro_path, &rst) == 0 && (rst.st_mode & 07777u) == 0444u);
+    {
+        uint8_t *vbuf = (uint8_t *)malloc(sizeof(k_plain_sig));
+        assert(vbuf != NULL);
+        int vfd = open(ro_path, O_RDONLY);
+        assert(vfd >= 0 && read(vfd, vbuf, sizeof(k_plain_sig)) == (ssize_t)sizeof(k_plain_sig));
+        close(vfd);
+        assert(memcmp(vbuf, k_plain_sig, sizeof(k_plain_sig)) == 0);
+        free(vbuf);
+    }
+
+    /* FIFO non-hang check (O_NONBLOCK prevents indefinite hang) */
+    assert(mkfifo(fifo_path, 0600) == 0);
+    rw_fpdec_err_t ferr = rw_fpdec_decrypt_file_atomic(fifo_path, k_sinf, sizeof(k_sinf),
+        k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+        &cred, 1u, NULL, true, &pages, &unmatched);
+    assert(ferr == RW_FPDEC_ERR_UNSAFE_PATH || ferr == RW_FPDEC_ERR_IO);
+
+    /* Truncated file (< 32 B) check */
+    {
+        int tfd = open(trunc_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(tfd >= 0 && write(tfd, "\xcf\xfa\xed\xfe", 4) == 4);
+        close(tfd);
+    }
+    rw_fpdec_err_t terr = rw_fpdec_decrypt_file_atomic(trunc_path, k_sinf, sizeof(k_sinf),
+        k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+        &cred, 1u, NULL, true, &pages, &unmatched);
+    assert(terr == RW_FPDEC_ERR_IO || terr == RW_FPDEC_ERR_FORMAT);
+
+    unlink(ro_path); unlink(fifo_path); unlink(trunc_path); unlink(ldid_path); unlink(ldid_mark);
+    rmdir(dir);
+
+    puts("WAVE15_FPDEC_ASAN_PASS");
+    return 0;
+}
+"""
+    )
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t_fpdec_w15.c"
+        exe = Path(td) / "t_fpdec_w15"
+        src.write_text(c_code, encoding="utf-8")
+        flags = [
+            "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-DRW_FPDEC_LIBRARY_ONLY", "-DRW_FPDEC_FORCE_PORTABLE_CRYPTO",
+            f"-I{REPO / 'userland'}",
+        ]
+        if os.name != "nt":
+            flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+        subprocess.run([cc, *flags, str(src), str(FPDEC_C), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert r.returncode == 0, f"t_fpdec_w15 ({cc}) failed:\n{r.stdout}\n{r.stderr}"
+        assert "WAVE15_FPDEC_ASAN_PASS" in r.stdout
+
+        # Also compile real CLI binary under ASan+UBSan and verify uppercase .CRED + Manifest.plist cross-<key> guard
+        cli_exe = Path(td) / "redwood_fpdec_cli"
+        cli_flags = [
+            "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+            "-DRW_FPDEC_FORCE_PORTABLE_CRYPTO", f"-I{REPO / 'userland'}",
+        ]
+        if os.name != "nt":
+            cli_flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+        subprocess.run([cc, *cli_flags, str(FPDEC_C), "-o", str(cli_exe)], check=True)
+
+        cred_dir = Path(td) / "creds"
+        cred_dir.mkdir(mode=0o700)
+        (cred_dir / "11223344_55667788.CRED").write_bytes(bytes(range(0x41, 0x51)))
+        apps_root = Path(td) / "apps"
+        app_bundle = apps_root / "UUID-1" / "Demo.app"
+        sc_info = app_bundle / "SC_Info"
+        sc_info.mkdir(parents=True)
+        (sc_info / "Manifest.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict>\n'
+            '<key>SinfPaths</key><string>not-an-array</string>\n'
+            '<key>UnrelatedPaths</key><array><string>SC_Info/Bogus.sinf</string></array>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        r_cli = subprocess.run(
+            [str(cli_exe), "--scan-installed", "--apps-root", str(apps_root), "--cred-dir", str(cred_dir), "--dry-run", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        assert '"creds_loaded":1' in r_cli.stdout and '"bundles_scanned":1' in r_cli.stdout
+        assert '"binaries_inspected":0' in r_cli.stdout and '"errors":0' in r_cli.stdout
+    print(f"  PASS: ASan+strict-UBSan ({Path(cc).name}) malformed Mach-O/FAT, sig-binding, 0444 resign, FIFO & CLI verified")
+
+
+def gate3_tsan_concurrent_atomic_decrypt(cc: str, vec_c: str) -> None:
+    if os.name == "nt":
+        return
+    print(f"[3/4] TSan ({Path(cc).name}) 8-thread same-PID concurrent atomic decrypt stress gate...")
+    c_code = (
+        "#define _POSIX_C_SOURCE 200809L\n"
+        "#define _DEFAULT_SOURCE 1\n"
+        "#include <assert.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <pthread.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "#include <sys/stat.h>\n"
+        "#include <unistd.h>\n"
+        '#include "redwood_fpdec.h"\n\n'
+        + vec_c
+        + r"""
+static char g_tsan_dir[256];
+static rw_fpdec_cred_t g_cred;
+
+static void *tsan_worker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    char path[320];
+    snprintf(path, sizeof(path), "%s/bin_%d", g_tsan_dir, tid);
+    uint8_t *buf = (uint8_t *)malloc(sizeof(k_enc_sig));
+    assert(buf != NULL);
+    for (int round = 0; round < 20; round++) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        assert(fd >= 0 && write(fd, k_enc_sig, sizeof(k_enc_sig)) == (ssize_t)sizeof(k_enc_sig));
+        close(fd);
+
+        uint64_t pages = 0ULL;
+        bool unmatched = false;
+        assert(rw_fpdec_decrypt_file_atomic(path, k_sinf, sizeof(k_sinf),
+            k_supf_v3_sig, sizeof(k_supf_v3_sig), NULL, 0u,
+            &g_cred, 1u, NULL, false, &pages, &unmatched) == RW_FPDEC_OK);
+        assert(pages == 2ULL && !unmatched);
+
+        int rfd = open(path, O_RDONLY);
+        assert(rfd >= 0 && read(rfd, buf, sizeof(k_plain_sig)) == (ssize_t)sizeof(k_plain_sig));
+        close(rfd);
+        assert(memcmp(buf, k_plain_sig, sizeof(k_plain_sig)) == 0);
+
+        memcpy(buf, k_enc_sig, sizeof(k_enc_sig));
+        pages = 0ULL;
+        assert(rw_fpdec_decrypt_buffer(buf, sizeof(k_enc_sig), k_sinf, sizeof(k_sinf),
+            k_supf_v3_sig, sizeof(k_supf_v3_sig), &g_cred, &pages) == RW_FPDEC_OK);
+        assert(pages == 2ULL && memcmp(buf, k_plain_sig, sizeof(k_plain_sig)) == 0);
+    }
+    free(buf);
+    unlink(path);
+    return NULL;
+}
+
+int main(void) {
+    (void)k_enc_nosig;
+    (void)k_supf_v3_req_sig;
+    assert(rw_fpdec_parse_cred(k_cred, sizeof(k_cred), &g_cred) == RW_FPDEC_OK);
+    strcpy(g_tsan_dir, "/tmp/rw_fpdec_tsan_XXXXXX");
+    assert(mkdtemp(g_tsan_dir) != NULL);
+
+    pthread_t th[8];
+    for (int i = 0; i < 8; i++) {
+        assert(pthread_create(&th[i], NULL, tsan_worker, (void *)(intptr_t)i) == 0);
+    }
+    for (int i = 0; i < 8; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+    rmdir(g_tsan_dir);
+    puts("WAVE15_FPDEC_TSAN_PASS");
+    return 0;
+}
+"""
+    )
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "t_fpdec_tsan.c"
+        exe = Path(td) / "t_fpdec_tsan"
+        src.write_text(c_code, encoding="utf-8")
+        flags = [
+            "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
+            "-DRW_FPDEC_LIBRARY_ONLY", "-DRW_FPDEC_FORCE_PORTABLE_CRYPTO",
+            "-fsanitize=thread", "-fno-omit-frame-pointer",
+            f"-I{REPO / 'userland'}",
+        ]
+        subprocess.run([cc, *flags, str(src), str(FPDEC_C), "-o", str(exe)], check=True)
+        tsan_cmd = ["setarch", platform.machine(), "-R", str(exe)] if shutil.which("setarch") else [str(exe)]
+        r = subprocess.run(tsan_cmd, capture_output=True, text=True)
+        assert r.returncode == 0, f"t_fpdec_tsan ({cc}) failed ({r.returncode}):\n{r.stdout}\n{r.stderr}"
+        assert "WAVE15_FPDEC_TSAN_PASS" in r.stdout
+    print(f"  PASS: TSan ({Path(cc).name}) 8-thread concurrent atomic decrypt verified (0 collisions, 0 races)")
+
+
+def gate4_optional_arm64e_cross_verify() -> None:
+    xnu_clang = Path("/root/hakios-nx789j/host-bin/xnu-clang")
+    ios_sdk = Path("/root/hakios-nx789j/sdk/iPhoneOS.sdk")
+    codesign = Path("/root/hakios-nx789j/host-bin/codesign")
+    otool = Path("/opt/unixnu-linux/CommandLineTools/usr/bin/otool")
+    if not (xnu_clang.exists() and ios_sdk.is_dir() and codesign.exists() and otool.exists()):
+        print("[4/4] Skipping arm64e cross-build gate (iOS SDK/xnu-clang not present on this host)")
+        return
+    print("[4/4] Cross-compiling arm64e PAC00 redwood_fpdec & auditing otool -L / codesign...")
+    with tempfile.TemporaryDirectory() as td:
+        out_bin = Path(td) / "redwood_fpdec"
+        env = dict(os.environ, PATH=f"/root/hakios-nx789j/host-bin:/opt/unixnu-linux/CommandLineTools/usr/bin:{os.environ.get('PATH', '')}")
+        subprocess.run([
+            str(xnu_clang), "-arch", "arm64e", "-isysroot", str(ios_sdk),
+            "-miphoneos-version-min=26.0", "-Os",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{REPO / 'userland'}",
+            str(FPDEC_C), "-o", str(out_bin),
+        ], env=env, check=True)
+        subprocess.run([str(codesign), "-f", "-s", "-", str(out_bin)], env=env, check=True)
+        subprocess.run([str(codesign), "-v", str(out_bin)], env=env, check=True)
+        f_out = subprocess.check_output(["file", str(out_bin)], text=True)
+        assert "arm64e (caps: PAC00)" in f_out, f"Unexpected file output: {f_out}"
+        ot_out = subprocess.check_output([str(otool), "-L", str(out_bin)], text=True)
+        assert "PrivateFrameworks" not in ot_out, f"Forbidden PrivateFrameworks in otool -L:\n{ot_out}"
+        st_out = subprocess.check_output(["strings", str(out_bin)], text=True)
+        assert "annibale" not in st_out.lower()
+        print(f"  PASS: arm64e PAC00 redwood_fpdec verified ({out_bin.stat().st_size} B, 0 PrivateFrameworks)")
+
+
+def main() -> int:
+    gate1_static_and_lf()
+    vec_c = build_embedded_vectors()
+    for cc in pick_ccs():
+        gate2_asan_ubsan_boundaries(cc, vec_c)
+        gate3_tsan_concurrent_atomic_decrypt(cc, vec_c)
+    gate4_optional_arm64e_cross_verify()
+    print("TEST_FPDEC_HARDENING_HOST_PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
