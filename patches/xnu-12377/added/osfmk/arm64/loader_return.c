@@ -870,18 +870,71 @@ loader_stop_poll_v26_leeway_ms(bool panel_dark, bool coalesce)
 }
 /* ---- End pure v26 loader_stop dark poll cadence & leeway ---- */
 
-static void
-loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+/* ---- Pure v58-w13 loader_stop & hv_wdt_pet coalescing helpers (host-testable, FP_ARITH=0) ---- */
+/*
+ * Low-load background timer convergence (0 new boot-args, v26_dark_coalesce=0 instant rollback):
+ *   1. loader_stop_poll:
+ *      - Dark screen: delegates verbatim to v26 (4 s + 1000 ms leeway when coalesce).
+ *      - Bright screen: keeps 1 s poll for responsive xl stop, adds 250 ms coalescing leeway
+ *        so XNU batches this 1 Hz background poll into active wakeups instead of 60 standalone/min.
+ *   2. hv_wdt_pet (hardware/hypervisor watchdog timeout = 65 s):
+ *      - coalesce == false: exact legacy 10 s / 0 ms leeway.
+ *      - Bright screen: 10 s + 2000 ms leeway (10..12 s << 65 s; 60 s memory_report preserved).
+ *      - Dark screen with hv_wdt_enabled != 0: 20 s + 4000 ms leeway (max 24 s << 65 s, -50% wakes).
+ *      - Dark screen with hv_wdt_enabled == 0 (normal NX789J): 30 s + 5000 ms leeway (-66.7% dark
+ *        wakes: 6/min -> 2/min, keeping deep dark Oryon cluster sleep undisturbed).
+ */
+static inline uint32_t __attribute__((unused))
+loader_stop_poll_w13_leeway_ms(uint32_t v26_leeway_ms, bool panel_dark, bool coalesce)
 {
-	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	if (panel_dark) {
+		return v26_leeway_ms;
+	}
+	return coalesce ? 250u : 0u;
+}
+
+static inline uint32_t __attribute__((unused))
+hv_wdt_pet_w13_sec(bool wdt_enabled, bool panel_dark, bool coalesce)
+{
+	if (!coalesce || !panel_dark) {
+		return 10u;
+	}
+	return wdt_enabled ? 20u : 30u;
+}
+
+static inline uint32_t __attribute__((unused))
+hv_wdt_pet_w13_leeway_ms(uint32_t sec, bool wdt_enabled, bool panel_dark, bool coalesce)
+{
+	(void)sec;
+	if (!coalesce) {
+		return 0u;
+	}
+	if (!panel_dark) {
+		return 2000u;
+	}
+	return wdt_enabled ? 4000u : 5000u;
+}
+/* ---- End pure v58-w13 loader_stop & hv_wdt_pet coalescing helpers ---------------------------- */
+
+static bool
+loader_v26_coalesce_enabled(void)
+{
 	static bool v26_ldr_cfg_done;
 	static uint32_t v26_coal = 1u;
-	uint64_t deadline;
 
 	if (!v26_ldr_cfg_done) {
 		v26_ldr_cfg_done = true;
 		(void)PE_parse_boot_argn("v26_dark_coalesce", &v26_coal, sizeof(v26_coal));
 	}
+	return v26_coal != 0u;
+}
+
+static void
+loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
+	uint64_t deadline;
+
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
 		__atomic_store_n(&loader_return_intent, 0, __ATOMIC_RELEASE);
@@ -895,9 +948,10 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		loader_return();
 	}
 	bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
-	bool coalesce = (v26_coal != 0u);
+	bool coalesce = loader_v26_coalesce_enabled();
 	uint32_t sec = loader_stop_poll_v26_sec(dark, coalesce);
-	uint32_t leeway_ms = loader_stop_poll_v26_leeway_ms(dark, coalesce);
+	uint32_t v26_lw = loader_stop_poll_v26_leeway_ms(dark, coalesce);
+	uint32_t leeway_ms = loader_stop_poll_w13_leeway_ms(v26_lw, dark, coalesce);
 	clock_interval_to_deadline(sec, NSEC_PER_SEC, &deadline);
 	if (leeway_ms != 0u) {
 		uint64_t leeway_abs = 0;
@@ -976,10 +1030,11 @@ memory_report(void)
 	redwood_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
 }
 
-/* Every HV_WDT_PET_SECONDS: feed the watchdog if there is one, and show any watching loader a sign of life. */
+/* Every HV_WDT_PET_SECONDS (or dark-coalesced Wave 13 cadence): feed watchdog if armed and show heartbeat. */
 static void
 hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
+	extern bool hakios_dada_panel_is_off(void) __attribute__((weak));
 	uint64_t deadline;
 
 	if (hv_wdt_enabled) {
@@ -999,8 +1054,19 @@ hv_wdt_pet(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 		hk_ib_report("first heartbeat");
 	}
 
-	clock_interval_to_deadline(HV_WDT_PET_SECONDS, NSEC_PER_SEC, &deadline);
-	thread_call_enter_delayed(hv_wdt_call, deadline);
+	bool dark = (hakios_dada_panel_is_off != NULL && hakios_dada_panel_is_off());
+	bool coalesce = loader_v26_coalesce_enabled();
+	uint32_t sec = hv_wdt_pet_w13_sec(hv_wdt_enabled != 0u, dark, coalesce);
+	uint32_t leeway_ms = hv_wdt_pet_w13_leeway_ms(sec, hv_wdt_enabled != 0u, dark, coalesce);
+	clock_interval_to_deadline(sec, NSEC_PER_SEC, &deadline);
+	if (leeway_ms != 0u) {
+		uint64_t leeway_abs = 0;
+		nanoseconds_to_absolutetime((uint64_t)leeway_ms * NSEC_PER_MSEC, &leeway_abs);
+		thread_call_enter_delayed_with_leeway(hv_wdt_call, NULL, deadline, leeway_abs,
+		    THREAD_CALL_DELAY_SYS_BACKGROUND | THREAD_CALL_DELAY_LEEWAY);
+	} else {
+		thread_call_enter_delayed(hv_wdt_call, deadline);
+	}
 }
 
 __startup_func

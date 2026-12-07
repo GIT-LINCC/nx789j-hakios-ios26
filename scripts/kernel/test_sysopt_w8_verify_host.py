@@ -28,6 +28,7 @@ CPU_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_cpu.c"
 TOUCH_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_nx789j_touch.c"
 BUTTONS_C = REPO / "patches/xnu-12377/added/bsd/dev/redwood_buttons.c"
 WIFI_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_wifi.c"
+LOADER_C = REPO / "patches/xnu-12377/added/osfmk/arm64/loader_return.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
@@ -58,7 +59,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, CPU_C, TOUCH_C, BUTTONS_C, WIFI_C, LOADER_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -118,6 +119,16 @@ def gate1_static_and_lockstep() -> None:
     assert "float" not in strip_c_comments(wifi_w12_blk) and "double" not in strip_c_comments(wifi_w12_blk)
     assert "wifi_idle_sleep_us(poll_custom, poll_us, nw_wifi_stats.stage, dark, quiet)" in wifi_s
     assert "wifi_idle_sleep_us_w12(" in wifi_s and "wifi_leeway_us_w12(" in wifi_s
+
+    ldr_s = LOADER_C.read_text(encoding="utf-8")
+    ldr_w13_blk = between(
+        ldr_s,
+        "/* ---- Pure v58-w13 loader_stop & hv_wdt_pet coalescing helpers",
+        "/* ---- End pure v58-w13 loader_stop & hv_wdt_pet coalescing helpers",
+    )
+    assert "float" not in strip_c_comments(ldr_w13_blk) and "double" not in strip_c_comments(ldr_w13_blk)
+    assert "loader_stop_poll_w13_leeway_ms(" in ldr_s
+    assert "hv_wdt_pet_w13_sec(" in ldr_s and "hv_wdt_pet_w13_leeway_ms(" in ldr_s
 
     ver = _load_module("verify_sysopt_live_w8", VERIFIER_PY)
     pack_src = PACK_PY.read_text(encoding="utf-8")
@@ -310,13 +321,14 @@ def gate3_verifier_cli_and_reports() -> None:
 
     with tempfile.TemporaryDirectory(prefix="w8_ver_cli_") as td:
         td_p = Path(td)
-        # 1. Offline fixtures: all, series-all, serial-all, diff-all, bundle-all
+        # 1. Offline fixtures: all, series-all, serial-all, diff-all, bundle-all, trend-all
         for fx, exp_schema, min_guards in (
             ("all", "nx789j.sysopt.verify.v1", 11),
             ("series-all", "nx789j.sysopt.series.v1", 6),
             ("serial-all", "nx789j.sysopt.serial.v1", 4),
             ("diff-all", "nx789j.sysopt.diff.v1", 8),
             ("bundle-all", "nx789j.sysopt.bundle_verify.v1", 5),
+            ("trend-all", "nx789j.sysopt.trend.v1", 6),
         ):
             html_p = td_p / f"{fx}.html"
             md_p = td_p / f"{fx}.md"
@@ -592,7 +604,39 @@ def gate3_verifier_cli_and_reports() -> None:
         hp4.write_bytes(hp4.read_bytes() + b"<script src='https://evil.example/x.js'></script>\n")
         r4 = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t4), "--json"], capture_output=True, text=True)
         assert r4.returncode == 2 and "bundle_html_zero_cdn_xss" in json.loads(r4.stdout)["failed_codes"]
-    print("  [3/5] verify_sysopt_live.py all/series/serial/diff, --compare, --com7-retries, --export/verify-bundle (7/7+4 tamper) PASS")
+
+        # 6. Wave 13 real CLI --trend (3-wave PASS RC=0 + regressed RC=2 + HTML/SVG XSS + signed bundle)
+        t_html = td_p / "trend_report.html"
+        t_md = td_p / "trend_report.md"
+        t_bdir = td_p / "trend_bundle"
+        p_tr = subprocess.run(
+            [
+                sys.executable, str(VERIFIER_PY),
+                "--trend", str(base_j), str(imp_j), "--json",
+                "--report-html", str(t_html), "--report-md", str(t_md),
+                "--export-bundle", str(t_bdir),
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_tr.returncode == 0, f"--trend improved failed:\n{p_tr.stdout}\n{p_tr.stderr}"
+        tr_obj = json.loads(p_tr.stdout)
+        assert tr_obj["schema"] == "nx789j.sysopt.trend.v1" and tr_obj["verdict"] == "PASS" and tr_obj["waves_total"] == 2
+        assert b"\r" not in t_html.read_bytes() and b"\r" not in t_md.read_bytes()
+        assert "<svg" in t_html.read_text(encoding="utf-8") and "Multi-Wave SysOpt Evolution Ledger" in t_html.read_text(encoding="utf-8")
+        p_tr_vb = subprocess.run([sys.executable, str(VERIFIER_PY), "--verify-bundle", str(t_bdir), "--require-pass", "--json"], capture_output=True, text=True)
+        assert p_tr_vb.returncode == 0 and json.loads(p_tr_vb.stdout)["checks_passed"] == 7
+
+        p_tr_bad = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--trend", str(base_j), str(reg_j), "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_tr_bad.returncode == 2, f"--trend regressed must exit 2, got {p_tr_bad.returncode}"
+        tr_bad = json.loads(p_tr_bad.stdout)
+        assert tr_bad["verdict"] == "FAIL" and "trend_cmdline_bloat" in tr_bad["failed_codes"]
+        xss_tr = ver.compute_wave_trend([('<script>a</script>', base_obj), ('"><img onerror=1>', imp_obj)])
+        xss_tr_html = ver.render_report_html(xss_tr)
+        assert "<script>" not in xss_tr_html and "&lt;script&gt;" in xss_tr_html and "\r" not in xss_tr_html
+    print("  [3/5] verify_sysopt_live.py 6-mode CI (incl. bundle-all & trend-all), --compare, --trend, --com7-retries, --export/verify-bundle PASS")
 
 
 def gate4_fleet_dashboard_contract() -> None:
@@ -606,6 +650,7 @@ def gate4_fleet_dashboard_contract() -> None:
         "serial-all",
         "diff-all",
         "bundle-all",
+        "trend-all",
         "--json",
         "--com7",
         "--com7-series",
@@ -614,6 +659,7 @@ def gate4_fleet_dashboard_contract() -> None:
         "--timeout",
         "--serial-log",
         "--compare",
+        "--trend",
         "--com7-retries",
         "--export-bundle",
         "--verify-bundle",
@@ -677,6 +723,7 @@ def gate5_coupled_50k_fuzz_asan() -> None:
     touch = TOUCH_C.read_text(encoding="utf-8")
     buttons = BUTTONS_C.read_text(encoding="utf-8")
     wifi = WIFI_C.read_text(encoding="utf-8")
+    loader = LOADER_C.read_text(encoding="utf-8")
     fb = FB_CPP.read_text(encoding="utf-8")
 
     h1_blk = between(psci, "/* H1_PSCI_CL5_PURE_START */", "/* H1_PSCI_CL5_PURE_END */")
@@ -723,6 +770,16 @@ def gate5_coupled_50k_fuzz_asan() -> None:
         "/* ---- Pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway",
         "/* ---- End pure v58-w12 Wi-Fi bright deep-idle cadence & coalescing leeway",
     )
+    ldr_v26_blk = between(
+        loader,
+        "/* ---- Pure v26 loader_stop dark poll cadence & leeway",
+        "/* ---- End pure v26 loader_stop dark poll cadence & leeway",
+    )
+    ldr_w13_blk = between(
+        loader,
+        "/* ---- Pure v58-w13 loader_stop & hv_wdt_pet coalescing helpers",
+        "/* ---- End pure v58-w13 loader_stop & hv_wdt_pet coalescing helpers",
+    )
     vs_blk = between(fb, "/* ---- Pure VSync period helper", "/* ---- End pure VSync period helper")
     vs54_blk = between(fb, "/* ---- Pure v54 VSync idle-cadence helper", "/* ---- End pure v54 VSync idle-cadence helper")
     vs_crit_blk = between(fb, "/* ---- Pure v58-w6 120Hz VSync critical-leeway selector", "/* ---- End pure v58-w6 120Hz VSync critical-leeway selector")
@@ -751,6 +808,8 @@ def gate5_coupled_50k_fuzz_asan() -> None:
 {wifi_base_blk}
 {wifi_v26_blk}
 {wifi_w12_blk}
+{ldr_v26_blk}
+{ldr_w13_blk}
 {vs_blk}
 {vs54_blk}
 {vs_crit_blk}
@@ -775,8 +834,9 @@ int main(void) {{
     uint64_t cnt_cl5_prime_lit = 0, cnt_cl5_dark = 0, cnt_c4 = 0, cnt_storm_blk = 0;
     uint64_t cnt_vs_crit = 0, cnt_vs_coal = 0, cnt_quiet_keep = 0, cnt_prime_spill = 0;
     uint64_t cnt_btn_coal = 0, cnt_wifi_assoc_deep = 0, cnt_wifi_unjoined_deep = 0;
+    uint64_t cnt_ldr_coal = 0, cnt_wdt_dark30 = 0;
 
-    for (uint32_t step = 0; step < 50000u; step++) {{
+    for (uint32_t step = 0; step < 100000u; step++) {{
         /* 4 coupled regimes: 0=active 120Hz touch, 1=quiet bright idle, 2=dark standby, 3=storm + A/B overrides */
         uint32_t regime = step & 3u;
         bool dark = (regime == 2u) || (regime == 3u && (next_u32() & 1u) != 0u);
@@ -976,7 +1036,42 @@ int main(void) {{
                 assert(w_slp == w_v26 && w_lw == 0u);
             }}
         }}
+
+        /* 8. Coupled Wave 13 loader_stop & hv_wdt_pet coalescing + watchdog safety invariants */
+        bool wdt_en = (regime == 3u) && ((next_u32() % 4u) == 0u);
+        uint32_t l_sec = loader_stop_poll_v26_sec(dark, coal);
+        uint32_t l_v26_lw = loader_stop_poll_v26_leeway_ms(dark, coal);
+        uint32_t l_lw = loader_stop_poll_w13_leeway_ms(l_v26_lw, dark, coal);
+        if (dark) {{
+            assert(l_sec == (coal ? 4u : 1u) && l_lw == (coal ? 1000u : 0u));
+        }} else {{
+            assert(l_sec == 1u && l_lw == (coal ? 250u : 0u));
+            if (l_lw > 0u) cnt_ldr_coal++;
+        }}
+        uint32_t wdt_sec = hv_wdt_pet_w13_sec(wdt_en, dark, coal);
+        uint32_t wdt_lw = hv_wdt_pet_w13_leeway_ms(wdt_sec, wdt_en, dark, coal);
+        if (!coal) {{
+            assert(wdt_sec == 10u && wdt_lw == 0u);
+        }} else if (!dark) {{
+            assert(wdt_sec == 10u && wdt_lw == 2000u);
+        }} else if (wdt_en) {{
+            assert(wdt_sec == 20u && wdt_lw == 4000u);
+            /* Hard watchdog margin: 20s + 4s = 24s << 65s hypervisor timeout! */
+            assert(wdt_sec * 1000u + wdt_lw <= 25000u);
+        }} else {{
+            assert(wdt_sec == 30u && wdt_lw == 5000u);
+            cnt_wdt_dark30++;
+        }}
     }}
+
+    /* Wave 13 deterministic loader_stop + hv_wdt_pet wakeup reduction check (dark 6/min -> 2/min, -66.7%) */
+    assert(loader_stop_poll_w13_leeway_ms(0u, false, true) == 250u);
+    assert(loader_stop_poll_w13_leeway_ms(0u, false, false) == 0u);
+    assert(loader_stop_poll_w13_leeway_ms(1000u, true, true) == 1000u);
+    assert(hv_wdt_pet_w13_sec(false, true, true) == 30u && hv_wdt_pet_w13_leeway_ms(30u, false, true, true) == 5000u);
+    assert(hv_wdt_pet_w13_sec(true, true, true) == 20u && hv_wdt_pet_w13_leeway_ms(20u, true, true, true) == 4000u);
+    assert(hv_wdt_pet_w13_sec(true, false, true) == 10u && hv_wdt_pet_w13_leeway_ms(10u, true, false, true) == 2000u);
+    assert(hv_wdt_pet_w13_sec(false, true, false) == 10u && hv_wdt_pet_w13_leeway_ms(10u, false, true, false) == 0u);
 
     /* Wave 12 deterministic bright-idle buttons & Wi-Fi wakeup convergence checks */
     assert(redwood_buttons_poll_ms_w12(25u, false, false) == 30u);
@@ -1016,20 +1111,21 @@ int main(void) {{
     assert(cnt_cl5_prime_lit > 1000u && cnt_cl5_dark > 1000u && cnt_c4 > 5000u);
     assert(cnt_storm_blk > 500u && cnt_vs_crit > 10000u && cnt_vs_coal > 15000u);
     assert(cnt_quiet_keep > 5000u && cnt_prime_spill > 10u);
-    assert(cnt_btn_coal > 10000u && cnt_wifi_assoc_deep > 5000u && cnt_wifi_unjoined_deep > 1000u);
-    printf("    50k 7-mod coupled fuzz PASS: cl5_prime_lit=%llu cl5_dark=%llu c4=%llu storm_blk=%llu "
-           "vs_crit=%llu vs_coal=%llu btn_coal=%llu wifi_assoc=%llu wifi_unjoin=%llu\\n",
+    assert(cnt_btn_coal > 20000u && cnt_wifi_assoc_deep > 10000u && cnt_wifi_unjoined_deep > 2000u);
+    assert(cnt_ldr_coal > 40000u && cnt_wdt_dark30 > 20000u);
+    printf("    100k 8-mod coupled fuzz PASS: cl5_prime_lit=%llu cl5_dark=%llu c4=%llu storm_blk=%llu "
+           "vs_crit=%llu vs_coal=%llu btn_coal=%llu wifi_assoc=%llu ldr_coal=%llu wdt_dark30=%llu\\n",
            (unsigned long long)cnt_cl5_prime_lit, (unsigned long long)cnt_cl5_dark,
            (unsigned long long)cnt_c4, (unsigned long long)cnt_storm_blk,
            (unsigned long long)cnt_vs_crit, (unsigned long long)cnt_vs_coal,
            (unsigned long long)cnt_btn_coal, (unsigned long long)cnt_wifi_assoc_deep,
-           (unsigned long long)cnt_wifi_unjoined_deep);
+           (unsigned long long)cnt_ldr_coal, (unsigned long long)cnt_wdt_dark30);
     return 0;
 }}
 """
     with tempfile.TemporaryDirectory(prefix="w9_fuzz50k_") as td:
-        src_p = Path(td) / "fuzz50k.c"
-        bin_p = Path(td) / "fuzz50k"
+        src_p = Path(td) / "fuzz100k.c"
+        bin_p = Path(td) / "fuzz100k"
         src_p.write_text(fuzz_c, encoding="utf-8", newline="\n")
         cmd = [
             cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
@@ -1040,12 +1136,12 @@ int main(void) {{
         if cp.returncode != 0 and "fsanitize" in (cp.stderr or ""):
             cmd = [cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(src_p), "-o", str(bin_p)]
             cp = subprocess.run(cmd, capture_output=True, text=True)
-        assert cp.returncode == 0, f"50k fuzz compile failed:\n{cp.stderr}"
+        assert cp.returncode == 0, f"100k fuzz compile failed:\n{cp.stderr}"
         rp = subprocess.run([str(bin_p)], capture_output=True, text=True, check=False)
         if rp.stdout:
             sys.stdout.write(rp.stdout)
-        assert rp.returncode == 0, f"50k fuzz failed (rc={rp.returncode}):\n{rp.stderr}"
-    print("  [5/5] 50,000-step ASan+UBSan coupled bright/dark power, Prime sticky & VSync leeway fuzz PASS")
+        assert rp.returncode == 0, f"100k fuzz failed (rc={rp.returncode}):\n{rp.stderr}"
+    print("  [5/5] 100,000-step 8-module ASan+UBSan coupled bright/dark steady-state stress PASS")
 
 
 def main() -> int:

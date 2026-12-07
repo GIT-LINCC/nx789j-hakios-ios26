@@ -45,6 +45,7 @@ SCHEMA_VERIFY = "nx789j.sysopt.verify.v1"
 SCHEMA_SERIES = "nx789j.sysopt.series.v1"
 SCHEMA_SERIAL = "nx789j.sysopt.serial.v1"
 SCHEMA_DIFF = "nx789j.sysopt.diff.v1"
+SCHEMA_TREND = "nx789j.sysopt.trend.v1"
 SCHEMA_BUNDLE = "nx789j.sysopt.bundle.v1"
 SCHEMA_BUNDLE_VERIFY = "nx789j.sysopt.bundle_verify.v1"
 
@@ -1371,6 +1372,16 @@ def build_offline_fixtures() -> dict[str, tuple[dict[str, str], bool, str | None
     )
     out["healthy_dark_standby"] = (dark, True, None)
 
+    # Positive 3: v58-wave7 live silicon strict baseline (#1158: cl5_bright=2, 0 .ips, W10 gslp=100, W11 poll_us=20000)
+    w7_live = _base_healthy_snapshot()
+    w7_live["hw.nx789j_cpu_stats"] = HEALTHY_CPU_BRIGHT + " gslp=100"
+    w7_live["hw.nx789j_touch_power"] = HEALTHY_TOUCH_BRIGHT + " poll_us=20000"
+    w7_live["sysopt_health"] = (
+        "uptime_s=180 mem_total_mb=16384 mem_free_mb=10040 dasd_crashes=0 "
+        "ips_total=0 jetsam_kills=0 dark_wake_per_min=1.9 max_daemon_cpu_pct=3.6 max_daemon_name=SpringBoard"
+    )
+    out["v58w7_live_strict"] = (w7_live, True, None)
+
     # Negative 1: cmdline > 1023 B hard cap
     f1 = _base_healthy_snapshot()
     f1["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + " ".join(f"pad{i}=1234567890" for i in range(45))
@@ -1607,6 +1618,7 @@ def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
         ba = parsed.get("bootargs") or {}
         cpu = parsed.get("cpu_stats") or {}
         bp = parsed.get("bright_power") or {}
+        tp = parsed.get("touch_power") or {}
         h = parsed.get("health") or {}
         if "bytes" in ba:
             out["cmdline_bytes"] = int(ba["bytes"])
@@ -1620,6 +1632,12 @@ def _extract_compare_metrics(obj: dict[str, Any]) -> dict[str, Any]:
             out["soc_dc"] = int(cpu["soc_dc"])
         if "batt_dc" in cpu:
             out["batt_dc"] = int(cpu["batt_dc"])
+        if "gslp_ms" in cpu:
+            out["gslp"] = int(cpu["gslp_ms"])
+        elif "gslp" in cpu:
+            out["gslp"] = int(cpu["gslp"])
+        if "poll_us" in tp:
+            out["poll_us"] = int(tp["poll_us"])
         if "vs_idle_hz" in bp:
             out["vs_idle_hz"] = int(bp["vs_idle_hz"])
         if "c4v54" in bp:
@@ -1954,9 +1972,287 @@ def build_diff_offline_fixtures() -> dict[str, tuple[dict[str, Any], dict[str, A
     return out
 
 
+def compute_wave_trend(
+    entries: list[tuple[str, dict[str, Any]]],
+    *,
+    max_cmdline_delta: int = DEFAULT_MAX_CMDLINE_DELTA,
+    max_dark_wake_delta: float = DEFAULT_MAX_DARK_WAKE_DELTA,
+    max_soc_delta_dc: int = DEFAULT_MAX_SOC_DELTA_DC,
+    max_batt_delta_dc: int = DEFAULT_MAX_BATT_DELTA_DC,
+) -> dict[str, Any]:
+    """Multi-wave strictly read-only evolution & regression trend ledger (nx789j.sysopt.trend.v1)."""
+    if len(entries) < 2:
+        raise ValueError(f"--trend requires at least 2 verdict JSON snapshots, got {len(entries)}")
+
+    rows: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    regressions: list[dict[str, str]] = []
+    improvements: list[dict[str, str]] = []
+
+    def add_check(code: str, ok: bool, detail: str) -> None:
+        checks.append({"code": code, "ok": bool(ok), "detail": detail})
+        if not ok:
+            regressions.append({"code": code, "detail": detail})
+
+    safety_all_ok = True
+    for label, obj in entries:
+        m = _extract_compare_metrics(obj)
+        s_ok = (
+            m["readonly"] is True
+            and m["zero_pii_ok"] is True
+            and m["lun5_touched"] is False
+            and m["boot_b_intact"] is True
+            and m["pmic_writes"] == 0
+        )
+        if not s_ok:
+            safety_all_ok = False
+        rows.append({
+            "wave": label,
+            "schema": m["schema"],
+            "verdict": m["verdict"],
+            "assertions_total": m["assertions_total"],
+            "cmdline_bytes": m.get("cmdline_bytes"),
+            "cl5_bright": m.get("cl5_bright"),
+            "cl5_storm": m.get("cl5_storm"),
+            "dark_wake_per_min": m.get("dark_wake_per_min"),
+            "soc_c": round(m["soc_dc"] / 10.0, 1) if "soc_dc" in m else None,
+            "batt_c": round(m["batt_dc"] / 10.0, 1) if "batt_dc" in m else None,
+            "soc_dc": m.get("soc_dc"),
+            "batt_dc": m.get("batt_dc"),
+            "mem_free_mb": m.get("mem_free_mb"),
+            "dasd_crashes": m.get("dasd_crashes"),
+            "gslp": m.get("gslp"),
+            "poll_us": m.get("poll_us"),
+            "safety_ok": s_ok,
+        })
+
+    add_check(
+        "trend_safety_redlines",
+        safety_all_ok,
+        f"all {len(rows)} waves readonly=true zero_pii=true lun5=false boot_b_intact=true pmic_wr=0"
+        if safety_all_ok
+        else "one or more waves breached hard safety redlines",
+    )
+
+    verdict_ok = True
+    cmdline_ok = True
+    cl5b_ok = True
+    storm_ok = True
+    dw_ok = True
+    dasd_ok = True
+    therm_ok = True
+    verdict_detail = f"final={rows[-1]['verdict']}"
+    cmdline_detail = "stable"
+    cl5b_detail = "stable"
+    storm_detail = "0 storm trips"
+    dw_detail = "stable"
+    dasd_detail = "0 dasd crashes"
+    therm_detail = "within bounds"
+
+    if rows[-1]["verdict"] != "PASS":
+        verdict_ok = False
+        verdict_detail = f"latest wave {rows[-1]['wave']} verdict={rows[-1]['verdict']}"
+
+    for idx in range(1, len(rows)):
+        prev, cur = rows[idx - 1], rows[idx]
+        span = f"{prev['wave']}->{cur['wave']}"
+        if prev["verdict"] == "PASS" and cur["verdict"] != "PASS":
+            verdict_ok = False
+            verdict_detail = f"{span}: PASS -> {cur['verdict']}"
+        elif prev["verdict"] != "PASS" and cur["verdict"] == "PASS":
+            improvements.append({"code": "trend_verdict_recovered", "detail": f"{span}: {prev['verdict']} -> PASS"})
+
+        if prev["cmdline_bytes"] is not None and cur["cmdline_bytes"] is not None:
+            dc = cur["cmdline_bytes"] - prev["cmdline_bytes"]
+            if dc > max_cmdline_delta:
+                cmdline_ok = False
+                cmdline_detail = f"{span}: {prev['cmdline_bytes']}->{cur['cmdline_bytes']} B (+{dc} B > {max_cmdline_delta} B)"
+            elif dc < 0:
+                improvements.append({"code": "trend_cmdline_diet_improved", "detail": f"{span}: {prev['cmdline_bytes']}->{cur['cmdline_bytes']} B ({dc} B)"})
+
+        if prev["cl5_bright"] is not None and cur["cl5_bright"] is not None:
+            if prev["cl5_bright"] == 2 and cur["cl5_bright"] < 2:
+                cl5b_ok = False
+                cl5b_detail = f"{span}: cl5_bright dropped {prev['cl5_bright']}->{cur['cl5_bright']}"
+            elif prev["cl5_bright"] < 2 and cur["cl5_bright"] == 2:
+                improvements.append({"code": "trend_cl5_bright_promoted", "detail": f"{span}: cl5_bright {prev['cl5_bright']}->2"})
+
+        if prev["cl5_storm"] is not None and cur["cl5_storm"] is not None and cur["cl5_storm"] > prev["cl5_storm"]:
+            storm_ok = False
+            storm_detail = f"{span}: cl5_storm {prev['cl5_storm']}->{cur['cl5_storm']}"
+
+        if prev["dark_wake_per_min"] is not None and cur["dark_wake_per_min"] is not None:
+            ddw = cur["dark_wake_per_min"] - prev["dark_wake_per_min"]
+            if ddw > max_dark_wake_delta:
+                dw_ok = False
+                dw_detail = f"{span}: dark_wake {prev['dark_wake_per_min']}->{cur['dark_wake_per_min']}/min (+{ddw:.1f})"
+            elif ddw <= -0.2:
+                improvements.append({"code": "trend_dark_wake_improved", "detail": f"{span}: {prev['dark_wake_per_min']}->{cur['dark_wake_per_min']}/min"})
+
+        if prev["dasd_crashes"] is not None and cur["dasd_crashes"] is not None and cur["dasd_crashes"] > prev["dasd_crashes"]:
+            dasd_ok = False
+            dasd_detail = f"{span}: dasd_crashes {prev['dasd_crashes']}->{cur['dasd_crashes']}"
+
+        if prev["soc_dc"] is not None and cur["soc_dc"] is not None and (cur["soc_dc"] - prev["soc_dc"]) > max_soc_delta_dc:
+            therm_ok = False
+            therm_detail = f"{span}: SoC {prev['soc_c']}->{cur['soc_c']}C"
+        if prev["batt_dc"] is not None and cur["batt_dc"] is not None and (cur["batt_dc"] - prev["batt_dc"]) > max_batt_delta_dc:
+            therm_ok = False
+            therm_detail = f"{span}: Batt {prev['batt_c']}->{cur['batt_c']}C"
+
+        if prev["gslp"] is not None and cur["gslp"] is not None and cur["gslp"] > prev["gslp"]:
+            improvements.append({"code": "trend_gov_cadence_improved", "detail": f"{span}: gslp {prev['gslp']}->{cur['gslp']} ms"})
+        if prev["poll_us"] is not None and cur["poll_us"] is not None and cur["poll_us"] > prev["poll_us"]:
+            improvements.append({"code": "trend_touch_cadence_improved", "detail": f"{span}: poll_us {prev['poll_us']}->{cur['poll_us']} us"})
+
+    add_check("trend_verdict_stable", verdict_ok, verdict_detail)
+    add_check("trend_cmdline_bloat", cmdline_ok, cmdline_detail)
+    add_check("trend_cl5_bright_regressed", cl5b_ok, cl5b_detail)
+    add_check("trend_cl5_storm_regressed", storm_ok, storm_detail)
+    add_check("trend_dark_wake_regressed", dw_ok, dw_detail)
+    add_check("trend_dasd_crash_regressed", dasd_ok, dasd_detail)
+    add_check("trend_thermal_regressed", therm_ok, therm_detail)
+
+    failed = [c for c in checks if not c["ok"]]
+    passed_cnt = len(checks) - len(failed)
+    all_ok = (len(failed) == 0)
+    return {
+        "schema": SCHEMA_TREND,
+        "mode": "trend",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "safety_invariants_ok": safety_all_ok,
+        "source": f"trend:{rows[0]['wave']}..{rows[-1]['wave']}",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "waves_total": len(rows),
+        "checks_passed": passed_cnt,
+        "checks_failed": len(failed),
+        "checks_total": len(checks),
+        "assertions_total": len(checks),
+        "failed_codes": [c["code"] for c in failed],
+        "failures": [f"{c['code']}: {c['detail']}" for c in failed],
+        "improvements": improvements,
+        "regressions": regressions,
+        "rows": rows,
+        "checks": checks,
+    }
+
+
+def run_trend_all_suite() -> dict[str, Any]:
+    """Deterministic multi-wave trend CI (--offline-fixture trend-all): 2 positive evolutions + 6 negative guards."""
+    def _mk_wave(*, cl5b: int = 2, gslp: int = 100, poll_us: int = 20000, dw: float = 2.0,
+                 soc_dc: int = 360, batt_dc: int = 315, dasd: int = 0, extra_cmd: str = "",
+                 allow_legacy: bool = False, lun5: bool = False) -> dict[str, Any]:
+        s = _base_healthy_snapshot()
+        if extra_cmd:
+            s["kern.bootargs"] = HEALTHY_V58W8_CMDLINE + " " + extra_cmd
+        s["hw.nx789j_cpu_stats"] = (
+            HEALTHY_CPU_BRIGHT
+            .replace("cl5_bright=2", f"cl5_bright={cl5b}")
+            .replace("soc_dc=365", f"soc_dc={soc_dc}")
+            .replace("batt_dc=318", f"batt_dc={batt_dc}")
+            + f" gslp={gslp}"
+        )
+        s["hw.nx789j_bright_power"] = HEALTHY_BRIGHT_POWER.replace("cl5b=2", f"cl5b={cl5b}")
+        s["hw.nx789j_touch_power"] = HEALTHY_TOUCH_BRIGHT + f" poll_us={poll_us}"
+        s["sysopt_health"] = (
+            f"uptime_s=620 mem_total_mb=16384 mem_free_mb=9840 dasd_crashes={dasd} "
+            f"ips_total={dasd} jetsam_kills=0 dark_wake_per_min={dw} max_daemon_cpu_pct=3.5 max_daemon_name=SpringBoard"
+        )
+        res = verify_snapshot(s, source="trend-synth", allow_cl5_bright_legacy=allow_legacy)
+        if lun5:
+            res["lun5_touched"] = True
+        return res
+
+    w6 = _mk_wave(cl5b=0, gslp=20, poll_us=12000, dw=2.8, allow_legacy=True)
+    w7 = _mk_wave(cl5b=2, gslp=20, poll_us=12000, dw=2.4)
+    w8 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, dw=2.0)
+    w12 = _mk_wave(cl5b=2, gslp=100, poll_us=20000, dw=1.7)
+
+    cases: list[tuple[str, list[tuple[str, dict[str, Any]]], bool, str | None]] = [
+        ("trend_v58w6_to_w12_4wave", [("v58-w6", w6), ("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
+        ("trend_steady_3wave", [("v58-w7", w7), ("v58-w8", w8), ("v58-w12", w12)], True, None),
+        ("trend_neg_cmdline_bloat", [("v58-w7", w7), ("v58-bloat", _mk_wave(extra_cmd="x1=1111111 x2=2222222 x3=3333333"))], False, "trend_cmdline_bloat"),
+        ("trend_neg_cl5_bright_drop", [("v58-w7", w7), ("v58-cl5b0", _mk_wave(cl5b=0, allow_legacy=True))], False, "trend_cl5_bright_regressed"),
+        ("trend_neg_dark_wake_climb", [("v58-w8", w8), ("v58-dw", _mk_wave(dw=8.5))], False, "trend_dark_wake_regressed"),
+        ("trend_neg_thermal_creep", [("v58-w8", w8), ("v58-hot", _mk_wave(soc_dc=450, batt_dc=365))], False, "trend_thermal_regressed"),
+        ("trend_neg_dasd_crash_emerge", [("v58-w8", w8), ("v58-dasd", _mk_wave(dasd=2))], False, "trend_dasd_crash_regressed"),
+        ("trend_neg_safety_breach", [("v58-w8", w8), ("v58-lun5", _mk_wave(lun5=True))], False, "trend_safety_redlines"),
+    ]
+
+    results: list[dict[str, Any]] = []
+    neg_guards: dict[str, str] = {}
+    all_ok = True
+    total_assertions = 0
+    hero_rows: list[dict[str, Any]] = []
+    hero_improvements: list[dict[str, str]] = []
+    for cname, entries, expect_pass, expected_code in cases:
+        res = compute_wave_trend(entries)
+        total_assertions += int(res["assertions_total"])
+        if cname == "trend_v58w6_to_w12_4wave":
+            hero_rows = res["rows"]
+            hero_improvements = res["improvements"]
+        if expect_pass:
+            matched = (res["verdict"] == "PASS")
+            if cname == "trend_v58w6_to_w12_4wave":
+                imp_codes = {i["code"] for i in res["improvements"]}
+                matched = matched and {
+                    "trend_cl5_bright_promoted",
+                    "trend_gov_cadence_improved",
+                    "trend_touch_cadence_improved",
+                    "trend_dark_wake_improved",
+                }.issubset(imp_codes)
+        else:
+            matched = (res["verdict"] == "FAIL" and expected_code in res["failed_codes"])
+            neg_guards[cname] = "CAUGHT" if matched else "MISSED"
+        if not matched:
+            all_ok = False
+        results.append({
+            "fixture": cname,
+            "expect_pass": expect_pass,
+            "expected_fail_code": expected_code,
+            "verdict": res["verdict"],
+            "failed_codes": res["failed_codes"],
+            "matched": matched,
+        })
+
+    passed_f = sum(1 for r in results if r["matched"])
+    return {
+        "schema": SCHEMA_TREND,
+        "mode": "offline-fixture:trend-all",
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "pmic_writes": 0,
+        "safety_invariants_ok": all_ok,
+        "source": "offline-fixture:trend-all",
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "waves_total": len(hero_rows),
+        "fixtures_passed": passed_f,
+        "fixtures_total": len(results),
+        "checks_passed": total_assertions if all_ok else passed_f,
+        "checks_failed": len(results) - passed_f,
+        "checks_total": total_assertions,
+        "assertions_total": total_assertions,
+        "failures": [f"{r['fixture']}: mismatch({r['verdict']})" for r in results if not r["matched"]],
+        "negative_guards": neg_guards,
+        "improvements": hero_improvements,
+        "rows": hero_rows,
+        "results": results,
+    }
+
+
 def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     if name == "bundle-all":
         return run_bundle_all_suite()
+    if name == "trend-all":
+        return run_trend_all_suite()
     sfix = build_series_offline_fixtures()
     serfix = build_serial_offline_fixtures()
     dfix = build_diff_offline_fixtures()
@@ -2117,7 +2413,7 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
     guard_ok, guard_errs = run_readonly_guard_selftest()
     if name != "all":
         if name not in fixtures:
-            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", "bundle-all", *fixtures.keys(), *sfix.keys(), *serfix.keys(), *dfix.keys()])
+            all_names = ", ".join(["all", "series-all", "serial-all", "diff-all", "bundle-all", "trend-all", *fixtures.keys(), *sfix.keys(), *serfix.keys(), *dfix.keys()])
             raise ValueError(f"unknown fixture {name!r}; choose from: {all_names}")
         raw_lines, _, _ = fixtures[name]
         return verify_snapshot(raw_lines, source=f"offline-fixture:{name}")
@@ -2173,6 +2469,33 @@ def run_offline_fixture_suite(name: str) -> dict[str, Any]:
 
 def _render_svg_chart(verdict_obj: dict[str, Any]) -> str:
     """Render pure inline SVG telemetry visualization (zero scripts, zero external assets)."""
+    rows = verdict_obj.get("rows")
+    if isinstance(rows, list) and len(rows) >= 2 and verdict_obj.get("schema") == SCHEMA_TREND:
+        w, h, pad = 640, 178, 42
+        n = len(rows)
+        e = lambda s: html.escape(str(s), quote=True)
+        xs = [pad + int((w - 2 * pad) * i / max(1, n - 1)) for i in range(n)]
+        dws = [float(r["dark_wake_per_min"]) if r.get("dark_wake_per_min") is not None else 0.0 for r in rows]
+        socs = [float(r["soc_c"]) if r.get("soc_c") is not None else 0.0 for r in rows]
+        max_dw = max(4.0, max(dws, default=4.0) * 1.2)
+        max_soc = max(60.0, max(socs, default=50.0) * 1.1)
+        dw_pts = " ".join(f"{xs[i]},{int(h - pad - (h - 2 * pad) * min(max(v, 0.0), max_dw) / max_dw)}" for i, v in enumerate(dws))
+        soc_pts = " ".join(f"{xs[i]},{int(h - pad - (h - 2 * pad) * min(max(v, 0.0), max_soc) / max_soc)}" for i, v in enumerate(socs))
+        parts = [
+            f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" role="img" '
+            f'aria-label="Multi-Wave SysOpt Evolution Trend" style="background:#0f172a;border:1px solid #1e293b;border-radius:8px">',
+            f'<line x1="{pad}" y1="{h - pad}" x2="{w - pad}" y2="{h - pad}" stroke="#334155" stroke-width="1"/>',
+            f'<polyline fill="none" stroke="#22c55e" stroke-width="2.5" points="{dw_pts}"/>',
+            f'<polyline fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-dasharray="5 3" points="{soc_pts}"/>',
+            f'<text x="{pad}" y="18" fill="#22c55e" font-size="12">Dark Wake/min ({dws[0]:.1f} -&gt; {dws[-1]:.1f})</text>',
+            f'<text x="{pad + 220}" y="18" fill="#38bdf8" font-size="12">SoC C ({socs[0]:.1f} -&gt; {socs[-1]:.1f})</text>',
+            f'<text x="{w - 130}" y="18" fill="#94a3b8" font-size="12">Waves: {n}</text>',
+        ]
+        for i, r in enumerate(rows):
+            parts.append(f'<text x="{xs[i]}" y="{h - 14}" fill="#94a3b8" font-size="11" text-anchor="middle">{e(r.get("wave", ""))}</text>')
+        parts.append("</svg>")
+        return "".join(parts)
+
     deltas = verdict_obj.get("deltas")
     if isinstance(deltas, list) and deltas:
         w = 640
@@ -2287,6 +2610,24 @@ def render_report_html(verdict_obj: dict[str, Any]) -> str:
 
     svg_html = f"<section><h2>Telemetry Visual</h2>{_render_svg_chart(verdict_obj)}</section>"
 
+    trend_html = ""
+    if isinstance(verdict_obj.get("rows"), list) and verdict_obj["rows"] and verdict_obj.get("schema") == SCHEMA_TREND:
+        t_rows = "".join(
+            "<tr>"
+            f"<td><code>{e(r.get('wave', ''))}</code></td><td>{e(r.get('verdict', ''))}</td>"
+            f"<td>{e(r.get('cmdline_bytes', '-'))} B</td><td>{e(r.get('cl5_bright', '-'))}</td>"
+            f"<td>{e(r.get('gslp', '-'))}</td><td>{e(r.get('poll_us', '-'))}</td>"
+            f"<td>{e(r.get('dark_wake_per_min', '-'))}</td><td>{e(r.get('soc_c', '-'))}C</td>"
+            f"<td>{e(r.get('dasd_crashes', '-'))}</td></tr>"
+            for r in verdict_obj["rows"]
+        )
+        trend_html = (
+            "<section><h2>Multi-Wave SysOpt Evolution Ledger</h2><table><thead><tr>"
+            "<th>Wave</th><th>Verdict</th><th>Cmdline</th><th>CL5B</th><th>Gov gslp</th>"
+            "<th>Touch poll_us</th><th>Dark Wake/m</th><th>SoC</th><th>dasd</th>"
+            f"</tr></thead><tbody>{t_rows}</tbody></table></section>"
+        )
+
     delta_html = ""
     if isinstance(verdict_obj.get("deltas"), list) and verdict_obj["deltas"]:
         d_rows = "".join(
@@ -2378,6 +2719,7 @@ th{{background:#1e293b;color:#cbd5e1}}code{{color:#38bdf8}}
 </header>
 {kpi_html}
 {svg_html}
+{trend_html}
 {delta_html}
 {tl_html}
 {chk_html}
@@ -2399,6 +2741,18 @@ def render_report_md(verdict_obj: dict[str, Any]) -> str:
         f"- **Assertions**: `{verdict_obj.get('assertions_total', 0)}` (`checks={verdict_obj.get('checks_passed', 0)}/{verdict_obj.get('checks_total', 0)}`)",
         "",
     ]
+    if isinstance(verdict_obj.get("rows"), list) and verdict_obj["rows"] and verdict_obj.get("schema") == SCHEMA_TREND:
+        lines.extend([
+            "## Multi-Wave SysOpt Evolution Ledger", "",
+            "| Wave | Verdict | Cmdline | CL5B | gslp | poll_us | Dark Wake/m | SoC C | dasd |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for r in verdict_obj["rows"]:
+            lines.append(
+                f"| `{r.get('wave')}` | {r.get('verdict')} | {r.get('cmdline_bytes')} B | {r.get('cl5_bright')} | "
+                f"{r.get('gslp')} | {r.get('poll_us')} | {r.get('dark_wake_per_min')} | {r.get('soc_c')} | {r.get('dasd_crashes')} |"
+            )
+        lines.append("")
     if isinstance(verdict_obj.get("deltas"), list) and verdict_obj["deltas"]:
         lines.extend(["## Cross-Wave Metric Deltas", "", "| Metric | Base | Candidate | Delta | Status |", "| --- | --- | --- | --- | --- |"])
         for d in verdict_obj["deltas"]:
@@ -2590,7 +2944,7 @@ def verify_bundle(bundle_dir: Path, *, require_pass: bool = False) -> dict[str, 
 
     # 6. Core sysopt_verdict.json contract & optional --require-pass
     vobj: dict[str, Any] | None = None
-    valid_target_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL, SCHEMA_DIFF, SCHEMA_BUNDLE_VERIFY}
+    valid_target_schemas = {SCHEMA_VERIFY, SCHEMA_SERIES, SCHEMA_SERIAL, SCHEMA_DIFF, SCHEMA_TREND, SCHEMA_BUNDLE_VERIFY}
     try:
         vobj = json.loads(verdict_path.read_text(encoding="utf-8"))
         v_ok = (
@@ -2788,13 +3142,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--offline-fixture",
         metavar="NAME",
-        help="CI: all, series-all, serial-all, diff-all, bundle-all",
+        help="all, series-all, serial-all, diff-all, bundle-all, trend-all",
     )
     ap.add_argument(
         "--compare",
         nargs=2,
         metavar=("BASE_JSON", "CUR_JSON"),
         help="Cross-wave readonly regression gate (schema nx789j.sysopt.diff.v1; RC=2 on regression)",
+    )
+    ap.add_argument(
+        "--trend",
+        nargs="+",
+        metavar="JSON",
+        help="Multi-wave readonly trend ledger (2+ verdict JSONs; nx789j.sysopt.trend.v1; RC=2 on fail)",
     )
     ap.add_argument("--max-cmdline-delta", type=int, default=DEFAULT_MAX_CMDLINE_DELTA, help="Max cmdline byte growth for --compare (default 16 B)")
     ap.add_argument("--max-dark-wake-delta", type=float, default=DEFAULT_MAX_DARK_WAKE_DELTA, help="Max dark wakeup/min increase for --compare (default 2.0)")
@@ -2839,12 +3199,25 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--com7-retry-delay-ms must be in 10..5000")
 
     is_compare = False
+    is_trend = False
     is_verify_bundle = False
     if args.verify_bundle:
         is_verify_bundle = True
         out = verify_bundle(Path(args.verify_bundle), require_pass=args.require_pass)
     elif args.offline_fixture:
         out = run_offline_fixture_suite(args.offline_fixture)
+    elif args.trend:
+        if len(args.trend) < 2:
+            ap.error("--trend requires at least 2 verdict JSON files")
+        is_trend = True
+        t_entries = [(Path(p).stem, json.loads(Path(p).read_text(encoding="utf-8"))) for p in args.trend]
+        out = compute_wave_trend(
+            t_entries,
+            max_cmdline_delta=args.max_cmdline_delta,
+            max_dark_wake_delta=args.max_dark_wake_delta,
+            max_soc_delta_dc=args.max_soc_delta_dc,
+            max_batt_delta_dc=args.max_batt_delta_dc,
+        )
     elif args.compare:
         is_compare = True
         b_path, c_path = Path(args.compare[0]), Path(args.compare[1])
@@ -2982,7 +3355,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.write(payload)
     if out["verdict"] == "PASS":
         return 0
-    return 2 if (is_compare or is_verify_bundle) else 1
+    return 2 if (is_compare or is_trend or is_verify_bundle) else 1
 
 
 if __name__ == "__main__":
