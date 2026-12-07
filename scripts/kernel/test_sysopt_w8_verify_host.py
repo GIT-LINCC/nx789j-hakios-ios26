@@ -23,6 +23,7 @@ import tempfile
 REPO = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parents[2]
 PSCI_C = REPO / "patches/xnu-12377/added/osfmk/arm64/psci_smp.c"
 IDLE_C = REPO / "patches/xnu-12377/added/osfmk/arm64/hakios_cpu_idle.c"
+CPU_C = REPO / "patches/xnu-12377/added/bsd/dev/hakios_dada_cpu.c"
 FB_CPP = REPO / "patches/xnu-12377/added/iokit/Kernel/MiniIOMobileFramebuffer.cpp"
 VERIFIER_PY = REPO / "scripts/kernel/verify_sysopt_live.py"
 V54_TEST_PY = REPO / "scripts/kernel/test_v54_bright_power_host.py"
@@ -53,7 +54,7 @@ def _load_module(name: str, path: Path):
 
 def gate1_static_and_lockstep() -> None:
     forbidden = b"anni" + b"bale"
-    for p in (PSCI_C, IDLE_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
+    for p in (PSCI_C, IDLE_C, CPU_C, FB_CPP, VERIFIER_PY, V54_TEST_PY, RUNNER_PY, SELF_PY):
         assert p.is_file(), f"missing file: {p}"
         raw = p.read_bytes()
         assert b"\r" not in raw, f"CR byte found in {p}"
@@ -69,6 +70,17 @@ def gate1_static_and_lockstep() -> None:
     assert "static uint32_t psci_cl5_bright = 2u;" in psci
     assert "#define PSCI_CL5_BRIGHT_DEFAULT         2u" in v54_blk
     assert "psci_cl5_bright_resolve_pure(has_cl5_bright, psci_cl5_bright)" in psci
+
+    cpu_s = CPU_C.read_text(encoding="utf-8")
+    w10_blk = between(
+        cpu_s,
+        "/* ---- Pure v58-w10 bright quiet-idle governor cadence & coalescing",
+        "/* ---- End pure v58-w10 bright quiet-idle governor cadence & coalescing",
+    )
+    assert "float" not in strip_c_comments(w10_blk) and "double" not in strip_c_comments(w10_blk)
+    assert "dada_gov_bright_sleep_ms_w10(" in cpu_s and "dada_gov_bright_leeway_ms_w10(" in cpu_s
+    assert '" gslp=%u"' in cpu_s and '" dem=%u/%u"' in cpu_s
+    assert "if (ticks % 5 == 0 || sleep_ms >= 1000u)" in cpu_s
 
     ver = _load_module("verify_sysopt_live_w8", VERIFIER_PY)
     pack_src = PACK_PY.read_text(encoding="utf-8")
@@ -264,7 +276,7 @@ def gate3_verifier_cli_and_reports() -> None:
         # 1. Offline fixtures: all, series-all, serial-all, diff-all
         for fx, exp_schema, min_guards in (
             ("all", "nx789j.sysopt.verify.v1", 11),
-            ("series-all", "nx789j.sysopt.series.v1", 4),
+            ("series-all", "nx789j.sysopt.series.v1", 6),
             ("serial-all", "nx789j.sysopt.serial.v1", 4),
             ("diff-all", "nx789j.sysopt.diff.v1", 8),
         ):
@@ -383,6 +395,62 @@ def gate3_verifier_cli_and_reports() -> None:
         assert len(logged_calls) == 8 and all(c[2] in ("sysctl", "ps", "run") for c in logged_calls)
         assert all(len(c) == 4 for c in logged_calls if c[2] == "sysctl")
 
+        # 3c. Transient serial-busy retry (--com7-retries 2) + structured JSON error on non-transient failure
+        flaky_hot = td_p / "mock_hot_flaky.py"
+        flaky_state = td_p / "flaky_state.txt"
+        flaky_hot.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"ST = Path({str(flaky_state)!r})\n"
+            f"BASE = {ver._base_healthy_snapshot()!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args[2] == 'sysctl' and args[3] == 'kern.bootargs' and not ST.exists():\n"
+            "    ST.write_text('tripped', encoding='utf-8')\n"
+            "    sys.stderr.write('SerialException: COM7 busy (transient)\\n')\n"
+            "    raise SystemExit(1)\n"
+            "if args[2] == 'sysctl':\n"
+            "    print(f'status=0: {BASE[args[3]]}\\x00')\n"
+            "elif args[2] == 'ps':\n"
+            "    print('  PID  PPID %CPU   RSS COMM\\n    1     0  0.4 10000 /sbin/launchd')\n"
+            "elif args[2] == 'run':\n"
+            "    print('[exit=0]')\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        p_flaky = subprocess.run(
+            [
+                sys.executable, str(VERIFIER_PY), "--com7", "COM7",
+                "--hot-py", str(flaky_hot), "--com7-retries", "2", "--com7-retry-delay-ms", "10", "--json",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_flaky.returncode == 0, f"transient --com7-retries recovery failed:\n{p_flaky.stdout}\n{p_flaky.stderr}"
+        fl_obj = json.loads(p_flaky.stdout)
+        assert fl_obj["verdict"] == "PASS" and fl_obj["com7_retries_used"] == 1
+
+        fail_hot = td_p / "mock_hot_fail.py"
+        fail_hot.write_text("import sys\nsys.stderr.write('unsupported fatal error\\n')\nraise SystemExit(1)\n", encoding="utf-8", newline="\n")
+        p_fail = subprocess.run(
+            [
+                sys.executable, str(VERIFIER_PY), "--com7", "COM7",
+                "--hot-py", str(fail_hot), "--com7-retries", "2", "--com7-retry-delay-ms", "10", "--json",
+            ],
+            capture_output=True, text=True,
+        )
+        assert p_fail.returncode == 1
+        fail_obj = json.loads(p_fail.stdout)
+        assert fail_obj["verdict"] == "FAIL" and fail_obj["readonly"] is True
+        assert "com7_query_error" in fail_obj["failed_codes"] and fail_obj["com7_retries_used"] == 0
+
+        # 3d. --serial-log --allow-cl5-bright-legacy for pre-Wave-8 v58-wave6 COM6 replay
+        ser_leg = td_p / "com6_w6_legacy.log"
+        ser_leg.write_text(ver.HEALTHY_SERIAL_LOG.replace("cl5_bright=2", "cl5_bright=0"), encoding="utf-8", newline="\n")
+        p_sleg = subprocess.run(
+            [sys.executable, str(VERIFIER_PY), "--serial-log", str(ser_leg), "--allow-cl5-bright-legacy", "--json"],
+            capture_output=True, text=True,
+        )
+        assert p_sleg.returncode == 0 and json.loads(p_sleg.stdout)["verdict"] == "PASS"
+
         # 4. Real CLI --compare BASE_JSON CUR_JSON (PASS RC=0, improved RC=0, regressed RC=2 + diff HTML/MD XSS)
         base_j = td_p / "w8_base.json"
         imp_j = td_p / "w9_imp.json"
@@ -457,6 +525,7 @@ def gate4_fleet_dashboard_contract() -> None:
         "--timeout",
         "--serial-log",
         "--compare",
+        "--com7-retries",
     ):
         assert required_flag in htxt, f"--help missing fleet_dashboard discovery token {required_flag!r}"
     assert not re.search(r"(?:^|[\s,\[])--port(?=$|[\s,\]])", htxt, re.M), (
@@ -504,12 +573,18 @@ def gate5_coupled_50k_fuzz_asan() -> None:
 
     psci = PSCI_C.read_text(encoding="utf-8")
     idle = IDLE_C.read_text(encoding="utf-8")
+    cpu = CPU_C.read_text(encoding="utf-8")
     fb = FB_CPP.read_text(encoding="utf-8")
 
     h1_blk = between(psci, "/* H1_PSCI_CL5_PURE_START */", "/* H1_PSCI_CL5_PURE_END */")
     v25_blk = between(psci, "/* V25_PSCI_CL5_GUARD_PURE_START */", "/* V25_PSCI_CL5_GUARD_PURE_END */")
     oryon_blk = between(idle, "/* ---- Pure Oryon Prime-aware idle CPU selection", "/* ---- End pure Oryon Prime-aware idle CPU selection")
     sticky_blk = between(idle, "/* V54_PRIME_STICKY_PURE_START */", "/* V54_PRIME_STICKY_PURE_END */")
+    gov_w10_blk = between(
+        cpu,
+        "/* ---- Pure v58-w10 bright quiet-idle governor cadence & coalescing",
+        "/* ---- End pure v58-w10 bright quiet-idle governor cadence & coalescing",
+    )
     vs_blk = between(fb, "/* ---- Pure VSync period helper", "/* ---- End pure VSync period helper")
     vs54_blk = between(fb, "/* ---- Pure v54 VSync idle-cadence helper", "/* ---- End pure v54 VSync idle-cadence helper")
     vs_crit_blk = between(fb, "/* ---- Pure v58-w6 120Hz VSync critical-leeway selector", "/* ---- End pure v58-w6 120Hz VSync critical-leeway selector")
@@ -530,6 +605,7 @@ def gate5_coupled_50k_fuzz_asan() -> None:
 {v25_blk}
 {oryon_blk}
 {sticky_blk}
+{gov_w10_blk}
 {vs_blk}
 {vs54_blk}
 {vs_crit_blk}
@@ -663,7 +739,38 @@ int main(void) {{
         else if (period_ns > base_ns) assert(!crit);
         else assert(crit);
         if (crit) cnt_vs_crit++; else cnt_vs_coal++;
+
+        /* 4. Coupled Wave 10 bright quiet-idle governor cadence & coalescing invariants */
+        uint32_t cur_gslp = dark ? 2000u : 20u;
+        int gov_eff = (regime == 3u) ? (int)(next_u32() % 3u) : 1;
+        int gov_prof = (regime == 3u) ? (int)(next_u32() % 3u) : 1;
+        bool q_light = (!dark && !touch && regime == 1u) || (regime == 3u && !dark && (next_u32() & 1u) != 0u);
+        bool gpu_bi = q_light && ((regime == 1u) || ((next_u32() & 1u) != 0u));
+        uint32_t c_busy = (regime == 1u) ? (next_u32() % 120u) : (next_u32() % 1000u);
+        uint32_t g_busy = (regime == 1u) ? 0u : (next_u32() % 200u);
+        uint32_t gslp = dada_gov_bright_sleep_ms_w10(cur_gslp, dark, gov_eff, gov_prof, q_light, gpu_bi, c_busy, g_busy, touch);
+        uint32_t glw = dada_gov_bright_leeway_ms_w10(gslp, dark, true);
+        if (dark) {{
+            assert(gslp == 2000u && glw == 0u);
+        }} else if (gov_eff <= 0 || gov_prof == 2 || touch || !q_light || !gpu_bi || c_busy >= 150u || g_busy != 0u) {{
+            assert(gslp == 20u && glw == 0u);
+        }} else {{
+            assert(gslp == (gov_eff >= 2 ? 160u : 100u));
+            assert(glw == 25u);
+            assert(dada_gov_bright_leeway_ms_w10(gslp, false, false) == 0u);
+        }}
     }}
+
+    /* 60 s bright quiet-idle governor wakeup reduction check: 50 Hz (3000) -> 10 Hz (600, -80%) / eco 6.25 Hz (375, -87.5%) */
+    uint32_t s_bal = dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 40u, 0u, false);
+    uint32_t s_eco = dada_gov_bright_sleep_ms_w10(20u, false, 2, 0, true, true, 40u, 0u, false);
+    assert(s_bal == 100u && s_eco == 160u);
+    assert(60000u / 20u == 3000u && 60000u / s_bal == 600u && 60000u / s_eco == 375u);
+    /* Gaming profile, legacy eff=0, active touch, or CPU >= 15% stay at 20 ms */
+    assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 2, true, true, 0u, 0u, false) == 20u);
+    assert(dada_gov_bright_sleep_ms_w10(20u, false, 0, 1, true, true, 0u, 0u, false) == 20u);
+    assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 0u, 0u, true) == 20u);
+    assert(dada_gov_bright_sleep_ms_w10(20u, false, 1, 1, true, true, 150u, 0u, false) == 20u);
 
     /* Ensure every coupled path was substantially exercised (non-vacuous fuzz) */
     assert(cnt_cl5_prime_lit > 1000u && cnt_cl5_dark > 1000u && cnt_c4 > 5000u);

@@ -542,6 +542,7 @@ static volatile uint32_t g_stat_gpu_avg_busy, g_stat_gpu_ema_busy;
 static volatile uint32_t g_stat_perf_ema, g_stat_prime_ema, g_stat_quiet_light;
 static volatile uint32_t g_stat_perf_demand_mhz, g_stat_prime_demand_mhz;
 static volatile uint32_t g_stat_ddr_ib;
+static volatile uint32_t g_stat_gov_sleep_ms = 20u; /* v58-w10: active governor sleep cadence (ms) */
 static volatile int      g_gov_eff = 1;            /* 0=v27 legacy, 1=v28/v54 balanced bright eff, 2=eco */
 static volatile int      g_gpu_bright_slumber = 2; /* 0=off, 1=idle_bw only, 2=idle_bw+IFPC slumber (v54 default) */
 static volatile int      g_batt_therm_en = 1;      /* 0=off, 1=closed-loop battery/chassis thermal guard (v54 default) */
@@ -769,6 +770,46 @@ dada_gov_dark_leeway_ms(uint32_t sleep_ms, bool dark_sleep, bool coalesce)
 	return (lw > 500u) ? 500u : lw;
 }
 /* ---- End pure v26 governor deep dark sleep & coalescing leeway ---------------------------------- */
+
+/* ---- Pure v58-w10 bright quiet-idle governor cadence & coalescing (host-testable, FP_ARITH=0) -- */
+#define DADA_GOV_W10_BRIGHT_IDLE_MS     100u    /* eff_mode=1: 10 Hz (-80% wakeups vs 50 Hz) */
+#define DADA_GOV_W10_BRIGHT_ECO_MS      160u    /* eff_mode=2: 6.25 Hz (-87.5% wakeups vs 50 Hz) */
+#define DADA_GOV_W10_BRIGHT_LEEWAY_MAX  25u     /* <= 25 ms coalescing aligns with 30 Hz VSync */
+
+/*
+ * Back off the 50 Hz (20 ms) governor timer on a lit screen ONLY when genuinely quiet-idle:
+ *   - eff_mode >= 1 (sysctl hw.nx789j_gov_eff=0 immediately restores 20 ms legacy),
+ *   - profile != 2 (Gaming stays locked at 20 ms),
+ *   - !dark_sleep (dark screen keeps exact v26 500..2000 ms untouched),
+ *   - quiet_light && gpu_bright_idle (>= 2 s zero touch/GPU work, IFPC slumber already active),
+ *   - max_cpu_busy < 150 (< 15%) && gpu_busy == 0 && !touch_active.
+ * Any touch immediately wakes the governor in <0.1 ms via hakios_dada_cpu_touch_hint()
+ * (g_gov_boost_armed is guaranteed 1 whenever gpu_bright_idle is true) and snaps back to 20 ms;
+ * any non-touch CPU/GPU burst snaps back to 20 ms on the next sample.
+ */
+static inline uint32_t __attribute__((unused))
+dada_gov_bright_sleep_ms_w10(uint32_t cur_sleep_ms, bool dark_sleep, int eff_mode, int profile,
+    bool quiet_light, bool gpu_bright_idle, uint32_t max_cpu_busy, uint32_t gpu_busy, bool touch_active)
+{
+	if (dark_sleep || cur_sleep_ms != 20u || eff_mode <= 0 || profile == 2) {
+		return cur_sleep_ms;
+	}
+	if (!quiet_light || !gpu_bright_idle || touch_active || max_cpu_busy >= 150u || gpu_busy != 0u) {
+		return cur_sleep_ms;
+	}
+	return (eff_mode >= 2) ? DADA_GOV_W10_BRIGHT_ECO_MS : DADA_GOV_W10_BRIGHT_IDLE_MS;
+}
+
+static inline uint32_t __attribute__((unused))
+dada_gov_bright_leeway_ms_w10(uint32_t sleep_ms, bool dark_sleep, bool coalesce)
+{
+	if (dark_sleep || !coalesce || sleep_ms < 80u) {
+		return 0u;
+	}
+	uint32_t lw = sleep_ms / 4u;
+	return (lw > DADA_GOV_W10_BRIGHT_LEEWAY_MAX) ? DADA_GOV_W10_BRIGHT_LEEWAY_MAX : lw;
+}
+/* ---- End pure v58-w10 bright quiet-idle governor cadence & coalescing -------------------------- */
 
 /* ---- Pure Wave-4 anti-hitch DVFS target & hysteresis helpers (host-testable, FP_ARITH=0) -------- */
 
@@ -2153,6 +2194,22 @@ governor_thread(void *arg __unused, wait_result_t w __unused)
 		uint32_t sleep_ms = dada_gov_sleep_ms_v26(base_sleep_ms, dark_sleep, dark_ticks,
 		    last_max_cpu_busy, last_gpu_busy, gov_dark_idle_ms);
 		uint32_t leeway_ms = dada_gov_dark_leeway_ms(sleep_ms, dark_sleep, coalesce);
+		{
+			bool w10_touch = false;
+			if (!dark_sleep && touch_boost_ms != 0 && redwood_touch_last != 0) {
+				uint64_t t_now = mach_absolute_time(), t_since = 0;
+				if (t_now >= redwood_touch_last) {
+					absolutetime_to_nanoseconds(t_now - redwood_touch_last, &t_since);
+					w10_touch = (t_since < (uint64_t)touch_boost_ms * NSEC_PER_MSEC);
+				}
+			}
+			sleep_ms = dada_gov_bright_sleep_ms_w10(sleep_ms, dark_sleep, g_gov_eff, g_cpu_profile,
+			    quiet_light, gpu_bright_idle, last_max_cpu_busy, last_gpu_busy, w10_touch);
+			if (leeway_ms == 0u) {
+				leeway_ms = dada_gov_bright_leeway_ms_w10(sleep_ms, dark_sleep, coalesce);
+			}
+		}
+		g_stat_gov_sleep_ms = sleep_ms;
 
 		if (!__atomic_load_n(&g_gov_touch_pending, __ATOMIC_ACQUIRE) &&
 		    !__atomic_load_n(&g_gov_panel_wake_pending, __ATOMIC_ACQUIRE)) {
@@ -2865,6 +2922,13 @@ sysctl_nx789j_cpu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		    " dem=%u/%u", g_stat_perf_demand_mhz, g_stat_prime_demand_mhz);
 		if (extra2 > 0) {
 			len += extra2;
+		}
+	}
+	if (len > 0 && (size_t)len < sizeof(buf) - 1u) {
+		int extra3 = snprintf(buf + len, sizeof(buf) - (size_t)len,
+		    " gslp=%u", g_stat_gov_sleep_ms);
+		if (extra3 > 0) {
+			len += extra3;
 		}
 	}
 	if (len < 0) {

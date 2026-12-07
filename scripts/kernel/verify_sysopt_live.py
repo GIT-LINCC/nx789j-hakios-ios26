@@ -324,6 +324,8 @@ def parse_cpu_stats(line: str) -> dict[str, Any]:
         out["bslumb_cnt"] = bc
     if "qlt" in kv:
         out["qlt"] = _parse_int(kv["qlt"], "qlt")
+    if "gslp" in kv:
+        out["gslp_ms"] = _parse_int(kv["gslp"], "gslp")
     return out
 
 
@@ -556,8 +558,10 @@ def verify_snapshot(
             parsed["cpu_stats"] = cpu
             add_check(
                 "cpu_gov_running",
-                cpu["gov"] == 1 and cpu["gov_eff"] in (1, 2),
-                f"gov={cpu['gov']} gov_eff={cpu['gov_eff']} profile={cpu['profile']}",
+                cpu["gov"] == 1 and cpu["gov_eff"] in (1, 2)
+                and (20 <= cpu["gslp_ms"] <= 4000 if "gslp_ms" in cpu else True),
+                f"gov={cpu['gov']} gov_eff={cpu['gov_eff']} profile={cpu['profile']}"
+                + (f" gslp={cpu['gslp_ms']}ms" if "gslp_ms" in cpu else ""),
             )
             add_check(
                 "cpu_ddr_floor_valid",
@@ -895,10 +899,13 @@ def verify_series(
         )
     if len(c4s) >= 2:
         mono_c4 = all(c4s[j] >= c4s[j - 1] for j in range(1, len(c4s)))
+        c4_delta = c4s[-1] - c4s[0]
+        # Require non-zero C4 advancement over extended soaks (>= 4 samples)
+        c4_not_stalled = (c4_delta > 0) if len(c4s) >= 4 else (c4s[-1] > 0)
         add_check(
             "series_psci_c4_monotonic",
-            mono_c4 and c4s[-1] > 0,
-            f"psci_c4={c4s[0]}->{c4s[-1]} (delta={c4s[-1] - c4s[0]})",
+            mono_c4 and c4s[-1] > 0 and c4_not_stalled,
+            f"psci_c4={c4s[0]}->{c4s[-1]} (delta={c4_delta}, samples={len(c4s)})",
         )
     if len(storms) >= 2:
         storm_delta = storms[-1] - storms[0]
@@ -967,8 +974,13 @@ def verify_series(
     }
 
 
-def verify_serial_log(text: str, *, source: str = "serial-log") -> dict[str, Any]:
-    """Audit a COM6 NX789J boot-log replay for Wave 6/7/8 system invariants."""
+def verify_serial_log(
+    text: str,
+    *,
+    source: str = "serial-log",
+    allow_cl5_bright_legacy: bool = False,
+) -> dict[str, Any]:
+    """Audit a COM6 NX789J boot-log replay for Wave 6/7/8/10 system invariants."""
     checks: list[dict[str, Any]] = []
     clean_text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text.replace("\x00", ""))
     lines = clean_text.splitlines()
@@ -986,8 +998,9 @@ def verify_serial_log(text: str, *, source: str = "serial-log") -> dict[str, Any
         "matched NX789J board identification" if board_ok else "NX789J board banner missing",
     )
 
+    cl5_pat = r"cl5_bright=[012]\b" if allow_cl5_bright_legacy else r"cl5_bright=2\b"
     psci_re = re.compile(
-        r"hakios:\s*psci_smp_init:.*psci_idle=2.*osi=0\(ldr=1\).*cl5=1.*core0_idle=2.*cl5_bright=2\b"
+        r"hakios:\s*psci_smp_init:.*psci_idle=2.*osi=0\(ldr=1\).*cl5=1.*core0_idle=2.*" + cl5_pat
     )
     psci_line = next((ln.strip() for ln in lines if psci_re.search(ln)), "")
     add_check(
@@ -1116,30 +1129,78 @@ def _build_hot_py_argv(port: str, hot_py: str, cmd: str) -> list[str]:
     raise ValueError(f"READONLY_VIOLATION: unsupported hot.py read-only command {s!r}")
 
 
-def _exec_com7_cmd(port: str, hot_py: str, cmd: str, timeout_sec: int) -> str:
+def _is_transient_com7_error(msg: str) -> bool:
+    """Return True ONLY for transient serial-busy/timeout/USB glitches; NEVER retry policy violations."""
+    low = msg.lower()
+    if "readonly_violation" in low or "invalid sysctl" in low or "unsupported" in low:
+        return False
+    transient_tokens = (
+        "busy", "timeout", "timed out", "access is denied", "permissionerror",
+        "resource temporarily unavailable", "crc mismatch", "hotr", "serial",
+        "device not configured", "broken pipe", "reset by peer",
+    )
+    return any(tok in low for tok in transient_tokens)
+
+
+def _exec_com7_cmd(
+    port: str,
+    hot_py: str,
+    cmd: str,
+    timeout_sec: int,
+    *,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_counter: list[int] | None = None,
+) -> str:
     """Execute one strictly read-only command via real scripts/host/hot.py protocol over COM7."""
     argv = _build_hot_py_argv(port, hot_py, cmd)
-    proc = subprocess.run(
-        argv,
-        capture_output=True,
-        text=True,
-        timeout=timeout_sec,
-        check=False,
-    )
-    if proc.returncode != 0 and cmd.strip() == "ls -1 /var/mobile/Library/Logs/CrashReporter":
-        # Fallback to jailbreak coreutils path if /bin/ls is absent on rootfs
-        fb_argv = [sys.executable, hot_py, "--port", port, "run", "/var/jb/usr/bin/ls", "-1", "/var/mobile/Library/Logs/CrashReporter"]
-        proc = subprocess.run(fb_argv, capture_output=True, text=True, timeout=timeout_sec, check=False)
-        if proc.returncode != 0:
-            return ""
-    if proc.returncode != 0:
+    max_retries = max(0, min(3, int(retries)))
+    last_err = ""
+    for attempt in range(max_retries + 1):
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"COM7 readonly cmd timed out (>{timeout_sec}s): {cmd!r}"
+            if attempt < max_retries:
+                if retry_counter is not None:
+                    retry_counter[0] += 1
+                time.sleep(retry_delay_ms / 1000.0)
+                continue
+            raise RuntimeError(last_err)
+
+        if proc.returncode != 0 and cmd.strip() == "ls -1 /var/mobile/Library/Logs/CrashReporter":
+            fb_argv = [sys.executable, hot_py, "--port", port, "run", "/var/jb/usr/bin/ls", "-1", "/var/mobile/Library/Logs/CrashReporter"]
+            proc = subprocess.run(
+                fb_argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout_sec, check=False,
+            )
+            if proc.returncode != 0:
+                return ""
+
+        if proc.returncode == 0:
+            if argv[4] == "sysctl":
+                return _strip_hot_sysctl_reply(proc.stdout)
+            if argv[4] == "run":
+                return _strip_hot_run_reply(proc.stdout)
+            return proc.stdout.replace("\x00", "").strip()
+
         detail = (proc.stderr or proc.stdout).strip()[:160]
-        raise RuntimeError(f"COM7 readonly cmd failed (rc={proc.returncode}): {cmd!r}: {detail}")
-    if argv[4] == "sysctl":
-        return _strip_hot_sysctl_reply(proc.stdout)
-    if argv[4] == "run":
-        return _strip_hot_run_reply(proc.stdout)
-    return proc.stdout.replace("\x00", "").strip()
+        last_err = f"COM7 readonly cmd failed (rc={proc.returncode}): {cmd!r}: {detail}"
+        if attempt < max_retries and _is_transient_com7_error(detail):
+            if retry_counter is not None:
+                retry_counter[0] += 1
+            time.sleep(retry_delay_ms / 1000.0)
+            continue
+        raise RuntimeError(last_err)
+    raise RuntimeError(last_err or f"COM7 readonly cmd failed: {cmd!r}")
 
 
 def run_com7_readonly(
@@ -1147,10 +1208,12 @@ def run_com7_readonly(
     hot_py: str,
     timeout_sec: int,
     *,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_counter: list[int] | None = None,
     exec_fn: Any = None,
 ) -> dict[str, str]:
     """Collect a single read-only sysopt telemetry snapshot over COM7."""
-    runner = exec_fn or _exec_com7_cmd
     raw: dict[str, str] = {}
     key_cmds = (
         ("kern.bootargs", "sysctl -n kern.bootargs", True),
@@ -1165,7 +1228,13 @@ def run_com7_readonly(
     for key, cmd, required in key_cmds:
         assert_readonly_command(cmd)
         try:
-            out = runner(port, hot_py, cmd, timeout_sec)
+            if exec_fn is not None:
+                out = exec_fn(port, hot_py, cmd, timeout_sec)
+            else:
+                out = _exec_com7_cmd(
+                    port, hot_py, cmd, timeout_sec,
+                    retries=retries, retry_delay_ms=retry_delay_ms, retry_counter=retry_counter,
+                )
         except RuntimeError:
             if required:
                 raise
@@ -1183,12 +1252,21 @@ def run_com7_series_readonly(
     timeout_sec: int,
     series_out: str | None = None,
     *,
+    retries: int = 0,
+    retry_delay_ms: int = 200,
+    retry_counter: list[int] | None = None,
     exec_fn: Any = None,
 ) -> list[dict[str, str]]:
     """Collect N sequential read-only snapshots over COM7."""
     samples: list[dict[str, str]] = []
     for idx in range(count):
-        samples.append(run_com7_readonly(port, hot_py, timeout_sec, exec_fn=exec_fn))
+        samples.append(
+            run_com7_readonly(
+                port, hot_py, timeout_sec,
+                retries=retries, retry_delay_ms=retry_delay_ms,
+                retry_counter=retry_counter, exec_fn=exec_fn,
+            )
+        )
         if idx + 1 < count and exec_fn is None:
             time.sleep(interval_ms / 1000.0)
     if series_out:
@@ -1373,9 +1451,58 @@ def _build_healthy_soak_samples() -> list[dict[str, str]]:
     return [s0, s1, s2, s3]
 
 
+def _build_long_soak_12sample() -> list[dict[str, str]]:
+    """12-sample Wave 10 full-cycle soak: active(gslp=20) -> quiet-idle(gslp=100) -> dark(gslp=2000) -> wake -> settle."""
+    phases = [
+        # (uptime_s, ddr_ib, gslp, c4, cl5, cl5_c0, cl5_c1, soc_dc, batt_dc, mem_mb, dark_wake, cpu_pct, name, is_dark)
+        (600,  "0x2000", 20,   180000, 4000,  0,    4000,  410, 330, 9600, 2.2, 18.5, "SpringBoard", False),
+        (630,  "0x2000", 20,   184500, 4120,  0,    4120,  405, 330, 9620, 2.2, 14.0, "SpringBoard", False),
+        (660,  "0x600",  100,  192000, 5100,  0,    5100,  380, 324, 9750, 2.1, 4.2,  "SpringBoard", False),
+        (720,  "0x600",  100,  204000, 6800,  0,    6800,  362, 318, 9840, 2.0, 2.8,  "SpringBoard", False),
+        (780,  "0x600",  100,  218500, 8650,  0,    8650,  348, 312, 9900, 2.0, 2.1,  "backboardd",  False),
+        (840,  "0x200",  2000, 236000, 14200, 4200, 10000, 315, 298, 10040, 1.8, 1.1, "backboardd",  True),
+        (960,  "0x200",  2000, 258000, 21400, 9600, 11800, 298, 288, 10120, 1.6, 0.8, "dasd",        True),
+        (1080, "0x200",  2000, 281000, 29100, 15200, 13900, 288, 282, 10180, 1.5, 0.7, "dasd",       True),
+        (1110, "0x2000", 20,   287000, 29200, 15200, 14000, 345, 295, 9820, 1.6, 22.0, "SpringBoard", False),
+        (1140, "0x600",  100,  295000, 30400, 15200, 15200, 355, 302, 9860, 1.7, 5.1,  "SpringBoard", False),
+        (1200, "0x600",  100,  308000, 32300, 15200, 17100, 344, 300, 9910, 1.7, 3.0,  "SpringBoard", False),
+        (1260, "0x600",  100,  321500, 34100, 15200, 18900, 338, 298, 9940, 1.7, 2.4,  "SpringBoard", False),
+    ]
+    samples: list[dict[str, str]] = []
+    for up, ddr, gslp, c4, cl5, c0, c1, sdc, bdc, mem, dw, cpct, cname, is_dark in phases:
+        s = _base_healthy_snapshot()
+        cpu_line = (
+            HEALTHY_CPU_BRIGHT
+            .replace("ddr_ib=0x600", f"ddr_ib={ddr}")
+            .replace("psci_c4=184200", f"psci_c4={c4}")
+            .replace("cl5=4820", f"cl5={cl5}")
+            .replace("cl5_c0=0", f"cl5_c0={c0}")
+            .replace("cl5_c1=4820", f"cl5_c1={c1}")
+            .replace("soc_dc=365", f"soc_dc={sdc}")
+            .replace("batt_dc=318", f"batt_dc={bdc}")
+            + f" gslp={gslp}"
+        )
+        s["hw.nx789j_cpu_stats"] = cpu_line
+        s["hw.nx789j_bright_power"] = (
+            HEALTHY_BRIGHT_POWER
+            .replace("pflags=0", "pflags=2" if is_dark else "pflags=0")
+            .replace("c4=184200", f"c4={c4}")
+            .replace("cl5=4820", f"cl5={cl5}")
+        )
+        s["hw.nx789j_bl_stats"] = HEALTHY_BL_DARK if is_dark else HEALTHY_BL_BRIGHT
+        s["hw.nx789j_touch_power"] = HEALTHY_TOUCH_DARK if is_dark else HEALTHY_TOUCH_BRIGHT
+        s["sysopt_health"] = (
+            f"uptime_s={up} mem_total_mb=16384 mem_free_mb={mem} dasd_crashes=0 "
+            f"ips_total=1 jetsam_kills=0 dark_wake_per_min={dw} max_daemon_cpu_pct={cpct} max_daemon_name={cname}"
+        )
+        samples.append(s)
+    return samples
+
+
 def build_series_offline_fixtures() -> dict[str, tuple[list[dict[str, str]], bool, str | None]]:
     out: dict[str, tuple[list[dict[str, str]], bool, str | None]] = {}
     out["series_healthy_soak"] = (_build_healthy_soak_samples(), True, None)
+    out["series_long_soak_12sample"] = (_build_long_soak_12sample(), True, None)
 
     neg_up = _build_healthy_soak_samples()
     neg_up[2]["sysopt_health"] = neg_up[2]["sysopt_health"].replace("uptime_s=720", "uptime_s=45")
@@ -1392,6 +1519,18 @@ def build_series_offline_fixtures() -> dict[str, tuple[list[dict[str, str]], boo
     neg_mem = _build_healthy_soak_samples()
     neg_mem[3]["sysopt_health"] = neg_mem[3]["sysopt_health"].replace("mem_free_mb=10120", "mem_free_mb=240").replace("jetsam_kills=0", "jetsam_kills=6")
     out["series_neg_jetsam_leak"] = (neg_mem, False, "series_jetsam_stable")
+
+    neg_c4_stall = _build_healthy_soak_samples()
+    for s in neg_c4_stall:
+        s["hw.nx789j_cpu_stats"] = re.sub(r"psci_c4=\d+", "psci_c4=170000", s["hw.nx789j_cpu_stats"])
+    out["series_neg_c4_stalled"] = (neg_c4_stall, False, "series_psci_c4_monotonic")
+
+    neg_dasd_spin = _build_healthy_soak_samples()
+    neg_dasd_spin[2]["sysopt_health"] = neg_dasd_spin[2]["sysopt_health"].replace(
+        "max_daemon_cpu_pct=3.1 max_daemon_name=SpringBoard",
+        "max_daemon_cpu_pct=94.5 max_daemon_name=dasd",
+    )
+    out["series_neg_dasd_cpu_runaway"] = (neg_dasd_spin, False, "series_all_samples_valid")
 
     return out
 
@@ -2293,6 +2432,8 @@ def main(argv: list[str] | None = None) -> int:
     default_hot = Path(__file__).resolve().parents[1] / "host/hot.py"
     ap.add_argument("--hot-py", default=str(default_hot) if default_hot.is_file() else "hot.py", help="Path to hot.py helper for --com7")
     ap.add_argument("--timeout", type=int, default=15, help="Per-command timeout in seconds for --com7")
+    ap.add_argument("--com7-retries", type=int, default=0, help="Max retries (0..3) on transient COM7 serial-busy/timeout errors (default 0)")
+    ap.add_argument("--com7-retry-delay-ms", type=int, default=200, help="Pause ms between COM7 retries (10..5000, default 200)")
     ap.add_argument("--max-cmdline-bytes", type=int, default=CMDLINE_DIET_BUDGET_BYTES, help="Cmdline diet budget (default 550 B)")
     ap.add_argument("--allow-cl5-bright-legacy", action="store_true", help="Allow cl5_bright=0/1 during A/B comparisons")
     ap.add_argument("--json", action="store_true", help="Emit strict RFC 8259 JSON verdict to stdout (default)")
@@ -2308,6 +2449,11 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--com7-series must be in 2..60")
         if args.interval_ms < 10 or args.interval_ms > 30000:
             ap.error("--interval-ms must be in 10..30000")
+
+    if args.com7_retries < 0 or args.com7_retries > 3:
+        ap.error("--com7-retries must be in 0..3")
+    if args.com7_retry_delay_ms < 10 or args.com7_retry_delay_ms > 5000:
+        ap.error("--com7-retry-delay-ms must be in 10..5000")
 
     is_compare = False
     if args.offline_fixture:
@@ -2329,7 +2475,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.serial_log:
         txt = Path(args.serial_log).read_text(encoding="utf-8", errors="replace")
-        out = verify_serial_log(txt, source=f"serial-log:{args.serial_log}")
+        out = verify_serial_log(
+            txt,
+            source=f"serial-log:{args.serial_log}",
+            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+        )
     elif args.series_file:
         samples = parse_series_text(Path(args.series_file).read_text(encoding="utf-8"))
         out = verify_series(
@@ -2347,23 +2497,75 @@ def main(argv: list[str] | None = None) -> int:
             allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
         )
     elif args.com7 and args.com7_series is not None:
-        samples = run_com7_series_readonly(
-            args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout, args.series_out
-        )
-        out = verify_series(
-            samples,
-            source=f"com7-series:{args.com7}",
-            max_cmdline_bytes=args.max_cmdline_bytes,
-            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
-        )
+        retries_used = [0]
+        try:
+            samples = run_com7_series_readonly(
+                args.com7, args.hot_py, args.com7_series, args.interval_ms, args.timeout, args.series_out,
+                retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms, retry_counter=retries_used,
+            )
+            out = verify_series(
+                samples,
+                source=f"com7-series:{args.com7}",
+                max_cmdline_bytes=args.max_cmdline_bytes,
+                allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+            )
+            out["com7_retries_used"] = retries_used[0]
+        except Exception as exc:
+            out = {
+                "schema": SCHEMA_SERIES,
+                "mode": "com7-series",
+                "readonly": True,
+                "zero_pii_ok": True,
+                "lun5_touched": False,
+                "boot_b_intact": True,
+                "pmic_writes": 0,
+                "source": f"com7-series:{args.com7}",
+                "verdict": "FAIL",
+                "com7_retries_used": retries_used[0],
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "assertions_total": 1,
+                "failed_codes": ["com7_query_error"],
+                "failures": [f"com7_query_error: {exc}"],
+                "timeline": [],
+                "checks": [{"code": "com7_query_error", "ok": False, "detail": str(exc)}],
+            }
     elif args.com7:
-        raw_lines = run_com7_readonly(args.com7, args.hot_py, args.timeout)
-        out = verify_snapshot(
-            raw_lines,
-            source=f"com7:{args.com7}",
-            max_cmdline_bytes=args.max_cmdline_bytes,
-            allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
-        )
+        retries_used = [0]
+        try:
+            raw_lines = run_com7_readonly(
+                args.com7, args.hot_py, args.timeout,
+                retries=args.com7_retries, retry_delay_ms=args.com7_retry_delay_ms, retry_counter=retries_used,
+            )
+            out = verify_snapshot(
+                raw_lines,
+                source=f"com7:{args.com7}",
+                max_cmdline_bytes=args.max_cmdline_bytes,
+                allow_cl5_bright_legacy=args.allow_cl5_bright_legacy,
+            )
+            out["com7_retries_used"] = retries_used[0]
+        except Exception as exc:
+            out = {
+                "schema": SCHEMA_VERIFY,
+                "mode": "com7",
+                "readonly": True,
+                "zero_pii_ok": True,
+                "lun5_touched": False,
+                "boot_b_intact": True,
+                "pmic_writes": 0,
+                "source": f"com7:{args.com7}",
+                "verdict": "FAIL",
+                "com7_retries_used": retries_used[0],
+                "checks_passed": 0,
+                "checks_failed": 1,
+                "checks_total": 1,
+                "assertions_total": 1,
+                "failed_codes": ["com7_query_error"],
+                "failures": [f"com7_query_error: {exc}"],
+                "parsed": {},
+                "checks": [{"code": "com7_query_error", "ok": False, "detail": str(exc)}],
+            }
     else:
         raw_lines = {}
         source = "stdin"
