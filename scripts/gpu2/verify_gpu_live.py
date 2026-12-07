@@ -32,12 +32,14 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -45,6 +47,8 @@ VERIFY_SCHEMA = "nx789j.gpu.verify.v1"
 SERIES_SCHEMA = "nx789j.gpu.series.v1"
 SERIAL_SCHEMA = "nx789j.gpu.serial.v1"
 DIFF_SCHEMA = "nx789j.gpu.diff.v1"
+BUNDLE_SCHEMA = "nx789j.gpu.bundle.v1"
+BUNDLE_VERIFY_SCHEMA = "nx789j.gpu.bundle_verify.v1"
 
 DEFAULT_EXPECTED_RUNTIME_ID = "f8fcb6abbe64cdd789acdc1de82d16fb"
 DEFAULT_MIN_GMEM_PCT = 65.0
@@ -65,6 +69,7 @@ ALL_FIXTURES = (
     "series-all",
     "serial-all",
     "diff-all",
+    "bundle-all",
     "healthy-g22",
     "prime-warming",
     "gmem-regression",
@@ -1575,6 +1580,8 @@ def run_offline_suite(
         return run_offline_serial_suite(expected_runtime_id=expected_runtime_id)
     if fixture == "diff-all":
         return run_offline_diff_suite(expected_runtime_id=expected_runtime_id)
+    if fixture == "bundle-all":
+        return run_offline_bundle_suite(expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)
 
     if fixture != "all":
         snap, prof, _ = build_offline_fixture(fixture)
@@ -1593,7 +1600,7 @@ def run_offline_suite(
         return res
 
     # Complete single-snapshot offline CI suite: 2 positive + 8 negative fixtures + readonly guard tests
-    single_names = [f for f in ALL_FIXTURES if f not in ("all", "series-all", "serial-all", "diff-all")]
+    single_names = [f for f in ALL_FIXTURES if f not in ("all", "series-all", "serial-all", "diff-all", "bundle-all")]
     scenarios: Dict[str, Any] = {}
     negative_guards: Dict[str, str] = {}
     total_passed = 0
@@ -2584,6 +2591,437 @@ def run_offline_diff_suite(
     }
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def export_gpu_bundle(
+    res: Dict[str, Any],
+    bundle_dir: pathlib.Path,
+    wave_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export self-contained pure-LF signed GPU verification bundle (`nx789j.gpu.bundle.v1`).
+
+    Layout compatible with `fleet_dashboard.py --verify-bundle-tree`:
+      - `gpu_verdict.json`
+      - `gpu_report.html` (zero-CDN inline SVG, XSS-safe, pure LF)
+      - `gpu_report.md` (pure LF)
+      - `bundle_manifest.json` (`nx789j.gpu.bundle.v1`, `readonly=true`, SHA-256 + byte sizes)
+      - `SHA256SUMS.txt` (GNU two-space format covering all 4 files above)
+    """
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    verdict_bytes = (json.dumps(res, indent=2, ensure_ascii=False).replace("\r\n", "\n") + "\n").encode("utf-8")
+    html_bytes = render_report_html(res).replace("\r\n", "\n").encode("utf-8")
+    md_text = render_report_md(res).replace("\r\n", "\n")
+    if not md_text.endswith("\n"):
+        md_text += "\n"
+    md_bytes = md_text.encode("utf-8")
+
+    core_files = (
+        ("gpu_verdict.json", verdict_bytes),
+        ("gpu_report.html", html_bytes),
+        ("gpu_report.md", md_bytes),
+    )
+    artifacts: List[Dict[str, Any]] = []
+    for fname, raw in core_files:
+        (bundle_dir / fname).write_bytes(raw)
+        artifacts.append({
+            "path": fname,
+            "bytes": len(raw),
+            "sha256": _sha256_bytes(raw),
+        })
+
+    overall_pass = bool(res["overall_pass"]) if "overall_pass" in res else (str(res.get("verdict") or "").upper() == "PASS")
+    safety_ok = (
+        res.get("readonly") is True
+        and res.get("zero_pii_ok") is not False
+        and res.get("lun5_touched") is not True
+        and res.get("boot_b_intact") is not False
+    )
+    manifest: Dict[str, Any] = {
+        "schema": BUNDLE_SCHEMA,
+        "readonly": True,
+        "wave_name": wave_name or res.get("wave_name") or "v58-gpu",
+        "verdict": str(res.get("verdict") or ("PASS" if overall_pass else "FAIL")),
+        "overall_pass": overall_pass,
+        "verdict_schema": str(res.get("schema") or ""),
+        "mode": res.get("mode"),
+        "profile": res.get("profile"),
+        "safety_invariants_ok": safety_ok,
+        "zero_pii_ok": bool(res.get("zero_pii_ok", True)),
+        "lun5_touched": bool(res.get("lun5_touched", False)),
+        "boot_b_intact": bool(res.get("boot_b_intact", True)),
+        "artifact_count": len(artifacts),
+        "artifacts": artifacts,
+    }
+    man_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False).replace("\r\n", "\n") + "\n").encode("utf-8")
+    (bundle_dir / "bundle_manifest.json").write_bytes(man_bytes)
+
+    sum_entries = sorted(
+        [(fname, _sha256_bytes(raw)) for fname, raw in core_files]
+        + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    sums_text = "".join(f"{digest}  {fname}\n" for fname, digest in sum_entries)
+    (bundle_dir / "SHA256SUMS.txt").write_bytes(sums_text.encode("utf-8"))
+    return manifest
+
+
+def verify_gpu_bundle(
+    bundle_dir: pathlib.Path,
+    require_pass: bool = False,
+) -> Dict[str, Any]:
+    """Strictly read-only 7-check integrity, anti-tamper, pure-LF & zero-CDN/XSS auditor (`nx789j.gpu.bundle_verify.v1`)."""
+    checks: List[Dict[str, Any]] = []
+    failures: List[str] = []
+
+    def _chk(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "pass": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}")
+
+    required_core = ("gpu_verdict.json", "gpu_report.html", "gpu_report.md")
+    man: Dict[str, Any] = {}
+    man_ok = False
+    missing_core: List[str] = []
+    if bundle_dir.is_dir():
+        missing_core = [f for f in required_core + ("bundle_manifest.json", "SHA256SUMS.txt") if not (bundle_dir / f).is_file()]
+        mp = bundle_dir / "bundle_manifest.json"
+        if mp.is_file() and not mp.is_symlink():
+            try:
+                man = json.loads(mp.read_text(encoding="utf-8"))
+                art_paths = {a.get("path") for a in (man.get("artifacts") or []) if isinstance(a, dict)}
+                man_ok = (
+                    isinstance(man, dict)
+                    and man.get("schema") == BUNDLE_SCHEMA
+                    and man.get("readonly") is True
+                    and isinstance(man.get("artifacts"), list)
+                    and all(req in art_paths for req in required_core)
+                )
+            except Exception:
+                man_ok = False
+    _chk(
+        "bundle_manifest_valid",
+        bundle_dir.is_dir() and man_ok and len(missing_core) == 0,
+        f"manifest_ok={man_ok} schema={man.get('schema')} missing={missing_core}",
+    )
+
+    # 2. SHA256SUMS.txt & manifest cryptographic integrity (strict anti-path-traversal & anti-symlink)
+    sums_errs: List[str] = []
+    listed_paths: set = set()
+    sums_path = bundle_dir / "SHA256SUMS.txt"
+    if not bundle_dir.is_dir() or not sums_path.is_file() or sums_path.is_symlink():
+        sums_errs.append("MISSING_OR_SYMLINK_SHA256SUMS")
+    else:
+        lines = [ln for ln in sums_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if not lines:
+            sums_errs.append("EMPTY_SHA256SUMS")
+        root_res = bundle_dir.resolve()
+        for ln in lines:
+            parts = ln.split("  ", 1)
+            if len(parts) != 2 or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0].strip()):
+                sums_errs.append(f"MALFORMED:{ln[:48]}")
+                continue
+            exp_hex, rel = parts[0].strip().lower(), parts[1].strip()
+            if not rel or rel.startswith("/") or "\\" in rel or ".." in pathlib.PurePosixPath(rel).parts:
+                sums_errs.append(f"UNSAFE_PATH:{rel}")
+                continue
+            target = bundle_dir / rel
+            if target.is_symlink() or not target.is_file():
+                sums_errs.append(f"MISSING_OR_SYMLINK:{rel}")
+                continue
+            try:
+                target.resolve().relative_to(root_res)
+            except ValueError:
+                sums_errs.append(f"PATH_ESCAPE:{rel}")
+                continue
+            listed_paths.add(rel)
+            if _sha256_bytes(target.read_bytes()) != exp_hex:
+                sums_errs.append(f"SHA256_MISMATCH:{rel}")
+        if "bundle_manifest.json" not in listed_paths:
+            sums_errs.append("MANIFEST_NOT_IN_SHA256SUMS")
+    if man_ok and bundle_dir.is_dir():
+        for art in man.get("artifacts", []):
+            rel = str(art.get("path") or "")
+            fp = bundle_dir / rel
+            if not rel or fp.is_symlink() or not fp.is_file():
+                sums_errs.append(f"MANIFEST_MISSING:{rel}")
+                continue
+            raw = fp.read_bytes()
+            if len(raw) != int(art.get("bytes", -1)) or _sha256_bytes(raw) != str(art.get("sha256", "")).lower():
+                sums_errs.append(f"MANIFEST_MISMATCH:{rel}")
+    _chk(
+        "bundle_sha256sums_verified",
+        len(sums_errs) == 0 and len(listed_paths) >= 4,
+        f"verified={len(listed_paths)} errs={sums_errs[:4]}",
+    )
+
+    # 3. Zero untracked files, subdirectories, or symlinks inside bundle_dir
+    untracked: List[str] = []
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            rel = fp.relative_to(bundle_dir).as_posix()
+            if fp.is_symlink() or fp.is_dir():
+                untracked.append(f"{'symlink' if fp.is_symlink() else 'dir'}:{rel}")
+                continue
+            if fp.name == "SHA256SUMS.txt" and fp.parent == bundle_dir:
+                continue
+            if rel not in listed_paths:
+                untracked.append(rel)
+    _chk(
+        "bundle_zero_untracked_files",
+        bundle_dir.is_dir() and len(untracked) == 0,
+        f"untracked={untracked[:5]}",
+    )
+
+    # 4. Pure LF (CR=0) across all text files in bundle
+    cr_files: List[str] = []
+    text_exts = {".json", ".html", ".md", ".txt", ".csv"}
+    if bundle_dir.is_dir():
+        for fp in sorted(bundle_dir.rglob("*")):
+            if fp.is_file() and not fp.is_symlink() and fp.suffix.lower() in text_exts:
+                if b"\r" in fp.read_bytes():
+                    cr_files.append(fp.relative_to(bundle_dir).as_posix())
+    _chk(
+        "bundle_pure_lf",
+        bundle_dir.is_dir() and len(cr_files) == 0,
+        f"cr_files={cr_files[:5]}",
+    )
+
+    # 5. HTML zero-CDN & zero-script/XSS guard
+    html_issues: List[str] = []
+    html_path = bundle_dir / "gpu_report.html"
+    if not html_path.is_file() or html_path.is_symlink():
+        html_issues.append("missing_gpu_report_html")
+    else:
+        htxt = html_path.read_text(encoding="utf-8", errors="replace")
+        low = htxt.lower()
+        if not htxt.startswith("<!DOCTYPE html>"):
+            html_issues.append("missing_doctype")
+        for bad in ("http://", "https://", "<script", "cdn.", "@import", "javascript:", "onerror=", "onload="):
+            if bad in low:
+                html_issues.append(f"forbidden:{bad}")
+    _chk(
+        "bundle_html_zero_cdn_xss",
+        len(html_issues) == 0,
+        f"issues={html_issues[:5]}",
+    )
+
+    # 6. Verdict JSON contract valid & readonly=true
+    verdict_obj: Dict[str, Any] = {}
+    verdict_issues: List[str] = []
+    vp = bundle_dir / "gpu_verdict.json"
+    allowed_verdict_schemas = {VERIFY_SCHEMA, SERIES_SCHEMA, SERIAL_SCHEMA, DIFF_SCHEMA}
+    if not vp.is_file() or vp.is_symlink():
+        verdict_issues.append("missing_gpu_verdict_json")
+    else:
+        try:
+            verdict_obj = json.loads(vp.read_text(encoding="utf-8"))
+            if not isinstance(verdict_obj, dict):
+                verdict_issues.append("verdict_not_object")
+            else:
+                if verdict_obj.get("schema") not in allowed_verdict_schemas:
+                    verdict_issues.append(f"unexpected_schema:{verdict_obj.get('schema')}")
+                if verdict_obj.get("readonly") is not True:
+                    verdict_issues.append("verdict_not_readonly")
+                if man_ok and str(man.get("verdict_schema") or "") != str(verdict_obj.get("schema") or ""):
+                    verdict_issues.append("manifest_verdict_schema_mismatch")
+                if man_ok and str(man.get("verdict") or "") != str(verdict_obj.get("verdict") or ""):
+                    verdict_issues.append("manifest_verdict_mismatch")
+        except Exception as exc:
+            verdict_issues.append(f"parse_error:{exc}")
+    _chk(
+        "bundle_verdict_contract_valid",
+        len(verdict_issues) == 0,
+        f"schema={verdict_obj.get('schema')} verdict={verdict_obj.get('verdict')} issues={verdict_issues[:4]}",
+    )
+
+    # 7. Safety invariants & optional --require-pass verdict gate
+    v_overall = (
+        bool(verdict_obj["overall_pass"])
+        if "overall_pass" in verdict_obj
+        else (str(verdict_obj.get("verdict") or "").upper() == "PASS")
+    )
+    saf_ok = (
+        bool(verdict_obj)
+        and verdict_obj.get("readonly") is True
+        and verdict_obj.get("zero_pii_ok") is not False
+        and verdict_obj.get("lun5_touched") is not True
+        and verdict_obj.get("boot_b_intact") is not False
+        and (bool(man.get("safety_invariants_ok")) if man_ok else False)
+    )
+    gate_ok = saf_ok and (v_overall if require_pass else True)
+    _chk(
+        "bundle_safety_invariants_ok",
+        gate_ok,
+        f"safety_ok={saf_ok} overall_pass={v_overall} require_pass={require_pass}",
+    )
+
+    passed = sum(1 for c in checks if c["pass"])
+    failed = len(checks) - passed
+    overall_pass = failed == 0
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if overall_pass else "FAIL",
+        "overall_pass": overall_pass,
+        "readonly": True,
+        "zero_pii_ok": bool(verdict_obj.get("zero_pii_ok", True)) if verdict_obj else True,
+        "lun5_touched": bool(verdict_obj.get("lun5_touched", False)) if verdict_obj else False,
+        "boot_b_intact": bool(verdict_obj.get("boot_b_intact", True)) if verdict_obj else True,
+        "mode": "verify-bundle",
+        "profile": str(verdict_obj.get("schema") or "unknown"),
+        "bundle_dir": str(bundle_dir),
+        "wave_name": man.get("wave_name") if man_ok else None,
+        "artifact_count": int(man.get("artifact_count") or 0) if man_ok else 0,
+        "checks_passed": passed,
+        "checks_failed": failed,
+        "assertions_total": len(checks),
+        "failures": failures,
+        "warnings": [],
+        "checks": checks,
+    }
+
+
+def _resign_bundle_for_tamper_test(bdir: pathlib.Path) -> None:
+    """Helper used ONLY by offline negative tamper-guard tests to re-sign tampered content."""
+    mp = bdir / "bundle_manifest.json"
+    man = json.loads(mp.read_text(encoding="utf-8"))
+    for art in man.get("artifacts", []):
+        fp = bdir / art["path"]
+        raw = fp.read_bytes()
+        art["bytes"] = len(raw)
+        art["sha256"] = _sha256_bytes(raw)
+    man_bytes = (json.dumps(man, indent=2, ensure_ascii=False).replace("\r\n", "\n") + "\n").encode("utf-8")
+    mp.write_bytes(man_bytes)
+    entries = sorted(
+        [(a["path"], a["sha256"]) for a in man.get("artifacts", [])]
+        + [("bundle_manifest.json", _sha256_bytes(man_bytes))],
+        key=lambda x: x[0],
+    )
+    (bdir / "SHA256SUMS.txt").write_bytes("".join(f"{h}  {p}\n" for p, h in entries).encode("utf-8"))
+
+
+def run_offline_bundle_suite(
+    expected_runtime_id: str = DEFAULT_EXPECTED_RUNTIME_ID,
+    min_gmem_pct: float = DEFAULT_MIN_GMEM_PCT,
+) -> Dict[str, Any]:
+    """Deterministic CI suite verifying 4 signed bundles (all/series/serial/diff) + 6 tamper guards."""
+    scenarios: Dict[str, Any] = {}
+    neg_guards: Dict[str, str] = {}
+    total_passed = 0
+    total_failed = 0
+    fixtures_passed = 0
+    all_ok = True
+    failures: List[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="gpu_bundle_ci_") as td:
+        root = pathlib.Path(td)
+        pos_suites = (
+            ("bundle-verify-all", run_offline_suite("all", expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)),
+            ("bundle-series-all", run_offline_series_suite(expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)),
+            ("bundle-serial-all", run_offline_serial_suite(expected_runtime_id=expected_runtime_id)),
+            ("bundle-diff-all", run_offline_diff_suite(expected_runtime_id=expected_runtime_id)),
+        )
+        base_rep = pos_suites[0][1]
+        for name, rep in pos_suites:
+            bdir = root / name
+            export_gpu_bundle(rep, bdir, wave_name="v58-w11-ci")
+            vr = verify_gpu_bundle(bdir, require_pass=True)
+            scenarios[name] = {
+                "verdict": vr["verdict"],
+                "checks_passed": vr["checks_passed"],
+                "checks_failed": vr["checks_failed"],
+                "verdict_schema": rep.get("schema"),
+            }
+            total_passed += vr["checks_passed"]
+            total_failed += vr["checks_failed"]
+            if vr["overall_pass"]:
+                fixtures_passed += 1
+            else:
+                all_ok = False
+                failures.append(f"bundle_positive_failed:{name}:{vr['failures']}")
+
+        # 6 independent tamper-injection negative guards (every one MUST return overall_pass=False!)
+        def _run_tamper(name: str, mutate_fn: Callable[[pathlib.Path], None], *, src_rep: Dict[str, Any] = base_rep, req_pass: bool = False) -> None:
+            nonlocal total_passed, total_failed, fixtures_passed, all_ok
+            bdir = root / name
+            export_gpu_bundle(src_rep, bdir, wave_name="v58-w11-tamper")
+            mutate_fn(bdir)
+            vr = verify_gpu_bundle(bdir, require_pass=req_pass)
+            caught = (not vr["overall_pass"]) and vr["verdict"] == "FAIL"
+            neg_guards[name] = "CAUGHT" if caught else "MISSED"
+            if caught:
+                total_passed += 1
+                fixtures_passed += 1
+            else:
+                total_failed += 1
+                all_ok = False
+                failures.append(f"bundle_tamper_missed:{name}")
+
+        # 1. 1-byte bitflip without re-signing
+        def _m_bitflip(d: pathlib.Path) -> None:
+            p = d / "gpu_report.md"
+            raw = bytearray(p.read_bytes())
+            raw[0] ^= 0x20
+            p.write_bytes(bytes(raw))
+
+        # 2. Untracked rogue file
+        def _m_untracked(d: pathlib.Path) -> None:
+            (d / "injected.txt").write_text("rogue\n", encoding="utf-8", newline="\n")
+
+        # 3. CRLF injection + re-signed
+        def _m_crlf(d: pathlib.Path) -> None:
+            p = d / "gpu_report.md"
+            p.write_bytes(p.read_bytes().replace(b"\n", b"\r\n"))
+            _resign_bundle_for_tamper_test(d)
+
+        # 4. HTML XSS + external CDN URL + re-signed
+        def _m_xss(d: pathlib.Path) -> None:
+            p = d / "gpu_report.html"
+            p.write_bytes(p.read_bytes().replace(b"</body>", b"<script src=\"https://evil.cdn/x.js\"></script></body>"))
+            _resign_bundle_for_tamper_test(d)
+
+        # 5. Safety breach (`readonly=false`, `lun5_touched=true`) + re-signed
+        def _m_safety(d: pathlib.Path) -> None:
+            p = d / "gpu_verdict.json"
+            obj = json.loads(p.read_text(encoding="utf-8"))
+            obj["readonly"] = False
+            obj["lun5_touched"] = True
+            p.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8", newline="\n")
+            _resign_bundle_for_tamper_test(d)
+
+        # 6. Cleanly signed FAIL bundle audited with --require-pass
+        fail_rep = run_offline_suite("gpu-fault", expected_runtime_id=expected_runtime_id, min_gmem_pct=min_gmem_pct)
+
+        _run_tamper("tamper-1byte-bitflip", _m_bitflip)
+        _run_tamper("tamper-untracked-file", _m_untracked)
+        _run_tamper("tamper-crlf-resigned", _m_crlf)
+        _run_tamper("tamper-html-xss-cdn-resigned", _m_xss)
+        _run_tamper("tamper-safety-breach-resigned", _m_safety)
+        _run_tamper("tamper-fail-bundle-require-pass", lambda _d: None, src_rep=fail_rep, req_pass=True)
+
+    return {
+        "schema": BUNDLE_VERIFY_SCHEMA,
+        "verdict": "PASS" if all_ok else "FAIL",
+        "overall_pass": all_ok,
+        "readonly": True,
+        "zero_pii_ok": True,
+        "lun5_touched": False,
+        "boot_b_intact": True,
+        "mode": "offline-fixture-bundle-all",
+        "profile": "bundle-all",
+        "checks_passed": total_passed,
+        "checks_failed": total_failed,
+        "assertions_total": total_passed + total_failed,
+        "fixtures_passed": fixtures_passed,
+        "fixtures_total": len(pos_suites) + len(neg_guards),
+        "failures": failures,
+        "warnings": [],
+        "scenarios": scenarios,
+        "negative_guards": neg_guards,
+    }
+
+
 def render_report_md(res: Dict[str, Any]) -> str:
     """Render concise Markdown audit report (pure LF)."""
     lines = [
@@ -2622,7 +3060,24 @@ def render_report_md(res: Dict[str, Any]) -> str:
 
 
 def _build_inline_svg(res: Dict[str, Any]) -> str:
-    """Build a compact zero-CDN inline SVG visualization for GMEM%, series trend, COM6 phases, or diff."""
+    """Build a compact zero-CDN inline SVG visualization for GMEM%, series trend, COM6 phases, diff, or bundle audit."""
+    if res.get("schema") == BUNDLE_VERIFY_SCHEMA:
+        ok = bool(res.get("overall_pass", False))
+        p_cnt = int(res.get("checks_passed") or 0)
+        f_cnt = int(res.get("checks_failed") or 0)
+        tot = max(1, p_cnt + f_cnt)
+        bar_w = int(round(360.0 * p_cnt / tot))
+        fill = "#22c55e" if ok else "#ef4444"
+        return (
+            '<svg viewBox="0 0 400 54" width="400" height="54" '
+            'role="img" aria-label="GPU Signed Bundle Integrity Audit">'
+            '<rect x="0" y="0" width="400" height="54" rx="6" fill="#0f172a" />'
+            '<rect x="20" y="24" width="360" height="16" rx="4" fill="#334155" />'
+            f'<rect x="20" y="24" width="{bar_w}" height="16" rx="4" fill="{fill}" />'
+            f'<text x="20" y="16" fill="#cbd5e1" font-size="11">GPU Signed Bundle Integrity Audit: {p_cnt}/{p_cnt + f_cnt} PASS</text>'
+            "</svg>"
+        )
+
     if res.get("schema") == DIFF_SCHEMA:
         bg = float(res.get("base_gmem_pct") or 0.0)
         cg = float(res.get("cand_gmem_pct") or 0.0)
@@ -2834,9 +3289,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--json-out", type=pathlib.Path, help="Write JSON verdict to file")
     ap.add_argument("--report-html", type=pathlib.Path, help="Write zero-CDN inline-SVG HTML report to file")
     ap.add_argument("--report-md", type=pathlib.Path, help="Write Markdown audit report to file")
+    ap.add_argument("--export-bundle", type=pathlib.Path, help="Export pure-LF signed GPU bundle (verdict/HTML/MD/manifest/SHA256SUMS.txt) to directory")
+    ap.add_argument("--verify-bundle", type=pathlib.Path, help="Strictly read-only 7-check integrity & anti-tamper audit on a signed GPU bundle directory (exit 2 on fail)")
+    ap.add_argument("--require-pass", action="store_true", help="With --verify-bundle, also require bundle verdict overall_pass=true (exit 2 otherwise)")
+    ap.add_argument("--wave-name", help="Optional wave identifier recorded in bundle_manifest.json for --export-bundle")
     args = ap.parse_args(argv)
 
-    if args.offline_fixture:
+    if args.verify_bundle:
+        res = verify_gpu_bundle(args.verify_bundle, require_pass=args.require_pass)
+    elif args.offline_fixture:
         res = run_offline_suite(
             args.offline_fixture,
             expected_runtime_id=args.expected_runtime_id,
@@ -2947,7 +3408,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.report_md:
         args.report_md.parent.mkdir(parents=True, exist_ok=True)
         args.report_md.write_text(render_report_md(res), encoding="utf-8", newline="\n")
-    if res.get("schema") == DIFF_SCHEMA:
+    if args.export_bundle and not args.verify_bundle:
+        export_gpu_bundle(res, args.export_bundle, wave_name=args.wave_name)
+    if res.get("schema") in (DIFF_SCHEMA, BUNDLE_VERIFY_SCHEMA):
         return 0 if res.get("overall_pass") else 2
     return 0 if res["verdict"] == "PASS" else 1
 

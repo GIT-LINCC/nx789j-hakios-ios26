@@ -59,9 +59,14 @@ def test_help_and_fleet_cli_contract() -> None:
         "series-all",
         "serial-all",
         "diff-all",
+        "bundle-all",
         "--compare",
         "--max-c2c-reg-pct",
         "--max-c2c-reg-us",
+        "--export-bundle",
+        "--verify-bundle",
+        "--require-pass",
+        "--wave-name",
         "--serial-log",
         "--serial-stdin",
         "--com7",
@@ -631,8 +636,70 @@ def test_compare_diff_and_com7_live_fallback() -> None:
     print("  [PASS] 10. --compare / diff-all (8/8, c2c rc=2) + --com7-retries + v58-wave6 c2c/hist/work parse + fleet diff norm")
 
 
+def test_signed_bundle_export_verify_and_fleet_tree() -> None:
+    with tempfile.TemporaryDirectory(prefix="gpu_bundle_host_") as td:
+        tdir = Path(td)
+        # 11a. --offline-fixture bundle-all (4 positive bundles + 6 independent tamper guards)
+        html_b = tdir / "bundle_all.html"
+        md_b = tdir / "bundle_all.md"
+        pb = run_cli(
+            "--offline-fixture", "bundle-all", "--json",
+            "--report-html", str(html_b),
+            "--report-md", str(md_b),
+        )
+        assert pb.returncode == 0, f"bundle-all failed: {pb.stdout}\n{pb.stderr}"
+        db = json.loads(pb.stdout)
+        assert db["schema"] == "nx789j.gpu.bundle_verify.v1"
+        assert db["verdict"] == "PASS" and db["overall_pass"] is True
+        assert db["fixtures_passed"] == db["fixtures_total"] == 10
+        assert len(db["negative_guards"]) == 6 and all(v == "CAUGHT" for v in db["negative_guards"].values())
+        hb = html_b.read_text(encoding="utf-8")
+        assert "GPU Signed Bundle Integrity Audit" in hb and "<svg " in hb
+        for bad in ("http://", "https://", "<script", "cdn.", "@import"):
+            assert bad not in hb.lower()
+
+        # 11b. CLI --export-bundle + --verify-bundle --require-pass across all 4 core modes
+        tree_root = tdir / "signed_tree"
+        for mode in ("all", "series-all", "serial-all", "diff-all"):
+            bdir = tree_root / f"gpu_{mode}"
+            pe = run_cli("--offline-fixture", mode, "--export-bundle", str(bdir), "--wave-name", "v58-wave11")
+            assert pe.returncode == 0, f"export {mode} failed: {pe.stdout}\n{pe.stderr}"
+            pv = run_cli("--verify-bundle", str(bdir), "--require-pass")
+            assert pv.returncode == 0, f"verify {mode} failed: {pv.stdout}\n{pv.stderr}"
+            dv = json.loads(pv.stdout)
+            assert dv["schema"] == "nx789j.gpu.bundle_verify.v1" and dv["checks_passed"] == 7 and dv["checks_failed"] == 0
+
+        # 11c. Cross-repo fleet_dashboard.py --verify-bundle-tree --require-pass (4/4 bundles, 28/28 PASS!)
+        fleet_py = Path(r"H:\nx789j-hakios-sysopt\scripts\cam_eval\fleet_dashboard.py")
+        if fleet_py.is_file():
+            pt = subprocess.run(
+                [sys.executable, str(fleet_py), "--verify-bundle-tree", str(tree_root), "--require-pass"],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert pt.returncode == 0, f"fleet --verify-bundle-tree failed: {pt.stdout}\n{pt.stderr}"
+            dt = json.loads(pt.stdout)
+            assert dt["verdict"] == "PASS" and dt["overall_pass"] is True
+            assert dt["bundles_pass"] == dt["bundles_total"] == 4
+            assert dt["checks_passed"] == 28 and dt["checks_failed"] == 0
+
+        # 11d. Tamper 1 byte in one bundle -> BOTH --verify-bundle (rc=2) AND fleet --verify-bundle-tree (rc=2) catch it!
+        target_md = tree_root / "gpu_all" / "gpu_report.md"
+        raw = bytearray(target_md.read_bytes())
+        raw[0] ^= 0x20
+        target_md.write_bytes(bytes(raw))
+        pv_bad = run_cli("--verify-bundle", str(tree_root / "gpu_all"), "--require-pass")
+        assert pv_bad.returncode == 2, f"Expected rc=2 on tampered bundle, got {pv_bad.returncode}"
+        if fleet_py.is_file():
+            pt_bad = subprocess.run(
+                [sys.executable, str(fleet_py), "--verify-bundle-tree", str(tree_root), "--require-pass"],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert pt_bad.returncode == 2, f"Expected fleet tree rc=2 on tampered bundle, got {pt_bad.returncode}"
+    print("  [PASS] 11. --export-bundle / --verify-bundle / bundle-all (10/10, 6/6 tamper CAUGHT) + fleet --verify-bundle-tree (4/4, 28/28 PASS)")
+
+
 def main() -> int:
-    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-10) ===")
+    print("=== verify_gpu_live.py Host Verification Suite (Wave 8-11) ===")
     test_compile_and_lf()
     test_help_and_fleet_cli_contract()
     test_offline_all_and_series_all()
@@ -643,6 +710,7 @@ def main() -> int:
     test_fleet_dashboard_cross_repo_integration()
     test_serial_log_audit_and_offline_suite()
     test_compare_diff_and_com7_live_fallback()
+    test_signed_bundle_export_verify_and_fleet_tree()
     print("ALL_VERIFY_GPU_LIVE_HOST_TESTS_PASS")
     return 0
 
